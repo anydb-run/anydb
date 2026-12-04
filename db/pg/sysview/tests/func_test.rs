@@ -49,18 +49,20 @@ fn version_and_database_identity() {
     eval.eval("current_schema", &[]).expect("schema"),
     FuncValue::Text(String::from("public"))
   );
-  assert_eq!(
-    eval
-      .eval("current_schemas", &[FuncValue::Bool(true)])
-      .expect("schemas"),
-    FuncValue::Text(String::from("{pg_catalog,public}"))
-  );
-  assert_eq!(
-    eval
-      .eval("current_schemas", &[FuncValue::Bool(false)])
-      .expect("schemas without implicit"),
-    FuncValue::Text(String::from("{public}"))
-  );
+  let FuncValue::Array(with_implicit) = eval
+    .eval("current_schemas", &[FuncValue::Bool(true)])
+    .expect("schemas")
+  else {
+    panic!("current_schemas must return an array");
+  };
+  assert_eq!(with_implicit.to_string(), "{pg_catalog,public}");
+  let FuncValue::Array(without_implicit) = eval
+    .eval("current_schemas", &[FuncValue::Bool(false)])
+    .expect("schemas without implicit")
+  else {
+    panic!("current_schemas must return an array");
+  };
+  assert_eq!(without_implicit.to_string(), "{public}");
   assert_eq!(
     eval.eval("current_tenant", &[]).expect("tenant"),
     FuncValue::Text(String::from("tenant_a"))

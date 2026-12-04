@@ -186,6 +186,8 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   guc: GucState,
   /// Prepared statements.
   prep: PrepTable,
+  /// Portal-to-statement bindings used when describing utility statements.
+  portal_stmt: ihash::HashMap<LocalHipStr<'static>, LocalHipStr<'static>>,
   /// Current transaction state.
   txn: TxnState,
   /// Whether an extended-query batch is incomplete.
@@ -262,6 +264,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       timeout,
       guc,
       prep,
+      portal_stmt: ihash::HashMap::default(),
       txn: TxnState::Idle,
       in_pipeline: false,
       skip_until_sync: false,
@@ -880,6 +883,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       .await
     {
       Ok(()) => {
+        self
+          .portal_stmt
+          .insert(LocalHipStr::from(portal), LocalHipStr::from(stmt));
         encode::send_be(&mut self.conn, &BeMessage::BindComplete)?;
         Ok(Control::Continue)
       }
@@ -895,20 +901,57 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     match target {
       StatementOrPortal::Statement => match self.session.describe_stmt(name).await {
         Ok((oid_li, field_li)) => {
+          let show_key = if field_li.is_empty() {
+            self.show_key_for(name, false)
+          } else {
+            None
+          };
           self.scratch.load_oid(&oid_li);
           encode::send_be(
             &mut self.conn,
             &BeMessage::ParameterDescription(Cow::Borrowed(self.scratch.oid())),
           )?;
-          send_field_list(&mut self.conn, &field_li)
+          if let Some(key) = show_key {
+            send_show_description(&mut self.conn, &key)
+          } else {
+            send_field_list(&mut self.conn, &field_li)
+          }
         }
         Err(diag) => self.pipeline_error(diag),
       },
       StatementOrPortal::Portal => match self.session.describe_portal(name).await {
-        Ok(field_li) => send_field_list(&mut self.conn, &field_li),
+        Ok(field_li) => {
+          let show_key = if field_li.is_empty() {
+            self.show_key_for(name, true)
+          } else {
+            None
+          };
+          if let Some(key) = show_key {
+            send_show_description(&mut self.conn, &key)
+          } else {
+            send_field_list(&mut self.conn, &field_li)
+          }
+        }
         Err(diag) => self.pipeline_error(diag),
       },
     }
+  }
+
+  /// Returns the setting name when `name` refers to a `SHOW` statement.
+  ///
+  /// Utility statements are not planned by the executor, so the embedded
+  /// session cannot describe them at `Parse` time. The wire front end supplies
+  /// the single text column PostgreSQL promises for `SHOW`, keeping the
+  /// extended-query flow valid for drivers that bind before describing.
+  fn show_key_for(&self, name: &str, portal: bool) -> Option<String> {
+    let key = LocalHipStr::from(name);
+    let stmt = if portal {
+      self.portal_stmt.get(&key)?
+    } else {
+      &key
+    };
+    let entry = self.prep.get(stmt)?;
+    show_setting_key(&entry.sql)
   }
 
   /// Handles `Execute`.
@@ -979,7 +1022,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.prep.remove(name);
         self.session.close_stmt(name).await
       }
-      StatementOrPortal::Portal => self.session.close_portal(name).await,
+      StatementOrPortal::Portal => {
+        self.portal_stmt.remove(&LocalHipStr::from(name));
+        self.session.close_portal(name).await
+      }
     };
     match result {
       Ok(()) => {
@@ -995,6 +1041,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     self.skip_until_sync = false;
     self.in_pipeline = false;
     self.sync_txn();
+    if self.txn == TxnState::Idle {
+      // Named portals end with their transaction, so the binding hints go too.
+      self.portal_stmt.clear();
+    }
     encode::send_ready(&mut self.conn, self.txn)?;
     Ok(Control::StopBatch)
   }
@@ -1467,6 +1517,36 @@ fn send_field_list(conn: &mut Conn, field_li: &[FieldDescription<'_>]) -> Result
   Ok(Control::Continue)
 }
 
+/// Extracts the setting name from a `SHOW name` statement.
+///
+/// Returns `None` for other statements and for `SHOW ALL`, which returns a
+/// two-column row set that the executor still describes itself.
+fn show_setting_key(sql: &str) -> Option<String> {
+  let text = sql.trim().trim_end_matches(';').trim_end();
+  let bytes = text.as_bytes();
+  if bytes.len() < 5 || !bytes.get(..4)?.eq_ignore_ascii_case(b"show") {
+    return None;
+  }
+  if !bytes.get(4)?.is_ascii_whitespace() {
+    return None;
+  }
+  let rest = text.get(4..)?.trim();
+  if rest.is_empty() || rest.eq_ignore_ascii_case("all") {
+    return None;
+  }
+  if rest.eq_ignore_ascii_case("time zone") {
+    return Some(String::from("timezone"));
+  }
+  Some(rest.to_ascii_lowercase())
+}
+
+/// Sends the single text column a `SHOW` statement returns.
+fn send_show_description(conn: &mut Conn, name: &str) -> Result<Control> {
+  let field = FieldDescription::new(name, SqlType::Text, FormatCode::Text);
+  encode::send_row_description(conn, slice::from_ref(&field))?;
+  Ok(Control::Continue)
+}
+
 /// Reads the TLS mode of a channel before draining it.
 fn stream_tls_mode(conn: &Conn) -> IdleTlsMode {
   if conn.stream.io().is_tls() {
@@ -1503,4 +1583,29 @@ fn has_unquoted_semicolon(sql: &str) -> bool {
     idx += 1;
   }
   false
+}
+
+#[cfg(test)]
+mod tests {
+  use super::show_setting_key;
+
+  #[test]
+  fn show_setting_key_extracts_the_guc_name() {
+    assert_eq!(
+      show_setting_key("SHOW TRANSACTION ISOLATION LEVEL;").as_deref(),
+      Some("transaction isolation level")
+    );
+    assert_eq!(
+      show_setting_key("  show TIME ZONE  ").as_deref(),
+      Some("timezone")
+    );
+    assert_eq!(
+      show_setting_key("SHOW server_version").as_deref(),
+      Some("server_version")
+    );
+    assert_eq!(show_setting_key("SHOW ALL"), None);
+    assert_eq!(show_setting_key("SHOW"), None);
+    assert_eq!(show_setting_key("SHOWCASE"), None);
+    assert_eq!(show_setting_key("SELECT 1"), None);
+  }
 }

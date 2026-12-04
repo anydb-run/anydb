@@ -141,6 +141,7 @@ fn to_func_value(value: &OwnedDatum) -> FuncValue {
     OwnedDatum::Float8(value) => FuncValue::Float(*value),
     OwnedDatum::Text(value) => FuncValue::Text(value.to_string()),
     OwnedDatum::Numeric(value) => FuncValue::Numeric(value.to_string()),
+    OwnedDatum::Array(value) => FuncValue::Array(value.clone()),
     own => FuncValue::Text(format!("{own:?}")),
   }
 }
@@ -152,6 +153,7 @@ fn from_func_value(value: FuncValue) -> OwnedDatum {
     FuncValue::Int(value) => OwnedDatum::Int8(value),
     FuncValue::Float(value) => OwnedDatum::Float8(value),
     FuncValue::Text(value) => OwnedDatum::Text(value.into()),
+    FuncValue::Array(value) => OwnedDatum::Array(value),
     FuncValue::Numeric(value) => match value.parse::<bigdecimal::BigDecimal>() {
       Ok(decimal) => OwnedDatum::Numeric(PgNumeric::finite(decimal)),
       Err(_) => OwnedDatum::Text(value.into()),

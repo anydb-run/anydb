@@ -250,6 +250,28 @@ fn between_asymmetric_and_left_associative_at_time_zone() {
 }
 
 #[test]
+fn operator_construct_keeps_the_qualified_spelling() {
+  let (arena, id) = expr("a OPERATOR(pg_catalog.~~) b");
+  let (op, ..) = binary(&arena, id);
+  assert_eq!(op, "~~");
+
+  let (arena, id) = expr("a OPERATOR(pg_catalog.!~) b OR c");
+  let (op, left, _) = binary(&arena, id);
+  assert_eq!(op, "or");
+  let (inner, ..) = binary(&arena, left);
+  assert_eq!(inner, "!~");
+}
+
+#[test]
+fn operator_construct_is_left_associative() {
+  let (arena, id) = expr("a OPERATOR(pg_catalog.||) b OPERATOR(pg_catalog.||) c");
+  let (op, left, _) = binary(&arena, id);
+  assert_eq!(op, "||");
+  let (inner, ..) = binary(&arena, left);
+  assert_eq!(inner, "||");
+}
+
+#[test]
 fn collate_and_at_time_zone() {
   let (arena, id) = expr("a COLLATE \"C\"");
   assert!(matches!(arena.expr(id), Expr::Collate { .. }));

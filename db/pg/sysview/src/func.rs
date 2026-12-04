@@ -8,7 +8,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{Oid, SchemaId, SqlType, TenantId};
+use anydb_base::{Oid, OwnedDatum, PgArray, SchemaId, SqlType, TenantId};
 use anydb_catalog::{ConstraintMeta, IndexMeta, TableMeta};
 use anydb_pg_gen::{
   ArgMode, FunctionArgMeta, FunctionMeta, format_type, pg_get_constraintdef, pg_get_expr,
@@ -44,6 +44,8 @@ pub enum FuncValue {
   Text(String),
   /// `numeric` in text notation.
   Numeric(String),
+  /// Flat packed PostgreSQL array.
+  Array(PgArray),
 }
 
 impl FuncValue {
@@ -62,7 +64,7 @@ impl FuncValue {
       Self::Float(value) => Some(*value as i64),
       Self::Bool(value) => Some(i64::from(*value)),
       Self::Text(text) | Self::Numeric(text) => text.parse().ok(),
-      Self::Null => None,
+      Self::Array(_) | Self::Null => None,
     }
   }
 
@@ -125,7 +127,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       ),
       "current_schemas" => {
         let include_implicit = arg_li.first().and_then(FuncValue::as_bool).unwrap_or(false);
-        Ok(FuncValue::Text(self.current_schema_text(include_implicit)))
+        Ok(FuncValue::Array(
+          self.current_schema_array(include_implicit)?,
+        ))
       }
       "current_user" | "session_user" | "current_role" | "user" => {
         Ok(FuncValue::Text(self.ctx.session.user_name.clone()))
@@ -602,13 +606,11 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     live_col_li.saturating_mul(8)
   }
 
-  /// Builds the `current_schemas` array literal.
-  fn current_schema_text(&self, include_implicit: bool) -> String {
-    let mut text = String::from("{");
-    let mut first = true;
+  /// Builds the `current_schemas` array of visible schema names.
+  fn current_schema_array(&self, include_implicit: bool) -> Result<PgArray> {
+    let mut item_li: Vec<OwnedDatum> = Vec::new();
     if include_implicit {
-      text.push_str(PG_CATALOG);
-      first = false;
+      item_li.push(OwnedDatum::Text(PG_CATALOG.into()));
     }
     if let Some(raw) = self.setting_map.get("search_path") {
       for part in raw.split(',') {
@@ -619,15 +621,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         if include_implicit && schema.eq_ignore_ascii_case(PG_CATALOG) {
           continue;
         }
-        if !first {
-          text.push(',');
-        }
-        first = false;
-        text.push_str(schema);
+        item_li.push(OwnedDatum::Text(schema.into()));
       }
     }
-    text.push('}');
-    text
+    PgArray::from_owned_slice(SqlType::Name, &item_li).map_err(|_| Error::InvalidArgument {
+      function: String::from("current_schemas"),
+      reason: "cannot encode schema array",
+    })
   }
 
   /// Resolves a possibly qualified relation name (table, view, index, sequence) to its OID.

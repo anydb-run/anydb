@@ -271,6 +271,21 @@ impl<C: CatalogView> Binder<'_, C> {
     self.plan.set_func_name(expr, name)
   }
 
+  /// Wraps one boolean predicate in `NOT` when `negated` is set.
+  fn negate_if(&mut self, negated: bool, expr: ExprId, nullable: bool) -> Result<ExprId> {
+    if negated {
+      self.make_expr(
+        ExprNode::Not(expr),
+        ExprTy {
+          sql_type: SqlType::Bool,
+          nullable,
+        },
+      )
+    } else {
+      Ok(expr)
+    }
+  }
+
   /// Binds `expr AT TIME ZONE zone` and `AT LOCAL`.
   fn bind_at_time_zone(
     &mut self,
@@ -940,25 +955,51 @@ impl<C: CatalogView> Binder<'_, C> {
         self.canonicalize(node, "pg_catalog.tsvector_match")?;
         Ok(node)
       }
-      "~" | "~*" => {
+      "~" | "~*" | "!~" | "!~*" => {
+        let negated = lower.starts_with('!');
+        let insensitive = lower.ends_with('*');
         let left = self.cast_expr(left, SqlType::Text, CastContext::Assignment)?;
         let right = self.cast_expr(right, SqlType::Text, CastContext::Assignment)?;
         let left_ty = self.ty_of(left);
         let right_ty = self.ty_of(right);
-        let op = if lower == "~" {
-          BinaryOp::RegexMatch
-        } else {
+        let nullable = left_ty.nullable || right_ty.nullable;
+        let op = if insensitive {
           BinaryOp::RegexMatchInsensitive
+        } else {
+          BinaryOp::RegexMatch
         };
         let node = self.make_expr(
           ExprNode::Binary { op, left, right },
           ExprTy {
             sql_type: SqlType::Bool,
-            nullable: left_ty.nullable || right_ty.nullable,
+            nullable,
           },
         )?;
         self.canonicalize(node, "pg_catalog.regex_match")?;
-        Ok(node)
+        self.negate_if(negated, node, nullable)
+      }
+      "~~" | "~~*" | "!~~" | "!~~*" => {
+        let negated = lower.starts_with('!');
+        let insensitive = lower.ends_with('*');
+        let left = self.cast_expr(left, SqlType::Text, CastContext::Assignment)?;
+        let right = self.cast_expr(right, SqlType::Text, CastContext::Assignment)?;
+        let left_ty = self.ty_of(left);
+        let right_ty = self.ty_of(right);
+        let nullable = left_ty.nullable || right_ty.nullable;
+        let op = if insensitive {
+          BinaryOp::LikeInsensitive
+        } else {
+          BinaryOp::Like
+        };
+        let node = self.make_expr(
+          ExprNode::Binary { op, left, right },
+          ExprTy {
+            sql_type: SqlType::Bool,
+            nullable,
+          },
+        )?;
+        self.canonicalize(node, "pg_catalog.like")?;
+        self.negate_if(negated, node, nullable)
       }
       _ => {
         if let Some(op_def) = self
@@ -1629,7 +1670,11 @@ impl<C: CatalogView> Binder<'_, C> {
           }
         }
       }
-      let ret = if is_any(signature.ret) {
+      let ret = if func == FuncId::CurrentSchemas {
+        // PostgreSQL returns `name[]`; the runtime packs the visible schemas
+        // into a real array so subscripts behave like any other array.
+        SqlType::AnyArray
+      } else if is_any(signature.ret) {
         arg_id_li
           .first()
           .map(|expr| self.ty_of(*expr).sql_type)

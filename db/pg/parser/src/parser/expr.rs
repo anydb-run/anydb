@@ -324,6 +324,9 @@ impl<'a> Parser<'a> {
         }
         return self.parse_negatable(lhs, start, false).map(Some);
       }
+      if self.is_kw(word::OPERATOR) {
+        return self.parse_operator_infix(lhs, start, min_bp);
+      }
     }
 
     let Some((bp, text)) = self.binary_operator() else {
@@ -1233,6 +1236,48 @@ impl<'a> Parser<'a> {
       TokenKind::Operator(text) => Some(text),
       _ => None,
     }
+  }
+
+  /// Parses `OPERATOR(schema.op)` as an infix operator.
+  ///
+  /// Kept out of line so the hot recursive `parse_infix` frame stays small.
+  #[inline(never)]
+  fn parse_operator_infix(
+    &mut self,
+    lhs: ExprAstId,
+    start: u32,
+    min_bp: u8,
+  ) -> Result<Option<ExprAstId>> {
+    if BP_OP < min_bp {
+      return Ok(None);
+    }
+    let text = self.parse_operator_construct()?;
+    let right = self.parse_expr_bp(BP_OP + 1)?;
+    let span = self.span_from(start);
+    Ok(Some(self.arena.push_expr(Expr::Binary {
+      op: LocalHipStr::borrowed(text),
+      left: lhs,
+      right,
+      span,
+    })))
+  }
+
+  /// Parses `OPERATOR(schema.op)` and returns the operator spelling.
+  ///
+  /// The schema is consumed but not retained: the binder resolves the operator
+  /// by spelling against the visible catalog, matching PostgreSQL's own
+  /// resolution when the qualifier names `pg_catalog`.
+  fn parse_operator_construct(&mut self) -> Result<&'a str> {
+    self.bump()?;
+    self.expect_tag(Tag::LParen)?;
+    self.parse_ident()?;
+    self.expect_tag(Tag::Dot)?;
+    let Some((_, text)) = self.binary_operator() else {
+      return Err(self.unexpected());
+    };
+    self.bump()?;
+    self.expect_tag(Tag::RParen)?;
+    Ok(text)
   }
 
   /// Consumes `AND`/`OR` and builds a binary node.

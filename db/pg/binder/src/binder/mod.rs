@@ -705,6 +705,14 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         },
       );
     }
+    // A polymorphic slot carries a value whose concrete type is resolved from
+    // the surrounding expression, so coercion only retags it.
+    if is_polymorphic(from.sql_type) || is_polymorphic(to) {
+      if let Some(ty) = self.plan.expr_ty_li.get_mut(expr.index()) {
+        ty.sql_type = to;
+      }
+      return Ok(expr);
+    }
     if can_cast(from.sql_type, to, context)
       || (from.sql_type == SqlType::Float8 && to == SqlType::Float4 && self.is_float_literal(expr))
     {
@@ -761,6 +769,26 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     if right_ty.sql_type == SqlType::Unknown {
       let right = self.cast_expr(right, left_ty.sql_type, context)?;
       return Ok((left, right, left_ty.sql_type));
+    }
+    // Polymorphic slots adopt the concrete side's type, mirroring how
+    // PostgreSQL resolves `anyelement` operands to the other input.
+    let left_poly = is_polymorphic(left_ty.sql_type);
+    let right_poly = is_polymorphic(right_ty.sql_type);
+    if left_poly || right_poly {
+      let result = if left_poly && right_poly {
+        SqlType::Text
+      } else if left_poly {
+        right_ty.sql_type
+      } else {
+        left_ty.sql_type
+      };
+      if let Some(ty) = self.plan.expr_ty_li.get_mut(left.index()) {
+        ty.sql_type = result;
+      }
+      if let Some(ty) = self.plan.expr_ty_li.get_mut(right.index()) {
+        ty.sql_type = result;
+      }
+      return Ok((left, right, result));
     }
     if can_cast(left_ty.sql_type, right_ty.sql_type, CastContext::Implicit) {
       let left = self.cast_expr(left, right_ty.sql_type, CastContext::Implicit)?;
@@ -1645,6 +1673,18 @@ fn int_width(ty: SqlType) -> u8 {
     TypeClass::Int128 | TypeClass::Uint128 => 128,
     _ => 0,
   }
+}
+
+/// Whether `ty` is a polymorphic pseudo-type resolved from its counterpart.
+fn is_polymorphic(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Any
+      | SqlType::AnyElement
+      | SqlType::AnyNonArray
+      | SqlType::AnyCompatible
+      | SqlType::AnyCompatibleNonArray
+  )
 }
 
 fn int_signed(ty: SqlType) -> bool {
