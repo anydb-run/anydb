@@ -2,8 +2,8 @@
 //!
 //! Leases and slot watermarks live in `SYS_REPL_*` rows and are persisted with
 //! optimistic Percolator transactions, while snapshot reads resolve at the
-//! explicit MVCC timestamp `ts` and change polling reuses a persistent CDC
-//! client across calls.
+//! explicit MVCC timestamp `ts` and change polling reuses one persistent
+//! `engine/cdc` pipeline across calls.
 
 use core::{
   cell::{Cell, RefCell},
@@ -12,10 +12,12 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, TableId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, EngineKind, TableId, TenantId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, MetaStream, TableMeta, parse_obj_key};
+use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg, Result as CdcResult};
+use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
-  CdcBatch, CdcClient, CdcSource, GcPd, GetReq, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient,
+  CdcEvent, CdcOp, CdcSource, GcPd, GetReq, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient,
   MockCluster, PdClient, ReadMode, TiKvClient,
 };
 use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, Result};
@@ -24,20 +26,46 @@ use hio::time::sleep;
 
 use crate::engine::{CatalogDirectory, DEFAULT_SCHEMA_ID};
 
-/// Persistent CDC consumer shared across `poll()` ticks.
+/// Persistent shared CDC pipeline reused across `poll()` ticks.
 enum EmbedCdc {
   /// In-memory mock CDC stream.
-  Mock(Box<CdcClient<MockCluster>>),
+  Mock(Box<CdcPipeline<MockCluster>>),
   /// Real gRPC TiCDC stream.
-  Grpc(Box<CdcClient<GrpcCdcSource>>),
+  Grpc(Box<CdcPipeline<GrpcCdcSource>>),
 }
 
 impl EmbedCdc {
-  async fn poll(&mut self) -> anydb_kv::KvResult<CdcBatch> {
+  async fn poll(&mut self) -> CdcResult<CdcChangeBatch> {
     match self {
-      Self::Mock(client) => client.poll().await,
-      Self::Grpc(client) => client.poll().await,
+      Self::Mock(pipeline) => pipeline.poll().await,
+      Self::Grpc(pipeline) => pipeline.poll().await,
     }
+  }
+}
+
+/// Projects one shared `engine/cdc` change batch onto the publisher contract.
+fn into_change_batch(batch: CdcChangeBatch) -> ChangeBatch {
+  let event_li = batch
+    .change_li
+    .into_iter()
+    .map(|change| CdcEvent {
+      start_ts: change.start_ts.get(),
+      commit_ts: change.commit_ts.get(),
+      op: match (change.op, change.old_value.is_some()) {
+        (ChangeOp::Delete, _) => CdcOp::Delete,
+        (ChangeOp::Put, true) => CdcOp::Update,
+        (ChangeOp::Put, false) => CdcOp::Insert,
+      },
+      key: change.key,
+      value: change.value.unwrap_or_default(),
+      old_value: change.old_value,
+      txn_source: u64::from(change.origin.txn_source()),
+    })
+    .collect();
+  ChangeBatch {
+    event_li,
+    meta_li: Vec::new(),
+    resolved_ts: batch.resolved_ts.get(),
   }
 }
 
@@ -127,23 +155,16 @@ impl EmbedReplBackend {
   }
 
   fn open_cdc(&self, start_ts: u64) -> EmbedCdc {
+    let cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(start_ts));
     if let Some(client) = &self.real_client {
       let src =
         GrpcCdcSource::new(client.grpc_channel(), client.cluster_id()).with_kv(client.clone());
-      EmbedCdc::Grpc(Box::new(CdcClient::subscribe(
-        src,
-        self.keyspace.clone(),
-        start_ts,
-        true,
-        true,
-      )))
+      EmbedCdc::Grpc(Box::new(CdcPipeline::new(src, self.keyspace.clone(), cfg)))
     } else {
-      EmbedCdc::Mock(Box::new(CdcClient::subscribe(
+      EmbedCdc::Mock(Box::new(CdcPipeline::new(
         self.cluster.clone(),
         self.keyspace.clone(),
-        start_ts,
-        true,
-        true,
+        cfg,
       )))
     }
   }
@@ -230,7 +251,7 @@ impl ReplBackend for EmbedReplBackend {
     };
     let polled = client.poll().await;
     *self.cdc.borrow_mut() = Some(client);
-    let batch = polled.map_err(backend)?;
+    let batch = into_change_batch(polled.map_err(backend)?);
     if batch.resolved_ts > self.last_tso.get() {
       self.last_tso.set(batch.resolved_ts);
     }

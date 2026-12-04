@@ -30,6 +30,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod error;
+mod heap;
 mod pipeline;
 mod safepoint;
 mod watch;
@@ -39,11 +40,12 @@ pub const TICDC_VERSION: &str = anydb_kv::TICDC_VERSION;
 
 pub use anydb_kv::OldValueCache;
 pub use error::{Error, Result};
+pub use heap::{HeapEntry, ResolvedHeap};
 pub use pipeline::{
   CdcChange, CdcChangeBatch, CdcPipeline, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, PipelineCfg,
   origin_of,
 };
-pub use safepoint::{SAFE_POINT_TTL_S, SafePointRegistration, service_id};
+pub use safepoint::{SAFE_POINT_TTL_S, SafePointRegistration, service_id, service_id_wide};
 pub use watch::{
   ChangeWatcher, WatchEvent, WatchId, WatchKind, WatchReport, WatchScope, WatchSourceEvent,
 };

@@ -82,6 +82,7 @@ dependencies = [
  "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
+ "anydb_cdc",
  "anydb_ddl",
  "anydb_engine_spi",
  "anydb_exec",
@@ -631,7 +632,9 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
+ "anydb_cdc",
  "anydb_ddl",
+ "anydb_engine_spi",
  "anydb_fdl",
  "anydb_kv",
  "anydb_kv_proto",

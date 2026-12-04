@@ -17,6 +17,15 @@ pub const SAFE_POINT_TTL_S: i64 = 60;
 /// Builds the standard CDC service identifier of one keyspace slot.
 #[must_use]
 pub fn service_id(keyspace_id: u32, engine: EngineKind, slot: u16) -> Vec<u8> {
+  service_id_wide(keyspace_id, engine, u64::from(slot))
+}
+
+/// Builds the standard CDC service identifier of a wide (64-bit) slot key.
+///
+/// PostgreSQL slot identities are 64-bit hashes, so they cannot share the
+/// 16-bit slot field the other engines use without risking a collision.
+#[must_use]
+pub fn service_id_wide(keyspace_id: u32, engine: EngineKind, slot: u64) -> Vec<u8> {
   format!("anydb_ks{keyspace_id}_{engine}_slot_{slot}").into_bytes()
 }
 

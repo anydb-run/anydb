@@ -3,8 +3,8 @@
 //! TiKV delivers the data change feed and the `SYS_META_OBJ` / `SYS_DDL_JOB`
 //! metadata feed through independent region streams. Mode A `TRUNCATE` only
 //! moves a catalog pointer, so its row changes never appear in the table data
-//! stream. Merging both into one heap restores the single total order the
-//! PostgreSQL subscriber expects.
+//! stream. Merging both into one heap restores the single total order every
+//! replication sink expects.
 
 use core::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -40,7 +40,7 @@ impl<T: Eq> Ord for HeapEntry<T> {
   }
 }
 
-/// Ordered buffer in front of the publisher.
+/// Ordered buffer in front of a replication sink.
 #[derive(Debug)]
 pub struct ResolvedHeap<T> {
   heap: BinaryHeap<HeapEntry<T>>,

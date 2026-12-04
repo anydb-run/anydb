@@ -31,7 +31,6 @@ struct MockState {
   table_map: HashMap<(i64, u64), TableMeta>,
   batch_li: VecDeque<ChangeBatch>,
   checkpoint_li: Vec<u64>,
-  read_map: HashMap<Vec<u8>, Vec<u8>>,
   safe_li: Vec<SafePointRecord>,
   tso: u64,
   lsn: u64,
@@ -55,10 +54,6 @@ impl MockBackend {
 
   fn push_batch(&self, batch: ChangeBatch) {
     self.inner.borrow_mut().batch_li.push_back(batch);
-  }
-
-  fn set_read(&self, key: Vec<u8>, raw: Vec<u8>) {
-    self.inner.borrow_mut().read_map.insert(key, raw);
   }
 
   fn set_tso(&self, ts: u64) {
@@ -144,8 +139,8 @@ impl ReplBackend for MockBackend {
     Ok(state.batch_li.pop_front())
   }
 
-  async fn read_at(&self, key: &[u8], _ts: u64) -> Result<Option<Vec<u8>>> {
-    Ok(self.inner.borrow().read_map.get(key).cloned())
+  async fn read_at(&self, _key: &[u8], _ts: u64) -> Result<Option<Vec<u8>>> {
+    Ok(None)
   }
 
   async fn table(&self, phys_table_id: i64, scope_id: Option<u64>) -> Result<Option<TableMeta>> {
@@ -298,11 +293,24 @@ fn publisher_emits_type_relation_and_old_tuple() {
   let insert_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
   let update_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
   let delete_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
-  backend.set_read(key.clone(), delete_row.clone());
   backend.push_batch(ChangeBatch {
     event_li: vec![
-      cdc_event(100, 10, CdcOp::Insert, key.clone(), insert_row, None),
-      cdc_event(200, 20, CdcOp::Update, key.clone(), update_row, None),
+      cdc_event(
+        100,
+        10,
+        CdcOp::Insert,
+        key.clone(),
+        insert_row.clone(),
+        None,
+      ),
+      cdc_event(
+        200,
+        20,
+        CdcOp::Update,
+        key.clone(),
+        update_row,
+        Some(insert_row),
+      ),
       cdc_event(300, 30, CdcOp::Delete, key, Vec::new(), Some(delete_row)),
     ],
     meta_li: Vec::new(),

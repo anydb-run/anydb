@@ -9,7 +9,8 @@
 
 use core::{future::Future, str::FromStr};
 
-use anydb_base::{Oid, OidMap, OwnedDatum, SqlType};
+use anydb_base::{EngineKind, Oid, OidMap, OwnedDatum, SqlType, Tso};
+use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSourceSpi};
 use anydb_pg_net::{Error as NetError, OwnedReplMsg, PgReplClient, ReplCfg};
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, DecodeBuf, DynamicOidMap, OldTuple, PgLsn, PgOutputColumn, PgOutputMsg,
@@ -23,6 +24,7 @@ use ihash::{HashMap, HashMapExt};
 use crate::{
   error::{Error, Result},
   lsn::{LsnTsoCodec, lsn_text},
+  source::{PgReplSource, REPL_INBOUND_SOURCE, REPL_SOURCE_TAG},
 };
 
 /// Whether a publisher rejection reports that it requires TLS.
@@ -31,12 +33,6 @@ fn reports_tls_required(message: &str) -> bool {
     .iter()
     .any(|hint| message.contains(hint))
 }
-
-/// Low eight bits written by every replication-originated transaction.
-///
-/// TiKV's CDC drops events whose `txn_source & 0xFF != 0` when loop filtering is
-/// on, which is what keeps two-way replication from echoing forever.
-pub const REPL_INBOUND_SOURCE: u64 = 1;
 
 /// Wire character of `REPLICA IDENTITY FULL`.
 const REPLICA_IDENTITY_FULL: u8 = b'f';
@@ -460,13 +456,24 @@ impl InboundState {
     self.relation_map.get(&rel_id)
   }
 
-  /// Applies one `pgoutput` message.
+  /// Applies one `pgoutput` message with the default replica source tag.
   pub async fn apply<S: InboundSink>(&mut self, raw: &[u8], sink: &mut S) -> Result<()> {
+    self.apply_with_tag(raw, sink, REPL_SOURCE_TAG).await
+  }
+
+  /// Applies one `pgoutput` message, tagging every write with `tag`.
+  pub async fn apply_with_tag<S: InboundSink>(
+    &mut self,
+    raw: &[u8],
+    sink: &mut S,
+    tag: u8,
+  ) -> Result<()> {
+    let txn_source = u64::from(tag);
     let message = PgOutputMsg::parse_in_stream(self.version, self.streaming_xid.is_some(), raw)
       .map_err(|err| Error::Protocol(err.to_string()))?;
     match message {
       PgOutputMsg::Begin { .. } => {
-        sink.begin(REPL_INBOUND_SOURCE).await?;
+        sink.begin(txn_source).await?;
       }
       PgOutputMsg::Commit {
         commit_lsn,
@@ -540,7 +547,7 @@ impl InboundState {
       }
       PgOutputMsg::StreamStart { xid, .. } => {
         self.streaming_xid = Some(xid);
-        sink.begin(REPL_INBOUND_SOURCE).await?;
+        sink.begin(txn_source).await?;
       }
       PgOutputMsg::StreamStop => {
         // The transaction boundary arrives as `StreamCommit`.
@@ -553,7 +560,7 @@ impl InboundState {
       }
       // `BeginPrepare` opens the prepared transaction; `Prepare` closes it.
       PgOutputMsg::BeginPrepare { .. } => {
-        sink.begin(REPL_INBOUND_SOURCE).await?;
+        sink.begin(txn_source).await?;
       }
       PgOutputMsg::Prepare { xid, gid, .. } | PgOutputMsg::StreamPrepare { xid, gid, .. } => {
         sink.prepare(xid, gid).await?;
@@ -1089,8 +1096,34 @@ impl PgReplSubscriber {
         Either::Right(Err(err)) => return Err(Error::Backend(err.to_string())),
       };
       match message {
-        OwnedReplMsg::XLogData { data, .. } => {
-          self.state.apply(&data, sink).await?;
+        OwnedReplMsg::XLogData {
+          data,
+          wal_start,
+          wal_end,
+          ..
+        } => {
+          let start_ts = LsnTsoCodec::lsn_to_commit_ts(wal_start)?;
+          let commit_ts = LsnTsoCodec::lsn_to_commit_ts(wal_end)?;
+          let record = LogicalMutation {
+            op: ChangeOp::Put,
+            key: &[],
+            value: Some(&data),
+            old_value: None,
+            start_ts: Tso::new(start_ts),
+            commit_ts: Tso::new(commit_ts),
+            origin: CdcOrigin::Replica(REPL_SOURCE_TAG),
+          };
+          let mutation_li = [record];
+          let batch = LogicalBatch {
+            engine: EngineKind::Pg,
+            resolved_ts: Tso::new(commit_ts),
+            mutation_li: &mutation_li,
+          };
+          let mut source = PgReplSource::new(&mut self.state, &mut *sink);
+          source
+            .apply_batch(&batch, abort)
+            .await
+            .map_err(|err| Error::Backend(err.to_string()))?;
         }
         OwnedReplMsg::PrimaryKeepalive {
           reply_requested, ..

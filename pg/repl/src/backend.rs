@@ -189,12 +189,16 @@ pub trait ReplBackend: Clone {
   /// offline export), because the publisher answers it by finishing the
   /// `CopyBoth` stream.
   ///
-  /// The implementation must request `extra_op_old_value` and
-  /// `filter_loop = true`, and must merge `SYS_META_OBJ` / `SYS_DDL_JOB`
-  /// changes into `meta_li`.
+  /// A production implementation drives the shared `anydb_cdc` pipeline, which
+  /// requests `extra_op_old_value` and `filter_loop = true`; it only has to
+  /// merge `SYS_META_OBJ` / `SYS_DDL_JOB` invalidation into `meta_li`.
   fn poll(&mut self, checkpoint_ts: u64) -> impl Future<Output = Result<Option<ChangeBatch>>>;
 
-  /// Reads a row value at `ts`, used to recover a cold `OldValue`.
+  /// Reads a row value at `ts`, used by historical snapshot and diagnostic paths.
+  ///
+  /// The outbound publisher no longer recovers a cold `OldValue` here: the
+  /// shared `engine/cdc` pipeline completes every mutation before the sink
+  /// encodes it.
   fn read_at(&self, key: &[u8], ts: u64) -> impl Future<Output = Result<Option<Vec<u8>>>>;
 
   /// Resolves the table descriptor of one physical template and scope.

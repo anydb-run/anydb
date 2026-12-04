@@ -9,6 +9,7 @@
 
 use core::str::from_utf8;
 
+use anydb_base::EngineKind;
 use anydb_catalog::repl_slot_key;
 use ihash::hash64;
 
@@ -215,12 +216,13 @@ pub fn slot_key(tenant_id: u64, db_id: u64, name: &str) -> Vec<u8> {
   repl_slot_key(tenant_id, db_id, slot_id(name))
 }
 
-/// Namespaced PD service identifier of one slot.
+/// Namespaced PD `ServiceSafePointV2` identifier of one slot.
 ///
-/// The keyspace prefix keeps two keyspaces of one PD cluster from overwriting
-/// each other's service safe point.
+/// Delegates to the shared `engine/cdc` scheme so the keyspace and engine
+/// prefix keeps two keyspaces, or two engines of one keyspace, from
+/// overwriting each other's service safe point.
 pub fn service_id(keyspace_id: u32, slot_id: u64) -> Vec<u8> {
-  format!("anydb_ks{keyspace_id}_slot_{slot_id}").into_bytes()
+  anydb_cdc::service_id_wide(keyspace_id, EngineKind::Pg, slot_id)
 }
 
 /// Safe point requested from PD for a confirmed flush position.

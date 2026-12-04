@@ -20,6 +20,7 @@ all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
 # the PostgreSQL protocol modules today, so they stay behind `pg` until the
 # MariaDB and Oracle executors land.
 pg = [
+  "dep:anydb_cdc",
   "dep:anydb_parser",
   "dep:anydb_plan",
   "dep:anydb_gen",
@@ -81,6 +82,7 @@ zmij = "1.0.23"
 anydb_autoid.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
+anydb_cdc = { workspace = true, optional = true }
 anydb_ddl.workspace = true
 anydb_engine_spi.workspace = true
 anydb_exec = { workspace = true, optional = true }
