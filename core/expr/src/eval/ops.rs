@@ -15,7 +15,7 @@ use anydb_base::{
   parse_array_text_tokens,
 };
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
-use anydb_int::{ExtInt, Int128 as Ext128, Uint128 as ExtU128};
+use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
 use jiff::{
   Span, Timestamp,
@@ -1466,7 +1466,7 @@ const fn integer_type_name(to: SqlType) -> &'static str {
 /// Maps an integer parse failure to PostgreSQL's text-representation error.
 fn integer_text_error(error: anydb_int::ExtIntError, raw: &str, to: SqlType) -> Error {
   match error {
-    anydb_int::ExtIntError::InvalidInput => Error::InvalidText {
+    ExtIntError::InvalidInput => Error::InvalidText {
       ty: integer_type_name(to),
       value: String::from(raw.trim()),
     },
