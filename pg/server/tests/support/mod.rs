@@ -1211,7 +1211,7 @@ pub fn parse_frame(name: &str, sql: &str, oid_li: &[Oid]) -> Vec<u8> {
   fe(&FeMessage::Parse(ParseMessage {
     statement: name,
     query: sql,
-    param_oid_li: oid_li.to_vec(),
+    param_oid_li: oid_li.to_vec().into(),
   }))
 }
 
@@ -1220,9 +1220,9 @@ pub fn bind_frame(portal: &str, stmt: &str) -> Vec<u8> {
   fe(&FeMessage::Bind(BindMessage {
     portal,
     statement: stmt,
-    param_format_li: Vec::new(),
-    param_li: Vec::new(),
-    result_format_li: Vec::new(),
+    param_format_li: Vec::new().into(),
+    param_li: Vec::new().into(),
+    result_format_li: Vec::new().into(),
   }))
 }
 

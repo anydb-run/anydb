@@ -34,13 +34,46 @@ fn be_round_trip(message: BeMessage<'_>) {
 }
 
 #[test]
+fn extended_frames_decode_stay_inline() {
+  let mut buf = Vec::new();
+  FeMessage::Bind(BindMessage {
+    portal: "p1",
+    statement: "s1",
+    param_format_li: vec![FormatCode::Binary, FormatCode::Text].into(),
+    param_li: vec![Some(&b"aa"[..]), None, Some(&b"ccc"[..])].into(),
+    result_format_li: vec![FormatCode::Binary].into(),
+  })
+  .encode(&mut buf)
+  .unwrap();
+  let FeMessage::Bind(bind) = FeMessage::parse_frame(&buf, AuthKind::Password).unwrap() else {
+    panic!("the frame must decode as Bind");
+  };
+  assert!(!bind.param_format_li.spilled(), "formats must stay inline");
+  assert!(!bind.param_li.spilled(), "parameters must stay inline");
+  assert!(!bind.result_format_li.spilled(), "formats must stay inline");
+
+  let mut buf = Vec::new();
+  FeMessage::Parse(ParseMessage {
+    statement: "s1",
+    query: "SELECT $1, $2",
+    param_oid_li: vec![Oid::new(OidMap::INT4), Oid::new(OidMap::INT4)].into(),
+  })
+  .encode(&mut buf)
+  .unwrap();
+  let FeMessage::Parse(parse) = FeMessage::parse_frame(&buf, AuthKind::Password).unwrap() else {
+    panic!("the frame must decode as Parse");
+  };
+  assert!(!parse.param_oid_li.spilled(), "OIDs must stay inline");
+}
+
+#[test]
 fn frontend_round_trip() {
   fe_round_trip(FeMessage::Query { query: "SELECT 1" }, AuthKind::Password);
   fe_round_trip(
     FeMessage::Parse(ParseMessage {
       statement: "s1",
       query: "SELECT $1::int4",
-      param_oid_li: vec![Oid::new(OidMap::INT4)],
+      param_oid_li: vec![Oid::new(OidMap::INT4)].into(),
     }),
     AuthKind::Password,
   );
@@ -48,9 +81,9 @@ fn frontend_round_trip() {
     FeMessage::Bind(BindMessage {
       portal: "p1",
       statement: "s1",
-      param_format_li: vec![FormatCode::Binary],
-      param_li: vec![Some(&[0, 0, 0, 7]), None],
-      result_format_li: vec![],
+      param_format_li: vec![FormatCode::Binary].into(),
+      param_li: vec![Some(&[0_u8, 0, 0, 7][..]), None].into(),
+      result_format_li: vec![].into(),
     }),
     AuthKind::Password,
   );
@@ -418,9 +451,9 @@ fn malformed_frames_never_panic() {
   FeMessage::Bind(BindMessage {
     portal: "",
     statement: "",
-    param_format_li: vec![FormatCode::Text],
-    param_li: vec![Some(b"x"), None],
-    result_format_li: vec![],
+    param_format_li: vec![FormatCode::Text].into(),
+    param_li: vec![Some(&b"x"[..]), None].into(),
+    result_format_li: vec![].into(),
   })
   .encode(&mut buf)
   .unwrap();

@@ -37,8 +37,8 @@ pub use be::{
 };
 pub use error::{ProtoError, Result};
 pub use fe::{
-  AuthKind, BindMessage, CloseMessage, DescribeMessage, ExecuteMessage, FeMessage, ParseMessage,
-  PasswordMessage, SaslInitialResponse, SaslResponse, StatementOrPortal,
+  AuthKind, BindMessage, BindValueList, CloseMessage, DescribeMessage, ExecuteMessage, FeMessage,
+  ParseMessage, PasswordMessage, SaslInitialResponse, SaslResponse, StatementOrPortal,
 };
 pub use frame::FrameDecoder;
 pub use limit::{

@@ -4,6 +4,7 @@ use hio::{
   IoError, IoResult,
   buf::{AsyncReadRent, AsyncWriteRent, BufPool, PooledBuf, Slice, WriteRentExt},
 };
+use hio_buf::IoPair;
 
 /// Buffer that leases blocks from the core buffer pool with heap fallback.
 ///
@@ -107,6 +108,42 @@ impl RecvBuf {
       Self::Heap(buf) => {
         let (res, buf) = io.write_all(buf).await;
         (res, Self::Heap(buf))
+      }
+    }
+  }
+
+  /// Writes both visible prefixes in one vectored submission and hands both
+  /// buffers back.
+  ///
+  /// A pooled block pairs with a heap fallback, because [`IoPair`] accepts any
+  /// two buffer values. The pair reaches the kernel as one `writev` whenever
+  /// the sink accepts it whole, so a frame batch split over two segments
+  /// normally costs one syscall.
+  pub async fn write_pair_all<S: AsyncWriteRent>(
+    first: Self,
+    second: Self,
+    io: &mut S,
+  ) -> (IoResult<()>, Self, Self) {
+    match (first, second) {
+      (Self::Pooled(a), Self::Pooled(b)) => {
+        let (res, _cnt, pair) = io.write_vec_all(IoPair::new(a, b)).await;
+        let (a, b) = pair.into_inner();
+        (res, Self::Pooled(a), Self::Pooled(b))
+      }
+      (Self::Heap(a), Self::Heap(b)) => {
+        let (res, _cnt, pair) = io.write_vec_all(IoPair::new(a, b)).await;
+        let (a, b) = pair.into_inner();
+        (res, Self::Heap(a), Self::Heap(b))
+      }
+      (Self::Pooled(a), Self::Heap(b)) => {
+        let (res, _cnt, pair) = io.write_vec_all(IoPair::new(a, b)).await;
+        let (a, b) = pair.into_inner();
+        (res, Self::Pooled(a), Self::Heap(b))
+      }
+      (Self::Heap(a), Self::Pooled(b)) => {
+        let (res, _cnt, pair) = io.write_vec_all(IoPair::new(a, b)).await;
+        let (a, b) = pair.into_inner();
+        (res, Self::Heap(a), Self::Pooled(b))
       }
     }
   }

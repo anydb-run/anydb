@@ -15,7 +15,7 @@ use core::{
   mem::take,
   time::Duration,
 };
-use std::{collections::VecDeque, rc::Rc};
+use std::{collections::VecDeque, io::ErrorKind, rc::Rc};
 
 use anydb_engine_spi::{
   HandshakeOutcome, IdleParkReq, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
@@ -404,7 +404,20 @@ where
     }
     let handler = Rc::clone(&self.handler);
     let step = match self.idle.try_recv(key, &mut rx) {
-      Ok(0) | Err(_) => InlineStep::Unpark(Vec::new()),
+      // A spurious readiness must not unpark: re-arm the one-shot watch and
+      // leave the connection parked.
+      Err(Error::Io(err)) if err.kind() == ErrorKind::WouldBlock => {
+        let _ = self.idle.rearm(key);
+        InlineStep::Parked
+      }
+      // A clean end of stream closes the parked connection without rehydration.
+      Ok(0) => {
+        if let Some(id) = self.idle.close_key(key) {
+          self.abort_li.remove(&id);
+        }
+        InlineStep::Closed
+      }
+      Err(_) => InlineStep::Unpark(Vec::new()),
       Ok(cnt) => {
         let mut tx = Vec::new();
         let outcome = match self.idle.slot_mut(key) {
@@ -420,11 +433,20 @@ where
                 Ok(written) => off += written,
               }
             }
-            let _ = self.idle.rearm(key);
-            if consumed >= cnt {
-              InlineStep::Parked
+            if off < tx.len() {
+              // A partial response cannot be replayed by the resumed session,
+              // so close instead of leaving the peer with a truncated frame.
+              if let Some(id) = self.idle.close_key(key) {
+                self.abort_li.remove(&id);
+              }
+              InlineStep::Closed
             } else {
-              InlineStep::Unpark(rx[consumed..cnt].to_vec())
+              let _ = self.idle.rearm(key);
+              if consumed >= cnt {
+                InlineStep::Parked
+              } else {
+                InlineStep::Unpark(rx[consumed..cnt].to_vec())
+              }
             }
           }
           InlineOutcome::Unpark => InlineStep::Unpark(rx[..cnt].to_vec()),

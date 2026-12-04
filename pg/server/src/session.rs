@@ -35,6 +35,7 @@ use crate::{
   guc::{self, GUC_OFF, GUC_ON, GucCmd, GucState, ON_CONFLICT_DEFER_AUTOID},
   idle::{IdleTlsMode, ParkPart},
   query::{self, PrepEntry, PrepTable},
+  scratch::WireScratch,
   timeout::{self, TimeoutState},
 };
 
@@ -184,6 +185,8 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   managed_read: bool,
   /// Reusable scratch buffer holding the current inbound frame payload.
   read_buf: Vec<u8>,
+  /// Reusable conversions of the extended query wire values.
+  scratch: WireScratch,
 }
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
@@ -241,6 +244,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       resumed,
       managed_read,
       read_buf: Vec::new(),
+      scratch: WireScratch::new(),
     }
   }
 
@@ -580,7 +584,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let field = FieldDescription::new(ON_CONFLICT_DEFER_AUTOID, SqlType::Text, FormatCode::Text);
     encode::send_row_description(&mut self.conn, slice::from_ref(&field))?;
     let value = self.guc.defer_autoid_text();
-    let row: DataRowFieldList<'_> = Cow::Owned(vec![Some(value.as_bytes())]);
+    let field_li = [Some(value.as_bytes())];
+    let row: DataRowFieldList<'_> = Cow::Borrowed(&field_li);
     encode::send_row_list(&mut self.conn, slice::from_ref(&row))?;
     encode::send_command(&mut self.conn, GucCmd::Show.tag())
   }
@@ -590,16 +595,28 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.skip_until_sync {
       return Ok(Control::Continue);
     }
-    let oid_li: Vec<u32> = param_oid_li.iter().map(|oid| oid.get()).collect();
-    match self.session.parse(stmt, sql, &oid_li).await {
+    self.scratch.load_param_oid(param_oid_li);
+    match self
+      .session
+      .parse(stmt, sql, self.scratch.param_oid())
+      .await
+    {
       Ok(()) => {
-        self.prep.insert(
-          LocalHipStr::from(stmt.to_owned()),
-          PrepEntry {
-            sql: sql.to_owned(),
-            param_oid_li: oid_li,
-          },
-        );
+        // Reusing the existing entry keeps the statement text and OID vector
+        // allocations alive across a client that re-parses the same name.
+        let entry = self
+          .prep
+          .entry(LocalHipStr::from(stmt))
+          .or_insert_with(|| PrepEntry {
+            sql: String::new(),
+            param_oid_li: Vec::new(),
+          });
+        entry.sql.clear();
+        entry.sql.push_str(sql);
+        entry.param_oid_li.clear();
+        entry
+          .param_oid_li
+          .extend_from_slice(self.scratch.param_oid());
         encode::send_be(&mut self.conn, &BeMessage::ParseComplete)?;
         Ok(Control::Continue)
       }
@@ -619,15 +636,18 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.skip_until_sync {
       return Ok(Control::Continue);
     }
-    let format_li: Vec<i16> = param_format_li.iter().map(|code| code.as_i16()).collect();
-    let result_li: Vec<i16> = result_format_li.iter().map(|code| code.as_i16()).collect();
-    let value_li: Vec<Option<Vec<u8>>> = param_li
-      .iter()
-      .map(|value| value.map(<[u8]>::to_vec))
-      .collect();
+    self.scratch.load_format(param_format_li, result_format_li);
+    self.scratch.load_value(param_li);
+    let scratch = &self.scratch;
     match self
       .session
-      .bind(portal, stmt, &format_li, &value_li, &result_li)
+      .bind(
+        portal,
+        stmt,
+        scratch.param_format(),
+        scratch.param_value(),
+        scratch.result_format(),
+      )
       .await
     {
       Ok(()) => {
@@ -646,10 +666,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     match target {
       StatementOrPortal::Statement => match self.session.describe_stmt(name).await {
         Ok((oid_li, field_li)) => {
-          let oid_li: Vec<Oid> = oid_li.into_iter().map(Oid::new).collect();
+          self.scratch.load_oid(&oid_li);
           encode::send_be(
             &mut self.conn,
-            &BeMessage::ParameterDescription(Cow::Owned(oid_li)),
+            &BeMessage::ParameterDescription(Cow::Borrowed(self.scratch.oid())),
           )?;
           send_field_list(&mut self.conn, &field_li)
         }

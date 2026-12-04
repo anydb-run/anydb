@@ -1,6 +1,7 @@
 //! Frontend (client to server) tagged messages.
 
 use anydb_base::Oid;
+use smallvec::SmallVec;
 
 use crate::{
   buf::{Reader, check_param_count, nullable_len, tagged_len, write},
@@ -8,6 +9,16 @@ use crate::{
   limit::MAX_FRAME_LEN,
   oid::FormatCode,
 };
+
+/// Inline capacity of the parameter OID list.
+const PARAM_OID_INLINE: usize = 8;
+/// Inline capacity of the parameter value list.
+const PARAM_VALUE_INLINE: usize = 8;
+/// Inline capacity of a format code list.
+const FORMAT_INLINE: usize = 2;
+
+/// Parameter values of one `Bind` message; `None` is SQL NULL.
+pub type BindValueList<'a> = SmallVec<[Option<&'a [u8]>; PARAM_VALUE_INLINE]>;
 
 /// Which prepared object a `Describe` or `Close` refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +61,9 @@ pub enum AuthKind {
 }
 
 /// `Parse` message.
+///
+/// `param_oid_li` stores up to eight OIDs inline, so the usual
+/// statement carries no heap allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseMessage<'a> {
   /// Prepared statement name, empty for the unnamed statement.
@@ -57,10 +71,13 @@ pub struct ParseMessage<'a> {
   /// SQL text.
   pub query: &'a str,
   /// Parameter type OIDs; zero means infer from the query.
-  pub param_oid_li: Vec<Oid>,
+  pub param_oid_li: SmallVec<[Oid; PARAM_OID_INLINE]>,
 }
 
 /// `Bind` message.
+///
+/// Every list keeps a typical query inline: the format lists hold two entries
+/// and the parameter list eight entries without touching the allocator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindMessage<'a> {
   /// Portal name, empty for the unnamed portal.
@@ -68,11 +85,11 @@ pub struct BindMessage<'a> {
   /// Prepared statement name.
   pub statement: &'a str,
   /// Formats for parameters; empty means all text.
-  pub param_format_li: Vec<FormatCode>,
+  pub param_format_li: SmallVec<[FormatCode; FORMAT_INLINE]>,
   /// Parameter values; `None` is SQL NULL.
-  pub param_li: Vec<Option<&'a [u8]>>,
+  pub param_li: BindValueList<'a>,
   /// Formats for result columns; empty means all text.
-  pub result_format_li: Vec<FormatCode>,
+  pub result_format_li: SmallVec<[FormatCode; FORMAT_INLINE]>,
 }
 
 /// `Describe` message.
@@ -126,7 +143,10 @@ pub struct SaslResponse<'a> {
 }
 
 /// A decoded frontend message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Equality spans message lifetimes: a message decoded from a scratch read
+/// buffer compares equal to one built from longer-lived literals.
+#[derive(Debug, Clone)]
 pub enum FeMessage<'a> {
   /// Simple query.
   Query {
@@ -164,6 +184,59 @@ pub enum FeMessage<'a> {
   SaslInitialResponse(SaslInitialResponse<'a>),
   /// SASL continuation response.
   SaslResponse(SaslResponse<'a>),
+}
+
+impl<'a, 'b> PartialEq<FeMessage<'b>> for FeMessage<'a> {
+  fn eq(&self, other: &FeMessage<'b>) -> bool {
+    match (self, other) {
+      (FeMessage::Query { query: a }, FeMessage::Query { query: b }) => a == b,
+      (FeMessage::Parse(a), FeMessage::Parse(b)) => {
+        a.statement == b.statement
+          && a.query == b.query
+          && a.param_oid_li.as_slice() == b.param_oid_li.as_slice()
+      }
+      (FeMessage::Bind(a), FeMessage::Bind(b)) => {
+        a.portal == b.portal
+          && a.statement == b.statement
+          && a.param_format_li.as_slice() == b.param_format_li.as_slice()
+          && bind_value_eq(&a.param_li, &b.param_li)
+          && a.result_format_li.as_slice() == b.result_format_li.as_slice()
+      }
+      (FeMessage::Describe(a), FeMessage::Describe(b)) => a.target == b.target && a.name == b.name,
+      (FeMessage::Execute(a), FeMessage::Execute(b)) => {
+        a.portal == b.portal && a.max_row == b.max_row
+      }
+      (FeMessage::Close(a), FeMessage::Close(b)) => a.target == b.target && a.name == b.name,
+      (FeMessage::Sync, FeMessage::Sync)
+      | (FeMessage::Flush, FeMessage::Flush)
+      | (FeMessage::Terminate, FeMessage::Terminate)
+      | (FeMessage::CopyDone, FeMessage::CopyDone) => true,
+      (FeMessage::CopyData(a), FeMessage::CopyData(b)) => a == b,
+      (FeMessage::CopyFail { message: a }, FeMessage::CopyFail { message: b }) => a == b,
+      (FeMessage::PasswordMessage(a), FeMessage::PasswordMessage(b)) => a.password == b.password,
+      (FeMessage::SaslInitialResponse(a), FeMessage::SaslInitialResponse(b)) => {
+        a.mechanism == b.mechanism && bind_value_eq_option(a.data, b.data)
+      }
+      (FeMessage::SaslResponse(a), FeMessage::SaslResponse(b)) => a.data == b.data,
+      _ => false,
+    }
+  }
+}
+
+impl Eq for FeMessage<'_> {}
+
+/// Compares two parameter value slices across message lifetimes.
+fn bind_value_eq(a: &[Option<&[u8]>], b: &[Option<&[u8]>]) -> bool {
+  a.len() == b.len() && a.iter().zip(b).all(|(a, b)| bind_value_eq_option(*a, *b))
+}
+
+/// Compares two optional borrowed payloads across message lifetimes.
+fn bind_value_eq_option(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
+  match (a, b) {
+    (Some(a), Some(b)) => a == b,
+    (None, None) => true,
+    _ => false,
+  }
 }
 
 impl<'a> FeMessage<'a> {
@@ -307,7 +380,7 @@ impl<'a> ParseMessage<'a> {
     let query = r.cstr()?;
     let count = check_param_count(r.i16()?, "parameter count")?;
     // Each OID needs four bytes, so cap the reservation by the body remainder.
-    let mut param_oid_li = Vec::with_capacity(count.min(r.remaining() / 4));
+    let mut param_oid_li = SmallVec::with_capacity(count.min(r.remaining() / 4));
     for _ in 0..count {
       param_oid_li.push(Oid::new(r.u32()?));
     }
@@ -338,7 +411,7 @@ impl<'a> BindMessage<'a> {
     let param_format_li = decode_format_li(r)?;
     let count = check_param_count(r.i16()?, "parameter count")?;
     // Each value starts with a four byte length field.
-    let mut param_li = Vec::with_capacity(count.min(r.remaining() / 4));
+    let mut param_li = SmallVec::with_capacity(count.min(r.remaining() / 4));
     for _ in 0..count {
       let value = match nullable_len(r.i32()?, "parameter length")? {
         Some(len) => Some(r.take(len)?),
@@ -465,9 +538,9 @@ impl<'a> SaslInitialResponse<'a> {
   }
 }
 
-fn decode_format_li<'a>(r: &mut Reader<'a>) -> Result<Vec<FormatCode>> {
+fn decode_format_li<'a>(r: &mut Reader<'a>) -> Result<SmallVec<[FormatCode; FORMAT_INLINE]>> {
   let count = check_param_count(r.i16()?, "format count")?;
-  let mut format_li = Vec::with_capacity(count.min(r.remaining() / 2));
+  let mut format_li = SmallVec::with_capacity(count.min(r.remaining() / 2));
   for _ in 0..count {
     let code = r.i16()?;
     format_li.push(FormatCode::from_i16(code).ok_or(ProtoError::BadValue("format code"))?);

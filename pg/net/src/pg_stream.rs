@@ -7,8 +7,10 @@
 //! and no write buffer at all.
 //!
 //! Writes accumulate in one pooled byte buffer and drain in one `write_all`
-//! when the batch crosses [`StreamCfg::flush_threshold`]. The block returns to
-//! the pool as soon as the flush leaves it empty.
+//! when the batch crosses [`StreamCfg::flush_threshold`]. A batch that outgrows
+//! that block opens a second one instead of copying, and both drain through one
+//! `hio_buf::IoPair` vectored submission. The blocks return to the pool as soon
+//! as the flush leaves them empty.
 //!
 //! An idle wait first parks on [`AsyncReadable::readable`], so a timeout
 //! wrapper cancels only the readiness wait. A cancelled `io.read` would lose
@@ -97,8 +99,13 @@ pub struct PgStream<S> {
   rbuf: Option<RecvBuf>,
   /// Offset of the first unconsumed byte of `rbuf`.
   rpos: usize,
-  /// Frames queued for the next flush; `None` while nothing is pending.
+  /// First segment of frames queued for the next flush; `None` while nothing
+  /// is pending.
   wbuf: Option<RecvBuf>,
+  /// Second segment of the pending batch; `None` until a frame no longer fits
+  /// the first segment, at which point both segments drain through one
+  /// vectored write.
+  wbuf_b: Option<RecvBuf>,
   /// Channel tuning.
   cfg: StreamCfg,
   /// Set when a cancelled transfer lost buffered bytes.
@@ -124,6 +131,7 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
       rbuf: None,
       rpos: 0,
       wbuf: None,
+      wbuf_b: None,
       cfg,
       poisoned: Cell::new(false),
     }
@@ -140,6 +148,7 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
       rbuf: Some(rbuf),
       rpos: 0,
       wbuf: None,
+      wbuf_b: None,
       cfg,
       poisoned: Cell::new(false),
     }
@@ -169,10 +178,18 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
     &self.pool
   }
 
-  /// Bytes queued for the next flush.
+  /// Bytes queued for the next flush across both segments.
   #[inline]
   pub fn pending_out(&self) -> usize {
-    self.wbuf.as_ref().map_or(0, RecvBuf::len)
+    self.wbuf.as_ref().map_or(0, RecvBuf::len) + self.wbuf_b.as_ref().map_or(0, RecvBuf::len)
+  }
+
+  /// Write segments currently queued for the next flush.
+  ///
+  /// A value of two means the next flush takes the vectored path.
+  #[inline]
+  pub fn write_segment_cnt(&self) -> usize {
+    usize::from(self.wbuf.is_some()) + usize::from(self.wbuf_b.is_some())
   }
 
   /// Channel tuning actually in effect.
@@ -301,8 +318,10 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
     }
     let len = u32::try_from(len).map_err(|_| Error::FrameTooLarge(total, self.cfg.max_frame))?;
     self.reserve_out(total);
-    let Some(wbuf) = self.wbuf.as_mut() else {
-      return Err(Error::Cancelled);
+    // `reserve_out` guarantees the tail segment holds the whole frame.
+    let wbuf = match self.wbuf_b.as_mut() {
+      Some(second) => second,
+      None => self.wbuf.as_mut().ok_or(Error::Cancelled)?,
     };
     wbuf.push(&[tag]);
     wbuf.push(&len.to_be_bytes());
@@ -326,7 +345,10 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
 
   /// Writes every queued frame to the transport.
   ///
-  /// A successful flush returns the pooled block to the pool immediately.
+  /// A batch that overflowed the first segment drains both segments through
+  /// one `hio_buf::IoPair` vectored submission; a single-segment batch keeps
+  /// the plain write. A successful flush returns the pooled blocks to the pool
+  /// immediately.
   ///
   /// # Errors
   ///
@@ -335,23 +357,26 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
   /// the channel, because a partial write may have reached the peer.
   pub async fn flush(&mut self) -> Result<()> {
     self.ensure_live()?;
-    let Some(buf) = self.wbuf.take() else {
+    let Some(first) = self.wbuf.take() else {
       return Ok(());
     };
-    if buf.is_empty() {
+    let second = self.wbuf_b.take();
+    if first.is_empty() && second.as_ref().is_none_or(RecvBuf::is_empty) {
       return Ok(());
     }
     let poisoned = &self.poisoned;
-    let (res, buf) = {
+    let res = {
       let mut guard = TransferGuard {
         poisoned,
         done: false,
       };
-      let out = buf.write_all(&mut self.io).await;
+      let out = match second {
+        Some(second) => RecvBuf::write_pair_all(first, second, &mut self.io).await.0,
+        None => first.write_all(&mut self.io).await.0,
+      };
       guard.done = true;
       out
     };
-    drop(buf);
     if res.is_err() {
       self.poisoned.set(true);
     }
@@ -541,20 +566,30 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
     reserve_recv(rbuf, pool, *cfg, rpos, want);
   }
 
-  /// Ensures the write buffer can accept `need` more bytes.
+  /// Ensures the tail write segment can accept `need` more bytes.
+  ///
+  /// The first segment absorbs frames until one no longer fits while it holds
+  /// bytes; that frame opens the second segment, so a large batch never copies
+  /// the first segment into a grown buffer. Once the second segment exists it
+  /// is the only append target and grows in place by moving its own bytes.
   fn reserve_out(&mut self, need: usize) {
-    let len = self.pending_out();
-    if let Some(wbuf) = self.wbuf.as_ref()
-      && wbuf.cap() - len >= need
-    {
+    if let Some(second) = self.wbuf_b.as_mut() {
+      grow_segment(second, &self.pool, self.cfg, need);
       return;
     }
-    let target = len.saturating_add(need).max(initial_size(self.cfg));
-    let mut next = RecvBuf::alloc(&self.pool, target);
-    if let Some(wbuf) = self.wbuf.as_ref() {
-      next.push(&wbuf.as_slice()[..len]);
+    match self.wbuf.as_mut() {
+      Some(first) if first.cap().saturating_sub(first.len()) >= need => {}
+      Some(first) if first.is_empty() => {
+        *first = RecvBuf::alloc(&self.pool, need.max(initial_size(self.cfg)));
+      }
+      Some(_) => {
+        let second = RecvBuf::alloc(&self.pool, need.max(initial_size(self.cfg)));
+        self.wbuf_b = Some(second);
+      }
+      None => {
+        self.wbuf = Some(RecvBuf::alloc(&self.pool, need.max(initial_size(self.cfg))));
+      }
     }
-    self.wbuf = Some(next);
   }
 
   /// Reads the big-endian `u32` at `pos`; the caller guarantees four bytes.
@@ -735,6 +770,18 @@ fn reserve_recv(
   let mut next = RecvBuf::alloc(pool, target);
   next.push(&buf.as_slice()[..len]);
   *rbuf = Some(next);
+}
+
+/// Grows `buf` in place so its spare capacity holds `need` more bytes.
+fn grow_segment(buf: &mut RecvBuf, pool: &BufPool, cfg: StreamCfg, need: usize) {
+  let len = buf.len();
+  if buf.cap().saturating_sub(len) >= need {
+    return;
+  }
+  let target = len.saturating_add(need).max(initial_size(cfg));
+  let mut next = RecvBuf::alloc(pool, target);
+  next.push(&buf.as_slice()[..len]);
+  *buf = next;
 }
 
 /// Size of the first pooled block.

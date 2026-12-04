@@ -36,6 +36,7 @@ mod error;
 mod guc;
 mod idle;
 mod query;
+mod scratch;
 mod server;
 mod session;
 mod startup;
