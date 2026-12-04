@@ -1,6 +1,6 @@
 //! PostgreSQL `to_char` templates for temporal and numeric values.
 
-use anydb_base::SqlType;
+use anydb_base::{Datum, SqlType};
 use anydb_expr::{Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, eval_row};
 
 fn eval_text(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId) -> Result<String, Error> {
@@ -94,8 +94,5 @@ fn null_arguments_stay_null() {
   ];
   let ir = ExprIr::new(&node_li, &[ExprId(0), ExprId(1)]);
   let ctx = EvalCtx::new(&[], &[]);
-  assert_eq!(
-    eval_row(&ir, ExprId(2), &ctx).unwrap(),
-    anydb_base::Datum::Null
-  );
+  assert_eq!(eval_row(&ir, ExprId(2), &ctx).unwrap(), Datum::Null);
 }
