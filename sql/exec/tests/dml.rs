@@ -12,9 +12,9 @@ use anydb_catalog::{
 };
 use anydb_exec::{
   AnalyzeExec, AutoIdCache, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat, CopyFromExec,
-  DataRow, DeleteCfg, DeleteExec, ExecContext, InsertCfg, InsertExec, MergeActionSpec, MergeCfg,
-  MergeExec, MergeWhen, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateCfg, UpdateExec,
-  ValuesExec, copy_to_text, decode_analyze_resp, deferred_auto_id, parse_copy,
+  DataRow, DeleteCfg, DeleteExec, Error, ExecContext, InsertCfg, InsertExec, MergeActionSpec,
+  MergeCfg, MergeExec, MergeWhen, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateCfg,
+  UpdateExec, ValuesExec, copy_to_text, decode_analyze_resp, deferred_auto_id, parse_copy,
   reject_copy_from_system, stats_key, validate_timeout_set,
 };
 use anydb_index::Handle;
@@ -272,7 +272,7 @@ fn tenant_ceiling_rejects_child_set() {
   assert_eq!(zero.sqlstate(), "42501");
 
   let error = reject_copy_from_system::<NoopSysViewProvider>(9005, "pg_billing_current", |_| {
-    Err(anydb_exec::Error::SysView {
+    Err(Error::SysView {
       sqlstate: "42501",
       message: String::from("virtual system relations are read-only"),
     })
