@@ -1,6 +1,6 @@
 //! Backend abstraction shared by the real TiKV client and the mock cluster.
 
-use std::time::Instant;
+use std::{collections::BTreeSet, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{coprocessor::KeyRange, tipb::FieldType};
@@ -548,6 +548,53 @@ pub trait KvClient: KvIdentity {
     let _ = (start, end);
     async { Ok(()) }
   }
+
+  /// Number of distinct regions covering the routing probe.
+  ///
+  /// The probe is keyed by logical mutations, so the default packs every key
+  /// and counts the regions the backend routes the whole range through.
+  /// Returns `usize::MAX` when routing is unknown so the caller can warm it
+  /// through PD first. A backend with an authoritative cache overrides the
+  /// walk to answer in one pass.
+  fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {
+    if route_li.is_empty() {
+      return usize::MAX;
+    }
+    let mut begin: Option<Vec<u8>> = None;
+    let mut end: Option<Vec<u8>> = None;
+    for entry in route_li {
+      let physical = self.keyspace().pack_key(&entry.key);
+      if begin.as_ref().is_none_or(|cur| physical < *cur) {
+        begin = Some(physical.clone());
+      }
+      if end.as_ref().is_none_or(|cur| physical >= *cur) {
+        end = Some(physical);
+      }
+    }
+    let (Some(begin), Some(mut end)) = (begin, end) else {
+      return usize::MAX;
+    };
+    end.push(0);
+    let id_set: BTreeSet<u64> = self
+      .route(&begin, &end)
+      .into_iter()
+      .map(|route| route.region_id)
+      .collect();
+    if id_set.is_empty() {
+      usize::MAX
+    } else {
+      id_set.len().max(1)
+    }
+  }
+
+  /// Warms routing metadata for the probe and reports the region count.
+  ///
+  /// The default backend is complete by construction, so it answers directly;
+  /// clients that resolve regions through PD override the walk.
+  fn warm_region_cnt(&self, route_li: &[MutationEntry]) -> impl Future<Output = KvResult<usize>> {
+    let cnt = self.region_cnt(route_li);
+    async move { Ok(cnt) }
+  }
 }
 
 /// Backend selected at connect time.
@@ -719,6 +766,20 @@ impl KvClient for KvBackend {
     match self {
       Self::TiKv(client) => client.warm_range(start, end).await,
       Self::Mock(client) => client.warm_range(start, end).await,
+    }
+  }
+
+  fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {
+    match self {
+      Self::TiKv(client) => client.region_cnt(route_li),
+      Self::Mock(client) => client.region_cnt(route_li),
+    }
+  }
+
+  async fn warm_region_cnt(&self, route_li: &[MutationEntry]) -> KvResult<usize> {
+    match self {
+      Self::TiKv(client) => client.warm_region_cnt(route_li).await,
+      Self::Mock(client) => client.warm_region_cnt(route_li).await,
     }
   }
 }

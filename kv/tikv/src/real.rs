@@ -2328,6 +2328,14 @@ impl KvClient for TiKvClient {
     }
     out
   }
+
+  fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {
+    TiKvClient::region_cnt(self, route_li)
+  }
+
+  async fn warm_region_cnt(&self, route_li: &[MutationEntry]) -> KvResult<usize> {
+    TiKvClient::warm_region_cnt(self, route_li).await
+  }
 }
 
 impl TiKvClient {

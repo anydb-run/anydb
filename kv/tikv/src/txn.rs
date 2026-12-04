@@ -22,7 +22,7 @@ use xor_filter::FastLocalBloom;
 use crate::{
   backend::{
     BufferGetReq, CheckTxnStatusReq, CommitReq, FlushReq, ForceLockResult, GetReq, HeartbeatReq,
-    KvClient, KvIdentity, PessimisticReq, PrewriteReq, PrewriteResp, RollbackReq, ScanReq,
+    KvClient, PessimisticReq, PrewriteReq, PrewriteResp, RollbackReq, ScanReq,
   },
   error::{KvError, KvResult},
   keyspace::KeyspaceCodec,
@@ -595,25 +595,28 @@ impl TxnState {
   }
 }
 
-/// Real gRPC-backed transaction.
-pub struct TiKvTxn {
+/// gRPC-backed transaction state machine.
+///
+/// The client is a type parameter so the same state machine runs over the real
+/// [`TiKvClient`] transport and over a deterministic mock RPC driver in tests.
+pub struct TiKvTxn<C: KvClient + Clone + 'static = TiKvClient> {
   state: TxnState,
-  client: TiKvClient,
+  client: C,
   keyspace_id: KeyspaceId,
   budget: TimeoutBudget,
   heartbeat: Option<AbortSource>,
   async_commit_offset_ms: u64,
 }
 
-impl TiKvTxn {
-  /// Starts a transaction against a real cluster, allocating TSO when `start_ts` is zero.
-  pub async fn begin(client: TiKvClient, cfg: TxnCfg, budget: TimeoutBudget) -> KvResult<Self> {
+impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
+  /// Starts a transaction over `client`, allocating TSO when `start_ts` is zero.
+  pub async fn begin(client: C, cfg: TxnCfg, budget: TimeoutBudget) -> KvResult<Self> {
     Self::begin_at(client, cfg, budget, 0).await
   }
 
   /// Starts a transaction at an explicit `start_ts` (or allocates TSO when `start_ts == 0`).
   pub async fn begin_at(
-    client: TiKvClient,
+    client: C,
     cfg: TxnCfg,
     budget: TimeoutBudget,
     start_ts: u64,
@@ -1110,6 +1113,22 @@ impl TiKvTxn {
     let plan = CommitPlan::select(flushed, region_cnt, total);
     let one_pc = plan.one_pc && lock_covered;
     let async_commit = plan.async_commit;
+    // A read-only pessimistic lock (`SELECT ... FOR UPDATE`) has no prewrite
+    // mutation, so a two-phase commit never commits it. Without an explicit
+    // pessimistic rollback the lock would survive the commit until its lease
+    // expires (and `Drop` skips it once `committed` is set). Keep the lock
+    // through phase two and release it as part of the commit cleanup.
+    let unmutated_lock_li: Vec<Vec<u8>> = if one_pc {
+      Vec::new()
+    } else {
+      self
+        .state
+        .lock_li
+        .iter()
+        .filter(|key| !key_li.iter().any(|written| written == *key))
+        .cloned()
+        .collect()
+    };
     let secondary_li: Vec<Vec<u8>> = if async_commit {
       key_li
         .iter()
@@ -1178,6 +1197,7 @@ impl TiKvTxn {
       }
     };
     if resp.already_committed_ts != 0 {
+      self.release_unmutated_lock_li(&unmutated_lock_li).await;
       self.state.committed = true;
       self.stop_heartbeat();
       return Ok(CommitOutcome {
@@ -1233,6 +1253,7 @@ impl TiKvTxn {
       })
       .is_ok()
       {
+        self.release_unmutated_lock_li(&unmutated_lock_li).await;
         self.state.committed = true;
         self.stop_heartbeat();
         return Ok(CommitOutcome {
@@ -1251,6 +1272,7 @@ impl TiKvTxn {
       // secondaries of an unknown or already-committed primary; active locks are
       // resolved safely via `CheckTxnStatus` on contention.
       if let Some(verified_ts) = self.probe_primary_commit_ts(&primary, commit_ts).await {
+        self.release_unmutated_lock_li(&unmutated_lock_li).await;
         self.state.committed = true;
         self.stop_heartbeat();
         return Ok(CommitOutcome {
@@ -1258,14 +1280,27 @@ impl TiKvTxn {
           kind,
         });
       }
+      self.release_unmutated_lock_li(&unmutated_lock_li).await;
       self.state.rolled_back = true;
       self.state.clear_state();
       self.stop_heartbeat();
       return Err(err);
     }
+    self.release_unmutated_lock_li(&unmutated_lock_li).await;
     self.state.committed = true;
     self.stop_heartbeat();
     Ok(CommitOutcome { commit_ts, kind })
+  }
+
+  /// Releases read-only pessimistic locks that have no prewrite mutation.
+  ///
+  /// Best effort: cleanup must not turn a finished transaction into an error,
+  /// and `Drop` never releases locks once `committed`/`rolled_back` is set.
+  async fn release_unmutated_lock_li(&mut self, key_li: &[Vec<u8>]) {
+    if key_li.is_empty() {
+      return;
+    }
+    let _ = self.pessimistic_rollback(key_li).await;
   }
 
   /// Probes the primary key read-only to confirm whether a commit already landed.
@@ -1410,7 +1445,7 @@ impl TiKvTxn {
   }
 }
 
-impl Drop for TiKvTxn {
+impl<C: KvClient + Clone + 'static> Drop for TiKvTxn<C> {
   fn drop(&mut self) {
     self.stop_heartbeat();
     if !self.state.is_active() {
@@ -2024,7 +2059,7 @@ pub trait TxnView {
   fn lock_key(&mut self, key: &[u8]) -> KvResult<()>;
 }
 
-impl TxnView for TiKvTxn {
+impl<C: KvClient + Clone + 'static> TxnView for TiKvTxn<C> {
   fn start_ts(&self) -> u64 {
     TiKvTxn::start_ts(self)
   }

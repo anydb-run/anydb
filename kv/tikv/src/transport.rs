@@ -34,7 +34,7 @@ use crate::{
   pd::{PdClient, TsoBatcher},
   real::TiKvClient,
   region::{LocalRegionCache, RegionMeta, SingleFlight},
-  txn::{TiKvTxn, TxnCfg},
+  txn::{MutationEntry, TiKvTxn, TxnCfg},
   usage::RpcUsage,
 };
 
@@ -667,6 +667,14 @@ impl KvClient for KeyspaceHandle {
 
   async fn warm_range(&self, start: &[u8], end: &[u8]) -> KvResult<()> {
     self.client.warm_range(start, end).await
+  }
+
+  fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {
+    self.client.region_cnt(route_li)
+  }
+
+  async fn warm_region_cnt(&self, route_li: &[MutationEntry]) -> KvResult<usize> {
+    self.client.warm_region_cnt(route_li).await
   }
 }
 

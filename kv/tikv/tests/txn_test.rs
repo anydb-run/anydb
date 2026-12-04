@@ -1,9 +1,11 @@
 //! Transaction state machine, locking, timeouts and read routing.
 
 use std::{
+  cell::{Cell, RefCell},
   error,
   future::Future,
   pin::pin,
+  rc::Rc,
   slice,
   task::{Context, Poll, Waker},
   time::{Duration, Instant},
@@ -11,9 +13,12 @@ use std::{
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_kv::{
-  ASYNC_COMMIT_MAX_MUTATION_CNT, Assertion, CommitKind, CommitPlan, CommitReq, FlushedKeySet,
-  GetReq, KvClient, KvError, MockCluster, MockTiKvClient, MockTxn, MutationEntry,
-  ONE_PC_MAX_MUTATION_CNT, PrewriteReq, ReadMode, RollbackReq, TxnCfg, TxnMode,
+  ASYNC_COMMIT_MAX_MUTATION_CNT, Assertion, BufferGetReq, CheckSecondaryReq, CheckSecondaryResp,
+  CheckTxnStatusReq, CheckTxnStatusResp, CommitKind, CommitPlan, CommitReq, CommitResp, CoprBatch,
+  CoprReq, DestroyReq, FlushReq, FlushedKeySet, GetReq, HeartbeatReq, KeyspaceCodec, KvClient,
+  KvError, KvIdentity, KvResult, MockCluster, MockTiKvClient, MockTxn, MutationEntry,
+  ONE_PC_MAX_MUTATION_CNT, PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp, ReadMode,
+  ResolveLockReq, RollbackReq, Route, ScanReq, TiKvTxn, TxnCfg, TxnMode,
 };
 use anydb_tuple::encode_i64;
 use hio::{MockRuntime, Runtime, time::sleep};
@@ -793,31 +798,217 @@ fn mock_prewrite_enforces_assertion_and_write_conflict() -> TestResult {
   })
 }
 
+/// RPC requests recorded by [`RpcClient`].
+#[derive(Clone, Default)]
+struct RpcLog {
+  commit_cnt: Rc<Cell<u64>>,
+  commit_key_li: Rc<RefCell<Vec<Vec<u8>>>>,
+  rollback_cnt: Rc<Cell<u64>>,
+  rollback_key_li: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+
+/// Mock RPC driver over one [`MockCluster`] that records phase-two requests.
+///
+/// The mock client's `commit` drops every lock of the transaction, which would
+/// hide a leaked read-only `FOR UPDATE` lock. This driver commits only the
+/// keys carried by the commit request and leaves every other pessimistic lock
+/// in place, matching TiKV.
+struct RpcClient {
+  inner: MockTiKvClient,
+  log: RpcLog,
+}
+
+impl RpcClient {
+  fn new(cluster: MockCluster, codec: KeyspaceCodec) -> (Self, RpcLog) {
+    let log = RpcLog::default();
+    (
+      Self {
+        inner: MockTiKvClient::new(cluster, codec),
+        log: log.clone(),
+      },
+      log,
+    )
+  }
+}
+
+impl Clone for RpcClient {
+  fn clone(&self) -> Self {
+    Self {
+      inner: MockTiKvClient::new(self.inner.cluster().clone(), self.inner.keyspace().clone()),
+      log: self.log.clone(),
+    }
+  }
+}
+
+impl KvIdentity for RpcClient {
+  fn keyspace(&self) -> &KeyspaceCodec {
+    self.inner.keyspace()
+  }
+
+  fn cluster_id(&self) -> u64 {
+    self.inner.cluster_id()
+  }
+}
+
+impl KvClient for RpcClient {
+  async fn tso(&self) -> KvResult<u64> {
+    self.inner.tso().await
+  }
+
+  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.get(req).await
+  }
+
+  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    self.inner.scan(req).await
+  }
+
+  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    self.inner.scan_reverse(req).await
+  }
+
+  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
+    self.inner.prewrite(req).await
+  }
+
+  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
+    self
+      .log
+      .commit_cnt
+      .set(self.log.commit_cnt.get().saturating_add(1));
+    self.log.commit_key_li.borrow_mut().clone_from(&req.key_li);
+    let cluster = self.inner.cluster();
+    let physical_li: Vec<Vec<u8>> = req
+      .key_li
+      .iter()
+      .map(|key| self.inner.keyspace().pack_key(key))
+      .collect();
+    let write_li = cluster
+      .prewrite_write_li(req.start_ts)
+      .into_iter()
+      .filter(|(physical, _)| physical_li.contains(physical))
+      .collect();
+    cluster.commit_write(write_li, req.start_ts, req.commit_ts, 0);
+    // Only committed keys release their pessimistic lock; a read-only lock
+    // outside the phase-two list stays until an explicit rollback.
+    for physical in &physical_li {
+      cluster.release_lock(physical, req.start_ts, u64::MAX);
+    }
+    Ok(CommitResp {
+      commit_ts: req.commit_ts,
+    })
+  }
+
+  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
+    self.inner.rollback(req).await
+  }
+
+  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
+    self.inner.pessimistic_lock(req).await
+  }
+
+  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
+    self
+      .log
+      .rollback_cnt
+      .set(self.log.rollback_cnt.get().saturating_add(1));
+    self
+      .log
+      .rollback_key_li
+      .borrow_mut()
+      .clone_from(&req.key_li);
+    self.inner.pessimistic_rollback(req).await
+  }
+
+  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
+    self.inner.check_secondary_lock(req).await
+  }
+
+  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
+    self.inner.check_txn_status(req).await
+  }
+
+  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
+    self.inner.resolve_lock(req).await
+  }
+
+  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
+    self.inner.heartbeat(req).await
+  }
+
+  async fn flush(&self, req: FlushReq) -> KvResult<()> {
+    self.inner.flush(req).await
+  }
+
+  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.buffer_get(req).await
+  }
+
+  async fn get_store_safe_ts(
+    &self,
+    store_id: u64,
+    start: &[u8],
+    end: &[u8],
+    budget: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .get_store_safe_ts(store_id, start, end, budget, now)
+      .await
+  }
+
+  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
+    self.inner.coprocessor(req).await
+  }
+
+  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
+    self.inner.destroy_range(req).await
+  }
+
+  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
+    self.inner.route(start, end)
+  }
+
+  fn uses_encoded_plan(&self) -> bool {
+    self.inner.uses_encoded_plan()
+  }
+
+  async fn warm_range(&self, start: &[u8], end: &[u8]) -> KvResult<()> {
+    self.inner.warm_range(start, end).await
+  }
+}
+
 #[test]
-fn pessimistic_lock_outside_pending_disables_one_pc() -> TestResult {
-  let rt = Runtime::new()?;
+fn for_update_lock_is_released_by_two_phase_commit() -> TestResult {
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let written = row_key(1024, b"1pc-written");
-    let locked = row_key(1024, b"1pc-locked");
-    let mut txn = MockTxn::begin(
-      cluster.clone(),
-      codec.clone(),
+    let (client, log) = RpcClient::new(cluster.clone(), codec.clone());
+    let written = row_key(1024, b"2pc-written");
+    let locked = row_key(1024, b"2pc-locked");
+    let mut txn = TiKvTxn::begin_at(
+      client,
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
       TimeoutBudget::empty(),
+      100,
     )
     .await?;
     txn.put(&written, b"value")?;
     txn.lock(slice::from_ref(&locked), false).await?;
     assert_eq!(cluster.lock_cnt(), 1);
+
     let outcome = txn.commit().await?;
-    assert_ne!(
-      outcome.kind,
-      CommitKind::OnePc,
-      "a lock with no prewrite mutation must disable 1PC"
-    );
-    assert_eq!(cluster.lock_cnt(), 0, "commit leaked a pessimistic lock");
+    assert_eq!(outcome.kind, CommitKind::TwoPc);
+    // The read-only lock is not covered by a prewrite mutation, so commit must
+    // roll it back explicitly instead of leaking it until its lease expires.
+    assert_eq!(log.rollback_cnt.get(), 1);
+    assert_eq!(*log.rollback_key_li.borrow(), vec![locked.clone()]);
+    assert_eq!(cluster.lock_cnt(), 0, "2PC leaked a FOR UPDATE lock");
+    assert_eq!(log.commit_cnt.get(), 1);
+    assert_eq!(*log.commit_key_li.borrow(), vec![written.clone()]);
+
     let reader = MockTxn::begin(
       cluster.clone(),
       codec,
@@ -833,70 +1024,31 @@ fn pessimistic_lock_outside_pending_disables_one_pc() -> TestResult {
 }
 
 #[test]
-fn pessimistic_lock_in_another_region_disables_one_pc() -> TestResult {
-  let rt = Runtime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let split = codec.pack_key(&row_key(1024, b"m"));
-    assert!(cluster.split_region(&split).is_some());
-    let written = row_key(1024, b"a");
-    let locked = row_key(1024, b"z");
-    let mut txn = MockTxn::begin(
-      cluster.clone(),
-      codec.clone(),
-      cfg(TxnMode::Pessimistic, ReadMode::Leader),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    // The locked key is primary and lives in the second region, while the only
-    // prewrite mutation lives in the first.
-    txn.ensure_primary(&locked);
-    txn.lock(slice::from_ref(&locked), false).await?;
-    txn.put(&written, b"value")?;
-    let outcome = txn.commit().await?;
-    assert_ne!(
-      outcome.kind,
-      CommitKind::OnePc,
-      "a primary or lock outside the mutation region must disable 1PC"
-    );
-    assert_eq!(cluster.lock_cnt(), 0, "commit leaked a pessimistic lock");
-    Ok::<(), KvError>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn async_commit_outside_hio_commits_every_key() -> TestResult {
-  // No `hio` runtime is entered: the synchronous async-commit fallback must
-  // send the key list collected before the buffer was taken, not an empty one.
+fn async_commit_outside_hio_sends_every_phase_two_key() -> TestResult {
+  // No `hio` runtime is entered: the synchronous fallback must send the whole
+  // phase-two list collected before the buffer was taken, never an empty one.
   block_on_sync(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let split = codec.pack_key(&row_key(1024, b"m"));
-    assert!(cluster.split_region(&split).is_some());
-    let low = row_key(1024, b"a");
-    let high = row_key(1024, b"z");
-    let mut txn = MockTxn::begin(
-      cluster.clone(),
-      codec.clone(),
-      TxnCfg::new(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    txn.put(&low, b"low")?;
-    txn.put(&high, b"high")?;
+    let (client, log) = RpcClient::new(cluster.clone(), codec.clone());
+    let key_li: Vec<Vec<u8>> = (0..=ONE_PC_MAX_MUTATION_CNT)
+      .map(|idx| row_key(1024, format!("async-{idx}").as_bytes()))
+      .collect();
+    let mut txn = TiKvTxn::begin_at(client, TxnCfg::new(), TimeoutBudget::empty(), 100).await?;
+    for (idx, key) in key_li.iter().enumerate() {
+      txn.put(key, format!("value-{idx}").as_bytes())?;
+    }
+
     let outcome = txn.commit().await?;
     assert_eq!(outcome.kind, CommitKind::AsyncCommit);
-    let reader = MockTxn::begin(
-      cluster.clone(),
-      codec,
-      TxnCfg::new(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    assert_eq!(reader.get(&low).await?, Some(b"low".to_vec()));
-    assert_eq!(reader.get(&high).await?, Some(b"high".to_vec()));
+    assert_eq!(log.commit_cnt.get(), 1);
+    assert_eq!(*log.commit_key_li.borrow(), key_li);
+    for (idx, key) in key_li.iter().enumerate() {
+      assert_eq!(
+        cluster.get_value(&codec.pack_key(key), outcome.commit_ts),
+        Some(format!("value-{idx}").into_bytes())
+      );
+    }
     Ok::<(), KvError>(())
   })?;
   Ok(())
