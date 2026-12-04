@@ -190,6 +190,7 @@ fn mock_server(stop: &Shutdown, idle_park_delay: Duration) -> io::Result<MockSer
     idle_sweep: Duration::from_millis(20),
     deep_idle: Duration::from_secs(30),
     idle_batch: 16,
+    shutdown_grace: Duration::ZERO,
   };
   let server = CoreServer::new(listener, handler, cfg, stop.clone()).map_err(io::Error::other)?;
   Ok(MockServer {

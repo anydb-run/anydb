@@ -10,11 +10,14 @@ use core::{mem::take, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutKind};
-use anydb_pg_err::{PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION};
+use anydb_net::{IdleParkReq, IdleTls, IdleTlsMode, unix_now_ms};
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION,
+};
 use anydb_pg_net::{CancelRegistry, Conn, IdleState};
 use anydb_pg_proto::{
   AuthKind, BeMessage, CopyResponse, DataRowFieldList, FeMessage, FieldDescription, FormatCode,
-  StatementOrPortal,
+  Severity, StatementOrPortal,
 };
 use anydb_pg_spi::{
   ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SessionAuth, SqlSessionSpi, TxnState,
@@ -23,17 +26,17 @@ use hio::{
   Either,
   net::AsyncReadable,
   select,
-  sync::AbortToken,
+  sync::{AbortSource, AbortToken},
   time::{sleep, sleep_until, timeout},
 };
 use hipstr::LocalHipStr;
 
 use crate::{
-  cancel::CancelSecret,
+  cancel::{CancelSecret, IdleCancel, IdleCancelMap},
   encode,
   error::Result,
   guc::{self, GUC_OFF, GUC_ON, GucCmd, GucState, ON_CONFLICT_DEFER_AUTOID},
-  idle::{IdleTlsMode, ParkPart},
+  idle::PgIdleSession,
   query::{self, PrepEntry, PrepTable},
   scratch::WireScratch,
   timeout::{self, TimeoutState},
@@ -42,6 +45,21 @@ use crate::{
 /// Time allowed for the driver to retire a cancelled readiness poll before the
 /// idle socket is detached.
 const GRACE_SETTLE: Duration = Duration::from_millis(1);
+
+/// `FATAL` message sent to every backend during administrator shutdown.
+const ADMIN_SHUTDOWN_MSG: &str = "terminating connection due to administrator command";
+
+/// Converts an absolute instant into a coarse Unix millisecond deadline.
+fn deadline_ms(at: Option<Instant>, now: Instant, now_ms: u64) -> u64 {
+  at.map_or(0, |deadline| {
+    if deadline <= now {
+      now_ms
+    } else {
+      let delta = u64::try_from(deadline.duration_since(now).as_millis()).unwrap_or(u64::MAX);
+      now_ms.saturating_add(delta)
+    }
+  })
+}
 
 /// Cancel material of one active session.
 pub struct ActiveCancel {
@@ -89,6 +107,8 @@ pub struct SessionSeed<S, R> {
   pub prep: PrepTable,
   /// Whether reads use the driver's managed receive window.
   pub managed_read: bool,
+  /// Cancel entries of the connections parked in this core.
+  pub idle_cancel: IdleCancelMap,
 }
 
 /// What the session loop must do after one message.
@@ -105,7 +125,7 @@ enum Control {
 /// Outcome of a session run.
 pub enum RunEnd {
   /// The session dehydrated into an idle connection.
-  Idle(Box<ParkPart>),
+  Idle(Box<IdleParkReq<PgIdleSession>>),
   /// The session closed; the core loop releases the slot of `pid`.
   Closed {
     /// Backend process id whose slot must be released.
@@ -183,6 +203,8 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   resumed: bool,
   /// Whether reads use the driver's managed receive window.
   managed_read: bool,
+  /// Cancel entries of the connections parked in this core.
+  idle_cancel: IdleCancelMap,
   /// Reusable scratch buffer holding the current inbound frame payload.
   read_buf: Vec<u8>,
   /// Reusable conversions of the extended query wire values.
@@ -212,6 +234,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       guc,
       prep,
       managed_read,
+      idle_cancel,
     } = seed;
     let timeout = TimeoutState::resolve(
       session.timeout_cfg(),
@@ -243,15 +266,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       shutting_down,
       resumed,
       managed_read,
+      idle_cancel,
       read_buf: Vec::new(),
       scratch: WireScratch::new(),
     }
-  }
-
-  /// Backend process id of this session.
-  #[inline]
-  pub(crate) const fn pid(&self) -> u32 {
-    self.pid
   }
 
   /// Runs the session until it dehydrates or closes.
@@ -274,7 +292,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         }
         if self.conn.stream.pending_out() == 0 && !self.conn.stream.is_poisoned() {
           if self.idle_park_delay.is_zero() {
-            return self.finish_idle();
+            return self.finish_idle().await;
           }
           // Keep the hot session for a short grace period: a follow-up query
           // is answered in place instead of paying park/unpark and overlay
@@ -292,12 +310,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
               // The cancelled readiness poll is retired by the driver on its
               // next tick; let that tick run before the socket is detached.
               sleep(GRACE_SETTLE).await;
-              return self.finish_idle();
+              return self.finish_idle().await;
             }
             Either::Right(()) => {
               if self.shutting_down.get() {
-                // The core loop owns the `FATAL 57P01` termination.
-                return self.finish_idle();
+                // The session sends `FATAL 57P01` itself instead of parking.
+                return self.finish_idle().await;
               }
               // A cancel on an idle hot session is reported like a cancelled
               // statement and closes the connection.
@@ -602,21 +620,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       .await
     {
       Ok(()) => {
-        // Reusing the existing entry keeps the statement text and OID vector
-        // allocations alive across a client that re-parses the same name.
-        let entry = self
-          .prep
-          .entry(LocalHipStr::from(stmt))
-          .or_insert_with(|| PrepEntry {
-            sql: String::new(),
-            param_oid_li: Vec::new(),
-          });
-        entry.sql.clear();
-        entry.sql.push_str(sql);
-        entry.param_oid_li.clear();
-        entry
-          .param_oid_li
-          .extend_from_slice(self.scratch.param_oid());
+        prep_upsert(&mut self.prep, stmt, sql, self.scratch.param_oid());
         encode::send_be(&mut self.conn, &BeMessage::ParseComplete)?;
         Ok(Control::Continue)
       }
@@ -1105,7 +1109,18 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   }
 
   /// Dehydrates the session into an idle connection.
-  fn finish_idle(self) -> Result<RunEnd> {
+  async fn finish_idle(mut self) -> Result<RunEnd> {
+    if self.shutting_down.get() {
+      // A session that goes idle after shutdown started is closed with the
+      // same `FATAL 57P01` the driver sends to every parked connection.
+      let pid = self.pid;
+      self.registry.remove(pid);
+      let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
+      let _ = encode::send_diag(&mut self.conn, &diag, Severity::Fatal);
+      let _ = self.conn.flush().await;
+      let _ = self.conn.shutdown().await;
+      return Ok(RunEnd::Closed { pid });
+    }
     let Self {
       conn,
       auth,
@@ -1121,6 +1136,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       prep,
       deep_idle,
       registry,
+      idle_cancel,
       ..
     } = self;
     registry.remove(pid);
@@ -1138,27 +1154,40 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     };
     let IdleState { io, tls, cfg, pool } = state;
     let idle_since = Instant::now();
+    let now_ms = unix_now_ms();
+    let idle_deadline_ms = deadline_ms(
+      timeout.idle_session_deadline(idle_since),
+      idle_since,
+      now_ms,
+    );
+    let deep_at_ms =
+      now_ms.saturating_add(u64::try_from(deep_idle.as_millis()).unwrap_or(u64::MAX));
     let prep = (!prep.is_empty()).then(|| Box::new(prep));
-    Ok(RunEnd::Idle(Box::new(ParkPart {
-      state: IdleState {
-        io,
-        tls: None,
+    let source = AbortSource::new();
+    let abort = source.token();
+    idle_cancel
+      .borrow_mut()
+      .insert(pid, IdleCancel { source, secret });
+    Ok(RunEnd::Idle(Box::new(IdleParkReq {
+      id: 0,
+      io,
+      tls: IdleTls::from_parts(tls_mode, tls),
+      abort,
+      session: PgIdleSession {
+        pid,
+        conn_epoch,
+        proto_ver,
+        replication,
+        secret,
+        auth: Box::new(auth),
+        guc: (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta)),
+        prep,
+        peer,
         cfg,
         pool,
+        idle_deadline_ms,
       },
-      tls_mode,
-      tls: tls.map(Box::new),
-      pid,
-      conn_epoch,
-      proto_ver,
-      replication,
-      secret,
-      auth: Box::new(auth),
-      guc: (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta)),
-      prep,
-      peer,
-      idle_deadline: timeout.idle_session_deadline(idle_since),
-      deep_at: idle_since + deep_idle,
+      deep_at_ms,
     })))
   }
 
@@ -1171,6 +1200,32 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     self.registry.remove(self.pid);
     let _ = self.conn.shutdown().await;
     Ok(RunEnd::Closed { pid: self.pid })
+  }
+}
+
+/// Inserts or updates one prepared-statement entry.
+///
+/// The existing entry is probed before the owned key is built, so a client that
+/// re-parses the same name performs no heap work even when the statement text
+/// is longer than the inline string capacity.
+#[doc(hidden)]
+pub fn prep_upsert(prep: &mut PrepTable, stmt: &str, sql: &str, param_oid_li: &[u32]) {
+  match prep.get_mut(stmt) {
+    Some(entry) => {
+      entry.sql.clear();
+      entry.sql.push_str(sql);
+      entry.param_oid_li.clear();
+      entry.param_oid_li.extend_from_slice(param_oid_li);
+    }
+    None => {
+      prep.insert(
+        LocalHipStr::from(stmt),
+        PrepEntry {
+          sql: sql.to_owned(),
+          param_oid_li: param_oid_li.to_vec(),
+        },
+      );
+    }
   }
 }
 

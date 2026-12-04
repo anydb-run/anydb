@@ -114,11 +114,11 @@ async fn start_server(
     Rc::clone(&engine.dir),
     Some("anydb"),
   );
-  let mut server = Server::<EmbedSqlSession, _, EmbedAuthLookup>::new(server_cfg, auth, None)
+  let server = Server::<EmbedSqlSession, _, EmbedAuthLookup>::new(server_cfg, auth, None)
     .map_err(|err| err.to_string())?;
-  let mut opener = TikvOpener::new(engine);
+  let opener = TikvOpener::new(engine);
   spawn_local(async move {
-    let _ = server.run(listener, server_stop, &mut opener).await;
+    let _ = server.run(listener, server_stop, opener).await;
   });
   Ok((addr.port(), stop, instance))
 }

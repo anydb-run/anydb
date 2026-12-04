@@ -278,14 +278,14 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), Box<dyn erro
       cfg.listener_cfg(NetCfg::default()),
     )?;
     let addr = listener.tcp_addr()?;
-    let mut server = Server::new(cfg, auth, None)?;
+    let server = Server::new(cfg, auth, None)?;
     let stop = Shutdown::new();
     let server_stop = stop.clone();
     let client_stop = stop.clone();
     let server_task = async move {
-      let mut opener = ProbeOpener { engine };
+      let opener = ProbeOpener { engine };
       server
-        .run(listener, server_stop, &mut opener)
+        .run(listener, server_stop, opener)
         .await
         .map_err(|err| err.to_string())
     };

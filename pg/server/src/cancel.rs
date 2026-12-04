@@ -11,13 +11,10 @@ use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_pg_net::{
-  CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq, MAX_CANCEL_SECRET_LEN, Shutdown,
+  CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq, MAX_CANCEL_SECRET_LEN,
 };
 use anydb_pg_proto::PROTOCOL_VERSION_3_2;
-use hio::{
-  Either, select,
-  sync::{AbortSource, AbortToken},
-};
+use hio::sync::{AbortSource, AbortToken};
 use ihash::HashMap;
 
 /// Cross-core cancel router plus the inbox of the owning core.
@@ -184,34 +181,5 @@ pub fn dispatch(req: &CancelReq, registry: &CancelRegistry, idle: &IdleCancelMap
     CancelMatch::Idle
   } else {
     CancelMatch::Miss
-  }
-}
-
-/// Drains one core's cancel inbox until shutdown.
-///
-/// The task owns only the inbox, the registry view and the idle table, so it can
-/// run beside the accept loop without borrowing any session.
-pub async fn cancel_pump(
-  port: CancelPort,
-  registry: CancelRegistry,
-  idle: IdleCancelMap,
-  stop: Shutdown,
-) {
-  loop {
-    if stop.hit() {
-      break;
-    }
-    match select(port.recv(), stop.wait()).await {
-      Either::Right(()) => break,
-      Either::Left(None) => break,
-      Either::Left(Some(req)) => {
-        if matches!(dispatch(&req, &registry, &idle), CancelMatch::Miss) {
-          log::debug!(
-            "anydb_pg_server: rejected cancel request for pid {}",
-            req.pid
-          );
-        }
-      }
-    }
   }
 }

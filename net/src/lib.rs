@@ -24,7 +24,7 @@ pub use idle::{
   DeepOverlay, IdleConnPool, IdleResume, IdleSlot, IdleSweep, IdleTake, IdleWake, unix_now_ms,
 };
 pub use listener::{ListenerCfg, NetListener};
-pub use server::{CoreCfg, CoreServer, CoreStat};
+pub use server::{CoreCfg, CoreHook, CoreServer, CoreStat, NoHook};
 pub use shutdown::Shutdown;
 pub use stream::{IdleTransport, IoStream, NetConn, is_ktls_close_notify};
 pub use tls::{TlsAcceptorSlot, TlsMode, TlsSource};

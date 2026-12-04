@@ -126,11 +126,11 @@ async fn replication_flushes_copy_both_and_accepts_chunked_status() {
   let stop = Shutdown::new();
   let server_stop = stop.clone();
   let server_gate = Rc::clone(&gate);
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let mut open = GatedOpen { gate: server_gate };
+    let open = GatedOpen { gate: server_gate };
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -207,11 +207,11 @@ async fn client_copy_done_finishes_the_stream() {
   let stop = Shutdown::new();
   let server_stop = stop.clone();
   let server_gate = Rc::clone(&gate);
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let mut open = GatedOpen { gate: server_gate };
+    let open = GatedOpen { gate: server_gate };
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -270,11 +270,11 @@ async fn terminate_closes_a_replication_stream() {
   let stop = Shutdown::new();
   let server_stop = stop.clone();
   let server_gate = Rc::clone(&gate);
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let mut open = GatedOpen { gate: server_gate };
+    let open = GatedOpen { gate: server_gate };
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };

@@ -10,7 +10,7 @@ use anydb_net::{
 use hio::{
   Either, JoinHandle,
   buf::{AsyncReadRent, AsyncWriteRent, BufPool, ReadRentExt, WriteRentExt},
-  net::{NetCore, ToSockAddr},
+  net::{NetCore, ToSockAddr, current_net_core},
   select, spawn_local,
   tcp::TcpStream,
   time::timeout,
@@ -118,9 +118,20 @@ impl Conn {
 
   /// Rebuilds a connection from a dehydrated channel.
   pub fn from_idle(peer: Option<SocketAddr>, parts: crate::IdleState) -> Self {
+    Self::from_idle_prefixed(peer, parts, &[])
+  }
+
+  /// Rebuilds a connection from a dehydrated channel and treats `prefix` as
+  /// already received, so bytes drained by a failed inline attempt are decoded
+  /// before the next transport read.
+  pub fn from_idle_prefixed(
+    peer: Option<SocketAddr>,
+    parts: crate::IdleState,
+    prefix: &[u8],
+  ) -> Self {
     Self {
       peer,
-      stream: PgStream::from_idle(parts),
+      stream: PgStream::from_idle_prefixed(parts, prefix),
       scratch: Vec::new(),
       sni: None,
     }
@@ -357,6 +368,15 @@ impl Listener {
     Ok(self.inner.close().await?)
   }
 
+  /// Splits the listener into its protocol-agnostic handle and tuning.
+  ///
+  /// A generic driver takes ownership of the handle while the protocol
+  /// implementation keeps the tuning for startup negotiation.
+  #[must_use]
+  pub fn into_parts(self) -> (NetListener, NetCfg) {
+    (self.inner, self.cfg)
+  }
+
   /// Builds the negotiation context of one accepted connection.
   fn ctx(&self) -> AcceptCtx {
     AcceptCtx {
@@ -378,22 +398,43 @@ impl Listener {
   }
 }
 
+/// Negotiates the first PostgreSQL packet over one raw transport.
+///
+/// This is the startup stage a generic core driver runs inside the per-session
+/// handshake task, so acceptance, TLS upgrade, cancel classification and the
+/// startup deadline keep their listener semantics.
+///
+/// # Errors
+///
+/// Returns the accept failure, a protocol rejection, the TLS handshake failure,
+/// or [`Error::StartupTimeout`].
+pub async fn negotiate(raw: RawConn, cfg: &NetCfg) -> Result<Incoming> {
+  let ctx = AcceptCtx {
+    tls: cfg.tls.clone(),
+    mode: cfg.effective_tls_mode(),
+    deadline: cfg.startup_timeout,
+    stream: cfg.stream,
+    pool: current_net_core().shared_pool(),
+  };
+  handshake(raw, ctx).await
+}
+
 /// Runs startup negotiation with the configured deadline.
 ///
 /// Cancelling this future closes the fresh stream, which is safe because no
 /// application bytes have been buffered yet.
 async fn handshake(raw: RawConn, ctx: AcceptCtx) -> Result<Incoming> {
   match ctx.deadline {
-    Some(deadline) => match timeout(deadline, negotiate(raw, &ctx)).await {
+    Some(deadline) => match timeout(deadline, negotiate_conn(raw, &ctx)).await {
       Ok(res) => res,
       Err(_) => Err(Error::StartupTimeout),
     },
-    None => negotiate(raw, &ctx).await,
+    None => negotiate_conn(raw, &ctx).await,
   }
 }
 
 /// Dispatches negotiation on the accepted address family.
-async fn negotiate(raw: RawConn, ctx: &AcceptCtx) -> Result<Incoming> {
+async fn negotiate_conn(raw: RawConn, ctx: &AcceptCtx) -> Result<Incoming> {
   match raw {
     RawConn::Tcp(stream, peer) => negotiate_tcp(stream, peer, ctx).await,
     RawConn::Uds(stream) => negotiate_uds(stream, ctx).await,

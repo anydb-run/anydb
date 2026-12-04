@@ -46,5 +46,11 @@ pub use anydb_pg_net::TlsMode;
 pub use cancel::CancelCfg;
 pub use error::{Error, Result};
 pub use idle::IdleConn;
+#[doc(hidden)]
+pub use query::{PrepEntry, PrepTable};
+#[doc(hidden)]
+pub use scratch::WireScratch;
 pub use server::{Server, ServerStat, SessionOpenSpi};
+#[doc(hidden)]
+pub use session::prep_upsert;
 pub use startup::ServerCfg;

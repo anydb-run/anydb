@@ -201,11 +201,10 @@ async fn idle_session_timeout_is_fatal_57p05() {
   let stop = Shutdown::new();
   let server_stop = stop.clone();
   let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
-  let mut server = server;
   let server_task = async move {
-    let mut open = support::MockOpen;
+    let open = support::MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -292,11 +291,11 @@ async fn idle_session_timeout_covers_a_partial_frame() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let mut open = support::MockOpen;
+    let open = support::MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -346,14 +345,14 @@ async fn statement_timeout_aborts_before_rollback_and_rearm() {
   let probe = Rc::new(RefCell::new(Probe::default()));
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_probe = Rc::clone(&probe);
   let server_task = async move {
-    let mut open = ProbeOpen {
+    let open = ProbeOpen {
       probe: server_probe,
     };
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -405,14 +404,14 @@ async fn disconnect_aborts_before_rollback() {
   let probe = Rc::new(RefCell::new(Probe::default()));
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_probe = Rc::clone(&probe);
   let server_task = async move {
-    let mut open = ProbeOpen {
+    let open = ProbeOpen {
       probe: server_probe,
     };
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };

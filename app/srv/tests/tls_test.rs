@@ -73,14 +73,13 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
       Rc::clone(&engine.dir),
       Some("anydb"),
     );
-    let mut server =
-      Server::<EmbedSqlSession, PgReplService<EmbedReplBackend>, EmbedAuthLookup>::new(
-        server_cfg, auth, None,
-      )
-      .map_err(|err| err.to_string())?;
-    let mut opener = TikvOpener::new(engine);
+    let server = Server::<EmbedSqlSession, PgReplService<EmbedReplBackend>, EmbedAuthLookup>::new(
+      server_cfg, auth, None,
+    )
+    .map_err(|err| err.to_string())?;
+    let opener = TikvOpener::new(engine);
     spawn_local(async move {
-      let _ = server.run(listener, server_stop, &mut opener).await;
+      let _ = server.run(listener, server_stop, opener).await;
     });
 
     let mut client = PgClient::connect(&ClientCfg {

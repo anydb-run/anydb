@@ -470,14 +470,14 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
 
   let listener = Listener::bind_tcp(core.clone(), cfg.plain_listen, net_cfg)
     .map_err(|err| Error::Server(format!("postgres listener bind failed: {err}")))?;
-  let mut server = TikvServer::new(server_cfg(&cfg), auth.clone_shared(), Some(cancel.clone()))
+  let server = TikvServer::new(server_cfg(&cfg), auth.clone_shared(), Some(cancel.clone()))
     .map_err(|err| Error::Server(err.to_string()))?;
   stat_li.borrow_mut().push(server.stat());
-  let mut opener = TikvOpener::new(Rc::clone(&engine));
+  let opener = TikvOpener::new(Rc::clone(&engine));
   let plain_stop = stop.clone();
   handle_li.push(spawn_local(async move {
     server
-      .run(listener, plain_stop, &mut opener)
+      .run(listener, plain_stop, opener)
       .await
       .map_err(|err| Error::Server(err.to_string()))
   }));
@@ -490,7 +490,7 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
   {
     let tls_listener = Listener::bind_tcp(core, addr, tls_net)
       .map_err(|err| Error::Server(format!("TLS listener bind failed: {err}")))?;
-    let mut tls_server = TikvServer::new(
+    let tls_server = TikvServer::new(
       ServerCfg {
         tls_mode: TlsMode::Require,
         ..tls_server_cfg
@@ -500,11 +500,11 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     )
     .map_err(|err| Error::Server(err.to_string()))?;
     stat_li.borrow_mut().push(tls_server.stat());
-    let mut tls_opener = TikvOpener::new(Rc::clone(&engine));
+    let tls_opener = TikvOpener::new(Rc::clone(&engine));
     let tls_stop = stop.clone();
     handle_li.push(spawn_local(async move {
       tls_server
-        .run(tls_listener, tls_stop, &mut tls_opener)
+        .run(tls_listener, tls_stop, tls_opener)
         .await
         .map_err(|err| Error::Server(err.to_string()))
     }));
@@ -545,12 +545,12 @@ async fn serve_uds(
   let net_cfg = server_cfg(&cfg).listener_cfg(NetCfg::default());
   let listener = Listener::bind_uds(core, path, net_cfg)
     .map_err(|err| Error::Server(format!("local socket bind failed: {err}")))?;
-  let mut server =
+  let server =
     TikvServer::new(server_cfg(&cfg), auth, None).map_err(|err| Error::Server(err.to_string()))?;
   stat_li.borrow_mut().push(server.stat());
-  let mut opener = TikvOpener::new(engine);
+  let opener = TikvOpener::new(engine);
   server
-    .run(listener, stop, &mut opener)
+    .run(listener, stop, opener)
     .await
     .map_err(|err| Error::Server(err.to_string()))
 }

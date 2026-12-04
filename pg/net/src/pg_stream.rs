@@ -711,6 +711,15 @@ impl PgStream<IoStream> {
 
   /// Rebuilds an active channel from a dehydrated one.
   pub fn from_idle(idle: IdleState) -> Self {
+    Self::from_idle_prefixed(idle, &[])
+  }
+
+  /// Rebuilds an active channel and treats `prefix` as already received.
+  ///
+  /// An inline idle attempt that fell back to unpark hands the bytes it drained
+  /// back here, so the resumed session decodes the complete request before the
+  /// next transport read.
+  pub fn from_idle_prefixed(idle: IdleState, prefix: &[u8]) -> Self {
     let conn = NetConn::from_idle_transport(
       None,
       IdleTransport {
@@ -719,7 +728,14 @@ impl PgStream<IoStream> {
         pool: idle.pool,
       },
     );
-    Self::with_pool(conn.io, idle.cfg, conn.pool)
+    let mut stream = Self::with_pool(conn.io, idle.cfg, conn.pool);
+    if !prefix.is_empty() {
+      let mut rbuf = RecvBuf::alloc(&stream.pool, stream.cfg.read_chunk.max(prefix.len()));
+      rbuf.push(prefix);
+      stream.rbuf = Some(rbuf);
+      stream.rpos = 0;
+    }
+    stream
   }
 }
 

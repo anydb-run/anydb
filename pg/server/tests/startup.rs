@@ -294,11 +294,11 @@ async fn missing_user_is_rejected_before_lookup_or_admission() {
   let auth = MockAuth::new().with_probe(Rc::clone(&probe));
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, auth, None).expect("server");
+  let server = Server::new(config, auth, None).expect("server");
   let server_task = async move {
-    let mut open = MockOpen;
+    let open = MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -329,11 +329,11 @@ async fn closed_session_releases_its_admission_slot() {
   let auth = MockAuth::new().with_probe(Rc::clone(&probe));
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, auth, None).expect("server");
+  let server = Server::new(config, auth, None).expect("server");
   let server_task = async move {
-    let mut open = MockOpen;
+    let open = MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };

@@ -177,13 +177,13 @@ async fn listener_loop_routes_tls_sni_over_options_tenant() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   // Full `Server::run` loop, not the single-connection helper: this exercises
   // the `handle_incoming` path that must forward the SNI captured by `pg/net`.
   let server_task = async move {
-    let mut open = MockOpen;
+    let open = MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };

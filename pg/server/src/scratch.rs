@@ -12,7 +12,7 @@ use anydb_pg_proto::FormatCode;
 
 /// Buffers reused by `Parse`, `Bind` and `Describe` dispatch.
 #[derive(Debug, Default)]
-pub(crate) struct WireScratch {
+pub struct WireScratch {
   /// Parameter OIDs of the last `Parse`, as raw wire values.
   param_oid_li: Vec<u32>,
   /// Parameter formats of the last `Bind`.
@@ -32,24 +32,24 @@ pub(crate) struct WireScratch {
 impl WireScratch {
   /// Creates an empty buffer set.
   #[must_use]
-  pub(crate) fn new() -> Self {
+  pub fn new() -> Self {
     Self::default()
   }
 
   /// Refills the raw parameter OIDs of a `Parse` message.
-  pub(crate) fn load_param_oid(&mut self, src: &[Oid]) {
+  pub fn load_param_oid(&mut self, src: &[Oid]) {
     self.param_oid_li.clear();
     self.param_oid_li.extend(src.iter().map(|oid| oid.get()));
   }
 
   /// Raw parameter OIDs of the last `Parse`.
   #[inline]
-  pub(crate) fn param_oid(&self) -> &[u32] {
+  pub fn param_oid(&self) -> &[u32] {
     &self.param_oid_li
   }
 
   /// Refills both format lists of a `Bind` message.
-  pub(crate) fn load_format(&mut self, param: &[FormatCode], result: &[FormatCode]) {
+  pub fn load_format(&mut self, param: &[FormatCode], result: &[FormatCode]) {
     self.param_format_li.clear();
     self
       .param_format_li
@@ -62,13 +62,13 @@ impl WireScratch {
 
   /// Parameter formats of the last `Bind`.
   #[inline]
-  pub(crate) fn param_format(&self) -> &[i16] {
+  pub fn param_format(&self) -> &[i16] {
     &self.param_format_li
   }
 
   /// Result formats of the last `Bind`.
   #[inline]
-  pub(crate) fn result_format(&self) -> &[i16] {
+  pub fn result_format(&self) -> &[i16] {
     &self.result_format_li
   }
 
@@ -76,7 +76,7 @@ impl WireScratch {
   ///
   /// A slot that held a value keeps its buffer; a slot that becomes SQL NULL
   /// hands its buffer to the free list for the next non-NULL parameter.
-  pub(crate) fn load_value(&mut self, src: &[Option<&[u8]>]) {
+  pub fn load_value(&mut self, src: &[Option<&[u8]>]) {
     for (idx, raw) in src.iter().enumerate() {
       if idx == self.param_val_li.len() {
         self.param_val_li.push(None);
@@ -103,19 +103,19 @@ impl WireScratch {
 
   /// Parameter values of the last `Bind`.
   #[inline]
-  pub(crate) fn param_value(&self) -> &[Option<Vec<u8>>] {
+  pub fn param_value(&self) -> &[Option<Vec<u8>>] {
     &self.param_val_li[..self.param_val_live]
   }
 
   /// Refills the result OIDs returned by a `Describe`.
-  pub(crate) fn load_oid(&mut self, src: &[u32]) {
+  pub fn load_oid(&mut self, src: &[u32]) {
     self.oid_li.clear();
     self.oid_li.extend(src.iter().map(|raw| Oid::new(*raw)));
   }
 
   /// Result OIDs of the last `Describe`.
   #[inline]
-  pub(crate) fn oid(&self) -> &[Oid] {
+  pub fn oid(&self) -> &[Oid] {
     &self.oid_li
   }
 }

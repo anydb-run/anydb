@@ -25,6 +25,6 @@ pub use cfg::{
 };
 pub use dial::{Endpoint, connect_tcp, connect_uds, dial};
 pub use error::{Error, Result};
-pub use listener::{Conn, Incoming, Listener};
+pub use listener::{Conn, Incoming, Listener, negotiate};
 pub use pg_stream::{Frame, IdleState, PgStream, StartupPacket};
 pub use repl_client::{OwnedReplMsg, PgReplClient, ReplCfg};

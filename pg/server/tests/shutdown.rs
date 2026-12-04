@@ -23,12 +23,12 @@ async fn shutdown_sends_fatal_to_a_parked_connection() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let stat = server.stat();
   let server_task = async move {
-    let mut open = MockOpen;
+    let open = MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -69,11 +69,11 @@ async fn shutdown_aborts_an_active_session_after_the_grace() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let mut open = MockOpen;
+    let open = MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -115,11 +115,11 @@ async fn shutdown_wakes_a_session_blocked_on_the_next_frame() {
   let server_stop = stop.clone();
   let probe = Rc::new(RefCell::new(Probe::default()));
   let open_probe = Rc::clone(&probe);
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let mut open = ProbeOpen { probe: open_probe };
+    let open = ProbeOpen { probe: open_probe };
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };

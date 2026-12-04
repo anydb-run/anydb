@@ -44,11 +44,11 @@ async fn idle_set_rehydrates_and_restores_guc() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let mut open = support::MockOpen;
+    let open = support::MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -98,11 +98,11 @@ async fn deep_idle_serializes_the_overlay_into_a_page() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let mut open = support::MockOpen;
+    let open = support::MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -154,13 +154,13 @@ async fn parked_hangup_releases_the_connection_slot() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let stat = server.stat();
   let client_stat = stat.clone();
   let server_task = async move {
-    let mut open = support::MockOpen;
+    let open = support::MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -203,11 +203,11 @@ async fn prepared_stmt_survives_an_idle_cycle() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let mut open = support::MockOpen;
+    let open = support::MockOpen;
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -265,15 +265,15 @@ async fn hot_grace_serves_consecutive_queries_without_parking() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
   let stat = server.stat();
   let client_stat = stat.clone();
   let open_cnt = Rc::new(Cell::new(0));
   let server_cnt = Rc::clone(&open_cnt);
   let server_task = async move {
-    let mut open = CountingOpen { cnt: server_cnt };
+    let open = CountingOpen { cnt: server_cnt };
     server
-      .run(listener, server_stop, &mut open)
+      .run(listener, server_stop, open)
       .await
       .expect("server run");
   };
@@ -305,4 +305,64 @@ async fn hot_grace_serves_consecutive_queries_without_parking() {
   assert_eq!(stat.idle(), 0);
   assert_eq!(stat.active(), 0);
   assert_eq!(open_cnt.get(), 1);
+}
+
+#[hio::test]
+async fn parked_connection_answers_a_bare_sync_in_place() {
+  let mut config = cfg(true);
+  config.idle_sweep = Duration::from_millis(10);
+  config.idle_park_delay = Duration::ZERO;
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let stat = server.stat();
+  let open_cnt = Rc::new(Cell::new(0));
+  let server_cnt = Rc::clone(&open_cnt);
+  let server_task = async move {
+    let open = CountingOpen { cnt: server_cnt };
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client.query("SELECT 1").await.expect("select");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    sleep(Duration::from_millis(40)).await;
+    assert_eq!(stat.idle(), 1, "the connection must park");
+    let open_before = open_cnt.get();
+
+    // A bare `Sync` is served on the parked socket without rehydrating it.
+    client
+      .write(&support::sync_frame())
+      .await
+      .expect("bare sync");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(stat.idle(), 1, "the sync must be served in place");
+    assert_eq!(
+      open_cnt.get(),
+      open_before,
+      "the executor must not reopen for a bare sync"
+    );
+
+    // A real query still takes the full unpark path.
+    client.query("SELECT 1").await.expect("select after sync");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
 }
