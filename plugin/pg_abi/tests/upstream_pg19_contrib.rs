@@ -16,7 +16,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{OwnedDatum, SqlType};
+use anydb_base::{OwnedDatum, SqlDiag, SqlType};
 use anydb_pg_abi::{
   CFuncSpec, ControlInstallReq, PgAbiHost, error::AbiError, parse_created_type_def,
 };
@@ -348,7 +348,7 @@ fn map_sql_type(name: &str) -> SqlType {
 }
 
 fn plugin_err(message: &str) -> PluginErr {
-  Box::new(anydb_base::SqlDiag::new("XX000", message))
+  Box::new(SqlDiag::new("XX000", message))
 }
 
 fn install(
