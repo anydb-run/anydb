@@ -1,6 +1,6 @@
 //! PostgreSQL diagnostic catalogue and canonical constructor coverage.
 
-use anydb_base::Error;
+use anydb_base::{Error, SqlType};
 use anydb_pg_err::{OidMap, PgErr, lookup_errmsg_sqlstate};
 
 #[test]
@@ -57,11 +57,11 @@ fn base_errors_convert_to_diagnostics() {
 
 #[test]
 fn oid_map_forwards_array_lookups() {
-  for sql_type in anydb_base::SqlType::list() {
+  for sql_type in SqlType::list() {
     let Some(array_oid) = OidMap::array_oid(sql_type) else {
       continue;
     };
     assert_eq!(OidMap::element_type(array_oid), Some(sql_type));
   }
-  assert_eq!(OidMap::EXT_BASE, anydb_base::SqlType::EXT_BASE);
+  assert_eq!(OidMap::EXT_BASE, SqlType::EXT_BASE);
 }
