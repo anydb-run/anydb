@@ -1257,6 +1257,16 @@ impl<'a> PlanRef<'a> {
     self.rls_scan_li.contains(&id)
   }
 
+  /// Whether residual GIN predicates may be elided for `scan_id`.
+  ///
+  /// Callers test the scan that consumes the candidate handles, never the
+  /// outer `Filter` that owns the conjunct: a row-security scan must keep its
+  /// predicate so elision cannot cross the security barrier.
+  #[inline]
+  pub fn gin_elision_allowed(&self, scan_id: PlanId) -> bool {
+    !self.is_rls_scan(scan_id)
+  }
+
   /// Recursive CTE reference of a `UNION` set operation, if any.
   #[inline]
   pub fn recursive_cte_ref(&self, id: PlanId) -> Option<PlanId> {

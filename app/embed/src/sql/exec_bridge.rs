@@ -1938,7 +1938,7 @@ fn extract_gin_handle_li(
             // `Filter` that owns the conjunct. An expression vector is exact
             // only when the index matched the same config.
             let covered = match req_cfg {
-              Some(_) if !plan.is_rls_scan(scan_id) => Some((*owner, id)),
+              Some(_) if plan.gin_elision_allowed(scan_id) => Some((*owner, id)),
               _ => None,
             };
             return Some(GinCandidate { handle_li, covered });

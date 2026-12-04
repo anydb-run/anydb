@@ -410,13 +410,19 @@ impl EmbedSqlSession {
   }
 
   /// Applies staged GIN mutations once their transaction committed.
+  ///
+  /// The commit is registered as in flight before the mutations are applied so
+  /// a concurrent snapshot never treats the index as caught up while an older
+  /// commit is still pending.
   fn gin_commit(&self, commit_ts: u64) {
     let op_li = self.gin_pending.borrow_mut().take();
     if op_li.is_empty() {
       return;
     }
-    let _ = self.engine.tier2.gin_apply_op_li(op_li);
-    self.engine.tier2.gin_mark_committed(commit_ts);
+    let tier2 = &self.engine.tier2;
+    tier2.gin_inflight_begin(commit_ts);
+    let _ = tier2.gin_apply_op_li(op_li);
+    tier2.gin_mark_committed(commit_ts);
   }
 
   /// Drops staged GIN mutations after a rollback or statement failure.
@@ -681,7 +687,13 @@ impl EmbedSqlSession {
           Ok(Some(tag)) => {
             if !explicit {
               if let Some(txn_rc) = self.txn.take() {
-                let outcome = txn_rc.lock().await.commit().await.map_err(store_diag)?;
+                let outcome = match txn_rc.lock().await.commit().await {
+                  Ok(outcome) => outcome,
+                  Err(err) => {
+                    self.gin_discard();
+                    return Err(store_diag(err));
+                  }
+                };
                 self.gin_commit(outcome.commit_ts);
               }
               self.release_xact_advisory();
@@ -881,7 +893,13 @@ impl EmbedSqlSession {
     } else if host_commit || !explicit {
       self.release_xact_advisory();
       if let Some(rc) = self.txn.take() {
-        let outcome = rc.lock().await.commit().await.map_err(store_diag)?;
+        let outcome = match rc.lock().await.commit().await {
+          Ok(outcome) => outcome,
+          Err(err) => {
+            self.gin_discard();
+            return Err(store_diag(err));
+          }
+        };
         self.gin_commit(outcome.commit_ts);
       }
       if host_commit {
@@ -1004,10 +1022,16 @@ impl EmbedSqlSession {
       .advisory
       .borrow_mut()
       .release_xact(self.advisory_session());
-    if let Some(txn_rc) = self.txn.take() {
-      txn_rc.lock().await.rollback().await.map_err(store_diag)?;
-    }
+    let rollback_err = if let Some(txn_rc) = self.txn.take() {
+      txn_rc.lock().await.rollback().await.err()
+    } else {
+      None
+    };
+    // A failed rollback must not leave staged mutations for the next commit.
     self.gin_discard();
+    if let Some(err) = rollback_err {
+      return Err(store_diag(err));
+    }
     self.notify_buf.rollback();
     self.txn_state = TxnState::Idle;
     self.out_tag = String::from("ROLLBACK");
@@ -1096,7 +1120,10 @@ impl EmbedSqlSession {
             ));
           }
           let iso = guard.isolation();
-          guard.rollback().await.map_err(store_diag)?;
+          if let Err(err) = guard.rollback().await {
+            self.gin_discard();
+            return Err(store_diag(err));
+          }
           self.gin_discard();
           iso
         } else {
@@ -1460,7 +1487,7 @@ impl EmbedSqlSession {
       // GIN entries are published at commit only. A multi-statement
       // transaction has no index view of its own writes, and a snapshot older
       // than the newest applied commit cannot trust the candidate set.
-      let gin_pushdown_ok = !explicit && txn_start_ts >= self.engine.tier2.gin_commit_ts();
+      let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(txn_start_ts);
       let started = Instant::now();
       let backend_pid = self.backend_pid();
       let usage_snapshot = build_usage_snapshot(
@@ -1554,7 +1581,13 @@ impl EmbedSqlSession {
         Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out)) => {
           if !explicit {
             if let Some(txn_rc) = self.txn.take() {
-              let outcome = txn_rc.lock().await.commit().await.map_err(store_diag)?;
+              let outcome = match txn_rc.lock().await.commit().await {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                  self.gin_discard();
+                  return Err(store_diag(err));
+                }
+              };
               self.gin_commit(outcome.commit_ts);
             }
             self.release_xact_advisory();
@@ -2301,6 +2334,8 @@ impl SqlSessionSpi for EmbedSqlSession {
     if let Some(txn_rc) = self.txn.take() {
       let _ = txn_rc.lock().await.rollback().await;
     }
+    // Rolled-back writes must never reach a later statement's GIN commit.
+    self.gin_discard();
     self.notify_buf.rollback();
     self.txn_start = None;
     self.txn_state = TxnState::Idle;

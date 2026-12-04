@@ -4,10 +4,13 @@
 use std::{error, rc::Rc, thread::Builder, time::Instant};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, own_output};
-use anydb_base::{RoleScope, TimeoutCeiling};
+use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutCeiling};
 use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_expr::ExprNode;
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_err::PgDiag;
 use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi};
+use anydb_plan::{BindContext, OFFLINE_DB_NAME, PlanId, PlanNode, RoleContext, SchemaSnapshot};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -386,6 +389,144 @@ fn rls_filter_over_scan_keeps_gin_elision_guard() -> TestResult {
         )
         .await?;
         assert_eq!(id_li(&res), vec!["2"]);
+        Ok::<(), Box<dyn error::Error>>(())
+      }))?;
+      Ok(())
+    })()
+    .map_err(|err| err.to_string())
+  })
+}
+
+#[test]
+fn rls_guard_checks_scan_id_not_outer_filter_owner() -> TestResult {
+  on_test_stack(|| {
+    (|| -> TestResult {
+      let schema = SchemaSnapshot::from_ddl(
+        "CREATE TABLE sec_docs (id int8 NOT NULL, owner text, body text);\
+     CREATE POLICY p_bob ON sec_docs USING (owner = 'bob');\
+     ALTER TABLE sec_docs ENABLE ROW LEVEL SECURITY;",
+      )?;
+      let ctx = BindContext::new(TenantId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "bob");
+      let plan = bind_sql(
+        &schema,
+        ctx,
+        RoleContext::role(RoleId::new(2)),
+        "SELECT id FROM sec_docs \
+     WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'alpha')",
+      )?;
+      let scan_id = *plan
+        .as_ref()
+        .rls_scan_li
+        .first()
+        .ok_or("row-security scan missing")?;
+      let filter_id = plan
+        .node_li
+        .iter()
+        .enumerate()
+        .find_map(|(idx, node)| match node {
+          PlanNode::Filter { input, .. } if *input == scan_id => {
+            Some(PlanId(u32::try_from(idx).unwrap_or(u32::MAX)))
+          }
+          _ => None,
+        })
+        .ok_or("outer filter over row-security scan missing")?;
+      let plan_ref = plan.as_ref();
+      assert!(plan_ref.is_rls_scan(scan_id));
+      // The conjunct lives on the outer `Filter`, which is not itself an RLS node:
+      // an owner-based guard would allow elision here.
+      assert!(!plan_ref.is_rls_scan(filter_id));
+      assert!(!plan_ref.gin_elision_allowed(scan_id));
+
+      // Both the row-security predicate and the user predicate stay in the plan.
+      let (scan_filter, where_pred) = match (plan.node(scan_id), plan.node(filter_id)) {
+        (Some(PlanNode::Scan(scan)), Some(PlanNode::Filter { pred, .. })) => (scan.filter, *pred),
+        _ => return Err("unexpected plan shape".into()),
+      };
+      assert!(scan_filter.is_some());
+      assert!(!matches!(
+        plan_ref.expr.node(where_pred),
+        Some(ExprNode::Bool(true))
+      ));
+
+      // Without RLS the same shape permits elision, so the guard is discriminating.
+      let plain =
+        SchemaSnapshot::from_ddl("CREATE TABLE plain_docs (id int8 NOT NULL, body text);")?;
+      let plain_plan = bind_sql(
+        &plain,
+        BindContext::new(TenantId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "bob"),
+        RoleContext::role(RoleId::new(2)),
+        "SELECT id FROM plain_docs \
+     WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'alpha')",
+      )?;
+      let plain_scan = plain_plan
+        .node_li
+        .iter()
+        .position(|node| matches!(node, PlanNode::Scan(_)))
+        .ok_or("plain scan missing")?;
+      let plain_scan = PlanId(u32::try_from(plain_scan).unwrap_or(u32::MAX));
+      assert!(plain_plan.as_ref().gin_elision_allowed(plain_scan));
+      Ok(())
+    })()
+    .map_err(|err| err.to_string())
+  })
+}
+
+#[test]
+fn abort_and_rollback_discards_pending_gin_ops() -> TestResult {
+  on_test_stack(|| {
+    (|| -> TestResult {
+      let rt = MockRuntime::new()?;
+      rt.block_on(Box::pin(async {
+        let (_, _, _, mut session, _) = new_pair().await?;
+        setup_docs(&mut session).await?;
+
+        exec(&mut session, "BEGIN").await?;
+        exec(
+          &mut session,
+          "UPDATE docs SET body = 'omega token' WHERE id = 1",
+        )
+        .await?;
+        session
+          .abort_and_rollback()
+          .await
+          .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+
+        // The next autocommit statement must not publish the rolled-back
+        // mutation: the index keeps the original document.
+        assert!(match_ids(&mut session, "omega").await?.is_empty());
+        assert_eq!(match_ids(&mut session, "alpha").await?, vec!["1"]);
+        Ok::<(), Box<dyn error::Error>>(())
+      }))?;
+      Ok(())
+    })()
+    .map_err(|err| err.to_string())
+  })
+}
+
+#[test]
+fn out_of_order_commit_watermark_prevents_premature_elision() -> TestResult {
+  on_test_stack(|| {
+    (|| -> TestResult {
+      let rt = MockRuntime::new()?;
+      rt.block_on(Box::pin(async {
+        let (engine, ..) = new_engine().await?;
+        let tier2 = &engine.tier2;
+        // Commit 160 finishes before commit 155: the newer commit must not
+        // advance the watermark past the still-applying older one.
+        tier2.gin_inflight_begin(155);
+        tier2.gin_inflight_begin(160);
+        tier2.gin_mark_committed(160);
+        assert_eq!(tier2.gin_commit_ts(), 154);
+        assert!(tier2.gin_inflight_conflict(158));
+        assert!(!tier2.gin_snapshot_ready(158));
+
+        // Once 155 applies the contiguous watermark reaches the newest commit.
+        tier2.gin_mark_committed(155);
+        assert_eq!(tier2.gin_commit_ts(), 160);
+        assert!(!tier2.gin_inflight_conflict(158));
+        assert!(tier2.gin_snapshot_ready(160));
+        // An older snapshot still keeps residual checks against newer entries.
+        assert!(!tier2.gin_snapshot_ready(159));
         Ok::<(), Box<dyn error::Error>>(())
       }))?;
       Ok(())
