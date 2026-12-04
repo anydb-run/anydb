@@ -147,6 +147,22 @@ char *psprintf(const char *fmt, ...) {
   return (char *)anydb_abi_palloc_fmt(buf, n);
 }
 
+int pg_sprintf(char *buf, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsprintf(buf, fmt, ap);
+  va_end(ap);
+  return n;
+}
+
+int pg_snprintf(char *buf, size_t size, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int n = format_va(buf, size, fmt, ap);
+  va_end(ap);
+  return n;
+}
+
 typedef struct {
   uintptr_t *elems;
   bool *nulls;

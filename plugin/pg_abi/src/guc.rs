@@ -255,24 +255,43 @@ pub unsafe extern "C" fn get_config_option_by_name(
   }
 }
 
-/// Exported PostgreSQL `SetConfigOption`.
+/// Exported PostgreSQL `SetConfigOption` / `set_config_option`.
 ///
 /// # Safety
 /// `name` and `value` must be valid C strings when non-null.
-#[unsafe(export_name = "SetConfigOption")]
+#[unsafe(export_name = "set_config_option")]
 pub unsafe extern "C" fn set_config_option(
   name: *const c_char,
   value: *const c_char,
   _context: c_int,
   _source: c_int,
-) {
+  _action: c_int,
+  _change_val: bool,
+  _elevel: c_int,
+  _is_reload: bool,
+) -> c_int {
   // SAFETY: `cstr_opt` checks non-null.
   let Some(name_str) = (unsafe { cstr_opt(name) }) else {
-    return;
+    return 0;
   };
   // SAFETY: `cstr_opt` checks non-null.
   let val_str = unsafe { cstr_opt(value) }.unwrap_or_default();
-  let _ = set_abi_guc(&name_str, &val_str);
+  c_int::from(set_abi_guc(&name_str, &val_str))
+}
+
+/// Exported PostgreSQL `SetConfigOption` (legacy backend spelling).
+///
+/// # Safety
+/// `name` and `value` must be valid C strings when non-null.
+#[unsafe(export_name = "SetConfigOption")]
+pub unsafe extern "C" fn set_config_option_legacy(
+  name: *const c_char,
+  value: *const c_char,
+  context: c_int,
+  source: c_int,
+) {
+  // SAFETY: Forwards the legacy four-argument call to the full PostgreSQL 19 entry point.
+  let _ = unsafe { set_config_option(name, value, context, source, 0, true, 0, false) };
 }
 
 /// Exported PostgreSQL `EmitWarningsOnPlaceholders` no-op shim.

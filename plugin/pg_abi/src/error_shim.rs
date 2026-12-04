@@ -2,15 +2,16 @@
 
 use core::{
   cell::RefCell,
-  ffi::{CStr, c_char, c_int},
+  ffi::{CStr, c_char, c_int, c_void},
   mem::take,
   ptr::null,
   str::from_utf8,
 };
 
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
+  PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_DUPLICATE_OBJECT,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_SYNTAX_ERROR,
   SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
   SQLSTATE_UNDEFINED_TABLE,
 };
@@ -86,7 +87,10 @@ fn leak_or_known_sqlstate(raw: &[u8; 5]) -> &'static str {
   let s = from_utf8(raw).unwrap_or("XX000");
   match s {
     "22023" => SQLSTATE_INVALID_PARAMETER_VALUE,
-    "22000" | "22012" | "22P02" => SQLSTATE_DATA_EXCEPTION,
+    "22000" => SQLSTATE_DATA_EXCEPTION,
+    "22P02" => SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    "22003" => SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    "22012" => SQLSTATE_DIVISION_BY_ZERO,
     "42601" => SQLSTATE_SYNTAX_ERROR,
     "42703" => SQLSTATE_UNDEFINED_COLUMN,
     "42883" => SQLSTATE_UNDEFINED_FUNCTION,
@@ -119,6 +123,24 @@ unsafe fn cstr_to_string(msg: *const c_char) -> String {
   unsafe { CStr::from_ptr(msg) }
     .to_string_lossy()
     .into_owned()
+}
+
+/// Raises a hard PostgreSQL `ERROR` from a Rust shim running inside an `anydb_abi_call_v1` frame.
+///
+/// # Safety
+/// Must be called while a C `sigsetjmp` trampoline frame is active; it never returns normally.
+pub unsafe fn raise_error(sqlstate: &[u8; 5], message: &str) -> ! {
+  let diag = PgDiag::new(leak_or_known_sqlstate(sqlstate), message.to_owned());
+  ERR_STATE.with(|st| {
+    *st.borrow_mut() = PendingError {
+      elevel: PG_ERROR_LEVEL,
+      committed: Some(diag),
+      ..PendingError::default()
+    };
+  });
+  // SAFETY: Unwinds to the enclosing `anydb_abi_call_v1` trampoline.
+  unsafe { anydb_abi_longjmp() };
+  unreachable!("PostgreSQL error trampoline returned control to the shim")
 }
 
 /// Exported PostgreSQL `errstart`.
@@ -200,6 +222,35 @@ pub unsafe extern "C" fn elog_start(
   _lineno: c_int,
   _funcname: *const c_char,
 ) {
+}
+
+/// Exported PostgreSQL 19 `errsave_start`.
+///
+/// PostgreSQL uses `errsave` for soft `ErrorSaveContext` capture. AnyDB does not model the
+/// context node yet, so every `errsave` is promoted to a hard `ERROR`; failing loudly keeps
+/// callers from observing a partially decoded value.
+///
+/// # Safety
+/// `domain` must be null or a valid C string.
+#[unsafe(export_name = "errsave_start")]
+pub unsafe extern "C" fn errsave_start(_context: *mut c_void, domain: *const c_char) -> bool {
+  // SAFETY: Delegates to the `ereport` state machine with the `ERROR` level.
+  unsafe { errstart(PG_ERROR_LEVEL, domain) }
+}
+
+/// Exported PostgreSQL 19 `errsave_finish`.
+///
+/// # Safety
+/// Follows an active `errsave_start` frame; unwinds through the enclosing trampoline.
+#[unsafe(export_name = "errsave_finish")]
+pub unsafe extern "C" fn errsave_finish(
+  _context: *mut c_void,
+  filename: *const c_char,
+  lineno: c_int,
+  funcname: *const c_char,
+) {
+  // SAFETY: Reuses the hard-error finish path with the same diagnostic fields.
+  unsafe { errfinish(filename, lineno, funcname) };
 }
 
 /// Callback used by `csrc/pg_trampoline.c::errmsg` / `errmsg_internal`.

@@ -3,16 +3,20 @@
 pub mod abi_types;
 pub mod array;
 pub mod control;
+pub mod cryptohash;
 pub mod error;
 pub mod error_shim;
 pub mod fmgr;
 pub mod guc;
+pub mod hash;
 pub mod loader;
 pub mod memctx;
+pub mod misc;
 pub mod script;
 pub mod spi_shim;
 pub mod srf;
 pub mod stringinfo;
+pub mod text_abi;
 pub mod varlena;
 
 use std::{
@@ -25,8 +29,8 @@ use std::{
 use anydb_base::SqlType;
 use anydb_plugin_spi::{
   InstallExtOpt, InstalledExtension, PluginCallCtx, PluginErr, PluginFuncDef, PluginFuncHandler,
-  PluginRegistry, PluginSqlHost, PluginSqlResult, PluginVolatility, Result as SpiResult,
-  normalize_ext_name,
+  PluginRegistry, PluginSqlHost, PluginSqlResult, PluginTypeDef, PluginVolatility,
+  Result as SpiResult, normalize_ext_name,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -123,15 +127,19 @@ impl PgAbiHost {
   #[must_use]
   pub fn fixture_so_path() -> Option<PathBuf> {
     option_env!("PG_ABI_TEST_FIXTURE")?;
-    let exe = current_exe().ok()?;
-    exe.ancestors().skip(1).find_map(|anc| {
-      let pkg_build_dir = anc.join("build").join("anydb_pg_abi");
-      read_dir(pkg_build_dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path().join("out").join(FIXTURE_SO_NAME))
-        .find(|path| path.is_file())
-    })
+    build_artifact_path(FIXTURE_SO_NAME, false)
+  }
+
+  /// Resolves the directory holding upstream PostgreSQL 19 `contrib` `.so` files and
+  /// their `.control` / versioned `.sql` assets compiled by the crate build script.
+  ///
+  /// Returns `None` when no PostgreSQL 19 server headers were available at build time,
+  /// in which case the live upstream tests skip themselves.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn upstream_ext_dir() -> Option<PathBuf> {
+    option_env!("PG_ABI_UPSTREAM_EXT")?;
+    build_artifact_path("upstream", true)
   }
 
   /// Initializes the ABI host with standard `$ANYDB_EXT_DIR` and PostgreSQL system directories.
@@ -398,6 +406,10 @@ impl PgAbiHost {
     }
 
     let before_funcs: Vec<String> = registry.all_func_li().into_iter().map(|f| f.name).collect();
+    let type_def_li = parse_created_type_li(&prepared.stmt_li);
+    for ty in &type_def_li {
+      registry.register_type(ty.clone());
+    }
 
     for stmt in prepared.stmt_li {
       sql_host.exec_sql(&stmt, false, 0).map_err(AbiError::from)?;
@@ -410,6 +422,7 @@ impl PgAbiHost {
       }
     }
 
+    let type_name_li = type_def_li.iter().map(|ty| ty.name.clone()).collect();
     let ext = InstalledExtension {
       oid: 0,
       name: prepared.name,
@@ -419,7 +432,7 @@ impl PgAbiHost {
       comment: prepared.comment,
       from_native_abi: true,
       func_name_li: new_funcs,
-      type_name_li: Vec::new(),
+      type_name_li,
       op_key_li: Vec::new(),
     };
     let oid = registry.record_installed(ext.clone());
@@ -441,6 +454,94 @@ impl PgAbiHost {
     }
     Ok(dest)
   }
+}
+
+/// Extracts `CREATE TYPE` declarations from an extension install script so the registry can
+/// describe the extension's SQL types (`citext`, `ltree`, `ean13`, ...).
+fn parse_created_type_li(stmt_li: &[String]) -> Vec<PluginTypeDef> {
+  let mut type_li: Vec<PluginTypeDef> = Vec::new();
+  for stmt in stmt_li {
+    let Some(def) = parse_created_type_def(stmt) else {
+      continue;
+    };
+    match type_li.iter_mut().find(|prev| prev.name == def.name) {
+      // A shell `CREATE TYPE name;` precedes the full definition; keep the richer record.
+      Some(existing) if def.input_func.is_some() => *existing = def,
+      Some(_) => {}
+      None => type_li.push(def),
+    }
+  }
+  type_li
+}
+
+/// Parses one `CREATE TYPE name (...)` / shell `CREATE TYPE name;` statement.
+///
+/// Custom extension types are mapped onto the closest host storage type: `LIKE = int8`
+/// becomes [`SqlType::Int8`], every other declaration stays [`SqlType::Text`] (the varlena
+/// family used by `ltree`, `citext`, and `hstore`).
+#[must_use]
+pub fn parse_created_type_def(stmt: &str) -> Option<PluginTypeDef> {
+  const PREFIX: &str = "create type ";
+  let trimmed = stmt.trim_start();
+  let lower = trimmed.to_ascii_lowercase();
+  if !lower.starts_with(PREFIX) {
+    return None;
+  }
+  let rest = trimmed.get(PREFIX.len()..)?;
+  let name = rest
+    .split(|ch: char| ch.is_whitespace() || ch == '(' || ch == ';')
+    .next()?
+    .trim_matches('"')
+    .to_ascii_lowercase();
+  if name.is_empty() {
+    return None;
+  }
+  let base_ty = if lower.contains("like = pg_catalog.int8") || lower.contains("like = int8") {
+    SqlType::Int8
+  } else {
+    SqlType::Text
+  };
+  let rest_lower = lower.get(PREFIX.len()..).unwrap_or_default();
+  Some(PluginTypeDef {
+    case_insensitive: name == "citext",
+    input_func: type_routine_name(rest, rest_lower, "input"),
+    output_func: type_routine_name(rest, rest_lower, "output"),
+    base_ty,
+    name,
+  })
+}
+
+/// Reads `KEY = routine` from a `CREATE TYPE (...)` option list.
+fn type_routine_name(original: &str, lower: &str, key: &str) -> Option<String> {
+  let key_pos = lower.find(key)?;
+  let after_key = lower.get(key_pos + key.len()..)?;
+  let eq_pos = after_key.find('=')?;
+  let value_start = key_pos + key.len() + eq_pos + 1;
+  let tail = original.get(value_start..)?.trim_start();
+  let end = tail
+    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+    .unwrap_or(tail.len());
+  let name = tail.get(..end)?.trim_matches('"');
+  (!name.is_empty()).then(|| name.to_ascii_lowercase())
+}
+
+/// Resolves a build-script artifact below the running test executable's target profile.
+fn build_artifact_path(name: &str, want_dir: bool) -> Option<PathBuf> {
+  let exe = current_exe().ok()?;
+  exe.ancestors().skip(1).find_map(|anc| {
+    let pkg_build_dir = anc.join("build").join("anydb_pg_abi");
+    read_dir(pkg_build_dir)
+      .ok()?
+      .filter_map(|entry| entry.ok())
+      .find_map(|entry| {
+        let path = entry.path().join("out").join(name);
+        if want_dir {
+          path.is_dir().then_some(path)
+        } else {
+          path.is_file().then_some(path)
+        }
+      })
+  })
 }
 
 struct CtxSqlAdapter<'a> {

@@ -3,7 +3,8 @@
 use core::{
   cmp::min,
   ffi::{CStr, c_char, c_int, c_void},
-  ptr::{copy_nonoverlapping, null_mut, read_unaligned},
+  mem::size_of,
+  ptr::{copy_nonoverlapping, null_mut, read_unaligned, write_unaligned},
   slice,
 };
 
@@ -11,9 +12,10 @@ use anydb_base::{OwnedDatum, SqlType};
 use hipstr::{LocalHipByt, LocalHipStr};
 
 use crate::{
-  abi_types::PgDatum,
+  abi_types::{FunctionCallInfoBaseData, NullableDatum, PgDatum},
   array::{owned_from_pg_array, pg_array_from_owned},
   error::{AbiError, Result},
+  error_shim::raise_error,
   memctx::palloc,
 };
 
@@ -133,6 +135,120 @@ pub unsafe extern "C" fn pg_detoast_datum_slice(
   bytes_to_varlena(&full[start..end])
 }
 
+/// Parses a PostgreSQL textual UUID (`xxxxxxxx-xxxx-...`, 32 bare hex digits, or `{...}`).
+fn parse_uuid_text(raw: &str) -> Option<[u8; 16]> {
+  let trimmed = raw.trim();
+  let stripped = trimmed
+    .strip_prefix('{')
+    .and_then(|rest| rest.strip_suffix('}'))
+    .unwrap_or(trimmed);
+  let mut out = [0u8; 16];
+  let mut nibble_li = [0u8; 32];
+  let mut count = 0usize;
+  for ch in stripped.chars() {
+    if ch == '-' {
+      continue;
+    }
+    let digit = ch.to_digit(16)? as u8;
+    *nibble_li.get_mut(count)? = digit;
+    count += 1;
+  }
+  if count != 32 {
+    return None;
+  }
+  for (idx, slot) in out.iter_mut().enumerate() {
+    *slot = (nibble_li[idx * 2] << 4) | nibble_li[idx * 2 + 1];
+  }
+  Some(out)
+}
+
+/// Formats 16 UUID bytes as canonical lowercase `8-4-4-4-12` text.
+fn format_uuid_text(bytes: &[u8; 16]) -> String {
+  use core::fmt::Write as _;
+  let mut out = String::with_capacity(36);
+  for (idx, byte) in bytes.iter().enumerate() {
+    if matches!(idx, 4 | 6 | 8 | 10) {
+      out.push('-');
+    }
+    let _ = write!(out, "{byte:02x}");
+  }
+  out
+}
+
+/// Reads argument `idx` from a V1 `pg_uuid_t` call frame.
+///
+/// # Safety
+/// `fcinfo` must point to a valid `FunctionCallInfoBaseData` with at least `idx + 1` arguments.
+unsafe fn v1_arg(fcinfo: *mut FunctionCallInfoBaseData, idx: usize) -> PgDatum {
+  // SAFETY: The flexible argument vector immediately follows the fixed `fcinfo` header.
+  let args = unsafe {
+    fcinfo
+      .cast::<u8>()
+      .add(size_of::<FunctionCallInfoBaseData>())
+  };
+  let offset = idx * size_of::<NullableDatum>();
+  let mut raw = [0u8; size_of::<PgDatum>()];
+  // SAFETY: Caller guarantees the requested argument slot exists; decode unaligned bytes.
+  unsafe { copy_nonoverlapping(args.add(offset), raw.as_mut_ptr(), raw.len()) };
+  PgDatum::from_ne_bytes(raw)
+}
+
+/// Exported PostgreSQL V1 `uuid_in`: parse a textual UUID into 16 raw bytes.
+///
+/// # Safety
+/// `fcinfo` must be a valid V1 call frame carrying one `cstring` argument.
+#[unsafe(export_name = "uuid_in")]
+pub unsafe extern "C" fn uuid_in(fcinfo: *mut FunctionCallInfoBaseData) -> PgDatum {
+  // SAFETY: `fcinfo` must carry one `cstring` argument.
+  let str_ptr = unsafe { v1_arg(fcinfo, 0) } as *const c_char;
+  if str_ptr.is_null() {
+    return 0;
+  }
+  // SAFETY: Caller guarantees a NUL-terminated C string argument.
+  let raw = unsafe { CStr::from_ptr(str_ptr) }.to_string_lossy();
+  let Some(uuid) = parse_uuid_text(&raw) else {
+    let message = format!("invalid input syntax for type uuid: {raw:?}");
+    // SAFETY: Called inside the extension trampoline, which owns the active jump frame.
+    unsafe { raise_error(b"22P02", &message) };
+  };
+  // SAFETY: Allocates 16 bytes in the active `MemoryContext`.
+  let out = unsafe { palloc(16).cast::<u8>() };
+  if out.is_null() {
+    return 0;
+  }
+  // SAFETY: `out` owns 16 writable bytes.
+  unsafe { copy_nonoverlapping(uuid.as_ptr(), out, 16) };
+  out as PgDatum
+}
+
+/// Exported PostgreSQL V1 `uuid_out`: format 16 raw UUID bytes as canonical lowercase text.
+///
+/// # Safety
+/// `fcinfo` must be a valid V1 call frame carrying one `uuid` argument.
+#[unsafe(export_name = "uuid_out")]
+pub unsafe extern "C" fn uuid_out(fcinfo: *mut FunctionCallInfoBaseData) -> PgDatum {
+  // SAFETY: `fcinfo` must carry one `uuid` argument.
+  let uuid = unsafe { v1_arg(fcinfo, 0) } as *const c_void;
+  if uuid.is_null() {
+    return 0;
+  }
+  let mut bytes = [0u8; 16];
+  // SAFETY: Caller guarantees 16 readable bytes.
+  unsafe { copy_nonoverlapping(uuid.cast::<u8>(), bytes.as_mut_ptr(), 16) };
+  let text = format_uuid_text(&bytes);
+  // SAFETY: Allocates `text.len() + 1` bytes in the active `MemoryContext`.
+  let out = unsafe { palloc(text.len() + 1).cast::<u8>() };
+  if out.is_null() {
+    return 0;
+  }
+  // SAFETY: `out` owns `text.len() + 1` writable bytes.
+  unsafe {
+    copy_nonoverlapping(text.as_ptr(), out, text.len());
+    *out.add(text.len()) = 0;
+  }
+  out as PgDatum
+}
+
 /// Exported PostgreSQL `text_to_cstring`.
 ///
 /// # Safety
@@ -188,6 +304,39 @@ pub unsafe extern "C" fn cstring_to_text(s: *const c_char) -> *mut c_void {
   bytes_to_varlena(cstr.to_bytes())
 }
 
+/// Parses `(x,y)` point text into a 16-byte PostgreSQL `Point` value.
+fn point_text_to_datum(text: &str) -> Result<PgDatum> {
+  let inner = text
+    .trim()
+    .strip_prefix('(')
+    .and_then(|rest| rest.strip_suffix(')'))
+    .ok_or_else(|| AbiError::UnsupportedType(format!("invalid point literal: {text}")))?;
+  let (x_raw, y_raw) = inner
+    .split_once(',')
+    .ok_or_else(|| AbiError::UnsupportedType(format!("invalid point literal: {text}")))?;
+  let x = x_raw
+    .trim()
+    .parse::<f64>()
+    .map_err(|_| AbiError::UnsupportedType(format!("invalid point literal: {text}")))?;
+  let y = y_raw
+    .trim()
+    .parse::<f64>()
+    .map_err(|_| AbiError::UnsupportedType(format!("invalid point literal: {text}")))?;
+  // SAFETY: Allocates two `f64` values in the active `MemoryContext`.
+  let ptr = unsafe { palloc(16).cast::<u8>() };
+  if ptr.is_null() {
+    return Err(AbiError::UnsupportedType(String::from(
+      "point allocation failed",
+    )));
+  }
+  // SAFETY: `ptr` owns 16 writable bytes for the two coordinates.
+  unsafe {
+    write_unaligned(ptr.cast::<f64>(), x);
+    write_unaligned(ptr.add(8).cast::<f64>(), y);
+  }
+  Ok(ptr as usize)
+}
+
 /// Converts a host [`OwnedDatum`] into a PostgreSQL `Datum` word in the active `MemoryContext`.
 pub fn owned_to_pg_datum(val: &OwnedDatum, expected_ty: SqlType) -> Result<(PgDatum, bool)> {
   if val.is_null() {
@@ -219,9 +368,20 @@ pub fn owned_to_pg_datum(val: &OwnedDatum, expected_ty: SqlType) -> Result<(PgDa
           }
         }
         ptr as usize
+      } else if expected_ty == SqlType::Point {
+        point_text_to_datum(s)?
       } else {
         bytes_to_varlena(s.as_bytes()) as usize
       }
+    }
+    OwnedDatum::Bytea(b) if expected_ty == SqlType::Uuid && b.len() == 16 => {
+      // SAFETY: Allocates the fixed 16-byte PostgreSQL `uuid` representation.
+      let ptr = unsafe { palloc(16).cast::<u8>() };
+      if !ptr.is_null() {
+        // SAFETY: `ptr` owns 16 writable bytes.
+        unsafe { copy_nonoverlapping(b.as_ptr(), ptr, 16) };
+      }
+      ptr as usize
     }
     OwnedDatum::Bytea(b) | OwnedDatum::Jsonb(b) => bytes_to_varlena(b.as_slice()) as usize,
     OwnedDatum::Uuid(u) => {
@@ -304,6 +464,31 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         // SAFETY: `varlena*` payload copied into `LocalHipByt`.
         let bytes = unsafe { varlena_to_bytes(ptr) };
         OwnedDatum::Jsonb(LocalHipByt::from(bytes.to_vec()))
+      }
+    }
+    SqlType::Uuid => {
+      let ptr = datum as *const u8;
+      if ptr.is_null() {
+        OwnedDatum::Null
+      } else {
+        let mut bytes = [0u8; 16];
+        // SAFETY: PostgreSQL `uuid` datum points to 16 readable bytes.
+        unsafe { copy_nonoverlapping(ptr, bytes.as_mut_ptr(), 16) };
+        // `OwnedDatum` does not expose a raw UUID constructor without an extra crate
+        // dependency, so the fixed 16-byte value travels as `bytea` inside the ABI host.
+        OwnedDatum::Bytea(LocalHipByt::from(bytes.to_vec()))
+      }
+    }
+    SqlType::Point => {
+      let ptr = datum as *const u8;
+      if ptr.is_null() {
+        OwnedDatum::Null
+      } else {
+        // SAFETY: PostgreSQL `point` datum points to two native `f64` coordinates.
+        let x = unsafe { read_unaligned(ptr.cast::<f64>()) };
+        // SAFETY: The second coordinate starts eight bytes after the first.
+        let y = unsafe { read_unaligned(ptr.add(8).cast::<f64>()) };
+        OwnedDatum::Text(LocalHipStr::from(format!("({x},{y})")))
       }
     }
     SqlType::AnyArray => {

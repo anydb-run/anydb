@@ -34,8 +34,10 @@ use anydb_plan::{
   BindContext, ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta,
 };
 #[cfg(feature = "pg_abi")]
-use anydb_plugin_spi::InstalledExtension;
+use anydb_plugin::pg_abi::parse_created_type_def;
 use anydb_plugin_spi::{InstallExtOpt, PluginRegistry};
+#[cfg(feature = "pg_abi")]
+use anydb_plugin_spi::{InstalledExtension, PluginTypeDef};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_sysview::relation as sysview_relation;
 use hio::sync::Mutex;
@@ -4131,6 +4133,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
       .map(|f| f.name)
       .collect();
     run_extension_script_li(engine, auth, txn, catalog, bridge, &prepared.stmt_li).await?;
+    let type_name_li = register_script_type_li(engine, &prepared.stmt_li);
     let mut new_funcs = Vec::new();
     for f in engine.plugin_reg.borrow().all_func_li() {
       if !before_funcs.contains(&f.name) && !new_funcs.contains(&f.name) {
@@ -4146,7 +4149,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
       comment: prepared.comment,
       from_native_abi: true,
       func_name_li: new_funcs,
-      type_name_li: Vec::new(),
+      type_name_li,
       op_key_li: Vec::new(),
     };
     engine.plugin_reg.borrow_mut().record_installed(ext);
@@ -4160,6 +4163,30 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
       format!("extension \"{name}\" is not available"),
     ))
   }
+}
+
+/// Registers every `CREATE TYPE` declared by a native extension script and returns its names.
+#[cfg(feature = "pg_abi")]
+fn register_script_type_li(engine: &EngineCtx, stmt_li: &[String]) -> Vec<String> {
+  let mut type_li: Vec<PluginTypeDef> = Vec::new();
+  for stmt in stmt_li {
+    let Some(def) = parse_created_type_def(stmt) else {
+      continue;
+    };
+    match type_li.iter_mut().find(|prev| prev.name == def.name) {
+      // A shell `CREATE TYPE name;` precedes the full definition; keep the richer record.
+      Some(existing) if def.input_func.is_some() => *existing = def,
+      Some(_) => {}
+      None => type_li.push(def),
+    }
+  }
+  {
+    let mut registry = engine.plugin_reg.borrow_mut();
+    for ty in &type_li {
+      registry.register_type(ty.clone());
+    }
+  }
+  type_li.into_iter().map(|ty| ty.name).collect()
 }
 
 #[cfg(feature = "pg_abi")]
@@ -4207,6 +4234,7 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
     .plugin_host
     .prepare_control_install(name, schema, None, cascade)?;
   run_extension_script_li(engine, auth, txn, catalog, bridge, &prepared.stmt_li).await?;
+  let type_name_li = register_script_type_li(engine, &prepared.stmt_li);
   let ext = InstalledExtension {
     oid: 0,
     name: prepared.name,
@@ -4216,7 +4244,7 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
     comment: prepared.comment,
     from_native_abi: true,
     func_name_li: Vec::new(),
-    type_name_li: Vec::new(),
+    type_name_li,
     op_key_li: Vec::new(),
   };
   engine.plugin_reg.borrow_mut().record_installed(ext);

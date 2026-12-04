@@ -15,19 +15,39 @@ use libc::{RTLD_GLOBAL, RTLD_NOW, dlclose, dlerror, dlopen, dlsym};
 
 use crate::{
   abi_types::{PG_VERSION_NUM, PgFinfoFn, PgInitFn, PgMagicFn, PgV1Fn},
-  array,
+  array, cryptohash,
   error::{AbiError, Result},
-  error_shim, fmgr, guc, memctx, spi_shim, srf, stringinfo, varlena,
+  error_shim, fmgr, guc, hash, memctx, misc, spi_shim, srf, stringinfo, text_abi, varlena,
 };
 
 /// Minimum PostgreSQL major version (`15.0`) accepted by dynamic `.so` compatibility mode.
 const MIN_COMPAT_MAJOR: i32 = 1500;
 
+#[cfg(pg_popcount_fnptr)]
+fn popcount_anchor() -> usize {
+  (&raw const misc::PG_POPCOUNT_OPTIMIZED).cast::<u8>() as usize
+}
+
+#[cfg(not(pg_popcount_fnptr))]
+fn popcount_anchor() -> usize {
+  misc::pg_popcount_optimized as *const () as usize
+}
+
+#[cfg(pg_popcount_fnptr)]
+fn popcount_masked_anchor() -> usize {
+  (&raw const misc::PG_POPCOUNT_MASKED_OPTIMIZED).cast::<u8>() as usize
+}
+
+#[cfg(not(pg_popcount_fnptr))]
+fn popcount_masked_anchor() -> usize {
+  misc::pg_popcount_masked_optimized as *const () as usize
+}
+
 /// Keeps all exported PostgreSQL C-ABI shims anchored across `lto = "fat"` so `dlsym` inside `.so`
 /// extensions resolves every host symbol at runtime.
 pub fn ensure_abi_symbols_linked() {
   memctx::ensure_mem_contexts_init();
-  let addr_li: [usize; 54] = [
+  let addr_li = [
     memctx::palloc as *const () as usize,
     memctx::palloc0 as *const () as usize,
     memctx::palloc_extended as *const () as usize,
@@ -60,6 +80,8 @@ pub fn ensure_abi_symbols_linked() {
     varlena::text_to_cstring as *const () as usize,
     varlena::cstring_to_text as *const () as usize,
     varlena::cstring_to_text_with_len as *const () as usize,
+    varlena::uuid_in as *const () as usize,
+    varlena::uuid_out as *const () as usize,
     stringinfo::init_string_info as *const () as usize,
     stringinfo::make_string_info as *const () as usize,
     stringinfo::enlarge_string_info as *const () as usize,
@@ -82,13 +104,57 @@ pub fn ensure_abi_symbols_linked() {
     guc::set_config_option as *const () as usize,
     srf::init_multi_func_call as *const () as usize,
     srf::per_multi_func_call as *const () as usize,
-  ];
-  let extra: [usize; 3] = [
     srf::end_multi_func_call as *const () as usize,
     spi_shim::spi_connect as *const () as usize,
     spi_shim::spi_execute as *const () as usize,
+    spi_shim::spi_finish as *const () as usize,
+    spi_shim::spi_getvalue as *const () as usize,
+    misc::palloc_mul as *const () as usize,
+    misc::palloc0_mul as *const () as usize,
+    misc::repalloc_mul as *const () as usize,
+    misc::array_get_n_items as *const () as usize,
+    misc::array_contains_nulls as *const () as usize,
+    popcount_anchor(),
+    popcount_masked_anchor(),
+    misc::pg_qsort as *const () as usize,
+    misc::check_stack_depth as *const () as usize,
+    misc::process_interrupts as *const () as usize,
+    misc::generic_restriction_selectivity as *const () as usize,
+    misc::has_fn_opclass_options as *const () as usize,
+    misc::get_fn_opclass_options as *const () as usize,
+    misc::init_local_reloptions as *const () as usize,
+    misc::add_local_int_reloption as *const () as usize,
+    misc::register_reloptions_validator as *const () as usize,
+    misc::pq_begintypsend as *const () as usize,
+    misc::pq_endtypsend as *const () as usize,
+    misc::pq_sendtext as *const () as usize,
+    misc::pq_getmsgint as *const () as usize,
+    misc::pq_getmsgtext as *const () as usize,
+    text_abi::pg_database_locale as *const () as usize,
+    text_abi::pg_mblen_cstr as *const () as usize,
+    text_abi::pg_mblen_range as *const () as usize,
+    text_abi::t_isalnum_cstr as *const () as usize,
+    text_abi::pg_strfold as *const () as usize,
+    text_abi::str_tolower as *const () as usize,
+    text_abi::varstr_cmp as *const () as usize,
+    hash::hash_bytes as *const () as usize,
+    hash::hash_bytes_extended as *const () as usize,
+    hash::hash_bytes_uint32 as *const () as usize,
+    hash::hash_bytes_uint32_extended as *const () as usize,
+    cryptohash::pg_cryptohash_create as *const () as usize,
+    cryptohash::pg_cryptohash_init as *const () as usize,
+    cryptohash::pg_cryptohash_update as *const () as usize,
+    cryptohash::pg_cryptohash_final as *const () as usize,
+    cryptohash::pg_cryptohash_free as *const () as usize,
+    cryptohash::pg_cryptohash_error as *const () as usize,
+    guc::set_config_option as *const () as usize,
+    guc::mark_guc_prefix_reserved as *const () as usize,
+    error_shim::errsave_start as *const () as usize,
+    error_shim::errsave_finish as *const () as usize,
+    (&raw const misc::PG_CRC32_TABLE).cast::<u8>() as usize,
+    (&raw const misc::PG_NUMBER_OF_ONES).cast::<u8>() as usize,
   ];
-  let _ = black_box((addr_li, extra));
+  let _ = black_box(addr_li);
 }
 
 /// Loaded PostgreSQL C/`.so` dynamic library validated via `Pg_magic_func`.
