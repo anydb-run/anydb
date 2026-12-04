@@ -1,6 +1,6 @@
 //! Numeric mathematical built-ins.
 
-use anydb_base::Datum;
+use anydb_base::{Datum, OwnedDatum};
 
 use super::{
   EvalCtx,
@@ -104,9 +104,7 @@ fn width_bucket<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   {
     let mut lower = f64::NEG_INFINITY;
     for index in 0..threshold_li.len() {
-      let value = threshold_li
-        .get_owned(index)
-        .unwrap_or(anydb_base::OwnedDatum::Null);
+      let value = threshold_li.get_owned(index).unwrap_or(OwnedDatum::Null);
       let bound = as_f64(value.as_datum())?;
       if bound < lower {
         return Err(Error::InvalidArgument("thresholds must be ascending"));

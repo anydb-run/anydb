@@ -16,6 +16,7 @@ use sonic_rs::{
 };
 
 use crate::{
+  OwnedDatum,
   datum::{Datum, civil_from_day},
   error::Error,
   numeric::PgNumeric,
@@ -932,7 +933,7 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
         if index != 0 {
           out.push(',');
         }
-        let value = array.get_owned(index).unwrap_or(crate::OwnedDatum::Null);
+        let value = array.get_owned(index).unwrap_or(OwnedDatum::Null);
         write_datum_json(value.as_datum(), out)?;
       }
       out.push(']');
