@@ -1,6 +1,6 @@
 //! Residual predicate elision for index-covered conjuncts.
 
-use anydb_base::SqlType;
+use anydb_base::{SqlType, TableId, TierPolicy};
 use anydb_expr::{ExprId, ExprNode};
 use anydb_plan::{Error, ExprTy, PlanIr, PlanNode, ScanNode, opt::elide_conjunct};
 
@@ -15,14 +15,14 @@ fn push_bool(plan: &mut PlanIr, value: bool) -> Result<ExprId, Error> {
 
 fn scan(plan: &mut PlanIr, filter: Option<ExprId>) -> Result<anydb_plan::PlanId, Error> {
   plan.push_node(PlanNode::Scan(ScanNode {
-    table_id: anydb_base::TableId::new(1),
+    table_id: TableId::new(1),
     schema_sig: 0,
     scope_id: None,
     col_li: 0..2,
     key_slot: 0,
     sys_col_li: Vec::new(),
     filter,
-    tier_policy: anydb_base::TierPolicy::HOT_ONLY,
+    tier_policy: TierPolicy::HOT_ONLY,
   }))
 }
 
