@@ -142,6 +142,7 @@ async fn cancel_wakes_a_parked_session() {
   let addr = listener.tcp_addr().expect("addr");
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
+  config.idle_park_delay = Duration::ZERO;
   let server_stop = stop.clone();
   let mut server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
   let server_task = async move {

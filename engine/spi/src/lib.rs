@@ -8,6 +8,7 @@ mod auth;
 mod cdc;
 mod metering;
 mod module;
+mod server;
 mod session;
 
 pub use auth::{
@@ -16,4 +17,8 @@ pub use auth::{
 pub use cdc::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi};
 pub use metering::UsageSinkSpi;
 pub use module::EngineModuleSpi;
+pub use server::{
+  HandshakeOutcome, IdleParkReq, IdleTls, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn,
+  ResumedConn, RunOutcome,
+};
 pub use session::{DehydratedOverlay, EngineSessionSpi, IdleSessionSpi, SessionAction};

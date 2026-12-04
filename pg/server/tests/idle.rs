@@ -2,20 +2,43 @@
 
 mod support;
 
-use std::time::Duration;
+use core::cell::Cell;
+use std::{rc::Rc, time::Duration};
 
 use anydb_pg_net::Shutdown;
-use anydb_pg_server::Server;
+use anydb_pg_server::{Server, SessionOpenSpi};
+use anydb_pg_spi::{PgResult, SessionAuth};
 use hio::time::sleep;
 use support::{
-  Client, MockAuth, PASSWORD, USER, bind, cfg, expect_command, expect_ready, expect_tag,
-  expect_value,
+  Client, MockAuth, MockRepl, MockSession, PASSWORD, USER, bind, cfg, expect_command, expect_ready,
+  expect_tag, expect_value,
 };
+
+/// Executor opener that records how many sessions were created.
+struct CountingOpen {
+  /// Number of `open_session` calls.
+  cnt: Rc<Cell<usize>>,
+}
+
+impl SessionOpenSpi for CountingOpen {
+  type Session = MockSession;
+  type Repl = MockRepl;
+
+  async fn open_session(&mut self, _auth: &SessionAuth) -> PgResult<Self::Session> {
+    self.cnt.set(self.cnt.get() + 1);
+    Ok(MockSession::new())
+  }
+
+  async fn open_repl(&mut self, _auth: &SessionAuth) -> PgResult<Self::Repl> {
+    Ok(MockRepl)
+  }
+}
 
 #[hio::test]
 async fn idle_set_rehydrates_and_restores_guc() {
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
+  config.idle_park_delay = Duration::ZERO;
   config.deep_idle = Duration::from_secs(30);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
@@ -69,6 +92,7 @@ async fn idle_set_rehydrates_and_restores_guc() {
 async fn deep_idle_serializes_the_overlay_into_a_page() {
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
+  config.idle_park_delay = Duration::ZERO;
   config.deep_idle = Duration::from_millis(20);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
@@ -125,6 +149,7 @@ async fn deep_idle_serializes_the_overlay_into_a_page() {
 async fn parked_hangup_releases_the_connection_slot() {
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
+  config.idle_park_delay = Duration::ZERO;
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
@@ -173,6 +198,7 @@ async fn parked_hangup_releases_the_connection_slot() {
 async fn prepared_stmt_survives_an_idle_cycle() {
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
+  config.idle_park_delay = Duration::ZERO;
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
@@ -227,4 +253,56 @@ async fn prepared_stmt_survives_an_idle_cycle() {
     client_stop.trigger();
   };
   hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn hot_grace_serves_consecutive_queries_without_parking() {
+  let mut config = cfg(true);
+  config.idle_sweep = Duration::from_millis(10);
+  config.idle_park_delay = Duration::from_millis(500);
+  config.shutdown_grace = Duration::from_millis(100);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  let stat = server.stat();
+  let client_stat = stat.clone();
+  let open_cnt = Rc::new(Cell::new(0));
+  let server_cnt = Rc::clone(&open_cnt);
+  let server_task = async move {
+    let mut open = CountingOpen { cnt: server_cnt };
+    server
+      .run(listener, server_stop, &mut open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client_cnt = Rc::clone(&open_cnt);
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    for _ in 0..2 {
+      client.query("SELECT 1").await.expect("select");
+      assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+      assert_eq!(expect_value(&mut client).await, "1");
+      assert_eq!(expect_command(&mut client).await, "SELECT 1");
+      assert_eq!(expect_ready(&mut client).await, b'I');
+    }
+    // Both requests fit inside the grace window: the connection never parked,
+    // so no idle slot and no second executor were created.
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(client_stat.idle(), 0, "the hot connection must not park");
+    assert_eq!(client_stat.active(), 1, "the hot connection stays active");
+    assert_eq!(client_cnt.get(), 1, "the executor must be reused in place");
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+  assert_eq!(stat.idle(), 0);
+  assert_eq!(stat.active(), 0);
+  assert_eq!(open_cnt.get(), 1);
 }

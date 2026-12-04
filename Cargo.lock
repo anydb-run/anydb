@@ -251,7 +251,9 @@ name = "anydb_engine_spi"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "hio",
  "hio_sync",
+ "hio_tls",
  "hipstr",
 ]
 

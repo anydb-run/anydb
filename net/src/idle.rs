@@ -6,21 +6,21 @@
 //! long-idle overlays into Tier 2A (`DeepOverlay` backed by [`PageArena`] with
 //! unused trailing pages discarded).
 
-use core::{mem::size_of, time::Duration};
-use std::time::Instant;
+use core::{cell::Cell, mem::size_of, time::Duration};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::now_us;
-use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi};
+use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTls, ResumedConn};
 use hio::{
-  Either,
+  Either, ReclaimId,
   idle::{IdleEvent, IdleKey, IdleTcpSet, idle_set_with},
   select,
   sync::AbortToken,
-  tcp::TcpStream,
   time::sleep_until,
+  try_register_reclaim, unregister_reclaim,
 };
 use hio_buf::{PageArena, page_byte};
-use hio_tls::TlsState;
+use hio_trait::ReclaimHook;
 
 use crate::error::{Error, Result};
 
@@ -30,57 +30,29 @@ pub fn unix_now_ms() -> u64 {
   u64::try_from(now_us()).unwrap_or(0) / 1000
 }
 
-/// How a parked TCP transport protects its records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdleTlsMode {
-  /// Plaintext TCP.
-  Plain,
-  /// Kernel TLS; no userspace state is retained.
-  Ktls,
-  /// Userspace TLS; the handshake state is parked beside the socket.
-  UserTls,
+/// Shared flag set by the 1 Hz executor reclaim tick.
+///
+/// The hook cannot borrow the idle set (it may run between polls of the owning
+/// task), so it only records that a reclaim pass is due. The pool consumes the
+/// flag from its own loop and then releases slab pages.
+struct ReclaimTick {
+  /// Whether a reclaim pass is due.
+  due: Cell<bool>,
 }
 
-/// Compact TLS payload of one parked connection.
-pub enum IdleTls {
-  /// Plaintext TCP.
-  Plain,
-  /// Kernel TLS; no userspace state is retained.
-  Ktls,
-  /// Userspace TLS; the handshake state is parked beside the socket.
-  UserTls(Box<TlsState>),
+impl ReclaimTick {
+  /// Creates a flag that is not yet due.
+  fn new() -> Self {
+    Self {
+      due: Cell::new(false),
+    }
+  }
 }
 
-impl IdleTls {
-  /// Constructs an [`IdleTls`] from a mode and optional userspace TLS state.
-  pub fn from_parts(mode: IdleTlsMode, state: Option<TlsState>) -> Self {
-    match mode {
-      IdleTlsMode::Plain => Self::Plain,
-      IdleTlsMode::Ktls => Self::Ktls,
-      IdleTlsMode::UserTls => match state {
-        Some(state) => Self::UserTls(Box::new(state)),
-        None => Self::Plain,
-      },
-    }
-  }
-
-  /// Record protection mode of this parked transport.
+impl ReclaimHook for ReclaimTick {
   #[inline]
-  pub const fn mode(&self) -> IdleTlsMode {
-    match self {
-      Self::Plain => IdleTlsMode::Plain,
-      Self::Ktls => IdleTlsMode::Ktls,
-      Self::UserTls(_) => IdleTlsMode::UserTls,
-    }
-  }
-
-  /// Extracts the userspace TLS state, if any.
-  #[inline]
-  pub fn into_state(self) -> Option<TlsState> {
-    match self {
-      Self::UserTls(state) => Some(*state),
-      Self::Plain | Self::Ktls => None,
-    }
+  fn on_reclaim(&self, _now_ns: u64) {
+    self.due.set(true);
   }
 }
 
@@ -174,36 +146,6 @@ impl<S> IdleSlot<S> {
     self.overlay = IdleOverlayState::Deep(Box::new(deep));
     Ok(())
   }
-}
-
-/// Request to park an idle connection into [`IdleConnPool`].
-pub struct IdleParkReq<S> {
-  /// Caller-assigned unique connection identifier.
-  pub id: u64,
-  /// Plain TCP transport below TLS.
-  pub io: TcpStream,
-  /// Parked TLS mode and optional userspace state.
-  pub tls: IdleTls,
-  /// Abort broadcast observed while parked.
-  pub abort: AbortToken,
-  /// Protocol session state implementing [`IdleSessionSpi`].
-  pub session: S,
-  /// Coarse Unix millisecond timestamp when overlay moves to Tier 2A (`0` = disabled).
-  pub deep_at_ms: u64,
-}
-
-/// Unparked and rehydrated connection returned from [`IdleConnPool`].
-pub struct ResumedConn<S> {
-  /// Caller-assigned connection identifier.
-  pub id: u64,
-  /// Plain TCP transport below TLS.
-  pub io: TcpStream,
-  /// Parked TLS mode and optional userspace state.
-  pub tls: IdleTls,
-  /// Abort broadcast observed while parked.
-  pub abort: AbortToken,
-  /// Rehydrated protocol session state.
-  pub session: S,
 }
 
 /// Result of removing one connection from [`IdleConnPool`].
@@ -318,6 +260,14 @@ fn swap_remove_slot(key_li: &mut Vec<IdleKey>, slot_idx: usize) -> Option<IdleKe
   (slot_idx < last).then(|| key_li[slot_idx])
 }
 
+impl<S: IdleSessionSpi> Drop for IdleConnPool<S> {
+  fn drop(&mut self) {
+    if let Some(id) = self.reclaim_id.take() {
+      let _ = unregister_reclaim(id);
+    }
+  }
+}
+
 /// Protocol-agnostic per-core three-tier idle connection pool.
 pub struct IdleConnPool<S: IdleSessionSpi> {
   /// Parked sockets with inline [`IdleSlot<S>`] metadata.
@@ -330,6 +280,10 @@ pub struct IdleConnPool<S: IdleSessionSpi> {
   sweep: Duration,
   /// Monotonic instant of the next coarse sweep.
   next_sweep: Instant,
+  /// 1 Hz reclaim flag shared with the executor tick.
+  reclaim: Rc<ReclaimTick>,
+  /// Registered reclaim hook handle, absent outside an executor context.
+  reclaim_id: Option<ReclaimId>,
 }
 
 impl<S: IdleSessionSpi> IdleConnPool<S> {
@@ -340,6 +294,10 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// Returns the driver failure of the underlying idle set.
   pub fn new(sweep: Duration, batch: usize) -> Result<Self> {
     let set = idle_set_with()?;
+    let reclaim = Rc::new(ReclaimTick::new());
+    // Without a current executor the hook cannot be armed; the pool still
+    // reclaims on its own sweep, so this is not an error.
+    let reclaim_id = try_register_reclaim(reclaim.clone()).ok();
     Ok(Self {
       set,
       key_li: Vec::new(),
@@ -352,6 +310,8 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       ],
       sweep,
       next_sweep: Instant::now() + sweep,
+      reclaim,
+      reclaim_id,
     })
   }
 
@@ -361,7 +321,19 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// Returns [`Error::IdleWouldBlock`] if `can_dehydrate()` is false,
   /// [`Error::State`] if `io.has_buffered_read()` is true, or driver errors.
-  pub fn park(&mut self, mut req: IdleParkReq<S>) -> Result<()> {
+  pub fn park(&mut self, req: IdleParkReq<S>) -> Result<()> {
+    self.park_keyed(req).map(|_key| ())
+  }
+
+  /// Dehydrates `req.session`, parks `req.io`, and returns the assigned key.
+  ///
+  /// The key addresses the parked connection for the inline fast path
+  /// ([`Self::try_recv`], [`Self::try_send`], [`Self::rearm`]).
+  ///
+  /// # Errors
+  ///
+  /// Same conditions as [`Self::park`].
+  pub fn park_keyed(&mut self, mut req: IdleParkReq<S>) -> Result<IdleKey> {
     if !req.session.can_dehydrate() {
       return Err(Error::IdleWouldBlock);
     }
@@ -390,7 +362,73 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       .park_with(req.io, slot)
       .map_err(|(_stream, err)| Error::from(err))?;
     self.key_li.push(key);
-    Ok(())
+    Ok(key)
+  }
+
+  /// Borrows the metadata of one parked connection.
+  #[inline]
+  pub fn slot(&self, key: IdleKey) -> Option<&IdleSlot<S>> {
+    self.set.get(key)
+  }
+
+  /// Mutably borrows the metadata of one parked connection.
+  #[inline]
+  pub fn slot_mut(&mut self, key: IdleKey) -> Option<&mut IdleSlot<S>> {
+    self.set.get_mut(key)
+  }
+
+  /// Key of the parked connection with `id`, if any.
+  pub fn key_for_id(&self, id: u64) -> Option<IdleKey> {
+    self
+      .key_li
+      .iter()
+      .copied()
+      .find(|key| self.set.get(*key).is_some_and(|slot| slot.id() == id))
+  }
+
+  /// Non-blocking receive directly on a parked connection without unparking.
+  ///
+  /// # Errors
+  ///
+  /// Returns a `WouldBlock` I/O failure when no bytes are queued, or a socket
+  /// failure.
+  pub fn try_recv(&mut self, key: IdleKey, buf: &mut [u8]) -> Result<usize> {
+    self.set.try_recv(key, buf).map_err(Error::from)
+  }
+
+  /// Non-blocking send directly on a parked connection without unparking.
+  ///
+  /// # Errors
+  ///
+  /// Returns a `WouldBlock` I/O failure when the send buffer is full, or a
+  /// socket failure.
+  pub fn try_send(&mut self, key: IdleKey, buf: &[u8]) -> Result<usize> {
+    self.set.try_send(key, buf).map_err(Error::from)
+  }
+
+  /// Re-arms one-shot readiness on `key` after draining inline I/O.
+  ///
+  /// # Errors
+  ///
+  /// Reports closed keys or backend registration failures.
+  pub fn rearm(&mut self, key: IdleKey) -> Result<()> {
+    self.set.rearm(key).map_err(Error::from)
+  }
+
+  /// Whether the 1 Hz reclaim tick fired since the last call.
+  #[inline]
+  pub fn reclaim_pending(&self) -> bool {
+    self.reclaim.due.get()
+  }
+
+  /// Consumes the 1 Hz reclaim tick and releases idle slab pages when due.
+  ///
+  /// Returns the number of freed pages, or zero when the tick was not due.
+  pub fn reclaim_tick(&mut self) -> usize {
+    if !self.reclaim.due.replace(false) {
+      return 0;
+    }
+    self.reclaim_idle()
   }
 
   /// Waits for socket readiness or the coarse sweep timer.
@@ -492,6 +530,16 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     freed
   }
 
+  /// Closes one parked connection without re-adopting it into the reactor.
+  ///
+  /// Returns the connection identifier that was released.
+  pub fn close_key(&mut self, key: IdleKey) -> Option<u64> {
+    let (id, slot_idx) = self.set.get(key).map(|slot| (slot.id, slot.slot_idx))?;
+    self.remove_slot(slot_idx);
+    let _ = self.set.close(key);
+    Some(id)
+  }
+
   /// Removes `slot_idx` from `key_li` and updates the swapped tail's `slot_idx`.
   fn remove_slot(&mut self, slot_idx: usize) {
     if let Some(moved) = swap_remove_slot(&mut self.key_li, slot_idx)
@@ -537,6 +585,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       io,
       tls,
       abort,
+      rx_prefix: Vec::new(),
       session,
     })
   }

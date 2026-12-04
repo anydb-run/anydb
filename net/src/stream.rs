@@ -15,8 +15,8 @@ use hio_tls::{KtlsState, TlsState, TlsStream};
 use hio_trait::{AsDriverSock, TcpDriver};
 
 use crate::{
+  IdleTlsMode,
   error::{Error, Result},
-  idle::IdleTlsMode,
   tls::TlsAcceptorSlot,
 };
 

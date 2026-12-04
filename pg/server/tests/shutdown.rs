@@ -17,6 +17,7 @@ use support::{
 async fn shutdown_sends_fatal_to_a_parked_connection() {
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
+  config.idle_park_delay = Duration::ZERO;
   config.shutdown_grace = Duration::from_millis(200);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");

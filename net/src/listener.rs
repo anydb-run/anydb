@@ -7,11 +7,12 @@ use std::{
   rc::Rc,
 };
 
+use anydb_engine_spi::RawConn;
 use hio::{
   buf::BufPool,
   net::{NetCore, SockKeepAlive, SockOpt, ToSockAddr},
-  tcp::{DEFAULT_BACKLOG, TcpListener, TcpStream},
-  uds::{UnixListener, UnixStream},
+  tcp::{DEFAULT_BACKLOG, TcpListener},
+  uds::UnixListener,
 };
 use hio_trait::{AsDriverSock, NetExtDriver};
 
@@ -43,14 +44,6 @@ impl Default for ListenerCfg {
       tcp_user_timeout: None,
     }
   }
-}
-
-/// Accepted raw transport before any protocol negotiation or TLS upgrade.
-pub enum RawConn {
-  /// Plain TCP stream and its peer address.
-  Tcp(TcpStream, SocketAddr),
-  /// Local Unix domain socket stream.
-  Uds(UnixStream),
 }
 
 /// Bound handle of the selected address family.

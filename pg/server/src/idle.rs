@@ -346,6 +346,12 @@ impl IdleStore {
     self.pool.reclaim_idle()
   }
 
+  /// Consumes the shared 1 Hz reclaim tick and releases idle pages when due.
+  #[inline]
+  pub fn reclaim_tick(&mut self) -> usize {
+    self.pool.reclaim_tick()
+  }
+
   /// Converts a generic [`ResumedConn`] into a PostgreSQL [`ResumedIdle`].
   fn map_resumed(&self, resumed: ResumedConn<PgIdleSession>) -> ResumedIdle {
     let cfg = self

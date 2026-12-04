@@ -27,7 +27,7 @@ use anydb_pg_spi::{
 };
 use hio::{
   Either, JoinHandle, select, spawn_local,
-  sync::{AbortSource, Notify},
+  sync::{AbortSource, Gate, Notify},
   time::{sleep, sleep_until, timeout},
   yield_now,
 };
@@ -180,6 +180,8 @@ pub struct Server<S, R, A> {
   done: Rc<RefCell<Vec<RunEnd>>>,
   /// Wake-up for a finished session.
   notify: Rc<Notify>,
+  /// In-flight session gate used by graceful shutdown.
+  gate: Rc<Gate>,
   /// Reserved slot of every live connection, keyed by backend pid.
   guard_map: Rc<RefCell<HashMap<u32, ConnSlotGuard>>>,
   /// Sessions that ended with an error and still hold a slot.
@@ -190,7 +192,7 @@ pub struct Server<S, R, A> {
   stat: ServerStat,
   /// Whether the shutdown drain already started; a session that parks after
   /// this point is terminated instead of parked again.
-  shutting_down: bool,
+  shutting_down: Rc<Cell<bool>>,
   /// Session and replication types.
   marker: PairMark<S, R>,
 }
@@ -221,11 +223,12 @@ where
       login_done: Rc::new(RefCell::new(VecDeque::new())),
       done: Rc::new(RefCell::new(Vec::new())),
       notify: Rc::new(Notify::new()),
+      gate: Rc::new(Gate::new()),
       guard_map: Rc::new(RefCell::new(HashMap::default())),
       release_after: Rc::new(RefCell::new(Vec::new())),
       active_task: Rc::new(RefCell::new(HashMap::default())),
       stat: ServerStat::new(),
-      shutting_down: false,
+      shutting_down: Rc::new(Cell::new(false)),
       marker: PhantomData,
     })
   }
@@ -294,6 +297,8 @@ where
         log::debug!("anydb_pg_server: accept drain failed: {err:?}");
       }
       self.publish_stat();
+      // Consume the shared 1 Hz reclaim tick registered by the idle pool.
+      let _ = self.idle.reclaim_tick();
       if stop.hit() {
         break;
       }
@@ -341,7 +346,9 @@ where
   /// keep running until `shutdown_grace` expires; the rest are aborted through
   /// their `AbortToken` so an executor rolls back instead of leaking locks.
   async fn shutdown_drain(&mut self) {
-    self.shutting_down = true;
+    self.shutting_down.set(true);
+    // Reject any session admitted after this point; active guards drain below.
+    drop(self.gate.close());
     // 1. Terminate every parked connection.
     let parked = self.idle.drain_all();
     for resumed in parked.resumed_li {
@@ -361,7 +368,7 @@ where
         log::debug!("anydb_pg_server: shutdown completion failed: {err:?}");
       }
       self.publish_stat();
-      if self.registry.is_empty() || Instant::now() >= deadline {
+      if (self.registry.is_empty() && self.gate.active_cnt() == 0) || Instant::now() >= deadline {
         break;
       }
       match select(self.notify.notified(), sleep_until(deadline)).await {
@@ -702,6 +709,8 @@ where
       replication: req.replication(),
       deep_idle: self.cfg.deep_idle,
       idle_park: can_park,
+      idle_park_delay: self.cfg.idle_park_delay,
+      shutting_down: Rc::clone(&self.shutting_down),
       resumed: false,
       guc: GucState::new(),
       prep: PrepTable::default(),
@@ -764,7 +773,14 @@ where
     let release_after = Rc::clone(&self.release_after);
     let registry = self.registry.clone();
     let task_map = Rc::clone(&self.active_task);
+    let Ok(gate_guard) = self.gate.enter_owned() else {
+      self.registry.remove(pid);
+      self.release_after.borrow_mut().push(pid);
+      log::debug!("anydb_pg_server: session rejected after gate close");
+      return;
+    };
     let task = spawn_local(async move {
+      let _gate_guard = gate_guard;
       let mut seed = seed;
       let rem = deadline.saturating_duration_since(Instant::now());
       match timeout(
@@ -808,7 +824,14 @@ where
     let registry = self.registry.clone();
     let task_map = Rc::clone(&self.active_task);
     let pid = session.pid();
+    let Ok(gate_guard) = self.gate.enter_owned() else {
+      self.registry.remove(pid);
+      self.release_after.borrow_mut().push(pid);
+      log::debug!("anydb_pg_server: session rejected after gate close");
+      return;
+    };
     let task = spawn_local(async move {
+      let _gate_guard = gate_guard;
       match session.run().await {
         Ok(end) => done.borrow_mut().push(end),
         Err(err) => {
@@ -1043,6 +1066,8 @@ where
       replication: req.replication(),
       deep_idle: self.cfg.deep_idle,
       idle_park: can_park,
+      idle_park_delay: self.cfg.idle_park_delay,
+      shutting_down: Rc::clone(&self.shutting_down),
       resumed: false,
       guc: GucState::new(),
       prep: PrepTable::default(),
@@ -1263,6 +1288,8 @@ where
       replication: meta.replication,
       deep_idle: self.cfg.deep_idle,
       idle_park: self.cfg.idle_park,
+      idle_park_delay: self.cfg.idle_park_delay,
+      shutting_down: Rc::clone(&self.shutting_down),
       resumed: true,
       guc: server_guc,
       prep,
@@ -1301,7 +1328,7 @@ where
       RunEnd::Idle(park_part) => {
         let park_part = *park_part;
         let pid = park_part.pid;
-        if self.shutting_down {
+        if self.shutting_down.get() {
           // A session that goes idle after shutdown started is closed, not
           // parked again, and receives the same `FATAL 57P01`.
           self.release_pid(pid);

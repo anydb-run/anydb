@@ -7,7 +7,7 @@
 //! buffers.
 
 use core::{mem::take, slice, time::Duration};
-use std::{borrow::Cow, time::Instant};
+use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{
   Oid, PgDiag, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutKind,
@@ -21,7 +21,13 @@ use anydb_pg_proto::{
 use anydb_pg_spi::{
   ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SessionAuth, SqlSessionSpi, TxnState,
 };
-use hio::{Either, net::AsyncReadable, select, sync::AbortToken, time::sleep_until};
+use hio::{
+  Either,
+  net::AsyncReadable,
+  select,
+  sync::AbortToken,
+  time::{sleep, sleep_until, timeout},
+};
 use hipstr::LocalHipStr;
 
 use crate::{
@@ -33,6 +39,10 @@ use crate::{
   query::{self, PrepEntry, PrepTable},
   timeout::{self, TimeoutState},
 };
+
+/// Time allowed for the driver to retire a cancelled readiness poll before the
+/// idle socket is detached.
+const GRACE_SETTLE: Duration = Duration::from_millis(1);
 
 /// Cancel material of one active session.
 pub struct ActiveCancel {
@@ -68,6 +78,10 @@ pub struct SessionSeed<S, R> {
   pub deep_idle: Duration,
   /// Whether the session parks after `ReadyForQuery('I')`.
   pub idle_park: bool,
+  /// Hot-connection grace period served in place before dehydration.
+  pub idle_park_delay: Duration,
+  /// Shared flag set when the core enters graceful shutdown.
+  pub shutting_down: Rc<Cell<bool>>,
   /// Whether this run was rehydrated from the idle set.
   pub resumed: bool,
   /// Server-owned GUC values restored from the idle overlay.
@@ -162,6 +176,10 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   deep_idle: Duration,
   /// Whether the session parks after `ReadyForQuery('I')`.
   idle_park: bool,
+  /// Hot-connection grace period served in place before dehydration.
+  idle_park_delay: Duration,
+  /// Shared flag set when the core enters graceful shutdown.
+  shutting_down: Rc<Cell<bool>>,
   /// Whether the first read must run before the session may park again.
   resumed: bool,
   /// Whether reads use the driver's managed receive window.
@@ -187,6 +205,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       replication,
       deep_idle,
       idle_park,
+      idle_park_delay,
+      shutting_down,
       resumed,
       guc,
       prep,
@@ -218,6 +238,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       last_activity: Instant::now(),
       deep_idle,
       idle_park,
+      idle_park_delay,
+      shutting_down,
       resumed,
       managed_read,
       read_buf: Vec::new(),
@@ -249,7 +271,39 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           self.conn.flush().await?;
         }
         if self.conn.stream.pending_out() == 0 && !self.conn.stream.is_poisoned() {
-          return self.finish_idle();
+          if self.idle_park_delay.is_zero() {
+            return self.finish_idle();
+          }
+          // Keep the hot session for a short grace period: a follow-up query
+          // is answered in place instead of paying park/unpark and overlay
+          // serialization. A cancel during the wait closes the connection.
+          let abort = self.cancel.token.clone();
+          match select(
+            timeout(self.idle_park_delay, self.conn.wait_readable()),
+            abort.aborted(),
+          )
+          .await
+          {
+            Either::Left(Ok(Ok(()))) => {}
+            Either::Left(Ok(Err(err))) => return Err(err.into()),
+            Either::Left(Err(_)) => {
+              // The cancelled readiness poll is retired by the driver on its
+              // next tick; let that tick run before the socket is detached.
+              sleep(GRACE_SETTLE).await;
+              return self.finish_idle();
+            }
+            Either::Right(()) => {
+              if self.shutting_down.get() {
+                // The core loop owns the `FATAL 57P01` termination.
+                return self.finish_idle();
+              }
+              // A cancel on an idle hot session is reported like a cancelled
+              // statement and closes the connection.
+              encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+              self.conn.flush().await?;
+              return self.finish_closed().await;
+            }
+          }
         }
       }
 

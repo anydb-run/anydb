@@ -476,3 +476,87 @@ async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
   .map_err(|_| io::Error::other("timeout"))?
   .map(|_| ())
 }
+
+#[hio::test]
+async fn inline_try_recv_send_rearm_serves_without_unpark() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    let key = idle_pool
+      .park_keyed(IdleParkReq {
+        id: 7,
+        io: transport.io,
+        tls: IdleTls::from_parts(mode, transport.tls),
+        abort: abort.token(),
+        session: MockSession::with_overlay(0, 1, b"inline".to_vec()),
+        deep_at_ms: 0,
+      })
+      .map_err(io::Error::other)?;
+    assert_eq!(idle_pool.key_for_id(7), Some(key));
+
+    let mut buf = [0_u8; 8];
+    let mut try_cnt = 0;
+    let cnt = loop {
+      match idle_pool.try_recv(key, &mut buf) {
+        Ok(cnt) if cnt > 0 => break cnt,
+        Ok(_) | Err(_) if try_cnt < 500 => {
+          try_cnt += 1;
+          sleep(Duration::from_millis(1)).await;
+        }
+        Ok(_) => return Err(io::Error::other("inline receive stayed empty")),
+        Err(err) => return Err(io::Error::other(err)),
+      }
+    };
+    assert_eq!(&buf[..cnt], b"ping");
+    let sent = idle_pool.try_send(key, b"pong").map_err(io::Error::other)?;
+    assert_eq!(sent, 4);
+    idle_pool.rearm(key).map_err(io::Error::other)?;
+    // The connection was served in place and is still parked, not unparked.
+    assert_eq!(idle_pool.len(), 1);
+    assert!(!idle_pool.reclaim_pending());
+    Ok(())
+  };
+
+  let client = async move {
+    let mut stream = TcpStream::connect(current_net_core(), addr).await?;
+    stream.write_all(b"ping".to_vec()).await.0?;
+    let (res, buf) = stream.read(vec![0u8; 4]).await;
+    let cnt = res?;
+    assert_eq!(&buf[..cnt], b"pong");
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn reclaim_tick_fires_and_is_consumed() -> io::Result<()> {
+  let mut idle_pool: IdleConnPool<MockSession> =
+    IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+  assert!(!idle_pool.reclaim_pending());
+  sleep(Duration::from_millis(1_100)).await;
+  assert!(
+    idle_pool.reclaim_pending(),
+    "the 1 Hz reclaim hook must fire"
+  );
+  let _ = idle_pool.reclaim_tick();
+  assert!(!idle_pool.reclaim_pending());
+  assert_eq!(idle_pool.reclaim_tick(), 0);
+  Ok(())
+}

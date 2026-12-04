@@ -33,6 +33,13 @@ pub struct ServerCfg {
   /// to keep the session active; a network server keeps it enabled so idle
   /// connections leave the reactor.
   pub idle_park: bool,
+  /// Hot-connection grace period served in place before dehydration.
+  ///
+  /// A session at a clean `ReadyForQuery('I')` boundary keeps its socket and
+  /// executor for this long, so a short follow-up query is answered without
+  /// unparking or reserializing `GucDelta`/`PrepTable`. `Duration::ZERO`
+  /// dehydrates immediately, which the idle tests use to force a park.
+  pub idle_park_delay: Duration,
   /// Maximum time allowed for client startup and SCRAM authentication.
   pub startup_timeout: Duration,
   /// Time active sessions may finish after a shutdown request before their
@@ -50,6 +57,7 @@ impl Default for ServerCfg {
       deep_idle: Duration::from_secs(60),
       idle_batch: 16,
       idle_park: true,
+      idle_park_delay: Duration::from_millis(100),
       startup_timeout: DEFAULT_STARTUP_TIMEOUT,
       shutdown_grace: Duration::from_secs(30),
     }

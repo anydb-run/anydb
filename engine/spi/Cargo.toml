@@ -15,5 +15,11 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
+hio = { workspace = true, default-features = false, features = [
+  "tcp",
+  "uds",
+  "sync"
+] }
 hio_sync.workspace = true
+hio_tls.workspace = true
 hipstr = "0.8.2"
