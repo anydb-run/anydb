@@ -1,0 +1,472 @@
+//! Wire message round trips, framing and hostile input handling.
+
+mod common;
+
+use std::borrow::Cow;
+
+use anydb_base::{Error, Oid, OidMap, SqlType};
+use anydb_pg_proto::{
+  AuthKind, BeMessage, BindMessage, CloseMessage, CopyResponse, DescribeMessage, ErrorResponse,
+  ExecuteMessage, FeMessage, FeStartupPacket, FieldDescription, FormatCode, FrameDecoder,
+  ParseMessage, PasswordMessage, ProtoError, ProtocolVersion, SaslInitialResponse, SaslResponse,
+  Severity, SqlState, StartupParamBuilder, StatementOrPortal, TransactionStatus, md5_password,
+};
+
+fn fe_round_trip(message: FeMessage<'_>, auth: AuthKind) {
+  let mut buf = Vec::new();
+  message.encode(&mut buf).unwrap();
+  let mut input = buf.as_slice();
+  let parsed = FeMessage::parse_with(&mut input, auth).unwrap().unwrap();
+  assert_eq!(parsed, message);
+  assert!(input.is_empty());
+}
+
+fn be_round_trip(message: BeMessage<'_>) {
+  let mut buf = Vec::new();
+  message.encode(&mut buf).unwrap();
+  let mut input = buf.as_slice();
+  let parsed = BeMessage::parse(&mut input).unwrap().unwrap();
+  assert!(input.is_empty());
+  let mut again = Vec::new();
+  parsed.encode(&mut again).unwrap();
+  assert_eq!(again, buf);
+}
+
+#[test]
+fn frontend_round_trip() {
+  fe_round_trip(FeMessage::Query { query: "SELECT 1" }, AuthKind::Password);
+  fe_round_trip(
+    FeMessage::Parse(ParseMessage {
+      statement: "s1",
+      query: "SELECT $1::int4",
+      param_oid_li: vec![Oid::new(OidMap::INT4)],
+    }),
+    AuthKind::Password,
+  );
+  fe_round_trip(
+    FeMessage::Bind(BindMessage {
+      portal: "p1",
+      statement: "s1",
+      param_format_li: vec![FormatCode::Binary],
+      param_li: vec![Some(&[0, 0, 0, 7]), None],
+      result_format_li: vec![],
+    }),
+    AuthKind::Password,
+  );
+  fe_round_trip(
+    FeMessage::Describe(DescribeMessage {
+      target: StatementOrPortal::Statement,
+      name: "s1",
+    }),
+    AuthKind::Password,
+  );
+  fe_round_trip(
+    FeMessage::Execute(ExecuteMessage {
+      portal: "p1",
+      max_row: 42,
+    }),
+    AuthKind::Password,
+  );
+  fe_round_trip(
+    FeMessage::Close(CloseMessage {
+      target: StatementOrPortal::Portal,
+      name: "p1",
+    }),
+    AuthKind::Password,
+  );
+  fe_round_trip(FeMessage::Sync, AuthKind::Password);
+  fe_round_trip(FeMessage::Flush, AuthKind::Password);
+  fe_round_trip(FeMessage::Terminate, AuthKind::Password);
+  fe_round_trip(FeMessage::CopyData(b"payload"), AuthKind::Password);
+  fe_round_trip(FeMessage::CopyDone, AuthKind::Password);
+  fe_round_trip(FeMessage::CopyFail { message: "bad" }, AuthKind::Password);
+  fe_round_trip(
+    FeMessage::PasswordMessage(PasswordMessage {
+      password: b"secret",
+    }),
+    AuthKind::Password,
+  );
+  fe_round_trip(
+    FeMessage::SaslInitialResponse(SaslInitialResponse {
+      mechanism: "SCRAM-SHA-256",
+      data: Some(b"n,,n=,r=abc"),
+    }),
+    AuthKind::SaslInitial,
+  );
+  fe_round_trip(
+    FeMessage::SaslInitialResponse(SaslInitialResponse {
+      mechanism: "SCRAM-SHA-256",
+      data: None,
+    }),
+    AuthKind::SaslInitial,
+  );
+  fe_round_trip(
+    FeMessage::SaslResponse(SaslResponse {
+      data: b"c=biws,r=abc,p=xyz",
+    }),
+    AuthKind::SaslResponse,
+  );
+}
+
+#[test]
+fn backend_round_trip() {
+  be_round_trip(BeMessage::AuthenticationOk);
+  be_round_trip(BeMessage::AuthenticationCleartextPassword);
+  be_round_trip(BeMessage::AuthenticationMd5Password { salt: [1, 2, 3, 4] });
+  be_round_trip(BeMessage::AuthenticationSasl {
+    method_li: Cow::Borrowed(&["SCRAM-SHA-256"]),
+  });
+  be_round_trip(BeMessage::AuthenticationSaslContinue {
+    data: b"r=abc,s=c2FsdA==,i=4096",
+  });
+  be_round_trip(BeMessage::AuthenticationSaslFinal {
+    data: b"v=signature",
+  });
+  be_round_trip(BeMessage::ParameterStatus {
+    name: "server_version",
+    value: "19.0",
+  });
+  be_round_trip(BeMessage::backend_key_data_v3(1234, -99));
+  be_round_trip(BeMessage::ReadyForQuery {
+    status: TransactionStatus::InTransaction,
+  });
+  be_round_trip(BeMessage::CommandComplete { tag: "SELECT 1" });
+  be_round_trip(BeMessage::EmptyQueryResponse);
+  be_round_trip(BeMessage::ParseComplete);
+  be_round_trip(BeMessage::BindComplete);
+  be_round_trip(BeMessage::CloseComplete);
+  be_round_trip(BeMessage::NoData);
+  be_round_trip(BeMessage::PortalSuspended);
+  be_round_trip(BeMessage::ParameterDescription(Cow::Borrowed(&[
+    Oid::new(OidMap::INT4),
+    Oid::new(OidMap::TEXT),
+  ])));
+  be_round_trip(BeMessage::NotificationResponse {
+    process_id: 7,
+    channel: "jobs",
+    payload: "done",
+  });
+  be_round_trip(BeMessage::NegotiateProtocolVersion {
+    version: ProtocolVersion::new(3, 2),
+    unrecognized_option_li: Cow::Borrowed(&["_pq_.foo"]),
+  });
+
+  let field_li = [
+    FieldDescription::new("id", SqlType::Int4, FormatCode::Binary),
+    FieldDescription::new("name", SqlType::Text, FormatCode::Text),
+    FieldDescription::new_array("tags", SqlType::Text, FormatCode::Text).unwrap(),
+  ];
+  be_round_trip(BeMessage::RowDescription(Cow::Borrowed(&field_li)));
+
+  let column_li = [Some(&b"abc"[..]), None];
+  be_round_trip(BeMessage::DataRow(Cow::Borrowed(&column_li)));
+
+  let copy = CopyResponse {
+    binary: true,
+    column_format_li: Cow::Borrowed(&[FormatCode::Binary, FormatCode::Text]),
+  };
+  be_round_trip(BeMessage::CopyInResponse(copy.clone()));
+  be_round_trip(BeMessage::CopyOutResponse(copy.clone()));
+  be_round_trip(BeMessage::CopyBothResponse(copy));
+  be_round_trip(BeMessage::CopyData(b"1\t2\n"));
+  be_round_trip(BeMessage::CopyDone);
+  be_round_trip(BeMessage::CopyFail {
+    message: "client abort",
+  });
+
+  let mut error = ErrorResponse::new(Severity::Fatal, SqlState::INVALID_PASSWORD, "bad password");
+  error.detail = Some("role \"x\"");
+  error.hint = Some("check it");
+  error.position = Some(12);
+  error.internal_position = Some(3);
+  error.internal_query = Some("SELECT");
+  error.where_ctx = Some("PL/pgSQL");
+  error.schema = Some("public");
+  error.table = Some("t");
+  error.column = Some("c");
+  error.data_type = Some("int4");
+  error.constraint = Some("pk");
+  error.file = Some("auth.c");
+  error.line = Some(42);
+  error.routine = Some("CheckPassword");
+  be_round_trip(BeMessage::ErrorResponse(error.clone()));
+  be_round_trip(BeMessage::NoticeResponse(error));
+  be_round_trip(BeMessage::NoticeResponse(ErrorResponse::new(
+    Severity::Debug3,
+    SqlState::INTERNAL_ERROR,
+    "debug",
+  )));
+}
+
+#[test]
+fn startup_round_trip() {
+  let mut builder = StartupParamBuilder::new();
+  builder.insert("user", "alice").unwrap();
+  builder.insert("database", "app").unwrap();
+  builder.insert("options", "-c search_path=public").unwrap();
+  builder.insert("application_name", "anydb-cli").unwrap();
+  let param = builder.as_param();
+  assert_eq!(param.len(), 4);
+  assert_eq!(param.user(), Some("alice"));
+  assert_eq!(param.database(), Some("app"));
+  assert_eq!(param.options(), Some("-c search_path=public"));
+  assert_eq!(param.application_name(), Some("anydb-cli"));
+
+  let packet = FeStartupPacket::StartupMessage {
+    version: ProtocolVersion::new(3, 0),
+    param,
+  };
+  let mut buf = Vec::new();
+  packet.encode(&mut buf).unwrap();
+  let mut input = buf.as_slice();
+  let parsed = FeStartupPacket::parse(&mut input).unwrap().unwrap();
+  assert_eq!(parsed, packet);
+  assert!(input.is_empty());
+
+  let secret = (-7i32).to_be_bytes();
+  let cancel = FeStartupPacket::CancelRequest {
+    process_id: 99,
+    secret: &secret,
+  };
+  let mut buf = Vec::new();
+  cancel.encode(&mut buf).unwrap();
+  assert_eq!(buf.len(), 16);
+  let mut input = buf.as_slice();
+  assert_eq!(FeStartupPacket::parse(&mut input).unwrap().unwrap(), cancel);
+
+  let ssl = FeStartupPacket::SslRequest { direct: false };
+  let mut buf = Vec::new();
+  ssl.encode(&mut buf).unwrap();
+  assert_eq!(buf.len(), 8);
+  let mut input = buf.as_slice();
+  assert_eq!(FeStartupPacket::parse(&mut input).unwrap().unwrap(), ssl);
+
+  let gss = FeStartupPacket::GssEncRequest;
+  let mut buf = Vec::new();
+  gss.encode(&mut buf).unwrap();
+  let mut input = buf.as_slice();
+  assert_eq!(FeStartupPacket::parse(&mut input).unwrap().unwrap(), gss);
+}
+
+#[test]
+fn startup_direct_tls_is_not_consumed() {
+  let buf = [0x16, 0x03, 0x01, 0x00, 0x10];
+  let mut input = buf.as_slice();
+  let parsed = FeStartupPacket::parse(&mut input).unwrap().unwrap();
+  assert_eq!(parsed, FeStartupPacket::SslRequest { direct: true });
+  assert_eq!(input, buf.as_slice());
+}
+
+#[test]
+fn frame_decoder_handles_fragmentation_and_coalescing() {
+  let mut buf = Vec::new();
+  FeMessage::Query { query: "one" }.encode(&mut buf).unwrap();
+  FeMessage::Sync.encode(&mut buf).unwrap();
+
+  let mut decoder = FrameDecoder::with_default_limit();
+  for chunk in buf.chunks(2) {
+    decoder.feed(chunk).unwrap();
+  }
+  {
+    let message = decoder.take_fe(AuthKind::Password).unwrap().unwrap();
+    assert_eq!(message, FeMessage::Query { query: "one" });
+  }
+  {
+    let message = decoder.take_fe(AuthKind::Password).unwrap().unwrap();
+    assert_eq!(message, FeMessage::Sync);
+  }
+  assert!(decoder.take_fe(AuthKind::Password).unwrap().is_none());
+  assert!(decoder.is_empty());
+}
+
+#[test]
+fn frame_decoder_coalesces_frames_under_tight_limit() {
+  let mut buf = Vec::new();
+  FeMessage::Sync.encode(&mut buf).unwrap();
+  FeMessage::Sync.encode(&mut buf).unwrap();
+  let mut decoder = FrameDecoder::new(buf.len() / 2);
+  decoder.feed(&buf).unwrap();
+  {
+    let message = decoder.take_fe(AuthKind::Password).unwrap().unwrap();
+    assert_eq!(message, FeMessage::Sync);
+  }
+  {
+    let message = decoder.take_fe(AuthKind::Password).unwrap().unwrap();
+    assert_eq!(message, FeMessage::Sync);
+  }
+  assert!(decoder.is_empty());
+}
+
+#[test]
+fn frame_decoder_yields_backend_messages() {
+  let mut buf = Vec::new();
+  BeMessage::ReadyForQuery {
+    status: TransactionStatus::Idle,
+  }
+  .encode(&mut buf)
+  .unwrap();
+  BeMessage::CommandComplete { tag: "SELECT 1" }
+    .encode(&mut buf)
+    .unwrap();
+
+  let mut decoder = FrameDecoder::with_default_limit();
+  decoder.feed(&buf).unwrap();
+  {
+    let message = decoder.take_be().unwrap().unwrap();
+    assert_eq!(
+      message,
+      BeMessage::ReadyForQuery {
+        status: TransactionStatus::Idle
+      }
+    );
+  }
+  {
+    let frame = decoder.take_frame().unwrap().unwrap();
+    let message = BeMessage::parse_frame(frame).unwrap();
+    assert_eq!(message, BeMessage::CommandComplete { tag: "SELECT 1" });
+  }
+  assert!(decoder.take_be().unwrap().is_none());
+}
+
+#[test]
+fn frame_decoder_handles_partial_startup() {
+  let mut builder = StartupParamBuilder::new();
+  builder.insert("user", "alice").unwrap();
+  let packet = FeStartupPacket::StartupMessage {
+    version: ProtocolVersion::new(3, 0),
+    param: builder.as_param(),
+  };
+  let mut buf = Vec::new();
+  packet.encode(&mut buf).unwrap();
+
+  let mut decoder = FrameDecoder::with_default_limit();
+  decoder.feed(&buf[..4]).unwrap();
+  assert!(decoder.take_startup().unwrap().is_none());
+  decoder.feed(&buf[4..]).unwrap();
+  {
+    let parsed = decoder.take_startup().unwrap().unwrap();
+    assert_eq!(parsed, packet);
+  }
+  assert!(decoder.is_empty());
+}
+
+#[test]
+fn frame_decoder_enforces_buffer_limit() {
+  let mut decoder = FrameDecoder::new(4);
+  assert!(matches!(
+    decoder.feed(b"123456789"),
+    Err(ProtoError::LengthLimit { .. })
+  ));
+
+  let mut decoder = FrameDecoder::with_default_limit();
+  let raw = [b'Q', 0xff, 0xff, 0xff, 0xff];
+  decoder.feed(&raw).unwrap();
+  assert!(matches!(
+    decoder.take_fe(AuthKind::Password),
+    Err(ProtoError::LengthLimit { .. })
+  ));
+}
+
+#[test]
+fn parameter_counts_are_bounded() {
+  // `Parse` with a negative parameter count.
+  let raw = [b'P', 0, 0, 0, 8, 0, 0, 0xff, 0xff];
+  let mut input = raw.as_slice();
+  assert!(matches!(
+    FeMessage::parse(&mut input),
+    Err(ProtoError::BadNumber("parameter count", -1))
+  ));
+
+  // `Bind` with a huge count must fail before reserving memory.
+  let raw = [b'B', 0, 0, 0, 10, 0, 0, 0, 0, 0x7f, 0xff];
+  let mut input = raw.as_slice();
+  assert!(FeMessage::parse(&mut input).is_err());
+}
+
+#[test]
+fn malformed_frames_never_panic() {
+  let probe = |raw: &[u8]| {
+    let mut input = raw;
+    let _ = FeMessage::parse(&mut input);
+    let mut input = raw;
+    let _ = BeMessage::parse(&mut input);
+    let mut input = raw;
+    let _ = FeStartupPacket::parse(&mut input);
+  };
+
+  probe(&[]);
+  probe(b"Q");
+  probe(&[b'Q', 0, 0, 0, 0]);
+  probe(&[b'Q', 0xff, 0xff, 0xff, 0xff]);
+  probe(&[b'Q', 0, 0, 0, 5, 0]);
+  probe(&[b'B', 0, 0, 0, 4]);
+  probe(&[b'R', 0, 0, 0, 4]);
+  probe(&[0, 0, 0, 3]);
+  probe(&[0, 0, 0, 7, 0, 0, 0, 0]);
+  probe(&[0, 0, 0, 8, 0, 0, 0, 0]);
+
+  for tag in 0u8..=u8::MAX {
+    for len in [0u32, 4, 5, 0xffff_ffff] {
+      let mut raw = [tag, 0, 0, 0, 0];
+      raw[1..].copy_from_slice(&len.to_be_bytes());
+      probe(&raw);
+    }
+  }
+
+  let mut buf = Vec::new();
+  FeMessage::Bind(BindMessage {
+    portal: "",
+    statement: "",
+    param_format_li: vec![FormatCode::Text],
+    param_li: vec![Some(b"x"), None],
+    result_format_li: vec![],
+  })
+  .encode(&mut buf)
+  .unwrap();
+  for end in 0..buf.len() {
+    probe(&buf[..end]);
+  }
+
+  let mut buf = Vec::new();
+  let error = ErrorResponse::error(SqlState::INVALID_PARAMETER_VALUE, "nope");
+  BeMessage::ErrorResponse(error).encode(&mut buf).unwrap();
+  for end in 0..buf.len() {
+    probe(&buf[..end]);
+  }
+}
+
+#[test]
+fn unknown_tags_are_rejected() {
+  let raw = [b'Z', 0, 0, 0, 4];
+  let mut input = raw.as_slice();
+  assert!(matches!(
+    FeMessage::parse(&mut input),
+    Err(ProtoError::UnknownTag(b'Z'))
+  ));
+
+  let raw = [b'Q', 0, 0, 0, 4];
+  let mut input = raw.as_slice();
+  assert!(matches!(
+    BeMessage::parse(&mut input),
+    Err(ProtoError::UnknownTag(b'Q'))
+  ));
+}
+
+#[test]
+fn md5_password_matches_postgres() {
+  let response = md5_password(b"secret", "alice", [1, 2, 3, 4]);
+  assert_eq!(response.as_str(), "md598a0412b9c31436fc53776e863350083");
+}
+
+#[test]
+fn sqlstate_round_trip() {
+  assert_eq!(SqlState::PROTOCOL_VIOLATION.as_str(), "08P01");
+  assert_eq!(
+    "08P01".parse::<SqlState>().unwrap(),
+    SqlState::PROTOCOL_VIOLATION
+  );
+  assert!("08P0".parse::<SqlState>().is_err());
+  assert!("08P0!".parse::<SqlState>().is_err());
+  let base = Error::Conflict;
+  assert_eq!(SqlState::from(&base), SqlState::SERIALIZATION_FAILURE);
+}

@@ -1,0 +1,29 @@
+[package]
+name = "anydb_ddl"
+description = "Sharded DDL queue, O(1) truncate/drop behind V2 safe points, default backfill and flashback"
+keywords = ["database", "tikv", "ddl", "gc", "flashback"]
+categories = ["database", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio.workspace = true
+hipstr = "0.8.2"
+ihash = "0.2.4"
+thiserror = "2.0.21"
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_kv.workspace = true
+anydb_store.workspace = true
+anydb_tuple.workspace = true
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock"] }
+anydb_index.workspace = true

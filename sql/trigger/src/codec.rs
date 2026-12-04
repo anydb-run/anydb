@@ -1,0 +1,344 @@
+//! Compact row format stored inside sealed transition spill segments.
+//!
+//! A segment is a `u32` row count followed by `(u32 width, value*)` rows. Every
+//! value carries a one-byte tag, so a segment decodes without catalog access.
+//! [`anydb_fory::Frame`] adds the CRC32 trailer and adaptive LZ4 for larger
+//! segments; short segments stay verbatim.
+
+use core::str::{FromStr, from_utf8};
+
+use anydb_base::{OwnedDatum, PgArray, PgInterval, PgNumeric};
+use anydb_fory::Frame;
+use hipstr::{LocalHipByt, LocalHipStr};
+
+use crate::{error::EngineError, row::RowImage};
+
+const TAG_NULL: u8 = 0;
+const TAG_BOOL: u8 = 1;
+const TAG_I8: u8 = 2;
+const TAG_I16: u8 = 3;
+const TAG_I32: u8 = 4;
+const TAG_I64: u8 = 5;
+const TAG_U8: u8 = 6;
+const TAG_U16: u8 = 7;
+const TAG_U32: u8 = 8;
+const TAG_U64: u8 = 9;
+const TAG_I128: u8 = 10;
+const TAG_U128: u8 = 11;
+const TAG_F32: u8 = 12;
+const TAG_F64: u8 = 13;
+const TAG_TEXT: u8 = 14;
+const TAG_BYTEA: u8 = 15;
+const TAG_UUID: u8 = 16;
+const TAG_TIMESTAMP: u8 = 17;
+const TAG_DATE: u8 = 18;
+const TAG_TIME: u8 = 19;
+const TAG_TIMETZ: u8 = 20;
+const TAG_INTERVAL: u8 = 21;
+const TAG_VECTOR: u8 = 22;
+const TAG_OID: u8 = 23;
+const TAG_JSONB: u8 = 24;
+const TAG_INET: u8 = 25;
+const TAG_NUMERIC: u8 = 26;
+const TAG_ARRAY: u8 = 27;
+
+/// Capacity hint ceiling for a decoded segment, in rows.
+const ROW_HINT_MAX: usize = 1024;
+/// Capacity hint ceiling for one decoded row, in values.
+const VALUE_HINT_MAX: usize = 256;
+/// Capacity hint ceiling for one decoded vector, in elements.
+const VECTOR_HINT_MAX: usize = 1024;
+/// Lowercase hexadecimal digits used to format UUID text.
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+fn corrupt() -> EngineError {
+  EngineError::SpillCodec("transition segment is malformed")
+}
+
+/// Encodes and frames a whole segment.
+pub(crate) fn encode_segment(row_li: &[RowImage]) -> Result<Vec<u8>, EngineError> {
+  let count = u32::try_from(row_li.len()).map_err(|_| corrupt())?;
+  let mut out = Vec::new();
+  out.extend_from_slice(&count.to_le_bytes());
+  for row in row_li {
+    let width = u32::try_from(row.len()).map_err(|_| corrupt())?;
+    out.extend_from_slice(&width.to_le_bytes());
+    for value in &row.val_li {
+      encode_value(value, &mut out)?;
+    }
+  }
+  Frame::pack_adaptive(&out)
+    .map_err(|_| EngineError::SpillCodec("transition segment encoding failed"))
+}
+
+/// Unframes and decodes a whole segment.
+pub(crate) fn decode_segment(raw: &[u8]) -> Result<Vec<RowImage>, EngineError> {
+  let body = Frame::unpack(raw).map_err(|_| corrupt())?;
+  let mut cursor = Cursor::new(body.as_ref());
+  let count = cursor.u32()? as usize;
+  let mut row_li = Vec::with_capacity(count.min(cursor.remaining()).min(ROW_HINT_MAX));
+  for _ in 0..count {
+    let width = cursor.u32()? as usize;
+    let mut val_li = Vec::with_capacity(width.min(cursor.remaining()).min(VALUE_HINT_MAX));
+    for _ in 0..width {
+      val_li.push(decode_value(&mut cursor)?);
+    }
+    row_li.push(RowImage { val_li });
+  }
+  if cursor.remaining() != 0 {
+    return Err(corrupt());
+  }
+  Ok(row_li)
+}
+
+fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<(), EngineError> {
+  match value {
+    OwnedDatum::Null => out.push(TAG_NULL),
+    OwnedDatum::Bool(value) => {
+      out.push(TAG_BOOL);
+      out.push(u8::from(*value));
+    }
+    OwnedDatum::Int1(value) => {
+      out.push(TAG_I8);
+      out.push(*value as u8);
+    }
+    OwnedDatum::Int2(value) => {
+      out.push(TAG_I16);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Int4(value) => {
+      out.push(TAG_I32);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Int8(value) => {
+      out.push(TAG_I64);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Uint1(value) => {
+      out.push(TAG_U8);
+      out.push(*value);
+    }
+    OwnedDatum::Uint2(value) => {
+      out.push(TAG_U16);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Uint4(value) => {
+      out.push(TAG_U32);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Uint8(value) => {
+      out.push(TAG_U64);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Int128(value) => {
+      out.push(TAG_I128);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Uint128(value) => {
+      out.push(TAG_U128);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Float4(value) => {
+      out.push(TAG_F32);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Float8(value) => {
+      out.push(TAG_F64);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Text(value) => {
+      out.push(TAG_TEXT);
+      push_raw(out, value.as_bytes())?;
+    }
+    OwnedDatum::Bytea(value) => {
+      out.push(TAG_BYTEA);
+      push_raw(out, value.as_slice())?;
+    }
+    OwnedDatum::Uuid(value) => {
+      out.push(TAG_UUID);
+      out.extend_from_slice(value.as_bytes());
+    }
+    OwnedDatum::Timestamp(value) => {
+      out.push(TAG_TIMESTAMP);
+      push_raw(out, value.to_string().as_bytes())?;
+    }
+    OwnedDatum::Date(value) => {
+      out.push(TAG_DATE);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Time(value) => {
+      out.push(TAG_TIME);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::TimeTz(value, offset) => {
+      out.push(TAG_TIMETZ);
+      out.extend_from_slice(&value.to_le_bytes());
+      out.extend_from_slice(&offset.to_le_bytes());
+    }
+    OwnedDatum::Interval(value) => {
+      out.push(TAG_INTERVAL);
+      out.extend_from_slice(&value.month.to_le_bytes());
+      out.extend_from_slice(&value.day.to_le_bytes());
+      out.extend_from_slice(&value.micro.to_le_bytes());
+    }
+    OwnedDatum::Vector(value) => {
+      out.push(TAG_VECTOR);
+      let count = u32::try_from(value.len()).map_err(|_| corrupt())?;
+      out.extend_from_slice(&count.to_le_bytes());
+      for element in value {
+        out.extend_from_slice(&element.to_le_bytes());
+      }
+    }
+    OwnedDatum::Oid(value) => {
+      out.push(TAG_OID);
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    OwnedDatum::Jsonb(value) => {
+      out.push(TAG_JSONB);
+      push_raw(out, value.as_slice())?;
+    }
+    OwnedDatum::Inet(value) => {
+      out.push(TAG_INET);
+      push_raw(out, value.to_string().as_bytes())?;
+    }
+    OwnedDatum::Numeric(value) => {
+      out.push(TAG_NUMERIC);
+      push_raw(out, value.to_string().as_bytes())?;
+    }
+    OwnedDatum::Array(value) => {
+      out.push(TAG_ARRAY);
+      push_raw(out, value.as_bytes())?;
+    }
+  }
+  Ok(())
+}
+
+fn decode_value(cursor: &mut Cursor<'_>) -> Result<OwnedDatum, EngineError> {
+  Ok(match cursor.u8()? {
+    TAG_NULL => OwnedDatum::Null,
+    TAG_BOOL => OwnedDatum::Bool(cursor.u8()? != 0),
+    TAG_I8 => OwnedDatum::Int1(cursor.u8()? as i8),
+    TAG_I16 => OwnedDatum::Int2(i16::from_le_bytes(cursor.array()?)),
+    TAG_I32 => OwnedDatum::Int4(i32::from_le_bytes(cursor.array()?)),
+    TAG_I64 => OwnedDatum::Int8(i64::from_le_bytes(cursor.array()?)),
+    TAG_U8 => OwnedDatum::Uint1(cursor.u8()?),
+    TAG_U16 => OwnedDatum::Uint2(u16::from_le_bytes(cursor.array()?)),
+    TAG_U32 => OwnedDatum::Uint4(u32::from_le_bytes(cursor.array()?)),
+    TAG_U64 => OwnedDatum::Uint8(u64::from_le_bytes(cursor.array()?)),
+    TAG_I128 => OwnedDatum::Int128(i128::from_le_bytes(cursor.array()?)),
+    TAG_U128 => OwnedDatum::Uint128(u128::from_le_bytes(cursor.array()?)),
+    TAG_F32 => OwnedDatum::Float4(f32::from_le_bytes(cursor.array()?)),
+    TAG_F64 => OwnedDatum::Float8(f64::from_le_bytes(cursor.array()?)),
+    TAG_TEXT => OwnedDatum::Text(LocalHipStr::from(cursor.text()?)),
+    TAG_BYTEA => OwnedDatum::Bytea(LocalHipByt::from(cursor.raw_slice()?)),
+    TAG_UUID => {
+      // The pinned `uuid` crate has no `From<[u8; 16]>`, so the decoder
+      // formats the sixteen bytes into a stack buffer and parses the simple
+      // form. This keeps the decode path heap-free.
+      let raw = cursor.array::<16>()?;
+      let mut text = [0u8; 32];
+      for (slot, byte) in text.as_chunks_mut::<2>().0.iter_mut().zip(raw) {
+        slot[0] = HEX_LOWER[usize::from(byte >> 4)];
+        slot[1] = HEX_LOWER[usize::from(byte & 0x0f)];
+      }
+      let text = from_utf8(&text).map_err(|_| corrupt())?;
+      OwnedDatum::Uuid(text.parse().map_err(|_| corrupt())?)
+    }
+    TAG_TIMESTAMP => {
+      let stamp = cursor
+        .text()?
+        .parse()
+        .map_err(|_| EngineError::SpillCodec("transition timestamp is invalid"))?;
+      OwnedDatum::Timestamp(stamp)
+    }
+    TAG_DATE => OwnedDatum::Date(i32::from_le_bytes(cursor.array()?)),
+    TAG_TIME => OwnedDatum::Time(i64::from_le_bytes(cursor.array()?)),
+    TAG_TIMETZ => OwnedDatum::TimeTz(
+      i64::from_le_bytes(cursor.array()?),
+      i32::from_le_bytes(cursor.array()?),
+    ),
+    TAG_INTERVAL => OwnedDatum::Interval(PgInterval {
+      month: i32::from_le_bytes(cursor.array()?),
+      day: i32::from_le_bytes(cursor.array()?),
+      micro: i64::from_le_bytes(cursor.array()?),
+    }),
+    TAG_VECTOR => {
+      let count = cursor.u32()? as usize;
+      let mut value = Vec::with_capacity(count.min(cursor.remaining() / 4).min(VECTOR_HINT_MAX));
+      for _ in 0..count {
+        value.push(f32::from_le_bytes(cursor.array()?));
+      }
+      OwnedDatum::Vector(value)
+    }
+    TAG_OID => OwnedDatum::Oid(u32::from_le_bytes(cursor.array()?)),
+    TAG_JSONB => OwnedDatum::Jsonb(LocalHipByt::from(cursor.raw_slice()?)),
+    TAG_INET => {
+      let inet = cursor
+        .text()?
+        .parse()
+        .map_err(|_| EngineError::SpillCodec("transition inet is invalid"))?;
+      OwnedDatum::Inet(inet)
+    }
+    TAG_NUMERIC => OwnedDatum::Numeric(
+      PgNumeric::from_str(cursor.text()?)
+        .map_err(|_| EngineError::SpillCodec("transition numeric is invalid"))?,
+    ),
+    TAG_ARRAY => OwnedDatum::Array(
+      PgArray::from_raw_bytes(LocalHipByt::from(cursor.raw_slice()?)).ok_or_else(corrupt)?,
+    ),
+    _ => return Err(corrupt()),
+  })
+}
+
+fn push_raw(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), EngineError> {
+  let len = u32::try_from(raw.len()).map_err(|_| corrupt())?;
+  out.extend_from_slice(&len.to_le_bytes());
+  out.extend_from_slice(raw);
+  Ok(())
+}
+
+/// Bounds-checked slice reader.
+struct Cursor<'a> {
+  raw: &'a [u8],
+  pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+  const fn new(raw: &'a [u8]) -> Self {
+    Self { raw, pos: 0 }
+  }
+
+  const fn remaining(&self) -> usize {
+    self.raw.len().saturating_sub(self.pos)
+  }
+
+  fn take(&mut self, len: usize) -> Result<&'a [u8], EngineError> {
+    let end = self.pos.checked_add(len).ok_or_else(corrupt)?;
+    let slice = self.raw.get(self.pos..end).ok_or_else(corrupt)?;
+    self.pos = end;
+    Ok(slice)
+  }
+
+  fn u8(&mut self) -> Result<u8, EngineError> {
+    let byte = *self.raw.get(self.pos).ok_or_else(corrupt)?;
+    self.pos += 1;
+    Ok(byte)
+  }
+
+  fn u32(&mut self) -> Result<u32, EngineError> {
+    Ok(u32::from_le_bytes(self.array()?))
+  }
+
+  fn array<const N: usize>(&mut self) -> Result<[u8; N], EngineError> {
+    <[u8; N]>::try_from(self.take(N)?).map_err(|_| corrupt())
+  }
+
+  fn raw_slice(&mut self) -> Result<&'a [u8], EngineError> {
+    let len = self.u32()? as usize;
+    self.take(len)
+  }
+
+  fn text(&mut self) -> Result<&'a str, EngineError> {
+    from_utf8(self.raw_slice()?).map_err(|_| corrupt())
+  }
+}

@@ -1,0 +1,751 @@
+//! Zero-buffer PostgreSQL frame channel over a pooled receive buffer.
+//!
+//! Reads lease a block from the per-core [`BufPool`] and append into its spare
+//! tail, so a frame that arrives in one call is returned as a borrowed slice
+//! without a per-frame copy. The block starts at the 4 KiB class and only grows
+//! while a larger frame is in flight; an idle channel holds no receive buffer
+//! and no write buffer at all.
+//!
+//! Writes accumulate in one pooled byte buffer and drain in one `write_all`
+//! when the batch crosses [`StreamCfg::flush_threshold`]. The block returns to
+//! the pool as soon as the flush leaves it empty.
+//!
+//! An idle wait first parks on [`AsyncReadable::readable`], so a timeout
+//! wrapper cancels only the readiness wait. A cancelled `io.read` would lose
+//! the bytes it already pulled from the socket and poison the channel.
+
+use core::{cell::Cell, fmt, time::Duration};
+use std::rc::Rc;
+
+use anydb_net::{IdleTransport, IoStream, NetConn, RecvBuf};
+use hio::{
+  buf::{AsyncReadRent, AsyncWriteRent, BufPool, ReadRentExt, SizeClass, WriteRentExt},
+  net::{AsyncReadable, current_net_core},
+  tcp::TcpStream,
+  time::timeout,
+};
+use hio_tls::TlsState;
+
+use crate::{
+  cfg::{FRAME_HEADER_LEN, LEN_FIELD_LEN, MIN_FRAME_LEN, MIN_STARTUP_LEN, StreamCfg},
+  error::{Error, Result},
+  proto::SSL_REQUEST_CODE,
+};
+
+/// Restores the poisoning contract of one in-flight buffer transfer.
+struct TransferGuard<'a> {
+  /// Latch owned by the channel.
+  poisoned: &'a Cell<bool>,
+  /// Whether the transfer completed and the buffer was reinstalled.
+  done: bool,
+}
+
+impl Drop for TransferGuard<'_> {
+  fn drop(&mut self) {
+    if !self.done {
+      self.poisoned.set(true);
+    }
+  }
+}
+
+/// Read buffers above this many read chunks are released once consumed.
+const KEEP_CHUNK_CNT: usize = 4;
+/// Class of a fresh receive or write block.
+const INITIAL_BLOCK: SizeClass = SizeClass::K4;
+
+/// One typed frame borrowed from the channel's read buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame<'a> {
+  /// Message type byte.
+  pub tag: u8,
+  /// Payload after the length field; the length field is not included.
+  pub body: &'a [u8],
+}
+
+/// One untyped startup packet borrowed from the channel's read buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupPacket<'a> {
+  /// Protocol code or request code that follows the length field.
+  pub code: u32,
+  /// Packet payload after the code; key/value pairs for a startup message.
+  pub body: &'a [u8],
+}
+
+/// A dehydrated idle channel.
+///
+/// The stream, its optional userspace TLS state, its tuning and its pool are
+/// everything [`PgStream::from_idle`] needs to rebuild the channel. Parking the
+/// stream itself is the caller's job through [`hio::tcp::IdleTcpSet`].
+pub struct IdleState {
+  /// Plain TCP transport below TLS.
+  pub io: TcpStream,
+  /// Userspace TLS state; `None` after kernel offload or for a plain stream.
+  pub tls: Option<TlsState>,
+  /// Channel tuning.
+  pub cfg: StreamCfg,
+  /// Per-core pool the rebuilt channel leases from.
+  pub pool: Rc<BufPool>,
+}
+
+/// Buffered frame reader and batched frame writer over one transport.
+pub struct PgStream<S> {
+  /// Underlying plain or TLS transport.
+  io: S,
+  /// Per-core pool every buffer is leased from.
+  pool: Rc<BufPool>,
+  /// Bytes received but not yet consumed; `None` before the first read.
+  rbuf: Option<RecvBuf>,
+  /// Offset of the first unconsumed byte of `rbuf`.
+  rpos: usize,
+  /// Frames queued for the next flush; `None` while nothing is pending.
+  wbuf: Option<RecvBuf>,
+  /// Channel tuning.
+  cfg: StreamCfg,
+  /// Set when a cancelled transfer lost buffered bytes.
+  poisoned: Cell<bool>,
+}
+
+impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
+  /// Builds a channel over the current core's shared pool.
+  #[inline]
+  pub fn new(io: S, cfg: StreamCfg) -> Self {
+    Self::with_pool(io, cfg, current_net_core().shared_pool())
+  }
+
+  /// Builds a channel over an explicit per-core pool.
+  ///
+  /// The receive buffer is allocated on the first read, so a rehydrated idle
+  /// channel holds no user-space buffer until it actually reads.
+  pub fn with_pool(io: S, cfg: StreamCfg, pool: Rc<BufPool>) -> Self {
+    let cfg = cfg.normalized();
+    Self {
+      io,
+      pool,
+      rbuf: None,
+      rpos: 0,
+      wbuf: None,
+      cfg,
+      poisoned: Cell::new(false),
+    }
+  }
+
+  /// Builds a channel that treats `prelude` as already received.
+  pub(crate) fn with_prelude(io: S, cfg: StreamCfg, pool: Rc<BufPool>, prelude: &[u8]) -> Self {
+    let cfg = cfg.normalized();
+    let mut rbuf = RecvBuf::alloc(&pool, initial_size(cfg).max(prelude.len()));
+    rbuf.push(prelude);
+    Self {
+      io,
+      pool,
+      rbuf: Some(rbuf),
+      rpos: 0,
+      wbuf: None,
+      cfg,
+      poisoned: Cell::new(false),
+    }
+  }
+
+  /// Borrows the underlying transport.
+  #[inline]
+  pub const fn io(&self) -> &S {
+    &self.io
+  }
+
+  /// Mutably borrows the underlying transport.
+  #[inline]
+  pub fn io_mut(&mut self) -> &mut S {
+    &mut self.io
+  }
+
+  /// Consumes the channel and returns the transport.
+  #[inline]
+  pub fn into_inner(self) -> S {
+    self.io
+  }
+
+  /// Per-core pool the buffers are leased from.
+  #[inline]
+  pub fn pool(&self) -> &Rc<BufPool> {
+    &self.pool
+  }
+
+  /// Bytes queued for the next flush.
+  #[inline]
+  pub fn pending_out(&self) -> usize {
+    self.wbuf.as_ref().map_or(0, RecvBuf::len)
+  }
+
+  /// Channel tuning actually in effect.
+  #[inline]
+  pub const fn cfg(&self) -> StreamCfg {
+    self.cfg
+  }
+
+  /// Replaces the per-frame read deadline.
+  #[inline]
+  pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
+    self.cfg.idle_timeout = idle_timeout;
+  }
+
+  /// Bytes buffered but not yet consumed as frames.
+  #[inline]
+  pub fn buffered_in(&self) -> usize {
+    self.rbuf.as_ref().map_or(0, |rbuf| rbuf.len() - self.rpos)
+  }
+
+  /// Whether a cancelled transfer left this channel desynchronized.
+  #[inline]
+  pub fn is_poisoned(&self) -> bool {
+    self.poisoned.get()
+  }
+
+  /// Rejects use after a cancelled transfer.
+  #[inline]
+  fn ensure_live(&self) -> Result<()> {
+    if self.poisoned.get() {
+      Err(Error::Cancelled)
+    } else {
+      Ok(())
+    }
+  }
+
+  /// Reads the next untyped startup packet.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::StartupTooShort`] for a length below eight,
+  /// [`Error::FrameTooLarge`] above the configured ceiling,
+  /// [`Error::UnexpectedEof`] when the peer closes inside the packet,
+  /// [`Error::Cancelled`] after a prior transfer was cancelled, and any
+  /// transport failure.
+  pub async fn read_startup(&mut self) -> Result<StartupPacket<'_>> {
+    self.ensure_live()?;
+    self.need(LEN_FIELD_LEN).await?;
+    let len = self.be_u32(self.rpos);
+    let total = len as usize;
+    if len < MIN_STARTUP_LEN {
+      return Err(Error::StartupTooShort(total));
+    }
+    if total > self.cfg.max_frame {
+      return Err(Error::FrameTooLarge(total, self.cfg.max_frame));
+    }
+    self.need(total).await?;
+    let start = self.rpos + LEN_FIELD_LEN;
+    let end = self.rpos + total;
+    let code = self.be_u32(start);
+    self.rpos = end;
+    let rbuf = self.rbuf.as_ref().ok_or(Error::UnexpectedEof)?;
+    Ok(StartupPacket {
+      code,
+      body: &rbuf.as_slice()[start + LEN_FIELD_LEN..end],
+    })
+  }
+
+  /// Reads the next typed frame, or `None` on a clean end of stream.
+  ///
+  /// The configured idle deadline wraps only the readiness wait. Once the
+  /// socket is readable the frame body is read without a cancellable timeout,
+  /// so a slow peer cannot poison the channel.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::FrameLength`] for a length that cannot hold its own
+  /// field, [`Error::FrameTooLarge`] above the configured ceiling,
+  /// [`Error::UnexpectedEof`] when the peer closes inside a frame,
+  /// [`Error::IdleTimeout`] when a configured deadline elapses,
+  /// [`Error::Cancelled`] after a prior transfer was cancelled, and any
+  /// transport failure.
+  pub async fn read_frame(&mut self) -> Result<Option<Frame<'_>>>
+  where
+    S: AsyncReadable,
+  {
+    self.ensure_live()?;
+    if self.buffered_in() > 0 {
+      return self.read_frame_body().await;
+    }
+    self.wait_readable().await?;
+    self.read_frame_ready().await
+  }
+
+  /// Completes reading one frame assuming bytes are buffered or the socket is readable.
+  ///
+  /// Intended for callers that raced [`Self::wait_readable`] inside a `select`
+  /// and now must complete the frame read without cancelling an in-flight read.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Cancelled`] after a prior cancelled transfer and any
+  /// framing or transport failure of [`Self::read_frame`].
+  pub async fn read_frame_ready(&mut self) -> Result<Option<Frame<'_>>> {
+    self.ensure_live()?;
+    self.read_frame_body().await
+  }
+
+  /// Queues one frame without flushing.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::FrameTooLarge`] when the encoded frame exceeds the
+  /// configured ceiling, and [`Error::Cancelled`] after a cancelled transfer.
+  pub fn push_frame(&mut self, tag: u8, body: &[u8]) -> Result<()> {
+    self.ensure_live()?;
+    let len = body
+      .len()
+      .checked_add(LEN_FIELD_LEN)
+      .ok_or(Error::FrameTooLarge(usize::MAX, self.cfg.max_frame))?;
+    let total = len
+      .checked_add(1)
+      .ok_or(Error::FrameTooLarge(usize::MAX, self.cfg.max_frame))?;
+    if total > self.cfg.max_frame {
+      return Err(Error::FrameTooLarge(total, self.cfg.max_frame));
+    }
+    let len = u32::try_from(len).map_err(|_| Error::FrameTooLarge(total, self.cfg.max_frame))?;
+    self.reserve_out(total);
+    let Some(wbuf) = self.wbuf.as_mut() else {
+      return Err(Error::Cancelled);
+    };
+    wbuf.push(&[tag]);
+    wbuf.push(&len.to_be_bytes());
+    wbuf.push(body);
+    Ok(())
+  }
+
+  /// Queues one frame and flushes when the batch crosses the threshold.
+  ///
+  /// # Errors
+  ///
+  /// Returns a framing failure from [`Self::push_frame`] or the transport
+  /// failure of the flush.
+  pub async fn write_frame(&mut self, tag: u8, body: &[u8]) -> Result<()> {
+    self.push_frame(tag, body)?;
+    if self.pending_out() >= self.cfg.flush_threshold {
+      self.flush().await?;
+    }
+    Ok(())
+  }
+
+  /// Writes every queued frame to the transport.
+  ///
+  /// A successful flush returns the pooled block to the pool immediately.
+  ///
+  /// # Errors
+  ///
+  /// Returns the transport failure; queued bytes are dropped because a failed
+  /// flush leaves the connection unusable. Cancelling this future also poisons
+  /// the channel, because a partial write may have reached the peer.
+  pub async fn flush(&mut self) -> Result<()> {
+    self.ensure_live()?;
+    let Some(buf) = self.wbuf.take() else {
+      return Ok(());
+    };
+    if buf.is_empty() {
+      return Ok(());
+    }
+    let poisoned = &self.poisoned;
+    let (res, buf) = {
+      let mut guard = TransferGuard {
+        poisoned,
+        done: false,
+      };
+      let out = buf.write_all(&mut self.io).await;
+      guard.done = true;
+      out
+    };
+    drop(buf);
+    if res.is_err() {
+      self.poisoned.set(true);
+    }
+    res?;
+    Ok(())
+  }
+
+  /// Flushes queued frames and half-closes the transport.
+  ///
+  /// # Errors
+  ///
+  /// Returns the flush failure or the shutdown failure.
+  pub async fn shutdown(&mut self) -> Result<()> {
+    self.flush().await?;
+    self.io.shutdown().await?;
+    Ok(())
+  }
+
+  /// Sends a PostgreSQL `SSLRequest` and reports whether the server accepted.
+  ///
+  /// Must be the first exchange of a client connection: the raw write bypasses
+  /// the frame buffer, and the single reply byte is read directly.
+  ///
+  /// # Errors
+  ///
+  /// Returns the transport failure of the request or the reply.
+  pub async fn request_ssl(&mut self) -> Result<bool> {
+    self.ensure_live()?;
+    let mut req = [0u8; 8];
+    req[..LEN_FIELD_LEN].copy_from_slice(&(8u32).to_be_bytes());
+    req[LEN_FIELD_LEN..].copy_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
+    let (res, _) = {
+      let mut guard = TransferGuard {
+        poisoned: &self.poisoned,
+        done: false,
+      };
+      let out = self.io.write_all(req.to_vec()).await;
+      guard.done = true;
+      out
+    };
+    if res.is_err() {
+      self.poisoned.set(true);
+    }
+    res?;
+    let (res, reply) = {
+      let mut guard = TransferGuard {
+        poisoned: &self.poisoned,
+        done: false,
+      };
+      let out = self.io.read_exact(vec![0u8; 1]).await;
+      guard.done = true;
+      out
+    };
+    if res.is_err() {
+      self.poisoned.set(true);
+    }
+    res?;
+    Ok(reply[0] == b'S')
+  }
+
+  /// Waits until a read would make progress without consuming a byte.
+  ///
+  /// The configured idle deadline wraps only this readiness wait, so a timeout
+  /// never cancels an in-flight `io.read` that already owns the buffer.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Cancelled`] after a prior cancelled transfer,
+  /// [`Error::IdleTimeout`] when a configured deadline elapses, and any
+  /// transport readiness failure.
+  pub async fn wait_readable(&mut self) -> Result<()>
+  where
+    S: AsyncReadable,
+  {
+    self.ensure_live()?;
+    if self.buffered_in() > 0 || self.io.has_buffered_read() {
+      return Ok(());
+    }
+    match self.cfg.idle_timeout {
+      Some(dur) => match timeout(dur, self.io.readable()).await {
+        Ok(res) => res?,
+        Err(_) => return Err(Error::IdleTimeout),
+      },
+      None => self.io.readable().await?,
+    }
+    Ok(())
+  }
+
+  /// Reads until a complete frame is buffered.
+  async fn read_frame_body(&mut self) -> Result<Option<Frame<'_>>> {
+    loop {
+      if self.buffered_in() == 0 && self.fill_chunk(self.cfg.read_chunk).await? == 0 {
+        return Ok(None);
+      }
+      let avail = self.buffered_in();
+      if avail >= FRAME_HEADER_LEN {
+        let tag = self
+          .rbuf
+          .as_ref()
+          .map_or(0, |rbuf| rbuf.as_slice()[self.rpos]);
+        let len = self.be_u32(self.rpos + 1);
+        if len < MIN_FRAME_LEN {
+          return Err(Error::FrameLength(len, MIN_FRAME_LEN));
+        }
+        let total = (len as usize)
+          .checked_add(1)
+          .ok_or(Error::FrameTooLarge(usize::MAX, self.cfg.max_frame))?;
+        if total > self.cfg.max_frame {
+          return Err(Error::FrameTooLarge(total, self.cfg.max_frame));
+        }
+        if avail >= total {
+          let start = self.rpos + FRAME_HEADER_LEN;
+          let end = self.rpos + total;
+          self.rpos = end;
+          let rbuf = self.rbuf.as_ref().ok_or(Error::UnexpectedEof)?;
+          return Ok(Some(Frame {
+            tag,
+            body: &rbuf.as_slice()[start..end],
+          }));
+        }
+        self.need(total).await?;
+      } else {
+        self.need(FRAME_HEADER_LEN).await?;
+      }
+    }
+  }
+
+  /// Reads until at least `total` bytes are buffered.
+  async fn need(&mut self, total: usize) -> Result<()> {
+    if total > self.cfg.max_frame {
+      return Err(Error::FrameTooLarge(total, self.cfg.max_frame));
+    }
+    while self.buffered_in() < total {
+      let live = self.buffered_in();
+      let want = (total - live).max(self.cfg.read_chunk);
+      if self.fill_chunk(want).await? == 0 {
+        return Err(Error::UnexpectedEof);
+      }
+    }
+    Ok(())
+  }
+
+  /// Reserves room and reads one chunk into the spare tail.
+  async fn fill_chunk(&mut self, want: usize) -> Result<usize> {
+    self.reserve(want);
+    self.fill(want).await
+  }
+
+  /// Reads one chunk into spare buffer capacity, returning the byte count.
+  async fn fill(&mut self, want: usize) -> Result<usize> {
+    let Some(rbuf) = self.rbuf.take() else {
+      return Ok(0);
+    };
+    let len = rbuf.len();
+    let cap = rbuf.cap();
+    let want = want.min(cap.saturating_sub(len));
+    if want == 0 {
+      self.rbuf = Some(rbuf);
+      return Ok(0);
+    }
+    let poisoned = &self.poisoned;
+    let (res, buf) = {
+      let mut guard = TransferGuard {
+        poisoned,
+        done: false,
+      };
+      let out = rbuf.read_into(&mut self.io, len, len + want).await;
+      guard.done = true;
+      out
+    };
+    self.rbuf = Some(buf);
+    if res.is_err() {
+      self.poisoned.set(true);
+    }
+    Ok(res?)
+  }
+
+  /// Reclaims consumed bytes and reserves room for at least `want` new bytes.
+  fn reserve(&mut self, want: usize) {
+    let Self {
+      rbuf,
+      pool,
+      cfg,
+      rpos,
+      ..
+    } = self;
+    reserve_recv(rbuf, pool, *cfg, rpos, want);
+  }
+
+  /// Ensures the write buffer can accept `need` more bytes.
+  fn reserve_out(&mut self, need: usize) {
+    let len = self.pending_out();
+    if let Some(wbuf) = self.wbuf.as_ref()
+      && wbuf.cap() - len >= need
+    {
+      return;
+    }
+    let target = len.saturating_add(need).max(initial_size(self.cfg));
+    let mut next = RecvBuf::alloc(&self.pool, target);
+    if let Some(wbuf) = self.wbuf.as_ref() {
+      next.push(&wbuf.as_slice()[..len]);
+    }
+    self.wbuf = Some(next);
+  }
+
+  /// Reads the big-endian `u32` at `pos`; the caller guarantees four bytes.
+  fn be_u32(&self, pos: usize) -> u32 {
+    let Some(rbuf) = self.rbuf.as_ref() else {
+      return 0;
+    };
+    let b = &rbuf.as_slice()[pos..pos + LEN_FIELD_LEN];
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+  }
+}
+
+impl PgStream<IoStream> {
+  /// Reads the next frame, priming the plain-TCP path with one managed receive.
+  ///
+  /// `recv_managed` hands a pool block straight from the driver, so the first
+  /// read of an idle interval does not lease a second block. TLS streams keep
+  /// the ordinary path because their userspace state owns the record window.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the readiness, framing and transport failures.
+  pub async fn read_frame_managed(&mut self) -> Result<Option<Frame<'_>>> {
+    self.ensure_live()?;
+    if self.buffered_in() > 0 {
+      return self.read_frame_body().await;
+    }
+    self.wait_readable().await?;
+    self.read_frame_ready_managed().await
+  }
+
+  /// Completes a managed frame read assuming bytes are buffered or the socket is readable.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the framing and transport failures of [`Self::read_frame_managed`].
+  pub async fn read_frame_ready_managed(&mut self) -> Result<Option<Frame<'_>>> {
+    self.ensure_live()?;
+    if self.buffered_in() > 0 {
+      return self.read_frame_body().await;
+    }
+    if matches!(&self.io, IoStream::Tcp(_)) && self.fill_managed().await? == 0 {
+      return Ok(None);
+    }
+    self.read_frame_body().await
+  }
+
+  /// Receives one managed block and appends it to the frame buffer.
+  ///
+  /// The block is copied once into the channel buffer; no temporary heap vector
+  /// is allocated. A cancelled or failed receive poisons the channel through
+  /// [`TransferGuard`].
+  async fn fill_managed(&mut self) -> Result<usize> {
+    let mut rbuf = self.rbuf.take();
+    let mut rpos = self.rpos;
+    let outcome = {
+      let IoStream::Tcp(io) = &self.io else {
+        self.rbuf = rbuf;
+        self.rpos = rpos;
+        return Ok(0);
+      };
+      let poisoned = &self.poisoned;
+      let res = {
+        let mut guard = TransferGuard {
+          poisoned,
+          done: false,
+        };
+        let out = io.recv_managed().await;
+        guard.done = out.is_ok();
+        out
+      };
+      match res {
+        Ok(buf) => {
+          let raw = buf.as_ref();
+          if raw.is_empty() {
+            // Clean EOF: allocate nothing, the idle channel stays empty.
+            Ok(0)
+          } else {
+            let byte_cnt = raw.len();
+            reserve_recv(&mut rbuf, &self.pool, self.cfg, &mut rpos, byte_cnt);
+            if let Some(buffer) = rbuf.as_mut() {
+              buffer.push(raw);
+            }
+            Ok(byte_cnt)
+          }
+        }
+        Err(err) => {
+          self.rbuf = rbuf;
+          self.rpos = rpos;
+          return Err(err.into());
+        }
+      }
+    };
+    self.rbuf = rbuf;
+    self.rpos = rpos;
+    outcome
+  }
+
+  /// Dehydrates an idle channel into its transport and TLS state.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::IdleWouldBlock`] when receive or send bytes are still
+  /// buffered, [`Error::NotTcp`] for a local socket, and
+  /// [`Error::IdleWouldBlock`] when a cancelled transfer poisoned the channel.
+  pub fn into_idle(self) -> Result<IdleState> {
+    if self.buffered_in() != 0 || self.pending_out() != 0 || self.is_poisoned() {
+      return Err(Error::IdleWouldBlock);
+    }
+    let Self { io, pool, cfg, .. } = self;
+    let (transport, _) = NetConn::new(None, io, pool).into_idle_transport()?;
+    Ok(IdleState {
+      io: transport.io,
+      tls: transport.tls,
+      cfg,
+      pool: transport.pool,
+    })
+  }
+
+  /// Rebuilds an active channel from a dehydrated one.
+  pub fn from_idle(idle: IdleState) -> Self {
+    let conn = NetConn::from_idle_transport(
+      None,
+      IdleTransport {
+        io: idle.io,
+        tls: idle.tls,
+        pool: idle.pool,
+      },
+    );
+    Self::with_pool(conn.io, idle.cfg, conn.pool)
+  }
+}
+
+impl<S: AsyncReadRent + AsyncWriteRent> fmt::Debug for PgStream<S> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("PgStream")
+      .field("buffered_in", &self.buffered_in())
+      .field("pending_out", &self.pending_out())
+      .field("cfg", &self.cfg)
+      .finish_non_exhaustive()
+  }
+}
+
+/// Reclaims consumed bytes and reserves room in a detached receive buffer.
+///
+/// Kept outside `PgStream` so the managed-receive path can reserve while it
+/// still borrows the transport.
+fn reserve_recv(
+  rbuf: &mut Option<RecvBuf>,
+  pool: &BufPool,
+  cfg: StreamCfg,
+  rpos: &mut usize,
+  want: usize,
+) {
+  let Some(mut buf) = rbuf.take() else {
+    *rbuf = Some(RecvBuf::alloc(pool, want.max(initial_size(cfg))));
+    return;
+  };
+  let len = buf.len();
+  if *rpos == len {
+    buf.clear();
+    *rpos = 0;
+    if buf.cap() > cfg.read_chunk.saturating_mul(KEEP_CHUNK_CNT) {
+      buf = RecvBuf::alloc(pool, initial_size(cfg));
+    }
+  } else if *rpos > 0 && buf.cap() - len < want {
+    buf.compact(*rpos);
+    *rpos = 0;
+  }
+  let len = buf.len();
+  let spare = buf.cap() - len;
+  if spare >= want {
+    *rbuf = Some(buf);
+    return;
+  }
+  let grow = (want - spare).min(buf.cap().max(cfg.read_chunk));
+  let target = len + spare + grow;
+  let mut next = RecvBuf::alloc(pool, target);
+  next.push(&buf.as_slice()[..len]);
+  *rbuf = Some(next);
+}
+
+/// Size of the first pooled block.
+///
+/// `cfg` is already normalized, so `read_chunk` is at least one byte.
+#[inline]
+fn initial_size(cfg: StreamCfg) -> usize {
+  let class = INITIAL_BLOCK.block_size();
+  if cfg.read_chunk < class {
+    cfg.read_chunk
+  } else {
+    class
+  }
+}

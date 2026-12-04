@@ -1,0 +1,118 @@
+use anydb_base::{
+  Datum, JsonbDoc, JsonbKind, JsonbRef, OwnedDatum, PgArray, PgArrayRef, SqlType, is_valid,
+};
+
+#[test]
+fn indexed_jsonb_round_trip_lookup_and_contains() {
+  let raw = br#"{"z": 2, "a": 1, "a": 10, "arr": [true, null, "hi", {"nested": 42}]}"#;
+  let doc = JsonbDoc::from_json_bytes(raw).unwrap();
+  assert!(is_valid(doc.as_bytes()));
+  let jb: JsonbRef<'_> = doc.as_ref();
+  assert_eq!(jb.kind(), JsonbKind::Object);
+  assert_eq!(jb.object_len(), Some(3));
+  // Duplicate key `"a"` keeps last occurrence (`10`).
+  assert_eq!(jb.get_key("a").and_then(|v| v.as_i64()), Some(10));
+  assert_eq!(jb.get_key("z").and_then(|v| v.as_i64()), Some(2));
+  assert!(jb.exists_key("arr"));
+  assert!(!jb.exists_key("missing"));
+
+  let arr = jb.get_key("arr").and_then(|v| v.as_container()).unwrap();
+  assert_eq!(arr.kind(), JsonbKind::Array);
+  assert_eq!(arr.array_len(), Some(4));
+  assert_eq!(arr.get_index(-1).unwrap().kind(), JsonbKind::Object);
+  assert_eq!(
+    jb.navigate_path(&["arr", "3", "nested"])
+      .and_then(|v| v.as_i64()),
+    Some(42)
+  );
+  assert_eq!(
+    jb.navigate_path(&["arr", "2"]).and_then(|v| v.as_str()),
+    Some("hi")
+  );
+
+  // Numerical equality 10 == 10.0 in `@>`.
+  let needle = JsonbDoc::from_json_str(r#"{"a": 10.0, "arr": [{"nested": 42}]}"#).unwrap();
+  assert!(jb.contains(needle.as_ref()));
+
+  let wrong = JsonbDoc::from_json_str(r#"{"a": 99}"#).unwrap();
+  assert!(!jb.contains(wrong.as_ref()));
+}
+
+#[test]
+fn packed_array_int4_and_text_with_nulls() {
+  let i_arr = PgArray::from_owned_slice(
+    SqlType::Int4,
+    &[
+      OwnedDatum::Int4(10),
+      OwnedDatum::Null,
+      OwnedDatum::Int4(30),
+      OwnedDatum::Int4(20),
+    ],
+  )
+  .unwrap();
+  let iref = i_arr.as_ref();
+  assert!(iref.is_fixed());
+  assert!(iref.has_null());
+  assert_eq!(iref.len(), 4);
+  assert_eq!(iref.get_i32(0), Some(10));
+  assert_eq!(iref.get_i32(1), None);
+  assert_eq!(iref.get_i32(2), Some(30));
+  assert_eq!(iref.get_1based_owned(1), OwnedDatum::Int4(10));
+  assert_eq!(iref.get_1based_owned(2), OwnedDatum::Null);
+  assert_eq!(iref.get_1based_owned(99), OwnedDatum::Null);
+
+  assert_eq!(iref.any_eq(Datum::Int4(30)), Some(true));
+  assert_eq!(iref.any_eq(Datum::Int4(99)), None); // NULL present -> SQL unknown
+  assert_eq!(iref.position(Datum::Null, 1), Some(2));
+  assert_eq!(iref.position(Datum::Int4(20), 1), Some(4));
+
+  let sub_present = PgArray::from_i32_slice(&[30, 10]);
+  let sub_null = PgArray::from_owned_slice(SqlType::Int4, &[OwnedDatum::Null]).unwrap();
+  assert!(iref.contains(sub_present.as_ref()));
+  assert!(!iref.contains(sub_null.as_ref()));
+  assert!(iref.overlaps(PgArray::from_i32_slice(&[99, 20]).as_ref()));
+
+  let t_arr = PgArray::from_owned_slice(
+    SqlType::Text,
+    &[
+      OwnedDatum::Text("".into()),
+      OwnedDatum::Text("NULL".into()),
+      OwnedDatum::Null,
+      OwnedDatum::Text("a,b\"c\\d".into()),
+    ],
+  )
+  .unwrap();
+  let lit = t_arr.to_string();
+  assert_eq!(lit, r#"{"","NULL",NULL,"a,b\"c\\d"}"#);
+  let reparsed = PgArray::parse_pg_text(SqlType::Text, lit.as_bytes()).unwrap();
+  assert_eq!(t_arr, reparsed);
+  assert_eq!(reparsed.as_ref().get_str(0), Some(""));
+  assert_eq!(reparsed.as_ref().get_str(1), Some("NULL"));
+  assert!(reparsed.as_ref().is_null(2));
+  assert_eq!(reparsed.as_ref().get_str(3), Some(r#"a,b"c\d"#));
+
+  // Verify copy validation.
+  let checked = PgArrayRef::from_bytes(reparsed.as_bytes()).unwrap();
+  assert_eq!(checked.len(), 4);
+}
+
+#[test]
+fn jsonb_nested_array_containment_and_ordering() {
+  // Nested array requires structural wrapping on the RHS, matching PostgreSQL `@>`.
+  let nested = JsonbDoc::from_json_str("[[1, 2]]").unwrap();
+  let flat_sub = JsonbDoc::from_json_str("[1]").unwrap();
+  let wrapped_sub = JsonbDoc::from_json_str("[[1]]").unwrap();
+  let scalar_one = JsonbDoc::from_json_str("1").unwrap();
+  assert!(!nested.as_ref().contains(flat_sub.as_ref()));
+  assert!(!nested.as_ref().contains(scalar_one.as_ref()));
+  assert!(nested.as_ref().contains(wrapped_sub.as_ref()));
+
+  // Numeric equivalence inside ordering/equality (`1 == 1.0`, `null < string < number < bool < array < object`).
+  let one_int = JsonbDoc::from_json_str(r#"{"a": 1}"#).unwrap();
+  let one_dec = JsonbDoc::from_json_str(r#"{"a": 1.0}"#).unwrap();
+  assert_eq!(one_int.as_ref(), one_dec.as_ref());
+
+  let arr = JsonbDoc::from_json_str("[1]").unwrap();
+  assert!(one_int.as_ref() > arr.as_ref());
+  assert!(scalar_one.as_ref() < arr.as_ref());
+}

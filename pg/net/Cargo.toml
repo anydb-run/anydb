@@ -1,0 +1,51 @@
+[package]
+name = "anydb_pg_net"
+description = "Per-core PostgreSQL TCP/UDS listeners, TLS upgrade and framing over hio"
+keywords = ["postgresql", "network", "tls", "thread-per-core", "hio"]
+categories = ["network-programming", "asynchronous", "database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio = { workspace = true, default-features = false, features = [
+  "tcp",
+  "udp",
+  "uds",
+  "dns",
+  "signal",
+  "chan",
+  "mesh",
+  "sync",
+  "macro",
+  "tls",
+  "ext"
+] }
+# `hio/tls` enables the kTLS offload path on Linux without this crate naming an
+# operating system. The direct dependency stays for the few types the facade
+# does not re-export under their historical names.
+hio_tls.workspace = true
+hio_trait.workspace = true
+hipstr = "0.8.2"
+log = "0.4.35"
+anydb_base.workspace = true
+anydb_net.workspace = true
+anydb_pg_proto.workspace = true
+thiserror = "2.0.21"
+
+[dev-dependencies]
+ctor = "1.0.14"
+hio = { workspace = true, features = ["idle-poll"] }
+log_init = "0.1.40"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.48", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12"
+] }

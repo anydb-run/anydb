@@ -1,0 +1,269 @@
+use anydb_fdl::{ErrorKind, parse_checked};
+
+fn error(src: &str) -> anydb_fdl::Error {
+  parse_checked(src).expect_err("schema must be rejected")
+}
+
+#[test]
+fn duplicate_tag_reports_the_second_tag_location() {
+  let src = "message A {\n  int32 x = 1;\n  int32 y = 1;\n}\n";
+  let err = error(src);
+  assert_eq!(err.line(), 3);
+  assert_eq!(err.col(), 13);
+  assert!(matches!(
+    &err.kind,
+    ErrorKind::DuplicateTag {
+      tag: 1,
+      first_line: 2
+    }
+  ));
+  assert!(err.snippet().contains("int32 y"));
+  assert!(err.to_string().contains("at 3:13"));
+}
+
+#[test]
+fn tag_zero_is_reserved() {
+  let src = "message A {\n  int32 x = 0;\n}\n";
+  assert!(matches!(error(src).kind, ErrorKind::ZeroTag));
+}
+
+#[test]
+fn negative_and_too_large_tags_are_rejected() {
+  let negative = "message A {\n  int32 x = -1;\n}\n";
+  assert!(matches!(error(negative).kind, ErrorKind::TagOutOfRange(-1)));
+
+  let too_large = "message A {\n  int32 x = 536870912;\n}\n";
+  assert!(matches!(
+    error(too_large).kind,
+    ErrorKind::TagOutOfRange(536_870_912)
+  ));
+}
+
+#[test]
+fn duplicate_enum_value_is_rejected() {
+  let src = "enum E {\n  A = 0;\n  B = 0;\n}\n";
+  let err = error(src);
+  assert_eq!(err.line(), 3);
+  assert_eq!(err.col(), 7);
+  assert!(matches!(
+    &err.kind,
+    ErrorKind::DuplicateEnumValue {
+      value: 0,
+      first_line: 2
+    }
+  ));
+}
+
+#[test]
+fn undefined_type_reports_the_reference_location() {
+  let src = "message A {\n  Missing m = 1;\n}\n";
+  let err = error(src);
+  assert_eq!(err.line(), 2);
+  assert_eq!(err.col(), 3);
+  assert!(matches!(
+    &err.kind,
+    ErrorKind::UndefinedType { name } if name == "Missing"
+  ));
+}
+
+#[test]
+fn direct_value_cycles_are_rejected() {
+  let src = r#"
+message A {
+  B b = 1;
+}
+message B {
+  A a = 1;
+}
+"#;
+  assert!(matches!(
+    &error(src).kind,
+    ErrorKind::ValueCycle { path } if path == "A -> B -> A"
+  ));
+
+  let self_ref = "message Node {\n  Node next = 1;\n}\n";
+  assert!(matches!(
+    &error(self_ref).kind,
+    ErrorKind::ValueCycle { path } if path == "Node -> Node"
+  ));
+}
+
+#[test]
+fn ref_and_collections_break_cycles() {
+  let src = r#"
+message Node {
+  ref Node parent = 1;
+  list<Node> child_li = 2;
+  map<string, Node> index = 3;
+}
+"#;
+  parse_checked(src).expect("ref and collections break the cycle");
+
+  let optional = r#"
+message Node {
+  optional Node next = 1;
+}
+"#;
+  assert!(matches!(
+    &error(optional).kind,
+    ErrorKind::ValueCycle { .. }
+  ));
+}
+
+#[test]
+fn duplicate_and_out_of_range_type_ids_are_rejected() {
+  let src = "message A [id = 5] {\n  int32 x = 1;\n}\nenum B [id = 5] {\n  X = 0;\n}\n";
+  let err = error(src);
+  assert_eq!(err.line(), 4);
+  assert!(matches!(
+    &err.kind,
+    ErrorKind::DuplicateTypeId {
+      id: 5,
+      first_line: 1
+    }
+  ));
+
+  let out_of_range = "message A [id = 4294967296] {\n  int32 x = 1;\n}\n";
+  assert!(matches!(
+    error(out_of_range).kind,
+    ErrorKind::TypeIdOutOfRange(4_294_967_296)
+  ));
+}
+
+#[test]
+fn nested_types_resolve_through_parent_scope() {
+  let src = r#"
+message Outer {
+  message Inner {
+    int32 value = 1;
+  }
+  Inner inner = 1;
+}
+message Other {
+  Outer.Inner cached = 1;
+}
+"#;
+  parse_checked(src).expect("nested names resolve");
+}
+
+#[test]
+fn syntax_errors_carry_line_and_column() {
+  let src = "message A {\n  int32 x = ;\n}\n";
+  let err = error(src);
+  assert_eq!(err.line(), 2);
+  assert_eq!(err.col(), 13);
+  assert!(matches!(&err.kind, ErrorKind::UnexpectedToken { .. }));
+
+  let src = "message A {\n  /* never closed\n";
+  let err = error(src);
+  assert!(matches!(err.kind, ErrorKind::UnterminatedComment));
+  assert_eq!(err.line(), 2);
+}
+
+#[test]
+fn duplicate_declaration_and_names_are_rejected() {
+  let dup_decl = "message A {\n  int32 x = 1;\n}\nmessage A {\n  int32 y = 2;\n}\n";
+  assert!(matches!(
+    &error(dup_decl).kind,
+    ErrorKind::DuplicateDecl { name } if name == "A"
+  ));
+
+  let dup_field = "message M {\n  int32 x = 1;\n  string x = 2;\n}\n";
+  assert!(matches!(
+    &error(dup_field).kind,
+    ErrorKind::DuplicateName { name } if name == "x"
+  ));
+
+  let dup_value = "enum E {\n  A = 0;\n  A = 1;\n}\n";
+  assert!(matches!(
+    &error(dup_value).kind,
+    ErrorKind::DuplicateName { name } if name == "A"
+  ));
+}
+
+#[test]
+fn enum_values_must_fit_i32() {
+  let src = "enum E {\n  A = 2147483648;\n}\n";
+  assert!(matches!(
+    error(src).kind,
+    ErrorKind::EnumValueOutOfRange(2_147_483_648)
+  ));
+}
+
+#[test]
+fn duplicate_id_option_is_rejected() {
+  let src = "message M [id = 1, id = 2] {\n  int32 x = 1;\n}\n";
+  assert!(matches!(
+    &error(src).kind,
+    ErrorKind::DuplicateTypeOption { name } if name == "id"
+  ));
+}
+
+#[test]
+fn map_keys_reject_modifiers() {
+  let src = "message M {\n  map<ref string, int32> m = 1;\n}\n";
+  assert!(matches!(
+    &error(src).kind,
+    ErrorKind::UnexpectedToken { .. }
+  ));
+}
+
+#[test]
+fn map_keys_must_be_orderable() {
+  for src in [
+    "message M {\n  map<float32, int32> m = 1;\n}\n",
+    "message M {\n  map<bytes, int32> m = 1;\n}\n",
+    "message M {\n  map<Address, int32> m = 1;\n}\nmessage Address {\n  int32 x = 1;\n}\n",
+  ] {
+    assert!(matches!(
+      &error(src).kind,
+      ErrorKind::MapKeyUnsupported { .. }
+    ));
+  }
+
+  let ok = "message M {\n  map<string, int32> a = 1;\n  map<uuid, int32> b = 2;\n  map<int64, int32> c = 3;\n}\n";
+  parse_checked(ok).expect("orderable keys are accepted");
+}
+
+#[test]
+fn union_cases_participate_in_value_cycles() {
+  let src = r#"
+message A {
+  U u = 1;
+}
+union U {
+  A a = 1;
+}
+"#;
+  assert!(matches!(
+    &error(src).kind,
+    ErrorKind::ValueCycle { path } if path == "A -> U -> A"
+  ));
+}
+
+#[test]
+fn empty_enums_and_unions_are_rejected() {
+  assert!(matches!(
+    &error("enum E {\n}\n").kind,
+    ErrorKind::EmptyDecl { name } if name == "E"
+  ));
+  assert!(matches!(
+    &error("union U {\n}\n").kind,
+    ErrorKind::EmptyDecl { name } if name == "U"
+  ));
+}
+
+#[test]
+fn comments_inside_qualified_paths_resolve() {
+  let src = r#"
+message Outer {
+  message Inner {
+    int32 value = 1;
+  }
+}
+message Other {
+  Outer /* nested */ . Inner cached = 1;
+}
+"#;
+  parse_checked(src).expect("comments between path segments are skipped");
+}

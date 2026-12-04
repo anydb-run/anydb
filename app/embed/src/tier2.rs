@@ -1,0 +1,1676 @@
+//! Tier-2 engine state wired into embedded sessions.
+//!
+//! The module owns the process-local pieces the SQL front end needs above the
+//! planner: compiled PL/pgSQL routines, trigger descriptors, partition
+//! directories, row-security policies and the `LISTEN`/`NOTIFY` fan-out. Every
+//! map is a per-core `RefCell`, so no lock or atomic reaches the session path.
+
+use core::{
+  cell::{Cell, RefCell},
+  error::Error as CoreError,
+  fmt,
+  mem::take,
+  str::from_utf8,
+};
+use std::rc::Rc;
+
+use anydb_base::{ColId, IndexId, OwnedDatum, RoleId, TableId, TierPolicy};
+use anydb_catalog::{GeneratedKind, IndexMeta, TableMeta};
+use anydb_fts::{
+  fts::{
+    TsConfig, TsQuery, TsVector, parse_or_tokenize_vector, phraseto_tsquery, plainto_tsquery,
+    to_tsquery, websearch_to_tsquery,
+  },
+  gin::{GinConfig, MemGinStore, ShardedGin},
+  notify::Notification,
+  rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest, RlsRow},
+};
+use anydb_index::{Handle, KvHnswIndex};
+use anydb_kv::KvBackend;
+use anydb_partition::{
+  PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
+  PartitionStrategy, SchemeCfg,
+};
+use anydb_plpgsql::{
+  CallCfg, CallResult, CompiledFunction, NoticeLevel, Record, RetKind, compile_do_block, invoke,
+  invoke_trigger,
+};
+use anydb_trigger::{
+  DEFAULT_MAX_STACK_DEPTH, Enable, EngineError, Error as TriggerError, Event, EventSet,
+  HostFailure, Level, ReplRole, RowAction, RowImage, SpillHandle, StackGuard, Timing,
+  TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost, TriggerMeta,
+  TriggerRunner, TriggerSet,
+};
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashSet};
+
+use crate::{pl_host::PlSessionHost, sql::util::split_top_level};
+
+/// Messages raised by one `DO` block.
+pub type NoticeList = Vec<(NoticeLevel, String)>;
+
+/// Failure of a Tier-2 host operation.
+#[derive(Debug)]
+pub struct Tier2Error(pub String);
+
+impl fmt::Display for Tier2Error {
+  fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+    out.write_str(&self.0)
+  }
+}
+
+impl CoreError for Tier2Error {}
+
+impl HostFailure for Tier2Error {
+  fn sqlstate(&self) -> &'static str {
+    "XX000"
+  }
+}
+
+/// Target child partition selected by routing a tuple key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionRoute {
+  /// Child partition table name.
+  pub child_name: String,
+  /// Child logical table identifier.
+  pub table_id: u64,
+  /// Child physical table identifier.
+  pub phys_table_id: i64,
+}
+
+/// Registered declarative partition scheme and its child partitions.
+struct PartitionEntry {
+  dir: PartitionDirectory,
+  root_table_id: u64,
+  root_phys_table_id: i64,
+  key_col_li: Vec<ColId>,
+  strategy: PartitionStrategy,
+  child_li: Vec<(String, PartitionMeta, PartBound)>,
+}
+
+/// Inverted `ShardedGin` index state for one indexed text column.
+struct GinEntry {
+  gin: ShardedGin,
+  store: MemGinStore,
+  col_id: ColId,
+  phys_table_id: i64,
+  tokenizer: TsConfig,
+  index_name: String,
+}
+
+/// Snapshot of one declarative partition scheme.
+pub(crate) struct PartEntrySnapshot {
+  pub parent: String,
+  pub root_table_id: u64,
+  pub root_phys_table_id: i64,
+  pub key_col_li: Vec<ColId>,
+  pub strategy: PartitionStrategy,
+  pub child_li: Vec<(String, PartitionMeta, PartBound)>,
+}
+
+/// Snapshot of one registered GIN index definition.
+pub(crate) struct GinEntrySnapshot {
+  pub table_id: u64,
+  pub index_id: u64,
+  pub phys_table_id: i64,
+  pub col_id: ColId,
+  pub tokenizer: TsConfig,
+  pub index_name: String,
+}
+
+/// Serializable snapshot of process-local Tier-2 state.
+#[derive(Default)]
+pub(crate) struct Tier2Snapshot {
+  pub func_src_li: Vec<String>,
+  pub trigger_li: Vec<(u64, Vec<TriggerMeta>)>,
+  pub policy_li: Vec<(u64, Vec<RlsPolicy>)>,
+  pub part_li: Vec<PartEntrySnapshot>,
+  pub gin_li: Vec<GinEntrySnapshot>,
+}
+
+type GinKey = (u64, u64);
+
+/// Arguments for firing statement-level triggers with an external [`PlSessionHost`].
+pub(crate) struct StmtTriggerReq<'a> {
+  pub table_id: u64,
+  pub meta: &'a TableMeta,
+  pub event: Event,
+  pub timing: Timing,
+  pub host: &'a mut PlSessionHost,
+  pub capture: Option<&'a mut TransitionCapture>,
+}
+
+/// Arguments for firing `BEFORE` row triggers.
+pub(crate) struct BeforeRowReq<'a> {
+  pub table_id: u64,
+  pub meta: &'a TableMeta,
+  pub event: Event,
+  pub old: Option<&'a RowImage>,
+  pub new: RowImage,
+  pub target_col_li: &'a [ColId],
+  pub host: &'a mut PlSessionHost,
+}
+
+/// Arguments for firing `AFTER` row triggers.
+pub(crate) struct AfterRowReq<'a> {
+  pub table_id: u64,
+  pub meta: &'a TableMeta,
+  pub event: Event,
+  pub old: Option<&'a RowImage>,
+  pub new: Option<&'a RowImage>,
+  pub target_col_li: &'a [ColId],
+  pub host: &'a mut PlSessionHost,
+  pub capture: Option<&'a mut TransitionCapture>,
+}
+
+/// Process-local Tier-2 state owned by one engine core.
+#[derive(Default)]
+pub struct Tier2State {
+  /// Next session identifier handed to a new login.
+  next_session: Cell<u64>,
+  /// Listener sets and pending deliveries, keyed by session identifier.
+  session_map: RefCell<HashMap<u64, SessionTier2>>,
+  /// Compiled PL/pgSQL routines, keyed by lower-case name.
+  func_map: RefCell<HashMap<String, CompiledFunction>>,
+  /// Raw SQL definitions of compiled PL/pgSQL routines, keyed by lower-case name.
+  func_src_map: RefCell<HashMap<String, String>>,
+  /// Trigger descriptors of one table, keyed by logical table id.
+  trigger_map: RefCell<HashMap<u64, Vec<TriggerMeta>>>,
+  /// Row-security policies of one table.
+  policy_map: RefCell<HashMap<u64, Vec<RlsPolicy>>>,
+  /// Declarative partition schemes keyed by lower-case parent table name.
+  part_map: Rc<RefCell<HashMap<String, PartitionEntry>>>,
+  /// Sharded GIN indexes keyed by `(table_id, index_id)`.
+  gin_map: Rc<RefCell<HashMap<GinKey, GinEntry>>>,
+  /// KV-backed HNSW vector indexes keyed by `(table_id, index_id)`.
+  hnsw_map: Rc<RefCell<HashMap<GinKey, HnswEntry>>>,
+}
+
+/// Registered KV HNSW vector index runtime entry.
+struct HnswEntry {
+  index: KvHnswIndex<KvBackend>,
+  col_id: ColId,
+  index_name: String,
+}
+
+/// Descriptor for registering a named Sharded GIN index.
+pub(crate) struct GinSpec {
+  /// Parent logical table identifier.
+  pub table_id: u64,
+  /// Index identifier.
+  pub index_id: u64,
+  /// Physical table identifier.
+  pub phys_table_id: i64,
+  /// Indexed column identifier.
+  pub col_id: ColId,
+  /// Tokenizer configuration.
+  pub tokenizer: TsConfig,
+  /// Index name for `DROP INDEX`.
+  pub index_name: String,
+}
+
+impl Tier2State {
+  /// Clones lightweight handle sharing partition schemes and GIN indexes for replication workers.
+  pub fn clone_repl_handle(&self) -> Self {
+    Self {
+      part_map: Rc::clone(&self.part_map),
+      gin_map: Rc::clone(&self.gin_map),
+      ..Self::default()
+    }
+  }
+}
+
+/// Notification state of one session.
+#[derive(Default)]
+struct SessionTier2 {
+  /// Channels this session listens on.
+  listen: HashSet<Box<str>>,
+  /// Notifications delivered but not yet consumed.
+  pending: Vec<(String, String)>,
+}
+
+impl Tier2State {
+  /// Creates empty Tier-2 state.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Allocates a session identifier.
+  pub fn new_session(&self) -> u64 {
+    let id = self.next_session.get();
+    self.next_session.set(id.saturating_add(1));
+    self
+      .session_map
+      .borrow_mut()
+      .insert(id, SessionTier2::default());
+    id
+  }
+
+  /// Releases every Tier-2 resource of one session.
+  ///
+  /// Removing the entry drops its listener set and queued notifications, so a
+  /// session that ends its connection leaves no fan-out state behind.
+  pub fn drop_session(&self, session: u64) {
+    self.session_map.borrow_mut().remove(&session);
+  }
+
+  /// Number of live sessions with Tier-2 state.
+  #[inline]
+  pub fn session_cnt(&self) -> usize {
+    self.session_map.borrow().len()
+  }
+
+  /// Subscribes one session to `channel`.
+  ///
+  /// # Errors
+  ///
+  /// Rejects an empty or overlong channel name.
+  pub fn listen(&self, session: u64, channel: &str) -> Result<(), String> {
+    Notification::validate_channel(channel).map_err(|err| err.to_string())?;
+    let mut map = self.session_map.borrow_mut();
+    let state = map.entry(session).or_default();
+    state.listen.insert(channel.into());
+    Ok(())
+  }
+
+  /// Removes one subscription, or every subscription for `None`.
+  ///
+  /// # Errors
+  ///
+  /// Rejects an invalid channel name.
+  pub fn unlisten(&self, session: u64, channel: Option<&str>) -> Result<(), String> {
+    let mut map = self.session_map.borrow_mut();
+    let state = map.entry(session).or_default();
+    match channel {
+      Some(channel) => {
+        Notification::validate_channel(channel).map_err(|err| err.to_string())?;
+        state.listen.remove(channel);
+      }
+      None => state.listen.clear(),
+    }
+    Ok(())
+  }
+
+  /// Fans committed notifications out to every listening session.
+  pub fn deliver(&self, notification_li: &[Notification]) {
+    if notification_li.is_empty() {
+      return;
+    }
+    let mut map = self.session_map.borrow_mut();
+    for state in map.values_mut() {
+      for notification in notification_li {
+        if state.listen.contains(notification.channel()) {
+          state.pending.push((
+            notification.channel().to_owned(),
+            notification.payload().to_owned(),
+          ));
+        }
+      }
+    }
+  }
+
+  /// Drains the notifications queued for one session.
+  pub fn take_pending(&self, session: u64) -> Vec<(String, String)> {
+    let mut map = self.session_map.borrow_mut();
+    map
+      .get_mut(&session)
+      .map(|state| take(&mut state.pending))
+      .unwrap_or_default()
+  }
+
+  /// Compiles and registers one `CREATE FUNCTION` / `CREATE PROCEDURE`.
+  ///
+  /// `replace` mirrors `CREATE OR REPLACE`: an existing routine is overwritten
+  /// instead of rejected.
+  ///
+  /// # Errors
+  ///
+  /// Returns the parse, compile or duplicate-name failure.
+  pub fn register_function(&self, src: &str, replace: bool) -> Result<String, String> {
+    let compiled = anydb_plpgsql::compile_create(src).map_err(|err| err.to_string())?;
+    let name = compiled.name.to_ascii_lowercase();
+    let mut map = self.func_map.borrow_mut();
+    if !replace && map.contains_key(&name) {
+      return Err(format!("function \"{name}\" already exists"));
+    }
+    map.insert(name.clone(), compiled);
+    self
+      .func_src_map
+      .borrow_mut()
+      .insert(name.clone(), src.to_owned());
+    Ok(name)
+  }
+
+  /// Removes one registered routine.
+  pub fn drop_function(&self, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    self.func_src_map.borrow_mut().remove(&lower);
+    self.func_map.borrow_mut().remove(&lower).is_some()
+  }
+
+  /// Whether a PL/pgSQL routine with `name` is registered.
+  pub(crate) fn has_function(&self, name: &str) -> bool {
+    self
+      .func_map
+      .borrow()
+      .contains_key(&name.to_ascii_lowercase())
+  }
+
+  /// Invokes one registered routine using an explicit session SQL host.
+  pub(crate) fn invoke_function_with_host(
+    &self,
+    name: &str,
+    arg_li: &[OwnedDatum],
+    host: &mut PlSessionHost,
+  ) -> Option<Result<CallResult, String>> {
+    let func = self
+      .func_map
+      .borrow()
+      .get(&name.to_ascii_lowercase())
+      .cloned()?;
+    Some(invoke(&func, host, arg_li, CallCfg::nested()).map_err(|err| err.to_string()))
+  }
+
+  /// Invokes one registered routine; `None` when the name is unknown.
+  pub fn invoke_function(
+    &self,
+    name: &str,
+    arg_li: &[OwnedDatum],
+  ) -> Option<Result<CallResult, String>> {
+    let mut host = PlSessionHost::empty();
+    self.invoke_function_with_host(name, arg_li, &mut host)
+  }
+
+  /// Compiles and runs one `DO` block with a session SQL host, returning its notices.
+  pub(crate) fn run_do_with_host(
+    &self,
+    src: &str,
+    host: &mut PlSessionHost,
+  ) -> Result<NoticeList, String> {
+    let func = compile_do_block(src).map_err(|err| err.to_string())?;
+    invoke(&func, host, &[], CallCfg::default()).map_err(|err| err.to_string())?;
+    Ok(take(&mut host.notice_li))
+  }
+
+  /// Compiles and runs one `DO` block, returning its notices.
+  ///
+  /// # Errors
+  ///
+  /// Returns the parse, compile or execution failure.
+  pub fn run_do(&self, src: &str) -> Result<NoticeList, String> {
+    let mut host = PlSessionHost::empty();
+    self.run_do_with_host(src, &mut host)
+  }
+
+  /// Registers one trigger, replacing a same-named descriptor.
+  ///
+  /// # Errors
+  ///
+  /// Returns the descriptor validation failure.
+  pub fn register_trigger(&self, table_id: u64, meta: TriggerMeta) -> Result<(), String> {
+    meta.validate().map_err(|err| err.to_string())?;
+    let mut map = self.trigger_map.borrow_mut();
+    let entry = map.entry(table_id).or_default();
+    entry.retain(|item| item.name != meta.name);
+    entry.push(meta);
+    Ok(())
+  }
+
+  /// Removes one trigger definition.
+  pub fn drop_trigger(&self, table_id: u64, name: &str) -> bool {
+    let mut map = self.trigger_map.borrow_mut();
+    let Some(entry) = map.get_mut(&table_id) else {
+      return false;
+    };
+    let before = entry.len();
+    entry.retain(|item| item.name.as_str() != name);
+    before != entry.len()
+  }
+
+  /// Whether one table has any trigger.
+  pub fn has_trigger(&self, table_id: u64) -> bool {
+    self
+      .trigger_map
+      .borrow()
+      .get(&table_id)
+      .is_some_and(|entry| !entry.is_empty())
+  }
+
+  /// Fires statement triggers of `event` and `timing` against `host`.
+  pub(crate) fn fire_statement_with_host(&self, req: StmtTriggerReq<'_>) -> Result<u64, String> {
+    let StmtTriggerReq {
+      table_id,
+      meta,
+      event,
+      timing,
+      host,
+      capture,
+    } = req;
+    let trigger_li = self
+      .trigger_map
+      .borrow()
+      .get(&table_id)
+      .cloned()
+      .unwrap_or_default();
+    if trigger_li.is_empty() {
+      return Ok(0);
+    }
+    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
+    let func_map = self.func_map.borrow();
+    let part_map = self.part_map.borrow();
+    let mut trig_host = TriggerHostImpl {
+      func_li: &func_map,
+      host,
+      part_map: &part_map,
+      meta,
+      fired: 0,
+    };
+    let mut spill = MemorySpill::default();
+    let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
+    let mut runner = TriggerRunner::new(
+      meta,
+      &set,
+      &mut trig_host,
+      &mut spill,
+      &stack,
+      ReplRole::Origin,
+    );
+    runner
+      .fire_statement(timing, event, &[], capture)
+      .map_err(|err| err.to_string())?;
+    Ok(trig_host.fired)
+  }
+
+  /// Fires `BEFORE INSERT` / `BEFORE UPDATE` row triggers and returns the [`RowAction`].
+  pub(crate) fn fire_before_row(&self, req: BeforeRowReq<'_>) -> Result<RowAction, String> {
+    let BeforeRowReq {
+      table_id,
+      meta,
+      event,
+      old,
+      new,
+      target_col_li,
+      host,
+    } = req;
+    let trigger_li = self
+      .trigger_map
+      .borrow()
+      .get(&table_id)
+      .cloned()
+      .unwrap_or_default();
+    if trigger_li.is_empty() {
+      let mut img = new;
+      recompute_generated_with_host(meta, &mut img, host).map_err(|e| e.0)?;
+      return Ok(RowAction::proceed(
+        img,
+        target_col_li.to_vec(),
+        Vec::new(),
+        None,
+      ));
+    }
+    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
+    let func_map = self.func_map.borrow();
+    let part_map = self.part_map.borrow();
+    let mut trig_host = TriggerHostImpl {
+      func_li: &func_map,
+      host,
+      part_map: &part_map,
+      meta,
+      fired: 0,
+    };
+    let mut spill = MemorySpill::default();
+    let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
+    let mut runner = TriggerRunner::new(
+      meta,
+      &set,
+      &mut trig_host,
+      &mut spill,
+      &stack,
+      ReplRole::Origin,
+    );
+    runner
+      .before_row(event, old, new, target_col_li)
+      .map_err(|err| err.to_string())
+  }
+
+  /// Fires `AFTER` row triggers for an affected tuple.
+  pub(crate) fn fire_after_row(&self, req: AfterRowReq<'_>) -> Result<(), String> {
+    let AfterRowReq {
+      table_id,
+      meta,
+      event,
+      old,
+      new,
+      target_col_li,
+      host,
+      capture,
+    } = req;
+    let trigger_li = self
+      .trigger_map
+      .borrow()
+      .get(&table_id)
+      .cloned()
+      .unwrap_or_default();
+    if trigger_li.is_empty() {
+      return Ok(());
+    }
+    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
+    let func_map = self.func_map.borrow();
+    let part_map = self.part_map.borrow();
+    let mut trig_host = TriggerHostImpl {
+      func_li: &func_map,
+      host,
+      part_map: &part_map,
+      meta,
+      fired: 0,
+    };
+    let mut spill = MemorySpill::default();
+    let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
+    let mut runner = TriggerRunner::new(
+      meta,
+      &set,
+      &mut trig_host,
+      &mut spill,
+      &stack,
+      ReplRole::Origin,
+    );
+    runner
+      .after_row(event, old, new, target_col_li, capture)
+      .map_err(|err| err.to_string())
+  }
+
+  /// Captures one affected row's `OLD`/`NEW` image into `capture` for transition tables.
+  pub(crate) fn capture_transition_row(
+    capture: &mut TransitionCapture,
+    old: Option<RowImage>,
+    new: Option<RowImage>,
+  ) -> Result<(), String> {
+    let mut spill = MemorySpill::default();
+    if let Some(row) = old {
+      capture
+        .push_old(&mut spill, row)
+        .map_err(|err| err.to_string())?;
+    }
+    if let Some(row) = new {
+      capture
+        .push_new(&mut spill, row)
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+  }
+
+  /// Fires the statement triggers of one event and timing.
+  ///
+  /// The caller passes [`Timing::Before`] before executing the DML and
+  /// [`Timing::After`] only after it succeeded, so each phase fires once.
+  ///
+  /// # Errors
+  ///
+  /// Returns the trigger-engine failure or a function-body failure.
+  pub fn fire_statement(
+    &self,
+    table_id: u64,
+    meta: &TableMeta,
+    event: Event,
+    timing: Timing,
+  ) -> Result<u64, String> {
+    let mut host = PlSessionHost::empty();
+    self.fire_statement_with_host(StmtTriggerReq {
+      table_id,
+      meta,
+      event,
+      timing,
+      host: &mut host,
+      capture: None,
+    })
+  }
+
+  /// Stores one row-security policy.
+  pub fn store_policy(&self, table_id: u64, policy: RlsPolicy) {
+    self
+      .policy_map
+      .borrow_mut()
+      .entry(table_id)
+      .or_default()
+      .push(policy);
+  }
+
+  /// Compiles the policies of one table and returns the visible plan.
+  ///
+  /// # Errors
+  ///
+  /// Returns the policy-combination failure.
+  pub fn rls_plan(&self, table_id: u64, role_id: RoleId, cmd: RlsCmd) -> Result<RlsPlan, String> {
+    let map = self.policy_map.borrow();
+    let policy_li = map.get(&table_id).map(Vec::as_slice).unwrap_or(&[]);
+    let req = RlsRequest::new(table_id, role_id, cmd, policy_li);
+    RlsPlanner::compile(&req).map_err(|err| err.to_string())
+  }
+
+  /// Evaluates the policies of one table against a predicate assignment.
+  ///
+  /// # Errors
+  ///
+  /// Returns the compile or evaluation failure.
+  pub fn rls_visible(
+    &self,
+    table_id: u64,
+    role_id: RoleId,
+    cmd: RlsCmd,
+    pred_li: &[(&str, bool)],
+  ) -> Result<bool, String> {
+    let plan = self.rls_plan(table_id, role_id, cmd)?;
+    let mut row = RlsRow::new();
+    for (name, value) in pred_li {
+      row.set(*name, *value);
+    }
+    plan.visible(&row).map_err(|err| err.to_string())
+  }
+
+  /// Removes all RLS policies on `table_id` (or one matching policy identifier).
+  pub fn drop_policy(&self, table_id: u64, id: Option<u64>) {
+    let mut map = self.policy_map.borrow_mut();
+    match id {
+      None => {
+        map.remove(&table_id);
+      }
+      Some(policy_id) => {
+        if let Some(entry) = map.get_mut(&table_id) {
+          entry.retain(|p| p.id != policy_id);
+        }
+      }
+    }
+  }
+
+  /// Registers a declarative `RANGE`, `LIST`, or `HASH` partition scheme for `table`.
+  pub fn create_partition_scheme(
+    &self,
+    table: &str,
+    root_table_id: u64,
+    root_phys_table_id: i64,
+    key_col_li: Vec<ColId>,
+    strategy: PartitionStrategy,
+  ) -> Result<(), String> {
+    let cfg = SchemeCfg::new(
+      table,
+      root_table_id,
+      root_phys_table_id,
+      key_col_li.clone(),
+      strategy,
+    );
+    let scheme = PartitionScheme::new(cfg, Vec::new()).map_err(|err| err.to_string())?;
+    self.part_map.borrow_mut().insert(
+      table.to_ascii_lowercase(),
+      PartitionEntry {
+        dir: PartitionDirectory::new(scheme),
+        root_table_id,
+        root_phys_table_id,
+        key_col_li,
+        strategy,
+        child_li: Vec::new(),
+      },
+    );
+    Ok(())
+  }
+
+  /// Attaches one child partition (`CREATE TABLE child PARTITION OF parent ...`).
+  pub fn attach_partition(
+    &self,
+    parent: &str,
+    child_name: String,
+    child_table_id: u64,
+    child_phys_table_id: i64,
+    bound: PartBound,
+  ) -> Result<(), String> {
+    let mut map = self.part_map.borrow_mut();
+    let entry = map
+      .get_mut(&parent.to_ascii_lowercase())
+      .ok_or_else(|| format!("table \"{parent}\" is not partitioned"))?;
+    let meta = PartitionMeta::new(child_name.clone(), child_table_id, child_phys_table_id)
+      .with_tier_policy(TierPolicy::HOT_ONLY);
+    entry
+      .child_li
+      .retain(|(n, ..)| !n.eq_ignore_ascii_case(&child_name));
+    entry.child_li.push((child_name, meta, bound));
+    rebuild_partition_dir(parent, entry)
+  }
+
+  /// Detaches a dropped child partition from any parent scheme referencing it.
+  pub fn detach_partition_child(&self, child_name: &str) {
+    let mut map = self.part_map.borrow_mut();
+    let lower = child_name.to_ascii_lowercase();
+    let mut touched = Vec::new();
+    for (parent, entry) in map.iter_mut() {
+      let before = entry.child_li.len();
+      entry
+        .child_li
+        .retain(|(name, ..)| !name.eq_ignore_ascii_case(child_name));
+      if entry.child_li.len() != before {
+        touched.push(parent.clone());
+      }
+    }
+    for parent in touched {
+      if let Some(entry) = map.get_mut(&parent) {
+        let _ = rebuild_partition_dir(&parent, entry);
+      }
+    }
+    let _ = map.remove(&lower);
+  }
+
+  /// Builds a hash partition directory for `table`.
+  ///
+  /// # Errors
+  ///
+  /// Returns the scheme-construction failure.
+  pub fn create_hash_partition(
+    &self,
+    table: &str,
+    root_table_id: u64,
+    root_phys_table_id: i64,
+    part_cnt: u32,
+  ) -> Result<(), String> {
+    let modulus = part_cnt.max(1);
+    self.create_partition_scheme(
+      table,
+      root_table_id,
+      root_phys_table_id,
+      vec![ColId::new(1)],
+      PartitionStrategy::Hash { modulus },
+    )?;
+    for remainder in 0..modulus {
+      self.attach_partition(
+        table,
+        format!("{table}_p{remainder}"),
+        root_table_id + u64::from(remainder) + 1,
+        root_phys_table_id + i64::from(remainder) + 1,
+        PartBound::Hash { modulus, remainder },
+      )?;
+    }
+    Ok(())
+  }
+
+  /// Routes a partition key tuple to its child partition route, if `table` is partitioned.
+  pub fn route_partition_row(
+    &self,
+    table: &str,
+    key_li: &[Vec<PartValue>],
+  ) -> Option<Result<PartitionRoute, String>> {
+    let map = self.part_map.borrow();
+    let entry = map.get(&table.to_ascii_lowercase())?;
+    let routed = entry.dir.route(key_li).map_err(|err| err.to_string());
+    Some(routed.map(|part| PartitionRoute {
+      child_name: String::from(part.name.as_str()),
+      table_id: part.table_id,
+      phys_table_id: part.phys_table_id,
+    }))
+  }
+
+  /// Routes one integer key to its physical partition.
+  ///
+  /// # Errors
+  ///
+  /// Returns the routing failure, or `None` when the table is not partitioned.
+  pub fn partition_for(&self, table: &str, key: i64) -> Option<Result<i64, String>> {
+    self
+      .route_partition_row(table, &[vec![PartValue::Int(key)]])
+      .map(|res| res.map(|route| route.phys_table_id))
+  }
+
+  /// Whether `table` has a registered declarative partition scheme.
+  pub fn is_partitioned(&self, table: &str) -> bool {
+    self
+      .part_map
+      .borrow()
+      .contains_key(&table.to_ascii_lowercase())
+  }
+
+  /// Partition key columns for a partitioned parent table.
+  pub fn partition_key_col_li(&self, table: &str) -> Option<Vec<ColId>> {
+    self
+      .part_map
+      .borrow()
+      .get(&table.to_ascii_lowercase())
+      .map(|e| e.key_col_li.clone())
+  }
+
+  /// Lists every attached child partition of `parent`.
+  pub fn partition_children(&self, parent: &str) -> Vec<PartitionRoute> {
+    let map = self.part_map.borrow();
+    let Some(entry) = map.get(&parent.to_ascii_lowercase()) else {
+      return Vec::new();
+    };
+    entry
+      .child_li
+      .iter()
+      .map(|(name, meta, _)| PartitionRoute {
+        child_name: name.clone(),
+        table_id: meta.table_id,
+        phys_table_id: meta.phys_table_id,
+      })
+      .collect()
+  }
+
+  /// Removes a partitioned scheme and all nested child partition schemes, returning dropped child names.
+  pub fn drop_partition_scheme(&self, parent: &str) -> Vec<String> {
+    let mut map = self.part_map.borrow_mut();
+    let mut dropped = Vec::new();
+    let mut queue = vec![parent.to_ascii_lowercase()];
+    while let Some(key) = queue.pop() {
+      if let Some(entry) = map.remove(&key) {
+        for (child_name, ..) in entry.child_li {
+          let lower = child_name.to_ascii_lowercase();
+          dropped.push(child_name);
+          queue.push(lower);
+        }
+      }
+    }
+    dropped
+  }
+
+  /// Resolves the partitioned parent name for an attached child partition table.
+  pub fn parent_of_child(&self, child: &str) -> Option<String> {
+    let map = self.part_map.borrow();
+    for (parent, entry) in map.iter() {
+      if entry
+        .child_li
+        .iter()
+        .any(|(name, ..)| name.eq_ignore_ascii_case(child))
+      {
+        return Some(parent.clone());
+      }
+    }
+    None
+  }
+
+  /// Registers a Sharded GIN index for `(table_id, index_id, col_id)`.
+  pub fn register_gin(
+    &self,
+    table_id: u64,
+    index_id: u64,
+    phys_table_id: i64,
+    col_id: ColId,
+    tokenizer: TsConfig,
+  ) -> Result<(), String> {
+    self.register_gin_named(GinSpec {
+      table_id,
+      index_id,
+      phys_table_id,
+      col_id,
+      tokenizer,
+      index_name: String::new(),
+    })
+  }
+
+  /// Registers a named Sharded GIN index from [`GinSpec`].
+  pub(crate) fn register_gin_named(&self, spec: GinSpec) -> Result<(), String> {
+    let cfg = GinConfig::new(spec.phys_table_id, IndexId::new(spec.index_id), None)
+      .with_tokenizer(spec.tokenizer);
+    let gin = ShardedGin::new(cfg).map_err(|err| err.to_string())?;
+    self.gin_map.borrow_mut().insert(
+      (spec.table_id, spec.index_id),
+      GinEntry {
+        gin,
+        store: MemGinStore::default(),
+        col_id: spec.col_id,
+        phys_table_id: spec.phys_table_id,
+        tokenizer: spec.tokenizer,
+        index_name: spec.index_name,
+      },
+    );
+    Ok(())
+  }
+
+  /// Removes any GIN index matching `name`.
+  pub(crate) fn drop_gin_by_name(&self, name: &str) -> bool {
+    if name.is_empty() {
+      return false;
+    }
+    let mut map = self.gin_map.borrow_mut();
+    let before = map.len();
+    map.retain(|_, entry| !entry.index_name.eq_ignore_ascii_case(name));
+    map.len() != before
+  }
+
+  /// Registers a pre-built KV HNSW index instance on `(table_id, index_id)`.
+  pub(crate) fn register_hnsw_built(
+    &self,
+    table_id: u64,
+    index_id: u64,
+    col_id: ColId,
+    index_name: String,
+    index: KvHnswIndex<KvBackend>,
+  ) {
+    self.hnsw_map.borrow_mut().insert(
+      (table_id, index_id),
+      HnswEntry {
+        index,
+        col_id,
+        index_name,
+      },
+    );
+  }
+
+  /// Whether `table_id` owns any registered HNSW index.
+  pub fn has_hnsw(&self, table_id: u64) -> bool {
+    self.hnsw_map.borrow().keys().any(|(t, _)| *t == table_id)
+  }
+
+  /// Removes any HNSW index matching `name`.
+  pub(crate) fn drop_hnsw_by_name(&self, name: &str) -> bool {
+    if name.is_empty() {
+      return false;
+    }
+    let mut map = self.hnsw_map.borrow_mut();
+    let before = map.len();
+    map.retain(|_, entry| !entry.index_name.eq_ignore_ascii_case(name));
+    map.len() != before
+  }
+
+  /// Drops every HNSW index owned by `table_id`.
+  pub fn drop_table_hnsw(&self, table_id: u64) {
+    self
+      .hnsw_map
+      .borrow_mut()
+      .retain(|(t, _), _| *t != table_id);
+  }
+
+  /// Returns registered `(col_id, delta_len)` pairs for HNSW indexes on `table_id`.
+  pub fn hnsw_info_li(&self, table_id: u64) -> Vec<(ColId, usize)> {
+    self
+      .hnsw_map
+      .borrow()
+      .iter()
+      .filter(|((t, _), _)| *t == table_id)
+      .map(|(_, entry)| (entry.col_id, entry.index.delta_len()))
+      .collect()
+  }
+
+  /// Exports persisted Tier-2 metadata for `SYS_META_EMBED`.
+  pub(crate) fn snapshot(&self) -> Tier2Snapshot {
+    let func_src_li = self.func_src_map.borrow().values().cloned().collect();
+    let trigger_li = self
+      .trigger_map
+      .borrow()
+      .iter()
+      .map(|(id, list)| (*id, list.clone()))
+      .collect();
+    let policy_li = self
+      .policy_map
+      .borrow()
+      .iter()
+      .map(|(id, list)| (*id, list.clone()))
+      .collect();
+    let part_li = self
+      .part_map
+      .borrow()
+      .iter()
+      .map(|(parent, entry)| PartEntrySnapshot {
+        parent: parent.clone(),
+        root_table_id: entry.root_table_id,
+        root_phys_table_id: entry.root_phys_table_id,
+        key_col_li: entry.key_col_li.clone(),
+        strategy: entry.strategy,
+        child_li: entry.child_li.clone(),
+      })
+      .collect();
+    let gin_li = self
+      .gin_map
+      .borrow()
+      .iter()
+      .map(|((table_id, index_id), entry)| GinEntrySnapshot {
+        table_id: *table_id,
+        index_id: *index_id,
+        phys_table_id: entry.phys_table_id,
+        col_id: entry.col_id,
+        tokenizer: entry.tokenizer,
+        index_name: entry.index_name.clone(),
+      })
+      .collect();
+    Tier2Snapshot {
+      func_src_li,
+      trigger_li,
+      policy_li,
+      part_li,
+      gin_li,
+    }
+  }
+
+  /// Restores persisted Tier-2 metadata after `SYS_META_EMBED` reload.
+  pub(crate) fn restore(&self, snap: Tier2Snapshot) {
+    self.func_map.borrow_mut().clear();
+    self.func_src_map.borrow_mut().clear();
+    for src in snap.func_src_li {
+      let _ = self.register_function(&src, true);
+    }
+    let mut trig_map = self.trigger_map.borrow_mut();
+    trig_map.clear();
+    for (id, list) in snap.trigger_li {
+      trig_map.insert(id, list);
+    }
+    drop(trig_map);
+
+    let mut pol_map = self.policy_map.borrow_mut();
+    pol_map.clear();
+    for (id, list) in snap.policy_li {
+      pol_map.insert(id, list);
+    }
+    drop(pol_map);
+
+    self.part_map.borrow_mut().clear();
+    for part in snap.part_li {
+      if self
+        .create_partition_scheme(
+          &part.parent,
+          part.root_table_id,
+          part.root_phys_table_id,
+          part.key_col_li,
+          part.strategy,
+        )
+        .is_ok()
+      {
+        for (child_name, meta, bound) in part.child_li {
+          let _ = self.attach_partition(
+            &part.parent,
+            child_name,
+            meta.table_id,
+            meta.phys_table_id,
+            bound,
+          );
+        }
+      }
+    }
+
+    self.gin_map.borrow_mut().clear();
+    for gin in snap.gin_li {
+      let _ = self.register_gin_named(GinSpec {
+        table_id: gin.table_id,
+        index_id: gin.index_id,
+        phys_table_id: gin.phys_table_id,
+        col_id: gin.col_id,
+        tokenizer: gin.tokenizer,
+        index_name: gin.index_name,
+      });
+    }
+  }
+
+  /// Drops every GIN index owned by `table_id`.
+  pub fn drop_table_gin(&self, table_id: u64) {
+    self.gin_map.borrow_mut().retain(|(t, _), _| *t != table_id);
+  }
+
+  /// Whether `table_id` owns any registered GIN index.
+  pub fn has_gin(&self, table_id: u64) -> bool {
+    self.gin_map.borrow().keys().any(|(t, _)| *t == table_id)
+  }
+
+  /// Indexes or replaces one document row across every GIN index on `table_id`.
+  pub fn gin_upsert(
+    &self,
+    table_id: u64,
+    handle: &Handle,
+    row: &[OwnedDatum],
+    col_pos_li: &[(ColId, usize)],
+  ) -> Result<(), String> {
+    let mut map = self.gin_map.borrow_mut();
+    for ((t, _), entry) in map.iter_mut() {
+      if *t != table_id {
+        continue;
+      }
+      let Some((_, ord)) = col_pos_li.iter().find(|(cid, _)| *cid == entry.col_id) else {
+        continue;
+      };
+      let text = match row.get(*ord) {
+        Some(OwnedDatum::Text(s)) => s.as_str(),
+        _ => continue,
+      };
+      let vector = parse_or_tokenize_vector(text, entry.tokenizer);
+      entry
+        .gin
+        .insert_vector(&mut entry.store, handle, &vector)
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+  }
+
+  /// Removes a deleted document handle from every GIN index on `table_id`.
+  pub fn gin_delete(&self, table_id: u64, handle: &Handle) -> Result<(), String> {
+    let mut map = self.gin_map.borrow_mut();
+    for ((t, _), entry) in map.iter_mut() {
+      if *t != table_id {
+        continue;
+      }
+      entry
+        .gin
+        .delete(&mut entry.store, handle)
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+  }
+
+  /// Searches the GIN index attached to `(table_id, col_id)`.
+  pub fn gin_search(
+    &self,
+    table_id: u64,
+    col_id: ColId,
+    query: &TsQuery,
+  ) -> Option<Result<Vec<Handle>, String>> {
+    self.gin_search_cfg(table_id, col_id, None, query)
+  }
+
+  /// Searches the GIN index attached to `(table_id, col_id)` matching optional `req_cfg`.
+  pub fn gin_search_cfg(
+    &self,
+    table_id: u64,
+    col_id: ColId,
+    req_cfg: Option<TsConfig>,
+    query: &TsQuery,
+  ) -> Option<Result<Vec<Handle>, String>> {
+    let mut map = self.gin_map.borrow_mut();
+    for ((t, _), entry) in map.iter_mut() {
+      if *t == table_id
+        && entry.col_id == col_id
+        && req_cfg.is_none_or(|cfg| entry.tokenizer == cfg)
+      {
+        return Some(
+          entry
+            .gin
+            .search_handles(&mut entry.store, query)
+            .map_err(|err| err.to_string()),
+        );
+      }
+    }
+    None
+  }
+
+  /// Number of triggers registered on one table.
+  pub fn trigger_cnt(&self, table_id: u64) -> usize {
+    self.trigger_map.borrow().get(&table_id).map_or(0, Vec::len)
+  }
+}
+
+/// Evaluates `to_tsvector(...) @@ <query_fn>(...)` in a simple query.
+///
+/// Returns `None` when the statement is not a text-search predicate.
+#[must_use]
+pub fn eval_ts_query(sql: &str) -> Option<Result<bool, String>> {
+  let (left, right) = sql.split_once("@@")?;
+  let vector = ts_vector_arg(left)?;
+  Some(ts_query_arg(right)?.map(|query| query.matches(&vector)))
+}
+
+/// Parses the argument of `to_tsvector([cfg,] 'text')`.
+fn ts_vector_arg(text: &str) -> Option<TsVector> {
+  let (cfg, body) = ts_call_arg(text, "to_tsvector")?;
+  Some(TsVector::from_text(&body, cfg))
+}
+
+/// Parses `to_tsquery` / `plainto_tsquery` / `phraseto_tsquery` / `websearch_to_tsquery`.
+fn ts_query_arg(text: &str) -> Option<Result<TsQuery, String>> {
+  if let Some((cfg, body)) = ts_call_arg(text, "websearch_to_tsquery") {
+    return Some(Ok(websearch_to_tsquery(&body, cfg)));
+  }
+  if let Some((cfg, body)) = ts_call_arg(text, "phraseto_tsquery") {
+    return Some(Ok(phraseto_tsquery(&body, cfg)));
+  }
+  if let Some((cfg, body)) = ts_call_arg(text, "plainto_tsquery") {
+    return Some(Ok(plainto_tsquery(&body, cfg)));
+  }
+  if let Some((cfg, body)) = ts_call_arg(text, "to_tsquery") {
+    return Some(to_tsquery(&body, cfg).map_err(|err| err.to_string()));
+  }
+  None
+}
+
+/// Extracts an optional configuration and a quoted literal from a call.
+///
+/// Arguments are split on top-level commas only: a comma inside a string
+/// literal (`'hello, world'`) or a nested call belongs to the same argument.
+fn ts_call_arg(text: &str, name: &str) -> Option<(TsConfig, String)> {
+  let lower = text.to_ascii_lowercase();
+  let start = lower.find(name)? + name.len();
+  let open = text[start..].find('(')? + start;
+  let close = text[open..].rfind(')')? + open;
+  let raw = &text[open + 1..close];
+  let mut literal_li = split_top_level(raw, ',')
+    .into_iter()
+    .map(str::trim)
+    .filter(|part| !part.is_empty())
+    .map(unquote_text);
+  let first = literal_li.next()?;
+  let (cfg, body) = match literal_li.next() {
+    Some(body) => (TsConfig::from_name(&first)?, body),
+    None => (TsConfig::Auto, first),
+  };
+  Some((cfg, body))
+}
+
+/// Removes one pair of SQL single quotes.
+fn unquote_text(text: &str) -> String {
+  let text = text.trim();
+  text
+    .strip_prefix('\'')
+    .and_then(|rest| rest.strip_suffix('\''))
+    .unwrap_or(text)
+    .replace("''", "'")
+}
+
+/// Evaluates generated columns on `row` through `host`.
+pub(crate) fn recompute_generated_with_host(
+  meta: &TableMeta,
+  row: &mut RowImage,
+  host: &mut PlSessionHost,
+) -> Result<(), Tier2Error> {
+  for (idx, col) in meta.column_li.iter().enumerate() {
+    if col.dropped || col.attgenerated == GeneratedKind::None {
+      continue;
+    }
+    let Some(OwnedDatum::Text(expr_sql)) = &col.default_val else {
+      continue;
+    };
+    let val = host
+      .eval_row_expr(meta, expr_sql.as_str(), None, Some(row))
+      .map_err(|err| Tier2Error(err.to_string()))?;
+    if let Some(slot) = row.val_li.get_mut(idx) {
+      *slot = val;
+    }
+  }
+  Ok(())
+}
+
+/// Converts a scalar datum into a partition routing key value when supported.
+pub fn datum_to_part_value(datum: &OwnedDatum) -> Option<PartValue> {
+  match datum {
+    OwnedDatum::Int2(v) => Some(PartValue::Int(i64::from(*v))),
+    OwnedDatum::Int4(v) => Some(PartValue::Int(i64::from(*v))),
+    OwnedDatum::Int8(v) => Some(PartValue::Int(*v)),
+    OwnedDatum::Text(s) => Some(PartValue::Text(s.clone())),
+    OwnedDatum::Bool(b) => Some(PartValue::Int(i64::from(*b))),
+    _ => None,
+  }
+}
+
+/// In-memory transition spill used by statement triggers.
+#[derive(Default)]
+struct MemorySpill {
+  /// Sealed segments keyed by handle.
+  page_map: HashMap<u64, Vec<u8>>,
+  /// Next handle.
+  next: u64,
+}
+
+impl TransitionSpill for MemorySpill {
+  type Error = Tier2Error;
+
+  fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, Self::Error> {
+    let handle = self.next;
+    self.next = self.next.saturating_add(1);
+    self.page_map.insert(handle, raw.to_vec());
+    Ok(SpillHandle(handle))
+  }
+
+  fn read(&mut self, handle: SpillHandle) -> Result<Vec<u8>, Self::Error> {
+    self
+      .page_map
+      .get(&handle.0)
+      .cloned()
+      .ok_or_else(|| Tier2Error(String::from("unknown transition spill segment")))
+  }
+
+  fn release(&mut self, handle: SpillHandle) -> Result<(), Self::Error> {
+    self.page_map.remove(&handle.0);
+    Ok(())
+  }
+}
+
+/// Host bridging trigger dispatch to compiled PL/pgSQL functions and SQL execution.
+struct TriggerHostImpl<'a> {
+  /// Registered routines.
+  func_li: &'a HashMap<String, CompiledFunction>,
+  /// Transactional SQL host.
+  host: &'a mut PlSessionHost,
+  /// Declarative partition registry.
+  part_map: &'a HashMap<String, PartitionEntry>,
+  /// Target relation metadata.
+  meta: &'a TableMeta,
+  /// Number of trigger functions invoked.
+  fired: u64,
+}
+
+impl TriggerHostImpl<'_> {
+  fn invoke_row_inner(
+    &mut self,
+    trigger: &TriggerMeta,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+  ) -> Result<Option<RowImage>, Tier2Error> {
+    let func_name = trigger.function.as_str().to_ascii_lowercase();
+    let func = self
+      .func_li
+      .get(func_name.as_str())
+      .cloned()
+      .ok_or_else(|| {
+        Tier2Error(format!(
+          "trigger function \"{}\" does not exist",
+          trigger.function
+        ))
+      })?;
+    let cfg = CallCfg {
+      top_level: false,
+      explicit_txn: false,
+      trigger: true,
+    };
+    if func.ret == RetKind::Trigger {
+      let old_rec = old.map(|img| row_image_to_record(self.meta, img));
+      let new_rec = new.map(|img| row_image_to_record(self.meta, img));
+      let result = invoke_trigger(&func, self.host, old_rec, new_rec, cfg)
+        .map_err(|err| Tier2Error(err.to_string()))?;
+      self.fired = self.fired.saturating_add(1);
+      return Ok(
+        result
+          .record
+          .map(|rec| record_to_row_image(self.meta, new.or(old), rec)),
+      );
+    }
+    let result = invoke(&func, self.host, &[], cfg).map_err(|err| Tier2Error(err.to_string()))?;
+    self.fired = self.fired.saturating_add(1);
+    let suppressed = matches!(
+      (func.ret, &result.scalar),
+      (_, Some(OwnedDatum::Bool(false) | OwnedDatum::Int4(0)))
+        | (RetKind::Scalar, Some(OwnedDatum::Null))
+    );
+    if suppressed {
+      return Ok(None);
+    }
+    Ok(new.cloned())
+  }
+}
+
+impl TriggerHost for TriggerHostImpl<'_> {
+  type Error = Tier2Error;
+
+  fn eval_when(
+    &mut self,
+    expr: &str,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+  ) -> Result<bool, Self::Error> {
+    let val = self
+      .host
+      .eval_row_expr(self.meta, expr, old, new)
+      .map_err(|err| Tier2Error(err.to_string()))?;
+    Ok(matches!(val, OwnedDatum::Bool(true)))
+  }
+
+  fn invoke_row(
+    &mut self,
+    trigger: &TriggerMeta,
+    _event: Event,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+  ) -> Result<Option<RowImage>, Self::Error> {
+    self.invoke_row_inner(trigger, old, new)
+  }
+
+  fn invoke_row_with_transition<S: TransitionSpill>(
+    &mut self,
+    trigger: &TriggerMeta,
+    _event: Event,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+    transition: &mut TransitionTable<'_, S>,
+  ) -> Result<Option<RowImage>, Self::Error> {
+    let mounted = mount_transition_li(self.host, self.meta, Some(transition))?;
+    let res = self.invoke_row_inner(trigger, old, new);
+    unmount_transition_li(self.host, &mounted);
+    res
+  }
+
+  fn invoke_statement<S: TransitionSpill>(
+    &mut self,
+    trigger: &TriggerMeta,
+    _event: Event,
+    transition: Option<&mut TransitionTable<'_, S>>,
+  ) -> Result<(), Self::Error> {
+    let func_name = trigger.function.as_str().to_ascii_lowercase();
+    let func = self
+      .func_li
+      .get(func_name.as_str())
+      .cloned()
+      .ok_or_else(|| {
+        Tier2Error(format!(
+          "trigger function \"{}\" does not exist",
+          trigger.function
+        ))
+      })?;
+    let cfg = CallCfg {
+      top_level: false,
+      explicit_txn: false,
+      trigger: true,
+    };
+    let mounted = mount_transition_li(self.host, self.meta, transition)?;
+    let res = if func.ret == RetKind::Trigger {
+      invoke_trigger(&func, self.host, None, None, cfg)
+    } else {
+      invoke(&func, self.host, &[], cfg)
+    };
+    unmount_transition_li(self.host, &mounted);
+    res.map_err(|err| Tier2Error(err.to_string()))?;
+    self.fired = self.fired.saturating_add(1);
+    Ok(())
+  }
+
+  fn recompute_generated(
+    &mut self,
+    meta: &TableMeta,
+    row: &mut RowImage,
+  ) -> Result<(), Self::Error> {
+    recompute_generated_with_host(meta, row, self.host)
+  }
+
+  fn check_expr(&mut self, expr_raw: &[u8], row: &RowImage) -> Result<bool, Self::Error> {
+    let Ok(expr_sql) = from_utf8(expr_raw) else {
+      return Ok(true);
+    };
+    let val = self
+      .host
+      .eval_row_expr(self.meta, expr_sql, None, Some(row))
+      .map_err(|err| Tier2Error(err.to_string()))?;
+    Ok(!matches!(val, OwnedDatum::Bool(false)))
+  }
+
+  fn index_key(
+    &mut self,
+    _index: &IndexMeta,
+    _row: &RowImage,
+  ) -> Result<Option<Vec<u8>>, Self::Error> {
+    Ok(None)
+  }
+
+  fn route_partition(
+    &mut self,
+    meta: &TableMeta,
+    row: &RowImage,
+  ) -> Result<Option<TableId>, Self::Error> {
+    let Some(entry) = self.part_map.get(&meta.name.as_str().to_ascii_lowercase()) else {
+      return Ok(None);
+    };
+    let mut key_tuple = Vec::with_capacity(entry.key_col_li.len());
+    for cid in &entry.key_col_li {
+      let Some(datum) = row.get(meta, *cid) else {
+        return Ok(None);
+      };
+      let Some(pv) = datum_to_part_value(datum) else {
+        return Ok(None);
+      };
+      key_tuple.push(pv);
+    }
+    let part = entry
+      .dir
+      .route(&[key_tuple])
+      .map_err(|err| Tier2Error(err.to_string()))?;
+    Ok(Some(TableId::new(part.table_id)))
+  }
+}
+
+fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(), String> {
+  let part_li: Vec<Partition> = entry
+    .child_li
+    .iter()
+    .map(|(_, m, b)| Partition::new(m.clone(), b.clone()))
+    .collect();
+  let cfg = SchemeCfg::new(
+    parent,
+    entry.root_table_id,
+    entry.root_phys_table_id,
+    entry.key_col_li.clone(),
+    entry.strategy,
+  );
+  let scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
+  entry.dir = PartitionDirectory::new(scheme);
+  Ok(())
+}
+
+fn mount_transition_li<S: TransitionSpill>(
+  host: &mut PlSessionHost,
+  meta: &TableMeta,
+  transition: Option<&mut TransitionTable<'_, S>>,
+) -> Result<Vec<String>, Tier2Error> {
+  let mut mounted = Vec::new();
+  let Some(tbl) = transition else {
+    return Ok(mounted);
+  };
+  if let Some(alias) = tbl.old_alias().map(str::to_owned)
+    && let Some(iter) = tbl.old_row_iter()
+  {
+    let mut row_li = Vec::new();
+    for item in iter {
+      let img = item.map_err(|err| Tier2Error(err.to_string()))?;
+      row_li.push(img.val_li);
+    }
+    host.mount_transition_table(&alias, meta, row_li);
+    mounted.push(alias);
+  }
+  if let Some(alias) = tbl.new_alias().map(str::to_owned)
+    && let Some(iter) = tbl.new_row_iter()
+  {
+    let mut row_li = Vec::new();
+    for item in iter {
+      let img = item.map_err(|err| Tier2Error(err.to_string()))?;
+      row_li.push(img.val_li);
+    }
+    host.mount_transition_table(&alias, meta, row_li);
+    mounted.push(alias);
+  }
+  Ok(mounted)
+}
+
+fn unmount_transition_li(host: &mut PlSessionHost, mounted: &[String]) {
+  for alias in mounted {
+    host.unmount_transition_table(alias);
+  }
+}
+
+fn row_image_to_record(meta: &TableMeta, img: &RowImage) -> Record {
+  let mut col_li = Vec::new();
+  let mut val_li = Vec::new();
+  for (ord, col) in meta.column_li.iter().enumerate() {
+    if col.dropped {
+      continue;
+    }
+    col_li.push(col.name.as_str().to_ascii_lowercase());
+    val_li.push(img.val_li.get(ord).cloned().unwrap_or(OwnedDatum::Null));
+  }
+  Record {
+    col_li: Rc::new(col_li),
+    val_li,
+  }
+}
+
+fn record_to_row_image(meta: &TableMeta, base: Option<&RowImage>, rec: Record) -> RowImage {
+  let mut val_li = base
+    .map(|img| img.val_li.clone())
+    .unwrap_or_else(|| vec![OwnedDatum::Null; meta.column_li.len()]);
+  if val_li.len() < meta.column_li.len() {
+    val_li.resize(meta.column_li.len(), OwnedDatum::Null);
+  }
+  let live_ord_li = meta
+    .column_li
+    .iter()
+    .enumerate()
+    .filter(|(_, col)| !col.dropped)
+    .map(|(ord, _)| ord);
+  for (ord, val) in live_ord_li.zip(rec.val_li) {
+    val_li[ord] = val;
+  }
+  RowImage::new(val_li)
+}
+
+/// Trigger constructor with optional `WHEN` expression and transition aliases.
+pub(crate) struct TriggerSpec<'a> {
+  pub name: &'a str,
+  pub timing: Timing,
+  pub level: Level,
+  pub event_li: &'a [Event],
+  pub function: &'a str,
+  pub when_expr: Option<String>,
+  pub old_table: Option<String>,
+  pub new_table: Option<String>,
+}
+
+/// Validates and builds a [`TriggerMeta`] from [`TriggerSpec`].
+pub(crate) fn build_trigger_spec(spec: TriggerSpec<'_>) -> Result<TriggerMeta, String> {
+  let mut event_set = EventSet::EMPTY;
+  for event in spec.event_li {
+    event_set = event_set.union(EventSet::single(*event));
+  }
+  let meta = TriggerMeta {
+    name: LocalHipStr::from(spec.name),
+    timing: spec.timing,
+    level: spec.level,
+    event_set,
+    update_col_li: Vec::new(),
+    when_expr: spec.when_expr.map(|expr| LocalHipStr::from(expr.as_str())),
+    function: LocalHipStr::from(spec.function),
+    arg_li: Vec::new(),
+    enable: Enable::Origin,
+    transition: TransitionName {
+      old: spec.old_table.map(|name| LocalHipStr::from(name.as_str())),
+      new: spec.new_table.map(|name| LocalHipStr::from(name.as_str())),
+    },
+  };
+  meta
+    .validate()
+    .map_err(|err: EngineError| err.to_string())?;
+  Ok(meta)
+}
+
+/// Trigger constructor used by `CREATE TRIGGER`.
+///
+/// # Errors
+///
+/// Returns the descriptor validation failure.
+pub fn build_trigger(
+  name: &str,
+  timing: Timing,
+  level: Level,
+  event_li: &[Event],
+  function: &str,
+) -> Result<TriggerMeta, String> {
+  build_trigger_spec(TriggerSpec {
+    name,
+    timing,
+    level,
+    event_li,
+    function,
+    when_expr: None,
+    old_table: None,
+    new_table: None,
+  })
+}
+
+/// Type alias kept for call sites that map a trigger failure to a string.
+pub type TriggerResult<T> = Result<T, TriggerError<Tier2Error>>;
+
+/// Re-export so the session layer does not name the trigger crate directly.
+pub use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming};

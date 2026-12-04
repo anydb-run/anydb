@@ -1,0 +1,29 @@
+[package]
+name = "anydb_gen"
+description = "PostgreSQL 19 AST/plan deparser, pg_get_* definition renderer and EXPLAIN (TIKV)"
+keywords = ["postgresql", "sql", "deparser", "explain", "tikv"]
+categories = ["database", "parser-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_expr.workspace = true
+anydb_parser.workspace = true
+anydb_plan.workspace = true
+phf = { version = "0.14.0", features = ["macros"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+hipstr = "0.8.2"
+ctor = "1.0.14"
+log_init = "0.1.40"
+sonic-rs = "0.5.12"

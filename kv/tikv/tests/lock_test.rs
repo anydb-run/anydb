@@ -1,0 +1,347 @@
+//! Lock resolution through `CheckTxnStatus`, `CheckSecondaryLocks` and
+//! `ResolveLock`/`ResolveLockLite`.
+
+use std::{
+  error, slice,
+  time::{Duration, Instant},
+};
+
+use anydb_base::{TimeoutBudget, TimeoutKind};
+use anydb_kv::{
+  AttemptUsage, KvError, LockResolver, MockCluster, MockTiKvClient, MockTxn, ResolveOutcome,
+  ResolvedLockCache, RpcUsage, TiKvClient, TxnCfg, TxnMode, carry_copr_route,
+};
+use anydb_kv_proto::kvrpcpb;
+use anydb_tuple::encode_i64;
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
+  let mut key = vec![b't'];
+  key.extend_from_slice(&encode_i64(table));
+  key.extend_from_slice(b"_r");
+  key.extend_from_slice(handle);
+  key
+}
+
+fn pessimistic_cfg() -> TxnCfg {
+  TxnCfg {
+    mode: TxnMode::Pessimistic,
+    ..TxnCfg::new()
+  }
+}
+
+#[test]
+fn expired_lock_resolves_through_check_txn_status() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let key = row_key(1024, b"expired");
+    let mut owner = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      pessimistic_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    owner.put(&key, b"v")?;
+    owner.lock(slice::from_ref(&key), false).await?;
+    let locked = cluster.txn_lock_li(owner.start_ts());
+    let Some(locked) = locked.into_iter().next() else {
+      return Err(KvError::RegionError("missing lock"));
+    };
+    assert_eq!(cluster.lock_cnt(), 1);
+
+    // Expire the owner, then let the resolver roll it back through
+    // `CheckTxnStatus -> ResolveLockLite`.
+    cluster.expire_lock(owner.start_ts());
+    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let resolver = LockResolver::new(client);
+    let outcome = resolver
+      .resolve(&locked, TimeoutBudget::empty(), Instant::now())
+      .await?;
+    assert_eq!(outcome, ResolveOutcome::RolledBack);
+    assert_eq!(cluster.lock_cnt(), 0, "expired lock was not released");
+    assert_eq!(resolver.cache().borrow().len(), 1);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn async_commit_secondary_resolves_through_check_secondary_locks() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let primary = row_key(1024, b"primary");
+    let secondary = row_key(1024, b"secondary");
+    let mut owner = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      pessimistic_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    owner.put(&primary, b"p")?;
+    owner.put(&secondary, b"s")?;
+    owner
+      .lock(&[primary.clone(), secondary.clone()], false)
+      .await?;
+    let start_ts = owner.start_ts();
+    let Some(mut locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
+      return Err(KvError::RegionError("missing lock"));
+    };
+    locked.use_async_commit = true;
+    locked.secondary_li = vec![codec.pack_key(&secondary)];
+    locked.min_commit_ts = start_ts + 7;
+    locked.txn_size = 2;
+    // The primary must be expired before secondaries may be probed.
+    cluster.expire_lock(start_ts);
+
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let resolver = LockResolver::new(client);
+    let outcome = resolver
+      .resolve(&locked, TimeoutBudget::empty(), Instant::now())
+      .await?;
+    match outcome {
+      ResolveOutcome::Committed(ts) => assert_eq!(ts, start_ts + 7),
+      other => {
+        return Err(KvError::RegionError(
+          if other == ResolveOutcome::RolledBack {
+            "async commit rolled back"
+          } else {
+            "unexpected outcome"
+          },
+        ));
+      }
+    }
+    assert_eq!(cluster.lock_cnt(), 0);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn active_lock_backs_off_within_the_lock_budget() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let key = row_key(1024, b"active");
+    let mut owner = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      pessimistic_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    owner.put(&key, b"v")?;
+    owner.lock(slice::from_ref(&key), false).await?;
+    let Some(locked) = cluster.txn_lock_li(owner.start_ts()).into_iter().next() else {
+      return Err(KvError::RegionError("missing lock"));
+    };
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let resolver = LockResolver::new(client);
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let started = Instant::now();
+    let err = match resolver
+      .resolve(
+        &locked,
+        TimeoutBudget::new(None, None, Some(deadline)),
+        Instant::now(),
+      )
+      .await
+    {
+      Err(err) => err,
+      Ok(_) => return Err(KvError::RegionError("expected a lock timeout")),
+    };
+    let elapsed = started.elapsed();
+    assert!(matches!(err, KvError::Timeout(TimeoutKind::Lock)));
+    assert!(
+      elapsed >= Duration::from_millis(10),
+      "resolver did not back off"
+    );
+    assert!(
+      elapsed < Duration::from_secs(2),
+      "resolver overshot the budget"
+    );
+    assert_eq!(cluster.lock_cnt(), 1, "an active lock must stay held");
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn active_async_commit_lock_is_never_probed_or_rolled_back() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let primary = row_key(1024, b"async-active-primary");
+    let secondary = row_key(1024, b"async-active-secondary");
+    let mut owner = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      pessimistic_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    owner.put(&primary, b"p")?;
+    owner.put(&secondary, b"s")?;
+    owner
+      .lock(&[primary.clone(), secondary.clone()], false)
+      .await?;
+    let start_ts = owner.start_ts();
+    let Some(mut locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
+      return Err(KvError::RegionError("missing lock"));
+    };
+    locked.use_async_commit = true;
+    locked.secondary_li = vec![codec.pack_key(&secondary)];
+    locked.min_commit_ts = start_ts + 7;
+    let before = cluster.lock_cnt();
+
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let resolver = LockResolver::new(client);
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let err = match resolver
+      .resolve(
+        &locked,
+        TimeoutBudget::new(None, None, Some(deadline)),
+        Instant::now(),
+      )
+      .await
+    {
+      Err(err) => err,
+      Ok(_) => return Err(KvError::RegionError("active async lock was resolved")),
+    };
+    assert!(matches!(err, KvError::Timeout(TimeoutKind::Lock)));
+    assert_eq!(
+      cluster.lock_cnt(),
+      before,
+      "an active async-commit lock must not be rolled back"
+    );
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn async_commit_with_a_missing_secondary_rolls_back() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let primary = row_key(1024, b"partial-primary");
+    let secondary = row_key(1024, b"partial-secondary");
+    let missing = row_key(1024, b"partial-missing");
+    let mut owner = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      pessimistic_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    owner.put(&primary, b"p")?;
+    owner.put(&secondary, b"s")?;
+    owner
+      .lock(&[primary.clone(), secondary.clone()], false)
+      .await?;
+    let start_ts = owner.start_ts();
+    let Some(mut locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
+      return Err(KvError::RegionError("missing lock"));
+    };
+    locked.use_async_commit = true;
+    locked.secondary_li = vec![codec.pack_key(&secondary), codec.pack_key(&missing)];
+    locked.min_commit_ts = start_ts + 7;
+    cluster.expire_lock(start_ts);
+
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let resolver = LockResolver::new(client);
+    let outcome = resolver
+      .resolve(&locked, TimeoutBudget::empty(), Instant::now())
+      .await?;
+    assert_eq!(outcome, ResolveOutcome::RolledBack);
+    assert_eq!(cluster.lock_cnt(), 0);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn lock_cache_partitions_by_read_timestamp() {
+  let mut cache = ResolvedLockCache::new();
+  cache.insert(10, ResolveOutcome::Committed(20));
+  cache.insert(11, ResolveOutcome::Committed(40));
+  cache.insert(12, ResolveOutcome::RolledBack);
+
+  // Visible commit: TiKV must read the value through `access_locks`, so the
+  // start_ts must NOT be bypassed.
+  let access = cache.access_start_li(30);
+  assert_eq!(access, vec![10]);
+  let bypass = cache.bypass_start_li(30);
+  assert!(bypass.contains(&11));
+  assert!(bypass.contains(&12));
+  assert!(!bypass.contains(&10));
+  // Wire values are start timestamps, never commit timestamps.
+  assert!(!bypass.contains(&20));
+  assert!(!access.contains(&20));
+
+  // A write RPC has read_ts == 0: nothing is readable, everything optional.
+  assert!(cache.access_start_li(0).is_empty());
+  assert_eq!(cache.bypass_start_li(0).len(), 3);
+}
+
+fn exec_details(cpu_ns: u64) -> kvrpcpb::ExecDetailsV2 {
+  kvrpcpb::ExecDetailsV2 {
+    time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+      process_wall_time_ns: cpu_ns,
+      ..kvrpcpb::TimeDetailV2::default()
+    }),
+    ..kvrpcpb::ExecDetailsV2::default()
+  }
+}
+
+#[test]
+fn rebuilt_copr_context_keeps_route_hints() {
+  let base = kvrpcpb::Context {
+    request_source: String::from("internal_stats"),
+    busy_threshold_ms: 12,
+    not_fill_cache: true,
+    ..kvrpcpb::Context::default()
+  };
+  let mut rebuilt = kvrpcpb::Context {
+    request_source: String::from("external"),
+    ..kvrpcpb::Context::default()
+  };
+  carry_copr_route(&mut rebuilt, Some(&base));
+  assert_eq!(rebuilt.request_source, "internal_stats");
+  assert_eq!(rebuilt.busy_threshold_ms, 12);
+  assert!(rebuilt.not_fill_cache);
+  let mut fresh = kvrpcpb::Context::default();
+  carry_copr_route(&mut fresh, None);
+  assert!(fresh.request_source.is_empty());
+}
+
+#[test]
+fn retried_store_batch_attempt_is_not_double_counted() {
+  let mut total = RpcUsage::default();
+  let mut first = AttemptUsage::default();
+  first.accumulate(Some("external"), Some(&exec_details(10)));
+  let mut second = AttemptUsage::default();
+  second.accumulate(Some("external"), Some(&exec_details(20)));
+  second.accept(&mut total);
+  assert_eq!(total.tikv_cpu_ns, 20);
+  assert_eq!(second.value().tikv_cpu_ns, 20);
+}
+
+#[test]
+fn assertion_failed_maps_to_conflict() {
+  let error = kvrpcpb::KeyError {
+    assertion_failed: Some(kvrpcpb::AssertionFailed::default()),
+    ..Default::default()
+  };
+  assert!(matches!(TiKvClient::key_error(error), KvError::Conflict));
+}

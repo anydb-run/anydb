@@ -1,0 +1,289 @@
+#define _POSIX_C_SOURCE 200809L
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef uintptr_t (*pg_v1_fn)(void *fcinfo);
+
+extern int anydb_abi_set_errmsg(const char *msg);
+extern int anydb_abi_set_errdetail(const char *msg);
+extern int anydb_abi_set_errhint(const char *msg);
+extern void anydb_abi_elog_finish(int elevel, const char *msg);
+extern void anydb_abi_strinfo_append(void *str, const char *buf, int len);
+extern void *anydb_abi_palloc_fmt(const char *buf, int len);
+
+/*
+ * PG_exception_stack and error_context_stack are plain non-TLS globals in PostgreSQL headers,
+ * so dynamic extensions link to them with normal ELF GLOB_DAT relocations, while the per-thread
+ * jump stack lives in TLS and keeps PG_exception_stack synchronized across anydb cores.
+ */
+sigjmp_buf *PG_exception_stack = NULL;
+void *error_context_stack = NULL;
+static _Thread_local sigjmp_buf *anydb_tls_jmp_stack = NULL;
+volatile int InterruptPending = 0;
+
+/* Core global pointers exported for PostgreSQL extensions. */
+void *TopMemoryContext = NULL;
+void *CurrentMemoryContext = NULL;
+uint64_t SPI_processed = 0;
+void *SPI_tuptable = NULL;
+int SPI_result = 0;
+char *Dynamic_library_path = "$libdir";
+void *ProcessUtility_hook = NULL;
+void *ExecutorStart_hook = NULL;
+void *ExecutorEnd_hook = NULL;
+void *check_password_hook = NULL;
+
+uintptr_t anydb_abi_call_v1(pg_v1_fn fn, void *fcinfo, int *jumped) {
+  sigjmp_buf local_jmp;
+  sigjmp_buf *prev_tls = anydb_tls_jmp_stack;
+  sigjmp_buf *prev_global = PG_exception_stack;
+  anydb_tls_jmp_stack = &local_jmp;
+  PG_exception_stack = &local_jmp;
+  if (sigsetjmp(local_jmp, 0) == 0) {
+    uintptr_t res = fn(fcinfo);
+    anydb_tls_jmp_stack = prev_tls;
+    PG_exception_stack = prev_global;
+    *jumped = 0;
+    return res;
+  }
+  anydb_tls_jmp_stack = prev_tls;
+  PG_exception_stack = prev_global;
+  *jumped = 1;
+  return 0;
+}
+
+void anydb_abi_longjmp(void) {
+  sigjmp_buf *target = anydb_tls_jmp_stack != NULL ? anydb_tls_jmp_stack : PG_exception_stack;
+  if (target != NULL) {
+    siglongjmp(*target, 1);
+  }
+}
+
+void *anydb_abi_get_current_mcxt(void) { return CurrentMemoryContext; }
+void anydb_abi_set_current_mcxt(void *cxt) { CurrentMemoryContext = cxt; }
+void *anydb_abi_get_top_mcxt(void) { return TopMemoryContext; }
+void anydb_abi_set_top_mcxt(void *cxt) { TopMemoryContext = cxt; }
+void anydb_abi_set_spi_state(uint64_t processed, void *tuptable, int result) {
+  SPI_processed = processed;
+  SPI_tuptable = tuptable;
+  SPI_result = result;
+}
+
+static int format_va(char *buf, size_t cap, const char *fmt, va_list ap) {
+  int n = vsnprintf(buf, cap, fmt, ap);
+  if (n < 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  if ((size_t)n >= cap) {
+    return (int)(cap - 1);
+  }
+  return n;
+}
+
+int errmsg(const char *fmt, ...) {
+  char buf[2048];
+  va_list ap;
+  va_start(ap, fmt);
+  format_va(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  return anydb_abi_set_errmsg(buf);
+}
+
+int errmsg_internal(const char *fmt, ...) {
+  char buf[2048];
+  va_list ap;
+  va_start(ap, fmt);
+  format_va(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  return anydb_abi_set_errmsg(buf);
+}
+
+int errdetail(const char *fmt, ...) {
+  char buf[2048];
+  va_list ap;
+  va_start(ap, fmt);
+  format_va(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  return anydb_abi_set_errdetail(buf);
+}
+
+int errhint(const char *fmt, ...) {
+  char buf[2048];
+  va_list ap;
+  va_start(ap, fmt);
+  format_va(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  return anydb_abi_set_errhint(buf);
+}
+
+void elog_finish(int elevel, const char *fmt, ...) {
+  char buf[2048];
+  va_list ap;
+  va_start(ap, fmt);
+  format_va(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  anydb_abi_elog_finish(elevel, buf);
+}
+
+void appendStringInfo(void *str, const char *fmt, ...) {
+  char buf[4096];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = format_va(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  anydb_abi_strinfo_append(str, buf, n);
+}
+
+char *psprintf(const char *fmt, ...) {
+  char buf[4096];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = format_va(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  return (char *)anydb_abi_palloc_fmt(buf, n);
+}
+
+typedef struct {
+  uintptr_t *elems;
+  bool *nulls;
+  int nelems;
+  uint32_t elmtype;
+  int16_t elmlen;
+  bool elmbyval;
+  uint8_t elmalign;
+} ConstructArrayReq;
+
+typedef struct {
+  void *array;
+  uint32_t elmtype;
+  int16_t elmlen;
+  bool elmbyval;
+  uint8_t elmalign;
+  uintptr_t **elemsp;
+  bool **nullsp;
+  int *nelemsp;
+} DeconstructArrayReq;
+
+typedef struct {
+  int kind;
+  const char *name;
+  const char *short_desc;
+  void *value_addr;
+  int64_t int_boot;
+  double real_boot;
+  const char *str_boot;
+  bool bool_boot;
+} DefineCustomGucReq;
+
+extern void *anydb_abi_construct_array(const ConstructArrayReq *req);
+extern void anydb_abi_deconstruct_array(const DeconstructArrayReq *req);
+extern uintptr_t anydb_abi_direct_call_n(pg_v1_fn fn, uint32_t collation, const uintptr_t *args, size_t nargs);
+extern uintptr_t anydb_abi_flinfo_call_n(void *flinfo, uint32_t collation, const uintptr_t *args, size_t nargs);
+extern void anydb_abi_define_custom_guc(const DefineCustomGucReq *req);
+
+void *construct_array(
+  uintptr_t *elems, bool *nulls, int nelems, uint32_t elmtype,
+  int16_t elmlen, bool elmbyval, uint8_t elmalign
+) {
+  ConstructArrayReq req = { elems, nulls, nelems, elmtype, elmlen, elmbyval, elmalign };
+  return anydb_abi_construct_array(&req);
+}
+
+void deconstruct_array(
+  void *array, uint32_t elmtype, int16_t elmlen, bool elmbyval, uint8_t elmalign,
+  uintptr_t **elemsp, bool **nullsp, int *nelemsp
+) {
+  DeconstructArrayReq req = { array, elmtype, elmlen, elmbyval, elmalign, elemsp, nullsp, nelemsp };
+  anydb_abi_deconstruct_array(&req);
+}
+
+uintptr_t DirectFunctionCall5Coll(
+  pg_v1_fn func, uint32_t collation,
+  uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5
+) {
+  uintptr_t args[5] = { a1, a2, a3, a4, a5 };
+  return anydb_abi_direct_call_n(func, collation, args, 5);
+}
+
+uintptr_t DirectFunctionCall6Coll(
+  pg_v1_fn func, uint32_t collation,
+  uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6
+) {
+  uintptr_t args[6] = { a1, a2, a3, a4, a5, a6 };
+  return anydb_abi_direct_call_n(func, collation, args, 6);
+}
+
+uintptr_t FunctionCall5Coll(
+  void *flinfo, uint32_t collation,
+  uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5
+) {
+  uintptr_t args[5] = { a1, a2, a3, a4, a5 };
+  return anydb_abi_flinfo_call_n(flinfo, collation, args, 5);
+}
+
+uintptr_t FunctionCall6Coll(
+  void *flinfo, uint32_t collation,
+  uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6
+) {
+  uintptr_t args[6] = { a1, a2, a3, a4, a5, a6 };
+  return anydb_abi_flinfo_call_n(flinfo, collation, args, 6);
+}
+
+void DefineCustomIntVariable(
+  const char *name, const char *short_desc, const char *long_desc,
+  int *valueAddr, int bootValue, int minValue, int maxValue,
+  int context, int flags, void *check_hook, void *assign_hook, void *show_hook
+) {
+  (void)long_desc; (void)minValue; (void)maxValue; (void)context; (void)flags;
+  (void)check_hook; (void)assign_hook; (void)show_hook;
+  DefineCustomGucReq req = { 0, name, short_desc, valueAddr, (int64_t)bootValue, 0.0, NULL, false };
+  anydb_abi_define_custom_guc(&req);
+}
+
+void DefineCustomRealVariable(
+  const char *name, const char *short_desc, const char *long_desc,
+  double *valueAddr, double bootValue, double minValue, double maxValue,
+  int context, int flags, void *check_hook, void *assign_hook, void *show_hook
+) {
+  (void)long_desc; (void)minValue; (void)maxValue; (void)context; (void)flags;
+  (void)check_hook; (void)assign_hook; (void)show_hook;
+  DefineCustomGucReq req = { 1, name, short_desc, valueAddr, 0, bootValue, NULL, false };
+  anydb_abi_define_custom_guc(&req);
+}
+
+void DefineCustomBoolVariable(
+  const char *name, const char *short_desc, const char *long_desc,
+  bool *valueAddr, bool bootValue,
+  int context, int flags, void *check_hook, void *assign_hook, void *show_hook
+) {
+  (void)long_desc; (void)context; (void)flags;
+  (void)check_hook; (void)assign_hook; (void)show_hook;
+  DefineCustomGucReq req = { 2, name, short_desc, valueAddr, 0, 0.0, NULL, bootValue };
+  anydb_abi_define_custom_guc(&req);
+}
+
+void DefineCustomStringVariable(
+  const char *name, const char *short_desc, const char *long_desc,
+  char **valueAddr, const char *bootValue,
+  int context, int flags, void *check_hook, void *assign_hook, void *show_hook
+) {
+  (void)long_desc; (void)context; (void)flags;
+  (void)check_hook; (void)assign_hook; (void)show_hook;
+  DefineCustomGucReq req = { 3, name, short_desc, valueAddr, 0, 0.0, bootValue, false };
+  anydb_abi_define_custom_guc(&req);
+}
+
+void DefineCustomEnumVariable(
+  const char *name, const char *short_desc, const char *long_desc,
+  int *valueAddr, int bootValue, const void *options,
+  int context, int flags, void *check_hook, void *assign_hook, void *show_hook
+) {
+  (void)long_desc; (void)options; (void)context; (void)flags;
+  (void)check_hook; (void)assign_hook; (void)show_hook;
+  DefineCustomGucReq req = { 4, name, short_desc, valueAddr, (int64_t)bootValue, 0.0, NULL, false };
+  anydb_abi_define_custom_guc(&req);
+}

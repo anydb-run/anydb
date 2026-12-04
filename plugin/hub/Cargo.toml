@@ -1,0 +1,45 @@
+[package]
+name = "anydb_plugin"
+description = "Unified Cargo feature hub for built-in anydb extensions and native PG C-ABI support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["all"]
+all = ["builtin_all", "pg_abi"]
+builtin_all = [
+  "pg_trgm",
+  "pgcrypto",
+  "uuid_ossp",
+  "citext",
+  "unaccent",
+  "fuzzystrmatch",
+  "pgvector",
+  "hstore"
+]
+pg_abi = ["dep:anydb_pg_abi"]
+pg_trgm = ["dep:anydb_plugin_trgm"]
+pgcrypto = ["dep:anydb_plugin_crypto", "anydb_plugin_crypto/pgcrypto"]
+uuid_ossp = ["dep:anydb_plugin_crypto", "anydb_plugin_crypto/uuid_ossp"]
+citext = ["dep:anydb_plugin_text", "anydb_plugin_text/citext"]
+unaccent = ["dep:anydb_plugin_text", "anydb_plugin_text/unaccent"]
+fuzzystrmatch = ["dep:anydb_plugin_text", "anydb_plugin_text/fuzzystrmatch"]
+pgvector = ["dep:anydb_plugin_vector"]
+hstore = ["dep:anydb_plugin_hstore"]
+
+[dependencies]
+anydb_base.workspace = true
+anydb_plugin_spi.workspace = true
+anydb_pg_abi = { workspace = true, optional = true }
+anydb_plugin_trgm = { workspace = true, optional = true }
+anydb_plugin_crypto = { workspace = true, optional = true }
+anydb_plugin_text = { workspace = true, optional = true }
+anydb_plugin_vector = { workspace = true, optional = true }
+anydb_plugin_hstore = { workspace = true, optional = true }

@@ -1,0 +1,245 @@
+//! CDC `EventFeedV2` ordering, old values, loop filtering and isolation.
+
+use std::error;
+
+use anydb_base::TimeoutBudget;
+use anydb_kv::{
+  CdcClient, CdcOp, CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvError, MockCluster,
+  MockTxn, TxnCfg,
+};
+use anydb_kv_proto::cdcpb;
+use anydb_tuple::encode_i64;
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
+  let mut key = vec![b't'];
+  key.extend_from_slice(&encode_i64(table));
+  key.extend_from_slice(b"_r");
+  key.extend_from_slice(handle);
+  key
+}
+
+#[test]
+fn event_order_and_old_value() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    cluster.add_keyspace("ks_alpha");
+    cluster.add_keyspace("ks_beta");
+    let alpha = cluster.codec("ks_alpha")?;
+    let beta = cluster.codec("ks_beta")?;
+    let first = row_key(1024, b"1");
+    let second = row_key(1024, b"2");
+    let foreign = row_key(1024, b"3");
+
+    let mut txn = MockTxn::begin(
+      cluster.clone(),
+      alpha.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.put(&first, b"v1")?;
+    txn.put(&second, b"v2")?;
+    let first_commit = txn.commit().await?;
+
+    let mut update = MockTxn::begin(
+      cluster.clone(),
+      alpha.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    update.put(&first, b"v1b")?;
+    update.commit().await?;
+
+    let mut filtered = MockTxn::begin(
+      cluster.clone(),
+      alpha.clone(),
+      TxnCfg {
+        txn_source: 1,
+        ..TxnCfg::new()
+      },
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    filtered.put(&row_key(1024, b"loop"), b"ignored")?;
+    filtered.commit().await?;
+
+    let mut other =
+      MockTxn::begin(cluster.clone(), beta, TxnCfg::new(), TimeoutBudget::empty()).await?;
+    other.put(&foreign, b"other")?;
+    other.commit().await?;
+
+    let mut cdc = CdcClient::subscribe(cluster.clone(), alpha, 0, false, true);
+    let batch = cdc.poll().await?;
+    assert!(batch.event_li.len() >= 4);
+    for pair in batch.event_li.windows(2) {
+      assert!(
+        (pair[0].commit_ts, pair[0].start_ts) <= (pair[1].commit_ts, pair[1].start_ts),
+        "events must be ordered by (commit_ts, start_ts)"
+      );
+    }
+    assert!(batch.resolved_ts >= first_commit.commit_ts);
+    assert!(batch.event_li.iter().any(|event| event.txn_source == 1));
+    assert!(!batch.event_li.iter().any(|event| event.key == foreign));
+    let mut update_event = None;
+    for event in &batch.event_li {
+      if event.key == first && event.value == b"v1b" {
+        update_event = Some(event);
+        break;
+      }
+    }
+    let Some(update_event) = update_event else {
+      return Err(KvError::Cdc("missing update event"));
+    };
+    assert_eq!(update_event.op, CdcOp::Update);
+    assert_eq!(update_event.old_value.as_deref(), Some(b"v1".as_slice()));
+
+    let mut filtered_cdc =
+      CdcClient::subscribe(cluster.clone(), cluster.codec("ks_alpha")?, 0, true, true);
+    let filtered_batch = filtered_cdc.poll().await?;
+    assert!(
+      filtered_batch
+        .event_li
+        .iter()
+        .all(|event| event.txn_source & 0xFF == 0)
+    );
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
+/// Source that mixes uncommitted log rows into one committed frame.
+struct MixedSource {
+  keyspace: KeyspaceCodec,
+}
+
+impl CdcSource for MixedSource {
+  async fn poll_commit(&self, _req: CdcPollReq) -> Result<CdcPollResp, KvError> {
+    let key = self.keyspace.pack_key(b"row");
+    let row = |kind: cdcpb::EventType, commit_ts: u64, value: &[u8]| cdcpb::EventRow {
+      start_ts: 1,
+      commit_ts,
+      r#type: kind as i32,
+      op_type: cdcpb::OpType::Put as i32,
+      key: key.clone(),
+      value: value.to_vec(),
+      old_value: Vec::new(),
+      expire_ts_unix_secs: 0,
+      txn_source: 0,
+      generation: 0,
+    };
+    Ok(CdcPollResp {
+      row_li: vec![
+        row(cdcpb::EventType::Prewrite, 999, b"uncommitted"),
+        row(cdcpb::EventType::Commit, 10, b"v1"),
+        row(cdcpb::EventType::Rollback, 999, b"rolled"),
+      ],
+      resolved_ts: 50,
+      region_resolved_li: vec![(1, 50)],
+    })
+  }
+
+  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> Option<Vec<u8>> {
+    None
+  }
+}
+
+#[test]
+fn only_committed_rows_are_delivered_and_advance_the_checkpoint() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let source = MixedSource {
+      keyspace: codec.clone(),
+    };
+    let mut cdc = CdcClient::subscribe(source, codec, 0, false, false);
+    let batch = cdc.poll().await?;
+    assert_eq!(batch.event_li.len(), 1);
+    assert_eq!(batch.event_li[0].commit_ts, 10);
+    assert_eq!(batch.event_li[0].value, b"v1");
+    assert_eq!(batch.resolved_ts, 50);
+    // The uncommitted rows carry a far newer timestamp; they must neither be
+    // delivered nor move the checkpoint past the resolved watermark.
+    assert_eq!(cdc.checkpoint_ts(), 50);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+/// Source that drops wire old values, forcing the `read_at` cold-miss path.
+struct ColdSource {
+  cluster: MockCluster,
+}
+
+impl anydb_kv::CdcSource for ColdSource {
+  async fn poll_commit(&self, req: anydb_kv::CdcPollReq) -> Result<anydb_kv::CdcPollResp, KvError> {
+    let mut resp = <MockCluster as anydb_kv::CdcSource>::poll_commit(&self.cluster, req).await?;
+    for row in &mut resp.row_li {
+      row.old_value.clear();
+    }
+    Ok(resp)
+  }
+
+  async fn read_at(&self, key: Vec<u8>, ts: u64) -> Option<Vec<u8>> {
+    <MockCluster as anydb_kv::CdcSource>::read_at(&self.cluster, key, ts).await
+  }
+}
+
+#[test]
+fn cold_miss_old_value_distinguishes_insert_and_update() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let fresh = row_key(1024, b"fresh");
+    let updated = row_key(1024, b"updated");
+
+    let mut insert = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    insert.put(&fresh, b"v1")?;
+    insert.put(&updated, b"v1")?;
+    insert.commit().await?;
+
+    let mut update = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    update.put(&updated, b"v2")?;
+    update.commit().await?;
+
+    let source = ColdSource {
+      cluster: cluster.clone(),
+    };
+    let mut cdc = CdcClient::subscribe(source, codec, 0, false, true);
+    let batch = cdc.poll().await?;
+    let fresh_event = batch
+      .event_li
+      .iter()
+      .find(|event| event.key == fresh && event.value == b"v1")
+      .ok_or(KvError::Cdc("missing fresh event"))?;
+    assert_eq!(fresh_event.op, CdcOp::Insert);
+    assert_eq!(fresh_event.old_value, None);
+    let update_event = batch
+      .event_li
+      .iter()
+      .find(|event| event.key == updated && event.value == b"v2")
+      .ok_or(KvError::Cdc("missing update event"))?;
+    assert_eq!(update_event.op, CdcOp::Update);
+    assert_eq!(update_event.old_value.as_deref(), Some(b"v1".as_slice()));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}

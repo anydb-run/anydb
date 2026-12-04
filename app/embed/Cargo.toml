@@ -1,0 +1,115 @@
+[package]
+name = "anydb"
+description = "Embedded anydb engine API and per-core runtime assembly"
+keywords = ["database", "postgresql", "tikv", "embedded", "thread-per-core"]
+categories = ["database", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["all"]
+all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
+# Internal feature shared by every SQL dialect. It only pulls the dialect-neutral
+# `sql/*` crates; protocol crates stay behind `pg`.
+sql = [
+  "dep:anydb_parser",
+  "dep:anydb_plan",
+  "dep:anydb_gen",
+  "dep:anydb_exec",
+  "dep:anydb_sysview",
+  "dep:anydb_plpgsql",
+  "dep:anydb_trigger"
+]
+pg = [
+  "sql",
+  "dep:anydb_pg_net",
+  "dep:anydb_pg_proto",
+  "dep:anydb_pg_repl",
+  "dep:anydb_pg_spi"
+]
+mariadb = ["sql"]
+oracle = ["sql"]
+valkey = []
+builtin_all = [
+  "pg_trgm",
+  "pgcrypto",
+  "uuid_ossp",
+  "citext",
+  "unaccent",
+  "fuzzystrmatch",
+  "pgvector",
+  "hstore"
+]
+pg_abi = ["anydb_plugin/pg_abi"]
+pg_trgm = ["anydb_plugin/pg_trgm"]
+pgcrypto = ["anydb_plugin/pgcrypto"]
+uuid_ossp = ["anydb_plugin/uuid_ossp"]
+citext = ["anydb_plugin/citext"]
+unaccent = ["anydb_plugin/unaccent"]
+fuzzystrmatch = ["anydb_plugin/fuzzystrmatch"]
+pgvector = ["anydb_plugin/pgvector"]
+hstore = ["anydb_plugin/hstore"]
+
+[dependencies]
+# `hio_time` has no standalone crate: the facade exposes the clock and timers
+# as `hio::time`.
+hio = { workspace = true, default-features = false, features = [
+  "tcp",
+  "uds",
+  "tls",
+  "chan",
+  "sync",
+  "mesh",
+  "signal",
+  "fs"
+] }
+hio_mesh.workspace = true
+hio_sync.workspace = true
+hio_trait.workspace = true
+hipstr = "0.8.2"
+ihash = "0.2.4"
+itoa = "1.0.19"
+log = "0.4.35"
+zmij = "1.0.23"
+anydb_autoid.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_ddl.workspace = true
+anydb_engine_spi.workspace = true
+anydb_exec = { workspace = true, optional = true }
+anydb_expr.workspace = true
+anydb_fts.workspace = true
+anydb_gen = { workspace = true, optional = true }
+anydb_grpc.workspace = true
+anydb_index.workspace = true
+anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
+anydb_net.workspace = true
+anydb_parser = { workspace = true, optional = true }
+anydb_partition.workspace = true
+anydb_pg_net = { workspace = true, optional = true }
+anydb_pg_proto = { workspace = true, optional = true }
+anydb_pg_repl = { workspace = true, optional = true }
+anydb_pg_spi = { workspace = true, optional = true }
+anydb_plan = { workspace = true, optional = true }
+anydb_plugin = { workspace = true, default-features = false }
+anydb_plugin_spi.workspace = true
+anydb_plpgsql = { workspace = true, optional = true }
+anydb_store.workspace = true
+anydb_sysview = { workspace = true, optional = true }
+anydb_trigger = { workspace = true, optional = true }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+anydb_fts_core.workspace = true
+ctor = "1.0.14"
+hio = { workspace = true, features = ["mock"] }
+hio_mock.workspace = true
+log_init = "0.1.40"

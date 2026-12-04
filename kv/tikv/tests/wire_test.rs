@@ -1,0 +1,426 @@
+//! TiPB wire fidelity: DAG flattening, literal endianness, typed signatures
+//! and chunk/row response decoding.
+
+use std::{borrow::Cow, error};
+
+use anydb_base::SqlType;
+use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, SchemaHint};
+use anydb_kv::{
+  CoprRow, CoprValue, DagPlan, PagingRamp, column_ref, compare, compile_expr_ir, decode_select,
+  field_type, float_literal, int_literal, uint_literal, vector_literal,
+};
+use anydb_kv_proto::tipb::{
+  self, ColumnInfo, EncodeType, ExprType, FieldType, RowMeta, ScalarFuncSig,
+};
+use anydb_tuple::{KeyDatum, encode_i64, encode_value, encode_value_f64};
+use prost::Message;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn column(column_id: i64, tp: i32) -> ColumnInfo {
+  ColumnInfo {
+    column_id,
+    tp,
+    collation: -46,
+    column_len: 0,
+    decimal: 0,
+    flag: 0,
+    elem_li: Vec::new(),
+    default_val: Vec::new(),
+    pk_handle: false,
+    array: false,
+  }
+}
+
+#[test]
+fn dag_request_flattens_executors_and_populates_offsets() -> TestResult {
+  let plan = DagPlan::table_scan(1024, vec![column(1, 8), column(2, 253)])
+    .with_selection(vec![compare(
+      BinaryOp::Gt,
+      column_ref(0, SqlType::Int8),
+      int_literal(2),
+    )?])
+    .with_projection(vec![column_ref(0, SqlType::Int8)]);
+  let req = plan.to_dag_request(42);
+  assert!(req.root_executor.is_none(), "root_executor is TiFlash only");
+  assert_eq!(req.executor_li.len(), 3);
+  assert_eq!(req.executor_li[0].tp, tipb::ExecType::TypeTableScan as i32);
+  assert_eq!(req.executor_li[1].tp, tipb::ExecType::TypeSelection as i32);
+  assert_eq!(req.executor_li[2].tp, tipb::ExecType::TypeProjection as i32);
+  assert_eq!(req.output_offset_li, vec![0]);
+  assert_eq!(req.encode_type, EncodeType::TypeChunk as i32);
+  assert_eq!(req.flag & (1 << 5), 1 << 5);
+  assert_eq!(req.flag & (1 << 1), 1 << 1);
+  assert_eq!(req.flag & (1 << 8), 1 << 8);
+  assert_eq!(req.start_ts_fallback, 42);
+  assert_eq!(plan.out_col_cnt(), 1);
+  assert_eq!(plan.out_field_li().len(), 1);
+  Ok(())
+}
+
+#[test]
+fn index_scan_encodes_primary_column_alignment() -> TestResult {
+  let plan = DagPlan::index_scan(1024, 7, vec![column(3, 253)], true, vec![1, 2]);
+  let req = plan.to_dag_request(1);
+  let Some(scan) = req.executor_li[0].idx_scan.as_ref() else {
+    return Err("index scan missing".into());
+  };
+  assert_eq!(scan.table_id, 1024);
+  assert_eq!(scan.index_id, 7);
+  assert!(scan.unique);
+  assert_eq!(scan.primary_column_id_li, vec![1, 2]);
+  Ok(())
+}
+
+#[test]
+fn literals_use_tikv_big_endian_encoding() -> TestResult {
+  assert_eq!(int_literal(7).val, encode_i64(7).to_vec());
+  assert_eq!(column_ref(3, SqlType::Int8).val, encode_i64(3).to_vec());
+  assert_eq!(uint_literal(9).val, 9u64.to_be_bytes().to_vec());
+  assert_eq!(
+    float_literal(-1.5).val,
+    encode_value_f64(-1.5).to_be_bytes().to_vec()
+  );
+  let vector = vector_literal(&[1.0, -2.0])?;
+  assert_eq!(vector.tp, ExprType::TiDbvectorFloat32 as i32);
+  assert_eq!(vector.val.len(), 4 + 2 * 4);
+  assert_eq!(&vector.val[..4], &2u32.to_le_bytes());
+  let Some(field) = vector.field_type else {
+    return Err("missing vector field type".into());
+  };
+  assert_eq!(field.tp, 225);
+  assert!(!field.array);
+  Ok(())
+}
+
+#[test]
+fn field_type_maps_vector_unsigned_and_collations() {
+  let vector = field_type(SqlType::Vector);
+  assert_eq!(vector.tp, 225);
+  assert!(!vector.array);
+  let unsigned = field_type(SqlType::Uint8);
+  assert_eq!(unsigned.tp, 8);
+  assert_eq!(unsigned.flag & 32, 32);
+  let text = field_type(SqlType::Text);
+  assert_eq!(text.collate, -46);
+  let blob = field_type(SqlType::Bytea);
+  assert_eq!(blob.collate, 63);
+}
+
+#[test]
+fn compile_node_dispatches_typed_signatures() -> TestResult {
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Float8(1.5),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let ir = ExprIr::from_node_li(&node_li);
+  let float_hint = [ColumnHint::new(SqlType::Float8)];
+  let schema = SchemaHint::new(&float_hint, &[]);
+  let expr = compile_expr_ir(&ir, ExprId(2), &schema)?;
+  assert_eq!(expr.tp, ExprType::ScalarFunc as i32);
+  assert_eq!(expr.sig, ScalarFuncSig::PlusReal as i32);
+  assert_eq!(expr.field_type.as_ref().map(|field| field.tp), Some(5));
+
+  let text_node_li = [
+    ExprNode::Column(0),
+    ExprNode::Text("x"),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let text_ir = ExprIr::from_node_li(&text_node_li);
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  let text_schema = SchemaHint::new(&text_hint, &[]);
+  let text_expr = compile_expr_ir(&text_ir, ExprId(2), &text_schema)?;
+  assert_eq!(text_expr.sig, ScalarFuncSig::Eqstring as i32);
+  Ok(())
+}
+
+#[test]
+fn decode_select_reads_chunk_columns() -> TestResult {
+  let mut row_data = Vec::new();
+  // Column 0: two rows, one null, fixed eight-byte values.
+  row_data.extend_from_slice(&2u32.to_le_bytes());
+  row_data.extend_from_slice(&1u32.to_le_bytes());
+  row_data.push(0b0000_0001);
+  row_data.extend_from_slice(&10i64.to_le_bytes());
+  row_data.extend_from_slice(&0i64.to_le_bytes());
+  // Column 1: two non-null variable-width values "a" and "bb".
+  row_data.extend_from_slice(&2u32.to_le_bytes());
+  row_data.extend_from_slice(&0u32.to_le_bytes());
+  for offset in [0i64, 1, 3] {
+    row_data.extend_from_slice(&offset.to_le_bytes());
+  }
+  row_data.extend_from_slice(b"abb");
+  let resp = tipb::SelectResponse {
+    chunk_li: vec![tipb::Chunk {
+      row_data,
+      row_meta_li: vec![
+        RowMeta {
+          handle: 1,
+          length: 0,
+        },
+        RowMeta {
+          handle: 2,
+          length: 0,
+        },
+      ],
+    }],
+    encode_type: EncodeType::TypeChunk as i32,
+    ..Default::default()
+  };
+  let mut row_li = Vec::new();
+  decode_select(
+    &mut row_li,
+    &resp.encode_to_vec(),
+    &[field_type(SqlType::Int8), field_type(SqlType::Text)],
+  )?;
+  assert_eq!(row_li.len(), 2);
+  assert_eq!(
+    row_li[0].col_li,
+    vec![CoprValue::Int(10), CoprValue::Text("a".into())]
+  );
+  assert_eq!(
+    row_li[1].col_li,
+    vec![CoprValue::Null, CoprValue::Text("bb".into())]
+  );
+  Ok(())
+}
+
+#[test]
+fn decode_select_reads_default_row_datums() -> TestResult {
+  let mut data = Vec::new();
+  encode_value(&KeyDatum::Int(5), &mut data)?;
+  encode_value(&KeyDatum::Bytea(Cow::Borrowed(b"x")), &mut data)?;
+  let resp = tipb::SelectResponse {
+    row_li: vec![tipb::Row {
+      handle: b"h".to_vec(),
+      data,
+    }],
+    encode_type: EncodeType::TypeDefault as i32,
+    ..Default::default()
+  };
+  let mut row_li: Vec<CoprRow> = Vec::new();
+  decode_select(&mut row_li, &resp.encode_to_vec(), &[])?;
+  assert_eq!(row_li.len(), 1);
+  assert_eq!(
+    row_li[0].col_li,
+    vec![CoprValue::Int(5), CoprValue::Text("x".into())]
+  );
+  Ok(())
+}
+
+#[test]
+fn paging_ramp_doubles_up_to_the_cap() {
+  let mut ramp = PagingRamp::new(64, 256);
+  assert_eq!(ramp.size(), 64);
+  assert_eq!(ramp.grow(), 128);
+  assert_eq!(ramp.grow(), 256);
+  assert_eq!(ramp.grow(), 256);
+  let mut disabled = PagingRamp::new(0, 256);
+  assert_eq!(disabled.grow(), 0);
+}
+
+#[test]
+fn field_type_descriptor_round_trips_from_column_info() {
+  let info = ColumnInfo {
+    column_id: 1,
+    tp: 225,
+    collation: 63,
+    column_len: 0,
+    decimal: 0,
+    flag: 32,
+    elem_li: Vec::new(),
+    default_val: Vec::new(),
+    pk_handle: false,
+    array: false,
+  };
+  let field: FieldType = anydb_kv::field_type_of_column(&info);
+  assert_eq!(field.tp, 225);
+  assert_eq!(field.flag, 32);
+  assert_eq!(field.collate, 63);
+}
+
+#[test]
+fn decode_chunk_without_row_meta_uses_column_headers() -> TestResult {
+  let mut row_data = Vec::new();
+  // Int64 column: two rows.
+  row_data.extend_from_slice(&2u32.to_le_bytes());
+  row_data.extend_from_slice(&0u32.to_le_bytes());
+  row_data.extend_from_slice(&7i64.to_le_bytes());
+  row_data.extend_from_slice(&9i64.to_le_bytes());
+  // Double column: two rows.
+  row_data.extend_from_slice(&2u32.to_le_bytes());
+  row_data.extend_from_slice(&0u32.to_le_bytes());
+  row_data.extend_from_slice(&1.5_f64.to_le_bytes());
+  row_data.extend_from_slice(&(-2.25_f64).to_le_bytes());
+  let resp = tipb::SelectResponse {
+    chunk_li: vec![tipb::Chunk {
+      row_data,
+      row_meta_li: Vec::new(),
+    }],
+    encode_type: EncodeType::TypeChunk as i32,
+    ..Default::default()
+  };
+  let mut row_li = Vec::new();
+  decode_select(
+    &mut row_li,
+    &resp.encode_to_vec(),
+    &[field_type(SqlType::Int8), field_type(SqlType::Float8)],
+  )?;
+  assert_eq!(row_li.len(), 2);
+  assert_eq!(
+    row_li[0].col_li,
+    vec![CoprValue::Int(7), CoprValue::Float(1.5)]
+  );
+  assert_eq!(
+    row_li[1].col_li,
+    vec![CoprValue::Int(9), CoprValue::Float(-2.25)]
+  );
+  assert!(row_li[0].handle.is_empty());
+  Ok(())
+}
+
+#[test]
+fn decode_chunk_keeps_blob_and_unsigned_lossless() -> TestResult {
+  let mut row_data = Vec::new();
+  // Unsigned Int64 column: two rows, including the full 64-bit range.
+  row_data.extend_from_slice(&2u32.to_le_bytes());
+  row_data.extend_from_slice(&0u32.to_le_bytes());
+  row_data.extend_from_slice(&u64::MAX.to_le_bytes());
+  row_data.extend_from_slice(&42u64.to_le_bytes());
+  // Blob column: two variable-length cells with non-UTF-8 bytes.
+  row_data.extend_from_slice(&2u32.to_le_bytes());
+  row_data.extend_from_slice(&0u32.to_le_bytes());
+  row_data.extend_from_slice(&0i64.to_le_bytes());
+  row_data.extend_from_slice(&3i64.to_le_bytes());
+  row_data.extend_from_slice(&5i64.to_le_bytes());
+  row_data.extend_from_slice(&[0_u8, 0xFF, 0x01, b'a', b'b']);
+  let resp = tipb::SelectResponse {
+    chunk_li: vec![tipb::Chunk {
+      row_data,
+      row_meta_li: Vec::new(),
+    }],
+    encode_type: EncodeType::TypeChunk as i32,
+    ..Default::default()
+  };
+  let mut row_li = Vec::new();
+  decode_select(
+    &mut row_li,
+    &resp.encode_to_vec(),
+    &[field_type(SqlType::Uint8), field_type(SqlType::Bytea)],
+  )?;
+  assert_eq!(row_li.len(), 2);
+  assert_eq!(
+    row_li[0].col_li,
+    vec![
+      CoprValue::Uint(u64::MAX),
+      CoprValue::Bytea(vec![0, 0xFF, 0x01]),
+    ]
+  );
+  assert_eq!(
+    row_li[1].col_li,
+    vec![CoprValue::Uint(42), CoprValue::Bytea(b"ab".to_vec())]
+  );
+  Ok(())
+}
+
+#[test]
+fn decode_default_rows_inside_chunk_data() -> TestResult {
+  let mut row_data = Vec::new();
+  encode_value(&KeyDatum::Int(5), &mut row_data)?;
+  encode_value(&KeyDatum::Bytea(Cow::Borrowed(b"x")), &mut row_data)?;
+  let resp = tipb::SelectResponse {
+    chunk_li: vec![tipb::Chunk {
+      row_data,
+      row_meta_li: Vec::new(),
+    }],
+    encode_type: EncodeType::TypeDefault as i32,
+    ..Default::default()
+  };
+  let mut row_li = Vec::new();
+  decode_select(
+    &mut row_li,
+    &resp.encode_to_vec(),
+    &[field_type(SqlType::Int8), field_type(SqlType::Text)],
+  )?;
+  assert_eq!(row_li.len(), 1);
+  assert_eq!(
+    row_li[0].col_li,
+    vec![CoprValue::Int(5), CoprValue::Text("x".into())]
+  );
+  Ok(())
+}
+
+#[test]
+fn avg_and_group_by_expand_output_offsets() -> TestResult {
+  let plan = DagPlan::table_scan(1024, vec![column(1, 8), column(2, 253)]).with_aggregation(
+    vec![column_ref(1, SqlType::Text)],
+    vec![anydb_kv::aggregate(
+      ExprType::Avg,
+      column_ref(0, SqlType::Int8),
+      false,
+    )],
+    true,
+  );
+  let req = plan.to_dag_request(1);
+  assert_eq!(plan.out_col_cnt(), 3, "AVG expands to count and sum");
+  assert_eq!(req.output_offset_li, vec![0, 1, 2]);
+  let field_li = plan.out_field_li();
+  assert_eq!(field_li.len(), 3);
+  // Aggregate outputs come first: unsigned count, then the sum.
+  assert_eq!(field_li[0].tp, 8);
+  assert_eq!(field_li[0].flag & 32, 32);
+  assert_eq!(field_li[1].tp, 5);
+  // The trailing group-by column must never be truncated.
+  assert_eq!(field_li[2].tp, 253);
+  Ok(())
+}
+
+#[test]
+fn like_encodes_the_integer_escape_child() -> TestResult {
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Text("a%"),
+    ExprNode::Binary {
+      op: BinaryOp::Like,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let ir = ExprIr::from_node_li(&node_li);
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  let schema = SchemaHint::new(&text_hint, &[]);
+  let expr = compile_expr_ir(&ir, ExprId(2), &schema)?;
+  assert_eq!(expr.sig, ScalarFuncSig::LikeSig as i32);
+  assert_eq!(expr.child_li.len(), 3);
+  let escape = &expr.child_li[2];
+  assert_eq!(escape.tp, ExprType::Int64 as i32);
+  assert_eq!(escape.val, encode_i64(i64::from(b'\\')).to_vec());
+  Ok(())
+}
+
+#[test]
+fn temporal_field_types_and_unsigned_flag() {
+  assert_eq!(field_type(SqlType::Date).tp, 10);
+  assert_eq!(field_type(SqlType::Time).tp, 11);
+  assert_eq!(field_type(SqlType::Interval).tp, 11);
+  assert_eq!(field_type(SqlType::Timestamp).tp, 7);
+  assert_eq!(field_type(SqlType::TimestampTz).tp, 7);
+  assert_eq!(field_type(SqlType::Uint4).flag & 32, 32);
+}
+
+#[test]
+fn vector_literal_rejects_non_finite_elements() {
+  assert!(vector_literal(&[f32::NAN]).is_err());
+  assert!(vector_literal(&[f32::INFINITY]).is_err());
+  assert!(vector_literal(&[1.0, f32::NEG_INFINITY]).is_err());
+  assert!(vector_literal(&[1.0, 2.0]).is_ok());
+}

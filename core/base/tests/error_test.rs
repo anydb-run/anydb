@@ -1,0 +1,37 @@
+use std::io;
+
+use anydb_base::Error;
+
+#[test]
+fn sqlstate_maps_every_category() {
+  assert_eq!(Error::NumericOutOfRange("int4").sqlstate(), "22003");
+  assert_eq!(Error::DivisionByZero.sqlstate(), "22012");
+  assert_eq!(Error::NumericInvalid("nan").sqlstate(), "22P02");
+  assert_eq!(Error::NumericNotFinite.sqlstate(), "22003");
+  assert_eq!(Error::Permission.sqlstate(), "42501");
+  assert_eq!(Error::SysTenant.sqlstate(), "42501");
+  assert_eq!(Error::Conflict.sqlstate(), "40001");
+  assert_eq!(Error::LimitExceeded("plan").sqlstate(), "54000");
+  assert_eq!(Error::UndefinedTable("t").sqlstate(), "42P01");
+  assert_eq!(Error::DuplicateTable("t").sqlstate(), "42P07");
+  assert_eq!(Error::DatumType.sqlstate(), "42804");
+  assert_eq!(Error::KeyRange("empty").sqlstate(), "22023");
+  assert_eq!(Error::Scope("name").sqlstate(), "22023");
+  assert_eq!(Error::Tso("length").sqlstate(), "22000");
+  assert_eq!(Error::Batch("width").sqlstate(), "08P01");
+  assert_eq!(Error::Protocol("frame").sqlstate(), "08P01");
+  assert_eq!(Error::Codec("magic").sqlstate(), "22000");
+  assert_eq!(Error::Catalog("missing").sqlstate(), "42P01");
+  assert_eq!(Error::Sql("syntax").sqlstate(), "42601");
+  assert_eq!(Error::Auth.sqlstate(), "28000");
+  assert_eq!(
+    Error::Io(io::Error::new(io::ErrorKind::BrokenPipe, "eof")).sqlstate(),
+    "58030"
+  );
+}
+
+#[test]
+fn conflict_is_retryable() {
+  assert!(Error::Conflict.is_retryable());
+  assert!(!Error::Permission.is_retryable());
+}

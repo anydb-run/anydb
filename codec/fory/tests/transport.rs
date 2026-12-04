@@ -1,0 +1,125 @@
+use anydb_fory::{
+  COMPRESS_MIN, Frame, FrameBody, FrameCodec, SPLIT_RECORD_SIZE, SplitConfig, SplitHelper,
+  SplitJoiner,
+};
+
+#[ctor::ctor(unsafe)]
+fn init() {
+  log_init::init();
+}
+
+fn payload(size: usize) -> Vec<u8> {
+  (0..size).map(|index| (index % 251) as u8).collect()
+}
+
+#[test]
+fn split_boundaries_round_trip() {
+  let key = b"table/row";
+  for size in [79 * 1024, 80 * 1024, 100 * 1024, 512 * 1024] {
+    let value = payload(size);
+    let part_li = SplitHelper::split(key, &value).unwrap();
+    if size <= SPLIT_RECORD_SIZE {
+      assert_eq!(part_li.len(), 1, "size {size}");
+      assert_eq!(part_li[0].suffix, 0);
+    } else {
+      assert!(part_li.len() > 1, "size {size}");
+      assert_eq!(part_li[0].suffix, 1);
+    }
+    let joined = SplitHelper::join(part_li).unwrap();
+    assert_eq!(joined.value, value, "size {size}");
+  }
+}
+
+#[test]
+fn split_version_part_round_trips() {
+  let key = b"table/row";
+  let value = payload(200 * 1024);
+  let mut part_li = SplitHelper::split(key, &value).unwrap();
+  part_li.push(SplitHelper::version_part(key, b"v7"));
+  let joined = SplitHelper::join(part_li).unwrap();
+  assert_eq!(joined.value, value);
+  assert_eq!(joined.version.as_deref(), Some(&b"v7"[..]));
+}
+
+#[test]
+fn joiner_rejects_broken_chunks() {
+  let mut joiner = SplitJoiner::new();
+  joiner.push(3, b"c").unwrap();
+  joiner.push(1, b"a").unwrap();
+  assert!(joiner.clone().finish().is_err());
+
+  let mut duplicate = SplitJoiner::new();
+  duplicate.push(1, b"a").unwrap();
+  assert!(duplicate.push(1, b"a").is_err());
+
+  let mut mixed = SplitJoiner::new();
+  mixed.push(0, b"a").unwrap();
+  assert!(mixed.push(1, b"b").is_err());
+}
+
+#[test]
+fn short_payloads_skip_framing() {
+  let raw = payload(COMPRESS_MIN - 1);
+  let packed = Frame::pack_adaptive(&raw).unwrap();
+  assert_eq!(packed, raw);
+  assert!(!Frame::is_frame(&packed));
+  assert_eq!(Frame::unpack(&packed).unwrap().as_ref(), raw.as_slice());
+}
+
+#[test]
+fn compressible_payload_uses_lz4() {
+  let raw = vec![7u8; 256 * 1024];
+  let packed = Frame::pack_adaptive(&raw).unwrap();
+  assert!(Frame::is_frame(&packed));
+  assert!(packed.len() < raw.len());
+  match Frame::unpack(&packed).unwrap() {
+    FrameBody::Owned(decoded) => assert_eq!(decoded, raw),
+    FrameBody::Borrowed(_) => panic!("lz4 frame must be owned"),
+  }
+}
+
+#[test]
+fn incompressible_payload_stays_raw() {
+  let raw: Vec<u8> = (0..4096).map(|index| (index * 37 % 251) as u8).collect();
+  let packed = Frame::pack_adaptive(&raw).unwrap();
+  if Frame::is_frame(&packed) && packed.len() >= raw.len() {
+    panic!("adaptive frame grew the payload");
+  }
+  if !Frame::is_frame(&packed) {
+    assert_eq!(packed, raw);
+  } else {
+    assert_eq!(Frame::unpack(&packed).unwrap().as_ref(), raw.as_slice());
+  }
+}
+
+#[test]
+fn frame_checksum_rejects_corruption() {
+  let raw = vec![3u8; 4096];
+  let mut packed = Frame::pack(&raw, FrameCodec::Lz4).unwrap();
+  let last = packed.len() - 1;
+  packed[last] ^= 0xff;
+  assert!(Frame::unpack(&packed).is_err());
+
+  let mut raw_frame = Frame::pack(&raw, FrameCodec::None).unwrap();
+  let last = raw_frame.len() - 1;
+  raw_frame[last] ^= 0xff;
+  assert!(Frame::unpack(&raw_frame).is_err());
+}
+
+#[test]
+fn frame_magic_prefix_is_always_framed() {
+  let mut raw = b"PFRA".to_vec();
+  raw.extend_from_slice(&[7, 8, 9]);
+  let packed = Frame::pack_adaptive(&raw).unwrap();
+  assert!(Frame::is_frame(&packed));
+  assert_eq!(Frame::unpack(&packed).unwrap().as_ref(), raw.as_slice());
+}
+
+#[test]
+fn split_config_rejects_oversized_chunks() {
+  let config = anydb_fory::SplitConfig {
+    chunk_size: anydb_fory::SPLIT_VALUE_MAX + 1,
+    ..SplitConfig::default()
+  };
+  assert!(config.check().is_err());
+}

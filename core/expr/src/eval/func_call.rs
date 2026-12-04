@@ -1,0 +1,198 @@
+//! Built-in function dispatch.
+//!
+//! The match routes by category; each category module owns its semantics.
+//! Strict functions collapse to `NULL` as soon as one argument is `NULL`.
+
+use anydb_base::Datum;
+use uuid::Uuid;
+
+use super::{EvalCtx, array, fts, json, math, ops::as_text, string, time, vector};
+use crate::{
+  error::{Error, Result},
+  func::FuncId,
+};
+
+/// Invokes one built-in.
+pub(crate) fn call<'a>(
+  id: FuncId,
+  arg_li: &[Datum<'a>],
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let tolerant = matches!(
+    id,
+    FuncId::Concat
+      | FuncId::ConcatWs
+      | FuncId::Format
+      | FuncId::ArrayAnyEq
+      | FuncId::ArrayPosition
+      | FuncId::ArrayMake
+  );
+  if !tolerant && arg_li.iter().any(|datum| datum.is_null()) {
+    return Ok(Datum::Null);
+  }
+  match id {
+    FuncId::Lower => string::lower(arg(arg_li, 0, id)?, ctx),
+    FuncId::Upper => string::upper(arg(arg_li, 0, id)?, ctx),
+    FuncId::Casefold => string::casefold(arg(arg_li, 0, id)?, ctx),
+    FuncId::Length | FuncId::CharLength | FuncId::CharacterLength => {
+      string::char_length(arg(arg_li, 0, id)?)
+    }
+    FuncId::OctetLength => string::octet_length(arg(arg_li, 0, id)?),
+    FuncId::BitLength => string::bit_length(arg(arg_li, 0, id)?),
+    FuncId::Substr | FuncId::Substring => string::substr(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg_li.get(2).copied(),
+    ),
+    FuncId::Position => string::position(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Strpos => string::strpos(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Replace => string::replace(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg(arg_li, 2, id)?,
+      ctx,
+    ),
+    FuncId::SplitPart => string::split_part(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg(arg_li, 2, id)?,
+      ctx,
+    ),
+    FuncId::Like => string::like(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::LikeInsensitive => string::ilike(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Concat => string::concat(arg_li, ctx),
+    FuncId::ConcatWs => string::concat_ws(arg_li, ctx),
+    FuncId::Repeat => string::repeat(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::Reverse => string::reverse(arg(arg_li, 0, id)?, ctx),
+    FuncId::Left => string::left(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Right => string::right(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Btrim | FuncId::Trim => {
+      string::trim(arg(arg_li, 0, id)?, arg_li.get(1).copied(), true, true)
+    }
+    FuncId::Ltrim => string::trim(arg(arg_li, 0, id)?, arg_li.get(1).copied(), true, false),
+    FuncId::Rtrim => string::trim(arg(arg_li, 0, id)?, arg_li.get(1).copied(), false, true),
+    FuncId::Lpad => string::pad(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg_li.get(2).copied(),
+      true,
+      ctx,
+    ),
+    FuncId::Rpad => string::pad(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg_li.get(2).copied(),
+      false,
+      ctx,
+    ),
+    FuncId::StartsWith => string::starts_with(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Ascii => string::ascii(arg(arg_li, 0, id)?),
+    FuncId::Chr => string::chr(arg(arg_li, 0, id)?, ctx),
+    FuncId::Format => string::format_text(arg_li, ctx),
+    FuncId::RegexpLike => string::regexp_like(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg_li.get(2).copied(),
+      ctx,
+    ),
+    FuncId::RegexpMatch => string::regexp_match(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg_li.get(2).copied(),
+      ctx,
+    ),
+    FuncId::RegexpReplace => string::regexp_replace(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg(arg_li, 2, id)?,
+      arg_li.get(3).copied(),
+      ctx,
+    ),
+    FuncId::RegexpSplitToArray => string::regexp_split_to_array(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg_li.get(2).copied(),
+      ctx,
+    ),
+    FuncId::UuidV4 | FuncId::GenRandomUuid => Ok(Datum::Uuid(Uuid::new_v4())),
+    FuncId::UuidV7 => Ok(Datum::Uuid(Uuid::now_v7())),
+    FuncId::Crc32 => {
+      let value = crc32fast::hash(as_text(arg(arg_li, 0, id)?)?.as_bytes());
+      Ok(Datum::Int4(value as i32))
+    }
+    FuncId::Abs
+    | FuncId::Mod
+    | FuncId::Ceil
+    | FuncId::Ceiling
+    | FuncId::Floor
+    | FuncId::Round
+    | FuncId::Trunc
+    | FuncId::Sqrt
+    | FuncId::Power
+    | FuncId::Pow
+    | FuncId::Exp
+    | FuncId::Ln
+    | FuncId::Log
+    | FuncId::Log10
+    | FuncId::Sign
+    | FuncId::Random => math::call(id, arg_li, ctx),
+    FuncId::Now
+    | FuncId::TransactionTimestamp
+    | FuncId::StatementTimestamp
+    | FuncId::ClockTimestamp
+    | FuncId::CurrentTimestamp
+    | FuncId::DateTrunc
+    | FuncId::DatePart
+    | FuncId::Extract
+    | FuncId::Age
+    | FuncId::Timezone => time::call(id, arg_li, ctx),
+    FuncId::JsonbGet
+    | FuncId::JsonbGetText
+    | FuncId::JsonbPathGet
+    | FuncId::JsonbPathGetText
+    | FuncId::JsonbContains
+    | FuncId::JsonbExists
+    | FuncId::JsonbTypeof
+    | FuncId::JsonbArrayLength => json::call(id, arg_li, ctx),
+    FuncId::ArrayGet
+    | FuncId::ArrayLength
+    | FuncId::Cardinality
+    | FuncId::ArrayContains
+    | FuncId::ArrayContained
+    | FuncId::ArrayOverlap
+    | FuncId::ArrayConcat
+    | FuncId::ArrayAnyEq
+    | FuncId::ArrayPosition
+    | FuncId::ArrayMake => array::call(id, arg_li, ctx),
+    FuncId::VecL1Distance
+    | FuncId::VecL2Distance
+    | FuncId::VecCosineDistance
+    | FuncId::VecNegativeInnerProduct
+    | FuncId::VecL2Norm
+    | FuncId::VecDims => vector::call(id, arg_li),
+    FuncId::TsvectorMatch
+    | FuncId::ToTsvector
+    | FuncId::ToTsquery
+    | FuncId::PlaintoTsquery
+    | FuncId::PhrasetoTsquery
+    | FuncId::WebsearchToTsquery
+    | FuncId::TsRank
+    | FuncId::TsRankCd
+    | FuncId::Setweight
+    | FuncId::Strip
+    | FuncId::TsvectorConcat => fts::call(id, arg_li, ctx),
+    other if other.is_sys_func() => Err(Error::InvalidArgument(
+      "system function requires session context",
+    )),
+    _ => Err(Error::InvalidArgument("unsupported scalar function")),
+  }
+}
+
+/// Argument at `index`.
+pub(super) fn arg<'a>(arg_li: &[Datum<'a>], index: usize, id: FuncId) -> Result<Datum<'a>> {
+  arg_li.get(index).copied().ok_or(Error::ArgLen {
+    name: id.sql_name(),
+    expected: index + 1,
+    actual: arg_li.len(),
+  })
+}

@@ -1,0 +1,109 @@
+//! Failures of the logical replication engine.
+//!
+//! Every error maps to a PostgreSQL SQLSTATE so the session layer can answer
+//! with the same diagnostic a standard PostgreSQL 19 server produces.
+
+use core::result;
+
+use anydb_base::{
+  PgDiag, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_SYNTAX_ERROR,
+};
+use thiserror::Error;
+
+/// SQLSTATE `object_in_use`, matching PostgreSQL's `55006`.
+const SQLSTATE_OBJECT_IN_USE: &str = "55006";
+/// SQLSTATE `undefined_object`, matching PostgreSQL's `42704`.
+const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
+/// SQLSTATE `internal_error`, matching PostgreSQL's `XX000`.
+const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
+/// SQLSTATE `data_corrupted`, matching PostgreSQL's `XX001`.
+const SQLSTATE_DATA_CORRUPTED: &str = "XX001";
+
+/// Result alias shared by the replication engine.
+pub type Result<T> = result::Result<T, Error>;
+
+/// One replication failure.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum Error {
+  /// Malformed replication command text.
+  #[error("replication command syntax error: {0}")]
+  Syntax(String),
+
+  /// A command or option this server deliberately does not implement.
+  #[error("unsupported replication feature: {0}")]
+  Unsupported(&'static str),
+
+  /// The referenced slot is not present in `SYS_REPL_SLOT`.
+  #[error("replication slot \"{0}\" does not exist")]
+  SlotMissing(String),
+
+  /// Another owner still holds the slot lease.
+  #[error("replication slot \"{0}\" is active for another process")]
+  SlotInUse(String),
+
+  /// A slot with the same name is already present.
+  #[error("replication slot \"{0}\" already exists")]
+  SlotExists(String),
+
+  /// A persisted lease epoch is older than the fencing epoch.
+  #[error("replication slot \"{0}\" lease epoch {1} is fenced by epoch {2}")]
+  LeaseFenced(String, u64, u64),
+
+  /// The referenced exported snapshot is not present.
+  #[error("replication snapshot \"{0}\" does not exist")]
+  SnapshotMissing(String),
+
+  /// The session lacks the `REPLICATION` attribute.
+  #[error("permission denied to start logical replication")]
+  PermissionDenied,
+
+  /// An LSN does not encode a TiKV commit timestamp.
+  #[error("LSN {0} is not a TiKV commit position")]
+  BadLsn(u64),
+
+  /// A TiKV commit timestamp does not fit the 59-bit LSN window.
+  #[error("TiKV commit timestamp {0} exceeds the 59-bit LSN window")]
+  TsoOverflow(u64),
+
+  /// A transaction would overrun the per-slot buffer bound.
+  #[error("replication buffer exceeds the {0}-byte bound")]
+  BufferOverflow(usize),
+
+  /// Persisted state is truncated or internally inconsistent.
+  #[error("corrupt replication state: {0}")]
+  Corrupt(&'static str),
+
+  /// The storage or catalog backend failed.
+  #[error("replication backend failure: {0}")]
+  Backend(String),
+
+  /// A peer sent a message the negotiated protocol cannot carry.
+  #[error("logical replication protocol failure: {0}")]
+  Protocol(String),
+
+  /// The subscriber-side apply hook failed.
+  #[error("subscription apply hook failed: {0}")]
+  Hook(String),
+}
+
+impl From<Error> for PgDiag {
+  fn from(err: Error) -> Self {
+    let sqlstate = match &err {
+      Error::Syntax(_) => SQLSTATE_SYNTAX_ERROR,
+      Error::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Error::SlotMissing(_) | Error::SnapshotMissing(_) => SQLSTATE_UNDEFINED_OBJECT,
+      Error::SlotExists(_) => SQLSTATE_DUPLICATE_OBJECT,
+      Error::SlotInUse(_) | Error::LeaseFenced(..) => SQLSTATE_OBJECT_IN_USE,
+      Error::PermissionDenied => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Error::BadLsn(_) | Error::TsoOverflow(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Error::BufferOverflow(_) => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Error::Corrupt(_) => SQLSTATE_DATA_CORRUPTED,
+      Error::Protocol(_) => SQLSTATE_PROTOCOL_VIOLATION,
+      Error::Backend(_) | Error::Hook(_) => SQLSTATE_INTERNAL_ERROR,
+    };
+    PgDiag::new(sqlstate, err.to_string())
+  }
+}

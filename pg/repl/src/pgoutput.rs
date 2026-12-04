@@ -1,0 +1,347 @@
+//! `pgoutput` v1-v4 message construction from catalog and row values.
+//!
+//! The wire encoder already lives in [`anydb_pg_proto`]; this module supplies
+//! the semantic rules a publisher must obey:
+//!
+//! - a replica-identity key column carries only flag `0x01`;
+//! - extension types (`i8..u128`, `vector`) are announced with `Type ('Y')`
+//!   before the first `Relation ('R')` of a session;
+//! - timestamps are PostgreSQL epoch microseconds;
+//! - `TRUNCATE` option bits follow `CASCADE = 1`, `RESTART IDENTITY = 2`.
+
+use anydb_base::{ColId, OidMap, OwnedDatum, SqlType};
+use anydb_catalog::{ConstraintKind, ReplicaIdentity, TableMeta};
+use anydb_pg_proto::{
+  COLUMN_FLAG_PART_OF_KEY, PgOutputColumn, PgOutputMsg, TupleData, TupleValue, encode_datum_binary,
+  encode_datum_text,
+};
+use ihash::{HashSet, HashSetExt};
+
+use crate::error::{Error, Result};
+
+/// `TRUNCATE` option bit requesting `CASCADE`.
+pub const TRUNCATE_CASCADE: u8 = 0x01;
+
+/// `TRUNCATE` option bit requesting `RESTART IDENTITY`.
+pub const TRUNCATE_RESTART_IDENTITY: u8 = 0x02;
+
+/// Schema announced for extension types installed by `anydb_pgext`.
+pub const EXTENSION_NAMESPACE: &str = "public";
+
+/// Builds the `Relation` message for one table.
+///
+/// Only [`COLUMN_FLAG_PART_OF_KEY`] may be set. PostgreSQL reads `NOT NULL` and
+/// defaults from its own catalog, so a publisher that sets the `attnotnull`
+/// bit would desynchronize the subscriber's tuple decoder.
+#[must_use]
+pub fn relation<'a>(meta: &'a TableMeta, nspname: &'a str) -> PgOutputMsg<'a> {
+  let key_li = key_col_li(meta);
+  let col_li = meta
+    .column_li
+    .iter()
+    .filter(|column| !column.dropped)
+    .map(|column| PgOutputColumn {
+      flag: if key_li.contains(&column.col_id) {
+        COLUMN_FLAG_PART_OF_KEY
+      } else {
+        0
+      },
+      name: column.name.as_str(),
+      data_type: column.wire_oid().0,
+      type_modifier: column.typmod,
+    })
+    .collect();
+  PgOutputMsg::Relation {
+    rel_id: meta.pg_oid,
+    nspname,
+    relname: meta.name.as_str(),
+    replica_identity: meta.replica_identity.as_char() as u8,
+    col_li,
+    stream_xid: None,
+  }
+}
+
+/// Replica-identity key columns of one table.
+///
+/// `REPLICA IDENTITY FULL` and `NOTHING` mark no column as a key. Otherwise the
+/// primary-key constraint wins, falling back to the first unique index.
+#[must_use]
+pub fn key_col_li(meta: &TableMeta) -> Vec<ColId> {
+  match meta.replica_identity {
+    ReplicaIdentity::Full | ReplicaIdentity::Nothing => Vec::new(),
+    ReplicaIdentity::Default | ReplicaIdentity::Index => meta
+      .constraint_li
+      .iter()
+      .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+      .map(|constraint| constraint.col_li.clone())
+      .or_else(|| {
+        meta
+          .index_li
+          .iter()
+          .find(|index| index.unique && index.expr_raw.is_none())
+          .map(|index| index.key_col_li.clone())
+      })
+      .unwrap_or_default(),
+  }
+}
+
+/// Extension types used by one table, in first-appearance order.
+#[must_use]
+pub fn extension_type_li(meta: &TableMeta) -> Vec<SqlType> {
+  let mut seen = HashSet::new();
+  let mut out = Vec::new();
+  for column in &meta.column_li {
+    if column.dropped {
+      continue;
+    }
+    let ext_ty = if column.pg_type.is_extension() {
+      Some(column.pg_type)
+    } else if column.pg_type == SqlType::AnyArray {
+      column.elem_type.filter(|elem| elem.is_extension())
+    } else {
+      None
+    };
+    if let Some(ty) = ext_ty
+      && seen.insert(ty.oid().0)
+    {
+      out.push(ty);
+    }
+  }
+  out
+}
+
+fn extension_array_name(elem_ty: SqlType) -> Option<&'static str> {
+  Some(match elem_ty {
+    SqlType::Int1 => "_i8",
+    SqlType::Uint1 => "_u8",
+    SqlType::Uint2 => "_u16",
+    SqlType::Uint4 => "_u32",
+    SqlType::Uint8 => "_u64",
+    SqlType::Int128 => "_i128",
+    SqlType::Uint128 => "_u128",
+    SqlType::Vector => "_vector",
+    _ => return None,
+  })
+}
+
+/// Session-scoped `Type ('Y')` announcement cache.
+///
+/// PostgreSQL 19 resolves an extension type by name from its local catalog. The
+/// announcement must precede every `Relation` that references the publisher's
+/// dynamic OID, and only once per session.
+#[derive(Debug, Default)]
+pub struct TypeAnnouncer {
+  seen: HashSet<u32>,
+}
+
+impl TypeAnnouncer {
+  /// Creates an empty cache.
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      seen: HashSet::new(),
+    }
+  }
+
+  /// Returns the announcement for `sql_type`, or `None` when already sent.
+  pub fn announce(&mut self, sql_type: SqlType) -> Option<PgOutputMsg<'static>> {
+    if !sql_type.is_extension() || !self.seen.insert(sql_type.oid().0) {
+      return None;
+    }
+    Some(PgOutputMsg::Type {
+      remote_oid: sql_type.oid().0,
+      nspname: EXTENSION_NAMESPACE,
+      typname: sql_type.name(),
+      stream_xid: None,
+    })
+  }
+
+  /// Returns the array `Type ('Y')` announcement for extension element `elem_ty`, if not yet sent.
+  pub fn announce_array(&mut self, elem_ty: SqlType) -> Option<PgOutputMsg<'static>> {
+    if !elem_ty.is_extension() {
+      return None;
+    }
+    let arr_oid = OidMap::array_oid(elem_ty)?.0;
+    let typname = extension_array_name(elem_ty)?;
+    if !self.seen.insert(arr_oid) {
+      return None;
+    }
+    Some(PgOutputMsg::Type {
+      remote_oid: arr_oid,
+      nspname: EXTENSION_NAMESPACE,
+      typname,
+      stream_xid: None,
+    })
+  }
+
+  /// Returns every not-yet-announced extension type (scalar and array) of `meta`.
+  pub fn announce_table(&mut self, meta: &TableMeta) -> Vec<PgOutputMsg<'static>> {
+    let mut out = Vec::new();
+    for column in &meta.column_li {
+      if column.dropped {
+        continue;
+      }
+      if column.pg_type.is_extension() {
+        if let Some(msg) = self.announce(column.pg_type) {
+          out.push(msg);
+        }
+      } else if column.pg_type == SqlType::AnyArray
+        && let Some(elem_ty) = column.elem_type
+        && elem_ty.is_extension()
+      {
+        if let Some(msg) = self.announce(elem_ty) {
+          out.push(msg);
+        }
+        if let Some(msg) = self.announce_array(elem_ty) {
+          out.push(msg);
+        }
+      }
+    }
+    out
+  }
+
+  /// Forgets one announced type, for example after a subscription restart.
+  pub fn forget(&mut self, sql_type: SqlType) {
+    self.seen.remove(&sql_type.oid().0);
+  }
+
+  /// Number of announced types.
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.seen.len()
+  }
+
+  /// Whether nothing was announced yet.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.seen.is_empty()
+  }
+}
+
+/// Encodes one row in the `TupleData` value list.
+///
+/// `NULL` stays a null marker; every other value is text unless `binary` was
+/// negotiated. The returned payloads borrow nothing, so the caller can keep
+/// them alive while [`tuple_data`] builds the zero-copy wire view.
+pub fn encode_value_li(
+  value_li: &[(ColId, OwnedDatum)],
+  binary: bool,
+) -> Result<Vec<Option<Vec<u8>>>> {
+  let mut out = Vec::with_capacity(value_li.len());
+  for (_, value) in value_li {
+    match value {
+      OwnedDatum::Null => out.push(None),
+      _ => {
+        let mut raw = Vec::new();
+        let encoded = if binary {
+          encode_datum_binary(value.as_datum(), &mut raw)
+        } else {
+          encode_datum_text(value.as_datum(), &mut raw)
+        };
+        encoded.map_err(|err| Error::Protocol(err.to_string()))?;
+        out.push(Some(raw));
+      }
+    }
+  }
+  Ok(out)
+}
+
+/// Encoded `pgoutput` tuple cell payload (`Some((is_binary, bytes))`, or `None` for NULL).
+pub type EncodedCell = Option<(bool, Vec<u8>)>;
+
+/// Encodes one row with per-column `(is_binary, bytes)` markers for `pgoutput`.
+///
+/// Even when `binary` is negotiated, arrays whose elements are extension types
+/// (`i8[]..vector[]`) are sent in text `'t'` format because PostgreSQL 19's
+/// `array_recv` checks the publisher's dynamic element OID against local OIDs.
+pub fn encode_row_cell_li(
+  meta: &TableMeta,
+  value_li: &[(ColId, OwnedDatum)],
+  binary: bool,
+) -> Result<Vec<EncodedCell>> {
+  let mut out = Vec::with_capacity(value_li.len());
+  for (col_id, value) in value_li {
+    match value {
+      OwnedDatum::Null => out.push(None),
+      _ => {
+        let is_ext_array = matches!(value, OwnedDatum::Array(arr) if arr.as_ref().elem_type().is_extension())
+          || meta
+            .column(*col_id)
+            .and_then(|col| col.elem_type)
+            .is_some_and(SqlType::is_extension);
+        let use_binary = binary && !is_ext_array;
+        let mut raw = Vec::new();
+        let encoded = if use_binary {
+          encode_datum_binary(value.as_datum(), &mut raw)
+        } else {
+          encode_datum_text(value.as_datum(), &mut raw)
+        };
+        encoded.map_err(|err| Error::Protocol(err.to_string()))?;
+        out.push(Some((use_binary, raw)));
+      }
+    }
+  }
+  Ok(out)
+}
+
+/// Builds a zero-copy `TupleData` over mixed text/binary column payloads.
+#[must_use]
+pub fn tuple_data_mixed(payload_li: &[EncodedCell]) -> TupleData<'_> {
+  let col_li = payload_li
+    .iter()
+    .map(|payload| match payload {
+      None => TupleValue::Null,
+      Some((true, raw)) => TupleValue::Binary(raw.as_slice()),
+      Some((false, raw)) => TupleValue::Text(raw.as_slice()),
+    })
+    .collect();
+  TupleData { col_li }
+}
+
+/// Builds a zero-copy `TupleData` over encoded column payloads.
+#[must_use]
+pub fn tuple_data(payload_li: &[Option<Vec<u8>>], binary: bool) -> TupleData<'_> {
+  let col_li = payload_li
+    .iter()
+    .map(|payload| match payload {
+      None => TupleValue::Null,
+      Some(raw) if binary => TupleValue::Binary(raw.as_slice()),
+      Some(raw) => TupleValue::Text(raw.as_slice()),
+    })
+    .collect();
+  TupleData { col_li }
+}
+
+/// Builds a `Truncate` message.
+#[must_use]
+pub fn truncate(rel_id_li: &[u32], cascade: bool, restart_identity: bool) -> PgOutputMsg<'static> {
+  let opt = (if cascade { TRUNCATE_CASCADE } else { 0 })
+    | (if restart_identity {
+      TRUNCATE_RESTART_IDENTITY
+    } else {
+      0
+    });
+  PgOutputMsg::Truncate {
+    rel_cnt: u32::try_from(rel_id_li.len()).unwrap_or(u32::MAX),
+    opt,
+    rel_id_li: rel_id_li.to_vec(),
+  }
+}
+
+/// Builds the v4 24-byte `StreamAbort` payload.
+///
+/// The encoder appends `abort_lsn` and `abort_time` only from protocol v4, which
+/// is exactly the 24-byte body later versions require.
+pub fn stream_abort(
+  xid: u32,
+  subxid: u32,
+  abort_lsn: u64,
+  abort_time: i64,
+) -> PgOutputMsg<'static> {
+  PgOutputMsg::StreamAbort {
+    xid,
+    subxid,
+    abort_lsn: Some(abort_lsn),
+    abort_time: Some(abort_time),
+  }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "anydb_tuple"
+description = "TiKV row v2, comparable datum, vector and logical key codecs"
+keywords = ["database", "codec", "tikv", "postgresql"]
+categories = ["database", "encoding", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast = "1.5.6"
+anydb_base.workspace = true
+smallvec = "1.16.6"
+thiserror = "2.0.21"

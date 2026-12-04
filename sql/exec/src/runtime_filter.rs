@@ -1,0 +1,474 @@
+//! Static hash-join runtime filter over immutable build keys.
+//!
+//! Both the build side and the probe side pass through [`canonical_hash`], so
+//! the two ends share one hash domain. The filter has one-sided error only: a
+//! `false` answer proves absence and may skip the probe, while `true` must fall
+//! through to the exact hash bucket. SQL `NULL` never enters an equi-join
+//! filter, and a build side containing `NULL` disables `NOT IN` short-circuiting.
+
+use core::{iter::repeat_n, str::from_utf8};
+
+use anydb_base::{JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, OwnedDatum, PgNumeric, SqlType};
+use xor_filter::{
+  Bf8, Bf8Ref, Error as XorError, FastLocalBloom, FastLocalBloomRef, RangeDigestRef,
+  Result as XorResult, Scratch,
+};
+
+/// Builds at or below this key count use a single-pass cache-line Bloom.
+pub const MAX_BLOOM_KEY_CNT: usize = 65_536;
+
+/// Blob tag of a [`FastLocalBloom`].
+pub const BLOB_BLOOM: u8 = 1;
+/// Blob tag of a `Bf8`.
+pub const BLOB_BF8: u8 = 2;
+/// Blob tag of a sorted-run `RangeDigest`.
+pub const BLOB_RANGE: u8 = 3;
+
+/// Owned filter body.
+enum FilterBody {
+  Bloom(FastLocalBloom),
+  Bf8(Bf8),
+}
+
+/// Canonical byte encoding of one key under its common join type.
+///
+/// `None` means SQL `NULL`, which never enters an equi-join filter.
+pub fn canonical_encode(key: &OwnedDatum, ty: SqlType) -> Option<Vec<u8>> {
+  let mut out = Vec::with_capacity(16);
+  match key {
+    OwnedDatum::Null => return None,
+    OwnedDatum::Bool(value) => {
+      out.push(0x10);
+      out.push(u8::from(*value));
+    }
+    OwnedDatum::Int1(value) => encode_signed(&mut out, i128::from(*value)),
+    OwnedDatum::Int2(value) => encode_signed(&mut out, i128::from(*value)),
+    OwnedDatum::Int4(value) => encode_signed(&mut out, i128::from(*value)),
+    OwnedDatum::Int8(value) => encode_signed(&mut out, i128::from(*value)),
+    OwnedDatum::Int128(value) => encode_signed(&mut out, *value),
+    OwnedDatum::Uint1(value) => encode_unsigned(&mut out, u128::from(*value)),
+    OwnedDatum::Uint2(value) => encode_unsigned(&mut out, u128::from(*value)),
+    OwnedDatum::Uint4(value) => encode_unsigned(&mut out, u128::from(*value)),
+    OwnedDatum::Uint8(value) => encode_unsigned(&mut out, u128::from(*value)),
+    OwnedDatum::Uint128(value) => encode_unsigned(&mut out, *value),
+    OwnedDatum::Float4(value) => encode_float(&mut out, f64::from(*value)),
+    OwnedDatum::Float8(value) => encode_float(&mut out, *value),
+    OwnedDatum::Text(text) => {
+      let raw = text.as_bytes();
+      if ty == SqlType::Bpchar || ty == SqlType::Char {
+        let end = raw
+          .iter()
+          .rposition(|byte| *byte != b' ')
+          .map_or(0, |index| index + 1);
+        out.extend_from_slice(&raw[..end]);
+      } else {
+        out.extend_from_slice(raw);
+      }
+    }
+    OwnedDatum::Bytea(raw) => out.extend_from_slice(raw),
+    OwnedDatum::Uuid(value) => out.extend_from_slice(value.as_bytes()),
+    OwnedDatum::Timestamp(value) => {
+      out.extend_from_slice(&value.as_second().to_be_bytes());
+      out.extend_from_slice(&value.subsec_nanosecond().to_be_bytes());
+    }
+    OwnedDatum::Date(value) => out.extend_from_slice(&value.to_be_bytes()),
+    OwnedDatum::Time(value) => out.extend_from_slice(&value.to_be_bytes()),
+    OwnedDatum::TimeTz(value, offset) => {
+      out.extend_from_slice(&value.to_be_bytes());
+      out.extend_from_slice(&offset.to_be_bytes());
+    }
+    OwnedDatum::Interval(value) => {
+      out.extend_from_slice(&value.month.to_be_bytes());
+      out.extend_from_slice(&value.day.to_be_bytes());
+      out.extend_from_slice(&value.micro.to_be_bytes());
+    }
+    OwnedDatum::Vector(value) => {
+      for element in value {
+        let bits = if *element == 0.0 {
+          0.0_f32.to_bits()
+        } else {
+          element.to_bits()
+        };
+        out.extend_from_slice(&bits.to_be_bytes());
+      }
+    }
+    OwnedDatum::Oid(value) => out.extend_from_slice(&value.to_be_bytes()),
+    OwnedDatum::Jsonb(raw) => {
+      if let Some(doc) = JsonbRef::from_bytes(raw) {
+        encode_canonical_jsonb_ref(doc, &mut out);
+      } else if let Ok(doc) = JsonbDoc::from_json_bytes(raw) {
+        encode_canonical_jsonb_ref(doc.as_ref(), &mut out);
+      } else {
+        out.extend_from_slice(raw);
+      }
+    }
+    OwnedDatum::Inet(value) => out.extend_from_slice(value.to_string().as_bytes()),
+    OwnedDatum::Numeric(value) => match value {
+      PgNumeric::NaN => out.extend_from_slice(b"\x01NaN"),
+      PgNumeric::Infinity => out.extend_from_slice(b"\x02+Inf"),
+      PgNumeric::NegInfinity => out.extend_from_slice(b"\x03-Inf"),
+      PgNumeric::Small { .. } | PgNumeric::Big(_) => {
+        out.push(0x00);
+        if let Some(decimal) = value.to_big_decimal() {
+          out.extend_from_slice(decimal.normalized().to_string().as_bytes());
+        }
+      }
+    },
+    OwnedDatum::Array(value) => out.extend_from_slice(value.as_bytes()),
+  }
+  Some(out)
+}
+
+/// Canonical hash shared by the build and probe sides.
+pub fn canonical_hash(key: &OwnedDatum, ty: SqlType) -> Option<u64> {
+  canonical_encode(key, ty).map(|raw| ihash::hash64(&raw))
+}
+
+fn encode_canonical_jsonb_ref(doc: JsonbRef<'_>, out: &mut Vec<u8>) {
+  match doc.kind() {
+    JsonbKind::Array => {
+      let cnt = doc.array_len().unwrap_or(0);
+      out.push(0x05);
+      out.extend_from_slice(&(cnt as u32).to_be_bytes());
+      for idx in 0..cnt {
+        if let Some(elem) = doc.get_index(idx as i64) {
+          encode_canonical_jsonb_val(elem, out);
+        }
+      }
+    }
+    JsonbKind::Object => {
+      let cnt = doc.object_len().unwrap_or(0);
+      out.push(0x06);
+      out.extend_from_slice(&(cnt as u32).to_be_bytes());
+      for idx in 0..cnt {
+        if let Some((key, val)) = doc.object_pair(idx) {
+          out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+          out.extend_from_slice(key.as_bytes());
+          encode_canonical_jsonb_val(val, out);
+        }
+      }
+    }
+    _ => {
+      if let Some(val) = doc.navigate_path(&[]) {
+        encode_canonical_jsonb_val(val, out);
+      }
+    }
+  }
+}
+
+fn encode_canonical_jsonb_val(val: JsonbValRef<'_>, out: &mut Vec<u8>) {
+  if let Some(sub) = val.as_container() {
+    encode_canonical_jsonb_ref(sub, out);
+    return;
+  }
+  match val.kind() {
+    JsonbKind::Null => out.push(0x00),
+    JsonbKind::Bool => {
+      out.push(if val.as_bool() == Some(true) {
+        0x02
+      } else {
+        0x01
+      });
+    }
+    JsonbKind::String => {
+      out.push(0x04);
+      let text = val.as_str().unwrap_or("");
+      out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+      out.extend_from_slice(text.as_bytes());
+    }
+    JsonbKind::Number => {
+      out.push(0x03);
+      if let Some(i) = val.as_i64() {
+        let dec = PgNumeric::from(i).to_big_decimal();
+        if let Some(d) = dec {
+          out.extend_from_slice(d.normalized().to_string().as_bytes());
+        }
+      } else {
+        let mut tmp = Vec::new();
+        val.write_json(&mut tmp);
+        if let Ok(text) = from_utf8(&tmp)
+          && let Ok(num) = text.parse::<PgNumeric>()
+          && let Some(d) = num.to_big_decimal()
+        {
+          out.extend_from_slice(d.normalized().to_string().as_bytes());
+        }
+      }
+    }
+    JsonbKind::Array | JsonbKind::Object => {}
+  }
+}
+
+/// One static runtime filter with a safe fallback chain.
+pub struct RuntimeFilter {
+  body: Option<FilterBody>,
+  enabled: bool,
+  build_has_null: bool,
+}
+
+impl RuntimeFilter {
+  /// Builds a filter, silently degrading when construction fails.
+  ///
+  /// A non-binary collation disables the filter because equal strings may then
+  /// have different bytes. Duplicate and unsorted hashes are accepted.
+  pub fn build(key_li: &[OwnedDatum], ty: SqlType, collation_is_binary: bool) -> Self {
+    Self::build_with_null(key_li, ty, collation_is_binary, false)
+  }
+
+  /// Builds a filter while recording whether the build side contained `NULL`.
+  pub fn build_with_null(
+    key_li: &[OwnedDatum],
+    ty: SqlType,
+    collation_is_binary: bool,
+    build_has_null: bool,
+  ) -> Self {
+    if !collation_is_binary {
+      return Self {
+        body: None,
+        enabled: false,
+        build_has_null,
+      };
+    }
+    let hash_li: Vec<u64> = key_li
+      .iter()
+      .filter_map(|key| canonical_hash(key, ty))
+      .collect();
+    if hash_li.is_empty() {
+      return Self {
+        body: None,
+        enabled: false,
+        build_has_null,
+      };
+    }
+    let body = if hash_li.len() <= MAX_BLOOM_KEY_CNT {
+      FastLocalBloom::from_hashes(&hash_li)
+        .ok()
+        .map(FilterBody::Bloom)
+        .or_else(|| bf8_from_hash_li(&hash_li).map(FilterBody::Bf8))
+    } else {
+      bf8_from_hash_li(&hash_li).map(FilterBody::Bf8).or_else(|| {
+        FastLocalBloom::from_hashes(&hash_li)
+          .ok()
+          .map(FilterBody::Bloom)
+      })
+    };
+    Self {
+      enabled: body.is_some(),
+      body,
+      build_has_null,
+    }
+  }
+
+  /// Whether the filter can reject candidates safely.
+  pub const fn is_enabled(&self) -> bool {
+    self.enabled
+  }
+
+  /// Whether the build side held SQL `NULL`.
+  pub const fn build_has_null(&self) -> bool {
+    self.build_has_null
+  }
+
+  /// Whether an `ANTI`/`NOT IN` probe must skip the filter entirely.
+  ///
+  /// When the build side contains `NULL`, the negation is never definitely
+  /// true, so no probe may be short-circuited.
+  pub const fn forbids_anti_shortcut(&self) -> bool {
+    self.build_has_null
+  }
+
+  /// Probes one canonical key.
+  ///
+  /// `false` proves absence; `true` may be a false positive and must be
+  /// verified against the exact hash bucket.
+  pub fn may_contain(&self, key: &OwnedDatum, ty: SqlType) -> bool {
+    let Some(hash) = canonical_hash(key, ty) else {
+      return true;
+    };
+    match &self.body {
+      Some(FilterBody::Bloom(filter)) => filter.contains(hash),
+      Some(FilterBody::Bf8(filter)) => filter.contains(hash),
+      None => true,
+    }
+  }
+
+  /// Batch probe; only enabled filters fill `out`.
+  pub fn may_contain_batch(&self, hash_li: &[u64], out: &mut Vec<bool>) {
+    out.clear();
+    match &self.body {
+      Some(FilterBody::Bloom(filter)) => {
+        out.extend(hash_li.iter().map(|hash| filter.contains(*hash)));
+      }
+      Some(FilterBody::Bf8(filter)) => out.extend(filter.contains_batch_vec(hash_li)),
+      None => out.extend(repeat_n(true, hash_li.len())),
+    }
+  }
+
+  /// Selects the exact probe for an `ANTI`/`NOT IN` operator.
+  pub fn may_skip_anti(&self, key: &OwnedDatum, ty: SqlType) -> bool {
+    !self.forbids_anti_shortcut() && !self.may_contain(key, ty)
+  }
+
+  /// Serializes the filter for one sealed spill run.
+  pub fn to_blob(&self) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    match &self.body {
+      Some(FilterBody::Bloom(filter)) => {
+        let desc = filter.desc();
+        out.push(BLOB_BLOOM);
+        out.extend_from_slice(&desc.seed.to_le_bytes());
+        out.extend_from_slice(&desc.block_n.to_le_bytes());
+        let data = filter.as_bytes();
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+      }
+      Some(FilterBody::Bf8(filter)) => {
+        let desc = filter.desc();
+        out.push(BLOB_BF8);
+        out.extend_from_slice(&(filter.len() as u32).to_le_bytes());
+        out.extend_from_slice(&desc.seed.to_le_bytes());
+        out.extend_from_slice(&desc.seg_len.to_le_bytes());
+        out.extend_from_slice(&desc.seg_count_len.to_le_bytes());
+        out.extend_from_slice(&(filter.bytes() as u32).to_le_bytes());
+        out.extend_from_slice(filter.fingerprint_li());
+      }
+      None => return None,
+    }
+    Some(out)
+  }
+}
+
+/// Builds an 8-bit binary-fuse filter from unordered hashes.
+fn bf8_from_hash_li(hash_li: &[u64]) -> Option<Bf8> {
+  let mut sorted = hash_li.to_vec();
+  sorted.sort_unstable();
+  sorted.dedup();
+  let mut scratch = Scratch::new();
+  match Bf8::from_sorted_hashes_with(&mut scratch, &sorted) {
+    Ok(filter) => Some(filter),
+    Err(XorError::BuildFailed | XorError::TooLarge | XorError::NotSorted) => None,
+    Err(_) => None,
+  }
+}
+
+/// Probes a serialized filter blob; `None` means the blob is unusable.
+///
+/// The caller must verify the enclosing CRC32 first: the borrowed `Ref` types
+/// validate layout only, not fingerprint integrity.
+pub fn probe_blob(blob: &[u8], hash: u64) -> Option<bool> {
+  let tag = *blob.first()?;
+  let rest = blob.get(1..)?;
+  match tag {
+    BLOB_BLOOM => {
+      let seed = read_u64(rest, 0)?;
+      let block_n = read_u32(rest, 8)?;
+      let len = read_u32(rest, 12)? as usize;
+      let data = rest.get(16..16 + len)?;
+      let filter = FastLocalBloomRef::from_parts(seed, block_n, data).ok()?;
+      Some(filter.contains(hash))
+    }
+    BLOB_BF8 => {
+      let n = read_u32(rest, 0)?;
+      let seed = read_u64(rest, 4)?;
+      let seg_len = read_u32(rest, 12)?;
+      let seg_count_len = read_u32(rest, 16)?;
+      let len = read_u32(rest, 20)? as usize;
+      let data = rest.get(24..24 + len)?;
+      let filter = Bf8Ref::from_parts(n, seed, seg_len, seg_count_len, data).ok()?;
+      Some(filter.contains(hash))
+    }
+    _ => None,
+  }
+}
+
+/// Probes a serialized sorted-run digest with one memcomparable key prefix.
+pub fn probe_range_blob(blob: &[u8], key: &[u8]) -> Option<bool> {
+  if *blob.first()? != BLOB_RANGE {
+    return None;
+  }
+  let rest = blob.get(1..)?;
+  let max_len = *rest.first()?;
+  let seed = read_u64(rest, 1)?;
+  let block_n = read_u32(rest, 9)?;
+  let len = read_u32(rest, 13)? as usize;
+  let data = rest.get(17..17 + len)?;
+  let digest = RangeDigestRef::from_parts(seed, block_n, max_len, data).ok()?;
+  Some(digest.contains_prefix(key))
+}
+
+/// Serializes a sorted-run digest for one sealed spill run.
+pub fn range_blob(digest: &xor_filter::RangeDigest) -> Vec<u8> {
+  let desc = digest.desc();
+  let data = digest.as_bytes();
+  let mut out = Vec::with_capacity(17 + data.len());
+  out.push(BLOB_RANGE);
+  out.push(digest.max_len());
+  out.extend_from_slice(&desc.seed.to_le_bytes());
+  out.extend_from_slice(&desc.block_n.to_le_bytes());
+  out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+  out.extend_from_slice(data);
+  out
+}
+
+fn read_u32(raw: &[u8], offset: usize) -> Option<u32> {
+  raw
+    .get(offset..offset + 4)
+    .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+    .map(u32::from_le_bytes)
+}
+
+fn read_u64(raw: &[u8], offset: usize) -> Option<u64> {
+  raw
+    .get(offset..offset + 8)
+    .and_then(|slice| <[u8; 8]>::try_from(slice).ok())
+    .map(u64::from_le_bytes)
+}
+
+/// Convenience for callers that only need a boolean answer from a build list.
+pub fn may_contain_key(key_li: &[OwnedDatum], probe: &OwnedDatum, ty: SqlType) -> bool {
+  RuntimeFilter::build(key_li, ty, true).may_contain(probe, ty)
+}
+
+/// Unused-result guard that keeps the dependency surface explicit.
+pub fn xor_error_is_soft(error: &XorError) -> bool {
+  matches!(
+    error,
+    XorError::BuildFailed | XorError::TooLarge | XorError::NotSorted
+  )
+}
+
+/// Keeps the result alias reachable for callers building filters directly.
+pub type XorBuildResult<T> = XorResult<T>;
+
+/// Integer key domain shared by every signed and unsigned width.
+///
+/// A non-negative signed value and an unsigned value of the same magnitude
+/// encode identically, matching [`crate::expr::cmp_datum`].
+fn encode_signed(out: &mut Vec<u8>, value: i128) {
+  out.push(0x11);
+  if value < 0 {
+    out.push(0);
+    out.extend_from_slice(&value.unsigned_abs().to_be_bytes());
+  } else {
+    out.push(1);
+    out.extend_from_slice(&(value as u128).to_be_bytes());
+  }
+}
+
+fn encode_unsigned(out: &mut Vec<u8>, value: u128) {
+  out.push(0x11);
+  out.push(1);
+  out.extend_from_slice(&value.to_be_bytes());
+}
+
+/// Floating key domain; `float4` and `float8` widen to the same `f64` bits.
+fn encode_float(out: &mut Vec<u8>, value: f64) {
+  out.push(0x12);
+  let bits = if value == 0.0 {
+    0.0_f64.to_bits()
+  } else if value.is_nan() {
+    f64::NAN.to_bits()
+  } else {
+    value.to_bits()
+  };
+  out.extend_from_slice(&bits.to_be_bytes());
+}

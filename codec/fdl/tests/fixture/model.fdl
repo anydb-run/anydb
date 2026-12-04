@@ -1,0 +1,52 @@
+// Complex Fory schema covering nested messages, unions, enums and modifiers.
+package demo.models alias demo_v1;
+
+import "common/types.fdl";
+
+option java_package = "com.example.demo";
+option enable_auto_type_id = true;
+
+enum Status [id = 100] {
+  PENDING = 0;
+  ACTIVE = 1;
+  DONE = 2;
+}
+
+message Address [id = 101] {
+  string street = 1;
+  optional string city = 2;
+}
+
+message User [id = 200] {
+  message Phone [id = 201] {
+    string number = 1;
+    Status kind = 2;
+  }
+
+  int64 id = 1;
+  string name = 2;
+  optional string email = 3;
+  Status status = 4;
+  Address address = 5;
+  ref Address primary_address = 6;
+  list<Address> address_li = 7;
+  list<optional string> alias_li = 8;
+  map<string, Address> address_by_name = 9;
+  optional ref User manager = 10;
+  repeated string tag = 11;
+  bytes blob = 12;
+  uuid uid = 13;
+  timestamp created_at = 14;
+  Phone phone = 15;
+  list<Phone> phone_li = 16;
+  f32 score = 17;
+  u128 big = 18;
+  i128 small = 19;
+}
+
+union Shape [id = 102] {
+  Address address = 1;
+  Status status = 2;
+  string label = 3;
+  optional Address maybe = 4;
+}

@@ -1,0 +1,29 @@
+[package]
+name = "anydb_parser"
+description = "PostgreSQL 19 lexer, AST arena and DML/DDL parser"
+keywords = ["postgresql", "sql-parser", "lexer", "ast"]
+categories = ["database", "parser-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hipstr = "0.8.2"
+memchr = "2.8.3"
+anydb_base.workspace = true
+phf = { version = "0.14.0", features = ["macros"] }
+smallvec = "1.16.6"
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+ctor = "1.0.14"
+log_init = "0.1.40"
+serde = { version = "1", features = ["derive"] }
+sonic-rs = "0.5.12"

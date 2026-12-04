@@ -1,0 +1,482 @@
+//! `core/expr` pushdown policy and `kv/tikv` compiler parity.
+//!
+//! Every expression the optimizer may mark `ExactPushable` or `GuardPushable`
+//! must lower to a well-formed TiPB expression; otherwise a plan accepted by
+//! the splitter would fail inside `CoprClient::execute`.
+
+use std::error::Error;
+
+use anydb_base::SqlType;
+use anydb_expr::{
+  BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, TiKvPushdownPolicy, UnaryOp,
+  is_tikv_pushable,
+};
+use anydb_kv::compile_expr_ir;
+use anydb_kv_proto::tipb::ScalarFuncSig;
+
+/// Asserts the classifier accepts the expression and the compiler lowers it.
+fn assert_pushable(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId, col_li: &[ColumnHint]) {
+  let ir = ExprIr::new(node_li, arg_li);
+  let hint = SchemaHint::new(col_li, &[]);
+  let policy = is_tikv_pushable(&ir, root, &hint);
+  assert!(
+    !matches!(policy, TiKvPushdownPolicy::LocalOnly),
+    "classifier rejected a pushable expression: {node_li:?}"
+  );
+  assert!(
+    compile_expr_ir(&ir, root, &hint).is_ok(),
+    "compiler rejected {policy:?} expression: {node_li:?}"
+  );
+}
+
+/// Asserts the compiler lowers a pushable expression to `sig`.
+fn assert_signature(
+  node_li: &[ExprNode],
+  arg_li: &[ExprId],
+  root: ExprId,
+  col_li: &[ColumnHint],
+  sig: ScalarFuncSig,
+) {
+  let ir = ExprIr::new(node_li, arg_li);
+  let hint = SchemaHint::new(col_li, &[]);
+  assert!(
+    !is_tikv_pushable(&ir, root, &hint).is_local(),
+    "classifier rejected a pushable expression: {node_li:?}"
+  );
+  let compiled = compile_expr_ir(&ir, root, &hint);
+  assert!(
+    compiled.as_ref().is_ok_and(|expr| expr.sig == sig as i32),
+    "compiler did not lower to {sig:?}: {compiled:?}"
+  );
+}
+
+/// Asserts the classifier keeps an expression local.
+fn assert_local(node_li: &[ExprNode], root: ExprId, col_li: &[ColumnHint]) {
+  let ir = ExprIr::from_node_li(node_li);
+  let hint = SchemaHint::new(col_li, &[]);
+  assert!(
+    is_tikv_pushable(&ir, root, &hint).is_local(),
+    "classifier accepted a local-only expression: {node_li:?}"
+  );
+}
+
+#[test]
+fn every_pushable_literal_lowers_to_tipb() {
+  let int_hint = [ColumnHint::new(SqlType::Int4)];
+  let literal_li = [
+    ExprNode::Null,
+    ExprNode::Bool(true),
+    ExprNode::Int1(-1),
+    ExprNode::Int2(2),
+    ExprNode::Int4(3),
+    ExprNode::Int8(4),
+    ExprNode::Uint1(5),
+    ExprNode::Uint2(6),
+    ExprNode::Uint4(7),
+    ExprNode::Uint8(8),
+    ExprNode::Float4(1.5),
+    ExprNode::Float8(-2.5),
+  ];
+  for node in &literal_li {
+    let node_li = [node.clone()];
+    assert_pushable(&node_li, &[], ExprId(0), &int_hint);
+  }
+  let text = [ExprNode::Text("hi")];
+  assert_pushable(&text, &[], ExprId(0), &int_hint);
+  let byte_li = [ExprNode::Bytea(&[1, 2, 3])];
+  assert_pushable(&byte_li, &[], ExprId(0), &int_hint);
+}
+
+#[test]
+fn local_only_literal_stays_local() {
+  let int_hint = [ColumnHint::new(SqlType::Int4)];
+  let int128 = [ExprNode::Int128(1)];
+  assert_local(&int128, ExprId(0), &int_hint);
+  let uint128 = [ExprNode::Uint128(1)];
+  assert_local(&uint128, ExprId(0), &int_hint);
+  let uuid = [ExprNode::Uuid([0_u8; 16])];
+  assert_local(&uuid, ExprId(0), &int_hint);
+  let param = [ExprNode::Param(0)];
+  let param_hint = [ColumnHint::new(SqlType::Int4)];
+  let ir = ExprIr::from_node_li(&param);
+  assert!(is_tikv_pushable(&ir, ExprId(0), &SchemaHint::new(&param_hint, &[])).is_local());
+}
+
+#[test]
+fn every_pushable_column_kind_lowers_to_tipb() {
+  let hint_li = [
+    SqlType::Bool,
+    SqlType::Int1,
+    SqlType::Int2,
+    SqlType::Int4,
+    SqlType::Int8,
+    SqlType::Uint1,
+    SqlType::Uint2,
+    SqlType::Uint4,
+    SqlType::Uint8,
+    SqlType::Float4,
+    SqlType::Float8,
+    SqlType::Text,
+    SqlType::Varchar,
+    SqlType::Char,
+    SqlType::Name,
+    SqlType::Bytea,
+    SqlType::Uuid,
+    SqlType::Date,
+    SqlType::Time,
+    SqlType::Timestamp,
+    SqlType::TimestampTz,
+    SqlType::Numeric,
+    SqlType::Vector,
+  ];
+  for kind in hint_li {
+    let hint = if kind == SqlType::Numeric {
+      ColumnHint::numeric(38)
+    } else {
+      ColumnHint::new(kind)
+    };
+    let col_li = [hint];
+    let node_li = [ExprNode::Column(0)];
+    assert_pushable(&node_li, &[], ExprId(0), &col_li);
+  }
+}
+
+#[test]
+fn unary_and_predicate_node_lowers_to_tipb() {
+  let int_hint = [ColumnHint::new(SqlType::Int4)];
+  let real_hint = [ColumnHint::new(SqlType::Float8)];
+  let uint_hint = [ColumnHint::new(SqlType::Uint8)];
+  for op in [
+    UnaryOp::Not,
+    UnaryOp::Neg,
+    UnaryOp::Abs,
+    UnaryOp::BitNot,
+    UnaryOp::IsNull,
+    UnaryOp::IsNotNull,
+    UnaryOp::IsTrue,
+    UnaryOp::IsFalse,
+    UnaryOp::IsUnknown,
+  ] {
+    let node_li = [ExprNode::Column(0), ExprNode::Unary { op, arg: ExprId(0) }];
+    assert_pushable(&node_li, &[], ExprId(1), &int_hint);
+  }
+  for op in [UnaryOp::Neg, UnaryOp::Abs] {
+    let node_li = [ExprNode::Column(0), ExprNode::Unary { op, arg: ExprId(0) }];
+    assert_pushable(&node_li, &[], ExprId(1), &real_hint);
+  }
+  let abs = [
+    ExprNode::Column(0),
+    ExprNode::Unary {
+      op: UnaryOp::Abs,
+      arg: ExprId(0),
+    },
+  ];
+  assert_pushable(&abs, &[], ExprId(1), &uint_hint);
+}
+
+#[test]
+fn comparison_lower_to_typed_signature() {
+  let group_li = [
+    vec![
+      ColumnHint::new(SqlType::Int4),
+      ColumnHint::new(SqlType::Int8),
+      ColumnHint::new(SqlType::Uint4),
+      ColumnHint::new(SqlType::Float8),
+      ColumnHint::new(SqlType::Text),
+      ColumnHint::new(SqlType::Bytea),
+      ColumnHint::new(SqlType::Date),
+    ],
+    vec![
+      ColumnHint::new(SqlType::Uint8),
+      ColumnHint::new(SqlType::Float4),
+    ],
+  ];
+  for group in group_li {
+    for hint in group {
+      for op in [
+        BinaryOp::Eq,
+        BinaryOp::Ne,
+        BinaryOp::Lt,
+        BinaryOp::Le,
+        BinaryOp::Gt,
+        BinaryOp::Ge,
+      ] {
+        let node_li = [
+          ExprNode::Column(0),
+          ExprNode::Column(1),
+          ExprNode::Binary {
+            op,
+            left: ExprId(0),
+            right: ExprId(1),
+          },
+        ];
+        let col_li = [hint, hint];
+        assert_pushable(&node_li, &[], ExprId(2), &col_li);
+      }
+    }
+  }
+}
+
+#[test]
+fn arithmetic_bitwise_and_text_lower_to_tipb() {
+  for kind in [
+    SqlType::Int4,
+    SqlType::Uint8,
+    SqlType::Float8,
+    SqlType::Numeric,
+  ] {
+    let hint = if kind == SqlType::Numeric {
+      ColumnHint::numeric(38)
+    } else {
+      ColumnHint::new(kind)
+    };
+    for op in [
+      BinaryOp::Add,
+      BinaryOp::Sub,
+      BinaryOp::Mul,
+      BinaryOp::Div,
+      BinaryOp::Mod,
+    ] {
+      let node_li = [
+        ExprNode::Column(0),
+        ExprNode::Column(1),
+        ExprNode::Binary {
+          op,
+          left: ExprId(0),
+          right: ExprId(1),
+        },
+      ];
+      assert_pushable(&node_li, &[], ExprId(2), &[hint, hint]);
+    }
+  }
+  let int_hint = ColumnHint::new(SqlType::Int4);
+  for op in [
+    BinaryOp::BitAnd,
+    BinaryOp::BitOr,
+    BinaryOp::BitXor,
+    BinaryOp::Shl,
+    BinaryOp::Shr,
+  ] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Column(1),
+      ExprNode::Binary {
+        op,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    assert_pushable(&node_li, &[], ExprId(2), &[int_hint, int_hint]);
+  }
+  let text_hint = ColumnHint::new(SqlType::Text);
+  let like = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Like,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert_pushable(&like, &[], ExprId(2), &[text_hint, text_hint]);
+  let concat = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Concat,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert_pushable(&concat, &[], ExprId(2), &[text_hint, text_hint]);
+}
+
+#[test]
+fn logical_case_coalesce_nullif_and_distinct_lower_to_tipb() {
+  let int_hint = [ColumnHint::new(SqlType::Int4)];
+  let bool_hint = [ColumnHint::new(SqlType::Bool)];
+  let and = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::And(ExprId(0), ExprId(1)),
+  ];
+  assert_pushable(&and, &[], ExprId(2), &[bool_hint[0], bool_hint[0]]);
+  let or = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Or(ExprId(0), ExprId(1)),
+  ];
+  assert_pushable(&or, &[], ExprId(2), &[bool_hint[0], bool_hint[0]]);
+  let not = [ExprNode::Column(0), ExprNode::Not(ExprId(0))];
+  assert_pushable(&not, &[], ExprId(1), &bool_hint);
+
+  let case = [
+    ExprNode::Column(0),
+    ExprNode::Int4(7),
+    ExprNode::Case {
+      when_li: 0..2,
+      default: ExprId(1),
+    },
+  ];
+  let case_arg = [ExprId(0), ExprId(1)];
+  assert_pushable(&case, &case_arg, ExprId(2), &int_hint);
+
+  let coalesce = [
+    ExprNode::Column(0),
+    ExprNode::Column(0),
+    ExprNode::Coalesce(0..2),
+  ];
+  let coalesce_arg = [ExprId(0), ExprId(1)];
+  assert_pushable(&coalesce, &coalesce_arg, ExprId(2), &int_hint);
+
+  let nullif = [
+    ExprNode::Column(0),
+    ExprNode::Column(0),
+    ExprNode::NullIf(ExprId(0), ExprId(1)),
+  ];
+  assert_pushable(&nullif, &[], ExprId(2), &int_hint);
+
+  for negated in [false, true] {
+    let distinct = [
+      ExprNode::Column(0),
+      ExprNode::Column(1),
+      ExprNode::IsDistinct {
+        left: ExprId(0),
+        right: ExprId(1),
+        negated,
+      },
+    ];
+    assert_pushable(&distinct, &[], ExprId(2), &[int_hint[0], int_hint[0]]);
+  }
+}
+
+#[test]
+fn cast_and_vector_func_lower_to_tipb() {
+  let int_hint = [ColumnHint::new(SqlType::Int4)];
+  for to in [SqlType::Int8, SqlType::Float8, SqlType::Numeric] {
+    let node_li = [ExprNode::Column(0), ExprNode::Cast { arg: ExprId(0), to }];
+    assert_pushable(&node_li, &[], ExprId(1), &int_hint);
+  }
+  let real_hint = [ColumnHint::new(SqlType::Float8)];
+  let cast = [
+    ExprNode::Column(0),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Float4,
+    },
+  ];
+  assert_pushable(&cast, &[], ExprId(1), &real_hint);
+
+  let vector_hint = [
+    ColumnHint::new(SqlType::Vector),
+    ColumnHint::new(SqlType::Vector),
+  ];
+  for func in [
+    FuncId::VecL1Distance,
+    FuncId::VecL2Distance,
+    FuncId::VecCosineDistance,
+    FuncId::VecNegativeInnerProduct,
+  ] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Column(1),
+      ExprNode::FuncCall {
+        id: func,
+        arg_li: 0..2,
+      },
+    ];
+    let arg_li = [ExprId(0), ExprId(1)];
+    assert_pushable(&node_li, &arg_li, ExprId(2), &vector_hint);
+  }
+  for func in [FuncId::VecL2Norm, FuncId::VecDims] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::FuncCall {
+        id: func,
+        arg_li: 0..1,
+      },
+    ];
+    let arg_li = [ExprId(0)];
+    assert_pushable(&node_li, &arg_li, ExprId(1), &vector_hint[..1]);
+  }
+}
+
+#[test]
+fn is_distinct_negation_matches_sql() -> Result<(), Box<dyn Error>> {
+  let int_hint = [
+    ColumnHint::new(SqlType::Int4),
+    ColumnHint::new(SqlType::Int4),
+  ];
+  let hint = SchemaHint::new(&int_hint, &[]);
+  for negated in [false, true] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Column(1),
+      ExprNode::IsDistinct {
+        left: ExprId(0),
+        right: ExprId(1),
+        negated,
+      },
+    ];
+    let ir = ExprIr::from_node_li(&node_li);
+    assert!(!is_tikv_pushable(&ir, ExprId(2), &hint).is_local());
+    let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+    if negated {
+      // IS NOT DISTINCT FROM keeps the raw NULL-safe equality result.
+      assert_eq!(expr.sig, ScalarFuncSig::NullEqint as i32);
+    } else {
+      // IS DISTINCT FROM negates the equality result.
+      assert_eq!(expr.sig, ScalarFuncSig::UnaryNotInt as i32);
+      assert_eq!(
+        expr.child_li.first().map(|child| child.sig),
+        Some(ScalarFuncSig::NullEqint as i32)
+      );
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn mixed_numeric_operand_lowers_to_wider_signature() {
+  let real_hint = [ColumnHint::new(SqlType::Float8)];
+  let equal = [
+    ExprNode::Int4(1),
+    ExprNode::Column(0),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert_signature(&equal, &[], ExprId(2), &real_hint, ScalarFuncSig::Eqreal);
+
+  let add = [
+    ExprNode::Int4(1),
+    ExprNode::Column(0),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert_signature(&add, &[], ExprId(2), &real_hint, ScalarFuncSig::PlusReal);
+
+  let bool_hint = [ColumnHint::new(SqlType::Bool)];
+  let case = [
+    ExprNode::Column(0),
+    ExprNode::Float8(1.5),
+    ExprNode::Null,
+    ExprNode::Case {
+      when_li: 0..2,
+      default: ExprId(2),
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  assert_signature(
+    &case,
+    &arg_li,
+    ExprId(3),
+    &bool_hint,
+    ScalarFuncSig::CaseWhenReal,
+  );
+}

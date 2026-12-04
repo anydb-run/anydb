@@ -1,0 +1,34 @@
+[package]
+name = "anydb_grpc"
+description = "Single-core HTTP/2 h2c gRPC engine for TiKV, PD and TiCDC on hio"
+keywords = ["database", "tikv", "grpc", "http2", "single-threaded"]
+categories = ["network-programming", "asynchronous", "database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = [
+  "zlib-rs"
+] }
+hio = { workspace = true, features = ["tcp", "sync", "dns"] }
+hio_buf.workspace = true
+hio_req.workspace = true
+hio_slab.workspace = true
+hio_sync.workspace = true
+ihash = "0.2.4"
+anydb_base.workspace = true
+anydb_kv_proto.workspace = true
+prost = "0.14.6"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock", "tcp", "sync", "dns"] }
+hio_mock.workspace = true
+hio_trait = { workspace = true, features = ["std"] }

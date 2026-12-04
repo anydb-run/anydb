@@ -1,0 +1,354 @@
+//! Primitive readers and writers matching the Fory little-endian and LEB128
+//! wire rules.
+
+use core::str;
+
+use crate::error::{Error, Result};
+
+/// Nanoseconds in one second, the bound of the Xlang unsigned field.
+const NANOS_PER_SECOND: u32 = 1_000_000_000;
+
+/// Appends an unsigned 64-bit LEB128 value.
+///
+/// Values whose top bit is set use Fory's compact nine-byte form: eight
+/// continuation bytes followed by the raw high byte.
+pub fn put_var_u64(out: &mut Vec<u8>, value: u64) {
+  if value < (1 << 63) {
+    let mut rest = value;
+    loop {
+      let byte = (rest & 0x7f) as u8;
+      rest >>= 7;
+      if rest == 0 {
+        out.push(byte);
+        return;
+      }
+      out.push(byte | 0x80);
+    }
+  }
+  for shift in (0..56).step_by(7) {
+    out.push(((value >> shift) as u8 & 0x7f) | 0x80);
+  }
+  out.push((value >> 56) as u8);
+}
+
+/// Appends an unsigned 32-bit LEB128 value.
+#[inline]
+pub fn put_var_u32(out: &mut Vec<u8>, value: u32) {
+  put_var_u64(out, u64::from(value));
+}
+
+/// Appends a ZigZag-encoded signed 32-bit value.
+#[inline]
+pub fn put_var_i32(out: &mut Vec<u8>, value: i32) {
+  let zigzag = ((value as u32) << 1) ^ ((value >> 31) as u32);
+  put_var_u32(out, zigzag);
+}
+
+/// Appends a ZigZag-encoded signed 64-bit value.
+#[inline]
+pub fn put_var_i64(out: &mut Vec<u8>, value: i64) {
+  let zigzag = ((value as u64) << 1) ^ ((value >> 63) as u64);
+  put_var_u64(out, zigzag);
+}
+
+/// Appends a UTF-8 string with Fory's length-and-encoding header.
+pub fn put_str(out: &mut Vec<u8>, value: &str) {
+  let len = value.len() as u64;
+  put_var_u64(out, (len << 2) | 2);
+  out.extend_from_slice(value.as_bytes());
+}
+
+/// Appends a byte sequence with a 32-bit byte length.
+pub fn put_bytes(out: &mut Vec<u8>, value: &[u8]) {
+  put_var_u32(out, value.len() as u32);
+  out.extend_from_slice(value);
+}
+
+/// Appends a Fory timestamp as seconds and nanoseconds.
+pub fn put_timestamp(out: &mut Vec<u8>, seconds: i64, subsec_nanosecond: i32) {
+  // Xlang timestamps carry an unsigned nanosecond field. jiff keeps the
+  // sub-second component signed for pre-epoch instants, so borrow one second
+  // to normalize `-500_000_000` ns into `seconds - 1` plus `500_000_000` ns.
+  let (seconds, nanos) = if subsec_nanosecond < 0 {
+    (
+      seconds - 1,
+      (NANOS_PER_SECOND as i32 + subsec_nanosecond) as u32,
+    )
+  } else {
+    (seconds, subsec_nanosecond as u32)
+  };
+  out.extend_from_slice(&seconds.to_le_bytes());
+  out.extend_from_slice(&nanos.to_le_bytes());
+}
+
+/// A cursor over an encoded Fory payload.
+#[derive(Debug, Clone)]
+pub struct Reader<'a> {
+  buf: &'a [u8],
+  pos: usize,
+}
+
+impl<'a> Reader<'a> {
+  /// Wraps a byte slice at position zero.
+  #[inline]
+  pub const fn new(buf: &'a [u8]) -> Self {
+    Self { buf, pos: 0 }
+  }
+
+  /// Current byte offset.
+  #[inline]
+  pub const fn position(&self) -> usize {
+    self.pos
+  }
+
+  /// Number of unread bytes.
+  #[inline]
+  pub const fn remaining(&self) -> usize {
+    self.buf.len() - self.pos
+  }
+
+  /// Whether the cursor reached the end.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.pos == self.buf.len()
+  }
+
+  /// Borrows the unread bytes.
+  #[inline]
+  pub fn rest(&self) -> &'a [u8] {
+    &self.buf[self.pos..]
+  }
+
+  /// Borrows bytes between two absolute offsets.
+  #[inline]
+  pub fn range(&self, start: usize, end: usize) -> Result<&'a [u8]> {
+    self
+      .buf
+      .get(start..end)
+      .ok_or(Error::Corrupt("slice range is out of bounds"))
+  }
+
+  /// Advances by `len` bytes and borrows them.
+  #[inline]
+  pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+    let end = self
+      .pos
+      .checked_add(len)
+      .ok_or(Error::Corrupt("read length overflows"))?;
+    let bytes = self
+      .buf
+      .get(self.pos..end)
+      .ok_or(Error::Corrupt("payload is truncated"))?;
+    self.pos = end;
+    Ok(bytes)
+  }
+
+  /// Skips `len` bytes.
+  #[inline]
+  pub fn skip(&mut self, len: usize) -> Result<()> {
+    self.take(len).map(|_| ())
+  }
+
+  /// Reads one byte.
+  #[inline]
+  pub fn read_u8(&mut self) -> Result<u8> {
+    let byte = *self
+      .buf
+      .get(self.pos)
+      .ok_or(Error::Corrupt("payload is truncated"))?;
+    self.pos += 1;
+    Ok(byte)
+  }
+
+  /// Reads one signed byte.
+  #[inline]
+  pub fn read_i8(&mut self) -> Result<i8> {
+    Ok(self.read_u8()? as i8)
+  }
+
+  /// Reads a little-endian `u16`.
+  #[inline]
+  pub fn read_u16(&mut self) -> Result<u16> {
+    Ok(u16::from_le_bytes(self.fixed::<2>()?))
+  }
+
+  /// Reads a little-endian `i16`.
+  #[inline]
+  pub fn read_i16(&mut self) -> Result<i16> {
+    Ok(i16::from_le_bytes(self.fixed::<2>()?))
+  }
+
+  /// Reads a little-endian `u32`.
+  #[inline]
+  pub fn read_u32(&mut self) -> Result<u32> {
+    Ok(u32::from_le_bytes(self.fixed::<4>()?))
+  }
+
+  /// Reads a little-endian `i32`.
+  #[inline]
+  pub fn read_i32(&mut self) -> Result<i32> {
+    Ok(i32::from_le_bytes(self.fixed::<4>()?))
+  }
+
+  /// Reads a little-endian `u64`.
+  #[inline]
+  pub fn read_u64(&mut self) -> Result<u64> {
+    Ok(u64::from_le_bytes(self.fixed::<8>()?))
+  }
+
+  /// Reads a little-endian `i64`.
+  #[inline]
+  pub fn read_i64(&mut self) -> Result<i64> {
+    Ok(i64::from_le_bytes(self.fixed::<8>()?))
+  }
+
+  /// Reads a little-endian `u128`.
+  #[inline]
+  pub fn read_u128(&mut self) -> Result<u128> {
+    Ok(u128::from_le_bytes(self.fixed::<16>()?))
+  }
+
+  /// Reads a little-endian `i128`.
+  #[inline]
+  pub fn read_i128(&mut self) -> Result<i128> {
+    Ok(i128::from_le_bytes(self.fixed::<16>()?))
+  }
+
+  /// Reads a little-endian `f32`.
+  #[inline]
+  pub fn read_f32(&mut self) -> Result<f32> {
+    Ok(f32::from_le_bytes(self.fixed::<4>()?))
+  }
+
+  /// Reads a little-endian `f64`.
+  #[inline]
+  pub fn read_f64(&mut self) -> Result<f64> {
+    Ok(f64::from_le_bytes(self.fixed::<8>()?))
+  }
+
+  fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+    let bytes = self.take(N)?;
+    bytes
+      .try_into()
+      .map_err(|_| Error::Corrupt("fixed-width value is truncated"))
+  }
+
+  /// Reads an unsigned 32-bit LEB128 value.
+  pub fn read_var_u32(&mut self) -> Result<u32> {
+    let mut value = 0u32;
+    for index in 0..5 {
+      let byte = self.read_u8()?;
+      value |= u32::from(byte & 0x7f) << (index * 7);
+      if byte & 0x80 == 0 {
+        return Ok(value);
+      }
+    }
+    Err(Error::Corrupt("varuint32 is too long"))
+  }
+
+  /// Reads an unsigned 64-bit LEB128 value.
+  pub fn read_var_u64(&mut self) -> Result<u64> {
+    let mut value = 0u64;
+    for index in 0..9 {
+      let byte = self.read_u8()?;
+      if index == 8 {
+        value |= u64::from(byte) << 56;
+        return Ok(value);
+      }
+      value |= u64::from(byte & 0x7f) << (index * 7);
+      if byte & 0x80 == 0 {
+        return Ok(value);
+      }
+    }
+    Err(Error::Corrupt("varuint64 is too long"))
+  }
+
+  /// Reads a ZigZag-encoded 32-bit value.
+  #[inline]
+  pub fn read_var_i32(&mut self) -> Result<i32> {
+    let encoded = self.read_var_u32()?;
+    Ok(((encoded >> 1) as i32) ^ -((encoded & 1) as i32))
+  }
+
+  /// Reads a ZigZag-encoded 64-bit value.
+  #[inline]
+  pub fn read_var_i64(&mut self) -> Result<i64> {
+    let encoded = self.read_var_u64()?;
+    Ok(((encoded >> 1) as i64) ^ -((encoded & 1) as i64))
+  }
+
+  /// Reads Fory's 36-bit string/collection length header.
+  pub fn read_var_u36(&mut self) -> Result<u64> {
+    let mut value = 0u64;
+    for index in 0..5 {
+      let byte = self.read_u8()?;
+      value |= u64::from(byte & 0x7f) << (index * 7);
+      if byte & 0x80 == 0 {
+        return Ok(value);
+      }
+    }
+    let sixth = self.read_u8()?;
+    if sixth > 1 {
+      return Err(Error::Corrupt("varuint36 overflows"));
+    }
+    value |= u64::from(sixth) << 35;
+    Ok(value)
+  }
+
+  /// Reads a Fory string and borrows its UTF-8 payload.
+  ///
+  /// Latin-1 ASCII payloads are accepted because their bytes are valid UTF-8.
+  /// Non-ASCII Latin-1 and UTF-16 payloads require a text conversion that
+  /// cannot borrow, so they are rejected by the zero-copy reader.
+  pub fn read_str(&mut self) -> Result<&'a str> {
+    let header = self.read_var_u36()?;
+    let len = usize::try_from(header >> 2).map_err(|_| Error::Corrupt("string is too long"))?;
+    match header & 0b11 {
+      0 | 2 => {
+        let bytes = self.take(len)?;
+        str::from_utf8(bytes).map_err(|_| Error::Corrupt("string is not valid UTF-8"))
+      }
+      _ => Err(Error::Corrupt("UTF-16 strings require an owned conversion")),
+    }
+  }
+
+  /// Reads a Fory byte sequence and borrows it.
+  pub fn read_bytes(&mut self) -> Result<&'a [u8]> {
+    let len = self.read_var_u32()? as usize;
+    self.take(len)
+  }
+
+  /// Reads a Fory timestamp as `(seconds, nanoseconds)`.
+  pub fn read_timestamp(&mut self) -> Result<(i64, u32)> {
+    let seconds = self.read_i64()?;
+    let nanos = self.read_u32()?;
+    if nanos >= NANOS_PER_SECOND {
+      return Err(Error::Corrupt("timestamp nanoseconds are out of range"));
+    }
+    Ok((seconds, nanos))
+  }
+
+  /// Reads Fory's tagged signed 64-bit integer.
+  pub fn read_tagged_i64(&mut self) -> Result<i64> {
+    let start = self.pos;
+    let low = self.read_u32()?;
+    if low & 1 == 0 {
+      return Ok(((low as i32) >> 1) as i64);
+    }
+    self.pos = start;
+    self.skip(1)?;
+    self.read_i64()
+  }
+
+  /// Reads Fory's tagged unsigned 64-bit integer.
+  pub fn read_tagged_u64(&mut self) -> Result<u64> {
+    let start = self.pos;
+    let low = self.read_u32()?;
+    if low & 1 == 0 {
+      return Ok(u64::from(low >> 1));
+    }
+    self.pos = start;
+    self.skip(1)?;
+    self.read_u64()
+  }
+}

@@ -1,0 +1,1871 @@
+//! AST to PostgreSQL 19 SQL rendering.
+//!
+//! Every recursive call appends to one [`SqlWriter`], so deparsing a whole
+//! view allocates a single output buffer. Infix forms are fully parenthesized
+//! and single-part calls to builtin functions are qualified with
+//! `pg_catalog.`, which keeps the re-parsed tree semantically identical even
+//! when `search_path` changes later.
+
+use core::fmt::Write;
+
+use anydb_parser::{
+  Alias, AlterActionKind, AlterObject, AlterStmt, AlterTable, CommentStmt, ConflictAction,
+  ConflictTarget, CreateObject, Distinct, DropBehavior, DropKind, DropStmt, Expr, ExprAstId,
+  FrameBound, FrameClause, FrameExclusion, FrameUnit, FromItem, FromKind, FunctionArg, GroupingSet,
+  IndexElem, InsertSource, Join, JoinKind, Limit, Literal, LockStrength, LockWait, MergeAction,
+  MergeMatch, MergeSource, MergeStmt, Node, NodeId, NodeList, NullOrder, OrderByItem, SelectCore,
+  SelectStmt, SetExpr, SetOp, SortDir, Stmt, StmtId, TableConstraint, TenantAction, TriggerTiming,
+  TruncateStmt, TypeName, UnaryOp, WindowDef, parse,
+};
+
+use crate::{
+  error::{Error, Result},
+  writer::{SqlWriter, quote_ident, write_format_type, write_ident, write_literal},
+};
+
+/// Builtin functions the deparser schema-qualifies with `pg_catalog.`.
+static BUILTIN_FUNC: phf::Set<&'static str> = phf::phf_set! {
+  "aclexplode", "array_agg", "array_to_string", "avg", "bool_and", "bool_or", "bytea_output",
+  "coalesce", "col_description", "concat", "count", "current_database", "current_schema",
+  "current_schemas", "current_setting", "current_tenant", "date_part", "date_trunc", "format",
+  "format_type", "generate_series", "generate_subscripts", "greatest", "has_database_privilege",
+  "has_function_privilege", "has_schema_privilege", "has_sequence_privilege",
+  "has_table_privilege", "json_agg", "jsonb_agg", "least", "length", "lower", "max", "min", "now",
+  "nullif", "obj_description", "pg_backend_pid", "pg_blocking_pids", "pg_cancel_backend",
+  "pg_database_size", "pg_encoding_to_char", "pg_get_constraintdef", "pg_get_expr",
+  "pg_get_function_arguments", "pg_get_function_identity_arguments", "pg_get_function_result",
+  "pg_get_functiondef", "pg_get_indexdef", "pg_get_keywords", "pg_get_partbounddef",
+  "pg_get_partkeydef", "pg_get_ruledef", "pg_get_serial_sequence", "pg_get_statisticsobjdef",
+  "pg_get_triggerdef", "pg_get_userbyid", "pg_get_viewdef", "pg_has_role", "pg_indexes_size",
+  "pg_is_in_recovery", "pg_is_other_temp_schema", "pg_is_wal_replay_paused", "pg_relation_filenode",
+  "pg_relation_is_publishable", "pg_relation_size", "pg_show_all_settings", "pg_size_pretty",
+  "pg_table_size", "pg_tablespace_location", "pg_tablespace_size", "pg_terminate_backend",
+  "pg_total_relation_size", "pg_typeof", "quote_ident", "quote_literal", "regexp_replace",
+  "row_to_json", "set_config", "shobj_description", "split_part", "string_agg", "string_to_array",
+  "substring", "sum", "to_char", "to_json", "to_jsonb", "to_regclass", "to_timestamp", "trim",
+  "unnest", "upper", "version",
+};
+
+/// Deparses one expression into fresh SQL text.
+pub fn deparse_expr(arena: &anydb_parser::AstArena, id: ExprAstId) -> String {
+  let mut out = SqlWriter::new();
+  write_expr(arena, id, &mut out);
+  out.finish()
+}
+
+/// Deparses one statement into fresh SQL text.
+pub fn deparse_stmt(arena: &anydb_parser::AstArena, id: StmtId) -> Result<String> {
+  let mut out = SqlWriter::with_capacity(128);
+  write_stmt(arena, id, &mut out)?;
+  Ok(out.finish())
+}
+
+/// Parses `sql` as one statement and deparses it.
+pub fn deparse_sql(sql: &str) -> Result<String> {
+  let parsed = parse(sql).map_err(|err| Error::Parse(err.to_string()))?;
+  let Some(id) = parsed.stmt_li.first().copied() else {
+    return Err(Error::Parse(String::from("no statement")));
+  };
+  deparse_stmt(&parsed.arena, id)
+}
+
+/// Parses `sql` as one expression and deparses it.
+pub fn deparse_expr_sql(sql: &str) -> Result<String> {
+  let (arena, expr) =
+    anydb_parser::parse_expression(sql).map_err(|err| Error::Parse(err.to_string()))?;
+  Ok(deparse_expr(&arena, expr))
+}
+
+/// Deparses one `SELECT` node.
+pub fn deparse_select(arena: &anydb_parser::AstArena, select: &SelectStmt) -> String {
+  let mut out = SqlWriter::with_capacity(128);
+  write_select(arena, select, &mut out);
+  out.finish()
+}
+
+// --- expressions -----------------------------------------------------------
+
+/// Appends one expression.
+pub fn write_expr(arena: &anydb_parser::AstArena, id: ExprAstId, out: &mut SqlWriter) {
+  let expr = arena.expr(id);
+  match expr {
+    Expr::ColumnRef { field_li, .. } => write_name_part_li(arena, *field_li, out),
+    Expr::Literal { lit, .. } => write_literal_value(lit, out),
+    Expr::Param { id, .. } => {
+      let _ = write!(out, "${id}");
+    }
+    Expr::NamedParam { name, .. } => {
+      out.push_char(':');
+      out.push(name);
+    }
+    Expr::Unary { op, expr, .. } => {
+      out.push_char('(');
+      write_unary_op(op, out);
+      out.push_char(' ');
+      write_expr(arena, *expr, out);
+      out.push_char(')');
+    }
+    Expr::Binary {
+      op, left, right, ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *left, out);
+      out.push_char(' ');
+      out.push(op);
+      out.push_char(' ');
+      write_expr(arena, *right, out);
+      out.push_char(')');
+    }
+    Expr::IsNull { expr, negated, .. } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      out.push_str(if *negated {
+        " IS NOT NULL)"
+      } else {
+        " IS NULL)"
+      });
+    }
+    Expr::IsBool {
+      expr,
+      value,
+      negated,
+      ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      out.push_str(" IS ");
+      if *negated {
+        out.push_str("NOT ");
+      }
+      match value {
+        Some(true) => out.push_str("TRUE)"),
+        Some(false) => out.push_str("FALSE)"),
+        None => out.push_str("UNKNOWN)"),
+      }
+    }
+    Expr::IsDistinct {
+      expr,
+      other,
+      negated,
+      ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      out.push_str(if *negated {
+        " IS NOT DISTINCT FROM "
+      } else {
+        " IS DISTINCT FROM "
+      });
+      write_expr(arena, *other, out);
+      out.push_char(')');
+    }
+    Expr::Between {
+      expr,
+      low,
+      high,
+      negated,
+      symmetric,
+      ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      if *negated {
+        out.push_str(" NOT");
+      }
+      out.push_str(" BETWEEN ");
+      if *symmetric {
+        out.push_str("SYMMETRIC ");
+      }
+      write_expr(arena, *low, out);
+      out.push_str(" AND ");
+      write_expr(arena, *high, out);
+      out.push_char(')');
+    }
+    Expr::InList {
+      expr,
+      value_li,
+      negated,
+      ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      if *negated {
+        out.push_str(" NOT");
+      }
+      out.push_str(" IN (");
+      write_expr_list(arena, *value_li, out);
+      out.push_str("))");
+    }
+    Expr::IsPredicate {
+      expr,
+      negated,
+      kind,
+      ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      if *negated {
+        out.push_str(" IS NOT ");
+      } else {
+        out.push_str(" IS ");
+      }
+      out.push(kind);
+      out.push_char(')');
+    }
+    Expr::InSubquery {
+      expr,
+      query,
+      negated,
+      ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      if *negated {
+        out.push_str(" NOT");
+      }
+      out.push_str(" IN (");
+      write_stmt(arena, *query, out).ok();
+      out.push_str("))");
+    }
+    Expr::Like {
+      expr,
+      pattern,
+      negated,
+      case_insensitive,
+      escape,
+      ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      if *negated {
+        out.push_str(" NOT");
+      }
+      out.push_str(if *case_insensitive {
+        " ILIKE "
+      } else {
+        " LIKE "
+      });
+      write_expr(arena, *pattern, out);
+      write_escape(arena, *escape, out);
+      out.push_char(')');
+    }
+    Expr::Similar {
+      expr,
+      pattern,
+      negated,
+      escape,
+      ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      if *negated {
+        out.push_str(" NOT");
+      }
+      out.push_str(" SIMILAR TO ");
+      write_expr(arena, *pattern, out);
+      write_escape(arena, *escape, out);
+      out.push_char(')');
+    }
+    Expr::Cast {
+      expr, type_name, ..
+    } => {
+      out.push_str("CAST(");
+      write_expr(arena, *expr, out);
+      out.push_str(" AS ");
+      write_type_node(arena, *type_name, out);
+      out.push_char(')');
+    }
+    Expr::Subscript {
+      expr,
+      lower,
+      upper,
+      is_slice,
+      ..
+    } => {
+      write_expr(arena, *expr, out);
+      out.push_char('[');
+      if let Some(lower) = lower {
+        write_expr(arena, *lower, out);
+      }
+      if *is_slice {
+        out.push_char(':');
+        if let Some(upper) = upper {
+          write_expr(arena, *upper, out);
+        }
+      }
+      out.push_char(']');
+    }
+    Expr::Field {
+      expr, field, star, ..
+    } => {
+      write_field_receiver(arena, *expr, out);
+      out.push_char('.');
+      if *star {
+        out.push_char('*');
+      } else {
+        write_ident(&mut out.out, field);
+      }
+    }
+    Expr::Func {
+      name,
+      arg_li,
+      distinct,
+      variadic,
+      order_li,
+      filter,
+      over,
+      ..
+    } => {
+      write_func_name(arena, *name, out);
+      out.push_char('(');
+      if *distinct {
+        out.push_str("DISTINCT ");
+      }
+      if *variadic {
+        out.push_str("VARIADIC ");
+      }
+      write_expr_list(arena, *arg_li, out);
+      if !order_li.is_empty() {
+        out.push_str(" ORDER BY ");
+        write_order_list(arena, *order_li, out);
+      }
+      out.push_char(')');
+      if let Some(filter) = filter {
+        out.push_str(" FILTER (WHERE ");
+        write_expr(arena, *filter, out);
+        out.push_char(')');
+      }
+      if let Some(over) = over {
+        out.push_str(" OVER ");
+        write_window_node(arena, *over, out);
+      }
+    }
+    Expr::Case {
+      operand,
+      when_li,
+      else_expr,
+      ..
+    } => {
+      out.push_str("CASE");
+      if let Some(operand) = operand {
+        out.push_char(' ');
+        write_expr(arena, *operand, out);
+      }
+      for when_id in arena.list_slice(*when_li) {
+        if let Node::When(when) = arena.node(*when_id) {
+          out.push_str(" WHEN ");
+          write_expr(arena, when.when, out);
+          out.push_str(" THEN ");
+          write_expr(arena, when.then, out);
+        }
+      }
+      if let Some(else_expr) = else_expr {
+        out.push_str(" ELSE ");
+        write_expr(arena, *else_expr, out);
+      }
+      out.push_str(" END");
+    }
+    Expr::Array {
+      element_li, query, ..
+    } => {
+      if let Some(query) = query {
+        out.push_str("ARRAY(");
+        write_stmt(arena, *query, out).ok();
+        out.push_char(')');
+      } else {
+        out.push_str("ARRAY[");
+        write_expr_list(arena, *element_li, out);
+        out.push_char(']');
+      }
+    }
+    Expr::Row { element_li, .. } => {
+      out.push_str("ROW(");
+      write_expr_list(arena, *element_li, out);
+      out.push_char(')');
+    }
+    Expr::Subquery { query, .. } => {
+      out.push_char('(');
+      write_stmt(arena, *query, out).ok();
+      out.push_char(')');
+    }
+    Expr::Exists { query, negated, .. } => {
+      if *negated {
+        out.push_str("NOT ");
+      }
+      out.push_str("EXISTS (");
+      write_stmt(arena, *query, out).ok();
+      out.push_char(')');
+    }
+    Expr::Collate {
+      expr, collation, ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      out.push_str(" COLLATE ");
+      write_name_part_li(arena, *collation, out);
+      out.push_char(')');
+    }
+    Expr::AtTimeZone { expr, zone, .. } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      out.push_str(" AT TIME ZONE ");
+      match zone {
+        Some(zone) => write_expr(arena, *zone, out),
+        None => out.push_str("LOCAL"),
+      }
+      out.push_char(')');
+    }
+    Expr::Default { .. } => out.push_str("DEFAULT"),
+  }
+}
+
+/// Writes the receiver of a field selection, parenthesizing composite forms.
+fn write_field_receiver(arena: &anydb_parser::AstArena, id: ExprAstId, out: &mut SqlWriter) {
+  let needs_paren = matches!(
+    arena.expr(id),
+    Expr::Cast { .. } | Expr::Row { .. } | Expr::Func { .. } | Expr::Case { .. }
+  );
+  if needs_paren {
+    out.push_char('(');
+    write_expr(arena, id, out);
+    out.push_char(')');
+  } else {
+    write_expr(arena, id, out);
+  }
+}
+
+fn write_escape(arena: &anydb_parser::AstArena, escape: Option<ExprAstId>, out: &mut SqlWriter) {
+  if let Some(escape) = escape {
+    out.push_str(" ESCAPE ");
+    write_expr(arena, escape, out);
+  }
+}
+
+fn write_unary_op(op: &UnaryOp, out: &mut SqlWriter) {
+  match op {
+    UnaryOp::Plus => out.push_char('+'),
+    UnaryOp::Minus => out.push_char('-'),
+    UnaryOp::Not => out.push_str("NOT"),
+    UnaryOp::BitNot => out.push_char('~'),
+    UnaryOp::Other(text) => out.push(text),
+  }
+}
+
+fn write_literal_value(lit: &Literal, out: &mut SqlWriter) {
+  match lit {
+    Literal::Number { text, .. } => out.push(text),
+    Literal::String { value, .. } => write_literal(&mut out.out, value),
+    Literal::Bool(true) => out.push_str("TRUE"),
+    Literal::Bool(false) => out.push_str("FALSE"),
+    Literal::Null => out.push_str("NULL"),
+  }
+}
+
+// --- names and types -------------------------------------------------------
+
+fn write_name_part_li(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  let mut first = true;
+  for id in arena.list_slice(list) {
+    if !first {
+      out.push_char('.');
+    }
+    first = false;
+    write_name_part(arena, *id, out);
+  }
+}
+
+fn write_name_part(arena: &anydb_parser::AstArena, id: NodeId, out: &mut SqlWriter) {
+  match arena.node(id) {
+    Node::Ident(ident) => out.ident(ident.as_str()),
+    Node::Star(_) => out.push_char('*'),
+    Node::Name { part_li, .. } => write_name_part_li(arena, *part_li, out),
+    _ => out.push_char('*'),
+  }
+}
+
+fn write_func_name(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  let part_li = arena.list_slice(list);
+  let Some(single) = (part_li.len() == 1).then(|| *part_li.first().unwrap_or(&NodeId(0))) else {
+    write_name_part_li(arena, list, out);
+    return;
+  };
+  let Node::Ident(ident) = arena.node(single) else {
+    write_name_part_li(arena, list, out);
+    return;
+  };
+  if ident.quoted {
+    out.ident(ident.as_str());
+    return;
+  }
+  let text = ident.as_str();
+  if BUILTIN_FUNC.contains(text) {
+    out.catalog_name(text);
+    return;
+  }
+  let Some(canonical) = BUILTIN_FUNC
+    .iter()
+    .find(|name| name.eq_ignore_ascii_case(text))
+  else {
+    out.ident(text);
+    return;
+  };
+  out.catalog_name(canonical);
+}
+
+fn write_type_node(arena: &anydb_parser::AstArena, id: NodeId, out: &mut SqlWriter) {
+  let Node::Type(ty) = arena.node(id) else {
+    out.push_str("unknown");
+    return;
+  };
+  write_type(arena, ty, out);
+}
+
+/// Appends a parsed type name.
+pub fn write_type(arena: &anydb_parser::AstArena, ty: &TypeName, out: &mut SqlWriter) {
+  if let Some(builtin) = ty.builtin {
+    let typmod = normalize_typmod(arena, builtin, ty.typmod_li);
+    write_format_type(&mut out.out, builtin, typmod);
+  } else {
+    write_name_part_li(arena, ty.name, out);
+    if !ty.typmod_li.is_empty() {
+      out.push_char('(');
+      let mut first = true;
+      for id in arena.list_slice(ty.typmod_li) {
+        if !first {
+          out.push_str(", ");
+        }
+        first = false;
+        if let Node::Expr(expr) = arena.node(*id) {
+          let Expr::Literal {
+            lit: Literal::Number { text, .. },
+            ..
+          } = expr
+          else {
+            continue;
+          };
+          out.push(text);
+        }
+      }
+      out.push_char(')');
+    }
+  }
+  for _ in 0..ty.array_dim {
+    out.push_str("[]");
+  }
+}
+
+/// Converts parsed type modifiers to PostgreSQL's internal typmod encoding.
+fn normalize_typmod(
+  arena: &anydb_parser::AstArena,
+  builtin: anydb_base::SqlType,
+  list: NodeList,
+) -> i32 {
+  use anydb_base::SqlType;
+  let mut iter = arena.list_slice(list).iter().filter_map(|id| {
+    let Node::Expr(expr) = arena.node(*id) else {
+      return None;
+    };
+    let Expr::Literal {
+      lit: Literal::Number { text, .. },
+      ..
+    } = expr
+    else {
+      return None;
+    };
+    text.parse::<i32>().ok()
+  });
+  let Some(first) = iter.next() else {
+    return -1;
+  };
+  match builtin {
+    SqlType::Varchar | SqlType::Bpchar | SqlType::Bit | SqlType::VarBit => first.saturating_add(4),
+    SqlType::Numeric => {
+      let scale = iter.next().unwrap_or(0);
+      ((first << 16) | (scale & 0xFFFF)).saturating_add(4)
+    }
+    _ => first,
+  }
+}
+
+// --- statements ------------------------------------------------------------
+
+/// Appends one statement.
+pub fn write_stmt(arena: &anydb_parser::AstArena, id: StmtId, out: &mut SqlWriter) -> Result<()> {
+  match arena.stmt(id) {
+    Stmt::Select(select) => {
+      write_select(arena, select, out);
+      Ok(())
+    }
+    Stmt::Insert(insert) => {
+      write_with(arena, insert.with.as_ref(), out);
+      out.push_str("INSERT INTO ");
+      write_name_part_li(arena, insert.relation, out);
+      write_alias(arena, insert.alias.as_ref(), out);
+      if !insert.column_li.is_empty() {
+        out.push_char('(');
+        write_expr_list(arena, insert.column_li, out);
+        out.push_char(')');
+      }
+      out.push_char(' ');
+      match &insert.source {
+        InsertSource::Values(row_li) => {
+          out.push_str("VALUES ");
+          for (index, row_id) in arena.list_slice(*row_li).iter().enumerate() {
+            if index != 0 {
+              out.push_str(", ");
+            }
+            write_values_row(arena, *row_id, out);
+          }
+        }
+        InsertSource::Query(query) => write_stmt(arena, *query, out)?,
+        InsertSource::DefaultValues => out.push_str("DEFAULT VALUES"),
+      }
+      if let Some(on_conflict) = &insert.on_conflict {
+        out.push_str(" ON CONFLICT");
+        match &on_conflict.target {
+          ConflictTarget::None => {}
+          ConflictTarget::Column(list) => {
+            out.push_str(" (");
+            let mut first = true;
+            for id in arena.list_slice(*list) {
+              if !first {
+                out.push_str(", ");
+              }
+              first = false;
+              if let Node::IndexElem(elem) = arena.node(*id) {
+                write_index_elem(arena, elem, out);
+              }
+            }
+            out.push_char(')');
+          }
+          ConflictTarget::Constraint(list) => {
+            out.push_str(" ON CONSTRAINT ");
+            write_name_part_li(arena, *list, out);
+          }
+        }
+        if let Some(where_clause) = on_conflict.where_clause {
+          out.push_str(" WHERE ");
+          write_expr(arena, where_clause, out);
+        }
+        match &on_conflict.action {
+          ConflictAction::Nothing => out.push_str(" DO NOTHING"),
+          ConflictAction::Update {
+            set_li,
+            where_clause,
+          } => {
+            out.push_str(" DO UPDATE SET ");
+            write_assign_list(arena, *set_li, out);
+            if let Some(where_clause) = where_clause {
+              out.push_str(" WHERE ");
+              write_expr(arena, *where_clause, out);
+            }
+          }
+          ConflictAction::Select {
+            lock_mode,
+            where_clause,
+          } => {
+            out.push_str(" DO SELECT");
+            if let Some(strength) = lock_mode {
+              out.push_str(" FOR ");
+              out.push_str(lock_strength_text(*strength));
+            }
+            if let Some(where_clause) = where_clause {
+              out.push_str(" WHERE ");
+              write_expr(arena, *where_clause, out);
+            }
+          }
+        }
+      }
+      write_returning(arena, insert.returning_li, insert.returning.as_ref(), out);
+      Ok(())
+    }
+    Stmt::Update(update) => {
+      write_with(arena, update.with.as_ref(), out);
+      out.push_str("UPDATE ");
+      write_name_part_li(arena, update.relation, out);
+      write_alias(arena, update.alias.as_ref(), out);
+      out.push_str(" SET ");
+      write_assign_list(arena, update.set_li, out);
+      if !update.from_li.is_empty() {
+        out.push_str(" FROM ");
+        write_from_list(arena, update.from_li, out);
+      }
+      if let Some(where_clause) = update.where_clause {
+        out.push_str(" WHERE ");
+        write_expr(arena, where_clause, out);
+      }
+      write_returning(arena, update.returning_li, update.returning.as_ref(), out);
+      Ok(())
+    }
+    Stmt::Delete(delete) => {
+      write_with(arena, delete.with.as_ref(), out);
+      out.push_str("DELETE FROM ");
+      write_name_part_li(arena, delete.relation, out);
+      write_alias(arena, delete.alias.as_ref(), out);
+      if !delete.using_li.is_empty() {
+        out.push_str(" USING ");
+        write_from_list(arena, delete.using_li, out);
+      }
+      if let Some(where_clause) = delete.where_clause {
+        out.push_str(" WHERE ");
+        write_expr(arena, where_clause, out);
+      }
+      write_returning(arena, delete.returning_li, delete.returning.as_ref(), out);
+      Ok(())
+    }
+    Stmt::Merge(merge) => write_merge(arena, merge, out),
+    Stmt::Create(create) => write_create(&create.object, arena, out),
+    Stmt::Alter(alter) => write_alter(arena, alter, out),
+    Stmt::Drop(drop) => write_drop(arena, drop, out),
+    Stmt::Truncate(truncate) => {
+      write_truncate(arena, truncate, out);
+      Ok(())
+    }
+    Stmt::Comment(comment) => write_comment(arena, comment, out),
+    Stmt::Explain(explain) => {
+      out.push_str("EXPLAIN ");
+      write_stmt(arena, explain.query, out)
+    }
+    _ => write_generic_stmt(arena, id, out),
+  }
+}
+
+fn write_comma_name_li(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  let mut first = true;
+  for id in arena.list_slice(list) {
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    write_name_part(arena, *id, out);
+  }
+}
+
+fn write_merge(
+  arena: &anydb_parser::AstArena,
+  merge: &MergeStmt<'_>,
+  out: &mut SqlWriter,
+) -> Result<()> {
+  write_with(arena, merge.with.as_ref(), out);
+  out.push_str("MERGE INTO ");
+  write_name_part_li(arena, merge.target, out);
+  write_alias(arena, merge.target_alias.as_ref(), out);
+  out.push_str(" USING ");
+  match &merge.source {
+    MergeSource::Relation(list) => write_name_part_li(arena, *list, out),
+    MergeSource::Item(id) => {
+      if let Node::From(item) = arena.node(*id) {
+        write_from_item(arena, item, out);
+      }
+    }
+    MergeSource::Query(query) => {
+      out.push_char('(');
+      write_stmt(arena, *query, out)?;
+      out.push_char(')');
+    }
+  }
+  write_alias(arena, merge.source_alias.as_ref(), out);
+  out.push_str(" ON ");
+  write_expr(arena, merge.on, out);
+  for id in arena.list_slice(merge.when_li) {
+    let Node::MergeWhen(when) = arena.node(*id) else {
+      continue;
+    };
+    out.push_str(match when.matched {
+      MergeMatch::Matched => " WHEN MATCHED",
+      MergeMatch::NotMatchedByTarget => " WHEN NOT MATCHED",
+      MergeMatch::NotMatchedBySource => " WHEN NOT MATCHED BY SOURCE",
+    });
+    if let Some(condition) = when.condition {
+      out.push_str(" AND ");
+      write_expr(arena, condition, out);
+    }
+    out.push_str(" THEN ");
+    match &when.action {
+      MergeAction::Update(set_li) => {
+        out.push_str("UPDATE SET ");
+        write_assign_list(arena, *set_li, out);
+      }
+      MergeAction::Delete => out.push_str("DELETE"),
+      MergeAction::Insert {
+        column_li,
+        value_li,
+        default_values,
+      } => {
+        out.push_str("INSERT");
+        if !column_li.is_empty() {
+          out.push_str(" (");
+          write_expr_list(arena, *column_li, out);
+          out.push_char(')');
+        }
+        if *default_values {
+          out.push_str(" DEFAULT VALUES");
+        } else {
+          out.push_str(" VALUES (");
+          write_expr_list(arena, *value_li, out);
+          out.push_char(')');
+        }
+      }
+      MergeAction::DoNothing => out.push_str("DO NOTHING"),
+    }
+  }
+  write_returning(arena, merge.returning_li, merge.returning.as_ref(), out);
+  Ok(())
+}
+
+fn write_alter(
+  arena: &anydb_parser::AstArena,
+  alter: &AlterStmt,
+  out: &mut SqlWriter,
+) -> Result<()> {
+  out.push_str("ALTER ");
+  match &alter.object {
+    AlterObject::Table(table) => {
+      write_alter_table_like("TABLE", alter.if_exists, table, arena, out)
+    }
+    AlterObject::Index(table) => {
+      write_alter_table_like("INDEX", alter.if_exists, table, arena, out)
+    }
+    AlterObject::View(table) => write_alter_table_like("VIEW", alter.if_exists, table, arena, out),
+    AlterObject::Sequence(table) => {
+      write_alter_table_like("SEQUENCE", alter.if_exists, table, arena, out)
+    }
+    AlterObject::Type(table) => write_alter_table_like("TYPE", alter.if_exists, table, arena, out),
+    AlterObject::Schema(schema) => {
+      out.push_str("SCHEMA ");
+      write_name_part_li(arena, schema.name, out);
+      Ok(())
+    }
+    AlterObject::Database(db) => {
+      out.push_str("DATABASE ");
+      write_name_part_li(arena, db.name, out);
+      Ok(())
+    }
+    AlterObject::Tenant(tenant) => {
+      out.push_str("TENANT ");
+      write_name_part_li(arena, tenant.name, out);
+      match tenant.action {
+        TenantAction::Rename => {
+          out.push_str(" RENAME TO ");
+          if let Some(new_name) = tenant.new_name {
+            write_name_part_li(arena, new_name, out);
+          }
+          Ok(())
+        }
+        TenantAction::Set | TenantAction::Generic => Err(Error::Parse(String::from(
+          "unsupported alter tenant action",
+        ))),
+      }
+    }
+    _ => Err(Error::Parse(String::from("unsupported alter object"))),
+  }
+}
+
+fn write_alter_table_like(
+  kind: &str,
+  if_exists: bool,
+  table: &AlterTable,
+  arena: &anydb_parser::AstArena,
+  out: &mut SqlWriter,
+) -> Result<()> {
+  out.push_str(kind);
+  out.push_char(' ');
+  if if_exists {
+    out.push_str("IF EXISTS ");
+  }
+  write_name_part_li(arena, table.name, out);
+  let mut first = true;
+  for id in arena.list_slice(table.action_li) {
+    let Node::AlterAction(action) = arena.node(*id) else {
+      continue;
+    };
+    out.push_str(if first { " " } else { ", " });
+    first = false;
+    match action.kind {
+      AlterActionKind::AddColumn => {
+        let Some(def_id) = action.definition else {
+          return Err(Error::Parse(String::from("missing column definition")));
+        };
+        let Node::Column(column) = arena.node(def_id) else {
+          return Err(Error::Parse(String::from("invalid column definition")));
+        };
+        out.push_str("ADD COLUMN ");
+        write_column_def(arena, column, out);
+      }
+      AlterActionKind::DropColumn => {
+        out.push_str("DROP COLUMN ");
+        write_name_part_li(arena, action.name, out);
+      }
+      AlterActionKind::AlterColumn => {
+        out.push_str("ALTER COLUMN ");
+        write_name_part_li(arena, action.name, out);
+      }
+      AlterActionKind::AddConstraint => {
+        let Some(def_id) = action.definition else {
+          return Err(Error::Parse(String::from("missing constraint definition")));
+        };
+        let Node::TableConstraint(constraint) = arena.node(def_id) else {
+          return Err(Error::Parse(String::from("invalid constraint definition")));
+        };
+        out.push_str("ADD ");
+        write_table_constraint(arena, constraint, out);
+      }
+      AlterActionKind::DropConstraint => {
+        out.push_str("DROP CONSTRAINT ");
+        write_name_part_li(arena, action.name, out);
+      }
+      _ => return Err(Error::Parse(String::from("unsupported alter table action"))),
+    }
+  }
+  Ok(())
+}
+
+fn write_drop(arena: &anydb_parser::AstArena, drop: &DropStmt, out: &mut SqlWriter) -> Result<()> {
+  let kind = match drop.kind {
+    DropKind::Tenant => "TENANT",
+    DropKind::Database => "DATABASE",
+    DropKind::Schema => "SCHEMA",
+    DropKind::Table => "TABLE",
+    DropKind::Index => "INDEX",
+    DropKind::View => "VIEW",
+    DropKind::MaterializedView => "MATERIALIZED VIEW",
+    DropKind::Sequence => "SEQUENCE",
+    DropKind::Type => "TYPE",
+    DropKind::Domain => "DOMAIN",
+    DropKind::Role => "ROLE",
+    DropKind::Policy => "POLICY",
+    DropKind::Trigger => "TRIGGER",
+    DropKind::Function => "FUNCTION",
+    DropKind::Publication => "PUBLICATION",
+    DropKind::Subscription => "SUBSCRIPTION",
+    DropKind::Extension => "EXTENSION",
+    DropKind::Generic => return Err(Error::Parse(String::from("unsupported drop object"))),
+  };
+  out.push_str("DROP ");
+  out.push_str(kind);
+  if drop.if_exists {
+    out.push_str(" IF EXISTS");
+  }
+  out.push_char(' ');
+  write_comma_name_li(arena, drop.name_li, out);
+  match drop.behavior {
+    Some(DropBehavior::Cascade) => out.push_str(" CASCADE"),
+    Some(DropBehavior::Restrict) => out.push_str(" RESTRICT"),
+    None => {}
+  }
+  Ok(())
+}
+
+fn write_truncate(arena: &anydb_parser::AstArena, truncate: &TruncateStmt, out: &mut SqlWriter) {
+  out.push_str("TRUNCATE ");
+  write_comma_name_li(arena, truncate.table_li, out);
+  if truncate.restart_identity {
+    out.push_str(" RESTART IDENTITY");
+  }
+  if truncate.cascade {
+    out.push_str(" CASCADE");
+  }
+}
+
+fn write_comment(
+  arena: &anydb_parser::AstArena,
+  comment: &CommentStmt,
+  out: &mut SqlWriter,
+) -> Result<()> {
+  if comment.kind.is_empty() || comment.object.is_empty() {
+    return Err(Error::Parse(String::from("incomplete comment target")));
+  }
+  out.push_str("COMMENT ON ");
+  for (index, id) in arena.list_slice(comment.kind).iter().enumerate() {
+    if index != 0 {
+      out.push_char(' ');
+    }
+    write_name_part(arena, *id, out);
+  }
+  out.push_char(' ');
+  write_name_part_li(arena, comment.object, out);
+  out.push_str(" IS ");
+  match comment.comment {
+    Some(expr) => write_expr(arena, expr, out),
+    None => out.push_str("NULL"),
+  }
+  Ok(())
+}
+
+fn write_generic_stmt(
+  _arena: &anydb_parser::AstArena,
+  _id: StmtId,
+  _out: &mut SqlWriter,
+) -> Result<()> {
+  Err(Error::Parse(String::from("unsupported statement family")))
+}
+
+fn write_create(
+  object: &CreateObject,
+  arena: &anydb_parser::AstArena,
+  out: &mut SqlWriter,
+) -> Result<()> {
+  match object {
+    CreateObject::View(view) => {
+      out.push_str("CREATE ");
+      if view.materialized {
+        out.push_str("MATERIALIZED ");
+      }
+      out.push_str("VIEW ");
+      write_name_part_li(arena, view.name, out);
+      if !view.column_li.is_empty() {
+        out.push_char('(');
+        write_name_part_li(arena, view.column_li, out);
+        out.push_char(')');
+      }
+      out.push_str(" AS ");
+      match view.query {
+        Some(query) => write_stmt(arena, query, out),
+        None => Err(Error::Parse(String::from("view without query"))),
+      }
+    }
+    CreateObject::Table(table) => {
+      out.push_str("CREATE ");
+      if table.temporary {
+        out.push_str("TEMPORARY ");
+      }
+      if table.unlogged {
+        out.push_str("UNLOGGED ");
+      }
+      out.push_str("TABLE ");
+      write_name_part_li(arena, table.name, out);
+      out.push_str(" (");
+      let mut first = true;
+      for id in arena.list_slice(table.element_li) {
+        if !first {
+          out.push_str(", ");
+        }
+        first = false;
+        match arena.node(*id) {
+          Node::Column(column) => write_column_def(arena, column, out),
+          Node::TableConstraint(constraint) => write_table_constraint(arena, constraint, out),
+          _ => {}
+        }
+      }
+      out.push_char(')');
+      Ok(())
+    }
+    CreateObject::Index(index) => write_index_def(index, arena, out),
+    CreateObject::Trigger(trigger) => {
+      out.push_str("CREATE TRIGGER ");
+      write_name_part_li(arena, trigger.name, out);
+      if let Some(timing) = trigger.timing {
+        out.push_char(' ');
+        out.push_str(match timing {
+          TriggerTiming::Before => "BEFORE",
+          TriggerTiming::After => "AFTER",
+          TriggerTiming::InsteadOf => "INSTEAD OF",
+        });
+      }
+      out.push_char(' ');
+      write_name_part_li(arena, trigger.event_li, out);
+      out.push_str(" ON ");
+      write_name_part_li(arena, trigger.table, out);
+      if trigger.for_each_row {
+        out.push_str(" FOR EACH ROW");
+      }
+      if let Some(when) = trigger.when {
+        out.push_str(" WHEN (");
+        write_expr(arena, when, out);
+        out.push_char(')');
+      }
+      out.push_str(" EXECUTE FUNCTION ");
+      write_name_part_li(arena, trigger.function, out);
+      out.push_str("()");
+      Ok(())
+    }
+    CreateObject::Function(func) => write_function_def(func, arena, out),
+    CreateObject::Sequence(seq) => {
+      out.push_str("CREATE SEQUENCE ");
+      write_name_part_li(arena, seq.name, out);
+      Ok(())
+    }
+    CreateObject::Schema(schema) => {
+      out.push_str("CREATE SCHEMA ");
+      write_name_part_li(arena, schema.name, out);
+      Ok(())
+    }
+    CreateObject::Generic(_) | CreateObject::Type(_) | CreateObject::Role(_) => {
+      Err(Error::Parse(String::from("unsupported create object")))
+    }
+    _ => Err(Error::Parse(String::from("unsupported create object"))),
+  }
+}
+
+fn write_values_row(arena: &anydb_parser::AstArena, id: NodeId, out: &mut SqlWriter) {
+  if let Node::Expr(Expr::Row { element_li, .. }) = arena.node(id) {
+    out.push_char('(');
+    write_expr_list(arena, *element_li, out);
+    out.push_char(')');
+  } else {
+    write_expr(arena, ExprAstId(id.0), out);
+  }
+}
+
+fn write_assign_list(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  let mut first = true;
+  for id in arena.list_slice(list) {
+    let Node::Assign(assign) = arena.node(*id) else {
+      continue;
+    };
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    write_expr(arena, assign.target, out);
+    out.push_str(" = ");
+    write_expr(arena, assign.value, out);
+  }
+}
+
+fn write_returning(
+  arena: &anydb_parser::AstArena,
+  list: NodeList,
+  returning: Option<&anydb_parser::Returning>,
+  out: &mut SqlWriter,
+) {
+  if list.is_empty() {
+    return;
+  }
+  out.push_str(" RETURNING");
+  if let Some(returning) = returning {
+    out.push_str(" WITH (");
+    let mut first = true;
+    if let Some(alias) = &returning.old_alias {
+      out.push_str("OLD AS ");
+      out.ident(alias.as_str());
+      first = false;
+    }
+    if let Some(alias) = &returning.new_alias {
+      if !first {
+        out.push_str(", ");
+      }
+      out.push_str("NEW AS ");
+      out.ident(alias.as_str());
+    }
+    out.push_char(')');
+  }
+  out.push_char(' ');
+  for (index, id) in arena.list_slice(list).iter().enumerate() {
+    if index != 0 {
+      out.push_str(", ");
+    }
+    if let Node::Target(target) = arena.node(*id) {
+      write_expr(arena, target.expr, out);
+      if let Some(alias) = &target.alias {
+        out.push_str(" AS ");
+        out.ident(alias.as_str());
+      }
+    }
+  }
+}
+
+// --- queries ---------------------------------------------------------------
+
+/// Appends a `WITH [RECURSIVE]` clause and its trailing space.
+fn write_with(
+  arena: &anydb_parser::AstArena,
+  with: Option<&anydb_parser::WithClause>,
+  out: &mut SqlWriter,
+) {
+  let Some(with) = with else {
+    return;
+  };
+  out.push_str("WITH ");
+  if with.recursive {
+    out.push_str("RECURSIVE ");
+  }
+  let mut first = true;
+  for id in arena.list_slice(with.cte_li) {
+    let Node::Cte(cte) = arena.node(*id) else {
+      continue;
+    };
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    out.ident(cte.name.as_str());
+    if !cte.column_li.is_empty() {
+      out.push_char('(');
+      write_name_part_li(arena, cte.column_li, out);
+      out.push_char(')');
+    }
+    out.push_str(" AS ");
+    if let Some(materialized) = cte.materialized {
+      out.push_str(if materialized {
+        "MATERIALIZED "
+      } else {
+        "NOT MATERIALIZED "
+      });
+    }
+    out.push_char('(');
+    write_stmt(arena, cte.query, out).ok();
+    out.push_char(')');
+  }
+  out.push_char(' ');
+}
+
+pub(crate) fn write_select(
+  arena: &anydb_parser::AstArena,
+  select: &SelectStmt,
+  out: &mut SqlWriter,
+) {
+  write_with(arena, select.with.as_ref(), out);
+  write_set_expr_node(arena, select.body, out);
+  write_order_list_if(arena, select.order_li, out);
+  if let Some(limit) = &select.limit {
+    match limit {
+      Limit::All => out.push_str(" LIMIT ALL"),
+      Limit::Expr(expr) => {
+        out.push_str(" LIMIT ");
+        write_expr(arena, *expr, out);
+      }
+    }
+  }
+  if let Some(offset) = select.offset {
+    out.push_str(" OFFSET ");
+    write_expr(arena, offset, out);
+  }
+  if let Some(fetch) = &select.fetch {
+    out.push_str(" FETCH FIRST ");
+    if let Some(count) = fetch.count {
+      write_expr(arena, count, out);
+    } else {
+      out.push_char('1');
+    }
+    out.push_str(if fetch.with_ties {
+      " ROWS WITH TIES"
+    } else {
+      " ROWS ONLY"
+    });
+  }
+  write_locking_li(arena, select.locking_li, out);
+}
+
+/// Row-lock strength without the leading `FOR`.
+fn lock_strength_text(strength: LockStrength) -> &'static str {
+  match strength {
+    LockStrength::Update => "UPDATE",
+    LockStrength::NoKeyUpdate => "NO KEY UPDATE",
+    LockStrength::Share => "SHARE",
+    LockStrength::KeyShare => "KEY SHARE",
+  }
+}
+
+/// Appends every `FOR UPDATE`/`FOR SHARE` row-locking clause.
+fn write_locking_li(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  for id in arena.list_slice(list) {
+    let Node::Locking(locking) = arena.node(*id) else {
+      continue;
+    };
+    out.push_str(" FOR ");
+    out.push_str(lock_strength_text(locking.strength));
+    if !locking.of_li.is_empty() {
+      out.push_str(" OF ");
+      write_name_part_li(arena, locking.of_li, out);
+    }
+    out.push_str(match locking.wait {
+      LockWait::Block => "",
+      LockWait::NoWait => " NOWAIT",
+      LockWait::SkipLocked => " SKIP LOCKED",
+    });
+  }
+}
+
+fn write_set_expr_node(arena: &anydb_parser::AstArena, id: NodeId, out: &mut SqlWriter) {
+  match arena.node(id) {
+    Node::SetExpr(SetExpr::Select(core)) => write_select_core(arena, core, out),
+    Node::SetExpr(SetExpr::SetOp {
+      op,
+      all,
+      left,
+      right,
+      ..
+    }) => {
+      write_set_expr_node(arena, *left, out);
+      out.push_str(match op {
+        SetOp::Union => " UNION ",
+        SetOp::Intersect => " INTERSECT ",
+        SetOp::Except => " EXCEPT ",
+      });
+      if *all {
+        out.push_str("ALL ");
+      }
+      write_set_expr_node(arena, *right, out);
+    }
+    Node::SetExpr(SetExpr::Values { row_li, .. }) => {
+      out.push_str("VALUES ");
+      for (index, row_id) in arena.list_slice(*row_li).iter().enumerate() {
+        if index != 0 {
+          out.push_str(", ");
+        }
+        write_values_row(arena, *row_id, out);
+      }
+    }
+    Node::SetExpr(SetExpr::Paren { query, .. }) => {
+      out.push_char('(');
+      write_stmt(arena, *query, out).ok();
+      out.push_char(')');
+    }
+    _ => {}
+  }
+}
+
+fn write_select_core(arena: &anydb_parser::AstArena, core: &SelectCore, out: &mut SqlWriter) {
+  out.push_str("SELECT ");
+  match &core.distinct {
+    Distinct::All => {}
+    Distinct::Distinct => out.push_str("DISTINCT "),
+    Distinct::On(list) => {
+      out.push_str("DISTINCT ON (");
+      write_expr_list(arena, *list, out);
+      out.push_str(") ");
+    }
+  }
+  let mut first = true;
+  for id in arena.list_slice(core.target_li) {
+    let Node::Target(target) = arena.node(*id) else {
+      continue;
+    };
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    write_expr(arena, target.expr, out);
+    if let Some(alias) = &target.alias {
+      out.push_str(" AS ");
+      out.ident(alias.as_str());
+    }
+  }
+  if !core.from_li.is_empty() {
+    out.push_str(" FROM ");
+    write_from_list(arena, core.from_li, out);
+  }
+  if let Some(where_clause) = core.where_clause {
+    out.push_str(" WHERE ");
+    write_expr(arena, where_clause, out);
+  }
+  if !core.group_li.is_empty() {
+    out.push_str(" GROUP BY ");
+    if core.group_distinct {
+      out.push_str("DISTINCT ");
+    }
+    write_group_list(arena, core.group_li, out);
+  }
+  if let Some(having) = core.having {
+    out.push_str(" HAVING ");
+    write_expr(arena, having, out);
+  }
+  if !core.window_li.is_empty() {
+    out.push_str(" WINDOW ");
+    let mut first = true;
+    for id in arena.list_slice(core.window_li) {
+      let Node::Window(window) = arena.node(*id) else {
+        continue;
+      };
+      if !first {
+        out.push_str(", ");
+      }
+      first = false;
+      if let Some(name) = &window.name {
+        out.ident(name.as_str());
+        out.push_str(" AS ");
+      }
+      write_window(arena, window, out);
+    }
+  }
+  if let Some(qualify) = core.qualify {
+    out.push_str(" QUALIFY ");
+    write_expr(arena, qualify, out);
+  }
+}
+
+fn write_from_list(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  let mut first = true;
+  for id in arena.list_slice(list) {
+    let Node::From(item) = arena.node(*id) else {
+      continue;
+    };
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    write_from_item(arena, item, out);
+  }
+}
+
+fn write_from_item(arena: &anydb_parser::AstArena, item: &FromItem, out: &mut SqlWriter) {
+  if item.lateral {
+    out.push_str("LATERAL ");
+  }
+  match &item.kind {
+    FromKind::Relation(list) => write_name_part_li(arena, *list, out),
+    FromKind::Function(expr) => write_expr(arena, *expr, out),
+    FromKind::Subquery(query) => {
+      out.push_char('(');
+      write_stmt(arena, *query, out).ok();
+      out.push_char(')');
+    }
+    FromKind::Join(join) => write_join_node(arena, *join, out),
+    FromKind::Values(node) => {
+      out.push_char('(');
+      write_set_expr_node(arena, *node, out);
+      out.push_char(')');
+    }
+    FromKind::RowsFrom(list) => {
+      out.push_str("ROWS FROM (");
+      write_expr_list(arena, *list, out);
+      out.push_char(')');
+    }
+    FromKind::Paren(node) => {
+      out.push_char('(');
+      if let Node::From(inner) = arena.node(*node) {
+        write_from_item(arena, inner, out);
+      }
+      out.push_char(')');
+    }
+  }
+  if item.with_ordinality {
+    out.push_str(" WITH ORDINALITY");
+  }
+  write_alias(arena, item.alias.as_ref(), out);
+}
+
+fn write_join_node(arena: &anydb_parser::AstArena, id: NodeId, out: &mut SqlWriter) {
+  let Node::Join(join) = arena.node(id) else {
+    return;
+  };
+  write_join(arena, join, out);
+}
+
+fn write_join(arena: &anydb_parser::AstArena, join: &Join, out: &mut SqlWriter) {
+  if let Node::From(left) = arena.node(join.left) {
+    write_from_item(arena, left, out);
+  }
+  if join.natural {
+    out.push_str(" NATURAL");
+  }
+  out.push_str(match join.kind {
+    JoinKind::Inner => " JOIN ",
+    JoinKind::Left => " LEFT JOIN ",
+    JoinKind::Right => " RIGHT JOIN ",
+    JoinKind::Full => " FULL JOIN ",
+    JoinKind::Cross => " CROSS JOIN ",
+  });
+  if let Node::From(right) = arena.node(join.right) {
+    write_from_item(arena, right, out);
+  }
+  if let Some(on) = join.on {
+    out.push_str(" ON ");
+    write_expr(arena, on, out);
+  } else if !join.using_li.is_empty() {
+    out.push_str(" USING (");
+    write_name_part_li(arena, join.using_li, out);
+    out.push_char(')');
+  }
+}
+
+fn write_alias(arena: &anydb_parser::AstArena, alias: Option<&Alias>, out: &mut SqlWriter) {
+  let Some(alias) = alias else {
+    return;
+  };
+  out.push_str(" AS ");
+  out.ident(alias.name.as_str());
+  if !alias.column_li.is_empty() {
+    out.push_char('(');
+    write_name_part_li(arena, alias.column_li, out);
+    out.push_char(')');
+  }
+}
+
+fn write_order_list_if(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  if list.is_empty() {
+    return;
+  }
+  out.push_str(" ORDER BY ");
+  write_order_list(arena, list, out);
+}
+
+fn write_order_list(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  let mut first = true;
+  for id in arena.list_slice(list) {
+    let Node::OrderBy(item) = arena.node(*id) else {
+      continue;
+    };
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    write_order_item(arena, item, out);
+  }
+}
+
+fn write_order_item(arena: &anydb_parser::AstArena, item: &OrderByItem, out: &mut SqlWriter) {
+  write_expr(arena, item.expr, out);
+  match item.dir {
+    SortDir::Default => {}
+    SortDir::Asc => out.push_str(" ASC"),
+    SortDir::Desc => out.push_str(" DESC"),
+  }
+  match item.nulls {
+    NullOrder::Default => {}
+    NullOrder::First => out.push_str(" NULLS FIRST"),
+    NullOrder::Last => out.push_str(" NULLS LAST"),
+  }
+  if let Some(op) = &item.using_op {
+    out.push_str(" USING ");
+    out.push(op);
+  }
+}
+
+fn write_window_node(arena: &anydb_parser::AstArena, id: NodeId, out: &mut SqlWriter) {
+  if let Node::Window(window) = arena.node(id) {
+    write_window(arena, window, out);
+  } else {
+    out.push_str("()");
+  }
+}
+
+fn write_window(arena: &anydb_parser::AstArena, window: &WindowDef, out: &mut SqlWriter) {
+  out.push_char('(');
+  let mut first = true;
+  if let Some(base) = &window.base {
+    out.ident(base.as_str());
+    first = false;
+  }
+  if !window.partition_li.is_empty() {
+    if !first {
+      out.push_char(' ');
+    }
+    first = false;
+    out.push_str("PARTITION BY ");
+    write_expr_list(arena, window.partition_li, out);
+  }
+  if !window.order_li.is_empty() {
+    if !first {
+      out.push_char(' ');
+    }
+    first = false;
+    out.push_str("ORDER BY ");
+    write_order_list(arena, window.order_li, out);
+  }
+  if let Some(frame) = &window.frame {
+    if !first {
+      out.push_char(' ');
+    }
+    write_frame(arena, frame, out);
+  }
+  out.push_char(')');
+}
+
+fn write_frame(arena: &anydb_parser::AstArena, frame: &FrameClause, out: &mut SqlWriter) {
+  out.push_str(match frame.unit {
+    FrameUnit::Rows => "ROWS ",
+    FrameUnit::Range => "RANGE ",
+    FrameUnit::Groups => "GROUPS ",
+  });
+  write_frame_bound(arena, &frame.start, out);
+  if let Some(end) = &frame.end {
+    out.push_str(" AND ");
+    write_frame_bound(arena, end, out);
+  }
+  if let FrameExclusion::NoOthers = frame.exclusion {
+  } else {
+    out.push_str(match frame.exclusion {
+      FrameExclusion::CurrentRow => " EXCLUDE CURRENT ROW",
+      FrameExclusion::Group => " EXCLUDE GROUP",
+      FrameExclusion::Ties => " EXCLUDE TIES",
+      FrameExclusion::NoOthers => "",
+    });
+  }
+}
+
+fn write_frame_bound(arena: &anydb_parser::AstArena, bound: &FrameBound, out: &mut SqlWriter) {
+  match bound {
+    FrameBound::UnboundedPreceding => out.push_str("UNBOUNDED PRECEDING"),
+    FrameBound::Preceding(expr) => {
+      if let Some(expr) = expr {
+        write_expr(arena, *expr, out);
+        out.push_char(' ');
+      }
+      out.push_str("PRECEDING");
+    }
+    FrameBound::CurrentRow => out.push_str("CURRENT ROW"),
+    FrameBound::Following(expr) => {
+      if let Some(expr) = expr {
+        write_expr(arena, *expr, out);
+        out.push_char(' ');
+      }
+      out.push_str("FOLLOWING");
+    }
+    FrameBound::UnboundedFollowing => out.push_str("UNBOUNDED FOLLOWING"),
+  }
+}
+
+fn write_group_list(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  let mut first = true;
+  for id in arena.list_slice(list) {
+    let Node::Grouping(grouping) = arena.node(*id) else {
+      continue;
+    };
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    match grouping {
+      GroupingSet::Expr { expr, .. } => write_expr(arena, *expr, out),
+      GroupingSet::Rollup { item_li, .. } => {
+        out.push_str("ROLLUP (");
+        write_group_list(arena, *item_li, out);
+        out.push_char(')');
+      }
+      GroupingSet::Cube { item_li, .. } => {
+        out.push_str("CUBE (");
+        write_group_list(arena, *item_li, out);
+        out.push_char(')');
+      }
+      GroupingSet::SetList { item_li, .. } => {
+        out.push_str("GROUPING SETS (");
+        write_group_list(arena, *item_li, out);
+        out.push_char(')');
+      }
+      GroupingSet::Empty(_) => out.push_str("()"),
+    }
+  }
+}
+
+fn write_expr_list(arena: &anydb_parser::AstArena, list: NodeList, out: &mut SqlWriter) {
+  let mut first = true;
+  for id in arena.list_slice(list) {
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    write_expr(arena, ExprAstId(id.0), out);
+  }
+}
+
+// --- index / constraint / trigger / function ------------------------------
+
+fn write_index_def(
+  index: &anydb_parser::IndexDef,
+  arena: &anydb_parser::AstArena,
+  out: &mut SqlWriter,
+) -> Result<()> {
+  out.push_str("CREATE ");
+  if index.unique {
+    out.push_str("UNIQUE ");
+  }
+  out.push_str("INDEX ");
+  if let Some(name) = index.name {
+    write_name_part_li(arena, name, out);
+    out.push_char(' ');
+  }
+  out.push_str("ON ");
+  if index.only {
+    out.push_str("ONLY ");
+  }
+  write_name_part_li(arena, index.table, out);
+  if !index.method.is_empty() {
+    out.push_str(" USING ");
+    write_name_part_li(arena, index.method, out);
+    out.push_char(' ');
+  }
+  out.push_char('(');
+  let mut first = true;
+  for id in arena.list_slice(index.element_li) {
+    let Node::IndexElem(elem) = arena.node(*id) else {
+      continue;
+    };
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    write_index_elem(arena, elem, out);
+  }
+  out.push_char(')');
+  if index.nulls_not_distinct {
+    out.push_str(" NULLS NOT DISTINCT");
+  }
+  if !index.include_li.is_empty() {
+    out.push_str(" INCLUDE (");
+    write_name_part_li(arena, index.include_li, out);
+    out.push_char(')');
+  }
+  if let Some(where_clause) = index.where_clause {
+    out.push_str(" WHERE ");
+    write_expr(arena, where_clause, out);
+  }
+  Ok(())
+}
+
+fn write_index_elem(arena: &anydb_parser::AstArena, elem: &IndexElem, out: &mut SqlWriter) {
+  write_expr(arena, elem.expr, out);
+  if !elem.collation.is_empty() {
+    out.push_str(" COLLATE ");
+    write_name_part_li(arena, elem.collation, out);
+  }
+  if !elem.opclass.is_empty() {
+    out.push_char(' ');
+    write_name_part_li(arena, elem.opclass, out);
+  }
+  match elem.dir {
+    SortDir::Default => {}
+    SortDir::Asc => out.push_str(" ASC"),
+    SortDir::Desc => out.push_str(" DESC"),
+  }
+  match elem.nulls {
+    NullOrder::Default => {}
+    NullOrder::First => out.push_str(" NULLS FIRST"),
+    NullOrder::Last => out.push_str(" NULLS LAST"),
+  }
+}
+
+fn write_column_def(
+  arena: &anydb_parser::AstArena,
+  column: &anydb_parser::ColumnDef<'_>,
+  out: &mut SqlWriter,
+) {
+  out.ident(column.name.as_str());
+  out.push_char(' ');
+  write_type_node(arena, column.type_name, out);
+  for con_id in arena.list_slice(column.constraint_li) {
+    if let Node::Constraint { node, .. } = arena.node(*con_id) {
+      write_constraint_body(arena, node, out);
+    }
+  }
+}
+
+fn write_table_constraint(
+  arena: &anydb_parser::AstArena,
+  constraint: &TableConstraint,
+  out: &mut SqlWriter,
+) {
+  if let Some(name) = &constraint.name {
+    out.push_str("CONSTRAINT ");
+    out.ident(name.as_str());
+    out.push_char(' ');
+  }
+  write_constraint_body(arena, &constraint.constraint, out);
+  if !constraint.column_li.is_empty() {
+    out.push_str(" (");
+    write_name_part_li(arena, constraint.column_li, out);
+    out.push_char(')');
+  }
+}
+
+fn write_constraint_body(
+  arena: &anydb_parser::AstArena,
+  constraint: &anydb_parser::Constraint,
+  out: &mut SqlWriter,
+) {
+  use anydb_parser::Constraint;
+  match constraint {
+    Constraint::NotNull => out.push_str(" NOT NULL"),
+    Constraint::Null => out.push_str(" NULL"),
+    Constraint::Default(expr) => {
+      out.push_str(" DEFAULT ");
+      write_expr(arena, *expr, out);
+    }
+    Constraint::PrimaryKey => out.push_str(" PRIMARY KEY"),
+    Constraint::Unique => out.push_str(" UNIQUE"),
+    Constraint::Check(expr) => {
+      out.push_str(" CHECK (");
+      write_expr(arena, *expr, out);
+      out.push_char(')');
+    }
+    Constraint::References { table, column_li } => {
+      out.push_str(" REFERENCES ");
+      write_name_part_li(arena, *table, out);
+      if !column_li.is_empty() {
+        out.push_str(" (");
+        write_name_part_li(arena, *column_li, out);
+        out.push_char(')');
+      }
+    }
+    Constraint::Generated { expr, stored } => {
+      out.push_str(" GENERATED ALWAYS AS (");
+      write_expr(arena, *expr, out);
+      out.push_str(") ");
+      out.push_str(if stored.unwrap_or(true) {
+        "STORED"
+      } else {
+        "VIRTUAL"
+      });
+    }
+    Constraint::Identity { always } => {
+      out.push_str(if *always {
+        " GENERATED ALWAYS AS IDENTITY"
+      } else {
+        " GENERATED BY DEFAULT AS IDENTITY"
+      });
+    }
+    Constraint::Collate(list) => {
+      out.push_str(" COLLATE ");
+      write_name_part_li(arena, *list, out);
+    }
+    Constraint::Generic => {}
+  }
+}
+
+fn write_function_def(
+  func: &anydb_parser::FunctionDef,
+  arena: &anydb_parser::AstArena,
+  out: &mut SqlWriter,
+) -> Result<()> {
+  out.push_str("CREATE OR REPLACE FUNCTION ");
+  write_name_part_li(arena, func.name, out);
+  out.push_char('(');
+  let mut first = true;
+  for id in arena.list_slice(func.arg_li) {
+    let Node::FuncArg(arg) = arena.node(*id) else {
+      continue;
+    };
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    write_function_arg(arena, arg, out);
+  }
+  out.push_char(')');
+  if let Some(return_type) = func.return_type {
+    out.push_str(" RETURNS ");
+    write_type_node(arena, return_type, out);
+  }
+  if !func.language.is_empty() {
+    out.push_str(" LANGUAGE ");
+    write_name_part_li(arena, func.language, out);
+  }
+  if let Some(body) = func.body {
+    out.push_str(" AS ");
+    write_expr(arena, body, out);
+  }
+  Ok(())
+}
+
+fn write_function_arg(arena: &anydb_parser::AstArena, arg: &FunctionArg, out: &mut SqlWriter) {
+  if let Some(mode) = &arg.mode {
+    out.ident(mode.as_str());
+    out.push_char(' ');
+  }
+  if let Some(name) = &arg.name {
+    out.ident(name.as_str());
+    out.push_char(' ');
+  }
+  write_type_node(arena, arg.type_name, out);
+  if let Some(default) = arg.default {
+    out.push_str(" DEFAULT ");
+    write_expr(arena, default, out);
+  }
+}
+
+/// Names one column of a table by identifier.
+#[inline]
+pub fn column_ident(name: &str) -> String {
+  quote_ident(name)
+}

@@ -1,0 +1,27 @@
+[package]
+name = "anydb_plugin_crypto"
+description = "Built-in pgcrypto and uuid-ossp extensions for anydb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["pgcrypto", "uuid_ossp"]
+pgcrypto = []
+uuid_ossp = []
+
+[dependencies]
+getrandom = "0.4.3"
+hmac = "0.13.0"
+md-5 = "0.11.0"
+pbkdf2 = "0.13.0"
+anydb_base.workspace = true
+anydb_plugin_spi.workspace = true
+sha2 = "0.11.3"
+uuid = { version = "1.29.3", features = ["v4"] }

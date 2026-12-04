@@ -1,0 +1,142 @@
+//! Structured table-store errors with their PostgreSQL SQLSTATE mapping.
+
+use core::result;
+
+use anydb_base::{
+  ColId, Error as BaseError, PgDiag, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_IN_FAILED_TXN, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
+};
+use anydb_catalog::Error as CatalogError;
+use anydb_index::Error as IndexError;
+use anydb_kv::KvError;
+use anydb_tuple::Error as TupleError;
+use thiserror::Error;
+
+/// `savepoint_does_not_exist`.
+pub const SQLSTATE_UNDEFINED_SAVEPOINT: &str = "3B001";
+/// `active_sql_transaction`.
+pub const SQLSTATE_ACTIVE_SQL_TXN: &str = "25001";
+/// `data_exception`.
+pub const SQLSTATE_DATA_EXCEPTION: &str = "22000";
+/// `read_only_sql_transaction`.
+pub const SQLSTATE_READ_ONLY_TXN: &str = "25006";
+
+/// Result alias carrying [`Error`].
+pub type Result<T> = result::Result<T, Error>;
+
+/// Failure raised by the table store or its transaction router.
+#[derive(Debug, Error)]
+pub enum Error {
+  /// The storage layer failed.
+  #[error(transparent)]
+  Kv(#[from] KvError),
+
+  /// A shared base-layer failure.
+  #[error(transparent)]
+  Base(#[from] BaseError),
+
+  /// Catalog metadata is inconsistent with the row.
+  #[error(transparent)]
+  Catalog(#[from] CatalogError),
+
+  /// Secondary-index maintenance failed.
+  #[error(transparent)]
+  Index(#[from] IndexError),
+
+  /// A Row v2 payload does not match its layout or checksum.
+  #[error("tuple codec: {0}")]
+  Tuple(#[from] TupleError),
+
+  /// A row value cannot be interpreted under its declared column type.
+  #[error("corrupt row: {0}")]
+  CorruptRow(&'static str),
+
+  /// The requested column is not part of the table.
+  #[error("column {0:?} is not part of the table")]
+  MissingColumn(ColId),
+
+  /// A read or write escaped the Mode A scope boundary.
+  #[error("operation crosses the tenant scope boundary")]
+  CrossTenant,
+
+  /// A read set or predicate predicate changed after the snapshot.
+  #[error("serialization failure: {0}")]
+  Serialization(&'static str),
+
+  /// A `NOWAIT` lock acquisition found a conflicting holder.
+  #[error("lock not available: {0}")]
+  LockUnavailable(&'static str),
+
+  /// Every statement except `ROLLBACK` is rejected in this state.
+  #[error("current transaction is aborted, commands ignored until end of transaction block")]
+  InFailedTransaction,
+
+  /// The transaction already committed or rolled back.
+  #[error("transaction is not active")]
+  NotActive,
+
+  /// The named savepoint does not exist at the current depth.
+  #[error("savepoint does not exist")]
+  MissingSavepoint,
+
+  /// The requested feature is not available in the current transaction shape.
+  #[error("feature not supported: {0}")]
+  Unsupported(&'static str),
+
+  /// The table's tier policy rejects every write.
+  #[error("cannot execute write on a read-only tier")]
+  ReadOnlyTier,
+
+  /// The blob store refused a cold-segment operation.
+  #[error("cold segment failure: {0}")]
+  Blob(&'static str),
+
+  /// A bound statement, transaction or lock deadline expired.
+  #[error("{0}")]
+  Timeout(TimeoutKind),
+}
+
+impl Error {
+  /// PostgreSQL SQLSTATE exposed by the server layer.
+  pub fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::Kv(KvError::Timeout(kind)) | Self::Timeout(kind) => kind.sqlstate(),
+      Self::Kv(KvError::Deadlock) => SQLSTATE_DEADLOCK_DETECTED,
+      Self::Kv(KvError::Conflict | KvError::KeyLocked(_)) | Self::Serialization(_) => {
+        SQLSTATE_SERIALIZATION_FAILURE
+      }
+      Self::Kv(KvError::UnsafeDestroyRejected(_)) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::Kv(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::Base(err) => err.sqlstate(),
+      Self::Catalog(err) => err.sqlstate(),
+      Self::Index(err) => err.sqlstate(),
+      Self::Tuple(_) | Self::CorruptRow(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::MissingColumn(_) => "42703",
+      Self::CrossTenant => "42501",
+      Self::LockUnavailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
+      Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,
+      Self::NotActive => SQLSTATE_ACTIVE_SQL_TXN,
+      Self::MissingSavepoint => SQLSTATE_UNDEFINED_SAVEPOINT,
+      Self::Unsupported(_) | Self::Blob(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,
+    }
+  }
+
+  /// PostgreSQL v3 diagnostic carrying the exact wire fields.
+  pub fn to_pg_diag(&self) -> PgDiag {
+    match self {
+      Self::Base(error) => error.to_pg_diag(),
+      Self::Catalog(error) => error.to_pg_diag(),
+      Self::Index(error) => error.to_pg_diag(),
+      _ => PgDiag::new(self.sqlstate(), self.to_string()),
+    }
+  }
+
+  /// Whether the caller may retry the whole transaction.
+  pub fn is_retryable(&self) -> bool {
+    matches!(
+      self,
+      Self::Serialization(_) | Self::Kv(KvError::Conflict | KvError::Deadlock)
+    )
+  }
+}

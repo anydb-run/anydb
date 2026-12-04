@@ -1,0 +1,170 @@
+//! Prometheus rendering and admin routing.
+
+use std::error;
+
+use anydb::{AnyDbConfig, AnyDbInstance};
+use anydb_srv::admin::{CoreStatReport, MetricsSnapshot, route, route_with_health};
+use hio::MockRuntime;
+
+fn snapshot() -> MetricsSnapshot {
+  MetricsSnapshot {
+    node_id: 7,
+    infra_core_cnt: 1,
+    worker_core_cnt: 3,
+    idle_conn: 11,
+    active_conn: 2,
+    tso_us: 42,
+    tikv_slow_score: 0.5,
+    cdc_lag_ms: 9,
+    usage_flush_cnt: 5,
+    billing_request_cnt: 6,
+    paging_split_cnt: 3,
+    skip_bucket_cnt: 2,
+    lock_resolve_cnt: 1,
+    region_retry_cnt: 4,
+    replication_lag_ms: 8,
+    default_tenant_timeout_ms: Some(500),
+    uptime_s: 77,
+  }
+}
+
+#[test]
+fn metrics_export_the_expected_family() {
+  let text = snapshot().render();
+  for needle in [
+    "anydb_up 1",
+    "anydb_core_cnt{role=\"infra\"} 1",
+    "anydb_core_cnt{role=\"worker\"} 3",
+    "anydb_conn{state=\"idle\"} 11",
+    "anydb_conn{state=\"active\"} 2",
+    "anydb_tso_rtt_us 42",
+    "anydb_tikv_slow_score 0.5000",
+    "anydb_billing_request_total 6",
+    "anydb_billing_flush_total 5",
+    "anydb_paging_split_total 3",
+    "anydb_skip_bucket_total 2",
+    "anydb_lock_resolve_total 1",
+    "anydb_region_retry_total 4",
+    "anydb_replication_lag_ms 8",
+    "anydb_default_tenant_timeout_ms 500",
+    "anydb_uptime_seconds 77",
+  ] {
+    assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
+  }
+}
+
+#[test]
+fn unlimited_tenant_template_is_not_exported() {
+  let snap = MetricsSnapshot::default();
+  assert!(!snap.render().contains("default_tenant_timeout"));
+}
+
+#[test]
+fn health_and_liveness_are_plain_ok() {
+  let snap = snapshot();
+  assert_eq!(route("/healthz", &snap).status, 200);
+  assert_eq!(route("/livez", &snap).body, "ok\n");
+  assert_eq!(route("/metrics?ts=1", &snap).status, 200);
+  assert_eq!(route("/nope", &snap).status, 404);
+}
+
+#[test]
+fn live_query_increments_the_exported_counter() -> Result<(), Box<dyn error::Error>> {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let metrics = instance.engine().metrics.clone();
+    let mut session = instance.session()?;
+    session
+      .execute("SELECT 1 AS one")
+      .await
+      .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+    session
+      .execute("SELECT 2 AS two")
+      .await
+      .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+    assert_eq!(metrics.request_cnt(), 2);
+    let mut snap = MetricsSnapshot::default();
+    snap.apply_runtime(&metrics);
+    assert!(snap.billing_request_cnt >= 2);
+    assert!(snap.usage_flush_cnt >= 2);
+    assert_eq!(snap.active_conn, 0);
+    assert!(snap.idle_conn >= 1);
+    let text = route("/metrics", &snap).body;
+    assert!(text.contains("anydb_billing_request_total 2"));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn response_encoding_sets_length_and_closes() {
+  let encoded = route("/healthz", &snapshot()).encode();
+  let text = String::from_utf8(encoded).expect("utf-8 response");
+  assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+  assert!(text.contains("Content-Length: 3\r\n"));
+  assert!(text.ends_with("\r\n\r\nok\n"));
+}
+
+#[test]
+fn core_report_aggregates_counter_li_and_draining_healthz() {
+  let mut snap = snapshot();
+  let report_li = [
+    CoreStatReport {
+      core_idx: 1,
+      ready: true,
+      active_conn: 3,
+      idle_conn: 5,
+      billing_request_cnt: 10,
+      usage_flush_cnt: 2,
+      tso_us: 30,
+      tikv_slow_score: 0.2,
+      cdc_lag_ms: 4,
+      paging_split_cnt: 1,
+      skip_bucket_cnt: 2,
+      lock_resolve_cnt: 1,
+      region_retry_cnt: 3,
+      replication_lag_ms: 6,
+      uptime_s: 50,
+    },
+    CoreStatReport {
+      core_idx: 2,
+      ready: false,
+      active_conn: 4,
+      idle_conn: 7,
+      billing_request_cnt: 15,
+      usage_flush_cnt: 3,
+      tso_us: 80,
+      tikv_slow_score: 0.9,
+      cdc_lag_ms: 12,
+      paging_split_cnt: 4,
+      skip_bucket_cnt: 5,
+      lock_resolve_cnt: 2,
+      region_retry_cnt: 1,
+      replication_lag_ms: 11,
+      uptime_s: 65,
+    },
+  ];
+  snap.apply_core_report_li(&report_li);
+  assert_eq!(snap.active_conn, 7);
+  assert_eq!(snap.idle_conn, 12);
+  assert_eq!(snap.billing_request_cnt, 25);
+  assert_eq!(snap.usage_flush_cnt, 5);
+  assert_eq!(snap.paging_split_cnt, 5);
+  assert_eq!(snap.skip_bucket_cnt, 7);
+  assert_eq!(snap.lock_resolve_cnt, 3);
+  assert_eq!(snap.region_retry_cnt, 4);
+  assert_eq!(snap.tso_us, 80);
+  assert!((snap.tikv_slow_score - 0.9).abs() < f64::EPSILON);
+  assert_eq!(snap.cdc_lag_ms, 12);
+  assert_eq!(snap.replication_lag_ms, 11);
+  assert_eq!(snap.uptime_s, 65);
+
+  let ok = route_with_health("/healthz", &snap, true);
+  assert_eq!(ok.status, 200);
+  assert_eq!(ok.body, "ok\n");
+
+  let draining = route_with_health("/healthz", &snap, false);
+  assert_eq!(draining.status, 503);
+  assert_eq!(draining.body, "draining\n");
+}

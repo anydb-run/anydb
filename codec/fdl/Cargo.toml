@@ -1,0 +1,31 @@
+[package]
+name = "anydb_fdl"
+description = "Apache Fory IDL parser and Rust source generator"
+keywords = ["fdl", "fory", "idl", "parser", "codegen"]
+categories = ["parser-implementations", "encoding", "development-tools"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hipstr = "0.8.2"
+ihash = "0.2.4"
+jiff = "1.1.0"
+anydb_base.workspace = true
+anydb_int.workspace = true
+phf = { version = "0.14.0", features = ["macros"] }
+smallvec = "1.16.6"
+sonic-rs = "0.5.12"
+thiserror = "2.0.21"
+uuid = "1.29.3"
+
+[dev-dependencies]
+ctor = "1.0.14"
+log_init = "0.1.40"
+anydb_fory.workspace = true

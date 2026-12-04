@@ -1,0 +1,3 @@
+# Bind-mounted data: docker/pg/docker-compose.yml puts the PostgreSQL Unix
+# socket directory under docker/data/pg/socket.
+/data/

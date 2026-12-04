@@ -1,0 +1,51 @@
+[package]
+name = "anydb_pgext"
+description = "PostgreSQL 19 fixed-width integer types and a pgvector-compatible vector type"
+keywords = ["postgresql", "extension", "integer", "unsigned", "vector"]
+categories = ["database"]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MulanPSL-2.0"
+repository = ""
+homepage = "https://anydb.run"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["pg19"]
+pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
+pg_test = []
+
+[dependencies]
+anydb_int = { path = "../../core/int" }
+pgrx = "=0.20.1"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+pgrx-tests = "=0.20.1"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = "thin"
+
+# Standalone workspace: the root anydb workspace must never build this crate,
+# because the root `.cargo/config.toml` forces `build-std` with
+# `panic_abort`, while pgrx requires `panic = "unwind"`.
+[workspace]
+members = []
+
+[lints.rust]
+unused_unsafe = "deny"
+
+[lints.clippy]
+# Every unsafe block carries an English `// SAFETY:` invariant note.
+undocumented_unsafe_blocks = "deny"

@@ -1,0 +1,26 @@
+//! TiKV 9 cost-based optimizer: range pruning, pushdown splitting, statistics
+//! and join reordering.
+
+pub mod analyze;
+pub mod join;
+pub mod keyrange;
+pub mod prune;
+pub mod read;
+pub mod splitter;
+pub mod stat;
+
+pub use analyze::{AnalyzeKind, AnalyzePlan, REQ_TYPE_ANALYZE, REQ_TYPE_DAG};
+pub use join::{JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder};
+pub use keyrange::{
+  PruneResult, SCOPE_COL_ID, SCOPE_KEY_PREFIX, SCOPE_UPPER_TAG, clamp_range, index_scope_col_len,
+  intersect_list, literal_key_bytes, normalize, prune_scan, register_scope_col, scope_prefix,
+  scope_range,
+};
+pub use prune::prune_columns;
+pub use read::{ReadStrategy, ReplicaRead, StaleRead};
+pub use splitter::{
+  AggAnalysis, LocalExec, PartialAggKind, PartialColumn, PartitionTopN, PushdownPlan,
+  RuntimeFilterHint, RuntimeFilterKind, SplitterCtx, TiKvExec, TiKvPushdownSplitter, VectorTopN,
+  analyze_aggregate, conjunct_li, detect_partition_top_n, detect_vector_top_n,
+};
+pub use stat::{ColumnStat, CountMinSketch, Histogram, TableStat};

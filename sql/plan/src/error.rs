@@ -1,0 +1,328 @@
+//! Binding, planning and optimizer failures with PostgreSQL SQLSTATE codes.
+
+use core::result::Result as CoreResult;
+
+use anydb_base::{
+  PgDiag, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  pg_err::{SQLSTATE_DUPLICATE_ALIAS, SQLSTATE_WRONG_OBJECT_TYPE},
+};
+use hipstr::LocalHipStr;
+use thiserror::Error;
+
+/// `ambiguous_column`.
+pub const SQLSTATE_AMBIGUOUS_COLUMN: &str = "42702";
+/// `undefined_column`.
+pub const SQLSTATE_UNDEFINED_COLUMN: &str = "42703";
+/// `grouping_error`.
+pub const SQLSTATE_GROUPING_ERROR: &str = "42803";
+/// `invalid_column_reference`.
+pub const SQLSTATE_INVALID_COLUMN_REFERENCE: &str = "42P10";
+/// `undefined_function`.
+pub const SQLSTATE_UNDEFINED_FUNCTION: &str = "42883";
+/// `undefined_schema`.
+pub const SQLSTATE_UNDEFINED_SCHEMA: &str = "3F000";
+/// `undefined_object`.
+pub const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
+/// `undefined_table`.
+pub const SQLSTATE_UNDEFINED_TABLE: &str = "42P01";
+/// `datatype_mismatch`.
+pub const SQLSTATE_DATATYPE_MISMATCH: &str = "42804";
+/// `feature_not_supported`.
+pub const SQLSTATE_FEATURE_NOT_SUPPORTED: &str = "0A000";
+/// `invalid_parameter_value`.
+pub const SQLSTATE_INVALID_PARAMETER_VALUE: &str = "22023";
+/// `syntax_error`.
+pub const SQLSTATE_SYNTAX_ERROR: &str = "42601";
+/// `invalid_catalog_name`, raised for an unknown database name.
+pub const SQLSTATE_UNDEFINED_DATABASE: &str = "3D000";
+/// `internal_error`.
+pub const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
+
+/// Result alias carrying [`enum@Error`].
+pub type Result<T> = CoreResult<T, Error>;
+
+/// One binding or planning failure.
+#[derive(Debug, Error)]
+pub enum Error {
+  /// The SQL front end rejected the statement.
+  #[error(transparent)]
+  Parser(#[from] anydb_parser::Error),
+
+  /// The catalog rejected a descriptor.
+  #[error(transparent)]
+  Catalog(#[from] anydb_catalog::Error),
+
+  /// A type or other catalog object is not defined.
+  #[error("object \"{name}\" does not exist")]
+  UndefinedObject {
+    /// Requested object name.
+    name: String,
+  },
+
+  /// A schema name is not present in the catalog.
+  #[error("schema \"{schema}\" does not exist")]
+  UndefinedSchema {
+    /// Requested schema name.
+    schema: String,
+  },
+
+  /// A relation name is not present in the catalog or the query scope.
+  #[error("relation \"{name}\" does not exist")]
+  UndefinedTable {
+    /// Requested relation name.
+    name: String,
+  },
+
+  /// A column name is not present in the query scope.
+  #[error("column \"{name}\" does not exist")]
+  UndefinedColumn {
+    /// Requested column name.
+    name: String,
+  },
+
+  /// An unqualified column name matches more than one relation.
+  #[error("column reference \"{name}\" is ambiguous")]
+  AmbiguousColumn {
+    /// Ambiguous column name.
+    name: String,
+  },
+
+  /// A select expression uses a column that is not grouped.
+  #[error(
+    "column \"{name}\" must appear in the GROUP BY clause or be used in an aggregate function"
+  )]
+  Grouping {
+    /// Offending column name.
+    name: String,
+  },
+
+  /// Two types cannot be connected by an allowed cast.
+  #[error("cannot cast type {from} to {to}")]
+  TypeMismatch {
+    /// Source type name.
+    from: &'static str,
+    /// Target type name.
+    to: &'static str,
+  },
+
+  /// No built-in function matches the call.
+  #[error("function {name}({arg_li}) does not exist")]
+  UndefinedFunction {
+    /// Function name.
+    name: String,
+    /// Comma-separated argument type names.
+    arg_li: String,
+  },
+
+  /// An ordinal reference is outside the select list.
+  #[error("invalid ordinal reference: {0}")]
+  InvalidOrdinal(i64),
+
+  /// An `ORDER BY` position is outside the select list.
+  #[error("ORDER BY position {0} is not in select list")]
+  InvalidSortOrdinal(i64),
+
+  /// `SELECT DISTINCT` requires every sort key in the select list.
+  #[error("for SELECT DISTINCT, ORDER BY expressions must appear in select list")]
+  DistinctOrder,
+
+  /// Source and target column counts differ.
+  #[error("column count mismatch: expected {expected}, found {found}")]
+  ColumnCount {
+    /// Required count.
+    expected: usize,
+    /// Supplied count.
+    found: usize,
+  },
+
+  /// A qualified name reads another database without opt-in.
+  #[error("cross-database references are not implemented: \"{name}\"")]
+  CrossDatabase {
+    /// Offending qualified name.
+    name: String,
+  },
+
+  /// A cross-database reference names a database the catalog does not hold.
+  #[error("database \"{name}\" does not exist")]
+  UndefinedDatabase {
+    /// Requested database name.
+    name: String,
+  },
+
+  /// The construct is valid SQL but outside this binder's scope.
+  #[error("feature not supported: {0}")]
+  Unsupported(&'static str),
+
+  /// A statement targets a relation the current role may not modify.
+  #[error("permission denied for relation \"{relation}\": {reason}")]
+  InsufficientPrivilege {
+    /// Relation that rejected the write.
+    relation: LocalHipStr<'static>,
+    /// Why the write is disallowed.
+    reason: &'static str,
+  },
+
+  /// A parameter or literal violates a binder constraint.
+  #[error("invalid parameter: {0}")]
+  InvalidParameter(&'static str),
+
+  /// `ON CONFLICT DO UPDATE/SELECT` names no arbiter.
+  #[error("ON CONFLICT DO {action} requires inference specification or constraint name")]
+  OnConflictMissingArbiter {
+    /// `UPDATE` or `SELECT`.
+    action: &'static str,
+  },
+
+  /// No unique or exclusion index matches the inferred arbiter columns.
+  #[error("there is no unique or exclusion constraint matching the ON CONFLICT specification")]
+  OnConflictNoMatchingConstraint,
+
+  /// `ASC` or `DESC` appeared in an `ON CONFLICT` arbiter element.
+  #[error("ASC/DESC is not allowed in ON CONFLICT clause")]
+  OnConflictOrderNotAllowed,
+
+  /// `NULLS FIRST` or `NULLS LAST` appeared in an `ON CONFLICT` arbiter element.
+  #[error("NULLS FIRST/LAST is not allowed in ON CONFLICT clause")]
+  OnConflictNullsNotAllowed,
+
+  /// The arbiter resolves to an exclusion constraint.
+  #[error("ON CONFLICT DO {action} not supported with exclusion constraints")]
+  OnConflictExclusion {
+    /// `UPDATE` or `SELECT`.
+    action: &'static str,
+  },
+
+  /// `ON CONFLICT DO SELECT` requires a `RETURNING` list in PostgreSQL 19.
+  #[error("ON CONFLICT DO SELECT requires a RETURNING clause")]
+  OnConflictSelectWithoutReturning,
+
+  /// A `RETURNING` list references the `excluded` pseudo-relation.
+  #[error("invalid reference to FROM-clause entry for table \"excluded\"")]
+  ExcludedInReturning,
+
+  /// An `ON CONFLICT ON CONSTRAINT` name is not present.
+  #[error("constraint \"{name}\" for table \"{table}\" does not exist")]
+  ConstraintNotFound {
+    /// Requested constraint name.
+    name: String,
+    /// Target table name.
+    table: String,
+  },
+
+  /// A `RETURNING WITH` alias collides with a visible relation.
+  #[error("table name \"{name}\" specified more than once")]
+  DuplicateAlias {
+    /// Colliding alias.
+    name: String,
+  },
+
+  /// An optimizer invariant was violated.
+  #[error("invalid plan: {0}")]
+  InvalidPlan(&'static str),
+
+  /// A binder invariant was violated.
+  #[error("internal binder invariant: {0}")]
+  Internal(&'static str),
+}
+
+impl Error {
+  /// PostgreSQL SQLSTATE code for this failure.
+  pub const fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::Parser(error) => error.sqlstate(),
+      Self::Catalog(error) => catalog_sqlstate(error),
+      Self::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,
+      Self::UndefinedSchema { .. } => SQLSTATE_UNDEFINED_SCHEMA,
+      Self::UndefinedTable { .. } => SQLSTATE_UNDEFINED_TABLE,
+      Self::UndefinedColumn { .. } => SQLSTATE_UNDEFINED_COLUMN,
+      Self::AmbiguousColumn { .. } => SQLSTATE_AMBIGUOUS_COLUMN,
+      Self::Grouping { .. } => SQLSTATE_GROUPING_ERROR,
+      Self::TypeMismatch { .. } => SQLSTATE_DATATYPE_MISMATCH,
+      Self::UndefinedFunction { .. } => SQLSTATE_UNDEFINED_FUNCTION,
+      Self::InvalidOrdinal(_) | Self::InvalidSortOrdinal(_) | Self::DistinctOrder => {
+        SQLSTATE_INVALID_COLUMN_REFERENCE
+      }
+      Self::ColumnCount { .. } => SQLSTATE_DATATYPE_MISMATCH,
+      Self::CrossDatabase { .. } => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::UndefinedDatabase { .. } => SQLSTATE_UNDEFINED_DATABASE,
+      Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::InsufficientPrivilege { .. } => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::InvalidParameter(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::OnConflictMissingArbiter { .. } => SQLSTATE_SYNTAX_ERROR,
+      Self::OnConflictNoMatchingConstraint
+      | Self::OnConflictOrderNotAllowed
+      | Self::OnConflictNullsNotAllowed => SQLSTATE_INVALID_COLUMN_REFERENCE,
+      Self::OnConflictExclusion { .. } => SQLSTATE_WRONG_OBJECT_TYPE,
+      Self::OnConflictSelectWithoutReturning => SQLSTATE_SYNTAX_ERROR,
+      Self::ExcludedInReturning => SQLSTATE_UNDEFINED_TABLE,
+      Self::ConstraintNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
+      Self::DuplicateAlias { .. } => SQLSTATE_DUPLICATE_ALIAS,
+      Self::InvalidPlan(_) | Self::Internal(_) => SQLSTATE_INTERNAL_ERROR,
+    }
+  }
+
+  /// PostgreSQL v3 diagnostic carrying detail, hint and object fields.
+  pub fn to_pg_diag(&self) -> PgDiag {
+    match self {
+      Self::Parser(error) => error.to_pg_diag(),
+      Self::OnConflictMissingArbiter { action } => PgDiag::new(
+        self.sqlstate(),
+        format!("ON CONFLICT DO {action} requires inference specification or constraint name"),
+      )
+      .with_hint("For example, ON CONFLICT (column_name)."),
+      Self::OnConflictNoMatchingConstraint => PgDiag::new(
+        self.sqlstate(),
+        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+      ),
+      Self::OnConflictExclusion { action } => PgDiag::new(
+        self.sqlstate(),
+        format!("ON CONFLICT DO {action} not supported with exclusion constraints"),
+      ),
+      Self::ExcludedInReturning => PgDiag::returning_excluded_reference(),
+      Self::UndefinedTable { name } => PgDiag::new(
+        self.sqlstate(),
+        format!("relation \"{name}\" does not exist"),
+      )
+      .with_table(name),
+      Self::UndefinedColumn { name } => PgDiag::column_does_not_exist(name),
+      Self::ConstraintNotFound { name, table } => PgDiag::new(
+        self.sqlstate(),
+        format!("constraint \"{name}\" for table \"{table}\" does not exist"),
+      )
+      .with_constraint(name)
+      .with_table(table),
+      Self::DuplicateAlias { name } => PgDiag::new(
+        self.sqlstate(),
+        format!("table name \"{name}\" specified more than once"),
+      )
+      .with_table(name),
+      Self::InsufficientPrivilege { relation, reason } => PgDiag::new(
+        self.sqlstate(),
+        format!("permission denied for relation \"{relation}\": {reason}"),
+      )
+      .with_table(relation.as_str()),
+      _ => PgDiag::new(self.sqlstate(), self.to_string()),
+    }
+  }
+}
+
+/// SQLSTATE of one catalog-layer failure.
+const fn catalog_sqlstate(error: &anydb_catalog::Error) -> &'static str {
+  use anydb_catalog::Error as CatalogError;
+  match error {
+    CatalogError::ReservedOid { .. } => SQLSTATE_UNDEFINED_OBJECT,
+    CatalogError::InvalidTable { .. } => SQLSTATE_UNDEFINED_TABLE,
+    CatalogError::Capacity { .. }
+    | CatalogError::BadShard { .. }
+    | CatalogError::Exhausted { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
+    CatalogError::LimitExceedsTenant { .. } | CatalogError::ConnLimitExceedsTenant { .. } => {
+      SQLSTATE_INSUFFICIENT_PRIVILEGE
+    }
+    CatalogError::RoleExists { .. } => SQLSTATE_DUPLICATE_OBJECT,
+    CatalogError::RoleNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
+    CatalogError::CorruptKey
+    | CatalogError::CorruptValue
+    | CatalogError::CorruptWatermark
+    | CatalogError::Kv(_) => SQLSTATE_INTERNAL_ERROR,
+  }
+}

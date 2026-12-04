@@ -1,0 +1,276 @@
+//! Per-core TLS acceptor with ALPN negotiation, shared buffer pool and SIGHUP reload.
+//!
+//! rustls owns its configuration behind an `Arc`, so this module is the one
+//! narrow boundary where that primitive appears. Every server-side value after
+//! construction is an `Rc` on the owning core: a slot keeps the current
+//! [`TlsAcceptor`] behind a `RefCell`, and a reload swaps it without touching
+//! an in-flight handshake.
+
+use core::{cell::RefCell, result::Result as CoreResult};
+use std::{fs, io::BufReader, path::Path, rc::Rc, sync::Arc};
+
+use hio::{
+  buf::BufPool,
+  net::current_net_core,
+  signal::{SignalError, watch_reload_with},
+  try_current_driver,
+};
+use hio_tls::{TlsAcceptor, TlsError};
+use hipstr::HipStr;
+use rustls::{
+  ServerConfig,
+  pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+};
+
+use crate::error::{Error, Result};
+
+/// Transport security policy a listener enforces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsMode {
+  /// Accept both plaintext and TLS on one listener when certificates exist.
+  #[default]
+  Allow,
+  /// Plaintext only; every TLS upgrade request is declined.
+  Disabled,
+  /// TLS only; plaintext sessions are rejected.
+  Require,
+}
+
+/// Where the server certificate and key come from.
+///
+/// Paths are kept for reload, so a SIGHUP re-reads the same files. DER input is
+/// kept in memory and supports a certificate generated at runtime.
+#[derive(Debug, Clone)]
+pub enum TlsSource {
+  /// PEM certificate chain and private key files.
+  Pem {
+    /// Certificate chain path.
+    cert: HipStr<'static>,
+    /// Private key path.
+    key: HipStr<'static>,
+  },
+  /// DER certificate and PKCS#8 private key bytes.
+  Der {
+    /// Leaf certificate, DER encoded.
+    cert: Vec<u8>,
+    /// Private key, PKCS#8 DER encoded.
+    key: Vec<u8>,
+  },
+}
+
+impl TlsSource {
+  /// Builds a PEM source from a certificate chain and key path.
+  pub fn pem(cert: impl Into<HipStr<'static>>, key: impl Into<HipStr<'static>>) -> Self {
+    Self::Pem {
+      cert: cert.into(),
+      key: key.into(),
+    }
+  }
+
+  /// Builds a DER source from a certificate and a PKCS#8 private key.
+  pub fn der(cert: Vec<u8>, key: Vec<u8>) -> Self {
+    Self::Der { cert, key }
+  }
+}
+
+/// Current acceptor of one core.
+///
+/// Cloning shares the slot, so a reload is visible to every task on that core
+/// while a handshake that already began keeps the acceptor it started with.
+#[derive(Clone)]
+pub struct TlsAcceptorSlot {
+  inner: Rc<SlotInner>,
+}
+
+/// State shared by every clone of one slot.
+struct SlotInner {
+  /// Acceptor used by the next handshake.
+  cur: RefCell<Rc<TlsAcceptor>>,
+  /// Material every reload re-reads.
+  source: RefCell<TlsSource>,
+  /// Pool every TLS record window is leased from.
+  pool: Rc<BufPool>,
+  /// ALPN protocols offered in preference order.
+  alpn_li: Vec<Vec<u8>>,
+}
+
+impl TlsAcceptorSlot {
+  /// Builds a slot on the active core and shares its buffer pool.
+  ///
+  /// # Errors
+  ///
+  /// Returns a material or rustls configuration failure.
+  pub fn new(source: TlsSource) -> Result<Self> {
+    Self::with_alpn(source, Vec::new())
+  }
+
+  /// Builds a slot with an explicit per-core buffer pool.
+  ///
+  /// # Errors
+  ///
+  /// Returns a material or rustls configuration failure.
+  pub fn with_pool(source: TlsSource, pool: Rc<BufPool>) -> Result<Self> {
+    Self::with_pool_alpn(source, pool, Vec::new())
+  }
+
+  /// Builds a slot on the active core with ALPN protocol negotiation.
+  ///
+  /// # Errors
+  ///
+  /// Returns a material or rustls configuration failure.
+  pub fn with_alpn(source: TlsSource, alpn_li: Vec<Vec<u8>>) -> Result<Self> {
+    let pool = current_net_core().shared_pool();
+    Self::with_pool_alpn(source, pool, alpn_li)
+  }
+
+  /// Builds a slot with an explicit buffer pool and ALPN protocol list.
+  ///
+  /// # Errors
+  ///
+  /// Returns a material or rustls configuration failure.
+  pub fn with_pool_alpn(
+    source: TlsSource,
+    pool: Rc<BufPool>,
+    alpn_li: Vec<Vec<u8>>,
+  ) -> Result<Self> {
+    let acceptor = build_acceptor(&source, &pool, &alpn_li)?;
+    Ok(Self {
+      inner: Rc::new(SlotInner {
+        cur: RefCell::new(acceptor),
+        source: RefCell::new(source),
+        pool,
+        alpn_li,
+      }),
+    })
+  }
+
+  /// Configured ALPN protocol list in preference order.
+  #[inline]
+  pub fn alpn_li(&self) -> &[Vec<u8>] {
+    &self.inner.alpn_li
+  }
+
+  /// Acceptor the next handshake must use.
+  #[inline]
+  pub fn get(&self) -> Rc<TlsAcceptor> {
+    Rc::clone(&self.inner.cur.borrow())
+  }
+
+  /// Re-reads the material and installs a fresh acceptor.
+  ///
+  /// # Errors
+  ///
+  /// Returns a material or rustls configuration failure; the previous acceptor
+  /// stays installed.
+  pub fn reload(&self) -> Result<()> {
+    let source = self.inner.source.borrow().clone();
+    let acceptor = build_acceptor(&source, &self.inner.pool, &self.inner.alpn_li)?;
+    *self.inner.cur.borrow_mut() = acceptor;
+    Ok(())
+  }
+
+  /// Installs new material and makes it the source of later reloads.
+  ///
+  /// # Errors
+  ///
+  /// Returns a material or rustls configuration failure; the previous acceptor
+  /// and source stay installed.
+  pub fn install(&self, source: TlsSource) -> Result<()> {
+    let acceptor = build_acceptor(&source, &self.inner.pool, &self.inner.alpn_li)?;
+    *self.inner.source.borrow_mut() = source;
+    *self.inner.cur.borrow_mut() = acceptor;
+    Ok(())
+  }
+
+  /// Arms a SIGHUP watch that reloads this slot after every delivery.
+  ///
+  /// # Errors
+  ///
+  /// Returns the signal watch failure, including a missing runtime context.
+  pub fn arm_reload(&self) -> Result<()> {
+    let driver = try_current_driver().ok_or(Error::Signal(SignalError::NoRuntime))?;
+    let slot = self.clone();
+    watch_reload_with(driver, move || {
+      if let Err(err) = slot.reload() {
+        log::error!("anydb_net: TLS certificate reload failed: {err}");
+      }
+    })?;
+    Ok(())
+  }
+
+  /// Path of the certificate file, or `None` for a DER source.
+  #[inline]
+  pub fn cert_path(&self) -> Option<String> {
+    match &*self.inner.source.borrow() {
+      TlsSource::Pem { cert, .. } => Some(cert.to_string()),
+      TlsSource::Der { .. } => None,
+    }
+  }
+}
+
+/// Builds an acceptor over one loaded key pair and ALPN protocol list.
+fn build_acceptor(
+  source: &TlsSource,
+  pool: &Rc<BufPool>,
+  alpn_li: &[Vec<u8>],
+) -> Result<Rc<TlsAcceptor>> {
+  let (cert_li, key) = load_material(source)?;
+  let cfg = server_cfg(cert_li, key, alpn_li)?;
+  Ok(Rc::new(TlsAcceptor::new(cfg).with_pool(Rc::clone(pool))))
+}
+
+/// Builds the rustls server configuration.
+#[expect(
+  clippy::disallowed_types,
+  reason = "rustls requires Arc for shared TLS config"
+)]
+fn server_cfg(
+  cert_li: Vec<CertificateDer<'static>>,
+  key: PrivateKeyDer<'static>,
+  alpn_li: &[Vec<u8>],
+) -> Result<Arc<ServerConfig>> {
+  let mut cfg = ServerConfig::builder()
+    .with_no_client_auth()
+    .with_single_cert(cert_li, key)
+    .map_err(TlsError::Rustls)?;
+  // kTLS needs the traffic secrets, and a TLS 1.3 ticket is a post-handshake
+  // record the kernel cannot hand back to userspace once it owns the socket.
+  cfg.enable_secret_extraction = true;
+  cfg.send_tls13_tickets = 0;
+  cfg.alpn_protocols = alpn_li.to_vec();
+  Ok(Arc::new(cfg))
+}
+
+/// Loads a certificate chain and private key from the configured source.
+fn load_material(
+  source: &TlsSource,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+  match source {
+    TlsSource::Der { cert, key } => {
+      let cert_li = vec![CertificateDer::from(cert.clone())];
+      let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
+      Ok((cert_li, key))
+    }
+    TlsSource::Pem { cert, key } => {
+      let cert_li = read_cert_li(Path::new(cert.as_str()))?;
+      let key = read_key(Path::new(key.as_str()))?;
+      Ok((cert_li, key))
+    }
+  }
+}
+
+/// Reads every certificate of a PEM chain.
+fn read_cert_li(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+  let mut reader = BufReader::new(fs::File::open(path)?);
+  let cert_li = rustls_pemfile::certs(&mut reader).collect::<CoreResult<Vec<_>, _>>()?;
+  if cert_li.is_empty() {
+    return Err(Error::TlsMaterial);
+  }
+  Ok(cert_li)
+}
+
+/// Reads the first private key of a PEM file.
+fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
+  let mut reader = BufReader::new(fs::File::open(path)?);
+  rustls_pemfile::private_key(&mut reader)?.ok_or(Error::TlsMaterial)
+}

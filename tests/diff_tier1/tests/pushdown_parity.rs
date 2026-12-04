@@ -1,0 +1,488 @@
+//! Coprocessor pushdown ON versus local-fallback OFF self-diff.
+//!
+//! Both execution paths consume the same four-row dataset:
+//!
+//! 1. the **pushdown path** plans through [`TiKvPushdownSplitter::split`], runs
+//!    the pushed operators inside the TiKV coprocessor through [`TiKvDagExec`]
+//!    over a deterministic [`MockCluster`], then applies the remaining
+//!    coordinator [`PhysExec`] operators;
+//! 2. the **local-fallback path** runs the same operators as local [`PhysExec`]
+//!    nodes over the raw rows and is cross-checked against the embedded
+//!    session, which reads the table through `TableStore`.
+//!
+//! Filters, SQL three-valued logic, arithmetic, aggregates, `ORDER BY` and
+//! `LIMIT` must produce byte-identical rows on both paths.
+
+use std::{error, rc::Rc};
+
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome};
+use anydb_base::{
+  DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, StorageTier, TableId, TenantId,
+  TierPolicy, TimeoutBudget, TimeoutCeiling,
+};
+use anydb_diff_tier1::{column_li, execute, text_row_li, value};
+use anydb_exec::{
+  AggSpec, AggregateExec, DataRow, ExecContext, FilterExec, LimitExec, PhysExec, Predicate,
+  ProjectExec, ScalarExpr, ScanExec, SlotValue, SortKeySpec, SortedExec, TiKvDagExec, ValuesExec,
+};
+use anydb_kv::{
+  CoprRow, CoprValue, DagPlan, KvBackend, MockCluster, MockTiKvClient, column_ref, order_by,
+};
+use anydb_parser::{NullOrder, SortDir};
+use anydb_pg_spi::{AuthLookup, SessionAuth};
+use anydb_plan::{
+  AggFunc, BindContext, PlanIr, PlanNode, RoleContext, SchemaSnapshot, SharedTableSpec, bind_sql,
+  opt::{LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  shared_table,
+};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Physical table identifier seeded into the mock TiKV cluster.
+const PHYS_TABLE_ID: i64 = 1_024;
+
+/// Full scan schema shared by the coprocessor and local rows.
+fn dataset_ty() -> Vec<SqlType> {
+  vec![
+    SqlType::Int8,
+    SqlType::Float8,
+    SqlType::Float8,
+    SqlType::Text,
+  ]
+}
+
+/// Catalog facts shared by the hot and cold bindings.
+fn snapshot(cold: bool) -> Result<SchemaSnapshot, Box<dyn error::Error>> {
+  let mut table = shared_table(SharedTableSpec {
+    tenant_id: TenantId::new(1),
+    db_id: DatabaseId::new(1),
+    schema_id: SchemaId::new(1),
+    table_id: TableId::new(100),
+    name: "m",
+    scope_id: ScopeId::new(7),
+    phys_table_id: PHYS_TABLE_ID,
+    col_li: &[
+      ("id", SqlType::Int8),
+      ("v", SqlType::Float8),
+      ("score", SqlType::Float8),
+      ("name", SqlType::Text),
+    ],
+  });
+  if cold {
+    table.meta.tier_policy = TierPolicy {
+      tier: StorageTier::Cold,
+      ..TierPolicy::HOT_ONLY
+    };
+  }
+  let mut snapshot = SchemaSnapshot::from_ddl("")?;
+  snapshot.with_table(table);
+  Ok(snapshot)
+}
+
+/// Binds one statement against a detached catalog snapshot.
+fn bind(snapshot: &SchemaSnapshot, sql: &str) -> Result<PlanIr, Box<dyn error::Error>> {
+  let ctx = BindContext::new(TenantId::new(1), DatabaseId::new(1), "offline", "alice");
+  Ok(bind_sql(
+    snapshot,
+    ctx,
+    RoleContext::role(RoleId::new(1)),
+    sql,
+  )?)
+}
+
+/// Same four rows in coprocessor layout.
+fn copr_row_li() -> Vec<CoprRow> {
+  vec![
+    CoprRow::new(
+      b"1".to_vec(),
+      vec![
+        CoprValue::Int(1),
+        CoprValue::Float(5.0),
+        CoprValue::Float(1.5),
+        CoprValue::Text(String::from("a")),
+      ],
+    ),
+    CoprRow::new(
+      b"2".to_vec(),
+      vec![
+        CoprValue::Int(2),
+        CoprValue::Float(15.0),
+        CoprValue::Float(2.5),
+        CoprValue::Text(String::from("b")),
+      ],
+    ),
+    CoprRow::new(
+      b"3".to_vec(),
+      vec![
+        CoprValue::Int(3),
+        CoprValue::Null,
+        CoprValue::Null,
+        CoprValue::Null,
+      ],
+    ),
+    CoprRow::new(
+      b"4".to_vec(),
+      vec![
+        CoprValue::Int(4),
+        CoprValue::Float(20.0),
+        CoprValue::Float(4.5),
+        CoprValue::Text(String::from("b")),
+      ],
+    ),
+  ]
+}
+
+/// Same four rows in executor layout.
+fn local_dataset() -> Vec<DataRow> {
+  vec![
+    vec![
+      OwnedDatum::Int8(1),
+      OwnedDatum::Float8(5.0),
+      OwnedDatum::Float8(1.5),
+      OwnedDatum::Text("a".into()),
+    ],
+    vec![
+      OwnedDatum::Int8(2),
+      OwnedDatum::Float8(15.0),
+      OwnedDatum::Float8(2.5),
+      OwnedDatum::Text("b".into()),
+    ],
+    vec![
+      OwnedDatum::Int8(3),
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+    ],
+    vec![
+      OwnedDatum::Int8(4),
+      OwnedDatum::Float8(20.0),
+      OwnedDatum::Float8(4.5),
+      OwnedDatum::Text("b".into()),
+    ],
+  ]
+}
+
+/// Builds a DAG pull rooted at one plan over the seeded mock cluster.
+fn dag_exec(plan: DagPlan, out_ty: Vec<SqlType>) -> Result<PhysExec, Box<dyn error::Error>> {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb")?;
+  cluster.seed_table(PHYS_TABLE_ID, copr_row_li());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let exec = TiKvDagExec::new(
+    KvBackend::Mock(client),
+    plan,
+    Vec::new(),
+    Vec::new(),
+    cluster.tso_one(),
+    out_ty,
+  );
+  Ok(PhysExec::Scan(Box::new(ScanExec::Dag(exec))))
+}
+
+/// Pulls every row of one operator tree.
+async fn collect(exec: &mut PhysExec) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
+  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut out = Vec::new();
+  while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+    out.extend(chunk.into_row_li());
+  }
+  Ok(out)
+}
+
+/// Runs one statement on the embedded session and owns its first output.
+async fn run_sql(
+  session: &mut EmbedSqlSession,
+  sql: &str,
+) -> Result<QueryOutcome, Box<dyn error::Error>> {
+  value(Box::pin(execute(session, sql)).await)
+}
+
+/// Opens the embedded session with the shared four-row table.
+async fn seeded_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+  let (tenant, database, role) = engine
+    .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
+    .await?;
+  let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+  let mut session = EmbedSqlSession::new(engine, auth);
+  run_sql(
+    &mut session,
+    "CREATE TABLE m (id int8 PRIMARY KEY, v float8, score float8, name text)",
+  )
+  .await?;
+  run_sql(
+    &mut session,
+    "INSERT INTO m VALUES (1, 5.0, 1.5, 'a'), (2, 15.0, 2.5, 'b'), \
+     (3, NULL, NULL, NULL), (4, 20.0, 4.5, 'b')",
+  )
+  .await?;
+  Ok(session)
+}
+
+/// Extracts the expression of one bound `SELECT` item.
+fn item_expr(plan: &PlanIr) -> Option<anydb_plan::ProjectItem> {
+  let plan_ref = PlanIr::as_ref(plan);
+  let PlanNode::Project { item_li, .. } = plan_ref.node(plan.root())? else {
+    return None;
+  };
+  plan_ref
+    .project_item_li
+    .get(item_li.start as usize)
+    .copied()
+}
+
+/// `count(*)`, `sum(v)`, `min(v)` and `max(v)` over `v`.
+fn agg_spec_li() -> Vec<AggSpec> {
+  vec![
+    AggSpec::count_star(),
+    AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1))),
+    AggSpec::new(AggFunc::Min, Some(ScalarExpr::Col(1))),
+    AggSpec::new(AggFunc::Max, Some(ScalarExpr::Col(1))),
+  ]
+}
+
+#[test]
+fn pushdown_and_local_fallback_agree_on_shape() -> TestResult {
+  let query_li = [
+    "SELECT id, id + 1 FROM m WHERE v > 10 ORDER BY id",
+    "SELECT count(*), sum(v), min(v), max(v) FROM m",
+    "SELECT id FROM m ORDER BY id DESC LIMIT 2",
+    "SELECT id FROM m WHERE v > 10 OR v IS NULL",
+  ];
+  for sql in query_li {
+    let hot = snapshot(false)?;
+    let cold = snapshot(true)?;
+    let hot_plan = bind(&hot, sql)?;
+    let cold_plan = bind(&cold, sql)?;
+    let on = TiKvPushdownSplitter::new(hot_plan.as_ref(), SplitterCtx::default())
+      .split(hot_plan.root())?;
+    let off = TiKvPushdownSplitter::new(cold_plan.as_ref(), SplitterCtx::default())
+      .split(cold_plan.root())?;
+
+    assert!(on.has_tikv(), "pushdown ON must reach TiKV: {sql}");
+    assert!(!off.has_tikv(), "local fallback must stay local: {sql}");
+    assert_eq!(on.out_field_li, off.out_field_li, "{sql}");
+    assert_eq!(on.output_offset_li, off.output_offset_li, "{sql}");
+    assert_eq!(on.output_offset_li.len(), on.out_field_li.len(), "{sql}");
+  }
+
+  let hot = snapshot(false)?;
+  let plan = bind(&hot, "SELECT id, id + 1 FROM m WHERE id > 1 ORDER BY id")?;
+  let split =
+    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+
+  let plan = bind(&hot, "SELECT sum(id) FROM m")?;
+  let split =
+    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::PartialAgg { .. })));
+  assert!(
+    split.has_local(|exec| matches!(exec, LocalExec::FinalAgg)),
+    "the final aggregate stays on the coordinator"
+  );
+
+  // A plain scalar `ORDER BY` stays on the coordinator; the coprocessor
+  // `TopN` operator itself is exercised against the local sort/limit below.
+  let plan = bind(&hot, "SELECT id FROM m ORDER BY id DESC LIMIT 2")?;
+  let on = TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  assert!(on.has_tikv(), "the scan still reaches TiKV");
+
+  // A join is a coordinator barrier: the splitter must keep the join local in
+  // both shapes while preserving the same output contract.
+  let join_sql = "SELECT m.id FROM m m JOIN m n ON m.id = n.id";
+  let hot = snapshot(false)?;
+  let cold = snapshot(true)?;
+  let hot_plan = bind(&hot, join_sql)?;
+  let cold_plan = bind(&cold, join_sql)?;
+  let on =
+    TiKvPushdownSplitter::new(hot_plan.as_ref(), SplitterCtx::default()).split(hot_plan.root())?;
+  let off = TiKvPushdownSplitter::new(cold_plan.as_ref(), SplitterCtx::default())
+    .split(cold_plan.root())?;
+  assert!(on.has_join);
+  assert!(!off.has_tikv(), "the local fallback must not reach TiKV");
+  assert_eq!(on.out_field_li, off.out_field_li);
+  assert_eq!(on.output_offset_li, off.output_offset_li);
+  Ok(())
+}
+
+#[test]
+fn pushdown_and_local_filter_agree_on_rows() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(Box::pin(async {
+    let mut session = seeded_session().await?;
+
+    // `id + 1` bound once and shared by both projections.
+    let bound = Rc::new(bind(&snapshot(false)?, "SELECT id + 1 FROM m")?);
+    let item = item_expr(&bound).ok_or("bound arithmetic expression is missing")?;
+    let plus = ScalarExpr::Bound {
+      plan: Rc::clone(&bound),
+      expr: item.expr,
+      slot: SlotValue::default(),
+    };
+
+    // The scan reaches TiKV; the coordinator runs the filter, projection and
+    // sort. NULL `v` rows are rejected by SQL three-valued logic on both paths.
+    let push_exec = dag_exec(DagPlan::table_scan(PHYS_TABLE_ID, Vec::new()), dataset_ty())?;
+    let mut coord = PhysExec::Sort(SortedExec::new(
+      Box::new(PhysExec::Project(ProjectExec::new(
+        Box::new(PhysExec::Filter(FilterExec::new(
+          Box::new(push_exec),
+          Predicate::Gt(
+            ScalarExpr::Col(1),
+            ScalarExpr::Const(OwnedDatum::Float8(10.0)),
+          ),
+          dataset_ty(),
+        ))),
+        vec![ScalarExpr::Col(0), plus.clone()],
+        vec![SqlType::Int8, SqlType::Int8],
+      ))),
+      vec![SqlType::Int8, SqlType::Int8],
+      vec![SortKeySpec::asc(0)],
+    ));
+    let pushed_row_li = collect(&mut coord).await?;
+
+    let mut local = PhysExec::Sort(SortedExec::new(
+      Box::new(PhysExec::Project(ProjectExec::new(
+        Box::new(PhysExec::Filter(FilterExec::new(
+          Box::new(PhysExec::Values(ValuesExec::new(
+            dataset_ty(),
+            local_dataset(),
+          ))),
+          Predicate::Gt(
+            ScalarExpr::Col(1),
+            ScalarExpr::Const(OwnedDatum::Float8(10.0)),
+          ),
+          dataset_ty(),
+        ))),
+        vec![ScalarExpr::Col(0), plus],
+        vec![SqlType::Int8, SqlType::Int8],
+      ))),
+      vec![SqlType::Int8, SqlType::Int8],
+      vec![SortKeySpec::asc(0)],
+    ));
+    assert_eq!(coord.schema(), local.schema());
+    let local_row_li = collect(&mut local).await?;
+    assert_eq!(pushed_row_li, local_row_li);
+    assert_eq!(
+      pushed_row_li,
+      vec![
+        vec![OwnedDatum::Int8(2), OwnedDatum::Int8(3)],
+        vec![OwnedDatum::Int8(4), OwnedDatum::Int8(5)],
+      ]
+    );
+    let out = run_sql(
+      &mut session,
+      "SELECT id, id + 1 FROM m WHERE v > 10 ORDER BY id",
+    )
+    .await?;
+    assert_eq!(text_row_li(&out), vec![vec!["2", "3"], vec!["4", "5"]]);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn pushdown_and_local_aggregate_agree_on_rows() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(Box::pin(async {
+    let mut session = seeded_session().await?;
+    let agg_ty = vec![
+      SqlType::Int8,
+      SqlType::Float8,
+      SqlType::Float8,
+      SqlType::Float8,
+    ];
+    let push_exec = dag_exec(DagPlan::table_scan(PHYS_TABLE_ID, Vec::new()), dataset_ty())?;
+    let mut push_agg = PhysExec::Aggregate(AggregateExec::new(
+      Box::new(push_exec),
+      Vec::new(),
+      Vec::new(),
+      agg_spec_li(),
+      agg_ty.clone(),
+    ));
+    let pushed_row_li = collect(&mut push_agg).await?;
+
+    let mut local_agg = PhysExec::Aggregate(AggregateExec::new(
+      Box::new(PhysExec::Values(ValuesExec::new(
+        dataset_ty(),
+        local_dataset(),
+      ))),
+      Vec::new(),
+      Vec::new(),
+      agg_spec_li(),
+      agg_ty,
+    ));
+    assert_eq!(push_agg.schema(), local_agg.schema());
+    let local_row_li = collect(&mut local_agg).await?;
+    assert_eq!(pushed_row_li, local_row_li);
+    assert_eq!(
+      pushed_row_li,
+      vec![vec![
+        OwnedDatum::Int8(4),
+        OwnedDatum::Float8(40.0),
+        OwnedDatum::Float8(5.0),
+        OwnedDatum::Float8(20.0),
+      ]]
+    );
+    let out = run_sql(
+      &mut session,
+      "SELECT count(*), sum(v), min(v), max(v) FROM m",
+    )
+    .await?;
+    assert_eq!(text_row_li(&out), vec![vec!["4", "40.0", "5.0", "20.0"]]);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn pushdown_top_n_and_local_sort_limit_agree_on_rows() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(Box::pin(async {
+    let mut session = seeded_session().await?;
+    let pushed = DagPlan::table_scan(PHYS_TABLE_ID, Vec::new())
+      .with_projection(vec![column_ref(0, SqlType::Int8)])
+      .with_top_n(
+        vec![order_by(column_ref(0, SqlType::Int8), true)],
+        2,
+        Vec::new(),
+      );
+    let mut push_exec = dag_exec(pushed, vec![SqlType::Int8])?;
+    let pushed_row_li = collect(&mut push_exec).await?;
+
+    let mut local = PhysExec::Limit(LimitExec::new(
+      Box::new(PhysExec::Sort(SortedExec::new(
+        Box::new(PhysExec::Project(ProjectExec::new(
+          Box::new(PhysExec::Values(ValuesExec::new(
+            dataset_ty(),
+            local_dataset(),
+          ))),
+          vec![ScalarExpr::Col(0)],
+          vec![SqlType::Int8],
+        ))),
+        vec![SqlType::Int8],
+        vec![SortKeySpec {
+          col: 0,
+          dir: SortDir::Desc,
+          null_order: NullOrder::Last,
+        }],
+      ))),
+      vec![SqlType::Int8],
+      2,
+      0,
+    ));
+    assert_eq!(push_exec.schema(), local.schema());
+    let local_row_li = collect(&mut local).await?;
+    assert_eq!(pushed_row_li, local_row_li);
+    assert_eq!(
+      pushed_row_li,
+      vec![vec![OwnedDatum::Int8(4)], vec![OwnedDatum::Int8(3)]]
+    );
+    let out = run_sql(&mut session, "SELECT id FROM m ORDER BY id DESC LIMIT 2").await?;
+    assert_eq!(column_li(&out), vec!["id"]);
+    assert_eq!(text_row_li(&out), vec![vec!["4"], vec!["3"]]);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}

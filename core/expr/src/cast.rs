@@ -1,0 +1,359 @@
+//! Compile-time cast matrix.
+//!
+//! PostgreSQL distinguishes implicit, assignment and explicit casts. The
+//! matrix below classifies every [`SqlType`] into a small type class and
+//! stores the strongest cast context allowed between each pair. The table is
+//! built by a `const fn` and lives in read-only memory.
+
+use anydb_base::SqlType;
+
+/// Cast context required by a syntactic position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum CastContext {
+  /// Implicit coercion chosen during operator resolution.
+  Implicit = 1,
+  /// Coercion allowed in assignment and `INSERT` positions.
+  Assignment = 2,
+  /// Coercion requiring an explicit `CAST`.
+  Explicit = 3,
+}
+
+impl CastContext {
+  /// Strongest cast kind this context accepts.
+  #[inline]
+  pub const fn required(self) -> CastKind {
+    match self {
+      Self::Implicit => CastKind::Implicit,
+      Self::Assignment => CastKind::Assignment,
+      Self::Explicit => CastKind::Explicit,
+    }
+  }
+}
+
+/// How two types may be connected by a cast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum CastKind {
+  /// No cast is allowed.
+  None = 0,
+  /// Coercion chosen automatically by the binder.
+  Implicit = 1,
+  /// Coercion allowed in assignment positions.
+  Assignment = 2,
+  /// Coercion requiring an explicit `CAST`.
+  Explicit = 3,
+}
+
+impl CastKind {
+  /// Whether a cast of this kind is accepted in `context`.
+  #[inline]
+  pub const fn allows(self, context: CastContext) -> bool {
+    (self as u8) != 0 && (self as u8) <= (context.required() as u8)
+  }
+}
+
+/// Coarse type class used by the cast matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TypeClass {
+  /// `bool`.
+  Bool,
+  /// Signed 8-bit integer.
+  Int1,
+  /// `int2`.
+  Int2,
+  /// `int4`.
+  Int4,
+  /// `int8`.
+  Int8,
+  /// Signed 128-bit integer.
+  Int128,
+  /// Unsigned 8-bit integer.
+  Uint1,
+  /// Unsigned 16-bit integer.
+  Uint2,
+  /// Unsigned 32-bit integer.
+  Uint4,
+  /// Unsigned 64-bit integer.
+  Uint8,
+  /// Unsigned 128-bit integer.
+  Uint128,
+  /// `float4`.
+  Float4,
+  /// `float8`.
+  Float8,
+  /// `numeric`.
+  Numeric,
+  /// Character types and `unknown`.
+  Text,
+  /// `bytea`.
+  Bytea,
+  /// `uuid`.
+  Uuid,
+  /// `json` and `jsonb`.
+  Json,
+  /// `date`.
+  Date,
+  /// `time` and `timetz`.
+  Time,
+  /// `timestamp`.
+  Timestamp,
+  /// `timestamptz`.
+  TimestampTz,
+  /// `interval`.
+  Interval,
+  /// `inet` and `cidr`.
+  Inet,
+  /// `vector`.
+  Vector,
+  /// `tsvector` and `tsquery`.
+  Fts,
+  /// PostgreSQL object identifier and `reg*` alias types.
+  Oid,
+  /// Anything without a dedicated class.
+  Other,
+}
+
+/// Number of type classes.
+pub const CLASS_LEN: usize = 28;
+
+/// Maps a SQL type to its cast class.
+pub const fn type_class(kind: SqlType) -> TypeClass {
+  use SqlType::*;
+  match kind {
+    Bool => TypeClass::Bool,
+    Int1 => TypeClass::Int1,
+    Int2 => TypeClass::Int2,
+    Int4 => TypeClass::Int4,
+    Int8 => TypeClass::Int8,
+    Int128 => TypeClass::Int128,
+    Uint1 => TypeClass::Uint1,
+    Uint2 => TypeClass::Uint2,
+    Uint4 => TypeClass::Uint4,
+    Uint8 => TypeClass::Uint8,
+    Uint128 => TypeClass::Uint128,
+    Float4 => TypeClass::Float4,
+    Float8 => TypeClass::Float8,
+    Numeric => TypeClass::Numeric,
+    Text | Char | Name | Bpchar | Varchar | Unknown | Cstring => TypeClass::Text,
+    Bytea => TypeClass::Bytea,
+    Uuid => TypeClass::Uuid,
+    Json | Jsonb => TypeClass::Json,
+    Date => TypeClass::Date,
+    Time | TimeTz => TypeClass::Time,
+    Timestamp => TypeClass::Timestamp,
+    TimestampTz => TypeClass::TimestampTz,
+    Interval => TypeClass::Interval,
+    Inet | Cidr => TypeClass::Inet,
+    Vector => TypeClass::Vector,
+    TsVector | TsQuery => TypeClass::Fts,
+    Oid | Regclass | Regproc | Regtype | Regnamespace | Regrole | Regconfig => TypeClass::Oid,
+    _ => TypeClass::Other,
+  }
+}
+
+const fn class_index(class: TypeClass) -> usize {
+  class as usize
+}
+
+const fn signed_rank(class: TypeClass) -> Option<u8> {
+  match class {
+    TypeClass::Int1 => Some(8),
+    TypeClass::Int2 => Some(16),
+    TypeClass::Int4 => Some(32),
+    TypeClass::Int8 => Some(64),
+    TypeClass::Int128 => Some(128),
+    _ => None,
+  }
+}
+
+const fn unsigned_rank(class: TypeClass) -> Option<u8> {
+  match class {
+    TypeClass::Uint1 => Some(8),
+    TypeClass::Uint2 => Some(16),
+    TypeClass::Uint4 => Some(32),
+    TypeClass::Uint8 => Some(64),
+    TypeClass::Uint128 => Some(128),
+    _ => None,
+  }
+}
+
+const fn is_integer(class: TypeClass) -> bool {
+  signed_rank(class).is_some() || unsigned_rank(class).is_some()
+}
+
+const fn is_float(class: TypeClass) -> bool {
+  matches!(class, TypeClass::Float4 | TypeClass::Float8)
+}
+
+/// One pair of the cast matrix.
+const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
+  use CastKind::{Assignment, Explicit, Implicit, None};
+  use TypeClass::*;
+
+  if matches!((from, to), (Vector, Vector)) {
+    return Implicit;
+  }
+  if matches!((from, to), (Text, Vector) | (Vector, Text)) {
+    return Assignment;
+  }
+  if matches!(from, Fts) || matches!(to, Fts) {
+    return match (from, to) {
+      (Fts, Fts) | (Fts, Text) => Implicit,
+      (Text, Fts) => Assignment,
+      _ => None,
+    };
+  }
+  if matches!(from, Oid) || matches!(to, Oid) {
+    return match (from, to) {
+      (Oid, Oid) => Implicit,
+      (Oid, Int4 | Int8 | Uint4 | Uint8) | (Int4 | Int8 | Uint4 | Uint8, Oid) => Implicit,
+      (Oid, Int1 | Int2 | Uint1 | Uint2 | Int128 | Uint128)
+      | (Int1 | Int2 | Uint1 | Uint2 | Int128 | Uint128, Oid) => Assignment,
+      (Oid, Text) => Assignment,
+      (Text, Oid) => Explicit,
+      _ => None,
+    };
+  }
+  if matches!(from, Other) || matches!(to, Other) {
+    return match (from, to) {
+      (Other, Other) => Implicit,
+      (Other, Text) => Assignment,
+      (Text, Other) => Explicit,
+      _ => None,
+    };
+  }
+  if from as u8 == to as u8 {
+    return Implicit;
+  }
+  if matches!(from, Date) && matches!(to, Timestamp | TimestampTz) {
+    return Implicit;
+  }
+  if matches!((from, to), (Timestamp, TimestampTz)) {
+    return Implicit;
+  }
+  if matches!((from, to), (TimestampTz, Timestamp)) {
+    return Assignment;
+  }
+  if matches!(from, Timestamp | TimestampTz) && matches!(to, Date | Time) {
+    return Assignment;
+  }
+  if matches!(
+    (from, to),
+    (Date, Time) | (Time, Date | Timestamp | TimestampTz)
+  ) {
+    return None;
+  }
+  if let (Some(left), Some(right)) = (signed_rank(from), signed_rank(to)) {
+    return if left < right { Implicit } else { Assignment };
+  }
+  if let (Some(left), Some(right)) = (unsigned_rank(from), unsigned_rank(to)) {
+    return if left < right { Implicit } else { Assignment };
+  }
+  if signed_rank(from).is_some() && unsigned_rank(to).is_some() {
+    return Assignment;
+  }
+  if let (Some(left), Some(right)) = (unsigned_rank(from), signed_rank(to)) {
+    return if left < right { Implicit } else { Assignment };
+  }
+  if is_integer(from) && matches!(to, Float4 | Float8 | Numeric) {
+    return Implicit;
+  }
+  if is_integer(to) && (is_float(from) || matches!(from, Numeric)) {
+    return Assignment;
+  }
+  if matches!(from, Numeric) && is_float(to) {
+    return Implicit;
+  }
+  if is_float(from) && matches!(to, Numeric) {
+    return Assignment;
+  }
+  if matches!((from, to), (Float4, Float8)) {
+    return Implicit;
+  }
+  if matches!((from, to), (Float8, Float4)) {
+    return Assignment;
+  }
+  if matches!(to, Text) {
+    return Assignment;
+  }
+  if matches!(from, Text) {
+    return Explicit;
+  }
+  if matches!(from, Bool) && is_integer(to) {
+    return Explicit;
+  }
+  if is_integer(from) && matches!(to, Bool) {
+    return Explicit;
+  }
+  if matches!(
+    (from, to),
+    (Bool, Numeric) | (Numeric, Bool) | (Uuid, Bytea) | (Bytea, Uuid)
+  ) {
+    return Explicit;
+  }
+  None
+}
+
+const fn build_matrix() -> [[CastKind; CLASS_LEN]; CLASS_LEN] {
+  let mut matrix = [[CastKind::None; CLASS_LEN]; CLASS_LEN];
+  let mut row = 0;
+  while row < CLASS_LEN {
+    let mut col = 0;
+    while col < CLASS_LEN {
+      matrix[row][col] = pair_rule(class_at(row), class_at(col));
+      col += 1;
+    }
+    row += 1;
+  }
+  matrix
+}
+
+const fn class_at(index: usize) -> TypeClass {
+  match index {
+    0 => TypeClass::Bool,
+    1 => TypeClass::Int1,
+    2 => TypeClass::Int2,
+    3 => TypeClass::Int4,
+    4 => TypeClass::Int8,
+    5 => TypeClass::Int128,
+    6 => TypeClass::Uint1,
+    7 => TypeClass::Uint2,
+    8 => TypeClass::Uint4,
+    9 => TypeClass::Uint8,
+    10 => TypeClass::Uint128,
+    11 => TypeClass::Float4,
+    12 => TypeClass::Float8,
+    13 => TypeClass::Numeric,
+    14 => TypeClass::Text,
+    15 => TypeClass::Bytea,
+    16 => TypeClass::Uuid,
+    17 => TypeClass::Json,
+    18 => TypeClass::Date,
+    19 => TypeClass::Time,
+    20 => TypeClass::Timestamp,
+    21 => TypeClass::TimestampTz,
+    22 => TypeClass::Interval,
+    23 => TypeClass::Inet,
+    24 => TypeClass::Vector,
+    25 => TypeClass::Fts,
+    26 => TypeClass::Oid,
+    _ => TypeClass::Other,
+  }
+}
+
+/// Cast matrix indexed by [`type_class`] order.
+pub static CAST_MATRIX: [[CastKind; CLASS_LEN]; CLASS_LEN] = build_matrix();
+
+/// Cast kind available from `from` to `to`.
+#[inline]
+pub const fn cast_kind(from: SqlType, to: SqlType) -> CastKind {
+  CAST_MATRIX[class_index(type_class(from))][class_index(type_class(to))]
+}
+
+/// Whether `from` may be coerced to `to` in `context`.
+#[inline]
+pub const fn can_cast(from: SqlType, to: SqlType, context: CastContext) -> bool {
+  cast_kind(from, to).allows(context)
+}

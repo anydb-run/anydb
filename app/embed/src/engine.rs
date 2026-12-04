@@ -1,0 +1,1496 @@
+//! Per-core engine wiring: catalog, auto-increment cache and executor state.
+
+use core::cell::{Cell, RefCell};
+use std::{
+  collections::BTreeMap,
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
+use anydb_base::{
+  ColId, DatabaseId, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TenantId,
+  TierPolicy, TimeoutBudget, TimeoutCeiling,
+};
+use anydb_catalog::{
+  Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, FIRST_USER_OID,
+  IndexMeta, ReplicaIdentity, RoleMeta, TableMeta, TenantMeta,
+};
+use anydb_ddl::GcQueue;
+use anydb_exec::{AutoIdCache, ExecContext};
+use anydb_grpc::GrpcCompression as WireCompression;
+use anydb_kv::{
+  CoprClient, KeyspaceCodec, KvBackend, KvResult, LocalRegionCache, MockCluster, MockTiKvClient,
+  PdClient, TiKvClient, TsoAlloc, TsoBatcher, TsoSource, resolve_keyspace,
+};
+use anydb_plan::{
+  CatalogView, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
+};
+use anydb_plugin::builtin_plugin_set;
+use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
+use anydb_store::TableStore;
+use hio::chan::{MAsyncTx, mpmc};
+use hio_sync::{AbortSource, AbortToken};
+use hipstr::LocalHipStr;
+use ihash::{HashMap, hash64};
+
+use crate::{
+  config::{AnyDbConfig, GrpcCompression},
+  embed_meta::EmbedMetaImage,
+  error::{Error, Result},
+  metrics::RuntimeMetrics,
+  plugin_host::EmbedPluginHost,
+  repl::EmbedReplBackend,
+  sql::EmbedTable,
+  tier2::Tier2State,
+  usage::UsageFlushMsg,
+};
+
+/// Logical identifier of the default `public` schema.
+pub const PUBLIC_SCHEMA_ID: u64 = 1;
+/// Default schema identifier used by embedded DDL.
+pub const DEFAULT_SCHEMA_ID: SchemaId = SchemaId::new(1);
+
+/// First physical table id handed to embedded test tables.
+pub const EMBED_PHYS_TABLE_BASE: i64 = 1024;
+
+/// Name index that maps the login namespace onto numeric identifiers.
+///
+/// The catalog keys tenants and databases by id, while a login names them. The
+/// directory is the single mutable name table of one core.
+/// Registered view or materialized view inside one database.
+#[derive(Debug, Clone)]
+pub struct ViewEntry {
+  /// Planner-facing view metadata.
+  pub meta: ViewMeta,
+  /// Defining `SELECT` query SQL.
+  pub query_sql: String,
+  /// Whether this entry is a `MATERIALIZED VIEW`.
+  pub materialized: bool,
+  /// Backing physical table identifier when materialized.
+  pub backing_table: Option<TableId>,
+}
+
+/// Sequence state registered in one database.
+#[derive(Debug, Clone)]
+pub struct SequenceEntry {
+  /// Planner-facing sequence metadata.
+  pub meta: SequenceMeta,
+  /// Last allocated value (`nextval`).
+  pub current_val: i64,
+  /// Increment step.
+  pub increment_by: i64,
+  /// Minimum inclusive value.
+  pub min_value: i64,
+  /// Maximum inclusive value.
+  pub max_value: i64,
+  /// Whether `nextval` has already advanced once.
+  pub called: bool,
+}
+
+/// Logical replication publication registered in one database.
+#[derive(Debug, Clone)]
+pub struct PublicationEntry {
+  /// Publication name.
+  pub name: String,
+  /// Whether `FOR ALL TABLES` was specified.
+  pub all_table: bool,
+  /// Explicit table names when not `FOR ALL TABLES`.
+  pub table_name_li: Vec<String>,
+}
+
+/// Logical replication subscription registered in one database.
+#[derive(Debug, Clone)]
+pub struct SubscriptionEntry {
+  /// Subscription name.
+  pub name: String,
+  /// Connection string supplied to `CREATE SUBSCRIPTION`.
+  pub conninfo: String,
+  /// Subscribed publication names.
+  pub pub_li: Vec<String>,
+  /// Whether replication is enabled.
+  pub enabled: bool,
+  /// Whether `binary = true` was requested.
+  pub binary: bool,
+  /// Whether initial `COPY` (`copy_data = true`) was requested.
+  pub copy_data: bool,
+  /// Whether slot creation (`create_slot = true`) was requested.
+  pub create_slot: bool,
+  /// Logical replication slot name on the remote publisher.
+  pub slot_name: String,
+}
+
+#[derive(Debug, Default)]
+pub struct CatalogDirectory {
+  tenant_by_name: HashMap<LocalHipStr<'static>, TenantId>,
+  tenant_name: HashMap<TenantId, LocalHipStr<'static>>,
+  db_by_name: HashMap<(TenantId, LocalHipStr<'static>), DatabaseId>,
+  db_name: HashMap<(TenantId, DatabaseId), LocalHipStr<'static>>,
+  table_by_name: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), EmbedTable>,
+  table_id_index: HashMap<(TenantId, DatabaseId, TableId), LocalHipStr<'static>>,
+  view_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), ViewEntry>,
+  sequence_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SequenceEntry>,
+  publication_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), PublicationEntry>,
+  subscription_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SubscriptionEntry>,
+  next_view_id: u32,
+  next_sequence_oid: u32,
+}
+
+impl CatalogDirectory {
+  /// Records one tenant.
+  pub fn insert_tenant(&mut self, name: &str, tenant_id: TenantId) {
+    self
+      .tenant_by_name
+      .insert(LocalHipStr::from(name), tenant_id);
+    self.tenant_name.insert(tenant_id, LocalHipStr::from(name));
+  }
+
+  /// Looks up a tenant by name.
+  #[inline]
+  pub fn tenant(&self, name: &str) -> Option<TenantId> {
+    self.tenant_by_name.get(&LocalHipStr::from(name)).copied()
+  }
+
+  /// Looks up a tenant name by identifier.
+  #[inline]
+  pub fn tenant_name(&self, tenant_id: TenantId) -> Option<&str> {
+    self.tenant_name.get(&tenant_id).map(LocalHipStr::as_str)
+  }
+
+  /// Records one database under its tenant.
+  pub fn insert_database(&mut self, tenant_id: TenantId, name: &str, db_id: DatabaseId) {
+    self
+      .db_by_name
+      .insert((tenant_id, LocalHipStr::from(name)), db_id);
+    self
+      .db_name
+      .insert((tenant_id, db_id), LocalHipStr::from(name));
+  }
+
+  /// Looks up a database name by identifier.
+  #[inline]
+  pub fn database_name(&self, tenant_id: TenantId, db_id: DatabaseId) -> Option<&str> {
+    self
+      .db_name
+      .get(&(tenant_id, db_id))
+      .map(LocalHipStr::as_str)
+  }
+
+  /// Looks up a database by tenant and name.
+  #[inline]
+  pub fn database(&self, tenant_id: TenantId, name: &str) -> Option<DatabaseId> {
+    self
+      .db_by_name
+      .get(&(tenant_id, LocalHipStr::from(name)))
+      .copied()
+  }
+
+  /// Records one table under its tenant and database.
+  pub fn insert_table(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: String,
+    table: EmbedTable,
+  ) {
+    self.table_id_index.insert(
+      (tenant_id, db_id, table.meta.table_id),
+      LocalHipStr::from(name.as_str()),
+    );
+    self
+      .table_by_name
+      .insert((tenant_id, db_id, LocalHipStr::from(name)), table);
+  }
+
+  /// Looks up a table by identifier.
+  #[inline]
+  pub fn table_by_id(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table_id: TableId,
+  ) -> Option<&EmbedTable> {
+    self
+      .table_id_index
+      .get(&(tenant_id, db_id, table_id))
+      .and_then(|name| self.table_by_name.get(&(tenant_id, db_id, name.clone())))
+  }
+
+  /// Iterates over every table of one database.
+  pub fn table_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> impl Iterator<Item = (&str, &EmbedTable)> + '_ {
+    self
+      .table_by_name
+      .iter()
+      .filter_map(move |((tenant, db, name), table)| {
+        (*tenant == tenant_id && *db == db_id).then_some((name.as_str(), table))
+      })
+  }
+
+  /// Looks up a table by tenant, database and name.
+  #[inline]
+  pub fn table(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> Option<&EmbedTable> {
+    self
+      .table_by_name
+      .get(&(tenant_id, db_id, LocalHipStr::from(name)))
+  }
+
+  /// Mutable reference to one registered table.
+  #[inline]
+  pub fn table_mut(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<&mut EmbedTable> {
+    self
+      .table_by_name
+      .get_mut(&(tenant_id, db_id, LocalHipStr::from(name)))
+  }
+
+  /// Drops one table entry and returns its removed metadata.
+  pub fn drop_table(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<EmbedTable> {
+    let removed = self
+      .table_by_name
+      .remove(&(tenant_id, db_id, LocalHipStr::from(name)))?;
+    self
+      .table_id_index
+      .remove(&(tenant_id, db_id, removed.meta.table_id));
+    Some(removed)
+  }
+
+  /// Registers or replaces a view / materialized view.
+  pub fn insert_view(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    mut entry: ViewEntry,
+  ) -> u32 {
+    if entry.meta.view_id == 0 {
+      self.next_view_id = self.next_view_id.saturating_add(1).max(1);
+      entry.meta.view_id = self.next_view_id;
+    }
+    let id = entry.meta.view_id;
+    let key = (tenant_id, db_id, entry.meta.name.clone());
+    self.view_map.insert(key, entry);
+    id
+  }
+
+  /// Looks up one view entry.
+  pub fn view(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> Option<&ViewEntry> {
+    self
+      .view_map
+      .get(&(tenant_id, db_id, LocalHipStr::from(name)))
+  }
+
+  /// Removes one view entry.
+  pub fn drop_view(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<ViewEntry> {
+    self
+      .view_map
+      .remove(&(tenant_id, db_id, LocalHipStr::from(name)))
+  }
+
+  /// Iterates over every view in one database.
+  pub fn view_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> impl Iterator<Item = &ViewEntry> + '_ {
+    self
+      .view_map
+      .iter()
+      .filter_map(move |((t, d, _), entry)| (*t == tenant_id && *d == db_id).then_some(entry))
+  }
+
+  /// Registers a sequence.
+  pub fn insert_sequence(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    mut entry: SequenceEntry,
+  ) {
+    if entry.meta.pg_oid == 0 {
+      self.next_sequence_oid = self.next_sequence_oid.saturating_add(1).max(FIRST_USER_OID);
+      entry.meta.pg_oid = self.next_sequence_oid;
+    }
+    let key = (tenant_id, db_id, entry.meta.name.clone());
+    self.sequence_map.insert(key, entry);
+  }
+
+  /// Looks up a mutable sequence state.
+  pub fn sequence_mut(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<&mut SequenceEntry> {
+    self
+      .sequence_map
+      .get_mut(&(tenant_id, db_id, LocalHipStr::from(name)))
+  }
+
+  /// Removes a sequence.
+  pub fn drop_sequence(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<SequenceEntry> {
+    self
+      .sequence_map
+      .remove(&(tenant_id, db_id, LocalHipStr::from(name)))
+  }
+
+  /// Iterates over all sequences in one database.
+  pub fn sequence_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> impl Iterator<Item = &SequenceEntry> + '_ {
+    self
+      .sequence_map
+      .iter()
+      .filter_map(move |((t, d, _), entry)| (*t == tenant_id && *d == db_id).then_some(entry))
+  }
+
+  /// Registers a replication publication.
+  pub fn insert_publication(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    entry: PublicationEntry,
+  ) {
+    let key = (tenant_id, db_id, LocalHipStr::from(entry.name.as_str()));
+    self.publication_map.insert(key, entry);
+  }
+
+  /// Drops a replication publication.
+  pub fn drop_publication(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<PublicationEntry> {
+    self
+      .publication_map
+      .remove(&(tenant_id, db_id, LocalHipStr::from(name)))
+  }
+
+  /// Iterates over publications in one database.
+  pub fn publication_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> impl Iterator<Item = &PublicationEntry> + '_ {
+    self
+      .publication_map
+      .iter()
+      .filter_map(move |((t, d, _), entry)| (*t == tenant_id && *d == db_id).then_some(entry))
+  }
+
+  /// Registers a replication subscription.
+  pub fn insert_subscription(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    entry: SubscriptionEntry,
+  ) {
+    let key = (tenant_id, db_id, LocalHipStr::from(entry.name.as_str()));
+    self.subscription_map.insert(key, entry);
+  }
+
+  /// Drops a replication subscription.
+  pub fn drop_subscription(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<SubscriptionEntry> {
+    self
+      .subscription_map
+      .remove(&(tenant_id, db_id, LocalHipStr::from(name)))
+  }
+
+  /// Looks up whether a replication subscription exists in one database.
+  #[must_use]
+  pub fn has_subscription(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> bool {
+    self
+      .subscription_map
+      .contains_key(&(tenant_id, db_id, LocalHipStr::from(name)))
+  }
+
+  /// Iterates over subscriptions in one database.
+  pub fn subscription_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> impl Iterator<Item = &SubscriptionEntry> + '_ {
+    self
+      .subscription_map
+      .iter()
+      .filter_map(move |((t, d, _), entry)| (*t == tenant_id && *d == db_id).then_some(entry))
+  }
+
+  /// Number of indexed tenants.
+  #[inline]
+  pub fn tenant_cnt(&self) -> usize {
+    self.tenant_by_name.len()
+  }
+
+  /// Exports every directory collection for `SYS_META_EMBED` serialization.
+  pub(crate) fn export_all(&self) -> DirExport {
+    let tenant_li = self
+      .tenant_by_name
+      .iter()
+      .map(|(name, id)| (name.as_str().to_owned(), *id))
+      .collect();
+    let db_li = self
+      .db_by_name
+      .iter()
+      .map(|((tid, name), id)| (*tid, name.as_str().to_owned(), *id))
+      .collect();
+    let table_li = self
+      .table_by_name
+      .iter()
+      .map(|((tid, db_id, name), tbl)| (*tid, *db_id, name.as_str().to_owned(), tbl.clone()))
+      .collect();
+    let view_li = self
+      .view_map
+      .iter()
+      .map(|((tid, db_id, _), entry)| (*tid, *db_id, entry.clone()))
+      .collect();
+    let sequence_li = self
+      .sequence_map
+      .iter()
+      .map(|((tid, db_id, _), entry)| (*tid, *db_id, entry.clone()))
+      .collect();
+    let publication_li = self
+      .publication_map
+      .iter()
+      .map(|((tid, db_id, _), entry)| (*tid, *db_id, entry.clone()))
+      .collect();
+    let subscription_li = self
+      .subscription_map
+      .iter()
+      .map(|((tid, db_id, _), entry)| (*tid, *db_id, entry.clone()))
+      .collect();
+    DirExport {
+      next_view_id: self.next_view_id,
+      next_sequence_oid: self.next_sequence_oid,
+      tenant_li,
+      db_li,
+      table_li,
+      view_li,
+      sequence_li,
+      publication_li,
+      subscription_li,
+    }
+  }
+
+  /// Replaces the entire directory from a decoded `SYS_META_EMBED` snapshot.
+  pub(crate) fn restore_from_image(&mut self, img: &EmbedMetaImage) {
+    self.tenant_by_name.clear();
+    self.tenant_name.clear();
+    for (name, id) in &img.tenant_li {
+      self.insert_tenant(name, *id);
+    }
+    self.db_by_name.clear();
+    self.db_name.clear();
+    for (tid, name, db_id) in &img.db_li {
+      self.insert_database(*tid, name, *db_id);
+    }
+    self.table_by_name.clear();
+    self.table_id_index.clear();
+    for (tid, db_id, name, tbl) in &img.table_li {
+      self.insert_table(*tid, *db_id, name.clone(), tbl.clone());
+    }
+    self.view_map.clear();
+    for (tid, db_id, entry) in &img.view_li {
+      self.insert_view(*tid, *db_id, entry.clone());
+    }
+    self.sequence_map.clear();
+    for (tid, db_id, entry) in &img.sequence_li {
+      self.insert_sequence(*tid, *db_id, entry.clone());
+    }
+    self.publication_map.clear();
+    for (tid, db_id, entry) in &img.publication_li {
+      self.insert_publication(*tid, *db_id, entry.clone());
+    }
+    self.subscription_map.clear();
+    for (tid, db_id, entry) in &img.subscription_li {
+      self.insert_subscription(*tid, *db_id, entry.clone());
+    }
+    self.next_view_id = img.next_view_id;
+    self.next_sequence_oid = img.next_sequence_oid;
+  }
+}
+
+/// Owned snapshot of all [`CatalogDirectory`] entries for persistence.
+pub(crate) struct DirExport {
+  pub next_view_id: u32,
+  pub next_sequence_oid: u32,
+  pub tenant_li: Vec<(String, TenantId)>,
+  pub db_li: Vec<(TenantId, String, DatabaseId)>,
+  pub table_li: Vec<(TenantId, DatabaseId, String, EmbedTable)>,
+  pub view_li: Vec<(TenantId, DatabaseId, ViewEntry)>,
+  pub sequence_li: Vec<(TenantId, DatabaseId, SequenceEntry)>,
+  pub publication_li: Vec<(TenantId, DatabaseId, PublicationEntry)>,
+  pub subscription_li: Vec<(TenantId, DatabaseId, SubscriptionEntry)>,
+}
+
+/// Catalog descriptor of one embedded `CREATE TABLE`.
+pub struct CreateTableSpec {
+  /// Target schema.
+  pub schema_id: SchemaId,
+  /// Relation name.
+  pub name: String,
+  /// Column descriptors.
+  pub column_li: Vec<ColumnMeta>,
+  /// Constraint descriptors.
+  pub constraint_li: Vec<ConstraintMeta>,
+  /// Secondary indexes.
+  pub index_li: Vec<IndexMeta>,
+}
+
+/// One core's engine handles.
+type UsageBucketMap = BTreeMap<(u64, u64), UsageFlushMsg>;
+type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
+
+pub struct EngineCtx {
+  /// Node identifier stamped into usage messages.
+  pub node_id: u32,
+  /// Catalog bound to this core's TiKV client.
+  pub catalog: Rc<Catalog<KvBackend>>,
+  /// Per-core auto-increment windows.
+  pub auto_id: AutoIdCache,
+  /// Executor state shared by statements of this core.
+  pub exec: ExecContext,
+  /// Login name table of this core.
+  pub dir: Rc<RefCell<CatalogDirectory>>,
+  /// Cluster handle used to open more clients on this thread.
+  ///
+  /// A real-cluster engine keeps an unused empty mock handle so the embedded
+  /// replication backend and mock helpers stay callable; storage itself goes
+  /// through [`Self::real_client`].
+  pub cluster: MockCluster,
+  /// Real TiKV client when the engine targets a cluster.
+  pub real_client: Option<TiKvClient>,
+  /// Shared per-core coprocessor client (populated when targeting real TiKV).
+  pub copr_client: Option<Rc<CoprClient<KvBackend>>>,
+  /// Real PD client when the engine targets a cluster.
+  pub real_pd: Option<Rc<PdClient>>,
+  /// Resolved keyspace.
+  pub keyspace: KeyspaceCodec,
+  /// Creation-time template for `CREATE TENANT`.
+  pub default_tenant_timeout: TimeoutCeiling,
+  /// Allocate a conflict identity only after the arbiter probe.
+  pub on_conflict_defer_autoid: bool,
+  /// Per-core region routing cache.
+  pub region_cache: LocalRegionCache,
+  /// Micro-batched timestamp source bound to the live PD client.
+  pub tso: TsoBatcher<EmbedTso>,
+  /// Table stores opened by DDL and DML of this core.
+  pub table_store: RefCell<HashMap<TableId, TableStore>>,
+  /// Worker counters exposed by `/metrics`.
+  pub metrics: Rc<RuntimeMetrics>,
+  /// Usage slices forwarded to the Infra core.
+  pub usage_tx: RefCell<Option<MAsyncTx<mpmc::Ring<UsageFlushMsg>>>>,
+  /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
+  inv_tx: RefCell<Option<MAsyncTx<mpmc::Ring<CatalogInvalidation>>>>,
+  /// Monotonic local catalog epoch bumped on DDL / invalidation.
+  catalog_epoch: Cell<u64>,
+  /// Whether this core received an invalidation requiring `SYS_META_EMBED` reload.
+  dir_dirty: Cell<bool>,
+  /// Monotonic table sequence so re-created tables never reuse dropped physical ranges.
+  next_table_seq: Cell<u64>,
+  /// Monotonic synthetic row handle generator for tables without an explicit primary key.
+  next_row_id: Cell<i64>,
+  /// Pending dropped table ranges queued for GC safe-point drain.
+  gc_queue: RefCell<GcQueue>,
+  /// Compacted usage totals indexed by `(tenant_id, db_id)`.
+  usage_committed: RefCell<UsageBucketMap>,
+  /// PL/pgSQL, trigger, partition, row-security and `NOTIFY` state of this core.
+  pub tier2: Tier2State,
+  /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
+  pub(crate) sub_abort: Rc<RefCell<SubAbortMap>>,
+  /// Monotonic id generator for inbound subscription worker registrations.
+  next_sub_id: Cell<u64>,
+  /// Per-core PostgreSQL extension function, operator, type, and GUC registry.
+  pub plugin_reg: Rc<RefCell<PluginRegistry>>,
+  /// Per-core plugin lifecycle and optional native C-ABI host.
+  pub(crate) plugin_host: Rc<EmbedPluginHost>,
+}
+
+fn init_plugins() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
+  let set = builtin_plugin_set();
+  let mut reg = PluginRegistry::new();
+  let host = EmbedPluginHost::new();
+  host.configure_from_set(&set);
+  let _ = set.populate(&mut reg);
+  (Rc::new(RefCell::new(reg)), Rc::new(host))
+}
+
+/// Timestamp source of one embedded engine.
+pub enum EmbedTso {
+  /// Deterministic mock cluster.
+  Mock(MockCluster),
+  /// Live PD client.
+  Pd(Rc<PdClient>),
+}
+
+impl TsoSource for EmbedTso {
+  async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
+    match self {
+      Self::Mock(cluster) => cluster.tso_batch(count).await,
+      Self::Pd(pd) => pd.tso_batch(count).await,
+    }
+  }
+}
+
+impl EngineCtx {
+  /// Builds a mock-backed engine context.
+  ///
+  /// # Errors
+  ///
+  /// Returns a keyspace or auto-increment configuration failure.
+  pub fn new_mock(cfg: &AnyDbConfig) -> Result<Self> {
+    let cluster = MockCluster::new();
+    let keyspace = resolve_mock_keyspace(&cluster, cfg)?;
+    let catalog = Rc::new(Catalog::new(mock_backend(&cluster, &keyspace))?);
+    let auto_id = AutoIdCache::TiKv(
+      BoundedAutoIdCache::new(
+        TiKvAutoIdStore::new(mock_backend(&cluster, &keyspace)),
+        cfg.autoid,
+      )
+      .map_err(Error::AutoId)?,
+    );
+    let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
+    let tso = TsoBatcher::new(EmbedTso::Mock(cluster.clone()));
+    let (plugin_reg, plugin_host) = init_plugins();
+    Ok(Self {
+      node_id: 1,
+      catalog,
+      auto_id,
+      exec,
+      dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      cluster,
+      real_client: None,
+      copr_client: None,
+      real_pd: None,
+      keyspace,
+      default_tenant_timeout: cfg.default_tenant_timeout,
+      on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      region_cache: LocalRegionCache::new(1024),
+      tso,
+      table_store: RefCell::new(HashMap::default()),
+      metrics: Rc::new(RuntimeMetrics::new()),
+      usage_tx: RefCell::new(None),
+      inv_tx: RefCell::new(None),
+      catalog_epoch: Cell::new(1),
+      dir_dirty: Cell::new(false),
+      next_table_seq: Cell::new(1),
+      next_row_id: Cell::new(1),
+      gc_queue: RefCell::new(GcQueue::new()),
+      usage_committed: RefCell::new(BTreeMap::new()),
+      tier2: Tier2State::new(),
+      sub_abort: Rc::new(RefCell::new(HashMap::default())),
+      next_sub_id: Cell::new(0),
+      plugin_reg,
+      plugin_host,
+    })
+  }
+
+  /// Builds an engine over a real PD/TiKV cluster.
+  ///
+  /// Connects across all configured `pd_endpoint_li` until one responds,
+  /// discovers every live store in the cluster, and installs `.with_store_li`
+  /// on [`TiKvClient`] so range GC and multi-region routing cover the cluster.
+  ///
+  /// # Errors
+  ///
+  /// Returns the PD connection, keyspace resolution, store discovery, catalog
+  /// or auto-increment configuration failure.
+  pub async fn new_real(cfg: &AnyDbConfig) -> Result<Self> {
+    if cfg.pd_endpoint_li.is_empty() {
+      return Err(Error::Config(String::from(
+        "pd_endpoint_li must not be empty",
+      )));
+    }
+    let mut connected_pd = None;
+    let mut last_err = None;
+    for addr in &cfg.pd_endpoint_li {
+      match PdClient::connect(addr, Default::default()).await {
+        Ok(pd) => {
+          connected_pd = Some(pd);
+          break;
+        }
+        Err(err) => last_err = Some(err),
+      }
+    }
+    let pd = match connected_pd {
+      Some(pd) => pd,
+      None => {
+        return Err(match last_err {
+          Some(err) => Error::Kv(err),
+          None => Error::Config(String::from("pd_endpoint_li must not be empty")),
+        });
+      }
+    };
+    let mut h2_cfg = pd.h2_cfg();
+    h2_cfg.compression.accept_encoding = cfg.grpc_compression.accept_encoding;
+    h2_cfg.compression.max_decode_byte_cnt = cfg.grpc_compression.max_decode_byte;
+    h2_cfg.compression.outbound = match cfg.grpc_compression.mode {
+      GrpcCompression::None => WireCompression::None,
+      GrpcCompression::Gzip => WireCompression::gzip(
+        cfg.grpc_compression.gzip_level,
+        cfg.grpc_compression.compress_min_byte,
+      ),
+    };
+    let scope = match cfg.keyspace_id {
+      Some(id) => RootScope::Id(id),
+      None => RootScope::named(&cfg.keyspace)
+        .map_err(|err| Error::Config(format!("invalid keyspace: {err}")))?,
+    };
+    let keyspace = resolve_keyspace(&pd, &scope, cfg.auto_create_keyspace)
+      .await
+      .map_err(Error::Kv)?;
+    let mut store_li = pd.get_all_store().await.map_err(Error::Kv)?;
+    store_li.retain(|store| !store.address.is_empty());
+    let first_store = store_li
+      .first()
+      .cloned()
+      .ok_or_else(|| Error::RealCluster(String::from("PD reported no live store")))?;
+    let cluster_id = pd.cluster_id();
+    let pd = Rc::new(pd);
+    let client = TiKvClient::connect(&first_store.address, keyspace.clone(), cluster_id, h2_cfg)
+      .await
+      .map_err(Error::Kv)?
+      .with_tso_batcher(TsoBatcher::new(Rc::clone(&pd)))
+      .with_pd(Rc::clone(&pd))
+      .with_store_li(store_li);
+    let catalog = Rc::new(Catalog::new(KvBackend::TiKv(client.clone()))?);
+    let auto_id = AutoIdCache::TiKv(
+      BoundedAutoIdCache::new(
+        TiKvAutoIdStore::new(KvBackend::TiKv(client.clone())),
+        cfg.autoid,
+      )
+      .map_err(Error::AutoId)?,
+    );
+    let copr_client = Rc::new(CoprClient::new(KvBackend::TiKv(client.clone())));
+    let cluster = MockCluster::new();
+    let tso = TsoBatcher::new(EmbedTso::Pd(Rc::clone(&pd)));
+    let (plugin_reg, plugin_host) = init_plugins();
+    let ctx = Self {
+      node_id: u32::try_from(first_store.id).unwrap_or(u32::MAX),
+      catalog,
+      auto_id,
+      exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
+      dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      cluster,
+      real_client: Some(client),
+      copr_client: Some(copr_client),
+      real_pd: Some(Rc::clone(&pd)),
+      keyspace,
+      default_tenant_timeout: cfg.default_tenant_timeout,
+      on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      region_cache: LocalRegionCache::new(1024),
+      tso,
+      table_store: RefCell::new(HashMap::default()),
+      metrics: Rc::new(RuntimeMetrics::new()),
+      usage_tx: RefCell::new(None),
+      inv_tx: RefCell::new(None),
+      catalog_epoch: Cell::new(1),
+      dir_dirty: Cell::new(false),
+      next_table_seq: Cell::new(1),
+      next_row_id: Cell::new(initial_row_id()),
+      gc_queue: RefCell::new(GcQueue::new()),
+      usage_committed: RefCell::new(BTreeMap::new()),
+      tier2: Tier2State::new(),
+      sub_abort: Rc::new(RefCell::new(HashMap::default())),
+      next_sub_id: Cell::new(0),
+      plugin_reg,
+      plugin_host,
+    };
+    let _ = ctx.reload_embed_meta().await?;
+    Ok(ctx)
+  }
+
+  /// Creates a fresh mock context sharing `cluster`.
+  ///
+  /// Used to open an independent catalog cache for another logical core while
+  /// keeping one deterministic storage backend.
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog or auto-increment configuration failure.
+  pub fn clone_mock(&self, cfg: &AnyDbConfig) -> Result<Self> {
+    let (plugin_reg, plugin_host) = init_plugins();
+    Ok(Self {
+      node_id: self.node_id,
+      catalog: Rc::new(Catalog::new(mock_backend(&self.cluster, &self.keyspace))?),
+      auto_id: AutoIdCache::TiKv(
+        BoundedAutoIdCache::new(
+          TiKvAutoIdStore::new(mock_backend(&self.cluster, &self.keyspace)),
+          cfg.autoid,
+        )
+        .map_err(Error::AutoId)?,
+      ),
+      exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
+      dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      cluster: self.cluster.clone(),
+      real_client: self.real_client.clone(),
+      copr_client: self.copr_client.clone(),
+      real_pd: self.real_pd.clone(),
+      keyspace: self.keyspace.clone(),
+      default_tenant_timeout: cfg.default_tenant_timeout,
+      on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      region_cache: LocalRegionCache::new(1024),
+      tso: TsoBatcher::new(EmbedTso::Mock(self.cluster.clone())),
+      table_store: RefCell::new(HashMap::default()),
+      metrics: Rc::clone(&self.metrics),
+      usage_tx: RefCell::new(None),
+      inv_tx: RefCell::new(None),
+      catalog_epoch: Cell::new(self.catalog_epoch.get()),
+      dir_dirty: Cell::new(true),
+      next_table_seq: Cell::new(self.next_table_seq.get()),
+      next_row_id: Cell::new(self.next_row_id.get().saturating_add(1_000_000_000)),
+      gc_queue: RefCell::new(GcQueue::new()),
+      usage_committed: RefCell::new(BTreeMap::new()),
+      tier2: Tier2State::new(),
+      sub_abort: Rc::new(RefCell::new(HashMap::default())),
+      next_sub_id: Cell::new(0),
+      plugin_reg,
+      plugin_host,
+    })
+  }
+
+  /// Replaces the core's plugin configuration from a Rust [`PluginSet`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if an auto-installed plugin fails initialization.
+  pub fn apply_plugin_set(&self, set: &PluginSet) -> Result<()> {
+    let mut fresh = PluginRegistry::new();
+    set
+      .populate(&mut fresh)
+      .map_err(|err| Error::Config(err.message))?;
+    *self.plugin_reg.borrow_mut() = fresh;
+    self.plugin_host.configure_from_set(set);
+    Ok(())
+  }
+
+  /// Current active KV backend (`TiKV` when connected to a real cluster, else mock).
+  #[must_use]
+  pub fn kv_backend(&self) -> KvBackend {
+    match &self.real_client {
+      Some(client) => KvBackend::TiKv(client.clone()),
+      None => mock_backend(&self.cluster, &self.keyspace),
+    }
+  }
+
+  /// Queue of dropped physical ranges awaiting safe-point destruction.
+  #[inline]
+  pub const fn gc_queue(&self) -> &RefCell<GcQueue> {
+    &self.gc_queue
+  }
+
+  /// Current local catalog epoch used for snapshot and plan caching.
+  #[inline]
+  pub fn catalog_epoch(&self) -> u64 {
+    self.catalog_epoch.get()
+  }
+
+  /// Allocates a unique synthetic row handle for tables without a primary key.
+  #[inline]
+  pub fn next_row_id(&self) -> i64 {
+    let id = self.next_row_id.get().max(1);
+    self.next_row_id.set(id.saturating_add(1));
+    id
+  }
+
+  /// Advances the local catalog epoch after a local DDL mutation and broadcasts it.
+  #[inline]
+  pub fn bump_catalog_epoch(&self) -> u64 {
+    let next = self.catalog_epoch.get().saturating_add(1);
+    self.catalog_epoch.set(next);
+    if let Some(tx) = self.inv_tx.borrow().as_ref() {
+      let _ = tx.try_send(CatalogInvalidation {
+        tenant_id: 0,
+        db_id: 0,
+        schema_id: 0,
+        table_id: 0,
+        new_epoch: next,
+      });
+    }
+    next
+  }
+
+  /// Applies a remote catalog invalidation without echoing it back onto `inv_tx`.
+  #[inline]
+  pub fn apply_invalidation(&self, msg: CatalogInvalidation) -> u64 {
+    if msg.table_id == 0 {
+      self.catalog.cache().clear();
+      self.dir_dirty.set(true);
+    } else {
+      self.catalog.cache().remove(msg.table_key());
+    }
+    let next = self
+      .catalog_epoch
+      .get()
+      .saturating_add(1)
+      .max(msg.new_epoch);
+    self.catalog_epoch.set(next);
+    next
+  }
+
+  /// Persists the embedded directory and Tier-2 definitions into `SYS_META_EMBED`.
+  ///
+  /// # Errors
+  ///
+  /// Returns serialization or catalog write failure.
+  pub async fn persist_embed_meta(&self) -> Result<()> {
+    let encoded = {
+      let dir = self.dir.borrow();
+      let (ext_li, c_func_li) = {
+        let reg = self.plugin_reg.borrow();
+        self.plugin_host.snapshot_extensions(&reg)
+      };
+      let image = EmbedMetaImage::capture_with_plugins(
+        &dir,
+        self.tier2.snapshot(),
+        self.next_table_seq.get(),
+        ext_li,
+        c_func_li,
+      );
+      image.encode()?
+    };
+    self.catalog.put_embed_meta(&encoded).await?;
+    Ok(())
+  }
+
+  /// Reloads the embedded directory and Tier-2 definitions from `SYS_META_EMBED`.
+  ///
+  /// # Errors
+  ///
+  /// Returns catalog read or decode failure.
+  pub async fn reload_embed_meta(&self) -> Result<bool> {
+    let Some(raw) = self.catalog.get_embed_meta().await? else {
+      self.dir_dirty.set(false);
+      return Ok(false);
+    };
+    let image = EmbedMetaImage::decode(&raw)?;
+    let next_seq = self.next_table_seq.get().max(image.next_table_seq);
+    self.next_table_seq.set(next_seq);
+    self.dir.borrow_mut().restore_from_image(&image);
+    {
+      let mut reg = self.plugin_reg.borrow_mut();
+      self
+        .plugin_host
+        .restore_extensions(&image.extension_li, &image.c_func_li, &mut reg);
+    }
+    self.tier2.restore(image.tier2);
+    self.table_store.borrow_mut().clear();
+    self.dir_dirty.set(false);
+    Ok(true)
+  }
+
+  /// Reloads persisted directory metadata if a cross-core invalidation marked this core dirty.
+  ///
+  /// # Errors
+  ///
+  /// Returns catalog read or decode failure.
+  pub async fn sync_catalog_if_dirty(&self) -> Result<()> {
+    if !self.dir_dirty.get() {
+      return Ok(());
+    }
+    let _ = self.reload_embed_meta().await?;
+    Ok(())
+  }
+
+  /// Records a compacted billing usage slice into the per-core committed map.
+  pub fn record_usage_compaction(&self, msg: UsageFlushMsg) {
+    if msg.is_zero() {
+      return;
+    }
+    let mut map = self.usage_committed.borrow_mut();
+    map
+      .entry((msg.tenant_id, msg.db_id))
+      .and_modify(|prev| prev.merge(msg))
+      .or_insert(msg);
+  }
+
+  /// Returns the committed billing slice observed for `(tenant_id, db_id)`.
+  pub fn committed_usage(&self, tenant_id: TenantId, db_id: DatabaseId) -> UsageFlushMsg {
+    self
+      .usage_committed
+      .borrow()
+      .get(&(tenant_id.get(), db_id.get()))
+      .copied()
+      .unwrap_or_default()
+  }
+
+  /// Opens a logical replication backend bound to `tenant_id` and `db_id`.
+  #[must_use]
+  pub fn repl_backend(&self, tenant_id: u64, db_id: u64) -> EmbedReplBackend {
+    EmbedReplBackend::new(
+      self.cluster.clone(),
+      self.keyspace.clone(),
+      Rc::clone(&self.catalog),
+      tenant_id,
+      db_id,
+    )
+    .with_dir(Rc::clone(&self.dir))
+    .with_real(self.real_client.clone(), self.real_pd.clone())
+  }
+
+  /// Materializes a binder catalog snapshot for `(tenant_id, db_id)`.
+  pub(crate) fn build_catalog_snapshot(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    db: DatabaseMeta,
+    owner_role_id: RoleId,
+  ) -> EmbedCatalog {
+    let schema_li = vec![SchemaMeta {
+      schema_id: DEFAULT_SCHEMA_ID,
+      db_id,
+      name: LocalHipStr::from("public"),
+      owner_role_id,
+    }];
+    let dir = self.dir.borrow();
+    let table_li = dir
+      .table_li(tenant_id, db_id)
+      .map(|(_, table)| TableSnapshot {
+        rls: table.meta.rls,
+        meta: table.meta.clone(),
+        policy_li: table.policy_li.clone(),
+        fk_li: table.fk_li.clone(),
+        auto_id_col_li: table.identity_col.into_iter().collect(),
+      })
+      .collect();
+    let view_li = dir
+      .view_li(tenant_id, db_id)
+      .map(|entry| entry.meta.clone())
+      .collect();
+    let sequence_li = dir
+      .sequence_li(tenant_id, db_id)
+      .map(|entry| entry.meta.clone())
+      .collect();
+    EmbedCatalog {
+      db_li: vec![db],
+      schema_li,
+      table_li,
+      view_li,
+      sequence_li,
+      role_member_li: Vec::new(),
+      plugin_reg: Some(Rc::clone(&self.plugin_reg)),
+    }
+  }
+
+  /// Installs the usage channel shared with the Infra core.
+  pub fn set_usage_tx(&self, tx: MAsyncTx<mpmc::Ring<UsageFlushMsg>>) {
+    *self.usage_tx.borrow_mut() = Some(tx);
+  }
+
+  /// Installs the invalidation producer forwarding local DDL updates to the Infra core.
+  pub fn set_invalidation_tx(&self, tx: MAsyncTx<mpmc::Ring<CatalogInvalidation>>) {
+    *self.inv_tx.borrow_mut() = Some(tx);
+  }
+
+  /// Creates one tenant row and indexes its name.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write failure.
+  pub async fn create_tenant(&self, name: &str, timeout: TimeoutCeiling) -> Result<TenantMeta> {
+    let tenant_id = TenantId::new(seed_id("tenant", name));
+    let meta = TenantMeta {
+      tenant_id,
+      name: LocalHipStr::from(name),
+      catalog_epoch: 1,
+      timeout_ceiling: timeout,
+      max_conn: 0,
+      require_tls: false,
+    };
+    self.catalog.register_tenant(&meta).await?;
+    self.dir.borrow_mut().insert_tenant(name, tenant_id);
+    self.persist_embed_meta().await?;
+    Ok(meta)
+  }
+
+  /// Creates one database under an existing tenant.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write failure.
+  pub async fn create_database(
+    &self,
+    tenant_id: TenantId,
+    name: &str,
+    owner_role_id: RoleId,
+  ) -> Result<DatabaseMeta> {
+    let db_id = DatabaseId::new(seed_id(&format!("{}.db", tenant_id.get()), name));
+    let meta = DatabaseMeta {
+      pg_oid: seed_oid(name),
+      db_id,
+      owner_role_id,
+      name: LocalHipStr::from(name),
+      datlocale: LocalHipStr::from("C"),
+      datlocprovider: 'c',
+      encoding: 6,
+      collate: LocalHipStr::from("C"),
+      ctype: LocalHipStr::from("C"),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn: 0,
+    };
+    self
+      .catalog
+      .register_database(tenant_id, db_id, &meta)
+      .await?;
+    self
+      .dir
+      .borrow_mut()
+      .insert_database(tenant_id, name, db_id);
+    self.persist_embed_meta().await?;
+    Ok(meta)
+  }
+
+  /// Creates one login role.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write failure.
+  pub async fn create_role(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+    scope: RoleScope,
+    scram_verifier: Option<Vec<u8>>,
+  ) -> Result<RoleMeta> {
+    let role_id = RoleId::new(seed_id(&format!("{}.role", tenant_id.get()), name));
+    let superuser = matches!(scope, RoleScope::ClusterSuperuser);
+    let meta = RoleMeta {
+      role_id,
+      tenant_id,
+      pg_oid: seed_oid(name),
+      name: LocalHipStr::from(name),
+      scope,
+      allowed_db_id: Some(db_id),
+      can_login: true,
+      can_create_db: superuser,
+      can_create_role: superuser,
+      bypass_rls: superuser,
+      can_replicate: true,
+      conn_limit: -1,
+      valid_until_us: None,
+      scram_verifier,
+      timeout_ceiling: TimeoutCeiling::default(),
+    };
+    self.catalog.create_role(&meta).await?;
+    Ok(meta)
+  }
+
+  /// Seeds one tenant, database and superuser used by embedded sessions.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first catalog write failure.
+  pub async fn seed(
+    &self,
+    tenant_name: &str,
+    db_name: &str,
+    role_name: &str,
+    timeout: TimeoutCeiling,
+  ) -> Result<(TenantMeta, DatabaseMeta, RoleMeta)> {
+    let tenant = self.create_tenant(tenant_name, timeout).await?;
+    let role_id = RoleId::new(seed_id(
+      &format!("{}.role", tenant.tenant_id.get()),
+      role_name,
+    ));
+    let db = self
+      .create_database(tenant.tenant_id, db_name, role_id)
+      .await?;
+    let role = self
+      .create_role(
+        tenant.tenant_id,
+        db.db_id,
+        role_name,
+        RoleScope::ClusterSuperuser,
+        None,
+      )
+      .await?;
+    Ok((tenant, db, role))
+  }
+
+  /// Registers one table descriptor and returns it.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write failure.
+  pub async fn create_table(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    spec: CreateTableSpec,
+  ) -> Result<TableMeta> {
+    let CreateTableSpec {
+      schema_id,
+      name,
+      column_li,
+      constraint_li,
+      index_li,
+    } = spec;
+    let seq = self.next_table_seq.get();
+    self.next_table_seq.set(seq.saturating_add(1));
+    let base_id = seed_id(
+      &format!("{}.{}.tbl.{seq}", tenant_id.get(), db_id.get()),
+      &name,
+    );
+    let table_id = TableId::new((base_id & 0x00ff_ffff_ffff_ffff) ^ (seq << 48));
+    let phys_table_id = EMBED_PHYS_TABLE_BASE.saturating_add(i64::try_from(seq).unwrap_or(1));
+    let meta = TableMeta {
+      tenant_id,
+      db_id,
+      schema_id,
+      table_id,
+      name: LocalHipStr::from(name.as_str()),
+      pg_oid: seed_oid(&name),
+      phys_table_id,
+      scope_id: None,
+      temporary: false,
+      unlogged: false,
+      replica_identity: ReplicaIdentity::Default,
+      relallfrozen: 0,
+      table_version: 1,
+      column_li,
+      constraint_li,
+      index_li,
+      tier_policy: TierPolicy::HOT_ONLY,
+      rls: false,
+      force_rls: false,
+      owner: RoleId::new(1),
+    };
+    self.catalog.register_table(&meta, 1).await?;
+    Ok(meta)
+  }
+
+  /// Builds the default `id int8` column list for a test table.
+  #[must_use]
+  pub fn default_column_li() -> Vec<ColumnMeta> {
+    vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]
+  }
+
+  /// Stops and removes any active inbound subscription task matching `name`.
+  pub(crate) fn stop_subscription(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) {
+    if let Some((_, source)) =
+      self
+        .sub_abort
+        .borrow_mut()
+        .remove(&(tenant_id, db_id, LocalHipStr::from(name)))
+    {
+      source.abort();
+    }
+  }
+
+  /// Registers a fresh abort handle for a subscription, aborting any previous run.
+  pub(crate) fn register_subscription_abort(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> (u64, AbortToken) {
+    let key = (tenant_id, db_id, LocalHipStr::from(name));
+    let mut map = self.sub_abort.borrow_mut();
+    if let Some((_, prev)) = map.remove(&key) {
+      prev.abort();
+    }
+    let run_id = self.next_sub_id.get().wrapping_add(1).max(1);
+    self.next_sub_id.set(run_id);
+    let source = AbortSource::new();
+    let token = source.token();
+    map.insert(key, (run_id, source));
+    (run_id, token)
+  }
+
+  /// Moves the abort registration when a subscription is renamed.
+  pub(crate) fn rename_subscription_abort(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    old_name: &str,
+    new_name: &str,
+  ) {
+    let mut map = self.sub_abort.borrow_mut();
+    if let Some(entry) = map.remove(&(tenant_id, db_id, LocalHipStr::from(old_name))) {
+      map.insert((tenant_id, db_id, LocalHipStr::from(new_name)), entry);
+    }
+  }
+  /// Aborts every running background inbound subscription on this engine.
+  pub fn stop_all_subscription(&self) {
+    for (_, (_, source)) in self.sub_abort.borrow_mut().drain() {
+      source.abort();
+    }
+  }
+}
+
+impl Drop for EngineCtx {
+  fn drop(&mut self) {
+    self.stop_all_subscription();
+  }
+}
+
+/// Binder catalog snapshot over one core's directory.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EmbedCatalog {
+  pub db_li: Vec<DatabaseMeta>,
+  pub schema_li: Vec<SchemaMeta>,
+  pub table_li: Vec<TableSnapshot>,
+  pub view_li: Vec<ViewMeta>,
+  pub sequence_li: Vec<SequenceMeta>,
+  pub role_member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
+  pub plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
+}
+
+impl CatalogView for EmbedCatalog {
+  fn database_by_id(&self, db_id: DatabaseId) -> Option<&DatabaseMeta> {
+    self.db_li.iter().find(|db| db.db_id == db_id)
+  }
+
+  fn database_by_name(&self, name: &str) -> Option<&DatabaseMeta> {
+    self.db_li.iter().find(|db| db.name.as_str() == name)
+  }
+
+  fn schema_by_name(&self, db_id: DatabaseId, name: &str) -> Option<&SchemaMeta> {
+    self
+      .schema_li
+      .iter()
+      .find(|schema| schema.db_id == db_id && schema.name.as_str() == name)
+  }
+
+  fn schema_by_id(&self, schema_id: SchemaId) -> Option<&SchemaMeta> {
+    self
+      .schema_li
+      .iter()
+      .find(|schema| schema.schema_id == schema_id)
+  }
+
+  fn table_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&TableSnapshot> {
+    self
+      .table_li
+      .iter()
+      .find(|table| table.meta.schema_id == schema_id && table.meta.name.as_str() == name)
+  }
+
+  fn table_by_id(&self, table_id: TableId) -> Option<&TableSnapshot> {
+    self
+      .table_li
+      .iter()
+      .find(|table| table.meta.table_id == table_id)
+  }
+
+  fn view_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&ViewMeta> {
+    self
+      .view_li
+      .iter()
+      .find(|view| view.schema_id == schema_id && view.name.as_str() == name)
+  }
+
+  fn sequence_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&SequenceMeta> {
+    self
+      .sequence_li
+      .iter()
+      .find(|sequence| sequence.schema_id == schema_id && sequence.name.as_str() == name)
+  }
+
+  fn is_role_member(&self, user: &str, target_role: &str) -> bool {
+    resolve_role_member(&self.role_member_li, user, target_role)
+  }
+
+  fn plugin_func(&self, name: &str, arg_cnt: usize) -> Option<PluginFuncDef> {
+    self
+      .plugin_reg
+      .as_ref()
+      .and_then(|reg| reg.borrow().resolve_func(name, arg_cnt).cloned())
+  }
+
+  fn plugin_op(
+    &self,
+    symbol: &str,
+    left_ty: Option<SqlType>,
+    right_ty: SqlType,
+  ) -> Option<PluginOpDef> {
+    self
+      .plugin_reg
+      .as_ref()
+      .and_then(|reg| reg.borrow().resolve_op(symbol, left_ty, right_ty).cloned())
+  }
+
+  fn plugin_type(&self, name: &str) -> Option<PluginTypeDef> {
+    self
+      .plugin_reg
+      .as_ref()
+      .and_then(|reg| reg.borrow().resolve_type(name).cloned())
+  }
+}
+
+/// Derives a stable non-zero identifier from a namespace and a name.
+#[inline]
+pub fn seed_id(namespace: &str, name: &str) -> u64 {
+  let mut raw = Vec::with_capacity(namespace.len() + name.len() + 1);
+  raw.extend_from_slice(namespace.as_bytes());
+  raw.push(b'@');
+  raw.extend_from_slice(name.as_bytes());
+  // Keep seeded IDs within positive signed 64-bit bounds so index/table encoding never overflows.
+  (hash64(&raw) & 0x7fff_ffff_ffff_ffff).max(1)
+}
+
+/// Derives a stable user OID from a name.
+#[inline]
+pub fn seed_oid(name: &str) -> u32 {
+  FIRST_USER_OID.saturating_add((hash64(name.as_bytes()) & 0x3fff_ffff) as u32)
+}
+
+/// Creates one mock client over `cluster`.
+#[inline]
+fn mock_backend(cluster: &MockCluster, keyspace: &KeyspaceCodec) -> KvBackend {
+  KvBackend::Mock(MockTiKvClient::new(cluster.clone(), keyspace.clone()))
+}
+
+/// Initial row handle seed for real-cluster contexts.
+fn initial_row_id() -> i64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(1, |span| {
+      let us = i64::try_from(span.as_micros()).unwrap_or(1);
+      ((us & 0x0000_7fff_ffff_ffff) << 12).max(1)
+    })
+}
+
+/// Resolves the configured keyspace against the mock cluster.
+fn resolve_mock_keyspace(cluster: &MockCluster, cfg: &AnyDbConfig) -> Result<KeyspaceCodec> {
+  if let Some(id) = cfg.keyspace_id {
+    return Ok(KeyspaceCodec::new(id, &cfg.keyspace));
+  }
+  match cluster.codec(&cfg.keyspace) {
+    Ok(codec) => Ok(codec),
+    Err(_) if cfg.auto_create_keyspace => {
+      cluster.add_keyspace(&cfg.keyspace);
+      cluster.codec(&cfg.keyspace).map_err(Error::Kv)
+    }
+    Err(err) => Err(Error::Kv(err)),
+  }
+}

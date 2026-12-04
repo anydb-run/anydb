@@ -1,0 +1,31 @@
+[package]
+name = "anydb_base"
+description = "Shared identifiers, key ranges, numeric values, datum and batch primitives for anydb"
+keywords = ["database", "data-structures", "postgresql"]
+categories = ["database", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bigdecimal = "0.4.11"
+coarsetime = "0.1.38"
+crc32fast = "1.5.6"
+hipstr = "0.8.2"
+ihash = "0.2.4"
+ipnet = "2.12.3"
+jiff = "1.1.0"
+anydb_int.workspace = true
+roaring = "0.12.0"
+serde = { version = "1", default-features = false }
+smallvec = "1.16.6"
+sonic-rs = "0.5.12"
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v4", "v7"] }

@@ -1,0 +1,13 @@
+# PD 9 configuration shared by the three local placement-driver nodes.
+#
+# Node name, client/peer URLs and the initial cluster are passed on the
+# command line by docker-compose.yml. PD needs no API-version switch: TiKV
+# nodes negotiate the v2 keyspace layout themselves, and PD only stores the
+# placement metadata.
+
+[log]
+level = "info"
+
+[replication]
+# Three replicas, one per TiKV node in this development cluster.
+max-replicas = 3

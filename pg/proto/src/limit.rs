@@ -1,0 +1,19 @@
+//! Protocol limits that keep a hostile peer from exhausting memory.
+
+/// Largest startup packet PostgreSQL accepts.
+pub const MAX_STARTUP_PACKET_LEN: usize = 10_000;
+
+/// Default cap on one tagged wire frame, including its tag and length field.
+pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+
+/// Cap on parameters in one `Parse` or `Bind` message.
+pub const MAX_PARAM_COUNT: usize = i16::MAX as usize;
+
+/// Cap on columns in one `RowDescription` or `DataRow` message.
+pub const MAX_FIELD_COUNT: usize = 1_664;
+
+/// Cap on elements in one decoded array.
+pub const MAX_ARRAY_LEN: usize = 1 << 20;
+
+/// Cap on SASL mechanisms advertised in one authentication request.
+pub const MAX_SASL_METHOD: usize = 16;

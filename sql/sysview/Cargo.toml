@@ -1,0 +1,37 @@
+[package]
+name = "anydb_sysview"
+description = "Streaming PostgreSQL 19 pg_catalog and information_schema virtual views"
+keywords = [
+  "postgresql",
+  "catalog",
+  "information-schema",
+  "virtual-table",
+  "tikv"
+]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ihash = "0.2.4"
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_gen.workspace = true
+anydb_parser.workspace = true
+anydb_plan.workspace = true
+anydb_tuple.workspace = true
+phf = { version = "0.14.0", features = ["macros"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+hipstr = "0.8.2"
+ctor = "1.0.14"
+log_init = "0.1.40"
+sonic-rs = "0.5.12"

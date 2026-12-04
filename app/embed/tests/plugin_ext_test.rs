@@ -1,0 +1,522 @@
+//! End-to-end tests for Rust-as-config `PgPlugin`, built-in feature plugins, and PG 19 C-ABI extensions.
+
+use std::error;
+#[cfg(feature = "pg_abi")]
+use std::{
+  env::temp_dir,
+  fs::{create_dir_all, remove_dir_all, write},
+  path::PathBuf,
+  process::id as process_id,
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+#[cfg(feature = "pg_abi")]
+use anydb::plugin::pg_abi::PgAbiHost;
+use anydb::{
+  AnyDbConfig, AnyDbInstance, PgPlugin, PluginCallCtx, PluginFuncDef, PluginGucDef, PluginManifest,
+  PluginOpDef, QueryOutcome,
+};
+use anydb_base::{OwnedDatum, SqlType};
+use anydb_pg_spi::PgResult;
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
+}
+
+fn cell_text(out: &QueryOutcome, row: usize, col: usize) -> String {
+  out.row_li[row][col]
+    .as_deref()
+    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+    .unwrap_or_default()
+}
+
+#[derive(Clone, Default)]
+struct CustomMathPlugin;
+
+impl PgPlugin for CustomMathPlugin {
+  fn manifest(&self) -> PluginManifest {
+    PluginManifest::simple("custom_math", "1.0", "Custom Rust plugin test extension")
+  }
+
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    vec![PluginFuncDef::scalar_fn(
+      "custom_scale_add",
+      vec![SqlType::Int4, SqlType::Int4],
+      SqlType::Int8,
+      fn_custom_scale_add,
+    )]
+  }
+
+  fn op_li(&self) -> Vec<PluginOpDef> {
+    vec![PluginOpDef {
+      symbol: String::from("#+#"),
+      left_ty: Some(SqlType::Int4),
+      right_ty: SqlType::Int4,
+      ret_ty: SqlType::Int8,
+      func_name: String::from("custom_scale_add"),
+    }]
+  }
+
+  fn guc_li(&self) -> Vec<PluginGucDef> {
+    vec![PluginGucDef {
+      name: String::from("custom_math.scale"),
+      default_val: String::from("3"),
+      short_desc: String::from("Scale factor for custom_scale_add"),
+    }]
+  }
+}
+
+fn fn_custom_scale_add(
+  args: &[OwnedDatum],
+  ctx: &mut dyn PluginCallCtx,
+) -> anydb_plugin_spi::Result<OwnedDatum> {
+  let a = match args[0] {
+    OwnedDatum::Int4(v) => i64::from(v),
+    OwnedDatum::Int8(v) => v,
+    _ => 0,
+  };
+  let b = match args[1] {
+    OwnedDatum::Int4(v) => i64::from(v),
+    OwnedDatum::Int8(v) => v,
+    _ => 0,
+  };
+  let scale = ctx
+    .get_guc("custom_math.scale")
+    .and_then(|s| s.parse::<i64>().ok())
+    .unwrap_or(1);
+  Ok(OwnedDatum::Int8((a + b) * scale))
+}
+
+#[test]
+fn custom_rust_plugin_builder_e2e() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::builder(AnyDbConfig::default())
+      .with_auto_plugin(CustomMathPlugin)
+      .build()
+      .await?;
+    let mut session = instance.session()?;
+
+    let res = sql(session.execute("SELECT custom_scale_add(2, 5)").await)?;
+    assert_eq!(cell_text(&res, 0, 0), "21");
+
+    let op_res = sql(session.execute("SELECT 4::int4 #+# 6::int4").await)?;
+    assert_eq!(cell_text(&op_res, 0, 0), "30");
+
+    let guc0 = sql(session.execute("SHOW custom_math.scale").await)?;
+    assert_eq!(cell_text(&guc0, 0, 0), "3");
+
+    sql(session.execute("SET custom_math.scale = '10'").await)?;
+    let res2 = sql(session.execute("SELECT custom_scale_add(2, 5)").await)?;
+    assert_eq!(cell_text(&res2, 0, 0), "70");
+
+    let exts = sql(
+      session
+        .execute("SELECT extname, extversion FROM pg_extension WHERE extname = 'custom_math'")
+        .await,
+    )?;
+    assert_eq!(exts.row_li.len(), 1);
+    assert_eq!(cell_text(&exts, 0, 0), "custom_math");
+    assert_eq!(cell_text(&exts, 0, 1), "1.0");
+    Ok(())
+  })
+}
+
+#[cfg(feature = "builtin_all")]
+#[test]
+fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    let avail = sql(
+      session
+        .execute("SELECT name FROM pg_available_extensions ORDER BY name")
+        .await,
+    )?;
+    let avail_names: Vec<String> = (0..avail.row_li.len())
+      .map(|i| cell_text(&avail, i, 0))
+      .collect();
+    for expected in [
+      "citext",
+      "fuzzystrmatch",
+      "hstore",
+      "pg_trgm",
+      "pgcrypto",
+      "unaccent",
+      "uuid-ossp",
+      "vector",
+    ] {
+      assert!(
+        avail_names.iter().any(|n| n == expected),
+        "missing built-in extension {expected} in {avail_names:?}"
+      );
+    }
+
+    for ext in [
+      "pg_trgm",
+      "pgcrypto",
+      "\"uuid-ossp\"",
+      "citext",
+      "unaccent",
+      "fuzzystrmatch",
+      "vector",
+      "hstore",
+    ] {
+      sql(session.execute(&format!("CREATE EXTENSION {ext}")).await)?;
+    }
+
+    // pg_trgm
+    let sim = sql(
+      session
+        .execute("SELECT similarity('word', 'two words')")
+        .await,
+    )?;
+    let sim_val: f32 = cell_text(&sim, 0, 0).parse()?;
+    assert!(sim_val > 0.3 && sim_val < 0.5, "similarity={sim_val}");
+
+    let trgm = sql(session.execute("SELECT show_trgm('abc')").await)?;
+    assert!(cell_text(&trgm, 0, 0).contains("abc"));
+
+    let pct = sql(session.execute("SELECT 'hello' % 'hallo'").await)?;
+    assert_eq!(cell_text(&pct, 0, 0), "t");
+
+    let dist = sql(session.execute("SELECT 'cat'::text <-> 'car'::text").await)?;
+    let dist_val: f32 = cell_text(&dist, 0, 0).parse()?;
+    assert!(dist_val > 0.4 && dist_val < 0.9);
+
+    sql(
+      session
+        .execute("SET pg_trgm.similarity_threshold = '0.85'")
+        .await,
+    )?;
+    let guc = sql(session.execute("SHOW pg_trgm.similarity_threshold").await)?;
+    assert_eq!(cell_text(&guc, 0, 0), "0.85");
+    sql(session.execute("SELECT set_limit(0.45)").await)?;
+    let guc2 = sql(session.execute("SHOW pg_trgm.similarity_threshold").await)?;
+    assert_eq!(cell_text(&guc2, 0, 0), "0.45");
+
+    // pgcrypto & uuid-ossp
+    let uuid_len = sql(
+      session
+        .execute("SELECT char_length(gen_random_uuid()::text)")
+        .await,
+    )?;
+    assert_eq!(cell_text(&uuid_len, 0, 0), "36");
+    let dig = sql(
+      session
+        .execute("SELECT octet_length(digest('abc', 'sha256'))")
+        .await,
+    )?;
+    assert_eq!(cell_text(&dig, 0, 0), "32");
+    let mac = sql(
+      session
+        .execute("SELECT octet_length(hmac('msg', 'key', 'sha256'))")
+        .await,
+    )?;
+    assert_eq!(cell_text(&mac, 0, 0), "32");
+    let pgp = sql(
+      session
+        .execute("SELECT pgp_sym_decrypt(pgp_sym_encrypt('secret-msg', 'pass1'), 'pass1')")
+        .await,
+    )?;
+    assert_eq!(cell_text(&pgp, 0, 0), "secret-msg");
+
+    let v5 = sql(
+      session
+        .execute("SELECT uuid_generate_v5(uuid_ns_dns(), 'example.com')::text")
+        .await,
+    )?;
+    assert_eq!(
+      cell_text(&v5, 0, 0),
+      "cfbff0d1-9375-5685-968c-48ce8b15ae17"
+    );
+
+    // citext, unaccent, fuzzystrmatch
+    sql(
+      session
+        .execute("CREATE TABLE users_ci (id int4 PRIMARY KEY, email citext)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO users_ci VALUES (1, 'Alice@Example.com')")
+        .await,
+    )?;
+    let ci = sql(
+      session
+        .execute("SELECT citext_eq(email, 'ALICE@EXAMPLE.COM') FROM users_ci")
+        .await,
+    )?;
+    assert_eq!(cell_text(&ci, 0, 0), "t");
+
+    let unacc = sql(session.execute("SELECT unaccent('Éléphant')").await)?;
+    assert_eq!(cell_text(&unacc, 0, 0), "Elephant");
+
+    let fuzzy = sql(
+      session
+        .execute(
+          "SELECT levenshtein('kitten', 'sitting'), soundex('Robert'), metaphone('PostgreSQL', 6)",
+        )
+        .await,
+    )?;
+    assert_eq!(cell_text(&fuzzy, 0, 0), "3");
+    assert_eq!(cell_text(&fuzzy, 0, 1), "R163");
+    assert!(!cell_text(&fuzzy, 0, 2).is_empty());
+
+    // vector + HNSW index creation & backfill
+    sql(
+      session
+        .execute("CREATE TABLE docs_vec (id int4 PRIMARY KEY, emb vector(3))")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO docs_vec VALUES (1, '[1,0,0]'), (2, '[0,1,0]')")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("CREATE INDEX docs_vec_hnsw ON docs_vec USING hnsw (emb vector_l2_ops)")
+        .await,
+    )?;
+    let vec_tbl_id = instance
+      .engine()
+      .dir
+      .borrow()
+      .table(
+        session.auth().tenant_id,
+        session.auth().db_id,
+        "docs_vec",
+      )
+      .unwrap()
+      .meta
+      .table_id
+      .get();
+    assert!(instance.engine().tier2.has_hnsw(vec_tbl_id));
+
+    let vdist = sql(
+      session
+        .execute("SELECT l2_distance('[0,0]'::vector, '[3,4]'::vector), vector_dims('[1,2,3]'::vector)")
+        .await,
+    )?;
+    assert_eq!(cell_text(&vdist, 0, 0), "5.0");
+    assert_eq!(cell_text(&vdist, 0, 1), "3");
+
+    // hstore scalar, ops, and multi-column each(...) SRF
+    let hs = sql(
+      session
+        .execute("SELECT hstore(ARRAY['a', '1', 'b', 'hello']) -> 'b'")
+        .await,
+    )?;
+    assert_eq!(cell_text(&hs, 0, 0), "hello");
+
+    let hs_ops = sql(
+      session
+        .execute(
+          "SELECT ('\"a\"=>\"1\", \"b\"=>\"2\"'::hstore) ? 'a', ('\"a\"=>\"1\", \"b\"=>\"2\"'::hstore) @> ('\"a\"=>\"1\"'::hstore), hstore_to_json('\"a\"=>\"1\"'::hstore)",
+        )
+        .await,
+    )?;
+    assert_eq!(cell_text(&hs_ops, 0, 0), "t");
+    assert_eq!(cell_text(&hs_ops, 0, 1), "t");
+    assert_eq!(cell_text(&hs_ops, 0, 2), "{\"a\":\"1\"}");
+
+    let hs_each = sql(
+      session
+        .execute("SELECT key, value FROM each('\"b\"=>\"world\", \"a\"=>\"hi\"'::hstore) ORDER BY key")
+        .await,
+    )?;
+    assert_eq!(hs_each.row_li.len(), 2);
+    assert_eq!(cell_text(&hs_each, 0, 0), "a");
+    assert_eq!(cell_text(&hs_each, 0, 1), "hi");
+    assert_eq!(cell_text(&hs_each, 1, 0), "b");
+    assert_eq!(cell_text(&hs_each, 1, 1), "world");
+
+    // ALTER EXTENSION, DROP EXTENSION, and reload_embed_meta persistence
+    sql(
+      session
+        .execute("ALTER EXTENSION pg_trgm SET SCHEMA public")
+        .await,
+    )?;
+    sql(session.execute("DROP EXTENSION unaccent").await)?;
+    let dropped = sql(
+      session
+        .execute("SELECT extname FROM pg_extension WHERE extname = 'unaccent'")
+        .await,
+    )?;
+    assert!(dropped.row_li.is_empty());
+
+    assert!(instance.engine().reload_embed_meta().await?);
+    let restored = sql(
+      session
+        .execute("SELECT extname FROM pg_extension WHERE extname = 'pg_trgm'")
+        .await,
+    )?;
+    assert_eq!(restored.row_li.len(), 1);
+
+    Ok(())
+  })
+}
+
+#[cfg(feature = "pg_abi")]
+struct TempExtDir {
+  path: PathBuf,
+}
+
+#[cfg(feature = "pg_abi")]
+impl TempExtDir {
+  fn create() -> Self {
+    let nanos = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |d| d.as_nanos());
+    let path = temp_dir().join(format!("anydb_ext_fixture_{}_{}", process_id(), nanos));
+    create_dir_all(&path).expect("create temp extension dir");
+    Self { path }
+  }
+}
+
+#[cfg(feature = "pg_abi")]
+impl Drop for TempExtDir {
+  fn drop(&mut self) {
+    let _ = remove_dir_all(&self.path);
+  }
+}
+
+#[cfg(feature = "pg_abi")]
+#[test]
+fn native_c_abi_extension_e2e() -> TestResult {
+  let Some(so_path) = PgAbiHost::FIXTURE_SO_PATH else {
+    return Err("PG_ABI_TEST_SO was not compiled by plugin/pg_abi/build.rs".into());
+  };
+  let ext_dir = TempExtDir::create();
+  write(
+    ext_dir.path.join("c_demo.control"),
+    format!(
+      "comment = 'Native C ABI fixture'\ndefault_version = '1.0'\nmodule_pathname = '{so_path}'\nrelocatable = true\n"
+    ),
+  )?;
+  write(
+    ext_dir.path.join("c_demo--1.0.sql"),
+    "
+CREATE FUNCTION add_mul(int4, int4) RETURNS int4 AS 'MODULE_PATHNAME', 'add_mul' LANGUAGE C STRICT;
+CREATE FUNCTION fmt_greeting(text) RETURNS text AS 'MODULE_PATHNAME', 'fmt_greeting' LANGUAGE C STRICT;
+CREATE FUNCTION sum_int4_array(int4[]) RETURNS int4 AS 'MODULE_PATHNAME', 'sum_int4_array' LANGUAGE C STRICT;
+CREATE FUNCTION make_int4_array(int4) RETURNS int4[] AS 'MODULE_PATHNAME', 'make_int4_array' LANGUAGE C STRICT;
+CREATE FUNCTION fail_with_code(text) RETURNS int4 AS 'MODULE_PATHNAME', 'fail_with_code' LANGUAGE C STRICT;
+CREATE FUNCTION gen_squares(int4) RETURNS SETOF int4 AS 'MODULE_PATHNAME', 'gen_squares' LANGUAGE C STRICT;
+CREATE FUNCTION spi_eval_int(text) RETURNS int4 AS 'MODULE_PATHNAME', 'spi_eval_int' LANGUAGE C STRICT;
+",
+  )?;
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::builder(AnyDbConfig::default())
+      .with_native_dir(&ext_dir.path)
+      .build()
+      .await?;
+    let mut session = instance.session()?;
+
+    // Direct CREATE FUNCTION ... LANGUAGE C
+    sql(
+      session
+        .execute(&format!(
+          "CREATE FUNCTION direct_add_mul(int4, int4) RETURNS int4 AS '{so_path}', 'add_mul' LANGUAGE C STRICT"
+        ))
+        .await,
+    )?;
+    let direct = sql(session.execute("SELECT direct_add_mul(3, 4)").await)?;
+    assert_eq!(cell_text(&direct, 0, 0), "70");
+
+    // Full .control + --1.0.sql extension install
+    sql(session.execute("CREATE EXTENSION c_demo").await)?;
+    let exts = sql(
+      session
+        .execute("SELECT extname, extversion FROM pg_extension WHERE extname = 'c_demo'")
+        .await,
+    )?;
+    assert_eq!(exts.row_li.len(), 1);
+    assert_eq!(cell_text(&exts, 0, 1), "1.0");
+
+    assert_eq!(
+      cell_text(&sql(session.execute("SELECT add_mul(5, 6)").await)?, 0, 0),
+      "110"
+    );
+
+    sql(
+      session
+        .execute("SET c_ext_fixture.multiplier = '3'")
+        .await,
+    )?;
+    assert_eq!(
+      cell_text(
+        &sql(session.execute("SHOW c_ext_fixture.multiplier").await)?,
+        0,
+        0
+      ),
+      "3"
+    );
+    assert_eq!(
+      cell_text(&sql(session.execute("SELECT add_mul(5, 6)").await)?, 0, 0),
+      "33"
+    );
+
+    assert_eq!(
+      cell_text(
+        &sql(session.execute("SELECT fmt_greeting('TiKV')").await)?,
+        0,
+        0
+      ),
+      "hello, TiKV (mult=3)!"
+    );
+
+    assert_eq!(
+      cell_text(
+        &sql(session.execute("SELECT sum_int4_array(ARRAY[1, 2, 3, 4])").await)?,
+        0,
+        0
+      ),
+      "10"
+    );
+    assert_eq!(
+      cell_text(&sql(session.execute("SELECT make_int4_array(3)").await)?, 0, 0),
+      "{10,20,30}"
+    );
+
+    let err = session
+      .execute("SELECT fail_with_code('boom')")
+      .await
+      .expect_err("expected ereport error");
+    assert_eq!(err.sqlstate, "22023");
+    assert!(err.message.contains("bad fixture input: boom"));
+
+    let srf = sql(session.execute("SELECT * FROM gen_squares(4)").await)?;
+    let sq: Vec<String> = (0..srf.row_li.len())
+      .map(|i| cell_text(&srf, i, 0))
+      .collect();
+    assert_eq!(sq, vec!["1", "4", "9", "16"]);
+
+    sql(
+      session
+        .execute("CREATE TABLE items (id int4 PRIMARY KEY, name text)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        .await,
+    )?;
+    let spi = sql(
+      session
+        .execute("SELECT spi_eval_int('SELECT count(*) FROM items')")
+        .await,
+    )?;
+    assert_eq!(cell_text(&spi, 0, 0), "3");
+
+    Ok(())
+  })
+}

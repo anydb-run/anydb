@@ -1,0 +1,19 @@
+[package]
+name = "anydb_engine_spi"
+description = "Protocol-agnostic static-dispatch SPI traits shared across all anydb engines"
+keywords = ["database", "spi", "traits", "multi-protocol", "thread-per-core"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+hio_sync.workspace = true
+hipstr = "0.8.2"

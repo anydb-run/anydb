@@ -1,0 +1,171 @@
+//! Read-only isolation of system catalogs and the virtual billing views.
+
+use anydb_base::{DatabaseId, RoleId, RoleScope, SQLSTATE_INSUFFICIENT_PRIVILEGE, TenantId};
+use anydb_plan::{
+  BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
+  BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, BindContext, Error, OFFLINE_DB_NAME, PlanId,
+  PlanIr, PlanNode, RoleContext, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaSnapshot, SysViewScanNode,
+  bind_sql, is_billing_view_oid, virtual_relation,
+};
+
+fn schema() -> SchemaSnapshot {
+  SchemaSnapshot::from_ddl("CREATE TABLE plain (id int8, name text);").expect("schema")
+}
+
+fn ctx() -> BindContext {
+  BindContext::new(
+    TenantId::new(1),
+    DatabaseId::new(1),
+    OFFLINE_DB_NAME,
+    "alice",
+  )
+}
+
+fn bind_as(schema: &SchemaSnapshot, role: RoleContext, sql: &str) -> Result<PlanIr, Error> {
+  bind_sql(schema, ctx(), role, sql)
+}
+
+fn bind_superuser(schema: &SchemaSnapshot, sql: &str) -> Result<PlanIr, Error> {
+  bind_as(schema, RoleContext::superuser(RoleId::new(1)), sql)
+}
+
+fn assert_privilege<T>(result: Result<T, Error>, sql: &str) {
+  match result {
+    Err(error) => assert_eq!(
+      error.sqlstate(),
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      "{sql}: {error}"
+    ),
+    Ok(_) => panic!("{sql}: expected 42501"),
+  }
+}
+
+#[test]
+fn billing_views_have_fixed_low_oids_and_columns() {
+  for (name, oid) in [
+    ("pg_stat_tenant_usage", BILLING_TENANT_USAGE_OID),
+    ("pg_stat_database_usage", BILLING_DATABASE_USAGE_OID),
+    ("pg_billing_usage_hourly", BILLING_USAGE_HOURLY_OID),
+    ("pg_billing_usage_daily", BILLING_USAGE_DAILY_OID),
+    ("pg_billing_current", BILLING_CURRENT_OID),
+  ] {
+    let table = virtual_relation("pg_catalog", name).expect("billing view");
+    assert_eq!(table.meta.pg_oid, oid);
+    assert!(table.meta.pg_oid < 16_384);
+    assert!(is_billing_view_oid(table.meta.pg_oid));
+    assert!(!table.meta.column_li.is_empty());
+  }
+  for (name, oid) in [
+    ("tables", 9101),
+    ("columns", 9102),
+    ("schemata", 9103),
+    ("views", 9104),
+  ] {
+    let table = virtual_relation("information_schema", name).expect("information_schema view");
+    assert_eq!(table.meta.pg_oid, oid);
+    assert!(table.meta.pg_oid < 16_384);
+  }
+}
+
+#[test]
+fn every_write_family_is_rejected_even_for_a_superuser() {
+  let schema = schema();
+  for sql in [
+    "INSERT INTO pg_billing_current (tenant_id) VALUES (1)",
+    "UPDATE pg_billing_current SET cpu_ms = 1",
+    "DELETE FROM pg_billing_current",
+    "MERGE INTO pg_billing_current t USING plain p ON t.tenant_id = p.id WHEN MATCHED THEN DELETE",
+    "COPY pg_billing_current FROM STDIN",
+    "ALTER TABLE pg_billing_current ADD COLUMN x int8",
+    "DROP TABLE pg_billing_current",
+    "CREATE INDEX pg_billing_idx ON pg_billing_current (tenant_id)",
+    "TRUNCATE pg_billing_current",
+    "SELECT * FROM pg_billing_current FOR UPDATE",
+    "SELECT * FROM pg_catalog.pg_class FOR SHARE",
+  ] {
+    assert_privilege(bind_superuser(&schema, sql), sql);
+  }
+}
+
+#[test]
+fn read_only_exports_and_queries_stay_allowed() {
+  let schema = schema();
+  assert!(bind_superuser(&schema, "SELECT * FROM pg_billing_current").is_ok());
+  assert!(
+    bind_superuser(
+      &schema,
+      "COPY (SELECT tenant_id FROM pg_billing_current) TO STDOUT"
+    )
+    .is_ok()
+  );
+  assert!(bind_superuser(&schema, "SELECT gss_authenticated FROM pg_stat_gssapi").is_ok());
+}
+
+#[test]
+fn database_scope_cannot_read_tenant_metering() {
+  let schema = schema();
+  let database = RoleContext::role(RoleId::new(1)).with_scope(RoleScope::DatabaseScoped);
+  assert_privilege(
+    bind_as(&schema, database, "SELECT * FROM pg_stat_tenant_usage"),
+    "tenant usage",
+  );
+
+  let tenant_admin = RoleContext::role(RoleId::new(1)).with_scope(RoleScope::TenantAdmin);
+  assert!(bind_as(&schema, tenant_admin, "SELECT * FROM pg_stat_tenant_usage").is_ok());
+  // Database-scoped roles keep access to per-database usage.
+  assert!(bind_as(&schema, database, "SELECT * FROM pg_billing_current").is_ok());
+}
+
+#[test]
+fn non_virtual_unsupported_ddl_keeps_its_own_sqlstate() {
+  let schema = schema();
+  let error = bind_superuser(&schema, "TRUNCATE plain").expect_err("error");
+  assert_eq!(error.sqlstate(), SQLSTATE_FEATURE_NOT_SUPPORTED);
+}
+
+/// Depth-first search for the first synthesized view scan.
+fn sys_view_scan(plan: &PlanIr, id: PlanId) -> Option<&SysViewScanNode> {
+  match plan.node(id)? {
+    PlanNode::SysViewScan(view) => Some(view),
+    PlanNode::Project { input, .. }
+    | PlanNode::Filter { input, .. }
+    | PlanNode::Sort { input, .. }
+    | PlanNode::Limit { input, .. } => sys_view_scan(plan, *input),
+    _ => None,
+  }
+}
+
+#[test]
+fn db_filter_follows_role_scope() {
+  let schema = schema();
+  let tenant_admin = RoleContext::role(RoleId::new(1)).with_scope(RoleScope::TenantAdmin);
+  let plan = bind_as(
+    &schema,
+    tenant_admin,
+    "SELECT tenant_id FROM pg_billing_current",
+  )
+  .expect("tenant admin plan");
+  let view = sys_view_scan(&plan, plan.root()).expect("sys view scan");
+  assert_eq!(view.db_filter, None);
+
+  let database = RoleContext::role(RoleId::new(1)).with_scope(RoleScope::DatabaseScoped);
+  let plan = bind_as(
+    &schema,
+    database,
+    "SELECT tenant_id FROM pg_billing_current",
+  )
+  .expect("database plan");
+  let view = sys_view_scan(&plan, plan.root()).expect("sys view scan");
+  assert_eq!(view.db_filter, Some(DatabaseId::new(1)));
+}
+
+#[test]
+fn cte_with_row_locking_binds() {
+  let schema = schema();
+  let plan = bind_superuser(
+    &schema,
+    "WITH cte AS (SELECT id FROM plain) SELECT * FROM cte FOR UPDATE",
+  )
+  .expect("row locking binds");
+  assert_eq!(plan.output_li().len(), 1);
+}

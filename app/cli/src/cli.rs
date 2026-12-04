@@ -1,0 +1,586 @@
+//! Command-line grammar and global configuration resolution.
+
+use std::{env, fs, path::Path};
+
+use clap_args::{
+  ArgAction,
+  clap::{Arg, ArgMatches, Command, parser::ValueSource},
+};
+
+use crate::{
+  cfg::{
+    CliFileCfg, DEFAULT_HOST, DEFAULT_KEYSPACE, DEFAULT_PD, DEFAULT_PORT, DEFAULT_USER, GlobalCfg,
+    OutputFormat, SslMode, parse_duration_ms,
+  },
+  error::{Error, Result},
+  http,
+};
+
+/// Program name passed to `clap`.
+pub const PROJECT: &str = "anydb";
+/// Version reported by `-v`.
+pub const VERSION: [u64; 3] = [0, 1, 0];
+/// Environment variable read for the login password.
+pub const PASSWORD_ENV: &str = "PGPASSWORD";
+
+/// Parses the process arguments, returning `None` after help or version.
+pub fn parse_arg() -> Option<ArgMatches> {
+  clap_args::parse(PROJECT, VERSION, configure_cmd)
+}
+
+/// Builds the complete command tree.
+pub fn configure_cmd(cmd: Command) -> Command {
+  let mut cmd = cmd
+    .about("anydb interactive shell and multi-tenant operations CLI")
+    .args(global_arg_li())
+    .subcommand(shell_cmd())
+    .subcommand(keyspace_cmd())
+    .subcommand(tenant_cmd())
+    .subcommand(database_cmd())
+    .subcommand(role_cmd())
+    .subcommand(repl_cmd())
+    .subcommand(usage_cmd())
+    .subcommand(billing_cmd())
+    .subcommand(doctor_cmd());
+  install_sub_help(&mut cmd);
+  cmd
+}
+
+/// Adds an explicit `--help` action to every subcommand.
+///
+/// `clap_args` disables the automatic help flag on the root command, and that
+/// setting reaches the child commands, so each nested command gets its own
+/// help action here.
+fn install_sub_help(cmd: &mut Command) {
+  for sub in cmd.get_subcommands_mut() {
+    *sub = sub.clone().disable_help_flag(true).arg(
+      Arg::new("sub-help")
+        .short('h')
+        .long("help")
+        .action(ArgAction::Help)
+        .help("Print help"),
+    );
+    install_sub_help(sub);
+  }
+}
+
+/// Loads a `.nt` configuration file, or the empty default.
+pub fn load_file_cfg(path: Option<&Path>) -> Result<CliFileCfg> {
+  let Some(path) = path else {
+    return Ok(CliFileCfg::default());
+  };
+  let text = fs::read_to_string(path)?;
+  Ok(serde_nt::from_str(&text)?)
+}
+
+/// Resolves every global value using CLI > environment > file > default.
+pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
+  let host = cli_text(matches, "host")
+    .or(file.host)
+    .unwrap_or_else(|| String::from(DEFAULT_HOST));
+  let port = match cli_text(matches, "port") {
+    Some(value) => value
+      .parse::<u16>()
+      .map_err(|_| Error::Invalid(format!("invalid port `{value}`")))?,
+    None => file.port.unwrap_or(DEFAULT_PORT),
+  };
+  let user = cli_text(matches, "user")
+    .or(file.user)
+    .unwrap_or_else(|| String::from(DEFAULT_USER));
+  let password = cli_text(matches, "password")
+    .or_else(env_password)
+    .or(file.password)
+    .unwrap_or_default();
+  let database = cli_text(matches, "database").or(file.database);
+  let tenant = cli_text(matches, "tenant").or(file.tenant);
+  let keyspace_value = cli_text(matches, "keyspace").or(file.keyspace);
+  let keyspace_explicit = keyspace_value.is_some();
+  let keyspace = keyspace_value.unwrap_or_else(|| String::from(DEFAULT_KEYSPACE));
+  let pd_raw = cli_text(matches, "pd")
+    .or(file.pd)
+    .unwrap_or_else(|| String::from(DEFAULT_PD));
+  let pd = http::normalize_base(&pd_raw)?;
+  // CLI switches win over the file, and `--no-tls` wins over `--sslmode`.
+  let sslmode = if matches.get_flag("no-tls") {
+    SslMode::Disable
+  } else if let Some(value) = cli_text(matches, "sslmode") {
+    value.parse()?
+  } else if file.no_tls.unwrap_or(false) {
+    SslMode::Disable
+  } else {
+    file.sslmode.unwrap_or_default()
+  };
+  let format = match cli_text(matches, "format") {
+    Some(value) => value.parse()?,
+    None => file.format.unwrap_or(OutputFormat::Table),
+  };
+  let default_tenant_timeout = match file.default_tenant_timeout {
+    Some(value) => Some(parse_duration_ms(&value)?),
+    None => None,
+  };
+  let config_path = cli_text(matches, "config");
+  Ok(GlobalCfg {
+    host,
+    port,
+    user,
+    password,
+    database,
+    tenant,
+    keyspace,
+    keyspace_explicit,
+    pd,
+    sslmode,
+    format,
+    default_tenant_timeout,
+    config_path,
+  })
+}
+
+fn env_password() -> Option<String> {
+  env::var(PASSWORD_ENV)
+    .ok()
+    .filter(|value| !value.is_empty())
+}
+
+fn cli_text(matches: &ArgMatches, id: &str) -> Option<String> {
+  if matches.value_source(id) != Some(ValueSource::CommandLine) {
+    return None;
+  }
+  matches
+    .get_one::<String>(id)
+    .filter(|value| !value.is_empty())
+    .cloned()
+}
+
+fn global_arg_li() -> Vec<Arg> {
+  vec![
+    text_arg("host", "HOST", "PostgreSQL host name or address"),
+    text_arg("port", "PORT", "PostgreSQL port"),
+    text_arg("user", "USER", "Login role, optionally role@tenant"),
+    text_arg(
+      "password",
+      "PASSWORD",
+      "Login password (falls back to PGPASSWORD)",
+    ),
+    text_arg("database", "DATABASE", "Requested database"),
+    text_arg("tenant", "TENANT", "Tenant selected for the session"),
+    text_arg("keyspace", "KEYSPACE", "API v2 keyspace name"),
+    text_arg("pd", "PD", "PD HTTP address, e.g. 127.0.0.1:2379"),
+    Arg::new("sslmode")
+      .long("sslmode")
+      .value_name("MODE")
+      .global(true)
+      .value_parser([
+        "disable",
+        "allow",
+        "prefer",
+        "require",
+        "verify-ca",
+        "verify-full",
+      ])
+      .help("Transport security mode"),
+    Arg::new("no-tls")
+      .long("no-tls")
+      .global(true)
+      .action(ArgAction::SetTrue)
+      .help("Force a plaintext connection"),
+    Arg::new("format")
+      .long("format")
+      .value_name("FORMAT")
+      .global(true)
+      .value_parser(["table", "json", "csv"])
+      .help("Result layout"),
+    text_arg("config", "PATH", "NestedText configuration file"),
+  ]
+}
+
+fn text_arg(id: &'static str, value_name: &'static str, help: &'static str) -> Arg {
+  Arg::new(id)
+    .long(id)
+    .value_name(value_name)
+    .global(true)
+    .help(help)
+}
+
+fn name_arg() -> Arg {
+  Arg::new("name")
+    .value_name("NAME")
+    .required(true)
+    .help("Object name")
+}
+
+fn shell_cmd() -> Command {
+  Command::new("shell")
+    .about("Connect to anydbd or PostgreSQL and run SQL")
+    .arg(
+      Arg::new("command")
+        .short('c')
+        .long("command")
+        .value_name("SQL")
+        .action(ArgAction::Append)
+        .help("Execute one statement and exit"),
+    )
+}
+
+fn keyspace_cmd() -> Command {
+  Command::new("keyspace")
+    .about("Inspect and manage PD API v2 keyspaces")
+    .subcommand_required(true)
+    .subcommand(Command::new("list").about("List every keyspace"))
+    .subcommand(
+      Command::new("load")
+        .about("Load one keyspace, creating it when requested")
+        .arg(name_arg())
+        .arg(
+          Arg::new("auto-create")
+            .long("auto-create")
+            .action(ArgAction::SetTrue)
+            .help("Create the keyspace when it is missing"),
+        ),
+    )
+    .subcommand(
+      Command::new("create")
+        .about("Create one keyspace")
+        .arg(name_arg()),
+    )
+    .subcommand(
+      Command::new("state")
+        .about("Show the lifecycle state of one keyspace")
+        .arg(name_arg()),
+    )
+}
+
+fn tenant_cmd() -> Command {
+  Command::new("tenant")
+    .about("Manage tenants")
+    .subcommand_required(true)
+    .subcommand(
+      Command::new("create")
+        .about("Create one tenant")
+        .arg(name_arg())
+        .arg(if_not_exists_arg())
+        .arg(max_conn_arg())
+        .arg(require_tls_arg())
+        .args(timeout_arg_li()),
+    )
+    .subcommand(Command::new("list").about("List tenants known to the usage view"))
+    .subcommand(
+      Command::new("drop")
+        .about("Drop one tenant")
+        .arg(name_arg())
+        .arg(cascade_arg()),
+    )
+    .subcommand(
+      Command::new("use")
+        .about("Select a tenant for the session")
+        .arg(name_arg()),
+    )
+    .subcommand(
+      Command::new("set-timeout")
+        .about("Update tenant timeout caps")
+        .arg(name_arg())
+        .args(timeout_arg_li()),
+    )
+    .subcommand(
+      Command::new("set-tls")
+        .about("Require or release TLS for one tenant")
+        .arg(name_arg())
+        .arg(
+          Arg::new("tls")
+            .value_name("MODE")
+            .required(true)
+            .value_parser(["require", "disable"])
+            .help("Tenant TLS policy"),
+        ),
+    )
+}
+
+fn database_cmd() -> Command {
+  Command::new("database")
+    .about("Manage databases inside the current tenant")
+    .subcommand_required(true)
+    .subcommand(
+      Command::new("create")
+        .about("Create one database")
+        .arg(name_arg())
+        .arg(max_conn_arg())
+        .args(timeout_arg_li()),
+    )
+    .subcommand(
+      Command::new("alter")
+        .about("Update database timeout caps or connection limit")
+        .arg(name_arg())
+        .arg(max_conn_arg())
+        .args(reset_arg_li())
+        .args(timeout_arg_li()),
+    )
+    .subcommand(Command::new("list").about("List databases"))
+}
+
+fn role_cmd() -> Command {
+  Command::new("role")
+    .about("Manage tenant-scoped roles")
+    .subcommand_required(true)
+    .subcommand(
+      Command::new("create")
+        .about("Create one role")
+        .arg(name_arg())
+        .arg(login_arg())
+        .arg(superuser_arg())
+        .arg(replication_arg())
+        .arg(password_arg())
+        .arg(conn_limit_arg())
+        .args(timeout_arg_li()),
+    )
+    .subcommand(
+      Command::new("alter")
+        .about("Update role timeout caps or connection limit")
+        .arg(name_arg())
+        .arg(conn_limit_arg())
+        .args(reset_arg_li())
+        .args(timeout_arg_li()),
+    )
+    .subcommand(Command::new("list").about("List roles"))
+    .subcommand(Command::new("drop").about("Drop one role").arg(name_arg()))
+}
+
+fn repl_cmd() -> Command {
+  Command::new("repl")
+    .about("Inspect logical replication and verify table sync")
+    .subcommand_required(true)
+    .subcommand(Command::new("pub-list").about("List publications"))
+    .subcommand(Command::new("sub-list").about("List subscriptions"))
+    .subcommand(Command::new("slot-status").about("List replication slots"))
+    .subcommand(
+      Command::new("verify-sync")
+        .about("Compare chunked table hashes between a source and a target")
+        .arg(
+          Arg::new("table")
+            .long("table")
+            .value_name("RELATION")
+            .action(ArgAction::Append)
+            .help("Relation to compare"),
+        )
+        .arg(
+          Arg::new("pk")
+            .long("pk")
+            .value_name("COLUMN")
+            .action(ArgAction::Append)
+            .help("Primary key column, repeatable or comma separated"),
+        )
+        .arg(
+          Arg::new("chunk")
+            .long("chunk")
+            .value_name("ROWS")
+            .help("Rows per comparison chunk"),
+        )
+        .args(target_arg_li()),
+    )
+}
+
+fn usage_cmd() -> Command {
+  Command::new("usage")
+    .about("Show metered usage")
+    .subcommand_required(true)
+    .subcommand(
+      Command::new("tenant")
+        .about("Show tenant usage")
+        .arg(tenant_id_arg()),
+    )
+    .subcommand(
+      Command::new("database")
+        .about("Show database usage")
+        .arg(tenant_id_arg()),
+    )
+}
+
+fn billing_cmd() -> Command {
+  Command::new("billing")
+    .about("Show billing views")
+    .subcommand_required(true)
+    .subcommand(
+      Command::new("current")
+        .about("Show the current billing period")
+        .arg(limit_arg())
+        .arg(tenant_id_arg()),
+    )
+    .subcommand(
+      Command::new("hourly")
+        .about("Show hourly billing buckets")
+        .arg(limit_arg())
+        .arg(tenant_id_arg()),
+    )
+    .subcommand(
+      Command::new("daily")
+        .about("Show daily billing buckets")
+        .arg(limit_arg())
+        .arg(tenant_id_arg()),
+    )
+    .subcommand(
+      Command::new("export")
+        .about("Export one billing view to CSV or JSON")
+        .arg(
+          Arg::new("kind")
+            .long("kind")
+            .value_name("KIND")
+            .value_parser(["current", "hourly", "daily"])
+            .help("Billing view to export"),
+        )
+        .arg(
+          Arg::new("out")
+            .long("out")
+            .value_name("PATH")
+            .help("Write the export to a file"),
+        )
+        .arg(limit_arg())
+        .arg(tenant_id_arg()),
+    )
+}
+
+fn doctor_cmd() -> Command {
+  Command::new("doctor").about("Probe PD, keyspace, store, region and PostgreSQL reachability")
+}
+
+fn timeout_arg_li() -> Vec<Arg> {
+  vec![
+    duration_arg(
+      "statement-timeout",
+      "STATEMENT_TIMEOUT",
+      "statement_timeout cap",
+    ),
+    duration_arg("lock-timeout", "LOCK_TIMEOUT", "lock_timeout cap"),
+    duration_arg(
+      "transaction-timeout",
+      "TRANSACTION_TIMEOUT",
+      "transaction_timeout cap",
+    ),
+    duration_arg(
+      "idle-in-transaction-timeout",
+      "IDLE_TXN_TIMEOUT",
+      "idle_in_transaction_session_timeout cap",
+    ),
+    duration_arg(
+      "idle-session-timeout",
+      "IDLE_SESSION_TIMEOUT",
+      "idle_session_timeout cap",
+    ),
+    duration_arg("lock-ttl-cap", "LOCK_TTL_CAP", "lock_ttl_cap"),
+  ]
+}
+
+fn duration_arg(id: &'static str, value_name: &'static str, help: &'static str) -> Arg {
+  Arg::new(id).long(id).value_name(value_name).help(help)
+}
+
+fn reset_arg_li() -> Vec<Arg> {
+  vec![
+    Arg::new("reset")
+      .long("reset")
+      .value_name("TIMEOUT")
+      .action(ArgAction::Append)
+      .value_parser([
+        "statement",
+        "lock",
+        "transaction",
+        "idle-in-transaction",
+        "idle-session",
+        "lock-ttl-cap",
+        "max-conn",
+        "all",
+      ])
+      .help("Reset one timeout to the tenant ceiling"),
+  ]
+}
+
+fn target_arg_li() -> Vec<Arg> {
+  vec![
+    text_arg_local("target-host", "HOST", "Target host, defaults to --host"),
+    text_arg_local("target-port", "PORT", "Target port, defaults to --port"),
+    text_arg_local("target-user", "USER", "Target role"),
+    text_arg_local("target-password", "PASSWORD", "Target password"),
+    text_arg_local("target-database", "DATABASE", "Target database"),
+    text_arg_local("target-tenant", "TENANT", "Target tenant"),
+  ]
+}
+
+fn text_arg_local(id: &'static str, value_name: &'static str, help: &'static str) -> Arg {
+  Arg::new(id).long(id).value_name(value_name).help(help)
+}
+
+fn max_conn_arg() -> Arg {
+  Arg::new("max-conn")
+    .long("max-conn")
+    .value_name("N")
+    .help("Connection limit")
+}
+
+fn conn_limit_arg() -> Arg {
+  Arg::new("conn-limit")
+    .long("conn-limit")
+    .value_name("N")
+    .allow_hyphen_values(true)
+    .help("Role connection limit; -1 inherits the upper layers")
+}
+
+fn if_not_exists_arg() -> Arg {
+  Arg::new("if-not-exists")
+    .long("if-not-exists")
+    .action(ArgAction::SetTrue)
+    .help("Skip an existing object")
+}
+
+fn cascade_arg() -> Arg {
+  Arg::new("cascade")
+    .long("cascade")
+    .action(ArgAction::SetTrue)
+    .help("Drop dependent objects")
+}
+
+fn require_tls_arg() -> Arg {
+  Arg::new("require-tls")
+    .long("require-tls")
+    .action(ArgAction::SetTrue)
+    .help("Require TLS for every tenant session")
+}
+
+fn login_arg() -> Arg {
+  Arg::new("login")
+    .long("login")
+    .action(ArgAction::SetTrue)
+    .help("Allow the role to log in")
+}
+
+fn superuser_arg() -> Arg {
+  Arg::new("superuser")
+    .long("superuser")
+    .action(ArgAction::SetTrue)
+    .help("Grant cluster superuser scope")
+}
+
+fn replication_arg() -> Arg {
+  Arg::new("replication")
+    .long("replication")
+    .action(ArgAction::SetTrue)
+    .help("Allow logical replication")
+}
+
+fn password_arg() -> Arg {
+  Arg::new("role-password")
+    .long("role-password")
+    .value_name("PASSWORD")
+    .help("Role password")
+}
+
+fn limit_arg() -> Arg {
+  Arg::new("limit")
+    .long("limit")
+    .value_name("ROWS")
+    .help("Maximum rows to return")
+}
+
+fn tenant_id_arg() -> Arg {
+  Arg::new("tenant-id")
+    .long("tenant-id")
+    .value_name("ID")
+    .help("Filter by tenant identifier")
+}

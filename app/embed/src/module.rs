@@ -1,0 +1,238 @@
+//! Compile-time protocol module descriptors shared by `app/embed` and `app/srv`.
+//!
+//! Every enabled engine registers an [`EngineModuleSpi`] implementation selected
+//! by its Cargo feature. The descriptors expose the engine kind, the default
+//! port and the isolated keyspace suffix without any `dyn` dispatch, so the
+//! worker-core listener assembly stays fully monomorphized.
+
+use std::net::SocketAddr;
+
+use anydb_base::{
+  DatabaseId, EngineKind, Error, RoleId, TenantId, TimeoutBudget, TimeoutKind, Tso, UsageSlice,
+};
+use anydb_engine_spi::{
+  ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, EngineModuleSpi, EngineSessionSpi,
+  IdleSessionSpi, LogicalBatch, ReplSinkSpi, ReplSourceSpi, SessionIdentity,
+};
+use hio_sync::AbortToken;
+
+/// Maps a module tag onto its [`EngineKind`].
+#[inline]
+const fn kind_of(tag: u8) -> EngineKind {
+  match tag {
+    0 => EngineKind::Pg,
+    1 => EngineKind::MariaDb,
+    2 => EngineKind::Oracle,
+    _ => EngineKind::Valkey,
+  }
+}
+
+/// Authentication placeholder bound to one protocol module.
+///
+/// Protocol-specific credential lookup lands with each engine's own server
+/// crate; this shared descriptor keeps the contract monomorphized meanwhile.
+pub struct ModuleAuth<const TAG: u8>;
+
+impl<const TAG: u8> EngineAuthSpi for ModuleAuth<TAG> {
+  type Lookup = EngineKind;
+
+  async fn resolve_auth(&mut self, _req: &EngineLoginReq<'_>) -> Result<Self::Lookup, Error> {
+    Ok(kind_of(TAG))
+  }
+
+  async fn acquire_conn_lease(
+    &mut self,
+    engine: EngineKind,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    role_id: RoleId,
+  ) -> Result<ConnLease, Error> {
+    Ok(ConnLease::new(engine, tenant_id, db_id, role_id))
+  }
+
+  fn release_conn_lease(&mut self, _lease: ConnLease) {}
+}
+
+/// Session placeholder bound to one protocol module.
+pub struct ModuleSession<const TAG: u8> {
+  id: SessionIdentity,
+  budget: TimeoutBudget,
+}
+
+impl<const TAG: u8> IdleSessionSpi for ModuleSession<TAG> {
+  #[inline]
+  fn can_dehydrate(&self) -> bool {
+    true
+  }
+
+  #[inline]
+  fn idle_deadline_ms(&self) -> u64 {
+    0
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    None
+  }
+
+  fn rehydrate_overlay(&mut self, _overlay: DehydratedOverlay) -> Result<(), Error> {
+    Ok(())
+  }
+}
+
+impl<const TAG: u8> EngineSessionSpi for ModuleSession<TAG> {
+  const ENGINE: EngineKind = kind_of(TAG);
+
+  #[inline]
+  fn identity(&self) -> &SessionIdentity {
+    &self.id
+  }
+
+  #[inline]
+  fn timeout_budget(&self) -> TimeoutBudget {
+    self.budget
+  }
+
+  async fn abort_on_timeout(&mut self, _kind: TimeoutKind) {}
+
+  fn take_usage_slice(&mut self, _window_start_ms: u64) -> Option<UsageSlice> {
+    None
+  }
+}
+
+/// Replication placeholder serving both inbound and outbound module roles.
+pub struct ModuleRepl<const TAG: u8> {
+  checkpoint: Tso,
+}
+
+impl<const TAG: u8> ReplSourceSpi for ModuleRepl<TAG> {
+  const ENGINE: EngineKind = kind_of(TAG);
+
+  #[inline]
+  fn txn_source_tag(&self) -> u8 {
+    TAG.saturating_add(1)
+  }
+
+  async fn apply_batch(
+    &mut self,
+    batch: &LogicalBatch<'_>,
+    _abort: &AbortToken,
+  ) -> Result<Tso, Error> {
+    self.checkpoint = batch.resolved_ts;
+    Ok(self.checkpoint)
+  }
+
+  #[inline]
+  fn checkpoint_ts(&self) -> Tso {
+    self.checkpoint
+  }
+}
+
+impl<const TAG: u8> ReplSinkSpi for ModuleRepl<TAG> {
+  const ENGINE: EngineKind = kind_of(TAG);
+  type Frame<'a> = ();
+
+  async fn encode_batch<'a>(
+    &'a mut self,
+    _batch: &LogicalBatch<'_>,
+    _abort: &AbortToken,
+  ) -> Result<Option<Self::Frame<'a>>, Error> {
+    Ok(None)
+  }
+
+  async fn ack_watermark(&mut self, confirmed_ts: Tso) -> Result<(), Error> {
+    self.checkpoint = confirmed_ts;
+    Ok(())
+  }
+}
+
+/// Statically registered PostgreSQL module.
+pub struct PgModule;
+
+impl EngineModuleSpi for PgModule {
+  const KIND: EngineKind = EngineKind::Pg;
+  type Auth = ModuleAuth<0>;
+  type Session = ModuleSession<0>;
+  type ReplSource = ModuleRepl<0>;
+  type ReplSink = ModuleRepl<0>;
+}
+
+/// Statically registered MariaDB module.
+pub struct MariaDbModule;
+
+impl EngineModuleSpi for MariaDbModule {
+  const KIND: EngineKind = EngineKind::MariaDb;
+  type Auth = ModuleAuth<1>;
+  type Session = ModuleSession<1>;
+  type ReplSource = ModuleRepl<1>;
+  type ReplSink = ModuleRepl<1>;
+}
+
+/// Statically registered Oracle module.
+pub struct OracleModule;
+
+impl EngineModuleSpi for OracleModule {
+  const KIND: EngineKind = EngineKind::Oracle;
+  type Auth = ModuleAuth<2>;
+  type Session = ModuleSession<2>;
+  type ReplSource = ModuleRepl<2>;
+  type ReplSink = ModuleRepl<2>;
+}
+
+/// Statically registered Valkey module.
+pub struct ValkeyModule;
+
+impl EngineModuleSpi for ValkeyModule {
+  const KIND: EngineKind = EngineKind::Valkey;
+  type Auth = ModuleAuth<3>;
+  type Session = ModuleSession<3>;
+  type ReplSource = ModuleRepl<3>;
+  type ReplSink = ModuleRepl<3>;
+}
+
+/// Runtime-readable view of one statically registered engine module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineModuleDesc {
+  /// Protocol discriminant.
+  pub kind: EngineKind,
+  /// Default listener port derived from [`EngineModuleSpi::DEFAULT_PORT`].
+  pub default_port: u16,
+  /// TiKV API v2 keyspace suffix.
+  pub keyspace_suffix: &'static str,
+}
+
+/// Projects one [`EngineModuleSpi`] implementation into its runtime descriptor.
+#[inline]
+#[must_use]
+pub fn module_desc<M: EngineModuleSpi>() -> EngineModuleDesc {
+  EngineModuleDesc {
+    kind: M::KIND,
+    default_port: M::DEFAULT_PORT,
+    keyspace_suffix: M::KIND.keyspace_suffix(),
+  }
+}
+
+/// All modules enabled by the compiled Cargo features, in canonical engine order.
+#[must_use]
+pub fn module_li() -> Vec<EngineModuleDesc> {
+  let mut desc_li: Vec<EngineModuleDesc> = [
+    #[cfg(feature = "pg")]
+    module_desc::<PgModule>(),
+    #[cfg(feature = "mariadb")]
+    module_desc::<MariaDbModule>(),
+    #[cfg(feature = "oracle")]
+    module_desc::<OracleModule>(),
+    #[cfg(feature = "valkey")]
+    module_desc::<ValkeyModule>(),
+  ]
+  .into_iter()
+  .collect();
+  desc_li.sort_unstable_by_key(|desc| desc.kind);
+  desc_li
+}
+
+/// Resolves a module listener address on the interface of `base`.
+#[inline]
+#[must_use]
+pub fn module_addr(base: SocketAddr, desc: EngineModuleDesc) -> SocketAddr {
+  SocketAddr::new(base.ip(), desc.default_port)
+}

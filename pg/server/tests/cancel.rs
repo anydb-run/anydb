@@ -1,0 +1,218 @@
+//! Cancel-request routing for active and parked sessions.
+
+mod support;
+
+use std::{rc::Rc, time::Duration};
+
+use anydb_pg_net::{CancelHub, Listener, Shutdown};
+use anydb_pg_server::{CancelCfg, Server};
+use hio::{sync::Notify, time::sleep};
+use support::{
+  Client, MockAuth, PASSWORD, USER, bind, cfg, error_response, expect_command, expect_ready,
+  expect_tag, expect_value, frame_timeout,
+};
+
+fn cancel_cfg() -> (CancelCfg, Shutdown, Listener) {
+  let (hub, port_li) = CancelHub::new(1);
+  let cancel = CancelCfg {
+    hub,
+    port: port_li.into_iter().next().expect("one cancel port"),
+    core: 0,
+  };
+  let mut config = cfg(true);
+  config.idle_sweep = Duration::from_millis(10);
+  let listener = bind(&config, Some(cancel.clone())).expect("bind");
+  (cancel, Shutdown::new(), listener)
+}
+
+#[hio::test]
+async fn cancel_aborts_a_running_statement() {
+  let (cancel, stop, listener) = cancel_cfg();
+  let addr = listener.tcp_addr().expect("addr");
+  let mut config = cfg(true);
+  config.idle_sweep = Duration::from_millis(10);
+  let server_stop = stop.clone();
+  let mut server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server_task = async move {
+    let mut open = support::MockOpen;
+    server
+      .run(listener, server_stop, &mut open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client.query("SLEEP 2000").await.expect("sleep query");
+    sleep(Duration::from_millis(30)).await;
+    Client::cancel(addr, info.pid, &info.secret)
+      .await
+      .expect("cancel request");
+
+    let error = expect_tag(&mut client, b'E').await;
+    assert_eq!(error_response(&error).sqlstate.as_str(), "57014");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client.query("SELECT 1").await.expect("select after cancel");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn wrong_cancel_secret_is_ignored() {
+  let (cancel, stop, listener) = cancel_cfg();
+  let addr = listener.tcp_addr().expect("addr");
+  let mut config = cfg(true);
+  config.idle_sweep = Duration::from_millis(10);
+  let server_stop = stop.clone();
+  let mut server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server_task = async move {
+    let mut open = support::MockOpen;
+    server
+      .run(listener, server_stop, &mut open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client.query("SLEEP 150").await.expect("sleep query");
+    Client::cancel(addr, info.pid, &[0u8; 4])
+      .await
+      .expect("wrong cancel");
+    assert_eq!(expect_command(&mut client).await, "SELECT");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn protocol_3_2_uses_a_long_secret() {
+  let (cancel, stop, listener) = cancel_cfg();
+  let addr = listener.tcp_addr().expect("addr");
+  let mut config = cfg(true);
+  config.idle_sweep = Duration::from_millis(10);
+  let server_stop = stop.clone();
+  let mut server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server_task = async move {
+    let mut open = support::MockOpen;
+    server
+      .run(listener, server_stop, &mut open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0002)
+      .await
+      .expect("login");
+    assert_eq!(info.secret.len(), 16);
+    client.query("SLEEP 2000").await.expect("sleep query");
+    sleep(Duration::from_millis(30)).await;
+    Client::cancel(addr, info.pid, &info.secret)
+      .await
+      .expect("cancel request");
+    let error = expect_tag(&mut client, b'E').await;
+    assert_eq!(error_response(&error).sqlstate.as_str(), "57014");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn cancel_wakes_a_parked_session() {
+  let (cancel, stop, listener) = cancel_cfg();
+  let addr = listener.tcp_addr().expect("addr");
+  let mut config = cfg(true);
+  config.idle_sweep = Duration::from_millis(10);
+  let server_stop = stop.clone();
+  let mut server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server_task = async move {
+    let mut open = support::MockOpen;
+    server
+      .run(listener, server_stop, &mut open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client.query("SELECT 1").await.expect("select");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    // Give the core loop time to park the connection.
+    sleep(Duration::from_millis(40)).await;
+    Client::cancel(addr, info.pid, &info.secret)
+      .await
+      .expect("cancel request");
+    let frame = frame_timeout(&mut client, Duration::from_secs(5))
+      .await
+      .expect("cancel frame");
+    assert_eq!(error_response(&frame).sqlstate.as_str(), "57014");
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn admission_limit_rejects_with_53300() {
+  let config = cfg(true);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let auth = MockAuth::new().with_max_live(1);
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let mut server = Server::new(config, auth, None).expect("server");
+  let server_task = async move {
+    let mut open = support::MockOpen;
+    server
+      .run(listener, server_stop, &mut open)
+      .await
+      .expect("server run");
+  };
+  let first_ready = Rc::new(Notify::new());
+  let second_wait = Rc::clone(&first_ready);
+  let first_stop = stop.clone();
+  let client_stop = stop.clone();
+  let first = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    first_ready.notify_one();
+    first_stop.wait().await;
+  };
+  let second = async move {
+    second_wait.notified().await;
+    let mut client = Client::dial(addr).await.expect("dial");
+    let error = client.login(USER, PASSWORD, 0x0003_0000).await;
+    let message = format!("{error:?}");
+    assert!(message.contains("53300"), "expected 53300, got {message}");
+    client_stop.trigger();
+  };
+  hio::join(server_task, hio::join(first, second)).await;
+}

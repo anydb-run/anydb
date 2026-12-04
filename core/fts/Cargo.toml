@@ -1,0 +1,22 @@
+[package]
+name = "anydb_fts_core"
+description = "Multilingual full-text segmentation and query kernel powered by mcut and lexf"
+keywords = ["fts", "search", "cjk", "mcut", "database"]
+categories = ["text-processing", "database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hipstr = "0.8.2"
+ihash = "0.2.4"
+lexf = "0.1.0"
+mcut = "0.1.1"
+smallvec = "1.16.6"
+thiserror = "2.0.21"

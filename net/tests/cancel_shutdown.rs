@@ -1,0 +1,88 @@
+//! Cancel router, stateless derived secret verification and shutdown latch tests.
+
+use std::{io, time::Duration};
+
+use anydb_net::{
+  CANCEL_KEY_LEN, CancelRegistry, CancelReq, CancelRouter, Shutdown, derive_cancel_secret,
+  serve_cancel,
+};
+use hio::{spawn_local, time::timeout, yield_now};
+
+#[ctor::ctor(unsafe)]
+fn init() {
+  log_init::init();
+}
+
+fn req(pid: u32, secret: &[u8]) -> io::Result<CancelReq> {
+  CancelReq::new(pid, secret)
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid cancel secret"))
+}
+
+#[test]
+fn derived_secret_verifies_without_stored_secret() -> io::Result<()> {
+  let core_key = [7_u8; CANCEL_KEY_LEN];
+  let registry = CancelRegistry::with_key(core_key);
+  let (key, token) = registry.register_derived(11, 42, 0x0003_0000);
+  let expected = derive_cancel_secret(&core_key, 11, 42, 0x0003_0000);
+  assert!(key.verify(&expected));
+
+  let valid = req(11, key.as_bytes())?;
+  assert!(registry.verify_key(&key, &valid));
+  assert!(registry.cancel(&valid));
+  assert!(token.is_aborted());
+
+  let wrong_epoch = derive_cancel_secret(&core_key, 11, 43, 0x0003_0000);
+  assert!(!key.verify(&wrong_epoch));
+  assert!(!key.matches_secret(wrong_epoch.as_bytes()));
+  Ok(())
+}
+
+#[hio::test]
+async fn cancel_router_delivers_and_shutdown_stops_service() -> io::Result<()> {
+  let (router, port_li) = CancelRouter::new(4);
+  assert_eq!(router.core_cnt(), 4);
+  let pid = router.pid_for(2, 0);
+  assert_eq!(router.owner_of(pid), 2);
+
+  let mut port_iter = port_li.into_iter();
+  let p0 = port_iter.next();
+  let _p1 = port_iter.next();
+  let port2 = port_iter
+    .next()
+    .ok_or_else(|| io::Error::other("missing port 2"))?;
+  assert_eq!(port2.core(), 2);
+
+  let registry = CancelRegistry::new();
+  let secret = [0x5A_u8; 16];
+  let token = registry.register(pid, &secret);
+  let stop = Shutdown::new();
+  assert!(!stop.hit());
+
+  let service = spawn_local(serve_cancel(port2, registry.clone(), stop.clone()));
+
+  // A closed inbox rejects routing.
+  drop(p0);
+  assert!(!router.route(&req(router.pid_for(0, 0), &secret)?));
+
+  // Wrong secret is routed to port 2, rejected by registry, and leaves token un-aborted.
+  assert!(router.route(&req(pid, &[0x11_u8; 16])?));
+  yield_now().await;
+  assert!(!token.is_aborted());
+
+  // Matching secret aborts the token.
+  assert!(router.route(&req(pid, &secret)?));
+
+  timeout(Duration::from_secs(5), async {
+    while !token.is_aborted() {
+      yield_now().await;
+    }
+  })
+  .await
+  .map_err(|_| io::Error::other("cancel token was not aborted"))?;
+
+  stop.trigger();
+  assert!(stop.hit());
+  stop.wait().await;
+  service.await.map_err(|_| io::Error::other("join"))?;
+  Ok(())
+}

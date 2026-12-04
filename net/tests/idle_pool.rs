@@ -1,0 +1,475 @@
+//! Generic three-tier idle connection pool tests (`Tier 0 -> Tier 1 -> Tier 2A`).
+
+use core::mem::size_of;
+use std::{io, net::Ipv4Addr, rc::Rc, time::Duration};
+
+use anydb_base::Error as BaseError;
+use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi};
+use anydb_net::{
+  Error, IdleConnPool, IdleParkReq, IdleSlot, IdleTake, IdleTls, IdleTlsMode, IdleWake,
+  ListenerCfg, NetConn, NetListener, unix_now_ms,
+};
+use hio::{
+  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  net::current_net_core,
+  sync::AbortSource,
+  tcp::TcpStream,
+  time::{sleep, timeout},
+};
+
+#[ctor::ctor(unsafe)]
+fn init() {
+  log_init::init();
+}
+
+struct MockSession {
+  can_dehydrate: bool,
+  idle_deadline_ms: u64,
+  overlay: Option<DehydratedOverlay>,
+  rehydrated: Option<DehydratedOverlay>,
+}
+
+impl MockSession {
+  fn with_overlay(idle_deadline_ms: u64, epoch: u64, payload: Vec<u8>) -> Self {
+    Self {
+      can_dehydrate: true,
+      idle_deadline_ms,
+      overlay: Some(DehydratedOverlay { epoch, payload }),
+      rehydrated: None,
+    }
+  }
+}
+
+impl IdleSessionSpi for MockSession {
+  fn can_dehydrate(&self) -> bool {
+    self.can_dehydrate
+  }
+
+  fn idle_deadline_ms(&self) -> u64 {
+    self.idle_deadline_ms
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    self.overlay.take()
+  }
+
+  fn rehydrate_overlay(&mut self, overlay: DehydratedOverlay) -> Result<(), BaseError> {
+    self.rehydrated = Some(overlay);
+    Ok(())
+  }
+}
+
+#[test]
+fn idle_slot_size_stays_within_limit() {
+  assert!(size_of::<IdleSlot<()>>() <= 112);
+}
+
+#[hio::test]
+async fn tier0_to_tier1_park_and_resume() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let pool_buf = Rc::clone(&conn.pool);
+    let peer = conn.peer;
+    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    assert_eq!(mode, IdleTlsMode::Plain);
+
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    idle_pool
+      .park(IdleParkReq {
+        id: 101,
+        io: transport.io,
+        tls: IdleTls::from_parts(mode, transport.tls),
+        abort: abort.token(),
+        session: MockSession::with_overlay(0, 7, b"guc=1;prep=2".to_vec()),
+        deep_at_ms: 0,
+      })
+      .map_err(io::Error::other)?;
+    assert_eq!(idle_pool.len(), 1);
+
+    let event = loop {
+      match idle_pool.next_event().await.map_err(io::Error::other)? {
+        IdleWake::Ready(event_li) => {
+          break event_li
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("missing ready event"))?;
+        }
+        IdleWake::Sweep => {}
+      }
+    };
+
+    let outcome = idle_pool.resume_event(event);
+    assert!(outcome.err.is_none());
+    let Some(IdleTake::Resumed(resumed)) = outcome.take else {
+      return Err(io::Error::other("expected resumed connection"));
+    };
+    assert_eq!(resumed.id, 101);
+    let restored = resumed
+      .session
+      .rehydrated
+      .as_ref()
+      .ok_or_else(|| io::Error::other("missing rehydrated overlay"))?;
+    assert_eq!(restored.epoch, 7);
+    assert_eq!(restored.payload, b"guc=1;prep=2");
+
+    let mut conn = NetConn::from_idle_transport(
+      peer,
+      anydb_net::IdleTransport {
+        io: resumed.io,
+        tls: resumed.tls.into_state(),
+        pool: pool_buf,
+      },
+    );
+    let (res, buf) = conn.io.read(vec![0u8; 4]).await;
+    let n = res?;
+    conn.io.write_all(buf[..n].to_vec()).await.0?;
+    conn.io.flush().await?;
+    Ok(())
+  };
+
+  let client = async move {
+    let mut stream = TcpStream::connect(current_net_core(), addr).await?;
+    stream.write_all(b"ping".to_vec()).await.0?;
+    let (res, buf) = stream.read(vec![0u8; 4]).await;
+    let n = res?;
+    assert_eq!(&buf[..n], b"ping");
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+  let big_payload = vec![0xAB_u8; 8192];
+  let expected_payload = big_payload.clone();
+
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let now = unix_now_ms().max(1000);
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    idle_pool
+      .park(IdleParkReq {
+        id: 202,
+        io: transport.io,
+        tls: IdleTls::from_parts(mode, transport.tls),
+        abort: abort.token(),
+        session: MockSession::with_overlay(now + 60_000, 42, big_payload),
+        deep_at_ms: now + 20,
+      })
+      .map_err(io::Error::other)?;
+
+    let sweep = idle_pool.sweep(now + 30);
+    assert!(sweep.first_err.is_none());
+    assert!(sweep.resumed_li.is_empty());
+    assert_eq!(idle_pool.len(), 1);
+
+    let event = loop {
+      match idle_pool.next_event().await.map_err(io::Error::other)? {
+        IdleWake::Ready(event_li) => {
+          break event_li
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("missing ready event"))?;
+        }
+        IdleWake::Sweep => {}
+      }
+    };
+
+    let outcome = idle_pool.resume_event(event);
+    assert!(outcome.err.is_none());
+    let Some(IdleTake::Resumed(resumed)) = outcome.take else {
+      return Err(io::Error::other("expected resumed connection"));
+    };
+    let restored = resumed
+      .session
+      .rehydrated
+      .as_ref()
+      .ok_or_else(|| io::Error::other("missing rehydrated deep overlay"))?;
+    assert_eq!(restored.epoch, 42);
+    assert_eq!(restored.payload, expected_payload);
+    Ok(())
+  };
+
+  let client = async move {
+    let mut stream = TcpStream::connect(current_net_core(), addr).await?;
+    stream.write_all(b"wake".to_vec()).await.0?;
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn sweep_expires_deadline_and_aborted_slots() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let now = unix_now_ms().max(1000);
+
+    let c1 = listener.accept_plain().await.map_err(io::Error::other)?;
+    let (t1, m1) = c1.into_idle_transport().map_err(io::Error::other)?;
+    let abort1 = AbortSource::new();
+    idle_pool
+      .park(IdleParkReq {
+        id: 1,
+        io: t1.io,
+        tls: IdleTls::from_parts(m1, t1.tls),
+        abort: abort1.token(),
+        session: MockSession::with_overlay(now + 50, 1, b"exp".to_vec()),
+        deep_at_ms: 0,
+      })
+      .map_err(io::Error::other)?;
+
+    let c2 = listener.accept_plain().await.map_err(io::Error::other)?;
+    let (t2, m2) = c2.into_idle_transport().map_err(io::Error::other)?;
+    let abort2 = AbortSource::new();
+    idle_pool
+      .park(IdleParkReq {
+        id: 2,
+        io: t2.io,
+        tls: IdleTls::from_parts(m2, t2.tls),
+        abort: abort2.token(),
+        session: MockSession::with_overlay(0, 2, b"abt".to_vec()),
+        deep_at_ms: 0,
+      })
+      .map_err(io::Error::other)?;
+
+    abort2.abort();
+    let sweep = idle_pool.sweep(now + 60);
+    assert!(sweep.first_err.is_none());
+    assert!(sweep.lost_id_li.is_empty());
+    assert_eq!(sweep.resumed_li.len(), 2);
+    assert!(idle_pool.is_empty());
+    Ok(())
+  };
+
+  let client = async move {
+    let _s1 = TcpStream::connect(current_net_core(), addr).await?;
+    let _s2 = TcpStream::connect(current_net_core(), addr).await?;
+    sleep(Duration::from_millis(50)).await;
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn peer_hangup_reports_closed() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    idle_pool
+      .park(IdleParkReq {
+        id: 77,
+        io: transport.io,
+        tls: IdleTls::from_parts(mode, transport.tls),
+        abort: abort.token(),
+        session: MockSession {
+          can_dehydrate: true,
+          idle_deadline_ms: 0,
+          overlay: None,
+          rehydrated: None,
+        },
+        deep_at_ms: 0,
+      })
+      .map_err(io::Error::other)?;
+
+    let event = loop {
+      match idle_pool.next_event().await.map_err(io::Error::other)? {
+        IdleWake::Ready(event_li) => {
+          break event_li
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("missing hup event"))?;
+        }
+        IdleWake::Sweep => {}
+      }
+    };
+    let outcome = idle_pool.resume_event(event);
+    assert!(matches!(outcome.take, Some(IdleTake::Closed(77))));
+    assert!(idle_pool.is_empty());
+    Ok(())
+  };
+
+  let client = async move {
+    let stream = TcpStream::connect(current_net_core(), addr).await?;
+    drop(stream);
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn rejects_non_dehydratable_session() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    let err = idle_pool
+      .park(IdleParkReq {
+        id: 99,
+        io: transport.io,
+        tls: IdleTls::from_parts(mode, transport.tls),
+        abort: abort.token(),
+        session: MockSession {
+          can_dehydrate: false,
+          idle_deadline_ms: 0,
+          overlay: None,
+          rehydrated: None,
+        },
+        deep_at_ms: 0,
+      })
+      .err()
+      .ok_or_else(|| io::Error::other("expected IdleWouldBlock"))?;
+    assert!(matches!(err, Error::IdleWouldBlock));
+    assert!(idle_pool.is_empty());
+    Ok(())
+  };
+
+  let client = async move {
+    let _stream = TcpStream::connect(current_net_core(), addr).await?;
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
+  const CNT: usize = 260;
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 64).map_err(io::Error::other)?;
+    let now = unix_now_ms().max(1000);
+    for idx in 0..CNT {
+      let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+      let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+      let abort = AbortSource::new();
+      let deep_at_ms = if idx < CNT / 2 { now + 10 } else { now + 5000 };
+      idle_pool
+        .park(IdleParkReq {
+          id: idx as u64 + 1,
+          io: transport.io,
+          tls: IdleTls::from_parts(mode, transport.tls),
+          abort: abort.token(),
+          session: MockSession::with_overlay(now + 200, idx as u64, vec![idx as u8; 64]),
+          deep_at_ms,
+        })
+        .map_err(io::Error::other)?;
+    }
+    assert_eq!(idle_pool.len(), CNT);
+
+    let deep_sweep = idle_pool.sweep(now + 20);
+    assert!(deep_sweep.first_err.is_none());
+    assert_eq!(idle_pool.len(), CNT);
+
+    let drained = idle_pool.drain_all();
+    assert!(drained.first_err.is_none());
+    assert!(drained.lost_id_li.is_empty());
+    assert_eq!(drained.resumed_li.len(), CNT);
+    assert!(idle_pool.is_empty());
+    let _freed = idle_pool.reclaim_idle();
+    Ok(())
+  };
+
+  let client = async move {
+    let mut conn_li = Vec::with_capacity(CNT);
+    for _ in 0..CNT {
+      conn_li.push(TcpStream::connect(current_net_core(), addr).await?);
+    }
+    sleep(Duration::from_millis(50)).await;
+    drop(conn_li);
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(15), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}

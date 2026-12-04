@@ -1,0 +1,320 @@
+//! Calendar and time-zone built-ins backed by `jiff`.
+
+use anydb_base::Datum;
+use itoa::Buffer;
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
+
+use super::{
+  EvalCtx,
+  ops::{as_text, type_name},
+};
+use crate::{
+  error::{Error, Result},
+  func::FuncId,
+};
+
+/// Seconds in one day.
+const SECS_PER_DAY: i64 = 86_400;
+
+/// Dispatches one time built-in.
+pub(crate) fn call<'a>(
+  id: FuncId,
+  arg_li: &[Datum<'a>],
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  match id {
+    FuncId::Now
+    | FuncId::TransactionTimestamp
+    | FuncId::StatementTimestamp
+    | FuncId::ClockTimestamp
+    | FuncId::CurrentTimestamp => now(ctx),
+    FuncId::DateTrunc => truncate(arg_li),
+    FuncId::DatePart | FuncId::Extract => extract(arg_li),
+    FuncId::Age => age(arg_li, ctx),
+    FuncId::Timezone => timezone(arg_li),
+    _ => Err(Error::InvalidArgument("not a time function")),
+  }
+}
+
+/// `now()` family; all use the statement timestamp of the context.
+fn now(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
+  Ok(Datum::Timestamp(Timestamp::from_microsecond(
+    ctx.now_micros(),
+  )?))
+}
+
+/// Unit accepted by `date_trunc`.
+enum TruncUnit {
+  /// Calendar year.
+  Year,
+  /// Calendar quarter.
+  Quarter,
+  /// Calendar month.
+  Month,
+  /// Calendar day.
+  Day,
+  /// Clock hour.
+  Hour,
+  /// Clock minute.
+  Minute,
+  /// Clock second.
+  Second,
+  /// Clock millisecond.
+  Millisecond,
+  /// Clock microsecond.
+  Microsecond,
+}
+
+/// Parses a `date_trunc` unit without allocating a lowercased copy.
+fn trunc_unit(field: &str) -> Option<TruncUnit> {
+  Some(if field.eq_ignore_ascii_case("year") {
+    TruncUnit::Year
+  } else if field.eq_ignore_ascii_case("quarter") {
+    TruncUnit::Quarter
+  } else if field.eq_ignore_ascii_case("month") {
+    TruncUnit::Month
+  } else if field.eq_ignore_ascii_case("day") {
+    TruncUnit::Day
+  } else if field.eq_ignore_ascii_case("hour") {
+    TruncUnit::Hour
+  } else if field.eq_ignore_ascii_case("minute") {
+    TruncUnit::Minute
+  } else if field.eq_ignore_ascii_case("second") {
+    TruncUnit::Second
+  } else if field.eq_ignore_ascii_case("millisecond") {
+    TruncUnit::Millisecond
+  } else if field.eq_ignore_ascii_case("microsecond") {
+    TruncUnit::Microsecond
+  } else {
+    return None;
+  })
+}
+
+/// `date_trunc`.
+fn truncate<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  let field = as_text(first(arg_li)?)?;
+  let unit = trunc_unit(field).ok_or(Error::InvalidArgument("unsupported date_trunc unit"))?;
+  let stamp = as_timestamp(second(arg_li, 1)?)?;
+  let zoned = stamp.to_zoned_datetime(TimeZone::UTC);
+  let truncated = match unit {
+    TruncUnit::Year => zoned.first_of_year()?.timestamp(),
+    TruncUnit::Quarter => {
+      let month = (zoned.month() - 1) / 3 * 3 + 1;
+      Date::new(zoned.year(), month, 1)?
+        .to_zoned_datetime(TimeZone::UTC)?
+        .timestamp()
+    }
+    TruncUnit::Month => zoned.first_of_month()?.timestamp(),
+    TruncUnit::Day => zoned.start_of_day()?.timestamp(),
+    TruncUnit::Hour => zoned
+      .with()
+      .minute(0)
+      .second(0)
+      .subsec_nanosecond(0)
+      .build()?
+      .timestamp(),
+    TruncUnit::Minute => zoned
+      .with()
+      .second(0)
+      .subsec_nanosecond(0)
+      .build()?
+      .timestamp(),
+    TruncUnit::Second => zoned.with().subsec_nanosecond(0).build()?.timestamp(),
+    TruncUnit::Millisecond => zoned
+      .with()
+      .subsec_nanosecond(zoned.subsec_nanosecond() / 1_000_000 * 1_000_000)
+      .build()?
+      .timestamp(),
+    TruncUnit::Microsecond => zoned
+      .with()
+      .subsec_nanosecond(zoned.subsec_nanosecond() / 1_000 * 1_000)
+      .build()?
+      .timestamp(),
+  };
+  Ok(Datum::Timestamp(truncated))
+}
+
+/// Field accepted by `extract` and `date_part`.
+enum ExtractUnit {
+  /// Seconds since the Unix epoch.
+  Epoch,
+  /// Calendar year.
+  Year,
+  /// Calendar month.
+  Month,
+  /// Calendar day.
+  Day,
+  /// Clock hour.
+  Hour,
+  /// Clock minute.
+  Minute,
+  /// Clock second.
+  Second,
+  /// Clock millisecond.
+  Millisecond,
+  /// Clock microsecond.
+  Microsecond,
+  /// Clock nanosecond.
+  Nanosecond,
+  /// Day of week, Sunday as zero.
+  Dow,
+  /// ISO day of week, Monday as one.
+  IsoDow,
+  /// Day of year.
+  Doy,
+  /// ISO week number.
+  Week,
+  /// Calendar quarter.
+  Quarter,
+}
+
+/// Parses an `extract` field without allocating a lowercased copy.
+fn extract_unit(field: &str) -> Option<ExtractUnit> {
+  Some(if field.eq_ignore_ascii_case("epoch") {
+    ExtractUnit::Epoch
+  } else if field.eq_ignore_ascii_case("year") {
+    ExtractUnit::Year
+  } else if field.eq_ignore_ascii_case("month") {
+    ExtractUnit::Month
+  } else if field.eq_ignore_ascii_case("day") {
+    ExtractUnit::Day
+  } else if field.eq_ignore_ascii_case("hour") {
+    ExtractUnit::Hour
+  } else if field.eq_ignore_ascii_case("minute") {
+    ExtractUnit::Minute
+  } else if field.eq_ignore_ascii_case("second") {
+    ExtractUnit::Second
+  } else if field.eq_ignore_ascii_case("millisecond") {
+    ExtractUnit::Millisecond
+  } else if field.eq_ignore_ascii_case("microsecond") {
+    ExtractUnit::Microsecond
+  } else if field.eq_ignore_ascii_case("nanosecond") {
+    ExtractUnit::Nanosecond
+  } else if field.eq_ignore_ascii_case("dow") {
+    ExtractUnit::Dow
+  } else if field.eq_ignore_ascii_case("isodow") {
+    ExtractUnit::IsoDow
+  } else if field.eq_ignore_ascii_case("doy") {
+    ExtractUnit::Doy
+  } else if field.eq_ignore_ascii_case("week") {
+    ExtractUnit::Week
+  } else if field.eq_ignore_ascii_case("quarter") {
+    ExtractUnit::Quarter
+  } else {
+    return None;
+  })
+}
+
+/// `extract` and `date_part`.
+fn extract<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  let field = as_text(first(arg_li)?)?;
+  let unit = extract_unit(field).ok_or(Error::InvalidArgument("unsupported extract field"))?;
+  let stamp = as_timestamp(second(arg_li, 1)?)?;
+  let zoned = stamp.to_zoned_datetime(TimeZone::UTC);
+  let value = match unit {
+    ExtractUnit::Epoch => stamp.as_microsecond() as f64 / 1_000_000.0,
+    ExtractUnit::Year => f64::from(zoned.year()),
+    ExtractUnit::Month => f64::from(zoned.month()),
+    ExtractUnit::Day => f64::from(zoned.day()),
+    ExtractUnit::Hour => f64::from(zoned.hour()),
+    ExtractUnit::Minute => f64::from(zoned.minute()),
+    ExtractUnit::Second => f64::from(zoned.second()) + f64::from(zoned.subsec_nanosecond()) / 1e9,
+    ExtractUnit::Millisecond => {
+      f64::from(zoned.second()) * 1e3 + f64::from(zoned.subsec_nanosecond()) / 1e6
+    }
+    ExtractUnit::Microsecond => {
+      f64::from(zoned.second()) * 1e6 + f64::from(zoned.subsec_nanosecond()) / 1e3
+    }
+    ExtractUnit::Nanosecond => {
+      f64::from(zoned.second()) * 1e9 + f64::from(zoned.subsec_nanosecond())
+    }
+    ExtractUnit::Dow => f64::from(zoned.weekday() as i16 % 7),
+    ExtractUnit::IsoDow => f64::from(zoned.weekday() as i16),
+    ExtractUnit::Doy => f64::from(zoned.day_of_year()),
+    ExtractUnit::Week => f64::from(zoned.iso_week_date().week()),
+    ExtractUnit::Quarter => f64::from((zoned.month() - 1) / 3 + 1),
+  };
+  Ok(Datum::Float8(value))
+}
+
+/// `age` renders the day/time difference as text.
+fn age<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let left = as_timestamp(first(arg_li)?)?;
+  let right = if arg_li.len() > 1 {
+    as_timestamp(second(arg_li, 1)?)?
+  } else {
+    Timestamp::from_microsecond(ctx.now_micros())?
+  };
+  let total = left.as_second().saturating_sub(right.as_second());
+  let sign = if total < 0 { "-" } else { "" };
+  let absolute = total.unsigned_abs();
+  let day = absolute / SECS_PER_DAY as u64;
+  let remainder = absolute % SECS_PER_DAY as u64;
+  let hour = remainder / 3_600;
+  let minute = remainder % 3_600 / 60;
+  let second = remainder % 60;
+  let mut out = String::with_capacity(32);
+  out.push_str(sign);
+  out.push_str(Buffer::new().format(day));
+  out.push_str(" days ");
+  push_two(&mut out, hour);
+  out.push(':');
+  push_two(&mut out, minute);
+  out.push(':');
+  push_two(&mut out, second);
+  Ok(Datum::Text(ctx.alloc_text(&out)))
+}
+
+/// Writes a two-digit zero-padded component.
+fn push_two(out: &mut String, value: u64) {
+  if value < 10 {
+    out.push('0');
+  }
+  out.push_str(Buffer::new().format(value));
+}
+
+/// `timezone` renders the instant as local wall-clock time.
+fn timezone<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  let zone = as_text(first(arg_li)?)?;
+  let stamp = as_timestamp(second(arg_li, 1)?)?;
+  let zone = TimeZone::get(zone)?;
+  let local = stamp.to_zoned_datetime(zone);
+  let wall = local
+    .datetime()
+    .to_zoned_datetime(TimeZone::UTC)?
+    .timestamp();
+  Ok(Datum::Timestamp(wall))
+}
+
+/// First argument.
+fn first<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  arg_li
+    .first()
+    .copied()
+    .ok_or(Error::InvalidArgument("missing argument"))
+}
+
+/// Argument at `index`.
+fn second<'a>(arg_li: &[Datum<'a>], index: usize) -> Result<Datum<'a>> {
+  arg_li
+    .get(index)
+    .copied()
+    .ok_or(Error::InvalidArgument("missing argument"))
+}
+
+/// Extracts a timestamp value.
+fn as_timestamp(datum: Datum<'_>) -> Result<Timestamp> {
+  match datum {
+    Datum::Timestamp(value) => Ok(value),
+    Datum::Date(days) => {
+      let micros = i64::from(days)
+        .checked_mul(SECS_PER_DAY * 1_000_000)
+        .ok_or(Error::NumericOutOfRange("timestamp"))?;
+      Timestamp::from_microsecond(micros).map_err(|_| Error::NumericOutOfRange("timestamp"))
+    }
+    other => Err(Error::TypeMismatch {
+      expected: "timestamptz",
+      actual: type_name(other),
+    }),
+  }
+}

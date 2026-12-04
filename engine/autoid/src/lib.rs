@@ -1,0 +1,26 @@
+//! Adaptive zero-waste auto-increment allocation on `SYS_AUTOID`.
+//!
+//! A sequence reserves an inclusive window from TiKV with one conditional
+//! update and serves its rows from memory. The window grows while it drains
+//! inside [`AutoIdCfg::ttl_ms`] and shrinks after an idle period, keeping burst
+//! writes at O(log step) storage round trips without wasting identifier space.
+//! Every core keeps a hard-bounded LRU of windows, so a node serving 100M+
+//! tenants never grows its heap with the tenant count.
+//!
+//! [`BoundedAutoIdCache::try_rollback_last`] reclaims an unconsumed last value,
+//! and [`BoundedAutoIdCache::rebase`] advances the durable watermark after an
+//! explicit identifier was inserted, so a retried `ON CONFLICT` statement and a
+//! `setval`/`RESTART` both stay collision-free.
+
+mod cache;
+mod error;
+mod model;
+mod store;
+
+pub use cache::{AutoIdSlot, BoundedAutoIdCache};
+pub use error::{AutoIdErr, Result};
+pub use model::{
+  AutoIdCfg, AutoIdKey, AutoIdKind, DEFAULT_MAX_ENTRY, DEFAULT_MAX_STEP, DEFAULT_MAX_STEP_I32,
+  DEFAULT_MIN_STEP, DEFAULT_TTL_MS,
+};
+pub use store::{AutoIdStore, MemAutoIdStore, TiKvAutoIdStore};

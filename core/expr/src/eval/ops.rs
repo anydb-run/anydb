@@ -1,0 +1,1354 @@
+//! Unary, binary, comparison and cast semantics.
+//!
+//! Integer arithmetic is delegated to [`anydb_int::ExtInt`] through the
+//! 128-bit checked wrappers; the result is then narrowed to the wider operand
+//! type so overflow keeps PostgreSQL's `22003` behaviour.
+
+use core::{
+  cmp::Ordering,
+  str::{FromStr, from_utf8},
+};
+
+use anydb_base::{Datum, JsonbDoc, JsonbRef, PgNumeric, SqlType};
+use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
+use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
+use ipnet::IpNet;
+use jiff::{
+  Timestamp,
+  civil::{Date as CivilDate, DateTime as CivilDateTime, Time as CivilTime},
+  tz::TimeZone,
+};
+use uuid::Uuid;
+use zmij::Buffer;
+
+use super::{CompiledRegex, EvalCtx};
+use crate::{
+  cast::{CastContext, cast_kind},
+  error::{Error, Result},
+  ir::{BinaryOp, UnaryOp},
+  text,
+};
+
+/// Microseconds in one day.
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// SQL type name of a datum, for diagnostics.
+pub(crate) fn type_name(datum: Datum<'_>) -> &'static str {
+  datum.sql_type().map_or("null", SqlType::name)
+}
+
+/// Whether a datum is a signed integer.
+const fn is_signed(datum: Datum<'_>) -> bool {
+  matches!(
+    datum,
+    Datum::Int1(_) | Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_) | Datum::Int128(_)
+  )
+}
+
+/// Whether a datum is an unsigned integer.
+const fn is_unsigned(datum: Datum<'_>) -> bool {
+  matches!(
+    datum,
+    Datum::Uint1(_) | Datum::Uint2(_) | Datum::Uint4(_) | Datum::Uint8(_) | Datum::Uint128(_)
+  )
+}
+
+/// Whether a datum is an integer of either signedness.
+const fn is_integer(datum: Datum<'_>) -> bool {
+  is_signed(datum) || is_unsigned(datum)
+}
+
+/// Whether a datum participates in numeric comparison.
+const fn is_numeric(datum: Datum<'_>) -> bool {
+  is_integer(datum)
+    || matches!(
+      datum,
+      Datum::Float4(_) | Datum::Float8(_) | Datum::Numeric(_)
+    )
+}
+
+/// Signed integer value of any signed datum.
+fn signed_value(datum: Datum<'_>) -> Option<i128> {
+  match datum {
+    Datum::Int1(value) => Some(value as i128),
+    Datum::Int2(value) => Some(value as i128),
+    Datum::Int4(value) => Some(value as i128),
+    Datum::Int8(value) => Some(value as i128),
+    Datum::Int128(value) => Some(value),
+    _ => None,
+  }
+}
+
+/// Unsigned integer value of any unsigned datum.
+fn unsigned_value(datum: Datum<'_>) -> Option<u128> {
+  match datum {
+    Datum::Uint1(value) => Some(value as u128),
+    Datum::Uint2(value) => Some(value as u128),
+    Datum::Uint4(value) => Some(value as u128),
+    Datum::Uint8(value) => Some(value as u128),
+    Datum::Uint128(value) => Some(value),
+    _ => None,
+  }
+}
+
+/// Integer value of either signedness.
+fn integer_value(datum: Datum<'_>) -> Option<i128> {
+  signed_value(datum).or_else(|| unsigned_value(datum).and_then(|value| i128::try_from(value).ok()))
+}
+
+/// Narrows an `i128` to a signed SQL type.
+fn signed_datum(kind: SqlType, value: i128) -> Result<Datum<'static>> {
+  let datum = match kind {
+    SqlType::Int1 => Datum::Int1(i8::try_from(value).map_err(|_| out_of_range())?),
+    SqlType::Int2 => Datum::Int2(i16::try_from(value).map_err(|_| out_of_range())?),
+    SqlType::Int4 => Datum::Int4(i32::try_from(value).map_err(|_| out_of_range())?),
+    SqlType::Int8 => Datum::Int8(i64::try_from(value).map_err(|_| out_of_range())?),
+    SqlType::Int128 => Datum::Int128(value),
+    _ => {
+      return Err(Error::InvalidCast {
+        from: SqlType::Int128.name(),
+        to: kind.name(),
+      });
+    }
+  };
+  Ok(datum)
+}
+
+/// Narrows a `u128` to an unsigned SQL type.
+fn unsigned_datum(kind: SqlType, value: u128) -> Result<Datum<'static>> {
+  let datum = match kind {
+    SqlType::Uint1 => Datum::Uint1(u8::try_from(value).map_err(|_| out_of_range())?),
+    SqlType::Uint2 => Datum::Uint2(u16::try_from(value).map_err(|_| out_of_range())?),
+    SqlType::Uint4 => Datum::Uint4(u32::try_from(value).map_err(|_| out_of_range())?),
+    SqlType::Uint8 => Datum::Uint8(u64::try_from(value).map_err(|_| out_of_range())?),
+    SqlType::Uint128 => Datum::Uint128(value),
+    _ => {
+      return Err(Error::InvalidCast {
+        from: SqlType::Uint128.name(),
+        to: kind.name(),
+      });
+    }
+  };
+  Ok(datum)
+}
+
+/// Width in bits of a signed SQL type.
+const fn signed_width(kind: SqlType) -> Option<u32> {
+  match kind {
+    SqlType::Int1 => Some(8),
+    SqlType::Int2 => Some(16),
+    SqlType::Int4 => Some(32),
+    SqlType::Int8 => Some(64),
+    SqlType::Int128 => Some(128),
+    _ => None,
+  }
+}
+
+/// Width in bits of an unsigned SQL type.
+const fn unsigned_width(kind: SqlType) -> Option<u32> {
+  match kind {
+    SqlType::Uint1 => Some(8),
+    SqlType::Uint2 => Some(16),
+    SqlType::Uint4 => Some(32),
+    SqlType::Uint8 => Some(64),
+    SqlType::Uint128 => Some(128),
+    _ => None,
+  }
+}
+
+/// `22003` for an arithmetic overflow.
+fn out_of_range() -> Error {
+  Error::NumericOutOfRange("arithmetic")
+}
+
+/// Applies one unary operator.
+pub(crate) fn eval_unary<'a>(
+  op: UnaryOp,
+  value: Datum<'a>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  match op {
+    UnaryOp::IsNull => return Ok(Datum::Bool(value.is_null())),
+    UnaryOp::IsNotNull => return Ok(Datum::Bool(!value.is_null())),
+    UnaryOp::IsTrue => return Ok(Datum::Bool(matches!(value, Datum::Bool(true)))),
+    UnaryOp::IsFalse => return Ok(Datum::Bool(matches!(value, Datum::Bool(false)))),
+    UnaryOp::IsUnknown => return Ok(Datum::Bool(value.is_null())),
+    _ => {}
+  }
+  if value.is_null() {
+    return Ok(Datum::Null);
+  }
+  match op {
+    UnaryOp::Not => match value {
+      Datum::Bool(flag) => Ok(Datum::Bool(!flag)),
+      other => Err(Error::TypeMismatch {
+        expected: "bool",
+        actual: type_name(other),
+      }),
+    },
+    UnaryOp::Neg => negate(value, ctx),
+    UnaryOp::Abs => absolute(value, ctx),
+    UnaryOp::BitNot => bit_not(value),
+    UnaryOp::IsNull
+    | UnaryOp::IsNotNull
+    | UnaryOp::IsTrue
+    | UnaryOp::IsFalse
+    | UnaryOp::IsUnknown => Ok(Datum::Null),
+  }
+}
+
+/// Arithmetic negation.
+fn negate<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let datum = match value {
+    Datum::Int1(v) => Datum::Int1(v.checked_neg().ok_or_else(out_of_range)?),
+    Datum::Int2(v) => Datum::Int2(v.checked_neg().ok_or_else(out_of_range)?),
+    Datum::Int4(v) => Datum::Int4(v.checked_neg().ok_or_else(out_of_range)?),
+    Datum::Int8(v) => Datum::Int8(v.checked_neg().ok_or_else(out_of_range)?),
+    Datum::Int128(v) => Datum::Int128(v.checked_neg().ok_or_else(out_of_range)?),
+    Datum::Uint1(v) => Datum::Uint1(if v == 0 {
+      0
+    } else {
+      return Err(out_of_range());
+    }),
+    Datum::Uint2(v) => Datum::Uint2(if v == 0 {
+      0
+    } else {
+      return Err(out_of_range());
+    }),
+    Datum::Uint4(v) => Datum::Uint4(if v == 0 {
+      0
+    } else {
+      return Err(out_of_range());
+    }),
+    Datum::Uint8(v) => Datum::Uint8(if v == 0 {
+      0
+    } else {
+      return Err(out_of_range());
+    }),
+    Datum::Uint128(v) => Datum::Uint128(if v == 0 {
+      0
+    } else {
+      return Err(out_of_range());
+    }),
+    Datum::Float4(v) => Datum::Float4(-v),
+    Datum::Float8(v) => Datum::Float8(-v),
+    Datum::Numeric(v) => Datum::Numeric(ctx.alloc_numeric(v.neg_val())),
+    other => {
+      return Err(Error::TypeMismatch {
+        expected: "numeric",
+        actual: type_name(other),
+      });
+    }
+  };
+  Ok(datum)
+}
+
+/// Absolute value.
+fn absolute<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let datum = match value {
+    Datum::Int1(v) => Datum::Int1(v.checked_abs().ok_or_else(out_of_range)?),
+    Datum::Int2(v) => Datum::Int2(v.checked_abs().ok_or_else(out_of_range)?),
+    Datum::Int4(v) => Datum::Int4(v.checked_abs().ok_or_else(out_of_range)?),
+    Datum::Int8(v) => Datum::Int8(v.checked_abs().ok_or_else(out_of_range)?),
+    Datum::Int128(v) => Datum::Int128(v.checked_abs().ok_or_else(out_of_range)?),
+    Datum::Uint1(v) => Datum::Uint1(v),
+    Datum::Uint2(v) => Datum::Uint2(v),
+    Datum::Uint4(v) => Datum::Uint4(v),
+    Datum::Uint8(v) => Datum::Uint8(v),
+    Datum::Uint128(v) => Datum::Uint128(v),
+    Datum::Float4(v) => Datum::Float4(v.abs()),
+    Datum::Float8(v) => Datum::Float8(v.abs()),
+    Datum::Numeric(v) => Datum::Numeric(ctx.alloc_numeric(v.abs_val())),
+    other => {
+      return Err(Error::TypeMismatch {
+        expected: "numeric",
+        actual: type_name(other),
+      });
+    }
+  };
+  Ok(datum)
+}
+
+/// Bitwise complement.
+fn bit_not<'a>(value: Datum<'a>) -> Result<Datum<'a>> {
+  let datum = match value {
+    Datum::Int1(v) => Datum::Int1(!v),
+    Datum::Int2(v) => Datum::Int2(!v),
+    Datum::Int4(v) => Datum::Int4(!v),
+    Datum::Int8(v) => Datum::Int8(!v),
+    Datum::Int128(v) => Datum::Int128(!v),
+    Datum::Uint1(v) => Datum::Uint1(!v),
+    Datum::Uint2(v) => Datum::Uint2(!v),
+    Datum::Uint4(v) => Datum::Uint4(!v),
+    Datum::Uint8(v) => Datum::Uint8(!v),
+    Datum::Uint128(v) => Datum::Uint128(!v),
+    other => {
+      return Err(Error::TypeMismatch {
+        expected: "integer",
+        actual: type_name(other),
+      });
+    }
+  };
+  Ok(datum)
+}
+
+/// Applies one binary operator.
+pub(crate) fn eval_binary<'a>(
+  op: BinaryOp,
+  left: Datum<'a>,
+  right: Datum<'a>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  if left.is_null() || right.is_null() {
+    return Ok(Datum::Null);
+  }
+  if op.is_predicate() {
+    return predicate(op, left, right, ctx);
+  }
+  match op {
+    BinaryOp::Concat => {
+      let left_text = text::datum_to_text(left).ok_or(Error::InvalidArgument("concat"))?;
+      let right_text = text::datum_to_text(right).ok_or(Error::InvalidArgument("concat"))?;
+      let mut joined = String::with_capacity(left_text.len() + right_text.len());
+      joined.push_str(&left_text);
+      joined.push_str(&right_text);
+      Ok(Datum::Text(ctx.alloc_text(&joined)))
+    }
+    BinaryOp::Add
+    | BinaryOp::Sub
+    | BinaryOp::Mul
+    | BinaryOp::Div
+    | BinaryOp::Mod
+    | BinaryOp::BitAnd
+    | BinaryOp::BitOr
+    | BinaryOp::BitXor
+    | BinaryOp::Shl
+    | BinaryOp::Shr => arithmetic(op, left, right, ctx),
+    _ => Err(Error::InvalidArgument("unknown operator")),
+  }
+}
+
+/// Evaluates a predicate operator.
+fn predicate<'a>(
+  op: BinaryOp,
+  left: Datum<'a>,
+  right: Datum<'a>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  match op {
+    BinaryOp::Like | BinaryOp::LikeInsensitive => {
+      let (Datum::Text(text_value), Datum::Text(pattern)) = (left, right) else {
+        return Err(Error::TypeMismatch {
+          expected: "text",
+          actual: type_name(left),
+        });
+      };
+      let matched = if matches!(op, BinaryOp::Like) {
+        text::like_match(text_value, pattern)
+      } else {
+        text::like_match_insensitive(text_value, pattern)
+      };
+      Ok(Datum::Bool(matched))
+    }
+    BinaryOp::RegexMatch | BinaryOp::RegexMatchInsensitive => {
+      let (Datum::Text(text_value), Datum::Text(pattern)) = (left, right) else {
+        return Err(Error::TypeMismatch {
+          expected: "text",
+          actual: type_name(left),
+        });
+      };
+      let flag = if matches!(op, BinaryOp::RegexMatchInsensitive) {
+        "i"
+      } else {
+        ""
+      };
+      let matched = ctx.with_compiled_regex(pattern, flag, |compiled| match compiled {
+        CompiledRegex::Fast(regex) => Ok(regex.is_match(text_value)),
+        CompiledRegex::Fancy(regex) => Ok(regex.is_match(text_value)?),
+      })?;
+      Ok(Datum::Bool(matched))
+    }
+    BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+      let ordering = compare_datum(left, right)?;
+      let result = match op {
+        BinaryOp::Eq => ordering == Ordering::Equal,
+        BinaryOp::Ne => ordering != Ordering::Equal,
+        BinaryOp::Lt => ordering == Ordering::Less,
+        BinaryOp::Le => ordering != Ordering::Greater,
+        BinaryOp::Gt => ordering == Ordering::Greater,
+        BinaryOp::Ge => ordering != Ordering::Less,
+        _ => return Err(Error::InvalidArgument("unknown predicate")),
+      };
+      Ok(Datum::Bool(result))
+    }
+    _ => Err(Error::InvalidArgument("unknown predicate")),
+  }
+}
+
+/// Whether two values compare equal, treating two `NULL`s as equal.
+pub(crate) fn value_equal<'a>(
+  left: Datum<'a>,
+  right: Datum<'a>,
+  _ctx: &'a EvalCtx<'a>,
+) -> Result<bool> {
+  match (left, right) {
+    (Datum::Null, Datum::Null) => Ok(true),
+    (Datum::Null, _) | (_, Datum::Null) => Ok(false),
+    _ => Ok(compare_datum(left, right)? == Ordering::Equal),
+  }
+}
+
+/// Compares two non-null values.
+fn compare_datum(left: Datum<'_>, right: Datum<'_>) -> Result<Ordering> {
+  if is_numeric(left) && is_numeric(right) {
+    return compare_numeric(left, right);
+  }
+  let ordering = match (left, right) {
+    (Datum::Bool(a), Datum::Bool(b)) => a.cmp(&b),
+    (Datum::Oid(a), Datum::Oid(b)) => a.cmp(&b),
+    (Datum::Oid(a), other) if is_integer(other) => {
+      let b = integer_value(other).unwrap_or(i128::MAX);
+      i128::from(a).cmp(&b)
+    }
+    (other, Datum::Oid(b)) if is_integer(other) => {
+      let a = integer_value(other).unwrap_or(i128::MIN);
+      a.cmp(&i128::from(b))
+    }
+    (Datum::Text(a), Datum::Text(b)) => a.cmp(b),
+    (Datum::Bytea(a), Datum::Bytea(b)) => a.cmp(b),
+    (Datum::Uuid(a), Datum::Uuid(b)) => a.cmp(&b),
+    (Datum::Timestamp(a), Datum::Timestamp(b)) => a.cmp(&b),
+    (Datum::Date(a), Datum::Date(b)) => a.cmp(&b),
+    (Datum::Time(a), Datum::Time(b)) => a.cmp(&b),
+    (Datum::Date(days), Datum::Timestamp(b)) => date_to_timestamp(days)?.cmp(&b),
+    (Datum::Timestamp(a), Datum::Date(days)) => a.cmp(&date_to_timestamp(days)?),
+    (Datum::Inet(a), Datum::Inet(b)) => a.cmp(&b),
+    (Datum::Numeric(a), Datum::Numeric(b)) => a.cmp(b),
+    (Datum::Array(a), Datum::Array(b)) => a.cmp(&b),
+    (Datum::Jsonb(a), Datum::Jsonb(b)) => compare_jsonb(a, b)?,
+    _ => {
+      return Err(Error::TypeMismatch {
+        expected: type_name(left),
+        actual: type_name(right),
+      });
+    }
+  };
+  Ok(ordering)
+}
+
+/// Compares two numeric values, including special floats and `numeric`.
+fn compare_numeric(left: Datum<'_>, right: Datum<'_>) -> Result<Ordering> {
+  let left_special = special_float(left);
+  let right_special = special_float(right);
+  if left_special
+    || right_special
+    || matches!(left, Datum::Float4(_) | Datum::Float8(_))
+    || matches!(right, Datum::Float4(_) | Datum::Float8(_))
+  {
+    let left = numeric_as_f64(left)?;
+    let right = numeric_as_f64(right)?;
+    return Ok(float_ordering(left, right));
+  }
+  let left = to_numeric(left)?;
+  let right = to_numeric(right)?;
+  Ok(left.cmp(&right))
+}
+
+/// Whether a float carries `NaN` or an infinity.
+fn special_float(datum: Datum<'_>) -> bool {
+  match datum {
+    Datum::Float4(value) => !value.is_finite(),
+    Datum::Float8(value) => !value.is_finite(),
+    Datum::Numeric(value) => !value.is_finite(),
+    _ => false,
+  }
+}
+
+/// Orders floats with PostgreSQL semantics: `NaN` sorts above everything.
+fn float_ordering(left: f64, right: f64) -> Ordering {
+  match (left.is_nan(), right.is_nan()) {
+    (true, true) => Ordering::Equal,
+    (true, false) => Ordering::Greater,
+    (false, true) => Ordering::Less,
+    (false, false) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
+  }
+}
+
+/// Converts a numeric datum to `f64`.
+fn numeric_as_f64(datum: Datum<'_>) -> Result<f64> {
+  let value = match datum {
+    Datum::Float4(value) => f64::from(value),
+    Datum::Float8(value) => value,
+    Datum::Numeric(num) => num
+      .to_f64_lossy()
+      .ok_or_else(|| Error::NumericOutOfRange("float conversion"))?,
+    other => {
+      let integer = integer_value(other).ok_or(Error::TypeMismatch {
+        expected: "numeric",
+        actual: type_name(other),
+      })?;
+      integer as f64
+    }
+  };
+  Ok(value)
+}
+
+/// Applies an arithmetic operator.
+fn arithmetic<'a>(
+  op: BinaryOp,
+  left: Datum<'a>,
+  right: Datum<'a>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  if is_integer(left) && is_integer(right) {
+    return int_binary(op, left, right);
+  }
+  if matches!(
+    op,
+    BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr
+  ) {
+    return Err(Error::TypeMismatch {
+      expected: "integer",
+      actual: type_name(left),
+    });
+  }
+  if matches!(left, Datum::Numeric(_)) || matches!(right, Datum::Numeric(_)) {
+    return numeric_binary(op, left, right, ctx);
+  }
+  if matches!(left, Datum::Float4(_) | Datum::Float8(_))
+    || matches!(right, Datum::Float4(_) | Datum::Float8(_))
+  {
+    return float_binary(op, left, right);
+  }
+  Err(Error::TypeMismatch {
+    expected: "numeric",
+    actual: type_name(left),
+  })
+}
+
+/// Integer arithmetic through the checked `anydb_int` core.
+fn int_binary<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<Datum<'a>> {
+  if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+    return int_shift(op, left, right);
+  }
+  if is_signed(left) && is_signed(right) {
+    let target = wider_signed(left, right);
+    let left = Ext128::new(signed_value(left).ok_or_else(out_of_range)?);
+    let right = Ext128::new(signed_value(right).ok_or_else(out_of_range)?);
+    let value = match op {
+      BinaryOp::Add => left.try_add(right)?,
+      BinaryOp::Sub => left.try_sub(right)?,
+      BinaryOp::Mul => left.try_mul(right)?,
+      BinaryOp::Div => left.try_div(right)?,
+      BinaryOp::Mod => left.try_rem(right)?,
+      BinaryOp::BitAnd => Ext128::new(left.get() & right.get()),
+      BinaryOp::BitOr => Ext128::new(left.get() | right.get()),
+      BinaryOp::BitXor => Ext128::new(left.get() ^ right.get()),
+      _ => return Err(Error::InvalidArgument("unsupported integer operator")),
+    };
+    return signed_datum(target, value.get());
+  }
+  if is_unsigned(left) && is_unsigned(right) {
+    let target = wider_unsigned(left, right);
+    let left = ExtU128::new(unsigned_value(left).ok_or_else(out_of_range)?);
+    let right = ExtU128::new(unsigned_value(right).ok_or_else(out_of_range)?);
+    let value = match op {
+      BinaryOp::Add => left.try_add(right)?,
+      BinaryOp::Sub => left.try_sub(right)?,
+      BinaryOp::Mul => left.try_mul(right)?,
+      BinaryOp::Div => left.try_div(right)?,
+      BinaryOp::Mod => left.try_rem(right)?,
+      BinaryOp::BitAnd => ExtU128::new(left.get() & right.get()),
+      BinaryOp::BitOr => ExtU128::new(left.get() | right.get()),
+      BinaryOp::BitXor => ExtU128::new(left.get() ^ right.get()),
+      _ => return Err(Error::InvalidArgument("unsupported integer operator")),
+    };
+    return unsigned_datum(target, value.get());
+  }
+  // Mixed signedness promotes to signed 128-bit, refusing values that exceed
+  // the signed range.
+  let left = integer_value(left).ok_or_else(out_of_range)?;
+  let right = integer_value(right).ok_or_else(out_of_range)?;
+  let value = match op {
+    BinaryOp::Add => left.checked_add(right).ok_or_else(out_of_range)?,
+    BinaryOp::Sub => left.checked_sub(right).ok_or_else(out_of_range)?,
+    BinaryOp::Mul => left.checked_mul(right).ok_or_else(out_of_range)?,
+    BinaryOp::Div if right == 0 => return Err(Error::DivisionByZero),
+    BinaryOp::Div => left.checked_div(right).ok_or_else(out_of_range)?,
+    BinaryOp::Mod if right == 0 => return Err(Error::DivisionByZero),
+    BinaryOp::Mod => left.checked_rem(right).ok_or_else(out_of_range)?,
+    BinaryOp::BitAnd => left & right,
+    BinaryOp::BitOr => left | right,
+    BinaryOp::BitXor => left ^ right,
+    _ => return Err(Error::InvalidArgument("unsupported integer operator")),
+  };
+  signed_datum(SqlType::Int128, value)
+}
+
+/// Width of the wider signed operand.
+fn wider_signed(left: Datum<'_>, right: Datum<'_>) -> SqlType {
+  let left_width = left.sql_type().and_then(signed_width).unwrap_or(8);
+  let right_width = right.sql_type().and_then(signed_width).unwrap_or(8);
+  match left_width.max(right_width) {
+    8 => SqlType::Int1,
+    16 => SqlType::Int2,
+    32 => SqlType::Int4,
+    64 => SqlType::Int8,
+    _ => SqlType::Int128,
+  }
+}
+
+/// Width of the wider unsigned operand.
+fn wider_unsigned(left: Datum<'_>, right: Datum<'_>) -> SqlType {
+  let left_width = left.sql_type().and_then(unsigned_width).unwrap_or(8);
+  let right_width = right.sql_type().and_then(unsigned_width).unwrap_or(8);
+  match left_width.max(right_width) {
+    8 => SqlType::Uint1,
+    16 => SqlType::Uint2,
+    32 => SqlType::Uint4,
+    64 => SqlType::Uint8,
+    _ => SqlType::Uint128,
+  }
+}
+
+/// Checked integer shift; the result type is the left operand type.
+fn int_shift<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<Datum<'a>> {
+  let shift = integer_value(right).ok_or(Error::TypeMismatch {
+    expected: "integer",
+    actual: type_name(right),
+  })?;
+  let shift = u32::try_from(shift).map_err(|_| Error::Int(ExtIntError::InvalidShift))?;
+  if is_signed(left) {
+    let target = left.sql_type().ok_or_else(out_of_range)?;
+    let width = signed_width(target).unwrap_or(128);
+    if shift >= width {
+      return Err(Error::Int(ExtIntError::InvalidShift));
+    }
+    let value = Ext128::new(signed_value(left).ok_or_else(out_of_range)?);
+    let shifted = match op {
+      BinaryOp::Shl => value.try_shl(shift)?,
+      BinaryOp::Shr => value.try_shr(shift)?,
+      _ => return Err(Error::InvalidArgument("unsupported shift")),
+    };
+    return signed_datum(target, shifted.get());
+  }
+  let target = left.sql_type().ok_or_else(out_of_range)?;
+  let width = unsigned_width(target).unwrap_or(128);
+  if shift >= width {
+    return Err(Error::Int(ExtIntError::InvalidShift));
+  }
+  let value = ExtU128::new(unsigned_value(left).ok_or_else(out_of_range)?);
+  let shifted = match op {
+    BinaryOp::Shl => value.try_shl(shift)?,
+    BinaryOp::Shr => value.try_shr(shift)?,
+    _ => return Err(Error::InvalidArgument("unsupported shift")),
+  };
+  unsigned_datum(target, shifted.get())
+}
+
+/// Floating-point arithmetic.
+fn float_binary<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<Datum<'a>> {
+  let result_f32 = matches!(left, Datum::Float4(_)) && matches!(right, Datum::Float4(_));
+  let left = numeric_as_f64(left)?;
+  let right = numeric_as_f64(right)?;
+  let value = match op {
+    BinaryOp::Add => left + right,
+    BinaryOp::Sub => left - right,
+    BinaryOp::Mul => left * right,
+    BinaryOp::Div => {
+      if right == 0.0 && !left.is_nan() {
+        return Err(Error::DivisionByZero);
+      }
+      let result = left / right;
+      if result.is_infinite() && !left.is_infinite() {
+        return Err(Error::NumericOutOfRange("floating point overflow"));
+      }
+      if result == 0.0 && left != 0.0 && !right.is_infinite() {
+        return Err(Error::NumericOutOfRange("floating point underflow"));
+      }
+      result
+    }
+    _ => {
+      return Err(Error::InvalidArgument(
+        "operator is not defined for floating point",
+      ));
+    }
+  };
+  if result_f32 {
+    Ok(Datum::Float4(value as f32))
+  } else {
+    Ok(Datum::Float8(value))
+  }
+}
+
+/// Arbitrary-precision `numeric` arithmetic.
+fn numeric_binary<'a>(
+  op: BinaryOp,
+  left: Datum<'a>,
+  right: Datum<'a>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let left = to_numeric(left)?;
+  let right = to_numeric(right)?;
+  let value = numeric_apply(op, left, right)?;
+  Ok(Datum::Numeric(ctx.alloc_numeric(value)))
+}
+
+/// Casts a numeric or text datum to `f64`.
+fn cast_to_f64(datum: Datum<'_>) -> Result<f64> {
+  match datum {
+    Datum::Text(raw) => raw
+      .trim()
+      .parse::<f64>()
+      .map_err(|_| Error::NumericInvalid("invalid float text")),
+    other => numeric_as_f64(other),
+  }
+}
+
+/// Widens a numeric datum to `PgNumeric`.
+fn to_numeric(datum: Datum<'_>) -> Result<PgNumeric> {
+  let value = match datum {
+    Datum::Numeric(value) => value.clone(),
+    Datum::Text(raw) => {
+      PgNumeric::from_str(raw.trim()).map_err(|_| Error::NumericInvalid("invalid numeric text"))?
+    }
+    Datum::Float4(value) => float4_to_numeric(value)?,
+    Datum::Float8(value) => float8_to_numeric(value)?,
+    other => {
+      let integer = integer_value(other).ok_or(Error::TypeMismatch {
+        expected: "numeric",
+        actual: type_name(other),
+      })?;
+      PgNumeric::from(integer)
+    }
+  };
+  Ok(value)
+}
+
+/// Converts a finite float text into a `numeric` value.
+fn parse_float_numeric(text: &str) -> Result<PgNumeric> {
+  PgNumeric::from_str(text).map_err(|_| Error::NumericInvalid("float conversion"))
+}
+
+/// Maps a float infinity to its `numeric` counterpart.
+fn float_infinity(negative: bool) -> PgNumeric {
+  if negative {
+    PgNumeric::NegInfinity
+  } else {
+    PgNumeric::Infinity
+  }
+}
+
+/// Converts `float4` to `numeric`, keeping PostgreSQL's special values.
+fn float4_to_numeric(value: f32) -> Result<PgNumeric> {
+  if value.is_nan() {
+    return Ok(PgNumeric::NaN);
+  }
+  if value.is_infinite() {
+    return Ok(float_infinity(value.is_sign_negative()));
+  }
+  parse_float_numeric(Buffer::new().format(value))
+}
+
+/// Converts `float8` to `numeric`, keeping PostgreSQL's special values.
+fn float8_to_numeric(value: f64) -> Result<PgNumeric> {
+  if value.is_nan() {
+    return Ok(PgNumeric::NaN);
+  }
+  if value.is_infinite() {
+    return Ok(float_infinity(value.is_sign_negative()));
+  }
+  parse_float_numeric(Buffer::new().format(value))
+}
+
+/// Applies `numeric` arithmetic with PostgreSQL special-value rules.
+fn numeric_apply(op: BinaryOp, left: PgNumeric, right: PgNumeric) -> Result<PgNumeric> {
+  if left.is_nan() || right.is_nan() {
+    return Ok(PgNumeric::NaN);
+  }
+  if !left.is_finite() || !right.is_finite() {
+    return Ok(numeric_special(op, &left, &right));
+  }
+  match op {
+    BinaryOp::Add => Ok(left.add_ref(&right)),
+    BinaryOp::Sub => Ok(left.sub_ref(&right)),
+    BinaryOp::Mul => Ok(left.mul_ref(&right)),
+    BinaryOp::Div => left.div_ref(&right).ok_or(Error::DivisionByZero),
+    BinaryOp::Mod => left.rem_ref(&right).ok_or(Error::DivisionByZero),
+    _ => Err(Error::InvalidArgument("unsupported numeric operator")),
+  }
+}
+
+/// Applies an operator when at least one `numeric` operand is infinite.
+fn numeric_special(op: BinaryOp, left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
+  use PgNumeric::{Infinity, NegInfinity};
+  let is_infinity = |value: &PgNumeric| matches!(value, Infinity | NegInfinity);
+  match op {
+    BinaryOp::Add => {
+      if matches!(
+        (left, right),
+        (Infinity, NegInfinity) | (NegInfinity, Infinity)
+      ) {
+        PgNumeric::NaN
+      } else {
+        numeric_sign_product(left, right)
+      }
+    }
+    BinaryOp::Sub => {
+      if matches!(
+        (left, right),
+        (Infinity, Infinity) | (NegInfinity, NegInfinity)
+      ) {
+        PgNumeric::NaN
+      } else {
+        numeric_sign_product(left, right)
+      }
+    }
+    BinaryOp::Mul => {
+      if left.is_zero() || right.is_zero() {
+        PgNumeric::NaN
+      } else {
+        numeric_sign_product(left, right)
+      }
+    }
+    BinaryOp::Div => {
+      if is_infinity(right) {
+        if is_infinity(left) {
+          PgNumeric::NaN
+        } else {
+          PgNumeric::from(0_i32)
+        }
+      } else {
+        numeric_sign_product(left, right)
+      }
+    }
+    _ => numeric_sign_product(left, right),
+  }
+}
+
+/// Sign of a product or quotient, used when an operand is infinite.
+fn numeric_sign_product(left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
+  use PgNumeric::{Infinity, NegInfinity};
+  let negative = matches!(left, NegInfinity) ^ matches!(right, NegInfinity);
+  if negative { NegInfinity } else { Infinity }
+}
+
+/// Casts a value to `to`.
+pub(crate) fn cast_value<'a>(
+  value: Datum<'a>,
+  to: SqlType,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  if value.is_null() {
+    return Ok(Datum::Null);
+  }
+  let from = value.sql_type().ok_or(Error::InvalidCast {
+    from: "null",
+    to: to.name(),
+  })?;
+  if from == to {
+    return Ok(value);
+  }
+  if !cast_kind(from, to).allows(CastContext::Explicit) {
+    return Err(Error::InvalidCast {
+      from: from.name(),
+      to: to.name(),
+    });
+  }
+  if to.is_integer() {
+    return cast_to_integer(value, to);
+  }
+  if to == SqlType::Oid
+    && let Datum::Uint4(oid) = cast_to_integer(value, SqlType::Uint4)?
+  {
+    return Ok(Datum::Oid(oid));
+  }
+  if matches!(
+    to,
+    SqlType::Regclass
+      | SqlType::Regproc
+      | SqlType::Regtype
+      | SqlType::Regnamespace
+      | SqlType::Regrole
+      | SqlType::Regconfig
+  ) {
+    return cast_to_integer(value, SqlType::Int8);
+  }
+  match to {
+    SqlType::Float4 => Ok(Datum::Float4(cast_to_f64(value)? as f32)),
+    SqlType::Float8 => Ok(Datum::Float8(cast_to_f64(value)?)),
+    SqlType::Numeric => Ok(Datum::Numeric(ctx.alloc_numeric(to_numeric(value)?))),
+    SqlType::Bool => cast_to_bool(value),
+    SqlType::Text
+    | SqlType::Varchar
+    | SqlType::Bpchar
+    | SqlType::Char
+    | SqlType::Name
+    | SqlType::Cstring => {
+      let rendered = text::datum_to_text(value).ok_or(Error::InvalidCast {
+        from: from.name(),
+        to: to.name(),
+      })?;
+      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+    }
+    SqlType::Bytea => cast_to_bytea(value, ctx),
+    SqlType::Uuid => cast_to_uuid(value),
+    SqlType::Json | SqlType::Jsonb => cast_to_json(value, to, ctx),
+    SqlType::Inet | SqlType::Cidr => cast_to_inet(value),
+    SqlType::Vector => cast_to_vector(value, ctx),
+    SqlType::Date => cast_to_date(value),
+    SqlType::Time => cast_to_time(value),
+    SqlType::Timestamp | SqlType::TimestampTz => Ok(Datum::Timestamp(cast_to_timestamp(value)?)),
+    SqlType::TsVector => {
+      let Datum::Text(raw) = value else {
+        return Err(Error::InvalidCast {
+          from: from.name(),
+          to: to.name(),
+        });
+      };
+      let rendered = parse_or_tokenize_vector(raw, TsConfig::Auto).to_string();
+      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+    }
+    SqlType::TsQuery => {
+      let Datum::Text(raw) = value else {
+        return Err(Error::InvalidCast {
+          from: from.name(),
+          to: to.name(),
+        });
+      };
+      let rendered = to_tsquery(raw, TsConfig::Auto)?.to_string();
+      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+    }
+    _ => Err(Error::InvalidCast {
+      from: from.name(),
+      to: to.name(),
+    }),
+  }
+}
+
+/// Builds a timestamp from microseconds, mapping failures to a range error.
+fn timestamp_from_micros(micros: i64) -> Result<jiff::Timestamp> {
+  Timestamp::from_microsecond(micros).map_err(|_| Error::NumericOutOfRange("timestamp"))
+}
+
+/// Casts to an integer target.
+fn cast_to_integer(value: Datum<'_>, to: SqlType) -> Result<Datum<'static>> {
+  if let Datum::Text(raw) = value {
+    return parse_integer(raw, to);
+  }
+  if let Datum::Bool(flag) = value {
+    let number = i128::from(flag);
+    return signed_datum(to, number);
+  }
+  if to == SqlType::Uint128
+    || to == SqlType::Uint8
+    || to == SqlType::Uint4
+    || to == SqlType::Uint2
+    || to == SqlType::Uint1
+  {
+    let number = match value {
+      Datum::Float4(v) => float_to_u128(f64::from(v))?,
+      Datum::Float8(v) => float_to_u128(v)?,
+      Datum::Numeric(numeric) => numeric_to_u128(numeric)?,
+      Datum::Uint1(v) => u128::from(v),
+      Datum::Uint2(v) => u128::from(v),
+      Datum::Uint4(v) => u128::from(v),
+      Datum::Uint8(v) => u128::from(v),
+      Datum::Uint128(v) => v,
+      Datum::Oid(v) => u128::from(v),
+      other => {
+        let signed = integer_value(other).ok_or_else(out_of_range)?;
+        u128::try_from(signed).map_err(|_| out_of_range())?
+      }
+    };
+    return unsigned_datum(to, number);
+  }
+  let number = match value {
+    Datum::Float4(v) => float_to_i128(f64::from(v))?,
+    Datum::Float8(v) => float_to_i128(v)?,
+    Datum::Numeric(numeric) => numeric_to_i128(numeric)?,
+    Datum::Uint1(v) => v as i128,
+    Datum::Uint2(v) => v as i128,
+    Datum::Uint4(v) => v as i128,
+    Datum::Uint8(v) => i128::from(v),
+    Datum::Uint128(v) => i128::try_from(v).map_err(|_| out_of_range())?,
+    Datum::Oid(v) => i128::from(v),
+    other => signed_value(other).ok_or_else(out_of_range)?,
+  };
+  signed_datum(to, number)
+}
+
+/// Parses integer text for a target width.
+fn parse_integer(raw: &str, to: SqlType) -> Result<Datum<'static>> {
+  if matches!(
+    to,
+    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
+  ) {
+    let value = ExtU128::parse_text(raw)?;
+    return unsigned_datum(to, value.get());
+  }
+  let value = Ext128::parse_text(raw)?;
+  signed_datum(to, value.get())
+}
+
+/// Rounds a float to `i128`.
+fn float_to_i128(value: f64) -> Result<i128> {
+  let rounded = value.round();
+  // `i128::MAX as f64` rounds to 2^127, so the exclusive bound is the exact
+  // magnitude of `i128::MIN`; otherwise `2^127` would saturate silently.
+  if !rounded.is_finite() || rounded < i128::MIN as f64 || rounded >= -(i128::MIN as f64) {
+    return Err(out_of_range());
+  }
+  Ok(rounded as i128)
+}
+
+/// Rounds a float to `u128`.
+fn float_to_u128(value: f64) -> Result<u128> {
+  let rounded = value.round();
+  // `u128::MAX as f64` rounds to 2^128; `exp2(128.0)` is exact in IEEE-754.
+  if !rounded.is_finite() || rounded < 0.0 || rounded >= 128.0_f64.exp2() {
+    return Err(out_of_range());
+  }
+  Ok(rounded as u128)
+}
+
+/// Truncates a `numeric` to `i128`.
+fn numeric_to_i128(value: &PgNumeric) -> Result<i128> {
+  if !value.is_finite() {
+    return Err(Error::NumericOutOfRange("numeric is not finite"));
+  }
+  value
+    .to_i128_trunc()
+    .ok_or_else(|| Error::NumericOutOfRange("numeric to integer"))
+}
+
+/// Truncates a `numeric` to `u128`, preserving values above `i128::MAX`.
+fn numeric_to_u128(value: &PgNumeric) -> Result<u128> {
+  if !value.is_finite() {
+    return Err(Error::NumericOutOfRange("numeric is not finite"));
+  }
+  value
+    .to_u128_trunc()
+    .ok_or_else(|| Error::NumericOutOfRange("numeric to integer"))
+}
+
+/// Parses `[x,y,z]` text into a normalized finite `vector` inside `ctx`.
+fn cast_to_vector<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  match value {
+    Datum::Vector(raw) => {
+      let mut out = Vec::with_capacity(raw.len());
+      for &item in raw {
+        if !item.is_finite() {
+          return Err(Error::InvalidArgument("vector element must be finite"));
+        }
+        out.push(if item == 0.0 { 0.0 } else { item });
+      }
+      Ok(Datum::Vector(ctx.alloc_vector(&out)))
+    }
+    Datum::Text(raw) => {
+      let inner = raw
+        .trim_ascii()
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .ok_or(Error::InvalidCast {
+          from: "text",
+          to: "vector",
+        })?;
+      if inner.trim_ascii().is_empty() {
+        return Ok(Datum::Vector(ctx.alloc_vector(&[])));
+      }
+      let mut out = Vec::new();
+      for part in inner.split(',') {
+        let val = part
+          .trim_ascii()
+          .parse::<f32>()
+          .map_err(|_| Error::InvalidCast {
+            from: "text",
+            to: "vector",
+          })?;
+        if !val.is_finite() {
+          return Err(Error::InvalidArgument("vector element must be finite"));
+        }
+        out.push(if val == 0.0 { 0.0 } else { val });
+      }
+      Ok(Datum::Vector(ctx.alloc_vector(&out)))
+    }
+    other => Err(Error::TypeMismatch {
+      expected: "vector",
+      actual: type_name(other),
+    }),
+  }
+}
+
+/// Parses PostgreSQL boolean text without allocating a lowercased copy.
+fn parse_bool_text(raw: &str) -> Option<bool> {
+  const TRUE_TEXT: [&str; 6] = ["t", "true", "yes", "y", "on", "1"];
+  const FALSE_TEXT: [&str; 6] = ["f", "false", "no", "n", "off", "0"];
+  let raw = raw.trim();
+  if TRUE_TEXT.iter().any(|word| raw.eq_ignore_ascii_case(word)) {
+    Some(true)
+  } else if FALSE_TEXT.iter().any(|word| raw.eq_ignore_ascii_case(word)) {
+    Some(false)
+  } else {
+    None
+  }
+}
+
+/// Casts to `bool`.
+fn cast_to_bool(value: Datum<'_>) -> Result<Datum<'static>> {
+  let flag = match value {
+    Datum::Bool(flag) => flag,
+    Datum::Int1(v) => v != 0,
+    Datum::Int2(v) => v != 0,
+    Datum::Int4(v) => v != 0,
+    Datum::Int8(v) => v != 0,
+    Datum::Int128(v) => v != 0,
+    Datum::Uint1(v) => v != 0,
+    Datum::Uint2(v) => v != 0,
+    Datum::Uint4(v) => v != 0,
+    Datum::Uint8(v) => v != 0,
+    Datum::Uint128(v) => v != 0,
+    Datum::Text(raw) => {
+      parse_bool_text(raw).ok_or(Error::NumericInvalid("invalid boolean text"))?
+    }
+    other => {
+      return Err(Error::TypeMismatch {
+        expected: "bool",
+        actual: type_name(other),
+      });
+    }
+  };
+  Ok(Datum::Bool(flag))
+}
+
+/// Casts to `bytea`.
+fn cast_to_bytea<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  match value {
+    Datum::Bytea(raw) => Ok(Datum::Bytea(raw)),
+    Datum::Text(raw) => {
+      let raw = text::bytea_decode(raw).ok_or(Error::NumericInvalid("invalid bytea text"))?;
+      Ok(Datum::Bytea(ctx.alloc_bytes(&raw)))
+    }
+    Datum::Uuid(value) => Ok(Datum::Bytea(ctx.alloc_bytes(value.as_bytes()))),
+    other => Err(Error::TypeMismatch {
+      expected: "bytea",
+      actual: type_name(other),
+    }),
+  }
+}
+
+/// Casts to `uuid`.
+fn cast_to_uuid(value: Datum<'_>) -> Result<Datum<'static>> {
+  match value {
+    Datum::Uuid(value) => Ok(Datum::Uuid(value)),
+    Datum::Text(raw) => Uuid::parse_str(raw.trim())
+      .map(Datum::Uuid)
+      .map_err(|_| Error::NumericInvalid("invalid uuid text")),
+    Datum::Bytea(raw) => Uuid::from_slice(raw)
+      .map(Datum::Uuid)
+      .map_err(|_| Error::NumericInvalid("invalid uuid bytes")),
+    other => Err(Error::TypeMismatch {
+      expected: "uuid",
+      actual: type_name(other),
+    }),
+  }
+}
+
+/// Validates and converts a JSON or JSONB document.
+fn cast_to_json<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  match (to, value) {
+    (SqlType::Jsonb, Datum::Jsonb(raw)) => {
+      if JsonbRef::from_bytes(raw).is_some() {
+        return Ok(Datum::Jsonb(raw));
+      }
+      let doc = JsonbDoc::from_json_bytes(raw).map_err(|_| Error::Json("malformed document"))?;
+      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+    }
+    (SqlType::Jsonb, Datum::Text(raw)) => {
+      let doc = JsonbDoc::from_json_str(raw).map_err(|_| Error::Json("malformed document"))?;
+      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+    }
+    (_, Datum::Text(raw)) => {
+      sonic_rs::from_str::<sonic_rs::Value>(raw).map_err(|_| Error::Json("malformed document"))?;
+      Ok(Datum::Text(raw))
+    }
+    (_, Datum::Jsonb(raw)) => {
+      if let Some(jb) = JsonbRef::from_bytes(raw) {
+        let mut out = Vec::with_capacity(raw.len());
+        jb.write_json(&mut out);
+        let text = from_utf8(&out).map_err(|_| Error::Json("malformed document"))?;
+        Ok(Datum::Text(ctx.alloc_text(text)))
+      } else {
+        let text = from_utf8(raw).map_err(|_| Error::Json("malformed document"))?;
+        sonic_rs::from_str::<sonic_rs::Value>(text)
+          .map_err(|_| Error::Json("malformed document"))?;
+        Ok(Datum::Text(text))
+      }
+    }
+    (_, other) => Err(Error::TypeMismatch {
+      expected: "jsonb",
+      actual: type_name(other),
+    }),
+  }
+}
+
+fn compare_jsonb(a: &[u8], b: &[u8]) -> Result<Ordering> {
+  match (JsonbRef::from_bytes(a), JsonbRef::from_bytes(b)) {
+    (Some(la), Some(rb)) => Ok(la.cmp(&rb)),
+    (Some(la), None) => {
+      let db = JsonbDoc::from_json_bytes(b).map_err(|_| Error::Json("malformed document"))?;
+      Ok(la.cmp(&db.as_ref()))
+    }
+    (None, Some(rb)) => {
+      let da = JsonbDoc::from_json_bytes(a).map_err(|_| Error::Json("malformed document"))?;
+      Ok(da.as_ref().cmp(&rb))
+    }
+    (None, None) => {
+      let da = JsonbDoc::from_json_bytes(a).map_err(|_| Error::Json("malformed document"))?;
+      let db = JsonbDoc::from_json_bytes(b).map_err(|_| Error::Json("malformed document"))?;
+      Ok(da.as_ref().cmp(&db.as_ref()))
+    }
+  }
+}
+
+/// Casts to `inet` or `cidr`.
+fn cast_to_inet(value: Datum<'_>) -> Result<Datum<'static>> {
+  match value {
+    Datum::Inet(value) => Ok(Datum::Inet(value)),
+    Datum::Text(raw) => IpNet::from_str(raw.trim())
+      .map(Datum::Inet)
+      .map_err(|_| Error::NumericInvalid("invalid network address")),
+    other => Err(Error::TypeMismatch {
+      expected: "inet",
+      actual: type_name(other),
+    }),
+  }
+}
+
+/// Extracts text from a datum.
+pub(crate) fn as_text<'a>(datum: Datum<'a>) -> Result<&'a str> {
+  match datum {
+    Datum::Text(value) => Ok(value),
+    other => Err(Error::TypeMismatch {
+      expected: "text",
+      actual: type_name(other),
+    }),
+  }
+}
+
+/// Extracts an `i64` from an integer datum.
+pub(crate) fn as_i64(datum: Datum<'_>) -> Result<i64> {
+  if let Some(value) = signed_value(datum) {
+    return i64::try_from(value).map_err(|_| out_of_range());
+  }
+  if let Some(value) = unsigned_value(datum) {
+    return i64::try_from(value).map_err(|_| out_of_range());
+  }
+  Err(Error::TypeMismatch {
+    expected: "integer",
+    actual: type_name(datum),
+  })
+}
+
+/// Extracts an `f64` from a numeric datum.
+pub(crate) fn as_f64(datum: Datum<'_>) -> Result<f64> {
+  if is_numeric(datum) {
+    return numeric_as_f64(datum);
+  }
+  Err(Error::TypeMismatch {
+    expected: "numeric",
+    actual: type_name(datum),
+  })
+}
+
+/// Parses PostgreSQL date, timestamp and RFC 3339 text.
+fn parse_timestamp_text(raw: &str) -> Result<jiff::Timestamp> {
+  let trimmed = raw.trim();
+  if let Ok(stamp) = Timestamp::from_str(trimmed) {
+    return Ok(stamp);
+  }
+  let spaced = trimmed.split_once(' ').map(|(date, time)| {
+    let mut joined = String::with_capacity(trimmed.len());
+    joined.push_str(date);
+    joined.push('T');
+    joined.push_str(time);
+    joined
+  });
+  if let Some(spaced) = &spaced
+    && let Ok(stamp) = Timestamp::from_str(spaced)
+  {
+    return Ok(stamp);
+  }
+  if let Ok(datetime) = CivilDateTime::from_str(trimmed) {
+    return Ok(datetime.to_zoned_datetime(TimeZone::UTC)?.timestamp());
+  }
+  if let Some(spaced) = &spaced
+    && let Ok(datetime) = CivilDateTime::from_str(spaced)
+  {
+    return Ok(datetime.to_zoned_datetime(TimeZone::UTC)?.timestamp());
+  }
+  if let Ok(date) = CivilDate::from_str(trimmed) {
+    return Ok(date.to_zoned_datetime(TimeZone::UTC)?.timestamp());
+  }
+  Err(Error::NumericInvalid("invalid timestamp text"))
+}
+
+/// Converts days since the Unix epoch into a UTC midnight `Timestamp`.
+fn date_to_timestamp(days: i32) -> Result<jiff::Timestamp> {
+  let micros = i64::from(days)
+    .checked_mul(MICROS_PER_DAY)
+    .ok_or(Error::NumericOutOfRange("timestamp"))?;
+  timestamp_from_micros(micros)
+}
+
+/// Casts to `date` (days since the Unix epoch, matching PostgreSQL wire/storage conventions).
+fn cast_to_date(value: Datum<'_>) -> Result<Datum<'static>> {
+  match value {
+    Datum::Date(days) => Ok(Datum::Date(days)),
+    other => {
+      let stamp = cast_to_timestamp(other)?;
+      let days = stamp.as_microsecond().div_euclid(MICROS_PER_DAY);
+      let days = i32::try_from(days).map_err(|_| Error::NumericOutOfRange("date"))?;
+      Ok(Datum::Date(days))
+    }
+  }
+}
+
+/// Casts to `time` (microseconds since midnight).
+fn cast_to_time(value: Datum<'_>) -> Result<Datum<'static>> {
+  if let Datum::Time(micros) = value {
+    return Ok(Datum::Time(micros));
+  }
+  if let Datum::Text(raw) = value
+    && let Ok(parsed) = CivilTime::from_str(raw.trim())
+  {
+    let micros = i64::from(parsed.hour()) * 3_600_000_000
+      + i64::from(parsed.minute()) * 60_000_000
+      + i64::from(parsed.second()) * 1_000_000
+      + i64::from(parsed.subsec_nanosecond() / 1_000);
+    return Ok(Datum::Time(micros));
+  }
+  let stamp = cast_to_timestamp(value)?;
+  Ok(Datum::Time(
+    stamp.as_microsecond().rem_euclid(MICROS_PER_DAY),
+  ))
+}
+
+/// Casts to `timestamp`.
+fn cast_to_timestamp(value: Datum<'_>) -> Result<jiff::Timestamp> {
+  match value {
+    Datum::Timestamp(value) => Ok(value),
+    Datum::Date(days) => date_to_timestamp(days),
+    Datum::Text(raw) => parse_timestamp_text(raw),
+    Datum::Int8(micros) => timestamp_from_micros(micros),
+    Datum::Numeric(numeric) => {
+      let micros = i64::try_from(numeric_to_i128(numeric)?)
+        .map_err(|_| Error::NumericOutOfRange("timestamp"))?;
+      timestamp_from_micros(micros)
+    }
+    other => Err(Error::TypeMismatch {
+      expected: "timestamp",
+      actual: type_name(other),
+    }),
+  }
+}

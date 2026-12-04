@@ -1,0 +1,279 @@
+//! Executor failures and their PostgreSQL 19 diagnostics.
+
+use core::result;
+
+use anydb_base::{
+  PgDiag, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT,
+  TimeoutKind,
+};
+use anydb_kv::KvError;
+use anydb_store::{Error as AnyDbStoreError, TxnStateTag};
+use thiserror::Error;
+
+/// `cardinality_violation`.
+pub const SQLSTATE_CARDINALITY_VIOLATION: &str = "21000";
+/// `unique_violation`.
+pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
+/// `read_only_sql_transaction`.
+pub const SQLSTATE_READ_ONLY_TXN: &str = "25006";
+/// `undefined_column`.
+pub const SQLSTATE_UNDEFINED_COLUMN: &str = "42703";
+
+/// Result alias carrying [`Error`].
+pub type Result<T> = result::Result<T, Error>;
+
+/// Failure raised while building or pulling an execution pipeline.
+#[derive(Debug, Error)]
+pub enum Error {
+  /// A shared base-layer failure.
+  #[error(transparent)]
+  Base(#[from] anydb_base::Error),
+
+  /// A plan or binder failure.
+  #[error(transparent)]
+  Plan(#[from] anydb_plan::Error),
+
+  /// A table-store or transaction failure.
+  #[error(transparent)]
+  Store(#[from] anydb_store::Error),
+
+  /// A TiKV client failure.
+  #[error(transparent)]
+  Kv(#[from] anydb_kv::KvError),
+
+  /// A scalar expression failure.
+  #[error(transparent)]
+  Expr(#[from] anydb_expr::Error),
+
+  /// A Fory frame failure.
+  #[error(transparent)]
+  Fory(#[from] anydb_fory::Error),
+
+  /// An asynchronous file-system failure.
+  #[error(transparent)]
+  Io(#[from] hio::IoError),
+
+  /// An auto-increment allocation failure.
+  #[error(transparent)]
+  AutoId(#[from] anydb_autoid::AutoIdErr),
+
+  /// A virtual system-view scan failure.
+  #[error(transparent)]
+  SysView(#[from] anydb_sysview::Error),
+
+  /// A secondary-index encoding or decoding failure.
+  #[error(transparent)]
+  Index(#[from] anydb_index::Error),
+
+  /// A diagnostic raised by an extension plugin or native C function.
+  #[error("{}", .0.message)]
+  Pg(Box<PgDiag>),
+
+  /// The transaction is in PostgreSQL state `'E'`.
+  #[error("current transaction is aborted, commands ignored until end of transaction block")]
+  InFailedTransaction,
+
+  /// The request was cancelled through its abort token.
+  #[error("canceling statement due to user request")]
+  Canceled,
+
+  /// A statement or transaction deadline fired.
+  #[error("{0}")]
+  Timeout(TimeoutKind),
+
+  /// The statement exceeded its memory budget and cannot spill.
+  #[error("work_mem exceeded and spill is unavailable")]
+  WorkMemExceeded,
+
+  /// A conflicting row was touched twice by one `ON CONFLICT DO SELECT`.
+  #[error("ON CONFLICT DO SELECT command cannot affect row a second time")]
+  DuplicateConflictRow,
+
+  /// One target row was matched by more than one `MERGE` source row.
+  #[error("MERGE command cannot affect row a second time")]
+  MultipleMergeMatch,
+
+  /// One target row was matched by more than one `UPDATE` source row.
+  #[error("UPDATE command cannot affect row a second time")]
+  MultipleUpdateMatch,
+
+  /// A persisted or transported statistics payload is malformed.
+  #[error("corrupt analyze payload: {0}")]
+  Analyze(&'static str),
+
+  /// A write was rejected by the tenant or database ceiling.
+  #[error("requested limit exceeds the tenant ceiling")]
+  LimitExceedsTenant,
+
+  /// A write was attempted against a read-only tier.
+  #[error("cannot execute write on a read-only tier")]
+  ReadOnlyTier,
+
+  /// A duplicate key reached a unique constraint without `ON CONFLICT`.
+  #[error("duplicate key value violates unique constraint")]
+  DuplicateKey,
+
+  /// A new row failed a row-security `WITH CHECK` policy.
+  #[error("new row violates row-level security policy")]
+  PolicyViolation,
+
+  /// The feature is not compiled into this build.
+  #[error("feature not supported: {0}")]
+  Unsupported(&'static str),
+
+  /// The plan referenced a slot the executor cannot resolve.
+  #[error("unresolved execution slot: {0}")]
+  UnresolvedSlot(&'static str),
+
+  /// A spill run is malformed.
+  #[error("corrupt spill run: {0}")]
+  CorruptSpill(&'static str),
+
+  /// A row does not match the declared output schema.
+  #[error("row width does not match the output schema")]
+  RowWidth,
+
+  /// A grouping set or window frame is invalid.
+  #[error("invalid execution parameter: {0}")]
+  Invalid(&'static str),
+
+  /// Scalar subquery or cardinality constraint saw more than one row (`21000`).
+  #[error("{0}")]
+  CardinalityViolation(&'static str),
+
+  /// Negative `LIMIT` (`2201W`).
+  #[error("{0}")]
+  InvalidLimit(&'static str),
+
+  /// Negative `OFFSET` (`2201X`).
+  #[error("{0}")]
+  InvalidOffset(&'static str),
+
+  /// Invalid positive argument such as `NTILE(<= 0)` (`22014`).
+  #[error("{0}")]
+  InvalidArgument(&'static str),
+
+  /// Negative window frame preceding/following offset (`22013`).
+  #[error("{0}")]
+  InvalidWindowFrame(&'static str),
+}
+
+impl Error {
+  /// PostgreSQL SQLSTATE exposed by the server layer.
+  pub fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::Base(err) => err.sqlstate(),
+      Self::Plan(err) => err.sqlstate(),
+      Self::Store(err) => err.sqlstate(),
+      Self::Kv(err) => match err {
+        KvError::Timeout(kind) => kind.sqlstate(),
+        _ => anydb_base::SQLSTATE_DATA_EXCEPTION,
+      },
+      Self::Expr(err) => err.sqlstate(),
+      Self::SysView(err) => err.sqlstate(),
+      Self::Index(err) => err.sqlstate(),
+      Self::AutoId(_)
+      | Self::WorkMemExceeded
+      | Self::Invalid(_)
+      | Self::CorruptSpill(_)
+      | Self::Analyze(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
+      Self::Io(_) => anydb_base::SQLSTATE_IO_ERROR,
+      Self::Fory(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
+      Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,
+      Self::Canceled => SQLSTATE_QUERY_CANCELED,
+      Self::Timeout(kind) => kind.sqlstate(),
+      Self::DuplicateConflictRow
+      | Self::MultipleMergeMatch
+      | Self::MultipleUpdateMatch
+      | Self::CardinalityViolation(_) => SQLSTATE_CARDINALITY_VIOLATION,
+      Self::InvalidLimit(_) => "2201W",
+      Self::InvalidOffset(_) => "2201X",
+      Self::InvalidArgument(_) => "22014",
+      Self::InvalidWindowFrame(_) => "22013",
+      Self::PolicyViolation => anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::LimitExceedsTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,
+      Self::DuplicateKey => SQLSTATE_UNIQUE_VIOLATION,
+      Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::UnresolvedSlot(_) => SQLSTATE_UNDEFINED_COLUMN,
+      Self::RowWidth => anydb_base::SQLSTATE_DATATYPE_MISMATCH,
+      Self::Pg(diag) => Box::leak(String::from(diag.sqlstate).into_boxed_str()),
+    }
+  }
+
+  /// Builds the wire diagnostic carrying the exact PostgreSQL fields.
+  pub fn to_pg_diag(&self) -> PgDiag {
+    if let Self::Pg(diag) = self {
+      return (**diag).clone();
+    }
+    let diag = PgDiag::new(self.sqlstate(), self.to_string());
+    match self {
+      Self::LimitExceedsTenant => diag.with_hint("Use RESET to inherit the tenant limit."),
+      Self::Timeout(kind @ TimeoutKind::Transaction) => diag.with_detail(kind.message()),
+      _ => diag,
+    }
+  }
+
+  /// Whether the whole transaction may be retried.
+  pub fn is_retryable(&self) -> bool {
+    match self {
+      Self::Store(err) => err.is_retryable(),
+      Self::Kv(err) => matches!(err, KvError::Conflict | KvError::Deadlock),
+      _ => false,
+    }
+  }
+
+  /// Whether the timeout belongs to the transaction rather than one statement.
+  pub fn is_transaction_timeout(&self) -> bool {
+    matches!(self, Self::Timeout(TimeoutKind::Transaction))
+      || matches!(self, Self::Kv(KvError::Timeout(TimeoutKind::Transaction)))
+  }
+
+  /// Rejects every statement except `ROLLBACK` while the transaction is `'E'`.
+  pub fn ensure_active(state: anydb_store::TxnStateTag) -> Result<()> {
+    match state {
+      TxnStateTag::Failed => Err(Self::InFailedTransaction),
+      TxnStateTag::Idle | TxnStateTag::Active => Ok(()),
+    }
+  }
+
+  /// Maps `'T'`/`'I'`/`'E'` directly, defaulting unknown characters to `'I'`.
+  pub fn from_state_char(state: char) -> Result<()> {
+    match state {
+      'E' => Err(Self::InFailedTransaction),
+      'T' | 'I' => Ok(()),
+      _ => Err(Self::Unsupported("unknown transaction state")),
+    }
+  }
+
+  /// Aborted-state error used by callers that only hold a tag.
+  pub fn aborted_txn() -> Self {
+    Self::InFailedTransaction
+  }
+
+  /// Active-transaction error used when a statement needs an open transaction.
+  pub fn missing_txn() -> Self {
+    Self::Store(AnyDbStoreError::NotActive)
+  }
+
+  /// SQLSTATE of the aborted-state guard.
+  pub const fn aborted_sqlstate() -> &'static str {
+    SQLSTATE_IN_FAILED_TXN
+  }
+
+  /// SQLSTATE of an explicit cancellation.
+  pub const fn cancel_sqlstate() -> &'static str {
+    SQLSTATE_QUERY_CANCELED
+  }
+
+  /// SQLSTATE of a transaction timeout.
+  pub const fn txn_timeout_sqlstate() -> &'static str {
+    SQLSTATE_TRANSACTION_TIMEOUT
+  }
+
+  /// SQLSTATE used when a statement is not allowed to run now.
+  pub const fn active_txn_sqlstate() -> &'static str {
+    SQLSTATE_ACTIVE_SQL_TXN
+  }
+}

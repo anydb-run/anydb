@@ -1,0 +1,326 @@
+//! Per-core execution context: deadlines, cancellation, accounting and portal
+//! suspension.
+
+use core::{future::Future, mem::take};
+use std::time::Instant;
+
+use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind};
+use anydb_kv::RpcUsage;
+use hio::{Either, rt::tuning::SchedGroup, sync::AbortToken, time::timeout_at};
+use ihash::HashMap;
+
+use crate::{
+  chunk::{DataChunk, DataRow},
+  error::{Error, Result},
+};
+
+/// One tenant-database usage bucket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageDelta {
+  /// Monotonic on-CPU microseconds spent in SQL execution.
+  pub sql_cpu_us: u64,
+  /// TiKV wall-clock CPU microseconds attributed by `ExecDetailsV2`.
+  pub tikv_cpu_us: u64,
+  /// Keys scanned or written by TiKV.
+  pub processed_key_cnt: u64,
+  /// Bytes read from TiKV.
+  pub processed_byte_cnt: u64,
+  /// Bytes written to TiKV.
+  pub write_byte_cnt: u64,
+}
+
+impl UsageDelta {
+  /// Adds another bucket into this one.
+  pub fn add(&mut self, other: Self) {
+    self.sql_cpu_us = self.sql_cpu_us.saturating_add(other.sql_cpu_us);
+    self.tikv_cpu_us = self.tikv_cpu_us.saturating_add(other.tikv_cpu_us);
+    self.processed_key_cnt = self
+      .processed_key_cnt
+      .saturating_add(other.processed_key_cnt);
+    self.processed_byte_cnt = self
+      .processed_byte_cnt
+      .saturating_add(other.processed_byte_cnt);
+    self.write_byte_cnt = self.write_byte_cnt.saturating_add(other.write_byte_cnt);
+  }
+
+  /// Whether the bucket records no usage.
+  pub const fn is_zero(self) -> bool {
+    self.sql_cpu_us == 0
+      && self.tikv_cpu_us == 0
+      && self.processed_key_cnt == 0
+      && self.processed_byte_cnt == 0
+      && self.write_byte_cnt == 0
+  }
+}
+
+/// Core-local usage accumulator committed when the transaction ends.
+#[derive(Debug, Default)]
+pub struct UsageAccumulator {
+  bucket: HashMap<(TenantId, DatabaseId), UsageDelta>,
+  pending: UsageDelta,
+}
+
+impl UsageAccumulator {
+  /// Creates an empty accumulator.
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Records one SQL CPU slice.
+  pub fn record_sql_cpu(&mut self, elapsed_us: u64) {
+    self.pending.sql_cpu_us = self.pending.sql_cpu_us.saturating_add(elapsed_us);
+  }
+
+  /// Folds one TiKV response, skipping internal statistics traffic.
+  pub fn record_rpc(&mut self, usage: RpcUsage, request_source: Option<&str>) {
+    if anydb_kv::is_internal(request_source) {
+      return;
+    }
+    let cpu_us = usage.tikv_cpu_ns / 1_000;
+    self.pending.tikv_cpu_us = self.pending.tikv_cpu_us.saturating_add(cpu_us);
+    self.pending.processed_key_cnt = self
+      .pending
+      .processed_key_cnt
+      .saturating_add(usage.processed_key_cnt);
+    self.pending.processed_byte_cnt = self
+      .pending
+      .processed_byte_cnt
+      .saturating_add(usage.processed_byte_cnt);
+    self.pending.write_byte_cnt = self
+      .pending
+      .write_byte_cnt
+      .saturating_add(usage.write_byte_cnt);
+  }
+
+  /// Commits the pending slice into one tenant-database bucket.
+  pub fn commit(&mut self, tenant: TenantId, db: DatabaseId) -> UsageDelta {
+    let delta = take(&mut self.pending);
+    if !delta.is_zero() {
+      let entry = self.bucket.entry((tenant, db)).or_default();
+      entry.add(delta);
+    }
+    delta
+  }
+
+  /// Reads one committed bucket.
+  pub fn bucket(&self, tenant: TenantId, db: DatabaseId) -> UsageDelta {
+    self.bucket.get(&(tenant, db)).copied().unwrap_or_default()
+  }
+
+  /// Number of tenant-database buckets.
+  pub fn bucket_cnt(&self) -> usize {
+    self.bucket.len()
+  }
+
+  /// Uncommitted usage of the current statement.
+  pub const fn pending(&self) -> UsageDelta {
+    self.pending
+  }
+}
+
+/// Pull-time state shared by every executor of one statement.
+pub struct ExecContext {
+  /// Deadlines of the running statement, transaction and lock wait.
+  pub budget: TimeoutBudget,
+  /// Cooperative cancellation source of the session.
+  pub abort: Option<AbortToken>,
+  /// Scheduling weight class of this statement.
+  pub group: SchedGroup,
+  /// Memory budget of one operator, in bytes.
+  pub work_mem: usize,
+  /// Tenant whose usage this statement accrues.
+  pub tenant_id: TenantId,
+  /// Database whose usage this statement accrues.
+  pub db_id: DatabaseId,
+  /// Core-local usage accumulator.
+  pub usage: UsageAccumulator,
+  /// Rows the extended-protocol portal may still emit.
+  pub max_row: Option<usize>,
+  /// Rows already emitted through the portal.
+  pub emitted_row: usize,
+  /// Whether the portal stopped because `max_row` was reached.
+  pub suspended: bool,
+  /// Rows produced but not yet exposed by a suspended portal.
+  pub portal_buffer: Option<DataChunk>,
+}
+
+impl ExecContext {
+  /// Builds a context with no deadline and OLTP scheduling.
+  pub fn new(budget: TimeoutBudget) -> Self {
+    Self {
+      budget,
+      abort: None,
+      group: SchedGroup::default(),
+      work_mem: 64 * 1024 * 1024,
+      tenant_id: TenantId::new(0),
+      db_id: DatabaseId::new(0),
+      usage: UsageAccumulator::new(),
+      max_row: None,
+      emitted_row: 0,
+      suspended: false,
+      portal_buffer: None,
+    }
+  }
+
+  /// Attaches a cancellation token.
+  pub fn with_abort(mut self, abort: AbortToken) -> Self {
+    self.abort = Some(abort);
+    self
+  }
+
+  /// Selects the scheduling weight class.
+  pub const fn with_group(mut self, group: SchedGroup) -> Self {
+    self.group = group;
+    self
+  }
+
+  /// Replaces the per-operator memory budget.
+  pub const fn with_work_mem(mut self, work_mem: usize) -> Self {
+    self.work_mem = work_mem;
+    self
+  }
+
+  /// Binds the billing identity.
+  pub const fn with_identity(mut self, tenant: TenantId, db: DatabaseId) -> Self {
+    self.tenant_id = tenant;
+    self.db_id = db;
+    self
+  }
+
+  /// Enables portal suspension at `max_row`.
+  pub const fn with_max_row(mut self, max_row: Option<usize>) -> Self {
+    self.max_row = max_row;
+    self
+  }
+
+  /// Cooperative checkpoint before every batch or storage await.
+  ///
+  /// Cancellation wins over an expired deadline, matching PostgreSQL's
+  /// `CancelRequest` handling, and a preemption slice boundary yields exactly
+  /// once so a large query cannot starve its core.
+  pub async fn checkpoint(&mut self) -> Result<()> {
+    if let Some(token) = &self.abort
+      && token.is_aborted()
+    {
+      return Err(Error::Canceled);
+    }
+    if let Some(kind) = self.budget.expired_kind(Instant::now()) {
+      return Err(Error::Timeout(kind));
+    }
+    if hio::need_preempt() {
+      hio::maybe_yield().await;
+    }
+    Ok(())
+  }
+
+  /// Races one future against the abort token.
+  pub async fn race_abort<F: Future>(&self, fut: F) -> Result<F::Output> {
+    match &self.abort {
+      Some(token) => match hio::select(token.aborted(), fut).await {
+        Either::Left(()) => Err(Error::Canceled),
+        Either::Right(value) => Ok(value),
+      },
+      None => Ok(fut.await),
+    }
+  }
+
+  /// Wraps one storage wait in the effective deadline.
+  pub async fn race_deadline<F: Future>(&mut self, fut: F) -> Result<F::Output> {
+    let Some(deadline) = self.budget.effective_deadline() else {
+      return Ok(fut.await);
+    };
+    match timeout_at(deadline, fut).await {
+      Ok(value) => Ok(value),
+      Err(_) => Err(Error::Timeout(self.timeout_kind())),
+    }
+  }
+
+  /// Races one storage wait against both cancellation and the deadline.
+  ///
+  /// Every TiKV, KV and lock-wait await goes through this entry so a
+  /// `CancelRequest` interrupts the RPC instead of waiting for the round trip.
+  pub async fn race<F: Future>(&mut self, fut: F) -> Result<F::Output> {
+    let budget = self.budget;
+    let abort = self.abort.clone();
+    let guarded = async move {
+      match budget.effective_deadline() {
+        Some(deadline) => match timeout_at(deadline, fut).await {
+          Ok(value) => Ok(value),
+          Err(_) => Err(Error::Timeout(
+            budget
+              .expired_kind(Instant::now())
+              .unwrap_or(TimeoutKind::Statement),
+          )),
+        },
+        None => Ok(fut.await),
+      }
+    };
+    match abort {
+      Some(token) => match hio::select(token.aborted(), guarded).await {
+        Either::Left(()) => Err(Error::Canceled),
+        Either::Right(value) => value,
+      },
+      None => guarded.await,
+    }
+  }
+
+  /// Timeout family that owns the current failure.
+  pub fn timeout_kind(&self) -> TimeoutKind {
+    self
+      .budget
+      .expired_kind(Instant::now())
+      .unwrap_or(TimeoutKind::Statement)
+  }
+
+  /// Applies extended-protocol `max_row` to one input batch.
+  ///
+  /// Returns the rows the portal may expose and whether the portal suspended.
+  pub fn apply_portal(&mut self, mut chunk: DataChunk) -> (DataChunk, bool) {
+    let Some(max_row) = self.max_row else {
+      self.emitted_row = self.emitted_row.saturating_add(chunk.row_len());
+      return (chunk, false);
+    };
+    if self.suspended {
+      return (DataChunk::new(chunk.col_ty), true);
+    }
+    let remaining = max_row.saturating_sub(self.emitted_row);
+    if chunk.row_len() > remaining {
+      let head = chunk.split_off_front(remaining).ok().flatten();
+      self.portal_buffer = Some(chunk);
+      self.emitted_row = self.emitted_row.saturating_add(remaining);
+      self.suspended = true;
+      let col_ty = self
+        .portal_buffer
+        .as_ref()
+        .map_or_else(Vec::new, |buffer| buffer.col_ty.clone());
+      return (head.unwrap_or_else(|| DataChunk::new(col_ty)), true);
+    }
+    self.emitted_row = self.emitted_row.saturating_add(chunk.row_len());
+    (chunk, false)
+  }
+
+  /// Resumes a suspended portal with a fresh row allowance.
+  pub const fn resume(&mut self, max_row: Option<usize>) {
+    self.max_row = max_row;
+    self.emitted_row = 0;
+    self.suspended = false;
+  }
+
+  /// Takes rows buffered by a previous portal truncation.
+  pub fn take_portal_buffer(&mut self) -> Option<DataChunk> {
+    self.portal_buffer.take()
+  }
+
+  /// Converts a raw row batch into a batch under `col_ty`.
+  pub fn chunk_from_row_li(
+    col_ty: Vec<anydb_base::SqlType>,
+    row_li: Vec<DataRow>,
+  ) -> Result<DataChunk> {
+    DataChunk::from_row_li(col_ty, row_li)
+  }
+
+  /// Convenience accessor used by operators that only need an owned value.
+  pub fn null_row(col_len: usize) -> DataRow {
+    vec![OwnedDatum::Null; col_len]
+  }
+}

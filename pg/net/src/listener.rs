@@ -1,0 +1,577 @@
+//! Per-core TCP and Unix-socket listener with PostgreSQL startup negotiation.
+
+use core::time::Duration;
+use std::{net::SocketAddr, path::Path, rc::Rc};
+
+use anydb_net::{
+  CancelReq, IoStream, ListenerCfg, NetConn, NetListener, RawConn, Shutdown, TlsAcceptorSlot,
+  TlsMode,
+};
+use hio::{
+  Either, JoinHandle,
+  buf::{AsyncReadRent, AsyncWriteRent, BufPool, ReadRentExt, WriteRentExt},
+  net::{NetCore, ToSockAddr},
+  select, spawn_local,
+  tcp::TcpStream,
+  time::timeout,
+  uds::UnixStream,
+};
+use hio_trait::{AsDriverSock, NetExtDriver};
+
+use crate::{
+  Frame, PgStream, StartupPacket, StreamCfg,
+  cfg::{MIN_STARTUP_LEN, NetCfg, STARTUP_HEAD_LEN},
+  error::{Error, Result},
+  proto::{
+    CANCEL_PID_LEN, CANCEL_REQUEST_CODE, GSSENC_REQUEST_CODE, MAX_CANCEL_LEN, MAX_NEGOTIATION_STEP,
+    MIN_CANCEL_LEN, NEGOTIATION_LEN, SSL_REQUEST_CODE, STARTUP_CODE, TLS_ACCEPT,
+    TLS_HANDSHAKE_BYTE, TLS_REJECT, split_head,
+  },
+};
+
+/// Accepted connections between two finished-task sweeps.
+///
+/// Sweeping on every accept would scan every live session; sweeping every
+/// `PRUNE_EVERY` accepts keeps the finished handles bounded without turning the
+/// accept loop into a linear pass.
+const PRUNE_EVERY: usize = 64;
+
+/// First packet the peer sent after negotiation.
+pub enum Incoming {
+  /// A regular startup message opens a session.
+  Conn(Box<Conn>),
+  /// A cancel request names a running backend and closes afterwards.
+  Cancel(Box<CancelReq>),
+}
+
+/// An accepted connection with its negotiated transport and first packet.
+pub struct Conn {
+  /// Peer address; `None` for a local socket.
+  pub peer: Option<SocketAddr>,
+  /// Buffered frame channel over the negotiated transport.
+  pub stream: PgStream<IoStream>,
+  /// Reusable scratch buffer for encoding outbound backend messages.
+  pub scratch: Vec<u8>,
+  /// Client SNI hostname captured during TLS negotiation, if any.
+  sni: Option<Box<str>>,
+}
+
+impl Conn {
+  /// Client SNI hostname captured during the TLS handshake, if any.
+  #[inline]
+  pub fn sni_host(&self) -> Option<&str> {
+    self.sni.as_deref()
+  }
+
+  /// Takes ownership of the captured TLS SNI hostname, if any.
+  #[inline]
+  pub fn take_sni(&mut self) -> Option<Box<str>> {
+    self.sni.take()
+  }
+
+  /// Waits until a read would make progress without consuming socket bytes.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the readiness or idle-timeout failures of [`PgStream::wait_readable`].
+  pub async fn wait_readable(&mut self) -> Result<()> {
+    self.stream.wait_readable().await
+  }
+
+  /// Reads the startup packet whose first eight bytes are already buffered.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the framing and transport failures of the channel.
+  pub async fn read_startup(&mut self) -> Result<StartupPacket<'_>> {
+    self.stream.read_startup().await
+  }
+
+  /// Reads the next typed frame.
+  ///
+  /// A plain TCP connection primes the read with one managed receive.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the framing and transport failures of the channel.
+  pub async fn read_frame(&mut self) -> Result<Option<Frame<'_>>> {
+    self.stream.read_frame_managed().await
+  }
+
+  /// Completes reading one typed frame after [`Self::wait_readable`] succeeded.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the framing and transport failures of the channel.
+  pub async fn read_frame_ready(&mut self) -> Result<Option<Frame<'_>>> {
+    self.stream.read_frame_ready_managed().await
+  }
+
+  /// Dehydrates this idle connection into its transport and TLS state.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::IdleWouldBlock`] while the channel still buffers bytes.
+  pub fn into_idle(self) -> Result<crate::IdleState> {
+    self.stream.into_idle()
+  }
+
+  /// Rebuilds a connection from a dehydrated channel.
+  pub fn from_idle(peer: Option<SocketAddr>, parts: crate::IdleState) -> Self {
+    Self {
+      peer,
+      stream: PgStream::from_idle(parts),
+      scratch: Vec::new(),
+      sni: None,
+    }
+  }
+
+  /// Queues one frame, flushing at the batch threshold.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the framing and transport failures of the channel.
+  pub async fn write_frame(&mut self, tag: u8, body: &[u8]) -> Result<()> {
+    self.stream.write_frame(tag, body).await
+  }
+
+  /// Writes every queued frame.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the transport failure of the flush.
+  pub async fn flush(&mut self) -> Result<()> {
+    self.stream.flush().await
+  }
+
+  /// Flushes queued frames and half-closes the transport.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the flush and shutdown failures.
+  pub async fn shutdown(&mut self) -> Result<()> {
+    self.stream.shutdown().await
+  }
+}
+
+/// Bound TCP or Unix-socket listener for one hio core.
+///
+/// Every core of an `hio` `mode = "each"` runtime builds its own listener on
+/// the same TCP address through [`TcpListener::bind_reused`]. The kernel spreads
+/// accepted connections across the per-core queues, so a connection never
+/// leaves the core that accepted it.
+pub struct Listener {
+  /// Protocol-agnostic per-core listener.
+  inner: NetListener,
+  /// Listener and session tuning.
+  cfg: NetCfg,
+}
+
+/// Pieces one accepted connection needs after the accept.
+#[derive(Clone)]
+struct AcceptCtx {
+  /// Server TLS configuration, if any.
+  tls: Option<TlsAcceptorSlot>,
+  /// Transport security actually enforced.
+  mode: TlsMode,
+  /// Startup negotiation deadline.
+  deadline: Option<Duration>,
+  /// Frame channel tuning.
+  stream: StreamCfg,
+  /// Per-core pool the frame channel leases from.
+  pool: Rc<BufPool>,
+}
+
+impl Listener {
+  /// Converts [`NetCfg`] socket options into [`ListenerCfg`].
+  const fn listener_cfg(cfg: &NetCfg) -> ListenerCfg {
+    ListenerCfg {
+      nodelay: cfg.nodelay,
+      tcp_defer_accept: cfg.tcp_defer_accept,
+      keep_alive: cfg.keep_alive,
+      tcp_user_timeout: cfg.tcp_user_timeout,
+    }
+  }
+
+  /// Binds and listens on the calling core with address and port reuse.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the bind, listen or address resolution failure.
+  pub fn bind_tcp(core: NetCore, addr: impl ToSockAddr, cfg: NetCfg) -> Result<Self> {
+    let inner = NetListener::bind_tcp(core, addr, Self::listener_cfg(&cfg))?;
+    Ok(Self { inner, cfg })
+  }
+
+  /// Binds a Unix domain socket on the calling core.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the bind or listen failure, including the refusal to reclaim a
+  /// live endpoint at `path`.
+  pub fn bind_uds(core: NetCore, path: impl AsRef<Path>, cfg: NetCfg) -> Result<Self> {
+    let inner = NetListener::bind_uds(core, path, Self::listener_cfg(&cfg))?;
+    Ok(Self { inner, cfg })
+  }
+
+  /// TCP address the listener is bound to.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::NotTcp`] for a local-socket listener and forwards the
+  /// driver lookup failure.
+  pub fn tcp_addr(&self) -> Result<SocketAddr> {
+    Ok(self.inner.tcp_addr()?)
+  }
+
+  /// Path of a local-socket listener, or `None` for a TCP listener.
+  #[inline]
+  pub fn uds_path(&self) -> Option<&Path> {
+    self.inner.uds_path()
+  }
+
+  /// Accepts one connection and completes startup negotiation.
+  ///
+  /// A plaintext `SSLRequest` is answered with `S` and upgraded through the
+  /// configured [`TlsAcceptorSlot`]; without a configuration it is answered
+  /// with `N` and the connection continues in plaintext. `GSSENCRequest` is
+  /// always declined, and a plaintext startup message needs no extra round
+  /// trip.
+  ///
+  /// # Errors
+  ///
+  /// Returns the accept failure, a protocol rejection, the TLS handshake
+  /// failure, or [`Error::StartupTimeout`].
+  pub async fn accept(&self) -> Result<Incoming> {
+    let raw = self.inner.accept_raw().await?;
+    handshake(raw, self.ctx()).await
+  }
+
+  /// Accepts connections and runs `handler` inline on this core.
+  ///
+  /// A handler failure or a failed startup negotiation closes only that
+  /// connection and the loop keeps accepting, so a probe that connects and
+  /// disconnects cannot take the listener down. After the shutdown latch is
+  /// hit the loop stops accepting, and an in-flight handler always finishes
+  /// before the listener returns.
+  ///
+  /// # Errors
+  ///
+  /// Returns only the accept failure.
+  pub async fn serve<F>(self, stop: Shutdown, mut handler: F) -> Result<()>
+  where
+    F: AsyncFnMut(Conn) -> Result<()>,
+  {
+    loop {
+      if stop.hit() {
+        break;
+      }
+      match select(self.inner.accept_raw(), stop.wait()).await {
+        Either::Right(()) => break,
+        Either::Left(Ok(raw)) => {
+          if stop.hit() {
+            break;
+          }
+          match handshake(raw, self.ctx()).await {
+            Ok(Incoming::Conn(conn)) => {
+              let _ = handler(*conn).await;
+            }
+            Ok(Incoming::Cancel(req)) => self.route_cancel(req),
+            Err(_) => {}
+          }
+        }
+        Either::Left(Err(err)) => return Err(err.into()),
+      }
+    }
+    Ok(())
+  }
+
+  /// Accepts connections and spawns one local task per session.
+  ///
+  /// Startup negotiation and the handler both run in the spawned task, so a
+  /// slow handshake never delays the accept loop. On shutdown, and also on an
+  /// accept failure, the loop stops accepting and awaits every in-flight
+  /// session before returning, which is the ordered drain the server layer
+  /// needs before it closes shared resources.
+  ///
+  /// # Errors
+  ///
+  /// Returns the accept failure after the drain. Session failures stay with
+  /// their task.
+  pub async fn serve_concurrent<F>(self, stop: Shutdown, handler: F) -> Result<()>
+  where
+    F: AsyncFn(Conn) -> Result<()> + 'static,
+  {
+    let handler = Rc::new(handler);
+    let mut task_li: Vec<JoinHandle<Result<()>>> = Vec::new();
+    let mut accepted = 0usize;
+    loop {
+      if stop.hit() {
+        break;
+      }
+      match select(self.inner.accept_raw(), stop.wait()).await {
+        Either::Right(()) => break,
+        Either::Left(Ok(raw)) => {
+          if stop.hit() {
+            break;
+          }
+          let ctx = self.ctx();
+          let cancel = self.cfg.cancel.clone();
+          let task = Rc::clone(&handler);
+          task_li.push(spawn_local(async move {
+            match handshake(raw, ctx).await? {
+              Incoming::Cancel(req) => {
+                if let Some(hub) = cancel {
+                  hub.route(&req);
+                }
+                Ok(())
+              }
+              Incoming::Conn(conn) => (*task)(*conn).await,
+            }
+          }));
+          accepted = accepted.wrapping_add(1);
+          if accepted.is_multiple_of(PRUNE_EVERY) {
+            task_li.retain(|task| !task.is_finished());
+          }
+        }
+        Either::Left(Err(err)) => {
+          for task in task_li {
+            let _ = task.await;
+          }
+          return Err(err.into());
+        }
+      }
+    }
+    for task in task_li {
+      let _ = task.await;
+    }
+    Ok(())
+  }
+
+  /// Closes the listener and awaits the driver completion.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the close failure.
+  pub async fn close(self) -> Result<()> {
+    Ok(self.inner.close().await?)
+  }
+
+  /// Builds the negotiation context of one accepted connection.
+  fn ctx(&self) -> AcceptCtx {
+    AcceptCtx {
+      tls: self.cfg.tls.clone(),
+      mode: self.cfg.effective_tls_mode(),
+      deadline: self.cfg.startup_timeout,
+      stream: self.cfg.stream,
+      pool: Rc::clone(self.inner.pool()),
+    }
+  }
+
+  /// Routes one cancel request to the core that owns its pid.
+  fn route_cancel(&self, req: Box<CancelReq>) {
+    match &self.cfg.cancel {
+      Some(hub) if hub.route(&req) => {}
+      Some(_) => log::debug!("anydb_pg_net: cancel inbox for pid {} is closed", req.pid),
+      None => log::debug!("anydb_pg_net: cancel request for pid {} dropped", req.pid),
+    }
+  }
+}
+
+/// Runs startup negotiation with the configured deadline.
+///
+/// Cancelling this future closes the fresh stream, which is safe because no
+/// application bytes have been buffered yet.
+async fn handshake(raw: RawConn, ctx: AcceptCtx) -> Result<Incoming> {
+  match ctx.deadline {
+    Some(deadline) => match timeout(deadline, negotiate(raw, &ctx)).await {
+      Ok(res) => res,
+      Err(_) => Err(Error::StartupTimeout),
+    },
+    None => negotiate(raw, &ctx).await,
+  }
+}
+
+/// Dispatches negotiation on the accepted address family.
+async fn negotiate(raw: RawConn, ctx: &AcceptCtx) -> Result<Incoming> {
+  match raw {
+    RawConn::Tcp(stream, peer) => negotiate_tcp(stream, peer, ctx).await,
+    RawConn::Uds(stream) => negotiate_uds(stream, ctx).await,
+  }
+}
+
+/// Runs PostgreSQL startup negotiation over a fresh TCP stream.
+async fn negotiate_tcp(
+  mut stream: TcpStream,
+  peer: SocketAddr,
+  ctx: &AcceptCtx,
+) -> Result<Incoming> {
+  // A direct-TLS client sends its ClientHello before any PostgreSQL packet.
+  // Peeking leaves the first byte in the socket, so the TLS layer reads it as
+  // part of the handshake and no adapter has to replay it.
+  let (res, peek) = stream
+    .driver()
+    .sock_recv_peek(stream.driver_sock(), vec![0u8; 1])
+    .await;
+  res?;
+  if peek.first() == Some(&TLS_HANDSHAKE_BYTE) {
+    let Some(slot) = ctx.tls.as_ref().filter(|_| ctx.mode != TlsMode::Disabled) else {
+      return Err(Error::TlsUnavailable);
+    };
+    return upgrade_and_read(stream, peer, slot, ctx).await;
+  }
+
+  let mut head = read_head(&mut stream).await?;
+  let mut step = 0usize;
+  loop {
+    let (len, code) = split_head(head);
+    match code {
+      SSL_REQUEST_CODE if len == NEGOTIATION_LEN => {
+        if let Some(slot) = ctx.tls.as_ref().filter(|_| ctx.mode != TlsMode::Disabled) {
+          write_byte(&mut stream, TLS_ACCEPT).await?;
+          return upgrade_and_read(stream, peer, slot, ctx).await;
+        }
+        write_byte(&mut stream, TLS_REJECT).await?;
+      }
+      GSSENC_REQUEST_CODE if len == NEGOTIATION_LEN => {
+        write_byte(&mut stream, TLS_REJECT).await?;
+      }
+      _ => {
+        // A `Require` listener has no plaintext startup path, but a
+        // `CancelRequest` is not a session: PostgreSQL still routes it over
+        // plaintext so a client can cancel a query before it upgrades.
+        if ctx.mode == TlsMode::Require && code != CANCEL_REQUEST_CODE {
+          return Err(Error::TlsRequired);
+        }
+        let kind = classify(&mut stream, head).await?;
+        return Ok(build(
+          IoStream::Tcp(stream),
+          head,
+          kind,
+          Some(peer),
+          None,
+          ctx,
+        ));
+      }
+    }
+    step += 1;
+    if step >= MAX_NEGOTIATION_STEP {
+      return Err(Error::NegotiationLimit);
+    }
+    head = read_head(&mut stream).await?;
+  }
+}
+
+/// Upgrades `stream` to TLS via [`NetConn::upgrade_tls`] and reads the first PG packet.
+async fn upgrade_and_read(
+  stream: TcpStream,
+  peer: SocketAddr,
+  slot: &TlsAcceptorSlot,
+  ctx: &AcceptCtx,
+) -> Result<Incoming> {
+  let mut conn = NetConn::new(Some(peer), IoStream::Tcp(stream), Rc::clone(&ctx.pool))
+    .upgrade_tls(slot)
+    .await?;
+  let head = read_head(&mut conn.io).await?;
+  let kind = classify(&mut conn.io, head).await?;
+  let sni = conn.take_sni();
+  Ok(build(conn.io, head, kind, Some(peer), sni, ctx))
+}
+
+/// Runs startup negotiation over a local socket.
+///
+/// A local socket never upgrades to TLS, but a client may still send
+/// `SSLRequest`; the request is declined and the connection stays plaintext.
+async fn negotiate_uds(mut stream: UnixStream, ctx: &AcceptCtx) -> Result<Incoming> {
+  let mut head = read_head(&mut stream).await?;
+  let mut step = 0usize;
+  loop {
+    let (len, code) = split_head(head);
+    if (code == SSL_REQUEST_CODE || code == GSSENC_REQUEST_CODE) && len == NEGOTIATION_LEN {
+      write_byte(&mut stream, TLS_REJECT).await?;
+      step += 1;
+      if step >= MAX_NEGOTIATION_STEP {
+        return Err(Error::NegotiationLimit);
+      }
+      head = read_head(&mut stream).await?;
+      continue;
+    }
+    let kind = classify(&mut stream, head).await?;
+    return Ok(build(IoStream::Uds(stream), head, kind, None, None, ctx));
+  }
+}
+
+/// Wraps a negotiated transport into an incoming packet.
+fn build(
+  io: IoStream,
+  head: [u8; STARTUP_HEAD_LEN],
+  kind: StartupKind,
+  peer: Option<SocketAddr>,
+  sni: Option<Box<str>>,
+  ctx: &AcceptCtx,
+) -> Incoming {
+  match kind {
+    StartupKind::Cancel(req) => Incoming::Cancel(req),
+    StartupKind::Startup => Incoming::Conn(Box::new(Conn {
+      peer,
+      stream: PgStream::with_prelude(io, ctx.stream, Rc::clone(&ctx.pool), &head),
+      scratch: Vec::new(),
+      sni,
+    })),
+  }
+}
+
+/// Classification of the first packet that is not a negotiation request.
+enum StartupKind {
+  /// A startup message opens a session.
+  Startup,
+  /// A cancel request names a running backend.
+  Cancel(Box<CancelReq>),
+}
+
+/// Classifies the first packet and consumes its body when it is a cancel.
+async fn classify<S: AsyncReadRent>(
+  io: &mut S,
+  head: [u8; STARTUP_HEAD_LEN],
+) -> Result<StartupKind> {
+  let (len, code) = split_head(head);
+  if len < MIN_STARTUP_LEN {
+    return Err(Error::StartupTooShort(len as usize));
+  }
+  match code {
+    // Any minor version of major 3 is a startup message; the server clamps a
+    // newer minor and answers with `NegotiateProtocolVersion`.
+    code if code >> 16 == STARTUP_CODE >> 16 => Ok(StartupKind::Startup),
+    CANCEL_REQUEST_CODE => {
+      // A truncated or oversized cancel packet would otherwise block until the
+      // startup deadline or force an unbounded allocation.
+      if len < MIN_CANCEL_LEN {
+        return Err(Error::StartupTooShort(len as usize));
+      }
+      if len > MAX_CANCEL_LEN {
+        return Err(Error::FrameTooLarge(len as usize, MAX_CANCEL_LEN as usize));
+      }
+      let body_len = len as usize - STARTUP_HEAD_LEN;
+      let (res, body) = io.read_exact(vec![0u8; body_len]).await;
+      res?;
+      let pid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+      let req =
+        CancelReq::new(pid, &body[CANCEL_PID_LEN..]).ok_or(Error::StartupTooShort(len as usize))?;
+      Ok(StartupKind::Cancel(Box::new(req)))
+    }
+    code => Err(Error::UnsupportedProtocol(code)),
+  }
+}
+
+/// Reads the fixed eight-byte prefix every startup packet begins with.
+async fn read_head<S: AsyncReadRent>(io: &mut S) -> Result<[u8; STARTUP_HEAD_LEN]> {
+  let (res, buf) = io.read_exact(vec![0u8; STARTUP_HEAD_LEN]).await;
+  res?;
+  buf.try_into().map_err(|_| Error::UnexpectedEof)
+}
+
+/// Writes one negotiation reply byte.
+async fn write_byte<S: AsyncWriteRent>(io: &mut S, byte: u8) -> Result<()> {
+  io.write_all(vec![byte]).await.0?;
+  Ok(())
+}

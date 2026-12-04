@@ -1,0 +1,53 @@
+[package]
+name = "anydb_cli"
+description = "anydb interactive shell and multi-tenant operations CLI"
+keywords = ["database", "postgresql", "cli", "operations"]
+categories = ["database", "command-line-utilities"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "anydb_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anydb"
+path = "src/main.rs"
+
+[dependencies]
+# The CLI is an independent PG wire client: it deliberately does not depend on
+# `app/embed`, so it builds in parallel with the Wave B workers.
+hio = { workspace = true, features = ["tcp", "tls", "dns", "sync"] }
+clap_args = "0.1.9"
+itoa = "1.0.19"
+log = "0.4.35"
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_kv.workspace = true
+anydb_pg_net.workspace = true
+anydb_pg_proto.workspace = true
+anydb_kv_proto.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+serde_nt = "0.2.2"
+sonic-rs = "0.5.12"
+thiserror = "2.0.21"
+rustls = { version = "0.23.48", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12"
+] }
+rustls-pemfile = "2.2.0"
+ihash = "0.2.4"
+
+[dev-dependencies]
+ctor = "1.0.14"
+hio = { workspace = true, features = ["mock"] }
+hio_mock.workspace = true
+log_init = "0.1.40"

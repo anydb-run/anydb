@@ -1,0 +1,28 @@
+[package]
+name = "anydb_autoid"
+description = "Adaptive zero-waste auto-increment windows and bounded per-core caches"
+keywords = ["database", "auto-increment", "tikv", "postgresql", "multi-tenant"]
+categories = ["database", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio.workspace = true
+hio_slab.workspace = true
+ihash = "0.2.4"
+log = "0.4.35"
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_kv.workspace = true
+anydb_tuple.workspace = true
+thiserror = "2.0.21"
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock"] }

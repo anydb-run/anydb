@@ -1,0 +1,513 @@
+//! Catalog-backed login routing and connection admission.
+
+use core::cell::RefCell;
+use std::rc::Rc;
+
+use anydb_base::{
+  DatabaseId, PgDiag, RoleId, TenantId,
+  pg_err::{SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_CATALOG_NAME},
+};
+use anydb_catalog::{Catalog, DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_kv::KvBackend;
+use anydb_pg_spi::{
+  AuthLookup, AuthLookupSpi, ConnSlotGuard, LoginReq, PgResult, conn_limit_exceeded,
+};
+use hio::{
+  Either,
+  chan::{MAsyncRx, MAsyncTx, TrySendErr, mpmc},
+  select,
+};
+use ihash::HashMap;
+
+use crate::engine::{CatalogDirectory, EngineCtx};
+
+/// Sender handle to the node-wide connection slot coordinator.
+pub type SlotCoordinatorTx = MAsyncTx<mpmc::Ring<SlotCmd>>;
+/// Receiver handle owned by [`run_slot_coordinator`].
+pub type SlotCoordinatorRx = MAsyncRx<mpmc::Ring<SlotCmd>>;
+/// One queued connection slot release awaiting coordinator capacity.
+type PendingRelease = (TenantId, DatabaseId, RoleId);
+
+/// Message processed by the node-wide connection slot coordinator.
+pub enum SlotCmd {
+  /// Requests one connection slot under tenant, database, and role ceilings.
+  Acquire {
+    /// Tenant identifier.
+    tenant_id: TenantId,
+    /// Database identifier.
+    db_id: DatabaseId,
+    /// Role identifier.
+    role_id: RoleId,
+    /// Tenant `max_conn` limit (`0` disables the check).
+    tenant_cap: u32,
+    /// Database `max_conn` limit (`0` disables the check).
+    db_cap: u32,
+    /// Role `conn_limit` (`0` disables the check).
+    role_cap: u32,
+    /// One-shot reply channel carrying admission result (`true` = admitted).
+    reply: MAsyncTx<mpmc::Ring<bool>>,
+  },
+  /// Releases one previously acquired connection slot.
+  Release {
+    /// Tenant identifier.
+    tenant_id: TenantId,
+    /// Database identifier.
+    db_id: DatabaseId,
+    /// Role identifier.
+    role_id: RoleId,
+  },
+}
+
+/// Allocates a bounded channel pair for node-wide connection limit coordination.
+#[must_use]
+pub fn slot_coordinator_channel(cap: usize) -> (SlotCoordinatorTx, SlotCoordinatorRx) {
+  mpmc::bounded_async::<SlotCmd>(cap.max(1))
+}
+
+/// Handles one coordinator command, returning admission replies immediately.
+fn process_slot_cmd(state: &mut SlotState, cmd: SlotCmd) {
+  match cmd {
+    SlotCmd::Acquire {
+      tenant_id,
+      db_id,
+      role_id,
+      tenant_cap,
+      db_cap,
+      role_cap,
+      reply,
+    } => {
+      let allowed = state.try_acquire(SlotAcquireReq {
+        tenant_id,
+        db_id,
+        role_id,
+        tenant_cap,
+        db_cap,
+        role_cap,
+      });
+      let _ = reply.try_send(allowed);
+    }
+    SlotCmd::Release {
+      tenant_id,
+      db_id,
+      role_id,
+    } => {
+      state.release(tenant_id, db_id, role_id);
+    }
+  }
+}
+
+/// Drains buffered coordinator commands during shutdown and rejects pending acquisitions.
+fn drain_slot_cmd_on_stop(state: &mut SlotState, rx: &SlotCoordinatorRx) {
+  while let Ok(cmd) = rx.try_recv() {
+    match cmd {
+      SlotCmd::Acquire { reply, .. } => {
+        let _ = reply.try_send(false);
+      }
+      SlotCmd::Release {
+        tenant_id,
+        db_id,
+        role_id,
+      } => {
+        state.release(tenant_id, db_id, role_id);
+      }
+    }
+  }
+}
+
+/// Coordinates connection admission across all SQL worker cores until every sender drops.
+pub async fn run_slot_coordinator(rx: SlotCoordinatorRx) {
+  let mut state = SlotState::default();
+  while let Ok(cmd) = rx.recv().await {
+    process_slot_cmd(&mut state, cmd);
+  }
+  drain_slot_cmd_on_stop(&mut state, &rx);
+}
+
+/// Coordinates connection admission until `stop_rx` closes, rejecting queued waits on exit.
+pub async fn run_slot_coordinator_until(rx: SlotCoordinatorRx, stop_rx: MAsyncRx<mpmc::Null>) {
+  let mut state = SlotState::default();
+  loop {
+    match select(rx.recv(), stop_rx.recv()).await {
+      Either::Left(Ok(cmd)) => process_slot_cmd(&mut state, cmd),
+      Either::Left(Err(_)) | Either::Right(_) => break,
+    }
+  }
+  drain_slot_cmd_on_stop(&mut state, &rx);
+}
+
+/// Per-layer connection counters.
+#[derive(Debug, Default)]
+struct SlotState {
+  tenant: HashMap<TenantId, u64>,
+  database: HashMap<(TenantId, DatabaseId), u64>,
+  role: HashMap<(TenantId, RoleId), u64>,
+}
+
+/// Parameters checked when admitting one connection slot.
+struct SlotAcquireReq {
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  role_id: RoleId,
+  tenant_cap: u32,
+  db_cap: u32,
+  role_cap: u32,
+}
+
+impl SlotState {
+  fn try_acquire(&mut self, req: SlotAcquireReq) -> bool {
+    let SlotAcquireReq {
+      tenant_id,
+      db_id,
+      role_id,
+      tenant_cap,
+      db_cap,
+      role_cap,
+    } = req;
+    let db_key = (tenant_id, db_id);
+    let role_key = (tenant_id, role_id);
+    let tenant_used = self.tenant.get(&tenant_id).copied().unwrap_or(0);
+    let db_used = self.database.get(&db_key).copied().unwrap_or(0);
+    let role_used = self.role.get(&role_key).copied().unwrap_or(0);
+    let over = |cap: u32, used: u64| cap != 0 && used >= u64::from(cap);
+    if over(tenant_cap, tenant_used) || over(db_cap, db_used) || over(role_cap, role_used) {
+      return false;
+    }
+    let bump = |val: &mut u64| *val = val.saturating_add(1);
+    bump(self.tenant.entry(tenant_id).or_insert(0));
+    bump(self.database.entry(db_key).or_insert(0));
+    bump(self.role.entry(role_key).or_insert(0));
+    true
+  }
+
+  fn release(&mut self, tenant_id: TenantId, db_id: DatabaseId, role_id: RoleId) {
+    let db_key = (tenant_id, db_id);
+    let role_key = (tenant_id, role_id);
+    if let Some(used) = self.tenant.get_mut(&tenant_id) {
+      *used = used.saturating_sub(1);
+      if *used == 0 {
+        self.tenant.remove(&tenant_id);
+      }
+    }
+    if let Some(used) = self.database.get_mut(&db_key) {
+      *used = used.saturating_sub(1);
+      if *used == 0 {
+        self.database.remove(&db_key);
+      }
+    }
+    if let Some(used) = self.role.get_mut(&role_key) {
+      *used = used.saturating_sub(1);
+      if *used == 0 {
+        self.role.remove(&role_key);
+      }
+    }
+  }
+}
+
+/// Catalog-backed login resolver and per-core connection-slot table.
+pub struct EmbedAuthLookup {
+  catalog: Rc<Catalog<KvBackend>>,
+  dir: Rc<RefCell<CatalogDirectory>>,
+  engine: Option<Rc<EngineCtx>>,
+  default_tenant: Option<String>,
+  slot_state: Rc<RefCell<SlotState>>,
+  slot_tx: Option<SlotCoordinatorTx>,
+  slot_stop_rx: Option<MAsyncRx<mpmc::Null>>,
+  pending_release: Rc<RefCell<Vec<PendingRelease>>>,
+}
+
+impl EmbedAuthLookup {
+  /// Builds a resolver over one core's catalog.
+  pub fn new(
+    catalog: Rc<Catalog<KvBackend>>,
+    dir: Rc<RefCell<CatalogDirectory>>,
+    default_tenant: Option<&str>,
+  ) -> Self {
+    Self {
+      catalog,
+      dir,
+      engine: None,
+      default_tenant: default_tenant.map(str::to_owned),
+      slot_state: Rc::new(RefCell::new(SlotState::default())),
+      slot_tx: None,
+      slot_stop_rx: None,
+      pending_release: Rc::new(RefCell::new(Vec::new())),
+    }
+  }
+
+  /// Attaches the owning core's engine so dirty directory snapshots reload before login.
+  #[must_use]
+  pub fn with_engine(mut self, engine: Rc<EngineCtx>) -> Self {
+    self.engine = Some(engine);
+    self
+  }
+
+  /// Attaches a node-wide slot coordinator sender shared across worker cores.
+  #[must_use]
+  pub fn with_slot_tx(mut self, tx: SlotCoordinatorTx) -> Self {
+    self.slot_tx = Some(tx);
+    self
+  }
+
+  /// Attaches a shutdown broadcast channel so in-flight waits cancel cleanly on stop.
+  #[must_use]
+  pub fn with_slot_stop(mut self, stop_rx: MAsyncRx<mpmc::Null>) -> Self {
+    self.slot_stop_rx = Some(stop_rx);
+    self
+  }
+
+  /// Clones this resolver while sharing the underlying slot accounting handle.
+  #[must_use]
+  pub fn clone_shared(&self) -> Self {
+    Self {
+      catalog: Rc::clone(&self.catalog),
+      dir: Rc::clone(&self.dir),
+      engine: self.engine.clone(),
+      default_tenant: self.default_tenant.clone(),
+      slot_state: Rc::clone(&self.slot_state),
+      slot_tx: self.slot_tx.clone(),
+      slot_stop_rx: self.slot_stop_rx.clone(),
+      pending_release: Rc::clone(&self.pending_release),
+    }
+  }
+
+  /// Resolves the tenant name selected by the login route.
+  fn tenant_name<'a>(&'a self, req: &'a LoginReq<'a>) -> Option<&'a str> {
+    let resolved = req.resolve();
+    resolved
+      .tenant_name
+      .or(self.default_tenant.as_deref())
+      .or(req.default_tenant)
+  }
+
+  /// Rejects a login that names an unknown database.
+  fn database_missing(name: &str) -> PgDiag {
+    PgDiag::new(
+      SQLSTATE_INVALID_CATALOG_NAME,
+      format!("database \"{name}\" does not exist"),
+    )
+  }
+}
+
+impl AuthLookupSpi for EmbedAuthLookup {
+  async fn lookup(&mut self, req: &LoginReq<'_>) -> PgResult<AuthLookup> {
+    if let Some(engine) = &self.engine {
+      engine.sync_catalog_if_dirty().await.map_err(|err| {
+        PgDiag::new(
+          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+          err.to_string(),
+        )
+      })?;
+    }
+    let resolved = req.resolve();
+    let role_name = resolved.role_name;
+    let tenant_name = self.tenant_name(req).ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+        "no tenant selected for the login",
+      )
+    })?;
+    let tenant_id = self.dir.borrow().tenant(tenant_name).ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+        format!("tenant \"{tenant_name}\" does not exist"),
+      )
+    })?;
+    let tenant: TenantMeta = self
+      .catalog
+      .get_tenant(tenant_id)
+      .await
+      .map_err(|err| {
+        PgDiag::new(
+          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+          err.to_string(),
+        )
+      })?
+      .ok_or_else(|| {
+        PgDiag::new(
+          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+          format!("tenant \"{tenant_name}\" does not exist"),
+        )
+      })?;
+
+    let role: RoleMeta = self
+      .catalog
+      .get_role_by_name(tenant_id, role_name)
+      .await
+      .map_err(|err| {
+        PgDiag::new(
+          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+          err.to_string(),
+        )
+      })?
+      .ok_or_else(|| {
+        PgDiag::new(
+          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+          "password authentication failed",
+        )
+      })?;
+    if !role.can_login {
+      return Err(PgDiag::new(
+        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+        "role is not permitted to log in",
+      ));
+    }
+
+    let db_id = if req.database_name.is_empty() {
+      role
+        .allowed_db_id
+        .ok_or_else(|| Self::database_missing(role_name))?
+    } else {
+      self
+        .dir
+        .borrow()
+        .database(tenant_id, req.database_name)
+        .ok_or_else(|| Self::database_missing(req.database_name))?
+    };
+    let database: DatabaseMeta = self
+      .catalog
+      .get_database(tenant_id, db_id)
+      .await
+      .map_err(|err| PgDiag::new(SQLSTATE_INVALID_CATALOG_NAME, err.to_string()))?
+      .ok_or_else(|| Self::database_missing(req.database_name))?;
+    if role
+      .allowed_db_id
+      .is_some_and(|allowed| allowed != database.db_id)
+    {
+      return Err(PgDiag::new(
+        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+        "role is not permitted to connect to this database",
+      ));
+    }
+    Ok(AuthLookup::new(tenant, database, role))
+  }
+
+  async fn acquire_conn_slot(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    role_id: RoleId,
+  ) -> PgResult<ConnSlotGuard> {
+    let tenant = self
+      .catalog
+      .get_tenant(tenant_id)
+      .await
+      .map_err(|err| {
+        PgDiag::new(
+          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+          err.to_string(),
+        )
+      })?
+      .ok_or_else(conn_limit_exceeded)?;
+    let database = self
+      .catalog
+      .get_database(tenant_id, db_id)
+      .await
+      .map_err(|err| PgDiag::new(SQLSTATE_INVALID_CATALOG_NAME, err.to_string()))?
+      .ok_or_else(conn_limit_exceeded)?;
+    let role = self
+      .catalog
+      .get_role(tenant_id, role_id)
+      .await
+      .map_err(|err| {
+        PgDiag::new(
+          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+          err.to_string(),
+        )
+      })?
+      .ok_or_else(conn_limit_exceeded)?;
+    let role_cap = u32::try_from(role.conn_limit).unwrap_or(0);
+    if let Some(tx) = &self.slot_tx {
+      // Flush any locally queued releases first so an incoming acquire cannot overtake a closed slot.
+      loop {
+        let next = self.pending_release.borrow_mut().pop();
+        let Some((rel_tenant, rel_db, rel_role)) = next else {
+          break;
+        };
+        let rel_cmd = SlotCmd::Release {
+          tenant_id: rel_tenant,
+          db_id: rel_db,
+          role_id: rel_role,
+        };
+        if !send_slot_cmd(tx, rel_cmd, self.slot_stop_rx.as_ref()).await {
+          return Err(conn_limit_exceeded());
+        }
+      }
+      let (reply_tx, reply_rx) = mpmc::bounded_async::<bool>(1);
+      let cmd = SlotCmd::Acquire {
+        tenant_id,
+        db_id,
+        role_id,
+        tenant_cap: tenant.max_conn,
+        db_cap: database.max_conn,
+        role_cap,
+        reply: reply_tx,
+      };
+      if !send_slot_cmd(tx, cmd, self.slot_stop_rx.as_ref()).await {
+        return Err(conn_limit_exceeded());
+      }
+      let reply = match &self.slot_stop_rx {
+        Some(stop_rx) => match select(reply_rx.recv(), stop_rx.recv()).await {
+          Either::Left(res) => res.ok(),
+          Either::Right(_) => None,
+        },
+        None => reply_rx.recv().await.ok(),
+      };
+      return match reply {
+        Some(true) => Ok(ConnSlotGuard::new(tenant_id, db_id, role_id)),
+        _ => Err(conn_limit_exceeded()),
+      };
+    }
+    if !self.slot_state.borrow_mut().try_acquire(SlotAcquireReq {
+      tenant_id,
+      db_id,
+      role_id,
+      tenant_cap: tenant.max_conn,
+      db_cap: database.max_conn,
+      role_cap,
+    }) {
+      return Err(conn_limit_exceeded());
+    }
+    Ok(ConnSlotGuard::new(tenant_id, db_id, role_id))
+  }
+
+  fn release_conn_slot(&mut self, slot: ConnSlotGuard) {
+    let tenant_id = slot.tenant_id();
+    let db_id = slot.db_id();
+    let role_id = slot.role_id();
+    if let Some(tx) = &self.slot_tx {
+      // Push locally if the ring is transiently full so releases are never silently lost.
+      match tx.try_send(SlotCmd::Release {
+        tenant_id,
+        db_id,
+        role_id,
+      }) {
+        Ok(()) | Err(TrySendErr::Closed(_)) => {}
+        Err(TrySendErr::Full(_)) => {
+          self
+            .pending_release
+            .borrow_mut()
+            .push((tenant_id, db_id, role_id));
+        }
+      }
+      return;
+    }
+    self
+      .slot_state
+      .borrow_mut()
+      .release(tenant_id, db_id, role_id);
+  }
+}
+
+async fn send_slot_cmd(
+  tx: &SlotCoordinatorTx,
+  cmd: SlotCmd,
+  stop_rx: Option<&MAsyncRx<mpmc::Null>>,
+) -> bool {
+  match stop_rx {
+    Some(stop_rx) => matches!(
+      select(tx.send(cmd), stop_rx.recv()).await,
+      Either::Left(Ok(()))
+    ),
+    None => tx.send(cmd).await.is_ok(),
+  }
+}

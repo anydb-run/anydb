@@ -1,0 +1,89 @@
+//! Vectorized pull executor for PostgreSQL 19 on TiKV 9.
+//!
+//! The executor is a single-core `!Send` pipeline: every operator is a
+//! [`PhysExec`] enum variant, every pull goes through an explicit `match self`,
+//! and every batch boundary runs a cooperative [`ExecContext::checkpoint`] that
+//! observes cancellation and statement/transaction deadlines. Synchronous
+//! metadata such as the output schema uses the `#[enum_dispatch]`
+//! [`ExecutorMeta`] trait only.
+//!
+//! Static set filters come from `xor_filter`: they may reject a probe but never
+//! confirm a match, so joins still verify the exact hash bucket. Spilled runs
+//! are `anydb_fory` frames with CRC32 and an optional independently checksummed
+//! filter that is dropped when the outer checksum does not match.
+
+pub mod aggregate;
+pub mod analyze;
+pub mod builtin;
+pub mod chunk;
+pub mod compile;
+pub mod context;
+pub mod copy;
+pub mod ddl;
+pub mod dml;
+pub mod error;
+pub mod eval;
+pub mod expr;
+pub mod operator;
+pub mod runtime_filter;
+pub mod scan;
+pub mod spill;
+pub mod window;
+
+pub use aggregate::{
+  AggSpec, AggregateExec, PartialAvg, PartialStateCol, PartialVar, cube_set_li, rollup_set_li,
+};
+pub use analyze::{
+  AnalyzeColumnResp, AnalyzeExec, AnalyzeResp, FmSketch, REQUEST_SOURCE, TABLE_STAT_COL,
+  decode_analyze_resp, encode_analyze_resp, stats_key,
+};
+pub use builtin::eval_builtin;
+pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
+pub use compile::{Compiler, LeafFn, compile};
+pub use context::{ExecContext, UsageAccumulator, UsageDelta};
+pub use copy::{
+  CopyCfg, CopyFormat, CopyFromExec, CopyReport, copy_to_text, copy_to_text_row_li, parse_copy,
+  reject_copy_from_system,
+};
+pub use ddl::{
+  LimitObject, apply_database_timeout, apply_role_timeout, reset_ceiling, resolve_budget,
+  validate_timeout_set,
+};
+pub use dml::{
+  AutoIdCache, ConflictActionSpec, ConflictSpec, DeferredAutoId, DeleteCfg, DeleteExec, InsertCfg,
+  InsertExec, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, ReturningSpec, UpdateCfg,
+  UpdateExec, defer_auto_id_default, deferred_auto_id,
+};
+pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
+pub use eval::{
+  EvalScratch, PluginGucSyncFn, SlotValue, SpiExecFn, SysEvalHost, eval_bool, eval_expr,
+  eval_expr_offset, eval_expr_with, eval_expr_with_cols, eval_expr_with_offset, eval_plugin_srf,
+  predicate_holds,
+};
+pub use expr::{Predicate, ScalarExpr, cmp_datum};
+pub use operator::{
+  CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
+  CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, ExecutorMeta,
+  FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec, MergeJoinExec,
+  OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec,
+  RecursiveCteExec, RecursiveExec, RecursiveFactory, RecursiveStep, SetOpExec, SetOpKind,
+  SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec,
+  cmp_row, collect_all_async,
+};
+pub use runtime_filter::{
+  MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob, probe_range_blob,
+  range_blob,
+};
+pub use scan::{
+  IndexLookUpExec, PointGetExec, SampleMethod, ScanExec, SysScanExec, TableRangeLi,
+  TableSampleExec, TableSampleExecutor, TableScanExec, TiKvDagExec, datum_to_i64, decode_response,
+  decode_response_with_default, encode_pk_col_bytes, encode_pk_handle_ordered, handle_of_datum,
+  pk_col_li, project_row,
+};
+pub use spill::{
+  HioSpillDevice, MemSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager,
+  SpillRun, decode_row_li, encode_row_li, sorted_key,
+};
+pub use window::{
+  FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, default_frame, validate_frame,
+};

@@ -1,0 +1,536 @@
+//! Generic three-tier per-core idle connection dehydration pool.
+//!
+//! Tier 0 (active) sessions dehydrate at clean protocol boundaries into Tier 1
+//! (`IdleSlot<S>` stored inline inside [`IdleTcpSet`]). A 1 Hz coarse sweep
+//! enforces `idle_session_timeout` and `AbortToken` cancellations, and promotes
+//! long-idle overlays into Tier 2A (`DeepOverlay` backed by [`PageArena`] with
+//! unused trailing pages discarded).
+
+use core::{mem::size_of, time::Duration};
+use std::time::Instant;
+
+use anydb_base::now_us;
+use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi};
+use hio::{
+  Either,
+  idle::{IdleEvent, IdleKey, IdleTcpSet, idle_set_with},
+  select,
+  sync::AbortToken,
+  tcp::TcpStream,
+  time::sleep_until,
+};
+use hio_buf::{PageArena, page_byte};
+use hio_tls::TlsState;
+
+use crate::error::{Error, Result};
+
+/// Current coarse Unix wall-clock timestamp in milliseconds.
+#[inline]
+pub fn unix_now_ms() -> u64 {
+  u64::try_from(now_us()).unwrap_or(0) / 1000
+}
+
+/// How a parked TCP transport protects its records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleTlsMode {
+  /// Plaintext TCP.
+  Plain,
+  /// Kernel TLS; no userspace state is retained.
+  Ktls,
+  /// Userspace TLS; the handshake state is parked beside the socket.
+  UserTls,
+}
+
+/// Compact TLS payload of one parked connection.
+pub enum IdleTls {
+  /// Plaintext TCP.
+  Plain,
+  /// Kernel TLS; no userspace state is retained.
+  Ktls,
+  /// Userspace TLS; the handshake state is parked beside the socket.
+  UserTls(Box<TlsState>),
+}
+
+impl IdleTls {
+  /// Constructs an [`IdleTls`] from a mode and optional userspace TLS state.
+  pub fn from_parts(mode: IdleTlsMode, state: Option<TlsState>) -> Self {
+    match mode {
+      IdleTlsMode::Plain => Self::Plain,
+      IdleTlsMode::Ktls => Self::Ktls,
+      IdleTlsMode::UserTls => match state {
+        Some(state) => Self::UserTls(Box::new(state)),
+        None => Self::Plain,
+      },
+    }
+  }
+
+  /// Record protection mode of this parked transport.
+  #[inline]
+  pub const fn mode(&self) -> IdleTlsMode {
+    match self {
+      Self::Plain => IdleTlsMode::Plain,
+      Self::Ktls => IdleTlsMode::Ktls,
+      Self::UserTls(_) => IdleTlsMode::UserTls,
+    }
+  }
+
+  /// Extracts the userspace TLS state, if any.
+  #[inline]
+  pub fn into_state(self) -> Option<TlsState> {
+    match self {
+      Self::UserTls(state) => Some(*state),
+      Self::Plain | Self::Ktls => None,
+    }
+  }
+}
+
+/// Tier 2A cold page arena holding a dehydrated session overlay.
+pub struct DeepOverlay {
+  /// Page arena holding the serialized payload.
+  pub page: PageArena,
+  /// Session epoch captured at dehydration time.
+  pub epoch: u64,
+  /// Valid byte count at the front of `page`.
+  pub len: usize,
+}
+
+impl DeepOverlay {
+  /// Moves a hot [`DehydratedOverlay`] into a cold [`PageArena`], discarding
+  /// unused trailing pages.
+  fn from_overlay(overlay: &DehydratedOverlay) -> Result<Self> {
+    let len = overlay.payload.len();
+    let Some(used) = len.checked_add(page_byte()) else {
+      return Err(Error::State("idle overlay exceeds the address space"));
+    };
+    let mut page = PageArena::try_new(used)?;
+    if len > 0 {
+      page.as_mut_slice()[..len].copy_from_slice(&overlay.payload);
+    }
+    let tail = len.next_multiple_of(page_byte());
+    let _ = page.discard_range(tail, page.len().saturating_sub(tail));
+    Ok(Self {
+      page,
+      epoch: overlay.epoch,
+      len,
+    })
+  }
+
+  /// Restores the [`DehydratedOverlay`] from the cold arena.
+  fn into_overlay(self) -> DehydratedOverlay {
+    let used = self.len.min(self.page.len());
+    let payload = self.page.as_slice()[..used].to_vec();
+    DehydratedOverlay {
+      epoch: self.epoch,
+      payload,
+    }
+  }
+}
+
+/// One dehydrated connection stored inline inside [`IdleTcpSet`].
+pub struct IdleSlot<S> {
+  /// Position in `key_li`, maintained by O(1) swap-remove.
+  slot_idx: usize,
+  /// Unique connection identifier owned by the caller.
+  id: u64,
+  /// Protocol-specific compact session payload.
+  pub session: S,
+  /// Parked TLS mode and optional userspace state.
+  pub tls: IdleTls,
+  /// Abort broadcast observed while parked.
+  pub abort: AbortToken,
+  /// Tier 1 hot serialized overlay, if non-empty.
+  overlay: Option<Box<DehydratedOverlay>>,
+  /// Tier 2A cold page-arena overlay after `deep_at_ms`.
+  deep: Option<Box<DeepOverlay>>,
+  /// Coarse Unix millisecond deadline when `idle_session_timeout` expires (`0` = unlimited).
+  pub idle_deadline_ms: u64,
+  /// Coarse Unix millisecond timestamp when Tier 1 moves to Tier 2A (`0` = disabled).
+  pub deep_at_ms: u64,
+}
+
+const _: () = assert!(size_of::<IdleSlot<()>>() <= 112);
+
+impl<S> IdleSlot<S> {
+  /// Returns the caller-assigned connection identifier.
+  #[inline]
+  pub const fn id(&self) -> u64 {
+    self.id
+  }
+
+  /// Archives Tier 1 overlay into Tier 2A cold [`PageArena`] and frees hot `Vec<u8>`.
+  fn deep_sleep(&mut self) -> Result<()> {
+    if self.deep.is_some() {
+      return Ok(());
+    }
+    let Some(overlay) = self.overlay.as_deref() else {
+      return Ok(());
+    };
+    let deep = DeepOverlay::from_overlay(overlay)?;
+    self.deep = Some(Box::new(deep));
+    self.overlay = None;
+    Ok(())
+  }
+}
+
+/// Request to park an idle connection into [`IdleConnPool`].
+pub struct IdleParkReq<S> {
+  /// Caller-assigned unique connection identifier.
+  pub id: u64,
+  /// Plain TCP transport below TLS.
+  pub io: TcpStream,
+  /// Parked TLS mode and optional userspace state.
+  pub tls: IdleTls,
+  /// Abort broadcast observed while parked.
+  pub abort: AbortToken,
+  /// Protocol session state implementing [`IdleSessionSpi`].
+  pub session: S,
+  /// Coarse Unix millisecond timestamp when overlay moves to Tier 2A (`0` = disabled).
+  pub deep_at_ms: u64,
+}
+
+/// Unparked and rehydrated connection returned from [`IdleConnPool`].
+pub struct ResumedConn<S> {
+  /// Caller-assigned connection identifier.
+  pub id: u64,
+  /// Plain TCP transport below TLS.
+  pub io: TcpStream,
+  /// Parked TLS mode and optional userspace state.
+  pub tls: IdleTls,
+  /// Abort broadcast observed while parked.
+  pub abort: AbortToken,
+  /// Rehydrated protocol session state.
+  pub session: S,
+}
+
+/// Result of removing one connection from [`IdleConnPool`].
+pub enum IdleTake<S> {
+  /// The connection is ready to resume execution.
+  Resumed(Box<ResumedConn<S>>),
+  /// The peer hung up while parked; caller releases resources for `id`.
+  Closed(u64),
+}
+
+/// Outcome of resolving one idle readiness event.
+pub struct IdleResume<S> {
+  /// Resumed connection or peer hangup notification.
+  pub take: Option<IdleTake<S>>,
+  /// Connection identifier whose slot must still be released after an unpark or rehydrate error.
+  pub lost_id: Option<u64>,
+  /// Unpark or rehydrate failure, if any.
+  pub err: Option<Error>,
+}
+
+impl<S> Default for IdleResume<S> {
+  fn default() -> Self {
+    Self {
+      take: None,
+      lost_id: None,
+      err: None,
+    }
+  }
+}
+
+impl<S> IdleResume<S> {
+  /// Reports a connection removed because the peer hung up.
+  fn closed(id: u64) -> Self {
+    Self {
+      take: Some(IdleTake::Closed(id)),
+      lost_id: None,
+      err: None,
+    }
+  }
+
+  /// Reports a connection resumed cleanly.
+  fn resumed(conn: ResumedConn<S>) -> Self {
+    Self {
+      take: Some(IdleTake::Resumed(Box::new(conn))),
+      lost_id: None,
+      err: None,
+    }
+  }
+
+  /// Reports an unpark or rehydrate failure without leaking `id`.
+  fn failed(id: u64, err: Error) -> Self {
+    Self {
+      take: None,
+      lost_id: Some(id),
+      err: Some(err),
+    }
+  }
+}
+
+/// Batch outcome returned by [`IdleConnPool::sweep`] or [`IdleConnPool::drain_all`].
+pub struct IdleSweep<S> {
+  /// Expired, aborted or drained connections returned for graceful termination.
+  pub resumed_li: Vec<ResumedConn<S>>,
+  /// Removed connection identifiers whose slot must still be released.
+  pub lost_id_li: Vec<u64>,
+  /// First deep-sleep, unpark or rehydrate error encountered, if any.
+  pub first_err: Option<Error>,
+}
+
+impl<S> Default for IdleSweep<S> {
+  fn default() -> Self {
+    Self {
+      resumed_li: Vec::new(),
+      lost_id_li: Vec::new(),
+      first_err: None,
+    }
+  }
+}
+
+impl<S> IdleSweep<S> {
+  /// Folds one resolved connection into this sweep outcome.
+  fn absorb(&mut self, outcome: IdleResume<S>) {
+    match outcome.take {
+      Some(IdleTake::Resumed(resumed)) => self.resumed_li.push(*resumed),
+      Some(IdleTake::Closed(id)) => self.lost_id_li.push(id),
+      None => {}
+    }
+    if let Some(id) = outcome.lost_id {
+      self.lost_id_li.push(id);
+    }
+    if self.first_err.is_none() {
+      self.first_err = outcome.err;
+    }
+  }
+}
+
+/// Result of awaiting [`IdleConnPool::next_event`].
+pub enum IdleWake {
+  /// One or more parked sockets became readable or reported a hangup.
+  Ready(Vec<IdleEvent>),
+  /// The coarse sweep interval elapsed.
+  Sweep,
+}
+
+/// Swaps the tail key into `slot_idx` and returns the moved key, if any.
+fn swap_remove_slot(key_li: &mut Vec<IdleKey>, slot_idx: usize) -> Option<IdleKey> {
+  let last = key_li.len().checked_sub(1)?;
+  if slot_idx > last {
+    return None;
+  }
+  key_li.swap_remove(slot_idx);
+  (slot_idx < last).then(|| key_li[slot_idx])
+}
+
+/// Protocol-agnostic per-core three-tier idle connection pool.
+pub struct IdleConnPool<S: IdleSessionSpi> {
+  /// Parked sockets with inline [`IdleSlot<S>`] metadata.
+  set: IdleTcpSet<IdleSlot<S>>,
+  /// Live keys in `set`, enabling linear coarse sweeps and O(1) swap-remove.
+  key_li: Vec<IdleKey>,
+  /// Reusable scratch event buffer for [`IdleTcpSet::wait_ready`].
+  event_li: Vec<IdleEvent>,
+  /// Coarse sweep interval (typically 1 Hz).
+  sweep: Duration,
+  /// Monotonic instant of the next coarse sweep.
+  next_sweep: Instant,
+}
+
+impl<S: IdleSessionSpi> IdleConnPool<S> {
+  /// Creates an empty idle connection pool on the calling core.
+  ///
+  /// # Errors
+  ///
+  /// Returns the driver failure of the underlying idle set.
+  pub fn new(sweep: Duration, batch: usize) -> Result<Self> {
+    let set = idle_set_with()?;
+    Ok(Self {
+      set,
+      key_li: Vec::new(),
+      event_li: vec![
+        IdleEvent {
+          key: IdleKey::from_u64(0),
+          hup: false,
+        };
+        batch.max(1)
+      ],
+      sweep,
+      next_sweep: Instant::now() + sweep,
+    })
+  }
+
+  /// Dehydrates `req.session` and parks `req.io` inside [`IdleTcpSet`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::IdleWouldBlock`] if `can_dehydrate()` is false,
+  /// [`Error::State`] if `io.has_buffered_read()` is true, or driver errors.
+  pub fn park(&mut self, mut req: IdleParkReq<S>) -> Result<()> {
+    if !req.session.can_dehydrate() {
+      return Err(Error::IdleWouldBlock);
+    }
+    if req.io.has_buffered_read() {
+      return Err(Error::State("idle stream still has buffered bytes"));
+    }
+    let idle_deadline_ms = req.session.idle_deadline_ms();
+    let overlay = req.session.dehydrate_overlay().map(Box::new);
+    let slot = IdleSlot {
+      slot_idx: self.key_li.len(),
+      id: req.id,
+      session: req.session,
+      tls: req.tls,
+      abort: req.abort,
+      overlay,
+      deep: None,
+      idle_deadline_ms,
+      deep_at_ms: req.deep_at_ms,
+    };
+    let key = self
+      .set
+      .park_with(req.io, slot)
+      .map_err(|(_stream, err)| Error::from(err))?;
+    self.key_li.push(key);
+    Ok(())
+  }
+
+  /// Waits for socket readiness or the coarse sweep timer.
+  ///
+  /// # Errors
+  ///
+  /// Returns the driver failure of the readiness wait.
+  pub async fn next_event(&mut self) -> Result<IdleWake> {
+    let set = &mut self.set;
+    let event_li = &mut self.event_li;
+    let sweep_at = self.next_sweep;
+    match select(set.wait_ready(event_li), sleep_until(sweep_at)).await {
+      Either::Left(res) => {
+        let cnt = res?;
+        Ok(IdleWake::Ready(event_li[..cnt].to_vec()))
+      }
+      Either::Right(()) => {
+        self.next_sweep = Instant::now() + self.sweep;
+        Ok(IdleWake::Sweep)
+      }
+    }
+  }
+
+  /// Unparks and rehydrates one connection from a readiness event.
+  pub fn resume_event(&mut self, event: IdleEvent) -> IdleResume<S> {
+    self.resume_key(event.key, event.hup)
+  }
+
+  /// Scans parked connections for abort/expiry and promotes cold overlays to Tier 2A.
+  pub fn sweep(&mut self, now_ms: u64) -> IdleSweep<S> {
+    let mut expired_li = Vec::new();
+    let mut deep_li = Vec::new();
+    for &key in &self.key_li {
+      let Some(slot) = self.set.get(key) else {
+        continue;
+      };
+      if slot.abort.is_aborted() || (slot.idle_deadline_ms != 0 && slot.idle_deadline_ms <= now_ms)
+      {
+        expired_li.push(key);
+      } else if slot.deep.is_none()
+        && slot.overlay.is_some()
+        && slot.deep_at_ms != 0
+        && slot.deep_at_ms <= now_ms
+      {
+        deep_li.push(key);
+      }
+    }
+    let mut out = IdleSweep {
+      resumed_li: Vec::with_capacity(expired_li.len()),
+      ..IdleSweep::default()
+    };
+    for key in deep_li {
+      if let Some(slot) = self.set.get_mut(key)
+        && let Err(err) = slot.deep_sleep()
+        && out.first_err.is_none()
+      {
+        out.first_err = Some(err);
+      }
+    }
+    for key in expired_li {
+      out.absorb(self.resume_key(key, false));
+    }
+    out
+  }
+
+  /// Unparks and rehydrates every parked connection for graceful shutdown.
+  pub fn drain_all(&mut self) -> IdleSweep<S> {
+    let mut out = IdleSweep {
+      resumed_li: Vec::with_capacity(self.key_li.len()),
+      ..IdleSweep::default()
+    };
+    while let Some(&key) = self.key_li.last() {
+      out.absorb(self.resume_key(key, false));
+    }
+    out
+  }
+
+  /// Number of currently parked connections.
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.key_li.len()
+  }
+
+  /// Whether no connection is parked.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.key_li.is_empty()
+  }
+
+  /// Releases empty slab and wake pages after a burst of disconnections.
+  #[inline]
+  pub fn reclaim_idle(&mut self) -> usize {
+    let freed = self.set.reclaim_idle();
+    let live = self.key_li.len();
+    if live == 0 {
+      self.key_li = Vec::new();
+    } else if self.key_li.capacity() > live.saturating_mul(2) {
+      self.key_li.shrink_to(live);
+    }
+    freed
+  }
+
+  /// Removes `slot_idx` from `key_li` and updates the swapped tail's `slot_idx`.
+  fn remove_slot(&mut self, slot_idx: usize) {
+    if let Some(moved) = swap_remove_slot(&mut self.key_li, slot_idx)
+      && let Some(slot) = self.set.get_mut(moved)
+    {
+      slot.slot_idx = slot_idx;
+    }
+  }
+
+  /// Unparks one connection and restores its dehydrated overlay, if any.
+  fn resume_key(&mut self, key: IdleKey, hup: bool) -> IdleResume<S> {
+    let Some((id, slot_idx)) = self.set.get(key).map(|slot| (slot.id, slot.slot_idx)) else {
+      return IdleResume::default();
+    };
+    self.remove_slot(slot_idx);
+    if hup {
+      let _ = self.set.close(key);
+      return IdleResume::closed(id);
+    }
+    let (io, slot) = match self.set.unpark_with(key) {
+      Ok(pair) => pair,
+      Err(err) => return IdleResume::failed(id, Error::from(err)),
+    };
+    let IdleSlot {
+      mut session,
+      tls,
+      abort,
+      overlay,
+      deep,
+      ..
+    } = slot;
+    let overlay = match deep {
+      Some(deep) => Some(deep.into_overlay()),
+      None => overlay.map(|boxed| *boxed),
+    };
+    if let Some(overlay) = overlay
+      && let Err(err) = session.rehydrate_overlay(overlay)
+    {
+      return IdleResume::failed(id, Error::from_base(err));
+    }
+    IdleResume::resumed(ResumedConn {
+      id,
+      io,
+      tls,
+      abort,
+      session,
+    })
+  }
+}

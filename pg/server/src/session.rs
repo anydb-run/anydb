@@ -1,0 +1,1151 @@
+//! Active PostgreSQL session state machine.
+//!
+//! One session owns its socket, its executor handle and its replication handler.
+//! It processes simple and extended query messages, routes replication commands
+//! per frame, enforces the five session timeout through [`timeout::race`], and
+//! dehydrates itself as soon as it reaches `ReadyForQuery('I')` with empty
+//! buffers.
+
+use core::{mem::take, slice, time::Duration};
+use std::{borrow::Cow, time::Instant};
+
+use anydb_base::{
+  Oid, PgDiag, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutKind,
+  pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION},
+};
+use anydb_pg_net::{CancelRegistry, Conn, IdleState};
+use anydb_pg_proto::{
+  AuthKind, BeMessage, CopyResponse, DataRowFieldList, FeMessage, FieldDescription, FormatCode,
+  StatementOrPortal,
+};
+use anydb_pg_spi::{
+  ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SessionAuth, SqlSessionSpi, TxnState,
+};
+use hio::{Either, net::AsyncReadable, select, sync::AbortToken, time::sleep_until};
+use hipstr::LocalHipStr;
+
+use crate::{
+  cancel::CancelSecret,
+  encode,
+  error::Result,
+  guc::{self, GUC_OFF, GUC_ON, GucCmd, GucState, ON_CONFLICT_DEFER_AUTOID},
+  idle::{IdleTlsMode, ParkPart},
+  query::{self, PrepEntry, PrepTable},
+  timeout::{self, TimeoutState},
+};
+
+/// Cancel material of one active session.
+pub struct ActiveCancel {
+  /// Secret the client may echo.
+  pub secret: CancelSecret,
+  /// Abort broadcast registered for the session.
+  pub token: AbortToken,
+}
+
+/// Everything needed to start one active session.
+pub struct SessionSeed<S, R> {
+  /// Negotiated transport.
+  pub conn: Conn,
+  /// Immutable authentication facts.
+  pub auth: SessionAuth,
+  /// Executor handle.
+  pub session: S,
+  /// Replication handler, present only for `replication=database`.
+  pub repl: Option<R>,
+  /// Backend process id.
+  pub pid: u32,
+  /// Cancellation generation.
+  pub conn_epoch: u64,
+  /// Negotiated protocol version.
+  pub proto_ver: u32,
+  /// Cancel registration.
+  pub cancel: ActiveCancel,
+  /// Cancel registry used to re-arm after a cancel.
+  pub registry: CancelRegistry,
+  /// Whether replication commands are accepted.
+  pub replication: bool,
+  /// Deep-idle threshold.
+  pub deep_idle: Duration,
+  /// Whether the session parks after `ReadyForQuery('I')`.
+  pub idle_park: bool,
+  /// Whether this run was rehydrated from the idle set.
+  pub resumed: bool,
+  /// Server-owned GUC values restored from the idle overlay.
+  pub guc: GucState,
+  /// Prepared statements restored from the idle overlay.
+  pub prep: PrepTable,
+  /// Whether reads use the driver's managed receive window.
+  pub managed_read: bool,
+}
+
+/// What the session loop must do after one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+  /// Continue reading messages.
+  Continue,
+  /// Stop the current batch but keep the connection.
+  StopBatch,
+  /// Close the connection.
+  Close,
+}
+
+/// Outcome of a session run.
+pub enum RunEnd {
+  /// The session dehydrated into an idle connection.
+  Idle(Box<ParkPart>),
+  /// The session closed; the core loop releases the slot of `pid`.
+  Closed {
+    /// Backend process id whose slot must be released.
+    pid: u32,
+  },
+}
+
+/// One guarded read result.
+enum ReadOut {
+  /// A complete frame whose payload sits in `read_buf`.
+  Frame(u8),
+  /// Clean end of stream.
+  Eof,
+  /// A session deadline expired.
+  Deadline(TimeoutKind),
+  /// The cancel or shutdown token aborted the pending read.
+  Abort,
+}
+
+/// Result of one bounded read before the idle/transaction classification.
+enum ReadWait {
+  /// One frame tag, or a clean end of stream; body is in `read_buf`.
+  Frame(Option<u8>),
+  /// The read deadline expired.
+  Deadline,
+  /// The abort token fired.
+  Abort,
+}
+
+/// One active PostgreSQL session.
+pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
+  /// Negotiated transport.
+  conn: Conn,
+  /// Immutable authentication facts.
+  auth: SessionAuth,
+  /// Executor handle.
+  session: S,
+  /// Replication handler.
+  repl: Option<R>,
+  /// Backend process id.
+  pid: u32,
+  /// Cancellation generation.
+  conn_epoch: u64,
+  /// Negotiated protocol version.
+  proto_ver: u32,
+  /// Cancel registration.
+  cancel: ActiveCancel,
+  /// Cancel registry used to re-arm.
+  registry: CancelRegistry,
+  /// Resolved deadlines.
+  timeout: TimeoutState,
+  /// Server-owned GUCs.
+  guc: GucState,
+  /// Prepared statements.
+  prep: PrepTable,
+  /// Current transaction state.
+  txn: TxnState,
+  /// Whether an extended-query batch is incomplete.
+  in_pipeline: bool,
+  /// Whether errors are skipped until the next `Sync`.
+  skip_until_sync: bool,
+  /// Whether replication commands are accepted.
+  replication: bool,
+  /// Last moment the client produced a message.
+  last_activity: Instant,
+  /// Deep-idle threshold.
+  deep_idle: Duration,
+  /// Whether the session parks after `ReadyForQuery('I')`.
+  idle_park: bool,
+  /// Whether the first read must run before the session may park again.
+  resumed: bool,
+  /// Whether reads use the driver's managed receive window.
+  managed_read: bool,
+  /// Reusable scratch buffer holding the current inbound frame payload.
+  read_buf: Vec<u8>,
+}
+
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Builds a session after authentication.
+  #[must_use]
+  pub fn new(seed: SessionSeed<S, R>) -> Self {
+    let SessionSeed {
+      conn,
+      auth,
+      session,
+      repl,
+      pid,
+      conn_epoch,
+      proto_ver,
+      cancel,
+      registry,
+      replication,
+      deep_idle,
+      idle_park,
+      resumed,
+      guc,
+      prep,
+      managed_read,
+    } = seed;
+    let timeout = TimeoutState::resolve(
+      session.timeout_cfg(),
+      auth.tenant_ceiling,
+      auth.db_ceiling,
+      auth.role_ceiling,
+    );
+    Self {
+      conn,
+      auth,
+      session,
+      repl,
+      pid,
+      conn_epoch,
+      proto_ver,
+      cancel,
+      registry,
+      timeout,
+      guc,
+      prep,
+      txn: TxnState::Idle,
+      in_pipeline: false,
+      skip_until_sync: false,
+      replication,
+      last_activity: Instant::now(),
+      deep_idle,
+      idle_park,
+      resumed,
+      managed_read,
+      read_buf: Vec::new(),
+    }
+  }
+
+  /// Backend process id of this session.
+  #[inline]
+  pub(crate) const fn pid(&self) -> u32 {
+    self.pid
+  }
+
+  /// Runs the session until it dehydrates or closes.
+  ///
+  /// # Errors
+  ///
+  /// Returns a transport or protocol failure that ends the connection.
+  pub async fn run(mut self) -> Result<RunEnd> {
+    loop {
+      if self.idle_park
+        && !self.resumed
+        && self.txn == TxnState::Idle
+        && !self.in_pipeline
+        && !self.skip_until_sync
+        && self.conn.stream.buffered_in() == 0
+        && !self.conn.stream.io().has_buffered_read()
+      {
+        if self.conn.stream.pending_out() > 0 {
+          self.conn.flush().await?;
+        }
+        if self.conn.stream.pending_out() == 0 && !self.conn.stream.is_poisoned() {
+          return self.finish_idle();
+        }
+      }
+
+      match self.read_frame().await? {
+        ReadOut::Frame(tag) => {
+          self.resumed = false;
+          self.last_activity = Instant::now();
+          let control = self.handle_payload(tag).await?;
+          if self.conn.stream.buffered_in() == 0 {
+            self.conn.flush().await?;
+          }
+          // Idle-in-transaction time is measured from the end of the response,
+          // not from the moment the request arrived.
+          self.last_activity = Instant::now();
+          match control {
+            Control::Continue => {}
+            Control::StopBatch => {}
+            Control::Close => return self.finish_closed().await,
+          }
+        }
+        ReadOut::Eof => return self.finish_closed().await,
+        ReadOut::Abort => {
+          // `finish_closed` aborts the cancel registry and rolls back any open
+          // transaction cleanly in one pass.
+          return self.finish_closed().await;
+        }
+        ReadOut::Deadline(kind) => {
+          // The deadline kills the statement before the rollback observes it,
+          // so an executor waiting on the token sees the abort too.
+          self.registry.abort(self.pid);
+          self.rollback().await;
+          // A deadline that fires while a partial frame is in flight drops the
+          // pending read, which poisons the channel. The diagnostic is then
+          // best effort: the connection closes either way.
+          let _ = encode::send_diag(
+            &mut self.conn,
+            &timeout::timeout_diag(kind),
+            timeout::timeout_severity(kind),
+          );
+          let _ = self.conn.flush().await;
+          return self.finish_closed().await;
+        }
+      }
+    }
+  }
+
+  /// Handles one complete frontend frame stored in `self.read_buf`.
+  async fn handle_payload(&mut self, tag: u8) -> Result<Control> {
+    let payload = take(&mut self.read_buf);
+    let outcome = self.handle_frame_bytes(tag, &payload).await;
+    self.read_buf = payload;
+    outcome
+  }
+
+  /// Parses and dispatches one frontend frame without reallocating `read_buf`.
+  async fn handle_frame_bytes(&mut self, tag: u8, payload: &[u8]) -> Result<Control> {
+    let message = match encode::parse_fe_body(tag, payload, AuthKind::Password) {
+      Ok(message) => message,
+      Err(err) => {
+        let diag = err.diag();
+        encode::send_error(&mut self.conn, &diag)?;
+        self.skip_until_sync = true;
+        return Ok(Control::StopBatch);
+      }
+    };
+    if self.skip_until_sync {
+      return match message {
+        FeMessage::Sync => self.do_sync().await,
+        FeMessage::Terminate => Ok(Control::Close),
+        FeMessage::Flush => {
+          self.conn.flush().await?;
+          Ok(Control::Continue)
+        }
+        _ => Ok(Control::Continue),
+      };
+    }
+    match message {
+      FeMessage::Query { query } => self.simple_query(query).await,
+      FeMessage::Parse(parse) => {
+        self.in_pipeline = true;
+        self
+          .do_parse(parse.statement, parse.query, &parse.param_oid_li)
+          .await
+      }
+      FeMessage::Bind(bind) => {
+        self.in_pipeline = true;
+        self
+          .do_bind(
+            bind.portal,
+            bind.statement,
+            &bind.param_format_li,
+            &bind.param_li,
+            &bind.result_format_li,
+          )
+          .await
+      }
+      FeMessage::Describe(describe) => {
+        self.in_pipeline = true;
+        self.do_describe(describe.target, describe.name).await
+      }
+      FeMessage::Execute(execute) => {
+        self.in_pipeline = true;
+        self.do_execute(execute.portal, execute.max_row).await
+      }
+      FeMessage::Close(close) => {
+        self.in_pipeline = true;
+        self.do_close(close.target, close.name).await
+      }
+      FeMessage::Sync => self.do_sync().await,
+      FeMessage::Flush => {
+        self.conn.flush().await?;
+        Ok(Control::Continue)
+      }
+      FeMessage::Terminate => Ok(Control::Close),
+      FeMessage::CopyData(_)
+      | FeMessage::CopyDone
+      | FeMessage::CopyFail { .. }
+      | FeMessage::PasswordMessage(_)
+      | FeMessage::SaslInitialResponse(_)
+      | FeMessage::SaslResponse(_) => {
+        let diag = PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, "unexpected frontend message");
+        encode::send_error(&mut self.conn, &diag)?;
+        self.skip_until_sync = true;
+        Ok(Control::StopBatch)
+      }
+    }
+  }
+
+  /// Executes one `SimpleQuery` message.
+  async fn simple_query(&mut self, sql: &str) -> Result<Control> {
+    self.in_pipeline = false;
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if self.replication && R::is_repl_cmd(trimmed) && !has_unquoted_semicolon(trimmed) {
+      let control = self.repl_query(trimmed).await?;
+      if matches!(control, Control::Close) {
+        return Ok(Control::Close);
+      }
+      self.sync_txn();
+      encode::send_ready(&mut self.conn, self.txn)?;
+      return Ok(Control::StopBatch);
+    }
+    let frag_li = match query::split_simple(sql) {
+      Ok(frag_li) => frag_li,
+      Err(diag) => {
+        encode::send_error(&mut self.conn, &diag)?;
+        self.sync_txn();
+        encode::send_ready(&mut self.conn, self.txn)?;
+        return Ok(Control::StopBatch);
+      }
+    };
+    if frag_li.is_empty() {
+      encode::send_be(&mut self.conn, &BeMessage::EmptyQueryResponse)?;
+    } else {
+      for frag in frag_li {
+        match self.run_fragment(frag.text, frag.char_base).await? {
+          Control::Continue => {}
+          Control::StopBatch => break,
+          Control::Close => return Ok(Control::Close),
+        }
+      }
+    }
+    self.sync_txn();
+    encode::send_ready(&mut self.conn, self.txn)?;
+    Ok(Control::StopBatch)
+  }
+
+  /// Runs one fragment of a simple query.
+  async fn run_fragment(&mut self, sql: &str, char_base: u32) -> Result<Control> {
+    // A failed transaction must reach the executor so it answers `25P02`
+    // instead of the front end silently applying a server-owned GUC.
+    if self.txn != TxnState::Failed
+      && let Some(cmd) = guc::detect_guc_cmd(sql)
+    {
+      return self.apply_guc(cmd).await;
+    }
+    if let Some(_snapshot) = query::set_transaction_snapshot(sql)
+      && self.txn == TxnState::Idle
+    {
+      let diag = PgDiag::new(
+        SQLSTATE_ACTIVE_SQL_TXN,
+        "SET TRANSACTION SNAPSHOT can only be used in a transaction block",
+      )
+      .with_hint("Start a transaction block with BEGIN first.");
+      encode::send_error(&mut self.conn, &diag)?;
+      self.sync_txn();
+      return Ok(Control::StopBatch);
+    }
+    if self.replication && R::is_repl_cmd(sql) {
+      return self.repl_query(sql).await;
+    }
+    self.run_statement(sql, char_base).await
+  }
+
+  /// Runs one SQL statement through the executor.
+  async fn run_statement(&mut self, sql: &str, char_base: u32) -> Result<Control> {
+    let budget = self.timeout.statement_budget(Instant::now());
+    let abort = self.cancel.token.clone();
+    let raced = timeout::race(
+      self.session.execute_simple(sql, budget, &abort),
+      budget,
+      &abort,
+    )
+    .await;
+    match raced {
+      timeout::Race::Done(Ok(out_li)) => {
+        for out in &out_li {
+          encode::send_output(&mut self.conn, out)?;
+        }
+        self.refresh_timeout();
+        self.sync_txn();
+        Ok(Control::Continue)
+      }
+      timeout::Race::Done(Err(diag)) => {
+        encode::send_error(&mut self.conn, &query::offset_diag(diag, char_base))?;
+        self.sync_txn();
+        Ok(Control::StopBatch)
+      }
+      timeout::Race::Abort => {
+        self.mark_failed().await;
+        self.rearm_cancel();
+        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+        self.sync_txn();
+        Ok(Control::StopBatch)
+      }
+      timeout::Race::Timeout(kind) => {
+        self.registry.abort(self.pid);
+        if kind.is_fatal() {
+          self.rollback().await;
+        } else {
+          self.mark_failed().await;
+        }
+        encode::send_diag(
+          &mut self.conn,
+          &timeout::timeout_diag(kind),
+          timeout::timeout_severity(kind),
+        )?;
+        if kind.is_fatal() {
+          return Ok(Control::Close);
+        }
+        self.rearm_cancel();
+        self.sync_txn();
+        Ok(Control::StopBatch)
+      }
+    }
+  }
+
+  /// Applies a server-owned GUC command.
+  async fn apply_guc(&mut self, cmd: GucCmd) -> Result<Control> {
+    match cmd {
+      GucCmd::Show => self.send_show_guc()?,
+      GucCmd::Set(value) => {
+        let text = if value { GUC_ON } else { GUC_OFF };
+        if let Err(diag) = self.session.set_guc(ON_CONFLICT_DEFER_AUTOID, text).await {
+          encode::send_error(&mut self.conn, &diag)?;
+          return Ok(Control::StopBatch);
+        }
+        self.guc.apply(cmd);
+        self.refresh_timeout();
+        encode::send_command(&mut self.conn, cmd.tag())?;
+      }
+      GucCmd::Reset => {
+        if let Err(diag) = self.session.set_guc(ON_CONFLICT_DEFER_AUTOID, GUC_ON).await {
+          encode::send_error(&mut self.conn, &diag)?;
+          return Ok(Control::StopBatch);
+        }
+        self.guc.apply(cmd);
+        self.refresh_timeout();
+        encode::send_command(&mut self.conn, cmd.tag())?;
+      }
+    }
+    Ok(Control::Continue)
+  }
+
+  /// Replies to `SHOW anydb.on_conflict_defer_autoid`.
+  fn send_show_guc(&mut self) -> Result<()> {
+    let field = FieldDescription::new(ON_CONFLICT_DEFER_AUTOID, SqlType::Text, FormatCode::Text);
+    encode::send_row_description(&mut self.conn, slice::from_ref(&field))?;
+    let value = self.guc.defer_autoid_text();
+    let row: DataRowFieldList<'_> = Cow::Owned(vec![Some(value.as_bytes())]);
+    encode::send_row_list(&mut self.conn, slice::from_ref(&row))?;
+    encode::send_command(&mut self.conn, GucCmd::Show.tag())
+  }
+
+  /// Handles `Parse`.
+  async fn do_parse(&mut self, stmt: &str, sql: &str, param_oid_li: &[Oid]) -> Result<Control> {
+    if self.skip_until_sync {
+      return Ok(Control::Continue);
+    }
+    let oid_li: Vec<u32> = param_oid_li.iter().map(|oid| oid.get()).collect();
+    match self.session.parse(stmt, sql, &oid_li).await {
+      Ok(()) => {
+        self.prep.insert(
+          LocalHipStr::from(stmt.to_owned()),
+          PrepEntry {
+            sql: sql.to_owned(),
+            param_oid_li: oid_li,
+          },
+        );
+        encode::send_be(&mut self.conn, &BeMessage::ParseComplete)?;
+        Ok(Control::Continue)
+      }
+      Err(diag) => self.pipeline_error(diag),
+    }
+  }
+
+  /// Handles `Bind`.
+  async fn do_bind(
+    &mut self,
+    portal: &str,
+    stmt: &str,
+    param_format_li: &[FormatCode],
+    param_li: &[Option<&[u8]>],
+    result_format_li: &[FormatCode],
+  ) -> Result<Control> {
+    if self.skip_until_sync {
+      return Ok(Control::Continue);
+    }
+    let format_li: Vec<i16> = param_format_li.iter().map(|code| code.as_i16()).collect();
+    let result_li: Vec<i16> = result_format_li.iter().map(|code| code.as_i16()).collect();
+    let value_li: Vec<Option<Vec<u8>>> = param_li
+      .iter()
+      .map(|value| value.map(<[u8]>::to_vec))
+      .collect();
+    match self
+      .session
+      .bind(portal, stmt, &format_li, &value_li, &result_li)
+      .await
+    {
+      Ok(()) => {
+        encode::send_be(&mut self.conn, &BeMessage::BindComplete)?;
+        Ok(Control::Continue)
+      }
+      Err(diag) => self.pipeline_error(diag),
+    }
+  }
+
+  /// Handles `Describe`.
+  async fn do_describe(&mut self, target: StatementOrPortal, name: &str) -> Result<Control> {
+    if self.skip_until_sync {
+      return Ok(Control::Continue);
+    }
+    match target {
+      StatementOrPortal::Statement => match self.session.describe_stmt(name).await {
+        Ok((oid_li, field_li)) => {
+          let oid_li: Vec<Oid> = oid_li.into_iter().map(Oid::new).collect();
+          encode::send_be(
+            &mut self.conn,
+            &BeMessage::ParameterDescription(Cow::Owned(oid_li)),
+          )?;
+          send_field_list(&mut self.conn, &field_li)
+        }
+        Err(diag) => self.pipeline_error(diag),
+      },
+      StatementOrPortal::Portal => match self.session.describe_portal(name).await {
+        Ok(field_li) => send_field_list(&mut self.conn, &field_li),
+        Err(diag) => self.pipeline_error(diag),
+      },
+    }
+  }
+
+  /// Handles `Execute`.
+  async fn do_execute(&mut self, portal: &str, max_row: u32) -> Result<Control> {
+    if self.skip_until_sync {
+      return Ok(Control::Continue);
+    }
+    let budget = self.timeout.statement_budget(Instant::now());
+    let abort = self.cancel.token.clone();
+    let raced = timeout::race(
+      self.session.execute_portal(portal, max_row, budget, &abort),
+      budget,
+      &abort,
+    )
+    .await;
+    match raced {
+      timeout::Race::Done(Ok(out)) => {
+        encode::send_extended_output(&mut self.conn, &out)?;
+        // An extended-protocol `SET` bypasses `apply_guc`, so mirror the
+        // executor value into the front-end state used by `SHOW`.
+        self.sync_guc_from_session();
+        self.refresh_timeout();
+        self.sync_txn();
+        Ok(Control::Continue)
+      }
+      timeout::Race::Done(Err(diag)) => self.pipeline_error(diag),
+      timeout::Race::Abort => {
+        self.mark_failed().await;
+        self.rearm_cancel();
+        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+        self.skip_until_sync = true;
+        self.sync_txn();
+        Ok(Control::Continue)
+      }
+      timeout::Race::Timeout(kind) => {
+        self.registry.abort(self.pid);
+        if kind.is_fatal() {
+          self.rollback().await;
+        } else {
+          self.mark_failed().await;
+        }
+        encode::send_diag(
+          &mut self.conn,
+          &timeout::timeout_diag(kind),
+          timeout::timeout_severity(kind),
+        )?;
+        if kind.is_fatal() {
+          return Ok(Control::Close);
+        }
+        self.rearm_cancel();
+        self.skip_until_sync = true;
+        self.sync_txn();
+        Ok(Control::Continue)
+      }
+    }
+  }
+
+  /// Handles `Close`.
+  async fn do_close(&mut self, target: StatementOrPortal, name: &str) -> Result<Control> {
+    if self.skip_until_sync {
+      return Ok(Control::Continue);
+    }
+    let result = match target {
+      StatementOrPortal::Statement => {
+        self.prep.remove(name);
+        self.session.close_stmt(name).await
+      }
+      StatementOrPortal::Portal => self.session.close_portal(name).await,
+    };
+    match result {
+      Ok(()) => {
+        encode::send_be(&mut self.conn, &BeMessage::CloseComplete)?;
+        Ok(Control::Continue)
+      }
+      Err(diag) => self.pipeline_error(diag),
+    }
+  }
+
+  /// Handles `Sync`.
+  async fn do_sync(&mut self) -> Result<Control> {
+    self.skip_until_sync = false;
+    self.in_pipeline = false;
+    self.sync_txn();
+    encode::send_ready(&mut self.conn, self.txn)?;
+    Ok(Control::StopBatch)
+  }
+
+  /// Reports an extended-protocol failure and skips until `Sync`.
+  fn pipeline_error(&mut self, diag: PgDiag) -> Result<Control> {
+    encode::send_error(&mut self.conn, &diag)?;
+    self.skip_until_sync = true;
+    self.sync_txn();
+    Ok(Control::Continue)
+  }
+
+  /// Runs one replication command.
+  async fn repl_query(&mut self, sql: &str) -> Result<Control> {
+    let Some(mut repl) = self.repl.take() else {
+      let diag = PgDiag::new(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "replication handler is not available",
+      );
+      encode::send_error(&mut self.conn, &diag)?;
+      return Ok(Control::StopBatch);
+    };
+    let budget = self.timeout.statement_budget(Instant::now());
+    let abort = self.cancel.token.clone();
+    let raced = timeout::race(repl.handle_command(&self.auth, sql, &abort), budget, &abort).await;
+    let control = match raced {
+      timeout::Race::Done(Ok(outcome)) => self.repl_outcome(outcome, &abort).await?,
+      timeout::Race::Done(Err(diag)) => {
+        encode::send_error(&mut self.conn, &diag)?;
+        Control::StopBatch
+      }
+      timeout::Race::Abort => {
+        let _ = self.session.abort_and_rollback().await;
+        self.rearm_cancel();
+        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+        Control::StopBatch
+      }
+      timeout::Race::Timeout(kind) => {
+        self.registry.abort(self.pid);
+        let _ = self.session.abort_and_rollback().await;
+        encode::send_diag(
+          &mut self.conn,
+          &timeout::timeout_diag(kind),
+          timeout::timeout_severity(kind),
+        )?;
+        if kind.is_fatal() {
+          Control::Close
+        } else {
+          self.rearm_cancel();
+          Control::StopBatch
+        }
+      }
+    };
+    self.repl = Some(repl);
+    Ok(control)
+  }
+
+  /// Encodes one replication command result.
+  async fn repl_outcome<'s>(
+    &mut self,
+    outcome: ReplOutcome<'s, R::Stream>,
+    abort: &AbortToken,
+  ) -> Result<Control> {
+    match outcome {
+      ReplOutcome::Done { tag } => {
+        encode::send_command(&mut self.conn, &tag)?;
+        Ok(Control::Continue)
+      }
+      ReplOutcome::RowSet {
+        col_li,
+        row_li,
+        tag,
+      } => {
+        encode::send_row_description(&mut self.conn, &col_li)?;
+        encode::send_row_list(&mut self.conn, &row_li)?;
+        encode::send_command(&mut self.conn, &tag)?;
+        Ok(Control::Continue)
+      }
+      ReplOutcome::Stream(mut stream) => self.stream_loop(&mut stream, abort).await,
+    }
+  }
+
+  /// Drains one `CopyBoth` replication stream while reading subscriber feedback.
+  ///
+  /// Outbound frames are flushed before the loop waits for more input, so a
+  /// subscriber receives `CopyBothResponse` and small `CopyData` frames without
+  /// waiting for the 64 KiB batch threshold.
+  ///
+  /// The inbound path uses the same managed receive style as the command loop;
+  /// mixing the pooled and managed read styles would leave the readiness cache
+  /// and the driver window out of step. A frame that is already partially
+  /// buffered is drained before the outbound stream is polled again, so a
+  /// cancelled read can only have been parked in the readiness wait, never in
+  /// the middle of a transfer that `TransferGuard` would poison.
+  async fn stream_loop(&mut self, stream: &mut R::Stream, abort: &AbortToken) -> Result<Control> {
+    loop {
+      // Flushing before either branch keeps `CopyBothResponse` and every small
+      // `CopyData` below the 64 KiB batch threshold from waiting on the next
+      // client frame, including while subscriber feedback is already buffered.
+      if self.conn.stream.pending_out() > 0 {
+        self.conn.flush().await?;
+      }
+      if self.conn.stream.buffered_in() > 0 || self.conn.stream.io().has_buffered_read() {
+        let inbound = self.read_inbound().await?;
+        if let Some(control) = self.handle_repl_inbound(inbound, stream).await? {
+          return Ok(control);
+        }
+        continue;
+      }
+      // Only the pure readiness wait runs inside `select`. Once `wait_readable`
+      // signals (or bytes are already buffered), `read_inbound_ready` reads the
+      // complete frame unconditionally outside `select`, so `TransferGuard` can
+      // never be dropped mid-transfer.
+      match select(self.conn.wait_readable(), stream.next_frame(abort)).await {
+        Either::Left(res) => {
+          res?;
+          let inbound = self.read_inbound_ready().await?;
+          if let Some(control) = self.handle_repl_inbound(inbound, stream).await? {
+            return Ok(control);
+          }
+        }
+        Either::Right(Ok(Some(frame))) => {
+          if self.send_repl_frame(frame)? {
+            self.finish_copy(stream).await?;
+            return Ok(Control::Continue);
+          }
+        }
+        Either::Right(Ok(None)) => {
+          self.finish_copy(stream).await?;
+          return Ok(Control::Continue);
+        }
+        Either::Right(Err(diag)) => {
+          encode::send_error(&mut self.conn, &diag)?;
+          let _ = stream.finish().await;
+          return Ok(Control::StopBatch);
+        }
+      }
+    }
+  }
+
+  /// Applies one inbound frontend frame of a replication stream.
+  ///
+  /// Returns `Some(control)` when the copy session ends; `None` continues.
+  async fn handle_repl_inbound(
+    &mut self,
+    inbound: Option<(u8, Vec<u8>)>,
+    stream: &mut R::Stream,
+  ) -> Result<Option<Control>> {
+    match inbound {
+      Some((b'd', body)) => {
+        if let Err(diag) = stream.on_standby_status(&body).await {
+          encode::send_error(&mut self.conn, &diag)?;
+          let _ = stream.finish().await;
+          return Ok(Some(Control::StopBatch));
+        }
+      }
+      Some((b'X', _)) => {
+        let _ = stream.finish().await;
+        return Ok(Some(Control::Close));
+      }
+      Some((b'c' | b'f', _)) => {
+        self.finish_copy(stream).await?;
+        return Ok(Some(Control::Continue));
+      }
+      Some(_) => {}
+      None => {
+        let _ = stream.finish().await;
+        return Ok(Some(Control::Close));
+      }
+    }
+    Ok(None)
+  }
+
+  /// Reads one complete frontend frame of the replication stream.
+  async fn read_inbound(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+    encode::read_payload(&mut self.conn, self.managed_read).await
+  }
+
+  /// Completes reading one inbound replication frame after readiness was observed.
+  async fn read_inbound_ready(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+    encode::read_payload_ready(&mut self.conn, self.managed_read).await
+  }
+
+  /// Ends the copy session with `CopyDone` and the `COPY 0` tag.
+  async fn finish_copy(&mut self, stream: &mut R::Stream) -> Result<()> {
+    let _ = stream.finish().await;
+    encode::send_be(&mut self.conn, &BeMessage::CopyDone)?;
+    encode::send_command(&mut self.conn, "COPY 0")?;
+    Ok(())
+  }
+
+  /// Encodes one outbound replication frame; `true` means the stream is done.
+  fn send_repl_frame(&mut self, frame: ReplFrame<'_>) -> Result<bool> {
+    match frame {
+      ReplFrame::CopyBothStart => {
+        encode::send_be(
+          &mut self.conn,
+          &BeMessage::CopyBothResponse(CopyResponse {
+            binary: false,
+            column_format_li: Cow::Owned(Vec::new()),
+          }),
+        )?;
+        Ok(false)
+      }
+      ReplFrame::CopyData(data) => {
+        encode::send_be(&mut self.conn, &BeMessage::CopyData(&data))?;
+        Ok(false)
+      }
+      ReplFrame::ResultRowSet {
+        col_li,
+        row_li,
+        tag,
+      } => {
+        encode::send_row_description(&mut self.conn, &col_li)?;
+        encode::send_row_list(&mut self.conn, &row_li)?;
+        encode::send_command(&mut self.conn, &tag)?;
+        Ok(false)
+      }
+      ReplFrame::Done => Ok(true),
+    }
+  }
+
+  /// Reads the next frame, applying the deadlines and the abort token.
+  async fn read_frame(&mut self) -> Result<ReadOut> {
+    let abort = self.cancel.token.clone();
+    if abort.is_aborted() {
+      return Ok(ReadOut::Abort);
+    }
+    if self.txn == TxnState::Idle {
+      let deadline = self.timeout.idle_session_deadline(self.last_activity);
+      return match self.read_bounded(deadline, &abort).await? {
+        ReadWait::Frame(Some(tag)) => Ok(ReadOut::Frame(tag)),
+        ReadWait::Frame(None) => Ok(ReadOut::Eof),
+        ReadWait::Deadline => Ok(ReadOut::Deadline(TimeoutKind::IdleSession)),
+        ReadWait::Abort => Ok(ReadOut::Abort),
+      };
+    }
+    // Waiting for the next command inside a transaction.
+    let (deadline, kind) = match self.timeout.wait_deadline(self.last_activity) {
+      Some((deadline, kind)) => (Some(deadline), Some(kind)),
+      None => (None, None),
+    };
+    match self.read_bounded(deadline, &abort).await? {
+      ReadWait::Frame(Some(tag)) => Ok(ReadOut::Frame(tag)),
+      ReadWait::Frame(None) => Ok(ReadOut::Eof),
+      ReadWait::Deadline => Ok(ReadOut::Deadline(
+        kind.unwrap_or(TimeoutKind::IdleInTransaction),
+      )),
+      ReadWait::Abort => Ok(ReadOut::Abort),
+    }
+  }
+
+  /// Races one frame read against an optional deadline and the abort token.
+  async fn read_bounded(
+    &mut self,
+    deadline: Option<Instant>,
+    abort: &AbortToken,
+  ) -> Result<ReadWait> {
+    match deadline {
+      Some(deadline) => {
+        match select(
+          self.read_one(),
+          select(abort.aborted(), sleep_until(deadline)),
+        )
+        .await
+        {
+          Either::Left(frame) => frame.map(ReadWait::Frame),
+          Either::Right(Either::Left(())) => Ok(ReadWait::Abort),
+          Either::Right(Either::Right(())) => Ok(ReadWait::Deadline),
+        }
+      }
+      None => match select(self.read_one(), abort.aborted()).await {
+        Either::Left(frame) => frame.map(ReadWait::Frame),
+        Either::Right(()) => Ok(ReadWait::Abort),
+      },
+    }
+  }
+
+  /// Reads one complete frame through the selected receive path.
+  async fn read_one(&mut self) -> Result<Option<u8>> {
+    encode::read_payload_into(&mut self.conn, self.managed_read, &mut self.read_buf).await
+  }
+
+  /// Rolls back uncommitted work and releases pessimistic locks.
+  async fn rollback(&mut self) {
+    if let Err(err) = self.session.abort_and_rollback().await {
+      log::debug!("anydb_pg_server: rollback failed: {err:?}");
+    }
+  }
+
+  /// Marks an active explicit transaction aborted or rolls back an implicit statement.
+  async fn mark_failed(&mut self) {
+    if let Err(err) = self.session.mark_failed().await {
+      log::debug!("anydb_pg_server: mark_failed failed: {err:?}");
+    }
+  }
+
+  /// Replaces an aborted registration so a later statement starts cleanly.
+  fn rearm_cancel(&mut self) {
+    self.registry.remove(self.pid);
+    let token = match self.cancel.secret {
+      CancelSecret::Mac(secret) => self.registry.register(self.pid, &secret),
+      CancelSecret::Derived(_) => {
+        self
+          .registry
+          .register_derived(self.pid, self.conn_epoch, self.proto_ver)
+          .1
+      }
+    };
+    self.cancel.token = token;
+  }
+
+  /// Mirrors the executor value of the server-owned GUC into the front end.
+  fn sync_guc_from_session(&mut self) {
+    self.guc.on_conflict_defer_autoid = !matches!(
+      self.session.get_guc(ON_CONFLICT_DEFER_AUTOID).as_deref(),
+      Some(GUC_OFF)
+    );
+  }
+
+  /// Refreshes the transaction state from the executor.
+  fn sync_txn(&mut self) {
+    let status = self.session.txn_status();
+    match status {
+      TxnState::Idle => self.timeout.end_txn(),
+      TxnState::InTxn | TxnState::Failed => self.timeout.begin_txn(Instant::now()),
+    }
+    self.txn = status;
+  }
+
+  /// Re-resolves the timeout policy after a GUC change.
+  fn refresh_timeout(&mut self) {
+    let cfg = self.session.timeout_cfg();
+    self.timeout.refresh(
+      cfg,
+      self.auth.tenant_ceiling,
+      self.auth.db_ceiling,
+      self.auth.role_ceiling,
+    );
+  }
+
+  /// Dehydrates the session into an idle connection.
+  fn finish_idle(self) -> Result<RunEnd> {
+    let Self {
+      conn,
+      auth,
+      session,
+      repl,
+      pid,
+      conn_epoch,
+      proto_ver,
+      cancel,
+      timeout,
+      replication,
+      guc,
+      prep,
+      deep_idle,
+      registry,
+      ..
+    } = self;
+    registry.remove(pid);
+    drop(repl);
+    let mut guc_delta = session.guc_delta();
+    if !guc.on_conflict_defer_autoid {
+      guc::push_setting(&mut guc_delta, ON_CONFLICT_DEFER_AUTOID, GUC_OFF);
+    }
+    drop(session);
+    let secret = cancel.secret;
+    let peer = conn.peer;
+    let tls_mode = stream_tls_mode(&conn);
+    let Ok(state) = conn.into_idle() else {
+      return Ok(RunEnd::Closed { pid });
+    };
+    let IdleState { io, tls, cfg, pool } = state;
+    let idle_since = Instant::now();
+    let prep = (!prep.is_empty()).then(|| Box::new(prep));
+    Ok(RunEnd::Idle(Box::new(ParkPart {
+      state: IdleState {
+        io,
+        tls: None,
+        cfg,
+        pool,
+      },
+      tls_mode,
+      tls: tls.map(Box::new),
+      pid,
+      conn_epoch,
+      proto_ver,
+      replication,
+      secret,
+      auth: Box::new(auth),
+      guc: (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta)),
+      prep,
+      peer,
+      idle_deadline: timeout.idle_session_deadline(idle_since),
+      deep_at: idle_since + deep_idle,
+    })))
+  }
+
+  /// Ends a closed session.
+  async fn finish_closed(mut self) -> Result<RunEnd> {
+    // A disconnect aborts in-flight work before the rollback can observe it,
+    // matching the cancel plane so no executor call keeps running.
+    self.registry.abort(self.pid);
+    self.rollback().await;
+    self.registry.remove(self.pid);
+    let _ = self.conn.shutdown().await;
+    Ok(RunEnd::Closed { pid: self.pid })
+  }
+}
+
+/// Sends a row description or `NoData` for one described object.
+fn send_field_list(conn: &mut Conn, field_li: &[FieldDescription<'_>]) -> Result<Control> {
+  if field_li.is_empty() {
+    encode::send_no_data(conn)?;
+  } else {
+    encode::send_row_description(conn, field_li)?;
+  }
+  Ok(Control::Continue)
+}
+
+/// Reads the TLS mode of a channel before draining it.
+fn stream_tls_mode(conn: &Conn) -> IdleTlsMode {
+  if conn.stream.io().is_tls() {
+    if conn.stream.io().is_ktls_offloaded() {
+      IdleTlsMode::Ktls
+    } else {
+      IdleTlsMode::UserTls
+    }
+  } else {
+    IdleTlsMode::Plain
+  }
+}
+
+/// Returns true if `sql` contains `;` outside single- or double-quoted strings.
+fn has_unquoted_semicolon(sql: &str) -> bool {
+  let mut quote = 0_u8;
+  let raw = sql.as_bytes();
+  let mut idx = 0;
+  while idx < raw.len() {
+    let ch = raw[idx];
+    if quote != 0 {
+      if ch == quote {
+        if raw.get(idx + 1) == Some(&quote) {
+          idx += 2;
+          continue;
+        }
+        quote = 0;
+      }
+    } else if ch == b'\'' || ch == b'"' {
+      quote = ch;
+    } else if ch == b';' {
+      return true;
+    }
+    idx += 1;
+  }
+  false
+}

@@ -1,0 +1,768 @@
+//! PostgreSQL 19 aligned catalog metadata.
+//!
+//! The model stores the logical 4-level identity plus every physical fact the
+//! executor needs: Mode A scope, physical table id, catalog epoch, column
+//! defaults for Row v2 backfill, expression bytes and online index state.
+
+use core::fmt;
+
+use anydb_base::{
+  ColId, DatabaseId, IndexId, Oid, OidMap, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId,
+  SqlType, TableId, TenantId, TierPolicy, TimeoutCeiling,
+};
+use hipstr::LocalHipStr;
+
+use crate::{
+  codec,
+  error::{Error, Result},
+};
+
+/// Width of the encoded object header written before a table value.
+pub const OBJ_HEADER_LEN: usize = 16;
+
+/// How a generated column is materialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum GeneratedKind {
+  /// Ordinary stored column.
+  #[default]
+  None = 0,
+  /// Computed at write time.
+  Stored = 1,
+  /// Computed at read time.
+  Virtual = 2,
+}
+
+impl GeneratedKind {
+  /// PostgreSQL `pg_attribute.attgenerated` character.
+  #[inline]
+  pub const fn as_char(self) -> char {
+    match self {
+      Self::None => '\0',
+      Self::Stored => 's',
+      Self::Virtual => 'v',
+    }
+  }
+
+  /// Parses `pg_attribute.attgenerated`, where the empty value means `None`.
+  pub fn from_char(raw: char) -> Result<Self> {
+    match raw {
+      '\0' => Ok(Self::None),
+      's' => Ok(Self::Stored),
+      'v' => Ok(Self::Virtual),
+      _ => Err(Error::CorruptValue),
+    }
+  }
+}
+
+/// PostgreSQL `pg_class.relreplident` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum ReplicaIdentity {
+  /// Primary key or first unique index.
+  #[default]
+  Default = 0,
+  /// No identity is recorded.
+  Nothing = 1,
+  /// Whole row is logged.
+  Full = 2,
+  /// A named unique index is logged.
+  Index = 3,
+}
+
+impl ReplicaIdentity {
+  /// PostgreSQL identity character.
+  #[inline]
+  pub const fn as_char(self) -> char {
+    match self {
+      Self::Default => 'd',
+      Self::Nothing => 'n',
+      Self::Full => 'f',
+      Self::Index => 'i',
+    }
+  }
+
+  /// Parses a PostgreSQL identity character.
+  pub fn from_char(raw: char) -> Result<Self> {
+    match raw {
+      'd' => Ok(Self::Default),
+      'n' => Ok(Self::Nothing),
+      'f' => Ok(Self::Full),
+      'i' => Ok(Self::Index),
+      _ => Err(Error::CorruptValue),
+    }
+  }
+}
+
+/// PostgreSQL `pg_constraint.contype` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ConstraintKind {
+  /// `CHECK`.
+  Check = 0,
+  /// `FOREIGN KEY`.
+  ForeignKey = 1,
+  /// `PRIMARY KEY`.
+  PrimaryKey = 2,
+  /// `UNIQUE`.
+  Unique = 3,
+  /// Constraint trigger.
+  Trigger = 4,
+  /// `EXCLUDE`.
+  Exclusion = 5,
+  /// `NOT NULL`, a first-class row since PostgreSQL 17.
+  NotNull = 6,
+}
+
+impl ConstraintKind {
+  /// PostgreSQL `contype` character.
+  #[inline]
+  pub const fn as_char(self) -> char {
+    match self {
+      Self::Check => 'c',
+      Self::ForeignKey => 'f',
+      Self::PrimaryKey => 'p',
+      Self::Unique => 'u',
+      Self::Trigger => 't',
+      Self::Exclusion => 'x',
+      Self::NotNull => 'n',
+    }
+  }
+
+  /// Parses a PostgreSQL `contype` character.
+  pub fn from_char(raw: char) -> Result<Self> {
+    match raw {
+      'c' => Ok(Self::Check),
+      'f' => Ok(Self::ForeignKey),
+      'p' => Ok(Self::PrimaryKey),
+      'u' => Ok(Self::Unique),
+      't' => Ok(Self::Trigger),
+      'x' => Ok(Self::Exclusion),
+      'n' => Ok(Self::NotNull),
+      _ => Err(Error::CorruptValue),
+    }
+  }
+}
+
+/// Lifecycle of one secondary index during online DDL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum IndexState {
+  /// Not present in the catalog.
+  Absent = 0,
+  /// Old rows may still read it; new writes only delete.
+  DeleteOnly = 1,
+  /// New writes maintain it; the optimizer cannot see it yet.
+  WriteOnly = 2,
+  /// New writes maintain it while historical rows are backfilled.
+  WriteReorg = 3,
+  /// Visible to the optimizer and fully maintained.
+  #[default]
+  Public = 4,
+}
+
+impl IndexState {
+  /// Whether the optimizer may use the index.
+  #[inline]
+  pub const fn is_public(self) -> bool {
+    matches!(self, Self::Public)
+  }
+
+  /// Whether a DML insert or update must maintain the index.
+  #[inline]
+  pub const fn maintains_write(self) -> bool {
+    matches!(self, Self::WriteOnly | Self::WriteReorg | Self::Public)
+  }
+
+  /// Whether a DML delete must remove index entries.
+  #[inline]
+  pub const fn maintains_delete(self) -> bool {
+    matches!(
+      self,
+      Self::DeleteOnly | Self::WriteOnly | Self::WriteReorg | Self::Public
+    )
+  }
+
+  /// Whether an online backfill may run in this state.
+  #[inline]
+  pub const fn permits_backfill(self) -> bool {
+    matches!(self, Self::WriteOnly | Self::WriteReorg)
+  }
+
+  /// Next state of the forward-only online DDL pipeline.
+  #[inline]
+  pub const fn next(self) -> Option<Self> {
+    match self {
+      Self::Absent => Some(Self::DeleteOnly),
+      Self::DeleteOnly => Some(Self::WriteOnly),
+      Self::WriteOnly => Some(Self::WriteReorg),
+      Self::WriteReorg => Some(Self::Public),
+      Self::Public => None,
+    }
+  }
+
+  /// Raw discriminant.
+  #[inline]
+  pub const fn as_u8(self) -> u8 {
+    self as u8
+  }
+
+  /// Decodes a raw discriminant.
+  pub fn from_u8(raw: u8) -> Result<Self> {
+    match raw {
+      0 => Ok(Self::Absent),
+      1 => Ok(Self::DeleteOnly),
+      2 => Ok(Self::WriteOnly),
+      3 => Ok(Self::WriteReorg),
+      4 => Ok(Self::Public),
+      _ => Err(Error::CorruptValue),
+    }
+  }
+}
+
+/// One `pg_attribute` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnMeta {
+  /// Column identifier, always `>= 1`.
+  pub col_id: ColId,
+  /// Column name.
+  pub name: LocalHipStr<'static>,
+  /// Declared SQL type.
+  pub pg_type: SqlType,
+  /// Element type when `pg_type` is an array column (`SqlType::AnyArray`).
+  pub elem_type: Option<SqlType>,
+  /// Type modifier, or `-1` when absent.
+  pub typmod: i32,
+  /// Whether the column rejects `NULL`.
+  pub not_null: bool,
+  /// Default value used to backfill rows written before the column existed.
+  pub default_val: Option<OwnedDatum>,
+  /// Generated-column kind.
+  pub attgenerated: GeneratedKind,
+  /// Dropped columns keep their slot but are never read.
+  pub dropped: bool,
+}
+
+impl ColumnMeta {
+  /// Builds a plain stored column with no default.
+  pub fn new(col_id: ColId, name: &str, pg_type: SqlType) -> Self {
+    Self {
+      col_id,
+      name: LocalHipStr::from(name),
+      pg_type,
+      elem_type: None,
+      typmod: -1,
+      not_null: false,
+      default_val: None,
+      attgenerated: GeneratedKind::None,
+      dropped: false,
+    }
+  }
+
+  /// Attaches an array element type to this column metadata.
+  #[inline]
+  pub const fn with_elem_type(mut self, elem: SqlType) -> Self {
+    self.elem_type = Some(elem);
+    self
+  }
+
+  /// Wire type OID reported in `pg_attribute.atttypid`, `RowDescription`, and `Relation`.
+  #[inline]
+  pub const fn wire_oid(&self) -> Oid {
+    if matches!(self.pg_type, SqlType::AnyArray)
+      && let Some(elem) = self.elem_type
+      && let Some(arr_oid) = OidMap::array_oid(elem)
+    {
+      return arr_oid;
+    }
+    self.pg_type.oid()
+  }
+}
+
+/// One `pg_constraint` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstraintMeta {
+  /// Constraint name.
+  pub name: LocalHipStr<'static>,
+  /// PostgreSQL constraint OID (`0` triggers derived catalog OID fallback).
+  pub pg_oid: u32,
+  /// `contype`.
+  pub kind: ConstraintKind,
+  /// Whether the constraint is enforced for new rows.
+  pub conenforced: bool,
+  /// Whether the constraint is a temporal `PERIOD` constraint.
+  pub conperiod: bool,
+  /// Constrained columns.
+  pub col_li: Vec<ColId>,
+  /// Serialized expression bytes for `CHECK`, exclusion or NOT NULL.
+  pub expr_raw: Option<Vec<u8>>,
+}
+
+impl ConstraintMeta {
+  /// Builds a PostgreSQL 17+ first-class `NOT NULL` constraint.
+  pub fn not_null(name: &str, col_li: Vec<ColId>) -> Self {
+    Self {
+      name: LocalHipStr::from(name),
+      pg_oid: 0,
+      kind: ConstraintKind::NotNull,
+      conenforced: true,
+      conperiod: false,
+      col_li,
+      expr_raw: None,
+    }
+  }
+
+  /// Sets the explicit PostgreSQL constraint OID.
+  #[must_use]
+  pub const fn with_pg_oid(mut self, pg_oid: u32) -> Self {
+    self.pg_oid = pg_oid;
+    self
+  }
+}
+
+/// Optional collation and operator class qualifiers for one index key column.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexKeyAttr {
+  /// Lower-cased collation name, or empty for column default.
+  pub collation: LocalHipStr<'static>,
+  /// Lower-cased operator class name, or empty for type default.
+  pub opclass: LocalHipStr<'static>,
+}
+
+impl IndexKeyAttr {
+  /// Builds an index key attribute descriptor.
+  pub fn new(collation: &str, opclass: &str) -> Self {
+    Self {
+      collation: LocalHipStr::from(collation),
+      opclass: LocalHipStr::from(opclass),
+    }
+  }
+
+  /// Whether both collation and operator class use defaults.
+  pub fn is_default(&self) -> bool {
+    self.collation.is_empty() && self.opclass.is_empty()
+  }
+}
+
+/// One `pg_index` row plus the maintenance facts the index layer needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexMeta {
+  /// Index identifier.
+  pub index_id: IndexId,
+  /// Index name.
+  pub name: LocalHipStr<'static>,
+  /// PostgreSQL OID.
+  pub pg_oid: u32,
+  /// Key columns, in index order.
+  pub key_col_li: Vec<ColId>,
+  /// Optional collation/opclass qualifiers aligned with `key_col_li` (empty when all default).
+  pub key_attr_li: Vec<IndexKeyAttr>,
+  /// Non-key `INCLUDE` columns.
+  pub include_col_li: Vec<ColId>,
+  /// Whether the index enforces uniqueness.
+  pub unique: bool,
+  /// Whether `NULL` compares equal inside the unique constraint.
+  pub nulls_not_distinct: bool,
+  /// Serialized expression key bytes; replaces the column list when present.
+  pub expr_raw: Option<Vec<u8>>,
+  /// Serialized partial-index predicate bytes.
+  pub pred_raw: Option<Vec<u8>>,
+  /// Online lifecycle state.
+  pub state: IndexState,
+}
+
+impl IndexMeta {
+  /// Builds a plain B-tree index over `key_col_li`.
+  pub fn new(index_id: IndexId, name: &str, pg_oid: u32, key_col_li: Vec<ColId>) -> Self {
+    Self {
+      index_id,
+      name: LocalHipStr::from(name),
+      pg_oid,
+      key_col_li,
+      key_attr_li: Vec::new(),
+      include_col_li: Vec::new(),
+      unique: false,
+      nulls_not_distinct: false,
+      expr_raw: None,
+      pred_raw: None,
+      state: IndexState::Public,
+    }
+  }
+}
+
+/// One `pg_class` table row and its physical placement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableMeta {
+  /// Tenant owning the table.
+  pub tenant_id: TenantId,
+  /// Database owning the table.
+  pub db_id: DatabaseId,
+  /// Schema owning the table.
+  pub schema_id: SchemaId,
+  /// Logical table identifier.
+  pub table_id: TableId,
+  /// Unqualified table name.
+  pub name: LocalHipStr<'static>,
+  /// PostgreSQL OID.
+  pub pg_oid: u32,
+  /// Mode B dedicated physical table, or the Mode A shared template id.
+  pub phys_table_id: i64,
+  /// Mode A isolation scope; `None` for Mode B.
+  pub scope_id: Option<ScopeId>,
+  /// Temporary table.
+  pub temporary: bool,
+  /// Unlogged table.
+  pub unlogged: bool,
+  /// `pg_class.relreplident`.
+  pub replica_identity: ReplicaIdentity,
+  /// `pg_class.relallfrozen`.
+  pub relallfrozen: i64,
+  /// Monotonic table schema version.
+  pub table_version: u64,
+  /// Columns in `col_id` order.
+  pub column_li: Vec<ColumnMeta>,
+  /// Constraints.
+  pub constraint_li: Vec<ConstraintMeta>,
+  /// Secondary indexes.
+  pub index_li: Vec<IndexMeta>,
+  /// Physical placement and write admission of the rows.
+  pub tier_policy: TierPolicy,
+  /// Whether row-level security is enabled (`pg_class.relrowsecurity`).
+  pub rls: bool,
+  /// Whether row-level security applies even to the table owner (`pg_class.relforcerowsecurity`).
+  pub force_rls: bool,
+  /// Role identifier owning the table (`pg_class.relowner`).
+  pub owner: RoleId,
+}
+
+impl TableMeta {
+  /// Whether this table uses a Mode A shared physical template.
+  #[inline]
+  pub fn is_shared(&self) -> bool {
+    self.scope_id.is_some()
+  }
+
+  /// Looks up one column by identifier.
+  #[inline]
+  pub fn column(&self, col_id: ColId) -> Option<&ColumnMeta> {
+    self.column_li.iter().find(|col| col.col_id == col_id)
+  }
+
+  /// Looks up one index by identifier.
+  #[inline]
+  pub fn index(&self, index_id: IndexId) -> Option<&IndexMeta> {
+    self.index_li.iter().find(|idx| idx.index_id == index_id)
+  }
+
+  /// Header written before every object value; the CDC stream reads only this.
+  #[inline]
+  pub fn obj_header(&self, catalog_epoch: u64) -> ObjHeader {
+    ObjHeader {
+      table_version: self.table_version,
+      catalog_epoch,
+    }
+  }
+
+  /// Encodes the full descriptor behind the fixed object header.
+  pub fn encode(&self, catalog_epoch: u64) -> Result<Vec<u8>> {
+    codec::encode_table_meta(self, catalog_epoch)
+  }
+
+  /// Decodes a full descriptor.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    codec::decode_table_meta(raw)
+  }
+}
+
+/// Fixed 16-byte prefix of a stored table value.
+///
+/// Keeping the version and epoch first lets the CDC invalidation path decode
+/// an event without materializing the whole metadata row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjHeader {
+  /// Table schema version.
+  pub table_version: u64,
+  /// Tenant catalog epoch at publication time.
+  pub catalog_epoch: u64,
+}
+
+impl ObjHeader {
+  /// Encodes the fixed header.
+  #[inline]
+  pub fn encode(&self) -> [u8; OBJ_HEADER_LEN] {
+    let mut out = [0_u8; OBJ_HEADER_LEN];
+    out[..8].copy_from_slice(&self.table_version.to_be_bytes());
+    out[8..].copy_from_slice(&self.catalog_epoch.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed header from the start of `raw`.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    let head = raw.get(..OBJ_HEADER_LEN).ok_or(Error::CorruptValue)?;
+    let mut version = [0_u8; 8];
+    version.copy_from_slice(head.get(..8).ok_or(Error::CorruptValue)?);
+    let mut epoch = [0_u8; 8];
+    epoch.copy_from_slice(head.get(8..).ok_or(Error::CorruptValue)?);
+    Ok(Self {
+      table_version: u64::from_be_bytes(version),
+      catalog_epoch: u64::from_be_bytes(epoch),
+    })
+  }
+}
+
+/// One `pg_database` row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DatabaseMeta {
+  /// PostgreSQL OID.
+  pub pg_oid: u32,
+  /// Logical database identifier inside the tenant.
+  pub db_id: DatabaseId,
+  /// Owner role.
+  pub owner_role_id: RoleId,
+  /// Database name.
+  pub name: LocalHipStr<'static>,
+  /// `datlocale`.
+  pub datlocale: LocalHipStr<'static>,
+  /// `datlocprovider`: `'i'`, `'c'` or `'b'`.
+  pub datlocprovider: char,
+  /// `pg_encoding_to_char(encoding)`.
+  pub encoding: i32,
+  /// `datcollate`.
+  pub collate: LocalHipStr<'static>,
+  /// `datctype`.
+  pub ctype: LocalHipStr<'static>,
+  /// Hard upper bounds this database imposes on its roles and sessions.
+  pub timeout_ceiling: TimeoutCeiling,
+  /// Connection cap of this database; zero inherits the tenant cap.
+  pub max_conn: u32,
+}
+
+impl DatabaseMeta {
+  /// Encodes the descriptor.
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    codec::encode_database(self)
+  }
+
+  /// Decodes the descriptor.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    codec::decode_database(raw)
+  }
+}
+
+/// One tenant row and its non-bypassable timeout policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TenantMeta {
+  /// Tenant identifier.
+  pub tenant_id: TenantId,
+  /// Tenant name.
+  pub name: LocalHipStr<'static>,
+  /// Logical catalog epoch bumped on every tenant-level DDL.
+  pub catalog_epoch: u64,
+  /// Hard upper bounds resolved against database, role and session policy.
+  pub timeout_ceiling: TimeoutCeiling,
+  /// Connection cap of this tenant; zero means unlimited.
+  pub max_conn: u32,
+  /// Whether every session of this tenant must negotiate TLS.
+  pub require_tls: bool,
+}
+
+impl TenantMeta {
+  /// Encodes the descriptor.
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    codec::encode_tenant(self)
+  }
+
+  /// Decodes the descriptor.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    codec::decode_tenant(raw)
+  }
+}
+
+/// One tenant-scoped PG role or login user.
+///
+/// The primary key is `(tenant_id, role_id)` and the name index is
+/// `(tenant_id, name)`, so different tenants own independent namespaces and
+/// can each define `app`, `readonly` or `admin` without conflicting.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RoleMeta {
+  /// Logical role identifier.
+  pub role_id: RoleId,
+  /// Tenant owning the role; the platform superuser uses tenant zero.
+  pub tenant_id: TenantId,
+  /// PostgreSQL OID exposed on the wire.
+  pub pg_oid: u32,
+  /// Role name inside the tenant namespace.
+  pub name: LocalHipStr<'static>,
+  /// Administrative breadth of the role.
+  pub scope: RoleScope,
+  /// Database the role is confined to, if any.
+  pub allowed_db_id: Option<DatabaseId>,
+  /// `rolcanlogin`.
+  pub can_login: bool,
+  /// `rolcreatedb`.
+  pub can_create_db: bool,
+  /// `rolcreaterole`.
+  pub can_create_role: bool,
+  /// `rolbypassrls`.
+  pub bypass_rls: bool,
+  /// `rolreplication`.
+  pub can_replicate: bool,
+  /// `rolconnlimit`; `-1` inherits the tenant connection cap.
+  pub conn_limit: i32,
+  /// `rolvaliduntil` in microseconds since the Unix epoch.
+  pub valid_until_us: Option<i64>,
+  /// SCRAM-SHA-256 verifier; `None` disables password login.
+  pub scram_verifier: Option<Vec<u8>>,
+  /// Hard upper bounds this role imposes on its own sessions.
+  pub timeout_ceiling: TimeoutCeiling,
+}
+
+impl fmt::Debug for RoleMeta {
+  #[inline]
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    // The SCRAM verifier is a credential, so it is never rendered by `{:?}`.
+    f.debug_struct("RoleMeta")
+      .field("role_id", &self.role_id)
+      .field("tenant_id", &self.tenant_id)
+      .field("pg_oid", &self.pg_oid)
+      .field("name", &self.name)
+      .field("scope", &self.scope)
+      .field("allowed_db_id", &self.allowed_db_id)
+      .field("can_login", &self.can_login)
+      .field("can_create_db", &self.can_create_db)
+      .field("can_create_role", &self.can_create_role)
+      .field("bypass_rls", &self.bypass_rls)
+      .field("can_replicate", &self.can_replicate)
+      .field("conn_limit", &self.conn_limit)
+      .field("valid_until_us", &self.valid_until_us)
+      .field("timeout_ceiling", &self.timeout_ceiling)
+      .finish_non_exhaustive()
+  }
+}
+
+impl RoleMeta {
+  /// Encodes the descriptor.
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    codec::encode_role(self)
+  }
+
+  /// Decodes the descriptor.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    codec::decode_role(raw)
+  }
+}
+
+/// Flags of one `pg_auth_members` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RoleMemberMeta {
+  /// `admin_option`.
+  pub admin_option: bool,
+  /// `inherit_option`, added in PostgreSQL 16.
+  pub inherit_option: bool,
+  /// `set_option`, added in PostgreSQL 16.
+  pub set_option: bool,
+}
+
+impl RoleMemberMeta {
+  /// Encodes the flags.
+  pub fn encode(&self) -> [u8; 3] {
+    codec::encode_role_member(self)
+  }
+
+  /// Decodes the flags.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    codec::decode_role_member(raw)
+  }
+}
+
+/// Encoded width of one GC lease row.
+pub const GC_LEASE_LEN: usize = 20;
+
+/// Per-keyspace GC coordinator lease.
+///
+/// Only the core holding a non-expired lease may advance the V2 GC safe point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GcLease {
+  /// Core currently owning the lease.
+  pub owner_core: u32,
+  /// Monotonic lease generation used to fence stale owners.
+  pub lease_epoch: u64,
+  /// Wall-clock expiry in milliseconds.
+  pub expire_ts: u64,
+}
+
+impl GcLease {
+  /// Encodes the fixed-width lease value.
+  #[inline]
+  pub fn encode(&self) -> [u8; GC_LEASE_LEN] {
+    let mut out = [0_u8; GC_LEASE_LEN];
+    out[..4].copy_from_slice(&self.owner_core.to_be_bytes());
+    out[4..12].copy_from_slice(&self.lease_epoch.to_be_bytes());
+    out[12..].copy_from_slice(&self.expire_ts.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    let head = raw.get(..GC_LEASE_LEN).ok_or(Error::CorruptValue)?;
+    let mut owner = [0_u8; 4];
+    owner.copy_from_slice(head.get(..4).ok_or(Error::CorruptValue)?);
+    let mut epoch = [0_u8; 8];
+    epoch.copy_from_slice(head.get(4..12).ok_or(Error::CorruptValue)?);
+    let mut expire = [0_u8; 8];
+    expire.copy_from_slice(head.get(12..).ok_or(Error::CorruptValue)?);
+    Ok(Self {
+      owner_core: u32::from_be_bytes(owner),
+      lease_epoch: u64::from_be_bytes(epoch),
+      expire_ts: u64::from_be_bytes(expire),
+    })
+  }
+
+  /// Whether the lease is still valid at `now_ts`.
+  #[inline]
+  pub const fn is_live(&self, now_ts: u64) -> bool {
+    self.expire_ts > now_ts
+  }
+}
+
+/// Object identity of one catalog cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableKey {
+  /// Tenant identifier.
+  pub tenant_id: u64,
+  /// Database identifier.
+  pub db_id: u64,
+  /// Schema identifier.
+  pub schema_id: u64,
+  /// Table identifier.
+  pub table_id: u64,
+}
+
+impl TableKey {
+  /// Builds a key from the four-level identity.
+  #[inline]
+  pub fn new(
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    table_id: TableId,
+  ) -> Self {
+    Self {
+      tenant_id: tenant_id.get(),
+      db_id: db_id.get(),
+      schema_id: schema_id.get(),
+      table_id: table_id.get(),
+    }
+  }
+
+  /// Borrows the identity as typed identifiers.
+  #[inline]
+  pub fn typed(self) -> (TenantId, DatabaseId, SchemaId, TableId) {
+    (
+      TenantId::new(self.tenant_id),
+      DatabaseId::new(self.db_id),
+      SchemaId::new(self.schema_id),
+      TableId::new(self.table_id),
+    )
+  }
+}

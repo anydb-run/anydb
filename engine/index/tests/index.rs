@@ -1,0 +1,612 @@
+//! Index codec, uniqueness, covering, expression, vector and backfill tests.
+
+use std::error;
+
+use anydb_base::{ColId, IndexId, KeyBound, OwnedDatum, ScopeId, TenantId, TimeoutBudget};
+use anydb_catalog::{IndexMeta, IndexState};
+use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_index::{
+  DeltaQueue, Error, Handle, Hnsw, IndexSpec, KvHnsw, KvHnswIndex, KvMutation, Maintainer, Row,
+  ScalarValue, VectorMetric, admin_check_index, compile_expr, decode_adjacency,
+  decode_unique_value, decode_vector, encode_adjacency, encode_expr, encode_unique_value,
+  encode_vector, supports_tikv_index_pushdown, write_reorg_batch,
+};
+use anydb_kv::{MockCluster, MockTiKvClient};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn row(pk: &[u8], id: i64, name: &'static str) -> Row {
+  Row::new(pk.to_vec())
+    .with_field(ColId::new(1), OwnedDatum::Int8(id))
+    .with_field(ColId::new(2), OwnedDatum::Text(name.into()))
+}
+
+fn unique_spec(nulls_not_distinct: bool) -> IndexSpec {
+  IndexSpec::new(
+    TenantId::new(1),
+    1024,
+    None,
+    IndexId::new(7),
+    vec![ColId::new(1)],
+  )
+  .with_unique(true)
+  .with_nulls_not_distinct(nulls_not_distinct)
+}
+
+#[test]
+fn reorg_batch_one_pc_skips_the_commit_rpc() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    cluster.set_one_pc(true);
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let mutation_li = vec![
+      KvMutation::put(b"idx-a".to_vec(), b"a".to_vec()),
+      KvMutation::put(b"idx-b".to_vec(), b"b".to_vec()),
+    ];
+    let written = write_reorg_batch(&kv, &mutation_li, TimeoutBudget::empty()).await?;
+    assert_eq!(written, 2);
+    assert_eq!(cluster.commit_call_cnt(), 0);
+    assert_eq!(cluster.prewrite_call_cnt(), 1);
+    let ts = cluster.tso_one();
+    assert!(cluster.get_value(&codec.pack_key(b"idx-a"), ts).is_some());
+    Ok(())
+  })
+}
+
+#[test]
+fn clustered_value_roundtrip_for_every_handle_width() -> TestResult {
+  let int_value = encode_unique_value(&Handle::Int(42))?;
+  assert_eq!(int_value.len(), 8);
+  assert_eq!(decode_unique_value(&int_value)?, Handle::Int(42));
+
+  for width in 4..=9 {
+    let raw: Vec<u8> = (0..width).map(|index| index as u8 + 1).collect();
+    let value = encode_unique_value(&Handle::Common(raw.clone()))?;
+    assert!(value.starts_with(&[0, 125, 1, 127]));
+    assert_eq!(value.len(), 6 + width);
+    assert_eq!(decode_unique_value(&value)?, Handle::Common(raw));
+  }
+  let too_short = encode_unique_value(&Handle::Common(vec![1, 2, 3]));
+  assert!(too_short.is_err());
+  Ok(())
+}
+
+#[test]
+fn null_distinct_allow_repeat_null_while_not_distinct_conflict() -> TestResult {
+  let distinct = unique_spec(false);
+  let first_row = Row::new(vec![1]).with_field(ColId::new(1), OwnedDatum::Null);
+  let second_row = Row::new(vec![2]).with_field(ColId::new(1), OwnedDatum::Null);
+  let first = distinct
+    .entry(&first_row, &Handle::Int(1))?
+    .ok_or("missing entry")?;
+  let second = distinct
+    .entry(&second_row, &Handle::Int(2))?
+    .ok_or("missing entry")?;
+  assert_ne!(first.key, second.key);
+  assert_eq!(first.value, vec![0x01]);
+  assert_eq!(distinct.decode(&first)?.handle, Handle::Int(1));
+  assert_eq!(distinct.decode(&second)?.handle, Handle::Int(2));
+
+  let not_distinct = unique_spec(true);
+  let first = not_distinct
+    .entry(&first_row, &Handle::Int(1))?
+    .ok_or("missing entry")?;
+  let second = not_distinct
+    .entry(&second_row, &Handle::Int(2))?
+    .ok_or("missing entry")?;
+  assert_eq!(first.key, second.key);
+  assert_eq!(not_distinct.decode(&first)?.handle, Handle::Int(1));
+  assert_eq!(not_distinct.decode(&second)?.handle, Handle::Int(2));
+  Ok(())
+}
+
+#[test]
+fn unique_null_distinct_with_include_preserves_payload() -> TestResult {
+  let spec = unique_spec(false).with_include(vec![ColId::new(2)]);
+  let first_row = Row::new(vec![1])
+    .with_field(ColId::new(1), OwnedDatum::Null)
+    .with_field(ColId::new(2), OwnedDatum::Text("left".into()));
+  let second_row = Row::new(vec![2])
+    .with_field(ColId::new(1), OwnedDatum::Null)
+    .with_field(ColId::new(2), OwnedDatum::Text("right".into()));
+  let first = spec
+    .entry(&first_row, &Handle::Int(1))?
+    .ok_or("missing entry")?;
+  let second = spec
+    .entry(&second_row, &Handle::Int(2))?
+    .ok_or("missing entry")?;
+  assert_ne!(first.key, second.key);
+  assert_eq!(first.value.first(), Some(&0x02));
+  let decoded = spec.decode(&first)?;
+  assert_eq!(decoded.include_li, vec![ScalarValue::Raw(b"left".to_vec())]);
+  assert_eq!(decoded.handle, Handle::Int(1));
+  Ok(())
+}
+
+#[test]
+fn handle_int_with_leading_msb_03_roundtrips() -> TestResult {
+  let raw = 0x0300_0000_0000_0001_u64 ^ (1_u64 << 63);
+  let value = raw as i64;
+  let encoded = encode_unique_value(&Handle::Int(value))?;
+  assert_eq!(encoded.first(), Some(&0x03));
+  assert_eq!(decode_unique_value(&encoded)?, Handle::Int(value));
+
+  let spec = unique_spec(false);
+  let base = row(b"pk", 7, "x");
+  let entry = spec
+    .entry(&base, &Handle::Int(value))?
+    .ok_or("missing entry")?;
+  assert_eq!(spec.decode(&entry)?.handle, Handle::Int(value));
+  Ok(())
+}
+
+#[test]
+fn include_col_decode_without_table_lookup() -> TestResult {
+  let spec = IndexSpec::new(
+    TenantId::new(1),
+    2048,
+    None,
+    IndexId::new(3),
+    vec![ColId::new(1)],
+  )
+  .with_include(vec![ColId::new(2)]);
+  let base = row(b"pk", 5, "abc");
+  let entry = spec.entry(&base, &Handle::Int(5))?.ok_or("missing entry")?;
+  assert_eq!(entry.value.first(), Some(&0x02));
+  let decoded = spec.decode(&entry)?;
+  assert_eq!(decoded.key_li, vec![ScalarValue::Int(5)]);
+  assert_eq!(decoded.include_li, vec![ScalarValue::Raw(b"abc".to_vec())]);
+  assert_eq!(decoded.handle, Handle::Int(5));
+
+  let mut meta = IndexMeta::new(IndexId::new(3), "cover", 16_384, vec![ColId::new(1)]);
+  meta.include_col_li = vec![ColId::new(2)];
+  assert!(!supports_tikv_index_pushdown(&meta));
+  meta.include_col_li.clear();
+  assert!(supports_tikv_index_pushdown(&meta));
+  Ok(())
+}
+
+#[test]
+fn partial_and_expression_index_handle_update_transition() -> TestResult {
+  let predicate_node = [
+    ExprNode::Column(0),
+    ExprNode::Int8(10),
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let predicate = compile_expr(
+    &encode_expr(&predicate_node, &[], ExprId(2))?,
+    vec![ColId::new(1)],
+  )?;
+  let spec = IndexSpec::new(
+    TenantId::new(1),
+    2048,
+    None,
+    IndexId::new(4),
+    vec![ColId::new(1)],
+  )
+  .with_state(IndexState::WriteOnly)
+  .with_predicate(predicate);
+  let maintainer = Maintainer::new(&spec);
+
+  let small = row(b"a", 5, "x");
+  let large = row(b"b", 11, "y");
+  let become_visible = maintainer.on_update(&small, &Handle::Int(5), &large, &Handle::Int(11))?;
+  assert_eq!(become_visible.len(), 1);
+  assert!(become_visible[0].value.is_some());
+  let become_hidden = maintainer.on_update(&large, &Handle::Int(11), &small, &Handle::Int(5))?;
+  assert_eq!(become_hidden.len(), 1);
+  assert!(become_hidden[0].value.is_none());
+
+  let expr_node = [
+    ExprNode::Column(0),
+    ExprNode::Int8(1),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let expr = compile_expr(
+    &encode_expr(&expr_node, &[], ExprId(2))?,
+    vec![ColId::new(1)],
+  )?;
+  let expr_spec = IndexSpec::new(TenantId::new(1), 2048, None, IndexId::new(5), Vec::new())
+    .with_unique(true)
+    .with_expression(expr);
+  let entry = expr_spec
+    .entry(&small, &Handle::Int(5))?
+    .ok_or("missing expression entry")?;
+  assert_eq!(expr_spec.decode(&entry)?.key_li, vec![ScalarValue::Int(6)]);
+  Ok(())
+}
+
+#[test]
+fn expression_text_literal_roundtrip_via_param_arena() -> TestResult {
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Text("ACTIVE"),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let plan = compile_expr(&encode_expr(&node_li, &[], ExprId(2))?, vec![ColId::new(2)])?;
+  let base = row(b"pk", 1, "ACTIVE");
+  assert!(plan.matches(&base)?);
+  let other = row(b"pk", 1, "inactive");
+  assert!(!plan.matches(&other)?);
+  Ok(())
+}
+
+fn lcg_vector(seed: &mut u64, dim: usize) -> Vec<f32> {
+  (0..dim)
+    .map(|_| {
+      *seed = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+      let value = (*seed >> 40) as f32 / (1_u32 << 24) as f32;
+      value - 0.5
+    })
+    .collect()
+}
+
+fn squared_distance(left: &[f32], right: &[f32]) -> f64 {
+  left
+    .iter()
+    .zip(right)
+    .map(|(left, right)| {
+      let diff = f64::from(*left) - f64::from(*right);
+      diff * diff
+    })
+    .sum()
+}
+
+#[test]
+fn hnsw_recall_match_brute_force_and_honour_tombstone() -> TestResult {
+  let mut seed = 7_u64;
+  let dim = 12;
+  let count = 240_u64;
+  let mut vector_li = Vec::new();
+  let mut graph = Hnsw::new(VectorMetric::L2, 16, 64, 6);
+  for id in 0..count {
+    let vector = lcg_vector(&mut seed, dim);
+    graph.insert(id, vector.clone())?;
+    vector_li.push(vector);
+  }
+  let mut hit_n = 0;
+  let mut total_n = 0;
+  for id in 0..20_usize {
+    let query = &vector_li[id];
+    let found = graph.search(query, 8, 64)?;
+    let mut truth: Vec<(u64, f64)> = vector_li
+      .iter()
+      .enumerate()
+      .map(|(index, vector)| (index as u64, squared_distance(query, vector)))
+      .collect();
+    truth.sort_by(|left, right| left.1.total_cmp(&right.1));
+    truth.truncate(8);
+    for (candidate, _) in &found {
+      if truth.iter().any(|(id, _)| id == candidate) {
+        hit_n += 1;
+      }
+    }
+    total_n += 8;
+  }
+  let recall = hit_n as f64 / total_n as f64;
+  assert!(recall >= 0.8, "recall too low: {recall}");
+
+  let nearest = graph.search(&vector_li[0], 1, 32)?;
+  let removed = nearest.first().ok_or("no nearest neighbour")?.0;
+  graph.remove(removed);
+  let after = graph.search(&vector_li[0], 4, 32)?;
+  assert!(!after.iter().any(|(id, _)| *id == removed));
+  Ok(())
+}
+
+#[test]
+fn hnsw_reject_dimension_mismatch_and_relink_update() -> TestResult {
+  let mut graph = Hnsw::new(VectorMetric::L2, 8, 32, 4);
+  graph.insert(1, vec![0.1, 0.2, 0.3, 0.4])?;
+  assert!(graph.insert(2, vec![0.1, 0.2, 0.3]).is_err());
+  assert!(graph.insert(3, Vec::new()).is_err());
+  assert!(graph.search(&[0.1, 0.2, 0.3], 1, 8).is_err());
+
+  graph.insert(2, vec![0.9, 0.8, 0.7, 0.6])?;
+  graph.insert(2, vec![0.0, 0.0, 0.0, 0.1])?;
+  assert_eq!(graph.len(), 2);
+  let found = graph.search(&[0.0, 0.0, 0.0, 0.1], 1, 8)?;
+  assert_eq!(found.first().map(|item| item.0), Some(2));
+  Ok(())
+}
+
+#[test]
+fn hnsw_tombstone_past_ef_returns_live_neighbor() -> TestResult {
+  let mut graph = Hnsw::new(VectorMetric::L2, 8, 16, 4);
+  for id in 0..30_u64 {
+    let offset = id as f32 * 0.001;
+    graph.insert(id, vec![offset, offset, offset, offset])?;
+  }
+  for id in 0..10_u64 {
+    graph.remove(id);
+  }
+  let found = graph.search(&[0.0, 0.0, 0.0, 0.0], 3, 3)?;
+  assert_eq!(found.len(), 3);
+  assert!(found.iter().all(|(id, _)| *id >= 10));
+  Ok(())
+}
+
+#[test]
+fn admin_check_flag_duplicate_unique() -> TestResult {
+  let spec = unique_spec(false);
+  let first_row = row(b"a", 7, "x");
+  let second_row = row(b"b", 7, "y");
+  let second = spec
+    .entry(&second_row, &Handle::Int(2))?
+    .ok_or("missing entry")?;
+  let entry_li = vec![(second.key, second.value)];
+  let row_li = vec![(first_row, Handle::Int(1)), (second_row, Handle::Int(2))];
+  let report = admin_check_index(&spec, &row_li, &entry_li)?;
+  assert_eq!(report.mismatch_n, 1);
+  assert!(!report.is_clean());
+  Ok(())
+}
+
+#[test]
+fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+
+    let mut state = IndexState::Absent;
+    let expected = [
+      IndexState::DeleteOnly,
+      IndexState::WriteOnly,
+      IndexState::WriteReorg,
+      IndexState::Public,
+    ];
+    for next in expected {
+      state = state.next().ok_or(Error::InvalidState { state })?;
+      assert_eq!(state, next);
+    }
+
+    let spec = IndexSpec::new(
+      TenantId::new(1),
+      4096,
+      None,
+      IndexId::new(9),
+      vec![ColId::new(1)],
+    )
+    .with_state(IndexState::WriteReorg);
+
+    let row_li: Vec<(Row, Handle)> = (0..8_i64)
+      .map(|id| {
+        let row = row(&id.to_be_bytes(), id, "name");
+        (row, Handle::Int(id))
+      })
+      .collect();
+    let maintainer = Maintainer::new(&spec);
+    assert!(!maintainer.is_visible());
+    let mut mutation_li = Vec::new();
+    for (row, handle) in &row_li {
+      if let Some(mutation) = maintainer.backfill(row, handle)? {
+        mutation_li.push(mutation);
+      }
+    }
+    assert_eq!(mutation_li.len(), row_li.len());
+    let written = write_reorg_batch(&kv, &mutation_li, TimeoutBudget::empty()).await?;
+    assert_eq!(written, row_li.len());
+
+    let range = spec.range()?;
+    let (begin, end) = match (&range.begin, &range.end) {
+      (KeyBound::Included(begin), KeyBound::Excluded(end)) => (begin.clone(), end.clone()),
+      _ => return Err(Error::CorruptEntry("unexpected index range")),
+    };
+    let packed = codec.pack_range(&begin, &end);
+    let ts = cluster.tso_one();
+    let pair_li = cluster.scan_range(&packed.start, &packed.end, ts, 100);
+    let entry_li: Vec<anydb_index::EntryPair> = pair_li
+      .into_iter()
+      .map(|(physical, value)| Ok((codec.strip_key(&physical)?.to_vec(), value)))
+      .collect::<Result<_, anydb_kv::KvError>>()?;
+    assert_eq!(entry_li.len(), row_li.len());
+
+    let report = admin_check_index(&spec, &row_li, &entry_li)?;
+    assert!(report.is_clean(), "unexpected index drift");
+
+    let mut missing_li = entry_li.clone();
+    missing_li.pop();
+    let report = admin_check_index(&spec, &row_li, &missing_li)?;
+    assert_eq!(report.missing_n, 1);
+    assert!(!report.is_clean());
+
+    let mut orphan_li = entry_li;
+    orphan_li.push((vec![b't', b'x'], vec![0x01]));
+    let report = admin_check_index(&spec, &row_li, &orphan_li)?;
+    assert_eq!(report.orphan_n, 1);
+
+    let public = spec.clone().with_state(IndexState::Public);
+    assert!(Maintainer::new(&public).is_visible());
+    let insert_li = Maintainer::new(&public).on_insert(&row_li[0].0, &row_li[0].1)?;
+    assert_eq!(insert_li.len(), 1);
+    let delete_li = Maintainer::new(&public).on_delete(&row_li[0].0, &row_li[0].1)?;
+    assert_eq!(delete_li.len(), 1);
+    assert_eq!(delete_li[0].value, None);
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn kv_hnsw_scope_isolation_vector_wire_and_delta_queue() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let left = KvHnsw {
+      phys_table_id: 1024,
+      index_id: 3,
+      scope_id: Some(ScopeId::new(1)),
+    };
+    let right = KvHnsw {
+      phys_table_id: 1024,
+      index_id: 3,
+      scope_id: Some(ScopeId::new(2)),
+    };
+    assert_ne!(left.adjacency_key(0, 9)?, right.adjacency_key(0, 9)?);
+    assert_ne!(left.tombstone_key(9)?, right.tombstone_key(9)?);
+    let range = left.adjacency_range(0)?;
+    let foreign = right.adjacency_key(0, 9)?;
+    match (&range.begin, &range.end) {
+      (KeyBound::Included(begin), KeyBound::Excluded(end)) => {
+        assert!(foreign.as_slice() < begin.as_slice() || foreign.as_slice() >= end.as_slice());
+      }
+      _ => return Err(Error::CorruptEntry("unexpected adjacency range")),
+    }
+
+    let vector = vec![0.125_f32, -0.25, 0.5, 1.0];
+    let raw = encode_vector(&vector)?;
+    assert_eq!(decode_vector(&raw)?, vector);
+    let neighbor_li = vec![1_u64, 2, 3];
+    assert_eq!(
+      decode_adjacency(&encode_adjacency(&neighbor_li))?,
+      neighbor_li
+    );
+
+    let mut queue = DeltaQueue::new(left);
+    queue.enqueue(1);
+    queue.enqueue(2);
+    assert_eq!(queue.drain_async(1).await, vec![1]);
+    assert_eq!(queue.len(), 1);
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn kv_hnsw_index_flush_and_search() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: 5,
+      scope_id: Some(ScopeId::new(9)),
+    };
+    let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 32)?;
+    index.put_node(1, &[0.0, 0.0, 0.0, 0.0], &[2, 3]).await?;
+    index.put_node(2, &[0.1, 0.0, 0.0, 0.0], &[1]).await?;
+    index.put_node(3, &[9.0, 9.0, 9.0, 9.0], &[1]).await?;
+    index.enqueue(1);
+    index.enqueue(2);
+    index.enqueue(3);
+    assert_eq!(index.flush_delta(10).await?, 3);
+    assert_eq!(index.delta_len(), 0);
+
+    let found = index.search(&[0.0, 0.0, 0.0, 0.0], 2, 8).await?;
+    assert_eq!(found.first().map(|item| item.0), Some(1));
+    index.mark_tombstone(2).await?;
+    let found = index.search(&[0.1, 0.0, 0.0, 0.0], 2, 8).await?;
+    assert!(!found.iter().any(|(id, _)| *id == 2));
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn kv_hnsw_reject_invalid_layout() -> TestResult {
+  assert!(
+    KvHnsw {
+      phys_table_id: 1,
+      index_id: 1,
+      scope_id: None,
+    }
+    .validate()
+    .is_err()
+  );
+  assert!(
+    KvHnsw {
+      phys_table_id: 1024,
+      index_id: 1,
+      scope_id: Some(ScopeId::new(0)),
+    }
+    .validate()
+    .is_err()
+  );
+  Ok(())
+}
+
+#[test]
+fn mode_a_scope_change_index_prefix() -> TestResult {
+  let scoped = IndexSpec::new(
+    TenantId::new(1),
+    1024,
+    Some(ScopeId::new(55)),
+    IndexId::new(2),
+    vec![ColId::new(1)],
+  );
+  let other = IndexSpec::new(
+    TenantId::new(1),
+    1024,
+    Some(ScopeId::new(56)),
+    IndexId::new(2),
+    vec![ColId::new(1)],
+  );
+  let base = row(b"pk", 1, "x");
+  let left = scoped
+    .entry(&base, &Handle::Common(b"handle".to_vec()))?
+    .ok_or("missing")?;
+  let right = other
+    .entry(&base, &Handle::Common(b"handle".to_vec()))?
+    .ok_or("missing")?;
+  assert_ne!(left.key, right.key);
+  assert!(left.key.starts_with(&scoped.prefix()?));
+  assert!(!left.key.starts_with(&other.prefix()?));
+  Ok(())
+}
+
+#[test]
+fn key_datum_orders_int128_and_uint128() -> TestResult {
+  let i128_spec = IndexSpec::new(
+    TenantId::new(1),
+    1024,
+    None,
+    IndexId::new(5),
+    vec![ColId::new(3)],
+  );
+  let ordered_i128 = [i128::MIN, -1_i128, 0_i128, 1_i128, i128::MAX];
+  let mut enc_i128 = Vec::new();
+  for val in ordered_i128 {
+    let row_val = row(b"k", 1, "x").with_field(ColId::new(3), OwnedDatum::Int128(val));
+    let entry = i128_spec
+      .entry(&row_val, &Handle::Int(1))?
+      .ok_or("missing i128 entry")?;
+    enc_i128.push(entry.key);
+  }
+  for pair in enc_i128.windows(2) {
+    assert!(pair[0] < pair[1], "Int128 key ordering failed");
+  }
+
+  let ordered_u128 = [0_u128, 1_u128, i128::MAX as u128 + 1, u128::MAX];
+  let mut enc_u128 = Vec::new();
+  for val in ordered_u128 {
+    let row_val = row(b"k", 1, "x").with_field(ColId::new(3), OwnedDatum::Uint128(val));
+    let entry = i128_spec
+      .entry(&row_val, &Handle::Int(1))?
+      .ok_or("missing u128 entry")?;
+    enc_u128.push(entry.key);
+  }
+  for pair in enc_u128.windows(2) {
+    assert!(pair[0] < pair[1], "Uint128 key ordering failed");
+  }
+  Ok(())
+}

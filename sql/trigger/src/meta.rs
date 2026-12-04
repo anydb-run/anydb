@@ -1,0 +1,596 @@
+//! Trigger descriptors, event bitmaps and the name-ordered dispatch table.
+//!
+//! PostgreSQL fires triggers of one phase in `tgname` byte order, so a
+//! [`TriggerSet`] keeps a single name-sorted vector plus one index list per
+//! `(timing, level, event)` phase. [`TriggerMask`] compresses those 24 phases
+//! into a `u32`: a relation with no triggers is rejected by one bitwise AND.
+
+use core::{array::from_fn, fmt};
+
+use anydb_base::ColId;
+use hipstr::LocalHipStr;
+
+use crate::error::EngineError;
+
+/// Number of `(timing, level, event)` dispatch phases.
+pub const PHASE_CNT: usize = 24;
+
+/// When a trigger runs relative to its event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Timing {
+  /// Before the operation.
+  Before = 0,
+  /// After the operation.
+  After = 1,
+  /// In place of the operation on a view.
+  InsteadOf = 2,
+}
+
+impl Timing {
+  /// Every timing in firing order.
+  pub const ALL: [Self; 3] = [Self::Before, Self::After, Self::InsteadOf];
+
+  /// `CREATE TRIGGER` spelling.
+  pub const fn keyword(self) -> &'static str {
+    match self {
+      Self::Before => "BEFORE",
+      Self::After => "AFTER",
+      Self::InsteadOf => "INSTEAD OF",
+    }
+  }
+}
+
+impl fmt::Display for Timing {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.keyword())
+  }
+}
+
+/// Granularity of a trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Level {
+  /// Once per statement.
+  Statement = 0,
+  /// Once per affected row.
+  Row = 1,
+}
+
+impl Level {
+  /// PostgreSQL `FOR EACH` spelling.
+  pub const fn keyword(self) -> &'static str {
+    match self {
+      Self::Statement => "STATEMENT",
+      Self::Row => "ROW",
+    }
+  }
+}
+
+/// One DML event a trigger can watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Event {
+  /// `INSERT`.
+  Insert = 0,
+  /// `UPDATE`.
+  Update = 1,
+  /// `DELETE`.
+  Delete = 2,
+  /// `TRUNCATE`.
+  Truncate = 3,
+}
+
+impl Event {
+  /// Every event in PostgreSQL's `tgtype` order.
+  pub const ALL: [Self; 4] = [Self::Insert, Self::Update, Self::Delete, Self::Truncate];
+
+  /// `CREATE TRIGGER` spelling.
+  pub const fn keyword(self) -> &'static str {
+    match self {
+      Self::Insert => "INSERT",
+      Self::Update => "UPDATE",
+      Self::Delete => "DELETE",
+      Self::Truncate => "TRUNCATE",
+    }
+  }
+
+  /// Position in the event bitmap.
+  const fn index(self) -> u8 {
+    self as u8
+  }
+
+  /// Bitmap bit of this event.
+  const fn bit(self) -> u8 {
+    1 << self.index()
+  }
+}
+
+impl fmt::Display for Event {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.keyword())
+  }
+}
+
+/// Bitmap of the events a trigger watches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EventSet(u8);
+
+impl EventSet {
+  /// No event.
+  pub const EMPTY: Self = Self(0);
+  /// `INSERT` only.
+  pub const INSERT: Self = Self(Event::Insert.bit());
+  /// `UPDATE` only.
+  pub const UPDATE: Self = Self(Event::Update.bit());
+  /// `DELETE` only.
+  pub const DELETE: Self = Self(Event::Delete.bit());
+  /// `TRUNCATE` only.
+  pub const TRUNCATE: Self = Self(Event::Truncate.bit());
+
+  /// A set holding one event.
+  pub const fn single(event: Event) -> Self {
+    Self(event.bit())
+  }
+
+  /// Union of two sets.
+  pub const fn union(self, other: Self) -> Self {
+    Self(self.0 | other.0)
+  }
+
+  /// Whether `event` is watched.
+  pub const fn has(self, event: Event) -> bool {
+    self.0 & event.bit() != 0
+  }
+
+  /// Whether no event is watched.
+  pub const fn is_empty(self) -> bool {
+    self.0 == 0
+  }
+
+  /// Number of watched events.
+  pub const fn len(self) -> u32 {
+    self.0.count_ones()
+  }
+
+  /// The only watched event, when exactly one is set.
+  pub const fn single_event(self) -> Option<Event> {
+    if self.len() != 1 {
+      return None;
+    }
+    Some(match self.0 {
+      x if x == Event::Insert.bit() => Event::Insert,
+      x if x == Event::Update.bit() => Event::Update,
+      x if x == Event::Delete.bit() => Event::Delete,
+      _ => Event::Truncate,
+    })
+  }
+
+  /// Iterates watched events in [`Event::ALL`] order.
+  pub fn iter(self) -> impl Iterator<Item = Event> {
+    Event::ALL.into_iter().filter(move |event| self.has(*event))
+  }
+}
+
+impl FromIterator<Event> for EventSet {
+  fn from_iter<T: IntoIterator<Item = Event>>(iter: T) -> Self {
+    iter
+      .into_iter()
+      .fold(Self::EMPTY, |set, event| set.union(Self::single(event)))
+  }
+}
+
+/// `pg_trigger.tgenabled` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum Enable {
+  /// Fires in origin and local mode.
+  #[default]
+  Origin = 0,
+  /// Fires in replica mode.
+  Replica = 1,
+  /// Fires in every mode.
+  Always = 2,
+  /// Never fires.
+  Disabled = 3,
+}
+
+impl Enable {
+  /// Parses `pg_trigger.tgenabled`.
+  pub const fn from_char(raw: char) -> Option<Self> {
+    match raw {
+      'O' => Some(Self::Origin),
+      'R' => Some(Self::Replica),
+      'A' => Some(Self::Always),
+      'D' => Some(Self::Disabled),
+      _ => None,
+    }
+  }
+
+  /// `pg_trigger.tgenabled` character.
+  pub const fn as_char(self) -> char {
+    match self {
+      Self::Origin => 'O',
+      Self::Replica => 'R',
+      Self::Always => 'A',
+      Self::Disabled => 'D',
+    }
+  }
+
+  /// Whether the trigger fires under `session_replication_role`.
+  pub const fn fires(self, role: ReplRole) -> bool {
+    match self {
+      Self::Disabled => false,
+      Self::Always => true,
+      Self::Origin => matches!(role, ReplRole::Origin | ReplRole::Local),
+      Self::Replica => matches!(role, ReplRole::Replica),
+    }
+  }
+}
+
+/// `session_replication_role`, the firing filter applied to every trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ReplRole {
+  /// Normal session writes.
+  #[default]
+  Origin,
+  /// Writes applied by logical replication.
+  Replica,
+  /// Same firing rules as [`ReplRole::Origin`].
+  Local,
+}
+
+impl ReplRole {
+  /// Parses the GUC value, case-insensitively.
+  pub fn parse(text: &str) -> Option<Self> {
+    if text.eq_ignore_ascii_case("origin") {
+      Some(Self::Origin)
+    } else if text.eq_ignore_ascii_case("replica") {
+      Some(Self::Replica)
+    } else if text.eq_ignore_ascii_case("local") {
+      Some(Self::Local)
+    } else {
+      None
+    }
+  }
+
+  /// GUC spelling.
+  pub const fn name(self) -> &'static str {
+    match self {
+      Self::Origin => "origin",
+      Self::Replica => "replica",
+      Self::Local => "local",
+    }
+  }
+}
+
+/// `REFERENCING OLD TABLE AS ... NEW TABLE AS ...` aliases.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TransitionName {
+  /// Alias of the old-row relation.
+  pub old: Option<LocalHipStr<'static>>,
+  /// Alias of the new-row relation.
+  pub new: Option<LocalHipStr<'static>>,
+}
+
+impl TransitionName {
+  /// Whether any transition relation was requested.
+  pub const fn has_any(&self) -> bool {
+    self.old.is_some() || self.new.is_some()
+  }
+
+  /// Validates the clause against the trigger shape.
+  fn validate(
+    &self,
+    timing: Timing,
+    event_set: EventSet,
+    has_col_li: bool,
+  ) -> Result<(), EngineError> {
+    if !self.has_any() {
+      return Ok(());
+    }
+    if let (Some(old), Some(new)) = (&self.old, &self.new)
+      && old == new
+    {
+      return Err(EngineError::TransitionAliasSame);
+    }
+    if self.old.as_ref().is_some_and(|name| name.is_empty())
+      || self.new.as_ref().is_some_and(|name| name.is_empty())
+    {
+      return Err(EngineError::TransitionAliasEmpty);
+    }
+    if timing != Timing::After {
+      return Err(EngineError::TransitionNotAfter);
+    }
+    if event_set.len() != 1 {
+      return Err(EngineError::TransitionMultiEvent);
+    }
+    if event_set.has(Event::Truncate) {
+      return Err(EngineError::TransitionTruncate);
+    }
+    if has_col_li {
+      return Err(EngineError::TransitionColumnList);
+    }
+    if self.old.is_some() && event_set.has(Event::Insert) {
+      return Err(EngineError::TransitionOldOnInsert);
+    }
+    if self.new.is_some() && event_set.has(Event::Delete) {
+      return Err(EngineError::TransitionNewOnDelete);
+    }
+    Ok(())
+  }
+}
+
+/// One catalog-side trigger definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerMeta {
+  /// `tgname`.
+  pub name: LocalHipStr<'static>,
+  /// Firing timing.
+  pub timing: Timing,
+  /// Firing granularity.
+  pub level: Level,
+  /// Watched events.
+  pub event_set: EventSet,
+  /// `UPDATE OF` column list; empty watches every column.
+  pub update_col_li: Vec<ColId>,
+  /// `WHEN (...)` predicate source.
+  pub when_expr: Option<LocalHipStr<'static>>,
+  /// Trigger function, optionally schema-qualified.
+  pub function: LocalHipStr<'static>,
+  /// Function arguments in source notation.
+  pub arg_li: Vec<LocalHipStr<'static>>,
+  /// `ENABLE` state.
+  pub enable: Enable,
+  /// Transition table aliases.
+  pub transition: TransitionName,
+}
+
+impl TriggerMeta {
+  /// Builds a plain `ENABLE ORIGIN` trigger.
+  pub fn new(
+    name: &str,
+    timing: Timing,
+    level: Level,
+    event_set: EventSet,
+    function: &str,
+  ) -> Self {
+    Self {
+      name: LocalHipStr::from(name),
+      timing,
+      level,
+      event_set,
+      update_col_li: Vec::new(),
+      when_expr: None,
+      function: LocalHipStr::from(function),
+      arg_li: Vec::new(),
+      enable: Enable::Origin,
+      transition: TransitionName::default(),
+    }
+  }
+
+  /// `pg_trigger.tgtype` bits.
+  pub const fn tgtype(&self) -> i16 {
+    let mut flag = 0i16;
+    if matches!(self.level, Level::Row) {
+      flag |= 1;
+    }
+    flag |= match self.timing {
+      Timing::Before => 2,
+      Timing::After => 0,
+      Timing::InsteadOf => 64,
+    };
+    if self.event_set.has(Event::Insert) {
+      flag |= 4;
+    }
+    if self.event_set.has(Event::Delete) {
+      flag |= 8;
+    }
+    if self.event_set.has(Event::Update) {
+      flag |= 16;
+    }
+    if self.event_set.has(Event::Truncate) {
+      flag |= 32;
+    }
+    flag
+  }
+
+  /// Whether this trigger watches column `col_id` after an `UPDATE`.
+  ///
+  /// An empty column list means every column can fire it.
+  pub fn watches_col(&self, changed_col_li: &[ColId]) -> bool {
+    self.update_col_li.is_empty()
+      || changed_col_li
+        .iter()
+        .any(|col_id| self.update_col_li.contains(col_id))
+  }
+
+  /// Validates the descriptor before it enters a dispatch table.
+  pub fn validate(&self) -> Result<(), EngineError> {
+    if self.name.is_empty() {
+      return Err(EngineError::EmptyTriggerName);
+    }
+    if self.event_set.is_empty() {
+      return Err(EngineError::EmptyEventSet);
+    }
+    if self.level == Level::Statement && self.timing == Timing::InsteadOf {
+      return Err(EngineError::InsteadOfStatement);
+    }
+    if self.level == Level::Row && self.event_set.has(Event::Truncate) {
+      return Err(EngineError::RowTruncate);
+    }
+    if self.function.is_empty() {
+      return Err(EngineError::EmptyFunctionName);
+    }
+    if self.timing == Timing::InsteadOf && self.when_expr.is_some() {
+      return Err(EngineError::InsteadOfWhen);
+    }
+    if !self.update_col_li.is_empty() {
+      if !self.event_set.has(Event::Update) {
+        return Err(EngineError::UpdateOfNotUpdate);
+      }
+      if self.timing == Timing::InsteadOf {
+        return Err(EngineError::UpdateOfInsteadOf);
+      }
+      for (idx, col_id) in self.update_col_li.iter().enumerate() {
+        if self.update_col_li[..idx].contains(col_id) {
+          return Err(EngineError::DuplicateColumn(*col_id));
+        }
+      }
+    }
+    self
+      .transition
+      .validate(self.timing, self.event_set, !self.update_col_li.is_empty())
+  }
+}
+
+/// `(timing, level, event)` phase bitmap.
+///
+/// A statement computes the phase it needs and tests it against the cached
+/// table mask with one `AND`. A table with no triggers stores `0`, so the same
+/// test rejects it without touching any trigger descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TriggerMask(u32);
+
+impl TriggerMask {
+  /// No trigger in any phase.
+  pub const EMPTY: Self = Self(0);
+
+  /// Bit of one dispatch phase.
+  pub const fn of(timing: Timing, level: Level, event: Event) -> Self {
+    Self(1u32 << phase_index(timing, level, event))
+  }
+
+  /// Whether `phase` is present.
+  pub const fn has(self, timing: Timing, level: Level, event: Event) -> bool {
+    self.0 & Self::of(timing, level, event).0 != 0
+  }
+
+  /// Whether the two masks share a phase.
+  pub const fn intersects(self, other: Self) -> bool {
+    self.0 & other.0 != 0
+  }
+
+  /// Union of two masks.
+  pub const fn union(self, other: Self) -> Self {
+    Self(self.0 | other.0)
+  }
+
+  /// Whether no phase is present.
+  pub const fn is_empty(self) -> bool {
+    self.0 == 0
+  }
+
+  /// Raw bitmap, useful for a catalog-side cache.
+  pub const fn raw(self) -> u32 {
+    self.0
+  }
+}
+
+/// Index of a dispatch phase.
+const fn phase_index(timing: Timing, level: Level, event: Event) -> usize {
+  (timing as usize * 2 + level as usize) * 4 + event as usize
+}
+
+/// Name-ordered triggers of one relation plus per-phase dispatch lists.
+#[derive(Debug)]
+pub struct TriggerSet {
+  trigger_li: Vec<TriggerMeta>,
+  phase_li: [Vec<usize>; PHASE_CNT],
+  mask: TriggerMask,
+}
+
+impl TriggerSet {
+  /// Sorts `trigger_li` by `tgname` and builds the dispatch lists.
+  pub fn new(mut trigger_li: Vec<TriggerMeta>) -> Result<Self, EngineError> {
+    for trigger in &trigger_li {
+      trigger.validate()?;
+    }
+    trigger_li.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    if let Some(pair) = trigger_li
+      .windows(2)
+      .find(|pair| pair[0].name == pair[1].name)
+    {
+      return Err(EngineError::DuplicateTrigger(pair[0].name.clone()));
+    }
+    let mut phase_li: [Vec<usize>; PHASE_CNT] = from_fn(|_| Vec::new());
+    let mut mask = TriggerMask::EMPTY;
+    for (idx, trigger) in trigger_li.iter().enumerate() {
+      for event in trigger.event_set.iter() {
+        phase_li[phase_index(trigger.timing, trigger.level, event)].push(idx);
+        mask = mask.union(TriggerMask::of(trigger.timing, trigger.level, event));
+      }
+    }
+    Ok(Self {
+      trigger_li,
+      phase_li,
+      mask,
+    })
+  }
+
+  /// Triggers in `tgname` order.
+  pub fn trigger_li(&self) -> &[TriggerMeta] {
+    &self.trigger_li
+  }
+
+  /// Phase bitmap of the whole relation.
+  pub const fn mask(&self) -> TriggerMask {
+    self.mask
+  }
+
+  /// Whether the relation has no triggers.
+  pub const fn is_empty(&self) -> bool {
+    self.mask.is_empty()
+  }
+
+  /// Name-ordered trigger indices of one phase.
+  pub fn phase(&self, timing: Timing, level: Level, event: Event) -> &[usize] {
+    &self.phase_li[phase_index(timing, level, event)]
+  }
+
+  /// Trigger at a dispatch index.
+  ///
+  /// Indices come from [`TriggerSet::phase`]; an out-of-range index yields
+  /// `None` instead of panicking.
+  pub fn trigger(&self, idx: usize) -> Option<&TriggerMeta> {
+    self.trigger_li.get(idx)
+  }
+
+  /// Transition relations the executor must capture for this event and role.
+  ///
+  /// Both statement- and row-level `AFTER` triggers are considered; the
+  /// executor must have the complete capture in hand before it fires queued
+  /// `AFTER ROW` events at statement end.
+  pub fn capture_needed(&self, event: Event, role: ReplRole) -> (bool, bool) {
+    let mut old = false;
+    let mut new = false;
+    for level in [Level::Row, Level::Statement] {
+      for &idx in self.phase(Timing::After, level, event) {
+        let trigger = &self.trigger_li[idx];
+        if !trigger.enable.fires(role) {
+          continue;
+        }
+        old |= trigger.transition.old.is_some();
+        new |= trigger.transition.new.is_some();
+      }
+    }
+    (old, new)
+  }
+
+  /// Issue 37 policy: refuse transition capture on `ON CONFLICT DO UPDATE`.
+  ///
+  /// The planner calls this before building such a statement, so a trigger
+  /// whose `NEW TABLE` cannot be represented is rejected up front.
+  pub fn check_on_conflict_update(&self) -> Result<(), EngineError> {
+    for event in [Event::Insert, Event::Update] {
+      for level in [Level::Row, Level::Statement] {
+        for &idx in self.phase(Timing::After, level, event) {
+          if self.trigger_li[idx].transition.has_any() {
+            return Err(EngineError::TransitionOnConflict);
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+}

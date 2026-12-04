@@ -1,0 +1,159 @@
+//! MariaDB 11.8 LTS compile-time SQL dialect policy.
+
+use anydb_base::{EngineKind, Error, TimeoutKind};
+
+use crate::{
+  policy::{
+    CaseFold, DialectDiag, DivByZeroMode, NamespaceModel, NullsOrder, OverflowMode,
+    PushdownFeature, QuoteStyle, TxnDdlMode,
+  },
+  trait_def::SqlDialect,
+};
+
+/// Zero-sized marker selecting MariaDB / MySQL dialect semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MariaDbDialect;
+
+impl SqlDialect for MariaDbDialect {
+  const KIND: EngineKind = EngineKind::MariaDb;
+  const QUOTE_STYLE: QuoteStyle = QuoteStyle::Backtick;
+  const UNQUOTED_FOLD: CaseFold = CaseFold::Preserve;
+  const TABLE_CASE_SENSITIVE: bool = true;
+  const COLUMN_CASE_SENSITIVE: bool = false;
+  const EMPTY_STR_IS_NULL: bool = false;
+  const CONCAT_NULL_PROPAGATES: bool = true;
+  const ASC_DEFAULT_NULLS: NullsOrder = NullsOrder::First;
+  const DESC_DEFAULT_NULLS: NullsOrder = NullsOrder::Last;
+  const NAMESPACE_MODEL: NamespaceModel = NamespaceModel::TwoLevel;
+  const TXN_DDL_MODE: TxnDdlMode = TxnDdlMode::ImplicitCommitBeforeAfter;
+  const DIV_BY_ZERO: DivByZeroMode = DivByZeroMode::NullWarning;
+  const OVERFLOW_MODE: OverflowMode = OverflowMode::SaturateWarning;
+
+  #[inline]
+  fn tikv_pushdown_safe(feature: PushdownFeature) -> bool {
+    match feature {
+      PushdownFeature::DivExpr
+      | PushdownFeature::ConcatExpr
+      | PushdownFeature::EmptyStringNull
+      | PushdownFeature::UnsignedInt => true,
+      PushdownFeature::CaseInsensitiveLike => false,
+    }
+  }
+
+  fn map_error(err: &Error) -> DialectDiag {
+    match err {
+      Error::NumericOutOfRange(_) | Error::NumericNotFinite => DialectDiag {
+        code: "22003",
+        vendor_errno: 1264,
+        message: "Out of range value",
+      },
+      Error::DivisionByZero => DialectDiag {
+        code: "22012",
+        vendor_errno: 1365,
+        message: "Division by 0",
+      },
+      Error::NumericInvalid(_) => DialectDiag {
+        code: "HY000",
+        vendor_errno: 1366,
+        message: "Incorrect decimal or numeric value",
+      },
+      Error::Permission | Error::SysTenant => DialectDiag {
+        code: "42000",
+        vendor_errno: 1142,
+        message: "Access denied for command",
+      },
+      Error::Conflict => DialectDiag {
+        code: "40001",
+        vendor_errno: 1213,
+        message: "Deadlock or lock conflict found when trying to get lock; try restarting transaction",
+      },
+      Error::LimitExceeded(_) => DialectDiag {
+        code: "HY000",
+        vendor_errno: 1104,
+        message: "Resource or limit exceeded",
+      },
+      Error::UndefinedTable(_) | Error::Catalog(_) => DialectDiag {
+        code: "42S02",
+        vendor_errno: 1146,
+        message: "Table doesn't exist",
+      },
+      Error::DuplicateTable(_) => DialectDiag {
+        code: "42S01",
+        vendor_errno: 1050,
+        message: "Table already exists",
+      },
+      Error::KeyRange(_) | Error::Scope(_) => DialectDiag {
+        code: "HY000",
+        vendor_errno: 1210,
+        message: "Incorrect arguments",
+      },
+      Error::Tso(_) | Error::Codec(_) => DialectDiag {
+        code: "HY000",
+        vendor_errno: 1030,
+        message: "Got error from storage engine",
+      },
+      Error::DatumType => DialectDiag {
+        code: "HY000",
+        vendor_errno: 1366,
+        message: "Incorrect value for column",
+      },
+      Error::Batch(_) | Error::Protocol(_) => DialectDiag {
+        code: "08S01",
+        vendor_errno: 1156,
+        message: "Got packets out of order",
+      },
+      Error::Sql(_) => DialectDiag {
+        code: "42000",
+        vendor_errno: 1064,
+        message: "You have an error in your SQL syntax",
+      },
+      Error::Auth => DialectDiag {
+        code: "28000",
+        vendor_errno: 1045,
+        message: "Access denied for user",
+      },
+      Error::Timeout(TimeoutKind::Statement) => DialectDiag {
+        code: "70100",
+        vendor_errno: 1969,
+        message: "Query execution was interrupted, maximum statement execution time exceeded",
+      },
+      Error::Timeout(TimeoutKind::Lock) => DialectDiag {
+        code: "HY000",
+        vendor_errno: 1205,
+        message: "Lock wait timeout exceeded; try restarting transaction",
+      },
+      Error::Timeout(
+        TimeoutKind::Transaction | TimeoutKind::IdleInTransaction | TimeoutKind::IdleSession,
+      ) => DialectDiag {
+        code: "HY000",
+        vendor_errno: 4031,
+        message: "The client was disconnected by the server because of inactivity or timeout",
+      },
+      Error::FailedTxn => DialectDiag {
+        code: "25000",
+        vendor_errno: 1196,
+        message: "Transaction already aborted",
+      },
+      Error::Deadlock => DialectDiag {
+        code: "40001",
+        vendor_errno: 1213,
+        message: "Deadlock found when trying to get lock; try restarting transaction",
+      },
+      Error::Unsupported(_) => DialectDiag {
+        code: "42000",
+        vendor_errno: 1235,
+        message: "This version of MariaDB doesn't yet support requested feature",
+      },
+      Error::ActiveTxn => DialectDiag {
+        code: "25001",
+        vendor_errno: 1399,
+        message: "Operation cannot execute inside an active transaction",
+      },
+      Error::Io(_) => DialectDiag {
+        code: "08S01",
+        vendor_errno: 1081,
+        message: "Input/output error",
+      },
+    }
+  }
+}

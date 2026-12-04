@@ -1,0 +1,410 @@
+//! Startup negotiation, login routing and the PostgreSQL 19 parameter burst.
+
+mod support;
+
+use core::{cell::RefCell, str::from_utf8};
+use std::{rc::Rc, time::Duration};
+
+use anydb_pg_net::{Shutdown, TlsMode};
+use anydb_pg_proto::{ClientExchange, FeMessage, SaslInitialResponse, SaslResponse};
+use anydb_pg_server::Server;
+use hio::time::sleep;
+use support::{
+  AuthProbe, Client, MockAuth, MockOpen, PASSWORD, TENANT, USER, bind, cfg, error_response,
+  expect_command, expect_ready, expect_row_description, expect_tag, expect_value, serve_one,
+};
+
+#[hio::test]
+async fn plain_login_and_parameter_burst() {
+  let mut config = cfg(false);
+  config.tls_mode = TlsMode::Allow;
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    let key_li: Vec<&str> = info.param_li.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+      key_li,
+      [
+        "server_version",
+        "server_version_num",
+        "server_encoding",
+        "client_encoding",
+        "DateStyle",
+        "TimeZone",
+        "integer_datetimes",
+        "standard_conforming_strings",
+        "is_superuser",
+      ]
+    );
+    assert_eq!(info.param("server_version"), Some("19.0"));
+    assert_eq!(info.param("server_version_num"), Some("190000"));
+    assert_eq!(info.param("client_encoding"), Some("UTF8"));
+    assert_eq!(info.param("DateStyle"), Some("ISO, MDY"));
+    assert_eq!(info.param("TimeZone"), Some("UTC"));
+    assert_eq!(info.param("integer_datetimes"), Some("on"));
+    assert_eq!(info.param("standard_conforming_strings"), Some("on"));
+    assert_eq!(info.param("is_superuser"), Some("off"));
+    assert_eq!(info.secret.len(), 4);
+    assert!(info.negotiated.is_none());
+
+    client.query("SELECT 1").await.expect("query");
+    assert_eq!(expect_row_description(&mut client).await, 1);
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn option_and_compound_role_select_the_tenant() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login_with(
+        &[
+          ("user", USER),
+          ("database", "appdb"),
+          ("options", "-c tenant=acme"),
+        ],
+        PASSWORD,
+        0x0003_0000,
+      )
+      .await
+      .expect("option login");
+    assert_eq!(info.param("server_version"), Some("19.0"));
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login("alice@acme", PASSWORD, 0x0003_0000)
+      .await
+      .expect("compound login");
+    assert_eq!(info.param("server_version"), Some("19.0"));
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn sni_selects_the_tenant() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, Some("acme.example.com")).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("sni login");
+    assert_eq!(info.param("server_version"), Some("19.0"));
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn require_mode_rejects_plaintext_with_28000() {
+  let mut config = cfg(false);
+  config.tls_mode = TlsMode::Require;
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .startup(&[("user", USER), ("database", "appdb")], 0x0003_0000)
+      .await
+      .expect("startup");
+    let frame = client.frame().await.expect("error");
+    let error = error_response(&frame);
+    assert_eq!(error.sqlstate.as_str(), "28000");
+    assert_eq!(error.severity.as_str(), "ERROR");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn tenant_tls_requirement_rejects_plaintext() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let auth = MockAuth::new().with_require_tls(true);
+  let server = Server::new(config.clone(), auth, None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .startup(&[("user", USER), ("database", "appdb")], 0x0003_0000)
+      .await
+      .expect("startup");
+    let frame = client.frame().await.expect("error");
+    assert_eq!(error_response(&frame).sqlstate.as_str(), "28000");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn password_failure_is_28p01() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .startup(&[("user", USER), ("database", "appdb")], 0x0003_0000)
+      .await
+      .expect("startup");
+    let mut exchange = None;
+    loop {
+      let frame = client.frame().await.expect("auth frame");
+      match frame.tag() {
+        b'R' => {
+          let code = i32::from_be_bytes([
+            frame.body()[0],
+            frame.body()[1],
+            frame.body()[2],
+            frame.body()[3],
+          ]);
+          if code == 10 {
+            let scram = ClientExchange::new(USER, "wrong").expect("scram client");
+            let first = scram.first();
+            client
+              .send(&FeMessage::SaslInitialResponse(SaslInitialResponse {
+                mechanism: "SCRAM-SHA-256",
+                data: Some(first.as_bytes()),
+              }))
+              .await
+              .expect("sasl initial");
+            exchange = Some(scram);
+          } else if code == 11 {
+            let text = from_utf8(&frame.body()[4..]).expect("server-first");
+            let final_msg = exchange
+              .as_mut()
+              .expect("exchange")
+              .final_message(text)
+              .expect("client final");
+            client
+              .send(&FeMessage::SaslResponse(SaslResponse {
+                data: final_msg.as_bytes(),
+              }))
+              .await
+              .expect("sasl response");
+          }
+        }
+        b'E' => {
+          assert_eq!(error_response(&frame).sqlstate.as_str(), "28P01");
+          return;
+        }
+        other => panic!("unexpected tag {other:#04x}"),
+      }
+    }
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn unknown_tenant_is_rejected() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .startup(
+        &[("user", "alice@other"), ("database", TENANT)],
+        0x0003_0000,
+      )
+      .await
+      .expect("startup");
+    let frame = client.frame().await.expect("error");
+    assert_eq!(error_response(&frame).sqlstate.as_str(), "28000");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn options_forward_session_replication_role() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login_with(
+        &[
+          ("user", USER),
+          ("database", "appdb"),
+          ("options", "-c session_replication_role=replica"),
+        ],
+        PASSWORD,
+        0x0003_0000,
+      )
+      .await
+      .expect("login");
+    client
+      .query("SHOW session_replication_role")
+      .await
+      .expect("show");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "replica");
+    assert_eq!(expect_command(&mut client).await, "SHOW");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn missing_user_is_rejected_before_lookup_or_admission() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let probe = Rc::new(RefCell::new(AuthProbe::default()));
+  let auth = MockAuth::new().with_probe(Rc::clone(&probe));
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let mut server = Server::new(config, auth, None).expect("server");
+  let server_task = async move {
+    let mut open = MockOpen;
+    server
+      .run(listener, server_stop, &mut open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    // No `user` parameter: the startup request itself is invalid.
+    client
+      .startup(&[("database", "appdb")], 0x0003_0000)
+      .await
+      .expect("startup");
+    let frame = client.frame().await.expect("error");
+    assert_eq!(error_response(&frame).sqlstate.as_str(), "28000");
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+  let probe = probe.borrow();
+  assert_eq!(probe.lookup_cnt, 0, "catalog lookup must not run");
+  assert_eq!(probe.acquire_cnt, 0, "admission must not run");
+}
+
+#[hio::test]
+async fn closed_session_releases_its_admission_slot() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let probe = Rc::new(RefCell::new(AuthProbe::default()));
+  let auth = MockAuth::new().with_probe(Rc::clone(&probe));
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let mut server = Server::new(config, auth, None).expect("server");
+  let server_task = async move {
+    let mut open = MockOpen;
+    server
+      .run(listener, server_stop, &mut open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client.query("SELECT 1").await.expect("select");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    // A normal close must hand the admission slot back to the router.
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+    sleep(Duration::from_millis(100)).await;
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+  let probe = probe.borrow();
+  assert_eq!(probe.acquire_cnt, 1, "one slot acquired");
+  assert_eq!(probe.release_cnt, 1, "the slot must be released on close");
+}
+
+#[hio::test]
+async fn newer_minor_negotiates_down_and_reports_pq_options() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login_with(
+        &[("user", USER), ("database", "appdb"), ("_pq_.future", "on")],
+        PASSWORD,
+        0x0003_0009,
+      )
+      .await
+      .expect("negotiated login");
+    let (version, option_li) = info.negotiated.as_ref().expect("NegotiateProtocolVersion");
+    assert_eq!(*version, 0x0003_0002);
+    assert_eq!(option_li, &vec!["_pq_.future".to_owned()]);
+    assert_eq!(info.param("server_version"), Some("19.0"));
+
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn expired_valid_until_is_28p01() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let mut auth = MockAuth::new();
+  auth.role.valid_until_us = Some(0);
+  let server = Server::new(config.clone(), auth, None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .startup(&[("user", USER), ("database", "appdb")], 0x0003_0000)
+      .await
+      .expect("startup");
+    let error = expect_tag(&mut client, b'E').await;
+    assert_eq!(error_response(&error).sqlstate.as_str(), "28P01");
+  };
+  hio::join(server, client).await;
+}

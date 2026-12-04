@@ -1,0 +1,319 @@
+//! Tenant, database, role and session limits plus the billing-view guards.
+//!
+//! The four-level timeout policy resolves from the session overlay through the
+//! role, database and tenant ceilings. Billing views are read-only and scoped
+//! to the owning tenant; a database-scoped role may not read the tenant-wide
+//! metering view.
+
+use std::{
+  error,
+  rc::Rc,
+  time::{Duration, Instant},
+};
+
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb_base::{EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
+use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_diff_tier1::{execute, fail, text_row_li, value};
+use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi};
+use hio::{MockRuntime, sync::AbortSource};
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Opens one session for an already seeded tenant, database and role.
+fn session_for(
+  engine: &Rc<EngineCtx>,
+  tenant: TenantMeta,
+  database: DatabaseMeta,
+  role: RoleMeta,
+) -> EmbedSqlSession {
+  let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+  EmbedSqlSession::new(Rc::clone(engine), auth)
+}
+
+/// Reads one `SHOW` value.
+async fn show(session: &mut EmbedSqlSession, key: &str) -> Result<String, Box<dyn error::Error>> {
+  let out = value(execute(session, &format!("SHOW {key}")).await)?;
+  let row = text_row_li(&out);
+  row
+    .first()
+    .and_then(|row| row.first())
+    .cloned()
+    .ok_or_else(|| "SHOW returned no value".into())
+}
+
+/// Runs one statement and returns its completion tag.
+async fn tag(session: &mut EmbedSqlSession, sql: &str) -> Result<String, Box<dyn error::Error>> {
+  Ok(value(execute(session, sql).await)?.tag)
+}
+
+#[test]
+fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
+    let ceiling = TimeoutCeiling {
+      statement_ms: 1_000,
+      transaction_ms: 2_000,
+      idle_in_txn_ms: 3_000,
+      lock_ms: 4_000,
+      idle_session_ms: 5_000,
+      lock_ttl_cap_ms: 6_000,
+    };
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let (tenant, database, role) = engine.seed("acme", "acme_db", "alice", ceiling).await?;
+    let tenant_id = tenant.tenant_id;
+    let db_id = database.db_id;
+    let role_id = role.role_id;
+    let mut session = session_for(&engine, tenant, database, role);
+
+    assert_eq!(show(&mut session, "statement_timeout").await?, "1000");
+    assert_eq!(
+      tag(&mut session, "SET statement_timeout = '500'").await?,
+      "SET"
+    );
+    assert_eq!(show(&mut session, "statement_timeout").await?, "500");
+
+    for sql in [
+      "SET statement_timeout = '5000'",
+      "SET statement_timeout = '0'",
+      "SET transaction_timeout = '2500'",
+      "SET lock_timeout = '4500'",
+      "SET idle_in_transaction_session_timeout = '3500'",
+      "SET idle_session_timeout = '5500'",
+    ] {
+      let diag = fail(execute(&mut session, sql).await)?;
+      assert_eq!(diag.sqlstate, "42501", "{sql}");
+      assert_eq!(diag.message, "timeout exceeds tenant limit", "{sql}");
+    }
+
+    assert_eq!(
+      tag(&mut session, "SET transaction_timeout = '1500'").await?,
+      "SET"
+    );
+    assert_eq!(show(&mut session, "transaction_timeout").await?, "1500");
+    assert_eq!(tag(&mut session, "SET lock_timeout = '4000'").await?, "SET");
+    assert_eq!(show(&mut session, "lock_timeout").await?, "4000");
+    assert_eq!(
+      tag(
+        &mut session,
+        "SET idle_in_transaction_session_timeout = '3000'"
+      )
+      .await?,
+      "SET"
+    );
+    assert_eq!(
+      tag(&mut session, "SET idle_session_timeout = '5000'").await?,
+      "SET"
+    );
+    assert_eq!(show(&mut session, "idle_session_timeout").await?, "5000");
+
+    assert_eq!(tag(&mut session, "RESET statement_timeout").await?, "RESET");
+    // `RESET` drops the session overlay, so the tenant ceiling applies again.
+    assert_eq!(show(&mut session, "statement_timeout").await?, "1000");
+    assert_eq!(tag(&mut session, "RESET ALL").await?, "RESET");
+    assert_eq!(show(&mut session, "transaction_timeout").await?, "2000");
+    assert_eq!(show(&mut session, "lock_timeout").await?, "4000");
+    assert_eq!(show(&mut session, "idle_session_timeout").await?, "5000");
+
+    // Each runtime deadline terminates the statement with the documented
+    // PostgreSQL SQLSTATE and message.
+    let past = Instant::now()
+      .checked_sub(Duration::from_secs(1))
+      .unwrap_or_else(Instant::now);
+    for (budget, code, message) in [
+      (
+        TimeoutBudget::new(Some(past), None, None),
+        "57014",
+        "canceling statement due to statement timeout",
+      ),
+      (
+        TimeoutBudget::new(None, Some(past), None),
+        "25P04",
+        "terminating connection due to transaction timeout",
+      ),
+      (
+        TimeoutBudget::new(None, None, Some(past)),
+        "55P03",
+        "canceling statement due to lock timeout",
+      ),
+    ] {
+      let abort = AbortSource::new();
+      let diag = match session
+        .execute_simple("SELECT 1", budget, &abort.token())
+        .await
+      {
+        Ok(_) => return Err(format!("{code}: the statement must hit its deadline").into()),
+        Err(diag) => diag,
+      };
+      assert_eq!(diag.sqlstate, code);
+      assert_eq!(diag.message, message);
+    }
+
+    // A child ceiling may only tighten its tenant; a wider database or role
+    // ceiling is rejected with `42501`.
+    let mut database_meta = engine
+      .catalog
+      .get_database(tenant_id, db_id)
+      .await?
+      .ok_or("seeded database missing")?;
+    database_meta.timeout_ceiling = TimeoutCeiling {
+      statement_ms: ceiling.statement_ms + 1,
+      ..ceiling
+    };
+    let err = engine
+      .catalog
+      .update_database(tenant_id, &database_meta)
+      .await
+      .err()
+      .ok_or("a wider database ceiling was accepted")?;
+    assert_eq!(err.sqlstate(), "42501");
+    let mut role_meta = engine
+      .catalog
+      .get_role(tenant_id, role_id)
+      .await?
+      .ok_or("seeded role missing")?;
+    role_meta.timeout_ceiling.lock_ms = ceiling.lock_ms + 1;
+    let err = engine
+      .catalog
+      .alter_role(&role_meta)
+      .await
+      .err()
+      .ok_or("a wider role ceiling was accepted")?;
+    assert_eq!(err.sqlstate(), "42501");
+
+    let resolved = EffectiveTimeout::resolve(
+      TimeoutCfg {
+        statement_ms: 250,
+        ..TimeoutCfg::default()
+      },
+      ceiling,
+      TimeoutCeiling::default(),
+      TimeoutCeiling::default(),
+    );
+    assert_eq!(resolved.statement_ms, 250);
+    assert_eq!(resolved.transaction_ms, 2_000);
+    assert_eq!(resolved.idle_in_txn_ms, 3_000);
+    assert_eq!(resolved.lock_ms, 4_000);
+    assert_eq!(resolved.idle_session_ms, 5_000);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let (acme, acme_db, alice) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let (beta, beta_db, bob) = engine
+      .seed("beta", "beta_db", "bob", TimeoutCeiling::default())
+      .await?;
+    let mut acme_session = session_for(&engine, acme.clone(), acme_db.clone(), alice);
+    let mut beta_session = session_for(&engine, beta.clone(), beta_db, bob);
+
+    for view in [
+      "pg_catalog.pg_stat_tenant_usage",
+      "pg_catalog.pg_stat_database_usage",
+      "pg_catalog.pg_billing_usage_hourly",
+      "pg_catalog.pg_billing_usage_daily",
+      "pg_catalog.pg_billing_current",
+    ] {
+      let out = value(execute(&mut acme_session, &format!("SELECT * FROM {view}")).await)?;
+      assert!(!out.col_li.is_empty(), "{view} has no columns");
+      assert!(!out.row_li.is_empty(), "{view} has no billing row");
+    }
+
+    let out = value(
+      execute(
+        &mut acme_session,
+        "SELECT tenant_id, db_id FROM pg_catalog.pg_billing_current",
+      )
+      .await,
+    )?;
+    let row_li = text_row_li(&out);
+    assert!(!row_li.is_empty());
+    for row in &row_li {
+      let tenant_id = row
+        .first()
+        .ok_or("missing tenant_id")?
+        .parse::<i64>()
+        .map(|value| value as u64)?;
+      assert_eq!(tenant_id, acme.tenant_id.get());
+      let db_id = row
+        .get(1)
+        .ok_or("missing db_id")?
+        .parse::<i64>()
+        .map(|value| value as u64)?;
+      assert_eq!(db_id, acme_db.db_id.get());
+    }
+
+    let out = value(
+      execute(
+        &mut beta_session,
+        "SELECT tenant_id FROM pg_catalog.pg_billing_current",
+      )
+      .await,
+    )?;
+    for row in text_row_li(&out) {
+      let tenant_id = row
+        .first()
+        .ok_or("missing tenant_id")?
+        .parse::<i64>()
+        .map(|value| value as u64)?;
+      assert_eq!(tenant_id, beta.tenant_id.get());
+      assert_ne!(tenant_id, acme.tenant_id.get());
+    }
+
+    // A database-scoped role cannot read the tenant-wide metering view and
+    // cannot reach a billing view through the executor guard.
+    let reader = engine
+      .create_role(
+        acme.tenant_id,
+        acme_db.db_id,
+        "reader",
+        RoleScope::DatabaseScoped,
+        None,
+      )
+      .await?;
+    let mut reader_session = session_for(&engine, acme.clone(), acme_db.clone(), reader);
+    let diag = fail(
+      execute(
+        &mut reader_session,
+        "SELECT * FROM pg_catalog.pg_stat_tenant_usage",
+      )
+      .await,
+    )?;
+    assert_eq!(diag.sqlstate, "42501");
+    assert!(
+      diag.message.contains("tenant-wide metering"),
+      "{}",
+      diag.message
+    );
+    let diag = fail(execute(&mut reader_session, "SELECT * FROM pg_billing_current").await)?;
+    assert_eq!(diag.sqlstate, "42501");
+    assert_eq!(
+      diag.message,
+      "billing views require the billing reader privilege"
+    );
+
+    for sql in [
+      "INSERT INTO pg_catalog.pg_billing_current SELECT * FROM pg_catalog.pg_billing_current",
+      "UPDATE pg_catalog.pg_billing_current SET storage_bytes = 1",
+      "DELETE FROM pg_catalog.pg_billing_current",
+    ] {
+      let diag = fail(execute(&mut acme_session, sql).await)?;
+      assert_eq!(diag.sqlstate, "42501", "{sql}");
+      assert!(
+        diag.message.contains("read-only"),
+        "{sql}: {}",
+        diag.message
+      );
+    }
+
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

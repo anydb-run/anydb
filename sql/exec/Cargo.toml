@@ -1,0 +1,52 @@
+[package]
+name = "anydb_exec"
+description = "Vectorized pull executor, TiKV DAG bridge, spill manager and PostgreSQL 19 query operators"
+keywords = ["database", "sql", "executor", "tikv", "postgresql"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cold_tier = []
+
+[dependencies]
+hio = { workspace = true, features = ["fs", "sync"] }
+hio_buf.workspace = true
+bigdecimal = "0.4.11"
+enum_dispatch = "0.3.13"
+hipstr = "0.8.2"
+ihash = "0.2.4"
+jiff = "1.1.0"
+anydb_autoid.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_expr.workspace = true
+anydb_fory.workspace = true
+anydb_gen.workspace = true
+anydb_index.workspace = true
+anydb_kv.workspace = true
+anydb_parser.workspace = true
+anydb_plan.workspace = true
+anydb_kv_proto.workspace = true
+anydb_store.workspace = true
+anydb_sysview.workspace = true
+anydb_tuple.workspace = true
+smallvec = "1.16.6"
+thiserror = "2.0.21"
+xor_filter = "0.1.0"
+uuid = "1.29.3"
+prost = "0.14.6"
+anydb_plugin_spi.workspace = true
+
+[dev-dependencies]
+ctor = "1.0.14"
+log_init = "0.1.40"
+hio = { workspace = true, features = ["mock", "sync", "fs"] }

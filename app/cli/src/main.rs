@@ -1,0 +1,33 @@
+//! `anydb` entry point.
+
+use std::{
+  io::{self, Write},
+  process::ExitCode,
+};
+
+use anydb_cli::cli::parse_arg;
+
+/// Parses the command line and runs one command.
+#[hio::main]
+async fn main() -> ExitCode {
+  let Some(matches) = parse_arg() else {
+    return ExitCode::SUCCESS;
+  };
+  let mut out = io::stdout();
+  let result = anydb_cli::run(&matches, &mut out).await;
+  let _ = out.flush();
+  match result {
+    Ok(()) => ExitCode::SUCCESS,
+    Err(error) => {
+      let mut err = io::stderr();
+      let _ = writeln!(err, "error: {error}");
+      if error.needs_privilege_hint() {
+        let _ = writeln!(
+          err,
+          "hint: the requested value exceeds the tenant ceiling; lower it or ask a TenantAdmin"
+        );
+      }
+      ExitCode::FAILURE
+    }
+  }
+}

@@ -1,0 +1,219 @@
+//! TLS negotiation modes, direct TLS and SNI-based tenant routing.
+
+mod support;
+
+use std::{net::Ipv4Addr, sync::Arc};
+
+use anydb_pg_net::{Listener, NetCfg, Shutdown, TlsAcceptorSlot, TlsSource};
+use anydb_pg_proto::FeMessage;
+use anydb_pg_server::{Server, ServerCfg, TlsMode};
+use hio::{net::current_net_core, tcp::TcpStream};
+use hio_tls::TlsConnector;
+use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
+use support::{Client, MockAuth, MockOpen, PASSWORD, USER, cfg, serve_one};
+
+/// Host name covered by the generated certificate.
+const HOST: &str = "acme.example.com";
+
+/// One generated certificate pair.
+struct Material {
+  /// Certificate bytes.
+  cert_der: Vec<u8>,
+  /// PKCS#8 private key bytes.
+  key_der: Vec<u8>,
+  /// Parsed trust anchor.
+  cert: CertificateDer<'static>,
+}
+
+impl Material {
+  /// Generates a self-signed certificate for [`HOST`].
+  fn new() -> Self {
+    let CertifiedKey { cert, signing_key } =
+      generate_simple_self_signed(vec![HOST.to_owned()]).expect("self-signed certificate");
+    let cert_der = cert.der().to_vec();
+    Self {
+      cert_der: cert_der.clone(),
+      key_der: signing_key.serialize_der(),
+      cert: CertificateDer::from(cert_der),
+    }
+  }
+
+  /// DER source understood by the acceptor slot.
+  fn source(&self) -> TlsSource {
+    TlsSource::der(self.cert_der.clone(), self.key_der.clone())
+  }
+}
+
+/// Client trust anchor over the generated certificate.
+#[expect(
+  clippy::disallowed_types,
+  reason = "rustls requires Arc for shared TLS config"
+)]
+fn client_cfg(material: &Material) -> Arc<ClientConfig> {
+  let mut root = RootCertStore::empty();
+  root.add(material.cert.clone()).expect("trust anchor");
+  Arc::new(
+    ClientConfig::builder()
+      .with_root_certificates(root)
+      .with_no_client_auth(),
+  )
+}
+
+/// Binds a loopback listener with the supplied TLS material.
+fn bind_tls(config: &ServerCfg, material: &Material) -> Listener {
+  let slot = TlsAcceptorSlot::with_pool(material.source(), current_net_core().shared_pool())
+    .expect("acceptor");
+  let net = NetCfg {
+    tls: Some(slot),
+    ..NetCfg::default()
+  };
+  Listener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    config.listener_cfg(net),
+  )
+  .expect("bind")
+}
+
+#[hio::test]
+async fn allow_mode_upgrades_ssl_request_and_routes_by_sni() {
+  let material = Material::new();
+  let config = ServerCfg {
+    default_tenant: None,
+    idle_park: false,
+    ..cfg(false)
+  };
+  let listener = bind_tls(&config, &material);
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, Some(HOST)).await };
+  let root = client_cfg(&material);
+  let client = async move {
+    let mut raw = Client::dial(addr).await.expect("dial");
+    assert!(raw.request_ssl().await.expect("ssl request"));
+    let tcp = raw.into_inner();
+    let tls = TlsConnector::new(root)
+      .connect(HOST, tcp)
+      .await
+      .expect("tls handshake");
+    let mut client = Client::new(tls);
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    assert_eq!(info.param("server_version"), Some("19.0"));
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn direct_tls_client_hello_is_accepted() {
+  let material = Material::new();
+  let config = ServerCfg {
+    default_tenant: None,
+    idle_park: false,
+    ..cfg(false)
+  };
+  let listener = bind_tls(&config, &material);
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, Some(HOST)).await };
+  let root = client_cfg(&material);
+  let client = async move {
+    let tcp = TcpStream::connect(current_net_core(), addr)
+      .await
+      .expect("connect");
+    // PostgreSQL 17 direct TLS: no `SSLRequest` byte first.
+    let tls = TlsConnector::new(root)
+      .connect(HOST, tcp)
+      .await
+      .expect("direct tls handshake");
+    let mut client = Client::new(tls);
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    assert_eq!(info.param("server_version"), Some("19.0"));
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn disabled_mode_declines_ssl_and_stays_plaintext() {
+  let config = ServerCfg {
+    tls_mode: TlsMode::Disabled,
+    idle_park: false,
+    ..cfg(false)
+  };
+  let listener = support::bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    assert!(!client.request_ssl().await.expect("ssl request"));
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    assert_eq!(info.param("server_version"), Some("19.0"));
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn listener_loop_routes_tls_sni_over_options_tenant() {
+  let material = Material::new();
+  let config = ServerCfg {
+    default_tenant: None,
+    idle_park: false,
+    ..cfg(false)
+  };
+  let listener = bind_tls(&config, &material);
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let mut server = Server::new(config, MockAuth::new(), None).expect("server");
+  // Full `Server::run` loop, not the single-connection helper: this exercises
+  // the `handle_incoming` path that must forward the SNI captured by `pg/net`.
+  let server_task = async move {
+    let mut open = MockOpen;
+    server
+      .run(listener, server_stop, &mut open)
+      .await
+      .expect("server run");
+  };
+  let root = client_cfg(&material);
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut raw = Client::dial(addr).await.expect("dial");
+    assert!(raw.request_ssl().await.expect("ssl request"));
+    let tcp = raw.into_inner();
+    let tls = TlsConnector::new(root)
+      .connect(HOST, tcp)
+      .await
+      .expect("tls handshake");
+    let mut client = Client::new(tls);
+    // The option names a non-existent tenant; only SNI makes the login pass.
+    let info = client
+      .login_with(
+        &[
+          ("user", USER),
+          ("database", "appdb"),
+          ("options", "-c tenant=wrong"),
+        ],
+        PASSWORD,
+        0x0003_0000,
+      )
+      .await
+      .expect("sni wins over options");
+    assert_eq!(info.param("server_version"), Some("19.0"));
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}

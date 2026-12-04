@@ -1,0 +1,267 @@
+//! Record splitting compatible with the KV single-value size limit.
+//! limit.
+//!
+//! A record at `key` is stored at `key + tuple_int(0)` when it fits in
+//! [`SPLIT_RECORD_SIZE`]. Longer records are cut into consecutive chunks at
+//! `key + tuple_int(1)`, `key + tuple_int(2)`, and so on. An optional version
+//! lives at `key + tuple_int(-1)`.
+
+use std::collections::BTreeMap;
+
+use crate::error::{Error, Result};
+
+/// Records larger than this many bytes are split.
+pub const SPLIT_RECORD_SIZE: usize = 80 * 1024;
+/// KV single-value hard limit for one split unit.
+pub const SPLIT_VALUE_MAX: usize = 100_000;
+/// Suffix of an unsplit record.
+pub const UNSPLIT_SUFFIX: i64 = 0;
+/// First suffix of a split record.
+pub const START_SPLIT_SUFFIX: i64 = 1;
+/// Suffix carrying the record version.
+pub const VERSION_SUFFIX: i64 = -1;
+/// Tuple-encoded integer zero marker byte.
+const CODE_INT_ZERO: u8 = 0x14;
+
+/// Split behavior for one save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitConfig {
+  /// Whether oversized values may occupy several keys.
+  pub split_long: bool,
+  /// Whether an unsplit record omits the zero suffix for legacy layouts.
+  pub omit_unsplit_suffix: bool,
+  /// Chunk size in bytes.
+  pub chunk_size: usize,
+}
+
+impl Default for SplitConfig {
+  fn default() -> Self {
+    Self {
+      split_long: true,
+      omit_unsplit_suffix: false,
+      chunk_size: SPLIT_RECORD_SIZE,
+    }
+  }
+}
+
+impl SplitConfig {
+  /// Rejects a chunk size outside `(0, SPLIT_VALUE_MAX]`.
+  pub fn check(&self) -> Result<()> {
+    if self.chunk_size == 0 || self.chunk_size > SPLIT_VALUE_MAX {
+      Err(Error::Split("chunk size is outside the safe range"))
+    } else {
+      Ok(())
+    }
+  }
+}
+
+/// One key/value pair produced by a split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitPart {
+  /// Physical key including the packed suffix.
+  pub key: Vec<u8>,
+  /// Chunk bytes.
+  pub value: Vec<u8>,
+  /// Suffix distinguishing this part.
+  pub suffix: i64,
+}
+
+/// Reassembled record and its optional inline version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitRecord {
+  /// Restored record bytes.
+  pub value: Vec<u8>,
+  /// Version bytes stored under [`VERSION_SUFFIX`].
+  pub version: Option<Vec<u8>>,
+}
+
+/// Stateless split and key helpers.
+pub struct SplitHelper;
+
+impl SplitHelper {
+  /// Appends the packed suffix to a record key.
+  pub fn suffix_key(key: &[u8], suffix: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(key.len() + 9);
+    out.extend_from_slice(key);
+    pack_int(suffix, &mut out);
+    out
+  }
+
+  /// Key of an unsplit record.
+  pub fn unsplit_key(key: &[u8]) -> Vec<u8> {
+    Self::suffix_key(key, UNSPLIT_SUFFIX)
+  }
+
+  /// Key of chunk `index`, which starts at one.
+  pub fn split_key(key: &[u8], index: i64) -> Vec<u8> {
+    Self::suffix_key(key, index)
+  }
+
+  /// Key of the inline version record.
+  pub fn version_key(key: &[u8]) -> Vec<u8> {
+    Self::suffix_key(key, VERSION_SUFFIX)
+  }
+
+  /// Splits a value with the default configuration.
+  pub fn split(key: &[u8], value: &[u8]) -> Result<Vec<SplitPart>> {
+    Self::split_with(key, value, &SplitConfig::default())
+  }
+
+  /// Splits a value, or returns one unsplit part.
+  pub fn split_with(key: &[u8], value: &[u8], config: &SplitConfig) -> Result<Vec<SplitPart>> {
+    config.check()?;
+    if value.len() <= config.chunk_size {
+      let part_key = if config.omit_unsplit_suffix {
+        key.to_vec()
+      } else {
+        Self::unsplit_key(key)
+      };
+      return Ok(vec![SplitPart {
+        key: part_key,
+        value: value.to_vec(),
+        suffix: UNSPLIT_SUFFIX,
+      }]);
+    }
+    if !config.split_long {
+      return Err(Error::Split("record exceeds the split size limit"));
+    }
+    let count = value.len().div_ceil(config.chunk_size);
+    let mut part_li = Vec::with_capacity(count);
+    for (offset, chunk) in value.chunks(config.chunk_size).enumerate() {
+      let suffix = START_SPLIT_SUFFIX
+        .checked_add(offset as i64)
+        .ok_or(Error::Split("split index overflows"))?;
+      part_li.push(SplitPart {
+        key: Self::split_key(key, suffix),
+        value: chunk.to_vec(),
+        suffix,
+      });
+    }
+    Ok(part_li)
+  }
+
+  /// Builds the version part stored next to a record.
+  pub fn version_part(key: &[u8], version: &[u8]) -> SplitPart {
+    SplitPart {
+      key: Self::version_key(key),
+      value: version.to_vec(),
+      suffix: VERSION_SUFFIX,
+    }
+  }
+
+  /// Reassembles parts that arrive in any order.
+  pub fn join(part_li: impl IntoIterator<Item = SplitPart>) -> Result<SplitRecord> {
+    let mut joiner = SplitJoiner::new();
+    for part in part_li {
+      joiner.push(part.suffix, &part.value)?;
+    }
+    joiner.finish()
+  }
+}
+
+/// Incremental reassembler fed by one ordered range scan.
+#[derive(Debug, Clone, Default)]
+pub struct SplitJoiner {
+  unsplit: Option<Vec<u8>>,
+  chunk_map: BTreeMap<i64, Vec<u8>>,
+  version: Option<Vec<u8>>,
+  split_seen: bool,
+  unsplit_seen: bool,
+}
+
+impl SplitJoiner {
+  /// Empty reassembler.
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Adds one part identified by its suffix.
+  pub fn push(&mut self, suffix: i64, value: &[u8]) -> Result<()> {
+    match suffix {
+      VERSION_SUFFIX => {
+        if self.version.is_some() {
+          return Err(Error::Split("version part is duplicated"));
+        }
+        self.version = Some(value.to_vec());
+      }
+      UNSPLIT_SUFFIX => {
+        if self.unsplit_seen || self.split_seen {
+          return Err(Error::Split(
+            "unsplit record is duplicated or mixed with chunks",
+          ));
+        }
+        self.unsplit_seen = true;
+        self.unsplit = Some(value.to_vec());
+      }
+      index if index >= START_SPLIT_SUFFIX => {
+        if self.unsplit_seen {
+          return Err(Error::Split("split chunk follows an unsplit record"));
+        }
+        if self.chunk_map.insert(index, value.to_vec()).is_some() {
+          return Err(Error::Split("split chunk is duplicated"));
+        }
+        self.split_seen = true;
+      }
+      _ => return Err(Error::Split("split suffix is invalid")),
+    }
+    Ok(())
+  }
+
+  /// Whether at least one chunk has been seen.
+  pub fn is_split(&self) -> bool {
+    self.split_seen
+  }
+
+  /// Finishes reassembly, validating that chunks are contiguous from one.
+  pub fn finish(self) -> Result<SplitRecord> {
+    if let Some(value) = self.unsplit {
+      return Ok(SplitRecord {
+        value,
+        version: self.version,
+      });
+    }
+    if !self.split_seen {
+      if self.version.is_some() {
+        return Err(Error::Split("version exists without a record"));
+      }
+      return Err(Error::Split("record has no value"));
+    }
+    let mut value = Vec::new();
+    let mut expected = START_SPLIT_SUFFIX;
+    for (index, chunk) in self.chunk_map {
+      if index != expected {
+        return Err(Error::Split("split chunks are not contiguous"));
+      }
+      value.extend_from_slice(&chunk);
+      expected = expected
+        .checked_add(1)
+        .ok_or(Error::Split("split index overflows"))?;
+    }
+    Ok(SplitRecord {
+      value,
+      version: self.version,
+    })
+  }
+}
+
+/// Appends a tuple-encoded integer marker and value.
+fn pack_int(value: i64, out: &mut Vec<u8>) {
+  if value == 0 {
+    out.push(CODE_INT_ZERO);
+    return;
+  }
+  if value > 0 {
+    let raw = value.to_be_bytes();
+    let skip = raw.iter().take_while(|&&byte| byte == 0).count();
+    let width = 8usize.saturating_sub(skip);
+    out.push(CODE_INT_ZERO + width as u8);
+    out.extend_from_slice(&raw[skip..]);
+  } else {
+    let magnitude = (value as i128).unsigned_abs() as u64;
+    let raw = magnitude.to_be_bytes();
+    let skip = raw.iter().take_while(|&&byte| byte == 0).count();
+    let width = 8usize.saturating_sub(skip);
+    out.push(CODE_INT_ZERO - width as u8);
+    out.extend(raw[skip..].iter().map(|byte| !byte));
+  }
+}

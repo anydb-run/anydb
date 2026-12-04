@@ -1,0 +1,43 @@
+//! Embedded engine errors.
+
+use core::result;
+
+use thiserror::Error;
+
+/// Result alias of the embedded engine.
+pub type Result<T> = result::Result<T, Error>;
+
+/// Failure of one embedded engine operation.
+#[derive(Debug, Error)]
+pub enum Error {
+  /// Catalog metadata failure.
+  #[error(transparent)]
+  Catalog(#[from] anydb_catalog::Error),
+  /// DDL / GC queue failure.
+  #[error(transparent)]
+  Ddl(#[from] anydb_ddl::Error),
+  /// TiKV client failure.
+  #[error(transparent)]
+  Kv(#[from] anydb_kv::KvError),
+  /// Auto-increment cache failure.
+  #[error(transparent)]
+  AutoId(#[from] anydb_autoid::AutoIdErr),
+  /// Invalid configuration value.
+  #[error("configuration: {0}")]
+  Config(String),
+  /// A second instance tried to spawn the single Infra core.
+  #[error("another AnyDbInstance already owns the process Infra core")]
+  DuplicateInstance,
+  /// The real TiKV connection path is unavailable.
+  #[error("real TiKV cluster is not available: {0}")]
+  RealCluster(String),
+  /// Session-level engine failure.
+  #[error("session: {0}")]
+  Session(String),
+  /// Runtime assembly failure.
+  #[error("runtime: {0}")]
+  Runtime(String),
+  /// Cross-core mesh failure.
+  #[error(transparent)]
+  Mesh(#[from] hio_mesh::MeshError),
+}

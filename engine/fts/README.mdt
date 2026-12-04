@@ -1,0 +1,145 @@
+[![AnyDB](https://img.shields.io/badge/AnyDB-anydb.run-blue.svg)](https://anydb.run) [![AtomGit](https://img.shields.io/badge/AtomGit-anydb%2Fanydb-orange.svg)](https://atomgit.com/anydb/anydb/tree/main/engine/fts) [![GitHub](https://img.shields.io/badge/GitHub-anydb--run%2Fanydb-181717.svg?logo=github)](https://github.com/anydb-run/anydb/tree/main/engine/fts) [![crates.io](https://img.shields.io/crates/v/anydb_fts.svg)](https://crates.io/crates/anydb_fts) [![docs.rs](https://img.shields.io/docsrs/anydb_fts)](https://docs.rs/anydb_fts) [![license](https://img.shields.io/badge/license-MulanPSL--2.0-blue.svg)](https://license.coscl.org.cn/MulanPSL2)
+
+[![English](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/en.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/en/README.md) [![简体中文](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/zh.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/zh/README.md) [![Français](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/fr.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/fr/README.md) [![Deutsch](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/de.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/de/README.md) [![Español](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/es.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/es/README.md) [![日本語](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ja.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ja/README.md) [![العربية](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ar.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ar/README.md) [![Português](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/pt.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/pt/README.md) [![Русский](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ru.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ru/README.md) [![Italiano](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/it.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/it/README.md) [![Nederlands](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/nl.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/nl/README.md) [![한국어](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ko.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ko/README.md) [![Türkçe](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/tr.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/tr/README.md) [![Indonesia](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/id.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/id/README.md) [![正體中文](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/zh-TW.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/zh-TW/README.md) [![हिन्दी](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/hi.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/hi/README.md) [![Polski](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/pl.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/pl/README.md) [![தமிழ்](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ta.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ta/README.md) [![Gaeilge](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ga.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ga/README.md) [![Svenska](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/sv.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/sv/README.md) [![বাংলা](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/bn.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/bn/README.md) [![עברית](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/he.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/he/README.md) [![ไทย](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/th.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/th/README.md) [![Norsk](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/no.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/no/README.md) [![Tiếng Việt](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/vi.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/vi/README.md) [![मराठी](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/mr.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/mr/README.md) [![Bahasa Melayu](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ms.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ms/README.md) [![Dansk](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/da.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/da/README.md) [![Română](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ro.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ro/README.md) [![اردو](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ur.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ur/README.md) [![Čeština](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/cs.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/cs/README.md) [![فارسی](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/fa.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/fa/README.md) [![తెలుగు](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/te.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/te/README.md) [![ਪੰਜਾਬੀ](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/pa.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/pa/README.md) [![ಕನ್ನಡ](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/kn.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/kn/README.md) [![ગુજરાતી](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/gu.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/gu/README.md) [![Ελληνικά](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/el.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/el/README.md) [![Suomi](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/fi.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/fi/README.md) [![Català](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ca.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ca/README.md) [![Gàidhlig](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/gd.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/gd/README.md) [![Қазақша](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/kk.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/kk/README.md) [![Filipino](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/tl.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/tl/README.md) [![Kiswahili](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/sw.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/sw/README.md) [![ئۇيغۇرچە](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ug.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ug/README.md) [![Magyar](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/hu.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/hu/README.md) [![Українська](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/uk.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/uk/README.md) [![Oʻzbekcha](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/uz.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/uz/README.md) [![മലയാളം](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ml.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ml/README.md) [![Slovenčina](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/sk.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/sk/README.md) [![Afrikaans](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/af.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/af/README.md) [![Hrvatski](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/hr.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/hr/README.md) [![Српски](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/sr.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/sr/README.md) [![Български](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/bg.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/bg/README.md) [![አማርኛ](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/am.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/am/README.md) [![Cymraeg](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/cy.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/cy/README.md) [![ଓଡ଼ିଆ](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/or.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/or/README.md) [![සිංහල](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/si.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/si/README.md) [![Euskara](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/eu.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/eu/README.md) [![Lietuvių](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/lt.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/lt/README.md) [![Беларуская](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/be.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/be/README.md) [![Galego](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/gl.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/gl/README.md) [![မြန်မာ](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/my.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/my/README.md) [![Slovenščina](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/sl.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/sl/README.md) [![Azərbaycanca](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/az.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/az/README.md) [![অসমীয়া](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/as.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/as/README.md) [![ខ្មែរ](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/km.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/km/README.md) [![नेपाली](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ne.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ne/README.md) [![Kurdî](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ku.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ku/README.md) [![Latviešu](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/lv.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/lv/README.md) [![Eesti](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/et.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/et/README.md) [![Татарча](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/tt.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/tt/README.md) [![Íslenska](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/is.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/is/README.md) [![ქართული](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ka.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ka/README.md) [![Shqip](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/sq.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/sq/README.md) [![Հայերեն](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/hy.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/hy/README.md) [![Монгол](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/mn.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/mn/README.md) [![Кыргызча](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ky.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ky/README.md) [![Македонски](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/mk.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/mk/README.md) [![ລາວ](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/lo.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/lo/README.md) [![Тоҷикӣ](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/tg.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/tg/README.md) [![Esperanto](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/eo.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/eo/README.md) [![Nynorsk](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/nn.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/nn/README.md) [![سۆرانی](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/ckb.svg)](https://atomgit.com/anydb/doc/blob/main/anydb/engine/fts/i18n/ckb/README.md)
+
+# anydb_fts
+
+Three tier-2 capabilities for anydb: full-text search, row-level security and cluster event notifications.
+
+The subsystems are independent and follow the thread-per-core ownership model: sessions, plan caches and storage handles are never shared across threads, and cross-core work travels through `hio_mesh`.
+
+## Full-text search
+
+`TsVector` keeps lexemes sorted by text together with positions and weights; `TsQuery` supports `&`, `|`, `!` and positional `<->` phrases.
+
+```rust
+use anydb_fts::fts::{TsConfig, TsQuery, TsVector, ts_rank};
+
+let vector = TsVector::from_text("the quick brown fox", TsConfig::English);
+assert_eq!(vector.position_li("quick"), [2]);
+
+let query = TsQuery::parse("'quick' <-> 'brown'").unwrap();
+assert!(query.matches(&vector));
+let score = ts_rank(&query, &vector);
+```
+
+The English configuration drops stopwords while still advancing the position counter, so a phrase gap over a stopword matches PostgreSQL. Tokenization folds ASCII case only; multi-byte characters keep their original bytes.
+
+The inverted index never stores one posting list under a single key:
+
+- Online writes append `t{phys}_i{idx}{scope}{lexeme}\x01{doc_id}` with value `+1`; a tombstone is `-1`. Different rows use different document ids and never contend on one compressed shard key.
+- A background pass merges deltas into `t{phys}_i{idx}{scope}\x00{u48 shard}{lexeme}`, whose value is a `roaring::RoaringBitmap`. A shard holds at most `2^16` document offsets, usually a few KiB, far below the 1.5 MiB TiKV Raft entry ceiling.
+- A lexeme-to-shard directory `\x06{lexeme}\x01{u48 shard}` lets a query visit only populated chunks; compaction scans only the two delta-key ranges instead of every index row.
+- Document rows `\x02{doc_id}` store the handle and `tsvector`; the reverse handle row `\x03{kind}{handle}` stores the document id.
+- Document ids are monotonic. A reserved window of 4096 ids is persisted in the `\x05` watermark row, so restart, deletes and compaction never move the sequence backwards.
+
+Queries intersect, union and subtract whole 32-bit shards. `<->` phrases and `ts_rank` first filter with the bitmaps, then fetch the stored `tsvector` of each candidate for exact verification; the bitmap is only a lossy prefilter. Negating a phrase query cannot subtract that lossy co-occurrence set, so `!('quick' <-> 'brown')` keeps the whole document universe as candidates and lets the exact recheck accept `"brown quick"`. Merging duplicate weighted lexemes keeps the highest PostgreSQL priority, where `A > B > C > D` is the reverse of ASCII order.
+
+```rust
+use anydb_base::IndexId;
+use anydb_fts::gin::{GinConfig, MemGinStore, ShardedGin};
+
+let cfg = GinConfig::new(1024, IndexId::new(7), None);
+let mut store = MemGinStore::new();
+let mut gin = ShardedGin::open(&mut store, cfg).unwrap();
+gin.insert(&mut store, &anydb_index::Handle::Int(1), "quick brown fox").unwrap();
+gin.compact(&mut store).unwrap();
+```
+
+A deployment implements `GinStore` to buffer `put`/`delete` into the current transaction and serve `scan` at its snapshot; `MemGinStore` serves embedded and test use.
+
+## Row-level security
+
+`RlsPolicy` maps one `pg_policy` row. `RlsPlanner::compile` turns an `RlsRequest` into `using`, `check`, a security barrier and the plan cache key.
+
+```rust
+use anydb_base::RoleId;
+use anydb_fts::rls::{Cmd, PolicyCmd, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow};
+
+let policies = vec![
+  RlsPolicy::permissive(1, 100, PolicyCmd::Select).with_using(RlsExpr::pred("owner", true)),
+  RlsPolicy::restrictive(2, 100, PolicyCmd::Select).with_using(RlsExpr::pred("region", true)),
+];
+let request = RlsRequest::new(100, RoleId(7), Cmd::Select, &policies);
+let plan = RlsPlanner::compile(&request).unwrap();
+let row = RlsRow::new().with_pred("owner", true).with_pred("region", true);
+assert!(plan.visible(&row).unwrap());
+```
+
+Composition matches PostgreSQL: `PERMISSIVE` policies are `OR`-ed, `RESTRICT` policies are `AND`-ed, and the two groups are `AND`-ed. A command without an applicable permissive policy is default-deny. An empty `role_li` means `PUBLIC`.
+
+`WITH CHECK` covers `INSERT`, `UPDATE`, `INSERT ... ON CONFLICT DO UPDATE`, `MERGE` and `COPY FROM`. An update without `WITH CHECK` falls back to `USING`. A failed check returns `Error::RlsViolation` with SQLSTATE `42501`, naming the first policy that actually contributed a `WITH CHECK` expression rather than a `USING`-only or `SELECT`-only policy.
+
+The `LEAKPROOF` barrier splits predicates into two parts:
+
+- `barrier.pushdown` holds only leakproof expressions, safe to push into storage or indexes;
+- `barrier.local` holds everything that must run above the barrier.
+
+A non-leakproof user qualifier never runs before the policy predicates, so `1 / (secret - 10)` cannot observe a row the policy hides. `AND` splits per operand; an `OR` stays local when any disjunct is not leakproof.
+
+The Mode A `_scope_id` predicate is always added to `using` and `check` and sits below `BYPASSRLS`. A superuser crosses rows inside one database but never crosses tenants.
+
+The plan cache key `PlanCacheKey { role_id, bypass_rls, policy_version, mode_a_scope }` carries the effective role after view security and the scope baked into the predicates. A `SECURITY DEFINER` view matches policies against its owner and carries the owner's `bypass_rls`/`is_owner` flags explicitly through `SecurityMode::definer`, so an invoker with `BYPASSRLS` or table ownership can never elevate it; `SECURITY INVOKER` uses the caller's flags.
+
+`INSERT ... ON CONFLICT DO UPDATE` and `MERGE` can take several actions in one statement. `RlsPlan::branch_check_li` and `branch_using_li` keep one predicate per action; `enforce_branch` and `visible_branch` evaluate only the branch that actually runs, while `enforce` remains the conservative `AND` of every branch.
+
+`FilterPlan::barrier` reports whether the merged policy and user qualifiers still need a barrier node; a fully leakproof policy can combine with a non-leakproof user qualifier and turn the flag back on.
+
+## Cluster notifications
+
+`NotifyBuffer` stages `NOTIFY` inside a transaction:
+
+- payloads are capped at 8000 bytes and channel names at 63 bytes;
+- a repeated `(channel, payload)` pair is deduplicated per transaction;
+- `SAVEPOINT` records the depth, `RELEASE` merges inner notifications into the parent, and `ROLLBACK TO` discards only the inner layer;
+- only the caller's `COMMIT` makes `commit_buffer` append the surviving notifications to the same transaction's `MutationOverlay`.
+
+`SYS_NOTIFY_LOG` key layout:
+
+```text
+t{10}_r {tenant_id} {database_id} {time_bucket} {start_ts} {seq}
+```
+
+Every scan and GC pass starts at the `(tenant_id, database_id)` prefix, so no other tenant or database is visible. Time buckets split the TSO physical milliseconds every 60 seconds; GC removes whole buckets only and never the current one.
+
+```rust
+use anydb_base::{DatabaseId, TenantId};
+use anydb_fts::notify::{MemNotifyLog, NotifyBuffer, commit_buffer};
+
+let mut log = MemNotifyLog::new();
+let mut buffer = NotifyBuffer::new();
+buffer.notify("orders", "created").unwrap();
+commit_buffer(&mut buffer, &mut log, TenantId(1), DatabaseId(2), 1 << 18).unwrap();
+```
+
+`NotifyHub` captures the startup `now_tso` and subscribes from that timestamp without replaying older history. `poll` rescans from that watermark and deduplicates by durable key: the key is ordered by `start_ts`, but transactions become visible in commit order, so a key-order watermark would drop a long transaction that commits late. The delivered-key set is the price of that correctness; `advance_since_ts` advances the watermark to a GC safe commit horizon and prunes every key below it, so the set stays bounded under a long-running subscription.
+
+`poll` queues `'A'` frames in the target sessions and wakes the owning worker cores through the `WakeMatrix`/`CoreWakeGate` pair. A running core costs no system call; only the sleep edge wakes. `drain_core_frame_li` hands every queued frame of one core to the infra core, which ships the batch over the mesh; the worker owns the final `SessionNotifyQueue` and calls `ready_for_query` itself.
+
+Each session releases frames only at a `ReadyForQuery('I')` boundary. `T` and `E` boundaries keep them queued, so a notification never splits a multi-row `DataRow` stream.
+
+```rust
+use hio_mesh::WakeMatrix;
+use anydb_fts::notify::{NotifyHub, ReadyTag, SessionId};
+```
+
+## Constraints
+
+- One index and one subscription set belong to one core; writers do not share memory and hand off through `hio_mesh`.
+- Positions use `u16`, so one document represents at most 16383 token positions.
+- Tokenization folds ASCII case only and performs no stemming; the `english` configuration only drops stopwords.
+- Positional phrase operands must be lexemes or phrase chains; a boolean subexpression has no position span for `<->`.
+- `NotifyHub` subscribes at hub granularity and rescans from the startup watermark with key deduplication; the durable log is never used as a commit-order queue on its own.
+- `drain_core_frame_li` is the cross-core handoff: frames leave the hub map and travel over the mesh to the worker that owns the session.
+- GC removes whole time buckets and never the current bucket.
+
+## Tests
+
+`engine/fts/tests/` covers:
+
+- 100k-document high-frequency intersections, cross-shard compaction through the shard directory, `<->` and `<N>` phrases, tombstones and reinsertion;
+- RLS permissive/restrictive composition, default deny, `WITH CHECK` `42501`, per-branch conflict/`MERGE` checks, the `LEAKPROOF` barrier, Mode A scope and the plan cache key;
+- notification deduplication, `SAVEPOINT` rollback, commit/rollback log writes, tenant/database isolation, no startup replay, late-committing transactions, cross-core frame handoff, sleeping-core wake-ups and the `ReadyForQuery('I')` frame boundary.
+
+
+${ ./i18n/en/README.md }

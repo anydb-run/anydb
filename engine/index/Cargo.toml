@@ -1,0 +1,29 @@
+[package]
+name = "anydb_index"
+description = "TiKV-aligned secondary, clustered, partial, expression and HNSW vector indexes with online backfill"
+keywords = ["database", "index", "tikv", "vector", "hnsw"]
+categories = ["database", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio.workspace = true
+hipstr = "0.8.2"
+ihash = "0.2.4"
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_expr.workspace = true
+anydb_kv.workspace = true
+anydb_tuple.workspace = true
+smallvec = "1.16.6"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock"] }

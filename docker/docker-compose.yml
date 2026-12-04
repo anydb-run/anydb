@@ -1,0 +1,172 @@
+# Local TiKV 9 + PD 9 cluster with pgAdmin 4.
+#
+# Every ${VAR} below is defined in docker/.env; this file intentionally has no
+# inline defaults.
+#
+# Start it with:
+#
+#   docker compose -f docker/docker-compose.yml up -d
+#   docker/wait_ready.sh
+#
+# Wipe it and start over with tool/env/reset_tikv.sh. The anydbd and
+# anydb-pg services run in their own compose projects; attach those
+# containers to the `anydb_net` network so pgAdmin can reach them by name.
+
+name: anydb-tikv
+
+x-pd-common: &pd-common
+  image: pingcap/pd:${PD_TAG}
+  restart: unless-stopped
+  networks:
+    - anydb_net
+  volumes:
+    - ./pd.toml:/pd.toml:ro
+
+x-tikv-common: &tikv-common
+  image: pingcap/tikv:${TIKV_TAG}
+  restart: unless-stopped
+  networks:
+    - anydb_net
+  volumes:
+    - ./tikv.toml:/tikv.toml:ro
+  depends_on:
+    - pd1
+    - pd2
+    - pd3
+
+services:
+  pd1:
+    <<: *pd-common
+    container_name: anydb-pd1
+    command:
+      - --name=pd1
+      - --data-dir=/pd-data
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd1:2379
+      - --advertise-peer-urls=http://pd1:2380
+      - --initial-cluster=pd1=http://pd1:2380,pd2=http://pd2:2380,pd3=http://pd3:2380
+      - --initial-cluster-state=new
+      - --config=/pd.toml
+    ports:
+      - '127.0.0.1:${PD1_PORT}:2379'
+    volumes:
+      - ./pd.toml:/pd.toml:ro
+      - pd1_data:/pd-data
+
+  pd2:
+    <<: *pd-common
+    container_name: anydb-pd2
+    command:
+      - --name=pd2
+      - --data-dir=/pd-data
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd2:2379
+      - --advertise-peer-urls=http://pd2:2380
+      - --initial-cluster=pd1=http://pd1:2380,pd2=http://pd2:2380,pd3=http://pd3:2380
+      - --initial-cluster-state=new
+      - --config=/pd.toml
+    ports:
+      - '127.0.0.1:${PD2_PORT}:2379'
+    volumes:
+      - ./pd.toml:/pd.toml:ro
+      - pd2_data:/pd-data
+
+  pd3:
+    <<: *pd-common
+    container_name: anydb-pd3
+    command:
+      - --name=pd3
+      - --data-dir=/pd-data
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd3:2379
+      - --advertise-peer-urls=http://pd3:2380
+      - --initial-cluster=pd1=http://pd1:2380,pd2=http://pd2:2380,pd3=http://pd3:2380
+      - --initial-cluster-state=new
+      - --config=/pd.toml
+    ports:
+      - '127.0.0.1:${PD3_PORT}:2379'
+    volumes:
+      - ./pd.toml:/pd.toml:ro
+      - pd3_data:/pd-data
+
+  tikv1:
+    <<: *tikv-common
+    container_name: anydb-tikv1
+    command:
+      - --config=/tikv.toml
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv1:20160
+      - --status-addr=0.0.0.0:20180
+      - --pd-endpoints=pd1:2379,pd2:2379,pd3:2379
+    ports:
+      - '127.0.0.1:${TIKV1_PORT}:20160'
+      - '127.0.0.1:${TIKV1_STATUS_PORT}:20180'
+    volumes:
+      - ./tikv.toml:/tikv.toml:ro
+      - tikv1_data:/tikv-data
+
+  tikv2:
+    <<: *tikv-common
+    container_name: anydb-tikv2
+    command:
+      - --config=/tikv.toml
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv2:20160
+      - --status-addr=0.0.0.0:20180
+      - --pd-endpoints=pd1:2379,pd2:2379,pd3:2379
+    ports:
+      - '127.0.0.1:${TIKV2_PORT}:20160'
+      - '127.0.0.1:${TIKV2_STATUS_PORT}:20180'
+    volumes:
+      - ./tikv.toml:/tikv.toml:ro
+      - tikv2_data:/tikv-data
+
+  tikv3:
+    <<: *tikv-common
+    container_name: anydb-tikv3
+    command:
+      - --config=/tikv.toml
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv3:20160
+      - --status-addr=0.0.0.0:20180
+      - --pd-endpoints=pd1:2379,pd2:2379,pd3:2379
+    ports:
+      - '127.0.0.1:${TIKV3_PORT}:20160'
+      - '127.0.0.1:${TIKV3_STATUS_PORT}:20180'
+    volumes:
+      - ./tikv.toml:/tikv.toml:ro
+      - tikv3_data:/tikv-data
+
+  pgadmin:
+    image: dpage/pgadmin4:${PGADMIN_TAG}
+    container_name: anydb-pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: 'False'
+    ports:
+      # Loopback only: this is a development console.
+      - '127.0.0.1:${PGADMIN_PORT}:80'
+    volumes:
+      - ./pgadmin/servers.json:/pgadmin4/servers.json:ro
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - anydb_net
+
+volumes:
+  pd1_data:
+  pd2_data:
+  pd3_data:
+  tikv1_data:
+  tikv2_data:
+  tikv3_data:
+  pgadmin_data:
+
+networks:
+  anydb_net:
+    name: anydb_net

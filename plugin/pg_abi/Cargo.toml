@@ -1,0 +1,25 @@
+[package]
+name = "anydb_pg_abi"
+description = "PostgreSQL 19 C-ABI dynamic extension host (fmgr V1, palloc/MemoryContext, ereport sigsetjmp, varlena, ArrayType, GUC, SRF, SPI, .control/.sql)"
+keywords = ["postgresql", "extension", "abi", "fmgr", "dlopen"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hipstr = "0.8.2"
+ihash = "0.2.4"
+libc = "0.2.191"
+anydb_base.workspace = true
+anydb_plugin_spi.workspace = true
+thiserror = "2.0.21"
+
+[build-dependencies]
+cc = "1.12.0"

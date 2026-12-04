@@ -1,0 +1,567 @@
+//! Unary coprocessor compilation, aggregation, paging and vector top-N.
+
+use std::{error, time::Instant};
+
+use anydb_base::{SqlType, TimeoutBudget};
+use anydb_expr::{
+  BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
+};
+use anydb_kv::{
+  CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, KvClient, MockCluster, MockTiKvClient,
+  aggregate, column_ref, compare, compile_expr_ir, int_literal, order_by, vector_distance,
+  vector_literal,
+};
+use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn sample_row_li() -> Vec<CoprRow> {
+  vec![
+    CoprRow::new(
+      b"r1".to_vec(),
+      vec![
+        CoprValue::Int(1),
+        CoprValue::Text("a".to_owned()),
+        CoprValue::Vector(vec![1.0, 0.0]),
+      ],
+    ),
+    CoprRow::new(
+      b"r2".to_vec(),
+      vec![
+        CoprValue::Int(2),
+        CoprValue::Text("a".to_owned()),
+        CoprValue::Vector(vec![0.0, 1.0]),
+      ],
+    ),
+    CoprRow::new(
+      b"r3".to_vec(),
+      vec![
+        CoprValue::Int(5),
+        CoprValue::Text("b".to_owned()),
+        CoprValue::Vector(vec![3.0, 4.0]),
+      ],
+    ),
+    CoprRow::new(
+      b"r4".to_vec(),
+      vec![
+        CoprValue::Int(9),
+        CoprValue::Text("b".to_owned()),
+        CoprValue::Vector(vec![10.0, 0.0]),
+      ],
+    ),
+  ]
+}
+
+fn sample_client() -> Result<(MockCluster, MockTiKvClient), anydb_kv::KvError> {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb")?;
+  cluster.seed_table(1024, sample_row_li());
+  Ok((cluster.clone(), MockTiKvClient::new(cluster, codec)))
+}
+
+fn run<'a>(plan: &'a DagPlan, opt: CoprOpt) -> CoprRun<'a> {
+  CoprRun {
+    plan,
+    begin: b"",
+    end: b"",
+    start_ts: 1,
+    opt,
+    out_field_li: plan.out_field_li(),
+    budget: TimeoutBudget::empty(),
+    now: Instant::now(),
+  }
+}
+
+#[test]
+fn selection_projection_and_partial_aggregation() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, client) = sample_client()?;
+    let copr = CoprClient::new(client);
+    let plan = DagPlan::table_scan(1024, Vec::new())
+      .with_selection(vec![compare(
+        BinaryOp::Gt,
+        column_ref(0, SqlType::Int8),
+        int_literal(2),
+      )?])
+      .with_projection(vec![column_ref(0, SqlType::Int8)]);
+    let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
+    let value_li: Vec<i64> = batch
+      .row_li
+      .iter()
+      .filter_map(|row| row.col_li.first().and_then(CoprValue::as_i64))
+      .collect();
+    assert_eq!(value_li, vec![5, 9]);
+
+    let agg_plan = DagPlan::table_scan(1024, Vec::new()).with_aggregation(
+      vec![column_ref(1, SqlType::Text)],
+      vec![aggregate(
+        ExprType::Avg,
+        column_ref(0, SqlType::Int8),
+        false,
+      )],
+      true,
+    );
+    let batch = copr.execute(run(&agg_plan, CoprOpt::new())).await?;
+    assert_eq!(batch.row_li.len(), 2);
+    for row in &batch.row_li {
+      // Group key plus the partial `(count, sum)` pair of AVG.
+      assert_eq!(row.col_li.len(), 3);
+      assert_eq!(row.col_li[1].as_i64(), Some(2));
+    }
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn partitioned_top_n_disables_paging() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (cluster, client) = sample_client()?;
+    let copr = CoprClient::new(client);
+    let plan = DagPlan::table_scan(1024, Vec::new()).with_top_n(
+      vec![order_by(column_ref(0, SqlType::Int8), true)],
+      1,
+      vec![order_by(column_ref(1, SqlType::Text), false)],
+    );
+    let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
+    assert_eq!(batch.paging_size, 0);
+    assert_eq!(batch.row_li.len(), 2);
+    for row in &batch.row_li {
+      let value = row.col_li[0].as_i64();
+      assert!(
+        value == Some(9) || value == Some(2),
+        "unexpected row {value:?}"
+      );
+    }
+    let call_li = cluster.copr_call_li();
+    assert_eq!(call_li.len(), 1);
+    assert_eq!(call_li[0].paging_size, 0);
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn cache_uses_single_region_and_store_batch_groups_by_store() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (cluster, client) = sample_client()?;
+    let split = client.keyspace().pack_key(b"m");
+    assert!(cluster.split_region(&split).is_some());
+    let copr = CoprClient::new(client);
+    let plan = DagPlan::table_scan(1024, Vec::new());
+    let cache_opt = CoprOpt {
+      is_cache_enabled: true,
+      paging_size: 64,
+      ..CoprOpt::new()
+    };
+    copr.execute(run(&plan, cache_opt)).await?;
+    let cached = cluster.copr_call_li();
+    assert_eq!(cached.len(), 2);
+    assert!(cached.iter().all(|call| call.single_region));
+    assert!(cached.iter().all(|call| call.is_cache_enabled));
+
+    let (batch_cluster, batch_client) = sample_client()?;
+    assert!(
+      batch_cluster
+        .split_region(&batch_client.keyspace().pack_key(b"m"))
+        .is_some()
+    );
+    let copr = CoprClient::new(batch_client);
+    let batch_opt = CoprOpt {
+      is_cache_enabled: false,
+      paging_size: 64,
+      ..CoprOpt::new()
+    };
+    copr.execute(run(&plan, batch_opt)).await?;
+    let store_batch = batch_cluster.copr_call_li();
+    assert_eq!(store_batch.len(), 1);
+    assert!(!store_batch[0].single_region);
+    assert_eq!(store_batch[0].task_cnt, 2);
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn vector_distance_top_n_picks_the_nearest_row() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, client) = sample_client()?;
+    let copr = CoprClient::new(client);
+    let distance = vector_distance(
+      FuncId::VecL2Distance,
+      column_ref(2, SqlType::Vector),
+      vector_literal(&[1.0, 0.0])?,
+    )?;
+    let plan = DagPlan::table_scan(1024, Vec::new()).with_top_n(
+      vec![order_by(distance, false)],
+      1,
+      Vec::new(),
+    );
+    let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
+    assert_eq!(batch.row_li.len(), 1);
+    assert_eq!(batch.row_li[0].handle, b"r1");
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn cosine_top_n_uses_the_cosine_kernel() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, client) = sample_client()?;
+    let copr = CoprClient::new(client);
+    let distance = vector_distance(
+      FuncId::VecCosineDistance,
+      column_ref(2, SqlType::Vector),
+      vector_literal(&[0.0, 2.0])?,
+    )?;
+    let plan = DagPlan::table_scan(1024, Vec::new()).with_top_n(
+      vec![order_by(distance, false)],
+      1,
+      Vec::new(),
+    );
+    let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
+    assert_eq!(batch.row_li[0].handle, b"r2");
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn top_n_tie_breaks_deterministically_by_input_order() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let tied = (0..8)
+      .map(|index| {
+        CoprRow::new(
+          format!("t{index}").into_bytes(),
+          vec![
+            CoprValue::Int(index),
+            CoprValue::Text(String::from("k")),
+            CoprValue::Vector(vec![1.0, 0.0]),
+          ],
+        )
+      })
+      .collect();
+    cluster.seed_table(2048, tied);
+    let copr = CoprClient::new(client);
+    let distance = vector_distance(
+      FuncId::VecL2Distance,
+      column_ref(2, SqlType::Vector),
+      vector_literal(&[0.0, 0.0])?,
+    )?;
+    let plan = DagPlan::table_scan(2048, Vec::new()).with_top_n(
+      vec![order_by(distance, false)],
+      3,
+      Vec::new(),
+    );
+    let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
+    let handle_li: Vec<&[u8]> = batch
+      .row_li
+      .iter()
+      .map(|row| row.handle.as_slice())
+      .collect();
+    assert_eq!(
+      handle_li,
+      vec![b"t0".as_slice(), b"t1".as_slice(), b"t2".as_slice()]
+    );
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
+fn assert_mixed_signature(
+  node_li: &[ExprNode],
+  arg_li: &[ExprId],
+  root: ExprId,
+  col_hint: &[ColumnHint],
+  sig: ScalarFuncSig,
+) -> TestResult {
+  let ir = ExprIr::new(node_li, arg_li);
+  let hint = SchemaHint::new(col_hint, &[]);
+  assert!(!is_tikv_pushable(&ir, root, &hint).is_local());
+  let expr = compile_expr_ir(&ir, root, &hint)?;
+  assert_eq!(expr.sig, sig as i32);
+  Ok(())
+}
+
+#[test]
+fn mixed_numeric_operand_uses_wider_signature() -> TestResult {
+  let real_hint = [ColumnHint::new(SqlType::Float8)];
+  let equal = [
+    ExprNode::Int4(1),
+    ExprNode::Column(0),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert_mixed_signature(&equal, &[], ExprId(2), &real_hint, ScalarFuncSig::Eqreal)?;
+
+  let add = [
+    ExprNode::Int4(1),
+    ExprNode::Column(0),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert_mixed_signature(&add, &[], ExprId(2), &real_hint, ScalarFuncSig::PlusReal)?;
+
+  let bool_hint = [ColumnHint::new(SqlType::Bool)];
+  let case = [
+    ExprNode::Column(0),
+    ExprNode::Float8(1.5),
+    ExprNode::Null,
+    ExprNode::Case {
+      when_li: 0..2,
+      default: ExprId(2),
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  assert_mixed_signature(
+    &case,
+    &arg_li,
+    ExprId(3),
+    &bool_hint,
+    ScalarFuncSig::CaseWhenReal,
+  )
+}
+
+#[test]
+fn is_distinct_negation_wraps_null_safe_equality() -> TestResult {
+  let int_hint = [
+    ColumnHint::new(SqlType::Int4),
+    ColumnHint::new(SqlType::Int4),
+  ];
+  for negated in [false, true] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Column(1),
+      ExprNode::IsDistinct {
+        left: ExprId(0),
+        right: ExprId(1),
+        negated,
+      },
+    ];
+    let ir = ExprIr::from_node_li(&node_li);
+    let hint = SchemaHint::new(&int_hint, &[]);
+    let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+    if negated {
+      assert_eq!(expr.sig, ScalarFuncSig::NullEqint as i32);
+    } else {
+      assert_eq!(expr.sig, ScalarFuncSig::UnaryNotInt as i32);
+      assert_eq!(
+        expr.child_li.first().map(|child| child.sig),
+        Some(ScalarFuncSig::NullEqint as i32)
+      );
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn null_mixed_with_float_uses_real_equality_with_typed_null() -> TestResult {
+  let real_hint = [ColumnHint::new(SqlType::Float8)];
+  let double_tp = anydb_kv::field_type(SqlType::Float8).tp;
+  let node_li = [
+    ExprNode::Null,
+    ExprNode::Column(0),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let ir = ExprIr::from_node_li(&node_li);
+  let hint = SchemaHint::new(&real_hint, &[]);
+  let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+  assert_eq!(expr.sig, ScalarFuncSig::Eqreal as i32);
+  let null_child = expr.child_li.first().ok_or("missing NULL child")?;
+  assert_eq!(null_child.tp, ExprType::Null as i32);
+  assert_eq!(
+    null_child.field_type.as_ref().map(|field| field.tp),
+    Some(double_tp)
+  );
+
+  // IS DISTINCT FROM wraps the NULL-safe equality and must coerce NULL to Real.
+  for negated in [false, true] {
+    let distinct_li = [
+      ExprNode::Null,
+      ExprNode::Column(0),
+      ExprNode::IsDistinct {
+        left: ExprId(0),
+        right: ExprId(1),
+        negated,
+      },
+    ];
+    let distinct_ir = ExprIr::from_node_li(&distinct_li);
+    let distinct = compile_expr_ir(&distinct_ir, ExprId(2), &hint)?;
+    let equality = if negated {
+      &distinct
+    } else {
+      assert_eq!(distinct.sig, ScalarFuncSig::UnaryNotInt as i32);
+      distinct.child_li.first().ok_or("missing equality")?
+    };
+    assert_eq!(equality.sig, ScalarFuncSig::NullEqreal as i32);
+    let null_child = equality.child_li.first().ok_or("missing NULL child")?;
+    assert_eq!(
+      null_child.field_type.as_ref().map(|field| field.tp),
+      Some(double_tp)
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn nullif_keeps_left_type_but_compares_widened_operand() -> TestResult {
+  let col_hint = [
+    ColumnHint::new(SqlType::Int4),
+    ColumnHint::new(SqlType::Float8),
+  ];
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::NullIf(ExprId(0), ExprId(1)),
+  ];
+  let ir = ExprIr::from_node_li(&node_li);
+  let hint = SchemaHint::new(&col_hint, &[]);
+  let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+  assert_eq!(expr.sig, ScalarFuncSig::CaseWhenInt as i32);
+  let condition = expr.child_li.first().ok_or("missing NULLIF condition")?;
+  assert_eq!(condition.sig, ScalarFuncSig::NullEqreal as i32);
+  let widened_left = condition
+    .child_li
+    .first()
+    .ok_or("missing widened NULLIF operand")?;
+  assert_eq!(widened_left.sig, ScalarFuncSig::CastIntAsReal as i32);
+  let then_expr = expr.child_li.get(1).ok_or("missing NULLIF THEN")?;
+  assert_eq!(then_expr.tp, ExprType::Null as i32);
+  assert_eq!(
+    then_expr.field_type.as_ref().map(|field| field.tp),
+    Some(anydb_kv::field_type(SqlType::Int4).tp)
+  );
+  let else_expr = expr.child_li.get(2).ok_or("missing NULLIF ELSE")?;
+  assert_eq!(else_expr.tp, ExprType::ColumnRef as i32);
+  Ok(())
+}
+
+fn assert_null_int8(expr: &Expr) -> TestResult {
+  assert_eq!(expr.tp, ExprType::Null as i32);
+  assert_eq!(
+    expr.field_type.as_ref().map(|field| field.tp),
+    Some(anydb_kv::field_type(SqlType::Int8).tp)
+  );
+  Ok(())
+}
+
+#[test]
+fn null_equals_null_uses_eqint() -> TestResult {
+  let node_li = [
+    ExprNode::Null,
+    ExprNode::Null,
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let ir = ExprIr::from_node_li(&node_li);
+  let hint = SchemaHint::empty();
+  let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+  assert_eq!(expr.sig, ScalarFuncSig::Eqint as i32);
+  for child in &expr.child_li {
+    assert_null_int8(child)?;
+  }
+  Ok(())
+}
+
+#[test]
+fn null_distinct_from_null_uses_nulleqint() -> TestResult {
+  for negated in [false, true] {
+    let node_li = [
+      ExprNode::Null,
+      ExprNode::Null,
+      ExprNode::IsDistinct {
+        left: ExprId(0),
+        right: ExprId(1),
+        negated,
+      },
+    ];
+    let ir = ExprIr::from_node_li(&node_li);
+    let hint = SchemaHint::empty();
+    let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+    let equality = if negated {
+      assert_eq!(expr.sig, ScalarFuncSig::NullEqint as i32);
+      &expr
+    } else {
+      assert_eq!(expr.sig, ScalarFuncSig::UnaryNotInt as i32);
+      expr.child_li.first().ok_or("missing equality")?
+    };
+    assert_eq!(equality.sig, ScalarFuncSig::NullEqint as i32);
+    for child in &equality.child_li {
+      assert_null_int8(child)?;
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn null_coalesce_compared_with_string_casts_int_to_string() -> TestResult {
+  let node_li = [
+    ExprNode::Null,
+    ExprNode::Null,
+    ExprNode::Coalesce(0..2),
+    ExprNode::Text("a"),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(2),
+      right: ExprId(3),
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  let ir = ExprIr::new(&node_li, &arg_li);
+  let hint = SchemaHint::empty();
+  let expr = compile_expr_ir(&ir, ExprId(4), &hint)?;
+  assert_eq!(expr.sig, ScalarFuncSig::Eqstring as i32);
+  let left = expr.child_li.first().ok_or("missing left operand")?;
+  assert_eq!(left.sig, ScalarFuncSig::CastIntAsString as i32);
+  let coalesce = left.child_li.first().ok_or("missing coalesce")?;
+  assert_eq!(coalesce.sig, ScalarFuncSig::CoalesceInt as i32);
+  Ok(())
+}
+
+#[test]
+fn copr_opt_and_store_safe_ts_work() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, client) = sample_client()?;
+    let safe_ts = client
+      .get_store_safe_ts(1, b"a", b"z", TimeoutBudget::empty(), Instant::now())
+      .await?;
+    assert!(safe_ts > 0);
+    let copr = CoprClient::new(client);
+    let plan = DagPlan::table_scan(1024, Vec::new());
+    let opt = CoprOpt {
+      is_cache_enabled: true,
+      cache_if_match_version: 7,
+      not_fill_cache: true,
+      request_source: "internal_stats",
+      ..CoprOpt::new()
+    };
+    let batch = copr.execute(run(&plan, opt)).await?;
+    assert_eq!(batch.cache_last_version, 1);
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}

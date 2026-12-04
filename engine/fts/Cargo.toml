@@ -1,0 +1,35 @@
+[package]
+name = "anydb_fts"
+description = "Sharded GIN full-text search, row-level security and cluster LISTEN/NOTIFY"
+keywords = ["database", "postgresql", "full-text", "gin", "tikv"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio = { workspace = true }
+hio_mesh.workspace = true
+hipstr = "0.8.2"
+ihash = "0.2.4"
+log = { version = "0.4.35", features = ["kv"] }
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_fts_core.workspace = true
+anydb_index.workspace = true
+anydb_store.workspace = true
+anydb_tuple.workspace = true
+roaring = "0.12.0"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+ctor = "1.0.14"
+hio = { workspace = true, features = ["mock"] }
+hio_mock.workspace = true
+log_init = "0.1.40"

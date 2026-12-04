@@ -1,0 +1,302 @@
+//! Retry classification, budget clamping and cancellation against the mock
+//! runtime.
+
+use std::{
+  cell::Cell,
+  error, io,
+  rc::Rc,
+  time::{Duration, Instant},
+};
+
+use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
+use anydb_flow::{FlowError, RetryBackoff, RetryCfg, RetryClass, RetryFailure, run_with_retry};
+use hio::{MockRuntime, sync::AbortSource, time::sleep};
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn cfg(base_ms: u64, max_ms: u64, max_attempt: u32) -> RetryCfg {
+  RetryCfg {
+    base_delay: Duration::from_millis(base_ms),
+    max_delay: Duration::from_millis(max_ms),
+    max_attempt,
+    jitter_pct: 0,
+  }
+}
+
+#[test]
+fn retry_retryable_class_until_success() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = AbortSource::new();
+    let token = source.token();
+    let attempt = Cell::new(0u32);
+    let out = run_with_retry(
+      cfg(1, 4, 5),
+      TimeoutBudget::empty(),
+      &token,
+      Instant::now,
+      || {
+        attempt.set(attempt.get() + 1);
+        let n = attempt.get();
+        async move {
+          if n < 3 {
+            Err(RetryFailure::new(
+              RetryClass::RegionStale,
+              FlowError::Closed,
+            ))
+          } else {
+            Ok(n)
+          }
+        }
+      },
+    )
+    .await?;
+    assert_eq!(out, 3);
+    assert_eq!(attempt.get(), 3);
+    Ok::<(), FlowError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn fatal_class_returns_immediately() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = AbortSource::new();
+    let token = source.token();
+    let attempt = Cell::new(0u32);
+    let out = run_with_retry(
+      cfg(1, 4, 8),
+      TimeoutBudget::empty(),
+      &token,
+      Instant::now,
+      || {
+        attempt.set(attempt.get() + 1);
+        async {
+          Err::<u32, _>(RetryFailure::new(
+            RetryClass::Fatal,
+            FlowError::Fatal("corrupt page"),
+          ))
+        }
+      },
+    )
+    .await;
+    match out {
+      Err(FlowError::Fatal(msg)) => assert_eq!(msg, "corrupt page"),
+      _ => return Err(io::Error::other("expected a fatal error").into()),
+    }
+    assert_eq!(attempt.get(), 1);
+    Ok::<(), FlowError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn attempt_limit_reports_exhaustion() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = AbortSource::new();
+    let token = source.token();
+    let attempt = Cell::new(0u32);
+    let out = run_with_retry(
+      cfg(1, 2, 3),
+      TimeoutBudget::empty(),
+      &token,
+      Instant::now,
+      || {
+        attempt.set(attempt.get() + 1);
+        async { Err::<u32, _>(RetryFailure::new(RetryClass::StoreBusy, FlowError::Closed)) }
+      },
+    )
+    .await;
+    assert!(matches!(out, Err(FlowError::RetryExhausted)));
+    assert_eq!(attempt.get(), 3);
+    Ok::<(), FlowError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn expired_budget_maps_to_exact_sqlstate() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = AbortSource::new();
+    let token = source.token();
+    let past = Instant::now();
+    let case_li = [
+      (TimeoutBudget::new(Some(past), None, None), "57014"),
+      (TimeoutBudget::new(None, Some(past), None), "25P04"),
+      (TimeoutBudget::new(None, None, Some(past)), "55P03"),
+    ];
+    for (budget, sqlstate) in case_li {
+      let out = run_with_retry(cfg(1, 2, 8), budget, &token, Instant::now, || async {
+        Ok::<u32, RetryFailure>(1)
+      })
+      .await;
+      match out {
+        Err(FlowError::Timeout(kind)) => assert_eq!(kind.sqlstate(), sqlstate),
+        _ => return Err(io::Error::other("expected budget timeout").into()),
+      }
+    }
+    let base: BaseError = FlowError::Timeout(TimeoutKind::Lock).into();
+    assert_eq!(base.sqlstate(), "55P03");
+    Ok::<(), FlowError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn backoff_never_overshoots_remaining_budget() {
+  let backoff = RetryBackoff::new(cfg(100, 10_000, 10));
+  // `attempt` is one-based: the first retry waits the base delay exactly.
+  assert_eq!(
+    backoff.delay(RetryClass::StoreBusy, 1, None),
+    Some(Duration::from_millis(100))
+  );
+  assert_eq!(
+    backoff.delay(RetryClass::StoreBusy, 2, None),
+    Some(Duration::from_millis(200))
+  );
+  assert_eq!(
+    backoff.delay(RetryClass::StoreBusy, 3, None),
+    Some(Duration::from_millis(400))
+  );
+
+  let remain = Duration::from_millis(7);
+  let delay = backoff.delay(RetryClass::StoreBusy, 5, Some(remain));
+  assert!(delay.is_some_and(|d| !d.is_zero() && d <= remain));
+  assert_eq!(backoff.delay(RetryClass::Fatal, 1, Some(remain)), None);
+  assert_eq!(
+    backoff.delay(RetryClass::StoreBusy, 1, Some(Duration::ZERO)),
+    None
+  );
+
+  let first = backoff.delay(RetryClass::LockConflict, 1, None);
+  let later = backoff.delay(RetryClass::LockConflict, 3, None);
+  assert!(first < later);
+  assert!(later.is_some_and(|d| d <= Duration::from_millis(10_000)));
+}
+
+#[test]
+fn budget_stops_retry_with_deadline_kind() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = AbortSource::new();
+    let token = source.token();
+    let now = Cell::new(Instant::now());
+    let deadline = now.get() + Duration::from_millis(5);
+    let attempt = Cell::new(0u32);
+    let out = run_with_retry(
+      cfg(1, 2, 100),
+      TimeoutBudget::new(Some(deadline), None, None),
+      &token,
+      || now.get(),
+      || {
+        attempt.set(attempt.get() + 1);
+        now.set(now.get() + Duration::from_millis(2));
+        async {
+          Err::<u32, _>(RetryFailure::new(
+            RetryClass::TransientIo,
+            FlowError::Closed,
+          ))
+        }
+      },
+    )
+    .await;
+    match out {
+      Err(FlowError::Timeout(kind)) => assert_eq!(kind, TimeoutKind::Statement),
+      _ => return Err(io::Error::other("expected the budget to stop retries").into()),
+    }
+    assert!(attempt.get() < 100);
+    Ok::<(), FlowError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn abort_cancels_the_backoff_sleep() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = Rc::new(AbortSource::new());
+    let token = source.token();
+    let flag = Rc::clone(&source);
+    hio::spawn_local(async move {
+      sleep(Duration::from_millis(2)).await;
+      flag.abort();
+    })
+    .detach();
+    let out = run_with_retry(
+      cfg(50, 50, 10),
+      TimeoutBudget::empty(),
+      &token,
+      Instant::now,
+      || async { Err::<u32, _>(RetryFailure::new(RetryClass::StoreBusy, FlowError::Closed)) },
+    )
+    .await;
+    assert!(matches!(out, Err(FlowError::Canceled)));
+    Ok::<(), FlowError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn server_is_busy_honors_the_reported_wait() {
+  let backoff = RetryBackoff::new(cfg(1, 10_000, 10));
+  assert_eq!(
+    backoff.delay(RetryClass::ServerIsBusy { backoff_ms: 250 }, 1, None),
+    Some(Duration::from_millis(250))
+  );
+  // The server wait is still capped by the policy ceiling.
+  assert_eq!(
+    backoff.delay(RetryClass::ServerIsBusy { backoff_ms: 99_999 }, 1, None),
+    Some(Duration::from_millis(10_000))
+  );
+  // And by the caller's remaining budget.
+  let remain = Duration::from_millis(7);
+  assert_eq!(
+    backoff.delay(
+      RetryClass::ServerIsBusy { backoff_ms: 250 },
+      1,
+      Some(remain)
+    ),
+    Some(remain)
+  );
+}
+
+#[test]
+fn retry_matrix_classifies_tikv9_recovery_classes() {
+  for class in [
+    RetryClass::MaxTimestampNotSynced,
+    RetryClass::ReadIndexNotReady,
+    RetryClass::DataIsNotReady,
+    RetryClass::DiskFull {
+      allowed_on_almost_full: true,
+    },
+    RetryClass::UndeterminedResult,
+  ] {
+    assert!(class.is_retryable(), "{class:?} must be retryable");
+  }
+  assert!(!RetryClass::Fatal.is_retryable());
+  assert!(RetryClass::UndeterminedResult.needs_txn_status_check());
+  assert!(!RetryClass::DataIsNotReady.needs_txn_status_check());
+  assert!(RetryClass::DataIsNotReady.requires_leader());
+  assert!(RetryClass::ReadIndexNotReady.requires_leader());
+  assert!(!RetryClass::ServerIsBusy { backoff_ms: 1 }.requires_leader());
+  let backoff = RetryBackoff::new(cfg(1, 1_000, 10));
+  assert!(
+    backoff
+      .delay(RetryClass::UndeterminedResult, 3, None)
+      .is_some()
+  );
+  assert!(
+    backoff
+      .delay(
+        RetryClass::DiskFull {
+          allowed_on_almost_full: false
+        },
+        3,
+        None
+      )
+      .is_some()
+  );
+}

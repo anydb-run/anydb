@@ -1,0 +1,2884 @@
+//! Embedded SQL session over `anydb_parser -> anydb_plan -> anydb_exec -> anydb_sysview -> anydb_gen`.
+//!
+//! Data queries run through `TiKvPushdownSplitter + Compiler + PhysExec`,
+//! DML routes through transactional `TableStore` + constraints + triggers +
+//! partition routing + GIN maintenance, and DDL mutates `EngineCtx` catalog
+//! while invalidating cached snapshots and plans via `catalog_epoch`.
+
+mod ddl;
+pub(crate) mod dml;
+pub(crate) mod exec_bridge;
+mod repl_pub;
+pub(crate) mod util;
+
+use core::{fmt::Write as _, mem::take, str::from_utf8, time::Duration};
+use std::{borrow::Cow, rc::Rc, time::Instant};
+
+use anydb_base::{
+  ColId, EffectiveTimeout, Oid, OidMap, OwnedDatum, PgDiag, RoleId, SqlType, TimeoutBudget,
+  TimeoutCeiling, TimeoutCfg, TimeoutKind, now_us,
+  pg_err::{
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
+    SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR,
+    SQLSTATE_UNDEFINED_FUNCTION,
+  },
+};
+use anydb_catalog::{BoundedLru, DatabaseMeta, TableMeta};
+use anydb_exec::UsageAccumulator;
+use anydb_fts::{
+  notify::{Notification, NotifyBuffer},
+  rls::Cmd as RlsCmd,
+};
+use anydb_parser::{Stmt, parse};
+use anydb_pg_proto::{
+  CLIENT_ENCODING, DATE_STYLE, DecodeBuf, FieldDescription, FormatCode, INTEGER_DATETIMES,
+  SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, TIME_ZONE,
+  decode_pg_array_binary_with, decode_pg_array_text, encode_datum_text, encode_datum_typed,
+};
+use anydb_pg_repl::{SnapshotRecord, snapshot_key};
+use anydb_pg_spi::{
+  ExecOutput, GucDelta, GucSetting, PgResult, RowBatch, SessionAuth, SqlSessionSpi,
+  StmtDescription, TxnState,
+};
+use anydb_plan::{
+  BindContext, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta, RoleContext, StmtKind,
+  bind_sql, opt::prune_columns,
+};
+use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg};
+use hio::{
+  chan::{MAsyncTx, mpmc},
+  sync::Mutex,
+  time::timeout_at,
+};
+use hio_sync::AbortToken;
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt};
+use itoa::Buffer as ItoaBuffer;
+use zmij::Buffer as ZmijBuffer;
+
+use self::{
+  ddl::try_exec_ddl,
+  dml::{CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
+  exec_bridge::{
+    BridgeCtx, build_usage_snapshot, execute_explain, execute_query_plan_rc, store_diag,
+  },
+  repl_pub::try_exec_repl_pub_query,
+};
+use crate::{
+  engine::{EmbedCatalog, EngineCtx},
+  metrics::RuntimeMetrics,
+  usage::UsageFlushMsg,
+};
+
+/// GUC controlling deferred identity allocation.
+pub const ON_CONFLICT_DEFER_AUTOID: &str = "anydb.on_conflict_defer_autoid";
+/// GUC holding the statement timeout.
+pub const GUC_STMT: &str = "statement_timeout";
+/// GUC holding the transaction timeout.
+pub const GUC_TXN: &str = "transaction_timeout";
+/// GUC holding the lock timeout.
+pub const GUC_LOCK: &str = "lock_timeout";
+/// GUC holding the idle-session timeout.
+pub const GUC_IDLE_SESSION: &str = "idle_session_timeout";
+/// GUC holding the idle-in-transaction timeout.
+pub const GUC_IDLE_TXN: &str = "idle_in_transaction_session_timeout";
+/// Fixed capacity of the per-session bound plan cache.
+const PLAN_CACHE_CAP: usize = 256;
+
+#[derive(Debug, Clone)]
+struct CachedPlan {
+  epoch: u64,
+  role_id: RoleId,
+  bypass_rls: bool,
+  plan: Rc<PlanIr>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPlanEntry {
+  trimmed_sql: Rc<str>,
+  plan: Rc<PlanIr>,
+  col_name_li: Rc<Vec<String>>,
+  col_ty_li: Rc<Vec<SqlType>>,
+  inferred_param_li: Rc<Vec<u32>>,
+  can_fast_exec: bool,
+}
+
+/// One parsed prepared statement.
+#[derive(Debug, Clone)]
+struct Prepared {
+  trimmed_sql: Rc<str>,
+  can_fast_exec: bool,
+  param_oid_li: Rc<Vec<u32>>,
+  col_name_li: Rc<Vec<String>>,
+  col_ty_li: Rc<Vec<SqlType>>,
+  cached_plan: Option<CachedPlan>,
+}
+
+/// One bound portal.
+#[derive(Debug, Clone, Default)]
+struct Portal {
+  stmt: String,
+  param_format_li: Vec<FormatCode>,
+  param_val_li: Vec<Option<Vec<u8>>>,
+  result_format_li: Vec<FormatCode>,
+  row_off: usize,
+  /// Materialized result of the first `Execute`.
+  cache: Option<PortalCache>,
+}
+
+/// Null cell marker inside [`PortalCache::flat_span_li`].
+const FLAT_NULL_START: u32 = u32::MAX;
+
+/// Materialized output of one portal or multi-statement execution.
+#[derive(Debug, Clone, Default)]
+struct PortalCache {
+  col_name_li: Vec<String>,
+  col_ty_li: Vec<SqlType>,
+  col_fmt_li: Vec<FormatCode>,
+  row_li: Vec<Vec<Option<Vec<u8>>>>,
+  flat_buf: Vec<u8>,
+  flat_span_li: Vec<(u32, u32)>,
+  flat_row_cnt: usize,
+  flat_col_cnt: usize,
+  tag: String,
+  copy_out: Option<CopyOutPayload>,
+}
+
+impl PortalCache {
+  #[inline]
+  fn row_cnt(&self) -> usize {
+    if self.flat_col_cnt > 0 {
+      self.flat_row_cnt
+    } else {
+      self.row_li.len()
+    }
+  }
+
+  fn to_output<'a>(&'a self, start: usize, end: usize, suspended: bool) -> ExecOutput<'a> {
+    render_output_slice(self, start, end, suspended)
+  }
+}
+
+/// Shared row-batch renderer used by [`PortalCache`] and [`MultiOut`].
+fn render_output_slice<'a>(
+  out: &'a PortalCache,
+  start: usize,
+  end: usize,
+  suspended: bool,
+) -> ExecOutput<'a> {
+  if let Some(copy) = &out.copy_out {
+    return ExecOutput::CopyOut {
+      binary: copy.binary,
+      col_format_li: copy.col_format_li.clone(),
+      chunk_li: copy.chunk_li.clone(),
+      cmd_tag: out.tag.clone(),
+    };
+  }
+  let total = out.row_cnt();
+  if out.col_name_li.is_empty() && total == 0 {
+    return ExecOutput::Command {
+      cmd_tag: out.tag.clone(),
+    };
+  }
+  let col_li = out
+    .col_name_li
+    .iter()
+    .zip(&out.col_ty_li)
+    .enumerate()
+    .map(|(i, (name, ty))| {
+      let fmt = out.col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
+      FieldDescription::new(name, *ty, fmt)
+    })
+    .collect();
+  let start = start.min(total);
+  let end = end.min(total);
+  let row_li = if out.flat_col_cnt > 0 {
+    let col_cnt = out.flat_col_cnt;
+    let buf = out.flat_buf.as_slice();
+    (start..end)
+      .map(|row_idx| {
+        let base = row_idx * col_cnt;
+        let fields: Vec<Option<&'a [u8]>> = out.flat_span_li[base..base + col_cnt]
+          .iter()
+          .map(|&(pos, len)| {
+            if pos == FLAT_NULL_START {
+              None
+            } else {
+              let start = pos as usize;
+              Some(&buf[start..start + len as usize])
+            }
+          })
+          .collect();
+        Cow::Owned(fields)
+      })
+      .collect()
+  } else {
+    out.row_li[start..end]
+      .iter()
+      .map(|row| Cow::Owned(row.iter().map(|value| value.as_deref()).collect()))
+      .collect()
+  };
+  ExecOutput::RowSet(RowBatch {
+    col_li,
+    row_li,
+    cmd_tag: out.tag.clone(),
+    suspended,
+  })
+}
+
+struct PlanRunArgs<'a> {
+  sql: &'a str,
+  plan: Rc<PlanIr>,
+  col_name_li: Option<Rc<Vec<String>>>,
+  col_ty_li: Option<Rc<Vec<SqlType>>>,
+  budget: TimeoutBudget,
+  abort: &'a AbortToken,
+  max_row: Option<usize>,
+  param_li: Vec<OwnedDatum>,
+  result_fmt_li: &'a [FormatCode],
+  catalog: Rc<EmbedCatalog>,
+}
+
+/// Owned output of one statement in a multi-statement simple query.
+type MultiOut = PortalCache;
+
+/// Table metadata plus the identity column, policies and foreign keys.
+#[derive(Debug, Clone)]
+pub struct EmbedTable {
+  /// Catalog descriptor.
+  pub meta: TableMeta,
+  /// Generated identity column.
+  pub identity_col: Option<ColId>,
+  /// Row-level security policies attached to this table.
+  pub policy_li: Vec<PolicyMeta>,
+  /// Foreign keys declared on this table.
+  pub fk_li: Vec<ForeignKey>,
+}
+
+/// Owned result of one embedded statement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryOutcome {
+  /// Column names in result order.
+  pub col_li: Vec<String>,
+  /// Rows in record order; `None` is SQL `NULL`.
+  pub row_li: Vec<Vec<Option<Vec<u8>>>>,
+  /// Completion tag.
+  pub tag: String,
+  /// Whether a portal still holds unread rows.
+  pub suspended: bool,
+}
+
+/// Embedded executor bound to one authenticated session.
+pub struct EmbedSqlSession {
+  engine: Rc<EngineCtx>,
+  auth: SessionAuth,
+  session_timeout: TimeoutCfg,
+  txn: Option<Rc<Mutex<SqlTxn>>>,
+  txn_start: Option<Instant>,
+  txn_state: TxnState,
+  guc: HashMap<String, String>,
+  prepared: HashMap<String, Prepared>,
+  portal: HashMap<String, Portal>,
+  epoch: u64,
+  cached_epoch: u64,
+  cached_catalog: Option<Rc<EmbedCatalog>>,
+  plan_cache_epoch: u64,
+  plan_cache: Option<BoundedLru<String, Rc<CachedPlanEntry>>>,
+  plan_key_buf: String,
+  col_name_li: Vec<String>,
+  col_ty_li: Vec<SqlType>,
+  col_fmt_li: Vec<FormatCode>,
+  out_row_li: Vec<Vec<Option<Vec<u8>>>>,
+  out_flat_buf: Vec<u8>,
+  out_flat_span_li: Vec<(u32, u32)>,
+  out_flat_row_cnt: usize,
+  out_flat_col_cnt: usize,
+  out_tag: String,
+  out_copy: Option<CopyOutPayload>,
+  out_suspended: bool,
+  /// Outputs of the statements completed by the current simple query.
+  multi_out: Vec<MultiOut>,
+  /// Billing slices forwarded to the Infra core.
+  usage_tx: Option<MAsyncTx<mpmc::Ring<UsageFlushMsg>>>,
+  usage: UsageAccumulator,
+  request_cnt: u64,
+  window_start_ms: u64,
+  auto_id_fetch_cnt: u64,
+  /// Whether `ON CONFLICT` may defer an identity allocation.
+  defer_autoid: bool,
+  /// Worker counters shared with `/metrics`.
+  metrics: Rc<RuntimeMetrics>,
+  /// Tier-2 session identifier used for `LISTEN`/`NOTIFY` fan-out.
+  tier2_id: u64,
+  /// Notifications staged inside the current transaction.
+  notify_buf: NotifyBuffer,
+}
+
+impl Drop for EmbedSqlSession {
+  fn drop(&mut self) {
+    self.engine.tier2.drop_session(self.tier2_id);
+  }
+}
+
+struct DispatchReq<'a> {
+  sql: &'a str,
+  budget: TimeoutBudget,
+  abort: &'a AbortToken,
+  max_row: Option<usize>,
+  param_li: Vec<OwnedDatum>,
+  result_fmt_li: &'a [FormatCode],
+}
+
+impl EmbedSqlSession {
+  /// Opens a session for one authenticated login.
+  #[must_use]
+  pub fn new(engine: Rc<EngineCtx>, auth: SessionAuth) -> Self {
+    let defer_autoid = engine.on_conflict_defer_autoid;
+    let metrics = Rc::clone(&engine.metrics);
+    let usage_tx = engine.usage_tx.borrow().clone();
+    let tier2_id = engine.tier2.new_session();
+    let plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
+    Self {
+      engine,
+      auth,
+      session_timeout: TimeoutCfg::default(),
+      txn: None,
+      txn_start: None,
+      txn_state: TxnState::Idle,
+      guc: HashMap::new(),
+      prepared: HashMap::new(),
+      portal: HashMap::new(),
+      epoch: 1,
+      cached_epoch: 0,
+      cached_catalog: None,
+      plan_cache_epoch: 0,
+      plan_cache,
+      plan_key_buf: String::with_capacity(256),
+      col_name_li: Vec::new(),
+      col_ty_li: Vec::new(),
+      col_fmt_li: Vec::new(),
+      out_row_li: Vec::new(),
+      out_flat_buf: Vec::new(),
+      out_flat_span_li: Vec::new(),
+      out_flat_row_cnt: 0,
+      out_flat_col_cnt: 0,
+      out_tag: String::new(),
+      out_copy: None,
+      out_suspended: false,
+      multi_out: Vec::new(),
+      usage_tx,
+      usage: UsageAccumulator::new(),
+      request_cnt: 0,
+      window_start_ms: util::unix_now_ms(),
+      auto_id_fetch_cnt: 0,
+      defer_autoid,
+      metrics,
+      tier2_id,
+      notify_buf: NotifyBuffer::new(),
+    }
+  }
+
+  /// Notifications delivered to this session and not yet consumed.
+  pub fn take_notification_li(&mut self) -> Vec<(String, String)> {
+    self.engine.tier2.take_pending(self.tier2_id)
+  }
+
+  /// Routes one key through the partition directory of `table`.
+  pub fn partition_for(&self, table: &str, key: i64) -> Option<Result<i64, String>> {
+    self.engine.tier2.partition_for(table, key)
+  }
+
+  /// Evaluates the row-security policies of `table` for the session role.
+  pub fn rls_visible(
+    &self,
+    table: &str,
+    cmd: RlsCmd,
+    pred_li: &[(&str, bool)],
+  ) -> Option<Result<bool, String>> {
+    let table_id = self
+      .engine
+      .dir
+      .borrow()
+      .table(self.auth.tenant_id, self.auth.db_id, table)
+      .map(|embed| embed.meta.table_id.get())?;
+    Some(
+      self
+        .engine
+        .tier2
+        .rls_visible(table_id, self.auth.role_id, cmd, pred_li),
+    )
+  }
+
+  /// Authentication facts of the session.
+  #[inline]
+  pub const fn auth(&self) -> &SessionAuth {
+    &self.auth
+  }
+
+  /// Durable auto-increment reservations issued by this session.
+  #[inline]
+  pub const fn auto_id_fetch_cnt(&self) -> u64 {
+    self.auto_id_fetch_cnt
+  }
+
+  /// Drains the billing slice accumulated since the previous call.
+  pub fn take_usage(&mut self, node_id: u32) -> UsageFlushMsg {
+    let delta = self.usage.commit(self.auth.tenant_id, self.auth.db_id);
+    let msg = UsageFlushMsg {
+      node_id,
+      tenant_id: self.auth.tenant_id.get(),
+      db_id: self.auth.db_id.get(),
+      sql_cpu_us: delta.sql_cpu_us,
+      tikv_cpu_us: delta.tikv_cpu_us,
+      processed_key_cnt: delta.processed_key_cnt,
+      processed_byte_cnt: delta.processed_byte_cnt,
+      write_byte_cnt: delta.write_byte_cnt,
+      request_cnt: self.request_cnt,
+      window_start_ms: self.window_start_ms,
+    };
+    self.request_cnt = 0;
+    self.window_start_ms = util::unix_now_ms();
+    self.metrics.record_usage_flush();
+    msg
+  }
+
+  /// Effective deadlines after the tenant, database, role and session layers.
+  #[must_use]
+  pub fn effective_timeout(&self) -> EffectiveTimeout {
+    EffectiveTimeout::resolve(
+      self.session_timeout,
+      self.auth.tenant_ceiling,
+      self.auth.db_ceiling,
+      self.auth.role_ceiling,
+    )
+  }
+
+  /// Budget from the effective policy, anchoring `transaction_timeout` at `BEGIN`.
+  ///
+  /// `lock_timeout` only counts while a statement is waiting on a lock, so it
+  /// stays `None` on the general statement budget and is armed around
+  /// `SqlTxn::lock_key_li` via [`SqlTxnCfg::with_lock_wait_ms`].
+  #[must_use]
+  pub fn budget_at(&self, now: Instant) -> TimeoutBudget {
+    let eff = self.effective_timeout();
+    let txn_anchor = self.txn_start.unwrap_or(now);
+    TimeoutBudget::new(
+      deadline(eff.statement_ms, now),
+      deadline(eff.transaction_ms, txn_anchor),
+      None,
+    )
+  }
+
+  fn set_timeout_guc(&mut self, key: &str, ms: u64) -> PgResult<()> {
+    let kind = match key {
+      GUC_STMT => TimeoutKind::Statement,
+      GUC_TXN => TimeoutKind::Transaction,
+      GUC_LOCK => TimeoutKind::Lock,
+      GUC_IDLE_SESSION => TimeoutKind::IdleSession,
+      GUC_IDLE_TXN => TimeoutKind::IdleInTransaction,
+      _ => return Ok(()),
+    };
+    let parent = self.auth.tenant_ceiling.limit(kind);
+    TimeoutCeiling::validate_explicit_set(kind, ms, parent).map_err(|_| {
+      PgDiag::new(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        "timeout exceeds tenant limit",
+      )
+    })?;
+    match kind {
+      TimeoutKind::Statement => self.session_timeout.statement_ms = ms,
+      TimeoutKind::Transaction => self.session_timeout.transaction_ms = ms,
+      TimeoutKind::Lock => self.session_timeout.lock_ms = ms,
+      TimeoutKind::IdleSession => self.session_timeout.idle_session_ms = ms,
+      TimeoutKind::IdleInTransaction => self.session_timeout.idle_in_txn_ms = ms,
+    }
+    Ok(())
+  }
+
+  fn reset_guc(&mut self, key: &str) {
+    match key {
+      GUC_STMT => self.session_timeout.statement_ms = 0,
+      GUC_TXN => self.session_timeout.transaction_ms = 0,
+      GUC_LOCK => self.session_timeout.lock_ms = 0,
+      GUC_IDLE_SESSION => self.session_timeout.idle_session_ms = 0,
+      GUC_IDLE_TXN => self.session_timeout.idle_in_txn_ms = 0,
+      _ => {}
+    }
+    self.guc.remove(key);
+  }
+
+  /// Executes one simple statement against the embedded engine.
+  async fn dispatch(&mut self, req: DispatchReq<'_>) -> PgResult<()> {
+    Box::pin(async move {
+      let DispatchReq {
+        sql,
+        budget,
+        abort,
+        max_row,
+        param_li,
+        result_fmt_li,
+      } = req;
+      let stripped = strip_comment(sql);
+      let text = stripped.trim().trim_end_matches(';').trim();
+      self.reset_output();
+      if text.is_empty() {
+        return Ok(());
+      }
+      if eq_kw(text, "COMMIT") || eq_kw(text, "END") || starts_with_kw(text, "COMMIT") {
+        return self.exec_commit().await;
+      }
+      if starts_with_kw_phrase(text, "ROLLBACK TO") {
+        return self.exec_rollback_to(text).await;
+      }
+      if eq_kw(text, "ROLLBACK") || eq_kw(text, "ABORT") || starts_with_kw(text, "ROLLBACK") {
+        return self.exec_rollback().await;
+      }
+
+      if self.txn_state == TxnState::Failed {
+        return Err(failed_txn_diag());
+      }
+
+      if starts_with_kw(text, "SET") {
+        return self.exec_set(text, budget).await;
+      }
+      if starts_with_kw(text, "RESET") {
+        return self.exec_reset(text);
+      }
+      if starts_with_kw(text, "SHOW") {
+        return self.exec_show(text);
+      }
+      if eq_kw(text, "BEGIN")
+        || starts_with_kw(text, "BEGIN")
+        || starts_with_kw_phrase(text, "START TRANSACTION")
+      {
+        return self.exec_begin(text, budget).await;
+      }
+      if starts_with_kw(text, "SAVEPOINT") {
+        return self.exec_savepoint(text).await;
+      }
+      if starts_with_kw(text, "RELEASE") {
+        return self.exec_release(text).await;
+      }
+
+      if is_tier2_candidate(text) {
+        match self.exec_tier2(text, budget).await {
+          Ok(true) => return Ok(()),
+          Ok(false) => {}
+          Err(diag) => {
+            let _ = self.abort_statement().await;
+            return Err(diag);
+          }
+        }
+      }
+
+      if let Some(res) = try_exec_repl_pub_query(&self.engine, &self.auth, text) {
+        self.col_name_li = res.col_name_li;
+        self.col_ty_li = res.col_ty_li;
+        self.col_fmt_li = res.col_fmt_li;
+        self.out_row_li = res.row_li;
+        self.out_tag = res.tag;
+        return Ok(());
+      }
+
+      if is_ddl_keyword(text) {
+        let catalog = self.catalog_snapshot().await?;
+        let explicit = self.txn_state == TxnState::InTxn;
+        if self.txn.is_none() {
+          self.txn = Some(Rc::new(Mutex::new(
+            self
+              .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+              .await?,
+          )));
+        }
+        let ddl_outcome = {
+          let txn_rc = self.txn.clone();
+          let mut overlay_empty = true;
+          let mut txn_start_ts = 0_u64;
+          if let Some(rc) = txn_rc.as_ref() {
+            let guard = rc.lock().await;
+            overlay_empty = guard.overlay().is_empty();
+            txn_start_ts = guard.start_ts();
+          }
+          let bridge_owned = txn_rc.as_ref().map(|rc| BridgeCtx {
+            engine: &self.engine,
+            auth: &self.auth,
+            txn: Rc::clone(rc),
+            overlay_empty,
+            txn_start_ts,
+            catalog: Some(catalog.as_ref()),
+            guc: &self.guc,
+            budget,
+            abort,
+            backend_pid: i32::try_from(self.tier2_id).unwrap_or(1).max(1),
+            usage_snapshot: build_usage_snapshot(
+              &self.engine,
+              self.auth.tenant_id,
+              self.auth.db_id,
+              0,
+            ),
+          });
+          Box::pin(try_exec_ddl(
+            &self.engine,
+            &self.auth,
+            txn_rc,
+            catalog.as_ref(),
+            bridge_owned.as_ref(),
+            text,
+          ))
+          .await
+        };
+        match ddl_outcome {
+          Ok(Some(tag)) => {
+            if !explicit && let Some(txn_rc) = self.txn.take() {
+              txn_rc.lock().await.commit().await.map_err(store_diag)?;
+            }
+            self.cached_catalog = None;
+            self.out_tag = tag;
+            return Ok(());
+          }
+          Ok(None) => {}
+          Err(diag) => {
+            let _ = self.abort_statement().await;
+            return Err(diag);
+          }
+        }
+      }
+
+      let outcome = Box::pin(self.exec_planned(DispatchReq {
+        sql: text,
+        budget,
+        abort,
+        max_row,
+        param_li,
+        result_fmt_li,
+      }))
+      .await;
+      if outcome.is_err() && self.txn_state == TxnState::InTxn {
+        let _ = self.abort_statement().await;
+      }
+      outcome
+    })
+    .await
+  }
+
+  /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
+  async fn exec_tier2(&mut self, text: &str, budget: TimeoutBudget) -> PgResult<bool> {
+    self
+      .engine
+      .sync_catalog_if_dirty()
+      .await
+      .map_err(store_diag)?;
+    if starts_with_ci(text, "DO ") || starts_with_ci(text, "DO$") {
+      self.run_pl_routine(text, None, budget).await?;
+      self.out_tag = String::from("DO");
+      return Ok(true);
+    }
+    let replace = starts_with_kw_phrase(text, "CREATE OR REPLACE");
+    if (starts_with_kw_phrase(text, "CREATE FUNCTION")
+      || starts_with_kw_phrase(text, "CREATE OR REPLACE FUNCTION"))
+      && contains_ci(text, "PLPGSQL")
+    {
+      self
+        .engine
+        .tier2
+        .register_function(text, replace)
+        .map_err(|err| PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
+      self.engine.persist_embed_meta().await.map_err(store_diag)?;
+      self.engine.bump_catalog_epoch();
+      self.out_tag = String::from("CREATE FUNCTION");
+      return Ok(true);
+    }
+    if (starts_with_kw_phrase(text, "CREATE PROCEDURE")
+      || starts_with_kw_phrase(text, "CREATE OR REPLACE PROCEDURE"))
+      && contains_ci(text, "PLPGSQL")
+    {
+      self
+        .engine
+        .tier2
+        .register_function(text, replace)
+        .map_err(|err| PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
+      self.engine.persist_embed_meta().await.map_err(store_diag)?;
+      self.engine.bump_catalog_epoch();
+      self.out_tag = String::from("CREATE PROCEDURE");
+      return Ok(true);
+    }
+    if starts_with_kw_phrase(text, "DROP FUNCTION") || starts_with_kw_phrase(text, "DROP PROCEDURE")
+    {
+      let name = routine_name(text)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing routine name"))?;
+      let if_exists = contains_ci(text, "IF EXISTS");
+      let dropped = self.engine.tier2.drop_function(&name);
+      if !dropped && !if_exists {
+        return Err(PgDiag::new(
+          SQLSTATE_UNDEFINED_FUNCTION,
+          format!("function \"{name}\" does not exist"),
+        ));
+      }
+      if dropped {
+        self.engine.persist_embed_meta().await.map_err(store_diag)?;
+        self.engine.bump_catalog_epoch();
+      }
+      self.out_tag = if starts_with_kw_phrase(text, "DROP PROCEDURE") {
+        String::from("DROP PROCEDURE")
+      } else {
+        String::from("DROP FUNCTION")
+      };
+      return Ok(true);
+    }
+    if starts_with_kw(text, "CALL") {
+      let name = routine_name(text)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing routine name"))?;
+      if !self.engine.tier2.has_function(&name) {
+        return Err(PgDiag::new(
+          SQLSTATE_UNDEFINED_FUNCTION,
+          format!("procedure \"{name}\" does not exist"),
+        ));
+      }
+      self.run_pl_routine(text, Some(&name), budget).await?;
+      self.out_tag = String::from("CALL");
+      return Ok(true);
+    }
+    if is_simple_select_call(text)
+      && let Some(name) = routine_name(text)
+      && self.engine.tier2.has_function(&name)
+    {
+      let scalar = self.run_pl_routine(text, Some(&name), budget).await?;
+      let value = scalar.unwrap_or(OwnedDatum::Null);
+      let ty = value_type(&value);
+      self.col_name_li = vec![name];
+      self.col_ty_li = vec![ty];
+      self.col_fmt_li = vec![FormatCode::Text];
+      self.out_row_li = vec![vec![datum_text(&value)]];
+      self.out_tag = String::from("SELECT 1");
+      return Ok(true);
+    }
+    if starts_with_kw(text, "LISTEN") {
+      let channel = ident_after(text, "LISTEN")
+        .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing channel name"))?;
+      self
+        .engine
+        .tier2
+        .listen(self.tier2_id, &channel)
+        .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err))?;
+      self.out_tag = String::from("LISTEN");
+      return Ok(true);
+    }
+    if starts_with_kw(text, "UNLISTEN") {
+      let raw = text[9..].trim().trim_end_matches(';').trim();
+      let channel = (!raw.eq_ignore_ascii_case("*")).then_some(raw);
+      self
+        .engine
+        .tier2
+        .unlisten(self.tier2_id, channel)
+        .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err))?;
+      self.out_tag = String::from("UNLISTEN");
+      return Ok(true);
+    }
+    if starts_with_kw(text, "NOTIFY") {
+      let (channel, payload) =
+        parse_notify(text).ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "invalid NOTIFY"))?;
+      let notification = Notification::new(&channel, &payload)
+        .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+      self
+        .notify_buf
+        .notify_one(notification)
+        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      if self.txn_state == TxnState::Idle {
+        let committed = self.notify_buf.commit();
+        self.engine.tier2.deliver(&committed);
+      }
+      self.out_tag = String::from("NOTIFY");
+      return Ok(true);
+    }
+    Ok(false)
+  }
+
+  async fn run_pl_routine(
+    &mut self,
+    text: &str,
+    routine: Option<&str>,
+    budget: TimeoutBudget,
+  ) -> PgResult<Option<OwnedDatum>> {
+    let explicit = self.txn_state == TxnState::InTxn;
+    if self.txn.is_none() {
+      self.txn = Some(Rc::new(Mutex::new(
+        self
+          .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+          .await?,
+      )));
+    }
+    let Some(txn_rc) = self.txn.clone() else {
+      return Err(internal("transaction was not started"));
+    };
+    let (res, host_commit, host_rollback) = {
+      let mut guard = txn_rc.lock().await;
+      let mut host = build_pl_host(&self.engine, &self.auth, &mut guard, true).await?;
+      let res = match routine {
+        Some(name) => self
+          .engine
+          .tier2
+          .invoke_function_with_host(name, &[], &mut host)
+          .unwrap_or_else(|| Err(format!("function \"{name}\" does not exist")))
+          .map(|cr| cr.scalar),
+        None => self
+          .engine
+          .tier2
+          .run_do_with_host(text, &mut host)
+          .map(|_| None),
+      };
+      match res {
+        Ok(scalar) => {
+          flush_pl_host(&self.engine, &mut host, &mut guard).await?;
+          (Ok(scalar), host.txn_commit, host.txn_rollback)
+        }
+        Err(err) => {
+          return Err(PgDiag::new(SQLSTATE_INTERNAL_ERROR, err));
+        }
+      }
+    };
+    if host_rollback {
+      if let Some(rc) = self.txn.take() {
+        let _ = rc.lock().await.rollback().await;
+      }
+      self.notify_buf.rollback();
+      self.txn_start = None;
+      self.txn_state = TxnState::Idle;
+    } else if host_commit || !explicit {
+      if let Some(rc) = self.txn.take() {
+        rc.lock().await.commit().await.map_err(store_diag)?;
+      }
+      if host_commit {
+        let committed = self.notify_buf.commit();
+        self.engine.tier2.deliver(&committed);
+        self.txn_start = None;
+        self.txn_state = TxnState::Idle;
+      }
+    }
+    res
+  }
+
+  /// Starts or keeps the transaction of an explicit `BEGIN` block.
+  async fn exec_begin(&mut self, text: &str, budget: TimeoutBudget) -> PgResult<()> {
+    if self.txn.is_none() {
+      let txn_start = Instant::now();
+      let anchored = TimeoutBudget::new(
+        budget.stmt_deadline,
+        deadline(self.effective_timeout().transaction_ms, txn_start),
+        budget.lock_deadline,
+      );
+      let effective_budget = stricter(anchored, self.budget_at(txn_start));
+      let txn = self
+        .begin_txn_with(effective_budget, isolation_of(text))
+        .await?;
+      self.txn_start = Some(txn_start);
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+    }
+    self.txn_state = TxnState::InTxn;
+    self.out_tag = String::from("BEGIN");
+    Ok(())
+  }
+
+  async fn exec_savepoint(&mut self, text: &str) -> PgResult<()> {
+    let name = savepoint_name(text, "SAVEPOINT")?;
+    let Some(txn_rc) = self.txn.as_ref() else {
+      return Err(no_txn_diag("SAVEPOINT"));
+    };
+    txn_rc
+      .lock()
+      .await
+      .savepoint(name)
+      .map_err(store_error_diag)?;
+    self.out_tag = String::from("SAVEPOINT");
+    Ok(())
+  }
+
+  async fn exec_release(&mut self, text: &str) -> PgResult<()> {
+    let name = savepoint_name(text, "RELEASE")?;
+    let Some(txn_rc) = self.txn.as_ref() else {
+      return Err(no_txn_diag("RELEASE SAVEPOINT"));
+    };
+    txn_rc
+      .lock()
+      .await
+      .release_savepoint(name)
+      .map_err(store_error_diag)?;
+    self.out_tag = String::from("RELEASE");
+    Ok(())
+  }
+
+  async fn exec_rollback_to(&mut self, text: &str) -> PgResult<()> {
+    let name = savepoint_name(text, "ROLLBACK TO")?;
+    let Some(txn_rc) = self.txn.as_ref() else {
+      return Err(no_txn_diag("ROLLBACK TO SAVEPOINT"));
+    };
+    txn_rc
+      .lock()
+      .await
+      .rollback_to_savepoint(name)
+      .await
+      .map_err(store_error_diag)?;
+    self.txn_state = TxnState::InTxn;
+    self.out_tag = String::from("ROLLBACK");
+    Ok(())
+  }
+
+  async fn exec_commit(&mut self) -> PgResult<()> {
+    self.txn_start = None;
+    if self.txn_state == TxnState::Failed {
+      if let Some(txn_rc) = self.txn.take() {
+        let _ = txn_rc.lock().await.rollback().await;
+      }
+      self.notify_buf.rollback();
+      self.txn_state = TxnState::Idle;
+      self.out_tag = String::from("ROLLBACK");
+      return Ok(());
+    }
+    if let Some(txn_rc) = self.txn.take()
+      && let Err(err) = txn_rc.lock().await.commit().await
+    {
+      self.notify_buf.rollback();
+      self.txn_state = TxnState::Idle;
+      return Err(store_error_diag(err));
+    }
+    let committed = self.notify_buf.commit();
+    self.engine.tier2.deliver(&committed);
+    self.txn_state = TxnState::Idle;
+    self.out_tag = String::from("COMMIT");
+    Ok(())
+  }
+
+  async fn exec_rollback(&mut self) -> PgResult<()> {
+    self.txn_start = None;
+    if let Some(txn_rc) = self.txn.take() {
+      txn_rc.lock().await.rollback().await.map_err(store_diag)?;
+    }
+    self.notify_buf.rollback();
+    self.txn_state = TxnState::Idle;
+    self.out_tag = String::from("ROLLBACK");
+    Ok(())
+  }
+
+  async fn exec_set(&mut self, sql: &str, budget: TimeoutBudget) -> PgResult<()> {
+    let rest = sql[3..].trim();
+    if eq_kw(rest, "TRANSACTION")
+      || (starts_with_ci(rest, "TRANSACTION") && rest[11..].starts_with(char::is_whitespace))
+    {
+      if contains_ci(rest, "SNAPSHOT") {
+        if self.txn_state != TxnState::InTxn {
+          return Err(PgDiag::new(
+            "25001",
+            "SET TRANSACTION SNAPSHOT can only be used in a transaction block",
+          ));
+        }
+        let snap_name = extract_snapshot_name(rest).ok_or_else(|| {
+          PgDiag::new(
+            SQLSTATE_SYNTAX_ERROR,
+            "SET TRANSACTION SNAPSHOT requires a quoted snapshot identifier",
+          )
+        })?;
+        let key = snapshot_key(self.auth.tenant_id.get(), self.auth.db_id.get(), &snap_name);
+        let raw = self
+          .engine
+          .catalog
+          .get_raw(&key)
+          .await
+          .map_err(store_diag)?
+          .ok_or_else(|| {
+            PgDiag::new(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              format!("invalid snapshot identifier \"{snap_name}\""),
+            )
+          })?;
+        let record = SnapshotRecord::decode(&raw)
+          .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        if record.db_id != self.auth.db_id.get()
+          || !record.is_live(u64::try_from(now_us()).unwrap_or(0))
+        {
+          return Err(PgDiag::new(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("invalid snapshot identifier \"{snap_name}\""),
+          ));
+        }
+        let isolation = if let Some(txn_rc) = self.txn.take() {
+          let mut guard = txn_rc.lock().await;
+          if !guard.overlay().is_empty() {
+            self.txn = Some(Rc::clone(&txn_rc));
+            return Err(PgDiag::new(
+              "25001",
+              "SET TRANSACTION SNAPSHOT must be called before any query",
+            ));
+          }
+          let iso = guard.isolation();
+          guard.rollback().await.map_err(store_diag)?;
+          iso
+        } else {
+          IsolationLevel::ReadCommitted
+        };
+        let pinned = self
+          .begin_txn_with_snapshot(budget, isolation, Some(record.snapshot_ts))
+          .await?;
+        self.txn = Some(Rc::new(Mutex::new(pinned)));
+      }
+      self.out_tag = String::from("SET");
+      return Ok(());
+    }
+    let (key, value) = split_assignment(rest)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "SET requires name = value"))?;
+    let value = util::unquote(value.trim());
+    self.set_guc(key.trim(), value).await?;
+    self.out_tag = String::from("SET");
+    Ok(())
+  }
+
+  fn exec_reset(&mut self, sql: &str) -> PgResult<()> {
+    let key = sql[5..].trim().to_ascii_lowercase();
+    if key == "all" {
+      self.session_timeout = TimeoutCfg::default();
+      self.defer_autoid = self.engine.on_conflict_defer_autoid;
+      self.guc.clear();
+    } else {
+      self.reset_guc(&key);
+      if key == ON_CONFLICT_DEFER_AUTOID {
+        self.defer_autoid = self.engine.on_conflict_defer_autoid;
+      }
+    }
+    self.out_tag = String::from("RESET");
+    Ok(())
+  }
+
+  fn exec_show(&mut self, sql: &str) -> PgResult<()> {
+    let key = sql[4..].trim().to_ascii_lowercase();
+    let value = self
+      .engine
+      .plugin_reg
+      .borrow()
+      .get_guc(&key)
+      .map(str::to_owned)
+      .or_else(|| self.guc.get(&key).cloned())
+      .unwrap_or_else(|| self.default_guc(&key));
+    self.set_single_text_column(&key, &value);
+    self.out_tag = String::from("SHOW");
+    Ok(())
+  }
+
+  fn default_guc(&self, key: &str) -> String {
+    if let Some(val) = self.engine.plugin_reg.borrow().get_guc(key) {
+      return val.to_owned();
+    }
+    match key {
+      GUC_STMT => u64_text(self.effective_timeout().statement_ms),
+      GUC_TXN => u64_text(self.effective_timeout().transaction_ms),
+      GUC_LOCK => u64_text(self.effective_timeout().lock_ms),
+      GUC_IDLE_SESSION => u64_text(self.effective_timeout().idle_session_ms),
+      GUC_IDLE_TXN => u64_text(self.effective_timeout().idle_in_txn_ms),
+      ON_CONFLICT_DEFER_AUTOID => if self.defer_autoid { "on" } else { "off" }.to_owned(),
+      "server_version" => String::from(SERVER_VERSION),
+      "server_version_num" => String::from(SERVER_VERSION_NUM),
+      "server_encoding" => String::from(SERVER_ENCODING),
+      "client_encoding" => String::from(CLIENT_ENCODING),
+      "standard_conforming_strings" => String::from(STANDARD_CONFORMING_STRINGS),
+      "integer_datetimes" => String::from(INTEGER_DATETIMES),
+      "datestyle" => String::from(DATE_STYLE),
+      "timezone" => String::from(TIME_ZONE),
+      "search_path" => String::from("\"$user\", public"),
+      "transaction_isolation" | "default_transaction_isolation" => String::from("read committed"),
+      "transaction_read_only" | "default_transaction_read_only" => String::from("off"),
+      "max_identifier_length" => String::from("63"),
+      "session_replication_role" => String::from("origin"),
+      "is_superuser" => if self.auth.is_superuser { "on" } else { "off" }.into(),
+      _ => String::new(),
+    }
+  }
+
+  async fn catalog_snapshot(&mut self) -> PgResult<Rc<EmbedCatalog>> {
+    self
+      .engine
+      .sync_catalog_if_dirty()
+      .await
+      .map_err(store_diag)?;
+    let epoch = self.engine.catalog_epoch();
+    if self.cached_epoch == epoch
+      && let Some(cached) = &self.cached_catalog
+    {
+      return Ok(Rc::clone(cached));
+    }
+    let tenant_id = self.auth.tenant_id;
+    let db_id = self.auth.db_id;
+    let database = self
+      .engine
+      .catalog
+      .get_database(tenant_id, db_id)
+      .await
+      .map_err(store_diag)?
+      .unwrap_or_else(|| DatabaseMeta {
+        pg_oid: db_id.get() as u32,
+        db_id,
+        owner_role_id: self.auth.role_id,
+        name: LocalHipStr::from(self.auth.db_name.as_str()),
+        datlocale: LocalHipStr::from("C"),
+        datlocprovider: 'c',
+        encoding: 6,
+        collate: LocalHipStr::from("C"),
+        ctype: LocalHipStr::from("C"),
+        timeout_ceiling: self.auth.db_ceiling,
+        max_conn: 0,
+      });
+    let role_li = self
+      .engine
+      .catalog
+      .list_role_li(tenant_id)
+      .await
+      .map_err(store_diag)?;
+    let raw_member_li = self
+      .engine
+      .catalog
+      .list_role_member_li(tenant_id)
+      .await
+      .map_err(store_diag)?;
+    let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
+    for role in role_li {
+      role_name_by_id.insert(role.role_id, role.name);
+    }
+    let role_member_li = raw_member_li
+      .into_iter()
+      .filter_map(|(member_id, grant_id, _)| {
+        let grant_name = role_name_by_id.get(&grant_id)?.clone();
+        let member_name = role_name_by_id.get(&member_id)?.clone();
+        Some((grant_name, member_name))
+      })
+      .collect();
+    let mut built =
+      self
+        .engine
+        .build_catalog_snapshot(tenant_id, db_id, database, self.auth.role_id);
+    built.role_member_li = role_member_li;
+    let built = Rc::new(built);
+    self.cached_epoch = epoch;
+    self.cached_catalog = Some(Rc::clone(&built));
+    Ok(built)
+  }
+
+  fn ensure_plan_cache(&mut self, epoch: u64) {
+    if self.plan_cache_epoch != epoch {
+      self.plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
+      self.plan_cache_epoch = epoch;
+    }
+  }
+
+  fn format_plan_key(&mut self, sql: &str) {
+    self.plan_key_buf.clear();
+    let _ = write!(
+      self.plan_key_buf,
+      "{}:{}:{}",
+      self.auth.role_id.get(),
+      u8::from(self.auth.bypass_rls),
+      sql
+    );
+  }
+
+  fn lookup_plan_cache(&mut self, epoch: u64, sql: &str) -> Option<Rc<CachedPlanEntry>> {
+    self.ensure_plan_cache(epoch);
+    self.format_plan_key(sql);
+    self
+      .plan_cache
+      .as_ref()
+      .and_then(|cache| cache.get(&self.plan_key_buf))
+  }
+
+  fn build_cached_entry(
+    &self,
+    sql: &str,
+    plan: Rc<PlanIr>,
+    can_fast_exec: bool,
+  ) -> Rc<CachedPlanEntry> {
+    let name_li = plan.name_li();
+    let col_name_li: Vec<String> = plan
+      .output_li()
+      .iter()
+      .map(|out| {
+        name_li
+          .get(out.name_id as usize)
+          .map_or_else(String::new, |col_name| col_name.as_str().to_owned())
+      })
+      .collect();
+    let col_ty_li: Vec<SqlType> = plan.output_li().iter().map(|out| out.sql_type).collect();
+    let inferred_param_li: Vec<u32> = plan
+      .param_li()
+      .iter()
+      .map(|info| {
+        if info.sql_type == SqlType::Unknown {
+          SqlType::Text.oid().0
+        } else {
+          info.sql_type.oid().0
+        }
+      })
+      .collect();
+    Rc::new(CachedPlanEntry {
+      trimmed_sql: Rc::from(sql),
+      plan,
+      col_name_li: Rc::new(col_name_li),
+      col_ty_li: Rc::new(col_ty_li),
+      inferred_param_li: Rc::new(inferred_param_li),
+      can_fast_exec,
+    })
+  }
+
+  fn bind_cached(&mut self, catalog: &EmbedCatalog, sql: &str) -> PgResult<Rc<CachedPlanEntry>> {
+    let epoch = self.engine.catalog_epoch();
+    if let Some(hit) = self.lookup_plan_cache(epoch, sql) {
+      return Ok(hit);
+    }
+    let ctx = BindContext::new(
+      self.auth.tenant_id,
+      self.auth.db_id,
+      self.auth.db_name.as_str(),
+      self.auth.role_name.as_str(),
+    );
+    let role = RoleContext {
+      role_id: self.auth.role_id,
+      is_superuser: self.auth.is_superuser,
+      bypass_rls: self.auth.bypass_rls,
+      scope: self.auth.scope,
+    };
+    let mut raw_plan = bind_sql(catalog, ctx, role, sql).map_err(plan_diag)?;
+    let _ = prune_columns(&mut raw_plan);
+    let plan = Rc::new(raw_plan);
+    let can_fast_exec = is_query_or_dml_plan(&plan)
+      && !is_simple_select_call(sql)
+      && try_exec_repl_pub_query(&self.engine, &self.auth, sql).is_none();
+    let entry = self.build_cached_entry(sql, plan, can_fast_exec);
+    if let Some(cache) = self.plan_cache.as_ref() {
+      cache.insert(self.plan_key_buf.clone(), Rc::clone(&entry));
+    }
+    Ok(entry)
+  }
+
+  async fn exec_planned(&mut self, req: DispatchReq<'_>) -> PgResult<()> {
+    let DispatchReq {
+      sql,
+      budget,
+      abort,
+      max_row,
+      param_li,
+      result_fmt_li,
+    } = req;
+    let catalog = self.catalog_snapshot().await?;
+    let entry = self.bind_cached(&catalog, sql)?;
+    self
+      .run_plan(PlanRunArgs {
+        sql,
+        plan: Rc::clone(&entry.plan),
+        col_name_li: Some(Rc::clone(&entry.col_name_li)),
+        col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+        budget,
+        abort,
+        max_row,
+        param_li,
+        result_fmt_li,
+        catalog,
+      })
+      .await
+  }
+
+  async fn run_plan(&mut self, args: PlanRunArgs<'_>) -> PgResult<()> {
+    Box::pin(async move {
+      let PlanRunArgs {
+        sql,
+        plan,
+        col_name_li,
+        col_ty_li,
+        budget,
+        abort,
+        max_row,
+        param_li,
+        result_fmt_li,
+        catalog,
+      } = args;
+      let stmt_kind = plan.stmt_kind();
+      let (name_li, col_ty_li) = match (col_name_li, col_ty_li) {
+        (Some(names), Some(tys)) => ((*names).clone(), (*tys).clone()),
+        _ => {
+          let output_li = plan.output_li();
+          let names = output_li
+            .iter()
+            .map(|out| {
+              plan
+                .name_li()
+                .get(out.name_id as usize)
+                .map_or_else(String::new, |name| name.as_str().to_owned())
+            })
+            .collect();
+          let tys = output_li.iter().map(|out| out.sql_type).collect();
+          (names, tys)
+        }
+      };
+      let out_col_cnt = col_ty_li.len();
+      let explicit = self.txn_state == TxnState::InTxn;
+      if self.txn.is_none() {
+        self.txn = Some(Rc::new(Mutex::new(
+          self
+            .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+            .await?,
+        )));
+      }
+      let Some(txn_rc) = self.txn.clone() else {
+        return Err(internal("transaction was not started"));
+      };
+      let (overlay_empty, txn_start_ts) = {
+        let mut guard = txn_rc.lock().await;
+        guard.set_budget(budget);
+        guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
+        (guard.overlay().is_empty(), guard.start_ts())
+      };
+      let started = Instant::now();
+      let backend_pid = i32::try_from(self.tier2_id).unwrap_or(1).max(1);
+      let usage_snapshot = build_usage_snapshot(
+        &self.engine,
+        self.auth.tenant_id,
+        self.auth.db_id,
+        self.usage.pending().sql_cpu_us,
+      );
+      let bridge = BridgeCtx {
+        engine: &self.engine,
+        auth: &self.auth,
+        txn: txn_rc,
+        overlay_empty,
+        txn_start_ts,
+        catalog: Some(catalog.as_ref()),
+        guc: &self.guc,
+        budget,
+        abort,
+        backend_pid,
+        usage_snapshot,
+      };
+
+      let root = plan.root();
+      let defer_autoid = self.defer_autoid;
+      let exec_fut = async {
+        match plan.node(root) {
+          Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None)),
+          Some(PlanNode::Explain(node)) => {
+            let text = Box::pin(execute_explain(
+              &bridge,
+              &plan,
+              &node.option_li,
+              node.input,
+              param_li,
+            ))
+            .await?;
+            Ok((
+              Vec::new(),
+              0usize,
+              String::from("EXPLAIN"),
+              0u64,
+              Some(text),
+              None,
+            ))
+          }
+          Some(PlanNode::Insert(_))
+          | Some(PlanNode::Update(_))
+          | Some(PlanNode::Delete(_))
+          | Some(PlanNode::Merge(_))
+          | Some(PlanNode::Copy(_)) => {
+            let out = Box::pin(run_dml(&bridge, &plan, root, &param_li, defer_autoid, sql)).await?;
+            Ok((
+              out.row_li,
+              out.affected_cnt,
+              out.tag,
+              out.auto_id_fetch_cnt,
+              None,
+              out.copy_out,
+            ))
+          }
+          _ => {
+            let row_li =
+              Box::pin(execute_query_plan_rc(&bridge, Rc::clone(&plan), param_li)).await?;
+            let cnt = row_li.len();
+            Ok((row_li, cnt, String::new(), 0u64, None, None))
+          }
+        }
+      };
+
+      let outcome = match budget.effective_deadline() {
+        Some(deadline) => match timeout_at(deadline, exec_fut).await {
+          Ok(res) => res,
+          Err(_) => {
+            let kind = budget
+              .expired_kind(Instant::now())
+              .unwrap_or(TimeoutKind::Statement);
+            Err(PgDiag::new(kind.sqlstate(), kind.message()))
+          }
+        },
+        None => exec_fut.await,
+      };
+
+      let elapsed = started.elapsed();
+      self
+        .usage
+        .record_sql_cpu(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+
+      match outcome {
+        Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out)) => {
+          if !explicit && let Some(txn_rc) = self.txn.take() {
+            txn_rc.lock().await.commit().await.map_err(store_diag)?;
+          }
+          self.request_cnt = self.request_cnt.saturating_add(1);
+          self.metrics.record_request();
+          self.metrics.record_auto_id(auto_id_fetch_cnt);
+          self.auto_id_fetch_cnt = self.auto_id_fetch_cnt.saturating_add(auto_id_fetch_cnt);
+          if let Some(copy) = copy_out {
+            self.out_copy = Some(copy);
+            self.out_tag = tag;
+            return Ok(());
+          }
+          if let Some(text) = explain_text {
+            self.col_name_li = vec![String::from("QUERY PLAN")];
+            self.col_ty_li = vec![SqlType::Text];
+            self.col_fmt_li = vec![FormatCode::Text];
+            self.out_row_li = text
+              .lines()
+              .map(|line| vec![Some(line.as_bytes().to_vec())])
+              .collect();
+            self.out_tag = String::from("EXPLAIN");
+            return Ok(());
+          }
+          if stmt_kind == StmtKind::Copy {
+            self.col_name_li = vec![String::from("COPY")];
+            self.col_ty_li = vec![SqlType::Text];
+            self.col_fmt_li = vec![FormatCode::Text];
+            self.out_row_li = row_li
+              .drain(..)
+              .map(|row| row.iter().map(datum_text).collect())
+              .collect();
+          } else if !col_ty_li.is_empty() {
+            let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
+            self.col_name_li = name_li;
+            self.out_flat_buf.clear();
+            self.out_flat_span_li.clear();
+            self
+              .out_flat_span_li
+              .reserve(row_li.len().saturating_mul(out_col_cnt));
+            for row in row_li.drain(..) {
+              for i in 0..out_col_cnt {
+                let Some(val) = row.get(i).filter(|v| !v.is_null()) else {
+                  self.out_flat_span_li.push((FLAT_NULL_START, 0));
+                  continue;
+                };
+                let ty = col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
+                let fmt = col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
+                let start = self.out_flat_buf.len();
+                encode_row_cell_into(&mut self.out_flat_buf, val, ty, fmt);
+                let len = self.out_flat_buf.len() - start;
+                self.out_flat_span_li.push((start as u32, len as u32));
+              }
+              self.out_flat_row_cnt += 1;
+            }
+            self.out_flat_col_cnt = out_col_cnt;
+            self.col_ty_li = col_ty_li;
+            self.col_fmt_li = col_fmt_li;
+          } else {
+            self.out_row_li.clear();
+            self.col_fmt_li.clear();
+          }
+          self.out_tag = match stmt_kind {
+            StmtKind::Select => command_tag("SELECT", row_cnt),
+            StmtKind::Insert => command_tag("INSERT 0", row_cnt),
+            StmtKind::Update => command_tag("UPDATE", row_cnt),
+            StmtKind::Delete => command_tag("DELETE", row_cnt),
+            StmtKind::Merge => command_tag("MERGE", row_cnt),
+            _ => tag,
+          };
+          if let Some(limit) = max_row {
+            self.apply_portal_limit(limit);
+          }
+          Ok(())
+        }
+        Err(diag) => {
+          // Keep explicit transactions alive in Failed state so ROLLBACK TO SAVEPOINT works.
+          if explicit {
+            self.txn_state = TxnState::Failed;
+          } else {
+            if let Some(txn_rc) = self.txn.take() {
+              let _ = txn_rc.lock().await.rollback().await;
+            }
+            self.notify_buf.rollback();
+            self.txn_start = None;
+            self.txn_state = TxnState::Idle;
+          }
+          Err(diag)
+        }
+      }
+    })
+    .await
+  }
+
+  fn reset_output(&mut self) {
+    self.col_name_li.clear();
+    self.col_ty_li.clear();
+    self.col_fmt_li.clear();
+    self.out_row_li.clear();
+    self.out_flat_buf.clear();
+    self.out_flat_span_li.clear();
+    self.out_flat_row_cnt = 0;
+    self.out_flat_col_cnt = 0;
+    self.out_suspended = false;
+    self.out_tag.clear();
+    self.out_copy = None;
+  }
+
+  async fn abort_statement(&mut self) -> PgResult<()> {
+    let explicit = self.txn_state == TxnState::InTxn || self.txn_state == TxnState::Failed;
+    if explicit {
+      self.txn_state = TxnState::Failed;
+    } else {
+      if let Some(txn_rc) = self.txn.take() {
+        let _ = txn_rc.lock().await.rollback().await;
+      }
+      self.notify_buf.rollback();
+      self.txn_start = None;
+      self.txn_state = TxnState::Idle;
+    }
+    Ok(())
+  }
+
+  fn flush_usage(&mut self) {
+    if self.usage_tx.is_none() {
+      return;
+    }
+    let msg = self.take_usage(self.engine.node_id);
+    if !msg.is_zero()
+      && let Some(tx) = &self.usage_tx
+    {
+      let _ = tx.try_send(msg);
+    }
+  }
+
+  fn apply_portal_limit(&mut self, max_row: usize) {
+    if self.out_flat_col_cnt > 0 {
+      if max_row == 0 || self.out_flat_row_cnt <= max_row {
+        return;
+      }
+      self.out_flat_row_cnt = max_row;
+      self
+        .out_flat_span_li
+        .truncate(max_row.saturating_mul(self.out_flat_col_cnt));
+      self.out_suspended = true;
+      return;
+    }
+    let total = self.out_row_li.len();
+    if max_row == 0 || total <= max_row {
+      return;
+    }
+    self.out_row_li.truncate(max_row);
+    self.out_suspended = true;
+  }
+
+  async fn begin_txn_with(
+    &self,
+    budget: TimeoutBudget,
+    isolation: IsolationLevel,
+  ) -> PgResult<SqlTxn> {
+    self.begin_txn_with_snapshot(budget, isolation, None).await
+  }
+
+  async fn begin_txn_with_snapshot(
+    &self,
+    budget: TimeoutBudget,
+    isolation: IsolationLevel,
+    snapshot_ts: Option<u64>,
+  ) -> PgResult<SqlTxn> {
+    let mut cfg = SqlTxnCfg::new()
+      .with_budget(budget)
+      .with_lock_wait_ms(self.effective_timeout().lock_ms)
+      .with_isolation(isolation);
+    if let Some(ts) = snapshot_ts {
+      cfg = cfg.with_snapshot_ts(ts);
+    }
+    match &self.engine.real_client {
+      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
+        .await
+        .map_err(store_diag),
+      None => SqlTxn::begin_mock(
+        self.engine.cluster.clone(),
+        self.engine.keyspace.clone(),
+        cfg,
+      )
+      .await
+      .map_err(store_diag),
+    }
+  }
+
+  fn set_single_text_column(&mut self, name: &str, value: &str) {
+    self.col_name_li = vec![name.to_owned()];
+    self.col_ty_li = vec![SqlType::Text];
+    self.col_fmt_li = vec![FormatCode::Text];
+    self.out_row_li = vec![vec![Some(value.as_bytes().to_vec())]];
+  }
+
+  fn decode_param_li(
+    plan: &PlanIr,
+    param_oid_li: &[u32],
+    param_fmt_li: &[FormatCode],
+    param_val_li: &[Option<Vec<u8>>],
+  ) -> PgResult<Vec<OwnedDatum>> {
+    let mut out = Vec::with_capacity(param_val_li.len());
+    let mut decode_buf = DecodeBuf::new();
+    for (index, value) in param_val_li.iter().enumerate() {
+      let Some(raw) = value else {
+        out.push(OwnedDatum::Null);
+        continue;
+      };
+      let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
+      let array_elem = OidMap::element_type(Oid::new(raw_oid));
+      let ty = if array_elem.is_some() {
+        SqlType::AnyArray
+      } else {
+        SqlType::from_oid(Oid::new(raw_oid))
+          .or_else(|| plan.param_li().get(index).map(|info| info.sql_type))
+          .unwrap_or(SqlType::Text)
+      };
+      let fmt = param_fmt_li.get(index).copied().unwrap_or(FormatCode::Text);
+      let decoded = if let Some(elem_ty) = array_elem {
+        let arr = match fmt {
+          FormatCode::Binary => decode_pg_array_binary_with(raw, |oid| {
+            SqlType::from_oid(Oid::new(oid)).or(Some(elem_ty))
+          }),
+          FormatCode::Text => decode_pg_array_text(elem_ty, raw),
+        }
+        .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        OwnedDatum::Array(arr)
+      } else {
+        match fmt {
+          FormatCode::Binary => decode_buf
+            .decode_binary(ty, raw)
+            .map(OwnedDatum::from)
+            .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?,
+          FormatCode::Text => match decode_buf.decode_text(ty, raw) {
+            Ok(datum) => OwnedDatum::from(datum),
+            Err(_) => datum_from_text(ty, raw),
+          },
+        }
+      };
+      out.push(decoded);
+    }
+    Ok(out)
+  }
+}
+
+impl SqlSessionSpi for EmbedSqlSession {
+  fn txn_status(&self) -> TxnState {
+    self.txn_state
+  }
+
+  async fn execute_simple<'s>(
+    &'s mut self,
+    sql: &str,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<Vec<ExecOutput<'s>>> {
+    Box::pin(async move {
+      let metrics = Rc::clone(&self.metrics);
+      let _active = metrics.enter_active();
+      if abort.is_aborted() {
+        let _ = self.abort_statement().await;
+        return Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+      }
+      if let Some(kind) = timeout.expired_kind(Instant::now()) {
+        let _ = self.abort_statement().await;
+        return Err(PgDiag::new(kind.sqlstate(), kind.message()));
+      }
+      let stmt_li = split_statement(sql);
+      self.multi_out.clear();
+      self.multi_out.reserve(stmt_li.len().max(1));
+      for text in stmt_li {
+        self.reset_output();
+        if abort.is_aborted() {
+          let _ = self.abort_statement().await;
+          return Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+        }
+        let started = Instant::now();
+        let budget = stricter(timeout, self.budget_at(started));
+        self
+          .dispatch(DispatchReq {
+            sql: text,
+            budget,
+            abort,
+            max_row: None,
+            param_li: Vec::new(),
+            result_fmt_li: &[],
+          })
+          .await?;
+        let out = MultiOut {
+          col_name_li: take(&mut self.col_name_li),
+          col_ty_li: take(&mut self.col_ty_li),
+          col_fmt_li: take(&mut self.col_fmt_li),
+          row_li: take(&mut self.out_row_li),
+          flat_buf: take(&mut self.out_flat_buf),
+          flat_span_li: take(&mut self.out_flat_span_li),
+          flat_row_cnt: take(&mut self.out_flat_row_cnt),
+          flat_col_cnt: take(&mut self.out_flat_col_cnt),
+          tag: take(&mut self.out_tag),
+          copy_out: take(&mut self.out_copy),
+        };
+        self.multi_out.push(out);
+      }
+      self.flush_usage();
+      Ok(
+        self
+          .multi_out
+          .iter()
+          .map(|out| out.to_output(0, out.row_cnt(), false))
+          .collect(),
+      )
+    })
+    .await
+  }
+
+  async fn parse(&mut self, name: &str, sql: &str, param_oid_li: &[u32]) -> PgResult<()> {
+    let stripped = strip_comment(sql);
+    let text = stripped.trim().trim_end_matches(';').trim();
+    self
+      .engine
+      .sync_catalog_if_dirty()
+      .await
+      .map_err(store_diag)?;
+    let epoch = self.engine.catalog_epoch();
+    if let Some(entry) = self.lookup_plan_cache(epoch, text) {
+      let merged_param_oid_li = merge_param_oid_li(param_oid_li, &entry.inferred_param_li);
+      let cached_plan = Some(CachedPlan {
+        epoch,
+        role_id: self.auth.role_id,
+        bypass_rls: self.auth.bypass_rls,
+        plan: Rc::clone(&entry.plan),
+      });
+      if let Some(slot) = self.prepared.get_mut(name) {
+        slot.trimmed_sql = Rc::clone(&entry.trimmed_sql);
+        slot.can_fast_exec = entry.can_fast_exec;
+        slot.param_oid_li = merged_param_oid_li;
+        slot.col_name_li = Rc::clone(&entry.col_name_li);
+        slot.col_ty_li = Rc::clone(&entry.col_ty_li);
+        slot.cached_plan = cached_plan;
+      } else {
+        self.prepared.insert(
+          name.to_owned(),
+          Prepared {
+            trimmed_sql: Rc::clone(&entry.trimmed_sql),
+            can_fast_exec: entry.can_fast_exec,
+            param_oid_li: merged_param_oid_li,
+            col_name_li: Rc::clone(&entry.col_name_li),
+            col_ty_li: Rc::clone(&entry.col_ty_li),
+            cached_plan,
+          },
+        );
+      }
+      return Ok(());
+    }
+
+    let is_query_or_dml = if text.is_empty() {
+      false
+    } else {
+      let parsed =
+        parse(text).map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+      parsed.stmt_li.first().is_some_and(|&stmt_id| {
+        matches!(
+          parsed.stmt(stmt_id),
+          Stmt::Select(_)
+            | Stmt::Insert(_)
+            | Stmt::Update(_)
+            | Stmt::Delete(_)
+            | Stmt::Merge(_)
+            | Stmt::Copy(_)
+        )
+      })
+    };
+    let catalog = self.catalog_snapshot().await?;
+    let epoch = self.engine.catalog_epoch();
+    let (trimmed_sql, col_name_li, col_ty_li, inferred_param_li, can_fast_exec, cached_plan) =
+      match self.bind_cached(&catalog, text) {
+        Ok(entry) => {
+          let cached = Some(CachedPlan {
+            epoch,
+            role_id: self.auth.role_id,
+            bypass_rls: self.auth.bypass_rls,
+            plan: Rc::clone(&entry.plan),
+          });
+          (
+            Rc::clone(&entry.trimmed_sql),
+            Rc::clone(&entry.col_name_li),
+            Rc::clone(&entry.col_ty_li),
+            Rc::clone(&entry.inferred_param_li),
+            entry.can_fast_exec,
+            cached,
+          )
+        }
+        Err(diag) if is_query_or_dml => return Err(diag),
+        Err(_) => (
+          Rc::from(text),
+          Rc::new(Vec::new()),
+          Rc::new(Vec::new()),
+          Rc::new(Vec::new()),
+          false,
+          None,
+        ),
+      };
+    let merged_param_oid_li = merge_param_oid_li(param_oid_li, &inferred_param_li);
+    if let Some(slot) = self.prepared.get_mut(name) {
+      slot.trimmed_sql = trimmed_sql;
+      slot.can_fast_exec = can_fast_exec;
+      slot.param_oid_li = merged_param_oid_li;
+      slot.col_name_li = col_name_li;
+      slot.col_ty_li = col_ty_li;
+      slot.cached_plan = cached_plan;
+    } else {
+      self.prepared.insert(
+        name.to_owned(),
+        Prepared {
+          trimmed_sql,
+          can_fast_exec,
+          param_oid_li: merged_param_oid_li,
+          col_name_li,
+          col_ty_li,
+          cached_plan,
+        },
+      );
+    }
+    Ok(())
+  }
+
+  async fn bind(
+    &mut self,
+    portal: &str,
+    stmt: &str,
+    param_format_li: &[i16],
+    param_val_li: &[Option<Vec<u8>>],
+    result_format_li: &[i16],
+  ) -> PgResult<()> {
+    if !self.prepared.contains_key(stmt) {
+      return Err(PgDiag::new(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "unknown statement",
+      ));
+    }
+    let parsed_param_fmt = expand_format_code_li(param_format_li, param_val_li.len())?;
+    let col_cnt = self.prepared.get(stmt).map_or(0, |p| p.col_ty_li.len());
+    let parsed_result_fmt = expand_format_code_li(result_format_li, col_cnt)?;
+    self.portal.insert(
+      portal.to_owned(),
+      Portal {
+        stmt: stmt.to_owned(),
+        param_format_li: parsed_param_fmt,
+        param_val_li: param_val_li.to_vec(),
+        result_format_li: parsed_result_fmt,
+        row_off: 0,
+        cache: None,
+      },
+    );
+    Ok(())
+  }
+
+  async fn describe_stmt<'s>(&'s self, stmt: &str) -> PgResult<StmtDescription<'s>> {
+    let prepared = self
+      .prepared
+      .get(stmt)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
+    let col_li = prepared
+      .col_name_li
+      .iter()
+      .zip(prepared.col_ty_li.iter())
+      .map(|(name, ty)| FieldDescription::new(name, *ty, FormatCode::Text))
+      .collect();
+    Ok((prepared.param_oid_li.as_ref().clone(), col_li))
+  }
+
+  async fn describe_portal<'s>(&'s self, portal: &str) -> PgResult<Vec<FieldDescription<'s>>> {
+    let bound = self
+      .portal
+      .get(portal)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+    let prepared = self
+      .prepared
+      .get(&bound.stmt)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
+    Ok(
+      prepared
+        .col_name_li
+        .iter()
+        .zip(prepared.col_ty_li.iter())
+        .enumerate()
+        .map(|(i, (name, ty))| {
+          let fmt = bound
+            .result_format_li
+            .get(i)
+            .copied()
+            .unwrap_or(FormatCode::Text);
+          FieldDescription::new(name, *ty, fmt)
+        })
+        .collect(),
+    )
+  }
+
+  async fn execute_portal<'s>(
+    &'s mut self,
+    portal: &str,
+    max_row: u32,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<ExecOutput<'s>> {
+    Box::pin(async move {
+      let metrics = Rc::clone(&self.metrics);
+      let _active = metrics.enter_active();
+      if abort.is_aborted() {
+        let _ = self.abort_statement().await;
+        return Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+      }
+      if let Some(kind) = timeout.expired_kind(Instant::now()) {
+        let _ = self.abort_statement().await;
+        return Err(PgDiag::new(kind.sqlstate(), kind.message()));
+      }
+      let started = Instant::now();
+      let budget = stricter(timeout, self.budget_at(started));
+      if self.txn_state == TxnState::Failed {
+        return Err(failed_txn_diag());
+      }
+      let need_run = self
+        .portal
+        .get(portal)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
+        .cache
+        .is_none();
+
+      if need_run {
+        let (
+          stmt_name,
+          trimmed_sql,
+          can_fast_exec,
+          cached_plan,
+          param_oid_li,
+          col_name_li,
+          col_ty_li,
+          param_fmt_li,
+          param_val_li,
+          result_fmt_li,
+        ) = {
+          let bound = self
+            .portal
+            .get(portal)
+            .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+          let prepared = self
+            .prepared
+            .get(&bound.stmt)
+            .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
+          let epoch = self.engine.catalog_epoch();
+          let hit = prepared.cached_plan.as_ref().and_then(|cached| {
+            (cached.epoch == epoch
+              && cached.role_id == self.auth.role_id
+              && cached.bypass_rls == self.auth.bypass_rls)
+              .then(|| Rc::clone(&cached.plan))
+          });
+          (
+            bound.stmt.clone(),
+            Rc::clone(&prepared.trimmed_sql),
+            prepared.can_fast_exec,
+            hit,
+            Rc::clone(&prepared.param_oid_li),
+            Rc::clone(&prepared.col_name_li),
+            Rc::clone(&prepared.col_ty_li),
+            bound.param_format_li.clone(),
+            bound.param_val_li.clone(),
+            bound.result_format_li.clone(),
+          )
+        };
+        if can_fast_exec {
+          if self.txn_state == TxnState::Failed {
+            return Err(failed_txn_diag());
+          }
+          self.reset_output();
+          let catalog = self.catalog_snapshot().await?;
+          let plan = match cached_plan {
+            Some(hit) => hit,
+            None => {
+              let entry = self.bind_cached(&catalog, &trimmed_sql)?;
+              let bound_plan = Rc::clone(&entry.plan);
+              let epoch = self.engine.catalog_epoch();
+              if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
+                prepared.cached_plan = Some(CachedPlan {
+                  epoch,
+                  role_id: self.auth.role_id,
+                  bypass_rls: self.auth.bypass_rls,
+                  plan: Rc::clone(&bound_plan),
+                });
+              }
+              bound_plan
+            }
+          };
+          let param_li = if !param_val_li.is_empty() {
+            Self::decode_param_li(&plan, &param_oid_li, &param_fmt_li, &param_val_li)?
+          } else {
+            Vec::new()
+          };
+          let outcome = Box::pin(self.run_plan(PlanRunArgs {
+            sql: &trimmed_sql,
+            plan,
+            col_name_li: Some(col_name_li),
+            col_ty_li: Some(col_ty_li),
+            budget,
+            abort,
+            max_row: None,
+            param_li,
+            result_fmt_li: &result_fmt_li,
+            catalog,
+          }))
+          .await;
+          if outcome.is_err() && self.txn_state == TxnState::InTxn {
+            let _ = self.abort_statement().await;
+          }
+          outcome?;
+        } else {
+          let catalog = self.catalog_snapshot().await?;
+          let param_li = if !param_val_li.is_empty() {
+            let plan = match cached_plan {
+              Some(hit) => hit,
+              None => Rc::clone(&self.bind_cached(&catalog, &trimmed_sql)?.plan),
+            };
+            Self::decode_param_li(&plan, &param_oid_li, &param_fmt_li, &param_val_li)?
+          } else {
+            Vec::new()
+          };
+          self
+            .dispatch(DispatchReq {
+              sql: &trimmed_sql,
+              budget,
+              abort,
+              max_row: None,
+              param_li,
+              result_fmt_li: &result_fmt_li,
+            })
+            .await?;
+        }
+        let built = PortalCache {
+          col_name_li: take(&mut self.col_name_li),
+          col_ty_li: take(&mut self.col_ty_li),
+          col_fmt_li: take(&mut self.col_fmt_li),
+          row_li: take(&mut self.out_row_li),
+          flat_buf: take(&mut self.out_flat_buf),
+          flat_span_li: take(&mut self.out_flat_span_li),
+          flat_row_cnt: take(&mut self.out_flat_row_cnt),
+          flat_col_cnt: take(&mut self.out_flat_col_cnt),
+          tag: take(&mut self.out_tag),
+          copy_out: take(&mut self.out_copy),
+        };
+        if let Some(bound) = self.portal.get_mut(portal) {
+          bound.row_off = 0;
+          bound.cache = Some(built);
+        }
+      }
+
+      let (offset, total, end, suspended) = {
+        let bound = self
+          .portal
+          .get(portal)
+          .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+        let Some(cache) = bound.cache.as_ref() else {
+          return Err(internal("portal cache is missing"));
+        };
+        let total = cache.row_cnt();
+        let offset = bound.row_off;
+        let limit = if max_row == 0 {
+          total
+        } else {
+          max_row as usize
+        };
+        let end = offset.saturating_add(limit).min(total);
+        (offset, total, end, end < total)
+      };
+      if let Some(bound) = self.portal.get_mut(portal) {
+        bound.row_off = end;
+      }
+      self.flush_usage();
+      let bound = self
+        .portal
+        .get(portal)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+      let Some(cache) = bound.cache.as_ref() else {
+        return Err(internal("portal cache is missing"));
+      };
+      Ok(cache.to_output(offset.min(total), end, suspended))
+    })
+    .await
+  }
+
+  async fn close_stmt(&mut self, stmt: &str) -> PgResult<()> {
+    self.prepared.remove(stmt);
+    self.portal.retain(|_, portal| portal.stmt != stmt);
+    Ok(())
+  }
+
+  async fn close_portal(&mut self, portal: &str) -> PgResult<()> {
+    self.portal.remove(portal);
+    Ok(())
+  }
+
+  async fn set_guc(&mut self, key: &str, val: &str) -> PgResult<()> {
+    let key = key.to_ascii_lowercase();
+    if is_timeout_guc(&key) {
+      self.set_timeout_guc(&key, util::parse_duration_ms(val)?)?;
+    }
+    if key == ON_CONFLICT_DEFER_AUTOID {
+      self.defer_autoid = parse_bool_text(val)?;
+    }
+    let has_plugin_guc =
+      key.contains('.') || self.engine.plugin_reg.borrow().get_guc(&key).is_some();
+    if has_plugin_guc {
+      let mut reg = self.engine.plugin_reg.borrow_mut();
+      reg.set_guc(&key, val);
+      self.engine.plugin_host.sync_guc_to_abi(&key, val, &mut reg);
+    }
+    self.guc.insert(key, val.to_owned());
+    Ok(())
+  }
+
+  fn get_guc(&self, key: &str) -> Option<String> {
+    let key = key.to_ascii_lowercase();
+    self
+      .engine
+      .plugin_reg
+      .borrow()
+      .get_guc(&key)
+      .map(str::to_owned)
+      .or_else(|| self.guc.get(&key).cloned())
+      .or_else(|| Some(self.default_guc(&key)))
+  }
+
+  fn timeout_cfg(&self) -> TimeoutCfg {
+    self.session_timeout
+  }
+
+  async fn abort_and_rollback(&mut self) -> PgResult<()> {
+    self.portal.clear();
+    self.reset_output();
+    if let Some(txn_rc) = self.txn.take() {
+      let _ = txn_rc.lock().await.rollback().await;
+    }
+    self.notify_buf.rollback();
+    self.txn_start = None;
+    self.txn_state = TxnState::Idle;
+    Ok(())
+  }
+
+  async fn mark_failed(&mut self) -> PgResult<()> {
+    self.portal.clear();
+    self.reset_output();
+    self.abort_statement().await
+  }
+
+  fn session_epoch(&self) -> u64 {
+    self.epoch
+  }
+
+  fn guc_delta(&self) -> GucDelta {
+    GucDelta {
+      setting_li: self
+        .guc
+        .iter()
+        .map(|(key, val)| GucSetting {
+          key: key.clone(),
+          val: val.clone(),
+        })
+        .collect(),
+    }
+  }
+
+  async fn restore_guc_delta(&mut self, delta: &GucDelta) -> PgResult<()> {
+    for setting in &delta.setting_li {
+      self.set_guc(&setting.key, &setting.val).await?;
+    }
+    self.epoch = self.epoch.saturating_add(1);
+    Ok(())
+  }
+}
+
+// --- format & comment helpers ----------------------------------------------
+
+fn expand_format_code_li(raw_li: &[i16], slot_cnt: usize) -> PgResult<Vec<FormatCode>> {
+  let mut parsed = Vec::with_capacity(raw_li.len());
+  for code in raw_li {
+    match code {
+      0 => parsed.push(FormatCode::Text),
+      1 => parsed.push(FormatCode::Binary),
+      _ => {
+        return Err(PgDiag::new(
+          SQLSTATE_PROTOCOL_VIOLATION,
+          format!("unsupported format code: {code}"),
+        ));
+      }
+    }
+  }
+  if slot_cnt == 0 {
+    if parsed.len() > 1 {
+      return Err(PgDiag::new(
+        SQLSTATE_PROTOCOL_VIOLATION,
+        format!("bind supplies {} format codes for 0 slots", parsed.len()),
+      ));
+    }
+    return Ok(parsed);
+  }
+  match parsed.as_slice() {
+    [] => Ok(vec![FormatCode::Text; slot_cnt]),
+    [single] => Ok(vec![*single; slot_cnt]),
+    many if many.len() == slot_cnt => Ok(parsed),
+    _ => Err(PgDiag::new(
+      SQLSTATE_PROTOCOL_VIOLATION,
+      format!(
+        "bind supplies {} format codes for {slot_cnt} slots",
+        parsed.len()
+      ),
+    )),
+  }
+}
+
+fn resolve_col_fmt_li(col_ty_li: &[SqlType], req: &[FormatCode]) -> Vec<FormatCode> {
+  match req {
+    [] => vec![FormatCode::Text; col_ty_li.len()],
+    [single] => vec![*single; col_ty_li.len()],
+    many => (0..col_ty_li.len())
+      .map(|i| many.get(i).copied().unwrap_or(FormatCode::Text))
+      .collect(),
+  }
+}
+
+fn encode_row_cell_into(buf: &mut Vec<u8>, val: &OwnedDatum, col_ty: SqlType, fmt: FormatCode) {
+  if fmt == FormatCode::Text && matches!(val, OwnedDatum::Float4(_) | OwnedDatum::Float8(_)) {
+    push_datum_text_into(buf, val);
+    return;
+  }
+  let start = buf.len();
+  let effective_ty = if col_ty == SqlType::Unknown {
+    val.as_datum().sql_type().unwrap_or(SqlType::Text)
+  } else {
+    col_ty
+  };
+  if encode_datum_typed(effective_ty, val.as_datum(), fmt, buf).is_ok() {
+    return;
+  }
+  buf.truncate(start);
+  push_datum_text_into(buf, val);
+}
+
+/// Strips SQL line comments (`--`) and nested block comments (`/* ... */`)
+/// while preserving `'...'`, `"..."` and `$tag$...$tag$` literals intact.
+fn strip_comment(sql: &str) -> Cow<'_, str> {
+  let raw = sql.as_bytes();
+  if !sql.contains("--") && !sql.contains("/*") {
+    return Cow::Borrowed(sql);
+  }
+  let mut out = String::with_capacity(sql.len());
+  let mut idx = 0;
+  let mut block_depth = 0_u32;
+  let mut in_single = false;
+  let mut in_double = false;
+  let mut dollar_tag: Option<&str> = None;
+
+  while idx < raw.len() {
+    if block_depth > 0 {
+      if raw[idx] == b'/' && raw.get(idx + 1) == Some(&b'*') {
+        block_depth = block_depth.saturating_add(1);
+        idx += 2;
+      } else if raw[idx] == b'*' && raw.get(idx + 1) == Some(&b'/') {
+        block_depth -= 1;
+        idx += 2;
+        if block_depth == 0 {
+          out.push(' ');
+        }
+      } else {
+        idx += 1;
+      }
+      continue;
+    }
+
+    if let Some(tag) = dollar_tag {
+      if raw[idx] == b'$' && sql[idx..].starts_with(tag) {
+        out.push_str(tag);
+        idx += tag.len();
+        dollar_tag = None;
+        continue;
+      }
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      continue;
+    }
+
+    if in_single {
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      if ch == '\'' {
+        if raw.get(idx) == Some(&b'\'') {
+          out.push('\'');
+          idx += 1;
+        } else {
+          in_single = false;
+        }
+      }
+      continue;
+    }
+
+    if in_double {
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      if ch == '"' {
+        if raw.get(idx) == Some(&b'"') {
+          out.push('"');
+          idx += 1;
+        } else {
+          in_double = false;
+        }
+      }
+      continue;
+    }
+
+    if raw[idx] == b'-' && raw.get(idx + 1) == Some(&b'-') {
+      idx += 2;
+      while idx < raw.len() && raw[idx] != b'\n' {
+        idx += 1;
+      }
+      if idx < raw.len() {
+        out.push('\n');
+        idx += 1;
+      }
+      continue;
+    }
+
+    if raw[idx] == b'/' && raw.get(idx + 1) == Some(&b'*') {
+      block_depth = 1;
+      idx += 2;
+      continue;
+    }
+
+    if raw[idx] == b'\'' {
+      in_single = true;
+      out.push('\'');
+      idx += 1;
+      continue;
+    }
+
+    if raw[idx] == b'"' {
+      in_double = true;
+      out.push('"');
+      idx += 1;
+      continue;
+    }
+
+    if raw[idx] == b'$'
+      && let Some(end) = parse_dollar_tag(&sql[idx..])
+    {
+      let tag = &sql[idx..idx + end];
+      out.push_str(tag);
+      idx += end;
+      dollar_tag = Some(tag);
+      continue;
+    }
+
+    let ch = sql[idx..].chars().next().unwrap_or('\0');
+    out.push(ch);
+    idx += ch.len_utf8();
+  }
+  Cow::Owned(out)
+}
+
+fn parse_dollar_tag(s: &str) -> Option<usize> {
+  let bytes = s.as_bytes();
+  if bytes.first() != Some(&b'$') {
+    return None;
+  }
+  for (i, b) in bytes.iter().enumerate().skip(1) {
+    if *b == b'$' {
+      return Some(i + 1);
+    }
+    if !(b.is_ascii_alphanumeric() || *b == b'_') {
+      return None;
+    }
+  }
+  None
+}
+
+fn split_statement(sql: &str) -> Vec<&str> {
+  if let Ok(parsed) = parse(sql)
+    && !parsed.stmt_li.is_empty()
+  {
+    let mut out: Vec<&str> = parsed
+      .stmt_li
+      .iter()
+      .map(|id| parsed.stmt(*id).span().slice(sql).trim())
+      .filter(|text| !text.is_empty())
+      .collect();
+    if out.is_empty() {
+      out.push("");
+    }
+    return out;
+  }
+  let mut out: Vec<&str> = util::split_top_level(sql, ';')
+    .into_iter()
+    .map(str::trim)
+    .filter(|text| !text.is_empty())
+    .collect();
+  if out.is_empty() {
+    out.push("");
+  }
+  out
+}
+
+pub(crate) fn clean_ident(text: &str) -> String {
+  let text = text.trim().trim_matches('"');
+  text
+    .rsplit('.')
+    .next()
+    .unwrap_or(text)
+    .trim_matches('"')
+    .to_owned()
+}
+
+pub(crate) fn resolve_type_and_elem(raw: &str) -> (SqlType, Option<SqlType>) {
+  let trimmed = raw.trim().trim_matches('"').to_ascii_lowercase();
+  let stripped = trimmed
+    .strip_prefix("public.")
+    .or_else(|| trimmed.strip_prefix("pg_catalog."))
+    .unwrap_or(&trimmed)
+    .trim_matches('"');
+  if let Some(base) = stripped.strip_suffix("[]")
+    && let Some(elem) = match_scalar_type_name(base)
+  {
+    return (SqlType::AnyArray, Some(elem));
+  }
+  if let Some(elem_name) = stripped.strip_prefix('_')
+    && let Some(elem) = match_scalar_type_name(elem_name)
+  {
+    return (SqlType::AnyArray, Some(elem));
+  }
+  if let Some(exact) = match_scalar_type_name(stripped) {
+    return (exact, None);
+  }
+  let fallback = if stripped.contains("uint128") || stripped.contains("u128") {
+    SqlType::Uint128
+  } else if stripped.contains("int128") || stripped.contains("i128") {
+    SqlType::Int128
+  } else if stripped.contains("uint8") || stripped.contains("u64") {
+    SqlType::Uint8
+  } else if stripped.contains("uint4") || stripped.contains("u32") {
+    SqlType::Uint4
+  } else if stripped.contains("uint2") || stripped.contains("u16") {
+    SqlType::Uint2
+  } else if stripped.contains("uint1") || stripped.contains("u8") {
+    SqlType::Uint1
+  } else if stripped.contains("int8") || stripped.contains("bigint") {
+    SqlType::Int8
+  } else if stripped.contains("int4") || stripped.contains("integer") {
+    SqlType::Int4
+  } else if stripped.contains("int2") || stripped.contains("smallint") {
+    SqlType::Int2
+  } else if stripped.contains("int1") || stripped.contains("i8") {
+    SqlType::Int1
+  } else if stripped.contains("bool") {
+    SqlType::Bool
+  } else if stripped.contains("float8") || stripped.contains("double") {
+    SqlType::Float8
+  } else if stripped.contains("float4") || stripped.contains("real") {
+    SqlType::Float4
+  } else if stripped.contains("numeric") || stripped.contains("decimal") {
+    SqlType::Numeric
+  } else if stripped.contains("vector") {
+    SqlType::Vector
+  } else if stripped.contains("jsonb") {
+    SqlType::Jsonb
+  } else if stripped.contains("uuid") {
+    SqlType::Uuid
+  } else {
+    SqlType::Text
+  };
+  (fallback, None)
+}
+
+fn match_scalar_type_name(raw: &str) -> Option<SqlType> {
+  let clean = raw
+    .trim()
+    .trim_matches('"')
+    .strip_prefix("public.")
+    .or_else(|| raw.trim().trim_matches('"').strip_prefix("pg_catalog."))
+    .unwrap_or(raw.trim().trim_matches('"'))
+    .trim_matches('"');
+  Some(match clean {
+    "i8" | "int1" => SqlType::Int1,
+    "u8" | "uint1" => SqlType::Uint1,
+    "i16" | "int2" | "smallint" => SqlType::Int2,
+    "u16" | "uint2" => SqlType::Uint2,
+    "i32" | "int" | "int4" | "integer" => SqlType::Int4,
+    "u32" | "uint4" => SqlType::Uint4,
+    "i64" | "int8" | "bigint" => SqlType::Int8,
+    "u64" | "uint8" => SqlType::Uint8,
+    "i128" | "int16" => SqlType::Int128,
+    "u128" | "uint16" => SqlType::Uint128,
+    "bool" | "boolean" => SqlType::Bool,
+    "float4" | "real" | "f32" => SqlType::Float4,
+    "float8" | "double precision" | "float" | "f64" => SqlType::Float8,
+    "numeric" | "decimal" => SqlType::Numeric,
+    "vector" => SqlType::Vector,
+    "text" => SqlType::Text,
+    "varchar" | "character varying" => SqlType::Varchar,
+    "bpchar" | "char" | "character" => SqlType::Bpchar,
+    "bytea" => SqlType::Bytea,
+    "uuid" => SqlType::Uuid,
+    "json" => SqlType::Json,
+    "jsonb" => SqlType::Jsonb,
+    "date" => SqlType::Date,
+    "time" | "time without time zone" => SqlType::Time,
+    "timetz" | "time with time zone" => SqlType::TimeTz,
+    "timestamp" | "timestamp without time zone" => SqlType::Timestamp,
+    "timestamptz" | "timestamp with time zone" => SqlType::TimestampTz,
+    "interval" => SqlType::Interval,
+    "inet" => SqlType::Inet,
+    "cidr" => SqlType::Cidr,
+    "oid" => SqlType::Oid,
+    _ => return None,
+  })
+}
+
+fn deadline(ms: u64, now: Instant) -> Option<Instant> {
+  (ms != 0)
+    .then(|| Duration::from_millis(ms))
+    .and_then(|span| now.checked_add(span))
+}
+
+fn stricter(left: TimeoutBudget, right: TimeoutBudget) -> TimeoutBudget {
+  TimeoutBudget::new(
+    earlier(left.stmt_deadline, right.stmt_deadline),
+    earlier(left.txn_deadline, right.txn_deadline),
+    earlier(left.lock_deadline, right.lock_deadline),
+  )
+}
+
+fn earlier(left: Option<Instant>, right: Option<Instant>) -> Option<Instant> {
+  match (left, right) {
+    (Some(left), Some(right)) => Some(left.min(right)),
+    (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+    (None, None) => None,
+  }
+}
+
+fn plan_diag(err: PlanError) -> PgDiag {
+  err.to_pg_diag()
+}
+
+fn store_error_diag(err: StoreError) -> PgDiag {
+  let message = match &err {
+    StoreError::Serialization(_) => {
+      String::from("could not serialize access due to read/write dependencies among transactions")
+    }
+    _ => err.to_string(),
+  };
+  PgDiag::new(err.sqlstate(), message)
+}
+
+fn internal(message: &str) -> PgDiag {
+  PgDiag::new(SQLSTATE_INTERNAL_ERROR, message)
+}
+
+fn value_type(value: &OwnedDatum) -> SqlType {
+  value.as_datum().sql_type().unwrap_or(SqlType::Text)
+}
+
+fn ident_after(text: &str, keyword: &str) -> Option<String> {
+  let rest = text.get(keyword.len()..)?.trim();
+  let name = clean_ident(rest.trim_end_matches(';').trim());
+  (!name.is_empty()).then_some(name)
+}
+
+fn starts_with_ci(text: &str, prefix: &str) -> bool {
+  text
+    .get(..prefix.len())
+    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn eq_kw(text: &str, kw: &str) -> bool {
+  text.eq_ignore_ascii_case(kw)
+}
+
+fn starts_with_kw(text: &str, kw: &str) -> bool {
+  starts_with_ci(text, kw)
+    && text
+      .as_bytes()
+      .get(kw.len())
+      .is_some_and(u8::is_ascii_whitespace)
+}
+
+fn starts_with_kw_phrase(text: &str, phrase: &str) -> bool {
+  starts_with_ci(text, phrase)
+    && text
+      .as_bytes()
+      .get(phrase.len())
+      .is_none_or(|b| b.is_ascii_whitespace() || *b == b'(' || *b == b'$')
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+  let nb = needle.as_bytes();
+  if nb.is_empty() {
+    return true;
+  }
+  haystack
+    .as_bytes()
+    .windows(nb.len())
+    .any(|win| win.eq_ignore_ascii_case(nb))
+}
+
+fn is_ddl_keyword(text: &str) -> bool {
+  let kw_end = text
+    .as_bytes()
+    .iter()
+    .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    .unwrap_or(text.len());
+  let kw = &text[..kw_end];
+  kw.eq_ignore_ascii_case("create")
+    || kw.eq_ignore_ascii_case("alter")
+    || kw.eq_ignore_ascii_case("drop")
+    || kw.eq_ignore_ascii_case("truncate")
+    || kw.eq_ignore_ascii_case("refresh")
+}
+
+fn is_tier2_candidate(text: &str) -> bool {
+  starts_with_ci(text, "DO ")
+    || starts_with_ci(text, "DO$")
+    || starts_with_kw_phrase(text, "CREATE FUNCTION")
+    || starts_with_kw_phrase(text, "CREATE OR REPLACE FUNCTION")
+    || starts_with_kw_phrase(text, "CREATE PROCEDURE")
+    || starts_with_kw_phrase(text, "CREATE OR REPLACE PROCEDURE")
+    || starts_with_kw_phrase(text, "DROP FUNCTION")
+    || starts_with_kw_phrase(text, "DROP PROCEDURE")
+    || starts_with_kw(text, "CALL")
+    || starts_with_kw(text, "LISTEN")
+    || starts_with_kw(text, "UNLISTEN")
+    || starts_with_kw(text, "NOTIFY")
+    || is_simple_select_call(text)
+}
+
+fn is_query_or_dml_plan(plan: &PlanIr) -> bool {
+  matches!(
+    plan.stmt_kind(),
+    StmtKind::Select
+      | StmtKind::Insert
+      | StmtKind::Update
+      | StmtKind::Delete
+      | StmtKind::Merge
+      | StmtKind::Copy
+  )
+}
+
+fn merge_param_oid_li(client_oid_li: &[u32], inferred: &Rc<Vec<u32>>) -> Rc<Vec<u32>> {
+  if client_oid_li.iter().all(|oid| *oid == 0) && client_oid_li.len() <= inferred.len() {
+    return Rc::clone(inferred);
+  }
+  let merged_len = client_oid_li.len().max(inferred.len());
+  let mut merged = Vec::with_capacity(merged_len);
+  for idx in 0..merged_len {
+    let client_oid = client_oid_li.get(idx).copied().unwrap_or(0);
+    let resolved = if client_oid != 0 {
+      client_oid
+    } else {
+      inferred.get(idx).copied().unwrap_or(SqlType::Text.oid().0)
+    };
+    merged.push(resolved);
+  }
+  Rc::new(merged)
+}
+
+fn routine_name(text: &str) -> Option<String> {
+  let rest = if starts_with_ci(text, "CALL ") {
+    &text[5..]
+  } else if starts_with_ci(text, "SELECT ") {
+    &text[7..]
+  } else if starts_with_ci(text, "DROP FUNCTION") {
+    &text[13..]
+  } else if starts_with_ci(text, "DROP PROCEDURE") {
+    &text[14..]
+  } else {
+    return None;
+  };
+  let rest = rest.trim().trim_end_matches(';').trim();
+  let rest = match rest.get(..9) {
+    Some(head) if head.eq_ignore_ascii_case("IF EXISTS") => rest[9..].trim_start(),
+    _ => rest,
+  };
+  let head = rest.split('(').next().unwrap_or("");
+  let name = clean_ident(head.split_ascii_whitespace().next().unwrap_or(""));
+  (!name.is_empty()).then_some(name)
+}
+
+fn is_simple_select_call(text: &str) -> bool {
+  let body = text.trim().trim_end_matches(';').trim();
+  let Some(rest) = body.get(..7).filter(|h| h.eq_ignore_ascii_case("select ")) else {
+    return false;
+  };
+  let _ = rest;
+  let rest = body[7..].trim();
+  rest.ends_with("()")
+    && rest[..rest.len() - 2]
+      .chars()
+      .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+}
+
+fn parse_notify(text: &str) -> Option<(String, String)> {
+  let rest = text.get(7..)?.trim().trim_end_matches(';').trim();
+  let (channel, payload) = match rest.split_once(',') {
+    Some((channel, payload)) => (channel.trim(), util::unquote(payload.trim())),
+    None => (rest, ""),
+  };
+  let channel = clean_ident(channel);
+  (!channel.is_empty()).then(|| (channel, payload.to_owned()))
+}
+
+fn split_assignment(text: &str) -> Option<(&str, &str)> {
+  let (key, value) = text.split_once('=')?;
+  Some((key.trim(), value.trim()))
+}
+
+fn extract_snapshot_name(rest: &str) -> Option<String> {
+  let lower = rest.to_ascii_lowercase();
+  let pos = lower.find("snapshot")?;
+  let tail = rest[pos + 8..].trim_start();
+  let after_quote = tail.strip_prefix('\'')?;
+  let mut out = String::new();
+  let mut iter = after_quote.chars();
+  while let Some(ch) = iter.next() {
+    if ch == '\'' {
+      if iter.clone().next() == Some('\'') {
+        let _ = iter.next();
+        out.push('\'');
+        continue;
+      }
+      return Some(out);
+    }
+    out.push(ch);
+  }
+  None
+}
+
+fn isolation_of(text: &str) -> IsolationLevel {
+  if contains_ci(text, "SERIALIZABLE") {
+    IsolationLevel::Serializable
+  } else if contains_ci(text, "REPEATABLE READ") {
+    IsolationLevel::RepeatableRead
+  } else {
+    IsolationLevel::ReadCommitted
+  }
+}
+
+fn savepoint_name<'a>(text: &'a str, prefix: &str) -> PgResult<&'a str> {
+  let rest = text.get(prefix.len()..).map_or(text, str::trim).trim();
+  let rest = if rest
+    .get(..9)
+    .is_some_and(|head| head.eq_ignore_ascii_case("SAVEPOINT"))
+  {
+    rest[9..].trim()
+  } else {
+    rest
+  };
+  let name = util::unquote(rest);
+  if name.is_empty() {
+    return Err(PgDiag::new(
+      SQLSTATE_SYNTAX_ERROR,
+      "savepoint name is missing",
+    ));
+  }
+  Ok(name)
+}
+
+fn no_txn_diag(command: &str) -> PgDiag {
+  PgDiag::new(
+    SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
+    format!("{command} can only be used in transaction blocks"),
+  )
+}
+
+fn failed_txn_diag() -> PgDiag {
+  PgDiag::new(
+    "25P02",
+    "current transaction is aborted, commands ignored until end of transaction block",
+  )
+}
+
+fn parse_bool_text(value: &str) -> PgResult<bool> {
+  match value.trim().to_ascii_lowercase().as_str() {
+    "on" | "true" | "1" | "yes" => Ok(true),
+    "off" | "false" | "0" | "no" => Ok(false),
+    _ => Err(PgDiag::new(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      format!("invalid boolean value \"{value}\""),
+    )),
+  }
+}
+
+fn is_timeout_guc(key: &str) -> bool {
+  matches!(
+    key,
+    GUC_STMT | GUC_TXN | GUC_LOCK | GUC_IDLE_SESSION | GUC_IDLE_TXN
+  )
+}
+
+fn datum_from_text(ty: SqlType, raw: &[u8]) -> OwnedDatum {
+  let mut buf = DecodeBuf::new();
+  if let Ok(datum) = buf.decode_text(ty, raw) {
+    return OwnedDatum::from(datum);
+  }
+  from_utf8(raw).map_or_else(
+    |_| OwnedDatum::Bytea(raw.to_vec().into()),
+    |text| OwnedDatum::Text(LocalHipStr::from(text)),
+  )
+}
+
+fn push_datum_text_into(out: &mut Vec<u8>, value: &OwnedDatum) {
+  match value {
+    OwnedDatum::Null => {}
+    OwnedDatum::Bool(v) => out.push(if *v { b't' } else { b'f' }),
+    OwnedDatum::Int1(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint1(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Int2(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint2(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Int4(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint4(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Int8(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint8(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Int128(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint128(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Float4(v) => out.extend_from_slice(ZmijBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Float8(v) => out.extend_from_slice(ZmijBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Oid(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Text(v) => out.extend_from_slice(v.as_bytes()),
+    OwnedDatum::Bytea(v) => out.extend_from_slice(v.as_slice()),
+    other => {
+      if encode_datum_text(other.as_datum(), out).is_err() {
+        out.extend_from_slice(format!("{other:?}").as_bytes());
+      }
+    }
+  }
+}
+
+pub(crate) fn datum_text(value: &OwnedDatum) -> Option<Vec<u8>> {
+  if value.is_null() {
+    return None;
+  }
+  let mut out = Vec::new();
+  push_datum_text_into(&mut out, value);
+  Some(out)
+}
+
+fn u64_text(value: u64) -> String {
+  ItoaBuffer::new().format(value).to_owned()
+}
+
+fn command_tag(prefix: &str, count: usize) -> String {
+  let mut tag = String::with_capacity(prefix.len() + 8);
+  tag.push_str(prefix);
+  tag.push(' ');
+  tag.push_str(ItoaBuffer::new().format(count));
+  tag
+}

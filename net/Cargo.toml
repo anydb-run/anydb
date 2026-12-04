@@ -1,0 +1,51 @@
+[package]
+name = "anydb_net"
+description = "Protocol-agnostic per-core TCP/UDS listeners, TLS/ALPN/SNI and million-connection idle dehydration pool over hio"
+keywords = ["network", "tls", "alpn", "thread-per-core", "hio"]
+categories = ["network-programming", "asynchronous", "database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_engine_spi.workspace = true
+hio = { workspace = true, default-features = false, features = [
+  "tcp",
+  "udp",
+  "uds",
+  "dns",
+  "signal",
+  "chan",
+  "mesh",
+  "sync",
+  "macro",
+  "tls",
+  "ext",
+  "idle-poll"
+] }
+hio_buf.workspace = true
+hio_tls.workspace = true
+hio_trait.workspace = true
+hipstr = "0.8.2"
+ihash = "0.2.4"
+log = "0.4.35"
+rustls = { version = "0.23.48", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12"
+] }
+rustls-pemfile = "2.2.0"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+ctor = "1.0.14"
+hio = { workspace = true, features = ["idle-poll"] }
+log_init = "0.1.40"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }

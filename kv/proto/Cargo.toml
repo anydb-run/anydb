@@ -1,0 +1,17 @@
+[package]
+name = "anydb_kv_proto"
+description = "Checked-in pure-Rust prost messages and gRPC paths for TiKV 9, PD 9 and TiCDC"
+keywords = ["database", "tikv", "protobuf", "grpc", "prost"]
+categories = ["encoding", "database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prost = "0.14.6"

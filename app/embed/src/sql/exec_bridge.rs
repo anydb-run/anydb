@@ -1,0 +1,3776 @@
+//! Unified query execution and `EXPLAIN` bridge over `TiKvPushdownSplitter` + `anydb_exec`.
+//!
+//! Every `SELECT` statement, subquery, `LATERAL`, `GROUPING SETS`, `WINDOW`,
+//! recursive CTE, `TableFunc`, `ViewScan`, `SysViewScan`, and `EXPLAIN [ANALYZE | TIKV]`
+//! plan compiles through [`Compiler`] into a vectorized [`PhysExec`] pipeline.
+
+use core::{cell::RefCell, cmp::Ordering, fmt, ops::Range};
+use std::{
+  rc::Rc,
+  time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anydb_base::{
+  ColId, DatabaseId, Datum, KeyBound, Oid, OwnedDatum, PgDiag, RoleScope, ScopeId, SqlType,
+  TableId, TenantId, TimeoutBudget,
+  pg_err::{
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
+  },
+};
+use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
+use anydb_exec::{
+  Compiler, DataRow, Error as ExecError, ExecContext, FilterExec, IndexLookUpExec, LeafFn,
+  PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr, ScanExec, SlotValue, SpiExecFn,
+  SysEvalHost, SysScanExec, TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec, eval_expr,
+  eval_plugin_srf,
+};
+use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
+use anydb_fts::fts::{
+  TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsquery, websearch_to_tsquery,
+};
+use anydb_gen::{
+  ExplainName, ExplainOption, ExplainStat, KeyRangeDetail, NodeStat, RelationName, TiKvDag,
+  TiKvOperator, explain,
+};
+use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into, index_prefix};
+use anydb_kv::{DagPlan, KvBackend, ReadMode, compile_expr_ir, field_type};
+use anydb_kv_proto::tipb::{ColumnInfo, Expr};
+use anydb_parser::{
+  JoinKind as AstJoinKind, LockStrength as AstLockStrength, LockWait as AstLockWait, SortDir,
+};
+use anydb_pg_spi::{PgResult, SessionAuth};
+use anydb_plan::{
+  Assignment, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, Slot, SysViewScanNode,
+  SystemColumn, TableFunc, TableFuncNode, bind_sql, is_billing_view_oid,
+  opt::{
+    LocalExec, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead, TiKvExec,
+    TiKvPushdownSplitter, prune_columns,
+  },
+};
+use anydb_plpgsql::{PlSqlHost, SqlOutcome};
+use anydb_plugin_spi::{PluginSqlResult, PluginSqlRow, plugin_err};
+use anydb_store::{LockStrength as StoreLockStrength, LockWaitPolicy, SqlTxn, TableStore};
+use anydb_sysview::{
+  AvailableExtensionMeta, ExtensionMeta, Lookup, SessionAuth as AnyDbSysviewSessionAuth,
+  SnapshotSource, SysContext, UsageCounter, UsageSnapshot, relation_by_oid,
+};
+use anydb_trigger::RowImage;
+use hio::sync::Mutex;
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+use crate::{
+  engine::{EmbedCatalog, EngineCtx, ViewEntry},
+  sql::dml::{build_pl_host, flush_pl_host},
+  tier2::Tier2State,
+};
+
+/// Shared execution inputs passed from the session into query compilation.
+pub(crate) struct BridgeCtx<'a> {
+  pub engine: &'a EngineCtx,
+  pub auth: &'a SessionAuth,
+  pub txn: Rc<Mutex<SqlTxn>>,
+  pub overlay_empty: bool,
+  pub txn_start_ts: u64,
+  pub catalog: Option<&'a EmbedCatalog>,
+  pub guc: &'a HashMap<String, String>,
+  pub budget: TimeoutBudget,
+  pub abort: &'a hio_sync::AbortToken,
+  pub backend_pid: i32,
+  pub usage_snapshot: UsageSnapshot,
+}
+
+impl BridgeCtx<'_> {
+  pub fn table_meta(&self, table_id: TableId) -> PgResult<TableMeta> {
+    table_meta_for(self.engine, self.auth, table_id)
+  }
+
+  pub fn sys_context(&self, now_ts: i64) -> SysContext {
+    let sys_auth = AnyDbSysviewSessionAuth::database_scoped(
+      self.auth.tenant_id,
+      self.auth.db_id,
+      self.auth.role_id,
+      self.auth.db_name.as_str(),
+      self.auth.tenant_name.as_str(),
+      self.auth.role_name.as_str(),
+    )
+    .with_scope(self.auth.scope)
+    .with_superuser(self.auth.is_superuser);
+    let mut base = SysContext::new(sys_auth, now_ts, self.backend_pid);
+    for (key, value) in self.guc {
+      if let Some(entry) = base
+        .setting_li
+        .iter_mut()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+      {
+        entry.1 = value.clone();
+      } else {
+        base.setting_li.push((key.clone(), value.clone()));
+      }
+    }
+    base.with_usage(self.usage_snapshot.clone())
+  }
+}
+
+/// Compiles and pulls one query plan through `TiKvPushdownSplitter` + `anydb_exec`.
+pub(crate) async fn execute_query_plan(
+  ctx: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  param_li: Vec<OwnedDatum>,
+  root_override: Option<PlanId>,
+) -> PgResult<Vec<DataRow>> {
+  let effective_plan = match root_override {
+    Some(root) => Rc::new(plan.clone().with_root(root)),
+    None => Rc::new(plan.clone()),
+  };
+  execute_query_plan_rc(ctx, effective_plan, param_li).await
+}
+
+/// Compiles and pulls a shared query plan without cloning [`PlanIr`].
+pub(crate) async fn execute_query_plan_rc(
+  ctx: &BridgeCtx<'_>,
+  plan_rc: Rc<PlanIr>,
+  param_li: Vec<OwnedDatum>,
+) -> PgResult<Vec<DataRow>> {
+  Box::pin(async move {
+    let uses_ext = plan_uses_ext(&PlanIr::as_ref(&plan_rc));
+    let pl_host_cell = if uses_ext {
+      let mut guard = ctx.txn.lock().await;
+      let host = build_pl_host(ctx.engine, ctx.auth, &mut guard, true).await?;
+      Some(Rc::new(RefCell::new(host)))
+    } else {
+      None
+    };
+    let spi_cb = pl_host_cell.as_ref().map(|cell| {
+      let pl_ref = Rc::clone(cell);
+      let cb: SpiExecFn = Rc::new(move |sql, _read_only, max_rows| {
+        let outcome = {
+          let mut host = pl_ref.borrow_mut();
+          host
+            .execute_sql(sql, &[])
+            .map_err(|err| plugin_err(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+        };
+        Ok(sql_outcome_to_plugin(outcome, max_rows))
+      });
+      cb
+    });
+    let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, spi_cb)?;
+    let mut exec_ctx = ExecContext::new(ctx.budget).with_abort(ctx.abort.clone());
+    let mut row_li = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await.map_err(exec_diag)? {
+      row_li.extend(chunk.into_row_li());
+    }
+    drop(exec);
+    if let Some(cell) = pl_host_cell
+      && let Ok(inner) = Rc::try_unwrap(cell)
+    {
+      let mut host = inner.into_inner();
+      let mut guard = ctx.txn.lock().await;
+      flush_pl_host(ctx.engine, &mut host, &mut guard).await?;
+    }
+    Ok(row_li)
+  })
+  .await
+}
+
+fn sql_outcome_to_plugin(outcome: SqlOutcome, max_rows: u64) -> PluginSqlResult {
+  let limit = if max_rows == 0 {
+    outcome.row_li.len()
+  } else {
+    usize::try_from(max_rows).unwrap_or(usize::MAX)
+  };
+  let col_name_li = outcome
+    .column_li
+    .iter()
+    .map(|col| col.name.clone())
+    .collect();
+  let col_ty_li = outcome
+    .column_li
+    .iter()
+    .map(|col| SqlType::from_oid(Oid::new(col.type_oid)).unwrap_or(SqlType::Unknown))
+    .collect();
+  let total = u64::try_from(outcome.row_li.len()).unwrap_or(u64::MAX);
+  let row_li = outcome
+    .row_li
+    .into_iter()
+    .take(limit)
+    .map(|value_li| PluginSqlRow { value_li })
+    .collect();
+  let affected_rows = outcome
+    .tag
+    .split_whitespace()
+    .last()
+    .and_then(|word| word.parse::<u64>().ok())
+    .unwrap_or(total);
+  PluginSqlResult {
+    col_name_li,
+    col_ty_li,
+    row_li,
+    affected_rows,
+  }
+}
+
+type ExplainOptionItem = (Box<str>, Box<str>);
+
+/// Renders `EXPLAIN` / `EXPLAIN (TIKV)` / `EXPLAIN ANALYZE` using real splitter metadata.
+pub(crate) async fn execute_explain(
+  ctx: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  option_li: &[ExplainOptionItem],
+  inner_root: PlanId,
+  param_li: Vec<OwnedDatum>,
+) -> PgResult<String> {
+  Box::pin(async move {
+    let mapped: Vec<(String, String)> = option_li
+      .iter()
+      .map(|(name, value)| (name.to_string(), value.to_string()))
+      .collect();
+    let option = ExplainOption::from_option_li(&mapped)
+      .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+
+    check_billing_privilege(plan, ctx.auth)?;
+    let mut inner_plan = plan.clone().with_root(inner_root);
+    let _ = prune_columns(&mut inner_plan);
+    let inner_ref = PlanIr::as_ref(&inner_plan);
+    let split_ctx = build_splitter_ctx(ctx, &inner_ref);
+    let pushdown = TiKvPushdownSplitter::new(inner_ref, split_ctx)
+      .split(inner_root)
+      .map_err(plan_diag_err)?;
+    let tikv_dag = tikv_dag_from_pushdown(&pushdown, &inner_ref);
+
+    let stat_src = if option.analyze {
+      let started = Instant::now();
+      let row_li = execute_query_plan(ctx, &inner_plan, param_li, None).await?;
+      let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+      AnalyzeStatSrc {
+        stat: Some(NodeStat {
+          startup_ms: 0.0,
+          total_ms: elapsed_ms,
+          row_cnt: u64::try_from(row_li.len()).unwrap_or(u64::MAX),
+          loop_cnt: 1,
+          ..NodeStat::default()
+        }),
+        root: inner_root,
+      }
+    } else {
+      AnalyzeStatSrc {
+        stat: None,
+        root: inner_root,
+      }
+    };
+
+    let name_src = build_explain_name_src(ctx.engine, ctx.auth);
+    let plan_ref = PlanIr::as_ref(plan);
+    explain(
+      &plan_ref,
+      &option,
+      &name_src,
+      &stat_src,
+      option.tikv.then_some(&tikv_dag),
+    )
+    .map_err(|err| PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))
+  })
+  .await
+}
+
+/// Enforces AST/plan-based executor privilege guard for billing views.
+fn check_billing_privilege(plan: &PlanIr, auth: &SessionAuth) -> PgResult<()> {
+  if auth.is_superuser || !matches!(auth.scope, RoleScope::DatabaseScoped) {
+    return Ok(());
+  }
+  for node in PlanIr::as_ref(plan).node_li {
+    if let PlanNode::SysViewScan(scan) = node
+      && is_billing_view_oid(scan.view_oid)
+    {
+      return Err(PgDiag::new(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        "billing views require the billing reader privilege",
+      ));
+    }
+  }
+  Ok(())
+}
+
+/// Compiles `plan_rc` into a [`PhysExec`] tree backed by live `EngineCtx` leaves.
+fn compile_plan_rc_with_spi(
+  ctx: &BridgeCtx<'_>,
+  plan_rc: Rc<PlanIr>,
+  param_li: &[OwnedDatum],
+  spi_cb: Option<SpiExecFn>,
+) -> PgResult<PhysExec> {
+  check_billing_privilege(&plan_rc, ctx.auth)?;
+  let plan_ref = PlanIr::as_ref(&plan_rc);
+  let splitter_ctx = build_splitter_ctx(ctx, &plan_ref);
+  let pushdown = TiKvPushdownSplitter::new(plan_ref, splitter_ctx)
+    .split(plan_rc.root())
+    .map_err(plan_diag_err)?;
+
+  let sys_host = build_sys_host_if_needed_with_spi(ctx, &plan_ref, spi_cb);
+  let leaf = make_leaf_fn(ctx, &plan_rc, &pushdown, param_li, sys_host.clone());
+  let mut compiler = Compiler::new_rc(Rc::clone(&plan_rc), leaf).with_param_li(param_li.to_vec());
+  if let Some(host) = sys_host {
+    compiler = compiler.with_sys_host(host);
+  }
+  compiler.build_root().map_err(exec_diag)
+}
+
+fn plan_uses_ext(plan: &PlanRef<'_>) -> bool {
+  plan
+    .node_li
+    .iter()
+    .any(|node| matches!(node, PlanNode::TableFunc(tf) if tf.func == TableFunc::ExtSrf))
+    || plan
+      .expr
+      .node_li()
+      .iter()
+      .any(|node| matches!(node, ExprNode::FuncCall { id, .. } if *id == FuncId::ExtFunc))
+}
+
+fn plan_needs_sys_host(plan: &PlanRef<'_>) -> bool {
+  plan.node_li.iter().any(|node| {
+    matches!(
+      node,
+      PlanNode::SysViewScan(_)
+        | PlanNode::TableFunc(TableFuncNode {
+          func: TableFunc::ExtSrf,
+          ..
+        })
+    )
+  }) || plan.expr.node_li().iter().any(|node| {
+    matches!(node, ExprNode::FuncCall { id, .. } if id.is_sys_func())
+      || matches!(
+        node,
+        ExprNode::Cast {
+          to: SqlType::Regclass,
+          ..
+        }
+      )
+  })
+}
+
+fn build_snapshot_source(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  catalog: &EmbedCatalog,
+) -> SnapshotSource {
+  let dir = engine.dir.borrow();
+  let mut source = SnapshotSource::new(
+    auth.tenant_id,
+    catalog.db_li.clone(),
+    catalog.schema_li.clone(),
+    catalog.table_li.clone(),
+    catalog.view_li.clone(),
+    catalog.sequence_li.clone(),
+  );
+  for view in dir.view_li(auth.tenant_id, auth.db_id) {
+    source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
+  }
+  let (ext_meta_li, avail_meta_li) = {
+    let reg = engine.plugin_reg.borrow();
+    let installed_li = engine.plugin_host.installed_extension_li(&reg);
+    let owner_oid = u32::try_from(auth.role_id.get()).unwrap_or(10);
+    let ext_meta_li: Vec<ExtensionMeta> = installed_li
+      .into_iter()
+      .map(|ext| {
+        let schema_oid = catalog
+          .schema_li
+          .iter()
+          .find(|s| s.name.as_str() == ext.schema)
+          .map_or(2200, |s| u32::try_from(s.schema_id.get()).unwrap_or(2200));
+        ExtensionMeta {
+          oid: ext.oid,
+          name: ext.name,
+          owner: owner_oid,
+          schema_oid,
+          relocatable: ext.relocatable,
+          version: ext.version,
+        }
+      })
+      .collect();
+    let avail_meta_li: Vec<AvailableExtensionMeta> = engine
+      .plugin_host
+      .available_extension_li(&reg)
+      .into_iter()
+      .map(|ext| AvailableExtensionMeta {
+        name: ext.name,
+        default_version: ext.default_version,
+        installed_version: ext.installed_version,
+        comment: ext.comment,
+      })
+      .collect();
+    (ext_meta_li, avail_meta_li)
+  };
+  source
+    .with_extension_li(ext_meta_li)
+    .with_available_extension_li(avail_meta_li)
+}
+
+fn build_sys_host_with_spi(
+  ctx: &BridgeCtx<'_>,
+  spi_cb: Option<SpiExecFn>,
+) -> Option<Rc<SysEvalHost>> {
+  let catalog = ctx.catalog?;
+  let source = build_snapshot_source(ctx.engine, ctx.auth, catalog);
+  let reg_guc = Rc::clone(&ctx.engine.plugin_reg);
+  let host_guc = Rc::clone(&ctx.engine.plugin_host);
+  let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
+    let mut reg = reg_guc.borrow_mut();
+    reg.set_guc(name, value);
+    host_guc.sync_guc_to_abi(name, value, &mut reg);
+  });
+  let mut host = SysEvalHost::new(ctx.sys_context(now_sec()), source)
+    .with_plugin_reg(Rc::clone(&ctx.engine.plugin_reg))
+    .with_guc_cb(guc_cb);
+  if let Some(cb) = spi_cb {
+    host = host.with_spi_cb(cb);
+  }
+  Some(Rc::new(host))
+}
+
+pub(crate) fn build_sys_host_if_needed(
+  ctx: &BridgeCtx<'_>,
+  plan: &PlanRef<'_>,
+) -> Option<Rc<SysEvalHost>> {
+  build_sys_host_if_needed_with_spi(ctx, plan, None)
+}
+
+fn build_sys_host_if_needed_with_spi(
+  ctx: &BridgeCtx<'_>,
+  plan: &PlanRef<'_>,
+  spi_cb: Option<SpiExecFn>,
+) -> Option<Rc<SysEvalHost>> {
+  plan_needs_sys_host(plan)
+    .then(|| build_sys_host_with_spi(ctx, spi_cb))
+    .flatten()
+}
+
+fn make_leaf_fn(
+  ctx: &BridgeCtx<'_>,
+  plan_rc: &Rc<PlanIr>,
+  pushdown: &PushdownPlan,
+  param_li: &[OwnedDatum],
+  sys_host: Option<Rc<SysEvalHost>>,
+) -> Rc<RefCell<LeafFn>> {
+  let real_client = ctx.engine.real_client.clone();
+  let copr_client = ctx.engine.copr_client.clone();
+  let overlay_empty = ctx.overlay_empty;
+  let txn_start_ts = ctx.txn_start_ts;
+  let txn = Rc::clone(&ctx.txn);
+  let auth = ctx.auth.clone();
+  let param_owned = param_li.to_vec();
+  let plan_for_leaf = Rc::clone(plan_rc);
+  let pushdown_clone = pushdown.clone();
+  let dir = Rc::clone(&ctx.engine.dir);
+  let tier2_snapshot = &ctx.engine.tier2;
+
+  // Pre-collect only referenced tables and (when needed) views so OLTP queries
+  // do not clone unrelated catalog descriptors on every execution.
+  let plan_ref_scan = PlanIr::as_ref(plan_rc);
+  let mut ref_table_id_li: Vec<TableId> = Vec::new();
+  let mut has_view_or_sys_scan = false;
+  for node in plan_ref_scan.node_li {
+    match node {
+      PlanNode::Scan(scan) => {
+        if !ref_table_id_li.contains(&scan.table_id) {
+          ref_table_id_li.push(scan.table_id);
+        }
+      }
+      PlanNode::IndexScan(scan) => {
+        if !ref_table_id_li.contains(&scan.table_id) {
+          ref_table_id_li.push(scan.table_id);
+        }
+      }
+      PlanNode::ViewScan(_) | PlanNode::SysViewScan(_) => {
+        has_view_or_sys_scan = true;
+      }
+      _ => {}
+    }
+  }
+  let catalog_opt = has_view_or_sys_scan
+    .then_some(ctx.catalog)
+    .flatten()
+    .cloned();
+  let sys_ctx = has_view_or_sys_scan.then(|| ctx.sys_context(now_sec()));
+  let view_li: Vec<ViewEntry> = if has_view_or_sys_scan {
+    let dir_borrow = dir.borrow();
+    let collected: Vec<ViewEntry> = dir_borrow
+      .view_li(auth.tenant_id, auth.db_id)
+      .cloned()
+      .collect();
+    for view in &collected {
+      if let Some(backing_id) = view.backing_table
+        && !ref_table_id_li.contains(&backing_id)
+      {
+        ref_table_id_li.push(backing_id);
+      }
+    }
+    collected
+  } else {
+    Vec::new()
+  };
+  let table_map: HashMap<TableId, TableMeta> = {
+    let dir_borrow = dir.borrow();
+    dir_borrow
+      .table_li(auth.tenant_id, auth.db_id)
+      .filter(|(_, embed)| has_view_or_sys_scan || ref_table_id_li.contains(&embed.meta.table_id))
+      .map(|(_, embed)| (embed.meta.table_id, embed.meta.clone()))
+      .collect()
+  };
+
+  // Pre-collect partition child maps + GIN candidates per scan node in this query.
+  let mut part_children_map: HashMap<TableId, Vec<TableMeta>> = HashMap::default();
+  let mut gin_cand_map: HashMap<PlanId, Vec<Handle>> = HashMap::default();
+  let gin_eval_slot = eval_slot_val(&param_owned, &sys_host);
+  for (idx, node) in plan_ref_scan.node_li.iter().enumerate() {
+    if let PlanNode::Scan(scan) = node
+      && let Some(meta) = table_map.get(&scan.table_id)
+    {
+      if tier2_snapshot.is_partitioned(meta.name.as_str()) {
+        let dir_borrow = dir.borrow();
+        let mut stack = tier2_snapshot.partition_children(meta.name.as_str());
+        let mut child_li = Vec::new();
+        while let Some(route) = stack.pop() {
+          if tier2_snapshot.is_partitioned(&route.child_name) {
+            stack.extend(tier2_snapshot.partition_children(&route.child_name));
+            continue;
+          }
+          if let Some(child) = dir_borrow.table(auth.tenant_id, auth.db_id, &route.child_name) {
+            child_li.push(child.meta.clone());
+          }
+        }
+        part_children_map.insert(meta.table_id, child_li);
+      }
+      let scan_id = PlanId(u32::try_from(idx).unwrap_or(u32::MAX));
+      let pred_li = collect_scan_pred_li(&plan_ref_scan, scan_id, scan.filter);
+      if !pred_li.is_empty()
+        && let Ok(scan_proj) = extract_col_ref_li(&plan_ref_scan, scan.col_li.clone())
+        && let Some(cand_li) = extract_gin_handle_li(
+          &plan_ref_scan,
+          &pred_li,
+          meta,
+          (&scan_proj, tier2_snapshot, &gin_eval_slot),
+        )
+      {
+        gin_cand_map.insert(scan_id, cand_li);
+      }
+    }
+  }
+
+  Rc::new(RefCell::new(move |plan: &PlanRef<'_>, id: PlanId| {
+    let Some(node) = plan.node(id) else {
+      return Ok(None);
+    };
+    match node {
+      PlanNode::Scan(scan) => {
+        let Some(meta) = table_map.get(&scan.table_id).cloned() else {
+          return Err(ExecError::Invalid("scanned relation is not in catalog"));
+        };
+        let handle = handle_col(&meta);
+        let store = TableStore::new(meta.clone(), handle).map_err(ExecError::Store)?;
+        let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
+        let mut out_ty: Vec<SqlType> = projection
+          .iter()
+          .map(|cid| {
+            meta
+              .column(*cid)
+              .map_or(SqlType::Unknown, |col| col.pg_type)
+          })
+          .collect();
+        for sys in &scan.sys_col_li {
+          out_ty.push(sys.sql_type());
+        }
+        let residual = scan.filter.map(|expr| {
+          Predicate::Bound(ScalarExpr::Bound {
+            plan: Rc::clone(&plan_for_leaf),
+            expr,
+            slot: SlotValue {
+              param_li: param_owned.clone(),
+              sys_host: sys_host.clone(),
+              ..SlotValue::default()
+            },
+          })
+        });
+        let child_meta_li = part_children_map.get(&scan.table_id);
+        let is_partitioned = child_meta_li.is_some();
+        let scan_lock = plan
+          .lock_li
+          .iter()
+          .find(|spec| spec.plan == id)
+          .map(|spec| {
+            let strength = match spec.strength {
+              AstLockStrength::Update => StoreLockStrength::Update,
+              AstLockStrength::NoKeyUpdate => StoreLockStrength::NoKeyUpdate,
+              AstLockStrength::Share => StoreLockStrength::Share,
+              AstLockStrength::KeyShare => StoreLockStrength::KeyShare,
+            };
+            let policy = match spec.wait {
+              AstLockWait::Block => LockWaitPolicy::Wait,
+              AstLockWait::NoWait => LockWaitPolicy::NoWait,
+              AstLockWait::SkipLocked => LockWaitPolicy::SkipLocked,
+            };
+            (strength, policy)
+          });
+
+        // 1. GIN candidate pushdown when a `to_tsvector(col) @@ query` or stored `tsvector @@ query` predicate matched.
+        if !is_partitioned && let Some(cand_li) = gin_cand_map.get(&id) {
+          return Ok(Some(build_point_get_exec(PointGetSpec {
+            store,
+            txn: Rc::clone(&txn),
+            handle_li: cand_li.clone(),
+            projection,
+            out_ty,
+            sys_col_li: scan.sys_col_li.clone(),
+            residual,
+            lock: scan_lock,
+          })));
+        }
+
+        // 2. Collect local + equivalence-propagated predicates across enclosing filters and inner joins.
+        let pred_ctx = collect_scan_context_preds(
+          plan,
+          id,
+          scan.filter,
+          &meta,
+          &projection,
+          &eval_slot_val(&param_owned, &sys_host),
+        );
+        let eval_slot = SlotValue {
+          param_li: param_owned.clone(),
+          sys_host: sys_host.clone(),
+          ..SlotValue::default()
+        };
+        if !is_partitioned
+          && let Some(pk_handle_li) = extract_pk_point_handle_li_with_prefix(
+            plan,
+            &pred_ctx.direct_pred_li,
+            &meta,
+            Some(&projection),
+            &eval_slot,
+            &pred_ctx.eq_li,
+          )
+        {
+          return Ok(Some(build_point_get_exec(PointGetSpec {
+            store,
+            txn: Rc::clone(&txn),
+            handle_li: pk_handle_li,
+            projection,
+            out_ty,
+            sys_col_li: scan.sys_col_li.clone(),
+            residual,
+            lock: scan_lock,
+          })));
+        }
+
+        let hint_ctx = ScanHintCtx {
+          plan,
+          scan_id: id,
+          pred_ctx: &pred_ctx,
+          meta: &meta,
+          projection: &projection,
+          slot: &eval_slot,
+        };
+        let range_hint = if !is_partitioned {
+          extract_pk_range_and_limit_ctx(&hint_ctx)
+        } else {
+          RangeLimitHint::default()
+        };
+
+        // 3. Real TiKV coprocessor DAG path when overlay is empty and no partitioning/sys/lock columns.
+        if let Some(client) = &real_client
+          && overlay_empty
+          && !is_partitioned
+          && !range_hint.reverse
+          && scan_lock.is_none()
+          && scan.sys_col_li.is_empty()
+          && pushdown_clone.has_tikv()
+          && let Some(sel_li) = compile_dag_selection(plan, scan.filter, &meta, &projection)
+        {
+          let col_info_li = projection
+            .iter()
+            .filter_map(|cid| meta.column(*cid))
+            .map(|col| column_info_of(col, col.col_id == handle))
+            .collect();
+          let mut dag_plan = DagPlan::table_scan(meta.phys_table_id, col_info_li);
+          if !sel_li.is_empty() {
+            dag_plan = dag_plan.with_selection(sel_li);
+          }
+          if let Some(lim) = find_safe_limit_direct_over_scan(plan, id, &eval_slot) {
+            dag_plan = dag_plan.with_limit(u64::from(lim), Vec::new());
+          }
+          let dag_ranges = if !range_hint.range_li.is_empty() {
+            range_hint
+              .range_li
+              .iter()
+              .map(|(s, e)| store.row_span(s.as_deref(), e.as_deref()))
+              .filter(|(s, e)| e.is_empty() || s < e)
+              .collect()
+          } else {
+            let (s, e) = store.row_span(range_hint.start.as_deref(), range_hint.stop.as_deref());
+            if e.is_empty() || s < e {
+              vec![(s, e)]
+            } else {
+              Vec::new()
+            }
+          };
+          if dag_ranges.is_empty() {
+            return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
+              out_ty,
+              Vec::new(),
+            )))));
+          }
+          let read_mode = dag_read_mode(pushdown_clone.read);
+          let busy_ms = u32::try_from(pushdown_clone.read.busy_threshold_ms).unwrap_or(u32::MAX);
+          let backend = KvBackend::TiKv(client.clone());
+          let mut dag = TiKvDagExec::new(
+            backend,
+            dag_plan,
+            dag_ranges[0].0.clone(),
+            dag_ranges[0].1.clone(),
+            txn_start_ts,
+            out_ty,
+          )
+          .with_range_li(dag_ranges)
+          .with_cop_cache(pushdown_clone.read.cop_cache)
+          .with_read_mode(read_mode)
+          .with_busy_threshold_ms(busy_ms)
+          .with_epoch(Rc::clone(&txn), meta.phys_table_id, meta.scope_id);
+          if let Some(shared_copr) = &copr_client {
+            dag = dag.with_client(Rc::clone(shared_copr));
+          }
+          return Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Dag(dag))))));
+        }
+
+        // 4. Transactional PK range / multi-range / reverse / limit + automatic secondary B-Tree index selection.
+        if !is_partitioned
+          && scan.sys_col_li.is_empty()
+          && scan_lock.is_none()
+          && let Some(idx_pick) = select_best_secondary_index(&hint_ctx, &range_hint)
+        {
+          let mut lookup = IndexLookUpExec::from_index(
+            store,
+            Rc::clone(&txn),
+            idx_pick.index,
+            projection,
+            out_ty,
+          )?;
+          lookup = lookup.with_range(idx_pick.start, idx_pick.stop);
+          if idx_pick.reverse {
+            lookup = lookup.with_reverse(true);
+          }
+          if let Some(lim) = idx_pick.limit {
+            lookup = lookup.with_limit(lim);
+          }
+          if let Some(pred) = residual {
+            lookup = lookup.with_residual(pred);
+          }
+          return Ok(Some(Box::new(PhysExec::Scan(Box::new(
+            ScanExec::IndexLookUp(lookup),
+          )))));
+        }
+        let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
+          .with_sys_col_li(scan.sys_col_li.clone());
+        if let Some((strength, policy)) = scan_lock {
+          table_scan = table_scan.with_lock(strength, policy);
+        }
+        if let Some(used_slot_li) = compute_scan_used_slots(
+          plan,
+          id,
+          projection.len().saturating_add(scan.sys_col_li.len()),
+        ) && used_slot_li.len() < projection.len().saturating_add(scan.sys_col_li.len())
+        {
+          table_scan = table_scan.with_decode_slot_li(used_slot_li);
+        }
+        if !range_hint.range_li.is_empty() {
+          table_scan = table_scan.with_range_li(range_hint.range_li);
+        } else {
+          if let Some(start) = range_hint.start {
+            table_scan = table_scan.with_start(start);
+          }
+          if let Some(stop) = range_hint.stop {
+            table_scan = table_scan.with_stop(stop);
+          }
+        }
+        if range_hint.reverse {
+          table_scan = table_scan.with_reverse(true);
+        }
+        if let Some(limit) = range_hint.limit {
+          table_scan = table_scan.with_limit(limit);
+        }
+        if let Some(child_meta_li) = child_meta_li {
+          let mut store_li = Vec::with_capacity(child_meta_li.len());
+          for child in child_meta_li {
+            let child_store =
+              TableStore::new(child.clone(), handle_col(child)).map_err(ExecError::Store)?;
+            store_li.push(child_store);
+          }
+          table_scan = table_scan
+            .with_parent_meta(meta.clone())
+            .with_store_li(store_li);
+        }
+        if let Some(pred) = residual {
+          table_scan = table_scan.with_residual(pred);
+          if let Some(filter_expr) = scan.filter {
+            let mut filter_slot_li = Vec::new();
+            collect_expr_cols(plan, filter_expr, projection.len(), &mut filter_slot_li);
+            filter_slot_li.sort_unstable();
+            filter_slot_li.dedup();
+            if !filter_slot_li.is_empty() {
+              table_scan = table_scan.with_filter_slot_li(filter_slot_li);
+            }
+          }
+        }
+        Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
+          table_scan,
+        ))))))
+      }
+      PlanNode::IndexScan(scan) => {
+        let Some(meta) = table_map.get(&scan.table_id).cloned() else {
+          return Err(ExecError::Invalid("indexed relation is not in catalog"));
+        };
+        let handle = handle_col(&meta);
+        let store = TableStore::new(meta.clone(), handle).map_err(ExecError::Store)?;
+        let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
+        let out_ty: Vec<SqlType> = projection
+          .iter()
+          .map(|cid| {
+            meta
+              .column(*cid)
+              .map_or(SqlType::Unknown, |col| col.pg_type)
+          })
+          .collect();
+        let residual = scan.filter.map(|expr| {
+          Predicate::Bound(ScalarExpr::Bound {
+            plan: Rc::clone(&plan_for_leaf),
+            expr,
+            slot: SlotValue {
+              param_li: param_owned.clone(),
+              sys_host: sys_host.clone(),
+              ..SlotValue::default()
+            },
+          })
+        });
+        if let Some(index) = meta
+          .index_li
+          .iter()
+          .find(|item| item.index_id == scan.index_id)
+          .cloned()
+        {
+          let eval_slot = eval_slot_val(&param_owned, &sys_host);
+          let pred_ctx =
+            collect_scan_context_preds(plan, id, scan.filter, &meta, &projection, &eval_slot);
+          let mut lookup = IndexLookUpExec::from_index(
+            store,
+            Rc::clone(&txn),
+            index.clone(),
+            projection.clone(),
+            out_ty,
+          )?;
+          let hint_ctx = ScanHintCtx {
+            plan,
+            scan_id: id,
+            pred_ctx: &pred_ctx,
+            meta: &meta,
+            projection: &projection,
+            slot: &eval_slot,
+          };
+          if index.pred_raw.is_none()
+            && index.expr_raw.is_none()
+            && index.key_attr_li.iter().all(IndexKeyAttr::is_default)
+            && !index.key_col_li.is_empty()
+            && let Some(idx_hint) = build_index_lookup_hint(&hint_ctx, &index)
+          {
+            lookup = lookup.with_range(idx_hint.start, idx_hint.stop);
+            if idx_hint.reverse {
+              lookup = lookup.with_reverse(true);
+            }
+            if let Some(lim) = idx_hint.limit {
+              lookup = lookup.with_limit(lim);
+            }
+          }
+          if let Some(pred) = residual {
+            lookup = lookup.with_residual(pred);
+          }
+          return Ok(Some(Box::new(PhysExec::Scan(Box::new(
+            ScanExec::IndexLookUp(lookup),
+          )))));
+        }
+        let proj_len = projection.len();
+        let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection, out_ty);
+        if let Some(pred) = residual {
+          table_scan = table_scan.with_residual(pred);
+          if let Some(filter_expr) = scan.filter {
+            let mut filter_slot_li = Vec::new();
+            collect_expr_cols(plan, filter_expr, proj_len, &mut filter_slot_li);
+            filter_slot_li.sort_unstable();
+            filter_slot_li.dedup();
+            if !filter_slot_li.is_empty() {
+              table_scan = table_scan.with_filter_slot_li(filter_slot_li);
+            }
+          }
+        }
+        Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
+          table_scan,
+        ))))))
+      }
+      PlanNode::SysViewScan(scan) => build_sys_scan_exec(SysScanCfg {
+        scan_id: id,
+        scan,
+        catalog_opt: catalog_opt.as_ref(),
+        view_li: &view_li,
+        auth: &auth,
+        sys_ctx: sys_ctx.as_ref(),
+        plan_rc: &plan_for_leaf,
+        param_owned: &param_owned,
+        sys_host: sys_host.clone(),
+      })
+      .map(|exec| Some(Box::new(exec))),
+      PlanNode::TableFunc(func) => {
+        let arg_li = extract_expr_ref_li(plan, func.arg_li.clone())?;
+        let slot = SlotValue {
+          param_li: param_owned.clone(),
+          sys_host: sys_host.clone(),
+          ..SlotValue::default()
+        };
+        let mut eval_arg_li = Vec::with_capacity(arg_li.len());
+        for expr in arg_li {
+          eval_arg_li.push(eval_expr(plan, expr, &[], &slot)?);
+        }
+        if func.func == TableFunc::ExtSrf {
+          let host = slot.sys_host.as_ref().ok_or(ExecError::Invalid(
+            "session context missing for extension set-returning function",
+          ))?;
+          let fname = func.ext_func_name.as_ref().map_or("", LocalHipStr::as_str);
+          let (func_def, raw_rows) = eval_plugin_srf(host, fname, &eval_arg_li)?;
+          let base_cols = func.col_len.max(1) as usize;
+          let col_cnt = if func.ordinality {
+            base_cols + 1
+          } else {
+            base_cols
+          };
+          let mut out_ty = vec![SqlType::Unknown; col_cnt];
+          for (i, ty) in out_ty.iter_mut().take(base_cols).enumerate() {
+            *ty = func_def
+              .out_col_li
+              .get(i)
+              .map_or(func_def.ret_ty, |(_, col_ty)| *col_ty);
+          }
+          if func.ordinality
+            && let Some(last) = out_ty.last_mut()
+          {
+            *last = SqlType::Int8;
+          }
+          let mut row_li = Vec::with_capacity(raw_rows.len());
+          for (row_idx, mut row) in raw_rows.into_iter().enumerate() {
+            while row.len() < base_cols {
+              row.push(OwnedDatum::Null);
+            }
+            for (col_idx, val) in row.iter().take(base_cols).enumerate() {
+              if out_ty[col_idx] == SqlType::Unknown
+                && let Some(ty) = val.as_datum().sql_type()
+              {
+                out_ty[col_idx] = ty;
+              }
+            }
+            if func.ordinality {
+              row.truncate(base_cols);
+              row.push(OwnedDatum::Int8(
+                i64::try_from(row_idx + 1).unwrap_or(i64::MAX),
+              ));
+            }
+            row_li.push(row);
+          }
+          return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
+            out_ty, row_li,
+          )))));
+        }
+        let col_li: Vec<Vec<OwnedDatum>> = match func.func {
+          TableFunc::GenerateSeries => vec![generate_series(&eval_arg_li)?],
+          TableFunc::Unnest | TableFunc::RowsFrom => {
+            eval_arg_li.iter().map(datum_element_li).collect()
+          }
+          TableFunc::ExtSrf => unreachable!(),
+        };
+        let row_cnt = col_li.iter().map(Vec::len).max().unwrap_or(0);
+        let col_cnt = (col_li.len() + usize::from(func.ordinality)).max(func.col_len as usize);
+        let mut row_li = Vec::with_capacity(row_cnt);
+        let mut out_ty = vec![SqlType::Unknown; col_cnt];
+        for row_idx in 0..row_cnt {
+          let mut row = Vec::with_capacity(col_cnt);
+          for (col_idx, col) in col_li.iter().enumerate() {
+            let val = col.get(row_idx).cloned().unwrap_or(OwnedDatum::Null);
+            if out_ty[col_idx] == SqlType::Unknown
+              && let Some(ty) = val.as_datum().sql_type()
+            {
+              out_ty[col_idx] = ty;
+            }
+            row.push(val);
+          }
+          if func.ordinality {
+            if let Some(ty_slot) = out_ty.get_mut(col_li.len()) {
+              *ty_slot = SqlType::Int8;
+            }
+            row.push(OwnedDatum::Int8(
+              i64::try_from(row_idx + 1).unwrap_or(i64::MAX),
+            ));
+          }
+          while row.len() < col_cnt {
+            row.push(OwnedDatum::Null);
+          }
+          row_li.push(row);
+        }
+        Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
+          out_ty, row_li,
+        )))))
+      }
+      PlanNode::ViewScan(view) => {
+        let Some(entry) = view_li
+          .iter()
+          .find(|item| item.meta.view_id == view.view_id)
+        else {
+          return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
+            Vec::new(),
+            Vec::new(),
+          )))));
+        };
+        let out_ty: Vec<SqlType> = entry.meta.col_li.iter().map(|col| col.sql_type).collect();
+        let mut base_exec = if entry.materialized
+          && let Some(backing_id) = entry.backing_table
+          && let Some(backing_meta) = table_map.get(&backing_id).cloned()
+        {
+          let store = TableStore::new(backing_meta.clone(), handle_col(&backing_meta))
+            .map_err(ExecError::Store)?;
+          let projection = store.full_projection();
+          let col_ty: Vec<SqlType> = projection
+            .iter()
+            .map(|cid| {
+              backing_meta
+                .column(*cid)
+                .map_or(SqlType::Unknown, |c| c.pg_type)
+            })
+            .collect();
+          PhysExec::Scan(Box::new(ScanExec::Table(TableScanExec::new(
+            store,
+            Rc::clone(&txn),
+            projection,
+            col_ty,
+          ))))
+        } else if !entry.query_sql.is_empty()
+          && let Some(catalog) = catalog_opt.as_ref()
+        {
+          let bind_ctx = BindContext::new(
+            auth.tenant_id,
+            auth.db_id,
+            auth.db_name.as_str(),
+            auth.role_name.as_str(),
+          );
+          let role_ctx = RoleContext {
+            role_id: auth.role_id,
+            is_superuser: auth.is_superuser,
+            bypass_rls: auth.bypass_rls,
+            scope: auth.scope,
+          };
+          let mut sub_plan = bind_sql(catalog, bind_ctx, role_ctx, &entry.query_sql)
+            .map_err(|_err| ExecError::Unsupported("view definition could not bind"))?;
+          let _ = prune_columns(&mut sub_plan);
+          let sub_rc = Rc::new(sub_plan);
+          let sub_leaf = build_sub_leaf(SubLeafCfg {
+            plan_rc: &sub_rc,
+            table_map: &table_map,
+            txn: Rc::clone(&txn),
+            catalog_opt: catalog_opt.as_ref(),
+            view_li: &view_li,
+            auth: &auth,
+            sys_ctx: sys_ctx.as_ref(),
+            param_owned: &param_owned,
+            sys_host: sys_host.clone(),
+          });
+          let mut compiler = Compiler::new_rc(sub_rc, sub_leaf).with_param_li(param_owned.clone());
+          if let Some(host) = sys_host.as_ref() {
+            compiler = compiler.with_sys_host(Rc::clone(host));
+          }
+          compiler.build_root()?
+        } else {
+          PhysExec::Values(ValuesExec::new(out_ty.clone(), Vec::new()))
+        };
+        if let Some(filter) = view.filter {
+          let schema = base_exec.schema().to_vec();
+          let pred = Predicate::Bound(ScalarExpr::Bound {
+            plan: Rc::clone(&plan_for_leaf),
+            expr: filter,
+            slot: SlotValue {
+              param_li: param_owned.clone(),
+              sys_host: sys_host.clone(),
+              ..SlotValue::default()
+            },
+          });
+          base_exec = PhysExec::Filter(FilterExec::new(Box::new(base_exec), pred, schema));
+        }
+        Ok(Some(Box::new(base_exec)))
+      }
+      _ => Ok(None),
+    }
+  }))
+}
+
+struct SubLeafCfg<'a> {
+  plan_rc: &'a Rc<PlanIr>,
+  table_map: &'a HashMap<TableId, TableMeta>,
+  txn: Rc<Mutex<SqlTxn>>,
+  catalog_opt: Option<&'a EmbedCatalog>,
+  view_li: &'a [ViewEntry],
+  auth: &'a SessionAuth,
+  sys_ctx: Option<&'a SysContext>,
+  param_owned: &'a [OwnedDatum],
+  sys_host: Option<Rc<SysEvalHost>>,
+}
+
+fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<LeafFn>> {
+  let table_map = cfg.table_map.clone();
+  let txn = cfg.txn;
+  let catalog_opt = cfg.catalog_opt.cloned();
+  let view_li = cfg.view_li.to_vec();
+  let auth = cfg.auth.clone();
+  let sys_ctx = cfg.sys_ctx.cloned();
+  let param_owned = cfg.param_owned.to_vec();
+  let plan_for_leaf = Rc::clone(cfg.plan_rc);
+  let sys_host = cfg.sys_host;
+  Rc::new(RefCell::new(move |plan: &PlanRef<'_>, id: PlanId| {
+    let Some(node) = plan.node(id) else {
+      return Ok(None);
+    };
+    match node {
+      PlanNode::Scan(scan) => {
+        let Some(meta) = table_map.get(&scan.table_id).cloned() else {
+          return Err(ExecError::Invalid("scanned relation is not in catalog"));
+        };
+        let handle = handle_col(&meta);
+        let store = TableStore::new(meta.clone(), handle).map_err(ExecError::Store)?;
+        let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
+        let mut out_ty: Vec<SqlType> = projection
+          .iter()
+          .map(|cid| {
+            meta
+              .column(*cid)
+              .map_or(SqlType::Unknown, |col| col.pg_type)
+          })
+          .collect();
+        for sys in &scan.sys_col_li {
+          out_ty.push(sys.sql_type());
+        }
+        let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
+          .with_sys_col_li(scan.sys_col_li.clone());
+        if let Some(used_slot_li) = compute_scan_used_slots(
+          plan,
+          id,
+          projection.len().saturating_add(scan.sys_col_li.len()),
+        ) && used_slot_li.len() < projection.len().saturating_add(scan.sys_col_li.len())
+        {
+          table_scan = table_scan.with_decode_slot_li(used_slot_li);
+        }
+        if let Some(expr) = scan.filter {
+          table_scan = table_scan.with_residual(Predicate::Bound(ScalarExpr::Bound {
+            plan: Rc::clone(&plan_for_leaf),
+            expr,
+            slot: SlotValue {
+              param_li: param_owned.clone(),
+              sys_host: sys_host.clone(),
+              ..SlotValue::default()
+            },
+          }));
+        }
+        Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
+          table_scan,
+        ))))))
+      }
+      PlanNode::SysViewScan(scan) => build_sys_scan_exec(SysScanCfg {
+        scan_id: id,
+        scan,
+        catalog_opt: catalog_opt.as_ref(),
+        view_li: &view_li,
+        auth: &auth,
+        sys_ctx: sys_ctx.as_ref(),
+        plan_rc: &plan_for_leaf,
+        param_owned: &param_owned,
+        sys_host: sys_host.clone(),
+      })
+      .map(|exec| Some(Box::new(exec))),
+      _ => Ok(None),
+    }
+  }))
+}
+
+struct SysScanCfg<'a> {
+  scan_id: PlanId,
+  scan: &'a SysViewScanNode,
+  catalog_opt: Option<&'a EmbedCatalog>,
+  view_li: &'a [ViewEntry],
+  auth: &'a SessionAuth,
+  sys_ctx: Option<&'a SysContext>,
+  plan_rc: &'a Rc<PlanIr>,
+  param_owned: &'a [OwnedDatum],
+  sys_host: Option<Rc<SysEvalHost>>,
+}
+
+fn expr_has_column(ir: &anydb_expr::ExprIr<'_>, id: ExprId) -> bool {
+  let Some(node) = ir.node(id) else {
+    return false;
+  };
+  match node {
+    ExprNode::Column(_) => true,
+    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+      expr_has_column(ir, *arg)
+    }
+    ExprNode::Binary { left, right, .. }
+    | ExprNode::And(left, right)
+    | ExprNode::Or(left, right)
+    | ExprNode::IsDistinct { left, right, .. }
+    | ExprNode::NullIf(left, right) => expr_has_column(ir, *left) || expr_has_column(ir, *right),
+    ExprNode::Case { when_li, default } => {
+      ir.arg_slice(when_li.clone())
+        .is_some_and(|arg_li| arg_li.iter().any(|child| expr_has_column(ir, *child)))
+        || expr_has_column(ir, *default)
+    }
+    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => ir
+      .arg_slice(range.clone())
+      .is_some_and(|arg_li| arg_li.iter().any(|child| expr_has_column(ir, *child))),
+    _ => false,
+  }
+}
+
+fn is_attrelid_col(ir: &ExprIr<'_>, mut expr_id: ExprId) -> bool {
+  while let Some(node) = ir.node(expr_id) {
+    match node {
+      ExprNode::Column(0) => return true,
+      ExprNode::Cast {
+        arg,
+        to:
+          SqlType::Oid
+          | SqlType::Regclass
+          | SqlType::Int4
+          | SqlType::Int8
+          | SqlType::Uint4
+          | SqlType::Uint8,
+      } => expr_id = *arg,
+      _ => return false,
+    }
+  }
+  false
+}
+
+fn collect_scan_pred_li(
+  plan: &PlanRef<'_>,
+  scan_id: PlanId,
+  scan_filter: Option<ExprId>,
+) -> Vec<ExprId> {
+  let mut pred_li = Vec::new();
+  if let Some(filter) = scan_filter {
+    pred_li.push(filter);
+  }
+  for node in plan.node_li {
+    if let PlanNode::Filter { input, pred } = node
+      && *input == scan_id
+    {
+      pred_li.push(*pred);
+    }
+  }
+  pred_li
+}
+
+fn collect_conjunct_li(ir: &ExprIr<'_>, pred_li: &[ExprId]) -> Vec<ExprId> {
+  let mut out = Vec::new();
+  let mut stack: Vec<ExprId> = pred_li.iter().copied().rev().collect();
+  while let Some(id) = stack.pop() {
+    match ir.node(id) {
+      Some(ExprNode::And(left, right)) => {
+        stack.push(*right);
+        stack.push(*left);
+      }
+      Some(_) => out.push(id),
+      None => {}
+    }
+  }
+  out
+}
+
+fn extract_sys_attrelid(
+  plan: &PlanRef<'_>,
+  scan_id: PlanId,
+  scan_filter: Option<ExprId>,
+  slot: &SlotValue,
+) -> Option<u32> {
+  let pred_li = collect_scan_pred_li(plan, scan_id, scan_filter);
+  for expr_id in collect_conjunct_li(&plan.expr, &pred_li) {
+    let Some(ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left,
+      right,
+    }) = plan.expr.node(expr_id)
+    else {
+      continue;
+    };
+    let val_expr = if is_attrelid_col(&plan.expr, *left) {
+      *right
+    } else if is_attrelid_col(&plan.expr, *right) {
+      *left
+    } else {
+      continue;
+    };
+    if expr_has_column(&plan.expr, val_expr) {
+      continue;
+    }
+    let Ok(datum) = eval_expr(plan, val_expr, &[], slot) else {
+      continue;
+    };
+    match datum {
+      OwnedDatum::Oid(oid) => return Some(oid),
+      OwnedDatum::Int4(v) if v >= 0 => return u32::try_from(v).ok(),
+      OwnedDatum::Int8(v) if v >= 0 => return u32::try_from(v).ok(),
+      _ => {}
+    }
+  }
+  None
+}
+
+fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
+  let Some(spec) = relation_by_oid(cfg.scan.view_oid) else {
+    return Err(ExecError::Invalid("virtual relation is not registered"));
+  };
+  let catalog = cfg
+    .catalog_opt
+    .ok_or(ExecError::Invalid("catalog snapshot is missing"))?;
+  let mut source = cfg.sys_host.as_ref().map_or_else(
+    || {
+      let mut s = SnapshotSource::new(
+        cfg.auth.tenant_id,
+        catalog.db_li.clone(),
+        catalog.schema_li.clone(),
+        catalog.table_li.clone(),
+        catalog.view_li.clone(),
+        catalog.sequence_li.clone(),
+      );
+      for view in cfg.view_li {
+        s = s.with_view_definition(view.meta.view_id, view.query_sql.clone());
+      }
+      s
+    },
+    |host| host.source.clone(),
+  );
+  if cfg.sys_host.is_none() {
+    for view in cfg.view_li {
+      source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
+    }
+  }
+  let lookup = if cfg.scan.view_oid == 1_249 {
+    let plan_ref = PlanIr::as_ref(cfg.plan_rc);
+    let eval_slot = SlotValue {
+      param_li: cfg.param_owned.to_vec(),
+      sys_host: cfg.sys_host.clone(),
+      ..SlotValue::default()
+    };
+    extract_sys_attrelid(&plan_ref, cfg.scan_id, cfg.scan.filter, &eval_slot)
+      .map_or_else(Lookup::none, Lookup::by_attrelid)
+  } else {
+    Lookup::none()
+  };
+  let sys_ctx = cfg
+    .sys_ctx
+    .ok_or(ExecError::Invalid("system context is missing"))?;
+  let out_ty: Vec<SqlType> = spec.col_li.iter().map(|col| col.sql_type).collect();
+  let scan_exec = SysScanExec::new(cfg.scan.view_oid, &source, sys_ctx, lookup, out_ty.clone())?;
+  let mut exec = PhysExec::Scan(Box::new(ScanExec::Virtual(scan_exec)));
+  if let Some(filter) = cfg.scan.filter {
+    let pred = Predicate::Bound(ScalarExpr::Bound {
+      plan: Rc::clone(cfg.plan_rc),
+      expr: filter,
+      slot: SlotValue {
+        param_li: cfg.param_owned.to_vec(),
+        sys_host: cfg.sys_host,
+        ..SlotValue::default()
+      },
+    });
+    exec = PhysExec::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
+  }
+  Ok(exec)
+}
+
+fn dag_read_mode(read: ReadStrategy) -> ReadMode {
+  if !matches!(read.stale_read, StaleRead::None) {
+    ReadMode::StaleRead
+  } else if read.rc_check_ts {
+    ReadMode::RcCheckTs
+  } else if matches!(
+    read.replica_read,
+    ReplicaRead::Follower | ReplicaRead::LeaderAndFollower | ReplicaRead::Learner
+  ) {
+    ReadMode::Follower
+  } else {
+    ReadMode::Leader
+  }
+}
+
+/// Inputs used to assemble a [`PointGetExec`] scan node.
+struct PointGetSpec {
+  store: TableStore,
+  txn: Rc<Mutex<SqlTxn>>,
+  handle_li: Vec<Handle>,
+  projection: Vec<ColId>,
+  out_ty: Vec<SqlType>,
+  sys_col_li: Vec<SystemColumn>,
+  residual: Option<Predicate>,
+  lock: Option<(StoreLockStrength, LockWaitPolicy)>,
+}
+
+/// Builds a [`PointGetExec`] boxed operator with optional residual filter and row locks.
+fn build_point_get_exec(spec: PointGetSpec) -> Box<PhysExec> {
+  let mut point = PointGetExec::new(
+    spec.store,
+    spec.txn,
+    spec.handle_li,
+    spec.projection,
+    spec.out_ty,
+  )
+  .with_sys_col_li(spec.sys_col_li);
+  if let Some(pred) = spec.residual {
+    point = point.with_residual(pred);
+  }
+  if let Some((strength, policy)) = spec.lock {
+    point = point.with_lock(strength, policy);
+  }
+  Box::new(PhysExec::Scan(Box::new(ScanExec::Point(point))))
+}
+
+/// Extracts candidate row handles from any `tsvector @@ tsquery` predicate matching a GIN index.
+fn extract_gin_handle_li(
+  plan: &PlanRef<'_>,
+  pred_li: &[ExprId],
+  table: &TableMeta,
+  opt: (&[ColId], &Tier2State, &SlotValue),
+) -> Option<Vec<Handle>> {
+  let (projection, tier2, eval_slot) = opt;
+  let mut stack: Vec<ExprId> = pred_li.iter().copied().rev().collect();
+  while let Some(id) = stack.pop() {
+    let node = plan.expr.node(id)?;
+    match node {
+      ExprNode::And(left, right) => {
+        stack.push(*right);
+        stack.push(*left);
+      }
+      ExprNode::FuncCall {
+        id: FuncId::TsvectorMatch,
+        arg_li,
+      } => {
+        let Some(arg_slice) = plan.expr.arg_slice(arg_li.clone()) else {
+          continue;
+        };
+        let [vec_expr, query_expr] = arg_slice else {
+          continue;
+        };
+        let Some((col_slot, req_cfg)) = tsvector_col_slot(plan, *vec_expr, eval_slot) else {
+          continue;
+        };
+        let Some(col_id) = resolve_col_id(
+          col_slot,
+          table,
+          (!projection.is_empty()).then_some(projection),
+        ) else {
+          continue;
+        };
+        let Some(query) = extract_ts_query(plan, *query_expr, eval_slot) else {
+          continue;
+        };
+        if let Some(Ok(handle_li)) =
+          tier2.gin_search_cfg(table.table_id.get(), col_id, req_cfg, &query)
+        {
+          return Some(handle_li);
+        }
+      }
+      _ => {}
+    }
+  }
+  None
+}
+
+/// Resolves the target column slot and optional text-search config from a `tsvector` expression.
+fn tsvector_col_slot(
+  plan: &PlanRef<'_>,
+  mut expr: ExprId,
+  eval_slot: &SlotValue,
+) -> Option<(u32, Option<TsConfig>)> {
+  while let Some(ExprNode::Cast { arg, to }) = plan.expr.node(expr) {
+    if matches!(to, SqlType::Text | SqlType::TsVector) {
+      expr = *arg;
+    } else {
+      break;
+    }
+  }
+  match plan.expr.node(expr)? {
+    ExprNode::Column(slot) if plan.expr_ty(expr).sql_type == SqlType::TsVector => {
+      Some((*slot, None))
+    }
+    ExprNode::FuncCall {
+      id: FuncId::ToTsvector,
+      arg_li,
+    } => {
+      let sliced_arg_li = plan.expr.arg_slice(arg_li.clone())?;
+      let (cfg_opt, mut col_expr) = match sliced_arg_li {
+        [single] => (Some(TsConfig::Auto), *single),
+        [cfg_expr, doc] => {
+          let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot)?;
+          (Some(TsConfig::from_name(&cfg_name)?), *doc)
+        }
+        _ => return None,
+      };
+      while let Some(ExprNode::Cast { arg, to }) = plan.expr.node(col_expr) {
+        if matches!(
+          to,
+          SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar
+        ) {
+          col_expr = *arg;
+        } else {
+          break;
+        }
+      }
+      match plan.expr.node(col_expr)? {
+        ExprNode::Column(slot) => Some((*slot, cfg_opt)),
+        _ => None,
+      }
+    }
+    _ => None,
+  }
+}
+
+/// Extracts a constant [`TsQuery`] and its tokenizer config from a query-builder function call.
+fn extract_ts_query(plan: &PlanRef<'_>, expr: ExprId, eval_slot: &SlotValue) -> Option<TsQuery> {
+  let ExprNode::FuncCall { id: func, arg_li } = plan.expr.node(expr)? else {
+    return None;
+  };
+  let sliced_arg_li = plan.expr.arg_slice(arg_li.clone())?;
+  let (cfg, raw) = match sliced_arg_li {
+    [doc] => (TsConfig::Auto, eval_const_text(plan, *doc, eval_slot)?),
+    [cfg_expr, doc] => {
+      let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot)?;
+      (
+        TsConfig::from_name(&cfg_name)?,
+        eval_const_text(plan, *doc, eval_slot)?,
+      )
+    }
+    _ => return None,
+  };
+  match func {
+    FuncId::ToTsquery => to_tsquery(&raw, cfg).ok(),
+    FuncId::PlaintoTsquery => Some(plainto_tsquery(&raw, cfg)),
+    FuncId::PhrasetoTsquery => Some(phraseto_tsquery(&raw, cfg)),
+    FuncId::WebsearchToTsquery => Some(websearch_to_tsquery(&raw, cfg)),
+    _ => None,
+  }
+}
+
+fn eval_slot_val(param_li: &[OwnedDatum], sys_host: &Option<Rc<SysEvalHost>>) -> SlotValue {
+  SlotValue {
+    param_li: param_li.to_vec(),
+    sys_host: sys_host.clone(),
+    ..SlotValue::default()
+  }
+}
+
+#[derive(Default)]
+struct ScanPredContext {
+  eq_li: Vec<(ColId, OwnedDatum)>,
+  range_li: Vec<(ColId, BinaryOp, OwnedDatum)>,
+  in_eq_li: Vec<(ColId, Vec<OwnedDatum>)>,
+  direct_pred_li: Vec<ExprId>,
+  crossed_join: bool,
+}
+
+#[derive(Default)]
+struct RangeLimitHint {
+  start: Option<Vec<u8>>,
+  stop: Option<Vec<u8>>,
+  range_li: TableRangeLi,
+  limit: Option<u32>,
+  reverse: bool,
+  eq_prefix_len: usize,
+  has_range: bool,
+  matches_sort: bool,
+}
+
+struct SecondaryIndexPick {
+  index: IndexMeta,
+  start: Vec<u8>,
+  stop: Vec<u8>,
+  reverse: bool,
+  limit: Option<u32>,
+}
+
+pub(crate) struct DmlSecondaryIndex {
+  pub index: IndexMeta,
+  pub start: Vec<u8>,
+  pub stop: Vec<u8>,
+}
+
+fn prefix_next(bytes: &[u8]) -> Option<Vec<u8>> {
+  let pos = bytes.iter().rposition(|&b| b < 0xff)?;
+  let mut out = bytes[..=pos].to_vec();
+  out[pos] = out[pos].saturating_add(1);
+  Some(out)
+}
+
+fn is_plain_btree_index(index: &IndexMeta) -> bool {
+  index.state.is_public()
+    && index.pred_raw.is_none()
+    && index.expr_raw.is_none()
+    && index.key_attr_li.iter().all(IndexKeyAttr::is_default)
+    && !index.key_col_li.is_empty()
+}
+
+fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> Option<usize> {
+  match plan.node(id)? {
+    PlanNode::SingleRow => Some(0),
+    PlanNode::Scan(scan) => {
+      Some((scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len())
+    }
+    PlanNode::IndexScan(scan) => Some((scan.col_li.end - scan.col_li.start) as usize),
+    PlanNode::Values(vals) => Some(vals.col_len as usize),
+    PlanNode::TableFunc(tf) => Some(tf.col_len as usize),
+    PlanNode::Filter { input, .. }
+    | PlanNode::Limit { input, .. }
+    | PlanNode::Distinct { input, .. }
+    | PlanNode::Sort { input, .. }
+    | PlanNode::Lateral { input, .. }
+    | PlanNode::CteRef(input) => plan_node_width(plan, *input),
+    PlanNode::Project { item_li, .. } => Some((item_li.end - item_li.start) as usize),
+    PlanNode::Aggregate(agg) => Some(
+      (agg.group_li.end - agg.group_li.start) as usize
+        + (agg.agg_li.end - agg.agg_li.start) as usize,
+    ),
+    PlanNode::Window(win) => {
+      Some(win.input_col_len as usize + (win.window_li.end - win.window_li.start) as usize)
+    }
+    PlanNode::Join(join) => {
+      Some(plan_node_width(plan, join.left)? + plan_node_width(plan, join.right)?)
+    }
+    PlanNode::SetOp { left, .. } => plan_node_width(plan, *left),
+    PlanNode::ViewScan(_)
+    | PlanNode::SysViewScan(_)
+    | PlanNode::Insert(_)
+    | PlanNode::Update(_)
+    | PlanNode::Delete(_)
+    | PlanNode::Merge(_)
+    | PlanNode::Copy(_)
+    | PlanNode::Ddl(_)
+    | PlanNode::Explain(_) => None,
+  }
+}
+
+fn same_type_family(left: SqlType, right: SqlType) -> bool {
+  if left == right {
+    return true;
+  }
+  let int_pair = matches!(
+    left,
+    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8
+  ) && matches!(
+    right,
+    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8
+  );
+  let text_pair = matches!(left, SqlType::Text | SqlType::Varchar | SqlType::Char)
+    && matches!(right, SqlType::Text | SqlType::Varchar | SqlType::Char);
+  int_pair || text_pair
+}
+
+fn unwrap_same_family_slot(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<(usize, SqlType)> {
+  while let Some(node) = plan.expr.node(expr) {
+    match node {
+      ExprNode::Column(slot) => return Some((*slot as usize, plan.expr_ty(expr).sql_type)),
+      ExprNode::Cast { arg, to } => {
+        let from_ty = plan.expr_ty(*arg).sql_type;
+        if same_type_family(from_ty, *to) {
+          expr = *arg;
+        } else {
+          return None;
+        }
+      }
+      _ => return None,
+    }
+  }
+  None
+}
+
+const fn flip_range_op(op: BinaryOp) -> BinaryOp {
+  match op {
+    BinaryOp::Lt => BinaryOp::Gt,
+    BinaryOp::Le => BinaryOp::Ge,
+    BinaryOp::Gt => BinaryOp::Lt,
+    BinaryOp::Ge => BinaryOp::Le,
+    other => other,
+  }
+}
+
+fn collect_single_col_or_eq(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  slot_offset: usize,
+  eval_slot: &SlotValue,
+) -> Option<(usize, Vec<OwnedDatum>)> {
+  let disjunct_li = collect_disjunct_li(&plan.expr, expr);
+  if disjunct_li.len() < 2 || disjunct_li.len() > 64 {
+    return None;
+  }
+  let mut target_slot: Option<usize> = None;
+  let mut val_li = Vec::with_capacity(disjunct_li.len());
+  for branch in disjunct_li {
+    let Some(ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left,
+      right,
+    }) = plan.expr.node(branch)
+    else {
+      return None;
+    };
+    let (slot_idx, val_expr) = if let Some((s, _)) = unwrap_same_family_slot(plan, *left) {
+      (s + slot_offset, *right)
+    } else if let Some((s, _)) = unwrap_same_family_slot(plan, *right) {
+      (s + slot_offset, *left)
+    } else {
+      return None;
+    };
+    if expr_has_column(&plan.expr, val_expr) {
+      return None;
+    }
+    let val = eval_expr(plan, val_expr, &[], eval_slot).ok()?;
+    if val.is_null() {
+      return None;
+    }
+    match target_slot {
+      Some(prev) if prev != slot_idx => return None,
+      Some(_) => {}
+      None => target_slot = Some(slot_idx),
+    }
+    val_li.push(val);
+  }
+  target_slot.map(|s| (s, val_li))
+}
+
+fn collect_scan_context_preds(
+  plan: &PlanRef<'_>,
+  scan_id: PlanId,
+  scan_filter: Option<ExprId>,
+  meta: &TableMeta,
+  projection: &[ColId],
+  slot: &SlotValue,
+) -> ScanPredContext {
+  let mut frames: Vec<(Vec<ExprId>, usize)> = Vec::new();
+  let mut direct_pred_li = Vec::new();
+  if let Some(f) = scan_filter {
+    frames.push((vec![f], 0));
+    direct_pred_li.push(f);
+  }
+  let mut cur = scan_id;
+  let mut cur_offset = 0usize;
+  let mut crossed_join = false;
+  while let Some(parent_id) = unique_plan_parent(plan, cur) {
+    match plan.node(parent_id) {
+      Some(PlanNode::Filter { pred, .. }) => {
+        if cur == scan_id {
+          direct_pred_li.push(*pred);
+        }
+        frames.push((vec![*pred], cur_offset));
+        cur = parent_id;
+      }
+      Some(PlanNode::Join(join))
+        if matches!(join.kind, AstJoinKind::Inner | AstJoinKind::Cross)
+          && !matches!(plan.node(join.right), Some(PlanNode::Lateral { .. })) =>
+      {
+        if join.right == cur {
+          let Some(left_len) = plan_node_width(plan, join.left) else {
+            break;
+          };
+          cur_offset = cur_offset.saturating_add(left_len);
+        }
+        if let Some(on) = join.on {
+          frames.push((vec![on], cur_offset));
+        }
+        crossed_join = true;
+        cur = parent_id;
+      }
+      _ => break,
+    }
+  }
+  let top_offset = cur_offset;
+  let scan_width = projection.len();
+  let mut const_map: HashMap<usize, OwnedDatum> = HashMap::new();
+  let mut eq_pairs: Vec<(usize, usize)> = Vec::new();
+  let mut top_ranges: Vec<(usize, BinaryOp, OwnedDatum)> = Vec::new();
+  let mut top_in_li: Vec<(usize, Vec<OwnedDatum>)> = Vec::new();
+
+  for (root_li, offset_at_node) in frames {
+    let shift = top_offset.saturating_sub(offset_at_node);
+    for expr in collect_conjunct_li(&plan.expr, &root_li) {
+      if matches!(plan.expr.node(expr), Some(ExprNode::Or(..))) {
+        if let Some((slot_idx, vals)) = collect_single_col_or_eq(plan, expr, shift, slot) {
+          top_in_li.push((slot_idx, vals));
+        }
+        continue;
+      }
+      let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(expr) else {
+        continue;
+      };
+      if *op == BinaryOp::Eq
+        && let Some((ls, lt)) = unwrap_same_family_slot(plan, *left)
+        && let Some((rs, rt)) = unwrap_same_family_slot(plan, *right)
+        && same_type_family(lt, rt)
+      {
+        let a = ls + shift;
+        let b = rs + shift;
+        if a != b {
+          eq_pairs.push((a, b));
+        }
+        continue;
+      }
+      let (norm_op, s_opt, val_expr) = if let Some((s, _)) = unwrap_same_family_slot(plan, *left) {
+        (*op, Some(s + shift), *right)
+      } else if let Some((s, _)) = unwrap_same_family_slot(plan, *right) {
+        (flip_range_op(*op), Some(s + shift), *left)
+      } else {
+        (BinaryOp::Eq, None, *left)
+      };
+      let Some(target_slot) = s_opt else {
+        continue;
+      };
+      if !matches!(
+        norm_op,
+        BinaryOp::Eq | BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt
+      ) || expr_has_column(&plan.expr, val_expr)
+      {
+        continue;
+      }
+      let Ok(val) = eval_expr(plan, val_expr, &[], slot) else {
+        continue;
+      };
+      if val.is_null() {
+        continue;
+      }
+      if norm_op == BinaryOp::Eq {
+        const_map.entry(target_slot).or_insert(val);
+      } else {
+        top_ranges.push((target_slot, norm_op, val));
+      }
+    }
+  }
+
+  let mut changed = true;
+  while changed {
+    changed = false;
+    for &(a, b) in &eq_pairs {
+      if !const_map.contains_key(&a)
+        && let Some(v) = const_map.get(&b).cloned()
+      {
+        const_map.insert(a, v);
+        changed = true;
+      }
+      if !const_map.contains_key(&b)
+        && let Some(v) = const_map.get(&a).cloned()
+      {
+        const_map.insert(b, v);
+        changed = true;
+      }
+    }
+  }
+
+  let map_local = |top_slot: usize| -> Option<ColId> {
+    let local = top_slot.checked_sub(top_offset)?;
+    if local >= scan_width {
+      return None;
+    }
+    resolve_col_id(local as u32, meta, Some(projection))
+  };
+
+  let mut eq_li = Vec::new();
+  for (s, val) in const_map {
+    if let Some(cid) = map_local(s)
+      && !eq_li.iter().any(|(existing, _)| *existing == cid)
+    {
+      eq_li.push((cid, val));
+    }
+  }
+  let mut range_li = Vec::new();
+  for (s, op, val) in top_ranges {
+    if let Some(cid) = map_local(s) {
+      range_li.push((cid, op, val));
+    }
+  }
+  let mut in_eq_li = Vec::new();
+  for (s, vals) in top_in_li {
+    if let Some(cid) = map_local(s) {
+      in_eq_li.push((cid, vals));
+    }
+  }
+
+  ScanPredContext {
+    eq_li,
+    range_li,
+    in_eq_li,
+    direct_pred_li,
+    crossed_join,
+  }
+}
+
+fn eval_const_text(plan: &PlanRef<'_>, expr: ExprId, slot: &SlotValue) -> Option<String> {
+  if expr_has_column(&plan.expr, expr) {
+    return None;
+  }
+  let datum = eval_expr(plan, expr, &[], slot).ok()?;
+  match datum {
+    OwnedDatum::Text(s) => Some(s.as_str().to_owned()),
+    _ => None,
+  }
+}
+
+fn active_col_at(meta: &TableMeta, slot_idx: u32) -> Option<ColId> {
+  meta
+    .column_li
+    .iter()
+    .filter(|col| !col.dropped)
+    .nth(slot_idx as usize)
+    .map(|col| col.col_id)
+}
+
+fn resolve_col_id(slot_idx: u32, meta: &TableMeta, projection: Option<&[ColId]>) -> Option<ColId> {
+  match projection {
+    Some(proj) => proj.get(slot_idx as usize).copied(),
+    None => active_col_at(meta, slot_idx),
+  }
+}
+
+fn unwrap_same_family_col(
+  plan: &PlanRef<'_>,
+  mut expr: ExprId,
+  meta: &TableMeta,
+  projection: Option<&[ColId]>,
+) -> Option<ColId> {
+  while let Some(node) = plan.expr.node(expr) {
+    match node {
+      ExprNode::Column(slot) => return resolve_col_id(*slot, meta, projection),
+      ExprNode::Cast { arg, to } => {
+        let from_ty = plan.expr_ty(*arg).sql_type;
+        let same_int = matches!(
+          from_ty,
+          SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
+        ) && matches!(
+          to,
+          SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
+        );
+        let same_text = matches!(from_ty, SqlType::Text | SqlType::Varchar | SqlType::Char)
+          && matches!(to, SqlType::Text | SqlType::Varchar | SqlType::Char);
+        if same_int || same_text {
+          expr = *arg;
+        } else {
+          return None;
+        }
+      }
+      _ => return None,
+    }
+  }
+  None
+}
+
+const MAX_POINT_GET_KEY_CNT: usize = 1024;
+
+fn collect_disjunct_li(ir: &ExprIr<'_>, expr: ExprId) -> Vec<ExprId> {
+  let mut out = Vec::new();
+  let mut stack = vec![expr];
+  while let Some(id) = stack.pop() {
+    match ir.node(id) {
+      Some(ExprNode::Or(left, right)) => {
+        stack.push(*right);
+        stack.push(*left);
+      }
+      Some(_) => out.push(id),
+      None => {}
+    }
+  }
+  out
+}
+
+struct PkBranchCtx<'a> {
+  plan: &'a PlanRef<'a>,
+  meta: &'a TableMeta,
+  projection: Option<&'a [ColId]>,
+  slot: &'a SlotValue,
+  pk_li: &'a [ColId],
+}
+
+fn collect_pk_handle_branches(
+  ctx: &PkBranchCtx<'_>,
+  pred_li: &[ExprId],
+  prefix_eq_li: &[(ColId, OwnedDatum)],
+  out_li: &mut Vec<Handle>,
+) -> bool {
+  let PkBranchCtx {
+    plan,
+    meta,
+    projection,
+    slot,
+    pk_li,
+  } = *ctx;
+  let mut eq_li = prefix_eq_li.to_vec();
+  let mut or_li = Vec::new();
+  for expr in collect_conjunct_li(&plan.expr, pred_li) {
+    if matches!(plan.expr.node(expr), Some(ExprNode::Or(..))) {
+      or_li.push(expr);
+      continue;
+    }
+    let Some(ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left,
+      right,
+    }) = plan.expr.node(expr)
+    else {
+      continue;
+    };
+    let (cid, val_expr) = if let Some(cid) = unwrap_same_family_col(plan, *left, meta, projection) {
+      (cid, *right)
+    } else if let Some(cid) = unwrap_same_family_col(plan, *right, meta, projection) {
+      (cid, *left)
+    } else {
+      continue;
+    };
+    if !pk_li.contains(&cid)
+      || eq_li.iter().any(|(existing, _)| *existing == cid)
+      || expr_has_column(&plan.expr, val_expr)
+    {
+      continue;
+    }
+    let Ok(val) = eval_expr(plan, val_expr, &[], slot) else {
+      continue;
+    };
+    if !val.is_null() {
+      eq_li.push((cid, val));
+    }
+  }
+  if pk_li
+    .iter()
+    .all(|pk| eq_li.iter().any(|(cid, _)| cid == pk))
+  {
+    if out_li.len() >= MAX_POINT_GET_KEY_CNT {
+      return false;
+    }
+    let Some(handle) = encode_pk_handle(meta, &eq_li) else {
+      return false;
+    };
+    out_li.push(handle);
+    return true;
+  }
+  for or_expr in or_li {
+    let branch_li = collect_disjunct_li(&plan.expr, or_expr);
+    let mut local_li = Vec::with_capacity(branch_li.len());
+    let mut ok = !branch_li.is_empty();
+    for branch in branch_li {
+      if !collect_pk_handle_branches(ctx, &[branch], &eq_li, &mut local_li)
+        || out_li.len().saturating_add(local_li.len()) > MAX_POINT_GET_KEY_CNT
+      {
+        ok = false;
+        break;
+      }
+    }
+    if ok {
+      out_li.extend(local_li);
+      return true;
+    }
+  }
+  false
+}
+
+/// Extracts exact single-column or composite primary-key [`Handle`]s from `AND`/`OR` PK equalities.
+pub(crate) fn extract_pk_point_handle_li(
+  plan: &PlanRef<'_>,
+  pred_li: &[ExprId],
+  meta: &TableMeta,
+  projection: Option<&[ColId]>,
+  slot: &SlotValue,
+) -> Option<Vec<Handle>> {
+  extract_pk_point_handle_li_with_prefix(plan, pred_li, meta, projection, slot, &[])
+}
+
+fn extract_pk_point_handle_li_with_prefix(
+  plan: &PlanRef<'_>,
+  pred_li: &[ExprId],
+  meta: &TableMeta,
+  projection: Option<&[ColId]>,
+  slot: &SlotValue,
+  prefix_eq_li: &[(ColId, OwnedDatum)],
+) -> Option<Vec<Handle>> {
+  let pk_li = pk_col_li(meta)?;
+  let ctx = PkBranchCtx {
+    plan,
+    meta,
+    projection,
+    slot,
+    pk_li,
+  };
+  let filtered_prefix: Vec<(ColId, OwnedDatum)> = prefix_eq_li
+    .iter()
+    .filter(|(cid, _)| pk_li.contains(cid))
+    .cloned()
+    .collect();
+  let mut handle_li = Vec::new();
+  if !collect_pk_handle_branches(&ctx, pred_li, &filtered_prefix, &mut handle_li)
+    || handle_li.is_empty()
+  {
+    return None;
+  }
+  if handle_li.len() > 1 {
+    let mut seen = HashSet::with_capacity(handle_li.len());
+    handle_li.retain(|handle| seen.insert(handle.clone()));
+  }
+  Some(handle_li)
+}
+
+fn datum_to_i64(val: &OwnedDatum) -> Option<i64> {
+  match val {
+    OwnedDatum::Int2(v) => Some(i64::from(*v)),
+    OwnedDatum::Int4(v) => Some(i64::from(*v)),
+    OwnedDatum::Int8(v) => Some(*v),
+    _ => None,
+  }
+}
+
+fn node_consumer_li(plan: &PlanRef<'_>, target: PlanId) -> Vec<PlanId> {
+  let mut out = Vec::new();
+  for (idx, node) in plan.node_li.iter().enumerate() {
+    let uses = match node {
+      PlanNode::Filter { input, .. }
+      | PlanNode::Project { input, .. }
+      | PlanNode::Sort { input, .. }
+      | PlanNode::Limit { input, .. }
+      | PlanNode::Distinct { input, .. }
+      | PlanNode::Lateral { input, .. }
+      | PlanNode::CteRef(input) => *input == target,
+      PlanNode::Aggregate(agg) => agg.input == target,
+      PlanNode::Window(win) => win.input == target,
+      PlanNode::Join(join) => join.left == target || join.right == target,
+      PlanNode::SetOp { left, right, .. } => *left == target || *right == target,
+      _ => false,
+    };
+    if uses && let Ok(idx_u32) = u32::try_from(idx) {
+      out.push(PlanId(idx_u32));
+    }
+  }
+  out
+}
+
+fn compile_dag_selection(
+  plan: &PlanRef<'_>,
+  scan_filter: Option<ExprId>,
+  meta: &TableMeta,
+  projection: &[ColId],
+) -> Option<Vec<Expr>> {
+  let Some(filter) = scan_filter else {
+    return Some(Vec::new());
+  };
+  let col_hint_li: Vec<ColumnHint> = projection
+    .iter()
+    .map(|cid| {
+      let ty = meta
+        .column(*cid)
+        .map_or(SqlType::Unknown, |col| col.pg_type);
+      ColumnHint::new(ty)
+    })
+    .collect();
+  let schema = SchemaHint::new(&col_hint_li, &[]);
+  let conjunct_li = collect_conjunct_li(&plan.expr, &[filter]);
+  let mut compiled_li = Vec::with_capacity(conjunct_li.len());
+  for conjunct in conjunct_li {
+    compiled_li.push(compile_expr_ir(&plan.expr, conjunct, &schema).ok()?);
+  }
+  Some(compiled_li)
+}
+
+fn find_safe_limit_direct_over_scan(
+  plan: &PlanRef<'_>,
+  scan_id: PlanId,
+  slot: &SlotValue,
+) -> Option<u32> {
+  let mut cur = scan_id;
+  loop {
+    let consumer_li = node_consumer_li(plan, cur);
+    let [next_id] = consumer_li.as_slice() else {
+      return None;
+    };
+    match plan.node(*next_id)? {
+      PlanNode::Project { .. } => cur = *next_id,
+      PlanNode::Limit { limit, offset, .. } => {
+        if offset.is_some() {
+          return None;
+        }
+        let lim_expr = (*limit)?;
+        let lim_val = eval_expr(plan, lim_expr, &[], slot).ok()?;
+        let lim_i64 = datum_to_i64(&lim_val)?;
+        if lim_i64 < 0 {
+          return None;
+        }
+        return u32::try_from(lim_i64).ok().map(|v| v.max(1));
+      }
+      _ => return None,
+    }
+  }
+}
+
+struct ScanHintCtx<'a> {
+  plan: &'a PlanRef<'a>,
+  scan_id: PlanId,
+  pred_ctx: &'a ScanPredContext,
+  meta: &'a TableMeta,
+  projection: &'a [ColId],
+  slot: &'a SlotValue,
+}
+
+type IndexScore = (usize, bool, bool);
+type DmlIndexScore = (usize, bool);
+
+fn resolve_scan_order_limit(
+  ctx: &ScanHintCtx<'_>,
+  key_cols: &[ColId],
+  fixed_prefix_len: usize,
+) -> (bool, Option<u32>, bool) {
+  let ScanHintCtx {
+    plan,
+    scan_id,
+    pred_ctx,
+    meta,
+    projection,
+    slot,
+  } = *ctx;
+  let mut slot_map: Vec<Option<usize>> = (0..projection.len()).map(Some).collect();
+  let mut cur = scan_id;
+  let mut sort_matched: Option<bool> = None;
+  let mut has_unmatched_sort = false;
+  let mut limit_val: Option<u32> = None;
+
+  loop {
+    let consumer_li = node_consumer_li(plan, cur);
+    let [next_id] = consumer_li.as_slice() else {
+      break;
+    };
+    match plan.node(*next_id) {
+      Some(PlanNode::Filter { .. }) => {
+        cur = *next_id;
+      }
+      Some(PlanNode::Project { item_li, .. }) => {
+        let Some(slice) = plan
+          .project_item_li
+          .get(item_li.start as usize..item_li.end as usize)
+        else {
+          break;
+        };
+        let mut next_map = Vec::with_capacity(slice.len());
+        for item in slice {
+          let mapped = unwrap_same_family_slot(plan, item.expr)
+            .and_then(|(s, _)| slot_map.get(s).copied().flatten());
+          next_map.push(mapped);
+        }
+        slot_map = next_map;
+        cur = *next_id;
+      }
+      Some(PlanNode::Sort { key_li, .. }) => {
+        let Some(slice) = plan
+          .sort_key_li
+          .get(key_li.start as usize..key_li.end as usize)
+        else {
+          has_unmatched_sort = true;
+          break;
+        };
+        let mut dir_opt: Option<bool> = None;
+        let mut expected_idx = fixed_prefix_len;
+        let mut ok = !slice.is_empty();
+        for key in slice {
+          let Some(raw_slot) = unwrap_same_family_slot(plan, key.expr).map(|(s, _)| s) else {
+            ok = false;
+            break;
+          };
+          let Some(scan_slot) = slot_map.get(raw_slot).copied().flatten() else {
+            ok = false;
+            break;
+          };
+          let Some(&cid) = projection.get(scan_slot) else {
+            ok = false;
+            break;
+          };
+          if key_cols[..fixed_prefix_len].contains(&cid) {
+            continue;
+          }
+          if key_cols.get(expected_idx) != Some(&cid) {
+            ok = false;
+            break;
+          }
+          let is_non_null = meta.column(cid).is_some_and(|c| c.not_null)
+            || pred_ctx.eq_li.iter().any(|(c, _)| *c == cid)
+            || pred_ctx.range_li.iter().any(|(c, ..)| *c == cid);
+          if !is_non_null {
+            ok = false;
+            break;
+          }
+          let key_desc = key.dir == SortDir::Desc;
+          match dir_opt {
+            Some(prev) if prev != key_desc => {
+              ok = false;
+              break;
+            }
+            Some(_) => {}
+            None => dir_opt = Some(key_desc),
+          }
+          expected_idx = expected_idx.saturating_add(1);
+        }
+        if ok {
+          sort_matched = Some(dir_opt.unwrap_or(false));
+        } else {
+          has_unmatched_sort = true;
+        }
+        cur = *next_id;
+      }
+      Some(PlanNode::Limit { limit, offset, .. }) => {
+        if let Some(lim_expr) = limit
+          && let Ok(val) = eval_expr(plan, *lim_expr, &[], slot)
+          && let Some(lim_i64) = datum_to_i64(&val)
+          && lim_i64 >= 0
+        {
+          let off_i64 = match offset {
+            Some(off_expr) => eval_expr(plan, *off_expr, &[], slot)
+              .ok()
+              .and_then(|v| datum_to_i64(&v))
+              .unwrap_or(-1),
+            None => 0,
+          };
+          if off_i64 >= 0
+            && let Ok(total) = u32::try_from(lim_i64.saturating_add(off_i64))
+          {
+            limit_val = Some(total.max(1));
+          }
+        }
+        break;
+      }
+      _ => break,
+    }
+  }
+  if has_unmatched_sort {
+    return (false, None, false);
+  }
+  let reverse = sort_matched.unwrap_or(false);
+  let matches_sort = sort_matched.is_some();
+  (reverse, limit_val, matches_sort)
+}
+
+struct CompositeBounds {
+  eq_prefix_len: usize,
+  has_range: bool,
+  all_bounds_exact: bool,
+  upper_only_nullable: bool,
+  start: Option<Vec<u8>>,
+  stop: Option<Vec<u8>>,
+  range_li: TableRangeLi,
+}
+
+fn build_composite_key_bounds(
+  base_prefix: &[u8],
+  key_cols: &[ColId],
+  meta: &TableMeta,
+  pred_ctx: &ScanPredContext,
+  is_pk: bool,
+) -> CompositeBounds {
+  let mut prefix = IndexKeyBuf::from_slice(base_prefix);
+  let mut eq_prefix_len = 0usize;
+  let mut all_bounds_exact = true;
+  for &cid in key_cols {
+    let Some((_, val)) = pred_ctx.eq_li.iter().find(|(c, _)| *c == cid) else {
+      break;
+    };
+    let col_ty = meta.column(cid).map_or(SqlType::Unknown, |c| c.pg_type);
+    if encode_pk_col_bytes(val, col_ty, &mut prefix).is_some() {
+      eq_prefix_len += 1;
+    } else {
+      all_bounds_exact = false;
+      break;
+    }
+  }
+  if eq_prefix_len == key_cols.len() {
+    let start = Some(prefix.to_vec());
+    let stop = if is_pk {
+      let mut s = prefix.to_vec();
+      s.push(0);
+      Some(s)
+    } else {
+      prefix_next(&prefix)
+    };
+    return CompositeBounds {
+      eq_prefix_len,
+      has_range: false,
+      all_bounds_exact,
+      upper_only_nullable: false,
+      start,
+      stop,
+      range_li: Vec::new(),
+    };
+  }
+  let next_cid = key_cols[eq_prefix_len];
+  let next_ty = meta
+    .column(next_cid)
+    .map_or(SqlType::Unknown, |c| c.pg_type);
+  let mut local_start: Option<Vec<u8>> = None;
+  let mut local_stop: Option<Vec<u8>> = None;
+  let mut has_range = false;
+  for (cid, op, val) in &pred_ctx.range_li {
+    if *cid != next_cid {
+      continue;
+    }
+    let mut col_buf = prefix.clone();
+    if encode_pk_col_bytes(val, next_ty, &mut col_buf).is_none() {
+      all_bounds_exact = false;
+      continue;
+    }
+    has_range = true;
+    match op {
+      BinaryOp::Ge => {
+        let b = col_buf.to_vec();
+        if local_start.as_ref().is_none_or(|prev| b > *prev) {
+          local_start = Some(b);
+        }
+      }
+      BinaryOp::Gt => {
+        if let Some(b) = prefix_next(&col_buf) {
+          if local_start.as_ref().is_none_or(|prev| b > *prev) {
+            local_start = Some(b);
+          }
+        } else {
+          all_bounds_exact = false;
+        }
+      }
+      BinaryOp::Lt => {
+        let b = col_buf.to_vec();
+        if local_stop.as_ref().is_none_or(|prev| b < *prev) {
+          local_stop = Some(b);
+        }
+      }
+      BinaryOp::Le => {
+        if let Some(b) = prefix_next(&col_buf) {
+          if local_stop.as_ref().is_none_or(|prev| b < *prev) {
+            local_stop = Some(b);
+          }
+        } else {
+          all_bounds_exact = false;
+        }
+      }
+      _ => {}
+    }
+  }
+
+  let mut multi_li: TableRangeLi = Vec::new();
+  if !has_range && let Some((_, val_li)) = pred_ctx.in_eq_li.iter().find(|(c, _)| *c == next_cid) {
+    let last_col = eq_prefix_len + 1 == key_cols.len();
+    for val in val_li {
+      let mut k = prefix.clone();
+      if encode_pk_col_bytes(val, next_ty, &mut k).is_none() {
+        multi_li.clear();
+        all_bounds_exact = false;
+        break;
+      }
+      let start_b = k.to_vec();
+      let stop_b = if is_pk && last_col {
+        let mut s = start_b.clone();
+        s.push(0);
+        Some(s)
+      } else {
+        prefix_next(&start_b)
+      };
+      multi_li.push((Some(start_b), stop_b));
+    }
+    if !multi_li.is_empty() {
+      multi_li.sort();
+      multi_li.dedup();
+      has_range = true;
+    }
+  }
+
+  let upper_only_nullable = local_start.is_none()
+    && local_stop.is_some()
+    && meta.column(next_cid).is_none_or(|c| !c.not_null);
+  let prefix_start = (!prefix.is_empty()).then(|| prefix.to_vec());
+  let prefix_stop = if prefix.is_empty() {
+    None
+  } else {
+    prefix_next(&prefix)
+  };
+  let start = match (prefix_start, local_start) {
+    (Some(p), Some(l)) => Some(p.max(l)),
+    (Some(p), None) => Some(p),
+    (None, l) => l,
+  };
+  let stop = match (prefix_stop, local_stop) {
+    (Some(p), Some(l)) => Some(p.min(l)),
+    (Some(p), None) => Some(p),
+    (None, l) => l,
+  };
+  CompositeBounds {
+    eq_prefix_len,
+    has_range,
+    all_bounds_exact,
+    upper_only_nullable,
+    start,
+    stop,
+    range_li: multi_li,
+  }
+}
+
+fn conjuncts_all_covered_by_key(
+  ctx: &ScanHintCtx<'_>,
+  key_cols: &[ColId],
+  covered_len: usize,
+  has_or_eq: bool,
+) -> bool {
+  let ScanHintCtx {
+    plan,
+    pred_ctx,
+    meta,
+    projection,
+    ..
+  } = *ctx;
+  for conjunct in collect_conjunct_li(&plan.expr, &pred_ctx.direct_pred_li) {
+    if has_or_eq
+      && matches!(plan.expr.node(conjunct), Some(ExprNode::Or(..)))
+      && let Some((s, _)) = collect_single_col_or_eq(plan, conjunct, 0, &SlotValue::default())
+      && let Some(cid) = resolve_col_id(s as u32, meta, Some(projection))
+      && key_cols[..covered_len].contains(&cid)
+    {
+      continue;
+    }
+    let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(conjunct) else {
+      return false;
+    };
+    if !matches!(
+      op,
+      BinaryOp::Eq | BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt
+    ) {
+      return false;
+    }
+    let cid = if let Some((s, _)) = unwrap_same_family_slot(plan, *left)
+      && !expr_has_column(&plan.expr, *right)
+    {
+      resolve_col_id(s as u32, meta, Some(projection))
+    } else if let Some((s, _)) = unwrap_same_family_slot(plan, *right)
+      && !expr_has_column(&plan.expr, *left)
+    {
+      resolve_col_id(s as u32, meta, Some(projection))
+    } else {
+      None
+    };
+    let Some(cid) = cid else {
+      return false;
+    };
+    if !key_cols[..covered_len].contains(&cid) {
+      return false;
+    }
+  }
+  true
+}
+
+fn extract_single_pk_bounds(
+  meta: &TableMeta,
+  pk_col: ColId,
+  pred_ctx: &ScanPredContext,
+) -> CompositeBounds {
+  let Some(pk_meta) = meta.column(pk_col) else {
+    return CompositeBounds {
+      eq_prefix_len: 0,
+      has_range: false,
+      all_bounds_exact: false,
+      upper_only_nullable: false,
+      start: None,
+      stop: None,
+      range_li: Vec::new(),
+    };
+  };
+  let is_int_pk = matches!(
+    pk_meta.pg_type,
+    SqlType::Int2 | SqlType::Int4 | SqlType::Int8
+  );
+  let is_text_pk = matches!(
+    pk_meta.pg_type,
+    SqlType::Text | SqlType::Varchar | SqlType::Char
+  );
+  let mut start: Option<Vec<u8>> = None;
+  let mut stop: Option<Vec<u8>> = None;
+  let mut all_bounds_exact = true;
+  let mut has_range = false;
+  let mut eq_prefix_len = 0usize;
+
+  if let Some((_, val)) = pred_ctx.eq_li.iter().find(|(c, _)| *c == pk_col) {
+    let h = handle_of(val).encode_handle();
+    let mut s = h.clone();
+    s.push(0);
+    eq_prefix_len = 1;
+    start = Some(h);
+    stop = Some(s);
+  }
+  for (cid, op, val) in &pred_ctx.range_li {
+    if *cid != pk_col {
+      continue;
+    }
+    if is_int_pk && let Some(num) = datum_to_i64(val) {
+      has_range = true;
+      match op {
+        BinaryOp::Ge => {
+          let bound = Handle::Int(num).encode_handle();
+          if start.as_ref().is_none_or(|prev| bound > *prev) {
+            start = Some(bound);
+          }
+        }
+        BinaryOp::Gt => {
+          if let Some(next) = num.checked_add(1) {
+            let bound = Handle::Int(next).encode_handle();
+            if start.as_ref().is_none_or(|prev| bound > *prev) {
+              start = Some(bound);
+            }
+          } else {
+            all_bounds_exact = false;
+          }
+        }
+        BinaryOp::Lt => {
+          let bound = Handle::Int(num).encode_handle();
+          if stop.as_ref().is_none_or(|prev| bound < *prev) {
+            stop = Some(bound);
+          }
+        }
+        BinaryOp::Le => {
+          if let Some(next) = num.checked_add(1) {
+            let bound = Handle::Int(next).encode_handle();
+            if stop.as_ref().is_none_or(|prev| bound < *prev) {
+              stop = Some(bound);
+            }
+          } else {
+            all_bounds_exact = false;
+          }
+        }
+        _ => all_bounds_exact = false,
+      }
+      continue;
+    }
+    if is_text_pk
+      && let OwnedDatum::Text(text) = val
+      && text.len() >= 4
+      && !text.as_bytes().contains(&0)
+      && matches!(op, BinaryOp::Ge | BinaryOp::Gt)
+    {
+      has_range = true;
+      let bound = handle_of(val).encode_handle();
+      if start.as_ref().is_none_or(|prev| bound > *prev) {
+        start = Some(bound);
+      }
+      if *op == BinaryOp::Gt {
+        all_bounds_exact = false;
+      }
+      continue;
+    }
+    all_bounds_exact = false;
+  }
+  let mut range_li: TableRangeLi = Vec::new();
+  if eq_prefix_len == 0
+    && !has_range
+    && let Some((_, val_li)) = pred_ctx.in_eq_li.iter().find(|(c, _)| *c == pk_col)
+  {
+    for val in val_li {
+      let h = handle_of(val).encode_handle();
+      let mut s = h.clone();
+      s.push(0);
+      range_li.push((Some(h), Some(s)));
+    }
+    range_li.sort();
+    range_li.dedup();
+    has_range = !range_li.is_empty();
+  }
+  CompositeBounds {
+    eq_prefix_len,
+    has_range,
+    all_bounds_exact,
+    upper_only_nullable: false,
+    start,
+    stop,
+    range_li,
+  }
+}
+
+fn extract_pk_range_and_limit_ctx(ctx: &ScanHintCtx<'_>) -> RangeLimitHint {
+  let Some(pk_cols) = pk_col_li(ctx.meta) else {
+    let limit = if !ctx.pred_ctx.crossed_join && ctx.pred_ctx.direct_pred_li.is_empty() {
+      resolve_scan_order_limit(ctx, &[], 0).1
+    } else {
+      None
+    };
+    return RangeLimitHint {
+      limit,
+      ..RangeLimitHint::default()
+    };
+  };
+  let mut bounds = if let [single_pk] = pk_cols {
+    extract_single_pk_bounds(ctx.meta, *single_pk, ctx.pred_ctx)
+  } else {
+    build_composite_key_bounds(&[], pk_cols, ctx.meta, ctx.pred_ctx, true)
+  };
+  if bounds.eq_prefix_len == 0
+    && !bounds.has_range
+    && bounds.range_li.is_empty()
+    && let Some(range_li) = extract_or_pk_range_li(
+      &OrRangeCtx {
+        target: PredTarget {
+          plan: ctx.plan,
+          meta: ctx.meta,
+          projection: Some(ctx.projection),
+          slot: ctx.slot,
+        },
+        pk_cols,
+        base_ctx: ctx.pred_ctx,
+      },
+      &ctx.pred_ctx.direct_pred_li,
+    )
+  {
+    bounds.range_li = range_li;
+    bounds.has_range = true;
+    bounds.all_bounds_exact = false;
+  }
+  let covered_len = (bounds.eq_prefix_len + usize::from(bounds.has_range)).min(pk_cols.len());
+  let all_exact = bounds.all_bounds_exact
+    && conjuncts_all_covered_by_key(ctx, pk_cols, covered_len, !bounds.range_li.is_empty());
+  let (reverse, limit_opt, matches_sort) =
+    if !ctx.pred_ctx.crossed_join && bounds.range_li.len() <= 1 {
+      resolve_scan_order_limit(ctx, pk_cols, bounds.eq_prefix_len.min(pk_cols.len()))
+    } else {
+      (false, None, false)
+    };
+  let limit = if all_exact { limit_opt } else { None };
+  RangeLimitHint {
+    start: bounds.start,
+    stop: bounds.stop,
+    range_li: bounds.range_li,
+    limit,
+    reverse,
+    eq_prefix_len: bounds.eq_prefix_len,
+    has_range: bounds.has_range,
+    matches_sort,
+  }
+}
+
+fn build_index_lookup_hint(ctx: &ScanHintCtx<'_>, index: &IndexMeta) -> Option<SecondaryIndexPick> {
+  let base_prefix = index_prefix(ctx.meta.phys_table_id, index.index_id, ctx.meta.scope_id).ok()?;
+  let bounds = build_composite_key_bounds(
+    &base_prefix,
+    &index.key_col_li,
+    ctx.meta,
+    ctx.pred_ctx,
+    false,
+  );
+  let covered_len =
+    (bounds.eq_prefix_len + usize::from(bounds.has_range)).min(index.key_col_li.len());
+  let all_exact = bounds.all_bounds_exact
+    && !bounds.upper_only_nullable
+    && bounds.range_li.is_empty()
+    && conjuncts_all_covered_by_key(ctx, &index.key_col_li, covered_len, false);
+  let (reverse, limit_opt, _matches_sort) =
+    if !ctx.pred_ctx.crossed_join && bounds.range_li.is_empty() {
+      resolve_scan_order_limit(
+        ctx,
+        &index.key_col_li,
+        bounds.eq_prefix_len.min(index.key_col_li.len()),
+      )
+    } else {
+      (false, None, false)
+    };
+  Some(SecondaryIndexPick {
+    index: index.clone(),
+    start: bounds.start.unwrap_or(base_prefix),
+    stop: bounds.stop.unwrap_or_default(),
+    reverse,
+    limit: if all_exact { limit_opt } else { None },
+  })
+}
+
+fn select_best_secondary_index(
+  ctx: &ScanHintCtx<'_>,
+  pk_hint: &RangeLimitHint,
+) -> Option<SecondaryIndexPick> {
+  let pk_score = (
+    pk_hint.eq_prefix_len,
+    pk_hint.has_range,
+    pk_hint.matches_sort,
+  );
+  let mut best: Option<(IndexScore, SecondaryIndexPick)> = None;
+  for index in &ctx.meta.index_li {
+    if !is_plain_btree_index(index) {
+      continue;
+    }
+    let Ok(base_prefix) = index_prefix(ctx.meta.phys_table_id, index.index_id, ctx.meta.scope_id)
+    else {
+      continue;
+    };
+    let bounds = build_composite_key_bounds(
+      &base_prefix,
+      &index.key_col_li,
+      ctx.meta,
+      ctx.pred_ctx,
+      false,
+    );
+    if !bounds.range_li.is_empty() {
+      continue;
+    }
+    let (reverse, limit_opt, matches_sort) = if !ctx.pred_ctx.crossed_join {
+      resolve_scan_order_limit(
+        ctx,
+        &index.key_col_li,
+        bounds.eq_prefix_len.min(index.key_col_li.len()),
+      )
+    } else {
+      (false, None, false)
+    };
+    let score = (bounds.eq_prefix_len, bounds.has_range, matches_sort);
+    if score == (0, false, false) || score <= pk_score {
+      continue;
+    }
+    let covered_len =
+      (bounds.eq_prefix_len + usize::from(bounds.has_range)).min(index.key_col_li.len());
+    let all_exact = bounds.all_bounds_exact
+      && !bounds.upper_only_nullable
+      && conjuncts_all_covered_by_key(ctx, &index.key_col_li, covered_len, false);
+    let pick = SecondaryIndexPick {
+      index: index.clone(),
+      start: bounds.start.unwrap_or(base_prefix),
+      stop: bounds.stop.unwrap_or_default(),
+      reverse,
+      limit: if all_exact { limit_opt } else { None },
+    };
+    if best
+      .as_ref()
+      .is_none_or(|(best_score, _)| score > *best_score)
+    {
+      best = Some((score, pick));
+    }
+  }
+  best.map(|(_, pick)| pick)
+}
+
+struct PredTarget<'a> {
+  plan: &'a PlanRef<'a>,
+  meta: &'a TableMeta,
+  projection: Option<&'a [ColId]>,
+  slot: &'a SlotValue,
+}
+
+struct OrRangeCtx<'a> {
+  target: PredTarget<'a>,
+  pk_cols: &'a [ColId],
+  base_ctx: &'a ScanPredContext,
+}
+
+fn merge_key_ranges(mut range_li: TableRangeLi) -> TableRangeLi {
+  range_li.retain(|(start, stop)| match (start, stop) {
+    (Some(s), Some(e)) => s < e,
+    _ => true,
+  });
+  range_li.sort_by(|(sa, ea), (sb, eb)| {
+    sa.cmp(sb).then_with(|| match (ea, eb) {
+      (None, None) => Ordering::Equal,
+      (None, Some(_)) => Ordering::Greater,
+      (Some(_), None) => Ordering::Less,
+      (Some(a), Some(b)) => a.cmp(b),
+    })
+  });
+  let mut merged: TableRangeLi = Vec::with_capacity(range_li.len());
+  for (start, stop) in range_li {
+    if let Some((_, prev_stop)) = merged.last_mut() {
+      let overlap = match (prev_stop.as_ref(), start.as_ref()) {
+        (None, _) | (Some(_), None) => true,
+        (Some(ps), Some(s)) => s.as_slice() <= ps.as_slice(),
+      };
+      if overlap {
+        *prev_stop = match (prev_stop.take(), stop) {
+          (None, _) | (_, None) => None,
+          (Some(ps), Some(e)) => Some(if ps >= e { ps } else { e }),
+        };
+        continue;
+      }
+    }
+    merged.push((start, stop));
+  }
+  merged
+}
+
+fn collect_binary_preds_into(
+  target: &PredTarget<'_>,
+  root_expr: ExprId,
+  eq_li: &mut Vec<(ColId, OwnedDatum)>,
+  range_li: &mut Vec<(ColId, BinaryOp, OwnedDatum)>,
+) -> bool {
+  let PredTarget {
+    plan,
+    meta,
+    projection,
+    slot,
+  } = *target;
+  for expr in collect_conjunct_li(&plan.expr, &[root_expr]) {
+    let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(expr) else {
+      continue;
+    };
+    let (norm_op, cid, val_expr) =
+      if let Some(cid) = unwrap_same_family_col(plan, *left, meta, projection) {
+        (*op, cid, *right)
+      } else if let Some(cid) = unwrap_same_family_col(plan, *right, meta, projection) {
+        (flip_range_op(*op), cid, *left)
+      } else {
+        continue;
+      };
+    if !matches!(
+      norm_op,
+      BinaryOp::Eq | BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt
+    ) || expr_has_column(&plan.expr, val_expr)
+    {
+      continue;
+    }
+    let Ok(val) = eval_expr(plan, val_expr, &[], slot) else {
+      continue;
+    };
+    if val.is_null() {
+      return false;
+    }
+    if norm_op == BinaryOp::Eq {
+      if !eq_li.iter().any(|(existing, _)| *existing == cid) {
+        eq_li.push((cid, val));
+      }
+    } else {
+      range_li.push((cid, norm_op, val));
+    }
+  }
+  true
+}
+
+fn extract_or_pk_range_li(ctx: &OrRangeCtx<'_>, pred_li: &[ExprId]) -> Option<TableRangeLi> {
+  for expr in collect_conjunct_li(&ctx.target.plan.expr, pred_li) {
+    let Some(ExprNode::Or(..)) = ctx.target.plan.expr.node(expr) else {
+      continue;
+    };
+    let branch_li = collect_disjunct_li(&ctx.target.plan.expr, expr);
+    if branch_li.is_empty() {
+      continue;
+    }
+    let mut raw_ranges: TableRangeLi = Vec::with_capacity(branch_li.len());
+    let mut bounded = true;
+    for branch in branch_li {
+      let mut eq_li = ctx.base_ctx.eq_li.clone();
+      let mut range_li = ctx.base_ctx.range_li.clone();
+      if !collect_binary_preds_into(&ctx.target, branch, &mut eq_li, &mut range_li) {
+        // An equality/range against NULL makes this OR branch unsatisfiable.
+        continue;
+      }
+      let branch_ctx = ScanPredContext {
+        eq_li,
+        range_li,
+        in_eq_li: Vec::new(),
+        direct_pred_li: Vec::new(),
+        crossed_join: ctx.base_ctx.crossed_join,
+      };
+      let bounds = if let [single_pk] = ctx.pk_cols {
+        extract_single_pk_bounds(ctx.target.meta, *single_pk, &branch_ctx)
+      } else {
+        build_composite_key_bounds(&[], ctx.pk_cols, ctx.target.meta, &branch_ctx, true)
+      };
+      if !bounds.range_li.is_empty() {
+        raw_ranges.extend(bounds.range_li);
+      } else if bounds.start.is_some() || bounds.stop.is_some() {
+        raw_ranges.push((bounds.start, bounds.stop));
+      } else {
+        bounded = false;
+        break;
+      }
+      if raw_ranges.len() > MAX_POINT_GET_KEY_CNT {
+        bounded = false;
+        break;
+      }
+    }
+    if bounded && !raw_ranges.is_empty() {
+      let merged = merge_key_ranges(raw_ranges);
+      if !merged.is_empty() {
+        return Some(merged);
+      }
+    }
+  }
+  None
+}
+
+fn collect_dml_pred_ctx(
+  plan: &PlanRef<'_>,
+  filter: ExprId,
+  meta: &TableMeta,
+  slot: &SlotValue,
+) -> ScanPredContext {
+  let mut eq_li = Vec::new();
+  let mut range_li = Vec::new();
+  let target = PredTarget {
+    plan,
+    meta,
+    projection: None,
+    slot,
+  };
+  collect_binary_preds_into(&target, filter, &mut eq_li, &mut range_li);
+  ScanPredContext {
+    eq_li,
+    range_li,
+    in_eq_li: Vec::new(),
+    direct_pred_li: vec![filter],
+    crossed_join: false,
+  }
+}
+
+pub(crate) fn extract_dml_pk_range_li(
+  plan: &PlanRef<'_>,
+  filter: ExprId,
+  meta: &TableMeta,
+  slot: &SlotValue,
+) -> Option<TableRangeLi> {
+  let pk_cols = pk_col_li(meta)?;
+  let pred_ctx = collect_dml_pred_ctx(plan, filter, meta, slot);
+  let bounds = if let [single_pk] = pk_cols {
+    extract_single_pk_bounds(meta, *single_pk, &pred_ctx)
+  } else {
+    build_composite_key_bounds(&[], pk_cols, meta, &pred_ctx, true)
+  };
+  if !bounds.range_li.is_empty() {
+    let merged = merge_key_ranges(bounds.range_li);
+    return (!merged.is_empty()).then_some(merged);
+  }
+  if bounds.start.is_some() || bounds.stop.is_some() {
+    return Some(vec![(bounds.start, bounds.stop)]);
+  }
+  extract_or_pk_range_li(
+    &OrRangeCtx {
+      target: PredTarget {
+        plan,
+        meta,
+        projection: None,
+        slot,
+      },
+      pk_cols,
+      base_ctx: &pred_ctx,
+    },
+    &[filter],
+  )
+}
+
+pub(crate) fn select_dml_secondary_index(
+  plan: &PlanRef<'_>,
+  filter: ExprId,
+  meta: &TableMeta,
+  slot: &SlotValue,
+) -> Option<DmlSecondaryIndex> {
+  let pred_ctx = collect_dml_pred_ctx(plan, filter, meta, slot);
+  let mut best: Option<(DmlIndexScore, DmlSecondaryIndex)> = None;
+  for index in &meta.index_li {
+    if !is_plain_btree_index(index) {
+      continue;
+    }
+    let Ok(base_prefix) = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id) else {
+      continue;
+    };
+    let bounds =
+      build_composite_key_bounds(&base_prefix, &index.key_col_li, meta, &pred_ctx, false);
+    let score = (bounds.eq_prefix_len, bounds.has_range);
+    if score == (0, false) {
+      continue;
+    }
+    let cand = DmlSecondaryIndex {
+      index: index.clone(),
+      start: bounds.start.unwrap_or(base_prefix),
+      stop: bounds.stop.unwrap_or_default(),
+    };
+    if best
+      .as_ref()
+      .is_none_or(|(best_score, _)| score > *best_score)
+    {
+      best = Some((score, cand));
+    }
+  }
+  best.map(|(_, pick)| pick)
+}
+
+fn column_info_of(col: &anydb_catalog::ColumnMeta, pk_handle: bool) -> ColumnInfo {
+  let ft = field_type(col.pg_type);
+  ColumnInfo {
+    column_id: i64::from(col.col_id.get()),
+    tp: ft.tp,
+    collation: ft.collate,
+    column_len: ft.flen,
+    decimal: ft.decimal,
+    flag: i32::try_from(ft.flag).unwrap_or(0),
+    elem_li: Vec::new(),
+    default_val: Vec::new(),
+    pk_handle,
+    array: false,
+  }
+}
+
+fn bound_bytes(bound: &anydb_base::KeyBound) -> Vec<u8> {
+  match bound {
+    KeyBound::Unbounded => Vec::new(),
+    KeyBound::Included(bytes) | KeyBound::Excluded(bytes) => bytes.to_vec(),
+  }
+}
+
+fn build_splitter_ctx(ctx: &BridgeCtx<'_>, plan: &PlanRef<'_>) -> SplitterCtx {
+  let mut out = SplitterCtx::default();
+  for node in plan.node_li {
+    if let PlanNode::Scan(scan) = node
+      && let Ok(meta) = ctx.table_meta(scan.table_id)
+    {
+      out.tier_policy = meta.tier_policy;
+      out.index_meta = meta.index_li.first().cloned();
+      break;
+    }
+  }
+  out
+}
+
+fn tikv_dag_from_pushdown(pushdown: &PushdownPlan, _plan: &PlanRef<'_>) -> TiKvDag {
+  let mut dag = TiKvDag::default();
+  for op in &pushdown.exec_li {
+    let converted = match op {
+      TiKvExec::TableScan {
+        desc,
+        primary_col_id_li,
+        scope_id,
+      } => TiKvOperator::new("TableScan")
+        .with_detail("desc", desc.to_string())
+        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string())
+        .with_detail("handle_col_cnt", primary_col_id_li.len().to_string()),
+      TiKvExec::IndexScan {
+        desc,
+        index_id,
+        primary_col_id_len,
+        scope_id,
+        ..
+      } => TiKvOperator::new("IndexScan")
+        .with_detail("index_id", index_id.get().to_string())
+        .with_detail("desc", desc.to_string())
+        .with_detail("handle_col_len", primary_col_id_len.to_string())
+        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
+      TiKvExec::Selection { pred_li } => {
+        TiKvOperator::new("Selection").with_detail("predicates", pred_li.len().to_string())
+      }
+      TiKvExec::Projection { item_cnt } => {
+        TiKvOperator::new("Projection").with_detail("items", item_cnt.to_string())
+      }
+      TiKvExec::PartialAgg { kind } => {
+        TiKvOperator::new("PartialAgg").with_detail("kind", format!("{kind:?}"))
+      }
+      TiKvExec::TopN {
+        k,
+        paging_size,
+        vector_metric,
+        ..
+      } => TiKvOperator::new("TopN")
+        .with_detail("k", k.to_string())
+        .with_detail("paging_size", paging_size.to_string())
+        .with_detail(
+          "vector_metric",
+          vector_metric.map_or_else(|| String::from("none"), |m| String::from(m.sql_name())),
+        ),
+      TiKvExec::Limit { limit } => {
+        TiKvOperator::new("Limit").with_detail("limit", limit.to_string())
+      }
+    };
+    dag.operator_li.push(converted);
+  }
+  for local in &pushdown.local_li {
+    if matches!(local, LocalExec::KvScan) {
+      dag.operator_li.push(TiKvOperator::new("LocalKvScan"));
+    }
+  }
+  for range in &pushdown.range_li {
+    dag.range_li.push(KeyRangeDetail {
+      table_id: 0,
+      scope_id: pushdown.scope_id.map_or(0, ScopeId::get),
+      start_key: hex_bytes(&bound_bytes(&range.begin)),
+      end_key: hex_bytes(&bound_bytes(&range.end)),
+    });
+  }
+  dag.paging.first_batch_row = u64::from(pushdown.paging_size);
+  dag.paging.max_batch_row = u64::from(pushdown.paging_size);
+  dag
+}
+
+fn hex_bytes(raw: &[u8]) -> String {
+  let mut out = String::with_capacity(raw.len() * 2);
+  for byte in raw {
+    use core::fmt::Write;
+    let _ = write!(out, "{byte:02x}");
+  }
+  out
+}
+
+/// Builds a snapshot [`UsageSnapshot`] merging committed usage with pending table sizes.
+pub(crate) fn build_usage_snapshot(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  pending_cpu_us: u64,
+) -> UsageSnapshot {
+  let committed = engine.committed_usage(tenant_id, db_id);
+  UsageSnapshot {
+    current_li: vec![UsageCounter {
+      tenant_id,
+      db_id,
+      node_id: engine.node_id,
+      storage_byte: committed.processed_byte_cnt,
+      index_byte: 0,
+      storage_byte_sec: 0,
+      cpu_ms: (committed.sql_cpu_us + committed.tikv_cpu_us + pending_cpu_us) as f64 / 1000.0,
+      active_ms: (committed.sql_cpu_us + pending_cpu_us) / 1000,
+      query_cnt: committed.request_cnt,
+      txn_commit_cnt: 0,
+      txn_rollback_cnt: 0,
+      row_read_cnt: committed.processed_key_cnt,
+      row_write_cnt: committed.write_byte_cnt,
+      kv_read_byte: committed.processed_byte_cnt,
+      kv_write_byte: committed.write_byte_cnt,
+      last_rollup_ts: now_sec(),
+    }],
+    bucket_li: Vec::new(),
+    table_li: Vec::new(),
+  }
+}
+
+/// Resolves `table_id` inside the authenticated session's tenant & database.
+pub(crate) fn table_meta_for(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  table_id: TableId,
+) -> PgResult<TableMeta> {
+  engine
+    .dir
+    .borrow()
+    .table_by_id(auth.tenant_id, auth.db_id, table_id)
+    .map(|table| table.meta.clone())
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation with table id {} does not exist", table_id.get()),
+      )
+    })
+}
+
+/// Primary key or leading column used as row handle.
+#[inline]
+pub(crate) fn handle_col(meta: &TableMeta) -> ColId {
+  let is_active = |cid: ColId| meta.column(cid).is_some_and(|col| !col.dropped);
+  meta
+    .constraint_li
+    .iter()
+    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+    .and_then(|constraint| constraint.col_li.first().copied())
+    .filter(|cid| is_active(*cid))
+    .or_else(|| {
+      meta
+        .constraint_li
+        .iter()
+        .find(|constraint| constraint.kind == ConstraintKind::Unique)
+        .and_then(|constraint| constraint.col_li.first().copied())
+        .filter(|cid| is_active(*cid))
+    })
+    .or_else(|| {
+      meta
+        .index_li
+        .iter()
+        .find(|index| index.unique)
+        .and_then(|index| index.key_col_li.first().copied())
+        .filter(|cid| is_active(*cid))
+    })
+    .or_else(|| {
+      meta
+        .column_li
+        .iter()
+        .find(|col| !col.dropped)
+        .map(|col| col.col_id)
+    })
+    .unwrap_or_else(|| ColId::new(1))
+}
+
+/// Active primary-key columns of `meta`, if a primary key is declared.
+pub(crate) fn pk_col_li(meta: &TableMeta) -> Option<&[ColId]> {
+  meta
+    .constraint_li
+    .iter()
+    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+    .map(|constraint| constraint.col_li.as_slice())
+    .filter(|col_li| {
+      !col_li.is_empty()
+        && col_li
+          .iter()
+          .all(|cid| meta.column(*cid).is_some_and(|col| !col.dropped))
+    })
+}
+
+/// Encodes a single column value into memcomparable key bytes matching `col_ty`.
+pub(crate) fn encode_pk_col_bytes(
+  val: &OwnedDatum,
+  col_ty: SqlType,
+  out: &mut IndexKeyBuf,
+) -> Option<()> {
+  if val.is_null() {
+    return encode_key_col_into(Datum::Null, out).ok();
+  }
+  let raw_datum = val.as_datum();
+  let coerced = match col_ty {
+    SqlType::Bool => match datum_to_i64(val) {
+      Some(v) => Datum::Bool(v != 0),
+      None => raw_datum,
+    },
+    SqlType::Float4 | SqlType::Float8 => match raw_datum {
+      Datum::Float4(v) => Datum::Float8(f64::from(v)),
+      Datum::Int1(v) => Datum::Float8(f64::from(v)),
+      Datum::Int2(v) => Datum::Float8(f64::from(v)),
+      Datum::Int4(v) => Datum::Float8(f64::from(v)),
+      Datum::Int8(v) => Datum::Float8(v as f64),
+      _ => raw_datum,
+    },
+    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Oid => {
+      match datum_to_i64(val) {
+        Some(v) if v >= 0 => Datum::Uint8(v as u64),
+        _ => raw_datum,
+      }
+    }
+    SqlType::Date => match raw_datum {
+      Datum::Int4(v) => Datum::Date(v),
+      _ => raw_datum,
+    },
+    _ => raw_datum,
+  };
+  if encode_key_col_into(coerced, out).is_ok() {
+    return Some(());
+  }
+  let text = datum_text(val)?;
+  encode_key_col_into(Datum::Bytea(&text), out).ok()
+}
+
+/// Encodes the declared primary-key tuple into a storage [`Handle`], or `None` when PK-less.
+pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) -> Option<Handle> {
+  let pk_li = pk_col_li(meta)?;
+  if let [single] = pk_li {
+    let val = row
+      .iter()
+      .find(|(cid, _)| *cid == *single)
+      .map_or(&OwnedDatum::Null, |(_, v)| v);
+    if val.is_null() {
+      return None;
+    }
+    return Some(handle_of(val));
+  }
+  let mut buf = IndexKeyBuf::with_capacity(pk_li.len() * 12);
+  for &cid in pk_li {
+    let col_ty = meta.column(cid).map_or(SqlType::Unknown, |col| col.pg_type);
+    let val = row
+      .iter()
+      .find(|(id, _)| *id == cid)
+      .map_or(&OwnedDatum::Null, |(_, v)| v);
+    encode_pk_col_bytes(val, col_ty, &mut buf)?;
+  }
+  if buf.len() == 8 {
+    buf.push(0xff);
+  }
+  Some(Handle::Common(buf.into_vec()))
+}
+
+/// Computes the storage [`Handle`] for an inserted row, allocating a synthetic id when PK-less.
+pub(crate) fn row_handle_for_insert(
+  engine: &EngineCtx,
+  meta: &TableMeta,
+  row: &[(ColId, OwnedDatum)],
+) -> Handle {
+  encode_pk_handle(meta, row).unwrap_or_else(|| Handle::Int(engine.next_row_id()))
+}
+
+/// Converts a handle datum into its storage [`Handle`].
+pub(crate) fn handle_of(value: &OwnedDatum) -> Handle {
+  match value {
+    OwnedDatum::Int8(value) => Handle::Int(*value),
+    OwnedDatum::Int4(value) => Handle::Int(i64::from(*value)),
+    OwnedDatum::Int2(value) => Handle::Int(i64::from(*value)),
+    other => {
+      let mut bytes = datum_text(other).unwrap_or_default();
+      if bytes.len() < 4 {
+        let orig_len = u8::try_from(bytes.len()).unwrap_or(0);
+        bytes.resize(8, 0);
+        bytes.push(orig_len);
+      }
+      Handle::Common(bytes)
+    }
+  }
+}
+
+/// Converts a row into a full [`RowImage`] ordered by `meta.column_li`.
+pub(crate) fn to_row_image(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) -> RowImage {
+  let mut val_li = Vec::with_capacity(meta.column_li.len());
+  for col in &meta.column_li {
+    let val = row
+      .iter()
+      .find(|(id, _)| *id == col.col_id)
+      .map_or(OwnedDatum::Null, |(_, v)| v.clone());
+    val_li.push(val);
+  }
+  RowImage::new(val_li)
+}
+
+/// Applies [`RowImage`] modifications back into `(ColId, OwnedDatum)` slice order.
+pub(crate) fn from_row_image(meta: &TableMeta, image: &RowImage, out: &mut [(ColId, OwnedDatum)]) {
+  for (cid, val) in out.iter_mut() {
+    if let Some(updated) = image.get(meta, *cid) {
+      *val = updated.clone();
+    }
+  }
+}
+
+pub(crate) fn col_ref_li(plan: &PlanRef<'_>, range: Range<u32>) -> PgResult<Vec<ColId>> {
+  plan
+    .col_ref_li
+    .get(range.start as usize..range.end as usize)
+    .map(<[ColId]>::to_vec)
+    .ok_or_else(|| internal("column reference range is out of bounds"))
+}
+
+pub(crate) fn expr_ref_li(plan: &PlanRef<'_>, range: Range<u32>) -> PgResult<Vec<ExprId>> {
+  plan
+    .expr_ref_li
+    .get(range.start as usize..range.end as usize)
+    .map(<[ExprId]>::to_vec)
+    .ok_or_else(|| internal("expression range is out of bounds"))
+}
+
+pub(crate) fn assignment_li(plan: &PlanRef<'_>, range: Range<u32>) -> PgResult<Vec<Assignment>> {
+  plan
+    .assignment_li
+    .get(range.start as usize..range.end as usize)
+    .map(<[Assignment]>::to_vec)
+    .ok_or_else(|| internal("assignment range is out of bounds"))
+}
+
+fn extract_col_ref_li(plan: &PlanRef<'_>, range: Range<u32>) -> Result<Vec<ColId>, ExecError> {
+  plan
+    .col_ref_li
+    .get(range.start as usize..range.end as usize)
+    .map(<[ColId]>::to_vec)
+    .ok_or(ExecError::Invalid(
+      "column reference range is out of bounds",
+    ))
+}
+
+fn extract_expr_ref_li(plan: &PlanRef<'_>, range: Range<u32>) -> Result<Vec<ExprId>, ExecError> {
+  plan
+    .expr_ref_li
+    .get(range.start as usize..range.end as usize)
+    .map(<[ExprId]>::to_vec)
+    .ok_or(ExecError::Invalid("expression range is out of bounds"))
+}
+
+const SERIES_LIMIT: usize = 1_000_000;
+
+fn generate_series(arg_li: &[OwnedDatum]) -> Result<Vec<OwnedDatum>, ExecError> {
+  let start = arg_li.first().map_or(0, datum_i64);
+  let stop = arg_li.get(1).map_or(0, datum_i64);
+  let step = arg_li.get(2).map_or(1, datum_i64);
+  if step == 0 {
+    return Err(ExecError::Invalid("step size cannot equal zero"));
+  }
+  let mut out = Vec::new();
+  let mut value = start;
+  while ((step > 0 && value <= stop) || (step < 0 && value >= stop)) && out.len() < SERIES_LIMIT {
+    out.push(OwnedDatum::Int8(value));
+    value = value.saturating_add(step);
+  }
+  Ok(out)
+}
+
+fn datum_i64(value: &OwnedDatum) -> i64 {
+  match value {
+    OwnedDatum::Int1(value) => i64::from(*value),
+    OwnedDatum::Int2(value) => i64::from(*value),
+    OwnedDatum::Int4(value) => i64::from(*value),
+    OwnedDatum::Int8(value) => *value,
+    OwnedDatum::Uint1(value) => i64::from(*value),
+    OwnedDatum::Uint2(value) => i64::from(*value),
+    OwnedDatum::Uint4(value) => i64::from(*value),
+    OwnedDatum::Uint8(value) => i64::try_from(*value).unwrap_or(i64::MAX),
+    _ => 0,
+  }
+}
+
+fn datum_element_li(value: &OwnedDatum) -> Vec<OwnedDatum> {
+  if let OwnedDatum::Array(arr) = value {
+    let aref = arr.as_ref();
+    return (0..aref.len())
+      .map(|idx| aref.get_owned(idx).unwrap_or(OwnedDatum::Null))
+      .collect();
+  }
+  let OwnedDatum::Text(text) = value else {
+    return if value.is_null() {
+      Vec::new()
+    } else {
+      vec![value.clone()]
+    };
+  };
+  let raw = text.as_str();
+  let Some(inner) = raw
+    .strip_prefix('{')
+    .and_then(|tail| tail.strip_suffix('}'))
+  else {
+    return vec![value.clone()];
+  };
+  super::util::split_top_level(inner, ',')
+    .into_iter()
+    .map(|part| {
+      let trimmed = part.trim();
+      if trimmed.eq_ignore_ascii_case("null") {
+        OwnedDatum::Null
+      } else {
+        OwnedDatum::Text(LocalHipStr::from(super::util::unquote(trimmed)))
+      }
+    })
+    .collect()
+}
+
+fn datum_text(value: &OwnedDatum) -> Option<Vec<u8>> {
+  super::datum_text(value)
+}
+
+fn build_explain_name_src(engine: &EngineCtx, auth: &SessionAuth) -> ExplainNameSrc {
+  let dir = engine.dir.borrow();
+  let relation_li = dir
+    .table_li(auth.tenant_id, auth.db_id)
+    .map(|(name, table)| (table.meta.table_id, RelationName::new("public", name)))
+    .collect();
+  ExplainNameSrc { relation_li }
+}
+
+struct ExplainNameSrc {
+  relation_li: Vec<(TableId, RelationName)>,
+}
+
+impl ExplainName for ExplainNameSrc {
+  fn relation(&self, table_id: TableId) -> Option<RelationName> {
+    self
+      .relation_li
+      .iter()
+      .find(|(id, _)| *id == table_id)
+      .map(|(_, name)| name.clone())
+  }
+
+  fn index_name(&self, _index_id: anydb_base::IndexId) -> Option<String> {
+    None
+  }
+
+  fn view(&self, view_oid: u32) -> Option<RelationName> {
+    relation_by_oid(view_oid).map(|spec| RelationName::new(spec.schema, spec.name))
+  }
+}
+
+struct AnalyzeStatSrc {
+  stat: Option<NodeStat>,
+  root: PlanId,
+}
+
+impl ExplainStat for AnalyzeStatSrc {
+  fn node(&self, id: PlanId) -> NodeStat {
+    if id == self.root {
+      self.stat.unwrap_or_default()
+    } else {
+      NodeStat::default()
+    }
+  }
+}
+
+/// Computes which output slots of `scan_id` are actually referenced by its
+/// enclosing filter/project/aggregate chain so unreferenced columns can be skipped
+/// during `decode_row`.
+fn compute_scan_used_slots(
+  plan: &PlanRef<'_>,
+  scan_id: PlanId,
+  scan_width: usize,
+) -> Option<Vec<usize>> {
+  if plan
+    .slot_li
+    .iter()
+    .any(|slot| matches!(slot, Slot::OuterRef(_)))
+  {
+    return None;
+  }
+  let mut used: Vec<usize> = Vec::new();
+  if let Some(PlanNode::Scan(scan)) = plan.node(scan_id)
+    && let Some(filter) = scan.filter
+  {
+    collect_expr_cols(plan, filter, scan_width, &mut used);
+  }
+  let mut cur = scan_id;
+  loop {
+    let parent_id = unique_plan_parent(plan, cur)?;
+    match plan.node(parent_id)? {
+      PlanNode::Filter { pred, .. } => {
+        collect_expr_cols(plan, *pred, scan_width, &mut used);
+        cur = parent_id;
+      }
+      PlanNode::Project { item_li, .. } => {
+        let slice = plan
+          .project_item_li
+          .get(item_li.start as usize..item_li.end as usize)?;
+        for item in slice {
+          collect_expr_cols(plan, item.expr, scan_width, &mut used);
+        }
+        break;
+      }
+      PlanNode::Aggregate(agg) => {
+        let group_slice = plan
+          .expr_ref_li
+          .get(agg.group_li.start as usize..agg.group_li.end as usize)?;
+        for &expr in group_slice {
+          collect_expr_cols(plan, expr, scan_width, &mut used);
+        }
+        let agg_ref_slice = plan
+          .agg_ref_li
+          .get(agg.agg_li.start as usize..agg.agg_li.end as usize)?;
+        for &idx in agg_ref_slice {
+          let item = plan.agg_item_li.get(idx as usize)?;
+          if let Some(arg) = item.arg {
+            collect_expr_cols(plan, arg, scan_width, &mut used);
+          }
+          if let Some(delim) = item.delim {
+            collect_expr_cols(plan, delim, scan_width, &mut used);
+          }
+          if let Some(filter) = item.filter {
+            collect_expr_cols(plan, filter, scan_width, &mut used);
+          }
+        }
+        break;
+      }
+      _ => return None,
+    }
+  }
+  used.sort_unstable();
+  used.dedup();
+  Some(used)
+}
+
+fn unique_plan_parent(plan: &PlanRef<'_>, child: PlanId) -> Option<PlanId> {
+  let mut found: Option<PlanId> = None;
+  for (idx, node) in plan.node_li.iter().enumerate() {
+    let uses_child = match node {
+      PlanNode::Filter { input, .. }
+      | PlanNode::Project { input, .. }
+      | PlanNode::Limit { input, .. }
+      | PlanNode::Distinct { input, .. }
+      | PlanNode::Sort { input, .. }
+      | PlanNode::Lateral { input, .. }
+      | PlanNode::CteRef(input) => *input == child,
+      PlanNode::Aggregate(agg) => agg.input == child,
+      PlanNode::Window(win) => win.input == child,
+      PlanNode::Join(join) => join.left == child || join.right == child,
+      PlanNode::SetOp { left, right, .. } => *left == child || *right == child,
+      PlanNode::Insert(ins) => ins.source_plan == Some(child),
+      PlanNode::Update(upd) => plan
+        .plan_ref_li
+        .get(upd.from_plan_li.start as usize..upd.from_plan_li.end as usize)
+        .is_some_and(|slice| slice.contains(&child)),
+      PlanNode::Delete(del) => plan
+        .plan_ref_li
+        .get(del.using_plan_li.start as usize..del.using_plan_li.end as usize)
+        .is_some_and(|slice| slice.contains(&child)),
+      PlanNode::Merge(m) => m.source == child,
+      PlanNode::Copy(c) => c.query == Some(child),
+      PlanNode::Explain(e) => e.input == child,
+      PlanNode::SingleRow
+      | PlanNode::Scan(_)
+      | PlanNode::IndexScan(_)
+      | PlanNode::ViewScan(_)
+      | PlanNode::SysViewScan(_)
+      | PlanNode::Values(_)
+      | PlanNode::TableFunc(_)
+      | PlanNode::Ddl(_) => false,
+    };
+    if uses_child {
+      if found.is_some() {
+        return None;
+      }
+      found = u32::try_from(idx).ok().map(PlanId);
+    }
+  }
+  found
+}
+
+fn collect_expr_cols(plan: &PlanRef<'_>, root: ExprId, scan_width: usize, out: &mut Vec<usize>) {
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr.node(id) else {
+      continue;
+    };
+    match node {
+      ExprNode::Column(slot) => {
+        let idx = *slot as usize;
+        if idx < scan_width {
+          out.push(idx);
+        }
+      }
+      ExprNode::Param(slot) => {
+        if let Some(Slot::Subquery(reference)) = plan.slot_li.get(*slot as usize)
+          && let Some(left) = reference.left
+        {
+          stack.push(left);
+        }
+      }
+      ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.push(*default);
+        if let Some(slice) = plan.expr.arg_slice(when_li.clone()) {
+          stack.extend_from_slice(slice);
+        }
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        if let Some(slice) = plan.expr.arg_slice(range.clone()) {
+          stack.extend_from_slice(slice);
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+pub(crate) fn exec_diag(err: ExecError) -> PgDiag {
+  PgDiag::new(err.sqlstate(), err.to_string())
+}
+
+pub(crate) fn store_diag(err: impl fmt::Display) -> PgDiag {
+  PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string())
+}
+
+pub(crate) fn internal(message: &str) -> PgDiag {
+  PgDiag::new(SQLSTATE_INTERNAL_ERROR, message)
+}
+
+fn plan_diag_err(err: anydb_plan::Error) -> PgDiag {
+  err.to_pg_diag()
+}
+
+pub(crate) fn now_sec() -> i64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |span| i64::try_from(span.as_secs()).unwrap_or(i64::MAX))
+}

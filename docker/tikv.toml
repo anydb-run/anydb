@@ -1,0 +1,33 @@
+# TiKV 9 node configuration shared by every node in the local cluster.
+#
+# Node identity, addresses and PD endpoints are passed on the command line by
+# docker-compose.yml, so this file only holds cluster-wide storage settings.
+
+[server]
+# Metrics and status endpoints; overridden per node on the command line.
+status-addr = "0.0.0.0:20180"
+
+[storage]
+# API v2 gives every keyspace its own `x`-prefixed region space and is required
+# by anydb's keyspace upper-bound handling.
+api-version = 2
+# RawKV TTL support used by session and lock leases.
+enable-ttl = true
+
+[in-memory-engine]
+# Keep hot regions in memory; the dataset in development fits in 1 GiB.
+enable = true
+capacity = "1GB"
+
+[cdc]
+# The changefeed layer polls TSO frequently so local tests see commits quickly.
+min-ts-interval = "50ms"
+
+[coprocessor]
+# Smaller regions keep the three-node development cluster balanced.
+region-split-size = "96MiB"
+region-split-keys = 960_000
+
+[resource-control]
+# Isolate tenants and background compaction on the shared cluster.
+enabled = true

@@ -1,0 +1,28 @@
+[package]
+name = "anydb_trigger"
+description = "Row and statement trigger engine with transition tables and replication semantics"
+keywords = ["database", "postgresql", "trigger", "tikv"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hipstr = "0.8.2"
+log = "0.4.35"
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_fory.workspace = true
+thiserror = "2.0.21"
+
+[dev-dependencies]
+ctor = "1.0.14"
+hio = { workspace = true, features = ["mock"] }
+hio_mock.workspace = true
+log_init = "0.1.40"

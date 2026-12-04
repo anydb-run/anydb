@@ -1,0 +1,360 @@
+//! Allocation-light text primitives shared by casts and built-ins.
+//!
+//! Substring search uses `memchr::memmem`; `LIKE`/`ILIKE` use a single-pass
+//! backtracking matcher with no intermediate pattern array. Number formatting
+//! goes through `itoa` and `zmij` instead of `format!`.
+
+use anydb_base::{Datum, JsonbRef, write_date, write_time, write_time_tz};
+use itoa::Buffer as ItoaBuffer;
+use memchr::memmem;
+use zmij::Buffer as ZmijBuffer;
+
+/// A parsed `LIKE` pattern atom.
+enum Pat {
+  /// `%`, zero or more characters.
+  Any,
+  /// `_`, exactly one character.
+  One,
+  /// A literal character.
+  Lit(char),
+}
+
+/// Reads the character starting at byte `index`.
+#[inline]
+fn char_at(text: &str, index: usize) -> Option<(char, usize)> {
+  text[index..]
+    .chars()
+    .next()
+    .map(|ch| (ch, index + ch.len_utf8()))
+}
+
+/// Parses the next pattern atom, honouring backslash escapes.
+fn pat_step(pattern: &str, index: usize) -> Option<(Pat, usize)> {
+  let (ch, next) = char_at(pattern, index)?;
+  match ch {
+    '%' => Some((Pat::Any, next)),
+    '_' => Some((Pat::One, next)),
+    '\\' => char_at(pattern, next).map(|(literal, after)| (Pat::Lit(literal), after)),
+    _ => Some((Pat::Lit(ch), next)),
+  }
+}
+
+/// Matches `text` against a SQL `LIKE` pattern with `\` as the escape char.
+pub(crate) fn like_match(text: &str, pattern: &str) -> bool {
+  // Fast path: a pattern without wildcards is plain equality.
+  if !pattern.contains(['%', '_', '\\']) {
+    return text == pattern;
+  }
+  let mut text_index = 0;
+  let mut pat_index = 0;
+  let mut star: Option<(usize, usize)> = None;
+  while text_index < text.len() {
+    let step = pat_step(pattern, pat_index);
+    match step {
+      Some((Pat::Any, next)) => {
+        star = Some((next, text_index));
+        pat_index = next;
+        continue;
+      }
+      Some((Pat::One, next)) => {
+        if let Some((_, after)) = char_at(text, text_index) {
+          text_index = after;
+          pat_index = next;
+          continue;
+        }
+      }
+      Some((Pat::Lit(literal), next)) => {
+        if let Some((found, after)) = char_at(text, text_index)
+          && found == literal
+        {
+          text_index = after;
+          pat_index = next;
+          continue;
+        }
+      }
+      // The pattern ended but text remains: fall through to backtracking so a
+      // trailing `%` can still absorb the rest, and a pattern without one
+      // fails instead of matching a prefix.
+      None => {}
+    }
+    let Some((star_pat, star_text)) = star else {
+      return false;
+    };
+    let Some((_, after)) = char_at(text, star_text) else {
+      return false;
+    };
+    star = Some((star_pat, after));
+    text_index = after;
+    pat_index = star_pat;
+  }
+  loop {
+    match pat_step(pattern, pat_index) {
+      Some((Pat::Any, next)) => pat_index = next,
+      Some(_) => return false,
+      None => return true,
+    }
+  }
+}
+
+/// Case-insensitive `LIKE`; both sides are case folded first.
+pub(crate) fn like_match_insensitive(text: &str, pattern: &str) -> bool {
+  like_match(&casefold(text), &casefold(pattern))
+}
+
+/// Unicode case folding with the `ß`/`ẞ` full-fold expansion.
+pub(crate) fn casefold(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  for ch in text.chars() {
+    match ch {
+      'ß' | 'ẞ' => out.push_str("ss"),
+      _ => out.extend(ch.to_lowercase()),
+    }
+  }
+  out
+}
+
+/// Lowercases with full Unicode mappings.
+pub(crate) fn lower(text: &str) -> String {
+  text.to_lowercase()
+}
+
+/// Uppercases with full Unicode mappings.
+pub(crate) fn upper(text: &str) -> String {
+  text.to_uppercase()
+}
+
+/// Byte offset of character index `index`, clamped to the text length.
+pub(crate) fn char_offset(text: &str, index: usize) -> usize {
+  text
+    .char_indices()
+    .nth(index)
+    .map_or(text.len(), |(offset, _)| offset)
+}
+
+/// SQL `substr`: one-based start, optional character length.
+pub(crate) fn substr(text: &str, start: i64, len: Option<i64>) -> &str {
+  let zero_based = start.saturating_sub(1);
+  let mut take = len.unwrap_or(i64::MAX);
+  if zero_based < 0 {
+    take = take.saturating_add(zero_based);
+  }
+  if take <= 0 {
+    return "";
+  }
+  let begin = zero_based.max(0) as usize;
+  let end = begin.saturating_add(usize::try_from(take).unwrap_or(usize::MAX));
+  let start_byte = char_offset(text, begin);
+  let end_byte = char_offset(text, end);
+  &text[start_byte..end_byte]
+}
+
+/// SQL `strpos`: one-based character position of `needle`, or zero.
+pub(crate) fn strpos(text: &str, needle: &str) -> usize {
+  memmem::find(text.as_bytes(), needle.as_bytes())
+    .map_or(0, |offset| text[..offset].chars().count() + 1)
+}
+
+/// Replaces every non-overlapping occurrence of `from` with `to`.
+pub(crate) fn replace_all(text: &str, from: &str, to: &str) -> String {
+  if from.is_empty() {
+    return text.to_owned();
+  }
+  let mut out = String::with_capacity(text.len());
+  let mut last = 0;
+  for hit in memmem::find_iter(text.as_bytes(), from.as_bytes()) {
+    out.push_str(&text[last..hit]);
+    out.push_str(to);
+    last = hit + from.len();
+  }
+  out.push_str(&text[last..]);
+  out
+}
+
+/// SQL `split_part`; `field` is one-based and negative values are rejected.
+pub(crate) fn split_part(text: &str, delim: &str, field: i64) -> Option<String> {
+  if field < 1 {
+    return None;
+  }
+  let target = usize::try_from(field - 1).ok()?;
+  if delim.is_empty() {
+    return Some(if target == 0 {
+      text.to_owned()
+    } else {
+      String::new()
+    });
+  }
+  let mut begin = 0;
+  let mut index = 0;
+  for hit in memmem::find_iter(text.as_bytes(), delim.as_bytes()) {
+    if index == target {
+      return Some(text[begin..hit].to_owned());
+    }
+    begin = hit + delim.len();
+    index += 1;
+  }
+  Some(if index == target {
+    text[begin..].to_owned()
+  } else {
+    String::new()
+  })
+}
+
+/// Encodes bytes as PostgreSQL `bytea` hex output.
+pub(crate) fn hex_encode(raw: &[u8]) -> String {
+  const DIGIT: &[u8; 16] = b"0123456789abcdef";
+  let mut out = String::with_capacity(raw.len().saturating_mul(2) + 2);
+  out.push_str("\\x");
+  for &byte in raw {
+    out.push(DIGIT[(byte >> 4) as usize] as char);
+    out.push(DIGIT[(byte & 0x0f) as usize] as char);
+  }
+  out
+}
+
+/// Decodes PostgreSQL `bytea` hex or escape input.
+pub(crate) fn bytea_decode(text: &str) -> Option<Vec<u8>> {
+  if let Some(body) = text.strip_prefix("\\x") {
+    return hex_decode(body);
+  }
+  let raw = text.as_bytes();
+  let mut out = Vec::with_capacity(raw.len());
+  let mut index = 0;
+  while index < raw.len() {
+    match raw[index] {
+      b'\\' => {
+        index += 1;
+        if index >= raw.len() {
+          return None;
+        }
+        if raw[index] == b'\\' {
+          out.push(b'\\');
+          index += 1;
+          continue;
+        }
+        if matches!(raw[index], b'0'..=b'7') && index + 2 < raw.len() {
+          let octal = &raw[index..index + 3];
+          if octal.iter().all(|digit| matches!(digit, b'0'..=b'7')) {
+            let value = u16::from(octal[0] - b'0') * 64
+              + u16::from(octal[1] - b'0') * 8
+              + u16::from(octal[2] - b'0');
+            out.push(u8::try_from(value).ok()?);
+            index += 3;
+            continue;
+          }
+        }
+        return None;
+      }
+      byte => {
+        out.push(byte);
+        index += 1;
+      }
+    }
+  }
+  Some(out)
+}
+
+/// Decodes a hexadecimal `bytea` body.
+pub(crate) fn hex_decode(body: &str) -> Option<Vec<u8>> {
+  if body.len() % 2 != 0 {
+    return None;
+  }
+  let mut out = Vec::with_capacity(body.len() / 2);
+  let raw = body.as_bytes();
+  for pair in raw.as_chunks::<2>().0 {
+    let high = hex_digit(pair[0])?;
+    let low = hex_digit(pair[1])?;
+    out.push((high << 4) | low);
+  }
+  Some(out)
+}
+
+/// One hexadecimal digit.
+fn hex_digit(byte: u8) -> Option<u8> {
+  match byte {
+    b'0'..=b'9' => Some(byte - b'0'),
+    b'a'..=b'f' => Some(byte - b'a' + 10),
+    b'A'..=b'F' => Some(byte - b'A' + 10),
+    _ => None,
+  }
+}
+
+/// Formats a datum as PostgreSQL text output, or `None` for `NULL`.
+pub(crate) fn datum_to_text(datum: Datum<'_>) -> Option<String> {
+  let text = match datum {
+    Datum::Null => return None,
+    Datum::Bool(value) => {
+      if value {
+        "true".to_owned()
+      } else {
+        "false".to_owned()
+      }
+    }
+    Datum::Int1(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Uint1(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Int2(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Uint2(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Int4(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Uint4(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Int8(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Uint8(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Int128(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Uint128(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Float4(value) => ZmijBuffer::new().format(value).to_owned(),
+    Datum::Float8(value) => ZmijBuffer::new().format(value).to_owned(),
+    Datum::Text(value) => value.to_owned(),
+    Datum::Bytea(value) => hex_encode(value),
+    Datum::Uuid(value) => value.to_string(),
+    Datum::Timestamp(value) => value.to_string(),
+    Datum::Date(epoch_day) => format_date(epoch_day),
+    Datum::Time(micro) => format_time(micro),
+    Datum::TimeTz(micro, offset) => format_time_tz(micro, offset),
+    Datum::Interval(value) => value.to_string(),
+    Datum::Vector(value) => format_vector(value),
+    Datum::Oid(value) => ItoaBuffer::new().format(value).to_owned(),
+    Datum::Jsonb(raw) => {
+      if let Some(jb) = JsonbRef::from_bytes(raw) {
+        let mut out = Vec::with_capacity(raw.len());
+        jb.write_json(&mut out);
+        String::from_utf8(out).unwrap_or_default()
+      } else {
+        String::from_utf8_lossy(raw).into_owned()
+      }
+    }
+    Datum::Inet(value) => value.to_string(),
+    Datum::Numeric(value) => value.to_string(),
+    Datum::Array(arr) => arr.to_string(),
+  };
+  Some(text)
+}
+
+fn format_date(epoch_day: i32) -> String {
+  let mut text = String::with_capacity(16);
+  let _ = write_date(&mut text, epoch_day);
+  text
+}
+
+fn format_time(micro: i64) -> String {
+  let mut text = String::with_capacity(16);
+  let _ = write_time(&mut text, micro);
+  text
+}
+
+fn format_time_tz(micro: i64, offset_sec: i32) -> String {
+  let mut text = String::with_capacity(20);
+  let _ = write_time_tz(&mut text, micro, offset_sec);
+  text
+}
+
+fn format_vector(value: &[f32]) -> String {
+  let mut text = String::with_capacity(2 + value.len() * 4);
+  let mut buf = ZmijBuffer::new();
+  text.push('[');
+  for (index, item) in value.iter().enumerate() {
+    if index != 0 {
+      text.push(',');
+    }
+    text.push_str(buf.format(*item));
+  }
+  text.push(']');
+  text
+}

@@ -1,0 +1,160 @@
+//! Global configuration precedence and target formatting tests.
+
+use std::{env, fs, path::PathBuf, process};
+
+use anydb_cli::{
+  cfg::{CliFileCfg, OutputFormat, SslMode, Target, split_user_tenant},
+  cli::{build_cfg, configure_cmd, load_file_cfg},
+};
+use clap_args::clap::{ArgMatches, Command};
+
+fn parse_match(arg_li: &[&str]) -> ArgMatches {
+  let mut full = vec!["anydb"];
+  full.extend_from_slice(arg_li);
+  configure_cmd(Command::new("anydb"))
+    .try_get_matches_from(full)
+    .expect("arguments parse")
+}
+
+fn temp_path(tag: &str) -> PathBuf {
+  env::temp_dir().join(format!("anydb_cli_{}_{tag}.nt", process::id()))
+}
+
+#[test]
+fn nested_text_file_is_parsed() {
+  let path = temp_path("file");
+  fs::write(
+    &path,
+    "host: file-host\nport: 6000\nuser: bob\npassword: s3cret\n\
+     sslmode: require\nformat: json\ndefault_tenant_timeout: 7s\n",
+  )
+  .expect("write config");
+  let file = load_file_cfg(Some(&path)).expect("load config");
+  fs::remove_file(&path).expect("remove config");
+  assert_eq!(file.host.as_deref(), Some("file-host"));
+  assert_eq!(file.port, Some(6000));
+  assert_eq!(file.sslmode, Some(SslMode::Require));
+  assert_eq!(file.format, Some(OutputFormat::Json));
+  assert_eq!(file.default_tenant_timeout.as_deref(), Some("7s"));
+}
+
+#[test]
+fn command_line_wins_over_file() {
+  let parsed = parse_match(&[
+    "--host",
+    "cli-host",
+    "--port",
+    "6543",
+    "--sslmode",
+    "verify-full",
+    "--format",
+    "csv",
+    "shell",
+  ]);
+  let file = CliFileCfg {
+    host: Some(String::from("file-host")),
+    port: Some(1234),
+    sslmode: Some(SslMode::Disable),
+    format: Some(OutputFormat::Table),
+    ..CliFileCfg::default()
+  };
+  let cfg = build_cfg(&parsed, file).expect("resolve config");
+  assert_eq!(cfg.host, "cli-host");
+  assert_eq!(cfg.port, 6543);
+  assert_eq!(cfg.sslmode, SslMode::VerifyFull);
+  assert_eq!(cfg.format, OutputFormat::Csv);
+}
+
+#[test]
+fn no_tls_overrides_sslmode() {
+  let parsed = parse_match(&["--no-tls", "--sslmode", "require", "shell"]);
+  let cfg = build_cfg(&parsed, CliFileCfg::default()).expect("resolve config");
+  assert_eq!(cfg.sslmode, SslMode::Disable);
+}
+
+#[test]
+fn cli_sslmode_wins_over_file_no_tls() {
+  let parsed = parse_match(&["--sslmode", "require", "shell"]);
+  let file = CliFileCfg {
+    no_tls: Some(true),
+    sslmode: Some(SslMode::VerifyFull),
+    ..CliFileCfg::default()
+  };
+  let cfg = build_cfg(&parsed, file).expect("resolve config");
+  assert_eq!(cfg.sslmode, SslMode::Require);
+}
+
+#[test]
+fn file_no_tls_disables_file_sslmode() {
+  let parsed = parse_match(&["shell"]);
+  let file = CliFileCfg {
+    no_tls: Some(true),
+    sslmode: Some(SslMode::Require),
+    ..CliFileCfg::default()
+  };
+  let cfg = build_cfg(&parsed, file).expect("resolve config");
+  assert_eq!(cfg.sslmode, SslMode::Disable);
+}
+
+#[test]
+fn file_defaults_fill_missing_values() {
+  let parsed = parse_match(&["shell"]);
+  let file = CliFileCfg {
+    sslmode: Some(SslMode::Allow),
+    format: Some(OutputFormat::Json),
+    default_tenant_timeout: Some(String::from("250ms")),
+    ..CliFileCfg::default()
+  };
+  let cfg = build_cfg(&parsed, file).expect("resolve config");
+  assert_eq!(cfg.sslmode, SslMode::Allow);
+  assert_eq!(cfg.format, OutputFormat::Json);
+  assert_eq!(cfg.default_tenant_timeout, Some(250));
+}
+
+#[test]
+fn target_label_uses_compound_role_and_tenant() {
+  let parsed = parse_match(&[
+    "--user",
+    "alice@acme",
+    "--host",
+    "db.internal",
+    "--port",
+    "5433",
+    "--database",
+    "app",
+    "shell",
+  ]);
+  let cfg = build_cfg(&parsed, CliFileCfg::default()).expect("resolve config");
+  assert_eq!(cfg.effective_tenant().as_deref(), Some("acme"));
+  let target = Target::from_cfg(&cfg);
+  assert_eq!(target.display_tenant().as_deref(), Some("acme"));
+  assert_eq!(target.label(), "alice@acme@db.internal:5433/app");
+}
+
+#[test]
+fn splits_compound_login_names() {
+  assert_eq!(
+    split_user_tenant("bob@tenant"),
+    (String::from("bob"), Some(String::from("tenant")))
+  );
+  assert_eq!(split_user_tenant("bob"), (String::from("bob"), None));
+}
+
+#[test]
+fn global_flags_after_subcommand_are_seen() {
+  let parsed = parse_match(&["shell", "--host", "late-host", "--format", "json"]);
+  let cfg = build_cfg(&parsed, CliFileCfg::default()).expect("resolve config");
+  assert_eq!(cfg.host, "late-host");
+  assert_eq!(cfg.format, OutputFormat::Json);
+}
+
+#[test]
+fn invalid_sslmode_is_rejected() {
+  let result = configure_cmd(Command::new("anydb")).try_get_matches_from([
+    "anydb",
+    "--sslmode",
+    "bogus",
+    "shell",
+  ]);
+  assert!(result.is_err());
+}

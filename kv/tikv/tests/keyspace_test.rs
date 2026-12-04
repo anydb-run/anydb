@@ -1,0 +1,240 @@
+//! API v2 keyspace resolution, prefix isolation and destroy-range guards.
+
+use std::{error, time::Instant};
+
+use anydb_base::{RootScope, TimeoutBudget};
+use anydb_kv::{
+  GcCoordinator, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, MockTxn, SafePointV2,
+  TxnCfg, resolve_keyspace, unsafe_destroy_range,
+};
+use anydb_kv_proto::keyspacepb::KeyspaceState;
+use anydb_tuple::{decode_memcmp, encode_i64};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
+  let mut key = vec![b't'];
+  key.extend_from_slice(&encode_i64(table));
+  key.extend_from_slice(b"_r");
+  key.extend_from_slice(handle);
+  key
+}
+
+#[test]
+fn resolve_enforces_enabled_state_and_auto_create() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let scope = RootScope::named("ks_alpha")?;
+    assert!(matches!(
+      resolve_keyspace(&cluster, &scope, false).await,
+      Err(KvError::InvalidKeyspace(_))
+    ));
+    let codec = resolve_keyspace(&cluster, &scope, true).await?;
+    assert_eq!(codec.name(), "ks_alpha");
+    assert_eq!(codec.prefix()[0], b'x');
+    assert_eq!(codec.prefix().len(), 4);
+    assert!(!codec.end_key().is_empty());
+
+    cluster.set_keyspace_state("ks_alpha", KeyspaceState::Disabled);
+    assert!(matches!(
+      resolve_keyspace(&cluster, &scope, false).await,
+      Err(KvError::InvalidKeyspace(_))
+    ));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pack_and_strip_never_leak_between_keyspaces() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let alpha = cluster.add_keyspace("ks_alpha");
+    let beta = cluster.add_keyspace("ks_beta");
+    assert_ne!(alpha.id, beta.id);
+    let alpha = cluster.codec("ks_alpha")?;
+    let beta = cluster.codec("ks_beta")?;
+
+    let logical = row_key(1024, b"row");
+    let alpha_physical = alpha.pack_key(&logical);
+    let beta_physical = beta.pack_key(&logical);
+    assert_ne!(alpha_physical, beta_physical);
+    assert_eq!(alpha.strip_key(&alpha_physical)?, logical);
+    assert!(alpha.strip_key(&beta_physical).is_err());
+
+    let range = alpha.pack_range(&row_key(1024, b"a"), b"");
+    assert!(!range.start.is_empty());
+    assert_eq!(range.end, alpha.end_key().to_vec());
+    assert!(range.start < range.end);
+
+    let (mce_start, mce_end) = alpha.mce_bound();
+    let (prefix, _) = decode_memcmp(&mce_start)?;
+    let (upper, _) = decode_memcmp(&mce_end)?;
+    assert_eq!(prefix, alpha.prefix());
+    assert_eq!(upper, alpha.end_key());
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn logical_keys_are_physically_isolated() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    cluster.add_keyspace("ks_alpha");
+    cluster.add_keyspace("ks_beta");
+    let alpha = cluster.codec("ks_alpha")?;
+    let beta = cluster.codec("ks_beta")?;
+    let key = row_key(1024, b"same");
+
+    let mut alpha_txn = MockTxn::begin(
+      cluster.clone(),
+      alpha.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    alpha_txn.put(&key, b"alpha")?;
+    alpha_txn.commit().await?;
+
+    let mut beta_txn = MockTxn::begin(
+      cluster.clone(),
+      beta.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    beta_txn.put(&key, b"beta")?;
+    beta_txn.commit().await?;
+
+    let alpha_reader = MockTxn::begin(
+      cluster.clone(),
+      alpha,
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    let beta_reader =
+      MockTxn::begin(cluster.clone(), beta, TxnCfg::new(), TimeoutBudget::empty()).await?;
+    assert_eq!(alpha_reader.get(&key).await?, Some(b"alpha".to_vec()));
+    assert_eq!(beta_reader.get(&key).await?, Some(b"beta".to_vec()));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn destroy_range_is_guarded_and_stays_inside_one_keyspace() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    cluster.add_keyspace("ks_alpha");
+    cluster.add_keyspace("ks_beta");
+    let alpha = cluster.codec("ks_alpha")?;
+    let beta = cluster.codec("ks_beta")?;
+    let alpha_client = MockTiKvClient::new(cluster.clone(), alpha.clone());
+    let beta_client = MockTiKvClient::new(cluster.clone(), beta.clone());
+    let key = row_key(1024, b"same");
+
+    for (codec, value) in [(&alpha, b"alpha".as_slice()), (&beta, b"beta".as_slice())] {
+      let mut txn = MockTxn::begin(
+        cluster.clone(),
+        codec.clone(),
+        TxnCfg::new(),
+        TimeoutBudget::empty(),
+      )
+      .await?;
+      txn.put(&key, value)?;
+      txn.commit().await?;
+    }
+
+    let start = row_key(1024, b"");
+    unsafe_destroy_range(
+      &alpha_client,
+      &start,
+      b"",
+      MIN_PHYSICAL_TABLE_ID,
+      TimeoutBudget::empty(),
+      Instant::now(),
+    )
+    .await?;
+    let remaining = cluster.key_li();
+    assert!(!remaining.is_empty());
+    for physical in remaining {
+      assert!(beta.strip_key(&physical).is_ok(), "beta data disappeared");
+    }
+
+    let foreign_start = beta.pack_key(&row_key(2048, b"x"));
+    assert!(matches!(
+      alpha.validate_unsafe_destroy_range(&foreign_start, beta.end_key(), 1024),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+    let system_start = alpha.pack_key(&row_key(5, b"x"));
+    assert!(matches!(
+      alpha.validate_unsafe_destroy_range(&system_start, alpha.end_key(), 1024),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+    unsafe_destroy_range(
+      &beta_client,
+      &row_key(2048, b"x"),
+      b"",
+      1024,
+      TimeoutBudget::empty(),
+      Instant::now(),
+    )
+    .await?;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn gc_coordinator_namespaces_services_and_gates_destroy() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    cluster.add_keyspace("ks_alpha");
+    let alpha = cluster.codec("ks_alpha")?;
+    let client = MockTiKvClient::new(cluster.clone(), alpha.clone());
+    let coordinator = GcCoordinator::new(&alpha, 3);
+    let expected = format!("anydb_ks{}_slot_3", alpha.id().get());
+    assert_eq!(coordinator.service_id(), expected.as_bytes());
+    assert!(GcCoordinator::validate_service_id(
+      alpha.id().get(),
+      coordinator.service_id()
+    ));
+    assert!(!GcCoordinator::validate_service_id(
+      alpha.id().get() + 1,
+      coordinator.service_id()
+    ));
+
+    let safe_point = coordinator.advance(&cluster, true, 100, 60).await?;
+    assert_eq!(safe_point.min(), 100);
+
+    let blocked = SafePointV2 {
+      gc_safe_point: 100,
+      service_safe_point: 90,
+    };
+    let range = row_key(1024, b"");
+    let done = coordinator
+      .drain_destroy(&client, blocked, 100, &[(range.clone(), Vec::new())])
+      .await?;
+    assert_eq!(done, 0);
+
+    let eligible = SafePointV2 {
+      gc_safe_point: 200,
+      service_safe_point: 200,
+    };
+    let done = coordinator
+      .drain_destroy(&client, eligible, 100, &[(range, Vec::new())])
+      .await?;
+    assert_eq!(done, 1);
+    assert_eq!(cluster.destroy_li().len(), 1);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}

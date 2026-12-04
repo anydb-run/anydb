@@ -1,0 +1,376 @@
+//! Single choke point for the TiKV API v2 `x{keyspace}` physical prefix.
+//!
+//! Every outbound key is packed here and every inbound key is stripped here.
+//! Upper layers only ever see logical keys; a foreign prefix, an empty range
+//! end or a range destruction that crosses the keyspace boundary is rejected
+//! before any request reaches TiKV.
+
+use std::time::Instant;
+
+use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, RootScope, TimeoutBudget};
+use anydb_kv_proto::{
+  coprocessor,
+  keyspacepb::{KeyspaceMeta, KeyspaceState},
+  kvrpcpb,
+};
+use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_i64, encode_memcmp};
+use hipstr::LocalHipStr;
+use smallvec::SmallVec;
+
+use crate::{
+  backend::{DestroyReq, KvClient},
+  error::{KvError, KvResult},
+  txn::ReadMode,
+};
+
+/// Physical table identifiers below this value are reserved for system metadata.
+pub const MIN_PHYSICAL_TABLE_ID: i64 = 1024;
+
+/// Keyspace metadata source used while connecting.
+pub trait KeyspaceSource {
+  /// Loads one keyspace by name.
+  fn load_keyspace(&self, name: &str) -> impl Future<Output = KvResult<Option<KeyspaceMeta>>>;
+
+  /// Creates one keyspace through the PD HTTP API v2.
+  fn create_keyspace(&self, name: &str) -> impl Future<Output = KvResult<()>>;
+}
+
+/// Resolved API v2 keyspace and its precomputed physical bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyspaceCodec {
+  id: KeyspaceId,
+  name: LocalHipStr<'static>,
+  prefix: [u8; 4],
+  end_key: SmallVec<[u8; 4]>,
+}
+
+impl KeyspaceCodec {
+  /// Builds a codec for an already validated keyspace identifier.
+  pub fn new(id: KeyspaceId, name: &str) -> Self {
+    Self {
+      id,
+      name: LocalHipStr::from(name),
+      prefix: id.api_v2_prefix(),
+      end_key: id.api_v2_upper_bound(),
+    }
+  }
+
+  /// Keyspace identifier.
+  #[inline]
+  pub const fn id(&self) -> KeyspaceId {
+    self.id
+  }
+
+  /// Verifies that this codec belongs to `expected`.
+  #[inline]
+  pub const fn assert_keyspace_id(&self, expected: KeyspaceId) -> KvResult<()> {
+    if self.id.get() != expected.get() {
+      return Err(KvError::InvalidKeyspace("keyspace id mismatch"));
+    }
+    Ok(())
+  }
+
+  /// Keyspace name.
+  #[inline]
+  pub fn name(&self) -> &str {
+    self.name.as_str()
+  }
+
+  /// Four physical prefix bytes `[b'x', id[2], id[1], id[0]]`.
+  #[inline]
+  pub const fn prefix(&self) -> &[u8; 4] {
+    &self.prefix
+  }
+
+  /// Exclusive physical upper bound of this keyspace; never empty.
+  #[inline]
+  pub fn end_key(&self) -> &[u8] {
+    &self.end_key
+  }
+
+  /// Prepends the keyspace prefix to one logical key.
+  #[inline]
+  pub fn pack_key(&self, logical_key: &[u8]) -> Vec<u8> {
+    let mut physical = Vec::with_capacity(self.prefix.len() + logical_key.len());
+    physical.extend_from_slice(&self.prefix);
+    physical.extend_from_slice(logical_key);
+    physical
+  }
+
+  /// Strips the keyspace prefix, rejecting a key from another keyspace.
+  pub fn strip_key<'a>(&self, physical_key: &'a [u8]) -> KvResult<&'a [u8]> {
+    physical_key
+      .strip_prefix(self.prefix.as_slice())
+      .ok_or(KvError::InvalidKeyspace(
+        "key outside the configured keyspace",
+      ))
+  }
+
+  /// Packs a logical half-open range, always producing two non-empty bounds.
+  pub fn pack_range(&self, begin: &[u8], end: &[u8]) -> coprocessor::KeyRange {
+    let start = self.pack_key(begin);
+    let mut end = if end.is_empty() {
+      self.end_key.to_vec()
+    } else {
+      self.pack_key(end)
+    };
+    if end.as_slice() > self.end_key.as_slice() {
+      end = self.end_key.to_vec();
+    }
+    coprocessor::KeyRange { start, end }
+  }
+
+  /// MemComparable bounds `[MCE(prefix), MCE(end_key))` for PD and CDC.
+  pub fn mce_bound(&self) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(16);
+    let mut end = Vec::with_capacity(16);
+    encode_memcmp(&self.prefix, &mut start);
+    encode_memcmp(&self.end_key, &mut end);
+    (start, end)
+  }
+
+  /// Rejects a range destruction that leaves this keyspace or touches system data.
+  ///
+  /// This guard is deliberately local and cannot be bypassed: a caller that
+  /// reaches the store layer already proved that `start` belongs to this
+  /// keyspace, that `end` stops at its upper bound and that the first physical
+  /// table is a user table.
+  pub fn validate_unsafe_destroy_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    min_phys_table_id: i64,
+  ) -> KvResult<()> {
+    if !start.starts_with(self.prefix.as_slice()) {
+      return Err(KvError::UnsafeDestroyRejected(
+        "range start is outside the configured keyspace",
+      ));
+    }
+    if end.is_empty() || end > self.end_key.as_slice() {
+      return Err(KvError::UnsafeDestroyRejected(
+        "range end crosses the keyspace upper bound",
+      ));
+    }
+    if start >= end {
+      return Err(KvError::UnsafeDestroyRejected("empty destroy range"));
+    }
+    let logical = self.strip_key(start)?;
+    let table = logical
+      .strip_prefix(&[TABLE_PREFIX])
+      .and_then(|raw| raw.get(..ID_LEN))
+      .map(decode_i64)
+      .transpose()
+      .map_err(|_| KvError::UnsafeDestroyRejected("malformed table key"))?
+      .ok_or(KvError::UnsafeDestroyRejected(
+        "range does not start at a table",
+      ))?;
+    if table < min_phys_table_id {
+      return Err(KvError::UnsafeDestroyRejected(
+        "range touches a system or reserved table",
+      ));
+    }
+    Ok(())
+  }
+
+  /// Builds the routing context attached to every outbound request.
+  pub fn build_context(&self, cfg: ContextCfg<'_>) -> KvResult<kvrpcpb::Context> {
+    if let Some(kind) = cfg.budget.expired_kind(cfg.now) {
+      return Err(KvError::Timeout(kind));
+    }
+    let remaining_ms = cfg.budget.remaining_ms(cfg.now).unwrap_or(0);
+    let resource_control = kvrpcpb::ResourceControlContext {
+      resource_group_name: cfg.resource_group.to_owned(),
+      penalty: None,
+      override_priority: cfg.override_priority,
+    };
+    Ok(kvrpcpb::Context {
+      region_id: 0,
+      region_epoch: None,
+      peer: None,
+      term: 0,
+      priority: 0,
+      isolation_level: cfg.read_mode.isolation_level(),
+      not_fill_cache: cfg.not_fill_cache,
+      sync_log: false,
+      record_time_stat: false,
+      record_scan_stat: false,
+      replica_read: cfg.read_mode.is_follower(),
+      resolved_lock_li: cfg.resolved_lock_li.to_vec(),
+      max_execution_duration_ms: remaining_ms,
+      applied_index: 0,
+      task_id: 0,
+      stale_read: cfg.read_mode.is_stale(),
+      resource_group_tag: Vec::new(),
+      disk_full_opt: if cfg.disk_full_allowed {
+        kvrpcpb::DiskFullOpt::AllowedOnAlmostFull as i32
+      } else {
+        kvrpcpb::DiskFullOpt::NotAllowedOnFull as i32
+      },
+      is_retry_request: cfg.is_retry_request,
+      api_version: kvrpcpb::ApiVersion::V2 as i32,
+      committed_lock_li: cfg.committed_lock_li.to_vec(),
+      trace_context: None,
+      request_source: cfg.request_source.to_owned(),
+      txn_source: cfg.txn_source,
+      busy_threshold_ms: cfg.busy_threshold_ms,
+      resource_control_context: Some(resource_control),
+      keyspace_id: self.id.get(),
+      buckets_version: cfg.buckets_version,
+      source_stmt: None,
+      cluster_id: cfg.cluster_id,
+    })
+  }
+}
+
+/// Inputs of [`KeyspaceCodec::build_context`].
+#[derive(Debug, Clone, Copy)]
+pub struct ContextCfg<'a> {
+  /// Cluster identifier reported by PD.
+  pub cluster_id: u64,
+  /// Remaining deadline budget of the running statement.
+  pub budget: TimeoutBudget,
+  /// Monotonic reading used to evaluate the budget.
+  pub now: Instant,
+  /// Read routing mode.
+  pub read_mode: ReadMode,
+  /// Transaction source marker; zero for ordinary SQL.
+  pub txn_source: u64,
+  /// Resource control group name.
+  pub resource_group: &'a str,
+  /// Bucket version of the routed region; zero disables buckets.
+  pub buckets_version: u64,
+  /// Follower-read hedge threshold in milliseconds.
+  pub busy_threshold_ms: u32,
+  /// Metrics label of the request source.
+  pub request_source: &'a str,
+  /// Skip filling the block cache.
+  pub not_fill_cache: bool,
+  /// Resource control priority override.
+  pub override_priority: u64,
+  /// Whether a cleanup request may proceed on an almost-full store.
+  pub disk_full_allowed: bool,
+  /// Whether this request is a retry of an earlier attempt.
+  pub is_retry_request: bool,
+  /// Resolved transaction start timestamps carried by the context.
+  pub resolved_lock_li: &'a [u64],
+  /// Commit timestamps of resolved transactions.
+  pub committed_lock_li: &'a [u64],
+}
+
+impl Default for ContextCfg<'_> {
+  fn default() -> Self {
+    Self {
+      cluster_id: 0,
+      budget: TimeoutBudget::empty(),
+      now: Instant::now(),
+      read_mode: ReadMode::Leader,
+      txn_source: 0,
+      resource_group: "default",
+      buckets_version: 0,
+      busy_threshold_ms: 0,
+      request_source: "external",
+      not_fill_cache: false,
+      override_priority: 0,
+      disk_full_allowed: false,
+      is_retry_request: false,
+      resolved_lock_li: &[],
+      committed_lock_li: &[],
+    }
+  }
+}
+
+/// Resolves a root scope through `keyspacepb.LoadKeyspace`.
+pub async fn resolve_keyspace<S: KeyspaceSource>(
+  source: &S,
+  scope: &RootScope,
+  auto_create: bool,
+) -> KvResult<KeyspaceCodec> {
+  if let RootScope::Id(id) = scope {
+    // An explicit identifier skips the name lookup, but a metadata record
+    // that is reachable under the conventional name must still be enabled;
+    // silently accepting a disabled or foreign keyspace would route a tenant
+    // into storage that the control plane already fenced off.
+    let name = format!("ks_{}", id.get());
+    if let Some(meta) = source.load_keyspace(&name).await?
+      && meta.id == id.get()
+    {
+      return enabled_codec(&meta);
+    }
+    return Ok(KeyspaceCodec::new(*id, &name));
+  }
+  let name = scope
+    .keyspace_name()
+    .ok_or(KvError::InvalidKeyspace("missing keyspace name"))?;
+  if let Some(meta) = source.load_keyspace(name).await? {
+    return enabled_codec(&meta);
+  }
+  if !auto_create {
+    return Err(KvError::InvalidKeyspace("keyspace does not exist"));
+  }
+  source.create_keyspace(name).await?;
+  let meta = source
+    .load_keyspace(name)
+    .await?
+    .ok_or(KvError::InvalidKeyspace("keyspace missing after creation"))?;
+  enabled_codec(&meta)
+}
+
+/// Resolves (and optionally creates) every requested slot in `layout`.
+pub async fn resolve_keyspace_layout<S: KeyspaceSource>(
+  source: &S,
+  layout: &KeyspaceLayout,
+  slot_li: &[KeyspaceSlot],
+  auto_create: bool,
+) -> KvResult<Vec<(KeyspaceSlot, KeyspaceCodec)>> {
+  let mut out = Vec::with_capacity(slot_li.len());
+  for &slot in slot_li {
+    let name = layout.name_for(slot);
+    let scope = RootScope::named(name.as_str())?;
+    let codec = resolve_keyspace(source, &scope, auto_create).await?;
+    out.push((slot, codec));
+  }
+  Ok(out)
+}
+
+/// Validates that the loaded keyspace is enabled and inside the 24-bit space.
+fn enabled_codec(meta: &KeyspaceMeta) -> KvResult<KeyspaceCodec> {
+  if meta.state != KeyspaceState::Enabled as i32 {
+    return Err(KvError::InvalidKeyspace("keyspace is not enabled"));
+  }
+  let id = KeyspaceId::new(meta.id)?;
+  Ok(KeyspaceCodec::new(id, &meta.name))
+}
+
+/// Validates and then destroys one logical range on every replica store.
+///
+/// The guard runs before any byte leaves the process, so an out-of-keyspace or
+/// system-table range is rejected locally.
+pub async fn unsafe_destroy_range<B: KvClient>(
+  backend: &B,
+  start: &[u8],
+  end: &[u8],
+  min_phys_table_id: i64,
+  budget: TimeoutBudget,
+  now: Instant,
+) -> KvResult<()> {
+  let codec = backend.keyspace();
+  let physical_start = codec.pack_key(start);
+  let physical_end = if end.is_empty() {
+    codec.end_key().to_vec()
+  } else {
+    codec.pack_key(end)
+  };
+  let min_phys_table_id = min_phys_table_id.max(MIN_PHYSICAL_TABLE_ID);
+  codec.validate_unsafe_destroy_range(&physical_start, &physical_end, min_phys_table_id)?;
+  let req = DestroyReq::new(physical_start, physical_end, budget, now)?;
+  backend.destroy_range(req).await
+}
+
+/// Builds the physical key of `table` plus `handle`.
+pub fn table_key(codec: &KeyspaceCodec, table: i64, handle: &[u8]) -> Vec<u8> {
+  let mut logical = Vec::with_capacity(1 + ID_LEN + handle.len());
+  logical.push(TABLE_PREFIX);
+  logical.extend_from_slice(&encode_i64(table));
+  logical.extend_from_slice(handle);
+  codec.pack_key(&logical)
+}
