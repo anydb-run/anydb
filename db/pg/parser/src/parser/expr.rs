@@ -1079,7 +1079,7 @@ impl<'a> Parser<'a> {
       "position" => SpecialFunc::Position,
       "overlay" => SpecialFunc::Overlay,
       "trim" => SpecialFunc::Trim,
-      _ if ident.as_str().starts_with("xml") || ident.as_str().starts_with("json") => {
+      _ if ident.as_str().starts_with("xml") || is_sql_json_func(ident.as_str()) => {
         SpecialFunc::Tolerant
       }
       _ => return None,
@@ -1252,6 +1252,23 @@ impl<'a> Parser<'a> {
       span: self.span_from(start),
     }))
   }
+}
+
+/// Standard SQL/JSON functions whose positional clause syntax is skipped.
+fn is_sql_json_func(name: &str) -> bool {
+  matches!(
+    name,
+    "json_array"
+      | "json_object"
+      | "json_value"
+      | "json_query"
+      | "json_exists"
+      | "json_table"
+      | "json_scalar"
+      | "json_serialize"
+      | "json_arrayagg"
+      | "json_objectagg"
+  )
 }
 
 /// Keyword-separated function argument forms.

@@ -2,7 +2,10 @@
 
 use core::str::from_utf8;
 
-use anydb_base::{Datum, JsonbDoc, JsonbRef};
+use anydb_base::{
+  Datum, JsonbDoc, JsonbRef, jsonb_build_array, jsonb_build_object, jsonb_from_datum, jsonb_insert,
+  jsonb_set, jsonb_strip_nulls,
+};
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 
 use super::{EvalCtx, ops::as_text};
@@ -17,6 +20,18 @@ pub(crate) fn call<'a>(
   arg_li: &[Datum<'a>],
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
+  if matches!(
+    id,
+    FuncId::JsonbBuildObject
+      | FuncId::JsonbBuildArray
+      | FuncId::JsonbSet
+      | FuncId::JsonbInsert
+      | FuncId::JsonbStripNulls
+      | FuncId::ToJsonb
+      | FuncId::ToJson
+  ) {
+    return call_construct(id, arg_li, ctx);
+  }
   let lhs = first(arg_li)?;
   if let Datum::Jsonb(raw) = lhs
     && let Some(jb) = JsonbRef::from_bytes(raw)
@@ -291,6 +306,99 @@ fn type_name_of(value: &Value) -> &'static str {
     JsonType::Object => "object",
     JsonType::Array => "array",
   }
+}
+
+fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  match id {
+    FuncId::JsonbBuildArray => {
+      let doc = jsonb_build_array(arg_li).map_err(|_| Error::Json("cannot build jsonb array"))?;
+      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+    }
+    FuncId::JsonbBuildObject => {
+      if arg_li.len() % 2 != 0 {
+        return Err(Error::InvalidArgument(
+          "jsonb_build_object requires key/value pairs",
+        ));
+      }
+      let mut pair_li = Vec::with_capacity(arg_li.len() / 2);
+      for pair in arg_li.as_chunks::<2>().0 {
+        let key = pair[0];
+        if key.is_null() {
+          return Err(Error::InvalidArgument("jsonb build key must not be null"));
+        }
+        let key = as_text(key)?;
+        pair_li.push((key, pair[1]));
+      }
+      let doc =
+        jsonb_build_object(&pair_li).map_err(|_| Error::Json("cannot build jsonb object"))?;
+      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+    }
+    FuncId::ToJsonb | FuncId::ToJson => {
+      let value = first(arg_li)?;
+      let doc = jsonb_from_datum(value).map_err(|_| Error::Json("cannot convert to jsonb"))?;
+      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+    }
+    FuncId::JsonbStripNulls => {
+      let raw = jsonb_bytes(first(arg_li)?)?;
+      let doc = jsonb_strip_nulls(raw).map_err(|_| Error::Json("cannot strip jsonb nulls"))?;
+      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+    }
+    FuncId::JsonbSet | FuncId::JsonbInsert => {
+      let target = first(arg_li)?;
+      let path = second(arg_li)?;
+      let value = arg_li
+        .get(2)
+        .copied()
+        .ok_or(Error::InvalidArgument("missing jsonb payload"))?;
+      if target.is_null() || path.is_null() || value.is_null() {
+        return Ok(Datum::Null);
+      }
+      let raw = jsonb_bytes(target)?;
+      let patch = jsonb_bytes(value)?;
+      let path_li = path_segment_li(path)?;
+      let flag = arg_li.get(3).and_then(|datum| match datum {
+        Datum::Bool(flag) => Some(*flag),
+        _ => None,
+      });
+      let doc = if id == FuncId::JsonbSet {
+        jsonb_set(raw, &path_li, patch, flag.unwrap_or(true))
+      } else {
+        jsonb_insert(raw, &path_li, patch, flag.unwrap_or(false))
+      }
+      .map_err(|_| Error::Json("cannot mutate jsonb document"))?;
+      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+    }
+    _ => Err(Error::InvalidArgument("not a jsonb constructor")),
+  }
+}
+
+fn jsonb_bytes<'a>(datum: Datum<'a>) -> Result<&'a [u8]> {
+  match datum {
+    Datum::Jsonb(raw) => Ok(raw),
+    other => Err(Error::TypeMismatch {
+      expected: "jsonb",
+      actual: super::ops::type_name(other),
+    }),
+  }
+}
+
+fn path_segment_li<'a>(datum: Datum<'a>) -> Result<Vec<&'a str>> {
+  if let Datum::Array(array) = datum {
+    let mut out = Vec::with_capacity(array.len());
+    for index in 0..array.len() {
+      if array.is_null(index) {
+        return Err(Error::InvalidArgument(
+          "jsonb path element must not be null",
+        ));
+      }
+      let text = array
+        .get_str(index)
+        .ok_or(Error::InvalidArgument("jsonb path element must be text"))?;
+      out.push(text);
+    }
+    return Ok(out);
+  }
+  Ok(split_json_path(as_text(datum)?))
 }
 
 /// First argument.

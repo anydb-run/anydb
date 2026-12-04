@@ -32,6 +32,7 @@ pub(crate) fn call<'a>(
     FuncId::DatePart | FuncId::Extract => extract(arg_li),
     FuncId::Age => age(arg_li, ctx),
     FuncId::Timezone => timezone(arg_li),
+    FuncId::DateBin => date_bin(arg_li),
     _ => Err(Error::InvalidArgument("not a time function")),
   }
 }
@@ -284,6 +285,37 @@ fn timezone<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
     .to_zoned_datetime(TimeZone::UTC)?
     .timestamp();
   Ok(Datum::Timestamp(wall))
+}
+
+/// `date_bin(stride, source, origin)`.
+fn date_bin<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  let stride = match first(arg_li)? {
+    Datum::Interval(value) => value,
+    Datum::Text(text) => super::ops::parse_interval_text(text)?,
+    other => {
+      return Err(Error::TypeMismatch {
+        expected: "interval",
+        actual: type_name(other),
+      });
+    }
+  };
+  if stride.month != 0 {
+    return Err(Error::InvalidArgument(
+      "date_bin stride cannot contain months",
+    ));
+  }
+  let stride_micro =
+    i128::from(stride.day) * SECS_PER_DAY as i128 * 1_000_000 + i128::from(stride.micro);
+  if stride_micro <= 0 {
+    return Err(Error::InvalidArgument("date_bin stride must be positive"));
+  }
+  let source = as_timestamp(second(arg_li, 1)?)?.as_microsecond();
+  let origin = as_timestamp(second(arg_li, 2)?)?.as_microsecond();
+  let diff = i128::from(source) - i128::from(origin);
+  let bucket = diff.div_euclid(stride_micro);
+  let result = i128::from(origin) + bucket * stride_micro;
+  let micros = i64::try_from(result).map_err(|_| Error::NumericOutOfRange("timestamp"))?;
+  Ok(Datum::Timestamp(Timestamp::from_microsecond(micros)?))
 }
 
 /// First argument.

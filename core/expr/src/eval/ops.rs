@@ -9,7 +9,7 @@ use core::{
   str::{FromStr, from_utf8},
 };
 
-use anydb_base::{Datum, JsonbDoc, JsonbRef, PgNumeric, SqlType};
+use anydb_base::{Datum, JsonbDoc, JsonbRef, PgInterval, PgNumeric, SqlType};
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
@@ -1072,6 +1072,7 @@ pub(crate) fn cast_value<'a>(
     SqlType::Bytea => cast_to_bytea(value, ctx),
     SqlType::Uuid => cast_to_uuid(value),
     SqlType::Json | SqlType::Jsonb => cast_to_json(value, to, ctx),
+    SqlType::Interval => cast_to_interval(value),
     SqlType::Inet | SqlType::Cidr => cast_to_inet(value),
     SqlType::Vector => cast_to_vector(value, ctx),
     SqlType::Date => cast_to_date(value),
@@ -1368,6 +1369,120 @@ fn cast_to_json<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Resu
       actual: type_name(other),
     }),
   }
+}
+
+fn cast_to_interval(value: Datum<'_>) -> Result<Datum<'static>> {
+  if let Datum::Interval(interval) = value {
+    return Ok(Datum::Interval(interval));
+  }
+  let Datum::Text(raw) = value else {
+    return Err(Error::InvalidCast {
+      from: type_name(value),
+      to: SqlType::Interval.name(),
+    });
+  };
+  Ok(Datum::Interval(parse_interval_text(raw)?))
+}
+
+pub(crate) fn parse_interval_text(raw: &str) -> Result<PgInterval> {
+  let text = raw.trim().trim_start_matches('@').trim();
+  if text.is_empty() {
+    return Ok(PgInterval {
+      month: 0,
+      day: 0,
+      micro: 0,
+    });
+  }
+  let mut out = PgInterval {
+    month: 0,
+    day: 0,
+    micro: 0,
+  };
+  let mut token_li = text.split_whitespace().peekable();
+  while let Some(token) = token_li.next() {
+    let token = token.trim_end_matches(',');
+    if token.is_empty() {
+      continue;
+    }
+    if token.contains(':') {
+      out.micro = out
+        .micro
+        .checked_add(parse_clock_text(token)?)
+        .ok_or(Error::NumericOutOfRange("interval"))?;
+      continue;
+    }
+    let value: f64 = token
+      .parse()
+      .map_err(|_| Error::InvalidArgument("invalid interval literal"))?;
+    let unit = token_li.next().unwrap_or("second");
+    accumulate_interval(&mut out, value, unit)?;
+  }
+  Ok(out)
+}
+
+fn parse_clock_text(text: &str) -> Result<i64> {
+  let parts: Vec<&str> = text.split(':').collect();
+  let (hour, minute, second) = match parts.as_slice() {
+    [hour, minute, second] => (
+      hour.parse::<f64>().unwrap_or(0.0),
+      minute.parse::<f64>().unwrap_or(0.0),
+      second.parse::<f64>().unwrap_or(0.0),
+    ),
+    [minute, second] => (
+      0.0,
+      minute.parse::<f64>().unwrap_or(0.0),
+      second.parse::<f64>().unwrap_or(0.0),
+    ),
+    [second] => (0.0, 0.0, second.parse::<f64>().unwrap_or(0.0)),
+    _ => return Err(Error::InvalidArgument("invalid interval time")),
+  };
+  let micros = (hour * 3_600.0 + minute * 60.0 + second) * 1_000_000.0;
+  Ok(micros.round() as i64)
+}
+
+fn accumulate_interval(out: &mut PgInterval, value: f64, unit: &str) -> Result<()> {
+  let unit = unit.trim_end_matches('s').to_ascii_lowercase();
+  let micros = match unit.as_str() {
+    "year" => {
+      out.month = out
+        .month
+        .checked_add((value * 12.0).round() as i32)
+        .ok_or(Error::NumericOutOfRange("interval"))?;
+      return Ok(());
+    }
+    "month" | "mon" => {
+      out.month = out
+        .month
+        .checked_add(value.round() as i32)
+        .ok_or(Error::NumericOutOfRange("interval"))?;
+      return Ok(());
+    }
+    "week" => {
+      out.day = out
+        .day
+        .checked_add((value * 7.0).round() as i32)
+        .ok_or(Error::NumericOutOfRange("interval"))?;
+      return Ok(());
+    }
+    "day" => {
+      out.day = out
+        .day
+        .checked_add(value.round() as i32)
+        .ok_or(Error::NumericOutOfRange("interval"))?;
+      return Ok(());
+    }
+    "hour" | "hr" => value * 3_600_000_000.0,
+    "minute" | "min" => value * 60_000_000.0,
+    "second" | "sec" => value * 1_000_000.0,
+    "millisecond" | "ms" => value * 1_000.0,
+    "microsecond" | "us" => value,
+    _ => return Err(Error::InvalidArgument("unsupported interval unit")),
+  };
+  out.micro = out
+    .micro
+    .checked_add(micros.round() as i64)
+    .ok_or(Error::NumericOutOfRange("interval"))?;
+  Ok(())
 }
 
 fn compare_jsonb(a: &[u8], b: &[u8]) -> Result<Ordering> {

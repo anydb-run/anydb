@@ -12,6 +12,8 @@ pub const SQLSTATE_UNDEFINED_DATABASE: &str = "3D000";
 pub const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// SQLSTATE for a malformed function call.
 pub const SQLSTATE_INVALID_PARAMETER_VALUE: &str = "22023";
+/// SQLSTATE for an advisory lock held by another session.
+pub const SQLSTATE_LOCK_NOT_AVAILABLE: &str = "55P03";
 
 /// Virtual catalog failure.
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +38,9 @@ pub enum Error {
     /// Why the argument list is invalid.
     reason: &'static str,
   },
+  /// An advisory lock is already held by another session.
+  #[error("advisory lock is not available: {0}")]
+  LockNotAvailable(String),
   /// A deparse or formatting failure.
   #[error(transparent)]
   Gen(#[from] anydb_gen::Error),
@@ -53,6 +58,7 @@ impl Error {
       Self::UndefinedDatabase(_) => SQLSTATE_UNDEFINED_DATABASE,
       Self::ReadOnly(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::InvalidArgument { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::LockNotAvailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::Gen(err) => err.sqlstate(),
       Self::Catalog(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
     }

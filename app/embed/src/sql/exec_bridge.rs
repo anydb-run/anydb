@@ -11,8 +11,8 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, KeyBound, Oid, OwnedDatum, RoleScope, ScopeId, SqlType, TableId,
-  TenantId, TimeoutBudget,
+  ColId, DatabaseId, Datum, JsonbDoc, JsonbRef, JsonbValRef, KeyBound, Oid, OwnedDatum, RoleScope,
+  ScopeId, SqlType, TableId, TenantId, TimeoutBudget,
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_exec::{
@@ -54,8 +54,9 @@ use anydb_sql_ir::{
 };
 use anydb_store::{LockStrength as StoreLockStrength, LockWaitPolicy, SqlTxn, TableStore};
 use anydb_sysview::{
-  AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, SessionAuth as AnyDbSysviewSessionAuth,
-  SnapshotSource, SysContext, UsageCounter, UsageSnapshot, relation_by_oid,
+  AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, RoutineMeta,
+  SessionAuth as AnyDbSysviewSessionAuth, SnapshotSource, SysContext, UsageCounter, UsageSnapshot,
+  relation_by_oid,
 };
 use anydb_trigger::RowImage;
 use hio::sync::Mutex;
@@ -64,7 +65,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::util;
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, ViewEntry},
+  engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   sql::dml::{build_pl_host, flush_pl_host},
   tier2::Tier2State,
 };
@@ -115,7 +116,9 @@ impl BridgeCtx<'_> {
         base.setting_li.push((key.clone(), value.clone()));
       }
     }
-    base.with_usage(self.usage_snapshot.clone())
+    base
+      .with_usage(self.usage_snapshot.clone())
+      .with_advisory(Rc::clone(&self.engine.advisory))
   }
 }
 
@@ -413,10 +416,31 @@ fn build_snapshot_source(
       .collect();
     (ext_meta_li, avail_meta_li)
   };
+  let routine_li: Vec<RoutineMeta> = engine
+    .tier2
+    .sql_function_li()
+    .into_iter()
+    .map(|routine| RoutineMeta {
+      oid: seed_oid(&format!("routine.{}", routine.name)),
+      name: routine.name,
+      arg_ty_li: routine
+        .arg_ty_li
+        .iter()
+        .map(|sql_type| sql_type.oid().0)
+        .collect(),
+      rettype: routine.ret_ty.oid().0,
+      kind: 'f',
+      retset: routine.returns_set,
+      volatile: 'v',
+      lang: 14,
+      src: routine.body,
+    })
+    .collect();
   source
     .with_enum_li(catalog.enum_li.clone())
     .with_extension_li(ext_meta_li)
     .with_available_extension_li(avail_meta_li)
+    .with_routine_li(routine_li)
 }
 
 fn build_sys_host_with_spi(ctx: &BridgeCtx<'_>, spi_cb: Option<SpiExecFn>) -> Option<Rc<PgHost>> {
@@ -992,6 +1016,18 @@ fn make_leaf_fn(
           TableFunc::GenerateSeries => vec![generate_series(&eval_arg_li)?],
           TableFunc::Unnest | TableFunc::RowsFrom => {
             eval_arg_li.iter().map(datum_element_li).collect()
+          }
+          TableFunc::JsonbEach | TableFunc::JsonbEachText => {
+            jsonb_each_col_li(func.func, eval_arg_li.first().cloned())?
+          }
+          TableFunc::JsonbArrayElements | TableFunc::JsonbArrayElementsText => {
+            vec![jsonb_array_element_li(
+              func.func,
+              eval_arg_li.first().cloned(),
+            )?]
+          }
+          TableFunc::JsonbObjectKeys => {
+            vec![jsonb_object_key_li(eval_arg_li.first().cloned())?]
           }
           TableFunc::ExtSrf => unreachable!(),
         };
@@ -3550,6 +3586,113 @@ fn datum_element_li(value: &OwnedDatum) -> Vec<OwnedDatum> {
 
 fn datum_text(value: &OwnedDatum) -> Option<Vec<u8>> {
   super::datum_text(value)
+}
+
+fn jsonb_doc(value: Option<OwnedDatum>) -> Result<Option<JsonbDoc>, ExecError> {
+  match value {
+    None | Some(OwnedDatum::Null) => Ok(None),
+    Some(OwnedDatum::Jsonb(raw)) => {
+      if JsonbRef::from_bytes(raw.as_slice()).is_some() {
+        return JsonbDoc::from_raw_bytes(raw)
+          .map(Some)
+          .ok_or(ExecError::Invalid("corrupt jsonb value"));
+      }
+      JsonbDoc::from_json_bytes(raw.as_slice())
+        .map(Some)
+        .map_err(|_| ExecError::Invalid("malformed jsonb value"))
+    }
+    Some(OwnedDatum::Text(text)) => JsonbDoc::from_json_str(text.as_str())
+      .map(Some)
+      .map_err(|_| ExecError::Invalid("malformed jsonb text value")),
+    Some(_) => Err(ExecError::Invalid(
+      "jsonb set-returning function expects a jsonb argument",
+    )),
+  }
+}
+
+fn jsonb_each_col_li(
+  func: TableFunc,
+  value: Option<OwnedDatum>,
+) -> Result<Vec<Vec<OwnedDatum>>, ExecError> {
+  let Some(doc) = jsonb_doc(value)? else {
+    return Ok(vec![Vec::new(), Vec::new()]);
+  };
+  let reader = doc.as_ref();
+  let count = reader
+    .object_len()
+    .ok_or(ExecError::Invalid("jsonb_each expects a jsonb object"))?;
+  let mut key_li = Vec::with_capacity(count);
+  let mut value_li = Vec::with_capacity(count);
+  for index in 0..count {
+    let (key, val) = reader
+      .object_pair(index)
+      .ok_or(ExecError::Invalid("corrupt jsonb object"))?;
+    key_li.push(OwnedDatum::Text(key.into()));
+    value_li.push(if func == TableFunc::JsonbEachText {
+      jsonb_val_text(val)
+    } else {
+      jsonb_val_owned(val)
+    });
+  }
+  Ok(vec![key_li, value_li])
+}
+
+fn jsonb_array_element_li(
+  func: TableFunc,
+  value: Option<OwnedDatum>,
+) -> Result<Vec<OwnedDatum>, ExecError> {
+  let Some(doc) = jsonb_doc(value)? else {
+    return Ok(Vec::new());
+  };
+  let reader = doc.as_ref();
+  let count = reader.array_len().ok_or(ExecError::Invalid(
+    "jsonb_array_elements expects a jsonb array",
+  ))?;
+  let mut out = Vec::with_capacity(count);
+  for index in 0..count {
+    let val = reader
+      .get_index_usize(index)
+      .ok_or(ExecError::Invalid("corrupt jsonb array"))?;
+    out.push(if func == TableFunc::JsonbArrayElementsText {
+      jsonb_val_text(val)
+    } else {
+      jsonb_val_owned(val)
+    });
+  }
+  Ok(out)
+}
+
+fn jsonb_object_key_li(value: Option<OwnedDatum>) -> Result<Vec<OwnedDatum>, ExecError> {
+  let Some(doc) = jsonb_doc(value)? else {
+    return Ok(Vec::new());
+  };
+  let reader = doc.as_ref();
+  let count = reader.object_len().ok_or(ExecError::Invalid(
+    "jsonb_object_keys expects a jsonb object",
+  ))?;
+  let mut out = Vec::with_capacity(count);
+  for index in 0..count {
+    let (key, _) = reader
+      .object_pair(index)
+      .ok_or(ExecError::Invalid("corrupt jsonb object"))?;
+    out.push(OwnedDatum::Text(key.into()));
+  }
+  Ok(out)
+}
+
+fn jsonb_val_owned(value: JsonbValRef<'_>) -> OwnedDatum {
+  let mut raw = Vec::new();
+  value.write_root_bin(&mut raw);
+  OwnedDatum::Jsonb(raw.into())
+}
+
+fn jsonb_val_text(value: JsonbValRef<'_>) -> OwnedDatum {
+  let mut raw = Vec::new();
+  if value.write_text(&mut raw) {
+    OwnedDatum::Text(String::from_utf8_lossy(&raw).into_owned().into())
+  } else {
+    OwnedDatum::Null
+  }
 }
 
 fn build_explain_name_src(engine: &EngineCtx, auth: &SessionAuth) -> ExplainNameSrc {

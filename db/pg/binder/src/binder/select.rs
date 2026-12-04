@@ -1717,7 +1717,13 @@ impl<C: CatalogView> Binder<'_, C> {
       _ => return Err(Error::Unsupported("set-returning function")),
     };
     let ext_def = match name.as_str() {
-      "unnest" | "generate_series" => None,
+      "unnest"
+      | "generate_series"
+      | "jsonb_each"
+      | "jsonb_each_text"
+      | "jsonb_array_elements"
+      | "jsonb_array_elements_text"
+      | "jsonb_object_keys" => None,
       _ => {
         let arg_cnt = match arena.expr(expr) {
           Expr::Func { arg_li, .. } => arena
@@ -1738,6 +1744,11 @@ impl<C: CatalogView> Binder<'_, C> {
     let func = match name.as_str() {
       "unnest" => TableFunc::Unnest,
       "generate_series" => TableFunc::GenerateSeries,
+      "jsonb_each" => TableFunc::JsonbEach,
+      "jsonb_each_text" => TableFunc::JsonbEachText,
+      "jsonb_array_elements" => TableFunc::JsonbArrayElements,
+      "jsonb_array_elements_text" => TableFunc::JsonbArrayElementsText,
+      "jsonb_object_keys" => TableFunc::JsonbObjectKeys,
       _ => TableFunc::ExtSrf,
     };
     let Expr::Func { arg_li, .. } = arena.expr(expr) else {
@@ -1776,6 +1787,54 @@ impl<C: CatalogView> Binder<'_, C> {
           system: false,
         });
       }
+    } else if matches!(func, TableFunc::JsonbEach | TableFunc::JsonbEachText) {
+      let value_ty = if func == TableFunc::JsonbEachText {
+        SqlType::Text
+      } else {
+        SqlType::Jsonb
+      };
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("key"),
+        sql_type: SqlType::Text,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("value"),
+        sql_type: value_ty,
+        nullable: true,
+        slot: 1,
+        hidden: false,
+        system: false,
+      });
+    } else if matches!(
+      func,
+      TableFunc::JsonbArrayElements | TableFunc::JsonbArrayElementsText
+    ) {
+      let value_ty = if func == TableFunc::JsonbArrayElementsText {
+        SqlType::Text
+      } else {
+        SqlType::Jsonb
+      };
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("value"),
+        sql_type: value_ty,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
+    } else if func == TableFunc::JsonbObjectKeys {
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("jsonb_object_keys"),
+        sql_type: SqlType::Text,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
     } else {
       for index in 0..arg_cnt.max(1) {
         col_li.push(BoundColumn {

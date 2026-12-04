@@ -69,6 +69,7 @@ use self::{
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
   metrics::RuntimeMetrics,
+  tier2::SqlRoutine,
   usage::UsageFlushMsg,
 };
 
@@ -314,11 +315,18 @@ pub struct EmbedSqlSession {
   tier2_id: u64,
   /// Notifications staged inside the current transaction.
   notify_buf: NotifyBuffer,
+  /// Recursion depth of `LANGUAGE sql` body execution.
+  sql_call_depth: u8,
 }
 
 impl Drop for EmbedSqlSession {
   fn drop(&mut self) {
     self.engine.tier2.drop_session(self.tier2_id);
+    self
+      .engine
+      .advisory
+      .borrow_mut()
+      .release_all(self.advisory_session());
   }
 }
 
@@ -377,7 +385,20 @@ impl EmbedSqlSession {
       metrics,
       tier2_id,
       notify_buf: NotifyBuffer::new(),
+      sql_call_depth: 0,
     }
+  }
+
+  /// Backend process id exposed to `pg_backend_pid` and advisory locks.
+  fn backend_pid(&self) -> i32 {
+    i32::try_from(self.tier2_id.saturating_add(1))
+      .unwrap_or(i32::MAX)
+      .max(1)
+  }
+
+  /// Advisory lock session identifier matching [`Self::backend_pid`].
+  fn advisory_session(&self) -> u64 {
+    u64::try_from(self.backend_pid()).unwrap_or(0)
   }
 
   /// Notifications delivered to this session and not yet consumed.
@@ -565,7 +586,7 @@ impl EmbedSqlSession {
       }
 
       if is_tier2_candidate(text) {
-        match self.exec_tier2(text, budget).await {
+        match self.exec_tier2(text, budget, abort).await {
           Ok(true) => return Ok(()),
           Ok(false) => {}
           Err(diag) => {
@@ -613,7 +634,7 @@ impl EmbedSqlSession {
             guc: &self.guc,
             budget,
             abort,
-            backend_pid: i32::try_from(self.tier2_id).unwrap_or(1).max(1),
+            backend_pid: self.backend_pid(),
             usage_snapshot: build_usage_snapshot(
               &self.engine,
               self.auth.tenant_id,
@@ -666,7 +687,12 @@ impl EmbedSqlSession {
   }
 
   /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
-  async fn exec_tier2(&mut self, text: &str, budget: TimeoutBudget) -> PgResult<bool> {
+  async fn exec_tier2(
+    &mut self,
+    text: &str,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<bool> {
     self
       .engine
       .sync_catalog_if_dirty()
@@ -740,6 +766,14 @@ impl EmbedSqlSession {
       }
       self.run_pl_routine(text, Some(&name), budget).await?;
       self.out_tag = String::from("CALL");
+      return Ok(true);
+    }
+    if let Some(call) = sql_function_call(text)
+      && let Some(routine) = self.engine.tier2.sql_function(&call.name)
+    {
+      self
+        .exec_sql_function(&routine, &call, budget, abort)
+        .await?;
       return Ok(true);
     }
     if is_simple_select_call(text)
@@ -861,6 +895,83 @@ impl EmbedSqlSession {
     res
   }
 
+  /// Executes one registered `LANGUAGE sql` routine after substituting its arguments.
+  async fn exec_sql_function(
+    &mut self,
+    routine: &SqlRoutine,
+    call: &SqlCall,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    if self.sql_call_depth >= 32 {
+      return Err(PgDiag::new(
+        "54001",
+        "LANGUAGE sql recursion exceeds the maximum depth",
+      ));
+    }
+    let body = substitute_sql_function_body(&routine.body, &routine.arg_name_li, &call.arg_li)
+      .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err))?;
+    self.sql_call_depth = self.sql_call_depth.saturating_add(1);
+    let run = Box::pin(async {
+      for statement in split_statement(&body) {
+        let statement = statement.trim();
+        if statement.is_empty() {
+          continue;
+        }
+        self
+          .dispatch(DispatchReq {
+            sql: statement,
+            budget,
+            abort,
+            max_row: None,
+            param_li: Vec::new(),
+            result_fmt_li: &[],
+          })
+          .await?;
+      }
+      Ok::<(), PgDiag>(())
+    })
+    .await;
+    self.sql_call_depth = self.sql_call_depth.saturating_sub(1);
+    run?;
+    if routine.returns_set {
+      let row_cnt = if self.out_flat_col_cnt > 0 {
+        self.out_flat_row_cnt
+      } else {
+        self.out_row_li.len()
+      };
+      self.out_tag = format!("SELECT {row_cnt}");
+      return Ok(());
+    }
+    if self.out_row_li.is_empty() && self.out_flat_col_cnt > 0 {
+      self.materialize_flat_row_li();
+    }
+    let value = self
+      .out_row_li
+      .first()
+      .and_then(|row| row.first().cloned())
+      .unwrap_or(None);
+    if self.col_name_li.is_empty() {
+      self.col_name_li.push(routine.name.clone());
+      self.col_ty_li.push(routine.ret_ty);
+      self.col_fmt_li.push(FormatCode::Text);
+    }
+    self.col_name_li.truncate(1);
+    self.col_ty_li.truncate(1);
+    self.col_fmt_li.truncate(1);
+    let col_name = call.alias.clone().unwrap_or_else(|| routine.name.clone());
+    if let Some(name) = self.col_name_li.first_mut() {
+      *name = col_name;
+    }
+    self.out_row_li = vec![vec![value]];
+    self.out_flat_buf.clear();
+    self.out_flat_span_li.clear();
+    self.out_flat_row_cnt = 0;
+    self.out_flat_col_cnt = 0;
+    self.out_tag = String::from("SELECT 1");
+    Ok(())
+  }
+
   /// Starts or keeps the transaction of an explicit `BEGIN` block.
   async fn exec_begin(&mut self, text: &str, budget: TimeoutBudget) -> PgResult<()> {
     if self.txn.is_none() {
@@ -928,6 +1039,11 @@ impl EmbedSqlSession {
 
   async fn exec_commit(&mut self) -> PgResult<()> {
     self.txn_start = None;
+    self
+      .engine
+      .advisory
+      .borrow_mut()
+      .release_xact(self.advisory_session());
     if self.txn_state == TxnState::Failed {
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
@@ -953,6 +1069,11 @@ impl EmbedSqlSession {
 
   async fn exec_rollback(&mut self) -> PgResult<()> {
     self.txn_start = None;
+    self
+      .engine
+      .advisory
+      .borrow_mut()
+      .release_xact(self.advisory_session());
     if let Some(txn_rc) = self.txn.take() {
       txn_rc.lock().await.rollback().await.map_err(store_diag)?;
     }
@@ -1374,7 +1495,7 @@ impl EmbedSqlSession {
         (guard.overlay().is_empty(), guard.start_ts())
       };
       let started = Instant::now();
-      let backend_pid = i32::try_from(self.tier2_id).unwrap_or(1).max(1);
+      let backend_pid = self.backend_pid();
       let usage_snapshot = build_usage_snapshot(
         &self.engine,
         self.auth.tenant_id,
@@ -1567,6 +1688,42 @@ impl EmbedSqlSession {
     self.out_suspended = false;
     self.out_tag.clear();
     self.out_copy = None;
+  }
+
+  /// Converts the packed output buffers back into owned rows.
+  fn materialize_flat_row_li(&mut self) {
+    if self.out_flat_col_cnt == 0 {
+      return;
+    }
+    let col_cnt = self.out_flat_col_cnt;
+    let row_cnt = self.out_flat_row_cnt;
+    let mut row_li = Vec::with_capacity(row_cnt);
+    for row_index in 0..row_cnt {
+      let base = row_index.saturating_mul(col_cnt);
+      let mut row = Vec::with_capacity(col_cnt);
+      for col_index in 0..col_cnt {
+        let Some(&(pos, len)) = self.out_flat_span_li.get(base.saturating_add(col_index)) else {
+          row.push(None);
+          continue;
+        };
+        if pos == FLAT_NULL_START {
+          row.push(None);
+        } else {
+          row.push(
+            self
+              .out_flat_buf
+              .get(pos as usize..(pos as usize).saturating_add(len as usize))
+              .map(<[u8]>::to_vec),
+          );
+        }
+      }
+      row_li.push(row);
+    }
+    self.out_row_li = row_li;
+    self.out_flat_buf.clear();
+    self.out_flat_span_li.clear();
+    self.out_flat_row_cnt = 0;
+    self.out_flat_col_cnt = 0;
   }
 
   async fn abort_statement(&mut self) -> PgResult<()> {
@@ -2688,7 +2845,8 @@ fn is_ddl_keyword(text: &str) -> bool {
 }
 
 fn is_tier2_candidate(text: &str) -> bool {
-  starts_with_ci(text, "DO ")
+  sql_function_call(text).is_some()
+    || starts_with_ci(text, "DO ")
     || starts_with_ci(text, "DO$")
     || starts_with_kw_phrase(text, "CREATE FUNCTION")
     || starts_with_kw_phrase(text, "CREATE OR REPLACE FUNCTION")
@@ -2753,6 +2911,284 @@ fn routine_name(text: &str) -> Option<String> {
   let head = rest.split('(').next().unwrap_or("");
   let name = clean_ident(head.split_ascii_whitespace().next().unwrap_or(""));
   (!name.is_empty()).then_some(name)
+}
+
+/// One top-level SQL function call found in a `SELECT`.
+struct SqlCall {
+  /// Lower-case function name.
+  name: String,
+  /// Raw argument SQL text.
+  arg_li: Vec<String>,
+  /// Output column alias, when the call is projected directly.
+  alias: Option<String>,
+}
+
+/// Recognises `SELECT f(...)` and `SELECT * FROM f(...)`.
+fn sql_function_call(text: &str) -> Option<SqlCall> {
+  let body = text.trim().trim_end_matches(';').trim();
+  if body.len() < 8
+    || !body
+      .get(..7)
+      .is_some_and(|head| head.eq_ignore_ascii_case("select "))
+  {
+    return None;
+  }
+  let rest = body[7..].trim();
+  if let Some(after_star) = rest.strip_prefix('*') {
+    let after_star = after_star.trim_start();
+    let after_from = after_star
+      .get(..4)
+      .filter(|head| head.eq_ignore_ascii_case("from"))
+      .map(|_| after_star[4..].trim_start())?;
+    let (name, arg_li, alias) = parse_routine_call(after_from)?;
+    return Some(SqlCall {
+      name,
+      arg_li,
+      alias,
+    });
+  }
+  let (name, arg_li, alias) = parse_routine_call(rest)?;
+  Some(SqlCall {
+    name,
+    arg_li,
+    alias,
+  })
+}
+
+/// Parsed `(name, arguments, alias)` of one direct function call.
+type ParsedRoutineCall = (String, Vec<String>, Option<String>);
+
+fn parse_routine_call(text: &str) -> Option<ParsedRoutineCall> {
+  let open = text.find('(')?;
+  let name = text[..open].trim();
+  if name.is_empty()
+    || !name
+      .chars()
+      .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+  {
+    return None;
+  }
+  let close = matching_paren(text, open)?;
+  let alias = parse_alias(text[close + 1..].trim())?;
+  let inner = &text[open + 1..close];
+  let arg_li = if inner.trim().is_empty() {
+    Vec::new()
+  } else {
+    util::split_top_level(inner, ',')
+      .into_iter()
+      .map(|part| part.trim().to_owned())
+      .filter(|part| !part.is_empty())
+      .collect()
+  };
+  Some((name.to_ascii_lowercase(), arg_li, alias))
+}
+
+/// Parses an optional `AS alias` or bare alias after a table or scalar call.
+fn parse_alias(trailing: &str) -> Option<Option<String>> {
+  if trailing.is_empty() {
+    return Some(None);
+  }
+  let rest = match trailing.get(..3) {
+    Some(head) if head.eq_ignore_ascii_case("as ") => trailing[3..].trim(),
+    _ => trailing,
+  };
+  if rest.is_empty()
+    || !rest
+      .chars()
+      .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+  {
+    return None;
+  }
+  Some(Some(rest.to_ascii_lowercase()))
+}
+
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+  let bytes = text.as_bytes();
+  let mut depth = 0_u32;
+  let mut quote = 0_u8;
+  let mut index = open;
+  while index < bytes.len() {
+    let byte = bytes[index];
+    if quote != 0 {
+      if byte == quote {
+        if bytes.get(index + 1) == Some(&quote) {
+          index += 2;
+          continue;
+        }
+        quote = 0;
+      }
+      index += 1;
+      continue;
+    }
+    match byte {
+      b'\'' | b'"' => quote = byte,
+      b'(' => depth = depth.saturating_add(1),
+      b')' => {
+        depth = depth.saturating_sub(1);
+        if depth == 0 {
+          return Some(index);
+        }
+      }
+      _ => {}
+    }
+    index += 1;
+  }
+  None
+}
+
+/// Replaces `$n` and named parameters with the caller's argument SQL text.
+fn substitute_sql_function_body(
+  body: &str,
+  arg_name_li: &[String],
+  arg_li: &[String],
+) -> Result<String, String> {
+  if arg_li.len() != arg_name_li.len() {
+    return Err(format!(
+      "function expects {} arguments, got {}",
+      arg_name_li.len(),
+      arg_li.len()
+    ));
+  }
+  let bytes = body.as_bytes();
+  let mut out = String::with_capacity(body.len());
+  let mut index = 0_usize;
+  while index < bytes.len() {
+    match bytes[index] {
+      b'\'' => {
+        let end = quoted_end(bytes, index, b'\'');
+        out.push_str(&body[index..end]);
+        index = end;
+      }
+      b'"' => {
+        let end = quoted_end(bytes, index, b'"');
+        out.push_str(&body[index..end]);
+        index = end;
+      }
+      b'-' if bytes.get(index + 1) == Some(&b'-') => {
+        let end = body[index..]
+          .find('\n')
+          .map_or(bytes.len(), |offset| index + offset);
+        out.push_str(&body[index..end]);
+        index = end;
+      }
+      b'/' if bytes.get(index + 1) == Some(&b'*') => {
+        let end = body[index + 2..]
+          .find("*/")
+          .map_or(bytes.len(), |offset| index + 2 + offset + 2);
+        out.push_str(&body[index..end]);
+        index = end;
+      }
+      b'$' => {
+        let mut cursor = index + 1;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+          cursor += 1;
+        }
+        if cursor > index + 1 {
+          let slot: usize = body[index + 1..cursor]
+            .parse()
+            .map_err(|_| String::from("invalid positional parameter"))?;
+          let arg = slot
+            .checked_sub(1)
+            .and_then(|position| arg_li.get(position))
+            .ok_or_else(|| format!("positional parameter ${slot} is not bound"))?;
+          push_arg(&mut out, arg);
+          index = cursor;
+          continue;
+        }
+        if let Some(end) = dollar_quote_end(bytes, index) {
+          out.push_str(&body[index..end]);
+          index = end;
+          continue;
+        }
+        out.push('$');
+        index += 1;
+      }
+      byte if is_ident_start(byte) => {
+        let mut cursor = index + 1;
+        while bytes.get(cursor).is_some_and(|byte| is_ident_part(*byte)) {
+          cursor += 1;
+        }
+        let word = &body[index..cursor];
+        let qualified = bytes[..index]
+          .iter()
+          .rev()
+          .find(|byte| !byte.is_ascii_whitespace())
+          == Some(&b'.');
+        let position = (!qualified)
+          .then(|| {
+            arg_name_li
+              .iter()
+              .position(|name| !name.is_empty() && name.eq_ignore_ascii_case(word))
+          })
+          .flatten();
+        if let Some(position) = position {
+          if let Some(arg) = arg_li.get(position) {
+            push_arg(&mut out, arg);
+          }
+        } else {
+          out.push_str(word);
+        }
+        index = cursor;
+      }
+      _ => {
+        let ch = body[index..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        index += ch.len_utf8();
+      }
+    }
+  }
+  Ok(out)
+}
+
+fn push_arg(out: &mut String, arg: &str) {
+  out.push('(');
+  out.push_str(arg);
+  out.push(')');
+}
+
+fn is_ident_start(byte: u8) -> bool {
+  byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_ident_part(byte: u8) -> bool {
+  byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> usize {
+  let mut index = start + 1;
+  while index < bytes.len() {
+    if bytes[index] == quote {
+      if bytes.get(index + 1) == Some(&quote) {
+        index += 2;
+        continue;
+      }
+      return index + 1;
+    }
+    index += 1;
+  }
+  bytes.len()
+}
+
+fn dollar_quote_end(bytes: &[u8], start: usize) -> Option<usize> {
+  let mut cursor = start + 1;
+  while bytes
+    .get(cursor)
+    .is_some_and(|byte| is_ident_part(*byte) && *byte != b'$')
+  {
+    cursor += 1;
+  }
+  if bytes.get(cursor) != Some(&b'$') {
+    return None;
+  }
+  let delimiter = &bytes[start..=cursor];
+  let mut index = cursor + 1;
+  while index + delimiter.len() <= bytes.len() {
+    if &bytes[index..index + delimiter.len()] == delimiter {
+      return Some(index + delimiter.len());
+    }
+    index += 1;
+  }
+  Some(bytes.len())
 }
 
 fn is_simple_select_call(text: &str) -> bool {

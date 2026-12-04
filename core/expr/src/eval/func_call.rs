@@ -26,6 +26,13 @@ pub(crate) fn call<'a>(
       | FuncId::ArrayAnyEq
       | FuncId::ArrayPosition
       | FuncId::ArrayMake
+      | FuncId::ArraySlice
+      | FuncId::JsonbBuildObject
+      | FuncId::JsonbBuildArray
+      | FuncId::JsonbSet
+      | FuncId::JsonbInsert
+      | FuncId::ToJsonb
+      | FuncId::ToJson
   );
   if !tolerant && arg_li.iter().any(|datum| datum.is_null()) {
     return Ok(Datum::Null);
@@ -135,7 +142,8 @@ pub(crate) fn call<'a>(
     | FuncId::Log
     | FuncId::Log10
     | FuncId::Sign
-    | FuncId::Random => math::call(id, arg_li, ctx),
+    | FuncId::Random
+    | FuncId::WidthBucket => math::call(id, arg_li, ctx),
     FuncId::Now
     | FuncId::TransactionTimestamp
     | FuncId::StatementTimestamp
@@ -145,7 +153,8 @@ pub(crate) fn call<'a>(
     | FuncId::DatePart
     | FuncId::Extract
     | FuncId::Age
-    | FuncId::Timezone => time::call(id, arg_li, ctx),
+    | FuncId::Timezone
+    | FuncId::DateBin => time::call(id, arg_li, ctx),
     FuncId::JsonbGet
     | FuncId::JsonbGetText
     | FuncId::JsonbPathGet
@@ -153,7 +162,14 @@ pub(crate) fn call<'a>(
     | FuncId::JsonbContains
     | FuncId::JsonbExists
     | FuncId::JsonbTypeof
-    | FuncId::JsonbArrayLength => json::call(id, arg_li, ctx),
+    | FuncId::JsonbArrayLength
+    | FuncId::JsonbBuildObject
+    | FuncId::JsonbBuildArray
+    | FuncId::JsonbSet
+    | FuncId::JsonbInsert
+    | FuncId::JsonbStripNulls
+    | FuncId::ToJsonb
+    | FuncId::ToJson => json::call(id, arg_li, ctx),
     FuncId::ArrayGet
     | FuncId::ArrayLength
     | FuncId::Cardinality
@@ -163,7 +179,12 @@ pub(crate) fn call<'a>(
     | FuncId::ArrayConcat
     | FuncId::ArrayAnyEq
     | FuncId::ArrayPosition
-    | FuncId::ArrayMake => array::call(id, arg_li, ctx),
+    | FuncId::ArrayMake
+    | FuncId::ArraySlice
+    | FuncId::StringToArray
+    | FuncId::ArrayToString
+    | FuncId::ArrayPositions
+    | FuncId::ArrayRemove => array::call(id, arg_li, ctx),
     FuncId::VecL1Distance
     | FuncId::VecL2Distance
     | FuncId::VecCosineDistance

@@ -59,7 +59,11 @@ pub use id::{
   ColId, DatabaseId, IndexId, Oid, PrivFlag, RoleId, RoleScope, SchemaId, ScopeId, StorageEpoch,
   TableId, TenantId,
 };
-pub use json::{JSONB_BIN_MAGIC, JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, is_valid};
+pub use json::{
+  JSONB_BIN_MAGIC, JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, is_valid, jsonb_build_array,
+  jsonb_build_object, jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
+  write_datum_json,
+};
 pub use key::{KeyBound, KeyRange, strinc};
 pub use numeric::{CompactI128, MAX_SMALL_SCALE, PgNumeric};
 pub use scope::{KEYSPACE_PREFIX_LEN, KeyPrefix, KeyspaceId, MAX_KEYSPACE_ID, RootScope};

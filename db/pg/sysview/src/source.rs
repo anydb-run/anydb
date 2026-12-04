@@ -323,6 +323,29 @@ impl UsageSnapshot {
   }
 }
 
+/// One user-defined routine exposed through `pg_proc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineMeta {
+  /// `pg_proc.oid`.
+  pub oid: u32,
+  /// `pg_proc.proname`.
+  pub name: String,
+  /// `pg_proc.proargtypes`, one type OID per argument.
+  pub arg_ty_li: Vec<u32>,
+  /// `pg_proc.prorettype`.
+  pub rettype: u32,
+  /// `pg_proc.prokind`.
+  pub kind: char,
+  /// `pg_proc.proretset`.
+  pub retset: bool,
+  /// `pg_proc.provolatile`.
+  pub volatile: char,
+  /// `pg_proc.prolang`.
+  pub lang: u32,
+  /// `pg_proc.prosrc`.
+  pub src: String,
+}
+
 /// Installed extension row backing `pg_extension`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionMeta {
@@ -464,6 +487,10 @@ pub trait MetaSource {
   ) -> Option<anydb_pg_gen::PartitionBound> {
     None
   }
+  /// User-defined routines visible in `pg_proc`.
+  fn routine_li(&self) -> Vec<RoutineMeta> {
+    Vec::new()
+  }
   /// Installed extensions visible in `pg_extension`.
   fn extension_li(&self) -> Vec<ExtensionMeta> {
     Vec::new()
@@ -502,6 +529,7 @@ pub struct SnapshotSource {
   role_oid_index: RoleOidIndex,
   role_index: RoleIndex,
   view_def: HashMap<u32, String>,
+  routine_li: Vec<RoutineMeta>,
   extension_li: Vec<ExtensionMeta>,
   available_extension_li: Vec<AvailableExtensionMeta>,
 }
@@ -525,6 +553,7 @@ impl SnapshotSource {
       role_oid_index: HashMap::new(),
       role_index: HashMap::new(),
       view_def: HashMap::new(),
+      routine_li: Vec::new(),
       extension_li: Vec::new(),
       available_extension_li: Vec::new(),
     };
@@ -556,6 +585,7 @@ impl SnapshotSource {
       role_oid_index: HashMap::new(),
       role_index: HashMap::new(),
       view_def: HashMap::new(),
+      routine_li: Vec::new(),
       extension_li: Vec::new(),
       available_extension_li: Vec::new(),
     };
@@ -573,6 +603,13 @@ impl SnapshotSource {
   /// Registers one more enum type descriptor.
   pub fn push_enum(&mut self, item: EnumTypeMeta) {
     self.enum_li.push(item);
+  }
+
+  /// Attaches user-defined routine rows for `pg_proc`.
+  #[must_use]
+  pub fn with_routine_li(mut self, routine_li: Vec<RoutineMeta>) -> Self {
+    self.routine_li = routine_li;
+    self
   }
 
   /// Attaches installed extension rows for `pg_extension`.
@@ -825,6 +862,10 @@ impl MetaSource for SnapshotSource {
   fn role_by_oid(&self, tenant: TenantId, oid: u32) -> Option<RoleMeta> {
     let slot = self.role_oid_index.get(&(tenant.get(), oid))?;
     self.role_li.get(*slot).cloned()
+  }
+
+  fn routine_li(&self) -> Vec<RoutineMeta> {
+    self.routine_li.clone()
   }
 
   fn extension_li(&self) -> Vec<ExtensionMeta> {

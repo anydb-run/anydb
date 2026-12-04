@@ -11,9 +11,15 @@ use core::{cmp::Ordering, str::from_utf8};
 
 use hipstr::LocalHipByt;
 use serde::de::IgnoredAny;
-use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value, from_slice};
+use sonic_rs::{
+  JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Value, from_slice,
+};
 
-use crate::{error::Error, numeric::PgNumeric};
+use crate::{
+  datum::{Datum, civil_from_day},
+  error::Error,
+  numeric::PgNumeric,
+};
 
 /// Leading magic byte distinguishing indexed binary JSONB from raw UTF-8 JSON text.
 ///
@@ -135,6 +141,14 @@ impl JsonbDoc {
     let mut out = Vec::with_capacity(self.0.len());
     self.as_ref().write_json(&mut out);
     String::from_utf8(out).unwrap_or_default()
+  }
+
+  /// Encodes an already parsed JSON value into the indexed binary representation.
+  pub fn from_value(value: &Value) -> Result<Self, Error> {
+    let mut out = Vec::with_capacity(64);
+    out.push(JSONB_BIN_MAGIC);
+    encode_value(value, &mut out)?;
+    Ok(Self(LocalHipByt::from(out)))
   }
 }
 
@@ -757,6 +771,389 @@ fn val_to_numeric(val: JsonbValRef<'_>) -> Option<PgNumeric> {
   }
 }
 
+/// Builds a JSONB array from SQL values.
+pub fn jsonb_build_array(value_li: &[Datum<'_>]) -> Result<JsonbDoc, Error> {
+  let mut text = String::from("[");
+  for (index, value) in value_li.iter().enumerate() {
+    if index != 0 {
+      text.push(',');
+    }
+    write_datum_json(*value, &mut text)?;
+  }
+  text.push(']');
+  parse_jsonb_text(&text)
+}
+
+/// Builds a JSONB object from SQL key/value pairs.
+pub fn jsonb_build_object(pair_li: &[(&str, Datum<'_>)]) -> Result<JsonbDoc, Error> {
+  let mut text = String::from("{");
+  for (index, (key, value)) in pair_li.iter().enumerate() {
+    if index != 0 {
+      text.push(',');
+    }
+    push_escaped_json_str(key, &mut text);
+    text.push(':');
+    write_datum_json(*value, &mut text)?;
+  }
+  text.push('}');
+  parse_jsonb_text(&text)
+}
+
+/// Converts one SQL value into a JSONB document.
+pub fn jsonb_from_datum(datum: Datum<'_>) -> Result<JsonbDoc, Error> {
+  let mut text = String::new();
+  write_datum_json(datum, &mut text)?;
+  parse_jsonb_text(&text)
+}
+
+/// Removes object members whose value is JSON `null`, recursively.
+pub fn jsonb_strip_nulls(value: &[u8]) -> Result<JsonbDoc, Error> {
+  let mut parsed = parse_jsonb_value(value)?;
+  strip_object_nulls(&mut parsed);
+  JsonbDoc::from_value(&parsed)
+}
+
+/// Replaces the value addressed by `path_li`, creating missing object members.
+pub fn jsonb_set(
+  target: &[u8],
+  path_li: &[&str],
+  value: &[u8],
+  create_missing: bool,
+) -> Result<JsonbDoc, Error> {
+  let mut root = parse_jsonb_value(target)?;
+  let patch = parse_jsonb_value(value)?;
+  if path_li.is_empty() {
+    return JsonbDoc::from_value(&patch);
+  }
+  if !set_path_value(&mut root, path_li, patch, create_missing) {
+    return JsonbDoc::from_value(&root);
+  }
+  JsonbDoc::from_value(&root)
+}
+
+/// Inserts `value` at `path_li` before or after an array element.
+pub fn jsonb_insert(
+  target: &[u8],
+  path_li: &[&str],
+  value: &[u8],
+  insert_after: bool,
+) -> Result<JsonbDoc, Error> {
+  let mut root = parse_jsonb_value(target)?;
+  let patch = parse_jsonb_value(value)?;
+  if path_li.is_empty() {
+    return JsonbDoc::from_value(&patch);
+  }
+  if !insert_path_value(&mut root, path_li, patch, insert_after) {
+    return JsonbDoc::from_value(&root);
+  }
+  JsonbDoc::from_value(&root)
+}
+
+fn parse_jsonb_text(text: &str) -> Result<JsonbDoc, Error> {
+  let value: Value =
+    sonic_rs::from_str(text).map_err(|_| Error::Protocol("invalid jsonb value"))?;
+  JsonbDoc::from_value(&value)
+}
+
+fn parse_jsonb_value(raw: &[u8]) -> Result<Value, Error> {
+  if let Some(reader) = JsonbRef::from_bytes(raw) {
+    let mut text = Vec::with_capacity(raw.len().saturating_add(16));
+    reader.write_json(&mut text);
+    return sonic_rs::from_slice(&text).map_err(|_| Error::Protocol("invalid jsonb document"));
+  }
+  sonic_rs::from_slice(raw).map_err(|_| Error::Protocol("invalid jsonb document"))
+}
+
+/// Writes one SQL value as JSON text.
+pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error> {
+  match datum {
+    Datum::Null => out.push_str("null"),
+    Datum::Bool(value) => out.push_str(if value { "true" } else { "false" }),
+    Datum::Int1(value) => out.push_str(&value.to_string()),
+    Datum::Uint1(value) => out.push_str(&value.to_string()),
+    Datum::Int2(value) => out.push_str(&value.to_string()),
+    Datum::Uint2(value) => out.push_str(&value.to_string()),
+    Datum::Int4(value) => out.push_str(&value.to_string()),
+    Datum::Uint4(value) => out.push_str(&value.to_string()),
+    Datum::Int8(value) => out.push_str(&value.to_string()),
+    Datum::Uint8(value) => out.push_str(&value.to_string()),
+    Datum::Int128(value) => out.push_str(&value.to_string()),
+    Datum::Uint128(value) => out.push_str(&value.to_string()),
+    Datum::Float4(value) => out.push_str(&value.to_string()),
+    Datum::Float8(value) => out.push_str(&value.to_string()),
+    Datum::Text(value) => push_escaped_json_str(value, out),
+    Datum::Bytea(raw) => {
+      const HEX: &[u8; 16] = b"0123456789abcdef";
+      let mut text = String::with_capacity(2 + raw.len().saturating_mul(2));
+      text.push_str("\\\\x");
+      for byte in raw {
+        text.push(char::from(HEX[usize::from(byte >> 4)]));
+        text.push(char::from(HEX[usize::from(byte & 0x0f)]));
+      }
+      push_escaped_json_str(&text, out);
+    }
+    Datum::Uuid(value) => push_escaped_json_str(&value.to_string(), out),
+    Datum::Timestamp(value) => push_escaped_json_str(&value.to_string(), out),
+    Datum::Date(days) => {
+      let (year, month, day) = civil_from_day(days);
+      push_escaped_json_str(&format!("{year:04}-{month:02}-{day:02}"), out);
+    }
+    Datum::Time(micro) => push_escaped_json_str(&time_text(micro), out),
+    Datum::TimeTz(micro, offset) => {
+      let text = format!("{}{}", time_text(micro), zone_text(offset));
+      push_escaped_json_str(&text, out);
+    }
+    Datum::Interval(value) => push_escaped_json_str(&value.to_string(), out),
+    Datum::Vector(value_li) => {
+      out.push('[');
+      for (index, value) in value_li.iter().enumerate() {
+        if index != 0 {
+          out.push(',');
+        }
+        out.push_str(&value.to_string());
+      }
+      out.push(']');
+    }
+    Datum::Oid(value) => out.push_str(&value.to_string()),
+    Datum::Jsonb(raw) => {
+      if let Some(reader) = JsonbRef::from_bytes(raw) {
+        let mut text = Vec::with_capacity(raw.len());
+        reader.write_json(&mut text);
+        out.push_str(&String::from_utf8_lossy(&text));
+      } else {
+        out.push_str(&String::from_utf8_lossy(raw));
+      }
+    }
+    Datum::Inet(value) => push_escaped_json_str(&value.to_string(), out),
+    Datum::Numeric(value) => out.push_str(&value.to_string()),
+    Datum::Array(array) => {
+      out.push('[');
+      for index in 0..array.len() {
+        if index != 0 {
+          out.push(',');
+        }
+        let value = array.get_owned(index).unwrap_or(crate::OwnedDatum::Null);
+        write_datum_json(value.as_datum(), out)?;
+      }
+      out.push(']');
+    }
+  }
+  Ok(())
+}
+
+fn time_text(micro: i64) -> String {
+  let micro = micro.rem_euclid(86_400_000_000);
+  let second = micro / 1_000_000;
+  let fraction = micro % 1_000_000;
+  let mut out = format!(
+    "{:02}:{:02}:{:02}",
+    second / 3_600,
+    (second / 60) % 60,
+    second % 60
+  );
+  if fraction != 0 {
+    out.push_str(&format!(".{fraction:06}"));
+  }
+  out
+}
+
+fn zone_text(offset: i32) -> String {
+  let sign = if offset < 0 { '-' } else { '+' };
+  let offset = offset.abs();
+  format!("{sign}{:02}:{:02}", offset / 3_600, (offset / 60) % 60)
+}
+
+fn strip_object_nulls(value: &mut Value) {
+  if value.get_type() == JsonType::Object {
+    let Some(object) = value.as_object_mut() else {
+      return;
+    };
+    let key_li: Vec<String> = object
+      .iter()
+      .filter(|(_, item)| item.get_type() == JsonType::Null)
+      .map(|(key, _)| key.to_owned())
+      .collect();
+    for key in key_li {
+      object.remove(&key);
+    }
+    for (_, item) in object.iter_mut() {
+      strip_object_nulls(item);
+    }
+  } else if value.get_type() == JsonType::Array {
+    let Some(array) = value.as_array_mut() else {
+      return;
+    };
+    for item in array.iter_mut() {
+      strip_object_nulls(item);
+    }
+  }
+}
+
+fn set_path_value(
+  current: &mut Value,
+  path_li: &[&str],
+  value: Value,
+  create_missing: bool,
+) -> bool {
+  let Some((segment, rest)) = path_li.split_first() else {
+    return false;
+  };
+  if rest.is_empty() {
+    return set_member(current, segment, value, create_missing);
+  }
+  let child = if current.get_type() == JsonType::Object {
+    let Some(object) = current.as_object_mut() else {
+      return false;
+    };
+    if !object.contains_key(segment) {
+      if !create_missing {
+        return false;
+      }
+      object.insert(*segment, empty_container(rest[0]));
+    }
+    let Some(child) = object.get_mut(segment) else {
+      return false;
+    };
+    child
+  } else if current.get_type() == JsonType::Array {
+    let Some(array) = current.as_array_mut() else {
+      return false;
+    };
+    let Some(index) = resolve_index(segment, array.len()) else {
+      return false;
+    };
+    let Some(child) = array.get_mut(index) else {
+      return false;
+    };
+    child
+  } else {
+    return false;
+  };
+  set_path_value(child, rest, value, create_missing)
+}
+
+fn set_member(current: &mut Value, segment: &str, value: Value, create_missing: bool) -> bool {
+  if current.get_type() == JsonType::Object {
+    let Some(object) = current.as_object_mut() else {
+      return false;
+    };
+    if !object.contains_key(&segment) && !create_missing {
+      return false;
+    }
+    object.insert(segment, value);
+    return true;
+  }
+  if current.get_type() == JsonType::Array {
+    let Some(array) = current.as_array_mut() else {
+      return false;
+    };
+    let Some(index) = resolve_index(segment, array.len()) else {
+      return false;
+    };
+    let Some(slot) = array.get_mut(index) else {
+      return false;
+    };
+    *slot = value;
+    return true;
+  }
+  false
+}
+
+fn insert_path_value(
+  current: &mut Value,
+  path_li: &[&str],
+  value: Value,
+  insert_after: bool,
+) -> bool {
+  let Some((segment, rest)) = path_li.split_first() else {
+    return false;
+  };
+  if rest.is_empty() {
+    if current.get_type() == JsonType::Object {
+      let Some(object) = current.as_object_mut() else {
+        return false;
+      };
+      if object.contains_key(segment) {
+        return false;
+      }
+      object.insert(*segment, value);
+      return true;
+    }
+    if current.get_type() == JsonType::Array {
+      let Some(array) = current.as_array_mut() else {
+        return false;
+      };
+      let Ok(raw) = segment.parse::<isize>() else {
+        return false;
+      };
+      let len = array.len();
+      let index = if raw < 0 {
+        let resolved = len as isize + raw;
+        if resolved < 0 {
+          return false;
+        }
+        usize::try_from(resolved).ok()
+      } else {
+        usize::try_from(raw).ok()
+      };
+      let Some(index) = index else {
+        return false;
+      };
+      if index > len {
+        return false;
+      }
+      let at = if insert_after { index + 1 } else { index };
+      if at > len {
+        return false;
+      }
+      array.insert(at, value);
+      return true;
+    }
+    return false;
+  }
+  let child = if current.get_type() == JsonType::Object {
+    let Some(object) = current.as_object_mut() else {
+      return false;
+    };
+    let Some(child) = object.get_mut(segment) else {
+      return false;
+    };
+    child
+  } else if current.get_type() == JsonType::Array {
+    let Some(array) = current.as_array_mut() else {
+      return false;
+    };
+    let Some(index) = resolve_index(segment, array.len()) else {
+      return false;
+    };
+    let Some(child) = array.get_mut(index) else {
+      return false;
+    };
+    child
+  } else {
+    return false;
+  };
+  insert_path_value(child, rest, value, insert_after)
+}
+
+fn empty_container(next: &str) -> Value {
+  if next.parse::<isize>().is_ok() {
+    Value::new_array_with(0)
+  } else {
+    Value::new_object()
+  }
+}
+
+fn resolve_index(segment: &str, len: usize) -> Option<usize> {
+  let raw = segment.parse::<isize>().ok()?;
+  let resolved = if raw < 0 {
+    isize::try_from(len).ok()?.checked_add(raw)?
+  } else {
+    raw
+  };
+  usize::try_from(resolved).ok().filter(|index| *index < len)
+}
+
 fn encode_value(value: &Value, out: &mut Vec<u8>) -> Result<(), Error> {
   match value.get_type() {
     JsonType::Object | JsonType::Array => encode_container(value, out),
@@ -934,4 +1331,27 @@ fn write_escaped_json_str(text: &str, out: &mut Vec<u8>) {
     }
   }
   out.push(b'"');
+}
+
+fn push_escaped_json_str(text: &str, out: &mut String) {
+  out.push('"');
+  for byte in text.as_bytes() {
+    match *byte {
+      b'"' => out.push_str("\\\""),
+      b'\\' => out.push_str("\\\\"),
+      b'\x08' => out.push_str("\\b"),
+      b'\x0c' => out.push_str("\\f"),
+      b'\n' => out.push_str("\\n"),
+      b'\r' => out.push_str("\\r"),
+      b'\t' => out.push_str("\\t"),
+      ch if ch < 0x20 => {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        out.push_str("\\u00");
+        out.push(char::from(HEX[(ch >> 4) as usize]));
+        out.push(char::from(HEX[(ch & 0x0f) as usize]));
+      }
+      ch => out.push(char::from(ch)),
+    }
+  }
+  out.push('"');
 }

@@ -29,6 +29,7 @@ use anydb_plan::{
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
 use anydb_store::TableStore;
+use anydb_sysview::AdvisoryLockState;
 use hio::chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
@@ -1016,6 +1017,8 @@ pub struct EngineCtx {
   usage_committed: RefCell<UsageBucketMap>,
   /// PL/pgSQL, trigger, partition, row-security and `NOTIFY` state of this core.
   pub tier2: Tier2State,
+  /// Advisory lock table shared by every session of this core.
+  pub advisory: Rc<RefCell<AdvisoryLockState>>,
   /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
   pub(crate) sub_abort: Rc<RefCell<SubAbortMap>>,
   /// Monotonic id generator for inbound subscription worker registrations.
@@ -1098,6 +1101,7 @@ impl EngineCtx {
       gc_queue: RefCell::new(GcQueue::new()),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
+      advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
       plugin_reg,
@@ -1211,6 +1215,7 @@ impl EngineCtx {
       gc_queue: RefCell::new(GcQueue::new()),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
+      advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
       plugin_reg,
@@ -1262,6 +1267,7 @@ impl EngineCtx {
       gc_queue: RefCell::new(GcQueue::new()),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
+      advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
       plugin_reg,

@@ -6,7 +6,8 @@
 //! chunks, so memory stays constant while a schema with millions of tables is
 //! enumerated.
 
-use core::{fmt::Write as _, mem::replace};
+use core::{cell::RefCell, fmt::Write as _, mem::replace};
+use std::rc::Rc;
 
 use anydb_base::{
   DatabaseId, IndexId, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId, TimeoutCeiling,
@@ -20,6 +21,7 @@ use anydb_pg_err::OidMap;
 use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
 
 use crate::{
+  advisory::AdvisoryLockState,
   dict::{self, DictRowList, PROC_LI, type_by_oid},
   error::{Error, Result},
   oid::{DerivedOidMap, snapshot_oid_map},
@@ -28,7 +30,8 @@ use crate::{
     relation_by_oid, relation_in,
   },
   source::{
-    ExtensionMeta, MetaSource, SessionAuth, UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
+    ExtensionMeta, MetaSource, RoutineMeta, SessionAuth, UsageBucket, UsageCounter, UsageSnapshot,
+    schema_pg_oid,
   },
   usage,
   value::{Row, Value},
@@ -47,6 +50,8 @@ pub struct SysContext {
   pub setting_li: Vec<(String, String)>,
   /// Metering counters.
   pub usage: UsageSnapshot,
+  /// Advisory lock table of the owning engine core.
+  pub advisory: Option<Rc<RefCell<AdvisoryLockState>>>,
 }
 
 impl SysContext {
@@ -91,7 +96,15 @@ impl SysContext {
         (String::from("application_name"), String::new()),
       ],
       usage: UsageSnapshot::default(),
+      advisory: None,
     }
+  }
+
+  /// Attaches the per-core advisory lock table.
+  #[must_use]
+  pub fn with_advisory(mut self, advisory: Rc<RefCell<AdvisoryLockState>>) -> Self {
+    self.advisory = Some(advisory);
+    self
   }
 
   /// Replaces the GUC list.
@@ -1210,6 +1223,15 @@ fn resolve_state<S: MetaSource>(
       if kind == DictKind::Type {
         let mut row_li = static_type_row_li();
         row_li.extend(enum_type_row_li(source, scope_li));
+        if let Some(oid) = lookup.oid {
+          row_li
+            .retain(|row| matches!(row.first(), Some(Value::Int(val)) if *val == i64::from(oid)));
+        }
+        return State::Buffer { row_li, next: 0 };
+      }
+      if kind == DictKind::Proc {
+        let mut row_li: Vec<Row> = PROC_LI.iter().map(proc_row).collect();
+        row_li.extend(source.routine_li().iter().map(routine_row));
         if let Some(oid) = lookup.oid {
           row_li
             .retain(|row| matches!(row.first(), Some(Value::Int(val)) if *val == i64::from(oid)));
@@ -2352,6 +2374,48 @@ fn proc_row(row: &dict::PgProcRow) -> Row {
     Value::NULL,
     Value::NULL,
     Value::text(row.src),
+    Value::NULL,
+    Value::NULL,
+    Value::NULL,
+    Value::NULL,
+  ]
+}
+
+fn routine_row(row: &RoutineMeta) -> Row {
+  let mut arg_text = String::new();
+  for (slot, oid) in row.arg_ty_li.iter().enumerate() {
+    if slot != 0 {
+      arg_text.push(' ');
+    }
+    let _ = write!(arg_text, "{oid}");
+  }
+  vec![
+    Value::oid(row.oid),
+    Value::text(row.name.as_str()),
+    Value::oid(2200),
+    Value::oid(10),
+    Value::oid(row.lang),
+    Value::Float(1.0),
+    Value::Float(0.0),
+    Value::oid(0),
+    Value::oid(0),
+    Value::text(String::from(row.kind)),
+    Value::bool(false),
+    Value::bool(false),
+    Value::bool(false),
+    Value::bool(row.retset),
+    Value::text(String::from(row.volatile)),
+    Value::text("s"),
+    Value::int(row.arg_ty_li.len() as i64),
+    Value::int(0),
+    Value::oid(row.rettype),
+    Value::text(arg_text),
+    Value::NULL,
+    Value::NULL,
+    Value::NULL,
+    Value::NULL,
+    Value::NULL,
+    Value::text(row.src.as_str()),
     Value::NULL,
     Value::NULL,
     Value::NULL,

@@ -1871,6 +1871,7 @@ fn agg_out_ty(func: AggFunc, arg: Option<SqlType>) -> SqlType {
     AggFunc::ArrayAgg => SqlType::AnyArray,
     AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
     AggFunc::StringAgg => SqlType::Text,
+    AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
   }
 }
 

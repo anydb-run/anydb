@@ -55,7 +55,10 @@ use crate::{
   plugin_host::CFuncLoadReq,
   repl_sub::spawn_subscription,
   sql::EmbedTable,
-  tier2::{GinSpec, TriggerEvent, TriggerLevel, TriggerSpec, TriggerTiming, build_trigger_spec},
+  tier2::{
+    GinSpec, TriggerEvent, TriggerLevel, TriggerSpec, TriggerTiming, build_trigger_spec,
+    sql_routine_from_source,
+  },
 };
 
 const SCAN_LIMIT: u32 = u32::MAX;
@@ -405,8 +408,9 @@ pub(crate) async fn try_exec_ddl(
           spawn_subscription(engine, auth, &entry);
           Some(String::from("CREATE SUBSCRIPTION"))
         }
-        // `CREATE FUNCTION ... LANGUAGE C` binds native V1 `.so` symbols; PL/pgSQL falls through.
-        CreateObject::Function(def) => exec_create_c_function(engine, arena, def, sql)?,
+        // `LANGUAGE sql` bodies are stored for session execution; `LANGUAGE C`
+        // binds native V1 `.so` symbols; PL/pgSQL falls through.
+        CreateObject::Function(def) => exec_create_function(engine, arena, def, sql)?,
         CreateObject::Extension(def) => {
           Box::pin(exec_create_extension(ExtCreateArgs {
             engine,
@@ -3836,6 +3840,26 @@ fn expr_unquoted_text(
       .unwrap_or(raw)
       .replace("''", "'"),
   )
+}
+
+fn exec_create_function(
+  engine: &EngineCtx,
+  arena: &AstArena<'_>,
+  def: &FunctionDef,
+  sql: &str,
+) -> PgResult<Option<String>> {
+  let Some(routine) = sql_routine_from_source(sql) else {
+    return exec_create_c_function(engine, arena, def, sql);
+  };
+  let replace = sql
+    .trim_start()
+    .get(..18)
+    .is_some_and(|head| head.eq_ignore_ascii_case("CREATE OR REPLACE "));
+  engine
+    .tier2
+    .register_sql_function(routine, replace)
+    .map_err(|err| PgDiag::new("42723", err))?;
+  Ok(Some(String::from("CREATE FUNCTION")))
 }
 
 fn exec_create_c_function(

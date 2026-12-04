@@ -3,7 +3,9 @@
 use core::{cmp::Ordering, mem::take, slice::from_ref};
 use std::collections::VecDeque;
 
-use anydb_base::{Datum, OwnedDatum, PgArray, PgNumeric, SqlType};
+use anydb_base::{
+  Datum, OwnedDatum, PgArray, PgNumeric, SqlType, jsonb_build_array, jsonb_build_object,
+};
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::SqlDialect;
 use bigdecimal::{BigDecimal, RoundingMode};
@@ -38,7 +40,7 @@ pub struct AggSpec {
   pub func: AggFunc,
   /// Argument column, `None` for `count(*)`.
   pub arg: Option<ScalarExpr>,
-  /// Optional separator expression for `string_agg`.
+  /// Separator of `string_agg` or value expression of `jsonb_object_agg`.
   pub delim: Option<ScalarExpr>,
   /// Whether aggregate-local `ORDER BY` was specified.
   pub order_by: bool,
@@ -202,6 +204,12 @@ pub(crate) enum AggState {
   ArrayAgg {
     item_li: VecDeque<OwnedDatum>,
   },
+  JsonbAgg {
+    item_li: VecDeque<OwnedDatum>,
+  },
+  JsonbObjectAgg {
+    pair_li: VecDeque<(String, OwnedDatum)>,
+  },
   Avg {
     /// Exact signed integer sum (for exact `AVG(bigint)` without `f64` 53-bit truncation).
     int: i128,
@@ -252,6 +260,12 @@ impl AggState {
       AggFunc::ArrayAgg => Self::ArrayAgg {
         item_li: VecDeque::new(),
       },
+      AggFunc::JsonbAgg => Self::JsonbAgg {
+        item_li: VecDeque::new(),
+      },
+      AggFunc::JsonbObjectAgg => Self::JsonbObjectAgg {
+        pair_li: VecDeque::new(),
+      },
     }
   }
 
@@ -269,6 +283,8 @@ impl AggState {
         | Self::BoolOr { .. }
         | Self::StringAgg { .. }
         | Self::ArrayAgg { .. }
+        | Self::JsonbAgg { .. }
+        | Self::JsonbObjectAgg { .. }
         | Self::Var(_)
     )
   }
@@ -365,8 +381,22 @@ impl AggState {
           item_li.push_back(value.clone());
         }
       }
+      Self::JsonbAgg { item_li } => {
+        // `jsonb_agg` renders SQL `NULL` as JSON `null`.
+        if let Some(value) = value {
+          item_li.push_back(value.clone());
+        }
+      }
+      Self::JsonbObjectAgg { .. } => {}
     }
     Ok(())
+  }
+
+  /// Feeds one `(key, value)` pair into `jsonb_object_agg`.
+  pub(crate) fn feed_pair(&mut self, key: String, value: OwnedDatum) {
+    if let Self::JsonbObjectAgg { pair_li } = self {
+      pair_li.push_back((key, value));
+    }
   }
 
   /// Withdraws one previously fed contribution from a sliding frame.
@@ -448,6 +478,16 @@ impl AggState {
       Self::ArrayAgg { item_li } => {
         if value.is_some() {
           item_li.pop_front();
+        }
+      }
+      Self::JsonbAgg { item_li } => {
+        if value.is_some() {
+          item_li.pop_front();
+        }
+      }
+      Self::JsonbObjectAgg { pair_li } => {
+        if value.is_some() {
+          pair_li.pop_front();
         }
       }
       Self::Min(_) | Self::Max(_) => {}
@@ -698,6 +738,29 @@ impl AggState {
           .var_samp()
           .map_or(OwnedDatum::Null, OwnedDatum::Float8),
       },
+      Self::JsonbAgg { item_li } => {
+        if item_li.is_empty() {
+          OwnedDatum::Null
+        } else {
+          let value_li: Vec<Datum<'_>> = item_li.iter().map(OwnedDatum::as_datum).collect();
+          let doc = jsonb_build_array(&value_li)
+            .map_err(|_| Error::Invalid("jsonb_agg could not build a JSON array"))?;
+          OwnedDatum::Jsonb(doc.into_bytes())
+        }
+      }
+      Self::JsonbObjectAgg { pair_li } => {
+        if pair_li.is_empty() {
+          OwnedDatum::Null
+        } else {
+          let value_li: Vec<(&str, Datum<'_>)> = pair_li
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_datum()))
+            .collect();
+          let doc = jsonb_build_object(&value_li)
+            .map_err(|_| Error::Invalid("jsonb_object_agg could not build a JSON object"))?;
+          OwnedDatum::Jsonb(doc.into_bytes())
+        }
+      }
     })
   }
 }
@@ -1483,6 +1546,20 @@ fn feed_group_row_opt(
         {
           *delim = Some(datum_text(&delim_val));
         }
+      }
+      if agg.func == AggFunc::JsonbObjectAgg
+        && let Some(value_expr) = &agg.delim
+      {
+        let pair_value = if has_bound {
+          value_expr.eval_with_cols(row, col_slice)?
+        } else {
+          value_expr.eval(row)?
+        };
+        let Some(key) = value.as_ref().filter(|key| !key.is_null()) else {
+          continue;
+        };
+        slot.feed_pair(datum_text(key), pair_value);
+        continue;
       }
       slot.feed(value.as_ref())?;
     }

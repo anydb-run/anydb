@@ -244,8 +244,14 @@ impl<C: CatalogView> Binder<'_, C> {
           nullable: true,
         },
       ),
-      Expr::Subscript { expr, .. } => self.bind_expr(arena, *expr),
-      Expr::AtTimeZone { expr, .. } => self.bind_expr(arena, *expr),
+      Expr::Subscript {
+        expr,
+        lower,
+        upper,
+        is_slice,
+        ..
+      } => self.bind_subscript(arena, *expr, *lower, *upper, *is_slice),
+      Expr::AtTimeZone { expr, zone, .. } => self.bind_at_time_zone(arena, *expr, *zone),
       Expr::Similar { .. } => Err(Error::Unsupported("SIMILAR TO")),
       Expr::IsPredicate { .. } => Err(Error::Unsupported("IS predicate")),
       Expr::Field { .. } => Err(Error::Unsupported("field selection")),
@@ -263,6 +269,141 @@ impl<C: CatalogView> Binder<'_, C> {
 
   fn canonicalize(&mut self, expr: ExprId, name: &str) -> Result<()> {
     self.plan.set_func_name(expr, name)
+  }
+
+  /// Binds `expr AT TIME ZONE zone` and `AT LOCAL`.
+  fn bind_at_time_zone(
+    &mut self,
+    arena: &AstArena<'_>,
+    expr: ExprAstId,
+    zone: Option<ExprAstId>,
+  ) -> Result<ExprId> {
+    let value = self.bind_expr(arena, expr)?;
+    let value_ty = self.ty_of(value);
+    let value = self.cast_expr(value, SqlType::TimestampTz, CastContext::Implicit)?;
+    let zone = match zone {
+      Some(zone) => {
+        let zone = self.bind_expr(arena, zone)?;
+        self.cast_expr(zone, SqlType::Text, CastContext::Assignment)?
+      }
+      None => {
+        let slot = self.make_slot(Slot::Literal(BoundValue::Text(String::from("UTC"))))?;
+        self.make_expr(
+          ExprNode::Param(slot),
+          ExprTy {
+            sql_type: SqlType::Text,
+            nullable: false,
+          },
+        )?
+      }
+    };
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.push(zone);
+    self.plan.expr_arg_li.push(value);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let result_ty = if value_ty.sql_type == SqlType::TimestampTz {
+      SqlType::Timestamp
+    } else {
+      SqlType::TimestampTz
+    };
+    let node = self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::Timezone,
+        arg_li,
+      },
+      ExprTy {
+        sql_type: result_ty,
+        nullable: value_ty.nullable,
+      },
+    )?;
+    self.canonicalize(node, "pg_catalog.timezone")?;
+    Ok(node)
+  }
+
+  /// Binds array or JSONB subscripting, including slice form.
+  fn bind_subscript(
+    &mut self,
+    arena: &AstArena<'_>,
+    expr: ExprAstId,
+    lower: Option<ExprAstId>,
+    upper: Option<ExprAstId>,
+    is_slice: bool,
+  ) -> Result<ExprId> {
+    let base = self.bind_expr(arena, expr)?;
+    let base_ty = self.ty_of(base).sql_type;
+    if is_slice {
+      let lower = self.bind_optional_bound(arena, lower)?;
+      let upper = self.bind_optional_bound(arena, upper)?;
+      let start = self.plan.expr_arg_li.len();
+      self.plan.expr_arg_li.push(base);
+      self.plan.expr_arg_li.push(lower);
+      self.plan.expr_arg_li.push(upper);
+      let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+      return self.make_expr(
+        ExprNode::FuncCall {
+          id: FuncId::ArraySlice,
+          arg_li,
+        },
+        ExprTy {
+          sql_type: SqlType::AnyArray,
+          nullable: true,
+        },
+      );
+    }
+    let lower = lower.ok_or(Error::Unsupported("empty subscript"))?;
+    let key = self.bind_expr(arena, lower)?;
+    if base_ty == SqlType::Jsonb {
+      let key = self.cast_expr(key, SqlType::Text, CastContext::Assignment)?;
+      let start = self.plan.expr_arg_li.len();
+      self.plan.expr_arg_li.push(base);
+      self.plan.expr_arg_li.push(key);
+      let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+      return self.make_expr(
+        ExprNode::FuncCall {
+          id: FuncId::JsonbGet,
+          arg_li,
+        },
+        ExprTy {
+          sql_type: SqlType::Jsonb,
+          nullable: true,
+        },
+      );
+    }
+    let key = self.cast_expr(key, SqlType::Int4, CastContext::Implicit)?;
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.push(base);
+    self.plan.expr_arg_li.push(key);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::ArrayGet,
+        arg_li,
+      },
+      ExprTy {
+        sql_type: SqlType::AnyElement,
+        nullable: true,
+      },
+    )
+  }
+
+  fn bind_optional_bound(
+    &mut self,
+    arena: &AstArena<'_>,
+    bound: Option<ExprAstId>,
+  ) -> Result<ExprId> {
+    match bound {
+      Some(bound) => {
+        let value = self.bind_expr(arena, bound)?;
+        self.cast_expr(value, SqlType::Int4, CastContext::Implicit)
+      }
+      None => self.make_expr(
+        ExprNode::Null,
+        ExprTy {
+          sql_type: SqlType::Int4,
+          nullable: true,
+        },
+      ),
+    }
   }
 
   fn bind_array_ctor(&mut self, arena: &AstArena<'_>, element_li: NodeList) -> Result<ExprId> {
@@ -1442,6 +1583,8 @@ impl<C: CatalogView> Binder<'_, C> {
         {
           let var_target = if matches!(func, FuncId::TsRank | FuncId::TsRankCd) {
             SqlType::Int4
+          } else if matches!(func, FuncId::JsonbSet | FuncId::JsonbInsert) {
+            SqlType::Bool
           } else {
             target
           };
@@ -1615,7 +1758,7 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     let (min_arg, max_arg) = match func {
       AggFunc::Count => (0, 1),
-      AggFunc::StringAgg => (2, 2),
+      AggFunc::StringAgg | AggFunc::JsonbObjectAgg => (2, 2),
       _ => (1, 1),
     };
     if arg_item_li.len() < min_arg || arg_item_li.len() > max_arg {
@@ -1638,6 +1781,12 @@ impl<C: CatalogView> Binder<'_, C> {
         let delim = self.aggregate_value(arena, arg_li, &arg_item_li, 1, func)?;
         let delim = self.cast_expr(delim, SqlType::Text, CastContext::Assignment)?;
         (Some(value), Some(delim))
+      }
+      AggFunc::JsonbObjectAgg => {
+        let key = self.aggregate_value(arena, arg_li, &arg_item_li, 0, func)?;
+        let key = self.cast_expr(key, SqlType::Text, CastContext::Assignment)?;
+        let value = self.aggregate_value(arena, arg_li, &arg_item_li, 1, func)?;
+        (Some(key), Some(value))
       }
       _ => {
         let value = self.aggregate_value(arena, arg_li, &arg_item_li, 0, func)?;
@@ -1688,6 +1837,7 @@ impl<C: CatalogView> Binder<'_, C> {
       }
       AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
       AggFunc::StringAgg => SqlType::Text,
+      AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
     };
     let item = AggItem {
       func,
@@ -1819,6 +1969,7 @@ impl<C: CatalogView> Binder<'_, C> {
           .map(|expr| self.ty_of(expr).sql_type)
           .unwrap_or(SqlType::Numeric),
         AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
+        AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
         _ => arg
           .map(|expr| self.ty_of(expr).sql_type)
           .unwrap_or(SqlType::Text),
@@ -2094,6 +2245,15 @@ fn variadic_arg_count_valid(func_id: FuncId, arg_cnt: usize) -> bool {
     | FuncId::HasFunctionPrivilege
     | FuncId::HasSequencePrivilege
     | FuncId::PgHasRole => (2..=3).contains(&arg_cnt),
+    FuncId::JsonbSet | FuncId::JsonbInsert => (3..=4).contains(&arg_cnt),
+    FuncId::WidthBucket => (2..=4).contains(&arg_cnt),
+    FuncId::JsonbBuildObject => arg_cnt % 2 == 0,
+    FuncId::StringToArray | FuncId::ArrayToString => (2..=3).contains(&arg_cnt),
+    FuncId::PgAdvisoryLock
+    | FuncId::PgTryAdvisoryLock
+    | FuncId::PgAdvisoryUnlock
+    | FuncId::PgAdvisoryXactLock
+    | FuncId::PgTryAdvisoryXactLock => (1..=2).contains(&arg_cnt),
     _ => true,
   }
 }

@@ -5,6 +5,9 @@
 //! Definition functions delegate to `anydb_pg_gen`, keeping one deparser for
 //! `pg_get_expr`, `pg_get_viewdef` and `EXPLAIN`.
 
+use core::cell::RefCell;
+use std::rc::Rc;
+
 use anydb_base::{Oid, SchemaId, SqlType, TenantId};
 use anydb_catalog::{ConstraintMeta, IndexMeta, TableMeta};
 use anydb_pg_gen::{
@@ -16,6 +19,7 @@ use anydb_pg_gen::{
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
+  advisory::{AdvisoryKey, AdvisoryLockState},
   dict,
   error::{Error, Result},
   oid::snapshot_oid_map,
@@ -409,6 +413,21 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         Ok(FuncValue::Text(self.ctx.session.user_name.clone()))
       }
       "aclexplode" => Ok(FuncValue::Text(String::from("{}"))),
+      "pg_advisory_lock" => self.advisory(arg_li, false, true),
+      "pg_try_advisory_lock" => self.advisory(arg_li, false, false),
+      "pg_advisory_xact_lock" => self.advisory(arg_li, true, true),
+      "pg_try_advisory_xact_lock" => self.advisory(arg_li, true, false),
+      "pg_advisory_unlock" => {
+        let key = self.advisory_key("pg_advisory_unlock", arg_li)?;
+        let table = self.advisory_table("pg_advisory_unlock")?;
+        let session = self.advisory_session();
+        Ok(FuncValue::Bool(table.borrow_mut().release(session, key)))
+      }
+      "pg_advisory_unlock_all" => {
+        let table = self.advisory_table("pg_advisory_unlock_all")?;
+        table.borrow_mut().release_all(self.advisory_session());
+        Ok(FuncValue::Bool(true))
+      }
       _ => Err(Error::NotFound(format!("function {name}"))),
     }
   }
@@ -768,6 +787,47 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
     self.setting_map.insert(name, value.clone());
     Ok(FuncValue::Text(value))
+  }
+
+  fn advisory_session(&self) -> u64 {
+    u64::try_from(self.ctx.backend_pid).unwrap_or(0)
+  }
+
+  fn advisory_table(&self, function: &str) -> Result<&Rc<RefCell<AdvisoryLockState>>> {
+    self
+      .ctx
+      .advisory
+      .as_ref()
+      .ok_or_else(|| Error::InvalidArgument {
+        function: String::from(function),
+        reason: "advisory lock table is not attached",
+      })
+  }
+
+  fn advisory_key(&self, function: &str, arg_li: &[FuncValue]) -> Result<AdvisoryKey> {
+    let first = self.int_arg(arg_li, 0, function)?;
+    if arg_li.len() >= 2 {
+      let second = self.int_arg(arg_li, 1, function)?;
+      let left = i32::try_from(first).map_err(|_| Error::InvalidArgument {
+        function: String::from(function),
+        reason: "first key exceeds int4",
+      })?;
+      let right = i32::try_from(second).map_err(|_| Error::InvalidArgument {
+        function: String::from(function),
+        reason: "second key exceeds int4",
+      })?;
+      return Ok(AdvisoryKey::Pair(left, right));
+    }
+    Ok(AdvisoryKey::Big(first))
+  }
+
+  fn advisory(&self, arg_li: &[FuncValue], xact: bool, blocking: bool) -> Result<FuncValue> {
+    let key = self.advisory_key("pg_advisory_lock", arg_li)?;
+    let table = self.advisory_table("pg_advisory_lock")?;
+    let granted = table
+      .borrow_mut()
+      .acquire(self.advisory_session(), key, xact, blocking)?;
+    Ok(FuncValue::Bool(granted))
   }
 
   fn int_arg(&self, arg_li: &[FuncValue], index: usize, function: &str) -> Result<i64> {

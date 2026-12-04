@@ -72,6 +72,7 @@ pub(crate) fn call<'a>(
       Ok(Datum::Float8(value.signum()))
     }
     FuncId::Random => Ok(Datum::Float8(fastrand::f64())),
+    FuncId::WidthBucket => width_bucket(arg_li),
     _ => Err(Error::InvalidArgument("not a mathematical function")),
   }
 }
@@ -93,6 +94,74 @@ fn round<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
     }
     value => Ok(Datum::Float8(as_f64(value)?.round())),
   }
+}
+
+/// `width_bucket(op, thresholds[])` and `width_bucket(op, min, max, count)`.
+fn width_bucket<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  let op = as_f64(one(arg_li)?)?;
+  if arg_li.len() == 2
+    && let Some(Datum::Array(threshold_li)) = arg_li.get(1).copied()
+  {
+    let mut lower = f64::NEG_INFINITY;
+    for index in 0..threshold_li.len() {
+      let value = threshold_li
+        .get_owned(index)
+        .unwrap_or(anydb_base::OwnedDatum::Null);
+      let bound = as_f64(value.as_datum())?;
+      if bound < lower {
+        return Err(Error::InvalidArgument("thresholds must be ascending"));
+      }
+      if op < bound {
+        return i32::try_from(index)
+          .map(Datum::Int4)
+          .map_err(|_| Error::NumericOutOfRange("width_bucket"));
+      }
+      lower = bound;
+    }
+    return i32::try_from(threshold_li.len())
+      .map(Datum::Int4)
+      .map_err(|_| Error::NumericOutOfRange("width_bucket"));
+  }
+  let first = as_f64(two(arg_li)?)?;
+  let second = as_f64(
+    arg_li
+      .get(2)
+      .copied()
+      .ok_or(Error::InvalidArgument("missing bucket bound"))?,
+  )?;
+  let count = as_i64(
+    arg_li
+      .get(3)
+      .copied()
+      .ok_or(Error::InvalidArgument("missing bucket count"))?,
+  )?;
+  if count <= 0 {
+    return Err(Error::InvalidArgument("bucket count must be positive"));
+  }
+  if first == second {
+    return Err(Error::DivisionByZero);
+  }
+  let raw = if first < second {
+    if op < first {
+      0
+    } else if op >= second {
+      count + 1
+    } else {
+      let scale = (op - first) / (second - first) * count as f64;
+      (scale.floor() as i64).saturating_add(1)
+    }
+  } else {
+    if op > first {
+      0
+    } else if op <= second {
+      count + 1
+    } else {
+      let scale = (first - op) / (first - second) * count as f64;
+      -((scale.floor() as i64).saturating_add(1))
+    }
+  };
+  let value = i32::try_from(raw).map_err(|_| Error::NumericOutOfRange("width_bucket"))?;
+  Ok(Datum::Int4(value))
 }
 
 /// First required argument.

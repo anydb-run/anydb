@@ -7,6 +7,7 @@
 //! `SYS_META_OID` point index. Every scan is clamped by the immutable
 //! [`SessionAuth`], so no SQL predicate can widen a tenant's view.
 
+pub mod advisory;
 pub mod dict;
 pub mod error;
 pub mod func;
@@ -18,6 +19,7 @@ pub mod source;
 pub mod usage;
 pub mod value;
 
+pub use advisory::{AdvisoryKey, AdvisoryLockState};
 pub use error::{Error, Result};
 pub use func::{FuncValue, SysFuncEval};
 pub use provider::PgSysViewProvider;
@@ -28,7 +30,7 @@ pub use relation::{
 };
 pub use scan::{Lookup, SysContext, SysPredicate, VirtualSysTableScan, billing_scan, count_row};
 pub use source::{
-  AvailableExtensionMeta, ExtensionMeta, MetaSource, PhysicalClamp, SessionAuth, SnapshotSource,
-  TableUsage, UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
+  AvailableExtensionMeta, ExtensionMeta, MetaSource, PhysicalClamp, RoutineMeta, SessionAuth,
+  SnapshotSource, TableUsage, UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
 };
 pub use value::{Row, Value, row_text};

@@ -239,6 +239,10 @@ pub enum AggFunc {
   VarPop,
   /// `var_samp`.
   VarSamp,
+  /// `jsonb_agg`.
+  JsonbAgg,
+  /// `jsonb_object_agg`.
+  JsonbObjectAgg,
 }
 
 impl AggFunc {
@@ -257,6 +261,8 @@ impl AggFunc {
       "array_agg" => Self::ArrayAgg,
       "var_pop" => Self::VarPop,
       "var_samp" | "variance" => Self::VarSamp,
+      "jsonb_agg" => Self::JsonbAgg,
+      "jsonb_object_agg" => Self::JsonbObjectAgg,
       _ => return None,
     })
   }
@@ -276,6 +282,8 @@ impl AggFunc {
       Self::ArrayAgg => "array_agg",
       Self::VarPop => "var_pop",
       Self::VarSamp => "var_samp",
+      Self::JsonbAgg => "jsonb_agg",
+      Self::JsonbObjectAgg => "jsonb_object_agg",
     }
   }
 }
@@ -287,7 +295,7 @@ pub struct AggItem {
   pub func: AggFunc,
   /// Argument expression, `None` for `count(*)`.
   pub arg: Option<ExprId>,
-  /// Separator of `string_agg`, `None` for every other aggregate.
+  /// Separator of `string_agg` or value argument of `jsonb_object_agg`.
   pub delim: Option<ExprId>,
   /// Whether `DISTINCT` was present.
   pub distinct: bool,
@@ -677,6 +685,16 @@ pub enum TableFunc {
   RowsFrom,
   /// `generate_series(start, stop [, step])`.
   GenerateSeries,
+  /// `jsonb_each(jsonb)`.
+  JsonbEach,
+  /// `jsonb_each_text(jsonb)`.
+  JsonbEachText,
+  /// `jsonb_array_elements(jsonb)`.
+  JsonbArrayElements,
+  /// `jsonb_array_elements_text(jsonb)`.
+  JsonbArrayElementsText,
+  /// `jsonb_object_keys(jsonb)`.
+  JsonbObjectKeys,
   /// Registered extension set-returning function.
   ExtSrf,
 }

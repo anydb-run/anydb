@@ -126,7 +126,21 @@ func_table! {
   JsonbExists => "jsonb_exists", [SqlType::Jsonb, SqlType::Text], SqlType::Bool, false;
   JsonbTypeof => "jsonb_typeof", [SqlType::Jsonb], SqlType::Text, false;
   JsonbArrayLength => "jsonb_array_length", [SqlType::Jsonb], SqlType::Int4, false;
+  JsonbBuildObject => "jsonb_build_object", [SqlType::AnyElement], SqlType::Jsonb, true;
+  JsonbBuildArray => "jsonb_build_array", [SqlType::AnyElement], SqlType::Jsonb, true;
+  JsonbSet => "jsonb_set", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
+  JsonbInsert => "jsonb_insert", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
+  JsonbStripNulls => "jsonb_strip_nulls", [SqlType::Jsonb], SqlType::Jsonb, false;
+  ToJsonb => "to_jsonb", [SqlType::AnyElement], SqlType::Jsonb, false;
+  ToJson => "to_json", [SqlType::AnyElement], SqlType::Jsonb, false;
   ArrayGet => "array_get", [SqlType::AnyArray, SqlType::Int4], SqlType::AnyElement, false;
+  ArraySlice => "array_slice", [SqlType::AnyArray, SqlType::Int4, SqlType::Int4], SqlType::AnyArray, false;
+  StringToArray => "string_to_array", [SqlType::Text, SqlType::Text], SqlType::AnyArray, true;
+  ArrayToString => "array_to_string", [SqlType::AnyArray, SqlType::Text], SqlType::Text, true;
+  ArrayPositions => "array_positions", [SqlType::AnyArray, SqlType::AnyElement], SqlType::AnyArray, false;
+  ArrayRemove => "array_remove", [SqlType::AnyArray, SqlType::AnyElement], SqlType::AnyArray, false;
+  WidthBucket => "width_bucket", [SqlType::AnyElement, SqlType::AnyElement], SqlType::Int4, true;
+  DateBin => "date_bin", [SqlType::AnyElement, SqlType::TimestampTz, SqlType::TimestampTz], SqlType::TimestampTz, false;
   ArrayLength => "array_length", [SqlType::AnyArray, SqlType::Int4], SqlType::Int4, false;
   Cardinality => "cardinality", [SqlType::AnyArray], SqlType::Int4, false;
   ArrayContains => "array_contains", [SqlType::AnyArray, SqlType::AnyArray], SqlType::Bool, false;
@@ -220,6 +234,12 @@ func_table! {
   HasSequencePrivilege => "has_sequence_privilege", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
   PgHasRole => "pg_has_role", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
   PgRelationIsPublishable => "pg_relation_is_publishable", [SqlType::Oid], SqlType::Bool, false;
+  PgAdvisoryLock => "pg_advisory_lock", [SqlType::Int8], SqlType::Bool, true;
+  PgTryAdvisoryLock => "pg_try_advisory_lock", [SqlType::Int8], SqlType::Bool, true;
+  PgAdvisoryUnlock => "pg_advisory_unlock", [SqlType::Int8], SqlType::Bool, true;
+  PgAdvisoryUnlockAll => "pg_advisory_unlock_all", [], SqlType::Bool, false;
+  PgAdvisoryXactLock => "pg_advisory_xact_lock", [SqlType::Int8], SqlType::Bool, true;
+  PgTryAdvisoryXactLock => "pg_try_advisory_xact_lock", [SqlType::Int8], SqlType::Bool, true;
   ExtFunc => "__ext_func", [], SqlType::AnyElement, true;
 }
 
@@ -278,6 +298,12 @@ impl FuncId {
         | Self::HasSequencePrivilege
         | Self::PgHasRole
         | Self::PgRelationIsPublishable
+        | Self::PgAdvisoryLock
+        | Self::PgTryAdvisoryLock
+        | Self::PgAdvisoryUnlock
+        | Self::PgAdvisoryUnlockAll
+        | Self::PgAdvisoryXactLock
+        | Self::PgTryAdvisoryXactLock
         | Self::ExtFunc
     )
   }

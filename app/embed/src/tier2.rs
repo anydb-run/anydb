@@ -14,7 +14,7 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::{ColId, IndexId, OwnedDatum, RoleId, TableId, TierPolicy};
+use anydb_base::{ColId, IndexId, OwnedDatum, RoleId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{GeneratedKind, IndexMeta, TableMeta};
 use anydb_fts::{
   fts::{
@@ -27,6 +27,9 @@ use anydb_fts::{
 };
 use anydb_index::{Handle, KvHnswIndex};
 use anydb_kv::KvBackend;
+use anydb_parser::{
+  AstArena, CreateObject, Expr, FunctionDef, Literal, Node, Stmt, parse as parse_pg,
+};
 use anydb_partition::{
   PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
   PartitionStrategy, SchemeCfg,
@@ -129,6 +132,25 @@ pub(crate) struct Tier2Snapshot {
   pub gin_li: Vec<GinEntrySnapshot>,
 }
 
+/// One registered `LANGUAGE sql` routine.
+#[derive(Debug, Clone)]
+pub struct SqlRoutine {
+  /// Lower-case function name.
+  pub name: String,
+  /// Argument names used by named-parameter substitution.
+  pub arg_name_li: Vec<String>,
+  /// Declared argument types.
+  pub arg_ty_li: Vec<SqlType>,
+  /// Declared result type.
+  pub ret_ty: SqlType,
+  /// Whether `RETURNS SETOF` was declared.
+  pub returns_set: bool,
+  /// SQL body template using `$n` or named argument references.
+  pub body: String,
+  /// Original `CREATE FUNCTION` text.
+  pub src: String,
+}
+
 type GinKey = (u64, u64);
 
 /// Arguments for firing statement-level triggers with an external [`PlSessionHost`].
@@ -175,6 +197,8 @@ pub struct Tier2State {
   func_map: RefCell<HashMap<String, CompiledFunction>>,
   /// Raw SQL definitions of compiled PL/pgSQL routines, keyed by lower-case name.
   func_src_map: RefCell<HashMap<String, String>>,
+  /// Registered `LANGUAGE sql` routines, keyed by lower-case name.
+  sql_func_map: RefCell<HashMap<String, SqlRoutine>>,
   /// Trigger descriptors of one table, keyed by logical table id.
   trigger_map: RefCell<HashMap<u64, Vec<TriggerMeta>>>,
   /// Row-security policies of one table.
@@ -343,11 +367,57 @@ impl Tier2State {
     Ok(name)
   }
 
+  /// Registers one `LANGUAGE sql` routine.
+  ///
+  /// # Errors
+  ///
+  /// Returns the duplicate-name failure when `replace` is false.
+  pub fn register_sql_function(
+    &self,
+    routine: SqlRoutine,
+    replace: bool,
+  ) -> Result<String, String> {
+    let name = routine.name.to_ascii_lowercase();
+    let mut map = self.sql_func_map.borrow_mut();
+    if !replace && map.contains_key(&name) {
+      return Err(format!("function \"{name}\" already exists"));
+    }
+    map.insert(name.clone(), routine.clone());
+    self
+      .func_src_map
+      .borrow_mut()
+      .insert(name.clone(), routine.src);
+    Ok(name)
+  }
+
+  /// Returns a registered `LANGUAGE sql` routine.
+  pub fn sql_function(&self, name: &str) -> Option<SqlRoutine> {
+    self
+      .sql_func_map
+      .borrow()
+      .get(&name.to_ascii_lowercase())
+      .cloned()
+  }
+
+  /// Whether a `LANGUAGE sql` routine with `name` is registered.
+  pub fn has_sql_function(&self, name: &str) -> bool {
+    self
+      .sql_func_map
+      .borrow()
+      .contains_key(&name.to_ascii_lowercase())
+  }
+
+  /// Every registered `LANGUAGE sql` routine.
+  pub fn sql_function_li(&self) -> Vec<SqlRoutine> {
+    self.sql_func_map.borrow().values().cloned().collect()
+  }
+
   /// Removes one registered routine.
   pub fn drop_function(&self, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     self.func_src_map.borrow_mut().remove(&lower);
-    self.func_map.borrow_mut().remove(&lower).is_some()
+    let dropped_sql = self.sql_func_map.borrow_mut().remove(&lower).is_some();
+    self.func_map.borrow_mut().remove(&lower).is_some() || dropped_sql
   }
 
   /// Whether a PL/pgSQL routine with `name` is registered.
@@ -356,6 +426,14 @@ impl Tier2State {
       .func_map
       .borrow()
       .contains_key(&name.to_ascii_lowercase())
+  }
+
+  /// Registers one stored routine by inspecting its declared language.
+  pub(crate) fn register_source(&self, src: &str, replace: bool) -> Result<String, String> {
+    if let Some(routine) = sql_routine_from_source(src) {
+      return self.register_sql_function(routine, replace);
+    }
+    self.register_function(src, replace)
   }
 
   /// Invokes one registered routine using an explicit session SQL host.
@@ -1040,9 +1118,10 @@ impl Tier2State {
   /// Restores persisted Tier-2 metadata after `SYS_META_EMBED` reload.
   pub(crate) fn restore(&self, snap: Tier2Snapshot) {
     self.func_map.borrow_mut().clear();
+    self.sql_func_map.borrow_mut().clear();
     self.func_src_map.borrow_mut().clear();
     for src in snap.func_src_li {
-      let _ = self.register_function(&src, true);
+      let _ = self.register_source(&src, true);
     }
     let mut trig_map = self.trigger_map.borrow_mut();
     trig_map.clear();
@@ -1675,3 +1754,133 @@ pub type TriggerResult<T> = Result<T, TriggerError<Tier2Error>>;
 
 /// Re-export so the session layer does not name the trigger crate directly.
 pub use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming};
+
+/// Parses one `CREATE FUNCTION ... LANGUAGE sql` statement.
+///
+/// Returns `None` for every other language or statement shape, so the caller
+/// can fall back to the PL/pgSQL compiler.
+pub(crate) fn sql_routine_from_source(src: &str) -> Option<SqlRoutine> {
+  let parsed = parse_pg(src).ok()?;
+  let stmt_id = *parsed.stmt_li.first()?;
+  let Stmt::Create(create) = parsed.stmt(stmt_id) else {
+    return None;
+  };
+  let CreateObject::Function(def) = &create.object else {
+    return None;
+  };
+  sql_routine_from_def(&parsed.arena, def, src)
+}
+
+fn sql_routine_from_def(arena: &AstArena<'_>, def: &FunctionDef, src: &str) -> Option<SqlRoutine> {
+  let language = node_list_name(arena, def.language)?;
+  if !language.eq_ignore_ascii_case("sql") {
+    return None;
+  }
+  let name = node_list_name(arena, def.name)?.to_ascii_lowercase();
+  let mut arg_name_li = Vec::new();
+  let mut arg_ty_li = Vec::new();
+  for &arg_id in arena.list_slice(def.arg_li) {
+    let Node::FuncArg(arg) = arena.node(arg_id) else {
+      continue;
+    };
+    if arg
+      .mode
+      .as_ref()
+      .is_some_and(|mode| mode.name.as_str().eq_ignore_ascii_case("out"))
+    {
+      continue;
+    }
+    arg_name_li.push(
+      arg
+        .name
+        .as_ref()
+        .map(|ident| ident.name.as_str().to_ascii_lowercase())
+        .unwrap_or_default(),
+    );
+    arg_ty_li.push(type_of_node(arena, arg.type_name));
+  }
+  let ret_ty = def
+    .return_type
+    .map(|id| type_of_node(arena, id))
+    .unwrap_or(SqlType::Text);
+  let expr_id = def.body?;
+  let body_raw = match arena.expr(expr_id) {
+    Expr::Literal {
+      lit: Literal::String { value, .. },
+      ..
+    } => value.as_str().to_owned(),
+    expr => expr.span().slice(src).trim().to_owned(),
+  };
+  let mut body = if starts_with_statement_keyword(&body_raw) {
+    body_raw
+  } else {
+    format!("SELECT {body_raw}")
+  };
+  // A set-returning body written as `SELECT srf(...)` becomes the equivalent
+  // `SELECT * FROM srf(...)`, the form the embedded executor plans directly.
+  if def.returns_set
+    && body
+      .get(..7)
+      .is_some_and(|head| head.eq_ignore_ascii_case("select "))
+    && !body.to_ascii_lowercase().contains(" from ")
+  {
+    let projection = body[7..].trim();
+    if !projection.is_empty() {
+      body = format!("SELECT * FROM {projection}");
+    }
+  }
+  Some(SqlRoutine {
+    name,
+    arg_name_li,
+    arg_ty_li,
+    ret_ty,
+    returns_set: def.returns_set,
+    body,
+    src: src.to_owned(),
+  })
+}
+
+fn node_list_name(arena: &AstArena<'_>, node_li: anydb_parser::NodeList) -> Option<String> {
+  let mut name = None;
+  for &id in arena.list_slice(node_li) {
+    match arena.node(id) {
+      Node::Ident(ident) => name = Some(ident.name.as_str().to_owned()),
+      Node::Name { part_li, .. } => {
+        for &part in arena.list_slice(*part_li) {
+          if let Node::Ident(ident) = arena.node(part) {
+            name = Some(ident.name.as_str().to_owned());
+          }
+        }
+      }
+      Node::Expr(Expr::Literal {
+        lit: Literal::String { value, .. },
+        ..
+      }) => name = Some(value.as_str().to_owned()),
+      _ => {}
+    }
+  }
+  name
+}
+
+fn type_of_node(arena: &AstArena<'_>, id: anydb_parser::NodeId) -> SqlType {
+  let Node::Type(type_name) = arena.node(id) else {
+    return SqlType::Text;
+  };
+  if type_name.array_dim > 0 {
+    return SqlType::AnyArray;
+  }
+  type_name.builtin.unwrap_or(SqlType::Text)
+}
+
+fn starts_with_statement_keyword(text: &str) -> bool {
+  let head = text
+    .trim_start()
+    .split(|ch: char| !ch.is_ascii_alphabetic())
+    .next()
+    .unwrap_or_default();
+  [
+    "select", "with", "values", "insert", "update", "delete", "merge",
+  ]
+  .iter()
+  .any(|keyword| head.eq_ignore_ascii_case(keyword))
+}
