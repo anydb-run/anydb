@@ -854,6 +854,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_tenant"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "anydb_trigger"
 version = "0.1.0"
 dependencies = [
