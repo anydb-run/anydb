@@ -46,6 +46,25 @@ fn numeric_templates_pad_group_and_fill() {
 }
 
 #[test]
+fn numeric_templates_zero_fill_leading_slots() {
+  let case_li = [
+    (ExprNode::Int4(42), "0999", " 0042"),
+    (ExprNode::Int4(42), "FM0999", "0042"),
+    (ExprNode::Int4(-42), "0999", "-0042"),
+    (ExprNode::Int4(42), "9099", "  042"),
+    (ExprNode::Int4(42), "0,099", " 0,042"),
+  ];
+  for (value, format, want) in case_li {
+    let node_li = numeric(value, format);
+    assert_eq!(
+      eval_text(&node_li, &[ExprId(0), ExprId(1)], ExprId(2)).unwrap(),
+      want,
+      "{format}"
+    );
+  }
+}
+
+#[test]
 fn temporal_templates_match_postgres_field_output() {
   let node_li = [
     ExprNode::Text("2024-01-02 03:04:05.678"),

@@ -892,6 +892,24 @@ fn render_numeric_value(value: &PgNumeric, fmt: &str) -> String {
   };
 
   let lead = pre_slots.saturating_sub(int_norm.len());
+  // PostgreSQL fills every pre-decimal slot from the first `0` placeholder
+  // rightward with zeros, and writes the sign just before that run.
+  let mut zero_start = None;
+  let mut pre_seen = 0usize;
+  for token in token_li
+    .iter()
+    .take_while(|token| **token != NumToken::Decimal)
+  {
+    match *token {
+      NumToken::Digit(b'0') => {
+        zero_start = Some(pre_seen);
+        break;
+      }
+      NumToken::Digit(_) => pre_seen += 1,
+      _ => {}
+    }
+  }
+  let sign_slot = zero_start.map_or(lead, |start| start.min(lead));
   let mut pre_index = 0usize;
   let mut post_index = 0usize;
   let mut digit_started = false;
@@ -910,15 +928,18 @@ fn render_numeric_value(value: &PgNumeric, fmt: &str) -> String {
           }
           post_index += 1;
         } else {
+          if !digit_started && pre_index == sign_slot {
+            write_leading_sign(&mut out, sign_mode, sign_prefix, negative, fill);
+            digit_started = true;
+          }
           if pre_index < lead {
-            if !fill {
+            if zero_start.is_some_and(|start| pre_index >= start) {
+              out.push('0');
+              int_written = true;
+            } else if !fill {
               out.push(' ');
             }
           } else {
-            if !digit_started {
-              write_leading_sign(&mut out, sign_mode, sign_prefix, negative, fill);
-              digit_started = true;
-            }
             if suppress_int_zero {
               if !fill {
                 out.push(' ');
