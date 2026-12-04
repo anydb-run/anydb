@@ -8,7 +8,7 @@
 use core::ops::Range;
 
 use anydb_base::{DatabaseId, RoleId, RoleScope, SchemaId, TableId, TenantId};
-use anydb_catalog::{DatabaseMeta, RoleMeta, TableMeta};
+use anydb_catalog::{DatabaseMeta, EnumTypeMeta, RoleMeta, TableMeta};
 use anydb_plan::{SchemaMeta, SchemaSnapshot, SequenceMeta, TableSnapshot, ViewMeta};
 use ihash::{HashMap, HashMapExt};
 
@@ -395,6 +395,24 @@ pub trait MetaSource {
   fn view_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<ViewMeta>;
   /// Sequence at `index` inside `db`.
   fn sequence_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<SequenceMeta>;
+  /// User-defined enum type at `index` inside `db`.
+  fn enum_at(&self, _tenant: TenantId, _db: DatabaseId, _index: usize) -> Option<EnumTypeMeta> {
+    None
+  }
+  /// User-defined enum type by `pg_type.oid`.
+  fn enum_by_oid(&self, _tenant: TenantId, _db: DatabaseId, _oid: u32) -> Option<EnumTypeMeta> {
+    None
+  }
+  /// User-defined enum type by schema and name.
+  fn enum_by_name(
+    &self,
+    _tenant: TenantId,
+    _db: DatabaseId,
+    _schema_id: SchemaId,
+    _name: &str,
+  ) -> Option<EnumTypeMeta> {
+    None
+  }
   /// Role at `index` in the tenant role namespace.
   ///
   /// Sources without role metadata return `None`; the scanner then falls back
@@ -476,6 +494,7 @@ pub struct SnapshotSource {
   table_li: Vec<TableSnapshot>,
   view_li: Vec<ViewMeta>,
   sequence_li: Vec<SequenceMeta>,
+  enum_li: Vec<EnumTypeMeta>,
   oid_index: OidIndex,
   name_index: NameIndex,
   table_index: TableIndex,
@@ -498,6 +517,7 @@ impl SnapshotSource {
       table_li: snapshot.table_li().to_vec(),
       view_li: snapshot.view_li().to_vec(),
       sequence_li: snapshot.sequence_li().to_vec(),
+      enum_li: snapshot.enum_li().to_vec(),
       oid_index: HashMap::new(),
       name_index: HashMap::new(),
       table_index: HashMap::new(),
@@ -528,6 +548,7 @@ impl SnapshotSource {
       table_li,
       view_li,
       sequence_li,
+      enum_li: Vec::new(),
       oid_index: HashMap::new(),
       name_index: HashMap::new(),
       table_index: HashMap::new(),
@@ -540,6 +561,18 @@ impl SnapshotSource {
     };
     source.rebuild_index();
     source
+  }
+
+  /// Attaches user-defined enum type rows.
+  #[must_use]
+  pub fn with_enum_li(mut self, enum_li: Vec<EnumTypeMeta>) -> Self {
+    self.enum_li = enum_li;
+    self
+  }
+
+  /// Registers one more enum type descriptor.
+  pub fn push_enum(&mut self, item: EnumTypeMeta) {
+    self.enum_li.push(item);
   }
 
   /// Attaches installed extension rows for `pg_extension`.
@@ -735,6 +768,52 @@ impl MetaSource for SnapshotSource {
       .iter()
       .filter(|sequence| self.schema_in_db(db, sequence.schema_id))
       .nth(index)
+      .cloned()
+  }
+
+  fn enum_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<EnumTypeMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    self
+      .enum_li
+      .iter()
+      .filter(|item| self.schema_in_db(db, item.schema_id))
+      .nth(index)
+      .cloned()
+  }
+
+  fn enum_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<EnumTypeMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    self
+      .enum_li
+      .iter()
+      .find(|item| {
+        (item.pg_oid == oid || item.array_oid == oid) && self.schema_in_db(db, item.schema_id)
+      })
+      .cloned()
+  }
+
+  fn enum_by_name(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<EnumTypeMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    self
+      .enum_li
+      .iter()
+      .find(|item| {
+        item.schema_id == schema_id
+          && item.name.as_str() == name
+          && self.schema_in_db(db, schema_id)
+      })
       .cloned()
   }
 

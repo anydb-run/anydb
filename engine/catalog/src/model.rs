@@ -220,6 +220,61 @@ impl IndexState {
   }
 }
 
+/// One label of a user-defined enum type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumLabelMeta {
+  /// Label text.
+  pub name: LocalHipStr<'static>,
+  /// `pg_enum.oid` of this label.
+  pub pg_oid: u32,
+  /// `pg_enum.enumsortorder`, one-based in declared order.
+  pub sort_order: f32,
+}
+
+/// One user-defined `CREATE TYPE ... AS ENUM` descriptor.
+///
+/// The columns of a table still report `text`/`_text` on the wire; the enum
+/// OID recorded in [`ColumnMeta::enum_type_oid`] only feeds catalog
+/// introspection and DML label validation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumTypeMeta {
+  /// PostgreSQL OID of the enum type.
+  pub pg_oid: u32,
+  /// PostgreSQL OID of the enum array type.
+  pub array_oid: u32,
+  /// Owning schema.
+  pub schema_id: SchemaId,
+  /// Unqualified type name.
+  pub name: LocalHipStr<'static>,
+  /// Labels in declared order.
+  pub label_li: Vec<EnumLabelMeta>,
+}
+
+impl EnumTypeMeta {
+  /// Whether `label` is one of the declared labels.
+  #[inline]
+  pub fn has_label(&self, label: &str) -> bool {
+    self.label_li.iter().any(|item| item.name.as_str() == label)
+  }
+
+  /// Appends one label at the end unless it already exists.
+  pub fn push_label(&mut self, name: &str, pg_oid: u32) {
+    let order = self.label_li.len() as f32 + 1.0;
+    self.label_li.push(EnumLabelMeta {
+      name: LocalHipStr::from(name),
+      pg_oid,
+      sort_order: order,
+    });
+  }
+
+  /// Renumbers `enumsortorder` to match declaration order.
+  pub fn renumber(&mut self) {
+    for (slot, label) in self.label_li.iter_mut().enumerate() {
+      label.sort_order = slot as f32 + 1.0;
+    }
+  }
+}
+
 /// One `pg_attribute` row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnMeta {
@@ -241,6 +296,9 @@ pub struct ColumnMeta {
   pub attgenerated: GeneratedKind,
   /// Dropped columns keep their slot but are never read.
   pub dropped: bool,
+  /// Base enum type OID when the column was declared with a user-defined
+  /// `ENUM`; the wire type stays `text`/`_text`.
+  pub enum_type_oid: Option<u32>,
 }
 
 impl ColumnMeta {
@@ -256,6 +314,7 @@ impl ColumnMeta {
       default_val: None,
       attgenerated: GeneratedKind::None,
       dropped: false,
+      enum_type_oid: None,
     }
   }
 
@@ -276,6 +335,19 @@ impl ColumnMeta {
       return arr_oid;
     }
     self.pg_type.oid()
+  }
+
+  /// `pg_attribute.atttypid` including a user-defined enum type.
+  ///
+  /// The wire protocol keeps using [`Self::wire_oid`] so any PG client decodes
+  /// the value as `text`; only catalog introspection exposes the enum OID.
+  #[inline]
+  pub const fn catalog_type_oid(&self, array_oid: Option<u32>) -> Oid {
+    match (self.enum_type_oid, array_oid) {
+      (Some(_), Some(arr)) if matches!(self.pg_type, SqlType::AnyArray) => Oid::new(arr),
+      (Some(oid), _) => Oid::new(oid),
+      (None, _) => self.wire_oid(),
+    }
   }
 }
 
@@ -425,6 +497,31 @@ pub struct OracleTableExt {
   pub parallel_degree: u16,
 }
 
+/// User-defined enum bindings carried in the optional `FORMAT_V7` trailer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnumOidExt {
+  /// `(column, enum type oid)` pairs for columns declared with an enum type.
+  pub entry_li: Vec<(ColId, u32)>,
+}
+
+impl EnumOidExt {
+  /// Builds the record from `meta`, or `None` when no column is enum-typed.
+  pub fn of(meta: &TableMeta) -> Option<Self> {
+    let entry_li: Vec<(ColId, u32)> = meta
+      .column_li
+      .iter()
+      .filter_map(|col| col.enum_type_oid.map(|oid| (col.col_id, oid)))
+      .collect();
+    (!entry_li.is_empty()).then_some(Self { entry_li })
+  }
+
+  /// Whether no column carries an enum type.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.entry_li.is_empty()
+  }
+}
+
 /// One optional dialect extension record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableExt {
@@ -434,6 +531,8 @@ pub enum TableExt {
   MariaDb(MariaDbTableExt),
   /// Oracle-specific table facts.
   Oracle(OracleTableExt),
+  /// Per-column user-defined enum bindings.
+  EnumOid(EnumOidExt),
 }
 
 /// Ordered list of optional dialect extension records.
@@ -486,6 +585,15 @@ impl TableExtList {
   pub fn maria_db(&self) -> Option<&MariaDbTableExt> {
     self.ext_li.iter().find_map(|ext| match ext {
       TableExt::MariaDb(mdb) => Some(mdb),
+      _ => None,
+    })
+  }
+
+  /// Borrows the enum OID extension, if present.
+  #[inline]
+  pub fn enum_oid(&self) -> Option<&EnumOidExt> {
+    self.ext_li.iter().find_map(|ext| match ext {
+      TableExt::EnumOid(item) => Some(item),
       _ => None,
     })
   }
@@ -575,17 +683,14 @@ impl TableMeta {
 
   /// Encodes the full descriptor behind the fixed object header.
   ///
-  /// The value is written in `FORMAT_V5`, the most widely readable fixed body.
-  /// Use [`Self::encode_with_ext`] to opt into the extension-capable formats.
+  /// The default value stays in `FORMAT_V5` and only switches to `FORMAT_V7`
+  /// with an optional enum OID TLV record when a column uses an `ENUM` type.
   pub fn encode(&self, catalog_epoch: u64) -> Result<Vec<u8>> {
     codec::encode_table_meta(self, catalog_epoch)
   }
 
   /// Encodes the descriptor in `FORMAT_V6` with an empty trailer, or
-  /// `FORMAT_V7` once at least one dialect extension is present.
-  ///
-  /// The fixed header and body stay byte-for-byte identical to [`Self::encode`];
-  /// only the format byte changes and the TLV records are appended.
+  /// `FORMAT_V7` once at least one dialect extension or enum binding is present.
   pub fn encode_with_ext(&self, catalog_epoch: u64, ext_li: &TableExtList) -> Result<Vec<u8>> {
     codec::encode_table_meta_with_ext(self, catalog_epoch, ext_li)
   }

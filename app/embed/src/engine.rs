@@ -13,8 +13,8 @@ use anydb_base::{
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
-  Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, FIRST_USER_OID,
-  IndexMeta, ReplicaIdentity, RoleMeta, TableMeta, TenantMeta,
+  Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
+  FIRST_USER_OID, IndexMeta, ReplicaIdentity, RoleMeta, TableMeta, TenantMeta,
 };
 use anydb_ddl::GcQueue;
 use anydb_exec::{AutoIdCache, ExecContext};
@@ -120,20 +120,54 @@ pub struct SubscriptionEntry {
   pub slot_name: String,
 }
 
-#[derive(Debug, Default)]
+/// Four-level key of one schema-qualified directory object.
+type SchemaObjectKey = (TenantId, DatabaseId, SchemaId, LocalHipStr<'static>);
+/// Three-level key indexing one table identifier.
+type TableIdKey = (TenantId, DatabaseId, TableId);
+/// Schema plus unqualified name of one table.
+type TableName = (SchemaId, LocalHipStr<'static>);
+
+#[derive(Debug)]
 pub struct CatalogDirectory {
   tenant_by_name: HashMap<LocalHipStr<'static>, TenantId>,
   tenant_name: HashMap<TenantId, LocalHipStr<'static>>,
   db_by_name: HashMap<(TenantId, LocalHipStr<'static>), DatabaseId>,
   db_name: HashMap<(TenantId, DatabaseId), LocalHipStr<'static>>,
-  table_by_name: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), EmbedTable>,
-  table_id_index: HashMap<(TenantId, DatabaseId, TableId), LocalHipStr<'static>>,
-  view_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), ViewEntry>,
-  sequence_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SequenceEntry>,
+  schema_map: HashMap<(TenantId, DatabaseId, SchemaId), SchemaMeta>,
+  schema_by_name: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SchemaId>,
+  next_schema_id: u64,
+  table_by_name: HashMap<SchemaObjectKey, EmbedTable>,
+  table_id_index: HashMap<TableIdKey, TableName>,
+  view_map: HashMap<SchemaObjectKey, ViewEntry>,
+  sequence_map: HashMap<SchemaObjectKey, SequenceEntry>,
+  enum_map: HashMap<SchemaObjectKey, EnumTypeMeta>,
   publication_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), PublicationEntry>,
   subscription_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SubscriptionEntry>,
   next_view_id: u32,
   next_sequence_oid: u32,
+}
+
+impl Default for CatalogDirectory {
+  fn default() -> Self {
+    Self {
+      tenant_by_name: HashMap::default(),
+      tenant_name: HashMap::default(),
+      db_by_name: HashMap::default(),
+      db_name: HashMap::default(),
+      schema_map: HashMap::default(),
+      schema_by_name: HashMap::default(),
+      next_schema_id: DEFAULT_SCHEMA_ID.get().saturating_add(1),
+      table_by_name: HashMap::default(),
+      table_id_index: HashMap::default(),
+      view_map: HashMap::default(),
+      sequence_map: HashMap::default(),
+      enum_map: HashMap::default(),
+      publication_map: HashMap::default(),
+      subscription_map: HashMap::default(),
+      next_view_id: 0,
+      next_sequence_oid: 0,
+    }
+  }
 }
 
 impl CatalogDirectory {
@@ -165,6 +199,82 @@ impl CatalogDirectory {
     self
       .db_name
       .insert((tenant_id, db_id), LocalHipStr::from(name));
+    if self.schema(tenant_id, db_id, "public").is_none() {
+      self.insert_schema(
+        tenant_id,
+        SchemaMeta {
+          schema_id: DEFAULT_SCHEMA_ID,
+          db_id,
+          name: LocalHipStr::from("public"),
+          owner_role_id: RoleId::new(1),
+        },
+      );
+    }
+  }
+
+  /// Registers or replaces one schema.
+  pub fn insert_schema(&mut self, tenant_id: TenantId, schema: SchemaMeta) {
+    let db_id = schema.db_id;
+    self
+      .schema_by_name
+      .insert((tenant_id, db_id, schema.name.clone()), schema.schema_id);
+    self
+      .schema_map
+      .insert((tenant_id, db_id, schema.schema_id), schema);
+  }
+
+  /// Allocates the next schema identifier.
+  pub fn alloc_schema_id(&mut self) -> u64 {
+    let id = self
+      .next_schema_id
+      .max(DEFAULT_SCHEMA_ID.get().saturating_add(1));
+    self.next_schema_id = id.saturating_add(1);
+    id
+  }
+
+  /// Looks up one schema by name.
+  pub fn schema(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> Option<&SchemaMeta> {
+    let schema_id = self
+      .schema_by_name
+      .get(&(tenant_id, db_id, LocalHipStr::from(name)))?;
+    self.schema_map.get(&(tenant_id, db_id, *schema_id))
+  }
+
+  /// Looks up one schema by identifier.
+  pub fn schema_by_id(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+  ) -> Option<&SchemaMeta> {
+    self.schema_map.get(&(tenant_id, db_id, schema_id))
+  }
+
+  /// Iterates over every schema of one database.
+  pub fn schema_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> impl Iterator<Item = &SchemaMeta> + '_ {
+    self
+      .schema_map
+      .iter()
+      .filter_map(move |((tenant, db, _), schema)| {
+        (*tenant == tenant_id && *db == db_id).then_some(schema)
+      })
+  }
+
+  /// Removes one schema by name.
+  pub fn drop_schema(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<SchemaMeta> {
+    let schema_id = self
+      .schema_by_name
+      .remove(&(tenant_id, db_id, LocalHipStr::from(name)))?;
+    self.schema_map.remove(&(tenant_id, db_id, schema_id))
   }
 
   /// Looks up a database name by identifier.
@@ -185,7 +295,7 @@ impl CatalogDirectory {
       .copied()
   }
 
-  /// Records one table under its tenant and database.
+  /// Records one table under its tenant, database and declared schema.
   pub fn insert_table(
     &mut self,
     tenant_id: TenantId,
@@ -193,13 +303,15 @@ impl CatalogDirectory {
     name: String,
     table: EmbedTable,
   ) {
+    let schema_id = table.meta.schema_id;
     self.table_id_index.insert(
       (tenant_id, db_id, table.meta.table_id),
-      LocalHipStr::from(name.as_str()),
+      (schema_id, LocalHipStr::from(name.as_str())),
     );
-    self
-      .table_by_name
-      .insert((tenant_id, db_id, LocalHipStr::from(name)), table);
+    self.table_by_name.insert(
+      (tenant_id, db_id, schema_id, LocalHipStr::from(name)),
+      table,
+    );
   }
 
   /// Looks up a table by identifier.
@@ -210,10 +322,10 @@ impl CatalogDirectory {
     db_id: DatabaseId,
     table_id: TableId,
   ) -> Option<&EmbedTable> {
+    let (schema_id, name) = self.table_id_index.get(&(tenant_id, db_id, table_id))?;
     self
-      .table_id_index
-      .get(&(tenant_id, db_id, table_id))
-      .and_then(|name| self.table_by_name.get(&(tenant_id, db_id, name.clone())))
+      .table_by_name
+      .get(&(tenant_id, db_id, *schema_id, name.clone()))
   }
 
   /// Iterates over every table of one database.
@@ -225,20 +337,71 @@ impl CatalogDirectory {
     self
       .table_by_name
       .iter()
-      .filter_map(move |((tenant, db, name), table)| {
+      .filter_map(move |((tenant, db, _, name), table)| {
         (*tenant == tenant_id && *db == db_id).then_some((name.as_str(), table))
       })
   }
 
-  /// Looks up a table by tenant, database and name.
-  #[inline]
-  pub fn table(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> Option<&EmbedTable> {
-    self
-      .table_by_name
-      .get(&(tenant_id, db_id, LocalHipStr::from(name)))
+  /// Resolves an unqualified table name, preferring `public`.
+  fn table_key(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<SchemaObjectKey> {
+    let mut fallback = None;
+    for key in self.table_by_name.keys() {
+      if key.0 == tenant_id && key.1 == db_id && key.3.as_str() == name {
+        if key.2 == DEFAULT_SCHEMA_ID {
+          return Some(key.clone());
+        }
+        if fallback
+          .as_ref()
+          .is_none_or(|current: &SchemaObjectKey| key.2 < current.2)
+        {
+          fallback = Some(key.clone());
+        }
+      }
+    }
+    fallback
   }
 
-  /// Mutable reference to one registered table.
+  /// Looks up a table by tenant, database, schema and name.
+  #[inline]
+  pub fn table_in(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<&EmbedTable> {
+    self
+      .table_by_name
+      .get(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
+  }
+
+  /// Looks up a table by tenant, database and unqualified name.
+  #[inline]
+  pub fn table(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> Option<&EmbedTable> {
+    let key = self.table_key(tenant_id, db_id, name)?;
+    self.table_by_name.get(&key)
+  }
+
+  /// Mutable reference to one registered table by schema and name.
+  #[inline]
+  pub fn table_mut_in(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<&mut EmbedTable> {
+    self
+      .table_by_name
+      .get_mut(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
+  }
+
+  /// Mutable reference to one registered table by unqualified name.
   #[inline]
   pub fn table_mut(
     &mut self,
@@ -246,9 +409,26 @@ impl CatalogDirectory {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<&mut EmbedTable> {
+    let key = self.table_key(tenant_id, db_id, name)?;
+    self.table_by_name.get_mut(&key)
+  }
+
+  /// Drops one table entry selected by schema and name.
+  pub fn drop_table_in(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<EmbedTable> {
+    let removed =
+      self
+        .table_by_name
+        .remove(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))?;
     self
-      .table_by_name
-      .get_mut(&(tenant_id, db_id, LocalHipStr::from(name)))
+      .table_id_index
+      .remove(&(tenant_id, db_id, removed.meta.table_id));
+    Some(removed)
   }
 
   /// Drops one table entry and returns its removed metadata.
@@ -258,13 +438,33 @@ impl CatalogDirectory {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<EmbedTable> {
-    let removed = self
-      .table_by_name
-      .remove(&(tenant_id, db_id, LocalHipStr::from(name)))?;
+    let key = self.table_key(tenant_id, db_id, name)?;
+    let removed = self.table_by_name.remove(&key)?;
     self
       .table_id_index
       .remove(&(tenant_id, db_id, removed.meta.table_id));
     Some(removed)
+  }
+
+  /// Moves one table into `dst_schema`, returning the updated descriptor.
+  pub fn move_table(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    src_schema: SchemaId,
+    name: &str,
+    dst_schema: SchemaId,
+  ) -> Option<EmbedTable> {
+    let mut table = self.drop_table_in(tenant_id, db_id, src_schema, name)?;
+    table.meta.schema_id = dst_schema;
+    let table_id = table.meta.table_id;
+    let key = (tenant_id, db_id, dst_schema, LocalHipStr::from(name));
+    self.table_id_index.insert(
+      (tenant_id, db_id, table_id),
+      (dst_schema, LocalHipStr::from(name)),
+    );
+    self.table_by_name.insert(key, table.clone());
+    Some(table)
   }
 
   /// Registers or replaces a view / materialized view.
@@ -279,28 +479,57 @@ impl CatalogDirectory {
       entry.meta.view_id = self.next_view_id;
     }
     let id = entry.meta.view_id;
-    let key = (tenant_id, db_id, entry.meta.name.clone());
+    let key = (
+      tenant_id,
+      db_id,
+      entry.meta.schema_id,
+      entry.meta.name.clone(),
+    );
     self.view_map.insert(key, entry);
     id
   }
 
-  /// Looks up one view entry.
-  pub fn view(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> Option<&ViewEntry> {
+  /// Looks up one view entry by schema and name.
+  pub fn view_in(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<&ViewEntry> {
     self
       .view_map
-      .get(&(tenant_id, db_id, LocalHipStr::from(name)))
+      .get(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
   }
 
-  /// Removes one view entry.
+  /// Looks up one view entry by unqualified name.
+  pub fn view(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> Option<&ViewEntry> {
+    let key = Self::unqualified_key(&self.view_map, tenant_id, db_id, name)?;
+    self.view_map.get(&key)
+  }
+
+  /// Removes one view entry by unqualified name.
   pub fn drop_view(
     &mut self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<ViewEntry> {
+    let key = Self::unqualified_key(&self.view_map, tenant_id, db_id, name)?;
+    self.view_map.remove(&key)
+  }
+
+  /// Removes one view entry by schema and name.
+  pub fn drop_view_in(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<ViewEntry> {
     self
       .view_map
-      .remove(&(tenant_id, db_id, LocalHipStr::from(name)))
+      .remove(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
   }
 
   /// Iterates over every view in one database.
@@ -312,7 +541,30 @@ impl CatalogDirectory {
     self
       .view_map
       .iter()
-      .filter_map(move |((t, d, _), entry)| (*t == tenant_id && *d == db_id).then_some(entry))
+      .filter_map(move |((t, d, ..), entry)| (*t == tenant_id && *d == db_id).then_some(entry))
+  }
+
+  fn unqualified_key<V>(
+    map: &HashMap<SchemaObjectKey, V>,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<SchemaObjectKey> {
+    let mut fallback = None;
+    for key in map.keys() {
+      if key.0 == tenant_id && key.1 == db_id && key.3.as_str() == name {
+        if key.2 == DEFAULT_SCHEMA_ID {
+          return Some(key.clone());
+        }
+        if fallback
+          .as_ref()
+          .is_none_or(|current: &SchemaObjectKey| key.2 < current.2)
+        {
+          fallback = Some(key.clone());
+        }
+      }
+    }
+    fallback
   }
 
   /// Registers a sequence.
@@ -326,32 +578,74 @@ impl CatalogDirectory {
       self.next_sequence_oid = self.next_sequence_oid.saturating_add(1).max(FIRST_USER_OID);
       entry.meta.pg_oid = self.next_sequence_oid;
     }
-    let key = (tenant_id, db_id, entry.meta.name.clone());
+    let key = (
+      tenant_id,
+      db_id,
+      entry.meta.schema_id,
+      entry.meta.name.clone(),
+    );
     self.sequence_map.insert(key, entry);
   }
 
-  /// Looks up a mutable sequence state.
+  /// Looks up a sequence state by schema and name.
+  pub fn sequence_in(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<&SequenceEntry> {
+    self
+      .sequence_map
+      .get(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
+  }
+
+  /// Looks up a mutable sequence state by schema and name.
+  pub fn sequence_mut_in(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<&mut SequenceEntry> {
+    self
+      .sequence_map
+      .get_mut(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
+  }
+
+  /// Looks up a mutable sequence state by unqualified name.
   pub fn sequence_mut(
     &mut self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<&mut SequenceEntry> {
-    self
-      .sequence_map
-      .get_mut(&(tenant_id, db_id, LocalHipStr::from(name)))
+    let key = Self::unqualified_key(&self.sequence_map, tenant_id, db_id, name)?;
+    self.sequence_map.get_mut(&key)
   }
 
-  /// Removes a sequence.
+  /// Removes a sequence by unqualified name.
   pub fn drop_sequence(
     &mut self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<SequenceEntry> {
+    let key = Self::unqualified_key(&self.sequence_map, tenant_id, db_id, name)?;
+    self.sequence_map.remove(&key)
+  }
+
+  /// Removes a sequence by schema and name.
+  pub fn drop_sequence_in(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<SequenceEntry> {
     self
       .sequence_map
-      .remove(&(tenant_id, db_id, LocalHipStr::from(name)))
+      .remove(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
   }
 
   /// Iterates over all sequences in one database.
@@ -363,7 +657,77 @@ impl CatalogDirectory {
     self
       .sequence_map
       .iter()
-      .filter_map(move |((t, d, _), entry)| (*t == tenant_id && *d == db_id).then_some(entry))
+      .filter_map(move |((t, d, ..), entry)| (*t == tenant_id && *d == db_id).then_some(entry))
+  }
+
+  /// Registers or replaces one user-defined enum type.
+  pub fn insert_enum(&mut self, tenant_id: TenantId, db_id: DatabaseId, entry: EnumTypeMeta) {
+    let key = (tenant_id, db_id, entry.schema_id, entry.name.clone());
+    self.enum_map.insert(key, entry);
+  }
+
+  /// Looks up one enum type by schema and name.
+  pub fn enum_in(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<&EnumTypeMeta> {
+    self
+      .enum_map
+      .get(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
+  }
+
+  /// Looks up one enum type by unqualified name.
+  pub fn enum_by_name(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<&EnumTypeMeta> {
+    let key = Self::unqualified_key(&self.enum_map, tenant_id, db_id, name)?;
+    self.enum_map.get(&key)
+  }
+
+  /// Looks up one enum type by `pg_type.oid`.
+  pub fn enum_by_oid(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    oid: u32,
+  ) -> Option<&EnumTypeMeta> {
+    self.enum_map.iter().find_map(|((tenant, db, ..), item)| {
+      (*tenant == tenant_id && *db == db_id && (item.pg_oid == oid || item.array_oid == oid))
+        .then_some(item)
+    })
+  }
+
+  /// Iterates over every enum type of one database.
+  pub fn enum_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> impl Iterator<Item = &EnumTypeMeta> + '_ {
+    self
+      .enum_map
+      .iter()
+      .filter_map(move |((tenant, db, ..), item)| {
+        (*tenant == tenant_id && *db == db_id).then_some(item)
+      })
+  }
+
+  /// Removes one enum type by schema and name.
+  pub fn drop_enum_in(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<EnumTypeMeta> {
+    self
+      .enum_map
+      .remove(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
   }
 
   /// Registers a replication publication.
@@ -462,20 +826,30 @@ impl CatalogDirectory {
       .iter()
       .map(|((tid, name), id)| (*tid, name.as_str().to_owned(), *id))
       .collect();
+    let schema_li = self
+      .schema_map
+      .iter()
+      .map(|((tid, db_id, _), schema)| (*tid, *db_id, schema.clone()))
+      .collect();
     let table_li = self
       .table_by_name
       .iter()
-      .map(|((tid, db_id, name), tbl)| (*tid, *db_id, name.as_str().to_owned(), tbl.clone()))
+      .map(|((tid, db_id, _, name), tbl)| (*tid, *db_id, name.as_str().to_owned(), tbl.clone()))
       .collect();
     let view_li = self
       .view_map
       .iter()
-      .map(|((tid, db_id, _), entry)| (*tid, *db_id, entry.clone()))
+      .map(|((tid, db_id, ..), entry)| (*tid, *db_id, entry.clone()))
       .collect();
     let sequence_li = self
       .sequence_map
       .iter()
-      .map(|((tid, db_id, _), entry)| (*tid, *db_id, entry.clone()))
+      .map(|((tid, db_id, ..), entry)| (*tid, *db_id, entry.clone()))
+      .collect();
+    let enum_li = self
+      .enum_map
+      .iter()
+      .map(|((tid, db_id, ..), item)| (*tid, *db_id, item.clone()))
       .collect();
     let publication_li = self
       .publication_map
@@ -488,13 +862,16 @@ impl CatalogDirectory {
       .map(|((tid, db_id, _), entry)| (*tid, *db_id, entry.clone()))
       .collect();
     DirExport {
+      next_schema_id: self.next_schema_id,
       next_view_id: self.next_view_id,
       next_sequence_oid: self.next_sequence_oid,
       tenant_li,
       db_li,
+      schema_li,
       table_li,
       view_li,
       sequence_li,
+      enum_li,
       publication_li,
       subscription_li,
     }
@@ -509,8 +886,13 @@ impl CatalogDirectory {
     }
     self.db_by_name.clear();
     self.db_name.clear();
+    self.schema_map.clear();
+    self.schema_by_name.clear();
     for (tid, name, db_id) in &img.db_li {
       self.insert_database(*tid, name, *db_id);
+    }
+    for (tid, _, schema) in &img.schema_li {
+      self.insert_schema(*tid, schema.clone());
     }
     self.table_by_name.clear();
     self.table_id_index.clear();
@@ -525,6 +907,10 @@ impl CatalogDirectory {
     for (tid, db_id, entry) in &img.sequence_li {
       self.insert_sequence(*tid, *db_id, entry.clone());
     }
+    self.enum_map.clear();
+    for (tid, db_id, item) in &img.enum_li {
+      self.insert_enum(*tid, *db_id, item.clone());
+    }
     self.publication_map.clear();
     for (tid, db_id, entry) in &img.publication_li {
       self.insert_publication(*tid, *db_id, entry.clone());
@@ -533,6 +919,9 @@ impl CatalogDirectory {
     for (tid, db_id, entry) in &img.subscription_li {
       self.insert_subscription(*tid, *db_id, entry.clone());
     }
+    self.next_schema_id = img
+      .next_schema_id
+      .max(DEFAULT_SCHEMA_ID.get().saturating_add(1));
     self.next_view_id = img.next_view_id;
     self.next_sequence_oid = img.next_sequence_oid;
   }
@@ -540,13 +929,16 @@ impl CatalogDirectory {
 
 /// Owned snapshot of all [`CatalogDirectory`] entries for persistence.
 pub(crate) struct DirExport {
+  pub next_schema_id: u64,
   pub next_view_id: u32,
   pub next_sequence_oid: u32,
   pub tenant_li: Vec<(String, TenantId)>,
   pub db_li: Vec<(TenantId, String, DatabaseId)>,
+  pub schema_li: Vec<(TenantId, DatabaseId, SchemaMeta)>,
   pub table_li: Vec<(TenantId, DatabaseId, String, EmbedTable)>,
   pub view_li: Vec<(TenantId, DatabaseId, ViewEntry)>,
   pub sequence_li: Vec<(TenantId, DatabaseId, SequenceEntry)>,
+  pub enum_li: Vec<(TenantId, DatabaseId, EnumTypeMeta)>,
   pub publication_li: Vec<(TenantId, DatabaseId, PublicationEntry)>,
   pub subscription_li: Vec<(TenantId, DatabaseId, SubscriptionEntry)>,
 }
@@ -1064,13 +1456,17 @@ impl EngineCtx {
     db: DatabaseMeta,
     owner_role_id: RoleId,
   ) -> EmbedCatalog {
-    let schema_li = vec![SchemaMeta {
-      schema_id: DEFAULT_SCHEMA_ID,
-      db_id,
-      name: LocalHipStr::from("public"),
-      owner_role_id,
-    }];
     let dir = self.dir.borrow();
+    let mut schema_li: Vec<SchemaMeta> = dir.schema_li(tenant_id, db_id).cloned().collect();
+    if schema_li.is_empty() {
+      schema_li.push(SchemaMeta {
+        schema_id: DEFAULT_SCHEMA_ID,
+        db_id,
+        name: LocalHipStr::from("public"),
+        owner_role_id,
+      });
+    }
+    let enum_li: Vec<EnumTypeMeta> = dir.enum_li(tenant_id, db_id).cloned().collect();
     let table_li = dir
       .table_li(tenant_id, db_id)
       .map(|(_, table)| TableSnapshot {
@@ -1095,6 +1491,7 @@ impl EngineCtx {
       table_li,
       view_li,
       sequence_li,
+      enum_li,
       role_member_li: Vec::new(),
       plugin_reg: Some(Rc::clone(&self.plugin_reg)),
     }
@@ -1160,10 +1557,19 @@ impl EngineCtx {
       .catalog
       .register_database(tenant_id, db_id, &meta)
       .await?;
-    self
-      .dir
-      .borrow_mut()
-      .insert_database(tenant_id, name, db_id);
+    {
+      let mut dir = self.dir.borrow_mut();
+      dir.insert_database(tenant_id, name, db_id);
+      dir.insert_schema(
+        tenant_id,
+        SchemaMeta {
+          schema_id: DEFAULT_SCHEMA_ID,
+          db_id,
+          name: LocalHipStr::from("public"),
+          owner_role_id,
+        },
+      );
+    }
     self.persist_embed_meta().await?;
     Ok(meta)
   }
@@ -1361,6 +1767,7 @@ pub(crate) struct EmbedCatalog {
   pub table_li: Vec<TableSnapshot>,
   pub view_li: Vec<ViewMeta>,
   pub sequence_li: Vec<SequenceMeta>,
+  pub enum_li: Vec<EnumTypeMeta>,
   pub role_member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
   pub plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
 }
@@ -1414,6 +1821,17 @@ impl CatalogView for EmbedCatalog {
       .sequence_li
       .iter()
       .find(|sequence| sequence.schema_id == schema_id && sequence.name.as_str() == name)
+  }
+
+  fn enum_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&EnumTypeMeta> {
+    self
+      .enum_li
+      .iter()
+      .find(|item| item.schema_id == schema_id && item.name.as_str() == name)
+  }
+
+  fn enum_by_oid(&self, oid: u32) -> Option<&EnumTypeMeta> {
+    self.enum_li.iter().find(|item| item.pg_oid == oid)
   }
 
   fn is_role_member(&self, user: &str, target_role: &str) -> bool {

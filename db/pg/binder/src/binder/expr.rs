@@ -1283,7 +1283,16 @@ impl<C: CatalogView> Binder<'_, C> {
     let base = match builtin {
       Some(builtin) => *builtin,
       None => {
-        let text = name_text(arena, *name).join(" ");
+        let part_li = name_text(arena, *name);
+        if self.is_enum_type(&part_li) {
+          // User-defined enums keep the `text` wire representation.
+          return Ok(if *array_dim > 0 {
+            SqlType::AnyArray
+          } else {
+            SqlType::Text
+          });
+        }
+        let text = part_li.join(" ");
         resolve_type_text(&text)
           .or_else(|| self.catalog.plugin_type(&text).map(|t| t.base_ty))
           .ok_or(Error::Unsupported("unresolved type name"))?
@@ -1296,6 +1305,36 @@ impl<C: CatalogView> Binder<'_, C> {
       });
     }
     Ok(base)
+  }
+
+  /// Resolves a (possibly qualified) type name through `search_path` to a
+  /// user-defined enum type.
+  fn is_enum_type(&self, part_li: &[&str]) -> bool {
+    match part_li {
+      [name] => {
+        for entry in &self.ctx.search_path {
+          let raw = entry.as_str();
+          let schema_name = if raw == "\"$user\"" || raw == "$user" {
+            self.ctx.user_name.as_str()
+          } else {
+            raw
+          };
+          let Some(schema) = self.catalog.schema_by_name(self.ctx.db_id, schema_name) else {
+            continue;
+          };
+          if self.catalog.enum_by_name(schema.schema_id, name).is_some() {
+            return true;
+          }
+        }
+        false
+      }
+      [schema_name, name] => self
+        .catalog
+        .schema_by_name(self.ctx.db_id, schema_name)
+        .is_some_and(|schema| self.catalog.enum_by_name(schema.schema_id, name).is_some()),
+      [_db, _schema, _name] => false,
+      _ => false,
+    }
   }
 
   fn bind_func(

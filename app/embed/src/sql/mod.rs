@@ -816,7 +816,7 @@ impl EmbedSqlSession {
     };
     let (res, host_commit, host_rollback) = {
       let mut guard = txn_rc.lock().await;
-      let mut host = build_pl_host(&self.engine, &self.auth, &mut guard, true).await?;
+      let mut host = build_pl_host(&self.engine, &self.auth, &mut guard, true, &self.guc).await?;
       let res = match routine {
         Some(name) => self
           .engine
@@ -963,7 +963,38 @@ impl EmbedSqlSession {
   }
 
   async fn exec_set(&mut self, sql: &str, budget: TimeoutBudget) -> PgResult<()> {
-    let rest = sql[3..].trim();
+    let mut rest = sql[3..].trim();
+    let lower = rest.to_ascii_lowercase();
+    if lower.starts_with("local ") {
+      rest = rest[6..].trim_start();
+    } else if lower.starts_with("session ") {
+      rest = rest[8..].trim_start();
+    }
+    if rest
+      .get(..11)
+      .is_some_and(|head| head.eq_ignore_ascii_case("search_path"))
+    {
+      let mut tail = rest.get(11..).unwrap_or_default().trim_start();
+      if let Some(inner) = tail.strip_prefix('=') {
+        tail = inner.trim_start();
+      } else if tail
+        .get(..3)
+        .is_some_and(|head| head.eq_ignore_ascii_case("to "))
+      {
+        tail = tail.get(3..).unwrap_or_default().trim_start();
+      }
+      let tail = tail.trim_end_matches(';').trim();
+      if tail.eq_ignore_ascii_case("default") {
+        self.guc.remove("search_path");
+      } else {
+        self.guc.insert(
+          String::from("search_path"),
+          util::canonical_search_path(tail),
+        );
+      }
+      self.out_tag = String::from("SET");
+      return Ok(());
+    }
     if eq_kw(rest, "TRANSACTION")
       || (starts_with_ci(rest, "TRANSACTION") && rest[11..].starts_with(char::is_whitespace))
     {
@@ -1171,11 +1202,16 @@ impl EmbedSqlSession {
 
   fn format_plan_key(&mut self, sql: &str) {
     self.plan_key_buf.clear();
+    let search_path = self
+      .guc
+      .get("search_path")
+      .map_or("\"$user\", public", String::as_str);
     let _ = write!(
       self.plan_key_buf,
-      "{}:{}:{}",
+      "{}:{}:{}:{}",
       self.auth.role_id.get(),
       u8::from(self.auth.bypass_rls),
+      search_path,
       sql
     );
   }
@@ -1232,12 +1268,15 @@ impl EmbedSqlSession {
     if let Some(hit) = self.lookup_plan_cache(epoch, sql) {
       return Ok(hit);
     }
+    let search_li = util::effective_search_path(Some(&self.guc));
+    let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let ctx = BindContext::new(
       self.auth.tenant_id,
       self.auth.db_id,
       self.auth.db_name.as_str(),
       self.auth.role_name.as_str(),
-    );
+    )
+    .with_search_path(&path_ref_li);
     let role = RoleContext {
       role_id: self.auth.role_id,
       is_superuser: self.auth.is_superuser,

@@ -571,6 +571,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
         default_val: Some(OwnedDatum::Int4(5)),
         attgenerated: GeneratedKind::Stored,
         dropped: false,
+        enum_type_oid: None,
       },
     ];
     meta.constraint_li = vec![

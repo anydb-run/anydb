@@ -4,6 +4,61 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_PARAMETER_VALUE};
 use anydb_pg_spi::PgResult;
+use ihash::HashMap;
+
+/// Split one rendered `search_path` value into schema names.
+pub(crate) fn search_path_li(value: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  for part in value.split(',') {
+    let token = part.trim();
+    if token.is_empty() {
+      continue;
+    }
+    let quoted = matches!(token.as_bytes().first(), Some(b'\'' | b'"'));
+    let name = unquote(token);
+    if name.is_empty() {
+      continue;
+    }
+    if name == "$user" {
+      out.push(String::from("$user"));
+    } else if quoted {
+      out.push(name.to_owned());
+    } else {
+      out.push(name.to_ascii_lowercase());
+    }
+  }
+  out
+}
+
+/// Effective `search_path` of one session, defaulting to `"$user", public`.
+pub(crate) fn effective_search_path(guc: Option<&HashMap<String, String>>) -> Vec<String> {
+  guc.and_then(|map| map.get("search_path")).map_or_else(
+    || vec![String::from("$user"), String::from("public")],
+    |raw| {
+      let path = search_path_li(raw);
+      if path.is_empty() {
+        vec![String::from("$user"), String::from("public")]
+      } else {
+        path
+      }
+    },
+  )
+}
+
+/// Canonical rendering of one `search_path` value.
+pub(crate) fn canonical_search_path(value: &str) -> String {
+  search_path_li(value)
+    .into_iter()
+    .map(|name| {
+      if name == "$user" {
+        String::from("\"$user\"")
+      } else {
+        name
+      }
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
+}
 
 /// Removes one matching outer pair of single or double quotes when present.
 pub(crate) fn unquote(value: &str) -> &str {

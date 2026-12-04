@@ -8,7 +8,8 @@ use anydb_base::{
   ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintMeta, DatabaseMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
+  ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta, FIRST_USER_OID, IndexMeta,
+  ReplicaIdentity, TableMeta,
 };
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
 use anydb_sql_ir::PolicyCommand;
@@ -197,6 +198,14 @@ pub trait CatalogView {
   fn view_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&ViewMeta>;
   /// Sequence lookup by schema and name.
   fn sequence_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&SequenceMeta>;
+  /// User-defined enum type lookup by schema and name.
+  fn enum_by_name(&self, _schema_id: SchemaId, _name: &str) -> Option<&EnumTypeMeta> {
+    None
+  }
+  /// User-defined enum type lookup by `pg_type.oid`.
+  fn enum_by_oid(&self, _oid: u32) -> Option<&EnumTypeMeta> {
+    None
+  }
   /// Whether `user` holds transitive membership in `target_role`.
   fn is_role_member(&self, _user: &str, _target_role: &str) -> bool {
     false
@@ -228,6 +237,7 @@ pub struct CatalogSnapshotView<'a> {
   table_li: &'a [TableSnapshot],
   view_li: &'a [ViewMeta],
   sequence_li: &'a [SequenceMeta],
+  enum_li: &'a [EnumTypeMeta],
   role_member_li: &'a [(LocalHipStr<'static>, LocalHipStr<'static>)],
 }
 
@@ -246,8 +256,16 @@ impl<'a> CatalogSnapshotView<'a> {
       table_li,
       view_li,
       sequence_li,
+      enum_li: &[],
       role_member_li: &[],
     }
+  }
+
+  /// Attaches user-defined enum type descriptors.
+  #[must_use]
+  pub const fn with_enum_li(mut self, enum_li: &'a [EnumTypeMeta]) -> Self {
+    self.enum_li = enum_li;
+    self
   }
 
   /// Attaches `(role, member)` grants used when expanding RLS policy roles.
@@ -310,6 +328,17 @@ impl CatalogView for CatalogSnapshotView<'_> {
       .sequence_li
       .iter()
       .find(|sequence| sequence.schema_id == schema_id && sequence.name.as_str() == name)
+  }
+
+  fn enum_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&EnumTypeMeta> {
+    self
+      .enum_li
+      .iter()
+      .find(|item| item.schema_id == schema_id && item.name.as_str() == name)
+  }
+
+  fn enum_by_oid(&self, oid: u32) -> Option<&EnumTypeMeta> {
+    self.enum_li.iter().find(|item| item.pg_oid == oid)
   }
 
   fn is_role_member(&self, user: &str, target_role: &str) -> bool {
@@ -400,6 +429,7 @@ pub struct SchemaSnapshot {
   table_li: Vec<TableSnapshot>,
   view_li: Vec<ViewMeta>,
   sequence_li: Vec<SequenceMeta>,
+  enum_li: Vec<EnumTypeMeta>,
   default_li: Vec<DefaultValue>,
   role_member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
 }
@@ -435,9 +465,17 @@ impl SchemaSnapshot {
       table_li: content.table_li,
       view_li: content.view_li,
       sequence_li: content.sequence_li,
+      enum_li: Vec::new(),
       default_li: content.default_li,
       role_member_li: content.role_member_li,
     }
+  }
+
+  /// Attaches user-defined enum type metadata.
+  #[must_use]
+  pub fn with_enum_li(mut self, enum_li: Vec<EnumTypeMeta>) -> Self {
+    self.enum_li = enum_li;
+    self
   }
 
   /// Adds one detached table, returning the snapshot for fluent test setup.
@@ -486,6 +524,11 @@ impl SchemaSnapshot {
   /// Sequence metadata.
   pub fn sequence_li(&self) -> &[SequenceMeta] {
     &self.sequence_li
+  }
+
+  /// User-defined enum type metadata.
+  pub fn enum_li(&self) -> &[EnumTypeMeta] {
+    &self.enum_li
   }
 
   /// Recorded `DEFAULT` expressions.
@@ -543,6 +586,17 @@ impl CatalogView for SchemaSnapshot {
       .sequence_li
       .iter()
       .find(|sequence| sequence.schema_id == schema_id && sequence.name.as_str() == name)
+  }
+
+  fn enum_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&EnumTypeMeta> {
+    self
+      .enum_li
+      .iter()
+      .find(|item| item.schema_id == schema_id && item.name.as_str() == name)
+  }
+
+  fn enum_by_oid(&self, oid: u32) -> Option<&EnumTypeMeta> {
+    self.enum_li.iter().find(|item| item.pg_oid == oid)
   }
 
   fn is_role_member(&self, user: &str, target_role: &str) -> bool {

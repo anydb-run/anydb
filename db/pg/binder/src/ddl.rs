@@ -8,13 +8,14 @@ use anydb_base::{
   TimeoutCeiling,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, Error as AnyDbCatalogError,
-  FIRST_USER_OID, GeneratedKind, IndexKeyAttr, IndexMeta, IndexState, ReplicaIdentity, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumLabelMeta, EnumTypeMeta,
+  Error as AnyDbCatalogError, FIRST_USER_OID, GeneratedKind, IndexKeyAttr, IndexMeta, IndexState,
+  ReplicaIdentity, TableMeta,
 };
 use anydb_parser::{
   AlterActionKind, AlterObject, Constraint, CreateObject, Expr, IndexDef, Literal, Node, NodeList,
   Parsed, PolicyCommand, PolicyDef, SequenceDef, SetExpr, Stmt, StmtId, StmtOptionValue,
-  TableConstraint, TableDef, TypeName, ViewDef, parse,
+  TableConstraint, TableDef, TypeDefKind, TypeName, ViewDef, parse,
 };
 use anydb_plan::{
   DefaultValue, Error, ForeignKey, PolicyMeta, Result, SchemaMeta, SchemaSnapshot,
@@ -32,6 +33,9 @@ fn hip(text: impl AsRef<str>) -> LocalHipStr<'static> {
   LocalHipStr::from(String::from(text.as_ref()))
 }
 
+/// Declared SQL type, optional array element type and optional enum OID.
+type ColumnType = (SqlType, Option<SqlType>, Option<u32>);
+
 // --- DDL builder ----------------------------------------------------------
 
 struct Builder {
@@ -42,6 +46,7 @@ struct Builder {
   table_li: Vec<TableSnapshot>,
   view_li: Vec<ViewMeta>,
   sequence_li: Vec<SequenceMeta>,
+  enum_li: Vec<EnumTypeMeta>,
   default_li: Vec<DefaultValue>,
   next_table: u32,
   next_index: u32,
@@ -65,6 +70,7 @@ impl Builder {
       table_li: Vec::new(),
       view_li: Vec::new(),
       sequence_li: Vec::new(),
+      enum_li: Vec::new(),
       default_li: Vec::new(),
       next_table: 1,
       next_index: 1,
@@ -100,16 +106,19 @@ impl Builder {
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
     }];
-    Ok(SchemaSnapshot::from_parts(SchemaSnapshotContent {
-      tenant_id: self.tenant_id,
-      db_li,
-      schema_li: self.schema_li,
-      table_li: self.table_li,
-      view_li: self.view_li,
-      sequence_li: self.sequence_li,
-      default_li: self.default_li,
-      role_member_li: Vec::new(),
-    }))
+    Ok(
+      SchemaSnapshot::from_parts(SchemaSnapshotContent {
+        tenant_id: self.tenant_id,
+        db_li,
+        schema_li: self.schema_li,
+        table_li: self.table_li,
+        view_li: self.view_li,
+        sequence_li: self.sequence_li,
+        default_li: self.default_li,
+        role_member_li: Vec::new(),
+      })
+      .with_enum_li(self.enum_li),
+    )
   }
 
   fn apply_stmt(&mut self, parsed: &Parsed<'_>, stmt_id: StmtId, sql: &str) -> Result<()> {
@@ -118,6 +127,7 @@ impl Builder {
       Stmt::Create(create) => self.apply_create(parsed, &create.object, sql),
       Stmt::Alter(alter) => match &alter.object {
         AlterObject::Table(table) => self.apply_alter_table(parsed, table, sql),
+        AlterObject::Type(table) => self.apply_alter_type(parsed, table, sql),
         _ => Ok(()),
       },
       _ => Ok(()),
@@ -146,8 +156,123 @@ impl Builder {
       CreateObject::Policy(def) => self.create_policy(parsed, def, sql),
       CreateObject::View(def) => self.create_view(parsed, def),
       CreateObject::Sequence(def) => self.create_sequence(parsed, def),
+      CreateObject::Type(def) if def.kind == TypeDefKind::Enum => self.create_enum(parsed, def),
       _ => Ok(()),
     }
+  }
+
+  fn create_enum(&mut self, parsed: &Parsed<'_>, def: &anydb_parser::TypeDef) -> Result<()> {
+    let part_li = name_text(parsed, def.name);
+    let (schema_id, type_name) = self.resolve_schema(&part_li)?;
+    if self
+      .enum_li
+      .iter()
+      .any(|item| item.schema_id == schema_id && item.name.as_str() == type_name)
+    {
+      if def.if_not_exists {
+        return Ok(());
+      }
+      return Err(Error::InvalidParameter("type already exists"));
+    }
+    let pg_oid = self.alloc_oid();
+    let array_oid = self.alloc_oid();
+    let mut label_li = Vec::new();
+    for &element_id in parsed.arena.list_slice(def.element_li) {
+      if let Some(label) = literal_of(parsed, element_id) {
+        let label_oid = self.alloc_oid();
+        label_li.push(EnumLabelMeta {
+          name: hip(&label),
+          pg_oid: label_oid,
+          sort_order: label_li.len() as f32 + 1.0,
+        });
+      }
+    }
+    self.enum_li.push(EnumTypeMeta {
+      pg_oid,
+      array_oid,
+      schema_id,
+      name: hip(&type_name),
+      label_li,
+    });
+    Ok(())
+  }
+
+  fn enum_mut(&mut self, schema_id: SchemaId, name: &str) -> Option<&mut EnumTypeMeta> {
+    self
+      .enum_li
+      .iter_mut()
+      .find(|item| item.schema_id == schema_id && item.name.as_str() == name)
+  }
+
+  fn apply_alter_type(
+    &mut self,
+    parsed: &Parsed<'_>,
+    table: &anydb_parser::AlterTable,
+    sql: &str,
+  ) -> Result<()> {
+    let part_li = name_text(parsed, table.name);
+    let (schema_id, type_name) = self.resolve_schema(&part_li)?;
+    let mut rename_to = None;
+    for &action_id in parsed.arena.list_slice(table.action_li) {
+      let Node::AlterAction(action) = parsed.arena.node(action_id) else {
+        continue;
+      };
+      let text = action.span.slice(sql);
+      let lower = text.to_ascii_lowercase();
+      if lower.starts_with("add value") {
+        let Some(label) = first_quoted(text) else {
+          continue;
+        };
+        let if_not_exists = lower.contains("if not exists");
+        let exists = self
+          .enum_mut(schema_id, &type_name)
+          .is_some_and(|item| item.has_label(&label));
+        if exists && if_not_exists {
+          continue;
+        }
+        let pg_oid = self.alloc_oid();
+        let position = value_position(&lower);
+        let Some(enum_meta) = self.enum_mut(schema_id, &type_name) else {
+          continue;
+        };
+        enum_meta.push_label(&label, pg_oid);
+        if let Some((anchor, after)) = position
+          && let Some(slot) = enum_meta
+            .label_li
+            .iter()
+            .position(|item| item.name.as_str() == anchor)
+        {
+          let moved = enum_meta
+            .label_li
+            .pop()
+            .ok_or(Error::Internal("enum label insertion lost its label"))?;
+          let at = if after { slot + 1 } else { slot };
+          enum_meta.label_li.insert(at, moved);
+          enum_meta.renumber();
+        }
+      } else if lower.starts_with("rename value") {
+        let quote_li = quoted_li(text);
+        if quote_li.len() >= 2
+          && let Some(enum_meta) = self.enum_mut(schema_id, &type_name)
+          && let Some(label) = enum_meta
+            .label_li
+            .iter_mut()
+            .find(|item| item.name.as_str() == quote_li[0])
+        {
+          label.name = hip(&quote_li[1]);
+        }
+      } else if lower.starts_with("rename to")
+        && let Some(new_name) = quoted_li(text).first()
+      {
+        rename_to = Some(new_name.clone());
+      }
+    }
+    if let Some(new_name) = rename_to
+      && let Some(enum_meta) = self.enum_mut(schema_id, &type_name)
+    {
+      enum_meta.name = hip(&new_name);
+    }
+    Ok(())
   }
 
   fn schema_by_name(&self, name: &str) -> Option<SchemaId> {
@@ -292,7 +417,8 @@ impl Builder {
           if identity || serial {
             auto_id_col_li.push(col_id);
           }
-          let (pg_type, elem_type) = self.type_and_elem_of(parsed, column.type_name)?;
+          let (pg_type, elem_type, enum_type_oid) =
+            self.type_and_elem_of(parsed, column.type_name)?;
           column_li.push(ColumnMeta {
             col_id,
             name: hip(column.name.as_str()),
@@ -303,6 +429,7 @@ impl Builder {
             default_val: None,
             attgenerated,
             dropped: false,
+            enum_type_oid,
           });
         }
         Node::TableConstraint(table) => {
@@ -685,21 +812,107 @@ impl Builder {
     &self,
     parsed: &Parsed<'_>,
     node_id: anydb_parser::NodeId,
-  ) -> Result<(SqlType, Option<SqlType>)> {
+  ) -> Result<ColumnType> {
     let Node::Type(ty) = parsed.arena.node(node_id) else {
       return Err(Error::Internal("type name node expected"));
     };
     if let Some(builtin) = ty.builtin {
       if ty.array_dim > 0 {
-        return Ok((SqlType::AnyArray, Some(builtin)));
+        return Ok((SqlType::AnyArray, Some(builtin), None));
       }
-      return Ok((builtin, None));
+      return Ok((builtin, None, None));
+    }
+    let part_li = name_text(parsed, ty.name);
+    if let Some(oid) = self.enum_oid_at(&part_li) {
+      return if ty.array_dim > 0 {
+        Ok((SqlType::AnyArray, Some(SqlType::Text), Some(oid)))
+      } else {
+        Ok((SqlType::Text, None, Some(oid)))
+      };
     }
     let text = type_text(parsed, ty);
-    resolve_type_and_elem(&text).ok_or_else(|| Error::UndefinedObject {
+    let (base, elem) = resolve_type_and_elem(&text).ok_or_else(|| Error::UndefinedObject {
       name: format!("type {text}"),
-    })
+    })?;
+    Ok((base, elem, None))
   }
+
+  fn enum_oid_at(&self, part_li: &[&str]) -> Option<u32> {
+    let (schema_name, type_name) = match part_li {
+      [name] => (PUBLIC_SCHEMA, *name),
+      [_db, schema, name] => (*schema, *name),
+      [schema, name] => (*schema, *name),
+      _ => return None,
+    };
+    let schema_id = self.schema_by_name(schema_name)?;
+    self
+      .enum_li
+      .iter()
+      .find(|item| item.schema_id == schema_id && item.name.as_str() == type_name)
+      .map(|item| item.pg_oid)
+  }
+}
+
+/// Reads one string literal node.
+fn literal_of(parsed: &Parsed<'_>, id: anydb_parser::NodeId) -> Option<String> {
+  let Node::Expr(expr) = parsed.arena.node(id) else {
+    return None;
+  };
+  match expr {
+    Expr::Literal {
+      lit: Literal::String { value, .. },
+      ..
+    } => Some(value.to_string()),
+    _ => None,
+  }
+}
+
+/// Every single-quoted literal in `text`, in source order.
+fn quoted_li(text: &str) -> Vec<String> {
+  let byte_li = text.as_bytes();
+  let mut out = Vec::new();
+  let mut idx = 0;
+  while idx < byte_li.len() {
+    if byte_li[idx] != b'\'' {
+      idx += 1;
+      continue;
+    }
+    idx += 1;
+    let mut value = String::new();
+    while idx < byte_li.len() {
+      if byte_li[idx] == b'\'' {
+        if byte_li.get(idx + 1) == Some(&b'\'') {
+          value.push('\'');
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+        break;
+      }
+      let ch = text[idx..].chars().next().unwrap_or('\0');
+      value.push(ch);
+      idx += ch.len_utf8();
+    }
+    out.push(value);
+  }
+  out
+}
+
+/// First single-quoted literal in `text`.
+fn first_quoted(text: &str) -> Option<String> {
+  quoted_li(text).into_iter().next()
+}
+
+/// Anchor and direction of `ADD VALUE ... BEFORE|AFTER anchor`.
+fn value_position(text: &str) -> Option<(String, bool)> {
+  let lower = text.to_ascii_lowercase();
+  let (offset, after) = if let Some(pos) = lower.find(" before ") {
+    (pos + 8, false)
+  } else {
+    let pos = lower.find(" after ")?;
+    (pos + 7, true)
+  };
+  first_quoted(text.get(offset..)?).map(|anchor| (anchor, after))
 }
 
 fn name_text<'p>(parsed: &'p Parsed<'_>, list: NodeList) -> Vec<&'p str> {

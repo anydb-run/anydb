@@ -12,7 +12,8 @@ use anydb_base::{
   DatabaseId, IndexId, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId, TimeoutCeiling,
 };
 use anydb_catalog::{
-  ConstraintKind, ConstraintMeta, GeneratedKind, IndexMeta, RoleMeta, TableMeta, oid_key,
+  ConstraintKind, ConstraintMeta, EnumTypeMeta, GeneratedKind, IndexMeta, RoleMeta, TableMeta,
+  oid_key,
 };
 use anydb_parser::PolicyCommand;
 use anydb_pg_err::OidMap;
@@ -23,7 +24,7 @@ use crate::{
   error::{Error, Result},
   oid::{DerivedOidMap, snapshot_oid_map},
   relation::{
-    BillingKind, CatalogKind, InfoKind, PG_CATALOG, RelSource, RelationSpec, relation,
+    BillingKind, CatalogKind, DictKind, InfoKind, PG_CATALOG, RelSource, RelationSpec, relation,
     relation_by_oid, relation_in,
   },
   source::{
@@ -1206,6 +1207,15 @@ fn resolve_state<S: MetaSource>(
   });
   match spec.source {
     RelSource::Dictionary(kind) => {
+      if kind == DictKind::Type {
+        let mut row_li = static_type_row_li();
+        row_li.extend(enum_type_row_li(source, scope_li));
+        if let Some(oid) = lookup.oid {
+          row_li
+            .retain(|row| matches!(row.first(), Some(Value::Int(val)) if *val == i64::from(oid)));
+        }
+        return State::Buffer { row_li, next: 0 };
+      }
       let row_li = dict::dict_row_li(kind);
       match lookup.oid {
         Some(oid) => match row_li.index_of(oid) {
@@ -1415,6 +1425,21 @@ fn catalog_oid_state<S: MetaSource>(
       }
       State::Done
     }
+    CatalogKind::Enum => {
+      for scope in scope_li {
+        let mut index = 0;
+        while let Some(item) = source.enum_at(scope.tenant, scope.db, index) {
+          if let Some(label) = item.label_li.iter().find(|label| label.pg_oid == oid) {
+            return State::Buffer {
+              row_li: vec![enum_label_row(label, &item)],
+              next: 0,
+            };
+          }
+          index += 1;
+        }
+      }
+      State::Done
+    }
     CatalogKind::Extension => State::Buffer {
       row_li: source
         .extension_li()
@@ -1442,6 +1467,10 @@ fn enumeration_state<S: MetaSource>(
     CatalogKind::Database => State::Database {
       tenant_index: 0,
       db_index: 0,
+    },
+    CatalogKind::Enum => State::Buffer {
+      row_li: enum_label_row_li(source, scope_li),
+      next: 0,
     },
     CatalogKind::Namespace => State::Schema { scope: 0, index: 0 },
     CatalogKind::View | CatalogKind::MatView => State::View {
@@ -2171,6 +2200,103 @@ fn type_row(row: &dict::PgTypeRow) -> Row {
   ]
 }
 
+/// Static `pg_type` dictionary rows materialized into generic rows.
+fn static_type_row_li() -> Vec<Row> {
+  let list = dict::dict_row_li(DictKind::Type);
+  let mut out = Vec::with_capacity(list.len());
+  for index in 0..list.len() {
+    if let Some(row) = dict_row(list, index) {
+      out.push(row);
+    }
+  }
+  out
+}
+
+/// One user-defined enum type, and optionally its array type, as `pg_type` rows.
+fn enum_type_row(item: &EnumTypeMeta, array: bool) -> Row {
+  let oid = if array { item.array_oid } else { item.pg_oid };
+  let typname = if array {
+    format!("_{}", item.name.as_str())
+  } else {
+    item.name.as_str().to_owned()
+  };
+  vec![
+    Value::oid(oid),
+    Value::text(typname),
+    Value::oid(schema_pg_oid(item.schema_id)),
+    Value::int(10),
+    Value::int(-1),
+    Value::bool(false),
+    Value::text(if array { "b" } else { "e" }),
+    Value::text(if array { "A" } else { "E" }),
+    Value::bool(false),
+    Value::bool(true),
+    Value::text(","),
+    Value::oid(0),
+    Value::oid(if array { item.pg_oid } else { 0 }),
+    Value::oid(if array { 0 } else { item.array_oid }),
+    Value::oid(0),
+    Value::oid(0),
+    Value::oid(0),
+    Value::oid(0),
+    Value::oid(0),
+    Value::oid(0),
+    Value::oid(0),
+    Value::text("i"),
+    Value::text("p"),
+    Value::bool(false),
+    Value::oid(0),
+    Value::int(-1),
+    Value::int(0),
+    Value::oid(0),
+    Value::NULL,
+    Value::NULL,
+    Value::NULL,
+  ]
+}
+
+/// Appends user-defined enum rows to the static `pg_type` dictionary.
+fn enum_type_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+  let mut out = Vec::new();
+  for scope in scope_li {
+    let mut index = 0;
+    while let Some(item) = source.enum_at(scope.tenant, scope.db, index) {
+      out.push(enum_type_row(&item, false));
+      out.push(enum_type_row(&item, true));
+      index += 1;
+    }
+  }
+  out
+}
+
+/// One `pg_enum` row.
+fn enum_label_row(label: &anydb_catalog::EnumLabelMeta, item: &EnumTypeMeta) -> Row {
+  vec![
+    Value::oid(label.pg_oid),
+    Value::oid(item.pg_oid),
+    Value::Float(f64::from(label.sort_order)),
+    Value::text(label.name.as_str()),
+  ]
+}
+
+/// Every visible `pg_enum` row.
+fn enum_label_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+  let mut out = Vec::new();
+  for scope in scope_li {
+    let mut index = 0;
+    while let Some(item) = source.enum_at(scope.tenant, scope.db, index) {
+      out.extend(
+        item
+          .label_li
+          .iter()
+          .map(|label| enum_label_row(label, &item)),
+      );
+      index += 1;
+    }
+  }
+  out
+}
+
 fn operator_row(row: &dict::PgOperatorRow) -> Row {
   vec![
     Value::oid(row.oid),
@@ -2268,7 +2394,7 @@ fn table_row_as<S: MetaSource>(
 ) -> Option<(Row, usize)> {
   match row_ctx.kind {
     CatalogKind::Class => (inner == 0).then(|| (class_row(table), 1)),
-    CatalogKind::Attribute => attribute_row(table, inner),
+    CatalogKind::Attribute => attribute_row(row_ctx.source, row_ctx.scope, table, inner),
     CatalogKind::Index => index_row(table, inner, row_ctx.oid_map),
     CatalogKind::Constraint => {
       constraint_row(row_ctx.source, row_ctx.scope, table, inner, row_ctx.oid_map)
@@ -2613,13 +2739,23 @@ fn active_col_from(
   None
 }
 
-fn attribute_row(table: &TableSnapshot, inner: usize) -> Option<(Row, usize)> {
+fn attribute_row<S: MetaSource>(
+  source: &S,
+  scope: Scope,
+  table: &TableSnapshot,
+  inner: usize,
+) -> Option<(Row, usize)> {
   let (column, next_inner) = active_col_from(table, inner)?;
   let generated = match column.attgenerated {
     GeneratedKind::None => String::new(),
     other => String::from(other.as_char()),
   };
-  let wire_oid = column.wire_oid().0;
+  let array_oid = column.enum_type_oid.and_then(|oid| {
+    source
+      .enum_by_oid(scope.tenant, scope.db, oid)
+      .map(|item| item.array_oid)
+  });
+  let wire_oid = column.catalog_type_oid(array_oid).0;
   let type_row = type_by_oid(wire_oid);
   let attlen = type_row.map_or(-1, |row| row.len);
   let attbyval = type_row.is_some_and(|row| row.byval);

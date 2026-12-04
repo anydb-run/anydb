@@ -534,7 +534,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
     if let Some(raw) = self.setting_map.get("search_path") {
       for part in raw.split(',') {
-        let schema = part.trim();
+        let schema = part.trim().trim_matches('"');
         if schema.is_empty() || schema == "$user" {
           continue;
         }
@@ -677,7 +677,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let mut path = vec![String::from(PG_CATALOG)];
     if let Some(raw) = self.setting_map.get("search_path") {
       for part in raw.split(',') {
-        let schema = part.trim();
+        let schema = part.trim().trim_matches('"');
         if schema.is_empty() || schema == "$user" || schema.eq_ignore_ascii_case(PG_CATALOG) {
           continue;
         }

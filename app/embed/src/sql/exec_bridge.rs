@@ -62,6 +62,7 @@ use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+use super::util;
 use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry},
   sql::dml::{build_pl_host, flush_pl_host},
@@ -142,7 +143,7 @@ pub(crate) async fn execute_query_plan_rc(
     let uses_ext = plan_uses_ext(&PlanIr::as_ref(&plan_rc));
     let pl_host_cell = if uses_ext {
       let mut guard = ctx.txn.lock().await;
-      let host = build_pl_host(ctx.engine, ctx.auth, &mut guard, true).await?;
+      let host = build_pl_host(ctx.engine, ctx.auth, &mut guard, true, ctx.guc).await?;
       Some(Rc::new(RefCell::new(host)))
     } else {
       None
@@ -413,6 +414,7 @@ fn build_snapshot_source(
     (ext_meta_li, avail_meta_li)
   };
   source
+    .with_enum_li(catalog.enum_li.clone())
     .with_extension_li(ext_meta_li)
     .with_available_extension_li(avail_meta_li)
 }
@@ -459,6 +461,7 @@ fn make_leaf_fn(
   let txn_start_ts = ctx.txn_start_ts;
   let txn = Rc::clone(&ctx.txn);
   let auth = ctx.auth.clone();
+  let search_li = util::effective_search_path(Some(ctx.guc));
   let param_owned = param_li.to_vec();
   let plan_for_leaf = Rc::clone(plan_rc);
   let pushdown_clone = pushdown.clone();
@@ -1059,12 +1062,14 @@ fn make_leaf_fn(
         } else if !entry.query_sql.is_empty()
           && let Some(catalog) = catalog_opt.as_ref()
         {
+          let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
           let bind_ctx = BindContext::new(
             auth.tenant_id,
             auth.db_id,
             auth.db_name.as_str(),
             auth.role_name.as_str(),
-          );
+          )
+          .with_search_path(&path_ref_li);
           let role_ctx = RoleContext {
             role_id: auth.role_id,
             is_superuser: auth.is_superuser,

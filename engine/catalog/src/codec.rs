@@ -20,9 +20,10 @@ use uuid::Uuid;
 use crate::{
   error::{Error, Result},
   model::{
-    ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, GeneratedKind, IndexKeyAttr,
-    IndexMeta, IndexState, MariaDbTableExt, OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PgTableExt,
-    ReplicaIdentity, RoleMemberMeta, RoleMeta, TableExt, TableExtList, TableMeta, TenantMeta,
+    ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumOidExt, GeneratedKind,
+    IndexKeyAttr, IndexMeta, IndexState, MariaDbTableExt, OBJ_HEADER_LEN, ObjHeader,
+    OracleTableExt, PgTableExt, ReplicaIdentity, RoleMemberMeta, RoleMeta, TableExt, TableExtList,
+    TableMeta, TenantMeta,
   },
 };
 
@@ -40,7 +41,7 @@ const FORMAT_V5: u8 = 5;
 /// optional dialect TLV trailer.
 const FORMAT_V6: u8 = 6;
 /// Table descriptor layout appending optional dialect TLV records after the
-/// unchanged `FORMAT_V6` fixed body.
+/// fixed `FORMAT_V6` body.
 const FORMAT_V7: u8 = 7;
 /// Body layout written by non-table metadata encoders.
 const FORMAT: u8 = FORMAT_V3;
@@ -53,6 +54,8 @@ const TAG_PG_TABLE_EXT: u16 = 1;
 const TAG_MARIADB_TABLE_EXT: u16 = 2;
 /// TLV tag of an [`OracleTableExt`] record.
 const TAG_ORACLE_TABLE_EXT: u16 = 3;
+/// TLV tag of an [`EnumOidExt`] record.
+const TAG_ENUM_OID_EXT: u16 = 4;
 
 /// Tag of one encoded [`OwnedDatum`].
 mod datum_tag {
@@ -243,11 +246,14 @@ impl<'a> Reader<'a> {
   }
 }
 
-/// Encodes one table descriptor in the fixed `FORMAT_V5` layout.
-///
-/// The default path stays readable by every pre-`FORMAT_V6` core.
+/// Encodes one table descriptor in the fixed `FORMAT_V5` layout, switching to
+/// `FORMAT_V7` with an enum OID TLV record when any column is enum-typed.
 pub(crate) fn encode_table_meta(meta: &TableMeta, catalog_epoch: u64) -> Result<Vec<u8>> {
-  encode_table_body(meta, catalog_epoch, FORMAT_V5, None)
+  let Some(enum_ext) = EnumOidExt::of(meta) else {
+    return encode_table_body(meta, catalog_epoch, FORMAT_V5, None);
+  };
+  let ext_li = TableExtList::new(vec![TableExt::EnumOid(enum_ext)]);
+  encode_table_body(meta, catalog_epoch, FORMAT_V7, Some(&ext_li))
 }
 
 /// Encodes one table descriptor in `FORMAT_V6` when no extension is present,
@@ -257,11 +263,17 @@ pub(crate) fn encode_table_meta_with_ext(
   catalog_epoch: u64,
   ext_li: &TableExtList,
 ) -> Result<Vec<u8>> {
-  if ext_li.is_empty() {
-    encode_table_body(meta, catalog_epoch, FORMAT_V6, None)
-  } else {
-    encode_table_body(meta, catalog_epoch, FORMAT_V7, Some(ext_li))
+  let enum_ext = EnumOidExt::of(meta);
+  if ext_li.is_empty() && enum_ext.is_none() {
+    return encode_table_body(meta, catalog_epoch, FORMAT_V6, None);
   }
+  let mut merged = ext_li.ext_li.clone();
+  merged.retain(|ext| !matches!(ext, TableExt::EnumOid(_)));
+  if let Some(enum_ext) = enum_ext {
+    merged.push(TableExt::EnumOid(enum_ext));
+  }
+  let merged = TableExtList::new(merged);
+  encode_table_body(meta, catalog_epoch, FORMAT_V7, Some(&merged))
 }
 
 /// Encodes the shared table body; only the leading format byte and the
@@ -344,6 +356,14 @@ fn encode_table_ext_li(w: &mut Writer, ext_li: &TableExtList) -> Result<()> {
         payload.u16(oracle.parallel_degree);
         TAG_ORACLE_TABLE_EXT
       }
+      TableExt::EnumOid(enum_ext) => {
+        payload.u32(u32::try_from(enum_ext.entry_li.len()).map_err(|_| Error::CorruptValue)?);
+        for (col_id, oid) in &enum_ext.entry_li {
+          payload.u32(col_id.get());
+          payload.u32(*oid);
+        }
+        TAG_ENUM_OID_EXT
+      }
     };
     w.u16(tag);
     w.u32(u32::try_from(payload.buf.len()).map_err(|_| Error::CorruptValue)?);
@@ -380,6 +400,14 @@ fn decode_table_ext_li(r: &mut Reader<'_>) -> Result<TableExtList> {
         compress: read_bool(&mut payload)?,
         parallel_degree: payload.u16()?,
       }),
+      TAG_ENUM_OID_EXT => {
+        let entry_cnt = bounded_len(payload.u32()?, payload.data.len())?;
+        let mut entry_li = Vec::with_capacity(entry_cnt);
+        for _ in 0..entry_cnt {
+          entry_li.push((ColId::new(payload.u32()?), payload.u32()?));
+        }
+        TableExt::EnumOid(EnumOidExt { entry_li })
+      }
       // Unknown records stay readable so an older core can still decode a
       // value written by a newer dialect-aware core.
       _ => continue,
@@ -510,6 +538,13 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   } else {
     TableExtList::default()
   };
+  if let Some(enum_ext) = ext_li.enum_oid() {
+    for (col_id, oid) in &enum_ext.entry_li {
+      if let Some(column) = column_li.iter_mut().find(|column| column.col_id == *col_id) {
+        column.enum_type_oid = Some(*oid);
+      }
+    }
+  }
   let meta = TableMeta {
     tenant_id,
     db_id,
@@ -580,6 +615,7 @@ fn decode_column(r: &mut Reader<'_>) -> Result<ColumnMeta> {
     default_val,
     attgenerated,
     dropped,
+    enum_type_oid: None,
   })
 }
 

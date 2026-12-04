@@ -39,8 +39,8 @@ pub use key::{
   usage_lease_key, usage_lease_prefix, usage_table_key, usage_table_prefix,
 };
 pub use model::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, GC_LEASE_LEN, GcLease, GeneratedKind,
-  IndexKeyAttr, IndexMeta, IndexState, MariaDbTableExt, OBJ_HEADER_LEN, ObjHeader, OracleTableExt,
-  PgTableExt, ReplicaIdentity, RoleMemberMeta, RoleMeta, TableExt, TableExtList, TableKey,
-  TableMeta, TenantMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumLabelMeta, EnumOidExt,
+  EnumTypeMeta, GC_LEASE_LEN, GcLease, GeneratedKind, IndexKeyAttr, IndexMeta, IndexState,
+  MariaDbTableExt, OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PgTableExt, ReplicaIdentity,
+  RoleMemberMeta, RoleMeta, TableExt, TableExtList, TableKey, TableMeta, TenantMeta,
 };

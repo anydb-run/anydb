@@ -3,11 +3,11 @@
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, IndexId, KeyBound, OwnedDatum, RoleScope, SqlType, TimeoutBudget, TimeoutKind,
+  ColId, IndexId, KeyBound, OwnedDatum, RoleScope, SchemaId, SqlType, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, GeneratedKind, IndexKeyAttr, IndexMeta, IndexState,
-  TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
+  IndexKeyAttr, IndexMeta, IndexState, TableMeta,
 };
 use anydb_exec::DataRow;
 use anydb_fts::{
@@ -17,9 +17,9 @@ use anydb_fts::{
 use anydb_index::{Handle, IndexSpec, KvHnsw, KvHnswIndex, Row as IndexRow, VectorMetric};
 use anydb_parser::{
   AlterActionKind, AlterExtensionAction, AlterExtensionDef, AlterObject, AstArena, Constraint,
-  CreateExtensionDef, CreateObject, DropKind, Expr, ExprAstId, FunctionDef, Literal, Node, NodeId,
-  NodeList, PolicyCommand, PublicationAction, Stmt, StmtOptionValue, SubscriptionAction, TableDef,
-  TriggerTiming as ParserTriggerTiming, TypeName, parse,
+  CreateExtensionDef, CreateObject, DropBehavior, DropKind, Expr, ExprAstId, FunctionDef, Literal,
+  Node, NodeId, NodeList, PolicyCommand, PublicationAction, Stmt, StmtOptionValue,
+  SubscriptionAction, TableDef, TriggerTiming as ParserTriggerTiming, TypeName, parse,
 };
 use anydb_partition::{BoundValue, PartBound, PartValue, PartitionStrategy};
 use anydb_pg_binder::{bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr};
@@ -30,7 +30,9 @@ use anydb_pg_err::{
   SQLSTATE_UNIQUE_VIOLATION,
 };
 use anydb_pg_spi::{PgResult, SessionAuth};
-use anydb_plan::{BindContext, ForeignKey, PolicyMeta, SequenceMeta, ViewColumn, ViewMeta};
+use anydb_plan::{
+  BindContext, ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta,
+};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin_spi::InstalledExtension;
 use anydb_plugin_spi::{InstallExtOpt, PluginRegistry};
@@ -47,8 +49,8 @@ use super::{
 };
 use crate::{
   engine::{
-    CreateTableSpec, DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx, PublicationEntry, SequenceEntry,
-    SubscriptionEntry, ViewEntry, seed_id, seed_oid,
+    CreateTableSpec, EmbedCatalog, EngineCtx, PublicationEntry, SequenceEntry, SubscriptionEntry,
+    ViewEntry, seed_id, seed_oid,
   },
   plugin_host::CFuncLoadReq,
   repl_sub::spawn_subscription,
@@ -57,6 +59,157 @@ use crate::{
 };
 
 const SCAN_LIMIT: u32 = u32::MAX;
+/// Schema names created with every database.
+const SYSTEM_SCHEMA_NAME_LI: [&str; 2] = ["pg_catalog", "information_schema"];
+
+/// Splits a parsed object name into its dotted parts.
+fn node_list_parts(arena: &AstArena<'_>, node_li: NodeList) -> Vec<String> {
+  arena
+    .list_slice(node_li)
+    .iter()
+    .filter_map(|id| node_name(arena, *id))
+    .collect()
+}
+
+/// Splits one name node into its dotted parts.
+#[inline(never)]
+fn node_id_parts(arena: &AstArena<'_>, id: NodeId) -> Vec<String> {
+  match arena.node(id) {
+    Node::Ident(ident) => vec![ident.name.as_str().to_owned()],
+    Node::Name { part_li, .. } => arena
+      .list_slice(*part_li)
+      .iter()
+      .filter_map(|part| match arena.node(*part) {
+        Node::Ident(ident) => Some(ident.name.as_str().to_owned()),
+        _ => None,
+      })
+      .collect(),
+    _ => Vec::new(),
+  }
+}
+
+/// Resolves the schema a new object is created in.
+///
+/// `schema.name` selects `schema` explicitly; an unqualified name picks the
+/// first schema of the effective `search_path`, like PostgreSQL.
+#[inline(never)]
+fn resolve_create_schema(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  parts: &[String],
+  search_li: &[String],
+) -> PgResult<(SchemaId, String)> {
+  let name = parts
+    .last()
+    .cloned()
+    .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing object name"))?;
+  let dir = engine.dir.borrow();
+  if parts.len() >= 2 {
+    let schema_name = parts
+      .get(parts.len() - 2)
+      .map(String::as_str)
+      .unwrap_or_default();
+    let schema = dir
+      .schema(auth.tenant_id, auth.db_id, schema_name)
+      .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;
+    return Ok((schema.schema_id, name));
+  }
+  for entry in search_li {
+    let candidate = if entry == "$user" {
+      auth.role_name.as_str()
+    } else {
+      entry.as_str()
+    };
+    if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate) {
+      return Ok((schema.schema_id, name));
+    }
+  }
+  Err(PgDiag::new(
+    "3F000",
+    String::from("no schema has been selected to create in"),
+  ))
+}
+
+/// Resolves an existing object through `search_path`.
+#[inline(never)]
+fn resolve_object_schema<F>(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  parts: &[String],
+  search_li: &[String],
+  exists: F,
+) -> Option<(SchemaId, String)>
+where
+  F: Fn(SchemaId, &str) -> bool,
+{
+  let name = parts.last()?.clone();
+  let dir = engine.dir.borrow();
+  if parts.len() >= 2 {
+    let schema_name = parts.get(parts.len() - 2)?;
+    let schema = dir.schema(auth.tenant_id, auth.db_id, schema_name)?;
+    return exists(schema.schema_id, &name).then_some((schema.schema_id, name));
+  }
+  for entry in search_li {
+    let candidate = if entry == "$user" {
+      auth.role_name.as_str()
+    } else {
+      entry.as_str()
+    };
+    if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate)
+      && exists(schema.schema_id, &name)
+    {
+      return Some((schema.schema_id, name));
+    }
+  }
+  None
+}
+
+/// Resolves one user-defined enum type name to its `pg_type.oid`.
+#[inline(never)]
+fn enum_oid_of(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  parts: &[&str],
+  search_li: &[String],
+) -> Option<u32> {
+  let name = parts.last()?;
+  let dir = engine.dir.borrow();
+  if parts.len() >= 2 {
+    let schema_name = parts.get(parts.len() - 2)?;
+    let schema = dir.schema(auth.tenant_id, auth.db_id, schema_name)?;
+    return dir
+      .enum_in(auth.tenant_id, auth.db_id, schema.schema_id, name)
+      .map(|item| item.pg_oid);
+  }
+  for entry in search_li {
+    let candidate = if entry == "$user" {
+      auth.role_name.as_str()
+    } else {
+      entry.as_str()
+    };
+    if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate)
+      && let Some(item) = dir.enum_in(auth.tenant_id, auth.db_id, schema.schema_id, name)
+    {
+      return Some(item.pg_oid);
+    }
+  }
+  None
+}
+
+/// Rejects schema names reserved by the system.
+fn check_schema_name(name: &str) -> PgResult<()> {
+  if SYSTEM_SCHEMA_NAME_LI
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    || name.to_ascii_lowercase().starts_with("pg_")
+  {
+    return Err(PgDiag::new(
+      "42939",
+      format!("unacceptable schema name \"{name}\""),
+    ));
+  }
+  Ok(())
+}
 
 /// Attempts to execute a DDL statement directly from its parsed AST.
 ///
@@ -95,6 +248,7 @@ pub(crate) async fn try_exec_ddl(
       return Ok(None);
     };
     let arena = &parsed.arena;
+    let search_li = super::util::effective_search_path(bridge.map(|ctx| ctx.guc));
     let tag = match parsed.stmt(stmt_id) {
       Stmt::Create(create) => match &create.object {
         CreateObject::Tenant(def) => {
@@ -113,7 +267,14 @@ pub(crate) async fn try_exec_ddl(
             .map_err(store_diag)?;
           Some(String::from("CREATE DATABASE"))
         }
-        CreateObject::Schema(_) => Some(String::from("CREATE SCHEMA")),
+        CreateObject::Schema(def) => {
+          exec_create_schema(engine, auth, arena, def)?;
+          Some(String::from("CREATE SCHEMA"))
+        }
+        CreateObject::Type(def) if def.kind == anydb_parser::TypeDefKind::Enum => {
+          exec_create_enum(engine, auth, arena, def, &search_li)?;
+          Some(String::from("CREATE TYPE"))
+        }
         CreateObject::Role(def) => {
           let superuser = arena
             .list_slice(def.option_li)
@@ -132,11 +293,11 @@ pub(crate) async fn try_exec_ddl(
           Some(String::from("CREATE ROLE"))
         }
         CreateObject::Table(def) => {
-          exec_create_table(engine, auth, arena, def, sql).await?;
+          exec_create_table(engine, auth, arena, def, sql, &search_li).await?;
           Some(String::from("CREATE TABLE"))
         }
         CreateObject::Index(def) => {
-          exec_create_index(engine, auth, txn, arena, def, sql).await?;
+          exec_create_index(engine, auth, txn, arena, (def, &search_li), sql).await?;
           Some(String::from("CREATE INDEX"))
         }
         CreateObject::View(def) => {
@@ -149,6 +310,7 @@ pub(crate) async fn try_exec_ddl(
             arena,
             def,
             sql,
+            search_li: &search_li,
           })
           .await?;
           Some(if def.materialized {
@@ -158,10 +320,11 @@ pub(crate) async fn try_exec_ddl(
           })
         }
         CreateObject::Sequence(def) => {
-          let name = node_list_name(arena, def.name)?;
+          let parts = node_list_parts(arena, def.name);
+          let (schema_id, name) = resolve_create_schema(engine, auth, &parts, &search_li)?;
           let meta = SequenceMeta {
             pg_oid: seed_oid(&format!("seq.{name}")),
-            schema_id: DEFAULT_SCHEMA_ID,
+            schema_id,
             name: LocalHipStr::from(name.as_str()),
           };
           engine.dir.borrow_mut().insert_sequence(
@@ -179,11 +342,11 @@ pub(crate) async fn try_exec_ddl(
           Some(String::from("CREATE SEQUENCE"))
         }
         CreateObject::Policy(def) => {
-          exec_create_policy(engine, auth, arena, def, sql)?;
+          exec_create_policy(engine, auth, arena, def, sql, &search_li)?;
           Some(String::from("CREATE POLICY"))
         }
         CreateObject::Trigger(def) => {
-          exec_create_trigger(engine, auth, arena, def, sql)?;
+          exec_create_trigger(engine, auth, arena, def, sql, &search_li)?;
           Some(String::from("CREATE TRIGGER"))
         }
         CreateObject::Publication(def) => {
@@ -262,8 +425,17 @@ pub(crate) async fn try_exec_ddl(
       },
       Stmt::Alter(alter) => match &alter.object {
         AlterObject::Table(tbl) => {
-          exec_alter_table(engine, auth, arena, tbl, sql)?;
+          exec_alter_table(engine, auth, arena, tbl, sql, &search_li)?;
           Some(String::from("ALTER TABLE"))
+        }
+        AlterObject::Type(tbl) => {
+          exec_alter_type(engine, auth, arena, tbl, sql, &search_li)?;
+          Some(String::from("ALTER TYPE"))
+        }
+        AlterObject::Schema(def) => {
+          let name = node_list_name(arena, def.name)?;
+          check_schema_name(&name)?;
+          Some(String::from("ALTER SCHEMA"))
         }
         AlterObject::Database(def) => {
           let name = node_list_name(arena, def.name)?;
@@ -426,15 +598,17 @@ pub(crate) async fn try_exec_ddl(
         _ => None,
       },
       Stmt::Drop(drop) => {
-        exec_drop(engine, auth, arena, drop)?;
+        exec_drop(engine, auth, arena, drop, &search_li)?;
         let tag = match drop.kind {
           DropKind::Tenant => "DROP TENANT",
           DropKind::Database => "DROP DATABASE",
+          DropKind::Schema => "DROP SCHEMA",
           DropKind::Table => "DROP TABLE",
           DropKind::Index => "DROP INDEX",
           DropKind::View => "DROP VIEW",
           DropKind::MaterializedView => "DROP MATERIALIZED VIEW",
           DropKind::Sequence => "DROP SEQUENCE",
+          DropKind::Type => "DROP TYPE",
           DropKind::Policy => "DROP POLICY",
           DropKind::Trigger => "DROP TRIGGER",
           DropKind::Publication => "DROP PUBLICATION",
@@ -446,11 +620,19 @@ pub(crate) async fn try_exec_ddl(
         Some(String::from(tag))
       }
       Stmt::Truncate(trunc) => {
-        exec_truncate(engine, auth, txn, arena, trunc).await?;
+        exec_truncate(engine, auth, txn, arena, trunc, &search_li).await?;
         Some(String::from("TRUNCATE TABLE"))
       }
       Stmt::RefreshMaterializedView(refresh) => {
-        let name = node_list_name(arena, refresh.name)?;
+        let parts = node_list_parts(arena, refresh.name);
+        let name = parts.last().cloned().unwrap_or_default();
+        let _ = resolve_object_schema(engine, auth, &parts, &search_li, |schema_id, name| {
+          engine
+            .dir
+            .borrow()
+            .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+            .is_some()
+        });
         exec_refresh_matview(engine, auth, txn, bridge, catalog, &name).await?;
         Some(String::from("REFRESH MATERIALIZED VIEW"))
       }
@@ -465,12 +647,446 @@ pub(crate) async fn try_exec_ddl(
   .await
 }
 
+#[inline(never)]
+fn exec_create_schema(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  arena: &AstArena<'_>,
+  def: &anydb_parser::SchemaDef,
+) -> PgResult<()> {
+  let name = match node_list_name(arena, def.name) {
+    Ok(name) => name,
+    Err(_) => node_list_name(arena, def.authorization)?,
+  };
+  check_schema_name(&name)?;
+  let mut dir = engine.dir.borrow_mut();
+  if dir.schema(auth.tenant_id, auth.db_id, &name).is_some() {
+    if def.if_not_exists {
+      return Ok(());
+    }
+    return Err(PgDiag::new(
+      "42P06",
+      format!("schema \"{name}\" already exists"),
+    ));
+  }
+  let schema_id = SchemaId::new(dir.alloc_schema_id());
+  dir.insert_schema(
+    auth.tenant_id,
+    SchemaMeta {
+      schema_id,
+      db_id: auth.db_id,
+      name: LocalHipStr::from(name.as_str()),
+      owner_role_id: auth.role_id,
+    },
+  );
+  Ok(())
+}
+
+fn enum_label_text(arena: &AstArena<'_>, id: NodeId) -> Option<String> {
+  let Node::Expr(expr) = arena.node(id) else {
+    return None;
+  };
+  match expr {
+    Expr::Literal {
+      lit: Literal::String { value, .. },
+      ..
+    } => Some(value.to_string()),
+    _ => None,
+  }
+}
+
+#[inline(never)]
+fn exec_create_enum(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  arena: &AstArena<'_>,
+  def: &anydb_parser::TypeDef,
+  search_li: &[String],
+) -> PgResult<()> {
+  let parts = node_list_parts(arena, def.name);
+  let (schema_id, name) = resolve_create_schema(engine, auth, &parts, search_li)?;
+  let mut dir = engine.dir.borrow_mut();
+  if dir
+    .enum_in(auth.tenant_id, auth.db_id, schema_id, &name)
+    .is_some()
+  {
+    if def.if_not_exists {
+      return Ok(());
+    }
+    return Err(PgDiag::new(
+      "42710",
+      format!("type \"{name}\" already exists"),
+    ));
+  }
+  let pg_oid = seed_oid(&format!("enum.{}.{}", schema_id.get(), name));
+  let array_oid = seed_oid(&format!("_enum.{}.{}", schema_id.get(), name));
+  let mut label_li = Vec::new();
+  for &element_id in arena.list_slice(def.element_li) {
+    let Some(label) = enum_label_text(arena, element_id) else {
+      continue;
+    };
+    if label_li
+      .iter()
+      .any(|item: &EnumLabelMeta| item.name.as_str() == label)
+    {
+      return Err(PgDiag::new(
+        "42710",
+        format!("enum label \"{label}\" already exists"),
+      ));
+    }
+    let label_oid = seed_oid(&format!("enumlabel.{pg_oid}.{label}"));
+    label_li.push(EnumLabelMeta {
+      name: LocalHipStr::from(label.as_str()),
+      pg_oid: label_oid,
+      sort_order: label_li.len() as f32 + 1.0,
+    });
+  }
+  dir.insert_enum(
+    auth.tenant_id,
+    auth.db_id,
+    EnumTypeMeta {
+      pg_oid,
+      array_oid,
+      schema_id,
+      name: LocalHipStr::from(name.as_str()),
+      label_li,
+    },
+  );
+  Ok(())
+}
+
+#[inline(never)]
+fn exec_alter_type(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  arena: &AstArena<'_>,
+  tbl: &anydb_parser::AlterTable,
+  sql: &str,
+  search_li: &[String],
+) -> PgResult<()> {
+  let parts = node_list_parts(arena, tbl.name);
+  let (schema_id, type_name) =
+    resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
+      engine
+        .dir
+        .borrow()
+        .enum_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_some()
+    })
+    .ok_or_else(|| {
+      PgDiag::new(
+        "42704",
+        format!(
+          "type \"{}\" does not exist",
+          parts.last().cloned().unwrap_or_default()
+        ),
+      )
+    })?;
+  let mut renamed_to = None;
+  for &action_id in arena.list_slice(tbl.action_li) {
+    let Node::AlterAction(action) = arena.node(action_id) else {
+      continue;
+    };
+    let text = action.span.slice(sql).trim();
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("add value") {
+      let Some(label) = quoted_text_li(text).first().cloned() else {
+        continue;
+      };
+      let if_not_exists = lower.contains("if not exists");
+      let position = value_anchor(text);
+      let mut dir = engine.dir.borrow_mut();
+      let Some(mut item) = dir
+        .enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name)
+        .cloned()
+      else {
+        continue;
+      };
+      if item.has_label(&label) {
+        if if_not_exists {
+          continue;
+        }
+        return Err(PgDiag::new(
+          "42710",
+          format!("enum label \"{label}\" already exists"),
+        ));
+      }
+      let label_oid = seed_oid(&format!("enumlabel.{}.{}", item.pg_oid, label));
+      item.push_label(&label, label_oid);
+      if let Some((anchor, after)) = position {
+        let Some(slot) = item
+          .label_li
+          .iter()
+          .position(|entry| entry.name.as_str() == anchor)
+        else {
+          return Err(PgDiag::new(
+            "22023",
+            format!("enum label \"{anchor}\" does not exist"),
+          ));
+        };
+        let moved = item
+          .label_li
+          .pop()
+          .ok_or_else(|| internal("enum label insertion lost its label"))?;
+        let at = if after { slot + 1 } else { slot };
+        item.label_li.insert(at, moved);
+        item.renumber();
+      }
+      dir.insert_enum(auth.tenant_id, auth.db_id, item);
+    } else if lower.starts_with("rename value") {
+      let quote_li = quoted_text_li(text);
+      let (Some(old), Some(new)) = (quote_li.first(), quote_li.get(1)) else {
+        continue;
+      };
+      let mut dir = engine.dir.borrow_mut();
+      let Some(mut item) = dir
+        .enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name)
+        .cloned()
+      else {
+        continue;
+      };
+      if !item.has_label(old) {
+        return Err(PgDiag::new(
+          "42704",
+          format!("enum label \"{old}\" does not exist"),
+        ));
+      }
+      if item.has_label(new) {
+        return Err(PgDiag::new(
+          "42710",
+          format!("enum label \"{new}\" already exists"),
+        ));
+      }
+      for label in &mut item.label_li {
+        if label.name.as_str() == old {
+          label.name = LocalHipStr::from(new.as_str());
+        }
+      }
+      dir.insert_enum(auth.tenant_id, auth.db_id, item);
+    } else if lower.starts_with("rename to")
+      && let Some(new_name) = quoted_text_li(text).first()
+    {
+      renamed_to = Some(new_name.clone());
+    }
+  }
+  if let Some(new_name) = renamed_to {
+    let mut dir = engine.dir.borrow_mut();
+    if dir
+      .enum_in(auth.tenant_id, auth.db_id, schema_id, &new_name)
+      .is_some()
+    {
+      return Err(PgDiag::new(
+        "42710",
+        format!("type \"{new_name}\" already exists"),
+      ));
+    }
+    if let Some(mut item) = dir
+      .enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name)
+      .cloned()
+    {
+      dir.drop_enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name);
+      item.name = LocalHipStr::from(new_name);
+      dir.insert_enum(auth.tenant_id, auth.db_id, item);
+    }
+  }
+  Ok(())
+}
+
+#[inline(never)]
+fn drop_schema(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  name: &str,
+  stmt: &anydb_parser::DropStmt,
+) -> PgResult<()> {
+  if check_schema_name(name).is_err() {
+    return Err(PgDiag::new(
+      "2BP01",
+      format!("cannot drop schema {name} because it is required by the database system"),
+    ));
+  }
+  let dir = engine.dir.borrow();
+  let Some(schema_id) = dir
+    .schema(auth.tenant_id, auth.db_id, name)
+    .map(|schema| schema.schema_id)
+  else {
+    if stmt.if_exists {
+      return Ok(());
+    }
+    return Err(PgDiag::new(
+      "3F000",
+      format!("schema \"{name}\" does not exist"),
+    ));
+  };
+  let table_name_li: Vec<String> = dir
+    .table_li(auth.tenant_id, auth.db_id)
+    .filter(|(_, table)| table.meta.schema_id == schema_id)
+    .map(|(table_name, _)| table_name.to_owned())
+    .collect();
+  let view_name_li: Vec<String> = dir
+    .view_li(auth.tenant_id, auth.db_id)
+    .filter(|entry| entry.meta.schema_id == schema_id)
+    .map(|entry| entry.meta.name.as_str().to_owned())
+    .collect();
+  let sequence_name_li: Vec<String> = dir
+    .sequence_li(auth.tenant_id, auth.db_id)
+    .filter(|entry| entry.meta.schema_id == schema_id)
+    .map(|entry| entry.meta.name.as_str().to_owned())
+    .collect();
+  let enum_name_li: Vec<String> = dir
+    .enum_li(auth.tenant_id, auth.db_id)
+    .filter(|item| item.schema_id == schema_id)
+    .map(|item| item.name.as_str().to_owned())
+    .collect();
+  let non_empty = !table_name_li.is_empty()
+    || !view_name_li.is_empty()
+    || !sequence_name_li.is_empty()
+    || !enum_name_li.is_empty();
+  if non_empty && stmt.behavior != Some(DropBehavior::Cascade) {
+    return Err(PgDiag::new(
+      "2BP01",
+      format!("cannot drop schema {name} because other objects depend on it"),
+    ));
+  }
+  drop(dir);
+  for table_name in &table_name_li {
+    let _ = drop_one_table_in(engine, auth, schema_id, table_name);
+    engine.tier2.detach_partition_child(table_name);
+  }
+  {
+    let mut dir = engine.dir.borrow_mut();
+    for view_name in &view_name_li {
+      dir.drop_view_in(auth.tenant_id, auth.db_id, schema_id, view_name);
+    }
+    for sequence_name in &sequence_name_li {
+      dir.drop_sequence_in(auth.tenant_id, auth.db_id, schema_id, sequence_name);
+    }
+    for enum_name in &enum_name_li {
+      dir.drop_enum_in(auth.tenant_id, auth.db_id, schema_id, enum_name);
+    }
+    dir.drop_schema(auth.tenant_id, auth.db_id, name);
+  }
+  Ok(())
+}
+
+#[inline(never)]
+fn drop_enum_type(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  parts: &[String],
+  search_li: &[String],
+  name: &str,
+  stmt: &anydb_parser::DropStmt,
+) -> PgResult<()> {
+  let resolved = resolve_object_schema(engine, auth, parts, search_li, |schema_id, name| {
+    engine
+      .dir
+      .borrow()
+      .enum_in(auth.tenant_id, auth.db_id, schema_id, name)
+      .is_some()
+  });
+  let Some((schema_id, type_name)) = resolved else {
+    if stmt.if_exists {
+      return Ok(());
+    }
+    return Err(PgDiag::new(
+      "42704",
+      format!("type \"{name}\" does not exist"),
+    ));
+  };
+  let mut dir = engine.dir.borrow_mut();
+  let Some(item) = dir
+    .enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name)
+    .cloned()
+  else {
+    return Ok(());
+  };
+  let dependent_li: Vec<(SchemaId, String)> = dir
+    .table_li(auth.tenant_id, auth.db_id)
+    .filter(|(_, table)| {
+      table
+        .meta
+        .column_li
+        .iter()
+        .any(|col| !col.dropped && col.enum_type_oid == Some(item.pg_oid))
+    })
+    .map(|(table_name, table)| (table.meta.schema_id, table_name.to_owned()))
+    .collect();
+  if !dependent_li.is_empty() && stmt.behavior != Some(DropBehavior::Cascade) {
+    return Err(PgDiag::new(
+      "2BP01",
+      format!("cannot drop type {type_name} because other objects depend on it"),
+    ));
+  }
+  for (table_schema, table_name) in &dependent_li {
+    if let Some(table) = dir.table_mut_in(auth.tenant_id, auth.db_id, *table_schema, table_name) {
+      for col in &mut table.meta.column_li {
+        if col.enum_type_oid == Some(item.pg_oid) {
+          col.dropped = true;
+          col.enum_type_oid = None;
+        }
+      }
+    }
+  }
+  dir.drop_enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name);
+  Ok(())
+}
+
+/// Every single-quoted literal in `text`, in source order.
+#[inline(never)]
+fn quoted_text_li(text: &str) -> Vec<String> {
+  let byte_li = text.as_bytes();
+  let mut out = Vec::new();
+  let mut idx = 0;
+  while idx < byte_li.len() {
+    if byte_li[idx] != b'\'' {
+      idx += 1;
+      continue;
+    }
+    idx += 1;
+    let mut value = String::new();
+    while idx < byte_li.len() {
+      if byte_li[idx] == b'\'' {
+        if byte_li.get(idx + 1) == Some(&b'\'') {
+          value.push('\'');
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+        break;
+      }
+      let ch = text[idx..].chars().next().unwrap_or('\0');
+      value.push(ch);
+      idx += ch.len_utf8();
+    }
+    out.push(value);
+  }
+  out
+}
+
+/// Anchor and direction of `ADD VALUE ... BEFORE|AFTER anchor`.
+#[inline(never)]
+fn value_anchor(text: &str) -> Option<(String, bool)> {
+  let lower = text.to_ascii_lowercase();
+  let (offset, after) = if let Some(pos) = lower.find(" before ") {
+    (pos + 8, false)
+  } else {
+    let pos = lower.find(" after ")?;
+    (pos + 7, true)
+  };
+  quoted_text_li(text.get(offset..)?)
+    .into_iter()
+    .next()
+    .map(|anchor| (anchor, after))
+}
+
 async fn exec_create_table(
   engine: &EngineCtx,
   auth: &SessionAuth,
   arena: &AstArena<'_>,
   def: &TableDef,
   sql: &str,
+  search_li: &[String],
 ) -> PgResult<()> {
   let raw_slice = def.span.slice(sql);
   // Check if this is a partition child declaration: `CREATE TABLE child PARTITION OF parent ...`.
@@ -478,16 +1094,24 @@ async fn exec_create_table(
     return create_partition_child(engine, auth, &child_name, &parent_name, &bound_str).await;
   }
 
+  let parts = node_list_parts(arena, def.name);
+  let (schema_id, table_name) = resolve_create_schema(engine, auth, &parts, search_li)?;
   // Strip trailing `PARTITION BY ...` clause if present so table column parsing succeeds.
   let part_clause = parse_partition_by(raw_slice);
-  let mut parsed = parse_table_def(arena, def, sql, &engine.plugin_reg.borrow())?;
+  let mut parsed = {
+    let plugin_reg = engine.plugin_reg.borrow();
+    parse_table_def(arena, def, sql, &plugin_reg, |part_li| {
+      enum_oid_of(engine, auth, part_li, search_li)
+    })?
+  };
+  parsed.name = table_name;
   if parsed.column_li.is_empty() && def.query.is_some() {
     parsed.column_li = vec![ColumnMeta::new(ColId::new(1), "val", SqlType::Int8)];
   }
   if engine
     .dir
     .borrow()
-    .table(auth.tenant_id, auth.db_id, &parsed.name)
+    .table_in(auth.tenant_id, auth.db_id, schema_id, &parsed.name)
     .is_some()
   {
     if def.if_not_exists {
@@ -504,7 +1128,7 @@ async fn exec_create_table(
       auth.tenant_id,
       auth.db_id,
       CreateTableSpec {
-        schema_id: DEFAULT_SCHEMA_ID,
+        schema_id,
         name: parsed.name.clone(),
         column_li: parsed.column_li,
         constraint_li: parsed.constraint_li,
@@ -649,7 +1273,7 @@ async fn create_table_from_parent(
       auth.tenant_id,
       auth.db_id,
       CreateTableSpec {
-        schema_id: DEFAULT_SCHEMA_ID,
+        schema_id: parent.schema_id,
         name: name.to_owned(),
         column_li: parent.column_li.clone(),
         constraint_li: parent.constraint_li.clone(),
@@ -725,10 +1349,28 @@ async fn exec_create_index(
   auth: &SessionAuth,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   arena: &AstArena<'_>,
-  def: &anydb_parser::IndexDef,
+  def: (&anydb_parser::IndexDef, &[String]),
   sql: &str,
 ) -> PgResult<()> {
-  let table_name = node_list_name(arena, def.table)?;
+  let (def, search_li) = def;
+  let table_parts = node_list_parts(arena, def.table);
+  let (schema_id, table_name) =
+    resolve_object_schema(engine, auth, &table_parts, search_li, |schema_id, name| {
+      engine
+        .dir
+        .borrow()
+        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_some()
+    })
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!(
+          "relation \"{}\" does not exist",
+          table_parts.last().cloned().unwrap_or_default()
+        ),
+      )
+    })?;
   let method = node_list_name(arena, def.method).unwrap_or_else(|_| String::from("btree"));
   let index_name = def
     .name
@@ -784,7 +1426,7 @@ async fn exec_create_index(
   let (table_meta, new_index, is_gin) = {
     let mut dir = engine.dir.borrow_mut();
     let embed = dir
-      .table_mut(auth.tenant_id, auth.db_id, &table_name)
+      .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
@@ -1100,7 +1742,7 @@ async fn exec_create_index(
   if !is_gin && !is_hnsw {
     {
       let mut dir = engine.dir.borrow_mut();
-      if let Some(embed) = dir.table_mut(auth.tenant_id, auth.db_id, &table_name)
+      if let Some(embed) = dir.table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
         && !embed
           .meta
           .index_li
@@ -1144,6 +1786,7 @@ struct CreateViewArgs<'a> {
   arena: &'a AstArena<'a>,
   def: &'a anydb_parser::ViewDef,
   sql: &'a str,
+  search_li: &'a [String],
 }
 
 async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
@@ -1156,20 +1799,24 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
     arena,
     def,
     sql,
+    search_li,
   } = args;
-  let name = node_list_name(arena, def.name)?;
+  let parts = node_list_parts(arena, def.name);
+  let (schema_id, name) = resolve_create_schema(engine, auth, &parts, search_li)?;
   let query_sql = def
     .query
     .map(|stmt_id| arena.stmt(stmt_id).span().slice(sql).to_owned())
     .unwrap_or_default();
   let mut col_li: Vec<ViewColumn> = Vec::new();
   if !query_sql.is_empty() {
+    let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let bind_ctx = BindContext::new(
       auth.tenant_id,
       auth.db_id,
       auth.db_name.as_str(),
       auth.role_name.as_str(),
-    );
+    )
+    .with_search_path(&path_ref_li);
     let role_ctx = anydb_plan::RoleContext {
       role_id: auth.role_id,
       is_superuser: auth.is_superuser,
@@ -1233,7 +1880,7 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
         auth.tenant_id,
         auth.db_id,
         CreateTableSpec {
-          schema_id: DEFAULT_SCHEMA_ID,
+          schema_id,
           name: backing_name.clone(),
           column_li: col_meta_li,
           constraint_li: Vec::new(),
@@ -1261,7 +1908,7 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
 
   let meta = ViewMeta {
     view_id: 0,
-    schema_id: DEFAULT_SCHEMA_ID,
+    schema_id,
     name: LocalHipStr::from(name.as_str()),
     col_li,
   };
@@ -1321,12 +1968,15 @@ async fn exec_refresh_matview(
   if !entry.query_sql.is_empty()
     && let Some(bridge_ctx) = bridge
   {
+    let search_li = super::util::effective_search_path(Some(bridge_ctx.guc));
+    let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let bind_ctx = BindContext::new(
       auth.tenant_id,
       auth.db_id,
       auth.db_name.as_str(),
       auth.role_name.as_str(),
-    );
+    )
+    .with_search_path(&path_ref_li);
     let role_ctx = anydb_plan::RoleContext {
       role_id: auth.role_id,
       is_superuser: auth.is_superuser,
@@ -1390,8 +2040,26 @@ fn exec_create_policy(
   arena: &AstArena<'_>,
   def: &anydb_parser::PolicyDef,
   sql: &str,
+  search_li: &[String],
 ) -> PgResult<()> {
-  let table_name = node_list_name(arena, def.table)?;
+  let table_parts = node_list_parts(arena, def.table);
+  let (schema_id, table_name) =
+    resolve_object_schema(engine, auth, &table_parts, search_li, |schema_id, name| {
+      engine
+        .dir
+        .borrow()
+        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_some()
+    })
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!(
+          "relation \"{}\" does not exist",
+          table_parts.last().cloned().unwrap_or_default()
+        ),
+      )
+    })?;
   let policy_name = node_list_name(arena, def.name)?;
   let using_expr = def
     .using
@@ -1407,7 +2075,7 @@ fn exec_create_policy(
 
   let mut dir = engine.dir.borrow_mut();
   let embed = dir
-    .table_mut(auth.tenant_id, auth.db_id, &table_name)
+    .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
     .ok_or_else(|| {
       PgDiag::new(
         SQLSTATE_UNDEFINED_TABLE,
@@ -1452,9 +2120,27 @@ fn exec_create_trigger(
   arena: &AstArena<'_>,
   def: &anydb_parser::TriggerDef,
   sql: &str,
+  search_li: &[String],
 ) -> PgResult<()> {
   let name = node_list_name(arena, def.name)?;
-  let table = node_list_name(arena, def.table)?;
+  let table_parts = node_list_parts(arena, def.table);
+  let (_, table) =
+    resolve_object_schema(engine, auth, &table_parts, search_li, |schema_id, name| {
+      engine
+        .dir
+        .borrow()
+        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_some()
+    })
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!(
+          "relation \"{}\" does not exist",
+          table_parts.last().cloned().unwrap_or_default()
+        ),
+      )
+    })?;
   let function = node_list_name(arena, def.function)?;
   let timing = match def.timing {
     Some(ParserTriggerTiming::Before) => TriggerTiming::Before,
@@ -1569,11 +2255,88 @@ fn exec_alter_table(
   arena: &AstArena<'_>,
   tbl: &anydb_parser::AlterTable,
   sql: &str,
+  search_li: &[String],
 ) -> PgResult<()> {
-  let table_name = node_list_name(arena, tbl.name)?;
+  let table_parts = node_list_parts(arena, tbl.name);
+  let (schema_id, table_name) =
+    resolve_object_schema(engine, auth, &table_parts, search_li, |schema_id, name| {
+      engine
+        .dir
+        .borrow()
+        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_some()
+    })
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!(
+          "relation \"{}\" does not exist",
+          table_parts.last().cloned().unwrap_or_default()
+        ),
+      )
+    })?;
+  for &action_id in arena.list_slice(tbl.action_li) {
+    let Node::AlterAction(action) = arena.node(action_id) else {
+      continue;
+    };
+    if action.kind == AlterActionKind::Set {
+      let text = action.span.slice(sql).trim();
+      if text
+        .get(..10)
+        .is_some_and(|head| head.eq_ignore_ascii_case("set schema"))
+      {
+        let dest = text.get(10..).unwrap_or_default().trim().trim_matches('"');
+        return alter_table_set_schema(engine, auth, schema_id, &table_name, dest);
+      }
+    }
+  }
+  let (schema_lookup, enum_lookup) = {
+    let dir = engine.dir.borrow();
+    let schema_lookup: Vec<(String, SchemaId)> = dir
+      .schema_li(auth.tenant_id, auth.db_id)
+      .map(|schema| (schema.name.as_str().to_owned(), schema.schema_id))
+      .collect();
+    let enum_lookup: Vec<(SchemaId, String, u32)> = dir
+      .enum_li(auth.tenant_id, auth.db_id)
+      .map(|item| (item.schema_id, item.name.as_str().to_owned(), item.pg_oid))
+      .collect();
+    (schema_lookup, enum_lookup)
+  };
+  let resolve_enum = |part_li: &[&str]| -> Option<u32> {
+    let name = *part_li.last()?;
+    let schema_id = if part_li.len() >= 2 {
+      let schema_name = part_li.get(part_li.len() - 2)?;
+      schema_lookup
+        .iter()
+        .find(|(schema, _)| schema == schema_name)
+        .map(|(_, id)| *id)?
+    } else {
+      let mut found = None;
+      for entry in search_li {
+        let candidate = if entry == "$user" {
+          auth.role_name.as_str()
+        } else {
+          entry.as_str()
+        };
+        if let Some((_, id)) = schema_lookup.iter().find(|(schema, _)| schema == candidate)
+          && enum_lookup
+            .iter()
+            .any(|(sid, type_name, _)| sid == id && type_name == name)
+        {
+          found = Some(*id);
+          break;
+        }
+      }
+      found?
+    };
+    enum_lookup
+      .iter()
+      .find(|(sid, type_name, _)| *sid == schema_id && type_name == name)
+      .map(|(_, _, oid)| *oid)
+  };
   let mut dir = engine.dir.borrow_mut();
   let embed = dir
-    .table_mut(auth.tenant_id, auth.db_id, &table_name)
+    .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
     .ok_or_else(|| {
       PgDiag::new(
         SQLSTATE_UNDEFINED_TABLE,
@@ -1614,22 +2377,34 @@ fn exec_alter_table(
           .ok()
           .unwrap_or_else(|| parse_added_col_name(&lower));
         if !col_name.is_empty() {
-          let (ty, elem_type) =
+          let (ty, elem_type, enum_type_oid) =
             if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
               match arena.node(col_def.type_name) {
                 Node::Type(tn) => {
-                  let (base, elem, _) = column_type(arena, tn, Some(&engine.plugin_reg.borrow()));
-                  (base, elem)
+                  let (base, elem, _) = {
+                    let plugin_reg = engine.plugin_reg.borrow();
+                    column_type(arena, tn, Some(&plugin_reg))
+                  };
+                  let enum_type_oid = if tn.builtin.is_none() {
+                    let part_li = node_list_parts(arena, tn.name);
+                    let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
+                    resolve_enum(&ref_li)
+                  } else {
+                    None
+                  };
+                  (base, elem, enum_type_oid)
                 }
-                _ => (SqlType::Text, None),
+                _ => (SqlType::Text, None, None),
               }
             } else {
-              resolve_type_and_elem(extract_add_col_type(&lower, &col_name))
+              let (base, elem) = resolve_type_and_elem(extract_add_col_type(&lower, &col_name));
+              (base, elem, None)
             };
           let mut meta = ColumnMeta::new(next_col_id, &col_name, ty);
           if let Some(elem) = elem_type {
             meta = meta.with_elem_type(elem);
           }
+          meta.enum_type_oid = enum_type_oid;
           meta.not_null = lower.contains("not null");
           embed.meta.column_li.push(meta);
         }
@@ -1733,6 +2508,53 @@ fn exec_alter_table(
     }
     embed.meta.table_version = embed.meta.table_version.saturating_add(1);
   }
+  Ok(())
+}
+
+#[inline(never)]
+fn alter_table_set_schema(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  src_schema: SchemaId,
+  table_name: &str,
+  dst_schema_name: &str,
+) -> PgResult<()> {
+  let mut dir = engine.dir.borrow_mut();
+  let dst_schema = dir
+    .schema(auth.tenant_id, auth.db_id, dst_schema_name)
+    .map(|schema| schema.schema_id)
+    .ok_or_else(|| {
+      PgDiag::new(
+        "3F000",
+        format!("schema \"{dst_schema_name}\" does not exist"),
+      )
+    })?;
+  if dst_schema == src_schema {
+    return Ok(());
+  }
+  if dir
+    .table_in(auth.tenant_id, auth.db_id, dst_schema, table_name)
+    .is_some()
+  {
+    return Err(PgDiag::new(
+      "42P07",
+      format!("relation \"{table_name}\" already exists in schema \"{dst_schema_name}\""),
+    ));
+  }
+  dir
+    .move_table(
+      auth.tenant_id,
+      auth.db_id,
+      src_schema,
+      table_name,
+      dst_schema,
+    )
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation \"{table_name}\" does not exist"),
+      )
+    })?;
   Ok(())
 }
 
@@ -1881,31 +2703,47 @@ fn exec_drop(
   auth: &SessionAuth,
   arena: &AstArena<'_>,
   drop: &anydb_parser::DropStmt,
+  search_li: &[String],
 ) -> PgResult<()> {
-  let name_li: Vec<String> = arena
+  let part_li: Vec<Vec<String>> = arena
     .list_slice(drop.name_li)
     .iter()
-    .filter_map(|id| node_name(arena, *id))
+    .map(|id| node_id_parts(arena, *id))
+    .collect();
+  let name_li: Vec<String> = part_li
+    .iter()
+    .map(|parts| parts.last().cloned().unwrap_or_default())
     .collect();
   match drop.kind {
     DropKind::Table => {
-      for name in name_li {
-        if sysview_relation(&name).is_some() {
+      for (parts, name) in part_li.iter().zip(&name_li) {
+        if sysview_relation(name).is_some() {
           return Err(PgDiag::new(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
             "cannot drop a system or billing view",
           ));
         }
-        if !drop_one_table(engine, auth, &name) && !drop.if_exists {
+        let resolved = resolve_object_schema(engine, auth, parts, search_li, |schema_id, name| {
+          engine
+            .dir
+            .borrow()
+            .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+            .is_some()
+        });
+        let Some((schema_id, table_name)) = resolved else {
+          if drop.if_exists {
+            continue;
+          }
           return Err(PgDiag::new(
             SQLSTATE_UNDEFINED_TABLE,
             format!("table \"{name}\" does not exist"),
           ));
-        }
-        for child_name in engine.tier2.drop_partition_scheme(&name) {
+        };
+        let _ = drop_one_table_in(engine, auth, schema_id, &table_name);
+        for child_name in engine.tier2.drop_partition_scheme(&table_name) {
           let _ = drop_one_table(engine, auth, &child_name);
         }
-        engine.tier2.detach_partition_child(&name);
+        engine.tier2.detach_partition_child(&table_name);
       }
     }
     DropKind::Index => {
@@ -1942,24 +2780,43 @@ fn exec_drop(
       }
     }
     DropKind::View | DropKind::MaterializedView => {
-      for name in name_li {
-        let removed = engine
-          .dir
-          .borrow_mut()
-          .drop_view(auth.tenant_id, auth.db_id, &name);
+      for (parts, name) in part_li.iter().zip(&name_li) {
+        let resolved = resolve_object_schema(engine, auth, parts, search_li, |schema_id, name| {
+          engine
+            .dir
+            .borrow()
+            .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+            .is_some()
+        });
+        let Some((schema_id, view_name)) = resolved else {
+          if drop.if_exists {
+            continue;
+          }
+          return Err(PgDiag::new(
+            SQLSTATE_UNDEFINED_TABLE,
+            format!("view \"{name}\" does not exist"),
+          ));
+        };
+        let removed =
+          engine
+            .dir
+            .borrow_mut()
+            .drop_view_in(auth.tenant_id, auth.db_id, schema_id, &view_name);
         match removed {
           Some(entry) => {
             if let Some(backing_id) = entry.backing_table {
-              let bname = engine
+              let backing = engine
                 .dir
                 .borrow()
                 .table_by_id(auth.tenant_id, auth.db_id, backing_id)
-                .map(|e| e.meta.name.as_str().to_owned());
-              if let Some(bname) = bname {
-                engine
-                  .dir
-                  .borrow_mut()
-                  .drop_table(auth.tenant_id, auth.db_id, &bname);
+                .map(|e| (e.meta.schema_id, e.meta.name.as_str().to_owned()));
+              if let Some((schema_id, bname)) = backing {
+                engine.dir.borrow_mut().drop_table_in(
+                  auth.tenant_id,
+                  auth.db_id,
+                  schema_id,
+                  &bname,
+                );
               }
             }
           }
@@ -1974,19 +2831,39 @@ fn exec_drop(
       }
     }
     DropKind::Sequence => {
-      for name in name_li {
-        if engine
-          .dir
-          .borrow_mut()
-          .drop_sequence(auth.tenant_id, auth.db_id, &name)
-          .is_none()
-          && !drop.if_exists
-        {
+      for (parts, name) in part_li.iter().zip(&name_li) {
+        let resolved = resolve_object_schema(engine, auth, parts, search_li, |schema_id, name| {
+          engine
+            .dir
+            .borrow()
+            .sequence_in(auth.tenant_id, auth.db_id, schema_id, name)
+            .is_some()
+        });
+        let Some((schema_id, seq_name)) = resolved else {
+          if drop.if_exists {
+            continue;
+          }
           return Err(PgDiag::new(
             SQLSTATE_UNDEFINED_TABLE,
             format!("sequence \"{name}\" does not exist"),
           ));
-        }
+        };
+        let _ = engine.dir.borrow_mut().drop_sequence_in(
+          auth.tenant_id,
+          auth.db_id,
+          schema_id,
+          &seq_name,
+        );
+      }
+    }
+    DropKind::Schema => {
+      for name in &name_li {
+        drop_schema(engine, auth, name, drop)?;
+      }
+    }
+    DropKind::Type | DropKind::Domain => {
+      for (parts, name) in part_li.iter().zip(&name_li) {
+        drop_enum_type(engine, auth, parts, search_li, name, drop)?;
       }
     }
     DropKind::Publication => {
@@ -2068,20 +2945,32 @@ async fn exec_truncate(
   txn: Option<Rc<Mutex<SqlTxn>>>,
   arena: &AstArena<'_>,
   trunc: &anydb_parser::TruncateStmt,
+  search_li: &[String],
 ) -> PgResult<()> {
   let Some(txn_rc) = txn else {
     return Err(internal("transaction missing for TRUNCATE"));
   };
   let mut target_meta_li = Vec::new();
   for id in arena.list_slice(trunc.table_li) {
-    let Some(tname) = node_name(arena, *id) else {
+    let parts = node_id_parts(arena, *id);
+    let Some(tname) = parts.last().cloned() else {
       continue;
     };
-    let meta = engine
-      .dir
-      .borrow()
-      .table(auth.tenant_id, auth.db_id, &tname)
-      .map(|e| e.meta.clone())
+    let resolved = resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
+      engine
+        .dir
+        .borrow()
+        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_some()
+    });
+    let meta = resolved
+      .and_then(|(schema_id, name)| {
+        engine
+          .dir
+          .borrow()
+          .table_in(auth.tenant_id, auth.db_id, schema_id, &name)
+          .map(|e| e.meta.clone())
+      })
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
@@ -2128,12 +3017,17 @@ struct ParsedTable {
   fk_li: Vec<ForeignKey>,
 }
 
-fn parse_table_def(
+#[inline(never)]
+fn parse_table_def<F>(
   arena: &AstArena<'_>,
   def: &TableDef,
   sql: &str,
   plugin_reg: &PluginRegistry,
-) -> PgResult<ParsedTable> {
+  enum_oid: F,
+) -> PgResult<ParsedTable>
+where
+  F: Fn(&[&str]) -> Option<u32>,
+{
   let table_name = node_list_name(arena, def.name)?;
   let mut column_li: Vec<ColumnMeta> = Vec::new();
   let mut constraint_li: Vec<ConstraintMeta> = Vec::new();
@@ -2147,14 +3041,25 @@ fn parse_table_def(
     match arena.node(*id) {
       Node::Column(column) => {
         let col_id = ColId::new(u32::try_from(column_li.len() + 1).unwrap_or(u32::MAX));
-        let (ty, elem_type, serial) = match arena.node(column.type_name) {
-          Node::Type(type_name) => column_type(arena, type_name, Some(plugin_reg)),
-          _ => (SqlType::Text, None, false),
+        let (ty, elem_type, serial, enum_type_oid) = match arena.node(column.type_name) {
+          Node::Type(type_name) => {
+            let (ty, elem, serial) = column_type(arena, type_name, Some(plugin_reg));
+            let enum_type_oid = if type_name.builtin.is_none() {
+              let part_li = node_list_parts(arena, type_name.name);
+              let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
+              enum_oid(&ref_li)
+            } else {
+              None
+            };
+            (ty, elem, serial, enum_type_oid)
+          }
+          _ => (SqlType::Text, None, false, None),
         };
         let mut meta = ColumnMeta::new(col_id, column.name.name.as_str(), ty);
         if let Some(elem) = elem_type {
           meta = meta.with_elem_type(elem);
         }
+        meta.enum_type_oid = enum_type_oid;
         let mut identity = serial;
         let mut primary = false;
         for constraint_id in arena.list_slice(column.constraint_li) {
@@ -2592,6 +3497,29 @@ fn drop_one_table(engine: &EngineCtx, auth: &SessionAuth, name: &str) -> bool {
   else {
     return false;
   };
+  drop_table_storage(engine, auth, embed)
+}
+
+#[inline(never)]
+fn drop_one_table_in(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  schema_id: SchemaId,
+  name: &str,
+) -> bool {
+  let Some(embed) =
+    engine
+      .dir
+      .borrow_mut()
+      .drop_table_in(auth.tenant_id, auth.db_id, schema_id, name)
+  else {
+    return false;
+  };
+  drop_table_storage(engine, auth, embed)
+}
+
+#[inline(never)]
+fn drop_table_storage(engine: &EngineCtx, auth: &SessionAuth, embed: EmbedTable) -> bool {
   engine.tier2.drop_table_gin(embed.meta.table_id.get());
   engine.tier2.drop_table_hnsw(embed.meta.table_id.get());
   engine.tier2.drop_policy(embed.meta.table_id.get(), None);

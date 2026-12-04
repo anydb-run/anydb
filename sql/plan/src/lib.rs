@@ -15,6 +15,7 @@ pub mod ir;
 mod ir_binder;
 pub mod opt;
 
+pub use anydb_catalog::{EnumLabelMeta, EnumTypeMeta};
 pub use catalog::{
   BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
   BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, CatalogSnapshotView, CatalogView,

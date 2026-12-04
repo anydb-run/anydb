@@ -36,10 +36,14 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 use itoa::Buffer;
 
-use super::exec_bridge::{
-  BridgeCtx, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
-  expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li, from_row_image, handle_col,
-  internal, pk_col_li, row_handle_for_insert, select_dml_secondary_index, store_diag, to_row_image,
+use super::{
+  exec_bridge::{
+    BridgeCtx, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
+    expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li, from_row_image, handle_col,
+    internal, pk_col_li, row_handle_for_insert, select_dml_secondary_index, store_diag,
+    to_row_image,
+  },
+  util,
 };
 use crate::{
   engine::EngineCtx,
@@ -174,6 +178,7 @@ pub(crate) async fn build_pl_host(
   auth: &SessionAuth,
   txn: &mut SqlTxn,
   full_snapshot: bool,
+  guc: &HashMap<String, String>,
 ) -> PgResult<PlSessionHost> {
   let catalog_db = engine
     .catalog
@@ -194,12 +199,15 @@ pub(crate) async fn build_pl_host(
       max_conn: 0,
     });
   let catalog = engine.build_catalog_snapshot(auth.tenant_id, auth.db_id, catalog_db, auth.role_id);
+  let search_li = util::effective_search_path(Some(guc));
+  let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let bind_ctx = BindContext::new(
     auth.tenant_id,
     auth.db_id,
     auth.db_name.as_str(),
     auth.role_name.as_str(),
-  );
+  )
+  .with_search_path(&path_ref_li);
   let role_ctx = RoleContext {
     role_id: auth.role_id,
     is_superuser: auth.is_superuser,
@@ -330,7 +338,16 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
   let need_pl_session = has_triggers || has_checks || has_generated;
   let mut pl_host = if need_pl_session {
-    Some(build_pl_host(bridge.engine, bridge.auth, &mut txn, has_triggers).await?)
+    Some(
+      build_pl_host(
+        bridge.engine,
+        bridge.auth,
+        &mut txn,
+        has_triggers,
+        bridge.guc,
+      )
+      .await?,
+    )
   } else {
     None
   };
@@ -371,7 +388,8 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     || table
       .constraint_li
       .iter()
-      .any(|c| c.kind == ConstraintKind::NotNull);
+      .any(|c| c.kind == ConstraintKind::NotNull)
+    || table.column_li.iter().any(|c| c.enum_type_oid.is_some());
   let col_pos_li = if has_gin {
     col_pos_map(&table)
   } else {
@@ -1118,7 +1136,16 @@ async fn run_update(
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
   let need_pl_session = has_triggers || has_checks || has_generated;
   let mut pl_host = if need_pl_session {
-    Some(build_pl_host(bridge.engine, bridge.auth, &mut txn, has_triggers).await?)
+    Some(
+      build_pl_host(
+        bridge.engine,
+        bridge.auth,
+        &mut txn,
+        has_triggers,
+        bridge.guc,
+      )
+      .await?,
+    )
   } else {
     None
   };
@@ -1153,7 +1180,8 @@ async fn run_update(
     || table
       .constraint_li
       .iter()
-      .any(|c| c.kind == ConstraintKind::NotNull);
+      .any(|c| c.kind == ConstraintKind::NotNull)
+    || table.column_li.iter().any(|c| c.enum_type_oid.is_some());
   let col_pos_li = if has_gin {
     col_pos_map(&table)
   } else {
@@ -1439,7 +1467,7 @@ async fn run_delete(
   let has_triggers = needs_pl_host(bridge.engine, &table);
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
   let mut pl_host = if has_triggers {
-    Some(build_pl_host(bridge.engine, bridge.auth, &mut txn, true).await?)
+    Some(build_pl_host(bridge.engine, bridge.auth, &mut txn, true, bridge.guc).await?)
   } else {
     None
   };
@@ -1639,7 +1667,8 @@ async fn run_merge(
 
   let mut txn = bridge.txn.lock().await;
   let need_host = needs_pl_host(bridge.engine, &table);
-  let mut pl_host = build_pl_host(bridge.engine, bridge.auth, &mut txn, need_host).await?;
+  let mut pl_host =
+    build_pl_host(bridge.engine, bridge.auth, &mut txn, need_host, bridge.guc).await?;
   let target_pair_li = store
     .scan(&mut txn, None, None, SCAN_LIMIT, &projection)
     .await
@@ -2276,6 +2305,8 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
     mut pl_host,
     txn,
   } = args;
+  // 0. User-defined enum labels.
+  validate_enum_row(bridge, table, row)?;
   // 1. NOT NULL columns and explicit NOT NULL constraints.
   for col in &table.column_li {
     if col.dropped || !col.not_null {
@@ -2411,6 +2442,60 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
     }
   }
 
+  Ok(())
+}
+
+/// Rejects a label missing from one user-defined enum type.
+fn check_enum_label(item: &anydb_catalog::EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
+  match value {
+    OwnedDatum::Text(text) => {
+      if !item.has_label(text.as_str()) {
+        return Err(PgDiag::new(
+          "22P02",
+          format!(
+            "invalid input value for enum {}: \"{}\"",
+            item.name.as_str(),
+            text.as_str()
+          ),
+        ));
+      }
+      Ok(())
+    }
+    OwnedDatum::Array(array) => {
+      let raw = array.as_ref();
+      for index in 0..raw.len() {
+        let element = raw.get_owned(index).unwrap_or(OwnedDatum::Null);
+        check_enum_label(item, &element)?;
+      }
+      Ok(())
+    }
+    _ => Ok(()),
+  }
+}
+
+/// Validates every enum-typed column of one row.
+fn validate_enum_row(
+  bridge: &BridgeCtx<'_>,
+  table: &TableMeta,
+  row: &[(ColId, OwnedDatum)],
+) -> PgResult<()> {
+  if !table
+    .column_li
+    .iter()
+    .any(|col| col.enum_type_oid.is_some())
+  {
+    return Ok(());
+  }
+  let dir = bridge.engine.dir.borrow();
+  for col in &table.column_li {
+    let Some(oid) = col.enum_type_oid else {
+      continue;
+    };
+    let Some(item) = dir.enum_by_oid(bridge.auth.tenant_id, bridge.auth.db_id, oid) else {
+      continue;
+    };
+    check_enum_label(item, &row_value(row, col.col_id))?;
+  }
   Ok(())
 }
 

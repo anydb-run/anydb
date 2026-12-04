@@ -6,7 +6,7 @@ use anydb_base::{
   ColId, DatabaseId, Oid, RoleId, SchemaId, ScopeId, SqlType, StorageEpoch, StorageTier, TableId,
   TenantId, TierPolicy, TierWritePolicy, Tso,
 };
-use anydb_catalog::TableMeta;
+use anydb_catalog::{EnumLabelMeta, EnumTypeMeta, TableMeta};
 use anydb_fts::{
   fts::TsConfig,
   rls::{PolicyCmd, RlsExpr, RlsPolicy, RlsPred},
@@ -15,7 +15,7 @@ use anydb_parser::PolicyCommand;
 use anydb_partition::{
   BoundValue, FloatKey, PartBound, PartValue, PartitionMeta, PartitionStrategy,
 };
-use anydb_plan::{ForeignKey, PolicyMeta, SequenceMeta, ViewColumn, ViewMeta};
+use anydb_plan::{ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta};
 use anydb_trigger::{Enable, Event, EventSet, Level, Timing, TransitionName, TriggerMeta};
 use hipstr::LocalHipStr;
 
@@ -31,18 +31,24 @@ use crate::{
 
 const MAGIC: [u8; 4] = *b"PGEM";
 const VERSION_V1: u8 = 1;
-const VERSION: u8 = 2;
+/// Version adding the extension and C-function tables.
+const VERSION_V2: u8 = 2;
+/// Version adding schemas and user-defined enum types.
+const VERSION: u8 = 3;
 
 /// Full persistent metadata image stored under `SYS_META_EMBED`.
 pub(crate) struct EmbedMetaImage {
   pub next_table_seq: u64,
+  pub next_schema_id: u64,
   pub next_view_id: u32,
   pub next_sequence_oid: u32,
   pub tenant_li: Vec<(String, TenantId)>,
   pub db_li: Vec<(TenantId, String, DatabaseId)>,
+  pub schema_li: Vec<(TenantId, DatabaseId, SchemaMeta)>,
   pub table_li: Vec<(TenantId, DatabaseId, String, EmbedTable)>,
   pub view_li: Vec<(TenantId, DatabaseId, ViewEntry)>,
   pub sequence_li: Vec<(TenantId, DatabaseId, SequenceEntry)>,
+  pub enum_li: Vec<(TenantId, DatabaseId, EnumTypeMeta)>,
   pub publication_li: Vec<(TenantId, DatabaseId, PublicationEntry)>,
   pub subscription_li: Vec<(TenantId, DatabaseId, SubscriptionEntry)>,
   pub tier2: Tier2Snapshot,
@@ -60,25 +66,31 @@ impl EmbedMetaImage {
     c_func_li: Vec<PersistedCFunc>,
   ) -> Self {
     let DirExport {
+      next_schema_id,
       next_view_id,
       next_sequence_oid,
       tenant_li,
       db_li,
+      schema_li,
       table_li,
       view_li,
       sequence_li,
+      enum_li,
       publication_li,
       subscription_li,
     } = dir.export_all();
     Self {
       next_table_seq,
+      next_schema_id,
       next_view_id,
       next_sequence_oid,
       tenant_li,
       db_li,
+      schema_li,
       table_li,
       view_li,
       sequence_li,
+      enum_li,
       publication_li,
       subscription_li,
       tier2,
@@ -194,6 +206,19 @@ impl EmbedMetaImage {
       put_bool(&mut w, cf.strict);
       w.push(cf.volatility);
     }
+    put_u64(&mut w, self.next_schema_id);
+    put_len(&mut w, self.schema_li.len());
+    for (tid, db_id, schema) in &self.schema_li {
+      put_u64(&mut w, tid.get());
+      put_u64(&mut w, db_id.get());
+      encode_schema_meta(&mut w, schema);
+    }
+    put_len(&mut w, self.enum_li.len());
+    for (tid, db_id, item) in &self.enum_li {
+      put_u64(&mut w, tid.get());
+      put_u64(&mut w, db_id.get());
+      encode_enum_meta(&mut w, item);
+    }
     Ok(w)
   }
 
@@ -205,7 +230,7 @@ impl EmbedMetaImage {
       return Err(corrupt("embed meta magic mismatch"));
     }
     let version = r.u8()?;
-    if version != VERSION && version != VERSION_V1 {
+    if !(VERSION_V1..=VERSION).contains(&version) {
       return Err(corrupt("unsupported embed meta version"));
     }
     let next_table_seq = r.u64()?;
@@ -336,7 +361,7 @@ impl EmbedMetaImage {
     }
 
     let tier2 = decode_tier2(&mut r)?;
-    let (extension_li, c_func_li) = if version >= VERSION {
+    let (extension_li, c_func_li) = if version >= VERSION_V2 {
       let ext_cnt = r.len()?;
       let mut ext_li = Vec::with_capacity(ext_cnt);
       for _ in 0..ext_cnt {
@@ -379,15 +404,38 @@ impl EmbedMetaImage {
     } else {
       (Vec::new(), Vec::new())
     };
+    let (next_schema_id, schema_li, enum_li) = if version >= VERSION {
+      let next_schema_id = r.u64()?;
+      let schema_cnt = r.len()?;
+      let mut schema_li = Vec::with_capacity(schema_cnt);
+      for _ in 0..schema_cnt {
+        let tid = TenantId::new(r.u64()?);
+        let db_id = DatabaseId::new(r.u64()?);
+        schema_li.push((tid, db_id, decode_schema_meta(&mut r)?));
+      }
+      let enum_cnt = r.len()?;
+      let mut enum_li = Vec::with_capacity(enum_cnt);
+      for _ in 0..enum_cnt {
+        let tid = TenantId::new(r.u64()?);
+        let db_id = DatabaseId::new(r.u64()?);
+        enum_li.push((tid, db_id, decode_enum_meta(&mut r)?));
+      }
+      (next_schema_id, schema_li, enum_li)
+    } else {
+      (2, Vec::new(), Vec::new())
+    };
     Ok(Self {
       next_table_seq,
+      next_schema_id,
       next_view_id,
       next_sequence_oid,
       tenant_li,
       db_li,
+      schema_li,
       table_li,
       view_li,
       sequence_li,
+      enum_li,
       publication_li,
       subscription_li,
       tier2,
@@ -531,6 +579,62 @@ fn decode_view_entry(r: &mut Reader<'_>) -> Result<ViewEntry> {
     query_sql,
     materialized,
     backing_table,
+  })
+}
+
+fn encode_schema_meta(w: &mut Vec<u8>, schema: &SchemaMeta) {
+  put_u64(w, schema.schema_id.get());
+  put_u64(w, schema.db_id.get());
+  put_str(w, schema.name.as_str());
+  put_u64(w, schema.owner_role_id.get());
+}
+
+fn decode_schema_meta(r: &mut Reader<'_>) -> Result<SchemaMeta> {
+  let schema_id = SchemaId::new(r.u64()?);
+  let db_id = DatabaseId::new(r.u64()?);
+  let name = r.hip()?;
+  let owner_role_id = RoleId::new(r.u64()?);
+  Ok(SchemaMeta {
+    schema_id,
+    db_id,
+    name,
+    owner_role_id,
+  })
+}
+
+fn encode_enum_meta(w: &mut Vec<u8>, item: &EnumTypeMeta) {
+  put_u32(w, item.pg_oid);
+  put_u32(w, item.array_oid);
+  put_u64(w, item.schema_id.get());
+  put_str(w, item.name.as_str());
+  put_len(w, item.label_li.len());
+  for label in &item.label_li {
+    put_str(w, label.name.as_str());
+    put_u32(w, label.pg_oid);
+    put_u32(w, label.sort_order.to_bits());
+  }
+}
+
+fn decode_enum_meta(r: &mut Reader<'_>) -> Result<EnumTypeMeta> {
+  let pg_oid = r.u32()?;
+  let array_oid = r.u32()?;
+  let schema_id = SchemaId::new(r.u64()?);
+  let name = r.hip()?;
+  let label_cnt = r.len()?;
+  let mut label_li = Vec::with_capacity(label_cnt);
+  for _ in 0..label_cnt {
+    label_li.push(EnumLabelMeta {
+      name: r.hip()?,
+      pg_oid: r.u32()?,
+      sort_order: f32::from_bits(r.u32()?),
+    });
+  }
+  Ok(EnumTypeMeta {
+    pg_oid,
+    array_oid,
+    schema_id,
+    name,
+    label_li,
   })
 }
 

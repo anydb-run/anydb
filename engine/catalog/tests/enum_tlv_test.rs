@@ -1,0 +1,85 @@
+//! Backward-compatible `FORMAT_V7` enum OID TLV record.
+
+use std::error;
+
+use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy};
+use anydb_catalog::{
+  ColumnMeta, EnumOidExt, OBJ_HEADER_LEN, ReplicaIdentity, TableExt, TableExtList, TableMeta,
+};
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn table(enum_oid: Option<u32>) -> TableMeta {
+  let mut plain = ColumnMeta::new(ColId::new(1), "id", SqlType::Int8);
+  plain.not_null = true;
+  let mut tagged = ColumnMeta::new(ColId::new(2), "m", SqlType::Text);
+  tagged.enum_type_oid = enum_oid;
+  TableMeta {
+    tenant_id: TenantId::new(1),
+    db_id: DatabaseId::new(1),
+    schema_id: SchemaId::new(1),
+    table_id: TableId::new(7),
+    name: "t".into(),
+    pg_oid: 20_000,
+    phys_table_id: 1_031,
+    scope_id: None,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 3,
+    column_li: vec![plain, tagged],
+    constraint_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+#[test]
+fn enum_oid_round_trips_through_the_v7_tlv_trailer() -> TestResult {
+  let meta = table(Some(40_001));
+  let raw = meta.encode(9)?;
+  assert_eq!(raw[OBJ_HEADER_LEN], 7);
+  let (decoded, ext_li) = TableMeta::decode_with_ext(&raw)?;
+  assert_eq!(decoded, meta);
+  assert_eq!(
+    decoded.column_li[1].enum_type_oid,
+    Some(40_001),
+    "enum binding must survive the TLV record"
+  );
+  assert_eq!(
+    ext_li.enum_oid(),
+    Some(&EnumOidExt {
+      entry_li: vec![(ColId::new(2), 40_001)],
+    })
+  );
+  Ok(())
+}
+
+#[test]
+fn a_table_without_enums_keeps_the_v5_body() -> TestResult {
+  let meta = table(None);
+  let raw = meta.encode(9)?;
+  assert_eq!(raw[OBJ_HEADER_LEN], 5);
+  assert_eq!(TableMeta::decode(&raw)?, meta);
+  Ok(())
+}
+
+#[test]
+fn caller_extensions_and_enum_bindings_share_one_trailer() -> TestResult {
+  let meta = table(Some(40_002));
+  let ext_li = TableExtList::new(vec![TableExt::Pg(anydb_catalog::PgTableExt {
+    reloption_raw: Vec::new(),
+    toast_rel_id: 12,
+  })]);
+  let raw = meta.encode_with_ext(4, &ext_li)?;
+  assert_eq!(raw[OBJ_HEADER_LEN], 7);
+  let (decoded, decoded_ext) = TableMeta::decode_with_ext(&raw)?;
+  assert_eq!(decoded.column_li[1].enum_type_oid, Some(40_002));
+  assert_eq!(decoded_ext.pg().map(|ext| ext.toast_rel_id), Some(12));
+  assert!(decoded_ext.enum_oid().is_some());
+  Ok(())
+}
