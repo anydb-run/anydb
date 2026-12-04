@@ -1519,7 +1519,7 @@ impl<C: CatalogView> Binder<'_, C> {
         if self.is_enum_type(&part_li) {
           // User-defined enums keep the `text` wire representation.
           return Ok(if *array_dim > 0 {
-            SqlType::AnyArray
+            SqlType::Text.array_of()
           } else {
             SqlType::Text
           });
@@ -1533,7 +1533,7 @@ impl<C: CatalogView> Binder<'_, C> {
     if *array_dim > 0 {
       return Ok(match base {
         SqlType::AclItem => SqlType::Text,
-        _ => SqlType::AnyArray,
+        _ => base.array_of(),
       });
     }
     Ok(base)
@@ -1656,7 +1656,67 @@ impl<C: CatalogView> Binder<'_, C> {
         func = FuncId::TimestampToTz;
         signature = func.signature();
       }
+      // PostgreSQL resolves every `greatest`/`least` argument to one common
+      // supertype before comparing, so the runtime never mixes widths.
+      let mut extremum_ty = SqlType::Unknown;
       match func {
+        FuncId::Greatest | FuncId::Least if !arg_id_li.is_empty() => {
+          let mut common = SqlType::Unknown;
+          let mut merged = true;
+          for &expr in &arg_id_li {
+            match common_type(common, self.ty_of(expr).sql_type) {
+              Ok(next) => common = next,
+              Err(_) => {
+                merged = false;
+                break;
+              }
+            }
+          }
+          if !merged {
+            // A text literal can only join the other side through an explicit
+            // cast, which `unify_pair` already applies.
+            let mut acc = arg_id_li[0];
+            for slot in arg_id_li.iter_mut().skip(1) {
+              let (left, right, ty) = self.unify_pair(acc, *slot, CastContext::Implicit, None)?;
+              *slot = right;
+              acc = left;
+              common = ty;
+            }
+            arg_id_li[0] = acc;
+          }
+          // PostgreSQL types an unadorned decimal literal as `numeric`, while
+          // our parser tags it `float8`. When such a literal meets an integer
+          // or numeric argument, keep PostgreSQL's `numeric` common type so
+          // the later explicit cast truncates instead of rounding.
+          if common == SqlType::Float8
+            && arg_id_li.iter().any(|expr| self.is_float_literal(*expr))
+            && arg_id_li.iter().any(|expr| {
+              let ty = self.ty_of(*expr).sql_type;
+              ty != SqlType::Unknown && !matches!(ty, SqlType::Float4 | SqlType::Float8)
+            })
+            && arg_id_li.iter().all(|expr| {
+              !matches!(
+                self.ty_of(*expr).sql_type,
+                SqlType::Float4 | SqlType::Float8
+              ) || self.is_float_literal(*expr)
+            })
+          {
+            common = SqlType::Numeric;
+          }
+          if common != SqlType::Unknown {
+            for expr in &mut arg_id_li {
+              let context = if self.is_text_literal(*expr) {
+                CastContext::Explicit
+              } else if common == SqlType::Numeric && self.is_float_literal(*expr) {
+                CastContext::Assignment
+              } else {
+                CastContext::Implicit
+              };
+              *expr = self.cast_expr(*expr, common, context)?;
+            }
+          }
+          extremum_ty = common;
+        }
         FuncId::Abs => {
           if let Some(arg) = arg_id_li.first_mut() {
             *arg = self.coerce_numeric(*arg)?;
@@ -1721,12 +1781,16 @@ impl<C: CatalogView> Binder<'_, C> {
         // into a real array so subscripts behave like any other array.
         SqlType::AnyArray
       } else if matches!(func, FuncId::Greatest | FuncId::Least) {
-        // The result follows the first non-unknown argument type.
-        arg_id_li
-          .iter()
-          .map(|expr| self.ty_of(*expr).sql_type)
-          .find(|ty| *ty != SqlType::Unknown)
-          .unwrap_or(SqlType::Text)
+        // The result follows the common supertype of every argument.
+        if extremum_ty != SqlType::Unknown {
+          extremum_ty
+        } else {
+          arg_id_li
+            .iter()
+            .map(|expr| self.ty_of(*expr).sql_type)
+            .find(|ty| *ty != SqlType::Unknown)
+            .unwrap_or(SqlType::Text)
+        }
       } else if is_any(signature.ret) {
         arg_id_li
           .first()

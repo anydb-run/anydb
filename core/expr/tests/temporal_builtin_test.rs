@@ -97,6 +97,33 @@ fn time_plus_interval_wraps_within_one_day() -> Result<(), Error> {
 }
 
 #[test]
+fn interval_addition_accepts_date_and_time_as_the_left_operand() -> Result<(), Error> {
+  let node_li = [
+    ExprNode::Text("1 day"),
+    cast(0, SqlType::Interval),
+    ExprNode::Text("2020-01-02"),
+    cast(2, SqlType::Date),
+    binary(BinaryOp::Add, 1, 3),
+    ExprNode::Text("2020-01-03 00:00:00"),
+    cast(5, SqlType::Timestamp),
+  ];
+  assert_eq!(
+    eval(&node_li, &[], ExprId(4))?.as_datum(),
+    eval(&node_li, &[], ExprId(6))?.as_datum()
+  );
+
+  let mut time_li = vec![
+    ExprNode::Text("2 hours"),
+    cast(0, SqlType::Interval),
+    ExprNode::Text("23:00:00"),
+    cast(2, SqlType::Time),
+    binary(BinaryOp::Add, 1, 3),
+  ];
+  assert_eq!(eval_text(&mut time_li, 4)?, "01:00:00".to_string());
+  Ok(())
+}
+
+#[test]
 fn greatest_and_least_ignore_null_arguments() -> Result<(), Error> {
   let greatest = [
     ExprNode::Null,

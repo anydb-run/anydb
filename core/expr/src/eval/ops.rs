@@ -9,7 +9,10 @@ use core::{
   str::{FromStr, from_utf8},
 };
 
-use anydb_base::{Datum, JsonbDoc, JsonbRef, PgInterval, PgNumeric, SqlType};
+use anydb_base::{
+  Datum, JsonbDoc, JsonbRef, PgArrayBuilder, PgInterval, PgNumeric, SqlType,
+  parse_array_text_tokens,
+};
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
@@ -661,6 +664,9 @@ fn temporal_arithmetic(
     (Datum::Date(days), Datum::Interval(interval)) if add || sub => {
       Datum::Timestamp(interval_shift(date_to_timestamp(days)?, &interval, sign)?)
     }
+    (Datum::Interval(interval), Datum::Date(days)) if add => {
+      Datum::Timestamp(interval_shift(date_to_timestamp(days)?, &interval, 1)?)
+    }
     (Datum::Timestamp(stamp), Datum::Interval(interval)) if add || sub => {
       Datum::Timestamp(interval_shift(stamp, &interval, sign)?)
     }
@@ -668,13 +674,10 @@ fn temporal_arithmetic(
       Datum::Timestamp(interval_shift(stamp, &interval, 1)?)
     }
     (Datum::Time(micros), Datum::Interval(interval)) if add || sub => {
-      let delta =
-        i128::from(interval.micro) + i128::from(interval.day) * i128::from(MICROS_PER_DAY);
-      let total = i128::from(micros) + sign * delta;
-      Datum::Time(
-        i64::try_from(total.rem_euclid(i128::from(MICROS_PER_DAY)))
-          .map_err(|_| Error::NumericOutOfRange("time"))?,
-      )
+      Datum::Time(time_shift(micros, &interval, sign)?)
+    }
+    (Datum::Interval(interval), Datum::Time(micros)) if add => {
+      Datum::Time(time_shift(micros, &interval, 1)?)
     }
     (Datum::Interval(left), Datum::Interval(right)) if add || sub => {
       Datum::Interval(interval_combine(&left, &right, sign)?)
@@ -682,6 +685,14 @@ fn temporal_arithmetic(
     _ => return Ok(None),
   };
   Ok(Some(value))
+}
+
+/// Shifts a `time` value by an interval, wrapping inside one day.
+fn time_shift(micros: i64, interval: &PgInterval, sign: i128) -> Result<i64> {
+  let delta = i128::from(interval.micro) + i128::from(interval.day) * i128::from(MICROS_PER_DAY);
+  let total = i128::from(micros) + sign * delta;
+  i64::try_from(total.rem_euclid(i128::from(MICROS_PER_DAY)))
+    .map_err(|_| Error::NumericOutOfRange("time"))
 }
 
 /// Narrows a day count to `i32`.
@@ -1208,6 +1219,9 @@ pub(crate) fn cast_value<'a>(
       to: to.name(),
     });
   }
+  if to.is_array() {
+    return cast_to_array(value, to, ctx);
+  }
   if to.is_integer() {
     return cast_to_integer(value, to);
   }
@@ -1278,6 +1292,75 @@ pub(crate) fn cast_value<'a>(
       to: to.name(),
     }),
   }
+}
+
+/// Casts a PostgreSQL array text literal into a typed array.
+///
+/// Each element is decoded with the same cast rules as its scalar type, so
+/// `'{1,2,3}'::int2[]` and `'{2018-01-01}'::date[]` share one implementation.
+fn cast_to_array<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let elem_ty = to.array_element().ok_or(Error::InvalidCast {
+    from: type_name(value),
+    to: to.name(),
+  })?;
+  match value {
+    Datum::Array(arr) => {
+      if arr.elem_type() == elem_ty {
+        return Ok(value);
+      }
+      let ndim = arr.ndim();
+      let mut dim_li = Vec::with_capacity(ndim);
+      let mut lbound_li = Vec::with_capacity(ndim);
+      for index in 0..ndim {
+        dim_li.push(arr.dim_len(index).unwrap_or(0));
+        lbound_li.push(arr.lbound(index).unwrap_or(1));
+      }
+      let mut builder =
+        PgArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, arr.has_null(), 0)?;
+      for index in 0..arr.len() {
+        if arr.is_null(index) {
+          builder.push_null();
+          continue;
+        }
+        let owned = arr.get_owned(index).ok_or(Error::InvalidCast {
+          from: "anyarray",
+          to: to.name(),
+        })?;
+        let cast = cast_value(owned.as_datum(), elem_ty, ctx)?;
+        builder.push_datum(cast)?;
+      }
+      store_array(builder, ctx)
+    }
+    Datum::Text(raw) => {
+      let parsed = parse_array_text_tokens(raw)?;
+      let has_null = parsed.item_li.iter().any(Option::is_none);
+      let mut builder =
+        PgArrayBuilder::with_dim_li(elem_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;
+      for item in parsed.item_li {
+        match item {
+          None => builder.push_null(),
+          Some(raw_elem) => {
+            let cast = cast_value(Datum::Text(raw_elem.as_str()), elem_ty, ctx)?;
+            builder.push_datum(cast)?;
+          }
+        }
+      }
+      store_array(builder, ctx)
+    }
+    other => Err(Error::InvalidCast {
+      from: type_name(other),
+      to: to.name(),
+    }),
+  }
+}
+
+/// Copies a finished array builder into the expression arena.
+fn store_array<'a>(builder: PgArrayBuilder, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let built = builder.finish();
+  let stored = ctx
+    .alloc_array(built.as_bytes())
+    .ok_or(Error::InvalidArgument("corrupt array literal"))?;
+  Ok(Datum::Array(stored))
 }
 
 /// Builds a timestamp from microseconds, mapping failures to a range error.

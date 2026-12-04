@@ -116,6 +116,35 @@ fn greatest_and_least_accept_several_arguments() -> Result<(), Error> {
 }
 
 #[test]
+fn greatest_and_least_coerce_arguments_to_one_supertype() -> Result<(), Error> {
+  let plan = bind("SELECT greatest(1, 2.5), least(1, 2.5)")?;
+  assert_eq!(out_type(&plan, 0), Some(SqlType::Numeric));
+  assert_eq!(out_type(&plan, 1), Some(SqlType::Numeric));
+  let (start, end) =
+    func_call(&plan, FuncId::Greatest).ok_or_else(|| Error::Internal("missing greatest"))?;
+  for id in &plan.expr_arg_li[start as usize..end as usize] {
+    let ty = plan.expr_ty_li.get(id.index()).map(|item| item.sql_type);
+    assert_eq!(ty, Some(SqlType::Numeric));
+  }
+
+  let casted = bind("SELECT greatest(1, 2.5)::int")?;
+  assert_eq!(out_type(&casted, 0), Some(SqlType::Int4));
+
+  // An explicitly narrowed float argument keeps the float common type.
+  let narrowed = bind("SELECT greatest(1, 2.5, 3.5::float4)")?;
+  assert_eq!(out_type(&narrowed, 0), Some(SqlType::Float8));
+  Ok(())
+}
+
+#[test]
+fn typed_array_casts_keep_the_element_type() -> Result<(), Error> {
+  let plan = bind("SELECT '{1,2,3}'::int2[], '{}'::text[]")?;
+  assert_eq!(out_type(&plan, 0), Some(SqlType::Int2Array));
+  assert_eq!(out_type(&plan, 1), Some(SqlType::TextArray));
+  Ok(())
+}
+
+#[test]
 fn window_sum_widens_integer_inputs_to_int8() -> Result<(), Error> {
   let plan = bind("SELECT sum(v) OVER (ORDER BY id) FROM win")?;
   assert_eq!(out_type(&plan, 0), Some(SqlType::Int8));

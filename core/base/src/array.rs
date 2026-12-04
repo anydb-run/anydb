@@ -23,8 +23,9 @@ use core::{
 use hipstr::{LocalHipByt, LocalHipStr};
 use ihash::{HashSet, HashSetExt};
 use ipnet::IpNet;
-use jiff::Timestamp;
+use jiff::{Timestamp, fmt::strtime::BrokenDownTime};
 use uuid::Uuid;
+use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   datum::{Datum, OwnedDatum, PgInterval, write_date, write_time, write_time_tz},
@@ -1828,6 +1829,44 @@ fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
   }
 }
 
+/// Formats a floating-point element with PostgreSQL's special-value spelling.
+macro_rules! float_elem_text {
+  ($value:expr) => {{
+    let value = $value;
+    if value.is_nan() {
+      String::from("NaN")
+    } else if value.is_infinite() {
+      String::from(if value.is_sign_negative() {
+        "-Infinity"
+      } else {
+        "Infinity"
+      })
+    } else {
+      ZmijBuffer::new().format_finite(value).to_owned()
+    }
+  }};
+}
+
+/// Formats a UTC timestamp as PostgreSQL `timestamp` text.
+fn format_timestamp(stamp: Timestamp) -> String {
+  let mut out = String::new();
+  if BrokenDownTime::from(stamp)
+    .format("%Y-%m-%d %H:%M:%S%.6f", &mut out)
+    .is_err()
+  {
+    return out;
+  }
+  if let Some(dot) = out.find('.') {
+    while out.len() > dot + 1 && out.ends_with('0') {
+      out.pop();
+    }
+    if out.len() == dot + 1 {
+      out.truncate(dot);
+    }
+  }
+  out
+}
+
 fn format_owned_elem_text(datum: &OwnedDatum) -> String {
   match datum {
     OwnedDatum::Null => String::from("NULL"),
@@ -1842,8 +1881,8 @@ fn format_owned_elem_text(datum: &OwnedDatum) -> String {
     OwnedDatum::Uint8(v) => v.to_string(),
     OwnedDatum::Int128(v) => v.to_string(),
     OwnedDatum::Uint128(v) => v.to_string(),
-    OwnedDatum::Float4(v) => v.to_string(),
-    OwnedDatum::Float8(v) => v.to_string(),
+    OwnedDatum::Float4(v) => float_elem_text!(*v),
+    OwnedDatum::Float8(v) => float_elem_text!(*v),
     OwnedDatum::Text(v) => v.to_string(),
     OwnedDatum::Bytea(raw) => {
       const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1871,7 +1910,7 @@ fn format_owned_elem_text(datum: &OwnedDatum) -> String {
       let _ = write_time_tz(&mut out, *micro, *offset);
       out
     }
-    OwnedDatum::Timestamp(ts) => ts.to_string(),
+    OwnedDatum::Timestamp(ts) => format_timestamp(*ts),
     OwnedDatum::Interval(interval) => interval.to_string(),
     OwnedDatum::Oid(v) => v.to_string(),
     OwnedDatum::Jsonb(raw) => {
