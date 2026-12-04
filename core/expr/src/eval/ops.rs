@@ -14,7 +14,7 @@ use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
 use jiff::{
-  Timestamp,
+  Span, Timestamp,
   civil::{Date as CivilDate, DateTime as CivilDateTime, Time as CivilTime},
   tz::TimeZone,
 };
@@ -740,7 +740,7 @@ fn scaled_i64(value: i64, sign: i128) -> Result<i64> {
 
 /// Adds or subtracts a calendar interval in UTC.
 fn interval_shift(stamp: Timestamp, interval: &PgInterval, sign: i128) -> Result<Timestamp> {
-  let span = jiff::Span::new()
+  let span = Span::new()
     .months(i64::from(scaled_i32(interval.month, sign)?))
     .days(i64::from(scaled_i32(interval.day, sign)?))
     .microseconds(scaled_i64(interval.micro, sign)?);

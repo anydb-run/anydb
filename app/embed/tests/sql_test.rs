@@ -1579,7 +1579,10 @@ fn tuple_in_multi_point_get_and_decorrelation_work_end_to_end() -> TestResult {
     assert_eq!(corr_batch.row_li[0][1], Some(b"40".as_slice()));
     assert_eq!(corr_batch.row_li[0][2], Some(b"2".as_slice()));
     assert_eq!(corr_batch.row_li[0][3], Some(b"11".as_slice()));
-    assert_eq!(corr_batch.row_li[0][4], Some(b"20.0".as_slice()));
+    assert_eq!(
+      corr_batch.row_li[0][4],
+      Some(b"20.0000000000000000".as_slice())
+    );
     assert_eq!(corr_batch.row_li[1][1], None);
     assert_eq!(corr_batch.row_li[1][2], Some(b"0".as_slice()));
     assert_eq!(corr_batch.row_li[1][3], None);

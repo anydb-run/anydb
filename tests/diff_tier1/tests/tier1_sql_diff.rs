@@ -239,7 +239,10 @@ fn join_aggregate_window_cte_and_set_operation() -> TestResult {
        count(*) FILTER (WHERE id > 1) FROM t",
     )
     .await?;
-    assert_eq!(row, vec![vec!["3", "6", "2.0", "1", "3", "2"]]);
+    assert_eq!(
+      row,
+      vec![vec!["3", "6", "2.0000000000000000", "1", "3", "2"]]
+    );
 
     let (_, col, row) = run(
       &mut session,
