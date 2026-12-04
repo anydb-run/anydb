@@ -414,7 +414,14 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         if matches!(arg_li.first(), None | Some(FuncValue::Null)) {
           return Ok(FuncValue::Null);
         }
-        Ok(FuncValue::Text(self.ctx.session.user_name.clone()))
+        let oid = self.int_arg(arg_li, 0, "pg_get_userbyid")? as u32;
+        let name = self
+          .find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
+          .map_or_else(
+            || self.ctx.session.user_name.clone(),
+            |role| role.name.to_string(),
+          );
+        Ok(FuncValue::Text(name))
       }
       "aclexplode" => Ok(FuncValue::Text(String::from("{}"))),
       "pg_advisory_lock" => self.advisory(arg_li, false, true),

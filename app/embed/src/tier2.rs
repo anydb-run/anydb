@@ -1809,6 +1809,23 @@ impl Tier2State {
   pub fn trigger_cnt(&self, table_id: u64) -> usize {
     self.trigger_map.borrow().get(&table_id).map_or(0, Vec::len)
   }
+
+  /// Every registered trigger paired with its logical table id, in stable order.
+  pub fn trigger_snapshot_li(&self) -> Vec<(u64, TriggerMeta)> {
+    let mut out_li = Vec::new();
+    for (table_id, entry) in self.trigger_map.borrow().iter() {
+      for trigger in entry {
+        out_li.push((*table_id, trigger.clone()));
+      }
+    }
+    out_li.sort_by(|left, right| {
+      left
+        .0
+        .cmp(&right.0)
+        .then_with(|| left.1.name.as_str().cmp(right.1.name.as_str()))
+    });
+    out_li
+  }
 }
 
 /// Evaluates `to_tsvector(...) @@ <query_fn>(...)` in a simple query.

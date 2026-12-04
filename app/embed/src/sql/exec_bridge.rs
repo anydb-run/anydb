@@ -720,6 +720,11 @@ fn build_snapshot_source(
   }
   source
     .with_enum_li(catalog.enum_li.clone())
+    .with_role_li(catalog.role_li.clone())
+    .with_trigger_li(catalog.trigger_li.clone())
+    .with_publication_li(catalog.publication_li.clone())
+    .with_subscription_li(catalog.subscription_li.clone())
+    .with_replication_slot_li(catalog.replication_slot_li.clone())
     .with_extension_li(ext_meta_li)
     .with_available_extension_li(avail_meta_li)
     .with_routine_li(routine_li)

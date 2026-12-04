@@ -30,7 +30,11 @@ use anydb_plan::{
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
 use anydb_store::TableStore;
-use anydb_sysview::AdvisoryLockState;
+use anydb_sysview::{
+  AdvisoryLockState, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SubscriptionMeta,
+  TriggerMeta,
+};
+use anydb_trigger::{Event, Level, Timing};
 use hio::chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
@@ -1533,7 +1537,7 @@ impl EngineCtx {
       });
     }
     let enum_li: Vec<EnumTypeMeta> = dir.enum_li(tenant_id, db_id).cloned().collect();
-    let table_li = dir
+    let table_li: Vec<TableSnapshot> = dir
       .table_li(tenant_id, db_id)
       .map(|(_, table)| TableSnapshot {
         rls: table.meta.rls,
@@ -1551,6 +1555,97 @@ impl EngineCtx {
       .sequence_li(tenant_id, db_id)
       .map(|entry| entry.meta.clone())
       .collect();
+    let schema_for_id = |schema_id: SchemaId| -> String {
+      schema_li
+        .iter()
+        .find(|schema| schema.schema_id == schema_id)
+        .map_or_else(|| String::from("public"), |schema| schema.name.to_string())
+    };
+    let publication_li = dir
+      .publication_li(tenant_id, db_id)
+      .map(|entry| PublicationMeta {
+        oid: seed_oid(&format!("publication.{}", entry.name)),
+        name: entry.name.clone(),
+        owner_oid: owner_role_id.get() as u32,
+        all_tables: entry.all_table,
+        table_li: entry
+          .table_name_li
+          .iter()
+          .map(|name| {
+            let schema = dir.table(tenant_id, db_id, name).map_or_else(
+              || String::from("public"),
+              |table| schema_for_id(table.meta.schema_id),
+            );
+            PublicationTableMeta {
+              schema,
+              name: name.clone(),
+              attnames: None,
+              rowfilter: None,
+            }
+          })
+          .collect(),
+      })
+      .collect();
+    let subscription_li = dir
+      .subscription_li(tenant_id, db_id)
+      .map(|entry| SubscriptionMeta {
+        oid: seed_oid(&format!("subscription.{}", entry.name)),
+        name: entry.name.clone(),
+        owner_oid: owner_role_id.get() as u32,
+        enabled: entry.enabled,
+        slot_name: (!entry.slot_name.is_empty()).then(|| entry.slot_name.clone()),
+        conninfo: entry.conninfo.clone(),
+        pub_li: entry.pub_li.clone(),
+        binary: entry.binary,
+        active: entry.enabled && !entry.conninfo.trim().is_empty(),
+        worker_pid: 0,
+        received_lsn: 0,
+        latest_end_lsn: 0,
+      })
+      .collect();
+    let table_by_id: HashMap<u64, &TableSnapshot> = table_li
+      .iter()
+      .map(|table| (table.meta.table_id.get(), table))
+      .collect();
+    let trigger_li = self
+      .tier2
+      .trigger_snapshot_li()
+      .into_iter()
+      .filter_map(|(table_id, trigger)| {
+        let table = table_by_id.get(&table_id)?;
+        Some(TriggerMeta {
+          oid: seed_oid(&format!(
+            "trigger.{}.{}",
+            table.meta.pg_oid,
+            trigger.name.as_str()
+          )),
+          table_oid: table.meta.pg_oid,
+          function_oid: seed_oid(&format!("trigger_fn.{}", trigger.function.as_str())),
+          name: trigger.name.to_string(),
+          schema: schema_for_id(table.meta.schema_id),
+          table: table.meta.name.to_string(),
+          timing: match trigger.timing {
+            Timing::Before => 'B',
+            Timing::InsteadOf => 'I',
+            Timing::After => 'A',
+          },
+          for_each_row: trigger.level == Level::Row,
+          event_li: [
+            (Event::Insert, 'I'),
+            (Event::Update, 'U'),
+            (Event::Delete, 'D'),
+            (Event::Truncate, 'T'),
+          ]
+          .into_iter()
+          .filter_map(|(event, code)| trigger.event_set.has(event).then_some(code))
+          .collect(),
+          when_expr: trigger.when_expr.as_ref().map(ToString::to_string),
+          function: trigger.function.to_string(),
+          arg_li: trigger.arg_li.iter().map(ToString::to_string).collect(),
+          enabled: trigger.enable.as_char(),
+        })
+      })
+      .collect();
     EmbedCatalog {
       db_li: vec![db],
       schema_li,
@@ -1558,7 +1653,12 @@ impl EngineCtx {
       view_li,
       sequence_li,
       enum_li,
+      role_li: Vec::new(),
       role_member_li: Vec::new(),
+      trigger_li,
+      publication_li,
+      subscription_li,
+      replication_slot_li: Vec::new(),
       plugin_reg: Some(Rc::clone(&self.plugin_reg)),
       sql_func_li: self.tier2.sql_function_li(),
     }
@@ -1859,7 +1959,12 @@ pub(crate) struct EmbedCatalog {
   pub view_li: Vec<ViewMeta>,
   pub sequence_li: Vec<SequenceMeta>,
   pub enum_li: Vec<EnumTypeMeta>,
+  pub role_li: Vec<RoleMeta>,
   pub role_member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
+  pub trigger_li: Vec<TriggerMeta>,
+  pub publication_li: Vec<PublicationMeta>,
+  pub subscription_li: Vec<SubscriptionMeta>,
+  pub replication_slot_li: Vec<ReplicationSlotMeta>,
   pub plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
   pub sql_func_li: Vec<SqlRoutine>,
 }

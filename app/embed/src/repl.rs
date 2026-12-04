@@ -12,15 +12,15 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, EngineKind, TableId, TenantId, TimeoutBudget, Tso};
-use anydb_catalog::{Catalog, MetaStream, TableMeta, parse_obj_key};
+use anydb_base::{DatabaseId, EngineKind, TableId, TenantId, TimeoutBudget, Tso, strinc};
+use anydb_catalog::{Catalog, MetaStream, TableMeta, parse_obj_key, repl_slot_prefix};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
   CdcEvent, CdcOp, CdcSource, GcPd, GetReq, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient,
-  MockCluster, PdClient, ReadMode, TiKvClient,
+  MockCluster, PdClient, ReadMode, ScanReq, TiKvClient,
 };
-use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, Result};
+use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, Result, SlotState};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
 
@@ -167,6 +167,37 @@ impl EmbedReplBackend {
         cfg,
       )))
     }
+  }
+}
+
+impl EmbedReplBackend {
+  /// Lists every durable logical replication slot of this tenant and database.
+  pub async fn list_repl_slot_li(&self) -> Result<Vec<SlotState>> {
+    let begin = repl_slot_prefix(self.tenant_id, self.db_id);
+    let end = strinc(&begin).ok_or(Error::Corrupt("slot prefix"))?;
+    let ts = self.current_tso();
+    let pair_li = self
+      .catalog
+      .backend()
+      .scan(ScanReq {
+        begin,
+        end,
+        limit: u32::MAX,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: "internal_catalog".into(),
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+      })
+      .await
+      .map_err(|err| Error::Backend(err.to_string()))?;
+    let mut slot_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      slot_li.push(SlotState::decode(&raw)?);
+    }
+    Ok(slot_li)
   }
 }
 

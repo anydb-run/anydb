@@ -528,6 +528,8 @@ pub static RELATION_LI: &[RelationSpec] = &[
       c!("conbin", PgNodeTree, null),
       c!("conenforced", Bool),
       c!("conperiod", Bool),
+      c!("tableoid", Oid),
+      c!("xmin", Xid),
     ]
   ),
   rel!(

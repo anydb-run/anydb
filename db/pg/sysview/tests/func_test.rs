@@ -565,3 +565,38 @@ fn pg_proc_and_functiondef_reflect_routine_meta() {
     FuncValue::Text(String::from("integer"))
   );
 }
+
+#[test]
+fn pg_get_userbyid_resolves_catalog_roles() {
+  let (source, ctx) = setup();
+  let source = source.with_role_li(vec![anydb_catalog::RoleMeta {
+    role_id: RoleId::new(10),
+    tenant_id: TenantId::new(1),
+    pg_oid: 1_010,
+    name: "alice".into(),
+    scope: anydb_base::RoleScope::DatabaseScoped,
+    allowed_db_id: Some(DatabaseId::new(1)),
+    can_login: true,
+    can_create_db: false,
+    can_create_role: false,
+    bypass_rls: false,
+    can_replicate: false,
+    conn_limit: -1,
+    valid_until_us: None,
+    scram_verifier: None,
+    timeout_ceiling: anydb_base::TimeoutCeiling::default(),
+  }]);
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  assert_eq!(
+    eval
+      .eval("pg_get_userbyid", &[FuncValue::Int(1_010)])
+      .expect("userbyid"),
+    FuncValue::Text(String::from("alice"))
+  );
+  assert_eq!(
+    eval
+      .eval("pg_get_userbyid", &[FuncValue::Int(9_999)])
+      .expect("unknown userbyid"),
+    FuncValue::Text(String::from("alice"))
+  );
+}

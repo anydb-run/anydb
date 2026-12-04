@@ -797,6 +797,8 @@ pub fn virtual_relation(schema: &str, name: &str) -> Option<TableSnapshot> {
           ("conbin", SqlType::PgNodeTree, false),
           ("conenforced", SqlType::Bool, true),
           ("conperiod", SqlType::Bool, true),
+          ("tableoid", SqlType::Oid, true),
+          ("xmin", SqlType::Xid, true),
         ],
       ),
       "pg_attrdef" => (

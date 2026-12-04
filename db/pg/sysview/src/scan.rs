@@ -31,8 +31,8 @@ use crate::{
     relation_by_oid, relation_in,
   },
   source::{
-    ExtensionMeta, MetaSource, RoutineMeta, SessionAuth, UsageBucket, UsageCounter, UsageSnapshot,
-    schema_pg_oid,
+    ExtensionMeta, MetaSource, RoutineMeta, SessionAuth, TriggerMeta, UsageBucket, UsageCounter,
+    UsageSnapshot, schema_pg_oid,
   },
   usage,
   value::{Row, Value},
@@ -516,11 +516,16 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           let tenant = tenant?;
           match self.source.database_at(tenant, db_index) {
             Some(db) => {
-              let row = self
-                .ctx
-                .session
-                .admits(tenant, db.db_id)
-                .then(|| database_row(&db));
+              let row = self.ctx.session.admits(tenant, db.db_id).then(|| {
+                database_row(
+                  self.source,
+                  Scope {
+                    tenant,
+                    db: db.db_id,
+                  },
+                  &db,
+                )
+              });
               (
                 row,
                 State::Database {
@@ -549,7 +554,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           let pos = self.scope_li.get(scope).copied()?;
           match self.source.schema_at(pos.tenant, pos.db, index) {
             Some(schema) => (
-              Some(namespace_row(&schema, self.ctx)),
+              Some(namespace_row(self.source, pos, &schema)),
               State::Schema {
                 scope,
                 index: index + 1,
@@ -1394,7 +1399,7 @@ fn catalog_oid_state<S: MetaSource>(
       for scope in scope_li {
         if let Some(schema) = source.schema_by_id(scope.tenant, scope.db, schema_id) {
           return State::Buffer {
-            row_li: vec![namespace_row(&schema, ctx)],
+            row_li: vec![namespace_row(source, *scope, &schema)],
             next: 0,
           };
         }
@@ -1407,7 +1412,7 @@ fn catalog_oid_state<S: MetaSource>(
         while let Some(db) = source.database_at(scope.tenant, index) {
           if db.pg_oid == oid && ctx.session.admits(scope.tenant, db.db_id) {
             return State::Buffer {
-              row_li: vec![database_row(&db)],
+              row_li: vec![database_row(source, *scope, &db)],
               next: 0,
             };
           }
@@ -1475,6 +1480,36 @@ fn catalog_oid_state<S: MetaSource>(
         .collect(),
       next: 0,
     },
+    CatalogKind::Publication => State::Buffer {
+      row_li: publication_row_li(source, scope_li)
+        .into_iter()
+        .filter(|row| matches!(row.first(), Some(Value::Int(value)) if *value == i64::from(oid)))
+        .collect(),
+      next: 0,
+    },
+    CatalogKind::PublicationTable | CatalogKind::PublicationRel => State::Buffer {
+      row_li: publication_rel_row_li(source, scope_li)
+        .into_iter()
+        .filter(|row| matches!(row.first(), Some(Value::Int(value)) if *value == i64::from(oid)))
+        .collect(),
+      next: 0,
+    },
+    CatalogKind::Subscription => State::Buffer {
+      row_li: subscription_row_li(source, scope_li)
+        .into_iter()
+        .filter(|row| matches!(row.first(), Some(Value::Int(value)) if *value == i64::from(oid)))
+        .collect(),
+      next: 0,
+    },
+    CatalogKind::Trigger => {
+      let row_li = scope_li
+        .iter()
+        .flat_map(|scope| source.trigger_li(scope.tenant, scope.db))
+        .find(|trigger| trigger.oid == oid)
+        .map(|trigger| vec![user_trigger_row(&trigger)])
+        .unwrap_or_default();
+      State::Buffer { row_li, next: 0 }
+    }
     _ => State::Done,
   }
 }
@@ -1521,6 +1556,35 @@ fn enumeration_state<S: MetaSource>(
     },
     CatalogKind::StatSsl => State::Buffer {
       row_li: vec![ssl_row(ctx)],
+      next: 0,
+    },
+    CatalogKind::Publication => State::Buffer {
+      row_li: publication_row_li(source, scope_li),
+      next: 0,
+    },
+    CatalogKind::PublicationTable => State::Buffer {
+      row_li: publication_table_row_li(source, scope_li),
+      next: 0,
+    },
+    CatalogKind::PublicationRel => State::Buffer {
+      row_li: publication_rel_row_li(source, scope_li),
+      next: 0,
+    },
+    CatalogKind::PublicationNamespace => State::Done,
+    CatalogKind::Subscription => State::Buffer {
+      row_li: subscription_row_li(source, scope_li),
+      next: 0,
+    },
+    CatalogKind::SubscriptionRel => State::Buffer {
+      row_li: subscription_rel_row_li(source, scope_li),
+      next: 0,
+    },
+    CatalogKind::ReplicationSlot => State::Buffer {
+      row_li: replication_slot_row_li(source, ctx, scope_li),
+      next: 0,
+    },
+    CatalogKind::StatSubscription => State::Buffer {
+      row_li: stat_subscription_row_li(source, ctx, scope_li),
       next: 0,
     },
     CatalogKind::StatSubscriptionStats => State::Buffer {
@@ -1991,11 +2055,23 @@ fn ceiling_config(ceiling: &TimeoutCeiling) -> Option<String> {
   (!config.is_empty()).then_some(config)
 }
 
-fn database_row(db: &anydb_catalog::DatabaseMeta) -> Row {
+/// PostgreSQL OID of one catalog role, falling back to the role identifier.
+fn role_pg_oid<S: MetaSource>(source: &S, tenant: TenantId, role_id: anydb_base::RoleId) -> u32 {
+  let mut index = 0;
+  while let Some(role) = source.role_at(tenant, index) {
+    if role.role_id == role_id {
+      return role.pg_oid;
+    }
+    index += 1;
+  }
+  role_id.get() as u32
+}
+
+fn database_row<S: MetaSource>(source: &S, scope: Scope, db: &anydb_catalog::DatabaseMeta) -> Row {
   vec![
     Value::oid(db.pg_oid),
     Value::text(db.name.as_str()),
-    Value::int(db.owner_role_id.get() as i64),
+    Value::oid(role_pg_oid(source, scope.tenant, db.owner_role_id)),
     Value::int(i64::from(db.encoding)),
     Value::text(String::from(db.datlocprovider)),
     Value::bool(false),
@@ -2018,11 +2094,11 @@ fn database_row(db: &anydb_catalog::DatabaseMeta) -> Row {
   ]
 }
 
-fn namespace_row(schema: &SchemaMeta, ctx: &SysContext) -> Row {
+fn namespace_row<S: MetaSource>(source: &S, scope: Scope, schema: &SchemaMeta) -> Row {
   vec![
     Value::oid(schema_pg_oid(schema.schema_id)),
     Value::text(schema.name.as_str()),
-    Value::int(ctx.session.role_id.get() as i64),
+    Value::oid(role_pg_oid(source, scope.tenant, schema.owner_role_id)),
     Value::NULL,
   ]
 }
@@ -2547,7 +2623,7 @@ fn table_row_as<S: MetaSource>(
     }),
     CatalogKind::Policy => policy_row(table, inner, row_ctx.oid_map),
     CatalogKind::PolicyView => policy_view_row(table, inner, schema),
-    CatalogKind::Trigger => trigger_row(table, inner, row_ctx.oid_map),
+    CatalogKind::Trigger => trigger_row(row_ctx, table, inner),
     CatalogKind::StatAllTable | CatalogKind::StatUserTable => {
       (inner == 0).then(|| (stat_table_row(schema, &table.meta), 1))
     }
@@ -3126,6 +3202,8 @@ fn constraint_row<S: MetaSource>(
       expr.map_or(Value::NULL, Value::Text),
       Value::bool(constraint.conenforced),
       Value::bool(constraint.conperiod),
+      Value::oid(2_606),
+      Value::int(0),
     ],
     inner + 1,
   ))
@@ -3344,41 +3422,82 @@ fn policy_view_row(table: &TableSnapshot, inner: usize, schema: &str) -> Option<
   ))
 }
 
-/// Internal `pg_trigger` rows for the foreign keys of one table.
-fn trigger_row(
+/// `pg_trigger` rows for one table: internal foreign-key triggers first, then
+/// user-defined triggers in definition order.
+fn trigger_row<S: MetaSource>(
+  row_ctx: &TableRowCtx<'_, S>,
   table: &TableSnapshot,
   inner: usize,
-  oid_map: &DerivedOidMap,
 ) -> Option<(Row, usize)> {
-  let fk = table.fk_li.get(inner)?;
-  Some((
-    vec![
-      Value::oid(
-        oid_map
-          .trigger(table.meta.pg_oid, inner as u32)
-          .unwrap_or(0),
-      ),
-      Value::oid(table.meta.pg_oid),
-      Value::oid(0),
-      Value::text(format!("RI_ConstraintTrigger_{}", fk.name.as_str())),
-      Value::oid(0),
-      Value::int(29),
-      Value::text("O"),
-      Value::bool(true),
-      Value::oid(0),
-      Value::oid(0),
-      Value::oid(0),
-      Value::bool(false),
-      Value::bool(false),
-      Value::int(0),
-      Value::text("0"),
-      Value::text(String::new()),
-      Value::NULL,
-      Value::NULL,
-      Value::NULL,
-    ],
-    inner + 1,
-  ))
+  let fk_cnt = table.fk_li.len();
+  if inner < fk_cnt {
+    let fk = &table.fk_li[inner];
+    return Some((
+      vec![
+        Value::oid(
+          row_ctx
+            .oid_map
+            .trigger(table.meta.pg_oid, inner as u32)
+            .unwrap_or(0),
+        ),
+        Value::oid(table.meta.pg_oid),
+        Value::oid(0),
+        Value::text(format!("RI_ConstraintTrigger_{}", fk.name.as_str())),
+        Value::oid(0),
+        Value::int(29),
+        Value::text("O"),
+        Value::bool(true),
+        Value::oid(0),
+        Value::oid(0),
+        Value::oid(0),
+        Value::bool(false),
+        Value::bool(false),
+        Value::int(0),
+        Value::text("0"),
+        Value::text(String::new()),
+        Value::NULL,
+        Value::NULL,
+        Value::NULL,
+      ],
+      inner + 1,
+    ));
+  }
+  let slot = inner - fk_cnt;
+  let trigger = row_ctx
+    .source
+    .trigger_li(row_ctx.scope.tenant, row_ctx.scope.db)
+    .into_iter()
+    .filter(|trigger| trigger.table_oid == table.meta.pg_oid)
+    .nth(slot)?;
+  Some((user_trigger_row(&trigger), inner + 1))
+}
+
+/// One user-defined `pg_trigger` row.
+fn user_trigger_row(trigger: &TriggerMeta) -> Row {
+  vec![
+    Value::oid(trigger.oid),
+    Value::oid(trigger.table_oid),
+    Value::oid(0),
+    Value::text(trigger.name.as_str()),
+    Value::oid(trigger.function_oid),
+    Value::int(i64::from(trigger.tgtype())),
+    Value::text(String::from(trigger.enabled)),
+    Value::bool(false),
+    Value::oid(0),
+    Value::oid(0),
+    Value::oid(0),
+    Value::bool(false),
+    Value::bool(false),
+    Value::int(trigger.arg_li.len() as i64),
+    Value::text("0"),
+    Value::text(trigger.arg_li.join(" ")),
+    trigger
+      .when_expr
+      .as_ref()
+      .map_or(Value::NULL, |text| Value::text(text.as_str())),
+    Value::NULL,
+    Value::NULL,
+  ]
 }
 
 fn stat_table_row(schema: &str, meta: &TableMeta) -> Row {
@@ -3845,6 +3964,283 @@ fn subscription_stats_row_li<S: MetaSource>(_source: &S, _ctx: &SysContext) -> V
   Vec::new()
 }
 
+/// Renders a PostgreSQL text array literal.
+fn text_array_literal(item_li: &[String]) -> String {
+  let mut out = String::from("{");
+  for (idx, item) in item_li.iter().enumerate() {
+    if idx != 0 {
+      out.push(',');
+    }
+    out.push('"');
+    out.push_str(&item.replace('\\', "\\\\").replace('"', "\\\""));
+    out.push('"');
+  }
+  out.push('}');
+  out
+}
+
+/// Resolves one relation OID by schema and table name.
+fn table_oid_by_name<S: MetaSource>(source: &S, scope: Scope, schema: &str, name: &str) -> u32 {
+  let mut index = 0;
+  while let Some(table) = source.table_at(scope.tenant, scope.db, index) {
+    if table.meta.name.as_str() == name
+      && schema_name_for(source, scope, table.meta.schema_id) == schema
+    {
+      return table.meta.pg_oid;
+    }
+    index += 1;
+  }
+  0
+}
+
+/// `pg_publication` rows.
+fn publication_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for &scope in scope_li {
+    for publication in source.publication_li(scope.tenant, scope.db) {
+      row_li.push(vec![
+        Value::oid(publication.oid),
+        Value::text(publication.name),
+        Value::oid(publication.owner_oid),
+        Value::bool(publication.all_tables),
+        Value::bool(true),
+        Value::bool(true),
+        Value::bool(true),
+        Value::bool(true),
+        Value::bool(false),
+        Value::text("n"),
+      ]);
+    }
+  }
+  row_li
+}
+
+/// `pg_publication_tables` rows.
+fn publication_table_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for &scope in scope_li {
+    for publication in source.publication_li(scope.tenant, scope.db) {
+      if publication.all_tables {
+        let mut table_index = 0;
+        while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+          row_li.push(vec![
+            Value::text(publication.name.as_str()),
+            Value::text(schema_name_for(source, scope, table.meta.schema_id)),
+            Value::text(table.meta.name.as_str()),
+            Value::NULL,
+            Value::NULL,
+            Value::text("n"),
+          ]);
+          table_index += 1;
+        }
+        continue;
+      }
+      for table in &publication.table_li {
+        row_li.push(vec![
+          Value::text(publication.name.as_str()),
+          Value::text(table.schema.as_str()),
+          Value::text(table.name.as_str()),
+          table
+            .attnames
+            .as_ref()
+            .map_or(Value::NULL, |value| Value::text(value.as_str())),
+          table
+            .rowfilter
+            .as_ref()
+            .map_or(Value::NULL, |value| Value::text(value.as_str())),
+          Value::text("n"),
+        ]);
+      }
+    }
+  }
+  row_li
+}
+
+/// `pg_publication_rel` rows.
+fn publication_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for &scope in scope_li {
+    for publication in source.publication_li(scope.tenant, scope.db) {
+      for (slot, table) in publication.table_li.iter().enumerate() {
+        row_li.push(vec![
+          Value::oid(
+            publication
+              .oid
+              .saturating_add(slot as u32)
+              .saturating_add(1),
+          ),
+          Value::oid(publication.oid),
+          Value::oid(table_oid_by_name(source, scope, &table.schema, &table.name)),
+          Value::NULL,
+          Value::NULL,
+        ]);
+      }
+    }
+  }
+  row_li
+}
+
+/// `pg_subscription` rows.
+fn subscription_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for &scope in scope_li {
+    let datoid = database_oid(source, scope);
+    for subscription in source.subscription_li(scope.tenant, scope.db) {
+      row_li.push(vec![
+        Value::oid(subscription.oid),
+        Value::oid(datoid),
+        Value::text("0/0"),
+        Value::text(subscription.name.as_str()),
+        Value::oid(subscription.owner_oid),
+        Value::bool(subscription.enabled),
+        Value::bool(subscription.binary),
+        Value::text("f"),
+        Value::text("d"),
+        Value::bool(false),
+        Value::bool(true),
+        Value::bool(false),
+        Value::bool(false),
+        Value::text(subscription.conninfo.as_str()),
+        subscription
+          .slot_name
+          .as_ref()
+          .map_or(Value::NULL, |name| Value::text(name.as_str())),
+        Value::text("off"),
+        Value::text(text_array_literal(&subscription.pub_li)),
+        Value::text("any"),
+      ]);
+    }
+  }
+  row_li
+}
+
+/// `pg_subscription_rel` rows.
+fn subscription_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for &scope in scope_li {
+    for subscription in source.subscription_li(scope.tenant, scope.db) {
+      for publication in source.publication_li(scope.tenant, scope.db) {
+        if !subscription
+          .pub_li
+          .iter()
+          .any(|name| name.eq_ignore_ascii_case(&publication.name))
+        {
+          continue;
+        }
+        if publication.all_tables {
+          let mut table_index = 0;
+          while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+            row_li.push(vec![
+              Value::oid(subscription.oid),
+              Value::oid(table.meta.pg_oid),
+              Value::text("r"),
+              Value::text("0/0"),
+            ]);
+            table_index += 1;
+          }
+          continue;
+        }
+        for table in &publication.table_li {
+          let relid = table_oid_by_name(source, scope, &table.schema, &table.name);
+          if relid == 0 {
+            continue;
+          }
+          row_li.push(vec![
+            Value::oid(subscription.oid),
+            Value::oid(relid),
+            Value::text("r"),
+            Value::text("0/0"),
+          ]);
+        }
+      }
+    }
+  }
+  row_li
+}
+
+/// `pg_replication_slots` rows.
+fn replication_slot_row_li<S: MetaSource>(
+  source: &S,
+  _ctx: &SysContext,
+  scope_li: &[Scope],
+) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for &scope in scope_li {
+    let datoid = database_oid(source, scope);
+    for slot in source.replication_slot_li(scope.tenant, scope.db) {
+      row_li.push(vec![
+        Value::text(slot.name.as_str()),
+        Value::text(slot.plugin.as_str()),
+        Value::text(slot.slot_type.as_str()),
+        Value::oid(if slot.datoid == 0 {
+          datoid
+        } else {
+          slot.datoid
+        }),
+        slot
+          .database
+          .as_ref()
+          .map_or(Value::NULL, |name| Value::text(name.as_str())),
+        Value::bool(slot.temporary),
+        Value::bool(slot.active),
+        slot
+          .active_pid
+          .map_or(Value::NULL, |pid| Value::int(i64::from(pid))),
+        Value::NULL,
+        Value::NULL,
+        Value::text(pg_lsn_text(slot.restart_lsn)),
+        Value::text(pg_lsn_text(slot.confirmed_flush_lsn)),
+        Value::NULL,
+        Value::NULL,
+        Value::bool(slot.two_phase),
+        Value::NULL,
+        slot.inactive_since.map_or(Value::NULL, Value::int),
+        Value::bool(false),
+        Value::NULL,
+        Value::bool(slot.failover),
+        Value::bool(false),
+        Value::NULL,
+      ]);
+    }
+  }
+  row_li
+}
+
+/// `pg_stat_subscription` rows.
+fn stat_subscription_row_li<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for &scope in scope_li {
+    for subscription in source.subscription_li(scope.tenant, scope.db) {
+      if !subscription.active {
+        continue;
+      }
+      row_li.push(vec![
+        Value::oid(subscription.oid),
+        Value::text(subscription.name.as_str()),
+        Value::text("apply"),
+        Value::int(i64::from(subscription.worker_pid)),
+        Value::NULL,
+        Value::NULL,
+        Value::text(pg_lsn_text(subscription.received_lsn)),
+        Value::int(ctx.now_ts),
+        Value::int(ctx.now_ts),
+        Value::text(pg_lsn_text(subscription.latest_end_lsn)),
+        Value::int(ctx.now_ts),
+      ]);
+    }
+  }
+  row_li
+}
+
+/// Renders a replication LSN in PostgreSQL `pg_lsn` text form.
+fn pg_lsn_text(lsn: u64) -> String {
+  format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF)
+}
+
 /// One `pg_statio_all_sequences` row per visible sequence.
 fn statio_sequence_row_li<S: MetaSource>(source: &S, ctx: &SysContext) -> Vec<Row> {
   let mut row_li = Vec::new();
@@ -3896,8 +4292,7 @@ fn info_sequence_row_li<S: MetaSource>(
   row_li
 }
 
-/// `information_schema.triggers` rows for the internal triggers PostgreSQL
-/// installs for every foreign key.
+/// `information_schema.triggers` rows for foreign-key triggers and user triggers.
 fn info_trigger_row_li<S: MetaSource>(
   source: &S,
   ctx: &SysContext,
@@ -3932,6 +4327,52 @@ fn info_trigger_row_li<S: MetaSource>(
         }
       }
       index += 1;
+    }
+    for trigger in source.trigger_li(scope.tenant, scope.db) {
+      let Some(table) = source.table_by_oid(scope.tenant, scope.db, trigger.table_oid) else {
+        continue;
+      };
+      let schema = schema_name_for(source, scope, table.meta.schema_id);
+      let timing = match trigger.timing {
+        'B' => "BEFORE",
+        'I' => "INSTEAD OF",
+        _ => "AFTER",
+      };
+      for event in &trigger.event_li {
+        let event_name = match event {
+          'I' => "INSERT",
+          'U' => "UPDATE",
+          'D' => "DELETE",
+          'T' => "TRUNCATE",
+          _ => continue,
+        };
+        row_li.push(vec![
+          Value::text(ctx.session.db_name.clone()),
+          Value::text(schema.as_str()),
+          Value::text(trigger.name.as_str()),
+          Value::text(event_name),
+          Value::text(ctx.session.db_name.clone()),
+          Value::text(schema.as_str()),
+          Value::text(table.meta.name.as_str()),
+          Value::int(1),
+          trigger
+            .when_expr
+            .as_ref()
+            .map_or(Value::NULL, |text| Value::text(text.as_str())),
+          Value::text(format!("EXECUTE FUNCTION {}()", trigger.function)),
+          Value::text(if trigger.for_each_row {
+            "ROW"
+          } else {
+            "STATEMENT"
+          }),
+          Value::text(timing),
+          Value::NULL,
+          Value::NULL,
+          Value::NULL,
+          Value::NULL,
+          Value::int(ctx.now_ts),
+        ]);
+      }
     }
   }
   row_li

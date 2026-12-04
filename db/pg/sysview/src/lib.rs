@@ -30,7 +30,9 @@ pub use relation::{
 };
 pub use scan::{Lookup, SysContext, SysPredicate, VirtualSysTableScan, billing_scan, count_row};
 pub use source::{
-  AvailableExtensionMeta, ExtensionMeta, MetaSource, PhysicalClamp, RoutineMeta, SessionAuth,
-  SnapshotSource, TableUsage, UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
+  AvailableExtensionMeta, ExtensionMeta, MetaSource, PhysicalClamp, PublicationMeta,
+  PublicationTableMeta, ReplicationSlotMeta, RoutineMeta, SessionAuth, SnapshotSource,
+  SubscriptionMeta, TableUsage, TriggerMeta, UsageBucket, UsageCounter, UsageSnapshot,
+  schema_pg_oid,
 };
 pub use value::{Row, Value, row_text};

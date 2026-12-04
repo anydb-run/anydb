@@ -51,6 +51,7 @@ use anydb_plan::{
   opt::prune_columns,
 };
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
+use anydb_sysview::ReplicationSlotMeta;
 use hio::{
   chan::{MAsyncTx, mpmc},
   sync::Mutex,
@@ -1452,8 +1453,8 @@ impl EmbedSqlSession {
       .await
       .map_err(store_diag)?;
     let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
-    for role in role_li {
-      role_name_by_id.insert(role.role_id, role.name);
+    for role in &role_li {
+      role_name_by_id.insert(role.role_id, role.name.clone());
     }
     let role_member_li = raw_member_li
       .into_iter()
@@ -1463,11 +1464,37 @@ impl EmbedSqlSession {
         Some((grant_name, member_name))
       })
       .collect();
+    let db_oid = database.pg_oid;
+    let db_name = database.name.to_string();
     let mut built =
       self
         .engine
         .build_catalog_snapshot(tenant_id, db_id, database, self.auth.role_id);
     built.role_member_li = role_member_li;
+    built.role_li = role_li;
+    built.replication_slot_li = self
+      .engine
+      .repl_backend(tenant_id.get(), db_id.get())
+      .list_repl_slot_li()
+      .await
+      .map_err(store_diag)?
+      .into_iter()
+      .map(|slot| ReplicationSlotMeta {
+        name: slot.name,
+        plugin: slot.plugin,
+        slot_type: String::from("logical"),
+        datoid: db_oid,
+        database: Some(db_name.clone()),
+        temporary: slot.temporary,
+        active: slot.lease_owner != 0,
+        active_pid: None,
+        restart_lsn: slot.restart_lsn,
+        confirmed_flush_lsn: slot.confirmed_flush_lsn,
+        two_phase: slot.two_phase,
+        failover: slot.failover,
+        inactive_since: None,
+      })
+      .collect();
     let built = Rc::new(built);
     self.cached_epoch = epoch;
     self.cached_catalog = Some(Rc::clone(&built));

@@ -382,6 +382,181 @@ pub struct AvailableExtensionMeta {
   pub comment: String,
 }
 
+/// One table listed by a publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationTableMeta {
+  /// Schema owning the table.
+  pub schema: String,
+  /// Table name.
+  pub name: String,
+  /// Optional published column list (`pg_publication_tables.attnames`).
+  pub attnames: Option<String>,
+  /// Optional row filter (`pg_publication_tables.rowfilter`).
+  pub rowfilter: Option<String>,
+}
+
+/// Publication descriptor backing `pg_publication`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationMeta {
+  /// `pg_publication.oid`.
+  pub oid: u32,
+  /// `pg_publication.pubname`.
+  pub name: String,
+  /// `pg_publication.pubowner`.
+  pub owner_oid: u32,
+  /// `pg_publication.puballtables`.
+  pub all_tables: bool,
+  /// Explicitly listed tables.
+  pub table_li: Vec<PublicationTableMeta>,
+}
+
+/// Subscription descriptor backing `pg_subscription` and `pg_stat_subscription`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionMeta {
+  /// `pg_subscription.oid`.
+  pub oid: u32,
+  /// `pg_subscription.subname`.
+  pub name: String,
+  /// `pg_subscription.subowner`.
+  pub owner_oid: u32,
+  /// `pg_subscription.subenabled`.
+  pub enabled: bool,
+  /// `pg_subscription.subslotname`.
+  pub slot_name: Option<String>,
+  /// `pg_subscription.subconninfo`.
+  pub conninfo: String,
+  /// `pg_subscription.subpublications`.
+  pub pub_li: Vec<String>,
+  /// `pg_subscription.subbinary`.
+  pub binary: bool,
+  /// Whether a worker is attached and receiving changes.
+  pub active: bool,
+  /// Backend pid of the attached worker, or zero.
+  pub worker_pid: i32,
+  /// Last position received from the publisher.
+  pub received_lsn: u64,
+  /// Latest position reached by the worker.
+  pub latest_end_lsn: u64,
+}
+
+/// Logical replication slot descriptor backing `pg_replication_slots`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicationSlotMeta {
+  /// `slot_name`.
+  pub name: String,
+  /// Output plugin.
+  pub plugin: String,
+  /// `slot_type`, always `logical` here.
+  pub slot_type: String,
+  /// Database OID the slot belongs to.
+  pub datoid: u32,
+  /// Database name.
+  pub database: Option<String>,
+  /// Whether the slot is temporary.
+  pub temporary: bool,
+  /// Whether a stream currently owns the slot.
+  pub active: bool,
+  /// Backend pid of the active stream.
+  pub active_pid: Option<i32>,
+  /// `restart_lsn`.
+  pub restart_lsn: u64,
+  /// `confirmed_flush_lsn`.
+  pub confirmed_flush_lsn: u64,
+  /// Whether two-phase decoding was negotiated.
+  pub two_phase: bool,
+  /// Whether the slot survives failover.
+  pub failover: bool,
+  /// Wall-clock seconds when the slot went inactive.
+  pub inactive_since: Option<i64>,
+}
+
+/// User-defined trigger descriptor backing `pg_trigger` and `pg_get_triggerdef`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerMeta {
+  /// `pg_trigger.oid`.
+  pub oid: u32,
+  /// `pg_trigger.tgrelid`.
+  pub table_oid: u32,
+  /// `pg_trigger.tgfoid`.
+  pub function_oid: u32,
+  /// `pg_trigger.tgname`.
+  pub name: String,
+  /// Schema owning the target relation.
+  pub schema: String,
+  /// Target relation name.
+  pub table: String,
+  /// `B` before, `A` after or `I` instead of.
+  pub timing: char,
+  /// Whether the trigger fires once per row.
+  pub for_each_row: bool,
+  /// Watched events in `I`, `U`, `D`, `T` notation.
+  pub event_li: Vec<char>,
+  /// `WHEN (...)` predicate source.
+  pub when_expr: Option<String>,
+  /// Trigger function, optionally schema-qualified.
+  pub function: String,
+  /// Function arguments in source notation.
+  pub arg_li: Vec<String>,
+  /// `pg_trigger.tgenabled`.
+  pub enabled: char,
+}
+
+impl TriggerMeta {
+  /// `pg_trigger.tgtype` bitmap.
+  pub fn tgtype(&self) -> i16 {
+    let mut flag = 0i16;
+    if self.for_each_row {
+      flag |= 1;
+    }
+    flag |= match self.timing {
+      'B' => 2,
+      'I' => 64,
+      _ => 0,
+    };
+    for event in &self.event_li {
+      flag |= match event {
+        'I' => 4,
+        'D' => 8,
+        'U' => 16,
+        'T' => 32,
+        _ => 0,
+      };
+    }
+    flag
+  }
+}
+
+/// Projects one catalog trigger onto the deparser's descriptor.
+pub(crate) fn trigger_deparse_meta(trigger: &TriggerMeta) -> anydb_pg_gen::TriggerMeta {
+  let timing = match trigger.timing {
+    'B' => anydb_pg_gen::TriggerTiming::Before,
+    'I' => anydb_pg_gen::TriggerTiming::InsteadOf,
+    _ => anydb_pg_gen::TriggerTiming::After,
+  };
+  let event_li = trigger
+    .event_li
+    .iter()
+    .filter_map(|event| match event {
+      'I' => Some(anydb_pg_gen::TriggerEvent::Insert),
+      'U' => Some(anydb_pg_gen::TriggerEvent::Update),
+      'D' => Some(anydb_pg_gen::TriggerEvent::Delete),
+      'T' => Some(anydb_pg_gen::TriggerEvent::Truncate),
+      _ => None,
+    })
+    .collect();
+  anydb_pg_gen::TriggerMeta {
+    name: trigger.name.clone(),
+    schema: trigger.schema.clone(),
+    table: trigger.table.clone(),
+    timing,
+    event_li,
+    for_each_row: trigger.for_each_row,
+    when_expr: trigger.when_expr.clone(),
+    function: trigger.function.clone(),
+    arg_li: trigger.arg_li.clone(),
+  }
+}
+
 /// Read-only catalog contract backing one virtual scan.
 ///
 /// `table_by_oid` is the `SYS_META_OID` point lookup: it must resolve
@@ -493,6 +668,22 @@ pub trait MetaSource {
   ) -> Option<anydb_pg_gen::PartitionBound> {
     None
   }
+  /// User-defined triggers visible in `pg_trigger`.
+  fn trigger_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<TriggerMeta> {
+    Vec::new()
+  }
+  /// Publications visible in `pg_publication`.
+  fn publication_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<PublicationMeta> {
+    Vec::new()
+  }
+  /// Subscriptions visible in `pg_subscription`.
+  fn subscription_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<SubscriptionMeta> {
+    Vec::new()
+  }
+  /// Logical replication slots visible in `pg_replication_slots`.
+  fn replication_slot_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<ReplicationSlotMeta> {
+    Vec::new()
+  }
   /// User-defined routines visible in `pg_proc`.
   fn routine_li(&self) -> Vec<RoutineMeta> {
     Vec::new()
@@ -538,6 +729,10 @@ pub struct SnapshotSource {
   routine_li: Vec<RoutineMeta>,
   extension_li: Vec<ExtensionMeta>,
   available_extension_li: Vec<AvailableExtensionMeta>,
+  trigger_li: Vec<TriggerMeta>,
+  publication_li: Vec<PublicationMeta>,
+  subscription_li: Vec<SubscriptionMeta>,
+  replication_slot_li: Vec<ReplicationSlotMeta>,
 }
 
 impl SnapshotSource {
@@ -562,6 +757,10 @@ impl SnapshotSource {
       routine_li: Vec::new(),
       extension_li: Vec::new(),
       available_extension_li: Vec::new(),
+      trigger_li: Vec::new(),
+      publication_li: Vec::new(),
+      subscription_li: Vec::new(),
+      replication_slot_li: Vec::new(),
     };
     source.rebuild_index();
     source
@@ -594,6 +793,10 @@ impl SnapshotSource {
       routine_li: Vec::new(),
       extension_li: Vec::new(),
       available_extension_li: Vec::new(),
+      trigger_li: Vec::new(),
+      publication_li: Vec::new(),
+      subscription_li: Vec::new(),
+      replication_slot_li: Vec::new(),
     };
     source.rebuild_index();
     source
@@ -627,6 +830,30 @@ impl SnapshotSource {
   /// Attaches available extension rows for `pg_available_extensions`.
   pub fn with_available_extension_li(mut self, available_li: Vec<AvailableExtensionMeta>) -> Self {
     self.available_extension_li = available_li;
+    self
+  }
+
+  /// Attaches user-defined trigger rows for `pg_trigger`.
+  pub fn with_trigger_li(mut self, trigger_li: Vec<TriggerMeta>) -> Self {
+    self.trigger_li = trigger_li;
+    self
+  }
+
+  /// Attaches publication rows for `pg_publication`.
+  pub fn with_publication_li(mut self, publication_li: Vec<PublicationMeta>) -> Self {
+    self.publication_li = publication_li;
+    self
+  }
+
+  /// Attaches subscription rows for `pg_subscription`.
+  pub fn with_subscription_li(mut self, subscription_li: Vec<SubscriptionMeta>) -> Self {
+    self.subscription_li = subscription_li;
+    self
+  }
+
+  /// Attaches logical replication slot rows for `pg_replication_slots`.
+  pub fn with_replication_slot_li(mut self, slot_li: Vec<ReplicationSlotMeta>) -> Self {
+    self.replication_slot_li = slot_li;
     self
   }
 
@@ -868,6 +1095,55 @@ impl MetaSource for SnapshotSource {
   fn role_by_oid(&self, tenant: TenantId, oid: u32) -> Option<RoleMeta> {
     let slot = self.role_oid_index.get(&(tenant.get(), oid))?;
     self.role_li.get(*slot).cloned()
+  }
+
+  fn trigger_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<TriggerMeta> {
+    if tenant != self.tenant_id {
+      return Vec::new();
+    }
+    self
+      .trigger_li
+      .iter()
+      .filter(|trigger| self.table_by_oid(tenant, db, trigger.table_oid).is_some())
+      .cloned()
+      .collect()
+  }
+
+  fn trigger_by_oid(
+    &self,
+    tenant: TenantId,
+    _db: DatabaseId,
+    oid: u32,
+  ) -> Option<anydb_pg_gen::TriggerMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    self
+      .trigger_li
+      .iter()
+      .find(|trigger| trigger.oid == oid)
+      .map(trigger_deparse_meta)
+  }
+
+  fn publication_li(&self, tenant: TenantId, _db: DatabaseId) -> Vec<PublicationMeta> {
+    if tenant != self.tenant_id {
+      return Vec::new();
+    }
+    self.publication_li.clone()
+  }
+
+  fn subscription_li(&self, tenant: TenantId, _db: DatabaseId) -> Vec<SubscriptionMeta> {
+    if tenant != self.tenant_id {
+      return Vec::new();
+    }
+    self.subscription_li.clone()
+  }
+
+  fn replication_slot_li(&self, tenant: TenantId, _db: DatabaseId) -> Vec<ReplicationSlotMeta> {
+    if tenant != self.tenant_id {
+      return Vec::new();
+    }
+    self.replication_slot_li.clone()
   }
 
   fn routine_li(&self) -> Vec<RoutineMeta> {
