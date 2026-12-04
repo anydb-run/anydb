@@ -177,6 +177,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_cdc"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "anydb_cli"
 version = "0.1.0"
 dependencies = [
@@ -890,6 +897,13 @@ dependencies = [
  "anydb_base",
  "crc32fast",
  "smallvec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "anydb_usage"
+version = "0.1.0"
+dependencies = [
  "thiserror 2.0.21",
 ]
 

@@ -48,6 +48,8 @@ members = [
   "app/cli",
   "net",
   "engine/tenant",
+  "engine/usage",
+  "engine/cdc",
   "tests/diff_tier1",
   "tests/verify_e2e"
 ]
@@ -250,6 +252,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_tenant]
 path = "engine/tenant"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_usage]
+path = "engine/usage"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_cdc]
+path = "engine/cdc"
 version = "0.1.0"
 
 # Application shells.
