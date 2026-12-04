@@ -1,11 +1,21 @@
 //! Built-in PostgreSQL `citext`, `unaccent`, and `fuzzystrmatch` extensions for `anydb`.
 
-use core::{cmp::Ordering, mem::swap, str::from_utf8};
+#[cfg(feature = "citext")]
+use core::cmp::Ordering;
+#[cfg(feature = "fuzzystrmatch")]
+use core::mem::swap;
+#[cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
+use core::str::from_utf8;
 
+#[cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
+#[cfg(feature = "citext")]
+use anydb_plugin_spi::PluginTypeDef;
+#[cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
 use anydb_plugin_spi::{
-  PgPlugin, PluginCallCtx, PluginFuncDef, PluginManifest, PluginTypeDef, Result, plugin_err,
+  PgPlugin, PluginCallCtx, PluginFuncDef, PluginManifest, Result, plugin_err,
 };
+#[cfg(feature = "unaccent")]
 use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
 
 /// PostgreSQL `citext` built-in extension provider.
@@ -197,6 +207,7 @@ impl PgPlugin for FuzzyStrMatchPlugin {
   }
 }
 
+#[cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
 fn datum_str(datum: &OwnedDatum) -> Result<&str> {
   match datum {
     OwnedDatum::Text(s) => Ok(s.as_str()),
@@ -584,7 +595,10 @@ fn fn_dmetaphone_alt(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Resul
   ))
 }
 
-#[cfg(test)]
+#[cfg(all(
+  test,
+  any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch")
+))]
 mod tests {
   use std::rc::Rc;
 

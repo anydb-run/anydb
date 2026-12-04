@@ -22,7 +22,7 @@ pub mod server;
 pub use admin::{CoreStatReport, MetricsSnapshot, route, route_with_health};
 pub use anydb_plugin_spi::{
   PgPlugin, PluginCallCtx, PluginFuncDef, PluginGucDef, PluginManifest, PluginOpDef, PluginSet,
-  PluginTypeDef,
+  PluginTypeDef, PluginVolatility, Result as PluginResult, plugin_err,
 };
 pub use app::ServerApp;
 pub use config::{DaemonCfg, build_cfg, configure_cmd, load_file_cfg, parse_arg};

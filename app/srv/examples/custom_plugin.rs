@@ -1,10 +1,16 @@
 //! Example custom Rust `PgPlugin` wired in `main.rs` via `ServerApp` ("Rust-as-config").
+//!
+//! `ServerApp::new()` already composes every Cargo-feature-enabled built-in extension,
+//! so the binary only adds its own plugins on top of the standard set.
 
-use std::process::ExitCode;
+use std::{cell::Cell, process::ExitCode, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_srv::{PgPlugin, PluginCallCtx, PluginFuncDef, PluginManifest, ServerApp};
+use anydb_srv::{
+  PgPlugin, PluginCallCtx, PluginFuncDef, PluginManifest, PluginResult, PluginVolatility, ServerApp,
+};
 
+/// Stateless extension auto-installed on every worker core.
 #[derive(Clone, Default)]
 struct HelloPlugin;
 
@@ -23,17 +29,47 @@ impl PgPlugin for HelloPlugin {
   }
 }
 
-fn greet(
-  args: &[OwnedDatum],
-  _ctx: &mut dyn PluginCallCtx,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
-  let who = match &args[0] {
-    OwnedDatum::Text(s) => s.as_str(),
+fn greet(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> PluginResult<OwnedDatum> {
+  let who = match args.first() {
+    Some(OwnedDatum::Text(s)) => s.as_str(),
     _ => "world",
   };
   Ok(OwnedDatum::Text(format!("hello, {who}!").into()))
 }
 
+/// Per-core counter holding `Rc`/`Cell` state; the factory rebuilds it on every worker core.
+struct TickPlugin {
+  next: Rc<Cell<i64>>,
+}
+
+impl PgPlugin for TickPlugin {
+  fn manifest(&self) -> PluginManifest {
+    PluginManifest::simple("tick_ext", "1.0", "Custom per-core state plugin example")
+  }
+
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    let next = Rc::clone(&self.next);
+    vec![
+      PluginFuncDef::scalar(
+        "tick_ext",
+        Vec::new(),
+        SqlType::Int8,
+        Rc::new(move |_args, _ctx| {
+          let value = next.get() + 1;
+          next.set(value);
+          Ok(OwnedDatum::Int8(value))
+        }),
+      )
+      .with_volatility(PluginVolatility::Volatile),
+    ]
+  }
+}
+
 fn main() -> ExitCode {
-  ServerApp::new().with_auto_plugin(HelloPlugin).run_cli()
+  ServerApp::new()
+    .with_auto_plugin(HelloPlugin)
+    .with_auto_plugin_factory(|| TickPlugin {
+      next: Rc::new(Cell::new(0)),
+    })
+    .run_cli()
 }

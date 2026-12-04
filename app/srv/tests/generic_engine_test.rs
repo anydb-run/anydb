@@ -1,6 +1,9 @@
 //! Non-PostgreSQL engine listener assembly across the enabled protocol modules.
 
-#![cfg(not(feature = "pg"))]
+#![cfg(all(
+  not(feature = "pg"),
+  any(feature = "mariadb", feature = "oracle", feature = "valkey")
+))]
 
 use std::{error, net::TcpStream, time::Duration};
 

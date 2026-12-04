@@ -1,19 +1,32 @@
 //! Built-in PostgreSQL `pgcrypto` and `uuid-ossp` extensions for `anydb`.
 
-use core::{fmt::Write as _, str::from_utf8};
+#[cfg(feature = "pgcrypto")]
+use core::fmt::Write as _;
+#[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
+use core::str::from_utf8;
 
+#[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
+#[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 use anydb_plugin_spi::{
   PgPlugin, PluginCallCtx, PluginFuncDef, PluginManifest, PluginVolatility, Result, plugin_err,
 };
+#[cfg(feature = "pgcrypto")]
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(feature = "pgcrypto")]
 use md5::{Digest as _, Md5};
+#[cfg(feature = "pgcrypto")]
 use pbkdf2::pbkdf2_hmac;
+#[cfg(feature = "pgcrypto")]
 use sha2::{Sha224, Sha256, Sha384, Sha512};
+#[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 use uuid::Uuid;
 
+#[cfg(feature = "pgcrypto")]
 const PGP_MAGIC: &[u8; 4] = b"PGTK";
+#[cfg(feature = "pgcrypto")]
 const PGP_VERSION: u8 = 1;
+#[cfg(feature = "pgcrypto")]
 const PBKDF2_ITERS: u32 = 10_000;
 
 /// Built-in PostgreSQL `pgcrypto` extension provider.
@@ -173,6 +186,7 @@ impl PgPlugin for UuidOsspPlugin {
   }
 }
 
+#[cfg(feature = "pgcrypto")]
 fn datum_bytes(datum: &OwnedDatum) -> Result<&[u8]> {
   match datum {
     OwnedDatum::Text(s) => Ok(s.as_bytes()),
@@ -184,6 +198,7 @@ fn datum_bytes(datum: &OwnedDatum) -> Result<&[u8]> {
   }
 }
 
+#[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 fn datum_str(datum: &OwnedDatum) -> Result<&str> {
   match datum {
     OwnedDatum::Text(s) => Ok(s.as_str()),
@@ -196,6 +211,7 @@ fn datum_str(datum: &OwnedDatum) -> Result<&str> {
   }
 }
 
+#[cfg(feature = "pgcrypto")]
 fn random_bytes(len: usize) -> Result<Vec<u8>> {
   let mut buf = vec![0_u8; len];
   getrandom::fill(&mut buf)
@@ -203,6 +219,7 @@ fn random_bytes(len: usize) -> Result<Vec<u8>> {
   Ok(buf)
 }
 
+#[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 fn fn_gen_random_uuid(_args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
   Ok(OwnedDatum::Uuid(Uuid::new_v4()))
 }
@@ -557,7 +574,7 @@ fn fn_uuid_v5(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<Owned
   Ok(OwnedDatum::Uuid(Uuid::from_bytes(bytes)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "pgcrypto", feature = "uuid_ossp")))]
 mod tests {
   use std::rc::Rc;
 
