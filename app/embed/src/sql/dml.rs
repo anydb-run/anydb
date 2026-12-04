@@ -366,7 +366,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
   let store = TableStore::new(table.clone(), handle).map_err(store_diag)?;
   let target_col_li = col_ref_li(plan_ref, insert.col_li.clone())?;
   let source_row_li = if let Some(source) = insert.source_plan {
-    execute_query_plan(bridge, plan, param_li.to_vec(), Some(source)).await?
+    pinned(|| execute_query_plan(bridge, plan, param_li.to_vec(), Some(source))).await?
   } else {
     let expr_li = expr_ref_li(plan_ref, insert.source_li.clone())?;
     let width = insert.row_len.max(1) as usize;
@@ -402,13 +402,15 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
   let need_pl_session = has_triggers || has_checks || has_generated;
   let mut pl_host = if need_pl_session {
     Some(
-      build_pl_host(
-        bridge.engine,
-        bridge.auth,
-        &mut txn,
-        has_triggers,
-        bridge.guc,
-      )
+      pinned(|| {
+        build_pl_host(
+          bridge.engine,
+          bridge.auth,
+          &mut txn,
+          has_triggers,
+          bridge.guc,
+        )
+      })
       .await?,
     )
   } else {
@@ -481,7 +483,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       && !defer_autoid
       && let Some(col) = identity
     {
-      let alloc = alloc_auto_id(bridge, &table, col).await?;
+      let alloc = pinned(|| alloc_auto_id(bridge, &table, col)).await?;
       auto_id_fetch_cnt = auto_id_fetch_cnt.saturating_add(1);
       supplied.retain(|(id, _)| *id != col);
       supplied.push((col, value_of_kind(alloc.kind, alloc.value)));
@@ -545,14 +547,16 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     };
 
     let handle_opt = encode_pk_handle(target_meta, &target_row);
-    let conflict = find_conflict(
-      target_store,
-      target_meta,
-      &target_proj,
-      &target_row,
-      handle_opt.as_ref(),
-      &mut txn,
-    )
+    let conflict = pinned(|| {
+      find_conflict(
+        target_store,
+        target_meta,
+        &target_proj,
+        &target_row,
+        handle_opt.as_ref(),
+        &mut txn,
+      )
+    })
     .await?;
 
     if let Some((existing_handle, existing, constraint)) = conflict {
@@ -806,7 +810,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       && defer_autoid
       && let Some(col) = identity
     {
-      let alloc = alloc_auto_id(bridge, &table, col).await?;
+      let alloc = pinned(|| alloc_auto_id(bridge, &table, col)).await?;
       auto_id_fetch_cnt = auto_id_fetch_cnt.saturating_add(1);
       supplied.retain(|(id, _)| *id != col);
       supplied.push((col, value_of_kind(alloc.kind, alloc.value)));
@@ -1220,13 +1224,15 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
   let need_pl_session = has_triggers || has_checks || has_generated;
   let mut pl_host = if need_pl_session {
     Some(
-      build_pl_host(
-        bridge.engine,
-        bridge.auth,
-        &mut txn,
-        has_triggers,
-        bridge.guc,
-      )
+      pinned(|| {
+        build_pl_host(
+          bridge.engine,
+          bridge.auth,
+          &mut txn,
+          has_triggers,
+          bridge.guc,
+        )
+      })
       .await?,
     )
   } else {
@@ -3077,8 +3083,7 @@ async fn find_conflict(
   txn: &mut SqlTxn,
 ) -> PgResult<Option<(Handle, Vec<(ColId, OwnedDatum)>, String)>> {
   if let Some(handle) = handle
-    && let Some(value_li) = store
-      .get(txn, handle, projection)
+    && let Some(value_li) = pinned(|| store.get(txn, handle, projection))
       .await
       .map_err(store_diag)?
   {
@@ -3117,7 +3122,7 @@ async fn find_conflict(
     let Some(entry) = spec.entry(&index_row, &probe_handle).map_err(store_diag)? else {
       continue;
     };
-    let Some(raw) = txn.get(&entry.key).await.map_err(store_diag)? else {
+    let Some(raw) = pinned(|| txn.get(&entry.key)).await.map_err(store_diag)? else {
       continue;
     };
     let decoded = spec
@@ -3129,8 +3134,7 @@ async fn find_conflict(
     if handle == Some(&decoded.handle) {
       continue;
     }
-    if let Some(value_li) = store
-      .get(txn, &decoded.handle, projection)
+    if let Some(value_li) = pinned(|| store.get(txn, &decoded.handle, projection))
       .await
       .map_err(store_diag)?
     {

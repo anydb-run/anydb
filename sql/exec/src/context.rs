@@ -1,7 +1,7 @@
 //! Per-core execution context: deadlines, cancellation, accounting and portal
 //! suspension.
 
-use core::{future::Future, marker::PhantomData, mem::take};
+use core::{future::Future, marker::PhantomData, mem::take, pin::Pin};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind};
@@ -288,29 +288,42 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
   ///
   /// Every TiKV, KV and lock-wait await goes through this entry so a
   /// `CancelRequest` interrupts the RPC instead of waiting for the round trip.
-  pub async fn race<F: Future>(&mut self, fut: F) -> Result<F::Output> {
+  ///
+  /// The returned future is boxed on creation: the debug-profile
+  /// `hio::select` state machine behind one storage wait is roughly 100 KiB,
+  /// and keeping it in the caller's async frame would reserve that much stack
+  /// per awaited storage call. The box leaves callers holding a pointer while
+  /// the poll state lives on the heap.
+  #[inline(never)]
+  pub fn race<'a, F>(&'a mut self, fut: F) -> Pin<Box<impl Future<Output = Result<F::Output>> + 'a>>
+  where
+    F: Future + 'a,
+    F::Output: 'a,
+  {
     let budget = self.budget;
     let abort = self.abort.clone();
-    let guarded = async move {
-      match budget.effective_deadline() {
-        Some(deadline) => match timeout_at(deadline, fut).await {
-          Ok(value) => Ok(value),
-          Err(_) => Err(Error::Timeout(
-            budget
-              .expired_kind(Instant::now())
-              .unwrap_or(TimeoutKind::Statement),
-          )),
+    Box::pin(async move {
+      let guarded = async move {
+        match budget.effective_deadline() {
+          Some(deadline) => match timeout_at(deadline, fut).await {
+            Ok(value) => Ok(value),
+            Err(_) => Err(Error::Timeout(
+              budget
+                .expired_kind(Instant::now())
+                .unwrap_or(TimeoutKind::Statement),
+            )),
+          },
+          None => Ok(fut.await),
+        }
+      };
+      match abort {
+        Some(token) => match hio::select(token.aborted(), guarded).await {
+          Either::Left(()) => Err(Error::Canceled),
+          Either::Right(value) => value,
         },
-        None => Ok(fut.await),
+        None => guarded.await,
       }
-    };
-    match abort {
-      Some(token) => match hio::select(token.aborted(), guarded).await {
-        Either::Left(()) => Err(Error::Canceled),
-        Either::Right(value) => value,
-      },
-      None => guarded.await,
-    }
+    })
   }
 
   /// Timeout family that owns the current failure.

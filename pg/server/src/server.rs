@@ -47,7 +47,7 @@ use crate::{
   guc::{GUC_OFF, GucState, ON_CONFLICT_DEFER_AUTOID, SESSION_REPLICATION_ROLE},
   idle::PgIdleSession,
   query::PrepTable,
-  session::{ActiveCancel, ActiveSession, RunEnd, SessionSeed},
+  session::{ActiveCancel, ActiveSession, RunEnd, SessionSeed, pinned},
   startup::{ServerCfg, StartupReq},
   timeout::{cancel_diag, timeout_diag},
 };
@@ -869,7 +869,7 @@ where
     _idle_park_delay: Duration,
   ) -> RunOutcome<Self::Idle> {
     let pid = conn.pid;
-    match ActiveSession::new(conn).run().await {
+    match pinned(|| ActiveSession::new(conn).run()).await {
       Ok(RunEnd::Idle(park)) => RunOutcome::Idle(*park),
       Ok(RunEnd::Closed { pid }) => RunOutcome::Closed(u64::from(pid)),
       Err(err) => {

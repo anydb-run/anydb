@@ -47,7 +47,7 @@ use ihash::{HashSet, hash64};
 use super::{
   clean_ident,
   exec_bridge::{BridgeCtx, execute_query_plan, handle_col, handle_of, internal, store_diag},
-  resolve_drop_arg_type, resolve_type_and_elem,
+  pinned, resolve_drop_arg_type, resolve_type_and_elem,
   util::{has_kw_prefix, split_top_level},
 };
 use crate::{
@@ -259,16 +259,14 @@ pub(crate) async fn try_exec_ddl(
       Stmt::Create(create) => match &create.object {
         CreateObject::Tenant(def) => {
           let name = node_list_name(arena, def.name)?;
-          engine
-            .create_tenant(&name, engine.default_tenant_timeout)
+          pinned(|| engine.create_tenant(&name, engine.default_tenant_timeout))
             .await
             .map_err(store_diag)?;
           Some(String::from("CREATE TENANT"))
         }
         CreateObject::Database(def) => {
           let name = node_list_name(arena, def.name)?;
-          engine
-            .create_database(auth.tenant_id, &name, auth.role_id)
+          pinned(|| engine.create_database(auth.tenant_id, &name, auth.role_id))
             .await
             .map_err(store_diag)?;
           Some(String::from("CREATE DATABASE"))
@@ -292,31 +290,32 @@ pub(crate) async fn try_exec_ddl(
             RoleScope::DatabaseScoped
           };
           let name = node_list_name(arena, def.name)?;
-          engine
-            .create_role(auth.tenant_id, auth.db_id, &name, scope, None)
+          pinned(|| engine.create_role(auth.tenant_id, auth.db_id, &name, scope, None))
             .await
             .map_err(store_diag)?;
           Some(String::from("CREATE ROLE"))
         }
         CreateObject::Table(def) => {
-          exec_create_table(engine, auth, arena, def, sql, &search_li).await?;
+          pinned(|| exec_create_table(engine, auth, arena, def, sql, &search_li)).await?;
           Some(String::from("CREATE TABLE"))
         }
         CreateObject::Index(def) => {
-          exec_create_index(engine, auth, txn, arena, (def, &search_li), sql).await?;
+          pinned(|| exec_create_index(engine, auth, txn, arena, (def, &search_li), sql)).await?;
           Some(String::from("CREATE INDEX"))
         }
         CreateObject::View(def) => {
-          exec_create_view(CreateViewArgs {
-            engine,
-            auth,
-            txn,
-            bridge,
-            catalog,
-            arena,
-            def,
-            sql,
-            search_li: &search_li,
+          pinned(|| {
+            exec_create_view(CreateViewArgs {
+              engine,
+              auth,
+              txn,
+              bridge,
+              catalog,
+              arena,
+              def,
+              sql,
+              search_li: &search_li,
+            })
           })
           .await?;
           Some(if def.materialized {
@@ -448,12 +447,12 @@ pub(crate) async fn try_exec_ddl(
         }
         AlterObject::Database(def) => {
           let name = node_list_name(arena, def.name)?;
-          exec_alter_database(engine, auth, &name, sql).await?;
+          pinned(|| exec_alter_database(engine, auth, &name, sql)).await?;
           Some(String::from("ALTER DATABASE"))
         }
         AlterObject::Role(def) => {
           let name = node_list_name(arena, def.name)?;
-          exec_alter_role(engine, auth, &name, sql).await?;
+          pinned(|| exec_alter_role(engine, auth, &name, sql)).await?;
           Some(String::from("ALTER ROLE"))
         }
         AlterObject::Publication(def) => {
@@ -636,7 +635,7 @@ pub(crate) async fn try_exec_ddl(
         Some(String::from(tag))
       }
       Stmt::Truncate(trunc) => {
-        exec_truncate(engine, auth, txn, arena, trunc, &search_li).await?;
+        pinned(|| exec_truncate(engine, auth, txn, arena, trunc, &search_li)).await?;
         Some(String::from("TRUNCATE TABLE"))
       }
       Stmt::RefreshMaterializedView(refresh) => {
@@ -649,13 +648,15 @@ pub(crate) async fn try_exec_ddl(
             .view_in(auth.tenant_id, auth.db_id, schema_id, name)
             .is_some()
         });
-        exec_refresh_matview(engine, auth, txn, bridge, catalog, &name).await?;
+        pinned(|| exec_refresh_matview(engine, auth, txn, bridge, catalog, &name)).await?;
         Some(String::from("REFRESH MATERIALIZED VIEW"))
       }
       _ => None,
     };
     if tag.is_some() {
-      engine.persist_embed_meta().await.map_err(store_diag)?;
+      pinned(|| engine.persist_embed_meta())
+        .await
+        .map_err(store_diag)?;
       engine.bump_catalog_epoch();
     }
     Ok(tag)

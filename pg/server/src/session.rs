@@ -6,7 +6,7 @@
 //! dehydrates itself as soon as it reaches `ReadyForQuery('I')` with empty
 //! buffers.
 
-use core::{mem::take, slice, time::Duration};
+use core::{future::Future, mem::take, pin::Pin, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutKind};
@@ -54,6 +54,21 @@ const NOTIFY_POLL: Duration = Duration::from_millis(10);
 
 /// `FATAL` message sent to every backend during administrator shutdown.
 const ADMIN_SHUTDOWN_MSG: &str = "terminating connection due to administrator command";
+
+/// Builds and boxes one session hand-off outside the caller's async frame.
+///
+/// A debug-profile frame dispatch (simple query, parse, bind, execute) spans
+/// several hundred kilobytes because every message arm carries its own future
+/// state. Boxing the hand-off keeps the driver's poll frames within the default
+/// 2 MiB test-thread stack.
+#[inline(never)]
+pub(crate) fn pinned<'a, F, Fut>(make: F) -> Pin<Box<Fut>>
+where
+  F: FnOnce() -> Fut + 'a,
+  Fut: Future + 'a,
+{
+  Box::pin(make())
+}
 
 /// Converts an absolute instant into a coarse Unix millisecond deadline.
 fn deadline_ms(at: Option<Instant>, now: Instant, now_ms: u64) -> u64 {
@@ -371,10 +386,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           self.conn.flush().await?;
         }
         let abort = self.cancel.token.clone();
-        match select(
-          timeout(NOTIFY_POLL, self.conn.wait_readable()),
-          abort.aborted(),
-        )
+        match pinned(|| {
+          select(
+            timeout(NOTIFY_POLL, self.conn.wait_readable()),
+            abort.aborted(),
+          )
+        })
         .await
         {
           Either::Left(Ok(Ok(()))) => {}
@@ -409,10 +426,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           // is answered in place instead of paying park/unpark and overlay
           // serialization. A cancel during the wait closes the connection.
           let abort = self.cancel.token.clone();
-          match select(
-            timeout(self.idle_park_delay, self.conn.wait_readable()),
-            abort.aborted(),
-          )
+          match pinned(|| {
+            select(
+              timeout(self.idle_park_delay, self.conn.wait_readable()),
+              abort.aborted(),
+            )
+          })
           .await
           {
             Either::Left(Ok(Ok(()))) => {}
@@ -438,11 +457,11 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         }
       }
 
-      match self.read_frame().await? {
+      match pinned(|| self.read_frame()).await? {
         ReadOut::Frame(tag) => {
           self.resumed = false;
           self.last_activity = Instant::now();
-          let control = self.handle_payload(tag).await?;
+          let control = pinned(|| self.handle_payload(tag)).await?;
           let notified = self.send_notification_li()?;
           if notified || self.conn.stream.buffered_in() == 0 {
             self.conn.flush().await?;
@@ -485,7 +504,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Handles one complete frontend frame stored in `self.read_buf`.
   async fn handle_payload(&mut self, tag: u8) -> Result<Control> {
     let payload = take(&mut self.read_buf);
-    let outcome = self.handle_frame_bytes(tag, &payload).await;
+    let outcome = pinned(|| self.handle_frame_bytes(tag, &payload)).await;
     self.read_buf = payload;
     outcome
   }
@@ -502,7 +521,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       }
     };
     if self.copy_in.is_some() {
-      return self.handle_copy_in_frame(message).await;
+      return pinned(|| self.handle_copy_in_frame(message)).await;
     }
     if self.skip_until_sync {
       return match message {
@@ -516,7 +535,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       };
     }
     match message {
-      FeMessage::Query { query } => self.simple_query(query).await,
+      // Only the simple-query and `COPY` arms are boxed: they carry the large
+      // executor futures, while the extended-query pipeline must stay
+      // allocation-free in steady state.
+      FeMessage::Query { query } => pinned(|| self.simple_query(query)).await,
       FeMessage::Parse(parse) => {
         self.in_pipeline = true;
         self
@@ -698,7 +720,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       encode::send_be(&mut self.conn, &BeMessage::EmptyQueryResponse)?;
     } else {
       for frag in frag_li {
-        match self.run_fragment(frag.text, frag.char_base).await? {
+        match pinned(|| self.run_fragment(frag.text, frag.char_base)).await? {
           Control::Continue => {}
           Control::StopBatch => break,
           Control::Close => return Ok(Control::Close),
@@ -720,7 +742,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.txn != TxnState::Failed
       && let Some(cmd) = guc::detect_guc_cmd(sql)
     {
-      return self.apply_guc(cmd).await;
+      return pinned(|| self.apply_guc(cmd)).await;
     }
     if let Some(_snapshot) = query::set_transaction_snapshot(sql)
       && self.txn == TxnState::Idle
@@ -735,20 +757,22 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       return Ok(Control::StopBatch);
     }
     if self.replication && R::is_repl_cmd(sql) {
-      return self.repl_query(sql).await;
+      return pinned(|| self.repl_query(sql)).await;
     }
-    self.run_statement(sql, char_base).await
+    pinned(|| self.run_statement(sql, char_base)).await
   }
 
   /// Runs one SQL statement through the executor.
   async fn run_statement(&mut self, sql: &str, char_base: u32) -> Result<Control> {
     let budget = self.timeout.statement_budget(Instant::now());
     let abort = self.cancel.token.clone();
-    let raced = timeout::race(
-      self.session.execute_simple(sql, budget, &abort),
-      budget,
-      &abort,
-    )
+    let raced = pinned(|| {
+      timeout::race(
+        self.session.execute_simple(sql, budget, &abort),
+        budget,
+        &abort,
+      )
+    })
     .await;
     match raced {
       timeout::Race::Done(Ok(out_li)) => {

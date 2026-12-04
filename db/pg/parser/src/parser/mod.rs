@@ -23,7 +23,11 @@ mod stmt;
 mod util;
 
 /// Maximum recursive descent depth accepted before rejecting the statement.
-const MAX_DEPTH: u16 = 256;
+///
+/// A parenthesized sub-select costs about 8.7 KiB of debug-profile stack per
+/// level across the parser frames, so the limit keeps the worst-case descent
+/// inside the default 2 MiB test-thread stack instead of overflowing it.
+const MAX_DEPTH: u16 = 192;
 
 /// `OR` precedence.
 const BP_OR: u8 = 1;
@@ -693,6 +697,9 @@ fn resolve_type(name: &str) -> Option<SqlType> {
     "time with time zone" => SqlType::TimeTz,
     "time without time zone" => SqlType::Time,
     _ if name.starts_with("interval ") => SqlType::Interval,
-    _ => SqlType::list().find(|ty| ty.name() == name)?,
+    // Array aliases such as `_int4` carry their element type in the catalog
+    // (`SqlType::AnyArray` plus an element type), so they must stay unresolved
+    // here instead of becoming a bare concrete array type.
+    _ => SqlType::list().find(|ty| !ty.is_array() && ty.name() == name)?,
   })
 }
