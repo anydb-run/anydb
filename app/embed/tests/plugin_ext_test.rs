@@ -390,9 +390,10 @@ impl Drop for TempExtDir {
 #[cfg(feature = "pg_abi")]
 #[test]
 fn native_c_abi_extension_e2e() -> TestResult {
-  let Some(so_path) = PgAbiHost::FIXTURE_SO_PATH else {
-    return Err("PG_ABI_TEST_SO was not compiled by plugin/pg_abi/build.rs".into());
+  let Some(so_path) = PgAbiHost::fixture_so_path() else {
+    return Err("the C ABI fixture was not compiled by plugin/pg_abi/build.rs".into());
   };
+  let so_path = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
   let ext_dir = TempExtDir::create();
   write(
     ext_dir.path.join("c_demo.control"),

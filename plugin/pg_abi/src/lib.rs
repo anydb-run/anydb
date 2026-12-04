@@ -16,8 +16,8 @@ pub mod stringinfo;
 pub mod varlena;
 
 use std::{
-  env::var,
-  fs::read_to_string,
+  env::{current_exe, var},
+  fs::{read_dir, read_to_string},
   path::{Path, PathBuf},
   rc::Rc,
 };
@@ -96,6 +96,9 @@ pub struct ControlInstallReq<'a> {
   pub cascade: bool,
 }
 
+/// Name of the C `.so` fixture compiled by `build.rs` for integration testing.
+const FIXTURE_SO_NAME: &str = "c_ext_fixture.so";
+
 /// Single-core PostgreSQL C-ABI extension host managing `.control` discovery, `.so` handles, and V1 dispatch.
 pub struct PgAbiHost {
   control_dir_li: Vec<PathBuf>,
@@ -111,9 +114,25 @@ impl Default for PgAbiHost {
 }
 
 impl PgAbiHost {
-  /// Optional C `.so` fixture compiled at build time for integration testing.
+  /// Resolves the C `.so` fixture compiled by the crate build script.
+  ///
+  /// `OUT_DIR` is absolute and becomes stale when a shared `target` directory
+  /// is reused from another worktree, so the fixture is looked up below the
+  /// running test executable's own target profile.
   #[doc(hidden)]
-  pub const FIXTURE_SO_PATH: Option<&'static str> = option_env!("PG_ABI_TEST_SO");
+  #[must_use]
+  pub fn fixture_so_path() -> Option<PathBuf> {
+    option_env!("PG_ABI_TEST_FIXTURE")?;
+    let exe = current_exe().ok()?;
+    exe.ancestors().skip(1).find_map(|anc| {
+      let pkg_build_dir = anc.join("build").join("anydb_pg_abi");
+      read_dir(pkg_build_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path().join("out").join(FIXTURE_SO_NAME))
+        .find(|path| path.is_file())
+    })
+  }
 
   /// Initializes the ABI host with standard `$ANYDB_EXT_DIR` and PostgreSQL system directories.
   #[must_use]

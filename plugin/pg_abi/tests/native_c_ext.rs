@@ -5,7 +5,7 @@ use std::{
   env::temp_dir,
   error::Error as StdError,
   fs::{create_dir_all, remove_dir_all, write},
-  path::{Path, PathBuf},
+  path::Path,
   time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -160,15 +160,15 @@ fn abi_struct_layout_matches_pg19() {
 
 #[test]
 fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn StdError>> {
-  let Some(so_path_str) = PgAbiHost::FIXTURE_SO_PATH else {
+  let Some(so_path) = PgAbiHost::fixture_so_path() else {
     return Ok(());
   };
-  let so_path = PathBuf::from(so_path_str);
   assert!(
     so_path.is_file(),
     "fixture .so missing at {}",
     so_path.display()
   );
+  let so_path_str = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
 
   let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
   let tmp_dir = temp_dir().join(format!("anydb_abi_test_{stamp}"));

@@ -41,10 +41,11 @@ fn main() {
     if let Ok(st) = status
       && st.success()
     {
-      emit(&format!(
-        "cargo:rustc-env=PG_ABI_TEST_SO={}",
-        so_path.display()
-      ));
+      // Only flag that the fixture exists. `OUT_DIR` is an absolute path that
+      // goes stale whenever the shared `target` directory is reused from
+      // another worktree, so `PgAbiHost::fixture_so_path` resolves it next to
+      // the running test binary instead.
+      emit("cargo:rustc-env=PG_ABI_TEST_FIXTURE=1");
     }
   }
 }
