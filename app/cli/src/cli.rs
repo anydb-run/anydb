@@ -9,8 +9,8 @@ use clap_args::{
 
 use crate::{
   cfg::{
-    CliFileCfg, DEFAULT_HOST, DEFAULT_KEYSPACE, DEFAULT_PD, DEFAULT_PORT, DEFAULT_USER, GlobalCfg,
-    OutputFormat, SslMode, parse_duration_ms,
+    CliFileCfg, DEFAULT_HOST, DEFAULT_KEYSPACE_PREFIX, DEFAULT_PD, DEFAULT_PORT, DEFAULT_USER,
+    GlobalCfg, OutputFormat, SslMode, parse_duration_ms,
   },
   error::{Error, Result},
   http,
@@ -93,9 +93,9 @@ pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
     .unwrap_or_default();
   let database = cli_text(matches, "database").or(file.database);
   let tenant = cli_text(matches, "tenant").or(file.tenant);
-  let keyspace_value = cli_text(matches, "keyspace").or(file.keyspace);
-  let keyspace_explicit = keyspace_value.is_some();
-  let keyspace = keyspace_value.unwrap_or_else(|| String::from(DEFAULT_KEYSPACE));
+  let keyspace_value = cli_text(matches, "keyspace-prefix").or(file.keyspace_prefix);
+  let keyspace_prefix_explicit = keyspace_value.is_some();
+  let keyspace_prefix = keyspace_value.unwrap_or_else(|| String::from(DEFAULT_KEYSPACE_PREFIX));
   let pd_raw = cli_text(matches, "pd")
     .or(file.pd)
     .unwrap_or_else(|| String::from(DEFAULT_PD));
@@ -126,8 +126,8 @@ pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
     password,
     database,
     tenant,
-    keyspace,
-    keyspace_explicit,
+    keyspace_prefix,
+    keyspace_prefix_explicit,
     pd,
     sslmode,
     format,
@@ -164,7 +164,12 @@ fn global_arg_li() -> Vec<Arg> {
     ),
     text_arg("database", "DATABASE", "Requested database"),
     text_arg("tenant", "TENANT", "Tenant selected for the session"),
-    text_arg("keyspace", "KEYSPACE", "API v2 keyspace name"),
+    Arg::new("keyspace-prefix")
+      .long("keyspace-prefix")
+      .alias("keyspace")
+      .value_name("PREFIX")
+      .global(true)
+      .help("API v2 keyspace prefix shared by every engine"),
     text_arg("pd", "PD", "PD HTTP address, e.g. 127.0.0.1:2379"),
     Arg::new("sslmode")
       .long("sslmode")

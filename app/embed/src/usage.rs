@@ -2,6 +2,8 @@
 
 use core::mem::size_of;
 
+use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
+
 /// One worker's billing slice, moved as a plain `Copy` value through
 /// `hio::chan` so the hot path never allocates on the way to the Infra core.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -9,10 +11,14 @@ use core::mem::size_of;
 pub struct UsageFlushMsg {
   /// Node that observed the usage.
   pub node_id: u32,
+  /// Engine discriminant that emitted the slice.
+  pub engine_tag: u8,
   /// Tenant owning the usage.
   pub tenant_id: u64,
   /// Database owning the usage.
   pub db_id: u64,
+  /// Authenticated role identifier.
+  pub role_id: u64,
   /// Monotonic SQL CPU microseconds.
   pub sql_cpu_us: u64,
   /// TiKV CPU microseconds attributed by `ExecDetailsV2`.
@@ -56,6 +62,26 @@ impl UsageFlushMsg {
   }
 }
 
+impl From<UsageFlushMsg> for UsageSlice {
+  fn from(msg: UsageFlushMsg) -> Self {
+    let engine = EngineKind::from_tag(msg.engine_tag).unwrap_or(EngineKind::Pg);
+    let mut slice = UsageSlice::new(
+      engine,
+      msg.node_id,
+      TenantId::new(msg.tenant_id),
+      DatabaseId::new(msg.db_id),
+      RoleId::new(msg.role_id),
+    );
+    slice.sql_cpu_us = msg.sql_cpu_us;
+    slice.tikv_cpu_us = msg.tikv_cpu_us;
+    slice.read_op_cnt = msg.processed_key_cnt;
+    slice.processed_byte_cnt = msg.processed_byte_cnt;
+    slice.write_byte_cnt = msg.write_byte_cnt;
+    slice.window_start_ms = msg.window_start_ms;
+    slice
+  }
+}
+
 // The flush message crosses a core boundary through an `hio::chan` ring, so its
 // layout must stay fixed and trivially copyable.
-const _: () = assert!(size_of::<UsageFlushMsg>() == 80);
+const _: () = assert!(size_of::<UsageFlushMsg>() == 88);

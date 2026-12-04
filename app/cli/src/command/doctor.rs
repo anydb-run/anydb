@@ -28,7 +28,7 @@ pub async fn run(cfg: &GlobalCfg, target: &Target, out: &mut dyn Write) -> Resul
     }
   }
 
-  match ks::load(&cfg.pd, &cfg.keyspace).await {
+  match ks::load(&cfg.pd, &cfg.keyspace_prefix).await {
     Ok(Some(info)) => {
       let status = if info.is_enabled() { "ok" } else { "error" };
       row_li.push(row(
@@ -44,11 +44,11 @@ pub async fn run(cfg: &GlobalCfg, target: &Target, out: &mut dyn Write) -> Resul
       }
     }
     Ok(None) => {
-      row_li.push(row("keyspace", "missing", &cfg.keyspace));
+      row_li.push(row("keyspace", "missing", &cfg.keyspace_prefix));
       if failure.is_none() {
         failure = Some(Error::Invalid(format!(
           "keyspace `{}` does not exist",
-          cfg.keyspace
+          cfg.keyspace_prefix
         )));
       }
     }

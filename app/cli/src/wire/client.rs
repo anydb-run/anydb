@@ -72,7 +72,9 @@ impl ClientCfg {
       password: cfg.password.clone(),
       database: target.database.clone(),
       tenant: target.tenant.clone(),
-      keyspace: cfg.keyspace_explicit.then(|| cfg.keyspace.clone()),
+      keyspace: cfg
+        .keyspace_prefix_explicit
+        .then(|| cfg.keyspace_prefix.clone()),
       application_name: String::from(APPLICATION_NAME),
       ssl: cfg.sslmode,
     }

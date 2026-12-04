@@ -129,6 +129,99 @@ fn auto_create_keyspace_accepts_an_explicit_false() {
 }
 
 #[test]
+fn multi_engine_sections_resolve_every_listener() {
+  let file: FileCfg = serde_nt::from_str(
+    "keyspace_prefix: prod\n\
+     pg:\n  enabled: true\n  plain_listen: 127.0.0.1:15432\n\
+     mariadb:\n  enabled: false\n  plain_listen: 127.0.0.1:13306\n\
+     oracle:\n  enabled: true\n  plain_listen: 127.0.0.1:11521\n  tls_listen: 127.0.0.1:11522\n\
+     valkey:\n  enabled: true\n  plain_listen: 127.0.0.1:16379\n",
+  )
+  .expect("multi engine nested text");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("resolved configuration");
+  assert_eq!(cfg.engine.keyspace, "prod");
+  assert_eq!(cfg.plain_listen.to_string(), "127.0.0.1:15432");
+  assert_eq!(
+    cfg
+      .engine_cfg(anydb_base::EngineKind::Pg)
+      .expect("pg")
+      .plain_listen
+      .to_string(),
+    "127.0.0.1:15432"
+  );
+  let maria = cfg
+    .engine_cfg(anydb_base::EngineKind::MariaDb)
+    .expect("maria");
+  assert!(!maria.enabled);
+  assert_eq!(maria.plain_listen.to_string(), "127.0.0.1:13306");
+  let oracle = cfg
+    .engine_cfg(anydb_base::EngineKind::Oracle)
+    .expect("oracle");
+  assert!(oracle.enabled);
+  assert_eq!(
+    oracle.tls_listen.expect("oracle tls").to_string(),
+    "127.0.0.1:11522"
+  );
+  let valkey = cfg
+    .engine_cfg(anydb_base::EngineKind::Valkey)
+    .expect("valkey");
+  assert!(valkey.enabled);
+  assert_eq!(valkey.plain_listen.to_string(), "127.0.0.1:16379");
+}
+
+#[test]
+fn per_engine_cli_flags_override_the_file_section() {
+  let file: FileCfg = serde_nt::from_str(
+    "pg:\n  plain_listen: 127.0.0.1:15432\n\
+     valkey:\n  enabled: false\n  plain_listen: 127.0.0.1:16379\n",
+  )
+  .expect("multi engine nested text");
+  let cfg = config::build_cfg(
+    &matches(&[
+      "anydbd",
+      "--pg-plain-listen",
+      "127.0.0.1:25432",
+      "--valkey-enabled",
+      "true",
+      "--valkey-plain-listen",
+      "127.0.0.1:26379",
+    ]),
+    file,
+  )
+  .expect("cli override");
+  assert_eq!(
+    cfg
+      .engine_cfg(anydb_base::EngineKind::Pg)
+      .expect("pg")
+      .plain_listen
+      .to_string(),
+    "127.0.0.1:25432"
+  );
+  let valkey = cfg
+    .engine_cfg(anydb_base::EngineKind::Valkey)
+    .expect("valkey");
+  assert!(valkey.enabled);
+  assert_eq!(valkey.plain_listen.to_string(), "127.0.0.1:26379");
+}
+
+#[test]
+fn keyspace_prefix_replaces_the_legacy_keyspace_key() {
+  let file: FileCfg = serde_nt::from_str("keyspace: legacy\n").expect("legacy alias");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("resolved configuration");
+  assert_eq!(cfg.engine.keyspace, "legacy");
+
+  let cfg = config::build_cfg(
+    &matches(&["anydbd", "--keyspace-prefix", "modern"]),
+    FileCfg::default(),
+  )
+  .expect("cli prefix");
+  assert_eq!(cfg.engine.keyspace, "modern");
+
+  let cfg = config::build_cfg(&matches(&["anydbd"]), FileCfg::default()).expect("default prefix");
+  assert_eq!(cfg.engine.keyspace, "anydb");
+}
+
+#[test]
 fn csv_list_is_trimmed() {
   let cfg = config::build_cfg(
     &matches(&[

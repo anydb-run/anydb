@@ -65,6 +65,7 @@ hio = { workspace = true, features = [
   "mesh",
   "ext"
 ] }
+hio_req.workspace = true
 clap_args = "0.1.9"
 log = "0.4.35"
 anydb = { workspace = true, default-features = false }
@@ -75,6 +76,7 @@ anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_engine_spi.workspace = true
 anydb_net.workspace = true
+anydb_usage.workspace = true
 anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }
 anydb_pg_repl = { workspace = true, optional = true }

@@ -1,7 +1,7 @@
 [package]
 name = "anydb_usage"
-description = "anydb_usage"
-keywords = ["anydb"]
+description = "Real-time per-engine, per-tenant, per-database and per-role usage accounting"
+keywords = ["anydb", "billing", "usage", "multi-tenant", "thread-per-core"]
 categories = ["database"]
 version.workspace = true
 edition.workspace = true
@@ -14,4 +14,12 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_engine_spi.workspace = true
+anydb_tuple.workspace = true
+hio = { workspace = true, features = ["chan"] }
+ihash = "0.2.4"
 thiserror = "2.0.21"
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock"] }

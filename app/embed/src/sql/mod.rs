@@ -15,8 +15,8 @@ use core::{fmt::Write as _, mem::take, str::from_utf8, time::Duration};
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, EffectiveTimeout, Oid, OidMap, OwnedDatum, PgDiag, RoleId, SqlType, TimeoutBudget,
-  TimeoutCeiling, TimeoutCfg, TimeoutKind, now_us,
+  ColId, EffectiveTimeout, EngineKind, Oid, OidMap, OwnedDatum, PgDiag, RoleId, SqlType,
+  TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, now_us,
   pg_err::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
     SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
@@ -427,8 +427,10 @@ impl EmbedSqlSession {
     let delta = self.usage.commit(self.auth.tenant_id, self.auth.db_id);
     let msg = UsageFlushMsg {
       node_id,
+      engine_tag: EngineKind::Pg as u8,
       tenant_id: self.auth.tenant_id.get(),
       db_id: self.auth.db_id.get(),
+      role_id: self.auth.role_id.get(),
       sql_cpu_us: delta.sql_cpu_us,
       tikv_cpu_us: delta.tikv_cpu_us,
       processed_key_cnt: delta.processed_key_cnt,

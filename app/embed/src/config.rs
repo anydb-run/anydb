@@ -266,6 +266,13 @@ impl AnyDbConfig {
     Ok(self)
   }
 
+  /// Keyspace prefix shared by every engine (`<prefix>_sys` and `<prefix>_<engine>`).
+  #[inline]
+  #[must_use]
+  pub fn keyspace_prefix(&self) -> &str {
+    &self.keyspace
+  }
+
   /// Whether the configuration targets the local deterministic cluster.
   #[inline]
   pub fn is_mock(&self) -> bool {

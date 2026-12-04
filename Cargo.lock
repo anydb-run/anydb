@@ -107,6 +107,7 @@ dependencies = [
  "anydb_store",
  "anydb_sysview",
  "anydb_trigger",
+ "anydb_usage",
  "ctor",
  "hio",
  "hio_mesh",
@@ -812,10 +813,12 @@ dependencies = [
  "anydb_pg_spi",
  "anydb_plugin",
  "anydb_plugin_spi",
+ "anydb_usage",
  "clap_args",
  "ctor",
  "hio",
  "hio_mock",
+ "hio_req",
  "log",
  "log_init",
  "serde",
@@ -906,6 +909,11 @@ dependencies = [
 name = "anydb_usage"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_engine_spi",
+ "anydb_tuple",
+ "hio",
+ "ihash",
  "thiserror 2.0.21",
 ]
 

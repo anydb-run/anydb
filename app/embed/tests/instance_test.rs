@@ -457,6 +457,17 @@ fn usage_for_isolates_per_tenant_and_database_slices() -> TestResult {
     let total = instance.usage_total();
     assert_eq!(total.sql_cpu_us, 1320);
     assert_eq!(total.request_cnt, 15);
+
+    let rollup = instance.usage_rollup();
+    let rollup = rollup.borrow();
+    assert_eq!(
+      rollup
+        .tenant_total(1, 10)
+        .expect("tenant rollup")
+        .sql_cpu_us,
+      350
+    );
+    assert!(!rollup.row_li().is_empty());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

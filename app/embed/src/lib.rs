@@ -68,8 +68,9 @@ pub use engine::{CatalogDirectory, EngineCtx};
 pub use error::{Error, Result};
 #[cfg(feature = "pg")]
 pub use instance::{
-  AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, WorkerReq, own_output,
-  run_topology, run_topology_with_plugins,
+  AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, UsageMirrorTx,
+  WorkerReq, own_output, run_topology, run_topology_with_plugins,
+  run_topology_with_plugins_and_usage,
 };
 pub use metrics::RuntimeMetrics;
 #[cfg(feature = "mariadb")]

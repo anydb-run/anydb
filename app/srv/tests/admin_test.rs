@@ -3,7 +3,11 @@
 use std::error;
 
 use anydb::{AnyDbConfig, AnyDbInstance};
-use anydb_srv::admin::{CoreStatReport, MetricsSnapshot, route, route_with_health};
+use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
+use anydb_srv::admin::{
+  CoreStatReport, MetricsSnapshot, route, route_with_health, route_with_usage,
+};
+use anydb_usage::UsageRollup;
 use hio::MockRuntime;
 
 fn snapshot() -> MetricsSnapshot {
@@ -95,6 +99,56 @@ fn live_query_increments_the_exported_counter() -> Result<(), Box<dyn error::Err
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
+}
+
+#[test]
+fn usage_endpoint_renders_filtered_json_and_metrics() {
+  let mut rollup = UsageRollup::new();
+  let mut slice = UsageSlice::new(
+    EngineKind::Pg,
+    7,
+    TenantId::new(1),
+    DatabaseId::new(2),
+    RoleId::new(3),
+  );
+  slice.sql_cpu_us = 42;
+  slice.tikv_cpu_us = 7;
+  slice.read_op_cnt = 5;
+  slice.window_start_ms = 1_000;
+  rollup.ingest(slice);
+
+  let response = route_with_usage(
+    "/v1/usage?tenant_id=1&engine=pg&db_id=2",
+    &snapshot(),
+    true,
+    Some(&rollup),
+  );
+  assert_eq!(response.status, 200);
+  assert_eq!(response.content_type, "application/json; charset=utf-8");
+  assert!(response.body.contains("\"engine\":\"pg\""));
+  assert!(response.body.contains("\"tenant_id\":1"));
+  assert!(response.body.contains("\"sql_cpu_us\":42"));
+  assert!(response.body.contains("\"tikv_cpu_us\":7"));
+
+  let filtered = route_with_usage("/v1/usage?tenant_id=9", &snapshot(), true, Some(&rollup));
+  assert_eq!(filtered.body, "{\"hourly\":[],\"daily\":[]}");
+
+  let metrics = route_with_usage("/metrics", &snapshot(), true, Some(&rollup));
+  assert!(metrics.body.contains("anydb_usage_sql_cpu_us_total"));
+  assert!(metrics.body.contains("anydb_usage_read_op_total"));
+
+  let empty = route("/v1/usage", &snapshot());
+  assert_eq!(empty.status, 200);
+  assert_eq!(empty.body, "{\"hourly\":[],\"daily\":[]}");
+
+  let invalid = route_with_usage(
+    "/v1/usage?tenant_id=not-a-number",
+    &snapshot(),
+    true,
+    Some(&rollup),
+  );
+  assert_eq!(invalid.status, 400);
+  assert!(invalid.body.contains("invalid usage query"));
 }
 
 #[test]

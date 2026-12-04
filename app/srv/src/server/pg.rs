@@ -17,6 +17,7 @@ use anydb::{
   instance::{DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, InvalidationRx},
   run_slot_coordinator_until, slot_coordinator_channel,
 };
+use anydb_base::UsageSlice;
 use anydb_catalog::CatalogInvalidation;
 use anydb_pg_net::{CancelHub, Listener, NetCfg, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_proto::ServerSecret;
@@ -24,6 +25,7 @@ use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::{CancelCfg, Server, ServerCfg, ServerStat, SessionOpenSpi};
 use anydb_pg_spi::{PgResult, SessionAuth};
 use anydb_plugin_spi::PluginSet;
+use anydb_usage::UsageRollup;
 use hio::{
   Either,
   chan::{MAsyncRx, mpmc},
@@ -131,13 +133,15 @@ pub(crate) fn topology_until_with_plugins(
   let (stat_tx, stat_rx) =
     mpmc::bounded_async::<CoreStatReport>(worker_cnt.saturating_mul(16).max(16));
   let (slot_tx, slot_rx) = slot_coordinator_channel(4096);
+  let (usage_tx, usage_rx) = mpmc::bounded_async::<UsageSlice>(4096);
   let engine_cfg = cfg.engine.clone();
   let infra_stop_rx = stop_rx.clone();
-  let boot_li = anydb::run_topology_with_plugins(
+  let boot_li = anydb::run_topology_with_plugins_and_usage(
     engine_cfg,
     plugin_set,
     &infra_stop_rx,
     &src_rx,
+    Some(usage_tx),
     move |idx, engine, inv| {
       let worker_cfg = cfg.clone();
       let hub = hub.clone();
@@ -147,8 +151,10 @@ pub(crate) fn topology_until_with_plugins(
       let stat_rx = stat_rx.clone();
       let slot_tx = slot_tx.clone();
       let slot_rx = slot_rx.clone();
+      let usage_rx = usage_rx.clone();
       let worker_stop_rx = stop_rx.clone();
       async move {
+        let usage_rollup = Rc::new(RefCell::new(UsageRollup::new()));
         let Some(port) = port_opt else {
           return Err(format!("invalid SQL worker core index {idx}"));
         };
@@ -188,6 +194,15 @@ pub(crate) fn topology_until_with_plugins(
         let coord_done_close = if idx == 1 {
           let (done_close, done_rx) = mpmc::null_async();
           spawn_local(run_slot_coordinator_until(slot_rx, done_rx));
+          let forward_rollup = Rc::clone(&usage_rollup);
+          spawn_local(async move {
+            loop {
+              let Ok(slice) = usage_rx.recv().await else {
+                break;
+              };
+              forward_rollup.borrow_mut().ingest(slice);
+            }
+          });
           let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
             node_id: 1,
             infra_core_cnt: 1,
@@ -198,18 +213,22 @@ pub(crate) fn topology_until_with_plugins(
             },
             ..MetricsSnapshot::default()
           }));
-          spawn_local(admin::serve_with_report(
+          spawn_local(admin::serve_with_report_and_usage(
             admin_addr,
-            snapshot,
-            Rc::clone(&engine.metrics),
-            Rc::clone(&stat_li),
-            Some(stat_rx),
+            admin::AdminState::new(
+              snapshot,
+              Rc::clone(&engine.metrics),
+              Rc::clone(&stat_li),
+              Some(stat_rx),
+              Some(usage_rollup),
+            ),
             stop.clone(),
           ));
           Some(done_close)
         } else {
           drop(stat_rx);
           drop(slot_rx);
+          drop(usage_rx);
           None
         };
         let report_engine = Rc::clone(&engine);
@@ -286,6 +305,7 @@ pub(crate) async fn serve_with_plugins(
     .build()
     .await?;
   let engine = instance.engine_handle();
+  let usage_rollup = instance.usage_rollup();
   seed_mock_password(&engine).await?;
   let metrics = Rc::clone(&engine.metrics);
   let net_cfg = net_cfg(&cfg)?;
@@ -303,11 +323,12 @@ pub(crate) async fn serve_with_plugins(
     ..MetricsSnapshot::default()
   }));
   let stat_li: Rc<RefCell<Vec<ServerStat>>> = Rc::new(RefCell::new(Vec::new()));
-  spawn_local(admin::serve(
+  spawn_local(admin::serve_with_usage(
     cfg.admin_listen,
     Rc::clone(&snapshot),
     Rc::clone(&metrics),
     Rc::clone(&stat_li),
+    usage_rollup,
     stop.clone(),
   ));
 

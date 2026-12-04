@@ -1,30 +1,27 @@
 //! Admin HTTP endpoint: Prometheus metrics, liveness and readiness.
 
-use core::{
-  cell::{Cell, RefCell},
-  fmt::Write as _,
-  net::SocketAddr,
-  str::from_utf8,
-  time::Duration,
-};
+use core::{cell::RefCell, fmt::Write as _, net::SocketAddr, str::from_utf8, time::Duration};
 use std::{collections::BTreeMap, rc::Rc};
 
 use anydb::RuntimeMetrics;
+use anydb_net::{ListenerCfg, NetConn, NetListener};
 use anydb_pg_net::Shutdown;
 use anydb_pg_server::ServerStat;
+use anydb_usage::{UsageFilter, UsageRollup};
 use hio::{
   Either,
-  buf::{AsyncReadRent, LocalBufMut, WriteRentExt},
+  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   chan::{MAsyncRx, mpmc},
-  net::{AsDriverSock, Shutdown as NetShutdown, current_net_core},
+  net::current_net_core,
   select, spawn_local,
-  tcp::{TcpListener, TcpStream},
+  sync::Semaphore,
   time::timeout,
 };
+use hio_req::{find_colon, find_lf};
 
 use crate::{
   error::{Error, Result},
-  net_tune::{arm_keep_alive, arm_user_timeout, listener_opt},
+  net_tune::{DEFER_ACCEPT_SEC, TCP_USER_TIMEOUT, keep_alive},
 };
 
 /// Largest request head the admin endpoint accepts.
@@ -32,7 +29,9 @@ const MAX_HEAD: usize = 8 * 1024;
 /// Bytes requested per read.
 const READ_CHUNK: usize = 2 * 1024;
 /// Maximum concurrent admin connections; further peers wait in the backlog.
-const MAX_ADMIN_CONN: u32 = 64;
+const MAX_ADMIN_CONN: usize = 64;
+/// Empty usage report returned when no rollup is attached.
+const EMPTY_USAGE_JSON: &str = "{\"hourly\":[],\"daily\":[]}";
 /// Deadline for one request head, so a slowloris cannot hold a task forever.
 const READ_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -318,18 +317,50 @@ impl AdminResponse {
 /// Routes one request target.
 #[must_use]
 pub fn route(path: &str, snapshot: &MetricsSnapshot) -> AdminResponse {
-  route_with_health(path, snapshot, true)
+  route_with_usage(path, snapshot, true, None)
 }
 
 /// Routes one request target using explicit multi-core readiness state for `/healthz`.
 #[must_use]
 pub fn route_with_health(path: &str, snapshot: &MetricsSnapshot, ready: bool) -> AdminResponse {
-  let path = path.split('?').next().unwrap_or(path);
-  match path {
-    "/metrics" => AdminResponse {
-      status: 200,
-      content_type: "text/plain; version=0.0.4; charset=utf-8",
-      body: snapshot.render(),
+  route_with_usage(path, snapshot, ready, None)
+}
+
+/// Routes one request target with an attached usage rollup.
+#[must_use]
+pub fn route_with_usage(
+  path: &str,
+  snapshot: &MetricsSnapshot,
+  ready: bool,
+  usage: Option<&UsageRollup>,
+) -> AdminResponse {
+  let (target, query) = split_target(path);
+  match target {
+    "/metrics" => {
+      let mut body = snapshot.render();
+      if let Some(rollup) = usage {
+        body.push_str(&rollup.render_prometheus());
+      }
+      AdminResponse {
+        status: 200,
+        content_type: "text/plain; version=0.0.4; charset=utf-8",
+        body,
+      }
+    }
+    "/v1/usage" => match UsageFilter::parse_query(query) {
+      Ok(filter) => AdminResponse {
+        status: 200,
+        content_type: "application/json; charset=utf-8",
+        body: usage.map_or_else(
+          || String::from(EMPTY_USAGE_JSON),
+          |rollup| rollup.render_json(&filter),
+        ),
+      },
+      Err(err) => AdminResponse {
+        status: 400,
+        content_type: "application/json; charset=utf-8",
+        body: format!("{{\"error\":\"{err}\"}}"),
+      },
     },
     "/healthz" if ready => AdminResponse {
       status: 200,
@@ -354,6 +385,13 @@ pub fn route_with_health(path: &str, snapshot: &MetricsSnapshot, ready: bool) ->
   }
 }
 
+fn split_target(target: &str) -> (&str, &str) {
+  match target.split_once('?') {
+    Some((path, query)) => (path, query),
+    None => (target, ""),
+  }
+}
+
 /// Serves the admin endpoint until shutdown without cross-core stat reports.
 ///
 /// # Errors
@@ -366,7 +404,33 @@ pub async fn serve(
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
   stop: Shutdown,
 ) -> Result<()> {
-  serve_with_report(addr, snapshot, metrics, stat_li, None, stop).await
+  serve_with_report_and_usage(
+    addr,
+    AdminState::new(snapshot, metrics, stat_li, None, None),
+    stop,
+  )
+  .await
+}
+
+/// Serves the admin endpoint with an attached usage rollup until shutdown.
+///
+/// # Errors
+///
+/// Returns a bind, accept, read or write failure.
+pub async fn serve_with_usage(
+  addr: SocketAddr,
+  snapshot: Rc<RefCell<MetricsSnapshot>>,
+  metrics: Rc<RuntimeMetrics>,
+  stat_li: Rc<RefCell<Vec<ServerStat>>>,
+  usage: Rc<RefCell<UsageRollup>>,
+  stop: Shutdown,
+) -> Result<()> {
+  serve_with_report_and_usage(
+    addr,
+    AdminState::new(snapshot, metrics, stat_li, None, Some(usage)),
+    stop,
+  )
+  .await
 }
 
 /// Serves the admin endpoint until shutdown, optionally folding [`CoreStatReport`] samples.
@@ -382,69 +446,110 @@ pub async fn serve_with_report(
   report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
   stop: Shutdown,
 ) -> Result<()> {
+  serve_with_report_and_usage(
+    addr,
+    AdminState::new(snapshot, metrics, stat_li, report_rx, None),
+    stop,
+  )
+  .await
+}
+
+/// Shared state of one admin listener task set.
+pub struct AdminState {
+  snapshot: Rc<RefCell<MetricsSnapshot>>,
+  metrics: Rc<RuntimeMetrics>,
+  stat_li: Rc<RefCell<Vec<ServerStat>>>,
+  report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
+  report_map: Rc<RefCell<BTreeMap<usize, CoreStatReport>>>,
+  usage: Option<Rc<RefCell<UsageRollup>>>,
+}
+
+impl AdminState {
+  /// Builds admin state from per-core handles.
+  #[must_use]
+  pub fn new(
+    snapshot: Rc<RefCell<MetricsSnapshot>>,
+    metrics: Rc<RuntimeMetrics>,
+    stat_li: Rc<RefCell<Vec<ServerStat>>>,
+    report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
+    usage: Option<Rc<RefCell<UsageRollup>>>,
+  ) -> Self {
+    Self {
+      snapshot,
+      metrics,
+      stat_li,
+      report_rx,
+      report_map: Rc::new(RefCell::new(BTreeMap::new())),
+      usage,
+    }
+  }
+
+  fn clone_handle(&self) -> Self {
+    Self {
+      snapshot: Rc::clone(&self.snapshot),
+      metrics: Rc::clone(&self.metrics),
+      stat_li: Rc::clone(&self.stat_li),
+      report_rx: self.report_rx.clone(),
+      report_map: Rc::clone(&self.report_map),
+      usage: self.usage.clone(),
+    }
+  }
+}
+
+/// Serves the admin endpoint with stat reports and an optional usage rollup.
+///
+/// # Errors
+///
+/// Returns a bind, accept, read or write failure.
+pub async fn serve_with_report_and_usage(
+  addr: SocketAddr,
+  state: AdminState,
+  stop: Shutdown,
+) -> Result<()> {
   let core = current_net_core();
-  let opt = listener_opt();
-  let listener = TcpListener::bind_with_opt(core, addr, &opt, 1024)
+  let cfg = ListenerCfg {
+    nodelay: true,
+    tcp_defer_accept: Some(DEFER_ACCEPT_SEC),
+    keep_alive: Some(keep_alive()),
+    tcp_user_timeout: Some(TCP_USER_TIMEOUT),
+  };
+  let listener = NetListener::bind_tcp(core, addr, cfg)
     .map_err(|err| Error::Server(format!("admin bind failed: {err}")))?;
-  let report_map = Rc::new(RefCell::new(BTreeMap::<usize, CoreStatReport>::new()));
   // A slow or stalled peer may only occupy its own task, never the accept
-  // loop, so `/metrics`, `/healthz` and `/livez` stay answerable.
-  let active = Rc::new(Cell::new(0_u32));
+  // loop, so `/metrics`, `/healthz`, `/livez` and `/v1/usage` stay answerable.
+  let active = Rc::new(Semaphore::new(MAX_ADMIN_CONN));
+  let zero = Rc::new(Semaphore::new(0));
   loop {
-    let accepted = select(listener.accept(), stop.wait()).await;
-    let (stream, _peer) = match accepted {
+    let accepted = select(listener.accept_plain(), stop.wait()).await;
+    let conn = match accepted {
       Either::Right(()) => break,
-      Either::Left(Ok(pair)) => pair,
+      Either::Left(Ok(conn)) => conn,
       Either::Left(Err(err)) => {
         return Err(Error::Server(format!("admin accept failed: {err}")));
       }
     };
-    if active.get() >= MAX_ADMIN_CONN {
-      // Shed the excess connection; the kernel backlog remains bounded too.
-      drop(stream);
-      continue;
-    }
-    active.set(active.get().saturating_add(1));
-    let snapshot = Rc::clone(&snapshot);
-    let metrics = Rc::clone(&metrics);
-    let stat_li = Rc::clone(&stat_li);
-    let report_rx = report_rx.clone();
-    let report_map = Rc::clone(&report_map);
-    let active = Rc::clone(&active);
+    let permit = match active.try_acquire_pair_owned(&zero, 1, 0) {
+      Ok((permit, _zero)) => permit,
+      Err(_) => {
+        // Shed the excess connection; the kernel backlog remains bounded too.
+        drop(conn);
+        continue;
+      }
+    };
+    let state = state.clone_handle();
     spawn_local(async move {
-      // Keep-alive and a bounded unacknowledged write are best effort, matching
-      // the PostgreSQL listener tuning.
-      let driver = stream.driver().as_ref();
-      let _ = arm_keep_alive(driver, stream.driver_sock());
-      let _ = arm_user_timeout(driver, stream.driver_sock(), Duration::from_secs(60));
-      if let Err(err) = handle(
-        stream,
-        &snapshot,
-        &metrics,
-        &stat_li,
-        report_rx.as_ref(),
-        &report_map,
-      )
-      .await
-      {
+      let _permit = permit;
+      if let Err(err) = handle(conn, &state).await {
         log::debug!("anydbd: admin request failed: {err}");
       }
-      active.set(active.get().saturating_sub(1));
     });
   }
   Ok(())
 }
 
 /// Handles one request/response exchange.
-async fn handle(
-  mut stream: TcpStream,
-  snapshot: &Rc<RefCell<MetricsSnapshot>>,
-  metrics: &Rc<RuntimeMetrics>,
-  stat_li: &Rc<RefCell<Vec<ServerStat>>>,
-  report_rx: Option<&MAsyncRx<mpmc::Ring<CoreStatReport>>>,
-  report_map: &Rc<RefCell<BTreeMap<usize, CoreStatReport>>>,
-) -> Result<()> {
-  let head = match timeout(READ_HEAD_TIMEOUT, read_head(&mut stream)).await {
+async fn handle(mut conn: NetConn, state: &AdminState) -> Result<()> {
+  let head = match timeout(READ_HEAD_TIMEOUT, read_head(&mut conn)).await {
     Ok(head) => head?,
     Err(_) => {
       return Err(Error::Server(String::from(
@@ -452,10 +557,10 @@ async fn handle(
       )));
     }
   };
-  let mut current = snapshot.borrow().clone();
+  let mut current = state.snapshot.borrow().clone();
   let mut ready = true;
-  if let Some(rx) = report_rx {
-    let mut map = report_map.borrow_mut();
+  if let Some(rx) = state.report_rx.as_ref() {
+    let mut map = state.report_map.borrow_mut();
     while let Ok(report) = rx.try_recv() {
       map.insert(report.core_idx, report);
     }
@@ -464,48 +569,86 @@ async fn handle(
       current.apply_core_report_li(&report_li);
       ready = report_li.iter().any(|report| report.ready);
     } else {
-      current.apply_runtime(metrics);
-      current.apply_stat(&stat_li.borrow());
+      current.apply_runtime(&state.metrics);
+      current.apply_stat(&state.stat_li.borrow());
     }
   } else {
-    current.apply_runtime(metrics);
-    current.apply_stat(&stat_li.borrow());
+    current.apply_runtime(&state.metrics);
+    current.apply_stat(&state.stat_li.borrow());
   }
-  let response = route_with_health(request_path(&head), &current, ready);
-  let (res, _buf) = stream.write_all(response.encode()).await;
+  let response = {
+    let usage_guard = state.usage.as_ref().map(|rollup| rollup.borrow());
+    route_with_usage(request_path(&head), &current, ready, usage_guard.as_deref())
+  };
+  let (res, _buf) = conn.io.write_all(response.encode()).await;
   res.map_err(|err| Error::Server(format!("admin write failed: {err}")))?;
-  stream
-    .shutdown(NetShutdown::Both)
+  conn
+    .io
+    .shutdown()
     .await
     .map_err(|err| Error::Server(format!("admin shutdown failed: {err}")))?;
   Ok(())
 }
 
-/// Reads the request head, bounded by [`MAX_HEAD`].
-async fn read_head(stream: &mut TcpStream) -> Result<Vec<u8>> {
+/// Reads the request head, bounded by [`MAX_HEAD`], using the listener buffer pool.
+async fn read_head(conn: &mut NetConn) -> Result<Vec<u8>> {
   let mut acc = Vec::with_capacity(READ_CHUNK);
+  let mut scanned = 0_usize;
   loop {
-    let (res, chunk) = stream.read(LocalBufMut::with_cap(READ_CHUNK)).await;
+    let buf = conn.pool.alloc_for(READ_CHUNK).ok_or_else(|| {
+      Error::Server(String::from(
+        "admin buffer pool has no block for the request head",
+      ))
+    })?;
+    let (res, chunk) = conn.io.read(buf).await;
     let cnt = res.map_err(|err| Error::Server(format!("admin read failed: {err}")))?;
     if cnt == 0 {
       break;
     }
     acc.extend_from_slice(&chunk.as_slice()[..cnt]);
-    if acc.windows(4).any(|window| window == b"\r\n\r\n") || acc.len() >= MAX_HEAD {
+    if head_end(&acc, &mut scanned).is_some() || acc.len() >= MAX_HEAD {
       break;
     }
   }
   Ok(acc)
 }
 
+/// Finds the end of the HTTP head using the shared `find_lf` scanner.
+fn head_end(raw: &[u8], scanned: &mut usize) -> Option<usize> {
+  let mut line_start = *scanned;
+  while let Some(offset) = find_lf(&raw[line_start..]) {
+    let lf = line_start + offset;
+    if lf == line_start || (lf == line_start + 1 && raw[line_start] == b'\r') {
+      *scanned = lf + 1;
+      return Some(lf + 1);
+    }
+    line_start = lf + 1;
+  }
+  *scanned = line_start;
+  None
+}
+
 /// Extracts the request target path from a request head.
 fn request_path(head: &[u8]) -> &str {
-  let text = from_utf8(head).unwrap_or("");
-  let mut part_iter = text.lines();
-  let Some(line) = part_iter.next() else {
-    return "";
-  };
-  line.split_whitespace().nth(1).unwrap_or("")
+  let line_end = find_lf(head).unwrap_or(head.len());
+  let text = from_utf8(&head[..line_end]).unwrap_or("");
+  let mut part_iter = text.split_ascii_whitespace();
+  let _method = part_iter.next();
+  let target = part_iter.next().unwrap_or("");
+  absolute_path(target)
+}
+
+/// Strips an absolute-form scheme and authority, keeping the origin-form path.
+fn absolute_path(target: &str) -> &str {
+  if let Some(colon) = find_colon(target.as_bytes()) {
+    let rest = &target[colon + 1..];
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    return match rest.find('/') {
+      Some(slash) => &rest[slash..],
+      None => "/",
+    };
+  }
+  target
 }
 
 /// Canonical reason phrase of one status code.

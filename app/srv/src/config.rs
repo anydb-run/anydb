@@ -11,7 +11,7 @@ use anydb::{
   AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg, TlsMode,
   config::AutoIdCfg,
 };
-use anydb_base::{KeyspaceId, TimeoutCeiling};
+use anydb_base::{EngineKind, KeyspaceId, TimeoutCeiling};
 use clap_args::clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::Deserialize;
 
@@ -23,10 +23,24 @@ pub const PROJECT: &str = "anydbd";
 pub const VERSION: [u64; 3] = [0, 1, 0];
 /// Default PostgreSQL listener.
 pub const DEFAULT_PLAIN_LISTEN: &str = "127.0.0.1:5432";
+/// Default keyspace prefix shared by every engine.
+pub const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
 /// Default admin listener.
 pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:9187";
 /// Default drain grace period.
 pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 30_000;
+
+/// Nested `.nt` keys of one protocol engine.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct EngineFileCfg {
+  /// Whether the engine listener is enabled.
+  pub enabled: Option<bool>,
+  /// Plaintext listener address.
+  pub plain_listen: Option<String>,
+  /// Dedicated TLS listener address.
+  pub tls_listen: Option<String>,
+}
 
 /// Nested `.nt` keys of the TiKV client.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -110,8 +124,9 @@ pub struct ColdStoreFileCfg {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct FileCfg {
-  /// API v2 keyspace name.
-  pub keyspace: Option<String>,
+  /// API v2 keyspace prefix shared by every engine.
+  #[serde(alias = "keyspace")]
+  pub keyspace_prefix: Option<String>,
   /// Explicit 24-bit keyspace identifier.
   pub keyspace_id: Option<u32>,
   /// Create the keyspace through PD when it is missing.
@@ -128,12 +143,20 @@ pub struct FileCfg {
   pub tls_cert: Option<String>,
   /// Server key.
   pub tls_key: Option<String>,
-  /// Plaintext PostgreSQL listener.
+  /// Plaintext PostgreSQL listener kept as a legacy alias of `pg.plain_listen`.
   pub plain_listen: Option<String>,
-  /// Dedicated TLS listener.
+  /// Dedicated PostgreSQL TLS listener kept as a legacy alias of `pg.tls_listen`.
   pub tls_listen: Option<String>,
   /// Admin listener.
   pub admin_listen: Option<String>,
+  /// PostgreSQL engine section.
+  pub pg: Option<EngineFileCfg>,
+  /// MariaDB engine section.
+  pub mariadb: Option<EngineFileCfg>,
+  /// Oracle engine section.
+  pub oracle: Option<EngineFileCfg>,
+  /// Valkey engine section.
+  pub valkey: Option<EngineFileCfg>,
   /// PostgreSQL port used by the Unix socket name.
   pub pg_port: Option<u16>,
   /// Directory of the local PostgreSQL socket.
@@ -150,11 +173,26 @@ pub struct FileCfg {
   pub cold_store: Option<ColdStoreFileCfg>,
 }
 
+/// Resolved listener configuration of one protocol engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineCfg {
+  /// Protocol engine.
+  pub kind: EngineKind,
+  /// Whether the engine listener is enabled.
+  pub enabled: bool,
+  /// Plaintext listener address.
+  pub plain_listen: SocketAddr,
+  /// Dedicated TLS listener address.
+  pub tls_listen: Option<SocketAddr>,
+}
+
 /// Fully resolved daemon configuration.
 #[derive(Debug, Clone)]
 pub struct DaemonCfg {
   /// Embedded engine configuration.
   pub engine: AnyDbConfig,
+  /// Per-engine listener configuration in canonical engine order.
+  pub engine_li: Vec<EngineCfg>,
   /// Plaintext PostgreSQL listener.
   pub plain_listen: SocketAddr,
   /// Dedicated TLS listener.
@@ -180,7 +218,11 @@ pub fn configure_cmd(cmd: Command) -> Command {
     .about("anydb per-core shared-nothing server daemon")
     .args([
       text_arg("config", "load a .nt configuration file"),
-      text_arg("keyspace", "API v2 keyspace name"),
+      Arg::new("keyspace-prefix")
+        .long("keyspace-prefix")
+        .alias("keyspace")
+        .num_args(1)
+        .help("API v2 keyspace prefix shared by every engine"),
       text_arg("keyspace-id", "explicit 24-bit keyspace identifier"),
       text_arg(
         "auto-create-keyspace",
@@ -213,6 +255,40 @@ pub fn configure_cmd(cmd: Command) -> Command {
       text_arg("pd-endpoint-li", "comma separated PD endpoints"),
       flag_arg("mock", "run the deterministic in-process cluster"),
     ])
+    .args(engine_arg_li())
+}
+
+/// Builds the per-engine `--<engine>-{enabled,plain-listen,tls-listen}` flags.
+fn engine_arg_li() -> Vec<Arg> {
+  vec![
+    text_arg(
+      "pg-enabled",
+      "enable the pg protocol listener (true or false)",
+    ),
+    text_arg("pg-plain-listen", "plaintext pg listener address"),
+    text_arg("pg-tls-listen", "dedicated TLS pg listener address"),
+    text_arg(
+      "mariadb-enabled",
+      "enable the mariadb protocol listener (true or false)",
+    ),
+    text_arg("mariadb-plain-listen", "plaintext mariadb listener address"),
+    text_arg(
+      "mariadb-tls-listen",
+      "dedicated TLS mariadb listener address",
+    ),
+    text_arg(
+      "oracle-enabled",
+      "enable the oracle protocol listener (true or false)",
+    ),
+    text_arg("oracle-plain-listen", "plaintext oracle listener address"),
+    text_arg("oracle-tls-listen", "dedicated TLS oracle listener address"),
+    text_arg(
+      "valkey-enabled",
+      "enable the valkey protocol listener (true or false)",
+    ),
+    text_arg("valkey-plain-listen", "plaintext valkey listener address"),
+    text_arg("valkey-tls-listen", "dedicated TLS valkey listener address"),
+  ]
 }
 
 /// Builds one value-taking argument.
@@ -258,9 +334,12 @@ pub fn load_file_cfg(path: Option<&Path>) -> Result<FileCfg> {
 ///
 /// Returns an invalid listener address, number or TLS mode.
 pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
-  let keyspace = text(matches, "keyspace")
-    .or(file.keyspace)
-    .unwrap_or_else(|| String::from("anydb"));
+  let keyspace = text(matches, "keyspace-prefix")
+    .or(file.keyspace_prefix.clone())
+    .unwrap_or_else(|| String::from(DEFAULT_KEYSPACE_PREFIX));
+  let legacy_plain = text(matches, "plain-listen").or(file.plain_listen.clone());
+  let legacy_tls = text(matches, "tls-listen").or(file.tls_listen.clone());
+  let engine_li = build_engine_li(matches, &file, legacy_plain, legacy_tls)?;
   let keyspace_id = match text(matches, "keyspace-id") {
     Some(raw) => Some(parse_keyspace_id(&raw)?),
     None => match file.keyspace_id {
@@ -393,17 +472,10 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     ..AnyDbConfig::default()
   };
   let engine = engine.validate()?;
-
-  let plain_listen = parse_addr(
-    text(matches, "plain-listen")
-      .or(file.plain_listen)
-      .unwrap_or_else(|| String::from(DEFAULT_PLAIN_LISTEN)),
-    "plain-listen",
-  )?;
-  let tls_listen = match text(matches, "tls-listen").or(file.tls_listen) {
-    Some(raw) => Some(parse_addr(raw, "tls-listen")?),
-    None => None,
-  };
+  let pg_cfg = engine_cfg_of(&engine_li, EngineKind::Pg)
+    .ok_or_else(|| Error::Invalid(String::from("missing pg listener configuration")))?;
+  let plain_listen = pg_cfg.plain_listen;
+  let tls_listen = pg_cfg.tls_listen;
   let admin_listen = parse_addr(
     text(matches, "admin-listen")
       .or(file.admin_listen)
@@ -423,6 +495,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   };
   Ok(DaemonCfg {
     engine,
+    engine_li,
     plain_listen,
     tls_listen,
     admin_listen,
@@ -430,6 +503,80 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     pg_port,
     shutdown_grace_ms,
   })
+}
+
+/// Returns the listener configuration of `kind`.
+#[must_use]
+pub fn engine_cfg_of(engine_li: &[EngineCfg], kind: EngineKind) -> Option<&EngineCfg> {
+  engine_li.iter().find(|cfg| cfg.kind == kind)
+}
+
+/// Resolves every protocol engine listener with CLI > file section > legacy > default.
+fn build_engine_li(
+  matches: &ArgMatches,
+  file: &FileCfg,
+  legacy_plain: Option<String>,
+  legacy_tls: Option<String>,
+) -> Result<Vec<EngineCfg>> {
+  let mut engine_li = Vec::with_capacity(EngineKind::ALL.len());
+  for kind in EngineKind::ALL {
+    let section = engine_section(file, kind);
+    let name = kind.as_str();
+    let enabled = match text(matches, &format!("{name}-enabled")) {
+      Some(raw) => parse_bool(&raw, &format!("{name}-enabled"))?,
+      None => section.and_then(|cfg| cfg.enabled).unwrap_or(true),
+    };
+    let plain_arg = format!("{name}-plain-listen");
+    let plain_raw = text(matches, &plain_arg)
+      .or_else(|| section.and_then(|cfg| cfg.plain_listen.clone()))
+      .or_else(|| {
+        if kind == EngineKind::Pg {
+          legacy_plain.clone()
+        } else {
+          None
+        }
+      })
+      .unwrap_or_else(|| format!("127.0.0.1:{}", kind.default_port()));
+    let plain_listen = parse_addr(plain_raw, &plain_arg)?;
+    let tls_arg = format!("{name}-tls-listen");
+    let tls_raw = text(matches, &tls_arg)
+      .or_else(|| section.and_then(|cfg| cfg.tls_listen.clone()))
+      .or_else(|| {
+        if kind == EngineKind::Pg {
+          legacy_tls.clone()
+        } else {
+          None
+        }
+      });
+    let tls_listen = match tls_raw {
+      Some(raw) => Some(parse_addr(raw, &tls_arg)?),
+      None => None,
+    };
+    engine_li.push(EngineCfg {
+      kind,
+      enabled,
+      plain_listen,
+      tls_listen,
+    });
+  }
+  Ok(engine_li)
+}
+
+fn engine_section(file: &FileCfg, kind: EngineKind) -> Option<&EngineFileCfg> {
+  match kind {
+    EngineKind::Pg => file.pg.as_ref(),
+    EngineKind::MariaDb => file.mariadb.as_ref(),
+    EngineKind::Oracle => file.oracle.as_ref(),
+    EngineKind::Valkey => file.valkey.as_ref(),
+  }
+}
+
+impl DaemonCfg {
+  /// Listener configuration of `kind`.
+  #[must_use]
+  pub fn engine_cfg(&self, kind: EngineKind) -> Option<&EngineCfg> {
+    engine_cfg_of(&self.engine_li, kind)
+  }
 }
 
 /// Reads one text argument.

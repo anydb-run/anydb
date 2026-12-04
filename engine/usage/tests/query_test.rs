@@ -1,0 +1,104 @@
+//! `/v1/usage` filter parsing plus JSON and Prometheus rendering.
+
+use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
+use anydb_usage::{BucketKind, UsageFilter, UsageRollup};
+
+fn slice(
+  engine: EngineKind,
+  tenant_id: u64,
+  db_id: u64,
+  role_id: u64,
+  cpu_us: u64,
+  window_start_ms: u64,
+) -> UsageSlice {
+  let mut slice = UsageSlice::new(
+    engine,
+    2,
+    TenantId::new(tenant_id),
+    DatabaseId::new(db_id),
+    RoleId::new(role_id),
+  );
+  slice.sql_cpu_us = cpu_us;
+  slice.tikv_cpu_us = cpu_us / 2;
+  slice.read_op_cnt = 3;
+  slice.write_op_cnt = 4;
+  slice.processed_byte_cnt = 5;
+  slice.write_byte_cnt = 6;
+  slice.net_byte_cnt = 7;
+  slice.logical_byte_delta = -8;
+  slice.window_start_ms = window_start_ms;
+  slice
+}
+
+fn rollup() -> UsageRollup {
+  let mut rollup = UsageRollup::new();
+  rollup.ingest(slice(EngineKind::Pg, 1, 10, 1, 100, 1_000));
+  rollup.ingest(slice(EngineKind::MariaDb, 1, 10, 1, 200, 2_000));
+  rollup.ingest(slice(EngineKind::Pg, 2, 20, 2, 300, 3_000));
+  rollup
+}
+
+#[test]
+fn query_filter_parses_documented_parameters() {
+  let filter =
+    UsageFilter::parse_query("?tenant_id=7&engine=postgres&db_id=3&role_id=9&kind=daily")
+      .expect("valid query");
+  assert_eq!(filter.tenant_id, Some(7));
+  assert_eq!(filter.engine, Some(EngineKind::Pg));
+  assert_eq!(filter.db_id, Some(3));
+  assert_eq!(filter.role_id, Some(9));
+  assert_eq!(filter.kind, Some(BucketKind::Daily));
+  assert!(UsageFilter::parse_query("engine=mysql").is_ok());
+  assert!(UsageFilter::parse_query("engine=unknown").is_err());
+  assert!(UsageFilter::parse_query("tenant_id=x").is_err());
+  assert!(UsageFilter::parse_query("kind=weekly").is_err());
+}
+
+#[test]
+fn json_reports_every_documented_counter_and_honors_filters() {
+  let filter = UsageFilter::parse_query("tenant_id=1").expect("filter");
+  let text = rollup().render_json(&filter);
+  assert!(text.starts_with("{\"hourly\":["));
+  assert!(text.contains("\"engine\":\"pg\""));
+  assert!(text.contains("\"engine\":\"mariadb\""));
+  assert!(text.contains("\"tenant_id\":1"));
+  assert!(!text.contains("\"tenant_id\":2"));
+  assert!(text.contains("\"bucket_hour\":0"));
+  assert!(text.contains("\"bucket_day\":0"));
+  assert!(text.contains("\"sql_cpu_us\":100"));
+  assert!(text.contains("\"tikv_cpu_us\":50"));
+  assert!(text.contains("\"read_op_cnt\":3"));
+  assert!(text.contains("\"write_op_cnt\":4"));
+  assert!(text.contains("\"processed_byte_cnt\":5"));
+  assert!(text.contains("\"write_byte_cnt\":6"));
+  assert!(text.contains("\"net_byte_cnt\":7"));
+  assert!(text.contains("\"logical_byte_delta\":-8"));
+  assert!(text.ends_with("]}"));
+}
+
+#[test]
+fn json_can_restrict_the_bucket_kind() {
+  let filter = UsageFilter::parse_query("kind=hourly").expect("filter");
+  let text = rollup().render_json(&filter);
+  assert!(text.starts_with("{\"hourly\":[{\"engine\""));
+  assert!(text.ends_with("],\"daily\":[]}"));
+}
+
+#[test]
+fn prometheus_aggregates_per_key() {
+  let text = rollup().render_prometheus();
+  assert!(text.contains("# TYPE anydb_usage_sql_cpu_us_total counter"));
+  assert!(
+    text.contains(
+      "anydb_usage_sql_cpu_us_total{engine=\"pg\",tenant_id=\"1\",db_id=\"10\",role_id=\"1\"} 100"
+    ),
+    "{text}"
+  );
+  assert!(
+    text.contains(
+      "anydb_usage_sql_cpu_us_total{engine=\"mariadb\",tenant_id=\"1\",db_id=\"10\",role_id=\"1\"} 200"
+    ),
+    "{text}"
+  );
+  assert!(text.contains("anydb_usage_read_op_total{"));
+}

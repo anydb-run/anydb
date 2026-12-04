@@ -105,6 +105,7 @@ anydb_plpgsql = { workspace = true, optional = true }
 anydb_store.workspace = true
 anydb_sysview = { workspace = true, optional = true }
 anydb_trigger = { workspace = true, optional = true }
+anydb_usage.workspace = true
 thiserror = "2.0.21"
 
 [dev-dependencies]

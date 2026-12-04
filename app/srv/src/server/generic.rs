@@ -7,10 +7,11 @@
 
 #[cfg(not(feature = "pg"))]
 use core::cell::Cell;
+use std::net::SocketAddr;
 #[cfg(not(feature = "pg"))]
 use std::rc::Rc;
 
-use anydb::{EngineModuleDesc, module_addr, module_li};
+use anydb::{EngineModuleDesc, module_li};
 use anydb_base::EngineKind;
 use anydb_net::{ListenerCfg, NetListener, Shutdown};
 #[cfg(not(feature = "pg"))]
@@ -29,12 +30,11 @@ use crate::{
 
 /// Binds one placeholder listener for `desc` on its default protocol port.
 pub(crate) fn spawn_listener(
-  cfg: &DaemonCfg,
+  addr: SocketAddr,
   desc: EngineModuleDesc,
   stop: &Shutdown,
 ) -> Result<JoinHandle<Result<()>>> {
   let core = current_net_core();
-  let addr = module_addr(cfg.plain_listen, desc);
   let listener = NetListener::bind_tcp(core, addr, ListenerCfg::default())
     .map_err(|err| Error::Server(format!("{} listener bind failed: {err}", desc.kind)))?;
   let worker_stop = stop.clone();
@@ -62,7 +62,13 @@ pub(crate) fn spawn_module_listener_li(
     if desc.kind == EngineKind::Pg {
       continue;
     }
-    handle_li.push(spawn_listener(cfg, desc, stop)?);
+    let Some(engine_cfg) = cfg.engine_cfg(desc.kind) else {
+      continue;
+    };
+    if !engine_cfg.enabled {
+      continue;
+    }
+    handle_li.push(spawn_listener(engine_cfg.plain_listen, desc, stop)?);
   }
   Ok(handle_li)
 }

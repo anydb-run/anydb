@@ -149,6 +149,26 @@ fn global_flags_after_subcommand_are_seen() {
 }
 
 #[test]
+fn keyspace_prefix_replaces_the_legacy_keyspace_key() {
+  let parsed = parse_match(&["--keyspace-prefix", "prod", "shell"]);
+  let cfg = build_cfg(&parsed, CliFileCfg::default()).expect("cli prefix");
+  assert_eq!(cfg.keyspace_prefix, "prod");
+  assert!(cfg.keyspace_prefix_explicit);
+
+  let file = CliFileCfg {
+    keyspace_prefix: Some(String::from("tenant_a")),
+    ..CliFileCfg::default()
+  };
+  let cfg = build_cfg(&parse_match(&["shell"]), file).expect("file prefix");
+  assert_eq!(cfg.keyspace_prefix, "tenant_a");
+  assert!(cfg.keyspace_prefix_explicit);
+
+  let cfg = build_cfg(&parse_match(&["shell"]), CliFileCfg::default()).expect("default prefix");
+  assert_eq!(cfg.keyspace_prefix, "anydb");
+  assert!(!cfg.keyspace_prefix_explicit);
+}
+
+#[test]
 fn invalid_sslmode_is_rejected() {
   let result = configure_cmd(Command::new("anydb")).try_get_matches_from([
     "anydb",

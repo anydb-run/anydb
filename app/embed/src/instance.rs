@@ -6,7 +6,9 @@ use core::{
 };
 use std::{path::PathBuf, rc::Rc, sync::OnceLock, time::Instant};
 
-use anydb_base::{DatabaseId, EffectiveTimeout, RoleId, RoleScope, TenantId, TimeoutCfg};
+use anydb_base::{
+  DatabaseId, EffectiveTimeout, RoleId, RoleScope, TenantId, TimeoutCfg, UsageSlice,
+};
 use anydb_catalog::{
   CatalogInvalidation, DatabaseMeta, MetaStream, RoleMeta, TenantMeta, usage_bucket_key,
   usage_current_key, usage_lease_key,
@@ -21,6 +23,7 @@ use anydb_pg_spi::{
 };
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PgPlugin, PluginSet};
+use anydb_usage::UsageRollup;
 use hio::{
   CoreCtx, CoreState,
   chan::{AsyncRx, MAsyncRx, MAsyncTx, TryRecvErr, mpmc, mpsc},
@@ -121,6 +124,8 @@ type WakeRx = MAsyncRx<mpmc::Ring<WakePair>>;
 type UsageTx = MAsyncTx<mpmc::Ring<UsageFlushMsg>>;
 /// Usage slice receiver of the Infra core.
 type UsageRx = MAsyncRx<mpmc::Ring<UsageFlushMsg>>;
+/// Mirror sender of usage slices observed by the Infra core.
+pub type UsageMirrorTx = MAsyncTx<mpmc::Ring<UsageSlice>>;
 /// Completion sender of one SQL worker.
 type DoneTx = MAsyncTx<mpmc::Ring<()>>;
 /// Completion receiver of the Infra core.
@@ -142,6 +147,7 @@ struct InfraInput<'a> {
   worker_cnt: usize,
   wake_rx: &'a WakeRx,
   usage_rx: &'a UsageRx,
+  usage_tx: Option<&'a UsageMirrorTx>,
   done_rx: &'a DoneRx,
 }
 
@@ -193,6 +199,29 @@ where
   W: Fn(usize, Rc<EngineCtx>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
+  run_topology_with_plugins_and_usage(cfg, plugin_set, stop, source, None, worker)
+}
+
+/// Runs the pinned topology and mirrors every usage slice to `usage_tx`.
+///
+/// The admin core uses the mirror to answer `/v1/usage` from the same slices
+/// the Infra core persists, without a cross-core lock.
+///
+/// # Errors
+///
+/// Returns a configuration, topology, engine, mesh or worker failure.
+pub fn run_topology_with_plugins_and_usage<W, Fut>(
+  cfg: AnyDbConfig,
+  plugin_set: &PluginSet,
+  stop: &StopRx,
+  source: &InvalidationRx,
+  usage_mirror: Option<UsageMirrorTx>,
+  worker: W,
+) -> Result<Vec<CoreBoot>>
+where
+  W: Fn(usize, Rc<EngineCtx>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+{
   let cfg = cfg.validate()?;
   let place = if cfg.pin_cpu_li.is_empty() {
     Placement::Auto
@@ -210,6 +239,7 @@ where
   let (usage_tx, usage_rx) = mpmc::bounded_async::<UsageFlushMsg>(USAGE_RING_CAP);
   let (wake_tx, wake_rx) = mpmc::bounded_async::<WakePair>(core_cnt);
   let (done_tx, done_rx) = mpmc::bounded_async::<()>(core_cnt);
+  let usage_mirror = usage_mirror.as_ref();
   let result = hio::run_each(core_cnt, place, |ctx| {
     let cfg = &cfg;
     let worker = &worker;
@@ -239,6 +269,7 @@ where
           worker_cnt,
           wake_rx,
           usage_rx,
+          usage_tx: usage_mirror,
           done_rx,
         };
         infra_core(cfg, &input).await
@@ -386,6 +417,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     }
     while let Ok(msg) = input.usage_rx.try_recv() {
       fold_usage_into(&mut usage_map, msg);
+      mirror_usage(input.usage_tx, msg);
     }
     let now_ms = unix_now_ms();
     if !usage_map.is_empty() && now_ms.saturating_sub(last_usage_flush_ms) >= usage_flush_ms {
@@ -428,11 +460,19 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   }
   while let Ok(msg) = input.usage_rx.try_recv() {
     fold_usage_into(&mut usage_map, msg);
+    mirror_usage(input.usage_tx, msg);
   }
   for (_, slice) in usage_map.drain() {
     let _ = persist_usage_slice(&engine, slice).await;
   }
   Ok(())
+}
+
+/// Copies one compacted usage message to the admin mirror without blocking.
+fn mirror_usage(tx: Option<&UsageMirrorTx>, msg: UsageFlushMsg) {
+  if let Some(tx) = tx {
+    let _ = tx.try_send(msg.into());
+  }
 }
 
 /// Folds one worker usage report into the `(tenant_id, db_id, bucket_hour)` map.
@@ -618,6 +658,8 @@ pub struct AnyDbInstance {
   usage_pending_map: HashMap<(u64, u64, u64), UsageFlushMsg>,
   /// Cumulative per-`(tenant, db, window)` billing slices compacted by this instance.
   usage_total_map: HashMap<(u64, u64, u64), UsageFlushMsg>,
+  /// Cross-engine usage rollup served by `/v1/usage`.
+  usage_rollup: Rc<RefCell<UsageRollup>>,
   /// Monotonic lease epoch held by the embedded coordinator.
   gc_lease_epoch: u64,
   /// Last timestamp (ms) when GC lease acquisition/drain ran.
@@ -800,6 +842,7 @@ impl AnyDbInstance {
       cdc_checkpoint: 0,
       usage_pending_map: HashMap::default(),
       usage_total_map: HashMap::default(),
+      usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       gc_lease_epoch: 1,
       last_gc_ms: 0,
       shutdown: false,
@@ -895,9 +938,11 @@ impl AnyDbInstance {
   /// This is one tick of the Infra core's `SYS_USAGE_LEASE` compactor.
   pub fn compact_usage(&mut self) -> u64 {
     let mut flush_cnt = 0_u64;
+    let mut rollup = self.usage_rollup.borrow_mut();
     while let Ok(msg) = self.usage_rx.try_recv() {
       fold_usage_into(&mut self.usage_pending_map, msg);
       fold_usage_into(&mut self.usage_total_map, msg);
+      rollup.ingest(msg.into());
       flush_cnt = flush_cnt.saturating_add(1);
     }
     flush_cnt
@@ -937,6 +982,12 @@ impl AnyDbInstance {
       }
     }
     out
+  }
+
+  /// Shared cross-engine usage rollup served by the admin endpoint.
+  #[inline]
+  pub fn usage_rollup(&self) -> Rc<RefCell<UsageRollup>> {
+    Rc::clone(&self.usage_rollup)
   }
 
   /// Whether [`Self::shutdown`] has completed.
