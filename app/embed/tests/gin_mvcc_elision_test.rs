@@ -11,7 +11,7 @@ use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_err::PgDiag;
 use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi};
 use anydb_plan::{BindContext, OFFLINE_DB_NAME, PlanId, PlanNode, RoleContext, SchemaSnapshot};
-use hio::MockRuntime;
+use hio::{MockRuntime, join};
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -504,29 +504,82 @@ fn abort_and_rollback_discards_pending_gin_ops() -> TestResult {
 }
 
 #[test]
-fn out_of_order_commit_watermark_prevents_premature_elision() -> TestResult {
+fn explicit_commit_await_window_blocks_stale_gin_elision() -> TestResult {
   on_test_stack(|| {
     (|| -> TestResult {
       let rt = MockRuntime::new()?;
       rt.block_on(Box::pin(async {
-        let (engine, ..) = new_engine().await?;
-        let tier2 = &engine.tier2;
-        // Commit 160 finishes before commit 155: the newer commit must not
-        // advance the watermark past the still-applying older one.
-        tier2.gin_inflight_begin(155);
-        tier2.gin_inflight_begin(160);
-        tier2.gin_mark_committed(160);
-        assert_eq!(tier2.gin_commit_ts(), 154);
-        assert!(tier2.gin_inflight_conflict(158));
-        assert!(!tier2.gin_snapshot_ready(158));
+        let (engine, _, _, mut writer, mut reader) = new_pair().await?;
+        setup_docs(&mut writer).await?;
 
-        // Once 155 applies the contiguous watermark reaches the newest commit.
-        tier2.gin_mark_committed(155);
-        assert_eq!(tier2.gin_commit_ts(), 160);
-        assert!(!tier2.gin_inflight_conflict(158));
-        assert!(tier2.gin_snapshot_ready(160));
-        // An older snapshot still keeps residual checks against newer entries.
-        assert!(!tier2.gin_snapshot_ready(159));
+        exec(&mut writer, "BEGIN").await?;
+        exec(
+          &mut writer,
+          "UPDATE docs SET body = 'omega token' WHERE id = 1",
+        )
+        .await?;
+
+        // `COMMIT` suspends after its KV rows are durable but before the staged
+        // GIN mutation reaches the index. The probe and the snapshot reader run
+        // inside that window: the guard must refuse elision and the reader must
+        // still find the committed row through the residual predicate.
+        let probe_engine = Rc::clone(&engine);
+        let probe = async move {
+          // Any snapshot, however new, is unsafe while the index is behind.
+          probe_engine.tier2.gin_snapshot_ready(u64::MAX)
+        };
+        let ((commit_res, probe_ready), raced_li) = join(
+          join(exec(&mut writer, "COMMIT"), probe),
+          match_ids(&mut reader, "omega"),
+        )
+        .await;
+        commit_res?;
+        assert!(!probe_ready, "in-flight commit must disable elision");
+        assert_eq!(raced_li?, vec!["1"]);
+
+        // Once the guard resolves, the index catches up and elision resumes.
+        assert!(engine.tier2.gin_snapshot_ready(u64::MAX));
+        assert_eq!(match_ids(&mut reader, "omega").await?, vec!["1"]);
+        assert!(match_ids(&mut reader, "alpha").await?.is_empty());
+        Ok::<(), Box<dyn error::Error>>(())
+      }))?;
+      Ok(())
+    })()
+    .map_err(|err| err.to_string())
+  })
+}
+
+#[test]
+fn autocommit_await_window_blocks_stale_gin_elision() -> TestResult {
+  on_test_stack(|| {
+    (|| -> TestResult {
+      let rt = MockRuntime::new()?;
+      rt.block_on(Box::pin(async {
+        let (engine, _, _, mut writer, mut reader) = new_pair().await?;
+        setup_docs(&mut writer).await?;
+
+        // The implicit commit of a single statement uses the same in-flight
+        // window as an explicit `COMMIT`.
+        let probe_engine = Rc::clone(&engine);
+        let probe = async move { probe_engine.tier2.gin_snapshot_ready(u64::MAX) };
+        let ((update_res, probe_ready), raced_li) = join(
+          join(
+            exec(
+              &mut writer,
+              "UPDATE docs SET body = 'omega token' WHERE id = 1",
+            ),
+            probe,
+          ),
+          match_ids(&mut reader, "omega"),
+        )
+        .await;
+        update_res?;
+        assert!(!probe_ready, "in-flight commit must disable elision");
+        assert_eq!(raced_li?, vec!["1"]);
+
+        assert!(engine.tier2.gin_snapshot_ready(u64::MAX));
+        assert_eq!(match_ids(&mut reader, "omega").await?, vec!["1"]);
+        assert!(match_ids(&mut reader, "alpha").await?.is_empty());
         Ok::<(), Box<dyn error::Error>>(())
       }))?;
       Ok(())

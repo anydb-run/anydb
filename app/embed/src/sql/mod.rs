@@ -46,11 +46,12 @@ use anydb_plan::{
   BindContext, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta, RoleContext, StmtKind,
   opt::prune_columns,
 };
-use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg};
+use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
 use hio::{
   chan::{MAsyncTx, mpmc},
   sync::Mutex,
   time::timeout_at,
+  yield_now,
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -69,7 +70,7 @@ use self::{
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
   metrics::RuntimeMetrics,
-  tier2::GinPending,
+  tier2::{GinInflightGuard, GinPending},
   usage::UsageFlushMsg,
 };
 
@@ -409,20 +410,57 @@ impl EmbedSqlSession {
     u64::try_from(self.backend_pid()).unwrap_or(0)
   }
 
-  /// Applies staged GIN mutations once their transaction committed.
+  /// Commits one transaction while publishing its GIN in-flight window.
   ///
-  /// The commit is registered as in flight before the mutations are applied so
-  /// a concurrent snapshot never treats the index as caught up while an older
-  /// commit is still pending.
-  fn gin_commit(&self, commit_ts: u64) {
+  /// The registration is armed before `commit().await` and outlives the KV
+  /// durability point, so a concurrent snapshot reader never sees committed
+  /// rows while the index update is still pending. The commit then yields once
+  /// so such a reader can evaluate residual predicates against the durable row
+  /// set, and the registration is released only after the staged mutations
+  /// reach `gin_map`.
+  async fn commit_txn(&self, txn_rc: Rc<Mutex<SqlTxn>>) -> Result<TxnOutcome, StoreError> {
+    let mut txn = txn_rc.lock().await;
+    let guard = self.gin_commit_guard(&txn);
+    let commit_res = txn.commit().await;
+    drop(txn);
+    let outcome = match commit_res {
+      Ok(outcome) => outcome,
+      Err(err) => {
+        if let Some(guard) = guard {
+          guard.abort();
+        }
+        return Err(err);
+      }
+    };
+    if guard.is_some() {
+      // Hand the core to concurrent readers before the index catches up.
+      yield_now().await;
+    }
+    self.gin_commit(guard, outcome.commit_ts);
+    Ok(outcome)
+  }
+
+  /// Arms an in-flight registration when a GIN mutation is staged.
+  fn gin_commit_guard(&self, txn: &SqlTxn) -> Option<GinInflightGuard> {
+    (!self.gin_pending.borrow().is_empty())
+      .then(|| self.engine.tier2.gin_inflight_begin(txn.start_ts()))
+  }
+
+  /// Applies staged GIN mutations and releases their in-flight registration.
+  ///
+  /// The staged buffer is drained on every successful commit so savepoint
+  /// records never leak into the next transaction, even without GIN mutations.
+  fn gin_commit(&self, guard: Option<GinInflightGuard>, commit_ts: u64) {
     let op_li = self.gin_pending.borrow_mut().take();
-    if op_li.is_empty() {
+    let Some(guard) = guard else {
+      return;
+    };
+    if !op_li.is_empty() && self.engine.tier2.gin_apply_op_li(op_li).is_err() {
+      // A partial apply leaves the index inconsistent; dropping the unresolved
+      // guard marks the core stale and keeps residual elision disabled.
       return;
     }
-    let tier2 = &self.engine.tier2;
-    tier2.gin_inflight_begin(commit_ts);
-    let _ = tier2.gin_apply_op_li(op_li);
-    tier2.gin_mark_committed(commit_ts);
+    guard.finish(commit_ts);
   }
 
   /// Drops staged GIN mutations after a rollback or statement failure.
@@ -686,15 +724,11 @@ impl EmbedSqlSession {
         match ddl_outcome {
           Ok(Some(tag)) => {
             if !explicit {
-              if let Some(txn_rc) = self.txn.take() {
-                let outcome = match txn_rc.lock().await.commit().await {
-                  Ok(outcome) => outcome,
-                  Err(err) => {
-                    self.gin_discard();
-                    return Err(store_diag(err));
-                  }
-                };
-                self.gin_commit(outcome.commit_ts);
+              if let Some(txn_rc) = self.txn.take()
+                && let Err(err) = self.commit_txn(txn_rc).await
+              {
+                self.gin_discard();
+                return Err(store_diag(err));
               }
               self.release_xact_advisory();
             }
@@ -892,15 +926,11 @@ impl EmbedSqlSession {
       self.txn_state = TxnState::Idle;
     } else if host_commit || !explicit {
       self.release_xact_advisory();
-      if let Some(rc) = self.txn.take() {
-        let outcome = match rc.lock().await.commit().await {
-          Ok(outcome) => outcome,
-          Err(err) => {
-            self.gin_discard();
-            return Err(store_diag(err));
-          }
-        };
-        self.gin_commit(outcome.commit_ts);
+      if let Some(rc) = self.txn.take()
+        && let Err(err) = self.commit_txn(rc).await
+      {
+        self.gin_discard();
+        return Err(store_diag(err));
       }
       if host_commit {
         let committed = self.notify_buf.commit();
@@ -997,16 +1027,13 @@ impl EmbedSqlSession {
       self.out_tag = String::from("ROLLBACK");
       return Ok(());
     }
-    if let Some(txn_rc) = self.txn.take() {
-      match txn_rc.lock().await.commit().await {
-        Ok(outcome) => self.gin_commit(outcome.commit_ts),
-        Err(err) => {
-          self.gin_discard();
-          self.notify_buf.rollback();
-          self.txn_state = TxnState::Idle;
-          return Err(store_error_diag(err));
-        }
-      }
+    if let Some(txn_rc) = self.txn.take()
+      && let Err(err) = self.commit_txn(txn_rc).await
+    {
+      self.gin_discard();
+      self.notify_buf.rollback();
+      self.txn_state = TxnState::Idle;
+      return Err(store_error_diag(err));
     }
     let committed = self.notify_buf.commit();
     self.engine.tier2.deliver(&committed);
@@ -1580,15 +1607,11 @@ impl EmbedSqlSession {
       match outcome {
         Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out)) => {
           if !explicit {
-            if let Some(txn_rc) = self.txn.take() {
-              let outcome = match txn_rc.lock().await.commit().await {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                  self.gin_discard();
-                  return Err(store_diag(err));
-                }
-              };
-              self.gin_commit(outcome.commit_ts);
+            if let Some(txn_rc) = self.txn.take()
+              && let Err(err) = self.commit_txn(txn_rc).await
+            {
+              self.gin_discard();
+              return Err(store_diag(err));
             }
             self.release_xact_advisory();
           }

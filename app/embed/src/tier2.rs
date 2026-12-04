@@ -361,9 +361,84 @@ pub struct Tier2State {
   /// KV-backed HNSW vector indexes keyed by `(table_id, index_id)`.
   hnsw_map: Rc<RefCell<HashMap<GinKey, HnswEntry>>>,
   /// Commit timestamp of the newest GIN mutation applied at commit.
-  gin_applied_ts: Cell<u64>,
-  /// Commit timestamps whose GIN mutations are still being applied.
-  gin_inflight_li: RefCell<Vec<u64>>,
+  gin_applied_ts: Rc<Cell<u64>>,
+  /// Commit boundaries whose GIN mutations are still being applied.
+  gin_inflight_li: Rc<RefCell<Vec<GinInflight>>>,
+  /// Set when an in-flight commit lost its timestamp to cancellation.
+  gin_stale: Rc<Cell<bool>>,
+  /// Next registration token handed to an in-flight commit.
+  next_gin_inflight_token: Cell<u64>,
+}
+
+/// One commit whose GIN mutations are not applied yet.
+struct GinInflight {
+  /// Registration token owned by the commit guard.
+  token: u64,
+  /// Transaction start timestamp, a strict lower bound of the commit timestamp.
+  start_ts: u64,
+}
+
+/// RAII registration of a commit whose GIN mutations are still being applied.
+///
+/// The registration is armed before the KV commit suspends and released only
+/// after the staged mutations reach `gin_map`. A failed commit calls
+/// [`Self::abort`]; dropping an unresolved registration means the commit task
+/// was cancelled with an unknown outcome, so residual elision stays disabled
+/// conservatively.
+#[must_use = "the guard must outlive the KV commit window"]
+pub(crate) struct GinInflightGuard {
+  /// Applied watermark shared with [`Tier2State`].
+  applied_ts: Rc<Cell<u64>>,
+  /// In-flight list shared with [`Tier2State`].
+  inflight_li: Rc<RefCell<Vec<GinInflight>>>,
+  /// Stale marker shared with [`Tier2State`].
+  stale: Rc<Cell<bool>>,
+  /// Registration token to remove.
+  token: u64,
+  /// Whether the registration was explicitly resolved.
+  resolved: bool,
+}
+
+impl GinInflightGuard {
+  /// Removes the registration and advances the applied watermark.
+  pub(crate) fn finish(mut self, commit_ts: u64) {
+    self.remove();
+    if commit_ts > self.applied_ts.get() {
+      self.applied_ts.set(commit_ts);
+    }
+    self.resolved = true;
+  }
+
+  /// Removes the registration after `commit()` reports a failure.
+  ///
+  /// The caller discards the staged mutations, matching the rollback semantics
+  /// a failed commit has always had.
+  pub(crate) fn abort(mut self) {
+    self.remove();
+    self.resolved = true;
+  }
+
+  /// Removes this registration from the in-flight list.
+  fn remove(&self) {
+    let mut inflight_li = self.inflight_li.borrow_mut();
+    if let Some(pos) = inflight_li
+      .iter()
+      .position(|entry| entry.token == self.token)
+    {
+      inflight_li.swap_remove(pos);
+    }
+  }
+}
+
+impl Drop for GinInflightGuard {
+  fn drop(&mut self) {
+    if !self.resolved {
+      // The KV commit may have become durable before cancellation, so the
+      // index can no longer be trusted for residual elision.
+      self.stale.set(true);
+      self.remove();
+    }
+  }
 }
 
 /// One staged GIN mutation applied after its SQL transaction commits.
@@ -466,6 +541,12 @@ impl GinPending {
       self.op_li.truncate(len);
       self.savepoint_li.truncate(idx + 1);
     }
+  }
+
+  /// Whether no mutation is staged.
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.op_li.is_empty()
   }
 
   /// Drops every pending mutation without applying it.
@@ -1552,58 +1633,49 @@ impl Tier2State {
     col_li
   }
 
-  /// Commit timestamp below which every GIN mutation has been applied.
+  /// Registers the commit of `start_ts` before its KV commit suspends.
   ///
-  /// While an older commit is still applying, a newer commit that finished
-  /// first cannot advance the watermark past that gap.
+  /// The returned guard owns the registration until the staged GIN mutations
+  /// are applied, so the window spans the real `commit().await` suspension.
   #[inline]
-  pub fn gin_commit_ts(&self) -> u64 {
-    let applied = self.gin_applied_ts.get();
+  pub(crate) fn gin_inflight_begin(&self, start_ts: u64) -> GinInflightGuard {
+    let token = self.next_gin_inflight_token.get().wrapping_add(1);
+    self.next_gin_inflight_token.set(token);
+    self
+      .gin_inflight_li
+      .borrow_mut()
+      .push(GinInflight { token, start_ts });
+    GinInflightGuard {
+      applied_ts: Rc::clone(&self.gin_applied_ts),
+      inflight_li: Rc::clone(&self.gin_inflight_li),
+      stale: Rc::clone(&self.gin_stale),
+      token,
+      resolved: false,
+    }
+  }
+
+  /// Whether a commit started at or before `txn_start_ts` is still applying.
+  #[inline]
+  pub(crate) fn gin_inflight_conflict(&self, txn_start_ts: u64) -> bool {
     self
       .gin_inflight_li
       .borrow()
       .iter()
-      .copied()
-      .min()
-      .map_or(applied, |oldest| oldest.saturating_sub(1).min(applied))
-  }
-
-  /// Registers `commit_ts` as in flight before its GIN mutations are applied.
-  #[inline]
-  pub fn gin_inflight_begin(&self, commit_ts: u64) {
-    self.gin_inflight_li.borrow_mut().push(commit_ts);
-  }
-
-  /// Whether a commit at or before `txn_start_ts` is still applying.
-  #[inline]
-  pub fn gin_inflight_conflict(&self, txn_start_ts: u64) -> bool {
-    self
-      .gin_inflight_li
-      .borrow()
-      .iter()
-      .any(|commit_ts| *commit_ts <= txn_start_ts)
+      .any(|entry| entry.start_ts <= txn_start_ts)
   }
 
   /// Whether a snapshot at `txn_start_ts` can trust the GIN index exactly.
   ///
-  /// The index is exact only when no newer commit is applied and no visible
-  /// commit is still applying; otherwise residual predicates must stay.
+  /// The index stores only the newest applied version of each document, so a
+  /// snapshot older than the applied watermark cannot elide residuals. A commit
+  /// that started at or before the snapshot may be durable while its GIN
+  /// mutations are still pending, so its rows may be missing from the index.
+  /// A cancelled commit with an unknown outcome disables elision entirely.
   #[inline]
   pub fn gin_snapshot_ready(&self, txn_start_ts: u64) -> bool {
-    txn_start_ts >= self.gin_commit_ts() && !self.gin_inflight_conflict(txn_start_ts)
-  }
-
-  /// Advances the visibility watermark after a committing GIN mutation.
-  #[inline]
-  pub fn gin_mark_committed(&self, commit_ts: u64) {
-    let mut inflight = self.gin_inflight_li.borrow_mut();
-    if let Some(pos) = inflight.iter().position(|ts| *ts == commit_ts) {
-      inflight.swap_remove(pos);
-    }
-    drop(inflight);
-    if commit_ts > self.gin_applied_ts.get() {
-      self.gin_applied_ts.set(commit_ts);
-    }
+    !self.gin_stale.get()
+      && txn_start_ts >= self.gin_applied_ts.get()
+      && !self.gin_inflight_conflict(txn_start_ts)
   }
 
   /// Applies transaction-local GIN mutations in statement order.
