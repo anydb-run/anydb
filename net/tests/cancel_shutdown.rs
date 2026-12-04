@@ -41,6 +41,14 @@ fn derived_secret_verifies_without_stored_secret() -> io::Result<()> {
 async fn cancel_router_delivers_and_shutdown_stops_service() -> io::Result<()> {
   let (router, port_li) = CancelRouter::new(4);
   assert_eq!(router.core_cnt(), 4);
+  // Backend process ids travel as signed 32-bit values and must keep routing.
+  for core in 0..router.core_cnt() {
+    for seq in [0_u32, 1, u32::MAX / 4, u32::MAX] {
+      let pid = router.pid_for(core, seq);
+      assert!(pid > 0 && pid <= i32::MAX as u32, "{pid}");
+      assert_eq!(router.owner_of(pid), core);
+    }
+  }
   let pid = router.pid_for(2, 0);
   assert_eq!(router.owner_of(pid), 2);
 

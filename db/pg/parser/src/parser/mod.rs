@@ -372,19 +372,26 @@ impl<'a> Parser<'a> {
     array_dim: u16,
     span: Span,
   ) -> NodeId {
-    let builtin = if self.arena.list_slice(name).len() == 1 {
-      let Node::Ident(ident) = self.arena.node(self.arena.list_slice(name)[0]) else {
-        return self.arena.push(Node::Type(TypeName {
-          name,
-          typmod_li,
-          array_dim,
-          builtin: None,
-          span,
-        }));
-      };
-      resolve_type(ident.as_str())
+    let part_li = self.arena.list_slice(name);
+    let builtin = if let [id] = part_li {
+      match self.arena.node(*id) {
+        Node::Ident(ident) => resolve_type(ident.as_str()),
+        _ => None,
+      }
     } else {
-      None
+      let mut joined = String::new();
+      let mut all_ident = true;
+      for (idx, id) in part_li.iter().enumerate() {
+        let Node::Ident(ident) = self.arena.node(*id) else {
+          all_ident = false;
+          break;
+        };
+        if idx > 0 {
+          joined.push(' ');
+        }
+        joined.push_str(ident.as_str());
+      }
+      all_ident.then(|| resolve_type(&joined)).flatten()
     };
     self.arena.push(Node::Type(TypeName {
       name,
@@ -674,9 +681,18 @@ fn resolve_type(name: &str) -> Option<SqlType> {
     "i32" | "int" | "integer" => SqlType::Int4,
     "i64" | "bigint" => SqlType::Int8,
     "f32" | "real" => SqlType::Float4,
-    "f64" | "float" => SqlType::Float8,
+    "f64" | "float" | "double" | "double precision" => SqlType::Float8,
     "boolean" => SqlType::Bool,
-    "decimal" => SqlType::Numeric,
+    "decimal" | "numeric" => SqlType::Numeric,
+    "character varying" | "varchar" => SqlType::Varchar,
+    "character" | "char" => SqlType::Bpchar,
+    "bit" => SqlType::Bit,
+    "bit varying" => SqlType::VarBit,
+    "timestamp with time zone" => SqlType::TimestampTz,
+    "timestamp without time zone" => SqlType::Timestamp,
+    "time with time zone" => SqlType::TimeTz,
+    "time without time zone" => SqlType::Time,
+    _ if name.starts_with("interval ") => SqlType::Interval,
     _ => SqlType::list().find(|ty| ty.name() == name)?,
   })
 }

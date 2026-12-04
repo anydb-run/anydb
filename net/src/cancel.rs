@@ -198,11 +198,15 @@ impl CancelHub {
   }
 
   /// Pid for session `seq` accepted on `core`.
+  ///
+  /// The PostgreSQL `BackendKeyData` process id is a signed 32-bit value, so
+  /// the generated ids stay within `i32::MAX` while keeping `pid % core_cnt`
+  /// equal to the owning core.
   #[inline]
   pub fn pid_for(&self, core: usize, seq: u32) -> u32 {
     let stride = self.core_cnt as u32;
     let core = core as u32;
-    let round_cnt = u32::MAX / stride;
+    let round_cnt = (i32::MAX as u32) / stride;
     if core == 0 {
       stride * (seq % round_cnt + 1)
     } else {

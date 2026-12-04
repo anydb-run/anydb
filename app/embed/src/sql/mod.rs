@@ -21,6 +21,7 @@ use anydb_base::{
 };
 use anydb_catalog::{BoundedLru, DatabaseMeta, TableMeta};
 use anydb_exec::UsageAccumulator;
+use anydb_expr::{EvalCtx, cast_datum};
 use anydb_fts::{
   notify::{Notification, NotifyBuffer},
   rls::Cmd as RlsCmd,
@@ -39,8 +40,8 @@ use anydb_pg_proto::{
 };
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
 use anydb_pg_spi::{
-  ExecOutput, GucDelta, GucSetting, PgResult, RowBatch, SessionAuth, SqlSessionSpi,
-  StmtDescription, TxnState,
+  ExecOutput, GucDelta, GucSetting, NotificationItem, PgResult, RowBatch, SessionAuth,
+  SqlSessionSpi, StmtDescription, TxnState,
 };
 use anydb_plan::{
   BindContext, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta, RoleContext, StmtKind,
@@ -50,7 +51,7 @@ use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOut
 use hio::{
   chan::{MAsyncTx, mpmc},
   sync::Mutex,
-  time::timeout_at,
+  time::{sleep, timeout_at},
   yield_now,
 };
 use hio_sync::AbortToken;
@@ -61,7 +62,7 @@ use zmij::Buffer as ZmijBuffer;
 
 use self::{
   ddl::try_exec_ddl,
-  dml::{CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
+  dml::{CopyInPayload, CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
   exec_bridge::{
     BridgeCtx, build_usage_snapshot, execute_explain, execute_query_plan_rc, store_diag,
   },
@@ -146,6 +147,7 @@ struct PortalCache {
   flat_col_cnt: usize,
   tag: String,
   copy_out: Option<CopyOutPayload>,
+  copy_in: Option<CopyInPayload>,
 }
 
 impl PortalCache {
@@ -176,6 +178,19 @@ fn render_output_slice<'a>(
       col_format_li: copy.col_format_li.clone(),
       chunk_li: copy.chunk_li.clone(),
       cmd_tag: out.tag.clone(),
+    };
+  }
+  if let Some(copy) = &out.copy_in {
+    return ExecOutput::CopyIn {
+      binary: copy.binary,
+      col_format_li: vec![
+        if copy.binary {
+          FormatCode::Binary
+        } else {
+          FormatCode::Text
+        };
+        copy.col_cnt
+      ],
     };
   }
   let total = out.row_cnt();
@@ -272,6 +287,24 @@ pub struct QueryOutcome {
   pub suspended: bool,
 }
 
+/// SQLSTATE reported when a `COPY` input stream cannot be decoded.
+const SQLSTATE_BAD_COPY: &str = "22P04";
+
+/// One decoded `COPY FROM STDIN` field: `None` is SQL NULL.
+type CopyCell = Option<Vec<u8>>;
+/// One decoded `COPY FROM STDIN` row.
+type CopyRow = Vec<CopyCell>;
+/// Every decoded row of one `COPY FROM STDIN` stream.
+type CopyRowLi = Vec<CopyRow>;
+
+/// Buffered `COPY FROM STDIN` input and its target statement.
+struct CopyInState {
+  /// Statement, wire format and column count of the open copy.
+  payload: CopyInPayload,
+  /// Raw `CopyData` payloads received so far.
+  buf: Vec<u8>,
+}
+
 /// Embedded executor bound to one authenticated session.
 pub struct EmbedSqlSession {
   engine: Rc<EngineCtx>,
@@ -299,6 +332,8 @@ pub struct EmbedSqlSession {
   out_flat_col_cnt: usize,
   out_tag: String,
   out_copy: Option<CopyOutPayload>,
+  out_copy_in: Option<CopyInPayload>,
+  copy_in_state: Option<CopyInState>,
   out_suspended: bool,
   /// Outputs of the statements completed by the current simple query.
   multi_out: Vec<MultiOut>,
@@ -314,6 +349,8 @@ pub struct EmbedSqlSession {
   metrics: Rc<RuntimeMetrics>,
   /// Tier-2 session identifier used for `LISTEN`/`NOTIFY` fan-out.
   tier2_id: u64,
+  /// Wire backend process id published by the server.
+  backend_pid: u32,
   /// Notifications staged inside the current transaction.
   notify_buf: NotifyBuffer,
   /// GIN mutations staged until the current transaction commits.
@@ -375,6 +412,8 @@ impl EmbedSqlSession {
       out_flat_col_cnt: 0,
       out_tag: String::new(),
       out_copy: None,
+      out_copy_in: None,
+      copy_in_state: None,
       out_suspended: false,
       multi_out: Vec::new(),
       usage_tx,
@@ -385,6 +424,7 @@ impl EmbedSqlSession {
       defer_autoid,
       metrics,
       tier2_id,
+      backend_pid: 0,
       notify_buf: NotifyBuffer::new(),
       gin_pending: Rc::new(RefCell::new(GinPending::default())),
     }
@@ -400,6 +440,9 @@ impl EmbedSqlSession {
 
   /// Backend process id exposed to `pg_backend_pid` and advisory locks.
   fn backend_pid(&self) -> i32 {
+    if self.backend_pid != 0 {
+      return i32::try_from(self.backend_pid).unwrap_or(i32::MAX).max(1);
+    }
     i32::try_from(self.tier2_id.saturating_add(1))
       .unwrap_or(i32::MAX)
       .max(1)
@@ -470,7 +513,49 @@ impl EmbedSqlSession {
 
   /// Notifications delivered to this session and not yet consumed.
   pub fn take_notification_li(&mut self) -> Vec<(String, String)> {
-    self.engine.tier2.take_pending(self.tier2_id)
+    self
+      .engine
+      .tier2
+      .take_pending(self.tier2_id)
+      .into_iter()
+      .map(|(_, channel, payload)| (channel, payload))
+      .collect()
+  }
+
+  /// Inserts one decoded `COPY FROM STDIN` row set through the normal planner.
+  async fn insert_copy_row_li(
+    &mut self,
+    insert_sql: &str,
+    binary: bool,
+    row_li: &[CopyRow],
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<u64> {
+    Box::pin(async move {
+      const STMT: &str = "anydb$copy_in";
+      const PORTAL: &str = "anydb$copy_in";
+      self.parse(STMT, insert_sql, &[]).await?;
+      let fmt_code = if binary { 1_i16 } else { 0_i16 };
+      let mut cnt = 0_u64;
+      for row in row_li {
+        if abort.is_aborted() {
+          self.abort_statement().await?;
+          return Err(PgDiag::new(
+            SQLSTATE_QUERY_CANCELED,
+            "canceling statement due to user request",
+          ));
+        }
+        let fmt_li = vec![fmt_code; row.len()];
+        self.bind(PORTAL, STMT, &fmt_li, row, &[]).await?;
+        let out = self.execute_portal(PORTAL, 0, timeout, abort).await?;
+        drop(out);
+        cnt = cnt.saturating_add(1);
+      }
+      self.close_stmt(STMT).await?;
+      self.close_portal(PORTAL).await?;
+      Ok(cnt)
+    })
+    .await
   }
 
   /// Routes one key through the partition directory of `table`.
@@ -628,6 +713,37 @@ impl EmbedSqlSession {
 
       if self.txn_state == TxnState::Failed {
         return Err(failed_txn_diag());
+      }
+
+      if let Some(sec) = parse_pg_sleep(text, &param_li) {
+        delay_abortable(sec, abort).await?;
+        self.col_name_li = vec![String::from("pg_sleep")];
+        self.col_ty_li = vec![SqlType::Void];
+        self.col_fmt_li = vec![FormatCode::Text];
+        self.out_row_li = vec![vec![None]];
+        self.out_tag = String::from("SELECT 1");
+        return Ok(());
+      }
+      if let Some((channel, payload)) = parse_pg_notify(text, &param_li) {
+        let notification = Notification::new(&channel, &payload)
+          .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+        self
+          .notify_buf
+          .notify_one(notification)
+          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        if self.txn_state == TxnState::Idle {
+          let committed = self.notify_buf.commit();
+          self
+            .engine
+            .tier2
+            .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
+        }
+        self.col_name_li = vec![String::from("pg_notify")];
+        self.col_ty_li = vec![SqlType::Void];
+        self.col_fmt_li = vec![FormatCode::Text];
+        self.out_row_li = vec![vec![None]];
+        self.out_tag = String::from("SELECT 1");
+        return Ok(());
       }
 
       if starts_with_kw(text, "SET") {
@@ -864,7 +980,10 @@ impl EmbedSqlSession {
         .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       if self.txn_state == TxnState::Idle {
         let committed = self.notify_buf.commit();
-        self.engine.tier2.deliver(&committed);
+        self
+          .engine
+          .tier2
+          .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
       }
       self.out_tag = String::from("NOTIFY");
       return Ok(true);
@@ -934,7 +1053,10 @@ impl EmbedSqlSession {
       }
       if host_commit {
         let committed = self.notify_buf.commit();
-        self.engine.tier2.deliver(&committed);
+        self
+          .engine
+          .tier2
+          .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
         self.txn_start = None;
         self.txn_state = TxnState::Idle;
       }
@@ -1036,7 +1158,10 @@ impl EmbedSqlSession {
       return Err(store_error_diag(err));
     }
     let committed = self.notify_buf.commit();
-    self.engine.tier2.deliver(&committed);
+    self
+      .engine
+      .tier2
+      .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
     self.txn_state = TxnState::Idle;
     self.out_tag = String::from("COMMIT");
     Ok(())
@@ -1179,6 +1304,7 @@ impl EmbedSqlSession {
       return Ok(());
     }
     let (key, value) = split_assignment(rest)
+      .or_else(|| split_to_assignment(rest))
       .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "SET requires name = value"))?;
     let value = util::unquote(value.trim());
     self.set_guc(key.trim(), value).await?;
@@ -1494,6 +1620,36 @@ impl EmbedSqlSession {
         }
       };
       let out_col_cnt = col_ty_li.len();
+      if let Some(sec) = parse_pg_sleep(sql, &param_li) {
+        delay_abortable(sec, abort).await?;
+        self.col_name_li = name_li;
+        self.col_ty_li = col_ty_li;
+        self.col_fmt_li = resolve_col_fmt_li(&self.col_ty_li, result_fmt_li);
+        self.out_row_li = vec![vec![None]];
+        self.out_tag = String::from("SELECT 1");
+        return Ok(());
+      }
+      if let Some((channel, payload)) = parse_pg_notify(sql, &param_li) {
+        let notification = Notification::new(&channel, &payload)
+          .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+        self
+          .notify_buf
+          .notify_one(notification)
+          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        if self.txn_state == TxnState::Idle {
+          let committed = self.notify_buf.commit();
+          self
+            .engine
+            .tier2
+            .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
+        }
+        self.col_name_li = name_li;
+        self.col_ty_li = col_ty_li;
+        self.col_fmt_li = resolve_col_fmt_li(&self.col_ty_li, result_fmt_li);
+        self.out_row_li = vec![vec![None]];
+        self.out_tag = String::from("SELECT 1");
+        return Ok(());
+      }
       let explicit = self.txn_state == TxnState::InTxn;
       if self.txn.is_none() {
         self.txn = Some(Rc::new(Mutex::new(
@@ -1543,7 +1699,7 @@ impl EmbedSqlSession {
       let defer_autoid = self.defer_autoid;
       let exec_fut = async {
         match plan.node(root) {
-          Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None)),
+          Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
           Some(PlanNode::Explain(node)) => {
             let text = Box::pin(execute_explain(
               &bridge,
@@ -1560,6 +1716,7 @@ impl EmbedSqlSession {
               0u64,
               Some(text),
               None,
+              None,
             ))
           }
           Some(PlanNode::Insert(_))
@@ -1575,13 +1732,14 @@ impl EmbedSqlSession {
               out.auto_id_fetch_cnt,
               None,
               out.copy_out,
+              out.copy_in,
             ))
           }
           _ => {
             let row_li =
               Box::pin(execute_query_plan_rc(&bridge, Rc::clone(&plan), param_li)).await?;
             let cnt = row_li.len();
-            Ok((row_li, cnt, String::new(), 0u64, None, None))
+            Ok((row_li, cnt, String::new(), 0u64, None, None, None))
           }
         }
       };
@@ -1605,7 +1763,7 @@ impl EmbedSqlSession {
         .record_sql_cpu(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
 
       match outcome {
-        Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out)) => {
+        Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in)) => {
           if !explicit {
             if let Some(txn_rc) = self.txn.take()
               && let Err(err) = self.commit_txn(txn_rc).await
@@ -1622,6 +1780,14 @@ impl EmbedSqlSession {
           if let Some(copy) = copy_out {
             self.out_copy = Some(copy);
             self.out_tag = tag;
+            return Ok(());
+          }
+          if let Some(copy) = copy_in {
+            self.copy_in_state = Some(CopyInState {
+              payload: copy.clone(),
+              buf: Vec::new(),
+            });
+            self.out_copy_in = Some(copy);
             return Ok(());
           }
           if let Some(text) = explain_text {
@@ -1812,6 +1978,14 @@ impl EmbedSqlSession {
     self.out_row_li = vec![vec![Some(value.as_bytes().to_vec())]];
   }
 
+  /// Casts one owned parameter datum to the binder-inferred slot type.
+  fn cast_param_datum(value: &OwnedDatum, to: SqlType) -> Option<OwnedDatum> {
+    let ctx = EvalCtx::new(&[], &[]);
+    cast_datum(value.as_datum(), to, &ctx)
+      .ok()
+      .map(OwnedDatum::from)
+  }
+
   fn decode_param_li(
     plan: &PlanIr,
     param_oid_li: &[u32],
@@ -1826,12 +2000,13 @@ impl EmbedSqlSession {
         continue;
       };
       let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
+      let plan_ty = plan.param_li().get(index).map(|info| info.sql_type);
       let array_elem = OidMap::element_type(Oid::new(raw_oid));
-      let ty = if array_elem.is_some() {
+      let raw_ty = if array_elem.is_some() {
         SqlType::AnyArray
       } else {
         SqlType::from_oid(Oid::new(raw_oid))
-          .or_else(|| plan.param_li().get(index).map(|info| info.sql_type))
+          .or(plan_ty)
           .unwrap_or(SqlType::Text)
       };
       let fmt = param_fmt_li.get(index).copied().unwrap_or(FormatCode::Text);
@@ -1847,14 +2022,29 @@ impl EmbedSqlSession {
       } else {
         match fmt {
           FormatCode::Binary => decode_buf
-            .decode_binary(ty, raw)
+            .decode_binary(raw_ty, raw)
             .map(OwnedDatum::from)
             .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?,
-          FormatCode::Text => match decode_buf.decode_text(ty, raw) {
+          FormatCode::Text => match decode_buf.decode_text(raw_ty, raw) {
             Ok(datum) => OwnedDatum::from(datum),
-            Err(_) => datum_from_text(ty, raw),
+            Err(_) => datum_from_text(raw_ty, raw),
           },
         }
+      };
+      // A client-declared parameter type may differ from the type the binder
+      // inferred for the same slot (psycopg declares `%s::int4` as `int2` when
+      // the value is small). Apply the plan cast so the executor never sees a
+      // datum of the wrong type.
+      let decoded = match plan_ty {
+        Some(to) if to != raw_ty && !matches!(to, SqlType::AnyArray | SqlType::Unknown) => {
+          Self::cast_param_datum(&decoded, to).ok_or_else(|| {
+            PgDiag::new(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              format!("cannot cast parameter {} to {}", index + 1, to.name()),
+            )
+          })?
+        }
+        _ => decoded,
       };
       out.push(decoded);
     }
@@ -1916,6 +2106,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           flat_col_cnt: take(&mut self.out_flat_col_cnt),
           tag: take(&mut self.out_tag),
           copy_out: take(&mut self.out_copy),
+          copy_in: take(&mut self.out_copy_in),
         };
         self.multi_out.push(out);
       }
@@ -2263,6 +2454,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           flat_col_cnt: take(&mut self.out_flat_col_cnt),
           tag: take(&mut self.out_tag),
           copy_out: take(&mut self.out_copy),
+          copy_in: take(&mut self.out_copy_in),
         };
         if let Some(bound) = self.portal.get_mut(portal) {
           bound.row_off = 0;
@@ -2302,6 +2494,70 @@ impl SqlSessionSpi for EmbedSqlSession {
       Ok(cache.to_output(offset.min(total), end, suspended))
     })
     .await
+  }
+
+  async fn copy_in_data(&mut self, data: &[u8]) -> PgResult<()> {
+    let Some(state) = self.copy_in_state.as_mut() else {
+      return Err(PgDiag::new(
+        SQLSTATE_PROTOCOL_VIOLATION,
+        "COPY data outside COPY FROM STDIN",
+      ));
+    };
+    state.buf.extend_from_slice(data);
+    Ok(())
+  }
+
+  async fn copy_in_finish(&mut self, timeout: TimeoutBudget, abort: &AbortToken) -> PgResult<u64> {
+    Box::pin(async move {
+      let Some(state) = self.copy_in_state.take() else {
+        return Err(PgDiag::new(
+          SQLSTATE_PROTOCOL_VIOLATION,
+          "COPY FROM STDIN is not active",
+        ));
+      };
+      let binary = state.payload.binary;
+      let row_li = if binary {
+        decode_copy_binary(&state.buf, state.payload.col_cnt)?
+      } else {
+        decode_copy_text(&state.buf, state.payload.delimiter, state.payload.col_cnt)?
+      };
+      self
+        .insert_copy_row_li(&state.payload.insert_sql, binary, &row_li, timeout, abort)
+        .await
+    })
+    .await
+  }
+
+  async fn copy_in_abort(&mut self) -> PgResult<()> {
+    self.copy_in_state = None;
+    if self.txn_state == TxnState::InTxn {
+      self.mark_failed().await?;
+    } else {
+      self.exec_rollback().await?;
+    }
+    Ok(())
+  }
+
+  fn take_notification_li(&mut self) -> Vec<NotificationItem> {
+    self
+      .engine
+      .tier2
+      .take_pending(self.tier2_id)
+      .into_iter()
+      .map(|(pid, channel, payload)| NotificationItem {
+        process_id: i32::try_from(pid).unwrap_or(i32::MAX),
+        channel,
+        payload,
+      })
+      .collect()
+  }
+
+  fn has_listen(&self) -> bool {
+    self.engine.tier2.is_listening(self.tier2_id)
+  }
+
+  fn set_backend_pid(&mut self, pid: u32) {
+    self.backend_pid = pid;
   }
 
   async fn close_stmt(&mut self, stmt: &str) -> PgResult<()> {
@@ -2988,6 +3244,122 @@ fn split_assignment(text: &str) -> Option<(&str, &str)> {
   Some((key.trim(), value.trim()))
 }
 
+/// Splits the `SET name TO value` spelling accepted by PostgreSQL.
+fn split_to_assignment(text: &str) -> Option<(&str, &str)> {
+  let lower = text.to_ascii_lowercase();
+  let pos = lower.find(" to ")?;
+  Some((text[..pos].trim(), text[pos + 4..].trim()))
+}
+
+/// Granularity at which `pg_sleep` observes a cancel request.
+const PG_SLEEP_STEP: Duration = Duration::from_millis(10);
+
+/// Sleeps for `sec` seconds while yielding to a cancel request.
+async fn delay_abortable(sec: f64, abort: &AbortToken) -> PgResult<()> {
+  if !sec.is_finite() || sec <= 0.0 {
+    return Ok(());
+  }
+  let deadline = Instant::now() + Duration::from_secs_f64(sec.min(86_400.0));
+  loop {
+    if abort.is_aborted() {
+      return Err(PgDiag::new(
+        SQLSTATE_QUERY_CANCELED,
+        "canceling statement due to user request",
+      ));
+    }
+    let now = Instant::now();
+    if now >= deadline {
+      return Ok(());
+    }
+    sleep((deadline - now).min(PG_SLEEP_STEP)).await;
+  }
+}
+
+/// Parses a top-level `SELECT name(arg, ...)` statement into its raw arguments.
+fn select_call_arg_li<'a>(text: &'a str, name: &str) -> Option<Vec<&'a str>> {
+  let trimmed = text.trim().trim_end_matches(';').trim();
+  let lower = trimmed.to_ascii_lowercase();
+  let after_select = lower.strip_prefix("select")?;
+  let head_len = trimmed.len() - after_select.len();
+  let rest = trimmed[head_len..].trim_start();
+  if rest.len() < name.len() || !rest[..name.len()].eq_ignore_ascii_case(name) {
+    return None;
+  }
+  let after = rest[name.len()..].trim_start();
+  let after = after.strip_prefix('(')?;
+  let bytes = after.as_bytes();
+  let mut depth = 1_usize;
+  let mut in_quote = false;
+  let mut start = 0_usize;
+  let mut out = Vec::new();
+  let mut idx = 0_usize;
+  while idx < bytes.len() {
+    let byte = bytes[idx];
+    match byte {
+      b'\'' => {
+        if in_quote && bytes.get(idx + 1) == Some(&b'\'') {
+          idx += 2;
+          continue;
+        }
+        in_quote = !in_quote;
+      }
+      b'(' if !in_quote => depth += 1,
+      b')' if !in_quote => {
+        depth -= 1;
+        if depth == 0 {
+          if !after[idx + 1..].trim().is_empty() {
+            return None;
+          }
+          let last = after[start..idx].trim();
+          if !last.is_empty() || !out.is_empty() {
+            out.push(last);
+          }
+          return Some(out);
+        }
+      }
+      b',' if !in_quote && depth == 1 => {
+        out.push(after[start..idx].trim());
+        start = idx + 1;
+      }
+      _ => {}
+    }
+    idx += 1;
+  }
+  None
+}
+
+/// Evaluates one literal or `$n` argument of a simple function call.
+fn eval_text_arg(raw: &str, param_li: &[OwnedDatum]) -> Option<String> {
+  let raw = raw.trim();
+  if let Some(index) = raw.strip_prefix('$') {
+    let pos = index.parse::<usize>().ok()?.checked_sub(1)?;
+    let value = param_li.get(pos)?;
+    return datum_text(value).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+  }
+  Some(util::unquote(raw).to_owned())
+}
+
+/// Recognizes `SELECT pg_sleep(seconds)`.
+fn parse_pg_sleep(text: &str, param_li: &[OwnedDatum]) -> Option<f64> {
+  let arg_li = select_call_arg_li(text, "pg_sleep")?;
+  if arg_li.len() != 1 {
+    return None;
+  }
+  eval_text_arg(arg_li[0], param_li)?.trim().parse().ok()
+}
+
+/// Recognizes `SELECT pg_notify(channel, payload)`.
+fn parse_pg_notify(text: &str, param_li: &[OwnedDatum]) -> Option<(String, String)> {
+  let arg_li = select_call_arg_li(text, "pg_notify")?;
+  if arg_li.len() != 2 {
+    return None;
+  }
+  Some((
+    eval_text_arg(arg_li[0], param_li)?,
+    eval_text_arg(arg_li[1], param_li)?,
+  ))
+}
+
 fn extract_snapshot_name(rest: &str) -> Option<String> {
   let lower = rest.to_ascii_lowercase();
   let pos = lower.find("snapshot")?;
@@ -3128,4 +3500,215 @@ fn command_tag(prefix: &str, count: usize) -> String {
   tag.push(' ');
   tag.push_str(ItoaBuffer::new().format(count));
   tag
+}
+
+/// Decodes a PostgreSQL text `COPY FROM STDIN` stream into wire-ready rows.
+fn decode_copy_text(buf: &[u8], delimiter: u8, col_cnt: usize) -> PgResult<CopyRowLi> {
+  let mut out = Vec::new();
+  let mut start = 0_usize;
+  for (idx, &byte) in buf.iter().enumerate() {
+    if byte != b'\n' {
+      continue;
+    }
+    let line = &buf[start..idx];
+    start = idx + 1;
+    if line == b"\\." {
+      return Ok(out);
+    }
+    out.push(decode_copy_text_row(line, delimiter, col_cnt)?);
+  }
+  if start < buf.len() {
+    let line = &buf[start..];
+    if line != b"\\." {
+      out.push(decode_copy_text_row(line, delimiter, col_cnt)?);
+    }
+  }
+  Ok(out)
+}
+
+/// Decodes one text `COPY` line.
+fn decode_copy_text_row(line: &[u8], delimiter: u8, col_cnt: usize) -> PgResult<CopyRow> {
+  let mut row = Vec::with_capacity(col_cnt);
+  for field in line.split(|&byte| byte == delimiter) {
+    if field == b"\\N" {
+      row.push(None);
+    } else {
+      row.push(Some(copy_unescape(field)));
+    }
+  }
+  if row.len() != col_cnt {
+    return Err(PgDiag::new(
+      SQLSTATE_BAD_COPY,
+      format!("COPY row has {} fields, expected {col_cnt}", row.len()),
+    ));
+  }
+  Ok(row)
+}
+
+/// Expands the PostgreSQL text `COPY` backslash escapes of one field.
+fn copy_unescape(raw: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(raw.len());
+  let mut idx = 0_usize;
+  while idx < raw.len() {
+    let byte = raw[idx];
+    if byte != b'\\' {
+      out.push(byte);
+      idx += 1;
+      continue;
+    }
+    idx += 1;
+    let Some(&escaped) = raw.get(idx) else {
+      out.push(b'\\');
+      break;
+    };
+    match escaped {
+      b'b' => {
+        out.push(8);
+        idx += 1;
+      }
+      b'f' => {
+        out.push(12);
+        idx += 1;
+      }
+      b'n' => {
+        out.push(b'\n');
+        idx += 1;
+      }
+      b'r' => {
+        out.push(b'\r');
+        idx += 1;
+      }
+      b't' => {
+        out.push(b'\t');
+        idx += 1;
+      }
+      b'v' => {
+        out.push(11);
+        idx += 1;
+      }
+      b'\\' => {
+        out.push(b'\\');
+        idx += 1;
+      }
+      b'x' => {
+        idx += 1;
+        let (value, used) = copy_hex(raw, idx, 2);
+        if used == 0 {
+          out.push(b'x');
+        } else {
+          out.push(value);
+          idx += used;
+        }
+      }
+      b'0'..=b'7' => {
+        let (value, used) = copy_octal(raw, idx);
+        out.push(value);
+        idx += used;
+      }
+      other => {
+        out.push(other);
+        idx += 1;
+      }
+    }
+  }
+  out
+}
+
+/// Reads at most `max` hexadecimal digits and returns the value and count used.
+fn copy_hex(raw: &[u8], start: usize, max: usize) -> (u8, usize) {
+  let mut value = 0_u16;
+  let mut used = 0_usize;
+  while used < max {
+    let Some(&byte) = raw.get(start + used) else {
+      break;
+    };
+    let Some(digit) = (byte as char).to_digit(16) else {
+      break;
+    };
+    value = (value << 4) | digit as u16;
+    used += 1;
+  }
+  (u8::try_from(value).unwrap_or(0), used)
+}
+
+/// Reads at most three octal digits and returns the value and count used.
+fn copy_octal(raw: &[u8], start: usize) -> (u8, usize) {
+  let mut value = 0_u16;
+  let mut used = 0_usize;
+  while used < 3 {
+    let Some(&byte) = raw.get(start + used) else {
+      break;
+    };
+    if !(b'0'..=b'7').contains(&byte) {
+      break;
+    }
+    value = (value << 3) | u16::from(byte - b'0');
+    used += 1;
+  }
+  (u8::try_from(value).unwrap_or(0), used)
+}
+
+/// Decodes a PostgreSQL binary `COPY FROM STDIN` stream into wire-ready rows.
+fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRowLi> {
+  const SIGNATURE: &[u8] = b"PGCOPY\n\xff\r\n\0";
+  const HEADER_LEN: usize = 19;
+  if buf.len() < HEADER_LEN || &buf[..SIGNATURE.len()] != SIGNATURE {
+    return Err(PgDiag::new(SQLSTATE_BAD_COPY, "invalid binary COPY header"));
+  }
+  let flags = u32::from_be_bytes([buf[11], buf[12], buf[13], buf[14]]);
+  let ext_len = u32::from_be_bytes([buf[15], buf[16], buf[17], buf[18]]);
+  if flags & 0x7fff_0000 != 0 {
+    return Err(PgDiag::new(
+      SQLSTATE_BAD_COPY,
+      "unsupported binary COPY flags",
+    ));
+  }
+  let mut pos = HEADER_LEN
+    .checked_add(ext_len as usize)
+    .filter(|&end| end <= buf.len())
+    .ok_or_else(|| PgDiag::new(SQLSTATE_BAD_COPY, "truncated binary COPY header"))?;
+  let mut out = Vec::new();
+  loop {
+    let Some((&hi, &lo)) = buf.get(pos).zip(buf.get(pos + 1)) else {
+      return Err(PgDiag::new(SQLSTATE_BAD_COPY, "truncated binary COPY row"));
+    };
+    pos += 2;
+    let field_cnt = i16::from_be_bytes([hi, lo]);
+    if field_cnt == -1 {
+      break;
+    }
+    if field_cnt < 0 || field_cnt as usize != col_cnt {
+      return Err(PgDiag::new(
+        SQLSTATE_BAD_COPY,
+        "binary COPY row has the wrong field count",
+      ));
+    }
+    let mut row = Vec::with_capacity(col_cnt);
+    for _ in 0..col_cnt {
+      let Some(bytes) = buf.get(pos..pos + 4) else {
+        return Err(PgDiag::new(
+          SQLSTATE_BAD_COPY,
+          "truncated binary COPY field length",
+        ));
+      };
+      pos += 4;
+      let len = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+      if len == -1 {
+        row.push(None);
+        continue;
+      }
+      let len = usize::try_from(len)
+        .map_err(|_| PgDiag::new(SQLSTATE_BAD_COPY, "negative binary COPY field length"))?;
+      let Some(value) = buf.get(pos..pos + len) else {
+        return Err(PgDiag::new(
+          SQLSTATE_BAD_COPY,
+          "truncated binary COPY field",
+        ));
+      };
+      pos += len;
+      row.push(Some(value.to_vec()));
+    }
+    out.push(row);
+  }
+  Ok(out)
 }

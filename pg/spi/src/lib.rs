@@ -32,6 +32,7 @@ pub use auth::{
   SessionAuth, conn_limit_exceeded,
 };
 pub use exec::{
-  ExecOutput, GucDelta, GucSetting, RowBatch, SqlSessionSpi, StmtDescription, TxnState,
+  ExecOutput, GucDelta, GucSetting, NotificationItem, RowBatch, SqlSessionSpi, StmtDescription,
+  TxnState,
 };
 pub use repl::{ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, is_repl_cmd};

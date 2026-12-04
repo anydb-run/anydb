@@ -404,3 +404,40 @@ fn syntax_errors_are_reported_for_dml_and_ddl() {
     assert_eq!(error.kind, ErrorKind::Syntax, "{sql}");
   }
 }
+
+#[test]
+fn create_table_resolves_multi_word_types() {
+  use anydb_base::SqlType;
+
+  let sql = "CREATE TABLE t (\
+             a DOUBLE PRECISION, \
+             b CHARACTER VARYING(8), \
+             c TIMESTAMP WITH TIME ZONE, \
+             d BIT VARYING(4))";
+  let parsed = parse(sql).unwrap();
+  let Stmt::Create(create) = only_stmt(sql, &parsed) else {
+    panic!("expected CREATE");
+  };
+  let CreateObject::Table(def) = &create.object else {
+    panic!("expected CREATE TABLE");
+  };
+  let mut builtin_li = Vec::new();
+  for id in parsed.arena.list_slice(def.element_li) {
+    let Node::Column(column) = parsed.arena.node(*id) else {
+      continue;
+    };
+    let Node::Type(ty) = parsed.arena.node(column.type_name) else {
+      panic!("type node expected");
+    };
+    builtin_li.push(ty.builtin.expect("built-in type"));
+  }
+  assert_eq!(
+    builtin_li,
+    vec![
+      SqlType::Float8,
+      SqlType::Varchar,
+      SqlType::TimestampTz,
+      SqlType::VarBit,
+    ]
+  );
+}

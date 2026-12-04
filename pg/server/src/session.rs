@@ -13,6 +13,7 @@ use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutKind};
 use anydb_net::{IdleParkReq, IdleTls, IdleTlsMode, unix_now_ms};
 use anydb_pg_err::{
   PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION,
+  SQLSTATE_QUERY_CANCELED,
 };
 use anydb_pg_net::{CancelRegistry, Conn, IdleState};
 use anydb_pg_proto::{
@@ -20,7 +21,8 @@ use anydb_pg_proto::{
   PROTOCOL_VERSION_3, Severity, StatementOrPortal,
 };
 use anydb_pg_spi::{
-  ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SessionAuth, SqlSessionSpi, TxnState,
+  ExecOutput, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SessionAuth, SqlSessionSpi,
+  TxnState,
 };
 use hio::{
   Either,
@@ -45,6 +47,9 @@ use crate::{
 /// Time allowed for the driver to retire a cancelled readiness poll before the
 /// idle socket is detached.
 const GRACE_SETTLE: Duration = Duration::from_millis(1);
+
+/// Interval between notification queue polls of one listening session.
+const NOTIFY_POLL: Duration = Duration::from_millis(10);
 
 /// `FATAL` message sent to every backend during administrator shutdown.
 const ADMIN_SHUTDOWN_MSG: &str = "terminating connection due to administrator command";
@@ -205,6 +210,8 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   managed_read: bool,
   /// Cancel entries of the connections parked in this core.
   idle_cancel: IdleCancelMap,
+  /// Open `COPY FROM STDIN`; `true` when started by the extended protocol.
+  copy_in: Option<bool>,
   /// Reusable scratch buffer holding the current inbound frame payload.
   read_buf: Vec<u8>,
   /// Reusable conversions of the extended query wire values.
@@ -267,6 +274,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       resumed,
       managed_read,
       idle_cancel,
+      copy_in: None,
       read_buf: Vec::new(),
       scratch: WireScratch::new(),
     }
@@ -323,6 +331,23 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     Ok(self.conn.flush().await?)
   }
 
+  /// Sends every notification queued for this session and reports whether any
+  /// frame was written.
+  fn send_notification_li(&mut self) -> Result<bool> {
+    let notification_li = self.session.take_notification_li();
+    for item in &notification_li {
+      encode::send_be(
+        &mut self.conn,
+        &BeMessage::NotificationResponse {
+          process_id: item.process_id,
+          channel: &item.channel,
+          payload: &item.payload,
+        },
+      )?;
+    }
+    Ok(!notification_li.is_empty())
+  }
+
   /// Runs the session until it dehydrates or closes.
   ///
   /// # Errors
@@ -330,6 +355,37 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Returns a transport or protocol failure that ends the connection.
   pub async fn run(mut self) -> Result<RunEnd> {
     loop {
+      if self.copy_in.is_none()
+        && !self.in_pipeline
+        && !self.skip_until_sync
+        && self.txn == TxnState::Idle
+        && self.conn.stream.buffered_in() == 0
+        && !self.conn.stream.io().has_buffered_read()
+        && self.session.has_listen()
+      {
+        if self.send_notification_li()? {
+          self.conn.flush().await?;
+        }
+        let abort = self.cancel.token.clone();
+        match select(
+          timeout(NOTIFY_POLL, self.conn.wait_readable()),
+          abort.aborted(),
+        )
+        .await
+        {
+          Either::Left(Ok(Ok(()))) => {}
+          Either::Left(Ok(Err(err))) => return Err(err.into()),
+          Either::Left(Err(_)) => continue,
+          Either::Right(()) => {
+            if self.shutting_down.get() {
+              return self.finish_idle().await;
+            }
+            encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+            self.conn.flush().await?;
+            return self.finish_closed().await;
+          }
+        }
+      }
       if self.idle_park
         && !self.resumed
         && self.txn == TxnState::Idle
@@ -383,7 +439,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           self.resumed = false;
           self.last_activity = Instant::now();
           let control = self.handle_payload(tag).await?;
-          if self.conn.stream.buffered_in() == 0 {
+          let notified = self.send_notification_li()?;
+          if notified || self.conn.stream.buffered_in() == 0 {
             self.conn.flush().await?;
           }
           // Idle-in-transaction time is measured from the end of the response,
@@ -440,6 +497,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         return Ok(Control::StopBatch);
       }
     };
+    if self.copy_in.is_some() {
+      return self.handle_copy_in_frame(message).await;
+    }
     if self.skip_until_sync {
       return match message {
         FeMessage::Sync => self.do_sync().await,
@@ -503,6 +563,111 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
   }
 
+  /// Handles one frontend frame of an open `COPY FROM STDIN` stream.
+  async fn handle_copy_in_frame(&mut self, message: FeMessage<'_>) -> Result<Control> {
+    let extended = self.copy_in.unwrap_or(false);
+    match message {
+      FeMessage::CopyData(data) => match self.session.copy_in_data(data).await {
+        Ok(()) => Ok(Control::Continue),
+        Err(diag) => self.copy_in_failed(diag, extended).await,
+      },
+      FeMessage::CopyDone => {
+        let budget = self.timeout.statement_budget(Instant::now());
+        let abort = self.cancel.token.clone();
+        let raced =
+          timeout::race(self.session.copy_in_finish(budget, &abort), budget, &abort).await;
+        match raced {
+          timeout::Race::Done(Ok(row_cnt)) => {
+            self.copy_in = None;
+            let tag = format!("COPY {row_cnt}");
+            encode::send_command(&mut self.conn, &tag)?;
+            self.refresh_timeout();
+            self.sync_txn();
+            if extended {
+              Ok(Control::Continue)
+            } else {
+              encode::send_ready(&mut self.conn, self.txn)?;
+              Ok(Control::StopBatch)
+            }
+          }
+          timeout::Race::Done(Err(diag)) => self.copy_in_failed(diag, extended).await,
+          timeout::Race::Abort => {
+            self.copy_in = None;
+            self.mark_failed().await;
+            self.rearm_cancel();
+            encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+            self.sync_txn();
+            self.finish_copy_in_error(extended)
+          }
+          timeout::Race::Timeout(kind) => {
+            self.copy_in = None;
+            self.registry.abort(self.pid);
+            if kind.is_fatal() {
+              self.rollback().await;
+            } else {
+              self.mark_failed().await;
+            }
+            let diag = timeout::timeout_diag(kind);
+            encode::send_diag(&mut self.conn, &diag, timeout::timeout_severity(kind))?;
+            if kind.is_fatal() {
+              return Ok(Control::Close);
+            }
+            self.rearm_cancel();
+            self.sync_txn();
+            self.finish_copy_in_error(extended)
+          }
+        }
+      }
+      FeMessage::CopyFail { message } => {
+        let _ = self.session.copy_in_abort().await;
+        self.copy_in = None;
+        self.mark_failed().await;
+        let diag = PgDiag::new(
+          SQLSTATE_QUERY_CANCELED,
+          format!("COPY from stdin failed: {message}"),
+        );
+        encode::send_error(&mut self.conn, &diag)?;
+        self.sync_txn();
+        self.finish_copy_in_error(extended)
+      }
+      FeMessage::Terminate => Ok(Control::Close),
+      _ => {
+        let diag = PgDiag::new(
+          SQLSTATE_PROTOCOL_VIOLATION,
+          "unexpected frontend message during COPY FROM STDIN",
+        );
+        let _ = self.session.copy_in_abort().await;
+        self.copy_in = None;
+        self.skip_until_sync = true;
+        encode::send_error(&mut self.conn, &diag)?;
+        self.sync_txn();
+        Ok(Control::Continue)
+      }
+    }
+  }
+
+  /// Reports one `COPY FROM STDIN` failure and restores the protocol state.
+  async fn copy_in_failed(&mut self, diag: PgDiag, extended: bool) -> Result<Control> {
+    self.copy_in = None;
+    if self.txn == TxnState::InTxn {
+      self.mark_failed().await;
+    }
+    encode::send_error(&mut self.conn, &diag)?;
+    self.sync_txn();
+    self.finish_copy_in_error(extended)
+  }
+
+  /// Emits `ReadyForQuery` for a simple query or waits for `Sync` otherwise.
+  fn finish_copy_in_error(&mut self, extended: bool) -> Result<Control> {
+    if extended {
+      self.skip_until_sync = true;
+      Ok(Control::Continue)
+    } else {
+      encode::send_ready(&mut self.conn, self.txn)?;
+      Ok(Control::StopBatch)
+    }
+  }
+
   /// Executes one `SimpleQuery` message.
   async fn simple_query(&mut self, sql: &str) -> Result<Control> {
     self.in_pipeline = false;
@@ -535,6 +700,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           Control::Close => return Ok(Control::Close),
         }
       }
+    }
+    if self.copy_in.is_some() {
+      return Ok(Control::StopBatch);
     }
     self.sync_txn();
     encode::send_ready(&mut self.conn, self.txn)?;
@@ -582,6 +750,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       timeout::Race::Done(Ok(out_li)) => {
         for out in &out_li {
           encode::send_output(&mut self.conn, out)?;
+          if matches!(out, ExecOutput::CopyIn { .. }) {
+            self.copy_in = Some(false);
+            self.refresh_timeout();
+            self.sync_txn();
+            return Ok(Control::StopBatch);
+          }
         }
         self.refresh_timeout();
         self.sync_txn();
@@ -753,6 +927,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     match raced {
       timeout::Race::Done(Ok(out)) => {
         encode::send_extended_output(&mut self.conn, &out)?;
+        if matches!(out, ExecOutput::CopyIn { .. }) {
+          self.copy_in = Some(true);
+        }
         // An extended-protocol `SET` bypasses `apply_guc`, so mirror the
         // executor value into the front-end state used by `SHOW`.
         self.sync_guc_from_session();

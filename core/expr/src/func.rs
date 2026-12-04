@@ -242,6 +242,8 @@ func_table! {
   PgAdvisoryUnlockAll => "pg_advisory_unlock_all", [], SqlType::Bool, false;
   PgAdvisoryXactLock => "pg_advisory_xact_lock", [SqlType::Int8], SqlType::Void, true;
   PgTryAdvisoryXactLock => "pg_try_advisory_xact_lock", [SqlType::Int8], SqlType::Bool, true;
+  PgSleep => "pg_sleep", [SqlType::Float8], SqlType::Void, false;
+  PgNotify => "pg_notify", [SqlType::Text, SqlType::Text], SqlType::Void, false;
   ExtFunc => "__ext_func", [], SqlType::AnyElement, true;
 }
 

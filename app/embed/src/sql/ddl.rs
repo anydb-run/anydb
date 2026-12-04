@@ -3066,6 +3066,9 @@ struct ParsedTable {
   fk_li: Vec<ForeignKey>,
 }
 
+/// Key columns plus the optional user-visible constraint name.
+type UniqueSpec = (Vec<ColId>, Option<String>);
+
 #[inline(never)]
 fn parse_table_def<F>(
   arena: &AstArena<'_>,
@@ -3084,7 +3087,8 @@ where
   let mut identity_col = None;
   let mut inline_pk_li = Vec::new();
   let mut table_pk_li = Vec::new();
-  let mut unique_li: Vec<Vec<ColId>> = Vec::new();
+  let mut table_pk_name = None;
+  let mut unique_li: Vec<UniqueSpec> = Vec::new();
 
   for id in arena.list_slice(def.element_li) {
     match arena.node(*id) {
@@ -3119,7 +3123,7 @@ where
             Constraint::NotNull => meta.not_null = true,
             Constraint::Identity { .. } => identity = true,
             Constraint::PrimaryKey => primary = true,
-            Constraint::Unique => unique_li.push(vec![col_id]),
+            Constraint::Unique => unique_li.push((vec![col_id], None)),
             Constraint::Check(expr_id) => {
               let expr_sql = arena.expr(*expr_id).span().slice(sql);
               constraint_li.push(ConstraintMeta {
@@ -3192,13 +3196,23 @@ where
               .map(|c| c.col_id)
           })
           .collect();
+        let explicit_name = constraint
+          .name
+          .as_ref()
+          .map(|ident| ident.as_str().to_owned());
         match &constraint.constraint {
-          Constraint::PrimaryKey => table_pk_li = key_li,
-          Constraint::Unique => unique_li.push(key_li),
+          Constraint::PrimaryKey => {
+            table_pk_li = key_li;
+            table_pk_name = explicit_name;
+          }
+          Constraint::Unique => unique_li.push((key_li, explicit_name)),
           Constraint::Check(expr_id) => {
             let expr_sql = arena.expr(*expr_id).span().slice(sql);
             constraint_li.push(ConstraintMeta {
-              name: LocalHipStr::from(format!("{table_name}_check_{}", constraint_li.len())),
+              name: LocalHipStr::from(
+                explicit_name
+                  .unwrap_or_else(|| format!("{table_name}_check_{}", constraint_li.len())),
+              ),
               pg_oid: 0,
               kind: ConstraintKind::Check,
               conenforced: true,
@@ -3217,7 +3231,9 @@ where
                 .into_iter()
                 .map(LocalHipStr::from)
                 .collect();
-            let fk_name = LocalHipStr::from(format!("{table_name}_fkey_{}", fk_li.len()));
+            let fk_name = LocalHipStr::from(
+              explicit_name.unwrap_or_else(|| format!("{table_name}_fkey_{}", fk_li.len())),
+            );
             constraint_li.push(ConstraintMeta {
               name: fk_name.clone(),
               pg_oid: 0,
@@ -3259,7 +3275,7 @@ where
       }
     }
     constraint_li.push(ConstraintMeta {
-      name: LocalHipStr::from(format!("{table_name}_pkey")),
+      name: LocalHipStr::from(table_pk_name.unwrap_or_else(|| format!("{table_name}_pkey"))),
       pg_oid: 0,
       kind: ConstraintKind::PrimaryKey,
       conenforced: true,
@@ -3278,7 +3294,7 @@ where
   }
 
   let mut index_li = Vec::new();
-  for key_li in unique_li {
+  for (key_li, explicit_name) in unique_li {
     if key_li.is_empty() {
       continue;
     }
@@ -3287,7 +3303,7 @@ where
       .map(|col| col.get().to_string())
       .collect::<Vec<_>>()
       .join("_");
-    let index_name = format!("{table_name}_u{suffix}");
+    let index_name = explicit_name.unwrap_or_else(|| format!("{table_name}_u{suffix}"));
     let namespace = format!("{table_name}.uidx");
     constraint_li.push(ConstraintMeta {
       name: LocalHipStr::from(index_name.as_str()),

@@ -43,7 +43,13 @@ async fn plain_login_and_parameter_burst() {
         "TimeZone",
         "integer_datetimes",
         "standard_conforming_strings",
+        "default_transaction_read_only",
+        "in_hot_standby",
+        "IntervalStyle",
+        "application_name",
         "is_superuser",
+        "scram_iterations",
+        "session_authorization",
       ]
     );
     assert_eq!(info.param("server_version"), Some("19.0"));
@@ -53,7 +59,13 @@ async fn plain_login_and_parameter_burst() {
     assert_eq!(info.param("TimeZone"), Some("UTC"));
     assert_eq!(info.param("integer_datetimes"), Some("on"));
     assert_eq!(info.param("standard_conforming_strings"), Some("on"));
+    assert_eq!(info.param("default_transaction_read_only"), Some("off"));
+    assert_eq!(info.param("in_hot_standby"), Some("off"));
+    assert_eq!(info.param("IntervalStyle"), Some("postgres"));
+    assert_eq!(info.param("application_name"), Some(""));
     assert_eq!(info.param("is_superuser"), Some("off"));
+    assert_eq!(info.param("scram_iterations"), Some("4096"));
+    assert_eq!(info.param("session_authorization"), Some(USER));
     assert_eq!(info.secret.len(), 4);
     assert!(info.negotiated.is_none());
 

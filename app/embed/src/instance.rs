@@ -1185,6 +1185,12 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
       tag: batch.cmd_tag,
       suspended: batch.suspended,
     },
+    ExecOutput::CopyIn { .. } => QueryOutcome {
+      col_li: vec![String::from("COPY")],
+      row_li: Vec::new(),
+      tag: String::from("COPY 0"),
+      suspended: false,
+    },
     ExecOutput::CopyOut {
       binary,
       chunk_li,

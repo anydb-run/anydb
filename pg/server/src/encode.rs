@@ -196,6 +196,19 @@ fn send_output_with_mode(
       send_command(conn, cmd_tag)?;
       Ok(false)
     }
+    ExecOutput::CopyIn {
+      binary,
+      col_format_li,
+    } => {
+      send_be(
+        conn,
+        &BeMessage::CopyInResponse(CopyResponse {
+          binary: *binary,
+          column_format_li: Cow::Borrowed(col_format_li),
+        }),
+      )?;
+      Ok(false)
+    }
     ExecOutput::CopyOut {
       binary,
       col_format_li,

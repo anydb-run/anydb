@@ -11,6 +11,17 @@ use crate::PgResult;
 /// Parameter OIDs and result columns of one prepared statement.
 pub type StmtDescription<'a> = (Vec<u32>, Vec<FieldDescription<'a>>);
 
+/// One `LISTEN`/`NOTIFY` notification ready for the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationItem {
+  /// Backend process id that raised the notification.
+  pub process_id: i32,
+  /// Channel name.
+  pub channel: String,
+  /// Payload.
+  pub payload: String,
+}
+
 /// One result produced by a statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecOutput<'a> {
@@ -31,6 +42,13 @@ pub enum ExecOutput<'a> {
     chunk_li: Vec<Vec<u8>>,
     /// Completion tag, for example `COPY 3`.
     cmd_tag: String,
+  },
+  /// A `COPY ... FROM STDIN` stream waiting for client data.
+  CopyIn {
+    /// `true` for binary `PGCOPY` stream, `false` for text/CSV.
+    binary: bool,
+    /// Per-column wire format codes advertised in `CopyInResponse`.
+    col_format_li: Vec<FormatCode>,
   },
 }
 
@@ -146,6 +164,42 @@ pub trait SqlSessionSpi {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> impl Future<Output = PgResult<ExecOutput<'s>>>;
+
+  /// Buffers one `CopyData` payload of a `COPY ... FROM STDIN` stream.
+  ///
+  /// The session keeps the decoded rows private until
+  /// [`Self::copy_in_finish`], so a transport failure leaves no partial row
+  /// set behind.
+  fn copy_in_data(&mut self, _data: &[u8]) -> impl Future<Output = PgResult<()>> {
+    async { Ok(()) }
+  }
+
+  /// Completes a `COPY ... FROM STDIN` stream and returns the row count.
+  fn copy_in_finish(
+    &mut self,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> impl Future<Output = PgResult<u64>> {
+    async { Ok(0) }
+  }
+
+  /// Discards a failed `COPY ... FROM STDIN` stream.
+  fn copy_in_abort(&mut self) -> impl Future<Output = PgResult<()>> {
+    async { Ok(()) }
+  }
+
+  /// Notifications delivered to this session and not yet consumed.
+  fn take_notification_li(&mut self) -> Vec<NotificationItem> {
+    Vec::new()
+  }
+
+  /// Whether the session listens on at least one notification channel.
+  fn has_listen(&self) -> bool {
+    false
+  }
+
+  /// Publishes the wire backend process id to the session.
+  fn set_backend_pid(&mut self, _pid: u32) {}
 
   /// Closes a prepared statement.
   fn close_stmt(&mut self, stmt: &str) -> impl Future<Output = PgResult<()>>;

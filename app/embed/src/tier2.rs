@@ -603,8 +603,8 @@ impl Tier2State {
 struct SessionTier2 {
   /// Channels this session listens on.
   listen: HashSet<Box<str>>,
-  /// Notifications delivered but not yet consumed.
-  pending: Vec<(String, String)>,
+  /// Notifications delivered but not yet consumed: `(pid, channel, payload)`.
+  pending: Vec<(u32, String, String)>,
 }
 
 impl Tier2State {
@@ -670,8 +670,8 @@ impl Tier2State {
     Ok(())
   }
 
-  /// Fans committed notifications out to every listening session.
-  pub fn deliver(&self, notification_li: &[Notification]) {
+  /// Fans committed notifications raised by `pid` out to every listening session.
+  pub fn deliver_from(&self, pid: u32, notification_li: &[Notification]) {
     if notification_li.is_empty() {
       return;
     }
@@ -680,6 +680,7 @@ impl Tier2State {
       for notification in notification_li {
         if state.listen.contains(notification.channel()) {
           state.pending.push((
+            pid,
             notification.channel().to_owned(),
             notification.payload().to_owned(),
           ));
@@ -688,8 +689,17 @@ impl Tier2State {
     }
   }
 
+  /// Whether one session listens on at least one channel.
+  pub fn is_listening(&self, session: u64) -> bool {
+    self
+      .session_map
+      .borrow()
+      .get(&session)
+      .is_some_and(|state| !state.listen.is_empty())
+  }
+
   /// Drains the notifications queued for one session.
-  pub fn take_pending(&self, session: u64) -> Vec<(String, String)> {
+  pub fn take_pending(&self, session: u64) -> Vec<(u32, String, String)> {
     let mut map = self.session_map.borrow_mut();
     map
       .get_mut(&session)

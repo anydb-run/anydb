@@ -1,7 +1,9 @@
 //! Unified DML executor: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`,
 //! constraints, pessimistic row locking, triggers, partition routing & GIN sync.
 
-use core::{cell::RefCell, cmp::Ordering, ops::Range, slice::from_ref, str::from_utf8};
+use core::{
+  cell::RefCell, cmp::Ordering, fmt::Write as _, ops::Range, slice::from_ref, str::from_utf8,
+};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
@@ -19,9 +21,9 @@ use anydb_parser::{
 };
 use anydb_partition::PartValue;
 use anydb_pg_err::{
-  PgDiag, PgErr, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_UNDEFINED_TABLE,
+  PgDiag, PgErr, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, datum_matches, decode_pg_array_text, encode_datum_binary,
@@ -114,6 +116,19 @@ pub(crate) struct CopyOutPayload {
   pub chunk_li: Vec<Vec<u8>>,
 }
 
+/// Pending `COPY FROM STDIN` input stream.
+#[derive(Debug, Clone)]
+pub(crate) struct CopyInPayload {
+  /// Parameterized `INSERT` that consumes one decoded source row.
+  pub insert_sql: String,
+  /// Whether the client sends a binary `PGCOPY` stream.
+  pub binary: bool,
+  /// Text field separator; unused for binary streams.
+  pub delimiter: u8,
+  /// Number of input columns.
+  pub col_cnt: usize,
+}
+
 struct DmlExecCtx<'a> {
   bridge: &'a BridgeCtx<'a>,
   plan: &'a PlanIr,
@@ -131,6 +146,7 @@ pub(crate) struct DmlOut {
   pub tag: String,
   pub auto_id_fetch_cnt: u64,
   pub copy_out: Option<CopyOutPayload>,
+  pub copy_in: Option<CopyInPayload>,
 }
 
 /// Executes `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `COPY` plans.
@@ -541,15 +557,22 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     )
     .await?;
 
-    if let Some((existing_handle, existing)) = conflict {
+    if let Some((existing_handle, existing, constraint)) = conflict {
       if let Some(alloc) = allocated.take() {
         let _ = rollback_auto_id(bridge.engine, &alloc);
       }
       let Some(conflict) = &insert.on_conflict else {
-        return Err(PgDiag::new(
+        let diag = PgDiag::new(
           SQLSTATE_UNIQUE_VIOLATION,
           "duplicate key value violates unique constraint",
-        ));
+        )
+        .with_table(table.name.as_str());
+        let diag = if constraint.is_empty() {
+          diag
+        } else {
+          diag.with_constraint(constraint.as_str())
+        };
+        return Err(diag);
       };
       let existing_parent = remap_row_if_needed(target_meta, &table, &existing);
       let existing_value = value_row(&existing_parent);
@@ -912,6 +935,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     tag: String::from("INSERT"),
     auto_id_fetch_cnt,
     copy_out: None,
+    copy_in: None,
   })
 }
 
@@ -1508,6 +1532,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
     tag: String::from("UPDATE"),
     auto_id_fetch_cnt: 0,
     copy_out: None,
+    copy_in: None,
   })
 }
 
@@ -1726,6 +1751,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
     tag: String::from("DELETE"),
     auto_id_fetch_cnt: 0,
     copy_out: None,
+    copy_in: None,
   })
 }
 
@@ -2154,6 +2180,7 @@ async fn run_merge(
     tag: String::from("MERGE"),
     auto_id_fetch_cnt: 0,
     copy_out: None,
+    copy_in: None,
   })
 }
 
@@ -2166,8 +2193,34 @@ async fn run_copy(
   raw_sql: &str,
 ) -> PgResult<DmlOut> {
   if copy.from_stdin {
+    let Some(table_id) = copy.table_id else {
+      return Err(PgDiag::new(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "COPY (query) FROM STDIN is not supported",
+      ));
+    };
+    let table = bridge.table_meta(table_id)?;
+    let projection = col_ref_li(plan_ref, copy.col_li.clone())?;
+    if projection.is_empty() {
+      return Err(PgDiag::new(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "COPY FROM STDIN requires at least one column",
+      ));
+    }
+    let (binary, delimiter) = parse_copy_wire_format(raw_sql);
+    let schema = bridge
+      .engine
+      .dir
+      .borrow()
+      .schema_by_id(table.tenant_id, table.db_id, table.schema_id)
+      .map(|schema| schema.name.as_str().to_owned());
     return Ok(DmlOut {
-      tag: String::from("COPY 0"),
+      copy_in: Some(CopyInPayload {
+        insert_sql: copy_insert_sql(&table, schema.as_deref(), &projection)?,
+        binary,
+        delimiter: u8::try_from(delimiter).unwrap_or(b'\t'),
+        col_cnt: projection.len(),
+      }),
       ..DmlOut::default()
     });
   }
@@ -2207,14 +2260,16 @@ async fn run_copy(
   let (binary, delimiter) = parse_copy_wire_format(raw_sql);
   let col_cnt = row_li.first().map_or(fallback_col_cnt, Vec::len).max(1);
   let (col_format_li, chunk_li) = if binary {
-    let mut chunk_li = Vec::with_capacity(row_li.len() + 2);
-    let mut header = Vec::with_capacity(19);
-    header.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
-    header.extend_from_slice(&0_u32.to_be_bytes());
-    header.extend_from_slice(&0_u32.to_be_bytes());
-    chunk_li.push(header);
+    let mut chunk_li = Vec::with_capacity(row_li.len().max(1) + 1);
+    let mut header = Some({
+      let mut buf = Vec::with_capacity(19);
+      buf.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+      buf.extend_from_slice(&0_u32.to_be_bytes());
+      buf.extend_from_slice(&0_u32.to_be_bytes());
+      buf
+    });
     let mut field_buf = Vec::with_capacity(64);
-    for row in &row_li {
+    for (idx, row) in row_li.iter().enumerate() {
       let mut frame = Vec::with_capacity(2 + row.len() * 12);
       let ncol = i16::try_from(row.len())
         .map_err(|_| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "too many COPY columns"))?;
@@ -2232,7 +2287,17 @@ async fn run_copy(
           frame.extend_from_slice(&field_buf);
         }
       }
-      chunk_li.push(frame);
+      if idx == 0 {
+        // PostgreSQL emits the stream header together with the first row.
+        let mut first = header.take().unwrap_or_default();
+        first.extend_from_slice(&frame);
+        chunk_li.push(first);
+      } else {
+        chunk_li.push(frame);
+      }
+    }
+    if let Some(header) = header {
+      chunk_li.push(header);
     }
     chunk_li.push((-1_i16).to_be_bytes().to_vec());
     (vec![FormatCode::Binary; col_cnt], chunk_li)
@@ -2245,12 +2310,62 @@ async fn run_copy(
     row_li: Vec::new(),
     tag: command_tag("COPY", row_li.len()),
     auto_id_fetch_cnt: 0,
+    copy_in: None,
     copy_out: Some(CopyOutPayload {
       binary,
       col_format_li,
       chunk_li,
     }),
   })
+}
+
+/// Builds the parameterized `INSERT` that consumes one `COPY FROM STDIN` row.
+fn copy_insert_sql(
+  table: &TableMeta,
+  schema: Option<&str>,
+  projection: &[ColId],
+) -> PgResult<String> {
+  let mut sql = String::with_capacity(32 + projection.len() * 16);
+  sql.push_str("INSERT INTO ");
+  if let Some(schema) = schema {
+    push_quoted_ident(&mut sql, schema);
+    sql.push('.');
+  }
+  push_quoted_ident(&mut sql, table.name.as_str());
+  sql.push_str(" (");
+  for (idx, col_id) in projection.iter().enumerate() {
+    let Some(col) = table.column(*col_id) else {
+      return Err(PgDiag::new(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "COPY column does not exist",
+      ));
+    };
+    if idx > 0 {
+      sql.push_str(", ");
+    }
+    push_quoted_ident(&mut sql, col.name.as_str());
+  }
+  sql.push_str(") VALUES (");
+  for idx in 0..projection.len() {
+    if idx > 0 {
+      sql.push_str(", ");
+    }
+    let _ = write!(sql, "${}", idx + 1);
+  }
+  sql.push(')');
+  Ok(sql)
+}
+
+/// Appends one identifier quoted with the PostgreSQL double-quote rule.
+fn push_quoted_ident(out: &mut String, name: &str) {
+  out.push('"');
+  for ch in name.chars() {
+    if ch == '"' {
+      out.push('"');
+    }
+    out.push(ch);
+  }
+  out.push('"');
 }
 
 fn parse_copy_wire_format(raw_sql: &str) -> (bool, char) {
@@ -2411,13 +2526,17 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
       continue;
     }
     if row_value(row, col.col_id).is_null() {
-      return Err(PgDiag::new(
-        SQLSTATE_NOT_NULL_VIOLATION,
-        format!(
-          "null value in column \"{}\" violates not-null constraint",
-          col.name.as_str()
-        ),
-      ));
+      return Err(
+        PgDiag::new(
+          SQLSTATE_NOT_NULL_VIOLATION,
+          format!(
+            "null value in column \"{}\" violates not-null constraint",
+            col.name.as_str()
+          ),
+        )
+        .with_table(table.name.as_str())
+        .with_column(col.name.as_str()),
+      );
     }
   }
   for constraint in &table.constraint_li {
@@ -2426,10 +2545,15 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
         for cid in &constraint.col_li {
           if row_value(row, *cid).is_null() {
             let col_name = table.column(*cid).map_or("?", |c| c.name.as_str());
-            return Err(PgDiag::new(
-              SQLSTATE_NOT_NULL_VIOLATION,
-              format!("null value in column \"{col_name}\" violates not-null constraint"),
-            ));
+            return Err(
+              PgDiag::new(
+                SQLSTATE_NOT_NULL_VIOLATION,
+                format!("null value in column \"{col_name}\" violates not-null constraint"),
+              )
+              .with_table(table.name.as_str())
+              .with_column(col_name)
+              .with_constraint(constraint.name.as_str()),
+            );
           }
         }
       }
@@ -2450,14 +2574,18 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
             .eval_row_expr(table, expr_sql, None, Some(check_img))
             .map_err(|err| PgDiag::new(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
           if matches!(ok, OwnedDatum::Bool(false)) {
-            return Err(PgDiag::new(
-              SQLSTATE_CHECK_VIOLATION,
-              format!(
-                "new row for relation \"{}\" violates check constraint \"{}\"",
-                table.name.as_str(),
-                constraint.name.as_str()
-              ),
-            ));
+            return Err(
+              PgDiag::new(
+                SQLSTATE_CHECK_VIOLATION,
+                format!(
+                  "new row for relation \"{}\" violates check constraint \"{}\"",
+                  table.name.as_str(),
+                  constraint.name.as_str()
+                ),
+              )
+              .with_table(table.name.as_str())
+              .with_constraint(constraint.name.as_str()),
+            );
           }
         }
       }
@@ -2529,14 +2657,18 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
       })
     };
     if !matched {
-      return Err(PgDiag::new(
-        SQLSTATE_FOREIGN_KEY_VIOLATION,
-        format!(
-          "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
-          table.name.as_str(),
-          fk.name.as_str()
-        ),
-      ));
+      return Err(
+        PgDiag::new(
+          SQLSTATE_FOREIGN_KEY_VIOLATION,
+          format!(
+            "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
+            table.name.as_str(),
+            fk.name.as_str()
+          ),
+        )
+        .with_table(table.name.as_str())
+        .with_constraint(fk.name.as_str()),
+      );
     }
   }
 
@@ -2933,6 +3065,11 @@ fn row_value(row: &[(ColId, OwnedDatum)], col: ColId) -> OwnedDatum {
     .map_or(OwnedDatum::Null, |(_, value)| value.clone())
 }
 
+/// Whether two column lists name the same set of columns.
+fn same_col_set(left: &[ColId], right: &[ColId]) -> bool {
+  left.len() == right.len() && left.iter().all(|col| right.contains(col))
+}
+
 async fn find_conflict(
   store: &TableStore,
   table: &TableMeta,
@@ -2940,14 +3077,20 @@ async fn find_conflict(
   row: &[(ColId, OwnedDatum)],
   handle: Option<&Handle>,
   txn: &mut SqlTxn,
-) -> PgResult<Option<(Handle, Vec<(ColId, OwnedDatum)>)>> {
+) -> PgResult<Option<(Handle, Vec<(ColId, OwnedDatum)>, String)>> {
   if let Some(handle) = handle
     && let Some(value_li) = store
       .get(txn, handle, projection)
       .await
       .map_err(store_diag)?
   {
-    return Ok(Some((handle.clone(), value_li)));
+    let name = table
+      .constraint_li
+      .iter()
+      .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+      .map(|constraint| constraint.name.as_str().to_owned())
+      .unwrap_or_default();
+    return Ok(Some((handle.clone(), value_li, name)));
   }
   let probe_handle = handle.cloned().unwrap_or(Handle::Int(0));
   let mut index_row = IndexRow::new(probe_handle.encode_handle());
@@ -2993,7 +3136,20 @@ async fn find_conflict(
       .await
       .map_err(store_diag)?
     {
-      return Ok(Some((decoded.handle, value_li)));
+      let name = table
+        .constraint_li
+        .iter()
+        .find(|constraint| {
+          matches!(
+            constraint.kind,
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique
+          ) && same_col_set(&constraint.col_li, &index.key_col_li)
+        })
+        .map_or_else(
+          || index.name.as_str().to_owned(),
+          |constraint| constraint.name.as_str().to_owned(),
+        );
+      return Ok(Some((decoded.handle, value_li, name)));
     }
   }
   Ok(None)

@@ -1,0 +1,268 @@
+//! `COPY FROM STDIN`, `pg_sleep`/`pg_notify` and parameter-cast wire paths.
+
+use std::{error, rc::Rc, thread::Builder};
+
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_pg_spi::{AuthLookup, ExecOutput, SessionAuth, SqlSessionSpi};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Runs one engine scenario on a worker with enough stack for the planner and
+/// executor futures. The test harness defaults to 2 MiB, which the COPY path
+/// exceeds once the session re-enters parse/bind/execute.
+fn on_worker<F>(f: F) -> TestResult
+where
+  F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+  Builder::new()
+    .stack_size(16 * 1024 * 1024)
+    .spawn(f)
+    .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
+    .join()
+    .map_err(|_| -> Box<dyn error::Error> { "test worker panicked".into() })?
+    .map_err(|err| -> Box<dyn error::Error> { err.into() })
+}
+
+fn diag(error: anydb_pg_err::PgDiag) -> Box<dyn error::Error> {
+  format!("{} ({})", error.message, error.sqlstate).into()
+}
+
+async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+  let (tenant, database, role) = engine
+    .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+    .await?;
+  let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+  Ok(EmbedSqlSession::new(engine, auth))
+}
+
+fn copy_header() -> Vec<u8> {
+  let mut buf = Vec::with_capacity(19);
+  buf.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+  buf.extend_from_slice(&0_u32.to_be_bytes());
+  buf.extend_from_slice(&0_u32.to_be_bytes());
+  buf
+}
+
+fn push_binary_row(buf: &mut Vec<u8>, id: i32, value: Option<&str>) {
+  buf.extend_from_slice(&2_i16.to_be_bytes());
+  buf.extend_from_slice(&4_i32.to_be_bytes());
+  buf.extend_from_slice(&id.to_be_bytes());
+  match value {
+    Some(text) => {
+      buf.extend_from_slice(&i32::try_from(text.len()).unwrap().to_be_bytes());
+      buf.extend_from_slice(text.as_bytes());
+    }
+    None => buf.extend_from_slice(&(-1_i32).to_be_bytes()),
+  }
+}
+
+#[test]
+fn copy_in_text_and_binary_streams() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      let budget = TimeoutBudget::empty();
+      let abort = AbortSource::new();
+
+      session
+        .execute_simple("create table cp (id int, txt text)", budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      let out = session
+        .execute_simple("copy cp from stdin", budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      assert!(matches!(
+        out.as_slice(),
+        [ExecOutput::CopyIn {
+          binary: false,
+          col_format_li
+        }] if col_format_li.len() == 2
+      ));
+      session
+        .copy_in_data(b"1\thello\\tworld\n2\t\\N\n")
+        .await
+        .map_err(diag)?;
+      let row_cnt = session
+        .copy_in_finish(budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      assert_eq!(row_cnt, 2);
+
+      session
+        .execute_simple(
+          "create table cpb (id int, txt text)",
+          budget,
+          &abort.token(),
+        )
+        .await
+        .map_err(diag)?;
+      let out = session
+        .execute_simple(
+          "copy cpb from stdin (format binary)",
+          budget,
+          &abort.token(),
+        )
+        .await
+        .map_err(diag)?;
+      assert!(matches!(
+        out.as_slice(),
+        [ExecOutput::CopyIn { binary: true, .. }]
+      ));
+      let mut stream = copy_header();
+      push_binary_row(&mut stream, 7, Some("bin"));
+      push_binary_row(&mut stream, 8, None);
+      stream.extend_from_slice(&(-1_i16).to_be_bytes());
+      let split = stream.len() / 2;
+      session.copy_in_data(&stream[..split]).await.map_err(diag)?;
+      session.copy_in_data(&stream[split..]).await.map_err(diag)?;
+      assert_eq!(
+        session
+          .copy_in_finish(budget, &abort.token())
+          .await
+          .map_err(diag)?,
+        2
+      );
+
+      let out = session
+        .execute_simple(
+          "select id, txt from cpb order by id",
+          budget,
+          &abort.token(),
+        )
+        .await
+        .map_err(diag)?;
+      let [ExecOutput::RowSet(batch)] = out.as_slice() else {
+        return Err("row set expected".into());
+      };
+      assert_eq!(batch.row_li.len(), 2);
+      assert_eq!(batch.row_li[0][0], Some(b"7".as_slice()));
+      assert_eq!(batch.row_li[0][1], Some(b"bin".as_slice()));
+      assert_eq!(batch.row_li[1][0], Some(b"8".as_slice()));
+      assert_eq!(batch.row_li[1][1], None);
+
+      let out = session
+        .execute_simple("select id, txt from cp order by id", budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      let [ExecOutput::RowSet(batch)] = out.as_slice() else {
+        return Err("row set expected".into());
+      };
+      assert_eq!(batch.row_li[0][1], Some(b"hello\tworld".as_slice()));
+      assert_eq!(batch.row_li[1][1], None);
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_in_rejects_malformed_row() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      let budget = TimeoutBudget::empty();
+      let abort = AbortSource::new();
+      session
+        .execute_simple(
+          "create table bad_copy (id int, txt text)",
+          budget,
+          &abort.token(),
+        )
+        .await
+        .map_err(diag)?;
+      session
+        .execute_simple("copy bad_copy from stdin", budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      session.copy_in_data(b"1\n").await.map_err(diag)?;
+      let err = session
+        .copy_in_finish(budget, &abort.token())
+        .await
+        .expect_err("a short row must fail");
+      assert_eq!(err.sqlstate, "22P04");
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn client_parameter_oid_is_cast_to_plan_type() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      let budget = TimeoutBudget::empty();
+      let abort = AbortSource::new();
+      // psycopg declares `%s::int4` as int2 when the value fits.
+      session
+        .parse("s", "select $1::int4 as v", &[21])
+        .await
+        .map_err(diag)?;
+      session
+        .bind("p", "s", &[1], &[Some(2_i16.to_be_bytes().to_vec())], &[])
+        .await
+        .map_err(diag)?;
+      let out = session
+        .execute_portal("p", 0, budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      let ExecOutput::RowSet(batch) = out else {
+        return Err("row set expected".into());
+      };
+      assert_eq!(batch.col_li[0].type_oid.get(), 23);
+      assert_eq!(batch.row_li[0][0], Some(b"2".as_slice()));
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn pg_sleep_and_pg_notify_wire_paths() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      let budget = TimeoutBudget::empty();
+      let abort = AbortSource::new();
+      session
+        .execute_simple("listen probe_channel", budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      session
+        .execute_simple(
+          "select pg_notify('probe_channel', 'payload')",
+          budget,
+          &abort.token(),
+        )
+        .await
+        .map_err(diag)?;
+      assert_eq!(
+        session.take_notification_li(),
+        vec![(String::from("probe_channel"), String::from("payload"))]
+      );
+      let out = session
+        .execute_simple("select pg_sleep(0)", budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      let [ExecOutput::RowSet(batch)] = out.as_slice() else {
+        return Err("row set expected".into());
+      };
+      assert_eq!(batch.col_li[0].type_oid.get(), 2278);
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}

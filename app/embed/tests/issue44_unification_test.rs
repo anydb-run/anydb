@@ -59,7 +59,9 @@ async fn run_rows(
         .map(|row| row.iter().map(|cell| cell.map(<[u8]>::to_vec)).collect())
         .collect(),
     ),
-    ExecOutput::Command { .. } | ExecOutput::CopyOut { .. } => Ok(Vec::new()),
+    ExecOutput::Command { .. } | ExecOutput::CopyIn { .. } | ExecOutput::CopyOut { .. } => {
+      Ok(Vec::new())
+    }
   }
 }
 
@@ -76,6 +78,7 @@ async fn exec_ok(
     Some(ExecOutput::Command { cmd_tag }) | Some(ExecOutput::CopyOut { cmd_tag, .. }) => {
       Ok(cmd_tag)
     }
+    Some(ExecOutput::CopyIn { .. }) => Ok(String::from("COPY")),
     Some(ExecOutput::RowSet(batch)) => Ok(batch.cmd_tag),
     None => Ok(String::new()),
   }
@@ -348,7 +351,9 @@ fn dml_from_using_pk_returning_constraints_and_binary_portal() -> TestResult {
         assert_eq!(batch.row_li[0][0], Some(99_i64.to_be_bytes().as_slice()));
         assert_eq!(batch.row_li[0][1], Some(b"t2".as_slice()));
       }
-      ExecOutput::Command { .. } | ExecOutput::CopyOut { .. } => {
+      ExecOutput::Command { .. }
+      | ExecOutput::CopyIn { .. }
+      | ExecOutput::CopyOut { .. } => {
         panic!("expected row set for extended binary portal")
       }
     }

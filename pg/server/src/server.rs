@@ -83,7 +83,7 @@ where
 }
 
 /// `ParameterStatus` values in the PostgreSQL 19 startup order.
-const PARAM_BURST: [(&str, &str); 8] = [
+const PARAM_BURST: [(&str, &str); 11] = [
   ("server_version", SERVER_VERSION),
   ("server_version_num", SERVER_VERSION_NUM),
   ("server_encoding", SERVER_ENCODING),
@@ -92,7 +92,13 @@ const PARAM_BURST: [(&str, &str); 8] = [
   ("TimeZone", TIME_ZONE),
   ("integer_datetimes", INTEGER_DATETIMES),
   ("standard_conforming_strings", STANDARD_CONFORMING_STRINGS),
+  ("default_transaction_read_only", "off"),
+  ("in_hot_standby", "off"),
+  ("IntervalStyle", "postgres"),
 ];
+
+/// SCRAM iteration count reported in `ParameterStatus`.
+const SCRAM_ITERATIONS: &str = "4096";
 
 /// `ReadyForQuery('I')` frame emitted by an in-place `Sync`.
 const READY_IDLE: [u8; 6] = *b"Z\0\0\0\x05I";
@@ -483,7 +489,13 @@ where
     let rem = deadline.saturating_duration_since(Instant::now());
     match timeout(
       rem,
-      write_startup_done(&mut conn, &session_auth, pid, secret.as_bytes()),
+      write_startup_done(
+        &mut conn,
+        &session_auth,
+        req.param.get("application_name"),
+        pid,
+        secret.as_bytes(),
+      ),
     )
     .await
     {
@@ -558,6 +570,7 @@ where
     };
 
     self.guard_map.borrow_mut().insert(pid, guard);
+    session.set_backend_pid(pid);
     // A local socket has no idle parking path in `pg/net`, so it stays active.
     let can_park = self.cfg.idle_park && !matches!(conn.stream.io(), IoStream::Uds(_));
     Ok(Some(SessionSeed {
@@ -660,6 +673,7 @@ where
       reject(&mut conn, &diag).await?;
       return Err(Error::Login("idle session could not restore GUCs"));
     }
+    exec.set_backend_pid(pid);
     if let Some(table) = prep.as_deref() {
       for (name, entry) in table {
         if let Err(diag) = exec
@@ -990,17 +1004,21 @@ fn to_base(_err: Error) -> BaseError {
 async fn write_startup_done(
   conn: &mut Conn,
   auth: &SessionAuth,
+  application_name: Option<&str>,
   pid: u32,
   secret: &[u8],
 ) -> Result<()> {
   for (name, value) in PARAM_BURST {
     encode::send_parameter(conn, name, value)?;
   }
+  encode::send_parameter(conn, "application_name", application_name.unwrap_or(""))?;
   encode::send_parameter(
     conn,
     "is_superuser",
     if auth.is_superuser { "on" } else { "off" },
   )?;
+  encode::send_parameter(conn, "scram_iterations", SCRAM_ITERATIONS)?;
+  encode::send_parameter(conn, "session_authorization", auth.role_name.as_str())?;
   encode::send_be(
     conn,
     &BeMessage::BackendKeyData {
