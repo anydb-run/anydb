@@ -14,7 +14,7 @@ use anydb_pg_spi::{
 };
 use hio::{
   Either,
-  chan::{MAsyncRx, MAsyncTx, TrySendErr, mpmc},
+  chan::{MAsyncRx, MAsyncTx, OneshotTx, TrySendErr, mpmc, oneshot},
   select,
 };
 use ihash::HashMap;
@@ -45,7 +45,7 @@ pub enum SlotCmd {
     /// Role `conn_limit` (`0` disables the check).
     role_cap: u32,
     /// One-shot reply channel carrying admission result (`true` = admitted).
-    reply: MAsyncTx<mpmc::Ring<bool>>,
+    reply: OneshotTx<bool>,
   },
   /// Releases one previously acquired connection slot.
   Release {
@@ -84,7 +84,7 @@ fn process_slot_cmd(state: &mut SlotState, cmd: SlotCmd) {
         db_cap,
         role_cap,
       });
-      let _ = reply.try_send(allowed);
+      let _ = reply.send(allowed);
     }
     SlotCmd::Release {
       tenant_id,
@@ -101,7 +101,7 @@ fn drain_slot_cmd_on_stop(state: &mut SlotState, rx: &SlotCoordinatorRx) {
   while let Ok(cmd) = rx.try_recv() {
     match cmd {
       SlotCmd::Acquire { reply, .. } => {
-        let _ = reply.try_send(false);
+        let _ = reply.send(false);
       }
       SlotCmd::Release {
         tenant_id,
@@ -432,7 +432,7 @@ impl AuthLookupSpi for EmbedAuthLookup {
           return Err(conn_limit_exceeded());
         }
       }
-      let (reply_tx, reply_rx) = mpmc::bounded_async::<bool>(1);
+      let (reply_tx, reply_rx) = oneshot::channel::<bool>();
       let cmd = SlotCmd::Acquire {
         tenant_id,
         db_id,
@@ -446,11 +446,11 @@ impl AuthLookupSpi for EmbedAuthLookup {
         return Err(conn_limit_exceeded());
       }
       let reply = match &self.slot_stop_rx {
-        Some(stop_rx) => match select(reply_rx.recv(), stop_rx.recv()).await {
+        Some(stop_rx) => match select(reply_rx, stop_rx.recv()).await {
           Either::Left(res) => res.ok(),
           Either::Right(_) => None,
         },
-        None => reply_rx.recv().await.ok(),
+        None => reply_rx.await.ok(),
       };
       return match reply {
         Some(true) => Ok(ConnSlotGuard::new(tenant_id, db_id, role_id)),

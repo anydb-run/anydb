@@ -14,9 +14,12 @@
 //!             |
 //! engine/catalog, sql/exec, kv/tikv
 //! ```
-#![expect(
-  clippy::result_large_err,
-  reason = "the pg/spi boundary returns PgDiag by value"
+#![cfg_attr(
+  feature = "pg",
+  expect(
+    clippy::result_large_err,
+    reason = "the pg/spi boundary returns PgDiag by value"
+  )
 )]
 
 pub mod config;
@@ -69,10 +72,15 @@ pub use instance::{
   run_topology, run_topology_with_plugins,
 };
 pub use metrics::RuntimeMetrics;
-pub use module::{
-  EngineModuleDesc, MariaDbModule, OracleModule, PgModule, ValkeyModule, module_addr, module_desc,
-  module_li,
-};
+#[cfg(feature = "mariadb")]
+pub use module::MariaDbModule;
+#[cfg(feature = "oracle")]
+pub use module::OracleModule;
+#[cfg(feature = "pg")]
+pub use module::PgModule;
+#[cfg(feature = "valkey")]
+pub use module::ValkeyModule;
+pub use module::{EngineModuleDesc, module_addr, module_desc, module_li};
 #[cfg(feature = "pg")]
 pub use repl::EmbedReplBackend;
 #[cfg(feature = "pg")]

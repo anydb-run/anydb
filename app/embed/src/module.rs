@@ -146,8 +146,10 @@ impl<const TAG: u8> ReplSinkSpi for ModuleRepl<TAG> {
 }
 
 /// Statically registered PostgreSQL module.
+#[cfg(feature = "pg")]
 pub struct PgModule;
 
+#[cfg(feature = "pg")]
 impl EngineModuleSpi for PgModule {
   const KIND: EngineKind = EngineKind::Pg;
   type Auth = ModuleAuth<0>;
@@ -157,8 +159,10 @@ impl EngineModuleSpi for PgModule {
 }
 
 /// Statically registered MariaDB module.
+#[cfg(feature = "mariadb")]
 pub struct MariaDbModule;
 
+#[cfg(feature = "mariadb")]
 impl EngineModuleSpi for MariaDbModule {
   const KIND: EngineKind = EngineKind::MariaDb;
   type Auth = ModuleAuth<1>;
@@ -168,8 +172,10 @@ impl EngineModuleSpi for MariaDbModule {
 }
 
 /// Statically registered Oracle module.
+#[cfg(feature = "oracle")]
 pub struct OracleModule;
 
+#[cfg(feature = "oracle")]
 impl EngineModuleSpi for OracleModule {
   const KIND: EngineKind = EngineKind::Oracle;
   type Auth = ModuleAuth<2>;
@@ -179,8 +185,10 @@ impl EngineModuleSpi for OracleModule {
 }
 
 /// Statically registered Valkey module.
+#[cfg(feature = "valkey")]
 pub struct ValkeyModule;
 
+#[cfg(feature = "valkey")]
 impl EngineModuleSpi for ValkeyModule {
   const KIND: EngineKind = EngineKind::Valkey;
   type Auth = ModuleAuth<3>;
@@ -212,9 +220,12 @@ pub fn module_desc<M: EngineModuleSpi>() -> EngineModuleDesc {
 }
 
 /// All modules enabled by the compiled Cargo features, in canonical engine order.
+///
+/// The descriptor array is already ordered by [`EngineKind`], so no runtime sort
+/// is needed.
 #[must_use]
 pub fn module_li() -> Vec<EngineModuleDesc> {
-  let mut desc_li: Vec<EngineModuleDesc> = [
+  [
     #[cfg(feature = "pg")]
     module_desc::<PgModule>(),
     #[cfg(feature = "mariadb")]
@@ -225,9 +236,7 @@ pub fn module_li() -> Vec<EngineModuleDesc> {
     module_desc::<ValkeyModule>(),
   ]
   .into_iter()
-  .collect();
-  desc_li.sort_unstable_by_key(|desc| desc.kind);
-  desc_li
+  .collect()
 }
 
 /// Resolves a module listener address on the interface of `base`.

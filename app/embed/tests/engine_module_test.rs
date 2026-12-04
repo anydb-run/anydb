@@ -2,9 +2,15 @@
 
 use std::net::SocketAddr;
 
-use anydb::{
-  MariaDbModule, OracleModule, PgModule, ValkeyModule, module_addr, module_desc, module_li,
-};
+#[cfg(feature = "mariadb")]
+use anydb::MariaDbModule;
+#[cfg(feature = "oracle")]
+use anydb::OracleModule;
+#[cfg(feature = "pg")]
+use anydb::PgModule;
+#[cfg(feature = "valkey")]
+use anydb::ValkeyModule;
+use anydb::{module_addr, module_desc, module_li};
 use anydb_base::{EngineKind, KeyspaceLayout};
 use anydb_engine_spi::EngineModuleSpi;
 
@@ -31,12 +37,15 @@ fn module_registration_follows_canonical_order() {
 #[test]
 fn module_descriptor_uses_protocol_default_port() {
   let base: SocketAddr = "127.0.0.1:1".parse().expect("base address");
-  let case_li = [
-    (module_desc::<PgModule>(), 5432_u16, "pg"),
-    (module_desc::<MariaDbModule>(), 3306, "mariadb"),
-    (module_desc::<OracleModule>(), 1521, "oracle"),
-    (module_desc::<ValkeyModule>(), 6379, "valkey"),
-  ];
+  let mut case_li = Vec::new();
+  #[cfg(feature = "pg")]
+  case_li.push((module_desc::<PgModule>(), 5432_u16, "pg"));
+  #[cfg(feature = "mariadb")]
+  case_li.push((module_desc::<MariaDbModule>(), 3306, "mariadb"));
+  #[cfg(feature = "oracle")]
+  case_li.push((module_desc::<OracleModule>(), 1521, "oracle"));
+  #[cfg(feature = "valkey")]
+  case_li.push((module_desc::<ValkeyModule>(), 6379, "valkey"));
   for (desc, port, keyspace) in case_li {
     assert_eq!(desc.default_port, port);
     assert_eq!(desc.keyspace_suffix, keyspace);
@@ -49,22 +58,30 @@ fn module_descriptor_uses_protocol_default_port() {
 #[test]
 fn engine_module_spi_dispatches_statically() {
   let layout = KeyspaceLayout::default();
-  assert_eq!(PgModule::keyspace_name(&layout).as_str(), "anydb_pg");
+  #[cfg(feature = "pg")]
+  {
+    assert_eq!(PgModule::keyspace_name(&layout).as_str(), "anydb_pg");
+    assert_eq!(PgModule::DEFAULT_PORT, EngineKind::Pg.default_port());
+  }
+  #[cfg(feature = "mariadb")]
   assert_eq!(
     MariaDbModule::keyspace_name(&layout).as_str(),
     "anydb_mariadb"
   );
+  #[cfg(feature = "oracle")]
   assert_eq!(
     OracleModule::keyspace_name(&layout).as_str(),
     "anydb_oracle"
   );
-  assert_eq!(
-    ValkeyModule::keyspace_name(&layout).as_str(),
-    "anydb_valkey"
-  );
-  assert_eq!(PgModule::DEFAULT_PORT, EngineKind::Pg.default_port());
-  assert_eq!(
-    ValkeyModule::DEFAULT_PORT,
-    EngineKind::Valkey.default_port()
-  );
+  #[cfg(feature = "valkey")]
+  {
+    assert_eq!(
+      ValkeyModule::keyspace_name(&layout).as_str(),
+      "anydb_valkey"
+    );
+    assert_eq!(
+      ValkeyModule::DEFAULT_PORT,
+      EngineKind::Valkey.default_port()
+    );
+  }
 }

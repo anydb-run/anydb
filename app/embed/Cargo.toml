@@ -16,26 +16,26 @@ workspace = true
 [features]
 default = ["all"]
 all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
-# Internal feature shared by every SQL dialect. It only pulls the dialect-neutral
-# `sql/*` crates; protocol crates stay behind `pg`.
-sql = [
+# The shared SQL stack, FTS and partition engines are only reachable through
+# the PostgreSQL protocol modules today, so they stay behind `pg` until the
+# MariaDB and Oracle executors land.
+pg = [
   "dep:anydb_parser",
   "dep:anydb_plan",
   "dep:anydb_gen",
   "dep:anydb_exec",
   "dep:anydb_sysview",
   "dep:anydb_plpgsql",
-  "dep:anydb_trigger"
-]
-pg = [
-  "sql",
+  "dep:anydb_trigger",
+  "dep:anydb_fts",
+  "dep:anydb_partition",
   "dep:anydb_pg_net",
   "dep:anydb_pg_proto",
   "dep:anydb_pg_repl",
   "dep:anydb_pg_spi"
 ]
-mariadb = ["sql"]
-oracle = ["sql"]
+mariadb = []
+oracle = []
 valkey = []
 builtin_all = [
   "pg_trgm",
@@ -85,7 +85,7 @@ anydb_ddl.workspace = true
 anydb_engine_spi.workspace = true
 anydb_exec = { workspace = true, optional = true }
 anydb_expr.workspace = true
-anydb_fts.workspace = true
+anydb_fts = { workspace = true, optional = true }
 anydb_gen = { workspace = true, optional = true }
 anydb_grpc.workspace = true
 anydb_index.workspace = true
@@ -93,7 +93,7 @@ anydb_kv.workspace = true
 anydb_kv_proto.workspace = true
 anydb_net.workspace = true
 anydb_parser = { workspace = true, optional = true }
-anydb_partition.workspace = true
+anydb_partition = { workspace = true, optional = true }
 anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }
 anydb_pg_repl = { workspace = true, optional = true }
@@ -113,3 +113,60 @@ ctor = "1.0.14"
 hio = { workspace = true, features = ["mock"] }
 hio_mock.workspace = true
 log_init = "0.1.40"
+
+# The embedded engine surface only exists behind the PostgreSQL feature, so the
+# integration suites that drive it must not build under mariadb/oracle/valkey.
+[[test]]
+name = "auth_test"
+path = "tests/auth_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "instance_test"
+path = "tests/instance_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "issue44_unification_test"
+path = "tests/issue44_unification_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "issue49_oltp_test"
+path = "tests/issue49_oltp_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "issue50_olap_fts_test"
+path = "tests/issue50_olap_fts_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "plugin_ext_test"
+path = "tests/plugin_ext_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "portal_test"
+path = "tests/portal_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "rc_lock_and_gin_cfg_test"
+path = "tests/rc_lock_and_gin_cfg_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "repl_test"
+path = "tests/repl_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "sql_test"
+path = "tests/sql_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "tier2_test"
+path = "tests/tier2_test.rs"
+required-features = ["pg"]

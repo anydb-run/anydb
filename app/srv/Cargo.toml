@@ -91,3 +91,25 @@ thiserror = "2.0.21"
 ctor = "1.0.14"
 hio = { workspace = true, features = ["mock"] }
 hio_mock.workspace = true
+
+# These suites drive the PostgreSQL wire stack, the embedded engine and the
+# admin endpoint, which only exist behind the `pg` feature.
+[[test]]
+name = "admin_test"
+path = "tests/admin_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "server_test"
+path = "tests/server_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "tls_test"
+path = "tests/tls_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "wire_test"
+path = "tests/wire_test.rs"
+required-features = ["pg"]

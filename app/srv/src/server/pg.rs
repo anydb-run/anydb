@@ -15,7 +15,6 @@ use std::{env::var, path::PathBuf, rc::Rc};
 use anydb::{
   AnyDbInstance, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, EngineCtx,
   instance::{DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, InvalidationRx},
-  plugin::builtin_plugin_set,
   run_slot_coordinator_until, slot_coordinator_channel,
 };
 use anydb_catalog::CatalogInvalidation;
@@ -29,12 +28,9 @@ use hio::{
   Either,
   chan::{MAsyncRx, mpmc},
   net::current_net_core,
-  select,
-  signal::{Control, ControlEvent},
-  spawn_local,
+  select, spawn_local,
   sync::Mutex as AsyncMutex,
   time::{sleep, timeout},
-  try_current_driver,
 };
 
 use crate::{
@@ -112,93 +108,16 @@ impl SessionOpenSpi for TikvOpener {
   }
 }
 
-/// Runs the daemon until a shutdown signal or manual trigger with default built-in plugins.
-///
-/// # Errors
-///
-/// Returns the first listener or server failure.
-pub async fn run(cfg: DaemonCfg) -> Result<()> {
-  let plugins = builtin_plugin_set();
-  run_with_plugins(cfg, plugins).await
-}
-
-/// Runs the daemon until a shutdown signal or manual trigger with custom `plugin_set`.
-///
-/// # Errors
-///
-/// Returns the first listener or server failure.
-pub async fn run_with_plugins(cfg: DaemonCfg, plugin_set: PluginSet) -> Result<()> {
-  let stop = Shutdown::new();
-  let reload_gen = Rc::new(Cell::new(0_u64));
-  match try_current_driver().and_then(|driver| Control::open(driver).ok()) {
-    Some(control) => {
-      let token = stop.clone();
-      let counter = Rc::clone(&reload_gen);
-      spawn_local(async move {
-        loop {
-          match control.recv().await {
-            Ok(ControlEvent::Shutdown(_)) => {
-              token.trigger();
-              break;
-            }
-            Ok(ControlEvent::Reload) => {
-              counter.set(counter.get().saturating_add(1));
-            }
-            Err(_) => break,
-          }
-        }
-      });
-    }
-    None => {
-      if !stop.arm() {
-        log::warn!("anydbd: no signal driver; SIGTERM handling is unavailable");
-      }
-    }
-  }
-  serve_with_plugins(cfg, plugin_set, stop).await
-}
-
-/// Boots the non-mock daemon on the `N + 1` pinned topology with default built-in plugins.
+/// Boots the `N + 1` topology applying `plugin_set` and shuts down when `stop_rx` closes or a signal hits.
 ///
 /// Core zero owns the Infra/CDC/GC loop through
 /// [`anydb::run_topology`]; every SQL worker binds its own `SO_REUSEPORT`
-/// listener. The mock configuration keeps the single-threaded [`serve`] path,
-/// which deterministic tests drive directly.
+/// listener plus the placeholder listeners of the other enabled engines.
 ///
 /// # Errors
 ///
 /// Returns a topology, listener, server or admin failure.
-pub fn run_topology(cfg: DaemonCfg) -> Result<()> {
-  let plugins = builtin_plugin_set();
-  run_topology_with_plugins(cfg, &plugins)
-}
-
-/// Boots the non-mock daemon on the `N + 1` pinned topology applying `plugin_set` per worker core.
-///
-/// # Errors
-///
-/// Returns a topology, listener, server or admin failure.
-pub fn run_topology_with_plugins(cfg: DaemonCfg, plugin_set: &PluginSet) -> Result<()> {
-  let (_stop_close, stop_rx) = mpmc::null_async();
-  run_topology_until_with_plugins(cfg, plugin_set, stop_rx)
-}
-
-/// Boots the `N + 1` topology with default plugins and shuts down when `stop_rx` closes or a signal hits.
-///
-/// # Errors
-///
-/// Returns a topology, listener, server or admin failure.
-pub fn run_topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> Result<()> {
-  let plugins = builtin_plugin_set();
-  run_topology_until_with_plugins(cfg, &plugins, stop_rx)
-}
-
-/// Boots the `N + 1` topology with `plugin_set` and shuts down when `stop_rx` closes or a signal hits.
-///
-/// # Errors
-///
-/// Returns a topology, listener, server or admin failure.
-pub fn run_topology_until_with_plugins(
+pub(crate) fn topology_until_with_plugins(
   cfg: DaemonCfg,
   plugin_set: &PluginSet,
   stop_rx: MAsyncRx<mpmc::Null>,
@@ -253,7 +172,7 @@ pub fn run_topology_until_with_plugins(
         let net = net_cfg(&worker_cfg).map_err(|err| err.to_string())?;
         let tls = tls_listener_cfg(&worker_cfg).map_err(|err| err.to_string())?;
         let stop = Shutdown::new();
-        if !stop.arm() {
+        if !super::install_control(stop.clone(), Rc::new(Cell::new(0_u64))) {
           log::warn!("anydbd: core {idx} could not arm the shutdown signal");
         }
         let slot_stop_rx = worker_stop_rx.clone();
@@ -352,22 +271,12 @@ pub fn run_topology_until_with_plugins(
   Ok(())
 }
 
-/// Serves PostgreSQL and the admin endpoint until `stop` becomes hit with default built-in plugins.
-///
-/// # Errors
-///
-/// Returns the first listener or server failure.
-pub async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
-  let plugins = builtin_plugin_set();
-  serve_with_plugins(cfg, plugins, stop).await
-}
-
 /// Serves PostgreSQL and the admin endpoint applying `plugin_set` until `stop` hits.
 ///
 /// # Errors
 ///
 /// Returns the first listener or server failure.
-pub async fn serve_with_plugins(
+pub(crate) async fn serve_with_plugins(
   cfg: DaemonCfg,
   plugin_set: PluginSet,
   stop: Shutdown,
@@ -551,6 +460,9 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
       .await
       .map_err(|err| Error::Server(err.to_string()))
   }));
+
+  // Every other enabled engine shares this worker core's event loop.
+  handle_li.extend(super::generic::spawn_module_listener_li(&cfg, &stop)?);
 
   if let Some((tls_net, tls_server_cfg)) = tls_cfg
     && let Some(addr) = cfg.tls_listen
