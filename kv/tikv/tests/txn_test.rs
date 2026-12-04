@@ -1,7 +1,11 @@
 //! Transaction state machine, locking, timeouts and read routing.
 
 use std::{
-  error, slice,
+  error,
+  future::Future,
+  pin::pin,
+  slice,
+  task::{Context, Poll, Waker},
   time::{Duration, Instant},
 };
 
@@ -29,6 +33,16 @@ fn cfg(mode: TxnMode, read_mode: ReadMode) -> TxnCfg {
     mode,
     read_mode,
     ..TxnCfg::new()
+  }
+}
+
+/// Drives a mock transaction future without entering a `hio` executor context.
+fn block_on_sync<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  match fut.as_mut().poll(&mut cx) {
+    Poll::Ready(output) => output,
+    Poll::Pending => panic!("mock transaction future must complete synchronously"),
   }
 }
 
@@ -777,4 +791,113 @@ fn mock_prewrite_enforces_assertion_and_write_conflict() -> TestResult {
     assert!(matches!(stale, Err(KvError::Conflict)));
     Ok(())
   })
+}
+
+#[test]
+fn pessimistic_lock_outside_pending_disables_one_pc() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let written = row_key(1024, b"1pc-written");
+    let locked = row_key(1024, b"1pc-locked");
+    let mut txn = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      cfg(TxnMode::Pessimistic, ReadMode::Leader),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.put(&written, b"value")?;
+    txn.lock(slice::from_ref(&locked), false).await?;
+    assert_eq!(cluster.lock_cnt(), 1);
+    let outcome = txn.commit().await?;
+    assert_ne!(
+      outcome.kind,
+      CommitKind::OnePc,
+      "a lock with no prewrite mutation must disable 1PC"
+    );
+    assert_eq!(cluster.lock_cnt(), 0, "commit leaked a pessimistic lock");
+    let reader = MockTxn::begin(
+      cluster.clone(),
+      codec,
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    assert_eq!(reader.get(&written).await?, Some(b"value".to_vec()));
+    assert_eq!(reader.get(&locked).await?, None);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pessimistic_lock_in_another_region_disables_one_pc() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let split = codec.pack_key(&row_key(1024, b"m"));
+    assert!(cluster.split_region(&split).is_some());
+    let written = row_key(1024, b"a");
+    let locked = row_key(1024, b"z");
+    let mut txn = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      cfg(TxnMode::Pessimistic, ReadMode::Leader),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    // The locked key is primary and lives in the second region, while the only
+    // prewrite mutation lives in the first.
+    txn.ensure_primary(&locked);
+    txn.lock(slice::from_ref(&locked), false).await?;
+    txn.put(&written, b"value")?;
+    let outcome = txn.commit().await?;
+    assert_ne!(
+      outcome.kind,
+      CommitKind::OnePc,
+      "a primary or lock outside the mutation region must disable 1PC"
+    );
+    assert_eq!(cluster.lock_cnt(), 0, "commit leaked a pessimistic lock");
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn async_commit_outside_hio_commits_every_key() -> TestResult {
+  // No `hio` runtime is entered: the synchronous async-commit fallback must
+  // send the key list collected before the buffer was taken, not an empty one.
+  block_on_sync(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let split = codec.pack_key(&row_key(1024, b"m"));
+    assert!(cluster.split_region(&split).is_some());
+    let low = row_key(1024, b"a");
+    let high = row_key(1024, b"z");
+    let mut txn = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.put(&low, b"low")?;
+    txn.put(&high, b"high")?;
+    let outcome = txn.commit().await?;
+    assert_eq!(outcome.kind, CommitKind::AsyncCommit);
+    let reader = MockTxn::begin(
+      cluster.clone(),
+      codec,
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    assert_eq!(reader.get(&low).await?, Some(b"low".to_vec()));
+    assert_eq!(reader.get(&high).await?, Some(b"high".to_vec()));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
 }

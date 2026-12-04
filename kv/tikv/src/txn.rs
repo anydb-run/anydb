@@ -16,7 +16,7 @@ use anydb_kv_proto::kvrpcpb::{Assertion, IsolationLevel, PessimisticAction};
 use enum_dispatch::enum_dispatch;
 use hio::{Either, spawn_local_in, sync::AbortSource, time, time::sleep, try_spawn_local_in};
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashSet};
+use ihash::{HashMap, HashSet, HashSetExt};
 use xor_filter::FastLocalBloom;
 
 use crate::{
@@ -76,7 +76,8 @@ impl CommitPlan {
   /// A pipelined transaction already persisted its locks, so neither fast shape
   /// is legal. Otherwise a single-region transaction within
   /// [`ONE_PC_MAX_MUTATION_CNT`] takes 1PC, and the remaining bounded
-  /// transaction takes async commit.
+  /// transaction takes async commit. Callers still clear `one_pc` when a held
+  /// lock has no matching prewrite mutation.
   pub const fn select(flushed: bool, region_cnt: usize, total: usize) -> Self {
     if flushed {
       return Self {
@@ -1070,14 +1071,16 @@ impl TiKvTxn {
     self.state.ensure_active()?;
     let has_locks = !self.state.lock_li.is_empty();
     let lock_ts = self.state.for_update_ts.max(self.state.start_ts);
+    // Collect every phase-two key before taking the buffer so the synchronous
+    // async-commit fallback never reads an already-emptied buffer.
+    let mut key_li = self.state.flushed_key_li.clone_key_li();
+    key_li.extend(self.state.buffer.iter().map(|entry| entry.key.clone()));
     let mut pending = self.state.take_buffer();
     for entry in &mut pending {
       if entry.pessimistic_action.is_none() && self.state.has_lock(&entry.key) {
         entry.pessimistic_action = Some(PessimisticAction::DoPessimisticCheck);
       }
     }
-    let mut key_li = self.state.flushed_key_li.clone_key_li();
-    key_li.extend(pending.iter().map(|entry| entry.key.clone()));
     if key_li.is_empty() {
       return Err(KvError::RegionError("commit without mutations"));
     }
@@ -1088,19 +1091,24 @@ impl TiKvTxn {
       .ok_or(KvError::RegionError("commit without primary"))?;
     let flushed = self.state.flushed;
     let total = key_li.len();
+    // 1PC fuses prewrite and commit into one region, so a lock key that has no
+    // prewrite mutation would stay locked, and a primary outside the fused
+    // region would be sent as a cross-region `primary_lock`.
+    let lock_covered = lock_li_covered(&self.state.lock_li, &pending);
+    let route_li = route_entry_li(&pending, &self.state.lock_li, Some(&primary));
     // A warm cache answers the region count in one pass; only a miss pays for
     // the PD warm walk. The first transaction of a fresh session therefore
     // still qualifies for 1PC instead of silently dropping to 2PC.
     let region_cnt = if pending.is_empty() {
       usize::MAX
     } else {
-      match self.client.region_cnt(&pending) {
-        usize::MAX => self.client.warm_region_cnt(&pending).await?,
+      match self.client.region_cnt(&route_li) {
+        usize::MAX => self.client.warm_region_cnt(&route_li).await?,
         known => known,
       }
     };
     let plan = CommitPlan::select(flushed, region_cnt, total);
-    let one_pc = plan.one_pc;
+    let one_pc = plan.one_pc && lock_covered;
     let async_commit = plan.async_commit;
     let secondary_li: Vec<Vec<u8>> = if async_commit {
       key_li
@@ -1219,8 +1227,9 @@ impl TiKvTxn {
     };
     if use_async {
       let client = self.client.clone();
+      let spawn_req = commit_req.clone();
       if try_spawn_local_in(OLTP_GROUP, async move {
-        let _ = client.commit(commit_req.clone()).await;
+        let _ = client.commit(spawn_req).await;
       })
       .is_ok()
       {
@@ -1231,19 +1240,9 @@ impl TiKvTxn {
           kind: CommitKind::AsyncCommit,
         });
       }
-      // Outside a `hio` local executor, fall back to a synchronous commit below.
-      self
-        .client
-        .commit(CommitReq {
-          key_li: self.rollback_key_li(),
-          start_ts: self.state.start_ts,
-          commit_ts,
-          primary: primary.clone(),
-          budget: self.budget,
-          now: Instant::now(),
-          request_source: None,
-        })
-        .await?;
+      // Outside a `hio` local executor, fall back to a synchronous commit with
+      // the full key list collected before the buffer was taken.
+      self.client.commit(commit_req).await?;
     } else if let Err(err) = self.client.commit(commit_req).await {
       // Secondary failures after the primary committed must not trigger
       // secondary `BatchRollback` (which would violate 2PC atomicity). Even if
@@ -1836,9 +1835,13 @@ impl MockTxn {
     if total == 0 {
       return Err(KvError::RegionError("commit without mutations"));
     }
-    let region_cnt = self.region_cnt(&pending);
+    // A lock key with no matching mutation and a primary outside the mutation
+    // region make the single-region prewrite-and-commit fusion unsafe.
+    let lock_covered = lock_li_covered(&self.state.lock_li, &pending);
+    let route_li = route_entry_li(&pending, &self.state.lock_li, self.state.primary.as_deref());
+    let region_cnt = self.region_cnt(&route_li);
     let plan = CommitPlan::select(flushed, region_cnt, total);
-    let one_pc = plan.one_pc;
+    let one_pc = plan.one_pc && lock_covered && self.state.primary.is_some();
     let async_commit = plan.async_commit;
     let lock_ts = self.state.for_update_ts.max(self.state.start_ts);
     for (physical, _) in &write_li {
@@ -2219,6 +2222,41 @@ impl KvTxnHandle {
       Self::Mock(txn) => txn.rollback().await,
     }
   }
+}
+
+/// Whether every held pessimistic lock has a matching prewrite mutation.
+///
+/// One-phase commit only prewrites and commits the buffered mutations, so a
+/// lock-only key outside that list would survive the fused commit.
+fn lock_li_covered(lock_li: &[Vec<u8>], entry_li: &[MutationEntry]) -> bool {
+  if lock_li.is_empty() {
+    return true;
+  }
+  let mut key_set = HashSet::with_capacity(entry_li.len());
+  for entry in entry_li {
+    key_set.insert(entry.key.as_slice());
+  }
+  lock_li.iter().all(|key| key_set.contains(key.as_slice()))
+}
+
+/// Region-routing probe over pending mutations, held locks and the primary.
+///
+/// One-phase commit fuses prewrite and commit into a single region, so the
+/// probe must include every key that would otherwise route to another region.
+fn route_entry_li(
+  pending: &[MutationEntry],
+  lock_li: &[Vec<u8>],
+  primary: Option<&[u8]>,
+) -> Vec<MutationEntry> {
+  let mut entry_li = Vec::with_capacity(pending.len() + lock_li.len() + 1);
+  entry_li.extend(pending.iter().map(|entry| MutationEntry::lock(&entry.key)));
+  entry_li.extend(lock_li.iter().map(|key| MutationEntry::lock(key)));
+  if let Some(primary) = primary
+    && !entry_li.iter().any(|entry| entry.key.as_slice() == primary)
+  {
+    entry_li.push(MutationEntry::lock(primary));
+  }
+  entry_li
 }
 
 /// Maps force-locked values back into `key_li` request order.
