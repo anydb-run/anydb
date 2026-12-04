@@ -19,6 +19,7 @@ mod mock;
 mod pd;
 mod real;
 mod region;
+mod sched;
 mod transport;
 mod txn;
 mod usage;
@@ -64,9 +65,10 @@ pub use region::{
   BucketMeta, DEFAULT_REGION_CAPACITY, LocalRegionCache, PREFETCH_REGION_CNT, RegionMeta,
   RegionRecovery, SingleFlight, recover_region_error,
 };
+pub use sched::copr_class;
 pub use transport::{KeyspaceHandle, TiKvTransport};
 pub use txn::{
-  ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_OFFSET_MS, CommitKind, CommitOutcome,
+  ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_OFFSET_MS, CommitKind, CommitOutcome, CommitPlan,
   DEFAULT_LOCK_TTL_MS, FlushedKeySet, KvTxnHandle, MAX_WAIT_PER_ATTEMPT_MS, MockTxn, MutOp,
   MutationEntry, ONE_PC_MAX_MUTATION_CNT, ReadMode, TiKvTxn, TxnCfg, TxnMode, TxnState, TxnView,
 };

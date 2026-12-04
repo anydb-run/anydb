@@ -12,10 +12,10 @@ use anydb_base::{KeyspaceId, TimeoutBudget};
 use anydb_flow::{
   AdaptiveWindow, FlowError, RetryBackoff, RetryCfg, RetryClass, RetryFailure, run_with_retry,
 };
-use anydb_grpc::{GrpcChannel, GrpcError, H2Cfg};
+use anydb_grpc::{GrpcChannel, GrpcError, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{coprocessor, errorpb, kvrpcpb, metapb, path, tikvpb};
 use anydb_tuple::{decode_memcmp, encode_memcmp};
-use hio::{sync::AbortSource, time::sleep};
+use hio::{spawn_local_in, sync::AbortSource, time::sleep, try_spawn_local_in};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use prost::Message;
@@ -36,6 +36,7 @@ use crate::{
     BucketMeta, LocalRegionCache, PREFETCH_REGION_CNT, RegionMeta, RegionRecovery,
     recover_region_error,
   },
+  sched::copr_class,
   transport::{TiKvTransport, is_conn_gone},
   txn::{MutOp, MutationEntry, ReadMode},
   usage::RpcUsage,
@@ -486,17 +487,20 @@ impl TiKvClient {
     id_li.len().max(1)
   }
 
-  /// Warms every mutation key and then reports the number of touched regions.
+  /// Warms every mutation key and reports the number of touched regions.
   ///
   /// 1PC selection must not run against a cold cache, because a miss reports
   /// `usize::MAX` and would disable the fast path on the first transaction.
+  /// The warm walk resolves each key exactly once and reuses the metadata it
+  /// just fetched instead of walking the cache a second time.
   pub async fn warm_region_cnt(&self, mutation_li: &[MutationEntry]) -> KvResult<usize> {
-    let key_li: Vec<Vec<u8>> = mutation_li
-      .iter()
-      .map(|entry| self.keyspace.pack_key(&entry.key))
-      .collect();
-    self.warm_key_li(&key_li).await?;
-    Ok(self.region_cnt(mutation_li))
+    let mut id_set = BTreeSet::new();
+    for entry in mutation_li {
+      let key = self.keyspace.pack_key(&entry.key);
+      let meta = self.region_for_async(&key).await?;
+      id_set.insert(meta.id);
+    }
+    Ok(id_set.len().max(1))
   }
 
   /// Resolves the region serving one physical key, refreshing from PD on a miss.
@@ -937,70 +941,26 @@ impl TiKvClient {
 
   /// Runs one read round with the requested routing mode.
   async fn get_mode(&self, req: &GetReq, mode: ReadMode) -> KvResult<ValueLi> {
-    let physical_li: Vec<Vec<u8>> = req
-      .key_li
-      .iter()
-      .map(|key| self.keyspace.pack_key(key))
-      .collect();
-    let mut value_by_key: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
+    match req.key_li.as_slice() {
+      [] => Ok(Vec::new()),
+      [key] => Ok(vec![self.get_one(key, req, mode).await?]),
+      key_li => self.get_many(key_li, req, mode).await,
+    }
+  }
+
+  /// Reads one logical key without the batch bookkeeping of the multi-key path.
+  ///
+  /// A hot primary-key point read packs one physical key and sends one `Get`;
+  /// the multi-key grouping map and the done set are never allocated.
+  async fn get_one(
+    &self,
+    logical_key: &[u8],
+    req: &GetReq,
+    mode: ReadMode,
+  ) -> KvResult<Option<Vec<u8>>> {
+    let key = self.keyspace.pack_key(logical_key);
     let mut regrouped = 0_u32;
     'regroup: loop {
-      let remaining: Vec<Vec<u8>> = physical_li
-        .iter()
-        .filter(|key| !done_set.contains(*key))
-        .cloned()
-        .collect();
-      if remaining.is_empty() {
-        break;
-      }
-      self.warm_key_li(&remaining).await?;
-      if remaining.len() > 1 {
-        let group = self.group_by_region(&remaining)?;
-        let mut handle_li = Vec::with_capacity(group.len());
-        for (_, (meta, key_li)) in group {
-          let client = self.clone();
-          let sent_li = key_li.clone();
-          let task = BatchGetTask {
-            meta,
-            key_li,
-            ts: req.ts,
-            mode,
-            budget: req.budget,
-            now: req.now,
-            request_source: req.request_source.clone(),
-          };
-          handle_li.push((
-            sent_li,
-            hio::spawn_local(async move { client.batch_get_region(task).await }),
-          ));
-        }
-        let mut region_err = None;
-        for (sent_li, handle) in handle_li {
-          match handle.await {
-            Ok(Ok(pair_li)) => {
-              for (key, value) in pair_li {
-                value_by_key.insert(key, value);
-              }
-              done_set.extend(sent_li);
-            }
-            Ok(Err(error @ KvError::RegionError(_))) if region_err.is_none() => {
-              region_err = Some(error);
-            }
-            Ok(Err(error)) => return Err(error),
-            Err(_) if region_err.is_none() => {
-              region_err = Some(KvError::RegionError("batch get task failed"));
-            }
-            Err(_) => {}
-          }
-        }
-        if let Some(error) = region_err {
-          step_regroup(error, &mut regrouped)?;
-          continue 'regroup;
-        }
-        break;
-      }
-      let key = remaining[0].clone();
       let meta = self.region_for_async(&key).await?;
       loop {
         let resp: kvrpcpb::GetResponse = match self
@@ -1009,13 +969,13 @@ impl TiKvClient {
             req.budget,
             req.now,
             |ctx| {
-              let req = kvrpcpb::GetRequest {
+              let attempt = kvrpcpb::GetRequest {
                 context: Some(with_source(ctx, req.request_source.as_deref())),
                 key: key.clone(),
                 version: req.ts,
               };
-              let cmd = kvrpcpb::BatchCmd::Get(req.clone());
-              (req, cmd)
+              let cmd = kvrpcpb::BatchCmd::Get(attempt.clone());
+              (attempt, cmd)
             },
             pick_get,
           )
@@ -1041,12 +1001,91 @@ impl TiKvClient {
           }
         }
         self.record_usage(req.request_source.as_deref(), resp.exec_details_v2.as_ref());
-        if !resp.not_found {
-          value_by_key.insert(key.clone(), resp.value);
-        }
-        done_set.insert(key);
-        break 'regroup;
+        return Ok((!resp.not_found).then_some(resp.value));
       }
+    }
+  }
+
+  /// Reads several logical keys, resolving every key once and fanning the
+  /// resulting `BatchGet` requests out per region concurrently.
+  async fn get_many(
+    &self,
+    logical_li: &[Vec<u8>],
+    req: &GetReq,
+    mode: ReadMode,
+  ) -> KvResult<ValueLi> {
+    let physical_li: Vec<Vec<u8>> = logical_li
+      .iter()
+      .map(|key| self.keyspace.pack_key(key))
+      .collect();
+    let mut value_by_key: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
+    let mut regrouped = 0_u32;
+    'regroup: loop {
+      let remaining: Vec<Vec<u8>> = physical_li
+        .iter()
+        .filter(|key| !done_set.contains(*key))
+        .cloned()
+        .collect();
+      if remaining.is_empty() {
+        break;
+      }
+      // Resolve every remaining key exactly once and group the metadata that
+      // was already fetched; a second `group_by_region` walk is redundant.
+      let mut region_map = RegionKeyMap::new();
+      for key in remaining {
+        let meta = self.region_for_async(&key).await?;
+        region_map
+          .entry(meta.id)
+          .or_insert_with(|| (meta, Vec::new()))
+          .1
+          .push(key);
+      }
+      let mut handle_li = Vec::with_capacity(region_map.len());
+      for (_, (meta, key_li)) in region_map {
+        let client = self.clone();
+        let sent_li = key_li.clone();
+        let task = BatchGetTask {
+          meta,
+          key_li,
+          ts: req.ts,
+          mode,
+          budget: req.budget,
+          now: req.now,
+          request_source: req.request_source.clone(),
+        };
+        handle_li.push((
+          sent_li,
+          spawn_local_in(
+            OLTP_GROUP,
+            async move { client.batch_get_region(task).await },
+          ),
+        ));
+      }
+      let mut region_err = None;
+      for (sent_li, handle) in handle_li {
+        match handle.await {
+          Ok(Ok(pair_li)) => {
+            for (key, value) in pair_li {
+              value_by_key.insert(key, value);
+            }
+            done_set.extend(sent_li);
+          }
+          Ok(Err(error @ KvError::RegionError(_))) if region_err.is_none() => {
+            region_err = Some(error);
+          }
+          Ok(Err(error)) => return Err(error),
+          Err(_) if region_err.is_none() => {
+            region_err = Some(KvError::RegionError("batch get task failed"));
+          }
+          Err(_) => {}
+        }
+      }
+      if let Some(error) = region_err {
+        step_regroup(error, &mut regrouped)?;
+        continue 'regroup;
+      }
+      break;
     }
     Ok(
       physical_li
@@ -1202,7 +1241,7 @@ impl KvClient for TiKvClient {
           let shared_ref = Rc::clone(&shared);
           let meta_cloned = Rc::clone(&meta);
           let mut_copy = mutation_li.clone();
-          match hio::try_spawn_local(async move {
+          match try_spawn_local_in(OLTP_GROUP, async move {
             client
               .prewrite_region(&meta_cloned, mut_copy, &shared_ref, false)
               .await
@@ -1346,7 +1385,9 @@ impl KvClient for TiKvClient {
           let sent_li = key_li.clone();
           handle_li.push((
             sent_li,
-            hio::spawn_local(async move { client.commit_region(&meta, key_li, &task).await }),
+            spawn_local_in(OLTP_GROUP, async move {
+              client.commit_region(&meta, key_li, &task).await
+            }),
           ));
         }
         let mut failure = None;
@@ -2168,7 +2209,12 @@ impl KvClient for TiKvClient {
         let client = self.clone();
         let mut sub = req.clone();
         sub.task_li = task_li;
-        handle_li.push(hio::spawn_local(async move {
+        let class = copr_class(
+          req.req_type,
+          req.not_fill_cache,
+          req.request_source.as_str(),
+        );
+        handle_li.push(spawn_local_in(class.group(), async move {
           client.run_store_batch(&sub).await
         }));
       }
@@ -2917,10 +2963,15 @@ impl TiKvClient {
         }
       } else {
         let mut handle_li = Vec::with_capacity(store_group.len());
+        let class = copr_class(
+          req.req_type,
+          req.not_fill_cache,
+          req.request_source.as_str(),
+        );
         for (store_id, entry_li) in store_group {
           let client = self.clone();
           let req_cloned = req.clone();
-          handle_li.push(hio::spawn_local(async move {
+          handle_li.push(spawn_local_in(class.group(), async move {
             client
               .exec_one_store_batch(store_id, entry_li, &req_cloned, route)
               .await

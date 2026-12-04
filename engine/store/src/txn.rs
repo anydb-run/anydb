@@ -697,6 +697,20 @@ impl SqlTxn {
   /// `BatchPointGet` and `IndexLookUp` handle probes stay concurrent.
   pub async fn batch_get(&mut self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
     self.guard()?;
+    // A single-key probe avoids the three bookkeeping lists of the batch path;
+    // ORM point reads reach this shape for every primary-key lookup.
+    if let [key] = key_li {
+      let buf = KeyBuf::from_slice(key);
+      if let Some(stack) = self.overlay.get(&buf) {
+        return Ok(vec![stack.last().and_then(|entry| entry.value.clone())]);
+      }
+      let result = self.txn.batch_get(from_ref(key)).await.map_err(Error::from);
+      let value_li = self.settle(result)?;
+      if self.isolation.is_serializable() {
+        self.read_key_li.insert(buf);
+      }
+      return Ok(value_li);
+    }
     let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(key_li.len());
     let mut missing_li = Vec::with_capacity(key_li.len());
     let mut missing_pos_li = Vec::with_capacity(key_li.len());

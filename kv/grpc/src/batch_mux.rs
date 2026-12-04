@@ -19,13 +19,14 @@ use anydb_kv_proto::{
   path::tikv::BATCH_COMMANDS,
   tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchReq, BatchResp},
 };
-use hio::{JoinHandle, sync::oneshot, time::timeout_at};
+use hio::{JoinHandle, sync::oneshot, time::timeout_at, try_spawn_local_in};
 use hio_slab::{GenSlab, ReadyKey};
 
 use crate::{
   error::GrpcError,
   grpc::{GrpcChannel, GrpcCompressionCfg, encode_msg_with},
   h2::{GrpcReceiver, GrpcSender},
+  sched::OLTP_GROUP,
 };
 
 /// One request waiting for its response slot.
@@ -138,19 +139,21 @@ async fn flush_queue(queue: Rc<RefCell<FlushQueue>>) {
       request_id_li.push(id);
       request_li.push(req);
     }
+    // The encoded message owns the request identifiers; borrowing them after
+    // encoding avoids one `Vec` clone per coalesced frame.
     let msg = BatchCommandsRequest {
       request_li,
-      request_id_li: request_id_li.clone(),
+      request_id_li,
     };
     let body = match encode_msg_with(&msg, compression) {
       Ok(body) => body,
       Err(err) => {
-        fail_pending_ids(&slab, &request_id_li, err);
+        fail_pending_ids(&slab, &msg.request_id_li, err);
         continue;
       }
     };
     if let Err(err) = sender.send_body(body).await {
-      fail_pending_ids(&slab, &request_id_li, err);
+      fail_pending_ids(&slab, &msg.request_id_li, err);
     }
   }
 }
@@ -185,7 +188,7 @@ impl BatchCmdMux {
       let slab = Rc::clone(&slab);
       let feedback = Rc::clone(&feedback);
       let load = Rc::clone(&load);
-      hio::try_spawn_local(async move {
+      try_spawn_local_in(OLTP_GROUP, async move {
         pump_loop(receiver, slab, feedback, load).await;
       })
       .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
@@ -226,7 +229,7 @@ impl BatchCmdMux {
     };
     if need_spawn {
       let queue = Rc::clone(&self.queue);
-      let Ok(handle) = hio::try_spawn_local(flush_queue(queue)) else {
+      let Ok(handle) = try_spawn_local_in(OLTP_GROUP, flush_queue(queue)) else {
         self.queue.borrow_mut().scheduled = false;
         return Err(GrpcError::Protocol("no hio executor on this thread"));
       };

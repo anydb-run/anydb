@@ -8,6 +8,7 @@ mod batch_mux;
 mod error;
 mod grpc;
 mod h2;
+pub mod sched;
 
 pub use batch_mux::BatchCmdMux;
 pub use error::{

@@ -19,6 +19,7 @@ use anydb_kv_proto::{
   tipb::{self, ExecType, ExprType, FieldType, ScalarFuncSig},
 };
 use anydb_tuple::{KeyDatum, VectorFloat32Ref, encode_i64, encode_value_f64};
+use hio::spawn_local_in;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
@@ -26,6 +27,7 @@ use prost::Message;
 use crate::{
   backend::{CoprReq, CoprTask, KvClient, Route},
   error::{KvError, KvResult},
+  sched::copr_class,
   txn::ReadMode,
   usage::RpcUsage,
 };
@@ -2080,7 +2082,8 @@ impl<B: KvClient + 'static> CoprClient<B> {
         budget,
         now,
       };
-      handle_li.push(hio::spawn_local(async move {
+      let class = copr_class(opt.req_type, opt.not_fill_cache, opt.request_source);
+      handle_li.push(spawn_local_in(class.group(), async move {
         let batch = backend.coprocessor(req).await?;
         window.record_feedback(
           u32::try_from(batch.slow_score.max(1)).unwrap_or(1),

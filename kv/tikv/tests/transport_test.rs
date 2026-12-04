@@ -1,7 +1,9 @@
 //! Single-core shared `TiKvTransport`, `KeyspaceLayout` resolution, `KeyspaceHandle`
 //! multiplexing over one HTTP/2 connection, and single-keyspace transaction guards.
 
+use core::alloc::Layout;
 use std::{
+  alloc::{GlobalAlloc, System},
   cell::{Cell, RefCell},
   collections::VecDeque,
   future::Future,
@@ -13,14 +15,15 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg, H2CoreConn};
 use anydb_kv::{
-  GetReq, KeyspaceCodec, KeyspaceHandle, KvClient, KvError, KvIdentity, KvTxnHandle, MockCluster,
-  MockTxn, PdClient, ReadMode, RegionMeta, TiKvTransport, TxnCfg, resolve_keyspace_layout,
+  CommitKind, GetReq, KeyspaceCodec, KeyspaceHandle, KvClient, KvError, KvIdentity, KvTxnHandle,
+  MockCluster, MockTxn, PdClient, ReadMode, RegionMeta, TiKvClient, TiKvTransport, TiKvTxn, TxnCfg,
+  resolve_keyspace_layout,
 };
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState, LoadKeyspaceRequest, LoadKeyspaceResponse},
   kvrpcpb::{
-    BatchCmd, ExecDetailsV2, GetResponse, HealthFeedback, StoreSafeTsRequest, StoreSafeTsResponse,
-    TimeDetailV2,
+    BatchCmd, BatchGetResponse, ExecDetailsV2, GetResponse, HealthFeedback, KvPair,
+    PrewriteResponse, StoreSafeTsRequest, StoreSafeTsResponse, TimeDetailV2,
   },
   metapb::{Peer, RegionEpoch},
   tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_resp},
@@ -43,6 +46,55 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 type TestResult<T = ()> = Result<T, KvError>;
+
+// Thread-local allocation counter so one test core observes only its own heap.
+thread_local! {
+  static ALLOC_CNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Allocation counter wrapper around the platform allocator.
+struct CountingAlloc;
+
+// SAFETY: every method forwards the exact layout and pointer it received to
+// `System`, and the counter is thread-local, so no operation can race.
+unsafe impl GlobalAlloc for CountingAlloc {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    note_alloc();
+    // SAFETY: the caller upholds the `GlobalAlloc::alloc` contract and the
+    // layout is forwarded unchanged.
+    unsafe { System.alloc(layout) }
+  }
+
+  unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+    note_alloc();
+    // SAFETY: same contract as `alloc`, zero-initialized by the system.
+    unsafe { System.alloc_zeroed(layout) }
+  }
+
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    // SAFETY: the pointer and layout come from a previous allocation.
+    unsafe { System.dealloc(ptr, layout) }
+  }
+
+  unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    note_alloc();
+    // SAFETY: the caller upholds the `GlobalAlloc::realloc` contract.
+    unsafe { System.realloc(ptr, layout, new_size) }
+  }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
+
+/// Records one allocation without touching the allocator itself.
+fn note_alloc() {
+  let _ = ALLOC_CNT.try_with(|cell| cell.set(cell.get().saturating_add(1)));
+}
+
+/// Current thread's allocation count.
+fn alloc_cnt() -> u64 {
+  ALLOC_CNT.try_with(Cell::get).unwrap_or(0)
+}
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const FRAME_DATA: u8 = 0x0;
@@ -832,6 +884,231 @@ fn mock_cluster_concurrent_slots_isolate_keys_and_forbid_cross_keyspace_txn() ->
         Some(slot.suffix().as_bytes().to_vec())
       );
     }
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+/// Max warm single-key point-get allocations observed on a mock core.
+///
+/// The fast path packs one physical key and returns one value; the HPACK
+/// frame, the `prost` request/response and the coalescing queue account for
+/// the rest. The steady-state count is 58, so the gate leaves headroom for a
+/// runtime bookkeeping change while still failing if the generic multi-key
+/// region map, done set and retry list are reintroduced on the hot path.
+const WARM_POINT_GET_ALLOC_MAX: u64 = 72;
+
+#[test]
+fn warm_point_get_and_batch_point_get_share_one_region() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let (tikv_channel, server_io) = open_channel(&rt)?;
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let get_cnt = Rc::new(Cell::new(0_u64));
+    let batch_cnt = Rc::new(Cell::new(0_u64));
+    let batch_key_cnt = Rc::new(Cell::new(0_u64));
+    let srv_get_cnt = Rc::clone(&get_cnt);
+    let srv_batch_cnt = Rc::clone(&batch_cnt);
+    let srv_batch_key_cnt = Rc::clone(&batch_key_cnt);
+    let srv = hio::try_spawn_local(async move {
+      let mut srv = H2Server::new(server_io.clone(), server_io);
+      srv.handshake().await?;
+      let mut head_sent = false;
+      loop {
+        let next = srv.next_grpc_msg();
+        match hio::select(
+          &mut stop_rx,
+          timeout_at(Instant::now() + Duration::from_secs(2), next),
+        )
+        .await
+        {
+          Either::Left(_) => break,
+          Either::Right(Ok(Ok((stream_id, raw)))) => {
+            if !head_sent {
+              srv.send_head(stream_id, false).await?;
+              head_sent = true;
+            }
+            let batch_req = BatchCommandsRequest::decode(raw.as_slice())
+              .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+            let mut resp_li = Vec::with_capacity(batch_req.request_li.len());
+            for req in batch_req.request_li {
+              let Some(cmd) = req.cmd else {
+                return Err(IoError::new(ErrorKind::InvalidData));
+              };
+              let resp = match cmd {
+                BatchCmd::Get(_) => {
+                  srv_get_cnt.set(srv_get_cnt.get().saturating_add(1));
+                  batch_resp::Cmd::Get(GetResponse {
+                    value: b"payload".to_vec(),
+                    not_found: false,
+                    ..Default::default()
+                  })
+                }
+                BatchCmd::BatchGet(batch) => {
+                  srv_batch_cnt.set(srv_batch_cnt.get().saturating_add(1));
+                  srv_batch_key_cnt.set(
+                    srv_batch_key_cnt
+                      .get()
+                      .saturating_add(batch.key_li.len() as u64),
+                  );
+                  let pair_li = batch
+                    .key_li
+                    .into_iter()
+                    .map(|key| KvPair {
+                      key: key.into(),
+                      value: b"payload".to_vec().into(),
+                      error: None,
+                    })
+                    .collect();
+                  batch_resp::Cmd::BatchGet(BatchGetResponse {
+                    pair_li,
+                    ..Default::default()
+                  })
+                }
+                _ => return Err(IoError::new(ErrorKind::InvalidData)),
+              };
+              resp_li.push(BatchResp { cmd: Some(resp) });
+            }
+            let batch_resp = BatchCommandsResponse {
+              response_li: resp_li,
+              request_id_li: batch_req.request_id_li,
+              transport_layer_load: 0,
+              health_feedback: None,
+            };
+            srv.send_msg(stream_id, &batch_resp).await?;
+          }
+          Either::Right(_) => break,
+        }
+      }
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
+
+    let transport = TiKvTransport::new(tikv_channel, 7);
+    transport
+      .cache()
+      .borrow_mut()
+      .insert(region_covering_all_keyspaces());
+    let codec = MockCluster::new().codec("anydb")?;
+    let client = TiKvClient::from_transport(transport, codec);
+
+    let mk_req = |key_li: Vec<Vec<u8>>| GetReq {
+      key_li,
+      ts: 100,
+      mode: ReadMode::Leader,
+      budget: TimeoutBudget::empty(),
+      now: Instant::now(),
+      request_source: None,
+    };
+
+    let warm = client.get(mk_req(vec![b"point/warm".to_vec()])).await?;
+    assert_eq!(warm[0].as_deref(), Some(b"payload".as_slice()));
+    // A second warm round stabilizes the HPACK table and the shared frame pool.
+    let warm = client.get(mk_req(vec![b"point/warm".to_vec()])).await?;
+    assert_eq!(warm[0].as_deref(), Some(b"payload".as_slice()));
+
+    let before = alloc_cnt();
+    let value_li = client.get(mk_req(vec![b"point/warm".to_vec()])).await?;
+    let alloc_n = alloc_cnt().saturating_sub(before);
+    assert_eq!(value_li[0].as_deref(), Some(b"payload".as_slice()));
+    assert!(
+      alloc_n <= WARM_POINT_GET_ALLOC_MAX,
+      "warm point get allocated {alloc_n} objects, above {WARM_POINT_GET_ALLOC_MAX}"
+    );
+
+    let batch = client
+      .get(mk_req(vec![b"point/a".to_vec(), b"point/b".to_vec()]))
+      .await?;
+    assert_eq!(batch.len(), 2);
+    assert!(batch.iter().all(Option::is_some));
+    assert_eq!(get_cnt.get(), 3, "one Get per single-key read");
+    assert_eq!(batch_cnt.get(), 1, "two keys share one BatchGet");
+    assert_eq!(batch_key_cnt.get(), 2, "BatchGet carries both keys");
+
+    let _ = stop_tx.send(());
+    let _ = srv.await;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let (tikv_channel, server_io) = open_channel(&rt)?;
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let saw_one_pc = Rc::new(Cell::new(false));
+    let srv_saw_one_pc = Rc::clone(&saw_one_pc);
+    let srv = hio::try_spawn_local(async move {
+      let mut srv = H2Server::new(server_io.clone(), server_io);
+      srv.handshake().await?;
+      let mut head_sent = false;
+      loop {
+        let next = srv.next_grpc_msg();
+        match hio::select(
+          &mut stop_rx,
+          timeout_at(Instant::now() + Duration::from_secs(2), next),
+        )
+        .await
+        {
+          Either::Left(_) => break,
+          Either::Right(Ok(Ok((stream_id, raw)))) => {
+            if !head_sent {
+              srv.send_head(stream_id, false).await?;
+              head_sent = true;
+            }
+            let batch_req = BatchCommandsRequest::decode(raw.as_slice())
+              .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+            let mut resp_li = Vec::with_capacity(batch_req.request_li.len());
+            for req in batch_req.request_li {
+              let Some(cmd) = req.cmd else {
+                return Err(IoError::new(ErrorKind::InvalidData));
+              };
+              let resp = match cmd {
+                BatchCmd::Prewrite(prewrite) => {
+                  srv_saw_one_pc.set(prewrite.try_one_pc);
+                  batch_resp::Cmd::Prewrite(PrewriteResponse {
+                    one_pc_commit_ts: 200,
+                    min_commit_ts: 200,
+                    ..Default::default()
+                  })
+                }
+                _ => return Err(IoError::new(ErrorKind::InvalidData)),
+              };
+              resp_li.push(BatchResp { cmd: Some(resp) });
+            }
+            let batch_resp = BatchCommandsResponse {
+              response_li: resp_li,
+              request_id_li: batch_req.request_id_li,
+              transport_layer_load: 0,
+              health_feedback: None,
+            };
+            srv.send_msg(stream_id, &batch_resp).await?;
+          }
+          Either::Right(_) => break,
+        }
+      }
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
+
+    let transport = TiKvTransport::new(tikv_channel, 7);
+    transport
+      .cache()
+      .borrow_mut()
+      .insert(region_covering_all_keyspaces());
+    let codec = MockCluster::new().codec("anydb")?;
+    let client = TiKvClient::from_transport(transport, codec);
+    let mut txn = TiKvTxn::begin_at(client, TxnCfg::new(), TimeoutBudget::empty(), 100).await?;
+    txn.put(b"point/one-pc", b"value")?;
+    let outcome = txn.commit().await?;
+    assert!(saw_one_pc.get(), "single-region commit must request 1PC");
+    assert_eq!(outcome.kind, CommitKind::OnePc);
+    assert_eq!(outcome.commit_ts, 200);
+
+    let _ = stop_tx.send(());
+    let _ = srv.await;
     Ok::<(), KvError>(())
   })?;
   Ok(())

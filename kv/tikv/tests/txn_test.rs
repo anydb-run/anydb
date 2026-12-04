@@ -7,8 +7,9 @@ use std::{
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_kv::{
-  Assertion, CommitKind, CommitReq, FlushedKeySet, GetReq, KvClient, KvError, MockCluster,
-  MockTiKvClient, MockTxn, MutationEntry, PrewriteReq, ReadMode, RollbackReq, TxnCfg, TxnMode,
+  ASYNC_COMMIT_MAX_MUTATION_CNT, Assertion, CommitKind, CommitPlan, CommitReq, FlushedKeySet,
+  GetReq, KvClient, KvError, MockCluster, MockTiKvClient, MockTxn, MutationEntry,
+  ONE_PC_MAX_MUTATION_CNT, PrewriteReq, ReadMode, RollbackReq, TxnCfg, TxnMode,
 };
 use anydb_tuple::encode_i64;
 use hio::{MockRuntime, Runtime, time::sleep};
@@ -649,6 +650,75 @@ fn async_commit_downgrades_when_one_region_falls_back() {
   assert_eq!(anydb_kv::combined_min_commit_ts(&[100, 0], true), 0);
   assert_eq!(anydb_kv::combined_min_commit_ts(&[100], false), 0);
   assert_eq!(anydb_kv::combined_min_commit_ts(&[], true), 0);
+}
+
+#[test]
+fn commit_plan_prefers_one_pc_then_async_commit() {
+  let one_pc = CommitPlan::select(false, 1, 1);
+  assert!(one_pc.one_pc && !one_pc.async_commit && one_pc.is_fast());
+  assert_eq!(
+    CommitPlan::select(false, 1, ONE_PC_MAX_MUTATION_CNT),
+    one_pc
+  );
+  // One extra mutation or one extra region moves to async commit.
+  let async_commit = CommitPlan::select(false, 1, ONE_PC_MAX_MUTATION_CNT + 1);
+  assert!(!async_commit.one_pc && async_commit.async_commit);
+  assert_eq!(
+    CommitPlan::select(false, 2, 1),
+    CommitPlan {
+      one_pc: false,
+      async_commit: true,
+    }
+  );
+  let slow = CommitPlan::select(false, 2, ASYNC_COMMIT_MAX_MUTATION_CNT + 1);
+  assert!(!slow.one_pc && !slow.async_commit && !slow.is_fast());
+  // A pipelined transaction already persisted locks, so both fast shapes stop.
+  let flushed = CommitPlan::select(true, 1, 1);
+  assert!(!flushed.one_pc && !flushed.async_commit);
+}
+
+#[test]
+fn mock_client_one_pc_commits_without_a_second_phase() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    cluster.set_one_pc(true);
+    let key = row_key(1024, b"one-pc");
+    let start_ts = cluster.tso_one();
+    let resp = client
+      .prewrite(PrewriteReq {
+        mutation_li: vec![MutationEntry::put(&key, b"value")],
+        primary: key.clone(),
+        secondary_li: Vec::new(),
+        start_ts,
+        lock_ttl: anydb_kv::DEFAULT_LOCK_TTL_MS,
+        txn_size: 1,
+        min_commit_ts: 0,
+        try_one_pc: true,
+        use_async_commit: false,
+        max_commit_ts: 0,
+        for_update_ts: 0,
+        txn_source: 0,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await?;
+    assert_ne!(resp.one_pc_commit_ts, 0, "1PC must commit in prewrite");
+    assert_eq!(cluster.commit_call_cnt(), 0, "1PC needs no commit round");
+    let reader = MockTxn::begin(
+      cluster.clone(),
+      codec,
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    assert_eq!(reader.get(&key).await?, Some(b"value".to_vec()));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
 }
 
 fn prewrite_req(key: &[u8], assertion: Option<Assertion>, start_ts: u64) -> PrewriteReq {

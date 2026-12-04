@@ -14,7 +14,7 @@ use std::{
 
 use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_flow::{AdaptiveWindow, WindowCfg};
-use anydb_grpc::{BatchCmdMux, GrpcChannel, GrpcError, H2Cfg};
+use anydb_grpc::{BatchCmdMux, GrpcChannel, GrpcError, H2Cfg, sched::install_default_share};
 use anydb_kv_proto::{kvrpcpb, metapb, path, tikvpb};
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
@@ -85,7 +85,11 @@ impl TiKvTransport {
   }
 
   /// Internal constructor preserving an optional bootstrap address.
+  ///
+  /// The foreground scheduling weight is installed once per core so OLTP work
+  /// keeps priority over GC, CDC and bulk scans spawned by the same transport.
   fn from_channel(channel: GrpcChannel, cluster_id: u64, addr: Option<String>) -> Self {
+    let _ = install_default_share();
     let h2_cfg = channel.cfg();
     Self {
       inner: Rc::new(TransportInner {

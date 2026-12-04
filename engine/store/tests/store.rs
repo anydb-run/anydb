@@ -1,7 +1,7 @@
 //! Row v2, Mode A scoping, SAVEPOINT, locking, SSI and pipelined DML tests.
 
 use std::{
-  error,
+  error, slice,
   time::{Duration, Instant},
 };
 
@@ -275,6 +275,58 @@ fn batch_get_layers_overlay_and_catalog_defaults() -> TestResult {
     let third = row_li[2].as_ref().ok_or("missing row 3")?;
     assert_eq!(third[1].1, OwnedDatum::Text("row-3".into()));
     assert!(row_li[3].is_none());
+    reader.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn single_handle_batch_get_matches_point_get_and_overlay() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+    store.insert(&mut writer, &Handle::Int(1), &row_a())?;
+    writer.commit().await?;
+
+    let mut reader = begin(&cluster, SqlTxnCfg::new()).await?;
+    let projection = [ColId::new(1), ColId::new(2)];
+    let handle = Handle::Int(1);
+    let absent = Handle::Int(9);
+    let single = slice::from_ref(&handle);
+    let point = store.get(&mut reader, &handle, &projection).await?;
+    let batch = store.batch_get(&mut reader, single, &projection).await?;
+    assert_eq!(batch, vec![point.clone()]);
+    let projected = store
+      .batch_get_projected_rows(&mut reader, single, &projection)
+      .await?;
+    let expected = point.as_ref().map(|value_li| {
+      value_li
+        .iter()
+        .map(|(_, value)| value.clone())
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(projected, vec![expected]);
+
+    let missing = store
+      .batch_get(&mut reader, slice::from_ref(&absent), &projection)
+      .await?;
+    assert_eq!(missing, vec![None]);
+
+    store
+      .update(
+        &mut reader,
+        &handle,
+        &[
+          (ColId::new(1), OwnedDatum::Int8(1)),
+          (ColId::new(2), OwnedDatum::Text("beta".into())),
+        ],
+      )
+      .await?;
+    let overlay = store.batch_get(&mut reader, single, &projection).await?;
+    let row = overlay[0].as_ref().ok_or("missing overlaid row")?;
+    assert_eq!(row[1].1, OwnedDatum::Text("beta".into()));
     reader.rollback().await?;
     Ok(())
   })

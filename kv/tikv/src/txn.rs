@@ -11,9 +11,10 @@ use std::{
 };
 
 use anydb_base::{KeyspaceId, TSO_LOGICAL_BITS, TimeoutBudget, TimeoutKind};
+use anydb_grpc::sched::{BACKGROUND_GROUP, OLTP_GROUP};
 use anydb_kv_proto::kvrpcpb::{Assertion, IsolationLevel, PessimisticAction};
 use enum_dispatch::enum_dispatch;
-use hio::{Either, sync::AbortSource, time, time::sleep};
+use hio::{Either, spawn_local_in, sync::AbortSource, time, time::sleep, try_spawn_local_in};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 use xor_filter::FastLocalBloom;
@@ -58,6 +59,43 @@ pub struct CommitOutcome {
   pub commit_ts: u64,
   /// Commit shape that succeeded.
   pub kind: CommitKind,
+}
+
+/// Fast commit shapes a buffered transaction is eligible for before prewrite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitPlan {
+  /// One-phase commit may be attempted.
+  pub one_pc: bool,
+  /// Async commit may be attempted.
+  pub async_commit: bool,
+}
+
+impl CommitPlan {
+  /// Selects the strongest safe shape for `total` keys over `region_cnt` regions.
+  ///
+  /// A pipelined transaction already persisted its locks, so neither fast shape
+  /// is legal. Otherwise a single-region transaction within
+  /// [`ONE_PC_MAX_MUTATION_CNT`] takes 1PC, and the remaining bounded
+  /// transaction takes async commit.
+  pub const fn select(flushed: bool, region_cnt: usize, total: usize) -> Self {
+    if flushed {
+      return Self {
+        one_pc: false,
+        async_commit: false,
+      };
+    }
+    let one_pc = region_cnt <= 1 && total <= ONE_PC_MAX_MUTATION_CNT;
+    Self {
+      one_pc,
+      async_commit: !one_pc && total <= ASYNC_COMMIT_MAX_MUTATION_CNT,
+    }
+  }
+
+  /// Whether either fast path applies.
+  #[inline]
+  pub const fn is_fast(self) -> bool {
+    self.one_pc || self.async_commit
+  }
 }
 
 /// Transaction concurrency mode.
@@ -1050,15 +1088,20 @@ impl TiKvTxn {
       .ok_or(KvError::RegionError("commit without primary"))?;
     let flushed = self.state.flushed;
     let total = key_li.len();
-    // Warm the routing cache before counting regions: a cold cache returns
-    // `usize::MAX` and would silently disable 1PC on the first transaction.
+    // A warm cache answers the region count in one pass; only a miss pays for
+    // the PD warm walk. The first transaction of a fresh session therefore
+    // still qualifies for 1PC instead of silently dropping to 2PC.
     let region_cnt = if pending.is_empty() {
       usize::MAX
     } else {
-      self.client.warm_region_cnt(&pending).await?
+      match self.client.region_cnt(&pending) {
+        usize::MAX => self.client.warm_region_cnt(&pending).await?,
+        known => known,
+      }
     };
-    let one_pc = !flushed && region_cnt <= 1 && total <= ONE_PC_MAX_MUTATION_CNT;
-    let async_commit = !flushed && !one_pc && total <= ASYNC_COMMIT_MAX_MUTATION_CNT;
+    let plan = CommitPlan::select(flushed, region_cnt, total);
+    let one_pc = plan.one_pc;
+    let async_commit = plan.async_commit;
     let secondary_li: Vec<Vec<u8>> = if async_commit {
       key_li
         .iter()
@@ -1176,7 +1219,7 @@ impl TiKvTxn {
     };
     if use_async {
       let client = self.client.clone();
-      if hio::try_spawn_local(async move {
+      if try_spawn_local_in(OLTP_GROUP, async move {
         let _ = client.commit(commit_req.clone()).await;
       })
       .is_ok()
@@ -1337,7 +1380,7 @@ impl TiKvTxn {
     // deadlines must never terminate the transaction's lease heartbeat early.
     let budget = TimeoutBudget::new(None, self.budget.txn_deadline, None);
     let period = Duration::from_millis((ttl / 3).max(1));
-    let _task = hio::spawn_local(async move {
+    let _task = spawn_local_in(OLTP_GROUP, async move {
       let mut interval = time::interval(period);
       loop {
         match hio::select(token.aborted(), interval.tick()).await {
@@ -1382,7 +1425,7 @@ impl Drop for TiKvTxn {
     let client = self.client.clone();
     let start_ts = self.state.start_ts;
     let for_update_ts = self.state.for_update_ts;
-    let _task = hio::try_spawn_local(async move {
+    let _task = try_spawn_local_in(BACKGROUND_GROUP, async move {
       if !lock_li.is_empty() {
         let _ = client
           .pessimistic_rollback(RollbackReq {
@@ -1794,8 +1837,9 @@ impl MockTxn {
       return Err(KvError::RegionError("commit without mutations"));
     }
     let region_cnt = self.region_cnt(&pending);
-    let one_pc = !flushed && region_cnt <= 1 && total <= ONE_PC_MAX_MUTATION_CNT;
-    let async_commit = !flushed && !one_pc && total <= ASYNC_COMMIT_MAX_MUTATION_CNT;
+    let plan = CommitPlan::select(flushed, region_cnt, total);
+    let one_pc = plan.one_pc;
+    let async_commit = plan.async_commit;
     let lock_ts = self.state.for_update_ts.max(self.state.start_ts);
     for (physical, _) in &write_li {
       let check_ts = self
@@ -1929,7 +1973,7 @@ impl MockTxn {
     let start_ts = self.state.start_ts;
     let ttl = self.state.lock_ttl_ms;
     let period = Duration::from_millis((ttl / 3).max(1));
-    let _task = hio::spawn_local(async move {
+    let _task = spawn_local_in(OLTP_GROUP, async move {
       let mut interval = time::interval(period);
       loop {
         match hio::select(token.aborted(), interval.tick()).await {

@@ -271,6 +271,15 @@ impl TableStore {
     handle_li: &[Handle],
     projection: &[ColId],
   ) -> Result<Vec<Option<Vec<(ColId, OwnedDatum)>>>> {
+    // A single-handle probe is the common ORM shape; it skips the key list and
+    // the decode loop of the multi-row path.
+    if let [handle] = handle_li {
+      let key = self.row_key(handle);
+      let Some(raw) = txn.get(&key).await? else {
+        return Ok(vec![None]);
+      };
+      return Ok(vec![Some(self.decode(&raw, projection)?)]);
+    }
     let key_li: Vec<Vec<u8>> = handle_li
       .iter()
       .map(|handle| self.row_key(handle))
@@ -295,6 +304,13 @@ impl TableStore {
     handle_li: &[Handle],
     projection: &[ColId],
   ) -> Result<Vec<Option<Vec<OwnedDatum>>>> {
+    if let [handle] = handle_li {
+      let key = self.row_key(handle);
+      let Some(raw) = txn.get(&key).await? else {
+        return Ok(vec![None]);
+      };
+      return Ok(vec![Some(self.decode_projected(&raw, projection)?)]);
+    }
     let key_li: Vec<Vec<u8>> = handle_li
       .iter()
       .map(|handle| self.row_key(handle))

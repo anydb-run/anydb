@@ -9,13 +9,13 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, Tso};
-use anydb_grpc::{GrpcChannel, H2Cfg};
+use anydb_grpc::{GrpcChannel, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{
   keyspacepb::{self, KeyspaceMeta},
   metapb::Store,
   path, pdpb,
 };
-use hio::{sync::oneshot, time::sleep};
+use hio::{spawn_local_in, sync::oneshot, time::sleep};
 
 use crate::{
   backend::KvClient,
@@ -633,7 +633,7 @@ impl<S: TsoSource + 'static> TsoBatcher<S> {
     self.state.pending.borrow_mut().push(tx);
     if !self.state.scheduled.replace(true) {
       let state = Rc::clone(&self.state);
-      let _task = hio::spawn_local(async move {
+      let _task = spawn_local_in(OLTP_GROUP, async move {
         sleep(Duration::from_millis(1)).await;
         state.flush().await;
       });

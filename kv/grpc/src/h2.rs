@@ -20,6 +20,7 @@ use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, IoBufMutExt, LocalBuf, LocalBufMut, WriteRentExt},
   sync::{Mutex, Notify},
   tcp::connect_host,
+  try_spawn_local_in,
 };
 use hio_req::{HpackDecoder, HpackEncoder};
 use ihash::{HashMap, HashMapExt};
@@ -27,6 +28,7 @@ use ihash::{HashMap, HashMapExt};
 use crate::{
   error::{GrpcError, GrpcStatus, STATUS_CANCELLED, STATUS_UNAVAILABLE, STATUS_UNKNOWN},
   grpc::{GrpcCompression, GrpcCompressionCfg, WireEncoding, check_http_status, encode_msg_with},
+  sched::OLTP_GROUP,
 };
 
 /// Client preface of RFC 9113 section 3.4.
@@ -865,12 +867,12 @@ impl H2CoreConn {
     });
     let reader = {
       let shared = Rc::clone(&shared);
-      hio::try_spawn_local(async move { read_pump(rx, shared, cfg).await })
+      try_spawn_local_in(OLTP_GROUP, async move { read_pump(rx, shared, cfg).await })
         .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
     };
     let writer = {
       let shared = Rc::clone(&shared);
-      hio::try_spawn_local(async move { write_pump(tx, shared, cfg).await })
+      try_spawn_local_in(OLTP_GROUP, async move { write_pump(tx, shared, cfg).await })
         .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
     };
     Ok(Self {
