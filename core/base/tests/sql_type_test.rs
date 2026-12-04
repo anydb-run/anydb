@@ -1,4 +1,4 @@
-use anydb_base::{Oid, SqlType};
+use anydb_base::{Oid, OidMap, SqlType};
 
 #[test]
 fn every_type_round_trip_through_oid() {
@@ -27,6 +27,42 @@ fn extension_type_uses_bit_width_name() {
   assert_eq!(SqlType::Uint8.name(), "u64");
   assert_eq!(SqlType::Int128.name(), "i128");
   assert_eq!(SqlType::Uint128.name(), "u128");
+}
+
+const DIALECT_TYPE_LI: [SqlType; 7] = [
+  SqlType::Year,
+  SqlType::Set64,
+  SqlType::BinaryFloat,
+  SqlType::BinaryDouble,
+  SqlType::Raw,
+  SqlType::Blob,
+  SqlType::Clob,
+];
+
+#[test]
+fn dialect_types_round_trip_through_oid_and_array() {
+  for sql_type in DIALECT_TYPE_LI {
+    assert!(sql_type.is_extension());
+    assert_eq!(SqlType::from_oid(sql_type.oid()), Some(sql_type));
+    let array_oid = OidMap::array_oid(sql_type).expect("dialect type has an array OID");
+    assert_eq!(OidMap::element_type(array_oid), Some(sql_type));
+  }
+}
+
+#[test]
+fn dialect_type_names_and_categories() {
+  assert_eq!(SqlType::Year.name(), "year");
+  assert_eq!(SqlType::Set64.name(), "set64");
+  assert_eq!(SqlType::BinaryFloat.name(), "binary_float");
+  assert_eq!(SqlType::BinaryDouble.name(), "binary_double");
+  assert_eq!(SqlType::Raw.name(), "raw");
+  assert_eq!(SqlType::Blob.name(), "blob");
+  assert_eq!(SqlType::Clob.name(), "clob");
+  assert!(SqlType::Year.is_integer());
+  assert!(SqlType::BinaryFloat.is_numeric());
+  assert!(SqlType::BinaryDouble.is_numeric());
+  assert!(!SqlType::Set64.is_numeric());
+  assert!(!SqlType::Clob.is_numeric());
 }
 
 #[test]

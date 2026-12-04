@@ -1,8 +1,8 @@
 [package]
 name = "anydb_sql_ir"
-description = "anydb_sql_ir"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Engine-neutral SQL intermediate representation shared by the PostgreSQL, MariaDB and Oracle front ends"
+keywords = ["database", "sql", "intermediate-representation", "parser", "postgresql"]
+categories = ["database", "compilers"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,5 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
 thiserror = "2.0.21"

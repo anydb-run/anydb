@@ -1,0 +1,60 @@
+use anydb_base::OwnedDatum;
+use anydb_sql_vm::{Error, VarScope};
+
+#[test]
+fn frames_shadow_and_restore() {
+  let mut scope = VarScope::new();
+  scope
+    .declare("x", OwnedDatum::Int8(1), false)
+    .expect("root declaration succeeds");
+  assert_eq!(scope.depth(), 1);
+
+  scope.push_frame();
+  scope
+    .declare("x", OwnedDatum::Int8(2), false)
+    .expect("shadow declaration succeeds");
+  scope
+    .declare("y", OwnedDatum::Text("inner".into()), false)
+    .expect("inner declaration succeeds");
+  assert_eq!(scope.lookup("x"), Some(&OwnedDatum::Int8(2)));
+  assert_eq!(scope.lookup("y"), Some(&OwnedDatum::Text("inner".into())));
+
+  let frame = scope.pop_frame().expect("inner frame is popped");
+  assert_eq!(frame.len(), 2);
+  assert_eq!(scope.lookup("x"), Some(&OwnedDatum::Int8(1)));
+  assert!(!scope.contains("y"));
+
+  assert!(scope.pop_frame().is_none());
+  assert_eq!(scope.depth(), 1);
+}
+
+#[test]
+fn assignment_rejects_duplicates_constants_and_missing_names() {
+  let mut scope = VarScope::new();
+  scope
+    .declare("x", OwnedDatum::Int8(1), false)
+    .expect("declaration succeeds");
+  assert_eq!(
+    scope.declare("x", OwnedDatum::Int8(2), false),
+    Err(Error::DuplicateVar("x".into()))
+  );
+
+  scope
+    .assign("x", OwnedDatum::Int8(9))
+    .expect("mutable variable accepts assignment");
+  assert_eq!(scope.lookup("x"), Some(&OwnedDatum::Int8(9)));
+
+  scope
+    .declare("c", OwnedDatum::Int8(3), true)
+    .expect("constant declaration succeeds");
+  assert_eq!(
+    scope.assign("c", OwnedDatum::Int8(4)),
+    Err(Error::ConstantVar("c".into()))
+  );
+  assert_eq!(scope.lookup("c"), Some(&OwnedDatum::Int8(3)));
+
+  assert_eq!(
+    scope.assign("missing", OwnedDatum::Null),
+    Err(Error::UndefinedVar("missing".into()))
+  );
+}

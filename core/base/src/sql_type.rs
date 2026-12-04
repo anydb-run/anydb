@@ -1,4 +1,5 @@
-//! PostgreSQL 19 built-in types plus the anydb extension integer widths.
+//! PostgreSQL 19 built-in types, the anydb extension integer widths and the
+//! MariaDB / Oracle scalar types that have no PostgreSQL counterpart.
 
 use strum::{EnumIter, IntoEnumIterator};
 
@@ -243,6 +244,20 @@ impl OidMap {
   pub const UINT128: u32 = Self::EXT_BASE + 7;
   /// `vector` (pgvector-compatible float4 vector).
   pub const VECTOR: u32 = Self::EXT_BASE + 8;
+  /// MariaDB `YEAR`.
+  pub const YEAR: u32 = Self::EXT_BASE + 9;
+  /// MariaDB `SET` with up to 64 members.
+  pub const SET64: u32 = Self::EXT_BASE + 10;
+  /// Oracle `BINARY_FLOAT`.
+  pub const BINARY_FLOAT: u32 = Self::EXT_BASE + 11;
+  /// Oracle `BINARY_DOUBLE`.
+  pub const BINARY_DOUBLE: u32 = Self::EXT_BASE + 12;
+  /// Oracle `RAW`.
+  pub const RAW: u32 = Self::EXT_BASE + 13;
+  /// Oracle `BLOB`.
+  pub const BLOB: u32 = Self::EXT_BASE + 14;
+  /// Oracle `CLOB`.
+  pub const CLOB: u32 = Self::EXT_BASE + 15;
 
   /// First OID of the anydb extension array range.
   pub const ARRAY_EXT_BASE: u32 = Self::EXT_BASE + 0x100;
@@ -262,6 +277,20 @@ impl OidMap {
   pub const UINT128_ARRAY: u32 = Self::ARRAY_EXT_BASE + 7;
   /// `vector[]`.
   pub const VECTOR_ARRAY: u32 = Self::ARRAY_EXT_BASE + 8;
+  /// `year[]`.
+  pub const YEAR_ARRAY: u32 = Self::ARRAY_EXT_BASE + 9;
+  /// `set64[]`.
+  pub const SET64_ARRAY: u32 = Self::ARRAY_EXT_BASE + 10;
+  /// `binary_float[]`.
+  pub const BINARY_FLOAT_ARRAY: u32 = Self::ARRAY_EXT_BASE + 11;
+  /// `binary_double[]`.
+  pub const BINARY_DOUBLE_ARRAY: u32 = Self::ARRAY_EXT_BASE + 12;
+  /// `raw[]`.
+  pub const RAW_ARRAY: u32 = Self::ARRAY_EXT_BASE + 13;
+  /// `blob[]`.
+  pub const BLOB_ARRAY: u32 = Self::ARRAY_EXT_BASE + 14;
+  /// `clob[]`.
+  pub const CLOB_ARRAY: u32 = Self::ARRAY_EXT_BASE + 15;
 
   /// Maps a scalar [`SqlType`] to its 1-D PostgreSQL array OID.
   pub const fn array_oid(sql_type: SqlType) -> Option<Oid> {
@@ -304,6 +333,13 @@ impl OidMap {
       SqlType::Int128 => Self::INT128_ARRAY,
       SqlType::Uint128 => Self::UINT128_ARRAY,
       SqlType::Vector => Self::VECTOR_ARRAY,
+      SqlType::Year => Self::YEAR_ARRAY,
+      SqlType::Set64 => Self::SET64_ARRAY,
+      SqlType::BinaryFloat => Self::BINARY_FLOAT_ARRAY,
+      SqlType::BinaryDouble => Self::BINARY_DOUBLE_ARRAY,
+      SqlType::Raw => Self::RAW_ARRAY,
+      SqlType::Blob => Self::BLOB_ARRAY,
+      SqlType::Clob => Self::CLOB_ARRAY,
       _ => return None,
     }))
   }
@@ -349,6 +385,13 @@ impl OidMap {
       Self::INT128_ARRAY => SqlType::Int128,
       Self::UINT128_ARRAY => SqlType::Uint128,
       Self::VECTOR_ARRAY => SqlType::Vector,
+      Self::YEAR_ARRAY => SqlType::Year,
+      Self::SET64_ARRAY => SqlType::Set64,
+      Self::BINARY_FLOAT_ARRAY => SqlType::BinaryFloat,
+      Self::BINARY_DOUBLE_ARRAY => SqlType::BinaryDouble,
+      Self::RAW_ARRAY => SqlType::Raw,
+      Self::BLOB_ARRAY => SqlType::Blob,
+      Self::CLOB_ARRAY => SqlType::Clob,
       _ => return None,
     })
   }
@@ -509,6 +552,13 @@ sql_type_table! {
   Int128 => "i128", OidMap::INT128;
   Uint128 => "u128", OidMap::UINT128;
   Vector => "vector", OidMap::VECTOR;
+  Year => "year", OidMap::YEAR;
+  Set64 => "set64", OidMap::SET64;
+  BinaryFloat => "binary_float", OidMap::BINARY_FLOAT;
+  BinaryDouble => "binary_double", OidMap::BINARY_DOUBLE;
+  Raw => "raw", OidMap::RAW;
+  Blob => "blob", OidMap::BLOB;
+  Clob => "clob", OidMap::CLOB;
 }
 
 impl SqlType {
@@ -532,12 +582,16 @@ impl SqlType {
         | Self::Uint8
         | Self::Int128
         | Self::Uint128
+        | Self::Year
     )
   }
 
   /// Whether the type is numeric.
   pub const fn is_numeric(self) -> bool {
-    matches!(self, Self::Numeric | Self::Float4 | Self::Float8) || self.is_integer()
+    matches!(
+      self,
+      Self::Numeric | Self::Float4 | Self::Float8 | Self::BinaryFloat | Self::BinaryDouble
+    ) || self.is_integer()
   }
 
   /// Byte width of a type that the columnar batch can store contiguously.

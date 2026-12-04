@@ -1,8 +1,8 @@
 [package]
 name = "anydb_sql_vm"
-description = "anydb_sql_vm"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Shared procedural control-flow, cursor and exception virtual machine for PL/pgSQL, MariaDB PSM and Oracle PL/SQL"
+keywords = ["database", "sql", "virtual-machine", "stored-procedure", "plpgsql"]
+categories = ["database", "compilers"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,5 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
 thiserror = "2.0.21"
