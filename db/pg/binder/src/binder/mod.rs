@@ -1,5 +1,7 @@
 //! Semantic binder: four-level namespace, query scopes and type inference.
 
+use core::ptr::addr_of;
+
 use anydb_expr::TypeClass;
 use anydb_parser::Stmt;
 mod ddl;
@@ -170,7 +172,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
   /// Creates a binder pinned to one catalog, database and role.
   pub fn new(catalog: &'c C, ctx: BindContext, role: RoleContext) -> Self {
     let anchor = 0u8;
-    let stack_base = core::ptr::addr_of!(anchor) as usize;
+    let stack_base = addr_of!(anchor) as usize;
     Self {
       catalog,
       ctx,
@@ -194,7 +196,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
   #[inline]
   fn check_stack(&self) -> Result<()> {
     let anchor = 0u8;
-    let here = core::ptr::addr_of!(anchor) as usize;
+    let here = addr_of!(anchor) as usize;
     if self.stack_base.abs_diff(here) > MAX_BIND_STACK {
       return Err(Error::StackDepthExceeded);
     }

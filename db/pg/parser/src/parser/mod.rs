@@ -1,6 +1,6 @@
 //! Recursive-descent SELECT parser with a Pratt expression core.
 
-use core::mem;
+use core::{mem, ptr::addr_of};
 
 use anydb_base::SqlType;
 use hipstr::LocalHipStr;
@@ -129,7 +129,7 @@ impl<'a> Parser<'a> {
     let mut lexer = Lexer::new(src);
     let cur = lexer.next_token()?;
     let anchor = 0u8;
-    let stack_base = core::ptr::addr_of!(anchor) as usize;
+    let stack_base = addr_of!(anchor) as usize;
     Ok(Self {
       src,
       arena: AstArena::new(),
@@ -257,7 +257,7 @@ impl<'a> Parser<'a> {
   #[inline]
   fn check_stack(&self) -> Result<()> {
     let anchor = 0u8;
-    let here = core::ptr::addr_of!(anchor) as usize;
+    let here = addr_of!(anchor) as usize;
     if self.stack_base.abs_diff(here) > MAX_PARSE_STACK {
       return Err(Error::depth(self.src, self.cur.span.start() as usize));
     }
