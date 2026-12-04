@@ -1,8 +1,8 @@
 use core::mem::size_of;
 
 use anydb_base::{
-  Datum, OidMap, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, RowSlice, SqlType, civil_from_day,
-  write_date, write_time, write_time_tz,
+  Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, RowSlice, SqlType, civil_from_day, write_date,
+  write_time, write_time_tz,
 };
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -105,8 +105,8 @@ fn new_datum_variant_maps_to_sql_type() {
   assert_eq!(Datum::Oid(26).sql_type(), Some(SqlType::Oid));
   assert_eq!(Datum::Jsonb(b"{}").sql_type(), Some(SqlType::Jsonb));
 
-  assert_eq!(OidMap::VECTOR, OidMap::EXT_BASE + 8);
-  assert_eq!(SqlType::Vector.oid().get(), OidMap::VECTOR);
+  assert_eq!(SqlType::VECTOR, SqlType::EXT_BASE + 8);
+  assert_eq!(SqlType::Vector.oid().get(), SqlType::VECTOR);
   assert_eq!(
     SqlType::from_oid(SqlType::Vector.oid()),
     Some(SqlType::Vector)

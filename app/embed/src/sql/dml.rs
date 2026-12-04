@@ -4,13 +4,7 @@
 use core::{cmp::Ordering, ops::Range, slice::from_ref, str::from_utf8};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{
-  ColId, OwnedDatum, PgArray, PgArrayBuilder, PgDiag, SqlType, TableId,
-  pg_err::{
-    SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_QUERY_CANCELED, SQLSTATE_UNDEFINED_TABLE,
-  },
-};
+use anydb_base::{ColId, OwnedDatum, PgArray, PgArrayBuilder, SqlType, TableId};
 use anydb_catalog::{ColumnMeta, ConstraintKind, GeneratedKind, TableMeta};
 use anydb_exec::{
   DataRow, Error as AnyDbExecError, EvalScratch, SlotValue, copy_to_text_row_li, eval_expr,
@@ -22,6 +16,11 @@ use anydb_parser::{
   CopyOption, CopyValue, LockStrength as ParserLockStrength, MergeMatch, Node, Stmt, parse,
 };
 use anydb_partition::PartValue;
+use anydb_pg_err::{
+  PgDiag, PgErr, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_QUERY_CANCELED,
+  SQLSTATE_UNDEFINED_TABLE,
+};
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, datum_matches, decode_pg_array_text, encode_datum_binary,
 };
@@ -510,7 +509,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           if (lock_mode.is_some() && written.contains(&conflict_key))
             || !touched.insert(conflict_key)
           {
-            return Err(PgDiag::on_conflict_select_affects_row_twice());
+            return Err(PgErr::on_conflict_select_affects_row_twice());
           }
           if let Some(where_clause) = where_clause
             && !predicate_holds(plan_ref, *where_clause, &combined, slot).map_err(exec_diag)?

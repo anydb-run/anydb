@@ -3,16 +3,12 @@
 use core::result;
 
 use anydb_base::{
-  PgDiag, RoleId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_DUPLICATE_OBJECT,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, TenantId, TimeoutKind,
+  RoleId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_DUPLICATE_OBJECT,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_UNDEFINED_OBJECT, SqlDiag,
+  TenantId, TimeoutKind,
 };
 use anydb_kv::KvError;
 use thiserror::Error;
-
-/// `internal_error`.
-const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
-/// `undefined_object`.
-const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
 
 /// Result alias carrying [`Error`].
 pub type Result<T> = result::Result<T, Error>;
@@ -126,17 +122,17 @@ impl Error {
     }
   }
 
-  /// PostgreSQL v3 diagnostic carrying the exact wire fields.
-  pub fn to_pg_diag(&self) -> PgDiag {
+  /// Protocol-neutral diagnostic carrying the exact wire fields.
+  pub fn to_diag(&self) -> SqlDiag {
     match self {
       Self::RoleExists { name, .. } => {
-        PgDiag::new(self.sqlstate(), format!("role \"{name}\" already exists"))
+        SqlDiag::new(self.sqlstate(), format!("role \"{name}\" already exists"))
       }
       Self::RoleNotFound { role_id, .. } => {
-        PgDiag::new(self.sqlstate(), format!("role {role_id} does not exist"))
+        SqlDiag::new(self.sqlstate(), format!("role {role_id} does not exist"))
       }
-      Self::Kv(error) => PgDiag::new(self.sqlstate(), error.to_string()),
-      _ => PgDiag::new(self.sqlstate(), self.to_string()),
+      Self::Kv(error) => SqlDiag::new(self.sqlstate(), error.to_string()),
+      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
   }
 }

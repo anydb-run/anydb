@@ -5,7 +5,7 @@
 //!   - `flags: u8` (`FLAG_HAS_NULL = 1`, `FLAG_FIXED = 2`, `FLAG_HAS_DIM = 4`)
 //!   - `ndim: u8` (`0..=6`)
 //!   - `elem_width: u16_le` (fixed byte width when `FLAG_FIXED`, `0` for varlen)
-//!   - `elem_oid: u32_le` (`OidMap::*`)
+//!   - `elem_oid: u32_le` (`SqlType::oid`)
 //!   - `len: u32_le` (total element count)
 //! - Optional dimensions (`FLAG_HAS_DIM`): `ndim * (dim_len: i32_le, lbound: i32_le)`
 //! - Optional null bitmap (`FLAG_HAS_NULL`): `len.div_ceil(8)` bytes, LSB-first (`1` = present, `0` = NULL)
@@ -32,7 +32,7 @@ use crate::{
   id::Oid,
   json::{JsonbDoc, JsonbRef},
   numeric::PgNumeric,
-  sql_type::{OidMap, SqlType},
+  sql_type::SqlType,
 };
 
 const HEADER_LEN: usize = 12;
@@ -459,7 +459,7 @@ impl<'a> PgArrayRef<'a> {
   /// `O(1)` typed getter for `int4[]` elements.
   #[inline]
   pub fn get_i32(&self, idx: usize) -> Option<i32> {
-    if self.elem_oid() != OidMap::INT4 {
+    if self.elem_oid() != SqlType::Int4.oid().0 {
       return None;
     }
     let raw: [u8; 4] = self.raw_elem_slice(idx)?.try_into().ok()?;
@@ -469,7 +469,7 @@ impl<'a> PgArrayRef<'a> {
   /// `O(1)` typed getter for `int8[]` elements.
   #[inline]
   pub fn get_i64(&self, idx: usize) -> Option<i64> {
-    if self.elem_oid() != OidMap::INT8 {
+    if self.elem_oid() != SqlType::Int8.oid().0 {
       return None;
     }
     let raw: [u8; 8] = self.raw_elem_slice(idx)?.try_into().ok()?;
@@ -479,7 +479,7 @@ impl<'a> PgArrayRef<'a> {
   /// `O(1)` typed getter for `float8[]` elements.
   #[inline]
   pub fn get_f64(&self, idx: usize) -> Option<f64> {
-    if self.elem_oid() != OidMap::FLOAT8 {
+    if self.elem_oid() != SqlType::Float8.oid().0 {
       return None;
     }
     let raw: [u8; 8] = self.raw_elem_slice(idx)?.try_into().ok()?;

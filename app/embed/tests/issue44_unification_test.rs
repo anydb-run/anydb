@@ -17,11 +17,11 @@ use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn diag(error: anydb_base::PgDiag) -> Box<dyn error::Error> {
+fn diag(error: anydb_pg_err::PgDiag) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-fn diag_code(error: anydb_base::PgDiag) -> String {
+fn diag_code(error: anydb_pg_err::PgDiag) -> String {
   error.sqlstate.to_owned()
 }
 
@@ -81,7 +81,7 @@ async fn exec_ok(
   }
 }
 
-async fn exec_err(session: &mut EmbedSqlSession, sql: &str) -> anydb_base::PgDiag {
+async fn exec_err(session: &mut EmbedSqlSession, sql: &str) -> anydb_pg_err::PgDiag {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())

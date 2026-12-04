@@ -5,7 +5,8 @@
 //! `pg_opfamily`, `pg_amop` and `pg_amproc` are static slices. Name lookups use
 //! `phf`, so no dictionary row is ever built on the heap.
 
-use anydb_base::{OidMap, SqlType};
+use anydb_base::SqlType;
+use anydb_pg_err::OidMap;
 
 use crate::relation::DictKind;
 

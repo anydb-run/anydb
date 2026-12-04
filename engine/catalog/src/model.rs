@@ -7,8 +7,8 @@
 use core::fmt;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, Oid, OidMap, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId,
-  SqlType, TableId, TenantId, TierPolicy, TimeoutCeiling,
+  ColId, DatabaseId, IndexId, Oid, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId, SqlType,
+  TableId, TenantId, TierPolicy, TimeoutCeiling,
 };
 use hipstr::LocalHipStr;
 
@@ -271,7 +271,7 @@ impl ColumnMeta {
   pub const fn wire_oid(&self) -> Oid {
     if matches!(self.pg_type, SqlType::AnyArray)
       && let Some(elem) = self.elem_type
-      && let Some(arr_oid) = OidMap::array_oid(elem)
+      && let Some(arr_oid) = elem.array_oid()
     {
       return arr_oid;
     }

@@ -1,0 +1,17 @@
+[package]
+name = "anydb_pg_err"
+description = "PostgreSQL 19 SQLSTATE catalogue, canonical error constructors and type OID map"
+keywords = ["postgresql", "sqlstate", "diagnostics", "oid"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true

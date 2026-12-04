@@ -17,7 +17,7 @@ fn sqlstate_matches_diagnostic_for_wrapped_failure() {
     Error::Index(IndexError::Catalog(CatalogError::Kv(KvError::Deadlock))),
   ];
   for error in error_li {
-    assert_eq!(error.sqlstate(), error.to_pg_diag().sqlstate, "{error}");
+    assert_eq!(error.sqlstate(), error.to_diag().sqlstate, "{error}");
   }
   assert_eq!(
     Error::Kv(KvError::Timeout(TimeoutKind::Statement)).sqlstate(),

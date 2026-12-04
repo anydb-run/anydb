@@ -6,12 +6,9 @@
 
 use core::result::Result as StdResult;
 
-use anydb_base::{
-  PgDiag,
-  pg_err::{
-    SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD,
-    SQLSTATE_PROTOCOL_VIOLATION,
-  },
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD,
+  SQLSTATE_PROTOCOL_VIOLATION,
 };
 use anydb_pg_net::Error as NetError;
 use anydb_pg_proto::{ProtoError, ScramError};

@@ -5,14 +5,171 @@ use strum::{EnumIter, IntoEnumIterator};
 
 use crate::id::Oid;
 
-/// PostgreSQL type OID table.
-///
-/// Stock entries follow `pg_type`. Types PostgreSQL lacks natively use a
-/// fixed anydb range starting at [`OidMap::EXT_BASE`], keeping the mapping
-/// deterministic across versions and hosts.
-pub struct OidMap;
+/// Declares the SQL type enum and its OID/name tables from one entry list.
+macro_rules! sql_type_table {
+  ($( $variant:ident => $name:literal, $oid:literal; )*) => {
+    /// A SQL scalar type supported by anydb.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, EnumIter)]
+    pub enum SqlType {
+      $( #[doc = $name] $variant, )*
+    }
 
-impl OidMap {
+    impl SqlType {
+      /// Every type in stable `pg_type` order.
+      pub fn list() -> impl Iterator<Item = Self> {
+        Self::iter()
+      }
+
+      /// PostgreSQL type OID exposed on the wire.
+      pub const fn oid(self) -> Oid {
+        Oid(match self {
+          $( Self::$variant => $oid, )*
+        })
+      }
+
+      /// Reverse of [`SqlType::oid`].
+      pub const fn from_oid(oid: Oid) -> Option<Self> {
+        Some(match oid.0 {
+          $( $oid => Self::$variant, )*
+          _ => return None,
+        })
+      }
+
+      /// Stable lower-case name used by catalogs and diagnostics.
+      pub const fn name(self) -> &'static str {
+        match self {
+          $( Self::$variant => $name, )*
+        }
+      }
+    }
+  };
+}
+
+sql_type_table! {
+  Bool => "bool", 16;
+  Bytea => "bytea", 17;
+  Char => "char", 18;
+  Name => "name", 19;
+  Int8 => "int8", 20;
+  Int2 => "int2", 21;
+  Int2Vector => "int2vector", 22;
+  Int4 => "int4", 23;
+  Regproc => "regproc", 24;
+  Text => "text", 25;
+  Oid => "oid", 26;
+  Tid => "tid", 27;
+  Xid => "xid", 28;
+  Cid => "cid", 29;
+  OidVector => "oidvector", 30;
+  PgDdlCommand => "pg_ddl_command", 32;
+  Json => "json", 114;
+  Xml => "xml", 142;
+  PgNodeTree => "pg_node_tree", 194;
+  Smgr => "smgr", 210;
+  TableAmHandler => "table_am_handler", 269;
+  IndexAmHandler => "index_am_handler", 325;
+  Point => "point", 600;
+  Lseg => "lseg", 601;
+  Path => "path", 602;
+  Box => "box", 603;
+  Polygon => "polygon", 604;
+  Line => "line", 628;
+  Cidr => "cidr", 650;
+  Float4 => "float4", 700;
+  Float8 => "float8", 701;
+  Unknown => "unknown", 705;
+  Circle => "circle", 718;
+  MacAddr8 => "macaddr8", 774;
+  Money => "money", 790;
+  MacAddr => "macaddr", 829;
+  Inet => "inet", 869;
+  AclItem => "aclitem", 1033;
+  Bpchar => "bpchar", 1042;
+  Varchar => "varchar", 1043;
+  Date => "date", 1082;
+  Time => "time", 1083;
+  Timestamp => "timestamp", 1114;
+  TimestampTz => "timestamptz", 1184;
+  Interval => "interval", 1186;
+  TimeTz => "timetz", 1266;
+  Bit => "bit", 1560;
+  VarBit => "varbit", 1562;
+  Numeric => "numeric", 1700;
+  RefCursor => "refcursor", 1790;
+  Regprocedure => "regprocedure", 2202;
+  Regoper => "regoper", 2203;
+  Regoperator => "regoperator", 2204;
+  Regclass => "regclass", 2205;
+  Regtype => "regtype", 2206;
+  Record => "record", 2249;
+  Cstring => "cstring", 2275;
+  Any => "any", 2276;
+  AnyArray => "anyarray", 2277;
+  Void => "void", 2278;
+  Trigger => "trigger", 2279;
+  LanguageHandler => "language_handler", 2280;
+  Internal => "internal", 2281;
+  AnyElement => "anyelement", 2283;
+  AnyNonArray => "anynonarray", 2776;
+  Uuid => "uuid", 2950;
+  TxidSnapshot => "txid_snapshot", 2970;
+  FdwHandler => "fdw_handler", 3115;
+  PgLsn => "pg_lsn", 3220;
+  TsmHandler => "tsm_handler", 3310;
+  PgNdistinct => "pg_ndistinct", 3361;
+  PgDependency => "pg_dependencies", 3402;
+  AnyEnum => "anyenum", 3500;
+  TsVector => "tsvector", 3614;
+  TsQuery => "tsquery", 3615;
+  GtsVector => "gtsvector", 3642;
+  Regconfig => "regconfig", 3734;
+  Regdictionary => "regdictionary", 3769;
+  Jsonb => "jsonb", 3802;
+  AnyRange => "anyrange", 3831;
+  EventTrigger => "event_trigger", 3838;
+  Int4Range => "int4range", 3904;
+  NumRange => "numrange", 3906;
+  TsRange => "tsrange", 3908;
+  TsTzRange => "tstzrange", 3910;
+  DateRange => "daterange", 3912;
+  Int8Range => "int8range", 3926;
+  Jsonpath => "jsonpath", 4072;
+  Regnamespace => "regnamespace", 4089;
+  Regrole => "regrole", 4096;
+  Regcollation => "regcollation", 4191;
+  Int4MultiRange => "int4multirange", 4451;
+  NumMultiRange => "nummultirange", 4532;
+  TsMultiRange => "tsmultirange", 4533;
+  TsTzMultiRange => "tstzmultirange", 4534;
+  DateMultiRange => "datemultirange", 4535;
+  Int8MultiRange => "int8multirange", 4536;
+  PgBrinBloomSummary => "pg_brin_bloom_summary", 4600;
+  PgBrinMinmaxMultiSummary => "pg_brin_minmax_multi_summary", 4601;
+  PgMcvList => "pg_mcv_list", 5017;
+  PgSnapshot => "pg_snapshot", 5038;
+  Xid8 => "xid8", 5069;
+  AnyCompatible => "anycompatible", 5077;
+  AnyCompatibleArray => "anycompatiblearray", 5078;
+  AnyCompatibleNonArray => "anycompatiblenonarray", 5079;
+  AnyCompatibleRange => "anycompatiblerange", 5080;
+  Int1 => "i8", 1751711745;
+  Uint1 => "u8", 1751711746;
+  Uint2 => "u16", 1751711747;
+  Uint4 => "u32", 1751711748;
+  Uint8 => "u64", 1751711749;
+  Int128 => "i128", 1751711750;
+  Uint128 => "u128", 1751711751;
+  Vector => "vector", 1751711752;
+  Year => "year", 1751711753;
+  Set64 => "set64", 1751711754;
+  BinaryFloat => "binary_float", 1751711755;
+  BinaryDouble => "binary_double", 1751711756;
+  Raw => "raw", 1751711757;
+  Blob => "blob", 1751711758;
+  Clob => "clob", 1751711759;
+}
+
+impl SqlType {
   /// `bool`.
   pub const BOOL: u32 = 16;
   /// `bytea`.
@@ -293,8 +450,8 @@ impl OidMap {
   pub const CLOB_ARRAY: u32 = Self::ARRAY_EXT_BASE + 15;
 
   /// Maps a scalar [`SqlType`] to its 1-D PostgreSQL array OID.
-  pub const fn array_oid(sql_type: SqlType) -> Option<Oid> {
-    Some(Oid(match sql_type {
+  pub const fn array_oid(self) -> Option<Oid> {
+    Some(Oid(match self {
       SqlType::Bool => 1_000,
       SqlType::Bytea => 1_001,
       SqlType::Char => 1_002,
@@ -344,7 +501,7 @@ impl OidMap {
     }))
   }
 
-  /// Reverse of [`OidMap::array_oid`].
+  /// Reverse of [`SqlType::array_oid`].
   pub const fn element_type(array_oid: Oid) -> Option<SqlType> {
     Some(match array_oid.0 {
       1_000 => SqlType::Bool,
@@ -397,175 +554,11 @@ impl OidMap {
   }
 }
 
-/// Declares the SQL type enum and its OID/name tables from one entry list.
-macro_rules! sql_type_table {
-  ($( $variant:ident => $name:literal, $oid:path; )*) => {
-    /// A SQL scalar type supported by anydb.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, EnumIter)]
-    pub enum SqlType {
-      $( #[doc = $name] $variant, )*
-    }
-
-    impl SqlType {
-      /// Every type in stable `pg_type` order.
-      pub fn list() -> impl Iterator<Item = Self> {
-        Self::iter()
-      }
-
-      /// PostgreSQL type OID exposed on the wire.
-      pub const fn oid(self) -> Oid {
-        Oid(match self {
-          $( Self::$variant => $oid, )*
-        })
-      }
-
-      /// Reverse of [`SqlType::oid`].
-      pub const fn from_oid(oid: Oid) -> Option<Self> {
-        Some(match oid.0 {
-          $( $oid => Self::$variant, )*
-          _ => return None,
-        })
-      }
-
-      /// Stable lower-case name used by catalogs and diagnostics.
-      pub const fn name(self) -> &'static str {
-        match self {
-          $( Self::$variant => $name, )*
-        }
-      }
-    }
-  };
-}
-
-sql_type_table! {
-  Bool => "bool", OidMap::BOOL;
-  Bytea => "bytea", OidMap::BYTEA;
-  Char => "char", OidMap::CHAR;
-  Name => "name", OidMap::NAME;
-  Int8 => "int8", OidMap::INT8;
-  Int2 => "int2", OidMap::INT2;
-  Int2Vector => "int2vector", OidMap::INT2_VECTOR;
-  Int4 => "int4", OidMap::INT4;
-  Regproc => "regproc", OidMap::REGPROC;
-  Text => "text", OidMap::TEXT;
-  Oid => "oid", OidMap::OID;
-  Tid => "tid", OidMap::TID;
-  Xid => "xid", OidMap::XID;
-  Cid => "cid", OidMap::CID;
-  OidVector => "oidvector", OidMap::OID_VECTOR;
-  PgDdlCommand => "pg_ddl_command", OidMap::PG_DDL_COMMAND;
-  Json => "json", OidMap::JSON;
-  Xml => "xml", OidMap::XML;
-  PgNodeTree => "pg_node_tree", OidMap::PG_NODE_TREE;
-  Smgr => "smgr", OidMap::SMGR;
-  TableAmHandler => "table_am_handler", OidMap::TABLE_AM_HANDLER;
-  IndexAmHandler => "index_am_handler", OidMap::INDEX_AM_HANDLER;
-  Point => "point", OidMap::POINT;
-  Lseg => "lseg", OidMap::LSEG;
-  Path => "path", OidMap::PATH;
-  Box => "box", OidMap::BOX;
-  Polygon => "polygon", OidMap::POLYGON;
-  Line => "line", OidMap::LINE;
-  Cidr => "cidr", OidMap::CIDR;
-  Float4 => "float4", OidMap::FLOAT4;
-  Float8 => "float8", OidMap::FLOAT8;
-  Unknown => "unknown", OidMap::UNKNOWN;
-  Circle => "circle", OidMap::CIRCLE;
-  MacAddr8 => "macaddr8", OidMap::MACADDR8;
-  Money => "money", OidMap::MONEY;
-  MacAddr => "macaddr", OidMap::MACADDR;
-  Inet => "inet", OidMap::INET;
-  AclItem => "aclitem", OidMap::ACL_ITEM;
-  Bpchar => "bpchar", OidMap::BPCHAR;
-  Varchar => "varchar", OidMap::VARCHAR;
-  Date => "date", OidMap::DATE;
-  Time => "time", OidMap::TIME;
-  Timestamp => "timestamp", OidMap::TIMESTAMP;
-  TimestampTz => "timestamptz", OidMap::TIMESTAMP_TZ;
-  Interval => "interval", OidMap::INTERVAL;
-  TimeTz => "timetz", OidMap::TIME_TZ;
-  Bit => "bit", OidMap::BIT;
-  VarBit => "varbit", OidMap::VAR_BIT;
-  Numeric => "numeric", OidMap::NUMERIC;
-  RefCursor => "refcursor", OidMap::REF_CURSOR;
-  Regprocedure => "regprocedure", OidMap::REGPROCEDURE;
-  Regoper => "regoper", OidMap::REGOPER;
-  Regoperator => "regoperator", OidMap::REGOPERATOR;
-  Regclass => "regclass", OidMap::REGCLASS;
-  Regtype => "regtype", OidMap::REGTYPE;
-  Record => "record", OidMap::RECORD;
-  Cstring => "cstring", OidMap::CSTRING;
-  Any => "any", OidMap::ANY;
-  AnyArray => "anyarray", OidMap::ANY_ARRAY;
-  Void => "void", OidMap::VOID;
-  Trigger => "trigger", OidMap::TRIGGER;
-  LanguageHandler => "language_handler", OidMap::LANGUAGE_HANDLER;
-  Internal => "internal", OidMap::INTERNAL;
-  AnyElement => "anyelement", OidMap::ANY_ELEMENT;
-  AnyNonArray => "anynonarray", OidMap::ANY_NON_ARRAY;
-  Uuid => "uuid", OidMap::UUID;
-  TxidSnapshot => "txid_snapshot", OidMap::TXID_SNAPSHOT;
-  FdwHandler => "fdw_handler", OidMap::FDW_HANDLER;
-  PgLsn => "pg_lsn", OidMap::PG_LSN;
-  TsmHandler => "tsm_handler", OidMap::TSM_HANDLER;
-  PgNdistinct => "pg_ndistinct", OidMap::PG_NDISTINCT;
-  PgDependency => "pg_dependencies", OidMap::PG_DEPENDENCY;
-  AnyEnum => "anyenum", OidMap::ANY_ENUM;
-  TsVector => "tsvector", OidMap::TS_VECTOR;
-  TsQuery => "tsquery", OidMap::TS_QUERY;
-  GtsVector => "gtsvector", OidMap::GTS_VECTOR;
-  Regconfig => "regconfig", OidMap::REGCONFIG;
-  Regdictionary => "regdictionary", OidMap::REGDICTIONARY;
-  Jsonb => "jsonb", OidMap::JSONB;
-  AnyRange => "anyrange", OidMap::ANY_RANGE;
-  EventTrigger => "event_trigger", OidMap::EVENT_TRIGGER;
-  Int4Range => "int4range", OidMap::INT4_RANGE;
-  NumRange => "numrange", OidMap::NUM_RANGE;
-  TsRange => "tsrange", OidMap::TS_RANGE;
-  TsTzRange => "tstzrange", OidMap::TS_TZ_RANGE;
-  DateRange => "daterange", OidMap::DATE_RANGE;
-  Int8Range => "int8range", OidMap::INT8_RANGE;
-  Jsonpath => "jsonpath", OidMap::JSONPATH;
-  Regnamespace => "regnamespace", OidMap::REGNAMESPACE;
-  Regrole => "regrole", OidMap::REGROLE;
-  Regcollation => "regcollation", OidMap::REGCOLLATION;
-  Int4MultiRange => "int4multirange", OidMap::INT4_MULTI_RANGE;
-  NumMultiRange => "nummultirange", OidMap::NUM_MULTI_RANGE;
-  TsMultiRange => "tsmultirange", OidMap::TS_MULTI_RANGE;
-  TsTzMultiRange => "tstzmultirange", OidMap::TS_TZ_MULTI_RANGE;
-  DateMultiRange => "datemultirange", OidMap::DATE_MULTI_RANGE;
-  Int8MultiRange => "int8multirange", OidMap::INT8_MULTI_RANGE;
-  PgBrinBloomSummary => "pg_brin_bloom_summary", OidMap::PG_BRIN_BLOOM_SUMMARY;
-  PgBrinMinmaxMultiSummary => "pg_brin_minmax_multi_summary", OidMap::PG_BRIN_MINMAX_MULTI_SUMMARY;
-  PgMcvList => "pg_mcv_list", OidMap::PG_MCV_LIST;
-  PgSnapshot => "pg_snapshot", OidMap::PG_SNAPSHOT;
-  Xid8 => "xid8", OidMap::XID8;
-  AnyCompatible => "anycompatible", OidMap::ANY_COMPATIBLE;
-  AnyCompatibleArray => "anycompatiblearray", OidMap::ANY_COMPATIBLE_ARRAY;
-  AnyCompatibleNonArray => "anycompatiblenonarray", OidMap::ANY_COMPATIBLE_NON_ARRAY;
-  AnyCompatibleRange => "anycompatiblerange", OidMap::ANY_COMPATIBLE_RANGE;
-  Int1 => "i8", OidMap::INT1;
-  Uint1 => "u8", OidMap::UINT1;
-  Uint2 => "u16", OidMap::UINT2;
-  Uint4 => "u32", OidMap::UINT4;
-  Uint8 => "u64", OidMap::UINT8;
-  Int128 => "i128", OidMap::INT128;
-  Uint128 => "u128", OidMap::UINT128;
-  Vector => "vector", OidMap::VECTOR;
-  Year => "year", OidMap::YEAR;
-  Set64 => "set64", OidMap::SET64;
-  BinaryFloat => "binary_float", OidMap::BINARY_FLOAT;
-  BinaryDouble => "binary_double", OidMap::BINARY_DOUBLE;
-  Raw => "raw", OidMap::RAW;
-  Blob => "blob", OidMap::BLOB;
-  Clob => "clob", OidMap::CLOB;
-}
-
 impl SqlType {
   /// Whether the type belongs to the anydb extension range.
   #[inline]
   pub const fn is_extension(self) -> bool {
-    self.oid().0 >= OidMap::EXT_BASE
+    self.oid().0 >= Self::EXT_BASE
   }
 
   /// Whether the type carries an integer value.

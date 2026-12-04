@@ -19,4 +19,5 @@ ihash = "0.2.4"
 log = "0.4.35"
 anydb_base.workspace = true
 anydb_parser.workspace = true
+anydb_pg_err.workspace = true
 thiserror = "2.0.21"

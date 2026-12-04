@@ -105,7 +105,7 @@ pub fn eval_plugin_srf(
   let mut call_ctx = ExecPluginCallCtx { host };
   let rows = func_def
     .eval_set(arg_li, &mut call_ctx)
-    .map_err(Error::Pg)?;
+    .map_err(Error::Diag)?;
   Ok((func_def, rows))
 }
 
@@ -937,7 +937,7 @@ fn eval_node_sys<'a>(
         let mut call_ctx = ExecPluginCallCtx { host };
         return func_def
           .eval_scalar(&eval_arg_li, &mut call_ctx)
-          .map_err(Error::Pg);
+          .map_err(Error::Diag);
       }
       eval_builtin(&host.ctx, &host.source, id.sql_name(), &eval_arg_li)
     }

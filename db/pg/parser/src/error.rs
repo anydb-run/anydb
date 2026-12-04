@@ -2,7 +2,7 @@
 
 use core::result;
 
-use anydb_base::PgDiag;
+use anydb_pg_err::PgDiag;
 use thiserror::Error;
 
 use crate::span::Span;

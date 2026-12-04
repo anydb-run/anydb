@@ -481,7 +481,7 @@ fn on_conflict_select_pg19_binds() -> Result<(), Error> {
              ON CONFLICT (id) DO SELECT RETURNING excluded.id";
   let error = bind(&schema, sql).expect_err(sql);
   assert!(matches!(error, Error::ExcludedInReturning));
-  let diag = error.to_pg_diag();
+  let diag = error.to_diag();
   assert_eq!(diag.sqlstate, "42P01");
   assert!(diag.detail.is_some(), "excluded detail must be present");
 
@@ -558,7 +558,7 @@ fn returning_subquery_owns_excluded_namespace() -> Result<(), Error> {
   let sql = "INSERT INTO plain (id) VALUES (1) ON CONFLICT (id) DO SELECT RETURNING excluded.id";
   let error = bind(&schema, sql).expect_err(sql);
   assert!(matches!(error, Error::ExcludedInReturning), "{sql}");
-  assert_eq!(error.to_pg_diag().sqlstate, "42P01");
+  assert_eq!(error.to_diag().sqlstate, "42P01");
   Ok(())
 }
 

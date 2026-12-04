@@ -15,14 +15,8 @@ use core::{fmt::Write as _, mem::take, str::from_utf8, time::Duration};
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, EffectiveTimeout, EngineKind, Oid, OidMap, OwnedDatum, PgDiag, RoleId, SqlType,
-  TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, now_us,
-  pg_err::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
-    SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR,
-    SQLSTATE_UNDEFINED_FUNCTION,
-  },
+  ColId, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, SqlType, TimeoutBudget,
+  TimeoutCeiling, TimeoutCfg, TimeoutKind, now_us,
 };
 use anydb_catalog::{BoundedLru, DatabaseMeta, TableMeta};
 use anydb_exec::UsageAccumulator;
@@ -31,6 +25,12 @@ use anydb_fts::{
   rls::Cmd as RlsCmd,
 };
 use anydb_parser::{Stmt, parse};
+use anydb_pg_err::{
+  OidMap, PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
+  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR,
+  SQLSTATE_UNDEFINED_FUNCTION,
+};
 use anydb_pg_proto::{
   CLIENT_ENCODING, DATE_STYLE, DecodeBuf, FieldDescription, FormatCode, INTEGER_DATETIMES,
   SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, TIME_ZONE,
@@ -2569,7 +2569,7 @@ fn earlier(left: Option<Instant>, right: Option<Instant>) -> Option<Instant> {
 }
 
 fn plan_diag(err: PlanError) -> PgDiag {
-  err.to_pg_diag()
+  err.to_diag()
 }
 
 fn store_error_diag(err: StoreError) -> PgDiag {

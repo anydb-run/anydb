@@ -22,7 +22,7 @@ mod auth;
 mod exec;
 mod repl;
 
-use anydb_base::PgDiag;
+use anydb_pg_err::PgDiag;
 
 /// Result carrying the PostgreSQL wire diagnostic used across the boundary.
 pub type PgResult<T> = Result<T, PgDiag>;

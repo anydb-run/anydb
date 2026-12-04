@@ -5,7 +5,8 @@
 //! PostgreSQL values where they exist and a separate fixed extension range for
 //! the extension integers.
 
-use anydb_base::{Oid, OidMap, SqlType};
+use anydb_base::{Oid, SqlType};
+use anydb_pg_err::OidMap;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 

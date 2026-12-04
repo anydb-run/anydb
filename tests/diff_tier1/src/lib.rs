@@ -13,7 +13,7 @@
 //! Regenerate `pg_regress_case.rs` with
 //! `bun tool/pgRustGen.js --suite insert_conflict --out-dir <tmp> --write` and
 //! copy the case artifact here; the parser gate is refreshed in place under
-//! `sql/parser/tests/`.
+//! `db/pg/parser/tests/`.
 
 #![expect(
   clippy::result_large_err,
@@ -25,7 +25,8 @@ pub mod pg_regress_case;
 use std::error::Error as StdError;
 
 use anydb::{EmbedSqlSession, QueryOutcome, own_output};
-use anydb_base::{PgDiag, TimeoutBudget};
+use anydb_base::TimeoutBudget;
+use anydb_pg_err::PgDiag;
 use anydb_pg_spi::{PgResult, SqlSessionSpi};
 use hio::sync::AbortSource;
 

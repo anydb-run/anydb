@@ -12,10 +12,8 @@ use core::{
 };
 use std::{borrow::Cow, collections::VecDeque, rc::Rc, time::Instant};
 
-use anydb_base::{
-  PgDiag, TimeoutKind, now_us,
-  pg_err::{SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION},
-};
+use anydb_base::{TimeoutKind, now_us};
+use anydb_pg_err::{PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION};
 use anydb_pg_net::{CancelRegistry, Conn, IdleState, Incoming, IoStream, Listener, Shutdown};
 use anydb_pg_proto::{
   BeMessage, CLIENT_ENCODING, DATE_STYLE, INTEGER_DATETIMES, SERVER_ENCODING, SERVER_VERSION,

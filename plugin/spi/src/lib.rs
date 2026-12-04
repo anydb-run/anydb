@@ -9,21 +9,21 @@ use core::{fmt, result::Result as StdResult};
 use std::{path::PathBuf, rc::Rc};
 
 use anydb_base::{
-  OwnedDatum, PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DUPLICATE_OBJECT, SqlType,
-  pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_OBJECT},
+  OwnedDatum, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_UNDEFINED_OBJECT, SqlDiag, SqlType,
 };
 use ihash::{HashMap, HashMapExt};
 
 /// Boxed error payload keeping plugin `Result` values pointer-sized on hot paths.
-pub type PluginErr = Box<PgDiag>;
+pub type PluginErr = Box<SqlDiag>;
 
 /// Result type returned by plugin helpers.
 pub type Result<T> = StdResult<T, PluginErr>;
 
-/// Constructs a boxed [`PgDiag`] for plugin return paths.
+/// Constructs a boxed [`SqlDiag`] for plugin return paths.
 #[inline]
 pub fn plugin_err(sqlstate: &'static str, message: impl Into<String>) -> PluginErr {
-  Box::new(PgDiag::new(sqlstate, message))
+  Box::new(SqlDiag::new(sqlstate, message))
 }
 
 /// Execution volatility matching PostgreSQL `pg_proc.provolatile`.
@@ -841,7 +841,7 @@ impl PluginRegistry {
           )?;
         } else {
           return Err(Box::new(
-            PgDiag::new(
+            SqlDiag::new(
               SQLSTATE_UNDEFINED_OBJECT,
               format!("required extension \"{req_key}\" is not installed"),
             )

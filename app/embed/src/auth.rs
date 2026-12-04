@@ -3,12 +3,12 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{
-  DatabaseId, PgDiag, RoleId, TenantId,
-  pg_err::{SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_CATALOG_NAME},
-};
+use anydb_base::{DatabaseId, RoleId, TenantId};
 use anydb_catalog::{Catalog, DatabaseMeta, RoleMeta, TenantMeta};
 use anydb_kv::KvBackend;
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_CATALOG_NAME,
+};
 use anydb_pg_spi::{
   AuthLookup, AuthLookupSpi, ConnSlotGuard, LoginReq, PgResult, conn_limit_exceeded,
 };

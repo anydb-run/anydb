@@ -30,6 +30,7 @@ pg = [
   "dep:anydb_trigger",
   "dep:anydb_fts",
   "dep:anydb_partition",
+  "dep:anydb_pg_err",
   "dep:anydb_pg_net",
   "dep:anydb_pg_proto",
   "dep:anydb_pg_repl",
@@ -96,6 +97,7 @@ anydb_kv_proto.workspace = true
 anydb_net.workspace = true
 anydb_parser = { workspace = true, optional = true }
 anydb_partition = { workspace = true, optional = true }
+anydb_pg_err = { workspace = true, optional = true }
 anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }
 anydb_pg_repl = { workspace = true, optional = true }

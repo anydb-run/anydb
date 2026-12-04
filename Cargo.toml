@@ -22,18 +22,19 @@ members = [
   "engine/ddl",
   "engine/partition",
   "engine/fts",
+  "db/pg/err",
+  "db/pg/parser",
+  "db/pg/sysview",
+  "db/pg/plpgsql",
   "pg/proto",
   "pg/net",
   "pg/spi",
   "pg/repl",
   "pg/server",
   "sql/dialect",
-  "sql/parser",
   "sql/plan",
   "sql/gen",
-  "sql/sysview",
   "sql/exec",
-  "sql/plpgsql",
   "sql/trigger",
   "plugin/spi",
   "plugin/pg_abi",
@@ -160,8 +161,12 @@ version = "0.1.0"
 path = "pg/server"
 version = "0.1.0"
 
+[workspace.dependencies.anydb_pg_err]
+path = "db/pg/err"
+version = "0.1.0"
+
 [workspace.dependencies.anydb_parser]
-path = "sql/parser"
+path = "db/pg/parser"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_catalog]
@@ -185,7 +190,7 @@ path = "sql/gen"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_sysview]
-path = "sql/sysview"
+path = "db/pg/sysview"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_store]
@@ -209,7 +214,7 @@ path = "sql/exec"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_plpgsql]
-path = "sql/plpgsql"
+path = "db/pg/plpgsql"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_trigger]

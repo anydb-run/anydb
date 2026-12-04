@@ -4,7 +4,8 @@ mod common;
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use anydb_base::{Datum, OidMap, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, PgNumeric, SqlType};
+use anydb_base::{Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, PgNumeric, SqlType};
+use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
   ArrayOid, DecodeBuf, FormatCode, PG_EPOCH_UNIX_MICRO, ProtoError, array_oid, decode_array_binary,
   decode_array_text, element_oid, encode_array_binary, encode_array_text, encode_datum_binary,

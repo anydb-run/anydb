@@ -3,8 +3,9 @@
 use core::result;
 
 use anydb_base::{
-  ColId, Error as BaseError, PgDiag, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_IN_FAILED_TXN, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
+  ColId, Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_IN_FAILED_TXN, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE, SqlDiag,
+  TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
@@ -122,13 +123,13 @@ impl Error {
     }
   }
 
-  /// PostgreSQL v3 diagnostic carrying the exact wire fields.
-  pub fn to_pg_diag(&self) -> PgDiag {
+  /// Protocol-neutral diagnostic carrying the exact wire fields.
+  pub fn to_diag(&self) -> SqlDiag {
     match self {
-      Self::Base(error) => error.to_pg_diag(),
-      Self::Catalog(error) => error.to_pg_diag(),
-      Self::Index(error) => error.to_pg_diag(),
-      _ => PgDiag::new(self.sqlstate(), self.to_string()),
+      Self::Base(error) => error.to_diag(),
+      Self::Catalog(error) => error.to_diag(),
+      Self::Index(error) => error.to_diag(),
+      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
   }
 

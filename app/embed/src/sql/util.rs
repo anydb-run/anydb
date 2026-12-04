@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anydb_base::{PgDiag, pg_err::SQLSTATE_INVALID_PARAMETER_VALUE};
+use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_PARAMETER_VALUE};
 use anydb_pg_spi::PgResult;
 
 /// Removes one matching outer pair of single or double quotes when present.

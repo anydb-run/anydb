@@ -19,7 +19,7 @@ fn sql<T>(out: anydb_pg_spi::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn diag(error: anydb_base::PgDiag) -> Box<dyn error::Error> {
+fn diag(error: anydb_pg_err::PgDiag) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 

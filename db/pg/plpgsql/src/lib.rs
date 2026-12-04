@@ -10,7 +10,7 @@
 //! locks, restores the outer transaction to a usable state, and fills
 //! `GET STACKED DIAGNOSTICS`.
 //!
-//! The crate depends only on `core/base`, `sql/parser` and `hio_slab`, so this
+//! The crate depends only on `core/base`, `db/pg/parser` and `hio_slab`, so this
 //! Wave 8 worker stays inside this directory.
 
 mod ast;

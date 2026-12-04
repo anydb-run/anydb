@@ -18,6 +18,7 @@ hipstr = "0.8.2"
 ihash = "0.2.4"
 libc = "0.2.191"
 anydb_base.workspace = true
+anydb_pg_err.workspace = true
 anydb_plugin_spi.workspace = true
 thiserror = "2.0.21"
 

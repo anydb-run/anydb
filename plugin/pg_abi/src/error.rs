@@ -3,9 +3,8 @@
 use core::result::Result as StdResult;
 use std::io;
 
-use anydb_base::{
-  PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  pg_err::SQLSTATE_UNDEFINED_OBJECT,
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_OBJECT,
 };
 use anydb_plugin_spi::PluginErr;
 use thiserror::Error;

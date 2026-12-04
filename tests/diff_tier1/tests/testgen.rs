@@ -12,15 +12,16 @@
 use std::{error, rc::Rc};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
-use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_diff_tier1::pg_regress_case::{PG_REGRESS_CASE_LI, PgRegressCase};
+use anydb_pg_err::PgDiag;
 use anydb_pg_spi::{AuthLookup, ExecOutput, SessionAuth, SqlSessionSpi};
 use hio::{MockRuntime, sync::AbortSource};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Parser gate generated from the same fixture snapshot.
-const PARSER_GATE: &str = include_str!("../../../sql/parser/tests/pg_regress_gen.rs");
+const PARSER_GATE: &str = include_str!("../../../db/pg/parser/tests/pg_regress_gen.rs");
 
 /// SQLSTATEs that report an unimplemented statement family or feature.
 const UNSUPPORTED_SQLSTATE_LI: &[&str] = &["0A000", "42601", "42883"];

@@ -3,8 +3,8 @@
 use core::result;
 
 use anydb_base::{
-  PgDiag, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT,
+  SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, SqlDiag,
   TimeoutKind,
 };
 use anydb_kv::KvError;
@@ -68,7 +68,7 @@ pub enum Error {
 
   /// A diagnostic raised by an extension plugin or native C function.
   #[error("{}", .0.message)]
-  Pg(Box<PgDiag>),
+  Diag(Box<SqlDiag>),
 
   /// The transaction is in PostgreSQL state `'E'`.
   #[error("current transaction is aborted, commands ignored until end of transaction block")]
@@ -198,16 +198,16 @@ impl Error {
       Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
       Self::UnresolvedSlot(_) => SQLSTATE_UNDEFINED_COLUMN,
       Self::RowWidth => anydb_base::SQLSTATE_DATATYPE_MISMATCH,
-      Self::Pg(diag) => Box::leak(String::from(diag.sqlstate).into_boxed_str()),
+      Self::Diag(diag) => Box::leak(String::from(diag.sqlstate).into_boxed_str()),
     }
   }
 
-  /// Builds the wire diagnostic carrying the exact PostgreSQL fields.
-  pub fn to_pg_diag(&self) -> PgDiag {
-    if let Self::Pg(diag) = self {
+  /// Builds the protocol-neutral diagnostic carrying the exact wire fields.
+  pub fn to_diag(&self) -> SqlDiag {
+    if let Self::Diag(diag) = self {
       return (**diag).clone();
     }
-    let diag = PgDiag::new(self.sqlstate(), self.to_string());
+    let diag = SqlDiag::new(self.sqlstate(), self.to_string());
     match self {
       Self::LimitExceedsTenant => diag.with_hint("Use RESET to inherit the tenant limit."),
       Self::Timeout(kind @ TimeoutKind::Transaction) => diag.with_detail(kind.message()),

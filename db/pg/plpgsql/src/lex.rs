@@ -1,6 +1,6 @@
 //! Token cursor over the shared PostgreSQL scanner.
 //!
-//! PL/pgSQL reuses `sql/parser`'s scanner so keywords, string escapes and
+//! PL/pgSQL reuses `db/pg/parser`'s scanner so keywords, string escapes and
 //! dollar quoting behave exactly like the surrounding SQL. The cursor keeps a
 //! three-token window, which is enough for `record.field := ...` and
 //! `FOR i IN REVERSE 1..10`.

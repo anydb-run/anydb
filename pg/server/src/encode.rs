@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use anydb_base::PgDiag;
+use anydb_pg_err::PgDiag;
 use anydb_pg_net::{Conn, Frame};
 use anydb_pg_proto::{
   AuthKind, BeMessage, CopyResponse, DataRowFieldList, ErrorResponse, FeMessage, FieldDescription,

@@ -1,6 +1,7 @@
 //! PostgreSQL 19 system function evaluation.
 
-use anydb_base::{DatabaseId, OidMap, RoleId, TenantId};
+use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_pg_err::OidMap;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{
   FuncValue, MetaSource, SessionAuth, SnapshotSource, SysContext, SysFuncEval, UsageCounter,

@@ -9,9 +9,8 @@
 use core::{future::Future, time::Duration};
 use std::time::Instant;
 
-use anydb_base::{
-  EffectiveTimeout, PgDiag, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
-};
+use anydb_base::{EffectiveTimeout, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind};
+use anydb_pg_err::PgDiag;
 use anydb_pg_proto::Severity;
 use hio::{Either, select, sync::AbortToken, time::sleep_until};
 

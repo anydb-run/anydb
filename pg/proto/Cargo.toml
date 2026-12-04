@@ -27,6 +27,7 @@ memchr = "2.8.3"
 pbkdf2 = "0.13.0"
 anydb_base.workspace = true
 anydb_int.workspace = true
+anydb_pg_err.workspace = true
 phf = { version = "0.14.0", features = ["macros"] }
 sha2 = "0.11.3"
 smallvec = "1.16.6"

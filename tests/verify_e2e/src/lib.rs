@@ -11,7 +11,8 @@ use std::{
 };
 
 use anydb::EmbedSqlSession;
-use anydb_base::{PgDiag, TimeoutBudget};
+use anydb_base::TimeoutBudget;
+use anydb_pg_err::PgDiag;
 use anydb_pg_spi::SqlSessionSpi;
 use anydb_srv::config::DaemonCfg;
 use anydb_tuple::encode_i64;

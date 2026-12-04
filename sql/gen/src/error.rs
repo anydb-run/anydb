@@ -7,7 +7,7 @@
 
 use core::result::Result as CoreResult;
 
-use anydb_base::PgDiag;
+use anydb_base::SqlDiag;
 
 /// SQLSTATE returned for a feature this server does not implement.
 pub const SQLSTATE_FEATURE_NOT_SUPPORTED: &str = "0A000";
@@ -63,13 +63,13 @@ impl Error {
     }
   }
 
-  /// PostgreSQL v3 diagnostic carrying the exact wire fields.
-  pub fn to_pg_diag(&self) -> PgDiag {
+  /// Protocol-neutral diagnostic carrying the exact wire fields.
+  pub fn to_diag(&self) -> SqlDiag {
     match self {
       Self::UndefinedObject(name) => {
-        PgDiag::new(self.sqlstate(), format!("object \"{name}\" does not exist"))
+        SqlDiag::new(self.sqlstate(), format!("object \"{name}\" does not exist"))
       }
-      _ => PgDiag::new(self.sqlstate(), self.to_string()),
+      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
   }
 }

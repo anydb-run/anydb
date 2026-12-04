@@ -9,8 +9,9 @@
 
 use core::{future::Future, str::FromStr};
 
-use anydb_base::{EngineKind, Oid, OidMap, OwnedDatum, SqlType, Tso};
+use anydb_base::{EngineKind, Oid, OwnedDatum, SqlType, Tso};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSourceSpi};
+use anydb_pg_err::OidMap;
 use anydb_pg_net::{Error as NetError, OwnedReplMsg, PgReplClient, ReplCfg};
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, DecodeBuf, DynamicOidMap, OldTuple, PgLsn, PgOutputColumn, PgOutputMsg,

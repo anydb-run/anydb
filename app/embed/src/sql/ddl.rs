@@ -3,13 +3,7 @@
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, IndexId, KeyBound, OwnedDatum, PgDiag, RoleScope, SqlType, TimeoutBudget, TimeoutKind,
-  pg_err::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
-    SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
-    SQLSTATE_UNIQUE_VIOLATION,
-  },
+  ColId, IndexId, KeyBound, OwnedDatum, RoleScope, SqlType, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, GeneratedKind, IndexKeyAttr, IndexMeta, IndexState,
@@ -28,6 +22,12 @@ use anydb_parser::{
   TriggerTiming as ParserTriggerTiming, TypeName, parse,
 };
 use anydb_partition::{BoundValue, PartBound, PartValue, PartitionStrategy};
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
+  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_UNIQUE_VIOLATION,
+};
 use anydb_pg_spi::{PgResult, SessionAuth};
 use anydb_plan::{
   BindContext, ForeignKey, PolicyMeta, SequenceMeta, ViewColumn, ViewMeta, bind_sql,
@@ -1178,7 +1178,7 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
       bypass_rls: auth.bypass_rls,
       scope: auth.scope,
     };
-    let plan = bind_sql(catalog, bind_ctx, role_ctx, &query_sql).map_err(|err| err.to_pg_diag())?;
+    let plan = bind_sql(catalog, bind_ctx, role_ctx, &query_sql).map_err(|err| err.to_diag())?;
     let explicit_li = collect_ident_list(arena, def.column_li);
     if !explicit_li.is_empty() && explicit_li.len() > plan.output_li().len() {
       return Err(PgDiag::new(
@@ -1336,7 +1336,7 @@ async fn exec_refresh_matview(
       scope: auth.scope,
     };
     let sub_plan =
-      bind_sql(catalog, bind_ctx, role_ctx, &entry.query_sql).map_err(|err| err.to_pg_diag())?;
+      bind_sql(catalog, bind_ctx, role_ctx, &entry.query_sql).map_err(|err| err.to_diag())?;
     row_li = execute_query_plan(bridge_ctx, &sub_plan, Vec::new(), None).await?;
   }
 

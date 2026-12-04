@@ -9,12 +9,13 @@
 use core::{fmt::Write as _, mem::replace};
 
 use anydb_base::{
-  DatabaseId, IndexId, OidMap, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId, TimeoutCeiling,
+  DatabaseId, IndexId, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId, TimeoutCeiling,
 };
 use anydb_catalog::{
   ConstraintKind, ConstraintMeta, GeneratedKind, IndexMeta, RoleMeta, TableMeta, oid_key,
 };
 use anydb_parser::PolicyCommand;
+use anydb_pg_err::OidMap;
 use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
 
 use crate::{

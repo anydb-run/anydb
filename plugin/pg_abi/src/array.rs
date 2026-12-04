@@ -6,7 +6,8 @@ use core::{
   slice,
 };
 
-use anydb_base::{Oid, OidMap, OwnedDatum, PgArray, SqlType};
+use anydb_base::{Oid, OwnedDatum, PgArray, SqlType};
+use anydb_pg_err::OidMap;
 
 use crate::{
   abi_types::{PgDatum, PgOid},

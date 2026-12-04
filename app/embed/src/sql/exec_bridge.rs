@@ -11,12 +11,8 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, KeyBound, Oid, OwnedDatum, PgDiag, RoleScope, ScopeId, SqlType,
-  TableId, TenantId, TimeoutBudget,
-  pg_err::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
-  },
+  ColId, DatabaseId, Datum, KeyBound, Oid, OwnedDatum, RoleScope, ScopeId, SqlType, TableId,
+  TenantId, TimeoutBudget,
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_exec::{
@@ -38,6 +34,10 @@ use anydb_kv::{DagPlan, KvBackend, ReadMode, compile_expr_ir, field_type};
 use anydb_kv_proto::tipb::{ColumnInfo, Expr};
 use anydb_parser::{
   JoinKind as AstJoinKind, LockStrength as AstLockStrength, LockWait as AstLockWait, SortDir,
+};
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_spi::{PgResult, SessionAuth};
 use anydb_plan::{
@@ -3766,7 +3766,7 @@ pub(crate) fn internal(message: &str) -> PgDiag {
 }
 
 fn plan_diag_err(err: anydb_plan::Error) -> PgDiag {
-  err.to_pg_diag()
+  err.to_diag()
 }
 
 pub(crate) fn now_sec() -> i64 {

@@ -589,9 +589,10 @@ fn begin_prepare_and_logical_message_are_consumed() {
 #[test]
 fn extension_types_and_arrays_round_trip_with_oid_collision() {
   use anydb_base::{
-    ColId, DatabaseId, OidMap, OwnedDatum, PgArray, SchemaId, TableId, TenantId, TierPolicy,
+    ColId, DatabaseId, OwnedDatum, PgArray, SchemaId, TableId, TenantId, TierPolicy,
   };
   use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
+  use anydb_pg_err::OidMap;
   use anydb_pg_proto::DynamicOidMap;
   use anydb_pg_repl::{decode_inbound_row, encode_row_cell_li, tuple_data_mixed};
 

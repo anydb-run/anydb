@@ -9,8 +9,9 @@
 //! - timestamps are PostgreSQL epoch microseconds;
 //! - `TRUNCATE` option bits follow `CASCADE = 1`, `RESTART IDENTITY = 2`.
 
-use anydb_base::{ColId, OidMap, OwnedDatum, SqlType};
+use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_catalog::{ConstraintKind, ReplicaIdentity, TableMeta};
+use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, PgOutputColumn, PgOutputMsg, TupleData, TupleValue, encode_datum_binary,
   encode_datum_text,

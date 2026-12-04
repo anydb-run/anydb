@@ -1,4 +1,4 @@
-use anydb_base::{Oid, OidMap, SqlType};
+use anydb_base::{Oid, SqlType};
 
 #[test]
 fn every_type_round_trip_through_oid() {
@@ -44,8 +44,8 @@ fn dialect_types_round_trip_through_oid_and_array() {
   for sql_type in DIALECT_TYPE_LI {
     assert!(sql_type.is_extension());
     assert_eq!(SqlType::from_oid(sql_type.oid()), Some(sql_type));
-    let array_oid = OidMap::array_oid(sql_type).expect("dialect type has an array OID");
-    assert_eq!(OidMap::element_type(array_oid), Some(sql_type));
+    let array_oid = sql_type.array_oid().expect("dialect type has an array OID");
+    assert_eq!(SqlType::element_type(array_oid), Some(sql_type));
   }
 }
 

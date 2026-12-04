@@ -9,10 +9,8 @@
 use core::{mem::take, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
-use anydb_base::{
-  Oid, PgDiag, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutKind,
-  pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION},
-};
+use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutKind};
+use anydb_pg_err::{PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION};
 use anydb_pg_net::{CancelRegistry, Conn, IdleState};
 use anydb_pg_proto::{
   AuthKind, BeMessage, CopyResponse, DataRowFieldList, FeMessage, FieldDescription, FormatCode,

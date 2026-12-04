@@ -3,9 +3,10 @@
 use core::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
+use anydb_base::SqlType;
 #[cfg(feature = "pg_abi")]
-use anydb_base::pg_err::SQLSTATE_INTERNAL_ERROR;
-use anydb_base::{PgDiag, SqlType, pg_err::SQLSTATE_FEATURE_NOT_SUPPORTED};
+use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
+use anydb_pg_err::{PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED};
 use anydb_pg_spi::PgResult;
 #[cfg(feature = "pg_abi")]
 use anydb_plugin::pg_abi::{CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};

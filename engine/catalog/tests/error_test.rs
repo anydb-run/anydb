@@ -10,7 +10,7 @@ fn sqlstate_matches_diagnostic_for_storage_failure() {
     Error::Kv(KvError::Deadlock),
   ];
   for error in error_li {
-    assert_eq!(error.sqlstate(), error.to_pg_diag().sqlstate, "{error}");
+    assert_eq!(error.sqlstate(), error.to_diag().sqlstate, "{error}");
   }
   assert_eq!(
     Error::Kv(KvError::Timeout(TimeoutKind::Statement)).sqlstate(),

@@ -8,14 +8,13 @@
 use std::{error, rc::Rc};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
-use anydb_base::{
-  OwnedDatum, PgDiag, SqlType, TimeoutBudget, TimeoutCeiling, pg_err::lookup_errmsg_sqlstate,
-};
+use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_diff_tier1::{column_li, execute, fail, text_row_li, value};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ValuesExec, cube_set_li, rollup_set_li,
 };
 use anydb_parser::parse;
+use anydb_pg_err::{PgErr, lookup_errmsg_sqlstate};
 use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi, TxnState};
 use hio::MockRuntime;
 
@@ -462,7 +461,7 @@ fn on_conflict_do_select_and_returning_with_alias() -> TestResult {
     );
     assert_eq!(
       diag.message,
-      PgDiag::on_conflict_select_requires_returning().message
+      PgErr::on_conflict_select_requires_returning().message
     );
 
     let diag = fail(
@@ -494,7 +493,7 @@ fn on_conflict_do_select_and_returning_with_alias() -> TestResult {
     );
     assert_eq!(
       diag.message,
-      PgDiag::on_conflict_no_matching_constraint().message
+      PgErr::on_conflict_no_matching_constraint().message
     );
 
     let diag = fail(

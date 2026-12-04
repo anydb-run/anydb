@@ -25,6 +25,7 @@ anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_gen.workspace = true
 anydb_parser.workspace = true
+anydb_pg_err.workspace = true
 anydb_plan.workspace = true
 anydb_tuple.workspace = true
 phf = { version = "0.14.0", features = ["macros"] }

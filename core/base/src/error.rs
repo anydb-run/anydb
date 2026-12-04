@@ -1,11 +1,11 @@
-//! Structured errors and PostgreSQL SQLSTATE mapping shared by every layer.
+//! Structured errors and standard ISO SQLSTATE mapping shared by every layer.
 
 use core::result;
 use std::io;
 
 use thiserror::Error;
 
-use crate::{pg_err::PgDiag, timeout::TimeoutKind};
+use crate::{diag::SqlDiag, timeout::TimeoutKind};
 
 /// `query_canceled`.
 pub const SQLSTATE_QUERY_CANCELED: &str = "57014";
@@ -60,6 +60,32 @@ pub const SQLSTATE_IO_ERROR: &str = "58030";
 pub const SQLSTATE_DATA_EXCEPTION: &str = "22000";
 /// `invalid_authorization_specification`.
 pub const SQLSTATE_INVALID_AUTHORIZATION: &str = "28000";
+/// `internal_error`.
+pub const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
+/// `undefined_object`.
+pub const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
+/// `undefined_column`.
+pub const SQLSTATE_UNDEFINED_COLUMN: &str = "42703";
+/// `undefined_function`.
+pub const SQLSTATE_UNDEFINED_FUNCTION: &str = "42883";
+/// `duplicate_alias`.
+pub const SQLSTATE_DUPLICATE_ALIAS: &str = "42712";
+/// `wrong_object_type`.
+pub const SQLSTATE_WRONG_OBJECT_TYPE: &str = "42809";
+/// `unique_violation`.
+pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
+/// `cardinality_violation`.
+pub const SQLSTATE_CARDINALITY_VIOLATION: &str = "21000";
+/// `invalid_column_reference`.
+pub const SQLSTATE_INVALID_COLUMN_REFERENCE: &str = "42P10";
+/// `exclusion_violation`.
+pub const SQLSTATE_EXCLUSION_VIOLATION: &str = "23P01";
+/// `no_active_sql_transaction`.
+pub const SQLSTATE_NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
+/// `invalid_transaction_termination`.
+pub const SQLSTATE_INVALID_TRANSACTION_TERMINATION: &str = "2D000";
+/// `invalid_object_definition`.
+pub const SQLSTATE_INVALID_OBJECT_DEFINITION: &str = "42P17";
 
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
@@ -208,22 +234,27 @@ impl Error {
     }
   }
 
-  /// PostgreSQL v3 diagnostic carrying the exact wire fields.
-  pub fn to_pg_diag(&self) -> PgDiag {
+  /// Protocol-neutral diagnostic carrying the exact wire fields.
+  pub fn to_diag(&self) -> SqlDiag {
     match self {
-      Self::UndefinedTable(name) => PgDiag::new(
+      Self::UndefinedTable(name) => SqlDiag::new(
         self.sqlstate(),
         format!("relation \"{name}\" does not exist"),
       )
       .with_table(*name),
-      Self::DuplicateTable(name) => PgDiag::relation_already_exists(name),
-      Self::DivisionByZero => PgDiag::division_by_zero(),
+      Self::DuplicateTable(name) => SqlDiag::new(
+        self.sqlstate(),
+        format!("relation \"{name}\" already exists"),
+      )
+      .with_table(*name),
+      Self::DivisionByZero => SqlDiag::new(self.sqlstate(), "division by zero"),
       Self::NumericOutOfRange(ty) => {
-        PgDiag::new(self.sqlstate(), format!("value out of range for type {ty}")).with_datatype(*ty)
+        SqlDiag::new(self.sqlstate(), format!("value out of range for type {ty}"))
+          .with_datatype(*ty)
       }
-      Self::DatumType => PgDiag::new(self.sqlstate(), "datatype mismatch"),
-      Self::Permission => PgDiag::new(self.sqlstate(), "permission denied"),
-      _ => PgDiag::new(self.sqlstate(), self.to_string()),
+      Self::DatumType => SqlDiag::new(self.sqlstate(), "datatype mismatch"),
+      Self::Permission => SqlDiag::new(self.sqlstate(), "permission denied"),
+      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
   }
 }

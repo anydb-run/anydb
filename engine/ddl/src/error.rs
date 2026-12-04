@@ -3,7 +3,7 @@
 use core::result;
 
 use anydb_base::{
-  Error as BaseError, PgDiag, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_UNDEFINED_TABLE, TimeoutKind,
+  Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_UNDEFINED_TABLE, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_kv::KvError;
@@ -83,13 +83,13 @@ impl Error {
     }
   }
 
-  /// PostgreSQL v3 diagnostic carrying the exact wire fields.
-  pub fn to_pg_diag(&self) -> PgDiag {
+  /// Protocol-neutral diagnostic carrying the exact wire fields.
+  pub fn to_diag(&self) -> SqlDiag {
     match self {
-      Self::Store(error) => error.to_pg_diag(),
-      Self::Catalog(error) => error.to_pg_diag(),
-      Self::Base(error) => error.to_pg_diag(),
-      _ => PgDiag::new(self.sqlstate(), self.to_string()),
+      Self::Store(error) => error.to_diag(),
+      Self::Catalog(error) => error.to_diag(),
+      Self::Base(error) => error.to_diag(),
+      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
   }
 }
@@ -115,7 +115,7 @@ mod tests {
       Error::Catalog(CatalogError::Kv(KvError::Deadlock)),
     ];
     for error in error_li {
-      assert_eq!(error.sqlstate(), error.to_pg_diag().sqlstate, "{error}");
+      assert_eq!(error.sqlstate(), error.to_diag().sqlstate, "{error}");
     }
     assert_eq!(
       Error::Kv(KvError::Timeout(TimeoutKind::Statement)).sqlstate(),

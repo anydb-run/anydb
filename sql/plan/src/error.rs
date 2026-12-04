@@ -3,8 +3,8 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::{
-  PgDiag, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-  pg_err::{SQLSTATE_DUPLICATE_ALIAS, SQLSTATE_WRONG_OBJECT_TYPE},
+  SQLSTATE_DUPLICATE_ALIAS, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag,
 };
 use hipstr::LocalHipStr;
 use thiserror::Error;
@@ -261,47 +261,58 @@ impl Error {
     }
   }
 
-  /// PostgreSQL v3 diagnostic carrying detail, hint and object fields.
-  pub fn to_pg_diag(&self) -> PgDiag {
+  /// Protocol-neutral diagnostic carrying detail, hint and object fields.
+  pub fn to_diag(&self) -> SqlDiag {
     match self {
       Self::Parser(error) => error.to_pg_diag(),
-      Self::OnConflictMissingArbiter { action } => PgDiag::new(
+      Self::OnConflictMissingArbiter { action } => SqlDiag::new(
         self.sqlstate(),
         format!("ON CONFLICT DO {action} requires inference specification or constraint name"),
       )
       .with_hint("For example, ON CONFLICT (column_name)."),
-      Self::OnConflictNoMatchingConstraint => PgDiag::new(
+      Self::OnConflictNoMatchingConstraint => SqlDiag::new(
         self.sqlstate(),
         "there is no unique or exclusion constraint matching the ON CONFLICT specification",
       ),
-      Self::OnConflictExclusion { action } => PgDiag::new(
+      Self::OnConflictExclusion { action } => SqlDiag::new(
         self.sqlstate(),
         format!("ON CONFLICT DO {action} not supported with exclusion constraints"),
       ),
-      Self::ExcludedInReturning => PgDiag::returning_excluded_reference(),
-      Self::UndefinedTable { name } => PgDiag::new(
+      Self::ExcludedInReturning => SqlDiag::new(
+        self.sqlstate(),
+        "invalid reference to FROM-clause entry for table \"excluded\"",
+      )
+      .with_detail(
+        "There is an entry for table \"excluded\", but it cannot be referenced from this part of the query.",
+      )
+      .with_table("excluded"),
+      Self::UndefinedTable { name } => SqlDiag::new(
         self.sqlstate(),
         format!("relation \"{name}\" does not exist"),
       )
       .with_table(name),
-      Self::UndefinedColumn { name } => PgDiag::column_does_not_exist(name),
-      Self::ConstraintNotFound { name, table } => PgDiag::new(
+      Self::UndefinedColumn { name } => SqlDiag::new(
+        self.sqlstate(),
+        format!("column \"{name}\" does not exist"),
+      )
+      .with_column(name),
+      Self::ConstraintNotFound { name, table } => SqlDiag::new(
         self.sqlstate(),
         format!("constraint \"{name}\" for table \"{table}\" does not exist"),
       )
       .with_constraint(name)
       .with_table(table),
-      Self::DuplicateAlias { name } => PgDiag::new(
+      Self::DuplicateAlias { name } => SqlDiag::new(
         self.sqlstate(),
         format!("table name \"{name}\" specified more than once"),
       )
       .with_table(name),
-      Self::InsufficientPrivilege { relation, reason } => PgDiag::new(
+      Self::InsufficientPrivilege { relation, reason } => SqlDiag::new(
         self.sqlstate(),
         format!("permission denied for relation \"{relation}\": {reason}"),
       )
       .with_table(relation.as_str()),
-      _ => PgDiag::new(self.sqlstate(), self.to_string()),
+      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
   }
 }

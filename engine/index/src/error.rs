@@ -3,11 +3,8 @@
 use core::result;
 
 use anydb_base::{
-  ColId, PgDiag, SQLSTATE_DEADLOCK_DETECTED,
-  pg_err::{
-    SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_SYNTAX_ERROR,
-  },
+  ColId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DEADLOCK_DETECTED,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR, SqlDiag,
 };
 use anydb_catalog::IndexState;
 use anydb_kv::KvError;
@@ -85,11 +82,11 @@ impl Error {
     }
   }
 
-  /// PostgreSQL v3 diagnostic carrying the exact wire fields.
-  pub fn to_pg_diag(&self) -> PgDiag {
+  /// Protocol-neutral diagnostic carrying the exact wire fields.
+  pub fn to_diag(&self) -> SqlDiag {
     match self {
-      Self::Catalog(error) => error.to_pg_diag(),
-      _ => PgDiag::new(self.sqlstate(), self.to_string()),
+      Self::Catalog(error) => error.to_diag(),
+      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
   }
 }

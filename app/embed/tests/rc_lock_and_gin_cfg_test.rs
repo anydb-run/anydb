@@ -4,7 +4,8 @@
 use std::{error, rc::Rc, time::Instant};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, own_output};
-use anydb_base::{PgDiag, TimeoutCeiling};
+use anydb_base::TimeoutCeiling;
+use anydb_pg_err::PgDiag;
 use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;

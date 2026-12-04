@@ -32,6 +32,7 @@ anydb_ddl.workspace = true
 anydb_engine_spi.workspace = true
 anydb_fdl.workspace = true
 anydb_kv.workspace = true
+anydb_pg_err.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_proto.workspace = true
 anydb_kv_proto.workspace = true

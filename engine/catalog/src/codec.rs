@@ -8,8 +8,8 @@
 use core::str;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, Oid, OidMap, OwnedDatum, PgArray, PgInterval, PgNumeric, RoleId,
-  RoleScope, SchemaId, ScopeId, SqlType, StorageEpoch, StorageTier, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, Oid, OwnedDatum, PgArray, PgInterval, PgNumeric, RoleId, RoleScope,
+  SchemaId, ScopeId, SqlType, StorageEpoch, StorageTier, TableId, TenantId, TierPolicy,
   TierWritePolicy, TimeoutCeiling, Tso,
 };
 use hipstr::{LocalHipByt, LocalHipStr};
@@ -557,7 +557,7 @@ fn decode_column(r: &mut Reader<'_>) -> Result<ColumnMeta> {
   let col_id = ColId::new(r.u32()?);
   let name = r.text()?;
   let oid = Oid::new(r.u32()?);
-  let (pg_type, elem_type) = match OidMap::element_type(oid) {
+  let (pg_type, elem_type) = match SqlType::element_type(oid) {
     Some(elem) => (SqlType::AnyArray, Some(elem)),
     None => (SqlType::from_oid(oid).ok_or(Error::CorruptValue)?, None),
   };
