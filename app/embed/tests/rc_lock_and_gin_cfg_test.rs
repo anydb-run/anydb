@@ -302,3 +302,57 @@ fn read_committed_epq_update_and_delete() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn gin_elision_keeps_residual_conjuncts_and_config_boundaries() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (mut session, _) = new_engine_session_pair().await?;
+
+    exec(
+      &mut session,
+      "CREATE TABLE docs (id int8 PRIMARY KEY, body text)",
+    )
+    .await?;
+    exec(
+      &mut session,
+      "CREATE INDEX idx_docs_simple ON docs USING gin (to_tsvector('simple'::regconfig, body))",
+    )
+    .await?;
+    exec(
+      &mut session,
+      "INSERT INTO docs VALUES
+        (1, 'running tests quickly'),
+        (2, 'run fast'),
+        (3, '数据库全文索引测试')",
+    )
+    .await?;
+
+    // The GIN-covered match is elided while the remaining conjunct still filters.
+    let filtered = exec(
+      &mut session,
+      "SELECT id FROM docs
+       WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'run') AND id > 1
+       ORDER BY id",
+    )
+    .await?;
+    assert_eq!(filtered.row_li.len(), 1);
+    assert_eq!(cell(&filtered, 0, 0), "2");
+
+    // A different vector config must not reuse the index answer, because the
+    // index cannot reproduce `to_tsvector('auto', body)` exactly.
+    let cross_cfg = exec(
+      &mut session,
+      "SELECT id FROM docs
+       WHERE to_tsvector('auto', body) @@ to_tsquery('auto', 'run')
+       ORDER BY id",
+    )
+    .await?;
+    assert_eq!(cross_cfg.row_li.len(), 2);
+    assert_eq!(cell(&cross_cfg, 0, 0), "1");
+    assert_eq!(cell(&cross_cfg, 1, 0), "2");
+
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

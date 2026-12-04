@@ -1473,7 +1473,7 @@ impl Tier2State {
     for ((t, _), entry) in map.iter_mut() {
       if *t == table_id
         && entry.col_id == col_id
-        && req_cfg.is_none_or(|cfg| entry.tokenizer == cfg)
+        && req_cfg.is_none_or(|cfg| entry.gin.config().covers_vector_cfg(cfg))
       {
         return Some(
           entry

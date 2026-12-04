@@ -314,6 +314,16 @@ impl TsConfig {
     }
   }
 
+  /// Whether a GIN index tokenized with `self` reproduces
+  /// `to_tsvector(vector_cfg, text)` for every row exactly.
+  ///
+  /// Segmentation and `lexf` expansion are deterministic per configuration, so
+  /// an index answers the expression only when it indexes with the same config.
+  #[inline]
+  pub const fn covers_vector(self, vector_cfg: Self) -> bool {
+    self as u8 == vector_cfg as u8
+  }
+
   /// Maps configuration to `lexf` language hint.
   #[inline]
   pub const fn lang_hint(self) -> LangHint {

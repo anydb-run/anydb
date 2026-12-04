@@ -2,6 +2,7 @@
 //! and join reordering.
 
 pub mod analyze;
+pub mod elide;
 pub mod join;
 pub mod keyrange;
 pub mod prune;
@@ -10,6 +11,7 @@ pub mod splitter;
 pub mod stat;
 
 pub use analyze::{AnalyzeKind, AnalyzePlan, REQ_TYPE_ANALYZE, REQ_TYPE_DAG};
+pub use elide::elide_conjunct;
 pub use join::{JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder};
 pub use keyrange::{
   PruneResult, SCOPE_COL_ID, SCOPE_KEY_PREFIX, SCOPE_UPPER_TAG, clamp_range, index_scope_col_len,

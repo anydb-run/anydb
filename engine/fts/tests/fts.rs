@@ -442,3 +442,49 @@ fn gin_search_handles_sparse_negative_common_and_prefix_after_compact() -> TestR
   assert_eq!(key_handles, vec![h_text]);
   Ok(())
 }
+
+#[test]
+fn gin_candidate_set_matches_expression_vector_exactly() -> TestResult {
+  // Residual elision drops `to_tsvector(cfg, col) @@ q` only when the index
+  // was built with the same config, so every candidate must match the
+  // expression vector exactly under both `simple` and `auto`.
+  let doc_li = [
+    "PostgreSQL full text search",
+    "数据库 查询 优化 引擎",
+    "Cutting sharp tools rapidly",
+    "数据库 benchmark with カタカナ support and серверов",
+    "quick brown fox jumps",
+  ];
+  let query_li = [
+    TsQuery::and_li(vec![
+      TsQuery::lexeme("postgresql"),
+      TsQuery::lexeme("search"),
+    ]),
+    TsQuery::lexeme("数据库"),
+    TsQuery::lexeme("quick").followed_by(TsQuery::lexeme("brown"), 1),
+    TsQuery::prefix("серв"),
+    TsQuery::parse("'数据库' <-> '查询'").expect("parse phrase"),
+  ];
+  for cfg in [TsConfig::Simple, TsConfig::Auto] {
+    let mut store = MemGinStore::default();
+    let mut gin = ShardedGin::new(GinConfig::new(2077, IndexId::new(3), None).with_tokenizer(cfg))?;
+    let mut vec_li = Vec::new();
+    for (idx, text) in doc_li.iter().enumerate() {
+      let handle = handle(idx);
+      gin.insert(&mut store, &handle, text)?;
+      vec_li.push((handle, TsVector::from_text(text, cfg)));
+    }
+    for query in &query_li {
+      let handle_li = gin.search_handles(&mut store, query)?;
+      for (handle, vector) in &vec_li {
+        let in_index = handle_li.contains(handle);
+        assert_eq!(
+          in_index,
+          query.matches(vector),
+          "config {cfg:?} must index {handle:?} exactly for {query:?}"
+        );
+      }
+    }
+  }
+  Ok(())
+}

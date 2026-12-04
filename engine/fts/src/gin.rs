@@ -85,6 +85,13 @@ impl GinConfig {
     self.tokenizer = tokenizer;
     self
   }
+
+  /// Whether this index answers `to_tsvector(vector_cfg, text) @@ query`
+  /// exactly, so the executor can drop that predicate as a residual.
+  #[inline]
+  pub const fn covers_vector_cfg(&self, vector_cfg: TsConfig) -> bool {
+    self.tokenizer.covers_vector(vector_cfg)
+  }
 }
 
 /// Half-open byte interval scanned by one compaction pass.

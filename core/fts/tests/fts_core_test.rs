@@ -30,3 +30,18 @@ fn tsvector_binary_roundtrip_and_weights() {
   assert!(ts_rank(&q_a, &decoded) > 0.0);
   assert!(eval_tsvector_match(&decoded.to_string(), "cat:A & dog:B").expect("match"));
 }
+
+#[test]
+fn gin_index_config_covers_only_matching_vector_config() {
+  for cfg in [
+    TsConfig::Simple,
+    TsConfig::Auto,
+    TsConfig::English,
+    TsConfig::Chinese,
+  ] {
+    assert!(cfg.covers_vector(cfg));
+  }
+  assert!(!TsConfig::Simple.covers_vector(TsConfig::Auto));
+  assert!(!TsConfig::Auto.covers_vector(TsConfig::Simple));
+  assert!(!TsConfig::English.covers_vector(TsConfig::German));
+}
