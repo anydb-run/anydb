@@ -48,7 +48,7 @@ use super::{
     from_row_image, handle_col, internal, pk_col_li, prepare_exec_host, row_handle_for_insert,
     select_dml_secondary_index, store_diag, to_row_image,
   },
-  util,
+  pinned, util,
 };
 use crate::{
   engine::EngineCtx,
@@ -166,7 +166,7 @@ pub(crate) async fn run_dml(
     param_li: param_li.to_vec(),
     ..SlotValue::default()
   };
-  let (ext_pl_host, sys_host) = prepare_exec_host(bridge, &plan_ref).await?;
+  let (ext_pl_host, sys_host) = pinned(|| prepare_exec_host(bridge, &plan_ref)).await?;
   let out = match node {
     PlanNode::Insert(insert) => {
       Box::pin(run_insert(InsertArgs {
@@ -217,7 +217,7 @@ pub(crate) async fn run_dml(
     }
     _ => Err(internal("unexpected DML node")),
   }?;
-  flush_exec_host(bridge, ext_pl_host).await?;
+  pinned(|| flush_exec_host(bridge, ext_pl_host)).await?;
   Ok(out)
 }
 
@@ -229,9 +229,7 @@ pub(crate) async fn build_pl_host(
   full_snapshot: bool,
   guc: &HashMap<String, String>,
 ) -> PgResult<PlSessionHost> {
-  let catalog_db = engine
-    .catalog
-    .get_database(auth.tenant_id, auth.db_id)
+  let catalog_db = pinned(|| engine.catalog.get_database(auth.tenant_id, auth.db_id))
     .await
     .map_err(store_diag)?
     .unwrap_or_else(|| anydb_catalog::DatabaseMeta {
@@ -279,8 +277,7 @@ pub(crate) async fn build_pl_host(
       }
       let store = TableStore::new(meta.clone(), handle_col(&meta)).map_err(store_diag)?;
       let projection = store.full_projection();
-      let pair_li = store
-        .scan(txn, None, None, SCAN_LIMIT, &projection)
+      let pair_li = pinned(|| store.scan(txn, None, None, SCAN_LIMIT, &projection))
         .await
         .map_err(store_diag)?;
       let mut row_li = Vec::with_capacity(pair_li.len());
@@ -315,13 +312,14 @@ pub(crate) async fn flush_pl_host(
     let store = TableStore::new(meta.clone(), handle).map_err(store_diag)?;
     let full_proj = store.full_projection();
     // Delete existing tuples before rewriting surviving PL state.
-    let existing = store
-      .scan(txn, None, None, SCAN_LIMIT, &full_proj)
+    let existing = pinned(|| store.scan(txn, None, None, SCAN_LIMIT, &full_proj))
       .await
       .map_err(store_diag)?;
     for (raw_key, _) in existing {
       let old_h = store.decode_row_handle(&raw_key).map_err(store_diag)?;
-      store.delete(txn, &old_h).await.map_err(store_diag)?;
+      pinned(|| store.delete(txn, &old_h))
+        .await
+        .map_err(store_diag)?;
       gin_pending
         .borrow_mut()
         .stage_delete(&engine.tier2, meta.table_id.get(), &old_h);

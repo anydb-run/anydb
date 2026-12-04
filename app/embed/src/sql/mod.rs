@@ -12,7 +12,10 @@ pub(crate) mod exec_bridge;
 mod repl_pub;
 pub(crate) mod util;
 
-use core::{cell::RefCell, fmt::Write as _, mem::take, str::from_utf8, time::Duration};
+use core::{
+  cell::RefCell, fmt::Write as _, future::Future, mem::take, pin::Pin, str::from_utf8,
+  time::Duration,
+};
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
@@ -89,6 +92,21 @@ pub const GUC_IDLE_SESSION: &str = "idle_session_timeout";
 pub const GUC_IDLE_TXN: &str = "idle_in_transaction_session_timeout";
 /// Fixed capacity of the per-session bound plan cache.
 const PLAN_CACHE_CAP: usize = 256;
+
+/// Builds and boxes one lazily created future outside the caller's async frame.
+///
+/// A debug-profile `async` body reserves stack for every future temporary it
+/// creates directly. Routing the construction through this non-inlined helper
+/// moves that reservation into a transient frame, which keeps the session's
+/// poll frames small enough for the default 2 MiB test-thread stack.
+#[inline(never)]
+pub(crate) fn pinned<'a, F, Fut>(make: F) -> Pin<Box<Fut>>
+where
+  F: FnOnce() -> Fut + 'a,
+  Fut: Future + 'a,
+{
+  Box::pin(make())
+}
 
 #[derive(Debug, Clone)]
 struct CachedPlan {
@@ -702,13 +720,13 @@ impl EmbedSqlSession {
         return Ok(());
       }
       if eq_kw(text, "COMMIT") || eq_kw(text, "END") || starts_with_kw(text, "COMMIT") {
-        return self.exec_commit().await;
+        return pinned(|| self.exec_commit()).await;
       }
       if util::has_kw_prefix(text, &["ROLLBACK", "TO"]) {
-        return self.exec_rollback_to(text).await;
+        return pinned(|| self.exec_rollback_to(text)).await;
       }
       if eq_kw(text, "ROLLBACK") || eq_kw(text, "ABORT") || starts_with_kw(text, "ROLLBACK") {
-        return self.exec_rollback().await;
+        return pinned(|| self.exec_rollback()).await;
       }
 
       if self.txn_state == TxnState::Failed {
@@ -747,7 +765,7 @@ impl EmbedSqlSession {
       }
 
       if starts_with_kw(text, "SET") {
-        return self.exec_set(text, budget).await;
+        return pinned(|| self.exec_set(text, budget)).await;
       }
       if starts_with_kw(text, "RESET") {
         return self.exec_reset(text);
@@ -759,21 +777,21 @@ impl EmbedSqlSession {
         || starts_with_kw(text, "BEGIN")
         || util::has_kw_prefix(text, &["START", "TRANSACTION"])
       {
-        return self.exec_begin(text, budget).await;
+        return pinned(|| self.exec_begin(text, budget)).await;
       }
       if starts_with_kw(text, "SAVEPOINT") {
-        return self.exec_savepoint(text).await;
+        return pinned(|| self.exec_savepoint(text)).await;
       }
       if starts_with_kw(text, "RELEASE") {
-        return self.exec_release(text).await;
+        return pinned(|| self.exec_release(text)).await;
       }
 
       if is_tier2_candidate(text) {
-        match self.exec_tier2(text, budget).await {
+        match pinned(|| self.exec_tier2(text, budget)).await {
           Ok(true) => return Ok(()),
           Ok(false) => {}
           Err(diag) => {
-            let _ = self.abort_statement().await;
+            let _ = pinned(|| self.abort_statement()).await;
             return Err(diag);
           }
         }
@@ -789,13 +807,11 @@ impl EmbedSqlSession {
       }
 
       if is_ddl_keyword(text) {
-        let catalog = self.catalog_snapshot().await?;
+        let catalog = pinned(|| self.catalog_snapshot()).await?;
         let explicit = self.txn_state == TxnState::InTxn;
         if self.txn.is_none() {
           self.txn = Some(Rc::new(Mutex::new(
-            self
-              .begin_txn_with(budget, IsolationLevel::ReadCommitted)
-              .await?,
+            pinned(|| self.begin_txn_with(budget, IsolationLevel::ReadCommitted)).await?,
           )));
         }
         let ddl_outcome = {
@@ -841,7 +857,7 @@ impl EmbedSqlSession {
           Ok(Some(tag)) => {
             if !explicit {
               if let Some(txn_rc) = self.txn.take()
-                && let Err(err) = self.commit_txn(txn_rc).await
+                && let Err(err) = pinned(|| self.commit_txn(txn_rc)).await
               {
                 self.gin_discard();
                 return Err(store_diag(err));
@@ -854,23 +870,26 @@ impl EmbedSqlSession {
           }
           Ok(None) => {}
           Err(diag) => {
-            let _ = self.abort_statement().await;
+            let _ = pinned(|| self.abort_statement()).await;
             return Err(diag);
           }
         }
       }
 
-      let outcome = Box::pin(self.exec_planned(DispatchReq {
-        sql: text,
-        budget,
-        abort,
-        max_row,
-        param_li,
-        result_fmt_li,
-      }))
+      let this = &mut *self;
+      let outcome = pinned(move || {
+        this.exec_planned(DispatchReq {
+          sql: text,
+          budget,
+          abort,
+          max_row,
+          param_li,
+          result_fmt_li,
+        })
+      })
       .await;
       if outcome.is_err() && self.txn_state == TxnState::InTxn {
-        let _ = self.abort_statement().await;
+        let _ = pinned(|| self.abort_statement()).await;
       }
       outcome
     })
@@ -1569,7 +1588,7 @@ impl EmbedSqlSession {
       param_li,
       result_fmt_li,
     } = req;
-    let catalog = self.catalog_snapshot().await?;
+    let catalog = pinned(|| self.catalog_snapshot()).await?;
     let entry = self.bind_cached(&catalog, sql)?;
     self
       .run_plan(PlanRunArgs {
@@ -1724,7 +1743,8 @@ impl EmbedSqlSession {
           | Some(PlanNode::Delete(_))
           | Some(PlanNode::Merge(_))
           | Some(PlanNode::Copy(_)) => {
-            let out = Box::pin(run_dml(&bridge, &plan, root, &param_li, defer_autoid, sql)).await?;
+            let out =
+              pinned(|| run_dml(&bridge, &plan, root, &param_li, defer_autoid, sql)).await?;
             Ok((
               out.row_li,
               out.affected_cnt,
@@ -1766,7 +1786,7 @@ impl EmbedSqlSession {
         Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in)) => {
           if !explicit {
             if let Some(txn_rc) = self.txn.take()
-              && let Err(err) = self.commit_txn(txn_rc).await
+              && let Err(err) = pinned(|| self.commit_txn(txn_rc)).await
             {
               self.gin_discard();
               return Err(store_diag(err));
@@ -1859,7 +1879,8 @@ impl EmbedSqlSession {
           } else {
             self.release_xact_advisory();
             if let Some(txn_rc) = self.txn.take() {
-              let _ = txn_rc.lock().await.rollback().await;
+              let mut guard = txn_rc.lock().await;
+              let _ = pinned(|| guard.rollback()).await;
             }
             self.gin_discard();
             self.notify_buf.rollback();
@@ -2067,11 +2088,11 @@ impl SqlSessionSpi for EmbedSqlSession {
       let metrics = Rc::clone(&self.metrics);
       let _active = metrics.enter_active();
       if abort.is_aborted() {
-        let _ = self.abort_statement().await;
+        let _ = pinned(|| self.abort_statement()).await;
         return Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"));
       }
       if let Some(kind) = timeout.expired_kind(Instant::now()) {
-        let _ = self.abort_statement().await;
+        let _ = pinned(|| self.abort_statement()).await;
         return Err(PgDiag::new(kind.sqlstate(), kind.message()));
       }
       let stmt_li = split_statement(sql);
@@ -2080,7 +2101,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       for text in stmt_li {
         self.reset_output();
         if abort.is_aborted() {
-          let _ = self.abort_statement().await;
+          let _ = pinned(|| self.abort_statement()).await;
           return Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"));
         }
         let started = Instant::now();
@@ -2316,11 +2337,11 @@ impl SqlSessionSpi for EmbedSqlSession {
       let metrics = Rc::clone(&self.metrics);
       let _active = metrics.enter_active();
       if abort.is_aborted() {
-        let _ = self.abort_statement().await;
+        let _ = pinned(|| self.abort_statement()).await;
         return Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"));
       }
       if let Some(kind) = timeout.expired_kind(Instant::now()) {
-        let _ = self.abort_statement().await;
+        let _ = pinned(|| self.abort_statement()).await;
         return Err(PgDiag::new(kind.sqlstate(), kind.message()));
       }
       let started = Instant::now();

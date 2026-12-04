@@ -4,7 +4,7 @@
 //! recursive CTE, `TableFunc`, `ViewScan`, `SysViewScan`, and `EXPLAIN [ANALYZE | TIKV]`
 //! plan compiles through [`Compiler`] into a vectorized [`PhysExec`] pipeline.
 
-use core::{cell::RefCell, cmp::Ordering, fmt, ops::Range};
+use core::{cell::RefCell, cmp::Ordering, fmt, future::Future, ops::Range, pin::Pin};
 use std::{
   rc::Rc,
   time::{Instant, SystemTime, UNIX_EPOCH},
@@ -16,10 +16,11 @@ use anydb_base::{
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_exec::{
-  Compiler, DataRow, Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafFn,
-  PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr, ScanExec, SlotValue, SpiExecFn,
-  SysEvalHost, SysScanExec, SysViewHostSpi, TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec,
-  dialect_policy, eval_expr, eval_expr_env, eval_plugin_srf,
+  Compiler, DataChunk, DataRow, Error as ExecError, EvalEnv, ExecContext, FilterExec,
+  IndexLookUpExec, LeafFn, PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr,
+  ScanExec, SlotValue, SpiExecFn, SysEvalHost, SysScanExec, SysViewHostSpi, TableRangeLi,
+  TableScanExec, TiKvDagExec, ValuesExec, dialect_policy, eval_expr, eval_expr_env,
+  eval_plugin_srf,
 };
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
 use anydb_fts::fts::{
@@ -66,7 +67,7 @@ use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::util;
+use super::{pinned, util};
 use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   pl_host::PlSessionHost,
@@ -190,6 +191,23 @@ pub(crate) async fn flush_exec_host(
   Ok(())
 }
 
+/// One executor pull result.
+type ChunkOutcome = Result<Option<DataChunk>, ExecError>;
+
+/// Boxes one executor pull so the embedding session keeps a small debug stack frame.
+///
+/// `PhysExec::next_chunk` materialises a future of roughly 126 KiB because it
+/// dispatches over every operator; constructing it inside the caller's async
+/// state machine would reserve that much stack per poll. The helper creates and
+/// boxes the future on its own frame, so callers only hold an 8-byte pointer.
+#[inline(never)]
+fn next_chunk_fut<'a>(
+  exec: &'a mut PhysExec,
+  ctx: &'a mut ExecContext<PgDialect, PgSysViewProvider>,
+) -> Pin<Box<impl Future<Output = ChunkOutcome> + 'a>> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
 /// Compiles and pulls a shared query plan without cloning [`PlanIr`].
 pub(crate) async fn execute_query_plan_rc(
   ctx: &BridgeCtx<'_>,
@@ -199,7 +217,7 @@ pub(crate) async fn execute_query_plan_rc(
   Box::pin(async move {
     let (pl_host_cell, sys_host) = {
       let plan_ref = PlanIr::as_ref(&plan_rc);
-      prepare_exec_host(ctx, &plan_ref).await?
+      pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
     };
     let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, sys_host.clone())?;
     let mut exec_ctx =
@@ -208,11 +226,14 @@ pub(crate) async fn execute_query_plan_rc(
       exec_ctx = exec_ctx.with_sys_host(host);
     }
     let mut row_li = Vec::new();
-    while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await.map_err(exec_diag)? {
+    while let Some(chunk) = next_chunk_fut(&mut exec, &mut exec_ctx)
+      .await
+      .map_err(exec_diag)?
+    {
       row_li.extend(chunk.into_row_li());
     }
     drop(exec);
-    flush_exec_host(ctx, pl_host_cell).await?;
+    pinned(|| flush_exec_host(ctx, pl_host_cell)).await?;
     Ok(row_li)
   })
   .await

@@ -2,8 +2,11 @@
 //! virtual system views.
 //!
 //! The source enum is static; synchronous metadata is exposed through
-//! [`ExecutorMeta`], while the asynchronous pull uses an explicit `match self`
-//! so no boxed future is allocated per batch.
+//! [`ExecutorMeta`], while the asynchronous pull dispatches through
+//! `match self` and boxes the selected variant future. The box keeps
+//! debug-profile poll frames small enough for the default 2 MiB test stack;
+//! it only moves the existing per-batch hand-off allocation, it does not add
+//! a second one.
 
 use std::{borrow::Cow, collections::VecDeque, rc::Rc, time::Instant};
 
@@ -67,30 +70,84 @@ impl ScanExec {
     ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<DataChunk>> {
     match self {
-      Self::Dag(exec) => exec.next_chunk(ctx).await,
-      Self::Table(exec) => exec.next_chunk(ctx).await,
-      Self::Point(exec) => exec.next_chunk(ctx).await,
-      Self::IndexLookUp(exec) => exec.next_chunk(ctx).await,
-      Self::Sample(exec) => exec.next_chunk(ctx).await,
-      Self::Virtual(exec) => exec.next_chunk(ctx).await,
+      Self::Dag(exec) => box_dag(exec, ctx).await,
+      Self::Table(exec) => box_table(exec, ctx).await,
+      Self::Point(exec) => box_point(exec, ctx).await,
+      Self::IndexLookUp(exec) => box_index_lookup(exec, ctx).await,
+      Self::Sample(exec) => box_sample(exec, ctx).await,
+      Self::Virtual(exec) => box_virtual(exec, ctx).await,
       #[cfg(feature = "cold_tier")]
-      Self::Cold(exec) => exec.next_chunk(ctx).await,
+      Self::Cold(exec) => box_cold(exec, ctx).await,
     }
-  }
-
-  /// Boxed pull across the scan boundary so scan state never bloats [`PhysExec`].
-  #[inline(never)]
-  pub(crate) fn next_chunk_boxed<'a, D: SqlDialect, P: SysViewHostSpi>(
-    &'a mut self,
-    ctx: &'a mut ExecContext<D, P>,
-  ) -> PullFut<'a> {
-    Box::pin(self.next_chunk(ctx))
   }
 
   /// Rejects a cold-tier scan when the feature is not compiled.
   pub fn cold_unavailable() -> Error {
     Error::Unsupported("cold tier is not compiled into this build")
   }
+}
+
+/// Boxes one scan pull so the enum dispatch keeps a small debug stack frame.
+///
+/// The debug-profile future of a table or DAG scan spans several hundred
+/// kilobytes; constructing it directly inside `ScanExec::next_chunk` reserves
+/// that much stack per poll. The helper builds and boxes the future on its own
+/// transient frame, so the dispatch state machine only stores a pointer.
+#[inline(never)]
+fn box_dag<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut TiKvDagExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_table<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut TableScanExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_point<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut PointGetExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut IndexLookUpExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut TableSampleExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_virtual<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut SysScanExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[cfg(feature = "cold_tier")]
+#[inline(never)]
+fn box_cold<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut ColdSegmentReader,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
 }
 
 impl ExecutorMeta for Box<ScanExec> {

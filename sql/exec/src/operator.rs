@@ -122,8 +122,10 @@ pub enum PhysExec {
 /// Boxes one child pull.
 ///
 /// The executor tree is recursive, so the compiler would otherwise need an
-/// infinitely sized future. Only this hand-off is boxed; the hot loop itself
-/// still dispatches through `match self`.
+/// infinitely sized future. Only the hand-off is boxed; the hot loop itself
+/// still dispatches through `match self`. `ANALYZE` and the scan variants use
+/// the same hand-off because their debug-profile futures are several hundred
+/// kilobytes, which would otherwise exceed the default 2 MiB test stack.
 pub(crate) type PullFut<'a> = Pin<Box<dyn Future<Output = Result<Option<DataChunk>>> + 'a>>;
 
 pub(crate) fn next_boxed<'a, D: SqlDialect, P: SysViewHostSpi>(
@@ -189,12 +191,12 @@ impl PhysExec {
       Self::LateralJoin(exec) => exec.next_chunk(ctx).await,
       Self::RecursiveCte(exec) => exec.next_chunk(ctx).await,
       Self::Delta(exec) => exec.next_chunk(ctx).await,
-      Self::Scan(exec) => exec.next_chunk_boxed(ctx).await,
+      Self::Scan(exec) => exec.next_chunk(ctx).await,
       Self::Insert(exec) => box_insert(exec, ctx).await,
       Self::Update(exec) => box_update(exec, ctx).await,
       Self::Delete(exec) => box_delete(exec, ctx).await,
       Self::Merge(exec) => box_merge(exec, ctx).await,
-      Self::Analyze(exec) => exec.next_chunk(ctx).await,
+      Self::Analyze(exec) => box_analyze(exec, ctx).await,
     }
   }
 
@@ -231,6 +233,14 @@ fn box_delete<'a, D: SqlDialect, P: SysViewHostSpi>(
 #[inline(never)]
 fn box_merge<'a, D: SqlDialect, P: SysViewHostSpi>(
   exec: &'a mut MergeExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_analyze<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut AnalyzeExec,
   ctx: &'a mut ExecContext<D, P>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
