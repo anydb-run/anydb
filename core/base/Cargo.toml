@@ -29,3 +29,5 @@ sonic-rs = "0.5.12"
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4", "v7"] }
+itoa = "1.0.19"
+zmij = "1.0.23"

@@ -330,8 +330,12 @@ pub struct RoutineMeta {
   pub oid: u32,
   /// `pg_proc.proname`.
   pub name: String,
+  /// `pg_proc.pronamespace`.
+  pub namespace_oid: u32,
   /// `pg_proc.proargtypes`, one type OID per argument.
   pub arg_ty_li: Vec<u32>,
+  /// `pg_proc.proargnames`, one name per argument.
+  pub arg_name_li: Vec<String>,
   /// `pg_proc.prorettype`.
   pub rettype: u32,
   /// `pg_proc.prokind`.
@@ -340,6 +344,8 @@ pub struct RoutineMeta {
   pub retset: bool,
   /// `pg_proc.provolatile`.
   pub volatile: char,
+  /// `pg_proc.proisstrict`.
+  pub strict: bool,
   /// `pg_proc.prolang`.
   pub lang: u32,
   /// `pg_proc.prosrc`.

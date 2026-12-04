@@ -1433,7 +1433,21 @@ impl<C: CatalogView> Binder<'_, C> {
       FromKind::Function(expr) => self.bind_table_func_from(arena, *expr, false)?,
       FromKind::RowsFrom(list) => self.bind_rows_from(arena, *list, item.with_ordinality)?,
     };
+    let single_unnamed_tf = matches!(item.kind, FromKind::Function(_))
+      && !item.with_ordinality
+      && out.col_li.len() == 1
+      && out
+        .relation_li
+        .first()
+        .is_some_and(|rel| rel.alias == out.col_li[0].name.as_str());
     self.apply_alias_with(&mut out, item.alias.as_ref(), arena);
+    if single_unnamed_tf
+      && let Some(alias) = item.alias.as_ref()
+      && alias.column_li.is_empty()
+      && let Some(col) = out.col_li.first_mut()
+    {
+      col.name = LocalHipStr::from(alias.name.as_str());
+    }
     let lateral = item.lateral || out.uses_outer;
     if lateral {
       let depth = 1;
@@ -1709,59 +1723,77 @@ impl<C: CatalogView> Binder<'_, C> {
     expr: ExprAstId,
     ordinality: bool,
   ) -> Result<FromOut> {
-    let name = match arena.expr(expr) {
-      Expr::Func { name, .. } => name_text(arena, *name)
-        .last()
-        .map(|name| name.to_ascii_lowercase())
-        .unwrap_or_default(),
+    let (schema_opt, name, raw_arg_li) = match arena.expr(expr) {
+      Expr::Func { name, arg_li, .. } => {
+        let part_li = name_text(arena, *name);
+        let schema_opt = if part_li.len() >= 2 {
+          part_li
+            .get(part_li.len() - 2)
+            .map(|s| s.to_ascii_lowercase())
+        } else {
+          None
+        };
+        let fn_name = part_li
+          .last()
+          .map(|name| name.to_ascii_lowercase())
+          .unwrap_or_default();
+        (schema_opt, fn_name, *arg_li)
+      }
       _ => return Err(Error::Unsupported("set-returning function")),
     };
-    let ext_def = match name.as_str() {
-      "unnest"
-      | "generate_series"
-      | "jsonb_each"
-      | "jsonb_each_text"
-      | "jsonb_array_elements"
-      | "jsonb_array_elements_text"
-      | "jsonb_object_keys" => None,
-      _ => {
-        let arg_cnt = match arena.expr(expr) {
-          Expr::Func { arg_li, .. } => arena
-            .list_slice(*arg_li)
-            .iter()
-            .filter(|id| matches!(arena.node(**id), Node::Expr(_)))
-            .count(),
-          _ => 0,
-        };
-        let def = self
-          .catalog
-          .plugin_func(&name, arg_cnt)
-          .filter(|d| d.returns_set)
-          .ok_or(Error::Unsupported("set-returning function"))?;
-        Some(def)
-      }
-    };
+    let builtin_tf = schema_opt
+      .as_deref()
+      .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("public"));
     let func = match name.as_str() {
-      "unnest" => TableFunc::Unnest,
-      "generate_series" => TableFunc::GenerateSeries,
-      "jsonb_each" => TableFunc::JsonbEach,
-      "jsonb_each_text" => TableFunc::JsonbEachText,
-      "jsonb_array_elements" => TableFunc::JsonbArrayElements,
-      "jsonb_array_elements_text" => TableFunc::JsonbArrayElementsText,
-      "jsonb_object_keys" => TableFunc::JsonbObjectKeys,
+      "unnest" if builtin_tf => TableFunc::Unnest,
+      "generate_series" if builtin_tf => TableFunc::GenerateSeries,
+      "jsonb_each" if builtin_tf => TableFunc::JsonbEach,
+      "jsonb_each_text" if builtin_tf => TableFunc::JsonbEachText,
+      "jsonb_array_elements" if builtin_tf => TableFunc::JsonbArrayElements,
+      "jsonb_array_elements_text" if builtin_tf => TableFunc::JsonbArrayElementsText,
+      "jsonb_object_keys" if builtin_tf => TableFunc::JsonbObjectKeys,
       _ => TableFunc::ExtSrf,
     };
-    let Expr::Func { arg_li, .. } = arena.expr(expr) else {
-      return Err(Error::Unsupported("set-returning function"));
+    let mut arg_id_li = Vec::new();
+    for &item_id in arena.list_slice(raw_arg_li) {
+      if matches!(arena.node(item_id), Node::Expr(_)) {
+        arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?);
+      }
+    }
+    let ext_def = if func == TableFunc::ExtSrf {
+      let arg_ty_li: Vec<SqlType> = arg_id_li
+        .iter()
+        .map(|arg| self.ty_of(*arg).sql_type)
+        .collect();
+      let def = self
+        .resolve_plugin_func(schema_opt.as_deref(), &name, &arg_ty_li)
+        .filter(|d| d.returns_set)
+        .ok_or(Error::Unsupported("set-returning function"))?;
+      let fixed = def.arg_ty_li.len();
+      if arg_id_li.len() < fixed || (!def.variadic && arg_id_li.len() > fixed) {
+        return Err(Error::UndefinedFunction {
+          name,
+          arg_li: String::new(),
+        });
+      }
+      for (index, &target) in def.arg_ty_li.iter().enumerate() {
+        if let Some(arg) = arg_id_li.get_mut(index)
+          && !matches!(
+            target,
+            SqlType::Any | SqlType::AnyArray | SqlType::AnyElement | SqlType::AnyNonArray
+          )
+        {
+          *arg = self.cast_expr(*arg, target, CastContext::Implicit)?;
+        }
+      }
+      Some(def)
+    } else {
+      None
     };
     let start = self.plan.mark_expr_ref();
-    let mut arg_cnt = 0;
-    for &item_id in arena.list_slice(*arg_li) {
-      if matches!(arena.node(item_id), Node::Expr(_)) {
-        let arg = self.bind_expr(arena, ExprAstId(item_id.0))?;
-        self.plan.push_expr_ref(arg)?;
-        arg_cnt += 1;
-      }
+    let arg_cnt = arg_id_li.len();
+    for arg in arg_id_li {
+      self.plan.push_expr_ref(arg)?;
     }
     let arg_li = self.plan.range_tail(start)?;
     let mut col_li = Vec::new();
@@ -1835,6 +1867,15 @@ impl<C: CatalogView> Binder<'_, C> {
         hidden: false,
         system: false,
       });
+    } else if func == TableFunc::GenerateSeries {
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("generate_series"),
+        sql_type: SqlType::Int8,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
     } else {
       for index in 0..arg_cnt.max(1) {
         col_li.push(BoundColumn {
@@ -1845,7 +1886,7 @@ impl<C: CatalogView> Binder<'_, C> {
           }),
           sql_type: SqlType::Text,
           nullable: true,
-          slot: index,
+          slot: u32::try_from(index).unwrap_or(u32::MAX),
           hidden: false,
           system: false,
         });

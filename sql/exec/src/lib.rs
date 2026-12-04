@@ -58,10 +58,10 @@ pub use dml::{
 pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
 pub use eval::{
   EvalEnv, EvalScratch, PluginGucSyncFn, SlotValue, SpiExecFn, SysEvalHost, SysViewHostSpi,
-  eval_bool, eval_bool_env, eval_expr, eval_expr_env, eval_expr_offset, eval_expr_offset_env,
-  eval_expr_with, eval_expr_with_cols, eval_expr_with_cols_env, eval_expr_with_env,
-  eval_expr_with_offset, eval_expr_with_offset_env, eval_plugin_srf, predicate_holds,
-  predicate_holds_env,
+  eval_bool, eval_bool_env, eval_expr, eval_expr_async, eval_expr_env, eval_expr_offset,
+  eval_expr_offset_env, eval_expr_with, eval_expr_with_cols, eval_expr_with_cols_env,
+  eval_expr_with_env, eval_expr_with_offset, eval_expr_with_offset_env, eval_plugin_srf,
+  eval_row_async, predicate_holds, predicate_holds_env,
 };
 pub use expr::{Predicate, ScalarExpr, cmp_datum};
 pub use operator::{

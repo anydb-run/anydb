@@ -284,7 +284,6 @@ impl AggState {
         | Self::StringAgg { .. }
         | Self::ArrayAgg { .. }
         | Self::JsonbAgg { .. }
-        | Self::JsonbObjectAgg { .. }
         | Self::Var(_)
     )
   }
@@ -486,7 +485,7 @@ impl AggState {
         }
       }
       Self::JsonbObjectAgg { pair_li } => {
-        if value.is_some() {
+        if non_null(value).is_some() {
           pair_li.pop_front();
         }
       }

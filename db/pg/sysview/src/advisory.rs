@@ -4,6 +4,9 @@
 //! The state lives on the engine core (`!Send`, `RefCell`), so acquisition and
 //! release are plain map operations with no cross-thread synchronization.
 
+use std::rc::Rc;
+
+use hio::sync::Notify;
 use ihash::HashMap;
 
 use crate::error::{Error, Result};
@@ -29,6 +32,7 @@ struct AdvisoryHolder {
 #[derive(Debug, Default)]
 pub struct AdvisoryLockState {
   holder_map: HashMap<AdvisoryKey, Vec<AdvisoryHolder>>,
+  waiter_map: HashMap<AdvisoryKey, Rc<Notify>>,
 }
 
 impl AdvisoryLockState {
@@ -38,11 +42,28 @@ impl AdvisoryLockState {
     Self::default()
   }
 
+  /// Returns or allocates the per-key waiter notifier.
+  pub fn notify_for(&mut self, key: AdvisoryKey) -> Rc<Notify> {
+    Rc::clone(
+      self
+        .waiter_map
+        .entry(key)
+        .or_insert_with(|| Rc::new(Notify::new())),
+    )
+  }
+
+  /// Wakes every waiter queued for `key` and removes the stale entry.
+  fn wake_key(&mut self, key: AdvisoryKey) {
+    if let Some(notify) = self.waiter_map.remove(&key) {
+      notify.notify_waiter_li();
+    }
+  }
+
   /// Acquires `key` for `session`.
   ///
   /// A free key is granted immediately. A key held by another session yields
-  /// `Ok(false)` for the `try` variants and a `55P03` error for the blocking
-  /// variants, which PostgreSQL clients treat as lock contention.
+  /// `Ok(false)` for the `try` variants and [`Error::LockNotAvailable`] for
+  /// blocking variants so the async executor can yield on [`Self::notify_for`].
   pub fn acquire(
     &mut self,
     session: u64,
@@ -76,9 +97,10 @@ impl AdvisoryLockState {
     Ok(true)
   }
 
-  /// Releases one acquisition of `key` held by `session`.
+  /// Releases one session-level acquisition of `key` held by `session`.
   ///
-  /// Session-level acquisitions are released before transaction-level ones.
+  /// Transaction-level acquisitions are not affected and are released only at
+  /// transaction end.
   pub fn release(&mut self, session: u64, key: AdvisoryKey) -> bool {
     let Some(holder_li) = self.holder_map.get_mut(&key) else {
       return false;
@@ -97,26 +119,42 @@ impl AdvisoryLockState {
     }
     if holder_li.is_empty() {
       self.holder_map.remove(&key);
+      self.wake_key(key);
     }
     true
+  }
+
+  /// Releases only the session-level locks of `session`, keeping transaction locks intact.
+  pub fn release_session(&mut self, session: u64) {
+    self.release_matching(|holder| holder.session == session && !holder.xact);
   }
 
   /// Releases every session-level and transaction-level lock of `session`.
   ///
   /// Called when a backend disconnects.
   pub fn release_all(&mut self, session: u64) {
-    self.holder_map.retain(|_, holder_li| {
-      holder_li.retain(|holder| holder.session != session);
-      !holder_li.is_empty()
-    });
+    self.release_matching(|holder| holder.session == session);
   }
 
   /// Releases only the transaction-scoped locks of `session`.
   pub fn release_xact(&mut self, session: u64) {
-    self.holder_map.retain(|_, holder_li| {
-      holder_li.retain(|holder| !(holder.session == session && holder.xact));
-      !holder_li.is_empty()
+    self.release_matching(|holder| holder.session == session && holder.xact);
+  }
+
+  fn release_matching(&mut self, mut drop_holder: impl FnMut(&AdvisoryHolder) -> bool) {
+    let mut released_key_li = Vec::new();
+    self.holder_map.retain(|&key, holder_li| {
+      let before = holder_li.len();
+      holder_li.retain(|holder| !drop_holder(holder));
+      let empty = holder_li.is_empty();
+      if empty && before > 0 {
+        released_key_li.push(key);
+      }
+      !empty
     });
+    for key in released_key_li {
+      self.wake_key(key);
+    }
   }
 
   /// Whether `session` currently holds `key`.

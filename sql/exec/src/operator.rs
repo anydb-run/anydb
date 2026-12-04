@@ -39,7 +39,7 @@ use crate::{
   context::ExecContext,
   dml::{DeleteExec, InsertExec, MergeExec, UpdateExec},
   error::{Error, Result},
-  eval::{OuterRowCell, SubqueryCell, SysViewHostSpi},
+  eval::{OuterRowCell, SubqueryCell, SysViewHostSpi, eval_row_async},
   expr::{Predicate, ScalarExpr, cmp_datum},
   runtime_filter::{RuntimeFilter, canonical_encode},
   scan::{ScanExec, encode_pk_handle_ordered},
@@ -293,16 +293,30 @@ impl ExecutorMeta for SingleRowExec {
   }
 }
 
-/// Literal rows.
+/// Literal or expression rows.
 pub struct ValuesExec {
   out_ty: Vec<SqlType>,
   row_li: Vec<DataRow>,
+  expr_row_li: Vec<Vec<ScalarExpr>>,
 }
 
 impl ValuesExec {
-  /// Creates the operator.
+  /// Creates the operator from already evaluated rows.
   pub fn new(out_ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Self {
-    Self { out_ty, row_li }
+    Self {
+      out_ty,
+      row_li,
+      expr_row_li: Vec::new(),
+    }
+  }
+
+  /// Creates the operator from scalar expressions evaluated on pull.
+  pub fn from_expr_li(out_ty: Vec<SqlType>, expr_row_li: Vec<Vec<ScalarExpr>>) -> Self {
+    Self {
+      out_ty,
+      row_li: Vec::new(),
+      expr_row_li,
+    }
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
@@ -310,6 +324,18 @@ impl ValuesExec {
     ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
+    if !self.expr_row_li.is_empty() {
+      let expr_row_li = take(&mut self.expr_row_li);
+      let mut row_li = Vec::with_capacity(expr_row_li.len());
+      for expr_row in expr_row_li {
+        let mut out = Vec::with_capacity(expr_row.len());
+        for expr in &expr_row {
+          out.push(eval_row_async(ctx, |ctx| expr.eval_in(&[], ctx)).await?);
+        }
+        row_li.push(out);
+      }
+      return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?));
+    }
     if self.row_li.is_empty() {
       return Ok(None);
     }
@@ -356,7 +382,7 @@ impl FilterExec {
       let row_li = chunk.into_row_li();
       let mut keep = Vec::with_capacity(row_li.len());
       for row in row_li {
-        if self.pred.matches_in(&row, ctx)? {
+        if eval_row_async(ctx, |ctx| self.pred.matches_in(&row, ctx)).await? {
           keep.push(row);
         }
       }
@@ -405,7 +431,7 @@ impl ProjectExec {
     for row in chunk.into_row_li() {
       let mut projected = Vec::with_capacity(self.item_li.len());
       for item in &self.item_li {
-        projected.push(item.eval_in(&row, ctx)?);
+        projected.push(eval_row_async(ctx, |ctx| item.eval_in(&row, ctx)).await?);
       }
       out.push(projected);
     }
@@ -2702,14 +2728,14 @@ impl CorrelatedSubqueryExec {
         }
         match &self.mode {
           CorrelatedMode::Filter(pred) => {
-            if pred.matches_in(&row, ctx)? {
+            if eval_row_async(ctx, |ctx| pred.matches_in(&row, ctx)).await? {
               out_li.push(row);
             }
           }
           CorrelatedMode::Project(expr_li) => {
             let mut proj = Vec::with_capacity(expr_li.len());
             for expr in expr_li {
-              proj.push(expr.eval_in(&row, ctx)?);
+              proj.push(eval_row_async(ctx, |ctx| expr.eval_in(&row, ctx)).await?);
             }
             out_li.push(proj);
           }

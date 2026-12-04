@@ -116,3 +116,110 @@ fn jsonb_nested_array_containment_and_ordering() {
   assert!(one_int.as_ref() > arr.as_ref());
   assert!(scalar_one.as_ref() < arr.as_ref());
 }
+
+#[test]
+fn jsonb_datum_and_mutation_edge_cases() {
+  use anydb_base::{PgNumeric, jsonb_from_datum, jsonb_insert, jsonb_set};
+
+  // Bytea must encode as single-backslash \x<hex> inside JSON string.
+  let bytea_doc = jsonb_from_datum(Datum::Bytea(b"\xde\xad\xbe\xef")).unwrap();
+  assert_eq!(bytea_doc.to_json_string(), r#""\\xdeadbeef""#);
+  let mut text_out = Vec::new();
+  assert!(
+    bytea_doc
+      .as_ref()
+      .navigate_path(&[])
+      .unwrap()
+      .write_text(&mut text_out)
+  );
+  assert_eq!(text_out, b"\\xdeadbeef");
+
+  // Special floats and numerics emit JSON strings without failing sonic_rs.
+  assert_eq!(
+    jsonb_from_datum(Datum::Float8(f64::NAN))
+      .unwrap()
+      .to_json_string(),
+    r#""NaN""#
+  );
+  assert_eq!(
+    jsonb_from_datum(Datum::Float4(f32::INFINITY))
+      .unwrap()
+      .to_json_string(),
+    r#""Infinity""#
+  );
+  assert_eq!(
+    jsonb_from_datum(Datum::Float8(f64::NEG_INFINITY))
+      .unwrap()
+      .to_json_string(),
+    r#""-Infinity""#
+  );
+  assert_eq!(
+    jsonb_from_datum(Datum::Numeric(&PgNumeric::NaN))
+      .unwrap()
+      .to_json_string(),
+    r#""NaN""#
+  );
+
+  // UTF-8 non-ASCII strings must not get mojibake-encoded.
+  let utf8_doc = jsonb_from_datum(Datum::Text("你好é")).unwrap();
+  assert_eq!(utf8_doc.to_json_string(), r#""你好é""#);
+
+  // jsonb_set: empty path returns target unchanged; missing intermediate leaves unchanged.
+  let obj = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
+  let patch = JsonbDoc::from_json_str("2").unwrap();
+  assert_eq!(
+    jsonb_set(obj.as_bytes(), &[], patch.as_bytes(), true)
+      .unwrap()
+      .to_json_string(),
+    r#"{"a":1}"#
+  );
+  assert_eq!(
+    jsonb_set(obj.as_bytes(), &["b", "c"], patch.as_bytes(), true)
+      .unwrap()
+      .to_json_string(),
+    r#"{"a":1}"#
+  );
+
+  // jsonb_set on final array with create_missing = true appends/prepends out-of-bounds.
+  let arr = JsonbDoc::from_json_str("[10,20]").unwrap();
+  assert_eq!(
+    jsonb_set(arr.as_bytes(), &["5"], patch.as_bytes(), true)
+      .unwrap()
+      .to_json_string(),
+    "[10,20,2]"
+  );
+  assert_eq!(
+    jsonb_set(arr.as_bytes(), &["-5"], patch.as_bytes(), true)
+      .unwrap()
+      .to_json_string(),
+    "[2,10,20]"
+  );
+  assert_eq!(
+    jsonb_set(arr.as_bytes(), &["5"], patch.as_bytes(), false)
+      .unwrap()
+      .to_json_string(),
+    "[10,20]"
+  );
+
+  // jsonb_insert rejects replacing an existing key and handles out-of-bounds array indices.
+  let err = jsonb_insert(obj.as_bytes(), &["a"], patch.as_bytes(), false).unwrap_err();
+  assert_eq!(err.sqlstate(), "22023");
+  assert_eq!(
+    jsonb_insert(arr.as_bytes(), &["-5"], patch.as_bytes(), true)
+      .unwrap()
+      .to_json_string(),
+    "[2,10,20]"
+  );
+  assert_eq!(
+    jsonb_insert(arr.as_bytes(), &["2"], patch.as_bytes(), true)
+      .unwrap()
+      .to_json_string(),
+    "[10,20,2]"
+  );
+  assert_eq!(
+    jsonb_insert(arr.as_bytes(), &["2"], patch.as_bytes(), false)
+      .unwrap()
+      .to_json_string(),
+    "[10,20,2]"
+  );
+}

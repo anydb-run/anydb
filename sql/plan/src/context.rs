@@ -24,6 +24,8 @@ pub struct BindContext<D: SqlDialect = PgDialect> {
   pub user_name: LocalHipStr<'static>,
   /// Effective `search_path` without the implicit `pg_catalog`.
   pub search_path: SmallVec<[LocalHipStr<'static>; 4]>,
+  /// Session `TimeZone` GUC used by `AT LOCAL`.
+  pub time_zone: LocalHipStr<'static>,
   /// Explicit opt-in for experimental cross-database reads.
   pub allow_cross_db: bool,
   dialect: PhantomData<D>,
@@ -37,6 +39,7 @@ impl<D: SqlDialect> Clone for BindContext<D> {
       current_db_name: self.current_db_name.clone(),
       user_name: self.user_name.clone(),
       search_path: self.search_path.clone(),
+      time_zone: self.time_zone.clone(),
       allow_cross_db: self.allow_cross_db,
       dialect: PhantomData,
     }
@@ -52,6 +55,7 @@ impl<D: SqlDialect> fmt::Debug for BindContext<D> {
       .field("current_db_name", &self.current_db_name)
       .field("user_name", &self.user_name)
       .field("search_path", &self.search_path)
+      .field("time_zone", &self.time_zone)
       .field("allow_cross_db", &self.allow_cross_db)
       .finish()
   }
@@ -64,6 +68,7 @@ impl<D: SqlDialect> PartialEq for BindContext<D> {
       && self.current_db_name == other.current_db_name
       && self.user_name == other.user_name
       && self.search_path == other.search_path
+      && self.time_zone == other.time_zone
       && self.allow_cross_db == other.allow_cross_db
   }
 }
@@ -82,6 +87,7 @@ impl<D: SqlDialect> BindContext<D> {
       current_db_name: LocalHipStr::from(String::from(db_name)),
       user_name: LocalHipStr::from(String::from(user_name)),
       search_path,
+      time_zone: LocalHipStr::from(String::from("UTC")),
       allow_cross_db: false,
       dialect: PhantomData,
     }
@@ -94,6 +100,13 @@ impl<D: SqlDialect> BindContext<D> {
       path.push(LocalHipStr::from(String::from(*name)));
     }
     self.search_path = path;
+    self
+  }
+
+  /// Sets the session `TimeZone` used by `AT LOCAL`.
+  #[must_use]
+  pub fn with_time_zone(mut self, time_zone: &str) -> Self {
+    self.time_zone = LocalHipStr::from(String::from(time_zone));
     self
   }
 

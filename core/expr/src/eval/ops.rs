@@ -1420,63 +1420,111 @@ pub(crate) fn parse_interval_text(raw: &str) -> Result<PgInterval> {
   Ok(out)
 }
 
+fn parse_clock_segment(segment: &str) -> Result<f64> {
+  if segment.is_empty() || segment.starts_with(['+', '-']) {
+    return Err(Error::InvalidArgument("invalid interval time"));
+  }
+  let value = segment
+    .parse::<f64>()
+    .map_err(|_| Error::InvalidArgument("invalid interval time"))?;
+  if !value.is_finite() {
+    return Err(Error::InvalidArgument("invalid interval time"));
+  }
+  Ok(value)
+}
+
 fn parse_clock_text(text: &str) -> Result<i64> {
-  let parts: Vec<&str> = text.split(':').collect();
-  let (hour, minute, second) = match parts.as_slice() {
-    [hour, minute, second] => (
-      hour.parse::<f64>().unwrap_or(0.0),
-      minute.parse::<f64>().unwrap_or(0.0),
-      second.parse::<f64>().unwrap_or(0.0),
+  let (negative, body) = if let Some(rest) = text.strip_prefix('-') {
+    (true, rest)
+  } else if let Some(rest) = text.strip_prefix('+') {
+    (false, rest)
+  } else {
+    (false, text)
+  };
+  let mut seg_iter = body.split(':');
+  let first = seg_iter
+    .next()
+    .ok_or(Error::InvalidArgument("invalid interval time"))?;
+  let second_opt = seg_iter.next();
+  let third_opt = seg_iter.next();
+  if seg_iter.next().is_some() {
+    return Err(Error::InvalidArgument("invalid interval time"));
+  }
+  let (hour, minute, second) = match (second_opt, third_opt) {
+    (Some(minute), Some(second)) => (
+      parse_clock_segment(first)?,
+      parse_clock_segment(minute)?,
+      parse_clock_segment(second)?,
     ),
-    [minute, second] => (
+    (Some(second), None) => (
       0.0,
-      minute.parse::<f64>().unwrap_or(0.0),
-      second.parse::<f64>().unwrap_or(0.0),
+      parse_clock_segment(first)?,
+      parse_clock_segment(second)?,
     ),
-    [second] => (0.0, 0.0, second.parse::<f64>().unwrap_or(0.0)),
-    _ => return Err(Error::InvalidArgument("invalid interval time")),
+    (None, None) => (0.0, 0.0, parse_clock_segment(first)?),
+    (None, Some(_)) => return Err(Error::InvalidArgument("invalid interval time")),
   };
   let micros = (hour * 3_600.0 + minute * 60.0 + second) * 1_000_000.0;
-  Ok(micros.round() as i64)
+  if !micros.is_finite() {
+    return Err(Error::NumericOutOfRange("interval"));
+  }
+  let rounded = micros.round();
+  if rounded < i64::MIN as f64 || rounded >= -(i64::MIN as f64) {
+    return Err(Error::NumericOutOfRange("interval"));
+  }
+  let val = rounded as i64;
+  if negative {
+    val
+      .checked_neg()
+      .ok_or(Error::NumericOutOfRange("interval"))
+  } else {
+    Ok(val)
+  }
 }
 
 fn accumulate_interval(out: &mut PgInterval, value: f64, unit: &str) -> Result<()> {
-  let unit = unit.trim_end_matches('s').to_ascii_lowercase();
-  let micros = match unit.as_str() {
-    "year" => {
-      out.month = out
-        .month
-        .checked_add((value * 12.0).round() as i32)
-        .ok_or(Error::NumericOutOfRange("interval"))?;
-      return Ok(());
-    }
-    "month" | "mon" => {
-      out.month = out
-        .month
-        .checked_add(value.round() as i32)
-        .ok_or(Error::NumericOutOfRange("interval"))?;
-      return Ok(());
-    }
-    "week" => {
-      out.day = out
-        .day
-        .checked_add((value * 7.0).round() as i32)
-        .ok_or(Error::NumericOutOfRange("interval"))?;
-      return Ok(());
-    }
-    "day" => {
-      out.day = out
-        .day
-        .checked_add(value.round() as i32)
-        .ok_or(Error::NumericOutOfRange("interval"))?;
-      return Ok(());
-    }
-    "hour" | "hr" => value * 3_600_000_000.0,
-    "minute" | "min" => value * 60_000_000.0,
-    "second" | "sec" => value * 1_000_000.0,
-    "millisecond" | "ms" => value * 1_000.0,
-    "microsecond" | "us" => value,
-    _ => return Err(Error::InvalidArgument("unsupported interval unit")),
+  if !value.is_finite() {
+    return Err(Error::InvalidArgument("invalid interval literal"));
+  }
+  let eq = |singular: &str, plural: &str| {
+    unit.eq_ignore_ascii_case(singular) || unit.eq_ignore_ascii_case(plural)
+  };
+  let micros = if eq("year", "years") || eq("yr", "yrs") || unit.eq_ignore_ascii_case("y") {
+    out.month = out
+      .month
+      .checked_add((value * 12.0).round() as i32)
+      .ok_or(Error::NumericOutOfRange("interval"))?;
+    return Ok(());
+  } else if eq("month", "months") || eq("mon", "mons") {
+    out.month = out
+      .month
+      .checked_add(value.round() as i32)
+      .ok_or(Error::NumericOutOfRange("interval"))?;
+    return Ok(());
+  } else if eq("week", "weeks") || unit.eq_ignore_ascii_case("w") {
+    out.day = out
+      .day
+      .checked_add((value * 7.0).round() as i32)
+      .ok_or(Error::NumericOutOfRange("interval"))?;
+    return Ok(());
+  } else if eq("day", "days") || unit.eq_ignore_ascii_case("d") {
+    out.day = out
+      .day
+      .checked_add(value.round() as i32)
+      .ok_or(Error::NumericOutOfRange("interval"))?;
+    return Ok(());
+  } else if eq("hour", "hours") || eq("hr", "hrs") || unit.eq_ignore_ascii_case("h") {
+    value * 3_600_000_000.0
+  } else if eq("minute", "minutes") || eq("min", "mins") || unit.eq_ignore_ascii_case("m") {
+    value * 60_000_000.0
+  } else if eq("second", "seconds") || eq("sec", "secs") || unit.eq_ignore_ascii_case("s") {
+    value * 1_000_000.0
+  } else if eq("millisecond", "milliseconds") || unit.eq_ignore_ascii_case("ms") {
+    value * 1_000.0
+  } else if eq("microsecond", "microseconds") || unit.eq_ignore_ascii_case("us") {
+    value
+  } else {
+    return Err(Error::InvalidArgument("unsupported interval unit"));
   };
   out.micro = out
     .micro

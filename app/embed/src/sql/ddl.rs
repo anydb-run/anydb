@@ -26,8 +26,8 @@ use anydb_pg_binder::{bind_sql, canonical_index_elem, encode_index_expr_raw, ind
 use anydb_pg_err::{
   PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
   SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
-  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
-  SQLSTATE_UNIQUE_VIOLATION,
+  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
+  SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
 };
 use anydb_pg_spi::{PgResult, SessionAuth};
 use anydb_plan::{
@@ -45,7 +45,8 @@ use ihash::{HashSet, hash64};
 use super::{
   clean_ident,
   exec_bridge::{BridgeCtx, execute_query_plan, handle_col, handle_of, internal, store_diag},
-  resolve_type_and_elem,
+  resolve_drop_arg_type, resolve_type_and_elem,
+  util::{has_kw_prefix, split_top_level},
 };
 use crate::{
   engine::{
@@ -56,8 +57,8 @@ use crate::{
   repl_sub::spawn_subscription,
   sql::EmbedTable,
   tier2::{
-    GinSpec, TriggerEvent, TriggerLevel, TriggerSpec, TriggerTiming, build_trigger_spec,
-    sql_routine_from_source,
+    GinSpec, SigArgTy, TriggerEvent, TriggerLevel, TriggerSpec, TriggerTiming, build_trigger_spec,
+    sql_routine_from_source_in,
   },
 };
 
@@ -410,7 +411,9 @@ pub(crate) async fn try_exec_ddl(
         }
         // `LANGUAGE sql` bodies are stored for session execution; `LANGUAGE C`
         // binds native V1 `.so` symbols; PL/pgSQL falls through.
-        CreateObject::Function(def) => exec_create_function(engine, arena, def, sql)?,
+        CreateObject::Function(def) => {
+          exec_create_function(engine, auth, arena, def, sql, &search_li)?
+        }
         CreateObject::Extension(def) => {
           Box::pin(exec_create_extension(ExtCreateArgs {
             engine,
@@ -602,7 +605,7 @@ pub(crate) async fn try_exec_ddl(
         _ => None,
       },
       Stmt::Drop(drop) => {
-        exec_drop(engine, auth, arena, drop, &search_li)?;
+        exec_drop(engine, auth, arena, drop, sql, &search_li)?;
         let tag = match drop.kind {
           DropKind::Tenant => "DROP TENANT",
           DropKind::Database => "DROP DATABASE",
@@ -615,6 +618,13 @@ pub(crate) async fn try_exec_ddl(
           DropKind::Type => "DROP TYPE",
           DropKind::Policy => "DROP POLICY",
           DropKind::Trigger => "DROP TRIGGER",
+          DropKind::Function => {
+            if has_kw_prefix(sql, &["DROP", "PROCEDURE"]) {
+              "DROP PROCEDURE"
+            } else {
+              "DROP FUNCTION"
+            }
+          }
           DropKind::Publication => "DROP PUBLICATION",
           DropKind::Subscription => "DROP SUBSCRIPTION",
           DropKind::Role => "DROP ROLE",
@@ -2707,6 +2717,7 @@ fn exec_drop(
   auth: &SessionAuth,
   arena: &AstArena<'_>,
   drop: &anydb_parser::DropStmt,
+  sql: &str,
   search_li: &[String],
 ) -> PgResult<()> {
   let part_li: Vec<Vec<String>> = arena
@@ -2929,6 +2940,9 @@ fn exec_drop(
         }
         None => {}
       }
+    }
+    DropKind::Function => {
+      exec_drop_function(engine, arena, drop, sql)?;
     }
     DropKind::Extension => {
       let mut reg = engine.plugin_reg.borrow_mut();
@@ -3842,19 +3856,82 @@ fn expr_unquoted_text(
   )
 }
 
+fn default_routine_schema(engine: &EngineCtx, auth: &SessionAuth, search_li: &[String]) -> String {
+  let dir = engine.dir.borrow();
+  for entry in search_li {
+    let candidate = if entry == "$user" {
+      auth.role_name.as_str()
+    } else {
+      entry.as_str()
+    };
+    if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate) {
+      return schema.name.as_str().to_owned();
+    }
+  }
+  String::from("public")
+}
+
+fn parse_drop_func_sig(raw: &str) -> Option<Vec<SigArgTy>> {
+  let open = raw.find('(')?;
+  let close = raw.rfind(')')?;
+  if close <= open {
+    return None;
+  }
+  let inner = raw[open + 1..close].trim();
+  if inner.is_empty() {
+    return Some(Vec::new());
+  }
+  let mut out = Vec::new();
+  for part in split_top_level(inner, ',') {
+    if let Some(sig) = resolve_drop_arg_type(part) {
+      out.push(sig);
+    }
+  }
+  Some(out)
+}
+
+pub(crate) fn exec_drop_function(
+  engine: &EngineCtx,
+  arena: &AstArena<'_>,
+  drop: &anydb_parser::DropStmt,
+  sql: &str,
+) -> PgResult<()> {
+  for &id in arena.list_slice(drop.name_li) {
+    let parts = node_id_parts(arena, id);
+    let schema = (parts.len() >= 2).then(|| parts[parts.len() - 2].as_str());
+    let name = parts.last().map(String::as_str).unwrap_or_default();
+    let raw = match arena.node(id) {
+      Node::Name { span, .. } => span.slice(sql),
+      _ => name,
+    };
+    let arg_sig = parse_drop_func_sig(raw);
+    let dropped = engine
+      .tier2
+      .drop_function_sig(schema, name, arg_sig.as_deref())
+      .map_err(|err| PgDiag::new("42725", err))?;
+    if !dropped && !drop.if_exists {
+      return Err(PgDiag::new(
+        SQLSTATE_UNDEFINED_FUNCTION,
+        format!("function {raw} does not exist"),
+      ));
+    }
+  }
+  Ok(())
+}
+
 fn exec_create_function(
   engine: &EngineCtx,
+  auth: &SessionAuth,
   arena: &AstArena<'_>,
   def: &FunctionDef,
   sql: &str,
+  search_li: &[String],
 ) -> PgResult<Option<String>> {
-  let Some(routine) = sql_routine_from_source(sql) else {
+  let default_schema = default_routine_schema(engine, auth, search_li);
+  let Some(routine) = sql_routine_from_source_in(sql, &default_schema) else {
     return exec_create_c_function(engine, arena, def, sql);
   };
-  let replace = sql
-    .trim_start()
-    .get(..18)
-    .is_some_and(|head| head.eq_ignore_ascii_case("CREATE OR REPLACE "));
+  let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
   engine
     .tier2
     .register_sql_function(routine, replace)

@@ -16,7 +16,7 @@ use anydb_plan::{
     SubqueryRef, WindowFrame, WindowFunc, WindowItem,
   },
 };
-use anydb_plugin_spi::PluginOpDef;
+use anydb_plugin_spi::{PluginFuncDef, PluginOpDef};
 use phf::phf_map;
 
 use super::{Binder, name_text, select::common_type};
@@ -278,16 +278,26 @@ impl<C: CatalogView> Binder<'_, C> {
     expr: ExprAstId,
     zone: Option<ExprAstId>,
   ) -> Result<ExprId> {
-    let value = self.bind_expr(arena, expr)?;
-    let value_ty = self.ty_of(value);
-    let value = self.cast_expr(value, SqlType::TimestampTz, CastContext::Implicit)?;
+    let raw_value = self.bind_expr(arena, expr)?;
+    let value_ty = self.ty_of(raw_value);
+    let (value, func_id, result_ty) = if value_ty.sql_type == SqlType::TimestampTz {
+      (raw_value, FuncId::Timezone, SqlType::Timestamp)
+    } else {
+      let cast = self.cast_expr(raw_value, SqlType::Timestamp, CastContext::Implicit)?;
+      (cast, FuncId::TimestampToTz, SqlType::TimestampTz)
+    };
     let zone = match zone {
       Some(zone) => {
         let zone = self.bind_expr(arena, zone)?;
         self.cast_expr(zone, SqlType::Text, CastContext::Assignment)?
       }
       None => {
-        let slot = self.make_slot(Slot::Literal(BoundValue::Text(String::from("UTC"))))?;
+        let tz = if self.ctx.time_zone.is_empty() {
+          String::from("UTC")
+        } else {
+          self.ctx.time_zone.as_str().to_owned()
+        };
+        let slot = self.make_slot(Slot::Literal(BoundValue::Text(tz)))?;
         self.make_expr(
           ExprNode::Param(slot),
           ExprTy {
@@ -297,26 +307,22 @@ impl<C: CatalogView> Binder<'_, C> {
         )?
       }
     };
+    let zone_nullable = self.ty_of(zone).nullable;
     let start = self.plan.expr_arg_li.len();
     self.plan.expr_arg_li.push(zone);
     self.plan.expr_arg_li.push(value);
     let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
-    let result_ty = if value_ty.sql_type == SqlType::TimestampTz {
-      SqlType::Timestamp
-    } else {
-      SqlType::TimestampTz
-    };
     let node = self.make_expr(
       ExprNode::FuncCall {
-        id: FuncId::Timezone,
+        id: func_id,
         arg_li,
       },
       ExprTy {
         sql_type: result_ty,
-        nullable: value_ty.nullable,
+        nullable: value_ty.nullable || zone_nullable,
       },
     )?;
-    self.canonicalize(node, "pg_catalog.timezone")?;
+    self.canonicalize(node, &format!("pg_catalog.{}", func_id.sql_name()))?;
     Ok(node)
   }
 
@@ -352,7 +358,7 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     let lower = lower.ok_or(Error::Unsupported("empty subscript"))?;
     let key = self.bind_expr(arena, lower)?;
-    if base_ty == SqlType::Jsonb {
+    if matches!(base_ty, SqlType::Jsonb | SqlType::Json) {
       let key = self.cast_expr(key, SqlType::Text, CastContext::Assignment)?;
       let start = self.plan.expr_arg_li.len();
       self.plan.expr_arg_li.push(base);
@@ -1490,31 +1496,47 @@ impl<C: CatalogView> Binder<'_, C> {
       .last()
       .map(|name| name.to_ascii_lowercase())
       .unwrap_or_default();
-    if name_li.len() > 1 {
-      let schema = name_li.get(name_li.len() - 2).copied().unwrap_or_default();
-      if name_li.len() > 2
-        || (!schema.eq_ignore_ascii_case("pg_catalog") && !schema.eq_ignore_ascii_case("public"))
-      {
-        return Err(Error::UndefinedFunction {
-          name: name_li.join("."),
-          arg_li: self.arg_name_li(arena, arg_li),
-        });
-      }
+    let schema_name = if name_li.len() == 2 {
+      Some(name_li[0].to_ascii_lowercase())
+    } else {
+      None
+    };
+    if name_li.len() > 2 {
+      return Err(Error::UndefinedFunction {
+        name: name_li.join("."),
+        arg_li: self.arg_name_li(arena, arg_li),
+      });
     }
+    if let Some(schema) = &schema_name
+      && !schema.eq_ignore_ascii_case("pg_catalog")
+      && !schema.eq_ignore_ascii_case("public")
+      && self
+        .catalog
+        .schema_by_name(self.ctx.db_id, schema)
+        .is_none()
+    {
+      return Err(Error::UndefinedFunction {
+        name: name_li.join("."),
+        arg_li: self.arg_name_li(arena, arg_li),
+      });
+    }
+    let allow_builtin = schema_name
+      .as_deref()
+      .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("public"));
     if let Some(over) = modifier.over {
       return self.bind_window(arena, &func_name, arg_li, modifier, over);
     }
-    if func_name == "coalesce" {
+    if allow_builtin && func_name == "coalesce" {
       return self.bind_coalesce(arena, arg_li);
     }
-    if func_name == "nullif" {
+    if allow_builtin && func_name == "nullif" {
       return self.bind_nullif(arena, arg_li);
     }
-    if let Some(func) = AggFunc::from_name(&func_name) {
+    if allow_builtin && let Some(func) = AggFunc::from_name(&func_name) {
       return self.bind_aggregate(arena, func, arg_li, modifier);
     }
-    if let Some(func) = FuncId::from_name(&func_name) {
-      let signature = func.signature();
+    if allow_builtin && let Some(mut func) = FuncId::from_name(&func_name) {
+      let mut signature = func.signature();
       let mut arg_id_li = Vec::new();
       for &item_id in arena.list_slice(arg_li) {
         match arena.node(item_id) {
@@ -1534,6 +1556,20 @@ impl<C: CatalogView> Binder<'_, C> {
           name: func_name,
           arg_li,
         });
+      }
+      if func == FuncId::DateBin
+        && arg_id_li.len() >= 3
+        && self.ty_of(arg_id_li[1]).sql_type == SqlType::Timestamp
+        && self.ty_of(arg_id_li[2]).sql_type != SqlType::TimestampTz
+      {
+        func = FuncId::DateBinTs;
+        signature = func.signature();
+      } else if func == FuncId::Timezone
+        && arg_id_li.len() == 2
+        && self.ty_of(arg_id_li[1]).sql_type == SqlType::Timestamp
+      {
+        func = FuncId::TimestampToTz;
+        signature = func.signature();
       }
       match func {
         FuncId::Abs => {
@@ -1624,10 +1660,19 @@ impl<C: CatalogView> Binder<'_, C> {
         _ => {}
       }
     }
-    let Some(plugin_fn) = self.catalog.plugin_func(&func_name, arg_id_li.len()) else {
+    let arg_ty_li: Vec<SqlType> = arg_id_li
+      .iter()
+      .map(|expr| self.ty_of(*expr).sql_type)
+      .collect();
+    let Some(plugin_fn) = self.resolve_plugin_func(schema_name.as_deref(), &func_name, &arg_ty_li)
+    else {
       let arg_str = self.arg_name_li(arena, arg_li);
       return Err(Error::UndefinedFunction {
-        name: func_name,
+        name: if schema_name.is_some() {
+          name_li.join(".")
+        } else {
+          func_name
+        },
         arg_li: arg_str,
       });
     };
@@ -1670,6 +1715,35 @@ impl<C: CatalogView> Binder<'_, C> {
     )?;
     self.canonicalize(node, &plugin_fn.name)?;
     Ok(node)
+  }
+
+  /// Resolves a plugin or user SQL function respecting `schema` and `search_path`.
+  pub(crate) fn resolve_plugin_func(
+    &self,
+    schema: Option<&str>,
+    name: &str,
+    arg_ty_li: &[SqlType],
+  ) -> Option<PluginFuncDef> {
+    if let Some(schema) = schema {
+      return self
+        .catalog
+        .resolve_plugin_func(Some(schema), name, arg_ty_li);
+    }
+    for entry in &self.ctx.search_path {
+      let raw = entry.as_str();
+      let candidate = if raw == "\"$user\"" || raw == "$user" {
+        self.ctx.user_name.as_str()
+      } else {
+        raw
+      };
+      if let Some(found) = self
+        .catalog
+        .resolve_plugin_func(Some(candidate), name, arg_ty_li)
+      {
+        return Some(found);
+      }
+    }
+    self.catalog.resolve_plugin_func(None, name, arg_ty_li)
   }
 
   fn bind_coalesce(&mut self, arena: &AstArena<'_>, arg_li: NodeList) -> Result<ExprId> {
@@ -1938,12 +2012,33 @@ impl<C: CatalogView> Binder<'_, C> {
           });
         }
       }
-      WindowFunc::Aggregate(_) => {
-        if arg_cnt > 1 {
+      WindowFunc::Aggregate(agg) => {
+        let (min_arg, max_arg) = match agg {
+          AggFunc::Count => (0, 1),
+          AggFunc::StringAgg | AggFunc::JsonbObjectAgg => (2, 2),
+          _ => (1, 1),
+        };
+        if arg_cnt < min_arg || arg_cnt > max_arg {
           return Err(Error::UndefinedFunction {
             name: String::from(func_name),
             arg_li: self.arg_name_li(arena, arg_li),
           });
+        }
+        match agg {
+          AggFunc::StringAgg => {
+            if let Some(first) = arg.as_mut() {
+              *first = self.cast_expr(*first, SqlType::Text, CastContext::Assignment)?;
+            }
+            if let Some(second) = offset.as_mut() {
+              *second = self.cast_expr(*second, SqlType::Text, CastContext::Assignment)?;
+            }
+          }
+          AggFunc::JsonbObjectAgg => {
+            if let Some(first) = arg.as_mut() {
+              *first = self.cast_expr(*first, SqlType::Text, CastContext::Assignment)?;
+            }
+          }
+          _ => {}
         }
       }
     }
@@ -1969,6 +2064,7 @@ impl<C: CatalogView> Binder<'_, C> {
           .map(|expr| self.ty_of(expr).sql_type)
           .unwrap_or(SqlType::Numeric),
         AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
+        AggFunc::StringAgg => SqlType::Text,
         AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
         _ => arg
           .map(|expr| self.ty_of(expr).sql_type)
@@ -2294,6 +2390,18 @@ fn sys_func_arg_target(func_id: FuncId, index: usize, arg_cnt: usize) -> Option<
         Some(SqlType::AnyElement)
       }
     }
+    (
+      FuncId::PgAdvisoryLock
+      | FuncId::PgTryAdvisoryLock
+      | FuncId::PgAdvisoryUnlock
+      | FuncId::PgAdvisoryXactLock
+      | FuncId::PgTryAdvisoryXactLock,
+      _,
+    ) => Some(if arg_cnt == 2 {
+      SqlType::Int4
+    } else {
+      SqlType::Int8
+    }),
     _ => func_id.signature().arg_li.get(index).copied(),
   }
 }

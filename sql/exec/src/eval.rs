@@ -5,7 +5,7 @@
 //! into a parameter lane, so the shared scalar kernel can evaluate the rest of
 //! the expression without knowing about aggregates, windows or subqueries.
 
-use core::{cell::RefCell, fmt, str::FromStr};
+use core::{cell::RefCell, fmt, future::Future, str::FromStr};
 use std::rc::Rc;
 
 use anydb_base::{
@@ -14,11 +14,11 @@ use anydb_base::{
 use anydb_expr::{
   EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, RegexStore, cast_datum, eval_row,
 };
-use anydb_plan::{BoundValue, PlanRef, Slot};
+use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
 use anydb_plugin_spi::{
   PluginCallCtx, PluginFuncDef, PluginRegistry, PluginSqlResult, Result as PluginResult, plugin_err,
 };
-use anydb_sql_dialect::{NoopSysViewProvider, SysViewProviderSpi};
+use anydb_sql_dialect::{NoopSysViewProvider, SqlDialect, SysViewProviderSpi};
 use bigdecimal::BigDecimal;
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
@@ -26,6 +26,7 @@ use smallvec::SmallVec;
 use crate::{
   builtin::eval_builtin,
   chunk::DataRow,
+  context::ExecContext,
   error::{Error, Result},
 };
 
@@ -51,6 +52,11 @@ pub trait SysViewHostSpi: SysViewProviderSpi {
   /// `attrelid` carries the `pg_attribute.attrelid = $1` point predicate the
   /// planner pushed into the scan, if any.
   fn scan_row_li(&self, oid: u32, attrelid: Option<u32>) -> Result<Vec<DataRow>>;
+
+  /// Waits until any contended advisory lock changes state.
+  fn wait_advisory(&self) -> impl Future<Output = Result<()>> {
+    async { Ok(()) }
+  }
 }
 
 impl SysViewHostSpi for NoopSysViewProvider {
@@ -198,6 +204,11 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
   /// Reads one session setting.
   pub fn setting(&self, name: &str) -> Option<String> {
     self.provider.setting(name)
+  }
+
+  /// Waits until any contended advisory lock changes state.
+  pub fn wait_advisory(&self) -> impl Future<Output = Result<()>> {
+    self.provider.wait_advisory()
   }
 }
 
@@ -1357,4 +1368,46 @@ pub fn predicate_holds_env<'a, P: SysViewHostSpi>(
   env: EvalEnv<'a, P>,
 ) -> Result<bool> {
   Ok(eval_bool_env(plan, expr, row, slot, env)?.unwrap_or(false))
+}
+
+/// Runs one row-level evaluation closure inside an async operator,
+/// cooperatively waiting whenever [`Error::AdvisoryLockWait`] is returned.
+pub async fn eval_row_async<D: SqlDialect, P: SysViewHostSpi, T>(
+  ctx: &mut ExecContext<D, P>,
+  mut eval_fn: impl FnMut(&ExecContext<D, P>) -> Result<T>,
+) -> Result<T> {
+  loop {
+    ctx.checkpoint().await?;
+    match eval_fn(ctx) {
+      Ok(value) => return Ok(value),
+      Err(Error::AdvisoryLockWait) => {
+        let Some(host) = ctx.sys_host.clone() else {
+          return Err(Error::AdvisoryLockWait);
+        };
+        ctx.race(host.wait_advisory()).await??;
+      }
+      Err(err) => return Err(err),
+    }
+  }
+}
+
+/// Evaluates one plan expression inside an async operator, cooperatively
+/// waiting whenever [`Error::AdvisoryLockWait`] is returned.
+pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi>(
+  plan: &PlanIr,
+  expr: ExprId,
+  row: &[OwnedDatum],
+  slot: &SlotValue,
+  scratch: &mut EvalScratch,
+  ctx: &mut ExecContext<D, P>,
+) -> Result<OwnedDatum> {
+  eval_row_async(ctx, |ctx| {
+    let plan_ref = PlanIr::as_ref(plan);
+    let env = EvalEnv {
+      host: ctx.sys_host.as_deref(),
+      policy: ctx.policy(),
+    };
+    eval_expr_with_env(&plan_ref, expr, row, slot, scratch, env)
+  })
+  .await
 }

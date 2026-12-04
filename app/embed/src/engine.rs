@@ -18,6 +18,7 @@ use anydb_catalog::{
 };
 use anydb_ddl::GcQueue;
 use anydb_exec::{AutoIdCache, ExecContext};
+use anydb_expr::{CastContext, can_cast};
 use anydb_grpc::GrpcCompression as WireCompression;
 use anydb_kv::{
   CoprClient, KeyspaceCodec, KvBackend, KvResult, LocalRegionCache, MockCluster, MockTiKvClient,
@@ -43,7 +44,7 @@ use crate::{
   plugin_host::EmbedPluginHost,
   repl::EmbedReplBackend,
   sql::EmbedTable,
-  tier2::Tier2State,
+  tier2::{SqlRoutine, Tier2State},
   usage::UsageFlushMsg,
 };
 
@@ -1500,6 +1501,7 @@ impl EngineCtx {
       enum_li,
       role_member_li: Vec::new(),
       plugin_reg: Some(Rc::clone(&self.plugin_reg)),
+      sql_func_li: self.tier2.sql_function_li(),
     }
   }
 
@@ -1776,6 +1778,7 @@ pub(crate) struct EmbedCatalog {
   pub enum_li: Vec<EnumTypeMeta>,
   pub role_member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
   pub plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
+  pub sql_func_li: Vec<SqlRoutine>,
 }
 
 impl CatalogView for EmbedCatalog {
@@ -1845,10 +1848,74 @@ impl CatalogView for EmbedCatalog {
   }
 
   fn plugin_func(&self, name: &str, arg_cnt: usize) -> Option<PluginFuncDef> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(routine) = self
+      .sql_func_li
+      .iter()
+      .find(|r| r.name == lower && r.arg_ty_li.len() == arg_cnt && r.schema == "public")
+      .or_else(|| {
+        self
+          .sql_func_li
+          .iter()
+          .find(|r| r.name == lower && r.arg_ty_li.len() == arg_cnt)
+      })
+    {
+      return Some(routine.to_plugin_def());
+    }
     self
       .plugin_reg
       .as_ref()
       .and_then(|reg| reg.borrow().resolve_func(name, arg_cnt).cloned())
+  }
+
+  fn resolve_plugin_func(
+    &self,
+    schema: Option<&str>,
+    name: &str,
+    arg_ty_li: &[SqlType],
+  ) -> Option<PluginFuncDef> {
+    let lower = name.to_ascii_lowercase();
+    let mut best: Option<(u32, &SqlRoutine)> = None;
+    for routine in &self.sql_func_li {
+      if routine.name != lower || routine.arg_ty_li.len() != arg_ty_li.len() {
+        continue;
+      }
+      if let Some(target_schema) = schema
+        && !routine.schema.eq_ignore_ascii_case(target_schema)
+      {
+        continue;
+      }
+      let Some(mut score) = overload_match_score(arg_ty_li, &routine.arg_ty_li) else {
+        continue;
+      };
+      if schema.is_none() && routine.schema != "public" {
+        score = score.saturating_add(1);
+      }
+      if best.is_none_or(|(best_score, _)| score < best_score) {
+        best = Some((score, routine));
+      }
+    }
+    if let Some((_, routine)) = best {
+      return Some(routine.to_plugin_def());
+    }
+    if let Some(target_schema) = schema
+      && !target_schema.eq_ignore_ascii_case("public")
+      && !target_schema.eq_ignore_ascii_case("pg_catalog")
+      && let Some(reg) = &self.plugin_reg
+    {
+      let reg_ref = reg.borrow();
+      let in_ext_schema = reg_ref.installed_li().into_iter().any(|ext| {
+        ext.schema.eq_ignore_ascii_case(target_schema)
+          && ext.func_name_li.iter().any(|f| f == &lower)
+      });
+      if !in_ext_schema {
+        return None;
+      }
+    }
+    self
+      .plugin_reg
+      .as_ref()
+      .and_then(|reg| reg.borrow().resolve_func(name, arg_ty_li.len()).cloned())
   }
 
   fn plugin_op(
@@ -1869,6 +1936,35 @@ impl CatalogView for EmbedCatalog {
       .as_ref()
       .and_then(|reg| reg.borrow().resolve_type(name).cloned())
   }
+}
+
+fn overload_match_score(actual_li: &[SqlType], target_li: &[SqlType]) -> Option<u32> {
+  let mut score = 0_u32;
+  for (&actual, &target) in actual_li.iter().zip(target_li) {
+    if actual == target {
+      continue;
+    }
+    if actual == SqlType::Unknown {
+      score = score.saturating_add(2);
+    } else if matches!(
+      target,
+      SqlType::Any | SqlType::AnyArray | SqlType::AnyElement | SqlType::AnyNonArray
+    ) {
+      score = score.saturating_add(4);
+    } else if can_cast(actual, target, CastContext::Implicit) {
+      let step = if actual.is_integer() && target.is_integer() {
+        6
+      } else if actual.is_numeric() && target.is_numeric() {
+        8
+      } else {
+        12
+      };
+      score = score.saturating_add(step);
+    } else {
+      return None;
+    }
+  }
+  Some(score)
 }
 
 /// Derives a stable non-zero identifier from a namespace and a name.

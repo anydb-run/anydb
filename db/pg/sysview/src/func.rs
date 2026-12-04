@@ -25,7 +25,7 @@ use crate::{
   oid::snapshot_oid_map,
   relation::{INFORMATION_SCHEMA, PG_CATALOG, relation_in},
   scan::{SysContext, effective_index_li},
-  source::MetaSource,
+  source::{MetaSource, schema_pg_oid},
   usage,
 };
 
@@ -418,6 +418,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       "pg_advisory_xact_lock" => self.advisory(arg_li, true, true),
       "pg_try_advisory_xact_lock" => self.advisory(arg_li, true, false),
       "pg_advisory_unlock" => {
+        if arg_li.iter().any(|val| matches!(val, FuncValue::Null)) {
+          return Ok(FuncValue::Null);
+        }
         let key = self.advisory_key("pg_advisory_unlock", arg_li)?;
         let table = self.advisory_table("pg_advisory_unlock")?;
         let session = self.advisory_session();
@@ -425,7 +428,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       }
       "pg_advisory_unlock_all" => {
         let table = self.advisory_table("pg_advisory_unlock_all")?;
-        table.borrow_mut().release_all(self.advisory_session());
+        table.borrow_mut().release_session(self.advisory_session());
         Ok(FuncValue::Bool(true))
       }
       _ => Err(Error::NotFound(format!("function {name}"))),
@@ -494,33 +497,89 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     None
   }
 
-  /// Builds a function descriptor from the static `pg_proc` dictionary.
+  /// Builds a function descriptor from `pg_proc` dictionary or registered user routines.
   fn function_meta(&self, oid: u32) -> Result<FunctionMeta> {
-    let row = dict::proc_by_oid(oid).ok_or_else(|| Error::NotFound(format!("function {oid}")))?;
-    let arg_li = row
-      .arg_li
+    if let Some(row) = dict::proc_by_oid(oid) {
+      let arg_li = row
+        .arg_li
+        .iter()
+        .map(|arg_oid| FunctionArgMeta {
+          mode: ArgMode::In,
+          name: None,
+          sql_type: SqlType::from_oid(Oid(*arg_oid)).unwrap_or(SqlType::Unknown),
+          typmod: -1,
+          default_expr: None,
+        })
+        .collect();
+      return Ok(FunctionMeta {
+        schema: String::from("pg_catalog"),
+        name: String::from(row.name),
+        arg_li,
+        return_type: SqlType::from_oid(Oid(row.rettype)).unwrap_or(SqlType::Unknown),
+        language: if row.lang == 13 {
+          String::from("c")
+        } else {
+          String::from("internal")
+        },
+        body: String::from(row.src),
+        expression_body: false,
+      });
+    }
+    let routine = self
+      .source
+      .routine_li()
+      .into_iter()
+      .find(|r| r.oid == oid)
+      .ok_or_else(|| Error::NotFound(format!("function {oid}")))?;
+    let schema = self.routine_schema_name(routine.namespace_oid);
+    let language = dict::LANGUAGE_LI
       .iter()
-      .map(|arg_oid| FunctionArgMeta {
+      .find(|lang| lang.oid == routine.lang)
+      .map_or_else(|| String::from("sql"), |lang| String::from(lang.name));
+    let arg_li = routine
+      .arg_ty_li
+      .iter()
+      .enumerate()
+      .map(|(idx, arg_oid)| FunctionArgMeta {
         mode: ArgMode::In,
-        name: None,
-        sql_type: SqlType::from_oid(Oid(*arg_oid)).unwrap_or(SqlType::Unknown),
+        name: routine
+          .arg_name_li
+          .get(idx)
+          .filter(|n| !n.is_empty())
+          .cloned(),
+        sql_type: oid_to_sql_type(*arg_oid),
         typmod: -1,
         default_expr: None,
       })
       .collect();
     Ok(FunctionMeta {
-      schema: String::from("pg_catalog"),
-      name: String::from(row.name),
+      schema,
+      name: routine.name,
       arg_li,
-      return_type: SqlType::from_oid(Oid(row.rettype)).unwrap_or(SqlType::Unknown),
-      language: if row.lang == 13 {
-        String::from("c")
-      } else {
-        String::from("internal")
-      },
-      body: String::from(row.src),
+      return_type: oid_to_sql_type(routine.rettype),
+      language,
+      body: routine.src,
       expression_body: false,
     })
+  }
+
+  fn routine_schema_name(&self, namespace_oid: u32) -> String {
+    if namespace_oid == 11 {
+      return String::from(PG_CATALOG);
+    }
+    if namespace_oid == 0 || namespace_oid == 2_200 {
+      return String::from("public");
+    }
+    for (tenant, db) in self.ctx.scope_li(self.source) {
+      let mut index = 0;
+      while let Some(schema) = self.source.schema_at(tenant, db, index) {
+        if schema_pg_oid(schema.schema_id) == namespace_oid {
+          return schema.name.to_string();
+        }
+        index += 1;
+      }
+    }
+    String::from("public")
   }
 
   /// Resolves a table by OID and returns its storage size.
@@ -822,12 +881,32 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 
   fn advisory(&self, arg_li: &[FuncValue], xact: bool, blocking: bool) -> Result<FuncValue> {
-    let key = self.advisory_key("pg_advisory_lock", arg_li)?;
-    let table = self.advisory_table("pg_advisory_lock")?;
-    let granted = table
-      .borrow_mut()
-      .acquire(self.advisory_session(), key, xact, blocking)?;
-    Ok(FuncValue::Bool(granted))
+    let fn_name = match (xact, blocking) {
+      (false, true) => "pg_advisory_lock",
+      (false, false) => "pg_try_advisory_lock",
+      (true, true) => "pg_advisory_xact_lock",
+      (true, false) => "pg_try_advisory_xact_lock",
+    };
+    if arg_li.iter().any(|val| matches!(val, FuncValue::Null)) {
+      return Ok(FuncValue::Null);
+    }
+    let key = self.advisory_key(fn_name, arg_li)?;
+    let table = self.advisory_table(fn_name)?;
+    let mut state = table.borrow_mut();
+    match state.acquire(self.advisory_session(), key, xact, blocking) {
+      Ok(granted) => {
+        if blocking {
+          Ok(FuncValue::Null)
+        } else {
+          Ok(FuncValue::Bool(granted))
+        }
+      }
+      Err(err @ Error::LockNotAvailable(_)) => {
+        *self.ctx.advisory_wait.borrow_mut() = Some(state.notify_for(key));
+        Err(err)
+      }
+      Err(err) => Err(err),
+    }
   }
 
   fn int_arg(&self, arg_li: &[FuncValue], index: usize, function: &str) -> Result<i64> {
@@ -854,4 +933,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         reason: "argument is not text",
       })
   }
+}
+
+fn oid_to_sql_type(oid: u32) -> SqlType {
+  SqlType::from_oid(Oid(oid))
+    .or_else(|| SqlType::element_type(Oid(oid)).map(|_| SqlType::AnyArray))
+    .unwrap_or(SqlType::Unknown)
 }

@@ -114,7 +114,8 @@ func_table! {
   DatePart => "date_part", [SqlType::Text, SqlType::TimestampTz], SqlType::Float8, false;
   Extract => "extract", [SqlType::Text, SqlType::TimestampTz], SqlType::Float8, false;
   Age => "age", [SqlType::TimestampTz], SqlType::Text, false;
-  Timezone => "timezone", [SqlType::Text, SqlType::TimestampTz], SqlType::TimestampTz, false;
+  Timezone => "timezone", [SqlType::Text, SqlType::TimestampTz], SqlType::Timestamp, false;
+  TimestampToTz => "timestamp_to_tz", [SqlType::Text, SqlType::Timestamp], SqlType::TimestampTz, false;
   UuidV4 => "uuidv4", [], SqlType::Uuid, false;
   UuidV7 => "uuidv7", [], SqlType::Uuid, false;
   GenRandomUuid => "gen_random_uuid", [], SqlType::Uuid, false;
@@ -141,6 +142,7 @@ func_table! {
   ArrayRemove => "array_remove", [SqlType::AnyArray, SqlType::AnyElement], SqlType::AnyArray, false;
   WidthBucket => "width_bucket", [SqlType::AnyElement, SqlType::AnyElement], SqlType::Int4, true;
   DateBin => "date_bin", [SqlType::AnyElement, SqlType::TimestampTz, SqlType::TimestampTz], SqlType::TimestampTz, false;
+  DateBinTs => "date_bin_ts", [SqlType::AnyElement, SqlType::Timestamp, SqlType::Timestamp], SqlType::Timestamp, false;
   ArrayLength => "array_length", [SqlType::AnyArray, SqlType::Int4], SqlType::Int4, false;
   Cardinality => "cardinality", [SqlType::AnyArray], SqlType::Int4, false;
   ArrayContains => "array_contains", [SqlType::AnyArray, SqlType::AnyArray], SqlType::Bool, false;
@@ -234,11 +236,11 @@ func_table! {
   HasSequencePrivilege => "has_sequence_privilege", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
   PgHasRole => "pg_has_role", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
   PgRelationIsPublishable => "pg_relation_is_publishable", [SqlType::Oid], SqlType::Bool, false;
-  PgAdvisoryLock => "pg_advisory_lock", [SqlType::Int8], SqlType::Bool, true;
+  PgAdvisoryLock => "pg_advisory_lock", [SqlType::Int8], SqlType::Void, true;
   PgTryAdvisoryLock => "pg_try_advisory_lock", [SqlType::Int8], SqlType::Bool, true;
   PgAdvisoryUnlock => "pg_advisory_unlock", [SqlType::Int8], SqlType::Bool, true;
   PgAdvisoryUnlockAll => "pg_advisory_unlock_all", [], SqlType::Bool, false;
-  PgAdvisoryXactLock => "pg_advisory_xact_lock", [SqlType::Int8], SqlType::Bool, true;
+  PgAdvisoryXactLock => "pg_advisory_xact_lock", [SqlType::Int8], SqlType::Void, true;
   PgTryAdvisoryXactLock => "pg_try_advisory_xact_lock", [SqlType::Int8], SqlType::Bool, true;
   ExtFunc => "__ext_func", [], SqlType::AnyElement, true;
 }

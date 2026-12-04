@@ -3,8 +3,8 @@
 use core::str::from_utf8;
 
 use anydb_base::{
-  Datum, JsonbDoc, JsonbRef, jsonb_build_array, jsonb_build_object, jsonb_from_datum, jsonb_insert,
-  jsonb_set, jsonb_strip_nulls,
+  Datum, Error as AnydbBaseError, JsonbDoc, JsonbRef, jsonb_build_array, jsonb_build_object,
+  jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
 };
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 
@@ -356,16 +356,26 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
       let raw = jsonb_bytes(target)?;
       let patch = jsonb_bytes(value)?;
       let path_li = path_segment_li(path)?;
-      let flag = arg_li.get(3).and_then(|datum| match datum {
-        Datum::Bool(flag) => Some(*flag),
-        _ => None,
-      });
+      let flag = match arg_li.get(3).copied() {
+        None => id == FuncId::JsonbSet,
+        Some(Datum::Null) => return Ok(Datum::Null),
+        Some(Datum::Bool(flag)) => flag,
+        Some(other) => {
+          return Err(Error::TypeMismatch {
+            expected: "bool",
+            actual: super::ops::type_name(other),
+          });
+        }
+      };
       let doc = if id == FuncId::JsonbSet {
-        jsonb_set(raw, &path_li, patch, flag.unwrap_or(true))
+        jsonb_set(raw, &path_li, patch, flag)
       } else {
-        jsonb_insert(raw, &path_li, patch, flag.unwrap_or(false))
+        jsonb_insert(raw, &path_li, patch, flag)
       }
-      .map_err(|_| Error::Json("cannot mutate jsonb document"))?;
+      .map_err(|err| match err {
+        AnydbBaseError::KeyRange(msg) | AnydbBaseError::Scope(msg) => Error::InvalidArgument(msg),
+        _ => Error::Json("cannot mutate jsonb document"),
+      })?;
       Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
     }
     _ => Err(Error::InvalidArgument("not a jsonb constructor")),

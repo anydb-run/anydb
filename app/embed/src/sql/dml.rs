@@ -7,8 +7,9 @@ use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{ColId, OwnedDatum, PgArray, PgArrayBuilder, SqlType, TableId};
 use anydb_catalog::{ColumnMeta, ConstraintKind, GeneratedKind, TableMeta};
 use anydb_exec::{
-  DataRow, Error as AnyDbExecError, EvalScratch, SlotValue, copy_to_text_row_li, eval_expr,
-  eval_expr_with, predicate_holds,
+  DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, copy_to_text_row_li,
+  dialect_policy, eval_expr, eval_expr_env, eval_expr_with_env, predicate_holds,
+  predicate_holds_env,
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId};
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row as IndexRow};
@@ -30,6 +31,7 @@ use anydb_plan::{
   MergeNode, MergeWhenPlan, PlanId, PlanIr, PlanNode, PlanRef, ReturningOldNew, RoleContext,
   UpdateNode,
 };
+use anydb_sql_dialect::PgDialect;
 use anydb_store::{LockStrength as StoreLockStrength, LockWaitPolicy, SqlTxn, TableStore};
 use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
 use hipstr::LocalHipStr;
@@ -38,10 +40,10 @@ use itoa::Buffer;
 
 use super::{
   exec_bridge::{
-    BridgeCtx, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
-    expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li, from_row_image, handle_col,
-    internal, pk_col_li, row_handle_for_insert, select_dml_secondary_index, store_diag,
-    to_row_image,
+    BridgeCtx, PgHost, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
+    expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li, flush_exec_host,
+    from_row_image, handle_col, internal, pk_col_li, prepare_exec_host, row_handle_for_insert,
+    select_dml_secondary_index, store_diag, to_row_image,
   },
   util,
 };
@@ -81,6 +83,7 @@ struct InsertArgs<'a> {
   plan: &'a PlanIr,
   plan_ref: &'a PlanRef<'a>,
   slot: &'a SlotValue,
+  sys_host: Option<&'a PgHost>,
   param_li: &'a [OwnedDatum],
   insert: &'a InsertNode,
   defer_autoid: bool,
@@ -110,6 +113,15 @@ pub(crate) struct CopyOutPayload {
   pub chunk_li: Vec<Vec<u8>>,
 }
 
+struct DmlExecCtx<'a> {
+  bridge: &'a BridgeCtx<'a>,
+  plan: &'a PlanIr,
+  plan_ref: &'a PlanRef<'a>,
+  slot: &'a SlotValue,
+  sys_host: Option<&'a PgHost>,
+  param_li: &'a [OwnedDatum],
+}
+
 /// Output of one DML or `COPY` execution.
 #[derive(Default)]
 pub(crate) struct DmlOut {
@@ -137,13 +149,15 @@ pub(crate) async fn run_dml(
     param_li: param_li.to_vec(),
     ..SlotValue::default()
   };
-  match node {
+  let (ext_pl_host, sys_host) = prepare_exec_host(bridge, &plan_ref).await?;
+  let out = match node {
     PlanNode::Insert(insert) => {
       Box::pin(run_insert(InsertArgs {
         bridge,
         plan,
         plan_ref: &plan_ref,
         slot: &slot,
+        sys_host: sys_host.as_deref(),
         param_li,
         insert: &insert,
         defer_autoid,
@@ -152,13 +166,29 @@ pub(crate) async fn run_dml(
     }
     PlanNode::Update(update) => {
       Box::pin(run_update(
-        bridge, plan, &plan_ref, &slot, param_li, &update,
+        DmlExecCtx {
+          bridge,
+          plan,
+          plan_ref: &plan_ref,
+          slot: &slot,
+          sys_host: sys_host.as_deref(),
+          param_li,
+        },
+        &update,
       ))
       .await
     }
     PlanNode::Delete(delete) => {
       Box::pin(run_delete(
-        bridge, plan, &plan_ref, &slot, param_li, &delete,
+        DmlExecCtx {
+          bridge,
+          plan,
+          plan_ref: &plan_ref,
+          slot: &slot,
+          sys_host: sys_host.as_deref(),
+          param_li,
+        },
+        &delete,
       ))
       .await
     }
@@ -169,7 +199,9 @@ pub(crate) async fn run_dml(
       Box::pin(run_copy(bridge, plan, &plan_ref, param_li, &copy, raw_sql)).await
     }
     _ => Err(internal("unexpected DML node")),
-  }
+  }?;
+  flush_exec_host(bridge, ext_pl_host).await?;
+  Ok(out)
 }
 
 /// Builds a synchronous [`PlSessionHost`] populated from current transaction state.
@@ -201,13 +233,15 @@ pub(crate) async fn build_pl_host(
   let catalog = engine.build_catalog_snapshot(auth.tenant_id, auth.db_id, catalog_db, auth.role_id);
   let search_li = util::effective_search_path(Some(guc));
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
+  let tz = guc.get("timezone").map_or("UTC", String::as_str);
   let bind_ctx = BindContext::new(
     auth.tenant_id,
     auth.db_id,
     auth.db_name.as_str(),
     auth.role_name.as_str(),
   )
-  .with_search_path(&path_ref_li);
+  .with_search_path(&path_ref_li)
+  .with_time_zone(tz);
   let role_ctx = RoleContext {
     role_id: auth.role_id,
     is_superuser: auth.is_superuser,
@@ -300,6 +334,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     plan,
     plan_ref,
     slot,
+    sys_host,
     param_li,
     insert,
     defer_autoid,
@@ -315,10 +350,16 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     let width = insert.row_len.max(1) as usize;
     let mut row_li = Vec::with_capacity(expr_li.len() / width);
     let mut scratch = EvalScratch::new(plan_ref);
+    let env = EvalEnv {
+      host: sys_host,
+      policy: dialect_policy::<PgDialect>(),
+    };
     for chunk in expr_li.chunks(width) {
       let mut row = Vec::with_capacity(chunk.len());
       for expr in chunk {
-        row.push(eval_expr_with(plan_ref, *expr, &[], slot, &mut scratch).map_err(exec_diag)?);
+        row.push(
+          eval_expr_with_env(plan_ref, *expr, &[], slot, &mut scratch, env).map_err(exec_diag)?,
+        );
       }
       row_li.push(row);
     }
@@ -547,6 +588,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
             out.push(returning_row(ReturningRowArgs {
               plan_ref,
               slot,
+              sys_host,
               range: insert.returning_li.clone(),
               returning_old_new: insert.returning_old_new.as_ref(),
               old_row: Some(&existing_parent),
@@ -718,6 +760,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
             out.push(returning_row(ReturningRowArgs {
               plan_ref,
               slot,
+              sys_host,
               range: insert.returning_li.clone(),
               returning_old_new: insert.returning_old_new.as_ref(),
               old_row: Some(&existing_parent),
@@ -822,6 +865,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       out.push(returning_row(ReturningRowArgs {
         plan_ref,
         slot,
+        sys_host,
         range: insert.returning_li.clone(),
         returning_old_new: insert.returning_old_new.as_ref(),
         old_row: Some(&empty_row_vals),
@@ -1048,6 +1092,7 @@ struct LockRefreshReq<'a> {
   row_uid: &'a Vec<u8>,
   plan_ref: &'a PlanRef<'a>,
   slot: &'a SlotValue,
+  sys_host: Option<&'a PgHost>,
   filter_opt: Option<ExprId>,
   extra: &'a [OwnedDatum],
   snap_val_li: &'a [(ColId, OwnedDatum)],
@@ -1067,6 +1112,7 @@ async fn lock_and_refresh_dml_row(
     row_uid,
     plan_ref,
     slot,
+    sys_host,
     filter_opt,
     extra,
     snap_val_li,
@@ -1095,22 +1141,27 @@ async fn lock_and_refresh_dml_row(
   let parent_val_li = remap_row_if_needed(store.meta(), table, &child_val_li);
   let mut fresh_eval = value_row(&parent_val_li);
   fresh_eval.extend(extra.iter().cloned());
-  if let Some(filter) = filter_opt
-    && !predicate_holds(plan_ref, filter, &fresh_eval, slot).map_err(exec_diag)?
-  {
-    return Ok(None);
+  if let Some(filter) = filter_opt {
+    let eval_env = EvalEnv {
+      host: sys_host,
+      policy: dialect_policy::<PgDialect>(),
+    };
+    if !predicate_holds_env(plan_ref, filter, &fresh_eval, slot, eval_env).map_err(exec_diag)? {
+      return Ok(None);
+    }
   }
   Ok(Some((Some(fresh_raw), parent_val_li, fresh_eval)))
 }
 
-async fn run_update(
-  bridge: &BridgeCtx<'_>,
-  plan: &PlanIr,
-  plan_ref: &PlanRef<'_>,
-  slot: &SlotValue,
-  param_li: &[OwnedDatum],
-  update: &UpdateNode,
-) -> PgResult<DmlOut> {
+async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut> {
+  let DmlExecCtx {
+    bridge,
+    plan,
+    plan_ref,
+    slot,
+    sys_host,
+    param_li,
+  } = ctx;
   let table = bridge.table_meta(update.table_id)?;
   let handle = handle_col(&table);
   let from_plan_id_li = plan_ref
@@ -1239,8 +1290,12 @@ async fn run_update(
       }
       let mut eval_row = old_row_val_li.clone();
       eval_row.extend(extra.iter().cloned());
+      let eval_env = EvalEnv {
+        host: sys_host,
+        policy: dialect_policy::<PgDialect>(),
+      };
       if let Some(filter) = update.filter
-        && !predicate_holds(plan_ref, filter, &eval_row, slot).map_err(exec_diag)?
+        && !predicate_holds_env(plan_ref, filter, &eval_row, slot, eval_env).map_err(exec_diag)?
       {
         continue;
       }
@@ -1252,6 +1307,7 @@ async fn run_update(
           row_uid: &row_uid,
           plan_ref,
           slot,
+          sys_host,
           filter_opt: update.filter,
           extra,
           snap_val_li: &value_li,
@@ -1266,7 +1322,8 @@ async fn run_update(
 
       let mut new_value_li = value_li.clone();
       for assignment in &assignment_li {
-        let value = eval_expr(plan_ref, assignment.value, &eval_row, slot).map_err(exec_diag)?;
+        let value = eval_expr_env(plan_ref, assignment.value, &eval_row, slot, eval_env)
+          .map_err(exec_diag)?;
         let coerced = if let Some(col_meta) = table.column(assignment.col_id) {
           coerce_for_column(col_meta, value)?
         } else {
@@ -1404,6 +1461,7 @@ async fn run_update(
         out.push(returning_row(ReturningRowArgs {
           plan_ref,
           slot,
+          sys_host,
           range: update.returning_li.clone(),
           returning_old_new: update.returning_old_new.as_ref(),
           old_row: Some(&value_li),
@@ -1443,14 +1501,15 @@ async fn run_update(
   })
 }
 
-async fn run_delete(
-  bridge: &BridgeCtx<'_>,
-  plan: &PlanIr,
-  plan_ref: &PlanRef<'_>,
-  slot: &SlotValue,
-  param_li: &[OwnedDatum],
-  delete: &DeleteNode,
-) -> PgResult<DmlOut> {
+async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut> {
+  let DmlExecCtx {
+    bridge,
+    plan,
+    plan_ref,
+    slot,
+    sys_host,
+    param_li,
+  } = ctx;
   let table = bridge.table_meta(delete.table_id)?;
   let handle = handle_col(&table);
   let using_plan_id_li = plan_ref
@@ -1543,8 +1602,12 @@ async fn run_delete(
       }
       let mut eval_row = row_val_li.clone();
       eval_row.extend(extra.iter().cloned());
+      let eval_env = EvalEnv {
+        host: sys_host,
+        policy: dialect_policy::<PgDialect>(),
+      };
       if let Some(filter) = delete.filter
-        && !predicate_holds(plan_ref, filter, &eval_row, slot).map_err(exec_diag)?
+        && !predicate_holds_env(plan_ref, filter, &eval_row, slot, eval_env).map_err(exec_diag)?
       {
         continue;
       }
@@ -1556,6 +1619,7 @@ async fn run_delete(
           row_uid: &row_uid,
           plan_ref,
           slot,
+          sys_host,
           filter_opt: delete.filter,
           extra,
           snap_val_li: &value_li,
@@ -1613,6 +1677,7 @@ async fn run_delete(
         out.push(returning_row(ReturningRowArgs {
           plan_ref,
           slot,
+          sys_host,
           range: delete.returning_li.clone(),
           returning_old_new: delete.returning_old_new.as_ref(),
           old_row: Some(&value_li),
@@ -1752,6 +1817,7 @@ async fn run_merge(
             out.push(returning_row(ReturningRowArgs {
               plan_ref,
               slot,
+              sys_host: None,
               range: merge.returning_li.clone(),
               returning_old_new: merge.returning_old_new.as_ref(),
               old_row: Some(target_row),
@@ -1826,6 +1892,7 @@ async fn run_merge(
             out.push(returning_row(ReturningRowArgs {
               plan_ref,
               slot,
+              sys_host: None,
               range: merge.returning_li.clone(),
               returning_old_new: merge.returning_old_new.as_ref(),
               old_row: Some(target_row),
@@ -1874,6 +1941,7 @@ async fn run_merge(
             out.push(returning_row(ReturningRowArgs {
               plan_ref,
               slot,
+              sys_host: None,
               range: merge.returning_li.clone(),
               returning_old_new: merge.returning_old_new.as_ref(),
               old_row: Some(&empty_row),
@@ -1933,6 +2001,7 @@ async fn run_merge(
           out.push(returning_row(ReturningRowArgs {
             plan_ref,
             slot,
+            sys_host: None,
             range: merge.returning_li.clone(),
             returning_old_new: merge.returning_old_new.as_ref(),
             old_row: Some(&empty_row),
@@ -1977,6 +2046,7 @@ async fn run_merge(
           out.push(returning_row(ReturningRowArgs {
             plan_ref,
             slot,
+            sys_host: None,
             range: merge.returning_li.clone(),
             returning_old_new: merge.returning_old_new.as_ref(),
             old_row: Some(target_row),
@@ -2036,6 +2106,7 @@ async fn run_merge(
           out.push(returning_row(ReturningRowArgs {
             plan_ref,
             slot,
+            sys_host: None,
             range: merge.returning_li.clone(),
             returning_old_new: merge.returning_old_new.as_ref(),
             old_row: Some(target_row),
@@ -2502,6 +2573,7 @@ fn validate_enum_row(
 struct ReturningRowArgs<'a> {
   plan_ref: &'a PlanRef<'a>,
   slot: &'a SlotValue,
+  sys_host: Option<&'a PgHost>,
   range: Range<u32>,
   returning_old_new: Option<&'a ReturningOldNew>,
   old_row: Option<&'a [(ColId, OwnedDatum)]>,
@@ -2513,6 +2585,7 @@ fn returning_row(args: ReturningRowArgs<'_>) -> PgResult<DataRow> {
   let ReturningRowArgs {
     plan_ref,
     slot,
+    sys_host,
     range,
     returning_old_new,
     old_row,
@@ -2533,9 +2606,13 @@ fn returning_row(args: ReturningRowArgs<'_>) -> PgResult<DataRow> {
   } else {
     value_row(new_row)
   };
+  let eval_env = EvalEnv {
+    host: sys_host,
+    policy: dialect_policy::<PgDialect>(),
+  };
   let mut out = Vec::with_capacity(expr_li.len());
   for expr in expr_li {
-    out.push(eval_expr(plan_ref, expr, &eval_row, slot).map_err(exec_diag)?);
+    out.push(eval_expr_env(plan_ref, expr, &eval_row, slot, eval_env).map_err(exec_diag)?);
   }
   Ok(out)
 }

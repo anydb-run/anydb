@@ -10,7 +10,7 @@ use anydb_exec::{DataRow, Error as ExecError, Result as ExecResult, SysViewHostS
 use anydb_sql_dialect::{SysViewLookup, SysViewProviderSpi};
 
 use crate::{
-  FuncValue, Lookup, SnapshotSource, SysContext, SysFuncEval, Value, VirtualSysTableScan,
+  Error, FuncValue, Lookup, SnapshotSource, SysContext, SysFuncEval, Value, VirtualSysTableScan,
   is_billing_view, relation_by_oid, relation_in,
 };
 
@@ -101,13 +101,26 @@ impl SysViewHostSpi for PgSysViewProvider {
         .collect(),
     )
   }
+
+  fn wait_advisory(&self) -> impl Future<Output = ExecResult<()>> {
+    let notify = self.ctx.advisory_wait.borrow_mut().take();
+    async move {
+      if let Some(notify) = notify {
+        notify.notified().await;
+      }
+      Ok(())
+    }
+  }
 }
 
 /// Maps a system-view failure into the executor diagnostic carrier.
 fn to_exec_error(err: crate::Error) -> ExecError {
-  ExecError::SysView {
-    sqlstate: err.sqlstate(),
-    message: err.to_string(),
+  match err {
+    Error::LockNotAvailable(_) => ExecError::AdvisoryLockWait,
+    _ => ExecError::SysView {
+      sqlstate: err.sqlstate(),
+      message: err.to_string(),
+    },
   }
 }
 

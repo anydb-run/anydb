@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use anydb_base::{ColId, IndexId, OwnedDatum, RoleId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{GeneratedKind, IndexMeta, TableMeta};
+use anydb_expr::FuncId;
 use anydb_fts::{
   fts::{
     TsConfig, TsQuery, TsVector, parse_or_tokenize_vector, phraseto_tsquery, plainto_tsquery,
@@ -28,7 +29,7 @@ use anydb_fts::{
 use anydb_index::{Handle, KvHnswIndex};
 use anydb_kv::KvBackend;
 use anydb_parser::{
-  AstArena, CreateObject, Expr, FunctionDef, Literal, Node, Stmt, parse as parse_pg,
+  AstArena, CreateObject, Expr, FunctionDef, Literal, Node, SetExpr, Stmt, parse as parse_pg,
 };
 use anydb_partition::{
   PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
@@ -38,6 +39,7 @@ use anydb_plpgsql::{
   CallCfg, CallResult, CompiledFunction, NoticeLevel, Record, RetKind, compile_do_block, invoke,
   invoke_trigger,
 };
+use anydb_plugin_spi::{PluginFuncDef, PluginVolatility};
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
   DEFAULT_MAX_STACK_DEPTH, Enable, EngineError, Error as TriggerError, Event, EventSet,
@@ -47,8 +49,15 @@ use anydb_trigger::{
 };
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
+use itoa::Buffer as ItoaBuffer;
 
-use crate::{pl_host::PlSessionHost, sql::util::split_top_level};
+use crate::{
+  pl_host::PlSessionHost,
+  sql::{
+    resolve_type_and_elem,
+    util::{parse_dollar_tag, split_top_level},
+  },
+};
 
 /// Messages raised by one `DO` block.
 pub type NoticeList = Vec<(NoticeLevel, String)>;
@@ -132,23 +141,160 @@ pub(crate) struct Tier2Snapshot {
   pub gin_li: Vec<GinEntrySnapshot>,
 }
 
+/// Argument type pair `(base_type, optional_array_element_type)` in routine signatures.
+pub(crate) type SigArgTy = (SqlType, Option<SqlType>);
+
+/// Canonical overload key `(schema, name, arg_ty_li)` for user routines.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FuncSigKey {
+  /// Lower-case schema name (default `"public"`).
+  pub schema: String,
+  /// Lower-case routine name.
+  pub name: String,
+  /// Argument `(SqlType, element_type)` pairs.
+  pub arg_ty_li: Vec<SigArgTy>,
+}
+
+impl FuncSigKey {
+  /// Canonical string representation used for `func_src_map` and runtime dispatch.
+  pub fn sig_text(&self) -> String {
+    let mut out = String::with_capacity(self.schema.len() + self.name.len() + 16);
+    out.push_str(&self.schema);
+    out.push('.');
+    out.push_str(&self.name);
+    out.push('(');
+    for (idx, (ty, elem)) in self.arg_ty_li.iter().enumerate() {
+      if idx != 0 {
+        out.push(',');
+      }
+      if *ty == SqlType::AnyArray
+        && let Some(elem_ty) = elem
+      {
+        out.push_str(elem_ty.name());
+        out.push_str("[]");
+      } else {
+        out.push_str(ty.name());
+      }
+    }
+    out.push(')');
+    out
+  }
+}
+
+/// Maps `(SqlType, Option<elem>)` to the PostgreSQL `pg_type.oid`, preserving typed arrays.
+pub(crate) fn type_pg_oid(ty: SqlType, elem: Option<SqlType>) -> u32 {
+  if ty == SqlType::AnyArray {
+    elem
+      .and_then(|e| e.array_oid())
+      .unwrap_or_else(|| ty.oid())
+      .0
+  } else {
+    ty.oid().0
+  }
+}
+
 /// One registered `LANGUAGE sql` routine.
 #[derive(Debug, Clone)]
 pub struct SqlRoutine {
+  /// Lower-case schema name (default `"public"`).
+  pub schema: String,
   /// Lower-case function name.
   pub name: String,
   /// Argument names used by named-parameter substitution.
   pub arg_name_li: Vec<String>,
   /// Declared argument types.
   pub arg_ty_li: Vec<SqlType>,
+  /// Element types when an argument is `SqlType::AnyArray`.
+  pub arg_elem_ty_li: Vec<Option<SqlType>>,
   /// Declared result type.
   pub ret_ty: SqlType,
-  /// Whether `RETURNS SETOF` was declared.
+  /// Element type when result is `SqlType::AnyArray`.
+  pub ret_elem_ty: Option<SqlType>,
+  /// Multi-column output schema for `RETURNS TABLE(...)`.
+  pub out_col_li: Vec<(String, SqlType)>,
+  /// Whether `RETURNS SETOF` or `RETURNS TABLE` was declared.
   pub returns_set: bool,
-  /// SQL body template using `$n` or named argument references.
+  /// PostgreSQL `STRICT` (`RETURNS NULL ON NULL INPUT`).
+  pub strict: bool,
+  /// Volatility marker (`'i'`, `'s'`, `'v'`).
+  pub volatile: char,
+  /// Raw SQL body from `CREATE FUNCTION ... AS ...`.
   pub body: String,
+  /// Normalized SQL body using `$1..$N` positional parameters.
+  pub exec_body: String,
   /// Original `CREATE FUNCTION` text.
   pub src: String,
+}
+
+impl SqlRoutine {
+  /// Normalized overload signature key.
+  pub fn sig_key(&self) -> FuncSigKey {
+    let arg_ty_li = self
+      .arg_ty_li
+      .iter()
+      .copied()
+      .enumerate()
+      .map(|(idx, ty)| (ty, self.arg_elem_ty_li.get(idx).copied().flatten()))
+      .collect();
+    FuncSigKey {
+      schema: self.schema.clone(),
+      name: self.name.clone(),
+      arg_ty_li,
+    }
+  }
+
+  /// Canonical signature string.
+  pub fn sig_text(&self) -> String {
+    self.sig_key().sig_text()
+  }
+
+  /// Unique runtime dispatch key stored in `PlanIr` and `PluginRegistry`.
+  pub fn runtime_key(&self) -> String {
+    format!("__sql_udf:{}", self.sig_text())
+  }
+
+  /// PostgreSQL `pg_type.oid` list for arguments, preserving typed arrays.
+  pub fn pg_arg_oid_li(&self) -> Vec<u32> {
+    self
+      .arg_ty_li
+      .iter()
+      .copied()
+      .enumerate()
+      .map(|(idx, ty)| type_pg_oid(ty, self.arg_elem_ty_li.get(idx).copied().flatten()))
+      .collect()
+  }
+
+  /// PostgreSQL `pg_type.oid` for return type, preserving typed arrays.
+  pub fn pg_ret_oid(&self) -> u32 {
+    type_pg_oid(self.ret_ty, self.ret_elem_ty)
+  }
+
+  /// Converts metadata into a [`PluginFuncDef`] for binder resolution.
+  pub fn to_plugin_def(&self) -> PluginFuncDef {
+    let vol = match self.volatile {
+      'i' => PluginVolatility::Immutable,
+      's' => PluginVolatility::Stable,
+      _ => PluginVolatility::Volatile,
+    };
+    let mut def = if self.returns_set {
+      PluginFuncDef::set_fn(
+        self.runtime_key(),
+        self.arg_ty_li.clone(),
+        self.ret_ty,
+        |_, _| Ok(Vec::new()),
+      )
+      .with_out_col_li(self.out_col_li.clone())
+    } else {
+      PluginFuncDef::scalar_fn(
+        self.runtime_key(),
+        self.arg_ty_li.clone(),
+        self.ret_ty,
+        |_, _| Ok(OwnedDatum::Null),
+      )
+    };
+    def = def.with_strict(self.strict).with_volatility(vol);
+    def
+  }
 }
 
 type GinKey = (u64, u64);
@@ -195,10 +341,10 @@ pub struct Tier2State {
   session_map: RefCell<HashMap<u64, SessionTier2>>,
   /// Compiled PL/pgSQL routines, keyed by lower-case name.
   func_map: RefCell<HashMap<String, CompiledFunction>>,
-  /// Raw SQL definitions of compiled PL/pgSQL routines, keyed by lower-case name.
+  /// Raw SQL definitions of compiled routines, keyed by canonical signature string.
   func_src_map: RefCell<HashMap<String, String>>,
-  /// Registered `LANGUAGE sql` routines, keyed by lower-case name.
-  sql_func_map: RefCell<HashMap<String, SqlRoutine>>,
+  /// Registered `LANGUAGE sql` routines, keyed by `(schema, name, arg_ty_li)`.
+  sql_func_map: RefCell<HashMap<FuncSigKey, SqlRoutine>>,
   /// Trigger descriptors of one table, keyed by logical table id.
   trigger_map: RefCell<HashMap<u64, Vec<TriggerMeta>>>,
   /// Row-security policies of one table.
@@ -355,15 +501,22 @@ impl Tier2State {
   pub fn register_function(&self, src: &str, replace: bool) -> Result<String, String> {
     let compiled = anydb_plpgsql::compile_create(src).map_err(|err| err.to_string())?;
     let name = compiled.name.to_ascii_lowercase();
+    let sig = pl_sig_key(&compiled);
+    let sig_text = sig.sig_text();
     let mut map = self.func_map.borrow_mut();
-    if !replace && map.contains_key(&name) {
+    let mut sql_map = self.sql_func_map.borrow_mut();
+    let sql_collides = sql_map.contains_key(&sig);
+    if !replace && (map.contains_key(&name) || sql_collides) {
       return Err(format!("function \"{name}\" already exists"));
+    }
+    if sql_collides {
+      sql_map.remove(&sig);
     }
     map.insert(name.clone(), compiled);
     self
       .func_src_map
       .borrow_mut()
-      .insert(name.clone(), src.to_owned());
+      .insert(sig_text, src.to_owned());
     Ok(name)
   }
 
@@ -371,40 +524,54 @@ impl Tier2State {
   ///
   /// # Errors
   ///
-  /// Returns the duplicate-name failure when `replace` is false.
+  /// Returns the duplicate-signature failure when `replace` is false.
   pub fn register_sql_function(
     &self,
     routine: SqlRoutine,
     replace: bool,
   ) -> Result<String, String> {
-    let name = routine.name.to_ascii_lowercase();
+    let sig = routine.sig_key();
+    let sig_text = sig.sig_text();
     let mut map = self.sql_func_map.borrow_mut();
-    if !replace && map.contains_key(&name) {
-      return Err(format!("function \"{name}\" already exists"));
+    let mut pl_map = self.func_map.borrow_mut();
+    let pl_key = pl_map
+      .iter()
+      .find(|(_, func)| pl_sig_key(func) == sig)
+      .map(|(key, _)| key.clone());
+    if !replace && (map.contains_key(&sig) || pl_key.is_some()) {
+      return Err(format!(
+        "function \"{}\" already exists with same argument types",
+        routine.name
+      ));
     }
-    map.insert(name.clone(), routine.clone());
+    if let Some(key) = pl_key {
+      pl_map.remove(&key);
+      self.func_src_map.borrow_mut().remove(&sig_text);
+    }
+    let name = routine.name.clone();
     self
       .func_src_map
       .borrow_mut()
-      .insert(name.clone(), routine.src);
+      .insert(sig_text, routine.src.clone());
+    map.insert(sig, routine);
     Ok(name)
   }
 
-  /// Returns a registered `LANGUAGE sql` routine.
+  /// Returns a registered `LANGUAGE sql` routine matching `name` (preferring `public`).
   pub fn sql_function(&self, name: &str) -> Option<SqlRoutine> {
-    self
-      .sql_func_map
-      .borrow()
-      .get(&name.to_ascii_lowercase())
+    let lower = name.to_ascii_lowercase();
+    let map = self.sql_func_map.borrow();
+    map
+      .values()
+      .find(|r| r.name == lower && r.schema == "public")
+      .or_else(|| map.values().find(|r| r.name == lower))
       .cloned()
   }
 
   /// Whether a `LANGUAGE sql` routine with `name` is registered.
   pub fn has_sql_function(&self, name: &str) -> bool {
-    self
-      .sql_func_map
-      .borrow()
-      .contains_key(&name.to_ascii_lowercase())
+    let lower = name.to_ascii_lowercase();
+    self.sql_func_map.borrow().values().any(|r| r.name == lower)
   }
 
   /// Every registered `LANGUAGE sql` routine.
@@ -412,12 +579,68 @@ impl Tier2State {
     self.sql_func_map.borrow().values().cloned().collect()
   }
 
-  /// Removes one registered routine.
+  /// Every registered PL/pgSQL routine.
+  pub fn pl_function_li(&self) -> Vec<CompiledFunction> {
+    self.func_map.borrow().values().cloned().collect()
+  }
+
+  /// Removes a routine matching optional `schema`, `name`, and optional `arg_ty_li`.
+  ///
+  /// Returns `Ok(true)` if dropped, `Ok(false)` if not found, or `Err` when
+  /// multiple overloads match a bare `DROP FUNCTION name`.
+  pub fn drop_function_sig(
+    &self,
+    schema: Option<&str>,
+    name: &str,
+    arg_ty_li: Option<&[SigArgTy]>,
+  ) -> Result<bool, String> {
+    let lower_name = name.to_ascii_lowercase();
+    let lower_schema = schema.map(str::to_ascii_lowercase);
+    let mut sql_map = self.sql_func_map.borrow_mut();
+    let mut pl_map = self.func_map.borrow_mut();
+
+    let sql_match_li: Vec<FuncSigKey> = sql_map
+      .keys()
+      .filter(|key| {
+        key.name == lower_name
+          && lower_schema.as_deref().is_none_or(|s| key.schema == s)
+          && arg_ty_li.is_none_or(|args| sig_args_match(&key.arg_ty_li, args))
+      })
+      .cloned()
+      .collect();
+    let pl_match_li: Vec<(String, FuncSigKey)> = pl_map
+      .iter()
+      .filter_map(|(k, func)| {
+        let sig = pl_sig_key(func);
+        let match_ok = sig.name == lower_name
+          && lower_schema.as_deref().is_none_or(|s| sig.schema == s)
+          && arg_ty_li.is_none_or(|args| sig_args_match(&sig.arg_ty_li, args));
+        match_ok.then(|| (k.clone(), sig))
+      })
+      .collect();
+
+    let total = sql_match_li.len() + pl_match_li.len();
+    if total == 0 {
+      return Ok(false);
+    }
+    if arg_ty_li.is_none() && total > 1 {
+      return Err(format!("function name \"{name}\" is not unique"));
+    }
+    let mut src_map = self.func_src_map.borrow_mut();
+    for key in sql_match_li {
+      src_map.remove(&key.sig_text());
+      sql_map.remove(&key);
+    }
+    for (pl_key, sig) in pl_match_li {
+      src_map.remove(&sig.sig_text());
+      pl_map.remove(&pl_key);
+    }
+    Ok(true)
+  }
+
+  /// Removes one registered routine by name.
   pub fn drop_function(&self, name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    self.func_src_map.borrow_mut().remove(&lower);
-    let dropped_sql = self.sql_func_map.borrow_mut().remove(&lower).is_some();
-    self.func_map.borrow_mut().remove(&lower).is_some() || dropped_sql
+    self.drop_function_sig(None, name, None).unwrap_or(false)
   }
 
   /// Whether a PL/pgSQL routine with `name` is registered.
@@ -1760,6 +1983,12 @@ pub use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as 
 /// Returns `None` for every other language or statement shape, so the caller
 /// can fall back to the PL/pgSQL compiler.
 pub(crate) fn sql_routine_from_source(src: &str) -> Option<SqlRoutine> {
+  sql_routine_from_source_in(src, "public")
+}
+
+/// Parses one `CREATE FUNCTION ... LANGUAGE sql` statement using `default_schema`
+/// when the function name is unqualified.
+pub(crate) fn sql_routine_from_source_in(src: &str, default_schema: &str) -> Option<SqlRoutine> {
   let parsed = parse_pg(src).ok()?;
   let stmt_id = *parsed.stmt_li.first()?;
   let Stmt::Create(create) = parsed.stmt(stmt_id) else {
@@ -1768,17 +1997,24 @@ pub(crate) fn sql_routine_from_source(src: &str) -> Option<SqlRoutine> {
   let CreateObject::Function(def) = &create.object else {
     return None;
   };
-  sql_routine_from_def(&parsed.arena, def, src)
+  sql_routine_from_def(&parsed.arena, def, src, default_schema)
 }
 
-fn sql_routine_from_def(arena: &AstArena<'_>, def: &FunctionDef, src: &str) -> Option<SqlRoutine> {
+fn sql_routine_from_def(
+  arena: &AstArena<'_>,
+  def: &FunctionDef,
+  src: &str,
+  default_schema: &str,
+) -> Option<SqlRoutine> {
   let language = node_list_name(arena, def.language)?;
   if !language.eq_ignore_ascii_case("sql") {
     return None;
   }
-  let name = node_list_name(arena, def.name)?.to_ascii_lowercase();
+  let (schema_opt, name) = node_list_schema_name(arena, def.name)?;
+  let schema = schema_opt.unwrap_or_else(|| default_schema.to_ascii_lowercase());
   let mut arg_name_li = Vec::new();
   let mut arg_ty_li = Vec::new();
+  let mut arg_elem_ty_li = Vec::new();
   for &arg_id in arena.list_slice(def.arg_li) {
     let Node::FuncArg(arg) = arena.node(arg_id) else {
       continue;
@@ -1797,47 +2033,536 @@ fn sql_routine_from_def(arena: &AstArena<'_>, def: &FunctionDef, src: &str) -> O
         .map(|ident| ident.name.as_str().to_ascii_lowercase())
         .unwrap_or_default(),
     );
-    arg_ty_li.push(type_of_node(arena, arg.type_name));
+    let (ty, elem) = type_and_elem_of_node(arena, arg.type_name, src);
+    arg_ty_li.push(ty);
+    arg_elem_ty_li.push(elem);
   }
-  let ret_ty = def
-    .return_type
-    .map(|id| type_of_node(arena, id))
-    .unwrap_or(SqlType::Text);
+  let (ret_ty, ret_elem_ty) = def.return_type.map_or((SqlType::Text, None), |id| {
+    type_and_elem_of_node(arena, id, src)
+  });
+  let out_col_li = if def.returns_set && def.return_type.is_none() {
+    parse_returns_table_cols(src)
+  } else {
+    Vec::new()
+  };
   let expr_id = def.body?;
-  let body_raw = match arena.expr(expr_id) {
+  let body = match arena.expr(expr_id) {
     Expr::Literal {
       lit: Literal::String { value, .. },
       ..
     } => value.as_str().to_owned(),
     expr => expr.span().slice(src).trim().to_owned(),
   };
-  let mut body = if starts_with_statement_keyword(&body_raw) {
-    body_raw
+  let mut exec_body = if starts_with_statement_keyword(&body) {
+    normalize_sql_func_params(&body, &name, &arg_name_li)
   } else {
-    format!("SELECT {body_raw}")
+    format!(
+      "SELECT {}",
+      normalize_sql_func_params(&body, &name, &arg_name_li)
+    )
   };
   // A set-returning body written as `SELECT srf(...)` becomes the equivalent
-  // `SELECT * FROM srf(...)`, the form the embedded executor plans directly.
+  // `SELECT * FROM srf(...)`, while plain `SELECT 1` without `FROM` stays intact.
   if def.returns_set
-    && body
+    && exec_body
       .get(..7)
       .is_some_and(|head| head.eq_ignore_ascii_case("select "))
-    && !body.to_ascii_lowercase().contains(" from ")
+    && is_fromless_srf_select(&exec_body)
   {
-    let projection = body[7..].trim();
+    let projection = exec_body[7..].trim();
     if !projection.is_empty() {
-      body = format!("SELECT * FROM {projection}");
+      exec_body = format!("SELECT * FROM {projection}");
     }
   }
+  let volatile = match def.volatility {
+    0 => 'i',
+    1 => 's',
+    _ => 'v',
+  };
   Some(SqlRoutine {
+    schema,
     name,
     arg_name_li,
     arg_ty_li,
+    arg_elem_ty_li,
     ret_ty,
+    ret_elem_ty,
+    out_col_li,
     returns_set: def.returns_set,
+    strict: def.strict,
+    volatile,
     body,
+    exec_body,
     src: src.to_owned(),
   })
+}
+
+pub(crate) fn pl_sig_key(func: &CompiledFunction) -> FuncSigKey {
+  let lower = func.name.to_ascii_lowercase();
+  let (schema, name) = match lower.split_once('.') {
+    Some((s, n)) => (s.to_owned(), n.to_owned()),
+    None => (String::from("public"), lower),
+  };
+  let arg_ty_li = func
+    .param_li
+    .iter()
+    .filter(|p| p.mode.is_input())
+    .map(|p| resolve_type_and_elem(&p.type_name))
+    .collect();
+  FuncSigKey {
+    schema,
+    name,
+    arg_ty_li,
+  }
+}
+
+fn sig_args_match(
+  stored: &[(SqlType, Option<SqlType>)],
+  target: &[(SqlType, Option<SqlType>)],
+) -> bool {
+  stored.len() == target.len()
+    && stored
+      .iter()
+      .zip(target)
+      .all(|((s_ty, s_elem), (t_ty, t_elem))| {
+        s_ty == t_ty && (s_elem == t_elem || s_elem.is_none() || t_elem.is_none())
+      })
+}
+
+fn is_fromless_srf_select(sql: &str) -> bool {
+  let Ok(parsed) = parse_pg(sql) else {
+    return false;
+  };
+  let Some(&stmt_id) = parsed.stmt_li.first() else {
+    return false;
+  };
+  let Stmt::Select(select) = parsed.stmt(stmt_id) else {
+    return false;
+  };
+  let Node::SetExpr(SetExpr::Select(core)) = parsed.arena.node(select.body) else {
+    return false;
+  };
+  if !core.from_li.is_empty() {
+    return false;
+  }
+  let target_li = parsed.arena.list_slice(core.target_li);
+  if target_li.len() != 1 {
+    return false;
+  }
+  let Node::Target(target) = parsed.arena.node(target_li[0]) else {
+    return false;
+  };
+  let Expr::Func { name, .. } = parsed.arena.expr(target.expr) else {
+    return false;
+  };
+  let Some(fn_name) = node_list_name(&parsed.arena, *name) else {
+    return false;
+  };
+  FuncId::from_name(&fn_name.to_ascii_lowercase()).is_none()
+}
+
+fn parse_returns_table_cols(src: &str) -> Vec<(String, SqlType)> {
+  let lower = src.to_ascii_lowercase();
+  let Some(pos) = lower.find("returns table") else {
+    return Vec::new();
+  };
+  let tail = &src[pos + 13..];
+  let Some(open) = tail.find('(') else {
+    return Vec::new();
+  };
+  let mut depth = 0_u32;
+  let mut close = None;
+  for (idx, b) in tail.as_bytes().iter().enumerate().skip(open) {
+    match b {
+      b'(' => depth += 1,
+      b')' => {
+        depth -= 1;
+        if depth == 0 {
+          close = Some(idx);
+          break;
+        }
+      }
+      _ => {}
+    }
+  }
+  let Some(close) = close else {
+    return Vec::new();
+  };
+  let inner = &tail[open + 1..close];
+  split_top_level(inner, ',')
+    .into_iter()
+    .filter_map(|part| {
+      let mut token_li = part.split_whitespace();
+      let col = token_li.next()?.trim_matches('"').to_ascii_lowercase();
+      let ty_text: String = token_li.collect::<Vec<_>>().join(" ");
+      if col.is_empty() || ty_text.is_empty() {
+        return None;
+      }
+      let (ty, _) = resolve_type_and_elem(&ty_text);
+      Some((col, ty))
+    })
+    .collect()
+}
+
+/// Replaces unbound named parameters in `body` with `$1..$N`, skipping literals,
+/// comments, `AS alias`, implicit column aliases, unrelated `qual.col`, `::type`,
+/// and function calls, while resolving `func_name.param` qualified parameter names.
+pub(crate) fn normalize_sql_func_params(
+  body: &str,
+  func_name: &str,
+  arg_name_li: &[String],
+) -> String {
+  if arg_name_li.is_empty() || arg_name_li.iter().all(String::is_empty) {
+    return body.to_owned();
+  }
+  let bytes = body.as_bytes();
+  let mut out = String::with_capacity(body.len());
+  let mut idx = 0_usize;
+  let mut prev_was_as = false;
+  let mut prev_non_ws = 0_u8;
+  let mut prev_prev_non_ws = 0_u8;
+  let mut prev_expr_ended = false;
+  let mut last_ident: Option<(&str, usize, bool)> = None;
+
+  while idx < bytes.len() {
+    let b = bytes[idx];
+    if b == b'-' && bytes.get(idx + 1) == Some(&b'-') {
+      let end = body[idx..].find('\n').map_or(bytes.len(), |off| idx + off);
+      out.push_str(&body[idx..end]);
+      idx = end;
+      continue;
+    }
+    if b == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+      let mut cursor = idx + 2;
+      let mut depth = 1_u32;
+      while cursor < bytes.len() && depth > 0 {
+        if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+          depth = depth.saturating_add(1);
+          cursor += 2;
+        } else if bytes[cursor] == b'*' && bytes.get(cursor + 1) == Some(&b'/') {
+          depth -= 1;
+          cursor += 2;
+        } else {
+          cursor += 1;
+        }
+      }
+      out.push_str(&body[idx..cursor]);
+      idx = cursor;
+      continue;
+    }
+    if (b == b'e' || b == b'E')
+      && bytes.get(idx + 1) == Some(&b'\'')
+      && (idx == 0 || !is_ident_part(bytes[idx - 1]))
+    {
+      let end = escape_single_quoted_end(body, idx + 2);
+      out.push_str(&body[idx..end]);
+      idx = end;
+      prev_was_as = false;
+      prev_prev_non_ws = prev_non_ws;
+      prev_non_ws = b'\'';
+      prev_expr_ended = true;
+      last_ident = None;
+      continue;
+    }
+    if b == b'\'' {
+      let end = quoted_end(bytes, idx, b'\'');
+      out.push_str(&body[idx..end]);
+      idx = end;
+      prev_was_as = false;
+      prev_prev_non_ws = prev_non_ws;
+      prev_non_ws = b'\'';
+      prev_expr_ended = true;
+      last_ident = None;
+      continue;
+    }
+    if b == b'"' {
+      let end = quoted_end(bytes, idx, b'"');
+      out.push_str(&body[idx..end]);
+      idx = end;
+      prev_was_as = false;
+      prev_prev_non_ws = prev_non_ws;
+      prev_non_ws = b'"';
+      prev_expr_ended = true;
+      last_ident = None;
+      continue;
+    }
+    if b == b'$' {
+      let mut cursor = idx + 1;
+      while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+        cursor += 1;
+      }
+      if cursor > idx + 1 {
+        out.push_str(&body[idx..cursor]);
+        idx = cursor;
+        prev_was_as = false;
+        prev_prev_non_ws = prev_non_ws;
+        prev_non_ws = b'0';
+        prev_expr_ended = true;
+        last_ident = None;
+        continue;
+      }
+      if let Some(tag_len) = parse_dollar_tag(&body[idx..]) {
+        let tag = &bytes[idx..idx + tag_len];
+        let mut cursor = idx + tag_len;
+        while cursor + tag.len() <= bytes.len() {
+          if &bytes[cursor..cursor + tag.len()] == tag {
+            cursor += tag.len();
+            break;
+          }
+          cursor += 1;
+        }
+        if cursor > bytes.len() {
+          cursor = bytes.len();
+        }
+        out.push_str(&body[idx..cursor]);
+        idx = cursor;
+        prev_was_as = false;
+        prev_prev_non_ws = prev_non_ws;
+        prev_non_ws = b'$';
+        prev_expr_ended = true;
+        last_ident = None;
+        continue;
+      }
+      out.push('$');
+      idx += 1;
+      prev_was_as = false;
+      prev_prev_non_ws = prev_non_ws;
+      prev_non_ws = b'$';
+      prev_expr_ended = false;
+      last_ident = None;
+      continue;
+    }
+    if is_ident_start(b) {
+      let mut cursor = idx + 1;
+      while bytes.get(cursor).is_some_and(|byte| is_ident_part(*byte)) {
+        cursor += 1;
+      }
+      let word = &body[idx..cursor];
+      let is_qualified = prev_non_ws == b'.';
+      let is_type_cast = prev_prev_non_ws == b':' && prev_non_ws == b':';
+      let is_call = next_non_ws_byte(bytes, cursor) == Some(b'(');
+      let is_implicit_alias =
+        !is_qualified && prev_expr_ended && is_alias_terminator(bytes, cursor);
+      let is_fn_qualified_param = is_qualified
+        && !func_name.is_empty()
+        && last_ident.is_some_and(|(qual, _, qual_is_qual)| {
+          !qual_is_qual && qual.eq_ignore_ascii_case(func_name)
+        });
+      if ((!is_qualified && !is_implicit_alias) || is_fn_qualified_param)
+        && !is_type_cast
+        && !prev_was_as
+        && !is_call
+        && let Some(pos) = arg_name_li
+          .iter()
+          .position(|name| !name.is_empty() && name.eq_ignore_ascii_case(word))
+      {
+        if is_fn_qualified_param && let Some((_, qual_start, _)) = last_ident {
+          out.truncate(qual_start);
+        }
+        out.push('$');
+        out.push_str(ItoaBuffer::new().format(pos + 1));
+        prev_was_as = false;
+        prev_expr_ended = true;
+        last_ident = None;
+      } else {
+        let out_start = out.len();
+        out.push_str(word);
+        prev_was_as = !is_qualified && !is_type_cast && word.eq_ignore_ascii_case("as");
+        prev_expr_ended = !is_type_cast && !is_expr_intro_kw(word);
+        last_ident = (!is_type_cast).then_some((word, out_start, is_qualified));
+      }
+      prev_prev_non_ws = prev_non_ws;
+      prev_non_ws = b'a';
+      idx = cursor;
+      continue;
+    }
+    let ch = body[idx..].chars().next().unwrap_or('\0');
+    out.push(ch);
+    if !ch.is_ascii_whitespace() {
+      prev_was_as = false;
+      prev_prev_non_ws = prev_non_ws;
+      prev_non_ws = b;
+      prev_expr_ended = matches!(b, b')' | b']') || b.is_ascii_digit();
+      if b != b'.' {
+        last_ident = None;
+      }
+    }
+    idx += ch.len_utf8();
+  }
+  out
+}
+
+fn is_expr_intro_kw(word: &str) -> bool {
+  word.eq_ignore_ascii_case("select")
+    || word.eq_ignore_ascii_case("distinct")
+    || word.eq_ignore_ascii_case("all")
+    || word.eq_ignore_ascii_case("from")
+    || word.eq_ignore_ascii_case("where")
+    || word.eq_ignore_ascii_case("and")
+    || word.eq_ignore_ascii_case("or")
+    || word.eq_ignore_ascii_case("not")
+    || word.eq_ignore_ascii_case("on")
+    || word.eq_ignore_ascii_case("using")
+    || word.eq_ignore_ascii_case("by")
+    || word.eq_ignore_ascii_case("having")
+    || word.eq_ignore_ascii_case("then")
+    || word.eq_ignore_ascii_case("else")
+    || word.eq_ignore_ascii_case("when")
+    || word.eq_ignore_ascii_case("case")
+    || word.eq_ignore_ascii_case("return")
+    || word.eq_ignore_ascii_case("returning")
+    || word.eq_ignore_ascii_case("set")
+    || word.eq_ignore_ascii_case("values")
+    || word.eq_ignore_ascii_case("in")
+    || word.eq_ignore_ascii_case("between")
+    || word.eq_ignore_ascii_case("like")
+    || word.eq_ignore_ascii_case("ilike")
+    || word.eq_ignore_ascii_case("similar")
+    || word.eq_ignore_ascii_case("to")
+    || word.eq_ignore_ascii_case("escape")
+    || word.eq_ignore_ascii_case("is")
+    || word.eq_ignore_ascii_case("of")
+    || word.eq_ignore_ascii_case("zone")
+    || word.eq_ignore_ascii_case("placing")
+    || word.eq_ignore_ascii_case("for")
+    || word.eq_ignore_ascii_case("over")
+    || word.eq_ignore_ascii_case("as")
+    || word.eq_ignore_ascii_case("nulls")
+    || word.eq_ignore_ascii_case("any")
+    || word.eq_ignore_ascii_case("some")
+    || word.eq_ignore_ascii_case("exists")
+    || word.eq_ignore_ascii_case("within")
+    || word.eq_ignore_ascii_case("into")
+    || word.eq_ignore_ascii_case("limit")
+    || word.eq_ignore_ascii_case("offset")
+    || word.eq_ignore_ascii_case("fetch")
+    || word.eq_ignore_ascii_case("filter")
+    || word.eq_ignore_ascii_case("union")
+    || word.eq_ignore_ascii_case("intersect")
+    || word.eq_ignore_ascii_case("except")
+    || word.eq_ignore_ascii_case("join")
+    || word.eq_ignore_ascii_case("outer")
+    || word.eq_ignore_ascii_case("inner")
+    || word.eq_ignore_ascii_case("left")
+    || word.eq_ignore_ascii_case("right")
+    || word.eq_ignore_ascii_case("full")
+    || word.eq_ignore_ascii_case("cross")
+    || word.eq_ignore_ascii_case("natural")
+    || word.eq_ignore_ascii_case("default")
+}
+
+fn is_alias_terminator(bytes: &[u8], mut idx: usize) -> bool {
+  while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+    idx += 1;
+  }
+  let Some(&b) = bytes.get(idx) else {
+    return true;
+  };
+  if matches!(b, b',' | b';' | b')') {
+    return true;
+  }
+  if !is_ident_start(b) {
+    return false;
+  }
+  let start = idx;
+  idx += 1;
+  while idx < bytes.len() && is_ident_part(bytes[idx]) {
+    idx += 1;
+  }
+  let Ok(word) = from_utf8(&bytes[start..idx]) else {
+    return false;
+  };
+  word.eq_ignore_ascii_case("from")
+    || word.eq_ignore_ascii_case("where")
+    || word.eq_ignore_ascii_case("group")
+    || word.eq_ignore_ascii_case("having")
+    || word.eq_ignore_ascii_case("order")
+    || word.eq_ignore_ascii_case("limit")
+    || word.eq_ignore_ascii_case("offset")
+    || word.eq_ignore_ascii_case("union")
+    || word.eq_ignore_ascii_case("intersect")
+    || word.eq_ignore_ascii_case("except")
+    || word.eq_ignore_ascii_case("window")
+    || word.eq_ignore_ascii_case("fetch")
+    || word.eq_ignore_ascii_case("for")
+    || word.eq_ignore_ascii_case("into")
+    || word.eq_ignore_ascii_case("as")
+}
+
+fn next_non_ws_byte(bytes: &[u8], mut idx: usize) -> Option<u8> {
+  while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+    idx += 1;
+  }
+  bytes.get(idx).copied()
+}
+
+fn is_ident_start(byte: u8) -> bool {
+  byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_ident_part(byte: u8) -> bool {
+  byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> usize {
+  let mut idx = start + 1;
+  while idx < bytes.len() {
+    if bytes[idx] == quote {
+      if bytes.get(idx + 1) == Some(&quote) {
+        idx += 2;
+        continue;
+      }
+      return idx + 1;
+    }
+    idx += 1;
+  }
+  bytes.len()
+}
+
+fn escape_single_quoted_end(text: &str, mut idx: usize) -> usize {
+  let bytes = text.as_bytes();
+  while idx < bytes.len() {
+    if bytes[idx] == b'\\' {
+      idx += 1;
+      if idx < bytes.len() {
+        let ch = text[idx..].chars().next().unwrap_or('\0');
+        idx += ch.len_utf8();
+      }
+      continue;
+    }
+    if bytes[idx] == b'\'' {
+      if bytes.get(idx + 1) == Some(&b'\'') {
+        idx += 2;
+        continue;
+      }
+      return idx + 1;
+    }
+    idx += 1;
+  }
+  bytes.len()
+}
+
+fn node_list_schema_name(
+  arena: &AstArena<'_>,
+  node_li: anydb_parser::NodeList,
+) -> Option<(Option<String>, String)> {
+  let mut part_out = Vec::new();
+  for &id in arena.list_slice(node_li) {
+    match arena.node(id) {
+      Node::Ident(ident) => part_out.push(ident.name.as_str().to_ascii_lowercase()),
+      Node::Name { part_li, .. } => {
+        for &part in arena.list_slice(*part_li) {
+          if let Node::Ident(ident) = arena.node(part) {
+            part_out.push(ident.name.as_str().to_ascii_lowercase());
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  let name = part_out.pop()?;
+  let schema = part_out.pop();
+  Some((schema, name))
 }
 
 fn node_list_name(arena: &AstArena<'_>, node_li: anydb_parser::NodeList) -> Option<String> {
@@ -1862,14 +2587,21 @@ fn node_list_name(arena: &AstArena<'_>, node_li: anydb_parser::NodeList) -> Opti
   name
 }
 
-fn type_of_node(arena: &AstArena<'_>, id: anydb_parser::NodeId) -> SqlType {
+fn type_and_elem_of_node(
+  arena: &AstArena<'_>,
+  id: anydb_parser::NodeId,
+  src: &str,
+) -> (SqlType, Option<SqlType>) {
   let Node::Type(type_name) = arena.node(id) else {
-    return SqlType::Text;
+    return (SqlType::Text, None);
   };
+  let base = type_name
+    .builtin
+    .unwrap_or_else(|| resolve_type_and_elem(type_name.span.slice(src)).0);
   if type_name.array_dim > 0 {
-    return SqlType::AnyArray;
+    return (SqlType::AnyArray, Some(base));
   }
-  type_name.builtin.unwrap_or(SqlType::Text)
+  (base, None)
 }
 
 fn starts_with_statement_keyword(text: &str) -> bool {

@@ -166,6 +166,10 @@ pub enum Error {
   /// Negative window frame preceding/following offset (`22013`).
   #[error("{0}")]
   InvalidWindowFrame(&'static str),
+
+  /// Blocking advisory lock is currently held by another session (`55P03`).
+  #[error("could not obtain advisory lock")]
+  AdvisoryLockWait,
 }
 
 impl Error {
@@ -201,6 +205,7 @@ impl Error {
       Self::InvalidOffset(_) => "2201X",
       Self::InvalidArgument(_) => "22014",
       Self::InvalidWindowFrame(_) => "22013",
+      Self::AdvisoryLockWait => anydb_base::SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::PolicyViolation => anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::LimitExceedsTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,

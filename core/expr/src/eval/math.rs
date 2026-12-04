@@ -99,24 +99,41 @@ fn round<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
 /// `width_bucket(op, thresholds[])` and `width_bucket(op, min, max, count)`.
 fn width_bucket<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   let op = as_f64(one(arg_li)?)?;
-  if arg_li.len() == 2
-    && let Some(Datum::Array(threshold_li)) = arg_li.get(1).copied()
-  {
+  if arg_li.len() == 2 {
+    let Datum::Array(threshold_li) = two(arg_li)? else {
+      return Err(Error::TypeMismatch {
+        expected: "anyarray",
+        actual: super::ops::type_name(two(arg_li)?),
+      });
+    };
+    if threshold_li.is_empty() {
+      return Err(Error::InvalidArgument("thresholds must not be empty"));
+    }
     let mut lower = f64::NEG_INFINITY;
+    let mut bucket: Option<usize> = None;
     for index in 0..threshold_li.len() {
       let value = threshold_li.get_owned(index).unwrap_or(OwnedDatum::Null);
+      if value.is_null() {
+        return Err(Error::InvalidArgument("thresholds must not contain null"));
+      }
       let bound = as_f64(value.as_datum())?;
+      if bound.is_nan() {
+        return Err(Error::InvalidArgument("thresholds must not contain NaN"));
+      }
       if bound < lower {
         return Err(Error::InvalidArgument("thresholds must be ascending"));
       }
-      if op < bound {
-        return i32::try_from(index)
-          .map(Datum::Int4)
-          .map_err(|_| Error::NumericOutOfRange("width_bucket"));
+      if bucket.is_none() && !op.is_nan() && op < bound {
+        bucket = Some(index);
       }
       lower = bound;
     }
-    return i32::try_from(threshold_li.len())
+    let idx = if op.is_nan() {
+      threshold_li.len()
+    } else {
+      bucket.unwrap_or(threshold_li.len())
+    };
+    return i32::try_from(idx)
       .map(Datum::Int4)
       .map_err(|_| Error::NumericOutOfRange("width_bucket"));
   }
@@ -136,30 +153,54 @@ fn width_bucket<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   if count <= 0 {
     return Err(Error::InvalidArgument("bucket count must be positive"));
   }
+  if !first.is_finite() || !second.is_finite() {
+    return Err(Error::InvalidArgument("bucket bounds must be finite"));
+  }
   if first == second {
-    return Err(Error::DivisionByZero);
+    return Err(Error::InvalidArgument("bucket bounds must not be equal"));
   }
   let raw = if first < second {
-    if op < first {
+    if op.is_nan() || op >= second {
+      count.saturating_add(1)
+    } else if op < first {
       0
-    } else if op >= second {
-      count + 1
     } else {
-      let scale = (op - first) / (second - first) * count as f64;
-      (scale.floor() as i64).saturating_add(1)
+      bucket_in_range(
+        op - first,
+        second - first,
+        op / 2.0 - first / 2.0,
+        second / 2.0 - first / 2.0,
+        count,
+      )
     }
+  } else if op.is_nan() || op > first {
+    0
+  } else if op <= second {
+    count.saturating_add(1)
   } else {
-    if op > first {
-      0
-    } else if op <= second {
-      count + 1
-    } else {
-      let scale = (first - op) / (first - second) * count as f64;
-      -((scale.floor() as i64).saturating_add(1))
-    }
+    bucket_in_range(
+      first - op,
+      first - second,
+      first / 2.0 - op / 2.0,
+      first / 2.0 - second / 2.0,
+      count,
+    )
   };
   let value = i32::try_from(raw).map_err(|_| Error::NumericOutOfRange("width_bucket"))?;
   Ok(Datum::Int4(value))
+}
+
+/// Computes the 1-based bucket for an in-range operand, splitting by `2.0`
+/// when `den` overflows `f64::MAX` and clamping float rounding at `count`.
+fn bucket_in_range(num: f64, den: f64, half_num: f64, half_den: f64, count: i64) -> i64 {
+  let ratio = if den.is_finite() {
+    num / den
+  } else {
+    half_num / half_den
+  };
+  let scale = (ratio * count as f64).floor() as i64;
+  let clamped = if scale >= count { count - 1 } else { scale };
+  clamped.saturating_add(1)
 }
 
 /// First required argument.

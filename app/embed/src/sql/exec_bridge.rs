@@ -32,6 +32,7 @@ use anydb_gen::{
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into, index_prefix};
 use anydb_kv::{DagPlan, KvBackend, ReadMode, compile_expr_ir, field_type};
 use anydb_kv_proto::tipb::{ColumnInfo, Expr};
+use anydb_parser::{CreateObject, Node, Stmt, parse as parse_pg};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
   PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
@@ -46,8 +47,10 @@ use anydb_plan::{
     TiKvExec, prune_columns,
   },
 };
-use anydb_plpgsql::{PlSqlHost, SqlOutcome};
-use anydb_plugin_spi::{PluginSqlResult, PluginSqlRow, plugin_err};
+use anydb_plpgsql::{FunctionKind, PlSqlHost, RetKind, SqlOutcome, Volatility};
+use anydb_plugin_spi::{
+  PluginFuncDef, PluginRegistry, PluginSqlResult, PluginSqlRow, PluginVolatility, plugin_err,
+};
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{
   JoinKind as AstJoinKind, LockStrength as AstLockStrength, LockWait as AstLockWait, SortDir,
@@ -56,7 +59,7 @@ use anydb_store::{LockStrength as StoreLockStrength, LockWaitPolicy, SqlTxn, Tab
 use anydb_sysview::{
   AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, RoutineMeta,
   SessionAuth as AnyDbSysviewSessionAuth, SnapshotSource, SysContext, UsageCounter, UsageSnapshot,
-  relation_by_oid,
+  relation_by_oid, schema_pg_oid,
 };
 use anydb_trigger::RowImage;
 use hio::sync::Mutex;
@@ -66,12 +69,13 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::util;
 use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
+  pl_host::PlSessionHost,
   sql::dml::{build_pl_host, flush_pl_host},
-  tier2::Tier2State,
+  tier2::{SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
 };
 
 /// System-view host used by the embedded PostgreSQL engine.
-type PgHost = SysEvalHost<PgSysViewProvider>;
+pub(crate) type PgHost = SysEvalHost<PgSysViewProvider>;
 
 /// Shared execution inputs passed from the session into query compilation.
 pub(crate) struct BridgeCtx<'a> {
@@ -136,6 +140,52 @@ pub(crate) async fn execute_query_plan(
   execute_query_plan_rc(ctx, effective_plan, param_li).await
 }
 
+/// Builds an optional PL/SQL host and system-view host when `plan` uses extensions,
+/// `LANGUAGE sql` UDFs, or system views/functions.
+pub(crate) async fn prepare_exec_host(
+  ctx: &BridgeCtx<'_>,
+  plan: &PlanRef<'_>,
+) -> PgResult<(Option<Rc<RefCell<PlSessionHost>>>, Option<Rc<PgHost>>)> {
+  let uses_ext = plan_uses_ext(plan);
+  let pl_host_cell = if uses_ext {
+    let mut guard = ctx.txn.lock().await;
+    let host = build_pl_host(ctx.engine, ctx.auth, &mut guard, true, ctx.guc).await?;
+    Some(Rc::new(RefCell::new(host)))
+  } else {
+    None
+  };
+  let spi_cb = pl_host_cell.as_ref().map(|cell| {
+    let pl_ref = Rc::clone(cell);
+    let cb: SpiExecFn = Rc::new(move |sql, _read_only, max_rows| {
+      let outcome = {
+        let mut host = pl_ref.borrow_mut();
+        host
+          .execute_sql(sql, &[])
+          .map_err(|err| plugin_err(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+      };
+      Ok(sql_outcome_to_plugin(outcome, max_rows))
+    });
+    cb
+  });
+  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cb, pl_host_cell.clone());
+  Ok((pl_host_cell, sys_host))
+}
+
+/// Flushes dirty PL/SQL host tables back into the active transaction.
+pub(crate) async fn flush_exec_host(
+  ctx: &BridgeCtx<'_>,
+  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
+) -> PgResult<()> {
+  if let Some(cell) = pl_host_cell
+    && let Ok(inner) = Rc::try_unwrap(cell)
+  {
+    let mut host = inner.into_inner();
+    let mut guard = ctx.txn.lock().await;
+    flush_pl_host(ctx.engine, &mut host, &mut guard).await?;
+  }
+  Ok(())
+}
+
 /// Compiles and pulls a shared query plan without cloning [`PlanIr`].
 pub(crate) async fn execute_query_plan_rc(
   ctx: &BridgeCtx<'_>,
@@ -143,29 +193,10 @@ pub(crate) async fn execute_query_plan_rc(
   param_li: Vec<OwnedDatum>,
 ) -> PgResult<Vec<DataRow>> {
   Box::pin(async move {
-    let uses_ext = plan_uses_ext(&PlanIr::as_ref(&plan_rc));
-    let pl_host_cell = if uses_ext {
-      let mut guard = ctx.txn.lock().await;
-      let host = build_pl_host(ctx.engine, ctx.auth, &mut guard, true, ctx.guc).await?;
-      Some(Rc::new(RefCell::new(host)))
-    } else {
-      None
+    let (pl_host_cell, sys_host) = {
+      let plan_ref = PlanIr::as_ref(&plan_rc);
+      prepare_exec_host(ctx, &plan_ref).await?
     };
-    let spi_cb = pl_host_cell.as_ref().map(|cell| {
-      let pl_ref = Rc::clone(cell);
-      let cb: SpiExecFn = Rc::new(move |sql, _read_only, max_rows| {
-        let outcome = {
-          let mut host = pl_ref.borrow_mut();
-          host
-            .execute_sql(sql, &[])
-            .map_err(|err| plugin_err(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        };
-        Ok(sql_outcome_to_plugin(outcome, max_rows))
-      });
-      cb
-    });
-    let plan_ref = PlanIr::as_ref(&plan_rc);
-    let sys_host = build_sys_host_if_needed_with_spi(ctx, &plan_ref, spi_cb);
     let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, sys_host.clone())?;
     let mut exec_ctx =
       ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget).with_abort(ctx.abort.clone());
@@ -177,13 +208,7 @@ pub(crate) async fn execute_query_plan_rc(
       row_li.extend(chunk.into_row_li());
     }
     drop(exec);
-    if let Some(cell) = pl_host_cell
-      && let Ok(inner) = Rc::try_unwrap(cell)
-    {
-      let mut host = inner.into_inner();
-      let mut guard = ctx.txn.lock().await;
-      flush_pl_host(ctx.engine, &mut host, &mut guard).await?;
-    }
+    flush_exec_host(ctx, pl_host_cell).await?;
     Ok(row_li)
   })
   .await
@@ -330,7 +355,7 @@ fn compile_plan_rc_with_spi(
   compiler.build_root().map_err(exec_diag)
 }
 
-fn plan_uses_ext(plan: &PlanRef<'_>) -> bool {
+pub(crate) fn plan_uses_ext(plan: &PlanRef<'_>) -> bool {
   plan
     .node_li
     .iter()
@@ -342,7 +367,7 @@ fn plan_uses_ext(plan: &PlanRef<'_>) -> bool {
       .any(|node| matches!(node, ExprNode::FuncCall { id, .. } if *id == FuncId::ExtFunc))
 }
 
-fn plan_needs_sys_host(plan: &PlanRef<'_>) -> bool {
+pub(crate) fn plan_needs_sys_host(plan: &PlanRef<'_>) -> bool {
   plan.node_li.iter().any(|node| {
     matches!(
       node,
@@ -364,6 +389,49 @@ fn plan_needs_sys_host(plan: &PlanRef<'_>) -> bool {
   })
 }
 
+fn schema_oid_by_name(catalog: &EmbedCatalog, name: &str) -> u32 {
+  if name.eq_ignore_ascii_case("pg_catalog") {
+    return 11;
+  }
+  if name.eq_ignore_ascii_case("information_schema") {
+    return 13_207;
+  }
+  catalog
+    .schema_li
+    .iter()
+    .find(|s| s.name.as_str().eq_ignore_ascii_case(name))
+    .map_or(2_200, |s| schema_pg_oid(s.schema_id))
+}
+
+fn pl_return_oid(src: &str, ret: RetKind) -> u32 {
+  match ret {
+    RetKind::Void => SqlType::Void.oid().0,
+    RetKind::Trigger => 2_279,
+    RetKind::Record | RetKind::Table => 2_249,
+    RetKind::Scalar | RetKind::SetOfScalar => {
+      if let Ok(parsed) = parse_pg(src)
+        && let Some(&stmt_id) = parsed.stmt_li.first()
+        && let Stmt::Create(create) = parsed.stmt(stmt_id)
+        && let CreateObject::Function(def) = &create.object
+        && let Some(ret_id) = def.return_type
+        && let Node::Type(tn) = parsed.arena.node(ret_id)
+      {
+        let base = tn
+          .builtin
+          .unwrap_or_else(|| super::resolve_type_and_elem(tn.span.slice(src)).0);
+        let elem = (tn.array_dim > 0).then_some(base);
+        let ty = if tn.array_dim > 0 {
+          SqlType::AnyArray
+        } else {
+          base
+        };
+        return type_pg_oid(ty, elem);
+      }
+      SqlType::Text.oid().0
+    }
+  }
+}
+
 fn build_snapshot_source(
   engine: &EngineCtx,
   auth: &SessionAuth,
@@ -381,25 +449,21 @@ fn build_snapshot_source(
   for view in dir.view_li(auth.tenant_id, auth.db_id) {
     source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
   }
-  let (ext_meta_li, avail_meta_li) = {
+  let (ext_meta_li, avail_meta_li, ext_func_li, ext_installed_li) = {
     let reg = engine.plugin_reg.borrow();
     let installed_li = engine.plugin_host.installed_extension_li(&reg);
     let owner_oid = u32::try_from(auth.role_id.get()).unwrap_or(10);
     let ext_meta_li: Vec<ExtensionMeta> = installed_li
-      .into_iter()
+      .iter()
       .map(|ext| {
-        let schema_oid = catalog
-          .schema_li
-          .iter()
-          .find(|s| s.name.as_str() == ext.schema)
-          .map_or(2200, |s| u32::try_from(s.schema_id.get()).unwrap_or(2200));
+        let schema_oid = schema_oid_by_name(catalog, &ext.schema);
         ExtensionMeta {
           oid: ext.oid,
-          name: ext.name,
+          name: ext.name.clone(),
           owner: owner_oid,
           schema_oid,
           relocatable: ext.relocatable,
-          version: ext.version,
+          version: ext.version.clone(),
         }
       })
       .collect();
@@ -414,28 +478,106 @@ fn build_snapshot_source(
         comment: ext.comment,
       })
       .collect();
-    (ext_meta_li, avail_meta_li)
+    let ext_func_li = reg.all_func_li();
+    (ext_meta_li, avail_meta_li, ext_func_li, installed_li)
   };
-  let routine_li: Vec<RoutineMeta> = engine
-    .tier2
-    .sql_function_li()
-    .into_iter()
-    .map(|routine| RoutineMeta {
-      oid: seed_oid(&format!("routine.{}", routine.name)),
+  let mut routine_li: Vec<RoutineMeta> = Vec::new();
+  for routine in engine.tier2.sql_function_li() {
+    let sig_text = routine.sig_text();
+    let namespace_oid = schema_oid_by_name(catalog, &routine.schema);
+    let arg_ty_li = routine.pg_arg_oid_li();
+    let rettype = routine.pg_ret_oid();
+    routine_li.push(RoutineMeta {
+      oid: seed_oid(&format!("routine.sql.{sig_text}")),
       name: routine.name,
-      arg_ty_li: routine
-        .arg_ty_li
-        .iter()
-        .map(|sql_type| sql_type.oid().0)
-        .collect(),
-      rettype: routine.ret_ty.oid().0,
+      namespace_oid,
+      arg_ty_li,
+      arg_name_li: routine.arg_name_li,
+      rettype,
       kind: 'f',
       retset: routine.returns_set,
-      volatile: 'v',
+      volatile: routine.volatile,
+      strict: routine.strict,
       lang: 14,
       src: routine.body,
-    })
-    .collect();
+    });
+  }
+  for func in engine.tier2.pl_function_li() {
+    let sig = pl_sig_key(&func);
+    let namespace_oid = schema_oid_by_name(catalog, &sig.schema);
+    let arg_ty_li = sig
+      .arg_ty_li
+      .iter()
+      .map(|(ty, elem)| type_pg_oid(*ty, *elem))
+      .collect();
+    let arg_name_li = func
+      .param_li
+      .iter()
+      .filter(|p| p.mode.is_input())
+      .map(|p| p.name.clone().unwrap_or_default())
+      .collect();
+    let volatile = match func.volatility {
+      Volatility::Immutable => 'i',
+      Volatility::Stable => 's',
+      Volatility::Volatile => 'v',
+    };
+    let kind = if matches!(func.kind, FunctionKind::Procedure) {
+      'p'
+    } else {
+      'f'
+    };
+    let retset = matches!(func.ret, RetKind::SetOfScalar | RetKind::Table);
+    let rettype = pl_return_oid(&func.source, func.ret);
+    routine_li.push(RoutineMeta {
+      oid: seed_oid(&format!("routine.pl.{}", sig.sig_text())),
+      name: sig.name,
+      namespace_oid,
+      arg_ty_li,
+      arg_name_li,
+      rettype,
+      kind,
+      retset,
+      volatile,
+      strict: func.strict,
+      lang: 9_020,
+      src: func.body_src,
+    });
+  }
+  for func in ext_func_li {
+    let schema_name = ext_installed_li
+      .iter()
+      .find(|ext| ext.func_name_li.iter().any(|f| f == &func.name))
+      .map_or("public", |ext| ext.schema.as_str());
+    let namespace_oid = schema_oid_by_name(catalog, schema_name);
+    let arg_ty_li: Vec<u32> = func.arg_ty_li.iter().map(|t| t.oid().0).collect();
+    let volatile = match func.volatility {
+      PluginVolatility::Immutable => 'i',
+      PluginVolatility::Stable => 's',
+      PluginVolatility::Volatile => 'v',
+    };
+    let mut sig_tag = format!("routine.ext.{}.{}(", schema_name, func.name);
+    for (idx, oid) in arg_ty_li.iter().enumerate() {
+      if idx != 0 {
+        sig_tag.push(',');
+      }
+      sig_tag.push_str(&oid.to_string());
+    }
+    sig_tag.push(')');
+    routine_li.push(RoutineMeta {
+      oid: seed_oid(&sig_tag),
+      name: func.name.clone(),
+      namespace_oid,
+      arg_ty_li,
+      arg_name_li: Vec::new(),
+      rettype: func.ret_ty.oid().0,
+      kind: 'f',
+      retset: func.returns_set,
+      volatile,
+      strict: func.strict,
+      lang: 13,
+      src: func.name,
+    });
+  }
   source
     .with_enum_li(catalog.enum_li.clone())
     .with_extension_li(ext_meta_li)
@@ -443,7 +585,129 @@ fn build_snapshot_source(
     .with_routine_li(routine_li)
 }
 
-fn build_sys_host_with_spi(ctx: &BridgeCtx<'_>, spi_cb: Option<SpiExecFn>) -> Option<Rc<PgHost>> {
+fn build_plugin_reg_for_query(
+  engine: &EngineCtx,
+  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
+) -> Rc<RefCell<PluginRegistry>> {
+  let sql_li = engine.tier2.sql_function_li();
+  if sql_li.is_empty() {
+    return Rc::clone(&engine.plugin_reg);
+  }
+  let mut merged = PluginRegistry::new();
+  {
+    let base = engine.plugin_reg.borrow();
+    for func in base.all_func_li() {
+      merged.register_func(func);
+    }
+  }
+  for routine in sql_li {
+    merged.register_func(build_sql_udf_plugin_def(&routine, pl_host_cell.clone()));
+  }
+  Rc::new(RefCell::new(merged))
+}
+
+fn build_sql_udf_plugin_def(
+  routine: &SqlRoutine,
+  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
+) -> PluginFuncDef {
+  let vol = match routine.volatile {
+    'i' => PluginVolatility::Immutable,
+    's' => PluginVolatility::Stable,
+    _ => PluginVolatility::Volatile,
+  };
+  let body = routine.exec_body.clone();
+  let runtime_key = routine.runtime_key();
+  if routine.returns_set {
+    let cell = pl_host_cell;
+    PluginFuncDef::set_returning(
+      runtime_key,
+      routine.arg_ty_li.clone(),
+      routine.ret_ty,
+      Rc::new(move |arg_li, ctx| {
+        let row_li = run_sql_udf_body(&body, arg_li, cell.as_ref(), ctx)?;
+        Ok(row_li)
+      }),
+    )
+    .with_out_col_li(routine.out_col_li.clone())
+    .with_strict(routine.strict)
+    .with_volatility(vol)
+  } else {
+    let cell = pl_host_cell;
+    PluginFuncDef::scalar(
+      runtime_key,
+      routine.arg_ty_li.clone(),
+      routine.ret_ty,
+      Rc::new(move |arg_li, ctx| {
+        let mut row_li = run_sql_udf_body(&body, arg_li, cell.as_ref(), ctx)?;
+        Ok(
+          row_li
+            .drain(..)
+            .next()
+            .and_then(|mut cols| cols.drain(..).next())
+            .unwrap_or(OwnedDatum::Null),
+        )
+      }),
+    )
+    .with_strict(routine.strict)
+    .with_volatility(vol)
+  }
+}
+
+fn run_sql_udf_body(
+  body: &str,
+  arg_li: &[OwnedDatum],
+  pl_host_cell: Option<&Rc<RefCell<PlSessionHost>>>,
+  ctx: &mut dyn anydb_plugin_spi::PluginCallCtx,
+) -> anydb_plugin_spi::Result<Vec<Vec<OwnedDatum>>> {
+  if let Some(cell) = pl_host_cell {
+    let mut host = cell.borrow_mut();
+    let mut last_rows = Vec::new();
+    for stmt in util::split_sql_statements(body) {
+      let trimmed = stmt.trim();
+      if trimmed.is_empty() {
+        continue;
+      }
+      let outcome = host
+        .execute_sql(trimmed, arg_li)
+        .map_err(|err| plugin_err(static_sqlstate(err.sqlstate()), err.to_string()))?;
+      last_rows = outcome.row_li;
+    }
+    return Ok(last_rows);
+  }
+  let mut last_rows = Vec::new();
+  for stmt in util::split_sql_statements(body) {
+    let trimmed = stmt.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    let res = ctx.exec_sql(trimmed, false, 0)?;
+    last_rows = res.row_li.into_iter().map(|r| r.value_li).collect();
+  }
+  Ok(last_rows)
+}
+
+fn static_sqlstate(code: &str) -> &'static str {
+  match code {
+    "54001" => "54001",
+    "42883" => "42883",
+    "42601" => "42601",
+    "42P01" => "42P01",
+    "22012" => "22012",
+    "22000" => "22000",
+    "22023" => "22023",
+    "42804" => "42804",
+    "0A000" => "0A000",
+    "21000" => "21000",
+    "P0001" => "P0001",
+    _ => "XX000",
+  }
+}
+
+fn build_sys_host_with_pl(
+  ctx: &BridgeCtx<'_>,
+  spi_cb: Option<SpiExecFn>,
+  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
+) -> Option<Rc<PgHost>> {
   let catalog = ctx.catalog?;
   let source = build_snapshot_source(ctx.engine, ctx.auth, catalog);
   let reg_guc = Rc::clone(&ctx.engine.plugin_reg);
@@ -453,8 +717,9 @@ fn build_sys_host_with_spi(ctx: &BridgeCtx<'_>, spi_cb: Option<SpiExecFn>) -> Op
     reg.set_guc(name, value);
     host_guc.sync_guc_to_abi(name, value, &mut reg);
   });
+  let plugin_reg = build_plugin_reg_for_query(ctx.engine, pl_host_cell);
   let mut host = SysEvalHost::new(PgSysViewProvider::new(ctx.sys_context(now_sec()), source))
-    .with_plugin_reg(Rc::clone(&ctx.engine.plugin_reg))
+    .with_plugin_reg(plugin_reg)
     .with_guc_cb(guc_cb);
   if let Some(cb) = spi_cb {
     host = host.with_spi_cb(cb);
@@ -462,13 +727,14 @@ fn build_sys_host_with_spi(ctx: &BridgeCtx<'_>, spi_cb: Option<SpiExecFn>) -> Op
   Some(Rc::new(host))
 }
 
-fn build_sys_host_if_needed_with_spi(
+fn build_sys_host_if_needed_with_pl(
   ctx: &BridgeCtx<'_>,
   plan: &PlanRef<'_>,
   spi_cb: Option<SpiExecFn>,
+  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
 ) -> Option<Rc<PgHost>> {
   plan_needs_sys_host(plan)
-    .then(|| build_sys_host_with_spi(ctx, spi_cb))
+    .then(|| build_sys_host_with_pl(ctx, spi_cb, pl_host_cell))
     .flatten()
 }
 
@@ -1005,6 +1271,8 @@ fn make_leaf_fn(
               row.push(OwnedDatum::Int8(
                 i64::try_from(row_idx + 1).unwrap_or(i64::MAX),
               ));
+            } else {
+              row.truncate(base_cols);
             }
             row_li.push(row);
           }
@@ -3520,7 +3788,7 @@ fn extract_expr_ref_li(plan: &PlanRef<'_>, range: Range<u32>) -> Result<Vec<Expr
 
 const SERIES_LIMIT: usize = 1_000_000;
 
-fn generate_series(arg_li: &[OwnedDatum]) -> Result<Vec<OwnedDatum>, ExecError> {
+pub(crate) fn generate_series(arg_li: &[OwnedDatum]) -> Result<Vec<OwnedDatum>, ExecError> {
   let start = arg_li.first().map_or(0, datum_i64);
   let stop = arg_li.get(1).map_or(0, datum_i64);
   let step = arg_li.get(2).map_or(1, datum_i64);
@@ -3550,7 +3818,7 @@ fn datum_i64(value: &OwnedDatum) -> i64 {
   }
 }
 
-fn datum_element_li(value: &OwnedDatum) -> Vec<OwnedDatum> {
+pub(crate) fn datum_element_li(value: &OwnedDatum) -> Vec<OwnedDatum> {
   if let OwnedDatum::Array(arr) = value {
     let aref = arr.as_ref();
     return (0..aref.len())
@@ -3610,7 +3878,7 @@ fn jsonb_doc(value: Option<OwnedDatum>) -> Result<Option<JsonbDoc>, ExecError> {
   }
 }
 
-fn jsonb_each_col_li(
+pub(crate) fn jsonb_each_col_li(
   func: TableFunc,
   value: Option<OwnedDatum>,
 ) -> Result<Vec<Vec<OwnedDatum>>, ExecError> {
@@ -3637,7 +3905,7 @@ fn jsonb_each_col_li(
   Ok(vec![key_li, value_li])
 }
 
-fn jsonb_array_element_li(
+pub(crate) fn jsonb_array_element_li(
   func: TableFunc,
   value: Option<OwnedDatum>,
 ) -> Result<Vec<OwnedDatum>, ExecError> {
@@ -3662,7 +3930,7 @@ fn jsonb_array_element_li(
   Ok(out)
 }
 
-fn jsonb_object_key_li(value: Option<OwnedDatum>) -> Result<Vec<OwnedDatum>, ExecError> {
+pub(crate) fn jsonb_object_key_li(value: Option<OwnedDatum>) -> Result<Vec<OwnedDatum>, ExecError> {
   let Some(doc) = jsonb_doc(value)? else {
     return Ok(Vec::new());
   };

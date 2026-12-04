@@ -11,21 +11,31 @@ use std::collections::BTreeSet;
 use anydb_base::{ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SqlType, TableId, TenantId};
 use anydb_catalog::{ConstraintKind, TableMeta};
 use anydb_exec::{DataRow, SlotValue, cmp_datum, eval_expr, predicate_holds};
-use anydb_expr::ExprId;
+use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{
-  AggFunc, BindContext, CatalogView, ConflictAction, PlanId, PlanIr, PlanNode, PlanRef,
-  RoleContext, StmtKind, TableSnapshot,
+  AggFunc, BindContext, CatalogView, ConflictAction, ExprTy, PlanId, PlanIr, PlanNode, PlanRef,
+  RoleContext, Slot, StmtKind, TableFunc, TableSnapshot,
 };
 use anydb_plpgsql::{
   ColumnDesc, Error as PlError, Notice, NoticeLevel, PlSqlHost, Result as PlResult, SqlOutcome,
 };
+use anydb_plugin_spi::LocalPluginCallCtx;
 use anydb_sql_ir::SortDir;
 use anydb_trigger::RowImage;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
-use crate::engine::{DEFAULT_SCHEMA_ID, EmbedCatalog};
+use crate::{
+  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog},
+  sql::{
+    exec_bridge::{
+      datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
+      jsonb_object_key_li,
+    },
+    util::split_sql_statements,
+  },
+};
 
 /// In-memory transactional working copy of one table during PL/pgSQL or trigger execution.
 #[derive(Debug, Clone)]
@@ -69,6 +79,7 @@ pub(crate) struct PlSessionHost {
   pub notice_li: Vec<(NoticeLevel, String)>,
   pub txn_commit: bool,
   pub txn_rollback: bool,
+  sql_call_depth: u8,
 }
 
 impl Default for PlSessionHost {
@@ -108,6 +119,7 @@ impl PlSessionHost {
       notice_li: Vec::new(),
       txn_commit: false,
       txn_rollback: false,
+      sql_call_depth: 0,
     }
   }
 
@@ -131,6 +143,7 @@ impl PlSessionHost {
       notice_li: Vec::new(),
       txn_commit: false,
       txn_rollback: false,
+      sql_call_depth: 0,
     }
   }
 
@@ -254,43 +267,43 @@ impl PlSessionHost {
         for chunk in expr_li.chunks(width) {
           let mut row = Vec::with_capacity(chunk.len());
           for &expr_id in chunk {
-            row.push(
-              eval_expr(plan, expr_id, &[], slot)
-                .map_err(|err| PlError::raise("22000", err.to_string()))?,
-            );
+            row.push(self.eval_expr_in_host(plan, expr_id, &[], slot)?);
           }
           out.push(row);
         }
         Ok((format!("SELECT {}", out.len()), out))
       }
+      PlanNode::TableFunc(func) => self.eval_table_func(plan, func, slot),
       PlanNode::Scan(scan) => {
         let name = self.table_name_for(scan.table_id)?;
-        let Some(table) = self.table_map.get(&name) else {
-          return Ok((String::from("SELECT 0"), Vec::new()));
+        let (col_idx_li, raw_row_li) = {
+          let Some(table) = self.table_map.get(&name) else {
+            return Ok((String::from("SELECT 0"), Vec::new()));
+          };
+          let col_ref_slice = plan
+            .col_ref_li
+            .get(scan.col_li.start as usize..scan.col_li.end as usize)
+            .ok_or_else(|| PlError::raise("XX000", "scan column range invalid"))?;
+          let mut col_idx_li = Vec::with_capacity(col_ref_slice.len());
+          for &col_id in col_ref_slice {
+            let idx = table
+              .meta
+              .column_li
+              .iter()
+              .position(|c| !c.dropped && c.col_id == col_id)
+              .unwrap_or(usize::MAX);
+            col_idx_li.push(idx);
+          }
+          (col_idx_li, table.row_li.clone())
         };
-        let col_ref_slice = plan
-          .col_ref_li
-          .get(scan.col_li.start as usize..scan.col_li.end as usize)
-          .ok_or_else(|| PlError::raise("XX000", "scan column range invalid"))?;
-        let mut col_idx_li = Vec::with_capacity(col_ref_slice.len());
-        for &col_id in col_ref_slice {
-          let idx = table
-            .meta
-            .column_li
-            .iter()
-            .position(|c| !c.dropped && c.col_id == col_id)
-            .unwrap_or(usize::MAX);
-          col_idx_li.push(idx);
-        }
         let mut out = Vec::new();
-        for raw in &table.row_li {
+        for raw in &raw_row_li {
           let mut projected = Vec::with_capacity(col_idx_li.len());
           for &idx in &col_idx_li {
             projected.push(raw.get(idx).cloned().unwrap_or(OwnedDatum::Null));
           }
           if let Some(pred) = scan.filter
-            && !predicate_holds(plan, pred, &projected, slot)
-              .map_err(|err| PlError::raise("22000", err.to_string()))?
+            && !self.predicate_holds_in_host(plan, pred, &projected, slot)?
           {
             continue;
           }
@@ -302,9 +315,7 @@ impl PlSessionHost {
         let (_, row_li) = self.eval_node(plan, *input, slot)?;
         let mut out = Vec::with_capacity(row_li.len());
         for row in row_li {
-          if predicate_holds(plan, *pred, &row, slot)
-            .map_err(|err| PlError::raise("22000", err.to_string()))?
-          {
+          if self.predicate_holds_in_host(plan, *pred, &row, slot)? {
             out.push(row);
           }
         }
@@ -335,10 +346,7 @@ impl PlSessionHost {
           let eval_slot = row_slot_opt.as_ref().unwrap_or(slot);
           let mut projected = Vec::with_capacity(slice.len());
           for item in slice {
-            projected.push(
-              eval_expr(plan, item.expr, &row, eval_slot)
-                .map_err(|err| PlError::raise("22000", err.to_string()))?,
-            );
+            projected.push(self.eval_expr_in_host(plan, item.expr, &row, eval_slot)?);
           }
           out.push(projected);
         }
@@ -459,10 +467,7 @@ impl PlSessionHost {
           for chunk in expr_slice.chunks(width) {
             let mut row = Vec::with_capacity(chunk.len());
             for &expr_id in chunk {
-              row.push(
-                eval_expr(plan, expr_id, &[], slot)
-                  .map_err(|err| PlError::raise("22000", err.to_string()))?,
-              );
+              row.push(self.eval_expr_in_host(plan, expr_id, &[], slot)?);
             }
             row_li.push(row);
           }
@@ -606,8 +611,7 @@ impl PlSessionHost {
             (t.row_li[idx].clone(), ord_li)
           };
           let should_update = if let Some(filter_id) = update.filter {
-            predicate_holds(plan, filter_id, &old_row, slot)
-              .map_err(|err| PlError::raise("22000", err.to_string()))?
+            self.predicate_holds_in_host(plan, filter_id, &old_row, slot)?
           } else if has_from {
             match_li.iter().any(|r| r.first() == old_row.first())
           } else {
@@ -618,8 +622,7 @@ impl PlSessionHost {
           }
           let mut next_row = old_row.clone();
           for assign in &assign_li {
-            let val = eval_expr(plan, assign.value, &old_row, slot)
-              .map_err(|err| PlError::raise("22000", err.to_string()))?;
+            let val = self.eval_expr_in_host(plan, assign.value, &old_row, slot)?;
             if let Some((_, ord)) = col_ord_li.iter().find(|(cid, _)| *cid == assign.col_id) {
               next_row[*ord] = val;
             }
@@ -657,12 +660,16 @@ impl PlSessionHost {
         let row_cnt = self.table_map.get(&name).map_or(0, |t| t.row_li.len());
         let mut delete_idx_li = Vec::new();
         for idx in 0..row_cnt {
-          let Some(row) = self.table_map.get(&name).and_then(|t| t.row_li.get(idx)) else {
+          let Some(row) = self
+            .table_map
+            .get(&name)
+            .and_then(|t| t.row_li.get(idx))
+            .cloned()
+          else {
             continue;
           };
           let keep = if let Some(filter_id) = delete.filter {
-            predicate_holds(plan, filter_id, row, slot)
-              .map_err(|err| PlError::raise("22000", err.to_string()))?
+            self.predicate_holds_in_host(plan, filter_id, &row, slot)?
           } else {
             true
           };
@@ -704,6 +711,403 @@ impl PlSessionHost {
       )),
     }
   }
+
+  fn eval_table_func(
+    &mut self,
+    plan: &PlanRef<'_>,
+    func: &anydb_plan::TableFuncNode,
+    slot: &SlotValue,
+  ) -> PlResult<(String, Vec<DataRow>)> {
+    let expr_li = plan
+      .expr_ref_li
+      .get(func.arg_li.start as usize..func.arg_li.end as usize)
+      .ok_or_else(|| PlError::raise("XX000", "table function argument range invalid"))?
+      .to_vec();
+    let mut eval_arg_li = Vec::with_capacity(expr_li.len());
+    for expr in expr_li {
+      eval_arg_li.push(self.eval_expr_in_host(plan, expr, &[], slot)?);
+    }
+    if func.func == TableFunc::ExtSrf {
+      let fname = func.ext_func_name.as_ref().map_or("", LocalHipStr::as_str);
+      let raw_rows = self.eval_ext_srf(fname, &eval_arg_li)?;
+      let base_cols = func.col_len.max(1) as usize;
+      let mut row_li = Vec::with_capacity(raw_rows.len());
+      for (row_idx, mut row) in raw_rows.into_iter().enumerate() {
+        while row.len() < base_cols {
+          row.push(OwnedDatum::Null);
+        }
+        if func.ordinality {
+          row.truncate(base_cols);
+          row.push(OwnedDatum::Int8(
+            i64::try_from(row_idx + 1).unwrap_or(i64::MAX),
+          ));
+        }
+        row_li.push(row);
+      }
+      return Ok((format!("SELECT {}", row_li.len()), row_li));
+    }
+    let col_li: Vec<Vec<OwnedDatum>> = match func.func {
+      TableFunc::GenerateSeries => {
+        vec![generate_series(&eval_arg_li).map_err(|err| PlError::raise("22000", err.to_string()))?]
+      }
+      TableFunc::Unnest | TableFunc::RowsFrom => eval_arg_li.iter().map(datum_element_li).collect(),
+      TableFunc::JsonbEach | TableFunc::JsonbEachText => {
+        jsonb_each_col_li(func.func, eval_arg_li.first().cloned())
+          .map_err(|err| PlError::raise("22000", err.to_string()))?
+      }
+      TableFunc::JsonbArrayElements | TableFunc::JsonbArrayElementsText => {
+        vec![
+          jsonb_array_element_li(func.func, eval_arg_li.first().cloned())
+            .map_err(|err| PlError::raise("22000", err.to_string()))?,
+        ]
+      }
+      TableFunc::JsonbObjectKeys => {
+        vec![
+          jsonb_object_key_li(eval_arg_li.first().cloned())
+            .map_err(|err| PlError::raise("22000", err.to_string()))?,
+        ]
+      }
+      TableFunc::ExtSrf => unreachable!(),
+    };
+    let row_cnt = col_li.iter().map(Vec::len).max().unwrap_or(0);
+    let col_cnt = (col_li.len() + usize::from(func.ordinality)).max(func.col_len as usize);
+    let mut row_li = Vec::with_capacity(row_cnt);
+    for row_idx in 0..row_cnt {
+      let mut row = Vec::with_capacity(col_cnt);
+      for col in &col_li {
+        row.push(col.get(row_idx).cloned().unwrap_or(OwnedDatum::Null));
+      }
+      if func.ordinality {
+        row.push(OwnedDatum::Int8(
+          i64::try_from(row_idx + 1).unwrap_or(i64::MAX),
+        ));
+      }
+      while row.len() < col_cnt {
+        row.push(OwnedDatum::Null);
+      }
+      row_li.push(row);
+    }
+    Ok((format!("SELECT {}", row_li.len()), row_li))
+  }
+
+  fn predicate_holds_in_host(
+    &mut self,
+    plan: &PlanRef<'_>,
+    expr: ExprId,
+    row: &[OwnedDatum],
+    slot: &SlotValue,
+  ) -> PlResult<bool> {
+    if !expr_has_ext_func(plan, expr) {
+      return predicate_holds(plan, expr, row, slot)
+        .map_err(|err| PlError::raise("22000", err.to_string()));
+    }
+    let val = self.eval_expr_in_host(plan, expr, row, slot)?;
+    Ok(matches!(val, OwnedDatum::Bool(true)))
+  }
+
+  fn eval_expr_in_host(
+    &mut self,
+    plan: &PlanRef<'_>,
+    expr: ExprId,
+    row: &[OwnedDatum],
+    slot: &SlotValue,
+  ) -> PlResult<OwnedDatum> {
+    if !expr_has_ext_func(plan, expr) {
+      return eval_expr(plan, expr, row, slot)
+        .map_err(|err| PlError::raise("22000", err.to_string()));
+    }
+    let Some(node) = plan.expr.node(expr).cloned() else {
+      return Ok(OwnedDatum::Null);
+    };
+    match node {
+      ExprNode::And(left, right) => {
+        let lv = self.eval_expr_in_host(plan, left, row, slot)?;
+        if matches!(lv, OwnedDatum::Bool(false)) {
+          return Ok(OwnedDatum::Bool(false));
+        }
+        let rv = self.eval_expr_in_host(plan, right, row, slot)?;
+        match (lv, rv) {
+          (_, OwnedDatum::Bool(false)) => Ok(OwnedDatum::Bool(false)),
+          (OwnedDatum::Bool(true), OwnedDatum::Bool(true)) => Ok(OwnedDatum::Bool(true)),
+          _ => Ok(OwnedDatum::Null),
+        }
+      }
+      ExprNode::Or(left, right) => {
+        let lv = self.eval_expr_in_host(plan, left, row, slot)?;
+        if matches!(lv, OwnedDatum::Bool(true)) {
+          return Ok(OwnedDatum::Bool(true));
+        }
+        let rv = self.eval_expr_in_host(plan, right, row, slot)?;
+        match (lv, rv) {
+          (_, OwnedDatum::Bool(true)) => Ok(OwnedDatum::Bool(true)),
+          (OwnedDatum::Bool(false), OwnedDatum::Bool(false)) => Ok(OwnedDatum::Bool(false)),
+          _ => Ok(OwnedDatum::Null),
+        }
+      }
+      ExprNode::Case { when_li, default } => {
+        let range = plan.expr.arg_slice(when_li).unwrap_or(&[]).to_vec();
+        for &[cond_expr, then_expr] in range.as_chunks::<2>().0 {
+          let cond = self.eval_expr_in_host(plan, cond_expr, row, slot)?;
+          if matches!(cond, OwnedDatum::Bool(true)) {
+            return self.eval_expr_in_host(plan, then_expr, row, slot);
+          }
+        }
+        self.eval_expr_in_host(plan, default, row, slot)
+      }
+      ExprNode::Coalesce(range) => {
+        let item_li = plan.expr.arg_slice(range).unwrap_or(&[]).to_vec();
+        for item in item_li {
+          let val = self.eval_expr_in_host(plan, item, row, slot)?;
+          if !val.is_null() {
+            return Ok(val);
+          }
+        }
+        Ok(OwnedDatum::Null)
+      }
+      ExprNode::FuncCall {
+        id: FuncId::ExtFunc,
+        arg_li,
+      } => {
+        let arg_id_li = plan.expr.arg_slice(arg_li).unwrap_or(&[]).to_vec();
+        let mut arg_val_li = Vec::with_capacity(arg_id_li.len());
+        for arg_id in arg_id_li {
+          arg_val_li.push(self.eval_expr_in_host(plan, arg_id, row, slot)?);
+        }
+        let fname = plan.func_name(expr).unwrap_or("");
+        self.eval_ext_scalar(fname, &arg_val_li)
+      }
+      ExprNode::Unary { op, arg } => {
+        let val = self.eval_expr_in_host(plan, arg, row, slot)?;
+        let ty = expr_ty_of(plan, expr);
+        eval_synth_plan(ty, vec![val], |_synth, p| ExprNode::Unary { op, arg: p[0] })
+      }
+      ExprNode::Not(arg) => {
+        let val = self.eval_expr_in_host(plan, arg, row, slot)?;
+        let ty = expr_ty_of(plan, expr);
+        eval_synth_plan(ty, vec![val], |_, p| ExprNode::Not(p[0]))
+      }
+      ExprNode::Cast { arg, to } => {
+        let val = self.eval_expr_in_host(plan, arg, row, slot)?;
+        let ty = expr_ty_of(plan, expr);
+        eval_synth_plan(ty, vec![val], |_, p| ExprNode::Cast { arg: p[0], to })
+      }
+      ExprNode::Binary { op, left, right } => {
+        let lv = self.eval_expr_in_host(plan, left, row, slot)?;
+        let rv = self.eval_expr_in_host(plan, right, row, slot)?;
+        let ty = expr_ty_of(plan, expr);
+        eval_synth_plan(ty, vec![lv, rv], |_, p| ExprNode::Binary {
+          op,
+          left: p[0],
+          right: p[1],
+        })
+      }
+      ExprNode::IsDistinct {
+        left,
+        right,
+        negated,
+      } => {
+        let lv = self.eval_expr_in_host(plan, left, row, slot)?;
+        let rv = self.eval_expr_in_host(plan, right, row, slot)?;
+        let ty = expr_ty_of(plan, expr);
+        eval_synth_plan(ty, vec![lv, rv], |_, p| ExprNode::IsDistinct {
+          left: p[0],
+          right: p[1],
+          negated,
+        })
+      }
+      ExprNode::NullIf(left, right) => {
+        let lv = self.eval_expr_in_host(plan, left, row, slot)?;
+        let rv = self.eval_expr_in_host(plan, right, row, slot)?;
+        let ty = expr_ty_of(plan, expr);
+        eval_synth_plan(ty, vec![lv, rv], |_, p| ExprNode::NullIf(p[0], p[1]))
+      }
+      ExprNode::FuncCall { id, arg_li } => {
+        let arg_id_li = plan.expr.arg_slice(arg_li).unwrap_or(&[]).to_vec();
+        let mut arg_val_li = Vec::with_capacity(arg_id_li.len());
+        for arg_id in arg_id_li {
+          arg_val_li.push(self.eval_expr_in_host(plan, arg_id, row, slot)?);
+        }
+        let ty = expr_ty_of(plan, expr);
+        eval_synth_plan(ty, arg_val_li, |synth, p| {
+          let start = u32::try_from(synth.expr_arg_li.len()).unwrap_or(0);
+          synth.expr_arg_li.extend_from_slice(p);
+          let end = u32::try_from(synth.expr_arg_li.len()).unwrap_or(0);
+          ExprNode::FuncCall {
+            id,
+            arg_li: start..end,
+          }
+        })
+      }
+      _ => eval_expr(plan, expr, row, slot).map_err(|err| PlError::raise("22000", err.to_string())),
+    }
+  }
+
+  fn eval_ext_scalar(&mut self, fname: &str, arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
+    if let Some(routine) = self
+      .catalog
+      .sql_func_li
+      .iter()
+      .find(|r| r.runtime_key() == fname || (r.name == fname && r.arg_ty_li.len() == arg_li.len()))
+      .cloned()
+    {
+      if routine.strict && arg_li.iter().any(OwnedDatum::is_null) {
+        return Ok(OwnedDatum::Null);
+      }
+      let row_li = self.run_nested_sql_routine(&routine.exec_body, arg_li)?;
+      return Ok(
+        row_li
+          .into_iter()
+          .next()
+          .and_then(|mut cols| cols.drain(..).next())
+          .unwrap_or(OwnedDatum::Null),
+      );
+    }
+    let func_def = self
+      .catalog
+      .plugin_reg
+      .as_ref()
+      .and_then(|reg| reg.borrow().resolve_func(fname, arg_li.len()).cloned())
+      .ok_or_else(|| PlError::raise("42883", format!("function \"{fname}\" does not exist")))?;
+    let mut call_ctx = LocalPluginCallCtx::new(None);
+    func_def
+      .eval_scalar(arg_li, &mut call_ctx)
+      .map_err(|err| PlError::raise(err.sqlstate, err.message.clone()))
+  }
+
+  fn eval_ext_srf(&mut self, fname: &str, arg_li: &[OwnedDatum]) -> PlResult<Vec<DataRow>> {
+    if let Some(routine) = self
+      .catalog
+      .sql_func_li
+      .iter()
+      .find(|r| r.runtime_key() == fname || (r.name == fname && r.arg_ty_li.len() == arg_li.len()))
+      .cloned()
+    {
+      if routine.strict && arg_li.iter().any(OwnedDatum::is_null) {
+        return Ok(Vec::new());
+      }
+      return self.run_nested_sql_routine(&routine.exec_body, arg_li);
+    }
+    let func_def = self
+      .catalog
+      .plugin_reg
+      .as_ref()
+      .and_then(|reg| reg.borrow().resolve_func(fname, arg_li.len()).cloned())
+      .ok_or_else(|| PlError::raise("42883", format!("function \"{fname}\" does not exist")))?;
+    let mut call_ctx = LocalPluginCallCtx::new(None);
+    func_def
+      .eval_set(arg_li, &mut call_ctx)
+      .map_err(|err| PlError::raise(err.sqlstate, err.message.clone()))
+  }
+
+  fn run_nested_sql_routine(
+    &mut self,
+    body: &str,
+    arg_li: &[OwnedDatum],
+  ) -> PlResult<Vec<DataRow>> {
+    if self.sql_call_depth >= 32 {
+      return Err(PlError::raise(
+        "54001",
+        "LANGUAGE sql recursion exceeds the maximum depth",
+      ));
+    }
+    self.sql_call_depth = self.sql_call_depth.saturating_add(1);
+    let res = (|| {
+      let mut last_rows = Vec::new();
+      for stmt in split_sql_statements(body) {
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() {
+          continue;
+        }
+        let outcome = self.execute_sql(trimmed, arg_li)?;
+        last_rows = outcome.row_li;
+      }
+      Ok(last_rows)
+    })();
+    self.sql_call_depth = self.sql_call_depth.saturating_sub(1);
+    res
+  }
+}
+
+fn expr_has_ext_func(plan: &PlanRef<'_>, root: ExprId) -> bool {
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr.node(id) else {
+      continue;
+    };
+    match node {
+      ExprNode::FuncCall {
+        id: FuncId::ExtFunc,
+        ..
+      } => return true,
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.extend_from_slice(plan.expr.arg_slice(when_li.clone()).unwrap_or(&[]));
+        stack.push(*default);
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        stack.extend_from_slice(plan.expr.arg_slice(range.clone()).unwrap_or(&[]));
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+fn expr_ty_of(plan: &PlanRef<'_>, expr: ExprId) -> ExprTy {
+  plan
+    .expr_ty_li
+    .get(expr.index())
+    .copied()
+    .unwrap_or(ExprTy {
+      sql_type: SqlType::Unknown,
+      nullable: true,
+    })
+}
+
+fn eval_synth_plan(
+  out_ty: ExprTy,
+  param_val_li: Vec<OwnedDatum>,
+  build_node: impl FnOnce(&mut PlanIr, &[ExprId]) -> ExprNode,
+) -> PlResult<OwnedDatum> {
+  let mut synth = PlanIr::new();
+  let mut param_expr_li = Vec::with_capacity(param_val_li.len());
+  for (idx, val) in param_val_li.iter().enumerate() {
+    let sql_type = val.as_datum().sql_type().unwrap_or(SqlType::Unknown);
+    let slot_idx = u32::try_from(idx).unwrap_or(0);
+    let param_slot = synth
+      .push_slot(Slot::Param(slot_idx))
+      .map_err(|err| PlError::raise("XX000", err.to_string()))?;
+    let expr = synth
+      .push_expr(
+        ExprNode::Param(param_slot),
+        ExprTy {
+          sql_type,
+          nullable: val.is_null(),
+        },
+      )
+      .map_err(|err| PlError::raise("XX000", err.to_string()))?;
+    param_expr_li.push(expr);
+  }
+  let node = build_node(&mut synth, &param_expr_li);
+  let root = synth
+    .push_expr(node, out_ty)
+    .map_err(|err| PlError::raise("XX000", err.to_string()))?;
+  let synth_ref = PlanIr::as_ref(&synth);
+  let slot = SlotValue {
+    param_li: param_val_li,
+    ..SlotValue::default()
+  };
+  eval_expr(&synth_ref, root, &[], &slot).map_err(|err| PlError::raise("22000", err.to_string()))
 }
 
 impl PlSqlHost for PlSessionHost {

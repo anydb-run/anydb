@@ -154,6 +154,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "ipnet",
+ "itoa",
  "jiff 1.1.0",
  "roaring",
  "serde",
@@ -162,6 +163,7 @@ dependencies = [
  "strum",
  "thiserror 2.0.21",
  "uuid",
+ "zmij",
 ]
 
 [[package]]
@@ -939,6 +941,7 @@ dependencies = [
  "anydb_tuple",
  "bigdecimal",
  "ctor",
+ "hio",
  "hipstr",
  "ihash",
  "log_init",

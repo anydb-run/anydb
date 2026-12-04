@@ -26,7 +26,7 @@ use crate::{
   error::{Error, Result},
   eval::{
     EvalEnv, EvalScratch, OuterRowCell, SlotValue, SubqueryCell, SysEvalHost, SysViewHostSpi,
-    eval_expr_env, eval_expr_with_env,
+    eval_expr_env,
   },
   expr::{Predicate, ScalarExpr, SlotLane},
   operator::{
@@ -256,32 +256,23 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
           .get(values.item_li.start as usize..values.item_li.end as usize)
           .ok_or(Error::Invalid("VALUES range is out of range"))?;
         let col_len = values.col_len as usize;
-        let mut row_li: Vec<DataRow> = Vec::new();
-        let slot = SlotValue {
-          param_li: self.param_li.clone(),
-          ..SlotValue::default()
-        };
-        let mut scratch = EvalScratch::new(&plan);
-        for row in expr_li.chunks(col_len.max(1)) {
-          let mut out = Vec::with_capacity(row.len());
-          for expr in row {
-            out.push(eval_expr_with_env(
-              &plan,
-              *expr,
-              &[],
-              &slot,
-              &mut scratch,
-              self.env(),
-            )?);
-          }
-          row_li.push(out);
-        }
-        let out_ty = expr_li
+        let out_ty: Vec<SqlType> = expr_li
           .iter()
           .take(col_len)
           .map(|expr| plan.expr_ty(*expr).sql_type)
           .collect();
-        Ok(PhysExec::Values(ValuesExec::new(out_ty, row_li)))
+        let mut expr_row_li: Vec<Vec<ScalarExpr>> = Vec::new();
+        for row in expr_li.chunks(col_len.max(1)) {
+          let mut out = Vec::with_capacity(row.len());
+          for expr in row {
+            out.push(self.expr(*expr));
+          }
+          expr_row_li.push(out);
+        }
+        Ok(PhysExec::Values(ValuesExec::from_expr_li(
+          out_ty,
+          expr_row_li,
+        )))
       }
       PlanNode::Filter { input, pred } => {
         if self.correlated_subqueries(&[pred]).is_empty()
@@ -1194,6 +1185,13 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
           None => agg_out_ty(func, None),
         };
         if let Some(arg) = item.arg
+          && let Some(second) = item.offset
+        {
+          Ok((
+            WindowFuncSpec::AggregatePairExpr(func, self.expr(arg), self.expr(second)),
+            ty,
+          ))
+        } else if let Some(arg) = item.arg
           && let Some(col) = column_of(&PlanIr::as_ref(&self.plan), arg)
         {
           Ok((WindowFuncSpec::Aggregate(func, col), ty))

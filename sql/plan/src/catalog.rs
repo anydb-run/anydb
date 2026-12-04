@@ -214,6 +214,15 @@ pub trait CatalogView {
   fn plugin_func(&self, _name: &str, _arg_cnt: usize) -> Option<PluginFuncDef> {
     None
   }
+  /// Resolves an installed extension or SQL routine matching an optional schema, name and argument types.
+  fn resolve_plugin_func(
+    &self,
+    _schema: Option<&str>,
+    name: &str,
+    arg_ty_li: &[SqlType],
+  ) -> Option<PluginFuncDef> {
+    self.plugin_func(name, arg_ty_li.len())
+  }
   /// Resolves an installed extension operator by symbol and operand types.
   fn plugin_op(
     &self,

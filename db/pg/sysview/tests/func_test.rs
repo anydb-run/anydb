@@ -423,3 +423,143 @@ fn niladic_role_catalog_and_null_strict_inputs() {
     );
   }
 }
+
+#[test]
+fn advisory_null_strict_and_unlock_all_preserves_xact() {
+  use std::{cell::RefCell, rc::Rc};
+
+  use anydb_sysview::AdvisoryLockState;
+
+  let (source, mut ctx1) = setup();
+  let (_, mut ctx2) = setup();
+  ctx2.backend_pid = 4243;
+  let shared = Rc::new(RefCell::new(AdvisoryLockState::new()));
+  ctx1 = ctx1.with_advisory(Rc::clone(&shared));
+  ctx2 = ctx2.with_advisory(Rc::clone(&shared));
+
+  let mut eval1 = SysFuncEval::new(&ctx1, &source);
+  for func in [
+    "pg_advisory_lock",
+    "pg_advisory_xact_lock",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_xact_lock",
+    "pg_advisory_unlock",
+  ] {
+    assert_eq!(
+      eval1.eval(func, &[FuncValue::Null]).expect(func),
+      FuncValue::Null
+    );
+  }
+  assert_eq!(
+    eval1
+      .eval(
+        "pg_try_advisory_lock",
+        &[FuncValue::Int(1), FuncValue::Null]
+      )
+      .expect("2-arg null"),
+    FuncValue::Null
+  );
+
+  // Blocking lock returns Null (SQL Void) when acquired.
+  assert_eq!(
+    eval1
+      .eval("pg_advisory_lock", &[FuncValue::Int(10)])
+      .expect("session lock"),
+    FuncValue::Null
+  );
+  assert_eq!(
+    eval1
+      .eval("pg_advisory_xact_lock", &[FuncValue::Int(20)])
+      .expect("xact lock"),
+    FuncValue::Null
+  );
+  assert_eq!(
+    eval1
+      .eval("pg_advisory_unlock_all", &[])
+      .expect("unlock all"),
+    FuncValue::Bool(true)
+  );
+
+  // Session lock 10 is released, xact lock 20 remains held until release_xact.
+  let mut eval2 = SysFuncEval::new(&ctx2, &source);
+  assert_eq!(
+    eval2
+      .eval("pg_try_advisory_lock", &[FuncValue::Int(10)])
+      .expect("try 10"),
+    FuncValue::Bool(true)
+  );
+  assert_eq!(
+    eval2
+      .eval("pg_try_advisory_lock", &[FuncValue::Int(20)])
+      .expect("try 20"),
+    FuncValue::Bool(false)
+  );
+
+  // Blocking acquire against another session registers advisory_wait and fails with LockNotAvailable.
+  assert!(
+    eval2
+      .eval("pg_advisory_lock", &[FuncValue::Int(20)])
+      .is_err()
+  );
+  assert!(ctx2.advisory_wait.borrow().is_some());
+
+  shared
+    .borrow_mut()
+    .release_xact(u64::try_from(ctx1.backend_pid).unwrap_or(0));
+  assert_eq!(
+    eval2
+      .eval("pg_try_advisory_lock", &[FuncValue::Int(20)])
+      .expect("try 20 after release_xact"),
+    FuncValue::Bool(true)
+  );
+}
+
+#[test]
+fn pg_proc_and_functiondef_reflect_routine_meta() {
+  use anydb_sysview::source::RoutineMeta;
+
+  let (source, ctx) = setup();
+  let source = source.with_routine_li(vec![RoutineMeta {
+    oid: 99_001,
+    name: String::from("add_nums"),
+    namespace_oid: 2200,
+    arg_ty_li: vec![23, 23],
+    arg_name_li: vec![String::from("a"), String::from("b")],
+    rettype: 23,
+    kind: 'f',
+    retset: false,
+    volatile: 'i',
+    strict: true,
+    lang: 14,
+    src: String::from("SELECT $1 + $2"),
+  }]);
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  let def = eval
+    .eval("pg_get_functiondef", &[FuncValue::Int(99_001)])
+    .expect("functiondef");
+  let FuncValue::Text(def_str) = def else {
+    panic!("expected text");
+  };
+  assert!(def_str.contains("add_nums"));
+  assert_eq!(
+    eval
+      .eval("pg_get_function_arguments", &[FuncValue::Int(99_001)])
+      .expect("args"),
+    FuncValue::Text(String::from("a integer, b integer"))
+  );
+  assert_eq!(
+    eval
+      .eval(
+        "pg_get_function_identity_arguments",
+        &[FuncValue::Int(99_001)],
+      )
+      .expect("id args"),
+    FuncValue::Text(String::from("a integer, b integer"))
+  );
+  assert_eq!(
+    eval
+      .eval("pg_get_function_result", &[FuncValue::Int(99_001)])
+      .expect("result"),
+    FuncValue::Text(String::from("integer"))
+  );
+}

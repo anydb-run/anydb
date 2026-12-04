@@ -2,6 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anydb_parser::parse;
 use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_PARAMETER_VALUE};
 use anydb_pg_spi::PgResult;
 use ihash::HashMap;
@@ -73,38 +74,234 @@ pub(crate) fn unquote(value: &str) -> &str {
   value
 }
 
-/// Splits `text` on `sep` outside single-quoted literals (honoring `''` escapes) and parentheses.
+/// Parses a `$tag$` dollar-quote delimiter at the start of `s`, returning its byte length.
+pub(crate) fn parse_dollar_tag(s: &str) -> Option<usize> {
+  let bytes = s.as_bytes();
+  if bytes.first() != Some(&b'$') {
+    return None;
+  }
+  for (idx, b) in bytes.iter().enumerate().skip(1) {
+    if *b == b'$' {
+      return Some(idx + 1);
+    }
+    if !(b.is_ascii_alphanumeric() || *b == b'_') {
+      return None;
+    }
+  }
+  None
+}
+
+/// Checks whether `text` begins with the sequence of ASCII keywords `kw_li`,
+/// allowing arbitrary whitespace and SQL comments between tokens.
+pub(crate) fn has_kw_prefix(text: &str, kw_li: &[&str]) -> bool {
+  let bytes = text.as_bytes();
+  let mut idx = 0;
+  for (pos, kw) in kw_li.iter().enumerate() {
+    loop {
+      while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+      }
+      if bytes.get(idx) == Some(&b'-') && bytes.get(idx + 1) == Some(&b'-') {
+        idx += 2;
+        while idx < bytes.len() && bytes[idx] != b'\n' {
+          idx += 1;
+        }
+        continue;
+      }
+      if bytes.get(idx) == Some(&b'/') && bytes.get(idx + 1) == Some(&b'*') {
+        idx += 2;
+        let mut depth = 1_u32;
+        while idx < bytes.len() && depth > 0 {
+          if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+            depth = depth.saturating_add(1);
+            idx += 2;
+          } else if bytes[idx] == b'*' && bytes.get(idx + 1) == Some(&b'/') {
+            depth -= 1;
+            idx += 2;
+          } else {
+            idx += 1;
+          }
+        }
+        continue;
+      }
+      break;
+    }
+    let start = idx;
+    while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+      idx += 1;
+    }
+    if !text[start..idx].eq_ignore_ascii_case(kw) {
+      return false;
+    }
+    if pos + 1 == kw_li.len() {
+      return bytes
+        .get(idx)
+        .is_none_or(|b| b.is_ascii_whitespace() || matches!(*b, b'(' | b'$' | b';'));
+    }
+  }
+  true
+}
+
+/// Splits `text` on `sep` outside `'...'`, `E'...'` (with `\'`), `"..."`, `$tag$...$tag$`,
+/// comments (`--`, `/* ... */`), parentheses `(...)`, and brackets `[...]`.
 pub(crate) fn split_top_level(text: &str, sep: char) -> Vec<&str> {
   let byte_li = text.as_bytes();
   let mut out = Vec::new();
-  let mut depth = 0_u32;
-  let mut quote = false;
+  let mut paren_depth = 0_u32;
+  let mut bracket_depth = 0_u32;
   let mut start = 0;
   let mut idx = 0;
   while idx < byte_li.len() {
+    let b = byte_li[idx];
+    if b == b'-' && byte_li.get(idx + 1) == Some(&b'-') {
+      idx += 2;
+      while idx < byte_li.len() && byte_li[idx] != b'\n' {
+        idx += 1;
+      }
+      continue;
+    }
+    if b == b'/' && byte_li.get(idx + 1) == Some(&b'*') {
+      idx += 2;
+      let mut block_depth = 1_u32;
+      while idx < byte_li.len() && block_depth > 0 {
+        if byte_li[idx] == b'/' && byte_li.get(idx + 1) == Some(&b'*') {
+          block_depth = block_depth.saturating_add(1);
+          idx += 2;
+        } else if byte_li[idx] == b'*' && byte_li.get(idx + 1) == Some(&b'/') {
+          block_depth -= 1;
+          idx += 2;
+        } else {
+          idx += 1;
+        }
+      }
+      continue;
+    }
+    if (b == b'e' || b == b'E')
+      && byte_li.get(idx + 1) == Some(&b'\'')
+      && (idx == 0 || !(byte_li[idx - 1].is_ascii_alphanumeric() || byte_li[idx - 1] == b'_'))
+    {
+      idx = skip_escape_single_quoted(text, idx + 2);
+      continue;
+    }
+    if b == b'\'' {
+      idx = skip_single_quoted(byte_li, idx + 1);
+      continue;
+    }
+    if b == b'"' {
+      idx = skip_double_quoted(byte_li, idx + 1);
+      continue;
+    }
+    if b == b'$'
+      && let Some(tag_len) = parse_dollar_tag(&text[idx..])
+    {
+      let tag = &byte_li[idx..idx + tag_len];
+      idx += tag_len;
+      while idx + tag.len() <= byte_li.len() {
+        if &byte_li[idx..idx + tag.len()] == tag {
+          idx += tag.len();
+          break;
+        }
+        idx += 1;
+      }
+      if idx > byte_li.len() {
+        idx = byte_li.len();
+      }
+      continue;
+    }
     let ch = text[idx..].chars().next().unwrap_or('\0');
     let ch_len = ch.len_utf8();
-    if quote {
-      if ch == '\'' {
-        if byte_li.get(idx + 1) == Some(&b'\'') {
-          idx += 2;
-          continue;
-        }
-        quote = false;
+    match ch {
+      '(' => paren_depth = paren_depth.saturating_add(1),
+      ')' => paren_depth = paren_depth.saturating_sub(1),
+      '[' => bracket_depth = bracket_depth.saturating_add(1),
+      ']' => bracket_depth = bracket_depth.saturating_sub(1),
+      _ if paren_depth == 0 && bracket_depth == 0 && ch == sep => {
+        out.push(&text[start..idx]);
+        start = idx + ch_len;
       }
-    } else if ch == '\'' {
-      quote = true;
-    } else if ch == '(' {
-      depth = depth.saturating_add(1);
-    } else if ch == ')' {
-      depth = depth.saturating_sub(1);
-    } else if depth == 0 && ch == sep {
-      out.push(&text[start..idx]);
-      start = idx + ch_len;
+      _ => {}
     }
     idx += ch_len;
   }
   out.push(&text[start..]);
+  out
+}
+
+fn skip_single_quoted(byte_li: &[u8], mut idx: usize) -> usize {
+  while idx < byte_li.len() {
+    if byte_li[idx] == b'\'' {
+      if byte_li.get(idx + 1) == Some(&b'\'') {
+        idx += 2;
+        continue;
+      }
+      return idx + 1;
+    }
+    idx += 1;
+  }
+  byte_li.len()
+}
+
+fn skip_escape_single_quoted(text: &str, mut idx: usize) -> usize {
+  let byte_li = text.as_bytes();
+  while idx < byte_li.len() {
+    if byte_li[idx] == b'\\' {
+      idx += 1;
+      if idx < byte_li.len() {
+        let ch = text[idx..].chars().next().unwrap_or('\0');
+        idx += ch.len_utf8();
+      }
+      continue;
+    }
+    if byte_li[idx] == b'\'' {
+      if byte_li.get(idx + 1) == Some(&b'\'') {
+        idx += 2;
+        continue;
+      }
+      return idx + 1;
+    }
+    idx += 1;
+  }
+  byte_li.len()
+}
+
+fn skip_double_quoted(byte_li: &[u8], mut idx: usize) -> usize {
+  while idx < byte_li.len() {
+    if byte_li[idx] == b'"' {
+      if byte_li.get(idx + 1) == Some(&b'"') {
+        idx += 2;
+        continue;
+      }
+      return idx + 1;
+    }
+    idx += 1;
+  }
+  byte_li.len()
+}
+
+/// Splits a multi-statement SQL string into trimmed non-empty statements.
+pub(crate) fn split_sql_statements(sql: &str) -> Vec<&str> {
+  if let Ok(parsed) = parse(sql)
+    && !parsed.stmt_li.is_empty()
+  {
+    let mut out: Vec<&str> = parsed
+      .stmt_li
+      .iter()
+      .map(|id| parsed.stmt(*id).span().slice(sql).trim())
+      .filter(|text| !text.is_empty())
+      .collect();
+    if out.is_empty() {
+      out.push("");
+    }
+    return out;
+  }
+  let mut out: Vec<&str> = split_top_level(sql, ';')
+    .into_iter()
+    .map(str::trim)
+    .filter(|text| !text.is_empty())
+    .collect();
+  if out.is_empty() {
+    out.push("");
+  }
   out
 }
 

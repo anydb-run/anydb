@@ -2,7 +2,11 @@
 
 use anydb_base::Datum;
 use itoa::Buffer;
-use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use jiff::{
+  Timestamp,
+  civil::Date,
+  tz::{Offset, TimeZone},
+};
 
 use super::{
   EvalCtx,
@@ -32,7 +36,8 @@ pub(crate) fn call<'a>(
     FuncId::DatePart | FuncId::Extract => extract(arg_li),
     FuncId::Age => age(arg_li, ctx),
     FuncId::Timezone => timezone(arg_li),
-    FuncId::DateBin => date_bin(arg_li),
+    FuncId::TimestampToTz => timestamp_to_tz(arg_li),
+    FuncId::DateBin | FuncId::DateBinTs => date_bin(arg_li),
     _ => Err(Error::InvalidArgument("not a time function")),
   }
 }
@@ -274,17 +279,69 @@ fn push_two(out: &mut String, value: u64) {
   out.push_str(Buffer::new().format(value));
 }
 
-/// `timezone` renders the instant as local wall-clock time.
+fn parse_offset_zone(zone: &str) -> Option<TimeZone> {
+  let (sign, rest) = if let Some(rest) = zone.strip_prefix('+') {
+    (1_i32, rest)
+  } else {
+    let rest = zone.strip_prefix('-')?;
+    (-1_i32, rest)
+  };
+  let mut iter = rest.split(':');
+  let hour_str = iter.next()?;
+  let min_str = iter.next();
+  let sec_str = iter.next();
+  if iter.next().is_some() {
+    return None;
+  }
+  let (hour, min, sec): (i32, i32, i32) = match (min_str, sec_str) {
+    (None, None) => {
+      if hour_str.len() == 4 && hour_str.is_ascii() {
+        (hour_str[..2].parse().ok()?, hour_str[2..].parse().ok()?, 0)
+      } else {
+        (hour_str.parse().ok()?, 0, 0)
+      }
+    }
+    (Some(m), None) => (hour_str.parse().ok()?, m.parse().ok()?, 0),
+    (Some(m), Some(s)) => (hour_str.parse().ok()?, m.parse().ok()?, s.parse().ok()?),
+    (None, Some(_)) => return None,
+  };
+  if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) {
+    return None;
+  }
+  let total = sign * (hour * 3_600 + min * 60 + sec);
+  Offset::from_seconds(total).ok().map(TimeZone::fixed)
+}
+
+fn resolve_zone(zone: &str) -> Result<TimeZone> {
+  if let Ok(tz) = TimeZone::get(zone) {
+    return Ok(tz);
+  }
+  if let Some(tz) = parse_offset_zone(zone) {
+    return Ok(tz);
+  }
+  TimeZone::posix(zone).map_err(Error::Time)
+}
+
+/// `timezone(zone, timestamptz)` renders the instant as local wall-clock time.
 fn timezone<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  let zone = as_text(first(arg_li)?)?;
+  let zone = resolve_zone(as_text(first(arg_li)?)?)?;
   let stamp = as_timestamp(second(arg_li, 1)?)?;
-  let zone = TimeZone::get(zone)?;
   let local = stamp.to_zoned_datetime(zone);
   let wall = local
     .datetime()
     .to_zoned_datetime(TimeZone::UTC)?
     .timestamp();
   Ok(Datum::Timestamp(wall))
+}
+
+/// `timestamp_to_tz(zone, timestamp)` interprets a wall-clock time in `zone` as a UTC instant.
+fn timestamp_to_tz<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  let zone = resolve_zone(as_text(first(arg_li)?)?)?;
+  let wall = as_timestamp(second(arg_li, 1)?)?
+    .to_zoned_datetime(TimeZone::UTC)
+    .datetime();
+  let instant = wall.to_zoned_datetime(zone)?.timestamp();
+  Ok(Datum::Timestamp(instant))
 }
 
 /// `date_bin(stride, source, origin)`.

@@ -19,6 +19,7 @@ use anydb_catalog::{
 use anydb_parser::PolicyCommand;
 use anydb_pg_err::OidMap;
 use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
+use hio::sync::Notify;
 
 use crate::{
   advisory::AdvisoryLockState,
@@ -52,6 +53,8 @@ pub struct SysContext {
   pub usage: UsageSnapshot,
   /// Advisory lock table of the owning engine core.
   pub advisory: Option<Rc<RefCell<AdvisoryLockState>>>,
+  /// Contended advisory lock notifier stashed for the async executor.
+  pub advisory_wait: Rc<RefCell<Option<Rc<Notify>>>>,
 }
 
 impl SysContext {
@@ -97,6 +100,7 @@ impl SysContext {
       ],
       usage: UsageSnapshot::default(),
       advisory: None,
+      advisory_wait: Rc::new(RefCell::new(None)),
     }
   }
 
@@ -2381,6 +2385,36 @@ fn proc_row(row: &dict::PgProcRow) -> Row {
   ]
 }
 
+fn format_pg_text_array(item_li: &[String]) -> Value {
+  if item_li.is_empty() || item_li.iter().all(String::is_empty) {
+    return Value::NULL;
+  }
+  let mut out = String::from("{");
+  for (slot, item) in item_li.iter().enumerate() {
+    if slot != 0 {
+      out.push(',');
+    }
+    let needs_quote = item.is_empty()
+      || item
+        .chars()
+        .any(|ch| ch.is_ascii_whitespace() || matches!(ch, ',' | '{' | '}' | '"' | '\\'));
+    if needs_quote {
+      out.push('"');
+      for ch in item.chars() {
+        if ch == '"' || ch == '\\' {
+          out.push('\\');
+        }
+        out.push(ch);
+      }
+      out.push('"');
+    } else {
+      out.push_str(item);
+    }
+  }
+  out.push('}');
+  Value::text(out)
+}
+
 fn routine_row(row: &RoutineMeta) -> Row {
   let mut arg_text = String::new();
   for (slot, oid) in row.arg_ty_li.iter().enumerate() {
@@ -2389,10 +2423,16 @@ fn routine_row(row: &RoutineMeta) -> Row {
     }
     let _ = write!(arg_text, "{oid}");
   }
+  let namespace_oid = if row.namespace_oid == 0 {
+    2_200
+  } else {
+    row.namespace_oid
+  };
+  let arg_names = format_pg_text_array(&row.arg_name_li);
   vec![
     Value::oid(row.oid),
     Value::text(row.name.as_str()),
-    Value::oid(2200),
+    Value::oid(namespace_oid),
     Value::oid(10),
     Value::oid(row.lang),
     Value::Float(1.0),
@@ -2402,7 +2442,7 @@ fn routine_row(row: &RoutineMeta) -> Row {
     Value::text(String::from(row.kind)),
     Value::bool(false),
     Value::bool(false),
-    Value::bool(false),
+    Value::bool(row.strict),
     Value::bool(row.retset),
     Value::text(String::from(row.volatile)),
     Value::text("s"),
@@ -2412,7 +2452,7 @@ fn routine_row(row: &RoutineMeta) -> Row {
     Value::text(arg_text),
     Value::NULL,
     Value::NULL,
-    Value::NULL,
+    arg_names,
     Value::NULL,
     Value::NULL,
     Value::text(row.src.as_str()),

@@ -27,6 +27,10 @@ pub(crate) fn call<'a>(
       | FuncId::ArrayPosition
       | FuncId::ArrayMake
       | FuncId::ArraySlice
+      | FuncId::StringToArray
+      | FuncId::ArrayToString
+      | FuncId::ArrayPositions
+      | FuncId::ArrayRemove
       | FuncId::JsonbBuildObject
       | FuncId::JsonbBuildArray
       | FuncId::JsonbSet
@@ -154,7 +158,9 @@ pub(crate) fn call<'a>(
     | FuncId::Extract
     | FuncId::Age
     | FuncId::Timezone
-    | FuncId::DateBin => time::call(id, arg_li, ctx),
+    | FuncId::TimestampToTz
+    | FuncId::DateBin
+    | FuncId::DateBinTs => time::call(id, arg_li, ctx),
     FuncId::JsonbGet
     | FuncId::JsonbGetText
     | FuncId::JsonbPathGet

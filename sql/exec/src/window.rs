@@ -17,7 +17,7 @@ use crate::{
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,
-  expr::{ScalarExpr, cmp_datum},
+  expr::{ScalarExpr, cmp_datum, datum_text},
   operator::{ExecutorMeta, PhysExec, SortKeySpec, cmp_row, collect_all_async, row_key},
 };
 
@@ -112,6 +112,8 @@ pub enum WindowFuncSpec {
   Aggregate(AggFunc, usize),
   /// Aggregate over the frame evaluating an expression or `COUNT(*)` (`None`).
   AggregateExpr(AggFunc, Option<ScalarExpr>),
+  /// Two-argument aggregate over the frame (`jsonb_object_agg(k, v)` or `string_agg(v, sep)`).
+  AggregatePairExpr(AggFunc, ScalarExpr, ScalarExpr),
 }
 
 /// One window item.
@@ -499,6 +501,10 @@ fn evaluate_partition(
         let (start, end) = frame_li.get(position).copied().unwrap_or((0, 0));
         scan_aggregate_expr(&frame_view, start, end, position, *func, expr.as_ref())?
       }
+      WindowFuncSpec::AggregatePairExpr(func, first, second) => {
+        let (start, end) = frame_li.get(position).copied().unwrap_or((0, 0));
+        scan_aggregate_pair_expr(&frame_view, (start, end), position, *func, (first, second))?
+      }
     };
     if let Some(slot) = value_li.get_mut(index_li.get(position).copied().unwrap_or(0)) {
       *slot = value;
@@ -609,6 +615,53 @@ fn scan_aggregate_expr(
       None => None,
     };
     state.feed(value.as_ref())?;
+  }
+  state.finalize(func)
+}
+
+fn scan_aggregate_pair_expr(
+  frame_view: &FrameView<'_>,
+  range: (usize, usize),
+  position: usize,
+  func: AggFunc,
+  pair: (&ScalarExpr, &ScalarExpr),
+) -> Result<OwnedDatum> {
+  let (start, end) = range;
+  let (first, second) = pair;
+  let part = frame_view.part;
+  let mut state = AggState::new(func);
+  for offset in start..end {
+    if excluded(offset, position, frame_view.frame, part.layout) {
+      continue;
+    }
+    let Some(row) = part
+      .index_li
+      .get(offset)
+      .and_then(|row_index| part.row_li.get(*row_index))
+    else {
+      continue;
+    };
+    let first_val = first.eval(row)?;
+    let second_val = second.eval(row)?;
+    match func {
+      AggFunc::JsonbObjectAgg => {
+        if !first_val.is_null() {
+          state.feed_pair(datum_text(&first_val), second_val);
+        }
+      }
+      AggFunc::StringAgg => {
+        if second_val.is_null() {
+          continue;
+        }
+        if let AggState::StringAgg { delim, .. } = &mut state
+          && delim.is_none()
+        {
+          *delim = Some(datum_text(&second_val));
+        }
+        state.feed(Some(&first_val))?;
+      }
+      _ => state.feed(Some(&first_val))?,
+    }
   }
   state.finalize(func)
 }
