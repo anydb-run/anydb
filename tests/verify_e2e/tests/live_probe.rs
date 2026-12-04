@@ -18,12 +18,13 @@ use std::{
 };
 
 use anydb::{AnyDbConfig, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, EngineCtx};
-use anydb_base::TimeoutCeiling;
+use anydb_base::{EngineKind, TimeoutCeiling};
 use anydb_pg_net::{Listener, NetCfg, Shutdown, TlsMode};
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::{Server, ServerCfg, SessionOpenSpi};
 use anydb_pg_spi::{PgResult, SessionAuth};
+use anydb_srv::config::EngineCfg;
 use hio::{Runtime, join, net::current_net_core, time::sleep};
 
 /// Password seeded into the ephemeral mock role.
@@ -213,9 +214,16 @@ fn emit(line: &str) {
 
 #[test]
 fn daemon_config_is_constructible_for_a_loopback_stack() {
+  let plain_listen = "127.0.0.1:0".parse().expect("loopback address");
   let cfg = anydb_srv::DaemonCfg {
     engine: AnyDbConfig::default(),
-    plain_listen: "127.0.0.1:0".parse().expect("loopback address"),
+    engine_li: vec![EngineCfg {
+      kind: EngineKind::Pg,
+      enabled: true,
+      plain_listen,
+      tls_listen: None,
+    }],
+    plain_listen,
     tls_listen: None,
     admin_listen: "127.0.0.1:0".parse().expect("admin address"),
     uds_dir: None,
@@ -224,6 +232,10 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
   };
   assert!(cfg.plain_listen.ip().is_loopback());
   assert!(cfg.admin_listen.ip().is_loopback());
+  let pg_cfg = cfg
+    .engine_cfg(EngineKind::Pg)
+    .expect("the PostgreSQL engine listener must be registered");
+  assert_eq!(pg_cfg.plain_listen, cfg.plain_listen);
   assert!(anydb_verify_e2e::daemon_is_mock(&cfg));
 }
 

@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 
 use anydb_base::Tso;
 use hio::RemoteWake;
-use hio_mesh::{MeshSpscMatrix, MpscInbox, MpscPush, WakeMatrix};
+use hio_mesh::{MeshError, MeshSpscMatrix, MpscInbox, MpscPush, WakeMatrix};
 use ihash::{HashSet, HashSetExt};
 
 use crate::Result;
@@ -152,7 +152,7 @@ impl<W: RemoteWake> ChangeWatcher<W> {
     let wake = WakeMatrix::new(wake_li)?;
     if origin_core >= core_cnt {
       return Err(
-        hio_mesh::MeshError::InvalidCore {
+        MeshError::InvalidCore {
           core: origin_core,
           core_cnt,
         }
@@ -323,7 +323,7 @@ impl<W: RemoteWake> ChangeWatcher<W> {
         .wake
         .gate(*core)?
         .notify()
-        .map_err(hio_mesh::MeshError::WakeFailed)?;
+        .map_err(MeshError::WakeFailed)?;
       woken += 1;
     }
     Ok(WatchReport {

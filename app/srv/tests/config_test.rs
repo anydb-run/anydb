@@ -1,6 +1,7 @@
 //! CLI and `.nt` precedence, aliases and validation.
 
 use anydb::TlsMode;
+use anydb_base::EngineKind;
 use anydb_srv::config::{self, FileCfg, configure_cmd};
 use clap_args::clap::{ArgMatches, Command};
 
@@ -143,28 +144,22 @@ fn multi_engine_sections_resolve_every_listener() {
   assert_eq!(cfg.plain_listen.to_string(), "127.0.0.1:15432");
   assert_eq!(
     cfg
-      .engine_cfg(anydb_base::EngineKind::Pg)
+      .engine_cfg(EngineKind::Pg)
       .expect("pg")
       .plain_listen
       .to_string(),
     "127.0.0.1:15432"
   );
-  let maria = cfg
-    .engine_cfg(anydb_base::EngineKind::MariaDb)
-    .expect("maria");
+  let maria = cfg.engine_cfg(EngineKind::MariaDb).expect("maria");
   assert!(!maria.enabled);
   assert_eq!(maria.plain_listen.to_string(), "127.0.0.1:13306");
-  let oracle = cfg
-    .engine_cfg(anydb_base::EngineKind::Oracle)
-    .expect("oracle");
+  let oracle = cfg.engine_cfg(EngineKind::Oracle).expect("oracle");
   assert!(oracle.enabled);
   assert_eq!(
     oracle.tls_listen.expect("oracle tls").to_string(),
     "127.0.0.1:11522"
   );
-  let valkey = cfg
-    .engine_cfg(anydb_base::EngineKind::Valkey)
-    .expect("valkey");
+  let valkey = cfg.engine_cfg(EngineKind::Valkey).expect("valkey");
   assert!(valkey.enabled);
   assert_eq!(valkey.plain_listen.to_string(), "127.0.0.1:16379");
 }
@@ -191,15 +186,13 @@ fn per_engine_cli_flags_override_the_file_section() {
   .expect("cli override");
   assert_eq!(
     cfg
-      .engine_cfg(anydb_base::EngineKind::Pg)
+      .engine_cfg(EngineKind::Pg)
       .expect("pg")
       .plain_listen
       .to_string(),
     "127.0.0.1:25432"
   );
-  let valkey = cfg
-    .engine_cfg(anydb_base::EngineKind::Valkey)
-    .expect("valkey");
+  let valkey = cfg.engine_cfg(EngineKind::Valkey).expect("valkey");
   assert!(valkey.enabled);
   assert_eq!(valkey.plain_listen.to_string(), "127.0.0.1:26379");
 }

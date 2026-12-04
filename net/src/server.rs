@@ -23,7 +23,9 @@ use hio::{
   time::sleep,
 };
 
-use crate::{CancelPort, IdleConnPool, IdleResume, IdleTake, IdleWake, NetListener, Shutdown};
+use crate::{
+  CancelPort, Error, IdleConnPool, IdleResume, IdleTake, IdleWake, NetListener, Shutdown,
+};
 
 /// Tunables of one generic core server.
 #[derive(Debug, Clone, Copy)]
@@ -182,7 +184,7 @@ impl<H: ProtocolServerSpi> CoreServer<H> {
   /// that connection and leave the core running.
   pub async fn run(&mut self) -> crate::Result<()> {
     let Some(listener) = self.listener.take() else {
-      return Err(crate::Error::State("core server is already running"));
+      return Err(Error::State("core server is already running"));
     };
     let incoming = Rc::clone(&self.incoming);
     let notify = Rc::clone(&self.notify);
