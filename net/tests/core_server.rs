@@ -1,22 +1,34 @@
-//! Generic [`CoreServer`] acceptance, inline idle serving and resume.
+//! Generic [`CoreServer`] acceptance, inline idle serving, resume and shutdown.
 
-use std::{cell::Cell, io, net::Ipv4Addr, rc::Rc, time::Duration};
+use std::{
+  cell::Cell,
+  io,
+  net::{Ipv4Addr, SocketAddr},
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::Error as BaseError;
 use anydb_engine_spi::{
   DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, ProtocolServerSpi, RunOutcome,
 };
 use anydb_net::{
-  CoreCfg, CoreServer, IdleParkReq, IdleTls, ListenerCfg, NetListener, RawConn, ResumedConn,
-  Shutdown,
+  CancelHub, CancelReq, CoreCfg, CoreServer, IdleParkReq, IdleTls, ListenerCfg, NetListener,
+  RawConn, ResumedConn, Shutdown,
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
+  select, spawn_local,
   sync::AbortToken,
   tcp::TcpStream,
   time::{sleep, timeout},
 };
+
+/// Hot-connection grace period used by the concurrency tests.
+const HOT_GRACE: Duration = Duration::from_secs(5);
+/// Budget a concurrent connection must stay well below.
+const FAST_LIMIT: Duration = Duration::from_millis(500);
 
 #[ctor::ctor(unsafe)]
 fn init() {
@@ -55,10 +67,12 @@ struct MockConn {
   prefix: Vec<u8>,
 }
 
-/// Mock protocol handler counting unpark resumes.
+/// Mock protocol handler counting unpark resumes and cancel requests.
 struct MockHandler {
   /// Number of [`ProtocolServerSpi::resume`] calls.
   resume_cnt: Rc<Cell<usize>>,
+  /// Number of [`ProtocolServerSpi::handle_cancel`] calls.
+  cancel_cnt: Rc<Cell<u32>>,
 }
 
 impl ProtocolServerSpi for MockHandler {
@@ -66,7 +80,7 @@ impl ProtocolServerSpi for MockHandler {
   type Idle = MockIdle;
   type CancelKeyMeta = ();
 
-  async fn handshake(&mut self, raw: RawConn) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
+  async fn handshake(&self, raw: RawConn) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
     match raw {
       RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(MockConn {
         io,
@@ -77,10 +91,10 @@ impl ProtocolServerSpi for MockHandler {
   }
 
   async fn run_active(
-    &mut self,
+    &self,
     mut conn: MockConn,
     abort: AbortToken,
-    _idle_park_delay: Duration,
+    idle_park_delay: Duration,
   ) -> RunOutcome<Self::Idle> {
     let mut got = conn.prefix;
     while got.len() < 4 {
@@ -97,6 +111,14 @@ impl ProtocolServerSpi for MockHandler {
     if conn.io.write_all(got[..4].to_vec()).await.0.is_err() || conn.io.flush().await.is_err() {
       return RunOutcome::Closed(0);
     }
+    // Hold the hot grace period so a concurrent connection proves the driver
+    // does not await one session at a time.
+    if !idle_park_delay.is_zero() {
+      let _ = select(sleep(idle_park_delay), abort.aborted()).await;
+    }
+    if abort.is_aborted() {
+      return RunOutcome::Closed(0);
+    }
     RunOutcome::Idle(IdleParkReq {
       id: 0,
       io: conn.io,
@@ -107,7 +129,7 @@ impl ProtocolServerSpi for MockHandler {
     })
   }
 
-  async fn resume(&mut self, idle: ResumedConn<Self::Idle>) -> Result<Self::Conn, BaseError> {
+  async fn resume(&self, idle: ResumedConn<Self::Idle>) -> Result<Self::Conn, BaseError> {
     self.resume_cnt.set(self.resume_cnt.get() + 1);
     Ok(MockConn {
       io: idle.io,
@@ -116,7 +138,7 @@ impl ProtocolServerSpi for MockHandler {
   }
 
   fn try_inline_idle(
-    &mut self,
+    &self,
     slot: &mut Self::Idle,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
@@ -129,10 +151,27 @@ impl ProtocolServerSpi for MockHandler {
       InlineOutcome::Unpark
     }
   }
+
+  fn handle_cancel(&self, _pid: u32, _secret: &[u8]) -> bool {
+    self.cancel_cnt.set(self.cancel_cnt.get() + 1);
+    true
+  }
 }
 
-#[hio::test]
-async fn core_server_parks_inlines_and_resumes() -> io::Result<()> {
+/// Bound mock server with its address and resume counter.
+struct MockServer {
+  /// Server under test.
+  server: CoreServer<MockHandler>,
+  /// Bound TCP address.
+  addr: SocketAddr,
+  /// Number of unpark resumes observed by the handler.
+  resume_cnt: Rc<Cell<usize>>,
+  /// Number of cancel requests observed by the handler.
+  cancel_cnt: Rc<Cell<u32>>,
+}
+
+/// Binds a mock server with the given hot grace period.
+fn mock_server(stop: &Shutdown, idle_park_delay: Duration) -> io::Result<MockServer> {
   let listener = NetListener::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
@@ -140,29 +179,51 @@ async fn core_server_parks_inlines_and_resumes() -> io::Result<()> {
   )
   .map_err(io::Error::other)?;
   let addr = listener.tcp_addr().map_err(io::Error::other)?;
-  let stop = Shutdown::new();
-  let server_stop = stop.clone();
   let resume_cnt = Rc::new(Cell::new(0_usize));
+  let cancel_cnt = Rc::new(Cell::new(0_u32));
   let handler = MockHandler {
     resume_cnt: Rc::clone(&resume_cnt),
+    cancel_cnt: Rc::clone(&cancel_cnt),
   };
   let cfg = CoreCfg {
-    idle_park_delay: Duration::ZERO,
+    idle_park_delay,
     idle_sweep: Duration::from_millis(20),
     deep_idle: Duration::from_secs(30),
     idle_batch: 16,
   };
-  let mut server =
-    CoreServer::new(listener, handler, cfg, server_stop).map_err(io::Error::other)?;
+  let server = CoreServer::new(listener, handler, cfg, stop.clone()).map_err(io::Error::other)?;
+  Ok(MockServer {
+    server,
+    addr,
+    resume_cnt,
+    cancel_cnt,
+  })
+}
+
+/// Connects one client, sends the four-byte request and checks the echo.
+async fn echo(addr: SocketAddr) -> io::Result<TcpStream> {
+  let mut io = TcpStream::connect(current_net_core(), addr).await?;
+  io.write_all(b"aaaa".to_vec()).await.0?;
+  let (res, buf) = io.read(vec![0_u8; 4]).await;
+  let cnt = res?;
+  assert_eq!(&buf[..cnt], b"aaaa");
+  Ok(io)
+}
+
+#[hio::test]
+async fn core_server_parks_inlines_and_resumes() -> io::Result<()> {
+  let stop = Shutdown::new();
+  let MockServer {
+    mut server,
+    addr,
+    resume_cnt,
+    ..
+  } = mock_server(&stop, Duration::ZERO)?;
   let stat = server.stat();
   let server_task = async move { server.run().await.map_err(io::Error::other) };
   let client_stop = stop.clone();
   let client = async move {
-    let mut io = TcpStream::connect(current_net_core(), addr).await?;
-    io.write_all(b"aaaa".to_vec()).await.0?;
-    let (res, buf) = io.read(vec![0_u8; 4]).await;
-    let cnt = res?;
-    assert_eq!(&buf[..cnt], b"aaaa");
+    let mut io = echo(addr).await?;
 
     let mut try_cnt = 0;
     while stat.idle() != 1 && try_cnt < 400 {
@@ -205,4 +266,101 @@ async fn core_server_parks_inlines_and_resumes() -> io::Result<()> {
   .await
   .map_err(|_| io::Error::other("timeout"))?
   .map(|_| ())
+}
+
+#[hio::test]
+async fn concurrent_connection_skips_hot_grace() -> io::Result<()> {
+  let stop = Shutdown::new();
+  let MockServer {
+    mut server, addr, ..
+  } = mock_server(&stop, HOT_GRACE)?;
+  let server_task = async move { server.run().await.map_err(io::Error::other) };
+  let client_stop = stop.clone();
+  let client = async move {
+    // Connection A stays inside its five-second hot grace period.
+    let hot = echo(addr).await?;
+    let start = Instant::now();
+    // Connection B must be served without waiting for A.
+    let fast = echo(addr).await?;
+    assert!(
+      start.elapsed() < FAST_LIMIT,
+      "connection B waited {:?} behind connection A",
+      start.elapsed()
+    );
+    drop(fast);
+    drop(hot);
+    client_stop.trigger();
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(2), async {
+    hio::try_join(server_task, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn shutdown_interrupts_hot_grace() -> io::Result<()> {
+  let stop = Shutdown::new();
+  let MockServer {
+    mut server, addr, ..
+  } = mock_server(&stop, HOT_GRACE)?;
+  let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
+  let mut hot = echo(addr).await?;
+
+  let start = Instant::now();
+  stop.trigger();
+  timeout(FAST_LIMIT, server_task)
+    .await
+    .map_err(|_| io::Error::other("shutdown exceeded the interrupt budget"))?
+    .map_err(io::Error::other)??;
+  assert!(
+    start.elapsed() < FAST_LIMIT,
+    "shutdown took {:?}",
+    start.elapsed()
+  );
+
+  let (res, _buf) = hot.read(vec![0_u8; 4]).await;
+  assert!(
+    matches!(res, Ok(0) | Err(_)),
+    "the interrupted connection must be closed"
+  );
+  Ok(())
+}
+
+#[hio::test]
+async fn cancel_pump_forwards_requests() -> io::Result<()> {
+  let stop = Shutdown::new();
+  let MockServer {
+    server, cancel_cnt, ..
+  } = mock_server(&stop, Duration::ZERO)?;
+  let (hub, mut port_li) = CancelHub::new(1);
+  let Some(port) = port_li.pop() else {
+    return Err(io::Error::other("the cancel hub must expose one port"));
+  };
+  let mut server = server.with_cancel(port);
+  let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
+
+  let req =
+    CancelReq::new(7, b"secret").ok_or_else(|| io::Error::other("invalid cancel secret"))?;
+  assert!(hub.route(&req), "the cancel inbox must accept the request");
+  let mut try_cnt = 0;
+  while cancel_cnt.get() == 0 && try_cnt < 200 {
+    sleep(Duration::from_millis(5)).await;
+    try_cnt += 1;
+  }
+  assert_eq!(
+    cancel_cnt.get(),
+    1,
+    "the cancel pump must reach the handler"
+  );
+
+  stop.trigger();
+  timeout(FAST_LIMIT, server_task)
+    .await
+    .map_err(|_| io::Error::other("the cancel pump must stop with the server"))?
+    .map_err(io::Error::other)??;
+  Ok(())
 }

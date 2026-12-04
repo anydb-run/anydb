@@ -145,9 +145,12 @@ pub enum InlineOutcome {
 
 /// Static-dispatch server contract implemented once per wire protocol.
 ///
-/// Every method is `!Send` and returns `impl Future` so a session never crosses
-/// a thread or a lock. The generic driver in `anydb_net` calls these methods
-/// without any virtual dispatch.
+/// Every method takes `&self` and returns `impl Future` so one core can drive
+/// many sessions concurrently: the generic driver in `anydb_net` shares one
+/// handler across spawned tasks, and an implementation keeps its `!Send`
+/// mutable state in `Cell` or `RefCell` instead of forcing the driver to run
+/// sessions one at a time. No method crosses a thread or a virtual dispatch
+/// boundary.
 pub trait ProtocolServerSpi {
   /// Negotiated, protocol-typed connection of one active session.
   type Conn;
@@ -158,7 +161,7 @@ pub trait ProtocolServerSpi {
 
   /// Negotiates one accepted transport into a session or a cancel frame.
   fn handshake(
-    &mut self,
+    &self,
     raw: RawConn,
   ) -> impl Future<Output = Result<HandshakeOutcome<Self::Conn>, Error>>;
 
@@ -167,7 +170,7 @@ pub trait ProtocolServerSpi {
   /// `idle_park_delay` is the hot-connection grace period: a short request that
   /// arrives inside it is served in place instead of being dehydrated.
   fn run_active(
-    &mut self,
+    &self,
     conn: Self::Conn,
     abort: AbortToken,
     idle_park_delay: Duration,
@@ -178,7 +181,7 @@ pub trait ProtocolServerSpi {
   /// `idle.rx_prefix` holds bytes drained by a failed inline attempt and must
   /// be decoded before any further transport read.
   fn resume(
-    &mut self,
+    &self,
     idle: ResumedConn<Self::Idle>,
   ) -> impl Future<Output = Result<Self::Conn, Error>>;
 
@@ -189,7 +192,7 @@ pub trait ProtocolServerSpi {
   /// batches) may answer from `rx_buf` into `tx_buf` and avoid the whole
   /// rehydrate/serialize cycle.
   fn try_inline_idle(
-    &mut self,
+    &self,
     _slot: &mut Self::Idle,
     _rx_buf: &[u8],
     _tx_buf: &mut Vec<u8>,
@@ -200,7 +203,7 @@ pub trait ProtocolServerSpi {
   /// Forwards one cross-core cancel request consumed from the core inbox.
   ///
   /// Returns `true` when the request matched a session owned by this core.
-  fn handle_cancel(&mut self, _pid: u32, _secret: &[u8]) -> bool {
+  fn handle_cancel(&self, _pid: u32, _secret: &[u8]) -> bool {
     false
   }
 }
