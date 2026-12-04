@@ -2,9 +2,10 @@
 //! multiplexing over one HTTP/2 connection, and single-keyspace transaction guards.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::VecDeque,
   future::Future,
+  net::Ipv4Addr,
   rc::Rc,
   time::{Duration, Instant},
 };
@@ -17,19 +18,23 @@ use anydb_kv::{
 };
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState, LoadKeyspaceRequest, LoadKeyspaceResponse},
-  kvrpcpb::{BatchCmd, ExecDetailsV2, GetResponse, HealthFeedback, TimeDetailV2},
+  kvrpcpb::{
+    BatchCmd, ExecDetailsV2, GetResponse, HealthFeedback, StoreSafeTsRequest, StoreSafeTsResponse,
+    TimeDetailV2,
+  },
   metapb::{Peer, RegionEpoch},
   tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_resp},
 };
 use hio::{
-  Either, IoError, MockRuntime,
+  Either, IoError, MockRuntime, Runtime,
   buf::{
     AsyncReadRent, AsyncWriteRent, BufResult, IoBuf, IoBufMut, IoBufMutExt, IoVecBuf, IoVecBufMut,
     LocalBuf, LocalBufMut,
   },
   net::Shutdown,
   sync::oneshot,
-  time::timeout_at,
+  tcp::listen,
+  time::{sleep, timeout_at},
 };
 use hio_mock::{MockDriver, MockSock};
 use hio_trait::{ErrorKind, IoResult, TcpDriver};
@@ -113,19 +118,19 @@ struct Frame {
   payload: Vec<u8>,
 }
 
-/// Minimal HTTP/2 mock server over an in-memory socket pair.
-struct H2Server {
-  rx: MockIo,
-  tx: MockIo,
+/// Minimal HTTP/2 mock server over any connected transport.
+struct H2Server<Rx, Tx> {
+  rx: Rx,
+  tx: Tx,
   buf_map: HashMap<u32, Vec<u8>>,
   pending_li: VecDeque<Frame>,
 }
 
-impl H2Server {
-  fn new(io: MockIo) -> Self {
+impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
+  fn new(rx: Rx, tx: Tx) -> Self {
     Self {
-      rx: io.clone(),
-      tx: io,
+      rx,
+      tx,
       buf_map: HashMap::new(),
       pending_li: VecDeque::new(),
     }
@@ -374,7 +379,7 @@ fn resolve_layout_over_grpc_pd_channel_respects_auto_create_false() -> TestResul
     let (pd_channel, server_io) = open_channel(&rt)?;
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let srv = hio::try_spawn_local(async move {
-      let mut srv = H2Server::new(server_io);
+      let mut srv = H2Server::new(server_io.clone(), server_io);
       srv.handshake().await?;
       let mut ks_map = HashMap::new();
       ks_map.insert(
@@ -475,7 +480,7 @@ fn shared_transport_multiplexes_keyspace_handles_with_strict_prefix_and_usage_is
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
     let srv = hio::try_spawn_local(async move {
-      let mut srv = H2Server::new(server_io);
+      let mut srv = H2Server::new(server_io.clone(), server_io);
       srv.handshake().await?;
       let mut stream_head_sent = false;
       loop {
@@ -656,6 +661,104 @@ fn shared_transport_multiplexes_keyspace_handles_with_strict_prefix_and_usage_is
       .await
       .map_err(|_| KvError::RegionError("server join failed"))?
       .map_err(|_| KvError::RegionError("server io failed"))?;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn bootstrap_store_eviction_reconnects_from_real_address() -> TestResult {
+  // A real runtime is required because the transport dials a loopback address
+  // and `current_net_core` is only installed by the platform runtime.
+  let rt = Runtime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let listener = listen((Ipv4Addr::LOCALHOST, 0))
+      .map_err(|_| KvError::RegionError("bind reconnect listener failed"))?;
+    let addr = listener
+      .local_addr()
+      .map_err(|_| KvError::RegionError("read reconnect listener address failed"))?;
+    let accept_cnt = Rc::new(Cell::new(0_usize));
+    let srv_cnt = Rc::clone(&accept_cnt);
+    let (close_second_tx, mut close_second_rx) = oneshot::channel::<()>();
+    // Serve one safe-ts request per accepted connection, then keep it open
+    // until the test consumed the response so the FIN never races the reply.
+    let srv = hio::try_spawn_local(async move {
+      while srv_cnt.get() < 2 {
+        let (stream, _peer) = listener
+          .accept()
+          .await
+          .map_err(|_| KvError::RegionError("accept reconnect client failed"))?;
+        srv_cnt.set(srv_cnt.get().saturating_add(1));
+        let (rx, tx) = stream.into_split();
+        let mut srv = H2Server::new(rx, tx);
+        srv
+          .handshake()
+          .await
+          .map_err(|_| KvError::RegionError("reconnect handshake failed"))?;
+        let (stream_id, raw) = srv
+          .next_grpc_msg()
+          .await
+          .map_err(|_| KvError::RegionError("read reconnect request failed"))?;
+        let _req = StoreSafeTsRequest::decode(raw.as_slice())
+          .map_err(|_| KvError::RegionError("decode safe-ts request failed"))?;
+        let safe_ts = 700 + srv_cnt.get() as u64;
+        srv
+          .send_head(stream_id, false)
+          .await
+          .map_err(|_| KvError::RegionError("send reconnect headers failed"))?;
+        srv
+          .send_msg(stream_id, &StoreSafeTsResponse { safe_ts })
+          .await
+          .map_err(|_| KvError::RegionError("send reconnect response failed"))?;
+        srv
+          .send_head(stream_id, true)
+          .await
+          .map_err(|_| KvError::RegionError("send reconnect trailer failed"))?;
+        if srv_cnt.get() == 1 {
+          // Closing while the follow-up request is in flight surfaces a
+          // transport failure that evicts the dead pooled connection.
+          let _ = srv.next_grpc_msg().await;
+        } else {
+          let _ = hio::select(&mut close_second_rx, srv.next_grpc_msg()).await;
+        }
+      }
+      Ok::<(), KvError>(())
+    })
+    .map_err(|_| KvError::RegionError("spawn reconnect server failed"))?;
+
+    let transport = TiKvTransport::connect(&addr.to_string(), 9, H2Cfg::default())
+      .await
+      .expect("connect transport");
+    let codec = KeyspaceCodec::new(KeyspaceId::new(7)?, "anydb");
+    let client = transport.client_for(codec);
+
+    // The first request rides the live bootstrap channel.
+    let first = client
+      .get_store_safe_ts(1, b"a", b"b", TimeoutBudget::empty(), Instant::now())
+      .await
+      .expect("first safe ts");
+    assert_eq!(first, 701);
+
+    // The next request reaches the server while it still owns the bootstrap
+    // connection; the server then closes, so this call fails and evicts it.
+    let _ = client
+      .get_store_safe_ts(1, b"a", b"b", TimeoutBudget::empty(), Instant::now())
+      .await;
+    sleep(Duration::from_millis(20)).await;
+
+    // The reconnect must dial the real target address rather than reuse the
+    // evicted bootstrap channel.
+    let second = client
+      .get_store_safe_ts(1, b"a", b"b", TimeoutBudget::empty(), Instant::now())
+      .await
+      .expect("reconnect safe ts");
+    assert_eq!(second, 702);
+    assert_eq!(accept_cnt.get(), 2);
+    let _ = close_second_tx.send(());
+
+    srv
+      .await
+      .map_err(|_| KvError::RegionError("reconnect server join failed"))??;
     Ok::<(), KvError>(())
   })?;
   Ok(())

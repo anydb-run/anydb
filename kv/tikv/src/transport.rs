@@ -57,6 +57,8 @@ struct TransportInner {
   channel: Rc<GrpcChannel>,
   h2_cfg: H2Cfg,
   addr: Option<String>,
+  /// Whether the bootstrap channel was evicted and must not be reused.
+  bootstrap_dead: Cell<bool>,
   store_map: RefCell<StoreMap>,
   store_li: RefCell<Vec<metapb::Store>>,
   tso_batcher: RefCell<Option<TsoBatcher<Rc<PdClient>>>>,
@@ -91,6 +93,7 @@ impl TiKvTransport {
         channel: Rc::new(channel),
         h2_cfg,
         addr,
+        bootstrap_dead: Cell::new(false),
         store_map: RefCell::new(HashMap::new()),
         store_li: RefCell::new(Vec::new()),
         tso_batcher: RefCell::new(None),
@@ -303,21 +306,29 @@ impl TiKvTransport {
   }
 
   /// Drops a pooled connection whose transport is no longer usable.
-  #[inline]
+  ///
+  /// Evicting the connection that wraps the bootstrap channel marks that
+  /// channel dead, so a later reconnect opens a fresh one instead of handing
+  /// the failed bootstrap channel back to the store.
   pub(crate) fn evict_store(&self, store_id: u64) {
-    self.inner.store_map.borrow_mut().remove(&store_id);
+    let removed = self.inner.store_map.borrow_mut().remove(&store_id);
+    if removed.is_some_and(|conn| Rc::ptr_eq(&conn.channel, &self.inner.channel)) {
+      self.inner.bootstrap_dead.set(true);
+    }
   }
 
   /// Returns the pooled connection of one store.
   ///
-  /// The bootstrap channel is reused only when the store resolves to the same
-  /// address. A different store always gets its own connection instead of
-  /// silently sending its requests to the wrong node.
+  /// The bootstrap channel is reused only while it is alive and the store
+  /// resolves to the same address. Once evicted, the store is reconnected from
+  /// its real address; a different store always gets its own connection instead
+  /// of silently sending its requests to the wrong node.
   pub(crate) async fn store_conn(&self, store_id: u64) -> KvResult<Rc<StoreConn>> {
     if let Some(conn) = self.inner.store_map.borrow().get(&store_id) {
       return Ok(Rc::clone(conn));
     }
-    if self.inner.addr.is_none()
+    if !self.inner.bootstrap_dead.get()
+      && self.inner.addr.is_none()
       && self.inner.store_li.borrow().is_empty()
       && self.inner.pd.borrow().is_none()
     {
@@ -338,11 +349,12 @@ impl TiKvTransport {
     }
     let conn = match addr {
       Some(addr)
-        if self
-          .inner
-          .addr
-          .as_ref()
-          .is_some_and(|known| known.as_str() == addr) =>
+        if !self.inner.bootstrap_dead.get()
+          && self
+            .inner
+            .addr
+            .as_ref()
+            .is_some_and(|known| known.as_str() == addr) =>
       {
         StoreConn {
           channel: Rc::clone(&self.inner.channel),

@@ -16,8 +16,7 @@ use rustls::{
     verify_server_cert_signed_by_trust_anchor,
   },
   crypto::{
-    WebPkiSupportedAlgorithms, ring::default_provider, verify_tls12_signature,
-    verify_tls13_signature,
+    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
   },
   pki_types::{CertificateDer, ServerName, UnixTime},
   server::ParsedCertificate,
@@ -636,6 +635,17 @@ fn parse_error_body(body: &[u8]) -> Result<ServerError> {
   reason = "rustls requires Arc for shared TLS config"
 )]
 fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
+  // Resolve the process-default provider once. `ClientConfig::builder()`
+  // installs the provider selected by the enabled rustls crate features, which
+  // replaces the deprecated ring-specific constructor.
+  let alg = CryptoProvider::get_default().map_or_else(
+    || {
+      ClientConfig::builder()
+        .crypto_provider()
+        .signature_verification_algorithms
+    },
+    |provider| provider.signature_verification_algorithms,
+  );
   let config = match mode {
     SslMode::VerifyFull => ClientConfig::builder()
       .with_root_certificates(load_root_store()?)
@@ -643,7 +653,7 @@ fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
     SslMode::VerifyCa => {
       let verifier = VerifyChain {
         root: load_root_store()?,
-        alg: default_provider().signature_verification_algorithms,
+        alg,
       };
       ClientConfig::builder()
         .dangerous()
@@ -652,7 +662,7 @@ fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
     }
     _ => ClientConfig::builder()
       .dangerous()
-      .with_custom_certificate_verifier(sync::Arc::new(NoVerify))
+      .with_custom_certificate_verifier(sync::Arc::new(NoVerify { alg }))
       .with_no_client_auth(),
   };
   Ok(TlsConnector::new(sync::Arc::new(config)))
@@ -741,8 +751,16 @@ fn add_cert_li_into(
 }
 
 /// Certificate verifier used by the non-verifying TLS modes.
-#[derive(Debug)]
-struct NoVerify;
+struct NoVerify {
+  /// Signature algorithms accepted by the process crypto provider.
+  alg: WebPkiSupportedAlgorithms,
+}
+
+impl fmt::Debug for NoVerify {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("NoVerify").finish_non_exhaustive()
+  }
+}
 
 impl ServerCertVerifier for NoVerify {
   fn verify_server_cert(
@@ -762,12 +780,7 @@ impl ServerCertVerifier for NoVerify {
     cert: &CertificateDer<'_>,
     dss: &DigitallySignedStruct,
   ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
-    verify_tls12_signature(
-      message,
-      cert,
-      dss,
-      &default_provider().signature_verification_algorithms,
-    )
+    verify_tls12_signature(message, cert, dss, &self.alg)
   }
 
   fn verify_tls13_signature(
@@ -776,18 +789,11 @@ impl ServerCertVerifier for NoVerify {
     cert: &CertificateDer<'_>,
     dss: &DigitallySignedStruct,
   ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
-    verify_tls13_signature(
-      message,
-      cert,
-      dss,
-      &default_provider().signature_verification_algorithms,
-    )
+    verify_tls13_signature(message, cert, dss, &self.alg)
   }
 
   fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-    default_provider()
-      .signature_verification_algorithms
-      .supported_schemes()
+    self.alg.supported_schemes()
   }
 }
 

@@ -61,7 +61,10 @@ impl IdleSessionSpi for MockSession {
 
 #[test]
 fn idle_slot_size_stays_within_limit() {
-  assert!(size_of::<IdleSlot<()>>() <= 112);
+  // The three-state overlay enum keeps the slot eight bytes smaller than the
+  // former pair of optional hot and deep pointers.
+  let size = size_of::<IdleSlot<()>>();
+  assert!(size <= 104, "idle slot grew to {size} bytes");
 }
 
 #[hio::test]

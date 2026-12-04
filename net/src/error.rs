@@ -69,7 +69,7 @@ const _: () = assert!(size_of::<Error>() <= 96);
 
 impl Error {
   /// Converts a shared engine base error into a network layer error.
-  pub(crate) fn from_base(err: anydb_base::Error) -> Self {
+  pub(crate) fn from_base(err: AnydbBaseError) -> Self {
     match err {
       AnydbBaseError::Io(err) => Self::Io(err),
       other => Self::Io(io::Error::other(other)),
@@ -138,7 +138,7 @@ impl From<Error> for io::Error {
   }
 }
 
-impl From<Error> for anydb_base::Error {
+impl From<Error> for AnydbBaseError {
   fn from(err: Error) -> Self {
     match err {
       Error::Io(err) => Self::Io(err),

@@ -126,6 +126,16 @@ impl DeepOverlay {
   }
 }
 
+/// Serialized overlay retained by one parked connection.
+enum IdleOverlayState {
+  /// No overlay is retained.
+  None,
+  /// Tier 1 hot serialized overlay.
+  Hot(Box<DehydratedOverlay>),
+  /// Tier 2A cold page-arena overlay after `deep_at_ms`.
+  Deep(Box<DeepOverlay>),
+}
+
 /// One dehydrated connection stored inline inside [`IdleTcpSet`].
 pub struct IdleSlot<S> {
   /// Position in `key_li`, maintained by O(1) swap-remove.
@@ -138,10 +148,8 @@ pub struct IdleSlot<S> {
   pub tls: IdleTls,
   /// Abort broadcast observed while parked.
   pub abort: AbortToken,
-  /// Tier 1 hot serialized overlay, if non-empty.
-  overlay: Option<Box<DehydratedOverlay>>,
-  /// Tier 2A cold page-arena overlay after `deep_at_ms`.
-  deep: Option<Box<DeepOverlay>>,
+  /// Tier 1 hot or Tier 2A cold serialized overlay.
+  overlay: IdleOverlayState,
   /// Coarse Unix millisecond deadline when `idle_session_timeout` expires (`0` = unlimited).
   pub idle_deadline_ms: u64,
   /// Coarse Unix millisecond timestamp when Tier 1 moves to Tier 2A (`0` = disabled).
@@ -159,15 +167,11 @@ impl<S> IdleSlot<S> {
 
   /// Archives Tier 1 overlay into Tier 2A cold [`PageArena`] and frees hot `Vec<u8>`.
   fn deep_sleep(&mut self) -> Result<()> {
-    if self.deep.is_some() {
-      return Ok(());
-    }
-    let Some(overlay) = self.overlay.as_deref() else {
+    let IdleOverlayState::Hot(overlay) = &self.overlay else {
       return Ok(());
     };
     let deep = DeepOverlay::from_overlay(overlay)?;
-    self.deep = Some(Box::new(deep));
-    self.overlay = None;
+    self.overlay = IdleOverlayState::Deep(Box::new(deep));
     Ok(())
   }
 }
@@ -365,7 +369,12 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       return Err(Error::State("idle stream still has buffered bytes"));
     }
     let idle_deadline_ms = req.session.idle_deadline_ms();
-    let overlay = req.session.dehydrate_overlay().map(Box::new);
+    let overlay = req
+      .session
+      .dehydrate_overlay()
+      .map_or(IdleOverlayState::None, |overlay| {
+        IdleOverlayState::Hot(Box::new(overlay))
+      });
     let slot = IdleSlot {
       slot_idx: self.key_li.len(),
       id: req.id,
@@ -373,7 +382,6 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       tls: req.tls,
       abort: req.abort,
       overlay,
-      deep: None,
       idle_deadline_ms,
       deep_at_ms: req.deep_at_ms,
     };
@@ -422,8 +430,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       if slot.abort.is_aborted() || (slot.idle_deadline_ms != 0 && slot.idle_deadline_ms <= now_ms)
       {
         expired_li.push(key);
-      } else if slot.deep.is_none()
-        && slot.overlay.is_some()
+      } else if matches!(&slot.overlay, IdleOverlayState::Hot(_))
         && slot.deep_at_ms != 0
         && slot.deep_at_ms <= now_ms
       {
@@ -513,12 +520,12 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       tls,
       abort,
       overlay,
-      deep,
       ..
     } = slot;
-    let overlay = match deep {
-      Some(deep) => Some(deep.into_overlay()),
-      None => overlay.map(|boxed| *boxed),
+    let overlay = match overlay {
+      IdleOverlayState::None => None,
+      IdleOverlayState::Hot(overlay) => Some(*overlay),
+      IdleOverlayState::Deep(deep) => Some(deep.into_overlay()),
     };
     if let Some(overlay) = overlay
       && let Err(err) = session.rehydrate_overlay(overlay)
