@@ -28,28 +28,35 @@ fn char_at(text: &str, index: usize) -> Option<(char, usize)> {
     .map(|ch| (ch, index + ch.len_utf8()))
 }
 
-/// Parses the next pattern atom, honouring backslash escapes.
-fn pat_step(pattern: &str, index: usize) -> Option<(Pat, usize)> {
+/// Parses the next pattern atom, honouring the configured escape character.
+fn pat_step(pattern: &str, index: usize, escape: Option<char>) -> Option<(Pat, usize)> {
   let (ch, next) = char_at(pattern, index)?;
   match ch {
     '%' => Some((Pat::Any, next)),
     '_' => Some((Pat::One, next)),
-    '\\' => char_at(pattern, next).map(|(literal, after)| (Pat::Lit(literal), after)),
+    _ if escape == Some(ch) => {
+      char_at(pattern, next).map(|(literal, after)| (Pat::Lit(literal), after))
+    }
     _ => Some((Pat::Lit(ch), next)),
   }
 }
 
 /// Matches `text` against a SQL `LIKE` pattern with `\` as the escape char.
 pub(crate) fn like_match(text: &str, pattern: &str) -> bool {
+  like_match_with(text, pattern, Some('\\'))
+}
+
+/// Matches `text` against a SQL `LIKE` pattern with an explicit escape char.
+pub(crate) fn like_match_with(text: &str, pattern: &str, escape: Option<char>) -> bool {
   // Fast path: a pattern without wildcards is plain equality.
-  if !pattern.contains(['%', '_', '\\']) {
+  if !pattern.contains(['%', '_']) && escape.is_none_or(|ch| !pattern.contains(ch)) {
     return text == pattern;
   }
   let mut text_index = 0;
   let mut pat_index = 0;
   let mut star: Option<(usize, usize)> = None;
   while text_index < text.len() {
-    let step = pat_step(pattern, pat_index);
+    let step = pat_step(pattern, pat_index, escape);
     match step {
       Some((Pat::Any, next)) => {
         star = Some((next, text_index));
@@ -88,7 +95,7 @@ pub(crate) fn like_match(text: &str, pattern: &str) -> bool {
     pat_index = star_pat;
   }
   loop {
-    match pat_step(pattern, pat_index) {
+    match pat_step(pattern, pat_index, escape) {
       Some((Pat::Any, next)) => pat_index = next,
       Some(_) => return false,
       None => return true,
@@ -98,7 +105,12 @@ pub(crate) fn like_match(text: &str, pattern: &str) -> bool {
 
 /// Case-insensitive `LIKE`; both sides are case folded first.
 pub(crate) fn like_match_insensitive(text: &str, pattern: &str) -> bool {
-  like_match(&casefold(text), &casefold(pattern))
+  like_match_with(&casefold(text), &casefold(pattern), Some('\\'))
+}
+
+/// Case-insensitive `LIKE` with an explicit escape char.
+pub(crate) fn like_match_insensitive_with(text: &str, pattern: &str, escape: Option<char>) -> bool {
+  like_match_with(&casefold(text), &casefold(pattern), escape)
 }
 
 /// Unicode case folding with the `ß`/`ẞ` full-fold expansion.

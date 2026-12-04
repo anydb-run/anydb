@@ -616,15 +616,19 @@ impl AggState {
             SumMode::Int => {
               let den_i128 = i128::from(*cnt);
               if *int % den_i128 == 0 {
-                let exact = BigDecimal::from(*int / den_i128).with_scale(1);
+                let exact = BigDecimal::from(*int / den_i128).with_scale(16);
                 OwnedDatum::Numeric(PgNumeric::finite(exact))
               } else {
                 let num = PgNumeric::from(*int);
                 let den = PgNumeric::from(den_i128);
-                let exact = num.div_ref(&den).unwrap_or_else(|| {
-                  let d = BigDecimal::from(*int) / BigDecimal::from(*cnt);
-                  PgNumeric::finite(d.with_scale_round(16, RoundingMode::HalfUp))
-                });
+                // PostgreSQL reports `avg(int)` with a scale of 16.
+                let exact = num.div_ref(&den).map_or_else(
+                  || {
+                    let d = BigDecimal::from(*int) / BigDecimal::from(*cnt);
+                    PgNumeric::finite(d.with_scale_round(16, RoundingMode::HalfUp))
+                  },
+                  |value| value.round(16),
+                );
                 OwnedDatum::Numeric(exact)
               }
             }

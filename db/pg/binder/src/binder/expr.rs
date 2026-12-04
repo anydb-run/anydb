@@ -138,27 +138,49 @@ impl<C: CatalogView> Binder<'_, C> {
         escape,
         ..
       } => {
-        if escape.is_some() {
-          return Err(Error::Unsupported("LIKE ESCAPE"));
-        }
         let left = self.bind_expr(arena, *expr)?;
         let right = self.bind_expr(arena, *pattern)?;
         let left = self.cast_expr(left, SqlType::Text, CastContext::Assignment)?;
         let right = self.cast_expr(right, SqlType::Text, CastContext::Assignment)?;
-        let op = if *case_insensitive {
-          BinaryOp::LikeInsensitive
-        } else {
-          BinaryOp::Like
-        };
         let ty = self.ty_of(left);
         let other = self.ty_of(right);
-        let node = self.make_expr(
-          ExprNode::Binary { op, left, right },
-          ExprTy {
-            sql_type: SqlType::Bool,
-            nullable: ty.nullable || other.nullable,
-          },
-        )?;
+        let nullable = ty.nullable || other.nullable;
+        let node = if let Some(escape) = *escape {
+          // `LIKE ... ESCAPE c` carries the escape character as a third
+          // argument; the binary form keeps the default backslash escape.
+          let escape = self.bind_expr(arena, escape)?;
+          let escape = self.cast_expr(escape, SqlType::Text, CastContext::Assignment)?;
+          let func = if *case_insensitive {
+            FuncId::LikeInsensitive
+          } else {
+            FuncId::Like
+          };
+          let start = self.plan.expr_arg_li.len();
+          self.plan.expr_arg_li.push(left);
+          self.plan.expr_arg_li.push(right);
+          self.plan.expr_arg_li.push(escape);
+          let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+          self.make_expr(
+            ExprNode::FuncCall { id: func, arg_li },
+            ExprTy {
+              sql_type: SqlType::Bool,
+              nullable,
+            },
+          )?
+        } else {
+          let op = if *case_insensitive {
+            BinaryOp::LikeInsensitive
+          } else {
+            BinaryOp::Like
+          };
+          self.make_expr(
+            ExprNode::Binary { op, left, right },
+            ExprTy {
+              sql_type: SqlType::Bool,
+              nullable,
+            },
+          )?
+        };
         self.canonicalize(node, "pg_catalog.like")?;
         if *negated {
           self.make_expr(
@@ -837,6 +859,24 @@ impl<C: CatalogView> Binder<'_, C> {
           return self.emit_plugin_binary_op(left, right, op_def);
         }
         Err(Error::Unsupported("modulo on non-numeric operands"))
+      }
+      "+" | "-"
+        if let Some(result) = temporal_binary_type(lower.as_str(), left_sql_ty, right_sql_ty) =>
+      {
+        let left_ty = self.ty_of(left);
+        let right_ty = self.ty_of(right);
+        let op = if lower == "+" {
+          BinaryOp::Add
+        } else {
+          BinaryOp::Sub
+        };
+        self.make_expr(
+          ExprNode::Binary { op, left, right },
+          ExprTy {
+            sql_type: result,
+            nullable: left_ty.nullable || right_ty.nullable,
+          },
+        )
       }
       "+" | "-" | "*" | "/" | "%" => {
         let (left, right, result) =
@@ -1666,6 +1706,8 @@ impl<C: CatalogView> Binder<'_, C> {
             SqlType::Int4
           } else if matches!(func, FuncId::JsonbSet | FuncId::JsonbInsert) {
             SqlType::Bool
+          } else if matches!(func, FuncId::Lpad | FuncId::Rpad) {
+            SqlType::Text
           } else {
             target
           };
@@ -1678,6 +1720,13 @@ impl<C: CatalogView> Binder<'_, C> {
         // PostgreSQL returns `name[]`; the runtime packs the visible schemas
         // into a real array so subscripts behave like any other array.
         SqlType::AnyArray
+      } else if matches!(func, FuncId::Greatest | FuncId::Least) {
+        // The result follows the first non-unknown argument type.
+        arg_id_li
+          .iter()
+          .map(|expr| self.ty_of(*expr).sql_type)
+          .find(|ty| *ty != SqlType::Unknown)
+          .unwrap_or(SqlType::Text)
       } else if is_any(signature.ret) {
         arg_id_li
           .first()
@@ -1936,17 +1985,7 @@ impl<C: CatalogView> Binder<'_, C> {
     });
     let result = match func {
       AggFunc::Count => SqlType::Int8,
-      AggFunc::Sum => match arg_ty.sql_type {
-        SqlType::Int1
-        | SqlType::Uint1
-        | SqlType::Int2
-        | SqlType::Uint2
-        | SqlType::Int4
-        | SqlType::Uint4 => SqlType::Int8,
-        SqlType::Float4 => SqlType::Float4,
-        SqlType::Float8 => SqlType::Float8,
-        _ => SqlType::Numeric,
-      },
+      AggFunc::Sum => sum_result_type(arg_ty.sql_type),
       AggFunc::Avg | AggFunc::VarPop | AggFunc::VarSamp => match arg_ty.sql_type {
         SqlType::Float4 | SqlType::Float8 => SqlType::Float8,
         _ => SqlType::Numeric,
@@ -2109,9 +2148,11 @@ impl<C: CatalogView> Binder<'_, C> {
       WindowFunc::Aggregate(agg) => match agg {
         AggFunc::Count => SqlType::Int8,
         AggFunc::Avg | AggFunc::VarPop | AggFunc::VarSamp => SqlType::Numeric,
-        AggFunc::Sum => arg
-          .map(|expr| self.ty_of(expr).sql_type)
-          .unwrap_or(SqlType::Numeric),
+        AggFunc::Sum => sum_result_type(
+          arg
+            .map(|expr| self.ty_of(expr).sql_type)
+            .unwrap_or(SqlType::Numeric),
+        ),
         AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
         AggFunc::StringAgg => SqlType::Text,
         AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
@@ -2348,11 +2389,56 @@ fn window_func(name: &str) -> Option<WindowFunc> {
   })
 }
 
+/// PostgreSQL result type of `sum`: integer inputs widen to `int8`, and
+/// `int8`/`uint8`/`int128` inputs use exact `numeric`.
+fn sum_result_type(arg: SqlType) -> SqlType {
+  match arg {
+    SqlType::Int1
+    | SqlType::Uint1
+    | SqlType::Int2
+    | SqlType::Uint2
+    | SqlType::Int4
+    | SqlType::Uint4 => SqlType::Int8,
+    SqlType::Float4 => SqlType::Float4,
+    SqlType::Float8 => SqlType::Float8,
+    _ => SqlType::Numeric,
+  }
+}
+
 fn is_any(ty: SqlType) -> bool {
   matches!(
     ty,
     SqlType::Any | SqlType::AnyArray | SqlType::AnyElement | SqlType::AnyNonArray
   )
+}
+
+/// Resolves the result type of PostgreSQL calendar arithmetic.
+///
+/// Only `+` and `-` reach here; unsupported pairs fall through to the numeric
+/// coercion path so the usual type error is reported.
+fn temporal_binary_type(op: &str, left: SqlType, right: SqlType) -> Option<SqlType> {
+  let add = op == "+";
+  let sub = op == "-";
+  match (left, right) {
+    (SqlType::Date, SqlType::Date) if sub => Some(SqlType::Int4),
+    (SqlType::Time, SqlType::Time) if sub => Some(SqlType::Interval),
+    (SqlType::Date, SqlType::Timestamp) if sub => Some(SqlType::Interval),
+    (SqlType::Timestamp, SqlType::Date) if sub => Some(SqlType::Interval),
+    (SqlType::Date, other) if other.is_integer() => Some(SqlType::Date),
+    (other, SqlType::Date) if add && other.is_integer() => Some(SqlType::Date),
+    (SqlType::Date, SqlType::Interval) => Some(SqlType::Timestamp),
+    (SqlType::Interval, SqlType::Date) if add => Some(SqlType::Timestamp),
+    (SqlType::Timestamp, SqlType::Timestamp) if sub => Some(SqlType::Interval),
+    (SqlType::TimestampTz, SqlType::TimestampTz) if sub => Some(SqlType::Interval),
+    (SqlType::Timestamp, SqlType::Interval) => Some(SqlType::Timestamp),
+    (SqlType::Interval, SqlType::Timestamp) if add => Some(SqlType::Timestamp),
+    (SqlType::TimestampTz, SqlType::Interval) => Some(SqlType::TimestampTz),
+    (SqlType::Interval, SqlType::TimestampTz) if add => Some(SqlType::TimestampTz),
+    (SqlType::Time, SqlType::Interval) => Some(SqlType::Time),
+    (SqlType::Interval, SqlType::Time) if add => Some(SqlType::Time),
+    (SqlType::Interval, SqlType::Interval) => Some(SqlType::Interval),
+    _ => None,
+  }
 }
 
 fn niladic_sys_func(name: &str) -> Option<FuncId> {
@@ -2362,6 +2448,11 @@ fn niladic_sys_func(name: &str) -> Option<FuncId> {
     "current_role" => Some(FuncId::CurrentRole),
     "current_catalog" => Some(FuncId::CurrentCatalog),
     "current_schema" => Some(FuncId::CurrentSchema),
+    "current_date" => Some(FuncId::CurrentDate),
+    "current_time" => Some(FuncId::CurrentTime),
+    "current_timestamp" => Some(FuncId::CurrentTimestamp),
+    "localtime" => Some(FuncId::LocalTime),
+    "localtimestamp" => Some(FuncId::LocalTimestamp),
     _ => None,
   }
 }
@@ -2399,6 +2490,12 @@ fn variadic_arg_count_valid(func_id: FuncId, arg_cnt: usize) -> bool {
     | FuncId::PgAdvisoryUnlock
     | FuncId::PgAdvisoryXactLock
     | FuncId::PgTryAdvisoryXactLock => (1..=2).contains(&arg_cnt),
+    FuncId::Substr | FuncId::Substring => (2..=3).contains(&arg_cnt),
+    FuncId::Lpad | FuncId::Rpad => (2..=3).contains(&arg_cnt),
+    FuncId::Btrim | FuncId::Ltrim | FuncId::Rtrim => (1..=2).contains(&arg_cnt),
+    FuncId::Like | FuncId::LikeInsensitive => (2..=3).contains(&arg_cnt),
+    FuncId::Age => (1..=2).contains(&arg_cnt),
+    FuncId::Greatest | FuncId::Least => arg_cnt >= 1,
     _ => true,
   }
 }

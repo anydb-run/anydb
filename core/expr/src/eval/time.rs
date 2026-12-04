@@ -20,6 +20,9 @@ use crate::{
 /// Seconds in one day.
 const SECS_PER_DAY: i64 = 86_400;
 
+/// Microseconds in one day.
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
 /// Dispatches one time built-in.
 pub(crate) fn call<'a>(
   id: FuncId,
@@ -31,7 +34,10 @@ pub(crate) fn call<'a>(
     | FuncId::TransactionTimestamp
     | FuncId::StatementTimestamp
     | FuncId::ClockTimestamp
-    | FuncId::CurrentTimestamp => now(ctx),
+    | FuncId::CurrentTimestamp
+    | FuncId::LocalTimestamp => now(ctx),
+    FuncId::CurrentDate => current_date(ctx),
+    FuncId::CurrentTime | FuncId::LocalTime => current_time(ctx),
     FuncId::DateTrunc => truncate(arg_li),
     FuncId::DatePart | FuncId::Extract => extract(arg_li),
     FuncId::Age => age(arg_li, ctx),
@@ -47,6 +53,18 @@ fn now(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
   Ok(Datum::Timestamp(Timestamp::from_microsecond(
     ctx.now_micros(),
   )?))
+}
+
+/// `current_date`: UTC calendar day of the statement timestamp.
+fn current_date(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
+  let days = ctx.now_micros().div_euclid(MICROS_PER_DAY);
+  let days = i32::try_from(days).map_err(|_| Error::NumericOutOfRange("date"))?;
+  Ok(Datum::Date(days))
+}
+
+/// `current_time`/`localtime`: wall-clock time of the statement timestamp.
+fn current_time(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
+  Ok(Datum::Time(ctx.now_micros().rem_euclid(MICROS_PER_DAY)))
 }
 
 /// Unit accepted by `date_trunc`.

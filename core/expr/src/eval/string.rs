@@ -118,19 +118,46 @@ pub(crate) fn split_part<'a>(
 }
 
 /// `like`.
-pub(crate) fn like<'a>(value: Datum<'a>, pattern: Datum<'_>) -> Result<Datum<'a>> {
-  Ok(Datum::Bool(text::like_match(
+pub(crate) fn like<'a>(
+  value: Datum<'a>,
+  pattern: Datum<'_>,
+  escape: Option<Datum<'_>>,
+) -> Result<Datum<'a>> {
+  let escape = like_escape(escape)?;
+  Ok(Datum::Bool(text::like_match_with(
     as_text(value)?,
     as_text(pattern)?,
+    escape,
   )))
 }
 
 /// `ilike`.
-pub(crate) fn ilike<'a>(value: Datum<'a>, pattern: Datum<'_>) -> Result<Datum<'a>> {
-  Ok(Datum::Bool(text::like_match_insensitive(
+pub(crate) fn ilike<'a>(
+  value: Datum<'a>,
+  pattern: Datum<'_>,
+  escape: Option<Datum<'_>>,
+) -> Result<Datum<'a>> {
+  let escape = like_escape(escape)?;
+  Ok(Datum::Bool(text::like_match_insensitive_with(
     as_text(value)?,
     as_text(pattern)?,
+    escape,
   )))
+}
+
+/// Resolves the optional `ESCAPE` argument; `None` keeps the backslash default.
+fn like_escape(escape: Option<Datum<'_>>) -> Result<Option<char>> {
+  let Some(escape) = escape else {
+    return Ok(Some('\\'));
+  };
+  let mut chars = as_text(escape)?.chars();
+  let first = chars.next();
+  if first.is_some() && chars.next().is_some() {
+    return Err(Error::InvalidArgument(
+      "LIKE escape must be a single character",
+    ));
+  }
+  Ok(first)
 }
 
 /// `concat`; `NULL` arguments are skipped.

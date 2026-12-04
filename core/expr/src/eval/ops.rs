@@ -574,6 +574,9 @@ fn arithmetic<'a>(
   {
     return Ok(Datum::Null);
   }
+  if let Some(value) = temporal_arithmetic(op, left, right)? {
+    return Ok(value);
+  }
   if is_integer(left) && is_integer(right) {
     return int_binary(op, left, right, ctx);
   }
@@ -598,6 +601,178 @@ fn arithmetic<'a>(
     expected: "numeric",
     actual: type_name(left),
   })
+}
+
+/// PostgreSQL calendar arithmetic.
+///
+/// Returns `None` when the operand pair is not a temporal overload, letting
+/// the numeric path report the usual type error.
+fn temporal_arithmetic(
+  op: BinaryOp,
+  left: Datum<'_>,
+  right: Datum<'_>,
+) -> Result<Option<Datum<'static>>> {
+  let add = op == BinaryOp::Add;
+  let sub = op == BinaryOp::Sub;
+  let sign = if add { 1_i128 } else { -1_i128 };
+  let value = match (left, right) {
+    (Datum::Date(left), Datum::Date(right)) if sub => {
+      let days = left
+        .checked_sub(right)
+        .ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      Datum::Int4(days)
+    }
+    (Datum::Time(left), Datum::Time(right)) if sub => Datum::Interval(PgInterval {
+      month: 0,
+      day: 0,
+      micro: left
+        .checked_sub(right)
+        .ok_or_else(|| Error::NumericOutOfRange("time"))?,
+    }),
+    (Datum::Date(days), other) if (add || sub) && is_integer(other) => {
+      let delta = integer_value(other).ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      Datum::Date(narrow_days(i128::from(days) + sign * delta)?)
+    }
+    (other, Datum::Date(days)) if add && is_integer(other) => {
+      let delta = integer_value(other).ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      Datum::Date(narrow_days(i128::from(days) + delta)?)
+    }
+    (Datum::Timestamp(left), Datum::Timestamp(right)) if sub => {
+      let micro = left
+        .as_microsecond()
+        .checked_sub(right.as_microsecond())
+        .ok_or_else(|| Error::NumericOutOfRange("interval"))?;
+      let day = i32::try_from(micro.div_euclid(MICROS_PER_DAY))
+        .map_err(|_| Error::NumericOutOfRange("interval"))?;
+      Datum::Interval(PgInterval {
+        month: 0,
+        day,
+        micro: micro.rem_euclid(MICROS_PER_DAY),
+      })
+    }
+    (Datum::Timestamp(left), Datum::Date(right)) if sub => {
+      let right = date_to_timestamp(right)?;
+      interval_diff(&left, &right)?
+    }
+    (Datum::Date(left), Datum::Timestamp(right)) if sub => {
+      let left = date_to_timestamp(left)?;
+      interval_diff(&left, &right)?
+    }
+    (Datum::Date(days), Datum::Interval(interval)) if add || sub => {
+      Datum::Timestamp(interval_shift(date_to_timestamp(days)?, &interval, sign)?)
+    }
+    (Datum::Timestamp(stamp), Datum::Interval(interval)) if add || sub => {
+      Datum::Timestamp(interval_shift(stamp, &interval, sign)?)
+    }
+    (Datum::Interval(interval), Datum::Timestamp(stamp)) if add => {
+      Datum::Timestamp(interval_shift(stamp, &interval, 1)?)
+    }
+    (Datum::Time(micros), Datum::Interval(interval)) if add || sub => {
+      let delta =
+        i128::from(interval.micro) + i128::from(interval.day) * i128::from(MICROS_PER_DAY);
+      let total = i128::from(micros) + sign * delta;
+      Datum::Time(
+        i64::try_from(total.rem_euclid(i128::from(MICROS_PER_DAY)))
+          .map_err(|_| Error::NumericOutOfRange("time"))?,
+      )
+    }
+    (Datum::Interval(left), Datum::Interval(right)) if add || sub => {
+      Datum::Interval(interval_combine(&left, &right, sign)?)
+    }
+    _ => return Ok(None),
+  };
+  Ok(Some(value))
+}
+
+/// Narrows a day count to `i32`.
+fn narrow_days(value: i128) -> Result<i32> {
+  i32::try_from(value).map_err(|_| Error::NumericOutOfRange("date"))
+}
+
+/// Difference between two timestamps as a day/microsecond interval.
+fn interval_diff(left: &Timestamp, right: &Timestamp) -> Result<Datum<'static>> {
+  let micro = left
+    .as_microsecond()
+    .checked_sub(right.as_microsecond())
+    .ok_or_else(|| Error::NumericOutOfRange("interval"))?;
+  let day = i32::try_from(micro.div_euclid(MICROS_PER_DAY))
+    .map_err(|_| Error::NumericOutOfRange("interval"))?;
+  Ok(Datum::Interval(PgInterval {
+    month: 0,
+    day,
+    micro: micro.rem_euclid(MICROS_PER_DAY),
+  }))
+}
+
+/// Adds two intervals and normalizes the time part to one day range, matching
+/// PostgreSQL's `interval_justify_hours`.
+fn interval_combine(left: &PgInterval, right: &PgInterval, sign: i128) -> Result<PgInterval> {
+  let micro = left
+    .micro
+    .checked_add(scaled_i64(right.micro, sign)?)
+    .ok_or_else(|| Error::NumericOutOfRange("interval"))?;
+  let carry = i32::try_from(micro.div_euclid(MICROS_PER_DAY))
+    .map_err(|_| Error::NumericOutOfRange("interval"))?;
+  let day = left
+    .day
+    .checked_add(scaled_i32(right.day, sign)?)
+    .and_then(|value| value.checked_add(carry))
+    .ok_or_else(|| Error::NumericOutOfRange("interval"))?;
+  Ok(PgInterval {
+    month: left
+      .month
+      .checked_add(scaled_i32(right.month, sign)?)
+      .ok_or_else(|| Error::NumericOutOfRange("interval"))?,
+    day,
+    micro: micro.rem_euclid(MICROS_PER_DAY),
+  })
+}
+
+/// Multiplies an interval component by the operation sign and narrows to `i32`.
+fn scaled_i32(value: i32, sign: i128) -> Result<i32> {
+  i32::try_from(sign * i128::from(value)).map_err(|_| Error::NumericOutOfRange("interval"))
+}
+
+/// Multiplies an interval component by the operation sign and narrows to `i64`.
+fn scaled_i64(value: i64, sign: i128) -> Result<i64> {
+  i64::try_from(sign * i128::from(value)).map_err(|_| Error::NumericOutOfRange("interval"))
+}
+
+/// Adds or subtracts a calendar interval in UTC.
+fn interval_shift(stamp: Timestamp, interval: &PgInterval, sign: i128) -> Result<Timestamp> {
+  let span = jiff::Span::new()
+    .months(i64::from(scaled_i32(interval.month, sign)?))
+    .days(i64::from(scaled_i32(interval.day, sign)?))
+    .microseconds(scaled_i64(interval.micro, sign)?);
+  Ok(
+    stamp
+      .to_zoned_datetime(TimeZone::UTC)
+      .checked_add(span)?
+      .timestamp(),
+  )
+}
+
+/// PostgreSQL `greatest`/`least`: `NULL` arguments are ignored.
+pub(crate) fn greatest_least<'a>(greatest: bool, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  let mut best: Option<Datum<'a>> = None;
+  for &value in arg_li {
+    if value.is_null() {
+      continue;
+    }
+    best = Some(match best {
+      None => value,
+      Some(current) => {
+        let ordering = compare_datum(current, value)?;
+        let keep = if greatest {
+          ordering != Ordering::Less
+        } else {
+          ordering != Ordering::Greater
+        };
+        if keep { current } else { value }
+      }
+    });
+  }
+  Ok(best.unwrap_or(Datum::Null))
 }
 
 /// Integer arithmetic through the checked `anydb_int` core.

@@ -214,7 +214,8 @@ impl WindowExec {
               cmp_row(left, right, &spec.order_key_li)
             })
         });
-        evaluate_partition(&row_li, &index_li, spec, frame, &mut value_li)?;
+        let out_ty = self.out_ty.get(self.input_col_len + spec_index).copied();
+        evaluate_partition(&row_li, &index_li, spec, frame, out_ty, &mut value_li)?;
         spec_order.extend(index_li);
       }
       if spec_index == 0 {
@@ -297,6 +298,7 @@ fn evaluate_partition(
   index_li: &[usize],
   spec: &WindowSpec,
   frame: FrameSpec,
+  out_ty: Option<SqlType>,
   value_li: &mut [OwnedDatum],
 ) -> Result<()> {
   let row_cnt = index_li.len();
@@ -465,7 +467,7 @@ fn evaluate_partition(
             _ => {
               let state = slide_state.get_or_insert_with(|| AggState::new(*func));
               if !state.is_removable() {
-                scan_aggregate(&frame_view, start, end, position, *func, *col)?
+                scan_aggregate(&frame_view, (start, end), position, *func, *col, out_ty)?
               } else {
                 if start > slide_end {
                   // A gap between frames: the state covered nothing that the
@@ -489,21 +491,35 @@ fn evaluate_partition(
                   state.feed(value.as_ref())?;
                   slide_end += 1;
                 }
-                state.finalize(*func)?
+                finalize_window_agg(state, *func, out_ty)?
               }
             }
           }
         } else {
-          scan_aggregate(&frame_view, start, end, position, *func, *col)?
+          scan_aggregate(&frame_view, (start, end), position, *func, *col, out_ty)?
         }
       }
       WindowFuncSpec::AggregateExpr(func, expr) => {
         let (start, end) = frame_li.get(position).copied().unwrap_or((0, 0));
-        scan_aggregate_expr(&frame_view, start, end, position, *func, expr.as_ref())?
+        scan_aggregate_expr(
+          &frame_view,
+          (start, end),
+          position,
+          *func,
+          expr.as_ref(),
+          out_ty,
+        )?
       }
       WindowFuncSpec::AggregatePairExpr(func, first, second) => {
         let (start, end) = frame_li.get(position).copied().unwrap_or((0, 0));
-        scan_aggregate_pair_expr(&frame_view, (start, end), position, *func, (first, second))?
+        scan_aggregate_pair_expr(
+          &frame_view,
+          (start, end),
+          position,
+          *func,
+          (first, second),
+          out_ty,
+        )?
       }
     };
     if let Some(slot) = value_li.get_mut(index_li.get(position).copied().unwrap_or(0)) {
@@ -570,14 +586,27 @@ fn cell_value(part: &PartitionView<'_>, position: usize, col: usize) -> Option<O
     .cloned()
 }
 
+/// Finalizes a window aggregate against the declared output type.
+fn finalize_window_agg(
+  state: &AggState,
+  func: AggFunc,
+  out_ty: Option<SqlType>,
+) -> Result<OwnedDatum> {
+  match out_ty {
+    Some(ty) => state.finalize_typed(func, ty),
+    None => state.finalize(func),
+  }
+}
+
 fn scan_aggregate(
   frame_view: &FrameView<'_>,
-  start: usize,
-  end: usize,
+  range: (usize, usize),
   position: usize,
   func: AggFunc,
   col: usize,
+  out_ty: Option<SqlType>,
 ) -> Result<OwnedDatum> {
+  let (start, end) = range;
   let part = frame_view.part;
   let mut state = AggState::new(func);
   for offset in start..end {
@@ -587,17 +616,18 @@ fn scan_aggregate(
     let value = cell_value(part, offset, col);
     state.feed(value.as_ref())?;
   }
-  state.finalize(func)
+  finalize_window_agg(&state, func, out_ty)
 }
 
 fn scan_aggregate_expr(
   frame_view: &FrameView<'_>,
-  start: usize,
-  end: usize,
+  range: (usize, usize),
   position: usize,
   func: AggFunc,
   expr: Option<&ScalarExpr>,
+  out_ty: Option<SqlType>,
 ) -> Result<OwnedDatum> {
+  let (start, end) = range;
   let part = frame_view.part;
   let mut state = AggState::new(func);
   for offset in start..end {
@@ -616,7 +646,7 @@ fn scan_aggregate_expr(
     };
     state.feed(value.as_ref())?;
   }
-  state.finalize(func)
+  finalize_window_agg(&state, func, out_ty)
 }
 
 fn scan_aggregate_pair_expr(
@@ -625,6 +655,7 @@ fn scan_aggregate_pair_expr(
   position: usize,
   func: AggFunc,
   pair: (&ScalarExpr, &ScalarExpr),
+  out_ty: Option<SqlType>,
 ) -> Result<OwnedDatum> {
   let (start, end) = range;
   let (first, second) = pair;
@@ -663,7 +694,7 @@ fn scan_aggregate_pair_expr(
       _ => state.feed(Some(&first_val))?,
     }
   }
-  state.finalize(func)
+  finalize_window_agg(&state, func, out_ty)
 }
 
 fn first_value(

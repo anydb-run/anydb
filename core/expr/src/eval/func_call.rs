@@ -7,7 +7,7 @@ use anydb_base::Datum;
 use uuid::Uuid;
 
 use super::{
-  EvalCtx, array, fts, json, math,
+  EvalCtx, array, fts, json, math, ops,
   ops::{as_f64, as_text},
   string, time, vector,
 };
@@ -42,6 +42,8 @@ pub(crate) fn call<'a>(
       | FuncId::JsonbInsert
       | FuncId::ToJsonb
       | FuncId::ToJson
+      | FuncId::Greatest
+      | FuncId::Least
   );
   if !tolerant && arg_li.iter().any(|datum| datum.is_null()) {
     return Ok(Datum::Null);
@@ -74,8 +76,16 @@ pub(crate) fn call<'a>(
       arg(arg_li, 2, id)?,
       ctx,
     ),
-    FuncId::Like => string::like(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
-    FuncId::LikeInsensitive => string::ilike(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Like => string::like(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg_li.get(2).copied(),
+    ),
+    FuncId::LikeInsensitive => string::ilike(
+      arg(arg_li, 0, id)?,
+      arg(arg_li, 1, id)?,
+      arg_li.get(2).copied(),
+    ),
     FuncId::Concat => string::concat(arg_li, ctx),
     FuncId::ConcatWs => string::concat_ws(arg_li, ctx),
     FuncId::Repeat => string::repeat(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
@@ -153,11 +163,16 @@ pub(crate) fn call<'a>(
     | FuncId::Sign
     | FuncId::Random
     | FuncId::WidthBucket => math::call(id, arg_li, ctx),
+    FuncId::Greatest | FuncId::Least => ops::greatest_least(id == FuncId::Greatest, arg_li),
     FuncId::Now
     | FuncId::TransactionTimestamp
     | FuncId::StatementTimestamp
     | FuncId::ClockTimestamp
     | FuncId::CurrentTimestamp
+    | FuncId::CurrentDate
+    | FuncId::CurrentTime
+    | FuncId::LocalTime
+    | FuncId::LocalTimestamp
     | FuncId::DateTrunc
     | FuncId::DatePart
     | FuncId::Extract

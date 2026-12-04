@@ -1,0 +1,126 @@
+//! Issue 07 binding: string overloads, niladic date functions, calendar
+//! arithmetic, LIKE ESCAPE, greatest/least and window aggregate types.
+
+use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
+use anydb_expr::{ExprNode, FuncId};
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
+use anydb_plan::{BindContext, Error, PlanIr, RoleContext, SchemaSnapshot};
+
+fn bind(sql: &str) -> Result<PlanIr, Error> {
+  let schema = SchemaSnapshot::from_ddl(
+    "CREATE TABLE win (id int4, v int4);\
+     CREATE TABLE big (id int4, v int8);",
+  )?;
+  bind_sql(
+    &schema,
+    BindContext::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice"),
+    RoleContext::role(RoleId::new(1)),
+    sql,
+  )
+}
+
+fn func_call(plan: &PlanIr, id: FuncId) -> Option<(u32, u32)> {
+  plan.expr_node_li.iter().find_map(|node| match node {
+    ExprNode::FuncCall { id: found, arg_li } if found == &id => Some((arg_li.start, arg_li.end)),
+    _ => None,
+  })
+}
+
+fn out_type(plan: &PlanIr, index: usize) -> Option<SqlType> {
+  plan.output_li().get(index).map(|item| item.sql_type)
+}
+
+#[test]
+fn string_overloads_accept_optional_trailing_arguments() -> Result<(), Error> {
+  for sql in [
+    "SELECT substr('abcdef', 2, 3)",
+    "SELECT substring('abcdef' from 2 for 3)",
+    "SELECT lpad('7', 3, '0')",
+    "SELECT rpad('7', 3, '0')",
+    "SELECT ltrim('xxa', 'x')",
+    "SELECT rtrim('axx', 'x')",
+  ] {
+    let plan = bind(sql)?;
+    assert_eq!(out_type(&plan, 0), Some(SqlType::Text), "{sql}");
+  }
+  let plan = bind("SELECT substr('abcdef', 2, 3)")?;
+  let (start, end) =
+    func_call(&plan, FuncId::Substr).ok_or_else(|| Error::Internal("missing substr"))?;
+  assert_eq!(end - start, 3);
+  Ok(())
+}
+
+#[test]
+fn niladic_date_functions_keep_postgresql_types() -> Result<(), Error> {
+  let plan =
+    bind("SELECT current_date, current_time, current_timestamp, localtime, localtimestamp")?;
+  let ty_li: Vec<Option<SqlType>> = (0..5).map(|index| out_type(&plan, index)).collect();
+  assert_eq!(
+    ty_li,
+    vec![
+      Some(SqlType::Date),
+      Some(SqlType::Time),
+      Some(SqlType::TimestampTz),
+      Some(SqlType::Time),
+      Some(SqlType::Timestamp),
+    ]
+  );
+  Ok(())
+}
+
+#[test]
+fn calendar_arithmetic_selects_temporal_result_types() -> Result<(), Error> {
+  let plan = bind(
+    "SELECT date '2020-01-02' + 1, \
+            date '2020-01-02' - date '2020-01-01', \
+            timestamp '2020-01-02 00:00:00' + interval '1 day', \
+            interval '2 hours' + interval '30 minutes', \
+            time '23:00:00' + interval '2 hours'",
+  )?;
+  let ty_li: Vec<Option<SqlType>> = (0..5).map(|index| out_type(&plan, index)).collect();
+  assert_eq!(
+    ty_li,
+    vec![
+      Some(SqlType::Date),
+      Some(SqlType::Int4),
+      Some(SqlType::Timestamp),
+      Some(SqlType::Interval),
+      Some(SqlType::Time),
+    ]
+  );
+  Ok(())
+}
+
+#[test]
+fn like_escape_binds_a_third_argument() -> Result<(), Error> {
+  let plan = bind(r"SELECT 'a%c' LIKE 'a\%c' ESCAPE '\'")?;
+  let (start, end) =
+    func_call(&plan, FuncId::Like).ok_or_else(|| Error::Internal("missing like"))?;
+  assert_eq!(end - start, 3);
+  assert_eq!(out_type(&plan, 0), Some(SqlType::Bool));
+  Ok(())
+}
+
+#[test]
+fn greatest_and_least_accept_several_arguments() -> Result<(), Error> {
+  let plan = bind("SELECT greatest(1, 3, 2), least(1, 3, 2)")?;
+  assert_eq!(out_type(&plan, 0), Some(SqlType::Int4));
+  assert_eq!(out_type(&plan, 1), Some(SqlType::Int4));
+  let (start, end) =
+    func_call(&plan, FuncId::Greatest).ok_or_else(|| Error::Internal("missing greatest"))?;
+  assert_eq!(end - start, 3);
+
+  let null_first = bind("SELECT greatest(null, 5)")?;
+  assert_eq!(out_type(&null_first, 0), Some(SqlType::Int4));
+  Ok(())
+}
+
+#[test]
+fn window_sum_widens_integer_inputs_to_int8() -> Result<(), Error> {
+  let plan = bind("SELECT sum(v) OVER (ORDER BY id) FROM win")?;
+  assert_eq!(out_type(&plan, 0), Some(SqlType::Int8));
+
+  let big = bind("SELECT sum(v) OVER () FROM big")?;
+  assert_eq!(out_type(&big, 0), Some(SqlType::Numeric));
+  Ok(())
+}
