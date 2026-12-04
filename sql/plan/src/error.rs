@@ -6,6 +6,7 @@ use anydb_base::{
   SQLSTATE_DUPLICATE_ALIAS, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_INSUFFICIENT_PRIVILEGE,
   SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag,
 };
+use anydb_sql_ir::Error as AnydbSqlIrError;
 use hipstr::LocalHipStr;
 use thiserror::Error;
 
@@ -235,11 +236,11 @@ impl Error {
     match self {
       Self::Parse(diag) => diag.sqlstate,
       Self::Ir(error) => match error {
-        anydb_sql_ir::Error::TypeMismatch(_) => SQLSTATE_DATATYPE_MISMATCH,
-        anydb_sql_ir::Error::EmptyInput
-        | anydb_sql_ir::Error::Unsupported(_)
-        | anydb_sql_ir::Error::Syntax { .. }
-        | anydb_sql_ir::Error::InvalidIdent(_) => SQLSTATE_SYNTAX_ERROR,
+        AnydbSqlIrError::TypeMismatch(_) => SQLSTATE_DATATYPE_MISMATCH,
+        AnydbSqlIrError::EmptyInput
+        | AnydbSqlIrError::Unsupported(_)
+        | AnydbSqlIrError::Syntax { .. }
+        | AnydbSqlIrError::InvalidIdent(_) => SQLSTATE_SYNTAX_ERROR,
       },
       Self::Catalog(error) => catalog_sqlstate(error),
       Self::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,

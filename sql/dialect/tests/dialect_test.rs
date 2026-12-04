@@ -1,6 +1,6 @@
 //! Compile-time monomorphization tests across PostgreSQL, MariaDB and Oracle dialects.
 
-use anydb_base::{EngineKind, Error, TimeoutKind};
+use anydb_base::{DatabaseId, EngineKind, Error, TimeoutKind};
 use anydb_sql_dialect::{
   MariaDbDialect, NamespaceModel, NoopSysViewProvider, NullsOrder, OracleDialect, PgDialect,
   PushdownFeature, QuoteStyle, SqlDialect, SysViewLookup, SysViewProviderSpi, TxnDdlMode,
@@ -116,7 +116,7 @@ fn reserved_keyword_classification_matches_each_dialect() {
 
 #[test]
 fn noop_system_view_provider_reports_every_lookup_as_missing() {
-  let lookup = SysViewLookup::new(anydb_base::DatabaseId::new(1), "pg_catalog", "pg_class");
+  let lookup = SysViewLookup::new(DatabaseId::new(1), "pg_catalog", "pg_class");
   assert!(!NoopSysViewProvider::is_billing_view(9_001));
   assert!(!NoopSysViewProvider::is_system_relation(
     "pg_catalog",

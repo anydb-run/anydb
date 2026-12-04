@@ -3,14 +3,14 @@
 use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
-  OFFLINE_TENANT_ID, PlanIr, RoleContext, SchemaMeta, SharedTableSpec, TableSnapshot,
+  OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, SharedTableSpec, TableSnapshot,
   opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
   shared_table,
 };
 use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};
 use anydb_sql_ir::{
-  FromItem, Ident, IrExpr, IrStmt, NullOrder, ObjectName, OrderByItem, SelectItem, SelectStmt,
-  SortDir,
+  BinaryOp, FromItem, Ident, IrExpr, IrStmt, JoinKind, NullOrder, ObjectName, OrderByItem,
+  SelectItem, SelectStmt, SortDir,
 };
 use hipstr::LocalHipStr;
 
@@ -138,7 +138,7 @@ fn sort_null_order(plan: &PlanIr) -> NullOrder {
     .node_li
     .iter()
     .find_map(|node| match node {
-      anydb_plan::PlanNode::Sort { key_li, .. } => plan.sort_key_li.get(key_li.start as usize),
+      PlanNode::Sort { key_li, .. } => plan.sort_key_li.get(key_li.start as usize),
       _ => None,
     })
     .expect("sort node");
@@ -150,10 +150,7 @@ fn identifier_folding_and_namespace_models_resolve_each_table() {
   let fixture = Fixture::new();
   let pg =
     bind::<PgDialect>(&fixture, ctx(OFFLINE_DB_NAME, "alice"), &select(false)).expect("pg bind");
-  assert!(matches!(
-    pg.node_li.first(),
-    Some(anydb_plan::PlanNode::Scan(_))
-  ));
+  assert!(matches!(pg.node_li.first(), Some(PlanNode::Scan(_))));
 
   let maria =
     bind::<MariaDbDialect>(&fixture, ctx("public", "alice"), &select(false)).expect("mariadb bind");
@@ -220,9 +217,9 @@ fn split_filter<D: SqlDialect>(fixture: &Fixture, db_name: &str, user: &str) -> 
       alias: None,
     }],
     where_clause: Some(IrExpr::Binary {
-      op: anydb_sql_ir::BinaryOp::Eq,
+      op: BinaryOp::Eq,
       left: Box::new(IrExpr::Binary {
-        op: anydb_sql_ir::BinaryOp::Concat,
+        op: BinaryOp::Concat,
         left: Box::new(IrExpr::Column {
           qualifier_li: Vec::new(),
           name: Ident::new("name"),
@@ -257,7 +254,7 @@ fn join_using_resolves_both_sides_before_merging_scopes() {
       alias: None,
     }],
     from_li: vec![FromItem::Join {
-      kind: anydb_sql_ir::JoinKind::Inner,
+      kind: JoinKind::Inner,
       left: Box::new(FromItem::Table {
         name: ObjectName::simple("a"),
         alias: None,
@@ -275,6 +272,6 @@ fn join_using_resolves_both_sides_before_merging_scopes() {
   let plan = bind::<PgDialect>(&fixture, ctx(OFFLINE_DB_NAME, "alice"), &stmt).expect("bind");
   assert!(plan.node_li.iter().any(|node| matches!(
     node,
-    anydb_plan::PlanNode::Join(join) if join.on.is_some()
+    PlanNode::Join(join) if join.on.is_some()
   )));
 }

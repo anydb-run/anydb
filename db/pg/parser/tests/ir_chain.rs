@@ -7,7 +7,7 @@ use anydb_plan::{
   SchemaSnapshotContent, SharedTableSpec, shared_table,
 };
 use anydb_sql_dialect::PgDialect;
-use anydb_sql_ir::{IrStmt, SqlParserSpi};
+use anydb_sql_ir::{Error, IrStmt, SqlParserSpi};
 use hipstr::LocalHipStr;
 
 fn schema() -> anydb_plan::SchemaSnapshot {
@@ -65,7 +65,7 @@ fn parser_output_binds_through_ir_binder() {
 fn unsupported_statement_keeps_an_explicit_diagnostic() {
   let err = <PgParser as SqlParserSpi>::parse_sql("CREATE TABLE t (id int8)")
     .expect_err("DDL is outside the shared subset");
-  assert!(matches!(err, anydb_sql_ir::Error::Unsupported(_)));
+  assert!(matches!(err, Error::Unsupported(_)));
 }
 
 #[test]

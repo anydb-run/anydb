@@ -8,7 +8,8 @@
 
 use core::ops::Range;
 
-use anydb_base::{DatabaseId, SchemaId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, SchemaId, SqlType, TableId, TierPolicy};
+use anydb_catalog::{ColumnMeta, ReplicaIdentity};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode, FuncId, UnaryOp as PlanUnaryOp};
 use anydb_sql_dialect::{NamespaceModel, PgDialect, SqlDialect};
 use anydb_sql_ir::{
@@ -1028,7 +1029,7 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
           scope_id: None,
           temporary: false,
           unlogged: false,
-          replica_identity: anydb_catalog::ReplicaIdentity::Default,
+          replica_identity: ReplicaIdentity::Default,
           relallfrozen: 0,
           table_version: 1,
           column_li: view
@@ -1036,8 +1037,8 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
             .iter()
             .enumerate()
             .map(|(index, col)| {
-              anydb_catalog::ColumnMeta::new(
-                anydb_base::ColId::new(u32::try_from(index + 1).unwrap_or(u32::MAX)),
+              ColumnMeta::new(
+                ColId::new(u32::try_from(index + 1).unwrap_or(u32::MAX)),
                 col.name.as_str(),
                 col.sql_type,
               )
@@ -1045,7 +1046,7 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
             .collect(),
           constraint_li: Vec::new(),
           index_li: Vec::new(),
-          tier_policy: anydb_base::TierPolicy::HOT_ONLY,
+          tier_policy: TierPolicy::HOT_ONLY,
           rls: false,
           force_rls: false,
           owner: self.role.role_id,

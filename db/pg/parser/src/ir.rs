@@ -10,13 +10,14 @@ use anydb_sql_ir::{
   Assignment, Cte, DeleteStmt, FromItem, InsertSource, InsertStmt, IrExpr, IrStmt, JoinKind,
   NullOrder, ObjectName, SelectItem, SelectStmt, SetOpClause, SetOperator, SortDir, UpdateStmt,
 };
+use ir::{BinaryOp, Error, UnaryOp as IrUnaryOp};
 
 use crate::{
   DeleteStmt as AstDeleteStmt, Distinct, Expr, ExprAstId, FromItem as AstFromItem, FromKind,
   InsertSource as AstInsertSource, InsertStmt as AstInsertStmt, Join, Limit, Literal, Node, NodeId,
-  NodeList, OrderByItem, Parsed, SelectCore, SelectStmt as AstSelectStmt, SelectTarget, SetExpr,
-  SetOp, SortDir as AstSortDir, Stmt, StmtId, TypeName as AstTypeName, UpdateStmt as AstUpdateStmt,
-  parse,
+  NodeList, NumKind, OrderByItem, Parsed, SelectCore, SelectStmt as AstSelectStmt, SelectTarget,
+  SetExpr, SetOp, SortDir as AstSortDir, Stmt, StmtId, TypeName as AstTypeName,
+  UpdateStmt as AstUpdateStmt, parse,
 };
 
 /// PostgreSQL front end implementing the shared parse contract.
@@ -31,7 +32,7 @@ impl ir::SqlParserSpi for PgParser {
       out.push(convert_stmt(&parsed, stmt_id)?);
     }
     if out.is_empty() {
-      return Err(ir::Error::EmptyInput);
+      return Err(Error::EmptyInput);
     }
     Ok(out)
   }
@@ -39,14 +40,14 @@ impl ir::SqlParserSpi for PgParser {
 
 /// Converts one parser diagnostic into the shared IR error.
 fn syntax_error(err: crate::Error) -> ir::Error {
-  ir::Error::Syntax {
+  Error::Syntax {
     offset: err.pos as usize,
     message: err.message,
   }
 }
 
 fn unsupported(what: &'static str) -> ir::Error {
-  ir::Error::Unsupported(String::from(what))
+  Error::Unsupported(String::from(what))
 }
 
 /// Converts one statement node.
@@ -429,10 +430,10 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
     Expr::NamedParam { .. } => Err(unsupported("named parameter")),
     Expr::Unary { op, expr, .. } => Ok(IrExpr::Unary {
       op: match op {
-        crate::UnaryOp::Plus => ir::UnaryOp::Plus,
-        crate::UnaryOp::Minus => ir::UnaryOp::Minus,
-        crate::UnaryOp::Not => ir::UnaryOp::Not,
-        crate::UnaryOp::BitNot => ir::UnaryOp::BitNot,
+        crate::UnaryOp::Plus => IrUnaryOp::Plus,
+        crate::UnaryOp::Minus => IrUnaryOp::Minus,
+        crate::UnaryOp::Not => IrUnaryOp::Not,
+        crate::UnaryOp::BitNot => IrUnaryOp::BitNot,
         crate::UnaryOp::Other(_) => return Err(unsupported("prefix operator")),
       },
       expr: Box::new(convert_expr(parsed, *expr)?),
@@ -455,9 +456,9 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
       ..
     } => Ok(IrExpr::Binary {
       op: if *negated {
-        ir::BinaryOp::IsNotDistinctFrom
+        BinaryOp::IsNotDistinctFrom
       } else {
-        ir::BinaryOp::IsDistinctFrom
+        BinaryOp::IsDistinctFrom
       },
       left: Box::new(convert_expr(parsed, *expr)?),
       right: Box::new(convert_expr(parsed, *other)?),
@@ -515,9 +516,9 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
       }
       Ok(IrExpr::Binary {
         op: if *negated {
-          ir::BinaryOp::NotLike
+          BinaryOp::NotLike
         } else {
-          ir::BinaryOp::Like
+          BinaryOp::Like
         },
         left: Box::new(convert_expr(parsed, *expr)?),
         right: Box::new(convert_expr(parsed, *pattern)?),
@@ -663,11 +664,11 @@ fn convert_literal(lit: &Literal<'_>) -> ir::Result<IrExpr> {
         Some("0b") | Some("0B") => (2, &cleaned[2..]),
         _ => (10, cleaned.as_str()),
       };
-      if *kind == crate::NumKind::Float {
+      if *kind == NumKind::Float {
         return cleaned
           .parse::<f64>()
           .map(IrExpr::Float)
-          .map_err(|_| ir::Error::InvalidIdent(String::from("bad float literal")));
+          .map_err(|_| Error::InvalidIdent(String::from("bad float literal")));
       }
       if let Ok(value) = i128::from_str_radix(digits, radix) {
         return Ok(IrExpr::Int(value));
@@ -675,7 +676,7 @@ fn convert_literal(lit: &Literal<'_>) -> ir::Result<IrExpr> {
       if let Ok(value) = u128::from_str_radix(digits, radix) {
         return Ok(IrExpr::Uint(value));
       }
-      Err(ir::Error::InvalidIdent(String::from("bad numeric literal")))
+      Err(Error::InvalidIdent(String::from("bad numeric literal")))
     }
   }
 }
@@ -683,23 +684,23 @@ fn convert_literal(lit: &Literal<'_>) -> ir::Result<IrExpr> {
 /// Maps a parsed operator spelling to the shared infix operator.
 fn convert_binary_op(op: &str) -> ir::Result<ir::BinaryOp> {
   Ok(match op {
-    "+" => ir::BinaryOp::Add,
-    "-" => ir::BinaryOp::Sub,
-    "*" => ir::BinaryOp::Mul,
-    "/" => ir::BinaryOp::Div,
-    "%" => ir::BinaryOp::Rem,
-    "||" => ir::BinaryOp::Concat,
-    "=" => ir::BinaryOp::Eq,
-    "<>" | "!=" => ir::BinaryOp::NotEq,
-    "<" => ir::BinaryOp::Lt,
-    "<=" => ir::BinaryOp::LtEq,
-    ">" => ir::BinaryOp::Gt,
-    ">=" => ir::BinaryOp::GtEq,
-    "AND" | "and" => ir::BinaryOp::And,
-    "OR" | "or" => ir::BinaryOp::Or,
-    "&" => ir::BinaryOp::BitAnd,
-    "|" => ir::BinaryOp::BitOr,
-    "#" => ir::BinaryOp::BitXor,
+    "+" => BinaryOp::Add,
+    "-" => BinaryOp::Sub,
+    "*" => BinaryOp::Mul,
+    "/" => BinaryOp::Div,
+    "%" => BinaryOp::Rem,
+    "||" => BinaryOp::Concat,
+    "=" => BinaryOp::Eq,
+    "<>" | "!=" => BinaryOp::NotEq,
+    "<" => BinaryOp::Lt,
+    "<=" => BinaryOp::LtEq,
+    ">" => BinaryOp::Gt,
+    ">=" => BinaryOp::GtEq,
+    "AND" | "and" => BinaryOp::And,
+    "OR" | "or" => BinaryOp::Or,
+    "&" => BinaryOp::BitAnd,
+    "|" => BinaryOp::BitOr,
+    "#" => BinaryOp::BitXor,
     _ => return Err(unsupported("infix operator")),
   })
 }
