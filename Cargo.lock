@@ -181,6 +181,16 @@ dependencies = [
 name = "anydb_cdc"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_engine_spi",
+ "anydb_grpc",
+ "anydb_kv",
+ "anydb_kv_proto",
+ "anydb_tuple",
+ "hio",
+ "hio_mesh",
+ "hio_sync",
+ "ihash",
  "thiserror 2.0.21",
 ]
 

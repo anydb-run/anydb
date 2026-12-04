@@ -312,6 +312,18 @@ impl<S: CdcSource> CdcClient<S> {
     self.checkpoint_ts
   }
 
+  /// Bounded cache serving cold `OldValue` misses.
+  #[inline]
+  pub const fn old_value_cache(&self) -> &OldValueCache {
+    &self.old_value_cache
+  }
+
+  /// Rows buffered above the resolved watermark.
+  #[inline]
+  pub fn pending_cnt(&self) -> usize {
+    self.pending_li.len()
+  }
+
   /// Polls one ordered batch of committed events.
   pub async fn poll(&mut self) -> KvResult<CdcBatch> {
     let req = CdcPollReq {

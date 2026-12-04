@@ -26,6 +26,7 @@ use crate::{
     KvIdentity, PairLi, PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp, ResolveLockReq,
     RollbackReq, Route, ScanReq, ValueLi,
   },
+  cdc::GrpcCdcSource,
   copr::CoprBatch,
   error::{KvError, KvResult},
   keyspace::{KeyspaceCodec, resolve_keyspace_layout},
@@ -546,6 +547,16 @@ impl KeyspaceHandle {
     start_ts: u64,
   ) -> KvResult<TiKvTxn> {
     TiKvTxn::begin_at(self.client.clone(), cfg, budget, start_ts).await
+  }
+
+  /// Opens a multiplexed `EventFeedV2` source over this handle's shared transport.
+  ///
+  /// Every engine keyspace (`_sys`, `_pg`, `_mariadb`, `_oracle`, `_valkey`)
+  /// reuses the same HTTP/2 channel and PD cluster identity, so subscribing to
+  /// five keyspaces costs one connection instead of five.
+  pub fn cdc_source(&self) -> GrpcCdcSource {
+    GrpcCdcSource::new(self.client.grpc_channel(), self.client.cluster_id())
+      .with_kv(self.client.clone())
   }
 }
 

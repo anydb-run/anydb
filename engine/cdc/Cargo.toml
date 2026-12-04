@@ -1,8 +1,8 @@
 [package]
 name = "anydb_cdc"
-description = "anydb_cdc"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Ordered TiCDC change stream, ResolvedTs batching, PD safe points and anti-loop replication filtering"
+keywords = ["database", "tikv", "cdc", "replication", "thread-per-core"]
+categories = ["database", "asynchronous"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,17 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_engine_spi.workspace = true
+anydb_kv.workspace = true
+hio.workspace = true
+hio_mesh.workspace = true
+hio_sync.workspace = true
+ihash = "0.2.4"
 thiserror = "2.0.21"
+
+[dev-dependencies]
+anydb_grpc.workspace = true
+anydb_kv_proto.workspace = true
+anydb_tuple.workspace = true
+hio = { workspace = true, features = ["mock", "tcp"] }
