@@ -19,8 +19,8 @@ use anydb_engine_spi::{HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RawCo
 use anydb_net::{CoreCfg, CoreHook, CoreServer, CoreStat, ResumedConn as NetResumedConn};
 use anydb_pg_err::{PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION};
 use anydb_pg_net::{
-  CancelRegistry, CancelReq, Conn, IdleState, Incoming, IoStream, Listener, NetCfg, Shutdown,
-  negotiate,
+  CancelRegistry, CancelReq, Conn, Error as AnydbPgNetError, IdleState, Incoming, IoStream,
+  Listener, NetCfg, Shutdown, negotiate,
 };
 use anydb_pg_proto::{
   BeMessage, CLIENT_ENCODING, DATE_STYLE, INTEGER_DATETIMES, SERVER_ENCODING, SERVER_VERSION,
@@ -843,7 +843,7 @@ where
 
 /// Converts a network-layer failure into the shared engine error.
 fn from_net_err(err: anydb_net::Error) -> Error {
-  Error::Net(anydb_pg_net::Error::Io(IoError::other(err.to_string())))
+  Error::Net(AnydbPgNetError::Io(IoError::other(err.to_string())))
 }
 
 /// Converts a transport failure into the shared engine error.
