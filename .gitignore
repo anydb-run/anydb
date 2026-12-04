@@ -1,6 +1,6 @@
-.codegraph/
-node_modules/
-target/
+.codegraph
+node_modules
+target
 *.rlib
 **/*.rs.bk
 *.profraw
@@ -19,3 +19,4 @@ perf.data*
 *.tmp
 .env.local
 .env.*.local
+/.env.sh
