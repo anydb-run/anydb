@@ -26,7 +26,7 @@ pub use error::{
   SQLSTATE_INVALID_REGULAR_EXPRESSION, SQLSTATE_INVALID_TEXT_REPRESENTATION,
   SQLSTATE_NUMERIC_OUT_OF_RANGE,
 };
-pub use eval::{EvalCtx, MAX_FRAME, RegexStore, cast_datum, eval_row};
+pub use eval::{EvalCtx, EvalPolicy, MAX_FRAME, RegexStore, cast_datum, eval_row};
 pub use func::{FUNC_BY_NAME, FuncId, FuncSig};
 pub use ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp};
 pub use pushdown::{

@@ -4,8 +4,9 @@ use core::{cmp::Ordering, mem::take};
 use std::collections::VecDeque;
 
 use anydb_base::{OwnedDatum, PgNumeric, SqlType};
-use anydb_parser::{FrameExclusion, FrameUnit, NullOrder, SortDir};
 use anydb_plan::AggFunc;
+use anydb_sql_dialect::SqlDialect;
+use anydb_sql_ir::{FrameExclusion, FrameUnit, NullOrder, SortDir};
 use bigdecimal::BigDecimal;
 use ihash::HashMap;
 use jiff::Timestamp;
@@ -15,6 +16,7 @@ use crate::{
   chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow},
   context::ExecContext,
   error::{Error, Result},
+  eval::SysViewHostSpi,
   expr::{ScalarExpr, cmp_datum},
   operator::{ExecutorMeta, PhysExec, SortKeySpec, cmp_row, collect_all_async, row_key},
 };
@@ -149,6 +151,17 @@ pub struct WindowExec {
 }
 
 impl WindowExec {
+  /// Resolves server-default null placement from the dialect policy.
+  #[must_use]
+  pub fn with_dialect<D: SqlDialect>(mut self) -> Self {
+    for spec in &mut self.spec_li {
+      for key in &mut spec.order_key_li {
+        *key = key.resolved::<D>();
+      }
+    }
+    self
+  }
+
   /// Creates the operator.
   pub fn new(
     input: Box<PhysExec>,
@@ -167,7 +180,10 @@ impl WindowExec {
     }
   }
 
-  async fn initialize(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let row_li = collect_all_async(&mut self.input, ctx).await?;
     let mut result_li: Vec<Vec<OwnedDatum>> = row_li
       .iter()
@@ -220,7 +236,10 @@ impl WindowExec {
     Ok(())
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
     }

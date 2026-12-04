@@ -299,7 +299,22 @@ pub(crate) fn eval_binary<'a>(
   right: Datum<'a>,
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
+  let policy = ctx.policy();
+  // Oracle treats `''` exactly like `NULL` for every operator.
+  let left = if policy.empty_str_is_null {
+    empty_as_null(left)
+  } else {
+    left
+  };
+  let right = if policy.empty_str_is_null {
+    empty_as_null(right)
+  } else {
+    right
+  };
   if left.is_null() || right.is_null() {
+    if op == BinaryOp::Concat && !policy.concat_null_propagates {
+      return concat_non_propagating(left, right, ctx);
+    }
     return Ok(Datum::Null);
   }
   if op.is_predicate() {
@@ -325,6 +340,61 @@ pub(crate) fn eval_binary<'a>(
     | BinaryOp::Shl
     | BinaryOp::Shr => arithmetic(op, left, right, ctx),
     _ => Err(Error::InvalidArgument("unknown operator")),
+  }
+}
+
+/// Maps an empty text operand to SQL `NULL` under Oracle semantics.
+#[inline]
+fn empty_as_null(value: Datum<'_>) -> Datum<'_> {
+  match value {
+    Datum::Text("") => Datum::Null,
+    other => other,
+  }
+}
+
+/// Concatenates when `NULL` acts as the empty string (Oracle `||`).
+fn concat_non_propagating<'a>(
+  left: Datum<'a>,
+  right: Datum<'a>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let left_text = if left.is_null() {
+    String::new()
+  } else {
+    text::datum_to_text(left).ok_or(Error::InvalidArgument("concat"))?
+  };
+  let right_text = if right.is_null() {
+    String::new()
+  } else {
+    text::datum_to_text(right).ok_or(Error::InvalidArgument("concat"))?
+  };
+  if left_text.is_empty() && right_text.is_empty() {
+    return Ok(Datum::Null);
+  }
+  let mut joined = String::with_capacity(left_text.len() + right_text.len());
+  joined.push_str(&left_text);
+  joined.push_str(&right_text);
+  Ok(Datum::Text(ctx.alloc_text(&joined)))
+}
+
+/// Whether one non-`NULL` numeric datum is exactly zero.
+fn is_zero(value: Datum<'_>) -> bool {
+  match value {
+    Datum::Int1(value) => value == 0,
+    Datum::Int2(value) => value == 0,
+    Datum::Int4(value) => value == 0,
+    Datum::Int8(value) => value == 0,
+    Datum::Int128(value) => value == 0,
+    Datum::Uint1(value) => value == 0,
+    Datum::Uint2(value) => value == 0,
+    Datum::Uint4(value) => value == 0,
+    Datum::Uint8(value) => value == 0,
+    Datum::Uint128(value) => value == 0,
+    Datum::Float4(value) => value == 0.0,
+    Datum::Float8(value) => value == 0.0,
+    Datum::Numeric(value) => value.is_zero(),
+    Datum::Null => false,
+    _ => false,
   }
 }
 
@@ -500,8 +570,12 @@ fn arithmetic<'a>(
   right: Datum<'a>,
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
+  if matches!(op, BinaryOp::Div | BinaryOp::Mod) && ctx.policy().div_by_zero_null && is_zero(right)
+  {
+    return Ok(Datum::Null);
+  }
   if is_integer(left) && is_integer(right) {
-    return int_binary(op, left, right);
+    return int_binary(op, left, right, ctx);
   }
   if matches!(
     op,
@@ -518,7 +592,7 @@ fn arithmetic<'a>(
   if matches!(left, Datum::Float4(_) | Datum::Float8(_))
     || matches!(right, Datum::Float4(_) | Datum::Float8(_))
   {
-    return float_binary(op, left, right);
+    return float_binary(op, left, right, ctx);
   }
   Err(Error::TypeMismatch {
     expected: "numeric",
@@ -527,62 +601,156 @@ fn arithmetic<'a>(
 }
 
 /// Integer arithmetic through the checked `anydb_int` core.
-fn int_binary<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<Datum<'a>> {
+///
+/// When `EvalPolicy::overflow_saturate` is set, `ADD`/`SUB`/`MUL` clamp to the
+/// target type bound instead of reporting `22003`.
+fn int_binary<'a>(
+  op: BinaryOp,
+  left: Datum<'a>,
+  right: Datum<'a>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
   if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
     return int_shift(op, left, right);
   }
+  let saturate = ctx.policy().overflow_saturate;
   if is_signed(left) && is_signed(right) {
     let target = wider_signed(left, right);
     let left = Ext128::new(signed_value(left).ok_or_else(out_of_range)?);
     let right = Ext128::new(signed_value(right).ok_or_else(out_of_range)?);
     let value = match op {
-      BinaryOp::Add => left.try_add(right)?,
-      BinaryOp::Sub => left.try_sub(right)?,
-      BinaryOp::Mul => left.try_mul(right)?,
-      BinaryOp::Div => left.try_div(right)?,
-      BinaryOp::Mod => left.try_rem(right)?,
-      BinaryOp::BitAnd => Ext128::new(left.get() & right.get()),
-      BinaryOp::BitOr => Ext128::new(left.get() | right.get()),
-      BinaryOp::BitXor => Ext128::new(left.get() ^ right.get()),
+      BinaryOp::Add => left.try_add(right).map(Ext128::get),
+      BinaryOp::Sub => left.try_sub(right).map(Ext128::get),
+      BinaryOp::Mul => left.try_mul(right).map(Ext128::get),
+      BinaryOp::Div => left.try_div(right).map(Ext128::get),
+      BinaryOp::Mod => left.try_rem(right).map(Ext128::get),
+      BinaryOp::BitAnd => Ok(left.get() & right.get()),
+      BinaryOp::BitOr => Ok(left.get() | right.get()),
+      BinaryOp::BitXor => Ok(left.get() ^ right.get()),
       _ => return Err(Error::InvalidArgument("unsupported integer operator")),
     };
-    return signed_datum(target, value.get());
+    return match value {
+      Ok(value) => match signed_datum(target, value) {
+        Ok(datum) => Ok(datum),
+        Err(_) if saturate && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
+          signed_datum(target, clamp_signed(target, value))
+        }
+        Err(err) => Err(err),
+      },
+      Err(_) if saturate && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
+        let raw = saturating_i128(op, left.get(), right.get());
+        signed_datum(target, clamp_signed(target, raw))
+      }
+      Err(err) => Err(err.into()),
+    };
   }
   if is_unsigned(left) && is_unsigned(right) {
     let target = wider_unsigned(left, right);
     let left = ExtU128::new(unsigned_value(left).ok_or_else(out_of_range)?);
     let right = ExtU128::new(unsigned_value(right).ok_or_else(out_of_range)?);
     let value = match op {
-      BinaryOp::Add => left.try_add(right)?,
-      BinaryOp::Sub => left.try_sub(right)?,
-      BinaryOp::Mul => left.try_mul(right)?,
-      BinaryOp::Div => left.try_div(right)?,
-      BinaryOp::Mod => left.try_rem(right)?,
-      BinaryOp::BitAnd => ExtU128::new(left.get() & right.get()),
-      BinaryOp::BitOr => ExtU128::new(left.get() | right.get()),
-      BinaryOp::BitXor => ExtU128::new(left.get() ^ right.get()),
+      BinaryOp::Add => left.try_add(right).map(ExtU128::get),
+      BinaryOp::Sub => left.try_sub(right).map(ExtU128::get),
+      BinaryOp::Mul => left.try_mul(right).map(ExtU128::get),
+      BinaryOp::Div => left.try_div(right).map(ExtU128::get),
+      BinaryOp::Mod => left.try_rem(right).map(ExtU128::get),
+      BinaryOp::BitAnd => Ok(left.get() & right.get()),
+      BinaryOp::BitOr => Ok(left.get() | right.get()),
+      BinaryOp::BitXor => Ok(left.get() ^ right.get()),
       _ => return Err(Error::InvalidArgument("unsupported integer operator")),
     };
-    return unsigned_datum(target, value.get());
+    return match value {
+      Ok(value) => match unsigned_datum(target, value) {
+        Ok(datum) => Ok(datum),
+        Err(_) if saturate && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
+          unsigned_datum(target, clamp_unsigned(target, value))
+        }
+        Err(err) => Err(err),
+      },
+      Err(_) if saturate && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
+        let raw = saturating_u128(op, left.get(), right.get());
+        unsigned_datum(target, clamp_unsigned(target, raw))
+      }
+      Err(err) => Err(err.into()),
+    };
   }
   // Mixed signedness promotes to signed 128-bit, refusing values that exceed
   // the signed range.
   let left = integer_value(left).ok_or_else(out_of_range)?;
   let right = integer_value(right).ok_or_else(out_of_range)?;
   let value = match op {
-    BinaryOp::Add => left.checked_add(right).ok_or_else(out_of_range)?,
-    BinaryOp::Sub => left.checked_sub(right).ok_or_else(out_of_range)?,
-    BinaryOp::Mul => left.checked_mul(right).ok_or_else(out_of_range)?,
+    BinaryOp::Add => left.checked_add(right),
+    BinaryOp::Sub => left.checked_sub(right),
+    BinaryOp::Mul => left.checked_mul(right),
     BinaryOp::Div if right == 0 => return Err(Error::DivisionByZero),
-    BinaryOp::Div => left.checked_div(right).ok_or_else(out_of_range)?,
+    BinaryOp::Div => left.checked_div(right),
     BinaryOp::Mod if right == 0 => return Err(Error::DivisionByZero),
-    BinaryOp::Mod => left.checked_rem(right).ok_or_else(out_of_range)?,
-    BinaryOp::BitAnd => left & right,
-    BinaryOp::BitOr => left | right,
-    BinaryOp::BitXor => left ^ right,
+    BinaryOp::Mod => left.checked_rem(right),
+    BinaryOp::BitAnd => Some(left & right),
+    BinaryOp::BitOr => Some(left | right),
+    BinaryOp::BitXor => Some(left ^ right),
     _ => return Err(Error::InvalidArgument("unsupported integer operator")),
   };
-  signed_datum(SqlType::Int128, value)
+  match value {
+    Some(value) => signed_datum(SqlType::Int128, value),
+    None if saturate && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
+      signed_datum(SqlType::Int128, saturating_i128(op, left, right))
+    }
+    None => Err(out_of_range()),
+  }
+}
+
+/// Saturating `i128` arithmetic used by the MariaDB overflow policy.
+fn saturating_i128(op: BinaryOp, left: i128, right: i128) -> i128 {
+  match op {
+    BinaryOp::Add => left.saturating_add(right),
+    BinaryOp::Sub => left.saturating_sub(right),
+    BinaryOp::Mul => left.saturating_mul(right),
+    _ => left,
+  }
+}
+
+/// Saturating `u128` arithmetic used by the MariaDB overflow policy.
+fn saturating_u128(op: BinaryOp, left: u128, right: u128) -> u128 {
+  match op {
+    BinaryOp::Add => left.saturating_add(right),
+    BinaryOp::Sub => left.saturating_sub(right),
+    BinaryOp::Mul => left.saturating_mul(right),
+    _ => left,
+  }
+}
+
+/// Bounds of one signed integer SQL type.
+const fn signed_bound(kind: SqlType) -> (i128, i128) {
+  match kind {
+    SqlType::Int1 => (i8::MIN as i128, i8::MAX as i128),
+    SqlType::Int2 => (i16::MIN as i128, i16::MAX as i128),
+    SqlType::Int4 => (i32::MIN as i128, i32::MAX as i128),
+    SqlType::Int8 => (i64::MIN as i128, i64::MAX as i128),
+    _ => (i128::MIN, i128::MAX),
+  }
+}
+
+/// Clamps a saturated value to the target signed type.
+fn clamp_signed(kind: SqlType, value: i128) -> i128 {
+  let (min, max) = signed_bound(kind);
+  value.clamp(min, max)
+}
+
+/// Maximum of one unsigned integer SQL type.
+const fn unsigned_bound(kind: SqlType) -> u128 {
+  match kind {
+    SqlType::Uint1 => u8::MAX as u128,
+    SqlType::Uint2 => u16::MAX as u128,
+    SqlType::Uint4 => u32::MAX as u128,
+    SqlType::Uint8 => u64::MAX as u128,
+    _ => u128::MAX,
+  }
+}
+
+/// Clamps a saturated value to the target unsigned type.
+fn clamp_unsigned(kind: SqlType, value: u128) -> u128 {
+  value.min(unsigned_bound(kind))
 }
 
 /// Width of the wider signed operand.
@@ -647,7 +815,12 @@ fn int_shift<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<Datu
 }
 
 /// Floating-point arithmetic.
-fn float_binary<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<Datum<'a>> {
+fn float_binary<'a>(
+  op: BinaryOp,
+  left: Datum<'a>,
+  right: Datum<'a>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
   let result_f32 = matches!(left, Datum::Float4(_)) && matches!(right, Datum::Float4(_));
   let left = numeric_as_f64(left)?;
   let right = numeric_as_f64(right)?;
@@ -660,13 +833,18 @@ fn float_binary<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<D
         return Err(Error::DivisionByZero);
       }
       let result = left / right;
-      if result.is_infinite() && !left.is_infinite() {
-        return Err(Error::NumericOutOfRange("floating point overflow"));
+      if ctx.policy().overflow_saturate {
+        // MariaDB saturates to the IEEE infinity instead of raising.
+        result
+      } else {
+        if result.is_infinite() && !left.is_infinite() {
+          return Err(Error::NumericOutOfRange("floating point overflow"));
+        }
+        if result == 0.0 && left != 0.0 && !right.is_infinite() {
+          return Err(Error::NumericOutOfRange("floating point underflow"));
+        }
+        result
       }
-      if result == 0.0 && left != 0.0 && !right.is_infinite() {
-        return Err(Error::NumericOutOfRange("floating point underflow"));
-      }
-      result
     }
     _ => {
       return Err(Error::InvalidArgument(

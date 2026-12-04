@@ -10,13 +10,15 @@ use std::rc::Rc;
 use anydb_base::{Datum, JsonbRef, OwnedDatum, SqlType};
 use anydb_expr::ExprId;
 use anydb_plan::PlanIr;
+use anydb_sql_dialect::{NoopSysViewProvider, SqlDialect};
 use jiff::Timestamp;
 
 use crate::{
+  context::ExecContext,
   error::{Error, Result},
   eval::{
-    EvalScratch, LaneOverride, SlotValue, eval_expr_offset, eval_expr_with_cols,
-    eval_expr_with_lane, eval_expr_with_offset,
+    EvalEnv, EvalInput, EvalScratch, LaneOverride, SlotValue, SysViewHostSpi, eval_expr_offset_env,
+    eval_expr_with_cols_env, eval_expr_with_lane, eval_expr_with_offset_env,
   },
   runtime_filter::canonical_encode,
 };
@@ -115,9 +117,22 @@ impl ScalarExpr {
     }
   }
 
-  /// Evaluates the expression against one row.
+  /// Evaluates the expression against one row under PostgreSQL semantics.
   pub fn eval(&self, row: &[OwnedDatum]) -> Result<OwnedDatum> {
-    self.eval_at_offset(row, 0)
+    self.eval_at_offset(row, 0, EvalEnv::<NoopSysViewProvider>::pg())
+  }
+
+  /// Evaluates the expression against one row using the statement context.
+  pub fn eval_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    row: &'a [OwnedDatum],
+    ctx: &'a ExecContext<D, P>,
+  ) -> Result<OwnedDatum> {
+    let env = EvalEnv {
+      host: ctx.sys_host.as_deref(),
+      policy: ctx.policy(),
+    };
+    self.eval_at_offset(row, 0, env)
   }
 
   /// Evaluates the expression against `row` reusing a pre-built `col_li` datum slice.
@@ -126,20 +141,56 @@ impl ScalarExpr {
     row: &'a [OwnedDatum],
     col_li: &'a [Datum<'a>],
   ) -> Result<OwnedDatum> {
+    self.eval_with_cols_env(row, col_li, EvalEnv::<NoopSysViewProvider>::pg())
+  }
+
+  /// Evaluates reusing a column view under an explicit environment.
+  pub fn eval_with_cols_env<'a, P: SysViewHostSpi>(
+    &self,
+    row: &'a [OwnedDatum],
+    col_li: &'a [Datum<'a>],
+    env: EvalEnv<'a, P>,
+  ) -> Result<OwnedDatum> {
     match self {
       Self::Bound { plan, expr, slot } => {
         if let Some(scratch) = &slot.scratch {
           let plan_ref = PlanIr::as_ref(plan);
           let mut scratch = scratch.borrow_mut();
-          return eval_expr_with_cols(&plan_ref, *expr, row, col_li, slot, &mut scratch);
+          return eval_expr_with_cols_env(
+            &plan_ref,
+            *expr,
+            row,
+            col_li,
+            &mut scratch,
+            EvalInput::new(slot, env),
+          );
         }
-        self.eval(row)
+        self.eval_at_offset(row, 0, env)
       }
-      _ => self.eval(row),
+      _ => self.eval_at_offset(row, 0, env),
     }
   }
 
-  fn eval_at_offset(&self, row: &[OwnedDatum], col_offset: usize) -> Result<OwnedDatum> {
+  /// Evaluates against `ctx`'s dialect policy and system-view host.
+  pub fn eval_with_cols_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    row: &'a [OwnedDatum],
+    col_li: &'a [Datum<'a>],
+    ctx: &'a ExecContext<D, P>,
+  ) -> Result<OwnedDatum> {
+    let env = EvalEnv {
+      host: ctx.sys_host.as_deref(),
+      policy: ctx.policy(),
+    };
+    self.eval_with_cols_env(row, col_li, env)
+  }
+
+  fn eval_at_offset<'a, P: SysViewHostSpi>(
+    &self,
+    row: &'a [OwnedDatum],
+    col_offset: usize,
+    env: EvalEnv<'a, P>,
+  ) -> Result<OwnedDatum> {
     match self {
       Self::Const(value) => Ok(value.clone()),
       Self::Col(col) => (*col)
@@ -152,13 +203,20 @@ impl ScalarExpr {
         match &slot.scratch {
           Some(scratch) => {
             let mut scratch = scratch.borrow_mut();
-            eval_expr_with_offset(&plan_ref, *expr, row, col_offset, slot, &mut scratch)
+            eval_expr_with_offset_env(
+              &plan_ref,
+              *expr,
+              row,
+              col_offset,
+              &mut scratch,
+              EvalInput::new(slot, env),
+            )
           }
-          None => eval_expr_offset(&plan_ref, *expr, row, col_offset, slot),
+          None => eval_expr_offset_env(&plan_ref, *expr, row, col_offset, slot, env),
         }
       }
       Self::ColOffset { inner, offset } => {
-        inner.eval_at_offset(row, col_offset.saturating_add(*offset))
+        inner.eval_at_offset(row, col_offset.saturating_add(*offset), env)
       }
       Self::LaneBound {
         inner,
@@ -167,7 +225,7 @@ impl ScalarExpr {
         index_li,
       } => {
         let Self::Bound { plan, expr, slot } = inner.as_ref() else {
-          return inner.eval(row);
+          return inner.eval_at_offset(row, col_offset, env);
         };
         let width = index_li
           .iter()
@@ -200,7 +258,14 @@ impl ScalarExpr {
           SlotLane::Aggregate => LaneOverride::Agg(&lane_li),
           SlotLane::Window => LaneOverride::Window(&lane_li),
         };
-        let res = eval_expr_with_lane(&plan_ref, *expr, row, slot, ov, &mut scratch);
+        let res = eval_expr_with_lane(
+          &plan_ref,
+          *expr,
+          row,
+          ov,
+          &mut scratch,
+          EvalInput::new(slot, env),
+        );
         *scratch.lane_buf_mut() = lane_li;
         res
       }
@@ -210,6 +275,15 @@ impl ScalarExpr {
   /// Evaluates the expression as a boolean value.
   pub fn eval_bool(&self, row: &[OwnedDatum]) -> Result<Option<bool>> {
     Ok(as_bool(&self.eval(row)?))
+  }
+
+  /// Evaluates the expression as a boolean under `ctx`.
+  pub fn eval_bool_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    row: &'a [OwnedDatum],
+    ctx: &'a ExecContext<D, P>,
+  ) -> Result<Option<bool>> {
+    Ok(as_bool(&self.eval_in(row, ctx)?))
   }
 }
 
@@ -288,28 +362,49 @@ impl Predicate {
 
   /// Evaluates the predicate with SQL three-valued logic.
   pub fn test(&self, row: &[OwnedDatum]) -> Result<Option<bool>> {
+    self.test_env(row, EvalEnv::<NoopSysViewProvider>::pg())
+  }
+
+  /// Evaluates the predicate under `ctx`.
+  pub fn matches_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    row: &'a [OwnedDatum],
+    ctx: &'a ExecContext<D, P>,
+  ) -> Result<bool> {
+    let env = EvalEnv {
+      host: ctx.sys_host.as_deref(),
+      policy: ctx.policy(),
+    };
+    Ok(self.test_env(row, env)?.unwrap_or(false))
+  }
+
+  fn test_env<'a, P: SysViewHostSpi>(
+    &self,
+    row: &'a [OwnedDatum],
+    env: EvalEnv<'a, P>,
+  ) -> Result<Option<bool>> {
     match self {
       Self::Always(value) => Ok(Some(*value)),
-      Self::IsNull(expr) => Ok(Some(expr.eval(row)?.is_null())),
-      Self::IsNotNull(expr) => Ok(Some(!expr.eval(row)?.is_null())),
-      Self::Eq(left, right) => compare(left, right, row, |order| order.is_eq()),
-      Self::Ne(left, right) => compare(left, right, row, |order| !order.is_eq()),
-      Self::Lt(left, right) => compare(left, right, row, Ordering::is_lt),
-      Self::Le(left, right) => compare(left, right, row, Ordering::is_le),
-      Self::Gt(left, right) => compare(left, right, row, Ordering::is_gt),
-      Self::Ge(left, right) => compare(left, right, row, Ordering::is_ge),
+      Self::IsNull(expr) => Ok(Some(expr.eval_at_offset(row, 0, env)?.is_null())),
+      Self::IsNotNull(expr) => Ok(Some(!expr.eval_at_offset(row, 0, env)?.is_null())),
+      Self::Eq(left, right) => compare(left, right, row, |order| order.is_eq(), env),
+      Self::Ne(left, right) => compare(left, right, row, |order| !order.is_eq(), env),
+      Self::Lt(left, right) => compare(left, right, row, Ordering::is_lt, env),
+      Self::Le(left, right) => compare(left, right, row, Ordering::is_le, env),
+      Self::Gt(left, right) => compare(left, right, row, Ordering::is_gt, env),
+      Self::Ge(left, right) => compare(left, right, row, Ordering::is_ge, env),
       Self::In {
         expr,
         value_li,
         negated,
       } => {
-        let left = expr.eval(row)?;
+        let left = expr.eval_at_offset(row, 0, env)?;
         if left.is_null() {
           return Ok(None);
         }
         let mut saw_null = false;
         for candidate in value_li {
-          let right = candidate.eval(row)?;
+          let right = candidate.eval_at_offset(row, 0, env)?;
           if right.is_null() {
             saw_null = true;
             continue;
@@ -327,7 +422,7 @@ impl Predicate {
       Self::And(pred_li) => {
         let mut saw_null = false;
         for predicate in pred_li {
-          match predicate.test(row)? {
+          match predicate.test_env(row, env)? {
             Some(false) => return Ok(Some(false)),
             Some(true) => {}
             None => saw_null = true,
@@ -338,7 +433,7 @@ impl Predicate {
       Self::Or(pred_li) => {
         let mut saw_null = false;
         for predicate in pred_li {
-          match predicate.test(row)? {
+          match predicate.test_env(row, env)? {
             Some(true) => return Ok(Some(true)),
             Some(false) => {}
             None => saw_null = true,
@@ -346,8 +441,8 @@ impl Predicate {
         }
         Ok(if saw_null { None } else { Some(false) })
       }
-      Self::Not(inner) => Ok(inner.test(row)?.map(|value| !value)),
-      Self::Bound(expr) => Ok(as_bool(&expr.eval(row)?)),
+      Self::Not(inner) => Ok(inner.test_env(row, env)?.map(|value| !value)),
+      Self::Bound(expr) => Ok(as_bool(&expr.eval_at_offset(row, 0, env)?)),
     }
   }
 
@@ -367,16 +462,30 @@ impl Predicate {
       _ => self.holds(row),
     }
   }
+
+  /// Whether only `TRUE` passes, reusing a column view under `ctx`.
+  pub fn holds_with_cols_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    row: &'a [OwnedDatum],
+    col_li: &'a [Datum<'a>],
+    ctx: &'a ExecContext<D, P>,
+  ) -> Result<bool> {
+    match self {
+      Self::Bound(expr) => Ok(as_bool(&expr.eval_with_cols_in(row, col_li, ctx)?).unwrap_or(false)),
+      _ => self.matches_in(row, ctx),
+    }
+  }
 }
 
-fn compare<F: Fn(Ordering) -> bool>(
+fn compare<'a, F: Fn(Ordering) -> bool, P: SysViewHostSpi>(
   left: &ScalarExpr,
   right: &ScalarExpr,
-  row: &[OwnedDatum],
+  row: &'a [OwnedDatum],
   check: F,
+  env: EvalEnv<'a, P>,
 ) -> Result<Option<bool>> {
-  let left = left.eval(row)?;
-  let right = right.eval(row)?;
+  let left = left.eval_at_offset(row, 0, env)?;
+  let right = right.eval_at_offset(row, 0, env)?;
   Ok(cmp_value(&left, &right).map(check))
 }
 

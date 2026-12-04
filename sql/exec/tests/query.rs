@@ -11,8 +11,8 @@ use anydb_exec::{
   PartialVar, PhysExec, RecursiveExec, ScalarExpr, SortKeySpec, ValuesExec, WindowExec,
   WindowFuncSpec, WindowSpec, rollup_set_li,
 };
-use anydb_parser::{FrameExclusion, FrameUnit, NullOrder, SortDir};
 use anydb_plan::AggFunc;
+use anydb_sql_ir::{FrameExclusion, FrameUnit, NullOrder, SortDir};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

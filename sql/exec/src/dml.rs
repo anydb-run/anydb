@@ -9,7 +9,8 @@ use anydb_autoid::{
 use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_index::{ExprPlan, Handle, IndexEntry, IndexSpec, Row as IndexRow, compile_expr};
 use anydb_kv::KvBackend;
-use anydb_parser::MergeMatch;
+use anydb_sql_dialect::SqlDialect;
+use anydb_sql_ir::MergeMatch;
 use anydb_store::{LockStrength, LockWaitPolicy, SqlTxn, TableStore};
 use hio::sync::Mutex;
 use ihash::{HashMap, HashSet};
@@ -18,6 +19,7 @@ use crate::{
   chunk::{DataChunk, DataRow},
   context::ExecContext,
   error::{Error, Result},
+  eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool},
   operator::{ExecutorMeta, PhysExec, collect_all_async},
   runtime_filter::canonical_encode,
@@ -136,13 +138,13 @@ pub(crate) fn compile_probe_li(
 
 /// Finds an existing row that collides with `row` on any maintained unique
 /// index, returning the colliding index metadata alongside the row when found.
-pub(crate) async fn unique_conflict(
+pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi>(
   store: &TableStore,
   txn: &mut SqlTxn,
   probe_li: &[UniqueProbe],
   own_handle: Option<&Handle>,
   row: (&[OwnedDatum], &[ColId]),
-  ctx: &mut ExecContext,
+  ctx: &mut ExecContext<D, P>,
 ) -> Result<Option<(Handle, DataRow)>> {
   unique_conflict_detail(store, txn, probe_li, own_handle, row, ctx)
     .await
@@ -150,13 +152,13 @@ pub(crate) async fn unique_conflict(
 }
 
 /// Finds an existing colliding row plus the colliding index's sorted key columns.
-async fn unique_conflict_detail(
+async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
   store: &TableStore,
   txn: &mut SqlTxn,
   probe_li: &[UniqueProbe],
   own_handle: Option<&Handle>,
   row: (&[OwnedDatum], &[ColId]),
-  ctx: &mut ExecContext,
+  ctx: &mut ExecContext<D, P>,
 ) -> Result<Option<(Handle, DataRow, Vec<ColId>)>> {
   if probe_li.is_empty() {
     return Ok(None);
@@ -355,7 +357,10 @@ impl InsertExec {
     self.auto_id.as_ref().map_or(0, |auto| auto.fetch_cnt())
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
     }
@@ -416,7 +421,7 @@ impl InsertExec {
             .await?;
         }
         if let Some(check) = &self.check
-          && !check.holds(&full_row)?
+          && !check.matches_in(&full_row, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
@@ -486,11 +491,11 @@ impl InsertExec {
       .collect()
   }
 
-  async fn allocate_auto_id(
+  async fn allocate_auto_id<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     value_li: &mut Vec<(ColId, OwnedDatum)>,
     full_row: &mut DataRow,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<i64>> {
     let Some(auto_id) = &mut self.auto_id else {
       return Ok(None);
@@ -550,11 +555,11 @@ impl InsertExec {
     handle_of_datum(value)
   }
 
-  async fn fetch_row(
+  async fn fetch_row<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     handle: &Handle,
     projection: &[ColId],
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<DataRow>> {
     let mut txn = ctx.race(self.txn.lock()).await?;
     let value_li = ctx
@@ -566,12 +571,12 @@ impl InsertExec {
 
   /// Finds an existing row that conflicts on the arbiter primary key or unique
   /// secondary index, rejecting non-arbiter unique violations immediately.
-  async fn find_conflict(
+  async fn find_conflict<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     handle: Option<&Handle>,
     full_row: &DataRow,
     projection: &[ColId],
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<(Handle, DataRow)>> {
     let arbiter_target = self
       .conflict_target
@@ -613,13 +618,13 @@ impl InsertExec {
     Ok(Some((found_handle, found_row)))
   }
 
-  async fn apply_conflict(
+  async fn apply_conflict<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     conflict: &ConflictSpec,
     handle: &Handle,
     row_pair: (&[OwnedDatum], &[OwnedDatum]),
     out: &mut Vec<DataRow>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
     let (existing_row, proposed_row) = row_pair;
     // The binder places the proposed row after the target row, so
@@ -629,7 +634,7 @@ impl InsertExec {
     combined.extend_from_slice(existing_row);
     combined.extend_from_slice(proposed_row);
     if let Some(filter) = &conflict.using_filter
-      && !filter.holds(&combined)?
+      && !filter.matches_in(&combined, ctx)?
     {
       return Err(Error::PolicyViolation);
     }
@@ -640,7 +645,7 @@ impl InsertExec {
         where_clause,
       } => {
         if let Some(where_clause) = where_clause
-          && !where_clause.holds(&combined)?
+          && !where_clause.matches_in(&combined, ctx)?
         {
           return Ok(());
         }
@@ -650,13 +655,13 @@ impl InsertExec {
         }
         let mut updated = existing_row.to_vec();
         for (col, expr) in set_li {
-          let value = expr.eval(&combined)?;
+          let value = expr.eval_in(&combined, ctx)?;
           if let Some(slot) = updated.get_mut(*col) {
             *slot = value;
           }
         }
         if let Some(check) = &conflict.check
-          && !check.holds(&updated)?
+          && !check.matches_in(&updated, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
@@ -699,7 +704,7 @@ impl InsertExec {
         // `DO SELECT WHERE` filters the returned row but never releases the
         // lock acquired above.
         if let Some(where_clause) = where_clause
-          && !where_clause.holds(&combined)?
+          && !where_clause.matches_in(&combined, ctx)?
         {
           return Ok(());
         }
@@ -892,13 +897,13 @@ struct ReplaceSpec<'a> {
 /// Returns `false` when the row no longer exists. A projection narrower than
 /// the table is merged over the stored row first, so columns the statement did
 /// not write keep their value instead of falling back to the catalog default.
-async fn replace_row(
+async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
   spec: &ReplaceSpec<'_>,
   probe_li: &[UniqueProbe],
   txn: &mut SqlTxn,
   old_handle: &Handle,
   new_row: &[OwnedDatum],
-  ctx: &mut ExecContext,
+  ctx: &mut ExecContext<D, P>,
 ) -> Result<bool> {
   let full = spec.store.full_projection();
   let (value_li, probe_row) = if spec.projection == full.as_slice() {
@@ -1046,7 +1051,10 @@ impl UpdateExec {
     self
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
     }
@@ -1062,7 +1070,7 @@ impl UpdateExec {
         ctx.checkpoint().await?;
         let mut new_row = old_row.clone();
         for (slot, expr) in &self.set_li {
-          let value = expr.eval(&old_row)?;
+          let value = expr.eval_in(&old_row, ctx)?;
           if let Some(dst) = new_row.get_mut(*slot) {
             *dst = value;
           }
@@ -1095,7 +1103,7 @@ impl UpdateExec {
             }
             merged
           };
-          if !check.holds(&check_row)? {
+          if !check.matches_in(&check_row, ctx)? {
             return Err(Error::PolicyViolation);
           }
         }
@@ -1207,7 +1215,10 @@ impl DeleteExec {
     self
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
     }
@@ -1399,7 +1410,10 @@ impl MergeExec {
     self
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
     }
@@ -1414,7 +1428,7 @@ impl MergeExec {
       Some(pred) => {
         let mut visible = Vec::with_capacity(target_row_li.len());
         for row in target_row_li {
-          if pred.holds(&row)? {
+          if pred.matches_in(&row, ctx)? {
             visible.push(row);
           }
         }
@@ -1452,7 +1466,7 @@ impl MergeExec {
         };
         let mut combined = target_row.clone();
         combined.extend(source_row.iter().cloned());
-        if !self.on.holds(&combined)? {
+        if !self.on.matches_in(&combined, ctx)? {
           continue;
         }
         any_match = true;
@@ -1559,13 +1573,13 @@ impl MergeExec {
     Ok(None)
   }
 
-  async fn apply_action(
+  async fn apply_action<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     action: MergeActionSpec,
     row: MergeRow<'_>,
     handle_slot: usize,
     out: &mut Vec<DataRow>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
     let check = row.check;
     match action {
@@ -1575,24 +1589,24 @@ impl MergeExec {
           return Ok(());
         };
         if let Some(when_using) = row.using_filter
-          && !when_using.holds(old_row)?
+          && !when_using.matches_in(old_row, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
         if let Some(using_pred) = &self.branch_using_update
-          && !using_pred.holds(old_row)?
+          && !using_pred.matches_in(old_row, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
         let mut new_row = old_row.clone();
         for (slot, expr) in &set_li {
-          let value = expr.eval(row.combined)?;
+          let value = expr.eval_in(row.combined, ctx)?;
           if let Some(dst) = new_row.get_mut(*slot) {
             *dst = value;
           }
         }
         if let Some(check) = check
-          && !check.holds(&new_row)?
+          && !check.matches_in(&new_row, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
@@ -1629,12 +1643,12 @@ impl MergeExec {
           return Ok(());
         };
         if let Some(when_using) = row.using_filter
-          && !when_using.holds(old_row)?
+          && !when_using.matches_in(old_row, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
         if let Some(using_pred) = &self.branch_using_delete
-          && !using_pred.holds(old_row)?
+          && !using_pred.matches_in(old_row, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
@@ -1660,7 +1674,7 @@ impl MergeExec {
         let mut new_row = vec![OwnedDatum::Null; self.cfg.target_projection.len()];
         let mut store_value_li = Vec::with_capacity(col_li.len());
         for (slot, expr) in col_li.iter().zip(&value_li) {
-          let value = expr.eval(value_row)?;
+          let value = expr.eval_in(value_row, ctx)?;
           if let Some(dst) = new_row.get_mut(*slot) {
             *dst = value.clone();
           }
@@ -1685,7 +1699,7 @@ impl MergeExec {
           }
         }
         if let Some(check) = check
-          && !check.holds(&new_row)?
+          && !check.matches_in(&new_row, ctx)?
         {
           return Err(Error::PolicyViolation);
         }

@@ -16,10 +16,10 @@ use anydb_base::{
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_exec::{
-  Compiler, DataRow, Error as ExecError, ExecContext, FilterExec, IndexLookUpExec, LeafFn,
+  Compiler, DataRow, Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafFn,
   PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr, ScanExec, SlotValue, SpiExecFn,
-  SysEvalHost, SysScanExec, TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec, eval_expr,
-  eval_plugin_srf,
+  SysEvalHost, SysScanExec, SysViewHostSpi, TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec,
+  dialect_policy, eval_expr, eval_expr_env, eval_plugin_srf,
 };
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
 use anydb_fts::fts::{
@@ -48,12 +48,13 @@ use anydb_plan::{
 };
 use anydb_plpgsql::{PlSqlHost, SqlOutcome};
 use anydb_plugin_spi::{PluginSqlResult, PluginSqlRow, plugin_err};
+use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{
   JoinKind as AstJoinKind, LockStrength as AstLockStrength, LockWait as AstLockWait, SortDir,
 };
 use anydb_store::{LockStrength as StoreLockStrength, LockWaitPolicy, SqlTxn, TableStore};
 use anydb_sysview::{
-  AvailableExtensionMeta, ExtensionMeta, Lookup, SessionAuth as AnyDbSysviewSessionAuth,
+  AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, SessionAuth as AnyDbSysviewSessionAuth,
   SnapshotSource, SysContext, UsageCounter, UsageSnapshot, relation_by_oid,
 };
 use anydb_trigger::RowImage;
@@ -66,6 +67,9 @@ use crate::{
   sql::dml::{build_pl_host, flush_pl_host},
   tier2::Tier2State,
 };
+
+/// System-view host used by the embedded PostgreSQL engine.
+type PgHost = SysEvalHost<PgSysViewProvider>;
 
 /// Shared execution inputs passed from the session into query compilation.
 pub(crate) struct BridgeCtx<'a> {
@@ -156,8 +160,14 @@ pub(crate) async fn execute_query_plan_rc(
       });
       cb
     });
-    let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, spi_cb)?;
-    let mut exec_ctx = ExecContext::new(ctx.budget).with_abort(ctx.abort.clone());
+    let plan_ref = PlanIr::as_ref(&plan_rc);
+    let sys_host = build_sys_host_if_needed_with_spi(ctx, &plan_ref, spi_cb);
+    let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, sys_host.clone())?;
+    let mut exec_ctx =
+      ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget).with_abort(ctx.abort.clone());
+    if let Some(host) = sys_host {
+      exec_ctx = exec_ctx.with_sys_host(host);
+    }
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await.map_err(exec_diag)? {
       row_li.extend(chunk.into_row_li());
@@ -298,7 +308,7 @@ fn compile_plan_rc_with_spi(
   ctx: &BridgeCtx<'_>,
   plan_rc: Rc<PlanIr>,
   param_li: &[OwnedDatum],
-  spi_cb: Option<SpiExecFn>,
+  sys_host: Option<Rc<PgHost>>,
 ) -> PgResult<PhysExec> {
   check_billing_privilege(&plan_rc, ctx.auth)?;
   let plan_ref = PlanIr::as_ref(&plan_rc);
@@ -307,9 +317,9 @@ fn compile_plan_rc_with_spi(
     .split(plan_rc.root())
     .map_err(plan_diag_err)?;
 
-  let sys_host = build_sys_host_if_needed_with_spi(ctx, &plan_ref, spi_cb);
   let leaf = make_leaf_fn(ctx, &plan_rc, &pushdown, param_li, sys_host.clone());
-  let mut compiler = Compiler::new_rc(Rc::clone(&plan_rc), leaf).with_param_li(param_li.to_vec());
+  let mut compiler = Compiler::<PgDialect, PgSysViewProvider>::new_rc(Rc::clone(&plan_rc), leaf)
+    .with_param_li(param_li.to_vec());
   if let Some(host) = sys_host {
     compiler = compiler.with_sys_host(host);
   }
@@ -407,10 +417,7 @@ fn build_snapshot_source(
     .with_available_extension_li(avail_meta_li)
 }
 
-fn build_sys_host_with_spi(
-  ctx: &BridgeCtx<'_>,
-  spi_cb: Option<SpiExecFn>,
-) -> Option<Rc<SysEvalHost>> {
+fn build_sys_host_with_spi(ctx: &BridgeCtx<'_>, spi_cb: Option<SpiExecFn>) -> Option<Rc<PgHost>> {
   let catalog = ctx.catalog?;
   let source = build_snapshot_source(ctx.engine, ctx.auth, catalog);
   let reg_guc = Rc::clone(&ctx.engine.plugin_reg);
@@ -420,7 +427,7 @@ fn build_sys_host_with_spi(
     reg.set_guc(name, value);
     host_guc.sync_guc_to_abi(name, value, &mut reg);
   });
-  let mut host = SysEvalHost::new(ctx.sys_context(now_sec()), source)
+  let mut host = SysEvalHost::new(PgSysViewProvider::new(ctx.sys_context(now_sec()), source))
     .with_plugin_reg(Rc::clone(&ctx.engine.plugin_reg))
     .with_guc_cb(guc_cb);
   if let Some(cb) = spi_cb {
@@ -429,18 +436,11 @@ fn build_sys_host_with_spi(
   Some(Rc::new(host))
 }
 
-pub(crate) fn build_sys_host_if_needed(
-  ctx: &BridgeCtx<'_>,
-  plan: &PlanRef<'_>,
-) -> Option<Rc<SysEvalHost>> {
-  build_sys_host_if_needed_with_spi(ctx, plan, None)
-}
-
 fn build_sys_host_if_needed_with_spi(
   ctx: &BridgeCtx<'_>,
   plan: &PlanRef<'_>,
   spi_cb: Option<SpiExecFn>,
-) -> Option<Rc<SysEvalHost>> {
+) -> Option<Rc<PgHost>> {
   plan_needs_sys_host(plan)
     .then(|| build_sys_host_with_spi(ctx, spi_cb))
     .flatten()
@@ -451,7 +451,7 @@ fn make_leaf_fn(
   plan_rc: &Rc<PlanIr>,
   pushdown: &PushdownPlan,
   param_li: &[OwnedDatum],
-  sys_host: Option<Rc<SysEvalHost>>,
+  sys_host: Option<Rc<PgHost>>,
 ) -> Rc<RefCell<LeafFn>> {
   let real_client = ctx.engine.real_client.clone();
   let copr_client = ctx.engine.copr_client.clone();
@@ -522,7 +522,7 @@ fn make_leaf_fn(
   // Pre-collect partition child maps + GIN candidates per scan node in this query.
   let mut part_children_map: HashMap<TableId, Vec<TableMeta>> = HashMap::default();
   let mut gin_cand_map: HashMap<PlanId, Vec<Handle>> = HashMap::default();
-  let gin_eval_slot = eval_slot_val(&param_owned, &sys_host);
+  let gin_eval_slot = eval_slot_val(&param_owned);
   for (idx, node) in plan_ref_scan.node_li.iter().enumerate() {
     if let PlanNode::Scan(scan) = node
       && let Some(meta) = table_map.get(&scan.table_id)
@@ -587,7 +587,6 @@ fn make_leaf_fn(
             expr,
             slot: SlotValue {
               param_li: param_owned.clone(),
-              sys_host: sys_host.clone(),
               ..SlotValue::default()
             },
           })
@@ -634,11 +633,10 @@ fn make_leaf_fn(
           scan.filter,
           &meta,
           &projection,
-          &eval_slot_val(&param_owned, &sys_host),
+          &eval_slot_val(&param_owned),
         );
         let eval_slot = SlotValue {
           param_li: param_owned.clone(),
-          sys_host: sys_host.clone(),
           ..SlotValue::default()
         };
         if !is_partitioned
@@ -846,7 +844,6 @@ fn make_leaf_fn(
             expr,
             slot: SlotValue {
               param_li: param_owned.clone(),
-              sys_host: sys_host.clone(),
               ..SlotValue::default()
             },
           })
@@ -857,7 +854,7 @@ fn make_leaf_fn(
           .find(|item| item.index_id == scan.index_id)
           .cloned()
         {
-          let eval_slot = eval_slot_val(&param_owned, &sys_host);
+          let eval_slot = eval_slot_val(&param_owned);
           let pred_ctx =
             collect_scan_context_preds(plan, id, scan.filter, &meta, &projection, &eval_slot);
           let mut lookup = IndexLookUpExec::from_index(
@@ -930,15 +927,18 @@ fn make_leaf_fn(
         let arg_li = extract_expr_ref_li(plan, func.arg_li.clone())?;
         let slot = SlotValue {
           param_li: param_owned.clone(),
-          sys_host: sys_host.clone(),
           ..SlotValue::default()
+        };
+        let env = EvalEnv {
+          host: sys_host.as_deref(),
+          policy: dialect_policy::<PgDialect>(),
         };
         let mut eval_arg_li = Vec::with_capacity(arg_li.len());
         for expr in arg_li {
-          eval_arg_li.push(eval_expr(plan, expr, &[], &slot)?);
+          eval_arg_li.push(eval_expr_env(plan, expr, &[], &slot, env)?);
         }
         if func.func == TableFunc::ExtSrf {
-          let host = slot.sys_host.as_ref().ok_or(ExecError::Invalid(
+          let host = sys_host.as_ref().ok_or(ExecError::Invalid(
             "session context missing for extension set-returning function",
           ))?;
           let fname = func.ext_func_name.as_ref().map_or("", LocalHipStr::as_str);
@@ -1086,7 +1086,8 @@ fn make_leaf_fn(
             param_owned: &param_owned,
             sys_host: sys_host.clone(),
           });
-          let mut compiler = Compiler::new_rc(sub_rc, sub_leaf).with_param_li(param_owned.clone());
+          let mut compiler = Compiler::<PgDialect, PgSysViewProvider>::new_rc(sub_rc, sub_leaf)
+            .with_param_li(param_owned.clone());
           if let Some(host) = sys_host.as_ref() {
             compiler = compiler.with_sys_host(Rc::clone(host));
           }
@@ -1101,7 +1102,6 @@ fn make_leaf_fn(
             expr: filter,
             slot: SlotValue {
               param_li: param_owned.clone(),
-              sys_host: sys_host.clone(),
               ..SlotValue::default()
             },
           });
@@ -1123,7 +1123,7 @@ struct SubLeafCfg<'a> {
   auth: &'a SessionAuth,
   sys_ctx: Option<&'a SysContext>,
   param_owned: &'a [OwnedDatum],
-  sys_host: Option<Rc<SysEvalHost>>,
+  sys_host: Option<Rc<PgHost>>,
 }
 
 fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<LeafFn>> {
@@ -1175,7 +1175,6 @@ fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<LeafFn>> {
             expr,
             slot: SlotValue {
               param_li: param_owned.clone(),
-              sys_host: sys_host.clone(),
               ..SlotValue::default()
             },
           }));
@@ -1210,7 +1209,7 @@ struct SysScanCfg<'a> {
   sys_ctx: Option<&'a SysContext>,
   plan_rc: &'a Rc<PlanIr>,
   param_owned: &'a [OwnedDatum],
-  sys_host: Option<Rc<SysEvalHost>>,
+  sys_host: Option<Rc<PgHost>>,
 }
 
 fn expr_has_column(ir: &anydb_expr::ExprIr<'_>, id: ExprId) -> bool {
@@ -1299,6 +1298,7 @@ fn extract_sys_attrelid(
   scan_id: PlanId,
   scan_filter: Option<ExprId>,
   slot: &SlotValue,
+  env: EvalEnv<'_, PgSysViewProvider>,
 ) -> Option<u32> {
   let pred_li = collect_scan_pred_li(plan, scan_id, scan_filter);
   for expr_id in collect_conjunct_li(&plan.expr, &pred_li) {
@@ -1320,7 +1320,7 @@ fn extract_sys_attrelid(
     if expr_has_column(&plan.expr, val_expr) {
       continue;
     }
-    let Ok(datum) = eval_expr(plan, val_expr, &[], slot) else {
+    let Ok(datum) = eval_expr_env(plan, val_expr, &[], slot, env) else {
       continue;
     };
     match datum {
@@ -1355,30 +1355,34 @@ fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
       }
       s
     },
-    |host| host.source.clone(),
+    |host| host.provider.source.clone(),
   );
   if cfg.sys_host.is_none() {
     for view in cfg.view_li {
       source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
     }
   }
-  let lookup = if cfg.scan.view_oid == 1_249 {
+  let attrelid = if cfg.scan.view_oid == 1_249 {
     let plan_ref = PlanIr::as_ref(cfg.plan_rc);
     let eval_slot = SlotValue {
       param_li: cfg.param_owned.to_vec(),
-      sys_host: cfg.sys_host.clone(),
       ..SlotValue::default()
     };
-    extract_sys_attrelid(&plan_ref, cfg.scan_id, cfg.scan.filter, &eval_slot)
-      .map_or_else(Lookup::none, Lookup::by_attrelid)
+    let env = EvalEnv {
+      host: cfg.sys_host.as_deref(),
+      policy: dialect_policy::<PgDialect>(),
+    };
+    extract_sys_attrelid(&plan_ref, cfg.scan_id, cfg.scan.filter, &eval_slot, env)
   } else {
-    Lookup::none()
+    None
   };
   let sys_ctx = cfg
     .sys_ctx
     .ok_or(ExecError::Invalid("system context is missing"))?;
   let out_ty: Vec<SqlType> = spec.col_li.iter().map(|col| col.sql_type).collect();
-  let scan_exec = SysScanExec::new(cfg.scan.view_oid, &source, sys_ctx, lookup, out_ty.clone())?;
+  let provider = PgSysViewProvider::new(sys_ctx.clone(), source);
+  let row_li = provider.scan_row_li(cfg.scan.view_oid, attrelid)?;
+  let scan_exec = SysScanExec::new::<PgSysViewProvider>(cfg.scan.view_oid, row_li, out_ty.clone())?;
   let mut exec = PhysExec::Scan(Box::new(ScanExec::Virtual(scan_exec)));
   if let Some(filter) = cfg.scan.filter {
     let pred = Predicate::Bound(ScalarExpr::Bound {
@@ -1386,7 +1390,6 @@ fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
       expr: filter,
       slot: SlotValue {
         param_li: cfg.param_owned.to_vec(),
-        sys_host: cfg.sys_host,
         ..SlotValue::default()
       },
     });
@@ -1567,10 +1570,9 @@ fn extract_ts_query(plan: &PlanRef<'_>, expr: ExprId, eval_slot: &SlotValue) -> 
   }
 }
 
-fn eval_slot_val(param_li: &[OwnedDatum], sys_host: &Option<Rc<SysEvalHost>>) -> SlotValue {
+fn eval_slot_val(param_li: &[OwnedDatum]) -> SlotValue {
   SlotValue {
     param_li: param_li.to_vec(),
-    sys_host: sys_host.clone(),
     ..SlotValue::default()
   }
 }
@@ -3755,7 +3757,12 @@ fn collect_expr_cols(plan: &PlanRef<'_>, root: ExprId, scan_width: usize, out: &
 }
 
 pub(crate) fn exec_diag(err: ExecError) -> PgDiag {
-  PgDiag::new(err.sqlstate(), err.to_string())
+  if let ExecError::Base(base) = &err {
+    let diag = PgDialect::map_error(base);
+    return PgDiag::new(diag.code, diag.message);
+  }
+  let diag = err.to_diag();
+  PgDiag::new(diag.sqlstate, diag.message)
 }
 
 pub(crate) fn store_diag(err: impl fmt::Display) -> PgDiag {

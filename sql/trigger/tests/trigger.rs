@@ -10,6 +10,7 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, GeneratedKind, IndexMeta, ReplicaIdentity, TableMeta,
 };
+use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
   Action, CommandId, CommandTracker, Enable, Error, Event, EventSet, HostFailure, Level, ReplRole,
   RowAction, RowImage, SpillHandle, StackGuard, Timing, TransitionBuffer, TransitionCapture,
@@ -258,7 +259,7 @@ impl Fixture {
   }
 
   fn runner(&mut self, role: ReplRole) -> TriggerRunner<'_, MockHost, TestSpill> {
-    TriggerRunner::new(
+    TriggerRunner::<_, _, PgDialect>::new(
       &self.meta,
       &self.set,
       &mut self.host,

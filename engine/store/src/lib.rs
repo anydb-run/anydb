@@ -28,5 +28,6 @@ pub use scope::{
 pub use store::{IndexWrite, TableStore};
 pub use txn::{
   IsolationLevel, LockStrength, LockWaitPolicy, MutationOverlay, Notice, OverlayEntry,
-  RollbackReport, Savepoint, SqlTxn, SqlTxnCfg, TxnOutcome, TxnStateTag, TxnUsageBuf, UsageDelta,
+  RollbackReport, Savepoint, SqlTxn, SqlTxnCfg, TxnDdlPolicy, TxnOutcome, TxnStateTag, TxnUsageBuf,
+  UsageDelta,
 };

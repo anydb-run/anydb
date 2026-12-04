@@ -11,6 +11,7 @@ pub mod dict;
 pub mod error;
 pub mod func;
 pub mod oid;
+pub mod provider;
 pub mod relation;
 pub mod scan;
 pub mod source;
@@ -19,6 +20,7 @@ pub mod value;
 
 pub use error::{Error, Result};
 pub use func::{FuncValue, SysFuncEval};
+pub use provider::PgSysViewProvider;
 pub use relation::{
   BillingKind, CatalogKind, ColumnSpec, DictKind, INFORMATION_SCHEMA, InfoKind, PG_CATALOG,
   RELATION_LI, RelKind, RelSource, RelationSpec, is_billing_view, is_tenant_scope_view, relation,

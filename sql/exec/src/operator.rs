@@ -21,8 +21,9 @@ use std::{
 
 use anydb_base::{ColId, OwnedDatum, PgNumeric, SqlType};
 use anydb_index::Handle;
-use anydb_parser::{NullOrder, SortDir};
 use anydb_plan::SubqueryKind;
+use anydb_sql_dialect::{NullsOrder, SqlDialect};
+use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::{SqlTxn, TableStore};
 use enum_dispatch::enum_dispatch;
 use hio::sync::Mutex;
@@ -38,7 +39,7 @@ use crate::{
   context::ExecContext,
   dml::{DeleteExec, InsertExec, MergeExec, UpdateExec},
   error::{Error, Result},
-  eval::{OuterRowCell, SubqueryCell},
+  eval::{OuterRowCell, SubqueryCell, SysViewHostSpi},
   expr::{Predicate, ScalarExpr, cmp_datum},
   runtime_filter::{RuntimeFilter, canonical_encode},
   scan::{ScanExec, encode_pk_handle_ordered},
@@ -125,7 +126,10 @@ pub enum PhysExec {
 /// still dispatches through `match self`.
 pub(crate) type PullFut<'a> = Pin<Box<dyn Future<Output = Result<Option<DataChunk>>> + 'a>>;
 
-pub(crate) fn next_boxed<'a>(input: &'a mut PhysExec, ctx: &'a mut ExecContext) -> PullFut<'a> {
+pub(crate) fn next_boxed<'a, D: SqlDialect, P: SysViewHostSpi>(
+  input: &'a mut PhysExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
   Box::pin(input.next_chunk(ctx))
 }
 
@@ -135,7 +139,10 @@ impl PhysExec {
   /// Internal operators pull through [`PhysExec::next_chunk`], which never
   /// touches the portal buffer, so row limits apply to the whole result and
   /// not to an intermediate input of a parent operator.
-  pub async fn pull_portal(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub async fn pull_portal<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if ctx.suspended {
       return Ok(None);
     }
@@ -158,7 +165,10 @@ impl PhysExec {
   }
 
   /// Pulls the next whole batch, or `None` once the operator is exhausted.
-  pub async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     match self {
       Self::SingleRow(exec) => exec.next_chunk(ctx).await,
       Self::Values(exec) => exec.next_chunk(ctx).await,
@@ -195,35 +205,50 @@ impl PhysExec {
 }
 
 #[inline(never)]
-fn box_insert<'a>(exec: &'a mut InsertExec, ctx: &'a mut ExecContext) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_update<'a>(exec: &'a mut UpdateExec, ctx: &'a mut ExecContext) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_delete<'a>(exec: &'a mut DeleteExec, ctx: &'a mut ExecContext) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_merge<'a>(exec: &'a mut MergeExec, ctx: &'a mut ExecContext) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_correlated<'a>(
-  exec: &'a mut CorrelatedSubqueryExec,
-  ctx: &'a mut ExecContext,
+fn box_insert<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut InsertExec,
+  ctx: &'a mut ExecContext<D, P>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
 }
 
 #[inline(never)]
-fn box_pk_lookup<'a>(exec: &'a mut PkLookupJoinExec, ctx: &'a mut ExecContext) -> PullFut<'a> {
+fn box_update<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut UpdateExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_delete<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut DeleteExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_merge<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut MergeExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_correlated<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut CorrelatedSubqueryExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_pk_lookup<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut PkLookupJoinExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
 }
 
@@ -242,7 +267,10 @@ impl SingleRowExec {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     if self.emitted {
       return Ok(None);
@@ -277,7 +305,10 @@ impl ValuesExec {
     Self { out_ty, row_li }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     if self.row_li.is_empty() {
       return Ok(None);
@@ -313,7 +344,10 @@ impl FilterExec {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     loop {
       ctx.checkpoint().await?;
       let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
@@ -322,7 +356,7 @@ impl FilterExec {
       let row_li = chunk.into_row_li();
       let mut keep = Vec::with_capacity(row_li.len());
       for row in row_li {
-        if self.pred.holds(&row)? {
+        if self.pred.matches_in(&row, ctx)? {
           keep.push(row);
         }
       }
@@ -359,7 +393,10 @@ impl ProjectExec {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
       return Ok(None);
@@ -368,7 +405,7 @@ impl ProjectExec {
     for row in chunk.into_row_li() {
       let mut projected = Vec::with_capacity(self.item_li.len());
       for item in &self.item_li {
-        projected.push(item.eval(&row)?);
+        projected.push(item.eval_in(&row, ctx)?);
       }
       out.push(projected);
     }
@@ -413,7 +450,10 @@ impl LimitExec {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     while self.emitted < self.limit {
       ctx.checkpoint().await?;
       let Some(mut chunk) = next_boxed(&mut self.input, ctx).await? else {
@@ -476,7 +516,10 @@ impl DistinctExec {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     while !self.done {
       ctx.checkpoint().await?;
       let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
@@ -606,6 +649,15 @@ pub struct SortKeySpec {
 }
 
 impl SortKeySpec {
+  /// Resolves a server-default null placement from the dialect policy.
+  #[must_use]
+  pub fn resolved<D: SqlDialect>(mut self) -> Self {
+    if self.null_order == NullOrder::Default {
+      self.null_order = default_null_order::<D>(self.dir);
+    }
+    self
+  }
+
   /// Builds an ascending `NULLS LAST` key.
   pub const fn asc(col: usize) -> Self {
     Self {
@@ -622,6 +674,18 @@ impl SortKeySpec {
       dir: SortDir::Desc,
       null_order: NullOrder::Last,
     }
+  }
+}
+
+/// Server-default null placement for one direction.
+pub const fn default_null_order<D: SqlDialect>(dir: SortDir) -> NullOrder {
+  let order = match dir {
+    SortDir::Desc => D::DESC_DEFAULT_NULLS,
+    SortDir::Asc | SortDir::Default => D::ASC_DEFAULT_NULLS,
+  };
+  match order {
+    NullsOrder::First => NullOrder::First,
+    NullsOrder::Last => NullOrder::Last,
   }
 }
 
@@ -765,6 +829,15 @@ impl SortedExec {
     }
   }
 
+  /// Resolves server-default null placement from the dialect policy.
+  #[must_use]
+  pub fn with_dialect<D: SqlDialect>(mut self) -> Self {
+    for key in &mut self.key_li {
+      *key = key.resolved::<D>();
+    }
+    self
+  }
+
   /// Keeps only the first `limit` rows after sorting, using a bounded heap.
   pub const fn with_limit(mut self, limit: usize) -> Self {
     self.limit = Some(limit);
@@ -798,7 +871,10 @@ impl SortedExec {
     }
   }
 
-  async fn initialize(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     if let Some(limit) = self.limit {
       let key_li: Rc<[SortKeySpec]> = Rc::from(self.key_li.as_slice());
       let mut top: BinaryHeap<TopItem> = BinaryHeap::with_capacity(limit.saturating_add(1));
@@ -865,11 +941,11 @@ impl SortedExec {
     Ok(())
   }
 
-  async fn flush_run(
+  async fn flush_run<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     manager: &mut SpillManager<SpillBackend>,
     row_li: Vec<DataRow>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
     let chunk = DataChunk::from_row_li(self.out_ty.clone(), row_li)?;
     manager.write_run(0, &chunk, self.run_filter(), ctx).await?;
@@ -877,10 +953,10 @@ impl SortedExec {
   }
 
   /// Merges runs pairwise until at most [`MERGE_FAN_IN`] remain.
-  async fn reduce_run(
+  async fn reduce_run<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     manager: &mut SpillManager<SpillBackend>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
     while manager.run_cnt() > MERGE_FAN_IN {
       let id_li: Vec<u64> = manager.run_li().iter().map(|run| run.id).collect();
@@ -915,10 +991,10 @@ impl SortedExec {
     Ok(())
   }
 
-  async fn load_heap(
+  async fn load_heap<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
     let id_li: Vec<u64> = manager.run_li().iter().map(|run| run.id).collect();
     let key_li: Rc<[SortKeySpec]> = Rc::from(self.key_li.as_slice());
@@ -940,7 +1016,10 @@ impl SortedExec {
     Ok(())
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
     }
@@ -1182,7 +1261,10 @@ impl HashJoinExec {
     self
   }
 
-  async fn initialize(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
     self.work_mem = work_mem;
     let mut build_byte = 0usize;
@@ -1225,7 +1307,7 @@ impl HashJoinExec {
         self
           .build_key_li
           .first()
-          .and_then(|key| key.eval(row).ok())
+          .and_then(|key| key.eval_in(row, ctx).ok())
           .filter(|value| !value.is_null())
       })
       .collect();
@@ -1260,11 +1342,11 @@ impl HashJoinExec {
   }
 
   /// Writes build rows into their Grace partition.
-  async fn partition_build(
+  async fn partition_build<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     row_li: Vec<DataRow>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
     let mut part_li: Vec<Vec<DataRow>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
     for row in row_li {
@@ -1295,10 +1377,10 @@ impl HashJoinExec {
   }
 
   /// Partitions and probes the probe side, building the full output up front.
-  async fn grace_probe(
+  async fn grace_probe<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     build_spill: &mut SpillManager<SpillBackend>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
     let mut probe_spill = self.probe_spill.take().unwrap_or_else(|| {
       SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), self.work_mem)
@@ -1354,12 +1436,12 @@ impl HashJoinExec {
   }
 
   /// Joins one Grace partition.
-  async fn join_part(
+  async fn join_part<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     part: u16,
     build_chunk_li: Vec<DataChunk>,
     probe_chunk_li: Vec<DataChunk>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
     let mut build_row_li: Vec<DataRow> = Vec::new();
     let mut build_byte = 0usize;
@@ -1418,7 +1500,7 @@ impl HashJoinExec {
             }
             let row = self.join_row(probe_row, Some(build_row));
             if let Some(residual) = &self.residual
-              && !residual.holds(&row)?
+              && !residual.matches_in(&row, ctx)?
             {
               continue;
             }
@@ -1451,7 +1533,7 @@ impl HashJoinExec {
           }
           let row = self.join_row(probe_row, Some(build_row));
           if let Some(residual) = &self.residual
-            && !residual.holds(&row)?
+            && !residual.matches_in(&row, ctx)?
           {
             continue;
           }
@@ -1517,7 +1599,10 @@ impl HashJoinExec {
     Ok(Some(ihash::hash64(&out)))
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
     }
@@ -1557,7 +1642,7 @@ impl HashJoinExec {
           && !(self.kind == JoinKind::AntiNullAware && filter.forbids_anti_shortcut())
         {
           let probe_key = self.probe_key_li.first().map_or(OwnedDatum::Null, |key| {
-            key.eval(&probe_row).unwrap_or(OwnedDatum::Null)
+            key.eval_in(&probe_row, ctx).unwrap_or(OwnedDatum::Null)
           });
           let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
           if !filter.may_contain(&probe_key, key0_ty) {
@@ -1582,7 +1667,7 @@ impl HashJoinExec {
             }
             let joined = self.join_row(&probe_row, Some(build_row));
             if let Some(residual) = &self.residual
-              && !residual.holds(&joined)?
+              && !residual.matches_in(&joined, ctx)?
             {
               continue;
             }
@@ -1723,14 +1808,17 @@ impl MergeJoinExec {
     }
   }
 
-  async fn initialize(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let mut left_row_li = collect_all_async(&mut self.left, ctx).await?;
     let mut right_row_li = collect_all_async(&mut self.right, ctx).await?;
     let right_has_null = right_row_li.iter().any(|row| {
       self
         .right_key_li
         .iter()
-        .any(|key| key.eval(row).is_ok_and(|value| value.is_null()))
+        .any(|key| key.eval_in(row, ctx).is_ok_and(|value| value.is_null()))
     });
     if self.kind == JoinKind::AntiNullAware && right_has_null {
       self.output_li = Vec::new();
@@ -1837,7 +1925,7 @@ impl MergeJoinExec {
               && self
                 .left_key_li
                 .iter()
-                .any(|key| key.eval(row).is_ok_and(|value| value.is_null()))
+                .any(|key| key.eval_in(row, ctx).is_ok_and(|value| value.is_null()))
             {
               continue;
             }
@@ -1956,7 +2044,10 @@ impl MergeJoinExec {
     out
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
     }
@@ -1984,9 +2075,9 @@ impl ExecutorMeta for MergeJoinExec {
 }
 
 /// Collects every row of an input operator.
-pub async fn collect_all_async(
+pub async fn collect_all_async<D: SqlDialect, P: SysViewHostSpi>(
   input: &mut PhysExec,
-  ctx: &mut ExecContext,
+  ctx: &mut ExecContext<D, P>,
 ) -> Result<Vec<DataRow>> {
   let mut out = Vec::new();
   while let Some(chunk) = next_boxed(input, ctx).await? {
@@ -2077,7 +2168,10 @@ impl SetOpExec {
     }
   }
 
-  async fn initialize(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let left_row_li = collect_all_async(&mut self.left, ctx).await?;
     let right_row_li = collect_all_async(&mut self.right, ctx).await?;
     let width = self.out_ty.len();
@@ -2138,7 +2232,10 @@ impl SetOpExec {
     Ok(())
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
     }
@@ -2204,7 +2301,10 @@ impl SubqueryExec {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialized = true;
       let mut subquery_li: Vec<OwnedDatum> = Vec::new();
@@ -2228,7 +2328,7 @@ impl SubqueryExec {
           SubqueryKind::In => match &plan.left {
             // A correlated `IN` operand depends on the outer row, which this
             // pre-pass cannot see; it stays `NULL` instead of guessing.
-            Some(left) => match left.eval(&[]) {
+            Some(left) => match left.eval_in(&[], ctx) {
               Ok(left_value) => in_value(&left_value, &row_li),
               Err(_) => OwnedDatum::Null,
             },
@@ -2426,9 +2526,9 @@ fn encode_outer_key_into(
   Ok(true)
 }
 
-async fn init_decorrelated_exists(
+async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi>(
   exists: &mut DecorrelatedExists,
-  ctx: &mut ExecContext,
+  ctx: &mut ExecContext<D, P>,
 ) -> Result<()> {
   if exists.set.is_some() {
     return Ok(());
@@ -2458,9 +2558,9 @@ fn eval_agg_scalar(agg_row: &[OwnedDatum], top_project: Option<&ScalarExpr>) -> 
   }
 }
 
-async fn init_decorrelated_scalar_agg(
+async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi>(
   agg: &mut DecorrelatedScalarAgg,
-  ctx: &mut ExecContext,
+  ctx: &mut ExecContext<D, P>,
 ) -> Result<()> {
   if agg.result_map.is_some() {
     return Ok(());
@@ -2516,7 +2616,10 @@ impl CorrelatedSubqueryExec {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     let need_outer = self
       .plan_li
       .iter()
@@ -2556,7 +2659,7 @@ impl CorrelatedSubqueryExec {
                 SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
                 SubqueryKind::In => match &plan.left {
                   Some(left) => {
-                    let left_value = left.eval(&row)?;
+                    let left_value = left.eval_in(&row, ctx)?;
                     in_value(&left_value, &row_li)
                   }
                   None => OwnedDatum::Null,
@@ -2599,14 +2702,14 @@ impl CorrelatedSubqueryExec {
         }
         match &self.mode {
           CorrelatedMode::Filter(pred) => {
-            if pred.holds(&row)? {
+            if pred.matches_in(&row, ctx)? {
               out_li.push(row);
             }
           }
           CorrelatedMode::Project(expr_li) => {
             let mut proj = Vec::with_capacity(expr_li.len());
             for expr in expr_li {
-              proj.push(expr.eval(&row)?);
+              proj.push(expr.eval_in(&row, ctx)?);
             }
             out_li.push(proj);
           }
@@ -2708,7 +2811,10 @@ impl LateralJoinExec {
     }
   }
 
-  async fn initialize(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let left_li = Box::pin(collect_all_async(&mut self.left, ctx)).await?;
     for left_row in left_li {
       ctx.checkpoint().await?;
@@ -2720,7 +2826,7 @@ impl LateralJoinExec {
         let mut combined = left_row.clone();
         combined.extend(right_row);
         if let Some(pred) = &pred
-          && !pred.holds(&combined)?
+          && !pred.matches_in(&combined, ctx)?
         {
           continue;
         }
@@ -2748,7 +2854,10 @@ impl LateralJoinExec {
     Ok(())
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
     }
@@ -2804,7 +2913,10 @@ impl RecursiveCteExec {
     }
   }
 
-  async fn initialize(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let key_li: Vec<usize> = (0..self.out_ty.len()).collect();
     let mut seen: HashSet<Vec<u8>> = HashSet::default();
     let mut output = Vec::new();
@@ -2838,7 +2950,10 @@ impl RecursiveCteExec {
     Ok(())
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
     }
@@ -2878,7 +2993,10 @@ impl DeltaExec {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     if self.emitted {
       return Ok(None);
@@ -2937,7 +3055,10 @@ impl RecursiveExec {
     }
   }
 
-  async fn initialize(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let key_li: Vec<usize> = (0..self.out_ty.len()).collect();
     let mut seen: HashSet<Vec<u8>> = HashSet::default();
     let mut output = Vec::new();
@@ -2985,7 +3106,10 @@ impl RecursiveExec {
     Ok(())
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
     }
@@ -3081,7 +3205,10 @@ impl PkLookupJoinExec {
     }
   }
 
-  async fn fill_outer_batch(&mut self, ctx: &mut ExecContext) -> Result<Vec<DataRow>> {
+  async fn fill_outer_batch<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Vec<DataRow>> {
     let target = self.batch_size.max(1);
     while self.outer_buf.len() < target && !self.outer_done {
       match next_boxed(&mut self.outer, ctx).await? {
@@ -3093,7 +3220,10 @@ impl PkLookupJoinExec {
     Ok(self.outer_buf.drain(..take_cnt).collect())
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     loop {
       ctx.checkpoint().await?;
       let outer_batch = self.fill_outer_batch(ctx).await?;
@@ -3173,13 +3303,13 @@ impl PkLookupJoinExec {
           continue;
         };
         if let Some(pred) = &self.inner_scan_residual
-          && !pred.holds(&inner_row)?
+          && !pred.matches_in(&inner_row, ctx)?
         {
           resolved_li.push(None);
           continue;
         }
         if let Some(pred) = &self.inner_right_residual
-          && !pred.holds(&inner_row)?
+          && !pred.matches_in(&inner_row, ctx)?
         {
           resolved_li.push(None);
           continue;
@@ -3203,7 +3333,7 @@ impl PkLookupJoinExec {
           combined.extend(inner_row.iter().cloned());
         }
         if let Some(pred) = &self.join_residual
-          && !pred.holds(&combined)?
+          && !pred.matches_in(&combined, ctx)?
         {
           continue;
         }

@@ -112,6 +112,87 @@ fn with_regex_cache<R>(
   f(hit)
 }
 
+/// Engine-neutral runtime policy for dialect-specific expression semantics.
+///
+/// The defaults are strict PostgreSQL behaviour, so an evaluator that never
+/// installs a policy keeps the original semantics. Dialect crates build a
+/// policy from their compile-time constants and attach it to [`EvalCtx`], which
+/// keeps `core/*` free of any dependency on `sql/*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalPolicy {
+  /// Whether `''` is indistinguishable from SQL `NULL` (Oracle).
+  pub empty_str_is_null: bool,
+  /// Whether `NULL` propagates through `||` (PostgreSQL/MariaDB) instead of
+  /// acting as the empty string (Oracle).
+  pub concat_null_propagates: bool,
+  /// Whether division or modulo by zero yields `NULL` (MariaDB) instead of an
+  /// error (PostgreSQL/Oracle).
+  pub div_by_zero_null: bool,
+  /// Whether integer overflow saturates at the type bound (MariaDB) instead of
+  /// raising numeric-out-of-range.
+  pub overflow_saturate: bool,
+}
+
+impl EvalPolicy {
+  /// Strict PostgreSQL semantics.
+  pub const PG: Self = Self {
+    empty_str_is_null: false,
+    concat_null_propagates: true,
+    div_by_zero_null: false,
+    overflow_saturate: false,
+  };
+
+  /// Oracle semantics: empty string is `NULL` and `||` ignores `NULL`.
+  pub const ORACLE: Self = Self {
+    empty_str_is_null: true,
+    concat_null_propagates: false,
+    div_by_zero_null: false,
+    overflow_saturate: false,
+  };
+
+  /// MariaDB semantics: division by zero yields `NULL` and overflow saturates.
+  pub const MARIADB: Self = Self {
+    empty_str_is_null: false,
+    concat_null_propagates: true,
+    div_by_zero_null: true,
+    overflow_saturate: true,
+  };
+
+  /// Replaces the empty-string policy.
+  #[must_use]
+  pub const fn with_empty_str_is_null(mut self, value: bool) -> Self {
+    self.empty_str_is_null = value;
+    self
+  }
+
+  /// Replaces the concatenation policy.
+  #[must_use]
+  pub const fn with_concat_null_propagates(mut self, value: bool) -> Self {
+    self.concat_null_propagates = value;
+    self
+  }
+
+  /// Replaces the division-by-zero policy.
+  #[must_use]
+  pub const fn with_div_by_zero_null(mut self, value: bool) -> Self {
+    self.div_by_zero_null = value;
+    self
+  }
+
+  /// Replaces the overflow policy.
+  #[must_use]
+  pub const fn with_overflow_saturate(mut self, value: bool) -> Self {
+    self.overflow_saturate = value;
+    self
+  }
+}
+
+impl Default for EvalPolicy {
+  fn default() -> Self {
+    Self::PG
+  }
+}
+
 /// Evaluation context: column slots, parameter slots and the result arena.
 ///
 /// The arena means string and `numeric` results can borrow from the context
@@ -122,6 +203,7 @@ pub struct EvalCtx<'a> {
   scratch: Scratch,
   now_micros: Cell<Option<i64>>,
   ext_regex: Option<&'a RefCell<RegexStore>>,
+  policy: EvalPolicy,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -133,6 +215,7 @@ impl<'a> EvalCtx<'a> {
       scratch: Scratch::default(),
       now_micros: Cell::new(None),
       ext_regex: None,
+      policy: EvalPolicy::PG,
     }
   }
 
@@ -148,6 +231,7 @@ impl<'a> EvalCtx<'a> {
       scratch: Scratch::default(),
       now_micros: Cell::new(None),
       ext_regex: Some(ext_regex),
+      policy: EvalPolicy::PG,
     }
   }
 
@@ -159,7 +243,21 @@ impl<'a> EvalCtx<'a> {
       scratch: Scratch::default(),
       now_micros: Cell::new(Some(now_micros)),
       ext_regex: None,
+      policy: EvalPolicy::PG,
     }
+  }
+
+  /// Installs the dialect expression policy.
+  #[must_use]
+  pub const fn with_policy(mut self, policy: EvalPolicy) -> Self {
+    self.policy = policy;
+    self
+  }
+
+  /// Dialect expression policy in effect.
+  #[inline]
+  pub const fn policy(&self) -> EvalPolicy {
+    self.policy
   }
 
   /// Statement timestamp in microseconds since the Unix epoch.
@@ -478,9 +576,14 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
       "expression did not produce one value",
     ));
   }
-  val_li
+  let value = val_li
     .pop()
-    .ok_or(Error::InvalidArgument("empty expression"))
+    .ok_or(Error::InvalidArgument("empty expression"))?;
+  // Oracle collapses every empty text result, not only literals.
+  if ctx.policy().empty_str_is_null && matches!(value, Datum::Text("")) {
+    return Ok(Datum::Null);
+  }
+  Ok(value)
 }
 
 /// Reads an argument slot, reporting the numeric index on failure.
@@ -513,7 +616,13 @@ fn eval_node<'a>(
     ExprNode::Uint128(value) => val_li.push(Datum::Uint128(*value)),
     ExprNode::Float4(value) => val_li.push(Datum::Float4(*value)),
     ExprNode::Float8(value) => val_li.push(Datum::Float8(*value)),
-    ExprNode::Text(text) => val_li.push(Datum::Text(text)),
+    ExprNode::Text(text) => {
+      if ctx.policy().empty_str_is_null && text.is_empty() {
+        val_li.push(Datum::Null);
+      } else {
+        val_li.push(Datum::Text(text));
+      }
+    }
     ExprNode::Bytea(raw) => val_li.push(Datum::Bytea(raw)),
     ExprNode::Uuid(raw) => val_li.push(Datum::Uuid(Uuid::from_bytes(*raw))),
     ExprNode::Column(slot) => val_li.push(ctx.column(*slot)?),

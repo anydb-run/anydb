@@ -7,8 +7,11 @@
 //! then passes the generated-column, constraint, index and routing checks
 //! before the statement is allowed to write it.
 
+use core::marker::PhantomData;
+
 use anydb_base::{ColId, OwnedDatum};
 use anydb_catalog::{ConstraintKind, IndexMeta, IndexState, TableMeta};
+use anydb_sql_dialect::{PgDialect, SqlDialect};
 use log::debug;
 
 use crate::{
@@ -21,16 +24,24 @@ use crate::{
 };
 
 /// Trigger dispatcher bound to one statement, one relation and one host.
-pub struct TriggerRunner<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>> {
+pub struct TriggerRunner<
+  'a,
+  H: TriggerHost,
+  S: TransitionSpill<Error = H::Error>,
+  D: SqlDialect = PgDialect,
+> {
   meta: &'a TableMeta,
   set: &'a TriggerSet,
   host: &'a mut H,
   spill: &'a mut S,
   stack: &'a StackGuard,
   role: ReplRole,
+  _dialect: PhantomData<D>,
 }
 
-impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>> TriggerRunner<'a, H, S> {
+impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
+  TriggerRunner<'a, H, S, D>
+{
   /// Binds a runner to a statement.
   pub fn new(
     meta: &'a TableMeta,
@@ -47,6 +58,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>> TriggerRunner<'a,
       spill,
       stack,
       role,
+      _dialect: PhantomData,
     }
   }
 

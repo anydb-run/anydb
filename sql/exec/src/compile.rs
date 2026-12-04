@@ -6,24 +6,27 @@
 //! aggregation with grouping sets, windows, sorts (including top-N), joins,
 //! set operations and lateral subqueries — is lowered here.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, marker::PhantomData};
 use std::rc::Rc;
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_parser::JoinKind as AstJoinKind;
 use anydb_plan::{
   AggFunc, AggregateNode, FrameBoundKind, JoinNode, PlanId, PlanIr, PlanNode, PlanRef,
   SetOpKind as AnyDbPlanSetOpKind, Slot, SortKey, SubqueryKind, SubqueryRef, WindowFrame,
   WindowFunc, WindowItem, WindowNode,
 };
+use anydb_sql_dialect::{NoopSysViewProvider, PgDialect, SqlDialect};
+use anydb_sql_ir::JoinKind as AstJoinKind;
 
 use crate::{
   aggregate::{AggSpec, AggregateExec},
   chunk::DataRow,
+  context::dialect_policy,
   error::{Error, Result},
   eval::{
-    EvalScratch, OuterRowCell, SlotValue, SubqueryCell, SysEvalHost, eval_expr, eval_expr_with,
+    EvalEnv, EvalScratch, OuterRowCell, SlotValue, SubqueryCell, SysEvalHost, SysViewHostSpi,
+    eval_expr_env, eval_expr_with_env,
   },
   expr::{Predicate, ScalarExpr, SlotLane},
   operator::{
@@ -59,14 +62,14 @@ pub fn compile(plan: &PlanIr, leaf: Rc<RefCell<LeafFn>>) -> Result<PhysExec> {
 
 /// Compiles one shared [`PlanIr`] without cloning the plan tree.
 pub fn compile_rc(plan: Rc<PlanIr>, leaf: Rc<RefCell<LeafFn>>) -> Result<PhysExec> {
-  Compiler::new_rc(plan, leaf).build_root()
+  Compiler::<PgDialect, NoopSysViewProvider>::new_rc(plan, leaf).build_root()
 }
 
 type CompiledAggSpecs = (Vec<u32>, Vec<AggSpec>, Vec<SqlType>);
 type DecorrelatedInner = (Box<PhysExec>, Vec<ScalarExpr>, Vec<OuterKeyExpr>);
 
 /// Plan-to-physical lowering state.
-pub struct Compiler {
+pub struct Compiler<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoopSysViewProvider> {
   plan: Rc<PlanIr>,
   leaf: Rc<RefCell<LeafFn>>,
   /// Reusable evaluation buffers shared by every expression of this plan.
@@ -85,8 +88,10 @@ pub struct Compiler {
   param_li: Vec<OwnedDatum>,
   /// Subquery plan IDs lowered to per-row correlated execution.
   correlated_set: Vec<PlanId>,
-  /// Optional session and catalog context for PG system functions and `::regclass`.
-  sys_host: Option<Rc<SysEvalHost>>,
+  /// Optional system-view host for system functions and `::regclass`.
+  sys_host: Option<Rc<SysEvalHost<P>>>,
+  /// Compile-time dialect marker.
+  _dialect: PhantomData<D>,
 }
 
 /// Builds a literal table for one plan.
@@ -94,7 +99,7 @@ fn scratch_of(plan: &PlanIr) -> Rc<RefCell<EvalScratch>> {
   Rc::new(RefCell::new(EvalScratch::new(&PlanIr::as_ref(plan))))
 }
 
-impl Compiler {
+impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
   /// Creates a compiler over one bound plan.
   pub fn new(plan: &PlanIr, leaf: Rc<RefCell<LeafFn>>) -> Self {
     Self::new_rc(Rc::new(plan.clone()), leaf)
@@ -114,6 +119,7 @@ impl Compiler {
       param_li: Vec::new(),
       correlated_set: Vec::new(),
       sys_host: None,
+      _dialect: PhantomData,
     }
   }
 
@@ -123,10 +129,18 @@ impl Compiler {
     self
   }
 
-  /// Attaches the session and catalog context used by PG system functions and `::regclass`.
-  pub fn with_sys_host(mut self, sys_host: Rc<SysEvalHost>) -> Self {
+  /// Attaches the session and catalog context used by system functions and `::regclass`.
+  pub fn with_sys_host(mut self, sys_host: Rc<SysEvalHost<P>>) -> Self {
     self.sys_host = Some(sys_host);
     self
+  }
+
+  /// Evaluation environment used for compile-time constant folding.
+  fn env(&self) -> EvalEnv<'_, P> {
+    EvalEnv {
+      host: self.sys_host.as_deref(),
+      policy: dialect_policy::<D>(),
+    }
   }
 
   /// Compiler whose expressions read one shared enclosing-row stack.
@@ -135,7 +149,7 @@ impl Compiler {
     leaf: Rc<RefCell<LeafFn>>,
     outer: OuterRowCell,
     param_li: Vec<OwnedDatum>,
-    sys_host: Option<Rc<SysEvalHost>>,
+    sys_host: Option<Rc<SysEvalHost<P>>>,
   ) -> Self {
     Self {
       scratch: scratch_of(&plan),
@@ -149,6 +163,7 @@ impl Compiler {
       param_li,
       correlated_set: Vec::new(),
       sys_host,
+      _dialect: PhantomData,
     }
   }
 
@@ -173,6 +188,7 @@ impl Compiler {
       param_li,
       correlated_set: Vec::new(),
       sys_host: None,
+      _dialect: PhantomData,
     }
   }
 
@@ -243,14 +259,20 @@ impl Compiler {
         let mut row_li: Vec<DataRow> = Vec::new();
         let slot = SlotValue {
           param_li: self.param_li.clone(),
-          sys_host: self.sys_host.clone(),
           ..SlotValue::default()
         };
         let mut scratch = EvalScratch::new(&plan);
         for row in expr_li.chunks(col_len.max(1)) {
           let mut out = Vec::with_capacity(row.len());
           for expr in row {
-            out.push(eval_expr_with(&plan, *expr, &[], &slot, &mut scratch)?);
+            out.push(eval_expr_with_env(
+              &plan,
+              *expr,
+              &[],
+              &slot,
+              &mut scratch,
+              self.env(),
+            )?);
           }
           row_li.push(out);
         }
@@ -368,7 +390,9 @@ impl Compiler {
             spec_li.push(self.sort_key_spec(key)?);
           }
           return Ok(PhysExec::Sort(
-            SortedExec::new(Box::new(child), out_ty, spec_li).with_limit(limit),
+            SortedExec::new(Box::new(child), out_ty, spec_li)
+              .with_dialect::<D>()
+              .with_limit(limit),
           ));
         }
         let child = self.build(input)?;
@@ -406,11 +430,9 @@ impl Compiler {
         for key in key_slice {
           spec_li.push(self.sort_key_spec(key)?);
         }
-        Ok(PhysExec::Sort(SortedExec::new(
-          Box::new(child),
-          out_ty,
-          spec_li,
-        )))
+        Ok(PhysExec::Sort(
+          SortedExec::new(Box::new(child), out_ty, spec_li).with_dialect::<D>(),
+        ))
       }
       PlanNode::Aggregate(agg) => self.build_aggregate(agg),
       PlanNode::Window(window) => self.build_window(window),
@@ -566,7 +588,9 @@ impl Compiler {
       result_ty.push(ty);
     }
     let base = window.input_col_len as usize;
-    let mut exec = PhysExec::Window(WindowExec::new(Box::new(child), spec_li, base, result_ty));
+    let mut exec = PhysExec::Window(
+      WindowExec::new(Box::new(child), spec_li, base, result_ty).with_dialect::<D>(),
+    );
     if let Some(qualify) = window.qualify {
       let pred = self.lane_pred(qualify, SlotLane::Window, base, window_ref_li);
       let out_ty = exec.schema().to_vec();
@@ -607,7 +631,7 @@ impl Compiler {
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
     let factory: LateralFactory = Box::new(move || {
-      let mut compiler = Compiler::with_outer(
+      let mut compiler = Compiler::<D, P>::with_outer(
         Rc::clone(&plan),
         Rc::clone(&leaf),
         Rc::clone(&builder_outer),
@@ -646,7 +670,7 @@ impl Compiler {
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
     let factory: RecursiveFactory = Box::new(move || {
-      let mut compiler = Compiler::with_recursive(
+      let mut compiler = Compiler::<D, P>::with_recursive(
         Rc::clone(&plan),
         Rc::clone(&leaf),
         Rc::clone(&step_delta),
@@ -920,7 +944,6 @@ impl Compiler {
     let plan_ref = PlanIr::as_ref(&self.plan);
     let slot_val = SlotValue {
       param_li: self.param_li.clone(),
-      sys_host: self.sys_host.clone(),
       ..SlotValue::default()
     };
     let outer_range = if req.swap_output {
@@ -963,7 +986,7 @@ impl Compiler {
           break;
         }
         if !walk_expr_slots(&plan_ref, rhs, |_| true, |_| false)
-          && let Ok(val) = eval_expr(&plan_ref, rhs, &[], &slot_val)
+          && let Ok(val) = eval_expr_env(&plan_ref, rhs, &[], &slot_val, self.env())
           && !val.is_null()
         {
           sources[pk_idx].get_or_insert(PkKeySource::Const(val));
@@ -1137,10 +1160,15 @@ impl Compiler {
           Some(expr) => {
             let slot = SlotValue {
               param_li: self.param_li.clone(),
-              sys_host: self.sys_host.clone(),
               ..SlotValue::default()
             };
-            Some(eval_expr(&PlanIr::as_ref(&self.plan), expr, &[], &slot)?)
+            Some(eval_expr_env(
+              &PlanIr::as_ref(&self.plan),
+              expr,
+              &[],
+              &slot,
+              self.env(),
+            )?)
           }
           None => None,
         };
@@ -1229,11 +1257,14 @@ impl Compiler {
   fn sort_key_spec(&self, key: SortKey) -> Result<SortKeySpec> {
     let col = column_of(&PlanIr::as_ref(&self.plan), key.expr)
       .ok_or(Error::Unsupported("sort key is not a column"))?;
-    Ok(SortKeySpec {
-      col,
-      dir: key.dir,
-      null_order: key.null_order,
-    })
+    Ok(
+      SortKeySpec {
+        col,
+        dir: key.dir,
+        null_order: key.null_order,
+      }
+      .resolved::<D>(),
+    )
   }
 
   fn column_slot_li(&self, start: u32, end: u32) -> Result<Vec<usize>> {
@@ -1286,7 +1317,6 @@ impl Compiler {
       scratch: Some(Rc::clone(&self.scratch)),
       subquery_shared: Some(Rc::clone(&self.subquery_shared)),
       outer_shared: self.outer_shared.clone(),
-      sys_host: self.sys_host.clone(),
       ..SlotValue::default()
     };
     ScalarExpr::Bound {
@@ -1387,7 +1417,7 @@ impl Compiler {
           let sys_host = self.sys_host.clone();
           let sub_plan_id = reference.plan;
           let factory: SubqueryFactory = Box::new(move || {
-            let mut compiler = Compiler::with_outer(
+            let mut compiler = Compiler::<D, P>::with_outer(
               Rc::clone(&plan),
               Rc::clone(&leaf),
               Rc::clone(&builder_outer),
@@ -1423,7 +1453,6 @@ impl Compiler {
       scratch: Some(Rc::clone(&self.scratch)),
       subquery_shared: Some(Rc::clone(&self.subquery_shared)),
       outer_shared: Some(Rc::clone(outer)),
-      sys_host: self.sys_host.clone(),
       ..SlotValue::default()
     };
     OuterKeyExpr::Expr(ScalarExpr::Bound {
@@ -1659,10 +1688,9 @@ impl Compiler {
     let plan_ref = PlanIr::as_ref(&self.plan);
     let slot = SlotValue {
       param_li: self.param_li.clone(),
-      sys_host: self.sys_host.clone(),
       ..SlotValue::default()
     };
-    let value = eval_expr(&plan_ref, expr, &[], &slot)?;
+    let value = eval_expr_env(&plan_ref, expr, &[], &slot, self.env())?;
     datum_i64(&value).ok_or(Error::Invalid("constant is not an integer"))
   }
 }

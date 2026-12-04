@@ -1,0 +1,89 @@
+//! Dialect expression policy: empty string, concatenation, division and overflow.
+
+use anydb_base::{Datum, OwnedDatum};
+use anydb_expr::{BinaryOp, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_row};
+
+fn eval_with(node_li: &[ExprNode], root: ExprId, policy: EvalPolicy) -> Result<OwnedDatum, Error> {
+  let ir = ExprIr::from_node_li(node_li);
+  let ctx = EvalCtx::new(&[], &[]).with_policy(policy);
+  eval_row(&ir, root, &ctx).map(Datum::into_owned)
+}
+
+fn concat(left: ExprNode, right: ExprNode) -> Vec<ExprNode> {
+  vec![
+    left,
+    right,
+    ExprNode::Binary {
+      op: BinaryOp::Concat,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ]
+}
+
+fn arithmetic(op: BinaryOp, left: ExprNode, right: ExprNode) -> Vec<ExprNode> {
+  vec![
+    left,
+    right,
+    ExprNode::Binary {
+      op,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ]
+}
+
+#[test]
+fn oracle_empty_string_is_null_and_concat_ignores_null() {
+  let empty = eval_with(&[ExprNode::Text("")], ExprId(0), EvalPolicy::ORACLE).unwrap();
+  assert!(empty.is_null());
+
+  let joined = concat(ExprNode::Text("a"), ExprNode::Null);
+  let value = eval_with(&joined, ExprId(2), EvalPolicy::ORACLE).unwrap();
+  assert_eq!(value.as_datum().as_text(), Some("a"));
+
+  let empty_left = concat(ExprNode::Text(""), ExprNode::Text("b"));
+  let value = eval_with(&empty_left, ExprId(2), EvalPolicy::ORACLE).unwrap();
+  assert_eq!(value.as_datum().as_text(), Some("b"));
+
+  let both_empty = concat(ExprNode::Text(""), ExprNode::Null);
+  let value = eval_with(&both_empty, ExprId(2), EvalPolicy::ORACLE).unwrap();
+  assert!(value.is_null());
+}
+
+#[test]
+fn postgres_concat_propagates_null() {
+  let joined = concat(ExprNode::Text("a"), ExprNode::Null);
+  let value = eval_with(&joined, ExprId(2), EvalPolicy::PG).unwrap();
+  assert!(value.is_null());
+}
+
+#[test]
+fn mariadb_division_by_zero_yields_null_and_saturates_overflow() {
+  let div = arithmetic(BinaryOp::Div, ExprNode::Int1(5), ExprNode::Int1(0));
+  let value = eval_with(&div, ExprId(2), EvalPolicy::MARIADB).unwrap();
+  assert!(value.is_null());
+
+  let add = arithmetic(BinaryOp::Add, ExprNode::Int1(127), ExprNode::Int1(1));
+  let value = eval_with(&add, ExprId(2), EvalPolicy::MARIADB).unwrap();
+  assert_eq!(value, OwnedDatum::Int1(127));
+
+  let sub = arithmetic(BinaryOp::Sub, ExprNode::Int1(-128), ExprNode::Int1(1));
+  let value = eval_with(&sub, ExprId(2), EvalPolicy::MARIADB).unwrap();
+  assert_eq!(value, OwnedDatum::Int1(-128));
+}
+
+#[test]
+fn postgres_keeps_strict_division_and_overflow_errors() {
+  let div = arithmetic(BinaryOp::Div, ExprNode::Int1(5), ExprNode::Int1(0));
+  assert!(matches!(
+    eval_with(&div, ExprId(2), EvalPolicy::PG),
+    Err(Error::DivisionByZero)
+  ));
+
+  let add = arithmetic(BinaryOp::Add, ExprNode::Int1(127), ExprNode::Int1(1));
+  assert!(matches!(
+    eval_with(&add, ExprId(2), EvalPolicy::PG),
+    Err(Error::NumericOutOfRange(_))
+  ));
+}

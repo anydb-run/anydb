@@ -14,6 +14,7 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, GeneratedKind, IndexMeta, ReplicaIdentity, TableMeta,
 };
+use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
   Action, Enable, Error, Event, EventSet, HostFailure, Level, ReplRole, RowImage, SpillHandle,
   StackGuard, Timing, TransitionSpill, TransitionTable, TriggerHost, TriggerMeta, TriggerRunner,
@@ -185,7 +186,14 @@ fn main() -> Result<(), Error<DemoError>> {
   let mut host = DemoHost;
   let mut spill = MemorySpill::default();
   let guard = StackGuard::new(64);
-  let mut runner = TriggerRunner::new(&meta, &set, &mut host, &mut spill, &guard, ReplRole::Origin);
+  let mut runner = TriggerRunner::<_, _, PgDialect>::new(
+    &meta,
+    &set,
+    &mut host,
+    &mut spill,
+    &guard,
+    ReplRole::Origin,
+  );
 
   let old = RowImage::new(vec![
     OwnedDatum::Int4(1),

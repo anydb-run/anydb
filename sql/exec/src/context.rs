@@ -1,17 +1,22 @@
 //! Per-core execution context: deadlines, cancellation, accounting and portal
 //! suspension.
 
-use core::{future::Future, mem::take};
-use std::time::Instant;
+use core::{future::Future, marker::PhantomData, mem::take};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind};
+use anydb_expr::EvalPolicy;
 use anydb_kv::RpcUsage;
+use anydb_sql_dialect::{
+  DialectDiag, DivByZeroMode, NoopSysViewProvider, OverflowMode, PgDialect, SqlDialect,
+};
 use hio::{Either, rt::tuning::SchedGroup, sync::AbortToken, time::timeout_at};
 use ihash::HashMap;
 
 use crate::{
   chunk::{DataChunk, DataRow},
   error::{Error, Result},
+  eval::{SysEvalHost, SysViewHostSpi},
 };
 
 /// One tenant-database usage bucket.
@@ -118,8 +123,18 @@ impl UsageAccumulator {
   }
 }
 
+/// Builds the expression policy encoded by a dialect.
+pub const fn dialect_policy<D: SqlDialect>() -> EvalPolicy {
+  EvalPolicy {
+    empty_str_is_null: D::EMPTY_STR_IS_NULL,
+    concat_null_propagates: D::CONCAT_NULL_PROPAGATES,
+    div_by_zero_null: matches!(D::DIV_BY_ZERO, DivByZeroMode::NullWarning),
+    overflow_saturate: matches!(D::OVERFLOW_MODE, OverflowMode::SaturateWarning),
+  }
+}
+
 /// Pull-time state shared by every executor of one statement.
-pub struct ExecContext {
+pub struct ExecContext<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoopSysViewProvider> {
   /// Deadlines of the running statement, transaction and lock wait.
   pub budget: TimeoutBudget,
   /// Cooperative cancellation source of the session.
@@ -142,11 +157,24 @@ pub struct ExecContext {
   pub suspended: bool,
   /// Rows produced but not yet exposed by a suspended portal.
   pub portal_buffer: Option<DataChunk>,
+  /// Dialect expression policy resolved from the compile-time constants.
+  policy: EvalPolicy,
+  /// Optional system-view host for system functions and `::regclass`.
+  pub sys_host: Option<Rc<SysEvalHost<P>>>,
+  /// Compile-time dialect marker.
+  _dialect: PhantomData<D>,
 }
 
-impl ExecContext {
-  /// Builds a context with no deadline and OLTP scheduling.
+impl ExecContext<PgDialect, NoopSysViewProvider> {
+  /// Builds a PostgreSQL context with no deadline and OLTP scheduling.
   pub fn new(budget: TimeoutBudget) -> Self {
+    Self::new_in(budget)
+  }
+}
+
+impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
+  /// Builds a context for an explicit dialect and provider.
+  pub fn new_in(budget: TimeoutBudget) -> Self {
     Self {
       budget,
       abort: None,
@@ -159,7 +187,28 @@ impl ExecContext {
       emitted_row: 0,
       suspended: false,
       portal_buffer: None,
+      policy: dialect_policy::<D>(),
+      sys_host: None,
+      _dialect: PhantomData,
     }
+  }
+
+  /// Attaches the system-view host that evaluates system functions.
+  #[must_use]
+  pub fn with_sys_host(mut self, host: Rc<SysEvalHost<P>>) -> Self {
+    self.sys_host = Some(host);
+    self
+  }
+
+  /// Dialect expression policy of this context.
+  #[inline]
+  pub const fn policy(&self) -> EvalPolicy {
+    self.policy
+  }
+
+  /// Maps one engine-neutral failure through the dialect diagnostic policy.
+  pub fn map_base_error(err: &anydb_base::Error) -> DialectDiag {
+    D::map_error(err)
   }
 
   /// Attaches a cancellation token.

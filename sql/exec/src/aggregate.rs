@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 use anydb_base::{Datum, OwnedDatum, PgArray, PgNumeric, SqlType};
 use anydb_plan::AggFunc;
+use anydb_sql_dialect::SqlDialect;
 use bigdecimal::{BigDecimal, RoundingMode};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet};
@@ -14,6 +15,7 @@ use crate::{
   chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow},
   context::ExecContext,
   error::{Error, Result},
+  eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},
   operator::{ExecutorMeta, PhysExec, collect_all_async, encode_row_key_into_small, next_boxed},
 };
@@ -1055,7 +1057,10 @@ impl AggregateExec {
     }
   }
 
-  async fn initialize(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let mut distinct_key_buf = SmallVec::<[u8; 32]>::new();
     let has_bound = any_bound_expr(&self.agg_li);
     let mut out = Vec::new();
@@ -1157,9 +1162,9 @@ impl AggregateExec {
     Ok(())
   }
 
-  async fn collect_single_int_groups(
+  async fn collect_single_int_groups<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
     group_slot: usize,
     distinct_key_buf: &mut SmallVec<[u8; 32]>,
     has_bound: bool,
@@ -1203,9 +1208,9 @@ impl AggregateExec {
     Ok(group_li)
   }
 
-  async fn collect_single_text_groups(
+  async fn collect_single_text_groups<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
     group_slot: usize,
     distinct_key_buf: &mut SmallVec<[u8; 32]>,
     has_bound: bool,
@@ -1257,9 +1262,9 @@ impl AggregateExec {
     Ok(group_li)
   }
 
-  async fn collect_composite_remaining_rows(
+  async fn collect_composite_remaining_rows<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
     set: &[usize],
     distinct_key_buf: &mut CompositeKeyBuf,
     has_bound: bool,
@@ -1292,9 +1297,9 @@ impl AggregateExec {
     Ok(group_li)
   }
 
-  async fn collect_composite_groups(
+  async fn collect_composite_groups<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<D, P>,
     set: &[usize],
     distinct_key_buf: &mut CompositeKeyBuf,
     has_bound: bool,
@@ -1375,7 +1380,10 @@ impl AggregateExec {
     new_group_state(&self.agg_li)
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
     }

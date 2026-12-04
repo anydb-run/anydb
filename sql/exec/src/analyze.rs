@@ -16,6 +16,7 @@ use anydb_index::{IndexEntry, IndexSpec, ScalarValue, compile_expr};
 use anydb_kv::{AnalyzeRun, CoprClient, KvBackend, KvClient, KvIdentity, ReadMode, ScanReq};
 use anydb_kv_proto::tipb;
 use anydb_plan::opt::{AnalyzeKind, AnalyzePlan, Histogram};
+use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_tuple::encode_i64;
 use hio::sync::Mutex;
@@ -27,6 +28,7 @@ use crate::{
   chunk::DataChunk,
   context::ExecContext,
   error::{Error, Result},
+  eval::SysViewHostSpi,
   expr::datum_text,
   operator::ExecutorMeta,
   runtime_filter::canonical_encode,
@@ -189,7 +191,10 @@ impl AnalyzeExec {
     self.last_resp.as_ref()
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
     }
@@ -314,7 +319,10 @@ impl AnalyzeExec {
     }
   }
 
-  async fn sample(&self, ctx: &mut ExecContext) -> Result<Vec<Vec<(ColId, OwnedDatum)>>> {
+  async fn sample<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Vec<Vec<(ColId, OwnedDatum)>>> {
     let projection = self.plan.column_id_li.clone();
     let begin = self.store.row_prefix();
     let end = strinc(&begin).unwrap_or_default();
@@ -372,7 +380,10 @@ impl AnalyzeExec {
   /// The local fallback runs before `REQ_TYPE_ANALYZE` serves index
   /// statistics, so each entry is decoded through the index codec and its key
   /// columns feed the same NDV, MCV and histogram pipeline as a table column.
-  async fn sample_index(&self, ctx: &mut ExecContext) -> Result<Vec<Vec<(ColId, OwnedDatum)>>> {
+  async fn sample_index<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Vec<Vec<(ColId, OwnedDatum)>>> {
     let Some(index_id) = self.plan.index_id else {
       return Ok(Vec::new());
     };
@@ -553,7 +564,11 @@ impl AnalyzeExec {
     }
   }
 
-  async fn persist(&self, resp: &AnalyzeResp, ctx: &mut ExecContext) -> Result<()> {
+  async fn persist<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    resp: &AnalyzeResp,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let tenant_id = self.store.meta().tenant_id;
     let db_id = self.store.meta().db_id;
     let table_key = stats_key(tenant_id, db_id, resp.table_id, TABLE_STAT_COL);

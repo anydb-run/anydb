@@ -21,6 +21,7 @@ use std::{borrow::Cow, path::PathBuf, rc::Rc};
 
 use anydb_base::{OwnedDatum, PgArray, PgNumeric, SqlType, crc32};
 use anydb_fory::Frame;
+use anydb_sql_dialect::SqlDialect;
 use anydb_tuple::{KeyDatum, encode_key_li};
 use hio::{
   ReclaimId,
@@ -37,6 +38,7 @@ use crate::{
   chunk::{DataChunk, DataRow},
   context::ExecContext,
   error::{Error, Result},
+  eval::SysViewHostSpi,
   runtime_filter::{
     RuntimeFilter, canonical_encode, canonical_hash, probe_blob, probe_range_blob, range_blob,
   },
@@ -393,7 +395,10 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Wraps a context's memory budget around a device.
-  pub fn from_context(device: D, ctx: &ExecContext) -> Self {
+  pub fn from_context<E: SqlDialect, P: SysViewHostSpi>(
+    device: D,
+    ctx: &ExecContext<E, P>,
+  ) -> Self {
     Self::new(device, ctx.work_mem)
   }
 
@@ -474,12 +479,12 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   ///
   /// `RunFilterKind::Sorted` assumes the caller already ordered the rows under
   /// its `SortKeySpec`; the manager never reorders a sorted run.
-  pub async fn write_run(
+  pub async fn write_run<E: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     part: u16,
     chunk: &DataChunk,
     filter_kind: RunFilterKind,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<E, P>,
   ) -> Result<u64> {
     ctx.checkpoint().await?;
     let col_ty = &chunk.col_ty;
@@ -563,12 +568,12 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Reads one run, pruning it when the static filter rejects the probe.
-  pub async fn read_run(
+  pub async fn read_run<E: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     id: u64,
     col_ty: &[SqlType],
     probe: Option<&RunProbe>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<E, P>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     let device = self
@@ -612,12 +617,12 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Reads every run of one partition.
-  pub async fn read_part(
+  pub async fn read_part<E: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     part: u16,
     col_ty: &[SqlType],
     probe: Option<&RunProbe>,
-    ctx: &mut ExecContext,
+    ctx: &mut ExecContext<E, P>,
   ) -> Result<Vec<DataChunk>> {
     let id_li = self.part_run_li(part);
     let mut out = Vec::new();

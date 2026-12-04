@@ -37,10 +37,9 @@ use ihash::{HashMap, HashSet, HashSetExt};
 use itoa::Buffer;
 
 use super::exec_bridge::{
-  BridgeCtx, assignment_li, build_sys_host_if_needed, col_ref_li, encode_pk_handle, exec_diag,
-  execute_query_plan, expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li,
-  from_row_image, handle_col, internal, pk_col_li, row_handle_for_insert,
-  select_dml_secondary_index, store_diag, to_row_image,
+  BridgeCtx, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
+  expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li, from_row_image, handle_col,
+  internal, pk_col_li, row_handle_for_insert, select_dml_secondary_index, store_diag, to_row_image,
 };
 use crate::{
   engine::EngineCtx,
@@ -132,7 +131,6 @@ pub(crate) async fn run_dml(
   let plan_ref = PlanIr::as_ref(plan);
   let slot = SlotValue {
     param_li: param_li.to_vec(),
-    sys_host: build_sys_host_if_needed(bridge, &plan_ref),
     ..SlotValue::default()
   };
   match node {

@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use anydb_base::{ColId, JsonbDoc, OwnedDatum, PgNumeric, SqlType};
 use anydb_index::Handle;
+use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
-use anydb_sysview::SessionAuth;
 use hio::sync::Mutex;
 
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
   context::ExecContext,
   dml::{compile_probe_li, unique_conflict},
   error::{Error, Result},
+  eval::SysViewHostSpi,
   expr::{Predicate, datum_text},
   runtime_filter::canonical_encode,
 };
@@ -103,7 +104,10 @@ impl CopyFromExec {
   /// the whole relation first. The pipelined `flush_chunk` path is used only
   /// when the transaction is optimistic, lock-free and savepoint-free; a
   /// pessimistic `BEGIN` falls back to bounded local batches.
-  pub async fn run(&mut self, ctx: &mut ExecContext) -> Result<CopyReport> {
+  pub async fn run<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<CopyReport> {
     let pipelined = {
       let txn = ctx.race(self.txn.lock()).await?;
       txn.can_pipeline()
@@ -130,7 +134,7 @@ impl CopyFromExec {
         }
       }
       if let Some(check) = &self.check
-        && !check.holds(&full_row)?
+        && !check.matches_in(&full_row, ctx)?
       {
         return Err(Error::PolicyViolation);
       }
@@ -225,9 +229,16 @@ impl CopyFromExec {
 }
 
 /// Rejects `COPY <virtual relation> FROM`, including billing views.
-pub fn reject_copy_from_system(session: &SessionAuth, relation: &str, oid: u32) -> Result<()> {
-  if anydb_sysview::is_billing_view(oid) || oid < 16384 {
-    return session.reject_write(relation).map_err(Error::SysView);
+///
+/// `reject_write` carries the session's read-only diagnostic so this crate
+/// never names a protocol-specific authentication type.
+pub fn reject_copy_from_system<P: SysViewHostSpi>(
+  oid: u32,
+  relation: &str,
+  reject_write: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+  if P::is_billing_view(oid) || oid < 16384 {
+    return reject_write(relation);
   }
   Ok(())
 }

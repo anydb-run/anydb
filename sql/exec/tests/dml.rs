@@ -19,10 +19,10 @@ use anydb_exec::{
 };
 use anydb_index::Handle;
 use anydb_kv::{MockCluster, TxnCfg, TxnMode};
-use anydb_parser::MergeMatch;
 use anydb_plan::opt::AnalyzePlan;
+use anydb_sql_dialect::NoopSysViewProvider;
+use anydb_sql_ir::MergeMatch;
 use anydb_store::{LockStrength, SqlTxn, SqlTxnCfg, TableStore};
-use anydb_sysview::SessionAuth;
 use hio::{MockRuntime, sync::Mutex};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -271,15 +271,13 @@ fn tenant_ceiling_rejects_child_set() {
   let zero = validate_timeout_set(TimeoutKind::Statement, 0, &tenant).expect_err("zero");
   assert_eq!(zero.sqlstate(), "42501");
 
-  let session = SessionAuth::database_scoped(
-    TenantId::new(1),
-    DatabaseId::new(2),
-    RoleId::new(3),
-    "db",
-    "tenant",
-    "user",
-  );
-  let error = reject_copy_from_system(&session, "pg_billing_current", 9005).expect_err("read-only");
+  let error = reject_copy_from_system::<NoopSysViewProvider>(9005, "pg_billing_current", |_| {
+    Err(anydb_exec::Error::SysView {
+      sqlstate: "42501",
+      message: String::from("virtual system relations are read-only"),
+    })
+  })
+  .expect_err("read-only");
   assert_eq!(error.sqlstate(), "42501");
 }
 

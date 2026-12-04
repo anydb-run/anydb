@@ -35,6 +35,7 @@ use anydb_plpgsql::{
   CallCfg, CallResult, CompiledFunction, NoticeLevel, Record, RetKind, compile_do_block, invoke,
   invoke_trigger,
 };
+use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
   DEFAULT_MAX_STACK_DEPTH, Enable, EngineError, Error as TriggerError, Event, EventSet,
   HostFailure, Level, ReplRole, RowAction, RowImage, SpillHandle, StackGuard, Timing,
@@ -468,7 +469,7 @@ impl Tier2State {
     };
     let mut spill = MemorySpill::default();
     let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
-    let mut runner = TriggerRunner::new(
+    let mut runner = TriggerRunner::<_, _, PgDialect>::new(
       meta,
       &set,
       &mut trig_host,
@@ -521,7 +522,7 @@ impl Tier2State {
     };
     let mut spill = MemorySpill::default();
     let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
-    let mut runner = TriggerRunner::new(
+    let mut runner = TriggerRunner::<_, _, PgDialect>::new(
       meta,
       &set,
       &mut trig_host,
@@ -567,7 +568,7 @@ impl Tier2State {
     };
     let mut spill = MemorySpill::default();
     let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
-    let mut runner = TriggerRunner::new(
+    let mut runner = TriggerRunner::<_, _, PgDialect>::new(
       meta,
       &set,
       &mut trig_host,

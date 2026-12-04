@@ -37,17 +37,18 @@ pub use analyze::{
   AnalyzeColumnResp, AnalyzeExec, AnalyzeResp, FmSketch, REQUEST_SOURCE, TABLE_STAT_COL,
   decode_analyze_resp, encode_analyze_resp, stats_key,
 };
+pub use anydb_expr::EvalPolicy;
 pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
 pub use compile::{Compiler, LeafFn, compile};
-pub use context::{ExecContext, UsageAccumulator, UsageDelta};
+pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{
   CopyCfg, CopyFormat, CopyFromExec, CopyReport, copy_to_text, copy_to_text_row_li, parse_copy,
   reject_copy_from_system,
 };
 pub use ddl::{
-  LimitObject, apply_database_timeout, apply_role_timeout, reset_ceiling, resolve_budget,
-  validate_timeout_set,
+  LimitObject, apply_database_timeout, apply_role_timeout, ddl_implicit_commit, ddl_post_commit,
+  ddl_pre_commit, reset_ceiling, resolve_budget, txn_ddl_policy, validate_timeout_set,
 };
 pub use dml::{
   AutoIdCache, ConflictActionSpec, ConflictSpec, DeferredAutoId, DeleteCfg, DeleteExec, InsertCfg,
@@ -56,9 +57,11 @@ pub use dml::{
 };
 pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
 pub use eval::{
-  EvalScratch, PluginGucSyncFn, SlotValue, SpiExecFn, SysEvalHost, eval_bool, eval_expr,
-  eval_expr_offset, eval_expr_with, eval_expr_with_cols, eval_expr_with_offset, eval_plugin_srf,
-  predicate_holds,
+  EvalEnv, EvalScratch, PluginGucSyncFn, SlotValue, SpiExecFn, SysEvalHost, SysViewHostSpi,
+  eval_bool, eval_bool_env, eval_expr, eval_expr_env, eval_expr_offset, eval_expr_offset_env,
+  eval_expr_with, eval_expr_with_cols, eval_expr_with_cols_env, eval_expr_with_env,
+  eval_expr_with_offset, eval_expr_with_offset_env, eval_plugin_srf, predicate_holds,
+  predicate_holds_env,
 };
 pub use expr::{Predicate, ScalarExpr, cmp_datum};
 pub use operator::{
@@ -68,7 +71,7 @@ pub use operator::{
   OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec,
   RecursiveCteExec, RecursiveExec, RecursiveFactory, RecursiveStep, SetOpExec, SetOpKind,
   SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec,
-  cmp_row, collect_all_async,
+  cmp_row, collect_all_async, default_null_order,
 };
 pub use runtime_filter::{
   MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob, probe_range_blob,

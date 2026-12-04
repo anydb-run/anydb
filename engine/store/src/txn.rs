@@ -119,6 +119,27 @@ impl TxnStateTag {
   }
 }
 
+/// Protocol-neutral DDL interaction with an explicit transaction block.
+///
+/// The SQL layer maps its dialect's `TxnDdlMode` onto this policy, so this
+/// crate stays free of any dependency on `sql/dialect` while still owning the
+/// transaction semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnDdlPolicy {
+  /// DDL participates in the surrounding commit or rollback (PostgreSQL).
+  Transactional,
+  /// DDL implicitly commits before and after execution (MariaDB / Oracle).
+  ImplicitCommitBeforeAfter,
+}
+
+impl TxnDdlPolicy {
+  /// Whether a DDL statement must commit the active transaction first.
+  #[inline]
+  pub const fn implicit_commit(self) -> bool {
+    matches!(self, Self::ImplicitCommitBeforeAfter)
+  }
+}
+
 /// One buffered write at a savepoint depth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayEntry {
@@ -1218,6 +1239,28 @@ impl SqlTxn {
         Err(err.into())
       }
     }
+  }
+
+  /// Applies the pre-DDL half of an implicit-commit policy.
+  ///
+  /// PostgreSQL keeps the transaction open; MariaDB and Oracle commit the
+  /// pending work before executing the DDL statement.
+  pub async fn ddl_pre_commit(&mut self, policy: TxnDdlPolicy) -> Result<()> {
+    if policy.implicit_commit() {
+      let _ = self.commit().await?;
+    }
+    Ok(())
+  }
+
+  /// Applies the post-DDL half of an implicit-commit policy.
+  ///
+  /// The DDL statement has already written its catalog changes, so a second
+  /// commit publishes them immediately instead of waiting for the session.
+  pub async fn ddl_post_commit(&mut self, policy: TxnDdlPolicy) -> Result<()> {
+    if policy.implicit_commit() {
+      let _ = self.commit().await?;
+    }
+    Ok(())
   }
 
   /// Commits the transaction, validating the serializable read set first.

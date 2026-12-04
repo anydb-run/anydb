@@ -101,6 +101,7 @@ anydb_parser = { workspace = true, optional = true }
 anydb_partition = { workspace = true, optional = true }
 anydb_pg_err = { workspace = true, optional = true }
 anydb_pg_binder = { workspace = true, optional = true }
+anydb_sql_dialect.workspace = true
 anydb_sql_ir = { workspace = true, optional = true }
 anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }

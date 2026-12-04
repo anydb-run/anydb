@@ -20,11 +20,8 @@ use anydb_kv::{
 };
 use anydb_kv_proto::tipb::FieldType;
 use anydb_plan::{PlanIr, SystemColumn};
+use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use anydb_store::{LockStrength, LockWaitPolicy, SqlTxn, TableStore};
-use anydb_sysview::{
-  Error as AnyDbSysviewError, Lookup, MetaSource, SysContext, Value, VirtualSysTableScan,
-  relation_by_oid,
-};
 use hio::sync::Mutex;
 use ihash::HashSet;
 use jiff::Timestamp;
@@ -33,6 +30,7 @@ use crate::{
   chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow},
   context::ExecContext,
   error::{Error, Result},
+  eval::SysViewHostSpi,
   expr::{Predicate, datum_text},
   operator::{ExecutorMeta, PullFut},
 };
@@ -64,7 +62,10 @@ pub enum ScanExec {
 
 impl ScanExec {
   /// Pulls one batch.
-  pub async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     match self {
       Self::Dag(exec) => exec.next_chunk(ctx).await,
       Self::Table(exec) => exec.next_chunk(ctx).await,
@@ -79,7 +80,10 @@ impl ScanExec {
 
   /// Boxed pull across the scan boundary so scan state never bloats [`PhysExec`].
   #[inline(never)]
-  pub(crate) fn next_chunk_boxed<'a>(&'a mut self, ctx: &'a mut ExecContext) -> PullFut<'a> {
+  pub(crate) fn next_chunk_boxed<'a, D: SqlDialect, P: SysViewHostSpi>(
+    &'a mut self,
+    ctx: &'a mut ExecContext<D, P>,
+  ) -> PullFut<'a> {
     Box::pin(self.next_chunk(ctx))
   }
 
@@ -256,7 +260,10 @@ impl TiKvDagExec {
     self.cursor = self.range_start();
   }
 
-  async fn track_epoch(&self, ctx: &mut ExecContext) -> Result<()> {
+  async fn track_epoch<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     let Some((txn, phys_table_id, scope_id)) = &self.epoch else {
       return Ok(());
     };
@@ -268,7 +275,10 @@ impl TiKvDagExec {
     Ok(())
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     loop {
       if !self.pending.is_empty() {
         return Ok(Some(self.drain_pending()?));
@@ -661,7 +671,10 @@ impl PointGetExec {
     self
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
     }
@@ -755,7 +768,7 @@ impl PointGetExec {
     for (idx, mut row) in value_li.into_iter().flatten().enumerate() {
       append_sys_cols(&mut row, &self.sys_col_li, oid, start_ts, idx);
       if let Some(residual) = &self.residual
-        && !residual.holds(&row)?
+        && !residual.matches_in(&row, ctx)?
       {
         continue;
       }
@@ -1094,7 +1107,10 @@ impl IndexLookUpExec {
     self
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     loop {
       ctx.checkpoint().await?;
       if let Some(limit) = self.limit
@@ -1132,7 +1148,7 @@ impl IndexLookUpExec {
       let mut row_li = Vec::with_capacity(value_li.len());
       for row in value_li.into_iter().flatten() {
         if let Some(residual) = &self.residual
-          && !residual.holds(&row)?
+          && !residual.matches_in(&row, ctx)?
         {
           continue;
         }
@@ -1153,7 +1169,10 @@ impl IndexLookUpExec {
 
   /// Refills the pending handle buffer, either from the preloaded list or from
   /// the streaming index side.
-  async fn fill_pending(&mut self, ctx: &mut ExecContext) -> Result<()> {
+  async fn fill_pending<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
     if self.index.is_none() {
       if self.pending.is_empty() && self.cursor < self.handle_li.len() {
         let end = (self.cursor + self.batch_size.max(1)).min(self.handle_li.len());
@@ -1377,7 +1396,10 @@ impl TableSampleExec {
       .map_or_else(Vec::new, |(start, _)| start.clone());
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     self.initialize();
     let mut row_li = Vec::new();
     while row_li.len() < DEFAULT_CHUNK_ROW_CNT && self.range_index < self.range_li.len() {
@@ -1424,7 +1446,7 @@ impl TableSampleExec {
           .map_err(Error::Store)?;
         let row = project_row(&value_li, &self.projection);
         if let Some(residual) = &self.residual
-          && !residual.holds(&row)?
+          && !residual.matches_in(&row, ctx)?
         {
           continue;
         }
@@ -1498,7 +1520,11 @@ fn keep(rate: f64, key: &[u8]) -> bool {
   (hash as f64 / u64::MAX as f64) < rate
 }
 
-/// Virtual system view scan, materialized at construction from live metadata.
+/// Virtual system view scan, materialized from rows the dialect provider
+/// already produced.
+///
+/// The scan itself is provider-agnostic: materialization, session clamping and
+/// relation resolution belong to the linked [`SysViewProviderSpi`].
 pub struct SysScanExec {
   out_ty: Vec<SqlType>,
   row_li: Vec<DataRow>,
@@ -1506,22 +1532,12 @@ pub struct SysScanExec {
 }
 
 impl SysScanExec {
-  /// Materializes one virtual relation.
-  pub fn new<S: MetaSource>(
-    oid: u32,
-    source: &S,
-    ctx: &SysContext,
-    lookup: Lookup,
+  /// Wraps materialized rows of one virtual relation.
+  pub fn new<P: SysViewProviderSpi>(
+    _oid: u32,
+    row_li: Vec<DataRow>,
     out_ty: Vec<SqlType>,
   ) -> Result<Self> {
-    let spec = relation_by_oid(oid)
-      .ok_or_else(|| Error::SysView(AnyDbSysviewError::UnknownRelation(oid.to_string())))?;
-    let mut scan = VirtualSysTableScan::new(spec, source, ctx, lookup);
-    let row_li = scan
-      .collect()
-      .into_iter()
-      .map(|row| row.into_iter().map(sys_value).collect())
-      .collect();
     Ok(Self {
       out_ty,
       row_li,
@@ -1529,21 +1545,22 @@ impl SysScanExec {
     })
   }
 
-  /// Builds a billing-view scan and clamps non-superusers to their own rows.
-  pub fn billing<S: MetaSource>(
+  /// Wraps materialized rows of a billing view, rejecting other relations.
+  pub fn billing<P: SysViewProviderSpi>(
     oid: u32,
-    source: &S,
-    ctx: &SysContext,
+    row_li: Vec<DataRow>,
     out_ty: Vec<SqlType>,
   ) -> Result<Self> {
-    if !anydb_sysview::is_billing_view(oid) {
+    if !P::is_billing_view(oid) {
       return Err(Error::Unsupported("relation is not a billing view"));
     }
-    let lookup = Lookup::none();
-    Self::new(oid, source, ctx, lookup, out_ty)
+    Self::new::<P>(oid, row_li, out_ty)
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if self.cursor >= self.row_li.len() {
       return Ok(None);
     }
@@ -1555,20 +1572,6 @@ impl SysScanExec {
     }
     self.cursor = end;
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
-  }
-}
-
-fn sys_value(value: anydb_sysview::Value) -> OwnedDatum {
-  match value {
-    Value::Null => OwnedDatum::Null,
-    Value::Bool(value) => OwnedDatum::Bool(value),
-    Value::Int(value) => OwnedDatum::Int8(value),
-    Value::Float(value) => OwnedDatum::Float8(value),
-    Value::Text(value) => OwnedDatum::Text(value.into()),
-    Value::Numeric(value) => match value.parse::<bigdecimal::BigDecimal>() {
-      Ok(decimal) => OwnedDatum::Numeric(PgNumeric::finite(decimal)),
-      Err(_) => OwnedDatum::Text(value.into()),
-    },
   }
 }
 
@@ -1593,7 +1596,10 @@ impl ColdSegmentReader {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     if self.cursor >= self.row_li.len() {
       return Ok(None);
     }
@@ -1833,7 +1839,10 @@ impl TableScanExec {
     }
   }
 
-  pub(crate) async fn next_chunk(&mut self, ctx: &mut ExecContext) -> Result<Option<DataChunk>> {
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
     loop {
       ctx.checkpoint().await?;
       let remaining = self.pending.len();
@@ -2008,7 +2017,7 @@ impl TableScanExec {
             prepared
               .decode_slots(&self.projection, &self.filter_slot_li, &mut row)
               .map_err(Error::Store)?;
-            if !residual.holds(&row)? {
+            if !residual.matches_in(&row, ctx)? {
               continue;
             }
             prepared
@@ -2080,7 +2089,7 @@ impl TableScanExec {
             }
           }
           if let Some(residual) = &self.residual
-            && !residual.holds(&row)?
+            && !residual.matches_in(&row, ctx)?
           {
             continue;
           }
@@ -2127,7 +2136,7 @@ impl TableScanExec {
             append_sys_cols(&mut row, &self.sys_col_li, oid, start_ts, idx);
           }
           if let Some(residual) = &self.residual
-            && !residual.holds(&row)?
+            && !residual.matches_in(&row, ctx)?
           {
             continue;
           }
@@ -2207,7 +2216,7 @@ impl TableScanExec {
           full
         };
         if let Some(residual) = &self.residual
-          && !residual.holds(&row)?
+          && !residual.matches_in(&row, ctx)?
         {
           continue;
         }

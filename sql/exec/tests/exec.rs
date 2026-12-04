@@ -26,8 +26,8 @@ use anydb_kv::{
   CoprRow, CoprValue, DagPlan, KvBackend, LocalRegionCache, MockCluster, MockTiKvClient,
 };
 use anydb_kv_proto::tipb;
-use anydb_parser::{NullOrder, SortDir};
 use anydb_plan::AggFunc;
+use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::{LockStrength, LockWaitPolicy, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
 use anydb_tuple::KeyDatum;
 use hio::{

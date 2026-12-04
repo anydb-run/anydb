@@ -19,6 +19,7 @@ log = "0.4.35"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_fory.workspace = true
+anydb_sql_dialect.workspace = true
 thiserror = "2.0.21"
 
 [dev-dependencies]

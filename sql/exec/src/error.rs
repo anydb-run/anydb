@@ -58,9 +58,18 @@ pub enum Error {
   #[error(transparent)]
   AutoId(#[from] anydb_autoid::AutoIdErr),
 
-  /// A virtual system-view scan failure.
-  #[error(transparent)]
-  SysView(#[from] anydb_sysview::Error),
+  /// A virtual system-view or system function failure.
+  #[error("{message}")]
+  SysView {
+    /// SQLSTATE supplied by the dialect provider.
+    sqlstate: &'static str,
+    /// Human-readable message.
+    message: String,
+  },
+
+  /// A system relation name is not registered.
+  #[error("relation {0} does not exist")]
+  UnknownRelation(String),
 
   /// A secondary-index encoding or decoding failure.
   #[error(transparent)]
@@ -171,7 +180,8 @@ impl Error {
         _ => anydb_base::SQLSTATE_DATA_EXCEPTION,
       },
       Self::Expr(err) => err.sqlstate(),
-      Self::SysView(err) => err.sqlstate(),
+      Self::SysView { sqlstate, .. } => sqlstate,
+      Self::UnknownRelation(_) => "42P01",
       Self::Index(err) => err.sqlstate(),
       Self::AutoId(_)
       | Self::WorkMemExceeded
