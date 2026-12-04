@@ -9,6 +9,7 @@ use core::ops::Range;
 
 use anydb_base::{DatabaseId, RoleId, RoleScope, SchemaId, TableId, TenantId};
 use anydb_catalog::{DatabaseMeta, EnumTypeMeta, RoleMeta, TableMeta};
+use anydb_pg_gen::{TriggerEvent, TriggerTiming};
 use anydb_plan::{SchemaMeta, SchemaSnapshot, SequenceMeta, TableSnapshot, ViewMeta};
 use ihash::{HashMap, HashMapExt};
 
@@ -529,18 +530,18 @@ impl TriggerMeta {
 /// Projects one catalog trigger onto the deparser's descriptor.
 pub(crate) fn trigger_deparse_meta(trigger: &TriggerMeta) -> anydb_pg_gen::TriggerMeta {
   let timing = match trigger.timing {
-    'B' => anydb_pg_gen::TriggerTiming::Before,
-    'I' => anydb_pg_gen::TriggerTiming::InsteadOf,
-    _ => anydb_pg_gen::TriggerTiming::After,
+    'B' => TriggerTiming::Before,
+    'I' => TriggerTiming::InsteadOf,
+    _ => TriggerTiming::After,
   };
   let event_li = trigger
     .event_li
     .iter()
     .filter_map(|event| match event {
-      'I' => Some(anydb_pg_gen::TriggerEvent::Insert),
-      'U' => Some(anydb_pg_gen::TriggerEvent::Update),
-      'D' => Some(anydb_pg_gen::TriggerEvent::Delete),
-      'T' => Some(anydb_pg_gen::TriggerEvent::Truncate),
+      'I' => Some(TriggerEvent::Insert),
+      'U' => Some(TriggerEvent::Update),
+      'D' => Some(TriggerEvent::Delete),
+      'T' => Some(TriggerEvent::Truncate),
       _ => None,
     })
     .collect();

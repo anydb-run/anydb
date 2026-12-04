@@ -1,6 +1,6 @@
 //! PostgreSQL 19 system function evaluation.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutCeiling};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_err::OidMap;
 use anydb_plan::SchemaSnapshot;
@@ -574,7 +574,7 @@ fn pg_get_userbyid_resolves_catalog_roles() {
     tenant_id: TenantId::new(1),
     pg_oid: 1_010,
     name: "alice".into(),
-    scope: anydb_base::RoleScope::DatabaseScoped,
+    scope: RoleScope::DatabaseScoped,
     allowed_db_id: Some(DatabaseId::new(1)),
     can_login: true,
     can_create_db: false,
@@ -584,7 +584,7 @@ fn pg_get_userbyid_resolves_catalog_roles() {
     conn_limit: -1,
     valid_until_us: None,
     scram_verifier: None,
-    timeout_ceiling: anydb_base::TimeoutCeiling::default(),
+    timeout_ceiling: TimeoutCeiling::default(),
   }]);
   let mut eval = SysFuncEval::new(&ctx, &source);
   assert_eq!(
