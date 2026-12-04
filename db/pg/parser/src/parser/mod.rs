@@ -29,6 +29,14 @@ mod util;
 /// inside the default 2 MiB test-thread stack instead of overflowing it.
 const MAX_DEPTH: u16 = 192;
 
+/// Stack bytes one parse may consume below its entry frame.
+///
+/// The syntactic depth count alone cannot bound the stack: a nested function
+/// call costs several times the frames of a parenthesized sub-select. The
+/// parser therefore also checks how far its stack pointer has moved and
+/// rejects the statement before the default 2 MiB thread stack is exhausted.
+const MAX_PARSE_STACK: usize = 1024 * 1024;
+
 /// `OR` precedence.
 const BP_OR: u8 = 1;
 /// `AND` precedence.
@@ -111,6 +119,8 @@ pub(crate) struct Parser<'a> {
   depth: u16,
   last_end: u32,
   allow_extra_on: bool,
+  /// Approximate address of the caller's stack frame at parser entry.
+  stack_base: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -118,6 +128,8 @@ impl<'a> Parser<'a> {
   fn new(src: &'a str) -> Result<Self> {
     let mut lexer = Lexer::new(src);
     let cur = lexer.next_token()?;
+    let anchor = 0u8;
+    let stack_base = core::ptr::addr_of!(anchor) as usize;
     Ok(Self {
       src,
       arena: AstArena::new(),
@@ -127,6 +139,7 @@ impl<'a> Parser<'a> {
       depth: 0,
       last_end: 0,
       allow_extra_on: true,
+      stack_base,
     })
   }
 
@@ -227,8 +240,9 @@ impl<'a> Parser<'a> {
     Span(start, self.last_end)
   }
 
-  /// Runs `f` under the nesting-depth limit.
+  /// Runs `f` under the nesting-depth and stack-budget limits.
   pub(crate) fn guard<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    self.check_stack()?;
     self.depth += 1;
     if self.depth > MAX_DEPTH {
       self.depth -= 1;
@@ -237,6 +251,17 @@ impl<'a> Parser<'a> {
     let out = f(self);
     self.depth -= 1;
     out
+  }
+
+  /// Rejects recursion that would exhaust the reserved parser stack budget.
+  #[inline]
+  fn check_stack(&self) -> Result<()> {
+    let anchor = 0u8;
+    let here = core::ptr::addr_of!(anchor) as usize;
+    if self.stack_base.abs_diff(here) > MAX_PARSE_STACK {
+      return Err(Error::depth(self.src, self.cur.span.start() as usize));
+    }
+    Ok(())
   }
 
   /// Parses a column-like identifier, accepting unreserved and column keywords.

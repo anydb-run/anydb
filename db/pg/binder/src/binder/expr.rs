@@ -59,6 +59,7 @@ pub(crate) static OPERATOR_MAP: phf::Map<&'static str, OperatorSpec> = phf_map! 
 impl<C: CatalogView> Binder<'_, C> {
   /// Binds one AST expression.
   pub(crate) fn bind_expr(&mut self, arena: &AstArena<'_>, id: ExprAstId) -> Result<ExprId> {
+    self.check_stack()?;
     match arena.expr(id) {
       Expr::ColumnRef { field_li, .. } => self.bind_column_ref(arena, *field_li),
       Expr::Literal { lit, .. } => self.bind_literal(lit),

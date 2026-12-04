@@ -50,6 +50,7 @@ impl<C: CatalogView> Binder<'_, C> {
     arena: &AstArena<'_>,
     stmt_id: StmtId,
   ) -> Result<QueryOut> {
+    self.check_stack()?;
     // A subquery has its own `excluded` namespace, so the restriction only
     // applies to the `RETURNING` list that encloses it.
     let saved = self.deny_excluded;
@@ -335,6 +336,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   fn bind_set_node(&mut self, arena: &AstArena<'_>, node_id: NodeId) -> Result<BodyOut> {
+    self.check_stack()?;
     match arena.node(node_id) {
       Node::SetExpr(SetExpr::Select(core)) => self.bind_select_core(arena, core, NodeList::EMPTY),
       Node::SetExpr(SetExpr::SetOp {
@@ -1369,7 +1371,7 @@ impl<C: CatalogView> Binder<'_, C> {
     };
     let mut out = self.bind_from_node(arena, first)?;
     for &node_id in &slice[1..] {
-      let lateral = from_node_is_lateral(arena, node_id);
+      let lateral = from_is_lateral(arena, node_id);
       if lateral {
         self.push_scope(Scope {
           col_li: out.col_li.clone(),
@@ -1391,6 +1393,7 @@ impl<C: CatalogView> Binder<'_, C> {
     arena: &AstArena<'_>,
     node_id: NodeId,
   ) -> Result<FromOut> {
+    self.check_stack()?;
     match arena.node(node_id) {
       Node::From(item) => self.bind_from_item(arena, item),
       Node::Join(join) => self.bind_join(arena, join),
@@ -2454,22 +2457,27 @@ fn is_union_body(arena: &AstArena<'_>, stmt_id: StmtId) -> bool {
   )
 }
 
-fn from_node_is_lateral(arena: &AstArena<'_>, node_id: NodeId) -> bool {
-  match arena.node(node_id) {
-    Node::From(item) => item.lateral,
-    Node::Join(join) => {
-      from_node_is_lateral(arena, join.left) || from_node_is_lateral(arena, join.right)
-    }
-    _ => false,
-  }
-}
-
+/// Whether a FROM subtree contains a `LATERAL` source.
+///
+/// The walk is iterative so a flat join chain cannot overflow the stack before
+/// `bind_from_node` reaches its own recursion guard.
 fn from_is_lateral(arena: &AstArena<'_>, node_id: NodeId) -> bool {
-  match arena.node(node_id) {
-    Node::From(item) => item.lateral,
-    Node::Join(join) => from_is_lateral(arena, join.left) || from_is_lateral(arena, join.right),
-    _ => false,
+  let mut pending_li = vec![node_id];
+  while let Some(id) = pending_li.pop() {
+    match arena.node(id) {
+      Node::From(item) => {
+        if item.lateral {
+          return true;
+        }
+      }
+      Node::Join(join) => {
+        pending_li.push(join.left);
+        pending_li.push(join.right);
+      }
+      _ => {}
+    }
   }
+  false
 }
 
 fn star_qualifier<'p>(arena: &'p AstArena<'_>, expr: ExprAstId) -> Option<Option<&'p str>> {

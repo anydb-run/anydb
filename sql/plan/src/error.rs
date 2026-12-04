@@ -38,6 +38,8 @@ pub const SQLSTATE_SYNTAX_ERROR: &str = "42601";
 pub const SQLSTATE_UNDEFINED_DATABASE: &str = "3D000";
 /// `internal_error`.
 pub const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
+/// `program_limit_exceeded`.
+pub const SQLSTATE_PROGRAM_LIMIT_EXCEEDED: &str = "54001";
 
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = CoreResult<T, Error>;
@@ -228,6 +230,10 @@ pub enum Error {
   /// A binder invariant was violated.
   #[error("internal binder invariant: {0}")]
   Internal(&'static str),
+
+  /// Recursive binding exceeded the stack budget reserved for the session.
+  #[error("stack depth limit exceeded")]
+  StackDepthExceeded,
 }
 
 impl Error {
@@ -270,6 +276,7 @@ impl Error {
       Self::ConstraintNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
       Self::DuplicateAlias { .. } => SQLSTATE_DUPLICATE_ALIAS,
       Self::InvalidPlan(_) | Self::Internal(_) => SQLSTATE_INTERNAL_ERROR,
+      Self::StackDepthExceeded => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
     }
   }
 

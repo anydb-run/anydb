@@ -134,6 +134,15 @@ pub(crate) struct RelationRef {
 /// Upper bound on parameter slots, matching PostgreSQL's protocol limit.
 const MAX_PARAM: u32 = 65_535;
 
+/// Stack bytes a single binding may consume below its entry frame.
+///
+/// Recursive binding of expressions, subqueries and set operations grows with
+/// the AST rather than the parser's syntactic depth, so a flat statement can
+/// still nest thousands of operator nodes. PostgreSQL guards this with
+/// `max_stack_depth`; the binder mirrors it with a fixed budget that leaves
+/// half of the default 2 MiB session stack for diagnostics and unwinding.
+const MAX_BIND_STACK: usize = 1024 * 1024;
+
 /// Semantic binder over one catalog view.
 pub struct Binder<'c, C: CatalogView> {
   catalog: &'c C,
@@ -153,11 +162,15 @@ pub struct Binder<'c, C: CatalogView> {
   uses_outer: bool,
   /// Reject `excluded.*` references, which `RETURNING` may not use.
   deny_excluded: bool,
+  /// Approximate address of the caller's stack frame at binder entry.
+  stack_base: usize,
 }
 
 impl<'c, C: CatalogView> Binder<'c, C> {
   /// Creates a binder pinned to one catalog, database and role.
   pub fn new(catalog: &'c C, ctx: BindContext, role: RoleContext) -> Self {
+    let anchor = 0u8;
+    let stack_base = core::ptr::addr_of!(anchor) as usize;
     Self {
       catalog,
       ctx,
@@ -173,7 +186,19 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       query_level: 0,
       uses_outer: false,
       deny_excluded: false,
+      stack_base,
     }
+  }
+
+  /// Rejects recursion that would exhaust the reserved binder stack budget.
+  #[inline]
+  fn check_stack(&self) -> Result<()> {
+    let anchor = 0u8;
+    let here = core::ptr::addr_of!(anchor) as usize;
+    if self.stack_base.abs_diff(here) > MAX_BIND_STACK {
+      return Err(Error::StackDepthExceeded);
+    }
+    Ok(())
   }
 
   /// Binds one statement and returns the owned flat plan.
