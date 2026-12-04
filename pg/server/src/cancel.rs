@@ -22,7 +22,7 @@ use ihash::HashMap;
 pub struct CancelCfg {
   /// Router shared with the listener.
   pub hub: CancelHub,
-  /// Inbox drained by [`cancel_pump`].
+  /// Inbox drained by the core cancel pump.
   pub port: CancelPort,
   /// Index of the core that owns this inbox.
   pub core: usize,

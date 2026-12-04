@@ -21,7 +21,8 @@ pub use cancel::{
 };
 pub use error::{Error, Result};
 pub use idle::{
-  DeepOverlay, IdleConnPool, IdleResume, IdleSlot, IdleSweep, IdleTake, IdleWake, unix_now_ms,
+  DeepOverlay, IDLE_SLOT_META_BYTE, IDLE_SLOT_META_LIMIT_BYTE, IdleConnPool, IdleResume, IdleSlot,
+  IdleSweep, IdleTake, IdleWake, unix_now_ms,
 };
 pub use listener::{ListenerCfg, NetListener};
 pub use server::{CoreCfg, CoreHook, CoreServer, CoreStat, NoHook};

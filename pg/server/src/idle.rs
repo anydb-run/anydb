@@ -17,7 +17,10 @@ use crate::{
 };
 
 /// Initial capacity when encoding a non-empty PostgreSQL session overlay.
-const DEEP_MIN_LEN: usize = 256;
+///
+/// The encoder starts from one page-sized scratch block and shrinks the result
+/// to its encoded length before the overlay is parked.
+pub const OVERLAY_INITIAL_CAPACITY: usize = 256;
 /// Serialized overlay flag: section present.
 const SECTION_PRESENT: u8 = 1;
 
@@ -77,9 +80,13 @@ impl IdleSessionSpi for PgIdleSession {
       self.prep = None;
       return None;
     }
-    let mut payload = Vec::with_capacity(DEEP_MIN_LEN);
+    let mut payload = Vec::with_capacity(OVERLAY_INITIAL_CAPACITY);
     encode_guc(&mut payload, self.guc.as_deref());
     encode_prep(&mut payload, self.prep.as_deref());
+    // A typical session overlay encodes to a few dozen bytes. Drop the
+    // scratch capacity so a million parked connections retain only the bytes
+    // they actually use instead of one page each.
+    payload.shrink_to_fit();
     self.guc = None;
     self.prep = None;
     Some(DehydratedOverlay {

@@ -10,7 +10,7 @@ use anydb_net::{
   ListenerCfg, NetConn, NetListener, unix_now_ms,
 };
 use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt, page_byte},
   net::current_net_core,
   sync::AbortSource,
   tcp::TcpStream,
@@ -146,6 +146,68 @@ async fn tier0_to_tier1_park_and_resume() -> io::Result<()> {
     let (res, buf) = stream.read(vec![0u8; 4]).await;
     let n = res?;
     assert_eq!(&buf[..n], b"ping");
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn park_shrinks_hot_overlay_and_deep_sleep_uses_one_page() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let now = unix_now_ms().max(1000);
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    // A protocol encoder may reserve a large scratch block for a tiny payload.
+    let mut payload = Vec::with_capacity(64 * 1024);
+    payload.extend_from_slice(b"tiny");
+    idle_pool
+      .park(IdleParkReq {
+        id: 303,
+        io: transport.io,
+        tls: IdleTls::from_parts(mode, transport.tls),
+        abort: abort.token(),
+        session: MockSession::with_overlay(now + 60_000, 3, payload),
+        deep_at_ms: now,
+      })
+      .map_err(io::Error::other)?;
+    assert_eq!(
+      idle_pool.overlay_byte(),
+      4,
+      "tier 1 must retain only the encoded bytes"
+    );
+
+    let sweep = idle_pool.sweep(now + 1);
+    assert!(sweep.first_err.is_none());
+    assert!(sweep.resumed_li.is_empty());
+    assert_eq!(
+      idle_pool.overlay_byte(),
+      page_byte(),
+      "tier 2A must retain one payload page"
+    );
+    assert_eq!(idle_pool.len(), 1);
+    Ok(())
+  };
+
+  let client = async move {
+    let _stream = TcpStream::connect(current_net_core(), addr).await?;
+    sleep(Duration::from_millis(20)).await;
     Ok(())
   };
 

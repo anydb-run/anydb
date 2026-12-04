@@ -128,13 +128,38 @@ pub struct IdleSlot<S> {
   pub deep_at_ms: u64,
 }
 
-const _: () = assert!(size_of::<IdleSlot<()>>() <= 112);
+/// Hard ceiling for the fixed per-connection slot metadata of Tier 1.
+pub const IDLE_SLOT_META_LIMIT_BYTE: usize = 112;
+
+/// Fixed metadata bytes of one parked slot, excluding the protocol session `S`.
+///
+/// The Tier 1 slot and the Tier 2A handle share this fixed footprint; the
+/// protocol payload is counted separately so every engine meets the same
+/// 112-byte metadata ceiling.
+pub const IDLE_SLOT_META_BYTE: usize = size_of::<IdleSlot<()>>();
+
+const _: () = assert!(IDLE_SLOT_META_BYTE <= IDLE_SLOT_META_LIMIT_BYTE);
 
 impl<S> IdleSlot<S> {
   /// Returns the caller-assigned connection identifier.
   #[inline]
   pub const fn id(&self) -> u64 {
     self.id
+  }
+
+  /// Resident bytes retained by the Tier 1 hot payload or the Tier 2A arena.
+  ///
+  /// Tier 1 reports the exact payload capacity. Tier 2A reports the page
+  /// granule that still holds encoded bytes; the deep-sleep transition returns
+  /// the arena's unused trailing pages to the kernel, so they do not count here
+  /// even though the virtual mapping stays addressable.
+  #[inline]
+  pub fn overlay_byte(&self) -> usize {
+    match &self.overlay {
+      IdleOverlayState::None => 0,
+      IdleOverlayState::Hot(overlay) => overlay.payload.capacity(),
+      IdleOverlayState::Deep(deep) => deep.len.max(1).next_multiple_of(page_byte()),
+    }
   }
 
   /// Archives Tier 1 overlay into Tier 2A cold [`PageArena`] and frees hot `Vec<u8>`.
@@ -344,7 +369,11 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     let overlay = req
       .session
       .dehydrate_overlay()
-      .map_or(IdleOverlayState::None, |overlay| {
+      .map_or(IdleOverlayState::None, |mut overlay| {
+        // Protocol encoders reserve a fixed scratch capacity. A parked
+        // connection must retain only the bytes it actually uses, otherwise a
+        // million tiny overlays each pin an oversized heap block.
+        overlay.payload.shrink_to_fit();
         IdleOverlayState::Hot(Box::new(overlay))
       });
     let slot = IdleSlot {
@@ -515,6 +544,20 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   #[inline]
   pub fn is_empty(&self) -> bool {
     self.key_li.is_empty()
+  }
+
+  /// Resident bytes retained by every parked overlay.
+  ///
+  /// Tier 1 reports the hot payload capacity, which is shrunk to the encoded
+  /// length at park time; Tier 2A reports the cold payload page granule. This
+  /// is the retention figure the high-scale dehydration test asserts.
+  pub fn overlay_byte(&self) -> usize {
+    self
+      .key_li
+      .iter()
+      .filter_map(|key| self.set.get(*key))
+      .map(IdleSlot::overlay_byte)
+      .sum()
   }
 
   /// Releases empty slab and wake pages after a burst of disconnections.

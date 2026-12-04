@@ -5,10 +5,15 @@ mod support;
 use core::cell::Cell;
 use std::{rc::Rc, time::Duration};
 
-use anydb_pg_net::Shutdown;
-use anydb_pg_server::{Server, SessionOpenSpi};
-use anydb_pg_spi::{PgResult, SessionAuth};
-use hio::time::sleep;
+use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_engine_spi::IdleSessionSpi;
+use anydb_pg_net::{Shutdown, StreamCfg};
+use anydb_pg_server::{
+  CancelSecret, OVERLAY_INITIAL_CAPACITY, PgIdleSession, Server, SessionOpenSpi,
+};
+use anydb_pg_spi::{GucDelta, GucSetting, PgResult, SessionAuth};
+use hio::{buf::BufPool, time::sleep};
+use hipstr::LocalHipStr;
 use support::{
   Client, MockAuth, MockRepl, MockSession, PASSWORD, USER, bind, cfg, expect_command, expect_ready,
   expect_tag, expect_value,
@@ -32,6 +37,67 @@ impl SessionOpenSpi for CountingOpen {
   async fn open_repl(&mut self, _auth: &SessionAuth) -> PgResult<Self::Repl> {
     Ok(MockRepl)
   }
+}
+
+/// Authentication facts for a manually constructed idle session.
+fn idle_auth() -> SessionAuth {
+  SessionAuth {
+    tenant_id: TenantId::new(1),
+    tenant_name: LocalHipStr::from("tenant-a"),
+    db_id: DatabaseId::new(1),
+    db_name: LocalHipStr::from("db-a"),
+    role_id: RoleId::new(1),
+    role_name: LocalHipStr::from("role-a"),
+    scope: RoleScope::DatabaseScoped,
+    is_superuser: false,
+    bypass_rls: false,
+    can_replicate: false,
+    require_tls: false,
+    tenant_ceiling: TimeoutCeiling::default(),
+    db_ceiling: TimeoutCeiling::default(),
+    role_ceiling: TimeoutCeiling::default(),
+  }
+}
+
+#[test]
+fn dehydration_releases_encoder_scratch_capacity() {
+  let mut session = PgIdleSession {
+    pid: 11,
+    conn_epoch: 11,
+    proto_ver: 0x0003_0000,
+    replication: false,
+    secret: CancelSecret::Mac([7; 4]),
+    auth: Box::new(idle_auth()),
+    guc: Some(Box::new(GucDelta {
+      setting_li: vec![GucSetting {
+        key: String::from("anydb.on_conflict_defer_autoid"),
+        val: String::from("off"),
+      }],
+    })),
+    prep: None,
+    peer: None,
+    cfg: StreamCfg::default(),
+    pool: Rc::new(BufPool::new()),
+    idle_deadline_ms: 0,
+  };
+
+  let overlay = session.dehydrate_overlay().expect("overlay");
+  assert!(session.guc.is_none(), "the hot GUC box must be released");
+  assert!(session.prep.is_none(), "the hot prep box must be released");
+  assert_eq!(overlay.epoch, 11);
+  assert!(!overlay.payload.is_empty());
+  assert!(
+    overlay.payload.capacity() < OVERLAY_INITIAL_CAPACITY,
+    "scratch capacity {} must shrink below {}",
+    overlay.payload.capacity(),
+    OVERLAY_INITIAL_CAPACITY
+  );
+
+  session.rehydrate_overlay(overlay).expect("rehydrate");
+  let guc = session.guc.as_deref().expect("restored guc");
+  assert_eq!(guc.setting_li.len(), 1);
+  assert_eq!(guc.setting_li[0].key, "anydb.on_conflict_defer_autoid");
+  assert_eq!(guc.setting_li[0].val, "off");
 }
 
 #[hio::test]

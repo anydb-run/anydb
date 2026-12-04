@@ -44,8 +44,10 @@ mod timeout;
 
 pub use anydb_pg_net::TlsMode;
 pub use cancel::CancelCfg;
+#[doc(hidden)]
+pub use cancel::CancelSecret;
 pub use error::{Error, Result};
-pub use idle::IdleConn;
+pub use idle::{IdleConn, OVERLAY_INITIAL_CAPACITY, PgIdleSession};
 #[doc(hidden)]
 pub use query::{PrepEntry, PrepTable};
 #[doc(hidden)]
