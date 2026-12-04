@@ -1,6 +1,8 @@
 //! Allocation gate: steady-state wire dispatch, frame encoding and the inline
 //! idle scratch buffer stay off the heap.
 
+mod support;
+
 use core::{
   alloc::{GlobalAlloc, Layout},
   cell::{Cell, RefCell},
@@ -8,15 +10,22 @@ use core::{
 };
 use std::{alloc::System, borrow::Cow, io, net::Ipv4Addr, rc::Rc};
 
-use anydb_base::{Error as BaseError, Oid, SqlType};
+use anydb_base::{Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg};
 use anydb_engine_spi::{
   DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, InlineOutcome,
   ProtocolServerSpi, RawConn, RunOutcome,
 };
 use anydb_net::{CoreCfg, CoreServer, IdleTls, ListenerCfg, NetListener, ResumedConn};
-use anydb_pg_net::Shutdown;
-use anydb_pg_proto::{BeMessage, DataRowFieldList, FieldDescription, FormatCode};
-use anydb_pg_server::{PrepTable, WireScratch, prep_upsert};
+use anydb_pg_net::{Incoming, Shutdown};
+use anydb_pg_proto::{
+  BeMessage, BindMessage, DataRowFieldList, DescribeMessage, ExecuteMessage, FeMessage,
+  FieldDescription, FormatCode, PROTOCOL_VERSION_3, ParseMessage, StatementOrPortal,
+};
+use anydb_pg_server::{ActiveSession, PrepTable, WireScratch, prep_upsert};
+use anydb_pg_spi::{
+  AuthLookupSpi, ExecOutput, GucDelta, LoginReq, PgResult, RowBatch, SessionAuth, SqlSessionSpi,
+  StmtDescription, TxnState,
+};
 use hio::{
   buf::{AsyncReadRent, WriteRentExt},
   net::current_net_core,
@@ -153,6 +162,256 @@ fn steady_state_dispatch_and_encoding_do_not_allocate() {
     alloc_cnt, 0,
     "steady-state dispatch and encoding allocated {alloc_cnt} times"
   );
+}
+
+/// Pauses allocation counting while a mock builds the batch it returns.
+///
+/// `SqlSessionSpi` hands result batches over by value, so a mock executor
+/// necessarily allocates its own vectors; the gate measures everything the
+/// server does around those batches, not the executor's result ownership.
+struct AllocPause {
+  /// Whether the counter was armed before the pause.
+  armed: bool,
+}
+
+impl AllocPause {
+  /// Silences the counter for the lifetime of the guard.
+  fn new() -> Self {
+    let armed = ARMED.with(Cell::get);
+    if armed {
+      ARMED.with(|cell| cell.set(false));
+    }
+    Self { armed }
+  }
+}
+
+impl Drop for AllocPause {
+  fn drop(&mut self) {
+    if self.armed {
+      ARMED.with(|cell| cell.set(true));
+    }
+  }
+}
+
+/// Executor of the active-session gate.
+struct GateSession;
+
+impl SqlSessionSpi for GateSession {
+  fn txn_status(&self) -> TxnState {
+    TxnState::Idle
+  }
+
+  async fn execute_simple<'s>(
+    &'s mut self,
+    _sql: &str,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> PgResult<Vec<ExecOutput<'s>>> {
+    Ok(Vec::new())
+  }
+
+  async fn parse(&mut self, _name: &str, _sql: &str, _param_oid_li: &[u32]) -> PgResult<()> {
+    Ok(())
+  }
+
+  async fn bind(
+    &mut self,
+    _portal: &str,
+    _stmt: &str,
+    _param_format_li: &[i16],
+    _param_val_li: &[Option<Vec<u8>>],
+    _result_format_li: &[i16],
+  ) -> PgResult<()> {
+    Ok(())
+  }
+
+  async fn describe_stmt<'s>(&'s self, _stmt: &str) -> PgResult<StmtDescription<'s>> {
+    Ok((Vec::new(), Vec::new()))
+  }
+
+  async fn describe_portal<'s>(&'s self, _portal: &str) -> PgResult<Vec<FieldDescription<'s>>> {
+    let _pause = AllocPause::new();
+    Ok(vec![FieldDescription::new(
+      "id",
+      SqlType::Int4,
+      FormatCode::Binary,
+    )])
+  }
+
+  async fn execute_portal<'s>(
+    &'s mut self,
+    _portal: &str,
+    _max_row: u32,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> PgResult<ExecOutput<'s>> {
+    let _pause = AllocPause::new();
+    Ok(ExecOutput::RowSet(RowBatch {
+      col_li: vec![FieldDescription::new(
+        "id",
+        SqlType::Int4,
+        FormatCode::Binary,
+      )],
+      row_li: vec![Cow::Owned(vec![Some(&b"\0\0\0\x07"[..])])],
+      cmd_tag: "SELECT 1".to_owned(),
+      suspended: false,
+    }))
+  }
+
+  async fn close_stmt(&mut self, _stmt: &str) -> PgResult<()> {
+    Ok(())
+  }
+
+  async fn close_portal(&mut self, _portal: &str) -> PgResult<()> {
+    Ok(())
+  }
+
+  async fn set_guc(&mut self, _key: &str, _val: &str) -> PgResult<()> {
+    Ok(())
+  }
+
+  fn get_guc(&self, _key: &str) -> Option<String> {
+    None
+  }
+
+  fn timeout_cfg(&self) -> TimeoutCfg {
+    TimeoutCfg::default()
+  }
+
+  async fn abort_and_rollback(&mut self) -> PgResult<()> {
+    Ok(())
+  }
+
+  fn session_epoch(&self) -> u64 {
+    0
+  }
+
+  fn guc_delta(&self) -> GucDelta {
+    GucDelta::default()
+  }
+
+  async fn restore_guc_delta(&mut self, _delta: &GucDelta) -> PgResult<()> {
+    Ok(())
+  }
+}
+
+/// Statement name shared by the warm-up and the measured pipeline.
+const GATE_STMT: &str = "gate_stmt";
+/// Portal name shared by the warm-up and the measured pipeline.
+const GATE_PORTAL: &str = "gate_portal";
+/// SQL text prepared once and re-parsed in steady state.
+const GATE_SQL: &str = "SELECT id FROM gate_table";
+
+/// Dispatches one extended-query pipeline through the session state machine.
+async fn gate_dispatch(
+  session: &mut ActiveSession<GateSession, support::MockRepl>,
+  frame_li: &[(u8, Vec<u8>)],
+) {
+  for (tag, body) in frame_li {
+    assert!(!session.dispatch_frame(*tag, body).await.expect("dispatch"));
+  }
+}
+
+/// Encodes the extended-query pipeline as `(tag, body)` pairs without the
+/// leading tag and length fields.
+fn gate_frame_li() -> Vec<(u8, Vec<u8>)> {
+  let raw_li = [
+    support::fe(&FeMessage::Parse(ParseMessage {
+      statement: GATE_STMT,
+      query: GATE_SQL,
+      param_oid_li: Vec::new().into(),
+    })),
+    support::fe(&FeMessage::Bind(BindMessage {
+      portal: GATE_PORTAL,
+      statement: GATE_STMT,
+      param_format_li: Vec::new().into(),
+      param_li: Vec::new().into(),
+      result_format_li: Vec::new().into(),
+    })),
+    support::fe(&FeMessage::Describe(DescribeMessage {
+      target: StatementOrPortal::Portal,
+      name: GATE_PORTAL,
+    })),
+    support::fe(&FeMessage::Execute(ExecuteMessage {
+      portal: GATE_PORTAL,
+      max_row: 0,
+    })),
+    support::fe(&FeMessage::Sync),
+  ];
+  raw_li
+    .into_iter()
+    .map(|raw| (raw[0], raw[5..].to_vec()))
+    .collect()
+}
+
+#[hio::test]
+async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
+  let listener = support::bind(&support::cfg(false), None)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+  let mut client = support::Client::dial(addr).await?;
+  client
+    .startup(
+      &[("user", support::USER)],
+      u32::try_from(PROTOCOL_VERSION_3).expect("protocol version"),
+    )
+    .await?;
+  let Incoming::Conn(conn) = listener.accept().await.map_err(io::Error::other)? else {
+    panic!("expected a startup connection");
+  };
+  let mut conn = *conn;
+  {
+    let _startup = conn.read_startup().await.map_err(io::Error::other)?;
+  }
+
+  let mut auth = support::MockAuth::new();
+  let lookup = auth
+    .lookup(&LoginReq {
+      role_name: support::USER,
+      database_name: support::DATABASE,
+      tenant_hint: Some(support::TENANT),
+      sni_host: None,
+      is_tls: false,
+      default_tenant: None,
+    })
+    .await
+    .expect("login metadata");
+  let session_auth = SessionAuth::new(&lookup);
+  let mut session =
+    ActiveSession::<GateSession, support::MockRepl>::for_gate(conn, session_auth, GateSession);
+  let frame_li = gate_frame_li();
+
+  // Warm the session scratch, the prepared table and the channel write buffer.
+  for _ in 0..4 {
+    gate_dispatch(&mut session, &frame_li).await;
+    session.flush().await.expect("warm flush");
+  }
+  for _ in 0..4 {
+    let mut frame = client.frame().await?;
+    while frame.tag() != b'Z' {
+      frame = client.frame().await?;
+    }
+  }
+
+  let mut alloc_cnt = 0;
+  for _ in 0..8 {
+    let base = arm();
+    gate_dispatch(&mut session, &frame_li).await;
+    alloc_cnt += disarm(base);
+    session.flush().await.expect("flush");
+  }
+  assert_eq!(
+    alloc_cnt, 0,
+    "steady-state extended query allocated {alloc_cnt} times"
+  );
+
+  let expected = *b"12TDCZ";
+  for _ in 0..8 {
+    for tag in expected {
+      let frame = client.frame().await?;
+      assert_eq!(frame.tag(), tag, "unexpected extended-query response");
+    }
+  }
+  Ok(())
 }
 
 /// Parked protocol state of the inline mock.

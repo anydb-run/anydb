@@ -8,7 +8,10 @@ use std::{rc::Rc, time::Duration};
 use anydb_pg_net::{Shutdown, TlsMode};
 use anydb_pg_proto::{ClientExchange, FeMessage, SaslInitialResponse, SaslResponse};
 use anydb_pg_server::Server;
-use hio::time::sleep;
+use hio::{
+  join,
+  time::{sleep, timeout},
+};
 use support::{
   AuthProbe, Client, MockAuth, MockOpen, PASSWORD, TENANT, USER, bind, cfg, error_response,
   expect_command, expect_ready, expect_row_description, expect_tag, expect_value, serve_one,
@@ -407,4 +410,52 @@ async fn expired_valid_until_is_28p01() {
     assert_eq!(error_response(&error).sqlstate.as_str(), "28P01");
   };
   hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn slow_scram_handshake_does_not_stall_another_login() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server_task = async move {
+    server
+      .run(listener, server_stop, MockOpen)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client_task = async move {
+    // Park the first login after the SASL challenge.
+    let mut slow = Client::dial(addr).await.expect("dial slow");
+    slow
+      .startup(&[("user", USER)], 0x0003_0000)
+      .await
+      .expect("slow startup");
+    let challenge = slow.frame().await.expect("sasl challenge");
+    assert_eq!(challenge.tag(), b'R');
+    assert_eq!(&challenge.body()[..4], 10_i32.to_be_bytes());
+
+    // The slow client owns no shared catalog or executor slot, so the second
+    // login must finish long before the ten-second startup deadline.
+    let mut fast = Client::dial(addr).await.expect("dial fast");
+    timeout(
+      Duration::from_secs(2),
+      fast.login(USER, PASSWORD, 0x0003_0000),
+    )
+    .await
+    .expect("second login must not wait for the slow handshake")
+    .expect("second login");
+    fast.query("SELECT 1").await.expect("query");
+    assert_eq!(expect_tag(&mut fast, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut fast).await, "1");
+    assert_eq!(expect_command(&mut fast).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut fast).await, b'I');
+    client_stop.trigger();
+  };
+  timeout(Duration::from_secs(20), join(server_task, client_task))
+    .await
+    .expect("server and clients finish");
 }

@@ -52,5 +52,7 @@ pub use query::{PrepEntry, PrepTable};
 pub use scratch::WireScratch;
 pub use server::{Server, ServerStat, SessionOpenSpi};
 #[doc(hidden)]
+pub use session::ActiveSession;
+#[doc(hidden)]
 pub use session::prep_upsert;
 pub use startup::ServerCfg;

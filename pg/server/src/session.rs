@@ -17,7 +17,7 @@ use anydb_pg_err::{
 use anydb_pg_net::{CancelRegistry, Conn, IdleState};
 use anydb_pg_proto::{
   AuthKind, BeMessage, CopyResponse, DataRowFieldList, FeMessage, FieldDescription, FormatCode,
-  Severity, StatementOrPortal,
+  PROTOCOL_VERSION_3, Severity, StatementOrPortal,
 };
 use anydb_pg_spi::{
   ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SessionAuth, SqlSessionSpi, TxnState,
@@ -32,7 +32,7 @@ use hio::{
 use hipstr::LocalHipStr;
 
 use crate::{
-  cancel::{CancelSecret, IdleCancel, IdleCancelMap},
+  cancel::{CancelSecret, IdleCancel, IdleCancelMap, idle_cancel_map},
   encode,
   error::Result,
   guc::{self, GUC_OFF, GUC_ON, GucCmd, GucState, ON_CONFLICT_DEFER_AUTOID},
@@ -270,6 +270,57 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       read_buf: Vec::new(),
       scratch: WireScratch::new(),
     }
+  }
+
+  /// Builds a managed-read session over an already negotiated connection.
+  ///
+  /// Hidden: harness seam used by the allocation gate to drive decoded frames
+  /// directly, without the idle-park overlay owned by the core driver.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn for_gate(conn: Conn, auth: SessionAuth, session: S) -> Self {
+    Self::new(SessionSeed {
+      conn,
+      auth,
+      session,
+      repl: None,
+      pid: 1,
+      conn_epoch: 0,
+      proto_ver: PROTOCOL_VERSION_3 as u32,
+      cancel: ActiveCancel {
+        secret: CancelSecret::Mac([0; 4]),
+        token: AbortSource::new().token(),
+      },
+      registry: CancelRegistry::new(),
+      replication: false,
+      deep_idle: Duration::ZERO,
+      idle_park: false,
+      idle_park_delay: Duration::ZERO,
+      shutting_down: Rc::new(Cell::new(false)),
+      resumed: false,
+      guc: GucState::new(),
+      prep: PrepTable::default(),
+      managed_read: true,
+      idle_cancel: idle_cancel_map(),
+    })
+  }
+
+  /// Dispatches one frontend frame whose body excludes the tag and length.
+  ///
+  /// Hidden: harness seam for drivers that own framing. Returns `true` when
+  /// the session must close the connection.
+  #[doc(hidden)]
+  pub async fn dispatch_frame(&mut self, tag: u8, body: &[u8]) -> Result<bool> {
+    Ok(matches!(
+      self.handle_frame_bytes(tag, body).await?,
+      Control::Close
+    ))
+  }
+
+  /// Flushes queued backend frames to the transport.
+  #[doc(hidden)]
+  pub async fn flush(&mut self) -> Result<()> {
+    Ok(self.conn.flush().await?)
   }
 
   /// Runs the session until it dehydrates or closes.

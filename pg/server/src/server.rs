@@ -9,6 +9,7 @@ use core::{
   cell::{Cell, RefCell},
   future::Future,
   marker::PhantomData,
+  ops::{Deref, DerefMut},
   result::Result as StdResult,
   time::Duration,
 };
@@ -30,7 +31,7 @@ use anydb_pg_spi::{
   AuthLookupSpi, ConnSlotGuard, PgResult, ReplHandlerSpi, SessionAuth, SqlSessionSpi, TxnState,
 };
 use hio::{
-  sync::{AbortToken, Mutex as AsyncMutex},
+  sync::{AbortToken, Notify},
   time::timeout,
 };
 use ihash::HashMap;
@@ -65,6 +66,22 @@ pub trait SessionOpenSpi {
   fn open_repl(&mut self, auth: &SessionAuth) -> impl Future<Output = PgResult<Self::Repl>>;
 }
 
+impl<O> SessionOpenSpi for &mut O
+where
+  O: SessionOpenSpi,
+{
+  type Session = O::Session;
+  type Repl = O::Repl;
+
+  async fn open_session(&mut self, auth: &SessionAuth) -> PgResult<Self::Session> {
+    (**self).open_session(auth).await
+  }
+
+  async fn open_repl(&mut self, auth: &SessionAuth) -> PgResult<Self::Repl> {
+    (**self).open_repl(auth).await
+  }
+}
+
 /// `ParameterStatus` values in the PostgreSQL 19 startup order.
 const PARAM_BURST: [(&str, &str); 8] = [
   ("server_version", SERVER_VERSION),
@@ -91,12 +108,90 @@ const ADMIN_SHUTDOWN_MSG: &str = "terminating connection due to administrator co
 /// Live connection counts of one server core.
 pub type ServerStat = CoreStat;
 
+/// Single-core handoff of one non-`Clone` login service between handshake
+/// tasks.
+///
+/// A task takes the value for one catalog or executor call and puts it back
+/// when its guard drops, so a cancelled task can never lose the service. The
+/// `RefCell` borrow itself is confined to the take and restore statements and
+/// never spans an await point. Waiting resumes through [`Notify`], whose
+/// stored permit closes the race between a failed take and the next wait.
+struct CoreSlot<T> {
+  /// Value while no task holds it.
+  value: RefCell<Option<T>>,
+  /// Wakes one waiter when the value returns.
+  ready: Notify,
+}
+
+impl<T> CoreSlot<T> {
+  /// Wraps one service for shared use by the handshake tasks of this core.
+  #[inline]
+  const fn new(value: T) -> Self {
+    Self {
+      value: RefCell::new(Some(value)),
+      ready: Notify::new(),
+    }
+  }
+
+  /// Takes the service, waiting until the current holder returns it.
+  async fn hold(&self) -> SlotGuard<'_, T> {
+    loop {
+      let taken = { self.value.borrow_mut().take() };
+      if let Some(value) = taken {
+        return SlotGuard {
+          slot: self,
+          value: Some(value),
+        };
+      }
+      self.ready.notified().await;
+    }
+  }
+}
+
+/// Exclusive borrow of one [`CoreSlot`] value.
+struct SlotGuard<'a, T> {
+  /// Slot that owns the value while this guard is alive.
+  slot: &'a CoreSlot<T>,
+  /// Value taken from the slot.
+  value: Option<T>,
+}
+
+impl<T> Deref for SlotGuard<'_, T> {
+  type Target = T;
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self
+      .value
+      .as_ref()
+      .expect("slot guard always holds its value")
+  }
+}
+
+impl<T> DerefMut for SlotGuard<'_, T> {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    self
+      .value
+      .as_mut()
+      .expect("slot guard always holds its value")
+  }
+}
+
+impl<T> Drop for SlotGuard<'_, T> {
+  #[inline]
+  fn drop(&mut self) {
+    *self.slot.value.borrow_mut() = self.value.take();
+    self.slot.ready.notify_one();
+  }
+}
+
 /// One server core.
 pub struct Server<S, R, A> {
   /// Listener and session policy.
   cfg: ServerCfg,
   /// Login metadata resolver.
-  auth: AsyncMutex<A>,
+  auth: CoreSlot<A>,
   /// Cancel router and inbox.
   cancel: Option<CancelCfg>,
   /// Active cancel registry.
@@ -136,7 +231,7 @@ where
     let core = cancel.as_ref().map_or(0, |cancel| cancel.core);
     Ok(Self {
       cfg,
-      auth: AsyncMutex::new(auth),
+      auth: CoreSlot::new(auth),
       cancel,
       registry: CancelRegistry::new(),
       idle_cancel: idle_cancel_map(),
@@ -187,7 +282,7 @@ where
     let server = Rc::new(self);
     let handler = PgHandler {
       server: Rc::clone(&server),
-      open: AsyncMutex::new(open),
+      open: CoreSlot::new(open),
       net: net_cfg,
     };
     let hook = PgHook {
@@ -221,7 +316,8 @@ where
   where
     O: SessionOpenSpi<Session = S, Repl = R>,
   {
-    let Some(seed) = self.login_session(conn, sni_host, open).await? else {
+    let open_slot = CoreSlot::new(open);
+    let Some(seed) = self.login_session(conn, sni_host, &open_slot).await? else {
       return Ok(());
     };
     let end = ActiveSession::new(seed).run().await?;
@@ -234,7 +330,7 @@ where
     &self,
     mut conn: Conn,
     sni_host: Option<&str>,
-    open: &mut O,
+    open: &CoreSlot<O>,
   ) -> Result<Option<SessionSeed<S, R>>>
   where
     O: SessionOpenSpi<Session = S, Repl = R>,
@@ -294,19 +390,24 @@ where
 
     let default_tenant = self.cfg.default_tenant.as_deref();
     let login_req = req.login_req(default_tenant);
+    // The catalog lookup borrows the resolver only for its own future; the
+    // SCRAM exchange below runs outside every shared slot so a slow client
+    // never serializes another handshake.
     let rem = deadline.saturating_duration_since(Instant::now());
-    let lookup = {
-      let mut auth = self.auth.lock().await;
-      match timeout(rem, auth.lookup(&login_req)).await {
-        Ok(Ok(lookup)) => lookup,
-        Ok(Err(diag)) => {
-          reject(&mut conn, &diag).await?;
-          return Ok(None);
-        }
-        Err(_) => {
-          reject(&mut conn, &startup_timeout_diag()).await?;
-          return Ok(None);
-        }
+    let lookup = match timeout(rem, async {
+      let mut auth = self.auth.hold().await;
+      auth.lookup(&login_req).await
+    })
+    .await
+    {
+      Ok(Ok(lookup)) => lookup,
+      Ok(Err(diag)) => {
+        reject(&mut conn, &diag).await?;
+        return Ok(None);
+      }
+      Err(_) => {
+        reject(&mut conn, &startup_timeout_diag()).await?;
+        return Ok(None);
       }
     };
     if lookup.require_tls && !is_tls {
@@ -329,27 +430,26 @@ where
     }
 
     let rem = deadline.saturating_duration_since(Instant::now());
-    let guard = {
-      let mut auth = self.auth.lock().await;
-      match timeout(
-        rem,
-        auth.acquire_conn_slot(
+    let guard = match timeout(rem, async {
+      let mut auth = self.auth.hold().await;
+      auth
+        .acquire_conn_slot(
           lookup.tenant.tenant_id,
           lookup.database.db_id,
           lookup.role.role_id,
-        ),
-      )
-      .await
-      {
-        Ok(Ok(guard)) => guard,
-        Ok(Err(diag)) => {
-          reject(&mut conn, &diag).await?;
-          return Ok(None);
-        }
-        Err(_) => {
-          reject(&mut conn, &startup_timeout_diag()).await?;
-          return Ok(None);
-        }
+        )
+        .await
+    })
+    .await
+    {
+      Ok(Ok(guard)) => guard,
+      Ok(Err(diag)) => {
+        reject(&mut conn, &diag).await?;
+        return Ok(None);
+      }
+      Err(_) => {
+        reject(&mut conn, &startup_timeout_diag()).await?;
+        return Ok(None);
       }
     };
 
@@ -400,12 +500,24 @@ where
       }
     }
 
-    let mut session = match open.open_session(&session_auth).await {
-      Ok(session) => session,
-      Err(diag) => {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    let mut session = match timeout(rem, async {
+      let mut open = open.hold().await;
+      open.open_session(&session_auth).await
+    })
+    .await
+    {
+      Ok(Ok(session)) => session,
+      Ok(Err(diag)) => {
         self.registry.remove(pid);
         self.release_guard(guard).await;
         reject(&mut conn, &diag).await?;
+        return Ok(None);
+      }
+      Err(_) => {
+        self.registry.remove(pid);
+        self.release_guard(guard).await;
+        reject(&mut conn, &startup_timeout_diag()).await?;
         return Ok(None);
       }
     };
@@ -420,12 +532,24 @@ where
       return Ok(None);
     }
     let repl = if req.replication() {
-      match open.open_repl(&session_auth).await {
-        Ok(repl) => Some(repl),
-        Err(diag) => {
+      let rem = deadline.saturating_duration_since(Instant::now());
+      match timeout(rem, async {
+        let mut open = open.hold().await;
+        open.open_repl(&session_auth).await
+      })
+      .await
+      {
+        Ok(Ok(repl)) => Some(repl),
+        Ok(Err(diag)) => {
           self.registry.remove(pid);
           self.release_guard(guard).await;
           reject(&mut conn, &diag).await?;
+          return Ok(None);
+        }
+        Err(_) => {
+          self.registry.remove(pid);
+          self.release_guard(guard).await;
+          reject(&mut conn, &startup_timeout_diag()).await?;
           return Ok(None);
         }
       }
@@ -463,7 +587,7 @@ where
   async fn resume_session<O>(
     &self,
     resumed: NetResumedConn<PgIdleSession>,
-    open: &mut O,
+    open: &CoreSlot<O>,
   ) -> Result<SessionSeed<S, R>>
   where
     O: SessionOpenSpi<Session = S, Repl = R>,
@@ -517,7 +641,11 @@ where
       return Err(Error::State("idle session expired"));
     }
 
-    let mut exec = match open.open_session(&session_auth).await {
+    let opened = {
+      let mut open = open.hold().await;
+      open.open_session(&session_auth).await
+    };
+    let mut exec = match opened {
       Ok(exec) => exec,
       Err(diag) => {
         self.release_pid(pid).await;
@@ -544,7 +672,11 @@ where
     }
     let prep = prep.map(|table| *table).unwrap_or_default();
     let repl = if replication {
-      match open.open_repl(&session_auth).await {
+      let opened = {
+        let mut open = open.hold().await;
+        open.open_repl(&session_auth).await
+      };
+      match opened {
         Ok(repl) => Some(repl),
         Err(diag) => {
           self.release_pid(pid).await;
@@ -642,7 +774,7 @@ where
 
   /// Releases one admission slot acquired during login.
   async fn release_guard(&self, guard: ConnSlotGuard) {
-    self.auth.lock().await.release_conn_slot(guard);
+    self.auth.hold().await.release_conn_slot(guard);
   }
 
   /// Releases one connection slot and its idle cancel entry.
@@ -675,7 +807,7 @@ struct PgHandler<S, R, A, O> {
   /// Shared server state.
   server: Rc<Server<S, R, A>>,
   /// Engine-side session opener.
-  open: AsyncMutex<O>,
+  open: CoreSlot<O>,
   /// Startup negotiation tuning of the listener.
   net: NetCfg,
 }
@@ -700,10 +832,9 @@ where
       }
       Incoming::Conn(mut conn) => {
         let sni = conn.take_sni();
-        let mut open = self.open.lock().await;
         match self
           .server
-          .login_session(*conn, sni.as_deref(), &mut *open)
+          .login_session(*conn, sni.as_deref(), &self.open)
           .await
         {
           Ok(Some(seed)) => Ok(HandshakeOutcome::Conn(seed)),
@@ -736,10 +867,9 @@ where
   }
 
   async fn resume(&self, idle: NetResumedConn<Self::Idle>) -> StdResult<Self::Conn, BaseError> {
-    let mut open = self.open.lock().await;
     self
       .server
-      .resume_session(idle, &mut *open)
+      .resume_session(idle, &self.open)
       .await
       .map_err(to_base)
   }
