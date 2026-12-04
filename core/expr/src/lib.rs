@@ -8,6 +8,7 @@
 
 mod batch;
 mod cast;
+mod effect;
 mod error;
 mod eval;
 mod func;
@@ -20,6 +21,7 @@ pub use batch::{eval_batch, eval_batch_project};
 pub use cast::{
   CAST_MATRIX, CLASS_LEN, CastContext, CastKind, TypeClass, can_cast, cast_kind, type_class,
 };
+pub use effect::{EvalEffect, EvalEffectCell, eval_effect_finish, eval_effect_start};
 pub use error::{
   Error, Result, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DIVISION_BY_ZERO,
   SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_PARAMETER_VALUE,

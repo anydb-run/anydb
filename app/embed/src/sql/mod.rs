@@ -24,7 +24,7 @@ use anydb_base::{
 };
 use anydb_catalog::{BoundedLru, DatabaseMeta, TableMeta};
 use anydb_exec::UsageAccumulator;
-use anydb_expr::{EvalCtx, cast_datum};
+use anydb_expr::{EvalCtx, EvalEffect, cast_datum, eval_effect_finish, eval_effect_start};
 use anydb_fts::{
   notify::{Notification, NotifyBuffer},
   rls::Cmd as RlsCmd,
@@ -529,6 +529,19 @@ impl EmbedSqlSession {
     self.gin_pending.borrow_mut().clear();
   }
 
+  /// Stages notifications raised by `pg_notify` expression evaluation.
+  fn stage_eval_notify(&mut self, effect: &EvalEffect) -> PgResult<()> {
+    for (channel, payload) in &effect.notify_li {
+      let notification = Notification::new(channel, payload)
+        .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+      self
+        .notify_buf
+        .notify_one(notification)
+        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    }
+    Ok(())
+  }
+
   /// Notifications delivered to this session and not yet consumed.
   pub fn take_notification_li(&mut self) -> Vec<(String, String)> {
     self
@@ -731,37 +744,6 @@ impl EmbedSqlSession {
 
       if self.txn_state == TxnState::Failed {
         return Err(failed_txn_diag());
-      }
-
-      if let Some(sec) = parse_pg_sleep(text, &param_li) {
-        delay_abortable(sec, abort).await?;
-        self.col_name_li = vec![String::from("pg_sleep")];
-        self.col_ty_li = vec![SqlType::Void];
-        self.col_fmt_li = vec![FormatCode::Text];
-        self.out_row_li = vec![vec![None]];
-        self.out_tag = String::from("SELECT 1");
-        return Ok(());
-      }
-      if let Some((channel, payload)) = parse_pg_notify(text, &param_li) {
-        let notification = Notification::new(&channel, &payload)
-          .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
-        self
-          .notify_buf
-          .notify_one(notification)
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        if self.txn_state == TxnState::Idle {
-          let committed = self.notify_buf.commit();
-          self
-            .engine
-            .tier2
-            .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
-        }
-        self.col_name_li = vec![String::from("pg_notify")];
-        self.col_ty_li = vec![SqlType::Void];
-        self.col_fmt_li = vec![FormatCode::Text];
-        self.out_row_li = vec![vec![None]];
-        self.out_tag = String::from("SELECT 1");
-        return Ok(());
       }
 
       if starts_with_kw(text, "SET") {
@@ -1639,36 +1621,6 @@ impl EmbedSqlSession {
         }
       };
       let out_col_cnt = col_ty_li.len();
-      if let Some(sec) = parse_pg_sleep(sql, &param_li) {
-        delay_abortable(sec, abort).await?;
-        self.col_name_li = name_li;
-        self.col_ty_li = col_ty_li;
-        self.col_fmt_li = resolve_col_fmt_li(&self.col_ty_li, result_fmt_li);
-        self.out_row_li = vec![vec![None]];
-        self.out_tag = String::from("SELECT 1");
-        return Ok(());
-      }
-      if let Some((channel, payload)) = parse_pg_notify(sql, &param_li) {
-        let notification = Notification::new(&channel, &payload)
-          .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
-        self
-          .notify_buf
-          .notify_one(notification)
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        if self.txn_state == TxnState::Idle {
-          let committed = self.notify_buf.commit();
-          self
-            .engine
-            .tier2
-            .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
-        }
-        self.col_name_li = name_li;
-        self.col_ty_li = col_ty_li;
-        self.col_fmt_li = resolve_col_fmt_li(&self.col_ty_li, result_fmt_li);
-        self.out_row_li = vec![vec![None]];
-        self.out_tag = String::from("SELECT 1");
-        return Ok(());
-      }
       let explicit = self.txn_state == TxnState::InTxn;
       if self.txn.is_none() {
         self.txn = Some(Rc::new(Mutex::new(
@@ -1716,6 +1668,7 @@ impl EmbedSqlSession {
 
       let root = plan.root();
       let defer_autoid = self.defer_autoid;
+      let eval_effect = eval_effect_start();
       let exec_fut = async {
         match plan.node(root) {
           Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
@@ -1776,11 +1729,34 @@ impl EmbedSqlSession {
         },
         None => exec_fut.await,
       };
-
+      // CPU accounting excludes the deferred sleep below.
       let elapsed = started.elapsed();
       self
         .usage
         .record_sql_cpu(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+
+      // `pg_notify` stages in the transaction and `pg_sleep` runs after the
+      // rows are materialized, so both stay cancellable and rollback-safe.
+      let outcome = match outcome {
+        Ok(tuple) => {
+          let (staged, sleep_sec) = {
+            let effect = eval_effect.borrow();
+            (self.stage_eval_notify(&effect), effect.sleep_sec)
+          };
+          let _ = eval_effect_finish();
+          match staged {
+            Ok(()) => match delay_abortable(sleep_sec, abort).await {
+              Ok(()) => Ok(tuple),
+              Err(diag) => Err(diag),
+            },
+            Err(diag) => Err(diag),
+          }
+        }
+        Err(diag) => {
+          let _ = eval_effect_finish();
+          Err(diag)
+        }
+      };
 
       match outcome {
         Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in)) => {
@@ -1789,9 +1765,15 @@ impl EmbedSqlSession {
               && let Err(err) = pinned(|| self.commit_txn(txn_rc)).await
             {
               self.gin_discard();
+              self.notify_buf.rollback();
               return Err(store_diag(err));
             }
             self.release_xact_advisory();
+            let committed = self.notify_buf.commit();
+            self
+              .engine
+              .tier2
+              .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
           }
           self.request_cnt = self.request_cnt.saturating_add(1);
           self.metrics.record_request();
@@ -3294,91 +3276,6 @@ async fn delay_abortable(sec: f64, abort: &AbortToken) -> PgResult<()> {
     }
     sleep((deadline - now).min(PG_SLEEP_STEP)).await;
   }
-}
-
-/// Parses a top-level `SELECT name(arg, ...)` statement into its raw arguments.
-fn select_call_arg_li<'a>(text: &'a str, name: &str) -> Option<Vec<&'a str>> {
-  let trimmed = text.trim().trim_end_matches(';').trim();
-  let lower = trimmed.to_ascii_lowercase();
-  let after_select = lower.strip_prefix("select")?;
-  let head_len = trimmed.len() - after_select.len();
-  let rest = trimmed[head_len..].trim_start();
-  if rest.len() < name.len() || !rest[..name.len()].eq_ignore_ascii_case(name) {
-    return None;
-  }
-  let after = rest[name.len()..].trim_start();
-  let after = after.strip_prefix('(')?;
-  let bytes = after.as_bytes();
-  let mut depth = 1_usize;
-  let mut in_quote = false;
-  let mut start = 0_usize;
-  let mut out = Vec::new();
-  let mut idx = 0_usize;
-  while idx < bytes.len() {
-    let byte = bytes[idx];
-    match byte {
-      b'\'' => {
-        if in_quote && bytes.get(idx + 1) == Some(&b'\'') {
-          idx += 2;
-          continue;
-        }
-        in_quote = !in_quote;
-      }
-      b'(' if !in_quote => depth += 1,
-      b')' if !in_quote => {
-        depth -= 1;
-        if depth == 0 {
-          if !after[idx + 1..].trim().is_empty() {
-            return None;
-          }
-          let last = after[start..idx].trim();
-          if !last.is_empty() || !out.is_empty() {
-            out.push(last);
-          }
-          return Some(out);
-        }
-      }
-      b',' if !in_quote && depth == 1 => {
-        out.push(after[start..idx].trim());
-        start = idx + 1;
-      }
-      _ => {}
-    }
-    idx += 1;
-  }
-  None
-}
-
-/// Evaluates one literal or `$n` argument of a simple function call.
-fn eval_text_arg(raw: &str, param_li: &[OwnedDatum]) -> Option<String> {
-  let raw = raw.trim();
-  if let Some(index) = raw.strip_prefix('$') {
-    let pos = index.parse::<usize>().ok()?.checked_sub(1)?;
-    let value = param_li.get(pos)?;
-    return datum_text(value).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-  }
-  Some(util::unquote(raw).to_owned())
-}
-
-/// Recognizes `SELECT pg_sleep(seconds)`.
-fn parse_pg_sleep(text: &str, param_li: &[OwnedDatum]) -> Option<f64> {
-  let arg_li = select_call_arg_li(text, "pg_sleep")?;
-  if arg_li.len() != 1 {
-    return None;
-  }
-  eval_text_arg(arg_li[0], param_li)?.trim().parse().ok()
-}
-
-/// Recognizes `SELECT pg_notify(channel, payload)`.
-fn parse_pg_notify(text: &str, param_li: &[OwnedDatum]) -> Option<(String, String)> {
-  let arg_li = select_call_arg_li(text, "pg_notify")?;
-  if arg_li.len() != 2 {
-    return None;
-  }
-  Some((
-    eval_text_arg(arg_li[0], param_li)?,
-    eval_text_arg(arg_li[1], param_li)?,
-  ))
 }
 
 fn extract_snapshot_name(rest: &str) -> Option<String> {

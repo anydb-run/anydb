@@ -6,8 +6,13 @@
 use anydb_base::Datum;
 use uuid::Uuid;
 
-use super::{EvalCtx, array, fts, json, math, ops::as_text, string, time, vector};
+use super::{
+  EvalCtx, array, fts, json, math,
+  ops::{as_f64, as_text},
+  string, time, vector,
+};
 use crate::{
+  effect::{notify_push, sleep_add},
   error::{Error, Result},
   func::FuncId,
 };
@@ -208,6 +213,14 @@ pub(crate) fn call<'a>(
     | FuncId::Setweight
     | FuncId::Strip
     | FuncId::TsvectorConcat => fts::call(id, arg_li, ctx),
+    FuncId::PgSleep => {
+      sleep_add(as_f64(arg(arg_li, 0, id)?)?)?;
+      Ok(Datum::Null)
+    }
+    FuncId::PgNotify => {
+      notify_push(as_text(arg(arg_li, 0, id)?)?, as_text(arg(arg_li, 1, id)?)?)?;
+      Ok(Datum::Null)
+    }
     other if other.is_sys_func() => Err(Error::InvalidArgument(
       "system function requires session context",
     )),

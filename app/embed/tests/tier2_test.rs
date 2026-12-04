@@ -4,9 +4,12 @@ use std::error;
 
 use anydb::{
   AnyDbConfig, AnyDbInstance, QueryOutcome,
-  tier2::{TriggerEvent, TriggerTiming},
+  tier2::{Tier2State, TriggerEvent, TriggerTiming},
 };
-use anydb_fts::rls::{Cmd as RlsCmd, PolicyCmd, RlsExpr, RlsPolicy};
+use anydb_fts::{
+  notify::Notification,
+  rls::{Cmd as RlsCmd, PolicyCmd, RlsExpr, RlsPolicy},
+};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -354,6 +357,109 @@ fn text_search_splits_arguments_at_top_level_commas() -> TestResult {
         .await,
     )?;
     assert_eq!(out.row_li[0][0].as_deref(), Some(b"f".as_slice()));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn notify_expression_evaluates_in_projection_filter_and_cte() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut listener = instance.session()?;
+    let mut sender = instance.session()?;
+
+    sql(listener.execute("LISTEN expr_events").await)?;
+    sql(
+      sender
+        .execute("CREATE TABLE notify_src (id int, payload text)")
+        .await,
+    )?;
+    sql(
+      sender
+        .execute("INSERT INTO notify_src VALUES (1, 'one'), (2, 'two')")
+        .await,
+    )?;
+
+    sql(
+      sender
+        .execute(
+          "SELECT pg_notify('expr_events', payload) FROM notify_src \
+           WHERE id > 1 ORDER BY id",
+        )
+        .await,
+    )?;
+    sql(
+      sender
+        .execute(
+          "WITH picked AS (SELECT 'cte'::text AS payload) \
+           SELECT pg_notify('expr_events', payload) FROM picked",
+        )
+        .await,
+    )?;
+    sql(
+      sender
+        .execute("SELECT pg_notify('expr_events', (SELECT 'sub'::text))")
+        .await,
+    )?;
+
+    assert_eq!(
+      listener.take_notification_li(),
+      vec![
+        (String::from("expr_events"), String::from("two")),
+        (String::from("expr_events"), String::from("cte")),
+        (String::from("expr_events"), String::from("sub")),
+      ]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult {
+  let tier2 = Tier2State::new();
+  let session = tier2.new_session();
+  let channel = "self_events";
+  tier2.listen(session, channel)?;
+  tier2.deliver_from(4242, &[Notification::new(channel, "own")?]);
+  assert_eq!(
+    tier2.take_pending(session),
+    vec![(4242, String::from(channel), String::from("own"))]
+  );
+  assert!(tier2.take_pending(session).is_empty());
+
+  tier2.unlisten(session, Some(channel))?;
+  tier2.deliver_from(4242, &[Notification::new(channel, "late")?]);
+  assert!(tier2.take_pending(session).is_empty());
+  Ok(())
+}
+
+#[test]
+fn notify_committed_in_an_explicit_transaction_is_delivered_once() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut listener = instance.session()?;
+    let mut sender = instance.session()?;
+
+    sql(listener.execute("LISTEN commit_events").await)?;
+    sql(sender.execute("BEGIN").await)?;
+    sql(
+      sender
+        .execute("SELECT pg_notify('commit_events', 'kept')")
+        .await,
+    )?;
+    assert!(
+      listener.take_notification_li().is_empty(),
+      "an open transaction must not publish notifications"
+    );
+    sql(sender.execute("COMMIT").await)?;
+    assert_eq!(
+      listener.take_notification_li(),
+      vec![(String::from("commit_events"), String::from("kept"))]
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
