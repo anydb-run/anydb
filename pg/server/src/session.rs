@@ -32,6 +32,7 @@ use hio::{
   time::{sleep, sleep_until, timeout},
 };
 use hipstr::LocalHipStr;
+use ihash::HashMap;
 
 use crate::{
   cancel::{CancelSecret, IdleCancel, IdleCancelMap, idle_cancel_map},
@@ -264,7 +265,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       timeout,
       guc,
       prep,
-      portal_stmt: ihash::HashMap::default(),
+      portal_stmt: HashMap::default(),
       txn: TxnState::Idle,
       in_pipeline: false,
       skip_until_sync: false,
