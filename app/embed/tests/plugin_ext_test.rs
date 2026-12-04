@@ -1,6 +1,5 @@
 //! End-to-end tests for Rust-as-config `PgPlugin`, built-in feature plugins, and PG 19 C-ABI extensions.
 
-use std::error;
 #[cfg(feature = "pg_abi")]
 use std::{
   env::temp_dir,
@@ -9,9 +8,10 @@ use std::{
   process::id as process_id,
   time::{SystemTime, UNIX_EPOCH},
 };
+use std::{error, thread};
 
 #[cfg(feature = "pg_abi")]
-use anydb::plugin::pg_abi::PgAbiHost;
+use anydb::plugin::pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb::{
   AnyDbConfig, AnyDbInstance, PgPlugin, PluginCallCtx, PluginFuncDef, PluginGucDef, PluginManifest,
   PluginOpDef, QueryOutcome,
@@ -21,6 +21,29 @@ use anydb_pg_spi::PgResult;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Stack reserved for the worker thread that drives the embedded engine.
+///
+/// The debug-profile future chain of the SQL planner/executor reserves several
+/// hundred kilobytes per nested poll, so the engine runs on a dedicated worker
+/// thread with a fixed stack instead of the harness' default 2 MiB thread. The
+/// test process itself needs no `RUST_MIN_STACK` override.
+const TEST_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn run_engine<F>(body: F) -> TestResult
+where
+  F: FnOnce() -> TestResult + Send + 'static,
+{
+  let handle = thread::Builder::new()
+    .name(String::from("anydb-ext-test"))
+    .stack_size(TEST_WORKER_STACK_BYTES)
+    .spawn(move || body().map_err(|err| err.to_string()))?;
+  match handle.join() {
+    Ok(Ok(())) => Ok(()),
+    Ok(Err(message)) => Err(message.into()),
+    Err(_) => Err(String::from("extension test worker thread panicked").into()),
+  }
+}
 
 fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
@@ -92,44 +115,47 @@ fn fn_custom_scale_add(
 
 #[test]
 fn custom_rust_plugin_builder_e2e() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
-      .with_auto_plugin(CustomMathPlugin)
-      .build()
-      .await?;
-    let mut session = instance.session()?;
+  run_engine(|| {
+    let rt = MockRuntime::new()?;
+    rt.block_on(async {
+      let instance = AnyDbInstance::builder(AnyDbConfig::default())
+        .with_auto_plugin(CustomMathPlugin)
+        .build()
+        .await?;
+      let mut session = instance.session()?;
 
-    let res = sql(session.execute("SELECT custom_scale_add(2, 5)").await)?;
-    assert_eq!(cell_text(&res, 0, 0), "21");
+      let res = sql(session.execute("SELECT custom_scale_add(2, 5)").await)?;
+      assert_eq!(cell_text(&res, 0, 0), "21");
 
-    let op_res = sql(session.execute("SELECT 4::int4 #+# 6::int4").await)?;
-    assert_eq!(cell_text(&op_res, 0, 0), "30");
+      let op_res = sql(session.execute("SELECT 4::int4 #+# 6::int4").await)?;
+      assert_eq!(cell_text(&op_res, 0, 0), "30");
 
-    let guc0 = sql(session.execute("SHOW custom_math.scale").await)?;
-    assert_eq!(cell_text(&guc0, 0, 0), "3");
+      let guc0 = sql(session.execute("SHOW custom_math.scale").await)?;
+      assert_eq!(cell_text(&guc0, 0, 0), "3");
 
-    sql(session.execute("SET custom_math.scale = '10'").await)?;
-    let res2 = sql(session.execute("SELECT custom_scale_add(2, 5)").await)?;
-    assert_eq!(cell_text(&res2, 0, 0), "70");
+      sql(session.execute("SET custom_math.scale = '10'").await)?;
+      let res2 = sql(session.execute("SELECT custom_scale_add(2, 5)").await)?;
+      assert_eq!(cell_text(&res2, 0, 0), "70");
 
-    let exts = sql(
-      session
-        .execute("SELECT extname, extversion FROM pg_extension WHERE extname = 'custom_math'")
-        .await,
-    )?;
-    assert_eq!(exts.row_li.len(), 1);
-    assert_eq!(cell_text(&exts, 0, 0), "custom_math");
-    assert_eq!(cell_text(&exts, 0, 1), "1.0");
-    Ok(())
+      let exts = sql(
+        session
+          .execute("SELECT extname, extversion FROM pg_extension WHERE extname = 'custom_math'")
+          .await,
+      )?;
+      assert_eq!(exts.row_li.len(), 1);
+      assert_eq!(cell_text(&exts, 0, 0), "custom_math");
+      assert_eq!(cell_text(&exts, 0, 1), "1.0");
+      Ok(())
+    })
   })
 }
 
 #[cfg(feature = "builtin_all")]
 #[test]
 fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  run_engine(|| {
+    let rt = MockRuntime::new()?;
+    rt.block_on(async {
     let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
@@ -361,6 +387,7 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
 
     Ok(())
   })
+  })
 }
 
 #[cfg(feature = "pg_abi")]
@@ -390,18 +417,19 @@ impl Drop for TempExtDir {
 #[cfg(feature = "pg_abi")]
 #[test]
 fn native_c_abi_extension_e2e() -> TestResult {
-  let Some(so_path) = PgAbiHost::fixture_so_path() else {
-    return Err("the C ABI fixture was not compiled by plugin/pg_abi/build.rs".into());
-  };
-  let so_path = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
-  let ext_dir = TempExtDir::create();
-  write(
-    ext_dir.path.join("c_demo.control"),
-    format!(
-      "comment = 'Native C ABI fixture'\ndefault_version = '1.0'\nmodule_pathname = '{so_path}'\nrelocatable = true\n"
-    ),
-  )?;
-  write(
+  run_engine(|| {
+    let Some(so_path) = PgAbiHost::fixture_so_path() else {
+      return Err("the C ABI fixture was not compiled by plugin/pg_abi/build.rs".into());
+    };
+    let so_path = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
+    let ext_dir = TempExtDir::create();
+    write(
+      ext_dir.path.join("c_demo.control"),
+      format!(
+        "comment = 'Native C ABI fixture'\ndefault_version = '1.0'\nmodule_pathname = '{so_path}'\nrelocatable = true\n"
+      ),
+    )?;
+    write(
     ext_dir.path.join("c_demo--1.0.sql"),
     "
 CREATE FUNCTION add_mul(int4, int4) RETURNS int4 AS 'MODULE_PATHNAME', 'add_mul' LANGUAGE C STRICT;
@@ -414,12 +442,22 @@ CREATE FUNCTION spi_eval_int(text) RETURNS int4 AS 'MODULE_PATHNAME', 'spi_eval_
 ",
   )?;
 
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
-      .with_native_dir(&ext_dir.path)
-      .build()
-      .await?;
+    let upstream = if UPSTREAM_EXT_BUILD {
+      Some(
+        PgAbiHost::upstream_ext_dir()
+          .expect("upstream contrib build advertised but no artifact directory was found"),
+      )
+    } else {
+      None
+    };
+    let rt = MockRuntime::new()?;
+    rt.block_on(async {
+    let mut builder = AnyDbInstance::builder(AnyDbConfig::default())
+      .with_native_dir(&ext_dir.path);
+    if let Some(dir) = &upstream {
+      builder = builder.with_native_dir(dir).with_native_dir(dir.join("share"));
+    }
+    let instance = builder.build().await?;
     let mut session = instance.session()?;
 
     // Direct CREATE FUNCTION ... LANGUAGE C
@@ -518,6 +556,48 @@ CREATE FUNCTION spi_eval_int(text) RETURNS int4 AS 'MODULE_PATHNAME', 'spi_eval_
     )?;
     assert_eq!(cell_text(&spi, 0, 0), "3");
 
+    // Real CREATE EXTENSION for the compiled upstream PostgreSQL 19 modules. The embedded
+    // DDL executor does not model `ALTER TYPE ... SET (...)` yet, so ltree installs its
+    // base 1.1 script; the C module, type registration and function loading are identical.
+    if upstream.is_some() {
+      for stmt in [
+        "CREATE EXTENSION ltree VERSION '1.1'",
+        "CREATE EXTENSION isn",
+        "CREATE EXTENSION citext",
+        "CREATE EXTENSION \"uuid-ossp\"",
+      ] {
+        sql(session.execute(stmt).await)?;
+      }
+      let exts = sql(
+        session
+          .execute(
+            "SELECT extname, extversion FROM pg_extension WHERE extname IN ('ltree', 'isn', 'citext', 'uuid-ossp') ORDER BY extname",
+          )
+          .await,
+      )?;
+      assert_eq!(exts.row_li.len(), 4);
+      assert_eq!(cell_text(&exts, 0, 0), "citext");
+      assert_eq!(cell_text(&exts, 1, 0), "isn");
+      assert_eq!(cell_text(&exts, 2, 0), "ltree");
+      assert_eq!(cell_text(&exts, 2, 1), "1.1");
+      assert_eq!(cell_text(&exts, 3, 0), "uuid-ossp");
+
+      // `ddl.rs` registers script-declared extension types; verify both the varlena
+      // (ltree) and int8-like (ean13) mappings survived the install.
+      {
+        let reg = instance.engine().plugin_reg.borrow();
+        assert_eq!(
+          reg.resolve_type("ltree").map(|ty| ty.base_ty),
+          Some(SqlType::Text)
+        );
+        assert_eq!(
+          reg.resolve_type("ean13").map(|ty| ty.base_ty),
+          Some(SqlType::Int8)
+        );
+      }
+    }
+
     Ok(())
+  })
   })
 }

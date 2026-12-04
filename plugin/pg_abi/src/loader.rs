@@ -15,7 +15,7 @@ use libc::{RTLD_GLOBAL, RTLD_NOW, dlclose, dlerror, dlopen, dlsym};
 
 use crate::{
   abi_types::{PG_VERSION_NUM, PgFinfoFn, PgInitFn, PgMagicFn, PgV1Fn},
-  array, cryptohash,
+  array, btree_cmp, cryptohash,
   error::{AbiError, Result},
   error_shim, fmgr, guc, hash, memctx, misc, spi_shim, srf, stringinfo, text_abi, varlena,
 };
@@ -47,6 +47,7 @@ fn popcount_masked_anchor() -> usize {
 /// extensions resolves every host symbol at runtime.
 pub fn ensure_abi_symbols_linked() {
   memctx::ensure_mem_contexts_init();
+  btree_cmp::ensure_symbols_linked();
   let addr_li = [
     memctx::palloc as *const () as usize,
     memctx::palloc0 as *const () as usize,
@@ -105,6 +106,7 @@ pub fn ensure_abi_symbols_linked() {
     srf::init_multi_func_call as *const () as usize,
     srf::per_multi_func_call as *const () as usize,
     srf::end_multi_func_call as *const () as usize,
+    srf::init_materialized_srf as *const () as usize,
     spi_shim::spi_connect as *const () as usize,
     spi_shim::spi_execute as *const () as usize,
     spi_shim::spi_finish as *const () as usize,

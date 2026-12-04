@@ -12,8 +12,8 @@ use crate::{
   error::Result,
   error_shim::{reset_pending_error, take_pending_error},
   fmgr::DEFAULT_COLLATION_OID,
-  memctx::{CallArenaGuard, current_memory_context, palloc0},
-  varlena::{bytes_to_varlena, owned_to_pg_datum, pg_datum_to_owned},
+  memctx::{CallArenaGuard, current_memory_context},
+  varlena::{owned_to_pg_datum, pg_datum_to_owned},
 };
 
 unsafe extern "C" {
@@ -104,32 +104,48 @@ pub struct PgFuncCallContext {
   pub max_calls: u64,
   /// User-defined state pointer (`user_fctx`).
   pub user_fctx: *mut c_void,
+  /// Attribute input metadata (`attinmeta`).
+  pub attinmeta: *mut c_void,
   /// Per-multi-call `MemoryContext` (`multi_call_memory_ctx`).
   pub multi_call_memory_ctx: *mut c_void,
   /// Tuple descriptor (`tuple_desc`).
   pub tuple_desc: *mut PgTupleDesc,
-  /// Slot pointer (`slot`).
-  pub slot: *mut c_void,
 }
 
-/// Mirrors PostgreSQL `ReturnSetInfo` (`nodes/execnodes.h`) for materialized `Tuplestore` SRFs.
+/// Mirrors PostgreSQL 19 `ReturnSetInfo` (`nodes/execnodes.h`).
+///
+/// The field order is the on-disk ABI seen by compiled extensions, so it must
+/// stay identical to the upstream header even when only a subset is used.
 #[repr(C)]
 pub struct PgReturnSetInfo {
   /// `NodeTag` (`T_ReturnSetInfo`).
   pub node_tag: i32,
+  /// Expression context (`econtext`).
+  pub econtext: *mut c_void,
+  /// Expected result descriptor (`expectedDesc`).
+  pub expected_desc: *mut PgTupleDesc,
   /// Allowed modes mask (`SFRM_ValuePerCall | SFRM_Materialize`).
   pub allowed_modes: i32,
   /// Mode returned by extension (`returnMode`).
   pub return_mode: i32,
   /// Return status flag (`isDone`: `0` = single, `1` = multiple, `2` = end).
   pub is_done: i32,
-  /// Expected result descriptor (`expectedDesc`).
-  pub expected_desc: *mut PgTupleDesc,
-  /// Set descriptor produced by materialized SRF (`setDesc`).
-  pub set_desc: *mut PgTupleDesc,
   /// Tuplestore populated by materialized SRF (`setResult`).
   pub set_result: *mut PgTuplestore,
+  /// Set descriptor produced by materialized SRF (`setDesc`).
+  pub set_desc: *mut PgTupleDesc,
 }
+
+/// `SetFunctionReturnMode::SFRM_ValuePerCall`.
+pub const SFRM_VALUE_PER_CALL: i32 = 0x01;
+/// `SetFunctionReturnMode::SFRM_Materialize`.
+pub const SFRM_MATERIALIZE: i32 = 0x02;
+/// `ExprDoneCond::ExprSingleResult`.
+pub const EXPR_SINGLE_RESULT: i32 = 0;
+/// `ExprDoneCond::ExprMultipleResult`.
+pub const EXPR_MULTIPLE_RESULT: i32 = 1;
+/// `ExprDoneCond::ExprEndResult`.
+pub const EXPR_END_RESULT: i32 = 2;
 
 /// Minimal `Tuplestorestate` collecting materialized rows from extensions.
 #[repr(C)]
@@ -166,12 +182,13 @@ pub fn invoke_v1_srf(
 
   let mut rsinfo = PgReturnSetInfo {
     node_tag: 0,
-    allowed_modes: 0x01 | 0x02,
-    return_mode: 0x01, // SFRM_ValuePerCall
-    is_done: 0,        // ExprSingleResult
+    econtext: null_mut(),
     expected_desc: null_mut(),
-    set_desc: null_mut(),
+    allowed_modes: SFRM_VALUE_PER_CALL | SFRM_MATERIALIZE,
+    return_mode: SFRM_VALUE_PER_CALL,
+    is_done: EXPR_SINGLE_RESULT,
     set_result: null_mut(),
+    set_desc: null_mut(),
   };
 
   let mut frame = CallInfoFrame::new(&mut flinfo, arg_li.len(), DEFAULT_COLLATION_OID);
@@ -185,22 +202,21 @@ pub fn invoke_v1_srf(
   let mut row_li: Vec<Vec<OwnedDatum>> = Vec::new();
   loop {
     frame.base.isnull = false;
-    rsinfo.is_done = 0;
+    rsinfo.is_done = EXPR_SINGLE_RESULT;
     let mut jumped: c_int = 0;
     // SAFETY: Calls V1 SRF step inside C `sigsetjmp` frame.
     let raw_res = unsafe { anydb_abi_call_v1(func, frame.as_fcinfo_ptr(), &raw mut jumped) };
     if jumped != 0 {
       return Err(take_pending_error());
     }
-    if rsinfo.return_mode == 0x02 && !rsinfo.set_result.is_null() {
+    if rsinfo.return_mode == SFRM_MATERIALIZE && !rsinfo.set_result.is_null() {
       // Extension switched to SFRM_Materialize with `Tuplestorestate`.
       // SAFETY: Reads materialized rows produced in `rsinfo.set_result`.
       let store = unsafe { Box::from_raw(rsinfo.set_result) };
       row_li.extend(store.row_li);
       break;
     }
-    // `ExprEndResult` == 2.
-    if rsinfo.is_done == 2 {
+    if rsinfo.is_done == EXPR_END_RESULT {
       break;
     }
     if out_col_ty_li.len() > 1 && raw_res != 0 && !frame.base.isnull {
@@ -214,11 +230,11 @@ pub fn invoke_v1_srf(
       let val = unsafe { pg_datum_to_owned(raw_res, frame.base.isnull, ret_ty) }?;
       row_li.push(vec![val]);
     }
-    if flinfo.fn_extra.is_null() && rsinfo.is_done == 0 {
+    if flinfo.fn_extra.is_null() && rsinfo.is_done == EXPR_SINGLE_RESULT {
       break;
     }
-    // `ExprMultipleResult` == 1 keeps looping; if extension didn't set `is_done`, guard with `fn_extra`.
-    if rsinfo.is_done != 1 {
+    // `ExprMultipleResult` keeps looping; if extension didn't set `is_done`, guard with `fn_extra`.
+    if rsinfo.is_done != EXPR_MULTIPLE_RESULT {
       break;
     }
   }
@@ -251,9 +267,9 @@ pub unsafe extern "C" fn init_multi_func_call(
       call_cntr: 0,
       max_calls: 0,
       user_fctx: null_mut(),
+      attinmeta: null_mut(),
       multi_call_memory_ctx: current_memory_context(),
       tuple_desc: null_mut(),
-      slot: null_mut(),
     }));
     if !flinfo.is_null() {
       (*flinfo).fn_extra = ctx.cast::<c_void>();
@@ -280,7 +296,7 @@ pub unsafe extern "C" fn per_multi_func_call(
       return null_mut();
     }
     if !(*fcinfo).resultinfo.is_null() {
-      (*(*fcinfo).resultinfo.cast::<PgReturnSetInfo>()).is_done = 1;
+      (*(*fcinfo).resultinfo.cast::<PgReturnSetInfo>()).is_done = EXPR_MULTIPLE_RESULT;
     }
     (*flinfo).fn_extra.cast::<PgFuncCallContext>()
   }
@@ -299,8 +315,40 @@ pub unsafe extern "C" fn end_multi_func_call(
     // SAFETY: Marks `ReturnSetInfo::is_done = 2` (`ExprEndResult`).
     unsafe {
       if !(*fcinfo).resultinfo.is_null() {
-        (*(*fcinfo).resultinfo.cast::<PgReturnSetInfo>()).is_done = 2;
+        (*(*fcinfo).resultinfo.cast::<PgReturnSetInfo>()).is_done = EXPR_END_RESULT;
       }
+    }
+  }
+}
+
+/// Exported PostgreSQL `InitMaterializedSRF`.
+///
+/// # Safety
+/// `fcinfo` must point to an active V1 call frame whose `resultinfo` is a `ReturnSetInfo`.
+#[unsafe(export_name = "InitMaterializedSRF")]
+pub unsafe extern "C" fn init_materialized_srf(
+  fcinfo: *mut FunctionCallInfoBaseData,
+  _flags: c_int,
+) {
+  if fcinfo.is_null() {
+    return;
+  }
+  // SAFETY: Reads the caller-provided `ReturnSetInfo` and fills the materialize fields.
+  unsafe {
+    if (*fcinfo).resultinfo.is_null() {
+      return;
+    }
+    let rs = &mut *(*fcinfo).resultinfo.cast::<PgReturnSetInfo>();
+    rs.return_mode = SFRM_MATERIALIZE;
+    if rs.set_desc.is_null() {
+      rs.set_desc = if rs.expected_desc.is_null() {
+        create_template_tuple_desc(0)
+      } else {
+        rs.expected_desc
+      };
+    }
+    if rs.set_result.is_null() {
+      rs.set_result = tuplestore_begin_heap(false, false, 0);
     }
   }
 }
@@ -554,10 +602,10 @@ pub unsafe extern "C" fn tuplestore_end(state: *mut PgTuplestore) {
   }
 }
 
-/// Exported PostgreSQL `GetCurrentTimestamp` / `palloc0` helper for `TupleTableSlot` stubs if referenced.
+/// Exported PostgreSQL `get_call_result_type` for composite / scalar SRF result descriptors.
 ///
 /// # Safety
-/// Safe helper allocating zeroed bytes in current context.
+/// Output pointers must be null or point to writable `Oid` / `TupleDesc` slots.
 #[unsafe(export_name = "get_call_result_type")]
 pub unsafe extern "C" fn get_call_result_type(
   fcinfo: *mut FunctionCallInfoBaseData,
@@ -587,7 +635,5 @@ pub unsafe extern "C" fn get_call_result_type(
     // SAFETY: Zeroes output pointer when scalar.
     unsafe { *result_tuple_desc = null_mut() };
   }
-  let _ = palloc0;
-  let _ = bytes_to_varlena;
   TYPEFUNC_SCALAR
 }

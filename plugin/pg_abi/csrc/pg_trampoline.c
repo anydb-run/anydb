@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 typedef uintptr_t (*pg_v1_fn)(void *fcinfo);
 
@@ -302,4 +303,184 @@ void DefineCustomEnumVariable(
   (void)check_hook; (void)assign_hook; (void)show_hook;
   DefineCustomGucReq req = { 4, name, short_desc, valueAddr, (int64_t)bootValue, 0.0, NULL, false };
   anydb_abi_define_custom_guc(&req);
+}
+
+/*
+ * PostgreSQL 19 core symbols required to load upstream `pg_stat_statements`.
+ *
+ * The AnyDB host is single-core and owns no shared-memory segment, so the
+ * shmem/hash/LWLock entry points exist as inert but ABI-shaped functions.
+ * The module's `_PG_init` returns early because
+ * `process_shared_preload_libraries_in_progress` is false, and its SQL entry
+ * points raise the upstream "must be loaded via shared_preload_libraries"
+ * error before touching any of the inert helpers.
+ */
+
+#include <fcntl.h>
+#include <time.h>
+#include <unistd.h>
+
+void *post_parse_analyze_hook = NULL;
+void *planner_hook = NULL;
+void *ExecutorRun_hook = NULL;
+void *ExecutorFinish_hook = NULL;
+uint32_t MyDatabaseId = 1;
+int ParallelWorkerNumber = -1;
+bool process_shared_preload_libraries_in_progress = false;
+bool timing_tsc_enabled = false;
+double ticks_per_ns_scaled = 1.0;
+uint64_t max_ticks_no_overflow = 0x7fffffffffffffffULL;
+unsigned char pgBufferUsage[1024];
+unsigned char pgWalUsage[512];
+
+FILE *AllocateFile(const char *name, const char *mode) { return fopen(name, mode); }
+int FreeFile(FILE *file) { return file != NULL ? fclose(file) : 0; }
+int OpenTransientFile(const char *name, int flags) { return open(name, flags); }
+int CloseTransientFile(int fd) { return close(fd); }
+int durable_rename(const char *oldfile, const char *newfile, int elevel) {
+  (void) elevel;
+  return rename(oldfile, newfile) == 0 ? 0 : -1;
+}
+
+const char *CleanQuerytext(const char *query, int *location, int *len) {
+  (void) location;
+  if (len != NULL) {
+    *len = query != NULL ? (int) strlen(query) : 0;
+  }
+  return query;
+}
+
+void *ComputeConstantLengths(const void *jstate, const void *query) {
+  (void) jstate;
+  (void) query;
+  return NULL;
+}
+
+void EnableQueryId(void) {}
+int errcode_for_file_access(void) { return 0; }
+
+int64_t GetCurrentTimestamp(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+    return 0;
+  }
+  int64_t usecs = (int64_t) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+  return usecs - INT64_C(946684800) * 1000000;
+}
+
+int GetDatabaseEncoding(void) { return 6; /* PG_UTF8 */ }
+uint32_t GetUserId(void) { return 10; }
+bool has_privs_of_role(uint32_t member, uint32_t role) {
+  (void) member;
+  (void) role;
+  return true;
+}
+
+int64_t hash_get_num_entries(void *hash) { (void) hash; return 0; }
+void *hash_search(void *hash, const void *key, int action, bool *found) {
+  (void) hash;
+  (void) key;
+  (void) action;
+  if (found != NULL) {
+    *found = false;
+  }
+  return NULL;
+}
+void hash_seq_init(void *status, void *hash) { (void) status; (void) hash; }
+void *hash_seq_search(void *status) { (void) status; return NULL; }
+void hash_seq_term(void *status) { (void) status; }
+
+uintptr_t HeapTupleHeaderGetDatum(void *tuple) { return (uintptr_t) tuple; }
+
+typedef struct {
+  char *data;
+  int len;
+  int maxlen;
+  int cursor;
+} AnyStringInfo;
+
+extern void *palloc(size_t size);
+
+void initStringInfoExt(AnyStringInfo *str, int size) {
+  if (str == NULL) {
+    return;
+  }
+  if (size <= 0) {
+    size = 1024;
+  }
+  str->data = (char *) palloc((size_t) size);
+  if (str->data != NULL) {
+    str->data[0] = '\0';
+  }
+  str->len = 0;
+  str->maxlen = size;
+  str->cursor = 0;
+}
+
+bool LWLockAcquire(void *lock, int mode) { (void) lock; (void) mode; return true; }
+void LWLockInitialize(void *lock, int tranche_id) { (void) lock; (void) tranche_id; }
+int LWLockNewTrancheId(void) { return 1; }
+void LWLockRelease(void *lock) { (void) lock; }
+
+uintptr_t numeric_in(void *fcinfo) { (void) fcinfo; return 0; }
+
+void on_shmem_exit(void (*callback)(int, uintptr_t), uintptr_t arg) {
+  (void) callback;
+  (void) arg;
+}
+
+char *pg_any_to_server(const char *s, int len, int encoding) {
+  (void) len;
+  (void) encoding;
+  return (char *) s;
+}
+
+void pg_re_throw(void) { anydb_abi_longjmp(); }
+void RegisterShmemCallbacks(const void *callbacks) { (void) callbacks; }
+void ShmemRequestHashWithOpts(const void *options) { (void) options; }
+void ShmemRequestStructWithOpts(const void *options) { (void) options; }
+
+int s_lock(volatile char *lock, const char *file, int line, const char *func) {
+  (void) lock;
+  (void) file;
+  (void) line;
+  (void) func;
+  return 0;
+}
+
+uintptr_t standard_ExecutorStart(void *fcinfo) { (void) fcinfo; return 0; }
+uintptr_t standard_ExecutorRun(void *fcinfo) { (void) fcinfo; return 0; }
+uintptr_t standard_ExecutorFinish(void *fcinfo) { (void) fcinfo; return 0; }
+uintptr_t standard_ExecutorEnd(void *fcinfo) { (void) fcinfo; return 0; }
+
+void *standard_planner(void *parse, const char *query_string, int cursor_options,
+                       void *bound_params) {
+  (void) parse;
+  (void) query_string;
+  (void) cursor_options;
+  (void) bound_params;
+  return NULL;
+}
+
+void standard_ProcessUtility(void *pstmt, const char *query_string, bool read_only,
+                             int stmt_location, const char *query_env,
+                             void *params, void *qc) {
+  (void) pstmt;
+  (void) query_string;
+  (void) read_only;
+  (void) stmt_location;
+  (void) query_env;
+  (void) params;
+  (void) qc;
+}
+
+void BufferUsageAccumDiff(void *dst, const void *add, const void *sub) {
+  (void) dst;
+  (void) add;
+  (void) sub;
+}
+void WalUsageAccumDiff(void *dst, const void *add, const void *sub) {
+  (void) dst;
+  (void) add;
+  (void) sub;
 }

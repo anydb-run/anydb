@@ -289,7 +289,11 @@ pub unsafe extern "C" fn anydb_abi_flinfo_call_n(
   }
 }
 
-unsafe fn call_flinfo_coll(flinfo: *mut FmgrInfo, collation: PgOid, arg_li: &[PgDatum]) -> PgDatum {
+pub(crate) unsafe fn call_flinfo_coll(
+  flinfo: *mut FmgrInfo,
+  collation: PgOid,
+  arg_li: &[PgDatum],
+) -> PgDatum {
   if flinfo.is_null() {
     return 0;
   }

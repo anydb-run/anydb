@@ -3,16 +3,19 @@
 //! Two fixture families are produced:
 //! - `c_ext_fixture.so`, the crate-local ABI exerciser;
 //! - real upstream PostgreSQL 19 `contrib` extensions (`ltree`, `citext`, `isn`,
-//!   `earthdistance`, `uuid-ossp`) compiled from the mirrored upstream sources against a
-//!   local PostgreSQL 19 server include tree. The upstream corpus is optional: when no
-//!   PG 19 headers are found the build still succeeds and the live tests skip.
+//!   `earthdistance`, `uuid-ossp`, `btree_gin`, `pg_stat_statements`) compiled from the
+//!   mirrored upstream sources against a local PostgreSQL 19 server include tree.
+//!
+//! When both the mirrored `contrib` tree and PG 19 server headers are present the upstream
+//! build is mandatory: every expected module must produce a `.so`, otherwise the build
+//! script panics instead of silently leaving the live tests to skip. Only a host without
+//! PG 19 headers downgrades the upstream suite to a skip.
 
 use std::{
   env::var,
   fs::{copy, create_dir_all, read_dir, read_to_string},
   io::{Write, stdout},
   path::{Path, PathBuf},
-  process::ExitStatus,
 };
 
 use cc::Build;
@@ -70,6 +73,18 @@ const CONTRIB_SPEC_LI: &[ContribSpec] = &[
     define_li: &["HAVE_UUID_E2FS", "HAVE_UUID_UUID_H"],
     lib_li: &["uuid"],
   },
+  ContribSpec {
+    name: "btree_gin",
+    src_li: &["btree_gin.c"],
+    define_li: &[],
+    lib_li: &[],
+  },
+  ContribSpec {
+    name: "pg_stat_statements",
+    src_li: &["pg_stat_statements.c"],
+    define_li: &[],
+    lib_li: &["m"],
+  },
 ];
 
 fn main() {
@@ -119,10 +134,14 @@ fn compile_local_fixture(out_dir: &Path) {
   if let Ok(st) = status
     && st.success()
   {
-    // Only flag that the fixture exists. `OUT_DIR` is absolute and goes stale when a shared
-    // `target` directory is reused from another worktree, so `PgAbiHost::fixture_so_path`
-    // resolves it next to the running test binary instead.
+    // Only flag that the fixture exists. Prefer the recorded `OUT_DIR` but keep the
+    // running-binary lookup as a fallback, because a shared `target` directory can be
+    // reused from another worktree whose absolute paths no longer exist.
     emit("cargo:rustc-env=PG_ABI_TEST_FIXTURE=1");
+    emit(&format!(
+      "cargo:rustc-env=PG_ABI_FIXTURE_DIR={}",
+      out_dir.display()
+    ));
   }
 }
 
@@ -143,25 +162,31 @@ fn compile_upstream_contrib(out_dir: &Path) {
 
   let ext_dir = out_dir.join("upstream");
   let share_dir = ext_dir.join("share");
-  if create_dir_all(&share_dir).is_err() {
-    return;
-  }
+  create_dir_all(&share_dir).unwrap_or_else(|err| {
+    panic!(
+      "could not create upstream extension output directory {}: {err}",
+      share_dir.display()
+    )
+  });
 
-  let mut compiled_any = false;
   for spec in CONTRIB_SPEC_LI {
     let src_dir = contrib_dir.join(spec.name);
     if !src_dir.is_dir() {
-      continue;
+      panic!(
+        "expected upstream contrib module `{}` is missing from {}",
+        spec.name,
+        contrib_dir.display()
+      );
     }
     emit(&format!("cargo:rerun-if-changed={}", src_dir.display()));
-    if compile_contrib_module(spec, &src_dir, &include_dir, &ext_dir).is_some() {
-      compiled_any = true;
-      copy_extension_assets(spec.name, &src_dir, &share_dir);
-    }
+    compile_contrib_module(spec, &src_dir, &include_dir, &ext_dir);
+    copy_extension_assets(spec.name, &src_dir, &share_dir);
   }
-  if compiled_any {
-    emit("cargo:rustc-env=PG_ABI_UPSTREAM_EXT=1");
-  }
+  emit("cargo:rustc-env=PG_ABI_UPSTREAM_EXT=1");
+  emit(&format!(
+    "cargo:rustc-env=PG_ABI_UPSTREAM_DIR={}",
+    ext_dir.display()
+  ));
 }
 
 /// Locates the mirrored upstream `contrib` tree, allowing an explicit override.
@@ -214,6 +239,7 @@ fn pg19_include_dir() -> Option<PathBuf> {
   candidate_li.extend(
     [
       "/usr/include/postgresql/19/server",
+      "/usr/include/postgresql/server",
       "/usr/local/pgsql/include/server",
       "/usr/local/include/postgresql/server",
       "/opt/homebrew/opt/postgresql@19/include/server",
@@ -221,9 +247,23 @@ fn pg19_include_dir() -> Option<PathBuf> {
     ]
     .map(PathBuf::from),
   );
-  candidate_li
-    .into_iter()
-    .find(|path| path.join("postgres.h").is_file() && path.join("pg_config.h").is_file())
+  candidate_li.into_iter().find(|path| {
+    path.join("postgres.h").is_file() && path.join("pg_config.h").is_file() && is_pg19(path)
+  })
+}
+
+/// Whether `pg_config.h` under `include_dir` targets PostgreSQL 19 or newer.
+fn is_pg19(include_dir: &Path) -> bool {
+  let Ok(raw) = read_to_string(include_dir.join("pg_config.h")) else {
+    return false;
+  };
+  raw.lines().any(|line| {
+    line
+      .trim()
+      .strip_prefix("#define PG_VERSION_NUM")
+      .and_then(|rest| rest.trim().parse::<u32>().ok())
+      .is_some_and(|version| version >= 190_000)
+  })
 }
 
 /// Whether the discovered `pg_config.h` selects runtime CPU dispatch for popcount.
@@ -238,12 +278,7 @@ fn popcount_uses_fnptr(include_dir: &Path) -> bool {
   })
 }
 
-fn compile_contrib_module(
-  spec: &ContribSpec,
-  src_dir: &Path,
-  include_dir: &Path,
-  ext_dir: &Path,
-) -> Option<ExitStatus> {
+fn compile_contrib_module(spec: &ContribSpec, src_dir: &Path, include_dir: &Path, ext_dir: &Path) {
   let so_path = ext_dir.join(format!("{}.so", spec.name));
   let compiler = Build::new().get_compiler();
   let mut cmd = compiler.to_command();
@@ -270,29 +305,28 @@ fn compile_contrib_module(
     cmd.arg(format!("-l{lib}"));
   }
   match cmd.status() {
-    Ok(status) if status.success() => Some(status),
-    Ok(status) => {
-      emit(&format!(
-        "cargo:warning=failed to compile upstream contrib `{}` ({status})",
-        spec.name
-      ));
-      None
-    }
-    Err(err) => {
-      emit(&format!(
-        "cargo:warning=could not spawn C compiler for upstream contrib `{}`: {err}",
-        spec.name
-      ));
-      None
-    }
+    Ok(status) if status.success() => {}
+    Ok(status) => panic!(
+      "failed to compile upstream contrib `{}` from {} ({status})",
+      spec.name,
+      src_dir.display()
+    ),
+    Err(err) => panic!(
+      "could not spawn the C compiler for upstream contrib `{}`: {err}",
+      spec.name
+    ),
   }
 }
 
 /// Copies `.control` plus versioned install/upgrade scripts next to the compiled `.so`.
 fn copy_extension_assets(name: &str, src_dir: &Path, share_dir: &Path) {
-  let Ok(entry_li) = read_dir(src_dir) else {
-    return;
-  };
+  let entry_li = read_dir(src_dir).unwrap_or_else(|err| {
+    panic!(
+      "could not read upstream contrib directory {}: {err}",
+      src_dir.display()
+    )
+  });
+  let mut copied_control = false;
   for entry in entry_li.flatten() {
     let path = entry.path();
     let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -301,7 +335,19 @@ fn copy_extension_assets(name: &str, src_dir: &Path, share_dir: &Path) {
     let is_control = file_name == format!("{name}.control");
     let is_script = file_name.starts_with(&format!("{name}--")) && file_name.ends_with(".sql");
     if is_control || is_script {
-      let _ = copy(&path, share_dir.join(file_name));
+      let dest = share_dir.join(file_name);
+      copy(&path, &dest).unwrap_or_else(|err| {
+        panic!(
+          "could not copy upstream extension asset {} to {}: {err}",
+          path.display(),
+          dest.display()
+        )
+      });
+      copied_control |= is_control;
     }
   }
+  assert!(
+    copied_control,
+    "upstream contrib module `{name}` has no {name}.control manifest"
+  );
 }

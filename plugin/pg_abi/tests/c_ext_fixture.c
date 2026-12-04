@@ -120,6 +120,16 @@ extern int SPI_execute(const char *src, bool read_only, int64_t count);
 extern char *SPI_getvalue(void *tuple, void *tupdesc, int fnumber);
 extern uint64_t SPI_processed;
 extern SPITupleTable *SPI_tuptable;
+extern void *CurrentMemoryContext;
+extern void *AllocSetContextCreateInternal(
+  void *parent, const char *name, size_t min_context_size,
+  size_t init_block_size, size_t max_block_size
+);
+extern void *MemoryContextAlloc(void *context, size_t size);
+extern void *MemoryContextAllocZero(void *context, size_t size);
+extern void MemoryContextReset(void *context);
+extern void MemoryContextDelete(void *context);
+extern size_t GetMemoryChunkSpace(void *pointer);
 
 static int demo_multiplier = 1;
 
@@ -236,6 +246,39 @@ Datum gen_squares(FunctionCallInfo fcinfo) {
   end_MultiFuncCall(fcinfo, funcctx);
   fcinfo->isnull = true;
   return 0;
+}
+
+EXPORT_V1(memctx_roundtrip)
+Datum memctx_roundtrip(FunctionCallInfo fcinfo) {
+  int32_t size = (int32_t)fcinfo->args[0].value;
+  if (size <= 0) {
+    size = 64;
+  }
+  void *ctx = AllocSetContextCreateInternal(
+    CurrentMemoryContext, "fixture_memctx", 1024, 1024, 8192
+  );
+  if (ctx == NULL) {
+    return 0;
+  }
+  unsigned char *raw = (unsigned char *)MemoryContextAlloc(ctx, (size_t)size);
+  unsigned char *zeroed = (unsigned char *)MemoryContextAllocZero(ctx, (size_t)size);
+  if (raw == NULL || zeroed == NULL) {
+    MemoryContextDelete(ctx);
+    return 0;
+  }
+  for (int32_t i = 0; i < size; i++) {
+    raw[i] = (unsigned char)(i & 0xFF);
+  }
+  size_t chunk_space = GetMemoryChunkSpace(raw);
+  int zero_ok = zeroed[0] == 0 && zeroed[size - 1] == 0;
+  MemoryContextReset(ctx);
+  unsigned char *after_reset = (unsigned char *)MemoryContextAlloc(ctx, (size_t)size);
+  int reset_ok = after_reset != NULL;
+  MemoryContextDelete(ctx);
+  if (!reset_ok || !zero_ok || chunk_space < (size_t)size) {
+    return 0;
+  }
+  return (Datum)(int64_t)1;
 }
 
 EXPORT_V1(spi_eval_int)

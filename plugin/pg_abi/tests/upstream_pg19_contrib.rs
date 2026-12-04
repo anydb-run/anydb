@@ -1,15 +1,20 @@
 //! Live `dlopen` verification against real PostgreSQL 19 `contrib` C extensions.
 //!
-//! The build script compiles `ltree`, `citext`, `isn`, `earthdistance`, and `uuid-ossp` from
-//! the mirrored upstream sources against a local PostgreSQL 19 server include tree. This test
-//! loads those unmodified `.so` files through [`PgAbiHost`] and drives their exported V1
-//! functions, type registration, GUCs, `varlena`/TOAST helpers, `pq_*` binary I/O, and
-//! `palloc`/`MemoryContext` lifecycle without stubbing the C implementation.
+//! The build script compiles `ltree`, `citext`, `isn`, `earthdistance`, `uuid-ossp`,
+//! `btree_gin`, and `pg_stat_statements` from the mirrored upstream sources against a local
+//! PostgreSQL 19 server include tree. This test loads those unmodified `.so` files through
+//! [`PgAbiHost`], runs their real installation scripts through a small SQL host, and drives
+//! exported V1 functions, type registration, GUCs, `varlena`/TOAST helpers, `pq_*` binary I/O,
+//! set-returning `FuncCallContext` callbacks, SPI subqueries, and the `palloc`/`MemoryContext`
+//! allocation/reset/delete lifecycle without stubbing the C implementation.
+//!
+//! The upstream build is never silent: when the build script found both the mirrored contrib
+//! tree and PG 19 headers, every expected `.so` must exist and load, otherwise the tests fail.
 
 use std::{
   env::temp_dir,
   error::Error as StdError,
-  fs::{copy, create_dir_all, read_dir, remove_dir_all},
+  fs::{copy, create_dir_all, read_dir, remove_dir_all, write},
   mem::take,
   path::{Path, PathBuf},
   slice::from_ref,
@@ -18,12 +23,14 @@ use std::{
 
 use anydb_base::{OwnedDatum, SqlDiag, SqlType};
 use anydb_pg_abi::{
-  CFuncSpec, ControlInstallReq, PgAbiHost, error::AbiError, parse_created_type_def,
+  CFuncSpec, ControlInstallReq, PgAbiHost, UPSTREAM_EXT_BUILD, UPSTREAM_EXT_NAME_LI,
+  error::AbiError, loader::PgSharedLib, parse_created_type_def,
 };
 use anydb_plugin_spi::{
   InstalledExtension, PluginCallCtx, PluginErr, PluginFuncDef, PluginRegistry, PluginSqlHost,
-  PluginSqlResult, PluginVolatility, Result as SpiResult,
+  PluginSqlResult, PluginSqlRow, PluginVolatility, Result as SpiResult,
 };
+use ihash::{HashMap, HashMapExt};
 
 type TestResult = Result<(), Box<dyn StdError>>;
 
@@ -37,24 +44,16 @@ impl TempExtDir {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let path = temp_dir().join(format!("anydb_pg19_contrib_{nanos}"));
     create_dir_all(&path)?;
-    let share_dir = upstream_dir.join("share");
-    if let Ok(entry_li) = read_dir(upstream_dir) {
+    for sub in [upstream_dir.to_path_buf(), upstream_dir.join("share")] {
+      let Ok(entry_li) = read_dir(&sub) else {
+        continue;
+      };
       for entry in entry_li.flatten() {
         let src = entry.path();
         let Some(name) = src.file_name() else {
           continue;
         };
         if src.is_file() {
-          copy(&src, path.join(name))?;
-        }
-      }
-    }
-    if let Ok(entry_li) = read_dir(share_dir) {
-      for entry in entry_li.flatten() {
-        let src = entry.path();
-        if src.is_file()
-          && let Some(name) = src.file_name()
-        {
           copy(&src, path.join(name))?;
         }
       }
@@ -69,10 +68,31 @@ impl Drop for TempExtDir {
   }
 }
 
-/// Plugin host that executes extension install scripts and loads every `LANGUAGE C` function.
+/// Resolves the upstream artifact directory, failing loudly when the build advertised it.
+fn upstream_dir() -> Result<Option<TempExtDir>, Box<dyn StdError>> {
+  if !UPSTREAM_EXT_BUILD {
+    return Ok(None);
+  }
+  let dir = PgAbiHost::upstream_ext_dir()
+    .expect("upstream build advertised, but no upstream extension directory was found");
+  let temp = TempExtDir::create(&dir)?;
+  for name in UPSTREAM_EXT_NAME_LI {
+    let so_path = temp.path.join(format!("{name}.so"));
+    assert!(
+      so_path.is_file(),
+      "upstream module `{name}` was not compiled to {}",
+      so_path.display()
+    );
+  }
+  Ok(Some(temp))
+}
+
+/// SQL host that executes extension install scripts and routes SPI callbacks.
 struct ContribHost {
   abi: PgAbiHost,
   registry: PluginRegistry,
+  stmt_log: Vec<String>,
+  table_map: HashMap<String, Vec<Vec<OwnedDatum>>>,
 }
 
 impl ContribHost {
@@ -82,6 +102,8 @@ impl ContribHost {
     Self {
       abi,
       registry: PluginRegistry::new(),
+      stmt_log: Vec::new(),
+      table_map: HashMap::new(),
     }
   }
 
@@ -92,6 +114,100 @@ impl ContribHost {
       .cloned()
       .unwrap_or_else(|| panic!("missing function {name}/{nargs}"))
   }
+
+  fn apply_set(&mut self, stmt: &str) {
+    let lower = stmt.to_ascii_lowercase();
+    let rest = lower.strip_prefix("set ").unwrap_or(stmt).trim();
+    let Some((name, value)) = rest.split_once('=').or_else(|| rest.split_once(" to ")) else {
+      return;
+    };
+    let value = value.trim().trim_matches('\'').trim_matches('"');
+    self.set_guc(name.trim(), value).ok();
+  }
+
+  fn create_table(&mut self, stmt: &str) {
+    let Some(open) = stmt.find('(') else {
+      return;
+    };
+    if matching_paren(stmt, open).is_none() {
+      return;
+    }
+    let name = stmt
+      .get("create table".len()..open)
+      .unwrap_or_default()
+      .trim()
+      .trim_start_matches("if not exists")
+      .trim()
+      .trim_matches('"')
+      .to_ascii_lowercase();
+    self.table_map.entry(name).or_default();
+  }
+
+  fn insert_rows(&mut self, stmt: &str) {
+    let Some(values_pos) = find_word(&stmt.to_ascii_lowercase(), "values") else {
+      return;
+    };
+    let head = stmt
+      .get("insert into".len()..values_pos)
+      .unwrap_or_default()
+      .trim()
+      .trim_matches('"')
+      .to_ascii_lowercase();
+    let row_li = self.table_map.entry(head).or_default();
+    let tail = stmt.get(values_pos + "values".len()..).unwrap_or_default();
+    for tuple in tuple_body_li(tail) {
+      let mut row = Vec::new();
+      for value in split_top_level(tuple) {
+        row.push(parse_literal(value.trim()));
+      }
+      row_li.push(row);
+    }
+  }
+
+  fn select(&self, stmt: &str) -> SpiResult<PluginSqlResult> {
+    let lower = stmt.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("select count(*) from ") {
+      let name = rest.trim().trim_matches(';').trim().trim_matches('"');
+      let count = self.table_map.get(name).map_or(0, Vec::len);
+      return Ok(PluginSqlResult {
+        col_name_li: vec![String::from("count")],
+        col_ty_li: vec![SqlType::Int8],
+        row_li: vec![PluginSqlRow {
+          value_li: vec![OwnedDatum::Int8(count as i64)],
+        }],
+        affected_rows: 1,
+      });
+    }
+    if lower.starts_with("select ") {
+      let expr = stmt.get("select".len()..).unwrap_or_default().trim();
+      let datum = parse_literal(expr.trim_end_matches(';').trim());
+      let col_ty = datum.sql_type().unwrap_or(SqlType::Text);
+      return Ok(PluginSqlResult {
+        col_name_li: vec![String::from("?column?")],
+        col_ty_li: vec![col_ty],
+        row_li: vec![PluginSqlRow {
+          value_li: vec![datum],
+        }],
+        affected_rows: 1,
+      });
+    }
+    Err(plugin_err("0A000", format!("unsupported SELECT: {stmt}")))
+  }
+
+  fn load_or_skip_function(&mut self, stmt: &str) -> SpiResult<()> {
+    let lower = stmt.to_ascii_lowercase();
+    if ["internal", "sql", "plpgsql", "c"]
+      .iter()
+      .filter(|lang| **lang != "c")
+      .any(|lang| has_language(&lower, lang))
+    {
+      return Ok(());
+    }
+    if !has_language(&lower, "c") {
+      return Ok(());
+    }
+    parse_create_function(stmt, &mut self.abi, &mut self.registry)
+  }
 }
 
 impl PluginSqlHost for ContribHost {
@@ -101,14 +217,59 @@ impl PluginSqlHost for ContribHost {
     _read_only: bool,
     _max_rows: u64,
   ) -> SpiResult<PluginSqlResult> {
-    if let Some(def) = parse_created_type_def(sql) {
+    let stmt = sql.trim();
+    if stmt.is_empty() {
+      return Ok(PluginSqlResult::default());
+    }
+    self.stmt_log.push(stmt.to_owned());
+    if let Some(def) = parse_created_type_def(stmt) {
       self.registry.register_type(def);
       return Ok(PluginSqlResult::default());
     }
-    if is_create_function(sql) {
-      parse_create_function(sql, &mut self.abi, &mut self.registry)?;
+    let lower = stmt.to_ascii_lowercase();
+    if is_create_function(stmt) {
+      self.load_or_skip_function(stmt)?;
+      return Ok(PluginSqlResult::default());
     }
-    Ok(PluginSqlResult::default())
+    if lower.starts_with("create operator class")
+      || lower.starts_with("create operator family")
+      || lower.starts_with("create operator ")
+      || lower.starts_with("create cast")
+      || lower.starts_with("create aggregate")
+      || lower.starts_with("create domain")
+      || lower.starts_with("create view")
+      || lower.starts_with("create or replace view")
+      || lower.starts_with("create index")
+      || lower.starts_with("create unique index")
+      || lower.starts_with("create text search")
+      || lower.starts_with("alter ")
+      || lower.starts_with("drop ")
+      || lower.starts_with("comment ")
+      || lower.starts_with("grant ")
+      || lower.starts_with("revoke ")
+      || lower.starts_with("reset ")
+    {
+      return Ok(PluginSqlResult::default());
+    }
+    if lower.starts_with("create table") {
+      self.create_table(stmt);
+      return Ok(PluginSqlResult::default());
+    }
+    if lower.starts_with("insert into") {
+      self.insert_rows(stmt);
+      return Ok(PluginSqlResult::default());
+    }
+    if lower.starts_with("set ") {
+      self.apply_set(stmt);
+      return Ok(PluginSqlResult::default());
+    }
+    if lower.starts_with("select") {
+      return self.select(stmt);
+    }
+    Err(plugin_err(
+      "0A000",
+      format!("unsupported extension script statement: {stmt}"),
+    ))
   }
 
   fn get_guc(&self, name: &str) -> Option<String> {
@@ -135,13 +296,8 @@ impl PluginCallCtx for CallCtx<'_> {
     self.host.set_guc(name, value)
   }
 
-  fn exec_sql(
-    &mut self,
-    _sql: &str,
-    _read_only: bool,
-    _max_rows: u64,
-  ) -> SpiResult<PluginSqlResult> {
-    Ok(PluginSqlResult::default())
+  fn exec_sql(&mut self, sql: &str, read_only: bool, max_rows: u64) -> SpiResult<PluginSqlResult> {
+    self.host.exec_sql(sql, read_only, max_rows)
   }
 }
 
@@ -159,33 +315,34 @@ fn parse_create_function(
   let lower = trimmed.to_ascii_lowercase();
   let keyword_end = lower
     .find("function")
-    .ok_or_else(|| plugin_err("CREATE FUNCTION keyword missing"))?
+    .ok_or_else(|| plugin_err("0A000", "CREATE FUNCTION keyword missing"))?
     + "function".len();
   let rest = trimmed.get(keyword_end..).unwrap_or_default().trim_start();
   let open = rest
     .find('(')
-    .ok_or_else(|| plugin_err("CREATE FUNCTION argument list missing"))?;
+    .ok_or_else(|| plugin_err("0A000", "CREATE FUNCTION argument list missing"))?;
   let sql_name = rest[..open].trim().trim_matches('"').to_ascii_lowercase();
   let close = matching_paren(rest, open)
-    .ok_or_else(|| plugin_err("CREATE FUNCTION argument list is unbalanced"))?;
+    .ok_or_else(|| plugin_err("0A000", "CREATE FUNCTION argument list is unbalanced"))?;
   let arg_body = rest.get(open + 1..close).unwrap_or_default();
   let tail = rest.get(close + 1..).unwrap_or_default();
   let tail_lower = tail.to_ascii_lowercase();
-  if has_language(&tail_lower, "internal") || has_language(&tail_lower, "sql") {
-    return Ok(());
-  }
   let ret_decl = returns_decl(tail)?;
-  let (returns_set, ret_name) = match ret_decl.strip_prefix("setof ") {
-    Some(rest) => (true, rest.trim()),
+  let ret_lower = ret_decl.to_ascii_lowercase();
+  let (returns_set, ret_name) = match ret_lower.strip_prefix("setof ") {
+    Some(_) => (
+      true,
+      ret_decl.get("setof ".len()..).unwrap_or_default().trim(),
+    ),
     None => (false, ret_decl.trim()),
   };
-  let as_pos =
-    find_word(&tail_lower, "as").ok_or_else(|| plugin_err("CREATE FUNCTION AS clause missing"))?;
+  let as_pos = find_word(&tail_lower, "as")
+    .ok_or_else(|| plugin_err("0A000", "CREATE FUNCTION AS clause missing"))?;
   let as_tail = tail.get(as_pos + 2..).unwrap_or_default();
   let literal_li = single_quote_li(as_tail);
   let module = literal_li
     .first()
-    .ok_or_else(|| plugin_err("CREATE FUNCTION module path missing"))?;
+    .ok_or_else(|| plugin_err("0A000", "CREATE FUNCTION module path missing"))?;
   let symbol = literal_li
     .get(1)
     .map_or_else(|| sql_name.clone(), |sym| sym.to_ascii_lowercase());
@@ -266,7 +423,7 @@ fn find_word(haystack: &str, word: &str) -> Option<usize> {
 fn returns_decl(tail: &str) -> SpiResult<&str> {
   let lower = tail.to_ascii_lowercase();
   let start = find_word(&lower, "returns")
-    .ok_or_else(|| plugin_err("CREATE FUNCTION RETURNS clause missing"))?
+    .ok_or_else(|| plugin_err("0A000", "CREATE FUNCTION RETURNS clause missing"))?
     + "returns".len();
   let body = tail.get(start..).unwrap_or_default();
   let body_lower = body.to_ascii_lowercase();
@@ -303,19 +460,25 @@ fn single_quote_li(text: &str) -> Vec<String> {
   out_li
 }
 
+/// Splits a function argument list, skipping `OUT` parameters like PostgreSQL does.
 fn split_arg_ty_li(body: &str) -> Vec<SqlType> {
   if body.trim().is_empty() {
     return Vec::new();
   }
   body
     .split(',')
-    .map(|part| {
-      let ty_name = part
+    .filter_map(|part| {
+      let trimmed = part.trim();
+      let lowered = trimmed.to_ascii_lowercase();
+      if lowered.starts_with("out ") {
+        return None;
+      }
+      let ty_name = trimmed
         .split_whitespace()
         .last()
         .unwrap_or_default()
         .trim_matches('"');
-      map_sql_type(ty_name)
+      Some(map_sql_type(ty_name))
     })
     .collect()
 }
@@ -334,6 +497,8 @@ fn map_sql_type(name: &str) -> SqlType {
     "text" => SqlType::Text,
     "cstring" => SqlType::Cstring,
     "internal" => SqlType::Internal,
+    "void" => SqlType::Void,
+    "record" => SqlType::Text,
     "bytea" => SqlType::Bytea,
     "uuid" => SqlType::Uuid,
     "point" => SqlType::Point,
@@ -347,8 +512,74 @@ fn map_sql_type(name: &str) -> SqlType {
   }
 }
 
-fn plugin_err(message: &str) -> PluginErr {
-  Box::new(SqlDiag::new("XX000", message))
+fn plugin_err(sqlstate: &'static str, message: impl Into<String>) -> PluginErr {
+  Box::new(SqlDiag::new(sqlstate, message))
+}
+
+fn parse_literal(raw: &str) -> OwnedDatum {
+  let trimmed = raw.trim();
+  if trimmed.eq_ignore_ascii_case("null") {
+    return OwnedDatum::Null;
+  }
+  if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+    let inner = trimmed[1..trimmed.len() - 1].replace("''", "'");
+    return OwnedDatum::Text(inner.into());
+  }
+  if let Ok(value) = trimmed.parse::<i64>() {
+    return if value >= i64::from(i32::MIN) && value <= i64::from(i32::MAX) {
+      OwnedDatum::Int4(value as i32)
+    } else {
+      OwnedDatum::Int8(value)
+    };
+  }
+  OwnedDatum::Text(trimmed.into())
+}
+
+fn split_top_level(body: &str) -> Vec<&str> {
+  let mut out_li = Vec::new();
+  let mut depth = 0usize;
+  let mut start = 0usize;
+  let mut in_quote = false;
+  for (idx, ch) in body.char_indices() {
+    match ch {
+      '\'' => in_quote = !in_quote,
+      '(' if !in_quote => depth += 1,
+      ')' if !in_quote => depth = depth.saturating_sub(1),
+      ',' if !in_quote && depth == 0 => {
+        out_li.push(&body[start..idx]);
+        start = idx + 1;
+      }
+      _ => {}
+    }
+  }
+  out_li.push(&body[start..]);
+  out_li
+}
+
+fn tuple_body_li(tail: &str) -> Vec<&str> {
+  let mut out_li = Vec::new();
+  let mut depth = 0usize;
+  let mut start = 0usize;
+  let mut in_quote = false;
+  for (idx, ch) in tail.char_indices() {
+    match ch {
+      '\'' => in_quote = !in_quote,
+      '(' if !in_quote => {
+        if depth == 0 {
+          start = idx + 1;
+        }
+        depth += 1;
+      }
+      ')' if !in_quote => {
+        depth = depth.saturating_sub(1);
+        if depth == 0 {
+          out_li.push(&tail[start..idx]);
+        }
+      }
+      _ => {}
+    }
+  }
+  out_li
 }
 
 fn install(
@@ -431,21 +662,40 @@ fn as_bool(value: OwnedDatum) -> bool {
   }
 }
 
-fn upstream_dir() -> Result<Option<TempExtDir>, Box<dyn StdError>> {
-  let Some(dir) = PgAbiHost::upstream_ext_dir() else {
-    return Ok(None);
+fn abi_sqlstate<'a>(err: &'a (dyn StdError + 'static)) -> &'a str {
+  match err.downcast_ref::<AbiError>() {
+    Some(AbiError::PgError(diag)) => diag.sqlstate,
+    _ => "XX000",
+  }
+}
+
+fn need_dir() -> Result<Option<TempExtDir>, Box<dyn StdError>> {
+  upstream_dir()
+}
+
+#[test]
+fn upstream_modules_compile_and_load() -> TestResult {
+  let Some(dir) = need_dir()? else {
+    return Ok(());
   };
-  TempExtDir::create(&dir).map(Some)
+  for name in UPSTREAM_EXT_NAME_LI {
+    let so_path = dir.path.join(format!("{name}.so"));
+    assert!(so_path.is_file(), "missing {name}.so");
+    let lib = PgSharedLib::open(&so_path).map_err(|err| -> Box<dyn StdError> { Box::new(err) })?;
+    assert!(
+      lib.pg_major() >= 1900,
+      "module `{name}` reported PostgreSQL major {}",
+      lib.pg_major()
+    );
+  }
+  Ok(())
 }
 
 #[test]
 fn ltree_contrib_live_fmgr_varlena_binary_io_and_errors() -> TestResult {
-  let Some(dir) = upstream_dir()? else {
+  let Some(dir) = need_dir()? else {
     return Ok(());
   };
-  if !dir.path.join("ltree.so").is_file() {
-    return Ok(());
-  }
   let mut host = ContribHost::new(&dir.path);
   let installed = install(&mut host, &dir.path, "ltree")?;
   assert_eq!(installed.version, "1.3");
@@ -462,6 +712,18 @@ fn ltree_contrib_live_fmgr_varlena_binary_io_and_errors() -> TestResult {
       .type_name_li
       .iter()
       .any(|name| name == "ltxtquery")
+  );
+  // Operator classes and operators from the real script must have reached the host.
+  assert!(host.stmt_log.iter().any(|stmt| {
+    stmt
+      .to_ascii_lowercase()
+      .starts_with("create operator class")
+  }));
+  assert!(
+    host
+      .stmt_log
+      .iter()
+      .any(|stmt| stmt.to_ascii_lowercase().starts_with("create operator "))
   );
 
   let root = scalar(&mut host, "ltree_in", 1, &[text("Top.Science.Astronomy")])?;
@@ -563,25 +825,15 @@ fn ltree_contrib_live_fmgr_varlena_binary_io_and_errors() -> TestResult {
 
   let err = scalar(&mut host, "ltree_in", 1, &[text("Top..Science")])
     .expect_err("invalid ltree literal must raise ereport(ERROR)");
-  let diag = err
-    .downcast_ref::<AbiError>()
-    .map(|err| match err {
-      AbiError::PgError(diag) => diag.sqlstate,
-      _ => "XX000",
-    })
-    .unwrap_or("XX000");
-  assert_eq!(diag, "42601");
+  assert_eq!(abi_sqlstate(err.as_ref()), "42601");
   Ok(())
 }
 
 #[test]
 fn citext_contrib_live_case_folding_hashing_and_types() -> TestResult {
-  let Some(dir) = upstream_dir()? else {
+  let Some(dir) = need_dir()? else {
     return Ok(());
   };
-  if !dir.path.join("citext.so").is_file() {
-    return Ok(());
-  }
   let mut host = ContribHost::new(&dir.path);
   let installed = install(&mut host, &dir.path, "citext")?;
   assert_eq!(installed.version, "1.8");
@@ -647,18 +899,21 @@ fn citext_contrib_live_case_folding_hashing_and_types() -> TestResult {
 
 #[test]
 fn isn_contrib_live_guc_ereport_and_int8_storage() -> TestResult {
-  let Some(dir) = upstream_dir()? else {
+  let Some(dir) = need_dir()? else {
     return Ok(());
   };
-  if !dir.path.join("isn.so").is_file() {
-    return Ok(());
-  }
   let mut host = ContribHost::new(&dir.path);
   let installed = install(&mut host, &dir.path, "isn")?;
   assert_eq!(installed.version, "1.3");
   for name in ["ean13", "isbn", "upc"] {
     assert!(installed.type_name_li.iter().any(|item| item == name));
   }
+  assert!(
+    host
+      .stmt_log
+      .iter()
+      .any(|stmt| stmt.to_ascii_lowercase().starts_with("create cast"))
+  );
   let ean_ty = host
     .registry
     .resolve_type("ean13")
@@ -683,14 +938,7 @@ fn isn_contrib_live_guc_ereport_and_int8_storage() -> TestResult {
 
   let err = scalar(&mut host, "ean13_in", 1, &[text("9780123456780")])
     .expect_err("invalid check digit must raise ereport(ERROR)");
-  let diag = err
-    .downcast_ref::<AbiError>()
-    .map(|err| match err {
-      AbiError::PgError(diag) => diag.sqlstate,
-      _ => "XX000",
-    })
-    .unwrap_or("XX000");
-  assert_eq!(diag, "22P02");
+  assert_eq!(abi_sqlstate(err.as_ref()), "22P02");
 
   {
     let mut ctx = CallCtx { host: &mut host };
@@ -715,12 +963,9 @@ fn isn_contrib_live_guc_ereport_and_int8_storage() -> TestResult {
 
 #[test]
 fn uuid_ossp_contrib_live_md5_sha1_cryptohash() -> TestResult {
-  let Some(dir) = upstream_dir()? else {
+  let Some(dir) = need_dir()? else {
     return Ok(());
   };
-  if !dir.path.join("uuid-ossp.so").is_file() {
-    return Ok(());
-  }
   let mut host = ContribHost::new(&dir.path);
   let installed = install(&mut host, &dir.path, "uuid-ossp")?;
   assert_eq!(installed.version, "1.1");
@@ -766,12 +1011,9 @@ fn uuid_ossp_contrib_live_md5_sha1_cryptohash() -> TestResult {
 
 #[test]
 fn earthdistance_contrib_live_point_and_math() -> TestResult {
-  let Some(dir) = upstream_dir()? else {
+  let Some(dir) = need_dir()? else {
     return Ok(());
   };
-  if !dir.path.join("earthdistance.so").is_file() {
-    return Ok(());
-  }
   let so_path = dir.path.join("earthdistance.so");
   assert!(so_path.is_file(), "earthdistance.so missing");
   let mut host = ContribHost::new(&dir.path);
@@ -803,5 +1045,261 @@ fn earthdistance_contrib_live_point_and_math() -> TestResult {
     panic!("geo_distance must return float8");
   };
   assert!((miles - 69.093).abs() < 0.01, "miles={miles}");
+  Ok(())
+}
+
+#[test]
+fn btree_gin_contrib_live_operator_classes_and_consistency() -> TestResult {
+  let Some(dir) = need_dir()? else {
+    return Ok(());
+  };
+  let mut host = ContribHost::new(&dir.path);
+  let installed = install(&mut host, &dir.path, "btree_gin")?;
+  assert_eq!(installed.version, "1.4");
+  assert!(
+    host.stmt_log.iter().any(|stmt| stmt
+      .to_ascii_lowercase()
+      .starts_with("create operator class")),
+    "btree_gin install script never declared its GIN operator classes"
+  );
+
+  let so_path = dir.path.join("btree_gin.so");
+  let consistent = host
+    .abi
+    .load_c_func(
+      CFuncSpec {
+        sql_name: "gin_btree_consistent",
+        mod_spec: so_path.to_str().ok_or("btree_gin path is not UTF-8")?,
+        link_symbol: "gin_btree_consistent",
+        arg_ty_li: vec![
+          SqlType::Internal,
+          SqlType::Int2,
+          SqlType::Text,
+          SqlType::Int4,
+          SqlType::Internal,
+          SqlType::Internal,
+        ],
+        ret_ty: SqlType::Bool,
+        strict: false,
+        returns_set: false,
+        volatility: PluginVolatility::Immutable,
+      },
+      &mut host.registry,
+    )
+    .map_err(|err| -> Box<dyn StdError> { Box::new(err) })?;
+  let mut ctx = CallCtx { host: &mut host };
+  let recheck = consistent
+    .eval_scalar(
+      &[
+        text(""),
+        OwnedDatum::Int2(0),
+        text(""),
+        OwnedDatum::Int4(0),
+        text(""),
+        text(""),
+      ],
+      &mut ctx,
+    )
+    .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
+  assert!(as_bool(recheck));
+  Ok(())
+}
+
+#[test]
+fn pg_stat_statements_contrib_live_load_guc_and_preload_error() -> TestResult {
+  let Some(dir) = need_dir()? else {
+    return Ok(());
+  };
+  let mut host = ContribHost::new(&dir.path);
+  let installed = install(&mut host, &dir.path, "pg_stat_statements")?;
+  assert_eq!(installed.version, "1.13");
+  assert!(
+    host
+      .stmt_log
+      .iter()
+      .any(|stmt| stmt.to_ascii_lowercase().starts_with("create view")),
+    "pg_stat_statements install script never declared its view"
+  );
+  assert!(
+    host
+      .stmt_log
+      .iter()
+      .any(|stmt| stmt.to_ascii_lowercase().contains("drop view")),
+    "pg_stat_statements upgrade chain never executed its DROP VIEW"
+  );
+
+  let so_path = dir.path.join("pg_stat_statements.so");
+  let reset = host
+    .abi
+    .load_c_func(
+      CFuncSpec {
+        sql_name: "pg_stat_statements_reset",
+        mod_spec: so_path
+          .to_str()
+          .ok_or("pg_stat_statements path is not UTF-8")?,
+        link_symbol: "pg_stat_statements_reset",
+        arg_ty_li: Vec::new(),
+        ret_ty: SqlType::Void,
+        strict: false,
+        returns_set: false,
+        volatility: PluginVolatility::Volatile,
+      },
+      &mut host.registry,
+    )
+    .map_err(|err| -> Box<dyn StdError> { Box::new(err) })?;
+  let mut ctx = CallCtx { host: &mut host };
+  let err = reset
+    .eval_scalar(&[], &mut ctx)
+    .map_err(AbiError::from)
+    .expect_err("pg_stat_statements must reject calls without shared preload");
+  assert_eq!(abi_sqlstate(&err), "55000");
+  assert!(
+    format!("{err}").contains("shared_preload_libraries"),
+    "unexpected error: {err}"
+  );
+
+  // The real set-returning entry point is loaded too; it must fail the same way
+  // before materializing any tuples.
+  let stats = host
+    .abi
+    .load_c_func(
+      CFuncSpec {
+        sql_name: "pg_stat_statements",
+        mod_spec: so_path
+          .to_str()
+          .ok_or("pg_stat_statements path is not UTF-8")?,
+        link_symbol: "pg_stat_statements_1_13",
+        arg_ty_li: vec![SqlType::Bool],
+        ret_ty: SqlType::Text,
+        strict: true,
+        returns_set: true,
+        volatility: PluginVolatility::Volatile,
+      },
+      &mut host.registry,
+    )
+    .map_err(|err| -> Box<dyn StdError> { Box::new(err) })?;
+  let mut ctx = CallCtx { host: &mut host };
+  let srf_err = stats
+    .eval_set(&[OwnedDatum::Bool(true)], &mut ctx)
+    .map_err(AbiError::from)
+    .expect_err("pg_stat_statements SRF must reject calls without shared preload");
+  assert_eq!(abi_sqlstate(&srf_err), "55000");
+  Ok(())
+}
+
+#[test]
+fn c_fixture_sql_host_exercises_srf_spi_guc_and_memory_contexts() -> TestResult {
+  let Some(fixture) = PgAbiHost::fixture_so_path() else {
+    return Err("the C ABI fixture was not compiled by plugin/pg_abi/build.rs".into());
+  };
+  assert!(
+    fixture.is_file(),
+    "fixture .so missing at {}",
+    fixture.display()
+  );
+  let Some(dir) = need_dir()? else {
+    return Ok(());
+  };
+  let fixture_path = fixture.to_str().ok_or("fixture path is not valid UTF-8")?;
+  write(
+    dir.path.join("c_ext_fixture.control"),
+    format!(
+      "comment = 'C ABI fixture'\ndefault_version = '1.0'\nrelocatable = true\nmodule_pathname = '{fixture_path}'\n"
+    ),
+  )?;
+  write(
+    dir.path.join("c_ext_fixture--1.0.sql"),
+    "
+CREATE FUNCTION c_add_mul(int4, int4) RETURNS int4 AS 'MODULE_PATHNAME', 'add_mul' LANGUAGE C STRICT;
+CREATE FUNCTION c_gen_squares(int4) RETURNS SETOF int4 AS 'MODULE_PATHNAME', 'gen_squares' LANGUAGE C STRICT;
+CREATE FUNCTION c_spi_eval_int(text) RETURNS int4 AS 'MODULE_PATHNAME', 'spi_eval_int' LANGUAGE C STRICT;
+CREATE FUNCTION c_memctx_roundtrip(int4) RETURNS int4 AS 'MODULE_PATHNAME', 'memctx_roundtrip' LANGUAGE C STRICT;
+",
+  )?;
+
+  let mut host = ContribHost::new(&dir.path);
+  let installed = install(&mut host, &dir.path, "c_ext_fixture")?;
+  assert_eq!(installed.version, "1.0");
+  assert_eq!(
+    host.registry.get_guc("c_ext_fixture.multiplier"),
+    Some("10")
+  );
+  assert_eq!(host.stmt_log.len(), 4);
+
+  host
+    .exec_sql(
+      "CREATE TABLE items (id int4 PRIMARY KEY, name text)",
+      false,
+      0,
+    )
+    .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
+  host
+    .exec_sql(
+      "INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+      false,
+      0,
+    )
+    .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
+
+  assert_eq!(
+    scalar(
+      &mut host,
+      "c_add_mul",
+      2,
+      &[OwnedDatum::Int4(3), OwnedDatum::Int4(4)]
+    )?,
+    OwnedDatum::Int4(70)
+  );
+  {
+    let mut ctx = CallCtx { host: &mut host };
+    ctx
+      .set_guc("c_ext_fixture.multiplier", "3")
+      .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
+  }
+  assert_eq!(
+    scalar(
+      &mut host,
+      "c_add_mul",
+      2,
+      &[OwnedDatum::Int4(3), OwnedDatum::Int4(4)]
+    )?,
+    OwnedDatum::Int4(21)
+  );
+
+  let srf = host.func("c_gen_squares", 1);
+  let mut ctx = CallCtx { host: &mut host };
+  let square_row_li = srf
+    .eval_set(&[OwnedDatum::Int4(4)], &mut ctx)
+    .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
+  assert_eq!(
+    square_row_li,
+    vec![
+      vec![OwnedDatum::Int4(1)],
+      vec![OwnedDatum::Int4(4)],
+      vec![OwnedDatum::Int4(9)],
+      vec![OwnedDatum::Int4(16)],
+    ]
+  );
+
+  let spi = host.func("c_spi_eval_int", 1);
+  let mut ctx = CallCtx { host: &mut host };
+  let count = spi
+    .eval_scalar(&[text("SELECT count(*) FROM items")], &mut ctx)
+    .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
+  assert_eq!(count, OwnedDatum::Int4(3));
+  assert!(
+    host
+      .stmt_log
+      .iter()
+      .any(|stmt| stmt == "SELECT count(*) FROM items"),
+    "SPI subquery never reached the SQL host"
+  );
+
+  let memctx = host.func("c_memctx_roundtrip", 1);
+  let mut ctx = CallCtx { host: &mut host };
+  let ok = memctx
+    .eval_scalar(&[OwnedDatum::Int4(256)], &mut ctx)
+    .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
+  assert_eq!(ok, OwnedDatum::Int4(1));
   Ok(())
 }

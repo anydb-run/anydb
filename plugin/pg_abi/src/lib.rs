@@ -2,6 +2,7 @@
 
 pub mod abi_types;
 pub mod array;
+mod btree_cmp;
 pub mod control;
 pub mod cryptohash;
 pub mod error;
@@ -103,6 +104,23 @@ pub struct ControlInstallReq<'a> {
 /// Name of the C `.so` fixture compiled by `build.rs` for integration testing.
 const FIXTURE_SO_NAME: &str = "c_ext_fixture.so";
 
+/// Whether this build compiled the mirrored upstream PostgreSQL 19 `contrib` modules.
+///
+/// Integration tests use it to distinguish "no PG 19 headers on this host, upstream suite
+/// intentionally skipped" from "upstream build active, every expected `.so` must load".
+pub const UPSTREAM_EXT_BUILD: bool = option_env!("PG_ABI_UPSTREAM_EXT").is_some();
+
+/// Upstream `contrib` modules the build script must produce when the build is active.
+pub const UPSTREAM_EXT_NAME_LI: &[&str] = &[
+  "ltree",
+  "citext",
+  "isn",
+  "earthdistance",
+  "uuid-ossp",
+  "btree_gin",
+  "pg_stat_statements",
+];
+
 /// Single-core PostgreSQL C-ABI extension host managing `.control` discovery, `.so` handles, and V1 dispatch.
 pub struct PgAbiHost {
   control_dir_li: Vec<PathBuf>,
@@ -127,6 +145,12 @@ impl PgAbiHost {
   #[must_use]
   pub fn fixture_so_path() -> Option<PathBuf> {
     option_env!("PG_ABI_TEST_FIXTURE")?;
+    if let Some(dir) = option_env!("PG_ABI_FIXTURE_DIR") {
+      let path = PathBuf::from(dir).join(FIXTURE_SO_NAME);
+      if path.is_file() {
+        return Some(path);
+      }
+    }
     build_artifact_path(FIXTURE_SO_NAME, false)
   }
 
@@ -139,6 +163,14 @@ impl PgAbiHost {
   #[must_use]
   pub fn upstream_ext_dir() -> Option<PathBuf> {
     option_env!("PG_ABI_UPSTREAM_EXT")?;
+    // The build script records its own `OUT_DIR/upstream`; prefer it so a cached test
+    // binary cannot resolve an older build directory left behind by another worktree.
+    if let Some(dir) = option_env!("PG_ABI_UPSTREAM_DIR") {
+      let path = PathBuf::from(dir);
+      if path.is_dir() {
+        return Some(path);
+      }
+    }
     build_artifact_path("upstream", true)
   }
 
@@ -188,13 +220,17 @@ impl PgAbiHost {
   }
 
   /// Registers an additional filesystem search directory for `.control`, `.sql`, and `.so` files.
+  ///
+  /// Explicit caller directories take precedence over the built-in PostgreSQL system
+  /// directories, so a test or deployment can load its own build of an extension even when
+  /// the host distribution ships another version.
   pub fn add_search_dir(&mut self, dir: impl Into<PathBuf>) {
     let path = dir.into();
     if !self.control_dir_li.contains(&path) {
-      self.control_dir_li.push(path.clone());
+      self.control_dir_li.insert(0, path.clone());
     }
     if !self.lib_dir_li.contains(&path) {
-      self.lib_dir_li.push(path);
+      self.lib_dir_li.insert(0, path);
     }
   }
 
