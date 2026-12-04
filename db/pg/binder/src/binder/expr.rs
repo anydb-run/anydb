@@ -3,7 +3,7 @@
 use core::ops::Range;
 
 use anydb_base::SqlType;
-use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId, UnaryOp};
+use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId, UnaryOp, can_cast};
 use anydb_parser::{
   AstArena, Expr, ExprAstId, FrameBound, FrameClause, Literal, Node, NodeId, NodeList, NumKind,
   OrderByItem, TypeName, UnaryOp as AstUnaryOp, WindowDef,
@@ -1381,7 +1381,22 @@ impl<C: CatalogView> Binder<'_, C> {
       .first()
       .ok_or(Error::Internal("subquery output vanished"))?;
     let left = self.bind_expr(arena, expr)?;
-    let left = self.cast_expr(left, target.sql_type, CastContext::Implicit)?;
+    let left_ty = self.ty_of(left).sql_type;
+    // PostgreSQL resolves `left IN (subquery)` to a common comparison type
+    // instead of forcing the left operand down to the subquery output type.
+    // Keep the left width when the subquery type widens into it; the runtime
+    // comparison handles the remaining numeric width pairs.
+    let left =
+      if left_ty == SqlType::Unknown || can_cast(left_ty, target.sql_type, CastContext::Implicit) {
+        self.cast_expr(left, target.sql_type, CastContext::Implicit)?
+      } else if can_cast(target.sql_type, left_ty, CastContext::Implicit) {
+        left
+      } else {
+        return Err(Error::TypeMismatch {
+          from: left_ty.name(),
+          to: target.sql_type.name(),
+        });
+      };
     let slot = self.make_slot(Slot::Subquery(SubqueryRef {
       plan: out.plan,
       kind: SubqueryKind::In,
@@ -2031,6 +2046,16 @@ impl<C: CatalogView> Binder<'_, C> {
             self.coerce_numeric(value)?
           }
           AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => self.coerce_bool(value)?,
+          AggFunc::BitAnd | AggFunc::BitOr => {
+            let ty = self.ty_of(value).sql_type;
+            if ty != SqlType::Unknown && !ty.is_integer() {
+              return Err(Error::TypeMismatch {
+                from: ty.name(),
+                to: SqlType::Int8.name(),
+              });
+            }
+            value
+          }
           _ => value,
         };
         (Some(value), None)
@@ -2062,6 +2087,13 @@ impl<C: CatalogView> Binder<'_, C> {
         }
       }
       AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
+      AggFunc::BitAnd | AggFunc::BitOr => {
+        if arg_ty.sql_type == SqlType::Unknown {
+          SqlType::Int8
+        } else {
+          arg_ty.sql_type
+        }
+      }
       AggFunc::StringAgg => SqlType::Text,
       AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
     };

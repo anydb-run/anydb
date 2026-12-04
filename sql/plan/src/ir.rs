@@ -229,6 +229,10 @@ pub enum AggFunc {
   BoolAnd,
   /// `bool_or`.
   BoolOr,
+  /// `bit_and`.
+  BitAnd,
+  /// `bit_or`.
+  BitOr,
   /// `every`.
   Every,
   /// `string_agg`.
@@ -256,6 +260,8 @@ impl AggFunc {
       "max" => Self::Max,
       "bool_and" => Self::BoolAnd,
       "bool_or" => Self::BoolOr,
+      "bit_and" => Self::BitAnd,
+      "bit_or" => Self::BitOr,
       "every" => Self::Every,
       "string_agg" => Self::StringAgg,
       "array_agg" => Self::ArrayAgg,
@@ -277,6 +283,8 @@ impl AggFunc {
       Self::Max => "max",
       Self::BoolAnd => "bool_and",
       Self::BoolOr => "bool_or",
+      Self::BitAnd => "bit_and",
+      Self::BitOr => "bit_or",
       Self::Every => "every",
       Self::StringAgg => "string_agg",
       Self::ArrayAgg => "array_agg",

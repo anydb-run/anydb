@@ -2344,38 +2344,50 @@ impl SubqueryExec {
     if !self.initialized {
       self.initialized = true;
       let mut subquery_li: Vec<OwnedDatum> = Vec::new();
-      for plan in &mut self.plan_li {
-        ctx.checkpoint().await?;
-        let row_li = Box::pin(collect_all_async(&mut plan.child, ctx)).await?;
-        let value = match plan.kind {
-          SubqueryKind::Scalar => {
-            if row_li.len() > 1 {
-              return Err(Error::CardinalityViolation(
-                "more than one row returned by a subquery used as an expression",
-              ));
-            }
-            row_li
-              .first()
-              .and_then(|row| row.first())
-              .cloned()
-              .unwrap_or(OwnedDatum::Null)
+      // Scalar and EXISTS results are published before any `IN` comparison so
+      // `(SELECT expr) IN (SELECT ...)` sees the already-evaluated left value.
+      for in_pass in [false, true] {
+        for plan in &mut self.plan_li {
+          if (plan.kind == SubqueryKind::In) != in_pass {
+            continue;
           }
-          SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
-          SubqueryKind::In => match &plan.left {
-            // A correlated `IN` operand depends on the outer row, which this
-            // pre-pass cannot see; it stays `NULL` instead of guessing.
-            Some(left) => match left.eval_in(&[], ctx) {
-              Ok(left_value) => in_value(&left_value, &row_li),
-              Err(_) => OwnedDatum::Null,
+          ctx.checkpoint().await?;
+          let row_li = Box::pin(collect_all_async(&mut plan.child, ctx)).await?;
+          let value = match plan.kind {
+            SubqueryKind::Scalar => {
+              if row_li.len() > 1 {
+                return Err(Error::CardinalityViolation(
+                  "more than one row returned by a subquery used as an expression",
+                ));
+              }
+              row_li
+                .first()
+                .and_then(|row| row.first())
+                .cloned()
+                .unwrap_or(OwnedDatum::Null)
+            }
+            SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
+            SubqueryKind::In => match &plan.left {
+              // A correlated `IN` operand depends on the outer row, which this
+              // pre-pass cannot see; it stays `NULL` instead of guessing.
+              Some(left) => match left.eval_in(&[], ctx) {
+                Ok(left_value) => in_value(&left_value, &row_li),
+                Err(_) => OwnedDatum::Null,
+              },
+              None => OwnedDatum::Null,
             },
-            None => OwnedDatum::Null,
-          },
-        };
-        if subquery_li.len() <= plan.index {
-          subquery_li.resize(plan.index.saturating_add(1), OwnedDatum::Null);
-        }
-        if let Some(slot) = subquery_li.get_mut(plan.index) {
-          *slot = value;
+          };
+          if subquery_li.len() <= plan.index {
+            subquery_li.resize(plan.index.saturating_add(1), OwnedDatum::Null);
+          }
+          if let Some(slot) = subquery_li.get_mut(plan.index) {
+            *slot = value;
+          }
+          let mut shared = self.subquery.borrow_mut();
+          if shared.len() < subquery_li.len() {
+            shared.resize(subquery_li.len(), OwnedDatum::Null);
+          }
+          shared.clone_from(&subquery_li);
         }
       }
       *self.subquery.borrow_mut() = subquery_li;

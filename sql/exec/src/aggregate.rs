@@ -197,6 +197,8 @@ pub(crate) enum AggState {
     true_cnt: u64,
     false_cnt: u64,
   },
+  BitAnd(Option<i128>),
+  BitOr(Option<i128>),
   StringAgg {
     item_li: VecDeque<String>,
     delim: Option<String>,
@@ -253,6 +255,8 @@ impl AggState {
         true_cnt: 0,
         false_cnt: 0,
       },
+      AggFunc::BitAnd => Self::BitAnd(None),
+      AggFunc::BitOr => Self::BitOr(None),
       AggFunc::StringAgg => Self::StringAgg {
         item_li: VecDeque::new(),
         delim: None,
@@ -369,6 +373,18 @@ impl AggState {
           }
         }
       }
+      Self::BitAnd(current) => {
+        if let Some(value) = non_null(value) {
+          let raw = int_of(value).ok_or(Error::Invalid("bit_and expects an integer argument"))?;
+          *current = Some(current.map_or(raw, |current| current & raw));
+        }
+      }
+      Self::BitOr(current) => {
+        if let Some(value) = non_null(value) {
+          let raw = int_of(value).ok_or(Error::Invalid("bit_or expects an integer argument"))?;
+          *current = Some(current.map_or(raw, |current| current | raw));
+        }
+      }
       Self::StringAgg { item_li, .. } => {
         if let Some(value) = non_null(value) {
           item_li.push_back(datum_text(value));
@@ -469,6 +485,9 @@ impl AggState {
           }
         }
       }
+      // Bitwise aggregates cannot withdraw one contribution; a sliding frame
+      // rescans them instead of calling this path.
+      Self::BitAnd(_) | Self::BitOr(_) => {}
       Self::StringAgg { item_li, .. } => {
         if non_null(value).is_some() {
           item_li.pop_front();
@@ -528,6 +547,13 @@ impl AggState {
   /// `SUM` keeps an exact integer or decimal total and only narrows to the
   /// declared column type, so `int8` sums never lose precision through `f64`.
   pub(crate) fn finalize_typed(&self, func: AggFunc, ty: SqlType) -> Result<OwnedDatum> {
+    if matches!(func, AggFunc::BitAnd | AggFunc::BitOr) {
+      let value = match self {
+        Self::BitAnd(value) | Self::BitOr(value) => *value,
+        _ => None,
+      };
+      return Ok(value.map_or(OwnedDatum::Null, |value| bit_datum(value, ty)));
+    }
     if func == AggFunc::Sum
       && let Self::Sum {
         int,
@@ -693,6 +719,9 @@ impl AggState {
           OwnedDatum::Bool(*true_cnt > 0)
         }
       }
+      Self::BitAnd(value) | Self::BitOr(value) => value.map_or(OwnedDatum::Null, |value| {
+        OwnedDatum::Int8(i64::try_from(value).unwrap_or(i64::MAX))
+      }),
       Self::StringAgg { item_li, delim } => {
         if item_li.is_empty() {
           OwnedDatum::Null
@@ -770,6 +799,23 @@ impl AggState {
 
 fn non_null(value: Option<&OwnedDatum>) -> Option<&OwnedDatum> {
   value.filter(|value| !value.is_null())
+}
+
+/// Narrows a bitwise aggregate result back to the argument width.
+fn bit_datum(value: i128, ty: SqlType) -> OwnedDatum {
+  match ty {
+    SqlType::Int1 => OwnedDatum::Int1(value as i8),
+    SqlType::Int2 => OwnedDatum::Int2(value as i16),
+    SqlType::Int4 => OwnedDatum::Int4(value as i32),
+    SqlType::Int8 => OwnedDatum::Int8(value as i64),
+    SqlType::Int128 => OwnedDatum::Int128(value),
+    SqlType::Uint1 => OwnedDatum::Uint1(value as u8),
+    SqlType::Uint2 => OwnedDatum::Uint2(value as u16),
+    SqlType::Uint4 => OwnedDatum::Uint4(value as u32),
+    SqlType::Uint8 => OwnedDatum::Uint8(value as u64),
+    SqlType::Uint128 => OwnedDatum::Uint128(value as u128),
+    _ => OwnedDatum::Int8(value as i64),
+  }
 }
 
 fn numeric_from_f64(value: f64) -> OwnedDatum {

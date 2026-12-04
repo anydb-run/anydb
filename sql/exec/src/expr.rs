@@ -11,6 +11,7 @@ use anydb_base::{Datum, JsonbRef, OwnedDatum, SqlType};
 use anydb_expr::ExprId;
 use anydb_plan::PlanIr;
 use anydb_sql_dialect::{NoopSysViewProvider, SqlDialect};
+use bigdecimal::BigDecimal;
 use jiff::Timestamp;
 
 use crate::{
@@ -535,12 +536,89 @@ pub fn cmp_datum(left: &OwnedDatum, right: &OwnedDatum) -> Ordering {
     _ => match (int_key(left), int_key(right)) {
       (Some(left), Some(right)) => cmp_int_key(left, right),
       _ => {
+        if let Some(ordering) = cmp_numeric_mixed(left, right) {
+          return ordering;
+        }
         let left = canonical_encode(left, SqlType::Unknown).unwrap_or_default();
         let right = canonical_encode(right, SqlType::Unknown).unwrap_or_default();
         left.cmp(&right)
       }
     },
   }
+}
+
+/// Compares a `numeric` value against an integer or floating datum.
+///
+/// `IN (subquery)`, joins and sorts may leave the two sides at different
+/// numeric widths after a common type was chosen at bind time; comparing the
+/// canonical byte encodings would order them by tag instead of value.
+fn cmp_numeric_mixed(left: &OwnedDatum, right: &OwnedDatum) -> Option<Ordering> {
+  match (left, right) {
+    (OwnedDatum::Numeric(left), OwnedDatum::Numeric(right)) => Some(left.cmp(right)),
+    (OwnedDatum::Numeric(numeric), datum) => {
+      if let Some(decimal) = decimal_of(datum) {
+        return numeric.to_big_decimal().map(|left| left.cmp(&decimal));
+      }
+      let float = float_of(datum)?;
+      Some(cmp_f64(numeric.to_f64_lossy()?, float))
+    }
+    (datum, OwnedDatum::Numeric(numeric)) => {
+      if let Some(decimal) = decimal_of(datum) {
+        return numeric.to_big_decimal().map(|right| decimal.cmp(&right));
+      }
+      let float = float_of(datum)?;
+      Some(cmp_f64(float, numeric.to_f64_lossy()?))
+    }
+    (OwnedDatum::Float4(left), right) => Some(cmp_f64(f64::from(*left), integer_as_f64(right)?)),
+    (OwnedDatum::Float8(left), right) => Some(cmp_f64(*left, integer_as_f64(right)?)),
+    (left, OwnedDatum::Float4(right)) => Some(cmp_f64(integer_as_f64(left)?, f64::from(*right))),
+    (left, OwnedDatum::Float8(right)) => Some(cmp_f64(integer_as_f64(left)?, *right)),
+    _ => None,
+  }
+}
+
+/// Exact decimal form of an integer datum.
+fn decimal_of(value: &OwnedDatum) -> Option<BigDecimal> {
+  let number = match value {
+    OwnedDatum::Int1(value) => i128::from(*value),
+    OwnedDatum::Int2(value) => i128::from(*value),
+    OwnedDatum::Int4(value) => i128::from(*value),
+    OwnedDatum::Int8(value) => i128::from(*value),
+    OwnedDatum::Int128(value) => *value,
+    OwnedDatum::Uint1(value) => i128::from(*value),
+    OwnedDatum::Uint2(value) => i128::from(*value),
+    OwnedDatum::Uint4(value) => i128::from(*value),
+    OwnedDatum::Uint8(value) => i128::from(*value),
+    OwnedDatum::Uint128(value) => i128::try_from(*value).ok()?,
+    _ => return None,
+  };
+  Some(BigDecimal::from(number))
+}
+
+/// Floating value of a floating datum.
+fn float_of(value: &OwnedDatum) -> Option<f64> {
+  match value {
+    OwnedDatum::Float4(value) => Some(f64::from(*value)),
+    OwnedDatum::Float8(value) => Some(*value),
+    _ => None,
+  }
+}
+
+/// Floating value of an integer datum that fits exactly enough for comparison.
+fn integer_as_f64(value: &OwnedDatum) -> Option<f64> {
+  Some(match value {
+    OwnedDatum::Int1(value) => f64::from(*value),
+    OwnedDatum::Int2(value) => f64::from(*value),
+    OwnedDatum::Int4(value) => f64::from(*value),
+    OwnedDatum::Int8(value) => *value as f64,
+    OwnedDatum::Int128(value) => *value as f64,
+    OwnedDatum::Uint1(value) => f64::from(*value),
+    OwnedDatum::Uint2(value) => f64::from(*value),
+    OwnedDatum::Uint4(value) => f64::from(*value),
+    OwnedDatum::Uint8(value) => *value as f64,
+    OwnedDatum::Uint128(value) => *value as f64,
+    _ => return None,
+  })
 }
 
 /// Normalized integer domain shared by every signed and unsigned width.
