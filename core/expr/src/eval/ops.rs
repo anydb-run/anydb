@@ -1106,7 +1106,7 @@ fn cast_to_f64(datum: Datum<'_>) -> Result<f64> {
 }
 
 /// Widens a numeric datum to `PgNumeric`.
-fn to_numeric(datum: Datum<'_>) -> Result<PgNumeric> {
+pub(super) fn to_numeric(datum: Datum<'_>) -> Result<PgNumeric> {
   let value = match datum {
     Datum::Numeric(value) => value.clone(),
     Datum::Text(raw) => PgNumeric::from_str(raw.trim()).map_err(|_| Error::InvalidText {
@@ -1124,6 +1124,47 @@ fn to_numeric(datum: Datum<'_>) -> Result<PgNumeric> {
     }
   };
   Ok(value)
+}
+
+/// Converts a datum to the numeric payload that backs `money`.
+///
+/// Money values are modelled as fixed-precision numerics, so integer, float
+/// and numeric inputs convert exactly like `numeric`, while text accepts the
+/// PostgreSQL money spellings (`$1,234.56`, `(1,234.56)`, `-$1.00`).
+fn to_money(datum: Datum<'_>) -> Result<PgNumeric> {
+  match datum {
+    Datum::Text(raw) => parse_money_text(raw),
+    other => to_numeric(other),
+  }
+}
+
+/// Parses one PostgreSQL `money` input literal.
+fn parse_money_text(raw: &str) -> Result<PgNumeric> {
+  let mut text = raw.trim_ascii();
+  let mut negative = false;
+  if let Some(inner) = text
+    .strip_prefix('(')
+    .and_then(|rest| rest.strip_suffix(')'))
+  {
+    negative = true;
+    text = inner.trim_ascii();
+  }
+  let mut digits = String::with_capacity(text.len());
+  for ch in text.chars() {
+    match ch {
+      '$' | ',' | '_' | ' ' => {}
+      '-' => negative = !negative,
+      '+' => {}
+      other => digits.push(other),
+    }
+  }
+  if negative {
+    digits.insert(0, '-');
+  }
+  PgNumeric::from_str(&digits).map_err(|_| Error::InvalidText {
+    ty: "money",
+    value: String::from(raw.trim()),
+  })
 }
 
 /// Converts a finite float text into a `numeric` value.
@@ -1303,6 +1344,7 @@ pub(crate) fn cast_value<'a>(
     SqlType::Vector => cast_to_vector(value, ctx),
     SqlType::Date => cast_to_date(value),
     SqlType::Time => cast_to_time(value),
+    SqlType::Money => Ok(Datum::Numeric(ctx.alloc_numeric(to_money(value)?))),
     SqlType::Timestamp | SqlType::TimestampTz => Ok(Datum::Timestamp(cast_to_timestamp(value)?)),
     SqlType::TsVector => {
       let Datum::Text(raw) = value else {

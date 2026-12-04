@@ -1589,7 +1589,7 @@ fn is_table_catalog(kind: CatalogKind) -> bool {
     kind,
     CatalogKind::Attribute
       | CatalogKind::Index
-      | CatalogKind::Indexes
+      | CatalogKind::IndexView
       | CatalogKind::Constraint
       | CatalogKind::AttrDef
       | CatalogKind::TableView
@@ -2501,7 +2501,7 @@ fn table_row_as<S: MetaSource>(
     CatalogKind::Class => (inner == 0).then(|| (class_row(table), 1)),
     CatalogKind::Attribute => attribute_row(row_ctx.source, row_ctx.scope, table, inner),
     CatalogKind::Index => index_row(table, inner, row_ctx.oid_map),
-    CatalogKind::Indexes => {
+    CatalogKind::IndexView => {
       let idx_li = effective_index_li(table, row_ctx.oid_map);
       idx_li.get(inner).map(|(index, _)| {
         let mut def = String::from(if index.unique {

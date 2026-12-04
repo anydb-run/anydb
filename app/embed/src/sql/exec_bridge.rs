@@ -2174,6 +2174,15 @@ fn is_plain_btree_index(index: &IndexMeta) -> bool {
     && !index.key_col_li.is_empty()
 }
 
+/// Whether the index key encoding preserves PostgreSQL ordering.
+///
+/// JSONB keys use canonical text, which is exact for equality but not for
+/// PostgreSQL's structural ordering, so range bounds and ordered scans must
+/// not rely on the index for it.
+fn index_key_order_preserving(ty: SqlType) -> bool {
+  !matches!(ty, SqlType::Jsonb)
+}
+
 fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> Option<usize> {
   match plan.node(id)? {
     PlanNode::SingleRow => Some(0),
@@ -2854,10 +2863,14 @@ fn resolve_scan_order_limit(
             ok = false;
             break;
           }
-          let is_non_null = meta.column(cid).is_some_and(|c| c.not_null)
+          let Some(col_meta) = meta.column(cid) else {
+            ok = false;
+            break;
+          };
+          let is_non_null = col_meta.not_null
             || pred_ctx.eq_li.iter().any(|(c, _)| *c == cid)
             || pred_ctx.range_li.iter().any(|(c, ..)| *c == cid);
-          if !is_non_null {
+          if !is_non_null || !index_key_order_preserving(col_meta.pg_type) {
             ok = false;
             break;
           }
@@ -2971,6 +2984,10 @@ fn build_composite_key_bounds(
   let mut has_range = false;
   for (cid, op, val) in &pred_ctx.range_li {
     if *cid != next_cid {
+      continue;
+    }
+    if !index_key_order_preserving(next_ty) {
+      all_bounds_exact = false;
       continue;
     }
     let mut col_buf = prefix.clone();

@@ -73,7 +73,7 @@ pub enum CatalogKind {
   /// `pg_index`.
   Index,
   /// `pg_indexes`.
-  Indexes,
+  IndexView,
   /// `pg_statistic_ext`.
   StatisticExt,
   /// `pg_constraint`.
@@ -467,7 +467,7 @@ pub static RELATION_LI: &[RelationSpec] = &[
     PG_CATALOG,
     "pg_indexes",
     View,
-    RelSource::Catalog(CatalogKind::Indexes),
+    RelSource::Catalog(CatalogKind::IndexView),
     [
       c!("schemaname", Name),
       c!("tablename", Name),

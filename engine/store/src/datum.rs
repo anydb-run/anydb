@@ -266,7 +266,8 @@ fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
         .and_then(|text| text.parse::<IpNet>().ok())
         .ok_or(Error::CorruptRow("inet payload"))?,
     ),
-    SqlType::Numeric => OwnedDatum::Numeric(
+    // `money` uses the numeric payload; casts and arithmetic treat it that way.
+    SqlType::Numeric | SqlType::Money => OwnedDatum::Numeric(
       from_utf8(raw)
         .ok()
         .and_then(|text| text.parse::<PgNumeric>().ok())

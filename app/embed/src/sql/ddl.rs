@@ -1543,6 +1543,7 @@ async fn exec_create_index(
     let mut gin_expression = false;
     let mut gin_registrable = true;
     let mut key_supported = true;
+    let mut unsupported_ty = None;
     for (pos, cname) in col_name_li.iter().enumerate() {
       let col = embed
         .meta
@@ -1562,14 +1563,22 @@ async fn exec_create_index(
         gin_expression = col.pg_type != SqlType::TsVector;
         gin_registrable = gin_text_col(col.pg_type);
       }
-      if !is_gin && !is_hnsw {
-        key_supported &= index_key_supported(col.pg_type);
+      if !is_gin && !is_hnsw && !index_key_supported(col.pg_type) {
+        key_supported = false;
+        unsupported_ty.get_or_insert(col.pg_type);
       }
       key_col_li.push(col.col_id);
     }
     if !is_gin && !is_hnsw && !key_supported {
-      // The column type has no comparable key encoding, so skip the index
-      // rather than making every later insert fail.
+      if def.unique {
+        // A unique index that cannot encode its keys must not report success
+        // while leaving duplicates unenforced.
+        return Err(unsupported_unique_key(
+          unsupported_ty.unwrap_or(SqlType::Unknown),
+        ));
+      }
+      // A non-unique index over an unencoded type is a no-op; skipping it keeps
+      // later inserts working.
       return Ok(());
     }
     if is_gin && def.unique {
@@ -3301,9 +3310,11 @@ type UniqueSpec = (Vec<ColId>, Option<String>);
 
 /// Whether one column type has a comparable index key encoding.
 ///
-/// Types without an order-preserving key representation (for example
-/// `numeric`, `inet`, `jsonb` and range types) skip index registration instead
-/// of failing every later insert.
+/// `numeric`, `inet`, `jsonb` and the range families are encoded by
+/// `anydb_index::key::encode_key_col_into`, so unique constraints over them are
+/// enforced rather than silently skipped. Types outside this set still skip
+/// non-unique index registration; a unique index over them fails loudly at DDL
+/// time.
 fn index_key_supported(ty: SqlType) -> bool {
   matches!(
     ty,
@@ -3320,18 +3331,47 @@ fn index_key_supported(ty: SqlType) -> bool {
       | SqlType::Uint128
       | SqlType::Float4
       | SqlType::Float8
+      | SqlType::Numeric
+      | SqlType::Money
       | SqlType::Text
       | SqlType::Varchar
       | SqlType::Bpchar
       | SqlType::Name
       | SqlType::Bytea
       | SqlType::Uuid
+      | SqlType::Inet
+      | SqlType::Cidr
+      | SqlType::Jsonb
       | SqlType::Date
       | SqlType::Time
       | SqlType::Timestamp
       | SqlType::TimestampTz
       | SqlType::Oid
       | SqlType::Vector
+      | SqlType::AnyRange
+      | SqlType::Int4Range
+      | SqlType::Int8Range
+      | SqlType::NumRange
+      | SqlType::TsRange
+      | SqlType::TsTzRange
+      | SqlType::DateRange
+      | SqlType::Int4MultiRange
+      | SqlType::Int8MultiRange
+      | SqlType::NumMultiRange
+      | SqlType::TsMultiRange
+      | SqlType::TsTzMultiRange
+      | SqlType::DateMultiRange
+  )
+}
+
+/// Diagnostic for a unique index whose key type has no encoding.
+fn unsupported_unique_key(ty: SqlType) -> PgDiag {
+  PgDiag::new(
+    SQLSTATE_FEATURE_NOT_SUPPORTED,
+    format!(
+      "cannot cast data type \"{}\" to a unique index key",
+      ty.name()
+    ),
   )
 }
 
@@ -3689,12 +3729,24 @@ where
     if key_li.is_empty() {
       continue;
     }
-    let index_supported = key_li.iter().all(|col_id| {
-      column_li
-        .iter()
-        .find(|col| col.col_id == *col_id)
-        .is_some_and(|col| index_key_supported(col.pg_type))
-    });
+    let mut unsupported_ty = None;
+    for col_id in &key_li {
+      match column_li.iter().find(|col| col.col_id == *col_id) {
+        Some(col) if index_key_supported(col.pg_type) => {}
+        Some(col) => {
+          unsupported_ty.get_or_insert(col.pg_type);
+          break;
+        }
+        None => {
+          unsupported_ty.get_or_insert(SqlType::Unknown);
+          break;
+        }
+      }
+    }
+    if let Some(ty) = unsupported_ty {
+      // A `UNIQUE` constraint must never succeed without an enforceable index.
+      return Err(unsupported_unique_key(ty));
+    }
     let suffix = key_li
       .iter()
       .map(|col| col.get().to_string())
@@ -3711,16 +3763,14 @@ where
       col_li: key_li.clone(),
       expr_raw: None,
     });
-    if index_supported {
-      let mut index = IndexMeta::new(
-        IndexId::new(u64::from(seed_oid(&format!("{namespace}.{suffix}")))),
-        index_name.as_str(),
-        seed_oid(&format!("{namespace}.{suffix}")),
-        key_li,
-      );
-      index.unique = true;
-      index_li.push(index);
-    }
+    let mut index = IndexMeta::new(
+      IndexId::new(u64::from(seed_oid(&format!("{namespace}.{suffix}")))),
+      index_name.as_str(),
+      seed_oid(&format!("{namespace}.{suffix}")),
+      key_li,
+    );
+    index.unique = true;
+    index_li.push(index);
   }
   Ok(ParsedTable {
     name: table_name,

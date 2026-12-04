@@ -2,7 +2,7 @@
 
 use std::error;
 
-use anydb_base::{ColId, IndexId, KeyBound, OwnedDatum, ScopeId, TenantId, TimeoutBudget};
+use anydb_base::{ColId, Datum, IndexId, KeyBound, OwnedDatum, ScopeId, TenantId, TimeoutBudget};
 use anydb_catalog::{IndexMeta, IndexState};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{
@@ -608,5 +608,40 @@ fn key_datum_orders_int128_and_uint128() -> TestResult {
   for pair in enc_u128.windows(2) {
     assert!(pair[0] < pair[1], "Uint128 key ordering failed");
   }
+  Ok(())
+}
+
+#[test]
+fn numeric_inet_and_jsonb_keys_are_ordered_and_canonical() -> TestResult {
+  let spec = IndexSpec::new(
+    TenantId::new(1),
+    1024,
+    None,
+    IndexId::new(9),
+    vec![ColId::new(1)],
+  );
+  let key = |value: OwnedDatum| -> Result<Vec<u8>, Error> {
+    let row = Row::new(vec![0]).with_field(ColId::new(1), value);
+    spec
+      .key_of(&row, &Handle::Int(1))?
+      .ok_or(Error::InvalidSpec("missing key"))
+  };
+  let numeric = |text: &str| key(OwnedDatum::Numeric(text.parse().unwrap())).unwrap();
+  assert_eq!(numeric("1.5"), numeric("1.50"));
+  assert_eq!(numeric("0"), numeric("-0"));
+  assert!(numeric("-2") < numeric("-1"));
+  assert!(numeric("-1") < numeric("0"));
+  assert!(numeric("0") < numeric("1"));
+  assert!(numeric("1.5") < numeric("1.51"));
+  assert!(numeric("9") < numeric("10"));
+
+  let inet = |text: &str| key(OwnedDatum::Inet(text.parse().unwrap())).unwrap();
+  assert_eq!(inet("10.0.0.1/24"), inet("10.0.0.1/24"));
+  assert!(inet("10.0.0.0/8") < inet("10.1.0.0/16"));
+  assert!(inet("10.0.0.1/8") < inet("10.0.0.0/32"));
+
+  let jsonb = |text: &'static [u8]| key(Datum::Jsonb(text).into_owned()).unwrap();
+  assert_eq!(jsonb(b"{\"a\":1}"), jsonb(b"{\"a\":1}"));
+  assert_ne!(jsonb(b"{\"a\":1}"), jsonb(b"{\"a\":2}"));
   Ok(())
 }

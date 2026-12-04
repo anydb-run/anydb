@@ -165,13 +165,55 @@ fn range_literals_round_trip_as_text() -> TestResult {
 }
 
 #[test]
-fn to_char_is_deterministic() -> TestResult {
+fn to_char_applies_numeric_and_temporal_templates() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    for (sql, expected) in [
+      ("SELECT to_char(42, '999')", "  42"),
+      ("SELECT to_char(42, 'FM999')", "42"),
+      ("SELECT to_char(1234.5, '9999.99')", " 1234.50"),
+      (
+        "SELECT to_char(timestamp '2024-01-02 03:04:05', 'YYYY-MM-DD HH24:MI:SS')",
+        "2024-01-02 03:04:05",
+      ),
+      (
+        "SELECT to_char(date '2024-01-02', 'YYYY/MM/DD')",
+        "2024/01/02",
+      ),
+    ] {
+      assert_eq!(
+        run(&mut session, sql).await?,
+        vec![vec![String::from(expected)]],
+        "{sql}"
+      );
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn money_casts_and_columns_round_trip() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut session = new_session().await?;
     assert_eq!(
-      run(&mut session, "SELECT to_char(42, '999')").await?,
-      vec![vec![String::from("42")]]
+      run(&mut session, "SELECT CAST('12.5' AS money)::text").await?,
+      vec![vec![String::from("12.5")]]
+    );
+    assert_eq!(
+      run(&mut session, "SELECT CAST(1.5 AS money)::numeric").await?,
+      vec![vec![String::from("1.5")]]
+    );
+    exec_ok(&mut session, "CREATE TABLE money_t (c0 money)").await?;
+    exec_ok(
+      &mut session,
+      "INSERT INTO money_t VALUES (CAST(1.5 AS money))",
+    )
+    .await?;
+    assert_eq!(
+      run(&mut session, "SELECT c0::numeric FROM money_t").await?,
+      vec![vec![String::from("1.5")]]
     );
     Ok(())
   })

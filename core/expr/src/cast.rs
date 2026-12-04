@@ -136,6 +136,9 @@ pub const fn type_class(kind: SqlType) -> TypeClass {
     Float4 => TypeClass::Float4,
     Float8 => TypeClass::Float8,
     Numeric => TypeClass::Numeric,
+    // `money` is stored as a fixed-scale numeric value, so it shares the
+    // numeric cast rules for text, integer, float and numeric conversions.
+    Money => TypeClass::Numeric,
     Text | Char | Name | Bpchar | Varchar | Unknown | Cstring => TypeClass::Text,
     Bytea => TypeClass::Bytea,
     Uuid => TypeClass::Uuid,
