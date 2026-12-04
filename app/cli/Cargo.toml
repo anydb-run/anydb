@@ -44,7 +44,7 @@ rustls = { version = "0.23.48", default-features = false, features = [
   "tls12"
 ] }
 rustls-pemfile = "2.2.0"
-ihash = "0.2.4"
+ihash = "0.2.5"
 
 [dev-dependencies]
 ctor = "1.0.14"

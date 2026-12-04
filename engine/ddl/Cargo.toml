@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 hio.workspace = true
 hipstr = "0.8.2"
-ihash = "0.2.4"
+ihash = "0.2.5"
 thiserror = "2.0.21"
 anydb_base.workspace = true
 anydb_catalog.workspace = true

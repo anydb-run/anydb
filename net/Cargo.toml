@@ -34,7 +34,7 @@ hio_buf.workspace = true
 hio_tls.workspace = true
 hio_trait.workspace = true
 hipstr = "0.8.2"
-ihash = "0.2.4"
+ihash = "0.2.5"
 log = "0.4.35"
 rustls = { version = "0.23.48", default-features = false, features = [
   "ring",

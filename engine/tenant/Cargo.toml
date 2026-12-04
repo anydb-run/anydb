@@ -1,7 +1,13 @@
 [package]
 name = "anydb_tenant"
 description = "Multi-tenant sys-plane metadata, multi-protocol credentials and O(1) login/cap plane"
-keywords = ["anydb", "tenant", "authentication", "multi-tenant", "thread-per-core"]
+keywords = [
+  "anydb",
+  "tenant",
+  "authentication",
+  "multi-tenant",
+  "thread-per-core"
+]
 categories = ["database"]
 version.workspace = true
 edition.workspace = true
@@ -19,7 +25,7 @@ anydb_catalog.workspace = true
 anydb_engine_spi.workspace = true
 anydb_tuple.workspace = true
 hipstr = "0.8.2"
-ihash = "0.2.4"
+ihash = "0.2.5"
 thiserror = "2.0.21"
 
 [dev-dependencies]

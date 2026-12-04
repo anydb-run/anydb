@@ -21,7 +21,7 @@ anydb_parser.workspace = true
 anydb_plan.workspace = true
 anydb_plugin_spi.workspace = true
 hipstr = "0.8.2"
-ihash = "0.2.4"
+ihash = "0.2.5"
 phf = { version = "0.14.0", features = ["macros"] }
 
 [dev-dependencies]

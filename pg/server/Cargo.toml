@@ -29,7 +29,7 @@ hio = { workspace = true, default-features = false, features = [
 hio_buf.workspace = true
 fastrand = "2.5.0"
 hipstr = "0.8.2"
-ihash = "0.2.4"
+ihash = "0.2.5"
 log = "0.4.35"
 anydb_base.workspace = true
 anydb_catalog.workspace = true

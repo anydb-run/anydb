@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 hipstr = "0.8.2"
-ihash = "0.2.4"
+ihash = "0.2.5"
 jiff = "1.1.0"
 anydb_base.workspace = true
 anydb_int.workspace = true

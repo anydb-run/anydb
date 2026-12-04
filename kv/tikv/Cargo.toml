@@ -17,7 +17,7 @@ workspace = true
 enum_dispatch = "0.3.13"
 hio = { workspace = true, features = ["sync", "tcp", "dns"] }
 hipstr = "0.8.2"
-ihash = "0.2.4"
+ihash = "0.2.5"
 anydb_base.workspace = true
 anydb_expr.workspace = true
 anydb_flow.workspace = true

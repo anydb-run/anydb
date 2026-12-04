@@ -14,6 +14,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-ihash = "0.2.4"
+ihash = "0.2.5"
 anydb_base.workspace = true
 thiserror = "2.0.21"

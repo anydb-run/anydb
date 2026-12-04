@@ -310,7 +310,7 @@ version = "0.1.9"
 version = "0.1.6"
 
 [workspace.dependencies.hio_req]
-version = "0.1.7"
+version = "0.1.8"
 
 [workspace.dependencies.hio_slab]
 version = "0.1.8"
@@ -337,7 +337,7 @@ version = "0.1.4"
 version = "0.1.6"
 
 [workspace.dependencies.hio_mesh]
-version = "0.1.4"
+version = "0.1.5"
 
 [workspace.dependencies.hio_idle]
 version = "0.1.0"
