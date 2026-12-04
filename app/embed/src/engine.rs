@@ -330,6 +330,15 @@ impl CatalogDirectory {
       .get(&(tenant_id, db_id, *schema_id, name.clone()))
   }
 
+  /// Looks up a table by identifier without requiring its tenant and database.
+  #[inline]
+  pub fn table_by_id_any(&self, table_id: TableId) -> Option<&EmbedTable> {
+    self
+      .table_by_name
+      .values()
+      .find(|table| table.meta.table_id == table_id)
+  }
+
   /// Iterates over every table of one database.
   pub fn table_li(
     &self,
@@ -1400,7 +1409,15 @@ impl EngineCtx {
         .plugin_host
         .restore_extensions(&image.extension_li, &image.c_func_li, &mut reg);
     }
-    self.tier2.restore(image.tier2);
+    {
+      let dir = self.dir.borrow();
+      self.tier2.restore(image.tier2, |table_id, col_id| {
+        dir
+          .table_by_id_any(TableId::new(table_id))
+          .and_then(|table| table.meta.column(col_id))
+          .is_none_or(|col| col.pg_type != SqlType::TsVector)
+      });
+    }
     self.table_store.borrow_mut().clear();
     self.dir_dirty.set(false);
     Ok(true)

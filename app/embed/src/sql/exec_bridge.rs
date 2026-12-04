@@ -71,7 +71,7 @@ use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   pl_host::PlSessionHost,
   sql::dml::{build_pl_host, flush_pl_host},
-  tier2::{SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
+  tier2::{GinPending, SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
 };
 
 /// System-view host used by the embedded PostgreSQL engine.
@@ -84,6 +84,10 @@ pub(crate) struct BridgeCtx<'a> {
   pub txn: Rc<Mutex<SqlTxn>>,
   pub overlay_empty: bool,
   pub txn_start_ts: u64,
+  /// GIN mutations staged by the current transaction.
+  pub gin_pending: Rc<RefCell<GinPending>>,
+  /// Whether the GIN index is consistent with this statement's snapshot.
+  pub gin_pushdown_ok: bool,
   pub catalog: Option<&'a EmbedCatalog>,
   pub guc: &'a HashMap<String, String>,
   pub budget: TimeoutBudget,
@@ -181,7 +185,7 @@ pub(crate) async fn flush_exec_host(
   {
     let mut host = inner.into_inner();
     let mut guard = ctx.txn.lock().await;
-    flush_pl_host(ctx.engine, &mut host, &mut guard).await?;
+    flush_pl_host(ctx.engine, &mut host, &mut guard, &ctx.gin_pending).await?;
   }
   Ok(())
 }
@@ -407,6 +411,12 @@ fn build_gin_pushdown(
   plan: &PlanRef<'_>,
   param_li: &[OwnedDatum],
 ) -> GinPushdown {
+  // GIN entries become visible only after commit, so an uncommitted overlay, a
+  // multi-statement transaction or a snapshot older than the newest commit
+  // cannot use the index to elide residual predicates.
+  if !ctx.gin_pushdown_ok || !ctx.overlay_empty {
+    return GinPushdown::default();
+  }
   let mut ref_table_id_li: Vec<TableId> = Vec::new();
   for node in plan.node_li {
     if let PlanNode::Scan(scan) = node
@@ -447,8 +457,13 @@ fn build_gin_pushdown(
     let Ok(scan_proj) = extract_col_ref_li(plan, scan.col_li.clone()) else {
       continue;
     };
-    let Some(cand) = extract_gin_handle_li(plan, &pred_li, meta, (&scan_proj, tier2, &eval_slot))
-    else {
+    let Some(cand) = extract_gin_handle_li(
+      plan,
+      scan_id,
+      &pred_li,
+      meta,
+      (&scan_proj, tier2, &eval_slot),
+    ) else {
       continue;
     };
     cand_map.insert(scan_id, cand.handle_li);
@@ -1874,6 +1889,7 @@ struct GinCandidate {
 /// Extracts candidate row handles from any `tsvector @@ tsquery` predicate matching a GIN index.
 fn extract_gin_handle_li(
   plan: &PlanRef<'_>,
+  scan_id: PlanId,
   pred_li: &[(PlanId, ExprId)],
   table: &TableMeta,
   opt: (&[ColId], &Tier2State, &SlotValue),
@@ -1917,11 +1933,12 @@ fn extract_gin_handle_li(
             tier2.gin_search_cfg(table.table_id.get(), col_id, req_cfg, &query)
           {
             // A stored `tsvector` column has no known build config and a
-            // row-security filter must keep its predicate, so both stay as
-            // residuals. An expression vector is exact only when the index
-            // matched the same config.
+            // row-security scan must keep its predicate, so both stay as
+            // residuals. The guard checks the underlying scan, not the outer
+            // `Filter` that owns the conjunct. An expression vector is exact
+            // only when the index matched the same config.
             let covered = match req_cfg {
-              Some(_) if !plan.rls_scan_li.contains(owner) => Some((*owner, id)),
+              Some(_) if !plan.is_rls_scan(scan_id) => Some((*owner, id)),
               _ => None,
             };
             return Some(GinCandidate { handle_li, covered });
@@ -1934,6 +1951,22 @@ fn extract_gin_handle_li(
   None
 }
 
+/// Whether a SQL type is natively text-searchable.
+const fn text_search_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::TsVector
+  )
+}
+
+/// Whether a cast target is part of the text family that can be stripped.
+const fn text_cast_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar
+  )
+}
+
 /// Resolves the target column slot and optional text-search config from a `tsvector` expression.
 fn tsvector_col_slot(
   plan: &PlanRef<'_>,
@@ -1941,7 +1974,12 @@ fn tsvector_col_slot(
   eval_slot: &SlotValue,
 ) -> Option<(u32, Option<TsConfig>)> {
   while let Some(ExprNode::Cast { arg, to }) = plan.expr.node(expr) {
-    if matches!(to, SqlType::Text | SqlType::TsVector) {
+    // A cast only forwards text-search semantics when the underlying value is
+    // natively text/tsvector; `jsonb::text` (or any other cast to text) does
+    // not make the column indexable as a text-search vector.
+    if matches!(to, SqlType::Text | SqlType::TsVector)
+      && text_search_type(plan.expr_ty(*arg).sql_type)
+    {
       expr = *arg;
     } else {
       break;
@@ -1965,10 +2003,7 @@ fn tsvector_col_slot(
         _ => return None,
       };
       while let Some(ExprNode::Cast { arg, to }) = plan.expr.node(col_expr) {
-        if matches!(
-          to,
-          SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar
-        ) {
+        if text_cast_type(*to) && text_search_type(plan.expr_ty(*arg).sql_type) {
           col_expr = *arg;
         } else {
           break;

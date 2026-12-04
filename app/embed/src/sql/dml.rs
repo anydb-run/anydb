@@ -1,7 +1,8 @@
 //! Unified DML executor: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`,
 //! constraints, pessimistic row locking, triggers, partition routing & GIN sync.
 
-use core::{cmp::Ordering, ops::Range, slice::from_ref, str::from_utf8};
+use core::{cell::RefCell, cmp::Ordering, ops::Range, slice::from_ref, str::from_utf8};
+use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{ColId, OwnedDatum, PgArray, PgArrayBuilder, SqlType, TableId};
@@ -51,7 +52,7 @@ use crate::{
   engine::EngineCtx,
   pl_host::{PlMemTable, PlSessionHost},
   tier2::{
-    AfterRowReq, BeforeRowReq, StmtTriggerReq, Tier2State, datum_to_part_value,
+    AfterRowReq, BeforeRowReq, GinPending, StmtTriggerReq, Tier2State, datum_to_part_value,
     recompute_generated_with_host,
   },
 };
@@ -289,6 +290,7 @@ pub(crate) async fn flush_pl_host(
   engine: &EngineCtx,
   host: &mut PlSessionHost,
   txn: &mut SqlTxn,
+  gin_pending: &Rc<RefCell<GinPending>>,
 ) -> PgResult<()> {
   let dirty_li = host.take_dirty();
   for mem_table in dirty_li {
@@ -304,7 +306,9 @@ pub(crate) async fn flush_pl_host(
     for (raw_key, _) in existing {
       let old_h = store.decode_row_handle(&raw_key).map_err(store_diag)?;
       store.delete(txn, &old_h).await.map_err(store_diag)?;
-      let _ = engine.tier2.gin_delete(meta.table_id.get(), &old_h);
+      gin_pending
+        .borrow_mut()
+        .stage_delete(&engine.tier2, meta.table_id.get(), &old_h);
     }
     let col_pos_li = col_pos_map(meta);
     for ord_row in &mem_table.row_li {
@@ -320,9 +324,13 @@ pub(crate) async fn flush_pl_host(
       }
       let new_h = row_handle_for_insert(engine, meta, &value_li);
       store.insert(txn, &new_h, &value_li).map_err(store_diag)?;
-      let _ = engine
-        .tier2
-        .gin_upsert(meta.table_id.get(), &new_h, ord_row, &col_pos_li);
+      gin_pending.borrow_mut().stage_upsert(
+        &engine.tier2,
+        meta.table_id.get(),
+        &new_h,
+        ord_row,
+        &col_pos_li,
+      );
     }
   }
   Ok(())
@@ -730,11 +738,10 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
               .map_err(store_diag)?;
           }
           if has_gin && let Some(img) = upd_img.as_ref() {
-            let _ = bridge
-              .engine
-              .tier2
-              .gin_delete(table.table_id.get(), &existing_handle);
-            let _ = bridge.engine.tier2.gin_upsert(
+            let mut pending = bridge.gin_pending.borrow_mut();
+            pending.stage_delete(&bridge.engine.tier2, table.table_id.get(), &existing_handle);
+            pending.stage_upsert(
+              &bridge.engine.tier2,
               table.table_id.get(),
               &updated_key,
               &img.val_li,
@@ -845,10 +852,13 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     }
     written.insert(row_key_bytes);
     if has_gin && let Some(img) = row_image.as_ref() {
-      let _ = bridge
-        .engine
-        .tier2
-        .gin_upsert(table.table_id.get(), &key, &img.val_li, &col_pos_li);
+      bridge.gin_pending.borrow_mut().stage_upsert(
+        &bridge.engine.tier2,
+        table.table_id.get(),
+        &key,
+        &img.val_li,
+        &col_pos_li,
+      );
     }
     if has_triggers && let Some(img) = row_image {
       Tier2State::capture_transition_row(&mut capture, None, Some(img.clone()))
@@ -893,7 +903,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   if let Some(host) = pl_host.as_mut() {
-    flush_pl_host(bridge.engine, host, &mut txn).await?;
+    flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
   }
 
   Ok(DmlOut {
@@ -1435,15 +1445,15 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       }
 
       if has_gin && let Some(img) = new_img.as_ref() {
-        let _ = bridge
-          .engine
-          .tier2
-          .gin_delete(table.table_id.get(), &old_key);
-        let _ =
-          bridge
-            .engine
-            .tier2
-            .gin_upsert(table.table_id.get(), &new_key, &img.val_li, &col_pos_li);
+        let mut pending = bridge.gin_pending.borrow_mut();
+        pending.stage_delete(&bridge.engine.tier2, table.table_id.get(), &old_key);
+        pending.stage_upsert(
+          &bridge.engine.tier2,
+          table.table_id.get(),
+          &new_key,
+          &img.val_li,
+          &col_pos_li,
+        );
       }
       if has_triggers && let Some(img) = new_img {
         let old_img = to_row_image(&table, &value_li);
@@ -1489,7 +1499,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   if let Some(host) = pl_host.as_mut() {
-    flush_pl_host(bridge.engine, host, &mut txn).await?;
+    flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
   }
 
   Ok(DmlOut {
@@ -1660,7 +1670,11 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         .await
         .map_err(store_diag)?;
       if has_gin {
-        let _ = bridge.engine.tier2.gin_delete(table.table_id.get(), &key);
+        bridge.gin_pending.borrow_mut().stage_delete(
+          &bridge.engine.tier2,
+          table.table_id.get(),
+          &key,
+        );
       }
       if let Some(img) = old_img {
         Tier2State::capture_transition_row(&mut capture, Some(img.clone()), None)
@@ -1703,7 +1717,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         capture: Some(&mut capture),
       })
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
-    flush_pl_host(bridge.engine, host, &mut txn).await?;
+    flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
   }
 
   Ok(DmlOut {
@@ -1812,7 +1826,11 @@ async fn run_merge(
             .await
             .map_err(store_diag)?;
           store.delete(&mut txn, key).await.map_err(store_diag)?;
-          let _ = bridge.engine.tier2.gin_delete(table.table_id.get(), key);
+          bridge.gin_pending.borrow_mut().stage_delete(
+            &bridge.engine.tier2,
+            table.table_id.get(),
+            key,
+          );
           if !merge.returning_li.is_empty() {
             out.push(returning_row(ReturningRowArgs {
               plan_ref,
@@ -1881,8 +1899,10 @@ async fn run_merge(
               .await
               .map_err(store_diag)?;
           }
-          let _ = bridge.engine.tier2.gin_delete(table.table_id.get(), key);
-          let _ = bridge.engine.tier2.gin_upsert(
+          let mut pending = bridge.gin_pending.borrow_mut();
+          pending.stage_delete(&bridge.engine.tier2, table.table_id.get(), key);
+          pending.stage_upsert(
+            &bridge.engine.tier2,
             table.table_id.get(),
             &new_key,
             &img.val_li,
@@ -1931,7 +1951,8 @@ async fn run_merge(
           store
             .insert(&mut txn, &new_key, &inserted)
             .map_err(store_diag)?;
-          let _ = bridge.engine.tier2.gin_upsert(
+          bridge.gin_pending.borrow_mut().stage_upsert(
+            &bridge.engine.tier2,
             table.table_id.get(),
             &new_key,
             &img.val_li,
@@ -1992,11 +2013,13 @@ async fn run_merge(
         store
           .insert(&mut txn, &new_key, &inserted)
           .map_err(store_diag)?;
-        let _ =
-          bridge
-            .engine
-            .tier2
-            .gin_upsert(table.table_id.get(), &new_key, &img.val_li, &col_pos_li);
+        bridge.gin_pending.borrow_mut().stage_upsert(
+          &bridge.engine.tier2,
+          table.table_id.get(),
+          &new_key,
+          &img.val_li,
+          &col_pos_li,
+        );
         if !merge.returning_li.is_empty() {
           out.push(returning_row(ReturningRowArgs {
             plan_ref,
@@ -2041,7 +2064,11 @@ async fn run_merge(
           ));
         }
         store.delete(&mut txn, key).await.map_err(store_diag)?;
-        let _ = bridge.engine.tier2.gin_delete(table.table_id.get(), key);
+        bridge.gin_pending.borrow_mut().stage_delete(
+          &bridge.engine.tier2,
+          table.table_id.get(),
+          key,
+        );
         if !merge.returning_li.is_empty() {
           out.push(returning_row(ReturningRowArgs {
             plan_ref,
@@ -2120,7 +2147,7 @@ async fn run_merge(
     }
   }
 
-  flush_pl_host(bridge.engine, &mut pl_host, &mut txn).await?;
+  flush_pl_host(bridge.engine, &mut pl_host, &mut txn, &bridge.gin_pending).await?;
   Ok(DmlOut {
     row_li: out,
     affected_cnt,

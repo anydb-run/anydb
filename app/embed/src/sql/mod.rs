@@ -12,7 +12,7 @@ pub(crate) mod exec_bridge;
 mod repl_pub;
 pub(crate) mod util;
 
-use core::{fmt::Write as _, mem::take, str::from_utf8, time::Duration};
+use core::{cell::RefCell, fmt::Write as _, mem::take, str::from_utf8, time::Duration};
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
@@ -69,6 +69,7 @@ use self::{
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
   metrics::RuntimeMetrics,
+  tier2::GinPending,
   usage::UsageFlushMsg,
 };
 
@@ -314,6 +315,8 @@ pub struct EmbedSqlSession {
   tier2_id: u64,
   /// Notifications staged inside the current transaction.
   notify_buf: NotifyBuffer,
+  /// GIN mutations staged until the current transaction commits.
+  gin_pending: Rc<RefCell<GinPending>>,
 }
 
 impl Drop for EmbedSqlSession {
@@ -382,6 +385,7 @@ impl EmbedSqlSession {
       metrics,
       tier2_id,
       notify_buf: NotifyBuffer::new(),
+      gin_pending: Rc::new(RefCell::new(GinPending::default())),
     }
   }
 
@@ -403,6 +407,21 @@ impl EmbedSqlSession {
   /// Advisory lock session identifier matching [`Self::backend_pid`].
   fn advisory_session(&self) -> u64 {
     u64::try_from(self.backend_pid()).unwrap_or(0)
+  }
+
+  /// Applies staged GIN mutations once their transaction committed.
+  fn gin_commit(&self, commit_ts: u64) {
+    let op_li = self.gin_pending.borrow_mut().take();
+    if op_li.is_empty() {
+      return;
+    }
+    let _ = self.engine.tier2.gin_apply_op_li(op_li);
+    self.engine.tier2.gin_mark_committed(commit_ts);
+  }
+
+  /// Drops staged GIN mutations after a rollback or statement failure.
+  fn gin_discard(&self) {
+    self.gin_pending.borrow_mut().clear();
   }
 
   /// Notifications delivered to this session and not yet consumed.
@@ -634,6 +653,8 @@ impl EmbedSqlSession {
             txn: Rc::clone(rc),
             overlay_empty,
             txn_start_ts,
+            gin_pending: Rc::clone(&self.gin_pending),
+            gin_pushdown_ok: false,
             catalog: Some(catalog.as_ref()),
             guc: &self.guc,
             budget,
@@ -660,7 +681,8 @@ impl EmbedSqlSession {
           Ok(Some(tag)) => {
             if !explicit {
               if let Some(txn_rc) = self.txn.take() {
-                txn_rc.lock().await.commit().await.map_err(store_diag)?;
+                let outcome = txn_rc.lock().await.commit().await.map_err(store_diag)?;
+                self.gin_commit(outcome.commit_ts);
               }
               self.release_xact_advisory();
             }
@@ -839,7 +861,7 @@ impl EmbedSqlSession {
       };
       match res {
         Ok(scalar) => {
-          flush_pl_host(&self.engine, &mut host, &mut guard).await?;
+          flush_pl_host(&self.engine, &mut host, &mut guard, &self.gin_pending).await?;
           (Ok(scalar), host.txn_commit, host.txn_rollback)
         }
         Err(err) => {
@@ -852,13 +874,15 @@ impl EmbedSqlSession {
       if let Some(rc) = self.txn.take() {
         let _ = rc.lock().await.rollback().await;
       }
+      self.gin_discard();
       self.notify_buf.rollback();
       self.txn_start = None;
       self.txn_state = TxnState::Idle;
     } else if host_commit || !explicit {
       self.release_xact_advisory();
       if let Some(rc) = self.txn.take() {
-        rc.lock().await.commit().await.map_err(store_diag)?;
+        let outcome = rc.lock().await.commit().await.map_err(store_diag)?;
+        self.gin_commit(outcome.commit_ts);
       }
       if host_commit {
         let committed = self.notify_buf.commit();
@@ -901,6 +925,7 @@ impl EmbedSqlSession {
       .await
       .savepoint(name)
       .map_err(store_error_diag)?;
+    self.gin_pending.borrow_mut().savepoint(name);
     self.out_tag = String::from("SAVEPOINT");
     Ok(())
   }
@@ -915,6 +940,7 @@ impl EmbedSqlSession {
       .await
       .release_savepoint(name)
       .map_err(store_error_diag)?;
+    self.gin_pending.borrow_mut().release(name);
     self.out_tag = String::from("RELEASE");
     Ok(())
   }
@@ -930,6 +956,7 @@ impl EmbedSqlSession {
       .rollback_to_savepoint(name)
       .await
       .map_err(store_error_diag)?;
+    self.gin_pending.borrow_mut().rollback_to(name);
     self.txn_state = TxnState::InTxn;
     self.out_tag = String::from("ROLLBACK");
     Ok(())
@@ -946,17 +973,22 @@ impl EmbedSqlSession {
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
       }
+      self.gin_discard();
       self.notify_buf.rollback();
       self.txn_state = TxnState::Idle;
       self.out_tag = String::from("ROLLBACK");
       return Ok(());
     }
-    if let Some(txn_rc) = self.txn.take()
-      && let Err(err) = txn_rc.lock().await.commit().await
-    {
-      self.notify_buf.rollback();
-      self.txn_state = TxnState::Idle;
-      return Err(store_error_diag(err));
+    if let Some(txn_rc) = self.txn.take() {
+      match txn_rc.lock().await.commit().await {
+        Ok(outcome) => self.gin_commit(outcome.commit_ts),
+        Err(err) => {
+          self.gin_discard();
+          self.notify_buf.rollback();
+          self.txn_state = TxnState::Idle;
+          return Err(store_error_diag(err));
+        }
+      }
     }
     let committed = self.notify_buf.commit();
     self.engine.tier2.deliver(&committed);
@@ -975,6 +1007,7 @@ impl EmbedSqlSession {
     if let Some(txn_rc) = self.txn.take() {
       txn_rc.lock().await.rollback().await.map_err(store_diag)?;
     }
+    self.gin_discard();
     self.notify_buf.rollback();
     self.txn_state = TxnState::Idle;
     self.out_tag = String::from("ROLLBACK");
@@ -1064,6 +1097,7 @@ impl EmbedSqlSession {
           }
           let iso = guard.isolation();
           guard.rollback().await.map_err(store_diag)?;
+          self.gin_discard();
           iso
         } else {
           IsolationLevel::ReadCommitted
@@ -1423,6 +1457,10 @@ impl EmbedSqlSession {
         guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
         (guard.overlay().is_empty(), guard.start_ts())
       };
+      // GIN entries are published at commit only. A multi-statement
+      // transaction has no index view of its own writes, and a snapshot older
+      // than the newest applied commit cannot trust the candidate set.
+      let gin_pushdown_ok = !explicit && txn_start_ts >= self.engine.tier2.gin_commit_ts();
       let started = Instant::now();
       let backend_pid = self.backend_pid();
       let usage_snapshot = build_usage_snapshot(
@@ -1437,6 +1475,8 @@ impl EmbedSqlSession {
         txn: txn_rc,
         overlay_empty,
         txn_start_ts,
+        gin_pending: Rc::clone(&self.gin_pending),
+        gin_pushdown_ok,
         catalog: Some(catalog.as_ref()),
         guc: &self.guc,
         budget,
@@ -1514,7 +1554,8 @@ impl EmbedSqlSession {
         Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out)) => {
           if !explicit {
             if let Some(txn_rc) = self.txn.take() {
-              txn_rc.lock().await.commit().await.map_err(store_diag)?;
+              let outcome = txn_rc.lock().await.commit().await.map_err(store_diag)?;
+              self.gin_commit(outcome.commit_ts);
             }
             self.release_xact_advisory();
           }
@@ -1598,6 +1639,7 @@ impl EmbedSqlSession {
             if let Some(txn_rc) = self.txn.take() {
               let _ = txn_rc.lock().await.rollback().await;
             }
+            self.gin_discard();
             self.notify_buf.rollback();
             self.txn_start = None;
             self.txn_state = TxnState::Idle;
@@ -1632,6 +1674,7 @@ impl EmbedSqlSession {
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
       }
+      self.gin_discard();
       self.notify_buf.rollback();
       self.txn_start = None;
       self.txn_state = TxnState::Idle;

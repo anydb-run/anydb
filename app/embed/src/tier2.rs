@@ -108,6 +108,11 @@ struct GinEntry {
   col_id: ColId,
   phys_table_id: i64,
   tokenizer: TsConfig,
+  /// Whether the column value is raw text tokenized by `tokenizer`.
+  ///
+  /// Expression indexes and plain text columns hold raw documents, while a
+  /// stored `tsvector` column already holds a serialized vector to parse.
+  expression: bool,
   index_name: String,
 }
 
@@ -355,6 +360,123 @@ pub struct Tier2State {
   gin_map: Rc<RefCell<HashMap<GinKey, GinEntry>>>,
   /// KV-backed HNSW vector indexes keyed by `(table_id, index_id)`.
   hnsw_map: Rc<RefCell<HashMap<GinKey, HnswEntry>>>,
+  /// Commit timestamp of the newest GIN mutation applied at commit.
+  gin_commit_ts: Cell<u64>,
+}
+
+/// One staged GIN mutation applied after its SQL transaction commits.
+pub(crate) enum GinOp {
+  /// Index or replace the raw text of one indexed document.
+  Upsert {
+    /// Parent logical table identifier.
+    table_id: u64,
+    /// Row handle.
+    handle: Handle,
+    /// Indexed column values captured at statement time.
+    text_li: Vec<(ColId, String)>,
+  },
+  /// Remove one document from every GIN index of a table.
+  Delete {
+    /// Parent logical table identifier.
+    table_id: u64,
+    /// Row handle.
+    handle: Handle,
+  },
+}
+
+/// Transaction-local GIN mutations discarded on rollback and applied on commit.
+#[derive(Default)]
+pub(crate) struct GinPending {
+  /// Mutations in statement order.
+  op_li: Vec<GinOp>,
+  /// Savepoint name and operation length at creation.
+  savepoint_li: Vec<(String, usize)>,
+}
+
+impl GinPending {
+  /// Captures the indexed text of one row without touching the shared index.
+  pub(crate) fn stage_upsert(
+    &mut self,
+    tier2: &Tier2State,
+    table_id: u64,
+    handle: &Handle,
+    row: &[OwnedDatum],
+    col_pos_li: &[(ColId, usize)],
+  ) {
+    let col_li = tier2.gin_col_id_li(table_id);
+    if col_li.is_empty() {
+      return;
+    }
+    let mut text_li = Vec::with_capacity(col_li.len());
+    for (col_id, ord) in col_pos_li {
+      if !col_li.contains(col_id) {
+        continue;
+      }
+      if let Some(OwnedDatum::Text(text)) = row.get(*ord) {
+        text_li.push((*col_id, text.to_string()));
+      }
+    }
+    if !text_li.is_empty() {
+      self.op_li.push(GinOp::Upsert {
+        table_id,
+        handle: handle.clone(),
+        text_li,
+      });
+    }
+  }
+
+  /// Stages removal of one document handle from every GIN index of a table.
+  pub(crate) fn stage_delete(&mut self, tier2: &Tier2State, table_id: u64, handle: &Handle) {
+    if tier2.has_gin(table_id) {
+      self.op_li.push(GinOp::Delete {
+        table_id,
+        handle: handle.clone(),
+      });
+    }
+  }
+
+  /// Records a savepoint at the current mutation length.
+  pub(crate) fn savepoint(&mut self, name: &str) {
+    self
+      .savepoint_li
+      .push((String::from(name), self.op_li.len()));
+  }
+
+  /// Releases a savepoint and every nested savepoint, keeping their mutations.
+  pub(crate) fn release(&mut self, name: &str) {
+    if let Some(idx) = self
+      .savepoint_li
+      .iter()
+      .rposition(|(existing, _)| existing == name)
+    {
+      self.savepoint_li.truncate(idx);
+    }
+  }
+
+  /// Discards mutations staged after the named savepoint.
+  pub(crate) fn rollback_to(&mut self, name: &str) {
+    if let Some(idx) = self
+      .savepoint_li
+      .iter()
+      .rposition(|(existing, _)| existing == name)
+    {
+      let (_, len) = self.savepoint_li[idx].clone();
+      self.op_li.truncate(len);
+      self.savepoint_li.truncate(idx + 1);
+    }
+  }
+
+  /// Drops every pending mutation without applying it.
+  pub(crate) fn clear(&mut self) {
+    self.op_li.clear();
+    self.savepoint_li.clear();
+  }
+
+  /// Takes every pending mutation, leaving the buffer empty.
+  pub(crate) fn take(&mut self) -> Vec<GinOp> {
+    self.savepoint_li.clear();
+    take(&mut self.op_li)
+  }
 }
 
 /// Registered KV HNSW vector index runtime entry.
@@ -376,6 +498,8 @@ pub(crate) struct GinSpec {
   pub col_id: ColId,
   /// Tokenizer configuration.
   pub tokenizer: TsConfig,
+  /// Whether the column value is raw text tokenized by `tokenizer`.
+  pub expression: bool,
   /// Index name for `DROP INDEX`.
   pub index_name: String,
 }
@@ -1200,6 +1324,7 @@ impl Tier2State {
       phys_table_id,
       col_id,
       tokenizer,
+      expression: true,
       index_name: String::new(),
     })
   }
@@ -1217,6 +1342,7 @@ impl Tier2State {
         col_id: spec.col_id,
         phys_table_id: spec.phys_table_id,
         tokenizer: spec.tokenizer,
+        expression: spec.expression,
         index_name: spec.index_name,
       },
     );
@@ -1339,7 +1465,10 @@ impl Tier2State {
   }
 
   /// Restores persisted Tier-2 metadata after `SYS_META_EMBED` reload.
-  pub(crate) fn restore(&self, snap: Tier2Snapshot) {
+  ///
+  /// `expression_of` classifies a GIN key as raw text (expression index or
+  /// plain text column); the flag is derived from the catalog, not persisted.
+  pub(crate) fn restore(&self, snap: Tier2Snapshot, expression_of: impl Fn(u64, ColId) -> bool) {
     self.func_map.borrow_mut().clear();
     self.sql_func_map.borrow_mut().clear();
     self.func_src_map.borrow_mut().clear();
@@ -1386,12 +1515,14 @@ impl Tier2State {
 
     self.gin_map.borrow_mut().clear();
     for gin in snap.gin_li {
+      let expression = expression_of(gin.table_id, gin.col_id);
       let _ = self.register_gin_named(GinSpec {
         table_id: gin.table_id,
         index_id: gin.index_id,
         phys_table_id: gin.phys_table_id,
         col_id: gin.col_id,
         tokenizer: gin.tokenizer,
+        expression,
         index_name: gin.index_name,
       });
     }
@@ -1407,6 +1538,47 @@ impl Tier2State {
     self.gin_map.borrow().keys().any(|(t, _)| *t == table_id)
   }
 
+  /// Unique indexed columns of every GIN index on `table_id`.
+  pub(crate) fn gin_col_id_li(&self, table_id: u64) -> Vec<ColId> {
+    let map = self.gin_map.borrow();
+    let mut col_li = Vec::new();
+    for ((t, _), entry) in map.iter() {
+      if *t == table_id && !col_li.contains(&entry.col_id) {
+        col_li.push(entry.col_id);
+      }
+    }
+    col_li
+  }
+
+  /// Commit timestamp of the newest GIN mutation applied at commit.
+  #[inline]
+  pub(crate) fn gin_commit_ts(&self) -> u64 {
+    self.gin_commit_ts.get()
+  }
+
+  /// Advances the visibility watermark after a committing GIN mutation.
+  #[inline]
+  pub(crate) fn gin_mark_committed(&self, commit_ts: u64) {
+    if commit_ts > self.gin_commit_ts.get() {
+      self.gin_commit_ts.set(commit_ts);
+    }
+  }
+
+  /// Applies transaction-local GIN mutations in statement order.
+  pub(crate) fn gin_apply_op_li(&self, op_li: Vec<GinOp>) -> Result<(), String> {
+    for op in op_li {
+      match op {
+        GinOp::Upsert {
+          table_id,
+          handle,
+          text_li,
+        } => self.gin_upsert_text(table_id, &handle, &text_li)?,
+        GinOp::Delete { table_id, handle } => self.gin_delete(table_id, &handle)?,
+      }
+    }
+    Ok(())
+  }
+
   /// Indexes or replaces one document row across every GIN index on `table_id`.
   pub fn gin_upsert(
     &self,
@@ -1415,19 +1587,41 @@ impl Tier2State {
     row: &[OwnedDatum],
     col_pos_li: &[(ColId, usize)],
   ) -> Result<(), String> {
+    let col_li = self.gin_col_id_li(table_id);
+    let mut text_li = Vec::with_capacity(col_li.len());
+    for (col_id, ord) in col_pos_li {
+      if !col_li.contains(col_id) {
+        continue;
+      }
+      if let Some(OwnedDatum::Text(text)) = row.get(*ord) {
+        text_li.push((*col_id, text.to_string()));
+      }
+    }
+    self.gin_upsert_text(table_id, handle, &text_li)
+  }
+
+  /// Indexes captured column text into every matching GIN index on `table_id`.
+  fn gin_upsert_text(
+    &self,
+    table_id: u64,
+    handle: &Handle,
+    text_li: &[(ColId, String)],
+  ) -> Result<(), String> {
     let mut map = self.gin_map.borrow_mut();
     for ((t, _), entry) in map.iter_mut() {
       if *t != table_id {
         continue;
       }
-      let Some((_, ord)) = col_pos_li.iter().find(|(cid, _)| *cid == entry.col_id) else {
+      let Some((_, text)) = text_li.iter().find(|(cid, _)| *cid == entry.col_id) else {
         continue;
       };
-      let text = match row.get(*ord) {
-        Some(OwnedDatum::Text(s)) => s.as_str(),
-        _ => continue,
+      // Expression indexes always tokenize raw text: a leading quote is part
+      // of the document, not a serialized vector marker.
+      let vector = if entry.expression {
+        TsVector::from_text(text, entry.tokenizer)
+      } else {
+        parse_or_tokenize_vector(text, entry.tokenizer)
       };
-      let vector = parse_or_tokenize_vector(text, entry.tokenizer);
       entry
         .gin
         .insert_vector(&mut entry.store, handle, &vector)

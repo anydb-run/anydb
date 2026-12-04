@@ -1437,7 +1437,7 @@ async fn exec_create_index(
   let include_name_li = collect_ident_list(arena, def.include_li);
   let is_only_part = def.only && engine.tier2.is_partitioned(&table_name);
 
-  let (table_meta, new_index, is_gin) = {
+  let (table_meta, new_index, is_gin, gin_expression, gin_registrable) = {
     let mut dir = engine.dir.borrow_mut();
     let embed = dir
       .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
@@ -1462,7 +1462,9 @@ async fn exec_create_index(
       ));
     }
     let mut key_col_li = Vec::with_capacity(col_name_li.len());
-    for cname in &col_name_li {
+    let mut gin_expression = false;
+    let mut gin_registrable = true;
+    for (pos, cname) in col_name_li.iter().enumerate() {
       let col = embed
         .meta
         .column_li
@@ -1474,6 +1476,13 @@ async fn exec_create_index(
             format!("column \"{cname}\" does not exist"),
           )
         })?;
+      if is_gin && pos == 0 {
+        // Only text-like columns feed the text-search GIN runtime; a plain
+        // `USING gin (col)` on another type (for example `jsonb`) is not an
+        // expression index and must not be registered as `TsConfig::Auto`.
+        gin_expression = col.pg_type != SqlType::TsVector;
+        gin_registrable = gin_text_col(col.pg_type);
+      }
       key_col_li.push(col.col_id);
     }
     let mut include_col_li = Vec::with_capacity(include_name_li.len());
@@ -1506,7 +1515,13 @@ async fn exec_create_index(
     } else {
       IndexState::Public
     };
-    (embed.meta.clone(), idx, is_gin)
+    (
+      embed.meta.clone(),
+      idx,
+      is_gin,
+      gin_expression,
+      gin_registrable,
+    )
   };
 
   // Backfill existing rows (including leaf partitions) using active or ephemeral txn.
@@ -1608,8 +1623,15 @@ async fn exec_create_index(
       }
     }
 
-    if is_gin {
-      register_gin_index(engine, &table_meta, &new_index, &index_name, gin_cfg)?;
+    if is_gin && gin_registrable {
+      register_gin_index(
+        engine,
+        &table_meta,
+        &new_index,
+        &index_name,
+        gin_cfg,
+        gin_expression,
+      )?;
       let col_pos_li: Vec<(ColId, usize)> = table_meta
         .column_li
         .iter()
@@ -1729,8 +1751,15 @@ async fn exec_create_index(
     if let Some(mut eph) = ephemeral_txn {
       eph.commit().await.map_err(store_diag)?;
     }
-  } else if is_gin {
-    register_gin_index(engine, &table_meta, &new_index, &index_name, gin_cfg)?;
+  } else if is_gin && gin_registrable {
+    register_gin_index(
+      engine,
+      &table_meta,
+      &new_index,
+      &index_name,
+      gin_cfg,
+      gin_expression,
+    )?;
   } else if is_hnsw {
     let col_id = new_index
       .key_col_li
@@ -3571,6 +3600,7 @@ fn register_gin_index(
   new_index: &IndexMeta,
   index_name: &str,
   tokenizer: TsConfig,
+  expression: bool,
 ) -> PgResult<()> {
   let Some(&col_id) = new_index.key_col_li.first() else {
     return Err(PgDiag::new(
@@ -3586,9 +3616,18 @@ fn register_gin_index(
       phys_table_id: table_meta.phys_table_id,
       col_id,
       tokenizer,
+      expression,
       index_name: index_name.to_owned(),
     })
     .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))
+}
+
+/// Whether a column type can feed the text-search GIN runtime.
+const fn gin_text_col(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::TsVector
+  )
 }
 
 fn index_row_from_val_li(h: &Handle, val_li: &[(ColId, OwnedDatum)]) -> IndexRow {

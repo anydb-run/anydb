@@ -168,6 +168,11 @@ path = "tests/rc_lock_and_gin_cfg_test.rs"
 required-features = ["pg"]
 
 [[test]]
+name = "gin_mvcc_elision_test"
+path = "tests/gin_mvcc_elision_test.rs"
+required-features = ["pg"]
+
+[[test]]
 name = "repl_test"
 path = "tests/repl_test.rs"
 required-features = ["pg"]
