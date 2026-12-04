@@ -810,6 +810,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_sql_ir"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "anydb_sql_vm"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "anydb_srv"
 version = "0.1.0"
 dependencies = [

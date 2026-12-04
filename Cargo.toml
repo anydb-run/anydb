@@ -50,6 +50,8 @@ members = [
   "engine/tenant",
   "engine/usage",
   "engine/cdc",
+  "sql/ir",
+  "sql/vm",
   "tests/diff_tier1",
   "tests/verify_e2e"
 ]
@@ -260,6 +262,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_cdc]
 path = "engine/cdc"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_sql_ir]
+path = "sql/ir"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_sql_vm]
+path = "sql/vm"
 version = "0.1.0"
 
 # Application shells.
