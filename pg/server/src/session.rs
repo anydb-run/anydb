@@ -188,7 +188,7 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   /// Prepared statements.
   prep: PrepTable,
   /// Portal-to-statement bindings used when describing utility statements.
-  portal_stmt: ihash::HashMap<LocalHipStr<'static>, LocalHipStr<'static>>,
+  portal_stmt: HashMap<LocalHipStr<'static>, LocalHipStr<'static>>,
   /// Current transaction state.
   txn: TxnState,
   /// Whether an extended-query batch is incomplete.

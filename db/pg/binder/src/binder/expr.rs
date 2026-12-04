@@ -455,7 +455,10 @@ impl<C: CatalogView> Binder<'_, C> {
         arg_li,
       },
       ExprTy {
-        sql_type: SqlType::AnyArray,
+        // A literal constructor reports the concrete array type of its common
+        // element type, so `RowDescription` carries `int4[]` (1007) instead of
+        // the polymorphic `anyarray` (2277).
+        sql_type: common.array_of(),
         nullable: false,
       },
     )

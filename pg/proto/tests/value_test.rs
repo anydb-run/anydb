@@ -314,6 +314,53 @@ fn array_oid_is_distinct() {
 }
 
 #[test]
+fn concrete_array_types_expose_pg_array_oids() {
+  use anydb_base::PgArray;
+
+  for (scalar, array) in [
+    (SqlType::Bool, SqlType::BoolArray),
+    (SqlType::Int4, SqlType::Int4Array),
+    (SqlType::Int8, SqlType::Int8Array),
+    (SqlType::Text, SqlType::TextArray),
+    (SqlType::Numeric, SqlType::NumericArray),
+    (SqlType::Uuid, SqlType::UuidArray),
+  ] {
+    assert_eq!(scalar.array_of(), array);
+    assert_eq!(array.array_element(), Some(scalar));
+    assert_eq!(array.oid(), scalar.array_oid().expect("array OID"));
+    assert!(array.is_array());
+    assert!(!scalar.is_array());
+  }
+
+  let arr = PgArray::from_owned_slice(
+    SqlType::Int4,
+    &[
+      OwnedDatum::Int4(1),
+      OwnedDatum::Int4(2),
+      OwnedDatum::Int4(3),
+    ],
+  )
+  .unwrap();
+  let mut bin = Vec::new();
+  encode_datum_typed(
+    SqlType::Int4Array,
+    Datum::Array(arr.as_ref()),
+    FormatCode::Binary,
+    &mut bin,
+  )
+  .unwrap();
+  let mut buf = DecodeBuf::new();
+  assert_eq!(
+    buf.decode_binary(SqlType::Int4Array, &bin).unwrap(),
+    Datum::Array(arr.as_ref())
+  );
+  assert_eq!(
+    buf.decode_text(SqlType::Int4Array, b"{1,2,3}").unwrap(),
+    Datum::Array(arr.as_ref())
+  );
+}
+
+#[test]
 fn array_text_round_trip() {
   let value_li = [Datum::Int1(-1), Datum::Null, Datum::Int1(127)];
   let mut out = Vec::new();

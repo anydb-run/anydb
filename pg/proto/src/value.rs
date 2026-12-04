@@ -280,6 +280,9 @@ pub fn datum_matches(sql_type: SqlType, actual: SqlType) -> bool {
     SqlType::Xid | SqlType::Cid => actual == SqlType::Uint4,
     SqlType::PgLsn => actual == SqlType::Uint8,
     SqlType::AnyArray => actual == SqlType::AnyArray,
+    // A concrete array type still accepts an array datum, whose element type
+    // is carried by the packed value rather than by `Datum::sql_type()`.
+    other if other.is_array() => actual == SqlType::AnyArray,
     _ => actual == sql_type,
   }
 }
@@ -373,6 +376,14 @@ impl DecodeBuf {
           None => Err(ProtoError::BadValue("numeric")),
         }
       }
+      other if other.is_array() => {
+        let elem_ty = other.array_element().unwrap_or(SqlType::Text);
+        let arr = decode_pg_array_text(elem_ty, raw)?;
+        self.bytea.clear();
+        self.bytea.extend_from_slice(arr.as_bytes());
+        let array_ref = PgArrayRef::from_bytes(&self.bytea).ok_or(ProtoError::BadValue("array"))?;
+        Ok(Datum::Array(array_ref))
+      }
       _ => Err(ProtoError::Unsupported(sql_type.name(), "text")),
     }
   }
@@ -460,6 +471,13 @@ impl DecodeBuf {
         }
       }
       SqlType::AnyArray => {
+        let arr = decode_pg_array_binary(raw)?;
+        self.bytea.clear();
+        self.bytea.extend_from_slice(arr.as_bytes());
+        let array_ref = PgArrayRef::from_bytes(&self.bytea).ok_or(ProtoError::BadValue("array"))?;
+        Ok(Datum::Array(array_ref))
+      }
+      other if other.is_array() => {
         let arr = decode_pg_array_binary(raw)?;
         self.bytea.clear();
         self.bytea.extend_from_slice(arr.as_bytes());

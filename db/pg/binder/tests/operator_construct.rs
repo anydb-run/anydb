@@ -1,6 +1,6 @@
 //! `OPERATOR(schema.op)` and polymorphic array element binding.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, OFFLINE_DB_NAME, PlanIr, RoleContext, SchemaSnapshot};
@@ -58,6 +58,23 @@ fn negated_operator_construct_adds_not() -> Result<(), Error> {
   let regex = bind("SELECT id FROM t WHERE note OPERATOR(pg_catalog.!~) '^a'")?;
   assert!(has_binary(&regex, BinaryOp::RegexMatch));
   assert!(has_not(&regex));
+  Ok(())
+}
+
+#[test]
+fn array_constructor_reports_concrete_element_type() -> Result<(), Error> {
+  for (sql, want) in [
+    ("SELECT ARRAY[1, 2, 3]", SqlType::Int4Array),
+    ("SELECT ARRAY[1::int8, 2::int8]", SqlType::Int8Array),
+    ("SELECT ARRAY['a', 'b']", SqlType::TextArray),
+    ("SELECT ARRAY[true, false]", SqlType::BoolArray),
+    ("SELECT ARRAY[1.5, 2.5]", SqlType::Float8Array),
+  ] {
+    let plan = bind(sql)?;
+    let out = plan.output_li().first().expect("one output column");
+    assert_eq!(out.sql_type, want, "{sql}");
+    assert_eq!(out.sql_type.oid(), want.oid(), "{sql}");
+  }
   Ok(())
 }
 

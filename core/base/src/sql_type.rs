@@ -167,9 +167,137 @@ sql_type_table! {
   Raw => "raw", 1751711757;
   Blob => "blob", 1751711758;
   Clob => "clob", 1751711759;
+  BoolArray => "_bool", 1_000;
+  ByteaArray => "_bytea", 1_001;
+  CharArray => "_char", 1_002;
+  NameArray => "_name", 1_003;
+  Int2Array => "_int2", 1_005;
+  Int4Array => "_int4", 1_007;
+  TextArray => "_text", 1_009;
+  OidArray => "_oid", 1_028;
+  XidArray => "_xid", 1_011;
+  CidArray => "_cid", 1_012;
+  BpcharArray => "_bpchar", 1_014;
+  VarcharArray => "_varchar", 1_015;
+  Int8Array => "_int8", 1_016;
+  Float4Array => "_float4", 1_021;
+  Float8Array => "_float8", 1_022;
+  InetArray => "_inet", 1_041;
+  CidrArray => "_cidr", 651;
+  MacAddrArray => "_macaddr", 1_040;
+  MacAddr8Array => "_macaddr8", 775;
+  TimestampArray => "_timestamp", 1_115;
+  DateArray => "_date", 1_182;
+  TimeArray => "_time", 1_183;
+  TimestampTzArray => "_timestamptz", 1_185;
+  IntervalArray => "_interval", 1_187;
+  NumericArray => "_numeric", 1_231;
+  JsonArray => "_json", 199;
+  JsonbArray => "_jsonb", 3_807;
+  BitArray => "_bit", 1_561;
+  VarBitArray => "_varbit", 1_563;
+  UuidArray => "_uuid", 2_951;
+  // Extension array OIDs: `EXT_BASE + 0x100 + n`.
+  Int1Array => "_i8", 1751712001;
+  Uint1Array => "_u8", 1751712002;
+  Uint2Array => "_u16", 1751712003;
+  Uint4Array => "_u32", 1751712004;
+  Uint8Array => "_u64", 1751712005;
+  Int128Array => "_i128", 1751712006;
+  Uint128Array => "_u128", 1751712007;
+  VectorArray => "_vector", 1751712008;
+  YearArray => "_year", 1751712009;
+  Set64Array => "_set64", 1751712010;
+  BinaryFloatArray => "_binary_float", 1751712011;
+  BinaryDoubleArray => "_binary_double", 1751712012;
+  RawArray => "_raw", 1751712013;
+  BlobArray => "_blob", 1751712014;
+  ClobArray => "_clob", 1751712015;
+}
+
+/// Declares the one-dimensional array type of every arrayable scalar type.
+macro_rules! array_type_pairs {
+  ($( $scalar:ident => $array:ident ),* $(,)?) => {
+    /// Whether this is a one-dimensional array type.
+    #[inline]
+    pub const fn is_array(self) -> bool {
+      matches!(self, $(Self::$array)|*)
+    }
+
+    /// One-dimensional array type of this scalar type.
+    ///
+    /// Multi-dimensional arrays share the same PostgreSQL array type, so an
+    /// array type maps to itself. Types without an array OID map to
+    /// [`SqlType::AnyArray`].
+    #[inline]
+    pub const fn array_of(self) -> Self {
+      match self {
+        $(Self::$scalar => Self::$array,)*
+        $(Self::$array => Self::$array,)*
+        _ => Self::AnyArray,
+      }
+    }
+
+    /// Scalar element type of this array type.
+    #[inline]
+    pub const fn array_element(self) -> Option<Self> {
+      match self {
+        $(Self::$array => Some(Self::$scalar),)*
+        _ => None,
+      }
+    }
+  };
 }
 
 impl SqlType {
+  array_type_pairs! {
+    Bool => BoolArray,
+    Bytea => ByteaArray,
+    Char => CharArray,
+    Name => NameArray,
+    Int2 => Int2Array,
+    Int4 => Int4Array,
+    Text => TextArray,
+    Oid => OidArray,
+    Xid => XidArray,
+    Cid => CidArray,
+    Bpchar => BpcharArray,
+    Varchar => VarcharArray,
+    Int8 => Int8Array,
+    Float4 => Float4Array,
+    Float8 => Float8Array,
+    Inet => InetArray,
+    Cidr => CidrArray,
+    MacAddr => MacAddrArray,
+    MacAddr8 => MacAddr8Array,
+    Timestamp => TimestampArray,
+    Date => DateArray,
+    Time => TimeArray,
+    TimestampTz => TimestampTzArray,
+    Interval => IntervalArray,
+    Numeric => NumericArray,
+    Json => JsonArray,
+    Jsonb => JsonbArray,
+    Bit => BitArray,
+    VarBit => VarBitArray,
+    Uuid => UuidArray,
+    Int1 => Int1Array,
+    Uint1 => Uint1Array,
+    Uint2 => Uint2Array,
+    Uint4 => Uint4Array,
+    Uint8 => Uint8Array,
+    Int128 => Int128Array,
+    Uint128 => Uint128Array,
+    Vector => VectorArray,
+    Year => YearArray,
+    Set64 => Set64Array,
+    BinaryFloat => BinaryFloatArray,
+    BinaryDouble => BinaryDoubleArray,
+    Raw => RawArray,
+    Blob => BlobArray,
+    Clob => ClobArray,
+  }
+
   /// `bool`.
   pub const BOOL: u32 = 16;
   /// `bytea`.
