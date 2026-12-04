@@ -13,8 +13,9 @@ use anydb_engine_spi::{
 };
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg};
 use anydb_pg_repl::{
-  ChangeBatch, InboundRelation, InboundRow, InboundSink, InboundState, Origin, PgReplSink,
-  PgReplSource, REPL_SOURCE_TAG, ReplBackend, ReplConfig, Result, SlotState, StreamSetup, slot_key,
+  ChangeBatch, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec, Origin,
+  PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend, ReplConfig, Result, SlotState,
+  StreamSetup, slot_key,
 };
 use anydb_store::encode_row;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
@@ -259,10 +260,7 @@ fn sink_encodes_a_logical_batch_and_arms_the_safe_point() {
   assert_eq!(backend.safe_cnt(), 1);
   let persisted = backend.slot("slot_a");
   assert_eq!(persisted.confirmed_commit_ts, 100);
-  assert_eq!(
-    persisted.confirmed_flush_lsn,
-    anydb_pg_repl::LsnTsoCodec::commit_lsn(100)
-  );
+  assert_eq!(persisted.confirmed_flush_lsn, LsnTsoCodec::commit_lsn(100));
 }
 
 #[derive(Default)]
