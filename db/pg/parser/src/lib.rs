@@ -15,6 +15,7 @@
 
 mod ast;
 mod error;
+mod ir;
 mod keyword;
 mod keyword_table;
 mod lexer;
@@ -47,6 +48,7 @@ pub use error::{
   Error, ErrorKind, Result, SQLSTATE_INVALID_ESCAPE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
   SQLSTATE_SYNTAX_ERROR,
 };
+pub use ir::{PgParser, parse_ir};
 pub use keyword::{KeywordCategory, KeywordInfo, lookup, word::*};
 pub use lexer::Lexer;
 pub use parser::{parse, parse_expression};

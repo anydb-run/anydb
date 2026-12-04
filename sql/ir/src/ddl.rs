@@ -1,7 +1,8 @@
 use crate::{
   expr::{IrExpr, TypeName},
   ident::{Ident, ObjectName},
-  stmt::{NullOrder, SelectStmt, SortDirection},
+  shared::{NullOrder, SortDir},
+  stmt::SelectStmt,
 };
 
 /// Referential action of a foreign key.
@@ -75,7 +76,7 @@ pub struct IndexColumn {
   /// Indexed expression.
   pub expr: IrExpr,
   /// Sort direction.
-  pub direction: SortDirection,
+  pub direction: SortDir,
   /// Optional null placement.
   pub nulls: Option<NullOrder>,
 }

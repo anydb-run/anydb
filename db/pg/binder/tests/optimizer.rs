@@ -6,16 +6,17 @@ use anydb_base::{
 };
 use anydb_catalog::IndexMeta;
 use anydb_expr::{ColumnHint, ExprNode, FuncId};
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error, OFFLINE_DB_NAME, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
-  SharedTableSpec, bind_sql,
+  SharedTableSpec,
   ir::{IndexScanNode, ScanNode},
   opt::{
     AnalyzePlan, ColumnStat, CountMinSketch, Histogram, JoinEdge, JoinKindPlan, LocalExec,
-    PartialAggKind, PartialColumn, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, ReadStrategy, RelStat,
-    ReorderAlgorithm, ReplicaRead, RuntimeFilterKind, SCOPE_COL_ID, SCOPE_KEY_PREFIX, SplitterCtx,
-    StaleRead, TiKvExec, TiKvPushdownSplitter, analyze_aggregate, detect_partition_top_n,
-    literal_key_bytes, normalize, prune_scan, register_scope_col, reorder, scope_range,
+    PartialAggKind, PartialColumn, PgSplitter, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, ReadStrategy,
+    RelStat, ReorderAlgorithm, ReplicaRead, RuntimeFilterKind, SCOPE_COL_ID, SCOPE_KEY_PREFIX,
+    SplitterCtx, StaleRead, TiKvExec, analyze_aggregate, detect_partition_top_n, literal_key_bytes,
+    normalize, prune_scan, register_scope_col, reorder, scope_range,
   },
   shared_table,
 };
@@ -148,7 +149,7 @@ fn table_scan_exec_carries_scope_and_primary_columns() -> Result<(), Error> {
   let schema = mode_a_schema()?;
   let plan = bind(&schema, "SELECT id FROM shared")?;
   let reference = plan.as_ref();
-  let split = TiKvPushdownSplitter::new(reference, SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(reference, SplitterCtx::default()).split(plan.root())?;
   assert_eq!(split.scope_id, Some(ScopeId::new(7)));
   let scan = split
     .exec_li
@@ -183,8 +184,7 @@ fn projectless_table_scan_reports_output_offset() -> Result<(), Error> {
     tier_policy: TierPolicy::HOT_ONLY,
   }))?;
   let plan = plan.with_root(node);
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert_eq!(split.output_offset_li, vec![0, 1, 2]);
   assert!(split.primary_col_id_li.is_empty());
   Ok(())
@@ -205,8 +205,7 @@ fn projectless_index_scan_reports_scope_handle_and_offset() -> Result<(), Error>
     tier_policy: TierPolicy::HOT_ONLY,
   }))?;
   let plan = plan.with_root(node);
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert_eq!(split.output_offset_li, vec![0, 1]);
   assert_eq!(split.primary_col_id_li.first(), Some(&SCOPE_COL_ID));
   let index = split
@@ -252,7 +251,7 @@ fn include_index_routes_to_local_kv_scan() -> Result<(), Error> {
     index_meta: Some(meta),
     ..SplitterCtx::default()
   };
-  let split = TiKvPushdownSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
   assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::IndexScan { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::KvScan)));
   Ok(())
@@ -274,7 +273,7 @@ fn index_without_include_pushes_index_scan() -> Result<(), Error> {
   }))?;
   let plan = plan.with_root(node);
   let ctx = SplitterCtx::default();
-  let split = TiKvPushdownSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
   let index = split
     .exec_li
     .iter()
@@ -310,8 +309,7 @@ fn two_stage_avg_and_variance_push_partial_aggregates() -> Result<(), Error> {
     &[PartialColumn::Count, PartialColumn::Sum]
   );
 
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(split.has_exec(|exec| matches!(
     exec,
     TiKvExec::PartialAgg {
@@ -408,8 +406,7 @@ fn partition_top_n_disables_paging_and_keeps_stage_two() -> Result<(), Error> {
     .ok_or(Error::InvalidPlan("missing partition top-N"))?;
   assert!(!topn.partition_by.is_empty());
 
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   let pushed = split
     .exec_li
     .iter()
@@ -437,8 +434,7 @@ fn vector_top_n_pushes_without_paging() -> Result<(), Error> {
     &schema,
     "SELECT id FROM plain ORDER BY emb <-> $1 ASC LIMIT 5",
   )?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   let topn = split
     .exec_li
     .iter()
@@ -464,8 +460,7 @@ fn joins_never_reach_the_coprocessor() -> Result<(), Error> {
     &schema,
     "SELECT p.id FROM plain p JOIN plain q ON p.id = q.id",
   )?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(split.has_join);
   assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::Join)));
@@ -494,7 +489,7 @@ fn splitter_read_strategy_honors_cop_cache() -> Result<(), Error> {
     cop_cache: true,
     ..SplitterCtx::default()
   };
-  let split = TiKvPushdownSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
   assert!(split.read.cop_cache);
   assert!(!split.read.use_store_batch);
   Ok(())
@@ -509,7 +504,7 @@ fn pushdown_plan_populates_request_metadata() -> Result<(), Error> {
     rc_check_ts: true,
     ..SplitterCtx::default()
   };
-  let split = TiKvPushdownSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
   assert_eq!(split.req_type, REQ_TYPE_DAG);
   assert_eq!(split.out_field_li, vec![SqlType::Int8, SqlType::Float8]);
   assert_eq!(split.output_offset_li, vec![0, 1]);
@@ -601,8 +596,7 @@ fn rls_scan_filter_is_kept_in_range_pruning() -> Result<(), Error> {
     RoleContext::role(RoleId::new(2)),
     "SELECT id FROM docs",
   )?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(
     split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })),
     "exec={:?} local={:?}",
@@ -632,8 +626,7 @@ fn non_leakproof_user_filter_stays_above_the_rls_barrier() -> Result<(), Error> 
     RoleContext::role(RoleId::new(2)),
     "SELECT id FROM docs WHERE id + 1 > 5",
   )?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(
     split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })),
     "the leakproof policy predicate may still prune"
@@ -651,8 +644,7 @@ fn non_leakproof_user_filter_stays_above_the_rls_barrier() -> Result<(), Error> 
 fn float_guard_and_local_filter_block_limit_pushdown() -> Result<(), Error> {
   let schema = plain_schema()?;
   let plan = bind(&schema, "SELECT id FROM plain WHERE score > 1.0 LIMIT 5")?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));
   assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
@@ -668,8 +660,7 @@ fn join_is_a_pipeline_barrier() -> Result<(), Error> {
     &schema,
     "SELECT p.id FROM plain p JOIN plain q ON p.id = q.id WHERE p.id > 1 LIMIT 3",
   )?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(split.has_join);
   assert!(split.exec_li.is_empty(), "no operator may cross a join");
   assert!(split.has_local(|local| matches!(local, LocalExec::Join)));
@@ -739,8 +730,7 @@ fn static_in_list_emits_runtime_filter() -> Result<(), Error> {
   let value_li: Vec<String> = (1..=128).map(|value| value.to_string()).collect();
   let sql = format!("SELECT id FROM plain WHERE id IN ({})", value_li.join(","));
   let plan = bind(&schema, &sql)?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   let hint = split
     .runtime_filter
     .ok_or(Error::InvalidPlan("missing runtime filter"))?;
@@ -757,8 +747,7 @@ fn runtime_filter_disabled_for_null_and_not_in() -> Result<(), Error> {
   value_li.push(String::from("NULL"));
   let sql = format!("SELECT id FROM plain WHERE id IN ({})", value_li.join(","));
   let plan = bind(&schema, &sql)?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(split.runtime_filter.is_none());
 
   let value_li: Vec<String> = (1..=128).map(|value| value.to_string()).collect();
@@ -767,8 +756,7 @@ fn runtime_filter_disabled_for_null_and_not_in() -> Result<(), Error> {
     value_li.join(",")
   );
   let plan = bind(&schema, &sql)?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(split.runtime_filter.is_none());
   Ok(())
 }
@@ -786,7 +774,7 @@ fn runtime_filter_disabled_for_non_binary_collation() -> Result<(), Error> {
     collation_is_binary: false,
     ..SplitterCtx::default()
   };
-  let split = TiKvPushdownSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), ctx).split(plan.root())?;
   assert!(split.runtime_filter.is_none());
   Ok(())
 }
@@ -798,8 +786,7 @@ fn vector_desc_is_not_pushed() -> Result<(), Error> {
     &schema,
     "SELECT id FROM plain ORDER BY emb <-> $1 DESC LIMIT 5",
   )?;
-  let split =
-    TiKvPushdownSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(!split.has_exec(|exec| matches!(
     exec,
     TiKvExec::TopN {

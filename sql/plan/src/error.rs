@@ -44,9 +44,13 @@ pub type Result<T> = CoreResult<T, Error>;
 /// One binding or planning failure.
 #[derive(Debug, Error)]
 pub enum Error {
-  /// The SQL front end rejected the statement.
+  /// A dialect front end rejected the statement.
+  #[error("parse error: {}", .0.message)]
+  Parse(Box<SqlDiag>),
+
+  /// The shared IR rejected a statement before binding.
   #[error(transparent)]
-  Parser(#[from] anydb_parser::Error),
+  Ir(#[from] anydb_sql_ir::Error),
 
   /// The catalog rejected a descriptor.
   #[error(transparent)]
@@ -229,7 +233,14 @@ impl Error {
   /// PostgreSQL SQLSTATE code for this failure.
   pub const fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Parser(error) => error.sqlstate(),
+      Self::Parse(diag) => diag.sqlstate,
+      Self::Ir(error) => match error {
+        anydb_sql_ir::Error::TypeMismatch(_) => SQLSTATE_DATATYPE_MISMATCH,
+        anydb_sql_ir::Error::EmptyInput
+        | anydb_sql_ir::Error::Unsupported(_)
+        | anydb_sql_ir::Error::Syntax { .. }
+        | anydb_sql_ir::Error::InvalidIdent(_) => SQLSTATE_SYNTAX_ERROR,
+      },
       Self::Catalog(error) => catalog_sqlstate(error),
       Self::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,
       Self::UndefinedSchema { .. } => SQLSTATE_UNDEFINED_SCHEMA,
@@ -264,7 +275,7 @@ impl Error {
   /// Protocol-neutral diagnostic carrying detail, hint and object fields.
   pub fn to_diag(&self) -> SqlDiag {
     match self {
-      Self::Parser(error) => error.to_pg_diag(),
+      Self::Parse(diag) => diag.as_ref().clone(),
       Self::OnConflictMissingArbiter { action } => SqlDiag::new(
         self.sqlstate(),
         format!("ON CONFLICT DO {action} requires inference specification or constraint name"),

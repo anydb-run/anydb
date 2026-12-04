@@ -7,6 +7,10 @@
 //! numbers borrow the source text directly.
 
 use anydb_base::SqlType;
+pub use anydb_sql_ir::{
+  FrameExclusion, FrameUnit, JoinKind, LockStrength, LockWait, MergeMatch, NullOrder,
+  PolicyCommand, SortDir,
+};
 use hipstr::LocalHipStr;
 
 use crate::{
@@ -999,17 +1003,6 @@ pub struct MergeWhen {
   pub span: Span,
 }
 
-/// Which rows a `MERGE` clause matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeMatch {
-  /// `WHEN MATCHED`.
-  Matched,
-  /// `WHEN NOT MATCHED [BY TARGET]`.
-  NotMatchedByTarget,
-  /// `WHEN NOT MATCHED BY SOURCE`.
-  NotMatchedBySource,
-}
-
 /// Action of a `MERGE` clause.
 #[derive(Debug, Clone)]
 pub enum MergeAction {
@@ -1349,21 +1342,6 @@ pub struct PolicyDef {
   pub check: Option<ExprAstId>,
   /// Source span.
   pub span: Span,
-}
-
-/// Command a policy applies to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyCommand {
-  /// `ALL`.
-  All,
-  /// `SELECT`.
-  Select,
-  /// `INSERT`.
-  Insert,
-  /// `UPDATE`.
-  Update,
-  /// `DELETE`.
-  Delete,
 }
 
 /// `CREATE TRIGGER` body.
@@ -2464,21 +2442,6 @@ pub struct Join {
   pub span: Span,
 }
 
-/// Join kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum JoinKind {
-  /// `[INNER] JOIN`.
-  Inner,
-  /// `LEFT [OUTER] JOIN`.
-  Left,
-  /// `RIGHT [OUTER] JOIN`.
-  Right,
-  /// `FULL [OUTER] JOIN`.
-  Full,
-  /// `CROSS JOIN`.
-  Cross,
-}
-
 /// One `ORDER BY` element.
 #[derive(Debug, Clone)]
 pub struct OrderByItem<'a> {
@@ -2492,30 +2455,6 @@ pub struct OrderByItem<'a> {
   pub using_op: Option<LocalHipStr<'a>>,
   /// Source span.
   pub span: Span,
-}
-
-/// Sort direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SortDir {
-  /// Server default.
-  #[default]
-  Default,
-  /// `ASC`.
-  Asc,
-  /// `DESC`.
-  Desc,
-}
-
-/// Null placement in a sort.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum NullOrder {
-  /// Server default.
-  #[default]
-  Default,
-  /// `NULLS FIRST`.
-  First,
-  /// `NULLS LAST`.
-  Last,
 }
 
 /// `WINDOW` definition or `OVER` specification.
@@ -2548,17 +2487,6 @@ pub struct FrameClause {
   pub exclusion: FrameExclusion,
 }
 
-/// Window frame unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FrameUnit {
-  /// `ROWS`.
-  Rows,
-  /// `RANGE`.
-  Range,
-  /// `GROUPS`.
-  Groups,
-}
-
 /// Window frame bound.
 #[derive(Debug, Clone, Copy)]
 pub enum FrameBound {
@@ -2572,20 +2500,6 @@ pub enum FrameBound {
   Following(Option<ExprAstId>),
   /// `UNBOUNDED FOLLOWING`.
   UnboundedFollowing,
-}
-
-/// Window frame exclusion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum FrameExclusion {
-  /// No exclusion.
-  #[default]
-  NoOthers,
-  /// `EXCLUDE CURRENT ROW`.
-  CurrentRow,
-  /// `EXCLUDE GROUP`.
-  Group,
-  /// `EXCLUDE TIES`.
-  Ties,
 }
 
 /// `GROUP BY` element.
@@ -2660,31 +2574,6 @@ pub struct TypeName {
   pub builtin: Option<SqlType>,
   /// Source span.
   pub span: Span,
-}
-
-/// Row-locking strength.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LockStrength {
-  /// `FOR UPDATE`.
-  Update,
-  /// `FOR NO KEY UPDATE`.
-  NoKeyUpdate,
-  /// `FOR SHARE`.
-  Share,
-  /// `FOR KEY SHARE`.
-  KeyShare,
-}
-
-/// Row-locking wait policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum LockWait {
-  /// Block until the lock is available.
-  #[default]
-  Block,
-  /// `NOWAIT`.
-  NoWait,
-  /// `SKIP LOCKED`.
-  SkipLocked,
 }
 
 /// One row-locking clause.

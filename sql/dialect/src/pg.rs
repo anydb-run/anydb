@@ -3,6 +3,7 @@
 use anydb_base::{EngineKind, Error};
 
 use crate::{
+  keyword::is_pg_reserved,
   policy::{
     CaseFold, DialectDiag, DivByZeroMode, NamespaceModel, NullsOrder, OverflowMode,
     PushdownFeature, QuoteStyle, TxnDdlMode,
@@ -28,6 +29,11 @@ impl SqlDialect for PgDialect {
   const TXN_DDL_MODE: TxnDdlMode = TxnDdlMode::Transactional;
   const DIV_BY_ZERO: DivByZeroMode = DivByZeroMode::Error;
   const OVERFLOW_MODE: OverflowMode = OverflowMode::Error;
+
+  #[inline]
+  fn is_reserved_keyword(word: &str) -> bool {
+    is_pg_reserved(word)
+  }
 
   #[inline]
   fn tikv_pushdown_safe(feature: PushdownFeature) -> bool {

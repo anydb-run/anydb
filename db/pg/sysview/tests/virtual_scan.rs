@@ -6,6 +6,7 @@ use anydb_base::{
   ColId, DatabaseId, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ConstraintMeta, ReplicaIdentity, TableMeta};
+use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::{SchemaSnapshot, TableSnapshot};
 use anydb_sysview::{
   Lookup, MetaSource, SessionAuth, SnapshotSource, SysContext, SysPredicate, UsageCounter,

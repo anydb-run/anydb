@@ -11,12 +11,7 @@ use anydb_parser::{
   MergeSource, MergeStmt, Node, NodeList, NullOrder, OnConflict, PolicyCommand, Returning, SetExpr,
   SortDir, Stmt, UpdateStmt, parse,
 };
-
-use super::{
-  Binder, BoundColumn, OutCol, RelationBinding, ResolvedRelation, Scope, column_name_text,
-  name_text,
-};
-use crate::{
+use anydb_plan::{
   Error, Result,
   catalog::{CatalogView, TableSnapshot},
   ir::{
@@ -24,6 +19,11 @@ use crate::{
     FkScan, InsertNode, MergeActionPlan, MergeNode, MergeWhenPlan, OnConflictPlan, PlanId,
     PlanNode, ProjectItem, ReturningOldNew, Slot, SourceRef, UpdateNode,
   },
+};
+
+use super::{
+  Binder, BoundColumn, OutCol, RelationBinding, ResolvedRelation, Scope, column_name_text,
+  name_text,
 };
 
 /// Inputs for validating an `ON CONFLICT` arbiter against a table's unique constraints/indexes.

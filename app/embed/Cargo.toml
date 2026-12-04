@@ -34,6 +34,8 @@ pg = [
   "dep:anydb_pg_net",
   "dep:anydb_pg_proto",
   "dep:anydb_pg_repl",
+  "dep:anydb_pg_binder",
+  "dep:anydb_sql_ir",
   "dep:anydb_pg_spi"
 ]
 mariadb = []
@@ -98,6 +100,8 @@ anydb_net.workspace = true
 anydb_parser = { workspace = true, optional = true }
 anydb_partition = { workspace = true, optional = true }
 anydb_pg_err = { workspace = true, optional = true }
+anydb_pg_binder = { workspace = true, optional = true }
+anydb_sql_ir = { workspace = true, optional = true }
 anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }
 anydb_pg_repl = { workspace = true, optional = true }

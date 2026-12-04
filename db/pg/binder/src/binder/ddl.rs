@@ -5,13 +5,13 @@ use anydb_parser::{
   AlterObject, AlterStmt, AstArena, CopyValue, CreateObject, CreateStmt, DropKind, DropStmt,
   ExplainStmt, Node, NodeId, NodeList, Stmt, StmtId, TruncateStmt,
 };
-
-use super::{Binder, OutCol, ResolvedRelation, name_text};
-use crate::{
+use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
   ir::{DdlKind, DdlNode, ExplainNode, PlanId, PlanNode},
 };
+
+use super::{Binder, OutCol, ResolvedRelation, name_text};
 
 impl<C: CatalogView> Binder<'_, C> {
   pub(crate) fn bind_create(

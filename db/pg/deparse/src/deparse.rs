@@ -8,6 +8,7 @@
 
 use core::fmt::Write;
 
+use anydb_gen::{Error, Result};
 use anydb_parser::{
   Alias, AlterActionKind, AlterObject, AlterStmt, AlterTable, CommentStmt, ConflictAction,
   ConflictTarget, CreateObject, Distinct, DropBehavior, DropKind, DropStmt, Expr, ExprAstId,
@@ -18,10 +19,7 @@ use anydb_parser::{
   TruncateStmt, TypeName, UnaryOp, WindowDef, parse,
 };
 
-use crate::{
-  error::{Error, Result},
-  writer::{SqlWriter, quote_ident, write_format_type, write_ident, write_literal},
-};
+use crate::writer::{SqlWriter, quote_ident, write_format_type, write_ident, write_literal};
 
 /// Builtin functions the deparser schema-qualifies with `pg_catalog.`.
 static BUILTIN_FUNC: phf::Set<&'static str> = phf::phf_set! {

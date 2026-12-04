@@ -22,6 +22,7 @@ use anydb_parser::{
   TriggerTiming as ParserTriggerTiming, TypeName, parse,
 };
 use anydb_partition::{BoundValue, PartBound, PartValue, PartitionStrategy};
+use anydb_pg_binder::{bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr};
 use anydb_pg_err::{
   PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
   SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
@@ -29,10 +30,7 @@ use anydb_pg_err::{
   SQLSTATE_UNIQUE_VIOLATION,
 };
 use anydb_pg_spi::{PgResult, SessionAuth};
-use anydb_plan::{
-  BindContext, ForeignKey, PolicyMeta, SequenceMeta, ViewColumn, ViewMeta, bind_sql,
-  canonical_index_elem, encode_index_expr_raw, index_elem_attr,
-};
+use anydb_plan::{BindContext, ForeignKey, PolicyMeta, SequenceMeta, ViewColumn, ViewMeta};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin_spi::InstalledExtension;
 use anydb_plugin_spi::{InstallExtOpt, PluginRegistry};

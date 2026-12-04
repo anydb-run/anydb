@@ -2,12 +2,12 @@
 //!
 //! `SysFuncEval` owns the mutable GUC overrides a session applies through
 //! `set_config`, so `current_setting` sees the same value on the next call.
-//! Definition functions delegate to `anydb_gen`, keeping one deparser for
+//! Definition functions delegate to `anydb_pg_gen`, keeping one deparser for
 //! `pg_get_expr`, `pg_get_viewdef` and `EXPLAIN`.
 
 use anydb_base::{Oid, SchemaId, SqlType, TenantId};
 use anydb_catalog::{ConstraintMeta, IndexMeta, TableMeta};
-use anydb_gen::{
+use anydb_pg_gen::{
   ArgMode, FunctionArgMeta, FunctionMeta, format_type, pg_get_constraintdef, pg_get_expr,
   pg_get_function_arguments, pg_get_function_identity_arguments, pg_get_function_result,
   pg_get_functiondef, pg_get_indexdef, pg_get_partbounddef, pg_get_partkeydef, pg_get_ruledef,

@@ -30,3 +30,5 @@ anydb_kv.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_server.workspace = true
 anydb_plan.workspace = true
+anydb_pg_binder.workspace = true
+anydb_sql_ir.workspace = true

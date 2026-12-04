@@ -25,6 +25,7 @@ use anydb_fts::{
   rls::Cmd as RlsCmd,
 };
 use anydb_parser::{Stmt, parse};
+use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
   OidMap, PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
@@ -43,7 +44,7 @@ use anydb_pg_spi::{
 };
 use anydb_plan::{
   BindContext, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta, RoleContext, StmtKind,
-  bind_sql, opt::prune_columns,
+  opt::prune_columns,
 };
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg};
 use hio::{

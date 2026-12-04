@@ -8,13 +8,13 @@
 use anydb_base::SqlType;
 use anydb_expr::{ExprId, ExprNode};
 use anydb_parser::{PolicyCommand, parse_expression};
-use hipstr::LocalHipStr;
-
-use super::{Binder, BoundColumn, ExprTy, RelationBinding, Scope};
-use crate::{
+use anydb_plan::{
   Result,
   catalog::{CatalogView, PolicyMeta, TableSnapshot},
 };
+use hipstr::LocalHipStr;
+
+use super::{Binder, BoundColumn, ExprTy, RelationBinding, Scope};
 
 impl<C: CatalogView> Binder<'_, C> {
   /// Returns whether RLS policies apply to the bound table and session role.
@@ -119,7 +119,7 @@ impl<C: CatalogView> Binder<'_, C> {
     let mut permissive = None;
     let mut restrictive = None;
     for (text, is_permissive) in expr_li {
-      let (arena, expr_id) = parse_expression(text)?;
+      let (arena, expr_id) = parse_expression(text).map_err(super::parse_error)?;
       let bound = self.bind_expr(&arena, expr_id)?;
       let bound = self.coerce_bool(bound)?;
       if *is_permissive {

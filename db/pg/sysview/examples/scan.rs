@@ -1,6 +1,7 @@
 //! Point lookup over a virtual catalog relation.
 
 use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{
   Lookup, MetaSource, SessionAuth, SnapshotSource, SysContext, VirtualSysTableScan, relation,

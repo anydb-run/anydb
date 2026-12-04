@@ -36,4 +36,5 @@ anydb_catalog.workspace = true
 anydb_kv.workspace = true
 anydb_pg_repl.workspace = true
 anydb_plan.workspace = true
+anydb_pg_binder.workspace = true
 anydb_store.workspace = true

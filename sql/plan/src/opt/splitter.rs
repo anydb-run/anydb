@@ -1,6 +1,6 @@
 //! Greedy legality splitter between TiKV coprocessor and the local executor.
 
-use core::slice;
+use core::{marker::PhantomData, slice};
 
 use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, StorageTier, TierPolicy};
 use anydb_catalog::IndexMeta;
@@ -9,14 +9,16 @@ use anydb_expr::{
   TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
 use anydb_index::supports_tikv_index_pushdown;
-use anydb_parser::{NullOrder, SortDir};
+use anydb_sql_dialect::{PgDialect, PushdownFeature, SqlDialect};
+use anydb_sql_ir::{NullOrder, SortDir};
 use xor_filter::FastLocalBloom;
 
 use crate::{
   Error, Result,
+  context::resolve_null_order,
   ir::{
-    AggFunc, AggItem, AggregateNode, IndexScanNode, PlanId, PlanNode, PlanRef, ScanNode, ScanRoute,
-    Slot, SortKey, WindowFunc, WindowItem, WindowNode,
+    AggFunc, AggItem, AggregateNode, BoundValue, IndexScanNode, PlanId, PlanNode, PlanRef,
+    ScanNode, ScanRoute, Slot, SortKey, WindowFunc, WindowItem, WindowNode,
   },
   opt::{
     analyze::{REQ_TYPE_DAG, output_offset_li},
@@ -312,16 +314,24 @@ pub struct AggAnalysis {
   pub reason: Option<&'static str>,
 }
 
+/// PostgreSQL-bound splitter, the default used by the PostgreSQL front end.
+pub type PgSplitter<'a> = TiKvPushdownSplitter<'a, PgDialect>;
+
 /// Walks a logical plan and splits it into a TiKV DAG and local operators.
-pub struct TiKvPushdownSplitter<'a> {
+pub struct TiKvPushdownSplitter<'a, D: SqlDialect = PgDialect> {
   plan: PlanRef<'a>,
   ctx: SplitterCtx,
+  dialect: PhantomData<D>,
 }
 
-impl<'a> TiKvPushdownSplitter<'a> {
+impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// Builds a splitter over one plan.
   pub const fn new(plan: PlanRef<'a>, ctx: SplitterCtx) -> Self {
-    Self { plan, ctx }
+    Self {
+      plan,
+      ctx,
+      dialect: PhantomData,
+    }
   }
 
   /// Splits the pipeline rooted at `root`.
@@ -693,6 +703,10 @@ impl<'a> TiKvPushdownSplitter<'a> {
           local_cnt = local_cnt.saturating_add(1);
           continue;
         }
+        if !dialect_pushdown_safe::<D>(&self.plan, conjunct, &hint) {
+          local_cnt = local_cnt.saturating_add(1);
+          continue;
+        }
         match is_tikv_pushable(&self.plan.expr, conjunct, &hint) {
           TiKvPushdownPolicy::ExactPushable => push_li.push(conjunct),
           TiKvPushdownPolicy::GuardPushable(guard)
@@ -767,7 +781,9 @@ impl<'a> TiKvPushdownSplitter<'a> {
       return (false, false);
     }
     let key = state.sort_key_li[0];
-    if key.null_order != NullOrder::Default {
+    let nulls = resolve_null_order::<D>(key.dir, key.null_order);
+    let natural = natural_scan_nulls(key.dir);
+    if nulls != natural {
       return (false, false);
     }
     let Some(ExprNode::Column(slot)) = self.plan.expr.node(key.expr) else {
@@ -958,6 +974,91 @@ struct WalkState {
   out_ty_li: Vec<SqlType>,
   primary_col_id_li: Vec<ColId>,
   scan_col_cnt: u32,
+}
+
+/// Null placement a forward or reverse primary-key scan produces.
+const fn natural_scan_nulls(dir: SortDir) -> NullOrder {
+  match dir {
+    SortDir::Desc => NullOrder::Last,
+    SortDir::Default | SortDir::Asc => NullOrder::First,
+  }
+}
+
+/// Whether `ty` is one of the unsigned integer widths.
+const fn is_unsigned_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
+  )
+}
+
+/// Whether `D` evaluates every operator in `root` identically inside TiKV.
+fn dialect_pushdown_safe<D: SqlDialect>(
+  plan: &PlanRef<'_>,
+  root: ExprId,
+  hint: &SchemaHint<'_>,
+) -> bool {
+  let mut safe = true;
+  visit_expr(plan, root, &mut |_, node| match node {
+    ExprNode::Binary {
+      op: BinaryOp::Div | BinaryOp::Mod,
+      ..
+    } => safe &= D::tikv_pushdown_safe(PushdownFeature::DivExpr),
+    ExprNode::Binary {
+      op: BinaryOp::Concat,
+      ..
+    } => safe &= D::tikv_pushdown_safe(PushdownFeature::ConcatExpr),
+    ExprNode::Binary {
+      op: BinaryOp::LikeInsensitive,
+      ..
+    } => safe &= D::tikv_pushdown_safe(PushdownFeature::CaseInsensitiveLike),
+    ExprNode::Text("") => safe &= D::tikv_pushdown_safe(PushdownFeature::EmptyStringNull),
+    ExprNode::Param(slot) => {
+      if matches!(
+        plan.slot_li.get(*slot as usize),
+        Some(Slot::Literal(BoundValue::Text(text))) if text.is_empty()
+      ) {
+        safe &= D::tikv_pushdown_safe(PushdownFeature::EmptyStringNull);
+      }
+    }
+    ExprNode::Column(slot) => {
+      if hint
+        .column(*slot)
+        .is_some_and(|col| is_unsigned_type(col.kind))
+      {
+        safe &= D::tikv_pushdown_safe(PushdownFeature::UnsignedInt);
+      }
+    }
+    ExprNode::Null
+    | ExprNode::Bool(_)
+    | ExprNode::Int1(_)
+    | ExprNode::Uint1(_)
+    | ExprNode::Int2(_)
+    | ExprNode::Uint2(_)
+    | ExprNode::Int4(_)
+    | ExprNode::Uint4(_)
+    | ExprNode::Int8(_)
+    | ExprNode::Uint8(_)
+    | ExprNode::Int128(_)
+    | ExprNode::Uint128(_)
+    | ExprNode::Float4(_)
+    | ExprNode::Float8(_)
+    | ExprNode::Text(_)
+    | ExprNode::Bytea(_)
+    | ExprNode::Uuid(_)
+    | ExprNode::Unary { .. }
+    | ExprNode::Cast { .. }
+    | ExprNode::And(..)
+    | ExprNode::Or(..)
+    | ExprNode::Not(_)
+    | ExprNode::IsDistinct { .. }
+    | ExprNode::Case { .. }
+    | ExprNode::Coalesce(_)
+    | ExprNode::NullIf(..)
+    | ExprNode::FuncCall { .. }
+    | ExprNode::Binary { .. } => {}
+  });
+  safe
 }
 
 /// Number of columns emitted when no projection sits above the scan.

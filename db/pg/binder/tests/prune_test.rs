@@ -3,9 +3,10 @@
 
 use anydb_base::{ColId, DatabaseId, RoleId, TenantId};
 use anydb_expr::ExprNode;
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error, OFFLINE_DB_NAME, PlanIr, PlanNode, RoleContext, SchemaSnapshot, SystemColumn,
-  bind_sql, opt::prune_columns,
+  opt::prune_columns,
 };
 
 fn ctx() -> BindContext {

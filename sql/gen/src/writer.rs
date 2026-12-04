@@ -1,26 +1,56 @@
-//! Identifier quoting, literal quoting and `format_type`.
+//! Dialect-aware identifier quoting, literal quoting and `format_type`.
 //!
 //! A single [`SqlWriter`] owns the output buffer so a recursive deparse reuses
-//! one allocation across the whole tree. Identifier quoting is a byte DFA: the
-//! common all-lower-case path never allocates.
+//! one allocation across the whole tree. Identifier quoting reads
+//! [`SqlDialect::QUOTE_STYLE`] and [`SqlDialect::is_reserved_keyword`] at
+//! compile time; the common all-bare path never allocates.
 
-use core::fmt::{self, Write};
+use core::{
+  fmt::{self, Write},
+  marker::PhantomData,
+};
 
-use anydb_base::SqlType;
-use anydb_parser::{KeywordCategory, lookup};
+use anydb_sql_dialect::{PgDialect, QuoteStyle, SqlDialect};
 
-/// Growable SQL text buffer.
-#[derive(Debug, Clone, Default)]
-pub struct SqlWriter {
+/// Growable SQL text buffer bound to one dialect.
+pub struct SqlWriter<D: SqlDialect = PgDialect> {
   /// Accumulated SQL text.
   pub out: String,
+  dialect: PhantomData<D>,
 }
 
-impl SqlWriter {
+impl<D: SqlDialect> Clone for SqlWriter<D> {
+  fn clone(&self) -> Self {
+    Self {
+      out: self.out.clone(),
+      dialect: PhantomData,
+    }
+  }
+}
+
+impl<D: SqlDialect> Default for SqlWriter<D> {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl<D: SqlDialect> fmt::Debug for SqlWriter<D> {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter
+      .debug_struct("SqlWriter")
+      .field("out", &self.out)
+      .finish()
+  }
+}
+
+impl<D: SqlDialect> SqlWriter<D> {
   /// Creates an empty writer.
   #[inline]
   pub const fn new() -> Self {
-    Self { out: String::new() }
+    Self {
+      out: String::new(),
+      dialect: PhantomData,
+    }
   }
 
   /// Creates a writer with room for `cap` bytes.
@@ -28,6 +58,7 @@ impl SqlWriter {
   pub fn with_capacity(cap: usize) -> Self {
     Self {
       out: String::with_capacity(cap),
+      dialect: PhantomData,
     }
   }
 
@@ -55,10 +86,10 @@ impl SqlWriter {
     self.out.push(ch);
   }
 
-  /// Appends a quoted identifier.
+  /// Appends a dialect-quoted identifier.
   #[inline]
   pub fn ident(&mut self, name: &str) {
-    write_ident(&mut self.out, name);
+    write_ident::<D>(&mut self.out, name);
   }
 
   /// Appends a quoted literal.
@@ -71,7 +102,7 @@ impl SqlWriter {
   #[inline]
   pub fn catalog_name(&mut self, name: &str) {
     self.push("pg_catalog.");
-    write_ident(&mut self.out, name);
+    self.ident(name);
   }
 
   /// Consumes the writer and returns the SQL text.
@@ -87,62 +118,71 @@ impl SqlWriter {
   }
 }
 
-impl Write for SqlWriter {
+impl<D: SqlDialect> Write for SqlWriter<D> {
   fn write_str(&mut self, text: &str) -> fmt::Result {
     self.out.push_str(text);
     Ok(())
   }
 }
 
-/// Whether `name` may be written without double quotes.
-fn is_bare_ident(name: &str) -> bool {
-  let mut iter = name.bytes();
-  let Some(first) = iter.next() else {
-    return false;
+/// Quote character of `D`.
+#[inline]
+const fn quote_char<D: SqlDialect>() -> char {
+  match D::QUOTE_STYLE {
+    QuoteStyle::DoubleQuote => '"',
+    QuoteStyle::Backtick => '`',
+  }
+}
+
+/// Whether `name` may be written without quoting in dialect `D`.
+fn is_bare_ident<D: SqlDialect>(name: &str) -> bool {
+  let bare = match D::QUOTE_STYLE {
+    QuoteStyle::DoubleQuote => {
+      let mut iter = name.bytes();
+      let Some(first) = iter.next() else {
+        return false;
+      };
+      (first.is_ascii_lowercase() || first == b'_')
+        && iter.all(|byte| {
+          byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'$'
+        })
+    }
+    QuoteStyle::Backtick => {
+      !name.is_empty()
+        && !name.bytes().all(|byte| byte.is_ascii_digit())
+        && name
+          .bytes()
+          .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$')
+    }
   };
-  if !(first.is_ascii_lowercase() || first == b'_') {
-    return false;
-  }
-  if !iter
-    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'$')
-  {
-    return false;
-  }
-  !matches_quoted_keyword(name)
+  bare && !D::is_reserved_keyword(name)
 }
 
-/// Whether a keyword must be quoted when used as an identifier.
-fn matches_quoted_keyword(name: &str) -> bool {
-  match lookup(name) {
-    Some((_, info)) => !matches!(info.category, KeywordCategory::Unreserved),
-    None => false,
-  }
-}
-
-/// Writes `name` as a PostgreSQL identifier, quoting only when required.
-pub fn write_ident(out: &mut String, name: &str) {
-  if is_bare_ident(name) {
+/// Writes `name` as a dialect-quoted identifier, quoting only when required.
+pub fn write_ident<D: SqlDialect>(out: &mut String, name: &str) {
+  if is_bare_ident::<D>(name) {
     out.push_str(name);
     return;
   }
-  out.push('"');
+  let quote = quote_char::<D>();
+  out.push(quote);
   for ch in name.chars() {
-    if ch == '"' {
-      out.push('"');
+    if ch == quote {
+      out.push(quote);
     }
     out.push(ch);
   }
-  out.push('"');
+  out.push(quote);
 }
 
-/// Quotes `name` as a PostgreSQL identifier.
-pub fn quote_ident(name: &str) -> String {
+/// Quotes `name` as a dialect identifier.
+pub fn quote_ident<D: SqlDialect>(name: &str) -> String {
   let mut out = String::with_capacity(name.len() + 2);
-  write_ident(&mut out, name);
+  write_ident::<D>(&mut out, name);
   out
 }
 
-/// Writes `text` as a PostgreSQL string literal.
+/// Writes `text` as a standard SQL string literal.
 ///
 /// A backslash forces the `E'...'` form so the value survives
 /// `standard_conforming_strings = on` unchanged.
@@ -161,62 +201,9 @@ pub fn write_literal(out: &mut String, text: &str) {
   out.push('\'');
 }
 
-/// Quotes `text` as a PostgreSQL string literal.
+/// Quotes `text` as a standard SQL string literal.
 pub fn quote_literal(text: &str) -> String {
   let mut out = String::with_capacity(text.len() + 2);
   write_literal(&mut out, text);
   out
-}
-
-/// PostgreSQL `format_type(oid, typmod)` spelling of `sql_type`.
-pub fn format_type(sql_type: SqlType, typmod: i32) -> String {
-  let mut out = String::new();
-  write_format_type(&mut out, sql_type, typmod);
-  out
-}
-
-/// Writes `format_type(oid, typmod)` into `out`.
-pub fn write_format_type(out: &mut String, sql_type: SqlType, typmod: i32) {
-  let base = match sql_type {
-    SqlType::Bool => "boolean",
-    SqlType::Char => "\"char\"",
-    SqlType::Int2 => "smallint",
-    SqlType::Int4 => "integer",
-    SqlType::Int8 => "bigint",
-    SqlType::Bpchar => "character",
-    SqlType::Varchar => "character varying",
-    SqlType::Float4 => "real",
-    SqlType::Float8 => "double precision",
-    SqlType::Timestamp => "timestamp without time zone",
-    SqlType::TimestampTz => "timestamp with time zone",
-    SqlType::Time => "time without time zone",
-    SqlType::TimeTz => "time with time zone",
-    SqlType::VarBit => "bit varying",
-    SqlType::Int4Range => "int4range",
-    other => other.name(),
-  };
-  out.push_str(base);
-  write_typmod(out, sql_type, typmod);
-}
-
-/// Writes a type modifier in PostgreSQL's `format_type` notation.
-fn write_typmod(out: &mut String, sql_type: SqlType, typmod: i32) {
-  if typmod < 0 {
-    return;
-  }
-  match sql_type {
-    SqlType::Varchar | SqlType::Bpchar | SqlType::Bit | SqlType::VarBit => {
-      let _ = write!(out, "({})", typmod.saturating_sub(4));
-    }
-    SqlType::Numeric => {
-      let raw = typmod - 4;
-      let precision = (raw >> 16) & 0xFFFF;
-      let scale = raw & 0xFFFF;
-      let _ = write!(out, "({precision},{scale})");
-    }
-    SqlType::Timestamp | SqlType::TimestampTz | SqlType::Time | SqlType::TimeTz => {
-      let _ = write!(out, "({typmod})");
-    }
-    _ => {}
-  }
 }

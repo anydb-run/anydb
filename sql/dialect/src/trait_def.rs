@@ -66,6 +66,15 @@ pub trait SqlDialect: 'static {
     Self::EMPTY_STR_IS_NULL && val.is_empty()
   }
 
+  /// Whether `word` must be quoted when it appears as a bare identifier.
+  ///
+  /// `word` is already folded by [`SqlDialect::fold_ident`], so an
+  /// implementation never allocates on the common path.
+  #[inline]
+  fn is_reserved_keyword(_word: &str) -> bool {
+    false
+  }
+
   /// Returns `true` only when TiKV Coprocessor DAG evaluates `feature` identically to this dialect.
   fn tikv_pushdown_safe(feature: PushdownFeature) -> bool;
 

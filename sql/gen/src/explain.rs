@@ -9,8 +9,9 @@
 use core::{fmt::Write, ops::Range};
 
 use anydb_base::{IndexId, ScopeId, TableId};
-use anydb_parser::{JoinKind, LockStrength};
 use anydb_plan::{ConflictAction, PlanId, PlanNode, PlanRef, SetOpKind, StmtKind};
+use anydb_sql_dialect::PgDialect;
+use anydb_sql_ir::{JoinKind, LockStrength};
 
 use crate::{
   error::{Error, Result},
@@ -1324,7 +1325,11 @@ pub fn write_json_string(text: &str, out: &mut String) {
 
 /// Quotes a `schema.table` pair for display.
 pub fn qualified_name(schema: &str, name: &str) -> String {
-  format!("{}.{}", quote_ident(schema), quote_ident(name))
+  format!(
+    "{}.{}",
+    quote_ident::<PgDialect>(schema),
+    quote_ident::<PgDialect>(name)
+  )
 }
 
 /// Statement family label used by `EXPLAIN` summaries.

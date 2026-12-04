@@ -3,6 +3,7 @@
 use anydb_base::{EngineKind, Error, TimeoutKind};
 
 use crate::{
+  keyword::is_mariadb_reserved,
   policy::{
     CaseFold, DialectDiag, DivByZeroMode, NamespaceModel, NullsOrder, OverflowMode,
     PushdownFeature, QuoteStyle, TxnDdlMode,
@@ -28,6 +29,11 @@ impl SqlDialect for MariaDbDialect {
   const TXN_DDL_MODE: TxnDdlMode = TxnDdlMode::ImplicitCommitBeforeAfter;
   const DIV_BY_ZERO: DivByZeroMode = DivByZeroMode::NullWarning;
   const OVERFLOW_MODE: OverflowMode = OverflowMode::SaturateWarning;
+
+  #[inline]
+  fn is_reserved_keyword(word: &str) -> bool {
+    is_mariadb_reserved(word)
+  }
 
   #[inline]
   fn tikv_pushdown_safe(feature: PushdownFeature) -> bool {

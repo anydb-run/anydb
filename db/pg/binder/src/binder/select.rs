@@ -8,13 +8,7 @@ use anydb_parser::{
   JoinKind, Limit, Literal, Node, NodeId, NodeList, NumKind, OrderByItem, PolicyCommand,
   SelectCore, SelectStmt, SetExpr, SetOp as AstSetOp, Stmt, StmtId, WithClause,
 };
-use hipstr::LocalHipStr;
-
-use super::{
-  Binder, BodyOut, BoundColumn, CteBinding, ExprTy, FromOut, OutCol, QueryOut, RelationBinding,
-  ResolvedRelation, Scope, name_text, numeric_common,
-};
-use crate::{
+use anydb_plan::{
   Error, Result,
   catalog::{CatalogView, TableSnapshot, ViewMeta, is_tenant_scope_view_oid},
   ir::{
@@ -22,6 +16,12 @@ use crate::{
     SortKey, SourceRef, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, ValuesNode,
     ViewScanNode, WindowNode,
   },
+};
+use hipstr::LocalHipStr;
+
+use super::{
+  Binder, BodyOut, BoundColumn, CteBinding, ExprTy, FromOut, OutCol, QueryOut, RelationBinding,
+  ResolvedRelation, Scope, name_text, numeric_common,
 };
 
 type TargetOut = (Vec<ProjectItem>, Vec<OutCol>, Vec<ExprId>, Vec<String>);

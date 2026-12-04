@@ -32,9 +32,7 @@ use anydb_gen::{
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into, index_prefix};
 use anydb_kv::{DagPlan, KvBackend, ReadMode, compile_expr_ir, field_type};
 use anydb_kv_proto::tipb::{ColumnInfo, Expr};
-use anydb_parser::{
-  JoinKind as AstJoinKind, LockStrength as AstLockStrength, LockWait as AstLockWait, SortDir,
-};
+use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
   PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
@@ -42,14 +40,17 @@ use anydb_pg_err::{
 use anydb_pg_spi::{PgResult, SessionAuth};
 use anydb_plan::{
   Assignment, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, Slot, SysViewScanNode,
-  SystemColumn, TableFunc, TableFuncNode, bind_sql, is_billing_view_oid,
+  SystemColumn, TableFunc, TableFuncNode, is_billing_view_oid,
   opt::{
-    LocalExec, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead, TiKvExec,
-    TiKvPushdownSplitter, prune_columns,
+    LocalExec, PgSplitter, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead,
+    TiKvExec, prune_columns,
   },
 };
 use anydb_plpgsql::{PlSqlHost, SqlOutcome};
 use anydb_plugin_spi::{PluginSqlResult, PluginSqlRow, plugin_err};
+use anydb_sql_ir::{
+  JoinKind as AstJoinKind, LockStrength as AstLockStrength, LockWait as AstLockWait, SortDir,
+};
 use anydb_store::{LockStrength as StoreLockStrength, LockWaitPolicy, SqlTxn, TableStore};
 use anydb_sysview::{
   AvailableExtensionMeta, ExtensionMeta, Lookup, SessionAuth as AnyDbSysviewSessionAuth,
@@ -234,7 +235,7 @@ pub(crate) async fn execute_explain(
     let _ = prune_columns(&mut inner_plan);
     let inner_ref = PlanIr::as_ref(&inner_plan);
     let split_ctx = build_splitter_ctx(ctx, &inner_ref);
-    let pushdown = TiKvPushdownSplitter::new(inner_ref, split_ctx)
+    let pushdown = PgSplitter::new(inner_ref, split_ctx)
       .split(inner_root)
       .map_err(plan_diag_err)?;
     let tikv_dag = tikv_dag_from_pushdown(&pushdown, &inner_ref);
@@ -302,7 +303,7 @@ fn compile_plan_rc_with_spi(
   check_billing_privilege(&plan_rc, ctx.auth)?;
   let plan_ref = PlanIr::as_ref(&plan_rc);
   let splitter_ctx = build_splitter_ctx(ctx, &plan_ref);
-  let pushdown = TiKvPushdownSplitter::new(plan_ref, splitter_ctx)
+  let pushdown = PgSplitter::new(plan_ref, splitter_ctx)
     .split(plan_rc.root())
     .map_err(plan_diag_err)?;
 

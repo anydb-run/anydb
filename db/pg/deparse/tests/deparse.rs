@@ -6,13 +6,13 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, GeneratedKind, IndexMeta, ReplicaIdentity, TableMeta,
 };
-use anydb_gen::{
+use anydb_parser::{AstArena, CreateObject, Node, SetExpr, Stmt, parse};
+use anydb_pg_gen::{
   PartitionBound, PartitionStrategy, SqlWriter, TriggerEvent, TriggerMeta, TriggerTiming,
   deparse_expr_sql, deparse_sql, format_type, pg_get_constraintdef, pg_get_expr, pg_get_indexdef,
   pg_get_partbounddef, pg_get_partkeydef, pg_get_triggerdef, pg_get_viewdef, quote_ident,
   quote_literal,
 };
-use anydb_parser::{AstArena, CreateObject, Node, SetExpr, Stmt, parse};
 use hipstr::LocalHipStr;
 
 fn roundtrip_expr(sql: &str) {
@@ -67,7 +67,7 @@ fn view_definition_roundtrips_through_parser() {
   let CreateObject::View(view) = &create.object else {
     panic!("not a view");
   };
-  let text = anydb_gen::deparse_select(
+  let text = anydb_pg_gen::deparse_select(
     &parsed.arena,
     match view
       .query
@@ -220,7 +220,7 @@ fn select_expression_extraction_handles_writer() {
 
 fn deparse_arena_expr(arena: &AstArena, expr: anydb_parser::ExprAstId) -> String {
   let mut writer = SqlWriter::new();
-  anydb_gen::write_expr(arena, expr, &mut writer);
+  anydb_pg_gen::write_expr(arena, expr, &mut writer);
   writer.finish()
 }
 
@@ -338,7 +338,7 @@ fn pretty_wrap_preserves_quoted_space() {
 fn stored_bare_expression_parses_without_a_select_wrapper() {
   let (arena, _) = anydb_parser::parse_expression("1").expect("arena");
   let mut writer = SqlWriter::new();
-  anydb_gen::write_stored_expr(&arena, b"a + 1", &mut writer).expect("stored expr");
+  anydb_pg_gen::write_stored_expr(&arena, b"a + 1", &mut writer).expect("stored expr");
   assert_eq!(writer.finish(), "(a + 1)");
 }
 

@@ -1,11 +1,12 @@
 //! Read-only isolation of system catalogs and the virtual billing views.
 
 use anydb_base::{DatabaseId, RoleId, RoleScope, SQLSTATE_INSUFFICIENT_PRIVILEGE, TenantId};
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
   BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, BindContext, Error, OFFLINE_DB_NAME, PlanId,
   PlanIr, PlanNode, RoleContext, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaSnapshot, SysViewScanNode,
-  bind_sql, is_billing_view_oid, virtual_relation,
+  is_billing_view_oid, virtual_relation,
 };
 
 fn schema() -> SchemaSnapshot {

@@ -2,25 +2,8 @@ use crate::{
   ddl::DdlStmt,
   expr::IrExpr,
   ident::{Ident, ObjectName},
+  shared::{JoinKind, MergeMatch, NullOrder, SortDir},
 };
-
-/// Null placement for an `ORDER BY` item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NullOrder {
-  /// `NULLS FIRST`.
-  First,
-  /// `NULLS LAST`.
-  Last,
-}
-
-/// Sort direction for an `ORDER BY` item or an index column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SortDirection {
-  /// Ascending order.
-  Ascending,
-  /// Descending order.
-  Descending,
-}
 
 /// One common table expression.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,21 +25,6 @@ pub struct SelectItem {
   pub expr: IrExpr,
   /// Optional output alias.
   pub alias: Option<Ident>,
-}
-
-/// Join flavour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum JoinKind {
-  /// `INNER JOIN`.
-  Inner,
-  /// `LEFT [OUTER] JOIN`.
-  Left,
-  /// `RIGHT [OUTER] JOIN`.
-  Right,
-  /// `FULL [OUTER] JOIN`.
-  Full,
-  /// `CROSS JOIN`.
-  Cross,
 }
 
 /// One item of a `FROM` clause.
@@ -106,7 +74,7 @@ pub struct OrderByItem {
   /// Sort key.
   pub expr: IrExpr,
   /// Sort direction.
-  pub direction: SortDirection,
+  pub direction: SortDir,
   /// Optional explicit null placement.
   pub nulls: Option<NullOrder>,
 }
@@ -282,17 +250,6 @@ pub enum MergeSource {
     /// Alias required by the merge clauses.
     alias: Ident,
   },
-}
-
-/// Whether a `MERGE` arm matches a target row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MergeMatch {
-  /// `WHEN MATCHED`.
-  Matched,
-  /// `WHEN NOT MATCHED`.
-  NotMatched,
-  /// `WHEN NOT MATCHED BY SOURCE`.
-  NotMatchedBySource,
 }
 
 /// Action of one `MERGE` arm.

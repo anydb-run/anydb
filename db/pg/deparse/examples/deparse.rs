@@ -1,7 +1,7 @@
 //! Deparse a view and a stored expression.
 
 use anydb_base::SqlType;
-use anydb_gen::{deparse_expr_sql, deparse_sql, format_type, quote_ident};
+use anydb_pg_gen::{deparse_expr_sql, deparse_sql, format_type, quote_ident};
 
 fn main() -> Result<(), String> {
   let view =

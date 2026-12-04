@@ -12,14 +12,15 @@ use anydb_base::{ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SqlType, Tabl
 use anydb_catalog::{ConstraintKind, TableMeta};
 use anydb_exec::{DataRow, SlotValue, cmp_datum, eval_expr, predicate_holds};
 use anydb_expr::ExprId;
-use anydb_parser::SortDir;
+use anydb_pg_binder::bind_sql;
 use anydb_plan::{
   AggFunc, BindContext, CatalogView, ConflictAction, PlanId, PlanIr, PlanNode, PlanRef,
-  RoleContext, StmtKind, TableSnapshot, bind_sql,
+  RoleContext, StmtKind, TableSnapshot,
 };
 use anydb_plpgsql::{
   ColumnDesc, Error as PlError, Notice, NoticeLevel, PlSqlHost, Result as PlResult, SqlOutcome,
 };
+use anydb_sql_ir::SortDir;
 use anydb_trigger::RowImage;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};

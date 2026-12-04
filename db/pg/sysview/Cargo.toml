@@ -24,6 +24,7 @@ ihash = "0.2.4"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_gen.workspace = true
+anydb_pg_gen.workspace = true
 anydb_parser.workspace = true
 anydb_pg_err.workspace = true
 anydb_plan.workspace = true
@@ -32,6 +33,7 @@ phf = { version = "0.14.0", features = ["macros"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+anydb_pg_binder.workspace = true
 hipstr = "0.8.2"
 ctor = "1.0.14"
 log_init = "0.1.40"

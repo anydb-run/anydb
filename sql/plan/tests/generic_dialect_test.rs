@@ -1,0 +1,280 @@
+//! `IrBinder<D>` and `TiKvPushdownSplitter<D>` across the three SQL dialects.
+
+use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_plan::{
+  BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
+  OFFLINE_TENANT_ID, PlanIr, RoleContext, SchemaMeta, SharedTableSpec, TableSnapshot,
+  opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  shared_table,
+};
+use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};
+use anydb_sql_ir::{
+  FromItem, Ident, IrExpr, IrStmt, NullOrder, ObjectName, OrderByItem, SelectItem, SelectStmt,
+  SortDir,
+};
+use hipstr::LocalHipStr;
+
+fn hip(text: &str) -> LocalHipStr<'static> {
+  LocalHipStr::from(String::from(text))
+}
+
+fn schema(schema_id: SchemaId, name: &str) -> SchemaMeta {
+  SchemaMeta {
+    schema_id,
+    db_id: OFFLINE_DB_ID,
+    name: hip(name),
+    owner_role_id: RoleId::new(1),
+  }
+}
+
+fn table(
+  schema_id: SchemaId,
+  table_id: TableId,
+  name: &str,
+  col_li: &[(&str, SqlType)],
+) -> TableSnapshot {
+  shared_table(SharedTableSpec {
+    tenant_id: OFFLINE_TENANT_ID,
+    db_id: OFFLINE_DB_ID,
+    schema_id,
+    table_id,
+    name,
+    scope_id: ScopeId::new(7),
+    phys_table_id: 1_024 + table_id.get() as i64,
+    col_li,
+  })
+}
+
+/// Catalog with a lower-case PostgreSQL relation and an upper-case Oracle one.
+struct Fixture {
+  schema_li: Vec<SchemaMeta>,
+  table_li: Vec<TableSnapshot>,
+}
+
+impl Fixture {
+  fn new() -> Self {
+    Self {
+      schema_li: vec![
+        schema(SchemaId::new(1), "public"),
+        schema(SchemaId::new(2), "ALICE"),
+      ],
+      table_li: vec![
+        table(
+          SchemaId::new(1),
+          TableId::new(1),
+          "t",
+          &[("id", SqlType::Int8), ("name", SqlType::Text)],
+        ),
+        table(
+          SchemaId::new(2),
+          TableId::new(2),
+          "T",
+          &[("ID", SqlType::Int8), ("NAME", SqlType::Text)],
+        ),
+        table(
+          SchemaId::new(1),
+          TableId::new(3),
+          "a",
+          &[("x", SqlType::Int8)],
+        ),
+        table(
+          SchemaId::new(1),
+          TableId::new(4),
+          "b",
+          &[("x", SqlType::Int8)],
+        ),
+      ],
+    }
+  }
+
+  fn view(&self) -> CatalogSnapshotView<'_> {
+    CatalogSnapshotView::new(&[], &self.schema_li, &self.table_li, &[], &[])
+  }
+}
+
+fn select(order: bool) -> IrStmt {
+  IrStmt::Select(Box::new(SelectStmt {
+    item_li: vec![SelectItem {
+      expr: IrExpr::Column {
+        qualifier_li: Vec::new(),
+        name: Ident::new("id"),
+      },
+      alias: None,
+    }],
+    from_li: vec![FromItem::Table {
+      name: ObjectName::simple("t"),
+      alias: None,
+    }],
+    order_by_li: if order {
+      vec![OrderByItem {
+        expr: IrExpr::Column {
+          qualifier_li: Vec::new(),
+          name: Ident::new("id"),
+        },
+        direction: SortDir::Asc,
+        nulls: None,
+      }]
+    } else {
+      Vec::new()
+    },
+    ..SelectStmt::default()
+  }))
+}
+
+fn ctx<D: SqlDialect>(db_name: &str, user: &str) -> BindContext<D> {
+  BindContext::new(TenantId::new(1), DatabaseId::new(1), db_name, user)
+}
+
+fn bind<D: SqlDialect>(
+  fixture: &Fixture,
+  ctx: BindContext<D>,
+  stmt: &IrStmt,
+) -> Result<PlanIr, Error> {
+  IrBinder::<_, D>::new(&fixture.view(), ctx, RoleContext::role(RoleId::new(1))).bind(stmt)
+}
+
+fn sort_null_order(plan: &PlanIr) -> NullOrder {
+  let sort = plan
+    .node_li
+    .iter()
+    .find_map(|node| match node {
+      anydb_plan::PlanNode::Sort { key_li, .. } => plan.sort_key_li.get(key_li.start as usize),
+      _ => None,
+    })
+    .expect("sort node");
+  sort.null_order
+}
+
+#[test]
+fn identifier_folding_and_namespace_models_resolve_each_table() {
+  let fixture = Fixture::new();
+  let pg =
+    bind::<PgDialect>(&fixture, ctx(OFFLINE_DB_NAME, "alice"), &select(false)).expect("pg bind");
+  assert!(matches!(
+    pg.node_li.first(),
+    Some(anydb_plan::PlanNode::Scan(_))
+  ));
+
+  let maria =
+    bind::<MariaDbDialect>(&fixture, ctx("public", "alice"), &select(false)).expect("mariadb bind");
+  assert!(maria.output_li().len() == 1);
+
+  let oracle =
+    bind::<OracleDialect>(&fixture, ctx("anydb", "alice"), &select(false)).expect("oracle bind");
+  assert!(oracle.output_li().len() == 1);
+}
+
+#[test]
+fn default_null_ordering_follows_dialect() {
+  let fixture = Fixture::new();
+  let pg =
+    bind::<PgDialect>(&fixture, ctx(OFFLINE_DB_NAME, "alice"), &select(true)).expect("pg bind");
+  assert_eq!(sort_null_order(&pg), NullOrder::Last);
+
+  let maria =
+    bind::<MariaDbDialect>(&fixture, ctx("public", "alice"), &select(true)).expect("mariadb bind");
+  assert_eq!(sort_null_order(&maria), NullOrder::First);
+
+  let oracle =
+    bind::<OracleDialect>(&fixture, ctx("anydb", "alice"), &select(true)).expect("oracle bind");
+  assert_eq!(sort_null_order(&oracle), NullOrder::Last);
+}
+
+#[test]
+fn splitter_uses_dialect_pushdown_safety() {
+  let fixture = Fixture::new();
+  for (expected, split) in [
+    (
+      true,
+      split_filter::<PgDialect>(&fixture, OFFLINE_DB_NAME, "alice"),
+    ),
+    (
+      true,
+      split_filter::<MariaDbDialect>(&fixture, "public", "alice"),
+    ),
+    (
+      false,
+      split_filter::<OracleDialect>(&fixture, "anydb", "alice"),
+    ),
+  ] {
+    let has_selection = split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. }));
+    assert_eq!(has_selection, expected);
+  }
+  assert!(
+    !split_filter::<MariaDbDialect>(&fixture, "public", "alice")
+      .has_local(|local| matches!(local, LocalExec::LocalFilter { .. }))
+  );
+}
+
+fn split_filter<D: SqlDialect>(fixture: &Fixture, db_name: &str, user: &str) -> PushdownPlan {
+  let stmt = IrStmt::Select(Box::new(SelectStmt {
+    item_li: vec![SelectItem {
+      expr: IrExpr::Column {
+        qualifier_li: Vec::new(),
+        name: Ident::new("id"),
+      },
+      alias: None,
+    }],
+    from_li: vec![FromItem::Table {
+      name: ObjectName::simple("t"),
+      alias: None,
+    }],
+    where_clause: Some(IrExpr::Binary {
+      op: anydb_sql_ir::BinaryOp::Eq,
+      left: Box::new(IrExpr::Binary {
+        op: anydb_sql_ir::BinaryOp::Concat,
+        left: Box::new(IrExpr::Column {
+          qualifier_li: Vec::new(),
+          name: Ident::new("name"),
+        }),
+        right: Box::new(IrExpr::Column {
+          qualifier_li: Vec::new(),
+          name: Ident::new("name"),
+        }),
+      }),
+      right: Box::new(IrExpr::Column {
+        qualifier_li: Vec::new(),
+        name: Ident::new("name"),
+      }),
+    }),
+    ..SelectStmt::default()
+  }));
+  let plan = bind::<D>(fixture, ctx(db_name, user), &stmt).expect("bind");
+  let reference = plan.as_ref();
+  TiKvPushdownSplitter::<D>::new(reference, SplitterCtx::default())
+    .split(plan.root())
+    .expect("split")
+}
+
+#[test]
+fn join_using_resolves_both_sides_before_merging_scopes() {
+  let stmt = IrStmt::Select(Box::new(SelectStmt {
+    item_li: vec![SelectItem {
+      expr: IrExpr::Column {
+        qualifier_li: Vec::new(),
+        name: Ident::new("x"),
+      },
+      alias: None,
+    }],
+    from_li: vec![FromItem::Join {
+      kind: anydb_sql_ir::JoinKind::Inner,
+      left: Box::new(FromItem::Table {
+        name: ObjectName::simple("a"),
+        alias: None,
+      }),
+      right: Box::new(FromItem::Table {
+        name: ObjectName::simple("b"),
+        alias: None,
+      }),
+      on: None,
+      using_li: vec![Ident::new("x")],
+    }],
+    ..SelectStmt::default()
+  }));
+  let fixture = Fixture::new();
+  let plan = bind::<PgDialect>(&fixture, ctx(OFFLINE_DB_NAME, "alice"), &stmt).expect("bind");
+  assert!(plan.node_li.iter().any(|node| matches!(
+    node,
+    anydb_plan::PlanNode::Join(join) if join.on.is_some()
+  )));
+}

@@ -19,10 +19,11 @@ use anydb_kv::{
   GcPd, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, MockTxn, TxnCfg,
   unsafe_destroy_range,
 };
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_spi::{AuthLookupSpi, LoginReq, LoginRoute, SYS_META_ROLE as SPI_META_ROLE};
 use anydb_plan::{
   BILLING_CURRENT_OID, BILLING_USAGE_HOURLY_OID, BindContext, Error as PlanError, PlanId, PlanIr,
-  PlanNode, RoleContext, SchemaSnapshot, SysViewScanNode, bind_sql, is_billing_view_oid,
+  PlanNode, RoleContext, SchemaSnapshot, SysViewScanNode, is_billing_view_oid,
 };
 use anydb_verify_e2e::{TestResult, pg_error, row_key};
 use hio::MockRuntime;

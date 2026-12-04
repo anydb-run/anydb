@@ -6,8 +6,8 @@ use anydb_gen::{
   CopCache, ExplainOption, LockResolver, NamedExplain, NodeStat, Paging, RelationName, ReplicaRead,
   ReplicaReadMode, RpcStat, RuntimeExplain, ScanDetail, TiKvDag, TiKvOperator, explain,
 };
-use anydb_parser::LockStrength;
 use anydb_plan::{ConflictAction, PlanId, PlanIr, PlanNode, ScanNode};
+use anydb_sql_ir::LockStrength;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 fn options(pair_li: &[(&str, &str)]) -> ExplainOption {

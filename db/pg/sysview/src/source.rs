@@ -416,7 +416,7 @@ pub trait MetaSource {
     _tenant: TenantId,
     _db: DatabaseId,
     _oid: u32,
-  ) -> Option<anydb_gen::TriggerMeta> {
+  ) -> Option<anydb_pg_gen::TriggerMeta> {
     None
   }
   /// Rewrite-rule descriptor addressed by its PostgreSQL OID.
@@ -425,7 +425,7 @@ pub trait MetaSource {
     _tenant: TenantId,
     _db: DatabaseId,
     _oid: u32,
-  ) -> Option<anydb_gen::RuleMeta> {
+  ) -> Option<anydb_pg_gen::RuleMeta> {
     None
   }
   /// Partition key of one partitioned table.
@@ -434,7 +434,7 @@ pub trait MetaSource {
     _tenant: TenantId,
     _db: DatabaseId,
     _table_oid: u32,
-  ) -> Option<(anydb_gen::PartitionStrategy, Vec<String>)> {
+  ) -> Option<(anydb_pg_gen::PartitionStrategy, Vec<String>)> {
     None
   }
   /// Bound of one partition.
@@ -443,7 +443,7 @@ pub trait MetaSource {
     _tenant: TenantId,
     _db: DatabaseId,
     _table_oid: u32,
-  ) -> Option<anydb_gen::PartitionBound> {
+  ) -> Option<anydb_pg_gen::PartitionBound> {
     None
   }
   /// Installed extensions visible in `pg_extension`.

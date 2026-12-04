@@ -18,12 +18,15 @@ hipstr = "0.8.2"
 memchr = "2.8.3"
 anydb_base.workspace = true
 anydb_pg_err.workspace = true
+anydb_sql_ir.workspace = true
 phf = { version = "0.14.0", features = ["macros"] }
 smallvec = "1.16.6"
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+anydb_plan.workspace = true
+anydb_sql_dialect.workspace = true
 ctor = "1.0.14"
 log_init = "0.1.40"
 serde = { version = "1", features = ["derive"] }

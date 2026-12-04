@@ -3,7 +3,7 @@ use anydb_sql_ir::{
   Assignment, BinaryOp, ColumnDef, ConflictAction, ConflictClause, Cte, DdlAction, DdlStmt,
   DeleteStmt, FromItem, Ident, InsertSource, InsertStmt, IrExpr, JoinKind, MergeAction, MergeMatch,
   MergeSource, MergeStmt, MergeWhen, NullOrder, ObjectName, OrderByItem, SelectItem, SelectStmt,
-  ShowStmt, ShowTarget, SortDirection, TableDef, TableRef, TypeName, UpdateStmt,
+  ShowStmt, ShowTarget, SortDir, TableDef, TableRef, TypeName, UpdateStmt,
 };
 
 fn column(name: &str) -> IrExpr {
@@ -74,7 +74,7 @@ fn select_keeps_cte_join_filter_and_ordering() {
     }),
     order_by_li: vec![OrderByItem {
       expr: column("o_id"),
-      direction: SortDirection::Descending,
+      direction: SortDir::Desc,
       nulls: Some(NullOrder::Last),
     }],
     limit: Some(IrExpr::Int(10)),
@@ -210,7 +210,7 @@ fn merge_keeps_match_classes_and_actions() {
         },
       },
       MergeWhen {
-        match_kind: MergeMatch::NotMatched,
+        match_kind: MergeMatch::NotMatchedByTarget,
         condition: Some(IrExpr::Bool(true)),
         action: MergeAction::Insert {
           column_li: vec![Ident::new("sku")],

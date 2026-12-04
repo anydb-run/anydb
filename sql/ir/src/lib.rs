@@ -14,6 +14,7 @@ mod error;
 mod expr;
 mod ident;
 mod parser;
+mod shared;
 mod stmt;
 
 pub use ddl::{
@@ -24,9 +25,12 @@ pub use error::{Error, Result};
 pub use expr::{BinaryOp, IrExpr, TypeName, UnaryOp, WhenClause};
 pub use ident::{Ident, ObjectName};
 pub use parser::{SqlParserSpi, parse_sql};
+pub use shared::{
+  FrameExclusion, FrameUnit, JoinKind, LockStrength, LockWait, MergeMatch, NullOrder,
+  PolicyCommand, SortDir,
+};
 pub use stmt::{
   Assignment, ConflictAction, ConflictClause, Cte, DeleteStmt, FromItem, InsertSource, InsertStmt,
-  IrStmt, JoinKind, MergeAction, MergeMatch, MergeSource, MergeStmt, MergeWhen, NullOrder,
-  OrderByItem, SelectItem, SelectStmt, SetOpClause, SetOperator, ShowStmt, ShowTarget,
-  SortDirection, TableRef, UpdateStmt,
+  IrStmt, MergeAction, MergeSource, MergeStmt, MergeWhen, OrderByItem, SelectItem, SelectStmt,
+  SetOpClause, SetOperator, ShowStmt, ShowTarget, TableRef, UpdateStmt,
 };

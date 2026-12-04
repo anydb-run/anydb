@@ -1,30 +1,29 @@
-//! PostgreSQL 19 semantic binder and TiKV 9 cost-based optimizer.
+//! Dialect-generic SQL binder and TiKV 9 cost-based optimizer.
 //!
-//! The binder resolves the four-level namespace
-//! (`TenantId -> DatabaseId -> SchemaId -> TableId`), applies `search_path`,
-//! rejects cross-database reads with SQLSTATE `0A000`, and pins the Mode A
-//! `scope_id` on every read and write path. The optimizer prunes key ranges,
+//! [`IrBinder<D>`] lowers [`anydb_sql_ir::IrStmt`] into the flat plan IR and
+//! resolves names through the four-level namespace
+//! (`TenantId -> DatabaseId -> SchemaId -> TableId`), applying `D::fold_ident`,
+//! the dialect namespace model and its default null ordering. The PostgreSQL
+//! AST binder lives in `anydb_pg_binder`. The optimizer prunes key ranges,
 //! clamps them inside the Mode A scope, and splits a logical pipeline into a
 //! TiKV coprocessor DAG plus the operators that must stay on the coordinator.
 
-mod binder;
-mod catalog;
+pub mod catalog;
+mod context;
 mod error;
 pub mod ir;
+mod ir_binder;
 pub mod opt;
 
-pub use binder::{
-  BindContext, Binder, RoleContext, bind_sql, canonical_index_elem, canonical_index_expr,
-  encode_index_expr_raw, index_elem_attr,
-};
 pub use catalog::{
   BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
   BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, CatalogSnapshotView, CatalogView,
   DefaultValue, ForeignKey, INFORMATION_SCHEMA, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID,
-  PG_CATALOG_SCHEMA, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot, SequenceMeta,
-  SharedTableSpec, TableSnapshot, ViewColumn, ViewMeta, is_billing_view_oid, is_system_schema,
-  is_tenant_scope_view_oid, resolve_role_member, shared_table, virtual_relation,
+  PG_CATALOG_SCHEMA, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot, SchemaSnapshotContent,
+  SequenceMeta, SharedTableSpec, TableSnapshot, ViewColumn, ViewMeta, is_billing_view_oid,
+  is_system_schema, is_tenant_scope_view_oid, resolve_role_member, shared_table, virtual_relation,
 };
+pub use context::{BindContext, RoleContext};
 pub use error::{
   Error, Result, SQLSTATE_AMBIGUOUS_COLUMN, SQLSTATE_DATATYPE_MISMATCH,
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR, SQLSTATE_INTERNAL_ERROR,
@@ -41,3 +40,4 @@ pub use ir::{
   SubqueryKind, SubqueryRef, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, UpdateNode,
   ValuesNode, ViewScanNode, WindowFrame, WindowFunc, WindowItem, WindowNode,
 };
+pub use ir_binder::IrBinder;

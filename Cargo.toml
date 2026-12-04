@@ -24,6 +24,8 @@ members = [
   "engine/fts",
   "db/pg/err",
   "db/pg/parser",
+  "db/pg/binder",
+  "db/pg/deparse",
   "db/pg/sysview",
   "db/pg/plpgsql",
   "pg/proto",
@@ -187,6 +189,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_gen]
 path = "sql/gen"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_pg_binder]
+path = "db/pg/binder"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_pg_gen]
+path = "db/pg/deparse"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_sysview]

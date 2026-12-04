@@ -1,4 +1,5 @@
 //! Exact `SUM`, bounded top-N sort and the physical compiler.
+#![cfg(feature = "pg")]
 
 use core::cell::RefCell;
 use std::{error, rc::Rc};
@@ -8,8 +9,9 @@ use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, SortKeySpec, SortedExec,
   ValuesExec, compile,
 };
-use anydb_parser::{NullOrder, SortDir};
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{AggFunc, BindContext, CatalogView, PlanNode, RoleContext, SchemaSnapshot};
+use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -110,7 +112,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
       anydb_plan::OFFLINE_DB_NAME,
       "alice",
     );
-    let plan = anydb_plan::bind_sql(
+    let plan = bind_sql(
       &schema,
       ctx,
       RoleContext::role(RoleId::new(1)),
@@ -143,7 +145,7 @@ fn compiler_rejects_invalid_window_frame() -> TestResult {
     anydb_plan::OFFLINE_DB_NAME,
     "alice",
   );
-  let plan = anydb_plan::bind_sql(
+  let plan = bind_sql(
     &schema,
     ctx,
     RoleContext::role(RoleId::new(1)),
@@ -194,7 +196,7 @@ fn compiler_lowers_pure_operators() -> TestResult {
     anydb_plan::OFFLINE_DB_NAME,
     "alice",
   );
-  let plan = anydb_plan::bind_sql(
+  let plan = bind_sql(
     &schema,
     ctx,
     RoleContext::role(RoleId::new(1)),
@@ -221,7 +223,7 @@ fn bind_plan(ddl: &str, sql: &str) -> Result<anydb_plan::PlanIr, Box<dyn error::
     anydb_plan::OFFLINE_DB_NAME,
     "alice",
   );
-  Ok(anydb_plan::bind_sql(
+  Ok(bind_sql(
     &schema,
     ctx,
     RoleContext::role(RoleId::new(1)),
@@ -335,7 +337,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
       anydb_plan::OFFLINE_DB_NAME,
       "alice",
     );
-    let plan = anydb_plan::bind_sql(
+    let plan = bind_sql(
       &schema,
       ctx,
       RoleContext::role(RoleId::new(1)),

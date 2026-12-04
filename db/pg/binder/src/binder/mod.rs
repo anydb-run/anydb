@@ -10,121 +10,21 @@ mod select;
 
 use core::ops::Range;
 
-use anydb_base::{DatabaseId, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId};
+use anydb_base::{DatabaseId, SchemaId, SqlDiag, SqlType, TableId};
 use anydb_catalog::ConstraintKind;
 use anydb_expr::{CastContext, ExprId, ExprNode, UnaryOp, can_cast, type_class};
 use anydb_parser::{Alias, AstArena, Expr, Node, NodeList, StmtId};
-pub use dml::{canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr};
-use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt};
-use smallvec::SmallVec;
-
-use crate::{
-  Error, Result,
+use anydb_plan::{
+  BindContext, Error, Result, RoleContext,
   catalog::{
     CatalogView, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG_SCHEMA,
     PG_CATALOG_SCHEMA_ID, TableSnapshot, ViewMeta, is_system_schema, virtual_relation,
   },
   ir::{BoundValue, ExprTy, OutputCol, ParamInfo, PlanId, PlanIr, PlanNode, Slot, StmtKind},
 };
-
-/// Session facts the binder needs to resolve a name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BindContext {
-  /// Tenant owning the session.
-  pub tenant_id: TenantId,
-  /// Current database.
-  pub db_id: DatabaseId,
-  /// Current database name used to accept same-database qualification.
-  pub current_db_name: LocalHipStr<'static>,
-  /// Authenticated user name used to expand `$user`.
-  pub user_name: LocalHipStr<'static>,
-  /// Effective `search_path` without the implicit `pg_catalog`.
-  pub search_path: SmallVec<[LocalHipStr<'static>; 4]>,
-  /// Explicit opt-in for experimental cross-database reads.
-  pub allow_cross_db: bool,
-}
-
-impl BindContext {
-  /// Builds a context with PostgreSQL's default `"$user", public` path.
-  pub fn new(tenant_id: TenantId, db_id: DatabaseId, db_name: &str, user_name: &str) -> Self {
-    let mut search_path = SmallVec::new();
-    search_path.push(LocalHipStr::from(String::from("$user")));
-    search_path.push(LocalHipStr::from(String::from("public")));
-    Self {
-      tenant_id,
-      db_id,
-      current_db_name: LocalHipStr::from(String::from(db_name)),
-      user_name: LocalHipStr::from(String::from(user_name)),
-      search_path,
-      allow_cross_db: false,
-    }
-  }
-
-  /// Replaces the effective `search_path`.
-  pub fn with_search_path(mut self, search_path: &[&str]) -> Self {
-    let mut path = SmallVec::new();
-    for name in search_path {
-      path.push(LocalHipStr::from(String::from(*name)));
-    }
-    self.search_path = path;
-    self
-  }
-
-  /// Enables or disables experimental cross-database reads.
-  pub const fn with_cross_db(mut self, allow: bool) -> Self {
-    self.allow_cross_db = allow;
-    self
-  }
-}
-
-/// Role attributes that decide whether row security applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RoleContext {
-  /// Authenticated role.
-  pub role_id: RoleId,
-  /// Superusers always bypass row security.
-  pub is_superuser: bool,
-  /// Roles carrying `BYPASSRLS` bypass row security.
-  pub bypass_rls: bool,
-  /// Administrative breadth of the role.
-  pub scope: RoleScope,
-}
-
-impl RoleContext {
-  /// Ordinary role without bypass privileges.
-  pub const fn role(role_id: RoleId) -> Self {
-    Self {
-      role_id,
-      is_superuser: false,
-      bypass_rls: false,
-      scope: RoleScope::DatabaseScoped,
-    }
-  }
-
-  /// Superuser context.
-  pub const fn superuser(role_id: RoleId) -> Self {
-    Self {
-      role_id,
-      is_superuser: true,
-      bypass_rls: false,
-      scope: RoleScope::ClusterSuperuser,
-    }
-  }
-
-  /// Replaces the administrative breadth.
-  #[inline]
-  pub const fn with_scope(mut self, scope: RoleScope) -> Self {
-    self.scope = scope;
-    self
-  }
-
-  /// Whether row security is enforced for this role.
-  #[inline]
-  pub const fn enforces_rls(self) -> bool {
-    !self.is_superuser && !self.bypass_rls
-  }
-}
+pub use dml::{canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr};
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt};
 
 /// One visible column of a query scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1761,10 +1661,17 @@ pub fn bind_sql<C: CatalogView>(
   role: RoleContext,
   sql: &str,
 ) -> Result<PlanIr> {
-  let parsed = anydb_parser::parse(sql)?;
+  let parsed = anydb_parser::parse(sql).map_err(parse_error)?;
   let stmt = *parsed
     .stmt_li
     .first()
     .ok_or(Error::InvalidParameter("empty SQL text"))?;
   Binder::new(catalog, ctx, role).bind(&parsed.arena, stmt)
+}
+
+/// Converts a PostgreSQL parser diagnostic into the shared planner error.
+pub(crate) fn parse_error(err: anydb_parser::Error) -> Error {
+  Error::Parse(Box::new(
+    SqlDiag::new(err.sqlstate(), err.message.clone()).with_position(err.char_pos),
+  ))
 }

@@ -2,8 +2,8 @@
 
 use anydb_base::{EngineKind, Error, TimeoutKind};
 use anydb_sql_dialect::{
-  MariaDbDialect, NamespaceModel, NullsOrder, OracleDialect, PgDialect, PushdownFeature,
-  QuoteStyle, SqlDialect, TxnDdlMode,
+  MariaDbDialect, NamespaceModel, NoopSysViewProvider, NullsOrder, OracleDialect, PgDialect,
+  PushdownFeature, QuoteStyle, SqlDialect, SysViewLookup, SysViewProviderSpi, TxnDdlMode,
 };
 
 fn normalize_ident<D: SqlDialect>(raw: &str, quoted: bool) -> String {
@@ -99,4 +99,31 @@ fn error_mapping_produces_native_codes_per_dialect() {
   assert_eq!(PgDialect::map_error(&stmt_to).code, "57014");
   assert_eq!(MariaDbDialect::map_error(&stmt_to).vendor_errno, 1969);
   assert_eq!(OracleDialect::map_error(&stmt_to).code, "ORA-01013");
+}
+
+#[test]
+fn reserved_keyword_classification_matches_each_dialect() {
+  assert!(PgDialect::is_reserved_keyword("select"));
+  assert!(PgDialect::is_reserved_keyword("between"));
+  assert!(!PgDialect::is_reserved_keyword("orders"));
+  assert!(MariaDbDialect::is_reserved_keyword("SELECT"));
+  assert!(MariaDbDialect::is_reserved_keyword("accessible"));
+  assert!(!MariaDbDialect::is_reserved_keyword("orders"));
+  assert!(OracleDialect::is_reserved_keyword("SELECT"));
+  assert!(OracleDialect::is_reserved_keyword("ROWNUM"));
+  assert!(!OracleDialect::is_reserved_keyword("ORDERS"));
+}
+
+#[test]
+fn noop_system_view_provider_reports_every_lookup_as_missing() {
+  let lookup = SysViewLookup::new(anydb_base::DatabaseId::new(1), "pg_catalog", "pg_class");
+  assert!(!NoopSysViewProvider::is_billing_view(9_001));
+  assert!(!NoopSysViewProvider::is_system_relation(
+    "pg_catalog",
+    "pg_class"
+  ));
+  assert!(NoopSysViewProvider::scan_relation(&lookup).is_none());
+  assert!(NoopSysViewProvider::eval_builtin("current_database", &[]).is_none());
+  assert!(NoopSysViewProvider::resolve_regclass("t").is_none());
+  assert!(NoopSysViewProvider::get_setting("search_path").is_none());
 }

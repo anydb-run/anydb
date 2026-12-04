@@ -8,11 +8,7 @@ use anydb_parser::{
   AstArena, Expr, ExprAstId, FrameBound, FrameClause, Literal, Node, NodeId, NodeList, NumKind,
   OrderByItem, TypeName, UnaryOp as AstUnaryOp, WindowDef,
 };
-use anydb_plugin_spi::PluginOpDef;
-use phf::phf_map;
-
-use super::{Binder, name_text, select::common_type};
-use crate::{
+use anydb_plan::{
   Error, Result,
   catalog::{CatalogView, resolve_type_text},
   ir::{
@@ -20,6 +16,10 @@ use crate::{
     SubqueryRef, WindowFrame, WindowFunc, WindowItem,
   },
 };
+use anydb_plugin_spi::PluginOpDef;
+use phf::phf_map;
+
+use super::{Binder, name_text, select::common_type};
 
 /// One statically known operator overload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

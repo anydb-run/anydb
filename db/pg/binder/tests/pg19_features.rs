@@ -2,9 +2,9 @@
 //! WITH`.
 
 use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
-  BindContext, Error, OFFLINE_DB_NAME, PlanNode, RoleContext, SQLSTATE_SYNTAX_ERROR,
-  SchemaSnapshot, bind_sql,
+  BindContext, Error, OFFLINE_DB_NAME, PlanNode, RoleContext, SQLSTATE_SYNTAX_ERROR, SchemaSnapshot,
 };
 
 fn schema() -> SchemaSnapshot {
