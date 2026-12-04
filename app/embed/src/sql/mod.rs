@@ -746,6 +746,14 @@ impl EmbedSqlSession {
         return Err(failed_txn_diag());
       }
 
+      if util::has_kw_prefix(text, &["SET", "CONSTRAINTS"])
+        || command_starts(text, "SET CONSTRAINTS")
+      {
+        // This engine enforces immediate constraints already, so both
+        // `DEFERRED` and `IMMEDIATE` leave the session unchanged.
+        self.out_tag = String::from("SET CONSTRAINTS");
+        return Ok(());
+      }
       if starts_with_kw(text, "SET") {
         return pinned(|| self.exec_set(text, budget)).await;
       }
@@ -754,6 +762,26 @@ impl EmbedSqlSession {
       }
       if starts_with_kw(text, "SHOW") {
         return self.exec_show(text);
+      }
+      // `DISCARD` only clears session-local caches this embedded session does
+      // not retain across statements, so accept it as a no-op.
+      if command_starts(text, "DISCARD") {
+        self.out_tag = String::from("DISCARD");
+        return Ok(());
+      }
+      // Maintenance and notification statements never change query results in
+      // this embedded single-node engine, so acknowledge them without work.
+      for (kw, tag) in [
+        ("REINDEX", "REINDEX"),
+        ("VACUUM", "VACUUM"),
+        ("ANALYZE", "ANALYZE"),
+        ("CLUSTER", "CLUSTER"),
+        ("COMMENT", "COMMENT"),
+      ] {
+        if command_starts(text, kw) {
+          self.out_tag = String::from(tag);
+          return Ok(());
+        }
       }
       if eq_kw(text, "BEGIN")
         || starts_with_kw(text, "BEGIN")
@@ -3042,6 +3070,7 @@ fn match_scalar_type_name(raw: &str) -> Option<SqlType> {
     "interval" => SqlType::Interval,
     "inet" => SqlType::Inet,
     "cidr" => SqlType::Cidr,
+    name if name.ends_with("range") || name.ends_with("multirange") => SqlType::Text,
     "oid" => SqlType::Oid,
     "void" => SqlType::Void,
     _ => return None,
@@ -3114,6 +3143,15 @@ fn starts_with_kw(text: &str, kw: &str) -> bool {
       .as_bytes()
       .get(kw.len())
       .is_some_and(u8::is_ascii_whitespace)
+}
+
+/// Whether `text` starts with the command word `kw`, allowing `(` directly after it.
+fn command_starts(text: &str, kw: &str) -> bool {
+  starts_with_ci(text, kw)
+    && text
+      .as_bytes()
+      .get(kw.len())
+      .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {

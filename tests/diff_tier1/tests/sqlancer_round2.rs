@@ -1,0 +1,392 @@
+//! SQLancer round-2 regressions: expression spans, range/inet casts,
+//! `SIMILAR TO`, maintenance statements and planner guard rails.
+
+use std::{error, rc::Rc};
+
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb_base::TimeoutCeiling;
+use anydb_diff_tier1::{execute, fail, text_row_li, value};
+use anydb_pg_spi::{AuthLookup, SessionAuth};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+  let (tenant, database, role) = engine
+    .seed(
+      "sqlancer",
+      "sqlancer_db",
+      "alice",
+      TimeoutCeiling::default(),
+    )
+    .await?;
+  Ok(EmbedSqlSession::new(
+    engine,
+    SessionAuth::new(&AuthLookup::new(tenant, database, role)),
+  ))
+}
+
+async fn run(
+  session: &mut EmbedSqlSession,
+  sql: &str,
+) -> Result<Vec<Vec<String>>, Box<dyn error::Error>> {
+  let out = value(execute(session, sql).await)?;
+  Ok(text_row_li(&out))
+}
+
+async fn exec_ok(session: &mut EmbedSqlSession, sql: &str) -> TestResult {
+  value(execute(session, sql).await)?;
+  Ok(())
+}
+
+#[test]
+fn similar_to_uses_sql_wildcards() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    for (sql, expected) in [
+      ("SELECT 'abc' SIMILAR TO 'a%'", "t"),
+      ("SELECT 'abc' SIMILAR TO '_b_'", "t"),
+      ("SELECT 'abc' SIMILAR TO 'a.c'", "f"),
+      ("SELECT 'b' SIMILAR TO 'a|b'", "t"),
+      ("SELECT 'abc' NOT SIMILAR TO 'a%'", "f"),
+    ] {
+      assert_eq!(
+        run(&mut session, sql).await?,
+        vec![vec![String::from(expected)]],
+        "{sql}"
+      );
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn inet_accepts_bare_addresses() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    assert_eq!(
+      run(&mut session, "SELECT '1.2.3.4'::inet").await?,
+      vec![vec![String::from("1.2.3.4")]]
+    );
+    assert_eq!(
+      run(&mut session, "SELECT '10.0.0.1/24'::inet").await?,
+      vec![vec![String::from("10.0.0.1/24")]]
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn check_constraint_keeps_parenthesized_cast() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec_ok(
+      &mut session,
+      "CREATE TABLE paren_check (c0 int8, CHECK ((- (paren_check.c0))::boolean))",
+    )
+    .await?;
+    exec_ok(&mut session, "INSERT INTO paren_check VALUES (5)").await?;
+    assert_eq!(
+      run(&mut session, "SELECT c0 FROM paren_check").await?,
+      vec![vec![String::from("5")]]
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn exclude_constraint_accepts_storage_before_where() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec_ok(
+      &mut session,
+      "CREATE TABLE excluded (c0 boolean, \
+       EXCLUDE (c0 text_ops WITH =) WITH (fillfactor=75) WHERE (excluded.c0))",
+    )
+    .await?;
+    exec_ok(&mut session, "INSERT INTO excluded VALUES (true)").await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn enormous_limit_does_not_overflow_the_heap() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    assert_eq!(
+      run(&mut session, "SELECT 1 LIMIT 9223372036854775807").await?,
+      vec![vec![String::from("1")]]
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn bit_literals_shift_as_exact_integers() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    for (sql, expected) in [
+      ("SELECT B'101' << B'110'", "320"),
+      ("SELECT B'101' & B'011'", "1"),
+      ("SELECT B'101' >> B'11111111'", "0"),
+    ] {
+      assert_eq!(
+        run(&mut session, sql).await?,
+        vec![vec![String::from(expected)]],
+        "{sql}"
+      );
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn range_literals_round_trip_as_text() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    assert_eq!(
+      run(&mut session, "SELECT '[1,2]'::int4range").await?,
+      vec![vec![String::from("[1,2]")]]
+    );
+    assert_eq!(
+      run(&mut session, "SELECT CAST('[1,2]'::int4range AS varchar)").await?,
+      vec![vec![String::from("[1,2]")]]
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn to_char_is_deterministic() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    assert_eq!(
+      run(&mut session, "SELECT to_char(42, '999')").await?,
+      vec![vec![String::from("42")]]
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn check_constraint_sees_system_functions() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec_ok(
+      &mut session,
+      "CREATE TABLE sys_check (c0 int8, \
+       CHECK (current_database() = 'sqlancer_db'))",
+    )
+    .await?;
+    exec_ok(&mut session, "INSERT INTO sys_check VALUES (1)").await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn maintenance_statements_are_accepted() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec_ok(&mut session, "CREATE TABLE maintained (c0 int8)").await?;
+    for sql in [
+      "ANALYZE",
+      "VACUUM",
+      "REINDEX DATABASE sqlancer_db",
+      "CLUSTER",
+      "DISCARD ALL",
+      "SET CONSTRAINTS ALL IMMEDIATE",
+      "LISTEN channel",
+      "UNLISTEN channel",
+      "NOTIFY channel",
+      "COMMENT ON TABLE maintained IS 'kept'",
+    ] {
+      exec_ok(&mut session, sql).await?;
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn pg_indexes_and_statistic_ext_are_queryable() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec_ok(&mut session, "CREATE TABLE indexed (c0 int8)").await?;
+    exec_ok(&mut session, "CREATE INDEX indexed_i0 ON indexed (c0)").await?;
+    assert_eq!(
+      run(
+        &mut session,
+        "SELECT indexname FROM pg_indexes WHERE tablename = 'indexed'",
+      )
+      .await?,
+      vec![vec![String::from("indexed_i0")]]
+    );
+    assert!(
+      run(&mut session, "SELECT stxname FROM pg_statistic_ext")
+        .await?
+        .is_empty()
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn pg_am_exposes_the_heap_table_method() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    assert_eq!(
+      run(&mut session, "SELECT amname FROM pg_am WHERE amtype = 't'").await?,
+      vec![vec![String::from("heap")]]
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn generated_columns_are_computed_and_guarded() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec_ok(
+      &mut session,
+      "CREATE TABLE generated (c0 int8 GENERATED ALWAYS AS (-1695897698) STORED, c1 bool)",
+    )
+    .await?;
+    exec_ok(&mut session, "INSERT INTO generated (c1) VALUES (true)").await?;
+    assert_eq!(
+      run(&mut session, "SELECT c0, c1 FROM generated").await?,
+      vec![vec![String::from("-1695897698"), String::from("t")]]
+    );
+    exec_ok(&mut session, "UPDATE generated SET c1 = false").await?;
+    let diag = fail(execute(&mut session, "UPDATE generated SET c0 = -5").await)
+      .map_err(|err| err.to_string())?;
+    assert!(
+      diag.message.contains("can only be updated to DEFAULT"),
+      "{}",
+      diag.message
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn generated_column_self_reference_is_rejected() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    let diag = fail(
+      execute(
+        &mut session,
+        "CREATE TABLE bad_generated (c0 int8 GENERATED ALWAYS AS (bad_generated.c0) STORED)",
+      )
+      .await,
+    )
+    .map_err(|err| err.to_string())?;
+    assert!(
+      diag.message.contains("generated column"),
+      "{}",
+      diag.message
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn composite_primary_key_null_reports_not_null() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec_ok(
+      &mut session,
+      "CREATE TABLE composite_key (c0 text, c1 bool, c2 text, PRIMARY KEY (c0, c1))",
+    )
+    .await?;
+    let diag = fail(execute(&mut session, "INSERT INTO composite_key (c2) VALUES ('x')").await)
+      .map_err(|err| err.to_string())?;
+    assert!(
+      diag.message.contains("violates not-null constraint"),
+      "{}",
+      diag.message
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn dropping_a_column_removes_its_table_check() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec_ok(
+      &mut session,
+      "CREATE TABLE drop_check (c0 bool, c1 text, CHECK (drop_check.c0))",
+    )
+    .await?;
+    exec_ok(&mut session, "ALTER TABLE drop_check DROP COLUMN c0").await?;
+    exec_ok(&mut session, "INSERT INTO drop_check (c1) VALUES ('kept')").await?;
+    assert_eq!(
+      run(&mut session, "SELECT c1 FROM drop_check").await?,
+      vec![vec![String::from("kept")]]
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn like_rewrites_generated_column_references() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec_ok(
+      &mut session,
+      "CREATE TABLE like_src (c0 int8, c1 text, \
+       c2 int8 GENERATED ALWAYS AS (like_src.c0) STORED)",
+    )
+    .await?;
+    exec_ok(&mut session, "CREATE TABLE like_dst (LIKE like_src)").await?;
+    exec_ok(
+      &mut session,
+      "INSERT INTO like_dst (c0, c1) VALUES (7, 'x')",
+    )
+    .await?;
+    assert_eq!(
+      run(&mut session, "SELECT c0, c2 FROM like_dst").await?,
+      vec![vec![String::from("7"), String::from("7")]]
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn forward_join_reference_reports_the_from_clause_error() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    let diag = fail(
+      execute(
+        &mut session,
+        "SELECT * FROM pg_class c JOIN pg_type t ON pg_database.datname = c.relname",
+      )
+      .await,
+    )
+    .map_err(|err| err.to_string())?;
+    assert!(
+      diag.message.contains("missing FROM-clause entry for table"),
+      "{}",
+      diag.message
+    );
+    Ok(())
+  })
+}

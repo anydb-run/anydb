@@ -740,6 +740,31 @@ pub fn virtual_relation(schema: &str, name: &str) -> Option<TableSnapshot> {
           ("indpred", SqlType::PgNodeTree, false),
         ],
       ),
+      "pg_indexes" => (
+        9229,
+        9000930,
+        &[
+          ("schemaname", SqlType::Name, true),
+          ("tablename", SqlType::Name, true),
+          ("indexname", SqlType::Name, true),
+          ("tablespace", SqlType::Name, false),
+          ("indexdef", SqlType::Text, true),
+        ],
+      ),
+      "pg_statistic_ext" => (
+        9230,
+        9000931,
+        &[
+          ("oid", SqlType::Oid, true),
+          ("stxrelid", SqlType::Oid, true),
+          ("stxname", SqlType::Name, true),
+          ("stxnamespace", SqlType::Oid, true),
+          ("stxowner", SqlType::Oid, true),
+          ("stxstattarget", SqlType::Int4, true),
+          ("stxkeys", SqlType::Int2Vector, true),
+          ("stxkind", SqlType::Text, true),
+        ],
+      ),
       "pg_constraint" => (
         2606,
         9000204,
@@ -2507,6 +2532,7 @@ fn resolve_scalar_type(text: &str) -> Option<SqlType> {
     "text" => SqlType::Text,
     "bytea" => SqlType::Bytea,
     "uuid" => SqlType::Uuid,
+    other if other.ends_with("range") || other.ends_with("multirange") => SqlType::Text,
     other => SqlType::list().find(|ty| ty.name() == other)?,
   })
 }

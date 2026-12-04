@@ -87,6 +87,13 @@ pub enum Error {
     name: String,
   },
 
+  /// A qualified column reference names a relation absent from the FROM list.
+  #[error("missing FROM-clause entry for table \"{table}\"")]
+  MissingFromEntry {
+    /// Relation alias or table name.
+    table: String,
+  },
+
   /// An unqualified column name matches more than one relation.
   #[error("column reference \"{name}\" is ambiguous")]
   AmbiguousColumn {
@@ -252,7 +259,7 @@ impl Error {
       Self::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,
       Self::UndefinedSchema { .. } => SQLSTATE_UNDEFINED_SCHEMA,
       Self::UndefinedTable { .. } => SQLSTATE_UNDEFINED_TABLE,
-      Self::UndefinedColumn { .. } => SQLSTATE_UNDEFINED_COLUMN,
+      Self::UndefinedColumn { .. } | Self::MissingFromEntry { .. } => SQLSTATE_UNDEFINED_COLUMN,
       Self::AmbiguousColumn { .. } => SQLSTATE_AMBIGUOUS_COLUMN,
       Self::Grouping { .. } => SQLSTATE_GROUPING_ERROR,
       Self::TypeMismatch { .. } => SQLSTATE_DATATYPE_MISMATCH,
@@ -315,6 +322,11 @@ impl Error {
         format!("column \"{name}\" does not exist"),
       )
       .with_column(name),
+      Self::MissingFromEntry { table } => SqlDiag::new(
+        self.sqlstate(),
+        format!("missing FROM-clause entry for table \"{table}\""),
+      )
+      .with_table(table),
       Self::ConstraintNotFound { name, table } => SqlDiag::new(
         self.sqlstate(),
         format!("constraint \"{name}\" for table \"{table}\" does not exist"),

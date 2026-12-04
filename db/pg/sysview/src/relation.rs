@@ -72,6 +72,10 @@ pub enum CatalogKind {
   Namespace,
   /// `pg_index`.
   Index,
+  /// `pg_indexes`.
+  Indexes,
+  /// `pg_statistic_ext`.
+  StatisticExt,
   /// `pg_constraint`.
   Constraint,
   /// `pg_attrdef`.
@@ -456,6 +460,37 @@ pub static RELATION_LI: &[RelationSpec] = &[
       c!("indoption", Int2Vector),
       c!("indexprs", PgNodeTree, null),
       c!("indpred", PgNodeTree, null),
+    ]
+  ),
+  rel!(
+    9229,
+    PG_CATALOG,
+    "pg_indexes",
+    View,
+    RelSource::Catalog(CatalogKind::Indexes),
+    [
+      c!("schemaname", Name),
+      c!("tablename", Name),
+      c!("indexname", Name),
+      c!("tablespace", Name, null),
+      c!("indexdef", Text),
+    ]
+  ),
+  rel!(
+    9230,
+    PG_CATALOG,
+    "pg_statistic_ext",
+    Table,
+    RelSource::Catalog(CatalogKind::StatisticExt),
+    [
+      c!("oid", Oid),
+      c!("stxrelid", Oid),
+      c!("stxname", Name),
+      c!("stxnamespace", Oid),
+      c!("stxowner", Oid),
+      c!("stxstattarget", Int4),
+      c!("stxkeys", Int2Vector),
+      c!("stxkind", Text),
     ]
   ),
   rel!(

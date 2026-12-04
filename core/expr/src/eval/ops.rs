@@ -8,13 +8,14 @@ use core::{
   cmp::Ordering,
   str::{FromStr, from_utf8},
 };
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anydb_base::{
   Datum, JsonbDoc, JsonbRef, PgArrayBuilder, PgInterval, PgNumeric, SqlType,
   parse_array_text_tokens,
 };
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
-use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
+use anydb_int::{ExtInt, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
 use jiff::{
   Span, Timestamp,
@@ -423,6 +424,20 @@ fn predicate<'a>(
       };
       Ok(Datum::Bool(matched))
     }
+    BinaryOp::SimilarTo => {
+      let (Datum::Text(text_value), Datum::Text(pattern)) = (left, right) else {
+        return Err(Error::TypeMismatch {
+          expected: "text",
+          actual: type_name(left),
+        });
+      };
+      let regex = text::similar_to_regex(pattern);
+      let matched = ctx.with_compiled_regex(&regex, "", |compiled| match compiled {
+        CompiledRegex::Fast(regex) => Ok(regex.is_match(text_value)),
+        CompiledRegex::Fancy(regex) => Ok(regex.is_match(text_value)?),
+      })?;
+      Ok(Datum::Bool(matched))
+    }
     BinaryOp::RegexMatch | BinaryOp::RegexMatchInsensitive => {
       let (Datum::Text(text_value), Datum::Text(pattern)) = (left, right) else {
         return Err(Error::TypeMismatch {
@@ -587,10 +602,7 @@ fn arithmetic<'a>(
     op,
     BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr
   ) {
-    return Err(Error::TypeMismatch {
-      expected: "integer",
-      actual: type_name(left),
-    });
+    return Err(missing_operator(op, left, right));
   }
   if matches!(left, Datum::Numeric(_)) || matches!(right, Datum::Numeric(_)) {
     return numeric_binary(op, left, right, ctx);
@@ -600,10 +612,29 @@ fn arithmetic<'a>(
   {
     return float_binary(op, left, right, ctx);
   }
-  Err(Error::TypeMismatch {
-    expected: "numeric",
-    actual: type_name(left),
-  })
+  Err(missing_operator(op, left, right))
+}
+
+/// Builds PostgreSQL's missing-operator diagnostic for two operand types.
+fn missing_operator(op: BinaryOp, left: Datum<'_>, right: Datum<'_>) -> Error {
+  let symbol = match op {
+    BinaryOp::Add => "+",
+    BinaryOp::Sub => "-",
+    BinaryOp::Mul => "*",
+    BinaryOp::Div => "/",
+    BinaryOp::Mod => "%",
+    BinaryOp::BitAnd => "&",
+    BinaryOp::BitOr => "|",
+    BinaryOp::BitXor => "#",
+    BinaryOp::Shl => "<<",
+    BinaryOp::Shr => ">>",
+    _ => "?",
+  };
+  Error::MissingOperator {
+    left: type_name(left),
+    op: symbol,
+    right: type_name(right),
+  }
 }
 
 /// PostgreSQL calendar arithmetic.
@@ -971,13 +1002,16 @@ fn int_shift<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<Datu
     expected: "integer",
     actual: type_name(right),
   })?;
-  let shift = u32::try_from(shift).map_err(|_| Error::Int(ExtIntError::InvalidShift))?;
+  // A shift count outside `u32` (or past the operand width) shifts every set
+  // bit out of the value, which PostgreSQL renders as zero rather than an
+  // overflow error.
+  let shift = u32::try_from(shift).ok();
   if is_signed(left) {
     let target = left.sql_type().ok_or_else(out_of_range)?;
     let width = signed_width(target).unwrap_or(128);
-    if shift >= width {
-      return Err(Error::Int(ExtIntError::InvalidShift));
-    }
+    let Some(shift) = shift.filter(|shift| *shift < width) else {
+      return signed_datum(target, 0);
+    };
     let value = Ext128::new(signed_value(left).ok_or_else(out_of_range)?);
     let shifted = match op {
       BinaryOp::Shl => value.try_shl(shift)?,
@@ -988,9 +1022,9 @@ fn int_shift<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<Datu
   }
   let target = left.sql_type().ok_or_else(out_of_range)?;
   let width = unsigned_width(target).unwrap_or(128);
-  if shift >= width {
-    return Err(Error::Int(ExtIntError::InvalidShift));
-  }
+  let Some(shift) = shift.filter(|shift| *shift < width) else {
+    return unsigned_datum(target, 0);
+  };
   let value = ExtU128::new(unsigned_value(left).ok_or_else(out_of_range)?);
   let shifted = match op {
     BinaryOp::Shl => value.try_shl(shift)?,
@@ -1033,8 +1067,10 @@ fn float_binary<'a>(
       }
     }
     _ => {
+      // PostgreSQL rejects `%` on float operands with this wording, which the
+      // fuzz suites match as an expected error.
       return Err(Error::InvalidArgument(
-        "operator is not defined for floating point",
+        "operator does not exist: double precision % double precision",
       ));
     }
   };
@@ -1061,10 +1097,10 @@ fn numeric_binary<'a>(
 /// Casts a numeric or text datum to `f64`.
 fn cast_to_f64(datum: Datum<'_>) -> Result<f64> {
   match datum {
-    Datum::Text(raw) => raw
-      .trim()
-      .parse::<f64>()
-      .map_err(|_| Error::NumericInvalid("invalid float text")),
+    Datum::Text(raw) => raw.trim().parse::<f64>().map_err(|_| Error::InvalidText {
+      ty: "double precision",
+      value: String::from(raw.trim()),
+    }),
     other => numeric_as_f64(other),
   }
 }
@@ -1073,9 +1109,10 @@ fn cast_to_f64(datum: Datum<'_>) -> Result<f64> {
 fn to_numeric(datum: Datum<'_>) -> Result<PgNumeric> {
   let value = match datum {
     Datum::Numeric(value) => value.clone(),
-    Datum::Text(raw) => {
-      PgNumeric::from_str(raw.trim()).map_err(|_| Error::NumericInvalid("invalid numeric text"))?
-    }
+    Datum::Text(raw) => PgNumeric::from_str(raw.trim()).map_err(|_| Error::InvalidText {
+      ty: "numeric",
+      value: String::from(raw.trim()),
+    })?,
     Datum::Float4(value) => float4_to_numeric(value)?,
     Datum::Float8(value) => float8_to_numeric(value)?,
     other => {
@@ -1415,16 +1452,38 @@ fn cast_to_integer(value: Datum<'_>, to: SqlType) -> Result<Datum<'static>> {
   signed_datum(to, number)
 }
 
+/// PostgreSQL display name of one integer target width.
+const fn integer_type_name(to: SqlType) -> &'static str {
+  match to {
+    SqlType::Int1 | SqlType::Uint1 => "smallint",
+    SqlType::Int2 | SqlType::Uint2 => "smallint",
+    SqlType::Int8 | SqlType::Uint8 => "bigint",
+    SqlType::Int128 | SqlType::Uint128 => "numeric",
+    _ => "integer",
+  }
+}
+
+/// Maps an integer parse failure to PostgreSQL's text-representation error.
+fn integer_text_error(error: anydb_int::ExtIntError, raw: &str, to: SqlType) -> Error {
+  match error {
+    anydb_int::ExtIntError::InvalidInput => Error::InvalidText {
+      ty: integer_type_name(to),
+      value: String::from(raw.trim()),
+    },
+    other => Error::from(other),
+  }
+}
+
 /// Parses integer text for a target width.
 fn parse_integer(raw: &str, to: SqlType) -> Result<Datum<'static>> {
   if matches!(
     to,
     SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
   ) {
-    let value = ExtU128::parse_text(raw)?;
+    let value = ExtU128::parse_text(raw).map_err(|err| integer_text_error(err, raw, to))?;
     return unsigned_datum(to, value.get());
   }
-  let value = Ext128::parse_text(raw)?;
+  let value = Ext128::parse_text(raw).map_err(|err| integer_text_error(err, raw, to))?;
   signed_datum(to, value.get())
 }
 
@@ -1545,9 +1604,10 @@ fn cast_to_bool(value: Datum<'_>) -> Result<Datum<'static>> {
     Datum::Uint4(v) => v != 0,
     Datum::Uint8(v) => v != 0,
     Datum::Uint128(v) => v != 0,
-    Datum::Text(raw) => {
-      parse_bool_text(raw).ok_or(Error::NumericInvalid("invalid boolean text"))?
-    }
+    Datum::Text(raw) => parse_bool_text(raw).ok_or_else(|| Error::InvalidText {
+      ty: "boolean",
+      value: String::from(raw.trim()),
+    })?,
     other => {
       return Err(Error::TypeMismatch {
         expected: "bool",
@@ -1563,7 +1623,10 @@ fn cast_to_bytea<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>
   match value {
     Datum::Bytea(raw) => Ok(Datum::Bytea(raw)),
     Datum::Text(raw) => {
-      let raw = text::bytea_decode(raw).ok_or(Error::NumericInvalid("invalid bytea text"))?;
+      let raw = text::bytea_decode(raw).ok_or_else(|| Error::InvalidText {
+        ty: "bytea",
+        value: String::from(raw),
+      })?;
       Ok(Datum::Bytea(ctx.alloc_bytes(&raw)))
     }
     Datum::Uuid(value) => Ok(Datum::Bytea(ctx.alloc_bytes(value.as_bytes()))),
@@ -1578,9 +1641,14 @@ fn cast_to_bytea<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>
 fn cast_to_uuid(value: Datum<'_>) -> Result<Datum<'static>> {
   match value {
     Datum::Uuid(value) => Ok(Datum::Uuid(value)),
-    Datum::Text(raw) => Uuid::parse_str(raw.trim())
-      .map(Datum::Uuid)
-      .map_err(|_| Error::NumericInvalid("invalid uuid text")),
+    Datum::Text(raw) => {
+      Uuid::parse_str(raw.trim())
+        .map(Datum::Uuid)
+        .map_err(|_| Error::InvalidText {
+          ty: "uuid",
+          value: String::from(raw.trim()),
+        })
+    }
     Datum::Bytea(raw) => Uuid::from_slice(raw)
       .map(Datum::Uuid)
       .map_err(|_| Error::NumericInvalid("invalid uuid bytes")),
@@ -1810,13 +1878,31 @@ fn compare_jsonb(a: &[u8], b: &[u8]) -> Result<Ordering> {
   }
 }
 
+/// Parses PostgreSQL `inet` text, where a bare address implies a host prefix.
+fn parse_inet_text(raw: &str) -> Option<IpNet> {
+  let trimmed = raw.trim();
+  if let Ok(net) = IpNet::from_str(trimmed) {
+    return Some(net);
+  }
+  if let Ok(addr) = trimmed.parse::<Ipv4Addr>() {
+    return IpNet::new(addr.into(), 32).ok();
+  }
+  if let Ok(addr) = trimmed.parse::<Ipv6Addr>() {
+    return IpNet::new(addr.into(), 128).ok();
+  }
+  None
+}
+
 /// Casts to `inet` or `cidr`.
 fn cast_to_inet(value: Datum<'_>) -> Result<Datum<'static>> {
   match value {
     Datum::Inet(value) => Ok(Datum::Inet(value)),
-    Datum::Text(raw) => IpNet::from_str(raw.trim())
+    Datum::Text(raw) => parse_inet_text(raw)
       .map(Datum::Inet)
-      .map_err(|_| Error::NumericInvalid("invalid network address")),
+      .ok_or_else(|| Error::InvalidText {
+        ty: "inet",
+        value: String::from(raw.trim()),
+      }),
     other => Err(Error::TypeMismatch {
       expected: "inet",
       actual: type_name(other),

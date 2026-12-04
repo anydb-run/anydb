@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId};
 use anydb_catalog::{Catalog, DatabaseMeta, RoleMeta, TenantMeta};
 use anydb_kv::KvBackend;
 use anydb_pg_err::{
@@ -369,9 +369,12 @@ impl AuthLookupSpi for EmbedAuthLookup {
       .await
       .map_err(|err| PgDiag::new(SQLSTATE_INVALID_CATALOG_NAME, err.to_string()))?
       .ok_or_else(|| Self::database_missing(req.database_name))?;
-    if role
-      .allowed_db_id
-      .is_some_and(|allowed| allowed != database.db_id)
+    // Like PostgreSQL, a cluster superuser may open every database of its
+    // tenant even though the role row names one home database.
+    if role.scope != RoleScope::ClusterSuperuser
+      && role
+        .allowed_db_id
+        .is_some_and(|allowed| allowed != database.db_id)
     {
       return Err(PgDiag::new(
         SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,

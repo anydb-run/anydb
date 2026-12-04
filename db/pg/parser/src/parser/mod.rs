@@ -722,6 +722,9 @@ fn resolve_type(name: &str) -> Option<SqlType> {
     "time with time zone" => SqlType::TimeTz,
     "time without time zone" => SqlType::Time,
     _ if name.starts_with("interval ") => SqlType::Interval,
+    // Range values are not modelled; keeping their text spelling preserves
+    // literal round-trips and leaves range operators to report PG errors.
+    _ if name.ends_with("range") || name.ends_with("multirange") => SqlType::Text,
     // Array aliases such as `_int4` carry their element type in the catalog
     // (`SqlType::AnyArray` plus an element type), so they must stay unresolved
     // here instead of becoming a bare concrete array type.

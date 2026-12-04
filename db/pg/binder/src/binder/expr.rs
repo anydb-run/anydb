@@ -6,7 +6,7 @@ use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId, UnaryOp, can_cast};
 use anydb_parser::{
   AstArena, Expr, ExprAstId, FrameBound, FrameClause, Literal, Node, NodeId, NodeList, NumKind,
-  OrderByItem, TypeName, UnaryOp as AstUnaryOp, WindowDef,
+  OrderByItem, StrKind, TypeName, UnaryOp as AstUnaryOp, WindowDef,
 };
 use anydb_plan::{
   Error, Result,
@@ -275,7 +275,33 @@ impl<C: CatalogView> Binder<'_, C> {
         ..
       } => self.bind_subscript(arena, *expr, *lower, *upper, *is_slice),
       Expr::AtTimeZone { expr, zone, .. } => self.bind_at_time_zone(arena, *expr, *zone),
-      Expr::Similar { .. } => Err(Error::Unsupported("SIMILAR TO")),
+      Expr::Similar {
+        expr,
+        pattern,
+        negated,
+        ..
+      } => {
+        let left = self.bind_expr(arena, *expr)?;
+        let right = self.bind_expr(arena, *pattern)?;
+        let left = self.cast_expr(left, SqlType::Text, CastContext::Assignment)?;
+        let right = self.cast_expr(right, SqlType::Text, CastContext::Assignment)?;
+        let ty = self.ty_of(left);
+        let other = self.ty_of(right);
+        let nullable = ty.nullable || other.nullable;
+        let node = self.make_expr(
+          ExprNode::Binary {
+            op: BinaryOp::SimilarTo,
+            left,
+            right,
+          },
+          ExprTy {
+            sql_type: SqlType::Bool,
+            nullable,
+          },
+        )?;
+        self.canonicalize(node, "pg_catalog.similar")?;
+        self.negate_if(*negated, node, nullable)
+      }
       Expr::IsPredicate { .. } => Err(Error::Unsupported("IS predicate")),
       Expr::Field { .. } => Err(Error::Unsupported("field selection")),
       Expr::Array {
@@ -510,6 +536,9 @@ impl<C: CatalogView> Binder<'_, C> {
         if text_li.len() == 1
           && let Some(func) = niladic_sys_func(text_li[0])
         {
+          if let Some(expr) = self.bind_niladic_const(func)? {
+            return Ok(expr);
+          }
           let sig = func.signature();
           let start = self.plan.expr_arg_li.len();
           let arg_li = self.plan.range_to(start, start)?;
@@ -566,7 +595,21 @@ impl<C: CatalogView> Binder<'_, C> {
           nullable: true,
         },
       ),
-      Literal::String { value, .. } => {
+      Literal::String { value, kind } => {
+        // Bit-string literals carry an integer bit pattern. Without a BIT
+        // datum type, map them to an exact unsigned integer so the bitwise
+        // operators stay well-typed instead of failing with a text shift.
+        if matches!(kind, StrKind::Bit | StrKind::Hex)
+          && let Some(bits) = bit_literal_int(value.as_str(), *kind)
+        {
+          return self.make_expr(
+            ExprNode::Uint128(bits),
+            ExprTy {
+              sql_type: SqlType::Uint128,
+              nullable: false,
+            },
+          );
+        }
         let slot = self.make_slot(Slot::Literal(BoundValue::Text(value.as_str().to_owned())))?;
         self.make_expr(
           ExprNode::Param(slot),
@@ -578,6 +621,74 @@ impl<C: CatalogView> Binder<'_, C> {
       }
       Literal::Number { text, kind } => self.bind_number(text, *kind),
     }
+  }
+
+  /// Folds a session-constant niladic function into a plan literal.
+  ///
+  /// Aggregate and window arguments are evaluated without a system-view host,
+  /// so functions such as `pg_backend_pid()` must not survive binding inside
+  /// those expressions.
+  fn bind_niladic_const(&mut self, func: FuncId) -> Result<Option<ExprId>> {
+    let text_value = |binder: &mut Self, text: String, ty: SqlType| -> Result<ExprId> {
+      let slot = binder.make_slot(Slot::Literal(BoundValue::Text(text)))?;
+      binder.make_expr(
+        ExprNode::Param(slot),
+        ExprTy {
+          sql_type: ty,
+          nullable: false,
+        },
+      )
+    };
+    let expr = match func {
+      FuncId::PgBackendPid => self.make_expr(
+        ExprNode::Int4(0),
+        ExprTy {
+          sql_type: SqlType::Int4,
+          nullable: false,
+        },
+      )?,
+      FuncId::Version => self.make_expr(
+        ExprNode::Text("PostgreSQL 19.0 on anydb 0.1"),
+        ExprTy {
+          sql_type: SqlType::Text,
+          nullable: false,
+        },
+      )?,
+      FuncId::CurrentDatabase | FuncId::CurrentCatalog => {
+        let text = self.ctx.current_db_name.to_string();
+        text_value(self, text, SqlType::Text)?
+      }
+      FuncId::CurrentUser | FuncId::SessionUser | FuncId::CurrentRole => {
+        let text = self.ctx.user_name.to_string();
+        text_value(self, text, SqlType::Text)?
+      }
+      FuncId::CurrentSchema => {
+        let schema = self.ctx.search_path.iter().find_map(|entry| {
+          let name = if entry == "$user" {
+            self.ctx.user_name.as_str()
+          } else {
+            entry.as_str()
+          };
+          self
+            .catalog
+            .schema_by_name(self.ctx.db_id, name)
+            .map(|_| name.to_owned())
+        });
+        let Some(schema) = schema else {
+          return Ok(None);
+        };
+        text_value(self, schema, SqlType::Name)?
+      }
+      FuncId::PgIsInRecovery | FuncId::PgIsOtherTempSchema => self.make_expr(
+        ExprNode::Bool(false),
+        ExprTy {
+          sql_type: SqlType::Bool,
+          nullable: false,
+        },
+      )?,
+      _ => return Ok(None),
+    };
+    Ok(Some(expr))
   }
 
   fn bind_number(&mut self, text: &str, kind: NumKind) -> Result<ExprId> {
@@ -1646,6 +1757,11 @@ impl<C: CatalogView> Binder<'_, C> {
         }
       }
       let arg_cnt = arg_id_li.len();
+      if arg_cnt == 0
+        && let Some(expr) = self.bind_niladic_const(func)?
+      {
+        return Ok(expr);
+      }
       let fixed = signature.arg_li.len();
       if (arg_cnt < fixed && !signature.variadic)
         || (arg_cnt > fixed && !signature.variadic)
@@ -2468,6 +2584,23 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     name_li.join(", ")
   }
+}
+
+/// Parses one bit-string literal into its exact integer bit pattern.
+fn bit_literal_int(value: &str, kind: StrKind) -> Option<u128> {
+  let radix = match kind {
+    StrKind::Bit => 2,
+    StrKind::Hex => 16,
+    _ => return None,
+  };
+  let mut out = 0_u128;
+  for ch in value.chars() {
+    let digit = ch.to_digit(radix)?;
+    out = out
+      .checked_mul(u128::from(radix))?
+      .checked_add(u128::from(digit))?;
+  }
+  Some(out)
 }
 
 /// Resolves a window function name.

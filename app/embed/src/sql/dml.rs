@@ -43,10 +43,10 @@ use itoa::Buffer;
 
 use super::{
   exec_bridge::{
-    BridgeCtx, PgHost, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
-    expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li, flush_exec_host,
-    from_row_image, handle_col, internal, pk_col_li, prepare_exec_host, row_handle_for_insert,
-    select_dml_secondary_index, store_diag, to_row_image,
+    BridgeCtx, PgHost, assignment_li, build_sys_host_for_parts, col_ref_li, encode_pk_handle,
+    exec_diag, execute_query_plan, expr_ref_li, extract_dml_pk_range_li,
+    extract_pk_point_handle_li, flush_exec_host, from_row_image, handle_col, internal, pk_col_li,
+    prepare_exec_host, row_handle_for_insert, select_dml_secondary_index, store_diag, to_row_image,
   },
   pinned, util,
 };
@@ -295,7 +295,8 @@ pub(crate) async fn build_pl_host(
       table_map.insert(name.to_ascii_lowercase(), PlMemTable { meta, row_li });
     }
   }
-  Ok(PlSessionHost::new(catalog, bind_ctx, role_ctx, table_map))
+  let sys_host = build_sys_host_for_parts(engine, auth, &catalog, guc, 0);
+  Ok(PlSessionHost::new(catalog, bind_ctx, role_ctx, table_map).with_sys_host(Some(sys_host)))
 }
 
 /// Flushes dirty tables mutated inside PL/pgSQL functions/triggers back to `SqlTxn`.
@@ -522,6 +523,18 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         Action::Continue => {
           row_image = Some(img);
         }
+      }
+    }
+
+    // Generated columns are computed after BEFORE triggers and before any
+    // constraint, index or handle uses the row.
+    if has_generated && let Some(host) = pl_host.as_mut() {
+      let mut img = to_row_image(&table, &row);
+      recompute_generated_with_host(&table, &mut img, host)
+        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.0))?;
+      from_row_image(&table, &img, &mut row);
+      if has_triggers || has_gin {
+        row_image = Some(img);
       }
     }
 
@@ -1360,6 +1373,17 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
 
       let mut new_value_li = value_li.clone();
       for assignment in &assignment_li {
+        if let Some(col_meta) = table.column(assignment.col_id)
+          && col_meta.attgenerated != GeneratedKind::None
+        {
+          return Err(PgDiag::new(
+            "428C9",
+            format!(
+              "column \"{}\" can only be updated to DEFAULT",
+              col_meta.name.as_str()
+            ),
+          ));
+        }
         let value = eval_expr_env(plan_ref, assignment.value, &eval_row, slot, eval_env)
           .map_err(exec_diag)?;
         let coerced = if let Some(col_meta) = table.column(assignment.col_id) {
@@ -1407,6 +1431,16 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
           Action::Continue => {
             new_img = Some(img);
           }
+        }
+      }
+
+      if has_generated && let Some(host) = pl_host.as_mut() {
+        let mut img = to_row_image(&table, &new_value_li);
+        recompute_generated_with_host(&table, &mut img, host)
+          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.0))?;
+        from_row_image(&table, &img, &mut new_value_li);
+        if has_triggers || has_gin || has_checks {
+          new_img = Some(img);
         }
       }
 

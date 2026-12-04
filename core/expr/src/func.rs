@@ -205,8 +205,9 @@ func_table! {
   SetConfig => "set_config", [SqlType::Text, SqlType::Text, SqlType::Bool], SqlType::Text, false;
   PgBackendPid => "pg_backend_pid", [], SqlType::Int4, false;
   PgIsInRecovery => "pg_is_in_recovery", [], SqlType::Bool, false;
-  PgIsOtherTempSchema => "pg_is_other_temp_schema", [SqlType::Oid], SqlType::Bool, false;
+  PgIsOtherTempSchema => "pg_is_other_temp_schema", [], SqlType::Bool, true;
   PgEncodingToChar => "pg_encoding_to_char", [SqlType::Int4], SqlType::Text, false;
+  ToChar => "to_char", [SqlType::AnyElement, SqlType::Text], SqlType::Text, true;
   PgTablespaceLocation => "pg_tablespace_location", [SqlType::Oid], SqlType::Text, false;
   FormatType => "format_type", [SqlType::Oid, SqlType::Int4], SqlType::Text, false;
   PgTypeof => "pg_typeof", [SqlType::AnyElement], SqlType::Text, false;

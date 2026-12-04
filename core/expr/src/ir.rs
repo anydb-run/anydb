@@ -96,6 +96,8 @@ pub enum BinaryOp {
   Like,
   /// Case-insensitive `LIKE`.
   LikeInsensitive,
+  /// SQL `SIMILAR TO` regular expression match.
+  SimilarTo,
   /// POSIX regular expression match, `~`.
   RegexMatch,
   /// Case-insensitive POSIX regular expression match, `~*`.
@@ -116,6 +118,7 @@ impl BinaryOp {
         | Self::Ge
         | Self::Like
         | Self::LikeInsensitive
+        | Self::SimilarTo
         | Self::RegexMatch
         | Self::RegexMatchInsensitive
     )

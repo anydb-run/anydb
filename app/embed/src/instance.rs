@@ -58,6 +58,8 @@ const GC_LEASE_RENEW_INTERVAL_MS: u64 = 20_000;
 const INFRA_OWNER_CORE: u32 = 1;
 /// Database created for an embedded instance.
 pub const DEFAULT_DATABASE: &str = "anydb";
+/// Compatibility database expected by upstream PostgreSQL fuzz drivers.
+pub const DEFAULT_TEST_DATABASE: &str = "test";
 /// Login role created for an embedded instance.
 pub const DEFAULT_ROLE: &str = "anydb";
 /// Ring depth of the cross-core invalidation mesh.
@@ -814,6 +816,12 @@ impl AnyDbInstance {
         DEFAULT_ROLE,
         cfg.default_tenant_timeout,
       )
+      .await?;
+    // The upstream SQLancer Postgres provider always enters through `/test`
+    // before creating its per-run `databaseN`, so the seeded instance keeps
+    // that compatibility database ready.
+    engine
+      .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
       .await?;
     let auth = EmbedAuthLookup::new(
       Rc::clone(&engine.catalog),

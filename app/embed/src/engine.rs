@@ -297,6 +297,48 @@ impl CatalogDirectory {
       .copied()
   }
 
+  /// Removes one database and every directory object it owns.
+  ///
+  /// Returns the dropped database name, or `None` when the identifier is not
+  /// registered under `tenant_id`. Physical row ranges are reclaimed by the
+  /// caller through the GC queue.
+  pub fn drop_database(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> Option<LocalHipStr<'static>> {
+    let name = self.db_name.remove(&(tenant_id, db_id))?;
+    self.db_by_name.remove(&(tenant_id, name.clone()));
+    self
+      .schema_map
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    self
+      .schema_by_name
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    self
+      .table_by_name
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
+      .table_id_index
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    self
+      .view_map
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
+      .sequence_map
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
+      .enum_map
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
+      .publication_map
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    self
+      .subscription_map
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    Some(name)
+  }
+
   /// Records one table under its tenant, database and declared schema.
   pub fn insert_table(
     &mut self,
@@ -1551,6 +1593,30 @@ impl EngineCtx {
     self.dir.borrow_mut().insert_tenant(name, tenant_id);
     self.persist_embed_meta().await?;
     Ok(meta)
+  }
+
+  /// Ensures one database exists, creating it with `owner_role_id` when missing.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog read or write failure.
+  pub async fn ensure_database(
+    &self,
+    tenant_id: TenantId,
+    name: &str,
+    owner_role_id: RoleId,
+  ) -> Result<DatabaseMeta> {
+    let existing = self.dir.borrow().database(tenant_id, name);
+    if let Some(db_id) = existing
+      && let Some(meta) = self.catalog.get_database(tenant_id, db_id).await?
+    {
+      self
+        .dir
+        .borrow_mut()
+        .insert_database(tenant_id, name, db_id);
+      return Ok(meta);
+    }
+    self.create_database(tenant_id, name, owner_role_id).await
   }
 
   /// Creates one database under an existing tenant.

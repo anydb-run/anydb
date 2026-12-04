@@ -46,6 +46,37 @@ pub(crate) fn like_match(text: &str, pattern: &str) -> bool {
   like_match_with(text, pattern, Some('\\'))
 }
 
+/// Translates a SQL `SIMILAR TO` pattern into an anchored POSIX regular expression.
+///
+/// `%` and `_` become their SQL wildcards, `.`, `^` and `$` stay literal, and
+/// the remaining quantifiers, alternation and bracket expressions already share
+/// their regular-expression meaning.
+pub(crate) fn similar_to_regex(pattern: &str) -> String {
+  let mut out = String::with_capacity(pattern.len().saturating_add(8));
+  out.push_str("^(?:");
+  let mut chars = pattern.chars();
+  while let Some(ch) = chars.next() {
+    match ch {
+      '%' => out.push_str(".*"),
+      '_' => out.push('.'),
+      '\\' => match chars.next() {
+        Some(escaped) => {
+          out.push('\\');
+          out.push(escaped);
+        }
+        None => out.push_str("\\\\"),
+      },
+      '.' | '^' | '$' => {
+        out.push('\\');
+        out.push(ch);
+      }
+      _ => out.push(ch),
+    }
+  }
+  out.push_str(")$");
+  out
+}
+
 /// Matches `text` against a SQL `LIKE` pattern with an explicit escape char.
 pub(crate) fn like_match_with(text: &str, pattern: &str, escape: Option<char>) -> bool {
   // Fast path: a pattern without wildcards is plain equality.

@@ -115,6 +115,7 @@ pub(crate) fn call<'a>(
     FuncId::Ascii => string::ascii(arg(arg_li, 0, id)?),
     FuncId::Chr => string::chr(arg(arg_li, 0, id)?, ctx),
     FuncId::Format => string::format_text(arg_li, ctx),
+    FuncId::ToChar => string::to_char(arg(arg_li, 0, id)?, arg_li.get(1).copied(), ctx),
     FuncId::RegexpLike => string::regexp_like(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,

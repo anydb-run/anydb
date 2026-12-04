@@ -867,6 +867,10 @@ impl<'a> Parser<'a> {
     let first = self.parse_expr()?;
     if !self.eat_tag(Tag::Comma)? {
       self.expect_tag(Tag::RParen)?;
+      // Keep the parentheses in the span so callers that rebuild the source
+      // text (check constraints, index expressions) see a balanced fragment.
+      let span = self.span_from(start);
+      self.arena.set_expr_span(first, span);
       return Ok(first);
     }
     let mut element_li: SmallVec<[NodeId; 8]> = SmallVec::new();

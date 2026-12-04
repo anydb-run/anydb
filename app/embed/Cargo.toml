@@ -138,6 +138,11 @@ path = "tests/instance_test.rs"
 required-features = ["pg"]
 
 [[test]]
+name = "multi_db_test"
+path = "tests/multi_db_test.rs"
+required-features = ["pg"]
+
+[[test]]
 name = "issue44_unification_test"
 path = "tests/issue44_unification_test.rs"
 required-features = ["pg"]

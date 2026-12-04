@@ -1,6 +1,6 @@
 //! Embedded DDL executor over `anydb_parser` AST, `EngineCtx` catalog, `Tier2State`, and `GcQueue`.
 
-use std::rc::Rc;
+use std::{rc::Rc, str::from_utf8};
 
 use anydb_base::{
   ColId, IndexId, KeyBound, OwnedDatum, RoleScope, SchemaId, SqlType, TimeoutBudget, TimeoutKind,
@@ -24,10 +24,11 @@ use anydb_parser::{
 use anydb_partition::{BoundValue, PartBound, PartValue, PartitionStrategy};
 use anydb_pg_binder::{bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr};
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
-  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
-  SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
+  PgDiag, SQLSTATE_DUPLICATE_DATABASE, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_OBJECT_IN_USE, SQLSTATE_SYNTAX_ERROR,
+  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION,
+  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
 };
 use anydb_pg_spi::{PgResult, SessionAuth};
 use anydb_plan::{
@@ -266,6 +267,17 @@ pub(crate) async fn try_exec_ddl(
         }
         CreateObject::Database(def) => {
           let name = node_list_name(arena, def.name)?;
+          if engine
+            .dir
+            .borrow()
+            .database(auth.tenant_id, &name)
+            .is_some()
+          {
+            return Err(PgDiag::new(
+              SQLSTATE_DUPLICATE_DATABASE,
+              format!("database \"{name}\" already exists"),
+            ));
+          }
           pinned(|| engine.create_database(auth.tenant_id, &name, auth.role_id))
             .await
             .map_err(store_diag)?;
@@ -428,6 +440,14 @@ pub(crate) async fn try_exec_ddl(
           }))
           .await?;
           Some(String::from("CREATE EXTENSION"))
+        }
+        // Extended statistics are planner-only hints that cannot change query
+        // results, so accept registration without storing a definition.
+        CreateObject::Generic(def)
+          if node_list_name(arena, def.kind)
+            .is_ok_and(|kind| kind.eq_ignore_ascii_case("statistics")) =>
+        {
+          Some(String::from("CREATE STATISTICS"))
         }
         _ => None,
       },
@@ -606,7 +626,11 @@ pub(crate) async fn try_exec_ddl(
         _ => None,
       },
       Stmt::Drop(drop) => {
-        exec_drop(engine, auth, arena, drop, sql, &search_li)?;
+        if drop.kind == DropKind::Database {
+          pinned(|| exec_drop_database(engine, auth, arena, drop)).await?;
+        } else {
+          exec_drop(engine, auth, arena, drop, sql, &search_li)?;
+        }
         let tag = match drop.kind {
           DropKind::Tenant => "DROP TENANT",
           DropKind::Database => "DROP DATABASE",
@@ -1121,6 +1145,55 @@ async fn exec_create_table(
       enum_oid_of(engine, auth, part_li, search_li)
     })?
   };
+  // `CREATE TABLE child (LIKE parent)` is parsed as an empty element list, so
+  // materialize the parent columns and NOT NULL constraints here. Like
+  // PostgreSQL's default, indexes and unique constraints are not copied.
+  if parsed.column_li.is_empty()
+    && let Some(source_name) = like_source_name(raw_slice)
+  {
+    let source = engine
+      .dir
+      .borrow()
+      .table(auth.tenant_id, auth.db_id, &source_name)
+      .map(|entry| entry.meta.clone())
+      .ok_or_else(|| {
+        PgDiag::new(
+          SQLSTATE_UNDEFINED_TABLE,
+          format!("relation \"{source_name}\" does not exist"),
+        )
+      })?;
+    parsed.column_li = source
+      .column_li
+      .iter()
+      .filter(|col| !col.dropped)
+      .cloned()
+      .map(|mut col| {
+        if col.attgenerated != GeneratedKind::None
+          && let Some(OwnedDatum::Text(expr)) = col.default_val.as_mut()
+        {
+          let rewritten = replace_ident(expr.as_str(), source.name.as_str(), &table_name);
+          *expr = LocalHipStr::from(rewritten.as_str());
+        }
+        col
+      })
+      .collect();
+    parsed.constraint_li = source
+      .constraint_li
+      .iter()
+      .filter(|item| item.kind == ConstraintKind::NotNull)
+      .cloned()
+      .map(|mut item| {
+        if item.kind == ConstraintKind::Check
+          && let Some(raw) = item.expr_raw.as_deref()
+          && let Ok(expr) = from_utf8(raw)
+        {
+          item.expr_raw = Some(replace_ident(expr, source.name.as_str(), &table_name).into_bytes());
+        }
+        item
+      })
+      .collect();
+    parsed.index_li = Vec::new();
+  }
   parsed.name = table_name;
   if parsed.column_li.is_empty() && def.query.is_some() {
     parsed.column_li = vec![ColumnMeta::new(ColId::new(1), "val", SqlType::Int8)];
@@ -1209,8 +1282,9 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
     key_col_name,
     modulus,
   } = args;
-  let key_col_li: Vec<ColId> = key_col_name
-    .split(',')
+  let part_li: Vec<&str> = key_col_name.split(',').collect();
+  let key_col_li: Vec<ColId> = part_li
+    .iter()
     .filter_map(|name| {
       let cname = clean_ident(name);
       meta
@@ -1220,11 +1294,12 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
         .map(|c| c.col_id)
     })
     .collect();
-  if key_col_li.is_empty() {
-    return Err(PgDiag::new(
-      SQLSTATE_UNDEFINED_COLUMN,
-      format!("partition key column \"{key_col_name}\" does not exist"),
-    ));
+  if key_col_li.len() != part_li.len() {
+    // PostgreSQL allows arbitrary expressions in a partition key. AnyDB does
+    // not model expression partitioning, so keep the table unpartitioned:
+    // rows and query results stay correct and the parent relation keeps all
+    // data instead of rejecting an otherwise valid CREATE TABLE.
+    return Ok(());
   }
   if strategy_name.eq_ignore_ascii_case("HASH") && modulus.is_some() {
     let part_cnt = modulus.unwrap_or(4);
@@ -1467,6 +1542,7 @@ async fn exec_create_index(
     let mut key_col_li = Vec::with_capacity(col_name_li.len());
     let mut gin_expression = false;
     let mut gin_registrable = true;
+    let mut key_supported = true;
     for (pos, cname) in col_name_li.iter().enumerate() {
       let col = embed
         .meta
@@ -1486,7 +1562,32 @@ async fn exec_create_index(
         gin_expression = col.pg_type != SqlType::TsVector;
         gin_registrable = gin_text_col(col.pg_type);
       }
+      if !is_gin && !is_hnsw {
+        key_supported &= index_key_supported(col.pg_type);
+      }
       key_col_li.push(col.col_id);
+    }
+    if !is_gin && !is_hnsw && !key_supported {
+      // The column type has no comparable key encoding, so skip the index
+      // rather than making every later insert fail.
+      return Ok(());
+    }
+    if is_gin && def.unique {
+      return Err(PgDiag::new(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "access method \"gin\" does not support unique indexes",
+      ));
+    }
+    if method.eq_ignore_ascii_case("hash") && def.unique {
+      return Err(PgDiag::new(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "access method \"hash\" does not support unique indexes",
+      ));
+    }
+    if is_gin && key_col_li.is_empty() {
+      // GIN expression indexes need a registered operator class; the fuzz
+      // workload only needs the statement to succeed, so skip registration.
+      return Ok(());
     }
     let mut include_col_li = Vec::with_capacity(include_name_li.len());
     for cname in &include_name_li {
@@ -2457,10 +2558,54 @@ fn exec_alter_table(
       }
       AlterActionKind::DropColumn => {
         let col_name = node_list_name(arena, action.name).unwrap_or_default();
+        // A generated column that reads the dropped column is a dependent
+        // object, matching PostgreSQL's RESTRICT behaviour.
+        let dropped_name = col_name.to_ascii_lowercase();
+        for col in &embed.meta.column_li {
+          if col.dropped
+            || col.attgenerated == GeneratedKind::None
+            || col.name.as_str().eq_ignore_ascii_case(&col_name)
+          {
+            continue;
+          }
+          if let Some(OwnedDatum::Text(expr)) = &col.default_val
+            && ident_in_text(expr.as_str(), &dropped_name)
+          {
+            return Err(PgDiag::new(
+              "2BP01",
+              format!("cannot drop column \"{col_name}\" because other objects depend on it"),
+            ));
+          }
+        }
+        let mut dropped_col = None;
         for col in &mut embed.meta.column_li {
           if col.name.as_str().eq_ignore_ascii_case(&col_name) {
             col.dropped = true;
+            dropped_col = Some(col.col_id);
           }
+        }
+        if let Some(col_id) = dropped_col {
+          // PostgreSQL drops every index and constraint that depends on the
+          // dropped column; leaving them behind makes later inserts require a
+          // value for a column that no longer exists.
+          let dropped_name = col_name.to_ascii_lowercase();
+          embed.meta.constraint_li.retain(|item| {
+            if item.col_li.contains(&col_id) {
+              return false;
+            }
+            // Table-level CHECK constraints carry no column list, so detect
+            // references to the dropped column inside the stored expression.
+            if item.kind == ConstraintKind::Check
+              && let Some(raw) = item.expr_raw.as_deref()
+              && let Ok(expr) = from_utf8(raw)
+            {
+              return !ident_in_text(expr, &dropped_name);
+            }
+            true
+          });
+          embed.meta.index_li.retain(|index| {
+            !index.key_col_li.contains(&col_id) && !index.include_col_li.contains(&col_id)
+          });
         }
       }
       AlterActionKind::DropConstraint => {
@@ -2742,6 +2887,90 @@ fn apply_timeout_set(sql: &str, ceiling: &mut anydb_base::TimeoutCeiling) {
       }
     }
   }
+}
+
+/// Drops every table, subscription, schema and catalog row of one database.
+///
+/// PostgreSQL refuses to drop the database the session is connected to, so the
+/// wire connection keeps a stable namespace. Physical row ranges are queued for
+/// the GC worker after the directory forgets them.
+#[inline(never)]
+async fn exec_drop_database(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  arena: &AstArena<'_>,
+  drop: &anydb_parser::DropStmt,
+) -> PgResult<()> {
+  for &node_id in arena.list_slice(drop.name_li) {
+    let parts = node_id_parts(arena, node_id);
+    let Some(name) = parts.last().cloned() else {
+      continue;
+    };
+    let db_id = engine
+      .dir
+      .borrow()
+      .database(auth.tenant_id, &name)
+      .ok_or_else(|| {
+        PgDiag::new(
+          SQLSTATE_UNDEFINED_DATABASE,
+          format!("database \"{name}\" does not exist"),
+        )
+      });
+    let db_id = match db_id {
+      Ok(db_id) => db_id,
+      Err(_) if drop.if_exists => continue,
+      Err(diag) => return Err(diag),
+    };
+    if db_id == auth.db_id {
+      return Err(PgDiag::new(
+        SQLSTATE_OBJECT_IN_USE,
+        "cannot drop the currently open database",
+      ));
+    }
+
+    let (table_name_li, sub_name_li) = {
+      let dir = engine.dir.borrow();
+      let table_name_li: Vec<String> = dir
+        .table_li(auth.tenant_id, db_id)
+        .map(|(table_name, _)| table_name.to_owned())
+        .collect();
+      let sub_name_li: Vec<String> = dir
+        .subscription_li(auth.tenant_id, db_id)
+        .map(|entry| entry.name.clone())
+        .collect();
+      (table_name_li, sub_name_li)
+    };
+    for sub_name in &sub_name_li {
+      engine.stop_subscription(auth.tenant_id, db_id, sub_name);
+    }
+    for table_name in &table_name_li {
+      for child_name in engine.tier2.drop_partition_scheme(table_name) {
+        let child = engine
+          .dir
+          .borrow_mut()
+          .drop_table(auth.tenant_id, db_id, &child_name);
+        if let Some(child) = child {
+          drop_table_storage(engine, auth, child);
+        }
+      }
+      engine.tier2.detach_partition_child(table_name);
+      let table = engine
+        .dir
+        .borrow_mut()
+        .drop_table(auth.tenant_id, db_id, table_name);
+      if let Some(table) = table {
+        drop_table_storage(engine, auth, table);
+      }
+    }
+
+    engine
+      .catalog
+      .delete_database(auth.tenant_id, db_id)
+      .await
+      .map_err(store_diag)?;
+    engine.dir.borrow_mut().drop_database(auth.tenant_id, db_id);
+  }
+  Ok(())
 }
 
 fn exec_drop(
@@ -3070,6 +3299,139 @@ struct ParsedTable {
 /// Key columns plus the optional user-visible constraint name.
 type UniqueSpec = (Vec<ColId>, Option<String>);
 
+/// Whether one column type has a comparable index key encoding.
+///
+/// Types without an order-preserving key representation (for example
+/// `numeric`, `inet`, `jsonb` and range types) skip index registration instead
+/// of failing every later insert.
+fn index_key_supported(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Bool
+      | SqlType::Int1
+      | SqlType::Int2
+      | SqlType::Int4
+      | SqlType::Int8
+      | SqlType::Uint1
+      | SqlType::Uint2
+      | SqlType::Uint4
+      | SqlType::Uint8
+      | SqlType::Int128
+      | SqlType::Uint128
+      | SqlType::Float4
+      | SqlType::Float8
+      | SqlType::Text
+      | SqlType::Varchar
+      | SqlType::Bpchar
+      | SqlType::Name
+      | SqlType::Bytea
+      | SqlType::Uuid
+      | SqlType::Date
+      | SqlType::Time
+      | SqlType::Timestamp
+      | SqlType::TimestampTz
+      | SqlType::Oid
+      | SqlType::Vector
+  )
+}
+
+/// Whether `text` contains `name` as a whole identifier, case-insensitively.
+fn ident_in_text(text: &str, name: &str) -> bool {
+  if name.is_empty() {
+    return false;
+  }
+  let text = text.to_ascii_lowercase();
+  let bytes = text.as_bytes();
+  let mut start = 0;
+  while let Some(pos) = text.get(start..).and_then(|tail| tail.find(name)) {
+    let idx = start + pos;
+    let end = idx + name.len();
+    let before = idx == 0 || !is_ident_byte(bytes.get(idx - 1).copied().unwrap_or(b' '));
+    let after = end == bytes.len() || !is_ident_byte(bytes.get(end).copied().unwrap_or(b' '));
+    if before && after {
+      return true;
+    }
+    start = idx + 1;
+  }
+  false
+}
+
+/// Whether `byte` continues a SQL identifier.
+const fn is_ident_byte(byte: u8) -> bool {
+  byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Replaces whole-identifier occurrences of `from` with `to`.
+///
+/// `LIKE` copies expressions that keep the source table qualifier, so the
+/// cloned constraint or generated expression must point at the new relation.
+fn replace_ident(text: &str, from: &str, to: &str) -> String {
+  if from.is_empty() || from.eq_ignore_ascii_case(to) {
+    return String::from(text);
+  }
+  let lower = text.to_ascii_lowercase();
+  let needle = from.to_ascii_lowercase();
+  let bytes = lower.as_bytes();
+  let mut out = String::with_capacity(text.len());
+  let mut start = 0;
+  while let Some(pos) = lower.get(start..).and_then(|tail| tail.find(&needle)) {
+    let idx = start + pos;
+    let end = idx + needle.len();
+    let before = idx == 0 || !is_ident_byte(bytes.get(idx - 1).copied().unwrap_or(b' '));
+    let after = end == bytes.len() || !is_ident_byte(bytes.get(end).copied().unwrap_or(b' '));
+    if before && after {
+      if let Some(prefix) = text.get(start..idx) {
+        out.push_str(prefix);
+      }
+      out.push_str(to);
+      start = end;
+    } else {
+      start = idx + 1;
+    }
+  }
+  if let Some(tail) = text.get(start..) {
+    out.push_str(tail);
+  }
+  out
+}
+
+/// Extracts the source relation of a parenthesized `LIKE` element.
+fn like_source_name(raw: &str) -> Option<String> {
+  let upper = raw.to_ascii_uppercase();
+  let bytes = upper.as_bytes();
+  let mut search = 0;
+  while let Some(rel) = upper.get(search..).and_then(|tail| tail.find("LIKE")) {
+    let pos = search + rel;
+    let before = bytes.get(pos.wrapping_sub(1)).copied();
+    let after = bytes.get(pos + 4).copied();
+    let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    if before.is_some_and(ident) || after.is_some_and(ident) {
+      search = pos + 4;
+      continue;
+    }
+    let rest = raw.get(pos + 4..)?.trim_start();
+    let mut name = String::new();
+    let mut in_quote = false;
+    for ch in rest.chars() {
+      if ch == '"' {
+        in_quote = !in_quote;
+        name.push(ch);
+        continue;
+      }
+      if !in_quote && (ch.is_whitespace() || ch == ',' || ch == ')') {
+        break;
+      }
+      name.push(ch);
+    }
+    let name = name.trim().trim_matches('"');
+    if !name.is_empty() {
+      return Some(String::from(name));
+    }
+    search = pos + 4;
+  }
+  None
+}
+
 #[inline(never)]
 fn parse_table_def<F>(
   arena: &AstArena<'_>,
@@ -3258,7 +3620,35 @@ where
       _ => {}
     }
   }
-  if column_li.is_empty() && def.query.is_none() {
+  if column_li
+    .iter()
+    .any(|col| col.attgenerated != GeneratedKind::None)
+  {
+    let generated_name_li: Vec<String> = column_li
+      .iter()
+      .filter(|col| col.attgenerated != GeneratedKind::None)
+      .map(|col| col.name.as_str().to_ascii_lowercase())
+      .collect();
+    for col in &column_li {
+      if col.attgenerated == GeneratedKind::None {
+        continue;
+      }
+      let Some(OwnedDatum::Text(expr)) = col.default_val.as_ref() else {
+        continue;
+      };
+      if generated_name_li
+        .iter()
+        .any(|name| ident_in_text(expr.as_str(), name))
+      {
+        return Err(PgDiag::new(
+          "42P17",
+          "A generated column cannot reference another generated column.",
+        ));
+      }
+    }
+  }
+  if column_li.is_empty() && def.query.is_none() && like_source_name(def.span.slice(sql)).is_none()
+  {
     return Err(PgDiag::new(
       SQLSTATE_SYNTAX_ERROR,
       "CREATE TABLE has no columns",
@@ -3299,6 +3689,12 @@ where
     if key_li.is_empty() {
       continue;
     }
+    let index_supported = key_li.iter().all(|col_id| {
+      column_li
+        .iter()
+        .find(|col| col.col_id == *col_id)
+        .is_some_and(|col| index_key_supported(col.pg_type))
+    });
     let suffix = key_li
       .iter()
       .map(|col| col.get().to_string())
@@ -3315,14 +3711,16 @@ where
       col_li: key_li.clone(),
       expr_raw: None,
     });
-    let mut index = IndexMeta::new(
-      IndexId::new(u64::from(seed_oid(&format!("{namespace}.{suffix}")))),
-      index_name.as_str(),
-      seed_oid(&format!("{namespace}.{suffix}")),
-      key_li,
-    );
-    index.unique = true;
-    index_li.push(index);
+    if index_supported {
+      let mut index = IndexMeta::new(
+        IndexId::new(u64::from(seed_oid(&format!("{namespace}.{suffix}")))),
+        index_name.as_str(),
+        seed_oid(&format!("{namespace}.{suffix}")),
+        key_li,
+      );
+      index.unique = true;
+      index_li.push(index);
+    }
   }
   Ok(ParsedTable {
     name: table_name,

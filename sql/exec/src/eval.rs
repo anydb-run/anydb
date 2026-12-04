@@ -8,9 +8,7 @@
 use core::{cell::RefCell, fmt, future::Future, str::FromStr};
 use std::rc::Rc;
 
-use anydb_base::{
-  Datum, Error as AnyDbBaseError, OwnedDatum, PgNumeric, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlType,
-};
+use anydb_base::{Datum, OwnedDatum, PgNumeric, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlType};
 use anydb_expr::{
   EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, RegexStore, cast_datum, eval_row,
 };
@@ -1005,9 +1003,13 @@ fn datum_bool_opt(datum: &OwnedDatum) -> Result<Option<bool>> {
       Datum::Int2(v) => Ok(Some(v != 0)),
       Datum::Int4(v) => Ok(Some(v != 0)),
       Datum::Int8(v) => Ok(Some(v != 0)),
-      _ => Err(Error::Base(AnyDbBaseError::NumericInvalid(
-        "predicate is not boolean",
-      ))),
+      _ => {
+        let ty = other.as_datum().sql_type().map_or("unknown", SqlType::name);
+        Err(Error::SysView {
+          sqlstate: "42804",
+          message: format!("argument of AND must be type boolean, not type {ty}"),
+        })
+      }
     },
   }
 }
@@ -1342,9 +1344,13 @@ pub fn eval_bool_env<'a, P: SysViewHostSpi>(
       Datum::Int2(value) => Ok(Some(value != 0)),
       Datum::Int4(value) => Ok(Some(value != 0)),
       Datum::Int8(value) => Ok(Some(value != 0)),
-      _ => Err(Error::Base(AnyDbBaseError::NumericInvalid(
-        "predicate is not boolean",
-      ))),
+      _ => {
+        let ty = other.as_datum().sql_type().map_or("unknown", SqlType::name);
+        Err(Error::SysView {
+          sqlstate: "42804",
+          message: format!("argument of AND must be type boolean, not type {ty}"),
+        })
+      }
     },
   }
 }

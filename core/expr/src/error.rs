@@ -15,6 +15,8 @@ pub const SQLSTATE_INVALID_TEXT_REPRESENTATION: &str = "22P02";
 pub const SQLSTATE_INVALID_PARAMETER_VALUE: &str = "22023";
 /// `datatype_mismatch`.
 pub const SQLSTATE_DATATYPE_MISMATCH: &str = "42804";
+/// `undefined_function`.
+pub const SQLSTATE_UNDEFINED_FUNCTION: &str = "42883";
 /// `invalid_regular_expression`.
 pub const SQLSTATE_INVALID_REGULAR_EXPRESSION: &str = "2201B";
 /// `invalid_datetime_format`.
@@ -39,6 +41,26 @@ pub enum Error {
   /// A numeric literal or operation produced no valid value.
   #[error("invalid numeric value: {0}")]
   NumericInvalid(&'static str),
+
+  /// Text does not parse as the requested SQL type.
+  #[error("invalid input syntax for type {ty}: \"{value}\"")]
+  InvalidText {
+    /// Target PostgreSQL type name.
+    ty: &'static str,
+    /// Rejected input text.
+    value: String,
+  },
+
+  /// No operator overload accepts the two operand types.
+  #[error("operator does not exist: {left} {op} {right}")]
+  MissingOperator {
+    /// Left operand type name.
+    left: &'static str,
+    /// Operator spelling.
+    op: &'static str,
+    /// Right operand type name.
+    right: &'static str,
+  },
 
   /// Two operands carry incompatible types.
   #[error("datatype mismatch: expected {expected}, got {actual}")]
@@ -128,7 +150,8 @@ impl Error {
     match self {
       Self::NumericOutOfRange(_) => SQLSTATE_NUMERIC_OUT_OF_RANGE,
       Self::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
-      Self::NumericInvalid(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
+      Self::NumericInvalid(_) | Self::InvalidText { .. } => SQLSTATE_INVALID_TEXT_REPRESENTATION,
+      Self::MissingOperator { .. } => SQLSTATE_UNDEFINED_FUNCTION,
       Self::TypeMismatch { .. } | Self::InvalidCast { .. } => SQLSTATE_DATATYPE_MISMATCH,
       Self::BadExprId(_) | Self::BadColumn(_) | Self::BadParam(_) | Self::ArgLen { .. } => {
         SQLSTATE_INVALID_PARAMETER_VALUE

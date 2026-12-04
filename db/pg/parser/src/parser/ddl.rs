@@ -971,14 +971,14 @@ impl<'a> Parser<'a> {
       if self.tag() == Tag::LParen {
         self.skip_balanced_paren()?;
       }
-      if self.eat_kw(word::WHERE)? {
-        self.skip_balanced_paren()?;
-      }
       if self.eat_word(word::INCLUDE)? {
         self.skip_balanced_paren()?;
       }
       if self.eat_word(word::WITH)? && self.tag() == Tag::LParen {
         self.skip_balanced_paren()?;
+      }
+      if self.eat_kw(word::WHERE)? {
+        let _ = self.parse_expr()?;
       }
       self.skip_constraint_attribute()?;
       Constraint::Generic

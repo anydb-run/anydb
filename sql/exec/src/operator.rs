@@ -53,6 +53,8 @@ const GRACE_PART_CNT: u16 = 16;
 const GRACE_NULL_PART: u16 = GRACE_PART_CNT;
 /// Merge fan-in of the external sort.
 const MERGE_FAN_IN: usize = 2;
+/// Upper bound on top-N heap slots preallocated from a query `LIMIT`.
+const TOP_PREALLOC_MAX: usize = 1_024;
 
 /// Synchronous metadata shared by every physical operator.
 #[enum_dispatch]
@@ -913,7 +915,10 @@ impl SortedExec {
   ) -> Result<()> {
     if let Some(limit) = self.limit {
       let key_li: Rc<[SortKeySpec]> = Rc::from(self.key_li.as_slice());
-      let mut top: BinaryHeap<TopItem> = BinaryHeap::with_capacity(limit.saturating_add(1));
+      // A query may ask for an enormous LIMIT; preallocating that many heap
+      // slots overflows the allocator, while the heap still grows on demand.
+      let mut top: BinaryHeap<TopItem> =
+        BinaryHeap::with_capacity(limit.min(TOP_PREALLOC_MAX).saturating_add(1));
       while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
         ctx.checkpoint().await?;
         for row in chunk.into_row_li() {

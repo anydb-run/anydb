@@ -843,6 +843,58 @@ fn static_sqlstate(code: &str) -> &'static str {
   }
 }
 
+/// Builds a system function host from session parts, without a `BridgeCtx`.
+///
+/// PL/pgSQL, trigger and check evaluation call this so `current_database()`,
+/// `pg_backend_pid()` and other session functions work without a live
+/// transaction bridge.
+pub(crate) fn build_sys_host_for_parts(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  catalog: &EmbedCatalog,
+  guc: &HashMap<String, String>,
+  backend_pid: i32,
+) -> Rc<PgHost> {
+  let source = build_snapshot_source(engine, auth, catalog);
+  let sys_auth = AnyDbSysviewSessionAuth::database_scoped(
+    auth.tenant_id,
+    auth.db_id,
+    auth.role_id,
+    auth.db_name.as_str(),
+    auth.tenant_name.as_str(),
+    auth.role_name.as_str(),
+  )
+  .with_scope(auth.scope)
+  .with_superuser(auth.is_superuser);
+  let mut sys_ctx = SysContext::new(sys_auth, now_sec(), backend_pid);
+  for (key, value) in guc {
+    if let Some(entry) = sys_ctx
+      .setting_li
+      .iter_mut()
+      .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+    {
+      entry.1 = value.clone();
+    } else {
+      sys_ctx.setting_li.push((key.clone(), value.clone()));
+    }
+  }
+  let sys_ctx = sys_ctx
+    .with_usage(UsageSnapshot::default())
+    .with_advisory(Rc::clone(&engine.advisory));
+  let reg_guc = Rc::clone(&engine.plugin_reg);
+  let host_guc = Rc::clone(&engine.plugin_host);
+  let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
+    let mut reg = reg_guc.borrow_mut();
+    reg.set_guc(name, value);
+    host_guc.sync_guc_to_abi(name, value, &mut reg);
+  });
+  let plugin_reg = build_plugin_reg_for_query(engine, None);
+  let host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
+    .with_plugin_reg(plugin_reg)
+    .with_guc_cb(guc_cb);
+  Rc::new(host)
+}
+
 fn build_sys_host_with_pl(
   ctx: &BridgeCtx<'_>,
   spi_cb: Option<SpiExecFn>,
@@ -3873,6 +3925,11 @@ pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) ->
       .iter()
       .find(|(id, _)| *id == cid)
       .map_or(&OwnedDatum::Null, |(_, v)| v);
+    if val.is_null() {
+      // A NULL key part cannot form a clustered handle; let the caller use a
+      // synthetic handle so NOT NULL validation reports the real error.
+      return None;
+    }
     encode_pk_col_bytes(val, col_ty, &mut buf)?;
   }
   if buf.len() == 8 {

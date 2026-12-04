@@ -14,7 +14,9 @@ use std::{env::var, path::PathBuf, rc::Rc};
 
 use anydb::{
   AnyDbInstance, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, EngineCtx,
-  instance::{DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, InvalidationRx},
+  instance::{
+    DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE, InvalidationRx,
+  },
   run_slot_coordinator_until, slot_coordinator_channel,
 };
 use anydb_base::UsageSlice;
@@ -160,13 +162,19 @@ pub(crate) fn topology_until_with_plugins(
         };
         engine.set_invalidation_tx(src_tx);
         if worker_cfg.engine.is_mock() {
-          let _ = engine
+          let (tenant, _, role) = engine
             .seed(
               DEFAULT_TENANT,
               DEFAULT_DATABASE,
               DEFAULT_ROLE,
               worker_cfg.engine.default_tenant_timeout,
             )
+            .await
+            .map_err(|err| err.to_string())?;
+          // SQLancer's Postgres provider always enters through `/test` before
+          // creating its per-run `databaseN`.
+          engine
+            .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
             .await
             .map_err(|err| err.to_string())?;
           seed_mock_password(&engine)

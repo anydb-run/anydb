@@ -54,6 +54,7 @@ use itoa::Buffer as ItoaBuffer;
 use crate::{
   pl_host::PlSessionHost,
   sql::{
+    dml::coerce_for_column,
     resolve_type_and_elem,
     util::{parse_dollar_tag, split_top_level},
   },
@@ -1892,6 +1893,9 @@ pub(crate) fn recompute_generated_with_host(
     let val = host
       .eval_row_expr(meta, expr_sql.as_str(), None, Some(row))
       .map_err(|err| Tier2Error(err.to_string()))?;
+    // The expression result must match the declared column type before the
+    // row is encoded; otherwise a wider literal produces an undecodable cell.
+    let val = coerce_for_column(col, val).map_err(|err| Tier2Error(err.message.clone()))?;
     if let Some(slot) = row.val_li.get_mut(idx) {
       *slot = val;
     }

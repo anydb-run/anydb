@@ -21,9 +21,9 @@ use crate::{
   error::{Error, Result},
   key::{
     FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, db_key, db_tenant_prefix, embed_meta_key,
-    gc_lease_key, is_user_oid, obj_db_prefix, obj_key, oid_key, oid_value, parse_role_member_key,
-    role_key, role_member_key, role_member_tenant_prefix, role_name_key, role_row_prefix,
-    tenant_key, tenant_prefix,
+    gc_lease_key, is_user_oid, obj_db_prefix, obj_key, oid_db_prefix, oid_key, oid_value,
+    parse_role_member_key, role_key, role_member_key, role_member_tenant_prefix, role_name_key,
+    role_row_prefix, schema_db_prefix, tenant_key, tenant_prefix,
   },
   model::{DatabaseMeta, GcLease, RoleMemberMeta, RoleMeta, TableKey, TableMeta, TenantMeta},
 };
@@ -372,6 +372,27 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<Option<DatabaseMeta>> {
     let raw = self.get_raw(&db_key(tenant_id.get(), db_id.get())).await?;
     raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()
+  }
+
+  /// Deletes one database descriptor plus every schema, object and reverse-OID
+  /// row that belongs to it.
+  ///
+  /// The delete is one transaction so a concurrent reader never observes a
+  /// database without its namespace rows. Physical user-table ranges are
+  /// reclaimed separately through the GC queue.
+  pub async fn delete_database(&self, tenant_id: TenantId, db_id: DatabaseId) -> Result<()> {
+    let mut key_li = vec![db_key(tenant_id.get(), db_id.get())];
+    for begin in [
+      schema_db_prefix(tenant_id.get(), db_id.get()),
+      obj_db_prefix(tenant_id.get(), db_id.get()),
+      oid_db_prefix(tenant_id.get(), db_id.get()),
+    ] {
+      let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+      for (key, _) in self.scan_raw(begin, end).await? {
+        key_li.push(key);
+      }
+    }
+    self.delete_raw_li(&key_li).await
   }
 
   /// Publishes one tenant descriptor.

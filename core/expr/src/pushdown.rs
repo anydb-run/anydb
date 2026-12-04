@@ -727,9 +727,10 @@ fn binary_info(op: BinaryOp, left: NodeInfo, right: NodeInfo) -> NodeInfo {
       };
       (policy, Some(SqlType::Bool), None)
     }
-    BinaryOp::LikeInsensitive | BinaryOp::RegexMatch | BinaryOp::RegexMatchInsensitive => {
-      (TiKvPushdownPolicy::LocalOnly, Some(SqlType::Bool), None)
-    }
+    BinaryOp::LikeInsensitive
+    | BinaryOp::SimilarTo
+    | BinaryOp::RegexMatch
+    | BinaryOp::RegexMatchInsensitive => (TiKvPushdownPolicy::LocalOnly, Some(SqlType::Bool), None),
     BinaryOp::Concat => {
       let policy = if comparison_class(left.kind) == Some(COMPARE_TEXT)
         && comparison_class(right.kind) == Some(COMPARE_TEXT)

@@ -1363,7 +1363,7 @@ fn binary_sig(op: BinaryOp, kind: Kind) -> KvResult<ScalarFuncSig> {
     BinaryOp::Ge => cmp_sig(kind, CmpOp::Ge),
     BinaryOp::Like => ScalarFuncSig::LikeSig,
     BinaryOp::LikeInsensitive => ScalarFuncSig::IlikeSig,
-    BinaryOp::RegexMatch | BinaryOp::RegexMatchInsensitive => {
+    BinaryOp::SimilarTo | BinaryOp::RegexMatch | BinaryOp::RegexMatchInsensitive => {
       return Err(KvError::Coprocessor("regex pushdown is unsupported"));
     }
   })

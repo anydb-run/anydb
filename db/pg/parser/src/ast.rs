@@ -275,6 +275,13 @@ impl<'a> AstArena<'a> {
     }
   }
 
+  /// Replaces the span of one expression node.
+  pub fn set_expr_span(&mut self, id: ExprAstId, span: Span) {
+    if let Some(Node::Expr(expr)) = self.node_li.get_mut(id.0 as usize) {
+      expr.set_span(span);
+    }
+  }
+
   /// Borrows a statement node.
   ///
   /// # Panics
@@ -691,6 +698,41 @@ impl Expr<'_> {
       | Self::Collate { span, .. }
       | Self::AtTimeZone { span, .. }
       | Self::Default { span } => *span,
+    }
+  }
+
+  /// Replaces the source span, used when a parenthesized expression is
+  /// returned as-is and its outer parentheses must stay visible to callers
+  /// that reconstruct SQL from spans.
+  pub fn set_span(&mut self, new_span: Span) {
+    match self {
+      Self::ColumnRef { span, .. }
+      | Self::Literal { span, .. }
+      | Self::Param { span, .. }
+      | Self::NamedParam { span, .. }
+      | Self::Unary { span, .. }
+      | Self::Binary { span, .. }
+      | Self::IsNull { span, .. }
+      | Self::IsBool { span, .. }
+      | Self::IsDistinct { span, .. }
+      | Self::Between { span, .. }
+      | Self::InList { span, .. }
+      | Self::IsPredicate { span, .. }
+      | Self::InSubquery { span, .. }
+      | Self::Like { span, .. }
+      | Self::Similar { span, .. }
+      | Self::Cast { span, .. }
+      | Self::Subscript { span, .. }
+      | Self::Field { span, .. }
+      | Self::Func { span, .. }
+      | Self::Case { span, .. }
+      | Self::Array { span, .. }
+      | Self::Row { span, .. }
+      | Self::Subquery { span, .. }
+      | Self::Exists { span, .. }
+      | Self::Collate { span, .. }
+      | Self::AtTimeZone { span, .. }
+      | Self::Default { span } => *span = new_span,
     }
   }
 }

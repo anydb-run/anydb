@@ -6,11 +6,14 @@
 //! flushes surviving mutations back cleanly when the routine finishes.
 
 use core::{cmp::Ordering, mem::take};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, rc::Rc};
 
 use anydb_base::{ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SqlType, TableId, TenantId};
 use anydb_catalog::{ConstraintKind, TableMeta};
-use anydb_exec::{DataRow, SlotValue, cmp_datum, eval_expr, predicate_holds};
+use anydb_exec::{
+  DataRow, EvalEnv, EvalScratch, SlotValue, cmp_datum, dialect_policy, eval_expr,
+  eval_expr_with_env, predicate_holds,
+};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{
@@ -30,7 +33,7 @@ use crate::{
   engine::{DEFAULT_SCHEMA_ID, EmbedCatalog},
   sql::{
     exec_bridge::{
-      datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
+      PgHost, datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
       jsonb_object_key_li,
     },
     util::split_sql_statements,
@@ -76,6 +79,7 @@ pub(crate) struct PlSessionHost {
   savepoint_li: Vec<usize>,
   plan_li: Vec<PlanIr>,
   plan_cache: HashMap<String, u32>,
+  sys_host: Option<Rc<PgHost>>,
   pub notice_li: Vec<(NoticeLevel, String)>,
   pub txn_commit: bool,
   pub txn_rollback: bool,
@@ -116,11 +120,19 @@ impl PlSessionHost {
       savepoint_li: Vec::new(),
       plan_li: Vec::new(),
       plan_cache: HashMap::new(),
+      sys_host: None,
       notice_li: Vec::new(),
       txn_commit: false,
       txn_rollback: false,
       sql_call_depth: 0,
     }
+  }
+
+  /// Attaches the session system-function host.
+  #[must_use]
+  pub fn with_sys_host(mut self, sys_host: Option<Rc<PgHost>>) -> Self {
+    self.sys_host = sys_host;
+    self
   }
 
   /// Session-bound host backed by `catalog` and preloaded mutable tables.
@@ -140,6 +152,7 @@ impl PlSessionHost {
       savepoint_li: Vec::new(),
       plan_li: Vec::new(),
       plan_cache: HashMap::new(),
+      sys_host: None,
       notice_li: Vec::new(),
       txn_commit: false,
       txn_rollback: false,
@@ -210,11 +223,21 @@ impl PlSessionHost {
     let mut from_li = Vec::new();
     if let Some(img) = new {
       cte_li.push(format!("new AS ({})", select_row_sql(meta, img)));
-      from_li.push("new");
+      // `CHECK (table.column)` is valid PostgreSQL, so expose the new row under
+      // the checked table's own name. Trigger expressions keep the `new` alias
+      // they were written against.
+      if old.is_none()
+        && word_in_text(expr_sql, meta.name.as_str())
+        && !word_in_text(expr_sql, "new")
+      {
+        from_li.push(format!("new AS \"{}\"", meta.name.as_str()));
+      } else {
+        from_li.push(String::from("new"));
+      }
     }
     if let Some(img) = old {
       cte_li.push(format!("old AS ({})", select_row_sql(meta, img)));
-      from_li.push("old");
+      from_li.push(String::from("old"));
     }
     let query = if cte_li.is_empty() {
       format!("SELECT ({expr_sql})")
@@ -813,6 +836,15 @@ impl PlSessionHost {
     slot: &SlotValue,
   ) -> PlResult<OwnedDatum> {
     if !expr_has_ext_func(plan, expr) {
+      if let Some(host) = self.sys_host.clone() {
+        let mut scratch = EvalScratch::new(plan);
+        let env = EvalEnv {
+          host: Some(host.as_ref()),
+          policy: dialect_policy::<anydb_sql_dialect::PgDialect>(),
+        };
+        return eval_expr_with_env(plan, expr, row, slot, &mut scratch, env)
+          .map_err(|err| PlError::raise("22000", err.to_string()));
+      }
       return eval_expr(plan, expr, row, slot)
         .map_err(|err| PlError::raise("22000", err.to_string()));
     }
@@ -1451,6 +1483,28 @@ fn datum_to_i64(datum: &OwnedDatum) -> Option<i64> {
 }
 
 /// Renders a row image as a single typed `SELECT ...` projection (`WITH new AS (...)`).
+/// Whether `text` contains `word` as a whole identifier, case-insensitively.
+fn word_in_text(text: &str, word: &str) -> bool {
+  if word.is_empty() {
+    return false;
+  }
+  let text = text.to_ascii_lowercase();
+  let bytes = text.as_bytes();
+  let mut start = 0;
+  while let Some(pos) = text.get(start..).and_then(|tail| tail.find(word)) {
+    let idx = start + pos;
+    let end = idx + word.len();
+    let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let before = idx == 0 || !ident(bytes.get(idx - 1).copied().unwrap_or(b' '));
+    let after = end == bytes.len() || !ident(bytes.get(end).copied().unwrap_or(b' '));
+    if before && after {
+      return true;
+    }
+    start = idx + 1;
+  }
+  false
+}
+
 fn select_row_sql(meta: &TableMeta, img: &RowImage) -> String {
   let mut part_li = Vec::new();
   for (idx, col) in meta.column_li.iter().enumerate() {

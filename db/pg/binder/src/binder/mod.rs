@@ -496,6 +496,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     } else {
       None
     };
+    let mut qualifier_seen = false;
     for scope in self.scope_li.iter().rev() {
       let mut hit_li = Vec::new();
       if let Some(qualifier) = qualifier {
@@ -503,6 +504,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
           if relation.alias != qualifier && relation.table_name.as_deref() != Some(qualifier) {
             continue;
           }
+          qualifier_seen = true;
           let start = relation.col_start as usize;
           let end = start.saturating_add(relation.col_len as usize);
           for col in scope.col_li.get(start..end).unwrap_or(&[]) {
@@ -539,6 +541,13 @@ impl<'c, C: CatalogView> Binder<'c, C> {
           });
         }
       }
+    }
+    if let Some(qualifier) = qualifier
+      && !qualifier_seen
+    {
+      return Err(Error::MissingFromEntry {
+        table: String::from(qualifier),
+      });
     }
     Err(Error::UndefinedColumn {
       name: String::from(col_name),

@@ -1106,6 +1106,12 @@ pub struct PgAmRow {
 /// Access methods exposed to clients.
 pub static AM_LI: &[PgAmRow] = &[
   PgAmRow {
+    oid: 2,
+    name: "heap",
+    handler: 3,
+    kind: 't',
+  },
+  PgAmRow {
     oid: 403,
     name: "btree",
     handler: 330,

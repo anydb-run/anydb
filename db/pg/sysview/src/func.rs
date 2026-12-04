@@ -139,7 +139,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       "pg_is_in_recovery" => Ok(FuncValue::Bool(false)),
       "pg_is_wal_replay_paused" => Ok(FuncValue::Bool(false)),
       "pg_is_other_temp_schema" => {
-        if matches!(arg_li.first(), None | Some(FuncValue::Null)) {
+        if matches!(arg_li.first(), Some(FuncValue::Null)) {
           return Ok(FuncValue::Null);
         }
         Ok(FuncValue::Bool(false))

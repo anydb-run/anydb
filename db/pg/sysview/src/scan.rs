@@ -1589,6 +1589,7 @@ fn is_table_catalog(kind: CatalogKind) -> bool {
     kind,
     CatalogKind::Attribute
       | CatalogKind::Index
+      | CatalogKind::Indexes
       | CatalogKind::Constraint
       | CatalogKind::AttrDef
       | CatalogKind::TableView
@@ -2500,6 +2501,31 @@ fn table_row_as<S: MetaSource>(
     CatalogKind::Class => (inner == 0).then(|| (class_row(table), 1)),
     CatalogKind::Attribute => attribute_row(row_ctx.source, row_ctx.scope, table, inner),
     CatalogKind::Index => index_row(table, inner, row_ctx.oid_map),
+    CatalogKind::Indexes => {
+      let idx_li = effective_index_li(table, row_ctx.oid_map);
+      idx_li.get(inner).map(|(index, _)| {
+        let mut def = String::from(if index.unique {
+          "CREATE UNIQUE INDEX "
+        } else {
+          "CREATE INDEX "
+        });
+        def.push_str(index.name.as_str());
+        def.push_str(" ON ");
+        def.push_str(schema);
+        def.push('.');
+        def.push_str(table.meta.name.as_str());
+        (
+          vec![
+            Value::text(schema),
+            Value::text(table.meta.name.as_str()),
+            Value::text(index.name.as_str()),
+            Value::NULL,
+            Value::text(def),
+          ],
+          inner + 1,
+        )
+      })
+    }
     CatalogKind::Constraint => {
       constraint_row(row_ctx.source, row_ctx.scope, table, inner, row_ctx.oid_map)
     }

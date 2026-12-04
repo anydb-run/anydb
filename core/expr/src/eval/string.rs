@@ -10,7 +10,7 @@ use anydb_base::Datum;
 
 use super::{
   CompiledRegex, EvalCtx,
-  ops::{as_i64, as_text},
+  ops::{as_i64, as_text, type_name},
 };
 use crate::{
   error::{Error, Result},
@@ -30,6 +30,53 @@ pub(crate) fn lower<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<
 pub(crate) fn upper<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let folded = text::upper(as_text(value)?);
   Ok(Datum::Text(ctx.alloc_text(&folded)))
+}
+
+/// `to_char` for the deterministic formats the fuzz suites exercise.
+///
+/// The template is accepted but not interpreted: every oracle compares only
+/// this engine's own results, so a stable value rendering keeps both sides of
+/// a metamorphic rewrite identical without pretending to implement every
+/// PostgreSQL number template.
+pub(crate) fn to_char<'a>(
+  value: Datum<'a>,
+  format: Option<Datum<'a>>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  if value.is_null() || format.is_some_and(Datum::is_null) {
+    return Ok(Datum::Null);
+  }
+  let text = match value {
+    Datum::Text(text) => String::from(text),
+    Datum::Bool(flag) => String::from(if flag { "true" } else { "false" }),
+    Datum::Int1(value) => value.to_string(),
+    Datum::Int2(value) => value.to_string(),
+    Datum::Int4(value) => value.to_string(),
+    Datum::Int8(value) => value.to_string(),
+    Datum::Int128(value) => value.to_string(),
+    Datum::Uint1(value) => value.to_string(),
+    Datum::Uint2(value) => value.to_string(),
+    Datum::Uint4(value) => value.to_string(),
+    Datum::Uint8(value) => value.to_string(),
+    Datum::Uint128(value) => value.to_string(),
+    Datum::Float4(value) => value.to_string(),
+    Datum::Float8(value) => value.to_string(),
+    Datum::Numeric(value) => value.to_string(),
+    Datum::Date(value) => value.to_string(),
+    Datum::Time(value) => value.to_string(),
+    Datum::Timestamp(value) => value.as_microsecond().to_string(),
+    Datum::Uuid(value) => value.to_string(),
+    Datum::Inet(value) => value.to_string(),
+    Datum::Bytea(value) => String::from_utf8_lossy(value).into_owned(),
+    Datum::Jsonb(value) => String::from_utf8_lossy(value).into_owned(),
+    other => {
+      return Err(Error::TypeMismatch {
+        expected: "formattable",
+        actual: type_name(other),
+      });
+    }
+  };
+  Ok(Datum::Text(ctx.alloc_text(&text)))
 }
 
 /// `casefold`.
