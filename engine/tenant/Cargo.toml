@@ -1,7 +1,7 @@
 [package]
 name = "anydb_tenant"
-description = "anydb_tenant"
-keywords = ["anydb"]
+description = "Multi-tenant sys-plane metadata, multi-protocol credentials and O(1) login/cap plane"
+keywords = ["anydb", "tenant", "authentication", "multi-tenant", "thread-per-core"]
 categories = ["database"]
 version.workspace = true
 edition.workspace = true
@@ -14,4 +14,13 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_engine_spi.workspace = true
+anydb_tuple.workspace = true
+hipstr = "0.8.2"
+ihash = "0.2.4"
 thiserror = "2.0.21"
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock"] }

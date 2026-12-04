@@ -857,6 +857,13 @@ dependencies = [
 name = "anydb_tenant"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_catalog",
+ "anydb_engine_spi",
+ "anydb_tuple",
+ "hio",
+ "hipstr",
+ "ihash",
  "thiserror 2.0.21",
 ]
 

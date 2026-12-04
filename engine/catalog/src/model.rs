@@ -390,6 +390,116 @@ impl IndexMeta {
   }
 }
 
+/// PostgreSQL-only facts carried in the optional `FORMAT_V7` trailer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PgTableExt {
+  /// Raw `pg_class.reloptions` bytes.
+  pub reloption_raw: Vec<u8>,
+  /// `pg_class.reltoastrelid`.
+  pub toast_rel_id: u32,
+}
+
+/// MariaDB-only facts carried in the optional `FORMAT_V7` trailer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MariaDbTableExt {
+  /// Storage engine name such as `InnoDB` or `Aria`.
+  pub engine: LocalHipStr<'static>,
+  /// `ROW_FORMAT` discriminant.
+  pub row_format: u8,
+  /// Table-level character set.
+  pub charset: LocalHipStr<'static>,
+  /// Table-level collation.
+  pub collate: LocalHipStr<'static>,
+}
+
+/// Oracle-only facts carried in the optional `FORMAT_V7` trailer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OracleTableExt {
+  /// Target tablespace name.
+  pub tablespace: LocalHipStr<'static>,
+  /// Pluggable database owning the table.
+  pub pdb_id: u64,
+  /// Whether table compression is enabled.
+  pub compress: bool,
+  /// Requested parallel degree.
+  pub parallel_degree: u16,
+}
+
+/// One optional dialect extension record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableExt {
+  /// PostgreSQL-specific table facts.
+  Pg(PgTableExt),
+  /// MariaDB-specific table facts.
+  MariaDb(MariaDbTableExt),
+  /// Oracle-specific table facts.
+  Oracle(OracleTableExt),
+}
+
+/// Ordered list of optional dialect extension records.
+///
+/// An empty list encodes the extension-capable `FORMAT_V6` body without a
+/// trailer; any record switches the value to `FORMAT_V7`. The fixed Mode A/B
+/// body is never widened by dialect-specific fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableExtList {
+  /// Extension records, in write order.
+  pub ext_li: Vec<TableExt>,
+}
+
+impl TableExtList {
+  /// Builds a list from the supplied records.
+  #[inline]
+  pub fn new(ext_li: Vec<TableExt>) -> Self {
+    Self { ext_li }
+  }
+
+  /// Number of extension records.
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.ext_li.len()
+  }
+
+  /// Whether no extension is present.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.ext_li.is_empty()
+  }
+
+  /// Appends one extension record.
+  #[inline]
+  pub fn push(&mut self, ext: TableExt) {
+    self.ext_li.push(ext);
+  }
+
+  /// Borrows the PostgreSQL extension, if present.
+  #[inline]
+  pub fn pg(&self) -> Option<&PgTableExt> {
+    self.ext_li.iter().find_map(|ext| match ext {
+      TableExt::Pg(pg) => Some(pg),
+      _ => None,
+    })
+  }
+
+  /// Borrows the MariaDB extension, if present.
+  #[inline]
+  pub fn maria_db(&self) -> Option<&MariaDbTableExt> {
+    self.ext_li.iter().find_map(|ext| match ext {
+      TableExt::MariaDb(mdb) => Some(mdb),
+      _ => None,
+    })
+  }
+
+  /// Borrows the Oracle extension, if present.
+  #[inline]
+  pub fn oracle(&self) -> Option<&OracleTableExt> {
+    self.ext_li.iter().find_map(|ext| match ext {
+      TableExt::Oracle(oracle) => Some(oracle),
+      _ => None,
+    })
+  }
+}
+
 /// One `pg_class` table row and its physical placement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableMeta {
@@ -464,13 +574,30 @@ impl TableMeta {
   }
 
   /// Encodes the full descriptor behind the fixed object header.
+  ///
+  /// The value is written in `FORMAT_V5`, the most widely readable fixed body.
+  /// Use [`Self::encode_with_ext`] to opt into the extension-capable formats.
   pub fn encode(&self, catalog_epoch: u64) -> Result<Vec<u8>> {
     codec::encode_table_meta(self, catalog_epoch)
   }
 
-  /// Decodes a full descriptor.
+  /// Encodes the descriptor in `FORMAT_V6` with an empty trailer, or
+  /// `FORMAT_V7` once at least one dialect extension is present.
+  ///
+  /// The fixed header and body stay byte-for-byte identical to [`Self::encode`];
+  /// only the format byte changes and the TLV records are appended.
+  pub fn encode_with_ext(&self, catalog_epoch: u64, ext_li: &TableExtList) -> Result<Vec<u8>> {
+    codec::encode_table_meta_with_ext(self, catalog_epoch, ext_li)
+  }
+
+  /// Decodes a full descriptor, ignoring any optional dialect extension.
   pub fn decode(raw: &[u8]) -> Result<Self> {
     codec::decode_table_meta(raw)
+  }
+
+  /// Decodes a full descriptor and its optional dialect extensions.
+  pub fn decode_with_ext(raw: &[u8]) -> Result<(Self, TableExtList)> {
+    codec::decode_table_meta_ext(raw)
   }
 }
 

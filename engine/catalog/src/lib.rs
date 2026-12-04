@@ -40,6 +40,7 @@ pub use key::{
 };
 pub use model::{
   ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, GC_LEASE_LEN, GcLease, GeneratedKind,
-  IndexKeyAttr, IndexMeta, IndexState, OBJ_HEADER_LEN, ObjHeader, ReplicaIdentity, RoleMemberMeta,
-  RoleMeta, TableKey, TableMeta, TenantMeta,
+  IndexKeyAttr, IndexMeta, IndexState, MariaDbTableExt, OBJ_HEADER_LEN, ObjHeader, OracleTableExt,
+  PgTableExt, ReplicaIdentity, RoleMemberMeta, RoleMeta, TableExt, TableExtList, TableKey,
+  TableMeta, TenantMeta,
 };

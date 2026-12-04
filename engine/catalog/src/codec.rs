@@ -21,8 +21,8 @@ use crate::{
   error::{Error, Result},
   model::{
     ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, GeneratedKind, IndexKeyAttr,
-    IndexMeta, IndexState, OBJ_HEADER_LEN, ObjHeader, ReplicaIdentity, RoleMemberMeta, RoleMeta,
-    TableMeta, TenantMeta,
+    IndexMeta, IndexState, MariaDbTableExt, OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PgTableExt,
+    ReplicaIdentity, RoleMemberMeta, RoleMeta, TableExt, TableExtList, TableMeta, TenantMeta,
   },
 };
 
@@ -36,10 +36,23 @@ const FORMAT_V3: u8 = 3;
 const FORMAT_V4: u8 = 4;
 /// Table descriptor layout adding per-key collation and operator class metadata on indexes.
 const FORMAT_V5: u8 = 5;
+/// Table descriptor layout that freezes the fixed body and reserves the
+/// optional dialect TLV trailer.
+const FORMAT_V6: u8 = 6;
+/// Table descriptor layout appending optional dialect TLV records after the
+/// unchanged `FORMAT_V6` fixed body.
+const FORMAT_V7: u8 = 7;
 /// Body layout written by non-table metadata encoders.
 const FORMAT: u8 = FORMAT_V3;
 /// Encoded width of the [`TierPolicy`] trailer.
 const TIER_TRAILER_LEN: usize = 26;
+
+/// TLV tag of a [`PgTableExt`] record.
+const TAG_PG_TABLE_EXT: u16 = 1;
+/// TLV tag of a [`MariaDbTableExt`] record.
+const TAG_MARIADB_TABLE_EXT: u16 = 2;
+/// TLV tag of an [`OracleTableExt`] record.
+const TAG_ORACLE_TABLE_EXT: u16 = 3;
 
 /// Tag of one encoded [`OwnedDatum`].
 mod datum_tag {
@@ -87,6 +100,10 @@ impl Writer {
 
   fn u8(&mut self, value: u8) {
     self.buf.push(value);
+  }
+
+  fn u16(&mut self, value: u16) {
+    self.buf.extend_from_slice(&value.to_be_bytes());
   }
 
   fn u32(&mut self, value: u32) {
@@ -159,6 +176,13 @@ impl<'a> Reader<'a> {
     self.take(1)?.first().copied().ok_or(Error::CorruptValue)
   }
 
+  fn u16(&mut self) -> Result<u16> {
+    let raw = self.take(2)?;
+    let mut buf = [0_u8; 2];
+    buf.copy_from_slice(raw);
+    Ok(u16::from_be_bytes(buf))
+  }
+
   fn u32(&mut self) -> Result<u32> {
     let raw = self.take(4)?;
     let mut buf = [0_u8; 4];
@@ -219,15 +243,42 @@ impl<'a> Reader<'a> {
   }
 }
 
-/// Encodes one table descriptor, preserving the fixed object header.
+/// Encodes one table descriptor in the fixed `FORMAT_V5` layout.
+///
+/// The default path stays readable by every pre-`FORMAT_V6` core.
 pub(crate) fn encode_table_meta(meta: &TableMeta, catalog_epoch: u64) -> Result<Vec<u8>> {
+  encode_table_body(meta, catalog_epoch, FORMAT_V5, None)
+}
+
+/// Encodes one table descriptor in `FORMAT_V6` when no extension is present,
+/// or `FORMAT_V7` with the optional TLV trailer after the unchanged fixed body.
+pub(crate) fn encode_table_meta_with_ext(
+  meta: &TableMeta,
+  catalog_epoch: u64,
+  ext_li: &TableExtList,
+) -> Result<Vec<u8>> {
+  if ext_li.is_empty() {
+    encode_table_body(meta, catalog_epoch, FORMAT_V6, None)
+  } else {
+    encode_table_body(meta, catalog_epoch, FORMAT_V7, Some(ext_li))
+  }
+}
+
+/// Encodes the shared table body; only the leading format byte and the
+/// trailing TLV trailer depend on the version.
+fn encode_table_body(
+  meta: &TableMeta,
+  catalog_epoch: u64,
+  format: u8,
+  ext_li: Option<&TableExtList>,
+) -> Result<Vec<u8>> {
   let header = ObjHeader {
     table_version: meta.table_version,
     catalog_epoch,
   }
   .encode();
   let mut w = Writer::new(&header);
-  w.u8(FORMAT_V5);
+  w.u8(format);
   w.u64(meta.tenant_id.get());
   w.u64(meta.db_id.get());
   w.u64(meta.schema_id.get());
@@ -262,7 +313,83 @@ pub(crate) fn encode_table_meta(meta: &TableMeta, catalog_epoch: u64) -> Result<
   w.u8(u8::from(meta.rls));
   w.u8(u8::from(meta.force_rls));
   w.u64(meta.owner.get());
+  if let Some(ext_li) = ext_li {
+    encode_table_ext_li(&mut w, ext_li)?;
+  }
   Ok(w.buf)
+}
+
+/// Appends every optional dialect extension as one `tag || len || payload`
+/// TLV record. Unknown tags are skipped on read for forward compatibility.
+fn encode_table_ext_li(w: &mut Writer, ext_li: &TableExtList) -> Result<()> {
+  for ext in &ext_li.ext_li {
+    let mut payload = Writer::new(&[]);
+    let tag = match ext {
+      TableExt::Pg(pg) => {
+        payload.raw(&pg.reloption_raw)?;
+        payload.u32(pg.toast_rel_id);
+        TAG_PG_TABLE_EXT
+      }
+      TableExt::MariaDb(mdb) => {
+        payload.text(mdb.engine.as_str())?;
+        payload.u8(mdb.row_format);
+        payload.text(mdb.charset.as_str())?;
+        payload.text(mdb.collate.as_str())?;
+        TAG_MARIADB_TABLE_EXT
+      }
+      TableExt::Oracle(oracle) => {
+        payload.text(oracle.tablespace.as_str())?;
+        payload.u64(oracle.pdb_id);
+        payload.u8(u8::from(oracle.compress));
+        payload.u16(oracle.parallel_degree);
+        TAG_ORACLE_TABLE_EXT
+      }
+    };
+    w.u16(tag);
+    w.u32(u32::try_from(payload.buf.len()).map_err(|_| Error::CorruptValue)?);
+    w.buf.extend_from_slice(&payload.buf);
+  }
+  Ok(())
+}
+
+/// Decodes the optional TLV trailer until the end of the value.
+fn decode_table_ext_li(r: &mut Reader<'_>) -> Result<TableExtList> {
+  let mut ext_li = Vec::new();
+  while !r.is_empty() {
+    let tag = r.u16()?;
+    let len = usize::try_from(r.u32()?).map_err(|_| Error::CorruptValue)?;
+    let mut payload = Reader::new(r.take(len)?);
+    let ext = match tag {
+      TAG_PG_TABLE_EXT => {
+        let reloption_raw = payload.raw()?.to_vec();
+        let toast_rel_id = payload.u32()?;
+        TableExt::Pg(PgTableExt {
+          reloption_raw,
+          toast_rel_id,
+        })
+      }
+      TAG_MARIADB_TABLE_EXT => TableExt::MariaDb(MariaDbTableExt {
+        engine: payload.text()?,
+        row_format: payload.u8()?,
+        charset: payload.text()?,
+        collate: payload.text()?,
+      }),
+      TAG_ORACLE_TABLE_EXT => TableExt::Oracle(OracleTableExt {
+        tablespace: payload.text()?,
+        pdb_id: payload.u64()?,
+        compress: read_bool(&mut payload)?,
+        parallel_degree: payload.u16()?,
+      }),
+      // Unknown records stay readable so an older core can still decode a
+      // value written by a newer dialect-aware core.
+      _ => continue,
+    };
+    if !payload.is_empty() {
+      return Err(Error::CorruptValue);
+    }
+    ext_li.push(ext);
+  }
+  Ok(TableExtList { ext_li })
 }
 
 /// Appends the 26-byte tier trailer.
@@ -309,12 +436,23 @@ fn decode_tier(r: &mut Reader<'_>) -> Result<TierPolicy> {
   })
 }
 
-/// Decodes one table descriptor.
+/// Decodes one table descriptor, ignoring any optional dialect extension.
 pub(crate) fn decode_table_meta(raw: &[u8]) -> Result<TableMeta> {
+  Ok(decode_table_meta_inner(raw)?.0)
+}
+
+/// Decodes one table descriptor together with its optional dialect
+/// extensions. `FORMAT_V6` and older values yield an empty extension list.
+pub(crate) fn decode_table_meta_ext(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
+  decode_table_meta_inner(raw)
+}
+
+/// Decodes the fixed body plus the optional `FORMAT_V7` TLV trailer.
+fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   let header = ObjHeader::decode(raw)?;
   let mut r = Reader::new(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?);
   let format = r.u8()?;
-  if !(FORMAT_V1..=FORMAT_V5).contains(&format) {
+  if !(FORMAT_V1..=FORMAT_V7).contains(&format) {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);
@@ -365,10 +503,14 @@ pub(crate) fn decode_table_meta(raw: &[u8]) -> Result<TableMeta> {
   } else {
     (false, false, RoleId::new(0))
   };
-  if !r.is_empty() {
+  let ext_li = if format >= FORMAT_V7 {
+    decode_table_ext_li(&mut r)?
+  } else if !r.is_empty() {
     return Err(Error::CorruptValue);
-  }
-  Ok(TableMeta {
+  } else {
+    TableExtList::default()
+  };
+  let meta = TableMeta {
     tenant_id,
     db_id,
     schema_id,
@@ -389,7 +531,8 @@ pub(crate) fn decode_table_meta(raw: &[u8]) -> Result<TableMeta> {
     rls,
     force_rls,
     owner,
-  })
+  };
+  Ok((meta, ext_li))
 }
 
 fn encode_column(w: &mut Writer, column: &ColumnMeta) -> Result<()> {
