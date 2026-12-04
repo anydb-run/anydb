@@ -19,7 +19,7 @@ use anydb_parser::{
   AlterActionKind, AlterExtensionAction, AlterExtensionDef, AlterObject, AstArena, Constraint,
   CreateExtensionDef, CreateObject, DropBehavior, DropKind, Expr, ExprAstId, FunctionDef, Literal,
   Node, NodeId, NodeList, PolicyCommand, PublicationAction, Stmt, StmtOptionValue,
-  SubscriptionAction, TableDef, TriggerTiming as ParserTriggerTiming, TypeName, parse,
+  SubscriptionAction, TableDef, TriggerTiming as ParserTriggerTiming, TypeDefKind, TypeName, parse,
 };
 use anydb_partition::{BoundValue, PartBound, PartValue, PartitionStrategy};
 use anydb_pg_binder::{bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr};
@@ -271,7 +271,7 @@ pub(crate) async fn try_exec_ddl(
           exec_create_schema(engine, auth, arena, def)?;
           Some(String::from("CREATE SCHEMA"))
         }
-        CreateObject::Type(def) if def.kind == anydb_parser::TypeDefKind::Enum => {
+        CreateObject::Type(def) if def.kind == TypeDefKind::Enum => {
           exec_create_enum(engine, auth, arena, def, &search_li)?;
           Some(String::from("CREATE TYPE"))
         }
