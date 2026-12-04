@@ -16,7 +16,7 @@ use crate::{
   DeleteStmt as AstDeleteStmt, Distinct, Expr, ExprAstId, FromItem as AstFromItem, FromKind,
   InsertSource as AstInsertSource, InsertStmt as AstInsertStmt, Join, Limit, Literal, Node, NodeId,
   NodeList, NumKind, OrderByItem, Parsed, SelectCore, SelectStmt as AstSelectStmt, SelectTarget,
-  SetExpr, SetOp, SortDir as AstSortDir, Stmt, StmtId, TypeName as AstTypeName,
+  SetExpr, SetOp, SortDir as AstSortDir, Stmt, StmtId, TypeName as AstTypeName, UnaryOp,
   UpdateStmt as AstUpdateStmt, parse,
 };
 
@@ -430,11 +430,11 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
     Expr::NamedParam { .. } => Err(unsupported("named parameter")),
     Expr::Unary { op, expr, .. } => Ok(IrExpr::Unary {
       op: match op {
-        crate::UnaryOp::Plus => IrUnaryOp::Plus,
-        crate::UnaryOp::Minus => IrUnaryOp::Minus,
-        crate::UnaryOp::Not => IrUnaryOp::Not,
-        crate::UnaryOp::BitNot => IrUnaryOp::BitNot,
-        crate::UnaryOp::Other(_) => return Err(unsupported("prefix operator")),
+        UnaryOp::Plus => IrUnaryOp::Plus,
+        UnaryOp::Minus => IrUnaryOp::Minus,
+        UnaryOp::Not => IrUnaryOp::Not,
+        UnaryOp::BitNot => IrUnaryOp::BitNot,
+        UnaryOp::Other(_) => return Err(unsupported("prefix operator")),
       },
       expr: Box::new(convert_expr(parsed, *expr)?),
     }),
