@@ -1,13 +1,12 @@
 //! `EXPLAIN` text/JSON schema tests, including pgAdmin 4 compatibility.
 
-use anydb_base::{IndexId, PrivFlag, ScopeId, TableId, TierPolicy};
+use anydb_base::{IndexId, LockStrength, PrivFlag, ScopeId, TableId, TierPolicy};
 use anydb_expr::ExprId;
 use anydb_gen::{
   CopCache, ExplainOption, LockResolver, NamedExplain, NodeStat, Paging, RelationName, ReplicaRead,
   ReplicaReadMode, RpcStat, RuntimeExplain, ScanDetail, TiKvDag, TiKvOperator, explain,
 };
 use anydb_plan::{ConflictAction, PlanId, PlanIr, PlanNode, ScanNode};
-use anydb_base::LockStrength;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 fn options(pair_li: &[(&str, &str)]) -> ExplainOption {
