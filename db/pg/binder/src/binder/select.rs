@@ -1823,7 +1823,7 @@ impl<C: CatalogView> Binder<'_, C> {
         .collect();
       let def = self
         .resolve_plugin_func(schema_opt.as_deref(), &name, &arg_ty_li)
-        .filter(|d| d.returns_set)
+        .filter(|d| d.returns_set())
         .ok_or(Error::Unsupported("set-returning function"))?;
       let fixed = def.arg_ty_li.len();
       if arg_id_li.len() < fixed || (!def.variadic && arg_id_li.len() > fixed) {

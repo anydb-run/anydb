@@ -1,51 +1,56 @@
 //! PostgreSQL 19 C-ABI dynamic extension host (`fmgr` V1, `palloc`, `ereport`, `SPI`, `.control`/`.sql`).
 
-pub mod abi_types;
-pub mod array;
-mod btree_cmp;
-pub mod control;
-pub mod cryptohash;
+pub(crate) mod abi_type;
+pub(crate) mod array;
+pub(crate) mod btree_cmp;
+pub(crate) mod control;
+pub(crate) mod cryptohash;
 pub mod error;
-pub mod error_shim;
-pub mod fmgr;
-pub mod guc;
-pub mod hash;
-pub mod loader;
-pub mod memctx;
-pub mod misc;
-pub mod script;
-pub mod spi_shim;
-pub mod srf;
-pub mod stringinfo;
-pub mod text_abi;
-pub mod varlena;
+pub(crate) mod error_shim;
+pub(crate) mod fmgr;
+pub(crate) mod guc;
+pub(crate) mod hash;
+pub(crate) mod loader;
+pub(crate) mod memctx;
+pub(crate) mod misc;
+pub(crate) mod script;
+pub(crate) mod spi_shim;
+pub(crate) mod srf;
+pub(crate) mod stringinfo;
+pub(crate) mod text_abi;
+pub(crate) mod varlena;
 
 use std::{
   env::{current_exe, var},
   fs::{read_dir, read_to_string},
-  path::{Path, PathBuf},
+  path::PathBuf,
   rc::Rc,
 };
 
 use anydb_base::SqlType;
 use anydb_plugin_spi::{
-  InstallExtOpt, InstalledExtension, PluginCallCtx, PluginErr, PluginFuncDef, PluginFuncHandler,
-  PluginRegistry, PluginSqlHost, PluginSqlResult, PluginTypeDef, PluginVolatility,
-  Result as SpiResult, normalize_ext_name,
+  FuncSig, InstallExtOpt, InstalledExtension, PluginErr, PluginFuncDef, PluginFuncHandler,
+  PluginHost, PluginRegistry, PluginTypeDef, PluginVolatility, Result as SpiResult, ascii_lower,
+  normalize_ext_name,
 };
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-pub use crate::loader::ensure_abi_symbols_linked;
+#[doc(hidden)]
+pub use crate::abi_type::{FunctionCallInfoBaseData, NullableDatum};
+#[doc(hidden)]
+pub use crate::loader::PgSharedLib;
 use crate::{
-  abi_types::PgOid,
   control::PgControl,
-  error::{AbiError, Result},
-  fmgr::{invoke_v1_scalar, register_oid_v1_fn},
-  guc::{set_abi_guc, sync_gucs_to_registry},
-  loader::PgSharedLib,
+  fmgr::{alloc_fn_oid, invoke_v1_scalar, register_oid_v1_fn_for_lib},
+  guc::{set_abi_guc, sync_guc_to_registry},
+  loader::PgSharedLib as SharedLib,
   script::{find_upgrade_chain, load_install_script, prepare_script_stmt_li},
   spi_shim::SpiHostGuard,
   srf::invoke_v1_srf,
+};
+pub use crate::{
+  error::{AbiError, Result},
+  loader::ensure_abi_symbol_link,
 };
 
 /// Parsed `.control` metadata and SQL installation statements ready for async execution.
@@ -62,7 +67,7 @@ pub struct PreparedControlInstall {
   /// Extension comment.
   pub comment: String,
   /// Prerequisite extension names.
-  pub requires: Vec<String>,
+  pub require_li: Vec<String>,
   /// Parsed SQL statements to execute in order.
   pub stmt_li: Vec<String>,
 }
@@ -125,8 +130,7 @@ pub const UPSTREAM_EXT_NAME_LI: &[&str] = &[
 pub struct PgAbiHost {
   control_dir_li: Vec<PathBuf>,
   lib_dir_li: Vec<PathBuf>,
-  lib_map: HashMap<PathBuf, Rc<PgSharedLib>>,
-  next_fn_oid: PgOid,
+  lib_map: HashMap<PathBuf, Rc<SharedLib>>,
 }
 
 impl Default for PgAbiHost {
@@ -177,7 +181,7 @@ impl PgAbiHost {
   /// Initializes the ABI host with standard `$ANYDB_EXT_DIR` and PostgreSQL system directories.
   #[must_use]
   pub fn new() -> Self {
-    ensure_abi_symbols_linked();
+    ensure_abi_symbol_link();
     let mut control_dir_li = Vec::new();
     let mut lib_dir_li = Vec::new();
     if let Ok(custom) = var("ANYDB_EXT_DIR") {
@@ -215,7 +219,6 @@ impl PgAbiHost {
       control_dir_li,
       lib_dir_li,
       lib_map: HashMap::new(),
-      next_fn_oid: 50_000,
     }
   }
 
@@ -250,17 +253,40 @@ impl PgAbiHost {
   pub fn update_guc(&self, name: &str, value: &str, registry: &mut PluginRegistry) -> bool {
     let updated = set_abi_guc(name, value);
     if updated {
-      sync_gucs_to_registry(registry);
+      sync_guc_to_registry(registry);
     }
     updated
   }
 
   /// Resolves an extension shared library path (`$libdir/foo`, relative name, or explicit `.so`).
+  ///
+  /// Absolute paths and any `..` component are rejected so a `.control` file cannot escape the
+  /// configured library directories.
   pub fn resolve_so_path(&self, mod_spec: &str) -> Result<PathBuf> {
     let trimmed = mod_spec.trim();
-    let candidate = Path::new(trimmed);
-    if candidate.is_file() {
-      return Ok(candidate.to_path_buf());
+    if trimmed.is_empty() {
+      return Err(AbiError::DynamicLoad(format!(
+        "invalid module path \"{mod_spec}\""
+      )));
+    }
+    if trimmed.split(['/', '\\']).any(|part| part == "..") {
+      return Err(AbiError::DynamicLoad(format!(
+        "module path traversal is not allowed: \"{mod_spec}\""
+      )));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+      // An absolute module path is only accepted when it stays inside a configured library
+      // directory (tests and deployments register their own extension roots).
+      let candidate = PathBuf::from(trimmed);
+      let allowed =
+        self.lib_dir_li.iter().any(|dir| candidate.starts_with(dir)) && candidate.is_file();
+      return if allowed {
+        Ok(candidate)
+      } else {
+        Err(AbiError::DynamicLoad(format!(
+          "module path is outside the configured library directories: \"{mod_spec}\""
+        )))
+      };
     }
     let stem = trimmed.strip_prefix("$libdir/").unwrap_or(trimmed);
     for dir in &self.lib_dir_li {
@@ -285,13 +311,13 @@ impl PgAbiHost {
     &mut self,
     mod_spec: &str,
     registry: &mut PluginRegistry,
-  ) -> Result<Rc<PgSharedLib>> {
+  ) -> Result<Rc<SharedLib>> {
     let path = self.resolve_so_path(mod_spec)?;
     if let Some(cached) = self.lib_map.get(&path) {
       return Ok(Rc::clone(cached));
     }
-    let lib = Rc::new(PgSharedLib::open(&path)?);
-    sync_gucs_to_registry(registry);
+    let lib = Rc::new(SharedLib::open(&path)?);
+    sync_guc_to_registry(registry);
     self.lib_map.insert(path, Rc::clone(&lib));
     Ok(lib)
   }
@@ -304,9 +330,8 @@ impl PgAbiHost {
   ) -> Result<PluginFuncDef> {
     let lib = self.open_library(spec.mod_spec, registry)?;
     let fn_ptr = lib.resolve_v1_fn(spec.link_symbol)?;
-    let fn_oid = self.next_fn_oid;
-    self.next_fn_oid = self.next_fn_oid.saturating_add(1);
-    register_oid_v1_fn(fn_oid, fn_ptr);
+    let fn_oid = alloc_fn_oid();
+    register_oid_v1_fn_for_lib(fn_oid, fn_ptr, lib.path());
 
     let arg_ty_for_call = spec.arg_ty_li.clone();
     let ret_ty = spec.ret_ty;
@@ -315,17 +340,17 @@ impl PgAbiHost {
 
     let handler = if spec.returns_set {
       let out_ty_li = vec![ret_ty];
-      PluginFuncHandler::SetReturning(Rc::new(move |arg_li, ctx| {
+      PluginFuncHandler::SetReturning(Rc::new(move |arg_li, host| {
         let _keepalive = &lib_keepalive;
-        run_with_ctx(ctx, || {
+        run_with_host(host, || {
           invoke_v1_srf(fn_ptr, arg_li, &arg_ty_for_call, ret_ty, &out_ty_li, strict)
             .map_err(PluginErr::from)
         })
       }))
     } else {
-      PluginFuncHandler::Scalar(Rc::new(move |arg_li, ctx| {
+      PluginFuncHandler::Scalar(Rc::new(move |arg_li, host| {
         let _keepalive = &lib_keepalive;
-        run_with_ctx(ctx, || {
+        run_with_host(host, || {
           invoke_v1_scalar(fn_ptr, arg_li, &arg_ty_for_call, ret_ty, strict)
             .map_err(PluginErr::from)
         })
@@ -333,19 +358,18 @@ impl PgAbiHost {
     };
 
     Ok(PluginFuncDef {
-      name: spec.sql_name.to_ascii_lowercase(),
+      name: ascii_lower(spec.sql_name).into_owned(),
       arg_ty_li: spec.arg_ty_li,
       ret_ty,
       out_col_li: Vec::new(),
       variadic: false,
       strict,
-      returns_set: spec.returns_set,
       volatility: spec.volatility,
       handler,
     })
   }
 
-  /// Parses `.control` and installation `--ver.sql` statements without holding mutable borrows during execution.
+  /// Parses `.control` and installation `--ver.sql` statements without holding mutable borrows.
   pub fn prepare_control_install(
     &self,
     req: ControlInstallReq<'_>,
@@ -358,6 +382,20 @@ impl PgAbiHost {
       .map(str::to_owned)
       .or_else(|| ctrl.schema.clone())
       .unwrap_or_else(|| String::from("public"));
+    // A non-relocatable extension can only be installed in its declared schema.
+    if !ctrl.relocatable
+      && let Some(requested) = req.schema
+      && ctrl
+        .schema
+        .as_deref()
+        .is_some_and(|declared| declared != requested)
+    {
+      return Err(AbiError::ControlParse(format!(
+        "extension \"{}\" is not relocatable and must use schema \"{}\"",
+        req.name,
+        ctrl.schema.as_deref().unwrap_or("public")
+      )));
+    }
     let (version, stmt_li) = load_install_script(&ctrl, req.version, &schema, &self.lib_dir_li)?;
     Ok(PreparedControlInstall {
       name: normalize_ext_name(&ctrl.name),
@@ -365,7 +403,7 @@ impl PgAbiHost {
       version,
       relocatable: ctrl.relocatable,
       comment: ctrl.comment,
-      requires: ctrl.requires,
+      require_li: ctrl.requires,
       stmt_li,
     })
   }
@@ -397,15 +435,47 @@ impl PgAbiHost {
   }
 
   /// Installs a `.control` + `--ver.sql` native extension by running its SQL installation statements
-  /// through `sql_host` and recording it in `registry`.
+  /// through `host` and recording it in `registry`.
   pub fn install_control_extension(
     &mut self,
     req: ControlInstallReq<'_>,
-    sql_host: &mut dyn PluginSqlHost,
+    host: &mut dyn PluginHost,
     registry: &mut PluginRegistry,
   ) -> Result<InstalledExtension> {
+    let mut stack = Vec::new();
+    self.install_control_extension_inner(req, host, registry, &mut stack)
+  }
+
+  /// Recursive install body tracking the prerequisite chain to reject dependency cycles.
+  fn install_control_extension_inner(
+    &mut self,
+    req: ControlInstallReq<'_>,
+    host: &mut dyn PluginHost,
+    registry: &mut PluginRegistry,
+    stack: &mut Vec<String>,
+  ) -> Result<InstalledExtension> {
+    let key = normalize_ext_name(req.name);
+    if stack.iter().any(|name| name == &key) {
+      return Err(AbiError::ControlParse(format!(
+        "dependency cycle detected while installing \"{key}\": {}",
+        stack.join(" -> ")
+      )));
+    }
+    stack.push(key);
+    let result = self.install_control_extension_body(req, host, registry, stack);
+    stack.pop();
+    result
+  }
+
+  fn install_control_extension_body(
+    &mut self,
+    req: ControlInstallReq<'_>,
+    host: &mut dyn PluginHost,
+    registry: &mut PluginRegistry,
+    stack: &mut Vec<String>,
+  ) -> Result<InstalledExtension> {
     let prepared = self.prepare_control_install(req)?;
-    for dep in &prepared.requires {
+    for dep in &prepared.require_li {
       if !registry.is_installed(dep) {
         if req.cascade {
           if registry.has_builtin(dep) {
@@ -418,19 +488,20 @@ impl PgAbiHost {
                   if_not_exists: true,
                   cascade: true,
                 },
-                Some(sql_host),
+                Some(&mut *host),
               )
               .map_err(AbiError::from)?;
           } else {
-            self.install_control_extension(
+            self.install_control_extension_inner(
               ControlInstallReq {
                 name: dep,
                 schema: Some(&prepared.schema),
                 version: None,
                 cascade: true,
               },
-              sql_host,
+              host,
               registry,
+              stack,
             )?;
           }
         } else {
@@ -441,20 +512,28 @@ impl PgAbiHost {
       }
     }
 
-    let before_funcs: Vec<String> = registry.all_func_li().into_iter().map(|f| f.name).collect();
+    let before_set: HashSet<String> = registry.all_func_li().into_iter().map(|f| f.name).collect();
     let type_def_li = parse_created_type_li(&prepared.stmt_li);
+
+    for stmt in prepared.stmt_li {
+      host.exec_sql(&stmt, false, 0).map_err(AbiError::from)?;
+    }
+
     for ty in &type_def_li {
       registry.register_type(ty.clone());
     }
 
-    for stmt in prepared.stmt_li {
-      sql_host.exec_sql(&stmt, false, 0).map_err(AbiError::from)?;
-    }
-
     let mut new_funcs = Vec::new();
+    let mut new_sigs = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for f in registry.all_func_li() {
-      if !before_funcs.contains(&f.name) && !new_funcs.contains(&f.name) {
-        new_funcs.push(f.name);
+      if !before_set.contains(&f.name) && seen.insert(f.name.clone()) {
+        new_funcs.push(f.name.clone());
+        new_sigs.push(FuncSig {
+          name: f.name,
+          arg_ty_li: f.arg_ty_li,
+          variadic: f.variadic,
+        });
       }
     }
 
@@ -468,10 +547,14 @@ impl PgAbiHost {
       comment: prepared.comment,
       from_native_abi: true,
       func_name_li: new_funcs,
+      func_sig_li: new_sigs,
       type_name_li,
-      op_key_li: Vec::new(),
+      op_def_li: Vec::new(),
+      guc_name_li: Vec::new(),
+      index_am_li: Vec::new(),
+      require_li: prepared.require_li,
     };
-    let oid = registry.record_installed(ext.clone());
+    let oid = registry.record_installed(ext.clone())?;
     Ok(InstalledExtension { oid, ..ext })
   }
 
@@ -482,11 +565,11 @@ impl PgAbiHost {
     from_ver: &str,
     to_ver: Option<&str>,
     target_schema: &str,
-    sql_host: &mut dyn PluginSqlHost,
+    host: &mut dyn PluginHost,
   ) -> Result<String> {
     let (dest, stmt_li) = self.prepare_control_update(name, from_ver, to_ver, target_schema)?;
     for stmt in stmt_li {
-      sql_host.exec_sql(&stmt, false, 0).map_err(AbiError::from)?;
+      host.exec_sql(&stmt, false, 0).map_err(AbiError::from)?;
     }
     Ok(dest)
   }
@@ -524,11 +607,8 @@ pub fn parse_created_type_def(stmt: &str) -> Option<PluginTypeDef> {
     return None;
   }
   let rest = trimmed.get(PREFIX.len()..)?;
-  let name = rest
-    .split(|ch: char| ch.is_whitespace() || ch == '(' || ch == ';')
-    .next()?
-    .trim_matches('"')
-    .to_ascii_lowercase();
+  let rest_lower = lower.get(PREFIX.len()..).unwrap_or_default();
+  let name = parse_identifier(rest, 0)?.to_ascii_lowercase();
   if name.is_empty() {
     return None;
   }
@@ -537,7 +617,6 @@ pub fn parse_created_type_def(stmt: &str) -> Option<PluginTypeDef> {
   } else {
     SqlType::Text
   };
-  let rest_lower = lower.get(PREFIX.len()..).unwrap_or_default();
   Some(PluginTypeDef {
     case_insensitive: name == "citext",
     input_func: type_routine_name(rest, rest_lower, "input"),
@@ -547,60 +626,95 @@ pub fn parse_created_type_def(stmt: &str) -> Option<PluginTypeDef> {
   })
 }
 
-/// Reads `KEY = routine` from a `CREATE TYPE (...)` option list.
+/// Reads `KEY = routine` from a `CREATE TYPE (...)` option list with word boundaries.
 fn type_routine_name(original: &str, lower: &str, key: &str) -> Option<String> {
-  let key_pos = lower.find(key)?;
+  let key_pos = find_word(lower, key)?;
   let after_key = lower.get(key_pos + key.len()..)?;
   let eq_pos = after_key.find('=')?;
   let value_start = key_pos + key.len() + eq_pos + 1;
-  let tail = original.get(value_start..)?.trim_start();
-  let end = tail
-    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-    .unwrap_or(tail.len());
-  let name = tail.get(..end)?.trim_matches('"');
-  (!name.is_empty()).then(|| name.to_ascii_lowercase())
+  let value_offset = original.get(..value_start)?.len();
+  // `to_ascii_lowercase` preserves byte offsets, so the original can be sliced at the same point.
+  let tail = original.get(value_offset..)?;
+  let skip = tail.len() - tail.trim_start().len();
+  let ident = parse_identifier(tail, skip)?;
+  (!ident.is_empty()).then(|| ident.to_ascii_lowercase())
+}
+
+/// Parses an identifier at `offset`, stripping a schema qualifier and double quotes.
+fn parse_identifier(text: &str, offset: usize) -> Option<&str> {
+  let rest = text.get(offset..)?.trim_start();
+  let raw = if let Some(stripped) = rest.strip_prefix('"') {
+    &stripped[..stripped.find('"')?]
+  } else {
+    let end = rest
+      .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'))
+      .unwrap_or(rest.len());
+    &rest[..end]
+  };
+  Some(raw.rsplit('.').next().unwrap_or(raw))
+}
+
+/// Finds a standalone SQL keyword/identifier `word` in `haystack`.
+fn find_word(haystack: &str, word: &str) -> Option<usize> {
+  let bytes = haystack.as_bytes();
+  let mut from = 0usize;
+  while let Some(rel) = haystack.get(from..)?.find(word) {
+    let start = from + rel;
+    let before_ok = start == 0
+      || !bytes
+        .get(start - 1)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let after = start + word.len();
+    let after_ok = after >= bytes.len()
+      || !bytes
+        .get(after)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if before_ok && after_ok {
+      return Some(start);
+    }
+    from = start + word.len();
+  }
+  None
 }
 
 /// Resolves a build-script artifact below the running test executable's target profile.
 fn build_artifact_path(name: &str, want_dir: bool) -> Option<PathBuf> {
   let exe = current_exe().ok()?;
+  let matches = |path: &PathBuf| {
+    if want_dir {
+      path.is_dir()
+    } else {
+      path.is_file()
+    }
+  };
   exe.ancestors().skip(1).find_map(|anc| {
-    let pkg_build_dir = anc.join("build").join("anydb_pg_abi");
-    read_dir(pkg_build_dir)
+    let build_root = anc.join("build");
+    read_dir(build_root)
       .ok()?
       .filter_map(|entry| entry.ok())
+      .filter(|entry| {
+        entry.file_name().to_str().is_some_and(|pkg| {
+          // Cargo layouts differ between releases:
+          //   build/anydb_pg_abi-<hash>/out  and  build/anydb_pg_abi/<hash>/out
+          pkg == "anydb_pg_abi" || pkg.starts_with("anydb_pg_abi-")
+        })
+      })
       .find_map(|entry| {
-        let path = entry.path().join("out").join(name);
-        if want_dir {
-          path.is_dir().then_some(path)
-        } else {
-          path.is_file().then_some(path)
+        let direct = entry.path().join("out").join(name);
+        if matches(&direct) {
+          return Some(direct);
         }
+        read_dir(entry.path()).ok()?.flatten().find_map(|hash| {
+          let path = hash.path().join("out").join(name);
+          matches(&path).then_some(path)
+        })
       })
   })
 }
 
-struct CtxSqlAdapter<'a> {
-  ctx: &'a mut dyn PluginCallCtx,
-}
-
-impl PluginSqlHost for CtxSqlAdapter<'_> {
-  fn exec_sql(&mut self, sql: &str, read_only: bool, max_rows: u64) -> SpiResult<PluginSqlResult> {
-    self.ctx.exec_sql(sql, read_only, max_rows)
-  }
-
-  fn get_guc(&self, name: &str) -> Option<String> {
-    self.ctx.get_guc(name)
-  }
-
-  fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
-    self.ctx.set_guc(name, value)
-  }
-}
-
-fn run_with_ctx<T>(ctx: &mut dyn PluginCallCtx, f: impl FnOnce() -> SpiResult<T>) -> SpiResult<T> {
-  let mut adapter = CtxSqlAdapter { ctx };
-  let mut trait_obj: &mut dyn PluginSqlHost = &mut adapter;
-  let _guard = SpiHostGuard::enter(&mut trait_obj);
+/// Installs `host` as the active SPI backend while `f` runs, then restores the outer state.
+fn run_with_host<T>(host: &mut dyn PluginHost, f: impl FnOnce() -> SpiResult<T>) -> SpiResult<T> {
+  let mut slot: &mut dyn PluginHost = host;
+  let _guard = SpiHostGuard::enter(&mut slot);
   f()
 }

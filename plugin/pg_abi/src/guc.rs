@@ -3,13 +3,21 @@
 use core::{
   cell::RefCell,
   ffi::{CStr, c_char, c_int, c_void},
-  ptr::{copy_nonoverlapping, null},
+  ptr::{copy_nonoverlapping, null, null_mut},
 };
+use std::path::{Path, PathBuf};
 
 use anydb_plugin_spi::{PluginGucDef, PluginRegistry};
 use ihash::{HashMap, HashMapExt};
 
-use crate::memctx::palloc;
+use crate::{
+  error_shim::raise_pg_error_owned,
+  memctx::{memory_context_alloc, pfree},
+};
+
+unsafe extern "C" {
+  fn anydb_abi_get_top_mcxt() -> *mut c_void;
+}
 
 enum GucTarget {
   Str(*mut *mut c_char),
@@ -23,10 +31,69 @@ struct RegisteredGuc {
   def: PluginGucDef,
   val: String,
   target: GucTarget,
+  int_min: i64,
+  int_max: i64,
+  real_min: f64,
+  real_max: f64,
+  /// Top-context string buffer installed by this host (never a `.so`-static pointer).
+  owned_str: *mut c_char,
+  /// Library that registered this GUC, so it can be evicted before `dlclose`.
+  owner: Option<PathBuf>,
 }
 
 thread_local! {
   static GUC_STORE: RefCell<HashMap<String, RegisteredGuc>> = RefCell::new(HashMap::new());
+  static CURRENT_LIB: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Allocates a NUL-terminated C string in `TopMemoryContext`.
+///
+/// # Safety
+/// Must be called from an initialized host thread.
+unsafe fn top_cstr(value: &str) -> *mut c_char {
+  let size = value.len().saturating_add(1);
+  // SAFETY: `TopMemoryContext` is initialized by `MemRuntime::new`.
+  unsafe {
+    let top = anydb_abi_get_top_mcxt();
+    let buf = memory_context_alloc(top, size).cast::<u8>();
+    if !buf.is_null() {
+      copy_nonoverlapping(value.as_ptr(), buf, value.len());
+      *buf.add(value.len()) = 0;
+    }
+    buf.cast::<c_char>()
+  }
+}
+
+/// Records which library's `_PG_init` is currently defining GUCs.
+pub fn set_current_library(path: &Path) {
+  CURRENT_LIB.with(|slot| *slot.borrow_mut() = Some(path.to_path_buf()));
+}
+
+/// Clears the active library owner after `_PG_init` returns.
+pub fn clear_current_library() {
+  CURRENT_LIB.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Evicts every GUC registered by `path` before its `.so` is unmapped by `dlclose`.
+pub fn deregister_library(path: &Path) {
+  GUC_STORE.with(|store| {
+    let mut map = store.borrow_mut();
+    let keys: Vec<String> = map
+      .iter()
+      .filter(|(_, entry)| entry.owner.as_deref() == Some(path))
+      .map(|(key, _)| key.clone())
+      .collect();
+    for key in keys {
+      if let Some(entry) = map.remove(&key) {
+        // SAFETY: `owned_str` always points into `TopMemoryContext`, not into the library.
+        unsafe {
+          if !entry.owned_str.is_null() {
+            pfree(entry.owned_str.cast::<c_void>());
+          }
+        }
+      }
+    }
+  });
 }
 
 unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
@@ -42,7 +109,7 @@ unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
 }
 
 /// Synchronizes all custom C-extension GUCs into `registry` after `_PG_init()`.
-pub fn sync_gucs_to_registry(registry: &mut PluginRegistry) {
+pub fn sync_guc_to_registry(registry: &mut PluginRegistry) {
   GUC_STORE.with(|store| {
     for entry in store.borrow().values() {
       registry.register_guc(entry.def.clone());
@@ -52,6 +119,9 @@ pub fn sync_gucs_to_registry(registry: &mut PluginRegistry) {
 }
 
 /// Updates both `GUC_STORE` and the C extension's underlying variable pointer when set via SQL `SET`.
+///
+/// Returns `false` for an unknown GUC or a value that fails type/range validation without mutating
+/// the extension's C variable.
 pub fn set_abi_guc(name: &str, value: &str) -> bool {
   let key = name.to_ascii_lowercase();
   GUC_STORE.with(|store| {
@@ -59,45 +129,62 @@ pub fn set_abi_guc(name: &str, value: &str) -> bool {
     let Some(entry) = map.get_mut(&key) else {
       return false;
     };
-    entry.val = value.to_owned();
     match entry.target {
       GucTarget::Str(ptr) if !ptr.is_null() => {
-        // SAFETY: Allocates NUL-terminated string in top context and updates `*ptr`.
+        // SAFETY: Allocates in TopMemoryContext, frees the previous host-owned buffer, and
+        // updates the extension's `char *` variable.
         unsafe {
-          let buf = palloc(value.len() + 1).cast::<u8>();
-          if !buf.is_null() {
-            copy_nonoverlapping(value.as_ptr(), buf, value.len());
-            *buf.add(value.len()) = 0;
-            *ptr = buf.cast::<c_char>();
+          let buf = top_cstr(value);
+          if buf.is_null() {
+            return false;
           }
+          if !entry.owned_str.is_null() {
+            pfree(entry.owned_str.cast::<c_void>());
+          }
+          entry.owned_str = buf;
+          *ptr = buf;
         }
       }
       GucTarget::Int(ptr) if !ptr.is_null() => {
-        if let Ok(parsed) = value.trim().parse::<c_int>() {
-          // SAFETY: Updates integer variable registered via `DefineCustomIntVariable`.
-          unsafe { *ptr = parsed };
+        let Ok(parsed) = value.trim().parse::<c_int>() else {
+          return false;
+        };
+        if i64::from(parsed) < entry.int_min || i64::from(parsed) > entry.int_max {
+          return false;
         }
+        // SAFETY: Updates integer variable registered via `DefineCustomIntVariable`.
+        unsafe { *ptr = parsed };
       }
       GucTarget::Real(ptr) if !ptr.is_null() => {
-        if let Ok(parsed) = value.trim().parse::<f64>() {
-          // SAFETY: Updates double variable registered via `DefineCustomRealVariable`.
-          unsafe { *ptr = parsed };
+        let Ok(parsed) = value.trim().parse::<f64>() else {
+          return false;
+        };
+        if !parsed.is_finite()
+          || (entry.real_min != 0.0 || entry.real_max != 0.0)
+            && (parsed < entry.real_min || parsed > entry.real_max)
+        {
+          return false;
         }
+        // SAFETY: Updates double variable registered via `DefineCustomRealVariable`.
+        unsafe { *ptr = parsed };
       }
       GucTarget::Bool(ptr) if !ptr.is_null() => {
-        let lower = value.trim().to_ascii_lowercase();
-        let parsed = matches!(lower.as_str(), "true" | "t" | "1" | "on" | "yes");
+        let Some(parsed) = parse_bool(value) else {
+          return false;
+        };
         // SAFETY: Updates boolean variable registered via `DefineCustomBoolVariable`.
         unsafe { *ptr = parsed };
       }
       GucTarget::Enum(ptr) if !ptr.is_null() => {
-        if let Ok(parsed) = value.trim().parse::<c_int>() {
-          // SAFETY: Updates enum integer variable registered via `DefineCustomEnumVariable`.
-          unsafe { *ptr = parsed };
-        }
+        let Ok(parsed) = value.trim().parse::<c_int>() else {
+          return false;
+        };
+        // SAFETY: Updates enum integer variable registered via `DefineCustomEnumVariable`.
+        unsafe { *ptr = parsed };
       }
-      _ => {}
+      _ => return false,
     }
+    entry.val = value.to_owned();
     true
   })
 }
@@ -109,11 +196,30 @@ pub fn get_abi_guc(name: &str) -> Option<String> {
   GUC_STORE.with(|store| store.borrow().get(&key).map(|e| e.val.clone()))
 }
 
+fn parse_bool(value: &str) -> Option<bool> {
+  match value.trim().to_ascii_lowercase().as_str() {
+    "true" | "t" | "1" | "on" | "yes" | "y" => Some(true),
+    "false" | "f" | "0" | "off" | "no" | "n" => Some(false),
+    _ => None,
+  }
+}
+
+/// Inclusive numeric range for an int/real custom GUC.
+#[derive(Clone, Copy, Default)]
+struct GucLimits {
+  int_min: i64,
+  int_max: i64,
+  real_min: f64,
+  real_max: f64,
+}
+
 fn register_entry(
   name: *const c_char,
   short_desc: *const c_char,
   default_val: String,
   target: GucTarget,
+  limits: GucLimits,
+  owned_str: *mut c_char,
 ) {
   // SAFETY: `cstr_opt` guards null before reading C strings.
   let Some(name_str) = (unsafe { cstr_opt(name) }) else {
@@ -122,6 +228,7 @@ fn register_entry(
   // SAFETY: `cstr_opt` guards null.
   let desc_str = unsafe { cstr_opt(short_desc) }.unwrap_or_default();
   let key = name_str.to_ascii_lowercase();
+  let owner = CURRENT_LIB.with(|slot| slot.borrow().clone());
   GUC_STORE.with(|store| {
     store.borrow_mut().insert(
       key.clone(),
@@ -133,6 +240,12 @@ fn register_entry(
         },
         val: default_val,
         target,
+        int_min: limits.int_min,
+        int_max: limits.int_max,
+        real_min: limits.real_min,
+        real_max: limits.real_max,
+        owned_str,
+        owner,
       },
     );
   });
@@ -149,6 +262,10 @@ pub struct DefineCustomGucReq {
   real_boot: f64,
   str_boot: *const c_char,
   bool_boot: bool,
+  int_min: i64,
+  int_max: i64,
+  real_min: f64,
+  real_max: f64,
 }
 
 /// Callback invoked by C trampolines for `DefineCustom{Int,Real,Bool,String,Enum}Variable`.
@@ -170,7 +287,18 @@ pub unsafe extern "C" fn anydb_abi_define_custom_guc(req: *const DefineCustomGuc
         // SAFETY: Seeds boot default into extension's C int variable.
         unsafe { *ptr = boot };
       }
-      register_entry(r.name, r.short_desc, boot.to_string(), GucTarget::Int(ptr));
+      register_entry(
+        r.name,
+        r.short_desc,
+        boot.to_string(),
+        GucTarget::Int(ptr),
+        GucLimits {
+          int_min: r.int_min,
+          int_max: r.int_max,
+          ..GucLimits::default()
+        },
+        null_mut(),
+      );
     }
     1 => {
       let ptr = r.value_addr.cast::<f64>();
@@ -183,6 +311,12 @@ pub unsafe extern "C" fn anydb_abi_define_custom_guc(req: *const DefineCustomGuc
         r.short_desc,
         r.real_boot.to_string(),
         GucTarget::Real(ptr),
+        GucLimits {
+          real_min: r.real_min,
+          real_max: r.real_max,
+          ..GucLimits::default()
+        },
+        null_mut(),
       );
     }
     2 => {
@@ -196,24 +330,28 @@ pub unsafe extern "C" fn anydb_abi_define_custom_guc(req: *const DefineCustomGuc
         r.short_desc,
         String::from(if r.bool_boot { "on" } else { "off" }),
         GucTarget::Bool(ptr),
+        GucLimits::default(),
+        null_mut(),
       );
     }
     3 => {
       let ptr = r.value_addr.cast::<*mut c_char>();
       // SAFETY: `cstr_opt` guards null.
       let boot = unsafe { cstr_opt(r.str_boot) }.unwrap_or_default();
+      // SAFETY: Allocates the boot string in TopMemoryContext so it outlives the call arena.
+      let owned = unsafe { top_cstr(&boot) };
       if !ptr.is_null() {
-        // SAFETY: Copies boot string into `palloc` memory and writes `*ptr`.
-        unsafe {
-          let buf = palloc(boot.len() + 1).cast::<u8>();
-          if !buf.is_null() {
-            copy_nonoverlapping(boot.as_ptr(), buf, boot.len());
-            *buf.add(boot.len()) = 0;
-            *ptr = buf.cast::<c_char>();
-          }
-        }
+        // SAFETY: Writes the top-context boot string pointer into the extension variable.
+        unsafe { *ptr = owned };
       }
-      register_entry(r.name, r.short_desc, boot, GucTarget::Str(ptr));
+      register_entry(
+        r.name,
+        r.short_desc,
+        boot,
+        GucTarget::Str(ptr),
+        GucLimits::default(),
+        owned,
+      );
     }
     _ => {
       let ptr = r.value_addr.cast::<c_int>();
@@ -222,7 +360,14 @@ pub unsafe extern "C" fn anydb_abi_define_custom_guc(req: *const DefineCustomGuc
         // SAFETY: Seeds boot enum value into extension's C int variable.
         unsafe { *ptr = boot };
       }
-      register_entry(r.name, r.short_desc, boot.to_string(), GucTarget::Enum(ptr));
+      register_entry(
+        r.name,
+        r.short_desc,
+        boot.to_string(),
+        GucTarget::Enum(ptr),
+        GucLimits::default(),
+        null_mut(),
+      );
     }
   }
 }
@@ -230,29 +375,37 @@ pub unsafe extern "C" fn anydb_abi_define_custom_guc(req: *const DefineCustomGuc
 /// Exported PostgreSQL `GetConfigOptionByName`.
 ///
 /// # Safety
-/// `name` must be a valid C string.
+/// `name` must be a valid C string; `varname_out` may be null or writable.
 #[unsafe(export_name = "GetConfigOptionByName")]
 pub unsafe extern "C" fn get_config_option_by_name(
   name: *const c_char,
-  _varname_out: *mut *const c_char,
-  _missing_ok: bool,
+  varname_out: *mut *const c_char,
+  missing_ok: bool,
 ) -> *const c_char {
   // SAFETY: `cstr_opt` validates non-null pointer.
   let Some(name_str) = (unsafe { cstr_opt(name) }) else {
     return null();
   };
   let Some(val) = get_abi_guc(&name_str) else {
+    if !missing_ok {
+      // SAFETY: Raised inside the enclosing C trampoline frame.
+      unsafe {
+        raise_pg_error_owned(
+          "42704",
+          format!("unrecognized configuration parameter \"{name_str}\""),
+        )
+      };
+    }
     return null();
   };
-  // SAFETY: Allocates NUL-terminated copy in current `MemoryContext`.
-  unsafe {
-    let buf = palloc(val.len() + 1).cast::<u8>();
-    if !buf.is_null() {
-      copy_nonoverlapping(val.as_ptr(), buf, val.len());
-      *buf.add(val.len()) = 0;
-    }
-    buf.cast::<c_char>()
+  if !varname_out.is_null() {
+    // SAFETY: Canonical lower-case name allocated in TopMemoryContext so it outlives the call.
+    let canonical = unsafe { top_cstr(&name_str.to_ascii_lowercase()) };
+    // SAFETY: `varname_out` was checked non-null and is writable per the C ABI contract.
+    unsafe { *varname_out = canonical };
   }
+  // SAFETY: Allocates NUL-terminated copy in TopMemoryContext.
+  unsafe { top_cstr(&val) }
 }
 
 /// Exported PostgreSQL `SetConfigOption` / `set_config_option`.

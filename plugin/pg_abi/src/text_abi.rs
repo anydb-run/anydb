@@ -91,8 +91,13 @@ pub unsafe extern "C" fn pg_strfold(
   srclen: usize,
   _locale: PgLocale,
 ) -> usize {
-  if dst.is_null() || dstsize == 0 || src.is_null() {
+  // The folded length is always returned, even when the destination is too small; callers use it
+  // to resize and retry (`pg_locale.h`: "If dstsize is zero, dst may be NULL").
+  if src.is_null() {
     return 0;
+  }
+  if dst.is_null() || dstsize == 0 || srclen >= dstsize {
+    return srclen;
   }
   let cap = dstsize - 1;
   // SAFETY: Caller guarantees `srclen` readable bytes from `src`.
@@ -105,7 +110,7 @@ pub unsafe extern "C" fn pg_strfold(
   }
   // SAFETY: `out <= cap < dstsize` and the buffer is writable.
   unsafe { *dst.cast::<u8>().add(out) = 0 };
-  out
+  srclen
 }
 
 /// Exported PostgreSQL `str_tolower`: allocate a lower-cased copy of `buff`.

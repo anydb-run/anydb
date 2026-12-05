@@ -13,7 +13,7 @@ use std::{
 #[cfg(feature = "pg_abi")]
 use anydb::plugin::pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb::{
-  AnyDbConfig, AnyDbInstance, PgPlugin, PluginCallCtx, PluginFuncDef, PluginGucDef, PluginManifest,
+  AnyDbConfig, AnyDbInstance, PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginManifest,
   PluginOpDef, QueryOutcome,
 };
 use anydb_base::{OwnedDatum, SqlType};
@@ -71,7 +71,7 @@ impl PgPlugin for CustomMathPlugin {
 
 fn fn_custom_scale_add(
   args: &[OwnedDatum],
-  ctx: &mut dyn PluginCallCtx,
+  ctx: &mut dyn PluginHost,
 ) -> anydb_plugin_spi::Result<OwnedDatum> {
   let a = match args[0] {
     OwnedDatum::Int4(v) => i64::from(v),
@@ -432,10 +432,14 @@ CREATE FUNCTION spi_eval_int(text) RETURNS int4 AS 'MODULE_PATHNAME', 'spi_eval_
   } else {
     None
   };
+  let fixture_dir = std::path::Path::new(so_path)
+    .parent()
+    .ok_or("fixture path has no parent directory")?;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut builder = AnyDbInstance::builder(AnyDbConfig::default())
-      .with_native_dir(&ext_dir.path);
+      .with_native_dir(&ext_dir.path)
+      .with_native_dir(fixture_dir);
     if let Some(dir) = &upstream {
       builder = builder.with_native_dir(dir).with_native_dir(dir.join("share"));
     }

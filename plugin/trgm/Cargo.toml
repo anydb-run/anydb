@@ -15,3 +15,4 @@ workspace = true
 ihash = "0.2.5"
 anydb_base.workspace = true
 anydb_plugin_spi.workspace = true
+zmij = "1.0.23"

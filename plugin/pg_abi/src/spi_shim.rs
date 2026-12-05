@@ -4,17 +4,22 @@ use core::{
   cell::RefCell,
   ffi::{CStr, c_char, c_int, c_void},
   marker::PhantomData,
-  ptr::{copy_nonoverlapping, null, null_mut},
+  mem::take,
+  ptr::{copy_nonoverlapping, null_mut},
   str::from_utf8,
 };
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_plugin_spi::{PluginErr, PluginSqlHost, PluginSqlResult};
+use anydb_plugin_spi::{PluginErr, PluginHost, PluginSqlResult};
 
 use crate::{
-  abi_types::{PgDatum, PgOid},
+  abi_type::{PgDatum, PgOid},
+  error_shim::raise_pg_error_owned,
   memctx::{palloc, pfree},
-  srf::{PgHeapTuple, PgTupleDesc, create_template_tuple_desc, tuple_desc_init_entry},
+  srf::{
+    PgHeapTuple, PgTupleDesc, create_template_tuple_desc, form_attr_base, tuple_desc_free,
+    tuple_desc_init_entry,
+  },
   varlena::owned_to_pg_datum,
 };
 
@@ -22,28 +27,41 @@ use crate::{
 pub const SPI_OK_CONNECT: c_int = 1;
 /// `SPI_finish` success.
 pub const SPI_OK_FINISH: c_int = 2;
+/// `SPI_execute` utility statement success.
+pub const SPI_OK_UTILITY: c_int = 4;
 /// `SPI_execute` SELECT success.
 pub const SPI_OK_SELECT: c_int = 5;
-/// `SPI_execute` INSERT/UPDATE/DELETE success.
-pub const SPI_OK_UTILITY: c_int = 4;
+/// `SPI_execute` INSERT success.
+pub const SPI_OK_INSERT: c_int = 7;
+/// `SPI_execute` DELETE success.
+pub const SPI_OK_DELETE: c_int = 8;
+/// `SPI_execute` UPDATE success.
+pub const SPI_OK_UPDATE: c_int = 9;
+/// `SPI_execute` MERGE success.
+pub const SPI_OK_MERGE: c_int = 18;
 /// Generic SPI connection failure.
 pub const SPI_ERROR_CONNECT: c_int = -1;
 /// SPI failure when no host is attached.
 pub const SPI_ERROR_UNCONNECTED: c_int = -4;
 /// Invalid SQL argument error.
-pub const SPI_ERROR_ARGUMENT: c_int = -5;
+pub const SPI_ERROR_ARGUMENT: c_int = -6;
 
 unsafe extern "C" {
   fn anydb_abi_set_spi_state(processed: u64, tuptable: *mut c_void, result: c_int);
 }
 
-/// Mirrors PostgreSQL `SPITupleTable` prefix (`executor/spi.h`).
+/// Mirrors the public PostgreSQL 19 `SPITupleTable` prefix (`executor/spi.h`).
+///
+/// `tupdesc`, `vals`, and `numvals` are read directly by extension C code, so they must stay at
+/// their exact PG offsets.  Rust-owned bookkeeping follows the public prefix.
 #[repr(C)]
 pub struct PgSpiTupTable {
   /// Tuple descriptor pointer (`tupdesc`).
   pub tupdesc: *mut PgTupleDesc,
   /// Row pointer array (`vals`).
   pub vals: *mut *mut PgHeapTuple,
+  /// Number of valid tuples (`numvals`).
+  pub numvals: u64,
   /// Column names for `SPI_fname` / `SPI_fnumber`.
   pub col_name_li: Vec<String>,
   /// Column types.
@@ -61,24 +79,27 @@ struct ActiveSpiState {
   vtable_exec: HostExecFn,
   connected: bool,
   last_tuptable: *mut PgSpiTupTable,
+  last_processed: u64,
+  last_result: c_int,
+  tuptable_li: Vec<*mut PgSpiTupTable>,
 }
 
 unsafe fn call_host_exec(
   raw: *mut c_void,
   sql: &str,
   read_only: bool,
-  max_rows: u64,
+  max_row: u64,
 ) -> Result<PluginSqlResult, PluginErr> {
-  // SAFETY: `SpiHostGuard` keeps `&mut dyn PluginSqlHost` alive on the calling stack.
-  let host: &mut &mut dyn PluginSqlHost = unsafe { &mut *raw.cast::<&mut dyn PluginSqlHost>() };
-  (*host).exec_sql(sql, read_only, max_rows)
+  // SAFETY: `SpiHostGuard` keeps `&mut dyn PluginHost` alive on the calling stack.
+  let host: &mut &mut dyn PluginHost = unsafe { &mut *raw.cast::<&mut dyn PluginHost>() };
+  (*host).exec_sql(sql, read_only, max_row)
 }
 
 thread_local! {
   static SPI_CTX: RefCell<Option<ActiveSpiState>> = const { RefCell::new(None) };
 }
 
-/// Scopes an active [`PluginSqlHost`] onto the current thread for C `SPI_*` calls.
+/// Scopes an active [`PluginHost`] onto the current thread for C `SPI_*` calls.
 pub struct SpiHostGuard<'a> {
   _marker: PhantomData<&'a mut ()>,
   prev: Option<ActiveSpiState>,
@@ -86,7 +107,7 @@ pub struct SpiHostGuard<'a> {
 
 impl<'a> SpiHostGuard<'a> {
   /// Installs `host` as the SPI SQL backend on this thread until dropped (or unwound cleanly).
-  pub fn enter(host_slot: &'a mut &'a mut (dyn PluginSqlHost + 'a)) -> Self {
+  pub fn enter(host_slot: &'a mut &'a mut (dyn PluginHost + 'a)) -> Self {
     let raw_ptr = (&raw mut *host_slot).cast::<c_void>();
     let prev = SPI_CTX.with(|cell| {
       cell.borrow_mut().replace(ActiveSpiState {
@@ -94,6 +115,9 @@ impl<'a> SpiHostGuard<'a> {
         vtable_exec: call_host_exec,
         connected: false,
         last_tuptable: null_mut(),
+        last_processed: 0,
+        last_result: 0,
+        tuptable_li: Vec::new(),
       })
     });
     Self {
@@ -107,17 +131,29 @@ impl Drop for SpiHostGuard<'_> {
   fn drop(&mut self) {
     let prev = self.prev.take();
     let old = SPI_CTX.with(|cell| cell.borrow_mut().take());
-    if let Some(old) = old
-      && !old.last_tuptable.is_null()
-    {
-      // SAFETY: Reclaims tuptable allocated for this SPI call scope.
-      unsafe { spi_freetuptable(old.last_tuptable) };
+    if let Some(old) = old {
+      for tuptable in old.tuptable_li {
+        // SAFETY: All tuptables belong to this guard scope.
+        unsafe { spi_freetuptable(tuptable) };
+      }
     }
     SPI_CTX.with(|cell| {
       *cell.borrow_mut() = prev;
     });
-    // SAFETY: Clears exported C SPI globals after call exit.
-    unsafe { anydb_abi_set_spi_state(0, null_mut(), 0) };
+    // Restoring an outer nested SPI context must not zero the globals it still owns.
+    let (processed, tuptable, result) = SPI_CTX.with(|cell| {
+      let borrow = cell.borrow();
+      match borrow.as_ref() {
+        Some(state) => (
+          state.last_processed,
+          state.last_tuptable.cast::<c_void>(),
+          state.last_result,
+        ),
+        None => (0, null_mut(), 0),
+      }
+    });
+    // SAFETY: Republished C SPI globals match the restored outer (or empty) context.
+    unsafe { anydb_abi_set_spi_state(processed, tuptable, result) };
   }
 }
 
@@ -143,14 +179,24 @@ pub unsafe extern "C" fn spi_connect() -> c_int {
 /// Called after `SPI_connect`.
 #[unsafe(export_name = "SPI_finish")]
 pub unsafe extern "C" fn spi_finish() -> c_int {
-  SPI_CTX.with(|cell| {
+  let Some(tuptable_li) = SPI_CTX.with(|cell| {
     let mut borrow = cell.borrow_mut();
-    let Some(st) = borrow.as_mut() else {
-      return SPI_ERROR_UNCONNECTED;
-    };
+    let st = borrow.as_mut()?;
     st.connected = false;
-    SPI_OK_FINISH
-  })
+    st.last_tuptable = null_mut();
+    st.last_processed = 0;
+    st.last_result = SPI_OK_FINISH;
+    Some(take(&mut st.tuptable_li))
+  }) else {
+    return SPI_ERROR_UNCONNECTED;
+  };
+  for tuptable in tuptable_li {
+    // SAFETY: Frees every result table retained until `SPI_finish`.
+    unsafe { spi_freetuptable(tuptable) };
+  }
+  // SAFETY: Publishes the cleared SPI state after freeing all result tables.
+  unsafe { anydb_abi_set_spi_state(0, null_mut(), SPI_OK_FINISH) };
+  SPI_OK_FINISH
 }
 
 /// Exported PostgreSQL `SPI_execute`.
@@ -160,7 +206,8 @@ pub unsafe extern "C" fn spi_finish() -> c_int {
 #[unsafe(export_name = "SPI_execute")]
 pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count: i64) -> c_int {
   if src.is_null() {
-    return SPI_ERROR_ARGUMENT;
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_pg_error_owned("22023", String::from("SPI_execute: null query string")) };
   }
   // SAFETY: Validates non-null C string before reading UTF-8 query text.
   let sql = unsafe { CStr::from_ptr(src) }
@@ -176,11 +223,21 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
   let Some((host_ptr, exec_fn)) = exec_pair else {
     return SPI_ERROR_UNCONNECTED;
   };
-  let max_rows = u64::try_from(count).unwrap_or(0);
+  let max_row = u64::try_from(count).unwrap_or(0);
   // SAFETY: `SpiHostGuard` keeps `host_ptr` valid on current stack throughout this call.
-  let res = unsafe { exec_fn(host_ptr, &sql, read_only, max_rows) };
-  let Ok(sql_res) = res else {
-    return SPI_ERROR_ARGUMENT;
+  let res = unsafe { exec_fn(host_ptr, &sql, read_only, max_row) };
+  let sql_res = match res {
+    Ok(result) => result,
+    Err(err) => {
+      let diag = *err;
+      let sqlstate = diag.sqlstate;
+      let message = diag.message.to_string();
+      drop(diag);
+      // Drop every heap local before the `siglongjmp` unwinds this Rust frame.
+      drop(sql);
+      // SAFETY: A failed internal statement must abort the caller instead of continuing.
+      unsafe { raise_pg_error_owned(sqlstate, message) };
+    }
   };
 
   let ncol = sql_res.col_name_li.len();
@@ -205,12 +262,7 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
 
   let mut row_box_li = Vec::with_capacity(sql_res.row_li.len());
   for row in sql_res.row_li {
-    let ht = Box::into_raw(Box::new(PgHeapTuple {
-      t_len: size_of::<PgHeapTuple>() as u32,
-      t_table_oid: 0,
-      col_li: row.value_li,
-      ty_li: sql_res.col_ty_li.clone(),
-    }));
+    let ht = PgHeapTuple::new(row.value_li, sql_res.col_ty_li.clone());
     row_box_li.push(ht);
   }
   let mut val_ptr_li = row_box_li.clone();
@@ -223,34 +275,68 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
   let processed = if !row_box_li.is_empty() {
     row_box_li.len() as u64
   } else {
-    sql_res.affected_rows
+    sql_res.affected_row_cnt
   };
+  let row_box_li_len = row_box_li.len();
   let tuptable = Box::into_raw(Box::new(PgSpiTupTable {
     tupdesc,
     vals: vals_ptr,
+    numvals: row_box_li_len as u64,
     col_name_li: sql_res.col_name_li,
     col_ty_li: sql_res.col_ty_li,
     row_box_li,
     val_ptr_li,
   }));
 
+  let status = spi_status_code(&sql, row_box_li_len, processed);
   SPI_CTX.with(|cell| {
     if let Some(st) = cell.borrow_mut().as_mut() {
-      if !st.last_tuptable.is_null() {
-        // SAFETY: Reclaims prior statement's tuptable before replacing.
-        unsafe { spi_freetuptable(st.last_tuptable) };
-      }
       st.last_tuptable = tuptable;
+      st.last_processed = processed;
+      st.last_result = status;
+      st.tuptable_li.push(tuptable);
     }
   });
-  let status = if sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
-    SPI_OK_SELECT
-  } else {
-    SPI_OK_UTILITY
-  };
   // SAFETY: Publishes `SPI_processed`, `SPI_tuptable`, and `SPI_result` C globals.
   unsafe { anydb_abi_set_spi_state(processed, tuptable.cast::<c_void>(), status) };
   status
+}
+
+/// Classifies the statement result following PostgreSQL's `_SPI_execute_plan` return codes.
+fn spi_status_code(sql: &str, row_cnt: usize, processed: u64) -> c_int {
+  if row_cnt > 0 {
+    return SPI_OK_SELECT;
+  }
+  // Zero-alloc verb prefix check: only the leading token is lowercased.
+  let verb_src = sql.trim_start();
+  let verb_len = verb_src
+    .find(|ch: char| ch.is_whitespace() || ch == '(')
+    .unwrap_or(verb_src.len());
+  let mut verb_buf = [0u8; 8];
+  let verb = verb_src.get(..verb_len).unwrap_or_default();
+  if verb.len() > verb_buf.len() {
+    return SPI_OK_UTILITY;
+  }
+  let slot = &mut verb_buf[..verb.len()];
+  for (dst, src) in slot.iter_mut().zip(verb.bytes()) {
+    *dst = src.to_ascii_lowercase();
+  }
+  match &slot[..] {
+    b"insert" => SPI_OK_INSERT,
+    b"update" => SPI_OK_UPDATE,
+    b"delete" => SPI_OK_DELETE,
+    b"merge" => SPI_OK_MERGE,
+    b"with" => {
+      if processed > 0 {
+        SPI_OK_SELECT
+      } else {
+        SPI_OK_UTILITY
+      }
+    }
+    b"select" | b"values" => SPI_OK_SELECT,
+    b"table" => SPI_OK_SELECT,
+    _ => SPI_OK_UTILITY,
+  }
 }
 
 /// Exported PostgreSQL `SPI_getvalue`.
@@ -355,8 +441,10 @@ pub unsafe extern "C" fn spi_fnumber(tupdesc: *mut PgTupleDesc, fname: *const c_
   // SAFETY: Matches column name case-insensitively inside `tupdesc`.
   unsafe {
     let target = CStr::from_ptr(fname).to_string_lossy();
-    let td = &*tupdesc;
-    for (idx, attr) in td.attr_li.iter().enumerate() {
+    let natts = usize::try_from((*tupdesc).natts).unwrap_or(0);
+    let base = form_attr_base(tupdesc);
+    for idx in 0..natts {
+      let attr = &*base.add(idx);
       let end = attr
         .attname
         .iter()
@@ -382,10 +470,12 @@ pub unsafe extern "C" fn spi_gettypeid(tupdesc: *mut PgTupleDesc, fnumber: c_int
   }
   // SAFETY: Reads `atttypid` at `fnumber - 1`.
   unsafe {
-    let td = &*tupdesc;
-    td.attr_li
-      .get((fnumber - 1) as usize)
-      .map_or(0, |a| a.atttypid)
+    let natts = usize::try_from((*tupdesc).natts).unwrap_or(0);
+    let idx = (fnumber - 1) as usize;
+    if idx >= natts {
+      return 0;
+    }
+    (*form_attr_base(tupdesc).add(idx)).atttypid
   }
 }
 
@@ -402,19 +492,16 @@ pub unsafe extern "C" fn spi_freetuptable(tuptable: *mut PgSpiTupTable) {
   unsafe {
     let mut table = Box::from_raw(tuptable);
     for row_ptr in table.row_box_li.drain(..) {
-      if !row_ptr.is_null() {
-        let _ = Box::from_raw(row_ptr);
-      }
+      PgHeapTuple::free(row_ptr);
     }
-    if !table.tupdesc.is_null() {
-      let _ = Box::from_raw(table.tupdesc);
-      table.tupdesc = null_mut();
-    }
+    tuple_desc_free(table.tupdesc);
+    table.tupdesc = null_mut();
     SPI_CTX.with(|cell| {
-      if let Some(st) = cell.borrow_mut().as_mut()
-        && st.last_tuptable == tuptable
-      {
-        st.last_tuptable = null_mut();
+      if let Some(st) = cell.borrow_mut().as_mut() {
+        if st.last_tuptable == tuptable {
+          st.last_tuptable = null_mut();
+        }
+        st.tuptable_li.retain(|&ptr| ptr != tuptable);
       }
     });
   }
@@ -446,13 +533,18 @@ pub unsafe extern "C" fn spi_pfree(pointer: *mut c_void) {
 /// Safe read-only static string return.
 #[unsafe(export_name = "SPI_result_code_string")]
 pub unsafe extern "C" fn spi_result_code_string(res: c_int) -> *const c_char {
-  let msg = match res {
+  match res {
     SPI_OK_CONNECT => c"SPI_OK_CONNECT".as_ptr(),
     SPI_OK_FINISH => c"SPI_OK_FINISH".as_ptr(),
     SPI_OK_SELECT => c"SPI_OK_SELECT".as_ptr(),
     SPI_OK_UTILITY => c"SPI_OK_UTILITY".as_ptr(),
+    SPI_OK_INSERT => c"SPI_OK_INSERT".as_ptr(),
+    SPI_OK_DELETE => c"SPI_OK_DELETE".as_ptr(),
+    SPI_OK_UPDATE => c"SPI_OK_UPDATE".as_ptr(),
+    SPI_OK_MERGE => c"SPI_OK_MERGE".as_ptr(),
+    SPI_ERROR_CONNECT => c"SPI_ERROR_CONNECT".as_ptr(),
+    SPI_ERROR_UNCONNECTED => c"SPI_ERROR_UNCONNECTED".as_ptr(),
+    SPI_ERROR_ARGUMENT => c"SPI_ERROR_ARGUMENT".as_ptr(),
     _ => c"SPI_ERROR".as_ptr(),
-  };
-  let _ = null::<c_char>();
-  msg
+  }
 }

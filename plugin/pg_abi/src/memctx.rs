@@ -1,19 +1,29 @@
 //! Thread-local PostgreSQL `MemoryContext` (`palloc` / `pfree` / `repalloc`) arena.
+//!
+//! `CurrentMemoryContext` lives in a process-global C symbol, so an extension that switches
+//! contexts with the inline `MemoryContextSwitchTo` is treated as the source of truth whenever
+//! it still points at one of our live arenas.
 
 use core::{
   cell::RefCell,
   cmp::min,
   ffi::{c_char, c_int, c_void},
-  mem::MaybeUninit,
+  mem::{MaybeUninit, take},
   ptr::{copy_nonoverlapping, null_mut, write_bytes},
   slice,
 };
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 
+use anydb_pg_err::{SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
 use ihash::{HashMap, HashMapExt};
+
+use crate::{array::MAX_ALLOC_SIZE, error_shim::raise_now};
 
 const HEADER_MAGIC: u64 = 0x5047_5449_4B56_4D43;
 const ALLOC_ALIGN: usize = 16;
+const MCXT_ALLOC_HUGE: c_int = 0x01;
+const MCXT_ALLOC_NO_OOM: c_int = 0x02;
+const MCXT_ALLOC_ZERO: c_int = 0x04;
 
 unsafe extern "C" {
   fn anydb_abi_get_current_mcxt() -> *mut c_void;
@@ -26,13 +36,12 @@ unsafe extern "C" {
 struct AllocHeader {
   magic: u64,
   user_size: usize,
-  ctx_id: u32,
-  _pad: u32,
+  ctx_id: u64,
 }
 
 #[repr(C)]
 struct MemoryContextHandle {
-  ctx_id: u32,
+  ctx_id: u64,
 }
 
 struct ChunkEntry {
@@ -42,34 +51,32 @@ struct ChunkEntry {
 
 struct ContextArena {
   handle: Box<MemoryContextHandle>,
-  parent_id: u32,
-  child_li: Vec<u32>,
+  parent_id: u64,
+  child_li: Vec<u64>,
   chunk_map: HashMap<usize, ChunkEntry>,
 }
 
 struct MemRuntime {
-  next_ctx_id: u32,
-  top_id: u32,
-  current_id: u32,
-  ctx_map: HashMap<u32, ContextArena>,
+  next_ctx_id: u64,
+  top_id: u64,
+  current_id: u64,
+  ctx_map: HashMap<u64, ContextArena>,
 }
 
 impl MemRuntime {
   fn new() -> Self {
     let top_handle = Box::new(MemoryContextHandle { ctx_id: 1 });
-    let top_ptr = Box::into_raw(top_handle);
+    let top_ptr = (&raw const *top_handle).cast_mut().cast::<c_void>();
     // SAFETY: Exported C globals TopMemoryContext/CurrentMemoryContext accept opaque pointers.
     unsafe {
-      anydb_abi_set_top_mcxt(top_ptr.cast::<c_void>());
-      anydb_abi_set_current_mcxt(top_ptr.cast::<c_void>());
+      anydb_abi_set_top_mcxt(top_ptr);
+      anydb_abi_set_current_mcxt(top_ptr);
     }
-    // SAFETY: `top_ptr` was just created by `Box::into_raw` with valid alignment and ownership.
-    let owned_handle = unsafe { Box::from_raw(top_ptr) };
     let mut ctx_map = HashMap::new();
     ctx_map.insert(
       1,
       ContextArena {
-        handle: owned_handle,
+        handle: top_handle,
         parent_id: 0,
         child_li: Vec::new(),
         chunk_map: HashMap::new(),
@@ -96,9 +103,27 @@ impl MemRuntime {
     }
   }
 
-  fn create_context(&mut self, parent_id: u32) -> *mut c_void {
+  /// Resolves the live id currently selected by C's `CurrentMemoryContext`, if it is ours.
+  fn c_active_id(&self) -> Option<u64> {
+    // SAFETY: Reads exported C pointer global.
+    let c_cur = unsafe { anydb_abi_get_current_mcxt() };
+    if c_cur.is_null() {
+      return None;
+    }
+    // SAFETY: Any non-null pointer written by our arena points to a live MemoryContextHandle.
+    let cid = unsafe { (*c_cur.cast::<MemoryContextHandle>()).ctx_id };
+    self.ctx_map.contains_key(&cid).then_some(cid)
+  }
+
+  fn create_context(&mut self, parent_id: u64) -> *mut c_void {
     let ctx_id = self.next_ctx_id;
-    self.next_ctx_id = self.next_ctx_id.saturating_add(1);
+    let Some(next_ctx_id) = ctx_id.checked_add(1) else {
+      raise_now(
+        SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+        "memory context id space exhausted",
+      );
+    };
+    self.next_ctx_id = next_ctx_id;
     let handle = Box::new(MemoryContextHandle { ctx_id });
     let ptr = (&raw const *handle).cast_mut().cast::<c_void>();
     if let Some(parent) = self.ctx_map.get_mut(&parent_id) {
@@ -116,20 +141,14 @@ impl MemRuntime {
     ptr
   }
 
-  fn resolve_ctx_id(&self, cxt: *mut c_void) -> u32 {
+  fn resolve_ctx_id(&self, cxt: *mut c_void) -> u64 {
     if cxt.is_null() {
-      // Check if C code swapped CurrentMemoryContext directly.
-      // SAFETY: Reads exported C pointer global.
-      let c_cur = unsafe { anydb_abi_get_current_mcxt() };
-      if c_cur.is_null() {
-        return self.current_id;
-      }
-      // SAFETY: Any non-null pointer written by our arena points to a live MemoryContextHandle.
-      let cid = unsafe { (*c_cur.cast::<MemoryContextHandle>()).ctx_id };
-      if self.ctx_map.contains_key(&cid) {
-        return cid;
-      }
-      return self.current_id;
+      return self.c_active_id().unwrap_or_else(|| {
+        self
+          .ctx_map
+          .get(&self.current_id)
+          .map_or(self.top_id, |_| self.current_id)
+      });
     }
     // SAFETY: Opaque `MemoryContext` pointers originate from `MemoryContextHandle`.
     let cid = unsafe { (*cxt.cast::<MemoryContextHandle>()).ctx_id };
@@ -140,12 +159,35 @@ impl MemRuntime {
     }
   }
 
-  fn alloc_in(&mut self, ctx_id: u32, size: usize, zeroed: bool) -> *mut c_void {
+  fn alloc_in(&mut self, ctx_id: u64, size: usize, zeroed: bool, no_oom: bool) -> *mut c_void {
     let header_size = size_of::<AllocHeader>();
+    // Resolve the owning arena before recording it in the header, so `pfree` always hits.
+    let arena_id = if self.ctx_map.contains_key(&ctx_id) {
+      ctx_id
+    } else {
+      self.top_id
+    };
     let actual_size = size.max(1);
-    let total = header_size.saturating_add(actual_size);
+    let Some(total) = header_size.checked_add(actual_size) else {
+      if no_oom {
+        return null_mut();
+      }
+      raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, "palloc size overflow");
+    };
+    if size > MAX_ALLOC_SIZE {
+      if no_oom {
+        return null_mut();
+      }
+      raise_now(
+        SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+        "invalid memory alloc request size",
+      );
+    }
     let Ok(layout) = Layout::from_size_align(total, ALLOC_ALIGN) else {
-      return null_mut();
+      if no_oom {
+        return null_mut();
+      }
+      raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, "invalid allocation layout");
     };
     // SAFETY: `total > 0` and `ALLOC_ALIGN` is a power of two.
     let base_ptr = unsafe {
@@ -156,13 +198,15 @@ impl MemRuntime {
       }
     };
     if base_ptr.is_null() {
-      return null_mut();
+      if no_oom {
+        return null_mut();
+      }
+      raise_now(SQLSTATE_OUT_OF_MEMORY, "out of memory");
     }
     let hdr = AllocHeader {
       magic: HEADER_MAGIC,
       user_size: size,
-      ctx_id,
-      _pad: 0,
+      ctx_id: arena_id,
     };
     // SAFETY: `base_ptr` holds at least `header_size` bytes aligned to 16.
     unsafe {
@@ -170,11 +214,6 @@ impl MemRuntime {
     }
     // SAFETY: Adding `header_size` stays strictly within the allocated region.
     let user_ptr = unsafe { base_ptr.add(header_size) };
-    let arena_id = if self.ctx_map.contains_key(&ctx_id) {
-      ctx_id
-    } else {
-      self.top_id
-    };
     if let Some(arena) = self.ctx_map.get_mut(&arena_id) {
       arena
         .chunk_map
@@ -187,20 +226,9 @@ impl MemRuntime {
     if user_ptr.is_null() {
       return;
     }
-    let mut hdr = MaybeUninit::<AllocHeader>::uninit();
-    // SAFETY: Copies preceding `AllocHeader` bytes from valid `palloc` pointer without alignment assumptions.
-    let hdr = unsafe {
-      let hdr_ptr = user_ptr.cast::<u8>().sub(size_of::<AllocHeader>());
-      copy_nonoverlapping(
-        hdr_ptr,
-        hdr.as_mut_ptr().cast::<u8>(),
-        size_of::<AllocHeader>(),
-      );
-      hdr.assume_init()
-    };
-    if hdr.magic != HEADER_MAGIC {
+    let Some(hdr) = read_header(user_ptr) else {
       return;
-    }
+    };
     if let Some(arena) = self.ctx_map.get_mut(&hdr.ctx_id)
       && let Some(entry) = arena.chunk_map.remove(&(user_ptr as usize))
     {
@@ -211,23 +239,12 @@ impl MemRuntime {
 
   fn realloc_ptr(&mut self, user_ptr: *mut c_void, new_size: usize) -> *mut c_void {
     if user_ptr.is_null() {
-      return self.alloc_in(self.current_id, new_size, false);
+      return self.alloc_in(self.current_id, new_size, false, false);
     }
-    let mut hdr = MaybeUninit::<AllocHeader>::uninit();
-    // SAFETY: Copies preceding `AllocHeader` bytes from valid `palloc` pointer.
-    let hdr = unsafe {
-      let hdr_ptr = user_ptr.cast::<u8>().sub(size_of::<AllocHeader>());
-      copy_nonoverlapping(
-        hdr_ptr,
-        hdr.as_mut_ptr().cast::<u8>(),
-        size_of::<AllocHeader>(),
-      );
-      hdr.assume_init()
-    };
-    if hdr.magic != HEADER_MAGIC {
+    let Some(hdr) = read_header(user_ptr) else {
       return null_mut();
-    }
-    let dst = self.alloc_in(hdr.ctx_id, new_size, false);
+    };
+    let dst = self.alloc_in(hdr.ctx_id, new_size, false, false);
     if dst.is_null() {
       return null_mut();
     }
@@ -242,11 +259,11 @@ impl MemRuntime {
     dst
   }
 
-  fn reset_context(&mut self, ctx_id: u32) {
+  fn reset_context(&mut self, ctx_id: u64) {
     let child_li = self
       .ctx_map
-      .get(&ctx_id)
-      .map(|a| a.child_li.clone())
+      .get_mut(&ctx_id)
+      .map(|a| take(&mut a.child_li))
       .unwrap_or_default();
     for child in child_li {
       self.delete_context(child);
@@ -259,22 +276,41 @@ impl MemRuntime {
     }
   }
 
-  fn delete_context(&mut self, ctx_id: u32) {
+  fn delete_context(&mut self, ctx_id: u64) {
     if ctx_id == self.top_id {
       self.reset_context(ctx_id);
       return;
     }
     self.reset_context(ctx_id);
     if let Some(removed) = self.ctx_map.remove(&ctx_id) {
+      let was_active = self.current_id == ctx_id || self.c_active_id() == Some(ctx_id);
       if self.current_id == ctx_id {
         self.current_id = removed.parent_id.max(self.top_id);
       }
       if let Some(parent) = self.ctx_map.get_mut(&removed.parent_id) {
         parent.child_li.retain(|&id| id != ctx_id);
       }
-      self.sync_c_globals();
+      // Never clobber a C-selected context unless the deleted one was itself active.
+      if was_active {
+        self.sync_c_globals();
+      }
     }
   }
+}
+
+fn read_header(user_ptr: *mut c_void) -> Option<AllocHeader> {
+  let mut hdr = MaybeUninit::<AllocHeader>::uninit();
+  // SAFETY: Copies preceding `AllocHeader` bytes from a valid `palloc` pointer.
+  let hdr = unsafe {
+    let hdr_ptr = user_ptr.cast::<u8>().sub(size_of::<AllocHeader>());
+    copy_nonoverlapping(
+      hdr_ptr,
+      hdr.as_mut_ptr().cast::<u8>(),
+      size_of::<AllocHeader>(),
+    );
+    hdr.assume_init()
+  };
+  (hdr.magic == HEADER_MAGIC).then_some(hdr)
 }
 
 thread_local! {
@@ -282,7 +318,7 @@ thread_local! {
 }
 
 /// Ensures thread-local `TopMemoryContext` and `CurrentMemoryContext` C globals are initialized.
-pub fn ensure_mem_contexts_init() {
+pub fn ensure_mem_context_init() {
   MEM_RUNTIME.with(|rt| rt.borrow().sync_c_globals());
 }
 
@@ -291,7 +327,8 @@ pub fn ensure_mem_contexts_init() {
 pub fn current_memory_context() -> *mut c_void {
   MEM_RUNTIME.with(|rt| {
     let rt = rt.borrow();
-    rt.ctx_map.get(&rt.current_id).map_or(null_mut(), |a| {
+    let active = rt.c_active_id().unwrap_or(rt.current_id);
+    rt.ctx_map.get(&active).map_or(null_mut(), |a| {
       (&raw const *a.handle).cast_mut().cast::<c_void>()
     })
   })
@@ -310,7 +347,8 @@ impl CallArenaGuard {
     let prev_ctx = current_memory_context();
     let call_ctx = MEM_RUNTIME.with(|rt| {
       let mut rt = rt.borrow_mut();
-      let cur_id = rt.current_id;
+      let cur_id = rt.resolve_ctx_id(null_mut());
+      rt.current_id = cur_id;
       let ctx = rt.create_context(cur_id);
       rt.current_id = rt.resolve_ctx_id(ctx);
       rt.sync_c_globals();
@@ -339,7 +377,7 @@ pub unsafe extern "C" fn palloc(size: usize) -> *mut c_void {
   MEM_RUNTIME.with(|rt| {
     let mut rt = rt.borrow_mut();
     let cid = rt.resolve_ctx_id(null_mut());
-    rt.alloc_in(cid, size, false)
+    rt.alloc_in(cid, size, false, false)
   })
 }
 
@@ -352,7 +390,7 @@ pub unsafe extern "C" fn palloc0(size: usize) -> *mut c_void {
   MEM_RUNTIME.with(|rt| {
     let mut rt = rt.borrow_mut();
     let cid = rt.resolve_ctx_id(null_mut());
-    rt.alloc_in(cid, size, true)
+    rt.alloc_in(cid, size, true, false)
   })
 }
 
@@ -362,15 +400,17 @@ pub unsafe extern "C" fn palloc0(size: usize) -> *mut c_void {
 /// Must be called from an initialized host thread.
 #[unsafe(export_name = "palloc_extended")]
 pub unsafe extern "C" fn palloc_extended(size: usize, flags: c_int) -> *mut c_void {
-  const MCXT_ALLOC_ZERO: c_int = 0x04;
-  // SAFETY: Delegates directly to `palloc` or `palloc0` on the same thread.
-  unsafe {
-    if (flags & MCXT_ALLOC_ZERO) != 0 {
-      palloc0(size)
-    } else {
-      palloc(size)
-    }
-  }
+  MEM_RUNTIME.with(|rt| {
+    let mut rt = rt.borrow_mut();
+    let cid = rt.resolve_ctx_id(null_mut());
+    let _huge = flags & MCXT_ALLOC_HUGE;
+    rt.alloc_in(
+      cid,
+      size,
+      (flags & MCXT_ALLOC_ZERO) != 0,
+      (flags & MCXT_ALLOC_NO_OOM) != 0,
+    )
+  })
 }
 
 /// Exported PostgreSQL `repalloc`.
@@ -400,17 +440,12 @@ pub unsafe extern "C" fn pstrdup(src: *const c_char) -> *mut c_char {
   if src.is_null() {
     return null_mut();
   }
-  let mut len = 0usize;
-  // SAFETY: Scans until NUL terminator inside valid C string.
-  while unsafe { *src.add(len) } != 0 {
-    len += 1;
-  }
+  // SAFETY: Computes the C string length with `strlen`.
+  let len = unsafe { libc::strlen(src) };
   // SAFETY: Allocates `len + 1` bytes in current context and copies including trailing NUL.
   unsafe {
     let dst = palloc(len + 1).cast::<u8>();
-    if !dst.is_null() {
-      copy_nonoverlapping(src.cast::<u8>(), dst, len + 1);
-    }
+    copy_nonoverlapping(src.cast::<u8>(), dst, len + 1);
     dst.cast::<c_char>()
   }
 }
@@ -424,20 +459,15 @@ pub unsafe extern "C" fn pnstrdup(src: *const c_char, len: usize) -> *mut c_char
   if src.is_null() {
     return null_mut();
   }
-  let mut actual = 0usize;
-  // SAFETY: Scans up to `len` bytes for NUL terminator.
-  while actual < len && unsafe { *src.add(actual) } != 0 {
-    actual += 1;
-  }
+  // SAFETY: Bounded scan up to `len` bytes for a NUL terminator.
+  let actual = unsafe { libc::strnlen(src, len) };
   // SAFETY: Allocates `actual + 1` bytes and writes NUL terminator.
   unsafe {
     let dst = palloc(actual + 1).cast::<u8>();
-    if !dst.is_null() {
-      if actual > 0 {
-        copy_nonoverlapping(src.cast::<u8>(), dst, actual);
-      }
-      *dst.add(actual) = 0;
+    if actual > 0 {
+      copy_nonoverlapping(src.cast::<u8>(), dst, actual);
     }
+    *dst.add(actual) = 0;
     dst.cast::<c_char>()
   }
 }
@@ -451,7 +481,7 @@ pub unsafe extern "C" fn memory_context_alloc(context: *mut c_void, size: usize)
   MEM_RUNTIME.with(|rt| {
     let mut rt = rt.borrow_mut();
     let cid = rt.resolve_ctx_id(context);
-    rt.alloc_in(cid, size, false)
+    rt.alloc_in(cid, size, false, false)
   })
 }
 
@@ -467,7 +497,7 @@ pub unsafe extern "C" fn memory_context_alloc_zero(
   MEM_RUNTIME.with(|rt| {
     let mut rt = rt.borrow_mut();
     let cid = rt.resolve_ctx_id(context);
-    rt.alloc_in(cid, size, true)
+    rt.alloc_in(cid, size, true, false)
   })
 }
 
@@ -481,15 +511,17 @@ pub unsafe extern "C" fn memory_context_alloc_extended(
   size: usize,
   flags: c_int,
 ) -> *mut c_void {
-  const MCXT_ALLOC_ZERO: c_int = 0x04;
-  // SAFETY: Allocates in `context`, honoring zero-initialization flag.
-  unsafe {
-    if (flags & MCXT_ALLOC_ZERO) != 0 {
-      memory_context_alloc_zero(context, size)
-    } else {
-      memory_context_alloc(context, size)
-    }
-  }
+  MEM_RUNTIME.with(|rt| {
+    let mut rt = rt.borrow_mut();
+    let cid = rt.resolve_ctx_id(context);
+    let _huge = flags & MCXT_ALLOC_HUGE;
+    rt.alloc_in(
+      cid,
+      size,
+      (flags & MCXT_ALLOC_ZERO) != 0,
+      (flags & MCXT_ALLOC_NO_OOM) != 0,
+    )
+  })
 }
 
 /// Exported PostgreSQL `MemoryContextSwitchTo`.
@@ -500,7 +532,8 @@ pub unsafe extern "C" fn memory_context_alloc_extended(
 pub unsafe extern "C" fn memory_context_switch_to(context: *mut c_void) -> *mut c_void {
   MEM_RUNTIME.with(|rt| {
     let mut rt = rt.borrow_mut();
-    let prev = rt.ctx_map.get(&rt.current_id).map_or(null_mut(), |a| {
+    let active = rt.c_active_id().unwrap_or(rt.current_id);
+    let prev = rt.ctx_map.get(&active).map_or(null_mut(), |a| {
       (&raw const *a.handle).cast_mut().cast::<c_void>()
     });
     if !context.is_null() {
@@ -572,22 +605,7 @@ pub unsafe extern "C" fn get_memory_chunk_space(pointer: *mut c_void) -> usize {
   if pointer.is_null() {
     return 0;
   }
-  let mut hdr = MaybeUninit::<AllocHeader>::uninit();
-  // SAFETY: Copies preceding `AllocHeader` bytes from valid `palloc` pointer.
-  let hdr = unsafe {
-    let hdr_ptr = pointer.cast::<u8>().sub(size_of::<AllocHeader>());
-    copy_nonoverlapping(
-      hdr_ptr,
-      hdr.as_mut_ptr().cast::<u8>(),
-      size_of::<AllocHeader>(),
-    );
-    hdr.assume_init()
-  };
-  if hdr.magic == HEADER_MAGIC {
-    hdr.user_size + size_of::<AllocHeader>()
-  } else {
-    0
-  }
+  read_header(pointer).map_or(0, |hdr| hdr.user_size + size_of::<AllocHeader>())
 }
 
 /// Callback used by `csrc/pg_trampoline.c::psprintf` to allocate NUL-terminated formatted strings.
@@ -600,9 +618,6 @@ pub unsafe extern "C" fn anydb_abi_palloc_fmt(buf: *const c_char, len: c_int) ->
   // SAFETY: Allocates `n + 1` bytes in active context and copies formatted bytes + NUL.
   unsafe {
     let dst = palloc(n + 1).cast::<u8>();
-    if dst.is_null() {
-      return null_mut();
-    }
     if n > 0 && !buf.is_null() {
       let src_slice = slice::from_raw_parts(buf.cast::<u8>(), n);
       copy_nonoverlapping(src_slice.as_ptr(), dst, n);

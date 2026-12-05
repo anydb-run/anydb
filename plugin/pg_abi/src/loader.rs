@@ -1,20 +1,33 @@
 //! POSIX dynamic loader (`dlopen`/`dlsym`), PostgreSQL `PG_MODULE_MAGIC` verifier, and LTO symbol anchor.
+//!
+//! # Single-owner boundary
+//!
+//! PostgreSQL extension `.so` files link against process-global C symbols (`PG_exception_stack`,
+//! `CurrentMemoryContext`, `SPI_tuptable`) and mutate their own private statics from `_PG_init`.
+//! AnyDB runs one `PgAbiHost` per worker core, so this module treats native C-ABI state as owned by
+//! a single core at a time: libraries are pinned for the process lifetime (no `dlclose`/`_PG_fini`
+//! racing a concurrent caller) and all GUC/OID registrations are keyed by their owning library.
+//! A future out-of-process worker can lift the remaining cross-core `_PG_init` serialization
+//! requirement; until then callers must not share one extension `.so` across cores.
 
 use core::{
-  ffi::{CStr, c_char, c_void},
+  ffi::{CStr, c_char, c_int, c_void},
   hint::black_box,
-  mem::transmute,
-  ptr::null_mut,
+  mem::{MaybeUninit, offset_of, transmute},
+  ptr::{copy_nonoverlapping, null_mut, read},
 };
 use std::{
   ffi::CString,
   path::{Path, PathBuf},
 };
 
-use libc::{RTLD_GLOBAL, RTLD_NOW, dlclose, dlerror, dlopen, dlsym};
+use libc::{RTLD_GLOBAL, RTLD_NOW, dlopen, dlsym};
 
 use crate::{
-  abi_types::{PG_VERSION_NUM, PgFinfoFn, PgInitFn, PgMagicFn, PgV1Fn},
+  abi_type::{
+    INDEX_MAX_KEYS, NAMEDATALEN, PG_VERSION_NUM, PgAbiValues, PgFinfoFn, PgInitFn, PgMagicFn,
+    PgMagicStruct, PgV1Fn,
+  },
   array, btree_cmp, cryptohash,
   error::{AbiError, Result},
   error_shim, fmgr, guc, hash, memctx, misc, spi_shim, srf, stringinfo, text_abi, varlena,
@@ -22,6 +35,11 @@ use crate::{
 
 /// Minimum PostgreSQL major version (`15.0`) accepted by dynamic `.so` compatibility mode.
 const MIN_COMPAT_MAJOR: i32 = 1500;
+
+/// Offset of the `abi_fields` member inside `Pg_magic_struct`.
+const MAGIC_ABI_OFFSET: usize = offset_of!(PgMagicStruct, abi_fields);
+/// Minimum `len` that still exposes all `PgAbiValues` fields.
+const MAGIC_MIN_LEN: usize = MAGIC_ABI_OFFSET + size_of::<PgAbiValues>();
 
 #[cfg(pg_popcount_fnptr)]
 fn popcount_anchor() -> usize {
@@ -43,11 +61,37 @@ fn popcount_masked_anchor() -> usize {
   misc::pg_popcount_masked_optimized as *const () as usize
 }
 
+// C shims are exported for runtime `dlsym` only; referencing their addresses from Rust keeps
+// them alive under `-Wl,--gc-sections` because no Rust code calls them directly.
+unsafe extern "C" {
+  fn construct_array();
+  fn construct_md_array();
+  fn deconstruct_array();
+  fn DirectFunctionCall5Coll();
+  fn DirectFunctionCall6Coll();
+  fn FunctionCall5Coll();
+  fn FunctionCall6Coll();
+  fn errmsg();
+  fn errmsg_internal();
+  fn errdetail();
+  fn errhint();
+  fn elog_finish();
+  fn appendStringInfo();
+  fn psprintf();
+  fn pg_sprintf();
+  fn pg_snprintf();
+  fn DefineCustomIntVariable();
+  fn DefineCustomRealVariable();
+  fn DefineCustomBoolVariable();
+  fn DefineCustomStringVariable();
+  fn DefineCustomEnumVariable();
+}
+
 /// Keeps all exported PostgreSQL C-ABI shims anchored across `lto = "fat"` so `dlsym` inside `.so`
 /// extensions resolves every host symbol at runtime.
-pub fn ensure_abi_symbols_linked() {
-  memctx::ensure_mem_contexts_init();
-  btree_cmp::ensure_symbols_linked();
+pub fn ensure_abi_symbol_link() {
+  memctx::ensure_mem_context_init();
+  btree_cmp::ensure_symbol_link();
   let addr_li = [
     memctx::palloc as *const () as usize,
     memctx::palloc0 as *const () as usize,
@@ -74,6 +118,8 @@ pub fn ensure_abi_symbols_linked() {
     error_shim::anydb_abi_set_errdetail as *const () as usize,
     error_shim::anydb_abi_set_errhint as *const () as usize,
     error_shim::anydb_abi_elog_finish as *const () as usize,
+    error_shim::errsave_start as *const () as usize,
+    error_shim::errsave_finish as *const () as usize,
     varlena::pg_detoast_datum as *const () as usize,
     varlena::pg_detoast_datum_copy as *const () as usize,
     varlena::pg_detoast_datum_packed as *const () as usize,
@@ -93,24 +139,63 @@ pub fn ensure_abi_symbols_linked() {
     stringinfo::anydb_abi_strinfo_append as *const () as usize,
     array::construct_empty_array as *const () as usize,
     array::anydb_abi_construct_array as *const () as usize,
+    array::anydb_abi_construct_md_array as *const () as usize,
     array::construct_array_builtin as *const () as usize,
     array::anydb_abi_deconstruct_array as *const () as usize,
     array::deconstruct_array_builtin as *const () as usize,
+    array::array_create_iterator as *const () as usize,
+    array::array_iterate as *const () as usize,
+    array::array_free_iterator as *const () as usize,
+    fmgr::function_call_invoke as *const () as usize,
+    fmgr::fmgr_info as *const () as usize,
+    fmgr::fmgr_info_cxt as *const () as usize,
     fmgr::direct_function_call_1_coll as *const () as usize,
     fmgr::direct_function_call_2_coll as *const () as usize,
+    fmgr::direct_function_call_3_coll as *const () as usize,
+    fmgr::direct_function_call_4_coll as *const () as usize,
     fmgr::anydb_abi_direct_call_n as *const () as usize,
     fmgr::anydb_abi_flinfo_call_n as *const () as usize,
+    fmgr::function_call_1_coll as *const () as usize,
+    fmgr::function_call_2_coll as *const () as usize,
+    fmgr::function_call_3_coll as *const () as usize,
+    fmgr::function_call_4_coll as *const () as usize,
+    fmgr::oid_function_call_1_coll as *const () as usize,
+    fmgr::oid_function_call_2_coll as *const () as usize,
+    fmgr::get_fn_expr_argtype as *const () as usize,
+    fmgr::get_fn_expr_rettype as *const () as usize,
     guc::anydb_abi_define_custom_guc as *const () as usize,
     guc::get_config_option_by_name as *const () as usize,
     guc::set_config_option as *const () as usize,
+    guc::set_config_option_legacy as *const () as usize,
+    guc::emit_warnings_on_placeholders as *const () as usize,
+    guc::mark_guc_prefix_reserved as *const () as usize,
     srf::init_multi_func_call as *const () as usize,
     srf::per_multi_func_call as *const () as usize,
     srf::end_multi_func_call as *const () as usize,
     srf::init_materialized_srf as *const () as usize,
+    srf::create_template_tuple_desc as *const () as usize,
+    srf::tuple_desc_init_entry as *const () as usize,
+    srf::bless_tuple_desc as *const () as usize,
+    srf::heap_form_tuple as *const () as usize,
+    srf::heap_deform_tuple as *const () as usize,
+    srf::heap_getattr as *const () as usize,
+    srf::heap_tuple_get_datum as *const () as usize,
+    srf::tuplestore_begin_heap as *const () as usize,
+    srf::tuplestore_putvalues as *const () as usize,
+    srf::tuplestore_puttuple as *const () as usize,
+    srf::tuplestore_end as *const () as usize,
+    srf::get_call_result_type as *const () as usize,
     spi_shim::spi_connect as *const () as usize,
     spi_shim::spi_execute as *const () as usize,
     spi_shim::spi_finish as *const () as usize,
     spi_shim::spi_getvalue as *const () as usize,
+    spi_shim::spi_getbinval as *const () as usize,
+    spi_shim::spi_fnumber as *const () as usize,
+    spi_shim::spi_gettypeid as *const () as usize,
+    spi_shim::spi_freetuptable as *const () as usize,
+    spi_shim::spi_palloc as *const () as usize,
+    spi_shim::spi_pfree as *const () as usize,
+    spi_shim::spi_result_code_string as *const () as usize,
     misc::palloc_mul as *const () as usize,
     misc::palloc0_mul as *const () as usize,
     misc::repalloc_mul as *const () as usize,
@@ -149,12 +234,32 @@ pub fn ensure_abi_symbols_linked() {
     cryptohash::pg_cryptohash_final as *const () as usize,
     cryptohash::pg_cryptohash_free as *const () as usize,
     cryptohash::pg_cryptohash_error as *const () as usize,
-    guc::set_config_option as *const () as usize,
-    guc::mark_guc_prefix_reserved as *const () as usize,
-    error_shim::errsave_start as *const () as usize,
-    error_shim::errsave_finish as *const () as usize,
+    btree_cmp::caller_finfo_function_call_2 as *const () as usize,
+    btree_cmp::pg_mbcliplen as *const () as usize,
+    anydb_abi_call_init as *const () as usize,
     (&raw const misc::PG_CRC32_TABLE).cast::<u8>() as usize,
     (&raw const misc::PG_NUMBER_OF_ONES).cast::<u8>() as usize,
+    construct_array as *const () as usize,
+    construct_md_array as *const () as usize,
+    deconstruct_array as *const () as usize,
+    DirectFunctionCall5Coll as *const () as usize,
+    DirectFunctionCall6Coll as *const () as usize,
+    FunctionCall5Coll as *const () as usize,
+    FunctionCall6Coll as *const () as usize,
+    errmsg as *const () as usize,
+    errmsg_internal as *const () as usize,
+    errdetail as *const () as usize,
+    errhint as *const () as usize,
+    elog_finish as *const () as usize,
+    appendStringInfo as *const () as usize,
+    psprintf as *const () as usize,
+    pg_sprintf as *const () as usize,
+    pg_snprintf as *const () as usize,
+    DefineCustomIntVariable as *const () as usize,
+    DefineCustomRealVariable as *const () as usize,
+    DefineCustomBoolVariable as *const () as usize,
+    DefineCustomStringVariable as *const () as usize,
+    DefineCustomEnumVariable as *const () as usize,
   ];
   let _ = black_box(addr_li);
 }
@@ -163,14 +268,13 @@ pub fn ensure_abi_symbols_linked() {
 pub struct PgSharedLib {
   path: PathBuf,
   handle: *mut c_void,
-  fini_fn: Option<PgInitFn>,
   pg_major: i32,
 }
 
 impl PgSharedLib {
   /// Opens a shared library, checks `Pg_magic_func`, and invokes `_PG_init` if exported.
   pub fn open(path: &Path) -> Result<Self> {
-    ensure_abi_symbols_linked();
+    ensure_abi_symbol_link();
     let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| {
       AbiError::DynamicLoad(format!("invalid shared library path {}", path.display()))
     })?;
@@ -187,15 +291,19 @@ impl PgSharedLib {
     let mut lib = Self {
       path: path.to_path_buf(),
       handle,
-      fini_fn: None,
       pg_major: PG_VERSION_NUM / 100,
     };
 
     lib.pg_major = lib.verify_magic()?;
-    lib.fini_fn = lib.lookup_opt_init("_PG_fini");
     if let Some(init_fn) = lib.lookup_opt_init("_PG_init") {
-      // SAFETY: Calls optional PostgreSQL extension initializer once on load.
-      unsafe { init_fn() };
+      guc::set_current_library(&lib.path);
+      // SAFETY: `_PG_init` runs inside a C sigsetjmp trampoline so an `ereport(ERROR)` unwinds
+      // cleanly before any Rust frame is skipped.
+      let jumped = unsafe { anydb_abi_call_init(init_fn) };
+      guc::clear_current_library();
+      if jumped != 0 {
+        return Err(error_shim::take_pending_error());
+      }
     }
 
     Ok(lib)
@@ -229,21 +337,56 @@ impl PgSharedLib {
         "Pg_magic_func returned null",
       )));
     }
-    // SAFETY: Validated non-null magic block.
-    let magic = unsafe { *magic_ptr };
-    if magic.abi_fields.version < MIN_COMPAT_MAJOR {
+    // Read `len` first: PG 15-17 magic blocks are only 56 bytes and lack `name`/`version`.
+    // SAFETY: The first four bytes of every `Pg_magic_struct` are `len`.
+    let magic_len = unsafe { read(magic_ptr.cast::<i32>()) };
+    if (magic_len as usize) < MAGIC_MIN_LEN {
+      return Err(AbiError::MagicMismatch(format!(
+        "extension magic block is too short ({magic_len} bytes, need >= {MAGIC_MIN_LEN})"
+      )));
+    }
+    // SAFETY: `magic_len` proves the ABI bytes are readable; copy them into an aligned local
+    // instead of forging a more-aligned pointer into the module's magic block.
+    let abi = unsafe {
+      let mut abi = MaybeUninit::<PgAbiValues>::uninit();
+      copy_nonoverlapping(
+        magic_ptr.cast::<u8>().add(MAGIC_ABI_OFFSET),
+        abi.as_mut_ptr().cast::<u8>(),
+        size_of::<PgAbiValues>(),
+      );
+      abi.assume_init()
+    };
+    if abi.version < MIN_COMPAT_MAJOR {
       return Err(AbiError::MagicMismatch(format!(
         "extension built for older PostgreSQL version {} (expected >= 15)",
-        magic.abi_fields.version / 100
+        abi.version / 100
       )));
     }
-    if magic.abi_fields.funcmaxargs != 100 {
+    if abi.funcmaxargs != 100 {
       return Err(AbiError::MagicMismatch(format!(
         "FUNC_MAX_ARGS mismatch: got {}, expected 100",
-        magic.abi_fields.funcmaxargs
+        abi.funcmaxargs
       )));
     }
-    Ok(magic.abi_fields.version)
+    if abi.indexmaxkeys != INDEX_MAX_KEYS {
+      return Err(AbiError::MagicMismatch(format!(
+        "INDEX_MAX_KEYS mismatch: got {}, expected {INDEX_MAX_KEYS}",
+        abi.indexmaxkeys
+      )));
+    }
+    if abi.namedatalen != NAMEDATALEN {
+      return Err(AbiError::MagicMismatch(format!(
+        "NAMEDATALEN mismatch: got {}, expected {NAMEDATALEN}",
+        abi.namedatalen
+      )));
+    }
+    if abi.float8byval != 1 {
+      return Err(AbiError::MagicMismatch(format!(
+        "FLOAT8PASSBYVAL mismatch: got {}, expected 1",
+        abi.float8byval
+      )));
+    }
+    Ok(abi.version)
   }
 
   fn lookup_opt_init(&self, name: &str) -> Option<PgInitFn> {
@@ -255,21 +398,27 @@ impl PgSharedLib {
   /// Resolves a PostgreSQL V1 C function symbol and verifies `pg_finfo_<sym>` reports `api_version == 1`.
   pub fn resolve_v1_fn(&self, symbol: &str) -> Result<PgV1Fn> {
     let finfo_name = format!("pg_finfo_{symbol}");
-    if let Some(finfo_raw) = self.raw_dlsym(&finfo_name)? {
-      // SAFETY: `pg_finfo_<sym>` conforms to `PgFinfoFn`.
-      let finfo_fn: PgFinfoFn = unsafe { transmute::<*mut c_void, PgFinfoFn>(finfo_raw) };
-      // SAFETY: Calling metadata descriptor getter.
-      let rec_ptr = unsafe { finfo_fn() };
-      if !rec_ptr.is_null() {
-        // SAFETY: Validated non-null `PgFinfoRecord`.
-        let rec = unsafe { *rec_ptr };
-        if rec.api_version != 1 {
-          return Err(AbiError::DynamicLoad(format!(
-            "unsupported PG calling convention version {} for symbol \"{symbol}\" (expected V1)",
-            rec.api_version
-          )));
-        }
-      }
+    let Some(finfo_raw) = self.raw_dlsym(&finfo_name)? else {
+      return Err(AbiError::DynamicLoad(format!(
+        "missing pg_finfo_{symbol}: symbol \"{symbol}\" is not a PostgreSQL V1 function"
+      )));
+    };
+    // SAFETY: `pg_finfo_<sym>` conforms to `PgFinfoFn`.
+    let finfo_fn: PgFinfoFn = unsafe { transmute::<*mut c_void, PgFinfoFn>(finfo_raw) };
+    // SAFETY: Calling metadata descriptor getter.
+    let rec_ptr = unsafe { finfo_fn() };
+    if rec_ptr.is_null() {
+      return Err(AbiError::DynamicLoad(format!(
+        "pg_finfo_{symbol} returned null"
+      )));
+    }
+    // SAFETY: Validated non-null `PgFinfoRecord`.
+    let rec = unsafe { *rec_ptr };
+    if rec.api_version != 1 {
+      return Err(AbiError::DynamicLoad(format!(
+        "unsupported PG calling convention version {} for symbol \"{symbol}\" (expected V1)",
+        rec.api_version
+      )));
     }
     let fn_raw = self.raw_dlsym(symbol)?.ok_or_else(|| {
       AbiError::DynamicLoad(format!(
@@ -286,16 +435,10 @@ impl PgSharedLib {
       .map_err(|_| AbiError::DynamicLoad(format!("invalid symbol name \"{symbol}\"")))?;
     // SAFETY: Clears prior `dlerror` before resolving `c_sym`.
     unsafe {
-      let _ = dlerror();
+      let _ = libc::dlerror();
     }
     // SAFETY: Looks up `c_sym` inside opened `self.handle`.
     let ptr = unsafe { dlsym(self.handle, c_sym.as_ptr()) };
-    if ptr.is_null()
-      && let Some(err) = last_dlerror()
-    {
-      let _ = err;
-      return Ok(None);
-    }
     if ptr.is_null() {
       return Ok(None);
     }
@@ -305,21 +448,23 @@ impl PgSharedLib {
 
 impl Drop for PgSharedLib {
   fn drop(&mut self) {
-    if let Some(fini_fn) = self.fini_fn {
-      // SAFETY: Invokes optional `_PG_fini` on module unload.
-      unsafe { fini_fn() };
-    }
-    if !self.handle.is_null() {
-      // SAFETY: Balances successful `dlopen` handle when `PgSharedLib` drops.
-      let _ = unsafe { dlclose(self.handle) };
-      self.handle = null_mut();
-    }
+    // Libraries are pinned for the process lifetime: PostgreSQL itself never unloads extension
+    // modules, and `dlclose` here would invalidate GUC target pointers and V1 code addresses that
+    // other cores or retained `FmgrInfo` handles may still use.  GUC/OID registrations are also
+    // deregistered so a future reload cannot observe stale entries.
+    guc::deregister_library(&self.path);
+    fmgr::deregister_library_fns(&self.path);
+    self.handle = null_mut();
   }
+}
+
+unsafe extern "C" {
+  fn anydb_abi_call_init(fn_ptr: PgInitFn) -> c_int;
 }
 
 fn last_dlerror() -> Option<String> {
   // SAFETY: Returns thread-local C error string from POSIX `dlerror`.
-  let ptr: *const c_char = unsafe { dlerror() };
+  let ptr: *const c_char = unsafe { libc::dlerror() };
   if ptr.is_null() {
     None
   } else {
