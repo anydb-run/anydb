@@ -438,14 +438,17 @@ impl TsVector {
       .flat_map(|lexeme| lexeme.position_li())
       .max()
       .unwrap_or(0);
-    for lexeme in &mut other.lexeme_li {
-      let mut pair_li: SmallVec<[(u16, u8); 8]> = SmallVec::with_capacity(lexeme.position_cnt());
-      for (position, weight) in lexeme.pos_weight_li() {
-        pair_li.push((position.saturating_add(shift).min(POSITION_MAX), weight));
-      }
-      if !pair_li.is_empty() {
+    if shift > 0 {
+      for lexeme in &mut other.lexeme_li {
+        if lexeme.position_cnt() == 0 {
+          continue;
+        }
+        let mut pair_li: SmallVec<[(u16, u8); 8]> = SmallVec::with_capacity(lexeme.position_cnt());
+        for (position, weight) in lexeme.pos_weight_li() {
+          pair_li.push((position.saturating_add(shift).min(POSITION_MAX), weight));
+        }
         // Clamping can collapse several positions onto `POSITION_MAX`.
-        fill_pos_pair(lexeme, pair_li);
+        fill_pos_slice(lexeme, &mut pair_li);
       }
     }
     let mut merged = self.lexeme_li;

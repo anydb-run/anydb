@@ -256,6 +256,9 @@ impl TsQuery {
           return SpanSet::default();
         };
         let mut acc = first.span_set_with_mask(vector, mask);
+        if !acc.is_match() {
+          return acc;
+        }
         for item in rest {
           acc = and_span(acc, item.span_set_with_mask(vector, mask));
           if !acc.is_match() {
