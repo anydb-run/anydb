@@ -27,7 +27,9 @@ pub(super) fn binary_info(
     kind: Some(op.result_kind(left.kind, right.kind)),
     collation: merge_collation(left.collation, right.collation),
     numeric_prec: binary_prec(left.kind, left.numeric_prec, right.kind, right.numeric_prec),
-    tail_escape: false,
+    // A `||` result can end in an unescaped LIKE escape character even when
+    // both operands are literals, so it is never assumed escape-free.
+    tail_escape: matches!(op, BinaryOp::Concat),
   };
   if base == TiKvPushdownPolicy::LocalOnly {
     return info;

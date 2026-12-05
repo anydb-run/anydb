@@ -18,7 +18,7 @@ mod scratch;
 mod text;
 
 pub use batch::{eval_batch, eval_batch_project};
-pub use cast::{CastContext, CastKind, TypeClass, can_cast, cast_kind, type_class};
+pub use cast::{CastContext, TypeClass, can_cast, type_class};
 pub use effect::EvalEffect;
 pub use error::{Error, Result};
 pub use eval::{EvalCtx, EvalPolicy, RegexStore, cast_datum, eval_row};

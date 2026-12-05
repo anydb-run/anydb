@@ -120,7 +120,7 @@ proptest! {
   #![proptest_config(ProptestConfig::with_cases(128))]
 
   #[test]
-  fn boolean_combinations_match_row_evaluator(
+  fn boolean_combination_matches_row_evaluator(
     row_li in prop::collection::vec(prop::option::of(any::<i32>()), 0..64),
     low in any::<i32>(),
     high in any::<i32>(),
@@ -255,7 +255,7 @@ fn wide_constant_falls_back_to_scalar() {
 }
 
 #[test]
-fn boolean_combinations_preserve_selection() {
+fn boolean_combination_preserves_selection() {
   let row_li = [Some(1_i32), Some(5), None, Some(9), Some(10), Some(20)];
   let mut batch = build_i32(&row_li);
   // v > 0 AND v < 10

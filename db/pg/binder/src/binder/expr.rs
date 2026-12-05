@@ -2066,12 +2066,14 @@ impl<C: CatalogView> Binder<'_, C> {
     if allow_builtin && let Some(func) = AggFunc::from_name(&func_name) {
       return self.bind_aggregate(arena, func, arg_li, modifier);
     }
-    // JSON and JSONB object builders share one implementation; only the wire
-    // type differs, and every AnyDB JSON value is already binary JSONB.
-    let builtin_name = if func_name == "json_build_object" {
-      "jsonb_build_object"
-    } else {
-      func_name.as_str()
+    // PostgreSQL spells a few engine-neutral built-ins with a `pg_` prefix or
+    // a different name; JSON and JSONB object builders share one
+    // implementation, and every AnyDB JSON value is already binary JSONB.
+    let builtin_name = match func_name.as_str() {
+      "json_build_object" => "jsonb_build_object",
+      "pg_sleep" => "sleep",
+      "pg_notify" => "notify",
+      other => other,
     };
     if allow_builtin && let Some(mut func) = FuncId::from_name(builtin_name) {
       let mut signature = func.signature();

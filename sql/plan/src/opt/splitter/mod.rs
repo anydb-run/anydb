@@ -574,7 +574,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     }
     let key = state.sort_key_li[0];
     let null_order = resolve_null_order::<D>(key.dir, key.null_order);
-    let natural = natural_scan_nulls(key.dir);
+    let natural = natural_scan_null(key.dir);
     if null_order != natural {
       return (false, false);
     }
@@ -604,11 +604,11 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   }
 }
 
-mod helpers;
+mod helper;
 mod topn;
 
-pub(crate) use helpers::*;
-pub use helpers::{analyze_aggregate, conjunct_li};
+pub(crate) use helper::*;
+pub use helper::{analyze_aggregate, conjunct_li};
 pub(crate) use state::WalkState;
 pub use topn::{detect_partition_top_n, detect_vector_top_n};
 pub(crate) use topn::{partition_limit, resolve_sort_expr, window_limit};

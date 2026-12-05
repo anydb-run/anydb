@@ -22,7 +22,7 @@ fn numeric(value: ExprNode, format: &'static str) -> Vec<ExprNode> {
 }
 
 #[test]
-fn numeric_templates_pad_group_and_fill() {
+fn numeric_template_pads_group_and_fill() {
   let case_li = [
     (ExprNode::Int4(42), "999", "  42"),
     (ExprNode::Int4(42), "FM999", "42"),
@@ -65,7 +65,7 @@ fn numeric_template_zero_fill_leading_slot() {
 }
 
 #[test]
-fn temporal_templates_match_postgres_field_output() {
+fn temporal_template_matches_postgres_field_output() {
   let node_li = [
     ExprNode::Text("2024-01-02 03:04:05.678"),
     ExprNode::Cast {
@@ -102,7 +102,7 @@ fn temporal_templates_match_postgres_field_output() {
 }
 
 #[test]
-fn null_arguments_stay_null() {
+fn null_argument_stays_null() {
   let node_li = [
     ExprNode::Null,
     ExprNode::Text("999"),

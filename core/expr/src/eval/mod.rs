@@ -185,13 +185,13 @@ impl<'a> EvalCtx<'a> {
 
   /// Dialect expression policy in effect.
   #[inline]
-  pub const fn policy(&self) -> EvalPolicy {
+  pub(crate) const fn policy(&self) -> EvalPolicy {
     self.policy
   }
 
   /// Statement timestamp in microseconds since the Unix epoch.
   #[inline]
-  pub fn now_micro(&self) -> i64 {
+  pub(crate) fn now_micro(&self) -> i64 {
     match self.now_micro.get() {
       Some(ts) => ts,
       None => {
@@ -202,7 +202,7 @@ impl<'a> EvalCtx<'a> {
     }
   }
 
-  /// Records one `pg_notify` effect against the bound session collector.
+  /// Records one `notify` effect against the bound session collector.
   ///
   /// # Errors
   ///
@@ -217,7 +217,7 @@ impl<'a> EvalCtx<'a> {
     Ok(())
   }
 
-  /// Adds one `pg_sleep` duration to the bound session collector.
+  /// Adds one `sleep` duration to the bound session collector.
   ///
   /// # Errors
   ///
@@ -314,7 +314,10 @@ impl<'a> EvalCtx<'a> {
 
 /// Casts one borrowed datum into `to` using `ctx` for text/numeric arena outputs.
 pub fn cast_datum<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
-  op::cast_value(value, to, ctx)
+  // Mirror `eval_row`: an empty input and an empty output both collapse to
+  // NULL under the Oracle policy.
+  let value = normalize(ctx, value);
+  Ok(normalize(ctx, op::cast_value(value, to, ctx)?))
 }
 
 /// Folds an empty text value into SQL `NULL` under Oracle semantics.

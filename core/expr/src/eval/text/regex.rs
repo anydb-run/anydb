@@ -102,13 +102,14 @@ fn replace_fast(
   global: bool,
 ) -> Result<String> {
   let mut out = String::with_capacity(source.len());
+  let mut piece = String::new();
   let mut last = 0;
   for capture in regex.captures_iter(source) {
     let Some(whole) = capture.get(0) else {
       continue;
     };
     text::push_bounded(&mut out, &source[last..whole.start()])?;
-    let mut piece = String::new();
+    piece.clear();
     capture.expand(template, &mut piece);
     text::push_bounded(&mut out, &piece)?;
     last = whole.end();
@@ -128,6 +129,7 @@ fn replace_fancy(
   global: bool,
 ) -> Result<String> {
   let mut out = String::with_capacity(source.len());
+  let mut piece = String::new();
   let mut last = 0;
   for capture in regex.captures_iter(source) {
     let capture = capture?;
@@ -135,7 +137,7 @@ fn replace_fancy(
       continue;
     };
     text::push_bounded(&mut out, &source[last..whole.start()])?;
-    let mut piece = String::new();
+    piece.clear();
     capture.expand(template, &mut piece);
     text::push_bounded(&mut out, &piece)?;
     last = whole.end();

@@ -6,6 +6,7 @@ use anydb_base::{
   Datum, Error as AnydbBaseError, JsonbDoc, JsonbRef, jsonb_build_array, jsonb_build_object,
   jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
 };
+use smallvec::SmallVec;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Value};
 
 use super::{EvalCtx, op::as_text};
@@ -76,7 +77,7 @@ fn call_binary<'a>(
     }
     FuncId::JsonbPathGet => {
       let seg_li = path_segment_li(second(arg_li)?)?;
-      let ref_li: Vec<&str> = seg_li.iter().map(Cow::as_ref).collect();
+      let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
       let Some(val) = jb.navigate_path(&ref_li) else {
         return Ok(Datum::Null);
       };
@@ -86,7 +87,7 @@ fn call_binary<'a>(
     }
     FuncId::JsonbPathGetText => {
       let seg_li = path_segment_li(second(arg_li)?)?;
-      let ref_li: Vec<&str> = seg_li.iter().map(Cow::as_ref).collect();
+      let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
       let Some(val) = jb.navigate_path(&ref_li) else {
         return Ok(Datum::Null);
       };
@@ -139,7 +140,7 @@ fn call_binary<'a>(
 ///
 /// Commas and braces inside a double-quoted key never terminate a segment,
 /// and a quoted key is unescaped (`\"`, `\\`) before navigation.
-fn split_json_path(path: &str) -> Vec<Cow<'_, str>> {
+fn split_json_path(path: &str) -> SmallVec<[Cow<'_, str>; 8]> {
   let trimmed = path.trim();
   let body = trimmed
     .strip_prefix('{')
@@ -147,9 +148,9 @@ fn split_json_path(path: &str) -> Vec<Cow<'_, str>> {
     .unwrap_or(trimmed);
   let body = body.trim();
   if body.is_empty() {
-    return Vec::new();
+    return SmallVec::new();
   }
-  let mut out = Vec::new();
+  let mut out = SmallVec::new();
   let mut start = 0_usize;
   let mut quoted = false;
   let mut escaped = false;
@@ -173,7 +174,12 @@ fn split_json_path(path: &str) -> Vec<Cow<'_, str>> {
 }
 
 /// Trims and unquotes one path segment.
-fn push_path_segment<'a>(body: &'a str, start: usize, end: usize, out: &mut Vec<Cow<'a, str>>) {
+fn push_path_segment<'a>(
+  body: &'a str,
+  start: usize,
+  end: usize,
+  out: &mut SmallVec<[Cow<'a, str>; 8]>,
+) {
   let segment = body[start..end].trim();
   let (segment, quoted) = segment
     .strip_prefix('"')
@@ -230,7 +236,7 @@ fn call_text<'a>(
     FuncId::JsonbPathGet => {
       let value = parse(lhs)?;
       let seg_li = path_segment_li(second(arg_li)?)?;
-      let ref_li: Vec<&str> = seg_li.iter().map(Cow::as_ref).collect();
+      let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
       match navigate_path(&value, &ref_li) {
         Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(to_json(found)?))),
         None => Ok(Datum::Null),
@@ -239,7 +245,7 @@ fn call_text<'a>(
     FuncId::JsonbPathGetText => {
       let value = parse(lhs)?;
       let seg_li = path_segment_li(second(arg_li)?)?;
-      let ref_li: Vec<&str> = seg_li.iter().map(Cow::as_ref).collect();
+      let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
       match navigate_path(&value, &ref_li).and_then(scalar_text) {
         Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(found))),
         None => Ok(Datum::Null),
@@ -470,7 +476,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
       let raw = jsonb_raw(target)?;
       let patch = jsonb_raw(value)?;
       let path_li = path_segment_li(path)?;
-      let ref_li: Vec<&str> = path_li.iter().map(Cow::as_ref).collect();
+      let ref_li: SmallVec<[&str; 8]> = path_li.iter().map(Cow::as_ref).collect();
       let flag = match arg_li.get(3).copied() {
         None => id == FuncId::JsonbSet,
         Some(Datum::Null) => return Ok(Datum::Null),
@@ -509,9 +515,9 @@ fn jsonb_raw<'a>(datum: Datum<'a>) -> Result<&'a [u8]> {
   }
 }
 
-fn path_segment_li<'a>(datum: Datum<'a>) -> Result<Vec<Cow<'a, str>>> {
+fn path_segment_li<'a>(datum: Datum<'a>) -> Result<SmallVec<[Cow<'a, str>; 8]>> {
   if let Datum::Array(array) = datum {
-    let mut out = Vec::with_capacity(array.len());
+    let mut out = SmallVec::with_capacity(array.len());
     for index in 0..array.len() {
       if array.is_null(index) {
         return Err(Error::InvalidArgument(

@@ -91,7 +91,7 @@ fn numeric_infinity_arithmetic_follows_postgres() -> Result<(), Error> {
 }
 
 #[test]
-fn shifts_keep_the_operand_width() -> Result<(), Error> {
+fn shift_keeps_the_operand_width() -> Result<(), Error> {
   let shift = |left: ExprNode, right: ExprNode, op: BinaryOp| {
     let node_li = [left, right, binary(op, ExprId(0), ExprId(1))];
     let ir = ExprIr::from_node_li(&node_li);
@@ -400,7 +400,7 @@ fn pushdown_rejects_tikv_incompatible_builtin() {
   };
   let text_hint = [ColumnHint::new(SqlType::Text)];
   let float_hint = [ColumnHint::new(SqlType::Float8)];
-  let two_args = [ExprId(0), ExprId(1)];
+  let two_arg = [ExprId(0), ExprId(1)];
   let one_arg = [ExprId(0)];
 
   let like_insensitive = [
@@ -408,7 +408,7 @@ fn pushdown_rejects_tikv_incompatible_builtin() {
     ExprNode::Text("a%"),
     call(FuncId::LikeInsensitive, 2),
   ];
-  assert!(pushable(&like_insensitive, &two_args, &text_hint, EvalPolicy::PG).is_local());
+  assert!(pushable(&like_insensitive, &two_arg, &text_hint, EvalPolicy::PG).is_local());
 
   for id in [
     FuncId::Trunc,
@@ -422,7 +422,7 @@ fn pushdown_rejects_tikv_incompatible_builtin() {
   }
   for id in [FuncId::Power, FuncId::Pow] {
     let node_li = [ExprNode::Column(0), ExprNode::Float8(2.0), call(id, 2)];
-    assert!(pushable(&node_li, &two_args, &float_hint, EvalPolicy::PG).is_local());
+    assert!(pushable(&node_li, &two_arg, &float_hint, EvalPolicy::PG).is_local());
   }
   // `round` with a scale argument has a different TiKV signature.
   let rounded = [
@@ -430,7 +430,7 @@ fn pushdown_rejects_tikv_incompatible_builtin() {
     ExprNode::Int4(2),
     call(FuncId::Round, 2),
   ];
-  assert!(pushable(&rounded, &two_args, &float_hint, EvalPolicy::PG).is_local());
+  assert!(pushable(&rounded, &two_arg, &float_hint, EvalPolicy::PG).is_local());
   // `ceil` with exactly one float argument maps exactly.
   let ceil = [ExprNode::Column(0), call(FuncId::Ceil, 1)];
   assert!(!pushable(&ceil, &one_arg, &float_hint, EvalPolicy::PG).is_local());

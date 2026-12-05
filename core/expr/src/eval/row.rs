@@ -74,7 +74,7 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
       return Err(Error::StackOverflow(MAX_FRAME));
     }
     match task {
-      Task::Eval(id) => eval_node(ir, id, ctx, &mut task_li, &mut val_li)?,
+      Task::Eval(id) => eval_node(ir, id, ctx, &mut task_li, &mut val_li, &mut case_tail_cnt)?,
       Task::Unary(op) => {
         let value = val_li
           .pop()
@@ -270,6 +270,7 @@ fn eval_node<'a>(
   ctx: &'a EvalCtx<'a>,
   task_li: &mut SmallVec<[Task<'a>; 24]>,
   val_li: &mut SmallVec<[Datum<'a>; 16]>,
+  case_tail_cnt: &mut usize,
 ) -> Result<()> {
   let node = ir.node(id).ok_or(Error::BadExprId(id.0))?;
   match node {
@@ -330,6 +331,12 @@ fn eval_node<'a>(
         return Err(Error::InvalidArgument("CASE arms must be pairs"));
       }
       if when_li.is_empty() {
+        // An empty arm list tail-jumps to `default` without growing the task
+        // stack, so a cyclic IR could loop forever without this budget.
+        *case_tail_cnt = case_tail_cnt.saturating_add(1);
+        if *case_tail_cnt > MAX_FRAME {
+          return Err(Error::StackOverflow(MAX_FRAME));
+        }
         task_li.push(Task::Eval(*default));
       } else {
         task_li.push(Task::CaseTest {

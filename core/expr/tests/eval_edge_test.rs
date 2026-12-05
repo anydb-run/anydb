@@ -69,6 +69,20 @@ fn cyclic_case_default_stops_at_the_frame_bound() {
 }
 
 #[test]
+fn cyclic_empty_case_default_stops_at_the_frame_bound() {
+  // An arm-less `CASE ... ELSE <itself> END` also tail-jumps without pushing
+  // a frame, so the empty-arm path must share the same tail budget.
+  let node_li = [ExprNode::Case {
+    when_li: 0..0,
+    default: ExprId(0),
+  }];
+  assert!(matches!(
+    eval(&node_li, &[], ExprId(0), &[], EvalPolicy::PG),
+    Err(Error::StackOverflow(_))
+  ));
+}
+
+#[test]
 fn array_append_adopts_packed_element_value() -> Result<(), Error> {
   let node_li = [
     ExprNode::Text("{1.5,2.5}"),

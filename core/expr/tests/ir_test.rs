@@ -3,9 +3,8 @@
 use core::mem::{align_of, size_of};
 
 use anydb_base::SqlType;
-use anydb_expr::{
-  BinaryOp, CastContext, CastKind, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, can_cast, cast_kind,
-};
+use anydb_expr::{BinaryOp, CastContext, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, can_cast};
+use strum::IntoEnumIterator;
 
 #[ctor::ctor(unsafe)]
 fn init() {
@@ -51,31 +50,28 @@ fn argument_slice_is_indirected_by_id() {
 
 #[test]
 fn cast_matrix_classifies_postgres_context() {
-  assert_eq!(cast_kind(SqlType::Int2, SqlType::Int4), CastKind::Implicit);
-  assert_eq!(cast_kind(SqlType::Int4, SqlType::Int8), CastKind::Implicit);
-  assert_eq!(
-    cast_kind(SqlType::Int4, SqlType::Float8),
-    CastKind::Implicit
-  );
-  assert_eq!(
-    cast_kind(SqlType::Int4, SqlType::Numeric),
-    CastKind::Implicit
-  );
-  assert_eq!(
-    cast_kind(SqlType::Int8, SqlType::Int2),
-    CastKind::Assignment
-  );
-  assert_eq!(cast_kind(SqlType::Text, SqlType::Int4), CastKind::Explicit);
-  assert_eq!(
-    cast_kind(SqlType::Uuid, SqlType::Text),
-    CastKind::Assignment
-  );
-
+  // Widening numeric coercions are implicit.
   assert!(can_cast(
     SqlType::Int2,
     SqlType::Int4,
     CastContext::Implicit
   ));
+  assert!(can_cast(
+    SqlType::Int4,
+    SqlType::Int8,
+    CastContext::Implicit
+  ));
+  assert!(can_cast(
+    SqlType::Int4,
+    SqlType::Float8,
+    CastContext::Implicit
+  ));
+  assert!(can_cast(
+    SqlType::Int4,
+    SqlType::Numeric,
+    CastContext::Implicit
+  ));
+  // A narrowing integer cast needs an assignment context.
   assert!(!can_cast(
     SqlType::Int8,
     SqlType::Int2,
@@ -86,6 +82,28 @@ fn cast_matrix_classifies_postgres_context() {
     SqlType::Int2,
     CastContext::Assignment
   ));
+  // Parsing text needs an explicit cast, while rendering to text is implicit
+  // only for the same type.
+  assert!(!can_cast(
+    SqlType::Text,
+    SqlType::Int4,
+    CastContext::Assignment
+  ));
+  assert!(can_cast(
+    SqlType::Text,
+    SqlType::Int4,
+    CastContext::Explicit
+  ));
+  assert!(!can_cast(
+    SqlType::Uuid,
+    SqlType::Text,
+    CastContext::Implicit
+  ));
+  assert!(can_cast(
+    SqlType::Uuid,
+    SqlType::Text,
+    CastContext::Assignment
+  ));
   assert!(can_cast(
     SqlType::Text,
     SqlType::Uuid,
@@ -94,6 +112,29 @@ fn cast_matrix_classifies_postgres_context() {
   assert!(!can_cast(
     SqlType::Uuid,
     SqlType::Int4,
+    CastContext::Explicit
+  ));
+  // Bit strings exchange with text and integers only.
+  assert!(can_cast(SqlType::Text, SqlType::Bit, CastContext::Explicit));
+  assert!(can_cast(SqlType::Int4, SqlType::Bit, CastContext::Explicit));
+  assert!(can_cast(
+    SqlType::VarBit,
+    SqlType::Text,
+    CastContext::Assignment
+  ));
+  assert!(!can_cast(
+    SqlType::Float8,
+    SqlType::Bit,
+    CastContext::Explicit
+  ));
+  assert!(!can_cast(
+    SqlType::Bool,
+    SqlType::Bit,
+    CastContext::Explicit
+  ));
+  assert!(!can_cast(
+    SqlType::Date,
+    SqlType::Bit,
     CastContext::Explicit
   ));
   assert!(can_cast(
@@ -116,7 +157,7 @@ fn cast_matrix_classifies_postgres_context() {
 #[test]
 fn function_registry_round_trips_every_name() {
   let mut count = 0;
-  for id in FuncId::list() {
+  for id in FuncId::iter() {
     count += 1;
     assert_eq!(FuncId::from_name(id.sql_name()), Some(id));
     assert!(!id.sql_name().is_empty());

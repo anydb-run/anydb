@@ -25,7 +25,10 @@ fn integer_comparison_is_exact() {
       right: ExprId(1),
     },
   ];
-  assert!(policy_of(&node_li, ExprId(2), &hint).is_exact());
+  assert_eq!(
+    policy_of(&node_li, ExprId(2), &hint),
+    TiKvPushdownPolicy::ExactPushable
+  );
 }
 
 #[test]
@@ -142,7 +145,7 @@ fn integer_arithmetic_requires_guard() {
 
 #[test]
 fn unbounded_numeric_is_local_only() {
-  let unbounded_hint = [ColumnHint::new(SqlType::Numeric).with_numeric_prec(None)];
+  let unbounded_hint = [ColumnHint::new(SqlType::Numeric)];
   let unbounded = SchemaHint::new(&unbounded_hint, &[]);
   let node_li = [
     ExprNode::Column(0),
@@ -157,7 +160,10 @@ fn unbounded_numeric_is_local_only() {
 
   let bounded_hint = [ColumnHint::numeric(38)];
   let bounded = SchemaHint::new(&bounded_hint, &[]);
-  assert!(policy_of(&node_li, ExprId(2), &bounded).is_exact());
+  assert_eq!(
+    policy_of(&node_li, ExprId(2), &bounded),
+    TiKvPushdownPolicy::ExactPushable
+  );
 
   let wide_hint = [ColumnHint::numeric(39)];
   let too_wide = SchemaHint::new(&wide_hint, &[]);
@@ -220,7 +226,10 @@ fn vector_function_classification() {
   ];
   let arg_li = [ExprId(0)];
   let ir = ExprIr::new(&norm, &arg_li);
-  assert!(is_tikv_pushable(&ir, ExprId(1), &hint, EvalPolicy::PG).is_exact());
+  assert_eq!(
+    is_tikv_pushable(&ir, ExprId(1), &hint, EvalPolicy::PG),
+    TiKvPushdownPolicy::ExactPushable
+  );
 
   let wrong_hint = [ColumnHint::new(SqlType::Int4)];
   let wrong = SchemaHint::new(&wrong_hint, &[]);
@@ -267,7 +276,7 @@ fn regex_and_locale_text_are_local_only() {
 }
 
 #[test]
-fn casts_follow_the_safety_matrix() {
+fn cast_follows_the_safety_matrix() {
   let text_hint = [ColumnHint::new(SqlType::Text)];
   let text = SchemaHint::new(&text_hint, &[]);
   let to_int = [
@@ -334,7 +343,10 @@ fn boolean_connector_merges_child_policy() {
     ExprNode::Bool(true),
     ExprNode::And(ExprId(2), ExprId(3)),
   ];
-  assert!(policy_of(&exact_and, ExprId(4), &hint).is_exact());
+  assert_eq!(
+    policy_of(&exact_and, ExprId(4), &hint),
+    TiKvPushdownPolicy::ExactPushable
+  );
 
   let text_hint = [ColumnHint::new(SqlType::Text)];
   let text = SchemaHint::new(&text_hint, &[]);
@@ -397,7 +409,10 @@ fn case_result_type_ignores_when_condition() {
   ];
   let arg_li = [ExprId(0), ExprId(1)];
   let ir = ExprIr::new(&node_li, &arg_li);
-  assert!(is_tikv_pushable(&ir, ExprId(5), &int, EvalPolicy::PG).is_exact());
+  assert_eq!(
+    is_tikv_pushable(&ir, ExprId(5), &int, EvalPolicy::PG),
+    TiKvPushdownPolicy::ExactPushable
+  );
 
   let locale_hint = [
     ColumnHint::new(SqlType::Bool),
@@ -457,7 +472,7 @@ fn is_distinct_and_null_if_mirror_equality_guard() {
   ));
 
   let numeric_hint = [
-    ColumnHint::new(SqlType::Numeric).with_numeric_prec(None),
+    ColumnHint::new(SqlType::Numeric),
     ColumnHint::new(SqlType::Int4),
   ];
   let numeric = SchemaHint::new(&numeric_hint, &[]);
@@ -477,8 +492,14 @@ fn is_distinct_and_null_if_mirror_equality_guard() {
     ColumnHint::new(SqlType::Int4),
   ];
   let int = SchemaHint::new(&int_hint, &[]);
-  assert!(policy_of(&is_distinct, ExprId(2), &int).is_exact());
-  assert!(policy_of(&null_if, ExprId(2), &int).is_exact());
+  assert_eq!(
+    policy_of(&is_distinct, ExprId(2), &int),
+    TiKvPushdownPolicy::ExactPushable
+  );
+  assert_eq!(
+    policy_of(&null_if, ExprId(2), &int),
+    TiKvPushdownPolicy::ExactPushable
+  );
 }
 
 #[test]

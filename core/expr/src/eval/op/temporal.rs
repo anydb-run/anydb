@@ -87,9 +87,9 @@ pub(crate) fn temporal_arithmetic(
 
 /// Shifts a `time` value by an interval, wrapping inside one day.
 pub(crate) fn time_shift(micro_us: i64, interval: &SqlInterval, sign: i128) -> Result<i64> {
-  let delta = i128::from(interval.micro) + i128::from(interval.day) * i128::from(MICROS_PER_DAY);
+  let delta = i128::from(interval.micro) + i128::from(interval.day) * i128::from(MICRO_PER_DAY);
   let total = i128::from(micro_us) + sign * delta;
-  i64::try_from(total.rem_euclid(i128::from(MICROS_PER_DAY)))
+  i64::try_from(total.rem_euclid(i128::from(MICRO_PER_DAY)))
     .map_err(|_| Error::NumericOutOfRange("time"))
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn interval_shift(
 /// Converts day_cnt since the Unix epoch into a UTC midnight `Timestamp`.
 pub(crate) fn date_to_timestamp(day_cnt: i32) -> Result<jiff::Timestamp> {
   let micro_us = i64::from(day_cnt)
-    .checked_mul(MICROS_PER_DAY)
+    .checked_mul(MICRO_PER_DAY)
     .ok_or(Error::NumericOutOfRange("timestamp"))?;
   timestamp_from_micro(micro_us)
 }
@@ -135,7 +135,7 @@ pub(crate) fn cast_to_date(value: Datum<'_>) -> Result<Datum<'static>> {
     Datum::Date(day_cnt) => Ok(Datum::Date(day_cnt)),
     other => {
       let stamp = cast_to_timestamp(other)?;
-      let day_cnt = stamp.as_microsecond().div_euclid(MICROS_PER_DAY);
+      let day_cnt = stamp.as_microsecond().div_euclid(MICRO_PER_DAY);
       let day_cnt = i32::try_from(day_cnt).map_err(|_| Error::NumericOutOfRange("date"))?;
       Ok(Datum::Date(day_cnt))
     }
@@ -161,7 +161,7 @@ pub(crate) fn cast_to_time(value: Datum<'_>) -> Result<Datum<'static>> {
   }
   let stamp = cast_to_timestamp(value)?;
   Ok(Datum::Time(
-    stamp.as_microsecond().rem_euclid(MICROS_PER_DAY),
+    stamp.as_microsecond().rem_euclid(MICRO_PER_DAY),
   ))
 }
 
@@ -171,7 +171,7 @@ pub(crate) fn cast_to_time_tz(value: Datum<'_>) -> Result<Datum<'static>> {
     Datum::TimeTz(micro, offset) => Ok(Datum::TimeTz(micro, offset)),
     Datum::Time(micro) => Ok(Datum::TimeTz(micro, 0)),
     Datum::Timestamp(stamp) => Ok(Datum::TimeTz(
-      stamp.as_microsecond().rem_euclid(MICROS_PER_DAY),
+      stamp.as_microsecond().rem_euclid(MICRO_PER_DAY),
       0,
     )),
     Datum::Text(raw) => parse_timetz_text(raw)

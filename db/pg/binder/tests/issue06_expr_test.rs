@@ -53,6 +53,16 @@ fn sys_call(plan: &PlanIr, name: &str) -> Option<(u32, u32)> {
 }
 
 #[test]
+fn pg_sleep_and_pg_notify_map_to_engine_neutral_id() -> Result<(), Error> {
+  let sleep = bind("SELECT pg_sleep(0)")?;
+  assert!(func_call(&sleep, FuncId::Sleep).is_some());
+
+  let notify = bind("SELECT pg_notify('chan', 'payload')")?;
+  assert!(func_call(&notify, FuncId::Notify).is_some());
+  Ok(())
+}
+
+#[test]
 fn jsonb_build_object_keeps_every_argument() -> Result<(), Error> {
   let plan = bind("SELECT jsonb_build_object('a', 1, 'b', 2)")?;
   let (start, end) =

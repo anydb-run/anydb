@@ -3,15 +3,15 @@
 use itoa::Buffer as ItoaBuffer;
 use jiff::{Timestamp, tz::TimeZone};
 
-use crate::error::{Error, Result};
-
-/// Microseconds in one day.
-pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
+use crate::{
+  error::{Error, Result},
+  eval::op::MICRO_PER_DAY,
+};
 
 /// Converts an epoch day into a UTC midnight timestamp.
 pub(crate) fn date_stamp(day_cnt: i32) -> Result<Timestamp> {
   let micro_us = i64::from(day_cnt)
-    .checked_mul(MICROS_PER_DAY)
+    .checked_mul(MICRO_PER_DAY)
     .ok_or(Error::NumericOutOfRange("date"))?;
   Timestamp::from_microsecond(micro_us).map_err(|_| Error::NumericOutOfRange("date"))
 }
@@ -55,7 +55,7 @@ pub(crate) fn stamp_part(stamp: Timestamp) -> StampPart {
 
 /// Splits one time-of-day value into template fields.
 pub(crate) fn time_part(micro_us: i64, offset_sec: i32) -> StampPart {
-  let tod = micro_us.rem_euclid(MICROS_PER_DAY);
+  let tod = micro_us.rem_euclid(MICRO_PER_DAY);
   StampPart {
     year: 1970,
     month: 1,
@@ -493,14 +493,13 @@ pub(crate) fn day_name(weekday: u32, abbr: usize) -> &'static str {
 
 /// Appends one name, padded to `width` in non-fill mode.
 pub(crate) fn push_name(out: &mut String, name: &str, width: usize, fill: bool, case: NameCase) {
-  let text = match case {
-    NameCase::Upper => name.to_ascii_uppercase(),
-    NameCase::Title => String::from(name),
-    NameCase::Lower => name.to_ascii_lowercase(),
-  };
-  out.push_str(&text);
+  match case {
+    NameCase::Upper => out.extend(name.chars().map(|ch| ch.to_ascii_uppercase())),
+    NameCase::Title => out.push_str(name),
+    NameCase::Lower => out.extend(name.chars().map(|ch| ch.to_ascii_lowercase())),
+  }
   if !fill {
-    for _ in text.len()..width {
+    for _ in name.len()..width {
       out.push(' ');
     }
   }

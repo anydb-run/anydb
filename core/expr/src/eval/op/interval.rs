@@ -16,11 +16,11 @@ pub(crate) fn interval_diff(left: &Timestamp, right: &Timestamp) -> Result<Datum
     .checked_sub(right.as_microsecond())
     .ok_or_else(|| Error::NumericOutOfRange("interval"))?;
   let day =
-    i32::try_from(micro / MICROS_PER_DAY).map_err(|_| Error::NumericOutOfRange("interval"))?;
+    i32::try_from(micro / MICRO_PER_DAY).map_err(|_| Error::NumericOutOfRange("interval"))?;
   Ok(Datum::Interval(SqlInterval {
     month: 0,
     day,
-    micro: micro % MICROS_PER_DAY,
+    micro: micro % MICRO_PER_DAY,
   }))
 }
 
@@ -41,10 +41,10 @@ pub(crate) fn interval_combine(
   // Merge days and the time part, then split with truncating division so a
   // negative sub-day remainder keeps its sign instead of becoming
   // `-1 day + 23:00:00`.
-  let total = i128::from(day) * i128::from(MICROS_PER_DAY) + i128::from(micro);
-  let day = i32::try_from(total / i128::from(MICROS_PER_DAY))
+  let total = i128::from(day) * i128::from(MICRO_PER_DAY) + i128::from(micro);
+  let day = i32::try_from(total / i128::from(MICRO_PER_DAY))
     .map_err(|_| Error::NumericOutOfRange("interval"))?;
-  let micro = i64::try_from(total % i128::from(MICROS_PER_DAY))
+  let micro = i64::try_from(total % i128::from(MICRO_PER_DAY))
     .map_err(|_| Error::NumericOutOfRange("interval"))?;
   Ok(SqlInterval {
     month: left

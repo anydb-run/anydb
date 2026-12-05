@@ -608,7 +608,9 @@ pub(crate) fn float_binary<'a>(
   let left = numeric_as_f64(left)?;
   let right = numeric_as_f64(right)?;
   // Both operands converted, so a zero divisor is a real division by zero.
-  if matches!(op, BinaryOp::Div | BinaryOp::Mod) && ctx.policy().div_by_zero_null && right == 0.0 {
+  // PostgreSQL has no floating modulo overload, so `%` must keep raising the
+  // binder's `42883` instead of being hidden by the NULL-on-zero policy.
+  if op == BinaryOp::Div && ctx.policy().div_by_zero_null && right == 0.0 {
     return Ok(Datum::Null);
   }
   let saturate = ctx.policy().overflow_saturate;

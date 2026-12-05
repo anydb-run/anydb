@@ -66,7 +66,7 @@ fn func_class(
 ) -> (TiKvPushdownPolicy, SqlType) {
   let local = TiKvPushdownPolicy::LocalOnly;
   if is_vector_func(id) {
-    if !vector_args_ok(id, arg_li) {
+    if !vector_arg_ok(id, arg_li) {
       return (local, id.signature().ret);
     }
     return (base.merge(vector_guard(id)), id.signature().ret);
@@ -141,7 +141,7 @@ fn is_vector_func(id: FuncId) -> bool {
 }
 
 /// Whether every vector argument has the exact expected arity and type.
-fn vector_args_ok(id: FuncId, arg_li: &[NodeInfo]) -> bool {
+fn vector_arg_ok(id: FuncId, arg_li: &[NodeInfo]) -> bool {
   arg_li.len() == id.signature().arg_li.len()
     && arg_li.iter().all(|info| info.kind == Some(SqlType::Vector))
 }
