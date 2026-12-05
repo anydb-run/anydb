@@ -1,0 +1,621 @@
+impl InsertExec {
+  /// Creates the insert operator.
+  ///
+  /// Unique index expressions are compiled here so a later conflict probe
+  /// never recompiles catalog bytes per row.
+  pub fn new(
+    store: TableStore,
+    txn: Rc<Mutex<SqlTxn>>,
+    input: Box<PhysExec>,
+    cfg: InsertCfg,
+  ) -> Result<Self> {
+    let probe_li = compile_probe_li(&store, &store.full_projection())?;
+    Ok(Self {
+      out_ty: cfg.out_ty.clone(),
+      store: Box::new(store),
+      txn,
+      input,
+      cfg,
+      conflict: None,
+      conflict_target: None,
+      returning: None,
+      auto_id: None,
+      check: None,
+      probe_li,
+      touched: HashSet::default(),
+      done: false,
+    })
+  }
+
+  /// Attaches an `ON CONFLICT` clause.
+  pub fn with_conflict(mut self, conflict: ConflictSpec) -> Self {
+    self.conflict = Some(Box::new(conflict));
+    self
+  }
+
+  /// Restricts `ON CONFLICT` interception to collisions matching `target_col_li`.
+  ///
+  /// When non-empty, any collision on a different unique index raises `23505`.
+  pub fn with_conflict_target(mut self, mut target_col_li: Vec<ColId>) -> Self {
+    target_col_li.sort_unstable();
+    target_col_li.dedup();
+    self.conflict_target = Some(target_col_li);
+    self
+  }
+
+  /// Attaches a `RETURNING` projection.
+  pub fn with_returning(mut self, returning: ReturningSpec) -> Self {
+    self.returning = Some(Box::new(returning));
+    self
+  }
+
+  /// Attaches the row-security `WITH CHECK` predicate of the target table.
+  pub fn with_check(mut self, check: Predicate) -> Self {
+    self.check = Some(check);
+    self
+  }
+
+  /// Attaches a deferred identity column.
+  pub fn with_auto_id(mut self, auto_id: DeferredAutoId) -> Self {
+    self.auto_id = Some(Box::new(auto_id));
+    self
+  }
+
+  /// Number of durable AutoID reservations issued so far.
+  pub fn auto_id_fetch_cnt(&self) -> u64 {
+    self.auto_id.as_ref().map_or(0, |auto| auto.fetch_cnt())
+  }
+
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
+    if self.done {
+      return Ok(None);
+    }
+    self.done = true;
+    ensure_writable(&self.store)?;
+    let projection = self.store.full_projection();
+    // Materialize the source before mutating the target so a self-referencing
+    // `INSERT INTO t SELECT ... FROM t` never observes its own writes.
+    let input_row_li = collect_all_async(&mut self.input, ctx).await?;
+    ensure_work_mem(
+      input_row_li
+        .len()
+        .saturating_mul(self.cfg.table_col_li.len().max(1))
+        .saturating_mul(size_of::<OwnedDatum>()),
+      ctx.work_mem,
+    )?;
+    let mut returning_row_li = Vec::new();
+    for input_row in input_row_li {
+      ctx.checkpoint().await?;
+      let mut value_li = self.supplied_li(&input_row);
+      let mut full_row = self.full_row(&value_li);
+      validate_not_null(&self.store, &full_row)?;
+      let auto_missing = self.auto_id.as_ref().is_some_and(|auto| {
+        let auto_col = self.cfg.table_col_li.get(auto.col).copied();
+        auto_col.is_none_or(|auto_col| {
+          value_li
+            .iter()
+            .all(|(col, value)| *col != auto_col || value.is_null())
+        })
+      });
+      let defer = self.auto_id.as_ref().is_some_and(|auto| auto.defer);
+      let mut allocated = None;
+      if !auto_missing || !defer {
+        allocated = self
+          .allocate_auto_id(&mut value_li, &mut full_row, ctx)
+          .await?;
+      }
+      let probe_handle = self.handle_of(&full_row).ok();
+      let conflict = self
+        .find_conflict(probe_handle.as_ref(), &full_row, &projection, ctx)
+        .await?;
+      if let Some((existing_handle, existing_row)) = conflict {
+        if let Some(id) = allocated
+          && let Some(auto_id) = &self.auto_id
+        {
+          auto_id.cache.try_rollback_last(auto_id.key, id);
+        }
+        let Some(conflict_spec) = self.conflict.clone() else {
+          return Err(Error::DuplicateKey);
+        };
+        self
+          .apply_conflict(
+            &conflict_spec,
+            &existing_handle,
+            (&existing_row, &full_row),
+            &mut returning_row_li,
+            ctx,
+          )
+          .await?;
+        continue;
+      }
+      if auto_missing && defer {
+        allocated = self
+          .allocate_auto_id(&mut value_li, &mut full_row, ctx)
+          .await?;
+      }
+      if let Some(check) = &self.check
+        && !check.matches_in(&full_row, ctx)?
+      {
+        return Err(Error::PolicyViolation);
+      }
+      let handle = self.handle_of(&full_row)?;
+      let inserted = {
+        let mut txn = ctx.race(self.txn.lock()).await?;
+        if !txn.can_pipeline() {
+          let key = self.store.row_key(&handle);
+          ctx
+            .race(txn.lock_key_li(from_ref(&key), LockStrength::Update, LockWait::Block))
+            .await?
+            .map_err(Error::Store)?;
+        }
+        self.store.insert(&mut txn, &handle, &value_li)
+      };
+      if let Err(err) = inserted {
+        if let Some(id) = allocated
+          && let Some(auto_id) = &self.auto_id
+        {
+          auto_id.cache.try_rollback_last(auto_id.key, id);
+        }
+        return Err(Error::Store(err));
+      }
+      if self.returning.is_some() {
+        let new_row = self
+          .fetch_row(&handle, &projection, ctx)
+          .await?
+          .unwrap_or_else(|| full_row.clone());
+        let old_row = vec![OwnedDatum::Null; new_row.len()];
+        self.push_returning(&mut returning_row_li, &old_row, &new_row, ctx)?;
+      }
+    }
+    if returning_row_li.is_empty() {
+      return Ok(None);
+    }
+    Ok(Some(DataChunk::from_row_li(
+      self.out_ty.clone(),
+      returning_row_li,
+    )?))
+  }
+
+  /// Pairs the input row with the columns the statement actually supplied.
+  fn supplied_li(&self, input_row: &[OwnedDatum]) -> Vec<(ColId, OwnedDatum)> {
+    self
+      .cfg
+      .col_li
+      .iter()
+      .copied()
+      .zip(input_row.iter().cloned())
+      .collect()
+  }
+
+  /// Materializes the table row, filling omitted columns from the catalog.
+  fn full_row(&self, value_li: &[(ColId, OwnedDatum)]) -> DataRow {
+    self
+      .cfg
+      .table_col_li
+      .iter()
+      .map(|col| {
+        value_li
+          .iter()
+          .rev()
+          .find(|(supplied, _)| supplied == col)
+          .map(|(_, value)| value.clone())
+          .or_else(|| {
+            self
+              .store
+              .meta()
+              .column(*col)
+              .and_then(|meta| meta.default_val.clone())
+          })
+          .unwrap_or(OwnedDatum::Null)
+      })
+      .collect()
+  }
+
+  async fn allocate_auto_id<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    value_li: &mut Vec<(ColId, OwnedDatum)>,
+    full_row: &mut DataRow,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<i64>> {
+    let Some(auto_id) = &mut self.auto_id else {
+      return Ok(None);
+    };
+    let col_id = self
+      .cfg
+      .table_col_li
+      .get(auto_id.col)
+      .copied()
+      .ok_or(Error::Invalid(
+        "identity column is outside the table projection",
+      ))?;
+    let supplied = value_li
+      .iter()
+      .rev()
+      .find(|(col, _)| *col == col_id)
+      .map(|(_, value)| value.clone());
+    if let Some(value) = supplied.filter(|value| !value.is_null()) {
+      if let Some(id) = as_i64(&value) {
+        // `rebase` already advances the slot to `watermark + 1`, so the
+        // explicit identifier is the watermark and not one past it.
+        ctx
+          .race(
+            auto_id
+              .cache
+              .rebase(auto_id.key, auto_id.kind, id, now_ms()),
+          )
+          .await??;
+      }
+      return Ok(None);
+    }
+    let id = ctx
+      .race(auto_id.cache.alloc_one(auto_id.key, auto_id.kind, now_ms()))
+      .await??;
+    if let Some(slot) = value_li.iter_mut().find(|(col, _)| *col == col_id) {
+      slot.1 = OwnedDatum::Int8(id);
+    } else {
+      value_li.push((col_id, OwnedDatum::Int8(id)));
+    }
+    if let Some(slot) = full_row.get_mut(auto_id.col) {
+      *slot = OwnedDatum::Int8(id);
+    }
+    Ok(Some(id))
+  }
+
+  fn handle_of(&self, full_row: &[OwnedDatum]) -> Result<Handle> {
+    let value = full_row
+      .get(
+        self
+          .cfg
+          .table_col_li
+          .iter()
+          .position(|col| *col == self.cfg.handle_col)
+          .unwrap_or(0),
+      )
+      .unwrap_or(&OwnedDatum::Null);
+    let col_ty = self
+      .store
+      .meta()
+      .column(self.cfg.handle_col)
+      .map_or(SqlType::Unknown, |col| col.pg_type);
+    pk_handle_of_value(value, col_ty)
+  }
+
+  async fn fetch_row<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    handle: &Handle,
+    projection: &[ColId],
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataRow>> {
+    let mut txn = ctx.race(self.txn.lock()).await?;
+    let value_li = ctx
+      .race(self.store.get(&mut txn, handle, projection))
+      .await?
+      .map_err(Error::Store)?;
+    Ok(value_li.map(|value_li| project_row(&value_li, projection)))
+  }
+
+  /// Finds an existing row that conflicts on the arbiter primary key or unique
+  /// secondary index, rejecting non-arbiter unique violations immediately.
+  async fn find_conflict<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    handle: Option<&Handle>,
+    full_row: &DataRow,
+    projection: &[ColId],
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<(Handle, DataRow)>> {
+    let arbiter_target = self
+      .conflict_target
+      .as_deref()
+      .filter(|cols| !cols.is_empty());
+    let mut txn = ctx.race(self.txn.lock()).await?;
+    if let Some(handle) = handle
+      && let Some(value_li) = ctx
+        .race(self.store.get(&mut txn, handle, projection))
+        .await?
+        .map_err(Error::Store)?
+    {
+      if let Some(target_li) = arbiter_target
+        && target_li != [self.cfg.handle_col]
+      {
+        return Err(Error::DuplicateKey);
+      }
+      return Ok(Some((handle.clone(), project_row(&value_li, projection))));
+    }
+    let Some((found_handle, found_row, mut key_col_li)) = unique_conflict_detail(
+      &self.store,
+      &mut txn,
+      &self.probe_li,
+      None,
+      (full_row, projection),
+      ctx,
+    )
+    .await?
+    else {
+      return Ok(None);
+    };
+    if let Some(target_li) = arbiter_target {
+      key_col_li.sort_unstable();
+      key_col_li.dedup();
+      if key_col_li.as_slice() != target_li {
+        return Err(Error::DuplicateKey);
+      }
+    }
+    Ok(Some((found_handle, found_row)))
+  }
+
+  async fn apply_conflict<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    conflict: &ConflictSpec,
+    handle: &Handle,
+    row_pair: (&[OwnedDatum], &[OwnedDatum]),
+    out: &mut Vec<DataRow>,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
+    let (existing_row, proposed_row) = row_pair;
+    // The binder places the proposed row after the target row, so
+    // `EXCLUDED` slots address the second block exactly as they do in the
+    // conflict expressions bound by `bind_on_conflict`.
+    let mut combined = Vec::with_capacity(existing_row.len() + proposed_row.len());
+    combined.extend_from_slice(existing_row);
+    combined.extend_from_slice(proposed_row);
+    if let Some(filter) = &conflict.using_filter
+      && !filter.matches_in(&combined, ctx)?
+    {
+      return Err(Error::PolicyViolation);
+    }
+    match &conflict.action {
+      ConflictActionSpec::Nothing => Ok(()),
+      ConflictActionSpec::Update {
+        set_li,
+        where_clause,
+      } => {
+        if let Some(where_clause) = where_clause
+          && !where_clause.matches_in(&combined, ctx)?
+        {
+          return Ok(());
+        }
+        let key = self.store.row_key(handle);
+        if !self.touched.insert(key) {
+          return Err(Error::DuplicateConflictRow);
+        }
+        let mut updated = existing_row.to_vec();
+        for (col, expr) in set_li {
+          let value = expr.eval_in(&combined, ctx)?;
+          if let Some(slot) = updated.get_mut(*col) {
+            *slot = value;
+          }
+        }
+        if let Some(check) = &conflict.check
+          && !check.matches_in(&updated, ctx)?
+        {
+          return Err(Error::PolicyViolation);
+        }
+        let projection = self.store.full_projection();
+        let handle_slot = handle_slot(&projection, self.cfg.handle_col)?;
+        let replaced = {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          replace_row(
+            &ReplaceSpec {
+              store: &self.store,
+              projection: &projection,
+              handle_slot,
+              handle_col: self.cfg.handle_col,
+            },
+            &self.probe_li,
+            &mut txn,
+            handle,
+            &updated,
+            ctx,
+          )
+          .await?
+        };
+        if !replaced {
+          return Ok(());
+        }
+        self.push_returning(out, existing_row, &updated, ctx)
+      }
+      ConflictActionSpec::Select { lock, where_clause } => {
+        let key = self.store.row_key(handle);
+        if let Some(strength) = lock {
+          let key_li = from_ref(&key);
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          ctx
+            .race(txn.lock_key_li(key_li, *strength, LockWait::Block))
+            .await?
+            .map_err(Error::Store)?;
+        }
+        if !self.touched.insert(key) {
+          return Err(Error::DuplicateConflictRow);
+        }
+        // `DO SELECT WHERE` filters the returned row but never releases the
+        // lock acquired above.
+        if let Some(where_clause) = where_clause
+          && !where_clause.matches_in(&combined, ctx)?
+        {
+          return Ok(());
+        }
+        self.push_returning(out, existing_row, existing_row, ctx)
+      }
+    }
+  }
+
+  fn push_returning<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    out: &mut Vec<DataRow>,
+    old_row: &[OwnedDatum],
+    new_row: &[OwnedDatum],
+    ctx: &ExecContext<D, P>,
+  ) -> Result<()> {
+    push_returning_row(
+      out,
+      self.returning.as_deref(),
+      old_row,
+      new_row,
+      BareSide::New,
+      ctx,
+    )
+  }
+}
+
+impl ExecutorMeta for InsertExec {
+  fn name(&self) -> &'static str {
+    "Insert"
+  }
+  fn out_ty(&self) -> &[SqlType] {
+    &self.out_ty
+  }
+}
+
+fn project_row(value_li: &[(ColId, OwnedDatum)], projection: &[ColId]) -> DataRow {
+  if value_li.len() == projection.len() && value_li.iter().map(|(id, _)| id).eq(projection.iter()) {
+    return value_li.iter().map(|(_, value)| value.clone()).collect();
+  }
+  let mut out = Vec::with_capacity(projection.len());
+  for col in projection {
+    out.push(
+      value_li
+        .iter()
+        .find(|(id, _)| id == col)
+        .map_or(OwnedDatum::Null, |(_, value)| value.clone()),
+    );
+  }
+  out
+}
+
+/// Resolves the session GUC `anydb.on_conflict_defer_autoid`.
+pub const fn defer_auto_id_default() -> bool {
+  true
+}
+
+/// Builds one deferred identity descriptor.
+pub fn deferred_auto_id(
+  cache: AutoIdCache,
+  key: AutoIdKey,
+  kind: AutoIdKind,
+  col: usize,
+  defer: bool,
+) -> DeferredAutoId {
+  DeferredAutoId {
+    cache,
+    key,
+    kind,
+    col,
+    defer,
+  }
+}
+
+fn as_i64(value: &OwnedDatum) -> Option<i64> {
+  match value {
+    OwnedDatum::Int1(value) => Some(i64::from(*value)),
+    OwnedDatum::Int2(value) => Some(i64::from(*value)),
+    OwnedDatum::Int4(value) => Some(i64::from(*value)),
+    OwnedDatum::Int8(value) => Some(*value),
+    OwnedDatum::Uint1(value) => Some(i64::from(*value)),
+    OwnedDatum::Uint2(value) => Some(i64::from(*value)),
+    OwnedDatum::Uint4(value) => Some(i64::from(*value)),
+    OwnedDatum::Uint8(value) => i64::try_from(*value).ok(),
+    _ => None,
+  }
+}
+
+fn now_ms() -> u64 {
+  u64::try_from(anydb_base::now_us() / 1_000).unwrap_or(0)
+}
+
+/// Side a bare `RETURNING` projection reads when `OLD`/`NEW` is not explicit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BareSide {
+  /// Read the pre-statement row.
+  Old,
+  /// Read the post-statement row.
+  New,
+}
+
+/// Evaluates one `RETURNING` projection over the old and new row.
+fn push_returning_row<D: SqlDialect, P: SysViewHostSpi>(
+  out: &mut Vec<DataRow>,
+  returning: Option<&ReturningSpec>,
+  old_row: &[OwnedDatum],
+  new_row: &[OwnedDatum],
+  bare: BareSide,
+  ctx: &ExecContext<D, P>,
+) -> Result<()> {
+  let Some(returning) = returning else {
+    return Ok(());
+  };
+  let item_li = &returning.item_li;
+  let mut row = Vec::with_capacity(item_li.len());
+  if returning.old_new {
+    let mut joined = Vec::with_capacity(old_row.len() + new_row.len());
+    joined.extend_from_slice(old_row);
+    joined.extend_from_slice(new_row);
+    for item in item_li {
+      row.push(item.eval_in(&joined, ctx)?);
+    }
+  } else {
+    let source = match bare {
+      BareSide::Old => old_row,
+      BareSide::New => new_row,
+    };
+    for item in item_li {
+      row.push(item.eval_in(source, ctx)?);
+    }
+  }
+  out.push(row);
+  Ok(())
+}
+
+/// Rejects a SQL NULL in a non-dropped `NOT NULL` column.
+fn validate_not_null(store: &TableStore, row: &[OwnedDatum]) -> Result<()> {
+  for (column, value) in store.meta().column_li.iter().zip(row) {
+    if !column.dropped && column.not_null && value.is_null() {
+      return Err(Error::Invalid(
+        "null value in column violates not-null constraint",
+      ));
+    }
+  }
+  Ok(())
+}
+
+/// Rejects a write on a table whose tier policy is read-only.
+fn ensure_writable(store: &TableStore) -> Result<()> {
+  if store.meta().tier_policy.allows_write() {
+    Ok(())
+  } else {
+    Err(Error::ReadOnlyTier)
+  }
+}
+
+/// Slot holding the primary-key column inside a projected row.
+fn handle_slot(projection: &[ColId], handle_col: ColId) -> Result<usize> {
+  projection
+    .iter()
+    .position(|col| *col == handle_col)
+    .ok_or(Error::Invalid("primary key column is not projected"))
+}
+
+/// Builds the physical handle of one projected row.
+fn handle_of_row(
+  store: &TableStore,
+  row: &[OwnedDatum],
+  slot: usize,
+  handle_col: ColId,
+) -> Result<Handle> {
+  let col_ty = store
+    .meta()
+    .column(handle_col)
+    .map_or(SqlType::Unknown, |col| col.pg_type);
+  pk_handle_of_value(row.get(slot).unwrap_or(&OwnedDatum::Null), col_ty)
+}
+
+/// Projects a row into the `(column, value)` pairs the store expects.
+fn value_li_of(projection: &[ColId], row: &[OwnedDatum]) -> Vec<(ColId, OwnedDatum)> {
+  projection
+    .iter()
+    .copied()
+    .zip(row.iter().cloned())
+    .collect()
+}

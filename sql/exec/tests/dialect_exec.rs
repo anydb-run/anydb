@@ -53,7 +53,7 @@ impl SysViewHostSpi for MockProvider {
   }
 }
 
-fn policy<D: SqlDialect>() -> anydb_exec::EvalPolicy {
+fn policy<D: SqlDialect>() -> anydb_expr::EvalPolicy {
   let ctx = ExecContext::<D, NoSysViewProvider>::new_in(TimeoutBudget::empty());
   ctx.policy()
 }

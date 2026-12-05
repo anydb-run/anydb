@@ -1,0 +1,483 @@
+impl MergeExec {
+  /// Creates the merge operator.
+  pub fn new(
+    store: TableStore,
+    txn: Rc<Mutex<SqlTxn>>,
+    target: Box<PhysExec>,
+    source: Box<PhysExec>,
+    on: Predicate,
+    cfg: MergeCfg,
+  ) -> Self {
+    Self {
+      out_ty: cfg.out_ty.clone(),
+      store: Box::new(store),
+      txn,
+      target,
+      source,
+      on,
+      when_li: Vec::new(),
+      cfg,
+      returning: None,
+      using_filter: None,
+      branch_using_update: None,
+      branch_using_delete: None,
+      probe_li: Vec::new(),
+      done: false,
+    }
+  }
+
+  /// Attaches the ordered `WHEN` clauses.
+  pub fn with_when_li(mut self, when_li: Vec<MergeWhen>) -> Self {
+    self.when_li = when_li;
+    self
+  }
+
+  /// Attaches the row-security `USING` predicate over target rows.
+  pub fn with_using_filter(mut self, pred: Predicate) -> Self {
+    self.using_filter = Some(pred);
+    self
+  }
+
+  /// Attaches per-branch `UPDATE`/`DELETE` row-security `USING` predicates.
+  pub fn with_branch_using(
+    mut self,
+    update_using: Option<Predicate>,
+    delete_using: Option<Predicate>,
+  ) -> Self {
+    self.branch_using_update = update_using;
+    self.branch_using_delete = delete_using;
+    self
+  }
+
+  /// Attaches a `RETURNING` projection.
+  pub fn with_returning(mut self, returning: ReturningSpec) -> Self {
+    self.returning = Some(Box::new(returning));
+    self
+  }
+
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
+    if self.done {
+      return Ok(None);
+    }
+    self.done = true;
+    ensure_writable(&self.store)?;
+    if self.probe_li.is_empty() {
+      self.probe_li = compile_probe_li(&self.store, &self.store.full_projection())?;
+    }
+    let handle_slot = handle_slot(&self.cfg.target_projection, self.cfg.target_handle_col)?;
+    let target_row_li = collect_all_async(&mut self.target, ctx).await?;
+    let target_row_li = match &self.using_filter {
+      Some(pred) => {
+        let mut visible = Vec::with_capacity(target_row_li.len());
+        for row in target_row_li {
+          if pred.matches_in(&row, ctx)? {
+            visible.push(row);
+          }
+        }
+        visible
+      }
+      None => target_row_li,
+    };
+    let source_row_li = collect_all_async(&mut self.source, ctx).await?;
+    let mut matched_li = vec![false; target_row_li.len()];
+    let mut touched_li = vec![false; target_row_li.len()];
+    let mut out = Vec::new();
+    let equi = equi_col(&self.on, self.cfg.target_projection.len());
+    let mut index: HashMap<Vec<u8>, Vec<usize>> = HashMap::default();
+    if let Some((target_col, _)) = equi {
+      for (position, row) in target_row_li.iter().enumerate() {
+        if let Some(key) = row.get(target_col).and_then(canonical_key) {
+          index.entry(key).or_default().push(position);
+        }
+      }
+    }
+    for source_row in &source_row_li {
+      ctx.checkpoint().await?;
+      let mut any_match = false;
+      let candidate_li: Vec<usize> = match equi {
+        Some((_, source_col)) => source_row
+          .get(source_col)
+          .and_then(canonical_key)
+          .and_then(|key| index.get(&key).cloned())
+          .unwrap_or_default(),
+        None => (0..target_row_li.len()).collect(),
+      };
+      for index in candidate_li {
+        let Some(target_row) = target_row_li.get(index) else {
+          continue;
+        };
+        let mut combined = target_row.clone();
+        combined.extend(source_row.iter().cloned());
+        if !self.on.matches_in(&combined, ctx)? {
+          continue;
+        }
+        any_match = true;
+        matched_li[index] = true;
+        let Some((action, using_filter, check)) =
+          self.pick_action(MergeMatch::Matched, &combined, ctx)?
+        else {
+          continue;
+        };
+        if matches!(
+          action,
+          MergeActionSpec::Update { .. } | MergeActionSpec::Delete
+        ) {
+          if touched_li[index] {
+            return Err(Error::MultipleMergeMatch);
+          }
+          touched_li[index] = true;
+        }
+        self
+          .apply_action(
+            action,
+            MergeRow {
+              target: Some(target_row),
+              source: Some(source_row),
+              combined: &combined,
+              using_filter: using_filter.as_ref(),
+              check: check.as_ref(),
+            },
+            handle_slot,
+            &mut out,
+            ctx,
+          )
+          .await?;
+      }
+      if !any_match
+        && let Some((action, using_filter, check)) =
+          self.pick_action(MergeMatch::NotMatchedByTarget, source_row, ctx)?
+      {
+        self
+          .apply_action(
+            action,
+            MergeRow {
+              target: None,
+              source: Some(source_row),
+              combined: source_row,
+              using_filter: using_filter.as_ref(),
+              check: check.as_ref(),
+            },
+            handle_slot,
+            &mut out,
+            ctx,
+          )
+          .await?;
+      }
+    }
+    for (index, target_row) in target_row_li.iter().enumerate() {
+      if matched_li[index] {
+        continue;
+      }
+      let Some((action, using_filter, check)) =
+        self.pick_action(MergeMatch::NotMatchedBySource, target_row, ctx)?
+      else {
+        continue;
+      };
+      ctx.checkpoint().await?;
+      self
+        .apply_action(
+          action,
+          MergeRow {
+            target: Some(target_row),
+            source: None,
+            combined: target_row,
+            using_filter: using_filter.as_ref(),
+            check: check.as_ref(),
+          },
+          handle_slot,
+          &mut out,
+          ctx,
+        )
+        .await?;
+    }
+    if out.is_empty() {
+      return Ok(None);
+    }
+    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?))
+  }
+
+  fn pick_action<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    matched: MergeMatch,
+    row: &[OwnedDatum],
+    ctx: &ExecContext<D, P>,
+  ) -> Result<Option<PickedAction>> {
+    for when in &self.when_li {
+      if when.matched != matched {
+        continue;
+      }
+      if let Some(condition) = &when.condition
+        && !condition.matches_in(row, ctx)?
+      {
+        continue;
+      }
+      return Ok(Some((
+        when.action.clone(),
+        when.using_filter.clone(),
+        when.check.clone(),
+      )));
+    }
+    Ok(None)
+  }
+
+  async fn apply_action<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    action: MergeActionSpec,
+    row: MergeRow<'_>,
+    handle_slot: usize,
+    out: &mut Vec<DataRow>,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
+    let check = row.check;
+    match action {
+      MergeActionSpec::Nothing => {}
+      MergeActionSpec::Update { set_li } => {
+        let Some(old_row) = row.target else {
+          return Ok(());
+        };
+        if let Some(when_using) = row.using_filter
+          && !when_using.matches_in(old_row, ctx)?
+        {
+          return Err(Error::PolicyViolation);
+        }
+        if let Some(using_pred) = &self.branch_using_update
+          && !using_pred.matches_in(old_row, ctx)?
+        {
+          return Err(Error::PolicyViolation);
+        }
+        let mut new_row = old_row.clone();
+        for (slot, expr) in &set_li {
+          let value = expr.eval_in(row.combined, ctx)?;
+          if let Some(dst) = new_row.get_mut(*slot) {
+            *dst = value;
+          }
+        }
+        validate_not_null(&self.store, &new_row)?;
+        if let Some(check) = check
+          && !check.matches_in(&new_row, ctx)?
+        {
+          return Err(Error::PolicyViolation);
+        }
+        let old_handle = handle_of_row(
+          &self.store,
+          old_row,
+          handle_slot,
+          self.cfg.target_handle_col,
+        )?;
+        let updated = {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          replace_row(
+            &ReplaceSpec {
+              store: &self.store,
+              projection: &self.cfg.target_projection,
+              handle_slot,
+              handle_col: self.cfg.target_handle_col,
+            },
+            &self.probe_li,
+            &mut txn,
+            &old_handle,
+            &new_row,
+            ctx,
+          )
+          .await?
+        };
+        if !updated {
+          return Ok(());
+        }
+        push_returning_row(
+          out,
+          self.returning.as_deref(),
+          old_row,
+          &new_row,
+          BareSide::New,
+          ctx,
+        )?;
+      }
+      MergeActionSpec::Delete => {
+        let Some(old_row) = row.target else {
+          return Ok(());
+        };
+        if let Some(when_using) = row.using_filter
+          && !when_using.matches_in(old_row, ctx)?
+        {
+          return Err(Error::PolicyViolation);
+        }
+        if let Some(using_pred) = &self.branch_using_delete
+          && !using_pred.matches_in(old_row, ctx)?
+        {
+          return Err(Error::PolicyViolation);
+        }
+        let handle = handle_of_row(
+          &self.store,
+          old_row,
+          handle_slot,
+          self.cfg.target_handle_col,
+        )?;
+        {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          let fresh_raw = if txn.can_pipeline() {
+            None
+          } else {
+            let key = self.store.row_key(&handle);
+            ctx
+              .race(txn.get_for_update(&key, LockStrength::Update, LockWait::Block))
+              .await?
+              .map_err(Error::Store)?
+          };
+          if txn.can_pipeline() || fresh_raw.is_some() {
+            ctx
+              .race(
+                self
+                  .store
+                  .delete_with_old(&mut txn, &handle, fresh_raw.as_deref()),
+              )
+              .await?
+              .map_err(Error::Store)?;
+          }
+        }
+        let new_row = vec![OwnedDatum::Null; old_row.len()];
+        push_returning_row(
+          out,
+          self.returning.as_deref(),
+          old_row,
+          &new_row,
+          BareSide::Old,
+          ctx,
+        )?;
+      }
+      MergeActionSpec::Insert { col_li, value_li } => {
+        let value_row = row.source.map_or(row.combined, |source| source.as_slice());
+        let mut new_row = vec![OwnedDatum::Null; self.cfg.target_projection.len()];
+        let mut store_value_li = Vec::with_capacity(col_li.len());
+        for (slot, expr) in col_li.iter().zip(&value_li) {
+          let value = expr.eval_in(value_row, ctx)?;
+          if let Some(dst) = new_row.get_mut(*slot) {
+            *dst = value.clone();
+          }
+          if let Some(col) = self.cfg.target_projection.get(*slot) {
+            store_value_li.push((*col, value));
+          }
+        }
+        // Omitted columns take their catalog default, which is what the
+        // store writes and what the unique-index probe must see.
+        for (slot, col) in self.cfg.target_projection.iter().enumerate() {
+          if col_li.contains(&slot) {
+            continue;
+          }
+          if let Some(default) = self
+            .store
+            .meta()
+            .column(*col)
+            .and_then(|column| column.default_val.clone())
+            && let Some(dst) = new_row.get_mut(slot)
+          {
+            *dst = default;
+          }
+        }
+        validate_not_null(&self.store, &new_row)?;
+        if let Some(check) = check
+          && !check.matches_in(&new_row, ctx)?
+        {
+          return Err(Error::PolicyViolation);
+        }
+        let handle = handle_of_row(
+          &self.store,
+          &new_row,
+          handle_slot,
+          self.cfg.target_handle_col,
+        )?;
+        {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          if !txn.can_pipeline() {
+            let key = self.store.row_key(&handle);
+            ctx
+              .race(txn.lock_key_li(from_ref(&key), LockStrength::Update, LockWait::Block))
+              .await?
+              .map_err(Error::Store)?;
+          }
+          let full = self.store.full_projection();
+          if ctx
+            .race(self.store.get(&mut txn, &handle, &full))
+            .await?
+            .map_err(Error::Store)?
+            .is_some()
+          {
+            return Err(Error::DuplicateKey);
+          }
+          if unique_conflict(
+            &self.store,
+            &mut txn,
+            &self.probe_li,
+            None,
+            (&new_row, &self.cfg.target_projection),
+            ctx,
+          )
+          .await?
+          .is_some()
+          {
+            return Err(Error::DuplicateKey);
+          }
+          self
+            .store
+            .insert(&mut txn, &handle, &store_value_li)
+            .map_err(Error::Store)?;
+        }
+        let old_row = vec![OwnedDatum::Null; new_row.len()];
+        push_returning_row(
+          out,
+          self.returning.as_deref(),
+          &old_row,
+          &new_row,
+          BareSide::New,
+          ctx,
+        )?;
+      }
+    }
+    Ok(())
+  }
+}
+
+impl ExecutorMeta for MergeExec {
+  fn name(&self) -> &'static str {
+    "Merge"
+  }
+  fn out_ty(&self) -> &[SqlType] {
+    &self.out_ty
+  }
+}
+
+impl ExecutorMeta for Box<MergeExec> {
+  fn name(&self) -> &'static str {
+    (**self).name()
+  }
+  fn out_ty(&self) -> &[SqlType] {
+    (**self).out_ty()
+  }
+}
+
+/// Extracts one equi-join column pair from `target = source`.
+fn equi_col(pred: &Predicate, target_width: usize) -> Option<(usize, usize)> {
+  let Predicate::Eq(left, right) = pred else {
+    return None;
+  };
+  let (ScalarExpr::Col(left), ScalarExpr::Col(right)) = (left, right) else {
+    return None;
+  };
+  if *left < target_width && *right >= target_width {
+    Some((*left, right.saturating_sub(target_width)))
+  } else if *right < target_width && *left >= target_width {
+    Some((*right, left.saturating_sub(target_width)))
+  } else {
+    None
+  }
+}
+
+fn canonical_key(value: &OwnedDatum) -> Option<Vec<u8>> {
+  if value.is_null() {
+    return None;
+  }
+  canonical_encode(value, SqlType::Unknown)
+}

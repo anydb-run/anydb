@@ -3,7 +3,9 @@
 use core::time::Duration;
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind};
+use anydb_base::{
+  DatabaseId, EffectiveTimeout, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
+};
 use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
 use anydb_sql_dialect::{SqlDialect, TxnDdlMode};
 use anydb_store::{SqlTxn, TxnDdlPolicy};
@@ -100,28 +102,16 @@ pub fn resolve_budget(
   session: TimeoutCfg,
   now: Instant,
 ) -> TimeoutBudget {
-  let statement = min_nonzero_4(
-    tenant.timeout_ceiling.statement_ms,
-    database.timeout_ceiling.statement_ms,
-    role.timeout_ceiling.statement_ms,
-    session.statement_ms,
-  );
-  let txn = min_nonzero_4(
-    tenant.timeout_ceiling.transaction_ms,
-    database.timeout_ceiling.transaction_ms,
-    role.timeout_ceiling.transaction_ms,
-    session.transaction_ms,
-  );
-  let lock = min_nonzero_4(
-    tenant.timeout_ceiling.lock_ms,
-    database.timeout_ceiling.lock_ms,
-    role.timeout_ceiling.lock_ms,
-    session.lock_ms,
+  let effective = EffectiveTimeout::resolve(
+    session,
+    tenant.timeout_ceiling,
+    database.timeout_ceiling,
+    role.timeout_ceiling,
   );
   TimeoutBudget::new(
-    deadline(statement, now),
-    deadline(txn, now),
-    deadline(lock, now),
+    deadline(effective.statement_ms, now),
+    deadline(effective.transaction_ms, now),
+    deadline(effective.lock_ms, now),
   )
 }
 
@@ -129,18 +119,6 @@ fn deadline(ms: u64, now: Instant) -> Option<Instant> {
   (ms != 0)
     .then(|| Duration::from_millis(ms))
     .and_then(|span| now.checked_add(span))
-}
-
-const fn smaller_nonzero(left: u64, right: u64) -> u64 {
-  match (left, right) {
-    (0, value) | (value, 0) => value,
-    (left, right) if left < right => left,
-    (_, right) => right,
-  }
-}
-
-const fn min_nonzero_4(a: u64, b: u64, c: u64, d: u64) -> u64 {
-  smaller_nonzero(smaller_nonzero(a, b), smaller_nonzero(c, d))
 }
 
 /// Identity of the DDL limit operation being executed.
