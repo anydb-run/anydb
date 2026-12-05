@@ -2,14 +2,13 @@
 //!
 //! A non-concurrent refresh only publishes a fully built staging table: the
 //! visible `phys_table_id` is swapped atomically and the retired range is
-//! destroyed in one `unsafe_destroy_range`, so refresh cost is independent of
-//! row count.
+//! enqueued in `SYS_GC_TASK`, so refresh cost is independent of row count and
+//! no reader loses SSTs before the GC safe point passes.
 //!
-//! A concurrent refresh instead reads the visible snapshot and a new snapshot,
-//! matches rows with `IS NOT DISTINCT FROM` semantics on a non-partial,
-//! simple-column unique index, and applies only the minimal `DELETE` / `UPDATE`
-//! / `INSERT` set in one TiKV transaction. Readers keep their MVCC snapshot, so
-//! the refresh never blocks them.
+//! A concurrent refresh instead reads the visible snapshot and a new snapshot
+//! from one pinned PD TSO, matches rows on a non-partial, non-deferrable,
+//! simple-column unique index, and applies only the minimal difference in one
+//! TiKV transaction guarded by a durable per-view refresh epoch.
 
 use core::cmp::Ordering;
 
@@ -18,9 +17,7 @@ use hipstr::LocalHipStr;
 
 use crate::{
   error::{Error, Result},
-  host::{
-    DiffOutcome, DiffReq, MatViewHost, SnapshotReq, SnapshotRow, SwapPhysReq, UniqueIndexSpec,
-  },
+  host::{DiffReq, MatViewHost, SnapshotReq, SnapshotRow, SwapPhysReq, UniqueIndexSpec},
 };
 
 /// One candidate unique index of a materialized view.
@@ -36,12 +33,20 @@ pub struct UniqueIndex {
   pub expression: bool,
   /// Whether SQL `NULL`s compare equal in this index.
   pub nulls_not_distinct: bool,
+  /// Whether the index is a valid, fully published `Public` index.
+  pub valid: bool,
+  /// Whether the constraint is `DEFERRABLE`.
+  pub deferrable: bool,
 }
 
 impl UniqueIndex {
   /// Whether the index can identify refresh rows.
   pub fn suitable(&self) -> bool {
-    !self.partial && !self.expression && !self.key_col_li.is_empty()
+    self.valid
+      && !self.deferrable
+      && !self.partial
+      && !self.expression
+      && !self.key_col_li.is_empty()
   }
 
   /// Host-facing constraint description.
@@ -50,6 +55,7 @@ impl UniqueIndex {
       index_id: self.index_id,
       key_col_li: self.key_col_li.clone(),
       nulls_not_distinct: self.nulls_not_distinct,
+      partitioned: false,
     }
   }
 }
@@ -63,6 +69,8 @@ pub struct MatView {
   pub name: LocalHipStr<'static>,
   /// Physical table readers currently see.
   pub phys_table_id: i64,
+  /// Durable monotonic refresh epoch.
+  pub refresh_epoch: u64,
   /// Whether the view has ever been populated.
   pub populated: bool,
   /// Candidate unique indexes.
@@ -76,6 +84,7 @@ impl MatView {
       view_id,
       name: name.into(),
       phys_table_id,
+      refresh_epoch: 0,
       populated: true,
       unique_index_li: Vec::new(),
     }
@@ -123,8 +132,6 @@ pub struct ConcurrentRefreshOutcome {
 }
 
 /// Validates the prerequisites of a concurrent refresh.
-///
-/// Returns the unique index used for the outer match.
 pub fn validate_concurrent(view: &MatView) -> Result<&UniqueIndex> {
   if !view.populated {
     return Err(Error::MatViewNotPopulated(view.name.clone()));
@@ -134,7 +141,7 @@ pub fn validate_concurrent(view: &MatView) -> Result<&UniqueIndex> {
     .ok_or_else(|| Error::NoSuitableUniqueIndex(view.name.clone()))
 }
 
-/// Publishes a fully built staging table and destroys the retired range.
+/// Publishes a fully built staging table and defers the retired range to GC.
 pub async fn refresh_full<H: MatViewHost>(
   host: &mut H,
   view: &mut MatView,
@@ -155,7 +162,9 @@ pub async fn refresh_full<H: MatViewHost>(
     .await?;
   view.phys_table_id = staging_phys_table_id;
   view.populated = true;
-  host.destroy_range(old_phys_table_id).await?;
+  // Enqueue first; a host failure after the swap is repaired by the durable
+  // task, while the swap itself already committed.
+  host.enqueue_destroy(old_phys_table_id).await?;
   Ok(FullRefreshOutcome {
     old_phys_table_id,
     new_phys_table_id: staging_phys_table_id,
@@ -166,40 +175,49 @@ pub async fn refresh_full<H: MatViewHost>(
 /// Applies the exact symmetric difference of two snapshots in one transaction.
 pub async fn refresh_concurrently<H: MatViewHost>(
   host: &mut H,
-  view: &MatView,
+  view: &mut MatView,
   snapshot_phys_table_id: i64,
 ) -> Result<ConcurrentRefreshOutcome> {
-  let unique = validate_concurrent(view)?;
+  let spec = validate_concurrent(view)?.spec();
   if snapshot_phys_table_id == view.phys_table_id {
     return Err(Error::InvalidMatView(
       "snapshot table must differ from the visible table",
     ));
   }
-  let spec = unique.spec();
   let expected_phys_table_id = view.phys_table_id;
+  let expected_refresh_epoch = view.refresh_epoch;
+  let read_ts = host.read_ts().await?;
   let old_li = host
     .scan_row_li(SnapshotReq {
       phys_table_id: expected_phys_table_id,
       index: spec.clone(),
+      read_ts,
     })
     .await?;
   let new_li = host
     .scan_row_li(SnapshotReq {
       phys_table_id: snapshot_phys_table_id,
       index: spec,
+      read_ts,
     })
     .await?;
-  let diff = diff_row_li(&old_li, &new_li)?;
+  let diff = diff_row_li(old_li, new_li)?;
   let unchanged = diff.unchanged;
-  let outcome: DiffOutcome = host
+  let applied = host
     .apply_diff(DiffReq {
       view_id: view.view_id,
       expected_phys_table_id,
+      expected_refresh_epoch,
       delete_key_li: diff.delete_key_li,
       update_li: diff.update_li,
       insert_li: diff.insert_li,
     })
-    .await?;
+    .await;
+  // The staging snapshot is unreachable after this refresh attempt; defer its
+  // GC even when the diff lost the epoch fence.
+  let _ = host.enqueue_destroy(snapshot_phys_table_id).await;
+  let outcome = applied?;
+  view.refresh_epoch = outcome.refresh_epoch;
   Ok(ConcurrentRefreshOutcome {
     unchanged,
     deleted: outcome.deleted,
@@ -218,42 +236,61 @@ struct DiffRowSet {
 
 /// Computes the exact outer-match difference on encoded unique keys.
 ///
-/// Both snapshots arrive sorted by unique key, so one two-pointer merge yields
-/// the difference in `O(n + m)` time and no key clones beyond the operations
-/// themselves. Key and payload equality is byte equality. Since the host
-/// encodes SQL `NULL` with one canonical representation, byte equality is
-/// exactly `IS NOT DISTINCT FROM` for the matched columns.
-fn diff_row_li(old_li: &[SnapshotRow], new_li: &[SnapshotRow]) -> Result<DiffRowSet> {
-  ensure_unique_key_order(old_li)?;
-  ensure_unique_key_order(new_li)?;
+/// Both snapshots are consumed by value, so keys and payloads move into the
+/// operation set with zero clones. Strict ascending order and uniqueness are
+/// checked inside the same two-pointer merge.
+fn diff_row_li(old_li: Vec<SnapshotRow>, new_li: Vec<SnapshotRow>) -> Result<DiffRowSet> {
+  let mut old_iter = old_li.into_iter().peekable();
+  let mut new_iter = new_li.into_iter().peekable();
   let mut delete_key_li = Vec::new();
   let mut update_li = Vec::new();
   let mut insert_li = Vec::new();
   let mut unchanged = 0_u64;
-  let (mut old_idx, mut new_idx) = (0, 0);
-  while let (Some(old), Some(new)) = (old_li.get(old_idx), new_li.get(new_idx)) {
-    match old.key.cmp(&new.key) {
+  let mut previous_old: Option<Vec<u8>> = None;
+  let mut previous_new: Option<Vec<u8>> = None;
+  loop {
+    let order = match (old_iter.peek(), new_iter.peek()) {
+      (Some(old), Some(new)) => old.key.cmp(&new.key),
+      (Some(_), None) => Ordering::Less,
+      (None, Some(_)) => Ordering::Greater,
+      (None, None) => break,
+    };
+    match order {
       Ordering::Less => {
-        delete_key_li.push(old.key.clone());
-        old_idx += 1;
+        let old = old_iter
+          .next()
+          .ok_or(Error::Host("snapshot iterator ended"))?;
+        check_order(&previous_old, &old.key)?;
+        previous_old = Some(old.key.clone());
+        delete_key_li.push(old.key);
       }
       Ordering::Greater => {
-        insert_li.push(new.clone());
-        new_idx += 1;
+        let new = new_iter
+          .next()
+          .ok_or(Error::Host("snapshot iterator ended"))?;
+        check_order(&previous_new, &new.key)?;
+        previous_new = Some(new.key.clone());
+        insert_li.push(new);
       }
       Ordering::Equal => {
+        let old = old_iter
+          .next()
+          .ok_or(Error::Host("snapshot iterator ended"))?;
+        let new = new_iter
+          .next()
+          .ok_or(Error::Host("snapshot iterator ended"))?;
+        check_order(&previous_old, &old.key)?;
+        check_order(&previous_new, &new.key)?;
+        previous_old = Some(old.key);
+        previous_new = Some(new.key.clone());
         if old.value == new.value {
           unchanged += 1;
         } else {
-          update_li.push(new.clone());
+          update_li.push(new);
         }
-        old_idx += 1;
-        new_idx += 1;
       }
     }
   }
-  delete_key_li.extend(old_li[old_idx..].iter().map(|row| row.key.clone()));
-  insert_li.extend_from_slice(&new_li[new_idx..]);
   Ok(DiffRowSet {
     delete_key_li,
     update_li,
@@ -262,16 +299,14 @@ fn diff_row_li(old_li: &[SnapshotRow], new_li: &[SnapshotRow]) -> Result<DiffRow
   })
 }
 
-/// Rejects a snapshot that is not strictly ordered by unique key.
-fn ensure_unique_key_order(row_li: &[SnapshotRow]) -> Result<()> {
-  for pair in row_li.windows(2) {
-    match pair[0].key.cmp(&pair[1].key) {
-      Ordering::Less => {}
-      Ordering::Equal => return Err(Error::DuplicateSnapshotKey),
-      Ordering::Greater => {
-        return Err(Error::Host("snapshot rows are not in unique-key order"));
-      }
-    }
+/// Rejects a duplicate or descending key in one snapshot stream.
+fn check_order(previous: &Option<Vec<u8>>, key: &[u8]) -> Result<()> {
+  let Some(previous) = previous else {
+    return Ok(());
+  };
+  match previous.as_slice().cmp(key) {
+    Ordering::Less => Ok(()),
+    Ordering::Equal => Err(Error::DuplicateSnapshotKey),
+    Ordering::Greater => Err(Error::Host("snapshot rows are not in unique-key order")),
   }
-  Ok(())
 }

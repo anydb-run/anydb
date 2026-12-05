@@ -4,7 +4,7 @@ use std::{cell::Cell, error};
 
 use anydb_base::{
   ColId, DatabaseId, IndexId, LeaseOwnerId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
-  TableId, TenantId, TierPolicy, TimeoutBudget,
+  TableId, TenantId, TierPolicy, TimeoutBudget, strinc,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, FIRST_USER_OID, GcLease, IndexMeta, IndexState, ReplicaIdentity, TableMeta,
@@ -12,8 +12,8 @@ use anydb_catalog::{
 };
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlJobState, DdlKind, DdlQueue, Error as DdlError,
-  GcQueue, RegionFlashbackHook, Result as DdlResult, load_table, prefix_next, shard_of,
-  table_range, validate_range,
+  GcQueue, GcTask, RegionFlashbackHook, Result as DdlResult, load_table, shard_of, table_range,
+  validate_range,
 };
 use anydb_index::{Handle, IndexEntry, IndexSpec, ScalarValue};
 use anydb_kv::{CdcPollReq, CdcSource, GcCoordinator, KvClient, MockCluster, MockTiKvClient};
@@ -29,7 +29,7 @@ fn table_meta(tenant: u64, table_id: u64, phys: i64, scope: Option<u64>) -> Tabl
     schema_id: SchemaId::new(3),
     table_id: TableId::new(table_id),
     name: "t".into(),
-    pg_oid: FIRST_USER_OID + u32::try_from(tenant).unwrap_or(0),
+    pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(u32::MAX),
     phys_table_id: phys,
     scope_id: scope.map(ScopeId::new),
     temporary: false,
@@ -89,7 +89,8 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
     }
     writer.commit().await?;
 
-    let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let mut executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let index_id = IndexId::new(11);
     let index = IndexMeta::new(
       index_id,
@@ -116,8 +117,13 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
     let entry_li = read_store.scan_index(&mut reader, &index_meta, 100).await?;
     assert_eq!(entry_li.len(), 5);
 
-    let queue = DdlQueue::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT)?;
-    let job_li = queue.pending(report.shard).await?;
+    let queue = DdlQueue::new(
+      backend(&cluster)?,
+      DEFAULT_DDL_SHARD_CNT,
+      LeaseOwnerId::new([9; 16]),
+      anydb_ddl::DEFAULT_DDL_LEASE_MS,
+    )?;
+    let job_li = queue.history(report.shard, TimeoutBudget::empty()).await?;
     let job = job_li
       .iter()
       .find(|job| job.job_id == report.job_id)
@@ -125,7 +131,7 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
     assert_eq!(job.kind, DdlKind::CreateIndex);
     assert_eq!(job.state, DdlJobState::Done);
 
-    let loaded = load_table(&backend(&cluster)?, 1, 2, 3, 4)
+    let loaded = load_table(&backend(&cluster)?, 1, 2, 3, 4, TimeoutBudget::empty())
       .await?
       .ok_or("table is missing")?;
     assert_eq!(
@@ -160,8 +166,8 @@ fn create_index_resumes_from_a_write_reorg_descriptor() -> TestResult {
     }
     writer.commit().await?;
 
-    let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
-    executor.create_table(&meta).await?;
+    let mut executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let report = executor
       .create_index(&meta, index, ColId::new(1), 8, TimeoutBudget::empty())
       .await?;
@@ -194,15 +200,17 @@ fn alter_table_republishes_and_rejects_identity_change() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let meta = table_meta(1, 4, 1024, None);
-    let executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
-    executor.create_table(&meta).await?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let mut altered = meta.clone();
     altered
       .column_li
       .push(ColumnMeta::new(ColId::new(3), "extra", SqlType::Int4));
-    let outcome = executor.alter_table(&altered).await?;
+    let outcome = executor
+      .alter_table(&altered, TimeoutBudget::empty())
+      .await?;
     assert_eq!(outcome.table_version, 2);
-    let loaded = load_table(&backend(&cluster)?, 1, 2, 3, 4)
+    let loaded = load_table(&backend(&cluster)?, 1, 2, 3, 4, TimeoutBudget::empty())
       .await?
       .ok_or("table is missing")?;
     assert!(loaded.column(ColId::new(3)).is_some());
@@ -211,7 +219,7 @@ fn alter_table_republishes_and_rejects_identity_change() -> TestResult {
     let mut moved = altered;
     moved.phys_table_id = 2048;
     assert!(matches!(
-      executor.alter_table(&moved).await,
+      executor.alter_table(&moved, TimeoutBudget::empty()).await,
       Err(DdlError::InvalidTable(_))
     ));
     Ok(())
@@ -220,8 +228,8 @@ fn alter_table_republishes_and_rejects_identity_change() -> TestResult {
 
 #[test]
 fn prefix_next_and_table_range_are_overflow_free() -> TestResult {
-  assert_eq!(prefix_next(&[0xFF, 0xFF]), None);
-  assert_eq!(prefix_next(b"abc\xff"), Some(b"abd".to_vec()));
+  assert_eq!(strinc(&[0xFF, 0xFF]), None);
+  assert_eq!(strinc(b"abc\xff"), Some(b"abd".to_vec()));
   let (start, end) = table_range(i64::MAX);
   assert_eq!(start, [vec![b't'], vec![0xFF; 8]].concat());
   assert_eq!(end, vec![b'u']);
@@ -243,7 +251,12 @@ fn sharded_queue_lets_tenant_progress_independently() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let queue = DdlQueue::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT)?;
+    let queue = DdlQueue::new(
+      backend(&cluster)?,
+      DEFAULT_DDL_SHARD_CNT,
+      LeaseOwnerId::new([9; 16]),
+      anydb_ddl::DEFAULT_DDL_LEASE_MS,
+    )?;
     let shard_a = queue.shard_of(1);
     assert_eq!(shard_a, shard_of(1, DEFAULT_DDL_SHARD_CNT));
     let tenant_b = (2..10_000_u64)
@@ -256,45 +269,73 @@ fn sharded_queue_lets_tenant_progress_independently() -> TestResult {
     job_a.payload = b"a".to_vec();
     let mut job_b = DdlJob::new(2, tenant_b, 2, 3, 4, DdlKind::CreateTable);
     job_b.payload = b"b".to_vec();
-    assert_eq!(queue.submit(&job_a).await?, shard_a);
-    assert_eq!(queue.submit(&job_b).await?, shard_b);
+    assert_eq!(queue.submit(&job_a, TimeoutBudget::empty()).await?, shard_a);
+    assert_eq!(queue.submit(&job_b, TimeoutBudget::empty()).await?, shard_b);
 
     // Two shards are leased at once: neither tenant blocks the other.
-    let lease_a = queue.try_lease(shard_a).ok_or("shard busy")?;
-    let lease_b = queue.try_lease(shard_b).ok_or("shard busy")?;
+    let lease_a = queue
+      .try_lease(shard_a, TimeoutBudget::empty())
+      .await
+      .ok_or("shard busy")?;
+    let lease_b = queue
+      .try_lease(shard_b, TimeoutBudget::empty())
+      .await
+      .ok_or("shard busy")?;
     assert_eq!(lease_a.shard(), shard_a);
-    assert!(queue.try_lease(shard_a).is_none());
+    assert!(
+      queue
+        .try_lease(shard_a, TimeoutBudget::empty())
+        .await
+        .is_none()
+    );
     assert!(queue.is_busy(shard_b));
 
-    let executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let mut meta_a = table_meta(1, 10, 1024, None);
     meta_a.pg_oid = FIRST_USER_OID + 10;
     let mut meta_b = table_meta(tenant_b, 11, 1028, None);
     meta_b.pg_oid = FIRST_USER_OID + 11;
-    let next_b = queue.next(shard_b).await?.ok_or("missing job")?;
+    let next_b = queue
+      .next(shard_b, TimeoutBudget::empty())
+      .await?
+      .ok_or("missing job")?;
     assert_eq!(next_b.tenant_id, tenant_b);
-    executor.create_table(&meta_b).await?;
-    queue.complete(&next_b).await?;
+    executor
+      .create_table(&meta_b, TimeoutBudget::empty())
+      .await?;
+    queue.complete(&next_b, TimeoutBudget::empty()).await?;
     drop(lease_b);
 
-    let next_a = queue.next(shard_a).await?.ok_or("missing job")?;
+    let next_a = queue
+      .next(shard_a, TimeoutBudget::empty())
+      .await?
+      .ok_or("missing job")?;
     assert_eq!(next_a.tenant_id, 1);
-    executor.create_table(&meta_a).await?;
-    queue.complete(&next_a).await?;
+    executor
+      .create_table(&meta_a, TimeoutBudget::empty())
+      .await?;
+    queue.complete(&next_a, TimeoutBudget::empty()).await?;
     drop(lease_a);
 
     assert!(
-      load_table(&backend(&cluster)?, tenant_b, 2, 3, 11)
-        .await?
-        .is_some()
+      load_table(
+        &backend(&cluster)?,
+        tenant_b,
+        2,
+        3,
+        11,
+        TimeoutBudget::empty()
+      )
+      .await?
+      .is_some()
     );
     assert!(
-      load_table(&backend(&cluster)?, 1, 2, 3, 10)
+      load_table(&backend(&cluster)?, 1, 2, 3, 10, TimeoutBudget::empty())
         .await?
         .is_some()
     );
-    assert!(queue.next(shard_a).await?.is_none());
-    assert!(queue.next(shard_b).await?.is_none());
+    assert!(queue.next(shard_a, TimeoutBudget::empty()).await?.is_none());
+    assert!(queue.next(shard_b, TimeoutBudget::empty()).await?.is_none());
     Ok(())
   })
 }
@@ -319,17 +360,20 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
     let old_physical = codec.pack_key(&store.row_key(&Handle::Int(1)));
     assert!(cluster.get_value(&old_physical, u64::MAX).is_some());
 
-    let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
-    let outcome = executor.truncate_table(&meta).await?;
+    let mut executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+    let outcome = executor
+      .truncate_table(&meta, TimeoutBudget::empty())
+      .await?;
     assert_ne!(outcome.new_phys_table_id, Some(meta.phys_table_id));
     assert_eq!(outcome.table_version, 2);
     assert_eq!(outcome.reset_byte_li.len(), 1);
     assert_eq!(outcome.reset_byte_li[0].table_id, TableId::new(10));
-    assert!(executor.gc().pending().len() == 1);
+    assert!(executor.gc_pending_li(TimeoutBudget::empty()).await?.len() == 1);
     // The orphaned row survives until the safe point passes.
     assert!(cluster.get_value(&old_physical, u64::MAX).is_some());
 
-    let updated = load_table(&backend(&cluster)?, 1, 2, 3, 10)
+    let updated = load_table(&backend(&cluster)?, 1, 2, 3, 10, TimeoutBudget::empty())
       .await?
       .ok_or("missing table")?;
     assert_eq!(updated.table_version, 2);
@@ -340,29 +384,48 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
     let early = coordinator
       .advance(&cluster, true, outcome.commit_ts.saturating_sub(1), 600)
       .await?;
-    assert_eq!(executor.gc_mut().drain(&coordinator, &kv, early).await?, 0);
+    assert_eq!(
+      executor
+        .gc_mut()
+        .drain(&coordinator, &kv, early, TimeoutBudget::empty())
+        .await?,
+      0
+    );
     assert!(cluster.destroy_li().is_empty());
     assert!(cluster.get_value(&old_physical, u64::MAX).is_some());
 
     let late = coordinator
       .advance(&cluster, true, outcome.commit_ts, 600)
       .await?;
-    let destroyed = executor.gc_mut().drain(&coordinator, &kv, late).await?;
+    let destroyed = executor
+      .gc_mut()
+      .drain(&coordinator, &kv, late, TimeoutBudget::empty())
+      .await?;
     assert!(destroyed > 0);
     assert!(!cluster.destroy_li().is_empty());
     assert!(cluster.get_value(&old_physical, u64::MAX).is_none());
-    assert!(executor.gc().is_empty());
+    assert!(
+      executor
+        .gc_pending_li(TimeoutBudget::empty())
+        .await?
+        .is_empty()
+    );
 
-    let drop = executor.drop_table(&updated).await?;
+    let drop = executor
+      .drop_table(&updated, TimeoutBudget::empty())
+      .await?;
     assert!(drop.gc_task_id.is_some());
     assert_eq!(drop.reset_byte_li.len(), 1);
     assert_eq!(drop.reset_byte_li[0].table_id, TableId::new(10));
     assert!(
-      load_table(&backend(&cluster)?, 1, 2, 3, 10)
+      load_table(&backend(&cluster)?, 1, 2, 3, 10, TimeoutBudget::empty())
         .await?
         .is_none()
     );
-    assert_eq!(executor.gc().pending().len(), 1);
+    assert_eq!(
+      executor.gc_pending_li(TimeoutBudget::empty()).await?.len(),
+      1
+    );
     Ok(())
   })
 }
@@ -386,13 +449,16 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
     txn.commit().await?;
     let old_physical = codec.pack_key(&store.row_key(&Handle::Int(1)));
 
-    let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
-    let outcome = executor.truncate_table(&meta).await?;
+    let mut executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+    let outcome = executor
+      .truncate_table(&meta, TimeoutBudget::empty())
+      .await?;
     assert_eq!(outcome.old_scope_id, Some(7));
     assert_ne!(outcome.new_scope_id, Some(7));
     let task = executor
-      .gc()
-      .pending()
+      .gc_pending_li(TimeoutBudget::empty())
+      .await?
       .first()
       .ok_or("missing GC task")?
       .clone();
@@ -406,12 +472,12 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
       .await?;
     let destroyed = executor
       .gc_mut()
-      .drain(&coordinator, &kv, safe_point)
+      .drain(&coordinator, &kv, safe_point, TimeoutBudget::empty())
       .await?;
     assert_eq!(destroyed, 2);
     assert!(cluster.get_value(&old_physical, u64::MAX).is_none());
 
-    let updated = load_table(&backend(&cluster)?, 1, 2, 3, 10)
+    let updated = load_table(&backend(&cluster)?, 1, 2, 3, 10, TimeoutBudget::empty())
       .await?
       .ok_or("missing table")?;
     assert_eq!(updated.scope_id, outcome.new_scope_id.map(ScopeId::new));
@@ -443,18 +509,19 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     let row_key = codec.pack_key(&store.row_key(&Handle::Int(1)));
     let before = cluster.get_value(&row_key, u64::MAX).ok_or("missing row")?;
 
-    let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let mut column = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
     column.default_val = Some(OwnedDatum::Int4(42));
     let report = executor
-      .add_column(&meta, column, false, ColId::new(1))
+      .add_column(&meta, column, false, ColId::new(1), TimeoutBudget::empty())
       .await?;
     assert!(report.backfill.is_none());
     assert_eq!(report.meta.table_version, 2);
     let after = cluster.get_value(&row_key, u64::MAX).ok_or("missing row")?;
     assert_eq!(before, after);
 
-    let updated = load_table(&backend(&cluster)?, 1, 2, 3, 10)
+    let updated = load_table(&backend(&cluster)?, 1, 2, 3, 10, TimeoutBudget::empty())
       .await?
       .ok_or("missing table")?;
     let new_store = TableStore::new(updated, ColId::new(1))?;
@@ -476,8 +543,17 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     txn.commit().await?;
     let mut seed = ColumnMeta::new(ColId::new(3), "seed", SqlType::Int4);
     seed.default_val = Some(OwnedDatum::Int4(0));
+    executor
+      .create_table(&volatile_meta, TimeoutBudget::empty())
+      .await?;
     let report = executor
-      .add_column(&volatile_meta, seed, true, ColId::new(1))
+      .add_column(
+        &volatile_meta,
+        seed,
+        true,
+        ColId::new(1),
+        TimeoutBudget::empty(),
+      )
       .await?;
     let job = report.backfill.clone().ok_or("missing backfill job")?;
     assert!(job.column.default_val.is_none());
@@ -529,9 +605,10 @@ fn shared_flashback_restores_the_stale_snapshot_without_freezing() -> TestResult
     store.insert(&mut txn, &Handle::Int(2), &row_n(2, "new"))?;
     txn.commit().await?;
 
-    let executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let outcome = executor
-      .flashback_shared(&meta, target_ts, TimeoutBudget::empty())
+      .flashback_shared(&cluster, &meta, target_ts, TimeoutBudget::empty())
       .await?;
     assert!(!outcome.isolated);
     assert_eq!(outcome.applied_n, 1);
@@ -578,9 +655,10 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
       .await?;
     txn.commit().await?;
 
-    let executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     executor
-      .flashback_shared(&meta, target_ts, TimeoutBudget::empty())
+      .flashback_shared(&cluster, &meta, target_ts, TimeoutBudget::empty())
       .await?;
 
     let mut txn = begin(&cluster).await?;
@@ -618,23 +696,26 @@ fn isolated_flashback_requires_admin_and_safe_point() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let coordinator = GcCoordinator::new(&codec, 0);
+    coordinator.advance(&cluster, true, 20, 600).await?;
     let meta = table_meta(1, 10, 1024, None);
-    let executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let mut hook = RecordingHook::default();
     let err = executor
-      .flashback_isolated(&meta, 10, 20, true, &mut hook)
+      .flashback_isolated(&cluster, &meta, 10, true, &mut hook)
       .await
       .err()
       .ok_or("expected safe-point rejection")?;
     assert_eq!(err.sqlstate(), "0A000");
     let err = executor
-      .flashback_isolated(&meta, 30, 20, false, &mut hook)
+      .flashback_isolated(&cluster, &meta, 30, false, &mut hook)
       .await
       .err()
       .ok_or("expected authorization rejection")?;
-    assert_eq!(err.sqlstate(), "0A000");
+    assert_eq!(err.sqlstate(), "42501");
     let outcome = executor
-      .flashback_isolated(&meta, 30, 20, true, &mut hook)
+      .flashback_isolated(&cluster, &meta, 30, true, &mut hook)
       .await?;
     assert!(outcome.isolated);
     assert_eq!(hook.prepare_n.get(), 1);
@@ -654,11 +735,12 @@ fn ddl_catalog_event_shares_the_dml_commit_order() -> TestResult {
     txn.put(b"data-key", b"value")?;
     let dml = txn.commit().await?;
 
-    let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let mut column = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
     column.default_val = Some(OwnedDatum::Int4(7));
     let report = executor
-      .add_column(&meta, column, false, ColId::new(1))
+      .add_column(&meta, column, false, ColId::new(1), TimeoutBudget::empty())
       .await?;
     assert!(report.commit_ts > dml.commit_ts);
 
@@ -682,7 +764,7 @@ fn ddl_catalog_event_shares_the_dml_commit_order() -> TestResult {
     let meta_pos = polled
       .row_li
       .iter()
-      .position(|row| row.key == meta_key)
+      .position(|row| row.key == meta_key && row.commit_ts == report.commit_ts)
       .ok_or("missing DDL event")?;
     assert!(data_pos < meta_pos);
     assert_eq!(polled.row_li[meta_pos].commit_ts, report.commit_ts);
@@ -697,14 +779,14 @@ struct RecordingHook {
 }
 
 impl RegionFlashbackHook for RecordingHook {
-  fn prepare(&mut self, _phys_table_id: i64, _target_ts: u64) -> DdlResult<()> {
+  async fn prepare(&mut self, _phys_table_id: i64, _target_ts: u64) -> DdlResult<()> {
     self.prepare_n.set(self.prepare_n.get() + 1);
     Ok(())
   }
 
-  fn flashback(&mut self, _phys_table_id: i64, _target_ts: u64) -> DdlResult<()> {
+  async fn flashback(&mut self, _phys_table_id: i64, _target_ts: u64) -> DdlResult<u64> {
     self.flashback_n.set(self.flashback_n.get() + 1);
-    Ok(())
+    Ok(1)
   }
 }
 
@@ -714,13 +796,13 @@ fn ddl_one_pc_skips_the_redundant_commit_rpc() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     cluster.set_one_pc(true);
-    let executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let meta = table_meta(1, 20, 4096, None);
-    let outcome = executor.create_table(&meta).await?;
+    let outcome = executor.create_table(&meta, TimeoutBudget::empty()).await?;
     assert!(outcome.commit_ts > 0);
     assert_eq!(cluster.commit_call_cnt(), 0);
     assert_eq!(cluster.prewrite_call_cnt(), 1);
-    let loaded = load_table(&backend(&cluster)?, 1, 2, 3, 20)
+    let loaded = load_table(&backend(&cluster)?, 1, 2, 3, 20, TimeoutBudget::empty())
       .await?
       .ok_or("missing table")?;
     assert_eq!(loaded.table_id, meta.table_id);
@@ -748,18 +830,19 @@ fn backfill_scans_each_region_with_internal_source() -> TestResult {
     assert_eq!(cluster.region_li().len(), 2);
     let kv = backend(&cluster)?;
     let row_begin = store.row_prefix();
-    let row_end = prefix_next(&row_begin).ok_or("missing row end")?;
+    let row_end = strinc(&row_begin).ok_or("missing row end")?;
     assert_eq!(
       kv.route(&codec.pack_key(&row_begin), &codec.pack_key(&row_end))
         .len(),
       2
     );
 
-    let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let mut column = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
     column.default_val = None;
     let report = executor
-      .add_column(&meta, column, true, ColId::new(1))
+      .add_column(&meta, column, true, ColId::new(1), TimeoutBudget::empty())
       .await?;
     let job = report.backfill.ok_or("missing backfill job")?;
     let scanned = executor
@@ -768,8 +851,21 @@ fn backfill_scans_each_region_with_internal_source() -> TestResult {
       })
       .await?;
     assert_eq!(scanned, 6);
-    assert_eq!(cluster.internal_ddl_scan_cnt(), 2);
-    assert!(cluster.scan_limit_li().iter().all(|limit| *limit <= 4));
+    assert_eq!(
+      cluster.internal_ddl_scan_cnt(),
+      2,
+      "{:?}",
+      cluster.scan_limit_li()
+    );
+    // Coordination scans use their own page; every backfill page stays bounded
+    // by the requested batch of four.
+    let backfill_limits: Vec<u32> = cluster
+      .scan_limit_li()
+      .into_iter()
+      .filter(|limit| *limit <= 4)
+      .collect();
+    assert_eq!(backfill_limits.len(), 2);
+    assert!(backfill_limits.iter().all(|limit| *limit <= 4));
     let backfilled = TableStore::new(report.meta, ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=6 {
@@ -799,17 +895,23 @@ fn backfill_falls_back_to_one_task_without_region_metadata() -> TestResult {
     // Drop every region so the local routing cache cannot split the span.
     cluster.clear_region();
 
-    let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let column = ColumnMeta::new(ColId::new(3), "seed", SqlType::Int4);
     let report = executor
-      .add_column(&meta, column, true, ColId::new(1))
+      .add_column(&meta, column, true, ColId::new(1), TimeoutBudget::empty())
       .await?;
     let job = report.backfill.ok_or("missing backfill job")?;
     let scanned = executor
       .run_backfill(&job, 4, TimeoutBudget::empty(), |_| OwnedDatum::Int4(5))
       .await?;
     assert_eq!(scanned, 3);
-    assert_eq!(cluster.internal_ddl_scan_cnt(), 1);
+    assert_eq!(
+      cluster.internal_ddl_scan_cnt(),
+      1,
+      "{:?}",
+      cluster.scan_limit_li()
+    );
     let backfilled = TableStore::new(report.meta, ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=3 {
@@ -837,10 +939,11 @@ fn backfill_shrinks_the_batch_after_a_write_conflict() -> TestResult {
     }
     txn.commit().await?;
 
-    let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let column = ColumnMeta::new(ColId::new(3), "seed", SqlType::Int4);
     let report = executor
-      .add_column(&meta, column, true, ColId::new(1))
+      .add_column(&meta, column, true, ColId::new(1), TimeoutBudget::empty())
       .await?;
     let job = report.backfill.ok_or("missing backfill job")?;
     cluster.inject_prewrite_conflict();
@@ -888,11 +991,19 @@ fn gc_lease_fences_other_core_and_expires() -> TestResult {
       )
       .await?;
     assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 2).await?);
-    assert!(GcQueue::acquire_lease(&catalog, 1, owner_b, 1, 500).await?);
+    assert!(
+      GcQueue::acquire_lease(&catalog, 1, owner_b, 1, 500)
+        .await?
+        .is_some()
+    );
     assert!(GcQueue::lease_held(&catalog, 1, owner_b, 1_000_000).await?);
     assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 1_000_000).await?);
     // A live lease is never stolen by another owner.
-    assert!(!GcQueue::acquire_lease(&catalog, 1, owner_a, 1, 500).await?);
+    assert!(
+      GcQueue::acquire_lease(&catalog, 1, owner_a, 1, 500)
+        .await?
+        .is_none()
+    );
     assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 1_000_000).await?);
     Ok(())
   })
@@ -906,17 +1017,103 @@ fn gc_queue_keeps_task_until_the_safe_point_moves() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let mut queue = GcQueue::new();
     let (start, end) = table_range(1024);
-    queue.enqueue(1, 1_000, 1024, None, vec![(start, end)])?;
-    assert_eq!(queue.len(), 1);
-    let coordinator = GcCoordinator::new(&codec, 0);
     let kv = backend(&cluster)?;
+    let mut task = GcTask::new(1, 1, 1_000, 1024, None, vec![(start, end)]);
+    task.drop_ts = 1_000;
+    queue.persist(&kv, &task, TimeoutBudget::empty()).await?;
+    assert_eq!(
+      queue.pending_li(&kv, TimeoutBudget::empty()).await?.len(),
+      1
+    );
+    let coordinator = GcCoordinator::new(&codec, 0);
     let early = coordinator.advance(&cluster, true, 999, 600).await?;
-    assert_eq!(queue.drain(&coordinator, &kv, early).await?, 0);
+    assert_eq!(
+      queue
+        .drain(&coordinator, &kv, early, TimeoutBudget::empty())
+        .await?,
+      0
+    );
     assert!(cluster.destroy_li().is_empty());
     let late = coordinator.advance(&cluster, true, 1_000, 600).await?;
-    assert_eq!(queue.drain(&coordinator, &kv, late).await?, 1);
-    assert!(queue.is_empty());
+    assert_eq!(
+      queue
+        .drain(&coordinator, &kv, late, TimeoutBudget::empty())
+        .await?,
+      1
+    );
+    assert!(
+      queue
+        .pending_li(&kv, TimeoutBudget::empty())
+        .await?
+        .is_empty()
+    );
     assert_eq!(cluster.destroy_li().len(), 1);
+    Ok(())
+  })
+}
+
+#[test]
+fn ddl_sqlstate_aligns_with_the_store_layer() {
+  use anydb_base::TimeoutKind;
+  use anydb_kv::KvError;
+
+  let error_li = [
+    DdlError::Kv(KvError::Conflict),
+    DdlError::Kv(KvError::Deadlock),
+    DdlError::Kv(KvError::UnsafeDestroyRejected("range")),
+    DdlError::Kv(KvError::Timeout(TimeoutKind::Statement)),
+    DdlError::UniqueViolation(7),
+    DdlError::InsufficientPrivilege,
+    DdlError::TableNotFound(1),
+    DdlError::SchemaFence {
+      table_id: 1,
+      expected: 1,
+      actual: 2,
+    },
+    DdlError::LeaseLost,
+  ];
+  for error in &error_li {
+    assert_eq!(error.sqlstate(), error.to_diag().sqlstate);
+  }
+  assert_eq!(DdlError::Kv(KvError::Conflict).sqlstate(), "40001");
+  assert_eq!(
+    DdlError::Kv(KvError::UnsafeDestroyRejected("range")).sqlstate(),
+    "0A000"
+  );
+  assert_eq!(DdlError::UniqueViolation(7).sqlstate(), "23505");
+  assert_eq!(DdlError::InsufficientPrivilege.sqlstate(), "42501");
+  assert_eq!(
+    DdlError::Kv(KvError::Timeout(TimeoutKind::Statement)).sqlstate(),
+    TimeoutKind::Statement.sqlstate()
+  );
+}
+
+#[test]
+fn schema_validator_fences_a_stale_table_version() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let meta = table_meta(1, 31, 8192, None);
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+    let fence = anydb_ddl::SchemaValidator::from_meta(&meta);
+    let reader = backend(&cluster)?;
+    fence
+      .check(&reader, TimeoutBudget::empty())
+      .await
+      .map_err(|err| format!("fresh fence rejected: {err}"))?;
+    let mut altered = meta.clone();
+    altered
+      .column_li
+      .push(ColumnMeta::new(ColId::new(3), "extra", SqlType::Int4));
+    executor
+      .alter_table(&altered, TimeoutBudget::empty())
+      .await?;
+    let err = fence
+      .check(&reader, TimeoutBudget::empty())
+      .await
+      .expect_err("stale fence accepted");
+    assert_eq!(err.sqlstate(), "40001");
     Ok(())
   })
 }

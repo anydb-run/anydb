@@ -9,7 +9,7 @@ use std::error::Error as StdError;
 
 use anydb_base::ColId;
 use anydb_partition::{
-  CommitShape, Error, MovePlan, PartValue, PartitionDirectory, Result as PartResult, TriggerKind,
+  Error, MovePlan, PartValue, PartitionDirectory, Result as PartResult, TriggerKind,
   UniqueIndexSpec, move_row,
 };
 use fixture::{range_part, range_scheme, row_image};
@@ -42,6 +42,7 @@ fn directory(same_phys: bool) -> PartResult<PartitionDirectory> {
 
 fn move_plan() -> MovePlan {
   MovePlan {
+    catalog_epoch: 1,
     src_path: vec![0],
     dst_path: vec![1],
     src_key_li: vec![vec![val(5)]],
@@ -52,6 +53,7 @@ fn move_plan() -> MovePlan {
       index_id: 8,
       key_col_li: vec![ColId::new(1)],
       nulls_not_distinct: false,
+      partitioned: true,
     }],
   }
 }
@@ -61,20 +63,15 @@ fn cross_partition_move_forbids_one_pc_and_orders_triggers() -> TestResult {
   let dir = directory(false)?;
   let mut host = MemHost::new();
   let outcome = block_on(move_row(&mut host, &dir, &move_plan()))?;
-  assert_eq!(outcome.commit, CommitShape::TwoPc);
-  assert!(outcome.one_pc_forbidden);
-  let begun = host.move_log.begun.expect("begin");
-  assert_eq!(begun.src_phys_table_id, 101);
-  assert_eq!(begun.dst_phys_table_id, 102);
-  assert!(begun.forbid_one_pc);
-  assert!(host.move_log.committed.expect("commit").forbid_one_pc);
+  assert!(outcome.cross_partition);
+  assert_eq!(host.move_log.savepoint_cnt, 1);
   assert_eq!(
     outcome.trigger_li,
     vec![
       TriggerKind::BeforeUpdate,
       TriggerKind::BeforeDelete,
-      TriggerKind::AfterDelete,
       TriggerKind::BeforeInsert,
+      TriggerKind::AfterDelete,
       TriggerKind::AfterInsert,
       TriggerKind::Returning,
     ]
@@ -83,11 +80,14 @@ fn cross_partition_move_forbids_one_pc_and_orders_triggers() -> TestResult {
   assert_eq!(host.move_log.deleted_row_li, vec![(101, b"src".to_vec())]);
   assert_eq!(
     host.move_log.deleted_index_li,
-    vec![(101, 7, b"i_old".to_vec())]
+    vec![(101, 7, b"i_old".to_vec(), false)]
   );
   assert_eq!(
     host.move_log.inserted_index_li,
-    vec![(102, 7, b"i_new".to_vec()), (102, 8, b"u_new".to_vec()),]
+    vec![
+      (102, 7, b"i_new".to_vec(), false),
+      (102, 8, b"u_new".to_vec(), true),
+    ]
   );
   assert_eq!(
     host.move_log.inserted_row_li,
@@ -107,9 +107,15 @@ fn same_table_move_allows_one_phase_commit() -> TestResult {
   let dir = directory(true)?;
   let mut host = MemHost::new();
   let outcome = block_on(move_row(&mut host, &dir, &move_plan()))?;
-  assert!(!outcome.one_pc_forbidden);
-  assert_eq!(outcome.commit, CommitShape::AsyncCommit);
-  assert!(!host.move_log.begun.expect("begin").forbid_one_pc);
+  assert!(!outcome.cross_partition);
+  assert_eq!(
+    outcome.trigger_li,
+    vec![
+      TriggerKind::BeforeUpdate,
+      TriggerKind::AfterUpdate,
+      TriggerKind::Returning,
+    ]
+  );
   assert_eq!(
     host.move_log.probed_li[0].exclude_row_key,
     Some(b"src".to_vec())
@@ -125,7 +131,6 @@ fn unique_conflict_rolls_back_after_delete() -> TestResult {
   let err = block_on(move_row(&mut host, &dir, &move_plan())).expect_err("unique conflict");
   assert!(matches!(err, Error::UniqueViolation(8)));
   assert!(host.move_log.rolled_back);
-  assert!(host.move_log.committed.is_none());
   Ok(())
 }
 
@@ -151,17 +156,24 @@ fn concurrent_modification_of_the_locked_row_fails_the_move() -> TestResult {
   assert_eq!(err.sqlstate(), "40001");
   assert!(host.move_log.trigger_li.is_empty());
   assert!(host.move_log.rolled_back);
-  assert!(host.move_log.committed.is_none());
   Ok(())
 }
 
 #[test]
-fn forbidden_one_pc_backend_is_rejected() -> TestResult {
+fn unique_index_insert_is_atomic_and_forbids_one_pc() -> TestResult {
   let dir = directory(false)?;
   let mut host = MemHost::new();
-  host.move_cfg.force_one_pc = true;
-  let err = block_on(move_row(&mut host, &dir, &move_plan())).expect_err("backend used 1PC");
-  assert_eq!(err.sqlstate(), "0A000");
+  block_on(move_row(&mut host, &dir, &move_plan()))?;
+  let unique = host
+    .move_log
+    .inserted_index_li
+    .iter()
+    .find(|entry| entry.1 == 8)
+    .ok_or("missing unique index insert")?;
+  assert!(
+    unique.3,
+    "a unique index insert must use Assertion::NotExist"
+  );
   Ok(())
 }
 
@@ -174,10 +186,11 @@ fn unique_index_must_cover_partition_key() -> TestResult {
     index_id: 9,
     key_col_li: vec![ColId::new(2)],
     nulls_not_distinct: false,
+    partitioned: true,
   }];
   let err = block_on(move_row(&mut host, &dir, &plan)).expect_err("missing partition key");
   assert!(matches!(err, Error::PartitionKeyNotInUnique(9)));
-  assert!(host.move_log.begun.is_none());
+  assert_eq!(host.move_log.savepoint_cnt, 0);
   Ok(())
 }
 
@@ -189,7 +202,7 @@ fn destination_key_must_route_to_destination() -> TestResult {
   plan.dst_key_li = vec![vec![val(5)]];
   let err = block_on(move_row(&mut host, &dir, &plan)).expect_err("wrong destination");
   assert_eq!(err.sqlstate(), "42P17");
-  assert!(host.move_log.begun.is_none());
+  assert_eq!(host.move_log.savepoint_cnt, 0);
 
   let mut plan = move_plan();
   plan.src_key_li = vec![vec![val(15)]];

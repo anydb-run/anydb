@@ -13,7 +13,7 @@ use anydb_catalog::{
   CatalogInvalidation, DatabaseMeta, MetaStream, RoleMeta, TenantMeta, usage_bucket_key,
   usage_current_key, usage_lease_key,
 };
-use anydb_ddl::{GcAdvance, GcQueue, GcTask, Result as DdlResult};
+use anydb_ddl::{GcAdvance, GcQueue, Result as DdlResult};
 use anydb_fts::rls::Cmd as RlsCmd;
 use anydb_kv::{
   CdcBatch, CdcClient, GcCoordinator, GcPd, GrpcCdcSource, KvClient, KvResult, MockCluster,
@@ -438,7 +438,9 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
         GC_LEASE_TTL_MS,
       )
       .await
-      .unwrap_or(false);
+      .ok()
+      .flatten()
+      .is_some();
       if lease_held {
         gc_epoch = gc_epoch.saturating_add(1);
         if let Ok(ts) = engine.tso.tso().await {
@@ -1055,7 +1057,7 @@ impl AnyDbInstance {
         GC_LEASE_TTL_MS,
       )
       .await?;
-      if lease_held {
+      if lease_held.is_some() {
         self.gc_lease_epoch = self.gc_lease_epoch.saturating_add(1);
         if let Ok(ts) = self.engine.tso.tso().await {
           let gc = GcCoordinator::new(
@@ -1391,23 +1393,10 @@ async fn advance_drain_queue<P: GcPd, B: KvClient>(
   policy: GcAdvance,
 ) -> DdlResult<usize> {
   let mut taken = take(&mut *slot.borrow_mut());
-  let res = taken.advance_and_drain(gc, pd, backend, policy).await;
-  let mut guard = slot.borrow_mut();
-  if guard.is_empty() {
-    *guard = taken;
-  } else {
-    let pending_li: Vec<GcTask> = take(&mut *guard).pending().to_vec();
-    for task in pending_li {
-      let _ = taken.enqueue(
-        task.tenant_id,
-        task.drop_ts,
-        task.phys_table_id,
-        task.scope_id,
-        task.range_li,
-      );
-    }
-    *guard = taken;
-  }
+  let res = taken
+    .advance_and_drain(gc, pd, backend, policy, anydb_base::TimeoutBudget::empty())
+    .await;
+  *slot.borrow_mut() = taken;
   res
 }
 

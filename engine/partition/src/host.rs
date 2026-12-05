@@ -7,13 +7,18 @@
 //! concurrently without the partition crate creating an unbounded RPC storm.
 //!
 //! The row-move, materialized-view and lease traits are separate so a host
-//! implements only the capabilities it actually owns.
+//! implements only the capabilities it actually owns. Every durable transition
+//! is a host CATS/CAS: the partition crate never keeps authoritative state of
+//! its own.
 
 use core::future::Future;
 
 use anydb_base::{ColId, KeyRange};
 
-use crate::{error::Result, scheme::PartBound};
+use crate::{
+  error::Result,
+  scheme::{PartBound, PartitionState},
+};
 
 /// Direction a host must apply while scanning a partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +29,15 @@ pub enum ScanOrder {
   Desc,
 }
 
+/// One ordering column of an ordered scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderCol {
+  /// Column the host must sort by.
+  pub col_id: ColId,
+  /// Direction of that column.
+  pub order: ScanOrder,
+}
+
 /// One physical scan of one partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanReq {
@@ -32,12 +46,9 @@ pub struct ScanReq {
   /// Logical row-key range, or [`KeyRange::all`] for the whole table.
   pub range: KeyRange,
   /// Maximum rows to return, or `None` for the whole range.
-  ///
-  /// The host must return up to `limit` rows without paging: either the
-  /// returned page reaches the range end, or it contains exactly `limit` rows.
   pub limit: Option<u32>,
-  /// Ordering the host must honor for ordered early stop.
-  pub order: Option<ScanOrder>,
+  /// Per-column ordering the host must honor for ordered early stop.
+  pub order_col_li: Vec<OrderCol>,
 }
 
 impl ScanReq {
@@ -47,7 +58,7 @@ impl ScanReq {
       phys_table_id,
       range: KeyRange::all(),
       limit: None,
-      order: None,
+      order_col_li: Vec::new(),
     }
   }
 }
@@ -69,10 +80,6 @@ pub struct ScanPartOutcome {
   /// Rows in host order.
   pub row_li: Vec<ScanRow>,
   /// Whether the scan reached the end of its range.
-  ///
-  /// A short page (`row_li.len() < limit`) must set this to `true`; the ordered
-  /// append planner treats a short non-exhausted page as a host contract
-  /// violation.
   pub exhausted: bool,
 }
 
@@ -105,6 +112,11 @@ pub struct UniqueIndexSpec {
   pub key_col_li: Vec<ColId>,
   /// Whether SQL `NULL`s compare equal in this index.
   pub nulls_not_distinct: bool,
+  /// Whether the index spans every partition of the table.
+  ///
+  /// A leaf-local unique constraint never needs a partition key column, while
+  /// a partitioned unique index must contain every partition key column.
+  pub partitioned: bool,
 }
 
 /// One uniqueness probe in the destination partition.
@@ -114,40 +126,10 @@ pub struct UniqueProbe {
   pub phys_table_id: i64,
   /// Constraint being validated.
   pub index: UniqueIndexSpec,
-  /// Encoded unique key to look up.
-  pub key: Vec<u8>,
-  /// Source row key to ignore, used when both partitions share one physical
-  /// table.
+  /// Encoded unique key to look up, or `None` when the row has no entry.
+  pub key: Option<Vec<u8>>,
+  /// Source row key to ignore when both partitions share one physical table.
   pub exclude_row_key: Option<Vec<u8>>,
-}
-
-/// Transaction options of a cross-partition move.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MoveTxnReq {
-  /// Physical source table.
-  pub src_phys_table_id: i64,
-  /// Physical destination table.
-  pub dst_phys_table_id: i64,
-  /// Whether one-phase commit is forbidden.
-  pub forbid_one_pc: bool,
-}
-
-/// Commit shape chosen by the storage backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommitShape {
-  /// Prewrite and commit were fused into one round.
-  OnePc,
-  /// Client-selected commit timestamp after a successful prewrite.
-  AsyncCommit,
-  /// Classic two-phase commit.
-  TwoPc,
-}
-
-/// Commit request of a row move.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommitReq {
-  /// Whether one-phase commit is forbidden.
-  pub forbid_one_pc: bool,
 }
 
 /// PostgreSQL row-trigger event emitted by a cross-partition move.
@@ -163,67 +145,88 @@ pub enum TriggerKind {
   BeforeInsert,
   /// `AFTER INSERT` for the new row.
   AfterInsert,
+  /// `AFTER UPDATE` for a same-partition update.
+  AfterUpdate,
   /// `RETURNING` output row.
   Returning,
 }
 
-/// One trigger event with the row it observes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TriggerEvent {
+/// One trigger event borrowing the row it observes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerEvent<'a> {
   /// Event kind.
   pub kind: TriggerKind,
   /// Physical table the row belongs to.
   pub phys_table_id: i64,
   /// Physical row key.
-  pub key: Vec<u8>,
+  pub key: &'a [u8],
   /// Encoded Row v2 payload.
-  pub value: Vec<u8>,
+  pub value: &'a [u8],
   /// Proposed new value of a `BEFORE UPDATE` event.
-  ///
-  /// Row triggers may observe the proposed row, mirroring PostgreSQL's OLD and
-  /// NEW records. Row rewriting from a trigger is not supported.
-  pub new_value: Option<Vec<u8>>,
+  pub new_value: Option<&'a [u8]>,
 }
 
-/// Physical range destruction used by `DROP PARTITION` and full refresh.
+/// Deferred range destruction handed to the durable `SYS_GC_TASK` queue.
+///
+/// The host writes the task inside the same catalog transaction that detaches
+/// the range, with `drop_ts = 0` and `drop_start_ts` set to the transaction
+/// start; the final commit timestamp is written back after the commit.
 pub trait DestroyHost {
-  /// Destroys every key of one physical table in one TiKV range operation.
-  fn destroy_range(&mut self, phys_table_id: i64) -> impl Future<Output = Result<()>>;
+  /// Enqueues one physical table range for safe-point gated destruction.
+  fn enqueue_destroy(&mut self, phys_table_id: i64) -> impl Future<Output = Result<()>>;
+}
+
+/// Catalogue transition of one partition level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionCatalogReq<'a> {
+  /// Child indexes from the root to the partition.
+  pub path: &'a [usize],
+  /// Durable phase to publish.
+  pub state: PartitionState,
+  /// Schema epoch the transition advances to.
+  pub schema_epoch: u64,
 }
 
 /// Scan, detach and default-partition probes for the partition directory.
 pub trait PartitionHost: DestroyHost {
   /// Runs one bounded window of scans.
-  ///
-  /// The caller guarantees `req_li.len() <= FanoutBudget::max_in_flight`, so
-  /// the implementation may run the window concurrently.
   fn scan_window(&self, req_li: Vec<ScanReq>)
   -> impl Future<Output = Result<Vec<ScanPartOutcome>>>;
 
-  /// Counts the rows of a default partition that a new bound would capture.
-  fn scan_matching(
+  /// Counts the rows of a default partition captured by any of `bound_li`.
+  fn scan_matching_any(
     &self,
     phys_table_id: i64,
-    bound: &PartBound,
+    bound_li: &[PartBound],
   ) -> impl Future<Output = Result<u64>>;
 
-  /// Counts transactions still reading or writing a partition as of `fence_ts`.
-  fn drain_partition(&self, phys_table_id: i64, fence_ts: u64)
-  -> impl Future<Output = Result<u64>>;
+  /// Number of live nodes that have not yet applied the schema epoch.
+  ///
+  /// A zero result means every node converged (or its lease expired), which is
+  /// the F1 barrier that replaces cluster-wide active-transaction counting.
+  fn schema_barrier(&self, fence_ts: u64) -> impl Future<Output = Result<u64>>;
+
+  /// Persists one partition catalogue transition and returns its commit TSO.
+  fn commit_catalog(&mut self, req: PartitionCatalogReq<'_>) -> impl Future<Output = Result<u64>>;
 }
 
-/// Transactional row movement between two physical tables.
+/// Transactional row movement inside the caller's Percolator transaction.
 ///
-/// Every method runs inside the transaction opened by
-/// [`MoveHost::begin_move`]; the coordinator always finishes with exactly one
-/// `commit_move` or `rollback_move`.
+/// The coordinator creates one savepoint, performs every mutation, and rolls
+/// back to that savepoint on a row error. It never opens or commits its own
+/// transaction, so a multi-row `UPDATE` and an explicit `BEGIN ... ROLLBACK`
+/// keep their statement and transaction atomicity.
 pub trait MoveHost {
-  /// Opens one Percolator transaction for a row move.
-  fn begin_move(&mut self, req: MoveTxnReq) -> impl Future<Output = Result<()>>;
+  /// Creates a statement savepoint inside the caller's transaction.
+  fn savepoint(&mut self) -> impl Future<Output = Result<()>>;
+
+  /// Rolls the caller's transaction back to the last savepoint.
+  fn rollback_to_savepoint(&mut self) -> impl Future<Output = Result<()>>;
+
+  /// Verifies the catalog epoch the statement was planned against.
+  fn verify_catalog_epoch(&mut self, epoch: u64) -> impl Future<Output = Result<()>>;
 
   /// Acquires a pessimistic single-key lock on the old row.
-  ///
-  /// Returns the locked value, or `None` when the row disappeared.
   fn lock_row(
     &mut self,
     phys_table_id: i64,
@@ -250,26 +253,23 @@ pub trait MoveHost {
   ) -> impl Future<Output = Result<()>>;
 
   /// Inserts one physical index entry.
+  ///
+  /// When `assert_not_exist` is set the host must use `Op::Insert`
+  /// (`Assertion::NotExist`), so a concurrent writer of the same unique key
+  /// loses the race inside TiKV instead of silently overwriting it.
   fn insert_index(
     &mut self,
     phys_table_id: i64,
     index_id: i64,
     key: &[u8],
+    assert_not_exist: bool,
   ) -> impl Future<Output = Result<()>>;
 
   /// Probes one unique index in the destination table.
-  ///
-  /// Returns `true` when a conflicting entry exists.
   fn unique_probe(&mut self, req: UniqueProbe) -> impl Future<Output = Result<bool>>;
 
-  /// Fires one row trigger in PostgreSQL order.
-  fn fire_trigger(&mut self, event: TriggerEvent) -> impl Future<Output = Result<()>>;
-
-  /// Commits the move transaction.
-  fn commit_move(&mut self, req: CommitReq) -> impl Future<Output = Result<CommitShape>>;
-
-  /// Rolls the move transaction back.
-  fn rollback_move(&mut self) -> impl Future<Output = Result<()>>;
+  /// Fires one row trigger.
+  fn fire_trigger(&mut self, event: TriggerEvent<'_>) -> impl Future<Output = Result<()>>;
 }
 
 /// One physical-table swap performed by a full materialized-view refresh.
@@ -290,6 +290,8 @@ pub struct SnapshotReq {
   pub phys_table_id: i64,
   /// Unique identity of the snapshot rows.
   pub index: UniqueIndexSpec,
+  /// Pinned read timestamp both scans of one refresh share.
+  pub read_ts: u64,
 }
 
 /// One row of a materialized-view snapshot.
@@ -307,10 +309,9 @@ pub struct DiffReq {
   /// Materialized view identifier.
   pub view_id: u64,
   /// Physical table the diff was computed against.
-  ///
-  /// The host rejects the diff when the visible table changed, so two
-  /// overlapping concurrent refreshes cannot apply stale results.
   pub expected_phys_table_id: i64,
+  /// Refresh epoch the diff was computed against.
+  pub expected_refresh_epoch: u64,
   /// Unique keys to delete.
   pub delete_key_li: Vec<Vec<u8>>,
   /// Rows whose payload changed.
@@ -328,6 +329,8 @@ pub struct DiffOutcome {
   pub updated: u64,
   /// Inserted rows.
   pub inserted: u64,
+  /// New refresh epoch published by the transaction.
+  pub refresh_epoch: u64,
 }
 
 /// Physical-table swap, snapshot scan and diff application for views.
@@ -335,32 +338,62 @@ pub trait MatViewHost: DestroyHost {
   /// Atomically publishes the staging table as the visible view storage.
   fn swap_phys_table(&mut self, req: SwapPhysReq) -> impl Future<Output = Result<()>>;
 
-  /// Scans every row of one snapshot in unique-key order.
-  ///
-  /// Both scans of one concurrent refresh must observe the same stable snapshot;
-  /// the host pins one read timestamp for the duration of the refresh.
+  /// Allocates one PD TSO both snapshot scans share.
+  fn read_ts(&self) -> impl Future<Output = Result<u64>>;
+
+  /// Scans every row of one snapshot in unique-key order at `req.read_ts`.
   fn scan_row_li(&self, req: SnapshotReq) -> impl Future<Output = Result<Vec<SnapshotRow>>>;
 
-  /// Applies the symmetric difference inside one transaction.
-  ///
-  /// The host must verify that the visible table still equals
-  /// [`DiffReq::expected_phys_table_id`] and serialize overlapping refreshes.
+  /// Applies the symmetric difference inside one transaction, checking and
+  /// advancing the view's refresh epoch.
   fn apply_diff(&mut self, req: DiffReq) -> impl Future<Output = Result<DiffOutcome>>;
 }
 
-/// Compare-and-put access to the `SYS_IVM_LEASE` rows.
+/// One materialized-view row mutation of an atomic incremental batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IvmMutation {
+  /// Encoded row key.
+  pub key: Vec<u8>,
+  /// New value, or `None` for a delete.
+  pub value: Option<Vec<u8>>,
+}
+
+/// Atomic delta application and `applied_ts` advance under one lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IvmApplyReq {
+  /// Stored lease row key.
+  pub lease_key: Vec<u8>,
+  /// Writer the lease must still name.
+  pub owner: u64,
+  /// Epoch the writer must still own.
+  pub epoch: u64,
+  /// PD TSO physical millisecond observed by the writer.
+  pub now_ms: u64,
+  /// Base-table commit timestamp to publish.
+  pub applied_ts: u64,
+  /// Materialized-view row mutations of this batch.
+  pub mutation_li: Vec<IvmMutation>,
+}
+
+/// Lease and atomic delta access to the `SYS_IVM_LEASE` rows.
 pub trait IvmHost {
   /// Reads the raw stored lease row.
   fn read_lease(&self, key: &[u8]) -> impl Future<Output = Result<Option<Vec<u8>>>>;
 
   /// Writes `value` only when the stored row still equals `expect`.
-  ///
-  /// `expect` is `None` when the row must be absent. Returns `false` when the
-  /// compare-and-put lost a race, so the coordinator can fence the writer.
   fn put_lease(
     &mut self,
     key: &[u8],
     value: &[u8],
     expect: Option<&[u8]>,
   ) -> impl Future<Output = Result<bool>>;
+
+  /// Allocates a PD 9 TSO physical millisecond.
+  fn tso_ms(&self) -> impl Future<Output = Result<u64>>;
+
+  /// Applies row mutations and advances `applied_ts` in one Percolator
+  /// transaction, verifying the lease `(owner, epoch)` and its PD TSO expiry.
+  ///
+  /// Returns `false` when the lease was lost, so the coordinator can fence.
+  fn apply_delta(&mut self, req: IvmApplyReq) -> impl Future<Output = Result<bool>>;
 }
