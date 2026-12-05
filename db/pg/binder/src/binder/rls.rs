@@ -5,6 +5,8 @@
 //! together, then both groups are ANDed. A command with no permissive policy
 //! falls back to default-deny.
 
+use core::mem;
+
 use anydb_base::SqlType;
 use anydb_expr::{ExprId, ExprNode};
 use anydb_parser::{PolicyCommand, parse_expression};
@@ -19,7 +21,7 @@ use super::{Binder, BoundColumn, ExprTy, RelationBinding, Scope};
 impl<C: CatalogView> Binder<'_, C> {
   /// Returns whether RLS policies apply to the bound table and session role.
   #[inline]
-  fn role_subject_to_rls(&self, table: &TableSnapshot) -> bool {
+  pub(crate) fn role_subject_to_rls(&self, table: &TableSnapshot) -> bool {
     table.meta.rls
       && self.role.enforces_rls()
       && (table.meta.force_rls || self.role.role_id != table.meta.owner)
@@ -104,6 +106,27 @@ impl<C: CatalogView> Binder<'_, C> {
     if expr_li.is_empty() {
       return self.bool_const(false);
     }
+    // Policy expressions see only the protected table, never an enclosing
+    // query or UPDATE FROM / DELETE USING relation with the same name.
+    let saved_scope = mem::take(&mut self.scope_li);
+    let saved_agg = mem::take(&mut self.agg_scope_li);
+    let saved_window = mem::take(&mut self.window_scope_li);
+    let saved_uses_outer = self.uses_outer;
+    self.uses_outer = false;
+    let outcome = self.bind_policy_scope(table, col_li, expr_li);
+    self.scope_li = saved_scope;
+    self.agg_scope_li = saved_agg;
+    self.window_scope_li = saved_window;
+    self.uses_outer = saved_uses_outer;
+    outcome
+  }
+
+  fn bind_policy_scope(
+    &mut self,
+    table: &TableSnapshot,
+    col_li: &[BoundColumn],
+    expr_li: &[(String, bool)],
+  ) -> Result<ExprId> {
     let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
     self.push_scope(Scope {
       col_li: col_li.to_vec(),

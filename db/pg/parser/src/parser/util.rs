@@ -216,7 +216,7 @@ impl<'a> Parser<'a> {
     let mut depth = 1u32;
     while depth > 0 {
       match self.tag() {
-        Tag::Eof | Tag::Semicolon => return Ok(()),
+        Tag::Eof | Tag::Semicolon => return Err(self.unexpected()),
         Tag::LParen => depth += 1,
         Tag::RParen => depth -= 1,
         _ => {}

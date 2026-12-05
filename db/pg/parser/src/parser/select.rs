@@ -249,7 +249,12 @@ impl<'a> Parser<'a> {
       field_li,
       span: star_span,
     });
-    let target_li = self.arena.push_list([target.node()]);
+    let wrapped = self.arena.push(Node::Target(SelectTarget {
+      expr: target,
+      alias: None,
+      span: star_span,
+    }));
+    let target_li = self.arena.push_list([wrapped]);
     let from_li = self.arena.push_list([from_node]);
     Ok(SelectCore {
       distinct: Distinct::All,
@@ -452,8 +457,6 @@ impl<'a> Parser<'a> {
 
   /// Parses a comma-separated `FROM` list.
   pub(crate) fn parse_from_list(&mut self) -> Result<NodeList> {
-    let previous = self.allow_extra_on;
-    self.allow_extra_on = true;
     let mut item_li: SmallVec<[NodeId; 4]> = SmallVec::new();
     loop {
       item_li.push(self.parse_from_item()?);
@@ -461,7 +464,6 @@ impl<'a> Parser<'a> {
         break;
       }
     }
-    self.allow_extra_on = previous;
     Ok(self.arena.push_list(item_li))
   }
 
@@ -473,18 +475,27 @@ impl<'a> Parser<'a> {
   /// Parses a `FROM` item below the depth guard.
   fn parse_from_item_inner(&mut self) -> Result<NodeId> {
     let start = self.cur.span.start();
-    let mut left = self.parse_from_primary()?;
-    loop {
-      if !self.is_kw(word::JOIN)
-        && !self.is_kw(word::INNER)
-        && !self.is_kw(word::CROSS)
-        && !self.is_kw(word::LEFT)
-        && !self.is_kw(word::RIGHT)
-        && !self.is_kw(word::FULL)
-        && !self.is_kw(word::NATURAL)
-      {
-        break;
-      }
+    let left = self.parse_from_primary()?;
+    self.parse_join_chain(start, left)
+  }
+
+  /// Whether the current token begins another join.
+  fn starts_join(&self) -> bool {
+    self.is_kw(word::JOIN)
+      || self.is_kw(word::INNER)
+      || self.is_kw(word::CROSS)
+      || self.is_kw(word::LEFT)
+      || self.is_kw(word::RIGHT)
+      || self.is_kw(word::FULL)
+      || self.is_kw(word::NATURAL)
+  }
+
+  /// Parses the join chain rooted at `left`.
+  ///
+  /// `a JOIN b JOIN c ON inner ON outer` binds right, so an inner join chain
+  /// becomes the right operand before the outer `ON` is consumed.
+  fn parse_join_chain(&mut self, start: u32, mut left: NodeId) -> Result<NodeId> {
+    while self.starts_join() {
       let join_start = self.arena.node(left).span().start();
       let natural = self.eat_kw(word::NATURAL)?;
       let kind = if self.eat_kw(word::JOIN)? {
@@ -510,14 +521,13 @@ impl<'a> Parser<'a> {
       } else {
         return Err(self.unexpected());
       };
-      let right = self.parse_from_primary()?;
+      let mut right = self.parse_from_primary()?;
+      if !natural && !matches!(kind, JoinKind::Cross) && self.starts_join() {
+        let right_start = self.arena.node(right).span().start();
+        right = self.parse_join_chain(right_start, right)?;
+      }
       let on = if self.eat_kw(word::ON)? {
-        let condition = Some(self.parse_expr()?);
-        while self.allow_extra_on && self.is_kw(word::ON) && !self.peek_is_kw(word::CONFLICT)? {
-          self.bump()?;
-          let _ = self.parse_expr()?;
-        }
-        condition
+        Some(self.parse_expr()?)
       } else {
         None
       };
@@ -572,7 +582,6 @@ impl<'a> Parser<'a> {
           Err(error) if !matches!(error.kind, ErrorKind::Limit) => {
             self.restore(save)?;
             let inner = self.parse_from_item()?;
-            self.skip_join_condition_tail()?;
             self.expect_tag(Tag::RParen)?;
             FromKind::Paren(inner)
           }
@@ -580,7 +589,6 @@ impl<'a> Parser<'a> {
         }
       } else {
         let inner = self.parse_from_item()?;
-        self.skip_join_condition_tail()?;
         self.expect_tag(Tag::RParen)?;
         FromKind::Paren(inner)
       }
@@ -668,32 +676,46 @@ impl<'a> Parser<'a> {
   }
 
   /// Parses an optional alias for DML targets, rejecting clause keywords.
+  ///
+  /// PostgreSQL forbids a column list on a DML target alias, so `INSERT INTO
+  /// t AS alias (b, a)` must keep `(b, a)` for the INSERT column list.
   pub(crate) fn parse_dml_alias(&mut self) -> Result<Option<Alias<'a>>> {
     let start = self.cur.span.start();
     let name = if self.eat_kw(word::AS)? {
       Some(self.parse_col_label()?)
     } else if self.tag() == Tag::Ident {
       Some(self.parse_ident()?)
+    } else if self.tag() == Tag::Keyword && !self.is_dml_clause_keyword() {
+      Some(self.parse_ident_any()?)
     } else {
       None
     };
-    let Some(name) = name else {
-      return Ok(None);
-    };
-    let column_li = self.parse_paren_name_li()?;
-    Ok(Some(Alias {
+    Ok(name.map(|name| Alias {
       name,
-      column_li,
+      column_li: NodeList::EMPTY,
       span: self.span_from(start),
     }))
   }
 
-  /// Consumes extra `ON` conditions that belong to an enclosing join.
-  fn skip_join_condition_tail(&mut self) -> Result<()> {
-    while self.eat_kw(word::ON)? {
-      let _ = self.parse_expr()?;
-    }
-    Ok(())
+  /// Whether the current keyword starts a DML clause instead of an alias.
+  fn is_dml_clause_keyword(&self) -> bool {
+    matches!(
+      self.current_word().as_deref(),
+      Some(
+        "set"
+          | "values"
+          | "default"
+          | "overriding"
+          | "using"
+          | "on"
+          | "where"
+          | "returning"
+          | "from"
+          | "select"
+          | "with"
+          | "table"
+      )
+    )
   }
 
   /// Parses an optional table alias.

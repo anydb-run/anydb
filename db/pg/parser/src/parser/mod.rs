@@ -118,7 +118,6 @@ pub(crate) struct Parser<'a> {
   look: Option<Token<'a>>,
   depth: u16,
   last_end: u32,
-  allow_extra_on: bool,
   /// Approximate address of the caller's stack frame at parser entry.
   stack_base: usize,
 }
@@ -138,7 +137,6 @@ impl<'a> Parser<'a> {
       look: None,
       depth: 0,
       last_end: 0,
-      allow_extra_on: true,
       stack_base,
     })
   }
@@ -519,17 +517,25 @@ impl<'a> Parser<'a> {
 
   /// Parser state used to rewind a tolerant statement parse.
   pub(crate) fn snapshot(&self) -> Snapshot {
+    let (named_param_ok, bracket_depth) = self.lexer.state();
     Snapshot {
       start: self.cur.span.start(),
       last_end: self.last_end,
       depth: self.depth,
+      mark: self.arena.mark(),
+      named_param_ok,
+      bracket_depth,
     }
   }
 
-  /// Rewinds to `snapshot`, re-lexing from the statement start.
+  /// Rewinds to `snapshot`, discarding speculative nodes and lexer context.
   pub(crate) fn restore(&mut self, snapshot: Snapshot) -> Result<()> {
+    self.arena.truncate_to(snapshot.mark);
     self.lexer = Lexer::at(self.src, snapshot.start as usize);
     self.cur = self.lexer.next_token()?;
+    self
+      .lexer
+      .restore_state(snapshot.named_param_ok, snapshot.bracket_depth);
     self.look = None;
     self.last_end = snapshot.last_end;
     self.depth = snapshot.depth;
@@ -538,7 +544,10 @@ impl<'a> Parser<'a> {
 
   /// Whether the current token starts a query expression.
   pub(crate) fn starts_query(&self) -> bool {
-    self.is_kw(word::SELECT) || self.is_kw(word::WITH) || self.is_kw(word::VALUES)
+    self.is_kw(word::SELECT)
+      || self.is_kw(word::WITH)
+      || self.is_kw(word::VALUES)
+      || self.is_kw(word::TABLE)
   }
 
   /// Returns the grammar info of the current keyword, if any.
@@ -557,6 +566,9 @@ pub(crate) struct Snapshot {
   start: u32,
   last_end: u32,
   depth: u16,
+  mark: (usize, usize),
+  named_param_ok: bool,
+  bracket_depth: u32,
 }
 
 impl<'a> Parser<'a> {

@@ -13,7 +13,7 @@ use crate::{
   ast::{DiagItem, FunctionKind, ParamMode, RaiseLevel, RaiseOption},
   error::{
     Diag, Error, Result, SQLSTATE_NULL_VALUE_NOT_ALLOWED, SQLSTATE_RAISE_EXCEPTION,
-    SQLSTATE_TOO_MANY_ROWS, SQLSTATE_UNDEFINED_COLUMN,
+    SQLSTATE_TOO_MANY_ROWS, SQLSTATE_UNDEFINED_COLUMN, condition_sqlstate,
   },
   host::{Notice, NoticeLevel, PlSqlHost, SqlOutcome, format_raise},
   ir::{CompiledFunction, ExprId, ExprNode, Instr, Place, RaiseInstr, RetKind, SqlSpec},
@@ -245,17 +245,24 @@ impl ExecState {
   }
 
   fn unwind_all<H: PlSqlHost>(&mut self, host: &mut H, release: bool) -> Result<()> {
+    let mut first_err = None;
     while let Some(frame) = self.frame_li.pop() {
       if frame.has_savepoint {
-        if release {
-          host.release_savepoint()?;
+        let outcome = if release {
+          host.release_savepoint()
         } else {
-          host.rollback_savepoint()?;
+          host.rollback_savepoint()
+        };
+        if let Err(err) = outcome {
+          first_err.get_or_insert(err);
         }
       }
       self.close_cursor_since(frame.cursor_base);
     }
-    Ok(())
+    match first_err {
+      Some(err) => Err(err),
+      None => Ok(()),
+    }
   }
 }
 
@@ -351,12 +358,18 @@ fn exec_instr<H: PlSqlHost>(
       Ok(Flow::Next)
     }
     Instr::BlockLeave => {
-      if let Some(frame) = state.frame_li.pop() {
-        if frame.has_savepoint {
-          host.release_savepoint()?;
-        }
-        state.close_cursor_since(frame.cursor_base);
+      let Some(frame) = state.frame_li.last() else {
+        return Ok(Flow::Next);
+      };
+      let has_savepoint = frame.has_savepoint;
+      let cursor_base = frame.cursor_base;
+      if has_savepoint {
+        // Keep the frame until the savepoint releases, so a failure here can
+        // still be rolled back by the enclosing exception handler.
+        host.release_savepoint()?;
       }
+      state.frame_li.pop();
+      state.close_cursor_since(cursor_base);
       Ok(Flow::Next)
     }
     Instr::SlotReset(slot) => {
@@ -687,16 +700,22 @@ fn unwind_frame_to<H: PlSqlHost>(
   while state.handler_li.len() > usize::from(handler_keep) {
     state.handler_li.pop();
   }
+  let mut first_err = None;
   while state.frame_li.len() > usize::from(frame_keep) {
     let Some(frame) = state.frame_li.pop() else {
       break;
     };
-    if frame.has_savepoint {
-      host.release_savepoint()?;
+    if frame.has_savepoint
+      && let Err(err) = host.release_savepoint()
+    {
+      first_err.get_or_insert(err);
     }
     state.close_cursor_since(frame.cursor_base);
   }
-  Ok(())
+  match first_err {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
 }
 
 /// Rejects falling off the end of a scalar function without `RETURN`.
@@ -725,7 +744,9 @@ fn loop_int(value: i64) -> OwnedDatum {
 
 /// Whether transaction control is legal at this point.
 fn txn_allowed<H: PlSqlHost>(func: &CompiledFunction, state: &ExecState, host: &H) -> bool {
-  func.kind == FunctionKind::Procedure
+  matches!(func.kind, FunctionKind::Procedure | FunctionKind::Do)
+    && !func.security_definer
+    && !func.set_guc
     && state.cfg.top_level
     && !state.cfg.explicit_txn
     && !state.cfg.trigger
@@ -1243,10 +1264,14 @@ fn exec_raise<H: PlSqlHost>(
       RaiseOption::Hint => diag.hint = text,
       RaiseOption::Errcode => {
         if let Some(code) = text {
-          if code.len() != 5 {
+          let upper = code.to_ascii_uppercase();
+          if upper.len() == 5 && upper.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            diag.sqlstate = upper;
+          } else if let Some(sqlstate) = condition_sqlstate(&code) {
+            diag.sqlstate = sqlstate.to_owned();
+          } else {
             return Err(Error::InvalidParam(format!("invalid SQLSTATE \"{code}\"")));
           }
-          diag.sqlstate = code.to_ascii_uppercase();
         }
       }
       RaiseOption::Column => diag.column = text,

@@ -191,6 +191,19 @@ impl<'a> AstArena<'a> {
     }
   }
 
+  /// Allocation mark used before a speculative parse.
+  #[inline]
+  pub(crate) fn mark(&self) -> (usize, usize) {
+    (self.node_li.len(), self.link_li.len())
+  }
+
+  /// Discards every node and link allocated after `mark`.
+  #[inline]
+  pub(crate) fn truncate_to(&mut self, mark: (usize, usize)) {
+    self.node_li.truncate(mark.0);
+    self.link_li.truncate(mark.1);
+  }
+
   /// Creates an empty arena with room for `node_cap` nodes and `link_cap` children.
   #[inline]
   pub fn with_capacity(node_cap: usize, link_cap: usize) -> Self {

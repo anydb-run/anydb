@@ -5,6 +5,8 @@
 //! SQL lexer. It covers `IDENTIFY_SYSTEM`, `TIMELINE_HISTORY`,
 //! `CREATE_REPLICATION_SLOT`, `DROP_REPLICATION_SLOT` and `START_REPLICATION`.
 
+use hipstr::LocalHipStr;
+
 use crate::{
   error::{Error, ErrorKind, Result},
   span::Span,
@@ -25,7 +27,7 @@ pub struct ReplicationOption<'a> {
   /// Option name as written in the command.
   pub name: &'a str,
   /// Optional option value.
-  pub value: Option<&'a str>,
+  pub value: Option<LocalHipStr<'a>>,
   /// Source span.
   pub span: Span,
 }
@@ -255,8 +257,9 @@ fn parse_option_li<'a>(cur: &mut Cursor<'a>, src: &str) -> Result<Vec<Replicatio
     };
     let value = match cur.quoted()? {
       Some((value, _)) => Some(value),
-      None if !is_flag_option(name) => cur.word().map(|(value, _)| value),
-      None => None,
+      // Bare values are accepted for flag options too: PostgreSQL 15+
+      // allows `(TWO_PHASE true)` and `(RESERVE_WAL off)`.
+      None => cur.word().map(|(value, _)| LocalHipStr::borrowed(value)),
     };
     option_li.push(ReplicationOption { name, value, span });
     cur.skip_ws();
@@ -306,6 +309,8 @@ fn require_word<'a>(cur: &mut Cursor<'a>, src: &str) -> Result<(&'a str, Span)> 
 
 /// Rejects trailing tokens.
 fn expect_end(cur: &mut Cursor<'_>, src: &str) -> Result<()> {
+  // Every replication command may end with one optional semicolon.
+  cur.eat_byte(b';');
   if cur.at_end() {
     return Ok(());
   }
@@ -393,7 +398,7 @@ impl<'a> Cursor<'a> {
     self.skip_ws();
     let start = self.pos;
     while let Some(b) = self.byte() {
-      if b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b',' | b'\'') {
+      if b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b',' | b'\'' | b';') {
         break;
       }
       self.pos += 1;
@@ -408,7 +413,7 @@ impl<'a> Cursor<'a> {
   }
 
   /// Reads a single-quoted value when one is next.
-  fn quoted(&mut self) -> Result<Option<(&'a str, Span)>> {
+  fn quoted(&mut self) -> Result<Option<(LocalHipStr<'a>, Span)>> {
     self.skip_ws();
     if self.byte() != Some(b'\'') {
       return Ok(None);
@@ -416,11 +421,25 @@ impl<'a> Cursor<'a> {
     let start = self.pos;
     self.pos += 1;
     let content = self.pos;
+    let mut owned: Option<String> = None;
+    let mut chunk = content;
     loop {
       match self.byte() {
-        Some(b'\'') if self.byte_at(1) == Some(b'\'') => self.pos += 2,
+        Some(b'\'') if self.byte_at(1) == Some(b'\'') => {
+          let buf = owned.get_or_insert_with(String::new);
+          buf.push_str(&self.src[chunk..self.pos]);
+          buf.push('\'');
+          self.pos += 2;
+          chunk = self.pos;
+        }
         Some(b'\'') => {
-          let value = &self.src[content..self.pos];
+          let value = match owned {
+            Some(mut buf) => {
+              buf.push_str(&self.src[chunk..self.pos]);
+              LocalHipStr::from(buf)
+            }
+            None => LocalHipStr::borrowed(&self.src[content..self.pos]),
+          };
           self.pos += 1;
           return Ok(Some((value, Span(start as u32, self.pos as u32))));
         }

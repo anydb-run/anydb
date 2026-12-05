@@ -83,7 +83,9 @@ impl<'a> Parser<'a> {
           None => return Err(self.unexpected()),
         };
         self.bump()?;
-        let expr = self.parse_expr_bp(BP_UNARY)?;
+        // User prefix operators bind at PostgreSQL's `Op` precedence, below
+        // `+ - * / ^`, so `~1 + 2` is `(~1) + 2`.
+        let expr = self.parse_expr_bp(BP_OP)?;
         Ok(self.arena.push_expr(Expr::Unary {
           op,
           expr,
@@ -712,6 +714,36 @@ impl<'a> Parser<'a> {
   }
 
   /// Attempts to parse `( typmod )` followed by a string literal as a typed literal.
+  /// Token-level lookahead: whether `name(...)` is followed by a string
+  /// literal, i.e. whether it is a typed literal rather than a function call.
+  ///
+  /// This skips the speculative AST parse that would otherwise reparse every
+  /// nested argument and degrade to exponential time.
+  fn type_literal_follows_string(&mut self) -> Result<bool> {
+    let save = self.snapshot();
+    let mut depth = 0i32;
+    let follows = loop {
+      match self.tag() {
+        Tag::LParen => depth += 1,
+        Tag::RParen => {
+          depth -= 1;
+          if depth == 0 {
+            self.bump()?;
+            while self.is_type_continuation() {
+              self.bump()?;
+            }
+            break self.tag() == Tag::String;
+          }
+        }
+        Tag::Eof | Tag::Semicolon => break false,
+        _ => {}
+      }
+      self.bump()?;
+    };
+    self.restore(save)?;
+    Ok(follows)
+  }
+
   fn try_type_literal(
     &mut self,
     part_li: SmallVec<[NodeId; 4]>,
@@ -785,8 +817,8 @@ impl<'a> Parser<'a> {
     self.bump()?;
     self.expect_tag(Tag::LParen)?;
     let arg = if self.starts_query() {
-      let query = self.parse_select_stmt_id()?;
       let arg_start = self.cur.span.start();
+      let query = self.parse_select_stmt_id()?;
       self.arena.push_expr(Expr::Subquery {
         query,
         span: self.span_from(arg_start),
@@ -943,6 +975,7 @@ impl<'a> Parser<'a> {
       && self.tag() == Tag::LParen
       && part_li.len() == 1
       && self.is_type_literal_name(&part_li)
+      && self.type_literal_follows_string()?
     {
       let save = self.snapshot();
       match self.try_type_literal(part_li.clone(), start) {
@@ -1301,6 +1334,7 @@ impl<'a> Parser<'a> {
     let mut depth = 0u32;
     loop {
       match self.tag() {
+        Tag::Eof | Tag::Semicolon if depth > 0 => return Err(self.unexpected()),
         Tag::Eof | Tag::Semicolon => return Ok(()),
         Tag::Comma | Tag::RParen if depth == 0 => return Ok(()),
         Tag::LParen => depth += 1,

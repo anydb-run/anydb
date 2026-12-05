@@ -12,7 +12,7 @@ fn unknown_variable_is_a_compile_error() {
     "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN missing := 1; RETURN 1; END; $$;",
   )
   .expect_err("unknown variable");
-  assert_eq!(error.sqlstate(), "42P01");
+  assert_eq!(error.sqlstate(), "42703");
 }
 
 #[test]
@@ -21,7 +21,7 @@ fn duplicate_declaration_is_rejected() {
     "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ DECLARE a int; a int; BEGIN RETURN 1; END; $$;",
   )
   .expect_err("duplicate");
-  assert_eq!(error.sqlstate(), "42P01");
+  assert_eq!(error.sqlstate(), "42701");
 }
 
 #[test]
