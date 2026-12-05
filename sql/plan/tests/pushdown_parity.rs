@@ -422,6 +422,8 @@ fn cast_and_vector_func_lower_to_tipb() {
     let node_li = [ExprNode::Column(0), ExprNode::Cast { arg: ExprId(0), to }];
     assert_pushable(&node_li, &[], ExprId(1), &int_hint);
   }
+  // TiKV evaluates `Cast*AsReal` in `f64` and never rounds the result back to
+  // `f32`, so a non-identity cast into `float4` cannot be pushed.
   let real_hint = [ColumnHint::new(SqlType::Float8)];
   let cast = [
     ExprNode::Column(0),
@@ -430,7 +432,7 @@ fn cast_and_vector_func_lower_to_tipb() {
       to: SqlType::Float4,
     },
   ];
-  assert_pushable(&cast, &[], ExprId(1), &real_hint);
+  assert_local(&cast, ExprId(1), &real_hint);
 
   let vector_hint = [
     ColumnHint::new(SqlType::Vector),
