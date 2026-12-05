@@ -35,9 +35,6 @@ pub(crate) const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
 pub struct KeyspaceId(u32);
 
 impl KeyspaceId {
-  /// Default keyspace identifier (`0`).
-  pub const DEFAULT: Self = Self(0);
-
   /// Validates and wraps a 24-bit API v2 keyspace identifier.
   #[inline]
   pub const fn new(raw: u32) -> Result<Self> {

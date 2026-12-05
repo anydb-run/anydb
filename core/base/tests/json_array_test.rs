@@ -230,6 +230,47 @@ fn jsonb_datum_and_mutation_edge_case() {
 }
 
 #[test]
+fn jsonb_array_canonical_key_matches_huge_exponent() {
+  let equal_li = [
+    ("[0e999999]", "[0]"),
+    ("[-0.0e999999]", "[0]"),
+    ("[1e999999]", "[10e999998]"),
+    (
+      "[-1e99999999999999999999999999999999999999]",
+      "[-10e99999999999999999999999999999999999998]",
+    ),
+  ];
+  for (left, right) in equal_li {
+    let (left_arr, right_arr) = (jsonb_array(&[left]), jsonb_array(&[right]));
+    assert!(
+      left_arr.as_ref().contains(right_arr.as_ref()),
+      "{left} should contain {right}"
+    );
+    assert!(
+      right_arr.as_ref().contains(left_arr.as_ref()),
+      "{right} should contain {left}"
+    );
+    assert!(
+      left_arr.as_ref().overlaps(right_arr.as_ref()),
+      "{left} should overlap {right}"
+    );
+  }
+
+  let one = jsonb_array(&["[1e999999]"]);
+  let two = jsonb_array(&["[2e999999]"]);
+  assert!(!one.as_ref().overlaps(two.as_ref()));
+  assert!(!one.as_ref().contains(two.as_ref()));
+}
+
+fn jsonb_array(text_li: &[&str]) -> SqlArray {
+  let item_li: Vec<OwnedDatum> = text_li
+    .iter()
+    .map(|text| OwnedDatum::Jsonb(JsonbDoc::from_json_str(text).unwrap().into_bytes()))
+    .collect();
+  SqlArray::from_owned_slice(SqlType::Jsonb, &item_li).unwrap()
+}
+
+#[test]
 fn time_end_of_day_keeps_twenty_four_hour_text() {
   assert_eq!(
     jsonb_from_datum(Datum::Time(MICRO_PER_DAY))

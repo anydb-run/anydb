@@ -82,7 +82,7 @@ pub struct CompactI128([u64; 2]);
 
 impl CompactI128 {
   /// Zero.
-  pub const ZERO: Self = Self([0, 0]);
+  pub(super) const ZERO: Self = Self([0, 0]);
 
   /// Packs an `i128` without 16-byte alignment padding.
   #[inline]
@@ -116,9 +116,6 @@ impl fmt::Debug for CompactI128 {
 pub struct CompactU128([u64; 2]);
 
 impl CompactU128 {
-  /// Zero.
-  pub const ZERO: Self = Self([0, 0]);
-
   /// Packs a `u128` without 16-byte alignment padding.
   #[inline]
   pub const fn new(value: u128) -> Self {

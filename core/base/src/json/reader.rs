@@ -8,7 +8,7 @@ use super::{
   COUNT_MASK, JSONB_BIN_MAGIC, JsonbKind, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT,
   OFF_MASK, TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING,
   TAG_TRUE, cmp_key_bytes,
-  num_cmp::cmp_decimal_text,
+  num_cmp::{cmp_decimal_text, write_canonical_decimal_text},
   read_jentry,
   validate::{MAX_JSON_DEPTH, validate_container},
 };
@@ -584,8 +584,7 @@ impl<'a> JsonbValRef<'a> {
         if let Some(value) = val_to_numeric(*self) {
           value.write_canonical_bytes(out);
         } else {
-          out.push(b'n');
-          out.extend_from_slice(self.data);
+          write_canonical_decimal_text(self.data, out);
         }
       }
       TAG_STRING => {

@@ -452,6 +452,11 @@ impl SqlDecimal {
     if self.is_nan() || rhs.is_nan() {
       return Some(Self::NaN);
     }
+    // A zero divisor is an error for every non-NaN dividend, including
+    // infinities; this matches PostgreSQL `numeric_mod_safe` and `div_ref`.
+    if rhs.is_zero() {
+      return None;
+    }
     if rhs.is_infinite() {
       return Some(if self.is_infinite() {
         Self::NaN
@@ -461,9 +466,6 @@ impl SqlDecimal {
     }
     if self.is_infinite() {
       return Some(Self::NaN);
-    }
-    if rhs.is_zero() {
-      return None;
     }
     if let (Self::Small(l), Self::Small(r)) = (self, rhs) {
       let (lc, rc) = (l.coef(), r.coef());
