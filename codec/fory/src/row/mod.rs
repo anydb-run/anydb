@@ -59,9 +59,9 @@ pub struct DecodeSpec<'a, 'r> {
 #[derive(Debug, Clone, Copy)]
 pub struct TableCodec<'a> {
   /// Schema used for writes and for the local read target.
-  pub schema: &'a TypeDef,
+  pub(crate) schema: &'a TypeDef,
   /// Nested struct definitions shared with the table.
-  pub catalog: &'a TypeCatalog,
+  pub(crate) catalog: &'a TypeCatalog,
 }
 
 impl<'a> TableCodec<'a> {

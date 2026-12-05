@@ -90,7 +90,12 @@ impl Frame {
     let ambiguous = Self::is_frame(raw);
     if raw.len() >= COMPRESS_MIN {
       let packed = Self::compress_frame(raw, raw_len)?;
-      if packed.len() - FRAME_HEADER_LEN < raw.len() {
+      let limit = if ambiguous {
+        raw.len() + FRAME_HEADER_LEN
+      } else {
+        raw.len()
+      };
+      if packed.len() < limit {
         return Ok(packed);
       }
     }

@@ -450,8 +450,8 @@ pub struct TypeDef {
 impl TypeDef {
   /// Builds a definition and sorts its fields into canonical wire order.
   pub fn new(type_id: u32, name: &str, field_li: Vec<FieldDef>) -> Result<Self> {
-    if type_id == u32::MAX && name.is_empty() {
-      return Err(Error::Schema("name-registered type must have a name"));
+    if type_id == u32::MAX || field_li.iter().any(|field| field.tag < 0) {
+      split_type_name(name)?;
     }
     let mut field_li = field_li;
     for field in &mut field_li {
@@ -635,13 +635,12 @@ impl TypeDef {
 
 /// Splits a declared type name into its Fory namespace and type name.
 fn split_type_name(name: &str) -> Result<(&str, &str)> {
-  if name.is_empty() {
-    return Err(Error::Schema("name-registered type must have a name"));
+  match name.rsplit_once('.') {
+    Some((namespace, local)) if !local.is_empty() => Ok((namespace, local)),
+    Some(_) => Err(Error::Schema("name-registered type must have a name")),
+    None if !name.is_empty() => Ok(("", name)),
+    None => Err(Error::Schema("name-registered type must have a name")),
   }
-  Ok(match name.rsplit_once('.') {
-    Some((namespace, local)) => (namespace, local),
-    None => ("", name),
-  })
 }
 
 /// Rejects the field shapes that the wire grammar cannot represent.
