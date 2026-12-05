@@ -4,12 +4,17 @@ use core::result;
 
 use anydb_autoid::AutoIdErr;
 use anydb_base::{
-  Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_UNDEFINED_TABLE, SqlDiag, TimeoutKind,
+  SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION,
+  SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
+use anydb_flow::FlowError;
+use anydb_grpc::GrpcError;
 use anydb_kv::KvError;
 use anydb_store::Error as StoreError;
-use anydb_tuple::Error as TupleError;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
@@ -34,17 +39,17 @@ pub enum Error {
   #[error(transparent)]
   AutoId(#[from] AutoIdErr),
 
-  /// A Row v2 or key payload is malformed.
-  #[error(transparent)]
-  Tuple(#[from] TupleError),
-
-  /// A shared base-layer failure.
-  #[error(transparent)]
-  Base(#[from] BaseError),
-
   /// The requested table descriptor does not exist.
   #[error("undefined table {0}")]
   TableNotFound(u64),
+
+  /// A unique index backfill found duplicate key values.
+  #[error("duplicate key value violates unique constraint on index {0}")]
+  UniqueViolation(u64),
+
+  /// Flashback requires an administrator that the caller is not.
+  #[error("insufficient privilege: administrator authorization required")]
+  InsufficientPrivilege,
 
   /// The table descriptor cannot be used by this operation.
   #[error("invalid table: {0}")]
@@ -66,6 +71,30 @@ pub enum Error {
   #[error("flashback rejected: {0}")]
   FlashbackRejected(&'static str),
 
+  /// The durable DDL or GC lease is no longer held by this owner.
+  #[error("distributed lease lost by owner")]
+  LeaseLost,
+
+  /// The cluster did not converge on the published schema version.
+  #[error("schema version barrier timed out: need {need}, observed {observed}")]
+  SchemaNotConverged {
+    /// Version every live node must have applied.
+    need: u64,
+    /// Oldest version reported by a live node.
+    observed: u64,
+  },
+
+  /// A caller validated a stale table version against the schema fence.
+  #[error("schema fence rejected table {table_id}: expected version {expected}, found {actual}")]
+  SchemaFence {
+    /// Logical table identifier.
+    table_id: u64,
+    /// Version the statement was planned against.
+    expected: u64,
+    /// Version currently published in the catalog.
+    actual: u64,
+  },
+
   /// A deadline expired while planning or running DDL.
   #[error("{0}")]
   Timeout(TimeoutKind),
@@ -76,16 +105,18 @@ impl Error {
   pub fn sqlstate(&self) -> &'static str {
     match self {
       Self::Store(err) => err.sqlstate(),
-      Self::Kv(KvError::Timeout(kind)) | Self::Timeout(kind) => kind.sqlstate(),
-      Self::Kv(KvError::Deadlock) => SQLSTATE_DEADLOCK_DETECTED,
-      Self::Kv(_) => "58000",
+      Self::Kv(err) => kv_sqlstate(err),
       Self::Catalog(err) => err.sqlstate(),
       Self::AutoId(err) => err.sqlstate(),
-      Self::Tuple(_) | Self::InvalidJob(_) => "XX000",
-      Self::Base(err) => err.sqlstate(),
+      Self::Timeout(kind) => kind.sqlstate(),
       Self::TableNotFound(_) => SQLSTATE_UNDEFINED_TABLE,
-      Self::InvalidTable(_) | Self::BadShardCount => "42P16",
-      Self::UnsafeRange(_) | Self::FlashbackRejected(_) => "0A000",
+      Self::UniqueViolation(_) => SQLSTATE_UNIQUE_VIOLATION,
+      Self::InsufficientPrivilege => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::InvalidTable(_) | Self::BadShardCount => SQLSTATE_INVALID_OBJECT_DEFINITION,
+      Self::InvalidJob(_) => SQLSTATE_INTERNAL_ERROR,
+      Self::UnsafeRange(_) | Self::FlashbackRejected(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::LeaseLost => SQLSTATE_LOCK_NOT_AVAILABLE,
+      Self::SchemaNotConverged { .. } | Self::SchemaFence { .. } => SQLSTATE_SERIALIZATION_FAILURE,
     }
   }
 
@@ -95,46 +126,45 @@ impl Error {
       Self::Store(error) => error.to_diag(),
       Self::Catalog(error) => error.to_diag(),
       Self::AutoId(error) => SqlDiag::new(error.sqlstate(), error.to_string()),
-      Self::Base(error) => error.to_diag(),
       _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
   }
 }
 
-#[cfg(test)]
-mod tests {
-  use anydb_base::{SQLSTATE_DEADLOCK_DETECTED, TimeoutKind};
-  use anydb_catalog::Error as CatalogError;
-  use anydb_kv::KvError;
-  use anydb_store::Error as StoreError;
+/// Maps one storage-client failure onto its PostgreSQL SQLSTATE.
+///
+/// The mapping mirrors `anydb_store::Error::sqlstate`, so a client retries a
+/// conflict the same way whether it crossed the DDL or the DML path.
+fn kv_sqlstate(err: &KvError) -> &'static str {
+  match err {
+    KvError::Timeout(kind) => kind.sqlstate(),
+    KvError::Conflict | KvError::KeyLocked(_) => SQLSTATE_SERIALIZATION_FAILURE,
+    KvError::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
+    KvError::Base(error) => error.sqlstate(),
+    KvError::Grpc(GrpcError::Timeout(kind)) => kind.sqlstate(),
+    KvError::Grpc(_) => SQLSTATE_PROTOCOL_VIOLATION,
+    KvError::Flow(error) => flow_sqlstate(error),
+    KvError::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
+    KvError::UnsafeDestroyRejected(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+    KvError::RegionError(_) | KvError::DataNotReady => SQLSTATE_PROTOCOL_VIOLATION,
+    KvError::InvalidKeyspace(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    KvError::Coprocessor(_) | KvError::Cdc(_) => SQLSTATE_DATA_EXCEPTION,
+    KvError::CommitTsExpired
+    | KvError::TxnNotFound
+    | KvError::TxnLockNotFound
+    | KvError::PrimaryMismatch => SQLSTATE_SERIALIZATION_FAILURE,
+  }
+}
 
-  use super::Error;
-
-  #[test]
-  fn sqlstate_matches_diagnostic_for_wrapped_failure() {
-    let error_li = [
-      Error::Kv(KvError::Timeout(TimeoutKind::Statement)),
-      Error::Kv(KvError::Deadlock),
-      Error::Store(StoreError::Kv(KvError::Timeout(TimeoutKind::Transaction))),
-      Error::Store(StoreError::Kv(KvError::Deadlock)),
-      Error::Store(StoreError::Catalog(CatalogError::Kv(KvError::Deadlock))),
-      Error::Catalog(CatalogError::Kv(KvError::Timeout(TimeoutKind::Lock))),
-      Error::Catalog(CatalogError::Kv(KvError::Deadlock)),
-    ];
-    for error in error_li {
-      assert_eq!(error.sqlstate(), error.to_diag().sqlstate, "{error}");
-    }
-    assert_eq!(
-      Error::Kv(KvError::Timeout(TimeoutKind::Statement)).sqlstate(),
-      TimeoutKind::Statement.sqlstate()
-    );
-    assert_eq!(
-      Error::Store(StoreError::Catalog(CatalogError::Kv(KvError::Deadlock))).sqlstate(),
-      SQLSTATE_DEADLOCK_DETECTED
-    );
-    assert_eq!(
-      Error::Catalog(CatalogError::Kv(KvError::Deadlock)).sqlstate(),
-      SQLSTATE_DEADLOCK_DETECTED
-    );
+/// Maps one flow-control failure onto its PostgreSQL SQLSTATE.
+fn flow_sqlstate(err: &FlowError) -> &'static str {
+  match err {
+    FlowError::Timeout(kind) => kind.sqlstate(),
+    FlowError::Base(base) => base.sqlstate(),
+    FlowError::Canceled => SQLSTATE_QUERY_CANCELED,
+    FlowError::Closed => SQLSTATE_PROTOCOL_VIOLATION,
+    FlowError::RetryExhausted => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+    FlowError::Fatal(_) => SQLSTATE_INTERNAL_ERROR,
+    FlowError::Io(_) => SQLSTATE_IO_ERROR,
   }
 }

@@ -1,0 +1,346 @@
+//! Partition strategies, bounds and directory value objects.
+
+use core::num::NonZeroU32;
+
+use anydb_base::{ColId, TierPolicy};
+use hipstr::LocalHipStr;
+
+use crate::{
+  error::{Error, Result},
+  scheme::PartitionScheme,
+  value::{BoundValue, PartValue, ValueKind, contains, hash_remainder},
+};
+
+/// Partitioning strategy of one level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionStrategy {
+  /// Ordered, non-overlapping ranges.
+  Range,
+  /// Explicit value lists.
+  List,
+  /// Remainder of a canonical tuple hash.
+  Hash {
+    /// Number of hash buckets.
+    modulus: u32,
+  },
+}
+
+impl PartitionStrategy {
+  /// Short name used by diagnostics.
+  pub const fn name(self) -> &'static str {
+    match self {
+      Self::Range => "range",
+      Self::List => "list",
+      Self::Hash { .. } => "hash",
+    }
+  }
+}
+
+/// One partition bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartBound {
+  /// Half-open `[lower, upper)` range over the partition key tuple.
+  Range {
+    /// Inclusive lower bound.
+    lower: Vec<BoundValue>,
+    /// Exclusive upper bound.
+    upper: Vec<BoundValue>,
+  },
+  /// Explicit key tuples.
+  List {
+    /// Every tuple captured by this partition.
+    value_li: Vec<Vec<PartValue>>,
+  },
+  /// Remainder of the tuple hash.
+  Hash {
+    /// Number of hash buckets.
+    modulus: u32,
+    /// Remainder captured by this partition.
+    remainder: u32,
+  },
+  /// Every key not captured by another partition.
+  Default,
+}
+
+impl PartBound {
+  /// Whether this is the default bound.
+  pub const fn is_default(&self) -> bool {
+    matches!(self, Self::Default)
+  }
+
+  /// Whether `key` belongs to this bound.
+  pub fn matches(&self, key: &[PartValue]) -> bool {
+    match self {
+      Self::Range { lower, upper } => {
+        lower.len() == key.len() && upper.len() == key.len() && contains(lower, upper, key)
+      }
+      Self::List { value_li } => value_li.iter().any(|tuple| tuple == key),
+      Self::Hash { modulus, remainder } => {
+        NonZeroU32::new(*modulus).is_some_and(|modulus| hash_remainder(key, modulus) == *remainder)
+      }
+      Self::Default => true,
+    }
+  }
+}
+
+/// Lifecycle phase of one partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PartitionState {
+  /// Accepts reads and writes.
+  #[default]
+  Attached,
+  /// Draining: readers may still see it but new writes are rejected.
+  PendingDetach {
+    /// Timestamp that fences the drain operation.
+    fence_ts: u64,
+  },
+  /// Removed from routing; its range may be destroyed.
+  Detached,
+}
+
+impl PartitionState {
+  /// Whether the partition may still be read.
+  pub const fn is_readable(self) -> bool {
+    !matches!(self, Self::Detached)
+  }
+
+  /// Whether the partition accepts new rows.
+  pub const fn accepts_write(self) -> bool {
+    matches!(self, Self::Attached)
+  }
+}
+
+/// Per-partition metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartitionMeta {
+  /// Unqualified partition name.
+  pub name: LocalHipStr<'static>,
+  /// Logical child-table identifier.
+  pub table_id: u64,
+  /// Physical table holding this partition's rows.
+  pub phys_table_id: i64,
+  /// Overrides the root tier policy for this partition.
+  pub tier_policy: Option<TierPolicy>,
+  /// Detach phase.
+  pub state: PartitionState,
+}
+
+impl PartitionMeta {
+  /// Builds an attached partition descriptor.
+  pub fn new(name: impl Into<LocalHipStr<'static>>, table_id: u64, phys_table_id: i64) -> Self {
+    Self {
+      name: name.into(),
+      table_id,
+      phys_table_id,
+      tier_policy: None,
+      state: PartitionState::Attached,
+    }
+  }
+
+  /// Attaches one tier override.
+  pub fn with_tier_policy(mut self, policy: TierPolicy) -> Self {
+    self.tier_policy = Some(policy);
+    self
+  }
+}
+
+/// One node of a partition tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Partition {
+  /// Partition metadata.
+  pub meta: PartitionMeta,
+  /// Bound at the parent level.
+  pub bound: PartBound,
+  /// Optional nested partition scheme.
+  pub sub: Option<Box<PartitionScheme>>,
+}
+
+impl Partition {
+  /// Builds a leaf partition.
+  pub fn new(meta: PartitionMeta, bound: PartBound) -> Self {
+    Self {
+      meta,
+      bound,
+      sub: None,
+    }
+  }
+
+  /// Attaches a nested scheme.
+  pub fn with_sub(mut self, sub: PartitionScheme) -> Self {
+    self.sub = Some(Box::new(sub));
+    self
+  }
+}
+
+/// Configuration of one partitioning level.
+#[derive(Debug, Clone)]
+pub struct SchemeCfg {
+  /// Relation name used by diagnostics.
+  pub name: LocalHipStr<'static>,
+  /// Logical root table identifier.
+  pub root_table_id: u64,
+  /// Physical root table identifier.
+  pub root_phys_table_id: i64,
+  /// Partition key columns.
+  pub key_col_li: Vec<ColId>,
+  /// Declared value family of every key column.
+  ///
+  /// An empty list keeps the legacy inference from attached bounds; a declared
+  /// list enforces the type even for `HASH` and fully detached schemes.
+  pub key_kind_li: Vec<ValueKind>,
+  /// Strategy of this level.
+  pub strategy: PartitionStrategy,
+  /// Tier policy inherited by partitions without an override.
+  pub root_tier_policy: TierPolicy,
+  /// Whether publication events use the root relation identity.
+  pub publish_via_partition_root: bool,
+}
+
+impl SchemeCfg {
+  /// Builds a scheme with inferred key types.
+  pub fn new(
+    name: impl Into<LocalHipStr<'static>>,
+    root_table_id: u64,
+    root_phys_table_id: i64,
+    key_col_li: Vec<ColId>,
+    strategy: PartitionStrategy,
+  ) -> Self {
+    Self {
+      name: name.into(),
+      root_table_id,
+      root_phys_table_id,
+      key_col_li,
+      key_kind_li: Vec::new(),
+      strategy,
+      root_tier_policy: TierPolicy::HOT_ONLY,
+      publish_via_partition_root: false,
+    }
+  }
+
+  /// Declares the value family of every key column.
+  pub fn with_key_kind_li(mut self, key_kind_li: Vec<ValueKind>) -> Self {
+    self.key_kind_li = key_kind_li;
+    self
+  }
+
+  /// Replaces the inherited tier policy.
+  pub fn with_tier_policy(mut self, policy: TierPolicy) -> Self {
+    self.root_tier_policy = policy;
+    self
+  }
+
+  /// Enables or disables root-identity publication.
+  pub fn with_publish_via_partition_root(mut self, publish: bool) -> Self {
+    self.publish_via_partition_root = publish;
+    self
+  }
+}
+
+/// One pruning predicate at one partition level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartPred {
+  /// One exact key.
+  Point(Vec<PartValue>),
+  /// A key interval with explicit endpoint inclusivity.
+  Range {
+    /// Lower bound.
+    lower: Vec<BoundValue>,
+    /// Upper bound.
+    upper: Vec<BoundValue>,
+    /// Whether the lower endpoint is included.
+    lower_inclusive: bool,
+    /// Whether the upper endpoint is included.
+    upper_inclusive: bool,
+  },
+  /// A set of exact keys, used for `IN (...)` pruning.
+  PointList(Vec<Vec<PartValue>>),
+  /// Every row.
+  All,
+}
+
+/// One pruned physical partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrunedPart {
+  /// Child indexes from the root to this leaf.
+  pub path: Vec<usize>,
+  /// Logical table identifier.
+  pub table_id: u64,
+  /// Physical table identifier.
+  pub phys_table_id: i64,
+  /// Partition name.
+  pub name: LocalHipStr<'static>,
+  /// Lifecycle phase observed during pruning.
+  pub state: PartitionState,
+}
+
+impl PrunedPart {
+  /// Whether the partition accepts writes.
+  pub const fn accepts_write(&self) -> bool {
+    self.state.accepts_write()
+  }
+}
+
+/// Tier placement requested by a DDL operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierPlacement {
+  /// An explicit whole-table or whole-partition policy.
+  Explicit,
+  /// A policy derived from range cold watermarks.
+  AutoRange,
+}
+
+/// Identity used by the publication stream for one partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicationIdentity {
+  /// Logical table identity emitted in `Relation` messages.
+  pub table_id: u64,
+  /// Physical table identity.
+  pub phys_table_id: i64,
+}
+
+/// Records the value family observed at every bound position.
+pub(crate) fn observe_bound(bound: &[BoundValue], kind_li: &mut [Option<ValueKind>]) -> Result<()> {
+  for (position, value) in bound.iter().enumerate() {
+    if let BoundValue::Value(value) = value {
+      observe_kind(position, value, kind_li)?;
+    }
+  }
+  Ok(())
+}
+
+/// Records the value family observed in one list tuple.
+pub(crate) fn observe_value_li(key: &[PartValue], kind_li: &mut [Option<ValueKind>]) -> Result<()> {
+  for (position, value) in key.iter().enumerate() {
+    observe_kind(position, value, kind_li)?;
+  }
+  Ok(())
+}
+
+/// Merges one observed value family into a column slot.
+///
+/// SQL `NULL` never fixes a column type; it is legal in every key column.
+pub(crate) fn observe_kind(
+  position: usize,
+  value: &PartValue,
+  kind_li: &mut [Option<ValueKind>],
+) -> Result<()> {
+  let actual = value.value_kind();
+  if actual == ValueKind::Null {
+    return Ok(());
+  }
+  let Some(slot) = kind_li.get_mut(position) else {
+    return Err(Error::InvalidBound("partition bound has too many columns"));
+  };
+  match slot {
+    None => {
+      *slot = Some(actual);
+      Ok(())
+    }
+    Some(expected) if *expected == actual => Ok(()),
+    Some(expected) => Err(Error::PartitionKeyType {
+      column: position + 1,
+      expected: expected.name(),
+      actual: actual.name(),
+    }),
+  }
+}

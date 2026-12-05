@@ -13,7 +13,7 @@ use anydb_fts::{
 };
 use anydb_parser::PolicyCommand;
 use anydb_partition::{
-  BoundValue, FloatKey, PartBound, PartValue, PartitionMeta, PartitionStrategy,
+  BoundValue, DecimalKey, FloatKey, PartBound, PartValue, PartitionMeta, PartitionStrategy,
 };
 use anydb_plan::{ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta};
 use anydb_trigger::{Enable, Event, EventSet, Level, Timing, TransitionName, TriggerMeta};
@@ -1230,7 +1230,17 @@ fn encode_part_val(w: &mut Vec<u8>, pv: &PartValue) {
     }
     PartValue::Bytes(b) => {
       w.push(4);
-      put_bytes(w, b);
+      put_bytes(w, b.as_ref());
+    }
+    PartValue::Null => w.push(5),
+    PartValue::Uint(u) => {
+      w.push(6);
+      put_u64(w, *u);
+    }
+    PartValue::Decimal(d) => {
+      w.push(7);
+      w.extend_from_slice(&d.mantissa().to_le_bytes());
+      put_u32(w, d.scale());
     }
   }
 }
@@ -1241,7 +1251,14 @@ fn decode_part_val(r: &mut Reader<'_>) -> Result<PartValue> {
     1 => Ok(PartValue::Int(r.i64()?)),
     2 => Ok(PartValue::Float(FloatKey::new(f64::from_bits(r.u64()?)))),
     3 => Ok(PartValue::Text(r.hip()?)),
-    4 => Ok(PartValue::Bytes(r.bytes()?.to_vec())),
+    4 => Ok(PartValue::Bytes(r.bytes()?.to_vec().into())),
+    5 => Ok(PartValue::Null),
+    6 => Ok(PartValue::Uint(r.u64()?)),
+    7 => {
+      let mantissa = i128::from_le_bytes(r.take_fixed::<16>()?);
+      let scale = u32::from_le_bytes(r.take_fixed::<4>()?);
+      Ok(PartValue::Decimal(DecimalKey::new(mantissa, scale)))
+    }
     _ => Err(corrupt("invalid part value")),
   }
 }

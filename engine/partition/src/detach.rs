@@ -1,16 +1,17 @@
 //! Two-phase `DETACH ... CONCURRENTLY` lifecycle.
 //!
-//! Phase one marks the partition `PendingDetach`: rows stay visible to readers
-//! but new writes are rejected. Phase two waits until no transaction older than
-//! the fence timestamp can still touch the physical table, then marks the
-//! partition `Detached` so a `DROP PARTITION` can destroy its range in one
-//! `unsafe_destroy_range` call.
+//! Phase one persists `PendingDetach { fence_ts }` to the catalog, so every
+//! stateless node rejects new writes to the draining sub-tree. Phase two waits
+//! for the F1 schema barrier (all live nodes applied the epoch, or their lease
+//! expired) instead of counting cluster-wide active transactions, which no
+//! single node can observe. The retired ranges are then enqueued in
+//! `SYS_GC_TASK`; no synchronous `unsafe_destroy_range` ever runs.
 
-use log::debug;
+use log::{debug, warn};
 
 use crate::{
   error::{Error, Result},
-  host::PartitionHost,
+  host::{PartitionCatalogReq, PartitionHost},
   scheme::{PartitionDirectory, PartitionState},
 };
 
@@ -28,10 +29,10 @@ pub enum DetachPhase {
 /// Result of one drain poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetachPoll {
-  /// Transactions older than the fence are still running.
+  /// Live nodes have not applied the schema epoch yet.
   Draining {
-    /// Number of transactions that have not drained yet.
-    active_txn_cnt: u64,
+    /// Number of live nodes that have not converged.
+    pending_node_cnt: u64,
   },
   /// The partition can be destroyed.
   Detached,
@@ -44,8 +45,7 @@ pub struct DetachFsm {
   pub path: Vec<usize>,
   /// Physical table of the detaching partition.
   pub phys_table_id: i64,
-  /// Every physical table that must drain: the partition's own table plus
-  /// every leaf below it.
+  /// Every leaf physical table that must drain.
   phys_li: Vec<i64>,
   phase: DetachPhase,
   fence_ts: u64,
@@ -53,7 +53,7 @@ pub struct DetachFsm {
 
 impl DetachFsm {
   /// Builds an attached state machine for `path`.
-  pub fn new(path: Vec<usize>, phys_table_id: i64) -> Self {
+  pub(crate) fn new(path: Vec<usize>, phys_table_id: i64) -> Self {
     Self {
       path,
       phys_li: vec![phys_table_id],
@@ -64,17 +64,19 @@ impl DetachFsm {
   }
 
   /// Current phase.
+  #[inline]
   pub const fn phase(&self) -> DetachPhase {
     self.phase
   }
 
   /// Fence timestamp recorded by [`Self::begin`].
+  #[inline]
   pub const fn fence_ts(&self) -> u64 {
     self.fence_ts
   }
 
   /// Moves from attached to pending detach.
-  pub fn begin(&mut self, fence_ts: u64) -> Result<()> {
+  pub(crate) fn begin(&mut self, fence_ts: u64) -> Result<()> {
     if self.phase != DetachPhase::Attached {
       return Err(Error::DetachState("detach already started"));
     }
@@ -83,40 +85,57 @@ impl DetachFsm {
     Ok(())
   }
 
-  /// Polls the host and advances to detached once every old transaction ended.
+  /// Polls the schema barrier and advances once every live node converged.
   pub async fn poll<H: PartitionHost>(&mut self, host: &H) -> Result<DetachPoll> {
     match self.phase {
       DetachPhase::Attached => Err(Error::DetachState("detach not started")),
       DetachPhase::Detached => Ok(DetachPoll::Detached),
       DetachPhase::PendingDetach => {
-        let mut active_txn_cnt = 0_u64;
-        for &phys_table_id in &self.phys_li {
-          active_txn_cnt = active_txn_cnt
-            .saturating_add(host.drain_partition(phys_table_id, self.fence_ts).await?);
-        }
-        if active_txn_cnt == 0 {
+        let pending_node_cnt = host.schema_barrier(self.fence_ts).await?;
+        if pending_node_cnt == 0 {
           self.phase = DetachPhase::Detached;
           Ok(DetachPoll::Detached)
         } else {
-          Ok(DetachPoll::Draining { active_txn_cnt })
+          Ok(DetachPoll::Draining { pending_node_cnt })
         }
       }
     }
   }
 }
 
-/// Starts a detach in both the owned FSM and the directory.
-pub fn begin_detach(
+/// Starts a detach after persisting the fence in the catalog.
+pub async fn begin_detach<H: PartitionHost>(
+  host: &mut H,
   dir: &mut PartitionDirectory,
   path: &[usize],
   fence_ts: u64,
 ) -> Result<DetachFsm> {
+  let (&last, parent) = path.split_last().ok_or(Error::InvalidPartitionPath)?;
+  let (phys_table_id, epoch) = {
+    let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
+    let part = scheme
+      .part_li()
+      .get(last)
+      .ok_or(Error::InvalidPartitionPath)?;
+    if !matches!(part.meta.state, PartitionState::Attached) {
+      return Err(Error::DetachState("partition is not attached"));
+    }
+    (
+      part.meta.phys_table_id,
+      scheme.schema_epoch.saturating_add(1),
+    )
+  };
+  host
+    .commit_catalog(PartitionCatalogReq {
+      path,
+      state: PartitionState::PendingDetach { fence_ts },
+      schema_epoch: epoch,
+    })
+    .await?;
+  if let Some(scheme) = dir.scheme_mut(parent) {
+    scheme.schema_epoch = epoch;
+  }
   dir.begin_detach(path, fence_ts)?;
-  let phys_table_id = dir
-    .part(path)
-    .ok_or_else(|| Error::InvalidPartitionPath)?
-    .meta
-    .phys_table_id;
   let mut fsm = DetachFsm::new(path.to_vec(), phys_table_id);
   fsm.phys_li = dir.phys_subtree(path)?;
   fsm.begin(fence_ts)?;
@@ -125,7 +144,7 @@ pub fn begin_detach(
 
 /// Polls one detach and mirrors its terminal phase into the directory.
 pub async fn poll_detach<H: PartitionHost>(
-  host: &H,
+  host: &mut H,
   dir: &mut PartitionDirectory,
   fsm: &mut DetachFsm,
 ) -> Result<DetachPoll> {
@@ -136,17 +155,33 @@ pub async fn poll_detach<H: PartitionHost>(
       PartitionState::PendingDetach { .. }
     )
   {
+    let (_, parent) = fsm.path.split_last().ok_or(Error::InvalidPartitionPath)?;
+    let epoch = dir
+      .scheme(parent)
+      .ok_or(Error::InvalidPartitionPath)?
+      .schema_epoch
+      .saturating_add(1);
+    host
+      .commit_catalog(PartitionCatalogReq {
+        path: &fsm.path,
+        state: PartitionState::Detached,
+        schema_epoch: epoch,
+      })
+      .await?;
+    if let Some(scheme) = dir.scheme_mut(parent) {
+      scheme.schema_epoch = epoch;
+    }
     dir.finish_detach(&fsm.path)?;
   }
   Ok(poll)
 }
 
-/// Drops one partition: marks its whole sub-tree detached and destroys every
-/// physical range it owns.
+/// Drops one partition: enqueues every leaf range in `SYS_GC_TASK` and only
+/// then removes the sub-tree from local routing.
 ///
-/// A non-leaf partition contributes its own physical table plus one range per
-/// leaf below it, so dropping a multi-level sub-tree never leaks a leaf range.
-/// The returned id is the dropped partition's own physical table.
+/// A previously detached child is a live standalone table and is skipped; a
+/// non-leaf parent owns no storage. A failure while enqueuing leaves the
+/// directory untouched, so the caller can retry without a half-destroyed tree.
 pub async fn drop_partition<H: PartitionHost>(
   host: &mut H,
   dir: &mut PartitionDirectory,
@@ -157,10 +192,24 @@ pub async fn drop_partition<H: PartitionHost>(
     .ok_or(Error::InvalidPartitionPath)?
     .meta
     .phys_table_id;
-  for phys in dir.take_phys_subtree_on_detach(path)? {
-    debug!("drop partition {path:?}: destroying phys_table_id {phys}");
-    host.destroy_range(phys).await?;
+  let phys_li = dir.phys_subtree(path)?;
+  host
+    .commit_catalog(PartitionCatalogReq {
+      path,
+      state: PartitionState::Detached,
+      schema_epoch: dir
+        .scheme(path.split_last().map_or(&[][..], |(_, parent)| parent))
+        .map_or(1, |scheme| scheme.schema_epoch.saturating_add(1)),
+    })
+    .await?;
+  for phys in &phys_li {
+    debug!("drop partition {path:?}: enqueue phys_table_id {phys}");
+    if let Err(err) = host.enqueue_destroy(*phys).await {
+      warn!("drop partition {path:?}: enqueue failed: {err}");
+      return Err(err);
+    }
   }
+  dir.mark_subtree_detached(path)?;
   Ok(phys_table_id)
 }
 

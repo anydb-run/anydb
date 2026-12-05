@@ -9,6 +9,7 @@ use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
   IndexKeyAttr, IndexMeta, IndexState, TableMeta,
 };
+use anydb_ddl::{GcTask, persist_gc_task};
 use anydb_exec::DataRow;
 use anydb_fts::{
   fts::TsConfig,
@@ -631,7 +632,7 @@ pub(crate) async fn try_exec_ddl(
         } else if drop.kind == DropKind::Role {
           pinned(|| exec_drop_role(engine, auth, arena, drop)).await?;
         } else {
-          exec_drop(engine, auth, arena, drop, sql, &search_li)?;
+          exec_drop(engine, auth, arena, drop, sql, &search_li).await?;
         }
         let tag = match drop.kind {
           DropKind::Tenant => "DROP TENANT",
@@ -936,7 +937,7 @@ fn exec_alter_type(
 }
 
 #[inline(never)]
-fn drop_schema(
+async fn drop_schema(
   engine: &EngineCtx,
   auth: &SessionAuth,
   name: &str,
@@ -993,7 +994,7 @@ fn drop_schema(
   }
   drop(dir);
   for table_name in &table_name_li {
-    let _ = drop_one_table_in(engine, auth, schema_id, table_name);
+    let _ = drop_one_table_in(engine, auth, schema_id, table_name).await;
     engine.tier2.detach_partition_child(table_name);
   }
   {
@@ -3137,7 +3138,7 @@ async fn exec_drop_database(
           .borrow_mut()
           .drop_table(auth.tenant_id, db_id, &child_name);
         if let Some(child) = child {
-          drop_table_storage(engine, auth, child);
+          drop_table_storage(engine, auth, child).await;
         }
       }
       engine.tier2.detach_partition_child(table_name);
@@ -3146,7 +3147,7 @@ async fn exec_drop_database(
         .borrow_mut()
         .drop_table(auth.tenant_id, db_id, table_name);
       if let Some(table) = table {
-        drop_table_storage(engine, auth, table);
+        drop_table_storage(engine, auth, table).await;
       }
     }
 
@@ -3195,7 +3196,7 @@ async fn exec_drop_role(
   Ok(())
 }
 
-fn exec_drop(
+async fn exec_drop(
   engine: &EngineCtx,
   auth: &SessionAuth,
   arena: &AstArena<'_>,
@@ -3237,9 +3238,9 @@ fn exec_drop(
             format!("table \"{name}\" does not exist"),
           ));
         };
-        let _ = drop_one_table_in(engine, auth, schema_id, &table_name);
+        let _ = drop_one_table_in(engine, auth, schema_id, &table_name).await;
         for child_name in engine.tier2.drop_partition_scheme(&table_name) {
-          let _ = drop_one_table(engine, auth, &child_name);
+          let _ = drop_one_table(engine, auth, &child_name).await;
         }
         engine.tier2.detach_partition_child(&table_name);
       }
@@ -3356,7 +3357,7 @@ fn exec_drop(
     }
     DropKind::Schema => {
       for name in &name_li {
-        drop_schema(engine, auth, name, drop)?;
+        drop_schema(engine, auth, name, drop).await?;
       }
     }
     DropKind::Type | DropKind::Domain => {
@@ -4231,7 +4232,7 @@ fn column_type(
   (ty, elem, false)
 }
 
-fn drop_one_table(engine: &EngineCtx, auth: &SessionAuth, name: &str) -> bool {
+async fn drop_one_table(engine: &EngineCtx, auth: &SessionAuth, name: &str) -> bool {
   let Some(embed) = engine
     .dir
     .borrow_mut()
@@ -4239,11 +4240,11 @@ fn drop_one_table(engine: &EngineCtx, auth: &SessionAuth, name: &str) -> bool {
   else {
     return false;
   };
-  drop_table_storage(engine, auth, embed)
+  drop_table_storage(engine, auth, embed).await
 }
 
 #[inline(never)]
-fn drop_one_table_in(
+async fn drop_one_table_in(
   engine: &EngineCtx,
   auth: &SessionAuth,
   schema_id: SchemaId,
@@ -4257,11 +4258,11 @@ fn drop_one_table_in(
   else {
     return false;
   };
-  drop_table_storage(engine, auth, embed)
+  drop_table_storage(engine, auth, embed).await
 }
 
 #[inline(never)]
-fn drop_table_storage(engine: &EngineCtx, auth: &SessionAuth, embed: EmbedTable) -> bool {
+async fn drop_table_storage(engine: &EngineCtx, auth: &SessionAuth, embed: EmbedTable) -> bool {
   engine.tier2.drop_table_gin(embed.meta.table_id.get());
   engine.tier2.drop_table_hnsw(embed.meta.table_id.get());
   engine.tier2.drop_policy(embed.meta.table_id.get(), None);
@@ -4275,14 +4276,19 @@ fn drop_table_storage(engine: &EngineCtx, auth: &SessionAuth, embed: EmbedTable)
       KeyBound::Included(v) | KeyBound::Excluded(v) => v.to_vec(),
       KeyBound::Unbounded => Vec::new(),
     };
-    if !start.is_empty() && !end.is_empty() {
-      let _ = engine.gc_queue().borrow_mut().enqueue(
+    if !start.is_empty()
+      && !end.is_empty()
+      && let Ok(ts) = engine.tso.tso().await
+    {
+      let task = GcTask::new(
+        ts,
         auth.tenant_id.get(),
-        1,
+        ts,
         embed.meta.phys_table_id,
         embed.meta.scope_id.map(|s| s.get()),
         vec![(start, end)],
       );
+      let _ = persist_gc_task(&engine.kv_backend(), &task, TimeoutBudget::empty()).await;
     }
   }
   true

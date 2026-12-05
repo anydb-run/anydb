@@ -4,9 +4,9 @@ use core::{cell::Cell, future::Future};
 use std::cell::RefCell;
 
 use anydb_partition::{
-  CommitReq, CommitShape, DestroyHost, DiffOutcome, DiffReq, Error, IvmHost, MatViewHost, MoveHost,
-  MoveTxnReq, PartBound, PartValue, PartitionHost, Result, ScanPartOutcome, ScanReq, ScanRow,
-  SnapshotReq, SnapshotRow, SwapPhysReq, TriggerEvent, TriggerKind, UniqueProbe,
+  DestroyHost, DiffOutcome, DiffReq, Error, IvmApplyReq, IvmHost, IvmLease, MatViewHost, MoveHost,
+  PartBound, PartValue, PartitionCatalogReq, PartitionHost, Result, ScanPartOutcome, ScanReq,
+  ScanRow, SnapshotReq, SnapshotRow, SwapPhysReq, TriggerEvent, TriggerKind, UniqueProbe,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -28,8 +28,6 @@ pub struct MoveCfg {
   pub lock_value: Option<Vec<u8>>,
   /// Whether a destination uniqueness probe reports a conflict.
   pub unique_conflict: bool,
-  /// Forces the backend to report one-phase commit even when it is forbidden.
-  pub force_one_pc: bool,
 }
 
 impl Default for MoveCfg {
@@ -38,7 +36,6 @@ impl Default for MoveCfg {
       lock_present: true,
       lock_value: Some(b"old".to_vec()),
       unique_conflict: false,
-      force_one_pc: false,
     }
   }
 }
@@ -48,21 +45,32 @@ pub type LoggedRow = (i64, Vec<u8>);
 /// Physical row insertion logged by the move host.
 pub type LoggedRowPut = (i64, Vec<u8>, Vec<u8>);
 /// Physical index operation logged by the move host.
-pub type LoggedIndex = (i64, i64, Vec<u8>);
+pub type LoggedIndex = (i64, i64, Vec<u8>, bool);
+
+/// One owned trigger event copied out of the borrowed coordinator payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedEvent {
+  /// Event kind.
+  pub kind: TriggerKind,
+  /// Physical row key.
+  pub key: Vec<u8>,
+  /// Encoded Row v2 payload.
+  pub value: Vec<u8>,
+  /// Proposed new value.
+  pub new_value: Option<Vec<u8>>,
+}
 
 /// Every mutation the move coordinator performed.
 #[derive(Debug, Default)]
 pub struct MoveLog {
-  /// Transaction opened by `begin_move`.
-  pub begun: Option<MoveTxnReq>,
-  /// Commit request.
-  pub committed: Option<CommitReq>,
-  /// Whether a rollback ran.
+  /// Number of savepoints created.
+  pub savepoint_cnt: u32,
+  /// Whether a savepoint rollback ran.
   pub rolled_back: bool,
   /// Trigger events in firing order.
   pub trigger_li: Vec<TriggerKind>,
   /// Full trigger events, including OLD and NEW payloads.
-  pub event_li: Vec<TriggerEvent>,
+  pub event_li: Vec<LoggedEvent>,
   /// Locked rows.
   pub locked_li: Vec<LoggedRow>,
   /// Deleted row keys.
@@ -83,9 +91,9 @@ pub struct MemHost {
   pub table_li: HashMap<i64, ScanData>,
   /// Physical table scanned by every window, in call order.
   pub scan_log: RefCell<Vec<Vec<i64>>>,
-  /// Transactions still draining in `drain_partition`.
+  /// Live nodes that have not converged on the schema epoch.
   pub drain_cnt: Cell<u64>,
-  /// Physical tables destroyed by `unsafe_destroy_range`.
+  /// Physical tables enqueued for GC.
   pub destroyed_li: RefCell<Vec<i64>>,
   /// Row-move configuration.
   pub move_cfg: MoveCfg,
@@ -103,10 +111,12 @@ pub struct MemHost {
   pub lease_li: HashMap<Vec<u8>, Vec<u8>>,
   /// Forces the next compare-and-put to lose a race.
   pub fail_next_put: Cell<bool>,
-  /// Forces the next range destruction to fail.
+  /// Forces the next range enqueue to fail.
   pub fail_next_destroy: Cell<bool>,
   /// Makes every short scan report a non-exhausted page.
   pub short_page: Cell<bool>,
+  /// PD TSO physical millisecond reported by [`IvmHost::tso_ms`].
+  pub now_ms: Cell<u64>,
 }
 
 impl MemHost {
@@ -127,6 +137,7 @@ impl MemHost {
       fail_next_put: Cell::new(false),
       fail_next_destroy: Cell::new(false),
       short_page: Cell::new(false),
+      now_ms: Cell::new(1_000),
     }
   }
 }
@@ -138,7 +149,7 @@ impl Default for MemHost {
 }
 
 impl DestroyHost for MemHost {
-  fn destroy_range(&mut self, phys_table_id: i64) -> impl Future<Output = Result<()>> {
+  fn enqueue_destroy(&mut self, phys_table_id: i64) -> impl Future<Output = Result<()>> {
     let failed = self.fail_next_destroy.replace(false);
     if !failed {
       self.destroyed_li.borrow_mut().push(phys_table_id);
@@ -170,7 +181,20 @@ impl PartitionHost for MemHost {
           .table_li
           .get(&req.phys_table_id)
           .map_or_else(Vec::new, |data| match req.limit {
-            Some(limit) => data.row_li.iter().take(limit as usize).cloned().collect(),
+            Some(limit) => {
+              let start = data
+                .row_li
+                .iter()
+                .position(|row| row.key >= req.range.begin.as_key().unwrap_or_default().to_vec())
+                .unwrap_or(data.row_li.len());
+              data
+                .row_li
+                .iter()
+                .skip(start)
+                .take(limit as usize)
+                .cloned()
+                .collect()
+            }
             None => data.row_li.clone(),
           });
         ScanPartOutcome {
@@ -183,35 +207,44 @@ impl PartitionHost for MemHost {
     async move { Ok(out_li) }
   }
 
-  fn scan_matching(
+  fn scan_matching_any(
     &self,
     phys_table_id: i64,
-    bound: &PartBound,
+    bound_li: &[PartBound],
   ) -> impl Future<Output = Result<u64>> {
     let cnt = self.table_li.get(&phys_table_id).map_or(0, |data| {
       data
         .matching_li
         .iter()
-        .filter(|key| bound.matches(key))
+        .filter(|key| bound_li.iter().any(|bound| bound.matches(key)))
         .count() as u64
     });
     async move { Ok(cnt) }
   }
 
-  fn drain_partition(
-    &self,
-    _phys_table_id: i64,
-    _fence_ts: u64,
-  ) -> impl Future<Output = Result<u64>> {
+  fn schema_barrier(&self, _fence_ts: u64) -> impl Future<Output = Result<u64>> {
     let cnt = self.drain_cnt.get();
     async move { Ok(cnt) }
+  }
+
+  async fn commit_catalog(&mut self, _req: PartitionCatalogReq<'_>) -> Result<u64> {
+    Ok(1)
   }
 }
 
 impl MoveHost for MemHost {
-  fn begin_move(&mut self, req: MoveTxnReq) -> impl Future<Output = Result<()>> {
-    self.move_log.begun = Some(req);
+  fn savepoint(&mut self) -> impl Future<Output = Result<()>> {
+    self.move_log.savepoint_cnt += 1;
     async { Ok(()) }
+  }
+
+  fn rollback_to_savepoint(&mut self) -> impl Future<Output = Result<()>> {
+    self.move_log.rolled_back = true;
+    async { Ok(()) }
+  }
+
+  async fn verify_catalog_epoch(&mut self, _epoch: u64) -> Result<()> {
+    Ok(())
   }
 
   fn lock_row(
@@ -258,7 +291,7 @@ impl MoveHost for MemHost {
     self
       .move_log
       .deleted_index_li
-      .push((phys_table_id, index_id, key.to_vec()));
+      .push((phys_table_id, index_id, key.to_vec(), false));
     async { Ok(()) }
   }
 
@@ -267,11 +300,12 @@ impl MoveHost for MemHost {
     phys_table_id: i64,
     index_id: i64,
     key: &[u8],
+    assert_not_exist: bool,
   ) -> impl Future<Output = Result<()>> {
     self
       .move_log
       .inserted_index_li
-      .push((phys_table_id, index_id, key.to_vec()));
+      .push((phys_table_id, index_id, key.to_vec(), assert_not_exist));
     async { Ok(()) }
   }
 
@@ -281,26 +315,14 @@ impl MoveHost for MemHost {
     async move { Ok(out) }
   }
 
-  fn fire_trigger(&mut self, event: TriggerEvent) -> impl Future<Output = Result<()>> {
+  fn fire_trigger(&mut self, event: TriggerEvent<'_>) -> impl Future<Output = Result<()>> {
     self.move_log.trigger_li.push(event.kind);
-    self.move_log.event_li.push(event);
-    async { Ok(()) }
-  }
-
-  fn commit_move(&mut self, req: CommitReq) -> impl Future<Output = Result<CommitShape>> {
-    self.move_log.committed = Some(req);
-    let shape = if self.move_cfg.force_one_pc {
-      CommitShape::OnePc
-    } else if req.forbid_one_pc {
-      CommitShape::TwoPc
-    } else {
-      CommitShape::AsyncCommit
-    };
-    async move { Ok(shape) }
-  }
-
-  fn rollback_move(&mut self) -> impl Future<Output = Result<()>> {
-    self.move_log.rolled_back = true;
+    self.move_log.event_li.push(LoggedEvent {
+      kind: event.kind,
+      key: event.key.to_vec(),
+      value: event.value.to_vec(),
+      new_value: event.new_value.map(<[u8]>::to_vec),
+    });
     async { Ok(()) }
   }
 }
@@ -310,6 +332,10 @@ impl MatViewHost for MemHost {
     self.view_phys.insert(req.view_id, req.new_phys_table_id);
     self.swap_log.push(req);
     async { Ok(()) }
+  }
+
+  async fn read_ts(&self) -> Result<u64> {
+    Ok(1)
   }
 
   fn scan_row_li(&self, req: SnapshotReq) -> impl Future<Output = Result<Vec<SnapshotRow>>> {
@@ -326,6 +352,7 @@ impl MatViewHost for MemHost {
       deleted: req.delete_key_li.len() as u64,
       updated: req.update_li.len() as u64,
       inserted: req.insert_li.len() as u64,
+      refresh_epoch: req.expected_refresh_epoch.saturating_add(1),
     };
     self.diff_log.push(req);
     async move { Ok(out) }
@@ -350,6 +377,30 @@ impl IvmHost for MemHost {
     if ok {
       self.lease_li.insert(key.to_vec(), value.to_vec());
     }
+    async move { Ok(ok) }
+  }
+
+  fn tso_ms(&self) -> impl Future<Output = Result<u64>> {
+    let now = self.now_ms.get();
+    async move { Ok(now) }
+  }
+
+  fn apply_delta(&mut self, req: IvmApplyReq) -> impl Future<Output = Result<bool>> {
+    let ok = match self.lease_li.get(&req.lease_key) {
+      Some(raw) => match IvmLease::decode(raw) {
+        Ok(mut lease)
+          if lease.owner == req.owner && lease.epoch == req.epoch && lease.is_live(req.now_ms) =>
+        {
+          lease.applied_ts = lease.applied_ts.max(req.applied_ts);
+          let raw = lease.encode();
+          self.lease_li.insert(req.lease_key, raw.to_vec());
+          let _ = req.mutation_li;
+          true
+        }
+        _ => false,
+      },
+      None => false,
+    };
     async move { Ok(ok) }
   }
 }

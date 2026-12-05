@@ -2,15 +2,13 @@
 //!
 //! Only algebraically maintainable views may consume a base-table delta: one
 //! filtered/projected table, or one bounded PK/FK equality join, with reversible
-//! `COUNT`, `SUM` and `AVG` aggregates. `MIN`, `MAX`, `DISTINCT`, window
-//! functions and unbounded joins fall back to a full refresh, as do
-//! `TRUNCATE` and `ALTER` events on any base relation.
+//! `COUNT`, `SUM` and `AVG` aggregates.
 //!
-//! Across several `anydbd` nodes the same view must never be applied twice.
-//! Every refresh worker therefore holds an epoch-based lease row in
-//! `SYS_IVM_LEASE`; the row is acquired, renewed and released with
-//! compare-and-put writes, so a stale worker is fenced instead of overwriting a
-//! newer epoch.
+//! Lease expiry is driven exclusively by PD 9 TSO physical time, which is
+//! globally monotonic across every stateless node. A local wall clock can
+//! never steal a live lease, and a zero TTL is rejected instead of writing an
+//! already-expired row. `mark_applied` uses an atomic host transaction that
+//! verifies `(owner, epoch)` and the unexpired TSO before applying deltas.
 
 use anydb_catalog::SYS_IVM_LEASE;
 use anydb_tuple::{RECORD_PREFIX_SEP, TABLE_PREFIX, encode_i64};
@@ -18,28 +16,29 @@ use log::debug;
 
 use crate::{
   error::{Error, Result},
-  host::IvmHost,
+  host::{IvmApplyReq, IvmHost, IvmMutation},
 };
 
 /// Format byte of one `SYS_IVM_LEASE` value.
 pub const IVM_LEASE_FORMAT: u8 = 1;
 /// Encoded length of one lease value.
 pub const IVM_LEASE_LEN: usize = 1 + 4 * 8;
+/// Encoded length of one lease key.
+pub const IVM_LEASE_KEY_LEN: usize = 1 + 8 + 2 + 3 * 8;
 /// Owner stored by [`release`] on a free lease row.
 pub const LEASE_NO_OWNER: u64 = 0;
 
 /// Key of one materialized-view lease row.
 ///
-/// The row lives beside the other catalog rows:
 /// `b't' || encode_i64(SYS_IVM_LEASE) || b"_r" || tenant || database || view`.
-pub fn ivm_lease_key(tenant_id: u64, db_id: u64, view_id: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + 8 + 2 + 3 * 8);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(SYS_IVM_LEASE));
-  out.extend_from_slice(&RECORD_PREFIX_SEP);
-  out.extend_from_slice(&tenant_id.to_be_bytes());
-  out.extend_from_slice(&db_id.to_be_bytes());
-  out.extend_from_slice(&view_id.to_be_bytes());
+pub fn ivm_lease_key(tenant_id: u64, db_id: u64, view_id: u64) -> [u8; IVM_LEASE_KEY_LEN] {
+  let mut out = [0_u8; IVM_LEASE_KEY_LEN];
+  out[0] = TABLE_PREFIX;
+  out[1..9].copy_from_slice(&encode_i64(SYS_IVM_LEASE));
+  out[9..11].copy_from_slice(&RECORD_PREFIX_SEP);
+  out[11..19].copy_from_slice(&tenant_id.to_be_bytes());
+  out[19..27].copy_from_slice(&db_id.to_be_bytes());
+  out[27..35].copy_from_slice(&view_id.to_be_bytes());
   out
 }
 
@@ -50,21 +49,21 @@ pub struct IvmLease {
   pub owner: u64,
   /// Monotonic lease epoch.
   pub epoch: u64,
-  /// Wall-clock expiry in microseconds.
-  pub lease_until_us: u64,
+  /// PD TSO physical expiry in milliseconds.
+  pub lease_until_ms: u64,
   /// Last base-table commit timestamp applied to the view.
   pub applied_ts: u64,
 }
 
 impl IvmLease {
   /// Encodes the lease row value.
-  pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(IVM_LEASE_LEN);
-    out.push(IVM_LEASE_FORMAT);
-    out.extend_from_slice(&self.owner.to_be_bytes());
-    out.extend_from_slice(&self.epoch.to_be_bytes());
-    out.extend_from_slice(&self.lease_until_us.to_be_bytes());
-    out.extend_from_slice(&self.applied_ts.to_be_bytes());
+  pub fn encode(&self) -> [u8; IVM_LEASE_LEN] {
+    let mut out = [0_u8; IVM_LEASE_LEN];
+    out[0] = IVM_LEASE_FORMAT;
+    out[1..9].copy_from_slice(&self.owner.to_be_bytes());
+    out[9..17].copy_from_slice(&self.epoch.to_be_bytes());
+    out[17..25].copy_from_slice(&self.lease_until_ms.to_be_bytes());
+    out[25..33].copy_from_slice(&self.applied_ts.to_be_bytes());
     out
   }
 
@@ -76,9 +75,15 @@ impl IvmLease {
     Ok(Self {
       owner: read_u64(raw, 1)?,
       epoch: read_u64(raw, 9)?,
-      lease_until_us: read_u64(raw, 17)?,
+      lease_until_ms: read_u64(raw, 17)?,
       applied_ts: read_u64(raw, 25)?,
     })
+  }
+
+  /// Whether the lease is still live at a PD TSO physical millisecond.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.lease_until_ms > now_ms
   }
 }
 
@@ -96,12 +101,14 @@ pub struct IvmLeaseGuard {
 
 impl IvmLeaseGuard {
   /// Current lease value.
+  #[inline]
   pub const fn lease(&self) -> IvmLease {
     self.lease
   }
 
   /// Stored key of this lease.
-  pub fn key(&self) -> Vec<u8> {
+  #[inline]
+  pub fn key(&self) -> [u8; IVM_LEASE_KEY_LEN] {
     ivm_lease_key(self.tenant_id, self.db_id, self.view_id)
   }
 }
@@ -117,22 +124,17 @@ pub struct LeaseId {
   pub view_id: u64,
 }
 
-/// Time window requested for an acquisition or renewal.
+/// Lease duration requested for an acquisition or renewal.
+///
+/// The start instant always comes from the host's PD TSO, never from the
+/// caller's wall clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseWindow {
-  /// Caller's wall clock in microseconds.
-  pub now_us: u64,
-  /// Requested lease duration in microseconds.
-  pub ttl_us: u64,
+  /// Requested lease duration in milliseconds.
+  pub ttl_ms: u64,
 }
 
 /// Acquires or takes over the lease of one view.
-///
-/// `owner` must be unique across every `anydbd` node and core and must not be
-/// [`LEASE_NO_OWNER`], the sentinel written by [`release`]; a lease held by
-/// another owner that has not expired rejects the acquisition. Taking over an
-/// expired lease bumps the epoch, so the previous owner is fenced on its next
-/// compare-and-put.
 pub async fn acquire<H: IvmHost>(
   host: &mut H,
   id: LeaseId,
@@ -142,27 +144,39 @@ pub async fn acquire<H: IvmHost>(
   if owner == LEASE_NO_OWNER {
     return Err(Error::IvmLeaseInvalidOwner);
   }
+  if window.ttl_ms == 0 {
+    return Err(Error::IvmLeaseInvalidTtl);
+  }
+  let now_ms = host.tso_ms().await?;
   let key = ivm_lease_key(id.tenant_id, id.db_id, id.view_id);
   let current = host.read_lease(&key).await?;
   let next = match current.as_deref() {
     Some(raw) => {
       let lease = IvmLease::decode(raw)?;
-      if lease.owner != owner && lease.lease_until_us > window.now_us {
+      if lease.owner != owner && lease.is_live(now_ms) {
         return Err(Error::IvmLeaseHeld {
           view_id: id.view_id,
         });
       }
+      let epoch = lease
+        .epoch
+        .checked_add(1)
+        .ok_or(Error::Host("IVM lease epoch overflow"))?;
       IvmLease {
         owner,
-        epoch: lease.epoch.saturating_add(1),
-        lease_until_us: window.now_us.saturating_add(window.ttl_us),
+        epoch,
+        lease_until_ms: now_ms
+          .checked_add(window.ttl_ms)
+          .ok_or(Error::Host("IVM lease expiry overflow"))?,
         applied_ts: lease.applied_ts,
       }
     }
     None => IvmLease {
       owner,
       epoch: 1,
-      lease_until_us: window.now_us.saturating_add(window.ttl_us),
+      lease_until_ms: now_ms
+        .checked_add(window.ttl_ms)
+        .ok_or(Error::Host("IVM lease expiry overflow"))?,
       applied_ts: 0,
     },
   };
@@ -176,8 +190,8 @@ pub async fn acquire<H: IvmHost>(
     });
   }
   debug!(
-    "ivm lease acquired: view={} owner={owner} epoch={} until_us={}",
-    id.view_id, next.epoch, next.lease_until_us
+    "ivm lease acquired: view={} owner={owner} epoch={} until_ms={}",
+    id.view_id, next.epoch, next.lease_until_ms
   );
   Ok(IvmLeaseGuard {
     tenant_id: id.tenant_id,
@@ -187,13 +201,16 @@ pub async fn acquire<H: IvmHost>(
   })
 }
 
-/// Extends a still-owned lease.
+/// Extends a still-owned and still-live lease.
 pub async fn renew<H: IvmHost>(
   host: &mut H,
   guard: &IvmLeaseGuard,
-  now_us: u64,
-  ttl_us: u64,
+  ttl_ms: u64,
 ) -> Result<IvmLeaseGuard> {
+  if ttl_ms == 0 {
+    return Err(Error::IvmLeaseInvalidTtl);
+  }
+  let now_ms = host.tso_ms().await?;
   let key = guard.key();
   let current = host
     .read_lease(&key)
@@ -204,8 +221,20 @@ pub async fn renew<H: IvmHost>(
     })?;
   let lease = IvmLease::decode(&current)?;
   ensure_owner(guard, lease)?;
+  if !lease.is_live(now_ms) {
+    return Err(Error::IvmLeaseFenced {
+      view_id: guard.view_id,
+      epoch: guard.lease.epoch,
+    });
+  }
+  let lease_until_ms = now_ms
+    .checked_add(ttl_ms)
+    .ok_or(Error::Host("IVM lease expiry overflow"))?;
+  if lease_until_ms <= lease.lease_until_ms {
+    return Err(Error::Host("IVM lease expiry would regress"));
+  }
   let next = IvmLease {
-    lease_until_us: now_us.saturating_add(ttl_us),
+    lease_until_ms,
     ..lease
   };
   if !host.put_lease(&key, &next.encode(), Some(&current)).await? {
@@ -215,8 +244,8 @@ pub async fn renew<H: IvmHost>(
     });
   }
   debug!(
-    "ivm lease renewed: view={} owner={} epoch={} until_us={}",
-    guard.view_id, next.owner, next.epoch, next.lease_until_us
+    "ivm lease renewed: view={} owner={} epoch={} until_ms={}",
+    guard.view_id, next.owner, next.epoch, next.lease_until_ms
   );
   Ok(IvmLeaseGuard {
     lease: next,
@@ -224,37 +253,39 @@ pub async fn renew<H: IvmHost>(
   })
 }
 
-/// Advances the applied base-table timestamp under the same lease.
+/// Applies one delta batch and advances the applied timestamp atomically.
 ///
-/// The caller must apply the delta and persist this timestamp in one host
-/// transaction (or make the delta idempotent). A crash between applying a
-/// delta and this compare-and-put would otherwise replay the same delta after
-/// a takeover.
+/// The host verifies `(owner, epoch)` and the unexpired PD TSO and mutates the
+/// materialized-view rows in the same Percolator transaction, so a crash or
+/// takeover can never double-apply a non-idempotent algebraic delta.
 pub async fn mark_applied<H: IvmHost>(
   host: &mut H,
   guard: &IvmLeaseGuard,
   applied_ts: u64,
+  mutation_li: Vec<IvmMutation>,
 ) -> Result<IvmLeaseGuard> {
+  let now_ms = host.tso_ms().await?;
   let key = guard.key();
-  let current = host
-    .read_lease(&key)
-    .await?
-    .ok_or_else(|| Error::IvmLeaseFenced {
-      view_id: guard.view_id,
+  let applied = host
+    .apply_delta(IvmApplyReq {
+      lease_key: key.to_vec(),
+      owner: guard.lease.owner,
       epoch: guard.lease.epoch,
-    })?;
-  let lease = IvmLease::decode(&current)?;
-  ensure_owner(guard, lease)?;
-  let next = IvmLease {
-    applied_ts: lease.applied_ts.max(applied_ts),
-    ..lease
-  };
-  if !host.put_lease(&key, &next.encode(), Some(&current)).await? {
+      now_ms,
+      applied_ts,
+      mutation_li,
+    })
+    .await?;
+  if !applied {
     return Err(Error::IvmLeaseFenced {
       view_id: guard.view_id,
       epoch: guard.lease.epoch,
     });
   }
+  let next = IvmLease {
+    applied_ts: guard.lease.applied_ts.max(applied_ts),
+    ..guard.lease
+  };
   debug!(
     "ivm lease applied_ts advanced: view={} owner={} epoch={} applied_ts={}",
     guard.view_id, next.owner, next.epoch, next.applied_ts
@@ -275,7 +306,7 @@ pub async fn release<H: IvmHost>(host: &mut H, guard: &IvmLeaseGuard) -> Result<
   ensure_owner(guard, lease)?;
   let next = IvmLease {
     owner: LEASE_NO_OWNER,
-    lease_until_us: 0,
+    lease_until_ms: 0,
     ..lease
   };
   if !host.put_lease(&key, &next.encode(), Some(&current)).await? {
@@ -331,10 +362,6 @@ pub struct JoinShape {
 }
 
 /// Algebraic shape of a materialized-view query.
-///
-/// Any shape this type does not model (`LIMIT`, `UNION`, `DISTINCT ON`, ...)
-/// must be reported through [`IvmFeature::Other`]; the checker is conservative
-/// only for the features it knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewShape {
   /// Number of base relations.
@@ -434,7 +461,7 @@ pub fn action_for(shape: &ViewShape, event: BaseEvent) -> IvmAction {
   }
 }
 
-/// Rejects a lease row owned by another epoch.
+/// Rejects a lease row owned by another owner or epoch.
 fn ensure_owner(guard: &IvmLeaseGuard, lease: IvmLease) -> Result<()> {
   if lease.owner == guard.lease.owner && lease.epoch == guard.lease.epoch {
     Ok(())
