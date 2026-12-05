@@ -450,6 +450,9 @@ pub struct TypeDef {
 impl TypeDef {
   /// Builds a definition and sorts its fields into canonical wire order.
   pub fn new(type_id: u32, name: &str, field_li: Vec<FieldDef>) -> Result<Self> {
+    if type_id == u32::MAX && name.is_empty() {
+      return Err(Error::Schema("name-registered type must have a name"));
+    }
     let mut field_li = field_li;
     for field in &mut field_li {
       if matches!(field.ty, ForyType::Optional(_)) {
@@ -700,7 +703,13 @@ fn sort_field_li(field_li: Vec<FieldDef>) -> Vec<FieldDef> {
   // Apache Fory does; precompute it once instead of per comparison.
   let snake_li: Vec<String> = field_li
     .iter()
-    .map(|field| to_snake_case(&field.name))
+    .map(|field| {
+      if field.tag < 0 {
+        to_snake_case(&field.name)
+      } else {
+        String::new()
+      }
+    })
     .collect();
   let mut pair_li: Vec<(FieldSortKey<'_>, FieldDef)> = field_li
     .into_iter()

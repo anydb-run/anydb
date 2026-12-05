@@ -187,6 +187,44 @@ fn empty_struct_element_hit_unbacked_budget() {
 }
 
 #[test]
+fn root_header_rejects_non_xlang_bitmap() {
+  let schema = TypeDef::new(903, "NonXlang", vec![field(0, "v", ForyType::I32, false)]).unwrap();
+  let mut numeric_li = Vec::new();
+  let result = decode_payload(
+    &[0x00, type_id::REF_NOT_NULL as u8],
+    &schema,
+    Projection::All,
+    Datum::Null,
+    &mut numeric_li,
+  );
+  assert!(matches!(
+    result,
+    Err(Error::Corrupt("non-xlang payloads are unsupported"))
+  ));
+}
+
+#[test]
+fn metadata_back_reference_kind_mismatch_is_rejected() {
+  let type_def = TypeDef::new(904, "BackRef", vec![field(0, "v", ForyType::I32, false)]).unwrap();
+  let mut wire = Vec::new();
+  MetaWrite::default()
+    .write_type_info(&mut wire, &type_def)
+    .unwrap();
+  // Reuse slot 0 as a non-struct kind; the wire kind must match the slot.
+  wire.push(type_id::NAMED_ENUM as u8);
+  wire.push(1);
+  let mut reader = Reader::new(&wire);
+  let mut meta = MetaRead::default();
+  assert!(meta.read_wire_info(&mut reader, 0).is_ok());
+  assert!(matches!(
+    meta.read_wire_info(&mut reader, 0),
+    Err(Error::Corrupt(
+      "metadata back-reference kind does not match"
+    ))
+  ));
+}
+
+#[test]
 fn metadata_body_limit_is_enforced() {
   let mut wire = vec![type_id::COMPATIBLE_STRUCT as u8, 0];
   // Inline size marker 255 plus an extra length that exceeds the 1 MiB cap.
