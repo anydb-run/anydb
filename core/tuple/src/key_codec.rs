@@ -5,7 +5,7 @@
 //! `kv/tikv`, which reuses [`anydb_base::KeyPrefix`].
 
 use anydb_base::{KeyBound, KeyRange};
-use smallvec::SmallVec;
+use smallvec::{Array, SmallVec};
 
 use crate::{
   datum_codec::UINT_TAG,
@@ -47,30 +47,22 @@ impl TupleBuf for Vec<u8> {
   }
 }
 
-macro_rules! impl_tuple_buf_small {
-  ($($n:literal),*) => {
-    $(
-      impl TupleBuf for SmallVec<[u8; $n]> {
-        #[inline]
-        fn reserve(&mut self, additional: usize) {
-          SmallVec::reserve(self, additional);
-        }
+impl<A: Array<Item = u8>> TupleBuf for SmallVec<A> {
+  #[inline]
+  fn reserve(&mut self, additional: usize) {
+    SmallVec::reserve(self, additional);
+  }
 
-        #[inline]
-        fn push(&mut self, byte: u8) {
-          SmallVec::push(self, byte);
-        }
+  #[inline]
+  fn push(&mut self, byte: u8) {
+    SmallVec::push(self, byte);
+  }
 
-        #[inline]
-        fn extend_from_slice(&mut self, raw: &[u8]) {
-          SmallVec::extend_from_slice(self, raw);
-        }
-      }
-    )*
-  };
+  #[inline]
+  fn extend_from_slice(&mut self, raw: &[u8]) {
+    SmallVec::extend_from_slice(self, raw);
+  }
 }
-
-impl_tuple_buf_small!(8, 12, 16, 24, 32, 36, 64, 96, 128, 256, 512);
 
 /// TiKV table marker byte.
 pub const TABLE_PREFIX: u8 = b't';
@@ -88,11 +80,11 @@ pub const SIGN_MARK: u64 = 1 << 63;
 pub const INT_HANDLE_LEN: usize = 8;
 
 /// Version flag of `IndexValueForClusteredIndexVersion1`.
-pub const INDEX_VERSION_FLAG: u8 = 125;
+const INDEX_VERSION_FLAG: u8 = 125;
 /// Version value emitted by TiDB for clustered index v1.
-pub const INDEX_VERSION: u8 = 1;
+const INDEX_VERSION: u8 = 1;
 /// Common-handle flag of `IndexValueForClusteredIndexVersion1`.
-pub const INDEX_COMMON_HANDLE_FLAG: u8 = 127;
+const INDEX_COMMON_HANDLE_FLAG: u8 = 127;
 /// anydb marker written for a non-unique index entry.
 ///
 /// TiKV `IndexScan` ignores the payload of non-unique entries, so the one-byte
@@ -126,28 +118,63 @@ pub fn decode_i64(raw: &[u8]) -> Result<i64> {
   Ok((u64::from_be_bytes(buf) ^ SIGN_MARK) as i64)
 }
 
-/// Appends `b't' || encode_i64(table_id) || sep` to `out`.
-fn push_prefix(out: &mut KeyBuf, table_id: i64, sep: [u8; 2]) {
+/// Appends `b't' || encode_i64(table_id) || b"_r"` to `out`.
+pub fn push_record_prefix<B: TupleBuf>(out: &mut B, table_id: i64) {
   out.push(TABLE_PREFIX);
   out.extend_from_slice(&encode_i64(table_id));
-  out.extend_from_slice(&sep);
+  out.extend_from_slice(&RECORD_PREFIX_SEP);
+}
+
+/// Appends `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id)`.
+pub fn push_index_prefix<B: TupleBuf>(out: &mut B, table_id: i64, index_id: i64) {
+  out.push(TABLE_PREFIX);
+  out.extend_from_slice(&encode_i64(table_id));
+  out.extend_from_slice(&INDEX_PREFIX_SEP);
+  out.extend_from_slice(&encode_i64(index_id));
+}
+
+/// Appends `b't' || encode_i64(table_id) || b"_r" || encode_i64(handle)`.
+pub fn encode_int_handle_row_key_into<B: TupleBuf>(table_id: i64, handle: i64, out: &mut B) {
+  push_record_prefix(out, table_id);
+  out.extend_from_slice(&encode_i64(handle));
 }
 
 /// Builds `b't' || encode_i64(table_id) || b"_r" || encode_i64(handle)`.
 pub fn encode_int_handle_row_key(table_id: i64, handle: i64) -> KeyBuf {
   let mut out = KeyBuf::with_capacity(PREFIX_LEN + INT_HANDLE_LEN);
-  push_prefix(&mut out, table_id, RECORD_PREFIX_SEP);
-  out.extend_from_slice(&encode_i64(handle));
+  encode_int_handle_row_key_into(table_id, handle, &mut out);
   out
+}
+
+/// Appends a row key whose handle is an already memcomparable-encoded common
+/// handle.
+pub fn encode_common_handle_row_key_into<B: TupleBuf>(table_id: i64, handle: &[u8], out: &mut B) {
+  push_record_prefix(out, table_id);
+  out.extend_from_slice(handle);
 }
 
 /// Builds a row key whose handle is an already memcomparable-encoded common
 /// handle.
 pub fn encode_common_handle_row_key(table_id: i64, handle: &[u8]) -> KeyBuf {
   let mut out = KeyBuf::with_capacity(PREFIX_LEN + handle.len());
-  push_prefix(&mut out, table_id, RECORD_PREFIX_SEP);
-  out.extend_from_slice(handle);
+  encode_common_handle_row_key_into(table_id, handle, &mut out);
   out
+}
+
+/// Appends `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id) ||
+/// encoded_col`, optionally followed by the memcomparable handle tail.
+pub fn encode_index_key_into<B: TupleBuf>(
+  table_id: i64,
+  index_id: i64,
+  encoded_col: &[u8],
+  handle_tail: Option<&[u8]>,
+  out: &mut B,
+) {
+  push_index_prefix(out, table_id, index_id);
+  out.extend_from_slice(encoded_col);
+  if let Some(handle) = handle_tail {
+    out.extend_from_slice(handle);
+  }
 }
 
 /// Builds `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id) ||
@@ -160,13 +187,18 @@ pub fn encode_index_key(
 ) -> KeyBuf {
   let tail_len = handle_tail.map_or(0, <[u8]>::len);
   let mut out = KeyBuf::with_capacity(PREFIX_LEN + ID_LEN + encoded_col.len() + tail_len);
-  push_prefix(&mut out, table_id, INDEX_PREFIX_SEP);
-  out.extend_from_slice(&encode_i64(index_id));
-  out.extend_from_slice(encoded_col);
-  if let Some(handle) = handle_tail {
-    out.extend_from_slice(handle);
-  }
+  encode_index_key_into(table_id, index_id, encoded_col, handle_tail, &mut out);
   out
+}
+
+/// Appends an index seek key without a handle tail.
+pub fn encode_index_seek_key_into<B: TupleBuf>(
+  table_id: i64,
+  index_id: i64,
+  encoded_col: &[u8],
+  out: &mut B,
+) {
+  encode_index_key_into(table_id, index_id, encoded_col, None, out);
 }
 
 /// Builds an index seek key without a handle tail.
@@ -181,9 +213,10 @@ pub fn encode_index_seek_key(table_id: i64, index_id: i64, encoded_col: &[u8]) -
 /// The length is big-endian because TiKV `split_common_handle` reads it with
 /// `read_u16`, not `read_u16_le`.
 pub fn encode_common_handle_index_value(handle: &[u8]) -> Result<KeyBuf> {
-  // Values of at most nine bytes are decoded by TiKV as the old encoding. A
-  // real common handle is memcomparable and therefore at least nine bytes, so
-  // a shorter input cannot be a valid handle.
+  // `IndexValueForClusteredIndexVersion1` adds a six-byte header, and TiKV
+  // decodes any value of at most `MAX_OLD_ENCODED_VALUE_LEN` bytes as the old
+  // integer/clustered layout. Requiring the handle itself to exceed three bytes
+  // keeps `6 + handle.len()` above that limit.
   if handle.len() <= 3 {
     return Err(Error::InvalidLength {
       kind: "clustered index value",
@@ -229,11 +262,11 @@ fn scope_end(scope_id: u64) -> SmallVec<[u8; 1 + ID_LEN]> {
 /// Row range for one Mode A scope: every `t{table}_r[0x04, scope]` key.
 pub fn scope_range(table_id: i64, scope_id: u64) -> KeyRange {
   let mut begin = KeyBuf::with_capacity(PREFIX_LEN + 1 + ID_LEN);
-  push_prefix(&mut begin, table_id, RECORD_PREFIX_SEP);
+  push_record_prefix(&mut begin, table_id);
   begin.extend_from_slice(&encode_scope_datum(scope_id));
 
   let mut end = KeyBuf::with_capacity(PREFIX_LEN + 1 + ID_LEN);
-  push_prefix(&mut end, table_id, RECORD_PREFIX_SEP);
+  push_record_prefix(&mut end, table_id);
   end.extend_from_slice(&scope_end(scope_id));
 
   KeyRange::with_bound(
@@ -246,13 +279,11 @@ pub fn scope_range(table_id: i64, scope_id: u64) -> KeyRange {
 /// `t{table}_i{index}[0x04, scope]` key.
 pub fn scope_index_range(table_id: i64, index_id: i64, scope_id: u64) -> KeyRange {
   let mut begin = KeyBuf::with_capacity(PREFIX_LEN + ID_LEN + 1 + ID_LEN);
-  push_prefix(&mut begin, table_id, INDEX_PREFIX_SEP);
-  begin.extend_from_slice(&encode_i64(index_id));
+  push_index_prefix(&mut begin, table_id, index_id);
   begin.extend_from_slice(&encode_scope_datum(scope_id));
 
   let mut end = KeyBuf::with_capacity(PREFIX_LEN + ID_LEN + 1 + ID_LEN);
-  push_prefix(&mut end, table_id, INDEX_PREFIX_SEP);
-  end.extend_from_slice(&encode_i64(index_id));
+  push_index_prefix(&mut end, table_id, index_id);
   end.extend_from_slice(&scope_end(scope_id));
 
   KeyRange::with_bound(
@@ -278,37 +309,26 @@ pub fn encode_memcmp<B: TupleBuf>(raw: &[u8], out: &mut B) {
   out.push(ENC_MARKER - pad as u8);
 }
 
-/// Length of the first memcomparable value in `raw`, including its markers.
-///
-/// Returns `raw.len()` when the buffer ends before a marker.
-pub fn encoded_memcmp_len(raw: &[u8]) -> usize {
-  let mut index = ENC_GROUP_SIZE;
-  loop {
-    if raw.len() < index + 1 {
-      return raw.len();
-    }
-    if raw[index] != ENC_MARKER {
-      return index + 1;
-    }
-    index += ENC_GROUP_LEN;
-  }
+/// One validated memcomparable frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemcmpSpan {
+  /// Encoded bytes consumed from the input, including group markers.
+  pub total: usize,
+  /// Decoded bytes without the zero padding of the final group.
+  pub exact: usize,
 }
 
-/// Validated length of the first memcomparable value in `raw`.
+/// Scans the first memcomparable frame in `raw`.
 ///
-/// Unlike [`encoded_memcmp_len`], a truncated frame or a malformed marker is
-/// reported instead of being silently accepted.
-pub(crate) fn checked_memcmp_len(raw: &[u8]) -> Result<usize> {
-  let mut offset = 0;
-  loop {
-    let end = offset + ENC_GROUP_LEN;
-    let group = raw
-      .get(offset..end)
-      .ok_or(Error::UnexpectedEof("memcomparable bytes"))?;
+/// `as_chunks` removes the per-group bounds checks, and a truncated frame or a
+/// malformed padding marker is reported instead of being silently accepted.
+pub(crate) fn memcmp_span(raw: &[u8]) -> Result<MemcmpSpan> {
+  let mut exact = 0_usize;
+  for (index, group) in raw.as_chunks::<ENC_GROUP_LEN>().0.iter().enumerate() {
     let marker = group[ENC_GROUP_SIZE];
-    let pad = (ENC_MARKER - marker) as usize;
+    let pad = usize::from(ENC_MARKER - marker);
     if pad == 0 {
-      offset = end;
+      exact += ENC_GROUP_SIZE;
       continue;
     }
     if pad > ENC_GROUP_SIZE {
@@ -318,46 +338,28 @@ pub(crate) fn checked_memcmp_len(raw: &[u8]) -> Result<usize> {
     if group[keep..ENC_GROUP_SIZE].iter().any(|byte| *byte != 0) {
       return Err(Error::KeyPadding(marker));
     }
-    return Ok(end);
+    return Ok(MemcmpSpan {
+      total: (index + 1) * ENC_GROUP_LEN,
+      exact: exact + keep,
+    });
   }
+  Err(Error::UnexpectedEof("memcomparable bytes"))
+}
+
+/// Validated length of the first memcomparable value in `raw`.
+pub(crate) fn checked_memcmp_len(raw: &[u8]) -> Result<usize> {
+  memcmp_span(raw).map(|span| span.total)
 }
 
 /// Decodes one ascending memcomparable value, returning it and the number of
 /// bytes consumed.
 pub fn decode_memcmp(raw: &[u8]) -> Result<(Vec<u8>, usize)> {
-  // First pass: scan only the marker bytes to learn the exact decoded length,
-  // so a short value inside a large block never reserves the whole block.
-  let mut offset = 0;
-  let (exact_len, total) = loop {
-    let end = offset + ENC_GROUP_LEN;
-    let group = raw
-      .get(offset..end)
-      .ok_or(Error::UnexpectedEof("memcomparable bytes"))?;
-    let marker = group[ENC_GROUP_SIZE];
-    let pad = (ENC_MARKER - marker) as usize;
-    if pad == 0 {
-      offset = end;
-      continue;
-    }
-    if pad > ENC_GROUP_SIZE {
-      return Err(Error::KeyPadding(marker));
-    }
-    let keep = ENC_GROUP_SIZE - pad;
-    if group[keep..ENC_GROUP_SIZE].iter().any(|byte| *byte != 0) {
-      return Err(Error::KeyPadding(marker));
-    }
-    break (offset + keep, end);
-  };
-
-  let mut out = Vec::with_capacity(exact_len);
-  let last = total - ENC_GROUP_LEN;
-  let mut pos = 0;
-  while pos < last {
-    out.extend_from_slice(&raw[pos..pos + ENC_GROUP_SIZE]);
-    pos += ENC_GROUP_LEN;
+  let span = memcmp_span(raw)?;
+  let (group_li, _) = raw[..span.total].as_chunks::<ENC_GROUP_LEN>();
+  let mut out = Vec::with_capacity(span.exact);
+  for group in group_li {
+    out.extend_from_slice(&group[..ENC_GROUP_SIZE]);
   }
-  let marker = raw[total - 1];
-  let keep = ENC_GROUP_SIZE - (ENC_MARKER - marker) as usize;
-  out.extend_from_slice(&raw[last..last + keep]);
-  Ok((out, total))
+  out.truncate(span.exact);
+  Ok((out, span.total))
 }

@@ -80,6 +80,16 @@ fn cosine_distance_and_zero_vector() -> TestResult {
 }
 
 #[test]
+fn vector_decode_keeps_the_cursor_on_failure() {
+  let mut raw = Vec::new();
+  raw.extend_from_slice(&1_u32.to_le_bytes());
+  raw.extend_from_slice(&f32::NAN.to_le_bytes());
+  let mut cursor = raw.as_slice();
+  assert!(VectorFloat32Ref::decode(&mut cursor).is_err());
+  assert_eq!(cursor, raw.as_slice());
+}
+
+#[test]
 fn dimension_mismatch_is_rejected() -> TestResult {
   let left = VectorFloat32::from_f32(&[1.0])?;
   let right = VectorFloat32::from_f32(&[1.0, 2.0])?;

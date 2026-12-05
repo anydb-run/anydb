@@ -8,18 +8,11 @@
 use anydb_base::{KeyRange, ScopeId};
 use anydb_catalog::SYS_SSI_EPOCH;
 use anydb_tuple::{
-  INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, encode_i64, encode_scope_datum,
-  scope_index_range, scope_range,
+  encode_i64, encode_scope_datum, push_index_prefix, push_record_prefix, scope_index_range,
+  scope_range,
 };
 
 use crate::error::{Error, Result};
-
-/// Appends `b't' || encode_i64(table_id) || b"_r"` to `out`.
-pub fn push_record_prefix(out: &mut Vec<u8>, phys_table_id: i64) {
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(phys_table_id));
-  out.extend_from_slice(&RECORD_PREFIX_SEP);
-}
 
 /// Row prefix of one table or one Mode A scope.
 pub fn row_prefix(phys_table_id: i64, scope_id: Option<ScopeId>) -> Vec<u8> {
@@ -45,10 +38,7 @@ pub fn index_scope_range(phys_table_id: i64, index_id: i64, scope_id: Option<Sco
     Some(scope) => scope_index_range(phys_table_id, index_id, scope.get()),
     None => {
       let mut prefix = Vec::with_capacity(19);
-      prefix.push(TABLE_PREFIX);
-      prefix.extend_from_slice(&encode_i64(phys_table_id));
-      prefix.extend_from_slice(&INDEX_PREFIX_SEP);
-      prefix.extend_from_slice(&encode_i64(index_id));
+      push_index_prefix(&mut prefix, phys_table_id, index_id);
       KeyRange::prefix_range(&prefix)
     }
   }

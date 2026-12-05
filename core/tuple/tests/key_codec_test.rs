@@ -4,7 +4,7 @@ use anydb_base::KeyBound;
 use anydb_tuple::{
   decode_i64, decode_memcmp, encode_common_handle_index_value, encode_common_handle_row_key,
   encode_i64, encode_index_seek_key, encode_int_handle_row_key, encode_memcmp, encode_scope_datum,
-  encoded_memcmp_len, scope_index_range, scope_range,
+  scope_index_range, scope_range,
 };
 
 type TestResult = Result<(), anydb_tuple::Error>;
@@ -99,7 +99,6 @@ fn memcomparable_round_trip() -> TestResult {
   ] {
     let mut encoded = Vec::new();
     encode_memcmp(value, &mut encoded);
-    assert_eq!(encoded_memcmp_len(&encoded), encoded.len());
     let (decoded, consumed) = decode_memcmp(&encoded)?;
     assert_eq!(decoded, value);
     assert_eq!(consumed, encoded.len());

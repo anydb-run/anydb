@@ -15,12 +15,13 @@
 
 use std::{borrow::Cow, net::IpAddr};
 
-use anydb_base::{Datum, IndexId, KeyRange, PgNumeric, ScopeId};
+use anydb_base::{Datum, IndexId, KeyRange, ScopeId};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
+use anydb_int::{ExtInt, Int128, Uint128};
 use anydb_tuple::{
   INT_HANDLE_LEN, INT_TAG, KeyDatum, VectorFloat32Ref, decode, decode_i64,
-  encode_common_handle_index_value, encode_i64, encode_key, encode_scope_datum, encode_value,
-  scope_index_range,
+  encode_common_handle_index_value, encode_i64, encode_key, encode_numeric_key, encode_scope_datum,
+  encode_value, push_index_prefix, scope_index_range,
 };
 use smallvec::SmallVec;
 
@@ -178,10 +179,20 @@ pub fn key_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
     Datum::Uint2(value) => KeyDatum::Uint(u64::from(value)),
     Datum::Uint4(value) => KeyDatum::Uint(u64::from(value)),
     Datum::Uint8(value) => KeyDatum::Uint(value),
-    Datum::Int128(value) => KeyDatum::Bytea(Cow::Owned(
-      ((value as u128) ^ (1_u128 << 127)).to_be_bytes().to_vec(),
-    )),
-    Datum::Uint128(value) => KeyDatum::Bytea(Cow::Owned(value.to_be_bytes().to_vec())),
+    Datum::Int128(value) => {
+      let mut raw = [0_u8; 16];
+      Int128::new(value)
+        .encode_memcmp(&mut raw)
+        .map_err(|_| Error::InvalidSpec("i128 key encoding"))?;
+      KeyDatum::Bytea(Cow::Owned(raw.to_vec()))
+    }
+    Datum::Uint128(value) => {
+      let mut raw = [0_u8; 16];
+      Uint128::new(value)
+        .encode_memcmp(&mut raw)
+        .map_err(|_| Error::InvalidSpec("u128 key encoding"))?;
+      KeyDatum::Bytea(Cow::Owned(raw.to_vec()))
+    }
     Datum::Float4(value) => KeyDatum::Float(f64::from(value)),
     Datum::Float8(value) => KeyDatum::Float(value),
     Datum::Text(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),
@@ -194,7 +205,7 @@ pub fn key_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
     Datum::Vector(value) => {
       KeyDatum::Vector(VectorFloat32Ref::from_f32(value).map_err(|_| Error::InvalidVector)?)
     }
-    Datum::Numeric(value) => KeyDatum::Bytea(Cow::Owned(numeric_key(value))),
+    Datum::Numeric(value) => KeyDatum::Bytea(Cow::Owned(encode_numeric_key(value))),
     Datum::Inet(value) => {
       let mut raw = Vec::with_capacity(40);
       match value.network() {
@@ -278,67 +289,6 @@ pub fn include_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
     }
     Datum::Array(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),
   })
-}
-
-/// Order-preserving key bytes for PostgreSQL `numeric`.
-///
-/// The key starts with a rank byte (`-Infinity < negative < zero < positive <
-/// Infinity < NaN`), then an adjusted exponent and the normalized significant
-/// digits. Negative bodies are bitwise complemented so larger magnitudes sort
-/// first while equal values (`1.5` and `1.50`) share one key.
-fn numeric_key(value: &PgNumeric) -> Vec<u8> {
-  const NEG_INFINITY: u8 = 0x00;
-  const NEGATIVE: u8 = 0x01;
-  const ZERO: u8 = 0x02;
-  const POSITIVE: u8 = 0x03;
-  const INFINITY: u8 = 0x04;
-  const NOT_A_NUMBER: u8 = 0x05;
-
-  let mut out = Vec::with_capacity(24);
-  if value.is_nan() {
-    out.push(NOT_A_NUMBER);
-    return out;
-  }
-  if value.is_infinite() {
-    out.push(if value.is_negative() {
-      NEG_INFINITY
-    } else {
-      INFINITY
-    });
-    return out;
-  }
-  let Some(decimal) = value.to_big_decimal() else {
-    out.push(ZERO);
-    return out;
-  };
-  let (coef, exp) = decimal.normalized().as_bigint_and_exponent();
-  let coef_text = coef.to_string();
-  let (negative, digit_str) = match coef_text.strip_prefix('-') {
-    Some(rest) => (true, rest),
-    None => (false, coef_text.as_str()),
-  };
-  if digit_str == "0" {
-    out.push(ZERO);
-    return out;
-  }
-  // Value = 0.<digits> * 10^exponent, where `exponent` is the decimal point
-  // position after the first significant digit.
-  let exponent = i128::try_from(digit_str.len()).unwrap_or(i128::MAX) - i128::from(exp);
-  let exponent = i64::try_from(exponent).unwrap_or(if exponent < 0 { i64::MIN } else { i64::MAX });
-  let mut body = Vec::with_capacity(9 + digit_str.len());
-  body.extend_from_slice(&(exponent as u64 ^ (1_u64 << 63)).to_be_bytes());
-  body.extend_from_slice(digit_str.as_bytes());
-  body.push(0);
-  if negative {
-    for byte in &mut body {
-      *byte = !*byte;
-    }
-    out.push(NEGATIVE);
-  } else {
-    out.push(POSITIVE);
-  }
-  out.extend_from_slice(&body);
-  out
 }
 
 /// Encodes one comparable key column into a stack buffer.
@@ -454,10 +404,7 @@ pub fn index_prefix_into(
   out: &mut IndexKeyBuf,
 ) -> Result<()> {
   validate_layout(phys_table_id, index_id, scope_id)?;
-  out.push(b't');
-  out.extend_from_slice(&encode_i64(phys_table_id));
-  out.extend_from_slice(b"_i");
-  out.extend_from_slice(&encode_i64(index_id_of(index_id)?));
+  push_index_prefix(out, phys_table_id, index_id_of(index_id)?);
   if let Some(scope) = scope_id {
     out.extend_from_slice(&encode_scope_datum(scope.get()));
   }

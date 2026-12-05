@@ -11,13 +11,15 @@
 //! `MyDecimal` for `numeric`. `jsonb` is stored as its validated indexed binary form and the
 //! coprocessor guard excludes it from pushdown.
 
-use core::{fmt::Write as _, result::Result as StdResult, str::from_utf8};
+use core::{result::Result as StdResult, str::from_utf8};
 
 use anydb_base::{ColId, JsonbDoc, OwnedDatum, PgArray, PgInterval, PgNumeric, SqlType};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_tuple::{
-  ChecksumSink, Error as AnyDbTupleError, RowChecksumSpec, RowColumn, RowV2, decode_comparable_f64,
-  encode_row_with_checksum_stream, encode_value_f64,
+  ChecksumSink, Error as AnyDbTupleError, MyTime, NANOS_PER_MICRO, RowChecksumSpec, RowColumn,
+  RowV2, decode_comparable_f64, decode_duration, decode_my_time, decode_numeric, decode_v2_i64,
+  decode_v2_u64, encode_decimal, encode_duration, encode_my_time, encode_row_with_checksum_stream,
+  encode_v2_i64, encode_v2_u64, encode_value_f64,
 };
 use hipstr::{LocalHipByt, LocalHipStr};
 use ipnet::IpNet;
@@ -29,21 +31,6 @@ use crate::error::{Error, Result};
 
 /// Microseconds in one day.
 const MICRO_PER_DAY: i64 = 86_400_000_000;
-/// Bits of the packed MySQL time value.
-const PACKED_YEAR_SHIFT: u32 = 50;
-const PACKED_MONTH_SHIFT: u32 = 46;
-const PACKED_DAY_SHIFT: u32 = 41;
-const PACKED_HOUR_SHIFT: u32 = 36;
-const PACKED_MINUTE_SHIFT: u32 = 30;
-const PACKED_SECOND_SHIFT: u32 = 24;
-/// Bytes needed for a decimal group of `0..=9` digits.
-const DEC_DIG_2_BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
-/// Decimal digits in one binary group.
-const DEC_DIGITS_PER_WORD: usize = 9;
-/// Largest `numeric` precision TiKV `MyDecimal` accepts.
-const DEC_MAX_PRECISION: usize = 65;
-/// Largest `numeric` scale TiKV `MyDecimal` accepts.
-const DEC_MAX_FRACTION: usize = 30;
 /// Local-only textual decimal payload marker (never a valid MyDecimal header).
 const LOCAL_DECIMAL_TAG: u8 = 0xFF;
 
@@ -57,16 +44,16 @@ const LOCAL_DECIMAL_TAG: u8 = 0xFF;
 pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
   match value {
     OwnedDatum::Null => return Err(Error::Unsupported("null row value")),
-    OwnedDatum::Bool(value) => push_v2_signed(i64::from(*value), out),
-    OwnedDatum::Int1(value) => push_v2_signed(i64::from(*value), out),
-    OwnedDatum::Int2(value) => push_v2_signed(i64::from(*value), out),
-    OwnedDatum::Int4(value) => push_v2_signed(i64::from(*value), out),
-    OwnedDatum::Int8(value) => push_v2_signed(*value, out),
-    OwnedDatum::Uint1(value) => push_v2_unsigned(u64::from(*value), out),
-    OwnedDatum::Uint2(value) => push_v2_unsigned(u64::from(*value), out),
-    OwnedDatum::Uint4(value) => push_v2_unsigned(u64::from(*value), out),
-    OwnedDatum::Uint8(value) => push_v2_unsigned(*value, out),
-    OwnedDatum::Oid(value) => push_v2_unsigned(u64::from(*value), out),
+    OwnedDatum::Bool(value) => encode_v2_i64(i64::from(*value), out),
+    OwnedDatum::Int1(value) => encode_v2_i64(i64::from(*value), out),
+    OwnedDatum::Int2(value) => encode_v2_i64(i64::from(*value), out),
+    OwnedDatum::Int4(value) => encode_v2_i64(i64::from(*value), out),
+    OwnedDatum::Int8(value) => encode_v2_i64(*value, out),
+    OwnedDatum::Uint1(value) => encode_v2_u64(u64::from(*value), out),
+    OwnedDatum::Uint2(value) => encode_v2_u64(u64::from(*value), out),
+    OwnedDatum::Uint4(value) => encode_v2_u64(u64::from(*value), out),
+    OwnedDatum::Uint8(value) => encode_v2_u64(*value, out),
+    OwnedDatum::Oid(value) => encode_v2_u64(u64::from(*value), out),
     OwnedDatum::Int128(value) => out.extend_from_slice(&value.to_le_bytes()),
     OwnedDatum::Uint128(value) => out.extend_from_slice(&value.to_le_bytes()),
     OwnedDatum::Float4(value) => {
@@ -78,17 +65,17 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
     OwnedDatum::Text(value) => out.extend_from_slice(value.as_bytes()),
     OwnedDatum::Bytea(value) => out.extend_from_slice(value.as_slice()),
     OwnedDatum::Uuid(value) => out.extend_from_slice(value.as_bytes()),
-    // TiKV `TP_TIMESTAMP`/`TP_DATE` carry the packed MySQL `Time` as a
-    // little-endian `u64`, not the Unix epoch offset.
+    // TiKV `TP_TIMESTAMP`/`TP_DATE` carry the packed MySQL `Time` in the
+    // minimal Row v2 unsigned width, not the Unix epoch offset.
     OwnedDatum::Timestamp(value) => {
-      out.extend_from_slice(&pack_timestamp(value.as_microsecond())?.to_le_bytes());
+      encode_my_time(pack_timestamp(value.as_microsecond())?, out);
     }
     OwnedDatum::Date(value) => {
-      out.extend_from_slice(&pack_date(*value)?.to_le_bytes());
+      encode_my_time(pack_date(*value)?, out);
     }
-    // TiKV `TP_DURATION` carries nanoseconds.
+    // TiKV `TP_DURATION` carries nanoseconds in the minimal signed width.
     OwnedDatum::Time(value) => {
-      out.extend_from_slice(&value.saturating_mul(1_000).to_le_bytes());
+      encode_duration(value.saturating_mul(NANOS_PER_MICRO), out);
     }
     OwnedDatum::TimeTz(value, offset) => {
       out.extend_from_slice(&value.to_be_bytes());
@@ -109,7 +96,7 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
     }
     OwnedDatum::Jsonb(value) => out.extend_from_slice(value.as_slice()),
     OwnedDatum::Inet(value) => out.extend_from_slice(value.to_string().as_bytes()),
-    OwnedDatum::Numeric(value) => encode_my_decimal(value, out)?,
+    OwnedDatum::Numeric(value) => encode_numeric(value, out)?,
     OwnedDatum::Array(value) => out.extend_from_slice(value.as_bytes()),
   }
   Ok(())
@@ -145,14 +132,11 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
         _ => OwnedDatum::Float8(value),
       }
     }
-    SqlType::Date => OwnedDatum::Date(unpack_date(raw)?),
-    SqlType::Timestamp | SqlType::TimestampTz => OwnedDatum::Timestamp(unpack_timestamp(raw)?),
-    SqlType::Time => {
-      let nanos: [u8; 8] = raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("duration v2 payload"))?;
-      OwnedDatum::Time(i64::from_le_bytes(nanos) / 1_000)
+    SqlType::Date => OwnedDatum::Date(unpack_date(decode_my_time(raw)?)?),
+    SqlType::Timestamp | SqlType::TimestampTz => {
+      OwnedDatum::Timestamp(unpack_timestamp(decode_my_time(raw)?)?)
     }
+    SqlType::Time => OwnedDatum::Time(decode_duration(raw)? / NANOS_PER_MICRO),
     SqlType::Vector => {
       let dim = raw
         .get(..4)
@@ -182,78 +166,6 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
       OwnedDatum::Uint128(u128::from_le_bytes(chunk))
     }
     _ => bytea_datum(raw, pg_type)?,
-  })
-}
-
-/// Appends the minimal signed v2 integer width used by TiKV.
-fn push_v2_signed(value: i64, out: &mut Vec<u8>) {
-  if let Ok(value) = i8::try_from(value) {
-    out.push(value as u8);
-  } else if let Ok(value) = i16::try_from(value) {
-    out.extend_from_slice(&value.to_le_bytes());
-  } else if let Ok(value) = i32::try_from(value) {
-    out.extend_from_slice(&value.to_le_bytes());
-  } else {
-    out.extend_from_slice(&value.to_le_bytes());
-  }
-}
-
-/// Appends the minimal unsigned v2 integer width used by TiKV.
-fn push_v2_unsigned(value: u64, out: &mut Vec<u8>) {
-  if let Ok(value) = u8::try_from(value) {
-    out.push(value);
-  } else if let Ok(value) = u16::try_from(value) {
-    out.extend_from_slice(&value.to_le_bytes());
-  } else if let Ok(value) = u32::try_from(value) {
-    out.extend_from_slice(&value.to_le_bytes());
-  } else {
-    out.extend_from_slice(&value.to_le_bytes());
-  }
-}
-
-/// Decodes a v2 signed integer that uses one, two, four or eight bytes.
-fn decode_v2_i64(raw: &[u8]) -> Result<i64> {
-  Ok(match raw.len() {
-    1 => i64::from(raw[0] as i8),
-    2 => i64::from(i16::from_le_bytes(
-      raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("i16 v2 payload"))?,
-    )),
-    4 => i64::from(i32::from_le_bytes(
-      raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("i32 v2 payload"))?,
-    )),
-    8 => i64::from_le_bytes(
-      raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("i64 v2 payload"))?,
-    ),
-    _ => return Err(Error::CorruptRow("signed v2 integer width")),
-  })
-}
-
-/// Decodes a v2 unsigned integer that uses one, two, four or eight bytes.
-fn decode_v2_u64(raw: &[u8]) -> Result<u64> {
-  Ok(match raw.len() {
-    1 => u64::from(raw[0]),
-    2 => u64::from(u16::from_le_bytes(
-      raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("u16 v2 payload"))?,
-    )),
-    4 => u64::from(u32::from_le_bytes(
-      raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("u32 v2 payload"))?,
-    )),
-    8 => u64::from_le_bytes(
-      raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("u64 v2 payload"))?,
-    ),
-    _ => return Err(Error::CorruptRow("unsigned v2 integer width")),
   })
 }
 
@@ -329,7 +241,7 @@ fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
         .ok_or(Error::CorruptRow("inet payload"))?,
     ),
     // `money` uses the numeric payload; casts and arithmetic treat it that way.
-    SqlType::Numeric | SqlType::Money => decode_my_decimal(raw)?,
+    SqlType::Numeric | SqlType::Money => decode_numeric_datum(raw)?,
     SqlType::TimeTz => {
       let (micro, offset) = split_time_tz(raw)?;
       OwnedDatum::TimeTz(micro, offset)
@@ -347,7 +259,7 @@ fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
 }
 
 /// Packs one `date` into the MySQL `Time` layout TiKV stores.
-fn pack_date(days: i32) -> Result<u64> {
+fn pack_date(days: i32) -> Result<MyTime> {
   let micros = i64::from(days)
     .checked_mul(MICRO_PER_DAY)
     .ok_or(Error::CorruptRow("date out of range"))?;
@@ -355,65 +267,32 @@ fn pack_date(days: i32) -> Result<u64> {
 }
 
 /// Packs one `timestamp` into the MySQL `Time` layout TiKV stores.
-fn pack_timestamp(micros: i64) -> Result<u64> {
+fn pack_timestamp(micros: i64) -> Result<MyTime> {
   pack_micros(micros)
 }
 
 /// Packs Unix microseconds as a UTC MySQL `Time` value.
-fn pack_micros(micros: i64) -> Result<u64> {
+fn pack_micros(micros: i64) -> Result<MyTime> {
   let stamp =
     Timestamp::from_microsecond(micros).map_err(|_| Error::CorruptRow("temporal value"))?;
   let zoned = stamp.to_zoned_datetime(TimeZone::UTC);
-  Ok(pack_civil(CivilTime {
-    year: u64::try_from(zoned.year()).map_err(|_| Error::CorruptRow("temporal year"))?,
-    month: u64::try_from(zoned.month()).map_err(|_| Error::CorruptRow("temporal month"))?,
-    day: u64::try_from(zoned.day()).map_err(|_| Error::CorruptRow("temporal day"))?,
-    hour: u64::try_from(zoned.hour()).map_err(|_| Error::CorruptRow("temporal hour"))?,
-    minute: u64::try_from(zoned.minute()).map_err(|_| Error::CorruptRow("temporal minute"))?,
-    second: u64::try_from(zoned.second()).map_err(|_| Error::CorruptRow("temporal second"))?,
-    micro: u64::try_from(zoned.subsec_nanosecond() / 1_000)
+  Ok(MyTime {
+    year: u32::try_from(zoned.year()).map_err(|_| Error::CorruptRow("temporal year"))?,
+    month: u32::try_from(zoned.month()).map_err(|_| Error::CorruptRow("temporal month"))?,
+    day: u32::try_from(zoned.day()).map_err(|_| Error::CorruptRow("temporal day"))?,
+    hour: u32::try_from(zoned.hour()).map_err(|_| Error::CorruptRow("temporal hour"))?,
+    minute: u32::try_from(zoned.minute()).map_err(|_| Error::CorruptRow("temporal minute"))?,
+    second: u32::try_from(zoned.second()).map_err(|_| Error::CorruptRow("temporal second"))?,
+    micro: u32::try_from(zoned.subsec_nanosecond() / 1_000)
       .map_err(|_| Error::CorruptRow("temporal microsecond"))?,
-  }))
-}
-
-/// One civil date-time used to build a packed MySQL `Time`.
-struct CivilTime {
-  year: u64,
-  month: u64,
-  day: u64,
-  hour: u64,
-  minute: u64,
-  second: u64,
-  micro: u64,
-}
-
-/// Packs one civil time into the TiKV MySQL `Time` bit layout.
-const fn pack_civil(time: CivilTime) -> u64 {
-  (time.year << PACKED_YEAR_SHIFT)
-    | (time.month << PACKED_MONTH_SHIFT)
-    | (time.day << PACKED_DAY_SHIFT)
-    | (time.hour << PACKED_HOUR_SHIFT)
-    | (time.minute << PACKED_MINUTE_SHIFT)
-    | (time.second << PACKED_SECOND_SHIFT)
-    | time.micro
-}
-
-/// Reads one fixed-width packed time payload.
-fn unpack_packed(raw: &[u8]) -> Result<u64> {
-  let chunk: [u8; 8] = raw
-    .try_into()
-    .map_err(|_| Error::CorruptRow("packed time width"))?;
-  Ok(u64::from_le_bytes(chunk))
+  })
 }
 
 /// Rebuilds the UTC midnight microseconds of one packed time.
-fn unpack_midnight(packed: u64) -> Result<i64> {
-  let year = i16::try_from((packed >> PACKED_YEAR_SHIFT) & 0x3fff)
-    .map_err(|_| Error::CorruptRow("packed year"))?;
-  let month = i8::try_from((packed >> PACKED_MONTH_SHIFT) & 0xf)
-    .map_err(|_| Error::CorruptRow("packed month"))?;
-  let day = i8::try_from((packed >> PACKED_DAY_SHIFT) & 0x1f)
-    .map_err(|_| Error::CorruptRow("packed day"))?;
+fn unpack_midnight(time: MyTime) -> Result<i64> {
+  let year = i16::try_from(time.year).map_err(|_| Error::CorruptRow("packed year"))?;
+  let month = i8::try_from(time.month).map_err(|_| Error::CorruptRow("packed month"))?;
+  let day = i8::try_from(time.day).map_err(|_| Error::CorruptRow("packed day"))?;
   Ok(
     Date::new(year, month, day)
       .map_err(|_| Error::CorruptRow("packed date"))?
@@ -425,26 +304,20 @@ fn unpack_midnight(packed: u64) -> Result<i64> {
 }
 
 /// Unpacks one packed `date` into Unix days.
-fn unpack_date(raw: &[u8]) -> Result<i32> {
-  let packed = unpack_packed(raw)?;
-  let midnight = unpack_midnight(packed)?;
+fn unpack_date(time: MyTime) -> Result<i32> {
+  let midnight = unpack_midnight(time)?;
   i32::try_from(midnight.div_euclid(MICRO_PER_DAY))
     .map_err(|_| Error::CorruptRow("date out of range"))
 }
 
 /// Unpacks one packed `timestamp` into Unix microseconds.
-fn unpack_timestamp(raw: &[u8]) -> Result<Timestamp> {
-  let packed = unpack_packed(raw)?;
-  let midnight = unpack_midnight(packed)?;
-  let hour = ((packed >> PACKED_HOUR_SHIFT) & 0x1f) as i64;
-  let minute = ((packed >> PACKED_MINUTE_SHIFT) & 0x3f) as i64;
-  let second = ((packed >> PACKED_SECOND_SHIFT) & 0x3f) as i64;
-  let micro = (packed & 0xff_ffff) as i64;
-  let offset = hour
+fn unpack_timestamp(time: MyTime) -> Result<Timestamp> {
+  let midnight = unpack_midnight(time)?;
+  let offset = i64::from(time.hour)
     .checked_mul(3_600_000_000)
-    .and_then(|value| value.checked_add(minute.checked_mul(60_000_000)?))
-    .and_then(|value| value.checked_add(second.checked_mul(1_000_000)?))
-    .and_then(|value| value.checked_add(micro))
+    .and_then(|value| value.checked_add(i64::from(time.minute) * 60_000_000))
+    .and_then(|value| value.checked_add(i64::from(time.second) * 1_000_000))
+    .and_then(|value| value.checked_add(i64::from(time.micro)))
     .ok_or(Error::CorruptRow("timestamp out of range"))?;
   let micros = midnight
     .checked_add(offset)
@@ -493,113 +366,33 @@ fn split_time_tz(raw: &[u8]) -> Result<(i64, i32)> {
   Ok((micro, offset))
 }
 
-/// Whether the plain decimal text exceeds the MyDecimal precision limits.
-fn decimal_text_overflows(text: &[u8]) -> bool {
-  let Ok(text) = from_utf8(text) else {
-    return true;
-  };
-  let body = text.strip_prefix('-').unwrap_or(text);
-  let (int_raw, frac) = match body.split_once('.') {
-    Some((int_part, frac_part)) => (int_part, frac_part),
-    None => (body, ""),
-  };
-  let int_digits = int_raw.trim_start_matches('0');
-  let int_cnt = if int_digits.is_empty() {
-    1
-  } else {
-    int_digits.len()
-  };
-  int_cnt.saturating_add(frac.len()) > DEC_MAX_PRECISION || frac.len() > DEC_MAX_FRACTION
-}
-
-/// Encodes one `numeric` as a TiKV `MyDecimal` binary payload.
-fn encode_my_decimal(value: &PgNumeric, out: &mut Vec<u8>) -> Result<()> {
-  let mut text_buf = Vec::new();
-  value.write_text_bytes(&mut text_buf);
-  // Non-finite and over-precision values cannot be represented by MyDecimal.
-  // Such columns are never eligible for TiKV pushdown (`column_supported`
-  // requires a bounded precision), so a tagged local text payload keeps the
-  // row writable without corrupting the native path.
-  if value.is_nan() || value.is_infinite() || decimal_text_overflows(&text_buf) {
-    out.push(LOCAL_DECIMAL_TAG);
-    out.extend_from_slice(&text_buf);
+/// Encodes one `numeric` as a TiKV `MyDecimal` payload.
+///
+/// Non-finite and out-of-range values cannot be represented by `MyDecimal`, are
+/// never eligible for TiKV pushdown and stay in the local tagged text form.
+fn encode_numeric(value: &PgNumeric, out: &mut Vec<u8>) -> Result<()> {
+  if value.is_nan() || value.is_infinite() {
+    push_local_numeric(value, out);
     return Ok(());
   }
-  let text = from_utf8(&text_buf).map_err(|_| Error::CorruptRow("numeric text"))?;
-  let (negative, body) = match text.strip_prefix('-') {
-    Some(rest) => (true, rest),
-    None => (false, text),
-  };
-  let (int_raw, frac_digits) = match body.split_once('.') {
-    Some((int_part, frac_part)) => (int_part, frac_part),
-    None => (body, ""),
-  };
-  let int_trim = int_raw.trim_start_matches('0');
-  let int_digits = if int_trim.is_empty() { "0" } else { int_trim };
-  let int_cnt = int_digits.len();
-  let frac_cnt = frac_digits.len();
-  let precision = int_cnt.saturating_add(frac_cnt);
-  if precision > DEC_MAX_PRECISION || frac_cnt > DEC_MAX_FRACTION {
-    return Err(Error::Unsupported("numeric precision exceeds MyDecimal"));
+  let mut text_buf = Vec::new();
+  value.write_text_bytes(&mut text_buf);
+  if encode_decimal(&text_buf, out).is_ok() {
+    return Ok(());
   }
-  out.push(u8::try_from(precision).map_err(|_| Error::CorruptRow("numeric precision"))?);
-  out.push(u8::try_from(frac_cnt).map_err(|_| Error::CorruptRow("numeric scale"))?);
-  let mut payload = Vec::new();
-  write_decimal_int(int_digits, &mut payload)?;
-  write_decimal_fraction(frac_digits, &mut payload)?;
-  if negative {
-    for byte in &mut payload {
-      *byte = !*byte;
-    }
-  }
-  if let Some(first) = payload.first_mut() {
-    *first ^= 0x80;
-  }
-  out.extend_from_slice(&payload);
+  push_local_numeric(value, out);
   Ok(())
 }
 
-/// Writes the integer digit groups of a decimal payload.
-fn write_decimal_int(digit_str: &str, out: &mut Vec<u8>) -> Result<()> {
-  let leading = digit_str.len() % DEC_DIGITS_PER_WORD;
-  let mut pos = 0;
-  if leading > 0 {
-    write_decimal_group(&digit_str[..leading], out)?;
-    pos = leading;
-  }
-  while pos < digit_str.len() {
-    write_decimal_group(&digit_str[pos..pos + DEC_DIGITS_PER_WORD], out)?;
-    pos += DEC_DIGITS_PER_WORD;
-  }
-  Ok(())
+/// Appends the local tagged text form of a non-finite or wide numeric.
+fn push_local_numeric(value: &PgNumeric, out: &mut Vec<u8>) {
+  out.push(LOCAL_DECIMAL_TAG);
+  value.write_text_bytes(out);
 }
 
-/// Writes the fractional digit groups of a decimal payload.
-fn write_decimal_fraction(digit_str: &str, out: &mut Vec<u8>) -> Result<()> {
-  let mut pos = 0;
-  while pos < digit_str.len() {
-    let end = (pos + DEC_DIGITS_PER_WORD).min(digit_str.len());
-    write_decimal_group(&digit_str[pos..end], out)?;
-    pos = end;
-  }
-  Ok(())
-}
-
-/// Writes one group of at most nine decimal digits big-endian.
-fn write_decimal_group(digit_str: &str, out: &mut Vec<u8>) -> Result<()> {
-  let value: u32 = digit_str
-    .parse()
-    .map_err(|_| Error::CorruptRow("numeric digits"))?;
-  let size = DEC_DIG_2_BYTES[digit_str.len()];
-  let raw = value.to_be_bytes();
-  out.extend_from_slice(&raw[4 - size..]);
-  Ok(())
-}
-
-/// Decodes a TiKV `MyDecimal` payload back into a [`PgNumeric`].
-fn decode_my_decimal(raw: &[u8]) -> Result<OwnedDatum> {
-  let first = *raw.first().ok_or(Error::CorruptRow("decimal header"))?;
-  if first == LOCAL_DECIMAL_TAG {
+/// Decodes one `numeric` payload, accepting the local tagged text fallback.
+fn decode_numeric_datum(raw: &[u8]) -> Result<OwnedDatum> {
+  if raw.first() == Some(&LOCAL_DECIMAL_TAG) {
     let text = from_utf8(raw.get(1..).unwrap_or_default())
       .map_err(|_| Error::CorruptRow("decimal text payload"))?;
     let value: PgNumeric = text
@@ -607,102 +400,7 @@ fn decode_my_decimal(raw: &[u8]) -> Result<OwnedDatum> {
       .map_err(|_| Error::CorruptRow("numeric payload"))?;
     return Ok(OwnedDatum::Numeric(value));
   }
-  let precision = usize::from(first);
-  let fraction = usize::from(*raw.get(1).ok_or(Error::CorruptRow("decimal header"))?);
-  if precision < fraction || precision > DEC_MAX_PRECISION || fraction > DEC_MAX_FRACTION {
-    return Err(Error::CorruptRow("decimal header"));
-  }
-  let int_cnt = precision - fraction;
-  let payload = raw.get(2..).ok_or(Error::CorruptRow("decimal payload"))?;
-  if payload.is_empty() {
-    return Err(Error::CorruptRow("decimal payload"));
-  }
-  let mask = if payload.first().is_some_and(|byte| byte & 0x80 != 0) {
-    0_u32
-  } else {
-    u32::MAX
-  };
-  let negative = mask != 0;
-  let mut pos = 0_usize;
-  let mut first = true;
-  let mut int_text = String::new();
-  let leading = int_cnt % DEC_DIGITS_PER_WORD;
-  if leading > 0 {
-    let value = read_decimal_word(payload, &mut pos, DEC_DIG_2_BYTES[leading], &mut first)? ^ mask;
-    write!(&mut int_text, "{value:0width$}", width = leading)
-      .map_err(|_| Error::CorruptRow("decimal text"))?;
-  }
-  for _ in 0..(int_cnt / DEC_DIGITS_PER_WORD) {
-    let value = read_decimal_word(payload, &mut pos, 4, &mut first)? ^ mask;
-    if value > 999_999_999 {
-      return Err(Error::CorruptRow("decimal word"));
-    }
-    write!(&mut int_text, "{value:09}").map_err(|_| Error::CorruptRow("decimal text"))?;
-  }
-  let int_text = int_text.trim_start_matches('0');
-  let int_text = if int_text.is_empty() { "0" } else { int_text };
-  let mut frac_text = String::new();
-  for _ in 0..(fraction / DEC_DIGITS_PER_WORD) {
-    let value = read_decimal_word(payload, &mut pos, 4, &mut first)? ^ mask;
-    if value > 999_999_999 {
-      return Err(Error::CorruptRow("decimal word"));
-    }
-    write!(&mut frac_text, "{value:09}").map_err(|_| Error::CorruptRow("decimal text"))?;
-  }
-  let trailing = fraction % DEC_DIGITS_PER_WORD;
-  if trailing > 0 {
-    let value = read_decimal_word(payload, &mut pos, DEC_DIG_2_BYTES[trailing], &mut first)? ^ mask;
-    let scale = 10_u32
-      .checked_pow(u32::try_from(DEC_DIGITS_PER_WORD - trailing).unwrap_or(0))
-      .ok_or(Error::CorruptRow("decimal scale"))?;
-    let scaled = value
-      .checked_mul(scale)
-      .ok_or(Error::CorruptRow("decimal scale"))?;
-    if scaled > 999_999_999 {
-      return Err(Error::CorruptRow("decimal word"));
-    }
-    write!(&mut frac_text, "{scaled:09}").map_err(|_| Error::CorruptRow("decimal text"))?;
-  }
-  frac_text.truncate(fraction);
-  let mut text = String::with_capacity(int_text.len() + frac_text.len() + 1);
-  text.push_str(int_text);
-  if !frac_text.is_empty() {
-    text.push('.');
-    text.push_str(&frac_text);
-  }
-  if negative && text != "0" {
-    text.insert(0, '-');
-  }
-  let value: PgNumeric = text
-    .parse()
-    .map_err(|_| Error::CorruptRow("numeric payload"))?;
-  Ok(OwnedDatum::Numeric(value))
-}
-
-/// Reads one decimal word, applying the sign flag to the first word.
-fn read_decimal_word(raw: &[u8], pos: &mut usize, size: usize, first: &mut bool) -> Result<u32> {
-  let end = pos
-    .checked_add(size)
-    .ok_or(Error::CorruptRow("decimal word"))?;
-  let buf = raw
-    .get(*pos..end)
-    .ok_or(Error::CorruptRow("decimal word"))?;
-  *pos = end;
-  let mut head = buf[0];
-  if *first {
-    head ^= 0x80;
-    *first = false;
-  }
-  Ok(match size {
-    1 => u32::from(head),
-    2 => (u32::from(head) << 8) | u32::from(buf[1]),
-    3 => (u32::from(head) << 16) | (u32::from(buf[1]) << 8) | u32::from(buf[2]),
-    _ => u32::from_be_bytes(
-      buf
-        .try_into()
-        .map_err(|_| Error::CorruptRow("decimal word"))?,
-    ),
-  })
+  Ok(OwnedDatum::Numeric(decode_numeric(raw)?))
 }
 
 /// Inline column metadata stack capacity for single-buffer row encoding.
@@ -982,13 +680,10 @@ fn push_checksum_stream_v2(
       };
       sink.update(&bit.to_le_bytes());
     }
-    // Packed time and duration payloads are already the canonical eight bytes.
+    // Packed time and duration payloads already carry the minimal v2 width, so
+    // feeding the raw bytes keeps writer and verifier byte-identical.
     SqlType::Date | SqlType::Timestamp | SqlType::TimestampTz | SqlType::Time => {
-      let chunk: [u8; 8] = raw.try_into().map_err(|_| AnyDbTupleError::InvalidLength {
-        kind: "temporal v2 payload",
-        actual: raw.len(),
-      })?;
-      sink.update(&chunk);
+      sink.update(raw);
     }
     _ => push_variable(raw, sink)?,
   }
