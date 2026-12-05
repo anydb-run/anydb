@@ -4,7 +4,7 @@
 use core::{future::Future, marker::PhantomData, mem::take, pin::Pin};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind};
+use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_expr::EvalPolicy;
 use anydb_kv::RpcUsage;
 use anydb_sql_dialect::{
@@ -157,6 +157,8 @@ pub struct ExecContext<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoopSysVie
   pub suspended: bool,
   /// Rows produced but not yet exposed by a suspended portal.
   pub portal_buffer: Option<DataChunk>,
+  /// Wall-clock timestamp fixed for the whole statement, in microseconds.
+  pub now_micros: i64,
   /// Dialect expression policy resolved from the compile-time constants.
   policy: EvalPolicy,
   /// Optional system-view host for system functions and `::regclass`.
@@ -187,6 +189,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
       emitted_row: 0,
       suspended: false,
       portal_buffer: None,
+      now_micros: now_us(),
       policy: dialect_policy::<D>(),
       sys_host: None,
       _dialect: PhantomData,

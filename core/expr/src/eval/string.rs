@@ -4,11 +4,12 @@
 //! expressions are compiled only for user regex operators and the `regexp_*`
 //! functions, then cached per evaluation context.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, str::from_utf8};
 
 use anydb_base::{Datum, PgNumeric};
 use itoa::Buffer as ItoaBuffer;
 use jiff::{Timestamp, tz::TimeZone};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 use super::{
   CompiledRegex, EvalCtx,
@@ -54,6 +55,169 @@ pub(crate) fn decode<'a>(
     _ => return Err(Error::InvalidArgument("unrecognized encoding")),
   };
   Ok(Datum::Bytea(ctx.alloc_bytes(&raw)))
+}
+
+/// `encode(bytea, format)` for `hex`, `base64` and `escape`.
+pub(crate) fn encode<'a>(
+  value: Datum<'a>,
+  format: Datum<'_>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let Datum::Bytea(raw) = value else {
+    return Err(Error::TypeMismatch {
+      expected: "bytea",
+      actual: type_name(value),
+    });
+  };
+  let text = match as_text(format)?.to_ascii_lowercase().as_str() {
+    "hex" => hex_encode(raw),
+    "base64" => base64_encode(raw),
+    "escape" => escape_encode(raw),
+    _ => return Err(Error::InvalidArgument("unrecognized encoding")),
+  };
+  Ok(Datum::Text(ctx.alloc_text(&text)))
+}
+
+/// Lowercase hexadecimal rendering of bytes.
+fn hex_encode(raw: &[u8]) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut out = String::with_capacity(raw.len() * 2);
+  for &byte in raw {
+    out.push(HEX[(byte >> 4) as usize] as char);
+    out.push(HEX[(byte & 0x0f) as usize] as char);
+  }
+  out
+}
+
+/// Standard padded base64 rendering of bytes.
+fn base64_encode(raw: &[u8]) -> String {
+  const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
+  for chunk in raw.chunks(3) {
+    let first = u32::from(chunk[0]);
+    let second = chunk.get(1).copied().map_or(0, u32::from);
+    let third = chunk.get(2).copied().map_or(0, u32::from);
+    let bits = (first << 16) | (second << 8) | third;
+    out.push(TABLE[((bits >> 18) & 0x3f) as usize] as char);
+    out.push(TABLE[((bits >> 12) & 0x3f) as usize] as char);
+    out.push(if chunk.len() > 1 {
+      TABLE[((bits >> 6) & 0x3f) as usize] as char
+    } else {
+      '='
+    });
+    out.push(if chunk.len() > 2 {
+      TABLE[(bits & 0x3f) as usize] as char
+    } else {
+      '='
+    });
+  }
+  out
+}
+
+/// PostgreSQL `escape` notation: printable ASCII verbatim, backslash doubled.
+fn escape_encode(raw: &[u8]) -> String {
+  let mut out = String::with_capacity(raw.len() * 2);
+  for &byte in raw {
+    if byte == b'\\' {
+      out.push_str("\\\\");
+    } else if (0x20..=0x7e).contains(&byte) {
+      out.push(char::from(byte));
+    } else {
+      out.push('\\');
+      out.push(char::from(b'0' + (byte >> 6)));
+      out.push(char::from(b'0' + ((byte >> 3) & 0x7)));
+      out.push(char::from(b'0' + (byte & 0x7)));
+    }
+  }
+  out
+}
+
+/// Normalizes a PostgreSQL encoding name for comparison.
+fn encoding_name(raw: &str) -> String {
+  raw.trim().to_ascii_uppercase().replace('-', "_")
+}
+
+/// `convert_to(text, dest_encoding)`.
+pub(crate) fn convert_to<'a>(
+  value: Datum<'a>,
+  encoding: Datum<'_>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let text = as_text(value)?;
+  let enc = encoding_name(as_text(encoding)?);
+  let raw = match enc.as_str() {
+    "UTF8" | "UTF_8" | "UNICODE" | "SQL_ASCII" => text.as_bytes().to_vec(),
+    "LATIN1" | "ISO8859_1" | "ISO_8859_1" => {
+      let mut out = Vec::with_capacity(text.len());
+      for ch in text.chars() {
+        let byte = u8::try_from(u32::from(ch))
+          .map_err(|_| Error::InvalidArgument("character cannot be converted to LATIN1"))?;
+        out.push(byte);
+      }
+      out
+    }
+    _ => return Err(Error::InvalidArgument("unsupported conversion encoding")),
+  };
+  Ok(Datum::Bytea(ctx.alloc_bytes(&raw)))
+}
+
+/// `convert_from(bytea, src_encoding)`.
+pub(crate) fn convert_from<'a>(
+  value: Datum<'a>,
+  encoding: Datum<'_>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let Datum::Bytea(raw) = value else {
+    return Err(Error::TypeMismatch {
+      expected: "bytea",
+      actual: type_name(value),
+    });
+  };
+  let enc = encoding_name(as_text(encoding)?);
+  let text = match enc.as_str() {
+    "UTF8" | "UTF_8" | "UNICODE" => from_utf8(raw)
+      .map_err(|_| Error::InvalidArgument("invalid UTF8 byte sequence"))?
+      .to_owned(),
+    "SQL_ASCII" => String::from_utf8_lossy(raw).into_owned(),
+    "LATIN1" | "ISO8859_1" | "ISO_8859_1" => raw.iter().map(|&byte| char::from(byte)).collect(),
+    _ => return Err(Error::InvalidArgument("unsupported conversion encoding")),
+  };
+  Ok(Datum::Text(ctx.alloc_text(&text)))
+}
+
+/// Extracts a `bytea` slice from a datum.
+fn as_bytea<'a>(value: Datum<'a>) -> Result<&'a [u8]> {
+  match value {
+    Datum::Bytea(raw) => Ok(raw),
+    other => Err(Error::TypeMismatch {
+      expected: "bytea",
+      actual: type_name(other),
+    }),
+  }
+}
+
+/// `sha224(bytea)`.
+pub(crate) fn sha224<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let out = Sha224::digest(as_bytea(value)?);
+  Ok(Datum::Bytea(ctx.alloc_bytes(out.as_slice())))
+}
+
+/// `sha256(bytea)`.
+pub(crate) fn sha256<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let out = Sha256::digest(as_bytea(value)?);
+  Ok(Datum::Bytea(ctx.alloc_bytes(out.as_slice())))
+}
+
+/// `sha384(bytea)`.
+pub(crate) fn sha384<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let out = Sha384::digest(as_bytea(value)?);
+  Ok(Datum::Bytea(ctx.alloc_bytes(out.as_slice())))
+}
+
+/// `sha512(bytea)`.
+pub(crate) fn sha512<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let out = Sha512::digest(as_bytea(value)?);
+  Ok(Datum::Bytea(ctx.alloc_bytes(out.as_slice())))
 }
 
 /// Decodes the PostgreSQL `escape` bytea notation.

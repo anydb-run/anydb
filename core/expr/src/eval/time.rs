@@ -255,7 +255,34 @@ fn extract_unit(field: &str) -> Option<ExtractUnit> {
 fn extract<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   let field = as_text(first(arg_li)?)?;
   let unit = extract_unit(field).ok_or(Error::InvalidArgument("unsupported extract field"))?;
-  let stamp = as_timestamp(second(arg_li, 1)?)?;
+  let source = second(arg_li, 1)?;
+  if let Datum::Interval(iv) = source {
+    // Intervals use PostgreSQL's month = 30 days convention for `epoch`.
+    let value = match unit {
+      ExtractUnit::Epoch => {
+        f64::from(iv.month) * 2_592_000.0
+          + f64::from(iv.day) * 86_400.0
+          + iv.micro as f64 / 1_000_000.0
+      }
+      ExtractUnit::Year => f64::from(iv.month / 12),
+      ExtractUnit::Month => f64::from(iv.month % 12),
+      ExtractUnit::Day => f64::from(iv.day),
+      ExtractUnit::Hour => (iv.micro / 3_600_000_000) as f64,
+      ExtractUnit::Minute => ((iv.micro / 60_000_000) % 60) as f64,
+      ExtractUnit::Second => (iv.micro % 60_000_000) as f64 / 1_000_000.0,
+      ExtractUnit::Millisecond => (iv.micro % 60_000_000) as f64 / 1_000.0,
+      ExtractUnit::Microsecond => (iv.micro % 60_000_000) as f64,
+      ExtractUnit::Nanosecond => (iv.micro % 60_000_000) as f64 * 1_000.0,
+      ExtractUnit::Quarter => f64::from((iv.month / 3) % 4),
+      ExtractUnit::Dow | ExtractUnit::IsoDow | ExtractUnit::Doy | ExtractUnit::Week => {
+        return Err(Error::InvalidArgument(
+          "unsupported extract field for interval",
+        ));
+      }
+    };
+    return Ok(Datum::Float8(value));
+  }
+  let stamp = as_timestamp(source)?;
   let zoned = stamp.to_zoned_datetime(TimeZone::UTC);
   let value = match unit {
     ExtractUnit::Epoch => stamp.as_microsecond() as f64 / 1_000_000.0,

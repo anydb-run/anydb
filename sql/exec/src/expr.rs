@@ -132,6 +132,7 @@ impl ScalarExpr {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
+      now_micros: Some(ctx.now_micros),
     };
     self.eval_at_offset(row, 0, env)
   }
@@ -182,6 +183,7 @@ impl ScalarExpr {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
+      now_micros: Some(ctx.now_micros),
     };
     self.eval_with_cols_env(row, col_li, env)
   }
@@ -375,6 +377,7 @@ impl Predicate {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
+      now_micros: Some(ctx.now_micros),
     };
     Ok(self.test_env(row, env)?.unwrap_or(false))
   }

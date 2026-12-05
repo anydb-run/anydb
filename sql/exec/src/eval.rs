@@ -77,12 +77,14 @@ impl SysViewHostSpi for NoopSysViewProvider {
   }
 }
 
-/// Evaluation environment: dialect policy and optional system-view host.
+/// Evaluation environment: dialect policy, statement time and optional host.
 pub struct EvalEnv<'a, P: SysViewHostSpi = NoopSysViewProvider> {
   /// Linked system-view host, when the statement needs one.
   pub host: Option<&'a SysEvalHost<P>>,
   /// Dialect expression policy.
   pub policy: EvalPolicy,
+  /// Wall-clock timestamp fixed for the whole statement.
+  pub now_micros: Option<i64>,
 }
 
 impl<P: SysViewHostSpi> Clone for EvalEnv<'_, P> {
@@ -115,12 +117,24 @@ impl<'a, P: SysViewHostSpi> EvalEnv<'a, P> {
     Self {
       host: None,
       policy: EvalPolicy::PG,
+      now_micros: None,
     }
   }
 
   /// Environment with an explicit policy and no host.
   pub const fn new(policy: EvalPolicy) -> Self {
-    Self { host: None, policy }
+    Self {
+      host: None,
+      policy,
+      now_micros: None,
+    }
+  }
+
+  /// Attaches the statement timestamp.
+  #[must_use]
+  pub const fn with_now(mut self, now_micros: i64) -> Self {
+    self.now_micros = Some(now_micros);
+    self
   }
 
   /// Attaches a system-view host.
@@ -689,7 +703,9 @@ fn eval_subtree_with<'a, P: SysViewHostSpi>(
   let (col_li, lane) = input;
   if !has_sys {
     let ir: ExprIr<'a> = plan.expr;
-    let ctx = EvalCtx::with_regex(col_li, lane, regex).with_policy(args.env.policy);
+    let ctx = EvalCtx::with_regex(col_li, lane, regex)
+      .with_now_opt(args.env.now_micros)
+      .with_policy(args.env.policy);
     return eval_row(&ir, expr, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
@@ -706,7 +722,9 @@ fn eval_subtree<'a, P: SysViewHostSpi>(
 ) -> Result<OwnedDatum> {
   if !subtree_has_sys(&plan.expr, expr) {
     let ir: ExprIr<'a> = plan.expr;
-    let ctx = EvalCtx::new(col_li, lane).with_policy(args.env.policy);
+    let ctx = EvalCtx::new(col_li, lane)
+      .with_now_opt(args.env.now_micros)
+      .with_policy(args.env.policy);
     return eval_row(&ir, expr, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
@@ -908,7 +926,9 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
       Some(&scratch.literal_li),
     )?
   {
-    let ctx = EvalCtx::new(&[], &[]).with_policy(args.env.policy);
+    let ctx = EvalCtx::new(&[], &[])
+      .with_now_opt(args.env.now_micros)
+      .with_policy(args.env.policy);
     return cast_datum(inner.as_datum(), *to, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
@@ -958,7 +978,9 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     lane_owned.iter().map(OwnedDatum::as_datum).collect();
   if !meta.has_sys {
     let ir: ExprIr<'a> = plan.expr;
-    let ctx = EvalCtx::with_regex(col_li, &lane, &scratch.regex).with_policy(args.env.policy);
+    let ctx = EvalCtx::with_regex(col_li, &lane, &scratch.regex)
+      .with_now_opt(args.env.now_micros)
+      .with_policy(args.env.policy);
     return eval_row(&ir, expr, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
@@ -1086,7 +1108,9 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
 ) -> Result<OwnedDatum> {
   let ir = plan.expr;
   if !subtree_has_sys(&ir, expr) {
-    let ctx = EvalCtx::new(col_li, lane).with_policy(env.policy);
+    let ctx = EvalCtx::new(col_li, lane)
+      .with_now_opt(env.now_micros)
+      .with_policy(env.policy);
     return eval_row(&ir, expr, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
@@ -1209,7 +1233,9 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
       eval_synth_node(node.clone(), &eval_arg_li, env.policy)
     }
     _ => {
-      let ctx = EvalCtx::new(col_li, lane).with_policy(env.policy);
+      let ctx = EvalCtx::new(col_li, lane)
+        .with_now_opt(env.now_micros)
+        .with_policy(env.policy);
       eval_row(&ir, expr, &ctx)
         .map(OwnedDatum::from)
         .map_err(Error::Expr)
@@ -1412,6 +1438,7 @@ pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi>(
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
+      now_micros: Some(ctx.now_micros),
     };
     eval_expr_with_env(&plan_ref, expr, row, slot, scratch, env)
   })

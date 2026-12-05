@@ -288,3 +288,22 @@ fn collate_and_at_time_zone() {
     Expr::AtTimeZone { zone: None, .. }
   ));
 }
+
+#[test]
+fn substring_for_count_starts_at_the_first_character() {
+  let (arena, id) = expr("substring('abcdef' for 3)");
+  let Expr::Func { arg_li, .. } = arena.expr(id) else {
+    panic!("expected a function call");
+  };
+  let arg_li = arena.list_slice(*arg_li);
+  assert_eq!(arg_li.len(), 3, "substring needs value, start and count");
+}
+
+#[test]
+fn substring_from_for_parses() {
+  let (arena, id) = expr("substring('abcdef' from 2 for 3)");
+  let Expr::Func { arg_li, .. } = arena.expr(id) else {
+    panic!("expected a function call");
+  };
+  assert_eq!(arena.list_slice(*arg_li).len(), 3);
+}

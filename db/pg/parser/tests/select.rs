@@ -294,3 +294,24 @@ fn syntax_errors_have_pg_positions() {
   let error = parse("SELECT * FROM t WHERE").unwrap_err();
   assert!(error.message.contains("end of input"));
 }
+
+#[test]
+fn order_by_expression_keeps_desc_direction() {
+  let parsed = parse(
+    "SELECT 1 ORDER BY ts_rank(a, b) - extract(epoch from now())::float * 0.0000001 DESC, id DESC",
+  )
+  .unwrap();
+  let stmt = parsed.stmt(parsed.stmt_li[0]).as_select().unwrap();
+  let dir_li: Vec<SortDir> = parsed
+    .arena
+    .list_slice(stmt.order_li)
+    .iter()
+    .map(|&node_id| {
+      let Node::OrderBy(item) = parsed.arena.node(node_id) else {
+        panic!("expected ORDER BY item");
+      };
+      item.dir
+    })
+    .collect();
+  assert_eq!(dir_li, vec![SortDir::Desc, SortDir::Desc]);
+}

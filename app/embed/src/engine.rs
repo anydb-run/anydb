@@ -535,6 +535,35 @@ impl CatalogDirectory {
     Some(table)
   }
 
+  /// Renames one table in place, keeping its identifier and indexes.
+  ///
+  /// `None` means the source name is not registered; callers reject a
+  /// destination that already exists before calling this method.
+  pub fn rename_table(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+    new_name: &str,
+  ) -> Option<EmbedTable> {
+    let mut table =
+      self
+        .table_by_name
+        .remove(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))?;
+    table.meta.name = LocalHipStr::from(new_name);
+    let table_id = table.meta.table_id;
+    self.table_id_index.insert(
+      (tenant_id, db_id, table_id),
+      (schema_id, LocalHipStr::from(new_name)),
+    );
+    self.table_by_name.insert(
+      (tenant_id, db_id, schema_id, LocalHipStr::from(new_name)),
+      table.clone(),
+    );
+    Some(table)
+  }
+
   /// Registers or replaces a view / materialized view.
   pub fn insert_view(
     &mut self,

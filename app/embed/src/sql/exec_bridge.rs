@@ -1407,6 +1407,7 @@ fn make_leaf_fn(
         let env = EvalEnv {
           host: sys_host.as_deref(),
           policy: dialect_policy::<PgDialect>(),
+          now_micros: Some(anydb_base::now_us()),
         };
         let mut eval_arg_li = Vec::with_capacity(arg_li.len());
         for expr in arg_li {
@@ -1883,6 +1884,7 @@ fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
     let env = EvalEnv {
       host: cfg.sys_host.as_deref(),
       policy: dialect_policy::<PgDialect>(),
+      now_micros: Some(anydb_base::now_us()),
     };
     extract_sys_attrelid(&plan_ref, cfg.scan_id, cfg.scan.filter, &eval_slot, env)
   } else {

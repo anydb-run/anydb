@@ -24,7 +24,7 @@ use anydb_parser::{
 use anydb_partition::{BoundValue, PartBound, PartValue, PartitionStrategy};
 use anydb_pg_binder::{bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr};
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_DUPLICATE_DATABASE, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  PgDiag, SQLSTATE_DUPLICATE_DATABASE, SQLSTATE_DUPLICATE_TABLE, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION,
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_OBJECT_IN_USE, SQLSTATE_SYNTAX_ERROR,
   SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION,
@@ -2447,6 +2447,11 @@ fn exec_alter_table(
         return alter_table_set_schema(engine, auth, schema_id, &table_name, dest);
       }
     }
+    if action.kind == AlterActionKind::Rename
+      && let Some(new_name) = rename_to_target(action.span.slice(sql))
+    {
+      return alter_table_rename(engine, auth, schema_id, &table_name, &new_name);
+    }
   }
   let (schema_lookup, enum_lookup) = {
     let dir = engine.dir.borrow();
@@ -2520,6 +2525,49 @@ fn exec_alter_table(
           embed.meta.rls = true;
         }
       }
+      AlterActionKind::AlterColumn => {
+        let col_name = node_list_name(arena, action.name).unwrap_or_default();
+        if col_name.is_empty() {
+          continue;
+        }
+        let Some(col) = embed
+          .meta
+          .column_li
+          .iter_mut()
+          .find(|col| col.name.as_str().eq_ignore_ascii_case(&col_name))
+        else {
+          continue;
+        };
+        if let Some(pos) = lower.find("set default") {
+          let default_sql = text
+            .get(pos + "set default".len()..)
+            .unwrap_or_default()
+            .trim();
+          col.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
+        } else if lower.contains("drop default") {
+          col.default_val = None;
+        }
+        if lower.contains("set not null") {
+          col.not_null = true;
+        } else if lower.contains("drop not null") {
+          col.not_null = false;
+        }
+        // `SET DATA TYPE` / `TYPE` changes the declared type of the column.
+        let type_start = lower
+          .find("set data type")
+          .map(|pos| pos + "set data type".len())
+          .or_else(|| lower.find(" type ").map(|pos| pos + " type ".len()));
+        if let Some(start) = type_start {
+          let rest = text.get(start..).unwrap_or_default().trim();
+          let type_src = rest
+            .split_once(" using ")
+            .map_or(rest, |(head, _)| head)
+            .trim();
+          let (ty, elem) = resolve_type_and_elem(type_src);
+          col.pg_type = ty;
+          col.elem_type = elem;
+        }
+      }
       AlterActionKind::AddColumn => {
         let next_col_id = ColId::new(
           embed
@@ -2564,6 +2612,11 @@ fn exec_alter_table(
           }
           meta.enum_type_oid = enum_type_oid;
           meta.not_null = lower.contains("not null");
+          // Column constraints of the new definition carry the default and
+          // nullability that later inserts depend on.
+          if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
+            apply_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta);
+          }
           embed.meta.column_li.push(meta);
         }
       }
@@ -2626,14 +2679,8 @@ fn exec_alter_table(
           .constraint_li
           .retain(|c| !c.name.as_str().eq_ignore_ascii_case(&cname));
       }
-      AlterActionKind::Rename if lower.contains("rename column") => {
-        let part_li: Vec<&str> = lower.split_whitespace().collect();
-        if let Some(pos) = part_li.iter().position(|w| *w == "to")
-          && pos >= 1
-          && let Some(new_n) = part_li.get(pos + 1)
-        {
-          let old_n = clean_ident(part_li[pos - 1]);
-          let new_n = clean_ident(new_n);
+      AlterActionKind::Rename => {
+        if let Some((old_n, new_n)) = rename_column_target(text) {
           for col in &mut embed.meta.column_li {
             if col.name.as_str().eq_ignore_ascii_case(&old_n) {
               col.name = LocalHipStr::from(new_n.as_str());
@@ -2710,6 +2757,99 @@ fn exec_alter_table(
     }
     embed.meta.table_version = embed.meta.table_version.saturating_add(1);
   }
+  Ok(())
+}
+
+/// Applies `DEFAULT` and nullability constraints of one column definition.
+fn apply_column_constraint_li(
+  arena: &AstArena<'_>,
+  constraint_li: NodeList,
+  sql: &str,
+  meta: &mut ColumnMeta,
+) {
+  for constraint_id in arena.list_slice(constraint_li) {
+    let Node::Constraint { node, .. } = arena.node(*constraint_id) else {
+      continue;
+    };
+    match node {
+      Constraint::NotNull => meta.not_null = true,
+      Constraint::Null => meta.not_null = false,
+      Constraint::Default(expr) => {
+        let default_sql = arena.expr(*expr).span().slice(sql);
+        meta.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
+      }
+      Constraint::Generated { expr, stored } => {
+        meta.attgenerated = match stored {
+          Some(false) => GeneratedKind::Virtual,
+          _ => GeneratedKind::Stored,
+        };
+        let gen_sql = arena.expr(*expr).span().slice(sql);
+        meta.default_val = Some(OwnedDatum::Text(LocalHipStr::from(gen_sql)));
+      }
+      _ => {}
+    }
+  }
+}
+
+/// Extracts `(old, new)` from `RENAME [COLUMN] old TO new`.
+fn rename_column_target(text: &str) -> Option<(String, String)> {
+  let part_li: Vec<&str> = text.split_whitespace().collect();
+  let (old_idx, to_idx) = match part_li.as_slice() {
+    [kw, _, to, _] if kw.eq_ignore_ascii_case("rename") && to.eq_ignore_ascii_case("to") => (1, 2),
+    [kw, column, _, to, _]
+      if kw.eq_ignore_ascii_case("rename")
+        && column.eq_ignore_ascii_case("column")
+        && to.eq_ignore_ascii_case("to") =>
+    {
+      (2, 3)
+    }
+    _ => return None,
+  };
+  let old_name = clean_ident(part_li.get(old_idx)?);
+  let new_name = clean_ident(part_li.get(to_idx + 1)?);
+  (!old_name.is_empty() && !new_name.is_empty()).then_some((old_name, new_name))
+}
+
+/// Extracts the destination name of `RENAME TO`, ignoring `RENAME COLUMN`.
+fn rename_to_target(text: &str) -> Option<String> {
+  let mut part_li = text.split_whitespace();
+  if !part_li.next()?.eq_ignore_ascii_case("rename") || !part_li.next()?.eq_ignore_ascii_case("to")
+  {
+    return None;
+  }
+  let name = clean_ident(&part_li.collect::<Vec<_>>().join(" "));
+  (!name.is_empty()).then_some(name)
+}
+
+/// Renames one table while keeping its identifier, indexes and constraints.
+fn alter_table_rename(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  schema_id: SchemaId,
+  table_name: &str,
+  new_name: &str,
+) -> PgResult<()> {
+  if new_name == table_name {
+    return Ok(());
+  }
+  let mut dir = engine.dir.borrow_mut();
+  if dir
+    .table_in(auth.tenant_id, auth.db_id, schema_id, new_name)
+    .is_some()
+  {
+    return Err(PgDiag::new(
+      SQLSTATE_DUPLICATE_TABLE,
+      format!("relation \"{new_name}\" already exists"),
+    ));
+  }
+  dir
+    .rename_table(auth.tenant_id, auth.db_id, schema_id, table_name, new_name)
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation \"{table_name}\" does not exist"),
+      )
+    })?;
   Ok(())
 }
 

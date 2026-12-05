@@ -841,6 +841,7 @@ impl PlSessionHost {
         let env = EvalEnv {
           host: Some(host.as_ref()),
           policy: dialect_policy::<anydb_sql_dialect::PgDialect>(),
+          now_micros: Some(anydb_base::now_us()),
         };
         return eval_expr_with_env(plan, expr, row, slot, &mut scratch, env)
           .map_err(|err| PlError::raise("22000", err.to_string()));

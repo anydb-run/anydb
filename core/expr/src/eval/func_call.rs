@@ -118,6 +118,13 @@ pub(crate) fn call<'a>(
     FuncId::ToChar => string::to_char(arg(arg_li, 0, id)?, arg_li.get(1).copied(), ctx),
     FuncId::ToHex => string::to_hex(arg(arg_li, 0, id)?, ctx),
     FuncId::Decode => string::decode(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::Encode => string::encode(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::ConvertTo => string::convert_to(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::ConvertFrom => string::convert_from(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::Sha224 => string::sha224(arg(arg_li, 0, id)?, ctx),
+    FuncId::Sha256 => string::sha256(arg(arg_li, 0, id)?, ctx),
+    FuncId::Sha384 => string::sha384(arg(arg_li, 0, id)?, ctx),
+    FuncId::Sha512 => string::sha512(arg(arg_li, 0, id)?, ctx),
     FuncId::RegexpLike => string::regexp_like(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,

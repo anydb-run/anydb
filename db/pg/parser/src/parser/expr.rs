@@ -11,7 +11,7 @@ use crate::{
   ast::{Expr, ExprAstId, Ident, Literal, Node, NodeId, NodeList, UnaryOp, WhenClause},
   error::{ErrorKind, Result},
   keyword::{KeywordInfo, word},
-  token::{StrKind, Tag, TokenKind},
+  token::{NumKind, StrKind, Tag, TokenKind},
 };
 
 impl<'a> Parser<'a> {
@@ -1151,6 +1151,18 @@ impl<'a> Parser<'a> {
           if self.eat_kw(word::FOR)? {
             arg_li.push(self.parse_expr()?.node());
           }
+        } else if self.eat_kw(word::FOR)? {
+          // `substring(string FOR count)` starts at the first character.
+          let span = self.cur.span;
+          let one = self.arena.push_expr(Expr::Literal {
+            lit: Literal::Number {
+              text: "1",
+              kind: NumKind::Int,
+            },
+            span,
+          });
+          arg_li.push(one.node());
+          arg_li.push(self.parse_expr()?.node());
         } else {
           while self.eat_tag(Tag::Comma)? {
             arg_li.push(self.parse_expr()?.node());

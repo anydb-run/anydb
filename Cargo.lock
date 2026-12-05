@@ -338,6 +338,7 @@ dependencies = [
  "phf",
  "proptest",
  "regex",
+ "sha2",
  "smallvec",
  "sonic-rs",
  "strum",

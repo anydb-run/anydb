@@ -2,12 +2,17 @@
 //! constraints, pessimistic row locking, triggers, partition routing & GIN sync.
 
 use core::{
-  cell::RefCell, cmp::Ordering, fmt::Write as _, ops::Range, slice::from_ref, str::from_utf8,
+  cell::RefCell,
+  cmp::Ordering,
+  fmt::Write as _,
+  ops::Range,
+  slice::from_ref,
+  str::{FromStr, from_utf8},
 };
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{ColId, OwnedDatum, PgArray, PgArrayBuilder, SqlType, TableId};
+use anydb_base::{ColId, OwnedDatum, PgArray, PgArrayBuilder, PgNumeric, SqlType, TableId};
 use anydb_catalog::{ColumnMeta, ConstraintKind, GeneratedKind, TableMeta};
 use anydb_exec::{
   DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, copy_to_text_row_li,
@@ -376,6 +381,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     let env = EvalEnv {
       host: sys_host,
       policy: dialect_policy::<PgDialect>(),
+      now_micros: Some(anydb_base::now_us()),
     };
     for chunk in expr_li.chunks(width) {
       let mut row = Vec::with_capacity(chunk.len());
@@ -1203,6 +1209,7 @@ async fn lock_and_refresh_dml_row(
     let eval_env = EvalEnv {
       host: sys_host,
       policy: dialect_policy::<PgDialect>(),
+      now_micros: Some(anydb_base::now_us()),
     };
     if !predicate_holds_env(plan_ref, filter, &fresh_eval, slot, eval_env).map_err(exec_diag)? {
       return Ok(None);
@@ -1353,6 +1360,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       let eval_env = EvalEnv {
         host: sys_host,
         policy: dialect_policy::<PgDialect>(),
+        now_micros: Some(anydb_base::now_us()),
       };
       if let Some(filter) = update.filter
         && !predicate_holds_env(plan_ref, filter, &eval_row, slot, eval_env).map_err(exec_diag)?
@@ -1687,6 +1695,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
       let eval_env = EvalEnv {
         host: sys_host,
         policy: dialect_policy::<PgDialect>(),
+        now_micros: Some(anydb_base::now_us()),
       };
       if let Some(filter) = delete.filter
         && !predicate_holds_env(plan_ref, filter, &eval_row, slot, eval_env).map_err(exec_diag)?
@@ -2815,6 +2824,7 @@ fn returning_row(args: ReturningRowArgs<'_>) -> PgResult<DataRow> {
   let eval_env = EvalEnv {
     host: sys_host,
     policy: dialect_policy::<PgDialect>(),
+    now_micros: Some(anydb_base::now_us()),
   };
   let mut out = Vec::with_capacity(expr_li.len());
   for expr in expr_li {
@@ -2998,6 +3008,35 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
   }
   if col.pg_type.is_integer() {
     return coerce_integer_datum(col.pg_type, value);
+  }
+  if matches!(col.pg_type, SqlType::Numeric | SqlType::Money) {
+    if matches!(&value, OwnedDatum::Numeric(_)) {
+      return Ok(value);
+    }
+    let numeric = match &value {
+      OwnedDatum::Int1(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
+      OwnedDatum::Int2(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
+      OwnedDatum::Int4(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
+      OwnedDatum::Int8(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
+      OwnedDatum::Int128(v) => Some(OwnedDatum::Numeric(PgNumeric::small(*v, 0))),
+      OwnedDatum::Uint1(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
+      OwnedDatum::Uint2(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
+      OwnedDatum::Uint4(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
+      OwnedDatum::Uint8(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
+      OwnedDatum::Uint128(v) => i128::try_from(*v)
+        .ok()
+        .map(|coef| OwnedDatum::Numeric(PgNumeric::small(coef, 0))),
+      OwnedDatum::Float4(v) => PgNumeric::from_str(&v.to_string())
+        .ok()
+        .map(OwnedDatum::Numeric),
+      OwnedDatum::Float8(v) => PgNumeric::from_str(&v.to_string())
+        .ok()
+        .map(OwnedDatum::Numeric),
+      _ => None,
+    };
+    if let Some(numeric) = numeric {
+      return Ok(numeric);
+    }
   }
   if let OwnedDatum::Text(text) = &value
     && !matches!(

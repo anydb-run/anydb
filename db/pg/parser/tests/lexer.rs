@@ -227,3 +227,12 @@ fn numeric_junk_is_rejected() {
     assert!(error.message.contains(message), "{}", error.message);
   }
 }
+
+#[test]
+fn for_is_a_keyword_inside_substring() {
+  let token_li = lex("substring('a' for 3)");
+  assert!(token_li.iter().any(|token| matches!(
+    &token.kind,
+    TokenKind::Keyword { text: "for", info } if info.category == KeywordCategory::Reserved
+  )));
+}

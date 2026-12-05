@@ -247,6 +247,15 @@ impl<'a> EvalCtx<'a> {
     }
   }
 
+  /// Freezes the statement timestamp when the caller supplies one.
+  #[must_use]
+  pub fn with_now_opt(self, now_micros: Option<i64>) -> Self {
+    if let Some(ts) = now_micros {
+      self.now_micros.set(Some(ts));
+    }
+    self
+  }
+
   /// Installs the dialect expression policy.
   #[must_use]
   pub const fn with_policy(mut self, policy: EvalPolicy) -> Self {

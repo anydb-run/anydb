@@ -5,7 +5,7 @@
 //! partition routing + GIN maintenance, and DDL mutates `EngineCtx` catalog
 //! while invalidating cached snapshots and plans via `catalog_epoch`.
 
-use anydb_parser::{CreateObject, Node};
+use anydb_parser::{CreateObject, Node, NodeId};
 mod ddl;
 pub(crate) mod dml;
 pub(crate) mod exec_bridge;
@@ -29,7 +29,7 @@ use anydb_fts::{
   notify::{Notification, NotifyBuffer},
   rls::Cmd as RlsCmd,
 };
-use anydb_parser::{Expr, Stmt, parse};
+use anydb_parser::{Expr, Parsed, Stmt, StmtId, WithClause, parse};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
   OidMap, PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -308,6 +308,10 @@ pub struct QueryOutcome {
 
 /// SQLSTATE reported when a `COPY` input stream cannot be decoded.
 const SQLSTATE_BAD_COPY: &str = "22P04";
+/// SQLSTATE reported when `DECLARE` reuses an open cursor name.
+const SQLSTATE_DUPLICATE_CURSOR: &str = "42P03";
+/// SQLSTATE reported when `FETCH` or `CLOSE` names an unknown cursor.
+const SQLSTATE_INVALID_CURSOR_NAME: &str = "34000";
 
 /// One decoded `COPY FROM STDIN` field: `None` is SQL NULL.
 type CopyCell = Option<Vec<u8>>;
@@ -324,6 +328,104 @@ struct CopyInState {
   buf: Vec<u8>,
 }
 
+/// One materialized SQL cursor opened by `DECLARE`.
+///
+/// Rows are encoded with the text format at declaration time; `FETCH` copies
+/// the requested slice back into the statement output.
+struct SqlCursor {
+  /// Column names of the cursor query.
+  col_name_li: Vec<String>,
+  /// Column types of the cursor query.
+  col_ty_li: Vec<SqlType>,
+  /// Text-encoded result cells.
+  cell_li: Vec<Option<Vec<u8>>>,
+  /// Cells per row.
+  col_cnt: usize,
+  /// Row count materialized at declaration time.
+  row_cnt: usize,
+  /// Index of the next row returned by `FETCH NEXT`.
+  pos: usize,
+}
+
+/// Direction and row count of one `FETCH` or `MOVE`.
+#[derive(Debug, Clone, Copy)]
+enum FetchDir {
+  /// One row after the current position.
+  Next,
+  /// One row before the current position.
+  Prior,
+  /// First row.
+  First,
+  /// Last row.
+  Last,
+  /// Every remaining row.
+  All,
+  /// `FORWARD [count]`; `None` means one row.
+  Forward(Option<usize>),
+  /// `BACKWARD [count]`; `None` means one row.
+  Backward(Option<usize>),
+}
+
+impl SqlCursor {
+  /// Advances the cursor and returns the `[start, end)` row range to emit.
+  fn range_of(&mut self, dir: FetchDir) -> (usize, usize) {
+    let total = self.row_cnt;
+    match dir {
+      FetchDir::Next => {
+        let start = self.pos.min(total);
+        let end = (start + 1).min(total);
+        self.pos = end;
+        (start, end)
+      }
+      FetchDir::Prior => self.step_back(1),
+      FetchDir::First => {
+        if total == 0 {
+          self.pos = 0;
+          (0, 0)
+        } else {
+          self.pos = 1;
+          (0, 1)
+        }
+      }
+      FetchDir::Last => {
+        if total == 0 {
+          (0, 0)
+        } else {
+          self.pos = total;
+          (total - 1, total)
+        }
+      }
+      FetchDir::All => {
+        let start = self.pos.min(total);
+        self.pos = total;
+        (start, total)
+      }
+      FetchDir::Forward(None) => {
+        let start = self.pos.min(total);
+        let end = (start + 1).min(total);
+        self.pos = end;
+        (start, end)
+      }
+      FetchDir::Forward(Some(count)) => {
+        let start = self.pos.min(total);
+        let end = start.saturating_add(count).min(total);
+        self.pos = end;
+        (start, end)
+      }
+      FetchDir::Backward(None) => self.step_back(1),
+      FetchDir::Backward(Some(count)) => self.step_back(count),
+    }
+  }
+
+  /// Moves back up to `count` rows and returns the rows crossed.
+  fn step_back(&mut self, count: usize) -> (usize, usize) {
+    let end = self.pos;
+    let start = end.saturating_sub(count);
+    self.pos = start;
+    (start, end)
+  }
+}
+
 /// Embedded executor bound to one authenticated session.
 pub struct EmbedSqlSession {
   engine: Rc<EngineCtx>,
@@ -335,6 +437,7 @@ pub struct EmbedSqlSession {
   guc: HashMap<String, String>,
   prepared: HashMap<String, Prepared>,
   portal: HashMap<String, Portal>,
+  cursor: HashMap<String, SqlCursor>,
   epoch: u64,
   cached_epoch: u64,
   cached_catalog: Option<Rc<EmbedCatalog>>,
@@ -396,6 +499,26 @@ struct DispatchReq<'a> {
   result_fmt_li: &'a [FormatCode],
 }
 
+/// One data-modifying CTE statement plus its execution budget.
+struct CteDmlReq<'a> {
+  text: &'a str,
+  budget: TimeoutBudget,
+  abort: &'a AbortToken,
+  max_row: Option<usize>,
+  param_li: Vec<OwnedDatum>,
+  result_fmt_li: &'a [FormatCode],
+}
+
+/// Materialized result of one modifying CTE.
+struct CteOutput<'a> {
+  col_name_li: &'a [String],
+  col_ty_li: &'a [SqlType],
+  buf: &'a [u8],
+  span_li: &'a [(u32, u32)],
+  row_cnt: usize,
+  col_cnt: usize,
+}
+
 impl EmbedSqlSession {
   /// Opens a session for one authenticated login.
   #[must_use]
@@ -415,6 +538,7 @@ impl EmbedSqlSession {
       guc: HashMap::new(),
       prepared: HashMap::new(),
       portal: HashMap::new(),
+      cursor: HashMap::new(),
       epoch: 1,
       cached_epoch: 0,
       cached_catalog: None,
@@ -796,6 +920,34 @@ impl EmbedSqlSession {
       if starts_with_kw(text, "RELEASE") {
         return pinned(|| self.exec_release(text)).await;
       }
+      if starts_with_kw(text, "DECLARE") {
+        return pinned(|| self.exec_declare(text, budget, abort)).await;
+      }
+      if starts_with_kw(text, "FETCH") {
+        return self.exec_fetch(text, false);
+      }
+      if starts_with_kw(text, "MOVE") {
+        return self.exec_fetch(text, true);
+      }
+      if starts_with_kw(text, "CLOSE") {
+        return self.exec_close(text);
+      }
+
+      if starts_with_kw(text, "WITH")
+        && pinned(|| {
+          self.exec_cte_dml(CteDmlReq {
+            text,
+            budget,
+            abort,
+            max_row,
+            param_li: param_li.clone(),
+            result_fmt_li,
+          })
+        })
+        .await?
+      {
+        return Ok(());
+      }
 
       if is_tier2_candidate(text) {
         match pinned(|| self.exec_tier2(text, budget)).await {
@@ -1164,6 +1316,8 @@ impl EmbedSqlSession {
 
   async fn exec_commit(&mut self) -> PgResult<()> {
     self.txn_start = None;
+    // Non-holdable cursors close when their transaction ends.
+    self.cursor.clear();
     self
       .engine
       .advisory
@@ -1199,6 +1353,8 @@ impl EmbedSqlSession {
 
   async fn exec_rollback(&mut self) -> PgResult<()> {
     self.txn_start = None;
+    // Non-holdable cursors close when their transaction ends.
+    self.cursor.clear();
     self
       .engine
       .advisory
@@ -1217,6 +1373,132 @@ impl EmbedSqlSession {
     self.notify_buf.rollback();
     self.txn_state = TxnState::Idle;
     self.out_tag = String::from("ROLLBACK");
+    Ok(())
+  }
+
+  /// Materializes `DECLARE ... CURSOR FOR <query>` into the statement output.
+  async fn exec_declare(
+    &mut self,
+    text: &str,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    let (name, query) = parse_declare(text)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "syntax error in DECLARE CURSOR"))?;
+    if find_keyword(text, "WITH HOLD", 0).is_some() {
+      return Err(PgDiag::new(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "holdable cursors are not supported",
+      ));
+    }
+    if self.txn_state != TxnState::InTxn {
+      return Err(PgDiag::new(
+        SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
+        "DECLARE CURSOR can only be used in transaction blocks",
+      ));
+    }
+    if self.cursor.contains_key(&name) {
+      return Err(PgDiag::new(
+        SQLSTATE_DUPLICATE_CURSOR,
+        format!("cursor \"{name}\" already exists"),
+      ));
+    }
+    self
+      .exec_planned(DispatchReq {
+        sql: query,
+        budget,
+        abort,
+        max_row: None,
+        param_li: Vec::new(),
+        result_fmt_li: &[],
+      })
+      .await?;
+    let col_cnt = self.out_flat_col_cnt;
+    let cell_li = self
+      .out_flat_span_li
+      .iter()
+      .map(|&(pos, len)| {
+        (pos != FLAT_NULL_START).then(|| {
+          let start = pos as usize;
+          self.out_flat_buf[start..start + len as usize].to_vec()
+        })
+      })
+      .collect();
+    let cursor = SqlCursor {
+      col_name_li: take(&mut self.col_name_li),
+      col_ty_li: take(&mut self.col_ty_li),
+      cell_li,
+      col_cnt,
+      row_cnt: self.out_flat_row_cnt,
+      pos: 0,
+    };
+    // The query result belongs to the cursor, not to the DECLARE response.
+    self.reset_output();
+    self.cursor.insert(name, cursor);
+    self.out_tag = String::from("DECLARE CURSOR");
+    Ok(())
+  }
+
+  /// Serves `FETCH` (or `MOVE`) from one materialized cursor.
+  fn exec_fetch(&mut self, text: &str, move_only: bool) -> PgResult<()> {
+    let (name, dir) = parse_fetch(text)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "syntax error in FETCH"))?;
+    let (col_name_li, col_ty_li, row_li, taken) = {
+      let Some(cursor) = self.cursor.get_mut(&name) else {
+        return Err(PgDiag::new(
+          SQLSTATE_INVALID_CURSOR_NAME,
+          format!("cursor \"{name}\" does not exist"),
+        ));
+      };
+      let (start, end) = cursor.range_of(dir);
+      let row_li = if move_only || cursor.col_cnt == 0 {
+        Vec::new()
+      } else {
+        (start..end)
+          .map(|row| {
+            let base = row * cursor.col_cnt;
+            cursor.cell_li[base..base + cursor.col_cnt].to_vec()
+          })
+          .collect()
+      };
+      (
+        cursor.col_name_li.clone(),
+        cursor.col_ty_li.clone(),
+        row_li,
+        end - start,
+      )
+    };
+    if !move_only {
+      self.col_name_li = col_name_li;
+      self.col_ty_li = col_ty_li;
+      self.col_fmt_li = vec![FormatCode::Text; self.col_ty_li.len()];
+      self.out_row_li = row_li;
+    }
+    let verb = if move_only { "MOVE" } else { "FETCH" };
+    self.out_tag = format!("{verb} {taken}");
+    Ok(())
+  }
+
+  /// Closes one cursor or every cursor of the session.
+  fn exec_close(&mut self, text: &str) -> PgResult<()> {
+    let rest = text
+      .get("CLOSE".len()..)
+      .unwrap_or_default()
+      .trim()
+      .trim_end_matches(';')
+      .trim();
+    if rest.eq_ignore_ascii_case("ALL") {
+      self.cursor.clear();
+    } else {
+      let name = clean_ident(rest);
+      if self.cursor.remove(&name).is_none() {
+        return Err(PgDiag::new(
+          SQLSTATE_INVALID_CURSOR_NAME,
+          format!("cursor \"{name}\" does not exist"),
+        ));
+      }
+    }
+    self.out_tag = String::from("CLOSE CURSOR");
     Ok(())
   }
 
@@ -2108,6 +2390,281 @@ impl EmbedSqlSession {
     }
     Ok(out)
   }
+  /// Executes a statement whose `WITH` clause contains data-modifying CTEs.
+  ///
+  /// Each modifying CTE runs first and its `RETURNING` rows are materialized
+  /// into a `VALUES` CTE, so the remaining statement sees the same rows a
+  /// single PostgreSQL execution would expose. Returns `false` when the
+  /// statement has no data-modifying CTE.
+  async fn exec_cte_dml(&mut self, req: CteDmlReq<'_>) -> PgResult<bool> {
+    let CteDmlReq {
+      text,
+      budget,
+      abort,
+      max_row,
+      param_li,
+      result_fmt_li,
+    } = req;
+    let Ok(parsed) = parse(text) else {
+      return Ok(false);
+    };
+    let [stmt_id] = parsed.stmt_li.as_slice() else {
+      return Ok(false);
+    };
+    let with = stmt_with(parsed.stmt(*stmt_id));
+    let Some(with) = with else {
+      return Ok(false);
+    };
+    let cte_li = parsed.arena.list_slice(with.cte_li);
+    if !cte_li
+      .iter()
+      .any(|&cte_id| cte_is_data_modifying(&parsed, cte_id))
+    {
+      return Ok(false);
+    }
+    let autocommit = self.txn_state != TxnState::InTxn;
+    if autocommit {
+      let txn = pinned(|| self.begin_txn_with(budget, IsolationLevel::ReadCommitted)).await?;
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+      self.txn_state = TxnState::InTxn;
+    }
+    let result = Box::pin(self.run_cte_dml_phases(
+      &parsed,
+      CteDmlReq {
+        text,
+        budget,
+        abort,
+        max_row,
+        param_li,
+        result_fmt_li,
+      },
+    ))
+    .await;
+    if autocommit {
+      let txn = self.txn.take();
+      self.txn_state = TxnState::Idle;
+      match (&result, txn) {
+        (Ok(()), Some(txn)) => {
+          if let Err(err) = self.commit_txn(txn).await {
+            self.gin_discard();
+            self.notify_buf.rollback();
+            return Err(store_diag(err));
+          }
+        }
+        (Err(_), Some(txn)) => {
+          let _ = txn.lock().await.rollback().await;
+          self.gin_discard();
+          self.notify_buf.rollback();
+        }
+        _ => {}
+      }
+    }
+    result.map(|()| true)
+  }
+
+  /// Resolves parameter and output types of a data-modifying CTE statement.
+  ///
+  /// The modifying CTEs are replaced by empty typed `VALUES` relations, which
+  /// lets the binder infer the parameter types of every phase without running
+  /// any data change.
+  async fn cte_dml_describe(
+    &mut self,
+    catalog: &EmbedCatalog,
+    text: &str,
+  ) -> PgResult<Option<(Rc<Vec<u32>>, Rc<Vec<String>>, Rc<Vec<SqlType>>)>> {
+    let Ok(parsed) = parse(text) else {
+      return Ok(None);
+    };
+    let [stmt_id] = parsed.stmt_li.as_slice() else {
+      return Ok(None);
+    };
+    let Some(with) = stmt_with(parsed.stmt(*stmt_id)) else {
+      return Ok(None);
+    };
+    let cte_li = parsed.arena.list_slice(with.cte_li);
+    if !cte_li
+      .iter()
+      .any(|&cte_id| cte_is_data_modifying(&parsed, cte_id))
+    {
+      return Ok(None);
+    }
+    let mut def_li: Vec<String> = Vec::new();
+    let mut replacement_li: Vec<(usize, usize, String)> = Vec::new();
+    let mut inferred: Vec<u32> = Vec::new();
+    for &cte_id in cte_li {
+      let Node::Cte(cte) = parsed.arena.node(cte_id) else {
+        continue;
+      };
+      if !cte_is_data_modifying(&parsed, cte_id) {
+        def_li.push(cte.span.slice(text).to_owned());
+        continue;
+      }
+      if !data_modifying_returns(&parsed, cte.query) {
+        return Err(PgDiag::new(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "data-modifying CTE without RETURNING",
+        ));
+      }
+      let Some(span) = data_modifying_span(&parsed, cte.query) else {
+        return Ok(None);
+      };
+      let query = span.slice(text);
+      let standalone = if def_li.is_empty() {
+        query.to_owned()
+      } else {
+        format!("WITH {} {}", def_li.join(", "), query)
+      };
+      let entry = self.bind_cached(catalog, &standalone)?;
+      merge_param_oid_into(&mut inferred, &entry.inferred_param_li);
+      let def = cte_types_def(cte.name.as_str(), &entry.col_name_li, &entry.col_ty_li);
+      def_li.push(def.clone());
+      replacement_li.push((cte.span.start() as usize, cte.span.end() as usize, def));
+    }
+    replacement_li.sort_by_key(|(start, ..)| *start);
+    let rewritten = splice_replace(text, &replacement_li);
+    let entry = self.bind_cached(catalog, &rewritten)?;
+    merge_param_oid_into(&mut inferred, &entry.inferred_param_li);
+    Ok(Some((
+      Rc::new(inferred),
+      Rc::clone(&entry.col_name_li),
+      Rc::clone(&entry.col_ty_li),
+    )))
+  }
+
+  /// Runs the two phases of [`Self::exec_cte_dml`] inside one transaction.
+  async fn run_cte_dml_phases(
+    &mut self,
+    parsed: &anydb_parser::Parsed<'_>,
+    req: CteDmlReq<'_>,
+  ) -> PgResult<()> {
+    let CteDmlReq {
+      text,
+      budget,
+      abort,
+      max_row,
+      param_li,
+      result_fmt_li,
+    } = req;
+    let cte_li = stmt_with(parsed.stmt(parsed.stmt_li[0]))
+      .map(|with| parsed.arena.list_slice(with.cte_li))
+      .unwrap_or_default();
+    let mut def_li: Vec<String> = Vec::new();
+    let mut replacement_li: Vec<(usize, usize, String)> = Vec::new();
+    for &cte_id in cte_li {
+      let Node::Cte(cte) = parsed.arena.node(cte_id) else {
+        continue;
+      };
+      if !cte_is_data_modifying(parsed, cte_id) {
+        def_li.push(cte.span.slice(text).to_owned());
+        continue;
+      }
+      if !data_modifying_returns(parsed, cte.query) {
+        return Err(PgDiag::new(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "data-modifying CTE without RETURNING",
+        ));
+      }
+      let Some(span) = data_modifying_span(parsed, cte.query) else {
+        return Err(PgDiag::new(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "data-modifying CTE statement",
+        ));
+      };
+      let query = span.slice(text);
+      let standalone = if def_li.is_empty() {
+        query.to_owned()
+      } else {
+        let mut sql = String::with_capacity(text.len());
+        sql.push_str("WITH ");
+        sql.push_str(&def_li.join(", "));
+        sql.push(' ');
+        sql.push_str(query);
+        sql
+      };
+      self.reset_output();
+      self
+        .exec_planned(DispatchReq {
+          sql: &standalone,
+          budget,
+          abort,
+          max_row: None,
+          param_li: param_li.clone(),
+          result_fmt_li: &[],
+        })
+        .await?;
+      let def = cte_values_def(
+        cte.name.as_str(),
+        CteOutput {
+          col_name_li: &self.col_name_li,
+          col_ty_li: &self.col_ty_li,
+          buf: &self.out_flat_buf,
+          span_li: &self.out_flat_span_li,
+          row_cnt: self.out_flat_row_cnt,
+          col_cnt: self.out_flat_col_cnt,
+        },
+      );
+      self.reset_output();
+      def_li.push(def.clone());
+      replacement_li.push((cte.span.start() as usize, cte.span.end() as usize, def));
+    }
+    replacement_li.sort_by_key(|(start, ..)| *start);
+    let rewritten = splice_replace(text, &replacement_li);
+    self.reset_output();
+    self
+      .exec_planned(DispatchReq {
+        sql: &rewritten,
+        budget,
+        abort,
+        max_row,
+        param_li,
+        result_fmt_li,
+      })
+      .await
+  }
+
+  /// Decodes parameters from their declared OIDs when no plan is available.
+  fn decode_param_li_oid(
+    param_oid_li: &[u32],
+    param_fmt_li: &[FormatCode],
+    param_val_li: &[Option<Vec<u8>>],
+  ) -> PgResult<Vec<OwnedDatum>> {
+    let mut out = Vec::with_capacity(param_val_li.len());
+    let mut decode_buf = DecodeBuf::new();
+    for (index, value) in param_val_li.iter().enumerate() {
+      let Some(raw) = value else {
+        out.push(OwnedDatum::Null);
+        continue;
+      };
+      let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
+      let array_elem = OidMap::element_type(Oid::new(raw_oid));
+      let raw_ty = if array_elem.is_some() {
+        SqlType::AnyArray
+      } else {
+        SqlType::from_oid(Oid::new(raw_oid)).unwrap_or(SqlType::Text)
+      };
+      let fmt = param_fmt_li.get(index).copied().unwrap_or(FormatCode::Text);
+      let decoded = if let Some(elem_ty) = array_elem {
+        let arr = match fmt {
+          FormatCode::Binary => decode_pg_array_binary_with(raw, |oid| {
+            SqlType::from_oid(Oid::new(oid)).or(Some(elem_ty))
+          }),
+          FormatCode::Text => decode_pg_array_text(elem_ty, raw),
+        }
+        .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        OwnedDatum::Array(arr)
+      } else {
+        match fmt {
+          FormatCode::Binary => decode_buf
+            .decode_binary(raw_ty, raw)
+            .map(OwnedDatum::from)
+            .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?,
+          FormatCode::Text => datum_from_text(raw_ty, raw),
+        }
+      };
+      out.push(decoded);
+    }
+    Ok(out)
+  }
 }
 
 impl SqlSessionSpi for EmbedSqlSession {
@@ -2238,6 +2795,24 @@ impl SqlSessionSpi for EmbedSqlSession {
       })
     };
     let catalog = self.catalog_snapshot().await?;
+    if let Some((inferred_param_li, col_name_li, col_ty_li)) =
+      self.cte_dml_describe(&catalog, text).await?
+    {
+      let slot = Prepared {
+        trimmed_sql: Rc::from(text),
+        can_fast_exec: false,
+        param_oid_li: merge_param_oid_li(param_oid_li, &inferred_param_li),
+        col_name_li,
+        col_ty_li,
+        cached_plan: None,
+      };
+      if let Some(existing) = self.prepared.get_mut(name) {
+        *existing = slot;
+      } else {
+        self.prepared.insert(name.to_owned(), slot);
+      }
+      return Ok(());
+    }
     let epoch = self.engine.catalog_epoch();
     let (trimmed_sql, col_name_li, col_ty_li, inferred_param_li, can_fast_exec, cached_plan) =
       match self.bind_cached(&catalog, text) {
@@ -2482,11 +3057,20 @@ impl SqlSessionSpi for EmbedSqlSession {
         } else {
           let catalog = self.catalog_snapshot().await?;
           let param_li = if !param_val_li.is_empty() {
-            let plan = match cached_plan {
-              Some(hit) => hit,
-              None => Rc::clone(&self.bind_cached(&catalog, &trimmed_sql)?.plan),
-            };
-            Self::decode_param_li(&plan, &param_oid_li, &param_fmt_li, &param_val_li)?
+            match cached_plan {
+              Some(hit) => {
+                Self::decode_param_li(&hit, &param_oid_li, &param_fmt_li, &param_val_li)?
+              }
+              None => match self.bind_cached(&catalog, &trimmed_sql) {
+                Ok(entry) => {
+                  Self::decode_param_li(&entry.plan, &param_oid_li, &param_fmt_li, &param_val_li)?
+                }
+                // Data-modifying CTEs bind only after their `RETURNING`
+                // columns are materialized, so the declared parameter types
+                // drive the initial decode.
+                Err(_) => Self::decode_param_li_oid(&param_oid_li, &param_fmt_li, &param_val_li)?,
+              },
+            }
           } else {
             Vec::new()
           };
@@ -3406,6 +3990,301 @@ fn failed_txn_diag() -> PgDiag {
     "25P02",
     "current transaction is aborted, commands ignored until end of transaction block",
   )
+}
+
+/// Whether `byte` can appear inside an unquoted SQL identifier.
+fn ident_byte(byte: u8) -> bool {
+  byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+/// Finds a case-insensitive keyword delimited by non-identifier bytes.
+fn find_keyword(text: &str, kw: &str, from: usize) -> Option<usize> {
+  let hay = text.get(from..)?;
+  let lower = hay.to_ascii_lowercase();
+  let needle = kw.to_ascii_lowercase();
+  if needle.is_empty() {
+    return None;
+  }
+  let mut offset = 0;
+  while let Some(rel) = lower.get(offset..)?.find(&needle) {
+    let at = offset + rel;
+    let end = at + needle.len();
+    let before_ok = at == 0 || !ident_byte(hay.as_bytes()[at - 1]);
+    let after_ok = end >= hay.len() || !ident_byte(hay.as_bytes()[end]);
+    if before_ok && after_ok {
+      return Some(from + at);
+    }
+    offset = at + 1;
+  }
+  None
+}
+
+/// Splits `DECLARE <name> ... CURSOR ... FOR <query>` into name and query.
+fn parse_declare(text: &str) -> Option<(String, &str)> {
+  let cursor_pos = find_keyword(text, "CURSOR", 0)?;
+  let head = text.get("DECLARE".len()..cursor_pos)?.trim();
+  let name = clean_ident(head.split_whitespace().next()?);
+  let for_pos = find_keyword(text, "FOR", cursor_pos + "CURSOR".len())?;
+  let query = text.get(for_pos + "FOR".len()..)?.trim();
+  (!name.is_empty() && !query.is_empty()).then_some((name, query))
+}
+
+/// Splits `FETCH [direction] FROM <name>` into name and direction.
+fn parse_fetch(text: &str) -> Option<(String, FetchDir)> {
+  let rest = text
+    .get("FETCH".len()..)?
+    .trim()
+    .trim_end_matches(';')
+    .trim();
+  let from_pos = find_keyword(rest, "FROM", 0).or_else(|| find_keyword(rest, "IN", 0))?;
+  let tail = rest.get(from_pos..)?.trim_start();
+  let name = clean_ident(tail.split_whitespace().nth(1)?);
+  let part_li: Vec<&str> = rest.get(..from_pos)?.split_whitespace().collect();
+  let dir = match part_li.as_slice() {
+    [] => FetchDir::Next,
+    [dir] if dir.eq_ignore_ascii_case("next") => FetchDir::Next,
+    [dir] if dir.eq_ignore_ascii_case("prior") => FetchDir::Prior,
+    [dir] if dir.eq_ignore_ascii_case("first") => FetchDir::First,
+    [dir] if dir.eq_ignore_ascii_case("last") => FetchDir::Last,
+    [dir] if dir.eq_ignore_ascii_case("all") => FetchDir::All,
+    [dir] if dir.eq_ignore_ascii_case("forward") => FetchDir::Forward(None),
+    [dir] if dir.eq_ignore_ascii_case("backward") => FetchDir::Backward(None),
+    [dir, arg] if dir.eq_ignore_ascii_case("forward") => {
+      if arg.eq_ignore_ascii_case("all") {
+        FetchDir::All
+      } else {
+        FetchDir::Forward(Some(arg.parse().ok()?))
+      }
+    }
+    [dir, arg] if dir.eq_ignore_ascii_case("backward") => {
+      if arg.eq_ignore_ascii_case("all") {
+        FetchDir::Backward(Some(usize::MAX))
+      } else {
+        FetchDir::Backward(Some(arg.parse().ok()?))
+      }
+    }
+    [count] => {
+      let count: i64 = count.parse().ok()?;
+      if count >= 0 {
+        FetchDir::Forward(Some(usize::try_from(count).ok()?))
+      } else {
+        FetchDir::Backward(Some(usize::try_from(-count).ok()?))
+      }
+    }
+    _ => return None,
+  };
+  (!name.is_empty()).then_some((name, dir))
+}
+
+/// Borrows the `WITH` clause of a statement that can carry one.
+fn stmt_with<'a>(stmt: &'a Stmt<'_>) -> Option<&'a WithClause> {
+  match stmt {
+    Stmt::Select(select) => select.with.as_ref(),
+    Stmt::Insert(insert) => insert.with.as_ref(),
+    Stmt::Update(update) => update.with.as_ref(),
+    Stmt::Delete(delete) => delete.with.as_ref(),
+    Stmt::Merge(merge) => merge.with.as_ref(),
+    _ => None,
+  }
+}
+
+/// Whether one CTE body modifies data and returns rows.
+fn cte_is_data_modifying(parsed: &Parsed<'_>, cte_id: NodeId) -> bool {
+  let Node::Cte(cte) = parsed.arena.node(cte_id) else {
+    return false;
+  };
+  matches!(
+    parsed.stmt(cte.query),
+    Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
+  )
+}
+
+/// Source span of a data-modifying statement body.
+fn data_modifying_span(parsed: &Parsed<'_>, stmt_id: StmtId) -> Option<anydb_parser::Span> {
+  match parsed.stmt(stmt_id) {
+    Stmt::Insert(insert) => Some(insert.span),
+    Stmt::Update(update) => Some(update.span),
+    Stmt::Delete(delete) => Some(delete.span),
+    Stmt::Merge(merge) => Some(merge.span),
+    _ => None,
+  }
+}
+
+/// Whether a data-modifying statement returns rows to its CTE.
+fn data_modifying_returns(parsed: &Parsed<'_>, stmt_id: StmtId) -> bool {
+  match parsed.stmt(stmt_id) {
+    Stmt::Insert(insert) => !parsed.arena.list_slice(insert.returning_li).is_empty(),
+    Stmt::Update(update) => !parsed.arena.list_slice(update.returning_li).is_empty(),
+    Stmt::Delete(delete) => !parsed.arena.list_slice(delete.returning_li).is_empty(),
+    Stmt::Merge(merge) => !parsed.arena.list_slice(merge.returning_li).is_empty(),
+    _ => false,
+  }
+}
+
+/// Quotes one identifier for a synthesized `VALUES` CTE.
+fn quote_ident(name: &str) -> String {
+  let mut out = String::with_capacity(name.len() + 2);
+  out.push('"');
+  for ch in name.chars() {
+    if ch == '"' {
+      out.push('"');
+    }
+    out.push(ch);
+  }
+  out.push('"');
+  out
+}
+
+/// Renders one text-encoded cell as a typed SQL literal.
+fn typed_literal(text: &str, ty: SqlType) -> String {
+  let escaped = text.replace('\'', "''");
+  match ty {
+    SqlType::Text
+    | SqlType::Varchar
+    | SqlType::Bpchar
+    | SqlType::Char
+    | SqlType::Name
+    | SqlType::Cstring
+    | SqlType::Unknown
+    | SqlType::AnyArray
+    | SqlType::Any
+    | SqlType::AnyElement
+    | SqlType::AnyNonArray => format!("'{escaped}'"),
+    _ => format!("'{escaped}'::{}", ty.name()),
+  }
+}
+
+/// Builds `name (cols) AS (VALUES ...)` from a materialized CTE result.
+fn cte_values_def(name: &str, out: CteOutput<'_>) -> String {
+  let CteOutput {
+    col_name_li,
+    col_ty_li,
+    buf,
+    span_li,
+    row_cnt,
+    col_cnt,
+  } = out;
+  let mut def = String::with_capacity(64 + row_cnt * col_cnt * 8);
+  def.push_str(name);
+  if !col_name_li.is_empty() {
+    def.push_str(" (");
+    for (idx, col) in col_name_li.iter().enumerate() {
+      if idx > 0 {
+        def.push_str(", ");
+      }
+      let label = if col.is_empty() {
+        "column"
+      } else {
+        col.as_str()
+      };
+      def.push_str(&quote_ident(label));
+    }
+    def.push(')');
+  }
+  def.push_str(" AS (");
+  if row_cnt == 0 || col_cnt == 0 {
+    def.push_str("SELECT ");
+    for col in 0..col_cnt.max(1) {
+      if col > 0 {
+        def.push_str(", ");
+      }
+      if col_cnt == 0 {
+        def.push_str("NULL");
+      } else {
+        let ty = col_ty_li.get(col).copied().unwrap_or(SqlType::Unknown);
+        def.push_str("NULL::");
+        def.push_str(ty.name());
+      }
+    }
+    def.push_str(" WHERE false)");
+    return def;
+  }
+  def.push_str("VALUES ");
+  for row in 0..row_cnt {
+    if row > 0 {
+      def.push_str(", ");
+    }
+    def.push('(');
+    for col in 0..col_cnt {
+      if col > 0 {
+        def.push_str(", ");
+      }
+      let (pos, len) = span_li[row * col_cnt + col];
+      if pos == FLAT_NULL_START {
+        def.push_str("NULL");
+      } else {
+        let start = pos as usize;
+        let text = from_utf8(&buf[start..start + len as usize]).unwrap_or_default();
+        let ty = col_ty_li.get(col).copied().unwrap_or(SqlType::Unknown);
+        def.push_str(&typed_literal(text, ty));
+      }
+    }
+    def.push(')');
+  }
+  def.push(')');
+  def
+}
+
+/// Builds `name (cols) AS (SELECT NULL::type ... WHERE false)` for type probing.
+fn cte_types_def(name: &str, col_name_li: &[String], col_ty_li: &[SqlType]) -> String {
+  let mut def = String::with_capacity(48 + col_ty_li.len() * 12);
+  def.push_str(name);
+  if !col_name_li.is_empty() {
+    def.push_str(" (");
+    for (idx, col) in col_name_li.iter().enumerate() {
+      if idx > 0 {
+        def.push_str(", ");
+      }
+      let label = if col.is_empty() {
+        "column"
+      } else {
+        col.as_str()
+      };
+      def.push_str(&quote_ident(label));
+    }
+    def.push(')');
+  }
+  def.push_str(" AS (SELECT ");
+  for (idx, ty) in col_ty_li.iter().enumerate() {
+    if idx > 0 {
+      def.push_str(", ");
+    }
+    def.push_str("NULL::");
+    def.push_str(ty.name());
+  }
+  if col_ty_li.is_empty() {
+    def.push_str("NULL");
+  }
+  def.push_str(" WHERE false)");
+  def
+}
+
+/// Merges inferred parameter OIDs by position, keeping the first known type.
+fn merge_param_oid_into(dst: &mut Vec<u32>, src: &[u32]) {
+  if dst.len() < src.len() {
+    dst.resize(src.len(), 0);
+  }
+  for (slot, &oid) in src.iter().enumerate() {
+    if dst[slot] == 0 {
+      dst[slot] = oid;
+    }
+  }
+}
+
+/// Replaces non-overlapping byte spans, which must be sorted by start offset.
+fn splice_replace(text: &str, replacement_li: &[(usize, usize, String)]) -> String {
+  let mut out = String::with_capacity(text.len());
+  let mut cursor = 0;
+  for (start, end, replacement) in replacement_li {
+    if *start < cursor || *end > text.len() {
+      continue;
+    }
+    out.push_str(&text[cursor..*start]);
+    out.push_str(replacement);
+    cursor = *end;
+  }
+  out.push_str(&text[cursor..]);
+  out
 }
 
 fn parse_bool_text(value: &str) -> PgResult<bool> {

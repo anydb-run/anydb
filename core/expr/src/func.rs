@@ -115,8 +115,8 @@ func_table! {
   LocalTime => "localtime", [], SqlType::Time, false;
   LocalTimestamp => "localtimestamp", [], SqlType::Timestamp, false;
   DateTrunc => "date_trunc", [SqlType::Text, SqlType::TimestampTz], SqlType::TimestampTz, false;
-  DatePart => "date_part", [SqlType::Text, SqlType::TimestampTz], SqlType::Float8, false;
-  Extract => "extract", [SqlType::Text, SqlType::TimestampTz], SqlType::Float8, false;
+  DatePart => "date_part", [SqlType::Text, SqlType::AnyElement], SqlType::Float8, false;
+  Extract => "extract", [SqlType::Text, SqlType::AnyElement], SqlType::Float8, false;
   Age => "age", [SqlType::TimestampTz], SqlType::Text, true;
   Timezone => "timezone", [SqlType::Text, SqlType::TimestampTz], SqlType::Timestamp, false;
   TimestampToTz => "timestamp_to_tz", [SqlType::Text, SqlType::Timestamp], SqlType::TimestampTz, false;
@@ -210,6 +210,13 @@ func_table! {
   ToChar => "to_char", [SqlType::AnyElement, SqlType::Text], SqlType::Text, true;
   ToHex => "to_hex", [SqlType::Int8], SqlType::Text, false;
   Decode => "decode", [SqlType::Text, SqlType::Text], SqlType::Bytea, false;
+  Encode => "encode", [SqlType::Bytea, SqlType::Text], SqlType::Text, false;
+  ConvertTo => "convert_to", [SqlType::Text, SqlType::Text], SqlType::Bytea, false;
+  ConvertFrom => "convert_from", [SqlType::Bytea, SqlType::Text], SqlType::Text, false;
+  Sha224 => "sha224", [SqlType::Bytea], SqlType::Bytea, false;
+  Sha256 => "sha256", [SqlType::Bytea], SqlType::Bytea, false;
+  Sha384 => "sha384", [SqlType::Bytea], SqlType::Bytea, false;
+  Sha512 => "sha512", [SqlType::Bytea], SqlType::Bytea, false;
   ToTimestamp => "to_timestamp", [SqlType::Float8], SqlType::TimestampTz, false;
   PgTablespaceLocation => "pg_tablespace_location", [SqlType::Oid], SqlType::Text, false;
   FormatType => "format_type", [SqlType::Oid, SqlType::Int4], SqlType::Text, false;
