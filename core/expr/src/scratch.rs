@@ -2,10 +2,10 @@
 //!
 //! Arithmetic, comparisons and index predicates never touch this arena. Only
 //! variable-length results (text, `numeric`, JSON) allocate. Bytes are copied
-//! into reusable chunk buffers, while already-owned strings and vectors are
-//! adopted without a second copy. References stay valid until [`Scratch`] is
-//! reset or dropped: chunks are never mutated in place and their backing
-//! allocations never move, so `reset` only rewinds the cursors.
+//! into reusable chunk buffers, while already-owned strings, vectors and byte
+//! buffers are adopted without a second copy. References stay valid until
+//! [`Scratch`] is reset or dropped: chunks are never mutated in place and their
+//! backing allocations never move, so `reset` only rewinds the cursors.
 
 use core::{
   cell::{Cell, RefCell},
@@ -18,16 +18,28 @@ use anydb_base::PgNumeric;
 const BYTE_CHUNK: usize = 4096;
 /// Numeric values reserved by one fresh numeric chunk.
 const NUMERIC_CHUNK: usize = 32;
+/// Float elements reserved by one fresh vector chunk.
+const VECTOR_CHUNK: usize = 256;
+
+/// Growable storage shared by every allocator of one [`Scratch`].
+#[derive(Debug, Default)]
+struct Arena {
+  byte_chunk_li: Vec<Vec<u8>>,
+  text_own_li: Vec<String>,
+  raw_own_li: Vec<Vec<u8>>,
+  vector_chunk_li: Vec<Vec<f32>>,
+  vector_owned_li: Vec<Vec<f32>>,
+  numeric_chunk_li: Vec<Vec<PgNumeric>>,
+}
 
 /// Owns every allocated result of one evaluation.
 #[derive(Debug, Default)]
 pub(crate) struct Scratch {
-  byte_chunk_li: RefCell<Vec<Vec<u8>>>,
+  arena: RefCell<Arena>,
   byte_chunk: Cell<usize>,
   byte_used: Cell<usize>,
-  text_own_li: RefCell<Vec<String>>,
-  vector_li: RefCell<Vec<Vec<f32>>>,
-  numeric_chunk_li: RefCell<Vec<Vec<PgNumeric>>>,
+  vector_chunk: Cell<usize>,
+  vector_used: Cell<usize>,
   numeric_chunk: Cell<usize>,
   numeric_used: Cell<usize>,
 }
@@ -45,12 +57,15 @@ impl Scratch {
     if text.is_empty() {
       return "";
     }
-    let mut list = self.text_own_li.borrow_mut();
-    list.push(text);
-    let stored = list.last().expect("just pushed");
+    let mut arena = self.arena.borrow_mut();
+    let index = arena.text_own_li.len();
+    arena.text_own_li.push(text);
+    let Some(stored) = arena.text_own_li.get(index) else {
+      return "";
+    };
     let ptr = stored.as_ptr();
     let len = stored.len();
-    drop(list);
+    drop(arena);
     // SAFETY: the string buffer lives in the arena and is never mutated again.
     unsafe { str::from_utf8_unchecked(slice::from_raw_parts(ptr, len)) }
   }
@@ -61,51 +76,77 @@ impl Scratch {
       return &[];
     }
     let len = raw.len();
-    let mut chunk_li = self.byte_chunk_li.borrow_mut();
+    let mut arena = self.arena.borrow_mut();
     let mut idx = self.byte_chunk.get();
     let mut used = self.byte_used.get();
-    loop {
-      if idx >= chunk_li.len() {
-        chunk_li.push(Vec::with_capacity(BYTE_CHUNK.max(len)));
+    let end = loop {
+      if idx >= arena.byte_chunk_li.len() {
+        arena
+          .byte_chunk_li
+          .push(Vec::with_capacity(BYTE_CHUNK.max(len)));
       }
-      if used + len <= chunk_li[idx].capacity() {
-        break;
+      // A hostile length must not wrap past the capacity check and hand back a
+      // dangling slice in release builds.
+      if let Some(end) = used.checked_add(len)
+        && end <= arena.byte_chunk_li[idx].capacity()
+      {
+        break end;
       }
       idx += 1;
       used = 0;
-    }
-    let chunk = &mut chunk_li[idx];
+    };
+    let chunk = &mut arena.byte_chunk_li[idx];
     chunk.extend_from_slice(raw);
     let ptr = chunk.as_ptr().wrapping_add(used);
     self.byte_chunk.set(idx);
-    self.byte_used.set(used + len);
-    drop(chunk_li);
+    self.byte_used.set(end);
+    drop(arena);
     // SAFETY: the chunk is append-only and never reallocates below its
-    // capacity, so bytes written at `used..used + len` stay valid until reset.
+    // capacity, so bytes written at `used..end` stay valid until reset.
+    unsafe { slice::from_raw_parts(ptr, len) }
+  }
+
+  /// Adopts an existing byte vector without copying its contents.
+  pub(crate) fn alloc_raw_owned(&self, raw: Vec<u8>) -> &[u8] {
+    if raw.is_empty() {
+      return &[];
+    }
+    let mut arena = self.arena.borrow_mut();
+    let index = arena.raw_own_li.len();
+    arena.raw_own_li.push(raw);
+    let Some(stored) = arena.raw_own_li.get(index) else {
+      return &[];
+    };
+    let ptr = stored.as_ptr();
+    let len = stored.len();
+    drop(arena);
+    // SAFETY: the byte buffer lives in the arena and is never mutated again.
     unsafe { slice::from_raw_parts(ptr, len) }
   }
 
   /// Allocates a `numeric` value in the arena.
   pub(crate) fn alloc_numeric(&self, value: PgNumeric) -> &PgNumeric {
-    let mut chunk_li = self.numeric_chunk_li.borrow_mut();
+    let mut arena = self.arena.borrow_mut();
     let mut idx = self.numeric_chunk.get();
     let mut used = self.numeric_used.get();
     loop {
-      if idx >= chunk_li.len() {
-        chunk_li.push(Vec::with_capacity(NUMERIC_CHUNK));
+      if idx >= arena.numeric_chunk_li.len() {
+        arena
+          .numeric_chunk_li
+          .push(Vec::with_capacity(NUMERIC_CHUNK));
       }
-      if used < chunk_li[idx].capacity() {
+      if used < arena.numeric_chunk_li[idx].capacity() {
         break;
       }
       idx += 1;
       used = 0;
     }
-    let chunk = &mut chunk_li[idx];
+    let chunk = &mut arena.numeric_chunk_li[idx];
     chunk.push(value);
-    let ptr: *const PgNumeric = chunk.last().expect("just pushed");
+    let ptr = chunk.as_ptr().wrapping_add(used);
     self.numeric_chunk.set(idx);
     self.numeric_used.set(used + 1);
-    drop(chunk_li);
+    drop(arena);
     // SAFETY: the numeric chunk outlives the borrow and never reallocates
     // before `reset`, so the element address is stable.
     unsafe { &*ptr }
@@ -113,7 +154,36 @@ impl Scratch {
 
   /// Copies a `float4` vector slice into the arena and returns a slice valid for `'s`.
   pub(crate) fn alloc_vector(&self, value_li: &[f32]) -> &[f32] {
-    self.alloc_vector_owned(value_li.to_vec())
+    if value_li.is_empty() {
+      return &[];
+    }
+    let len = value_li.len();
+    let mut arena = self.arena.borrow_mut();
+    let mut idx = self.vector_chunk.get();
+    let mut used = self.vector_used.get();
+    let end = loop {
+      if idx >= arena.vector_chunk_li.len() {
+        arena
+          .vector_chunk_li
+          .push(Vec::with_capacity(VECTOR_CHUNK.max(len)));
+      }
+      if let Some(end) = used.checked_add(len)
+        && end <= arena.vector_chunk_li[idx].capacity()
+      {
+        break end;
+      }
+      idx += 1;
+      used = 0;
+    };
+    let chunk = &mut arena.vector_chunk_li[idx];
+    chunk.extend_from_slice(value_li);
+    let ptr = chunk.as_ptr().wrapping_add(used);
+    self.vector_chunk.set(idx);
+    self.vector_used.set(end);
+    drop(arena);
+    // SAFETY: the chunk is append-only and never reallocates below its
+    // capacity, so elements written at `used..end` stay valid until reset.
+    unsafe { slice::from_raw_parts(ptr, len) }
   }
 
   /// Adopts an already-owned vector without copying its elements.
@@ -121,33 +191,39 @@ impl Scratch {
     if value_li.is_empty() {
       return &[];
     }
-    let mut list = self.vector_li.borrow_mut();
-    list.push(value_li);
-    let stored = list.last().expect("just pushed");
+    let mut arena = self.arena.borrow_mut();
+    let index = arena.vector_owned_li.len();
+    arena.vector_owned_li.push(value_li);
+    let Some(stored) = arena.vector_owned_li.get(index) else {
+      return &[];
+    };
     let ptr = stored.as_ptr();
     let len = stored.len();
-    drop(list);
+    drop(arena);
     // SAFETY: the vector buffer lives in the arena and is never mutated again.
     unsafe { slice::from_raw_parts(ptr, len) }
   }
 
   /// Rewinds every cursor while keeping the backing chunk allocations.
   pub(crate) fn reset(&mut self) {
-    let mut byte_li = self.byte_chunk_li.borrow_mut();
-    for chunk in byte_li.iter_mut() {
+    let mut arena = self.arena.borrow_mut();
+    for chunk in arena.byte_chunk_li.iter_mut() {
       chunk.clear();
     }
-    drop(byte_li);
+    for chunk in arena.numeric_chunk_li.iter_mut() {
+      chunk.clear();
+    }
+    for chunk in arena.vector_chunk_li.iter_mut() {
+      chunk.clear();
+    }
+    arena.text_own_li.clear();
+    arena.raw_own_li.clear();
+    arena.vector_owned_li.clear();
     self.byte_chunk.set(0);
     self.byte_used.set(0);
-    let mut numeric_li = self.numeric_chunk_li.borrow_mut();
-    for chunk in numeric_li.iter_mut() {
-      chunk.clear();
-    }
-    drop(numeric_li);
     self.numeric_chunk.set(0);
     self.numeric_used.set(0);
-    self.text_own_li.borrow_mut().clear();
-    self.vector_li.borrow_mut().clear();
+    self.vector_chunk.set(0);
+    self.vector_used.set(0);
   }
 }

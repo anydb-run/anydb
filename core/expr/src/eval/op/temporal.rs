@@ -30,10 +30,10 @@ pub(crate) fn temporal_arithmetic(
   let sign = if add { 1_i128 } else { -1_i128 };
   let value = match (left, right) {
     (Datum::Date(left), Datum::Date(right)) if sub => {
-      let days = left
+      let day_cnt = left
         .checked_sub(right)
         .ok_or_else(|| Error::NumericOutOfRange("date"))?;
-      Datum::Int4(days)
+      Datum::Int4(day_cnt)
     }
     (Datum::Time(left), Datum::Time(right)) if sub => Datum::Interval(PgInterval {
       month: 0,
@@ -42,13 +42,13 @@ pub(crate) fn temporal_arithmetic(
         .checked_sub(right)
         .ok_or_else(|| Error::NumericOutOfRange("time"))?,
     }),
-    (Datum::Date(days), other) if (add || sub) && is_integer(other) => {
+    (Datum::Date(day_cnt), other) if (add || sub) && is_integer(other) => {
       let delta = integer_value(other).ok_or_else(|| Error::NumericOutOfRange("date"))?;
-      Datum::Date(narrow_days(i128::from(days) + sign * delta)?)
+      Datum::Date(narrow_day(i128::from(day_cnt) + sign * delta)?)
     }
-    (other, Datum::Date(days)) if add && is_integer(other) => {
+    (other, Datum::Date(day_cnt)) if add && is_integer(other) => {
       let delta = integer_value(other).ok_or_else(|| Error::NumericOutOfRange("date"))?;
-      Datum::Date(narrow_days(i128::from(days) + delta)?)
+      Datum::Date(narrow_day(i128::from(day_cnt) + delta)?)
     }
     (Datum::Timestamp(left), Datum::Timestamp(right)) if sub => interval_diff(&left, &right)?,
     (Datum::Timestamp(left), Datum::Date(right)) if sub => {
@@ -59,11 +59,11 @@ pub(crate) fn temporal_arithmetic(
       let left = date_to_timestamp(left)?;
       interval_diff(&left, &right)?
     }
-    (Datum::Date(days), Datum::Interval(interval)) if add || sub => {
-      Datum::Timestamp(interval_shift(date_to_timestamp(days)?, &interval, sign)?)
-    }
-    (Datum::Interval(interval), Datum::Date(days)) if add => {
-      Datum::Timestamp(interval_shift(date_to_timestamp(days)?, &interval, 1)?)
+    (Datum::Date(day_cnt), Datum::Interval(interval)) if add || sub => Datum::Timestamp(
+      interval_shift(date_to_timestamp(day_cnt)?, &interval, sign)?,
+    ),
+    (Datum::Interval(interval), Datum::Date(day_cnt)) if add => {
+      Datum::Timestamp(interval_shift(date_to_timestamp(day_cnt)?, &interval, 1)?)
     }
     (Datum::Timestamp(stamp), Datum::Interval(interval)) if add || sub => {
       Datum::Timestamp(interval_shift(stamp, &interval, sign)?)
@@ -71,11 +71,11 @@ pub(crate) fn temporal_arithmetic(
     (Datum::Interval(interval), Datum::Timestamp(stamp)) if add => {
       Datum::Timestamp(interval_shift(stamp, &interval, 1)?)
     }
-    (Datum::Time(micros), Datum::Interval(interval)) if add || sub => {
-      Datum::Time(time_shift(micros, &interval, sign)?)
+    (Datum::Time(micro_us), Datum::Interval(interval)) if add || sub => {
+      Datum::Time(time_shift(micro_us, &interval, sign)?)
     }
-    (Datum::Interval(interval), Datum::Time(micros)) if add => {
-      Datum::Time(time_shift(micros, &interval, 1)?)
+    (Datum::Interval(interval), Datum::Time(micro_us)) if add => {
+      Datum::Time(time_shift(micro_us, &interval, 1)?)
     }
     (Datum::Interval(left), Datum::Interval(right)) if add || sub => {
       Datum::Interval(interval_combine(&left, &right, sign)?)
@@ -86,15 +86,15 @@ pub(crate) fn temporal_arithmetic(
 }
 
 /// Shifts a `time` value by an interval, wrapping inside one day.
-pub(crate) fn time_shift(micros: i64, interval: &PgInterval, sign: i128) -> Result<i64> {
+pub(crate) fn time_shift(micro_us: i64, interval: &PgInterval, sign: i128) -> Result<i64> {
   let delta = i128::from(interval.micro) + i128::from(interval.day) * i128::from(MICROS_PER_DAY);
-  let total = i128::from(micros) + sign * delta;
+  let total = i128::from(micro_us) + sign * delta;
   i64::try_from(total.rem_euclid(i128::from(MICROS_PER_DAY)))
     .map_err(|_| Error::NumericOutOfRange("time"))
 }
 
 /// Narrows a day count to `i32`.
-pub(crate) fn narrow_days(value: i128) -> Result<i32> {
+pub(crate) fn narrow_day(value: i128) -> Result<i32> {
   i32::try_from(value).map_err(|_| Error::NumericOutOfRange("date"))
 }
 
@@ -116,48 +116,48 @@ pub(crate) fn interval_shift(
   )
 }
 
-/// Converts days since the Unix epoch into a UTC midnight `Timestamp`.
-pub(crate) fn date_to_timestamp(days: i32) -> Result<jiff::Timestamp> {
-  let micros = i64::from(days)
+/// Converts day_cnt since the Unix epoch into a UTC midnight `Timestamp`.
+pub(crate) fn date_to_timestamp(day_cnt: i32) -> Result<jiff::Timestamp> {
+  let micro_us = i64::from(day_cnt)
     .checked_mul(MICROS_PER_DAY)
     .ok_or(Error::NumericOutOfRange("timestamp"))?;
-  timestamp_from_micros(micros)
+  timestamp_from_micros(micro_us)
 }
 
 /// Builds a timestamp from microseconds, mapping failures to a range error.
-pub(crate) fn timestamp_from_micros(micros: i64) -> Result<jiff::Timestamp> {
-  Timestamp::from_microsecond(micros).map_err(|_| Error::NumericOutOfRange("timestamp"))
+pub(crate) fn timestamp_from_micros(micro_us: i64) -> Result<jiff::Timestamp> {
+  Timestamp::from_microsecond(micro_us).map_err(|_| Error::NumericOutOfRange("timestamp"))
 }
 
-/// Casts to `date` (days since the Unix epoch, matching PostgreSQL wire/storage conventions).
+/// Casts to `date` (day_cnt since the Unix epoch, matching PostgreSQL wire/storage conventions).
 pub(crate) fn cast_to_date(value: Datum<'_>) -> Result<Datum<'static>> {
   match value {
-    Datum::Date(days) => Ok(Datum::Date(days)),
+    Datum::Date(day_cnt) => Ok(Datum::Date(day_cnt)),
     other => {
       let stamp = cast_to_timestamp(other)?;
-      let days = stamp.as_microsecond().div_euclid(MICROS_PER_DAY);
-      let days = i32::try_from(days).map_err(|_| Error::NumericOutOfRange("date"))?;
-      Ok(Datum::Date(days))
+      let day_cnt = stamp.as_microsecond().div_euclid(MICROS_PER_DAY);
+      let day_cnt = i32::try_from(day_cnt).map_err(|_| Error::NumericOutOfRange("date"))?;
+      Ok(Datum::Date(day_cnt))
     }
   }
 }
 
 /// Casts to `time` (microseconds since midnight).
 pub(crate) fn cast_to_time(value: Datum<'_>) -> Result<Datum<'static>> {
-  if let Datum::Time(micros) = value {
-    return Ok(Datum::Time(micros));
+  if let Datum::Time(micro_us) = value {
+    return Ok(Datum::Time(micro_us));
   }
-  if let Datum::TimeTz(micros, _) = value {
-    return Ok(Datum::Time(micros));
+  if let Datum::TimeTz(micro_us, _) = value {
+    return Ok(Datum::Time(micro_us));
   }
   if let Datum::Text(raw) = value
     && let Ok(parsed) = CivilTime::from_str(raw.trim())
   {
-    let micros = i64::from(parsed.hour()) * 3_600_000_000
+    let micro_us = i64::from(parsed.hour()) * 3_600_000_000
       + i64::from(parsed.minute()) * 60_000_000
       + i64::from(parsed.second()) * 1_000_000
       + i64::from(parsed.subsec_nanosecond() / 1_000);
-    return Ok(Datum::Time(micros));
+    return Ok(Datum::Time(micro_us));
   }
   let stamp = cast_to_timestamp(value)?;
   Ok(Datum::Time(
@@ -200,10 +200,11 @@ pub(crate) fn parse_timetz_text(raw: &str) -> Option<(i64, i32)> {
     None => (text, None),
   };
   let parsed = CivilTime::from_str(time_text.trim()).ok()?;
-  let micro = i64::from(parsed.hour()) * 3_600_000_000
-    + i64::from(parsed.minute()) * 60_000_000
-    + i64::from(parsed.second()) * 1_000_000
-    + i64::from(parsed.subsec_nanosecond() / 1_000);
+  let micro = i64::from(parsed.hour())
+    .checked_mul(3_600_000_000)?
+    .checked_add(i64::from(parsed.minute()).checked_mul(60_000_000)?)?
+    .checked_add(i64::from(parsed.second()).checked_mul(1_000_000)?)?
+    .checked_add(i64::from(parsed.subsec_nanosecond() / 1_000))?;
   let offset = match zone_text {
     None => 0,
     Some(zone) => {
@@ -214,9 +215,24 @@ pub(crate) fn parse_timetz_text(raw: &str) -> Option<(i64, i32)> {
       };
       let mut part_li = body.split(':');
       let hour: i32 = part_li.next()?.parse().ok()?;
-      let minute: i32 = part_li.next().map_or(Some(0), |part| part.parse().ok())?;
-      let second: i32 = part_li.next().map_or(Some(0), |part| part.parse().ok())?;
-      sign * (hour * 3_600 + minute * 60 + second)
+      // Minutes and seconds are optional, but each must be in range and no
+      // fourth `:` segment may follow.
+      let minute: i32 = match part_li.next() {
+        Some(part) => part.parse().ok()?,
+        None => 0,
+      };
+      let second: i32 = match part_li.next() {
+        Some(part) => part.parse().ok()?,
+        None => 0,
+      };
+      if part_li.next().is_some() || hour > 15 || minute > 59 || second > 59 {
+        return None;
+      }
+      let total = hour
+        .checked_mul(3_600)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?;
+      sign.checked_mul(total)?
     }
   };
   Some((micro, offset))
@@ -232,9 +248,9 @@ fn tz_suffix_normalize(text: &str) -> Cow<'_, str> {
     return Cow::Borrowed(text);
   };
   let (head, offset) = trailing.split_at(sign_idx);
-  let digits = &offset[1..];
-  if digits.len() < 2
-    || !digits
+  let digit_text = &offset[1..];
+  if digit_text.len() < 2
+    || !digit_text
       .bytes()
       .all(|byte| byte.is_ascii_digit() || byte == b':')
   {
@@ -243,7 +259,7 @@ fn tz_suffix_normalize(text: &str) -> Cow<'_, str> {
   let head = head.strip_suffix(' ').unwrap_or(head);
   let mut out = String::with_capacity(trailing.len() + 1);
   out.push_str(head);
-  if digits.len() == 4 && !digits.contains(':') {
+  if digit_text.len() == 4 && !digit_text.contains(':') {
     out.push_str(&offset[..3]);
     out.push(':');
     out.push_str(&offset[3..]);
@@ -291,13 +307,13 @@ pub(crate) fn parse_timestamp_text(raw: &str) -> Result<jiff::Timestamp> {
 pub(crate) fn cast_to_timestamp(value: Datum<'_>) -> Result<jiff::Timestamp> {
   match value {
     Datum::Timestamp(value) => Ok(value),
-    Datum::Date(days) => date_to_timestamp(days),
+    Datum::Date(day_cnt) => date_to_timestamp(day_cnt),
     Datum::Text(raw) => parse_timestamp_text(raw),
-    Datum::Int8(micros) => timestamp_from_micros(micros),
+    Datum::Int8(micro_us) => timestamp_from_micros(micro_us),
     Datum::Numeric(numeric) => {
-      let micros = i64::try_from(numeric_to_i128(numeric)?)
+      let micro_us = i64::try_from(numeric_to_i128(numeric)?)
         .map_err(|_| Error::NumericOutOfRange("timestamp"))?;
-      timestamp_from_micros(micros)
+      timestamp_from_micros(micro_us)
     }
     other => Err(Error::TypeMismatch {
       expected: "timestamp",

@@ -2,27 +2,14 @@
 
 use core::result;
 
+use anydb_base::{
+  SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DIVISION_BY_ZERO,
+  SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_INVALID_REGULAR_EXPRESSION, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+  SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_UNDEFINED_FUNCTION,
+};
 use anydb_fts_core::TsError;
 use thiserror::Error;
-
-/// `numeric_value_out_of_range`.
-pub const SQLSTATE_NUMERIC_OUT_OF_RANGE: &str = "22003";
-/// `division_by_zero`.
-pub const SQLSTATE_DIVISION_BY_ZERO: &str = "22012";
-/// `invalid_text_representation`.
-pub const SQLSTATE_INVALID_TEXT_REPRESENTATION: &str = "22P02";
-/// `invalid_parameter_value`.
-pub const SQLSTATE_INVALID_PARAMETER_VALUE: &str = "22023";
-/// `datatype_mismatch`.
-pub const SQLSTATE_DATATYPE_MISMATCH: &str = "42804";
-/// `undefined_function`.
-pub const SQLSTATE_UNDEFINED_FUNCTION: &str = "42883";
-/// `invalid_regular_expression`.
-pub const SQLSTATE_INVALID_REGULAR_EXPRESSION: &str = "2201B";
-/// `invalid_datetime_format`.
-pub const SQLSTATE_INVALID_DATETIME_FORMAT: &str = "22007";
-/// `data_exception`.
-pub const SQLSTATE_DATA_EXCEPTION: &str = "22000";
 
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;

@@ -1,0 +1,319 @@
+//! Static TiKV pushdown safety matrix.
+//!
+//! TiKV's coprocessor evaluates floating point values as `NotNan<f64>`: any
+//! `NaN` becomes SQL `NULL`, and overflow or division by zero also yields
+//! `NULL` instead of PostgreSQL's `22003`/`22012`. A predicate may therefore be
+//! pushed only when its semantics are provably equivalent under the active
+//! dialect policy, or when a guard proves the local layer will refine it.
+
+use core::{iter::repeat_n, ops::BitOr};
+
+use anydb_base::SqlType;
+use smallvec::SmallVec;
+
+use crate::{
+  eval::EvalPolicy,
+  func::FuncId,
+  ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp},
+};
+
+mod kind;
+mod node;
+
+use node::{NodeInfo, evaluate};
+
+/// Collation class of a text operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CollationHint {
+  /// C or POSIX byte ordering.
+  #[default]
+  C,
+  /// A locale-aware collation whose ordering TiKV cannot reproduce.
+  Locale,
+}
+
+/// Static schema facts for one column or parameter slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnHint {
+  /// Declared SQL type.
+  pub kind: SqlType,
+  /// Declared `numeric` precision, or `None` for unbounded.
+  pub numeric_prec: Option<u16>,
+  /// Text collation class.
+  pub collation: CollationHint,
+}
+
+impl ColumnHint {
+  /// A hint for a type with no precision or collation constraint.
+  #[inline]
+  pub const fn new(kind: SqlType) -> Self {
+    Self {
+      kind,
+      numeric_prec: None,
+      collation: CollationHint::C,
+    }
+  }
+
+  /// A bounded `numeric` hint.
+  #[inline]
+  pub const fn numeric(prec: u16) -> Self {
+    Self {
+      kind: SqlType::Numeric,
+      numeric_prec: Some(prec),
+      collation: CollationHint::C,
+    }
+  }
+
+  /// Sets the numeric precision.
+  #[inline]
+  pub const fn with_numeric_prec(mut self, numeric_prec: Option<u16>) -> Self {
+    self.numeric_prec = numeric_prec;
+    self
+  }
+
+  /// Sets the collation class.
+  #[inline]
+  pub const fn with_collation(mut self, collation: CollationHint) -> Self {
+    self.collation = collation;
+    self
+  }
+}
+
+/// Schema facts for the expression's column and parameter slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaHint<'a> {
+  /// Column slot hints.
+  col_li: &'a [ColumnHint],
+  /// Parameter slot hints.
+  param_li: &'a [ColumnHint],
+}
+
+impl<'a> SchemaHint<'a> {
+  /// Builds hints over column and parameter slots.
+  #[inline]
+  pub const fn new(col_li: &'a [ColumnHint], param_li: &'a [ColumnHint]) -> Self {
+    Self { col_li, param_li }
+  }
+
+  /// Builds hints with empty slot tables.
+  #[inline]
+  pub const fn empty() -> Self {
+    Self {
+      col_li: &[],
+      param_li: &[],
+    }
+  }
+
+  /// Hint for column slot `slot`.
+  #[inline]
+  pub fn column(&self, slot: u32) -> Option<ColumnHint> {
+    self.col_li.get(slot as usize).copied()
+  }
+
+  /// Hint for parameter slot `slot`.
+  #[inline]
+  pub fn param(&self, slot: u32) -> Option<ColumnHint> {
+    self.param_li.get(slot as usize).copied()
+  }
+}
+
+/// Conditions that must hold for a guarded expression to remain equivalent.
+///
+/// Guards are a bitset because one node can require several independent proofs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PushdownGuard(u8);
+
+impl PushdownGuard {
+  /// No guard.
+  pub const NONE: Self = Self(0);
+  /// Every participating float value is finite (neither `NaN` nor infinity).
+  pub const NON_NAN_FLOAT: Self = Self(1 << 0);
+  /// Every integer divisor is non-zero and the quotient cannot overflow.
+  pub const SAFE_INTEGER_DIV: Self = Self(1 << 1);
+  /// Integer arithmetic cannot overflow its declared width.
+  pub const SAFE_INTEGER_ARITH: Self = Self(1 << 2);
+  /// No cosine-distance operand is the zero vector.
+  pub const NON_ZERO_VECTOR: Self = Self(1 << 3);
+  /// `numeric` values stay inside TiKV `MyDecimal` precision.
+  pub const SAFE_NUMERIC: Self = Self(1 << 4);
+  /// Float division has a non-zero, finite divisor.
+  pub const SAFE_FLOAT_DIV: Self = Self(1 << 5);
+  /// Float arithmetic cannot overflow to infinity or `NaN`.
+  pub const SAFE_FLOAT_ARITH: Self = Self(1 << 6);
+
+  /// Union of two guard sets.
+  #[inline]
+  pub const fn union(self, other: Self) -> Self {
+    Self(self.0 | other.0)
+  }
+
+  /// Whether every bit of `other` is present.
+  #[inline]
+  pub const fn contains(self, other: Self) -> bool {
+    self.0 & other.0 == other.0
+  }
+
+  /// Whether no guard is required.
+  #[inline]
+  pub const fn is_empty(self) -> bool {
+    self.0 == 0
+  }
+
+  /// Raw bitset.
+  #[inline]
+  pub const fn as_u8(self) -> u8 {
+    self.0
+  }
+}
+
+impl BitOr for PushdownGuard {
+  type Output = Self;
+
+  #[inline]
+  fn bitor(self, rhs: Self) -> Self {
+    self.union(rhs)
+  }
+}
+
+/// How far an expression may be pushed into TiKV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TiKvPushdownPolicy {
+  /// Semantics are identical to local evaluation.
+  ExactPushable,
+  /// Semantics match only when the listed guards hold.
+  GuardPushable(PushdownGuard),
+  /// Must be evaluated locally.
+  LocalOnly,
+}
+
+impl TiKvPushdownPolicy {
+  /// Whether the expression is exactly equivalent.
+  #[inline]
+  pub const fn is_exact(self) -> bool {
+    matches!(self, Self::ExactPushable)
+  }
+
+  /// Whether the expression must stay local.
+  #[inline]
+  pub const fn is_local(self) -> bool {
+    matches!(self, Self::LocalOnly)
+  }
+
+  /// Combines two child policies, keeping the stronger restriction.
+  #[inline]
+  pub const fn merge(self, other: Self) -> Self {
+    match (self, other) {
+      (Self::LocalOnly, _) | (_, Self::LocalOnly) => Self::LocalOnly,
+      (Self::GuardPushable(left), Self::GuardPushable(right)) => {
+        Self::GuardPushable(left.union(right))
+      }
+      (Self::GuardPushable(guard), Self::ExactPushable)
+      | (Self::ExactPushable, Self::GuardPushable(guard)) => Self::GuardPushable(guard),
+      (Self::ExactPushable, Self::ExactPushable) => Self::ExactPushable,
+    }
+  }
+}
+
+/// Inline capacity of the pushdown traversal tables.
+const MEMO_INLINE_CNT: usize = 64;
+
+/// A scalar operator family recognized by the classifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarOp {
+  /// Unary operator.
+  Unary(UnaryOp),
+  /// Binary operator.
+  Binary(BinaryOp),
+  /// Built-in function.
+  Func(FuncId),
+  /// Type cast.
+  Cast(SqlType),
+  /// Short-circuit `AND`.
+  And,
+  /// Short-circuit `OR`.
+  Or,
+  /// Logical `NOT`.
+  Not,
+  /// `IS [NOT] DISTINCT FROM`.
+  IsDistinct,
+  /// `CASE`.
+  Case,
+  /// `COALESCE`.
+  Coalesce,
+  /// `NULLIF`.
+  NullIf,
+}
+
+impl ScalarOp {
+  /// Classifies a node, returning `None` for leaves.
+  #[inline]
+  pub const fn classify(node: &ExprNode) -> Option<Self> {
+    match node {
+      ExprNode::Unary { op, .. } => Some(Self::Unary(*op)),
+      ExprNode::Binary { op, .. } => Some(Self::Binary(*op)),
+      ExprNode::FuncCall { id, .. } => Some(Self::Func(*id)),
+      ExprNode::Cast { to, .. } => Some(Self::Cast(*to)),
+      ExprNode::And(..) => Some(Self::And),
+      ExprNode::Or(..) => Some(Self::Or),
+      ExprNode::Not(..) => Some(Self::Not),
+      ExprNode::IsDistinct { .. } => Some(Self::IsDistinct),
+      ExprNode::Case { .. } => Some(Self::Case),
+      ExprNode::Coalesce(..) => Some(Self::Coalesce),
+      ExprNode::NullIf(..) => Some(Self::NullIf),
+      _ => None,
+    }
+  }
+}
+
+/// Decides whether the subtree at `root` may be pushed to TiKV under `policy`.
+///
+/// The traversal memoizes one [`NodeInfo`] per node, so shared subexpressions
+/// are visited once and the cost is `O(V + E)`.
+pub fn is_tikv_pushable(
+  ir: &ExprIr<'_>,
+  root: ExprId,
+  hint: &SchemaHint<'_>,
+  policy: EvalPolicy,
+) -> TiKvPushdownPolicy {
+  let node_len = ir.node_li().len();
+  if !root.is_valid(node_len) {
+    return TiKvPushdownPolicy::LocalOnly;
+  }
+  let mut memo: SmallVec<[Option<NodeInfo>; MEMO_INLINE_CNT]> = repeat_n(None, node_len).collect();
+  let mut state: SmallVec<[Visit; MEMO_INLINE_CNT]> = repeat_n(Visit::New, node_len).collect();
+  let mut stack: Vec<(ExprId, bool)> = Vec::new();
+  stack.push((root, false));
+  while let Some((id, expanded)) = stack.pop() {
+    if state[id.index()] == Visit::Done {
+      continue;
+    }
+    let Some(node) = ir.node(id) else {
+      return TiKvPushdownPolicy::LocalOnly;
+    };
+    if expanded {
+      let info = evaluate(node, ir, &memo, hint, policy);
+      memo[id.index()] = Some(info);
+      state[id.index()] = Visit::Done;
+    } else if state[id.index()] == Visit::New {
+      state[id.index()] = Visit::Open;
+      stack.push((id, true));
+      ir.for_each_child(node, |child| {
+        if child.is_valid(node_len) && state[child.index()] == Visit::New {
+          stack.push((child, false));
+        }
+      });
+    }
+  }
+  memo[root.index()].map_or(TiKvPushdownPolicy::LocalOnly, |info| info.policy)
+}
+
+/// Traversal state used to keep malformed cyclic IR from looping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visit {
+  /// Not queued yet.
+  New,
+  /// Children are being scheduled.
+  Open,
+  /// Facts are memoized.
+  Done,
+}

@@ -2,14 +2,14 @@
 
 use anydb_base::SqlType;
 use anydb_expr::{
-  BinaryOp, CollationHint, ColumnHint, ExprId, ExprIr, ExprNode, FuncId, PushdownGuard, ScalarOp,
-  SchemaHint, TiKvPushdownPolicy, is_tikv_pushable,
+  BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, PushdownGuard,
+  ScalarOp, SchemaHint, TiKvPushdownPolicy, is_tikv_pushable,
 };
 
 /// Runs the classifier over a node list with no extra argument slice.
 fn policy_of(node_li: &[ExprNode], root: ExprId, hint: &SchemaHint<'_>) -> TiKvPushdownPolicy {
   let ir = ExprIr::from_node_li(node_li);
-  is_tikv_pushable(&ir, root, hint)
+  is_tikv_pushable(&ir, root, hint, EvalPolicy::PG)
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn vector_function_classification() {
     let ir = ExprIr::new(&node_li, &arg_li);
     assert!(
       matches!(
-        is_tikv_pushable(&ir, ExprId(2), &hint),
+        is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG),
         TiKvPushdownPolicy::GuardPushable(guard)
           if guard.contains(PushdownGuard::SAFE_FLOAT_ARITH)
       ),
@@ -205,7 +205,7 @@ fn vector_function_classification() {
   let arg_li = [ExprId(0), ExprId(1)];
   let ir = ExprIr::new(&cosine, &arg_li);
   assert!(matches!(
-    is_tikv_pushable(&ir, ExprId(2), &hint),
+    is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG),
     TiKvPushdownPolicy::GuardPushable(guard)
       if guard.contains(PushdownGuard::NON_ZERO_VECTOR)
         && guard.contains(PushdownGuard::SAFE_FLOAT_ARITH)
@@ -220,7 +220,7 @@ fn vector_function_classification() {
   ];
   let arg_li = [ExprId(0)];
   let ir = ExprIr::new(&norm, &arg_li);
-  assert!(is_tikv_pushable(&ir, ExprId(1), &hint).is_exact());
+  assert!(is_tikv_pushable(&ir, ExprId(1), &hint, EvalPolicy::PG).is_exact());
 
   let wrong_hint = [ColumnHint::new(SqlType::Int4)];
   let wrong = SchemaHint::new(&wrong_hint, &[]);
@@ -234,7 +234,7 @@ fn vector_function_classification() {
   ];
   let arg_li = [ExprId(0), ExprId(1)];
   let ir = ExprIr::new(&node_li, &arg_li);
-  assert!(is_tikv_pushable(&ir, ExprId(2), &wrong).is_local());
+  assert!(is_tikv_pushable(&ir, ExprId(2), &wrong, EvalPolicy::PG).is_local());
 }
 
 #[test]
@@ -367,7 +367,7 @@ fn case_with_float_branch_requires_guard() {
   let arg_li = [ExprId(0), ExprId(1)];
   let ir = ExprIr::new(&node_li, &arg_li);
   assert!(matches!(
-    is_tikv_pushable(&ir, ExprId(2), &hint),
+    is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG),
     TiKvPushdownPolicy::GuardPushable(guard)
       if guard.contains(PushdownGuard::NON_NAN_FLOAT)
   ));
@@ -397,7 +397,7 @@ fn case_result_type_ignores_when_condition() {
   ];
   let arg_li = [ExprId(0), ExprId(1)];
   let ir = ExprIr::new(&node_li, &arg_li);
-  assert!(is_tikv_pushable(&ir, ExprId(5), &int).is_exact());
+  assert!(is_tikv_pushable(&ir, ExprId(5), &int, EvalPolicy::PG).is_exact());
 
   let locale_hint = [
     ColumnHint::new(SqlType::Bool),
@@ -421,7 +421,7 @@ fn case_result_type_ignores_when_condition() {
   ];
   let arg_li = [ExprId(0), ExprId(1)];
   let ir = ExprIr::new(&node_li, &arg_li);
-  assert!(is_tikv_pushable(&ir, ExprId(5), &locale).is_local());
+  assert!(is_tikv_pushable(&ir, ExprId(5), &locale, EvalPolicy::PG).is_local());
 }
 
 #[test]
@@ -575,7 +575,7 @@ fn vector_case_and_coalesce_stay_local() {
   let case_arg = [ExprId(0), ExprId(1)];
   let hint = SchemaHint::new(&vector_hint, &[]);
   let ir = ExprIr::new(&case, &case_arg);
-  assert!(is_tikv_pushable(&ir, ExprId(3), &hint).is_local());
+  assert!(is_tikv_pushable(&ir, ExprId(3), &hint, EvalPolicy::PG).is_local());
 
   let coalesce = [
     ExprNode::Column(0),
@@ -585,5 +585,5 @@ fn vector_case_and_coalesce_stay_local() {
   let coalesce_arg = [ExprId(0), ExprId(1)];
   let hint = SchemaHint::new(&vector_hint, &[]);
   let ir = ExprIr::new(&coalesce, &coalesce_arg);
-  assert!(is_tikv_pushable(&ir, ExprId(2), &hint).is_local());
+  assert!(is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
 }

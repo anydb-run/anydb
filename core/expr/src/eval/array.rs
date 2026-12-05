@@ -5,7 +5,7 @@ use anydb_base::{Datum, OwnedDatum, PgArray, PgArrayBuilder, PgArrayRef, SqlType
 use super::{
   EvalCtx,
   func_call::arg,
-  ops::{as_i64, as_text, type_name, value_equal},
+  op::{as_i64, as_text, type_name, value_equal},
 };
 use crate::{
   error::{Error, Result},
@@ -280,7 +280,7 @@ pub(crate) fn call<'a>(
         out.push_str(&text);
         first = false;
       }
-      Ok(Datum::Text(ctx.alloc_text(&out)))
+      Ok(Datum::Text(ctx.alloc_text_owned(out)))
     }
     FuncId::ArrayPositions => {
       let lhs = arg(arg_li, 0, id)?;

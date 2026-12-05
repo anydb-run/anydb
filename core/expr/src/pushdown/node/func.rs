@@ -1,0 +1,240 @@
+//! Built-in function classification.
+
+use core::ops::Range;
+
+use anydb_base::SqlType;
+use smallvec::SmallVec;
+
+use super::{
+  super::{
+    CollationHint, PushdownGuard, TiKvPushdownPolicy,
+    kind::{
+      comparison_class, is_float, is_integer, is_text, merge_collation, merge_kind, merge_prec,
+      same_integer_sign, scalar_supported,
+    },
+  },
+  NodeInfo, child_info, neg_abs_policy,
+};
+use crate::{eval::EvalPolicy, func::FuncId, ir::ExprIr};
+
+/// Facts for a built-in function call.
+pub(super) fn func_info(
+  id: FuncId,
+  arg_li: Range<u32>,
+  ir: &ExprIr<'_>,
+  memo: &[Option<NodeInfo>],
+  eval_policy: EvalPolicy,
+) -> NodeInfo {
+  let mut base = TiKvPushdownPolicy::ExactPushable;
+  let mut collation = CollationHint::C;
+  let mut numeric_prec = None;
+  let mut numeric_seen = false;
+  let mut arg_info_li: SmallVec<[NodeInfo; 8]> = SmallVec::new();
+  if let Some(arg_li) = ir.arg_slice(arg_li) {
+    for expr_id in arg_li {
+      let child = child_info(memo, *expr_id);
+      arg_info_li.push(child);
+      base = base.merge(child.policy);
+      collation = merge_collation(collation, child.collation);
+      numeric_prec = merge_prec(
+        numeric_prec,
+        child.numeric_prec,
+        child.kind,
+        &mut numeric_seen,
+      );
+    }
+  }
+  let (policy, kind) = func_class(id, &arg_info_li, base, collation, eval_policy);
+  NodeInfo {
+    policy,
+    kind: Some(kind),
+    collation,
+    numeric_prec,
+    tail_escape: false,
+  }
+}
+
+/// Classifies one built-in with the facts of its arguments.
+fn func_class(
+  id: FuncId,
+  arg_li: &[NodeInfo],
+  base: TiKvPushdownPolicy,
+  collation: CollationHint,
+  eval_policy: EvalPolicy,
+) -> (TiKvPushdownPolicy, SqlType) {
+  let local = TiKvPushdownPolicy::LocalOnly;
+  if is_vector_func(id) {
+    if !vector_args_ok(id, arg_li) {
+      return (local, id.signature().ret);
+    }
+    return (base.merge(vector_guard(id)), id.signature().ret);
+  }
+  match id {
+    FuncId::Like | FuncId::LikeInsensitive => {
+      let safe = arg_li.len() == 2
+        && arg_li.iter().all(|info| is_text(info.kind))
+        && collation == CollationHint::C
+        && arg_li.get(1).is_none_or(|info| !info.tail_escape)
+        && !eval_policy.empty_str_is_null;
+      (if safe { base } else { local }, SqlType::Bool)
+    }
+    FuncId::Concat => {
+      let safe = !arg_li.is_empty()
+        && arg_li.iter().all(|info| is_text(info.kind))
+        && !eval_policy.empty_str_is_null
+        && eval_policy.concat_null_propagates;
+      (if safe { base } else { local }, SqlType::Text)
+    }
+    FuncId::Abs => {
+      let Some(child) = arg_li.first().copied() else {
+        return (local, SqlType::AnyElement);
+      };
+      let kind = child.kind.unwrap_or(SqlType::AnyElement);
+      // `abs` keeps the operand type; NULL input stays NULL on both sides.
+      (neg_abs_policy(child, base), kind)
+    }
+    FuncId::Greatest | FuncId::Least => greatest_policy(arg_li, base, eval_policy),
+    FuncId::Mod => mod_policy(arg_li, base),
+    FuncId::Ceil
+    | FuncId::Ceiling
+    | FuncId::Floor
+    | FuncId::Round
+    | FuncId::Trunc
+    | FuncId::Sqrt
+    | FuncId::Exp
+    | FuncId::Log10
+    | FuncId::Sign
+    | FuncId::Power
+    | FuncId::Pow => math_policy(arg_li, base),
+    _ => (local, id.signature().ret),
+  }
+}
+
+/// Whether `id` is one of the vector distance built-ins.
+fn is_vector_func(id: FuncId) -> bool {
+  matches!(
+    id,
+    FuncId::VecL1Distance
+      | FuncId::VecL2Distance
+      | FuncId::VecCosineDistance
+      | FuncId::VecNegativeInnerProduct
+      | FuncId::VecL2Norm
+      | FuncId::VecDims
+  )
+}
+
+/// Whether every vector argument has the exact expected arity and type.
+fn vector_args_ok(id: FuncId, arg_li: &[NodeInfo]) -> bool {
+  arg_li.len() == id.signature().arg_li.len()
+    && arg_li.iter().all(|info| info.kind == Some(SqlType::Vector))
+}
+
+/// Guard required by one vector built-in.
+fn vector_guard(id: FuncId) -> TiKvPushdownPolicy {
+  match id {
+    // `f32` accumulation can overflow to infinity even for finite inputs, and
+    // TiKV maps a non-finite `f64` result to SQL `NULL`.
+    FuncId::VecL1Distance | FuncId::VecL2Distance | FuncId::VecNegativeInnerProduct => {
+      TiKvPushdownPolicy::GuardPushable(PushdownGuard::SAFE_FLOAT_ARITH)
+    }
+    FuncId::VecCosineDistance => TiKvPushdownPolicy::GuardPushable(
+      PushdownGuard::NON_ZERO_VECTOR | PushdownGuard::SAFE_FLOAT_ARITH,
+    ),
+    // `f64` accumulation cannot overflow for representable dimensions.
+    _ => TiKvPushdownPolicy::ExactPushable,
+  }
+}
+
+/// Policy for `greatest`/`least`.
+fn greatest_policy(
+  arg_li: &[NodeInfo],
+  base: TiKvPushdownPolicy,
+  eval_policy: EvalPolicy,
+) -> (TiKvPushdownPolicy, SqlType) {
+  let mut kind = None;
+  let mut class = None;
+  for info in arg_li {
+    kind = merge_kind(kind, info.kind);
+    let Some(next) = comparison_class(info.kind) else {
+      continue;
+    };
+    match class {
+      None => class = Some(next),
+      Some(current) if current != next => {
+        return (TiKvPushdownPolicy::LocalOnly, SqlType::AnyElement);
+      }
+      Some(_) => {}
+    }
+  }
+  let Some(kind) = kind else {
+    return (TiKvPushdownPolicy::LocalOnly, SqlType::AnyElement);
+  };
+  if !scalar_supported(kind) || (eval_policy.empty_str_is_null && is_text(Some(kind))) {
+    return (TiKvPushdownPolicy::LocalOnly, kind);
+  }
+  let policy = if is_float(Some(kind)) {
+    base.merge(TiKvPushdownPolicy::GuardPushable(
+      PushdownGuard::NON_NAN_FLOAT,
+    ))
+  } else if kind == SqlType::Numeric && arg_li.iter().all(|info| info.numeric_safe()) {
+    base.merge(TiKvPushdownPolicy::GuardPushable(
+      PushdownGuard::SAFE_NUMERIC,
+    ))
+  } else {
+    base
+  };
+  (policy, kind)
+}
+
+/// Policy for `mod(a, b)`.
+fn mod_policy(arg_li: &[NodeInfo], base: TiKvPushdownPolicy) -> (TiKvPushdownPolicy, SqlType) {
+  let [left, right] = arg_li else {
+    return (TiKvPushdownPolicy::LocalOnly, SqlType::AnyElement);
+  };
+  let kind = merge_kind(left.kind, right.kind).unwrap_or(SqlType::AnyElement);
+  // TiKV picks one typed signature from the first operand, so both operands
+  // must share a comparison class.
+  if comparison_class(left.kind).is_none()
+    || comparison_class(left.kind) != comparison_class(right.kind)
+  {
+    return (TiKvPushdownPolicy::LocalOnly, kind);
+  }
+  if is_float(Some(kind)) {
+    // PostgreSQL has no floating-point modulo overload.
+    return (TiKvPushdownPolicy::LocalOnly, kind);
+  }
+  if kind == SqlType::Numeric {
+    return if left.numeric_safe() && right.numeric_safe() {
+      (
+        base.merge(TiKvPushdownPolicy::GuardPushable(
+          PushdownGuard::SAFE_NUMERIC,
+        )),
+        kind,
+      )
+    } else {
+      (TiKvPushdownPolicy::LocalOnly, kind)
+    };
+  }
+  if is_integer(left.kind) && is_integer(right.kind) && same_integer_sign(left.kind, right.kind) {
+    return (
+      base.merge(TiKvPushdownPolicy::GuardPushable(
+        PushdownGuard::SAFE_INTEGER_DIV | PushdownGuard::SAFE_INTEGER_ARITH,
+      )),
+      kind,
+    );
+  }
+  (TiKvPushdownPolicy::LocalOnly, kind)
+}
+
+/// Policy for float-only math built-ins.
+fn math_policy(arg_li: &[NodeInfo], base: TiKvPushdownPolicy) -> (TiKvPushdownPolicy, SqlType) {
+  if arg_li.is_empty() || !arg_li.iter().all(|info| is_float(info.kind)) {
+    return (TiKvPushdownPolicy::LocalOnly, SqlType::Float8);
+  }
+  (
+    base.merge(TiKvPushdownPolicy::GuardPushable(
+      PushdownGuard::NON_NAN_FLOAT | PushdownGuard::SAFE_FLOAT_ARITH,
+    )),
+    SqlType::Float8,
+  )
+}

@@ -73,8 +73,8 @@ fn integer_arithmetic_checks_overflow_and_zero() {
   ));
 
   let wide = [
-    ExprNode::Uint128(u128::MAX),
-    ExprNode::Uint128(1),
+    ExprNode::Uint128(u128::MAX.into()),
+    ExprNode::Uint128(1_u128.into()),
     binary(BinaryOp::Add, ExprId(0), ExprId(1)),
   ];
   assert!(matches!(

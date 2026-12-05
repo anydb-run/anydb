@@ -11,7 +11,7 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
 
 use anydb_base::{SqlType, TimeoutBudget};
 use anydb_expr::{
-  BinaryOp, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, TiKvPushdownPolicy, UnaryOp,
+  BinaryOp, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, TiKvPushdownPolicy, UnaryOp,
   is_tikv_pushable,
 };
 use anydb_flow::AdaptiveWindow;
@@ -798,7 +798,7 @@ pub fn compile_expr_ir(
   root: ExprId,
   schema: &SchemaHint<'_>,
 ) -> KvResult<tipb::Expr> {
-  if is_tikv_pushable(ir, root, schema).is_local() {
+  if is_tikv_pushable(ir, root, schema, EvalPolicy::PG).is_local() {
     return Err(KvError::Coprocessor("expression must stay local"));
   }
   let memo = RefCell::new(vec![None; ir.node_li().len()]);
@@ -1055,7 +1055,8 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindM
       | UnaryOp::IsFalse
       | UnaryOp::IsUnknown => SqlType::Bool,
       UnaryOp::Neg | UnaryOp::Abs => infer_kind(ir, *arg, schema, memo),
-      UnaryOp::BitNot | UnaryOp::Not => SqlType::Int8,
+      UnaryOp::Not => SqlType::Int8,
+      UnaryOp::BitNot => infer_kind(ir, *arg, schema, memo),
     },
     ExprNode::Binary { op, left, right } => {
       if op.is_predicate() {
@@ -1109,7 +1110,18 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindM
 /// Result type of one built-in function.
 fn func_ret_kind(func: FuncId, arg_kind: SqlType) -> SqlType {
   match func {
-    FuncId::Abs | FuncId::Mod => arg_kind,
+    FuncId::Abs | FuncId::Mod | FuncId::Greatest | FuncId::Least => arg_kind,
+    FuncId::Ceil
+    | FuncId::Ceiling
+    | FuncId::Floor
+    | FuncId::Round
+    | FuncId::Trunc
+    | FuncId::Sqrt
+    | FuncId::Exp
+    | FuncId::Log10
+    | FuncId::Sign
+    | FuncId::Power
+    | FuncId::Pow => SqlType::Float8,
     FuncId::Concat
     | FuncId::Lower
     | FuncId::Upper
@@ -1170,6 +1182,7 @@ fn compile_node(
     ExprNode::Float8(value) => Ok(float_literal(*value)),
     ExprNode::Text(value) => Ok(text_literal(value)),
     ExprNode::Bytea(value) => Ok(literal(ExprType::Bytes, value.to_vec(), SqlType::Bytea)),
+    ExprNode::Uuid(value) => Ok(literal(ExprType::Bytes, value.to_vec(), SqlType::Uuid)),
     ExprNode::Column(slot) => Ok(column_ref(*slot, kind)),
     ExprNode::Unary { op, arg } => {
       let arg_type = infer_kind(ir, *arg, schema, memo);
@@ -1185,14 +1198,17 @@ fn compile_node(
           };
           scalar(sig, target, vec![child])
         }
-        UnaryOp::Not | UnaryOp::BitNot => {
+        UnaryOp::Not => {
           let child = coerce_expr_to(ir, *arg, schema, SqlType::Int8, memo)?;
-          let sig = if *op == UnaryOp::Not {
-            ScalarFuncSig::UnaryNotInt
-          } else {
-            ScalarFuncSig::BitNegSig
-          };
-          scalar(sig, SqlType::Int8, vec![child])
+          scalar(ScalarFuncSig::UnaryNotInt, SqlType::Int8, vec![child])
+        }
+        UnaryOp::BitNot => {
+          // Only a full unsigned 64-bit complement matches the local kernel;
+          // the result keeps that unsigned width instead of widening to a
+          // signed int64.
+          let target = resolve_null_kind(arg_type);
+          let child = coerce_expr_to(ir, *arg, schema, target, memo)?;
+          scalar(ScalarFuncSig::BitNegSig, target, vec![child])
         }
         UnaryOp::IsNull | UnaryOp::IsNotNull | UnaryOp::IsUnknown => {
           let target = family_type(wire_kind(resolve_null_kind(arg_type)));
@@ -1366,7 +1382,7 @@ fn compile_node(
       });
       func_expr(*func, wire_kind(arg_kind), kind, arg_expr_li)
     }
-    ExprNode::Int128(_) | ExprNode::Uint128(_) | ExprNode::Uuid(_) | ExprNode::Param(_) => {
+    ExprNode::Int128(_) | ExprNode::Uint128(_) | ExprNode::Param(_) => {
       Err(KvError::Coprocessor("expression cannot be pushed to tikv"))
     }
   }
@@ -1691,6 +1707,72 @@ fn func_expr(
       ret_kind,
       arg_expr_li,
     )),
+    FuncId::Greatest | FuncId::Least => {
+      let greatest = func == FuncId::Greatest;
+      let sig = match arg_kind {
+        Kind::Real => {
+          if greatest {
+            ScalarFuncSig::GreatestReal
+          } else {
+            ScalarFuncSig::LeastReal
+          }
+        }
+        Kind::Decimal => {
+          if greatest {
+            ScalarFuncSig::GreatestDecimal
+          } else {
+            ScalarFuncSig::LeastDecimal
+          }
+        }
+        Kind::Str => {
+          if greatest {
+            ScalarFuncSig::GreatestString
+          } else {
+            ScalarFuncSig::LeastString
+          }
+        }
+        Kind::Time | Kind::Duration => {
+          if greatest {
+            ScalarFuncSig::GreatestTime
+          } else {
+            ScalarFuncSig::LeastTime
+          }
+        }
+        _ => {
+          if greatest {
+            ScalarFuncSig::GreatestInt
+          } else {
+            ScalarFuncSig::LeastInt
+          }
+        }
+      };
+      Ok(scalar(sig, ret_kind, arg_expr_li))
+    }
+    FuncId::Ceil | FuncId::Ceiling => Ok(scalar(
+      ScalarFuncSig::CeilReal,
+      SqlType::Float8,
+      arg_expr_li,
+    )),
+    FuncId::Floor => Ok(scalar(
+      ScalarFuncSig::FloorReal,
+      SqlType::Float8,
+      arg_expr_li,
+    )),
+    FuncId::Round => Ok(scalar(
+      ScalarFuncSig::RoundReal,
+      SqlType::Float8,
+      arg_expr_li,
+    )),
+    FuncId::Trunc => Ok(scalar(
+      ScalarFuncSig::TruncateReal,
+      SqlType::Float8,
+      arg_expr_li,
+    )),
+    FuncId::Sqrt => Ok(scalar(ScalarFuncSig::Sqrt, SqlType::Float8, arg_expr_li)),
+    FuncId::Exp => Ok(scalar(ScalarFuncSig::Exp, SqlType::Float8, arg_expr_li)),
+    FuncId::Log10 => Ok(scalar(ScalarFuncSig::Log10, SqlType::Float8, arg_expr_li)),
+    FuncId::Sign => Ok(scalar(ScalarFuncSig::Sign, SqlType::Float8, arg_expr_li)),
+    FuncId::Power | FuncId::Pow => Ok(scalar(ScalarFuncSig::Pow, SqlType::Float8, arg_expr_li)),
     _ => Err(KvError::Coprocessor("unsupported scalar function")),
   }
 }
@@ -1778,13 +1860,12 @@ pub fn field_type(kind: SqlType) -> FieldType {
     SqlType::Timestamp | SqlType::TimestampTz => (TP_TIMESTAMP, 0, COLLATE_BINARY),
     SqlType::Bytea => (TP_BLOB, 0, COLLATE_BINARY),
     SqlType::Vector => (TP_VECTOR_FLOAT32, 0, COLLATE_BINARY),
-    SqlType::Json | SqlType::Jsonb => (245, 0, COLLATE_UTF8MB4_BIN),
-    SqlType::Text
-    | SqlType::Varchar
-    | SqlType::Bpchar
-    | SqlType::Char
-    | SqlType::Name
-    | SqlType::Uuid => (TP_VAR_STRING, 0, COLLATE_UTF8MB4_BIN),
+    SqlType::Json | SqlType::Jsonb => (TP_BLOB, 0, COLLATE_BINARY),
+    SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Char | SqlType::Name => {
+      (TP_VAR_STRING, 0, COLLATE_UTF8MB4_BIN)
+    }
+    // The coprocessor compares UUIDs by their opaque sixteen-byte form.
+    SqlType::Uuid => (TP_BLOB, 0, COLLATE_BINARY),
     _ => (TP_VAR_STRING, 0, COLLATE_UTF8MB4_BIN),
   };
   FieldType {
@@ -2262,8 +2343,9 @@ pub fn pushdown_policy(
   ir: &ExprIr<'_>,
   root: ExprId,
   schema: &SchemaHint<'_>,
+  policy: EvalPolicy,
 ) -> TiKvPushdownPolicy {
-  is_tikv_pushable(ir, root, schema)
+  is_tikv_pushable(ir, root, schema, policy)
 }
 
 /// Decodes one `tipb::SelectResponse` into typed rows.

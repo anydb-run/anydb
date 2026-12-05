@@ -1,0 +1,460 @@
+//! Per-node pushdown classification.
+//!
+//! `evaluate` runs after every child of a node has been memoized, so it can
+//! decide a subtree in constant time while keeping the traversal in
+//! [`super::is_tikv_pushable`] free of recursion.
+
+use core::ops::Range;
+
+use anydb_base::SqlType;
+
+use super::{
+  CollationHint, ColumnHint, PushdownGuard, SchemaHint, TiKvPushdownPolicy,
+  kind::{
+    column_supported, is_float, is_integer, is_text, merge_collation, merge_kind, merge_prec,
+    scalar_supported,
+  },
+};
+use crate::{
+  eval::EvalPolicy,
+  ir::{ExprId, ExprIr, ExprNode, UnaryOp},
+};
+
+mod func;
+mod op;
+
+use func::func_info;
+use op::{binary_info, cast_policy, equality_policy};
+
+/// Static facts computed for one IR node.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NodeInfo {
+  /// Pushdown decision for the subtree rooted here.
+  pub(super) policy: TiKvPushdownPolicy,
+  /// Inferred result type.
+  pub(super) kind: Option<SqlType>,
+  /// Strongest text collation among the operands.
+  pub(super) collation: CollationHint,
+  /// Known `numeric` precision, where `None` means unbounded.
+  pub(super) numeric_prec: Option<u16>,
+  /// Whether a text literal ends in an unescaped LIKE escape character.
+  pub(super) tail_escape: bool,
+}
+
+impl NodeInfo {
+  /// Fallback for a malformed or untyped subtree.
+  pub(super) const LOCAL: Self = Self {
+    policy: TiKvPushdownPolicy::LocalOnly,
+    kind: None,
+    collation: CollationHint::C,
+    numeric_prec: None,
+    tail_escape: false,
+  };
+
+  /// A leaf with an inferred type.
+  const fn leaf(kind: Option<SqlType>, policy: TiKvPushdownPolicy) -> Self {
+    Self {
+      policy,
+      kind,
+      collation: CollationHint::C,
+      numeric_prec: None,
+      tail_escape: false,
+    }
+  }
+
+  /// Whether a `numeric` operand stays inside TiKV precision.
+  fn numeric_safe(self) -> bool {
+    match self.kind {
+      Some(SqlType::Numeric) => matches!(self.numeric_prec, Some(prec) if prec <= 38),
+      _ => true,
+    }
+  }
+}
+
+/// Evaluates one node after its children have been memoized.
+pub(super) fn evaluate(
+  node: &ExprNode,
+  ir: &ExprIr<'_>,
+  memo: &[Option<NodeInfo>],
+  hint: &SchemaHint<'_>,
+  eval_policy: EvalPolicy,
+) -> NodeInfo {
+  match node {
+    ExprNode::Null => NodeInfo::leaf(None, TiKvPushdownPolicy::ExactPushable),
+    ExprNode::Bool(_) => NodeInfo::leaf(Some(SqlType::Bool), TiKvPushdownPolicy::ExactPushable),
+    ExprNode::Int1(_) => int_leaf(SqlType::Int1),
+    ExprNode::Uint1(_) => int_leaf(SqlType::Uint1),
+    ExprNode::Int2(_) => int_leaf(SqlType::Int2),
+    ExprNode::Uint2(_) => int_leaf(SqlType::Uint2),
+    ExprNode::Int4(_) => int_leaf(SqlType::Int4),
+    ExprNode::Uint4(_) => int_leaf(SqlType::Uint4),
+    ExprNode::Int8(_) => int_leaf(SqlType::Int8),
+    ExprNode::Uint8(_) => int_leaf(SqlType::Uint8),
+    // `Int128`/`Uint128` and unsubstituted parameters have no TiPB literal
+    // form in the coprocessor compiler, so they must never reach a DAG plan
+    // even when their schema facts are fully known.
+    ExprNode::Int128(_) => local_leaf(SqlType::Int128),
+    ExprNode::Uint128(_) => local_leaf(SqlType::Uint128),
+    ExprNode::Float4(value) => float_leaf(SqlType::Float4, f64::from(*value)),
+    ExprNode::Float8(value) => float_leaf(SqlType::Float8, *value),
+    ExprNode::Text(text) => {
+      let mut info = NodeInfo::leaf(Some(SqlType::Text), TiKvPushdownPolicy::ExactPushable);
+      info.tail_escape = has_tail_escape(text);
+      if eval_policy.empty_str_is_null && text.is_empty() {
+        info.policy = TiKvPushdownPolicy::LocalOnly;
+      }
+      info
+    }
+    ExprNode::Bytea(_) => NodeInfo::leaf(Some(SqlType::Bytea), TiKvPushdownPolicy::ExactPushable),
+    // UUID values are encoded as opaque blobs, which TiKV compares exactly.
+    ExprNode::Uuid(_) => NodeInfo::leaf(Some(SqlType::Uuid), TiKvPushdownPolicy::ExactPushable),
+    ExprNode::Column(slot) => column_info(hint.column(*slot), eval_policy),
+    ExprNode::Param(slot) => {
+      let info = column_info(hint.param(*slot), eval_policy);
+      NodeInfo {
+        policy: TiKvPushdownPolicy::LocalOnly,
+        ..info
+      }
+    }
+    ExprNode::Unary { op, arg } => unary_info(*op, child_info(memo, *arg), eval_policy),
+    ExprNode::Binary { op, left, right } => binary_info(
+      *op,
+      child_info(memo, *left),
+      child_info(memo, *right),
+      eval_policy,
+    ),
+    ExprNode::And(left, right) => logic_info(child_info(memo, *left), child_info(memo, *right)),
+    ExprNode::Or(left, right) => logic_info(child_info(memo, *left), child_info(memo, *right)),
+    ExprNode::Not(arg) => {
+      let child = child_info(memo, *arg);
+      if bool_operand(child.kind) {
+        predicate_info(child.policy)
+      } else {
+        local_bool()
+      }
+    }
+    ExprNode::IsDistinct { left, right, .. } => {
+      let left = child_info(memo, *left);
+      let right = child_info(memo, *right);
+      let base = left.policy.merge(right.policy);
+      predicate_info(equality_policy(left, right, base, eval_policy))
+    }
+    ExprNode::Case { when_li, default } => {
+      case_info(when_li.clone(), *default, ir, memo, eval_policy)
+    }
+    ExprNode::Coalesce(range) => coalesce_info(range.clone(), ir, memo, eval_policy),
+    ExprNode::NullIf(left, right) => {
+      let left = child_info(memo, *left);
+      let right = child_info(memo, *right);
+      let base = left.policy.merge(right.policy);
+      NodeInfo {
+        policy: equality_policy(left, right, base, eval_policy),
+        kind: left.kind,
+        collation: merge_collation(left.collation, right.collation),
+        numeric_prec: left.numeric_prec,
+        tail_escape: false,
+      }
+    }
+    ExprNode::Cast { arg, to } => {
+      let child = child_info(memo, *arg);
+      let policy = cast_policy(*to, child, eval_policy);
+      NodeInfo {
+        policy,
+        kind: Some(*to),
+        collation: if *to == SqlType::Text {
+          child.collation
+        } else {
+          CollationHint::C
+        },
+        numeric_prec: if *to == SqlType::Numeric {
+          child.numeric_prec
+        } else {
+          None
+        },
+        tail_escape: false,
+      }
+    }
+    ExprNode::FuncCall { id, arg_li } => func_info(*id, arg_li.clone(), ir, memo, eval_policy),
+  }
+}
+
+/// Reads memoized child facts, defaulting to local-only on a malformed edge.
+pub(super) fn child_info(memo: &[Option<NodeInfo>], id: ExprId) -> NodeInfo {
+  memo
+    .get(id.index())
+    .and_then(|info| *info)
+    .unwrap_or(NodeInfo::LOCAL)
+}
+
+/// Facts for a `CASE` node.
+fn case_info(
+  when_li: Range<u32>,
+  default: ExprId,
+  ir: &ExprIr<'_>,
+  memo: &[Option<NodeInfo>],
+  eval_policy: EvalPolicy,
+) -> NodeInfo {
+  let Some(arg_li) = ir.arg_slice(when_li.clone()) else {
+    return NodeInfo::LOCAL;
+  };
+  if arg_li.len() % 2 != 0 {
+    return NodeInfo::LOCAL;
+  }
+  let mut policy = TiKvPushdownPolicy::ExactPushable;
+  for (index, id) in arg_li.iter().enumerate() {
+    let child = child_info(memo, *id);
+    // Every WHEN arm must be boolean; TiKV has no implicit coercion.
+    if index % 2 == 0 && !bool_operand(child.kind) {
+      return NodeInfo::LOCAL;
+    }
+    policy = policy.merge(child.policy);
+  }
+  let mut kind = None;
+  let mut collation = CollationHint::C;
+  let mut numeric_prec = None;
+  let mut numeric_seen = false;
+  for pair in arg_li.as_chunks::<2>().0 {
+    let then = child_info(memo, pair[1]);
+    kind = merge_kind(kind, then.kind);
+    collation = merge_collation(collation, then.collation);
+    numeric_prec = merge_prec(
+      numeric_prec,
+      then.numeric_prec,
+      then.kind,
+      &mut numeric_seen,
+    );
+  }
+  let fallback = child_info(memo, default);
+  policy = policy.merge(fallback.policy);
+  kind = merge_kind(kind, fallback.kind);
+  collation = merge_collation(collation, fallback.collation);
+  numeric_prec = merge_prec(
+    numeric_prec,
+    fallback.numeric_prec,
+    fallback.kind,
+    &mut numeric_seen,
+  );
+  let policy = result_policy(policy, kind, numeric_prec, eval_policy);
+  NodeInfo {
+    policy,
+    kind,
+    collation,
+    numeric_prec,
+    tail_escape: false,
+  }
+}
+
+/// Facts for a `COALESCE` node.
+fn coalesce_info(
+  range: Range<u32>,
+  ir: &ExprIr<'_>,
+  memo: &[Option<NodeInfo>],
+  eval_policy: EvalPolicy,
+) -> NodeInfo {
+  let Some(arg_li) = ir.arg_slice(range) else {
+    return NodeInfo::LOCAL;
+  };
+  if arg_li.is_empty() {
+    return NodeInfo::LOCAL;
+  }
+  let mut policy = TiKvPushdownPolicy::ExactPushable;
+  let mut kind = None;
+  let mut collation = CollationHint::C;
+  let mut numeric_prec = None;
+  let mut numeric_seen = false;
+  for id in arg_li {
+    let child = child_info(memo, *id);
+    policy = policy.merge(child.policy);
+    kind = merge_kind(kind, child.kind);
+    collation = merge_collation(collation, child.collation);
+    numeric_prec = merge_prec(
+      numeric_prec,
+      child.numeric_prec,
+      child.kind,
+      &mut numeric_seen,
+    );
+  }
+  let policy = result_policy(policy, kind, numeric_prec, eval_policy);
+  NodeInfo {
+    policy,
+    kind,
+    collation,
+    numeric_prec,
+    tail_escape: false,
+  }
+}
+
+/// Rejects a result type TiKV cannot emit and adds the finite-float guard.
+fn result_policy(
+  policy: TiKvPushdownPolicy,
+  kind: Option<SqlType>,
+  numeric_prec: Option<u16>,
+  eval_policy: EvalPolicy,
+) -> TiKvPushdownPolicy {
+  if !kind.is_none_or(scalar_supported) {
+    return TiKvPushdownPolicy::LocalOnly;
+  }
+  // An unbounded `numeric` branch can exceed `MyDecimal` precision.
+  if kind == Some(SqlType::Numeric) && !matches!(numeric_prec, Some(prec) if prec <= 38) {
+    return TiKvPushdownPolicy::LocalOnly;
+  }
+  // Empty strings and NULL propagation differ between dialects, so a text
+  // result cannot be pushed under Oracle semantics.
+  if eval_policy.empty_str_is_null && is_text(kind) {
+    return TiKvPushdownPolicy::LocalOnly;
+  }
+  if is_float(kind) {
+    policy.merge(TiKvPushdownPolicy::GuardPushable(
+      PushdownGuard::NON_NAN_FLOAT,
+    ))
+  } else {
+    policy
+  }
+}
+
+/// Leaf facts for an integer literal.
+fn int_leaf(kind: SqlType) -> NodeInfo {
+  NodeInfo::leaf(Some(kind), TiKvPushdownPolicy::ExactPushable)
+}
+
+/// Leaf facts for a typed value the coprocessor compiler cannot encode.
+fn local_leaf(kind: SqlType) -> NodeInfo {
+  NodeInfo::leaf(Some(kind), TiKvPushdownPolicy::LocalOnly)
+}
+
+/// Leaf facts for a float literal; a literal `NaN` cannot become `NULL`.
+fn float_leaf(kind: SqlType, value: f64) -> NodeInfo {
+  let policy = if value.is_nan() {
+    TiKvPushdownPolicy::LocalOnly
+  } else {
+    TiKvPushdownPolicy::ExactPushable
+  };
+  NodeInfo::leaf(Some(kind), policy)
+}
+
+/// Facts for a column slot.
+fn column_info(hint: Option<ColumnHint>, eval_policy: EvalPolicy) -> NodeInfo {
+  let Some(hint) = hint else {
+    return NodeInfo::LOCAL;
+  };
+  let supported = column_supported(hint.kind)
+    && (hint.kind != SqlType::Numeric || matches!(hint.numeric_prec, Some(prec) if prec <= 38));
+  // Oracle collapses every empty string, including one stored in a column, so
+  // no text column can be compared inside TiKV under that policy.
+  let policy = if supported && !(eval_policy.empty_str_is_null && is_text(Some(hint.kind))) {
+    TiKvPushdownPolicy::ExactPushable
+  } else {
+    TiKvPushdownPolicy::LocalOnly
+  };
+  NodeInfo {
+    policy,
+    kind: Some(hint.kind),
+    collation: hint.collation,
+    numeric_prec: hint.numeric_prec,
+    tail_escape: false,
+  }
+}
+
+/// Whether a LIKE template ends in an escape character that escapes nothing.
+fn has_tail_escape(text: &str) -> bool {
+  let tail = text.bytes().rev().take_while(|byte| *byte == b'\\').count();
+  tail % 2 == 1
+}
+
+/// Whether an operand can feed a three-valued logical operator.
+#[inline]
+fn bool_operand(kind: Option<SqlType>) -> bool {
+  matches!(kind, None | Some(SqlType::Bool))
+}
+
+/// Facts for a three-valued logical operator.
+fn logic_info(left: NodeInfo, right: NodeInfo) -> NodeInfo {
+  if bool_operand(left.kind) && bool_operand(right.kind) {
+    predicate_info(left.policy.merge(right.policy))
+  } else {
+    local_bool()
+  }
+}
+
+/// Facts for a predicate whose children already carry their policies.
+fn predicate_info(policy: TiKvPushdownPolicy) -> NodeInfo {
+  NodeInfo {
+    policy,
+    kind: Some(SqlType::Bool),
+    collation: CollationHint::C,
+    numeric_prec: None,
+    tail_escape: false,
+  }
+}
+
+/// Local-only facts for a boolean result.
+fn local_bool() -> NodeInfo {
+  predicate_info(TiKvPushdownPolicy::LocalOnly)
+}
+
+/// Facts for a unary operator.
+fn unary_info(op: UnaryOp, child: NodeInfo, eval_policy: EvalPolicy) -> NodeInfo {
+  let mut info = NodeInfo {
+    policy: child.policy,
+    kind: child.kind,
+    collation: child.collation,
+    numeric_prec: child.numeric_prec,
+    tail_escape: false,
+  };
+  match op {
+    UnaryOp::IsNull | UnaryOp::IsNotNull | UnaryOp::IsUnknown => {
+      // TiKV stores floats as `NotNan<f64>`, which turns a NaN into SQL NULL,
+      // so `float_col IS NULL` needs the finite guard too.
+      if is_float(child.kind) {
+        info.policy = info.policy.merge(TiKvPushdownPolicy::GuardPushable(
+          PushdownGuard::NON_NAN_FLOAT,
+        ));
+      }
+      info.kind = Some(SqlType::Bool);
+      info.collation = CollationHint::C;
+      info.numeric_prec = None;
+    }
+    UnaryOp::Not | UnaryOp::IsTrue | UnaryOp::IsFalse => {
+      if !bool_operand(child.kind) {
+        info.policy = TiKvPushdownPolicy::LocalOnly;
+      }
+      info.kind = Some(SqlType::Bool);
+      info.collation = CollationHint::C;
+      info.numeric_prec = None;
+    }
+    UnaryOp::Neg | UnaryOp::Abs => {
+      info.policy = neg_abs_policy(child, info.policy);
+    }
+    UnaryOp::BitNot => {
+      // TiKV complements an unsigned 64-bit value. Narrow unsigned widths mask
+      // back to their own width locally, and signed values use MySQL's
+      // unsigned result, so only `Uint8` is equivalent.
+      if child.kind != Some(SqlType::Uint8) {
+        info.policy = TiKvPushdownPolicy::LocalOnly;
+      }
+    }
+  }
+  if eval_policy.empty_str_is_null && is_text(info.kind) {
+    info.policy = TiKvPushdownPolicy::LocalOnly;
+  }
+  info
+}
+
+/// Policy for `-x` and `abs(x)`.
+pub(super) fn neg_abs_policy(child: NodeInfo, base: TiKvPushdownPolicy) -> TiKvPushdownPolicy {
+  if is_float(child.kind) {
+    base.merge(TiKvPushdownPolicy::GuardPushable(
+      PushdownGuard::NON_NAN_FLOAT,
+    ))
+  } else if is_integer(child.kind) {
+    base.merge(TiKvPushdownPolicy::GuardPushable(
+      PushdownGuard::SAFE_INTEGER_ARITH,
+    ))
+  } else if child.kind == Some(SqlType::Numeric) && child.numeric_safe() {
+    base.merge(TiKvPushdownPolicy::GuardPushable(
+      PushdownGuard::SAFE_NUMERIC,
+    ))
+  } else {
+    TiKvPushdownPolicy::LocalOnly
+  }
+}

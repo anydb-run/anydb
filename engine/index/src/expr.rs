@@ -393,11 +393,11 @@ impl Writer {
       }
       ExprNode::Int128(value) => {
         self.u8(tag::INT128);
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.buf.extend_from_slice(&value.get().to_le_bytes());
       }
       ExprNode::Uint128(value) => {
         self.u8(tag::UINT128);
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.buf.extend_from_slice(&value.get().to_le_bytes());
       }
       ExprNode::Float4(value) => {
         self.u8(tag::FLOAT4);
@@ -591,8 +591,8 @@ impl<'a> Reader<'a> {
       tag::UINT4 => ExprNode::Uint4(self.u32()?),
       tag::INT8 => ExprNode::Int8(self.u64()? as i64),
       tag::UINT8 => ExprNode::Uint8(self.u64()?),
-      tag::INT128 => ExprNode::Int128(self.i128()?),
-      tag::UINT128 => ExprNode::Uint128(self.i128()? as u128),
+      tag::INT128 => ExprNode::Int128(self.i128()?.into()),
+      tag::UINT128 => ExprNode::Uint128((self.i128()? as u128).into()),
       tag::FLOAT4 => ExprNode::Float4(self.f32()?),
       tag::FLOAT8 => ExprNode::Float8(self.f64()?),
       tag::TEXT => {

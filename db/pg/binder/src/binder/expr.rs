@@ -746,7 +746,7 @@ impl<C: CatalogView> Binder<'_, C> {
           && let Some(bits) = bit_literal_int(value.as_str(), *kind)
         {
           return self.make_expr(
-            ExprNode::Uint128(bits),
+            ExprNode::Uint128(bits.into()),
             ExprTy {
               sql_type: SqlType::Uint128,
               nullable: false,
@@ -945,7 +945,7 @@ impl<C: CatalogView> Binder<'_, C> {
         );
       }
       return self.make_expr(
-        ExprNode::Int128(value),
+        ExprNode::Int128(value.into()),
         ExprTy {
           sql_type: SqlType::Int128,
           nullable: false,
@@ -954,7 +954,7 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     if let Ok(value) = u128::from_str_radix(digits, radix) {
       return self.make_expr(
-        ExprNode::Uint128(value),
+        ExprNode::Uint128(value.into()),
         ExprTy {
           sql_type: SqlType::Uint128,
           nullable: false,
@@ -984,7 +984,7 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     if u128::from_str_radix(digits, radix) == Ok(i128::MIN.unsigned_abs()) {
       return Ok(Some(self.make_expr(
-        ExprNode::Int128(i128::MIN),
+        ExprNode::Int128(i128::MIN.into()),
         ExprTy {
           sql_type: SqlType::Int128,
           nullable: false,

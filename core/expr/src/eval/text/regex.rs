@@ -4,7 +4,10 @@ use std::borrow::Cow;
 
 use anydb_base::Datum;
 
-use super::super::{CompiledRegex, EvalCtx, ops::as_text};
+use super::{
+  super::{CompiledRegex, EvalCtx, op::as_text},
+  basic::MAX_RESULT,
+};
 use crate::{
   error::{Error, Result},
   text,
@@ -102,7 +105,11 @@ pub(crate) fn regexp_replace<'a>(
         }
       }
     };
-    Ok(Datum::Text(ctx.alloc_text(replaced.as_ref())))
+    let replaced = replaced.as_ref();
+    if replaced.len() > MAX_RESULT {
+      return Err(Error::InvalidArgument("regexp_replace result is too large"));
+    }
+    Ok(Datum::Text(ctx.alloc_text(replaced)))
   })
 }
 
@@ -143,7 +150,7 @@ pub(crate) fn regexp_split_to_array<'a>(
     }
   })?;
   out.push('}');
-  Ok(Datum::Text(ctx.alloc_text(&out)))
+  Ok(Datum::Text(ctx.alloc_text_owned(out)))
 }
 
 /// Appends one PostgreSQL text-array element, quoting delimiters, empty, or `"NULL"`.
@@ -224,10 +231,17 @@ pub(crate) fn format_text<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Res
           out.push('\'');
         }
       },
-      _ => unreachable!(),
+      _ => {
+        return Err(Error::InvalidArgument(
+          "unrecognized format() type specifier",
+        ));
+      }
     }
   }
-  Ok(Datum::Text(ctx.alloc_text(&out)))
+  if out.len() > MAX_RESULT {
+    return Err(Error::InvalidArgument("format result is too large"));
+  }
+  Ok(Datum::Text(ctx.alloc_text_owned(out)))
 }
 
 /// Translates a PostgreSQL replacement string into the `regex` crate syntax.

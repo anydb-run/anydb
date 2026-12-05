@@ -8,8 +8,8 @@ use std::error::Error;
 
 use anydb_base::SqlType;
 use anydb_expr::{
-  BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, TiKvPushdownPolicy, UnaryOp,
-  is_tikv_pushable,
+  BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint,
+  TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
 use anydb_kv::compile_expr_ir;
 use anydb_kv_proto::tipb::ScalarFuncSig;
@@ -18,7 +18,7 @@ use anydb_kv_proto::tipb::ScalarFuncSig;
 fn assert_pushable(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId, col_li: &[ColumnHint]) {
   let ir = ExprIr::new(node_li, arg_li);
   let hint = SchemaHint::new(col_li, &[]);
-  let policy = is_tikv_pushable(&ir, root, &hint);
+  let policy = is_tikv_pushable(&ir, root, &hint, EvalPolicy::PG);
   assert!(
     !matches!(policy, TiKvPushdownPolicy::LocalOnly),
     "classifier rejected a pushable expression: {node_li:?}"
@@ -40,7 +40,7 @@ fn assert_signature(
   let ir = ExprIr::new(node_li, arg_li);
   let hint = SchemaHint::new(col_li, &[]);
   assert!(
-    !is_tikv_pushable(&ir, root, &hint).is_local(),
+    !is_tikv_pushable(&ir, root, &hint, EvalPolicy::PG).is_local(),
     "classifier rejected a pushable expression: {node_li:?}"
   );
   let compiled = compile_expr_ir(&ir, root, &hint);
@@ -55,7 +55,7 @@ fn assert_local(node_li: &[ExprNode], root: ExprId, col_li: &[ColumnHint]) {
   let ir = ExprIr::from_node_li(node_li);
   let hint = SchemaHint::new(col_li, &[]);
   assert!(
-    is_tikv_pushable(&ir, root, &hint).is_local(),
+    is_tikv_pushable(&ir, root, &hint, EvalPolicy::PG).is_local(),
     "classifier accepted a local-only expression: {node_li:?}"
   );
 }
@@ -85,21 +85,30 @@ fn every_pushable_literal_lowers_to_tipb() {
   assert_pushable(&text, &[], ExprId(0), &int_hint);
   let byte_li = [ExprNode::Bytea(&[1, 2, 3])];
   assert_pushable(&byte_li, &[], ExprId(0), &int_hint);
+  // UUIDs travel as opaque sixteen-byte blobs and compare exactly.
+  let uuid = [ExprNode::Uuid([0_u8; 16])];
+  assert_pushable(&uuid, &[], ExprId(0), &int_hint);
 }
 
 #[test]
 fn local_only_literal_stays_local() {
   let int_hint = [ColumnHint::new(SqlType::Int4)];
-  let int128 = [ExprNode::Int128(1)];
+  let int128 = [ExprNode::Int128(1_i128.into())];
   assert_local(&int128, ExprId(0), &int_hint);
-  let uint128 = [ExprNode::Uint128(1)];
+  let uint128 = [ExprNode::Uint128(1_u128.into())];
   assert_local(&uint128, ExprId(0), &int_hint);
-  let uuid = [ExprNode::Uuid([0_u8; 16])];
-  assert_local(&uuid, ExprId(0), &int_hint);
   let param = [ExprNode::Param(0)];
   let param_hint = [ColumnHint::new(SqlType::Int4)];
   let ir = ExprIr::from_node_li(&param);
-  assert!(is_tikv_pushable(&ir, ExprId(0), &SchemaHint::new(&param_hint, &[])).is_local());
+  assert!(
+    is_tikv_pushable(
+      &ir,
+      ExprId(0),
+      &SchemaHint::new(&param_hint, &[]),
+      EvalPolicy::PG
+    )
+    .is_local()
+  );
 }
 
 #[test]
@@ -458,7 +467,7 @@ fn is_distinct_negation_matches_sql() -> Result<(), Box<dyn Error>> {
       },
     ];
     let ir = ExprIr::from_node_li(&node_li);
-    assert!(!is_tikv_pushable(&ir, ExprId(2), &hint).is_local());
+    assert!(!is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
     let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
     if negated {
       // IS NOT DISTINCT FROM keeps the raw NULL-safe equality result.
@@ -518,4 +527,63 @@ fn mixed_numeric_operand_lowers_to_wider_signature() {
     &bool_hint,
     ScalarFuncSig::CaseWhenReal,
   );
+}
+
+#[test]
+fn released_builtins_lower_to_tipb() {
+  let int_hint = [
+    ColumnHint::new(SqlType::Int4),
+    ColumnHint::new(SqlType::Int4),
+  ];
+  let binary = [ExprNode::Column(0), ExprNode::Column(1)];
+  let arg_li = [ExprId(0), ExprId(1)];
+  for id in [FuncId::Greatest, FuncId::Least, FuncId::Mod] {
+    let mut node_li = binary.to_vec();
+    node_li.push(ExprNode::FuncCall { id, arg_li: 0..2 });
+    assert_pushable(&node_li, &arg_li, ExprId(2), &int_hint);
+  }
+
+  let text_hint = [
+    ColumnHint::new(SqlType::Text),
+    ColumnHint::new(SqlType::Text),
+  ];
+  let concat = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::FuncCall {
+      id: FuncId::Concat,
+      arg_li: 0..2,
+    },
+  ];
+  assert_pushable(&concat, &arg_li, ExprId(2), &text_hint);
+
+  let like = [
+    ExprNode::Column(0),
+    ExprNode::Text("a%"),
+    ExprNode::FuncCall {
+      id: FuncId::Like,
+      arg_li: 0..2,
+    },
+  ];
+  assert_pushable(&like, &arg_li, ExprId(2), &text_hint);
+
+  let float_hint = [ColumnHint::new(SqlType::Float8)];
+  let math = [
+    ExprNode::Column(0),
+    ExprNode::FuncCall {
+      id: FuncId::Ceil,
+      arg_li: 0..1,
+    },
+  ];
+  assert_pushable(&math, &[ExprId(0)], ExprId(1), &float_hint);
+
+  let numeric_hint = [ColumnHint::numeric(20)];
+  let abs = [
+    ExprNode::Column(0),
+    ExprNode::FuncCall {
+      id: FuncId::Abs,
+      arg_li: 0..1,
+    },
+  ];
+  assert_pushable(&abs, &[ExprId(0)], ExprId(1), &numeric_hint);
 }

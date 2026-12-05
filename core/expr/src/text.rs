@@ -66,12 +66,12 @@ pub(crate) fn like_match(text: &str, pattern: &str) -> Result<bool> {
 pub(crate) fn similar_to_regex(pattern: &str) -> String {
   let mut out = String::with_capacity(pattern.len().saturating_add(8));
   out.push_str("^(?:");
-  let mut chars = pattern.chars();
-  while let Some(ch) = chars.next() {
+  let mut char_it = pattern.chars();
+  while let Some(ch) = char_it.next() {
     match ch {
       '%' => out.push_str(".*"),
       '_' => out.push('.'),
-      '\\' => match chars.next() {
+      '\\' => match char_it.next() {
         Some(escaped) => {
           out.push('\\');
           out.push(escaped);

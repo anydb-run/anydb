@@ -92,7 +92,7 @@ func_table! {
   Left => "left", [SqlType::Text, SqlType::Int4], SqlType::Text, false;
   Right => "right", [SqlType::Text, SqlType::Int4], SqlType::Text, false;
   Btrim => "btrim", [SqlType::Text], SqlType::Text, true;
-  Trim => "trim", [SqlType::Text], SqlType::Text, false;
+  Trim => "trim", [SqlType::Text], SqlType::Text, true;
   Ltrim => "ltrim", [SqlType::Text], SqlType::Text, true;
   Rtrim => "rtrim", [SqlType::Text], SqlType::Text, true;
   Lpad => "lpad", [SqlType::Text, SqlType::Int4], SqlType::Text, true;
@@ -101,10 +101,10 @@ func_table! {
   Ascii => "ascii", [SqlType::Text], SqlType::Int4, false;
   Chr => "chr", [SqlType::Int4], SqlType::Text, false;
   Format => "format", [SqlType::Text], SqlType::Text, true;
-  RegexpLike => "regexp_like", [SqlType::Text, SqlType::Text], SqlType::Bool, false;
-  RegexpMatch => "regexp_match", [SqlType::Text, SqlType::Text], SqlType::Text, false;
-  RegexpReplace => "regexp_replace", [SqlType::Text, SqlType::Text, SqlType::Text], SqlType::Text, false;
-  RegexpSplitToArray => "regexp_split_to_array", [SqlType::Text, SqlType::Text], SqlType::Text, false;
+  RegexpLike => "regexp_like", [SqlType::Text, SqlType::Text], SqlType::Bool, true;
+  RegexpMatch => "regexp_match", [SqlType::Text, SqlType::Text], SqlType::Text, true;
+  RegexpReplace => "regexp_replace", [SqlType::Text, SqlType::Text, SqlType::Text], SqlType::Text, true;
+  RegexpSplitToArray => "regexp_split_to_array", [SqlType::Text, SqlType::Text], SqlType::Text, true;
   Now => "now", [], SqlType::TimestampTz, false;
   TransactionTimestamp => "transaction_timestamp", [], SqlType::TimestampTz, false;
   StatementTimestamp => "statement_timestamp", [], SqlType::TimestampTz, false;
@@ -170,7 +170,7 @@ func_table! {
   Ceil => "ceil", [SqlType::Float8], SqlType::Float8, false;
   Ceiling => "ceiling", [SqlType::Float8], SqlType::Float8, false;
   Floor => "floor", [SqlType::Float8], SqlType::Float8, false;
-  Round => "round", [SqlType::Float8], SqlType::Float8, false;
+  Round => "round", [SqlType::Float8], SqlType::Float8, true;
   Trunc => "trunc", [SqlType::Float8], SqlType::Float8, false;
   Sqrt => "sqrt", [SqlType::Float8], SqlType::Float8, false;
   Power => "power", [SqlType::Float8, SqlType::Float8], SqlType::Float8, false;
@@ -211,8 +211,8 @@ func_table! {
   Sha384 => "sha384", [SqlType::Bytea], SqlType::Bytea, false;
   Sha512 => "sha512", [SqlType::Bytea], SqlType::Bytea, false;
   ToTimestamp => "to_timestamp", [SqlType::Float8], SqlType::TimestampTz, false;
-  PgSleep => "pg_sleep", [SqlType::Float8], SqlType::Void, false;
-  PgNotify => "pg_notify", [SqlType::Text, SqlType::Text], SqlType::Void, false;
+  Sleep => "pg_sleep", [SqlType::Float8], SqlType::Void, false;
+  Notify => "pg_notify", [SqlType::Text, SqlType::Text], SqlType::Void, false;
   ExtFunc => "__ext_func", [], SqlType::AnyElement, true;
 }
 

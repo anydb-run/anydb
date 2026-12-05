@@ -1,6 +1,7 @@
 //! JSONB built-ins with a zero-parse [`JsonbRef`] fast path and `sonic-rs` text fallback.
 
 use core::str::from_utf8;
+use std::borrow::Cow;
 
 use anydb_base::{
   Datum, Error as AnydbBaseError, JsonbDoc, JsonbRef, jsonb_build_array, jsonb_build_object,
@@ -8,7 +9,7 @@ use anydb_base::{
 };
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Value};
 
-use super::{EvalCtx, ops::as_text};
+use super::{EvalCtx, op::as_text};
 use crate::{
   error::{Error, Result},
   func::FuncId,
@@ -60,7 +61,7 @@ fn call_binary<'a>(
       };
       let mut out = Vec::new();
       val.write_root_bin(&mut out);
-      Ok(Datum::Jsonb(ctx.alloc_raw(&out)))
+      Ok(Datum::Jsonb(ctx.alloc_raw_owned(out)))
     }
     FuncId::JsonbGetText => {
       let key = as_text(second(arg_li)?)?;
@@ -76,16 +77,18 @@ fn call_binary<'a>(
     }
     FuncId::JsonbPathGet => {
       let seg_li = path_segment_li(second(arg_li)?)?;
-      let Some(val) = jb.navigate_path(&seg_li) else {
+      let ref_li: Vec<&str> = seg_li.iter().map(Cow::as_ref).collect();
+      let Some(val) = jb.navigate_path(&ref_li) else {
         return Ok(Datum::Null);
       };
       let mut out = Vec::new();
       val.write_root_bin(&mut out);
-      Ok(Datum::Jsonb(ctx.alloc_raw(&out)))
+      Ok(Datum::Jsonb(ctx.alloc_raw_owned(out)))
     }
     FuncId::JsonbPathGetText => {
       let seg_li = path_segment_li(second(arg_li)?)?;
-      let Some(val) = jb.navigate_path(&seg_li) else {
+      let ref_li: Vec<&str> = seg_li.iter().map(Cow::as_ref).collect();
+      let Some(val) = jb.navigate_path(&ref_li) else {
         return Ok(Datum::Null);
       };
       let mut out = Vec::new();
@@ -135,8 +138,9 @@ fn call_binary<'a>(
 
 /// Splits a textual JSON path such as `{a,"b,c"}` into navigation segments.
 ///
-/// Commas and braces inside a double-quoted key never terminate a segment.
-fn split_json_path(path: &str) -> Vec<&str> {
+/// Commas and braces inside a double-quoted key never terminate a segment,
+/// and a quoted key is unescaped (`\"`, `\\`) before navigation.
+fn split_json_path(path: &str) -> Vec<Cow<'_, str>> {
   let trimmed = path.trim();
   let body = trimmed
     .strip_prefix('{')
@@ -170,14 +174,34 @@ fn split_json_path(path: &str) -> Vec<&str> {
 }
 
 /// Trims and unquotes one path segment.
-fn push_path_segment<'a>(body: &'a str, start: usize, end: usize, out: &mut Vec<&'a str>) {
+fn push_path_segment<'a>(body: &'a str, start: usize, end: usize, out: &mut Vec<Cow<'a, str>>) {
   let segment = body[start..end].trim();
-  let segment = segment
+  let (segment, quoted) = segment
     .strip_prefix('"')
     .and_then(|rest| rest.strip_suffix('"'))
-    .unwrap_or(segment);
-  if !segment.is_empty() {
-    out.push(segment);
+    .map_or((segment, false), |inner| (inner, true));
+  if segment.is_empty() {
+    return;
+  }
+  if quoted && segment.contains('\\') {
+    let mut unescaped = String::with_capacity(segment.len());
+    let mut escaped = false;
+    for ch in segment.chars() {
+      if escaped {
+        unescaped.push(ch);
+        escaped = false;
+      } else if ch == '\\' {
+        escaped = true;
+      } else {
+        unescaped.push(ch);
+      }
+    }
+    if escaped {
+      unescaped.push('\\');
+    }
+    out.push(Cow::Owned(unescaped));
+  } else {
+    out.push(Cow::Borrowed(segment));
   }
 }
 
@@ -192,7 +216,7 @@ fn call_text<'a>(
       let value = parse(lhs)?;
       let key = as_text(second(arg_li)?)?;
       match navigate(&value, key) {
-        Some(found) => Ok(Datum::Text(ctx.alloc_text(&to_json(found)?))),
+        Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(to_json(found)?))),
         None => Ok(Datum::Null),
       }
     }
@@ -200,23 +224,25 @@ fn call_text<'a>(
       let value = parse(lhs)?;
       let key = as_text(second(arg_li)?)?;
       match navigate(&value, key).and_then(scalar_text) {
-        Some(found) => Ok(Datum::Text(ctx.alloc_text(&found))),
+        Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(found))),
         None => Ok(Datum::Null),
       }
     }
     FuncId::JsonbPathGet => {
       let value = parse(lhs)?;
       let seg_li = path_segment_li(second(arg_li)?)?;
-      match navigate_path(&value, &seg_li) {
-        Some(found) => Ok(Datum::Text(ctx.alloc_text(&to_json(found)?))),
+      let ref_li: Vec<&str> = seg_li.iter().map(Cow::as_ref).collect();
+      match navigate_path(&value, &ref_li) {
+        Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(to_json(found)?))),
         None => Ok(Datum::Null),
       }
     }
     FuncId::JsonbPathGetText => {
       let value = parse(lhs)?;
       let seg_li = path_segment_li(second(arg_li)?)?;
-      match navigate_path(&value, &seg_li).and_then(scalar_text) {
-        Some(found) => Ok(Datum::Text(ctx.alloc_text(&found))),
+      let ref_li: Vec<&str> = seg_li.iter().map(Cow::as_ref).collect();
+      match navigate_path(&value, &ref_li).and_then(scalar_text) {
+        Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(found))),
         None => Ok(Datum::Null),
       }
     }
@@ -443,6 +469,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
       let raw = jsonb_raw(target)?;
       let patch = jsonb_raw(value)?;
       let path_li = path_segment_li(path)?;
+      let ref_li: Vec<&str> = path_li.iter().map(Cow::as_ref).collect();
       let flag = match arg_li.get(3).copied() {
         None => id == FuncId::JsonbSet,
         Some(Datum::Null) => return Ok(Datum::Null),
@@ -450,14 +477,14 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
         Some(other) => {
           return Err(Error::TypeMismatch {
             expected: "bool",
-            actual: super::ops::type_name(other),
+            actual: super::op::type_name(other),
           });
         }
       };
       let doc = if id == FuncId::JsonbSet {
-        jsonb_set(raw, &path_li, patch, flag)
+        jsonb_set(raw, &ref_li, patch, flag)
       } else {
-        jsonb_insert(raw, &path_li, patch, flag)
+        jsonb_insert(raw, &ref_li, patch, flag)
       }
       .map_err(|err| match err {
         AnydbBaseError::KeyRange(msg)
@@ -476,12 +503,12 @@ fn jsonb_raw<'a>(datum: Datum<'a>) -> Result<&'a [u8]> {
     Datum::Jsonb(raw) => Ok(raw),
     other => Err(Error::TypeMismatch {
       expected: "jsonb",
-      actual: super::ops::type_name(other),
+      actual: super::op::type_name(other),
     }),
   }
 }
 
-fn path_segment_li<'a>(datum: Datum<'a>) -> Result<Vec<&'a str>> {
+fn path_segment_li<'a>(datum: Datum<'a>) -> Result<Vec<Cow<'a, str>>> {
   if let Datum::Array(array) = datum {
     let mut out = Vec::with_capacity(array.len());
     for index in 0..array.len() {
@@ -493,7 +520,7 @@ fn path_segment_li<'a>(datum: Datum<'a>) -> Result<Vec<&'a str>> {
       let text = array
         .get_str(index)
         .ok_or(Error::InvalidArgument("jsonb path element must be text"))?;
-      out.push(text);
+      out.push(Cow::Borrowed(text));
     }
     return Ok(out);
   }

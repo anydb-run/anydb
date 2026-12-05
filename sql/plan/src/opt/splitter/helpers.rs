@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Builds the expression policy encoded by a dialect.
+pub(crate) const fn dialect_eval_policy<D: SqlDialect>() -> EvalPolicy {
+  EvalPolicy {
+    empty_str_is_null: D::EMPTY_STR_IS_NULL,
+    concat_null_propagates: D::CONCAT_NULL_PROPAGATES,
+    div_by_zero_null: matches!(D::DIV_BY_ZERO, DivByZeroMode::NullWarning),
+    overflow_saturate: matches!(D::OVERFLOW_MODE, OverflowMode::SaturateWarning),
+  }
+}
+
 pub(crate) fn filter_cnt(state: &WalkState) -> u32 {
   u32::try_from(state.filter_li.len())
     .unwrap_or(u32::MAX)
@@ -675,10 +685,15 @@ pub(crate) fn guard_satisfied(
   let allowed = PushdownGuard::NON_NAN_FLOAT
     .union(PushdownGuard::SAFE_NUMERIC)
     .union(PushdownGuard::SAFE_INTEGER_ARITH)
-    .union(PushdownGuard::SAFE_INTEGER_DIV);
+    .union(PushdownGuard::SAFE_INTEGER_DIV)
+    .union(PushdownGuard::SAFE_FLOAT_ARITH)
+    .union(PushdownGuard::SAFE_FLOAT_DIV);
   if !allowed.contains(guard) {
     return false;
   }
+  // A subtree folded to an integer constant cannot overflow at run time, so
+  // the arithmetic guards only have to constrain column-backed work.
+  let constant = plan.expr.fold_i64(root).is_some();
   if guard.contains(PushdownGuard::NON_NAN_FLOAT) && expr_has_float(plan, root, hint) {
     return false;
   }
@@ -686,7 +701,10 @@ pub(crate) fn guard_satisfied(
     return false;
   }
   if (guard.contains(PushdownGuard::SAFE_INTEGER_ARITH)
-    || guard.contains(PushdownGuard::SAFE_INTEGER_DIV))
+    || guard.contains(PushdownGuard::SAFE_INTEGER_DIV)
+    || guard.contains(PushdownGuard::SAFE_FLOAT_ARITH)
+    || guard.contains(PushdownGuard::SAFE_FLOAT_DIV))
+    && !constant
     && expr_has_arith(plan, root)
   {
     return false;
@@ -721,11 +739,13 @@ pub(crate) fn expr_has_arith(plan: &PlanRef<'_>, root: ExprId) -> bool {
 
 pub(crate) fn expr_has_float(plan: &PlanRef<'_>, root: ExprId, hint: &SchemaHint<'_>) -> bool {
   let mut has_float = false;
-  visit_expr(plan, root, &mut |id, node| {
+  visit_expr(plan, root, &mut |_id, node| {
+    // Literal floats are already finite (a literal NaN stays local), so only
+    // column and parameter operands can introduce a runtime NaN.
     let kind = match node {
       ExprNode::Column(slot) => hint.column(*slot).map(|item| item.kind),
       ExprNode::Param(slot) => hint.param(*slot).map(|item| item.kind),
-      _ => Some(plan.expr_ty(id).sql_type),
+      _ => None,
     };
     if matches!(kind, Some(SqlType::Float4 | SqlType::Float8)) {
       has_float = true;
@@ -851,8 +871,8 @@ pub(crate) fn literal_u64(plan: &PlanRef<'_>, id: ExprId) -> Option<u64> {
     ExprNode::Uint4(value) => Some(u64::from(*value)),
     ExprNode::Int8(value) => u64::try_from(*value).ok(),
     ExprNode::Uint8(value) => Some(*value),
-    ExprNode::Int128(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint128(value) => u64::try_from(*value).ok(),
+    ExprNode::Int128(value) => u64::try_from(value.get()).ok(),
+    ExprNode::Uint128(value) => u64::try_from(value.get()).ok(),
     ExprNode::Cast { arg, .. } => literal_u64(plan, *arg),
     _ => None,
   }

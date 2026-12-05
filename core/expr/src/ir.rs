@@ -7,7 +7,7 @@
 
 use core::ops::Range;
 
-use anydb_base::SqlType;
+use anydb_base::{CompactI128, CompactU128, SqlType};
 
 use crate::func::FuncId;
 
@@ -151,10 +151,10 @@ pub enum ExprNode {
   Int8(i64),
   /// Unsigned 64-bit literal.
   Uint8(u64),
-  /// Signed 128-bit literal.
-  Int128(i128),
-  /// Unsigned 128-bit literal.
-  Uint128(u128),
+  /// Signed 128-bit literal, stored without 16-byte padding.
+  Int128(CompactI128),
+  /// Unsigned 128-bit literal, stored without 16-byte padding.
+  Uint128(CompactU128),
   /// `float4` literal.
   Float4(f32),
   /// `float8` literal.
@@ -289,6 +289,40 @@ impl<'a> ExprIr<'a> {
     self.arg_li.get(range.start as usize..range.end as usize)
   }
 
+  /// Visits every direct child id of `node`.
+  ///
+  /// Shared by the evaluator, batch driver and pushdown classifier so every
+  /// consumer walks the same operand shapes.
+  pub(crate) fn for_each_child(&self, node: &ExprNode, mut visit: impl FnMut(ExprId)) {
+    match node {
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => visit(*arg),
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::NullIf(left, right)
+      | ExprNode::IsDistinct { left, right, .. } => {
+        visit(*left);
+        visit(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        if let Some(arg_li) = self.arg_slice(when_li.clone()) {
+          for id in arg_li {
+            visit(*id);
+          }
+        }
+        visit(*default);
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        if let Some(arg_li) = self.arg_slice(range.clone()) {
+          for id in arg_li {
+            visit(*id);
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+
   /// Folds a constant integer expression to `i64`.
   ///
   /// The declared width of every intermediate value is preserved, so folding
@@ -321,7 +355,7 @@ impl<'a> ExprIr<'a> {
       ExprNode::Int2(value) => Some((SqlType::Int2, *value as i128)),
       ExprNode::Int4(value) => Some((SqlType::Int4, *value as i128)),
       ExprNode::Int8(value) => Some((SqlType::Int8, *value as i128)),
-      ExprNode::Int128(value) => Some((SqlType::Int128, *value)),
+      ExprNode::Int128(value) => Some((SqlType::Int128, value.get())),
       ExprNode::Uint1(value) => Some((SqlType::Uint1, *value as i128)),
       ExprNode::Uint2(value) => Some((SqlType::Uint2, *value as i128)),
       ExprNode::Uint4(value) => Some((SqlType::Uint4, *value as i128)),
@@ -333,8 +367,9 @@ impl<'a> ExprIr<'a> {
         }
       }
       ExprNode::Uint128(value) => {
-        if *value <= i64::MAX as u128 {
-          Some((SqlType::Uint128, *value as i128))
+        let value = value.get();
+        if value <= i64::MAX as u128 {
+          Some((SqlType::Uint128, value as i128))
         } else {
           None
         }

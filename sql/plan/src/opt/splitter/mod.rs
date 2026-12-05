@@ -5,11 +5,11 @@ use core::{marker::PhantomData, ops::Range, slice};
 use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, StorageTier, TierPolicy};
 use anydb_catalog::IndexMeta;
 use anydb_expr::{
-  BinaryOp, CollationHint, ColumnHint, ExprId, ExprNode, FuncId, PushdownGuard, SchemaHint,
-  TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
+  BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprNode, FuncId, PushdownGuard,
+  SchemaHint, TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
 use anydb_index::supports_tikv_index_pushdown;
-use anydb_sql_dialect::{PgDialect, PushdownFeature, SqlDialect};
+use anydb_sql_dialect::{DivByZeroMode, OverflowMode, PgDialect, PushdownFeature, SqlDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use xor_filter::FastLocalBloom;
 
@@ -653,7 +653,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         return false;
       }
       matches!(
-        is_tikv_pushable(&self.plan.expr, *expr, &hint),
+        is_tikv_pushable(&self.plan.expr, *expr, &hint, dialect_eval_policy::<D>()),
         TiKvPushdownPolicy::ExactPushable
       )
     })
@@ -754,7 +754,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           local_cnt = local_cnt.saturating_add(1);
           continue;
         }
-        match is_tikv_pushable(&self.plan.expr, conjunct, &hint) {
+        match is_tikv_pushable(&self.plan.expr, conjunct, &hint, dialect_eval_policy::<D>()) {
           TiKvPushdownPolicy::ExactPushable => push_li.push(conjunct),
           TiKvPushdownPolicy::GuardPushable(guard)
             if guard_satisfied(guard, &self.plan, &hint, conjunct) =>
