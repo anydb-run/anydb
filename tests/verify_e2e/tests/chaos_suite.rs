@@ -532,7 +532,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
     .with_dir(Rc::clone(&engine.dir));
     let repl_cfg = ReplConfig::new(tenant.tenant_id, database.db_id, "acme_db");
     let mut service = PgReplService::new(backend, repl_cfg);
-    service.assert_startup()?;
+    service.assert_startup().await?;
     let abort = AbortSource::new();
     let token = abort.token();
     let outcome = service

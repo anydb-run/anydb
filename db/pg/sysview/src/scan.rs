@@ -24,6 +24,7 @@ use anydb_pg_err::OidMap;
 use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
 use anydb_sql_ir::PolicyCommand;
 use hio::sync::Notify;
+use ihash::{HashMap, HashSet};
 
 use crate::{
   advisory::AdvisoryLockState,
@@ -927,7 +928,7 @@ fn billing_row_li<S: MetaSource>(
   match kind {
     BillingKind::TenantUsage => {
       let mut row_li = Vec::new();
-      let mut seen = ihash::HashSet::default();
+      let mut seen = HashSet::default();
       for scope in scope_li {
         if !ctx.session.admits(scope.tenant, scope.db) || !seen.insert(scope.tenant) {
           continue;
@@ -974,7 +975,7 @@ fn billing_row_li<S: MetaSource>(
           .usage
           .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
         let mut day_bucket_li: Vec<UsageBucket> = Vec::new();
-        let mut day_index = ihash::HashMap::default();
+        let mut day_index = HashMap::default();
         for bucket in ctx
           .usage
           .bucket_li_for(&ctx.session, scope.tenant, scope.db, None)

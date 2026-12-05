@@ -3,7 +3,7 @@
 use core::str::from_utf8;
 use std::{net::SocketAddr, rc::Rc};
 
-use anydb_base::Oid;
+use anydb_base::{Error, Oid};
 use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi, SessionIdentity};
 use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::{GucDelta, GucSetting};
@@ -97,8 +97,7 @@ impl IdleSessionSpi for PgIdleSession {
   }
 
   fn rehydrate_overlay(&mut self, _epoch: u64, payload: &[u8]) -> Result<(), anydb_base::Error> {
-    let (guc, prep) =
-      decode_overlay(payload).map_err(|_| anydb_base::Error::Codec("corrupt idle overlay"))?;
+    let (guc, prep) = decode_overlay(payload).map_err(|_| Error::Codec("corrupt idle overlay"))?;
     self.guc = guc;
     self.prep = prep;
     Ok(())

@@ -1,6 +1,6 @@
 //! `pgoutput` decoding state machine shared by the live subscriber and tests.
 
-use anydb_pg_proto::{DynamicOidMap, PgOutputMsg, PgOutputVersion, TupleData};
+use anydb_pg_proto::{DynamicOidMap, OldTuple, PgOutputMsg, PgOutputVersion, TupleData};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -327,6 +327,6 @@ impl InboundState {
 /// Borrows the tuple of an old tuple regardless of its key/full flavour.
 fn old_tuple<'a, 'b>(old: &'a anydb_pg_proto::OldTuple<'b>) -> &'a TupleData<'b> {
   match old {
-    anydb_pg_proto::OldTuple::Key(tuple) | anydb_pg_proto::OldTuple::Full(tuple) => tuple,
+    OldTuple::Key(tuple) | OldTuple::Full(tuple) => tuple,
   }
 }
