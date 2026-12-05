@@ -27,13 +27,6 @@ pub(crate) fn cast_value<'a>(
   if value.is_null() {
     return Ok(Datum::Null);
   }
-  // `xid`/`cid` are stored as 32-bit unsigned integers. The flat array layout
-  // has no `_xid`/`_cid` element tag, so their arrays share the `u32[]`
-  // representation and convert exactly like `u32[]`.
-  let to = match to.array_element() {
-    Some(SqlType::Xid | SqlType::Cid) => SqlType::Uint4Array,
-    _ => to,
-  };
   // `Datum::Array` reports the generic `anyarray` tag; resolve the concrete
   // array type from the element tag so the element pair drives the matrix.
   let from = match value {
