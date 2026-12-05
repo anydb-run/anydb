@@ -9,7 +9,6 @@
 use core::fmt::Write;
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_gen::{Error, Result};
 use anydb_parser::{
   Alias, AlterActionKind, AlterObject, AlterStmt, AlterTable, CommentStmt, ConflictAction,
   ConflictTarget, CreateObject, Distinct, DropBehavior, DropKind, DropStmt, Expr, ExprAstId,
@@ -20,7 +19,12 @@ use anydb_parser::{
   TypeName, UnaryOp, WindowDef, parse,
 };
 
-use crate::writer::{SqlWriter, quote_ident, write_format_type, write_ident, write_literal};
+use crate::{
+  Error, Result,
+  writer::{
+    SqlWriter, quote_ident, write_catalog_name, write_format_type, write_ident, write_literal,
+  },
+};
 
 /// Builtin functions the deparser schema-qualifies with `pg_catalog.`.
 static BUILTIN_FUNC: phf::Set<&'static str> = phf::phf_set! {
@@ -95,7 +99,7 @@ pub fn write_expr(arena: &anydb_parser::AstArena, id: ExprAstId, out: &mut SqlWr
     }
     Expr::NamedParam { name, .. } => {
       out.push_char(':');
-      out.push(name);
+      out.push_str(name);
     }
     Expr::Unary { op, expr, .. } => {
       out.push_char('(');
@@ -110,7 +114,7 @@ pub fn write_expr(arena: &anydb_parser::AstArena, id: ExprAstId, out: &mut SqlWr
       out.push_char('(');
       write_expr(arena, *left, out);
       out.push_char(' ');
-      out.push(op);
+      out.push_str(op);
       out.push_char(' ');
       write_expr(arena, *right, out);
       out.push_char(')');
@@ -208,7 +212,7 @@ pub fn write_expr(arena: &anydb_parser::AstArena, id: ExprAstId, out: &mut SqlWr
       } else {
         out.push_str(" IS ");
       }
-      out.push(kind);
+      out.push_str(kind);
       out.push_char(')');
     }
     Expr::InSubquery {
@@ -461,13 +465,13 @@ fn write_unary_op(op: &UnaryOp, out: &mut SqlWriter) {
     UnaryOp::Minus => out.push_char('-'),
     UnaryOp::Not => out.push_str("NOT"),
     UnaryOp::BitNot => out.push_char('~'),
-    UnaryOp::Other(text) => out.push(text),
+    UnaryOp::Other(text) => out.push_str(text),
   }
 }
 
 fn write_literal_value(lit: &Literal, out: &mut SqlWriter) {
   match lit {
-    Literal::Number { text, .. } => out.push(text),
+    Literal::Number { text, .. } => out.push_str(text),
     Literal::String { value, .. } => write_literal(&mut out.out, value),
     Literal::Bool(true) => out.push_str("TRUE"),
     Literal::Bool(false) => out.push_str("FALSE"),
@@ -513,7 +517,7 @@ fn write_func_name(arena: &anydb_parser::AstArena, list: NodeList, out: &mut Sql
   }
   let text = ident.as_str();
   if BUILTIN_FUNC.contains(text) {
-    out.catalog_name(text);
+    write_catalog_name(out, text);
     return;
   }
   let Some(canonical) = BUILTIN_FUNC
@@ -523,7 +527,7 @@ fn write_func_name(arena: &anydb_parser::AstArena, list: NodeList, out: &mut Sql
     out.ident(text);
     return;
   };
-  out.catalog_name(canonical);
+  write_catalog_name(out, canonical);
 }
 
 fn write_type_node(arena: &anydb_parser::AstArena, id: NodeId, out: &mut SqlWriter) {
@@ -557,7 +561,7 @@ pub fn write_type(arena: &anydb_parser::AstArena, ty: &TypeName, out: &mut SqlWr
           else {
             continue;
           };
-          out.push(text);
+          out.push_str(text);
         }
       }
       out.push_char(')');
@@ -1533,7 +1537,7 @@ fn write_order_item(arena: &anydb_parser::AstArena, item: &OrderByItem, out: &mu
   }
   if let Some(op) = &item.using_op {
     out.push_str(" USING ");
-    out.push(op);
+    out.push_str(op);
   }
 }
 

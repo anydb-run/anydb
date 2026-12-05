@@ -189,7 +189,6 @@ impl PlSessionHost {
       .table_li
       .retain(|snap| !snap.meta.name.as_str().eq_ignore_ascii_case(&lower));
     self.catalog.table_li.push(TableSnapshot {
-      rls: false,
       meta: meta.clone(),
       policy_li: Vec::new(),
       fk_li: Vec::new(),

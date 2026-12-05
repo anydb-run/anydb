@@ -5,9 +5,10 @@
 //! prefix, and register the virtual `SCOPE_COL_ID` as the first handle column
 //! so TiKV's `DecodeCommonHandle` never shifts it onto a user column.
 
+use core::cmp::Ordering;
 use std::{borrow::Cow, str};
 
-use anydb_base::{ColId, KeyBound, KeyRange, ScopeId, strinc};
+use anydb_base::{ColId, KeyBound, KeyRange, ScopeId, SqlType, strinc};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
 use anydb_tuple::{KeyDatum, encode_key};
 
@@ -23,6 +24,8 @@ pub const SCOPE_COL_ID: ColId = ColId(0);
 pub const SCOPE_KEY_PREFIX: u8 = 0x04;
 /// First byte above every Mode A scope.
 pub const SCOPE_UPPER_TAG: u8 = 0x05;
+/// An `IN` list at or above this many `OR` leaves becomes a runtime Bloom hint.
+const OR_CHAIN_LIMIT: usize = 128;
 
 /// Encoded prefix shared by every row of one Mode A scope.
 pub fn scope_prefix(scope_id: ScopeId) -> Vec<u8> {
@@ -48,11 +51,8 @@ pub fn clamp_range(range: &KeyRange, scope_id: ScopeId) -> Option<KeyRange> {
   let scope = scope_range(scope_id);
   let begin = max_lower(range.begin.clone(), scope.begin);
   let end = min_upper(range.end.clone(), scope.end);
-  if lower_below_upper(&begin, &end) {
-    Some(KeyRange { begin, end })
-  } else {
-    None
-  }
+  let clamped = KeyRange { begin, end };
+  (!clamped.is_empty()).then_some(clamped)
 }
 
 fn max_lower(left: KeyBound, right: KeyBound) -> KeyBound {
@@ -95,14 +95,6 @@ fn tighter(left: KeyBound, right: KeyBound) -> KeyBound {
   }
 }
 
-fn lower_below_upper(begin: &KeyBound, end: &KeyBound) -> bool {
-  match (begin.as_key(), end.as_key()) {
-    (Some(begin), Some(end)) => begin < end,
-    (Some(_), None) | (None, Some(_)) => true,
-    (None, None) => true,
-  }
-}
-
 /// Registers the virtual scope column at handle position zero.
 pub fn register_scope_col(primary_col_id_li: &mut Vec<ColId>, scope_id: Option<ScopeId>) -> usize {
   match scope_id {
@@ -128,7 +120,8 @@ pub fn index_scope_col_len(base_len: u32, scope_id: Option<ScopeId>) -> u32 {
 /// One pruned scan: sorted, non-overlapping ranges inside the scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneResult {
-  /// Extracted ranges.
+  /// Extracted ranges. Empty with `full == true` means the predicate is
+  /// unsatisfiable; empty with `full == false` means the scan is unprunable.
   pub range_li: Vec<KeyRange>,
   /// Mode A scope that was applied.
   pub scope_id: Option<ScopeId>,
@@ -147,71 +140,144 @@ pub fn prune_scan(
   key_slot: u32,
   scope_id: Option<ScopeId>,
 ) -> Result<PruneResult> {
-  let range_li = match filter {
-    Some(filter) => range_expr(plan, filter, key_slot, scope_id)?.unwrap_or_default(),
-    None => Vec::new(),
+  let scope_range = || match scope_id {
+    Some(scope) => scope_range(scope),
+    None => KeyRange::all(),
   };
-  if range_li.is_empty() {
-    let range = match scope_id {
-      Some(scope) => scope_range(scope),
-      None => KeyRange::all(),
-    };
+  let Some(filter) = filter else {
     return Ok(PruneResult {
-      range_li: vec![range],
+      range_li: vec![scope_range()],
       scope_id,
       full: false,
     });
-  }
+  };
+  let Some(out) = range_expr(plan, filter, key_slot, scope_id)? else {
+    return Ok(PruneResult {
+      range_li: vec![scope_range()],
+      scope_id,
+      full: false,
+    });
+  };
   Ok(PruneResult {
-    range_li: normalize(range_li),
+    range_li: normalize(out.range_li),
     scope_id,
-    full: false,
+    full: out.full,
   })
+}
+
+/// Result of one predicate branch plus whether it was fully SARGable.
+struct RangeOut {
+  range_li: Vec<KeyRange>,
+  full: bool,
+  leaf_cnt: usize,
 }
 
 /// Builds the key ranges implied by one boolean predicate.
 ///
-/// `None` means the predicate is not SARGable. `AND` intersects, `OR` unions
-/// and a non-SARGable conjunct is ignored because the local filter refines it.
+/// Evaluation uses an explicit RPN stack, so a left-deep `OR` chain with tens
+/// of thousands of leaves cannot overflow the thread stack. `None` means the
+/// predicate is not SARGable; an empty `Vec` with `full == true` means it is
+/// unsatisfiable.
 fn range_expr(
+  plan: &PlanRef<'_>,
+  root: ExprId,
+  key_slot: u32,
+  scope_id: Option<ScopeId>,
+) -> Result<Option<RangeOut>> {
+  enum Token {
+    Expr(ExprId),
+    Combine(bool),
+  }
+  enum Frame {
+    Visit(ExprId),
+    Combine(bool),
+  }
+  let mut token_li = Vec::new();
+  let mut stack = vec![Frame::Visit(root)];
+  while let Some(frame) = stack.pop() {
+    match frame {
+      Frame::Visit(id) => match plan.expr.node(id) {
+        Some(ExprNode::And(left, right)) => {
+          stack.push(Frame::Combine(true));
+          stack.push(Frame::Visit(*right));
+          stack.push(Frame::Visit(*left));
+        }
+        Some(ExprNode::Or(left, right)) => {
+          stack.push(Frame::Combine(false));
+          stack.push(Frame::Visit(*right));
+          stack.push(Frame::Visit(*left));
+        }
+        _ => token_li.push(Token::Expr(id)),
+      },
+      Frame::Combine(and) => token_li.push(Token::Combine(and)),
+    }
+  }
+
+  let mut value_li: Vec<Option<RangeOut>> = Vec::new();
+  for token in token_li {
+    match token {
+      Token::Expr(id) => value_li.push(leaf_range(plan, id, key_slot, scope_id)?),
+      Token::Combine(and) => {
+        let Some(right) = value_li.pop() else {
+          return Ok(None);
+        };
+        let Some(left) = value_li.pop() else {
+          return Ok(None);
+        };
+        value_li.push(combine(and, left, right));
+      }
+    }
+  }
+  Ok(value_li.pop().flatten())
+}
+
+fn combine(and: bool, left: Option<RangeOut>, right: Option<RangeOut>) -> Option<RangeOut> {
+  match (and, left, right) {
+    (true, Some(left), Some(right)) => Some(RangeOut {
+      range_li: intersect_list(&left.range_li, &right.range_li),
+      full: left.full && right.full,
+      leaf_cnt: left.leaf_cnt.saturating_add(right.leaf_cnt),
+    }),
+    (true, Some(one), None) | (true, None, Some(one)) => Some(one),
+    (true, None, None) => None,
+    (false, Some(left), Some(right)) => {
+      let leaf_cnt = left.leaf_cnt.saturating_add(right.leaf_cnt);
+      if leaf_cnt >= OR_CHAIN_LIMIT {
+        // Large static IN lists are handled by a runtime Bloom filter hint.
+        return None;
+      }
+      let mut range_li = left.range_li;
+      range_li.extend(right.range_li);
+      Some(RangeOut {
+        range_li: normalize(range_li),
+        full: left.full && right.full,
+        leaf_cnt,
+      })
+    }
+    (false, ..) => None,
+  }
+}
+
+fn leaf_range(
   plan: &PlanRef<'_>,
   id: ExprId,
   key_slot: u32,
   scope_id: Option<ScopeId>,
-) -> Result<Option<Vec<KeyRange>>> {
+) -> Result<Option<RangeOut>> {
   let Some(node) = plan.expr.node(id) else {
     return Ok(None);
   };
-  Ok(match node {
-    ExprNode::And(left, right) => {
-      let left = range_expr(plan, *left, key_slot, scope_id)?;
-      let right = range_expr(plan, *right, key_slot, scope_id)?;
-      match (left, right) {
-        (Some(left), Some(right)) => Some(intersect_list(&left, &right)),
-        (Some(one), None) | (None, Some(one)) => Some(one),
-        (None, None) => None,
-      }
-    }
-    ExprNode::Or(left, right) => {
-      if or_chain_len(plan, id) >= 128 {
-        // Large static IN lists are handled by a runtime Bloom filter hint.
-        return Ok(None);
-      }
-      let left = range_expr(plan, *left, key_slot, scope_id)?;
-      let right = range_expr(plan, *right, key_slot, scope_id)?;
-      match (left, right) {
-        (Some(mut left), Some(right)) => {
-          left.extend(right);
-          Some(normalize(left))
-        }
-        _ => None,
-      }
-    }
-    ExprNode::Binary { op, left, right } => {
-      comparison_range(plan, *op, *left, *right, key_slot, scope_id)?.map(|range| vec![range])
-    }
-    _ => None,
-  })
+  let ExprNode::Binary { op, left, right } = node else {
+    return Ok(None);
+  };
+  let Some(range) = comparison_range(plan, *op, *left, *right, key_slot, scope_id)? else {
+    return Ok(None);
+  };
+  Ok(Some(RangeOut {
+    range_li: vec![range],
+    full: true,
+    leaf_cnt: 1,
+  }))
 }
 
 pub fn intersect_list(left: &[KeyRange], right: &[KeyRange]) -> Vec<KeyRange> {
@@ -229,11 +295,8 @@ pub fn intersect_list(left: &[KeyRange], right: &[KeyRange]) -> Vec<KeyRange> {
 fn intersect_range(left: &KeyRange, right: &KeyRange) -> Option<KeyRange> {
   let begin = max_lower(left.begin.clone(), right.begin.clone());
   let end = min_upper(left.end.clone(), right.end.clone());
-  if lower_below_upper(&begin, &end) {
-    Some(KeyRange { begin, end })
-  } else {
-    None
-  }
+  let range = KeyRange { begin, end };
+  (!range.is_empty()).then_some(range)
 }
 
 fn comparison_range(
@@ -244,36 +307,56 @@ fn comparison_range(
   key_slot: u32,
   scope_id: Option<ScopeId>,
 ) -> Result<Option<KeyRange>> {
-  let (op, value) = if is_column(plan, left, key_slot) {
-    (op, literal_value(plan, right))
+  let (op, column, literal) = if is_column(plan, left, key_slot) {
+    (op, left, right)
   } else if is_column(plan, right, key_slot) {
-    (mirror(op), literal_value(plan, left))
+    (mirror(op), right, left)
   } else {
     return Ok(None);
   };
-  let Some(value) = value else {
+  let col_ty = plan.expr_ty(column).sql_type;
+  let Some(value) = literal_value(plan, literal) else {
     return Ok(None);
   };
-  let begin = encode_value(scope_id, &value)?;
+  let Some(begin) = encode_value(scope_id, col_ty, &value)? else {
+    return Ok(None);
+  };
   let range = match op {
-    BinaryOp::Eq => {
-      let end = next_key(&begin);
-      KeyRange::new(begin.as_slice(), end.as_slice())
-    }
+    BinaryOp::Eq => match next_key(&begin) {
+      Some(end) => KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end)),
+      None => KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Unbounded),
+    },
     BinaryOp::Lt => KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(begin)),
-    BinaryOp::Le => KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Included(begin)),
-    BinaryOp::Gt => KeyRange::with_bound(KeyBound::Excluded(begin), KeyBound::Unbounded),
+    BinaryOp::Le => match next_key(&begin) {
+      Some(end) => KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(end)),
+      None => KeyRange::all(),
+    },
+    BinaryOp::Gt => match next_key(&begin) {
+      Some(start) => KeyRange::with_bound(KeyBound::Included(start), KeyBound::Unbounded),
+      None => KeyRange::with_bound(KeyBound::Included(begin.clone()), KeyBound::Excluded(begin)),
+    },
     BinaryOp::Ge => KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Unbounded),
     BinaryOp::Like => {
-      let Some(prefix) = value.as_text().and_then(|text| text.strip_suffix('%')) else {
-        return Ok(None);
-      };
-      if prefix.contains('%') || prefix.contains('_') {
+      if !is_text_type(col_ty) {
         return Ok(None);
       }
-      let begin = encode_value(scope_id, &RangeValue::Bytes(Vec::from(prefix.as_bytes())))?;
-      let end = next_key(&begin);
-      KeyRange::new(begin.as_slice(), end.as_slice())
+      let Some(pattern) = value.as_text() else {
+        return Ok(None);
+      };
+      let Some(prefix) = like_prefix(pattern) else {
+        return Ok(None);
+      };
+      let prefix_value = RangeValue::Bytes(Vec::from(prefix.as_bytes()));
+      let Some(lower) = encode_value(scope_id, col_ty, &prefix_value)? else {
+        return Ok(None);
+      };
+      let end = strinc(prefix.as_bytes()).and_then(|next| {
+        encode_value(scope_id, col_ty, &RangeValue::Bytes(next))
+          .ok()
+          .flatten()
+      });
+      let end = end.map_or(KeyBound::Unbounded, KeyBound::Excluded);
+      KeyRange::with_bound(KeyBound::Included(lower), end)
     }
     _ => return Ok(None),
   };
@@ -281,6 +364,15 @@ fn comparison_range(
     Some(scope) => clamp_range(&range, scope),
     None => Some(range),
   })
+}
+
+/// Extracts the literal prefix of a `LIKE` pattern, rejecting escapes.
+fn like_prefix(pattern: &str) -> Option<&str> {
+  if pattern.contains('\\') {
+    return None;
+  }
+  let end = pattern.find(['%', '_']).unwrap_or(pattern.len());
+  (end > 0).then_some(&pattern[..end])
 }
 
 fn is_column(plan: &PlanRef<'_>, id: ExprId, slot: u32) -> bool {
@@ -300,8 +392,9 @@ fn mirror(op: BinaryOp) -> BinaryOp {
 /// A typed literal used to build a memcomparable key bound.
 #[derive(Debug, Clone, PartialEq)]
 enum RangeValue {
-  Int(i64),
-  Uint(u64),
+  Bool(bool),
+  Int(i128),
+  Uint(u128),
   Float(f64),
   Bytes(Vec<u8>),
 }
@@ -318,29 +411,31 @@ impl RangeValue {
     match self {
       Self::Int(value) => value.checked_neg().map(Self::Int),
       Self::Float(value) => Some(Self::Float(-value)),
-      Self::Uint(value) => i64::try_from(value).ok().map(|value| Self::Int(-value)),
-      Self::Bytes(_) => None,
+      Self::Uint(value) => i128::try_from(value).ok().map(|value| Self::Int(-value)),
+      Self::Bool(_) | Self::Bytes(_) => None,
     }
   }
 }
 
 fn literal_value(plan: &PlanRef<'_>, id: ExprId) -> Option<RangeValue> {
   match plan.expr.node(id)? {
-    ExprNode::Bool(value) => Some(RangeValue::Uint(u64::from(*value))),
-    ExprNode::Int1(value) => Some(RangeValue::Int(i64::from(*value))),
-    ExprNode::Int2(value) => Some(RangeValue::Int(i64::from(*value))),
-    ExprNode::Int4(value) => Some(RangeValue::Int(i64::from(*value))),
-    ExprNode::Int8(value) => Some(RangeValue::Int(*value)),
-    ExprNode::Int128(value) => Some(RangeValue::Int(i64::try_from(*value).ok()?)),
-    ExprNode::Uint1(value) => Some(RangeValue::Uint(u64::from(*value))),
-    ExprNode::Uint2(value) => Some(RangeValue::Uint(u64::from(*value))),
-    ExprNode::Uint4(value) => Some(RangeValue::Uint(u64::from(*value))),
-    ExprNode::Uint8(value) => Some(RangeValue::Uint(*value)),
-    ExprNode::Uint128(value) => Some(RangeValue::Uint(u64::try_from(*value).ok()?)),
+    ExprNode::Bool(value) => Some(RangeValue::Bool(*value)),
+    ExprNode::Int1(value) => Some(RangeValue::Int(i128::from(*value))),
+    ExprNode::Int2(value) => Some(RangeValue::Int(i128::from(*value))),
+    ExprNode::Int4(value) => Some(RangeValue::Int(i128::from(*value))),
+    ExprNode::Int8(value) => Some(RangeValue::Int(i128::from(*value))),
+    ExprNode::Int128(value) => Some(RangeValue::Int(*value)),
+    ExprNode::Uint1(value) => Some(RangeValue::Uint(u128::from(*value))),
+    ExprNode::Uint2(value) => Some(RangeValue::Uint(u128::from(*value))),
+    ExprNode::Uint4(value) => Some(RangeValue::Uint(u128::from(*value))),
+    ExprNode::Uint8(value) => Some(RangeValue::Uint(u128::from(*value))),
+    ExprNode::Uint128(value) => Some(RangeValue::Uint(*value)),
     ExprNode::Float4(value) => Some(RangeValue::Float(f64::from(*value))),
     ExprNode::Float8(value) => Some(RangeValue::Float(*value)),
     ExprNode::Text(value) => Some(RangeValue::Bytes(Vec::from(value.as_bytes()))),
-    ExprNode::Cast { arg, .. } => literal_value(plan, *arg),
+    // A cast is only peeled when it does not reinterpret the literal; a
+    // `CAST('5' AS int8)` must keep its integer key encoding or stay unpruned.
+    ExprNode::Cast { arg, to } => cast_value(literal_value(plan, *arg)?, *to),
     ExprNode::Unary {
       op: UnaryOp::Neg,
       arg,
@@ -357,71 +452,126 @@ fn literal_value(plan: &PlanRef<'_>, id: ExprId) -> Option<RangeValue> {
   }
 }
 
+/// Converts a literal through a cast only when the key encoding is unchanged.
+fn cast_value(value: RangeValue, to: SqlType) -> Option<RangeValue> {
+  match (value, to) {
+    (RangeValue::Int(value), ty) if is_int_type(ty) => Some(RangeValue::Int(value)),
+    (RangeValue::Uint(value), ty) if is_uint_type(ty) => Some(RangeValue::Uint(value)),
+    (RangeValue::Int(value), ty) if is_uint_type(ty) => {
+      u128::try_from(value).ok().map(RangeValue::Uint)
+    }
+    (RangeValue::Uint(value), ty) if is_int_type(ty) => {
+      i128::try_from(value).ok().map(RangeValue::Int)
+    }
+    (RangeValue::Bytes(value), ty) if is_text_type(ty) => Some(RangeValue::Bytes(value)),
+    _ => None,
+  }
+}
+
 /// Encodes one literal as a memcomparable key without a scope prefix.
-pub fn literal_key_bytes(plan: &PlanRef<'_>, expr: ExprId) -> Option<Vec<u8>> {
-  let value = literal_value(plan, expr)?;
+pub fn literal_key_bytes(plan: &PlanRef<'_>, col_ty: SqlType, literal: ExprId) -> Option<Vec<u8>> {
+  let value = literal_value(plan, literal)?;
+  let datum = key_datum(col_ty, &value)?;
   let mut out = Vec::new();
-  let datum = match &value {
-    RangeValue::Int(value) => KeyDatum::Int(*value),
-    RangeValue::Uint(value) => KeyDatum::Uint(*value),
-    RangeValue::Float(value) => KeyDatum::Float(*value),
-    RangeValue::Bytes(raw) => KeyDatum::Bytea(Cow::Borrowed(raw.as_slice())),
-  };
   encode_key(&datum, &mut out).ok()?;
   Some(out)
 }
 
-fn encode_value(scope_id: Option<ScopeId>, value: &RangeValue) -> Result<Vec<u8>> {
+fn encode_value(
+  scope_id: Option<ScopeId>,
+  col_ty: SqlType,
+  value: &RangeValue,
+) -> Result<Option<Vec<u8>>> {
+  let Some(datum) = key_datum(col_ty, value) else {
+    return Ok(None);
+  };
   let mut out = match scope_id {
     Some(scope) => scope_prefix(scope),
     None => Vec::new(),
   };
-  let datum = match value {
-    RangeValue::Int(value) => KeyDatum::Int(*value),
-    RangeValue::Uint(value) => KeyDatum::Uint(*value),
-    RangeValue::Float(value) => KeyDatum::Float(*value),
-    RangeValue::Bytes(raw) => KeyDatum::Bytea(Cow::Borrowed(raw.as_slice())),
-  };
   encode_key(&datum, &mut out).map_err(|_| Error::Internal("memcomparable key encoding"))?;
-  Ok(out)
+  Ok(Some(out))
 }
 
-fn or_chain_len(plan: &PlanRef<'_>, root: ExprId) -> usize {
-  let mut count = 0usize;
-  let mut stack = vec![root];
-  while let Some(id) = stack.pop() {
-    match plan.expr.node(id) {
-      Some(ExprNode::Or(left, right)) => {
-        stack.push(*left);
-        stack.push(*right);
-      }
-      Some(_) => count = count.saturating_add(1),
-      None => {}
+/// Maps a literal to the key datum the index encoder uses for `col_ty`.
+fn key_datum<'a>(col_ty: SqlType, value: &'a RangeValue) -> Option<KeyDatum<'a>> {
+  match (col_ty, value) {
+    (SqlType::Bool, RangeValue::Bool(value)) => Some(KeyDatum::Int(i64::from(*value))),
+    (ty, RangeValue::Int(value)) if is_int_type(ty) => {
+      Some(KeyDatum::Int(i64::try_from(*value).ok()?))
     }
+    (ty, RangeValue::Uint(value)) if is_int_type(ty) => {
+      Some(KeyDatum::Int(i64::try_from(*value).ok()?))
+    }
+    (ty, RangeValue::Uint(value)) if is_uint_type(ty) => {
+      Some(KeyDatum::Uint(u64::try_from(*value).ok()?))
+    }
+    (ty, RangeValue::Int(value)) if is_uint_type(ty) => {
+      Some(KeyDatum::Uint(u64::try_from(*value).ok()?))
+    }
+    (SqlType::Int128, RangeValue::Int(value)) => Some(KeyDatum::Bytea(Cow::Owned(
+      ((*value as u128) ^ (1_u128 << 127)).to_be_bytes().to_vec(),
+    ))),
+    (SqlType::Uint128, RangeValue::Uint(value)) => {
+      Some(KeyDatum::Bytea(Cow::Owned(value.to_be_bytes().to_vec())))
+    }
+    (SqlType::Uint128, RangeValue::Int(value)) => {
+      let value = u128::try_from(*value).ok()?;
+      Some(KeyDatum::Bytea(Cow::Owned(value.to_be_bytes().to_vec())))
+    }
+    (SqlType::Int128, RangeValue::Uint(value)) => {
+      let value = i128::try_from(*value).ok()?;
+      Some(KeyDatum::Bytea(Cow::Owned(
+        ((value as u128) ^ (1_u128 << 127)).to_be_bytes().to_vec(),
+      )))
+    }
+    (ty, RangeValue::Float(value)) if is_float_type(ty) => Some(KeyDatum::Float(*value)),
+    (ty, RangeValue::Int(value)) if is_float_type(ty) => Some(KeyDatum::Float(*value as f64)),
+    (ty, RangeValue::Uint(value)) if is_float_type(ty) => Some(KeyDatum::Float(*value as f64)),
+    (ty, RangeValue::Bytes(value)) if is_text_type(ty) => {
+      Some(KeyDatum::Bytea(Cow::Borrowed(value.as_slice())))
+    }
+    _ => None,
   }
-  count
 }
 
-fn next_key(key: &[u8]) -> Vec<u8> {
-  match strinc(key) {
-    Some(next) => next,
-    None => {
-      let mut out = key.to_vec();
-      out.push(0xFF);
-      out
-    }
-  }
+const fn is_int_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8
+  )
+}
+
+const fn is_uint_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Oid
+  )
+}
+
+const fn is_float_type(ty: SqlType) -> bool {
+  matches!(ty, SqlType::Float4 | SqlType::Float8)
+}
+
+const fn is_text_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text
+      | SqlType::Varchar
+      | SqlType::Char
+      | SqlType::Bpchar
+      | SqlType::Name
+      | SqlType::Bytea
+  )
+}
+
+fn next_key(key: &[u8]) -> Option<Vec<u8>> {
+  strinc(key)
 }
 
 /// Sorts and merges ranges into a non-overlapping sequence.
 pub fn normalize(mut range_li: Vec<KeyRange>) -> Vec<KeyRange> {
-  range_li.sort_by(|left, right| {
-    left
-      .begin
-      .as_key()
-      .unwrap_or_default()
-      .cmp(right.begin.as_key().unwrap_or_default())
-  });
+  range_li.sort_by(|left, right| lower_cmp(&left.begin, &right.begin));
   let mut out: Vec<KeyRange> = Vec::with_capacity(range_li.len());
   for range in range_li {
     let Some(last) = out.last_mut() else {
@@ -437,6 +587,19 @@ pub fn normalize(mut range_li: Vec<KeyRange>) -> Vec<KeyRange> {
     }
   }
   out
+}
+
+/// Total order of lower bounds: `Unbounded < Included(k) < Excluded(k)`.
+fn lower_cmp(left: &KeyBound, right: &KeyBound) -> Ordering {
+  match (left, right) {
+    (KeyBound::Unbounded, KeyBound::Unbounded) => Ordering::Equal,
+    (KeyBound::Unbounded, _) => Ordering::Less,
+    (_, KeyBound::Unbounded) => Ordering::Greater,
+    (KeyBound::Included(left), KeyBound::Included(right))
+    | (KeyBound::Excluded(left), KeyBound::Excluded(right)) => left.cmp(right),
+    (KeyBound::Included(_), KeyBound::Excluded(_)) => Ordering::Less,
+    (KeyBound::Excluded(_), KeyBound::Included(_)) => Ordering::Greater,
+  }
 }
 
 fn overlaps(left: &KeyRange, right: &KeyRange) -> bool {
@@ -472,9 +635,9 @@ pub fn checked_scan_range(scope_id: Option<ScopeId>) -> Result<KeyRange> {
     Some(scope) => scope_range(scope),
     None => KeyRange::all(),
   };
-  if lower_below_upper(&range.begin, &range.end) {
-    Ok(range)
-  } else {
+  if range.is_empty() {
     Err(Error::InvalidPlan("empty scope range"))
+  } else {
+    Ok(range)
   }
 }

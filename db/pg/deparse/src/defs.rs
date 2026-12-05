@@ -8,10 +8,10 @@
 use core::{fmt::Write as _, str::from_utf8};
 
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, IndexMeta, TableMeta};
-use anydb_gen::{Error, Result};
 use anydb_parser::{CreateObject, Node, SetExpr, Stmt, parse, parse_expression};
 
 use crate::{
+  Error, Result,
   deparse::{deparse_expr_sql, write_expr, write_select, write_stmt},
   writer::{SqlWriter, format_type, quote_ident, write_ident, write_literal},
 };

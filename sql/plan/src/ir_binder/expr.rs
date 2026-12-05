@@ -1,0 +1,349 @@
+//! Expression lowering for the shared IR binder.
+
+use super::*;
+
+impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D, S> {
+  // --- expressions --------------------------------------------------------
+
+  pub(super) fn lower_expr(&mut self, expr: &IrExpr, scope: &Scope) -> Result<(ExprId, ExprTy)> {
+    self.lower_expr_at(expr, scope, 0)
+  }
+
+  pub(super) fn lower_expr_at(
+    &mut self,
+    expr: &IrExpr,
+    scope: &Scope,
+    depth: u16,
+  ) -> Result<(ExprId, ExprTy)> {
+    if depth >= MAX_DEPTH {
+      return Err(Error::StackDepthExceeded);
+    }
+    let next = depth.saturating_add(1);
+    match expr {
+      IrExpr::Null => Ok((
+        self.plan.push_expr(ExprNode::Null, ExprTy::UNKNOWN)?,
+        ExprTy::UNKNOWN,
+      )),
+      IrExpr::Bool(value) => self.literal(ExprNode::Bool(*value), SqlType::Bool),
+      IrExpr::Int(value) => self.lower_int(*value),
+      IrExpr::Uint(value) => self.lower_uint(*value),
+      IrExpr::Float(value) => self.literal(ExprNode::Float8(*value), SqlType::Float8),
+      IrExpr::Numeric(value) => {
+        let slot = self.plan.push_slot(Slot::Literal(BoundValue::Numeric(
+          value.as_str().to_owned(),
+        )))?;
+        self.literal(ExprNode::Param(slot), SqlType::Numeric)
+      }
+      IrExpr::Text(value) => self.lower_text(value.as_str()),
+      IrExpr::Bytea(value) => {
+        let slot = self
+          .plan
+          .push_slot(Slot::Literal(BoundValue::Bytea(value.clone())))?;
+        self.literal(ExprNode::Param(slot), SqlType::Bytea)
+      }
+      IrExpr::Column { qualifier_li, name } => {
+        let qualifier_li: Vec<String> = qualifier_li.iter().map(fold::<D>).collect();
+        let name = fold::<D>(name);
+        let col = scope.resolve(&qualifier_li, &name)?;
+        let ty = ExprTy {
+          sql_type: col.sql_type,
+          nullable: col.nullable,
+        };
+        let id = self.plan.push_expr(ExprNode::Column(col.slot), ty)?;
+        Ok((id, ty))
+      }
+      IrExpr::Param(reference) => {
+        let ParamRef::Positional(index) = reference else {
+          return Err(Error::Unsupported(
+            "named parameter over the generic binder",
+          ));
+        };
+        let position = index.get();
+        if position > MAX_PARAM_POSITION {
+          return Err(Error::InvalidParameter("parameter number exceeds 65535"));
+        }
+        let slot_index = position - 1;
+        while self.plan.param_li.len() <= slot_index as usize {
+          let id = u32::try_from(self.plan.param_li.len())
+            .map_err(|_| Error::Internal("parameter count exceeds u32"))?;
+          self.plan.param_li.push(ParamInfo {
+            id,
+            name_id: None,
+            sql_type: SqlType::Unknown,
+            nullable: true,
+          });
+        }
+        let slot = self.plan.push_slot(Slot::Param(slot_index))?;
+        let ty = ExprTy {
+          sql_type: SqlType::Unknown,
+          nullable: true,
+        };
+        Ok((self.plan.push_expr(ExprNode::Param(slot), ty)?, ty))
+      }
+      IrExpr::Unary { op, expr } => {
+        let (arg, ty) = self.lower_expr_at(expr, scope, next)?;
+        if matches!(op, UnaryOp::Plus) {
+          return Ok((arg, ty));
+        }
+        let (op, out_ty) = match op {
+          UnaryOp::Plus => (PlanUnaryOp::Abs, ty),
+          UnaryOp::Minus => (PlanUnaryOp::Neg, ty),
+          UnaryOp::Not => (
+            PlanUnaryOp::Not,
+            ExprTy {
+              sql_type: SqlType::Bool,
+              nullable: ty.nullable,
+            },
+          ),
+          UnaryOp::BitNot => (PlanUnaryOp::BitNot, ty),
+        };
+        let id = self.plan.push_expr(ExprNode::Unary { op, arg }, out_ty)?;
+        Ok((id, out_ty))
+      }
+      IrExpr::Binary { op, left, right } => {
+        let (left, left_ty) = self.lower_expr_at(left, scope, next)?;
+        let (right, right_ty) = self.lower_expr_at(right, scope, next)?;
+        let nullable = left_ty.nullable || right_ty.nullable;
+        let node = match op {
+          BinaryOp::And => ExprNode::And(left, right),
+          BinaryOp::Or => ExprNode::Or(left, right),
+          BinaryOp::IsDistinctFrom => ExprNode::IsDistinct {
+            left,
+            right,
+            negated: false,
+          },
+          BinaryOp::IsNotDistinctFrom => ExprNode::IsDistinct {
+            left,
+            right,
+            negated: true,
+          },
+          other => ExprNode::Binary {
+            op: lower_binary_op(*other),
+            left,
+            right,
+          },
+        };
+        let ty = if matches!(op, BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom) {
+          // `IS [NOT] DISTINCT FROM` never returns `NULL`.
+          ExprTy {
+            sql_type: SqlType::Bool,
+            nullable: false,
+          }
+        } else if is_predicate(*op) || matches!(op, BinaryOp::And | BinaryOp::Or) {
+          ExprTy {
+            sql_type: SqlType::Bool,
+            nullable,
+          }
+        } else if matches!(op, BinaryOp::Concat) {
+          ExprTy {
+            sql_type: SqlType::Text,
+            nullable,
+          }
+        } else {
+          ExprTy {
+            sql_type: common_binary_type(left_ty.sql_type, right_ty.sql_type),
+            nullable,
+          }
+        };
+        let id = self.plan.push_expr(node, ty)?;
+        Ok((id, ty))
+      }
+      IrExpr::Like {
+        expr,
+        pattern,
+        escape,
+        negated,
+        case_insensitive,
+      } => {
+        if *case_insensitive || escape.is_some() {
+          return Err(Error::Unsupported("LIKE modifier over the generic binder"));
+        }
+        let (left, _) = self.lower_expr_at(expr, scope, next)?;
+        let (right, _) = self.lower_expr_at(pattern, scope, next)?;
+        let bool_ty = ExprTy {
+          sql_type: SqlType::Bool,
+          nullable: true,
+        };
+        let like = self.plan.push_expr(
+          ExprNode::Binary {
+            op: PlanBinaryOp::Like,
+            left,
+            right,
+          },
+          bool_ty,
+        )?;
+        let id = if *negated {
+          self.plan.push_expr(ExprNode::Not(like), bool_ty)?
+        } else {
+          like
+        };
+        Ok((id, bool_ty))
+      }
+      IrExpr::FuncCall(call) => {
+        if call.distinct
+          || call.arg_li.is_empty()
+          || call.filter.is_some()
+          || !call.order_by_li.is_empty()
+          || call.over.is_some()
+        {
+          return Err(Error::Unsupported("function call over the generic binder"));
+        }
+        let arg_li = &call.arg_li;
+        let Some(name_text) = call.name.last().map(fold::<D>) else {
+          return Err(Error::Unsupported("function name"));
+        };
+        let Some(func) = FuncId::from_name(&name_text) else {
+          return Err(Error::Unsupported("unknown function"));
+        };
+        let mut arg_expr_li = Vec::with_capacity(arg_li.len());
+        for arg in arg_li {
+          arg_expr_li.push(self.lower_expr_at(arg, scope, next)?.0);
+        }
+        let start = self.plan.mark_expr_arg();
+        for arg in arg_expr_li {
+          self.plan.push_expr_arg(arg)?;
+        }
+        let arg_range = self.plan.expr_arg_range_tail(start)?;
+        let sig = func.signature();
+        let ty = ExprTy {
+          sql_type: sig.ret,
+          nullable: true,
+        };
+        let id = self.plan.push_expr(
+          ExprNode::FuncCall {
+            id: func,
+            arg_li: arg_range,
+          },
+          ty,
+        )?;
+        self.plan.set_func_name(id, name_text.as_str())?;
+        Ok((id, ty))
+      }
+      IrExpr::Cast {
+        expr,
+        to,
+        implicit: _,
+      } => {
+        let (arg, _) = self.lower_expr_at(expr, scope, next)?;
+        let ty = ExprTy {
+          sql_type: to.sql_type,
+          nullable: true,
+        };
+        let id = self.plan.push_expr(
+          ExprNode::Cast {
+            arg,
+            to: to.sql_type,
+          },
+          ty,
+        )?;
+        Ok((id, ty))
+      }
+      IrExpr::IsNull { expr, negated } => {
+        let (arg, _) = self.lower_expr_at(expr, scope, next)?;
+        let op = if *negated {
+          PlanUnaryOp::IsNotNull
+        } else {
+          PlanUnaryOp::IsNull
+        };
+        let ty = ExprTy {
+          sql_type: SqlType::Bool,
+          nullable: false,
+        };
+        Ok((self.plan.push_expr(ExprNode::Unary { op, arg }, ty)?, ty))
+      }
+      IrExpr::Between {
+        expr,
+        low,
+        high,
+        negated,
+        symmetric: _,
+      } => {
+        let (subject, ty) = self.lower_expr_at(expr, scope, next)?;
+        let (low, _) = self.lower_expr_at(low, scope, next)?;
+        let (high, _) = self.lower_expr_at(high, scope, next)?;
+        let bool_ty = ExprTy {
+          sql_type: SqlType::Bool,
+          nullable: true,
+        };
+        let lower = self.plan.push_expr(
+          ExprNode::Binary {
+            op: PlanBinaryOp::Ge,
+            left: subject,
+            right: low,
+          },
+          bool_ty,
+        )?;
+        let upper = self.plan.push_expr(
+          ExprNode::Binary {
+            op: PlanBinaryOp::Le,
+            left: subject,
+            right: high,
+          },
+          bool_ty,
+        )?;
+        let between = self.plan.push_expr(ExprNode::And(lower, upper), bool_ty)?;
+        let id = if *negated {
+          self.plan.push_expr(ExprNode::Not(between), bool_ty)?
+        } else {
+          between
+        };
+        let _ = ty;
+        Ok((id, bool_ty))
+      }
+      IrExpr::InList { .. }
+      | IrExpr::InSubquery { .. }
+      | IrExpr::Exists { .. }
+      | IrExpr::Array { .. }
+      | IrExpr::Row { .. }
+      | IrExpr::Subquery(_)
+      | IrExpr::Case { .. } => Err(Error::Unsupported("expression over the generic binder")),
+      IrExpr::Star | IrExpr::QualifiedStar { .. } => {
+        Err(Error::Unsupported("star outside a target list"))
+      }
+    }
+  }
+
+  pub(super) fn literal(&mut self, node: ExprNode, sql_type: SqlType) -> Result<(ExprId, ExprTy)> {
+    let ty = ExprTy {
+      sql_type,
+      nullable: false,
+    };
+    Ok((self.plan.push_expr(node, ty)?, ty))
+  }
+
+  pub(super) fn lower_int(&mut self, value: i128) -> Result<(ExprId, ExprTy)> {
+    if let Ok(value) = i32::try_from(value) {
+      return self.literal(ExprNode::Int4(value), SqlType::Int4);
+    }
+    if let Ok(value) = i64::try_from(value) {
+      return self.literal(ExprNode::Int8(value), SqlType::Int8);
+    }
+    self.literal(ExprNode::Int128(value), SqlType::Int128)
+  }
+
+  pub(super) fn lower_uint(&mut self, value: u128) -> Result<(ExprId, ExprTy)> {
+    if let Ok(value) = u64::try_from(value) {
+      return self.literal(ExprNode::Uint8(value), SqlType::Uint8);
+    }
+    self.literal(ExprNode::Uint128(value), SqlType::Uint128)
+  }
+
+  pub(super) fn lower_text(&mut self, value: &str) -> Result<(ExprId, ExprTy)> {
+    let ty = ExprTy {
+      sql_type: SqlType::Text,
+      nullable: true,
+    };
+    // Oracle folds the empty string to `NULL`.
+    if D::is_empty_str_null(value) {
+      return Ok((self.plan.push_expr(ExprNode::Null, ty)?, ty));
+    }
+    let slot = self
+      .plan
+      .push_slot(Slot::Literal(BoundValue::Text(String::from(value))))?;
+    let ty = ExprTy {
+      sql_type: SqlType::Text,
+      nullable: false,
+    };
+    Ok((self.plan.push_expr(ExprNode::Param(slot), ty)?, ty))
+  }
+}

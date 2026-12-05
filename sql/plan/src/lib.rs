@@ -14,15 +14,15 @@ mod error;
 pub mod ir;
 mod ir_binder;
 pub mod opt;
+pub mod test_support;
 
-pub use anydb_catalog::{EnumLabelMeta, EnumTypeMeta};
 pub use catalog::{
   BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
   BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, CatalogSnapshotView, CatalogView,
-  DefaultValue, ForeignKey, INFORMATION_SCHEMA, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID,
-  PG_CATALOG_SCHEMA, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot, SchemaSnapshotContent,
-  SequenceMeta, SharedTableSpec, TableSnapshot, ViewColumn, ViewMeta, is_billing_view_oid,
-  is_system_schema, is_tenant_scope_view_oid, resolve_role_member, shared_table, virtual_relation,
+  DefaultValue, ForeignKey, INFORMATION_SCHEMA, NoSysCatalog, OFFLINE_DB_ID, OFFLINE_DB_NAME,
+  OFFLINE_TENANT_ID, PG_CATALOG_SCHEMA, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot,
+  SchemaSnapshotContent, SequenceMeta, SysCatalogProvider, TableSnapshot, ViewColumn, ViewMeta,
+  is_billing_view_oid, is_system_schema, is_tenant_scope_view_oid, resolve_role_member,
 };
 pub use context::{BindContext, RoleContext};
 pub use error::{

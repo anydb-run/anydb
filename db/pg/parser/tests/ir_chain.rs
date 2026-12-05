@@ -4,7 +4,8 @@ use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, Tenant
 use anydb_parser::PgParser;
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, RoleContext, SchemaMeta, SchemaSnapshot,
-  SchemaSnapshotContent, SharedTableSpec, shared_table,
+  SchemaSnapshotContent,
+  test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{Error, IrStmt, SqlParserSpi};

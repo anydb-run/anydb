@@ -6,8 +6,9 @@ use anydb_plan::{
   BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
   BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, BindContext, Error, OFFLINE_DB_NAME, PlanId,
   PlanIr, PlanNode, RoleContext, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaSnapshot, SysViewScanNode,
-  is_billing_view_oid, virtual_relation,
+  is_billing_view_oid,
 };
+use anydb_sysview::virtual_relation;
 
 fn schema() -> SchemaSnapshot {
   SchemaSnapshot::from_ddl("CREATE TABLE plain (id int8, name text);").expect("schema")

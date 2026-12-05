@@ -3,17 +3,14 @@
 //! [`deparse`] turns a bound or freshly parsed [`anydb_parser`] arena into
 //! schema-qualified, fully parenthesized PostgreSQL 19 text. [`defs`] renders
 //! the `pg_get_*` definitions from catalog descriptors. Both reuse the
-//! dialect-aware writer and diagnostics of [`anydb_gen`], which stays free of
-//! any PostgreSQL front-end dependency.
+//! dialect-aware writer and `EXPLAIN` diagnostics of [`anydb_gen`], while the
+//! PostgreSQL-only failure kinds stay in this crate.
 
 mod defs;
 mod deparse;
+mod error;
 mod writer;
 
-pub use anydb_gen::{
-  Error, Result, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_EXPRESSION,
-  SQLSTATE_INVALID_OPTION, SQLSTATE_UNDEFINED_OBJECT,
-};
 pub use defs::{
   ArgMode, FunctionArgMeta, FunctionMeta, PartitionBound, PartitionStrategy, RuleAction, RuleMeta,
   TriggerEvent, TriggerMeta, TriggerTiming, pg_get_constraintdef, pg_get_expr,
@@ -25,6 +22,8 @@ pub use deparse::{
   column_ident, deparse_expr, deparse_expr_sql, deparse_select, deparse_sql, deparse_stmt,
   write_expr, write_stmt, write_type,
 };
+pub use error::{Error, Result};
 pub use writer::{
-  SqlWriter, format_type, quote_ident, quote_literal, write_format_type, write_ident, write_literal,
+  SqlWriter, format_type, quote_ident, quote_literal, write_catalog_name, write_format_type,
+  write_ident, write_literal,
 };

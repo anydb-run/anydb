@@ -3,7 +3,7 @@
 use core::{fmt, marker::PhantomData};
 
 use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId};
-use anydb_sql_dialect::{NullsOrder, PgDialect, SqlDialect};
+use anydb_sql_dialect::{NamespaceModel, NullsOrder, PgDialect, SqlDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use hipstr::LocalHipStr;
 use smallvec::SmallVec;
@@ -76,18 +76,24 @@ impl<D: SqlDialect> PartialEq for BindContext<D> {
 impl<D: SqlDialect> Eq for BindContext<D> {}
 
 impl<D: SqlDialect> BindContext<D> {
-  /// Builds a context with the dialect default `"$user", public` path.
+  /// Builds a context with the dialect default `search_path`.
   pub fn new(tenant_id: TenantId, db_id: DatabaseId, db_name: &str, user_name: &str) -> Self {
     let mut search_path = SmallVec::new();
-    search_path.push(LocalHipStr::from(String::from("$user")));
-    search_path.push(LocalHipStr::from(String::from("public")));
+    match D::NAMESPACE_MODEL {
+      NamespaceModel::ThreeLevel => {
+        search_path.push(LocalHipStr::from("$user"));
+        search_path.push(LocalHipStr::from("public"));
+      }
+      NamespaceModel::TwoLevel => search_path.push(LocalHipStr::from("public")),
+      NamespaceModel::UserAsSchema => search_path.push(LocalHipStr::from("$user")),
+    }
     Self {
       tenant_id,
       db_id,
-      current_db_name: LocalHipStr::from(String::from(db_name)),
-      user_name: LocalHipStr::from(String::from(user_name)),
+      current_db_name: LocalHipStr::from(db_name),
+      user_name: LocalHipStr::from(user_name),
       search_path,
-      time_zone: LocalHipStr::from(String::from("UTC")),
+      time_zone: LocalHipStr::from("UTC"),
       allow_cross_db: false,
       dialect: PhantomData,
     }
@@ -97,7 +103,7 @@ impl<D: SqlDialect> BindContext<D> {
   pub fn with_search_path(mut self, search_path: &[&str]) -> Self {
     let mut path = SmallVec::new();
     for name in search_path {
-      path.push(LocalHipStr::from(String::from(*name)));
+      path.push(LocalHipStr::from(*name));
     }
     self.search_path = path;
     self
@@ -106,7 +112,7 @@ impl<D: SqlDialect> BindContext<D> {
   /// Sets the session `TimeZone` used by `AT LOCAL`.
   #[must_use]
   pub fn with_time_zone(mut self, time_zone: &str) -> Self {
-    self.time_zone = LocalHipStr::from(String::from(time_zone));
+    self.time_zone = LocalHipStr::from(time_zone);
     self
   }
 
