@@ -8,8 +8,8 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, LockStrength, LockWait, OwnedDatum, RoleId, SchemaId, SqlType,
-  TableId, TenantId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, IndexId, JsonbDoc, LockStrength, LockWait, OwnedDatum, RoleId, SchemaId,
+  SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,

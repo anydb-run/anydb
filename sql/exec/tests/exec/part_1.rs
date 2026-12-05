@@ -155,6 +155,73 @@ fn datum_encode(value: i64, out: &mut Vec<u8>) -> Result<(), Box<dyn error::Erro
 }
 
 #[test]
+fn tikv_scan_decodes_stage_one_extended_types() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    cluster.seed_table(
+      1024,
+      vec![CoprRow::new(
+        Vec::new(),
+        vec![
+          CoprValue::Int(2024),
+          CoprValue::Uint(7),
+          CoprValue::Int(7),
+          CoprValue::Uint(7),
+          CoprValue::Int(7),
+          CoprValue::Float(1.5),
+          CoprValue::Float(2.5),
+          CoprValue::Bytea(vec![1, 2]),
+          CoprValue::Text("x".into()),
+          CoprValue::Int(7),
+        ],
+      )],
+    );
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let out_ty = vec![
+      SqlType::Year,
+      SqlType::Oid,
+      SqlType::Set64,
+      SqlType::Xid,
+      SqlType::Cid,
+      SqlType::BinaryFloat,
+      SqlType::BinaryDouble,
+      SqlType::Raw,
+      SqlType::Blob,
+      SqlType::Clob,
+    ];
+    let exec = TiKvDagExec::new(
+      KvBackend::Mock(client),
+      DagPlan::table_scan(1024, Vec::new()),
+      Vec::new(),
+      Vec::new(),
+      cluster.tso_one(),
+      out_ty,
+    );
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(exec)));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(
+      row_li,
+      vec![vec![
+        OwnedDatum::Int2(2024),
+        OwnedDatum::Oid(7),
+        OwnedDatum::Uint8(7),
+        OwnedDatum::Uint8(7),
+        OwnedDatum::Uint8(7),
+        OwnedDatum::Float4(1.5),
+        OwnedDatum::Float8(2.5),
+        OwnedDatum::Bytea(vec![1, 2].into()),
+        OwnedDatum::Bytea(b"x".to_vec().into()),
+        OwnedDatum::Text("7".into()),
+      ]]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn select_response_decodes_default_and_chunk_rows() -> TestResult {
   let field_li = vec![
     anydb_kv::field_type(SqlType::Int8),
@@ -498,6 +565,84 @@ fn cross_width_integer_comparison_is_exact() {
     cmp_datum(&OwnedDatum::Uint1(0), &OwnedDatum::Int8(-1)),
     Ordering::Greater
   );
+}
+
+fn jsonb(raw: &str) -> OwnedDatum {
+  OwnedDatum::Jsonb(JsonbDoc::from_json_str(raw).expect("jsonb").into_bytes())
+}
+
+fn jsonb_text(value: &OwnedDatum) -> String {
+  let OwnedDatum::Jsonb(raw) = value else {
+    panic!("expected jsonb");
+  };
+  JsonbDoc::from_raw_bytes(raw.clone())
+    .expect("jsonb")
+    .to_json_string()
+}
+
+#[test]
+fn jsonb_scalar_comparison_is_typed() {
+  let pair_li = [
+    ("1", "2"),
+    (r#""a""#, r#""b""#),
+    ("false", "true"),
+    ("9007199254740992", "9007199254740993"),
+  ];
+  for (left, right) in pair_li {
+    assert_eq!(cmp_datum(&jsonb(left), &jsonb(right)), Ordering::Less);
+    assert_eq!(cmp_datum(&jsonb(right), &jsonb(left)), Ordering::Greater);
+    assert_eq!(cmp_datum(&jsonb(left), &jsonb(left)), Ordering::Equal);
+  }
+}
+
+#[test]
+fn jsonb_order_by_sorts_scalars_and_large_integers() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row_li = [
+      "true",
+      r#""b""#,
+      "9007199254740993",
+      "false",
+      r#""a""#,
+      "1",
+      "9007199254740992",
+      "2",
+    ];
+    let input = values(
+      vec![SqlType::Jsonb],
+      row_li.iter().map(|raw| vec![jsonb(raw)]).collect(),
+    );
+    let mut sorted = PhysExec::Sort(
+      SortedExec::new(
+        input,
+        vec![SqlType::Jsonb],
+        vec![SortKeySpec {
+          col: 0,
+          dir: SortDir::Asc,
+          null_order: NullOrder::Last,
+        }],
+      )
+      .with_work_mem(1),
+    );
+    let out_li = collect(&mut sorted).await?;
+    let got_li: Vec<String> = out_li.iter().map(|row| jsonb_text(&row[0])).collect();
+    assert_eq!(
+      got_li,
+      vec![
+        r#""a""#,
+        r#""b""#,
+        "1",
+        "2",
+        "9007199254740992",
+        "9007199254740993",
+        "false",
+        "true",
+      ]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
 }
 
 #[test]
