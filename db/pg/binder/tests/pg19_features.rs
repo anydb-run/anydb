@@ -5,7 +5,8 @@ use anydb_base::{DatabaseId, RoleId, TenantId};
 use anydb_expr::{ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
-  BindContext, Error, OFFLINE_DB_NAME, PlanNode, RoleContext, SQLSTATE_SYNTAX_ERROR, SchemaSnapshot,
+  BindContext, BoundValue, Error, OFFLINE_DB_NAME, PlanNode, RoleContext, SQLSTATE_SYNTAX_ERROR,
+  SchemaSnapshot, Slot,
 };
 
 fn schema() -> SchemaSnapshot {
@@ -122,7 +123,7 @@ fn text_search_config_strips_pg_catalog() {
       _ => None,
     })
     .and_then(|slot| match slot {
-      anydb_plan::Slot::Literal(anydb_plan::BoundValue::Text(text)) => Some(text.as_str()),
+      Slot::Literal(BoundValue::Text(text)) => Some(text.as_str()),
       _ => None,
     });
   assert_eq!(config, Some("english"));

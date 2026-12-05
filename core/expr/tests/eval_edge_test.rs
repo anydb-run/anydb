@@ -151,14 +151,25 @@ fn concat_builtin_follows_the_null_policy() -> Result<(), Error> {
 
 #[test]
 fn similar_to_matches_newline_and_keeps_bracket_class() -> Result<(), Error> {
+  // `%` matches a newline because `SIMILAR TO` compiles with the dotall flag.
   let newline = [
     ExprNode::Text("a\nb"),
-    ExprNode::Text("a.b"),
+    ExprNode::Text("a%b"),
     similar(ExprId(0), ExprId(1)),
   ];
   assert_eq!(
     eval(&newline, &[], ExprId(2), &[], EvalPolicy::PG)?.as_datum(),
     Datum::Bool(true)
+  );
+  // `.` is an ordinary character in `SIMILAR TO`, not a wildcard.
+  let literal_dot = [
+    ExprNode::Text("a\nb"),
+    ExprNode::Text("a.b"),
+    similar(ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(
+    eval(&literal_dot, &[], ExprId(2), &[], EvalPolicy::PG)?.as_datum(),
+    Datum::Bool(false)
   );
 
   let negated = [

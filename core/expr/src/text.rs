@@ -65,9 +65,10 @@ pub(crate) fn like_match(text: &str, pattern: &str) -> Result<bool> {
 ///
 /// `%` and `_` become their SQL wildcards outside a bracket expression; inside
 /// `[...]` every character keeps its POSIX meaning, so `[^a]`, literal `%` and
-/// literal `_` survive unchanged. `^` and `$` outside a bracket stay literal,
-/// while `.` and the remaining quantifiers, alternation and bracket expressions
-/// already share their regular-expression meaning.
+/// literal `_` survive unchanged. Quantifiers, alternation and bracket
+/// expressions are the only characters shared with regular expressions; `.`,
+/// `^` and `$` are ordinary characters in `SIMILAR TO` and are escaped so the
+/// regular expression treats them literally.
 pub(crate) fn similar_to_regex(pattern: &str) -> String {
   let mut out = String::with_capacity(pattern.len().saturating_add(8));
   out.push_str("^(?:");
@@ -113,9 +114,9 @@ pub(crate) fn similar_to_regex(pattern: &str) -> String {
         }
         None => out.push_str("\\\\"),
       },
-      // `.` is a wildcard in a POSIX bracket-free pattern; `^` and `$` have no
-      // anchor meaning inside `SIMILAR TO` and stay literal.
-      '^' | '$' => {
+      // `.`, `^` and `$` are regular-expression metacharacters with no meaning
+      // in `SIMILAR TO`, so escape them to keep the SQL literal semantics.
+      '.' | '^' | '$' => {
         out.push('\\');
         out.push(ch);
       }
