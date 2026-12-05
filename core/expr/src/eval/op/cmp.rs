@@ -181,7 +181,8 @@ pub(crate) fn predicate<'a>(
         });
       };
       let regex = text::similar_to_regex(pattern);
-      let matched = ctx.with_compiled_regex(&regex, "", |compiled| match compiled {
+      // SQL `SIMILAR TO` matches newlines, which needs the `s` dotall flag.
+      let matched = ctx.with_compiled_regex(&regex, "s", |compiled| match compiled {
         CompiledRegex::Fast(regex) => Ok(regex.is_match(text_value)),
         CompiledRegex::Fancy(regex) => Ok(regex.is_match(text_value)?),
       })?;

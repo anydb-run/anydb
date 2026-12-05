@@ -62,7 +62,7 @@ macro_rules! func_table {
     }
 
     /// SQL name to built-in id, resolved at compile time.
-    pub static FUNC_BY_NAME: phf::Map<&'static str, FuncId> = phf::phf_map! {
+    static FUNC_BY_NAME: phf::Map<&'static str, FuncId> = phf::phf_map! {
       $( $name => FuncId::$variant, )*
     };
   };

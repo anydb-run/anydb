@@ -49,38 +49,25 @@ pub(crate) fn eval_unary<'a>(
 }
 
 /// Arithmetic negation.
+///
+/// The most negative value of a signed type has no positive counterpart; it
+/// saturates to the type maximum under the MariaDB overflow policy and raises
+/// `22003` otherwise.
 pub(crate) fn negate<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let saturate = ctx.policy().overflow_saturate;
   let datum = match value {
-    Datum::Int1(v) => Datum::Int1(v.checked_neg().ok_or_else(out_of_range)?),
-    Datum::Int2(v) => Datum::Int2(v.checked_neg().ok_or_else(out_of_range)?),
-    Datum::Int4(v) => Datum::Int4(v.checked_neg().ok_or_else(out_of_range)?),
-    Datum::Int8(v) => Datum::Int8(v.checked_neg().ok_or_else(out_of_range)?),
-    Datum::Int128(v) => Datum::Int128(v.checked_neg().ok_or_else(out_of_range)?),
-    Datum::Uint1(v) => Datum::Uint1(if v == 0 {
-      0
-    } else {
-      return Err(out_of_range());
-    }),
-    Datum::Uint2(v) => Datum::Uint2(if v == 0 {
-      0
-    } else {
-      return Err(out_of_range());
-    }),
-    Datum::Uint4(v) => Datum::Uint4(if v == 0 {
-      0
-    } else {
-      return Err(out_of_range());
-    }),
-    Datum::Uint8(v) => Datum::Uint8(if v == 0 {
-      0
-    } else {
-      return Err(out_of_range());
-    }),
-    Datum::Uint128(v) => Datum::Uint128(if v == 0 {
-      0
-    } else {
-      return Err(out_of_range());
-    }),
+    Datum::Int1(v) => Datum::Int1(neg_or_saturate(v.checked_neg(), saturate, i8::MAX)?),
+    Datum::Int2(v) => Datum::Int2(neg_or_saturate(v.checked_neg(), saturate, i16::MAX)?),
+    Datum::Int4(v) => Datum::Int4(neg_or_saturate(v.checked_neg(), saturate, i32::MAX)?),
+    Datum::Int8(v) => Datum::Int8(neg_or_saturate(v.checked_neg(), saturate, i64::MAX)?),
+    Datum::Int128(v) => Datum::Int128(neg_or_saturate(v.checked_neg(), saturate, i128::MAX)?),
+    // The negated value cannot fit an unsigned type; saturation clamps it to
+    // zero, the minimum of every unsigned width.
+    Datum::Uint1(v) => Datum::Uint1(unsigned_neg(v, saturate)?),
+    Datum::Uint2(v) => Datum::Uint2(unsigned_neg(v, saturate)?),
+    Datum::Uint4(v) => Datum::Uint4(unsigned_neg(v, saturate)?),
+    Datum::Uint8(v) => Datum::Uint8(unsigned_neg(v, saturate)?),
+    Datum::Uint128(v) => Datum::Uint128(unsigned_neg(v, saturate)?),
     Datum::Float4(v) => Datum::Float4(-v),
     Datum::Float8(v) => Datum::Float8(-v),
     Datum::Numeric(v) => Datum::Numeric(ctx.alloc_numeric(v.neg_val())),
@@ -94,14 +81,36 @@ pub(crate) fn negate<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum
   Ok(datum)
 }
 
+/// Resolves a signed checked negation under the overflow policy.
+fn neg_or_saturate<T: Copy>(value: Option<T>, saturate: bool, max: T) -> Result<T> {
+  match value {
+    Some(value) => Ok(value),
+    None if saturate => Ok(max),
+    None => Err(out_of_range()),
+  }
+}
+
+/// Negates one unsigned value, saturating a non-zero input to zero.
+fn unsigned_neg<T: Copy + Default + PartialEq>(value: T, saturate: bool) -> Result<T> {
+  if value == T::default() || saturate {
+    Ok(T::default())
+  } else {
+    Err(out_of_range())
+  }
+}
+
 /// Absolute value.
+///
+/// `abs` of the most negative signed value saturates to the type maximum under
+/// the MariaDB overflow policy.
 pub(crate) fn absolute<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let saturate = ctx.policy().overflow_saturate;
   let datum = match value {
-    Datum::Int1(v) => Datum::Int1(v.checked_abs().ok_or_else(out_of_range)?),
-    Datum::Int2(v) => Datum::Int2(v.checked_abs().ok_or_else(out_of_range)?),
-    Datum::Int4(v) => Datum::Int4(v.checked_abs().ok_or_else(out_of_range)?),
-    Datum::Int8(v) => Datum::Int8(v.checked_abs().ok_or_else(out_of_range)?),
-    Datum::Int128(v) => Datum::Int128(v.checked_abs().ok_or_else(out_of_range)?),
+    Datum::Int1(v) => Datum::Int1(neg_or_saturate(v.checked_abs(), saturate, i8::MAX)?),
+    Datum::Int2(v) => Datum::Int2(neg_or_saturate(v.checked_abs(), saturate, i16::MAX)?),
+    Datum::Int4(v) => Datum::Int4(neg_or_saturate(v.checked_abs(), saturate, i32::MAX)?),
+    Datum::Int8(v) => Datum::Int8(neg_or_saturate(v.checked_abs(), saturate, i64::MAX)?),
+    Datum::Int128(v) => Datum::Int128(neg_or_saturate(v.checked_abs(), saturate, i128::MAX)?),
     Datum::Uint1(v) => Datum::Uint1(v),
     Datum::Uint2(v) => Datum::Uint2(v),
     Datum::Uint4(v) => Datum::Uint4(v),
@@ -173,11 +182,9 @@ pub(crate) fn eval_binary<'a>(
   }
   match op {
     BinaryOp::Concat => {
-      let left_text = text::datum_to_text(left).ok_or(Error::InvalidArgument("concat"))?;
-      let right_text = text::datum_to_text(right).ok_or(Error::InvalidArgument("concat"))?;
-      let mut joined = String::with_capacity(left_text.len() + right_text.len());
-      joined.push_str(&left_text);
-      joined.push_str(&right_text);
+      let mut joined = String::new();
+      append_concat(&mut joined, left)?;
+      append_concat(&mut joined, right)?;
       Ok(Datum::Text(ctx.alloc_text_owned(joined)))
     }
     BinaryOp::Add
@@ -203,28 +210,36 @@ pub(crate) fn empty_as_null(value: Datum<'_>) -> Datum<'_> {
   }
 }
 
+/// Appends one concatenation operand without copying an existing text value.
+fn append_concat(out: &mut String, datum: Datum<'_>) -> Result<()> {
+  match datum {
+    Datum::Text(part) => text::push_bounded(out, part)
+      .map_err(|_| Error::InvalidArgument("concat result is too large")),
+    other => {
+      let part = text::datum_to_text(other).ok_or(Error::InvalidArgument("concat is null"))?;
+      text::push_bounded(out, &part)
+        .map_err(|_| Error::InvalidArgument("concat result is too large"))
+    }
+  }
+}
+
 /// Concatenates when `NULL` acts as the empty string (Oracle `||`).
 pub(crate) fn concat_non_propagating<'a>(
   left: Datum<'a>,
   right: Datum<'a>,
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
-  let left_text = if left.is_null() {
-    String::new()
-  } else {
-    text::datum_to_text(left).ok_or(Error::InvalidArgument("concat"))?
-  };
-  let right_text = if right.is_null() {
-    String::new()
-  } else {
-    text::datum_to_text(right).ok_or(Error::InvalidArgument("concat"))?
-  };
-  if left_text.is_empty() && right_text.is_empty() {
+  if (left.is_null() || matches!(left, Datum::Text("")))
+    && (right.is_null() || matches!(right, Datum::Text("")))
+  {
     return Ok(Datum::Null);
   }
-  let mut joined = String::with_capacity(left_text.len() + right_text.len());
-  joined.push_str(&left_text);
-  joined.push_str(&right_text);
+  let mut joined = String::new();
+  for datum in [left, right] {
+    if !datum.is_null() {
+      append_concat(&mut joined, datum)?;
+    }
+  }
   Ok(Datum::Text(ctx.alloc_text_owned(joined)))
 }
 
@@ -256,10 +271,6 @@ pub(crate) fn arithmetic<'a>(
   right: Datum<'a>,
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
-  if matches!(op, BinaryOp::Div | BinaryOp::Mod) && ctx.policy().div_by_zero_null && is_zero(right)
-  {
-    return Ok(Datum::Null);
-  }
   if let Some(value) = temporal_arithmetic(op, left, right)? {
     return Ok(value);
   }
@@ -305,23 +316,21 @@ pub(crate) fn missing_operator(op: BinaryOp, left: Datum<'_>, right: Datum<'_>) 
   }
 }
 
-/// PostgreSQL `greatest`/`least`: `NULL` arguments are ignored.
+/// PostgreSQL `greatest`/`least`: `NULL` arguments are ignored and an
+/// all-`NULL` input yields `NULL`. On a tie the earlier argument wins.
 pub(crate) fn greatest_least<'a>(greatest: bool, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  let mut best: Option<Datum<'a>> = None;
-  for &value in arg_li {
-    if value.is_null() {
-      continue;
-    }
+  let mut best = None;
+  for value in arg_li.iter().copied().filter(|value| !value.is_null()) {
     best = Some(match best {
       None => value,
       Some(current) => {
         let ordering = compare_datum(current, value)?;
-        let keep = if greatest {
-          ordering != Ordering::Less
+        let replace = if greatest {
+          ordering == Ordering::Less
         } else {
-          ordering != Ordering::Greater
+          ordering == Ordering::Greater
         };
-        if keep { current } else { value }
+        if replace { value } else { current }
       }
     });
   }
@@ -340,6 +349,12 @@ pub(crate) fn int_binary<'a>(
 ) -> Result<Datum<'a>> {
   if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
     return int_shift(op, left, right);
+  }
+  // The operands are known integers here, so a zero divisor really is a
+  // division by zero rather than a hidden type error.
+  if matches!(op, BinaryOp::Div | BinaryOp::Mod) && ctx.policy().div_by_zero_null && is_zero(right)
+  {
+    return Ok(Datum::Null);
   }
   let saturate = ctx.policy().overflow_saturate;
   if is_signed(left) && is_signed(right) {
@@ -592,6 +607,10 @@ pub(crate) fn float_binary<'a>(
   let result_f32 = matches!(left, Datum::Float4(_)) && matches!(right, Datum::Float4(_));
   let left = numeric_as_f64(left)?;
   let right = numeric_as_f64(right)?;
+  // Both operands converted, so a zero divisor is a real division by zero.
+  if matches!(op, BinaryOp::Div | BinaryOp::Mod) && ctx.policy().div_by_zero_null && right == 0.0 {
+    return Ok(Datum::Null);
+  }
   let saturate = ctx.policy().overflow_saturate;
   let value = match op {
     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
@@ -663,6 +682,11 @@ pub(crate) fn numeric_binary<'a>(
 ) -> Result<Datum<'a>> {
   let left = to_numeric(left)?;
   let right = to_numeric(right)?;
+  // Both operands converted, so a zero divisor is a real division by zero.
+  if matches!(op, BinaryOp::Div | BinaryOp::Mod) && ctx.policy().div_by_zero_null && right.is_zero()
+  {
+    return Ok(Datum::Null);
+  }
   let value = numeric_apply(op, left, right)?;
   Ok(Datum::Numeric(ctx.alloc_numeric(value)))
 }

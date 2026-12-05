@@ -46,7 +46,7 @@ fn numeric_templates_pad_group_and_fill() {
 }
 
 #[test]
-fn numeric_templates_zero_fill_leading_slots() {
+fn numeric_template_zero_fill_leading_slot() {
   let case_li = [
     (ExprNode::Int4(42), "0999", " 0042"),
     (ExprNode::Int4(42), "FM0999", "0042"),

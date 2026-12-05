@@ -48,7 +48,7 @@ pub enum CastKind {
 impl CastKind {
   /// Whether a cast of this kind is accepted in `context`.
   #[inline]
-  pub const fn allows(self, context: CastContext) -> bool {
+  pub(crate) const fn allows(self, context: CastContext) -> bool {
     (self as u8) != 0 && (self as u8) <= (context.required() as u8)
   }
 }
@@ -116,7 +116,7 @@ pub enum TypeClass {
 }
 
 /// Number of type classes.
-pub const CLASS_LEN: usize = 28;
+const CLASS_LEN: usize = 28;
 
 /// Maps a SQL type to its cast class.
 pub const fn type_class(kind: SqlType) -> TypeClass {
@@ -355,7 +355,7 @@ const fn class_at(index: usize) -> TypeClass {
 }
 
 /// Cast matrix indexed by [`type_class`] order.
-pub static CAST_MATRIX: [[CastKind; CLASS_LEN]; CLASS_LEN] = build_matrix();
+static CAST_MATRIX: [[CastKind; CLASS_LEN]; CLASS_LEN] = build_matrix();
 
 /// Cast kind available from `from` to `to`.
 #[inline]

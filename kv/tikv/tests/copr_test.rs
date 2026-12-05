@@ -288,7 +288,7 @@ fn assert_mixed_signature(
   let ir = ExprIr::new(node_li, arg_li);
   let hint = SchemaHint::new(col_hint, &[]);
   assert!(!is_tikv_pushable(&ir, root, &hint, EvalPolicy::PG).is_local());
-  let expr = compile_expr_ir(&ir, root, &hint)?;
+  let expr = compile_expr_ir(&ir, root, &hint, EvalPolicy::PG)?;
   assert_eq!(expr.sig, sig as i32);
   Ok(())
 }
@@ -356,7 +356,7 @@ fn is_distinct_negation_wraps_null_safe_equality() -> TestResult {
     ];
     let ir = ExprIr::from_node_li(&node_li);
     let hint = SchemaHint::new(&int_hint, &[]);
-    let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+    let expr = compile_expr_ir(&ir, ExprId(2), &hint, EvalPolicy::PG)?;
     if negated {
       assert_eq!(expr.sig, ScalarFuncSig::NullEqint as i32);
     } else {
@@ -385,7 +385,7 @@ fn null_mixed_with_float_uses_real_equality_with_typed_null() -> TestResult {
   ];
   let ir = ExprIr::from_node_li(&node_li);
   let hint = SchemaHint::new(&real_hint, &[]);
-  let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+  let expr = compile_expr_ir(&ir, ExprId(2), &hint, EvalPolicy::PG)?;
   assert_eq!(expr.sig, ScalarFuncSig::Eqreal as i32);
   let null_child = expr.child_li.first().ok_or("missing NULL child")?;
   assert_eq!(null_child.tp, ExprType::Null as i32);
@@ -406,7 +406,7 @@ fn null_mixed_with_float_uses_real_equality_with_typed_null() -> TestResult {
       },
     ];
     let distinct_ir = ExprIr::from_node_li(&distinct_li);
-    let distinct = compile_expr_ir(&distinct_ir, ExprId(2), &hint)?;
+    let distinct = compile_expr_ir(&distinct_ir, ExprId(2), &hint, EvalPolicy::PG)?;
     let equality = if negated {
       &distinct
     } else {
@@ -436,7 +436,7 @@ fn nullif_keeps_left_type_but_compares_widened_operand() -> TestResult {
   ];
   let ir = ExprIr::from_node_li(&node_li);
   let hint = SchemaHint::new(&col_hint, &[]);
-  let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+  let expr = compile_expr_ir(&ir, ExprId(2), &hint, EvalPolicy::PG)?;
   assert_eq!(expr.sig, ScalarFuncSig::CaseWhenInt as i32);
   let condition = expr.child_li.first().ok_or("missing NULLIF condition")?;
   assert_eq!(condition.sig, ScalarFuncSig::NullEqreal as i32);
@@ -478,7 +478,7 @@ fn null_equals_null_uses_eqint() -> TestResult {
   ];
   let ir = ExprIr::from_node_li(&node_li);
   let hint = SchemaHint::empty();
-  let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+  let expr = compile_expr_ir(&ir, ExprId(2), &hint, EvalPolicy::PG)?;
   assert_eq!(expr.sig, ScalarFuncSig::Eqint as i32);
   for child in &expr.child_li {
     assert_null_int8(child)?;
@@ -500,7 +500,7 @@ fn null_distinct_from_null_uses_nulleqint() -> TestResult {
     ];
     let ir = ExprIr::from_node_li(&node_li);
     let hint = SchemaHint::empty();
-    let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+    let expr = compile_expr_ir(&ir, ExprId(2), &hint, EvalPolicy::PG)?;
     let equality = if negated {
       assert_eq!(expr.sig, ScalarFuncSig::NullEqint as i32);
       &expr
@@ -532,7 +532,7 @@ fn null_coalesce_compared_with_string_casts_int_to_string() -> TestResult {
   let arg_li = [ExprId(0), ExprId(1)];
   let ir = ExprIr::new(&node_li, &arg_li);
   let hint = SchemaHint::empty();
-  let expr = compile_expr_ir(&ir, ExprId(4), &hint)?;
+  let expr = compile_expr_ir(&ir, ExprId(4), &hint, EvalPolicy::PG)?;
   assert_eq!(expr.sig, ScalarFuncSig::Eqstring as i32);
   let left = expr.child_li.first().ok_or("missing left operand")?;
   assert_eq!(left.sig, ScalarFuncSig::CastIntAsString as i32);
@@ -563,5 +563,42 @@ fn copr_opt_and_store_safe_ts_work() -> TestResult {
     assert_eq!(batch.cache_last_version, 1);
     Ok::<(), anydb_kv::KvError>(())
   })?;
+  Ok(())
+}
+
+#[test]
+fn byte_semantic_builtin_lower_to_tikv_signature() -> TestResult {
+  let hint = [ColumnHint::new(SqlType::Text)];
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::FuncCall {
+      id: FuncId::BitLength,
+      arg_li: 0..1,
+    },
+  ];
+  let ir = ExprIr::new(&node_li, &[ExprId(0)]);
+  let expr = compile_expr_ir(&ir, ExprId(1), &SchemaHint::new(&hint, &[]), EvalPolicy::PG)?;
+  assert_eq!(expr.sig, ScalarFuncSig::BitLength as i32);
+  assert_eq!(expr.child_li.len(), 1);
+  Ok(())
+}
+
+#[test]
+fn mod_uses_the_wider_operand_type() -> TestResult {
+  let hint = [
+    ColumnHint::new(SqlType::Int4),
+    ColumnHint::new(SqlType::Int8),
+  ];
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::FuncCall {
+      id: FuncId::Mod,
+      arg_li: 0..2,
+    },
+  ];
+  let ir = ExprIr::new(&node_li, &[ExprId(0), ExprId(1)]);
+  let expr = compile_expr_ir(&ir, ExprId(2), &SchemaHint::new(&hint, &[]), EvalPolicy::PG)?;
+  assert_eq!(expr.sig, ScalarFuncSig::ModInt as i32);
   Ok(())
 }

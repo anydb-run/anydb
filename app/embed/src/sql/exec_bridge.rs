@@ -21,7 +21,9 @@ use anydb_exec::{
   TableScanExec, TiKvDagExec, ValuesExec, dialect_policy, eval_expr, eval_expr_env,
   eval_plugin_srf,
 };
-use anydb_expr::{BinaryOp, ColumnHint, EvalEffect, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
+use anydb_expr::{
+  BinaryOp, ColumnHint, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint,
+};
 use anydb_fts::{GinStore, TiKvGinStore};
 use anydb_fts_core::{
   TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsquery, websearch_to_tsquery,
@@ -2809,7 +2811,7 @@ fn compile_dag_selection(
   let conjunct_li = collect_conjunct_li(&plan.expr, &[filter]);
   let mut compiled_li = Vec::with_capacity(conjunct_li.len());
   for conjunct in conjunct_li {
-    compiled_li.push(compile_expr_ir(&plan.expr, conjunct, &schema).ok()?);
+    compiled_li.push(compile_expr_ir(&plan.expr, conjunct, &schema, EvalPolicy::PG).ok()?);
   }
   Some(compiled_li)
 }

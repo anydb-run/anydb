@@ -1,12 +1,11 @@
 //! Greedy legality splitter between TiKV coprocessor and the local executor.
 
-use core::{marker::PhantomData, ops::Range, slice};
+use core::{marker::PhantomData, ops::Range};
 
-use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, StorageTier, TierPolicy};
-use anydb_catalog::IndexMeta;
+use anydb_base::{ColId, KeyRange, ScopeId, SqlType, StorageTier};
 use anydb_expr::{
-  BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprNode, FuncId, PushdownGuard,
-  SchemaHint, TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
+  BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprNode, PushdownGuard, SchemaHint,
+  TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
 use anydb_index::supports_tikv_index_pushdown;
 use anydb_sql_dialect::{DivByZeroMode, OverflowMode, PgDialect, PushdownFeature, SqlDialect};
@@ -18,298 +17,20 @@ use crate::{
   context::resolve_null_order,
   ir::{
     AggFunc, AggItem, AggregateNode, BoundValue, IndexScanNode, PlanId, PlanNode, PlanRef,
-    ScanNode, ScanRoute, Slot, SortKey, StmtKind, WindowFunc, WindowItem, WindowNode,
+    ScanNode, ScanRoute, Slot, SortKey, StmtKind, WindowItem,
   },
   opt::{
     analyze::{REQ_TYPE_DAG, output_offset_li},
     keyrange::{intersect_list, literal_key_bytes, prune_scan, register_scope_col, scope_range},
-    read::{ReadStrategy, ReplicaRead, StaleRead},
+    read::ReadStrategy,
   },
 };
 
-/// One operator executed inside the TiKV coprocessor.
-#[derive(Debug, Clone, PartialEq)]
-pub enum TiKvExec {
-  /// `TableScan` over the primary key.
-  TableScan {
-    /// Reverse scan.
-    desc: bool,
-    /// Handle columns; the virtual scope column is first in Mode A.
-    primary_col_id_li: Vec<ColId>,
-    /// Mode A scope.
-    scope_id: Option<ScopeId>,
-  },
-  /// `IndexScan` over a secondary index.
-  IndexScan {
-    /// Reverse scan.
-    desc: bool,
-    /// Chosen index.
-    index_id: IndexId,
-    /// Number of handle columns after scope registration.
-    primary_col_id_len: u32,
-    /// Handle columns aligned with `primary_col_id_len`.
-    primary_col_id_li: Vec<ColId>,
-    /// Mode A scope.
-    scope_id: Option<ScopeId>,
-  },
-  /// `Selection` with conjunctive predicates.
-  Selection {
-    /// Pushed predicates.
-    pred_li: Vec<ExprId>,
-  },
-  /// `Projection`.
-  Projection {
-    /// Number of projected items.
-    item_cnt: u32,
-  },
-  /// Partial aggregation.
-  PartialAgg {
-    /// Partial family.
-    kind: PartialAggKind,
-  },
-  /// `TopN` or partition-pruning `TopN`.
-  TopN {
-    /// Row count per partition or global.
-    k: u64,
-    /// Partition expressions; empty for a global top-N.
-    partition_by: Vec<u32>,
-    /// Paging size; zero disables paging.
-    paging_size: u32,
-    /// Vector distance metric, when this is a vector top-N.
-    vector_metric: Option<FuncId>,
-  },
-  /// `Limit`.
-  Limit {
-    /// Row count.
-    limit: u64,
-  },
-}
+mod plan;
+mod state;
+mod walk;
 
-/// Partial aggregate family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartialAggKind {
-  /// `avg`, partial output `(count, sum)`.
-  Avg,
-  /// `var_pop`, partial output `(count, sum, variance)`.
-  VarPop,
-  /// `var_samp`, partial output `(count, sum, variance)`.
-  VarSamp,
-  /// Any other pushable aggregate.
-  Plain(AggFunc),
-}
-
-impl PartialAggKind {
-  /// Partial output column order.
-  pub const fn output_order(self) -> &'static [PartialColumn] {
-    match self {
-      Self::Avg => &[PartialColumn::Count, PartialColumn::Sum],
-      Self::VarPop | Self::VarSamp => &[
-        PartialColumn::Count,
-        PartialColumn::Sum,
-        PartialColumn::Variance,
-      ],
-      Self::Plain(_) => &[PartialColumn::Sum],
-    }
-  }
-}
-
-/// One column of a partial aggregate result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartialColumn {
-  /// `u64` row count.
-  Count,
-  /// Running sum.
-  Sum,
-  /// Running variance.
-  Variance,
-}
-
-/// One operator kept on the coordinator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalExec {
-  /// Local key-value scan because the index cannot be pushed.
-  KvScan,
-  /// Predicates TiKV cannot evaluate exactly.
-  LocalFilter {
-    /// Number of retained predicates.
-    pred_cnt: u32,
-  },
-  /// Final aggregation over partial results.
-  FinalAgg,
-  /// Stage-two window aggregation.
-  WindowAgg,
-  /// Stage-two partition top-N.
-  PartitionTopN,
-  /// Local sort.
-  Sort,
-  /// Local join; never pushed.
-  Join,
-  /// Exchange between fragments.
-  Exchange,
-  /// Duplicate removal.
-  Distinct,
-  /// Local offset application.
-  Limit,
-}
-
-/// Origin of a runtime filter hint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeFilterKind {
-  /// Static `IN (...)` list.
-  StaticIn,
-  /// Hash-join build keys.
-  HashJoinBuild,
-}
-
-/// A runtime Bloom filter hint handed to the storage layer.
-#[derive(Debug, Clone)]
-pub struct RuntimeFilterHint {
-  /// Hint origin.
-  pub kind: RuntimeFilterKind,
-  /// Canonical key type.
-  pub sql_type: SqlType,
-  /// Whether the SQL predicate admits `NULL`.
-  pub has_null: bool,
-  /// Whether collation is binary and therefore hashable.
-  pub collation_is_binary: bool,
-  /// Estimated build-side cardinality.
-  pub build_row_cnt: u64,
-  /// Built filter; `None` for a metadata-only hash-join hint.
-  pub filter: Option<FastLocalBloom>,
-}
-
-impl RuntimeFilterHint {
-  /// Whether the hint may cross into TiKV.
-  pub fn is_enabled(&self) -> bool {
-    !self.has_null && self.collation_is_binary && self.filter.is_some()
-  }
-}
-
-/// One analyzed query pipeline.
-#[derive(Debug, Clone)]
-pub struct PushdownPlan {
-  /// Operators executed by TiKV.
-  pub exec_li: Vec<TiKvExec>,
-  /// Operators kept locally.
-  pub local_li: Vec<LocalExec>,
-  /// TiKV read strategy.
-  pub read: ReadStrategy,
-  /// Pruned key ranges.
-  pub range_li: Vec<KeyRange>,
-  /// Paging size selected for the DAG.
-  pub paging_size: u32,
-  /// Mode A scope.
-  pub scope_id: Option<ScopeId>,
-  /// Whether a join prevented pushdown.
-  pub has_join: bool,
-  /// Runtime filter hint derived from large static `IN` lists.
-  pub runtime_filter: Option<RuntimeFilterHint>,
-  /// Identity output offsets forwarded to `DagRequest.output_offset_li`.
-  pub output_offset_li: Vec<u32>,
-  /// Output column types used to build the response `FieldType` list.
-  pub out_field_li: Vec<SqlType>,
-  /// Handle columns forwarded as `IndexScan.primary_column_ids`.
-  pub primary_col_id_li: Vec<ColId>,
-  /// Coprocessor request type: DAG or `REQ_TYPE_ANALYZE`.
-  pub req_type: i64,
-  /// Storage source the scan reads.
-  pub scan_route: ScanRoute,
-}
-
-impl PushdownPlan {
-  /// Whether any operator reaches TiKV.
-  pub fn has_tikv(&self) -> bool {
-    !self.exec_li.is_empty()
-  }
-
-  /// Whether a TiKV operator kind is present.
-  pub fn has_exec(&self, pred: impl Fn(&TiKvExec) -> bool) -> bool {
-    self.exec_li.iter().any(pred)
-  }
-
-  /// Whether a local operator kind is present.
-  pub fn has_local(&self, pred: impl Fn(&LocalExec) -> bool) -> bool {
-    self.local_li.iter().any(pred)
-  }
-}
-
-/// Context the splitter needs from the optimizer.
-#[derive(Debug, Clone)]
-pub struct SplitterCtx {
-  /// Requested paging size; zero disables paging.
-  pub paging_size: u32,
-  /// Enable the coprocessor cache.
-  pub cop_cache: bool,
-  /// Whether an HNSW index was chosen.
-  pub hnsw_index: bool,
-  /// Catalog metadata of the chosen index.
-  pub index_meta: Option<IndexMeta>,
-  /// Column hints for pushdown classification.
-  pub col_hint_li: Vec<ColumnHint>,
-  /// Replica routing hint.
-  pub replica_read: ReplicaRead,
-  /// Stale-read hint.
-  pub stale_read: StaleRead,
-  /// Whether text collation is binary and safe for canonical hashing.
-  pub collation_is_binary: bool,
-  /// Follower-read hedge threshold forwarded to every region request.
-  pub busy_threshold_ms: u64,
-  /// Whether `READ COMMITTED` may use `RcCheckTs` skip-wait reads.
-  pub rc_check_ts: bool,
-  /// Placement of the scanned table when the plan node carries none.
-  pub tier_policy: TierPolicy,
-}
-
-impl Default for SplitterCtx {
-  fn default() -> Self {
-    Self {
-      paging_size: 0,
-      cop_cache: false,
-      hnsw_index: false,
-      index_meta: None,
-      col_hint_li: Vec::new(),
-      replica_read: ReplicaRead::Leader,
-      stale_read: StaleRead::None,
-      collation_is_binary: true,
-      busy_threshold_ms: 0,
-      rc_check_ts: false,
-      tier_policy: TierPolicy::HOT_ONLY,
-    }
-  }
-}
-
-/// One partition top-N extracted from a window.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PartitionTopN {
-  /// Partition expressions.
-  pub partition_by: Vec<u32>,
-  /// Order keys.
-  pub order_li: Vec<SortKey>,
-  /// Rows kept per partition.
-  pub k: u64,
-}
-
-/// One vector top-N extracted from `ORDER BY distance LIMIT k`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VectorTopN {
-  /// Distance metric.
-  pub metric: FuncId,
-  /// Rows kept.
-  pub k: u64,
-}
-
-/// Result of aggregating one logical `Aggregate` node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AggAnalysis {
-  /// Whether the aggregate may run in TiKV at all.
-  pub pushable: bool,
-  /// Partial family when pushable.
-  pub partial: Option<PartialAggKind>,
-  /// Whether the local coordinator must still merge partial results.
-  pub two_stage: bool,
-  /// Reason a blacklisted aggregate stays local.
-  pub reason: Option<&'static str>,
-}
+pub use plan::*;
 
 /// PostgreSQL-bound splitter, the default used by the PostgreSQL front end.
 pub type PgSplitter<'a> = TiKvPushdownSplitter<'a, PgDialect>;
@@ -852,9 +573,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       return (false, false);
     }
     let key = state.sort_key_li[0];
-    let nulls = resolve_null_order::<D>(key.dir, key.null_order);
+    let null_order = resolve_null_order::<D>(key.dir, key.null_order);
     let natural = natural_scan_nulls(key.dir);
-    if nulls != natural {
+    if null_order != natural {
       return (false, false);
     }
     let Some(ExprNode::Column(slot)) = self.plan.expr.node(key.expr) else {
@@ -881,225 +602,13 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       SortDir::Desc => (true, true),
     }
   }
-
-  /// Post-order walk: every operator merges its children before deciding
-  /// whether a filter sits above a shape-changing operator.
-  fn walk(&self, id: PlanId, active: &mut [bool]) -> Result<WalkState> {
-    let index = id.index();
-    if index >= self.plan.node_li.len() {
-      return Err(Error::InvalidPlan("plan node is missing"));
-    }
-    if active[index] {
-      // Recursive CTE back-edge: stop descending and keep the plan local.
-      return Ok(WalkState {
-        barrier: true,
-        ..WalkState::default()
-      });
-    }
-    active[index] = true;
-    let state = self.walk_node(id, active);
-    active[index] = false;
-    state
-  }
-
-  fn walk_node(&self, id: PlanId, active: &mut [bool]) -> Result<WalkState> {
-    let Some(node) = self.plan.node(id) else {
-      return Err(Error::InvalidPlan("plan node is missing"));
-    };
-    match node {
-      PlanNode::Scan(scan) => {
-        let mut state = WalkState {
-          key_slot: Some(scan.key_slot),
-          scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
-          scan: Some(scan.clone()),
-          ..WalkState::default()
-        };
-        let rls = self.plan.is_rls_scan(id);
-        if let Some(filter) = scan.filter {
-          state.filter_li.push(filter);
-          if rls {
-            state.rls = true;
-            state.rls_filter_li.push(filter);
-          }
-        }
-        Ok(state)
-      }
-      PlanNode::IndexScan(scan) => {
-        let mut state = WalkState {
-          key_slot: Some(scan.key_slot),
-          scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
-          index: Some(scan.clone()),
-          ..WalkState::default()
-        };
-        let rls = self.plan.is_rls_scan(id);
-        if let Some(filter) = scan.filter {
-          state.filter_li.push(filter);
-          if rls {
-            state.rls = true;
-            state.rls_filter_li.push(filter);
-          }
-        }
-        Ok(state)
-      }
-      PlanNode::Filter { input, pred } => {
-        let mut state = self.walk(*input, active)?;
-        if state.shape_changed || state.barrier {
-          state.filter_above = true;
-          state.above_filter_cnt = state.above_filter_cnt.saturating_add(1);
-        } else {
-          state.filter_li.push(*pred);
-        }
-        Ok(state)
-      }
-      PlanNode::Project { input, item_li } => {
-        let mut state = self.walk(*input, active)?;
-        state.project_cnt = item_li.end.saturating_sub(item_li.start);
-        state.project_item_li.clear();
-        // The outermost projection defines the result schema; a later
-        // post-order visit overwrites an inner projection's metadata.
-        state.out_ty_li.clear();
-        for index in item_li.start..item_li.end {
-          if let Some(item) = self.plan.project_item_li.get(index as usize) {
-            state.project_item_li.push(item.expr);
-            state.out_ty_li.push(self.plan.expr_ty(item.expr).sql_type);
-          }
-        }
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Aggregate(agg) => {
-        let mut state = self.walk(agg.input, active)?;
-        state.agg = Some(agg.clone());
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Window(window) => {
-        let mut state = self.walk(window.input, active)?;
-        state.window_k = window_limit(&self.plan, window, &state.filter_li);
-        state.window = Some(window.clone());
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Sort { input, key_li } => {
-        let mut state = self.walk(*input, active)?;
-        state.sort_key_li.clear();
-        for index in key_li.start..key_li.end {
-          if let Some(key) = self.plan.sort_key_li.get(index as usize) {
-            let mut key = *key;
-            key.expr = resolve_sort_expr(&self.plan, *input, key.expr);
-            state.sort_key_li.push(key);
-          }
-        }
-        state.sort_cnt = state.sort_key_li.len() as u32;
-        Ok(state)
-      }
-      PlanNode::Limit {
-        input,
-        limit,
-        offset,
-      } => {
-        let mut state = self.walk(*input, active)?;
-        if state.limit.is_some()
-          || state.offset.is_some()
-          || state.offset_non_const
-          || state.limit_non_const
-        {
-          // Nested `Limit` nodes cannot safely merge pushed bounds into one scan limit.
-          state.limit = None;
-          state.offset = None;
-          state.limit_non_const = true;
-          state.offset_non_const = true;
-          state.filter_above = true;
-          state.barrier = true;
-        } else {
-          if let Some(limit) = limit {
-            match literal_u64(&self.plan, *limit) {
-              Some(value) => state.limit = Some(value),
-              None => state.limit_non_const = true,
-            }
-          }
-          match offset {
-            Some(offset) => match literal_u64(&self.plan, *offset) {
-              Some(value) => state.offset = Some(value),
-              None => state.offset_non_const = true,
-            },
-            None => state.offset = Some(0),
-          }
-        }
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Distinct { input, .. } => {
-        let mut state = self.walk(*input, active)?;
-        state.distinct = true;
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Lateral { input, .. } | PlanNode::CteRef(input) => self.walk(*input, active),
-      PlanNode::Join(_) => Ok(WalkState {
-        has_join: true,
-        barrier: true,
-        ..WalkState::default()
-      }),
-      PlanNode::SetOp { .. }
-      | PlanNode::Values(_)
-      | PlanNode::TableFunc(_)
-      | PlanNode::ViewScan(_)
-      | PlanNode::SysViewScan(_)
-      | PlanNode::Insert(_)
-      | PlanNode::Update(_)
-      | PlanNode::Delete(_)
-      | PlanNode::Merge(_)
-      | PlanNode::Copy(_)
-      | PlanNode::Ddl(_)
-      | PlanNode::Explain(_) => Ok(WalkState {
-        unsupported: true,
-        barrier: true,
-        ..WalkState::default()
-      }),
-      PlanNode::SingleRow => Ok(WalkState {
-        unsupported: true,
-        ..WalkState::default()
-      }),
-    }
-  }
-}
-
-#[derive(Debug, Default)]
-struct WalkState {
-  scan: Option<ScanNode>,
-  index: Option<IndexScanNode>,
-  agg: Option<AggregateNode>,
-  window: Option<WindowNode>,
-  window_k: Option<u64>,
-  filter_li: Vec<ExprId>,
-  /// Filters that belong to a row-security `USING` barrier.
-  rls_filter_li: Vec<ExprId>,
-  /// Whether a row-security predicate filters this scan.
-  rls: bool,
-  /// Count of filters that sit above a shape-changing operator.
-  above_filter_cnt: u32,
-  sort_key_li: Vec<SortKey>,
-  sort_cnt: u32,
-  limit: Option<u64>,
-  offset: Option<u64>,
-  offset_non_const: bool,
-  limit_non_const: bool,
-  project_cnt: u32,
-  project_item_li: Vec<ExprId>,
-  key_slot: Option<u32>,
-  has_join: bool,
-  distinct: bool,
-  unsupported: bool,
-  barrier: bool,
-  filter_above: bool,
-  /// Whether an operator between the scan and this point changed row shape.
-  shape_changed: bool,
-  out_ty_li: Vec<SqlType>,
-  scan_col_cnt: u32,
 }
 
 mod helpers;
+mod topn;
 
-use helpers::*;
-pub use helpers::{analyze_aggregate, conjunct_li, detect_partition_top_n, detect_vector_top_n};
+pub(crate) use helpers::*;
+pub use helpers::{analyze_aggregate, conjunct_li};
+pub(crate) use state::WalkState;
+pub use topn::{detect_partition_top_n, detect_vector_top_n};
+pub(crate) use topn::{partition_limit, resolve_sort_expr, window_limit};

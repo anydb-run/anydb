@@ -36,7 +36,7 @@ fn eval_text(node_li: &mut Vec<ExprNode>, root: u32) -> Result<String, Error> {
 }
 
 #[test]
-fn date_and_timestamp_arithmetic_follow_postgresql_types() -> Result<(), Error> {
+fn date_and_timestamp_arithmetic_follow_postgresql_type() -> Result<(), Error> {
   let node_li = [
     ExprNode::Text("2020-01-02"),
     cast(0, SqlType::Date),
@@ -54,7 +54,7 @@ fn date_and_timestamp_arithmetic_follow_postgresql_types() -> Result<(), Error> 
 }
 
 #[test]
-fn timestamp_plus_interval_applies_calendar_months() -> Result<(), Error> {
+fn timestamp_plus_interval_applies_calendar_month() -> Result<(), Error> {
   let node_li = [
     ExprNode::Text("2020-03-01 00:00:00"),
     cast(0, SqlType::Timestamp),
@@ -124,7 +124,7 @@ fn interval_addition_accepts_date_and_time_as_the_left_operand() -> Result<(), E
 }
 
 #[test]
-fn greatest_and_least_ignore_null_arguments() -> Result<(), Error> {
+fn greatest_and_least_ignore_null_argument() -> Result<(), Error> {
   let greatest = [
     ExprNode::Null,
     ExprNode::Int4(5),
@@ -169,7 +169,7 @@ fn greatest_and_least_ignore_null_arguments() -> Result<(), Error> {
 }
 
 #[test]
-fn string_overloads_evaluate_optional_arguments() -> Result<(), Error> {
+fn string_overload_evaluate_optional_argument() -> Result<(), Error> {
   let substr = [
     ExprNode::Text("abcdef"),
     ExprNode::Int4(2),

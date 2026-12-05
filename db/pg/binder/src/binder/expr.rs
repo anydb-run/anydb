@@ -722,6 +722,38 @@ impl<C: CatalogView> Binder<'_, C> {
     )
   }
 
+  /// Strips a `pg_catalog.` qualifier from a literal text-search configuration.
+  ///
+  /// The engine-neutral expression kernel only knows bare configuration names,
+  /// so the PostgreSQL schema spelling is resolved here.
+  fn strip_fts_config(&mut self, func: FuncId, arg_id_li: &[ExprId]) -> Result<()> {
+    if arg_id_li.len() != 2
+      || !matches!(
+        func,
+        FuncId::ToTsvector
+          | FuncId::ToTsquery
+          | FuncId::PlaintoTsquery
+          | FuncId::PhrasetoTsquery
+          | FuncId::WebsearchToTsquery
+      )
+    {
+      return Ok(());
+    }
+    let slot = match self.plan.expr_node_li.get(arg_id_li[0].index()) {
+      Some(ExprNode::Param(slot)) => *slot,
+      _ => return Ok(()),
+    };
+    let Some(Slot::Literal(BoundValue::Text(raw))) = self.plan.slot_li.get_mut(slot as usize)
+    else {
+      return Ok(());
+    };
+    let Some(text) = strip_pg_catalog(raw).map(str::to_owned) else {
+      return Ok(());
+    };
+    *raw = text;
+    Ok(())
+  }
+
   fn bind_literal(&mut self, lit: &Literal<'_>) -> Result<ExprId> {
     match lit {
       Literal::Bool(value) => self.make_expr(
@@ -2161,6 +2193,7 @@ impl<C: CatalogView> Binder<'_, C> {
         }
         _ => {}
       }
+      self.strip_fts_config(func, &arg_id_li)?;
       for (index, &target) in signature.arg_li.iter().enumerate() {
         if let Some(expr) = arg_id_li.get_mut(index)
           && !is_any(target)
@@ -2883,6 +2916,15 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     name_li.join(", ")
   }
+}
+
+/// Strips the `pg_catalog.` schema qualifier, ignoring its case.
+fn strip_pg_catalog(name: &str) -> Option<&str> {
+  let name = name.trim();
+  let prefix = name.as_bytes().get(..11)?;
+  prefix
+    .eq_ignore_ascii_case(b"pg_catalog.")
+    .then(|| &name[11..])
 }
 
 /// Parses one bit-string literal into its exact integer bit pattern.

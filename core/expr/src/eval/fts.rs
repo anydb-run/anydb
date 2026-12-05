@@ -121,22 +121,12 @@ pub(crate) fn call<'a>(
 fn parse_cfg_and_text<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<(TsConfig, &'a str)> {
   check_arg_range(id, arg_li, 1, 2)?;
   if let (Some(cfg_datum), Some(text_datum)) = (arg_li.first().copied(), arg_li.get(1).copied()) {
-    let cfg_name = as_text(cfg_datum)?;
-    let cfg = TsConfig::from_name(pg_config_name(cfg_name))
+    let cfg_name = as_text(cfg_datum)?.trim();
+    let cfg = TsConfig::from_name(cfg_name)
       .ok_or(Error::InvalidArgument("unknown text search configuration"))?;
     return Ok((cfg, as_text(text_datum)?));
   }
   Ok((TsConfig::Auto, as_text(arg(arg_li, 0, id)?)?))
-}
-
-/// Strips the PostgreSQL `pg_catalog.` schema qualifier before the
-/// engine-neutral configuration lookup.
-fn pg_config_name(raw: &str) -> &str {
-  let name = raw.trim();
-  match name.as_bytes().get(..11) {
-    Some(prefix) if prefix.eq_ignore_ascii_case(b"pg_catalog.") => &name[11..],
-    _ => name,
-  }
 }
 
 /// Checks inclusive argument count bounds.

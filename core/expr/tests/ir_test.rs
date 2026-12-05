@@ -50,7 +50,7 @@ fn argument_slice_is_indirected_by_id() {
 }
 
 #[test]
-fn cast_matrix_classifies_postgres_contexts() {
+fn cast_matrix_classifies_postgres_context() {
   assert_eq!(cast_kind(SqlType::Int2, SqlType::Int4), CastKind::Implicit);
   assert_eq!(cast_kind(SqlType::Int4, SqlType::Int8), CastKind::Implicit);
   assert_eq!(

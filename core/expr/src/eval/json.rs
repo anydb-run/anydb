@@ -1,6 +1,5 @@
 //! JSONB built-ins with a zero-parse [`JsonbRef`] fast path and `sonic-rs` text fallback.
 
-use core::str::from_utf8;
 use std::borrow::Cow;
 
 use anydb_base::{
@@ -72,8 +71,8 @@ fn call_binary<'a>(
       if !val.write_text(&mut out) {
         return Ok(Datum::Null);
       }
-      let text = from_utf8(&out).map_err(|_| Error::Json("invalid utf-8 in jsonb"))?;
-      Ok(Datum::Text(ctx.alloc_text(text)))
+      let text = String::from_utf8(out).map_err(|_| Error::Json("invalid utf-8 in jsonb"))?;
+      Ok(Datum::Text(ctx.alloc_text_owned(text)))
     }
     FuncId::JsonbPathGet => {
       let seg_li = path_segment_li(second(arg_li)?)?;
@@ -95,8 +94,8 @@ fn call_binary<'a>(
       if !val.write_text(&mut out) {
         return Ok(Datum::Null);
       }
-      let text = from_utf8(&out).map_err(|_| Error::Json("invalid utf-8 in jsonb"))?;
-      Ok(Datum::Text(ctx.alloc_text(text)))
+      let text = String::from_utf8(out).map_err(|_| Error::Json("invalid utf-8 in jsonb"))?;
+      Ok(Datum::Text(ctx.alloc_text_owned(text)))
     }
     FuncId::JsonbContains => {
       let rhs = second(arg_li)?;
@@ -329,7 +328,7 @@ fn concat_doc<'a>(mut left: Value, right: Value, ctx: &'a EvalCtx<'a>) -> Result
   };
   let doc =
     JsonbDoc::from_value(&merged).map_err(|_| Error::Json("cannot encode jsonb document"))?;
-  Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
+  Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
 }
 
 /// Serialises a JSON fragment.
@@ -425,7 +424,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
   match id {
     FuncId::JsonbBuildArray => {
       let doc = jsonb_build_array(arg_li).map_err(|_| Error::Json("cannot build jsonb array"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::JsonbBuildObject => {
       if arg_li.len() % 2 != 0 {
@@ -433,28 +432,30 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
           "jsonb_build_object requires key/value pairs",
         ));
       }
-      let mut pair_li = Vec::with_capacity(arg_li.len() / 2);
-      for pair in arg_li.as_chunks::<2>().0 {
-        let key = pair[0];
-        if key.is_null() {
-          return Err(Error::InvalidArgument("jsonb build key must not be null"));
-        }
-        let key = as_text(key)?;
-        pair_li.push((key, pair[1]));
-      }
+      let pair_li = arg_li
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+          if pair[0].is_null() {
+            return Err(Error::InvalidArgument("jsonb build key must not be null"));
+          }
+          Ok((as_text(pair[0])?, pair[1]))
+        })
+        .collect::<Result<Vec<_>>>()?;
       let doc =
         jsonb_build_object(&pair_li).map_err(|_| Error::Json("cannot build jsonb object"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::ToJsonb | FuncId::ToJson => {
       let value = first(arg_li)?;
       let doc = jsonb_from_datum(value).map_err(|_| Error::Json("cannot convert to jsonb"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::JsonbStripNulls => {
       let raw = jsonb_raw(first(arg_li)?)?;
       let doc = jsonb_strip_nulls(raw).map_err(|_| Error::Json("cannot strip jsonb nulls"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::JsonbSet | FuncId::JsonbInsert => {
       let target = first(arg_li)?;
@@ -492,7 +493,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
         | AnydbBaseError::InvalidParameter(msg) => Error::InvalidArgument(msg),
         _ => Error::Json("cannot mutate jsonb document"),
       })?;
-      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     _ => Err(Error::InvalidArgument("not a jsonb constructor")),
   }

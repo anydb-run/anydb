@@ -83,14 +83,16 @@ pub(super) fn binary_info(
       Some(op.result_kind(left.kind, right.kind)),
       None,
     ),
-    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => arithmetic_info(op, base, left, right),
+    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+      arithmetic_info(op, base, left, right, eval_policy)
+    }
     BinaryOp::Mod if is_float(left.kind) || is_float(right.kind) => (
       TiKvPushdownPolicy::LocalOnly,
       Some(op.result_kind(left.kind, right.kind)),
       None,
     ),
     BinaryOp::Div | BinaryOp::Mod => {
-      let policy = div_mod_policy(left, right, base);
+      let policy = div_mod_policy(left, right, base, eval_policy);
       (policy, Some(op.result_kind(left.kind, right.kind)), None)
     }
   };
@@ -113,6 +115,7 @@ impl BinaryOp {
       | Self::Ge
       | Self::Like
       | Self::LikeInsensitive
+      | Self::SimilarTo
       | Self::RegexMatch
       | Self::RegexMatchInsensitive => SqlType::Bool,
       Self::Concat => SqlType::Text,
@@ -131,7 +134,13 @@ fn arithmetic_info(
   base: TiKvPushdownPolicy,
   left: NodeInfo,
   right: NodeInfo,
+  eval_policy: EvalPolicy,
 ) -> (TiKvPushdownPolicy, Option<SqlType>, Option<u16>) {
+  // A saturating overflow policy disagrees with TiKV's wrap/error behaviour,
+  // so arithmetic must stay local.
+  if eval_policy.overflow_saturate {
+    return (TiKvPushdownPolicy::LocalOnly, None, None);
+  }
   if is_float(left.kind) || is_float(right.kind) {
     if !(widens_f64(left.kind) && widens_f64(right.kind)) {
       return (TiKvPushdownPolicy::LocalOnly, None, None);
@@ -167,7 +176,17 @@ fn arithmetic_info(
 }
 
 /// Policy for `/` and `%`.
-fn div_mod_policy(left: NodeInfo, right: NodeInfo, base: TiKvPushdownPolicy) -> TiKvPushdownPolicy {
+fn div_mod_policy(
+  left: NodeInfo,
+  right: NodeInfo,
+  base: TiKvPushdownPolicy,
+  eval_policy: EvalPolicy,
+) -> TiKvPushdownPolicy {
+  // Division by zero and overflow follow the host dialect policy, not TiKV's
+  // NULL-mapping evaluator.
+  if eval_policy.div_by_zero_null || eval_policy.overflow_saturate {
+    return TiKvPushdownPolicy::LocalOnly;
+  }
   if is_float(left.kind) || is_float(right.kind) {
     if !(widens_f64(left.kind) && widens_f64(right.kind)) {
       return TiKvPushdownPolicy::LocalOnly;
@@ -237,6 +256,11 @@ pub(super) fn cast_policy(
   let base = child.policy;
   if base == TiKvPushdownPolicy::LocalOnly {
     return base;
+  }
+  // The saturating overflow policy changes integer cast results, which TiKV
+  // cannot reproduce.
+  if eval_policy.overflow_saturate {
+    return TiKvPushdownPolicy::LocalOnly;
   }
   if child.kind == Some(to) {
     return base;

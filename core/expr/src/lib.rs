@@ -18,15 +18,12 @@ mod scratch;
 mod text;
 
 pub use batch::{eval_batch, eval_batch_project};
-pub use cast::{
-  CAST_MATRIX, CLASS_LEN, CastContext, CastKind, TypeClass, can_cast, cast_kind, type_class,
-};
+pub use cast::{CastContext, CastKind, TypeClass, can_cast, cast_kind, type_class};
 pub use effect::EvalEffect;
 pub use error::{Error, Result};
-pub use eval::{EvalCtx, EvalPolicy, MAX_FRAME, RegexStore, cast_datum, eval_row};
-pub use func::{FUNC_BY_NAME, FuncId, FuncSig};
+pub use eval::{EvalCtx, EvalPolicy, RegexStore, cast_datum, eval_row};
+pub use func::{FuncId, FuncSig};
 pub use ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp};
 pub use pushdown::{
-  CollationHint, ColumnHint, PushdownGuard, ScalarOp, SchemaHint, TiKvPushdownPolicy,
-  is_tikv_pushable,
+  CollationHint, ColumnHint, PushdownGuard, SchemaHint, TiKvPushdownPolicy, is_tikv_pushable,
 };

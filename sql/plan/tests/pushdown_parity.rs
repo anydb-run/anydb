@@ -24,7 +24,7 @@ fn assert_pushable(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId, col_li
     "classifier rejected a pushable expression: {node_li:?}"
   );
   assert!(
-    compile_expr_ir(&ir, root, &hint).is_ok(),
+    compile_expr_ir(&ir, root, &hint, EvalPolicy::PG).is_ok(),
     "compiler rejected {policy:?} expression: {node_li:?}"
   );
 }
@@ -43,7 +43,7 @@ fn assert_signature(
     !is_tikv_pushable(&ir, root, &hint, EvalPolicy::PG).is_local(),
     "classifier rejected a pushable expression: {node_li:?}"
   );
-  let compiled = compile_expr_ir(&ir, root, &hint);
+  let compiled = compile_expr_ir(&ir, root, &hint, EvalPolicy::PG);
   assert!(
     compiled.as_ref().is_ok_and(|expr| expr.sig == sig as i32),
     "compiler did not lower to {sig:?}: {compiled:?}"
@@ -317,7 +317,7 @@ fn arithmetic_bitwise_and_text_lower_to_tipb() {
   let text_hint = ColumnHint::new(SqlType::Text);
   let like = [
     ExprNode::Column(0),
-    ExprNode::Column(1),
+    ExprNode::Text("a%"),
     ExprNode::Binary {
       op: BinaryOp::Like,
       left: ExprId(0),
@@ -325,6 +325,17 @@ fn arithmetic_bitwise_and_text_lower_to_tipb() {
     },
   ];
   assert_pushable(&like, &[], ExprId(2), &[text_hint, text_hint]);
+  // A column pattern may end in an unescaped backslash, so it stays local.
+  let dynamic_like = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Like,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert_local(&dynamic_like, ExprId(2), &[text_hint, text_hint]);
   let concat = [
     ExprNode::Column(0),
     ExprNode::Column(1),
@@ -468,7 +479,7 @@ fn is_distinct_negation_matches_sql() -> Result<(), Box<dyn Error>> {
     ];
     let ir = ExprIr::from_node_li(&node_li);
     assert!(!is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
-    let expr = compile_expr_ir(&ir, ExprId(2), &hint)?;
+    let expr = compile_expr_ir(&ir, ExprId(2), &hint, EvalPolicy::PG)?;
     if negated {
       // IS NOT DISTINCT FROM keeps the raw NULL-safe equality result.
       assert_eq!(expr.sig, ScalarFuncSig::NullEqint as i32);
@@ -537,11 +548,19 @@ fn released_builtins_lower_to_tipb() {
   ];
   let binary = [ExprNode::Column(0), ExprNode::Column(1)];
   let arg_li = [ExprId(0), ExprId(1)];
-  for id in [FuncId::Greatest, FuncId::Least, FuncId::Mod] {
+  // TiKV skips NULL operands for `greatest`/`least` and `concat`, while the
+  // PostgreSQL semantics here propagate them.
+  for id in [FuncId::Greatest, FuncId::Least] {
     let mut node_li = binary.to_vec();
     node_li.push(ExprNode::FuncCall { id, arg_li: 0..2 });
-    assert_pushable(&node_li, &arg_li, ExprId(2), &int_hint);
+    assert_local(&node_li, ExprId(2), &int_hint);
   }
+  let mut mod_node_li = binary.to_vec();
+  mod_node_li.push(ExprNode::FuncCall {
+    id: FuncId::Mod,
+    arg_li: 0..2,
+  });
+  assert_pushable(&mod_node_li, &arg_li, ExprId(2), &int_hint);
 
   let text_hint = [
     ColumnHint::new(SqlType::Text),
@@ -555,7 +574,7 @@ fn released_builtins_lower_to_tipb() {
       arg_li: 0..2,
     },
   ];
-  assert_pushable(&concat, &arg_li, ExprId(2), &text_hint);
+  assert_local(&concat, ExprId(2), &text_hint);
 
   let like = [
     ExprNode::Column(0),

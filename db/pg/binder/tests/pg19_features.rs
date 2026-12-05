@@ -2,6 +2,7 @@
 //! WITH`.
 
 use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_expr::{ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error, OFFLINE_DB_NAME, PlanNode, RoleContext, SQLSTATE_SYNTAX_ERROR, SchemaSnapshot,
@@ -102,4 +103,27 @@ fn returning_with_marks_old_and_new_explicit() {
 fn lag_unknown_first_arg_does_not_fail_default_cast() {
   let plan = bind("SELECT lag(NULL, 1, 0) OVER (ORDER BY id) FROM t").expect("lag(NULL, 1, 0)");
   assert_eq!(plan.output_li().len(), 1);
+}
+
+#[test]
+fn text_search_config_strips_pg_catalog() {
+  let plan = bind("SELECT to_tsvector('pg_catalog.english', a) FROM fts").expect("binds");
+  let config = plan
+    .expr_node_li
+    .iter()
+    .find_map(|node| match node {
+      ExprNode::FuncCall { id, arg_li } if *id == FuncId::ToTsvector => Some(arg_li.start),
+      _ => None,
+    })
+    .and_then(|start| plan.expr_arg_li.get(start as usize))
+    .and_then(|arg| plan.expr_node_li.get(arg.index()))
+    .and_then(|node| match node {
+      ExprNode::Param(slot) => plan.slot_li.get(*slot as usize),
+      _ => None,
+    })
+    .and_then(|slot| match slot {
+      anydb_plan::Slot::Literal(anydb_plan::BoundValue::Text(text)) => Some(text.as_str()),
+      _ => None,
+    });
+  assert_eq!(config, Some("english"));
 }

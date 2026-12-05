@@ -3,7 +3,7 @@
 use anydb_base::SqlType;
 use anydb_expr::{
   BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, PushdownGuard,
-  ScalarOp, SchemaHint, TiKvPushdownPolicy, is_tikv_pushable,
+  SchemaHint, TiKvPushdownPolicy, is_tikv_pushable,
 };
 
 /// Runs the classifier over a node list with no extra argument slice.
@@ -489,20 +489,6 @@ fn unknown_node_and_slot_are_local_only() {
 
   let missing = [ExprNode::Column(3)];
   assert!(policy_of(&missing, ExprId(0), &hint).is_local());
-}
-
-#[test]
-fn scalar_operator_classification() {
-  let binary = ExprNode::Binary {
-    op: BinaryOp::Add,
-    left: ExprId(0),
-    right: ExprId(1),
-  };
-  assert_eq!(
-    ScalarOp::classify(&binary),
-    Some(ScalarOp::Binary(BinaryOp::Add))
-  );
-  assert_eq!(ScalarOp::classify(&ExprNode::Column(0)), None);
 }
 
 #[test]

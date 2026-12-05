@@ -19,7 +19,7 @@ fn array_text(value: OwnedDatum, elem_ty: SqlType) -> String {
 }
 
 #[test]
-fn text_casts_to_typed_arrays() -> Result<(), Error> {
+fn text_cast_to_typed_array() -> Result<(), Error> {
   let case_li = [
     ("{1,2,3}", SqlType::Int2Array, "{1,2,3}"),
     (

@@ -4,7 +4,7 @@
 use std::{borrow::Cow, error};
 
 use anydb_base::SqlType;
-use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, SchemaHint};
+use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, SchemaHint};
 use anydb_kv::{
   CoprValue, DagPlan, PagingRamp, column_ref, compare, compile_expr_ir, decode_select, field_type,
   float_literal, int_literal, uint_literal, vector_literal,
@@ -120,7 +120,7 @@ fn compile_node_dispatches_typed_signatures() -> TestResult {
   let ir = ExprIr::from_node_li(&node_li);
   let float_hint = [ColumnHint::new(SqlType::Float8)];
   let schema = SchemaHint::new(&float_hint, &[]);
-  let expr = compile_expr_ir(&ir, ExprId(2), &schema)?;
+  let expr = compile_expr_ir(&ir, ExprId(2), &schema, EvalPolicy::PG)?;
   assert_eq!(expr.tp, ExprType::ScalarFunc as i32);
   assert_eq!(expr.sig, ScalarFuncSig::PlusReal as i32);
   assert_eq!(expr.field_type.as_ref().map(|field| field.tp), Some(5));
@@ -137,7 +137,7 @@ fn compile_node_dispatches_typed_signatures() -> TestResult {
   let text_ir = ExprIr::from_node_li(&text_node_li);
   let text_hint = [ColumnHint::new(SqlType::Text)];
   let text_schema = SchemaHint::new(&text_hint, &[]);
-  let text_expr = compile_expr_ir(&text_ir, ExprId(2), &text_schema)?;
+  let text_expr = compile_expr_ir(&text_ir, ExprId(2), &text_schema, EvalPolicy::PG)?;
   assert_eq!(text_expr.sig, ScalarFuncSig::Eqstring as i32);
   Ok(())
 }
@@ -374,7 +374,7 @@ fn like_encodes_the_integer_escape_child() -> TestResult {
   let ir = ExprIr::from_node_li(&node_li);
   let text_hint = [ColumnHint::new(SqlType::Text)];
   let schema = SchemaHint::new(&text_hint, &[]);
-  let expr = compile_expr_ir(&ir, ExprId(2), &schema)?;
+  let expr = compile_expr_ir(&ir, ExprId(2), &schema, EvalPolicy::PG)?;
   assert_eq!(expr.sig, ScalarFuncSig::LikeSig as i32);
   assert_eq!(expr.child_li.len(), 3);
   let escape = &expr.child_li[2];

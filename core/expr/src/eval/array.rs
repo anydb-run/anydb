@@ -10,7 +10,7 @@ use super::{
 use crate::{
   error::{Error, Result},
   func::FuncId,
-  text::datum_to_text,
+  text::{self, datum_to_text},
 };
 
 /// Dispatches one array built-in.
@@ -74,6 +74,9 @@ pub(crate) fn call<'a>(
         Datum::Null => None,
         other => Some(as_array(other)?),
       };
+      if let Some(arr) = arr {
+        ensure_1d(arr)?;
+      }
       let elem_ty = arr.map_or_else(
         || value.sql_type().unwrap_or(SqlType::Text),
         |arr| arr.elem_type(),
@@ -87,10 +90,14 @@ pub(crate) fn call<'a>(
             builder.push_null()?;
             continue;
           }
-          let item = arr
-            .get_datum(idx)
+          if let Some(item) = arr.get_datum(idx) {
+            builder.push_datum(item)?;
+            continue;
+          }
+          let owned = arr
+            .get_owned(idx)
             .ok_or(Error::InvalidArgument("unsupported array element value"))?;
-          builder.push_datum(item)?;
+          builder.push_datum(owned.as_datum())?;
         }
       }
       if value.is_null() {
@@ -264,21 +271,24 @@ pub(crate) fn call<'a>(
           let Some(null_text) = null_text else {
             continue;
           };
-          String::from(null_text)
+          Some(String::from(null_text))
         } else {
           match arr.get_datum(index) {
-            Some(datum) => datum_to_text(datum).unwrap_or_default(),
+            Some(datum) => datum_to_text(datum),
             None => arr
               .get_owned(index)
-              .map(|owned| datum_to_text(owned.as_datum()).unwrap_or_default())
-              .unwrap_or_default(),
+              .and_then(|owned| datum_to_text(owned.as_datum())),
           }
         };
-        if !first {
-          out.push_str(delim);
+        if let Some(text) = text {
+          if !first {
+            text::push_bounded(&mut out, delim)
+              .map_err(|_| Error::InvalidArgument("array_to_string result is too large"))?;
+          }
+          text::push_bounded(&mut out, &text)
+            .map_err(|_| Error::InvalidArgument("array_to_string result is too large"))?;
+          first = false;
         }
-        out.push_str(&text);
-        first = false;
       }
       Ok(Datum::Text(ctx.alloc_text_owned(out)))
     }

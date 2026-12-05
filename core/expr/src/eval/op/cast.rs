@@ -484,7 +484,7 @@ pub(crate) fn cast_to_bytea<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Resul
         ty: "bytea",
         value: String::from(raw),
       })?;
-      Ok(Datum::Bytea(ctx.alloc_raw(&raw)))
+      Ok(Datum::Bytea(ctx.alloc_raw_owned(raw)))
     }
     Datum::Uuid(value) => Ok(Datum::Bytea(ctx.alloc_raw(value.as_bytes()))),
     other => Err(Error::TypeMismatch {
@@ -528,11 +528,11 @@ pub(crate) fn cast_to_json<'a>(
         return Ok(Datum::Jsonb(raw));
       }
       let doc = JsonbDoc::from_json_bytes(raw).map_err(|_| Error::Json("malformed document"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     (SqlType::Jsonb, Datum::Text(raw)) => {
       let doc = JsonbDoc::from_json_str(raw).map_err(|_| Error::Json("malformed document"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     (_, Datum::Text(raw)) => {
       sonic_rs::from_str::<sonic_rs::Value>(raw).map_err(|_| Error::Json("malformed document"))?;
@@ -542,8 +542,8 @@ pub(crate) fn cast_to_json<'a>(
       if let Some(jb) = JsonbRef::from_bytes(raw) {
         let mut out = Vec::with_capacity(raw.len());
         jb.write_json(&mut out);
-        let text = from_utf8(&out).map_err(|_| Error::Json("malformed document"))?;
-        Ok(Datum::Text(ctx.alloc_text(text)))
+        let text = String::from_utf8(out).map_err(|_| Error::Json("malformed document"))?;
+        Ok(Datum::Text(ctx.alloc_text_owned(text)))
       } else {
         let text = from_utf8(raw).map_err(|_| Error::Json("malformed document"))?;
         sonic_rs::from_str::<sonic_rs::Value>(text)
@@ -626,13 +626,29 @@ pub(crate) fn parse_money_text(raw: &str) -> Result<SqlDecimal> {
     negative = true;
     text = inner.trim_ascii();
   }
-  let mut digit_text = String::with_capacity(text.len());
+  let mut digit_text = String::with_capacity(text.len() + 1);
+  let mut seen_digit = false;
+  let mut seen_sign = false;
   for ch in text.chars() {
     match ch {
       '$' | ',' | '_' | ' ' => {}
-      '-' => negative = !negative,
-      '+' => {}
-      other => digit_text.push(other),
+      '-' | '+' if !seen_digit && !seen_sign => {
+        seen_sign = true;
+        if ch == '-' {
+          negative = !negative;
+        }
+      }
+      // A second sign or an interior sign is not a money literal.
+      '-' | '+' => {
+        return Err(Error::InvalidText {
+          ty: "money",
+          value: String::from(raw.trim()),
+        });
+      }
+      other => {
+        seen_digit = true;
+        digit_text.push(other);
+      }
     }
   }
   if negative {
