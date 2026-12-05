@@ -16,7 +16,7 @@ pub use datum_codec::{
   INT_TAG, KeyDatum, UINT_TAG, decode, decode_comparable_f64, encode_key, encode_key_li,
   encode_value, encode_value_f64,
 };
-pub use decimal::{decode_numeric, encode_decimal, encode_numeric_key};
+pub use decimal::{decode_chunk_decimal, decode_numeric, encode_decimal, encode_numeric_key};
 pub use error::Error;
 pub use key_codec::{
   ID_LEN, INDEX_PREFIX_SEP, INT_HANDLE_LEN, KeyBuf, NON_UNIQUE_INDEX_VALUE, PREFIX_LEN,
