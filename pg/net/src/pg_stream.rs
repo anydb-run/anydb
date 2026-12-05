@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use anydb_engine_spi::IdleTls;
 use anydb_net::{IdleTransport, IoStream, NetConn, RecvBuf};
-use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, SSL_REQUEST_CODE};
+use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, ProtoError, SSL_REQUEST_CODE};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, BufPool, SizeClass},
   net::{AsyncReadable, current_net_core},
@@ -452,9 +452,7 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
     match reply {
       TLS_ACCEPT => Ok(true),
       TLS_REJECT => Ok(false),
-      _ => Err(Error::Proto(anydb_pg_proto::ProtoError::BadValue(
-        "SSL reply",
-      ))),
+      _ => Err(Error::Proto(ProtoError::BadValue("SSL reply"))),
     }
   }
 
