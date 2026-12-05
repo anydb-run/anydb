@@ -1,5 +1,7 @@
 //! Pushdown analysis helpers shared by the splitter.
 
+use anydb_expr::FuncId;
+
 use super::*;
 
 /// Builds the expression policy encoded by a dialect.
@@ -449,174 +451,6 @@ pub(crate) fn push_range(stack: &mut Vec<ExprId>, plan: &PlanRef<'_>, range: Ran
   }
 }
 
-/// Extracts a `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)` top-N.
-///
-/// `RANK` and `DENSE_RANK` are intentionally excluded: ties can produce more
-/// than `k` rows, so a per-partition truncation would drop valid rows.
-pub fn detect_partition_top_n(
-  plan: &PlanRef<'_>,
-  window: &WindowNode,
-  k: Option<u64>,
-) -> Option<PartitionTopN> {
-  let k = k?;
-  if k == 0 || window.window_li.end.saturating_sub(window.window_li.start) != 1 {
-    return None;
-  }
-  if let Some(index) = (window.window_li.start..window.window_li.end).next() {
-    let window_ref = plan.window_ref_li.get(index as usize)?;
-    let item: &WindowItem = plan.window_item_li.get(*window_ref as usize)?;
-    if item.func != WindowFunc::RowNumber
-      || item.partition_li.end <= item.partition_li.start
-      || item.order_li.end <= item.order_li.start
-    {
-      return None;
-    }
-    let mut partition_by = Vec::new();
-    for expr_index in item.partition_li.start..item.partition_li.end {
-      let expr = plan.expr_ref_li.get(expr_index as usize)?;
-      match plan.expr.node(*expr) {
-        Some(ExprNode::Column(slot)) => partition_by.push(*slot),
-        _ => return None,
-      }
-    }
-    let mut order_li = Vec::new();
-    for key_index in item.order_li.start..item.order_li.end {
-      if let Some(key) = plan.sort_key_li.get(key_index as usize) {
-        order_li.push(*key);
-      }
-    }
-    return Some(PartitionTopN {
-      partition_by,
-      order_li,
-      k,
-    });
-  }
-  None
-}
-
-/// Resolves a sort key that projects a hidden item back to its expression.
-pub(crate) fn resolve_sort_expr(plan: &PlanRef<'_>, input: PlanId, expr: ExprId) -> ExprId {
-  let Some(ExprNode::Column(slot)) = plan.expr.node(expr) else {
-    return expr;
-  };
-  let Some(PlanNode::Project { item_li, .. }) = plan.node(input) else {
-    return expr;
-  };
-  let Some(index) = item_li.start.checked_add(*slot) else {
-    return expr;
-  };
-  if index >= item_li.end {
-    return expr;
-  }
-  plan
-    .project_item_li
-    .get(index as usize)
-    .map_or(expr, |item| item.expr)
-}
-
-/// Extracts a vector `ORDER BY distance LIMIT k`.
-pub fn detect_vector_top_n(
-  plan: &PlanRef<'_>,
-  sort_key_li: &[SortKey],
-  k: Option<u64>,
-) -> Option<VectorTopN> {
-  let k = k?;
-  let key = sort_key_li.first()?;
-  if key.dir != SortDir::Asc {
-    return None;
-  }
-  let metric = match plan.expr.node(key.expr)? {
-    ExprNode::FuncCall { id, .. } if is_vector_metric(*id) => *id,
-    _ => return None,
-  };
-  Some(VectorTopN { metric, k })
-}
-
-pub(crate) fn is_vector_metric(id: FuncId) -> bool {
-  matches!(
-    id,
-    FuncId::VecL1Distance
-      | FuncId::VecL2Distance
-      | FuncId::VecCosineDistance
-      | FuncId::VecNegativeInnerProduct
-  )
-}
-
-pub(crate) fn window_limit(
-  plan: &PlanRef<'_>,
-  window: &WindowNode,
-  filter_li: &[ExprId],
-) -> Option<u64> {
-  filter_li
-    .iter()
-    .find_map(|filter| partition_limit(plan, window, slice::from_ref(filter)))
-    .or_else(|| {
-      window
-        .qualify
-        .and_then(|qualify| qualify_limit(plan, qualify))
-    })
-}
-
-pub(crate) fn qualify_limit(plan: &PlanRef<'_>, qualify: ExprId) -> Option<u64> {
-  for conjunct in conjunct_li(plan, qualify) {
-    let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(conjunct) else {
-      continue;
-    };
-    if !matches!(op, BinaryOp::Le | BinaryOp::Lt) {
-      continue;
-    }
-    // Only a bound parameter addresses the slot pool; a column slot is a
-    // different namespace and must not be looked up here.
-    let ExprNode::Param(slot) = plan.expr.node(*left)? else {
-      continue;
-    };
-    if !matches!(plan.slot_li.get(*slot as usize), Some(Slot::Window(_))) {
-      continue;
-    }
-    let Some(value) = literal_u64(plan, *right) else {
-      continue;
-    };
-    return Some(if *op == BinaryOp::Lt {
-      value.saturating_sub(1)
-    } else {
-      value
-    });
-  }
-  None
-}
-
-pub(crate) fn partition_limit(
-  plan: &PlanRef<'_>,
-  window: &WindowNode,
-  filter_li: &[ExprId],
-) -> Option<u64> {
-  for filter in filter_li {
-    for conjunct in conjunct_li(plan, *filter) {
-      let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(conjunct) else {
-        continue;
-      };
-      if !matches!(op, BinaryOp::Le | BinaryOp::Lt) {
-        continue;
-      }
-      let Some(ExprNode::Column(slot)) = plan.expr.node(*left) else {
-        continue;
-      };
-      if *slot < window.input_col_len {
-        continue;
-      }
-      let Some(value) = literal_u64(plan, *right) else {
-        continue;
-      };
-      return Some(if *op == BinaryOp::Lt {
-        value.saturating_sub(1)
-      } else {
-        value
-      });
-    }
-  }
-  None
-}
-
 /// Handle columns of one index scan, taken from the tail of its column range.
 pub(crate) fn handle_col_id_li(
   plan: &PlanRef<'_>,
@@ -715,13 +549,14 @@ pub(crate) fn guard_satisfied(
 pub(crate) fn expr_has_arith(plan: &PlanRef<'_>, root: ExprId) -> bool {
   let mut hit = false;
   visit_expr(plan, root, &mut |_id, node| {
-    if matches!(
-      node,
+    let arithmetic = match node {
       ExprNode::Unary {
         op: UnaryOp::Neg | UnaryOp::BitNot | UnaryOp::Abs,
         ..
-      } | ExprNode::Binary {
-        op: BinaryOp::Add
+      }
+      | ExprNode::Binary {
+        op:
+          BinaryOp::Add
           | BinaryOp::Sub
           | BinaryOp::Mul
           | BinaryOp::Div
@@ -729,25 +564,77 @@ pub(crate) fn expr_has_arith(plan: &PlanRef<'_>, root: ExprId) -> bool {
           | BinaryOp::Shl
           | BinaryOp::Shr,
         ..
-      }
-    ) {
+      } => true,
+      // A narrowing integer cast or any float cast can overflow its target,
+      // while a widening integer cast cannot.
+      ExprNode::Cast { arg, to } => cast_may_overflow(plan, *arg, *to),
+      // Arithmetic and floating-point built-ins can overflow or divide by
+      // zero just like the operators above.
+      ExprNode::FuncCall { id, .. } => matches!(
+        id,
+        FuncId::Abs
+          | FuncId::Mod
+          | FuncId::Ceil
+          | FuncId::Ceiling
+          | FuncId::Floor
+          | FuncId::Round
+          | FuncId::Trunc
+          | FuncId::Sqrt
+          | FuncId::Exp
+          | FuncId::Log10
+          | FuncId::Sign
+          | FuncId::Power
+          | FuncId::Pow
+          | FuncId::Ln
+          | FuncId::Log
+          | FuncId::WidthBucket
+      ),
+      _ => false,
+    };
+    if arithmetic {
       hit = true;
     }
   });
   hit
 }
 
+/// Whether a cast can raise an overflow for some operand value.
+fn cast_may_overflow(plan: &PlanRef<'_>, arg: ExprId, to: SqlType) -> bool {
+  if matches!(to, SqlType::Float4 | SqlType::Float8) {
+    return true;
+  }
+  let (Some(from), Some(to_width)) = (integer_width(plan.expr_ty(arg).sql_type), integer_width(to))
+  else {
+    return false;
+  };
+  to_width < from
+}
+
+/// Bit width of an integer SQL type, or `None` for other families.
+const fn integer_width(kind: SqlType) -> Option<u8> {
+  match kind {
+    SqlType::Int1 | SqlType::Uint1 => Some(8),
+    SqlType::Int2 | SqlType::Uint2 => Some(16),
+    SqlType::Int4 | SqlType::Uint4 => Some(32),
+    SqlType::Int8 | SqlType::Uint8 => Some(64),
+    SqlType::Int128 | SqlType::Uint128 => Some(128),
+    _ => None,
+  }
+}
+
 pub(crate) fn expr_has_float(plan: &PlanRef<'_>, root: ExprId, hint: &SchemaHint<'_>) -> bool {
   let mut has_float = false;
   visit_expr(plan, root, &mut |_id, node| {
-    // Literal floats are already finite (a literal NaN stays local), so only
-    // column and parameter operands can introduce a runtime NaN.
-    let kind = match node {
+    // A non-finite literal cannot become NULL inside TiKV, and a column or
+    // parameter of a float type can carry a runtime NaN.
+    let float = match node {
       ExprNode::Column(slot) => hint.column(*slot).map(|item| item.kind),
       ExprNode::Param(slot) => hint.param(*slot).map(|item| item.kind),
+      ExprNode::Float4(value) => (!value.is_finite()).then_some(SqlType::Float4),
+      ExprNode::Float8(value) => (!value.is_finite()).then_some(SqlType::Float8),
       _ => None,
     };
-    if matches!(kind, Some(SqlType::Float4 | SqlType::Float8)) {
+    if matches!(float, Some(SqlType::Float4 | SqlType::Float8)) {
       has_float = true;
     }
   });

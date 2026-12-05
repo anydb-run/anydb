@@ -64,6 +64,10 @@ enum Task<'a> {
 pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let mut task_li: SmallVec<[Task<'a>; 24]> = SmallVec::new();
   let mut val_li: SmallVec<[Datum<'a>; 16]> = SmallVec::new();
+  // A cyclic IR can make a `CASE` arm jump to the next arm without growing the
+  // task stack, so the frame bound alone cannot stop it. Count those tail
+  // jumps and reject a chain longer than the frame budget.
+  let mut case_tail_cnt = 0_usize;
   task_li.push(Task::Eval(root));
   while let Some(task) = task_li.pop() {
     if task_li.len() > MAX_FRAME {
@@ -196,6 +200,10 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
               actual: op::type_name(other),
             });
           }
+        }
+        case_tail_cnt = case_tail_cnt.saturating_add(1);
+        if case_tail_cnt > MAX_FRAME {
+          return Err(Error::StackOverflow(MAX_FRAME));
         }
         if matches!(condition, Datum::Bool(true)) {
           let then_id = arg_at(ir, when_li.start + pos * 2 + 1)?;

@@ -797,8 +797,9 @@ pub fn compile_expr_ir(
   ir: &ExprIr<'_>,
   root: ExprId,
   schema: &SchemaHint<'_>,
+  policy: EvalPolicy,
 ) -> KvResult<tipb::Expr> {
-  if is_tikv_pushable(ir, root, schema, EvalPolicy::PG).is_local() {
+  if is_tikv_pushable(ir, root, schema, policy).is_local() {
     return Err(KvError::Coprocessor("expression must stay local"));
   }
   let memo = RefCell::new(vec![None; ir.node_li().len()]);
@@ -1092,12 +1093,22 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindM
     ExprNode::NullIf(left, _) => infer_kind(ir, *left, schema, memo),
     ExprNode::Cast { to, .. } => *to,
     ExprNode::FuncCall { id: func, arg_li } => {
-      let arg_kind = ir
-        .arg_slice(arg_li.clone())
-        .and_then(|arg_li| arg_li.first().copied())
-        .map_or(SqlType::Unknown, |first| {
-          infer_kind(ir, first, schema, memo)
-        });
+      let arg_slice = ir.arg_slice(arg_li.clone());
+      // `mod(a, b)` resolves both operands to one result type, so its signature
+      // must follow the wider type rather than the first argument.
+      let arg_kind = if *func == FuncId::Mod {
+        arg_slice.map_or(SqlType::Unknown, |arg_li| {
+          arg_li.iter().fold(SqlType::Unknown, |kind, arg| {
+            wider_sql_type(kind, infer_kind(ir, *arg, schema, memo))
+          })
+        })
+      } else {
+        arg_slice
+          .and_then(|arg_li| arg_li.first().copied())
+          .map_or(SqlType::Unknown, |first| {
+            infer_kind(ir, first, schema, memo)
+          })
+      };
       func_ret_kind(*func, arg_kind)
     }
   };
@@ -1109,40 +1120,12 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindM
 
 /// Result type of one built-in function.
 fn func_ret_kind(func: FuncId, arg_kind: SqlType) -> SqlType {
+  // Only built-ins the pushdown classifier can emit need a special case here.
   match func {
-    FuncId::Abs | FuncId::Mod | FuncId::Greatest | FuncId::Least => arg_kind,
-    FuncId::Ceil
-    | FuncId::Ceiling
-    | FuncId::Floor
-    | FuncId::Round
-    | FuncId::Trunc
-    | FuncId::Sqrt
-    | FuncId::Exp
-    | FuncId::Log10
-    | FuncId::Sign
-    | FuncId::Power
-    | FuncId::Pow => SqlType::Float8,
-    FuncId::Concat
-    | FuncId::Lower
-    | FuncId::Upper
-    | FuncId::Substr
-    | FuncId::Substring
-    | FuncId::Replace
-    | FuncId::Trim
-    | FuncId::Ltrim
-    | FuncId::Rtrim
-    | FuncId::Lpad
-    | FuncId::Rpad => SqlType::Text,
-    FuncId::Length
-    | FuncId::CharLength
-    | FuncId::OctetLength
-    | FuncId::BitLength
-    | FuncId::Ascii
-    | FuncId::VecDims
-    | FuncId::Crc32 => SqlType::Int4,
-    FuncId::Like | FuncId::LikeInsensitive | FuncId::StartsWith | FuncId::RegexpLike => {
-      SqlType::Bool
-    }
+    FuncId::Abs | FuncId::Mod => arg_kind,
+    FuncId::Ceil | FuncId::Ceiling | FuncId::Floor | FuncId::Round => SqlType::Float8,
+    FuncId::BitLength => SqlType::Int4,
+    FuncId::Like => SqlType::Bool,
     FuncId::VecL1Distance
     | FuncId::VecL2Distance
     | FuncId::VecCosineDistance
@@ -1377,10 +1360,7 @@ fn compile_node(
         .iter()
         .map(|arg| compile_node(ir, *arg, schema, memo))
         .collect::<KvResult<Vec<_>>>()?;
-      let arg_kind = arg_id_li.first().map_or(SqlType::Unknown, |first| {
-        infer_kind(ir, *first, schema, memo)
-      });
-      func_expr(*func, wire_kind(arg_kind), kind, arg_expr_li)
+      func_expr(*func, wire_kind(kind), kind, arg_expr_li)
     }
     ExprNode::Int128(_) | ExprNode::Uint128(_) | ExprNode::Param(_) => {
       Err(KvError::Coprocessor("expression cannot be pushed to tikv"))
@@ -1407,8 +1387,12 @@ fn binary_sig(op: BinaryOp, kind: Kind) -> KvResult<ScalarFuncSig> {
     BinaryOp::Gt => cmp_sig(kind, CmpOp::Gt),
     BinaryOp::Ge => cmp_sig(kind, CmpOp::Ge),
     BinaryOp::Like => ScalarFuncSig::LikeSig,
-    BinaryOp::LikeInsensitive => ScalarFuncSig::IlikeSig,
-    BinaryOp::SimilarTo | BinaryOp::RegexMatch | BinaryOp::RegexMatchInsensitive => {
+    // TiKV 9 implements no case-insensitive `LikeSig`, and `SIMILAR TO` and
+    // regex predicates have no coprocessor signature at all.
+    BinaryOp::LikeInsensitive
+    | BinaryOp::SimilarTo
+    | BinaryOp::RegexMatch
+    | BinaryOp::RegexMatchInsensitive => {
       return Err(KvError::Coprocessor("regex pushdown is unsupported"));
     }
   })
@@ -1690,64 +1674,17 @@ fn func_expr(
       };
       Ok(scalar(sig, ret_kind, arg_expr_li))
     }
-    FuncId::Like | FuncId::LikeInsensitive => {
-      let sig = if func == FuncId::Like {
-        ScalarFuncSig::LikeSig
-      } else {
-        ScalarFuncSig::IlikeSig
-      };
+    FuncId::Like => {
       // `impl_like.rs` takes `(target, pattern, escape: &i64)`.
       arg_expr_li.push(int_literal(i64::from(b'\\')));
-      Ok(scalar(sig, SqlType::Bool, arg_expr_li))
+      Ok(scalar(ScalarFuncSig::LikeSig, SqlType::Bool, arg_expr_li))
     }
     FuncId::Abs => Ok(scalar(abs_sig(arg_kind), ret_kind, arg_expr_li)),
-    FuncId::Concat => Ok(scalar(ScalarFuncSig::Concat, SqlType::Text, arg_expr_li)),
     FuncId::Mod => Ok(scalar(
       arith_sig(BinaryOp::Mod, arg_kind)?,
       ret_kind,
       arg_expr_li,
     )),
-    FuncId::Greatest | FuncId::Least => {
-      let greatest = func == FuncId::Greatest;
-      let sig = match arg_kind {
-        Kind::Real => {
-          if greatest {
-            ScalarFuncSig::GreatestReal
-          } else {
-            ScalarFuncSig::LeastReal
-          }
-        }
-        Kind::Decimal => {
-          if greatest {
-            ScalarFuncSig::GreatestDecimal
-          } else {
-            ScalarFuncSig::LeastDecimal
-          }
-        }
-        Kind::Str => {
-          if greatest {
-            ScalarFuncSig::GreatestString
-          } else {
-            ScalarFuncSig::LeastString
-          }
-        }
-        Kind::Time | Kind::Duration => {
-          if greatest {
-            ScalarFuncSig::GreatestTime
-          } else {
-            ScalarFuncSig::LeastTime
-          }
-        }
-        _ => {
-          if greatest {
-            ScalarFuncSig::GreatestInt
-          } else {
-            ScalarFuncSig::LeastInt
-          }
-        }
-      };
-      Ok(scalar(sig, ret_kind, arg_expr_li))
-    }
     FuncId::Ceil | FuncId::Ceiling => Ok(scalar(
       ScalarFuncSig::CeilReal,
       SqlType::Float8,
@@ -1763,16 +1700,8 @@ fn func_expr(
       SqlType::Float8,
       arg_expr_li,
     )),
-    FuncId::Trunc => Ok(scalar(
-      ScalarFuncSig::TruncateReal,
-      SqlType::Float8,
-      arg_expr_li,
-    )),
-    FuncId::Sqrt => Ok(scalar(ScalarFuncSig::Sqrt, SqlType::Float8, arg_expr_li)),
-    FuncId::Exp => Ok(scalar(ScalarFuncSig::Exp, SqlType::Float8, arg_expr_li)),
-    FuncId::Log10 => Ok(scalar(ScalarFuncSig::Log10, SqlType::Float8, arg_expr_li)),
-    FuncId::Sign => Ok(scalar(ScalarFuncSig::Sign, SqlType::Float8, arg_expr_li)),
-    FuncId::Power | FuncId::Pow => Ok(scalar(ScalarFuncSig::Pow, SqlType::Float8, arg_expr_li)),
+    // `bit_length` counts raw bytes, matching the local UTF-8 byte semantics.
+    FuncId::BitLength => Ok(scalar(ScalarFuncSig::BitLength, SqlType::Int4, arg_expr_li)),
     _ => Err(KvError::Coprocessor("unsupported scalar function")),
   }
 }

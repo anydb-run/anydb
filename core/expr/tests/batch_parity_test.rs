@@ -302,7 +302,7 @@ fn existing_selection_is_intersected() {
 }
 
 #[test]
-fn projection_returns_owning_values() {
+fn projection_returns_owning_value() {
   let row_li = [Some(2_i32), None, Some(4)];
   let batch = build_i32(&row_li);
   let node_li = [

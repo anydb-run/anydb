@@ -40,7 +40,7 @@ fn array_text(value: &OwnedDatum) -> String {
 }
 
 #[test]
-fn jsonb_constructors_and_mutators() {
+fn jsonb_constructor_and_mutator() {
   let object = call(
     FuncId::JsonbBuildObject,
     &[
@@ -96,7 +96,7 @@ fn jsonb_constructors_and_mutators() {
 }
 
 #[test]
-fn array_string_helpers() {
+fn array_string_helper() {
   let split = call(
     FuncId::StringToArray,
     &[Datum::Text("a,b,c"), Datum::Text(",")],
@@ -113,12 +113,12 @@ fn array_string_helpers() {
   assert_eq!(joined, OwnedDatum::Text("x-y-z".into()));
 
   let number_li = SqlArray::from_i32_slice(&[10, 20, 20, 30]).unwrap();
-  let positions = call(
+  let position = call(
     FuncId::ArrayPositions,
     &[Datum::Array(number_li.as_ref()), Datum::Int4(20)],
   )
   .expect("array_positions");
-  assert_eq!(array_text(&positions), "{2,3}");
+  assert_eq!(array_text(&position), "{2,3}");
 
   let removed = call(
     FuncId::ArrayRemove,
@@ -216,7 +216,7 @@ fn cast_text_to_interval(raw: &'static str) -> Result<OwnedDatum, Error> {
 }
 
 #[test]
-fn jsonb_pg19_edge_cases() {
+fn jsonb_pg19_edge_case() {
   let bytea_doc = call(FuncId::ToJsonb, &[Datum::Bytea(b"\x01\xab")]).expect("to_jsonb bytea");
   assert_eq!(jsonb_text(&bytea_doc), r#""\\x01ab""#);
 
@@ -400,7 +400,7 @@ fn timezone_both_directions_dst_and_interval_clock() {
 }
 
 #[test]
-fn width_bucket_edge_cases() {
+fn width_bucket_edge_case() {
   // Descending bounds return positive 1-based bucket numbers.
   assert_eq!(
     call(
@@ -600,7 +600,7 @@ fn width_bucket_edge_cases() {
 }
 
 #[test]
-fn array_null_and_empty_pg19_edge_cases() {
+fn array_null_and_empty_pg19_edge_case() {
   // (NULL::int[])[1:2] -> NULL
   assert_eq!(
     call(
@@ -728,7 +728,7 @@ fn array_null_and_empty_pg19_edge_cases() {
   );
 
   // array_positions / array_remove with NULL needle
-  let arr_nulls = SqlArray::from_owned_slice(
+  let arr_null = SqlArray::from_owned_slice(
     SqlType::Int4,
     &[
       OwnedDatum::Int4(1),
@@ -740,14 +740,14 @@ fn array_null_and_empty_pg19_edge_cases() {
   .expect("arr nulls");
   let null_pos = call(
     FuncId::ArrayPositions,
-    &[Datum::Array(arr_nulls.as_ref()), Datum::Null],
+    &[Datum::Array(arr_null.as_ref()), Datum::Null],
   )
   .expect("array_positions null");
   assert_eq!(array_text(&null_pos), "{2,4}");
-  let removed_nulls = call(
+  let removed = call(
     FuncId::ArrayRemove,
-    &[Datum::Array(arr_nulls.as_ref()), Datum::Null],
+    &[Datum::Array(arr_null.as_ref()), Datum::Null],
   )
   .expect("array_remove null");
-  assert_eq!(array_text(&removed_nulls), "{1,2}");
+  assert_eq!(array_text(&removed), "{1,2}");
 }

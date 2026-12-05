@@ -22,7 +22,7 @@ fn call(id: FuncId, arg_len: u32) -> ExprNode {
   }
 }
 
-fn eval_cols(
+fn eval_col(
   node_li: &[ExprNode],
   arg_li: &[ExprId],
   root: ExprId,
@@ -41,7 +41,7 @@ fn numeric_pair(left: SqlDecimal, right: SqlDecimal, op: BinaryOp) -> Result<Own
     binary(op, ExprId(0), ExprId(1)),
   ];
   let col_li = [Datum::Numeric(&left), Datum::Numeric(&right)];
-  eval_cols(&node_li, &[], ExprId(2), &col_li, EvalPolicy::PG)
+  eval_col(&node_li, &[], ExprId(2), &col_li, EvalPolicy::PG)
 }
 
 fn is_numeric(datum: &OwnedDatum, expected: &SqlDecimal) -> bool {
@@ -127,7 +127,7 @@ fn oracle_empty_string_is_null_everywhere() -> Result<(), Error> {
   let empty = [Datum::Text("")];
   let is_null = [ExprNode::Column(0), unary(UnaryOp::IsNull, ExprId(0))];
   assert_eq!(
-    eval_cols(&is_null, &[], ExprId(1), &empty, EvalPolicy::ORACLE)?.as_datum(),
+    eval_col(&is_null, &[], ExprId(1), &empty, EvalPolicy::ORACLE)?.as_datum(),
     Datum::Bool(true)
   );
 
@@ -137,7 +137,7 @@ fn oracle_empty_string_is_null_everywhere() -> Result<(), Error> {
     ExprNode::Coalesce(0..2),
   ];
   assert_eq!(
-    eval_cols(
+    eval_col(
       &coalesce,
       &[ExprId(0), ExprId(1)],
       ExprId(2),
@@ -150,7 +150,7 @@ fn oracle_empty_string_is_null_everywhere() -> Result<(), Error> {
 
   let length = [ExprNode::Column(0), call(FuncId::Length, 1)];
   assert_eq!(
-    eval_cols(&length, &[ExprId(0)], ExprId(1), &empty, EvalPolicy::ORACLE)?.as_datum(),
+    eval_col(&length, &[ExprId(0)], ExprId(1), &empty, EvalPolicy::ORACLE)?.as_datum(),
     Datum::Null
   );
 
@@ -164,14 +164,14 @@ fn oracle_empty_string_is_null_everywhere() -> Result<(), Error> {
     },
   ];
   assert_eq!(
-    eval_cols(&distinct, &[], ExprId(2), &empty, EvalPolicy::ORACLE)?.as_datum(),
+    eval_col(&distinct, &[], ExprId(2), &empty, EvalPolicy::ORACLE)?.as_datum(),
     Datum::Bool(false)
   );
   Ok(())
 }
 
 #[test]
-fn regexp_and_format_keep_literal_dollars_and_nulls() -> Result<(), Error> {
+fn regexp_and_format_keep_literal_dollar_and_null() -> Result<(), Error> {
   let replace = [
     ExprNode::Text("a"),
     ExprNode::Text("(a)"),
@@ -179,7 +179,7 @@ fn regexp_and_format_keep_literal_dollars_and_nulls() -> Result<(), Error> {
     call(FuncId::RegexpReplace, 3),
   ];
   assert_eq!(
-    eval_cols(
+    eval_col(
       &replace,
       &[ExprId(0), ExprId(1), ExprId(2)],
       ExprId(3),
@@ -197,7 +197,7 @@ fn regexp_and_format_keep_literal_dollars_and_nulls() -> Result<(), Error> {
     call(FuncId::RegexpReplace, 3),
   ];
   assert_eq!(
-    eval_cols(
+    eval_col(
       &back_ref,
       &[ExprId(0), ExprId(1), ExprId(2)],
       ExprId(3),
@@ -210,7 +210,7 @@ fn regexp_and_format_keep_literal_dollars_and_nulls() -> Result<(), Error> {
 
   let null_format = [ExprNode::Null, call(FuncId::Format, 1)];
   assert_eq!(
-    eval_cols(&null_format, &[ExprId(0)], ExprId(1), &[], EvalPolicy::PG)?.as_datum(),
+    eval_col(&null_format, &[ExprId(0)], ExprId(1), &[], EvalPolicy::PG)?.as_datum(),
     Datum::Null
   );
 
@@ -220,7 +220,7 @@ fn regexp_and_format_keep_literal_dollars_and_nulls() -> Result<(), Error> {
     call(FuncId::Format, 2),
   ];
   assert_eq!(
-    eval_cols(
+    eval_col(
       &null_literal,
       &[ExprId(0), ExprId(1)],
       ExprId(2),
@@ -237,7 +237,7 @@ fn regexp_and_format_keep_literal_dollars_and_nulls() -> Result<(), Error> {
     call(FuncId::Format, 2),
   ];
   assert!(matches!(
-    eval_cols(
+    eval_col(
       &null_ident,
       &[ExprId(0), ExprId(1)],
       ExprId(2),
@@ -253,7 +253,7 @@ fn regexp_and_format_keep_literal_dollars_and_nulls() -> Result<(), Error> {
     call(FuncId::Format, 2),
   ];
   assert!(matches!(
-    eval_cols(
+    eval_col(
       &unknown,
       &[ExprId(0), ExprId(1)],
       ExprId(2),
@@ -269,17 +269,17 @@ fn regexp_and_format_keep_literal_dollars_and_nulls() -> Result<(), Error> {
 fn sign_and_two_argument_log() -> Result<(), Error> {
   let zero = [ExprNode::Float8(0.0), call(FuncId::Sign, 1)];
   assert_eq!(
-    eval_cols(&zero, &[ExprId(0)], ExprId(1), &[], EvalPolicy::PG)?.as_datum(),
+    eval_col(&zero, &[ExprId(0)], ExprId(1), &[], EvalPolicy::PG)?.as_datum(),
     Datum::Float8(0.0)
   );
   let negative_zero = [ExprNode::Float8(-0.0), call(FuncId::Sign, 1)];
   assert_eq!(
-    eval_cols(&negative_zero, &[ExprId(0)], ExprId(1), &[], EvalPolicy::PG)?.as_datum(),
+    eval_col(&negative_zero, &[ExprId(0)], ExprId(1), &[], EvalPolicy::PG)?.as_datum(),
     Datum::Float8(0.0)
   );
   let log = [ExprNode::Int4(2), ExprNode::Int4(8), call(FuncId::Log, 2)];
   assert_eq!(
-    eval_cols(
+    eval_col(
       &log,
       &[ExprId(0), ExprId(1)],
       ExprId(2),
@@ -293,7 +293,7 @@ fn sign_and_two_argument_log() -> Result<(), Error> {
 }
 
 #[test]
-fn constant_folding_matches_runtime_widths() {
+fn constant_folding_matches_runtime_width() {
   let narrow = [
     ExprNode::Int4(i32::MAX),
     ExprNode::Int4(1),
@@ -315,7 +315,7 @@ fn constant_folding_matches_runtime_widths() {
 }
 
 #[test]
-fn pushdown_matrix_rejects_tikv_incompatible_shapes() {
+fn pushdown_matrix_rejects_tikv_incompatible_shape() {
   let pushable = |node_li: &[ExprNode], root: ExprId, col_li: &[ColumnHint]| {
     is_tikv_pushable(
       &ExprIr::from_node_li(node_li),
@@ -376,13 +376,110 @@ fn pushdown_matrix_rejects_tikv_incompatible_shapes() {
       default: ExprId(1),
     },
   ];
-  let case_args = [ExprId(0), ExprId(1)];
+  let case_arg_li = [ExprId(0), ExprId(1)];
   assert!(
     is_tikv_pushable(
-      &ExprIr::new(&case, &case_args),
+      &ExprIr::new(&case, &case_arg_li),
       ExprId(2),
       &SchemaHint::new(&int_hint, &[]),
       EvalPolicy::PG
+    )
+    .is_local()
+  );
+}
+
+#[test]
+fn pushdown_rejects_tikv_incompatible_builtin() {
+  let pushable = |node_li: &[ExprNode], arg_li: &[ExprId], col_li: &[ColumnHint], policy| {
+    is_tikv_pushable(
+      &ExprIr::new(node_li, arg_li),
+      ExprId(node_li.len() as u32 - 1),
+      &SchemaHint::new(col_li, &[]),
+      policy,
+    )
+  };
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  let float_hint = [ColumnHint::new(SqlType::Float8)];
+  let two_args = [ExprId(0), ExprId(1)];
+  let one_arg = [ExprId(0)];
+
+  let like_insensitive = [
+    ExprNode::Column(0),
+    ExprNode::Text("a%"),
+    call(FuncId::LikeInsensitive, 2),
+  ];
+  assert!(pushable(&like_insensitive, &two_args, &text_hint, EvalPolicy::PG).is_local());
+
+  for id in [
+    FuncId::Trunc,
+    FuncId::Sign,
+    FuncId::Sqrt,
+    FuncId::Exp,
+    FuncId::Log10,
+  ] {
+    let node_li = [ExprNode::Column(0), call(id, 1)];
+    assert!(pushable(&node_li, &one_arg, &float_hint, EvalPolicy::PG).is_local());
+  }
+  for id in [FuncId::Power, FuncId::Pow] {
+    let node_li = [ExprNode::Column(0), ExprNode::Float8(2.0), call(id, 2)];
+    assert!(pushable(&node_li, &two_args, &float_hint, EvalPolicy::PG).is_local());
+  }
+  // `round` with a scale argument has a different TiKV signature.
+  let rounded = [
+    ExprNode::Column(0),
+    ExprNode::Int4(2),
+    call(FuncId::Round, 2),
+  ];
+  assert!(pushable(&rounded, &two_args, &float_hint, EvalPolicy::PG).is_local());
+  // `ceil` with exactly one float argument maps exactly.
+  let ceil = [ExprNode::Column(0), call(FuncId::Ceil, 1)];
+  assert!(!pushable(&ceil, &one_arg, &float_hint, EvalPolicy::PG).is_local());
+
+  // `bit_length` and `crc32` operate on raw bytes; `octet_length` and `ascii`
+  // have no matching TiKV 9 signature or disagree on the first-byte rule.
+  for id in [FuncId::OctetLength, FuncId::Ascii, FuncId::Crc32] {
+    let node_li = [ExprNode::Column(0), call(id, 1)];
+    assert!(pushable(&node_li, &one_arg, &text_hint, EvalPolicy::PG).is_local());
+  }
+  let bit_length = [ExprNode::Column(0), call(FuncId::BitLength, 1)];
+  assert!(!pushable(&bit_length, &one_arg, &text_hint, EvalPolicy::PG).is_local());
+
+  let uint_hint = [ColumnHint::new(SqlType::Uint8)];
+  let negate = [ExprNode::Column(0), unary(UnaryOp::Neg, ExprId(0))];
+  assert!(pushable(&negate, &one_arg, &uint_hint, EvalPolicy::PG).is_local());
+}
+
+#[test]
+fn pushdown_policy_guards_arithmetic_and_cast() {
+  let int_hint = [ColumnHint::new(SqlType::Int4)];
+  let sum = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    binary(BinaryOp::Add, ExprId(0), ExprId(1)),
+  ];
+  let hint = SchemaHint::new(&int_hint, &[]);
+  assert!(
+    is_tikv_pushable(
+      &ExprIr::from_node_li(&sum),
+      ExprId(2),
+      &hint,
+      EvalPolicy::MARIADB
+    )
+    .is_local()
+  );
+  let cast = [
+    ExprNode::Column(0),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Int8,
+    },
+  ];
+  assert!(
+    is_tikv_pushable(
+      &ExprIr::from_node_li(&cast),
+      ExprId(1),
+      &hint,
+      EvalPolicy::MARIADB
     )
     .is_local()
   );

@@ -74,7 +74,7 @@ fn mariadb_division_by_zero_yields_null_and_saturates_overflow() {
 }
 
 #[test]
-fn postgres_keeps_strict_division_and_overflow_errors() {
+fn postgres_keeps_strict_division_and_overflow_error() {
   let div = arithmetic(BinaryOp::Div, ExprNode::Int1(5), ExprNode::Int1(0));
   assert!(matches!(
     eval_with(&div, ExprId(2), EvalPolicy::PG),

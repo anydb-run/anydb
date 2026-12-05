@@ -1,6 +1,7 @@
 //! One slice of the text, regular-expression and formatting built-ins.
 
 use core::str::from_utf8;
+use std::borrow::Cow;
 
 use anydb_base::Datum;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
@@ -13,9 +14,6 @@ use crate::{
   error::{Error, Result},
   text,
 };
-
-/// Upper bound on one produced text value.
-pub(crate) const MAX_RESULT: usize = 1 << 24;
 
 /// `lower`.
 pub(crate) fn lower<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
@@ -45,48 +43,13 @@ pub(crate) fn decode<'a>(
       text::hex_decode(body).ok_or_else(|| Error::InvalidArgument("invalid hexadecimal data"))?
     }
     "base64" => base64_decode(body).ok_or_else(|| Error::InvalidArgument("invalid base64 data"))?,
-    "escape" => escape_decode(body),
+    // `decode(..., 'escape')` shares the strict bytea escape parser.
+    "escape" => {
+      text::bytea_decode(body).ok_or_else(|| Error::InvalidArgument("invalid escape data"))?
+    }
     _ => return Err(Error::InvalidArgument("unrecognized encoding")),
   };
-  Ok(Datum::Bytea(ctx.alloc_raw(&raw)))
-}
-
-/// Decodes the PostgreSQL `escape` bytea notation.
-pub(crate) fn escape_decode(body: &str) -> Vec<u8> {
-  let mut out = Vec::with_capacity(body.len());
-  let raw = body.as_bytes();
-  let mut index = 0;
-  while index < raw.len() {
-    if raw[index] != b'\\' {
-      out.push(raw[index]);
-      index += 1;
-      continue;
-    }
-    index += 1;
-    if index >= raw.len() {
-      out.push(b'\\');
-      break;
-    }
-    if raw[index] == b'\\' {
-      out.push(b'\\');
-      index += 1;
-      continue;
-    }
-    let mut value = 0u8;
-    for _ in 0..3 {
-      let Some(digit) = raw.get(index).and_then(|byte| {
-        (b'0'..=b'7')
-          .contains(byte)
-          .then_some(byte.wrapping_sub(b'0'))
-      }) else {
-        break;
-      };
-      value = value.saturating_mul(8).saturating_add(digit);
-      index += 1;
-    }
-    out.push(value);
-  }
-  out
+  Ok(Datum::Bytea(ctx.alloc_raw_owned(raw)))
 }
 
 /// Decodes standard base64, ignoring whitespace.
@@ -229,10 +192,7 @@ pub(crate) fn replace<'a>(
   to: Datum<'_>,
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
-  let replaced = text::replace_all(as_text(value)?, as_text(from)?, as_text(to)?);
-  if replaced.len() > MAX_RESULT {
-    return Err(Error::InvalidArgument("replace result is too large"));
-  }
+  let replaced = text::replace_all(as_text(value)?, as_text(from)?, as_text(to)?)?;
   Ok(Datum::Text(ctx.alloc_text_owned(replaced)))
 }
 
@@ -290,20 +250,27 @@ pub(crate) fn like_escape(escape: Option<Datum<'_>>) -> Result<Option<char>> {
   Ok(first)
 }
 
-/// `concat`; `NULL` arguments are skipped.
+/// `concat`; `NULL` handling follows the dialect concatenation policy.
+///
+/// When `concat_null_propagates` is set, a `NULL` argument makes the whole
+/// result `NULL`; otherwise `NULL` arguments are skipped.
 pub(crate) fn concat<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let mut out = String::new();
   for datum in arg_li {
-    if let Some(part) = text::datum_to_text(*datum) {
-      let total = out
-        .len()
-        .checked_add(part.len())
-        .ok_or_else(|| Error::InvalidArgument("concat result is too large"))?;
-      if total > MAX_RESULT {
-        return Err(Error::InvalidArgument("concat result is too large"));
+    if datum.is_null() {
+      if ctx.policy().concat_null_propagates {
+        return Ok(Datum::Null);
       }
-      out.push_str(&part);
+      continue;
     }
+    match *datum {
+      Datum::Text(part) => text::push_bounded(&mut out, part),
+      other => {
+        let part = text::datum_to_text(other).ok_or_else(|| Error::InvalidArgument("concat"))?;
+        text::push_bounded(&mut out, &part)
+      }
+    }
+    .map_err(|_| Error::InvalidArgument("concat result is too large"))?;
   }
   Ok(Datum::Text(ctx.alloc_text_owned(out)))
 }
@@ -320,15 +287,21 @@ pub(crate) fn concat_ws<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Resul
   let mut out = String::new();
   let mut first = true;
   for datum in val_li {
-    let Some(part) = text::datum_to_text(*datum) else {
+    if datum.is_null() {
       continue;
+    }
+    let part = match *datum {
+      Datum::Text(part) => Cow::Borrowed(part),
+      other => {
+        Cow::Owned(text::datum_to_text(other).ok_or_else(|| Error::InvalidArgument("concat_ws"))?)
+      }
     };
     if !first {
       let with_sep = out
         .len()
         .checked_add(separator.len())
         .ok_or_else(|| Error::InvalidArgument("concat_ws result is too large"))?;
-      if with_sep > MAX_RESULT {
+      if with_sep > text::MAX_RESULT {
         return Err(Error::InvalidArgument("concat_ws result is too large"));
       }
       out.push_str(separator);
@@ -338,7 +311,7 @@ pub(crate) fn concat_ws<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Resul
       .len()
       .checked_add(part.len())
       .ok_or_else(|| Error::InvalidArgument("concat_ws result is too large"))?;
-    if total > MAX_RESULT {
+    if total > text::MAX_RESULT {
       return Err(Error::InvalidArgument("concat_ws result is too large"));
     }
     out.push_str(&part);
@@ -362,7 +335,7 @@ pub(crate) fn repeat<'a>(
     .len()
     .checked_mul(count)
     .ok_or(Error::NumericOutOfRange("repeat length"))?;
-  if total > MAX_RESULT {
+  if total > text::MAX_RESULT {
     return Err(Error::InvalidArgument("repeat result is too large"));
   }
   let mut out = String::with_capacity(total);
@@ -443,7 +416,7 @@ pub(crate) fn pad<'a>(
   let target = as_i64(length)?;
   let fill = fill.map(as_text).transpose()?.unwrap_or(" ");
   let target = usize::try_from(target.max(0)).unwrap_or(usize::MAX);
-  if target > MAX_RESULT {
+  if target > text::MAX_RESULT {
     return Err(Error::InvalidArgument("pad result is too large"));
   }
   let source_len = source.chars().count();
@@ -460,7 +433,7 @@ pub(crate) fn pad<'a>(
     .saturating_mul(fill.len())
     .saturating_add(text::char_offset(fill, padding % fill_char_cnt));
   let total = source.len().saturating_add(pad_byte);
-  if total > MAX_RESULT {
+  if total > text::MAX_RESULT {
     return Err(Error::InvalidArgument("pad result is too large"));
   }
   let mut out = String::with_capacity(total);
@@ -506,7 +479,7 @@ pub(crate) fn encode<'a>(
 ) -> Result<Datum<'a>> {
   let raw = as_bytea(value)?;
   let text = match as_text(format)?.to_ascii_lowercase().as_str() {
-    "hex" => hex_encode(raw),
+    "hex" => text::hex_encode(raw),
     "base64" => base64_encode(raw),
     "escape" => escape_encode(raw),
     _ => return Err(Error::InvalidArgument("unrecognized encoding")),
@@ -530,16 +503,6 @@ fn hex_u64(mut value: u64) -> String {
   let mut out = String::with_capacity(16 - pos);
   for byte in &digit_li[pos..] {
     out.push(char::from(*byte));
-  }
-  out
-}
-
-fn hex_encode(raw: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(raw.len() * 2);
-  for &byte in raw {
-    out.push(HEX[(byte >> 4) as usize] as char);
-    out.push(HEX[(byte & 0x0f) as usize] as char);
   }
   out
 }
@@ -585,8 +548,52 @@ fn escape_encode(raw: &[u8]) -> String {
   out
 }
 
-fn encoding_name(raw: &str) -> String {
-  raw.trim().to_ascii_uppercase().replace('-', "_")
+/// Encoding names understood by `convert_to` and `convert_from`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+  /// UTF-8.
+  Utf8,
+  /// `SQL_ASCII`.
+  SqlAscii,
+  /// `LATIN1` and its ISO aliases.
+  Latin1,
+  /// Anything else.
+  Unknown,
+}
+
+/// Compares one encoding name, ignoring ASCII case and `-`/`_` spelling.
+fn encoding_eq(name: &str, target: &str) -> bool {
+  name.len() == target.len()
+    && name.bytes().zip(target.bytes()).all(|(left, right)| {
+      let normalize = |byte: u8| {
+        if byte == b'-' {
+          b'_'
+        } else {
+          byte.to_ascii_uppercase()
+        }
+      };
+      normalize(left) == normalize(right)
+    })
+}
+
+/// Resolves an encoding name without allocating a normalised copy.
+fn encoding_name(raw: &str) -> Encoding {
+  let name = raw.trim();
+  if ["UTF8", "UTF_8", "UNICODE"]
+    .iter()
+    .any(|target| encoding_eq(name, target))
+  {
+    Encoding::Utf8
+  } else if encoding_eq(name, "SQL_ASCII") {
+    Encoding::SqlAscii
+  } else if ["LATIN1", "ISO8859_1", "ISO_8859_1"]
+    .iter()
+    .any(|target| encoding_eq(name, target))
+  {
+    Encoding::Latin1
+  } else {
+    Encoding::Unknown
+  }
 }
 
 /// `convert_to(text, dest_encoding)`.
@@ -596,10 +603,9 @@ pub(crate) fn convert_to<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   let text = as_text(value)?;
-  let enc = encoding_name(as_text(encoding)?);
-  let raw = match enc.as_str() {
-    "UTF8" | "UTF_8" | "UNICODE" | "SQL_ASCII" => text.as_bytes().to_vec(),
-    "LATIN1" | "ISO8859_1" | "ISO_8859_1" => {
+  let raw = match encoding_name(as_text(encoding)?) {
+    Encoding::Utf8 | Encoding::SqlAscii => text.as_bytes().to_vec(),
+    Encoding::Latin1 => {
       let mut out = Vec::with_capacity(text.len());
       for ch in text.chars() {
         let byte = u8::try_from(u32::from(ch))
@@ -608,9 +614,9 @@ pub(crate) fn convert_to<'a>(
       }
       out
     }
-    _ => return Err(Error::InvalidArgument("unsupported conversion encoding")),
+    Encoding::Unknown => return Err(Error::InvalidArgument("unsupported conversion encoding")),
   };
-  Ok(Datum::Bytea(ctx.alloc_raw(&raw)))
+  Ok(Datum::Bytea(ctx.alloc_raw_owned(raw)))
 }
 
 /// `convert_from(bytea, src_encoding)`.
@@ -620,14 +626,13 @@ pub(crate) fn convert_from<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   let raw = as_bytea(value)?;
-  let enc = encoding_name(as_text(encoding)?);
-  let text = match enc.as_str() {
-    "UTF8" | "UTF_8" | "UNICODE" => from_utf8(raw)
+  let text = match encoding_name(as_text(encoding)?) {
+    Encoding::Utf8 => from_utf8(raw)
       .map_err(|_| Error::InvalidArgument("invalid UTF8 byte sequence"))?
       .to_owned(),
-    "SQL_ASCII" => String::from_utf8_lossy(raw).into_owned(),
-    "LATIN1" | "ISO8859_1" | "ISO_8859_1" => raw.iter().map(|&byte| char::from(byte)).collect(),
-    _ => return Err(Error::InvalidArgument("unsupported conversion encoding")),
+    Encoding::SqlAscii => String::from_utf8_lossy(raw).into_owned(),
+    Encoding::Latin1 => raw.iter().map(|&byte| char::from(byte)).collect(),
+    Encoding::Unknown => return Err(Error::InvalidArgument("unsupported conversion encoding")),
   };
   Ok(Datum::Text(ctx.alloc_text_owned(text)))
 }

@@ -7,8 +7,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use anydb_base::{Datum, SqlArrayRef, SqlDecimal, SqlType};
-use coarsetime::Clock;
+use anydb_base::{Datum, SqlArrayRef, SqlDecimal, SqlType, now_us};
 
 use crate::{
   effect::EvalEffect,
@@ -17,7 +16,7 @@ use crate::{
 };
 
 /// Maximum number of pending frames for one expression.
-pub const MAX_FRAME: usize = 512;
+pub(crate) const MAX_FRAME: usize = 512;
 
 mod array;
 mod fts;
@@ -81,34 +80,6 @@ impl EvalPolicy {
     div_by_zero_null: true,
     overflow_saturate: true,
   };
-
-  /// Replaces the empty-string policy.
-  #[must_use]
-  pub const fn with_empty_str_is_null(mut self, value: bool) -> Self {
-    self.empty_str_is_null = value;
-    self
-  }
-
-  /// Replaces the concatenation policy.
-  #[must_use]
-  pub const fn with_concat_null_propagates(mut self, value: bool) -> Self {
-    self.concat_null_propagates = value;
-    self
-  }
-
-  /// Replaces the division-by-zero policy.
-  #[must_use]
-  pub const fn with_div_by_zero_null(mut self, value: bool) -> Self {
-    self.div_by_zero_null = value;
-    self
-  }
-
-  /// Replaces the overflow policy.
-  #[must_use]
-  pub const fn with_overflow_saturate(mut self, value: bool) -> Self {
-    self.overflow_saturate = value;
-    self
-  }
 }
 
 impl Default for EvalPolicy {
@@ -167,12 +138,9 @@ impl<'a> EvalCtx<'a> {
     param_li: &'a [Datum<'a>],
     ext_regex: &'a RefCell<RegexStore>,
   ) -> Self {
-    Self::new(col_li, param_li).with_regex_store(ext_regex)
-  }
-
-  /// Builds a context with an explicit statement timestamp.
-  pub fn with_now(col_li: &'a [Datum<'a>], param_li: &'a [Datum<'a>], now_micro: i64) -> Self {
-    Self::new(col_li, param_li).with_now_micro(now_micro)
+    let mut ctx = Self::new(col_li, param_li);
+    ctx.ext_regex = Some(ext_regex);
+    ctx
   }
 
   /// Builds a context borrowing a batch-wide result arena.
@@ -194,8 +162,8 @@ impl<'a> EvalCtx<'a> {
 
   /// Freezes the statement timestamp when the caller supplies one.
   #[must_use]
-  pub fn with_now_opt(self, now_micros: Option<i64>) -> Self {
-    if let Some(ts) = now_micros {
+  pub fn with_now_opt(self, now_micro: Option<i64>) -> Self {
+    if let Some(ts) = now_micro {
       self.now_micro.set(Some(ts));
     }
     self
@@ -205,20 +173,6 @@ impl<'a> EvalCtx<'a> {
   #[must_use]
   pub const fn with_policy(mut self, policy: EvalPolicy) -> Self {
     self.policy = policy;
-    self
-  }
-
-  /// Installs the statement timestamp.
-  #[must_use]
-  pub fn with_now_micro(self, now_micro: i64) -> Self {
-    self.now_micro.set(Some(now_micro));
-    self
-  }
-
-  /// Installs the shared compiled-regex cache.
-  #[must_use]
-  pub const fn with_regex_store(mut self, ext_regex: &'a RefCell<RegexStore>) -> Self {
-    self.ext_regex = Some(ext_regex);
     self
   }
 
@@ -241,7 +195,7 @@ impl<'a> EvalCtx<'a> {
     match self.now_micro.get() {
       Some(ts) => ts,
       None => {
-        let ts = coarse_now_micro();
+        let ts = now_us();
         self.now_micro.set(Some(ts));
         ts
       }
@@ -346,14 +300,6 @@ impl<'a> EvalCtx<'a> {
     self.scratch.get().alloc_vector_owned(value_li)
   }
 
-  /// Drops allocated results while keeping their capacity.
-  #[inline]
-  pub fn reset(&mut self) {
-    if let ScratchSlot::Owned(scratch) = &mut self.scratch {
-      scratch.reset();
-    }
-  }
-
   /// Runs `f` with a borrowed cached compiled regular expression, preferring
   /// linear-time `regex` DFA and falling back to `fancy_regex` only for lookarounds or backreferences.
   pub(crate) fn with_compiled_regex<R>(
@@ -379,9 +325,4 @@ pub(crate) fn normalize<'a>(ctx: &EvalCtx<'a>, value: Datum<'a>) -> Datum<'a> {
   } else {
     value
   }
-}
-
-/// Coarse wall-clock timestamp in microseconds.
-fn coarse_now_micro() -> i64 {
-  i64::try_from(Clock::now_since_epoch().as_micros()).unwrap_or(i64::MAX)
 }

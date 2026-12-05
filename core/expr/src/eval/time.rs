@@ -258,7 +258,7 @@ fn extract<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   let unit = extract_unit(field).ok_or(Error::InvalidArgument("unsupported extract field"))?;
   let source = second(arg_li, 1)?;
   if let Datum::Interval(iv) = source {
-    // Intervals use PostgreSQL's month = 30 day_cnt convention for `epoch`.
+    // Intervals use PostgreSQL's month = 30 days convention for `epoch`.
     let value = match unit {
       ExtractUnit::Epoch => {
         f64::from(iv.month) * 2_592_000.0
@@ -344,7 +344,7 @@ fn age<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let mut out = String::with_capacity(32);
   out.push_str(sign);
   out.push_str(Buffer::new().format(day));
-  out.push_str(" day_cnt ");
+  out.push_str(if day == 1 { " day " } else { " days " });
   push_two(&mut out, hour);
   out.push(':');
   push_two(&mut out, minute);

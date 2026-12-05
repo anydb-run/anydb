@@ -31,7 +31,7 @@ fn decode_base64(text: &'static str) -> Result<OwnedDatum, Error> {
 }
 
 #[test]
-fn base64_rejects_bad_padding_and_trailing_bits() {
+fn base64_rejects_bad_padding_and_trailing_bit() {
   assert_eq!(
     decode_base64("TQ==").expect("valid base64").as_datum(),
     Datum::Bytea(&[0x4d])
@@ -46,7 +46,7 @@ fn base64_rejects_bad_padding_and_trailing_bits() {
 }
 
 #[test]
-fn fill_mode_reaches_month_and_day_names() {
+fn fill_mode_reaches_month_and_day_name() {
   let stamp = [ExprNode::Param(0), ExprNode::Param(1)];
   let ir_node = [
     stamp[0].clone(),
@@ -97,7 +97,7 @@ fn cast_timetz(text: &'static str) -> Result<OwnedDatum, Error> {
 }
 
 #[test]
-fn timetz_offset_rejects_out_of_range_and_extra_fields() {
+fn timetz_offset_rejects_out_of_range_and_extra_field() {
   assert_eq!(
     cast_timetz("12:00:00+01:02")
       .expect("valid timetz")
@@ -113,7 +113,7 @@ fn timetz_offset_rejects_out_of_range_and_extra_fields() {
 }
 
 #[test]
-fn bit_cast_rejects_values_above_eight_bits() {
+fn bit_cast_rejects_value_above_eight_bit() {
   let wide = [
     ExprNode::Int8(256),
     ExprNode::Cast {
@@ -184,7 +184,7 @@ fn pushable(
 }
 
 #[test]
-fn dialect_policy_blocks_non_postgres_text_semantics() {
+fn dialect_policy_blocks_non_postgres_text_rule() {
   let text_hint = [ColumnHint::new(SqlType::Text)];
   let hint = SchemaHint::new(&text_hint, &[]);
   let concat = [
@@ -364,7 +364,7 @@ fn numeric_negation_and_absolute_value_are_released() {
 }
 
 #[test]
-fn manual_hex_and_binary_formatters_match_postgres() {
+fn manual_hex_and_binary_formatter_match_postgres() {
   let hex = |value: i64| {
     let node_li = [
       ExprNode::Int8(value),
@@ -380,12 +380,12 @@ fn manual_hex_and_binary_formatters_match_postgres() {
   assert_eq!(hex(255).as_deref(), Some("ff"));
   assert_eq!(hex(-1).as_deref(), Some("ffffffffffffffff"));
 
-  let bits = |value: i64, to: SqlType| {
+  let bit = |value: i64, to: SqlType| {
     let node_li = [ExprNode::Int8(value), ExprNode::Cast { arg: ExprId(0), to }];
     let value = eval_param(&node_li, &[], ExprId(1), &[]).expect("bit cast");
     value.as_datum().as_text().map(str::to_owned)
   };
-  assert_eq!(bits(5, SqlType::VarBit).as_deref(), Some("101"));
-  assert_eq!(bits(5, SqlType::Bit).as_deref(), Some("00000101"));
-  assert_eq!(bits(-1, SqlType::VarBit).map(|text| text.len()), Some(64));
+  assert_eq!(bit(5, SqlType::VarBit).as_deref(), Some("101"));
+  assert_eq!(bit(5, SqlType::Bit).as_deref(), Some("00000101"));
+  assert_eq!(bit(-1, SqlType::VarBit).map(|text| text.len()), Some(64));
 }

@@ -13,8 +13,7 @@ use smallvec::SmallVec;
 
 use crate::{
   eval::EvalPolicy,
-  func::FuncId,
-  ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp},
+  ir::{ExprId, ExprIr},
 };
 
 mod kind;
@@ -124,8 +123,6 @@ impl<'a> SchemaHint<'a> {
 pub struct PushdownGuard(u8);
 
 impl PushdownGuard {
-  /// No guard.
-  pub const NONE: Self = Self(0);
   /// Every participating float value is finite (neither `NaN` nor infinity).
   pub const NON_NAN_FLOAT: Self = Self(1 << 0);
   /// Every integer divisor is non-zero and the quotient cannot overflow.
@@ -151,18 +148,6 @@ impl PushdownGuard {
   #[inline]
   pub const fn contains(self, other: Self) -> bool {
     self.0 & other.0 == other.0
-  }
-
-  /// Whether no guard is required.
-  #[inline]
-  pub const fn is_empty(self) -> bool {
-    self.0 == 0
-  }
-
-  /// Raw bitset.
-  #[inline]
-  pub const fn as_u8(self) -> u8 {
-    self.0
   }
 }
 
@@ -216,54 +201,6 @@ impl TiKvPushdownPolicy {
 
 /// Inline capacity of the pushdown traversal tables.
 const MEMO_INLINE_CNT: usize = 64;
-
-/// A scalar operator family recognized by the classifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScalarOp {
-  /// Unary operator.
-  Unary(UnaryOp),
-  /// Binary operator.
-  Binary(BinaryOp),
-  /// Built-in function.
-  Func(FuncId),
-  /// Type cast.
-  Cast(SqlType),
-  /// Short-circuit `AND`.
-  And,
-  /// Short-circuit `OR`.
-  Or,
-  /// Logical `NOT`.
-  Not,
-  /// `IS [NOT] DISTINCT FROM`.
-  IsDistinct,
-  /// `CASE`.
-  Case,
-  /// `COALESCE`.
-  Coalesce,
-  /// `NULLIF`.
-  NullIf,
-}
-
-impl ScalarOp {
-  /// Classifies a node, returning `None` for leaves.
-  #[inline]
-  pub const fn classify(node: &ExprNode) -> Option<Self> {
-    match node {
-      ExprNode::Unary { op, .. } => Some(Self::Unary(*op)),
-      ExprNode::Binary { op, .. } => Some(Self::Binary(*op)),
-      ExprNode::FuncCall { id, .. } => Some(Self::Func(*id)),
-      ExprNode::Cast { to, .. } => Some(Self::Cast(*to)),
-      ExprNode::And(..) => Some(Self::And),
-      ExprNode::Or(..) => Some(Self::Or),
-      ExprNode::Not(..) => Some(Self::Not),
-      ExprNode::IsDistinct { .. } => Some(Self::IsDistinct),
-      ExprNode::Case { .. } => Some(Self::Case),
-      ExprNode::Coalesce(..) => Some(Self::Coalesce),
-      ExprNode::NullIf(..) => Some(Self::NullIf),
-      _ => None,
-    }
-  }
-}
 
 /// Decides whether the subtree at `root` may be pushed to TiKV under `policy`.
 ///

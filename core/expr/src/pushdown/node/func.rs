@@ -10,7 +10,7 @@ use super::{
     CollationHint, PushdownGuard, TiKvPushdownPolicy,
     kind::{
       comparison_class, is_float, is_integer, is_text, merge_collation, merge_kind, merge_prec,
-      same_integer_sign, scalar_supported,
+      same_integer_sign,
     },
   },
   NodeInfo, child_info, neg_abs_policy,
@@ -50,7 +50,9 @@ pub(super) fn func_info(
     kind: Some(kind),
     collation,
     numeric_prec,
-    tail_escape: false,
+    // A function result can end in an unescaped `\`, so a LIKE pattern built
+    // from it must stay local.
+    tail_escape: true,
   }
 }
 
@@ -70,7 +72,7 @@ fn func_class(
     return (base.merge(vector_guard(id)), id.signature().ret);
   }
   match id {
-    FuncId::Like | FuncId::LikeInsensitive => {
+    FuncId::Like => {
       let safe = arg_li.len() == 2
         && arg_li.iter().all(|info| is_text(info.kind))
         && collation == CollationHint::C
@@ -78,34 +80,49 @@ fn func_class(
         && !eval_policy.empty_str_is_null;
       (if safe { base } else { local }, SqlType::Bool)
     }
-    FuncId::Concat => {
-      let safe = !arg_li.is_empty()
-        && arg_li.iter().all(|info| is_text(info.kind))
-        && !eval_policy.empty_str_is_null
-        && eval_policy.concat_null_propagates;
-      (if safe { base } else { local }, SqlType::Text)
-    }
+    // TiKV 9 has no case-insensitive `LikeSig` equivalent.
+    FuncId::LikeInsensitive => (local, SqlType::Bool),
+    // `concat` skips NULL, while TiKV's `Concat` propagates it.
+    FuncId::Concat => (local, SqlType::Text),
     FuncId::Abs => {
       let Some(child) = arg_li.first().copied() else {
         return (local, SqlType::AnyElement);
       };
       let kind = child.kind.unwrap_or(SqlType::AnyElement);
       // `abs` keeps the operand type; NULL input stays NULL on both sides.
-      (neg_abs_policy(child, base), kind)
+      let policy = if eval_policy.overflow_saturate {
+        local
+      } else {
+        neg_abs_policy(child, base)
+      };
+      (policy, kind)
     }
-    FuncId::Greatest | FuncId::Least => greatest_policy(arg_li, base, eval_policy),
-    FuncId::Mod => mod_policy(arg_li, base),
-    FuncId::Ceil
-    | FuncId::Ceiling
-    | FuncId::Floor
-    | FuncId::Round
-    | FuncId::Trunc
+    // TiKV skips NULL operands instead of propagating them.
+    FuncId::Greatest | FuncId::Least => (local, SqlType::AnyElement),
+    FuncId::Mod => mod_policy(arg_li, base, eval_policy),
+    // `ceil`, `ceiling`, `floor` and one-argument `round` map exactly onto
+    // TiKV's real signatures. `trunc` needs a second scale argument, and the
+    // remaining math built-ins disagree on domain errors or return types.
+    FuncId::Ceil | FuncId::Ceiling | FuncId::Floor | FuncId::Round => math_policy(arg_li, base),
+    FuncId::Trunc
     | FuncId::Sqrt
     | FuncId::Exp
     | FuncId::Log10
     | FuncId::Sign
     | FuncId::Power
-    | FuncId::Pow => math_policy(arg_li, base),
+    | FuncId::Pow => (local, SqlType::Float8),
+    // TiKV `BitLength` takes bytes and returns byte length times eight, which
+    // matches the local octet semantics for text and bytea.
+    FuncId::BitLength => {
+      let safe = arg_li.len() == 1
+        && arg_li
+          .first()
+          .is_some_and(|info| is_text(info.kind) || info.kind == Some(SqlType::Bytea));
+      (if safe { base } else { local }, SqlType::Int4)
+    }
+    // `crc32` hashes the same bytes, but TiKV returns a signed 64-bit value
+    // while the local result is `int4`, so the signatures do not match.
+    FuncId::Crc32 => (local, SqlType::Int4),
     _ => (local, id.signature().ret),
   }
 }
@@ -145,52 +162,19 @@ fn vector_guard(id: FuncId) -> TiKvPushdownPolicy {
   }
 }
 
-/// Policy for `greatest`/`least`.
-fn greatest_policy(
+/// Policy for `mod(a, b)`.
+fn mod_policy(
   arg_li: &[NodeInfo],
   base: TiKvPushdownPolicy,
   eval_policy: EvalPolicy,
 ) -> (TiKvPushdownPolicy, SqlType) {
-  let mut kind = None;
-  let mut class = None;
-  for info in arg_li {
-    kind = merge_kind(kind, info.kind);
-    let Some(next) = comparison_class(info.kind) else {
-      continue;
-    };
-    match class {
-      None => class = Some(next),
-      Some(current) if current != next => {
-        return (TiKvPushdownPolicy::LocalOnly, SqlType::AnyElement);
-      }
-      Some(_) => {}
-    }
-  }
-  let Some(kind) = kind else {
-    return (TiKvPushdownPolicy::LocalOnly, SqlType::AnyElement);
-  };
-  if !scalar_supported(kind) || (eval_policy.empty_str_is_null && is_text(Some(kind))) {
-    return (TiKvPushdownPolicy::LocalOnly, kind);
-  }
-  let policy = if is_float(Some(kind)) {
-    base.merge(TiKvPushdownPolicy::GuardPushable(
-      PushdownGuard::NON_NAN_FLOAT,
-    ))
-  } else if kind == SqlType::Numeric && arg_li.iter().all(|info| info.numeric_safe()) {
-    base.merge(TiKvPushdownPolicy::GuardPushable(
-      PushdownGuard::SAFE_NUMERIC,
-    ))
-  } else {
-    base
-  };
-  (policy, kind)
-}
-
-/// Policy for `mod(a, b)`.
-fn mod_policy(arg_li: &[NodeInfo], base: TiKvPushdownPolicy) -> (TiKvPushdownPolicy, SqlType) {
   let [left, right] = arg_li else {
     return (TiKvPushdownPolicy::LocalOnly, SqlType::AnyElement);
   };
+  // Division by zero and overflow follow the host dialect policy.
+  if eval_policy.div_by_zero_null || eval_policy.overflow_saturate {
+    return (TiKvPushdownPolicy::LocalOnly, SqlType::AnyElement);
+  }
   let kind = merge_kind(left.kind, right.kind).unwrap_or(SqlType::AnyElement);
   // TiKV picks one typed signature from the first operand, so both operands
   // must share a comparison class.
@@ -226,9 +210,11 @@ fn mod_policy(arg_li: &[NodeInfo], base: TiKvPushdownPolicy) -> (TiKvPushdownPol
   (TiKvPushdownPolicy::LocalOnly, kind)
 }
 
-/// Policy for float-only math built-ins.
+/// Policy for the float-only math built-ins with an exact TiKV signature.
 fn math_policy(arg_li: &[NodeInfo], base: TiKvPushdownPolicy) -> (TiKvPushdownPolicy, SqlType) {
-  if arg_li.is_empty() || !arg_li.iter().all(|info| is_float(info.kind)) {
+  // Every TiKV signature here takes exactly one real operand. `round` with a
+  // scale argument uses a different TiKV signature and stays local.
+  if arg_li.len() != 1 || !arg_li.iter().all(|info| is_float(info.kind)) {
     return (TiKvPushdownPolicy::LocalOnly, SqlType::Float8);
   }
   (

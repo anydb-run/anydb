@@ -1,4 +1,4 @@
-//! Structured expression errors with PostgreSQL SQLSTATE mapping.
+//! Structured expression errors with SQLSTATE classification.
 
 use core::result;
 
@@ -30,16 +30,16 @@ pub enum Error {
   NumericInvalid(&'static str),
 
   /// Text does not parse as the requested SQL type.
-  #[error("invalid input syntax for type {ty}: \"{value}\"")]
+  #[error("invalid text representation for type {ty}: \"{value}\"")]
   InvalidText {
-    /// Target PostgreSQL type name.
+    /// Target SQL type name.
     ty: &'static str,
     /// Rejected input text.
     value: String,
   },
 
   /// No operator overload accepts the two operand types.
-  #[error("operator does not exist: {left} {op} {right}")]
+  #[error("no operator matches the given operand types: {left} {op} {right}")]
   MissingOperator {
     /// Left operand type name.
     left: &'static str,
@@ -128,7 +128,8 @@ pub enum Error {
 }
 
 impl Error {
-  /// PostgreSQL SQLSTATE code exposed by the server layer.
+  /// SQLSTATE code exposed to the server layer, which maps it to the active
+  /// dialect's message text.
   pub const fn sqlstate(&self) -> &'static str {
     match self {
       Self::NumericOutOfRange(_) => SQLSTATE_NUMERIC_OUT_OF_RANGE,

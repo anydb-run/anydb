@@ -11,6 +11,9 @@ use zmij::Buffer as ZmijBuffer;
 
 use crate::error::{Error, Result};
 
+/// Upper bound on one text value produced by a built-in.
+pub(crate) const MAX_RESULT: usize = 1 << 24;
+
 /// A parsed `LIKE` pattern atom.
 enum Pat {
   /// `%`, zero or more characters.
@@ -60,15 +63,47 @@ pub(crate) fn like_match(text: &str, pattern: &str) -> Result<bool> {
 
 /// Translates a SQL `SIMILAR TO` pattern into an anchored POSIX regular expression.
 ///
-/// `%` and `_` become their SQL wildcards, `.`, `^` and `$` stay literal, and
-/// the remaining quantifiers, alternation and bracket expressions already share
-/// their regular-expression meaning.
+/// `%` and `_` become their SQL wildcards outside a bracket expression; inside
+/// `[...]` every character keeps its POSIX meaning, so `[^a]`, literal `%` and
+/// literal `_` survive unchanged. `^` and `$` outside a bracket stay literal,
+/// while `.` and the remaining quantifiers, alternation and bracket expressions
+/// already share their regular-expression meaning.
 pub(crate) fn similar_to_regex(pattern: &str) -> String {
   let mut out = String::with_capacity(pattern.len().saturating_add(8));
   out.push_str("^(?:");
   let mut char_it = pattern.chars();
+  let mut in_class = false;
+  // Whether the next character is the first content character of `[` or `[^`.
+  let mut class_start = false;
   while let Some(ch) = char_it.next() {
+    if in_class {
+      if ch == '\\' {
+        // Keep an escaped bracket or backslash from terminating the class.
+        out.push(ch);
+        if let Some(escaped) = char_it.next() {
+          out.push(escaped);
+        }
+        class_start = false;
+        continue;
+      }
+      if class_start && ch == '^' {
+        out.push(ch);
+        continue;
+      }
+      let first = class_start;
+      class_start = false;
+      out.push(ch);
+      if ch == ']' && !first {
+        in_class = false;
+      }
+      continue;
+    }
     match ch {
+      '[' => {
+        in_class = true;
+        class_start = true;
+        out.push(ch);
+      }
       '%' => out.push_str(".*"),
       '_' => out.push('.'),
       '\\' => match char_it.next() {
@@ -78,7 +113,9 @@ pub(crate) fn similar_to_regex(pattern: &str) -> String {
         }
         None => out.push_str("\\\\"),
       },
-      '.' | '^' | '$' => {
+      // `.` is a wildcard in a POSIX bracket-free pattern; `^` and `$` have no
+      // anchor meaning inside `SIMILAR TO` and stay literal.
+      '^' | '$' => {
         out.push('\\');
         out.push(ch);
       }
@@ -222,20 +259,33 @@ pub(crate) fn strpos(text: &str, needle: &str) -> usize {
     .map_or(0, |offset| text[..offset].chars().count() + 1)
 }
 
+/// Appends one piece while enforcing the [`MAX_RESULT`] bound.
+pub(crate) fn push_bounded(out: &mut String, piece: &str) -> Result<()> {
+  let total = out
+    .len()
+    .checked_add(piece.len())
+    .ok_or(Error::InvalidArgument("text result is too large"))?;
+  if total > MAX_RESULT {
+    return Err(Error::InvalidArgument("text result is too large"));
+  }
+  out.push_str(piece);
+  Ok(())
+}
+
 /// Replaces every non-overlapping occurrence of `from` with `to`.
-pub(crate) fn replace_all(text: &str, from: &str, to: &str) -> String {
+pub(crate) fn replace_all(text: &str, from: &str, to: &str) -> Result<String> {
   if from.is_empty() {
-    return text.to_owned();
+    return Ok(text.to_owned());
   }
   let mut out = String::with_capacity(text.len());
   let mut last = 0;
   for hit in memmem::find_iter(text.as_bytes(), from.as_bytes()) {
-    out.push_str(&text[last..hit]);
-    out.push_str(to);
+    push_bounded(&mut out, &text[last..hit])?;
+    push_bounded(&mut out, to)?;
     last = hit + from.len();
   }
-  out.push_str(&text[last..]);
-  out
+  push_bounded(&mut out, &text[last..])?;
+  Ok(out)
 }
 
 /// SQL `split_part`; `field` is one-based and a negative value counts from the
@@ -264,15 +314,27 @@ pub(crate) fn split_part<'a>(text: &'a str, delim: &str, field: i64) -> Option<&
   }
 }
 
-/// Encodes bytes as PostgreSQL `bytea` hex output.
-pub(crate) fn hex_encode(raw: &[u8]) -> String {
+/// Appends one byte slice as lowercase hexadecimal digits.
+fn push_hex(out: &mut String, raw: &[u8]) {
   const DIGIT: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(raw.len().saturating_mul(2) + 2);
-  out.push_str("\\x");
   for &byte in raw {
     out.push(DIGIT[(byte >> 4) as usize] as char);
     out.push(DIGIT[(byte & 0x0f) as usize] as char);
   }
+}
+
+/// Encodes bytes as lowercase hexadecimal digits.
+pub(crate) fn hex_encode(raw: &[u8]) -> String {
+  let mut out = String::with_capacity(raw.len().saturating_mul(2));
+  push_hex(&mut out, raw);
+  out
+}
+
+/// Encodes bytes as the `bytea` text form with the `\x` prefix.
+pub(crate) fn bytea_text(raw: &[u8]) -> String {
+  let mut out = String::with_capacity(raw.len().saturating_mul(2).saturating_add(2));
+  out.push_str("\\x");
+  push_hex(&mut out, raw);
   out
 }
 
@@ -367,7 +429,7 @@ pub(crate) fn datum_to_text(datum: Datum<'_>) -> Option<String> {
     Datum::Float4(value) => ZmijBuffer::new().format(value).to_owned(),
     Datum::Float8(value) => ZmijBuffer::new().format(value).to_owned(),
     Datum::Text(value) => value.to_owned(),
-    Datum::Bytea(value) => hex_encode(value),
+    Datum::Bytea(value) => bytea_text(value),
     Datum::Uuid(value) => value.to_string(),
     Datum::Timestamp(value) => value.to_string(),
     Datum::Date(epoch_day) => format_date(epoch_day),

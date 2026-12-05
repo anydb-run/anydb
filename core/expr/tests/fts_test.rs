@@ -100,12 +100,13 @@ fn multilingual_script_and_compound() -> TestResult {
   // strips `pg_catalog.` before lookup.
   assert_eq!(TsConfig::from_name("PG_CATALOG.ENGLISH"), None);
   assert_eq!(TsConfig::from_name("数据库查询配置"), None);
-  assert_eq!(
-    text_datum(eval_text_fn(
-      FuncId::ToTsquery,
-      &["pg_catalog.english", "cats"]
-    )?),
-    text_datum(eval_text_fn(FuncId::ToTsquery, &["english", "cats"])?)
+  let Err(error) = eval_text_fn(FuncId::ToTsquery, &["pg_catalog.english", "cats"]) else {
+    panic!("a schema-qualified configuration must be resolved by the SQL caller");
+  };
+  assert!(
+    error
+      .to_string()
+      .contains("unknown text search configuration")
   );
 
   // Japanese Katakana <-> Hiragana (both direct tsquery and plainto_tsquery).

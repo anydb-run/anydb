@@ -65,7 +65,7 @@ impl Default for RegexStore {
 
 impl RegexStore {
   /// Builds a cache bounded to `cap` entries.
-  pub fn with_capacity(cap: usize) -> Self {
+  pub(crate) fn with_capacity(cap: usize) -> Self {
     Self {
       entry_li: HashMap::default(),
       cap: cap.max(1),

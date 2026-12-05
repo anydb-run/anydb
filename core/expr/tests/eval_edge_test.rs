@@ -1,0 +1,230 @@
+//! Round-two edge cases: calendar formatting, CASE tail jumps, array append,
+//! operator dispatch order and dialect policies.
+
+use anydb_base::{Datum, OwnedDatum, SqlType};
+use anydb_expr::{
+  BinaryOp, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, eval_row,
+};
+use jiff::Timestamp;
+
+fn eval(
+  node_li: &[ExprNode],
+  arg_li: &[ExprId],
+  root: ExprId,
+  col_li: &[Datum<'_>],
+  policy: EvalPolicy,
+) -> Result<OwnedDatum, Error> {
+  let ir = ExprIr::new(node_li, arg_li);
+  let ctx = EvalCtx::new(col_li, &[]).with_policy(policy);
+  eval_row(&ir, root, &ctx).map(Datum::into_owned)
+}
+
+fn text(value: &OwnedDatum) -> &str {
+  value.as_datum().as_text().expect("text result")
+}
+
+/// Timestamp at `day` days after the Unix epoch.
+fn day(day: i64) -> Datum<'static> {
+  Datum::Timestamp(Timestamp::from_microsecond(day * 86_400_000_000).expect("valid timestamp"))
+}
+
+#[test]
+fn age_uses_postgres_interval_day_wording() -> Result<(), Error> {
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    call(FuncId::Age, 2),
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  let one = [day(1), day(0)];
+  assert_eq!(
+    text(&eval(&node_li, &arg_li, ExprId(2), &one, EvalPolicy::PG)?),
+    "1 day 00:00:00"
+  );
+
+  let two = [day(2), day(0)];
+  assert_eq!(
+    text(&eval(&node_li, &arg_li, ExprId(2), &two, EvalPolicy::PG)?),
+    "2 days 00:00:00"
+  );
+  Ok(())
+}
+
+#[test]
+fn cyclic_case_default_stops_at_the_frame_bound() {
+  // `CASE WHEN false THEN false ELSE <itself> END` never grows the task stack,
+  // so the evaluator must count the tail jump instead.
+  let node_li = [
+    ExprNode::Bool(false),
+    ExprNode::Case {
+      when_li: 0..2,
+      default: ExprId(1),
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(0)];
+  assert!(matches!(
+    eval(&node_li, &arg_li, ExprId(1), &[], EvalPolicy::PG),
+    Err(Error::StackOverflow(_))
+  ));
+}
+
+#[test]
+fn array_append_adopts_packed_element_value() -> Result<(), Error> {
+  let node_li = [
+    ExprNode::Text("{1.5,2.5}"),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::NumericArray,
+    },
+    ExprNode::Text("3.5"),
+    ExprNode::Cast {
+      arg: ExprId(2),
+      to: SqlType::Numeric,
+    },
+    call(FuncId::ArrayAppend, 2),
+  ];
+  let arg_li = [ExprId(1), ExprId(3)];
+  let value = eval(&node_li, &arg_li, ExprId(4), &[], EvalPolicy::PG)?;
+  let OwnedDatum::Array(arr) = value else {
+    panic!("array_append must return an array");
+  };
+  assert_eq!(arr.to_string(), "{1.5,2.5,3.5}");
+  Ok(())
+}
+
+#[test]
+fn division_checks_operand_types_before_zero_policy() {
+  let text_zero = [
+    ExprNode::Text("abc"),
+    ExprNode::Int4(0),
+    div(ExprId(0), ExprId(1)),
+  ];
+  for policy in [EvalPolicy::PG, EvalPolicy::MARIADB] {
+    assert!(matches!(
+      eval(&text_zero, &[], ExprId(2), &[], policy),
+      Err(Error::MissingOperator { .. })
+    ));
+  }
+
+  let date_zero = [
+    ExprNode::Column(0),
+    ExprNode::Int4(0),
+    div(ExprId(0), ExprId(1)),
+  ];
+  let col_li = [Datum::Date(0)];
+  assert!(matches!(
+    eval(&date_zero, &[], ExprId(2), &col_li, EvalPolicy::PG),
+    Err(Error::MissingOperator { .. })
+  ));
+}
+
+#[test]
+fn negation_and_absolute_saturate_under_mariadb() -> Result<(), Error> {
+  let negate = [ExprNode::Int1(-128), unary(UnaryOp::Neg, ExprId(0))];
+  assert_eq!(
+    eval(&negate, &[], ExprId(1), &[], EvalPolicy::MARIADB)?.as_datum(),
+    Datum::Int1(127)
+  );
+  assert!(matches!(
+    eval(&negate, &[], ExprId(1), &[], EvalPolicy::PG),
+    Err(Error::NumericOutOfRange(_))
+  ));
+
+  let absolute = [ExprNode::Int1(-128), unary(UnaryOp::Abs, ExprId(0))];
+  assert_eq!(
+    eval(&absolute, &[], ExprId(1), &[], EvalPolicy::MARIADB)?.as_datum(),
+    Datum::Int1(127)
+  );
+  Ok(())
+}
+
+#[test]
+fn concat_builtin_follows_the_null_policy() -> Result<(), Error> {
+  let node_li = [ExprNode::Null, ExprNode::Text("a"), call(FuncId::Concat, 2)];
+  let arg_li = [ExprId(0), ExprId(1)];
+  let postgres = eval(&node_li, &arg_li, ExprId(2), &[], EvalPolicy::PG)?;
+  assert!(postgres.is_null());
+  let oracle = eval(&node_li, &arg_li, ExprId(2), &[], EvalPolicy::ORACLE)?;
+  assert_eq!(text(&oracle), "a");
+  Ok(())
+}
+
+#[test]
+fn similar_to_matches_newline_and_keeps_bracket_class() -> Result<(), Error> {
+  let newline = [
+    ExprNode::Text("a\nb"),
+    ExprNode::Text("a.b"),
+    similar(ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(
+    eval(&newline, &[], ExprId(2), &[], EvalPolicy::PG)?.as_datum(),
+    Datum::Bool(true)
+  );
+
+  let negated = [
+    ExprNode::Text("b"),
+    ExprNode::Text("[^a]"),
+    similar(ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(
+    eval(&negated, &[], ExprId(2), &[], EvalPolicy::PG)?.as_datum(),
+    Datum::Bool(true)
+  );
+  let rejected = [
+    ExprNode::Text("a"),
+    ExprNode::Text("[^a]"),
+    similar(ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(
+    eval(&rejected, &[], ExprId(2), &[], EvalPolicy::PG)?.as_datum(),
+    Datum::Bool(false)
+  );
+
+  // `%` and `_` inside a bracket expression are literal characters.
+  let percent = [
+    ExprNode::Text("%"),
+    ExprNode::Text("[%]"),
+    similar(ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(
+    eval(&percent, &[], ExprId(2), &[], EvalPolicy::PG)?.as_datum(),
+    Datum::Bool(true)
+  );
+  let underscore = [
+    ExprNode::Text("_"),
+    ExprNode::Text("[_]"),
+    similar(ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(
+    eval(&underscore, &[], ExprId(2), &[], EvalPolicy::PG)?.as_datum(),
+    Datum::Bool(true)
+  );
+  Ok(())
+}
+
+fn call(id: FuncId, arg_len: u32) -> ExprNode {
+  ExprNode::FuncCall {
+    id,
+    arg_li: 0..arg_len,
+  }
+}
+
+fn unary(op: UnaryOp, arg: ExprId) -> ExprNode {
+  ExprNode::Unary { op, arg }
+}
+
+fn div(left: ExprId, right: ExprId) -> ExprNode {
+  ExprNode::Binary {
+    op: BinaryOp::Div,
+    left,
+    right,
+  }
+}
+
+fn similar(left: ExprId, right: ExprId) -> ExprNode {
+  ExprNode::Binary {
+    op: BinaryOp::SimilarTo,
+    left,
+    right,
+  }
+}

@@ -11,8 +11,8 @@ use anydb_base::SqlType;
 use super::{
   CollationHint, ColumnHint, PushdownGuard, SchemaHint, TiKvPushdownPolicy,
   kind::{
-    column_supported, is_float, is_integer, is_text, merge_collation, merge_kind, merge_prec,
-    scalar_supported,
+    column_supported, is_float, is_integer, is_text, is_unsigned_integer, merge_collation,
+    merge_kind, merge_prec, scalar_supported,
   },
 };
 use crate::{
@@ -152,7 +152,7 @@ pub(super) fn evaluate(
         kind: left.kind,
         collation: merge_collation(left.collation, right.collation),
         numeric_prec: left.numeric_prec,
-        tail_escape: false,
+        tail_escape: true,
       }
     }
     ExprNode::Cast { arg, to } => {
@@ -171,7 +171,7 @@ pub(super) fn evaluate(
         } else {
           None
         },
-        tail_escape: false,
+        tail_escape: true,
       }
     }
     ExprNode::FuncCall { id, arg_li } => func_info(*id, arg_li.clone(), ir, memo, eval_policy),
@@ -240,7 +240,7 @@ fn case_info(
     kind,
     collation,
     numeric_prec,
-    tail_escape: false,
+    tail_escape: true,
   }
 }
 
@@ -280,7 +280,7 @@ fn coalesce_info(
     kind,
     collation,
     numeric_prec,
-    tail_escape: false,
+    tail_escape: true,
   }
 }
 
@@ -351,7 +351,7 @@ fn column_info(hint: Option<ColumnHint>, eval_policy: EvalPolicy) -> NodeInfo {
     kind: Some(hint.kind),
     collation: hint.collation,
     numeric_prec: hint.numeric_prec,
-    tail_escape: false,
+    tail_escape: true,
   }
 }
 
@@ -423,7 +423,16 @@ fn unary_info(op: UnaryOp, child: NodeInfo, eval_policy: EvalPolicy) -> NodeInfo
       info.numeric_prec = None;
     }
     UnaryOp::Neg | UnaryOp::Abs => {
-      info.policy = neg_abs_policy(child, info.policy);
+      // TiKV negates an unsigned operand in its 64-bit unsigned domain, which
+      // does not match the local error or saturation. The saturating dialect
+      // policy also disagrees with TiKV's wrap/error behaviour.
+      info.policy = if (op == UnaryOp::Neg && is_unsigned_integer(child.kind))
+        || eval_policy.overflow_saturate
+      {
+        TiKvPushdownPolicy::LocalOnly
+      } else {
+        neg_abs_policy(child, info.policy)
+      };
     }
     UnaryOp::BitNot => {
       // TiKV complements an unsigned 64-bit value. Narrow unsigned widths mask

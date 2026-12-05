@@ -14,7 +14,7 @@ fn cast(arg: ExprId, to: SqlType) -> ExprNode {
 }
 
 #[test]
-fn text_money_text_round_trips() {
+fn text_money_text_round_trip() {
   let node_li = [
     ExprNode::Text("12.5"),
     cast(ExprId(0), SqlType::Money),
@@ -27,7 +27,7 @@ fn text_money_text_round_trips() {
 }
 
 #[test]
-fn money_input_accepts_currency_grouping_and_parentheses() {
+fn money_input_accepts_currency_grouping_and_parenthesis() {
   let node_li = [
     ExprNode::Text("$1,234.56"),
     cast(ExprId(0), SqlType::Money),

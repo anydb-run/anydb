@@ -1,7 +1,7 @@
 [package]
 name = "anydb_expr"
 description = "Shared scalar expression kernel for single-row and columnar evaluation"
-keywords = ["database", "expression", "simd", "postgresql"]
+keywords = ["database", "expression", "simd"]
 categories = ["database", "data-structures"]
 version.workspace = true
 edition.workspace = true
@@ -14,7 +14,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-coarsetime = "0.1.38"
 crc32fast = "1.5.6"
 fancy-regex = "0.21.0"
 fastrand = "2.5.0"

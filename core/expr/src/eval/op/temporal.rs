@@ -121,11 +121,11 @@ pub(crate) fn date_to_timestamp(day_cnt: i32) -> Result<jiff::Timestamp> {
   let micro_us = i64::from(day_cnt)
     .checked_mul(MICROS_PER_DAY)
     .ok_or(Error::NumericOutOfRange("timestamp"))?;
-  timestamp_from_micros(micro_us)
+  timestamp_from_micro(micro_us)
 }
 
 /// Builds a timestamp from microseconds, mapping failures to a range error.
-pub(crate) fn timestamp_from_micros(micro_us: i64) -> Result<jiff::Timestamp> {
+pub(crate) fn timestamp_from_micro(micro_us: i64) -> Result<jiff::Timestamp> {
   Timestamp::from_microsecond(micro_us).map_err(|_| Error::NumericOutOfRange("timestamp"))
 }
 
@@ -248,6 +248,11 @@ fn tz_suffix_normalize(text: &str) -> Cow<'_, str> {
     return Cow::Borrowed(text);
   };
   let (head, offset) = trailing.split_at(sign_idx);
+  // A time-zone offset can only follow a clock time, so the `-` characters of
+  // a plain `YYYY-MM-DD` date never reach this branch.
+  if !head.contains(['T', ' ']) {
+    return Cow::Borrowed(text);
+  }
   let digit_text = &offset[1..];
   if digit_text.len() < 2
     || !digit_text
@@ -256,10 +261,15 @@ fn tz_suffix_normalize(text: &str) -> Cow<'_, str> {
   {
     return Cow::Borrowed(text);
   }
+  let separated = head.ends_with(' ');
   let head = head.strip_suffix(' ').unwrap_or(head);
-  let mut out = String::with_capacity(trailing.len() + 1);
+  let needs_colon = digit_text.len() == 4 && !digit_text.contains(':');
+  if !separated && !needs_colon && trailing.len() == text.len() {
+    return Cow::Borrowed(text);
+  }
+  let mut out = String::with_capacity(trailing.len() + usize::from(needs_colon));
   out.push_str(head);
-  if digit_text.len() == 4 && !digit_text.contains(':') {
+  if needs_colon {
     out.push_str(&offset[..3]);
     out.push(':');
     out.push_str(&offset[3..]);
@@ -309,11 +319,11 @@ pub(crate) fn cast_to_timestamp(value: Datum<'_>) -> Result<jiff::Timestamp> {
     Datum::Timestamp(value) => Ok(value),
     Datum::Date(day_cnt) => date_to_timestamp(day_cnt),
     Datum::Text(raw) => parse_timestamp_text(raw),
-    Datum::Int8(micro_us) => timestamp_from_micros(micro_us),
+    Datum::Int8(micro_us) => timestamp_from_micro(micro_us),
     Datum::Numeric(numeric) => {
       let micro_us = i64::try_from(numeric_to_i128(numeric)?)
         .map_err(|_| Error::NumericOutOfRange("timestamp"))?;
-      timestamp_from_micros(micro_us)
+      timestamp_from_micro(micro_us)
     }
     other => Err(Error::TypeMismatch {
       expected: "timestamp",
