@@ -8,6 +8,7 @@
 use core::future::Future;
 
 use anydb_base::{DatabaseId, StorageEpoch, TableId, TenantId, Tso};
+use crc32fast::Hasher;
 
 use crate::error::{Error, Result};
 
@@ -138,7 +139,7 @@ fn checksum_append(seed: u32, data: &[u8]) -> u32 {
   if data.is_empty() {
     return seed;
   }
-  let mut hasher = crc32fast::Hasher::new_with_initial(seed);
+  let mut hasher = Hasher::new_with_initial(seed);
   hasher.update(data);
   hasher.finalize()
 }
