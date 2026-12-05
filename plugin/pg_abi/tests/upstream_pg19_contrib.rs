@@ -15,9 +15,11 @@ use std::{
   borrow::Cow,
   env::temp_dir,
   error::Error as StdError,
-  fs::{copy, create_dir_all, read_dir, remove_dir_all, write},
+  fs::{copy, create_dir, read_dir, remove_dir_all, write},
+  io::ErrorKind,
   mem::take,
   path::{Path, PathBuf},
+  process,
   slice::from_ref,
   time::{SystemTime, UNIX_EPOCH},
 };
@@ -43,8 +45,19 @@ struct TempExtDir {
 impl TempExtDir {
   fn create(upstream_dir: &Path) -> Result<Self, Box<dyn StdError>> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let path = temp_dir().join(format!("anydb_pg19_contrib_{nanos}"));
-    create_dir_all(&path)?;
+    let pid = process::id();
+    // Nextest starts test processes concurrently, so several of them can observe the same
+    // clock tick. Create the directory atomically and retry a fresh suffix on collision;
+    // a shared path would let one test's `Drop` delete files another test is still loading.
+    let mut attempt = 0_u32;
+    let path = loop {
+      let candidate = temp_dir().join(format!("anydb_pg19_contrib_{pid}_{nanos}_{attempt}"));
+      match create_dir(&candidate) {
+        Ok(()) => break candidate,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => attempt += 1,
+        Err(err) => return Err(Box::new(err)),
+      }
+    };
     for sub in [upstream_dir.to_path_buf(), upstream_dir.join("share")] {
       let Ok(entry_li) = read_dir(&sub) else {
         continue;
