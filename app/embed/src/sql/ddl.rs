@@ -4797,7 +4797,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
       version.as_deref(),
       def.cascade,
     )?;
-    for dep in &prepared.requires {
+    for dep in &prepared.require_li {
       if !engine.plugin_reg.borrow().is_installed(dep) {
         if !def.cascade {
           return Err(PgDiag::new(
@@ -4842,10 +4842,14 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
       comment: prepared.comment,
       from_native_abi: true,
       func_name_li: new_funcs,
+      func_sig_li: Vec::new(),
       type_name_li,
-      op_key_li: Vec::new(),
+      op_def_li: Vec::new(),
+      guc_name_li: Vec::new(),
+      index_am_li: Vec::new(),
+      require_li: Vec::new(),
     };
-    engine.plugin_reg.borrow_mut().record_installed(ext);
+    let _ = engine.plugin_reg.borrow_mut().record_installed(ext);
     Ok(())
   }
   #[cfg(not(feature = "pg_abi"))]
@@ -4937,10 +4941,14 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
     comment: prepared.comment,
     from_native_abi: true,
     func_name_li: Vec::new(),
+    func_sig_li: Vec::new(),
     type_name_li,
-    op_key_li: Vec::new(),
+    op_def_li: Vec::new(),
+    guc_name_li: Vec::new(),
+    index_am_li: Vec::new(),
+    require_li: Vec::new(),
   };
-  engine.plugin_reg.borrow_mut().record_installed(ext);
+  let _ = engine.plugin_reg.borrow_mut().record_installed(ext);
   Ok(())
 }
 

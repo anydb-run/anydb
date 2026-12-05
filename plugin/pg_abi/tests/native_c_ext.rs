@@ -2,6 +2,7 @@
 
 use core::mem::size_of;
 use std::{
+  borrow::Cow,
   env::temp_dir,
   error::Error as StdError,
   fs::{create_dir_all, remove_dir_all, write},
@@ -11,13 +12,11 @@ use std::{
 
 use anydb_base::{OwnedDatum, PgArray, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
 use anydb_pg_abi::{
-  CFuncSpec, ControlInstallReq, PgAbiHost,
-  abi_types::{FunctionCallInfoBaseData, NullableDatum},
-  error::AbiError,
+  CFuncSpec, ControlInstallReq, FunctionCallInfoBaseData, NullableDatum, PgAbiHost, error::AbiError,
 };
 use anydb_plugin_spi::{
-  PluginCallCtx, PluginFuncDef, PluginRegistry, PluginSqlHost, PluginSqlResult, PluginSqlRow,
-  PluginVolatility, Result as SpiResult,
+  PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult, PluginSqlRow, PluginVolatility,
+  Result as SpiResult,
 };
 
 struct MockSqlHost {
@@ -38,13 +37,8 @@ impl MockSqlHost {
   }
 }
 
-impl PluginSqlHost for MockSqlHost {
-  fn exec_sql(
-    &mut self,
-    sql: &str,
-    _read_only: bool,
-    _max_rows: u64,
-  ) -> SpiResult<PluginSqlResult> {
+impl PluginHost for MockSqlHost {
+  fn exec_sql(&mut self, sql: &str, _read_only: bool, _max_row: u64) -> SpiResult<PluginSqlResult> {
     self.executed_sql_li.push(sql.to_owned());
     let trimmed = sql.trim();
     if trimmed.to_ascii_uppercase().starts_with("CREATE FUNCTION") {
@@ -61,14 +55,14 @@ impl PluginSqlHost for MockSqlHost {
         row_li: vec![PluginSqlRow {
           value_li: vec![OwnedDatum::Int4(42)],
         }],
-        affected_rows: 1,
+        affected_row_cnt: 1,
       });
     }
     Ok(PluginSqlResult::default())
   }
 
-  fn get_guc(&self, name: &str) -> Option<String> {
-    self.registry.get_guc(name).map(str::to_owned)
+  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
+    self.registry.get_guc(name).map(Cow::Borrowed)
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
@@ -134,24 +128,6 @@ fn parse_fixture_create_fn(
     .ok()
 }
 
-struct HostCallCtx<'a> {
-  host: &'a mut MockSqlHost,
-}
-
-impl PluginCallCtx for HostCallCtx<'_> {
-  fn get_guc(&self, name: &str) -> Option<String> {
-    self.host.get_guc(name)
-  }
-
-  fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
-    self.host.set_guc(name, value)
-  }
-
-  fn exec_sql(&mut self, sql: &str, read_only: bool, max_rows: u64) -> SpiResult<PluginSqlResult> {
-    self.host.exec_sql(sql, read_only, max_rows)
-  }
-}
-
 #[test]
 fn abi_struct_layout_matches_pg19() {
   assert_eq!(size_of::<NullableDatum>(), 16);
@@ -187,11 +163,14 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
   write(tmp_dir.join("c_ext_fixture.control"), control_txt)?;
   write(tmp_dir.join("c_ext_fixture--1.0.sql"), sql_txt)?;
 
+  let fixture_dir = so_path.parent().ok_or("fixture path has no parent")?;
   let mut host = MockSqlHost::new(&tmp_dir);
+  host.abi.add_search_dir(fixture_dir);
 
   // 1. Install via .control + --1.0.sql script.
   let mut install_abi = PgAbiHost::new();
   install_abi.add_search_dir(&tmp_dir);
+  install_abi.add_search_dir(fixture_dir);
   let mut tmp_reg = PluginRegistry::new();
   let installed = install_abi.install_control_extension(
     ControlInstallReq {
@@ -284,21 +263,20 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
   )?;
 
   {
-    let mut ctx = HostCallCtx { host: &mut host };
     assert_eq!(
       add_fn
-        .eval_scalar(&[OwnedDatum::Int4(3), OwnedDatum::Int4(4)], &mut ctx)
+        .eval_scalar(&[OwnedDatum::Int4(3), OwnedDatum::Int4(4)], &mut host)
         .map_err(AbiError::from)?,
       OwnedDatum::Int4(70)
     );
 
     // Mutate custom GUC and re-verify!
-    ctx
+    host
       .set_guc("c_ext_fixture.multiplier", "3")
       .map_err(AbiError::from)?;
     assert_eq!(
       add_fn
-        .eval_scalar(&[OwnedDatum::Int4(3), OwnedDatum::Int4(4)], &mut ctx)
+        .eval_scalar(&[OwnedDatum::Int4(3), OwnedDatum::Int4(4)], &mut host)
         .map_err(AbiError::from)?,
       OwnedDatum::Int4(21)
     );
@@ -306,34 +284,34 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
     // 3. StringInfo + text_to_cstring + cstring_to_text_with_len
     assert_eq!(
       fmt_fn
-        .eval_scalar(&[OwnedDatum::Text("anydb".into())], &mut ctx)
+        .eval_scalar(&[OwnedDatum::Text("anydb".into())], &mut host)
         .map_err(AbiError::from)?,
       OwnedDatum::Text("hello, anydb (mult=3)!".into())
     );
 
     // 4. ArrayType roundtrip (construct_array_builtin & deconstruct_array_builtin)
     let made = mk_arr_fn
-      .eval_scalar(&[OwnedDatum::Int4(4)], &mut ctx)
+      .eval_scalar(&[OwnedDatum::Int4(4)], &mut host)
       .map_err(AbiError::from)?;
     assert_eq!(
       made,
       OwnedDatum::Array(PgArray::from_i32_slice(&[10, 20, 30, 40]))
     );
     let sum = sum_arr_fn
-      .eval_scalar(&[made], &mut ctx)
+      .eval_scalar(&[made], &mut host)
       .map_err(AbiError::from)?;
     assert_eq!(sum, OwnedDatum::Int4(100));
 
     // 5. ereport(ERROR, errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg(...)) sigsetjmp recovery
     let err = err_fn
-      .eval_scalar(&[OwnedDatum::Text("boom".into())], &mut ctx)
+      .eval_scalar(&[OwnedDatum::Text("boom".into())], &mut host)
       .expect_err("expected PG ereport error");
     assert_eq!(err.sqlstate, SQLSTATE_INVALID_PARAMETER_VALUE);
     assert!(err.message.contains("bad fixture input: boom"));
 
     // 6. Set-Returning Function (init_MultiFuncCall / per_MultiFuncCall / end_MultiFuncCall)
     let rows = srf_fn
-      .eval_set(&[OwnedDatum::Int4(4)], &mut ctx)
+      .eval_set(&[OwnedDatum::Int4(4)], &mut host)
       .map_err(AbiError::from)?;
     assert_eq!(
       rows,
@@ -349,7 +327,7 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
     let spi_res = spi_fn
       .eval_scalar(
         &[OwnedDatum::Text("SELECT count(*) FROM items".into())],
-        &mut ctx,
+        &mut host,
       )
       .map_err(AbiError::from)?;
     assert_eq!(spi_res, OwnedDatum::Int4(42));

@@ -13,6 +13,16 @@ use crate::{
   error::{AbiError, Result},
 };
 
+/// Rejects version strings that could traverse out of the script directory.
+fn validate_version(ver: &str) -> Result<()> {
+  if ver.is_empty() || ver.contains('/') || ver.contains('\\') || ver.contains("..") {
+    return Err(AbiError::ScriptExec(format!(
+      "invalid extension version \"{ver}\""
+    )));
+  }
+  Ok(())
+}
+
 /// Resolves and preprocesses `ext--ver.sql` script contents for `target_version`.
 pub fn load_install_script(
   ctrl: &PgControl,
@@ -21,6 +31,7 @@ pub fn load_install_script(
   lib_dir_li: &[PathBuf],
 ) -> Result<(String, Vec<String>)> {
   let ver = target_version.unwrap_or(&ctrl.default_version);
+  validate_version(ver)?;
   let script_dir = ctrl.script_dir();
   let direct = script_dir.join(format!("{}--{ver}.sql", ctrl.name));
   if direct.is_file() {
@@ -51,6 +62,12 @@ pub fn find_upgrade_chain(
   from_ver: Option<&str>,
   to_ver: &str,
 ) -> Result<Vec<PathBuf>> {
+  if let Some(ver) = from_ver
+    && ver != to_ver
+  {
+    validate_version(ver)?;
+  }
+  validate_version(to_ver)?;
   let prefix = format!("{ext_name}--");
   let mut base_li: Vec<(String, PathBuf)> = Vec::new();
   type UpgradeEdgeMap = HashMap<String, Vec<(String, PathBuf)>>;
@@ -62,9 +79,11 @@ pub fn find_upgrade_chain(
       script_dir.display()
     )));
   };
+  // Sort the directory listing so upgrade chains are deterministic across filesystems.
+  let mut path_li: Vec<PathBuf> = entry_li.flatten().map(|entry| entry.path()).collect();
+  path_li.sort();
 
-  for entry in entry_li.flatten() {
-    let path = entry.path();
+  for path in path_li {
     if path.extension().and_then(|s| s.to_str()) != Some("sql") {
       continue;
     }
@@ -83,15 +102,21 @@ pub fn find_upgrade_chain(
       base_li.push((rest.to_owned(), path));
     }
   }
+  for edge_li in edge_map.values_mut() {
+    edge_li.sort_by(|a, b| a.0.cmp(&b.0));
+  }
 
-  let mut queue: VecDeque<(String, Vec<PathBuf>)> = VecDeque::new();
+  // Parent backpointers avoid cloning the whole path vector at every BFS edge.
+  let mut queue: VecDeque<String> = VecDeque::new();
   let mut visited: HashSet<String> = HashSet::new();
+  let mut parent: HashMap<String, (String, PathBuf)> = HashMap::new();
+  let mut base_parent: HashMap<String, (Option<String>, PathBuf)> = HashMap::new();
   if let Some(start) = from_ver {
     if start == to_ver {
       return Ok(Vec::new());
     }
     visited.insert(start.to_owned());
-    queue.push_back((start.to_owned(), Vec::new()));
+    queue.push_back(start.to_owned());
   } else {
     base_li.sort_by(|a, b| a.0.cmp(&b.0));
     for (ver, path) in base_li {
@@ -99,25 +124,44 @@ pub fn find_upgrade_chain(
         return Ok(vec![path]);
       }
       if visited.insert(ver.clone()) {
-        queue.push_back((ver, vec![path]));
+        base_parent.insert(ver.clone(), (None, path));
+        queue.push_back(ver);
       }
     }
   }
 
-  while let Some((cur_ver, path_li)) = queue.pop_front() {
+  let mut reached: Option<String> = None;
+  while let Some(cur_ver) = queue.pop_front() {
     let Some(next_li) = edge_map.get(&cur_ver) else {
       continue;
     };
     for (next_ver, edge_path) in next_li {
-      let mut next_path_li = path_li.clone();
-      next_path_li.push(edge_path.clone());
       if next_ver == to_ver {
-        return Ok(next_path_li);
+        parent.insert(next_ver.clone(), (cur_ver.clone(), edge_path.clone()));
+        reached = Some(next_ver.clone());
+        break;
       }
       if visited.insert(next_ver.clone()) {
-        queue.push_back((next_ver.clone(), next_path_li));
+        parent.insert(next_ver.clone(), (cur_ver.clone(), edge_path.clone()));
+        queue.push_back(next_ver.clone());
       }
     }
+    if reached.is_some() {
+      break;
+    }
+  }
+
+  if let Some(mut cur) = reached {
+    let mut chain = Vec::new();
+    while let Some((prev, path)) = parent.get(&cur).cloned() {
+      chain.push(path);
+      cur = prev;
+    }
+    if let Some((_, path)) = base_parent.get(&cur) {
+      chain.push(path.clone());
+    }
+    chain.reverse();
+    return Ok(chain);
   }
 
   Err(AbiError::ScriptExec(format!(
@@ -134,23 +178,78 @@ pub fn prepare_script_stmt_li(
   lib_dir_li: &[PathBuf],
 ) -> Vec<String> {
   let mod_path = resolve_module_path(ctrl, lib_dir_li);
-  let filtered_lines: Vec<&str> = raw
-    .lines()
-    .filter(|line| {
-      let trimmed = line.trim_start();
-      !trimmed.starts_with('\\')
-    })
-    .collect();
-  let mut sql = filtered_lines.join("\n");
-  sql = sql.replace("@extschema@", target_schema);
-  sql = sql.replace("@extschema:public@", target_schema);
+  // Strip psql meta-command lines, but never inside a `$$...$$` dollar-quoted body.
+  let mut sql = strip_meta_commands(raw);
+  sql = replace_extschema_tokens(&sql, target_schema);
   if !mod_path.is_empty() {
-    sql = sql.replace("MODULE_PATHNAME", &mod_path);
-    if let Some(raw_mod) = &ctrl.module_pathname {
-      sql = sql.replace(raw_mod, &mod_path);
-    }
+    let raw_mod = ctrl.module_pathname.as_deref().unwrap_or_default();
+    sql = replace_module_tokens(&sql, &mod_path, raw_mod);
   }
   split_sql_stmt_li(&sql)
+}
+
+/// Removes `\`-prefixed psql meta-command lines outside dollar-quoted strings.
+fn strip_meta_commands(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len());
+  let mut dollar_tag: Option<Vec<u8>> = None;
+  for line in raw.lines() {
+    let trimmed = line.trim_start();
+    if dollar_tag.is_none() && trimmed.starts_with('\\') {
+      continue;
+    }
+    out.push_str(line);
+    out.push('\n');
+    // Track dollar-quote delimiters across lines.
+    let bytes = line.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+      if bytes[idx] == b'$'
+        && let Some(len) = match_dollar_tag(&bytes[idx..])
+      {
+        let tag = bytes[idx..idx + len].to_vec();
+        if dollar_tag.as_ref() == Some(&tag) {
+          dollar_tag = None;
+        } else if dollar_tag.is_none() {
+          dollar_tag = Some(tag);
+        }
+        idx += len;
+        continue;
+      }
+      idx += 1;
+    }
+  }
+  out
+}
+
+/// Replaces `@extschema@` and `@extschema:<dep>@` tokens.
+fn replace_extschema_tokens(sql: &str, target_schema: &str) -> String {
+  let mut out = String::with_capacity(sql.len());
+  let mut rest = sql;
+  while let Some(pos) = rest.find("@extschema") {
+    out.push_str(&rest[..pos]);
+    let after = &rest[pos..];
+    // The closing `@` is the next `@` after the leading one.
+    let Some(close) = after.get(1..).and_then(|tail| tail.find('@')) else {
+      out.push_str(after);
+      return out;
+    };
+    out.push_str(target_schema);
+    rest = &after[close + 2..];
+  }
+  out.push_str(rest);
+  out
+}
+
+/// Replaces `MODULE_PATHNAME` / raw module names only inside single-quoted SQL literals.
+///
+/// Matching the whole quoted literal (rather than a bare token scan) keeps apostrophes inside
+/// comments and identifiers from desynchronizing the replacement.
+fn replace_module_tokens(sql: &str, mod_path: &str, raw_mod: &str) -> String {
+  let mut out = sql.replace("'MODULE_PATHNAME'", &format!("'{mod_path}'"));
+  if !raw_mod.is_empty() {
+    out = out.replace(&format!("'{raw_mod}'"), &format!("'{mod_path}'"));
+  }
+  out
 }
 
 /// Resolves `module_pathname` (`$libdir/foo`) to an existing library path when available.
@@ -160,6 +259,9 @@ pub fn resolve_module_path(ctrl: &PgControl, lib_dir_li: &[PathBuf]) -> String {
     return ctrl.name.clone();
   };
   let lib_stem = raw.strip_prefix("$libdir/").unwrap_or(raw.as_str());
+  if lib_stem.contains("..") || lib_stem.contains('/') || lib_stem.contains('\\') {
+    return raw.clone();
+  }
   for dir in lib_dir_li {
     for candidate in [
       dir.join(format!("{lib_stem}.so")),
@@ -181,10 +283,11 @@ pub fn split_sql_stmt_li(sql: &str) -> Vec<String> {
   enum State {
     Normal,
     SingleQuote,
+    EscapeQuote,
     DoubleQuote,
     LineComment,
     BlockComment(usize),
-    DollarQuote(String),
+    DollarQuote(Vec<u8>),
   }
 
   let bytes = sql.as_bytes();
@@ -200,6 +303,13 @@ pub fn split_sql_stmt_li(sql: &str) -> Vec<String> {
           state = State::SingleQuote;
           i += 1;
         }
+        b'e' | b'E'
+          if bytes.get(i + 1) == Some(&b'\'')
+            && !is_identifier_byte(bytes.get(i.wrapping_sub(1)).copied()) =>
+        {
+          state = State::EscapeQuote;
+          i += 2;
+        }
         b'"' => {
           state = State::DoubleQuote;
           i += 1;
@@ -212,9 +322,9 @@ pub fn split_sql_stmt_li(sql: &str) -> Vec<String> {
           state = State::BlockComment(1);
           i += 2;
         }
-        b'$' => {
+        b'$' if !is_identifier_byte(bytes.get(i.wrapping_sub(1)).copied()) => {
           if let Some(tag_len) = match_dollar_tag(&bytes[i..]) {
-            let tag = String::from_utf8_lossy(&bytes[i..i + tag_len]).into_owned();
+            let tag = bytes[i..i + tag_len].to_vec();
             state = State::DollarQuote(tag);
             i += tag_len;
           } else {
@@ -239,6 +349,16 @@ pub fn split_sql_stmt_li(sql: &str) -> Vec<String> {
             state = State::Normal;
             i += 1;
           }
+        } else {
+          i += 1;
+        }
+      }
+      State::EscapeQuote => {
+        if bytes[i] == b'\\' {
+          i += 2;
+        } else if bytes[i] == b'\'' {
+          state = State::Normal;
+          i += 1;
         } else {
           i += 1;
         }
@@ -276,9 +396,8 @@ pub fn split_sql_stmt_li(sql: &str) -> Vec<String> {
         }
       }
       State::DollarQuote(tag) => {
-        let tag_bytes = tag.as_bytes();
-        if bytes[i..].starts_with(tag_bytes) {
-          i += tag_bytes.len();
+        if bytes[i..].starts_with(tag.as_slice()) {
+          i += tag.len();
           state = State::Normal;
         } else {
           i += 1;
@@ -292,6 +411,11 @@ pub fn split_sql_stmt_li(sql: &str) -> Vec<String> {
     stmt_li.push(tail.to_owned());
   }
   stmt_li
+}
+
+#[inline]
+fn is_identifier_byte(byte: Option<u8>) -> bool {
+  byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
 fn trim_leading_sql_comments(mut s: &str) -> &str {

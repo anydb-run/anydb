@@ -9,18 +9,22 @@ use core::{
 };
 
 use anydb_base::{OwnedDatum, SqlType};
+use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
 use hipstr::{LocalHipByt, LocalHipStr};
 
 use crate::{
-  abi_types::{FunctionCallInfoBaseData, NullableDatum, PgDatum},
-  array::{owned_from_pg_array, pg_array_from_owned},
+  abi_type::{FunctionCallInfoBaseData, NullableDatum, PgDatum},
+  array::{MAX_ALLOC_SIZE, owned_from_pg_array, pg_array_from_owned},
   error::{AbiError, Result},
-  error_shim::raise_error,
-  memctx::palloc,
+  error_shim::{raise_now, raise_pg_error_owned},
+  memctx::{palloc, palloc0},
 };
 
 /// Header size of an uncompressed 4-byte PostgreSQL `varlena`.
 pub const VARHDRSZ: usize = 4;
+
+/// PostgreSQL `PG_EPOCH_UNIX_DAY`: days from the Unix epoch (1970-01-01) to the PG epoch (2000-01-01).
+pub const PG_EPOCH_UNIX_DAY: i32 = 10_957;
 
 /// Decodes byte slice payload from a PG `varlena*` (supports 4-byte and 1-byte short varlenas).
 ///
@@ -32,12 +36,26 @@ pub unsafe fn varlena_to_bytes<'a>(ptr: *const c_void) -> &'a [u8] {
   }
   // SAFETY: Reads leading tag byte of PostgreSQL `varlena` union (`varatt.h`).
   let first = unsafe { *ptr.cast::<u8>() };
+  if first == 0x01 {
+    // 1-byte external TOAST pointer (`VARTAG_1B_E`); cannot be detoasted in-process.
+    raise_now(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "external TOAST varlena cannot be decoded by the ABI host",
+    );
+  }
   if (first & 0x01) != 0 {
     // 1-byte short varlena (`va_header` bits: len << 1 | 0x01).
     let total = (first >> 1) as usize;
     let payload_len = total.saturating_sub(1);
     // SAFETY: Payload starts 1 byte after header with `payload_len` bytes.
     return unsafe { slice::from_raw_parts(ptr.cast::<u8>().add(1), payload_len) };
+  }
+  if (first & 0x03) == 0x02 {
+    // Compressed 4-byte varlena; the host has no pglz/lz4 decompressor.
+    raise_now(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "compressed varlena cannot be decoded by the ABI host",
+    );
   }
   // 4-byte uncompressed varlena (little-endian host order: total << 2).
   // SAFETY: Reads 4-byte `vl_len_` header safely even if pointer is unaligned.
@@ -51,7 +69,16 @@ pub unsafe fn varlena_to_bytes<'a>(ptr: *const c_void) -> &'a [u8] {
 /// Allocates a 4-byte uncompressed PostgreSQL `varlena*` containing `bytes` in the active `MemoryContext`.
 #[must_use]
 pub fn bytes_to_varlena(bytes: &[u8]) -> *mut c_void {
-  let total = VARHDRSZ.saturating_add(bytes.len());
+  let Some(total) = VARHDRSZ.checked_add(bytes.len()) else {
+    raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, "varlena size overflow");
+  };
+  // PostgreSQL stores the length in 30 bits after the 2-bit tag.
+  if total > MAX_ALLOC_SIZE {
+    raise_now(
+      SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      "varlena size exceeds 1 GiB",
+    );
+  }
   // SAFETY: Allocates `total` bytes in current thread's `MemoryContext`.
   let mem = unsafe { palloc(total).cast::<u8>() };
   if mem.is_null() {
@@ -204,12 +231,27 @@ pub unsafe extern "C" fn uuid_in(fcinfo: *mut FunctionCallInfoBaseData) -> PgDat
   if str_ptr.is_null() {
     return 0;
   }
-  // SAFETY: Caller guarantees a NUL-terminated C string argument.
-  let raw = unsafe { CStr::from_ptr(str_ptr) }.to_string_lossy();
-  let Some(uuid) = parse_uuid_text(&raw) else {
-    let message = format!("invalid input syntax for type uuid: {raw:?}");
+  // Build the diagnostic inside an inner scope so the borrowed `Cow`/`String` locals are
+  // dropped before the `siglongjmp` (which skips Rust destructors).
+  let (uuid_opt, message_opt) = {
+    // SAFETY: Caller guarantees a NUL-terminated C string argument.
+    let raw = unsafe { CStr::from_ptr(str_ptr) }.to_string_lossy();
+    match parse_uuid_text(&raw) {
+      Some(uuid) => (Some(uuid), None),
+      None => (
+        None,
+        Some(format!("invalid input syntax for type uuid: {raw:?}")),
+      ),
+    }
+  };
+  let Some(uuid) = uuid_opt else {
     // SAFETY: Called inside the extension trampoline, which owns the active jump frame.
-    unsafe { raise_error(b"22P02", &message) };
+    unsafe {
+      raise_pg_error_owned(
+        "22P02",
+        message_opt.unwrap_or_else(|| String::from("invalid uuid")),
+      )
+    };
   };
   // SAFETY: Allocates 16 bytes in the active `MemoryContext`.
   let out = unsafe { palloc(16).cast::<u8>() };
@@ -352,7 +394,8 @@ pub fn owned_to_pg_datum(val: &OwnedDatum, expected_ty: SqlType) -> Result<(PgDa
     OwnedDatum::Uint2(v) => *v as usize,
     OwnedDatum::Uint4(v) | OwnedDatum::Oid(v) => *v as usize,
     OwnedDatum::Uint8(v) => *v as usize,
-    OwnedDatum::Date(d) => (*d as isize) as usize,
+    // `OwnedDatum::Date` counts days since the Unix epoch; PG `DateADT` counts since 2000.
+    OwnedDatum::Date(d) => (*d - PG_EPOCH_UNIX_DAY) as isize as usize,
     OwnedDatum::Time(t) => *t as usize,
     OwnedDatum::Float4(f) => f.to_bits() as usize,
     OwnedDatum::Float8(f) => f.to_bits() as usize,
@@ -370,6 +413,15 @@ pub fn owned_to_pg_datum(val: &OwnedDatum, expected_ty: SqlType) -> Result<(PgDa
         ptr as usize
       } else if expected_ty == SqlType::Point {
         point_text_to_datum(s)?
+      } else if expected_ty == SqlType::Name {
+        // `name` is a fixed 64-byte NUL-terminated `NameData`, not a varlena.
+        // SAFETY: Allocates the fixed `NameData` buffer in the active MemoryContext.
+        let ptr = unsafe { palloc0(64).cast::<u8>() };
+        let bytes = s.as_bytes();
+        let copy_len = bytes.len().min(63);
+        // SAFETY: `ptr` owns 64 zeroed writable bytes.
+        unsafe { copy_nonoverlapping(bytes.as_ptr(), ptr, copy_len) };
+        ptr as usize
       } else {
         bytes_to_varlena(s.as_bytes()) as usize
       }
@@ -393,7 +445,7 @@ pub fn owned_to_pg_datum(val: &OwnedDatum, expected_ty: SqlType) -> Result<(PgDa
       }
       ptr as usize
     }
-    OwnedDatum::Array(arr) => pg_array_from_owned(arr) as usize,
+    OwnedDatum::Array(arr) => pg_array_from_owned(arr)? as usize,
     other => {
       return Err(AbiError::UnsupportedType(format!(
         "cannot pass {:?} to C extension ({expected_ty:?})",
@@ -419,7 +471,8 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
     SqlType::Int4 => OwnedDatum::Int4(datum as i32),
     SqlType::Int8 => OwnedDatum::Int8(datum as i64),
     SqlType::Oid => OwnedDatum::Oid(datum as u32),
-    SqlType::Date => OwnedDatum::Date(datum as i32),
+    // PG `DateADT` counts days since 2000; `OwnedDatum::Date` counts since 1970.
+    SqlType::Date => OwnedDatum::Date((datum as i32).saturating_add(PG_EPOCH_UNIX_DAY)),
     SqlType::Time => OwnedDatum::Time(datum as i64),
     SqlType::Float4 => OwnedDatum::Float4(f32::from_bits(datum as u32)),
     SqlType::Float8 => OwnedDatum::Float8(f64::from_bits(datum as u64)),
@@ -435,7 +488,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         OwnedDatum::Text(LocalHipStr::from(s))
       }
     }
-    SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Name | SqlType::Json => {
+    SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Json => {
       let ptr = datum as *const c_void;
       if ptr.is_null() {
         OwnedDatum::Null
@@ -443,6 +496,19 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         // SAFETY: `varlena*` valid during active call context.
         let bytes = unsafe { varlena_to_bytes(ptr) };
         let text = String::from_utf8_lossy(bytes).into_owned();
+        OwnedDatum::Text(LocalHipStr::from(text))
+      }
+    }
+    SqlType::Name => {
+      let ptr = datum as *const c_char;
+      if ptr.is_null() {
+        OwnedDatum::Null
+      } else {
+        // `NameData` is a 64-byte NUL-terminated buffer; scan no further than 64 bytes.
+        // SAFETY: PostgreSQL `name` datum addresses a 64-byte `NameData` buffer.
+        let raw = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), 64) };
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let text = String::from_utf8_lossy(&raw[..end]).into_owned();
         OwnedDatum::Text(LocalHipStr::from(text))
       }
     }
@@ -474,9 +540,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         let mut bytes = [0u8; 16];
         // SAFETY: PostgreSQL `uuid` datum points to 16 readable bytes.
         unsafe { copy_nonoverlapping(ptr, bytes.as_mut_ptr(), 16) };
-        // `OwnedDatum` does not expose a raw UUID constructor without an extra crate
-        // dependency, so the fixed 16-byte value travels as `bytea` inside the ABI host.
-        OwnedDatum::Bytea(LocalHipByt::from(bytes.to_vec()))
+        OwnedDatum::Uuid(uuid::Uuid::from_bytes(bytes))
       }
     }
     SqlType::Point => {

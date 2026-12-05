@@ -6,8 +6,24 @@ use std::{
 };
 
 use anydb_plugin_spi::{PluginManifest, normalize_ext_name};
+use ihash::{HashSet, HashSetExt};
 
 use crate::error::{AbiError, Result};
+
+/// Rejects extension names that could escape the configured search directory.
+fn validate_ext_name(name: &str) -> Result<()> {
+  if name.is_empty()
+    || name.contains('/')
+    || name.contains('\\')
+    || name.contains("..")
+    || name.chars().any(|ch| ch.is_control())
+  {
+    return Err(AbiError::ControlParse(format!(
+      "invalid extension name \"{name}\""
+    )));
+  }
+  Ok(())
+}
 
 /// Parsed PostgreSQL `.control` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +63,7 @@ impl PgControl {
       relocatable: self.relocatable,
       superuser: self.superuser,
       schema: self.schema.clone(),
-      requires: self.requires.clone(),
+      require_li: self.requires.clone(),
       module_pathname: self.module_pathname.clone(),
       feature_name: None,
     }
@@ -109,6 +125,7 @@ impl PgControl {
   #[must_use]
   pub fn discover_li(search_dir_li: &[PathBuf]) -> Vec<Self> {
     let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for dir in search_dir_li {
       let Ok(entry_li) = read_dir(dir) else {
         continue;
@@ -123,6 +140,7 @@ impl PgControl {
         };
         if let Ok(raw) = read_to_string(&path)
           && let Ok(ctrl) = Self::parse(stem, dir.clone(), &raw)
+          && seen.insert(ctrl.name.clone())
         {
           out.push(ctrl);
         }
@@ -133,6 +151,7 @@ impl PgControl {
 
   /// Loads `<name>.control` from the first matching directory in `search_dir_li`.
   pub fn find(name: &str, search_dir_li: &[PathBuf]) -> Result<Option<Self>> {
+    validate_ext_name(name)?;
     let norm = normalize_ext_name(name);
     for dir in search_dir_li {
       for candidate in [format!("{name}.control"), format!("{norm}.control")] {
@@ -164,6 +183,8 @@ fn strip_comment(line: &str) -> &str {
   let mut idx = 0;
   while idx < bytes.len() {
     match bytes[idx] {
+      // A backslash escapes the next byte, including a quote (`\'`) inside a quoted value.
+      b'\\' if in_quote => idx += 1,
       b'\'' => in_quote = !in_quote,
       b'#' if !in_quote => return &line[..idx],
       _ => {}

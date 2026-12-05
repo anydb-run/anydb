@@ -92,7 +92,14 @@ fn main() {
   emit("cargo:rerun-if-changed=tests/c_ext_fixture.c");
   emit("cargo:rerun-if-env-changed=PG_ABI_PG19_INCLUDE");
   emit("cargo:rerun-if-env-changed=PG_ABI_PG19_CONTRIB");
+  emit("cargo:rerun-if-env-changed=PG19_INCLUDE");
+  emit("cargo:rerun-if-env-changed=PG_INCLUDE_SERVER");
   emit("cargo:rustc-check-cfg=cfg(pg_popcount_fnptr)");
+  // PostgreSQL 19 x86_64 builds select runtime popcount dispatch by default, so export the
+  // function-pointer symbol kind even when no server headers can be inspected.
+  if var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+    emit("cargo:rustc-cfg=pg_popcount_fnptr");
+  }
 
   Build::new()
     .file("csrc/pg_trampoline.c")
@@ -111,8 +118,12 @@ fn main() {
   let Some(out_dir) = var_os_path("OUT_DIR") else {
     return;
   };
-  compile_local_fixture(&out_dir);
-  compile_upstream_contrib(&out_dir);
+  // Test fixtures are only compiled for debug/test builds: release binaries must not embed
+  // absolute `OUT_DIR` paths or reach outside the standalone `anydb/` tree.
+  if cfg!(debug_assertions) {
+    compile_local_fixture(&out_dir);
+    compile_upstream_contrib(&out_dir);
+  }
 }
 
 fn var_os_path(key: &str) -> Option<PathBuf> {
@@ -122,12 +133,15 @@ fn var_os_path(key: &str) -> Option<PathBuf> {
 fn compile_local_fixture(out_dir: &Path) {
   let so_path = out_dir.join("c_ext_fixture.so");
   let compiler = Build::new().get_compiler();
+  let source = var_os_path("CARGO_MANIFEST_DIR")
+    .map(|dir| dir.join("tests/c_ext_fixture.c"))
+    .unwrap_or_else(|| PathBuf::from("tests/c_ext_fixture.c"));
   let mut cmd = compiler.to_command();
   let status = cmd
     .arg("-shared")
     .arg("-fPIC")
     .arg("-std=c11")
-    .arg("tests/c_ext_fixture.c")
+    .arg(source)
     .arg("-o")
     .arg(&so_path)
     .status();

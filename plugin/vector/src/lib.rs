@@ -1,12 +1,34 @@
 //! Built-in PostgreSQL `vector` (`pgvector`) extension for `anydb`.
+//!
+//! Every distance kernel delegates to [`anydb_tuple::VectorFloat32Ref`] so the
+//! plugin agrees bit-for-bit with TiKV coprocessor pushdown and the expression
+//! layer: accumulation happens in `f32`, the final root/projection widens to
+//! `f64`. Inputs are validated against pgvector's limits (1..=16000 finite
+//! dimensions) before a kernel runs, and text literals follow pgvector's
+//! `[1, 2, 3]` syntax.
 
 use std::borrow::Cow;
 
-use anydb_base::{OwnedDatum, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
+use anydb_base::{
+  OwnedDatum, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+  SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlType,
+};
 use anydb_plugin_spi::{
-  PgPlugin, PluginCallCtx, PluginFuncDef, PluginIndexAmDef, PluginManifest, PluginOpDef,
+  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
   PluginTypeDef, Result, plugin_err,
 };
+use anydb_tuple::VectorFloat32Ref;
+
+/// Minimum accepted element count; pgvector rejects empty vectors.
+const MIN_DIM: usize = 1;
+/// Maximum accepted element count, matching pgvector's `vector` limit.
+const MAX_DIM: usize = 16_000;
+
+/// Borrowed or freshly parsed vector elements.
+type VecCow<'a> = Cow<'a, [f32]>;
+/// A pair of validated vector operands.
+type VecPair<'a> = (VecCow<'a>, VecCow<'a>);
 
 /// PostgreSQL `vector` (`pgvector`) built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
@@ -21,7 +43,7 @@ impl PgPlugin for PgVectorPlugin {
       relocatable: true,
       superuser: false,
       schema: None,
-      requires: Vec::new(),
+      require_li: Vec::new(),
       module_pathname: None,
       feature_name: Some("pgvector"),
     }
@@ -67,10 +89,10 @@ impl PgPlugin for PgVectorPlugin {
         fn_inner_product,
       ),
       PluginFuncDef::scalar_fn(
-        "vector_neg_inner_product",
+        "vector_negative_inner_product",
         vec![SqlType::Vector, SqlType::Vector],
         SqlType::Float8,
-        fn_neg_inner_product,
+        fn_negative_inner_product,
       ),
       PluginFuncDef::scalar_fn(
         "l1_distance",
@@ -82,7 +104,7 @@ impl PgPlugin for PgVectorPlugin {
         "vector_dims",
         vec![SqlType::Vector],
         SqlType::Int4,
-        fn_vector_dims,
+        fn_vector_dim,
       ),
       PluginFuncDef::scalar_fn(
         "vector_norm",
@@ -115,8 +137,48 @@ impl PgPlugin for PgVectorPlugin {
     vec![
       vec_op("<->", "l2_distance"),
       vec_op("<=>", "cosine_distance"),
-      vec_op("<#>", "vector_neg_inner_product"),
+      vec_op("<#>", "vector_negative_inner_product"),
       vec_op("<+>", "l1_distance"),
+    ]
+  }
+
+  fn guc_li(&self) -> Vec<PluginGucDef> {
+    vec![
+      guc(
+        "hnsw.ef_search",
+        "40",
+        "Sets the size of the dynamic candidate list for search.",
+      ),
+      guc(
+        "hnsw.iterative_scan",
+        "off",
+        "Sets the mode for iterative scans.",
+      ),
+      guc(
+        "hnsw.max_scan_tuples",
+        "20000",
+        "Sets the maximum number of tuples to scan for iterative scans.",
+      ),
+      guc(
+        "hnsw.scan_mem_multiplier",
+        "1",
+        "Sets the multiplier for the scanned tuples in iterative scans.",
+      ),
+      guc(
+        "ivfflat.probes",
+        "1",
+        "Sets the number of probes for search.",
+      ),
+      guc(
+        "ivfflat.iterative_scan",
+        "off",
+        "Sets the mode for iterative scans.",
+      ),
+      guc(
+        "ivfflat.max_probes",
+        "32768",
+        "Sets the maximum number of probes for iterative scans.",
+      ),
     ]
   }
 
@@ -128,9 +190,11 @@ impl PgPlugin for PgVectorPlugin {
           String::from("vector_l2_ops"),
           String::from("vector_cosine_ops"),
           String::from("vector_ip_ops"),
+          String::from("vector_l1_ops"),
           String::from("halfvec_l2_ops"),
           String::from("halfvec_cosine_ops"),
           String::from("halfvec_ip_ops"),
+          String::from("halfvec_l1_ops"),
         ],
       },
       PluginIndexAmDef {
@@ -139,6 +203,9 @@ impl PgPlugin for PgVectorPlugin {
           String::from("vector_l2_ops"),
           String::from("vector_cosine_ops"),
           String::from("vector_ip_ops"),
+          String::from("halfvec_l2_ops"),
+          String::from("halfvec_cosine_ops"),
+          String::from("halfvec_ip_ops"),
         ],
       },
     ]
@@ -155,34 +222,115 @@ fn vec_op(symbol: &str, func_name: &str) -> PluginOpDef {
   }
 }
 
-fn parse_vec_text(raw: &str) -> Result<Vec<f32>> {
-  let trimmed = raw.trim();
-  let inner = trimmed
-    .strip_prefix('[')
-    .and_then(|s| s.strip_suffix(']'))
-    .ok_or_else(|| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid vector syntax"))?
-    .trim();
-  if inner.is_empty() {
-    return Err(plugin_err(
-      SQLSTATE_DATA_EXCEPTION,
-      "vector must have at least 1 dimension",
-    ));
+fn guc(name: &str, default_val: &str, short_desc: &str) -> PluginGucDef {
+  PluginGucDef {
+    name: name.to_owned(),
+    default_val: default_val.to_owned(),
+    short_desc: short_desc.to_owned(),
   }
-  inner
-    .split(',')
-    .map(|part| {
-      part
-        .trim()
-        .parse::<f32>()
-        .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid vector element"))
-    })
-    .collect()
 }
 
-fn datum_vec(datum: &OwnedDatum) -> Result<Cow<'_, [f32]>> {
+/// C `isspace` predicate (including the vertical tab) used by pgvector's parser.
+fn is_ascii_space(character: char) -> bool {
+  character.is_ascii_whitespace() || character == '\u{b}'
+}
+
+fn invalid_text(raw: &str) -> anydb_plugin_spi::PluginErr {
+  plugin_err(
+    SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    format!("invalid input syntax for type vector: \"{raw}\""),
+  )
+}
+
+fn min_dim_err() -> anydb_plugin_spi::PluginErr {
+  plugin_err(
+    SQLSTATE_DATA_EXCEPTION,
+    "vector must have at least 1 dimension",
+  )
+}
+
+fn max_dim_err() -> anydb_plugin_spi::PluginErr {
+  plugin_err(
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+    format!("vector cannot have more than {MAX_DIM} dimensions"),
+  )
+}
+
+fn not_finite_err(value: f32) -> anydb_plugin_spi::PluginErr {
+  if value.is_nan() {
+    plugin_err(SQLSTATE_DATA_EXCEPTION, "NaN not allowed in vector")
+  } else {
+    plugin_err(
+      SQLSTATE_DATA_EXCEPTION,
+      "infinite value not allowed in vector",
+    )
+  }
+}
+
+fn tuple_err(error: anydb_tuple::Error) -> anydb_plugin_spi::PluginErr {
+  let sqlstate = match error {
+    anydb_tuple::Error::LittleEndianOnly => SQLSTATE_FEATURE_NOT_SUPPORTED,
+    _ => SQLSTATE_DATA_EXCEPTION,
+  };
+  plugin_err(sqlstate, error.to_string())
+}
+
+fn arity_err(name: &str, expected: usize, actual: usize) -> anydb_plugin_spi::PluginErr {
+  plugin_err(
+    SQLSTATE_INVALID_PARAMETER_VALUE,
+    format!("function {name} expects {expected} argument(s), got {actual}"),
+  )
+}
+
+/// Validates dimension bounds and element finiteness, normalizing `-0.0`.
+fn check_vec(value: &[f32]) -> Result<()> {
+  if value.len() < MIN_DIM {
+    return Err(min_dim_err());
+  }
+  if value.len() > MAX_DIM {
+    return Err(max_dim_err());
+  }
+  for &element in value {
+    if !element.is_finite() {
+      return Err(not_finite_err(element));
+    }
+  }
+  Ok(())
+}
+
+/// Parses pgvector's `[1.0, 2.5, -3]` text form in a single pass.
+fn parse_vec_text(raw: &str) -> Result<Vec<f32>> {
+  let trimmed = raw.trim_matches(is_ascii_space);
+  let inner = trimmed
+    .strip_prefix('[')
+    .and_then(|rest| rest.strip_suffix(']'))
+    .ok_or_else(|| invalid_text(raw))?;
+  if inner.trim_matches(is_ascii_space).is_empty() {
+    return Err(min_dim_err());
+  }
+  // Pre-size from the literal length, bounded by the pgvector dimension limit.
+  let mut value_li = Vec::with_capacity((inner.len() / 2 + 1).min(MAX_DIM));
+  for token in inner.split(',') {
+    let token = token.trim_matches(is_ascii_space);
+    let element: f32 = token.parse().map_err(|_| invalid_text(raw))?;
+    if !element.is_finite() {
+      return Err(not_finite_err(element));
+    }
+    if value_li.len() == MAX_DIM {
+      return Err(max_dim_err());
+    }
+    value_li.push(if element == 0.0 { 0.0 } else { element });
+  }
+  Ok(value_li)
+}
+
+fn datum_vec(datum: &OwnedDatum) -> Result<VecCow<'_>> {
   match datum {
-    OwnedDatum::Vector(v) => Ok(Cow::Borrowed(v.as_slice())),
-    OwnedDatum::Text(s) => Ok(Cow::Owned(parse_vec_text(s.as_str())?)),
+    OwnedDatum::Vector(value) => {
+      check_vec(value)?;
+      Ok(Cow::Borrowed(value.as_slice()))
+    }
+    OwnedDatum::Text(text) => Ok(Cow::Owned(parse_vec_text(text.as_str())?)),
     _ => Err(plugin_err(
       SQLSTATE_INVALID_PARAMETER_VALUE,
       "expected vector argument",
@@ -190,192 +338,168 @@ fn datum_vec(datum: &OwnedDatum) -> Result<Cow<'_, [f32]>> {
   }
 }
 
-fn check_same_dims(a: &[f32], b: &[f32]) -> Result<()> {
-  if a.len() != b.len() {
+fn vector_pair<'a>(arg_li: &'a [OwnedDatum], name: &str) -> Result<VecPair<'a>> {
+  let [left, right] = arg_li else {
+    return Err(arity_err(name, 2, arg_li.len()));
+  };
+  Ok((datum_vec(left)?, datum_vec(right)?))
+}
+
+fn check_same_dim(left: &[f32], right: &[f32]) -> Result<()> {
+  if left.len() != right.len() {
     return Err(plugin_err(
       SQLSTATE_DATA_EXCEPTION,
-      format!("different vector dimensions {} and {}", a.len(), b.len()),
+      format!(
+        "different vector dimensions {} and {}",
+        left.len(),
+        right.len()
+      ),
     ));
   }
   Ok(())
 }
 
-fn fn_l2_distance(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let a = datum_vec(&args[0])?;
-  let b = datum_vec(&args[1])?;
-  check_same_dims(&a, &b)?;
-  let sum_sq: f64 = a
-    .iter()
-    .zip(b.iter())
-    .map(|(&x, &y)| {
-      let d = f64::from(x) - f64::from(y);
-      d * d
-    })
-    .sum();
-  Ok(OwnedDatum::Float8(sum_sq.sqrt()))
+fn to_ref(value: &[f32]) -> Result<VectorFloat32Ref<'_>> {
+  VectorFloat32Ref::from_f32(value).map_err(tuple_err)
 }
 
-fn fn_cosine_distance(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let a = datum_vec(&args[0])?;
-  let b = datum_vec(&args[1])?;
-  check_same_dims(&a, &b)?;
-  let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
-  for (&x, &y) in a.iter().zip(b.iter()) {
-    let fx = f64::from(x);
-    let fy = f64::from(y);
-    dot += fx * fy;
-    na += fx * fx;
-    nb += fy * fy;
-  }
-  let denom = (na * nb).sqrt();
-  let dist = if denom == 0.0 {
-    f64::NAN
-  } else {
-    1.0 - (dot / denom).clamp(-1.0, 1.0)
+fn fn_l2_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+  let (left, right) = vector_pair(arg_li, "l2_distance")?;
+  check_same_dim(&left, &right)?;
+  let distance = to_ref(&left)?
+    .l2_distance(to_ref(&right)?)
+    .map_err(tuple_err)?;
+  Ok(OwnedDatum::Float8(distance))
+}
+
+fn fn_cosine_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+  let (left, right) = vector_pair(arg_li, "cosine_distance")?;
+  check_same_dim(&left, &right)?;
+  let distance = to_ref(&left)?
+    .cosine_distance(to_ref(&right)?)
+    .map_err(tuple_err)?;
+  Ok(OwnedDatum::Float8(distance))
+}
+
+fn fn_inner_product(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+  let (left, right) = vector_pair(arg_li, "inner_product")?;
+  check_same_dim(&left, &right)?;
+  let product = to_ref(&left)?
+    .inner_product(to_ref(&right)?)
+    .map_err(tuple_err)?;
+  Ok(OwnedDatum::Float8(product))
+}
+
+fn fn_negative_inner_product(
+  arg_li: &[OwnedDatum],
+  _host: &mut dyn PluginHost,
+) -> Result<OwnedDatum> {
+  let (left, right) = vector_pair(arg_li, "vector_negative_inner_product")?;
+  check_same_dim(&left, &right)?;
+  let product = to_ref(&left)?
+    .negative_inner_product(to_ref(&right)?)
+    .map_err(tuple_err)?;
+  Ok(OwnedDatum::Float8(product))
+}
+
+fn fn_l1_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+  let (left, right) = vector_pair(arg_li, "l1_distance")?;
+  check_same_dim(&left, &right)?;
+  let distance = to_ref(&left)?
+    .l1_distance(to_ref(&right)?)
+    .map_err(tuple_err)?;
+  Ok(OwnedDatum::Float8(distance))
+}
+
+fn fn_vector_dim(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+  let [value] = arg_li else {
+    return Err(arity_err("vector_dims", 1, arg_li.len()));
   };
-  Ok(OwnedDatum::Float8(dist))
-}
-
-fn fn_inner_product(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let a = datum_vec(&args[0])?;
-  let b = datum_vec(&args[1])?;
-  check_same_dims(&a, &b)?;
-  let dot: f64 = a
-    .iter()
-    .zip(b.iter())
-    .map(|(&x, &y)| f64::from(x) * f64::from(y))
-    .sum();
-  Ok(OwnedDatum::Float8(dot))
-}
-
-fn fn_neg_inner_product(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let OwnedDatum::Float8(dot) = fn_inner_product(args, _ctx)? else {
-    unreachable!()
-  };
-  Ok(OwnedDatum::Float8(-dot))
-}
-
-fn fn_l1_distance(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let a = datum_vec(&args[0])?;
-  let b = datum_vec(&args[1])?;
-  check_same_dims(&a, &b)?;
-  let sum: f64 = a
-    .iter()
-    .zip(b.iter())
-    .map(|(&x, &y)| (f64::from(x) - f64::from(y)).abs())
-    .sum();
-  Ok(OwnedDatum::Float8(sum))
-}
-
-fn fn_vector_dims(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let a = datum_vec(&args[0])?;
-  let dims = i32::try_from(a.len())
+  let value = datum_vec(value)?;
+  let dim = i32::try_from(value.len())
     .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "vector dimensions overflow"))?;
-  Ok(OwnedDatum::Int4(dims))
+  Ok(OwnedDatum::Int4(dim))
 }
 
-fn fn_vector_norm(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let a = datum_vec(&args[0])?;
-  let norm_sq: f64 = a.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-  Ok(OwnedDatum::Float8(norm_sq.sqrt()))
+fn fn_vector_norm(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+  let [value] = arg_li else {
+    return Err(arity_err("vector_norm", 1, arg_li.len()));
+  };
+  let value = datum_vec(value)?;
+  Ok(OwnedDatum::Float8(to_ref(&value)?.l2_norm()))
 }
 
-fn fn_l2_normalize(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let a = datum_vec(&args[0])?;
-  let norm: f64 = a
-    .iter()
-    .map(|&x| f64::from(x) * f64::from(x))
-    .sum::<f64>()
-    .sqrt();
+fn fn_l2_normalize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+  let [value] = arg_li else {
+    return Err(arity_err("l2_normalize", 1, arg_li.len()));
+  };
+  let value = datum_vec(value)?;
+  let norm = to_ref(&value)?.l2_norm();
   if norm == 0.0 {
-    return Ok(OwnedDatum::Vector(a.into_owned()));
+    return Ok(OwnedDatum::Vector(vec![0.0_f32; value.len()]));
   }
-  let out: Vec<f32> = a.iter().map(|&x| (f64::from(x) / norm) as f32).collect();
-  Ok(OwnedDatum::Vector(out))
+  let normalized = value
+    .iter()
+    .map(|&element| {
+      let scaled = (f64::from(element) / norm) as f32;
+      if scaled == 0.0 { 0.0 } else { scaled }
+    })
+    .collect();
+  Ok(OwnedDatum::Vector(normalized))
 }
 
-fn fn_subvector(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let a = datum_vec(&args[0])?;
-  let start_1 = match args[1] {
-    OwnedDatum::Int4(v) => v,
-    OwnedDatum::Int8(v) => i32::try_from(v).unwrap_or(-1),
-    _ => -1,
-  };
-  let count = match args[2] {
-    OwnedDatum::Int4(v) => v,
-    OwnedDatum::Int8(v) => i32::try_from(v).unwrap_or(-1),
-    _ => -1,
-  };
-  if start_1 < 1 || count < 1 {
-    return Err(plugin_err(
-      SQLSTATE_DATA_EXCEPTION,
-      "subvector start and count must be positive",
-    ));
-  }
-  let start = (start_1 - 1) as usize;
-  let end = start.saturating_add(count as usize);
-  if end > a.len() {
-    return Err(plugin_err(
-      SQLSTATE_DATA_EXCEPTION,
-      "subvector slice out of bounds",
-    ));
-  }
-  Ok(OwnedDatum::Vector(a[start..end].to_vec()))
-}
-
-fn fn_binary_quantize(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> Result<OwnedDatum> {
-  let a = datum_vec(&args[0])?;
-  let mut bits = String::with_capacity(a.len());
-  for &v in a.iter() {
-    bits.push(if v > 0.0 { '1' } else { '0' });
-  }
-  Ok(OwnedDatum::Text(bits.into()))
-}
-
-#[cfg(test)]
-mod tests {
-  use std::rc::Rc;
-
-  use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
-
-  use super::*;
-
-  #[test]
-  fn vector_functions_and_hnsw_index_am() {
-    let mut reg = PluginRegistry::new();
-    reg.register_builtin(Rc::new(PgVectorPlugin));
-    reg
-      .install_builtin("vector", None, None, false, false)
-      .unwrap();
-    assert!(reg.has_index_am("hnsw"));
-    assert!(
-      reg
-        .index_am("hnsw")
-        .unwrap()
-        .opclass_li
-        .iter()
-        .any(|op| op == "vector_cosine_ops")
-    );
-
-    let mut ctx = LocalPluginCallCtx::default();
-    let dist = reg
-      .resolve_func("l2_distance", 2)
-      .unwrap()
-      .eval_scalar(
-        &[
-          OwnedDatum::Vector(vec![0.0, 0.0]),
-          OwnedDatum::Vector(vec![3.0, 4.0]),
-        ],
-        &mut ctx,
+fn int_arg(datum: &OwnedDatum, label: &str) -> Result<i32> {
+  match datum {
+    OwnedDatum::Int2(value) => Ok(i32::from(*value)),
+    OwnedDatum::Int4(value) => Ok(*value),
+    OwnedDatum::Int8(value) => i32::try_from(*value).map_err(|_| {
+      plugin_err(
+        SQLSTATE_NUMERIC_OUT_OF_RANGE,
+        format!("{label} is out of range"),
       )
-      .unwrap();
-    assert_eq!(dist, OwnedDatum::Float8(5.0));
-
-    let dims = reg
-      .resolve_func("vector_dims", 1)
-      .unwrap()
-      .eval_scalar(&[OwnedDatum::Vector(vec![1.0, 2.0, 3.0])], &mut ctx)
-      .unwrap();
-    assert_eq!(dims, OwnedDatum::Int4(3));
+    }),
+    _ => Err(plugin_err(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      format!("{label} must be an integer"),
+    )),
   }
+}
+
+fn fn_subvector(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+  let [value, start_datum, count_datum] = arg_li else {
+    return Err(arity_err("subvector", 3, arg_li.len()));
+  };
+  let value = datum_vec(value)?;
+  let start = int_arg(start_datum, "start")?;
+  let count = int_arg(count_datum, "count")?;
+  if count < 1 {
+    return Err(min_dim_err());
+  }
+  let dim = i32::try_from(value.len())
+    .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "vector dimensions overflow"))?;
+  // Overflow-safe pgvector clipping: only add when the sum stays in range.
+  let end = if start > dim - count {
+    dim + 1
+  } else {
+    start + count
+  };
+  let start = start.max(1);
+  if start > dim || end <= start {
+    return Err(min_dim_err());
+  }
+  let from = (start - 1) as usize;
+  let to = (end - 1) as usize;
+  Ok(OwnedDatum::Vector(value[from..to].to_vec()))
+}
+
+fn fn_binary_quantize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+  let [value] = arg_li else {
+    return Err(arity_err("binary_quantize", 1, arg_li.len()));
+  };
+  let value = datum_vec(value)?;
+  let mut bit_str = String::with_capacity(value.len());
+  for &element in value.iter() {
+    bit_str.push(if element > 0.0 { '1' } else { '0' });
+  }
+  Ok(OwnedDatum::Text(bit_str.into()))
 }

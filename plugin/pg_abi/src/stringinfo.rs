@@ -6,7 +6,13 @@ use core::{
   slice,
 };
 
-use crate::memctx::{palloc, repalloc};
+use anydb_pg_err::{SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
+
+use crate::{
+  array::MAX_ALLOC_SIZE,
+  error_shim::raise_pg_error,
+  memctx::{palloc, repalloc},
+};
 
 const INITIAL_CAP: c_int = 1024;
 
@@ -35,13 +41,13 @@ pub unsafe extern "C" fn init_string_info(str_ptr: *mut StringInfoData) {
   // SAFETY: Allocates initial buffer in current `MemoryContext` and initializes header fields.
   unsafe {
     let data = palloc(INITIAL_CAP as usize).cast::<c_char>();
+    (*str_ptr).data = data;
+    (*str_ptr).maxlen = if data.is_null() { 0 } else { INITIAL_CAP };
+    (*str_ptr).len = 0;
+    (*str_ptr).cursor = 0;
     if !data.is_null() {
       *data = 0;
     }
-    (*str_ptr).data = data;
-    (*str_ptr).maxlen = INITIAL_CAP;
-    (*str_ptr).len = 0;
-    (*str_ptr).cursor = 0;
   }
 }
 
@@ -73,19 +79,44 @@ pub unsafe extern "C" fn enlarge_string_info(str_ptr: *mut StringInfoData, neede
   // SAFETY: Dereferences caller-provided valid `StringInfoData`.
   unsafe {
     let info = &mut *str_ptr;
-    let req = info.len.saturating_add(needed).saturating_add(1);
-    if req <= info.maxlen {
+    let Some(req) = usize::try_from(info.len)
+      .ok()
+      .and_then(|len| len.checked_add(needed as usize))
+      .and_then(|sum| sum.checked_add(1))
+    else {
+      raise_pg_error(
+        SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+        "StringInfo length overflow",
+      );
+    };
+    if req <= usize::try_from(info.maxlen).unwrap_or(0) {
       return;
     }
-    let mut new_len = info.maxlen.max(64);
+    if req > MAX_ALLOC_SIZE {
+      raise_pg_error(
+        SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+        "StringInfo buffer exceeds MaxAllocSize",
+      );
+    }
+    let mut new_len = usize::try_from(info.maxlen.max(64)).unwrap_or(64);
     while new_len < req {
-      new_len = new_len.saturating_mul(2);
+      new_len = new_len
+        .checked_mul(2)
+        .filter(|size| *size <= MAX_ALLOC_SIZE)
+        .unwrap_or(MAX_ALLOC_SIZE);
+      if new_len == MAX_ALLOC_SIZE && new_len < req {
+        raise_pg_error(
+          SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+          "StringInfo buffer exceeds MaxAllocSize",
+        );
+      }
     }
-    let grown = repalloc(info.data.cast::<c_void>(), new_len as usize).cast::<c_char>();
-    if !grown.is_null() {
-      info.data = grown;
-      info.maxlen = new_len;
+    let grown = repalloc(info.data.cast::<c_void>(), new_len).cast::<c_char>();
+    if grown.is_null() {
+      raise_pg_error(SQLSTATE_OUT_OF_MEMORY, "out of memory");
     }
+    info.data = grown;
+    info.maxlen = c_int::try_from(new_len).unwrap_or(c_int::MAX);
   }
 }
 
@@ -102,17 +133,28 @@ pub unsafe extern "C" fn append_binary_string_info(
   if str_ptr.is_null() || datalen <= 0 || data.is_null() {
     return;
   }
-  let n = datalen as usize;
   // SAFETY: Enlarges buffer, appends bytes, and maintains trailing NUL byte.
   unsafe {
     enlarge_string_info(str_ptr, datalen);
     let info = &mut *str_ptr;
-    if info.data.is_null() {
-      return;
+    let n = datalen as usize;
+    let start = usize::try_from(info.len).unwrap_or(0);
+    let capacity = usize::try_from(info.maxlen).unwrap_or(0);
+    let Some(end) = start.checked_add(n) else {
+      raise_pg_error(
+        SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+        "StringInfo length overflow",
+      );
+    };
+    if info.data.is_null() || end >= capacity {
+      raise_pg_error(
+        SQLSTATE_OUT_OF_MEMORY,
+        "StringInfo capacity is smaller than requested append",
+      );
     }
-    let dst = info.data.cast::<u8>().add(info.len as usize);
+    let dst = info.data.cast::<u8>().add(start);
     copy_nonoverlapping(data.cast::<u8>(), dst, n);
-    info.len += datalen;
+    info.len = c_int::try_from(end).unwrap_or(c_int::MAX);
     *dst.add(n) = 0;
   }
 }

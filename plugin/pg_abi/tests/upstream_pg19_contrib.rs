@@ -12,6 +12,7 @@
 //! tree and PG 19 headers, every expected `.so` must exist and load, otherwise the tests fail.
 
 use std::{
+  borrow::Cow,
   env::temp_dir,
   error::Error as StdError,
   fs::{copy, create_dir_all, read_dir, remove_dir_all, write},
@@ -23,12 +24,12 @@ use std::{
 
 use anydb_base::{OwnedDatum, SqlDiag, SqlType};
 use anydb_pg_abi::{
-  CFuncSpec, ControlInstallReq, PgAbiHost, UPSTREAM_EXT_BUILD, UPSTREAM_EXT_NAME_LI,
-  error::AbiError, loader::PgSharedLib, parse_created_type_def,
+  CFuncSpec, ControlInstallReq, PgAbiHost, PgSharedLib, UPSTREAM_EXT_BUILD, UPSTREAM_EXT_NAME_LI,
+  error::AbiError, parse_created_type_def,
 };
 use anydb_plugin_spi::{
-  InstalledExtension, PluginCallCtx, PluginErr, PluginFuncDef, PluginRegistry, PluginSqlHost,
-  PluginSqlResult, PluginSqlRow, PluginVolatility, Result as SpiResult,
+  InstalledExtension, PluginErr, PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult,
+  PluginSqlRow, PluginVolatility, Result as SpiResult,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -175,7 +176,7 @@ impl ContribHost {
         row_li: vec![PluginSqlRow {
           value_li: vec![OwnedDatum::Int8(count as i64)],
         }],
-        affected_rows: 1,
+        affected_row_cnt: 1,
       });
     }
     if lower.starts_with("select ") {
@@ -188,7 +189,7 @@ impl ContribHost {
         row_li: vec![PluginSqlRow {
           value_li: vec![datum],
         }],
-        affected_rows: 1,
+        affected_row_cnt: 1,
       });
     }
     Err(plugin_err("0A000", format!("unsupported SELECT: {stmt}")))
@@ -210,13 +211,8 @@ impl ContribHost {
   }
 }
 
-impl PluginSqlHost for ContribHost {
-  fn exec_sql(
-    &mut self,
-    sql: &str,
-    _read_only: bool,
-    _max_rows: u64,
-  ) -> SpiResult<PluginSqlResult> {
+impl PluginHost for ContribHost {
+  fn exec_sql(&mut self, sql: &str, _read_only: bool, _max_row: u64) -> SpiResult<PluginSqlResult> {
     let stmt = sql.trim();
     if stmt.is_empty() {
       return Ok(PluginSqlResult::default());
@@ -272,32 +268,14 @@ impl PluginSqlHost for ContribHost {
     ))
   }
 
-  fn get_guc(&self, name: &str) -> Option<String> {
-    self.registry.get_guc(name).map(str::to_owned)
+  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
+    self.registry.get_guc(name).map(Cow::Borrowed)
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
     let _ = self.abi.update_guc(name, value, &mut self.registry);
     self.registry.set_guc(name, value);
     Ok(())
-  }
-}
-
-struct CallCtx<'a> {
-  host: &'a mut ContribHost,
-}
-
-impl PluginCallCtx for CallCtx<'_> {
-  fn get_guc(&self, name: &str) -> Option<String> {
-    self.host.get_guc(name)
-  }
-
-  fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
-    self.host.set_guc(name, value)
-  }
-
-  fn exec_sql(&mut self, sql: &str, read_only: bool, max_rows: u64) -> SpiResult<PluginSqlResult> {
-    self.host.exec_sql(sql, read_only, max_rows)
   }
 }
 
@@ -613,9 +591,8 @@ fn scalar(
   arg_li: &[OwnedDatum],
 ) -> Result<OwnedDatum, Box<dyn StdError>> {
   let func = host.func(name, nargs);
-  let mut ctx = CallCtx { host };
   func
-    .eval_scalar(arg_li, &mut ctx)
+    .eval_scalar(arg_li, host)
     .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })
 }
 
@@ -633,7 +610,8 @@ fn as_text(value: OwnedDatum) -> String {
 fn as_bytea(value: OwnedDatum) -> Vec<u8> {
   match value {
     OwnedDatum::Bytea(bytes) => bytes.to_vec(),
-    other => panic!("expected bytea datum, got {other:?}"),
+    OwnedDatum::Uuid(uuid) => uuid.as_bytes().to_vec(),
+    other => panic!("expected bytea/uuid datum, got {other:?}"),
   }
 }
 
@@ -942,8 +920,7 @@ fn isn_contrib_live_guc_ereport_and_int8_storage() -> TestResult {
   assert_eq!(abi_sqlstate(err.as_ref()), "22P02");
 
   {
-    let mut ctx = CallCtx { host: &mut host };
-    ctx
+    host
       .set_guc("isn.weak", "on")
       .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
   }
@@ -1034,13 +1011,12 @@ fn earthdistance_contrib_live_point_and_math() -> TestResult {
       &mut host.registry,
     )
     .map_err(|err| -> Box<dyn StdError> { Box::new(err) })?;
-  let mut ctx = CallCtx { host: &mut host };
   let same = geo
-    .eval_scalar(&[text("(0,0)"), text("(0,0)")], &mut ctx)
+    .eval_scalar(&[text("(0,0)"), text("(0,0)")], &mut host)
     .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
   assert_eq!(same, OwnedDatum::Float8(0.0));
   let one_degree = geo
-    .eval_scalar(&[text("(0,0)"), text("(0,1)")], &mut ctx)
+    .eval_scalar(&[text("(0,0)"), text("(0,1)")], &mut host)
     .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
   let OwnedDatum::Float8(miles) = one_degree else {
     panic!("geo_distance must return float8");
@@ -1088,7 +1064,6 @@ fn btree_gin_contrib_live_operator_classes_and_consistency() -> TestResult {
       &mut host.registry,
     )
     .map_err(|err| -> Box<dyn StdError> { Box::new(err) })?;
-  let mut ctx = CallCtx { host: &mut host };
   let recheck = consistent
     .eval_scalar(
       &[
@@ -1099,7 +1074,7 @@ fn btree_gin_contrib_live_operator_classes_and_consistency() -> TestResult {
         text(""),
         text(""),
       ],
-      &mut ctx,
+      &mut host,
     )
     .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
   assert!(as_bool(recheck));
@@ -1148,9 +1123,8 @@ fn pg_stat_statements_contrib_live_load_guc_and_preload_error() -> TestResult {
       &mut host.registry,
     )
     .map_err(|err| -> Box<dyn StdError> { Box::new(err) })?;
-  let mut ctx = CallCtx { host: &mut host };
   let err = reset
-    .eval_scalar(&[], &mut ctx)
+    .eval_scalar(&[], &mut host)
     .map_err(AbiError::from)
     .expect_err("pg_stat_statements must reject calls without shared preload");
   assert_eq!(abi_sqlstate(&err), "55000");
@@ -1179,9 +1153,8 @@ fn pg_stat_statements_contrib_live_load_guc_and_preload_error() -> TestResult {
       &mut host.registry,
     )
     .map_err(|err| -> Box<dyn StdError> { Box::new(err) })?;
-  let mut ctx = CallCtx { host: &mut host };
   let srf_err = stats
-    .eval_set(&[OwnedDatum::Bool(true)], &mut ctx)
+    .eval_set(&[OwnedDatum::Bool(true)], &mut host)
     .map_err(AbiError::from)
     .expect_err("pg_stat_statements SRF must reject calls without shared preload");
   assert_eq!(abi_sqlstate(&srf_err), "55000");
@@ -1219,6 +1192,9 @@ CREATE FUNCTION c_memctx_roundtrip(int4) RETURNS int4 AS 'MODULE_PATHNAME', 'mem
   )?;
 
   let mut host = ContribHost::new(&dir.path);
+  if let Some(fixture_dir) = fixture.parent() {
+    host.abi.add_search_dir(fixture_dir);
+  }
   let installed = install(&mut host, &dir.path, "c_ext_fixture")?;
   assert_eq!(installed.version, "1.0");
   assert_eq!(
@@ -1252,8 +1228,7 @@ CREATE FUNCTION c_memctx_roundtrip(int4) RETURNS int4 AS 'MODULE_PATHNAME', 'mem
     OwnedDatum::Int4(70)
   );
   {
-    let mut ctx = CallCtx { host: &mut host };
-    ctx
+    host
       .set_guc("c_ext_fixture.multiplier", "3")
       .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
   }
@@ -1268,9 +1243,8 @@ CREATE FUNCTION c_memctx_roundtrip(int4) RETURNS int4 AS 'MODULE_PATHNAME', 'mem
   );
 
   let srf = host.func("c_gen_squares", 1);
-  let mut ctx = CallCtx { host: &mut host };
   let square_row_li = srf
-    .eval_set(&[OwnedDatum::Int4(4)], &mut ctx)
+    .eval_set(&[OwnedDatum::Int4(4)], &mut host)
     .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
   assert_eq!(
     square_row_li,
@@ -1283,9 +1257,8 @@ CREATE FUNCTION c_memctx_roundtrip(int4) RETURNS int4 AS 'MODULE_PATHNAME', 'mem
   );
 
   let spi = host.func("c_spi_eval_int", 1);
-  let mut ctx = CallCtx { host: &mut host };
   let count = spi
-    .eval_scalar(&[text("SELECT count(*) FROM items")], &mut ctx)
+    .eval_scalar(&[text("SELECT count(*) FROM items")], &mut host)
     .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
   assert_eq!(count, OwnedDatum::Int4(3));
   assert!(
@@ -1297,9 +1270,8 @@ CREATE FUNCTION c_memctx_roundtrip(int4) RETURNS int4 AS 'MODULE_PATHNAME', 'mem
   );
 
   let memctx = host.func("c_memctx_roundtrip", 1);
-  let mut ctx = CallCtx { host: &mut host };
   let ok = memctx
-    .eval_scalar(&[OwnedDatum::Int4(256)], &mut ctx)
+    .eval_scalar(&[OwnedDatum::Int4(256)], &mut host)
     .map_err(|err| -> Box<dyn StdError> { Box::new(AbiError::from(err)) })?;
   assert_eq!(ok, OwnedDatum::Int4(1));
   Ok(())

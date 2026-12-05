@@ -6,7 +6,7 @@
 //! the expression without knowing about aggregates, windows or subqueries.
 
 use core::{cell::RefCell, fmt, future::Future, str::FromStr};
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{Datum, OwnedDatum, PgNumeric, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlType};
 use anydb_expr::{
@@ -14,7 +14,7 @@ use anydb_expr::{
 };
 use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
 use anydb_plugin_spi::{
-  PluginCallCtx, PluginFuncDef, PluginRegistry, PluginSqlResult, Result as PluginResult, plugin_err,
+  PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult, Result as PluginResult, plugin_err,
 };
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use bigdecimal::BigDecimal;
@@ -297,14 +297,14 @@ struct ExecPluginCallCtx<'a, P: SysViewHostSpi> {
   host: &'a SysEvalHost<P>,
 }
 
-impl<P: SysViewHostSpi> PluginCallCtx for ExecPluginCallCtx<'_, P> {
-  fn get_guc(&self, name: &str) -> Option<String> {
+impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
+  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
     if let Some(reg) = &self.host.plugin_reg
       && let Some(val) = reg.borrow().get_guc(name)
     {
-      return Some(val.to_owned());
+      return Some(Cow::Owned(val.to_owned()));
     }
-    self.host.setting(name)
+    self.host.setting(name).map(Cow::Owned)
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
@@ -321,10 +321,10 @@ impl<P: SysViewHostSpi> PluginCallCtx for ExecPluginCallCtx<'_, P> {
     &mut self,
     sql: &str,
     read_only: bool,
-    max_rows: u64,
+    max_row: u64,
   ) -> PluginResult<PluginSqlResult> {
     match &self.host.spi_cb {
-      Some(cb) => cb(sql, read_only, max_rows),
+      Some(cb) => cb(sql, read_only, max_row),
       None => Err(plugin_err(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         "SPI SQL execution requires an active SQL session host",

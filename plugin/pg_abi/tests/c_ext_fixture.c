@@ -83,14 +83,15 @@ typedef struct {
   uint64_t call_cntr;
   uint64_t max_calls;
   void *user_fctx;
+  void *attinmeta;
   void *multi_call_memory_ctx;
   void *tuple_desc;
-  void *slot;
 } FuncCallContext;
 
 typedef struct {
   void *tupdesc;
   void **vals;
+  uint64_t numvals;
 } SPITupleTable;
 
 /* Imported from anydb_pg_abi host binary via -Wl,--export-dynamic. */
@@ -100,7 +101,11 @@ extern void *text_to_cstring(const void *t);
 extern void *cstring_to_text_with_len(const char *s, int len);
 extern void initStringInfo(StringInfo str);
 extern void appendStringInfo(StringInfo str, const char *fmt, ...);
-extern void *construct_array_builtin(Datum *elems, bool *nulls, int nelems, Oid elmtype);
+extern void *construct_array_builtin(Datum *elems, int nelems, Oid elmtype);
+extern void *construct_md_array(
+  Datum *elems, bool *nulls, int ndims, int *dims, int *lbs,
+  Oid elmtype, int elmlen, bool elmbyval, char elmalign
+);
 extern void deconstruct_array_builtin(void *array, Oid elmtype, Datum **elemsp, bool **nullsp, int *nelemsp);
 extern bool errstart(int elevel, const char *domain);
 extern int errcode(int sqlerrcode);
@@ -209,14 +214,14 @@ EXPORT_V1(make_int4_array)
 Datum make_int4_array(FunctionCallInfo fcinfo) {
   int32_t count = (int32_t)fcinfo->args[0].value;
   if (count <= 0) {
-    return (Datum)construct_array_builtin(NULL, NULL, 0, INT4OID);
+    return (Datum)construct_array_builtin(NULL, 0, INT4OID);
   }
   Datum *elems = (Datum *)palloc(sizeof(Datum) * (size_t)count);
   bool *nulls = (bool *)palloc0(sizeof(bool) * (size_t)count);
   for (int32_t i = 0; i < count; i++) {
     elems[i] = (Datum)(int64_t)((i + 1) * 10);
   }
-  return (Datum)construct_array_builtin(elems, nulls, count, INT4OID);
+  return (Datum)construct_array_builtin(elems, count, INT4OID);
 }
 
 EXPORT_V1(fail_with_code)

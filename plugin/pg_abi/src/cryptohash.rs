@@ -392,10 +392,16 @@ pub unsafe extern "C" fn pg_cryptohash_final(ctx: *mut c_void, dest: *mut u8, le
     return -1;
   }
   // SAFETY: Caller guarantees a live handle from `pg_cryptohash_create`.
-  let digest = unsafe { &mut *ctx.cast::<HashCtx>() }.finish();
-  let copy_len = len.min(digest.len());
-  // SAFETY: `dest` references `len >= copy_len` writable bytes.
-  unsafe { copy_nonoverlapping(digest.as_ptr(), dest, copy_len) };
+  let handle = unsafe { &mut *ctx.cast::<HashCtx>() };
+  // PostgreSQL checks the destination size before finalizing; short buffers return -1 without
+  // writing and oversize buffers receive exactly `digest_size` bytes (no trailing zero padding).
+  let digest_size = if handle.kind == PG_SHA1 { 20 } else { 16 };
+  if len < digest_size {
+    return -1;
+  }
+  let digest = handle.finish();
+  // SAFETY: `dest` references `len >= digest_size` writable bytes.
+  unsafe { copy_nonoverlapping(digest.as_ptr(), dest, digest_size) };
   0
 }
 

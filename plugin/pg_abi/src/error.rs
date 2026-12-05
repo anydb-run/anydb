@@ -16,7 +16,7 @@ pub type Result<T> = StdResult<T, AbiError>;
 #[derive(Debug, Error)]
 pub enum AbiError {
   /// Filesystem read/lookup error.
-  #[error("extension I/O error: {0}")]
+  #[error(transparent)]
   Io(#[from] io::Error),
 
   /// Malformed `.control` or install `.sql` file.

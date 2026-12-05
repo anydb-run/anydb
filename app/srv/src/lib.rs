@@ -21,7 +21,7 @@ pub mod server;
 #[cfg(feature = "pg")]
 pub use admin::{CoreStatReport, MetricsSnapshot, route, route_with_health};
 pub use anydb_plugin_spi::{
-  PgPlugin, PluginCallCtx, PluginFuncDef, PluginGucDef, PluginManifest, PluginOpDef, PluginSet,
+  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginManifest, PluginOpDef, PluginSet,
   PluginTypeDef, PluginVolatility, Result as PluginResult, plugin_err,
 };
 pub use app::ServerApp;

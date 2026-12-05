@@ -1,4 +1,7 @@
-//! Unified Cargo feature hub re-exporting enabled built-in `plugin/*` extensions and `PgPlugin` SPI.
+//! Unified Cargo feature hub re-exporting enabled built-in `plugin/*` extensions.
+//!
+//! Consumers import SPI types directly from [`anydb_plugin_spi`]; this crate only
+//! maps Cargo features onto the compiled-in built-in extension providers.
 
 #[cfg(feature = "pg_abi")]
 pub use anydb_pg_abi as pg_abi;
@@ -8,11 +11,7 @@ pub use anydb_plugin_crypto::PgCryptoPlugin;
 pub use anydb_plugin_crypto::UuidOsspPlugin;
 #[cfg(feature = "hstore")]
 pub use anydb_plugin_hstore::HstorePlugin;
-pub use anydb_plugin_spi::{
-  self as spi, AvailableExtension, InstalledExtension, PgPlugin, PluginCallCtx, PluginFuncDef,
-  PluginGucDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginRegistry, PluginSet,
-  PluginSqlHost, PluginSqlResult, PluginSqlRow, PluginTypeDef, PluginVolatility,
-};
+use anydb_plugin_spi::PluginSet;
 #[cfg(feature = "citext")]
 pub use anydb_plugin_text::CitextPlugin;
 #[cfg(feature = "fuzzystrmatch")]
@@ -52,37 +51,4 @@ pub fn builtin_plugin_set() -> PluginSet {
   let set = set.with_plugin(HstorePlugin);
 
   set.with_native_abi(cfg!(feature = "pg_abi"))
-}
-
-/// Registers every enabled built-in extension directly into an existing [`PluginRegistry`].
-pub fn register_enabled_builtins(registry: &mut PluginRegistry) {
-  let _ = builtin_plugin_set().populate(registry);
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn hub_populates_enabled_builtins() {
-    let mut reg = PluginRegistry::new();
-    register_enabled_builtins(&mut reg);
-
-    #[cfg(feature = "pg_trgm")]
-    assert!(reg.has_builtin("pg_trgm"));
-    #[cfg(feature = "pgcrypto")]
-    assert!(reg.has_builtin("pgcrypto"));
-    #[cfg(feature = "uuid_ossp")]
-    assert!(reg.has_builtin("uuid-ossp"));
-    #[cfg(feature = "citext")]
-    assert!(reg.has_builtin("citext"));
-    #[cfg(feature = "unaccent")]
-    assert!(reg.has_builtin("unaccent"));
-    #[cfg(feature = "fuzzystrmatch")]
-    assert!(reg.has_builtin("fuzzystrmatch"));
-    #[cfg(feature = "pgvector")]
-    assert!(reg.has_builtin("vector"));
-    #[cfg(feature = "hstore")]
-    assert!(reg.has_builtin("hstore"));
-  }
 }

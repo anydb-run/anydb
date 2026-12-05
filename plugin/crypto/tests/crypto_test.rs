@@ -1,0 +1,487 @@
+//! Integration tests for the feature-gated `pgcrypto` and `uuid-ossp` plugins.
+
+#![cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
+
+use std::rc::Rc;
+
+use anydb_base::OwnedDatum;
+use anydb_plugin_crypto::{PgCryptoPlugin, UuidOsspPlugin};
+use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginFuncHandler, PluginRegistry, Result};
+use uuid::Uuid;
+
+fn registry<P: PgPlugin + 'static>(plugin: P, name: &str) -> PluginRegistry {
+  let mut registry = PluginRegistry::new();
+  registry.register_builtin(Rc::new(plugin));
+  registry
+    .install_builtin(name, None, None, false, false)
+    .unwrap();
+  registry
+}
+
+fn eval(
+  registry: &PluginRegistry,
+  name: &str,
+  arg_li: &[OwnedDatum],
+  host: &mut LocalPluginCallCtx<'_>,
+) -> Result<OwnedDatum> {
+  registry
+    .resolve_func(name, arg_li.len())
+    .expect("function is registered with this arity")
+    .eval_scalar(arg_li, host)
+}
+
+fn text(value: &str) -> OwnedDatum {
+  OwnedDatum::Text(value.into())
+}
+
+fn raw(value: &[u8]) -> OwnedDatum {
+  OwnedDatum::Bytea(value.to_vec().into())
+}
+
+fn as_raw(datum: OwnedDatum) -> Vec<u8> {
+  match datum {
+    OwnedDatum::Bytea(value) => value.as_slice().to_vec(),
+    other => panic!("expected bytea, got {other:?}"),
+  }
+}
+
+fn hex(value: &[u8]) -> String {
+  let mut out = String::with_capacity(value.len() * 2);
+  for byte in value {
+    out.push(char::from_digit(u32::from(byte >> 4), 16).unwrap());
+    out.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap());
+  }
+  out
+}
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn digest_accepts_text_then_bytea_and_known_vector() {
+  let registry = registry(PgCryptoPlugin, "pgcrypto");
+  let mut host = LocalPluginCallCtx::default();
+
+  let sha256 = as_raw(
+    eval(
+      &registry,
+      "digest",
+      &[text("abc"), text("sha256")],
+      &mut host,
+    )
+    .unwrap(),
+  );
+  assert_eq!(
+    hex(&sha256),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  );
+
+  let sha1 = as_raw(eval(&registry, "digest", &[text("abc"), text("sha1")], &mut host).unwrap());
+  assert_eq!(hex(&sha1), "a9993e364706816aba3e25717850c26c9cd0d89d");
+
+  let md5 = as_raw(eval(&registry, "digest", &[text("abc"), text("md5")], &mut host).unwrap());
+  assert_eq!(hex(&md5), "900150983cd24fb0d6963f7d28e17f72");
+
+  let bytea_digest = as_raw(
+    eval(
+      &registry,
+      "digest",
+      &[raw(&[1, 2, 3]), text("sha256")],
+      &mut host,
+    )
+    .unwrap(),
+  );
+  assert_eq!(bytea_digest.len(), 32);
+}
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn hmac_accepts_text_and_bytea_input() {
+  let registry = registry(PgCryptoPlugin, "pgcrypto");
+  let mut host = LocalPluginCallCtx::default();
+
+  let from_text = as_raw(
+    eval(
+      &registry,
+      "hmac",
+      &[text("data"), text("key"), text("sha256")],
+      &mut host,
+    )
+    .unwrap(),
+  );
+  let from_bytea = as_raw(
+    eval(
+      &registry,
+      "hmac",
+      &[raw(b"data"), raw(b"key"), text("sha256")],
+      &mut host,
+    )
+    .unwrap(),
+  );
+  assert_eq!(from_text, from_bytea);
+  assert_eq!(from_text.len(), 32);
+
+  let sha1 = as_raw(
+    eval(
+      &registry,
+      "hmac",
+      &[raw(b"data"), raw(b"key"), text("sha1")],
+      &mut host,
+    )
+    .unwrap(),
+  );
+  assert_eq!(sha1.len(), 20);
+}
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn gen_random_bytes_enforces_postgres_range() {
+  let registry = registry(PgCryptoPlugin, "pgcrypto");
+  let mut host = LocalPluginCallCtx::default();
+
+  let one = as_raw(
+    eval(
+      &registry,
+      "gen_random_bytes",
+      &[OwnedDatum::Int4(1)],
+      &mut host,
+    )
+    .unwrap(),
+  );
+  assert_eq!(one.len(), 1);
+  assert!(
+    eval(
+      &registry,
+      "gen_random_bytes",
+      &[OwnedDatum::Int4(0)],
+      &mut host
+    )
+    .is_err()
+  );
+  assert!(
+    eval(
+      &registry,
+      "gen_random_bytes",
+      &[OwnedDatum::Int4(1025)],
+      &mut host
+    )
+    .is_err()
+  );
+}
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn bcrypt_salt_is_unique_and_round_trip() {
+  let registry = registry(PgCryptoPlugin, "pgcrypto");
+  let mut host = LocalPluginCallCtx::default();
+
+  let salt_a = eval(&registry, "gen_salt", &[text("bf")], &mut host).unwrap();
+  let salt_b = eval(&registry, "gen_salt", &[text("bf")], &mut host).unwrap();
+  assert_ne!(salt_a, salt_b);
+
+  let hash_a = eval(
+    &registry,
+    "crypt",
+    &[text("same-password"), salt_a],
+    &mut host,
+  )
+  .unwrap();
+  let hash_b = eval(
+    &registry,
+    "crypt",
+    &[text("same-password"), salt_b],
+    &mut host,
+  )
+  .unwrap();
+  assert_ne!(hash_a, hash_b, "bcrypt salts must not be truncated");
+
+  let OwnedDatum::Text(encoded) = &hash_a else {
+    panic!("expected text hash");
+  };
+  assert!(encoded.starts_with("$2b$06$"));
+  assert_eq!(encoded.len(), 60);
+  let verified = eval(
+    &registry,
+    "crypt",
+    &[text("same-password"), hash_a.clone()],
+    &mut host,
+  )
+  .unwrap();
+  assert_eq!(verified, hash_a);
+}
+
+type CryptCase<'a> = (&'a str, Option<i32>, &'a str);
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn crypt_algorithm_round_trip() {
+  let registry = registry(PgCryptoPlugin, "pgcrypto");
+  let mut host = LocalPluginCallCtx::default();
+
+  let case_li: [CryptCase<'_>; 5] = [
+    ("md5", None, "$1$"),
+    ("sha256crypt", Some(1000), "$5$rounds=1000$"),
+    ("sha512crypt", None, "$6$"),
+    ("des", None, ""),
+    ("xdes", None, "_"),
+  ];
+  for (algorithm, rounds, prefix) in case_li {
+    let salt = match rounds {
+      Some(rounds) => eval(
+        &registry,
+        "gen_salt",
+        &[text(algorithm), OwnedDatum::Int4(rounds)],
+        &mut host,
+      ),
+      None => eval(&registry, "gen_salt", &[text(algorithm)], &mut host),
+    }
+    .unwrap();
+    let OwnedDatum::Text(salt_text) = &salt else {
+      panic!("expected text salt");
+    };
+    assert!(salt_text.starts_with(prefix), "{algorithm}: {salt_text}");
+    let hashed = eval(
+      &registry,
+      "crypt",
+      &[text("secret"), salt.clone()],
+      &mut host,
+    )
+    .unwrap();
+    let verified = eval(
+      &registry,
+      "crypt",
+      &[text("secret"), hashed.clone()],
+      &mut host,
+    )
+    .unwrap();
+    assert_eq!(hashed, verified, "{algorithm} must verify its own hash");
+    assert_ne!(
+      eval(&registry, "crypt", &[text("wrong"), hashed], &mut host).unwrap(),
+      verified,
+      "{algorithm} must reject a wrong password"
+    );
+  }
+}
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn gen_salt_and_crypt_reject_invalid_input() {
+  let registry = registry(PgCryptoPlugin, "pgcrypto");
+  let mut host = LocalPluginCallCtx::default();
+
+  assert!(eval(&registry, "gen_salt", &[text("nope")], &mut host).is_err());
+  assert!(
+    eval(
+      &registry,
+      "gen_salt",
+      &[text("bf"), OwnedDatum::Int4(3)],
+      &mut host
+    )
+    .is_err()
+  );
+  assert!(
+    eval(
+      &registry,
+      "gen_salt",
+      &[text("sha256crypt"), OwnedDatum::Int4(999)],
+      &mut host
+    )
+    .is_err()
+  );
+  assert!(
+    eval(
+      &registry,
+      "crypt",
+      &[text("pw"), text("$9$unsupported")],
+      &mut host
+    )
+    .is_err()
+  );
+}
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn pgp_round_trip_text_and_bytea_and_reject_tampering() {
+  let registry = registry(PgCryptoPlugin, "pgcrypto");
+  let mut host = LocalPluginCallCtx::default();
+
+  let encrypted = eval(
+    &registry,
+    "pgp_sym_encrypt",
+    &[
+      text("hello pgcrypto"),
+      text("pass"),
+      text("cipher-algo=aes256"),
+    ],
+    &mut host,
+  )
+  .unwrap();
+  let decrypted = eval(
+    &registry,
+    "pgp_sym_decrypt",
+    &[encrypted.clone(), text("pass")],
+    &mut host,
+  )
+  .unwrap();
+  assert_eq!(decrypted, text("hello pgcrypto"));
+
+  let mut blob = as_raw(encrypted);
+  let last = blob.len() - 1;
+  blob[last] ^= 0x01;
+  assert!(
+    eval(
+      &registry,
+      "pgp_sym_decrypt",
+      &[raw(&blob), text("pass")],
+      &mut host
+    )
+    .is_err()
+  );
+
+  let plain_raw = [0_u8, 1, 2, 250, 255];
+  let encrypted_raw = eval(
+    &registry,
+    "pgp_sym_encrypt_bytea",
+    &[raw(&plain_raw), text("pass")],
+    &mut host,
+  )
+  .unwrap();
+  let decrypted_raw = eval(
+    &registry,
+    "pgp_sym_decrypt_bytea",
+    &[encrypted_raw, text("pass")],
+    &mut host,
+  )
+  .unwrap();
+  assert_eq!(as_raw(decrypted_raw), plain_raw);
+  assert!(
+    eval(
+      &registry,
+      "pgp_sym_decrypt",
+      &[raw(&blob), text("wrong-pass")],
+      &mut host
+    )
+    .is_err()
+  );
+}
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn handler_validates_arity_without_panicking() {
+  let plugin = PgCryptoPlugin;
+  let mut host = LocalPluginCallCtx::default();
+  for name in ["digest", "crypt", "gen_random_bytes"] {
+    let def = plugin
+      .func_li()
+      .into_iter()
+      .find(|def| def.name == name)
+      .expect("function registered");
+    let PluginFuncHandler::ScalarPtr(handler) = def.handler else {
+      panic!("{name} must use a bare function pointer");
+    };
+    assert!(handler(&[], &mut host).is_err(), "{name} accepted no args");
+  }
+}
+
+#[cfg(feature = "uuid_ossp")]
+#[test]
+fn uuid_v1_and_v1mc_are_rfc4122_version_1() {
+  let registry = registry(UuidOsspPlugin, "uuid-ossp");
+  let mut host = LocalPluginCallCtx::default();
+
+  let first = eval(&registry, "uuid_generate_v1", &[], &mut host).unwrap();
+  let second = eval(&registry, "uuid_generate_v1", &[], &mut host).unwrap();
+  let OwnedDatum::Uuid(first) = first else {
+    panic!("expected uuid");
+  };
+  let OwnedDatum::Uuid(second) = second else {
+    panic!("expected uuid");
+  };
+  assert_eq!(first.get_version_num(), 1);
+  assert_eq!(second.get_version_num(), 1);
+  assert_eq!(first.get_variant(), uuid::Variant::RFC4122);
+  assert_ne!(first, second);
+  assert_eq!(first.as_bytes()[10] & 0x01, 0x01);
+
+  let timestamp = |uuid: &Uuid| -> u64 {
+    let raw = uuid.as_bytes();
+    let time_low = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let time_mid = u32::from(u16::from_be_bytes([raw[4], raw[5]]));
+    let time_hi = u32::from(u16::from_be_bytes([raw[6], raw[7]]) & 0x0fff);
+    (u64::from(time_hi) << 48) | (u64::from(time_mid) << 32) | u64::from(time_low)
+  };
+  assert!(
+    timestamp(&second) > timestamp(&first),
+    "first={} second={}",
+    timestamp(&first),
+    timestamp(&second)
+  );
+
+  let mc = eval(&registry, "uuid_generate_v1mc", &[], &mut host).unwrap();
+  let OwnedDatum::Uuid(mc) = mc else {
+    panic!("expected uuid");
+  };
+  assert_eq!(mc.get_version_num(), 1);
+  assert_eq!(mc.as_bytes()[10] & 0x03, 0x03);
+}
+
+#[cfg(feature = "uuid_ossp")]
+#[test]
+fn uuid_v3_and_v5_match_rfc4122() {
+  let registry = registry(UuidOsspPlugin, "uuid-ossp");
+  let mut host = LocalPluginCallCtx::default();
+
+  let v3 = eval(
+    &registry,
+    "uuid_generate_v3",
+    &[
+      OwnedDatum::Uuid(Uuid::NAMESPACE_DNS),
+      text("www.example.com"),
+    ],
+    &mut host,
+  )
+  .unwrap();
+  assert_eq!(
+    v3,
+    OwnedDatum::Uuid(Uuid::parse_str("5df41881-3aed-3515-88a7-2f4a814cf09e").unwrap())
+  );
+
+  let v5 = eval(
+    &registry,
+    "uuid_generate_v5",
+    &[OwnedDatum::Uuid(Uuid::NAMESPACE_DNS), text("example.com")],
+    &mut host,
+  )
+  .unwrap();
+  assert_eq!(
+    v5,
+    OwnedDatum::Uuid(Uuid::parse_str("cfbff0d1-9375-5685-968c-48ce8b15ae17").unwrap())
+  );
+}
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn gen_random_uuid_is_version_4() {
+  let registry = registry(PgCryptoPlugin, "pgcrypto");
+  let mut host = LocalPluginCallCtx::default();
+  let value = eval(&registry, "gen_random_uuid", &[], &mut host).unwrap();
+  let OwnedDatum::Uuid(value) = value else {
+    panic!("expected uuid");
+  };
+  assert_eq!(value.get_version_num(), 4);
+}
+
+#[cfg(feature = "pgcrypto")]
+#[test]
+fn uuid_and_pgcrypto_plugin_are_usable_together() {
+  let mut registry = PluginRegistry::new();
+  registry.register_builtin(Rc::new(PgCryptoPlugin));
+  registry.register_builtin(Rc::new(UuidOsspPlugin));
+  registry
+    .install_builtin("pgcrypto", None, None, false, false)
+    .unwrap();
+  registry
+    .install_builtin("uuid-ossp", None, None, false, false)
+    .unwrap();
+  let _host = LocalPluginCallCtx::default();
+  assert!(registry.resolve_func("digest", 2).is_some());
+  assert!(registry.resolve_func("uuid_generate_v5", 2).is_some());
+}

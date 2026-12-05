@@ -324,8 +324,12 @@ impl EmbedPluginHost {
             comment: ext.comment.clone(),
             from_native_abi: true,
             func_name_li: Vec::new(),
+            func_sig_li: Vec::new(),
             type_name_li: Vec::new(),
-            op_key_li: Vec::new(),
+            op_def_li: Vec::new(),
+            guc_name_li: Vec::new(),
+            index_am_li: Vec::new(),
+            require_li: Vec::new(),
           });
         }
       } else if registry.has_builtin(&ext.name) {
