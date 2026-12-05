@@ -10,7 +10,7 @@ use std::rc::Rc;
 use anydb_base::{Datum, JsonbRef, OwnedDatum, SqlType};
 use anydb_expr::ExprId;
 use anydb_plan::PlanIr;
-use anydb_sql_dialect::{NoopSysViewProvider, SqlDialect};
+use anydb_sql_dialect::SqlDialect;
 use bigdecimal::BigDecimal;
 use jiff::Timestamp;
 
@@ -18,8 +18,8 @@ use crate::{
   context::ExecContext,
   error::{Error, Result},
   eval::{
-    EvalEnv, EvalInput, EvalScratch, LaneOverride, SlotValue, SysViewHostSpi, eval_expr_offset_env,
-    eval_expr_with_cols_env, eval_expr_with_lane, eval_expr_with_offset_env,
+    EvalEnv, EvalInput, EvalScratch, LaneOverride, NoSysViewProvider, SlotValue, SysViewHostSpi,
+    eval_expr_offset_env, eval_expr_with_cols_env, eval_expr_with_lane, eval_expr_with_offset_env,
   },
   runtime_filter::canonical_encode,
 };
@@ -131,7 +131,7 @@ impl ScalarExpr {
 
   /// Evaluates the expression against one row under PostgreSQL semantics.
   pub fn eval(&self, row: &[OwnedDatum]) -> Result<OwnedDatum> {
-    self.eval_at_offset(row, 0, EvalEnv::<NoopSysViewProvider>::pg())
+    self.eval_at_offset(row, 0, EvalEnv::<NoSysViewProvider>::pg())
   }
 
   /// Evaluates the expression against one row using the statement context.
@@ -157,7 +157,7 @@ impl ScalarExpr {
     row: &'a [OwnedDatum],
     col_li: &'a [Datum<'a>],
   ) -> Result<OwnedDatum> {
-    self.eval_with_cols_env(row, col_li, EvalEnv::<NoopSysViewProvider>::pg())
+    self.eval_with_cols_env(row, col_li, EvalEnv::<NoSysViewProvider>::pg())
   }
 
   /// Evaluates reusing a column view under an explicit environment.
@@ -385,7 +385,7 @@ impl Predicate {
 
   /// Evaluates the predicate with SQL three-valued logic.
   pub fn test(&self, row: &[OwnedDatum]) -> Result<Option<bool>> {
-    self.test_env(row, EvalEnv::<NoopSysViewProvider>::pg())
+    self.test_env(row, EvalEnv::<NoSysViewProvider>::pg())
   }
 
   /// Evaluates the predicate under `ctx`.

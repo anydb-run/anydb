@@ -12,7 +12,10 @@ use core::{
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{ColId, OwnedDatum, PgArray, PgArrayBuilder, PgNumeric, SqlType, TableId};
+use anydb_base::{
+  ColId, LockStrength as ParserLockStrength, LockStrength as StoreLockStrength, LockWait,
+  OwnedDatum, PgArray, PgArrayBuilder, PgNumeric, SqlType, TableId,
+};
 use anydb_catalog::{ColumnMeta, ConstraintKind, GeneratedKind, TableMeta};
 use anydb_exec::{
   DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, copy_to_text_row_li,
@@ -21,9 +24,7 @@ use anydb_exec::{
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId};
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row as IndexRow};
-use anydb_parser::{
-  CopyOption, CopyValue, LockStrength as ParserLockStrength, MergeMatch, Node, Stmt, parse,
-};
+use anydb_parser::{CopyOption, CopyValue, MergeMatch, Node, Stmt, parse};
 use anydb_partition::PartValue;
 use anydb_pg_err::{
   PgDiag, PgErr, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -40,7 +41,7 @@ use anydb_plan::{
   UpdateNode,
 };
 use anydb_sql_dialect::PgDialect;
-use anydb_store::{LockStrength as StoreLockStrength, LockWaitPolicy, SqlTxn, TableStore};
+use anydb_store::{SqlTxn, TableStore};
 use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
@@ -445,6 +446,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         host,
         capture: None,
       })
+      .await
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
@@ -526,6 +528,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           target_col_li: &target_col_li,
           host,
         })
+        .await
         .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
       match before_act.action {
         Action::Skip => continue,
@@ -635,11 +638,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           if let Some(strength) = lock_mode {
             let key_li = [target_store.row_key(&existing_handle)];
             txn
-              .lock_key_li(
-                &key_li,
-                store_lock_strength(*strength),
-                LockWaitPolicy::Wait,
-              )
+              .lock_key_li(&key_li, store_lock_strength(*strength), LockWait::Block)
               .await
               .map_err(store_diag)?;
           }
@@ -680,11 +679,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
             );
           }
           txn
-            .lock_key_li(
-              &[conflict_key],
-              StoreLockStrength::Update,
-              LockWaitPolicy::Wait,
-            )
+            .lock_key_li(&[conflict_key], StoreLockStrength::Update, LockWait::Block)
             .await
             .map_err(store_diag)?;
           let upd_assign_li = assignment_li(plan_ref, set_li.clone())?;
@@ -722,6 +717,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
                 target_col_li: &upd_col_li,
                 host,
               })
+              .await
               .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
             match before_upd.action {
               Action::Skip => continue,
@@ -806,6 +802,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
               Some(old_parent_img.clone()),
               Some(img.clone()),
             )
+            .await
             .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
             after_row_li.push(AfterRowPending {
               event: Event::Update,
@@ -891,7 +888,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       .lock_key_li(
         from_ref(&row_key_bytes),
         StoreLockStrength::Update,
-        LockWaitPolicy::Wait,
+        LockWait::Block,
       )
       .await
       .map_err(store_diag)?;
@@ -916,6 +913,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     }
     if has_triggers && let Some(img) = row_image {
       Tier2State::capture_transition_row(&mut capture, None, Some(img.clone()))
+        .await
         .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
       after_row_li.push(AfterRowPending {
         event: Event::Insert,
@@ -942,7 +940,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
   }
 
   if has_triggers && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(bridge, &table, &after_row_li, host, &mut capture)?;
+    flush_after_row_li(bridge, &table, &after_row_li, host, &mut capture).await?;
     bridge
       .engine
       .tier2
@@ -954,6 +952,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         host,
         capture: Some(&mut capture),
       })
+      .await
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   if let Some(host) = pl_host.as_mut() {
@@ -1188,14 +1187,14 @@ async fn lock_and_refresh_dml_row(
       .lock_key_li(
         from_ref(row_uid),
         StoreLockStrength::Update,
-        LockWaitPolicy::Wait,
+        LockWait::Block,
       )
       .await
       .map_err(store_diag)?;
     return Ok(Some((None, snap_val_li.to_vec(), snap_eval_row)));
   }
   let Some(fresh_raw) = txn
-    .get_for_update(row_uid, StoreLockStrength::Update, LockWaitPolicy::Wait)
+    .get_for_update(row_uid, StoreLockStrength::Update, LockWait::Block)
     .await
     .map_err(store_diag)?
   else {
@@ -1287,6 +1286,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         host,
         capture: None,
       })
+      .await
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
@@ -1441,6 +1441,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
             target_col_li: &target_col_li,
             host,
           })
+          .await
           .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
         match before_act.action {
           Action::Skip => continue,
@@ -1540,6 +1541,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       if has_triggers && let Some(img) = new_img {
         let old_img = to_row_image(&table, &value_li);
         Tier2State::capture_transition_row(&mut capture, Some(old_img.clone()), Some(img.clone()))
+          .await
           .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
         after_row_li.push(AfterRowPending {
           event: Event::Update,
@@ -1566,7 +1568,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
   }
 
   if has_triggers && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(bridge, &table, &after_row_li, host, &mut capture)?;
+    flush_after_row_li(bridge, &table, &after_row_li, host, &mut capture).await?;
     bridge
       .engine
       .tier2
@@ -1578,6 +1580,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         host,
         capture: Some(&mut capture),
       })
+      .await
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   if let Some(host) = pl_host.as_mut() {
@@ -1641,6 +1644,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         host,
         capture: None,
       })
+      .await
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
@@ -1741,6 +1745,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
               target_col_li: &[],
               host,
             })
+            .await
             .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
           if matches!(before_act.action, Action::Skip) {
             continue;
@@ -1763,6 +1768,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
       }
       if let Some(img) = old_img {
         Tier2State::capture_transition_row(&mut capture, Some(img.clone()), None)
+          .await
           .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
         after_row_li.push(AfterRowPending {
           event: Event::Delete,
@@ -1789,7 +1795,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
   }
 
   if has_triggers && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(bridge, &table, &after_row_li, host, &mut capture)?;
+    flush_after_row_li(bridge, &table, &after_row_li, host, &mut capture).await?;
     bridge
       .engine
       .tier2
@@ -1801,6 +1807,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         host,
         capture: Some(&mut capture),
       })
+      .await
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
     flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
   }
@@ -1907,7 +1914,7 @@ async fn run_merge(
             .lock_key_li(
               &[store.row_key(key)],
               StoreLockStrength::Update,
-              LockWaitPolicy::Wait,
+              LockWait::Block,
             )
             .await
             .map_err(store_diag)?;
@@ -1969,7 +1976,7 @@ async fn run_merge(
             .lock_key_li(
               &[store.row_key(key)],
               StoreLockStrength::Update,
-              LockWaitPolicy::Wait,
+              LockWait::Block,
             )
             .await
             .map_err(store_diag)?;
@@ -3475,7 +3482,7 @@ fn check_abort(abort: &hio_sync::AbortToken) -> PgResult<()> {
   }
 }
 
-fn flush_after_row_li(
+async fn flush_after_row_li(
   bridge: &BridgeCtx<'_>,
   table: &TableMeta,
   pending_li: &[AfterRowPending],
@@ -3496,6 +3503,7 @@ fn flush_after_row_li(
         host: pl_host,
         capture: Some(capture),
       })
+      .await
       .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   Ok(())

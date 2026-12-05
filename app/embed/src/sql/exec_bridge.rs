@@ -11,8 +11,9 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, JsonbDoc, JsonbRef, JsonbValRef, KeyBound, Oid, OwnedDatum, RoleScope,
-  ScopeId, SqlType, TableId, TenantId, TimeoutBudget,
+  ColId, DatabaseId, Datum, JsonbDoc, JsonbRef, JsonbValRef, KeyBound,
+  LockStrength as AstLockStrength, LockStrength as StoreLockStrength, LockWait as AstLockWait,
+  LockWait, Oid, OwnedDatum, RoleScope, ScopeId, SqlType, TableId, TenantId, TimeoutBudget,
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_exec::{
@@ -53,10 +54,8 @@ use anydb_plugin_spi::{
   PluginFuncDef, PluginRegistry, PluginSqlResult, PluginSqlRow, PluginVolatility, plugin_err,
 };
 use anydb_sql_dialect::{PgDialect, SqlDialect};
-use anydb_sql_ir::{
-  JoinKind as AstJoinKind, LockStrength as AstLockStrength, LockWait as AstLockWait, SortDir,
-};
-use anydb_store::{LockStrength as StoreLockStrength, LockWaitPolicy, SqlTxn, TableStore};
+use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
+use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::{
   AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, RoutineMeta,
   SessionAuth as AnyDbSysviewSessionAuth, SnapshotSource, SysContext, UsageCounter, UsageSnapshot,
@@ -1104,9 +1103,9 @@ fn make_leaf_fn(
               AstLockStrength::KeyShare => StoreLockStrength::KeyShare,
             };
             let policy = match spec.wait {
-              AstLockWait::Block => LockWaitPolicy::Wait,
-              AstLockWait::NoWait => LockWaitPolicy::NoWait,
-              AstLockWait::SkipLocked => LockWaitPolicy::SkipLocked,
+              AstLockWait::Block => LockWait::Block,
+              AstLockWait::NoWait => LockWait::NoWait,
+              AstLockWait::SkipLocked => LockWait::SkipLocked,
             };
             (strength, policy)
           });
@@ -1962,7 +1961,7 @@ struct PointGetSpec {
   out_ty: Vec<SqlType>,
   sys_col_li: Vec<SystemColumn>,
   residual: Option<Predicate>,
-  lock: Option<(StoreLockStrength, LockWaitPolicy)>,
+  lock: Option<(StoreLockStrength, LockWait)>,
 }
 
 /// Builds a [`PointGetExec`] boxed operator with optional residual filter and row locks.

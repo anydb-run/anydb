@@ -1,8 +1,10 @@
+use hipstr::LocalHipStr;
+
 use crate::{
   expr::{IrExpr, TypeName},
   ident::{Ident, ObjectName},
   shared::{NullOrder, SortDir},
-  stmt::SelectStmt,
+  stmt::QueryStmt,
 };
 
 /// Referential action of a foreign key.
@@ -32,12 +34,12 @@ pub struct ColumnDef {
   /// Optional default expression.
   pub default: Option<IrExpr>,
   /// Optional column comment.
-  pub comment: Option<String>,
+  pub comment: Option<LocalHipStr<'static>>,
 }
 
-/// One table-level constraint.
+/// Kind-specific payload of a table constraint.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TableConstraint {
+pub enum ConstraintKind {
   /// Primary key over one or more columns.
   PrimaryKey(Vec<Ident>),
   /// Unique constraint over one or more columns.
@@ -59,6 +61,15 @@ pub enum TableConstraint {
   Check(IrExpr),
 }
 
+/// One table-level constraint with an optional name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableConstraint {
+  /// Constraint name, when the statement declares one.
+  pub name: Option<Ident>,
+  /// Constraint payload.
+  pub kind: ConstraintKind,
+}
+
 /// Definition of a table created by `CREATE TABLE`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
@@ -77,8 +88,8 @@ pub struct IndexColumn {
   pub expr: IrExpr,
   /// Sort direction.
   pub direction: SortDir,
-  /// Optional null placement.
-  pub nulls: Option<NullOrder>,
+  /// Explicit or engine-default null placement.
+  pub null_order: NullOrder,
 }
 
 /// Definition of an index created by `CREATE INDEX`.
@@ -86,19 +97,21 @@ pub struct IndexColumn {
 pub struct IndexDef {
   /// Optional index name.
   pub name: Option<Ident>,
+  /// Indexed table.
+  pub table: ObjectName,
   /// Indexed columns.
   pub column_li: Vec<IndexColumn>,
   /// Whether the index enforces uniqueness.
   pub unique: bool,
   /// Optional access method such as `btree` or `gin`.
-  pub method: Option<String>,
+  pub method: Option<LocalHipStr<'static>>,
 }
 
 /// Definition of a view created by `CREATE VIEW`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewDef {
   /// View body.
-  pub query: Box<SelectStmt>,
+  pub query: Box<QueryStmt>,
   /// Optional output column names.
   pub column_li: Vec<Ident>,
   /// Whether `OR REPLACE` was present.
@@ -136,7 +149,7 @@ impl Default for SequenceDef {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlterTableAction {
   /// Add a column.
-  AddColumn(ColumnDef),
+  AddColumn(Box<ColumnDef>),
   /// Drop a column.
   DropColumn {
     /// Column name.
@@ -170,35 +183,135 @@ pub enum AlterTableAction {
     /// Column name.
     name: Ident,
   },
+  /// Add a table constraint.
+  AddConstraint(TableConstraint),
+  /// Drop a table constraint.
+  DropConstraint {
+    /// Constraint name.
+    name: Ident,
+    /// Whether `IF EXISTS` was present.
+    if_exists: bool,
+  },
+  /// Mark a column `NOT NULL`.
+  SetNotNull {
+    /// Column name.
+    name: Ident,
+  },
+  /// Drop `NOT NULL` from a column.
+  DropNotNull {
+    /// Column name.
+    name: Ident,
+  },
+  /// Rename the table itself.
+  RenameTable {
+    /// New table name.
+    to: ObjectName,
+  },
 }
 
 /// Kind-specific body of a DDL statement.
+///
+/// Flags live on the variants they apply to, so `CREATE ... CASCADE` or
+/// `DROP ... IF NOT EXISTS` are unrepresentable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DdlAction {
   /// `CREATE TABLE`.
-  CreateTable(Box<TableDef>),
+  CreateTable {
+    /// Table being created.
+    table: ObjectName,
+    /// Table definition.
+    def: Box<TableDef>,
+    /// Whether `IF NOT EXISTS` was present.
+    if_not_exists: bool,
+  },
   /// `ALTER TABLE`.
-  AlterTable(Vec<AlterTableAction>),
+  AlterTable {
+    /// Altered table.
+    table: ObjectName,
+    /// Actions in source order.
+    action_li: Vec<AlterTableAction>,
+  },
   /// `DROP TABLE`.
-  DropTable,
+  DropTable {
+    /// Tables being dropped.
+    table_li: Vec<ObjectName>,
+    /// Whether `IF EXISTS` was present.
+    if_exists: bool,
+    /// Whether `CASCADE` was present.
+    cascade: bool,
+  },
   /// `CREATE INDEX`.
-  CreateIndex(Box<IndexDef>),
+  CreateIndex {
+    /// Index definition carrying its table.
+    def: Box<IndexDef>,
+    /// Whether `IF NOT EXISTS` was present.
+    if_not_exists: bool,
+  },
   /// `DROP INDEX`.
-  DropIndex,
+  DropIndex {
+    /// Indexes being dropped.
+    index_li: Vec<ObjectName>,
+    /// Whether `IF EXISTS` was present.
+    if_exists: bool,
+    /// Whether `CASCADE` was present.
+    cascade: bool,
+  },
   /// `CREATE VIEW`.
-  CreateView(Box<ViewDef>),
+  CreateView {
+    /// View being created.
+    name: ObjectName,
+    /// View definition.
+    def: Box<ViewDef>,
+    /// Whether `IF NOT EXISTS` was present.
+    if_not_exists: bool,
+  },
   /// `DROP VIEW`.
-  DropView,
+  DropView {
+    /// Views being dropped.
+    view_li: Vec<ObjectName>,
+    /// Whether `IF EXISTS` was present.
+    if_exists: bool,
+    /// Whether `CASCADE` was present.
+    cascade: bool,
+  },
   /// `CREATE SCHEMA`.
-  CreateSchema,
+  CreateSchema {
+    /// Schema being created.
+    name: ObjectName,
+    /// Whether `IF NOT EXISTS` was present.
+    if_not_exists: bool,
+  },
   /// `DROP SCHEMA`.
-  DropSchema,
+  DropSchema {
+    /// Schema being dropped.
+    name: ObjectName,
+    /// Whether `IF EXISTS` was present.
+    if_exists: bool,
+    /// Whether `CASCADE` was present.
+    cascade: bool,
+  },
   /// `CREATE SEQUENCE`.
-  CreateSequence(Box<SequenceDef>),
+  CreateSequence {
+    /// Sequence being created.
+    name: ObjectName,
+    /// Sequence definition.
+    def: Box<SequenceDef>,
+    /// Whether `IF NOT EXISTS` was present.
+    if_not_exists: bool,
+  },
   /// `DROP SEQUENCE`.
-  DropSequence,
+  DropSequence {
+    /// Sequences being dropped.
+    sequence_li: Vec<ObjectName>,
+    /// Whether `IF EXISTS` was present.
+    if_exists: bool,
+    /// Whether `CASCADE` was present.
+    cascade: bool,
+  },
   /// `TRUNCATE`.
   Truncate {
+    /// Truncated tables.
+    table_li: Vec<ObjectName>,
     /// Whether identity columns restart from their seed.
     restart_identity: bool,
   },
@@ -209,43 +322,4 @@ pub enum DdlAction {
 pub struct DdlStmt {
   /// Kind-specific body.
   pub action: DdlAction,
-  /// Object acted on; for `CREATE INDEX` this is the indexed table.
-  pub object: ObjectName,
-  /// Whether `IF EXISTS` was present.
-  pub if_exists: bool,
-  /// Whether `IF NOT EXISTS` was present.
-  pub if_not_exists: bool,
-  /// Whether `CASCADE` was present.
-  pub cascade: bool,
-}
-
-impl DdlStmt {
-  /// Creates a DDL statement with all optional flags disabled.
-  pub fn new(action: DdlAction, object: ObjectName) -> Self {
-    Self {
-      action,
-      object,
-      if_exists: false,
-      if_not_exists: false,
-      cascade: false,
-    }
-  }
-
-  /// Marks the statement with `IF EXISTS`.
-  pub fn with_if_exists(mut self) -> Self {
-    self.if_exists = true;
-    self
-  }
-
-  /// Marks the statement with `IF NOT EXISTS`.
-  pub fn with_if_not_exists(mut self) -> Self {
-    self.if_not_exists = true;
-    self
-  }
-
-  /// Marks the statement with `CASCADE`.
-  pub fn with_cascade(mut self) -> Self {
-    self.cascade = true;
-    self
-  }
 }

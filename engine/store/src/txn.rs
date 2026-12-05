@@ -13,7 +13,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{ScopeId, TimeoutBudget, TimeoutKind};
+use anydb_base::{LockStrength, LockWait, ScopeId, TimeoutBudget, TimeoutKind};
 use anydb_kv::{
   GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvTxnHandle, MockCluster, MockTxn,
   ReadMode, TiKvClient, TiKvTxn, TxnCfg, TxnMode, TxnView,
@@ -67,32 +67,6 @@ impl IsolationLevel {
   pub const fn rejects_write_conflict(self) -> bool {
     matches!(self, Self::RepeatableRead | Self::Serializable)
   }
-}
-
-/// SQL locking strength requested by `FOR UPDATE` / `FOR SHARE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LockStrength {
-  /// `FOR UPDATE`.
-  #[default]
-  Update,
-  /// `FOR NO KEY UPDATE`.
-  NoKeyUpdate,
-  /// `FOR SHARE`.
-  Share,
-  /// `FOR KEY SHARE`.
-  KeyShare,
-}
-
-/// What a lock statement does when a key is already locked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LockWaitPolicy {
-  /// Block until the holder commits or rolls back.
-  #[default]
-  Wait,
-  /// Fail immediately with `55P03`.
-  NoWait,
-  /// Silently skip conflicting rows.
-  SkipLocked,
 }
 
 /// PostgreSQL transaction status marker.
@@ -940,7 +914,7 @@ impl SqlTxn {
     &mut self,
     key_li: &[Vec<u8>],
     strength: LockStrength,
-    policy: LockWaitPolicy,
+    policy: LockWait,
   ) -> Result<Vec<Vec<u8>>> {
     let _ = strength;
     self.guard()?;
@@ -949,7 +923,7 @@ impl SqlTxn {
     };
     self.txn.ensure_primary(first);
     match policy {
-      LockWaitPolicy::Wait => {
+      LockWait::Block => {
         let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
         let result = lock_guard.txn.lock(key_li, false).await.map_err(lock_error);
         drop(lock_guard);
@@ -964,7 +938,7 @@ impl SqlTxn {
         self.reject_force_conflict()?;
         Ok(key_li.to_vec())
       }
-      LockWaitPolicy::NoWait => {
+      LockWait::NoWait => {
         let result = self.txn.lock(key_li, true).await.map_err(lock_error);
         if let Err(err) = result {
           self.txn.refresh_primary();
@@ -975,7 +949,7 @@ impl SqlTxn {
         self.reject_force_conflict()?;
         Ok(key_li.to_vec())
       }
-      LockWaitPolicy::SkipLocked => {
+      LockWait::SkipLocked => {
         let mut acquired = Vec::with_capacity(key_li.len());
         for key in key_li {
           // The probe key becomes primary only if it is genuinely ours; a
@@ -1007,7 +981,7 @@ impl SqlTxn {
     &mut self,
     key: &[u8],
     strength: LockStrength,
-    policy: LockWaitPolicy,
+    policy: LockWait,
   ) -> Result<Option<Vec<u8>>> {
     let key_buf = KeyBuf::from_slice(key);
     if self.overlay.contains_key(&key_buf) {
@@ -1030,7 +1004,7 @@ impl SqlTxn {
     let single = from_ref(&key_vec);
     self.txn.ensure_primary(key);
     let mut val_li = match policy {
-      LockWaitPolicy::Wait => {
+      LockWait::Block => {
         let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
         let result = lock_guard
           .txn
@@ -1047,7 +1021,7 @@ impl SqlTxn {
           }
         }
       }
-      LockWaitPolicy::NoWait => match self.txn.lock_and_fetch_li(single, true).await {
+      LockWait::NoWait => match self.txn.lock_and_fetch_li(single, true).await {
         Ok(val_li) => val_li,
         Err(err) => {
           self.txn.refresh_primary();
@@ -1055,7 +1029,7 @@ impl SqlTxn {
           return Err(lock_error(err));
         }
       },
-      LockWaitPolicy::SkipLocked => match self.txn.lock_and_fetch_li(single, true).await {
+      LockWait::SkipLocked => match self.txn.lock_and_fetch_li(single, true).await {
         Ok(val_li) => val_li,
         Err(KvError::KeyLocked(_)) => {
           self.txn.refresh_primary();

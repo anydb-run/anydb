@@ -1,20 +1,47 @@
+use core::num::NonZeroU32;
+
 use anydb_base::SqlType;
+use hipstr::LocalHipStr;
 
 use crate::{
   ident::{Ident, ObjectName},
-  stmt::SelectStmt,
+  shared::{FrameExclusion, FrameUnit},
+  stmt::{OrderByItem, QueryStmt},
 };
 
-/// A resolved SQL type together with the dialect spelling and any type
-/// modifier such as `varchar(32)`.
+/// Engine-neutral type modifier.
+///
+/// PostgreSQL's packed `typmod` never crosses the IR boundary, so negative
+/// Oracle scale, multi-dimensional arrays and MariaDB member lists all survive.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TypeMod {
+  /// No modifier.
+  #[default]
+  None,
+  /// Fixed or maximum length, for example `varchar(32)`.
+  Length(u32),
+  /// Decimal precision and scale; `scale` may be negative (Oracle `NUMBER`).
+  PrecisionScale {
+    /// Total number of significant decimal digits.
+    precision: u16,
+    /// Digits to the right of the decimal point.
+    scale: i16,
+  },
+  /// `ENUM` or `SET` member list.
+  MemberList(Vec<LocalHipStr<'static>>),
+}
+
+/// A resolved SQL type together with the dialect spelling and its modifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeName {
   /// Engine-neutral scalar type.
   pub sql_type: SqlType,
   /// Original dialect spelling, retained when a catalog or DDL echo needs it.
-  pub name: Option<String>,
-  /// Type modifier, for example the length of `varchar`.
-  pub typmod: Option<i32>,
+  pub name: Option<LocalHipStr<'static>>,
+  /// Engine-neutral type modifier.
+  pub typmod: TypeMod,
+  /// Number of array dimensions; `0` is a scalar.
+  pub array_dim: u8,
 }
 
 impl TypeName {
@@ -23,22 +50,32 @@ impl TypeName {
     Self {
       sql_type,
       name: None,
-      typmod: None,
+      typmod: TypeMod::None,
+      array_dim: 0,
     }
   }
 
   /// Creates a type reference from its dialect spelling.
-  pub fn named(sql_type: SqlType, name: impl Into<String>) -> Self {
+  pub fn named(sql_type: SqlType, name: impl Into<LocalHipStr<'static>>) -> Self {
     Self {
       sql_type,
       name: Some(name.into()),
-      typmod: None,
+      typmod: TypeMod::None,
+      array_dim: 0,
     }
   }
 
   /// Attaches a type modifier.
-  pub fn with_typmod(mut self, typmod: i32) -> Self {
-    self.typmod = Some(typmod);
+  #[must_use]
+  pub fn with_typmod(mut self, typmod: TypeMod) -> Self {
+    self.typmod = typmod;
+    self
+  }
+
+  /// Marks the type as a one-dimensional array.
+  #[must_use]
+  pub fn with_array_dim(mut self, array_dim: u8) -> Self {
+    self.array_dim = array_dim;
     self
   }
 }
@@ -57,6 +94,9 @@ pub enum UnaryOp {
 }
 
 /// Infix operator.
+///
+/// `LIKE` and `ILIKE` live in [`IrExpr::Like`] because they carry an optional
+/// escape and case-insensitive flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
   /// Addition.
@@ -93,10 +133,6 @@ pub enum BinaryOp {
   BitOr,
   /// Bitwise exclusive or.
   BitXor,
-  /// `LIKE`.
-  Like,
-  /// `NOT LIKE`.
-  NotLike,
   /// `IS DISTINCT FROM`.
   IsDistinctFrom,
   /// `IS NOT DISTINCT FROM`.
@@ -110,6 +146,64 @@ pub struct WhenClause {
   pub when: IrExpr,
   /// Result of the arm.
   pub then: IrExpr,
+}
+
+/// One bound of a window frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFrameBound {
+  /// `UNBOUNDED PRECEDING`.
+  UnboundedPreceding,
+  /// `<expr> PRECEDING`.
+  Preceding(Box<IrExpr>),
+  /// `CURRENT ROW`.
+  CurrentRow,
+  /// `<expr> FOLLOWING`.
+  Following(Box<IrExpr>),
+  /// `UNBOUNDED FOLLOWING`.
+  UnboundedFollowing,
+}
+
+/// `OVER (...)` window specification.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WindowSpec {
+  /// `PARTITION BY` expressions.
+  pub partition_by_li: Vec<IrExpr>,
+  /// `ORDER BY` items.
+  pub order_by_li: Vec<OrderByItem>,
+  /// Frame unit.
+  pub unit: FrameUnit,
+  /// Frame start bound.
+  pub start: Option<WindowFrameBound>,
+  /// Frame end bound.
+  pub end: Option<WindowFrameBound>,
+  /// Frame exclusion.
+  pub exclusion: FrameExclusion,
+}
+
+/// A positional or named bind parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ParamRef {
+  /// `$n`; the position is always one-based.
+  Positional(NonZeroU32),
+  /// Oracle `:name` and PostgreSQL `:name` style named parameter.
+  Named(LocalHipStr<'static>),
+}
+
+/// One function call, boxed to keep [`IrExpr`] compact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FuncCall {
+  /// Function name.
+  pub name: ObjectName,
+  /// Argument list.
+  pub arg_li: Vec<IrExpr>,
+  /// Whether the call carries `DISTINCT`.
+  pub distinct: bool,
+  /// Optional `FILTER (WHERE ...)` predicate.
+  pub filter: Option<Box<IrExpr>>,
+  /// Aggregate `ORDER BY` items.
+  pub order_by_li: Vec<OrderByItem>,
+  /// Optional window specification.
+  pub over: Option<Box<WindowSpec>>,
 }
 
 /// Engine-neutral scalar expression tree.
@@ -128,10 +222,12 @@ pub enum IrExpr {
   /// Unsigned integer literal; the target dialect picks the anydb integer
   /// width when it binds the containing column or cast.
   Uint(u128),
-  /// Floating-point literal.
+  /// Binary floating-point literal, used only for explicitly typed floats.
   Float(f64),
+  /// Exact decimal literal in canonical source notation.
+  Numeric(LocalHipStr<'static>),
   /// Character string literal.
-  Text(String),
+  Text(LocalHipStr<'static>),
   /// Binary string literal.
   Bytea(Vec<u8>),
   /// Column reference with an optional qualifier chain.
@@ -141,8 +237,8 @@ pub enum IrExpr {
     /// Column name.
     name: Ident,
   },
-  /// One-based positional parameter.
-  Parameter(u32),
+  /// Bind parameter.
+  Param(ParamRef),
   /// Prefix operator.
   Unary {
     /// Operator.
@@ -160,13 +256,19 @@ pub enum IrExpr {
     right: Box<IrExpr>,
   },
   /// Function call.
-  FuncCall {
-    /// Function name.
-    name: ObjectName,
-    /// Argument list.
-    arg_li: Vec<IrExpr>,
-    /// Whether the call carries `DISTINCT`.
-    distinct: bool,
+  FuncCall(Box<FuncCall>),
+  /// `expr [NOT] LIKE pattern [ESCAPE escape]`, optionally case-insensitive.
+  Like {
+    /// Tested expression.
+    expr: Box<IrExpr>,
+    /// Pattern expression.
+    pattern: Box<IrExpr>,
+    /// Optional `ESCAPE` expression.
+    escape: Option<Box<IrExpr>>,
+    /// Whether the test is negated.
+    negated: bool,
+    /// Whether matching ignores case (`ILIKE`).
+    case_insensitive: bool,
   },
   /// Explicit type cast.
   Cast {
@@ -193,7 +295,7 @@ pub enum IrExpr {
     /// Whether the test is negated.
     negated: bool,
   },
-  /// `expr [NOT] BETWEEN low AND high`.
+  /// `expr [NOT] BETWEEN [SYMMETRIC] low AND high`.
   Between {
     /// Tested expression.
     expr: Box<IrExpr>,
@@ -203,6 +305,8 @@ pub enum IrExpr {
     high: Box<IrExpr>,
     /// Whether the test is negated.
     negated: bool,
+    /// Whether the bounds may swap (`BETWEEN SYMMETRIC`).
+    symmetric: bool,
   },
   /// `expr [NOT] IN (item, ...)`.
   InList {
@@ -210,6 +314,22 @@ pub enum IrExpr {
     expr: Box<IrExpr>,
     /// Candidate values.
     item_li: Vec<IrExpr>,
+    /// Whether the test is negated.
+    negated: bool,
+  },
+  /// `expr [NOT] IN (subquery)`.
+  InSubquery {
+    /// Tested expression.
+    expr: Box<IrExpr>,
+    /// Row-producing subquery.
+    query: Box<QueryStmt>,
+    /// Whether the test is negated.
+    negated: bool,
+  },
+  /// `[NOT] EXISTS (subquery)`.
+  Exists {
+    /// Subquery tested for at least one row.
+    query: Box<QueryStmt>,
     /// Whether the test is negated.
     negated: bool,
   },
@@ -224,7 +344,7 @@ pub enum IrExpr {
     field_li: Vec<IrExpr>,
   },
   /// Scalar subquery.
-  Subquery(Box<SelectStmt>),
+  Subquery(Box<QueryStmt>),
   /// Unqualified `*`.
   Star,
   /// `qualifier.*`.

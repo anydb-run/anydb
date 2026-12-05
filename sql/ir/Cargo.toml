@@ -15,4 +15,5 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
+hipstr = "0.8.2"
 thiserror = "2.0.21"

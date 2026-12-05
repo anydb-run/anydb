@@ -16,7 +16,7 @@ use anydb_plan::{
   SetOpKind as AnyDbPlanSetOpKind, Slot, SortKey, SubqueryKind, SubqueryRef, WindowFrame,
   WindowFunc, WindowItem, WindowNode,
 };
-use anydb_sql_dialect::{NoopSysViewProvider, PgDialect, SqlDialect};
+use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::JoinKind as AstJoinKind;
 use ihash::HashMap;
 
@@ -26,8 +26,8 @@ use crate::{
   context::dialect_policy,
   error::{Error, Result},
   eval::{
-    EvalEnv, EvalScratch, OuterRowCell, SlotValue, SubqueryCell, SysEvalHost, SysViewHostSpi,
-    eval_expr_env,
+    EvalEnv, EvalScratch, NoSysViewProvider, OuterRowCell, SlotValue, SubqueryCell, SysEvalHost,
+    SysViewHostSpi, eval_expr_env,
   },
   expr::{Predicate, ScalarExpr, SlotLane},
   operator::{
@@ -63,7 +63,7 @@ pub fn compile(plan: &PlanIr, leaf: Rc<RefCell<LeafFn>>) -> Result<PhysExec> {
 
 /// Compiles one shared [`PlanIr`] without cloning the plan tree.
 pub fn compile_rc(plan: Rc<PlanIr>, leaf: Rc<RefCell<LeafFn>>) -> Result<PhysExec> {
-  Compiler::<PgDialect, NoopSysViewProvider>::new_rc(plan, leaf).build_root()
+  Compiler::<PgDialect, NoSysViewProvider>::new_rc(plan, leaf).build_root()
 }
 
 type CompiledAggSpecs = (Vec<u32>, Vec<AggSpec>, Vec<SqlType>);
@@ -75,7 +75,7 @@ pub type CteRowState = Rc<RefCell<Option<Vec<DataRow>>>>;
 pub type CteStateMap = HashMap<PlanId, CteRowState>;
 
 /// Plan-to-physical lowering state.
-pub struct Compiler<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoopSysViewProvider> {
+pub struct Compiler<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoSysViewProvider> {
   plan: Rc<PlanIr>,
   leaf: Rc<RefCell<LeafFn>>,
   /// Reusable evaluation buffers shared by every expression of this plan.

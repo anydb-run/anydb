@@ -3,8 +3,8 @@
 use anydb_base::{EngineKind, Error};
 
 use crate::policy::{
-  CaseFold, DialectDiag, DivByZeroMode, NamespaceModel, NullsOrder, OverflowMode, PushdownFeature,
-  QuoteStyle, TxnDdlMode,
+  CaseFold, DialectDiag, DivByZeroMode, DmlCoercion, NamespaceModel, NullsOrder, OverflowMode,
+  PushdownFeature, QuoteStyle, TxnDdlMode,
 };
 
 /// Static-dispatch dialect policy shared by `sql/plan`, `sql/gen`, and `sql/exec`.
@@ -33,29 +33,23 @@ pub trait SqlDialect: 'static {
   const TXN_DDL_MODE: TxnDdlMode;
   /// Division-by-zero policy.
   const DIV_BY_ZERO: DivByZeroMode;
-  /// Numeric overflow policy.
+  /// Numeric overflow policy for expression evaluation.
   const OVERFLOW_MODE: OverflowMode;
+  /// Overflow policy when storing a value into a column with a narrower type.
+  const DML_OVERFLOW_MODE: DmlCoercion = DmlCoercion::Error;
 
   /// Appends normalized identifier characters into `out` without extra intermediate allocation.
   #[inline]
   fn fold_ident(raw: &str, quoted: bool, out: &mut String) {
-    if quoted || Self::UNQUOTED_FOLD == CaseFold::Preserve {
-      out.push_str(raw);
+    let start = out.len();
+    out.push_str(raw);
+    if quoted {
       return;
     }
-    out.reserve(raw.len());
     match Self::UNQUOTED_FOLD {
-      CaseFold::Lower => {
-        for ch in raw.chars() {
-          out.push(ch.to_ascii_lowercase());
-        }
-      }
-      CaseFold::Upper => {
-        for ch in raw.chars() {
-          out.push(ch.to_ascii_uppercase());
-        }
-      }
-      CaseFold::Preserve => out.push_str(raw),
+      CaseFold::Lower => out[start..].make_ascii_lowercase(),
+      CaseFold::Upper => out[start..].make_ascii_uppercase(),
+      CaseFold::Preserve => {}
     }
   }
 

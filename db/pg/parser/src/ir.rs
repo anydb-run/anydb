@@ -4,20 +4,24 @@
 //! construct outside that subset returns [`anydb_sql_ir::Error::Unsupported`]
 //! instead of silently dropping clauses.
 
+use std::{borrow::Cow, num::NonZeroU32};
+
 use anydb_base::SqlType;
 use anydb_sql_ir as ir;
 use anydb_sql_ir::{
-  Assignment, Cte, DeleteStmt, FromItem, InsertSource, InsertStmt, IrExpr, IrStmt, JoinKind,
-  NullOrder, ObjectName, SelectItem, SelectStmt, SetOpClause, SetOperator, SortDir, UpdateStmt,
+  Assignment, Cte, DeleteStmt, FromItem, FuncCall, InsertSource, InsertStmt, IrExpr, IrStmt,
+  JoinCondition, JoinKind, ObjectName, ParamRef, QueryStmt, SelectCore, SelectItem, SetExpr,
+  SetOperator, SortDir, TypeMod, UpdateStmt, WithClause,
 };
+use hipstr::LocalHipStr;
 use ir::{BinaryOp, Error, UnaryOp as IrUnaryOp};
 
 use crate::{
   DeleteStmt as AstDeleteStmt, Distinct, Expr, ExprAstId, FromItem as AstFromItem, FromKind,
   InsertSource as AstInsertSource, InsertStmt as AstInsertStmt, Join, Limit, Literal, Node, NodeId,
-  NodeList, NumKind, OrderByItem, Parsed, SelectCore, SelectStmt as AstSelectStmt, SelectTarget,
-  SetExpr, SetOp, SortDir as AstSortDir, Stmt, StmtId, TypeName as AstTypeName, UnaryOp,
-  UpdateStmt as AstUpdateStmt, parse,
+  NodeList, NumKind, OrderByItem, Parsed, SelectCore as AstSelectCore, SelectStmt as AstSelectStmt,
+  SelectTarget, SetExpr as AstSetExpr, SetOp, SortDir as AstSortDir, Stmt, StmtId,
+  TypeName as AstTypeName, UnaryOp, UpdateStmt as AstUpdateStmt, parse,
 };
 
 /// PostgreSQL front end implementing the shared parse contract.
@@ -25,7 +29,9 @@ use crate::{
 pub struct PgParser;
 
 impl ir::SqlParserSpi for PgParser {
-  fn parse_sql(sql: &str) -> ir::Result<Vec<IrStmt>> {
+  type Options = ();
+
+  fn parse_sql_with(sql: &str, _opts: &Self::Options) -> ir::Result<Vec<IrStmt>> {
     let parsed = parse(sql).map_err(syntax_error)?;
     let mut out = Vec::with_capacity(parsed.stmt_li.len());
     for &stmt_id in &parsed.stmt_li {
@@ -47,7 +53,11 @@ fn syntax_error(err: crate::Error) -> ir::Error {
 }
 
 fn unsupported(what: &'static str) -> ir::Error {
-  Error::Unsupported(String::from(what))
+  Error::Unsupported(Cow::Borrowed(what))
+}
+
+fn numeric_literal(text: &str) -> ir::Error {
+  Error::InvalidLiteral(String::from(text))
 }
 
 /// Converts one statement node.
@@ -63,34 +73,38 @@ fn convert_stmt(parsed: &Parsed<'_>, stmt_id: StmtId) -> ir::Result<IrStmt> {
 
 // --- SELECT ---------------------------------------------------------------
 
-fn convert_select(parsed: &Parsed<'_>, select: &AstSelectStmt) -> ir::Result<SelectStmt> {
-  let with_li = match &select.with {
-    Some(with) => {
-      let mut out = Vec::with_capacity(with.cte_li.len());
-      for &cte_id in parsed.arena.list_slice(with.cte_li) {
-        let Node::Cte(cte) = parsed.arena.node(cte_id) else {
-          continue;
-        };
-        out.push(Cte {
-          name: convert_ident(cte.name.as_str(), cte.name.quoted),
-          column_li: convert_ident_li(parsed, cte.column_li),
-          query: Box::new(convert_stmt_select(parsed, cte.query)?),
-          materialized: cte.materialized,
-        });
-      }
-      out
-    }
-    None => Vec::new(),
+fn convert_with(parsed: &Parsed<'_>, with: &crate::WithClause) -> ir::Result<WithClause> {
+  let mut cte_li = Vec::with_capacity(with.cte_li.len());
+  for &cte_id in parsed.arena.list_slice(with.cte_li) {
+    let Node::Cte(cte) = parsed.arena.node(cte_id) else {
+      continue;
+    };
+    cte_li.push(Cte {
+      name: convert_ident(cte.name.as_str(), cte.name.quoted),
+      column_li: convert_ident_li(parsed, cte.column_li),
+      query: Box::new(convert_stmt(parsed, cte.query)?),
+      materialized: cte.materialized,
+    });
+  }
+  Ok(WithClause {
+    recursive: with.recursive,
+    cte_li,
+  })
+}
+
+fn convert_select(parsed: &Parsed<'_>, select: &AstSelectStmt) -> ir::Result<QueryStmt> {
+  let with = match &select.with {
+    Some(with) => Some(Box::new(convert_with(parsed, with)?)),
+    None => None,
   };
-  let mut body = convert_set_expr(parsed, select.body)?;
-  body.with_li = with_li;
-  body.order_by_li = convert_order_li(parsed, select.order_li)?;
-  body.limit = match select.limit {
+  let body = convert_set_expr(parsed, select.body)?;
+  let order_by_li = convert_order_li(parsed, select.order_li)?;
+  let limit = match select.limit {
     None | Some(Limit::All) => None,
-    Some(Limit::Expr(expr)) => Some(convert_expr(parsed, expr)?),
+    Some(Limit::Expr(expr)) => Some(Box::new(convert_expr(parsed, expr)?)),
   };
-  body.offset = match select.offset {
-    Some(expr) => Some(convert_expr(parsed, expr)?),
+  let offset = match select.offset {
+    Some(expr) => Some(Box::new(convert_expr(parsed, expr)?)),
     None => None,
   };
   if select.fetch.is_some() {
@@ -99,48 +113,62 @@ fn convert_select(parsed: &Parsed<'_>, select: &AstSelectStmt) -> ir::Result<Sel
   if !select.locking_li.is_empty() {
     return Err(unsupported("row locking"));
   }
-  Ok(body)
+  Ok(QueryStmt {
+    with,
+    body,
+    order_by_li,
+    limit,
+    offset,
+    locking_li: Vec::new(),
+  })
 }
 
-fn convert_stmt_select(parsed: &Parsed<'_>, stmt_id: StmtId) -> ir::Result<SelectStmt> {
+fn convert_stmt_query(parsed: &Parsed<'_>, stmt_id: StmtId) -> ir::Result<QueryStmt> {
   let Stmt::Select(select) = parsed.arena.stmt(stmt_id) else {
     return Err(unsupported("non-SELECT CTE body"));
   };
   convert_select(parsed, select)
 }
 
-fn convert_set_expr(parsed: &Parsed<'_>, node: NodeId) -> ir::Result<SelectStmt> {
+fn convert_set_expr(parsed: &Parsed<'_>, node: NodeId) -> ir::Result<SetExpr> {
   match parsed.arena.node(node) {
-    Node::SetExpr(SetExpr::Select(core)) => convert_core(parsed, core),
-    Node::SetExpr(SetExpr::SetOp {
+    Node::SetExpr(AstSetExpr::Select(core)) => {
+      Ok(SetExpr::Select(Box::new(convert_core(parsed, core)?)))
+    }
+    Node::SetExpr(AstSetExpr::SetOp {
       op,
       all,
       left,
       right,
       ..
-    }) => {
-      let mut left_select = convert_set_expr(parsed, *left)?;
-      if left_select.set_op.is_some() {
-        return Err(unsupported("nested set operation"));
+    }) => Ok(SetExpr::SetOp {
+      op: match op {
+        SetOp::Union => SetOperator::Union,
+        SetOp::Intersect => SetOperator::Intersect,
+        SetOp::Except => SetOperator::Except,
+      },
+      all: *all,
+      left: Box::new(convert_set_expr(parsed, *left)?),
+      right: Box::new(convert_set_expr(parsed, *right)?),
+    }),
+    Node::SetExpr(AstSetExpr::Paren { query, .. }) => {
+      let query = convert_stmt_query(parsed, *query)?;
+      if query.with.is_some()
+        || !query.order_by_li.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+        || !query.locking_li.is_empty()
+      {
+        return Err(unsupported("parenthesized query with outer clauses"));
       }
-      left_select.set_op = Some(SetOpClause {
-        op: match op {
-          SetOp::Union => SetOperator::Union,
-          SetOp::Intersect => SetOperator::Intersect,
-          SetOp::Except => SetOperator::Except,
-        },
-        all: *all,
-        query: Box::new(convert_set_expr(parsed, *right)?),
-      });
-      Ok(left_select)
+      Ok(query.body)
     }
-    Node::SetExpr(SetExpr::Paren { query, .. }) => convert_stmt_select(parsed, *query),
-    Node::SetExpr(SetExpr::Values { .. }) => Err(unsupported("VALUES query body")),
+    Node::SetExpr(AstSetExpr::Values { .. }) => Err(unsupported("VALUES query body")),
     _ => Err(unsupported("set expression")),
   }
 }
 
-fn convert_core(parsed: &Parsed<'_>, core: &SelectCore) -> ir::Result<SelectStmt> {
+fn convert_core(parsed: &Parsed<'_>, core: &AstSelectCore) -> ir::Result<SelectCore> {
   if core.into.is_some() {
     return Err(unsupported("SELECT INTO"));
   }
@@ -167,21 +195,16 @@ fn convert_core(parsed: &Parsed<'_>, core: &SelectCore) -> ir::Result<SelectStmt
     };
     from_li.push(convert_from(parsed, item)?);
   }
-  Ok(SelectStmt {
-    with_li: Vec::new(),
+  Ok(SelectCore {
     distinct: matches!(core.distinct, Distinct::Distinct),
     item_li,
     from_li,
     where_clause: match core.where_clause {
-      Some(expr) => Some(convert_expr(parsed, expr)?),
+      Some(expr) => Some(Box::new(convert_expr(parsed, expr)?)),
       None => None,
     },
     group_by_li: Vec::new(),
     having: None,
-    order_by_li: Vec::new(),
-    limit: None,
-    offset: None,
-    set_op: None,
   })
 }
 
@@ -208,7 +231,7 @@ fn convert_from(parsed: &Parsed<'_>, item: &AstFromItem<'_>) -> ir::Result<FromI
         .map(|alias| convert_ident(alias.name.as_str(), alias.name.quoted)),
     }),
     FromKind::Subquery(stmt_id) => Ok(FromItem::Subquery {
-      query: Box::new(convert_stmt_select(parsed, *stmt_id)?),
+      query: Box::new(convert_stmt_query(parsed, *stmt_id)?),
       alias: item
         .alias
         .as_ref()
@@ -233,14 +256,20 @@ fn convert_from(parsed: &Parsed<'_>, item: &AstFromItem<'_>) -> ir::Result<FromI
 }
 
 fn convert_join(parsed: &Parsed<'_>, join: &Join) -> ir::Result<FromItem> {
-  if join.natural {
-    return Err(unsupported("NATURAL JOIN"));
-  }
   let Node::From(left_item) = parsed.arena.node(join.left) else {
     return Err(unsupported("join left input"));
   };
   let Node::From(right_item) = parsed.arena.node(join.right) else {
     return Err(unsupported("join right input"));
+  };
+  let condition = if join.natural {
+    JoinCondition::Natural
+  } else if let Some(expr) = join.on {
+    JoinCondition::On(Box::new(convert_expr(parsed, expr)?))
+  } else if !join.using_li.is_empty() {
+    JoinCondition::Using(convert_ident_li(parsed, join.using_li))
+  } else {
+    JoinCondition::None
   };
   Ok(FromItem::Join {
     kind: match join.kind {
@@ -252,11 +281,7 @@ fn convert_join(parsed: &Parsed<'_>, join: &Join) -> ir::Result<FromItem> {
     },
     left: Box::new(convert_from(parsed, left_item)?),
     right: Box::new(convert_from(parsed, right_item)?),
-    on: match join.on {
-      Some(expr) => Some(convert_expr(parsed, expr)?),
-      None => None,
-    },
-    using_li: convert_ident_li(parsed, join.using_li),
+    condition,
   })
 }
 
@@ -279,11 +304,7 @@ fn convert_order(parsed: &Parsed<'_>, item: &OrderByItem<'_>) -> ir::Result<ir::
       AstSortDir::Asc => SortDir::Asc,
       AstSortDir::Desc => SortDir::Desc,
     },
-    nulls: match item.nulls {
-      NullOrder::Default => None,
-      NullOrder::First => Some(NullOrder::First),
-      NullOrder::Last => Some(NullOrder::Last),
-    },
+    null_order: item.nulls,
   })
 }
 
@@ -318,12 +339,12 @@ fn convert_insert(parsed: &Parsed<'_>, insert: &AstInsertStmt<'_>) -> ir::Result
       InsertSource::RowList(row_out_li)
     }
     AstInsertSource::Query(stmt_id) => {
-      InsertSource::Query(Box::new(convert_stmt_select(parsed, *stmt_id)?))
+      InsertSource::Query(Box::new(convert_stmt_query(parsed, *stmt_id)?))
     }
     AstInsertSource::DefaultValues => InsertSource::DefaultRow,
   };
   Ok(InsertStmt {
-    with_li: Vec::new(),
+    with: None,
     table: convert_name(parsed, insert.relation)?,
     alias: insert
       .alias
@@ -363,7 +384,7 @@ fn convert_update(parsed: &Parsed<'_>, update: &AstUpdateStmt<'_>) -> ir::Result
     });
   }
   Ok(UpdateStmt {
-    with_li: Vec::new(),
+    with: None,
     table: convert_name(parsed, update.relation)?,
     alias: update
       .alias
@@ -372,7 +393,7 @@ fn convert_update(parsed: &Parsed<'_>, update: &AstUpdateStmt<'_>) -> ir::Result
     set_li,
     from_li: Vec::new(),
     where_clause: match update.where_clause {
-      Some(expr) => Some(convert_expr(parsed, expr)?),
+      Some(expr) => Some(Box::new(convert_expr(parsed, expr)?)),
       None => None,
     },
     returning_li: convert_returning(parsed, update.returning_li)?,
@@ -390,7 +411,7 @@ fn convert_delete(parsed: &Parsed<'_>, delete: &AstDeleteStmt<'_>) -> ir::Result
     return Err(unsupported("RETURNING WITH"));
   }
   Ok(DeleteStmt {
-    with_li: Vec::new(),
+    with: None,
     table: convert_name(parsed, delete.relation)?,
     alias: delete
       .alias
@@ -398,7 +419,7 @@ fn convert_delete(parsed: &Parsed<'_>, delete: &AstDeleteStmt<'_>) -> ir::Result
       .map(|alias| convert_ident(alias.name.as_str(), alias.name.quoted)),
     using_li: Vec::new(),
     where_clause: match delete.where_clause {
-      Some(expr) => Some(convert_expr(parsed, expr)?),
+      Some(expr) => Some(Box::new(convert_expr(parsed, expr)?)),
       None => None,
     },
     returning_li: convert_returning(parsed, delete.returning_li)?,
@@ -426,8 +447,13 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
   match expr {
     Expr::ColumnRef { field_li, .. } => convert_column_ref(parsed, *field_li),
     Expr::Literal { lit, .. } => convert_literal(lit),
-    Expr::Param { id, .. } => Ok(IrExpr::Parameter(*id)),
-    Expr::NamedParam { .. } => Err(unsupported("named parameter")),
+    Expr::Param { id, .. } => {
+      let position = NonZeroU32::new(*id).ok_or_else(|| numeric_literal("$0"))?;
+      Ok(IrExpr::Param(ParamRef::Positional(position)))
+    }
+    Expr::NamedParam { name, .. } => Ok(IrExpr::Param(ParamRef::Named(LocalHipStr::from(
+      name.as_str().to_owned(),
+    )))),
     Expr::Unary { op, expr, .. } => Ok(IrExpr::Unary {
       op: match op {
         UnaryOp::Plus => IrUnaryOp::Plus,
@@ -470,17 +496,13 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
       negated,
       symmetric,
       ..
-    } => {
-      if *symmetric {
-        return Err(unsupported("BETWEEN SYMMETRIC"));
-      }
-      Ok(IrExpr::Between {
-        expr: Box::new(convert_expr(parsed, *expr)?),
-        low: Box::new(convert_expr(parsed, *low)?),
-        high: Box::new(convert_expr(parsed, *high)?),
-        negated: *negated,
-      })
-    }
+    } => Ok(IrExpr::Between {
+      expr: Box::new(convert_expr(parsed, *expr)?),
+      low: Box::new(convert_expr(parsed, *low)?),
+      high: Box::new(convert_expr(parsed, *high)?),
+      negated: *negated,
+      symmetric: *symmetric,
+    }),
     Expr::InList {
       expr,
       value_li,
@@ -507,23 +529,16 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
       case_insensitive,
       escape,
       ..
-    } => {
-      if escape.is_some() {
-        return Err(unsupported("LIKE ESCAPE"));
-      }
-      if *case_insensitive {
-        return Err(unsupported("ILIKE"));
-      }
-      Ok(IrExpr::Binary {
-        op: if *negated {
-          BinaryOp::NotLike
-        } else {
-          BinaryOp::Like
-        },
-        left: Box::new(convert_expr(parsed, *expr)?),
-        right: Box::new(convert_expr(parsed, *pattern)?),
-      })
-    }
+    } => Ok(IrExpr::Like {
+      expr: Box::new(convert_expr(parsed, *expr)?),
+      pattern: Box::new(convert_expr(parsed, *pattern)?),
+      escape: match escape {
+        Some(escape) => Some(Box::new(convert_expr(parsed, *escape)?)),
+        None => None,
+      },
+      negated: *negated,
+      case_insensitive: *case_insensitive,
+    }),
     Expr::Cast {
       expr, type_name, ..
     } => {
@@ -546,7 +561,7 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
       over,
       ..
     } => {
-      if *variadic || !order_li.is_empty() || filter.is_some() || over.is_some() {
+      if *variadic || over.is_some() {
         return Err(unsupported("function modifier"));
       }
       let mut arg_li_out = Vec::with_capacity(arg_li.len());
@@ -557,11 +572,17 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
           _ => {}
         }
       }
-      Ok(IrExpr::FuncCall {
+      Ok(IrExpr::FuncCall(Box::new(FuncCall {
         name: convert_name(parsed, *name)?,
         arg_li: arg_li_out,
         distinct: *distinct,
-      })
+        filter: match filter {
+          Some(filter) => Some(Box::new(convert_expr(parsed, *filter)?)),
+          None => None,
+        },
+        order_by_li: convert_order_li(parsed, *order_li)?,
+        over: None,
+      })))
     }
     Expr::Case {
       operand,
@@ -616,9 +637,23 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
       }
       Ok(IrExpr::Row { field_li })
     }
-    Expr::Subquery { query, .. } => Ok(IrExpr::Subquery(Box::new(convert_stmt_select(
+    Expr::Subquery { query, .. } => Ok(IrExpr::Subquery(Box::new(convert_stmt_query(
       parsed, *query,
     )?))),
+    Expr::InSubquery {
+      expr,
+      query,
+      negated,
+      ..
+    } => Ok(IrExpr::InSubquery {
+      expr: Box::new(convert_expr(parsed, *expr)?),
+      query: Box::new(convert_stmt_query(parsed, *query)?),
+      negated: *negated,
+    }),
+    Expr::Exists { query, negated, .. } => Ok(IrExpr::Exists {
+      query: Box::new(convert_stmt_query(parsed, *query)?),
+      negated: *negated,
+    }),
     Expr::Collate { .. } => Err(unsupported("COLLATE")),
     _ => Err(unsupported("expression")),
   }
@@ -655,7 +690,7 @@ fn convert_literal(lit: &Literal<'_>) -> ir::Result<IrExpr> {
   match lit {
     Literal::Bool(value) => Ok(IrExpr::Bool(*value)),
     Literal::Null => Ok(IrExpr::Null),
-    Literal::String { value, .. } => Ok(IrExpr::Text(value.as_str().to_owned())),
+    Literal::String { value, .. } => Ok(IrExpr::Text(LocalHipStr::from(value.as_str().to_owned()))),
     Literal::Number { text, kind } => {
       let cleaned = text.replace('_', "");
       let (radix, digits) = match cleaned.get(..2) {
@@ -665,10 +700,9 @@ fn convert_literal(lit: &Literal<'_>) -> ir::Result<IrExpr> {
         _ => (10, cleaned.as_str()),
       };
       if *kind == NumKind::Float {
-        return cleaned
-          .parse::<f64>()
-          .map(IrExpr::Float)
-          .map_err(|_| Error::InvalidIdent(String::from("bad float literal")));
+        // PostgreSQL and MariaDB treat fractional literals as exact NUMERIC
+        // values; keeping the source text avoids any binary float rounding.
+        return Ok(IrExpr::Numeric(LocalHipStr::from(cleaned)));
       }
       if let Ok(value) = i128::from_str_radix(digits, radix) {
         return Ok(IrExpr::Int(value));
@@ -676,7 +710,7 @@ fn convert_literal(lit: &Literal<'_>) -> ir::Result<IrExpr> {
       if let Ok(value) = u128::from_str_radix(digits, radix) {
         return Ok(IrExpr::Uint(value));
       }
-      Err(Error::InvalidIdent(String::from("bad numeric literal")))
+      Err(numeric_literal(text))
     }
   }
 }
@@ -709,7 +743,7 @@ fn convert_binary_op(op: &str) -> ir::Result<ir::BinaryOp> {
 
 fn convert_ident(text: &str, quoted: bool) -> ir::Ident {
   ir::Ident {
-    text: String::from(text),
+    text: LocalHipStr::from(text.to_owned()),
     quoted,
   }
 }
@@ -733,27 +767,27 @@ fn convert_name(parsed: &Parsed<'_>, list: NodeList) -> ir::Result<ObjectName> {
 }
 
 fn convert_type(parsed: &Parsed<'_>, ty: &AstTypeName) -> ir::TypeName {
-  let sql_type = if ty.array_dim > 0 {
+  let array_dim = u8::try_from(ty.array_dim).unwrap_or(u8::MAX);
+  let sql_type = if array_dim > 0 {
     SqlType::AnyArray
   } else {
     ty.builtin.unwrap_or(SqlType::Text)
   };
-  let mut name = String::new();
-  for ident in convert_ident_li(parsed, ty.name) {
-    if !name.is_empty() {
-      name.push(' ');
+  let name = {
+    let mut text = String::new();
+    for ident in convert_ident_li(parsed, ty.name) {
+      if !text.is_empty() {
+        text.push(' ');
+      }
+      text.push_str(ident.as_str());
     }
-    name.push_str(ident.as_str());
-  }
-  if ty.array_dim > 0 {
-    for _ in 0..ty.array_dim {
-      name.push_str("[]");
-    }
-  }
+    (!text.is_empty()).then(|| LocalHipStr::from(text))
+  };
   ir::TypeName {
     sql_type,
-    name: (!name.is_empty()).then_some(name),
-    typmod: None,
+    name,
+    typmod: TypeMod::None,
+    array_dim,
   }
 }
 

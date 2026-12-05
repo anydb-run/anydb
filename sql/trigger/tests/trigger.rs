@@ -1,7 +1,15 @@
 //! End-to-end coverage of dispatch, row revalidation, transition spill,
 //! replication roles, command visibility and the recursion guard.
 
-use std::{error::Error as StdError, fmt, rc::Rc, str::FromStr};
+use std::{
+  error::Error as StdError,
+  fmt,
+  future::Future,
+  pin::pin,
+  rc::Rc,
+  str::FromStr,
+  task::{Context, Poll, Waker},
+};
 
 use anydb_base::{
   ColId, DatabaseId, IndexId, OwnedDatum, PgInterval, PgNumeric, RoleId, SchemaId, SqlType,
@@ -18,6 +26,17 @@ use anydb_trigger::{
   TriggerRunner, TriggerSet, visible_to,
 };
 use hipstr::{LocalHipByt, LocalHipStr};
+
+fn block_on<F: Future>(future: F) -> F::Output {
+  let mut future = pin!(future);
+  let mut context = Context::from_waker(Waker::noop());
+  loop {
+    match future.as_mut().poll(&mut context) {
+      Poll::Ready(value) => return value,
+      Poll::Pending => {}
+    }
+  }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct TestError {
@@ -54,12 +73,12 @@ struct TestSpill {
 impl TransitionSpill for TestSpill {
   type Error = TestError;
 
-  fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, TestError> {
+  async fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, TestError> {
     self.segment_li.push(raw.to_vec());
     Ok(SpillHandle(self.segment_li.len() as u64 - 1))
   }
 
-  fn read(&mut self, handle: SpillHandle) -> Result<Vec<u8>, TestError> {
+  async fn read(&self, handle: SpillHandle) -> Result<Vec<u8>, TestError> {
     self
       .segment_li
       .get(handle.0 as usize)
@@ -67,7 +86,7 @@ impl TransitionSpill for TestSpill {
       .ok_or_else(|| TestError::new("XX000", "missing spill segment"))
   }
 
-  fn release(&mut self, handle: SpillHandle) -> Result<(), TestError> {
+  async fn release(&mut self, handle: SpillHandle) -> Result<(), TestError> {
     self.released_li.push(handle);
     Ok(())
   }
@@ -112,19 +131,19 @@ impl MockHost {
     self.call_li.iter().map(|(name, _)| name.as_str()).collect()
   }
 
-  fn scan_transition<S: TransitionSpill>(
+  async fn scan_transition<S: TransitionSpill>(
     &mut self,
     table: &mut TransitionTable<'_, S>,
   ) -> Result<usize, TestError> {
     let mut count = 0;
-    if let Some(row_li) = table.old_row_iter() {
-      for row in row_li {
+    if let Some(mut row_li) = table.old_row_iter() {
+      while let Some(row) = row_li.next_row().await {
         row.map_err(|err| TestError::new(err.sqlstate(), "transition replay failed"))?;
         count += 1;
       }
     }
-    if let Some(row_li) = table.new_row_iter() {
-      for row in row_li {
+    if let Some(mut row_li) = table.new_row_iter() {
+      while let Some(row) = row_li.next_row().await {
         row.map_err(|err| TestError::new(err.sqlstate(), "transition replay failed"))?;
         count += 1;
       }
@@ -136,7 +155,7 @@ impl MockHost {
 impl TriggerHost for MockHost {
   type Error = TestError;
 
-  fn eval_when(
+  async fn eval_when(
     &mut self,
     _expr: &str,
     _old: Option<&RowImage>,
@@ -145,7 +164,7 @@ impl TriggerHost for MockHost {
     Ok(self.when_result)
   }
 
-  fn invoke_row(
+  async fn invoke_row(
     &mut self,
     trigger: &TriggerMeta,
     event: Event,
@@ -154,11 +173,10 @@ impl TriggerHost for MockHost {
   ) -> Result<Option<RowImage>, TestError> {
     self.call_li.push((trigger.name.as_str().to_owned(), event));
     self.seen_new_li.push(new.cloned());
-    if let Some(guard) = &self.guard {
-      let nested = guard.enter::<TestError>();
-      if let Err(err) = &nested {
-        return Err(TestError::new(err.sqlstate(), "nested trigger"));
-      }
+    if let Some(guard) = &self.guard
+      && let Err(err) = guard.enter()
+    {
+      return Err(TestError::new(err.sqlstate(), "nested trigger"));
     }
     if self.return_null {
       return Ok(None);
@@ -169,7 +187,7 @@ impl TriggerHost for MockHost {
     }
   }
 
-  fn invoke_statement<S: TransitionSpill>(
+  async fn invoke_statement<S: TransitionSpill>(
     &mut self,
     trigger: &TriggerMeta,
     event: Event,
@@ -179,11 +197,11 @@ impl TriggerHost for MockHost {
     let Some(table) = transition else {
       return Ok(());
     };
-    self.scanned_cnt = Some(self.scan_transition(table)?);
+    self.scanned_cnt = Some(self.scan_transition(table).await?);
     Ok(())
   }
 
-  fn invoke_row_with_transition<S: TransitionSpill>(
+  async fn invoke_row_with_transition<S: TransitionSpill>(
     &mut self,
     trigger: &TriggerMeta,
     event: Event,
@@ -192,11 +210,11 @@ impl TriggerHost for MockHost {
     transition: &mut TransitionTable<'_, S>,
   ) -> Result<Option<RowImage>, TestError> {
     self.call_li.push((trigger.name.as_str().to_owned(), event));
-    self.scanned_cnt = Some(self.scan_transition(transition)?);
+    self.scanned_cnt = Some(self.scan_transition(transition).await?);
     Ok(new.or(old).cloned())
   }
 
-  fn recompute_generated(
+  async fn recompute_generated(
     &mut self,
     _meta: &TableMeta,
     row: &mut RowImage,
@@ -209,12 +227,16 @@ impl TriggerHost for MockHost {
     Ok(())
   }
 
-  fn check_expr(&mut self, _expr_raw: &[u8], _row: &RowImage) -> Result<bool, TestError> {
+  async fn check_expr(&mut self, _expr_raw: &[u8], _row: &RowImage) -> Result<bool, TestError> {
     self.check_cnt += 1;
     Ok(!self.fail_check)
   }
 
-  fn index_key(&mut self, index: &IndexMeta, row: &RowImage) -> Result<Option<Vec<u8>>, TestError> {
+  async fn index_entry(
+    &mut self,
+    index: &IndexMeta,
+    row: &RowImage,
+  ) -> Result<Option<anydb_trigger::IndexEntry>, TestError> {
     self.index_cnt += 1;
     let mut key = Vec::new();
     for &col_id in &index.key_col_li {
@@ -226,10 +248,13 @@ impl TriggerHost for MockHost {
         Some(_) => key.push(1),
       }
     }
-    Ok(Some(key))
+    Ok(Some(anydb_trigger::IndexEntry {
+      key,
+      value: Vec::new(),
+    }))
   }
 
-  fn route_partition(
+  async fn route_partition(
     &mut self,
     _meta: &TableMeta,
     _row: &RowImage,
@@ -276,9 +301,11 @@ impl Fixture {
     new: RowImage,
     changed_col_li: &[ColId],
   ) -> Result<RowAction, Error<TestError>> {
-    self
-      .runner(ReplRole::Origin)
-      .before_row(event, old, new, changed_col_li)
+    block_on(
+      self
+        .runner(ReplRole::Origin)
+        .before_row(event, old, new, changed_col_li),
+    )
   }
 
   fn before_row_as(
@@ -289,13 +316,15 @@ impl Fixture {
     new: RowImage,
     changed_col_li: &[ColId],
   ) -> Result<RowAction, Error<TestError>> {
-    self
-      .runner(role)
-      .before_row(event, old, new, changed_col_li)
+    block_on(
+      self
+        .runner(role)
+        .before_row(event, old, new, changed_col_li),
+    )
   }
 
   fn before_delete(&mut self, old: &RowImage) -> Result<Action, Error<TestError>> {
-    self.runner(ReplRole::Origin).before_delete(old)
+    block_on(self.runner(ReplRole::Origin).before_delete(old))
   }
 
   fn after_row(
@@ -306,9 +335,11 @@ impl Fixture {
     target_col_li: &[ColId],
     capture: Option<&mut TransitionCapture>,
   ) -> Result<(), Error<TestError>> {
-    self
-      .runner(ReplRole::Origin)
-      .after_row(event, old, new, target_col_li, capture)
+    block_on(
+      self
+        .runner(ReplRole::Origin)
+        .after_row(event, old, new, target_col_li, capture),
+    )
   }
 
   fn instead_of_row(
@@ -317,9 +348,11 @@ impl Fixture {
     old: Option<&RowImage>,
     new: Option<RowImage>,
   ) -> Result<Action, Error<TestError>> {
-    self
-      .runner(ReplRole::Origin)
-      .instead_of_row(event, old, new)
+    block_on(
+      self
+        .runner(ReplRole::Origin)
+        .instead_of_row(event, old, new),
+    )
   }
 
   fn fire_statement(
@@ -329,9 +362,11 @@ impl Fixture {
     changed_col_li: &[ColId],
     capture: Option<&mut TransitionCapture>,
   ) -> Result<(), Error<TestError>> {
-    self
-      .runner(ReplRole::Origin)
-      .fire_statement(timing, event, changed_col_li, capture)
+    block_on(
+      self
+        .runner(ReplRole::Origin)
+        .fire_statement(timing, event, changed_col_li, capture),
+    )
   }
 
   fn capture_row(
@@ -340,7 +375,7 @@ impl Fixture {
     old: Option<RowImage>,
     new: Option<RowImage>,
   ) -> Result<(), Error<TestError>> {
-    self.runner(ReplRole::Origin).capture_row(capture, old, new)
+    block_on(self.runner(ReplRole::Origin).capture_row(capture, old, new))
   }
 }
 
@@ -693,11 +728,17 @@ fn before_update_rewrite_revalidates_row() {
   assert_eq!(action.index_li.len(), 1);
   assert_eq!(action.index_li[0].index_id, IndexId::new(7));
   assert_eq!(
-    action.index_li[0].old_key,
+    action.index_li[0]
+      .old
+      .as_ref()
+      .map(|entry| entry.key.clone()),
     Some(1i32.to_le_bytes().to_vec())
   );
   assert_eq!(
-    action.index_li[0].new_key,
+    action.index_li[0]
+      .new
+      .as_ref()
+      .map(|entry| entry.key.clone()),
     Some(5i32.to_le_bytes().to_vec())
   );
   assert_eq!(action.route, Some(TableId::new(9)));
@@ -724,9 +765,12 @@ fn before_insert_rewrite_recomputes_generated_and_index() {
     .before_row(Event::Insert, None, rewrite_row(0, 0, "a"), &[])
     .unwrap();
   assert_eq!(action.index_li.len(), 1);
-  assert_eq!(action.index_li[0].old_key, None);
+  assert!(action.index_li[0].old.is_none());
   assert_eq!(
-    action.index_li[0].new_key,
+    action.index_li[0]
+      .new
+      .as_ref()
+      .map(|entry| entry.key.clone()),
     Some(5i32.to_le_bytes().to_vec())
   );
   let Action::Proceed(row) = action.action else {
@@ -908,7 +952,7 @@ fn statement_transition_capture_streams_spilled_row() {
   assert_eq!(fx.host.scanned_cnt, Some(5));
   assert_eq!(fx.host.fired_name_li(), vec!["audit"]);
 
-  capture.clear(&mut fx.spill).unwrap();
+  block_on(capture.clear(&mut fx.spill)).unwrap();
   assert_eq!(fx.spill.released_li.len(), segment_cnt);
 
   let err = fx
@@ -995,8 +1039,13 @@ fn transition_capture_respects_role_and_on_conflict() {
     set.capture_needed(Event::Insert, ReplRole::Replica),
     (false, true)
   );
+  // A trigger inactive under the current role must not reject the statement.
+  assert!(set.check_on_conflict_update(ReplRole::Origin).is_ok());
   assert_eq!(
-    set.check_on_conflict_update().unwrap_err().sqlstate(),
+    set
+      .check_on_conflict_update(ReplRole::Replica)
+      .unwrap_err()
+      .sqlstate(),
     "0A000"
   );
   let plain = TriggerSet::new(vec![trg(
@@ -1006,12 +1055,15 @@ fn transition_capture_respects_role_and_on_conflict() {
     EventSet::INSERT,
   )])
   .unwrap();
-  assert!(plain.check_on_conflict_update().is_ok());
+  assert!(plain.check_on_conflict_update(ReplRole::Origin).is_ok());
   let mut row_trigger = trg("row_audit", Timing::After, Level::Row, EventSet::INSERT);
   row_trigger.transition = transition_alias(None, Some("new_rows"));
   let row_set = TriggerSet::new(vec![row_trigger]).unwrap();
   assert_eq!(
-    row_set.check_on_conflict_update().unwrap_err().sqlstate(),
+    row_set
+      .check_on_conflict_update(ReplRole::Origin)
+      .unwrap_err()
+      .sqlstate(),
     "0A000"
   );
 }
@@ -1078,18 +1130,36 @@ fn transition_buffer_spills_and_replays_in_order() {
   let mut spill = TestSpill::default();
   let mut buffer = TransitionBuffer::new(64);
   for row in &row_li {
-    buffer.push(&mut spill, row.clone()).unwrap();
+    block_on(buffer.push(&mut spill, row.clone())).unwrap();
   }
   assert_eq!(buffer.row_cnt(), 10);
   assert!(buffer.segment_cnt() >= 1);
 
-  let first: Vec<RowImage> = buffer.iter(&mut spill).map(|row| row.unwrap()).collect();
+  let first: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    })
+  };
   assert_eq!(first, row_li);
-  let second: Vec<RowImage> = buffer.iter(&mut spill).map(|row| row.unwrap()).collect();
+  let second: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    })
+  };
   assert_eq!(second, row_li);
 
   let segment_cnt = buffer.segment_cnt();
-  buffer.clear(&mut spill).unwrap();
+  block_on(buffer.clear(&mut spill)).unwrap();
   assert_eq!(spill.released_li.len(), segment_cnt);
   assert!(buffer.is_empty());
   assert_eq!(buffer.row_cnt(), 0);
@@ -1101,11 +1171,14 @@ fn corrupt_transition_segment_reports_internal_error() {
   let mut buffer = TransitionBuffer::new(0);
   for id in 0..3 {
     let row = RowImage::new(vec![OwnedDatum::Int4(id)]);
-    buffer.push(&mut spill, row).unwrap();
+    block_on(buffer.push(&mut spill, row)).unwrap();
   }
   assert_eq!(buffer.segment_cnt(), 3);
   spill.segment_li[0][0] ^= 0xff;
-  let err = buffer.iter(&mut spill).next().unwrap().unwrap_err();
+  let err = {
+    let mut iter = buffer.iter(&spill);
+    block_on(async { iter.next_row().await.unwrap().unwrap_err() })
+  };
   assert_eq!(err.sqlstate(), "XX000");
 }
 
@@ -1146,8 +1219,17 @@ fn transition_segment_round_trips_every_scalar() {
   ]);
   let mut spill = TestSpill::default();
   let mut buffer = TransitionBuffer::new(0);
-  buffer.push(&mut spill, row.clone()).unwrap();
-  let decoded: Vec<RowImage> = buffer.iter(&mut spill).map(|row| row.unwrap()).collect();
+  block_on(buffer.push(&mut spill, row.clone())).unwrap();
+  let decoded: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    })
+  };
   assert_eq!(decoded, vec![row]);
 }
 
@@ -1171,13 +1253,13 @@ fn command_id_visibility_hides_own_write() {
 #[test]
 fn recursion_guard_reports_54001() {
   let guard = StackGuard::new(1);
-  let token = guard.enter::<TestError>().unwrap();
+  let token = guard.enter().unwrap();
   assert_eq!(guard.depth(), 1);
-  let err = guard.enter::<TestError>().unwrap_err();
+  let err = guard.enter().unwrap_err();
   assert_eq!(err.sqlstate(), "54001");
   drop(token);
   assert_eq!(guard.depth(), 0);
-  assert!(guard.enter::<TestError>().is_ok());
+  assert!(guard.enter().is_ok());
 
   let set = TriggerSet::new(vec![trg(
     "loop",
@@ -1220,7 +1302,10 @@ fn on_conflict_rejects_update_transition_tables() {
     trigger.transition = alias;
     let set = TriggerSet::new(vec![trigger]).unwrap();
     assert_eq!(
-      set.check_on_conflict_update().unwrap_err().sqlstate(),
+      set
+        .check_on_conflict_update(ReplRole::Origin)
+        .unwrap_err()
+        .sqlstate(),
       "0A000"
     );
   }
@@ -1231,7 +1316,7 @@ fn on_conflict_rejects_update_transition_tables() {
     EventSet::UPDATE,
   )])
   .unwrap();
-  assert!(plain.check_on_conflict_update().is_ok());
+  assert!(plain.check_on_conflict_update(ReplRole::Origin).is_ok());
 }
 
 #[test]

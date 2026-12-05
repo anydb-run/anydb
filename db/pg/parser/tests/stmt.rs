@@ -1,9 +1,10 @@
 //! Focused DML, DDL and control-statement coverage.
 
+use anydb_base::LockStrength;
 use anydb_parser::{
   AlterObject, ConflictAction, ConflictTarget, CopyDirection, CopyTarget, CreateObject, DropKind,
-  ErrorKind, InsertSource, LockStrength, MergeMatch, Node, PolicyCommand, Stmt, TransactionKind,
-  TriggerTiming, parse,
+  ErrorKind, InsertSource, MergeMatch, Node, PolicyCommand, Stmt, TransactionKind, TriggerTiming,
+  parse,
 };
 
 mod common;

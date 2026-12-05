@@ -4,12 +4,11 @@ use std::cmp::Ordering;
 
 use anydb_base::{OwnedDatum, TimeoutBudget};
 use anydb_exec::{
-  DataRow, Error, ExecContext, Result as ExecResult, SortKeySpec, SysEvalHost, SysScanExec,
-  SysViewHostSpi, cmp_row, default_null_order, dialect_policy, txn_ddl_policy,
+  DataRow, Error, ExecContext, NoSysViewProvider, Result as ExecResult, SortKeySpec, SysEvalHost,
+  SysScanExec, SysViewHostSpi, cmp_row, default_null_order, dialect_policy, txn_ddl_policy,
 };
 use anydb_sql_dialect::{
-  MariaDbDialect, NoopSysViewProvider, NullsOrder, OracleDialect, PgDialect, SqlDialect,
-  SysViewLookup, SysViewProviderSpi,
+  MariaDbDialect, NullsOrder, OracleDialect, PgDialect, SqlDialect, SysViewProviderSpi,
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::TxnDdlPolicy;
@@ -18,32 +17,12 @@ use anydb_store::TxnDdlPolicy;
 struct MockProvider;
 
 impl SysViewProviderSpi for MockProvider {
-  type Value = String;
-  type Scan = ();
-  type Row = Vec<String>;
-
   fn is_billing_view(oid: u32) -> bool {
     oid == 42
   }
 
   fn is_system_relation(schema: &str, name: &str) -> bool {
     schema == "pg_catalog" && name == "pg_class"
-  }
-
-  fn scan_relation(_lookup: &SysViewLookup) -> Option<Self::Scan> {
-    None
-  }
-
-  fn eval_builtin(name: &str, _arg_li: &[Self::Value]) -> Option<Self::Value> {
-    (name == "current_database").then(|| String::from("mockdb"))
-  }
-
-  fn resolve_regclass(text: &str) -> Option<u32> {
-    (text == "mock_rel").then_some(7)
-  }
-
-  fn get_setting(name: &str) -> Option<String> {
-    (name == "search_path").then(|| String::from("mock"))
   }
 }
 
@@ -56,11 +35,13 @@ impl SysViewHostSpi for MockProvider {
   }
 
   fn regclass_oid(&self, text: &str) -> ExecResult<u32> {
-    Self::resolve_regclass(text).ok_or_else(|| Error::UnknownRelation(text.to_owned()))
+    (text == "mock_rel")
+      .then_some(7)
+      .ok_or_else(|| Error::UnknownRelation(text.to_owned()))
   }
 
   fn setting(&self, name: &str) -> Option<String> {
-    Self::get_setting(name)
+    (name == "search_path").then(|| String::from("mock"))
   }
 
   fn scan_row_li(&self, oid: u32, _attrelid: Option<u32>) -> ExecResult<Vec<DataRow>> {
@@ -73,7 +54,7 @@ impl SysViewHostSpi for MockProvider {
 }
 
 fn policy<D: SqlDialect>() -> anydb_exec::EvalPolicy {
-  let ctx = ExecContext::<D, NoopSysViewProvider>::new_in(TimeoutBudget::empty());
+  let ctx = ExecContext::<D, NoSysViewProvider>::new_in(TimeoutBudget::empty());
   ctx.policy()
 }
 
@@ -83,7 +64,7 @@ fn dialect_policy_is_built_from_compile_time_constants() {
   assert!(policy::<OracleDialect>().empty_str_is_null);
   assert!(!policy::<OracleDialect>().concat_null_propagates);
   assert!(policy::<MariaDbDialect>().div_by_zero_null);
-  assert!(policy::<MariaDbDialect>().overflow_saturate);
+  assert!(!policy::<MariaDbDialect>().overflow_saturate);
   assert!(!policy::<PgDialect>().div_by_zero_null);
 }
 
@@ -124,7 +105,7 @@ fn mock_provider_serves_host_services() {
   assert_eq!(value, OwnedDatum::Text("mockdb".into()));
   assert_eq!(host.regclass_oid("mock_rel").expect("regclass"), 7);
   assert_eq!(host.setting("search_path"), Some(String::from("mock")));
-  assert!(!NoopSysViewProvider::is_billing_view(42));
+  assert!(!NoSysViewProvider::is_billing_view(42));
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use anydb_base::OwnedDatum;
+use hipstr::LocalHipStr;
 
 use crate::{Error, Result};
 
@@ -6,70 +7,66 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, PartialEq)]
 pub struct VarSlot {
   /// Declared name.
-  pub name: String,
+  pub name: LocalHipStr<'static>,
   /// Current value.
   pub value: OwnedDatum,
   /// Whether assignments are rejected.
   pub constant: bool,
 }
 
-/// Lexical variable scope.
+/// Lexical variable scope backed by one flat slot vector.
 ///
-/// Frames are searched from the innermost to the outermost, so an inner
-/// `DECLARE` shadows an outer variable of the same name. A linear scan is the
-/// right trade-off here: procedural blocks typically declare a handful of
-/// variables, and a hash table would cost more than it saves.
-#[derive(Debug, Clone, PartialEq)]
+/// `frame_base_li` records where each active frame starts, so entering and
+/// leaving a block never allocates an inner vector and `pop_frame` is one
+/// `truncate`. Lookup still walks frames innermost-first, which is correct and
+/// cache-friendly for the handful of variables a routine typically declares.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct VarScope {
-  frame_li: Vec<Vec<VarSlot>>,
-}
-
-impl Default for VarScope {
-  fn default() -> Self {
-    Self {
-      frame_li: vec![Vec::new()],
-    }
-  }
+  slot_li: Vec<VarSlot>,
+  frame_base_li: Vec<usize>,
 }
 
 impl VarScope {
   /// Creates a scope with one empty root frame.
   pub fn new() -> Self {
-    Self::default()
+    Self {
+      slot_li: Vec::new(),
+      frame_base_li: vec![0],
+    }
   }
 
   /// Number of active frames.
   pub fn depth(&self) -> usize {
-    self.frame_li.len()
+    self.frame_base_li.len()
   }
 
   /// Pushes a new innermost frame.
   pub fn push_frame(&mut self) {
-    self.frame_li.push(Vec::new());
+    self.frame_base_li.push(self.slot_li.len());
   }
 
   /// Pops the innermost frame, leaving the root frame in place.
   pub fn pop_frame(&mut self) -> Option<Vec<VarSlot>> {
-    if self.frame_li.len() > 1 {
-      self.frame_li.pop()
-    } else {
-      None
+    if self.frame_base_li.len() <= 1 {
+      return None;
     }
+    let base = self.frame_base_li.pop()?;
+    Some(self.slot_li.split_off(base))
   }
 
   /// Declares a variable in the innermost frame.
   pub fn declare(
     &mut self,
-    name: impl Into<String>,
+    name: impl Into<LocalHipStr<'static>>,
     value: OwnedDatum,
     constant: bool,
   ) -> Result<()> {
     let name = name.into();
-    let frame = self.frame_li.last_mut().ok_or(Error::NoScopeFrame)?;
-    if frame.iter().any(|slot| slot.name == name) {
+    let base = self.frame_base_li.last().copied().unwrap_or(0);
+    if self.slot_li[base..].iter().any(|slot| slot.name == name) {
       return Err(Error::DuplicateVar(name));
     }
-    frame.push(VarSlot {
+    self.slot_li.push(VarSlot {
       name,
       value,
       constant,
@@ -80,26 +77,48 @@ impl VarScope {
   /// Looks a variable up from the innermost frame outwards.
   pub fn lookup(&self, name: &str) -> Option<&OwnedDatum> {
     self
-      .frame_li
+      .slot_li
       .iter()
       .rev()
-      .flat_map(|frame| frame.iter().rev())
       .find(|slot| slot.name == name)
       .map(|slot| &slot.value)
   }
 
+  /// Returns the absolute slot index of `name`.
+  pub(crate) fn slot_of(&self, name: &str) -> Option<usize> {
+    self.slot_li.iter().rposition(|slot| slot.name == name)
+  }
+
+  /// Checks that `name` names a mutable variable without touching it.
+  pub(crate) fn check_assignable(&self, name: &str) -> Result<()> {
+    match self.slot_of(name) {
+      Some(index) if self.slot_li[index].constant => {
+        Err(Error::ConstantVar(self.slot_li[index].name.clone()))
+      }
+      Some(_) => Ok(()),
+      None => Err(Error::UndefinedVar(LocalHipStr::from(name.to_owned()))),
+    }
+  }
+
   /// Assigns a new value, rejecting constants and missing names.
   pub fn assign(&mut self, name: &str, value: OwnedDatum) -> Result<()> {
-    for frame in self.frame_li.iter_mut().rev() {
-      if let Some(slot) = frame.iter_mut().rev().find(|slot| slot.name == name) {
-        if slot.constant {
-          return Err(Error::ConstantVar(name.to_owned()));
-        }
-        slot.value = value;
-        return Ok(());
+    match self.slot_of(name) {
+      Some(index) if self.slot_li[index].constant => {
+        Err(Error::ConstantVar(self.slot_li[index].name.clone()))
       }
+      Some(index) => {
+        self.slot_li[index].value = value;
+        Ok(())
+      }
+      None => Err(Error::UndefinedVar(LocalHipStr::from(name.to_owned()))),
     }
-    Err(Error::UndefinedVar(name.to_owned()))
+  }
+
+  /// Overwrites the value of an already validated slot.
+  pub(crate) fn assign_slot(&mut self, index: usize, value: OwnedDatum) {
+    if let Some(slot) = self.slot_li.get_mut(index) {
+      slot.value = value;
+    }
   }
 
   /// Whether any active frame declares `name`.

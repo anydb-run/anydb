@@ -9,8 +9,8 @@ use anydb_plan::{
 };
 use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};
 use anydb_sql_ir::{
-  BinaryOp, FromItem, Ident, IrExpr, IrStmt, JoinKind, NullOrder, ObjectName, OrderByItem,
-  SelectItem, SelectStmt, SortDir,
+  BinaryOp, FromItem, Ident, IrExpr, IrStmt, JoinCondition, JoinKind, NullOrder, ObjectName,
+  OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr, SortDir,
 };
 use hipstr::LocalHipStr;
 
@@ -93,18 +93,21 @@ impl Fixture {
 }
 
 fn select(order: bool) -> IrStmt {
-  IrStmt::Select(Box::new(SelectStmt {
-    item_li: vec![SelectItem {
-      expr: IrExpr::Column {
-        qualifier_li: Vec::new(),
-        name: Ident::new("id"),
-      },
-      alias: None,
-    }],
-    from_li: vec![FromItem::Table {
-      name: ObjectName::simple("t"),
-      alias: None,
-    }],
+  IrStmt::Select(Box::new(QueryStmt {
+    body: SetExpr::Select(Box::new(SelectCore {
+      item_li: vec![SelectItem {
+        expr: IrExpr::Column {
+          qualifier_li: Vec::new(),
+          name: Ident::new("id"),
+        },
+        alias: None,
+      }],
+      from_li: vec![FromItem::Table {
+        name: ObjectName::simple("t"),
+        alias: None,
+      }],
+      ..SelectCore::default()
+    })),
     order_by_li: if order {
       vec![OrderByItem {
         expr: IrExpr::Column {
@@ -112,12 +115,12 @@ fn select(order: bool) -> IrStmt {
           name: Ident::new("id"),
         },
         direction: SortDir::Asc,
-        nulls: None,
+        null_order: NullOrder::Default,
       }]
     } else {
       Vec::new()
     },
-    ..SelectStmt::default()
+    ..QueryStmt::default()
   }))
 }
 
@@ -204,37 +207,40 @@ fn splitter_uses_dialect_pushdown_safety() {
 }
 
 fn split_filter<D: SqlDialect>(fixture: &Fixture, db_name: &str, user: &str) -> PushdownPlan {
-  let stmt = IrStmt::Select(Box::new(SelectStmt {
-    item_li: vec![SelectItem {
-      expr: IrExpr::Column {
-        qualifier_li: Vec::new(),
-        name: Ident::new("id"),
-      },
-      alias: None,
-    }],
-    from_li: vec![FromItem::Table {
-      name: ObjectName::simple("t"),
-      alias: None,
-    }],
-    where_clause: Some(IrExpr::Binary {
-      op: BinaryOp::Eq,
-      left: Box::new(IrExpr::Binary {
-        op: BinaryOp::Concat,
-        left: Box::new(IrExpr::Column {
+  let stmt = IrStmt::Select(Box::new(QueryStmt {
+    body: SetExpr::Select(Box::new(SelectCore {
+      item_li: vec![SelectItem {
+        expr: IrExpr::Column {
           qualifier_li: Vec::new(),
-          name: Ident::new("name"),
+          name: Ident::new("id"),
+        },
+        alias: None,
+      }],
+      from_li: vec![FromItem::Table {
+        name: ObjectName::simple("t"),
+        alias: None,
+      }],
+      where_clause: Some(Box::new(IrExpr::Binary {
+        op: BinaryOp::Eq,
+        left: Box::new(IrExpr::Binary {
+          op: BinaryOp::Concat,
+          left: Box::new(IrExpr::Column {
+            qualifier_li: Vec::new(),
+            name: Ident::new("name"),
+          }),
+          right: Box::new(IrExpr::Column {
+            qualifier_li: Vec::new(),
+            name: Ident::new("name"),
+          }),
         }),
         right: Box::new(IrExpr::Column {
           qualifier_li: Vec::new(),
           name: Ident::new("name"),
         }),
-      }),
-      right: Box::new(IrExpr::Column {
-        qualifier_li: Vec::new(),
-        name: Ident::new("name"),
-      }),
-    }),
-    ..SelectStmt::default()
+      })),
+      ..SelectCore::default()
+    })),
+    ..QueryStmt::default()
   }));
   let plan = bind::<D>(fixture, ctx(db_name, user), &stmt).expect("bind");
   let reference = plan.as_ref();
@@ -245,28 +251,30 @@ fn split_filter<D: SqlDialect>(fixture: &Fixture, db_name: &str, user: &str) -> 
 
 #[test]
 fn join_using_resolves_both_sides_before_merging_scopes() {
-  let stmt = IrStmt::Select(Box::new(SelectStmt {
-    item_li: vec![SelectItem {
-      expr: IrExpr::Column {
-        qualifier_li: Vec::new(),
-        name: Ident::new("x"),
-      },
-      alias: None,
-    }],
-    from_li: vec![FromItem::Join {
-      kind: JoinKind::Inner,
-      left: Box::new(FromItem::Table {
-        name: ObjectName::simple("a"),
+  let stmt = IrStmt::Select(Box::new(QueryStmt {
+    body: SetExpr::Select(Box::new(SelectCore {
+      item_li: vec![SelectItem {
+        expr: IrExpr::Column {
+          qualifier_li: Vec::new(),
+          name: Ident::new("x"),
+        },
         alias: None,
-      }),
-      right: Box::new(FromItem::Table {
-        name: ObjectName::simple("b"),
-        alias: None,
-      }),
-      on: None,
-      using_li: vec![Ident::new("x")],
-    }],
-    ..SelectStmt::default()
+      }],
+      from_li: vec![FromItem::Join {
+        kind: JoinKind::Inner,
+        left: Box::new(FromItem::Table {
+          name: ObjectName::simple("a"),
+          alias: None,
+        }),
+        right: Box::new(FromItem::Table {
+          name: ObjectName::simple("b"),
+          alias: None,
+        }),
+        condition: JoinCondition::Using(vec![Ident::new("x")]),
+      }],
+      ..SelectCore::default()
+    })),
+    ..QueryStmt::default()
   }));
   let fixture = Fixture::new();
   let plan = bind::<PgDialect>(&fixture, ctx(OFFLINE_DB_NAME, "alice"), &stmt).expect("bind");

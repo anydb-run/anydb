@@ -1,9 +1,11 @@
 //! Compile-time monomorphization tests across PostgreSQL, MariaDB and Oracle dialects.
 
+use std::io::Error as IoError;
+
 use anydb_base::{DatabaseId, EngineKind, Error, TimeoutKind};
 use anydb_sql_dialect::{
-  MariaDbDialect, NamespaceModel, NoopSysViewProvider, NullsOrder, OracleDialect, PgDialect,
-  PushdownFeature, QuoteStyle, SqlDialect, SysViewLookup, SysViewProviderSpi, TxnDdlMode,
+  DmlCoercion, MariaDbDialect, NamespaceModel, NullsOrder, OracleDialect, OverflowMode, PgDialect,
+  PushdownFeature, QuoteStyle, SqlDialect, SysViewProviderSpi, TxnDdlMode,
 };
 
 fn normalize_ident<D: SqlDialect>(raw: &str, quoted: bool) -> String {
@@ -12,8 +14,47 @@ fn normalize_ident<D: SqlDialect>(raw: &str, quoted: bool) -> String {
   out
 }
 
+fn sample_error_li() -> Vec<Error> {
+  vec![
+    Error::NumericOutOfRange("int4"),
+    Error::DivisionByZero,
+    Error::NumericInvalid("decimal"),
+    Error::InvalidText("integer"),
+    Error::InvalidParameter("limit"),
+    Error::NumericNotFinite,
+    Error::Permission,
+    Error::SysTenant,
+    Error::Conflict,
+    Error::LimitExceeded("depth"),
+    Error::UndefinedTable("users"),
+    Error::DuplicateTable("users"),
+    Error::KeyRange("bounds"),
+    Error::Scope("keyspace"),
+    Error::Tso("bytes"),
+    Error::DatumType,
+    Error::Batch("width"),
+    Error::Protocol("frame"),
+    Error::Codec("wire"),
+    Error::Catalog("schema"),
+    Error::Sql("select"),
+    Error::Auth,
+    Error::Timeout(TimeoutKind::Statement),
+    Error::Timeout(TimeoutKind::Transaction),
+    Error::Timeout(TimeoutKind::IdleInTransaction),
+    Error::Timeout(TimeoutKind::IdleSession),
+    Error::Timeout(TimeoutKind::Lock),
+    Error::Canceled,
+    Error::Internal("invariant"),
+    Error::FailedTxn,
+    Error::Deadlock,
+    Error::Unsupported("merge"),
+    Error::ActiveTxn,
+    Error::Io(IoError::other("socket")),
+  ]
+}
+
 #[test]
-fn identifier_folding_and_quotes_follow_each_dialect() {
+fn identifier_folding_and_quote_style() {
   assert_eq!(PgDialect::QUOTE_STYLE, QuoteStyle::DoubleQuote);
   assert_eq!(MariaDbDialect::QUOTE_STYLE, QuoteStyle::Backtick);
   assert_eq!(OracleDialect::QUOTE_STYLE, QuoteStyle::DoubleQuote);
@@ -23,10 +64,16 @@ fn identifier_folding_and_quotes_follow_each_dialect() {
   assert_eq!(normalize_ident::<OracleDialect>("emp_no", false), "EMP_NO");
   assert_eq!(normalize_ident::<OracleDialect>("emp_no", true), "emp_no");
   assert_eq!(normalize_ident::<MariaDbDialect>("Orders", false), "Orders");
+
+  // ASCII folding must preserve non-ASCII bytes and never re-encode them.
+  assert_eq!(normalize_ident::<PgDialect>("École", false), "École");
+  assert_eq!(normalize_ident::<OracleDialect>("École", false), "ÉCOLE");
+  assert_eq!(normalize_ident::<PgDialect>("École", true), "École");
+  assert_eq!(normalize_ident::<MariaDbDialect>("École", false), "École");
 }
 
 #[test]
-fn null_namespace_ddl_and_pushdown_policies() {
+fn null_namespace_ddl_and_pushdown_policy() {
   const {
     assert!(!OracleDialect::CONCAT_NULL_PROPAGATES);
     assert!(PgDialect::CONCAT_NULL_PROPAGATES);
@@ -58,6 +105,13 @@ fn null_namespace_ddl_and_pushdown_policies() {
       OracleDialect::TXN_DDL_MODE,
       TxnDdlMode::ImplicitCommitBeforeAfter
     ));
+    assert!(matches!(PgDialect::OVERFLOW_MODE, OverflowMode::Error));
+    assert!(matches!(MariaDbDialect::OVERFLOW_MODE, OverflowMode::Error));
+    assert!(matches!(
+      MariaDbDialect::DML_OVERFLOW_MODE,
+      DmlCoercion::SaturateWarning
+    ));
+    assert!(matches!(PgDialect::DML_OVERFLOW_MODE, DmlCoercion::Error));
   }
 
   assert!(!PgDialect::is_empty_str_null(""));
@@ -74,16 +128,41 @@ fn null_namespace_ddl_and_pushdown_policies() {
   assert!(MariaDbDialect::tikv_pushdown_safe(
     PushdownFeature::UnsignedInt
   ));
+  assert!(!MariaDbDialect::tikv_pushdown_safe(
+    PushdownFeature::DivExpr
+  ));
   assert!(!PgDialect::tikv_pushdown_safe(PushdownFeature::UnsignedInt));
 }
 
 #[test]
-fn error_mapping_produces_native_codes_per_dialect() {
+fn error_mapping_native_code_per_dialect() {
   const {
     assert!(matches!(PgDialect::KIND, EngineKind::Pg));
     assert!(matches!(MariaDbDialect::KIND, EngineKind::MariaDb));
     assert!(matches!(OracleDialect::KIND, EngineKind::Oracle));
   }
+
+  // Every engine-neutral variant must map to a complete dialect diagnostic.
+  for err in sample_error_li() {
+    for (code, message) in [
+      {
+        let diag = PgDialect::map_error(&err);
+        (diag.code, diag.message)
+      },
+      {
+        let diag = MariaDbDialect::map_error(&err);
+        (diag.code, diag.message)
+      },
+      {
+        let diag = OracleDialect::map_error(&err);
+        (diag.code, diag.message)
+      },
+    ] {
+      assert!(!code.is_empty());
+      assert!(!message.is_empty());
+    }
+  }
+
   let undef = Error::UndefinedTable("users");
   assert_eq!(PgDialect::map_error(&undef).code, "42P01");
   assert_eq!(MariaDbDialect::map_error(&undef).vendor_errno, 1146);
@@ -99,31 +178,116 @@ fn error_mapping_produces_native_codes_per_dialect() {
   assert_eq!(PgDialect::map_error(&stmt_to).code, "57014");
   assert_eq!(MariaDbDialect::map_error(&stmt_to).vendor_errno, 1969);
   assert_eq!(OracleDialect::map_error(&stmt_to).code, "ORA-01013");
+
+  // MariaDB 13 exact errno/SQLSTATE pairs.
+  let overflow = Error::NumericOutOfRange("int8");
+  assert_eq!(MariaDbDialect::map_error(&overflow).vendor_errno, 1690);
+  assert_eq!(MariaDbDialect::map_error(&overflow).code, "22003");
+  let bad_numeric = Error::NumericInvalid("decimal");
+  assert_eq!(MariaDbDialect::map_error(&bad_numeric).code, "22007");
+  let too_big = Error::LimitExceeded("join");
+  assert_eq!(MariaDbDialect::map_error(&too_big).code, "42000");
+  assert_eq!(MariaDbDialect::map_error(&too_big).vendor_errno, 1104);
+  let active = Error::ActiveTxn;
+  assert_eq!(MariaDbDialect::map_error(&active).vendor_errno, 1192);
+  assert_eq!(MariaDbDialect::map_error(&active).code, "HY000");
+  let io = Error::Io(IoError::other("socket"));
+  assert_eq!(MariaDbDialect::map_error(&io).code, "08S01");
+  assert_eq!(MariaDbDialect::map_error(&io).vendor_errno, 1158);
+  let idle = Error::Timeout(TimeoutKind::IdleSession);
+  assert_eq!(MariaDbDialect::map_error(&idle).vendor_errno, 1184);
+  assert_eq!(MariaDbDialect::map_error(&idle).code, "08S01");
+  let failed = Error::FailedTxn;
+  assert_ne!(MariaDbDialect::map_error(&failed).vendor_errno, 1196);
 }
 
 #[test]
-fn reserved_keyword_classification_matches_each_dialect() {
-  assert!(PgDialect::is_reserved_keyword("select"));
-  assert!(PgDialect::is_reserved_keyword("between"));
-  assert!(!PgDialect::is_reserved_keyword("orders"));
-  assert!(MariaDbDialect::is_reserved_keyword("SELECT"));
-  assert!(MariaDbDialect::is_reserved_keyword("accessible"));
-  assert!(!MariaDbDialect::is_reserved_keyword("orders"));
-  assert!(OracleDialect::is_reserved_keyword("SELECT"));
-  assert!(OracleDialect::is_reserved_keyword("ROWNUM"));
-  assert!(!OracleDialect::is_reserved_keyword("ORDERS"));
+fn reserved_keyword_classification_is_case_insensitive() {
+  for dialect in ["pg", "mariadb", "oracle"] {
+    let probe = |word: &str| match dialect {
+      "pg" => PgDialect::is_reserved_keyword(word),
+      "mariadb" => MariaDbDialect::is_reserved_keyword(word),
+      _ => OracleDialect::is_reserved_keyword(word),
+    };
+    assert!(probe("select"), "{dialect} must treat SELECT as reserved");
+    assert!(probe("SELECT"), "{dialect} must match upper case");
+    assert!(probe("Select"), "{dialect} must match mixed case");
+    assert!(!probe("orders"), "{dialect} must accept a plain identifier");
+    assert!(!probe("École"), "{dialect} must reject non-ASCII probes");
+  }
+
+  // MariaDB 13 keywords that MySQL 8.0 tables mistook for non-reserved.
+  for word in [
+    "returning",
+    "offset",
+    "current_role",
+    "vector",
+    "begin",
+    "portion",
+    "deny",
+    "conversion",
+    "current_path",
+    "stats_persistent",
+    "stats_auto_recalc",
+    "stats_sample_pages",
+  ] {
+    assert!(
+      MariaDbDialect::is_reserved_keyword(word),
+      "MariaDB must quote {word}"
+    );
+  }
+  // Keywords that do not exist in MariaDB lex.h must not be reported.
+  for word in ["accessible", "optimizer_costs"] {
+    assert!(
+      !MariaDbDialect::is_reserved_keyword(word),
+      "MariaDB must not quote {word}"
+    );
+  }
+
+  // IvorySQL 6 reserved keywords missing from the Oracle table.
+  for word in [
+    "case",
+    "cast",
+    "constraint",
+    "end",
+    "false",
+    "fetch",
+    "foreign",
+    "limit",
+    "offset",
+    "only",
+    "primary",
+    "references",
+    "returning",
+    "true",
+    "using",
+    "when",
+    "window",
+  ] {
+    assert!(
+      OracleDialect::is_reserved_keyword(word),
+      "Oracle must quote {word}"
+    );
+  }
+}
+
+struct LocalProvider;
+
+impl SysViewProviderSpi for LocalProvider {
+  fn is_billing_view(oid: u32) -> bool {
+    oid == 9_001
+  }
+
+  fn is_system_relation(schema: &str, name: &str) -> bool {
+    schema == "pg_catalog" && name == "pg_class"
+  }
 }
 
 #[test]
-fn noop_system_view_provider_reports_every_lookup_as_missing() {
-  let lookup = SysViewLookup::new(DatabaseId::new(1), "pg_catalog", "pg_class");
-  assert!(!NoopSysViewProvider::is_billing_view(9_001));
-  assert!(!NoopSysViewProvider::is_system_relation(
-    "pg_catalog",
-    "pg_class"
-  ));
-  assert!(NoopSysViewProvider::scan_relation(&lookup).is_none());
-  assert!(NoopSysViewProvider::eval_builtin("current_database", &[]).is_none());
-  assert!(NoopSysViewProvider::resolve_regclass("t").is_none());
-  assert!(NoopSysViewProvider::get_setting("search_path").is_none());
+fn compile_time_provider_reports_context_free_fact() {
+  assert!(LocalProvider::is_billing_view(9_001));
+  assert!(!LocalProvider::is_billing_view(1));
+  assert!(LocalProvider::is_system_relation("pg_catalog", "pg_class"));
+  assert!(!LocalProvider::is_system_relation("public", "pg_class"));
+  assert_eq!(DatabaseId::new(1).get(), 1);
 }

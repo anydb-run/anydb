@@ -11,7 +11,8 @@
 use std::{borrow::Cow, collections::VecDeque, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, Datum, KeyBound, KeyRange, OwnedDatum, PgNumeric, SqlType, TimeoutBudget, strinc,
+  ColId, Datum, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum, PgNumeric, SqlType,
+  TimeoutBudget, strinc,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
 use anydb_index::{
@@ -24,7 +25,7 @@ use anydb_kv::{
 use anydb_kv_proto::tipb::FieldType;
 use anydb_plan::{PlanIr, SystemColumn};
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
-use anydb_store::{LockStrength, LockWaitPolicy, SqlTxn, TableStore};
+use anydb_store::{SqlTxn, TableStore};
 use hio::sync::Mutex;
 use ihash::HashSet;
 use jiff::Timestamp;
@@ -684,7 +685,7 @@ pub struct PointGetExec {
   out_ty: Vec<SqlType>,
   sys_col_li: Vec<SystemColumn>,
   residual: Option<Predicate>,
-  lock: Option<(LockStrength, LockWaitPolicy)>,
+  lock: Option<(LockStrength, LockWait)>,
   done: bool,
 }
 
@@ -723,7 +724,7 @@ impl PointGetExec {
   }
 
   /// Requests `FOR UPDATE` / `FOR SHARE` style pessimistic locks.
-  pub fn with_lock(mut self, strength: LockStrength, policy: LockWaitPolicy) -> Self {
+  pub fn with_lock(mut self, strength: LockStrength, policy: LockWait) -> Self {
     self.lock = Some((strength, policy));
     self
   }
@@ -745,7 +746,7 @@ impl PointGetExec {
         .collect();
       let mut txn = ctx.race(self.txn.lock()).await?;
       let is_rc = txn.isolation().is_read_committed();
-      if policy == LockWaitPolicy::SkipLocked || is_rc {
+      if policy == LockWait::SkipLocked || is_rc {
         let meta = self.store.meta();
         let phys_table_id = meta.phys_table_id;
         let scope_id = meta.scope_id;
@@ -1714,7 +1715,7 @@ pub struct TableScanExec {
   out_ty: Vec<SqlType>,
   sys_col_li: Vec<SystemColumn>,
   residual: Option<Predicate>,
-  lock: Option<(LockStrength, LockWaitPolicy)>,
+  lock: Option<(LockStrength, LockWait)>,
   start: Option<Vec<u8>>,
   stop: Option<Vec<u8>>,
   range_li: TableRangeLi,
@@ -1773,7 +1774,7 @@ impl TableScanExec {
   }
 
   /// Requests `FOR UPDATE` / `FOR SHARE` style pessimistic row locks.
-  pub fn with_lock(mut self, strength: LockStrength, policy: LockWaitPolicy) -> Self {
+  pub fn with_lock(mut self, strength: LockStrength, policy: LockWait) -> Self {
     self.lock = Some((strength, policy));
     self
   }
@@ -1922,7 +1923,7 @@ impl TableScanExec {
       }
       let skip_locked = self
         .lock
-        .is_some_and(|(_, policy)| policy == LockWaitPolicy::SkipLocked);
+        .is_some_and(|(_, policy)| policy == LockWait::SkipLocked);
       let scan_lim = if self.residual.is_some() || skip_locked {
         TABLE_SCAN_LIMIT
       } else {
@@ -1978,12 +1979,11 @@ impl TableScanExec {
           let mut txn = ctx.race(self.txn.lock()).await?;
           let ts = txn.start_ts();
           let rc = txn.isolation().is_read_committed();
-          let lock_scan_lim =
-            if self.residual.is_some() || policy == LockWaitPolicy::SkipLocked || rc {
-              TABLE_SCAN_LIMIT
-            } else {
-              u32::try_from(remaining_lim).unwrap_or(u32::MAX)
-            };
+          let lock_scan_lim = if self.residual.is_some() || policy == LockWait::SkipLocked || rc {
+            TABLE_SCAN_LIMIT
+          } else {
+            u32::try_from(remaining_lim).unwrap_or(u32::MAX)
+          };
           let pair_li = ctx
             .race(Box::pin(store.scan_raw_dir(
               &mut txn,

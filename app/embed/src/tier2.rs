@@ -43,7 +43,7 @@ use anydb_plugin_spi::{PluginFuncDef, PluginVolatility};
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
   DEFAULT_MAX_STACK_DEPTH, Enable, EngineError, Error as TriggerError, Event, EventSet,
-  HostFailure, Level, ReplRole, RowAction, RowImage, SpillHandle, StackGuard, Timing,
+  HostFailure, IndexEntry, Level, ReplRole, RowAction, RowImage, SpillHandle, StackGuard, Timing,
   TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost, TriggerMeta,
   TriggerRunner, TriggerSet,
 };
@@ -958,7 +958,10 @@ impl Tier2State {
   }
 
   /// Fires statement triggers of `event` and `timing` against `host`.
-  pub(crate) fn fire_statement_with_host(&self, req: StmtTriggerReq<'_>) -> Result<u64, String> {
+  pub(crate) async fn fire_statement_with_host(
+    &self,
+    req: StmtTriggerReq<'_>,
+  ) -> Result<u64, String> {
     let StmtTriggerReq {
       table_id,
       meta,
@@ -977,12 +980,10 @@ impl Tier2State {
       return Ok(0);
     }
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let func_map = self.func_map.borrow();
-    let part_map = self.part_map.borrow();
     let mut trig_host = TriggerHostImpl {
-      func_li: &func_map,
+      func_li: &self.func_map,
       host,
-      part_map: &part_map,
+      part_map: &self.part_map,
       meta,
       fired: 0,
     };
@@ -998,12 +999,13 @@ impl Tier2State {
     );
     runner
       .fire_statement(timing, event, &[], capture)
+      .await
       .map_err(|err| err.to_string())?;
     Ok(trig_host.fired)
   }
 
   /// Fires `BEFORE INSERT` / `BEFORE UPDATE` row triggers and returns the [`RowAction`].
-  pub(crate) fn fire_before_row(&self, req: BeforeRowReq<'_>) -> Result<RowAction, String> {
+  pub(crate) async fn fire_before_row(&self, req: BeforeRowReq<'_>) -> Result<RowAction, String> {
     let BeforeRowReq {
       table_id,
       meta,
@@ -1030,12 +1032,10 @@ impl Tier2State {
       ));
     }
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let func_map = self.func_map.borrow();
-    let part_map = self.part_map.borrow();
     let mut trig_host = TriggerHostImpl {
-      func_li: &func_map,
+      func_li: &self.func_map,
       host,
-      part_map: &part_map,
+      part_map: &self.part_map,
       meta,
       fired: 0,
     };
@@ -1051,11 +1051,12 @@ impl Tier2State {
     );
     runner
       .before_row(event, old, new, target_col_li)
+      .await
       .map_err(|err| err.to_string())
   }
 
   /// Fires `AFTER` row triggers for an affected tuple.
-  pub(crate) fn fire_after_row(&self, req: AfterRowReq<'_>) -> Result<(), String> {
+  pub(crate) async fn fire_after_row(&self, req: AfterRowReq<'_>) -> Result<(), String> {
     let AfterRowReq {
       table_id,
       meta,
@@ -1076,12 +1077,10 @@ impl Tier2State {
       return Ok(());
     }
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let func_map = self.func_map.borrow();
-    let part_map = self.part_map.borrow();
     let mut trig_host = TriggerHostImpl {
-      func_li: &func_map,
+      func_li: &self.func_map,
       host,
-      part_map: &part_map,
+      part_map: &self.part_map,
       meta,
       fired: 0,
     };
@@ -1097,11 +1096,12 @@ impl Tier2State {
     );
     runner
       .after_row(event, old, new, target_col_li, capture)
+      .await
       .map_err(|err| err.to_string())
   }
 
   /// Captures one affected row's `OLD`/`NEW` image into `capture` for transition tables.
-  pub(crate) fn capture_transition_row(
+  pub(crate) async fn capture_transition_row(
     capture: &mut TransitionCapture,
     old: Option<RowImage>,
     new: Option<RowImage>,
@@ -1110,11 +1110,13 @@ impl Tier2State {
     if let Some(row) = old {
       capture
         .push_old(&mut spill, row)
+        .await
         .map_err(|err| err.to_string())?;
     }
     if let Some(row) = new {
       capture
         .push_new(&mut spill, row)
+        .await
         .map_err(|err| err.to_string())?;
     }
     Ok(())
@@ -1128,7 +1130,7 @@ impl Tier2State {
   /// # Errors
   ///
   /// Returns the trigger-engine failure or a function-body failure.
-  pub fn fire_statement(
+  pub async fn fire_statement(
     &self,
     table_id: u64,
     meta: &TableMeta,
@@ -1136,14 +1138,16 @@ impl Tier2State {
     timing: Timing,
   ) -> Result<u64, String> {
     let mut host = PlSessionHost::empty();
-    self.fire_statement_with_host(StmtTriggerReq {
-      table_id,
-      meta,
-      event,
-      timing,
-      host: &mut host,
-      capture: None,
-    })
+    self
+      .fire_statement_with_host(StmtTriggerReq {
+        table_id,
+        meta,
+        event,
+        timing,
+        host: &mut host,
+        capture: None,
+      })
+      .await
   }
 
   /// Stores one row-security policy.
@@ -1944,14 +1948,14 @@ struct MemorySpill {
 impl TransitionSpill for MemorySpill {
   type Error = Tier2Error;
 
-  fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, Self::Error> {
+  async fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, Self::Error> {
     let handle = self.next;
     self.next = self.next.saturating_add(1);
     self.page_map.insert(handle, raw.to_vec());
     Ok(SpillHandle(handle))
   }
 
-  fn read(&mut self, handle: SpillHandle) -> Result<Vec<u8>, Self::Error> {
+  async fn read(&self, handle: SpillHandle) -> Result<Vec<u8>, Self::Error> {
     self
       .page_map
       .get(&handle.0)
@@ -1959,7 +1963,7 @@ impl TransitionSpill for MemorySpill {
       .ok_or_else(|| Tier2Error(String::from("unknown transition spill segment")))
   }
 
-  fn release(&mut self, handle: SpillHandle) -> Result<(), Self::Error> {
+  async fn release(&mut self, handle: SpillHandle) -> Result<(), Self::Error> {
     self.page_map.remove(&handle.0);
     Ok(())
   }
@@ -1968,11 +1972,11 @@ impl TransitionSpill for MemorySpill {
 /// Host bridging trigger dispatch to compiled PL/pgSQL functions and SQL execution.
 struct TriggerHostImpl<'a> {
   /// Registered routines.
-  func_li: &'a HashMap<String, CompiledFunction>,
+  func_li: &'a RefCell<HashMap<String, CompiledFunction>>,
   /// Transactional SQL host.
   host: &'a mut PlSessionHost,
   /// Declarative partition registry.
-  part_map: &'a HashMap<String, PartitionEntry>,
+  part_map: &'a RefCell<HashMap<String, PartitionEntry>>,
   /// Target relation metadata.
   meta: &'a TableMeta,
   /// Number of trigger functions invoked.
@@ -1987,16 +1991,15 @@ impl TriggerHostImpl<'_> {
     new: Option<&RowImage>,
   ) -> Result<Option<RowImage>, Tier2Error> {
     let func_name = trigger.function.as_str().to_ascii_lowercase();
-    let func = self
-      .func_li
-      .get(func_name.as_str())
-      .cloned()
-      .ok_or_else(|| {
+    let func = {
+      let func_li = self.func_li.borrow();
+      func_li.get(func_name.as_str()).cloned().ok_or_else(|| {
         Tier2Error(format!(
           "trigger function \"{}\" does not exist",
           trigger.function
         ))
-      })?;
+      })?
+    };
     let cfg = CallCfg {
       top_level: false,
       explicit_txn: false,
@@ -2031,7 +2034,7 @@ impl TriggerHostImpl<'_> {
 impl TriggerHost for TriggerHostImpl<'_> {
   type Error = Tier2Error;
 
-  fn eval_when(
+  async fn eval_when(
     &mut self,
     expr: &str,
     old: Option<&RowImage>,
@@ -2044,7 +2047,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
     Ok(matches!(val, OwnedDatum::Bool(true)))
   }
 
-  fn invoke_row(
+  async fn invoke_row(
     &mut self,
     trigger: &TriggerMeta,
     _event: Event,
@@ -2054,7 +2057,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
     self.invoke_row_inner(trigger, old, new)
   }
 
-  fn invoke_row_with_transition<S: TransitionSpill>(
+  async fn invoke_row_with_transition<S: TransitionSpill>(
     &mut self,
     trigger: &TriggerMeta,
     _event: Event,
@@ -2062,35 +2065,34 @@ impl TriggerHost for TriggerHostImpl<'_> {
     new: Option<&RowImage>,
     transition: &mut TransitionTable<'_, S>,
   ) -> Result<Option<RowImage>, Self::Error> {
-    let mounted = mount_transition_li(self.host, self.meta, Some(transition))?;
+    let mounted = mount_transition_li(self.host, self.meta, Some(transition)).await?;
     let res = self.invoke_row_inner(trigger, old, new);
     unmount_transition_li(self.host, &mounted);
     res
   }
 
-  fn invoke_statement<S: TransitionSpill>(
+  async fn invoke_statement<S: TransitionSpill>(
     &mut self,
     trigger: &TriggerMeta,
     _event: Event,
     transition: Option<&mut TransitionTable<'_, S>>,
   ) -> Result<(), Self::Error> {
     let func_name = trigger.function.as_str().to_ascii_lowercase();
-    let func = self
-      .func_li
-      .get(func_name.as_str())
-      .cloned()
-      .ok_or_else(|| {
+    let func = {
+      let func_li = self.func_li.borrow();
+      func_li.get(func_name.as_str()).cloned().ok_or_else(|| {
         Tier2Error(format!(
           "trigger function \"{}\" does not exist",
           trigger.function
         ))
-      })?;
+      })?
+    };
     let cfg = CallCfg {
       top_level: false,
       explicit_txn: false,
       trigger: true,
     };
-    let mounted = mount_transition_li(self.host, self.meta, transition)?;
+    let mounted = mount_transition_li(self.host, self.meta, transition).await?;
     let res = if func.ret == RetKind::Trigger {
       invoke_trigger(&func, self.host, None, None, cfg)
     } else {
@@ -2102,7 +2104,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
     Ok(())
   }
 
-  fn recompute_generated(
+  async fn recompute_generated(
     &mut self,
     meta: &TableMeta,
     row: &mut RowImage,
@@ -2110,7 +2112,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
     recompute_generated_with_host(meta, row, self.host)
   }
 
-  fn check_expr(&mut self, expr_raw: &[u8], row: &RowImage) -> Result<bool, Self::Error> {
+  async fn check_expr(&mut self, expr_raw: &[u8], row: &RowImage) -> Result<bool, Self::Error> {
     let Ok(expr_sql) = from_utf8(expr_raw) else {
       return Ok(true);
     };
@@ -2121,20 +2123,21 @@ impl TriggerHost for TriggerHostImpl<'_> {
     Ok(!matches!(val, OwnedDatum::Bool(false)))
   }
 
-  fn index_key(
+  async fn index_entry(
     &mut self,
     _index: &IndexMeta,
     _row: &RowImage,
-  ) -> Result<Option<Vec<u8>>, Self::Error> {
+  ) -> Result<Option<IndexEntry>, Self::Error> {
     Ok(None)
   }
 
-  fn route_partition(
+  async fn route_partition(
     &mut self,
     meta: &TableMeta,
     row: &RowImage,
   ) -> Result<Option<TableId>, Self::Error> {
-    let Some(entry) = self.part_map.get(&meta.name.as_str().to_ascii_lowercase()) else {
+    let part_map = self.part_map.borrow();
+    let Some(entry) = part_map.get(&meta.name.as_str().to_ascii_lowercase()) else {
       return Ok(None);
     };
     let mut key_tuple = Vec::with_capacity(entry.key_col_li.len());
@@ -2173,7 +2176,7 @@ fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(),
   Ok(())
 }
 
-fn mount_transition_li<S: TransitionSpill>(
+async fn mount_transition_li<S: TransitionSpill>(
   host: &mut PlSessionHost,
   meta: &TableMeta,
   transition: Option<&mut TransitionTable<'_, S>>,
@@ -2183,23 +2186,23 @@ fn mount_transition_li<S: TransitionSpill>(
     return Ok(mounted);
   };
   if let Some(alias) = tbl.old_alias().map(str::to_owned)
-    && let Some(iter) = tbl.old_row_iter()
+    && let Some(mut iter) = tbl.old_row_iter()
   {
     let mut row_li = Vec::new();
-    for item in iter {
+    while let Some(item) = iter.next_row().await {
       let img = item.map_err(|err| Tier2Error(err.to_string()))?;
-      row_li.push(img.val_li);
+      row_li.push(img.into_owned().val_li);
     }
     host.mount_transition_table(&alias, meta, row_li);
     mounted.push(alias);
   }
   if let Some(alias) = tbl.new_alias().map(str::to_owned)
-    && let Some(iter) = tbl.new_row_iter()
+    && let Some(mut iter) = tbl.new_row_iter()
   {
     let mut row_li = Vec::new();
-    for item in iter {
+    while let Some(item) = iter.next_row().await {
       let img = item.map_err(|err| Tier2Error(err.to_string()))?;
-      row_li.push(img.val_li);
+      row_li.push(img.into_owned().val_li);
     }
     host.mount_transition_table(&alias, meta, row_li);
     mounted.push(alias);
