@@ -386,7 +386,10 @@ fn rebase_never_reuses_an_explicit_id() -> TestResult {
 
     let other = key(13);
     cache.alloc_one(other, AutoIdKind::Int8, 0).await?;
-    let moved = cache.store().rebase(other, 500, i64::MAX).await?;
+    let moved = cache
+      .store()
+      .rebase(other, 500, i64::MAX, anydb_base::TimeoutBudget::empty())
+      .await?;
     assert_eq!(moved, 500);
     cache.rebase(other, AutoIdKind::Int8, 100, 0).await?;
     let after = cache.alloc_one(other, AutoIdKind::Int8, 0).await?;
@@ -478,6 +481,30 @@ fn single_flight_shares_one_store_call() -> TestResult {
     id_li.sort_unstable();
     assert_eq!(id_li, [9, 10, 11, 12]);
     assert_eq!(cache.store().fetch_cnt(), 3);
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn rebase_after_a_durable_reset_does_not_spin_refills() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let hot = key(19);
+    for _ in 0..8 {
+      cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
+    }
+    assert_eq!(cache.store().fetch_cnt(), 1);
+    // Another node resets the durable watermark; the cached cursor must follow
+    // the durable value instead of issuing one refill per cached step.
+    cache
+      .store()
+      .remove(hot, anydb_base::TimeoutBudget::empty())
+      .await?;
+    cache.rebase(hot, AutoIdKind::Int8, 0, 0).await?;
+    assert_eq!(cache.alloc_one(hot, AutoIdKind::Int8, 0).await?, 1);
+    assert_eq!(cache.store().fetch_cnt(), 2);
     Ok::<(), AutoIdErr>(())
   })?;
   Ok(())

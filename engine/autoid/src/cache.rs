@@ -5,30 +5,30 @@
 //! and shrinks back when the TTL expires with many rows unused, so a burst costs
 //! O(log step) storage round trips while an idle table keeps its restart gap
 //! below `min_step`. Concurrent allocations of the same key share one in-flight
-//! store call through a local single-flight queue. The resident window count is
-//! hard bounded by an intrusive LRU over `hio_slab::Slab` and `ihash::HashMap`,
-//! so a node serving 100M+ tenants keeps a constant footprint.
+//! store call through an `hio::sync::Notify` single-flight queue. The resident
+//! window count is hard bounded by an intrusive LRU over `hio_slab::Slab` and
+//! `ihash::HashMap`, and the backing containers start small and grow lazily.
 
-use core::{
-  cell::RefCell,
-  future::Future,
-  pin::Pin,
-  task::{Context, Poll, Waker},
+use core::cell::RefCell;
+use std::{ops::RangeInclusive, rc::Rc, time::Instant};
+
+use anydb_base::TimeoutBudget;
+use hio::{
+  ReclaimId, sync::Notify, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim,
 };
-use std::{collections::hash_map::Entry, ops::RangeInclusive, rc::Rc};
-
-use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim};
 use hio_slab::Slab;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{AutoIdErr, Result},
   model::{AutoIdCfg, AutoIdKey, AutoIdKind},
-  store::AutoIdStore,
+  store::{AutoIdStore, FetchReq},
 };
 
 /// Sentinel of an empty recency link.
 const NIL: u32 = u32::MAX;
+/// Smallest container capacity allocated before the cache grows.
+const INITIAL_CAP: usize = 64;
 
 /// One resident auto-increment window.
 #[derive(Debug, Clone, Copy)]
@@ -48,11 +48,17 @@ pub struct AutoIdSlot {
   /// Timestamp at which the current window was fetched.
   pub fetched_at_ms: u64,
   /// Previous recency link.
-  pub prev: u32,
+  prev: u32,
   /// Next recency link.
-  pub next_link: u32,
+  next_link: u32,
   /// Whether `[next, end]` still holds identifiers.
   pub has_batch: bool,
+}
+
+/// One requested refill window.
+struct RefillReq {
+  step: u64,
+  min_count: u64,
 }
 
 /// Result of one single-identifier take.
@@ -78,6 +84,8 @@ struct CacheState {
   max_step_i32: u64,
   slot_li: Slab<AutoIdSlot>,
   index: HashMap<AutoIdKey, u32>,
+  /// Durable watermark observed by a rebase that may race an in-flight refill.
+  floor: HashMap<AutoIdKey, i64>,
   head: u32,
   tail: u32,
 }
@@ -85,9 +93,10 @@ struct CacheState {
 impl CacheState {
   /// Largest step allowed for one identifier type.
   fn eff_step(&self, kind: AutoIdKind) -> u64 {
-    let capped = match kind {
-      AutoIdKind::Int4 => self.max_step.min(self.max_step_i32),
-      AutoIdKind::Int8 => self.max_step,
+    let capped = if kind.is_32bit() {
+      self.max_step.min(self.max_step_i32)
+    } else {
+      self.max_step
     };
     capped.max(self.min_step)
   }
@@ -146,17 +155,22 @@ impl CacheState {
       Some(idx) => idx,
       None => self.ensure_slot(key, kind, now_ms),
     };
+    let floor = self.floor.get(&key).copied();
     if let Some(slot) = self.slot_li.get_mut(idx) {
       // A stale in-flight reservation must not move `next` below a rebase
       // watermark that landed while it was awaiting the store.
-      let start = start.max(slot.next);
+      let mut start = start.max(slot.next);
+      if let Some(floor) = floor {
+        start = start.max(floor.saturating_add(1));
+      }
       slot.kind = kind;
       slot.next = start;
-      slot.end = end;
+      // Out-of-order concurrent reservations must never shrink the window.
+      slot.end = slot.end.max(end);
       slot.batch_start = start;
       slot.step = slot.step.max(step).min(eff);
       slot.fetched_at_ms = now_ms;
-      slot.has_batch = start <= end;
+      slot.has_batch = start <= slot.end;
     }
     self.touch(idx);
   }
@@ -200,6 +214,7 @@ impl CacheState {
             slot.has_batch = false;
           }
         }
+        self.clear_floor_if_passed(key, id);
         self.touch(idx);
         return Take::Id(id);
       }
@@ -227,7 +242,8 @@ impl CacheState {
     Take::Refill
   }
 
-  /// Takes `count` contiguous identifiers or reports that a store call is required.
+  /// Takes `count` contiguous identifiers or reports that a reservation is
+  /// required.
   fn take_batch(
     &mut self,
     key: AutoIdKey,
@@ -264,7 +280,7 @@ impl CacheState {
     let elapsed = now_ms.saturating_sub(fetched_at_ms);
     if next <= end {
       if elapsed <= self.ttl_ms {
-        let remaining = u64::try_from((end - next).saturating_add(1)).unwrap_or(u64::MAX);
+        let remaining = end.abs_diff(next).saturating_add(1);
         if remaining >= count {
           let span = i64::try_from(count - 1).map_err(|_| AutoIdErr::BadCount { count })?;
           let last = next.saturating_add(span).min(end);
@@ -275,6 +291,7 @@ impl CacheState {
               slot.has_batch = false;
             }
           }
+          self.clear_floor_if_passed(key, last);
           self.touch(idx);
           return Ok(BatchTake::Range(next..=last));
         }
@@ -284,7 +301,11 @@ impl CacheState {
         if headroom < count {
           return Ok(BatchTake::Overflow);
         }
+        // The short window is discarded inside the TTL, so grow the step now to
+        // avoid one TiKV CAS round trip per batch forever.
+        let grown = step.saturating_mul(2).min(self.eff_step(kind));
         if let Some(slot) = self.slot_li.get_mut(idx) {
+          slot.step = grown;
           slot.has_batch = false;
         }
         return Ok(BatchTake::Refill);
@@ -347,8 +368,6 @@ impl CacheState {
       .map_or((self.min_step, 0), |slot| (slot.step.min(eff), slot.end));
     let end = end.clamp(0, type_max);
     let headroom = u64::try_from(type_max - end).unwrap_or(u64::MAX);
-    // Fail before reserving the last few values: a batch is all-or-nothing and
-    // those values must stay available to single-row allocations.
     if headroom < count {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
@@ -424,23 +443,65 @@ impl CacheState {
     Some(slot.key)
   }
 
+  /// Walks the recency list once, evicting matching slots with O(1) extra space.
+  fn evict_where(&mut self, mut pred: impl FnMut(&AutoIdSlot) -> bool) -> usize {
+    let mut dropped = 0;
+    let mut cur = self.head;
+    while cur != NIL {
+      let next = match self.slot_li.get(cur) {
+        Some(slot) => slot.next_link,
+        None => NIL,
+      };
+      let matched = self.slot_li.get(cur).is_some_and(&mut pred);
+      if matched {
+        self.evict_idx(cur);
+        dropped += 1;
+      }
+      cur = next;
+    }
+    dropped
+  }
+
+  /// Drops one key's floor once the allocator passed the durable watermark.
+  fn clear_floor_if_passed(&mut self, key: AutoIdKey, id: i64) {
+    if self.floor.get(&key).is_some_and(|floor| id > *floor) {
+      self.floor.remove(&key);
+    }
+  }
+
   /// Trims the recency list to `target` residents.
   fn trim_to(&mut self, target: usize) -> usize {
     let before = self.index.len();
     while self.index.len() > target && self.evict_tail().is_some() {}
     before - self.index.len()
   }
+
+  /// Releases the backing containers once every entry was evicted.
+  fn shrink_if_empty(&mut self) {
+    if !self.index.is_empty() {
+      return;
+    }
+    let cap = self.cap.min(INITIAL_CAP);
+    self.slot_li = Slab::with_capacity(cap);
+    self.index = HashMap::with_capacity(cap);
+    self.floor.clear();
+    self.head = NIL;
+    self.tail = NIL;
+  }
 }
 
-/// Reclaim hook that trims an idle cache to half its capacity.
+/// Reclaim hook that trims an idle cache to half its capacity and releases the
+/// backing containers when it becomes empty.
 struct CacheReclaim {
   state: Rc<RefCell<CacheState>>,
 }
 
 impl ReclaimHook for CacheReclaim {
   fn on_reclaim(&self, _now_ns: u64) {
-    let target = self.state.borrow().cap / 2;
-    let dropped = self.state.borrow_mut().trim_to(target);
+    let mut state = self.state.borrow_mut();
+    let target = state.cap / 2;
+    let dropped = state.trim_to(target);
+    state.shrink_if_empty();
     if dropped != 0 {
       log::debug!("auto-id cache reclaim dropped {dropped} slot");
     }
@@ -453,67 +514,45 @@ impl ReclaimHook for CacheReclaim {
 }
 
 /// Local single-flight queue keyed by sequence.
+///
+/// `hio::sync::Notify` owns a stack-pinned intrusive waiter list, so a
+/// cancelled follower unlinks itself on drop and polling is O(1) per waiter.
 struct Flight {
-  wait: RefCell<HashMap<AutoIdKey, Vec<Waker>>>,
+  entry: RefCell<HashMap<AutoIdKey, Rc<Notify>>>,
 }
 
 impl Flight {
   /// Creates an empty queue.
   fn new() -> Self {
     Self {
-      wait: RefCell::new(HashMap::new()),
+      entry: RefCell::new(HashMap::new()),
     }
   }
 
   /// Registers the caller as leader, or returns `false` as a follower.
   fn enter(&self, key: AutoIdKey) -> bool {
-    let mut wait = self.wait.borrow_mut();
-    match wait.entry(key) {
-      Entry::Occupied(_) => false,
-      Entry::Vacant(slot) => {
-        slot.insert(Vec::new());
-        true
-      }
+    let mut entry = self.entry.borrow_mut();
+    if entry.contains_key(&key) {
+      return false;
     }
+    entry.insert(key, Rc::new(Notify::new()));
+    true
   }
 
   /// Awaits the completion of the current leader.
-  fn wait(&self, key: AutoIdKey) -> FlightWait<'_> {
-    FlightWait { flight: self, key }
+  async fn wait(&self, key: AutoIdKey) {
+    let notify = self.entry.borrow().get(&key).cloned();
+    if let Some(notify) = notify {
+      notify.notified().await;
+    }
   }
 
   /// Wakes every follower of one completed leader.
   fn finish(&self, key: AutoIdKey) {
-    let Some(waiter_li) = self.wait.borrow_mut().remove(&key) else {
+    let Some(notify) = self.entry.borrow_mut().remove(&key) else {
       return;
     };
-    for waker in waiter_li {
-      waker.wake();
-    }
-  }
-}
-
-/// Future returned by [`Flight::wait`].
-struct FlightWait<'a> {
-  flight: &'a Flight,
-  key: AutoIdKey,
-}
-
-impl Future for FlightWait<'_> {
-  type Output = ();
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-    let this = self.get_mut();
-    let mut wait = this.flight.wait.borrow_mut();
-    match wait.get_mut(&this.key) {
-      Some(waiter_li) => {
-        if !waiter_li.iter().any(|waker| waker.will_wake(cx.waker())) {
-          waiter_li.push(cx.waker().clone());
-        }
-        Poll::Pending
-      }
-      None => Poll::Ready(()),
-    }
+    notify.notify_waiter_li();
   }
 }
 
@@ -548,14 +587,16 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// Creates a cache around `store`.
   pub fn new(store: S, cfg: AutoIdCfg) -> Result<Self> {
     cfg.validate()?;
+    let initial = cfg.max_entry.min(INITIAL_CAP);
     let state = Rc::new(RefCell::new(CacheState {
       cap: cfg.max_entry,
       ttl_ms: cfg.ttl_ms,
       min_step: cfg.min_step,
       max_step: cfg.max_step,
       max_step_i32: cfg.max_step_i32,
-      slot_li: Slab::with_capacity(cfg.max_entry),
-      index: HashMap::with_capacity(cfg.max_entry),
+      slot_li: Slab::with_capacity(initial),
+      index: HashMap::with_capacity(initial),
+      floor: HashMap::new(),
       head: NIL,
       tail: NIL,
     }));
@@ -608,8 +649,22 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.slot_li.get(idx).copied()
   }
 
-  /// Allocates one identifier.
+  /// Allocates one identifier with an empty statement budget.
   pub async fn alloc_one(&self, key: AutoIdKey, kind: AutoIdKind, now_ms: u64) -> Result<i64> {
+    self
+      .alloc_one_budget(key, kind, now_ms, TimeoutBudget::empty())
+      .await
+  }
+
+  /// Allocates one identifier under an explicit statement budget.
+  pub async fn alloc_one_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    check_budget(&budget)?;
     loop {
       let outcome = self.state.borrow_mut().take_one(key, kind, now_ms);
       match outcome {
@@ -626,7 +681,18 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
               Ok(req) => req,
               Err(err) => return Err(err),
             };
-            let result = self.refill(key, kind, req, now_ms).await;
+            let result = self
+              .refill(
+                key,
+                kind,
+                RefillReq {
+                  step: req,
+                  min_count: 1,
+                },
+                now_ms,
+                budget,
+              )
+              .await;
             drop(lead);
             result?;
           } else {
@@ -637,8 +703,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     }
   }
 
-  /// Allocates `count` contiguous identifiers in one store round trip when the
-  /// cached window is short.
+  /// Allocates `count` contiguous identifiers with an empty statement budget.
   pub async fn alloc_batch(
     &self,
     key: AutoIdKey,
@@ -646,9 +711,28 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     count: u64,
     now_ms: u64,
   ) -> Result<RangeInclusive<i64>> {
+    self
+      .alloc_batch_budget(key, kind, count, now_ms, TimeoutBudget::empty())
+      .await
+  }
+
+  /// Allocates `count` contiguous identifiers in one store round trip when the
+  /// cached window is short.
+  pub async fn alloc_batch_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    count: u64,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<RangeInclusive<i64>> {
     if count == 0 {
       return Err(AutoIdErr::EmptyBatch);
     }
+    if count > kind.max_val() as u64 {
+      return Err(AutoIdErr::BadCount { count });
+    }
+    check_budget(&budget)?;
     loop {
       let outcome = self
         .state
@@ -668,7 +752,18 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
               Ok(req) => req,
               Err(err) => return Err(err),
             };
-            let result = self.refill(key, kind, req, now_ms).await;
+            let result = self
+              .refill(
+                key,
+                kind,
+                RefillReq {
+                  step: req,
+                  min_count: count,
+                },
+                now_ms,
+                budget,
+              )
+              .await;
             drop(lead);
             result?;
           } else {
@@ -680,11 +775,6 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   }
 
   /// Reclaims an unconsumed last identifier of the resident window.
-  ///
-  /// Returns `true` only when `allocated_id` is still the most recent value of
-  /// this slot, so a rolled-back `ON CONFLICT` attempt leaves no gap. Call it
-  /// only for a value returned by [`Self::alloc_one`]; the tail of an
-  /// [`Self::alloc_batch`] range was already delivered as a contiguous block.
   pub fn try_rollback_last(&self, key: AutoIdKey, allocated_id: i64) -> bool {
     let mut state = self.state.borrow_mut();
     let Some(idx) = state.index.get(&key).copied() else {
@@ -711,33 +801,44 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     min_next_val: i64,
     now_ms: u64,
   ) -> Result<i64> {
+    self
+      .rebase_budget(key, kind, min_next_val, now_ms, TimeoutBudget::empty())
+      .await
+  }
+
+  /// Advances the durable watermark under an explicit statement budget.
+  pub async fn rebase_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    min_next_val: i64,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
     let type_max = kind.max_val();
     if min_next_val > type_max {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
-    let watermark = self.store.rebase(key, min_next_val, type_max).await?;
+    let watermark = self
+      .store
+      .rebase(key, min_next_val, type_max, budget)
+      .await?;
     let mut state = self.state.borrow_mut();
+    state.floor.insert(key, watermark);
     if let Some(idx) = state.index.get(&key).copied()
       && let Some(slot) = state.slot_li.get_mut(idx)
-      && watermark >= slot.next
     {
-      // Record the durable watermark so a reservation near `type_max` sees the
-      // real headroom instead of issuing a doomed store call.
-      slot.end = slot.end.max(watermark);
-      match watermark.checked_add(1) {
-        Some(next) => {
-          slot.next = next;
-          slot.batch_start = next;
-          slot.fetched_at_ms = now_ms;
-          if slot.next > slot.end {
-            slot.has_batch = false;
-          }
-        }
-        None => {
-          slot.next = watermark;
-          slot.has_batch = false;
-        }
-      }
+      // The durable watermark is authoritative: a reset can move it backward,
+      // and keeping the old `next` would spin through one refill RPC per step
+      // until the local cursor caught up again.
+      slot.next = watermark.saturating_add(1);
+      slot.batch_start = slot.next;
+      slot.end = watermark;
+      slot.has_batch = false;
+      slot.fetched_at_ms = now_ms;
+    }
+    if state.floor.len() > state.cap.saturating_mul(4).max(1_024) {
+      state.floor.clear();
     }
     Ok(watermark)
   }
@@ -754,64 +855,51 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
 
   /// Drops every resident window of one tenant and returns the drop count.
   pub fn invalidate_tenant(&self, tenant_id: u64) -> usize {
-    let mut state = self.state.borrow_mut();
-    let key_li: Vec<AutoIdKey> = state
-      .index
-      .keys()
-      .copied()
-      .filter(|key| key.tenant_id == tenant_id)
-      .collect();
-    let dropped = key_li.len();
-    for key in key_li {
-      if let Some(idx) = state.index.get(&key).copied() {
-        state.evict_idx(idx);
-      }
-    }
-    dropped
+    self
+      .state
+      .borrow_mut()
+      .evict_where(|slot| slot.key.tenant_id == tenant_id)
   }
 
   /// Trims the cache to at most `target_cnt` slots and returns the drop count.
   pub fn reclaim(&self, target_cnt: usize) -> usize {
-    self.state.borrow_mut().trim_to(target_cnt)
+    let mut state = self.state.borrow_mut();
+    let dropped = state.trim_to(target_cnt);
+    state.shrink_if_empty();
+    dropped
   }
 
   /// Drops every window idle for longer than `ttl_ms`.
   pub fn sweep_expired(&self, now_ms: u64) -> usize {
     let mut state = self.state.borrow_mut();
     let ttl_ms = state.ttl_ms;
-    let mut dropped = 0;
-    let mut cur = state.head;
-    // Walk the intrusive recency list and capture the successor before the
-    // eviction unlinks `cur`, so no temporary index vector is needed.
-    while cur != NIL {
-      let next = match state.slot_li.get(cur) {
-        Some(slot) => slot.next_link,
-        None => NIL,
-      };
-      let expired = state
-        .slot_li
-        .get(cur)
-        .is_some_and(|slot| now_ms.saturating_sub(slot.fetched_at_ms) > ttl_ms);
-      if expired {
-        state.evict_idx(cur);
-        dropped += 1;
-      }
-      cur = next;
-    }
-    dropped
+    state.evict_where(|slot| now_ms.saturating_sub(slot.fetched_at_ms) > ttl_ms)
   }
 
   /// Fetches one window and installs it.
-  async fn refill(&self, key: AutoIdKey, kind: AutoIdKind, req: u64, now_ms: u64) -> Result<()> {
+  async fn refill(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    req: RefillReq,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
     let type_max = kind.max_val();
-    let (start, end) = self.store.fetch_add(key, req, type_max).await?;
+    let (start, end) = self
+      .store
+      .fetch_add_budget(
+        FetchReq::new(key, req.step, req.min_count, kind.first_val(), type_max),
+        budget,
+      )
+      .await?;
     if start > end {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
     self
       .state
       .borrow_mut()
-      .install(key, kind, (start, end, req), now_ms);
+      .install(key, kind, (start, end, req.step), now_ms);
     Ok(())
   }
 }
@@ -822,4 +910,12 @@ impl<S: AutoIdStore> Drop for BoundedAutoIdCache<S> {
       unregister_reclaim(id);
     }
   }
+}
+
+/// Fails fast when the caller statement budget already expired.
+fn check_budget(budget: &TimeoutBudget) -> Result<()> {
+  if let Some(kind) = budget.expired_kind(Instant::now()) {
+    return Err(AutoIdErr::Kv(anydb_kv::KvError::Timeout(kind)));
+  }
+  Ok(())
 }

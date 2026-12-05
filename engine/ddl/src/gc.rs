@@ -8,8 +8,8 @@
 
 use std::time::Instant;
 
-use anydb_base::{KeyBound, KeyRange, ScopeId, TimeoutBudget};
-use anydb_catalog::{Catalog, FIRST_USER_PHYS_TABLE_ID, GcLease, gc_task_key, gc_task_prefix};
+use anydb_base::{KeyBound, KeyRange, LeaseOwnerId, ScopeId, TimeoutBudget};
+use anydb_catalog::{Catalog, FIRST_USER_PHYS_TABLE_ID, gc_task_key, gc_task_prefix};
 use anydb_kv::{GcBound, GcCoordinator, GcPd, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_store::{index_scope_range, row_scope_range};
 use anydb_tuple::{TABLE_PREFIX, decode_i64, encode_i64};
@@ -393,41 +393,31 @@ impl GcQueue {
   pub async fn acquire_lease<B: KvClient>(
     catalog: &Catalog<B>,
     keyspace_id: u32,
-    owner_core: u32,
+    owner_id: LeaseOwnerId,
     lease_epoch: u64,
-    now_ts: u64,
     ttl_ms: u64,
   ) -> Result<bool> {
-    let current = catalog.get_gc_lease(keyspace_id).await?;
-    let next_epoch = match current {
-      Some(lease) if lease.is_live(now_ts) && lease.owner_core != owner_core => return Ok(false),
-      Some(lease) => lease.lease_epoch.max(lease_epoch).saturating_add(1),
-      None => lease_epoch.max(1),
-    };
-    let next = GcLease {
-      owner_core,
-      lease_epoch: next_epoch,
-      expire_ts: now_ts.saturating_add(ttl_ms),
-    };
     Ok(
       catalog
-        .compare_and_put_gc_lease(keyspace_id, current.as_ref(), next)
-        .await?,
+        .acquire_gc_lease(keyspace_id, owner_id, lease_epoch, ttl_ms)
+        .await?
+        .is_some(),
     )
   }
 
-  /// Whether `owner_core` currently holds a live lease.
+  /// Whether `owner_id` currently holds a live lease at a PD TSO physical
+  /// millisecond.
   pub async fn lease_held<B: KvClient>(
     catalog: &Catalog<B>,
     keyspace_id: u32,
-    owner_core: u32,
-    now_ts: u64,
+    owner_id: LeaseOwnerId,
+    now_ms: u64,
   ) -> Result<bool> {
     Ok(
       catalog
         .get_gc_lease(keyspace_id)
         .await?
-        .is_some_and(|lease| lease.is_live(now_ts) && lease.owner_core == owner_core),
+        .is_some_and(|lease| lease.is_live(now_ms) && lease.owner_id == owner_id),
     )
   }
 

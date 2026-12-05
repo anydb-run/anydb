@@ -3,14 +3,11 @@
 use core::result;
 
 use anydb_base::{
-  SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_OUT_OF_RANGE,
-  SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_IO_ERROR, SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
 };
 use anydb_kv::KvError;
 use thiserror::Error;
-
-/// `internal_error`.
-const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
 
 /// Result alias carrying [`AutoIdErr`].
 pub type Result<T> = result::Result<T, AutoIdErr>;
@@ -50,7 +47,7 @@ pub enum AutoIdErr {
   #[error("auto-id batch request must cover at least one row")]
   EmptyBatch,
 
-  /// A stored watermark is shorter than the fixed-width encoding.
+  /// A stored watermark does not match the fixed-width encoding.
   #[error("malformed auto-id watermark")]
   CorruptWatermark,
 
@@ -68,12 +65,19 @@ pub enum AutoIdErr {
 
 impl AutoIdErr {
   /// PostgreSQL SQLSTATE of this failure.
-  pub const fn sqlstate(&self) -> &'static str {
+  pub fn sqlstate(&self) -> &'static str {
     match self {
       Self::Overflow { .. } => SQLSTATE_NUMERIC_OUT_OF_RANGE,
-      Self::Conflict { .. } => SQLSTATE_SERIALIZATION_FAILURE,
+      Self::Conflict { .. }
+      | Self::Kv(KvError::Conflict | KvError::KeyLocked(_))
+      | Self::Kv(KvError::Base(anydb_base::Error::Conflict)) => SQLSTATE_SERIALIZATION_FAILURE,
       Self::BadCount { .. } | Self::EmptyBatch => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::Kv(KvError::Timeout(kind)) => kind.sqlstate(),
+      Self::Kv(KvError::Base(inner)) => inner.sqlstate(),
+      Self::Kv(KvError::Flow(inner)) => inner
+        .timeout_kind()
+        .map_or(SQLSTATE_IO_ERROR, TimeoutKind::sqlstate),
+      Self::Kv(KvError::Grpc(_)) => SQLSTATE_IO_ERROR,
       Self::Kv(KvError::Deadlock) => SQLSTATE_DEADLOCK_DETECTED,
       _ => SQLSTATE_INTERNAL_ERROR,
     }

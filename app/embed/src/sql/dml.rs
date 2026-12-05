@@ -3459,11 +3459,15 @@ struct AutoIdAlloc {
 
 fn value_of_kind(kind: AutoIdKind, value: i64) -> OwnedDatum {
   match kind {
+    AutoIdKind::Int2 => match i16::try_from(value) {
+      Ok(value) => OwnedDatum::Int2(value),
+      Err(_) => OwnedDatum::Int8(value),
+    },
     AutoIdKind::Int4 => match i32::try_from(value) {
       Ok(value) => OwnedDatum::Int4(value),
       Err(_) => OwnedDatum::Int8(value),
     },
-    AutoIdKind::Int8 => OwnedDatum::Int8(value),
+    _ => OwnedDatum::Int8(value),
   }
 }
 

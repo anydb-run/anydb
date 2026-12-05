@@ -112,6 +112,7 @@ dependencies = [
  "anydb_store",
  "anydb_sysview",
  "anydb_trigger",
+ "anydb_tuple",
  "anydb_usage",
  "ctor",
  "hio",
@@ -136,7 +137,7 @@ dependencies = [
  "anydb_catalog",
  "anydb_kv",
  "anydb_kv_proto",
- "anydb_tuple",
+ "fastrand",
  "hio",
  "hio_slab",
  "ihash",
@@ -181,7 +182,7 @@ dependencies = [
  "ihash",
  "ipnet",
  "jiff 1.1.0",
- "smallvec",
+ "strum",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -233,6 +234,7 @@ dependencies = [
 name = "anydb_ddl"
 version = "0.1.0"
 dependencies = [
+ "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
  "anydb_index",
@@ -251,6 +253,7 @@ name = "anydb_diff_tier1"
 version = "0.1.0"
 dependencies = [
  "anydb",
+ "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
  "anydb_exec",

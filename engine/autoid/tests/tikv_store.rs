@@ -1,8 +1,8 @@
 //! Durable `SYS_AUTOID` store against the deterministic TiKV mock.
 
-use std::{error, time::Instant};
+use std::{error, rc::Rc, time::Instant};
 
-use anydb_autoid::{AutoIdErr, AutoIdKey, AutoIdStore, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdErr, AutoIdKey, AutoIdStore, FetchReq, TiKvAutoIdStore};
 use anydb_base::{TimeoutBudget, TimeoutKind};
 use anydb_catalog::autoid_key;
 use anydb_kv::{KvError, MockCluster, MockTiKvClient};
@@ -17,36 +17,90 @@ fn tikv_store_reserves_rebases_and_purges() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster, codec);
-    let store = TiKvAutoIdStore::new(client);
+    let store = TiKvAutoIdStore::new(Rc::new(client));
     let hot = AutoIdKey::new(1, 1, 7);
 
-    assert_eq!(store.fetch_add(hot, 8, i64::MAX).await?, (1, 8));
-    assert_eq!(store.fetch_add(hot, 4, i64::MAX).await?, (9, 12));
-    assert_eq!(store.rebase(hot, 100, i64::MAX).await?, 100);
-    assert_eq!(store.fetch_add(hot, 4, i64::MAX).await?, (101, 104));
-    assert_eq!(store.rebase(hot, 50, i64::MAX).await?, 104);
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(hot, 8, 1, 1, i64::MAX))
+        .await?,
+      (1, 8)
+    );
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(hot, 4, 1, 1, i64::MAX))
+        .await?,
+      (9, 12)
+    );
+    assert_eq!(
+      store
+        .rebase(hot, 100, i64::MAX, TimeoutBudget::empty())
+        .await?,
+      100
+    );
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(hot, 4, 1, 1, i64::MAX))
+        .await?,
+      (101, 104)
+    );
+    assert_eq!(
+      store
+        .rebase(hot, 50, i64::MAX, TimeoutBudget::empty())
+        .await?,
+      104
+    );
     assert!(matches!(
-      store.fetch_add(hot, 4, 104).await,
+      store.fetch_add(FetchReq::new(hot, 4, 1, 1, 104)).await,
       Err(AutoIdErr::Overflow { .. })
     ));
     assert!(matches!(
-      store.rebase(hot, 105, 104).await,
+      store.rebase(hot, 105, 104, TimeoutBudget::empty()).await,
       Err(AutoIdErr::Overflow { .. })
     ));
 
-    store.remove(hot).await?;
-    assert_eq!(store.fetch_add(hot, 2, i64::MAX).await?, (1, 2));
+    store.remove(hot, TimeoutBudget::empty()).await?;
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(hot, 2, 1, 1, i64::MAX))
+        .await?,
+      (1, 2)
+    );
 
     let first = AutoIdKey::new(1, 2, 1);
     let second = AutoIdKey::new(1, 2, 2);
     let other = AutoIdKey::new(2, 2, 1);
-    store.fetch_add(first, 4, i64::MAX).await?;
-    store.fetch_add(second, 4, i64::MAX).await?;
-    assert_eq!(store.fetch_add(other, 4, i64::MAX).await?, (1, 4));
-    store.remove_tenant(1).await?;
-    assert_eq!(store.fetch_add(first, 4, i64::MAX).await?, (1, 4));
-    assert_eq!(store.fetch_add(second, 4, i64::MAX).await?, (1, 4));
-    assert_eq!(store.fetch_add(other, 4, i64::MAX).await?, (5, 8));
+    store
+      .fetch_add(FetchReq::new(first, 4, 1, 1, i64::MAX))
+      .await?;
+    store
+      .fetch_add(FetchReq::new(second, 4, 1, 1, i64::MAX))
+      .await?;
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(other, 4, 1, 1, i64::MAX))
+        .await?,
+      (1, 4)
+    );
+    store.remove_tenant(1, TimeoutBudget::empty()).await?;
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(first, 4, 1, 1, i64::MAX))
+        .await?,
+      (1, 4)
+    );
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(second, 4, 1, 1, i64::MAX))
+        .await?,
+      (1, 4)
+    );
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(other, 4, 1, 1, i64::MAX))
+        .await?,
+      (5, 8)
+    );
     Ok::<(), AutoIdErr>(())
   })?;
   Ok(())
@@ -58,10 +112,10 @@ fn jittered_cas_retry_recovers_from_injected_conflicts() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster.clone(), codec));
+    let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster.clone(), codec)));
     let key = AutoIdKey::new(1, 1, 3);
     cluster.inject_prewrite_conflict();
-    let result = store.fetch_add(key, 4, i64::MAX).await;
+    let result = store.fetch_add(FetchReq::new(key, 4, 1, 1, i64::MAX)).await;
     assert_eq!(result.as_ref().ok(), Some(&(1, 4)), "unexpected {result:?}");
     assert_eq!(cluster.prewrite_call_cnt(), 2);
     Ok::<(), AutoIdErr>(())
@@ -75,14 +129,14 @@ fn cas_retry_stops_after_the_bounded_round_count() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster.clone(), codec));
+    let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster.clone(), codec)));
     let key = AutoIdKey::new(1, 1, 4);
     // A version committed above every timestamp the store can observe makes
     // each optimistic prewrite conflict, so the bounded retry loop is
     // guaranteed to exhaust instead of eventually succeeding.
     let physical = cluster.codec("anydb")?.pack_key(&autoid_key(1, 1, 4));
     cluster.commit_write(vec![(physical, Some(Vec::new()))], 0, u64::MAX, 0);
-    let result = store.fetch_add(key, 4, i64::MAX).await;
+    let result = store.fetch_add(FetchReq::new(key, 4, 1, 1, i64::MAX)).await;
     assert!(
       matches!(&result, Err(AutoIdErr::Conflict { .. })),
       "unexpected {result:?}"
@@ -98,11 +152,13 @@ fn expired_statement_budget_is_propagated_before_any_round_trip() -> TestResult 
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster.clone(), codec));
+    let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster.clone(), codec)));
     let key = AutoIdKey::new(1, 1, 5);
     let budget = TimeoutBudget::new(Some(Instant::now()), None, None);
     assert!(matches!(
-      store.fetch_add_budget(key, 4, i64::MAX, budget).await,
+      store
+        .fetch_add_budget(FetchReq::new(key, 4, 1, 1, i64::MAX), budget)
+        .await,
       Err(AutoIdErr::Kv(KvError::Timeout(TimeoutKind::Statement)))
     ));
     assert_eq!(cluster.prewrite_call_cnt(), 0);

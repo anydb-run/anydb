@@ -10,12 +10,14 @@
 //! [`BoundedAutoIdCache::try_rollback_last`] reclaims an unconsumed last value,
 //! and [`BoundedAutoIdCache::rebase`] advances the durable watermark after an
 //! explicit identifier was inserted, so a retried `ON CONFLICT` statement and a
-//! `setval`/`RESTART` both stay collision-free.
+//! `setval`/`RESTART` both stay collision-free. [`SysIdAllocator`] exposes the
+//! same windows for every cluster-global identifier domain.
 
 mod cache;
 mod error;
 mod model;
 mod store;
+mod sysid;
 
 pub use cache::{AutoIdSlot, BoundedAutoIdCache};
 pub use error::{AutoIdErr, Result};
@@ -23,4 +25,5 @@ pub use model::{
   AutoIdCfg, AutoIdKey, AutoIdKind, DEFAULT_MAX_ENTRY, DEFAULT_MAX_STEP, DEFAULT_MAX_STEP_I32,
   DEFAULT_MIN_STEP, DEFAULT_TTL_MS,
 };
-pub use store::{AutoIdStore, MemAutoIdStore, TiKvAutoIdStore};
+pub use store::{AutoIdStore, FetchReq, MemAutoIdStore, TiKvAutoIdStore};
+pub use sysid::SysIdAllocator;

@@ -361,7 +361,7 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
       new_epoch: 99,
     });
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine_b), auth);
-    // Test routine invocation first to verify `exec_tier2` syncs `SYS_META_EMBED` before lookup.
+    // Test routine invocation first to verify `exec_tier2` syncs the embedded snapshot row before lookup.
     let fn_out = sql(
       sess_b
         .execute_simple("SELECT fn_five()", TimeoutBudget::empty(), &abort.token())

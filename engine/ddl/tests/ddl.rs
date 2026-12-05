@@ -3,11 +3,12 @@
 use std::{cell::Cell, error};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
-  TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, IndexId, LeaseOwnerId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  TableId, TenantId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, FIRST_USER_OID, IndexMeta, IndexState, ReplicaIdentity, TableMeta, obj_key,
+  Catalog, ColumnMeta, FIRST_USER_OID, GcLease, IndexMeta, IndexState, ReplicaIdentity, TableMeta,
+  obj_key,
 };
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlJobState, DdlKind, DdlQueue, Error as DdlError,
@@ -304,7 +305,7 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let mut meta = table_meta(1, 10, 1024, None);
+    let mut meta = table_meta(1, 10, 2048, None);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx",
@@ -320,7 +321,7 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
 
     let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
     let outcome = executor.truncate_table(&meta).await?;
-    assert_ne!(outcome.new_phys_table_id, Some(1024));
+    assert_ne!(outcome.new_phys_table_id, Some(meta.phys_table_id));
     assert_eq!(outcome.table_version, 2);
     assert_eq!(outcome.reset_byte_li.len(), 1);
     assert_eq!(outcome.reset_byte_li[0].table_id, TableId::new(10));
@@ -332,7 +333,7 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
       .await?
       .ok_or("missing table")?;
     assert_eq!(updated.table_version, 2);
-    assert_ne!(updated.phys_table_id, 1024);
+    assert_ne!(updated.phys_table_id, meta.phys_table_id);
 
     let coordinator = GcCoordinator::new(&codec, 0);
     let kv = backend(&cluster)?;
@@ -372,7 +373,7 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let mut meta = table_meta(1, 10, 1024, Some(1));
+    let mut meta = table_meta(1, 10, 2048, Some(7));
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx",
@@ -387,8 +388,8 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
 
     let mut executor = DdlExecutor::new(backend(&cluster)?, 1, 1)?;
     let outcome = executor.truncate_table(&meta).await?;
-    assert_eq!(outcome.old_scope_id, Some(1));
-    assert_ne!(outcome.new_scope_id, Some(1));
+    assert_eq!(outcome.old_scope_id, Some(7));
+    assert_ne!(outcome.new_scope_id, Some(7));
     let task = executor
       .gc()
       .pending()
@@ -558,7 +559,7 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let mut meta = table_meta(1, 10, 1024, Some(1));
+    let mut meta = table_meta(1, 10, 2048, Some(7));
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx",
@@ -873,14 +874,26 @@ fn gc_lease_fences_other_core_and_expires() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
-    assert!(GcQueue::acquire_lease(&catalog, 1, 7, 1, 1_000, 500).await?);
-    assert!(GcQueue::lease_held(&catalog, 1, 7, 1_200).await?);
-    assert!(!GcQueue::acquire_lease(&catalog, 1, 8, 1, 1_200, 500).await?);
-    assert!(!GcQueue::lease_held(&catalog, 1, 8, 1_200).await?);
-    // The first lease expired at 1500, so another core may take over.
-    assert!(GcQueue::acquire_lease(&catalog, 1, 8, 1, 1_600, 500).await?);
-    assert!(GcQueue::lease_held(&catalog, 1, 8, 1_700).await?);
-    assert!(!GcQueue::lease_held(&catalog, 1, 7, 1_700).await?);
+    let owner_a = LeaseOwnerId::new([7; 16]);
+    let owner_b = LeaseOwnerId::new([8; 16]);
+    // Install an already-expired lease, then let another node take it over.
+    catalog
+      .put_gc_lease(
+        1,
+        GcLease {
+          owner_id: owner_a,
+          lease_epoch: 1,
+          expire_ts_ms: 1,
+        },
+      )
+      .await?;
+    assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 2).await?);
+    assert!(GcQueue::acquire_lease(&catalog, 1, owner_b, 1, 500).await?);
+    assert!(GcQueue::lease_held(&catalog, 1, owner_b, 1_000_000).await?);
+    assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 1_000_000).await?);
+    // A live lease is never stolen by another owner.
+    assert!(!GcQueue::acquire_lease(&catalog, 1, owner_a, 1, 500).await?);
+    assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 1_000_000).await?);
     Ok(())
   })
 }

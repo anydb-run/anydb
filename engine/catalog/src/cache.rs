@@ -3,12 +3,15 @@
 //! The cache is a fixed-capacity intrusive list over `hio_slab::Slab` plus an
 //! `ihash` index, so a hit, an insert and an eviction are O(1) and allocate
 //! nothing once the capacity is reached. A reclaim hook returns half of the
-//! slots when the executor is idle or shutting down.
+//! slots when the executor is idle or shutting down. Containers start small and
+//! grow lazily up to the configured bound instead of pre-allocating megabytes
+//! for an idle core.
 //!
 //! Invalidation travels as a plain `Copy` POD with no `Arc`, atomic or
 //! thread-local storage, which keeps every SQL worker core single-owner.
 
 use std::{
+  borrow,
   cell::{Cell, RefCell},
   hash::Hash,
   mem::replace,
@@ -23,12 +26,14 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{Error, Result},
-  key::{embed_meta_key, meta_stream_range, parse_obj_key},
-  model::{ObjHeader, TableKey, TableMeta},
+  key::{is_meta_key, meta_stream_range, parse_obj_key},
+  model::{ObjHeader, TableExtList, TableKey, TableMeta},
 };
 
 /// Sentinel of an empty link.
 const NIL: u32 = u32::MAX;
+/// Smallest container capacity allocated before the cache grows.
+const INITIAL_CAP: usize = 64;
 
 /// One cache entry and its recency links.
 struct Slot<K, V> {
@@ -87,9 +92,7 @@ impl<K: Eq + Hash, V> LruState<K, V> {
   fn trim_to(&mut self, target: usize) {
     while self.index.len() > target && self.evict_tail().is_some() {}
   }
-}
 
-impl<K: Eq + Hash, V> LruState<K, V> {
   /// Moves one slot to the front.
   fn touch(&mut self, idx: u32) {
     if self.head == idx {
@@ -108,6 +111,18 @@ impl<K: Eq + Hash, V> LruState<K, V> {
     }
     self.head = idx;
   }
+
+  /// Releases the backing containers once every entry was evicted.
+  fn shrink_if_empty(&mut self) {
+    if !self.index.is_empty() {
+      return;
+    }
+    let cap = self.cap.min(INITIAL_CAP);
+    self.slot_li = Slab::with_capacity(cap);
+    self.index = HashMap::with_capacity(cap);
+    self.head = NIL;
+    self.tail = NIL;
+  }
 }
 
 /// Reclaim hook that trims an idle cache.
@@ -119,6 +134,7 @@ struct LruReclaim<K, V> {
 fn reclaim_state<K: Eq + Hash, V>(state: &mut LruState<K, V>) {
   let target = state.cap / 2;
   state.trim_to(target);
+  state.shrink_if_empty();
 }
 
 impl<K: Eq + Hash + 'static, V: 'static> ReclaimHook for LruReclaim<K, V> {
@@ -127,7 +143,8 @@ impl<K: Eq + Hash + 'static, V: 'static> ReclaimHook for LruReclaim<K, V> {
   }
 
   fn has_reclaim(&self) -> bool {
-    !self.state.borrow().index.is_empty()
+    let state = self.state.borrow();
+    state.index.len() > state.cap / 2
   }
 }
 
@@ -147,10 +164,11 @@ where
     if cap == 0 || cap >= NIL as usize {
       return Err(Error::Capacity { cap });
     }
+    let initial = cap.min(INITIAL_CAP);
     let state: Rc<RefCell<LruState<K, V>>> = Rc::new(RefCell::new(LruState {
       cap,
-      slot_li: Slab::with_capacity(cap),
-      index: HashMap::with_capacity(cap),
+      slot_li: Slab::with_capacity(initial),
+      index: HashMap::with_capacity(initial),
       head: NIL,
       tail: NIL,
     }));
@@ -186,8 +204,10 @@ where
   }
 
   /// Reads a value and marks it most recently used.
-  pub fn get(&self, key: &K) -> Option<V>
+  pub fn get<Q>(&self, key: &Q) -> Option<V>
   where
+    K: borrow::Borrow<Q>,
+    Q: Eq + Hash + ?Sized,
     V: Clone,
   {
     let mut state = self.state.borrow_mut();
@@ -197,8 +217,10 @@ where
   }
 
   /// Reads a value without changing recency.
-  pub fn peek(&self, key: &K) -> Option<V>
+  pub fn peek<Q>(&self, key: &Q) -> Option<V>
   where
+    K: borrow::Borrow<Q>,
+    Q: Eq + Hash + ?Sized,
     V: Clone,
   {
     let state = self.state.borrow();
@@ -207,7 +229,11 @@ where
   }
 
   /// Whether the key is resident.
-  pub fn contains(&self, key: &K) -> bool {
+  pub fn contains<Q>(&self, key: &Q) -> bool
+  where
+    K: borrow::Borrow<Q>,
+    Q: Eq + Hash + ?Sized,
+  {
     self.state.borrow().index.contains_key(key)
   }
 
@@ -244,7 +270,11 @@ where
   }
 
   /// Removes one entry and returns its value.
-  pub fn remove(&self, key: &K) -> Option<V> {
+  pub fn remove<Q>(&self, key: &Q) -> Option<V>
+  where
+    K: borrow::Borrow<Q>,
+    Q: Eq + Hash + ?Sized,
+  {
     let mut state = self.state.borrow_mut();
     let idx = state.index.remove(key)?;
     state.detach(idx);
@@ -252,31 +282,30 @@ where
   }
 
   /// Trims the cache to half its capacity.
-  ///
-  /// This is the exact work the reclaim hook performs; exposing it lets the
-  /// owner reclaim deterministically outside an executor idle tick.
   pub fn reclaim(&self) {
     reclaim_state(&mut self.state.borrow_mut());
   }
 
-  /// Drops every entry while keeping the allocated slot table.
+  /// Drops every entry and releases the backing containers.
   pub fn clear(&self) {
     let mut state = self.state.borrow_mut();
     state.slot_li.clear();
     state.index.clear();
     state.head = NIL;
     state.tail = NIL;
+    state.shrink_if_empty();
   }
 
-  /// Visits every resident entry without changing recency.
+  /// Visits every resident entry in recency order without changing it.
   pub fn for_each<F: FnMut(&K, &V)>(&self, mut visit: F) {
     let state = self.state.borrow();
-    for idx in 0..state.slot_li.slot_cnt() {
-      if let Ok(idx) = u32::try_from(idx)
-        && let Some(slot) = state.slot_li.get(idx)
-      {
-        visit(&slot.key, &slot.value);
-      }
+    let mut cur = state.head;
+    while cur != NIL {
+      let Some(slot) = state.slot_li.get(cur) else {
+        break;
+      };
+      visit(&slot.key, &slot.value);
+      cur = slot.next;
     }
   }
 }
@@ -289,10 +318,31 @@ impl<K, V> Drop for BoundedLru<K, V> {
   }
 }
 
+/// One cached table descriptor and its dialect extensions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedTable {
+  /// Core table descriptor.
+  pub meta: Rc<TableMeta>,
+  /// Optional dialect extension records.
+  pub ext_li: TableExtList,
+}
+
+impl CachedTable {
+  /// Wraps one descriptor and its extensions.
+  #[inline]
+  pub fn new(meta: TableMeta, ext_li: TableExtList) -> Self {
+    Self {
+      meta: Rc::new(meta),
+      ext_li,
+    }
+  }
+}
+
 /// Cross-core invalidation payload.
 ///
 /// Every field is a plain integer, so one message is a `Copy` POD that crosses
-/// `hio` mesh channels without any allocator or atomic involvement.
+/// `hio` mesh channels without any allocator or atomic involvement. A zero
+/// `table_id` means the whole cache must be cleared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CatalogInvalidation {
   /// Tenant identifier.
@@ -301,9 +351,9 @@ pub struct CatalogInvalidation {
   pub db_id: u64,
   /// Schema identifier.
   pub schema_id: u64,
-  /// Table identifier.
+  /// Table identifier; zero invalidates everything.
   pub table_id: u64,
-  /// New catalog epoch.
+  /// Catalog epoch carried by the committed event.
   pub new_epoch: u64,
 }
 
@@ -330,11 +380,17 @@ impl CatalogInvalidation {
       new_epoch,
     }
   }
+
+  /// Whether this message clears the whole cache.
+  #[inline]
+  pub fn is_clear_all(self) -> bool {
+    self.table_id == 0
+  }
 }
 
 /// Per-core L1 metadata cache.
 pub struct CatalogCache {
-  entry: BoundedLru<TableKey, TableMeta>,
+  entry: BoundedLru<TableKey, Rc<CachedTable>>,
   epoch_tick: Cell<u64>,
   global_floor: Cell<u64>,
   min_epoch: RefCell<HashMap<TableKey, u64>>,
@@ -371,7 +427,13 @@ impl CatalogCache {
 
   /// Reads one table and marks it most recently used.
   #[inline]
-  pub fn get(&self, key: TableKey) -> Option<TableMeta> {
+  pub fn get(&self, key: TableKey) -> Option<Rc<TableMeta>> {
+    self.entry.get(&key).map(|cached| Rc::clone(&cached.meta))
+  }
+
+  /// Reads one cached entry, extension list included, with zero copy.
+  #[inline]
+  pub fn get_cached(&self, key: TableKey) -> Option<Rc<CachedTable>> {
     self.entry.get(&key)
   }
 
@@ -387,46 +449,102 @@ impl CatalogCache {
   }
 
   /// Inserts or refreshes one table unconditionally.
-  pub fn put(&self, meta: TableMeta) -> Option<(TableKey, TableMeta)> {
+  pub fn put(&self, meta: TableMeta) -> Option<(TableKey, Rc<CachedTable>)> {
+    self.put_with_ext(meta, TableExtList::default())
+  }
+
+  /// Inserts or refreshes one table with its dialect extensions.
+  pub fn put_with_ext(
+    &self,
+    meta: TableMeta,
+    ext_li: TableExtList,
+  ) -> Option<(TableKey, Rc<CachedTable>)> {
     let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
-    self.entry.insert(key, meta)
+    self
+      .entry
+      .insert(key, Rc::new(CachedTable::new(meta, ext_li)))
   }
 
   /// Inserts `meta` only when no newer invalidation arrived since `observed`.
   pub fn put_if_fresh(&self, meta: TableMeta, observed: u64) -> bool {
+    self.put_with_ext_if_fresh(meta, TableExtList::default(), observed)
+  }
+
+  /// Inserts one table and its extensions only when still fresh.
+  pub fn put_with_ext_if_fresh(
+    &self,
+    meta: TableMeta,
+    ext_li: TableExtList,
+    observed: u64,
+  ) -> bool {
     let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
-    let current = self.observed_epoch(key);
-    if current != observed {
+    if self.observed_epoch(key) != observed {
       return false;
     }
-    self.entry.insert(key, meta);
+    self
+      .entry
+      .insert(key, Rc::new(CachedTable::new(meta, ext_li)));
     true
   }
 
   /// Drops one table.
   #[inline]
-  pub fn remove(&self, key: TableKey) -> Option<TableMeta> {
-    self.entry.remove(&key)
+  pub fn remove(&self, key: TableKey) -> Option<Rc<CachedTable>> {
+    self.remove_advancing(key)
+  }
+
+  /// Drops one table and advances its invalidation watermark.
+  fn remove_advancing(&self, key: TableKey) -> Option<Rc<CachedTable>> {
+    let removed = self.entry.remove(&key);
+    // Advance even on a miss so an in-flight cache load that observed the old
+    // watermark cannot write stale metadata back after the removal.
+    self.advance_key(key);
+    removed
+  }
+
+  /// Advances one key watermark and bounds the tracking map.
+  fn advance_key(&self, key: TableKey) {
+    let tick = self.epoch_tick.get().saturating_add(1);
+    self.epoch_tick.set(tick);
+    let max_track = self.entry.capacity().saturating_mul(4).max(1024);
+    let mut min_epoch = self.min_epoch.borrow_mut();
+    if min_epoch.len() >= max_track {
+      self.global_floor.set(tick);
+      min_epoch.clear();
+    }
+    min_epoch.insert(key, tick);
   }
 
   /// Applies one cross-core invalidation message.
   ///
-  /// Advances the per-key invalidation epoch so an in-flight cache-miss load
-  /// that started before invalidation cannot write stale metadata back into L1.
-  pub fn apply_invalidation(&mut self, msg: CatalogInvalidation) -> Option<TableMeta> {
-    let key = msg.table_key();
-    let tick = self.epoch_tick.get().saturating_add(1).max(msg.new_epoch);
-    self.epoch_tick.set(tick);
-    let max_track = self.entry.capacity().saturating_mul(4).max(1024);
-    {
-      let mut min_epoch = self.min_epoch.borrow_mut();
-      if min_epoch.len() >= max_track {
-        self.global_floor.set(tick);
-        min_epoch.clear();
-      }
-      min_epoch.insert(key, tick);
+  /// The local monotonic tick is never mixed with the remote epoch, so a
+  /// corrupted `u64::MAX` epoch cannot saturate the fence.
+  pub fn apply_invalidation(&self, msg: CatalogInvalidation) -> Option<Rc<CachedTable>> {
+    if msg.is_clear_all() {
+      self.clear();
+      return None;
     }
-    self.entry.remove(&key)
+    let key = msg.table_key();
+    let removed = self.entry.remove(&key);
+    self.advance_key(key);
+    removed
+  }
+
+  /// Drops every table of one database and returns the evicted count.
+  pub fn remove_db(&self, tenant_id: u64, db_id: u64) -> usize {
+    let mut key_li = Vec::new();
+    self.entry.for_each(|key, _| {
+      if key.tenant_id == tenant_id && key.db_id == db_id {
+        key_li.push(*key);
+      }
+    });
+    let mut dropped = 0;
+    for key in key_li {
+      if self.remove_advancing(key).is_some() {
+        dropped += 1;
+      }
+    }
+    dropped
   }
 
   /// Trims the cache to half its capacity.
@@ -446,9 +564,9 @@ impl CatalogCache {
 
 /// CDC meta-stream helper.
 ///
-/// The infra core is the only subscriber and watches the reserved system-table
-/// window `[t{1}_r, t{64}_r)`. Every committed event is projected into one
-/// `Copy` invalidation message that the mesh broadcasts to SQL worker cores.
+/// The infra core is the only subscriber and watches the reserved metadata
+/// window. Every committed object event is projected into one `Copy`
+/// invalidation message that the mesh broadcasts to SQL worker cores.
 pub struct MetaStream;
 
 impl MetaStream {
@@ -460,17 +578,11 @@ impl MetaStream {
 
   /// Projects one committed CDC event into an invalidation message.
   ///
-  /// Events outside the system metadata window, or rows that are neither
-  /// `SYS_META_OBJ` nor `SYS_META_EMBED`, are ignored.
+  /// Events outside the system metadata window, or rows that are not an object
+  /// descriptor, are ignored without allocating.
   pub fn invalidation(event: &CdcEvent) -> Option<CatalogInvalidation> {
-    if event.key == embed_meta_key() {
-      return Some(CatalogInvalidation {
-        tenant_id: 0,
-        db_id: 0,
-        schema_id: 0,
-        table_id: 0,
-        new_epoch: 0,
-      });
+    if !is_meta_key(&event.key) {
+      return None;
     }
     let (tenant_id, db_id, schema_id, table_id) = parse_obj_key(&event.key)?;
     // A delete carries no value; epoch zero still forces the entry out.

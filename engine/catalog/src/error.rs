@@ -4,8 +4,9 @@ use core::result;
 
 use anydb_base::{
   RoleId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_DUPLICATE_OBJECT,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_UNDEFINED_OBJECT, SqlDiag,
-  TenantId, TimeoutKind,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_IO_ERROR, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT, SqlDiag, TenantId,
+  TimeoutKind,
 };
 use anydb_kv::KvError;
 use thiserror::Error;
@@ -23,24 +24,6 @@ pub enum Error {
     cap: usize,
   },
 
-  /// One identifier shard ran out of its reserved space.
-  #[error("identifier space of shard {shard_id} is exhausted")]
-  Exhausted {
-    /// Exhausted shard.
-    shard_id: u16,
-  },
-
-  /// A shard identifier is outside the allocation window.
-  #[error("shard identifier {shard_id} is out of range")]
-  BadShard {
-    /// Rejected shard.
-    shard_id: u16,
-  },
-
-  /// A watermark row holds fewer bytes than expected.
-  #[error("malformed identifier watermark")]
-  CorruptWatermark,
-
   /// A catalog key does not match the expected layout.
   #[error("malformed catalog key")]
   CorruptKey,
@@ -56,9 +39,20 @@ pub enum Error {
     oid: u32,
   },
 
+  /// The reserved database id zero was requested.
+  #[error("database id zero is reserved for the tenant row")]
+  ReservedDatabaseId,
+
   /// A table descriptor violates the Mode A/B physical layout.
   #[error("invalid table descriptor: {reason}")]
   InvalidTable {
+    /// Human-readable reason.
+    reason: &'static str,
+  },
+
+  /// A role descriptor violates its connection or timeout policy.
+  #[error("invalid role descriptor: {reason}")]
+  InvalidRole {
     /// Human-readable reason.
     reason: &'static str,
   },
@@ -110,13 +104,23 @@ impl Error {
   /// PostgreSQL SQLSTATE of this failure.
   pub const fn sqlstate(&self) -> &'static str {
     match self {
-      Self::LimitExceedsTenant { .. } | Self::ConnLimitExceedsTenant { .. } => {
-        SQLSTATE_INSUFFICIENT_PRIVILEGE
+      Self::LimitExceedsTenant { .. }
+      | Self::ConnLimitExceedsTenant { .. }
+      | Self::ReservedDatabaseId => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::InvalidRole { .. } | Self::ReservedOid { .. } | Self::InvalidTable { .. } => {
+        SQLSTATE_INVALID_PARAMETER_VALUE
       }
       Self::RoleExists { .. } => SQLSTATE_DUPLICATE_OBJECT,
       Self::RoleNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
-      Self::Kv(KvError::Timeout(kind)) => kind.sqlstate(),
+      Self::Kv(KvError::Conflict | KvError::KeyLocked(_)) => SQLSTATE_SERIALIZATION_FAILURE,
       Self::Kv(KvError::Deadlock) => SQLSTATE_DEADLOCK_DETECTED,
+      Self::Kv(KvError::Timeout(kind)) => kind.sqlstate(),
+      Self::Kv(KvError::Base(inner)) => inner.sqlstate(),
+      Self::Kv(KvError::Flow(inner)) => match inner.timeout_kind() {
+        Some(kind) => kind.sqlstate(),
+        None => SQLSTATE_IO_ERROR,
+      },
+      Self::Kv(KvError::Grpc(_)) => SQLSTATE_IO_ERROR,
       Self::Kv(_) => SQLSTATE_DATA_EXCEPTION,
       _ => SQLSTATE_INTERNAL_ERROR,
     }

@@ -7,7 +7,7 @@ use core::{
 use std::{path::PathBuf, rc::Rc, sync::OnceLock, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EffectiveTimeout, RoleId, RoleScope, TenantId, TimeoutCfg, UsageSlice,
+  DatabaseId, EffectiveTimeout, LeaseOwnerId, RoleId, RoleScope, TenantId, TimeoutCfg, UsageSlice,
 };
 use anydb_catalog::{
   CatalogInvalidation, DatabaseMeta, MetaStream, RoleMeta, TenantMeta, usage_bucket_key,
@@ -55,7 +55,6 @@ const GC_ADVANCE_TTL_MS: i64 = 60_000;
 /// Minimum interval between GC lease renewal and safe-point drain ticks.
 const GC_LEASE_RENEW_INTERVAL_MS: u64 = 20_000;
 /// Fixed non-zero owner core tag for Infra GC coordination.
-const INFRA_OWNER_CORE: u32 = 1;
 /// Database created for an embedded instance.
 pub const DEFAULT_DATABASE: &str = "anydb";
 /// Compatibility database expected by upstream PostgreSQL fuzz drivers.
@@ -391,6 +390,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   let mut usage_map: HashMap<(u64, u64, u64), UsageFlushMsg> = HashMap::default();
   let mut done_cnt = 0_usize;
   let mut gc_epoch = 1_u64;
+  let gc_owner_id = LeaseOwnerId::generate();
   let usage_flush_ms = cfg.usage_flush_interval_ms.max(1);
   let mut last_usage_flush_ms = unix_now_ms();
   let mut last_gc_ms = 0_u64;
@@ -433,9 +433,8 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
       let lease_held = GcQueue::acquire_lease(
         &engine.catalog,
         keyspace_id,
-        INFRA_OWNER_CORE,
+        gc_owner_id,
         gc_epoch,
-        now_ms,
         GC_LEASE_TTL_MS,
       )
       .await
@@ -664,6 +663,8 @@ pub struct AnyDbInstance {
   usage_rollup: Rc<RefCell<UsageRollup>>,
   /// Monotonic lease epoch held by the embedded coordinator.
   gc_lease_epoch: u64,
+  /// Process-unique GC lease holder nonce.
+  gc_owner_id: LeaseOwnerId,
   /// Last timestamp (ms) when GC lease acquisition/drain ran.
   last_gc_ms: u64,
   shutdown: bool,
@@ -852,6 +853,7 @@ impl AnyDbInstance {
       usage_total_map: HashMap::default(),
       usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       gc_lease_epoch: 1,
+      gc_owner_id: LeaseOwnerId::generate(),
       last_gc_ms: 0,
       shutdown: false,
       _guard: guard,
@@ -1048,9 +1050,8 @@ impl AnyDbInstance {
       let lease_held = GcQueue::acquire_lease(
         &self.engine.catalog,
         keyspace_id,
-        INFRA_OWNER_CORE,
+        self.gc_owner_id,
         self.gc_lease_epoch,
-        now_ms,
         GC_LEASE_TTL_MS,
       )
       .await?;
