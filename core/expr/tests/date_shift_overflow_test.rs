@@ -1,7 +1,8 @@
 //! Date arithmetic range guards and unsigned shift folding.
 
-use anydb_base::{Datum, OwnedDatum};
+use anydb_base::{Datum, OwnedDatum, SqlInterval};
 use anydb_expr::{BinaryOp, Error, EvalCtx, ExprId, ExprIr, ExprNode, eval_row};
+use jiff::Timestamp;
 
 fn eval(node_li: &[ExprNode], root: ExprId, col_li: &[Datum<'_>]) -> Result<OwnedDatum, Error> {
   let ir = ExprIr::from_node_li(node_li);
@@ -76,6 +77,58 @@ fn date_integer_arithmetic_in_range() {
       .as_datum(),
     Datum::Date(7)
   );
+}
+
+#[test]
+fn timestamp_interval_shift_rejects_out_of_range_span() {
+  let stamp = Datum::Timestamp(Timestamp::from_microsecond(0).expect("epoch timestamp"));
+  let interval_li = [
+    SqlInterval {
+      month: 300_000,
+      day: 0,
+      micro: 0,
+    },
+    SqlInterval {
+      month: -300_000,
+      day: 0,
+      micro: 0,
+    },
+    SqlInterval {
+      month: 0,
+      day: 10_000_000,
+      micro: 0,
+    },
+    SqlInterval {
+      month: 0,
+      day: -10_000_000,
+      micro: 0,
+    },
+    SqlInterval {
+      month: 0,
+      day: 0,
+      micro: i64::MAX,
+    },
+    SqlInterval {
+      month: 0,
+      day: 0,
+      micro: i64::MIN + 1,
+    },
+  ];
+  for interval in interval_li {
+    for op in [BinaryOp::Add, BinaryOp::Sub] {
+      let node_li = [
+        ExprNode::Column(0),
+        ExprNode::Column(1),
+        binary(op, ExprId(0), ExprId(1)),
+      ];
+      let col_li = [stamp, Datum::Interval(interval)];
+      let result = eval(&node_li, ExprId(2), &col_li);
+      assert!(
+        matches!(result, Err(Error::NumericOutOfRange("timestamp"))),
+        "{op:?} {interval:?}"
+      );
+    }
+  }
 }
 
 #[test]

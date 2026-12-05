@@ -1,7 +1,7 @@
 //! Round-two edge cases: calendar formatting, CASE tail jumps, array append,
 //! operator dispatch order and dialect policies.
 
-use anydb_base::{Datum, OwnedDatum, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlType};
 use anydb_expr::{
   BinaryOp, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, eval_row,
 };
@@ -130,6 +130,36 @@ fn division_checks_operand_type_before_zero_policy() {
     eval(&date_zero, &[], ExprId(2), &col_li, EvalPolicy::PG),
     Err(Error::MissingOperator { .. })
   ));
+}
+
+#[test]
+fn numeric_special_modulo_and_division_raise_division_by_zero() -> Result<(), Error> {
+  use SqlDecimal::{Infinity, NaN, NegInfinity};
+  assert!(matches!(
+    numeric_pair(Infinity, SqlDecimal::from(0_i32), BinaryOp::Mod),
+    Err(Error::DivisionByZero)
+  ));
+  assert!(matches!(
+    numeric_pair(NegInfinity, SqlDecimal::from(0_i32), BinaryOp::Mod),
+    Err(Error::DivisionByZero)
+  ));
+  assert!(is_numeric(
+    &numeric_pair(NaN, SqlDecimal::from(0_i32), BinaryOp::Mod)?,
+    &NaN
+  ));
+  assert!(matches!(
+    numeric_pair(Infinity, SqlDecimal::from(0_i32), BinaryOp::Div),
+    Err(Error::DivisionByZero)
+  ));
+  assert!(is_numeric(
+    &numeric_pair(Infinity, Infinity, BinaryOp::Sub)?,
+    &NaN
+  ));
+  assert!(is_numeric(
+    &numeric_pair(SqlDecimal::from(5_i32), Infinity, BinaryOp::Mod)?,
+    &SqlDecimal::from(5_i32)
+  ));
+  Ok(())
 }
 
 #[test]
@@ -282,6 +312,24 @@ fn call(id: FuncId, arg_len: u32) -> ExprNode {
 
 fn unary(op: UnaryOp, arg: ExprId) -> ExprNode {
   ExprNode::Unary { op, arg }
+}
+
+fn numeric_pair(left: SqlDecimal, right: SqlDecimal, op: BinaryOp) -> Result<OwnedDatum, Error> {
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let col_li = [Datum::Numeric(&left), Datum::Numeric(&right)];
+  eval(&node_li, &[], ExprId(2), &col_li, EvalPolicy::PG)
+}
+
+fn is_numeric(value: &OwnedDatum, expected: &SqlDecimal) -> bool {
+  matches!(value.as_datum(), Datum::Numeric(got) if got == expected)
 }
 
 fn div(left: ExprId, right: ExprId) -> ExprNode {

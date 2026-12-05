@@ -116,14 +116,20 @@ pub(crate) fn interval_shift(
   interval: &SqlInterval,
   sign: i128,
 ) -> Result<Timestamp> {
+  // The `try_*` setters reject a component outside `jiff`'s span bounds
+  // instead of panicking, matching the timestamp range error below.
   let span = Span::new()
-    .months(i64::from(scaled_i32(interval.month, sign)?))
-    .days(i64::from(scaled_i32(interval.day, sign)?))
-    .microseconds(scaled_i64(interval.micro, sign)?);
+    .try_months(i64::from(scaled_i32(interval.month, sign)?))
+    .map_err(|_| Error::NumericOutOfRange("timestamp"))?
+    .try_days(i64::from(scaled_i32(interval.day, sign)?))
+    .map_err(|_| Error::NumericOutOfRange("timestamp"))?
+    .try_microseconds(scaled_i64(interval.micro, sign)?)
+    .map_err(|_| Error::NumericOutOfRange("timestamp"))?;
   Ok(
     stamp
       .to_zoned_datetime(TimeZone::UTC)
-      .checked_add(span)?
+      .checked_add(span)
+      .map_err(|_| Error::NumericOutOfRange("timestamp"))?
       .timestamp(),
   )
 }
