@@ -50,6 +50,10 @@ use anydb_plan::{
   BindContext, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta, RoleContext, StmtKind,
   opt::prune_columns,
 };
+use anydb_plpgsql::{
+  ExprAst as PlExprAst, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
+  Stmt as PlStmt,
+};
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
 use anydb_sysview::ReplicationSlotMeta;
 use hio::{
@@ -950,7 +954,7 @@ impl EmbedSqlSession {
       }
 
       if is_tier2_candidate(text) {
-        match pinned(|| self.exec_tier2(text, budget)).await {
+        match pinned(|| self.exec_tier2(text, budget, abort)).await {
           Ok(true) => return Ok(()),
           Ok(false) => {}
           Err(diag) => {
@@ -1060,14 +1064,25 @@ impl EmbedSqlSession {
   }
 
   /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
-  async fn exec_tier2(&mut self, text: &str, budget: TimeoutBudget) -> PgResult<bool> {
+  async fn exec_tier2(
+    &mut self,
+    text: &str,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<bool> {
     self
       .engine
       .sync_catalog_if_dirty()
       .await
       .map_err(store_diag)?;
-    if starts_with_ci(text, "DO ") || starts_with_ci(text, "DO$") {
-      self.run_pl_routine(text, None, budget).await?;
+    if starts_with_kw(text, "DO") || starts_with_ci(text, "DO$") {
+      match do_session_plan(text) {
+        Some(plan) => Box::pin(self.do_session_run(&plan, budget, abort)).await?,
+        None => {
+          self.run_pl_routine(text, None, budget).await?;
+        }
+      }
+      self.reset_output();
       self.out_tag = String::from("DO");
       return Ok(true);
     }
@@ -1244,6 +1259,137 @@ impl EmbedSqlSession {
       }
     }
     res
+  }
+
+  /// Executes a `DO` block whose body only needs conditional and SQL
+  /// statements, routing each SQL statement through the session so utility
+  /// statements observe and mutate the real catalog.
+  async fn do_session_run(
+    &mut self,
+    plan: &DoPlan,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    let explicit = self.txn_state == TxnState::InTxn;
+    if self.txn.is_none() {
+      let txn = self
+        .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+        .await?;
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+    }
+    if !explicit {
+      self.txn_state = TxnState::InTxn;
+    }
+    let outcome = Box::pin(self.do_stmt_run(plan, &plan.stmt_li, budget, abort)).await;
+    match outcome {
+      Ok(()) => {
+        if !explicit {
+          if let Some(txn_rc) = self.txn.take()
+            && let Err(err) = pinned(|| self.commit_txn(txn_rc)).await
+          {
+            self.txn_state = TxnState::Idle;
+            return Err(store_diag(err));
+          }
+          self.release_xact_advisory();
+          self.txn_start = None;
+          self.txn_state = TxnState::Idle;
+        }
+        Ok(())
+      }
+      Err(diag) => {
+        if !explicit {
+          let _ = pinned(|| self.abort_statement()).await;
+        }
+        Err(diag)
+      }
+    }
+  }
+
+  /// Runs a supported `DO` statement list.
+  async fn do_stmt_run(
+    &mut self,
+    plan: &DoPlan,
+    stmt_li: &[PlStmt],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    for stmt in stmt_li {
+      match stmt {
+        PlStmt::Null => {}
+        PlStmt::Sql(sql) => {
+          let text = do_sql_text(sql);
+          if text.trim().is_empty() {
+            continue;
+          }
+          Box::pin(self.dispatch(DispatchReq {
+            sql: &text,
+            budget,
+            abort,
+            max_row: None,
+            param_li: Vec::new(),
+            result_fmt_li: &[],
+          }))
+          .await?;
+        }
+        PlStmt::If { branch_li, else_li } => {
+          let mut matched = false;
+          for (cond, body) in branch_li {
+            if self.do_cond_eval(plan, cond, budget, abort).await? {
+              Box::pin(self.do_stmt_run(plan, body, budget, abort)).await?;
+              matched = true;
+              break;
+            }
+          }
+          if !matched {
+            Box::pin(self.do_stmt_run(plan, else_li, budget, abort)).await?;
+          }
+        }
+        _ => {
+          return Err(PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, "DO statement"));
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Evaluates one `IF` condition through the session and returns its truth.
+  async fn do_cond_eval(
+    &mut self,
+    plan: &DoPlan,
+    cond: &PlExprAst,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<bool> {
+    let expr_text = cond.span.slice(plan.body_src.as_str());
+    let sql = format!("SELECT ({expr_text})");
+    Box::pin(self.dispatch(DispatchReq {
+      sql: &sql,
+      budget,
+      abort,
+      max_row: None,
+      param_li: Vec::new(),
+      result_fmt_li: &[],
+    }))
+    .await?;
+    // Planned query results are packed into the flat output buffers; only
+    // maintenance statements fill the row vector.
+    let cell = self
+      .out_flat_span_li
+      .first()
+      .filter(|(start, _)| *start != FLAT_NULL_START)
+      .and_then(|(start, len)| {
+        self
+          .out_flat_buf
+          .get(*start as usize..start.saturating_add(*len) as usize)
+      })
+      .or_else(|| {
+        self
+          .out_row_li
+          .first()
+          .and_then(|row| row.first())
+          .and_then(|value| value.as_deref())
+      });
+    Ok(matches!(cell, Some(b"t" | b"true" | b"TRUE" | b"1")))
   }
 
   /// Starts or keeps the transaction of an explicit `BEGIN` block.
@@ -3790,8 +3936,84 @@ fn is_ddl_keyword(text: &str) -> bool {
     || kw.eq_ignore_ascii_case("refresh")
 }
 
+/// One `DO` block executed through the session statement dispatcher.
+struct DoPlan {
+  body_src: String,
+  stmt_li: Vec<PlStmt>,
+}
+
+/// Parses a `DO` block that the session dispatcher can run directly.
+///
+/// Only declaration-free blocks built from `IF` and plain SQL statements are
+/// eligible, and at least one SQL statement must be a utility command. Every
+/// other block goes through the synchronous PL/pgSQL host unchanged.
+fn do_session_plan(text: &str) -> Option<DoPlan> {
+  let func = anydb_plpgsql::parse_do(text).ok()?;
+  if func.kind != PlFunctionKind::Do
+    || !func.body.decl_li.is_empty()
+    || !func.body.handler_li.is_empty()
+    || !do_stmt_supported(&func.body.stmt_li)
+    || !do_stmt_has_ddl(&func.body.stmt_li)
+  {
+    return None;
+  }
+  Some(DoPlan {
+    body_src: func.body_src,
+    stmt_li: func.body.stmt_li,
+  })
+}
+
+/// Whether every statement is an `IF` or a plain SQL statement without `INTO`.
+fn do_stmt_supported(stmt_li: &[PlStmt]) -> bool {
+  stmt_li.iter().all(|stmt| match stmt {
+    PlStmt::Null => true,
+    PlStmt::Sql(sql) => sql.into.is_none(),
+    PlStmt::If { branch_li, else_li } => {
+      branch_li.iter().all(|(_, body)| do_stmt_supported(body)) && do_stmt_supported(else_li)
+    }
+    _ => false,
+  })
+}
+
+/// Whether any reachable statement is a utility command.
+fn do_stmt_has_ddl(stmt_li: &[PlStmt]) -> bool {
+  stmt_li.iter().any(|stmt| match stmt {
+    PlStmt::Sql(sql) => do_sql_is_utility(&do_sql_text(sql)),
+    PlStmt::If { branch_li, else_li } => {
+      branch_li.iter().any(|(_, body)| do_stmt_has_ddl(body)) || do_stmt_has_ddl(else_li)
+    }
+    _ => false,
+  })
+}
+
+/// Renders one PL/pgSQL SQL statement with its original token spelling.
+fn do_sql_text(sql: &PlSqlAst) -> String {
+  let mut out = String::new();
+  for piece in &sql.piece_li {
+    let raw = match piece {
+      PlSqlPiece::Raw(raw) => raw.as_str(),
+      PlSqlPiece::Var { text, .. } => text.as_str(),
+    };
+    if raw.is_empty() {
+      continue;
+    }
+    if !out.is_empty() {
+      out.push(' ');
+    }
+    out.push_str(raw);
+  }
+  out
+}
+
+/// Whether SQL text starts a utility command.
+fn do_sql_is_utility(text: &str) -> bool {
+  ["CREATE", "ALTER", "DROP", "TRUNCATE"]
+    .iter()
+    .any(|kw| util::has_kw_prefix(text, &[*kw]))
+}
+
 fn is_tier2_candidate(text: &str) -> bool {
-  starts_with_ci(text, "DO ")
+  starts_with_kw(text, "DO")
     || starts_with_ci(text, "DO$")
     || util::has_kw_prefix(text, &["CREATE", "FUNCTION"])
     || util::has_kw_prefix(text, &["CREATE", "OR", "REPLACE", "FUNCTION"])
@@ -4532,6 +4754,11 @@ fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRowLi> {
   let mut out = Vec::new();
   loop {
     let Some((&hi, &lo)) = buf.get(pos).zip(buf.get(pos + 1)) else {
+      // PostgreSQL ends the stream at `CopyDone`; drivers such as pgx omit
+      // the optional `-1` row-count trailer.
+      if pos == buf.len() {
+        break;
+      }
       return Err(PgDiag::new(SQLSTATE_BAD_COPY, "truncated binary COPY row"));
     };
     pos += 2;

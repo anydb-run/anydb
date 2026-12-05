@@ -281,7 +281,8 @@ fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
       let (month, day, micro) = split_interval(raw)?;
       OwnedDatum::Interval(PgInterval { month, day, micro })
     }
-    SqlType::AnyArray => OwnedDatum::Array(
+    // Every array type shares the same packed payload.
+    ty if ty.is_array() || ty == SqlType::AnyArray => OwnedDatum::Array(
       PgArray::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptRow("array payload"))?,
     ),
     _ => OwnedDatum::Bytea(raw.into()),

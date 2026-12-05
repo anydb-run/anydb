@@ -307,3 +307,27 @@ fn substring_from_for_parses() {
   };
   assert_eq!(arena.list_slice(*arg_li).len(), 3);
 }
+
+#[test]
+fn make_interval_named_args_expand_to_seven_positions() {
+  let (arena, id) = expr("make_interval(secs => 60)");
+  let Expr::Func { arg_li, .. } = arena.expr(id) else {
+    panic!("expected function call");
+  };
+  let arg_li = arena.list_slice(*arg_li);
+  assert_eq!(arg_li.len(), 7);
+  assert!(matches!(
+    arena.node(arg_li[0]),
+    Node::Expr(Expr::Literal { .. })
+  ));
+  assert!(matches!(
+    arena.node(arg_li[6]),
+    Node::Expr(Expr::Literal { .. })
+  ));
+
+  let (arena, id) = expr("make_interval()");
+  let Expr::Func { arg_li, .. } = arena.expr(id) else {
+    panic!("expected function call");
+  };
+  assert_eq!(arena.list_slice(*arg_li).len(), 7);
+}

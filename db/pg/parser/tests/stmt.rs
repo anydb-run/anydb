@@ -341,6 +341,13 @@ fn explain_do_listen_and_notify() {
   };
   assert!(!parsed.arena.list_slice(do_stmt.language).is_empty());
 
+  let sql = "DO $body$ BEGIN NULL; END $body$ LANGUAGE 'plpgsql';";
+  let parsed = parse(sql).unwrap();
+  let Stmt::Do(do_stmt) = only_stmt(sql, &parsed) else {
+    panic!("expected DO");
+  };
+  assert_eq!(parsed.arena.list_slice(do_stmt.language).len(), 1);
+
   let sql = "LISTEN channel1; NOTIFY channel1, 'payload'";
   let parsed = parse(sql).unwrap();
   assert_eq!(parsed.stmt_li.len(), 2);
@@ -440,4 +447,14 @@ fn create_table_resolves_multi_word_types() {
       SqlType::VarBit,
     ]
   );
+}
+
+#[test]
+fn do_block_with_quoted_language_and_multiline_body() {
+  let sql = "DO\n$body$\nBEGIN\n  IF (SELECT to_regclass('public.river_migration') IS NOT NULL) THEN\n    DROP TABLE public.river_migration_old;\n  END IF;\nEND;\n$body$\nLANGUAGE 'plpgsql';";
+  let parsed = parse(sql).unwrap();
+  let Stmt::Do(do_stmt) = only_stmt(sql, &parsed) else {
+    panic!("expected DO");
+  };
+  assert_eq!(parsed.arena.list_slice(do_stmt.language).len(), 1);
 }

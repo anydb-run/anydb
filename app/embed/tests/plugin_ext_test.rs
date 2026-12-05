@@ -326,6 +326,16 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
     assert_eq!(cell_text(&hs_ops, 0, 1), "t");
     assert_eq!(cell_text(&hs_ops, 0, 2), "{\"a\":\"1\"}");
 
+    // The `?` operator keeps the JSONB meaning for JSONB operands and the
+    // extension meaning for extension types.
+    let json_exists = sql(
+      session
+        .execute("SELECT '{\"a\":1}'::jsonb ? 'a', '{\"a\":1}'::jsonb ? 'b'")
+        .await,
+    )?;
+    assert_eq!(cell_text(&json_exists, 0, 0), "t");
+    assert_eq!(cell_text(&json_exists, 0, 1), "f");
+
     let hs_each = sql(
       session
         .execute("SELECT key, value FROM each('\"b\"=>\"world\", \"a\"=>\"hi\"'::hstore) ORDER BY key")

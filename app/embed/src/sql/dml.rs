@@ -3395,6 +3395,12 @@ async fn alloc_auto_id(
       _ => AutoIdKind::Int8,
     });
   let key = AutoIdKey::new(bridge.auth.tenant_id.get(), bridge.auth.db_id.get(), seq_id);
+  // A serial column registered its PostgreSQL sequence when the table was
+  // created; share that counter so explicit `nextval` and implicit identity
+  // allocation cannot produce the same identifier.
+  if let Some(value) = identity_sequence_nextval(bridge, table, col) {
+    return Ok(AutoIdAlloc { key, kind, value });
+  }
   let value = bridge
     .engine
     .auto_id
@@ -3402,6 +3408,30 @@ async fn alloc_auto_id(
     .await
     .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   Ok(AutoIdAlloc { key, kind, value })
+}
+
+/// Advances the sequence owned by one serial column, when it exists.
+fn identity_sequence_nextval(bridge: &BridgeCtx<'_>, table: &TableMeta, col: ColId) -> Option<i64> {
+  let col_meta = table.column(col)?;
+  let seq_name = format!("{}_{}_seq", table.name.as_str(), col_meta.name.as_str());
+  {
+    let dir = bridge.engine.dir.borrow();
+    dir
+      .sequence_in(
+        bridge.auth.tenant_id,
+        bridge.auth.db_id,
+        table.schema_id,
+        &seq_name,
+      )
+      .filter(|entry| entry.increment_by > 0)?;
+  }
+  let mut state = bridge.engine.sequence.borrow_mut();
+  Some(state.nextval(
+    bridge.auth.tenant_id,
+    bridge.auth.db_id,
+    table.schema_id,
+    &seq_name,
+  ))
 }
 
 fn rollback_auto_id(engine: &EngineCtx, alloc: &AutoIdAlloc) -> bool {

@@ -15,6 +15,7 @@ pub mod oid;
 pub mod provider;
 pub mod relation;
 pub mod scan;
+pub mod sequence;
 pub mod source;
 pub mod usage;
 pub mod value;
@@ -29,6 +30,7 @@ pub use relation::{
   relation_by_oid, relation_in, relation_li_in,
 };
 pub use scan::{Lookup, SysContext, SysPredicate, VirtualSysTableScan, billing_scan, count_row};
+pub use sequence::SequenceState;
 pub use source::{
   AvailableExtensionMeta, ExtensionMeta, MetaSource, PhysicalClamp, PublicationMeta,
   PublicationTableMeta, ReplicationSlotMeta, RoutineMeta, SessionAuth, SnapshotSource,

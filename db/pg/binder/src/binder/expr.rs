@@ -664,6 +664,14 @@ impl<C: CatalogView> Binder<'_, C> {
           self.canonicalize(node, &format!("pg_catalog.{}", func.sql_name()))?;
           return Ok(node);
         }
+        // DML `RETURNING` scopes expose only the declared columns. PostgreSQL
+        // still accepts implicit system columns there; River reads `xmax` to
+        // tell whether an `ON CONFLICT` path updated an existing row.
+        if text_li.len() == 1
+          && let Some((node, ty)) = system_column_const(text_li[0])
+        {
+          return self.make_expr(node, ty);
+        }
         return Err(err);
       }
       Err(err) => return Err(err),
@@ -1183,6 +1191,30 @@ impl<C: CatalogView> Binder<'_, C> {
         Ok(node)
       }
       "||" => {
+        if self.ty_of(left).sql_type == SqlType::Jsonb
+          || self.ty_of(right).sql_type == SqlType::Jsonb
+        {
+          // `jsonb || jsonb` merges objects instead of concatenating text.
+          let left = self.cast_expr(left, SqlType::Jsonb, CastContext::Assignment)?;
+          let right = self.cast_expr(right, SqlType::Jsonb, CastContext::Assignment)?;
+          let nullable = self.ty_of(left).nullable || self.ty_of(right).nullable;
+          let start = self.plan.expr_arg_li.len();
+          self.plan.expr_arg_li.push(left);
+          self.plan.expr_arg_li.push(right);
+          let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+          let node = self.make_expr(
+            ExprNode::FuncCall {
+              id: FuncId::JsonbConcat,
+              arg_li,
+            },
+            ExprTy {
+              sql_type: SqlType::Jsonb,
+              nullable,
+            },
+          )?;
+          self.canonicalize(node, "pg_catalog.jsonb_concat")?;
+          return Ok(node);
+        }
         let left = self.cast_expr(left, SqlType::Text, CastContext::Assignment)?;
         let right = self.cast_expr(right, SqlType::Text, CastContext::Assignment)?;
         let left_ty = self.ty_of(left);
@@ -1267,6 +1299,33 @@ impl<C: CatalogView> Binder<'_, C> {
         )?;
         self.canonicalize(node, "pg_catalog.like")?;
         self.negate_if(negated, node, nullable)
+      }
+      "?" => {
+        // Extensions may declare their own `?` (for example `hstore`); their
+        // operator definition wins over the built-in JSONB one.
+        if let Some(op_def) = self.catalog.plugin_op("?", Some(left_sql_ty), right_sql_ty) {
+          return self.emit_plugin_binary_op(left, right, op_def);
+        }
+        // PostgreSQL's JSONB key-existence operator.
+        let left = self.cast_expr(left, SqlType::Jsonb, CastContext::Assignment)?;
+        let right = self.cast_expr(right, SqlType::Text, CastContext::Assignment)?;
+        let nullable = self.ty_of(left).nullable || self.ty_of(right).nullable;
+        let start = self.plan.expr_arg_li.len();
+        self.plan.expr_arg_li.push(left);
+        self.plan.expr_arg_li.push(right);
+        let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+        let node = self.make_expr(
+          ExprNode::FuncCall {
+            id: FuncId::JsonbExists,
+            arg_li,
+          },
+          ExprTy {
+            sql_type: SqlType::Bool,
+            nullable,
+          },
+        )?;
+        self.canonicalize(node, "pg_catalog.jsonb_exists")?;
+        Ok(node)
       }
       _ => {
         if let Some(op_def) = self
@@ -1860,7 +1919,14 @@ impl<C: CatalogView> Binder<'_, C> {
     if allow_builtin && let Some(func) = AggFunc::from_name(&func_name) {
       return self.bind_aggregate(arena, func, arg_li, modifier);
     }
-    if allow_builtin && let Some(mut func) = FuncId::from_name(&func_name) {
+    // JSON and JSONB object builders share one implementation; only the wire
+    // type differs, and every AnyDB JSON value is already binary JSONB.
+    let builtin_name = if func_name == "json_build_object" {
+      "jsonb_build_object"
+    } else {
+      func_name.as_str()
+    };
+    if allow_builtin && let Some(mut func) = FuncId::from_name(builtin_name) {
       let mut signature = func.signature();
       let mut arg_id_li = Vec::new();
       for &item_id in arena.list_slice(arg_li) {
@@ -2021,7 +2087,18 @@ impl<C: CatalogView> Binder<'_, C> {
           }
         }
       }
-      let ret = if func == FuncId::CurrentSchemas {
+      let ret = if func == FuncId::StringToArray {
+        // The result array always has text elements, not the first argument's
+        // type.
+        SqlType::TextArray
+      } else if func == FuncId::Unnest {
+        // `unnest` is a set-returning function whose result type is the array
+        // element type. The projection executor expands the rows.
+        arg_id_li
+          .first()
+          .and_then(|expr| self.ty_of(*expr).sql_type.array_element())
+          .unwrap_or(SqlType::Text)
+      } else if func == FuncId::CurrentSchemas {
         // PostgreSQL returns `name[]`; the runtime packs the visible schemas
         // into a real array so subscripts behave like any other array.
         SqlType::AnyArray
@@ -2780,6 +2857,34 @@ fn temporal_binary_type(op: &str, left: SqlType, right: SqlType) -> Option<SqlTy
     (SqlType::Time, SqlType::Interval) => Some(SqlType::Time),
     (SqlType::Interval, SqlType::Time) if add => Some(SqlType::Time),
     (SqlType::Interval, SqlType::Interval) => Some(SqlType::Interval),
+    _ => None,
+  }
+}
+
+/// Constant value for one implicit system column outside a scan scope.
+fn system_column_const(name: &str) -> Option<(ExprNode, ExprTy)> {
+  match name {
+    "xmax" | "xmin" | "cmin" | "cmax" => Some((
+      ExprNode::Int8(0),
+      ExprTy {
+        sql_type: SqlType::Xid,
+        nullable: false,
+      },
+    )),
+    "tableoid" => Some((
+      ExprNode::Int8(0),
+      ExprTy {
+        sql_type: SqlType::Oid,
+        nullable: false,
+      },
+    )),
+    "ctid" => Some((
+      ExprNode::Text("(0,0)"),
+      ExprTy {
+        sql_type: SqlType::Tid,
+        nullable: false,
+      },
+    )),
     _ => None,
   }
 }

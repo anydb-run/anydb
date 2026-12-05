@@ -26,8 +26,8 @@ mod parse;
 mod value;
 
 pub use ast::{
-  BlockAst, FunctionAst, FunctionKind, ParamAst, ParamMode, RaiseLevel, RaiseOption, ReturnAst,
-  Volatility,
+  BlockAst, ExprAst, FunctionAst, FunctionKind, ParamAst, ParamMode, RaiseLevel, RaiseOption,
+  ReturnAst, SqlAst, SqlPiece, Stmt, Volatility,
 };
 pub use cache::{FnCache, key_for_oid, key_for_source};
 pub use compile::compile_function;

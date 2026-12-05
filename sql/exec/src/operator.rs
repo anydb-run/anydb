@@ -73,6 +73,8 @@ pub enum PhysExec {
   SingleRow(SingleRowExec),
   /// Literal rows.
   Values(ValuesExec),
+  /// Data-modifying CTE materialized once per statement.
+  Cte(CteExec),
   /// Row filter.
   Filter(FilterExec),
   /// Projection.
@@ -176,6 +178,7 @@ impl PhysExec {
     match self {
       Self::SingleRow(exec) => exec.next_chunk(ctx).await,
       Self::Values(exec) => exec.next_chunk(ctx).await,
+      Self::Cte(exec) => exec.next_chunk(ctx).await,
       Self::Filter(exec) => exec.next_chunk(ctx).await,
       Self::Project(exec) => exec.next_chunk(ctx).await,
       Self::Limit(exec) => exec.next_chunk(ctx).await,
@@ -305,6 +308,66 @@ impl ExecutorMeta for SingleRowExec {
   }
 }
 
+/// One data-modifying CTE materialized on first pull and replayed afterwards.
+pub struct CteExec {
+  inner: Option<Box<PhysExec>>,
+  state: Rc<RefCell<Option<Vec<DataRow>>>>,
+  out_ty: Vec<SqlType>,
+  cursor: usize,
+}
+
+impl CteExec {
+  /// Creates the operator over the DML plan and its shared row buffer.
+  pub fn new(
+    inner: Option<Box<PhysExec>>,
+    state: Rc<RefCell<Option<Vec<DataRow>>>>,
+    out_ty: Vec<SqlType>,
+  ) -> Self {
+    Self {
+      inner,
+      state,
+      out_ty,
+      cursor: 0,
+    }
+  }
+
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
+    ctx.checkpoint().await?;
+    if self.state.borrow().is_none() {
+      let Some(inner) = self.inner.as_mut() else {
+        return Ok(None);
+      };
+      let mut row_li = Vec::new();
+      while let Some(chunk) = next_boxed(inner, ctx).await? {
+        row_li.extend(chunk.into_row_li());
+      }
+      *self.state.borrow_mut() = Some(row_li);
+    }
+    let state = self.state.borrow();
+    let Some(row_li) = state.as_ref() else {
+      return Ok(None);
+    };
+    if self.cursor >= row_li.len() {
+      return Ok(None);
+    }
+    let out_li = row_li[self.cursor..].to_vec();
+    self.cursor = row_li.len();
+    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out_li)?))
+  }
+}
+
+impl ExecutorMeta for CteExec {
+  fn name(&self) -> &'static str {
+    "CteScan"
+  }
+  fn out_ty(&self) -> &[SqlType] {
+    &self.out_ty
+  }
+}
+
 /// Literal or expression rows.
 pub struct ValuesExec {
   out_ty: Vec<SqlType>,
@@ -414,20 +477,47 @@ impl ExecutorMeta for FilterExec {
   }
 }
 
+/// One materialized projection column.
+enum ProjectColumn {
+  /// A scalar value repeated across every expanded row.
+  Scalar(OwnedDatum),
+  /// Elements of a set-returning expression.
+  Spread(Vec<OwnedDatum>),
+}
+
+/// Decomposes one unnested array datum into its elements.
+///
+/// SQL `NULL` and non-array values produce no rows, matching PostgreSQL's
+/// `unnest` on a null array.
+fn unnest_item_li(value: OwnedDatum) -> Vec<OwnedDatum> {
+  match value {
+    OwnedDatum::Array(arr) => {
+      let view = arr.as_ref();
+      (0..view.len())
+        .map(|idx| view.get_owned(idx).unwrap_or(OwnedDatum::Null))
+        .collect()
+    }
+    _ => Vec::new(),
+  }
+}
+
 /// Projection.
 pub struct ProjectExec {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec>,
   item_li: Vec<ScalarExpr>,
+  has_unnest: bool,
 }
 
 impl ProjectExec {
   /// Creates the operator.
   pub fn new(input: Box<PhysExec>, item_li: Vec<ScalarExpr>, out_ty: Vec<SqlType>) -> Self {
+    let has_unnest = item_li.iter().any(|item| item.unnest_arg().is_some());
     Self {
       out_ty,
       input,
       item_li,
+      has_unnest,
     }
   }
 
@@ -441,11 +531,41 @@ impl ProjectExec {
     };
     let mut out = Vec::with_capacity(chunk.row_len());
     for row in chunk.into_row_li() {
-      let mut projected = Vec::with_capacity(self.item_li.len());
-      for item in &self.item_li {
-        projected.push(eval_row_async(ctx, |ctx| item.eval_in(&row, ctx)).await?);
+      if !self.has_unnest {
+        let mut projected = Vec::with_capacity(self.item_li.len());
+        for item in &self.item_li {
+          projected.push(eval_row_async(ctx, |ctx| item.eval_in(&row, ctx)).await?);
+        }
+        out.push(projected);
+        continue;
       }
-      out.push(projected);
+      let mut column_li = Vec::with_capacity(self.item_li.len());
+      let mut row_cnt = 0usize;
+      for item in &self.item_li {
+        let value = match item.unnest_arg() {
+          Some(inner) => eval_row_async(ctx, |ctx| inner.eval_in(&row, ctx)).await?,
+          None => eval_row_async(ctx, |ctx| item.eval_in(&row, ctx)).await?,
+        };
+        if item.unnest_arg().is_some() {
+          let item_li = unnest_item_li(value);
+          row_cnt = row_cnt.max(item_li.len());
+          column_li.push(ProjectColumn::Spread(item_li));
+        } else {
+          column_li.push(ProjectColumn::Scalar(value));
+        }
+      }
+      for index in 0..row_cnt {
+        let mut projected = Vec::with_capacity(column_li.len());
+        for column in &column_li {
+          projected.push(match column {
+            ProjectColumn::Scalar(value) => value.clone(),
+            ProjectColumn::Spread(item_li) => {
+              item_li.get(index).cloned().unwrap_or(OwnedDatum::Null)
+            }
+          });
+        }
+        out.push(projected);
+      }
     }
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?))
   }

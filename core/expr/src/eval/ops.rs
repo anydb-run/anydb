@@ -8,7 +8,10 @@ use core::{
   cmp::Ordering,
   str::{FromStr, from_utf8},
 };
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+  borrow::Cow,
+  net::{Ipv4Addr, Ipv6Addr},
+};
 
 use anydb_base::{
   Datum, JsonbDoc, JsonbRef, PgArrayBuilder, PgInterval, PgNumeric, SqlType, parse_array_text,
@@ -1283,6 +1286,9 @@ pub(crate) fn cast_value<'a>(
   if value.is_null() {
     return Ok(Datum::Null);
   }
+  if matches!(to, SqlType::Bit | SqlType::VarBit) {
+    return cast_to_bit(value, to, ctx);
+  }
   let from = value.sql_type().ok_or(Error::InvalidCast {
     from: "null",
     to: to.name(),
@@ -1447,6 +1453,39 @@ fn timestamp_from_micros(micros: i64) -> Result<jiff::Timestamp> {
 }
 
 /// Casts to an integer target.
+/// Casts a value to `bit`/`varbit` text representation.
+///
+/// Bit values are stored as `'0'`/`'1'` text. Integer sources render in
+/// big-endian binary; `bit` pads to eight bits, the width River's bitmask
+/// columns use, while `varbit` trims leading zeroes.
+fn cast_to_bit<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let rendered = match value {
+    Datum::Text(text) => {
+      if text.is_empty() || !text.bytes().all(|byte| matches!(byte, b'0' | b'1')) {
+        return Err(Error::InvalidCast {
+          from: "text",
+          to: to.name(),
+        });
+      }
+      text.to_owned()
+    }
+    other => {
+      let Datum::Int8(number) = cast_to_integer(other, SqlType::Int8)? else {
+        return Err(Error::InvalidCast {
+          from: other.sql_type().map_or("unknown", SqlType::name),
+          to: to.name(),
+        });
+      };
+      if to == SqlType::VarBit {
+        format!("{number:b}")
+      } else {
+        format!("{:08b}", number as u8)
+      }
+    }
+  };
+  Ok(Datum::Text(ctx.alloc_text(&rendered)))
+}
+
 fn cast_to_integer(value: Datum<'_>, to: SqlType) -> Result<Datum<'static>> {
   if let Datum::Text(raw) = value {
     return parse_integer(raw, to);
@@ -1987,9 +2026,42 @@ pub(crate) fn as_f64(datum: Datum<'_>) -> Result<f64> {
   })
 }
 
+/// Rewrites a trailing PostgreSQL time-zone offset to RFC 3339 form.
+///
+/// PostgreSQL accepts `+0000` and a space before the offset (`... +00:00`);
+/// the RFC 3339 parser needs `+00:00` directly attached.
+fn tz_suffix_normalize(text: &str) -> Cow<'_, str> {
+  let trailing = text.trim_end();
+  let Some(sign_idx) = trailing.rfind(['+', '-']) else {
+    return Cow::Borrowed(text);
+  };
+  let (head, offset) = trailing.split_at(sign_idx);
+  let digits = &offset[1..];
+  if digits.len() < 2
+    || !digits
+      .bytes()
+      .all(|byte| byte.is_ascii_digit() || byte == b':')
+  {
+    return Cow::Borrowed(text);
+  }
+  let head = head.strip_suffix(' ').unwrap_or(head);
+  let mut out = String::with_capacity(trailing.len() + 1);
+  out.push_str(head);
+  if digits.len() == 4 && !digits.contains(':') {
+    out.push_str(&offset[..3]);
+    out.push(':');
+    out.push_str(&offset[3..]);
+  } else {
+    out.push_str(offset);
+  }
+  Cow::Owned(out)
+}
+
 /// Parses PostgreSQL date, timestamp and RFC 3339 text.
 fn parse_timestamp_text(raw: &str) -> Result<jiff::Timestamp> {
   let trimmed = raw.trim();
+  let trimmed = tz_suffix_normalize(trimmed);
+  let trimmed = trimmed.as_ref();
   if let Ok(stamp) = Timestamp::from_str(trimmed) {
     return Ok(stamp);
   }

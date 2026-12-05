@@ -1060,6 +1060,8 @@ pub struct PlanIr {
   pub lock_li: Vec<LockSpec>,
   /// `(UNION set operation, recursive CTE reference)` pairs.
   pub recursive_cte_li: Vec<(PlanId, PlanId)>,
+  /// Data-modifying CTE roots executed once before the main query.
+  pub dml_cte_li: Vec<(PlanId, Vec<SqlType>)>,
   pub name_li: Vec<Name>,
   pub func_name_li: Vec<Name>,
   pub func_name_index: Vec<Option<u32>>,
@@ -1189,6 +1191,7 @@ impl PlanIr {
       rls_scan_li: &self.rls_scan_li,
       lock_li: &self.lock_li,
       recursive_cte_li: &self.recursive_cte_li,
+      dml_cte_li: &self.dml_cte_li,
       name_li: &self.name_li,
       func_name_index: &self.func_name_index,
       func_name_li: &self.func_name_li,
@@ -1245,6 +1248,8 @@ pub struct PlanRef<'a> {
   pub lock_li: &'a [LockSpec],
   /// `(UNION set operation, recursive CTE reference)` pairs.
   pub recursive_cte_li: &'a [(PlanId, PlanId)],
+  /// Data-modifying CTE roots executed once before the main query.
+  pub dml_cte_li: &'a [(PlanId, Vec<SqlType>)],
   /// Name table.
   pub name_li: &'a [Name],
   /// Mapping from [`ExprId`] to canonical function name slot.

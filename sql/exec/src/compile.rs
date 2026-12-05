@@ -10,7 +10,7 @@ use core::{cell::RefCell, marker::PhantomData, slice::from_ref};
 use std::rc::Rc;
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, AggregateNode, FrameBoundKind, JoinNode, PlanId, PlanIr, PlanNode, PlanRef,
   SetOpKind as AnyDbPlanSetOpKind, Slot, SortKey, SubqueryKind, SubqueryRef, WindowFrame,
@@ -18,6 +18,7 @@ use anydb_plan::{
 };
 use anydb_sql_dialect::{NoopSysViewProvider, PgDialect, SqlDialect};
 use anydb_sql_ir::JoinKind as AstJoinKind;
+use ihash::HashMap;
 
 use crate::{
   aggregate::{AggSpec, AggregateExec},
@@ -31,11 +32,11 @@ use crate::{
   expr::{Predicate, ScalarExpr, SlotLane},
   operator::{
     CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
-    CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, DistinctExec,
-    FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec, OuterKeyExpr,
-    PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec, RecursiveCteExec,
-    RecursiveFactory, SetOpExec, SetOpKind, SingleRowExec, SortKeySpec, SortedExec, SubqueryExec,
-    SubqueryFactory, SubqueryPlan, ValuesExec,
+    CorrelatedSubquerySpec, CteExec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec,
+    DistinctExec, FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec,
+    OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec,
+    RecursiveCteExec, RecursiveFactory, SetOpExec, SetOpKind, SingleRowExec, SortKeySpec,
+    SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec,
   },
   scan::{ScanExec, TableScanExec, pk_col_li},
   window::{FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, validate_frame},
@@ -68,6 +69,11 @@ pub fn compile_rc(plan: Rc<PlanIr>, leaf: Rc<RefCell<LeafFn>>) -> Result<PhysExe
 type CompiledAggSpecs = (Vec<u32>, Vec<AggSpec>, Vec<SqlType>);
 type DecorrelatedInner = (Box<PhysExec>, Vec<ScalarExpr>, Vec<OuterKeyExpr>);
 
+/// Materialized rows of one data-modifying CTE shared across references.
+pub type CteRowState = Rc<RefCell<Option<Vec<DataRow>>>>;
+/// Data-modifying CTE plan to buffered rows.
+pub type CteStateMap = HashMap<PlanId, CteRowState>;
+
 /// Plan-to-physical lowering state.
 pub struct Compiler<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoopSysViewProvider> {
   plan: Rc<PlanIr>,
@@ -88,6 +94,8 @@ pub struct Compiler<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoopSysViewPr
   param_li: Vec<OwnedDatum>,
   /// Subquery plan IDs lowered to per-row correlated execution.
   correlated_set: Vec<PlanId>,
+  /// Materialized rows of data-modifying CTEs shared across references.
+  cte_state: CteStateMap,
   /// Optional system-view host for system functions and `::regclass`.
   sys_host: Option<Rc<SysEvalHost<P>>>,
   /// Compile-time dialect marker.
@@ -118,6 +126,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       recursive_ty: Vec::new(),
       param_li: Vec::new(),
       correlated_set: Vec::new(),
+      cte_state: HashMap::default(),
       sys_host: None,
       _dialect: PhantomData,
     }
@@ -126,6 +135,12 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
   /// Attaches bound query parameters for `$1..$N` slots.
   pub fn with_param_li(mut self, param_li: Vec<OwnedDatum>) -> Self {
     self.param_li = param_li;
+    self
+  }
+
+  /// Attaches rows already materialized by data-modifying CTEs.
+  pub fn with_cte_state(mut self, cte_state: CteStateMap) -> Self {
+    self.cte_state = cte_state;
     self
   }
 
@@ -151,6 +166,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
     outer: OuterRowCell,
     param_li: Vec<OwnedDatum>,
     sys_host: Option<Rc<SysEvalHost<P>>>,
+    cte_state: CteStateMap,
   ) -> Self {
     Self {
       scratch: scratch_of(&plan),
@@ -163,6 +179,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       recursive_ty: Vec::new(),
       param_li,
       correlated_set: Vec::new(),
+      cte_state,
       sys_host,
       _dialect: PhantomData,
     }
@@ -188,6 +205,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       recursive_ty,
       param_li,
       correlated_set: Vec::new(),
+      cte_state: HashMap::default(),
       sys_host: None,
       _dialect: PhantomData,
     }
@@ -234,6 +252,28 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
   }
 
   fn build(&mut self, id: PlanId) -> Result<PhysExec> {
+    // Non-recursive CTE references reuse the CTE plan directly, so detect a
+    // data-modifying root before any ordinary lowering.
+    if let Some(out_ty) = self
+      .plan
+      .dml_cte_li
+      .iter()
+      .find_map(|(cte_id, ty_li)| (*cte_id == id).then(|| ty_li.clone()))
+    {
+      let state = {
+        let entry = self
+          .cte_state
+          .entry(id)
+          .or_insert_with(|| Rc::new(RefCell::new(None)));
+        Rc::clone(entry)
+      };
+      if state.borrow().is_none() {
+        return Err(Error::Unsupported(
+          "data-modifying CTE was not executed before the main query",
+        ));
+      }
+      return Ok(PhysExec::Cte(CteExec::new(None, state, out_ty)));
+    }
     if self.recursive_id == Some(id) {
       let delta = self
         .delta
@@ -322,7 +362,12 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
         let expr_li: Vec<ScalarExpr> = item_slice
           .iter()
           .map(|item| {
-            let expr = self.expr(item.expr);
+            let expr = self.project_expr(item.expr);
+            if expr.unnest_arg().is_some() {
+              // A set-returning projection never reads aggregate lanes; the
+              // projection operator expands it before any lane is appended.
+              return expr;
+            }
             match &lane {
               Some((lane, base, index_li)) => {
                 ScalarExpr::lane_bound(expr, *lane, *base, index_li.clone())
@@ -465,6 +510,28 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
           && subtree_contains(&self.plan, right, id)
         {
           return self.build_recursive(left, right, all, id);
+        }
+        // A data-modifying CTE runs once in the session before the main
+        // query; every reference replays the same buffered `RETURNING` rows.
+        if let Some(out_ty) = self
+          .plan
+          .dml_cte_li
+          .iter()
+          .find_map(|(cte_id, ty_li)| (*cte_id == inner).then(|| ty_li.clone()))
+        {
+          let state = {
+            let entry = self
+              .cte_state
+              .entry(inner)
+              .or_insert_with(|| Rc::new(RefCell::new(None)));
+            Rc::clone(entry)
+          };
+          let child = if state.borrow().is_some() {
+            None
+          } else {
+            Some(Box::new(self.build(inner)?))
+          };
+          return Ok(PhysExec::Cte(CteExec::new(child, state, out_ty)));
         }
         self.build(inner)
       }
@@ -772,6 +839,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
     let on = join.on;
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
+    let cte_state = self.cte_state.clone();
     let factory: LateralFactory = Box::new(move || {
       let mut compiler = Compiler::<D, P>::with_outer(
         Rc::clone(&plan),
@@ -779,6 +847,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
         Rc::clone(&builder_outer),
         param_li.clone(),
         sys_host.clone(),
+        cte_state.clone(),
       );
       let child = compiler.build(right)?;
       let pred = on.map(|expr| compiler.pred(expr));
@@ -811,6 +880,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
     let step_ty = out_ty.clone();
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
+    let cte_state = self.cte_state.clone();
     let factory: RecursiveFactory = Box::new(move || {
       let mut compiler = Compiler::<D, P>::with_recursive(
         Rc::clone(&plan),
@@ -820,6 +890,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
         step_ty.clone(),
         param_li.clone(),
       );
+      compiler.cte_state = cte_state.clone();
       compiler.sys_host = sys_host.clone();
       compiler.build(step).map(Box::new)
     });
@@ -1475,6 +1546,22 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
     }
   }
 
+  /// Lowers one projection item, wrapping a top-level `unnest` so the
+  /// projection executor can expand it into multiple rows.
+  fn project_expr(&self, expr: ExprId) -> ScalarExpr {
+    let plan_ref = PlanIr::as_ref(&self.plan);
+    if let Some(ExprNode::FuncCall {
+      id: FuncId::Unnest,
+      arg_li,
+    }) = plan_ref.expr.node(expr)
+      && arg_li.end == arg_li.start.saturating_add(1)
+      && let Some(&arg) = self.plan.expr_arg_li.get(arg_li.start as usize)
+    {
+      return ScalarExpr::Unnest(Box::new(self.expr(arg)));
+    }
+    self.expr(expr)
+  }
+
   /// Wraps a predicate so its aggregate or window slots are read from the
   /// columns the producing operator appended to each row.
   fn lane_pred(
@@ -1564,6 +1651,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
           let builder_outer = Rc::clone(&outer);
           let param_li = self.param_li.clone();
           let sys_host = self.sys_host.clone();
+          let cte_state = self.cte_state.clone();
           let sub_plan_id = reference.plan;
           let factory: SubqueryFactory = Box::new(move || {
             let mut compiler = Compiler::<D, P>::with_outer(
@@ -1572,6 +1660,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
               Rc::clone(&builder_outer),
               param_li.clone(),
               sys_host.clone(),
+              cte_state.clone(),
             );
             let child = compiler.build(sub_plan_id)?;
             compiler.wrap_subquery(sub_plan_id, child).map(Box::new)

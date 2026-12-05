@@ -53,6 +53,8 @@ pub struct SysContext {
   pub usage: UsageSnapshot,
   /// Advisory lock table of the owning engine core.
   pub advisory: Option<Rc<RefCell<AdvisoryLockState>>>,
+  /// Sequence counters of the owning engine core.
+  pub sequence: Option<Rc<RefCell<crate::SequenceState>>>,
   /// Contended advisory lock notifier stashed for the async executor.
   pub advisory_wait: Rc<RefCell<Option<Rc<Notify>>>>,
 }
@@ -100,6 +102,7 @@ impl SysContext {
       ],
       usage: UsageSnapshot::default(),
       advisory: None,
+      sequence: None,
       advisory_wait: Rc::new(RefCell::new(None)),
     }
   }
@@ -108,6 +111,13 @@ impl SysContext {
   #[must_use]
   pub fn with_advisory(mut self, advisory: Rc<RefCell<AdvisoryLockState>>) -> Self {
     self.advisory = Some(advisory);
+    self
+  }
+
+  /// Attaches the per-core sequence counters.
+  #[must_use]
+  pub fn with_sequence(mut self, sequence: Rc<RefCell<crate::SequenceState>>) -> Self {
+    self.sequence = Some(sequence);
     self
   }
 

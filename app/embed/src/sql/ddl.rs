@@ -1215,6 +1215,14 @@ async fn exec_create_table(
     ));
   }
 
+  // A serial / identity column owns the sequence PostgreSQL names after it.
+  let identity_seq_name = parsed.identity_col.and_then(|col_id| {
+    parsed
+      .column_li
+      .iter()
+      .find(|col| col.col_id == col_id)
+      .map(|col| format!("{}_{}_seq", parsed.name, col.name.as_str()))
+  });
   let mut meta = engine
     .create_table(
       auth.tenant_id,
@@ -1248,6 +1256,30 @@ async fn exec_create_table(
       fk_li: parsed.fk_li,
     },
   );
+  if let Some(seq_name) = identity_seq_name {
+    let mut dir = engine.dir.borrow_mut();
+    if dir
+      .sequence_in(auth.tenant_id, auth.db_id, schema_id, &seq_name)
+      .is_none()
+    {
+      dir.insert_sequence(
+        auth.tenant_id,
+        auth.db_id,
+        SequenceEntry {
+          meta: SequenceMeta {
+            pg_oid: seed_oid(&format!("seq.{seq_name}")),
+            schema_id,
+            name: LocalHipStr::from(seq_name.as_str()),
+          },
+          current_val: 0,
+          increment_by: 1,
+          min_value: 1,
+          max_value: i64::MAX,
+          called: false,
+        },
+      );
+    }
+  }
 
   if let Some((strategy_name, key_col_name, modulus)) = part_clause {
     register_partition_scheme(RegisterPartitionArgs {
@@ -2447,10 +2479,14 @@ fn exec_alter_table(
         return alter_table_set_schema(engine, auth, schema_id, &table_name, dest);
       }
     }
-    if action.kind == AlterActionKind::Rename
-      && let Some(new_name) = rename_to_target(action.span.slice(sql))
-    {
-      return alter_table_rename(engine, auth, schema_id, &table_name, &new_name);
+    if action.kind == AlterActionKind::Rename {
+      let text = action.span.slice(sql);
+      if !text.to_ascii_lowercase().contains("rename column")
+        && arena.list_slice(tbl.action_li).len() == 1
+        && let Some(new_name) = rename_to_target(text)
+      {
+        return alter_table_rename(engine, auth, schema_id, &table_name, &new_name);
+      }
     }
   }
   let (schema_lookup, enum_lookup) = {
@@ -2534,7 +2570,7 @@ fn exec_alter_table(
           .meta
           .column_li
           .iter_mut()
-          .find(|col| col.name.as_str().eq_ignore_ascii_case(&col_name))
+          .find(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(&col_name))
         else {
           continue;
         };
@@ -3674,7 +3710,7 @@ where
     match arena.node(*id) {
       Node::Column(column) => {
         let col_id = ColId::new(u32::try_from(column_li.len() + 1).unwrap_or(u32::MAX));
-        let (ty, elem_type, serial, enum_type_oid) = match arena.node(column.type_name) {
+        let (mut ty, elem_type, serial, enum_type_oid) = match arena.node(column.type_name) {
           Node::Type(type_name) => {
             let (ty, elem, serial) = column_type(arena, type_name, Some(plugin_reg));
             let enum_type_oid = if type_name.builtin.is_none() {
@@ -3688,6 +3724,12 @@ where
           }
           _ => (SqlType::Text, None, false, None),
         };
+        if ty == SqlType::AnyArray
+          && let Some(elem) = elem_type
+        {
+          // Keep the concrete array OID so drivers decode elements correctly.
+          ty = elem.array_of();
+        }
         let mut meta = ColumnMeta::new(col_id, column.name.name.as_str(), ty);
         if let Some(elem) = elem_type {
           meta = meta.with_elem_type(elem);

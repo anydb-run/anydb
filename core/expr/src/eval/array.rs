@@ -1,6 +1,6 @@
 //! Built-in array operators backed by zero-copy [`PgArrayRef`].
 
-use anydb_base::{Datum, OwnedDatum, PgArray, PgArrayRef, SqlType};
+use anydb_base::{Datum, OwnedDatum, PgArray, PgArrayBuilder, PgArrayRef, SqlType};
 
 use super::{
   EvalCtx,
@@ -66,6 +66,43 @@ pub(crate) fn call<'a>(
       let arr = as_array(arg(arg_li, 0, id)?)?;
       let len = i32::try_from(arr.len()).map_err(|_| Error::NumericOutOfRange("cardinality"))?;
       Ok(Datum::Int4(len))
+    }
+    FuncId::ArrayAppend => {
+      let first = arg(arg_li, 0, id)?;
+      let value = arg(arg_li, 1, id)?;
+      let arr = match first {
+        Datum::Null => None,
+        other => Some(as_array(other)?),
+      };
+      let elem_ty = arr.map_or_else(
+        || value.sql_type().unwrap_or(SqlType::Text),
+        |arr| arr.elem_type(),
+      );
+      let old_len = arr.map_or(0, |arr| arr.len());
+      let has_null = arr.is_some_and(|arr| arr.has_null()) || value.is_null();
+      let mut builder = PgArrayBuilder::with_capacity(elem_ty, old_len + 1, has_null, 0);
+      if let Some(arr) = arr {
+        for idx in 0..arr.len() {
+          if arr.is_null(idx) {
+            builder.push_null();
+            continue;
+          }
+          let item = arr
+            .get_datum(idx)
+            .ok_or(Error::InvalidArgument("unsupported array element value"))?;
+          builder.push_datum(item)?;
+        }
+      }
+      if value.is_null() {
+        builder.push_null();
+      } else {
+        builder.push_datum(value)?;
+      }
+      let built = builder.finish();
+      let stored = ctx
+        .alloc_array(built.as_bytes())
+        .ok_or(Error::InvalidArgument("corrupt array literal"))?;
+      Ok(Datum::Array(stored))
     }
     FuncId::ArrayContains => {
       let left = as_array(arg(arg_li, 0, id)?)?;

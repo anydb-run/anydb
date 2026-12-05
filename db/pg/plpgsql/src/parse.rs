@@ -190,7 +190,7 @@ impl<'a> Parser<'a> {
     let mut body_src: Option<String> = None;
     while !self.cursor.eof() {
       if self.cursor.eat_word("language")? {
-        lang = self.cursor.expect_ident()?.to_ascii_lowercase();
+        lang = self.parse_language()?;
       } else if self.cursor.eat_word("immutable")? {
         volatility = Volatility::Immutable;
       } else if self.cursor.eat_word("stable")? {
@@ -273,13 +273,23 @@ impl<'a> Parser<'a> {
     })
   }
 
+  /// Reads a language name given as an identifier or a string literal.
+  fn parse_language(&mut self) -> Result<String> {
+    if let TokenKind::String { value, .. } = self.cursor.cur().kind.clone() {
+      self.cursor.bump()?;
+      Ok(value.as_str().to_ascii_lowercase())
+    } else {
+      Ok(self.cursor.expect_ident()?.to_ascii_lowercase())
+    }
+  }
+
   fn parse_do(&mut self) -> Result<FunctionAst> {
     self.cursor.expect_word("do")?;
     let mut lang = String::from("plpgsql");
     let mut body_src: Option<String> = None;
     while !self.cursor.eof() {
       if self.cursor.eat_word("language")? {
-        lang = self.cursor.expect_ident()?.to_ascii_lowercase();
+        lang = self.parse_language()?;
       } else if self.cursor.eat_word("as")? {
         continue;
       } else if let TokenKind::String { value, .. } = self.cursor.cur().kind.clone() {
@@ -1705,6 +1715,15 @@ impl<'a> Parser<'a> {
       }
       TokenKind::LParen => {
         self.cursor.bump()?;
+        if self.subquery_ahead() {
+          let query = self.collect_subquery()?;
+          let end = self.cursor.span();
+          self.cursor.expect_tag(Tag::RParen)?;
+          return Ok(ExprAst {
+            kind: ExprKind::Query(query),
+            span: span.join(end),
+          });
+        }
         let expr = self.parse_expr()?;
         self.cursor.expect_tag(Tag::RParen)?;
         Ok(expr)
@@ -1755,6 +1774,33 @@ impl<'a> Parser<'a> {
         })
       }
     }
+  }
+
+  /// Whether the current token opens a parenthesized scalar subquery.
+  fn subquery_ahead(&self) -> bool {
+    !self.cursor.is_quoted()
+      && self.cursor.word().is_some_and(|word| {
+        ["select", "with", "values"]
+          .iter()
+          .any(|start| word.eq_ignore_ascii_case(start))
+      })
+  }
+
+  /// Collects the tokens of one scalar subquery up to its closing `)`.
+  fn collect_subquery(&mut self) -> Result<SqlAst> {
+    let mut token_li: Vec<Token<'a>> = Vec::new();
+    let mut depth = 0i32;
+    while !self.cursor.eof() {
+      match self.cursor.tag() {
+        Tag::RParen if depth == 0 => break,
+        Tag::RParen => depth -= 1,
+        Tag::LParen => depth += 1,
+        _ => {}
+      }
+      token_li.push(self.cursor.cur().clone());
+      self.cursor.bump()?;
+    }
+    self.build_sql(token_li)
   }
 
   fn parse_case_expr(&mut self) -> Result<ExprAst> {

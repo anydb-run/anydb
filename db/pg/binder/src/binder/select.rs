@@ -207,7 +207,46 @@ impl<C: CatalogView> Binder<'_, C> {
     if recursive && is_union_body(arena, cte.query) {
       return self.bind_recursive_cte(arena, cte, &name, &alias_li);
     }
-    let out = self.bind_query_stmt(arena, cte.query)?;
+    let out = match arena.stmt(cte.query) {
+      Stmt::Select(_) => self.bind_query_stmt(arena, cte.query)?,
+      Stmt::Insert(insert) => {
+        let (plan, col_li) = self.bind_insert(arena, insert)?;
+        QueryOut {
+          plan,
+          col_li,
+          uses_outer: false,
+        }
+      }
+      Stmt::Update(update) => {
+        let (plan, col_li) = self.bind_update(arena, update)?;
+        QueryOut {
+          plan,
+          col_li,
+          uses_outer: false,
+        }
+      }
+      Stmt::Delete(delete) => {
+        let (plan, col_li) = self.bind_delete(arena, delete)?;
+        QueryOut {
+          plan,
+          col_li,
+          uses_outer: false,
+        }
+      }
+      Stmt::Merge(merge) => {
+        let (plan, col_li) = self.bind_merge(arena, merge)?;
+        QueryOut {
+          plan,
+          col_li,
+          uses_outer: false,
+        }
+      }
+      _ => return Err(Error::Unsupported("CTE statement")),
+    };
+    if !matches!(arena.stmt(cte.query), Stmt::Select(_)) {
+      let ty_li = out.col_li.iter().map(|col| col.sql_type).collect();
+      self.plan.dml_cte_li.push((out.plan, ty_li));
+    }
     let mut col_li = out.col_li;
     if !alias_li.is_empty() {
       if alias_li.len() != col_li.len() {

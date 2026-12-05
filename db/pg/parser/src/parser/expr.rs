@@ -1009,8 +1009,37 @@ impl<'a> Parser<'a> {
   }
 
   /// Parses a function call after its name.
+  /// Pushes a zero integer literal, used for omitted `make_interval` fields.
+  fn zero_literal_node(&mut self) -> NodeId {
+    let span = self.cur.span;
+    self
+      .arena
+      .push_expr(Expr::Literal {
+        lit: Literal::Number {
+          text: "0",
+          kind: NumKind::Int,
+        },
+        span,
+      })
+      .node()
+  }
+
   fn parse_func_call(&mut self, name: NodeList, start: u32) -> Result<ExprAstId> {
     self.expect_tag(Tag::LParen)?;
+    // `make_interval` takes seven optional named parameters. The generic
+    // argument loop discards names, so preserve them for this one builtin and
+    // fill missing positions with zero.
+    let make_interval = self
+      .arena
+      .list_slice(name)
+      .last()
+      .and_then(|&id| match self.arena.node(id) {
+        Node::Ident(ident) => Some(ident.name.as_str()),
+        _ => None,
+      })
+      .is_some_and(|ident| ident.eq_ignore_ascii_case("make_interval"));
+    let mut named_arg_li: SmallVec<[(String, NodeId); 4]> = SmallVec::new();
+    let mut positional_arg_li: SmallVec<[NodeId; 8]> = SmallVec::new();
     let mut arg_li: SmallVec<[NodeId; 8]> = SmallVec::new();
     let mut distinct = false;
     let mut variadic = false;
@@ -1025,24 +1054,63 @@ impl<'a> Parser<'a> {
       }
       loop {
         variadic |= self.eat_kw(word::VARIADIC)?;
+        let mut arg_name = None;
         if matches!(self.tag(), Tag::Ident | Tag::Keyword)
           && matches!(self.peek()?.tag(), Tag::EqualsGreater | Tag::ColonEquals)
         {
+          if make_interval {
+            arg_name = Some(self.cur.span.slice(self.src).to_ascii_lowercase());
+          }
           self.bump()?;
           self.bump()?;
         }
-        if self.tag() == Tag::Star {
+        let arg = if self.tag() == Tag::Star {
           let star_span = self.cur.span;
           self.bump()?;
-          arg_li.push(self.arena.push(Node::Star(star_span)));
+          self.arena.push(Node::Star(star_span))
         } else {
-          arg_li.push(self.parse_expr()?.node());
+          self.parse_expr()?.node()
+        };
+        if make_interval {
+          match arg_name {
+            Some(name) => named_arg_li.push((name, arg)),
+            None => positional_arg_li.push(arg),
+          }
+        } else {
+          arg_li.push(arg);
         }
         while self.eat_tag(Tag::Colon)? {
           arg_li.push(self.parse_expr()?.node());
         }
         if !self.eat_tag(Tag::Comma)? {
           break;
+        }
+      }
+      if make_interval {
+        let mut slot_li: [Option<NodeId>; 7] = [None; 7];
+        for (index, node) in positional_arg_li.iter().enumerate() {
+          if let Some(slot) = slot_li.get_mut(index) {
+            *slot = Some(*node);
+          }
+        }
+        for (name, node) in named_arg_li {
+          let index = match name.as_str() {
+            "years" => 0,
+            "months" => 1,
+            "weeks" => 2,
+            "days" => 3,
+            "hours" => 4,
+            "mins" => 5,
+            "secs" => 6,
+            _ => continue,
+          };
+          slot_li[index] = Some(node);
+        }
+        for slot in slot_li {
+          arg_li.push(match slot {
+            Some(node) => node,
+            None => self.zero_literal_node(),
+          });
         }
       }
       if self.eat_kw(word::RETURNING)? {
@@ -1054,6 +1122,11 @@ impl<'a> Parser<'a> {
         order_li = self.parse_order_by()?;
       }
       self.expect_tag(Tag::RParen)?;
+    }
+    if make_interval && arg_li.is_empty() {
+      for _ in 0..7 {
+        arg_li.push(self.zero_literal_node());
+      }
     }
     if self.eat_word(word::RESPECT)? || self.eat_word(word::IGNORE)? {
       self.expect_word(word::NULLS)?;

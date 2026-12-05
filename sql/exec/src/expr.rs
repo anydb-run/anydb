@@ -68,6 +68,8 @@ pub enum ScalarExpr {
     /// Aggregate or window item index per lane position.
     index_li: Vec<u32>,
   },
+  /// Set-returning function expanded by the projection executor.
+  Unnest(Box<Self>),
 }
 
 impl fmt::Debug for ScalarExpr {
@@ -82,6 +84,7 @@ impl fmt::Debug for ScalarExpr {
         .field("offset", offset)
         .finish(),
       Self::LaneBound { lane, .. } => f.debug_tuple("LaneBound").field(lane).finish(),
+      Self::Unnest(inner) => f.debug_tuple("Unnest").field(inner).finish(),
     }
   }
 }
@@ -105,6 +108,14 @@ impl ScalarExpr {
     Self::ColOffset {
       inner: Box::new(inner),
       offset,
+    }
+  }
+
+  /// Returns the array argument when this expression unnests one.
+  pub fn unnest_arg(&self) -> Option<&Self> {
+    match self {
+      Self::Unnest(inner) => Some(inner),
+      _ => None,
     }
   }
 
@@ -221,6 +232,9 @@ impl ScalarExpr {
       Self::ColOffset { inner, offset } => {
         inner.eval_at_offset(row, col_offset.saturating_add(*offset), env)
       }
+      Self::Unnest(_) => Err(Error::Unsupported(
+        "set-returning function used as a scalar value",
+      )),
       Self::LaneBound {
         inner,
         lane,

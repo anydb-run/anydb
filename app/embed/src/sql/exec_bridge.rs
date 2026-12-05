@@ -16,7 +16,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_exec::{
-  Compiler, DataChunk, DataRow, Error as ExecError, EvalEnv, ExecContext, FilterExec,
+  Compiler, CteStateMap, DataChunk, DataRow, Error as ExecError, EvalEnv, ExecContext, FilterExec,
   IndexLookUpExec, LeafFn, PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr,
   ScanExec, SlotValue, SpiExecFn, SysEvalHost, SysScanExec, SysViewHostSpi, TableRangeLi,
   TableScanExec, TiKvDagExec, ValuesExec, dialect_policy, eval_expr, eval_expr_env,
@@ -128,6 +128,7 @@ impl BridgeCtx<'_> {
     base
       .with_usage(self.usage_snapshot.clone())
       .with_advisory(Rc::clone(&self.engine.advisory))
+      .with_sequence(Rc::clone(&self.engine.sequence))
   }
 }
 
@@ -139,7 +140,13 @@ pub(crate) async fn execute_query_plan(
   root_override: Option<PlanId>,
 ) -> PgResult<Vec<DataRow>> {
   let effective_plan = match root_override {
-    Some(root) => Rc::new(plan.clone().with_root(root)),
+    Some(root) => {
+      // A subplan pulled out of a statement must not re-run the statement's
+      // data-modifying CTEs; they already ran before the root query.
+      let mut sub_plan = plan.clone().with_root(root);
+      sub_plan.dml_cte_li.clear();
+      Rc::new(sub_plan)
+    }
     None => Rc::new(plan.clone()),
   };
   execute_query_plan_rc(ctx, effective_plan, param_li).await
@@ -219,7 +226,17 @@ pub(crate) async fn execute_query_plan_rc(
       let plan_ref = PlanIr::as_ref(&plan_rc);
       pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
     };
-    let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, sys_host.clone())?;
+    // Data-modifying CTEs must run once, before the statement that reads
+    // their `RETURNING` rows.
+    let mut cte_state: CteStateMap = HashMap::default();
+    for (cte_plan, _) in plan_rc.dml_cte_li.clone() {
+      let out = Box::pin(super::dml::run_dml(
+        ctx, &plan_rc, cte_plan, &param_li, false, "",
+      ))
+      .await?;
+      cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
+    }
+    let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, sys_host.clone(), cte_state)?;
     let mut exec_ctx =
       ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget).with_abort(ctx.abort.clone());
     if let Some(host) = sys_host {
@@ -363,6 +380,7 @@ fn compile_plan_rc_with_spi(
   plan_rc: Rc<PlanIr>,
   param_li: &[OwnedDatum],
   sys_host: Option<Rc<PgHost>>,
+  cte_state: CteStateMap,
 ) -> PgResult<PhysExec> {
   check_billing_privilege(&plan_rc, ctx.auth)?;
   // A covering GIN index answers its expression predicate exactly, so drop
@@ -397,7 +415,8 @@ fn compile_plan_rc_with_spi(
     gin.cand_map,
   );
   let mut compiler = Compiler::<PgDialect, PgSysViewProvider>::new_rc(Rc::clone(&plan_rc), leaf)
-    .with_param_li(param_li.to_vec());
+    .with_param_li(param_li.to_vec())
+    .with_cte_state(cte_state);
   if let Some(host) = sys_host {
     compiler = compiler.with_sys_host(host);
   }
@@ -885,7 +904,8 @@ pub(crate) fn build_sys_host_for_parts(
   }
   let sys_ctx = sys_ctx
     .with_usage(UsageSnapshot::default())
-    .with_advisory(Rc::clone(&engine.advisory));
+    .with_advisory(Rc::clone(&engine.advisory))
+    .with_sequence(Rc::clone(&engine.sequence));
   let reg_guc = Rc::clone(&engine.plugin_reg);
   let host_guc = Rc::clone(&engine.plugin_host);
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {

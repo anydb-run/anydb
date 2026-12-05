@@ -6,7 +6,7 @@ use anydb_base::{
   Datum, Error as AnydbBaseError, JsonbDoc, JsonbRef, jsonb_build_array, jsonb_build_object,
   jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
 };
-use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Value};
 
 use super::{EvalCtx, ops::as_text};
 use crate::{
@@ -20,6 +20,11 @@ pub(crate) fn call<'a>(
   arg_li: &[Datum<'a>],
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
+  if id == FuncId::JsonbConcat {
+    let left = parse(first(arg_li)?)?;
+    let right = parse(second(arg_li)?)?;
+    return concat_doc(left, right, ctx);
+  }
   if matches!(
     id,
     FuncId::JsonbBuildObject
@@ -213,6 +218,48 @@ fn parse(datum: Datum<'_>) -> Result<Value> {
   }
   let raw = as_text(datum)?;
   sonic_rs::from_str::<Value>(raw).map_err(|_| Error::Json("malformed document"))
+}
+
+/// Implements PostgreSQL's `jsonb || jsonb` operator.
+///
+/// Objects merge right-to-left, arrays concatenate, and mixed operands form a
+/// two-element array.
+fn concat_doc<'a>(mut left: Value, right: Value, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let merged = match (left.get_type(), right.get_type()) {
+    (JsonType::Object, JsonType::Object) => {
+      let Some(target) = left.as_object_mut() else {
+        return Err(Error::Json("malformed document"));
+      };
+      let Some(source) = right.as_object() else {
+        return Err(Error::Json("malformed document"));
+      };
+      for (key, value) in source.iter() {
+        target.insert(key, value.clone());
+      }
+      left
+    }
+    (JsonType::Array, JsonType::Array) => {
+      let Some(target) = left.as_array_mut() else {
+        return Err(Error::Json("malformed document"));
+      };
+      let Some(source) = right.as_array() else {
+        return Err(Error::Json("malformed document"));
+      };
+      target.extend(source.iter());
+      left
+    }
+    _ => {
+      let mut text = String::from("[");
+      text.push_str(&to_json(&left)?);
+      text.push(',');
+      text.push_str(&to_json(&right)?);
+      text.push(']');
+      sonic_rs::from_str(&text).map_err(|_| Error::Json("malformed document"))?
+    }
+  };
+  let doc =
+    JsonbDoc::from_value(&merged).map_err(|_| Error::Json("cannot encode jsonb document"))?;
+  Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
 }
 
 /// Serialises a JSON fragment.

@@ -3,12 +3,12 @@
 //! The match routes by category; each category module owns its semantics.
 //! Strict functions collapse to `NULL` as soon as one argument is `NULL`.
 
-use anydb_base::Datum;
+use anydb_base::{Datum, PgInterval};
 use uuid::Uuid;
 
 use super::{
   EvalCtx, array, fts, json, math, ops,
-  ops::{as_f64, as_text},
+  ops::{as_f64, as_i64, as_text},
   string, time, vector,
 };
 use crate::{
@@ -36,6 +36,7 @@ pub(crate) fn call<'a>(
       | FuncId::ArrayToString
       | FuncId::ArrayPositions
       | FuncId::ArrayRemove
+      | FuncId::ArrayAppend
       | FuncId::JsonbBuildObject
       | FuncId::JsonbBuildArray
       | FuncId::JsonbSet
@@ -57,6 +58,8 @@ pub(crate) fn call<'a>(
     }
     FuncId::OctetLength => string::octet_length(arg(arg_li, 0, id)?),
     FuncId::BitLength => string::bit_length(arg(arg_li, 0, id)?),
+    FuncId::GetBit => bit_get(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::MakeInterval => make_interval(arg_li),
     FuncId::Substr | FuncId::Substring => string::substr(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
@@ -205,6 +208,7 @@ pub(crate) fn call<'a>(
     | FuncId::JsonbSet
     | FuncId::JsonbInsert
     | FuncId::JsonbStripNulls
+    | FuncId::JsonbConcat
     | FuncId::ToJsonb
     | FuncId::ToJson => json::call(id, arg_li, ctx),
     FuncId::ArrayGet
@@ -221,7 +225,8 @@ pub(crate) fn call<'a>(
     | FuncId::StringToArray
     | FuncId::ArrayToString
     | FuncId::ArrayPositions
-    | FuncId::ArrayRemove => array::call(id, arg_li, ctx),
+    | FuncId::ArrayRemove
+    | FuncId::ArrayAppend => array::call(id, arg_li, ctx),
     FuncId::VecL1Distance
     | FuncId::VecL2Distance
     | FuncId::VecCosineDistance
@@ -252,6 +257,70 @@ pub(crate) fn call<'a>(
     )),
     _ => Err(Error::InvalidArgument("unsupported scalar function")),
   }
+}
+
+/// Builds an interval from `make_interval`'s seven positional fields.
+fn make_interval(arg_li: &[Datum<'_>]) -> Result<Datum<'static>> {
+  let mut value_li = [0_i64; 6];
+  for (index, value) in value_li.iter_mut().enumerate() {
+    if let Some(datum) = arg_li.get(index)
+      && !datum.is_null()
+    {
+      *value = as_i64(*datum)?;
+    }
+  }
+  let secs = match arg_li.get(6) {
+    Some(datum) if !datum.is_null() => as_f64(*datum)?,
+    _ => 0.0,
+  };
+  let month = value_li[0]
+    .checked_mul(12)
+    .and_then(|value| value.checked_add(value_li[1]))
+    .and_then(|value| i32::try_from(value).ok())
+    .ok_or(Error::NumericOutOfRange("interval month"))?;
+  let day = value_li[2]
+    .checked_mul(7)
+    .and_then(|value| value.checked_add(value_li[3]))
+    .and_then(|value| i32::try_from(value).ok())
+    .ok_or(Error::NumericOutOfRange("interval day"))?;
+  let seconds = value_li[4] as f64 * 3600.0 + value_li[5] as f64 * 60.0 + secs;
+  let micro = (seconds * 1_000_000.0).round();
+  if !micro.is_finite() || micro < i64::MIN as f64 || micro > i64::MAX as f64 {
+    return Err(Error::NumericOutOfRange("interval microsecond"));
+  }
+  Ok(Datum::Interval(PgInterval {
+    month,
+    day,
+    micro: micro as i64,
+  }))
+}
+
+/// Reads one bit of a `bit`/`varbit` value, indexing from the left.
+fn bit_get(value: Datum<'_>, index: Datum<'_>) -> Result<Datum<'static>> {
+  let Datum::Text(bits) = value else {
+    return Err(Error::InvalidArgument("get_bit requires a bit value"));
+  };
+  if bits.bytes().any(|byte| !matches!(byte, b'0' | b'1')) {
+    return Err(Error::InvalidArgument("get_bit requires a bit value"));
+  }
+  let index = match index {
+    Datum::Int1(value) => i64::from(value),
+    Datum::Int2(value) => i64::from(value),
+    Datum::Int4(value) => i64::from(value),
+    Datum::Int8(value) => value,
+    Datum::Uint1(value) => i64::from(value),
+    Datum::Uint2(value) => i64::from(value),
+    Datum::Uint4(value) => i64::from(value),
+    Datum::Oid(value) => i64::from(value),
+    _ => return Err(Error::InvalidArgument("get_bit index")),
+  };
+  let Some(index) = usize::try_from(index).ok() else {
+    return Err(Error::InvalidArgument("get_bit index"));
+  };
+  let Some(bit) = bits.as_bytes().get(index) else {
+    return Err(Error::InvalidArgument("get_bit index out of range"));
+  };
+  Ok(Datum::Int4(i32::from(*bit == b'1')))
 }
 
 /// Argument at `index`.

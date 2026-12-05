@@ -1121,6 +1121,10 @@ impl Compiler {
           param_li: arg_li,
         }
       }
+      ExprKind::Query(query) => {
+        let (sql, param_li) = self.compile_sql_text(query)?;
+        ExprNode::Host { sql, param_li }
+      }
       ExprKind::Unary(op, inner) => {
         let inner = self.compile_expr(inner)?;
         match op {
@@ -1296,6 +1300,19 @@ impl Compiler {
   }
 
   fn compile_sql(&mut self, sql: &SqlAst) -> Result<u16> {
+    let (text, param_li) = self.compile_sql_text(sql)?;
+    let spec = SqlSpec {
+      sql: text,
+      param_li,
+    };
+    let id = self.sql_li.len() as u16;
+    self.sql_li.push(spec);
+    Ok(id)
+  }
+
+  /// Renders one embedded SQL fragment with `$n` placeholders and its
+  /// parameter expressions.
+  fn compile_sql_text(&mut self, sql: &SqlAst) -> Result<(String, Vec<ExprId>)> {
     let mut text = String::new();
     let mut param_li = Vec::new();
     for piece in &sql.piece_li {
@@ -1321,13 +1338,7 @@ impl Compiler {
         }
       }
     }
-    let spec = SqlSpec {
-      sql: text,
-      param_li,
-    };
-    let id = self.sql_li.len() as u16;
-    self.sql_li.push(spec);
-    Ok(id)
+    Ok((text, param_li))
   }
 
   fn sql_param(&mut self, name: &str, field: Option<&str>) -> Result<Option<ExprId>> {

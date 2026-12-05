@@ -31,8 +31,8 @@ use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
 use anydb_store::TableStore;
 use anydb_sysview::{
-  AdvisoryLockState, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SubscriptionMeta,
-  TriggerMeta,
+  AdvisoryLockState, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SequenceState,
+  SubscriptionMeta, TriggerMeta,
 };
 use anydb_trigger::{Event, Level, Timing};
 use hio::chan::{MAsyncTx, mpmc};
@@ -1115,6 +1115,8 @@ pub struct EngineCtx {
   pub tier2: Tier2State,
   /// Advisory lock table shared by every session of this core.
   pub advisory: Rc<RefCell<AdvisoryLockState>>,
+  /// Sequence counters shared by every session of this core.
+  pub sequence: Rc<RefCell<SequenceState>>,
   /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
   pub(crate) sub_abort: Rc<RefCell<SubAbortMap>>,
   /// Monotonic id generator for inbound subscription worker registrations.
@@ -1198,6 +1200,7 @@ impl EngineCtx {
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
+      sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
       plugin_reg,
@@ -1312,6 +1315,7 @@ impl EngineCtx {
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
+      sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
       plugin_reg,
@@ -1364,6 +1368,7 @@ impl EngineCtx {
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
+      sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
       plugin_reg,

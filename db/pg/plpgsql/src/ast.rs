@@ -192,6 +192,8 @@ pub enum ExprKind {
   Index(Box<ExprAst>, Box<ExprAst>),
   /// Function call evaluated by the host.
   Call(String, Vec<ExprAst>),
+  /// Parenthesized scalar subquery evaluated by the host.
+  Query(SqlAst),
   /// Unary operator.
   Unary(UnOp, Box<ExprAst>),
   /// Binary operator.

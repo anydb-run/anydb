@@ -584,21 +584,34 @@ impl<'a> Parser<'a> {
   }
 
   /// Parses `DO [LANGUAGE lang] code`.
+  ///
+  /// PostgreSQL accepts the language name either as an identifier or as a
+  /// string literal (`LANGUAGE 'plpgsql'`), so both spellings parse here.
   fn parse_do(&mut self, start: u32) -> Result<StmtId> {
     self.bump()?;
     let mut language = NodeList::EMPTY;
     if self.eat_word(word::LANGUAGE)? {
-      language = self.parse_name_any()?;
+      language = self.parse_do_language()?;
     }
     let code = self.parse_expr()?;
     if self.eat_word(word::LANGUAGE)? {
-      language = self.parse_name_any()?;
+      language = self.parse_do_language()?;
     }
     Ok(self.arena.push_stmt(Stmt::Do(DoStmt {
       code,
       language,
       span: self.span_from(start),
     })))
+  }
+
+  /// Parses a `DO` language name given as an identifier or string literal.
+  fn parse_do_language(&mut self) -> Result<NodeList> {
+    if matches!(self.tag(), Tag::String) {
+      let literal = self.parse_literal()?;
+      Ok(self.arena.push_list([literal.node()]))
+    } else {
+      self.parse_name_any()
+    }
   }
 
   /// Parses `USE TENANT name`.

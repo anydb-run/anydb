@@ -127,6 +127,7 @@ func_table! {
   JsonbGetText => "jsonb_get_text", [SqlType::Jsonb, SqlType::Text], SqlType::Text, false;
   JsonbPathGet => "jsonb_path_get", [SqlType::Jsonb, SqlType::Text], SqlType::Jsonb, false;
   JsonbPathGetText => "jsonb_path_get_text", [SqlType::Jsonb, SqlType::Text], SqlType::Text, false;
+  JsonbConcat => "jsonb_concat", [SqlType::Jsonb, SqlType::Jsonb], SqlType::Jsonb, false;
   JsonbContains => "jsonb_contains", [SqlType::Jsonb, SqlType::Jsonb], SqlType::Bool, false;
   JsonbExists => "jsonb_exists", [SqlType::Jsonb, SqlType::Text], SqlType::Bool, false;
   JsonbTypeof => "jsonb_typeof", [SqlType::Jsonb], SqlType::Text, false;
@@ -139,6 +140,13 @@ func_table! {
   ToJsonb => "to_jsonb", [SqlType::AnyElement], SqlType::Jsonb, false;
   ToJson => "to_json", [SqlType::AnyElement], SqlType::Jsonb, false;
   ArrayGet => "array_get", [SqlType::AnyArray, SqlType::Int4], SqlType::AnyElement, false;
+  Unnest => "unnest", [SqlType::AnyArray], SqlType::AnyElement, false;
+  NextVal => "nextval", [SqlType::Regclass], SqlType::Int8, false;
+  MakeInterval => "make_interval", [
+    SqlType::Int4, SqlType::Int4, SqlType::Int4, SqlType::Int4, SqlType::Int4,
+    SqlType::Int4, SqlType::Float8
+  ], SqlType::Interval, false;
+  GetBit => "get_bit", [SqlType::Bit, SqlType::Int4], SqlType::Int4, false;
   ArraySlice => "array_slice", [SqlType::AnyArray, SqlType::Int4, SqlType::Int4], SqlType::AnyArray, false;
   StringToArray => "string_to_array", [SqlType::Text, SqlType::Text], SqlType::AnyArray, true;
   ArrayToString => "array_to_string", [SqlType::AnyArray, SqlType::Text], SqlType::Text, true;
@@ -153,6 +161,7 @@ func_table! {
   ArrayContained => "array_contained", [SqlType::AnyArray, SqlType::AnyArray], SqlType::Bool, false;
   ArrayOverlap => "array_overlap", [SqlType::AnyArray, SqlType::AnyArray], SqlType::Bool, false;
   ArrayConcat => "array_cat", [SqlType::AnyArray, SqlType::AnyArray], SqlType::AnyArray, false;
+  ArrayAppend => "array_append", [SqlType::AnyArray, SqlType::AnyElement], SqlType::AnyArray, false;
   ArrayAnyEq => "array_any_eq", [SqlType::AnyElement, SqlType::AnyArray], SqlType::Bool, false;
   ArrayPosition => "array_position", [SqlType::AnyArray, SqlType::AnyElement], SqlType::Int4, true;
   ArrayMake => "array_make", [SqlType::AnyElement], SqlType::AnyArray, true;
@@ -287,6 +296,7 @@ impl FuncId {
         | Self::PgTablespaceLocation
         | Self::FormatType
         | Self::PgTypeof
+        | Self::NextVal
         | Self::ToRegclass
         | Self::PgGetExpr
         | Self::PgGetIndexdef

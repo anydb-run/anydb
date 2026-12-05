@@ -240,3 +240,37 @@ fn into_target_list_rejects_trailing_token() {
   .expect_err("trailing INTO token");
   assert_eq!(error.sqlstate(), "42601");
 }
+
+#[test]
+fn quoted_do_language_with_subquery_condition_compiles() {
+  let sql = "DO\n$body$\nBEGIN\n  IF (SELECT to_regclass('public.river_migration') IS NOT NULL) THEN\n    DROP TABLE public.river_migration_old;\n  END IF;\nEND;\n$body$\nLANGUAGE 'plpgsql';";
+  compile_do_block(sql).expect("quoted DO language");
+}
+
+#[test]
+fn migration_do_block_compiles() {
+  let sql = r"DO
+$body$
+BEGIN
+    IF (SELECT to_regclass('public.river_migration') IS NOT NULL) THEN
+        ALTER TABLE public.river_migration
+            RENAME TO river_migration_old;
+
+        CREATE TABLE public.river_migration(
+            line TEXT NOT NULL,
+            version bigint NOT NULL,
+            PRIMARY KEY (line, version)
+        );
+
+        INSERT INTO public.river_migration
+            (created_at, line, version)
+        SELECT created_at, 'main', version
+        FROM public.river_migration_old;
+
+        DROP TABLE public.river_migration_old;
+    END IF;
+END;
+$body$
+LANGUAGE 'plpgsql';";
+  compile_do_block(sql).expect("migration DO block");
+}

@@ -641,6 +641,9 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         deny_excluded,
       },
       insert.returning.as_ref(),
+      // PostgreSQL 18 exposes `OLD`/`NEW` in the RETURNING clause of an
+      // upsert; plain inserts keep the older restriction.
+      insert.on_conflict.is_some(),
     )?;
     let supplied_col_li: &[ColId] = if matches!(&insert.source, InsertSource::DefaultValues) {
       &[]
@@ -693,8 +696,9 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     &mut self,
     arena: &AstArena<'_>,
     returning_li: NodeList,
-    scope_in: ReturningScope<'_>,
+    mut scope_in: ReturningScope<'_>,
     returning: Option<&Returning<'_>>,
+    allow_old_new: bool,
   ) -> Result<ReturningOut> {
     let empty = returning_li.is_empty();
     let old_ident = returning.and_then(|item| item.old_alias.as_ref());
@@ -720,7 +724,9 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let alias_len = u32::try_from(scope_in.target_len).unwrap_or(u32::MAX);
     // `RETURNING WITH (OLD AS ..., NEW AS ...)` keeps the pre-statement row in
     // the first slot block and the post-statement row in the second.
-    let with_old_new = !empty && returning.is_some();
+    // PostgreSQL 18 also exposes the implicit `old` and `new` aliases on every
+    // DML `RETURNING`, which River uses to detect unique conflicts.
+    let with_old_new = !empty && (returning.is_some() || allow_old_new);
     if with_old_new && scope_in.col_li.len() != scope_in.target_len {
       return Err(Error::Unsupported(
         "RETURNING WITH (OLD, NEW) together with FROM or USING columns",
@@ -739,6 +745,11 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         col.hidden = false;
       }
       scope_col_li.extend(new_col_li);
+      // The table's own alias addresses the post-statement row; `old` is only
+      // reachable through the pseudo-relation below.
+      for relation in &mut scope_in.relation_li {
+        relation.col_start = relation.col_start.saturating_add(alias_len);
+      }
       alias_len
     } else {
       0
@@ -982,6 +993,9 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let mut excluded_li = target_bound_li.clone();
     for col in &mut excluded_li {
       col.slot = col.slot.saturating_add(col_len);
+      // PostgreSQL resolves unqualified `ON CONFLICT` references against the
+      // target row; `excluded` is only reachable through its qualifier.
+      col.hidden = true;
     }
     let mut scope_col_li = target_bound_li;
     scope_col_li.extend(excluded_li);
@@ -1345,6 +1359,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         deny_excluded: false,
       },
       update.returning.as_ref(),
+      false,
     )?;
     let plan = self.make_node(PlanNode::Update(UpdateNode {
       table_id: table.meta.table_id,
@@ -1418,6 +1433,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         deny_excluded: false,
       },
       delete.returning.as_ref(),
+      false,
     )?;
     let plan = self.make_node(PlanNode::Delete(DeleteNode {
       table_id: table.meta.table_id,
@@ -1603,6 +1619,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         deny_excluded: false,
       },
       merge.returning.as_ref(),
+      false,
     )?;
     let plan = self.make_node(PlanNode::Merge(MergeNode {
       table_id: table.meta.table_id,

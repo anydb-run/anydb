@@ -750,6 +750,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       return Ok(expr);
     }
     if can_cast(from.sql_type, to, context)
+      || (matches!(to, SqlType::Bit | SqlType::VarBit) && matches!(context, CastContext::Explicit))
       || (from.sql_type == SqlType::Float8 && to == SqlType::Float4 && self.is_float_literal(expr))
     {
       return self.make_expr(

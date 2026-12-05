@@ -40,7 +40,7 @@ pub use analyze::{
 pub use anydb_expr::EvalPolicy;
 pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
-pub use compile::{Compiler, LeafFn, compile};
+pub use compile::{Compiler, CteStateMap, LeafFn, compile};
 pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{
   CopyCfg, CopyFormat, CopyFromExec, CopyReport, copy_to_text, copy_to_text_row_li, parse_copy,
