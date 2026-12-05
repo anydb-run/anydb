@@ -206,3 +206,53 @@ fn utf8_bom_is_ignored() {
   let file = parse_checked(src).expect("BOM-prefixed schema parses");
   assert_eq!(file.decl_li[0].name(), "M");
 }
+
+#[test]
+fn duplicate_package_declarations_are_rejected() {
+  let src = "package a;\npackage b;\nmessage M {\n  int32 x = 1;\n}\n";
+  let err = anydb_fdl::parse_checked(src).expect_err("duplicate package");
+  assert!(matches!(err.kind(), anydb_fdl::ErrorKind::DuplicatePackage));
+}
+
+#[test]
+fn message_body_option_id_is_honoured_and_conflicts_are_rejected() {
+  let src = "message M {\n  option id = 7;\n  int32 x = 1;\n}\n";
+  let file = parse_checked(src).expect("message body id");
+  assert_eq!(file.decl_li[0].id().expect("id").value, 7);
+
+  let conflict = "message M [id = 1] {\n  option id = 2;\n  int32 x = 1;\n}\n";
+  let err = parse_checked(conflict).expect_err("conflicting ids");
+  assert!(matches!(
+    err.kind(),
+    anydb_fdl::ErrorKind::DuplicateTypeOption { .. }
+  ));
+}
+
+#[test]
+fn field_id_options_are_validated() {
+  for src in [
+    "message M {\n  int32 x = 1 [id = 2];\n}\n",
+    "message M {\n  int32 x [id = 1, id = 2];\n}\n",
+    "message M {\n  int32 x [id = \"bad\"];\n}\n",
+  ] {
+    let err = parse_checked(src).expect_err("invalid field id option");
+    assert!(matches!(
+      err.kind(),
+      anydb_fdl::ErrorKind::DuplicateTypeOption { .. }
+        | anydb_fdl::ErrorKind::UnexpectedToken { .. }
+    ));
+  }
+  let ok = "message M {\n  int32 x [id = 5];\n}\n";
+  let file = parse_checked(ok).expect("id option supplies the tag");
+  let anydb_fdl::Decl::Message(message) = &file.decl_li[0] else {
+    panic!("not a message");
+  };
+  assert_eq!(message.field_li[0].tag, 5);
+}
+
+#[test]
+fn i64_min_integer_literal_parses() {
+  let src = "option min_i64 = -9223372036854775808;\nmessage M {\n  int32 x = 1;\n}\n";
+  let file = parse_checked(src).expect("i64::MIN parses");
+  assert_eq!(file.option_li[0].value, OptionValue::Int(i64::MIN));
+}

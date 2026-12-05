@@ -23,6 +23,12 @@ const USAGE: &str = "usage: fdl_gen <input.fdl|dir> [out_dir] [--check]";
 
 fn main() -> ExitCode {
   let arg_li: Vec<String> = env::args().skip(1).collect();
+  if arg_li.iter().any(|arg| arg == "--help" || arg == "-h") {
+    let mut out = io::stdout();
+    let _ = out.write_all(USAGE.as_bytes());
+    let _ = out.write_all(b"\n");
+    return ExitCode::SUCCESS;
+  }
   match run(&arg_li) {
     Ok(()) => ExitCode::SUCCESS,
     Err(message) => {
@@ -81,9 +87,15 @@ fn generate_one(path: &Path, out_path: &Path, check: bool) -> Result<(), String>
   let src =
     fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
   let file = parse_checked(&src).map_err(|error| format!("{}: {error}", path.display()))?;
-  let rust = render_rust(&file);
+  let rust = render_rust(&file).map_err(|error| format!("{}: {error}", path.display()))?;
   if check {
-    let current = fs::read_to_string(out_path).unwrap_or_default();
+    let current = match fs::read_to_string(out_path) {
+      Ok(text) => text,
+      Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+      Err(error) => {
+        return Err(format!("cannot read {}: {error}", out_path.display()));
+      }
+    };
     if current != rust {
       return Err(format!("{} is out of date", out_path.display()));
     }
@@ -98,7 +110,6 @@ fn parse_arg(arg_li: &[String]) -> Result<Arg, String> {
   let mut check = false;
   for arg in arg_li {
     match arg.as_str() {
-      "--help" | "-h" => return Err(USAGE.to_owned()),
       "--check" => check = true,
       value if value.starts_with('-') => return Err(format!("unknown option `{value}`")),
       value if input.is_none() => input = Some(PathBuf::from(value)),
@@ -143,10 +154,12 @@ fn collect_fdl(input: &Path) -> Result<Vec<PathBuf>, String> {
     let entry_li =
       fs::read_dir(&dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
     for entry in entry_li {
-      let path = entry
-        .map_err(|error| format!("cannot read {}: {error}", dir.display()))?
-        .path();
-      if path.is_dir() {
+      let entry = entry.map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+      let file_type = entry
+        .file_type()
+        .map_err(|error| format!("cannot inspect {}: {error}", entry.path().display()))?;
+      let path = entry.path();
+      if file_type.is_dir() {
         pending_dir_li.push(path);
       } else if path.extension() == Some(OsStr::new(FDL_EXT)) {
         out.push(path);

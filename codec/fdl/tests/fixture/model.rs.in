@@ -1,6 +1,6 @@
 // DON'T EDIT , GEN BY anydb_fdl
 
-use anydb_fdl::{ForyDeclKind, ForyFieldMeta, ForySchemaMeta};
+use anydb_fdl::{ForyDeclKind, ForySchemaMeta, ForyFieldMeta};
 use anydb_fory::{DecodeContext, EncodeContext, ForyDecode, ForyEncode, ForyTypeDef, Result, TypeDef, FieldDef, ForyType, Error};
 use anydb_fory::type_id;
 use uuid::Uuid;
@@ -25,6 +25,7 @@ impl<'a> ForyDecode<'a> for FdlBytes {
     Ok(Self(<&'a [u8] as ForyDecode<'a>>::decode(ctx)?.to_vec()))
   }
 }
+
 
 // Generated from the FDL enum `Status`.
 #[repr(i32)]
@@ -58,14 +59,14 @@ impl ForyEncode for Status {
       Self::Active => 1u32,
       Self::Done => 2u32,
     };
-    value.encode(ctx)?;
+    ForyEncode::encode(&value, ctx)?;
     Ok(())
   }
 }
 
 impl<'a> ForyDecode<'a> for Status {
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
-    let value = u32::decode(ctx)?;
+    let value = <u32 as ForyDecode>::decode(ctx)?;
     Ok(match value {
       0u32 => Self::Pending,
       1u32 => Self::Active,
@@ -76,6 +77,7 @@ impl<'a> ForyDecode<'a> for Status {
 }
 
 impl ForyTypeDef for Status {
+  const TYPE_ID: u32 = 100u32;
   fn type_def() -> TypeDef {
     TypeDef::new(
       100u32,
@@ -114,20 +116,24 @@ impl ForyEncode for Address {
   }
 
   fn type_def_opt() -> Option<TypeDef> {
-    Some(Self::type_def())
+    Option::Some(<Self as ForyTypeDef>::type_def())
+  }
+
+  fn type_id_opt() -> Option<u32> {
+    Option::Some(<Self as ForyTypeDef>::TYPE_ID)
   }
 
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
-    self.street.encode(ctx)?;
-    self.city.encode(ctx)?;
+    ForyEncode::encode(&self.street, ctx)?;
+    ForyEncode::encode(&self.city, ctx)?;
     Ok(())
   }
 }
 
 impl<'a> ForyDecode<'a> for Address {
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
-    let value_0 = <String>::decode(ctx)?;
-    let value_1 = <Option<String>>::decode(ctx)?;
+    let value_0 = <String as ForyDecode>::decode(ctx)?;
+    let value_1 = <Option<String> as ForyDecode>::decode(ctx)?;
     Ok(Self {
       street: value_0,
       city: value_1,
@@ -136,6 +142,7 @@ impl<'a> ForyDecode<'a> for Address {
 }
 
 impl ForyTypeDef for Address {
+  const TYPE_ID: u32 = 101u32;
   fn type_def() -> TypeDef {
     TypeDef::new(
       101u32,
@@ -211,87 +218,92 @@ impl ForyEncode for User {
   }
 
   fn type_def_opt() -> Option<TypeDef> {
-    Some(Self::type_def())
+    Option::Some(<Self as ForyTypeDef>::type_def())
+  }
+
+  fn type_id_opt() -> Option<u32> {
+    Option::Some(<Self as ForyTypeDef>::TYPE_ID)
   }
 
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
-    self.big.encode(ctx)?;
-    self.small.encode(ctx)?;
-    self.score.encode(ctx)?;
-    self.id.encode(ctx)?;
-    self.name.encode(ctx)?;
-    self.email.encode(ctx)?;
-    self.status.encode(ctx)?;
+    ForyEncode::encode(&self.big, ctx)?;
+    ForyEncode::encode(&self.small, ctx)?;
+    ForyEncode::encode(&self.score, ctx)?;
+    ForyEncode::encode(&self.id, ctx)?;
+    ForyEncode::encode(&self.name, ctx)?;
+    ForyEncode::encode(&self.email, ctx)?;
+    ForyEncode::encode(&self.status, ctx)?;
     ctx.write_struct_field(&self.address)?;
     ctx.write_struct(self.primary_address.as_ref())?;
-    self.address_li.encode(ctx)?;
-    self.alias_li.encode(ctx)?;
-    self.address_by_name.encode(ctx)?;
+    ForyEncode::encode(&self.address_li, ctx)?;
+    ForyEncode::encode(&self.alias_li, ctx)?;
+    ForyEncode::encode(&self.address_by_name, ctx)?;
     match &self.manager {
-      Some(value) => {
+      Option::Some(value) => {
         ctx.out().push(type_id::REF_NOT_NULL as u8);
         ctx.write_struct(value.as_ref())?;
       }
-      None => {
+      Option::None => {
         ctx.out().push(type_id::REF_NULL as u8);
       }
     }
-    self.tag.encode(ctx)?;
-    self.blob.encode(ctx)?;
-    self.uid.encode(ctx)?;
-    self.created_at.encode(ctx)?;
+    ForyEncode::encode(&self.tag, ctx)?;
+    ForyEncode::encode(&self.blob, ctx)?;
+    ForyEncode::encode(&self.uid, ctx)?;
+    ForyEncode::encode(&self.created_at, ctx)?;
     ctx.write_struct_field(&self.phone)?;
-    self.phone_li.encode(ctx)?;
+    ForyEncode::encode(&self.phone_li, ctx)?;
     Ok(())
   }
 }
 
 impl<'a> ForyDecode<'a> for User {
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
-    let value_0 = <u128>::decode(ctx)?;
-    let value_1 = <i128>::decode(ctx)?;
-    let value_2 = <f32>::decode(ctx)?;
-    let value_3 = <i64>::decode(ctx)?;
-    let value_4 = <String>::decode(ctx)?;
-    let value_5 = <Option<String>>::decode(ctx)?;
-    let value_6 = <Status>::decode(ctx)?;
-    let value_7 = ctx.read_struct_field::<Address>()?;
-    let value_8 = Box::new(ctx.read_struct_field::<Address>()?);
-    let value_9 = <Vec<Address>>::decode(ctx)?;
-    let value_10 = <Vec<Option<String>>>::decode(ctx)?;
-    let value_11 = <BTreeMap<String, Address>>::decode(ctx)?;
-    let value_12 = ctx.read_opt_struct_field::<User>()?.map(Box::new);
-    let value_13 = <Vec<String>>::decode(ctx)?;
-    let value_14 = <FdlBytes>::decode(ctx)?;
-    let value_15 = <Uuid>::decode(ctx)?;
-    let value_16 = <Timestamp>::decode(ctx)?;
-    let value_17 = ctx.read_struct_field::<user::Phone>()?;
-    let value_18 = <Vec<user::Phone>>::decode(ctx)?;
+    let value_17 = <u128 as ForyDecode>::decode(ctx)?;
+    let value_18 = <i128 as ForyDecode>::decode(ctx)?;
+    let value_16 = <f32 as ForyDecode>::decode(ctx)?;
+    let value_0 = <i64 as ForyDecode>::decode(ctx)?;
+    let value_1 = <String as ForyDecode>::decode(ctx)?;
+    let value_2 = <Option<String> as ForyDecode>::decode(ctx)?;
+    let value_3 = <Status as ForyDecode>::decode(ctx)?;
+    let value_4 = ctx.read_struct_field::<Address>()?;
+    let value_5 = Box::new(ctx.read_struct_field::<Address>()?);
+    let value_6 = <Vec<Address> as ForyDecode>::decode(ctx)?;
+    let value_7 = <Vec<Option<String>> as ForyDecode>::decode(ctx)?;
+    let value_8 = <BTreeMap<String, Address> as ForyDecode>::decode(ctx)?;
+    let value_9 = ctx.read_opt_struct_field::<User>()?.map(Box::new);
+    let value_10 = <Vec<String> as ForyDecode>::decode(ctx)?;
+    let value_11 = <FdlBytes as ForyDecode>::decode(ctx)?;
+    let value_12 = <Uuid as ForyDecode>::decode(ctx)?;
+    let value_13 = <Timestamp as ForyDecode>::decode(ctx)?;
+    let value_14 = ctx.read_struct_field::<user::Phone>()?;
+    let value_15 = <Vec<user::Phone> as ForyDecode>::decode(ctx)?;
     Ok(Self {
-      id: value_3,
-      name: value_4,
-      email: value_5,
-      status: value_6,
-      address: value_7,
-      primary_address: value_8,
-      address_li: value_9,
-      alias_li: value_10,
-      address_by_name: value_11,
-      manager: value_12,
-      tag: value_13,
-      blob: value_14,
-      uid: value_15,
-      created_at: value_16,
-      phone: value_17,
-      phone_li: value_18,
-      score: value_2,
-      big: value_0,
-      small: value_1,
+      id: value_0,
+      name: value_1,
+      email: value_2,
+      status: value_3,
+      address: value_4,
+      primary_address: value_5,
+      address_li: value_6,
+      alias_li: value_7,
+      address_by_name: value_8,
+      manager: value_9,
+      tag: value_10,
+      blob: value_11,
+      uid: value_12,
+      created_at: value_13,
+      phone: value_14,
+      phone_li: value_15,
+      score: value_16,
+      big: value_17,
+      small: value_18,
     })
   }
 }
 
 impl ForyTypeDef for User {
+  const TYPE_ID: u32 = 200u32;
   fn type_def() -> TypeDef {
     TypeDef::new(
       200u32,
@@ -323,7 +335,7 @@ impl ForyTypeDef for User {
 }
 
 pub mod user {
-  use anydb_fdl::{ForyDeclKind, ForyFieldMeta, ForySchemaMeta};
+  use anydb_fdl::{ForyDeclKind, ForySchemaMeta, ForyFieldMeta};
   use anydb_fory::{DecodeContext, EncodeContext, ForyDecode, ForyEncode, ForyTypeDef, Result, TypeDef, FieldDef, ForyType};
   use anydb_fory::type_id;
 
@@ -355,20 +367,24 @@ pub mod user {
     }
 
     fn type_def_opt() -> Option<TypeDef> {
-      Some(Self::type_def())
+      Option::Some(<Self as ForyTypeDef>::type_def())
+    }
+
+    fn type_id_opt() -> Option<u32> {
+      Option::Some(<Self as ForyTypeDef>::TYPE_ID)
     }
 
     fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
-      self.number.encode(ctx)?;
-      self.kind.encode(ctx)?;
+      ForyEncode::encode(&self.number, ctx)?;
+      ForyEncode::encode(&self.kind, ctx)?;
       Ok(())
     }
   }
 
   impl<'a> ForyDecode<'a> for Phone {
     fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
-      let value_0 = <String>::decode(ctx)?;
-      let value_1 = <super::Status>::decode(ctx)?;
+      let value_0 = <String as ForyDecode>::decode(ctx)?;
+      let value_1 = <super::Status as ForyDecode>::decode(ctx)?;
       Ok(Self {
         number: value_0,
         kind: value_1,
@@ -377,6 +393,7 @@ pub mod user {
   }
 
   impl ForyTypeDef for Phone {
+    const TYPE_ID: u32 = 201u32;
     fn type_def() -> TypeDef {
       TypeDef::new(
         201u32,
@@ -422,19 +439,19 @@ impl ForyEncode for Shape {
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
     match self {
       Self::Address(value) => {
-        1u32.encode(ctx)?;
+        ForyEncode::encode(&1u32, ctx)?;
         ctx.write_struct_field(value)?;
       }
       Self::Status(value) => {
-        2u32.encode(ctx)?;
-        value.encode(ctx)?;
+        ForyEncode::encode(&2u32, ctx)?;
+        ForyEncode::encode(value, ctx)?;
       }
       Self::Label(value) => {
-        3u32.encode(ctx)?;
-        value.encode(ctx)?;
+        ForyEncode::encode(&3u32, ctx)?;
+        ForyEncode::encode(value, ctx)?;
       }
       Self::Maybe(value) => {
-        4u32.encode(ctx)?;
+        ForyEncode::encode(&4u32, ctx)?;
         ctx.write_opt_struct_field(value)?;
       }
     }
@@ -444,11 +461,11 @@ impl ForyEncode for Shape {
 
 impl<'a> ForyDecode<'a> for Shape {
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
-    let case = u32::decode(ctx)?;
+    let case = <u32 as ForyDecode>::decode(ctx)?;
     Ok(match case {
       1u32 => Self::Address(ctx.read_struct_field::<Address>()?),
-      2u32 => Self::Status(<Status>::decode(ctx)?),
-      3u32 => Self::Label(<String>::decode(ctx)?),
+      2u32 => Self::Status(<Status as ForyDecode>::decode(ctx)?),
+      3u32 => Self::Label(<String as ForyDecode>::decode(ctx)?),
       4u32 => Self::Maybe(ctx.read_opt_struct_field::<Address>()?),
       _ => return Err(Error::Corrupt("unknown Shape union case")),
     })
@@ -456,6 +473,7 @@ impl<'a> ForyDecode<'a> for Shape {
 }
 
 impl ForyTypeDef for Shape {
+  const TYPE_ID: u32 = 102u32;
   fn type_def() -> TypeDef {
     TypeDef::new(
       102u32,

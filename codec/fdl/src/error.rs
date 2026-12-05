@@ -33,6 +33,12 @@ pub enum ErrorKind {
     /// Token actually found.
     found: String,
   },
+  /// Nested declarations or collection types exceed the parser limit.
+  #[error("nesting exceeds the maximum depth of {0}")]
+  NestingTooDeep(usize),
+  /// A file declares `package` more than once.
+  #[error("duplicate package declaration")]
+  DuplicatePackage,
   /// A field tag is below one.
   #[error("tag id {0} is outside 1..2^29")]
   TagOutOfRange(i64),
@@ -55,9 +61,12 @@ pub enum ErrorKind {
     /// Line of the first use.
     first_line: u32,
   },
-  /// A declaration type id does not fit in `u32`.
-  #[error("type id {0} is outside 0..2^32")]
+  /// A declaration type id does not fit in `u32` or uses the reserved marker.
+  #[error("type id {0} is outside the usable range")]
   TypeIdOutOfRange(i64),
+  /// A declaration explicitly claims the unknown-type sentinel.
+  #[error("type id {0} is reserved for unknown types")]
+  ReservedTypeId(i64),
   /// Two declarations share a type id.
   #[error("duplicate type id {id}, first used at line {first_line}")]
   DuplicateTypeId {
@@ -84,6 +93,18 @@ pub enum ErrorKind {
     /// Duplicated name.
     name: String,
   },
+  /// Two FDL spellings normalize to the same Rust identifier.
+  #[error("normalized Rust name `{name}` is duplicated")]
+  DuplicateRustName {
+    /// Colliding Rust name.
+    name: String,
+  },
+  /// A declaration name collides with a name the renderer emits.
+  #[error("declaration name `{name}` collides with a generated Rust name")]
+  ReservedRustName {
+    /// Colliding declaration name.
+    name: String,
+  },
   /// An enum value does not fit the generated `i32` representation.
   #[error("enum value {0} is outside i32")]
   EnumValueOutOfRange(i64),
@@ -105,6 +126,14 @@ pub enum ErrorKind {
     /// Referenced name.
     name: String,
   },
+  /// A message field directly holds a union, whose row wire form is unsupported.
+  #[error("message field `{name}` cannot hold union type `{union}`")]
+  UnionFieldUnsupported {
+    /// Field name.
+    name: String,
+    /// Union type name.
+    union: String,
+  },
   /// Direct value fields form a cycle that cannot be laid out in memory.
   #[error("value cycle: {path}")]
   ValueCycle {
@@ -116,10 +145,13 @@ pub enum ErrorKind {
 /// Parse or validation error with a source location and the offending line.
 #[derive(Debug)]
 pub struct Error {
-  /// Failure reason.
-  pub kind: ErrorKind,
-  /// Location of the failure.
-  pub span: Span,
+  data: Box<ErrorData>,
+}
+
+#[derive(Debug)]
+struct ErrorData {
+  kind: ErrorKind,
+  span: Span,
   snippet: String,
 }
 
@@ -133,36 +165,47 @@ impl Error {
       .trim_end_matches('\r')
       .to_string();
     Self {
-      kind,
-      span,
-      snippet,
+      data: Box::new(ErrorData {
+        kind,
+        span,
+        snippet,
+      }),
     }
+  }
+
+  /// Failure reason.
+  pub fn kind(&self) -> &ErrorKind {
+    &self.data.kind
   }
 
   /// One-based line number.
   pub const fn line(&self) -> u32 {
-    self.span.line
+    self.data.span.line
   }
 
   /// One-based character column.
   pub const fn col(&self) -> u32 {
-    self.span.col
+    self.data.span.col
   }
 
   /// Text of the offending source line.
   pub fn snippet(&self) -> &str {
-    &self.snippet
+    &self.data.snippet
   }
 }
 
 impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(f, "{} at {}:{}", self.kind, self.span.line, self.span.col)?;
-    if self.snippet.is_empty() {
+    write!(
+      f,
+      "{} at {}:{}",
+      self.data.kind, self.data.span.line, self.data.span.col
+    )?;
+    if self.data.snippet.is_empty() {
       return Ok(());
     }
-    write!(f, "\n  | {}\n  | ", self.snippet)?;
-    for _ in 1..self.span.col {
+    write!(f, "\n  | {}\n  | ", self.data.snippet)?;
+    for _ in 1..self.data.span.col {
       f.write_str(" ")?;
     }
     f.write_str("^")
@@ -171,6 +214,6 @@ impl fmt::Display for Error {
 
 impl StdError for Error {
   fn source(&self) -> Option<&(dyn StdError + 'static)> {
-    Some(&self.kind)
+    Some(&self.data.kind)
   }
 }

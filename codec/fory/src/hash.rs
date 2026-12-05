@@ -87,8 +87,9 @@ fn tail_block(raw: &[u8]) -> (u64, u64) {
   (k1, k2)
 }
 
-/// Computes the MurmurHash3 x64 128-bit digest.
-pub fn murmur3_x64_128(raw: &[u8], seed: u64) -> (u64, u64) {
+/// Computes MurmurHash3 over `raw` followed by a two-byte tail without
+/// allocating a joined buffer.
+pub fn murmur3_x64_128_with_tail(raw: &[u8], tail: [u8; 2], seed: u64) -> (u64, u64) {
   let mut h1 = seed;
   let mut h2 = seed;
   let (chunk_li, remainder) = raw.as_chunks::<16>();
@@ -97,11 +98,28 @@ pub fn murmur3_x64_128(raw: &[u8], seed: u64) -> (u64, u64) {
     let k2 = u64::from_le_bytes(chunk[8..].try_into().unwrap_or_default());
     block(k1, k2, &mut h1, &mut h2);
   }
-  let (k1, k2) = tail_block(remainder);
+  // The remainder plus the two tail bytes can form at most one extra block
+  // followed by a short tail, so a single stack buffer covers every case.
+  let mut buf = [0u8; 17];
+  buf[..remainder.len()].copy_from_slice(remainder);
+  buf[remainder.len()..remainder.len() + tail.len()].copy_from_slice(&tail);
+  let total = remainder.len() + tail.len();
+  let block_cnt = total / 16;
+  for index in 0..block_cnt {
+    let start = index * 16;
+    let chunk = &buf[start..start + 16];
+    let k1 = u64::from_le_bytes(chunk[..8].try_into().unwrap_or_default());
+    let k2 = u64::from_le_bytes(chunk[8..].try_into().unwrap_or_default());
+    block(k1, k2, &mut h1, &mut h2);
+  }
+  let (k1, k2) = tail_block(&buf[block_cnt * 16..total]);
+  finish(h1, h2, k1, k2, raw.len() as u64 + tail.len() as u64)
+}
+
+#[inline]
+fn finish(mut h1: u64, mut h2: u64, k1: u64, k2: u64, len: u64) -> (u64, u64) {
   h1 ^= k1;
   h2 ^= k2;
-
-  let len = raw.len() as u64;
   h1 ^= len;
   h2 ^= len;
   h1 = h1.wrapping_add(h2);

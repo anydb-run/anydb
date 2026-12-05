@@ -59,6 +59,9 @@ static SCALAR_BY_NAME: Map<&'static str, Scalar> = phf_map! {
 /// Declaration options and the optional `id` they declare.
 type DeclOption<'a> = (Vec<TypeOption<'a>>, Option<TypeId>);
 
+/// Maximum recursive nesting accepted by the parser.
+const MAX_NESTING_DEPTH: u32 = 128;
+
 /// Parses a complete `.fdl` source string.
 pub(crate) fn parse(src: &str) -> Result<FdlFile<'_>> {
   Parser::new(src)?.parse_file()
@@ -68,13 +71,38 @@ struct Parser<'a> {
   src: &'a str,
   lex: Lexer<'a>,
   cur: Token<'a>,
+  depth: u32,
 }
 
 impl<'a> Parser<'a> {
   fn new(src: &'a str) -> Result<Self> {
     let mut lex = Lexer::new(src);
     let cur = lex.next_token()?;
-    Ok(Self { src, lex, cur })
+    Ok(Self {
+      src,
+      lex,
+      cur,
+      depth: 0,
+    })
+  }
+
+  fn too_deep(&self) -> Error {
+    Error::new(
+      ErrorKind::NestingTooDeep(MAX_NESTING_DEPTH as usize),
+      self.cur.span,
+      self.src,
+    )
+  }
+
+  fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    self.depth += 1;
+    if self.depth > MAX_NESTING_DEPTH {
+      self.depth -= 1;
+      return Err(self.too_deep());
+    }
+    let result = parse(self);
+    self.depth -= 1;
+    result
   }
 
   fn bump(&mut self) -> Result<Token<'a>> {
@@ -154,7 +182,16 @@ impl<'a> Parser<'a> {
     };
     while self.cur.kind != TokenKind::Eof {
       match self.cur.kind {
-        TokenKind::Ident("package") => file.package = Some(self.parse_package()?),
+        TokenKind::Ident("package") => {
+          if file.package.is_some() {
+            return Err(Error::new(
+              ErrorKind::DuplicatePackage,
+              self.cur.span,
+              self.src,
+            ));
+          }
+          file.package = Some(self.parse_package()?);
+        }
         TokenKind::Ident("import") => file.import_li.push(self.parse_import()?),
         TokenKind::Ident("option") => file.option_li.push(self.parse_option()?),
         TokenKind::Ident("message") => file.decl_li.push(Decl::Message(self.parse_message()?)),
@@ -216,8 +253,8 @@ impl<'a> Parser<'a> {
         self.bump()?;
         Ok(OptionValue::Str(value))
       }
-      TokenKind::Int(value) => {
-        self.bump()?;
+      TokenKind::Int(_) => {
+        let (value, _) = self.parse_signed_int()?;
         Ok(OptionValue::Int(value))
       }
       TokenKind::Ident("true") => {
@@ -233,13 +270,8 @@ impl<'a> Parser<'a> {
         Ok(OptionValue::Ident(value))
       }
       TokenKind::Punct(Punct::Minus) => {
-        self.bump()?;
-        if let TokenKind::Int(value) = self.cur.kind {
-          self.bump()?;
-          Ok(OptionValue::Int(-value))
-        } else {
-          Err(self.unexpected("an integer after `-`"))
-        }
+        let (value, _) = self.parse_signed_int()?;
+        Ok(OptionValue::Int(value))
       }
       _ => Err(self.unexpected("an option value")),
     }
@@ -313,10 +345,14 @@ impl<'a> Parser<'a> {
   }
 
   fn parse_message(&mut self) -> Result<Message<'a>> {
+    self.nested(|parser| parser.parse_message_inner())
+  }
+
+  fn parse_message_inner(&mut self) -> Result<Message<'a>> {
     let span = self.cur.span;
     self.bump()?;
     let (name, name_span) = self.take_ident()?;
-    let (mut option_li, id) = self.parse_decl_option()?;
+    let (mut option_li, _) = self.parse_decl_option()?;
     self.expect_punct(Punct::LBrace, "`{`")?;
 
     let mut field_li = Vec::new();
@@ -344,6 +380,7 @@ impl<'a> Parser<'a> {
       }
     }
     self.expect_punct(Punct::RBrace, "`}`")?;
+    let id = self.extract_id(&option_li)?;
 
     Ok(Message {
       name,
@@ -444,35 +481,63 @@ impl<'a> Parser<'a> {
 
     let (ty, type_span) = self.parse_type()?;
     let ty = if repeated {
-      TypeExpr::List(ListType {
+      TypeExpr::List(Box::new(ListType {
         elem: Box::new(ty),
         optional: false,
         reference: false,
         elem_span: type_span,
         span: type_span,
-      })
+      }))
     } else {
       ty
     };
 
     let (name, name_span) = self.take_ident()?;
-    let (mut tag, mut tag_span) = self.parse_tag()?;
+    let (tag, tag_span) = self.parse_tag()?;
 
     let mut option_li = Vec::new();
     while self.cur.kind == TokenKind::Punct(Punct::LBracket) {
       option_li.extend(self.parse_type_option_li()?);
     }
-    if tag.is_none()
-      && let Some(option) = option_li
-        .iter()
-        .find(|option| option.name == "id" && matches!(option.value, OptionValue::Int(_)))
-      && let OptionValue::Int(value) = option.value
-    {
-      tag = Some(value);
-      tag_span = option.value_span;
+    let mut option_id: Option<(i64, Span)> = None;
+    for option in &option_li {
+      if option.name != "id" {
+        continue;
+      }
+      if option_id.is_some() {
+        return Err(Error::new(
+          ErrorKind::DuplicateTypeOption {
+            name: "id".to_string(),
+          },
+          option.span,
+          self.src,
+        ));
+      }
+      let OptionValue::Int(value) = option.value else {
+        return Err(Error::new(
+          ErrorKind::UnexpectedToken {
+            expected: "an integer field id",
+            found: option.value.describe(),
+          },
+          option.value_span,
+          self.src,
+        ));
+      };
+      option_id = Some((value, option.value_span));
     }
-    let Some(tag) = tag else {
-      return Err(self.unexpected("`=` followed by a tag id"));
+    let (tag, tag_span) = match (tag, option_id) {
+      (Some(_), Some((_, span))) => {
+        return Err(Error::new(
+          ErrorKind::DuplicateTypeOption {
+            name: "id".to_string(),
+          },
+          span,
+          self.src,
+        ));
+      }
+      (Some(tag), None) => (tag, tag_span),
+      (None, Some(id)) => id,
+      (None, None) => return Err(self.unexpected("`=` followed by a tag id")),
     };
     self.expect_punct(Punct::Semi, "`;`")?;
 
@@ -507,10 +572,20 @@ impl<'a> Parser<'a> {
   fn parse_signed_int(&mut self) -> Result<(i64, Span)> {
     let start = self.cur.span;
     let negative = self.eat_punct(Punct::Minus)?;
-    if let TokenKind::Int(value) = self.cur.kind {
+    if let TokenKind::Int(raw) = self.cur.kind {
       let span = self.cur.span;
       self.bump()?;
-      let value = if negative { -value } else { value };
+      let value = if negative {
+        if raw == (i64::MAX as u64) + 1 {
+          i64::MIN
+        } else {
+          let magnitude =
+            i64::try_from(raw).map_err(|_| Error::new(ErrorKind::IntOutOfRange, span, self.src))?;
+          -magnitude
+        }
+      } else {
+        i64::try_from(raw).map_err(|_| Error::new(ErrorKind::IntOutOfRange, span, self.src))?
+      };
       Ok((value, if negative { start } else { span }))
     } else {
       Err(self.unexpected("an integer"))
@@ -518,6 +593,10 @@ impl<'a> Parser<'a> {
   }
 
   fn parse_type(&mut self) -> Result<(TypeExpr<'a>, Span)> {
+    self.nested(|parser| parser.parse_type_inner())
+  }
+
+  fn parse_type_inner(&mut self) -> Result<(TypeExpr<'a>, Span)> {
     let span = self.cur.span;
     let name = match self.cur.kind {
       TokenKind::Ident(name) => name,
@@ -535,13 +614,13 @@ impl<'a> Parser<'a> {
       let (elem, optional, reference, elem_span) = self.parse_element()?;
       self.expect_punct(Punct::RAngle, "`>`")?;
       return Ok((
-        TypeExpr::List(ListType {
+        TypeExpr::List(Box::new(ListType {
           elem: Box::new(elem),
           optional,
           reference,
           elem_span,
           span,
-        }),
+        })),
         span,
       ));
     }
@@ -557,7 +636,7 @@ impl<'a> Parser<'a> {
       let (value, value_optional, value_reference, value_span) = self.parse_element()?;
       self.expect_punct(Punct::RAngle, "`>`")?;
       return Ok((
-        TypeExpr::Map(MapType {
+        TypeExpr::Map(Box::new(MapType {
           key: Box::new(key),
           value: Box::new(value),
           value_optional,
@@ -565,7 +644,7 @@ impl<'a> Parser<'a> {
           key_span,
           value_span,
           span,
-        }),
+        })),
         span,
       ));
     }

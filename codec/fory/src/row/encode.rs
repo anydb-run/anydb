@@ -1,0 +1,176 @@
+//! Dynamic row value encoding.
+
+use core::str;
+
+use anydb_base::{Datum, RowSlice};
+
+use crate::{
+  decimal,
+  error::{Error, Result},
+  meta::{MetaWrite, TypeCatalog},
+  row::coerce::{datum_to_bool, datum_to_f64, datum_to_i128, datum_to_u128},
+  schema::{ForyType, TypeDef},
+  type_id as tid,
+  wire::{put_bytes, put_str, put_timestamp, put_var_i32, put_var_i64, put_var_u32, put_var_u64},
+};
+
+pub(crate) fn encode_body(
+  out: &mut Vec<u8>,
+  schema: &TypeDef,
+  row: &RowSlice<'_>,
+  catalog: Option<&TypeCatalog>,
+  meta: Option<&mut MetaWrite>,
+) -> Result<()> {
+  let mut meta = meta;
+  for (index, field) in schema.field_li.iter().enumerate() {
+    let datum = row.get(index).unwrap_or(Datum::Null);
+    if field.nullable {
+      if datum.is_null() {
+        out.push(tid::REF_NULL as u8);
+        continue;
+      }
+      out.push(tid::REF_NOT_NULL as u8);
+    } else if datum.is_null() {
+      return Err(Error::Value("required field is missing"));
+    }
+    encode_value(out, &field.ty, datum, catalog, meta.as_deref_mut())?;
+  }
+  Ok(())
+}
+
+pub(crate) fn encode_value(
+  out: &mut Vec<u8>,
+  ty: &ForyType,
+  datum: Datum<'_>,
+  catalog: Option<&TypeCatalog>,
+  meta: Option<&mut MetaWrite>,
+) -> Result<()> {
+  match ty.base() {
+    ForyType::Bool => out.push(u8::from(datum_to_bool(datum)?)),
+    ForyType::I8 => {
+      let value = i8::try_from(datum_to_i128(datum)?)
+        .map_err(|_| Error::Value("integer is outside the i8 range"))?;
+      out.push(value as u8);
+    }
+    ForyType::U8 => {
+      let value = u8::try_from(datum_to_u128(datum)?)
+        .map_err(|_| Error::Value("integer is outside the u8 range"))?;
+      out.push(value);
+    }
+    ForyType::I16 => {
+      let value = i16::try_from(datum_to_i128(datum)?)
+        .map_err(|_| Error::Value("integer is outside the i16 range"))?;
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    ForyType::U16 => {
+      let value = u16::try_from(datum_to_u128(datum)?)
+        .map_err(|_| Error::Value("integer is outside the u16 range"))?;
+      out.extend_from_slice(&value.to_le_bytes());
+    }
+    ForyType::I32 => {
+      let value = i32::try_from(datum_to_i128(datum)?)
+        .map_err(|_| Error::Value("integer is outside the i32 range"))?;
+      put_var_i32(out, value);
+    }
+    ForyType::U32 => {
+      let value = u32::try_from(datum_to_u128(datum)?)
+        .map_err(|_| Error::Value("integer is outside the u32 range"))?;
+      put_var_u32(out, value);
+    }
+    ForyType::I64 => {
+      let value = i64::try_from(datum_to_i128(datum)?)
+        .map_err(|_| Error::Value("integer is outside the i64 range"))?;
+      put_var_i64(out, value);
+    }
+    ForyType::U64 => {
+      let value = u64::try_from(datum_to_u128(datum)?)
+        .map_err(|_| Error::Value("integer is outside the u64 range"))?;
+      put_var_u64(out, value);
+    }
+    ForyType::I128 => out.extend_from_slice(&datum_to_i128(datum)?.to_le_bytes()),
+    ForyType::U128 => out.extend_from_slice(&datum_to_u128(datum)?.to_le_bytes()),
+    ForyType::F32 => {
+      let value = datum_to_f64(datum)?;
+      if value.is_finite() && (value < f64::from(f32::MIN) || value > f64::from(f32::MAX)) {
+        return Err(Error::Value("float is outside the f32 range"));
+      }
+      out.extend_from_slice(&(value as f32).to_le_bytes());
+    }
+    ForyType::F64 => out.extend_from_slice(&datum_to_f64(datum)?.to_le_bytes()),
+    ForyType::Text | ForyType::Json => {
+      let text = match datum {
+        Datum::Text(text) => text,
+        Datum::Bytea(raw) => {
+          str::from_utf8(raw).map_err(|_| Error::Value("bytes are not valid UTF-8 text"))?
+        }
+        Datum::Jsonb(raw) => {
+          str::from_utf8(raw).map_err(|_| Error::Value("jsonb is not valid UTF-8 text"))?
+        }
+        _ => return Err(Error::Value("value is not text")),
+      };
+      put_str(out, text);
+    }
+    ForyType::Jsonb => match datum {
+      Datum::Jsonb(raw) | Datum::Bytea(raw) => put_bytes(out, raw)?,
+      Datum::Text(text) => put_bytes(out, text.as_bytes())?,
+      _ => return Err(Error::Value("value is not bytes")),
+    },
+    ForyType::Bytes => {
+      let raw = datum.as_bytea().ok_or(Error::Value("value is not bytes"))?;
+      put_bytes(out, raw)?;
+    }
+    ForyType::Uuid => match datum {
+      Datum::Uuid(uuid) => put_bytes(out, uuid.as_bytes())?,
+      Datum::Bytea(raw) if raw.len() == 16 => put_bytes(out, raw)?,
+      Datum::Bytea(_) => return Err(Error::Value("uuid payload is not sixteen bytes")),
+      _ => return Err(Error::Value("value is not a uuid")),
+    },
+    ForyType::Timestamp => match datum {
+      Datum::Timestamp(timestamp) => {
+        put_timestamp(out, timestamp.as_second(), timestamp.subsec_nanosecond());
+      }
+      _ => return Err(Error::Value("value is not a timestamp")),
+    },
+    ForyType::Decimal => match datum {
+      Datum::Numeric(value) => decimal::put_numeric(out, value)?,
+      _ => return Err(Error::Value("value is not numeric")),
+    },
+    ForyType::Enum(_) => {
+      let ordinal = match datum {
+        Datum::Int1(value) => u32::try_from(value).map_err(|_| Error::Value("enum is negative"))?,
+        Datum::Uint1(value) => u32::from(value),
+        Datum::Int2(value) => u32::try_from(value).map_err(|_| Error::Value("enum is negative"))?,
+        Datum::Uint2(value) => u32::from(value),
+        Datum::Int4(value) => u32::try_from(value).map_err(|_| Error::Value("enum is negative"))?,
+        Datum::Uint4(value) => value,
+        Datum::Int8(value) => u32::try_from(value).map_err(|_| Error::Value("enum is negative"))?,
+        Datum::Uint8(value) => {
+          u32::try_from(value).map_err(|_| Error::Value("enum is too large"))?
+        }
+        _ => return Err(Error::Value("value is not an enum ordinal")),
+      };
+      put_var_u32(out, ordinal);
+    }
+    ForyType::Struct(type_id) => {
+      let raw = datum
+        .as_bytea()
+        .ok_or(Error::Value("nested struct value is not a raw body"))?;
+      let catalog = catalog.ok_or(Error::Schema("nested struct needs a type catalog"))?;
+      let type_def = catalog
+        .get_type(*type_id)
+        .ok_or(Error::Schema("nested struct type is not defined"))?;
+      if let Some(meta) = meta {
+        meta.write_type_info(out, type_def)?;
+      }
+      out.extend_from_slice(raw);
+    }
+    ForyType::List(_) | ForyType::Map(..) => {
+      let raw = datum
+        .as_bytea()
+        .ok_or(Error::Value("collection value is not a raw body"))?;
+      out.extend_from_slice(raw);
+    }
+    ForyType::Optional(_) => return Err(Error::Value("nested optional value is unsupported")),
+  }
+  Ok(())
+}

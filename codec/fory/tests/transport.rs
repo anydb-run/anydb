@@ -80,16 +80,32 @@ fn compressible_payload_uses_lz4() {
 
 #[test]
 fn incompressible_payload_stays_raw() {
-  let raw: Vec<u8> = (0..4096).map(|index| (index * 37 % 251) as u8).collect();
+  // A xorshift stream is genuinely incompressible, unlike a periodic input.
+  let mut state = 0x1234_5678_9abc_def0u64;
+  let raw: Vec<u8> = (0..4096)
+    .map(|_| {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      state as u8
+    })
+    .collect();
   let packed = Frame::pack_adaptive(&raw).unwrap();
-  if Frame::is_frame(&packed) && packed.len() >= raw.len() {
-    panic!("adaptive frame grew the payload");
+  assert!(!Frame::is_frame(&packed));
+  assert_eq!(packed, raw);
+}
+
+#[test]
+fn split_suffix_round_trips() {
+  let prefix = b"table/row";
+  for suffix in [0, 1, 5, 127, 128, 255, 256, -1, -128, i64::MIN, i64::MAX] {
+    let key = SplitHelper::suffix_key(prefix, suffix);
+    assert_eq!(
+      SplitHelper::decode_suffix(prefix, &key).expect("suffix decodes"),
+      suffix
+    );
   }
-  if !Frame::is_frame(&packed) {
-    assert_eq!(packed, raw);
-  } else {
-    assert_eq!(Frame::unpack(&packed).unwrap().as_ref(), raw.as_slice());
-  }
+  assert!(SplitHelper::decode_suffix(b"other", b"table/row\x14").is_err());
 }
 
 #[test]

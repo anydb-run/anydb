@@ -47,6 +47,7 @@ message Account [id = 200] {
 
   // The rendered model implements the anydb_fory traits directly.
   let _ = out.write_all(b"\n");
-  let _ = out.write_all(file.render_rust().as_bytes());
+  let rendered = file.render_rust()?;
+  let _ = out.write_all(rendered.as_bytes());
   Ok(())
 }

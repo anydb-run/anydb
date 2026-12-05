@@ -1,24 +1,25 @@
-//! Fory TypeDef metadata and the streaming MetaContext type table.
+//! Fory TypeDef metadata and the streaming reader/writer type tables.
 
 use core::str::from_utf8;
+use std::rc::Rc;
 
 use ihash::HashMap;
 
 use crate::{
   error::{Error, Result},
-  schema::{FieldDef, FieldType, TypeDef},
+  schema::{FieldDef, FieldType, MAX_FIELD_ID, TypeDef, validate_field_li},
   type_id as tid,
   wire::{Reader, put_var_u32},
 };
 
 /// Field count stored directly in the metadata header.
-pub(crate) const SMALL_NUM_FIELDS: usize = 31;
+pub(crate) const SMALL_FIELD_CNT: usize = 31;
 /// Body size stored directly in the TypeDef header.
 pub(crate) const TYPE_META_SIZE_INLINE: usize = 255;
 /// High bits of the TypeDef header carrying the schema hash.
-pub(crate) const TYPE_META_HASH_BITS: u32 = 52;
+pub(crate) const TYPE_META_HASH_BIT: u32 = 52;
 /// Left shift applied to the schema hash before it enters the header.
-pub(crate) const TYPE_META_HASH_SHIFT: u32 = 64 - TYPE_META_HASH_BITS;
+pub(crate) const TYPE_META_HASH_SHIFT: u32 = 64 - TYPE_META_HASH_BIT;
 /// Struct metadata marker.
 pub(crate) const STRUCT_FLAG: u8 = 0x80;
 /// Compatible-struct metadata marker.
@@ -32,7 +33,11 @@ const SMALL_FIELD_ID: u32 = 0b1111;
 /// Reserved TypeDef header bits.
 pub(crate) const RESERVED_META_MASK: i64 = 0b111 << 9;
 /// Largest accepted field count in one TypeDef.
-pub(crate) const MAX_TYPE_FIELDS: usize = 4096;
+pub(crate) const MAX_TYPE_FIELD: usize = 4096;
+/// Largest accepted encoded TypeDef body.
+pub(crate) const MAX_TYPE_META_BYTE: usize = 1 << 20;
+/// Largest recursive nesting accepted by the metadata and skip readers.
+pub(crate) const MAX_DEPTH: usize = 64;
 /// Compressed TypeDef marker.
 pub(crate) const COMPRESS_META_FLAG: i64 = 1 << 8;
 
@@ -70,7 +75,7 @@ pub(crate) fn put_field(out: &mut Vec<u8>, field: &FieldDef) -> Result<()> {
 }
 
 /// Reads one field from a TypeDef body.
-pub(crate) fn read_field(reader: &mut Reader<'_>) -> Result<FieldDef> {
+pub(crate) fn read_field(reader: &mut Reader<'_>, depth: usize) -> Result<FieldDef> {
   let header = reader.read_u8()?;
   if header & 1 != 0 {
     return Err(Error::Corrupt("reference tracking is unsupported"));
@@ -84,9 +89,12 @@ pub(crate) fn read_field(reader: &mut Reader<'_>) -> Result<FieldDef> {
         .checked_add(reader.read_var_u32()?)
         .ok_or(Error::Corrupt("field id overflows"))?;
     }
-    let field_type = FieldType::read_meta(reader, false, nullable)?;
+    if tag > MAX_FIELD_ID as u32 {
+      return Err(Error::Corrupt("field id exceeds the Fory limit"));
+    }
+    let field_type = FieldType::read_meta(reader, false, nullable, depth)?;
     return Ok(FieldDef {
-      tag: i32::try_from(tag).map_err(|_| Error::Corrupt("field id exceeds i32"))?,
+      tag: tag as i32,
       name: String::new(),
       ty: field_type.to_type()?,
       nullable,
@@ -99,7 +107,7 @@ pub(crate) fn read_field(reader: &mut Reader<'_>) -> Result<FieldDef> {
       .ok_or(Error::Corrupt("field name length overflows"))?;
   }
   name_len += 1;
-  let field_type = FieldType::read_meta(reader, false, nullable)?;
+  let field_type = FieldType::read_meta(reader, false, nullable, depth)?;
   let name = reader.take(name_len)?;
   if enc != 0 {
     return Err(Error::Corrupt("compressed field names are unsupported"));
@@ -114,7 +122,7 @@ pub(crate) fn read_field(reader: &mut Reader<'_>) -> Result<FieldDef> {
 }
 
 /// Reads a TypeDef body.
-pub(crate) fn read_body(reader: &mut Reader<'_>) -> Result<TypeDef> {
+pub(crate) fn read_body(reader: &mut Reader<'_>, depth: usize) -> Result<TypeDef> {
   let meta_header = reader.read_u8()?;
   if meta_header & STRUCT_FLAG == 0 {
     let kind = meta_header & 0b1111;
@@ -129,13 +137,13 @@ pub(crate) fn read_body(reader: &mut Reader<'_>) -> Result<TypeDef> {
     }
     return Ok(TypeDef::from_wire(u32::MAX, String::new(), Vec::new()));
   }
-  let mut field_count = usize::from(meta_header & SMALL_NUM_FIELDS as u8);
-  if field_count == SMALL_NUM_FIELDS {
+  let mut field_count = usize::from(meta_header & SMALL_FIELD_CNT as u8);
+  if field_count == SMALL_FIELD_CNT {
     field_count = field_count
       .checked_add(reader.read_var_u32()? as usize)
       .ok_or(Error::Corrupt("field count overflows"))?;
   }
-  if field_count > MAX_TYPE_FIELDS || field_count > reader.remaining() {
+  if field_count > MAX_TYPE_FIELD || field_count > reader.remaining() {
     return Err(Error::Corrupt("field count exceeds the metadata body"));
   }
   let register_by_name = meta_header & REGISTER_BY_NAME_FLAG != 0;
@@ -152,8 +160,9 @@ pub(crate) fn read_body(reader: &mut Reader<'_>) -> Result<TypeDef> {
   };
   let mut field_li = Vec::with_capacity(field_count);
   for _ in 0..field_count {
-    field_li.push(read_field(reader)?);
+    field_li.push(read_field(reader, depth)?);
   }
+  validate_field_li(&field_li)?;
   Ok(TypeDef::from_wire(type_id, name, field_li))
 }
 
@@ -183,6 +192,11 @@ pub struct MetaWrite {
 }
 
 impl MetaWrite {
+  /// Whether a type id already has a table index.
+  pub fn has(&self, type_id: u32) -> bool {
+    type_id != u32::MAX && self.index_map.contains_key(&type_id)
+  }
+
   /// Writes a struct type header, inlining the TypeDef on first use.
   pub fn write_type_info(&mut self, out: &mut Vec<u8>, type_def: &TypeDef) -> Result<()> {
     out.push(tid::COMPATIBLE_STRUCT as u8);
@@ -197,12 +211,24 @@ impl MetaWrite {
     out.extend_from_slice(&type_def.bytes()?);
     Ok(())
   }
+
+  /// Writes a reference to a previously registered type id.
+  pub fn write_type_ref(&mut self, out: &mut Vec<u8>, type_id: u32) -> Result<()> {
+    let index = self
+      .index_map
+      .get(&type_id)
+      .copied()
+      .ok_or(Error::Schema("type id is not registered in this stream"))?;
+    out.push(tid::COMPATIBLE_STRUCT as u8);
+    put_var_u32(out, (index << 1) | 1);
+    Ok(())
+  }
 }
 
 /// Streaming reader-side metadata table.
 #[derive(Debug, Default)]
 pub struct MetaRead {
-  type_def_li: Vec<TypeDef>,
+  type_def_li: Vec<Rc<TypeDef>>,
 }
 
 /// One inline value type header.
@@ -216,16 +242,31 @@ pub struct WireInfo {
 
 impl MetaRead {
   /// Reads a struct type header and returns its table index.
-  pub fn read_type_info(&mut self, reader: &mut Reader<'_>) -> Result<usize> {
-    let info = self.read_wire_info(reader)?;
+  pub fn read_type_info(&mut self, reader: &mut Reader<'_>, depth: usize) -> Result<usize> {
+    let info = self.read_wire_info(reader, depth)?;
     info.type_def.ok_or(Error::UnsupportedType(info.id))
   }
 
   /// Reads one value type header, retaining struct metadata.
-  pub fn read_wire_info(&mut self, reader: &mut Reader<'_>) -> Result<WireInfo> {
+  ///
+  /// The layout follows Apache Fory Xlang: numeric/typed kinds carry a
+  /// `var_u32` user type id, named and compatible kinds carry streaming
+  /// `TypeMeta`, and an untyped union carries neither.
+  pub fn read_wire_info(&mut self, reader: &mut Reader<'_>, depth: usize) -> Result<WireInfo> {
+    if depth > MAX_DEPTH {
+      return Err(Error::Corrupt("metadata nesting exceeds the depth limit"));
+    }
     let id = u32::from(reader.read_u8()?);
-    if !tid::is_struct(id) {
-      if tid::is_enum(id) || tid::is_union(id) {
+    if !matches!(
+      id,
+      tid::COMPATIBLE_STRUCT
+        | tid::NAMED_COMPATIBLE_STRUCT
+        | tid::NAMED_STRUCT
+        | tid::NAMED_ENUM
+        | tid::NAMED_EXT
+        | tid::NAMED_UNION
+    ) {
+      if matches!(id, tid::ENUM | tid::STRUCT | tid::EXT | tid::TYPED_UNION) {
         let _ = reader.read_var_u32()?;
       }
       return Ok(WireInfo { id, type_def: None });
@@ -244,8 +285,8 @@ impl MetaRead {
     if index != self.type_def_li.len() {
       return Err(Error::Corrupt("metadata index is out of order"));
     }
-    let type_def = TypeDef::from_reader(reader)?;
-    self.type_def_li.push(type_def);
+    let type_def = TypeDef::from_reader(reader, depth + 1)?;
+    self.type_def_li.push(Rc::new(type_def));
     Ok(WireInfo {
       id,
       type_def: Some(index),
@@ -257,6 +298,16 @@ impl MetaRead {
     self
       .type_def_li
       .get(index)
+      .map(Rc::as_ref)
+      .ok_or(Error::Corrupt("metadata index is not defined"))
+  }
+
+  /// Clones the shared handle to a decoded TypeDef.
+  pub(crate) fn type_def_rc(&self, index: usize) -> Result<Rc<TypeDef>> {
+    self
+      .type_def_li
+      .get(index)
+      .cloned()
       .ok_or(Error::Corrupt("metadata index is not defined"))
   }
 }
@@ -275,8 +326,15 @@ impl TypeCatalog {
   }
 
   /// Registers a schema version for one table.
+  ///
+  /// Table versions are kept apart from nested type registration: the first
+  /// nested definition seen for a type id wins, so registering a newer table
+  /// version never clobbers an older self-referencing lookup.
   pub fn insert(&mut self, table_id: u64, schema_ver: u32, type_def: TypeDef) {
-    self.id_map.insert(type_def.type_id, type_def.clone());
+    self
+      .id_map
+      .entry(type_def.type_id)
+      .or_insert_with(|| type_def.clone());
     self.type_def_map.insert((table_id, schema_ver), type_def);
   }
 

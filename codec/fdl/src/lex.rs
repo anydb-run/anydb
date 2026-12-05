@@ -16,7 +16,7 @@ pub(crate) struct Token<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TokenKind<'a> {
   Ident(&'a str),
-  Int(i64),
+  Int(u64),
   Str(&'a str),
   Punct(Punct),
   Eof,
@@ -243,7 +243,7 @@ impl<'a> Lexer<'a> {
     }
     let text = &self.src[lo..self.pos];
     let value = text
-      .parse::<i64>()
+      .parse::<u64>()
       .map_err(|_| self.error(ErrorKind::IntOutOfRange, span))?;
     Ok(self.token(TokenKind::Int(value), span))
   }

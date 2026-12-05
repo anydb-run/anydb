@@ -153,20 +153,44 @@ impl SplitHelper {
   pub fn join(part_li: impl IntoIterator<Item = SplitPart>) -> Result<SplitRecord> {
     let mut joiner = SplitJoiner::new();
     for part in part_li {
-      joiner.push(part.suffix, &part.value)?;
+      joiner.push_owned(part.suffix, part.value)?;
     }
     joiner.finish()
+  }
+
+  /// Decodes the tuple-encoded suffix from a physical key.
+  pub fn decode_suffix(prefix: &[u8], physical_key: &[u8]) -> Result<i64> {
+    let rest = physical_key.strip_prefix(prefix).ok_or(Error::Split(
+      "physical key does not start with the record prefix",
+    ))?;
+    unpack_int(rest)
   }
 }
 
 /// Incremental reassembler fed by one ordered range scan.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SplitJoiner {
   unsplit: Option<Vec<u8>>,
   chunk_map: BTreeMap<i64, Vec<u8>>,
   version: Option<Vec<u8>>,
+  stream: Vec<u8>,
+  next: i64,
   split_seen: bool,
   unsplit_seen: bool,
+}
+
+impl Default for SplitJoiner {
+  fn default() -> Self {
+    Self {
+      unsplit: None,
+      chunk_map: BTreeMap::new(),
+      version: None,
+      stream: Vec::new(),
+      next: START_SPLIT_SUFFIX,
+      split_seen: false,
+      unsplit_seen: false,
+    }
+  }
 }
 
 impl SplitJoiner {
@@ -177,12 +201,17 @@ impl SplitJoiner {
 
   /// Adds one part identified by its suffix.
   pub fn push(&mut self, suffix: i64, value: &[u8]) -> Result<()> {
+    self.push_owned(suffix, value.to_vec())
+  }
+
+  /// Adds one owned part, moving the chunk bytes without copying them.
+  pub fn push_owned(&mut self, suffix: i64, value: Vec<u8>) -> Result<()> {
     match suffix {
       VERSION_SUFFIX => {
         if self.version.is_some() {
           return Err(Error::Split("version part is duplicated"));
         }
-        self.version = Some(value.to_vec());
+        self.version = Some(value);
       }
       UNSPLIT_SUFFIX => {
         if self.unsplit_seen || self.split_seen {
@@ -191,13 +220,29 @@ impl SplitJoiner {
           ));
         }
         self.unsplit_seen = true;
-        self.unsplit = Some(value.to_vec());
+        self.unsplit = Some(value);
       }
       index if index >= START_SPLIT_SUFFIX => {
         if self.unsplit_seen {
           return Err(Error::Split("split chunk follows an unsplit record"));
         }
-        if self.chunk_map.insert(index, value.to_vec()).is_some() {
+        if index < self.next {
+          return Err(Error::Split("split chunk is duplicated or out of order"));
+        }
+        if index == self.next {
+          self.stream.extend_from_slice(&value);
+          self.next = self
+            .next
+            .checked_add(1)
+            .ok_or(Error::Split("split index overflows"))?;
+          while let Some(chunk) = self.chunk_map.remove(&self.next) {
+            self.stream.extend_from_slice(&chunk);
+            self.next = self
+              .next
+              .checked_add(1)
+              .ok_or(Error::Split("split index overflows"))?;
+          }
+        } else if self.chunk_map.insert(index, value).is_some() {
           return Err(Error::Split("split chunk is duplicated"));
         }
         self.split_seen = true;
@@ -226,21 +271,63 @@ impl SplitJoiner {
       }
       return Err(Error::Split("record has no value"));
     }
-    let mut value = Vec::new();
-    let mut expected = START_SPLIT_SUFFIX;
+    let mut stream = self.stream;
+    let mut next = self.next;
+    let tail_len: usize = self.chunk_map.values().map(Vec::len).sum();
+    stream.reserve(tail_len);
     for (index, chunk) in self.chunk_map {
-      if index != expected {
+      if index != next {
         return Err(Error::Split("split chunks are not contiguous"));
       }
-      value.extend_from_slice(&chunk);
-      expected = expected
+      stream.extend_from_slice(&chunk);
+      next = next
         .checked_add(1)
         .ok_or(Error::Split("split index overflows"))?;
     }
     Ok(SplitRecord {
-      value,
+      value: stream,
       version: self.version,
     })
+  }
+}
+
+/// Decodes a tuple-encoded integer from the end of a physical key.
+fn unpack_int(raw: &[u8]) -> Result<i64> {
+  let (&marker, payload) = raw
+    .split_first()
+    .ok_or(Error::Split("physical key has no packed suffix"))?;
+  if marker == CODE_INT_ZERO {
+    return if payload.is_empty() {
+      Ok(0)
+    } else {
+      Err(Error::Split("packed suffix has trailing bytes"))
+    };
+  }
+  let (width, negative) = if marker > CODE_INT_ZERO {
+    (usize::from(marker - CODE_INT_ZERO), false)
+  } else {
+    (usize::from(CODE_INT_ZERO - marker), true)
+  };
+  if width == 0 || width > 8 || payload.len() != width {
+    return Err(Error::Split("packed suffix width is invalid"));
+  }
+  let mut magnitude = 0u64;
+  for &byte in payload {
+    let digit = if negative { !byte } else { byte };
+    magnitude = (magnitude << 8) | u64::from(digit);
+  }
+  if negative {
+    const I64_MIN_MAGNITUDE: u64 = 1u64 << 63;
+    if magnitude > I64_MIN_MAGNITUDE {
+      return Err(Error::Split("packed suffix overflows i64"));
+    }
+    if magnitude == I64_MIN_MAGNITUDE {
+      Ok(i64::MIN)
+    } else {
+      Ok(-(magnitude as i64))
+    }
+  } else {
+    i64::try_from(magnitude).map_err(|_| Error::Split("packed suffix overflows i64"))
   }
 }
 

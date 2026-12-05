@@ -352,15 +352,12 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_fory",
- "anydb_int",
  "ctor",
  "hipstr",
  "ihash",
  "jiff 1.1.0",
  "log_init",
  "phf",
- "smallvec",
- "sonic-rs",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -380,12 +377,9 @@ name = "anydb_fory"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
- "anydb_int",
  "bigdecimal",
- "crc32fast",
  "ctor",
  "fory",
- "hipstr",
  "ihash",
  "jiff 1.1.0",
  "log_init",

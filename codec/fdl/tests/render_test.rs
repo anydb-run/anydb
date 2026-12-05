@@ -47,11 +47,11 @@ message Root {
 }
 "#;
   let file = parse_checked(src).expect("schema parses");
-  let rust = render_rust(&file);
+  let rust = render_rust(&file).expect("schema renders");
   assert!(rust.contains("pub mod root {"));
   assert!(rust.contains("pub struct Inner {"));
   assert!(rust.contains("pub inner: root::Inner,"));
-  assert!(rust.contains("type_id: 4294967295u32"));
+  assert!(rust.contains("type_id: 4294967294u32"));
 }
 
 #[test]
@@ -93,4 +93,90 @@ message M [id = 7] {
   assert!(rust.contains("pub r: PgNumeric,"));
   assert!(rust.contains("pub s: Value,"));
   assert!(rust.contains("pub struct FdlBytes(pub Vec<u8>);"));
+}
+
+#[test]
+fn rendering_is_deterministic() {
+  let first = to_rust(FIXTURE_FDL).expect("fixture renders");
+  let second = to_rust(FIXTURE_FDL).expect("fixture renders");
+  assert_eq!(first, second);
+}
+
+#[test]
+fn acronym_and_leading_underscore_identifiers_are_valid_rust() {
+  let src = r#"
+message HTTPServer [id = 1] {
+  int32 userID = 1;
+}
+enum USER_ID [id = 2] {
+  SUPER_ADMIN = 0;
+  HTTP_URL = 1;
+  USER2_NAME = 2;
+  V2_API = 3;
+}
+message _1 [id = 3] {
+  int32 _ = 1;
+}
+"#;
+  let rust = to_rust(src).expect("schema renders");
+  assert!(rust.contains("pub struct HttpServer {"));
+  assert!(rust.contains("pub user_id: i32,"));
+  assert!(rust.contains("pub enum UserId {"));
+  assert!(rust.contains("SuperAdmin = 0i32,"));
+  assert!(rust.contains("HttpUrl = 1i32,"));
+  assert!(rust.contains("User2Name = 2i32,"));
+  assert!(rust.contains("V2Api = 3i32,"));
+  assert!(rust.contains("pub struct _1 {"));
+  assert!(rust.contains("pub __: i32,"));
+}
+
+#[test]
+fn nested_same_name_uses_its_own_type_id() {
+  let src = r#"
+message Foo [id = 1] {
+  message Foo [id = 2] {
+    int32 x = 1;
+  }
+  Foo child = 1;
+}
+"#;
+  let rust = to_rust(src).expect("schema renders");
+  assert!(rust.contains("type_id: 1u32,"));
+  assert!(rust.contains("type_id: 2u32,"));
+  assert!(rust.contains("ForyType::Struct(2u32)"));
+}
+
+#[test]
+fn union_typed_message_fields_are_rejected() {
+  let src = "message M {\n  U u = 1;\n}\nunion U {\n  int32 x = 1;\n}\n";
+  let err = parse_checked(src).expect_err("union fields are rejected");
+  assert!(matches!(
+    err.kind(),
+    anydb_fdl::ErrorKind::UnionFieldUnsupported { .. }
+  ));
+}
+
+#[test]
+fn empty_message_imports_only_what_it_uses() {
+  let rust = to_rust("message Empty {\n}\n").expect("empty message renders");
+  assert!(!rust.contains("ForyFieldMeta"));
+  assert!(!rust.contains("FieldDef"));
+  assert!(!rust.contains("ForyType::"));
+  assert!(rust.contains("field_li: &[],"));
+}
+
+#[test]
+fn nested_bytes_share_one_root_type() {
+  let src = r#"
+message Root [id = 1] {
+  bytes blob = 1;
+  message Child [id = 2] {
+    bytes inner = 1;
+  }
+  Child child = 2;
+}
+"#;
+  let rust = to_rust(src).expect("nested bytes render");
+  assert_eq!(rust.matches("pub struct FdlBytes").count(), 1);
+  assert!(rust.contains("super::FdlBytes"));
 }

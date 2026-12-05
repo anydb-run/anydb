@@ -62,7 +62,23 @@ fn put_i128_unscaled(out: &mut Vec<u8>, coef: i128) -> Result<()> {
       return Ok(());
     }
   }
-  put_unscaled(out, &BigInt::from(coef))
+  // Encode the magnitude directly from the i128 bit pattern on the stack;
+  // only the `Big` variant with a real arbitrary-precision coefficient needs
+  // a heap allocation.
+  let negative = coef < 0;
+  let magnitude = coef.unsigned_abs();
+  let raw = magnitude.to_le_bytes();
+  let len = raw
+    .iter()
+    .rposition(|&byte| byte != 0)
+    .map_or(0, |index| index + 1);
+  if len == 0 {
+    return Err(Error::Value("decimal magnitude is empty"));
+  }
+  let meta = ((len as u64) << 1) | u64::from(negative);
+  put_var_u64(out, (meta << 1) | 1);
+  out.extend_from_slice(&raw[..len]);
+  Ok(())
 }
 
 fn put_unscaled(out: &mut Vec<u8>, value: &BigInt) -> Result<()> {
@@ -100,14 +116,22 @@ pub fn read_numeric(reader: &mut Reader<'_>) -> Result<PgNumeric> {
   if !(-SCALE_MAX..=SCALE_MAX).contains(&scale) {
     return Err(Error::Corrupt("decimal scale exceeds the Fory range"));
   }
-  let unscaled = read_unscaled(reader)?;
-  if let (Ok(coef), Ok(small_scale)) = (i128::try_from(&unscaled), i16::try_from(scale)) {
-    return Ok(PgNumeric::small(coef, small_scale));
+  match read_unscaled(reader)? {
+    Unscaled::Inline(coef) => {
+      if let Ok(small_scale) = i16::try_from(scale) {
+        Ok(PgNumeric::small(coef, small_scale))
+      } else {
+        Ok(PgNumeric::finite(BigDecimal::new(
+          BigInt::from(coef),
+          i64::from(scale),
+        )))
+      }
+    }
+    Unscaled::Big(unscaled) => Ok(PgNumeric::finite(BigDecimal::new(
+      unscaled,
+      i64::from(scale),
+    ))),
   }
-  Ok(PgNumeric::finite(BigDecimal::new(
-    unscaled,
-    i64::from(scale),
-  )))
 }
 
 /// Skips a PostgreSQL numeric without allocating its magnitude.
@@ -134,12 +158,17 @@ pub fn skip_numeric(reader: &mut Reader<'_>) -> Result<()> {
   reader.skip(len)
 }
 
-fn read_unscaled(reader: &mut Reader<'_>) -> Result<BigInt> {
+enum Unscaled {
+  Inline(i128),
+  Big(BigInt),
+}
+
+fn read_unscaled(reader: &mut Reader<'_>) -> Result<Unscaled> {
   let header = reader.read_var_u64()?;
   if header & 1 == 0 {
     let zigzag = header >> 1;
     let value = ((zigzag >> 1) as i64) ^ -((zigzag & 1) as i64);
-    return Ok(BigInt::from(value));
+    return Ok(Unscaled::Inline(i128::from(value)));
   }
   let meta = header >> 1;
   let negative = meta & 1 != 0;
@@ -151,9 +180,27 @@ fn read_unscaled(reader: &mut Reader<'_>) -> Result<BigInt> {
   if magnitude.last() == Some(&0) {
     return Err(Error::Corrupt("decimal magnitude is not canonical"));
   }
-  let value = BigInt::from_bytes_le(Sign::Plus, magnitude);
-  if value == BigInt::from(0) {
-    return Err(Error::Corrupt("large decimal encoding represents zero"));
+  if len <= 16 {
+    let mut raw = [0u8; 16];
+    raw[..len].copy_from_slice(magnitude);
+    let value = u128::from_le_bytes(raw);
+    if value == 0 {
+      return Err(Error::Corrupt("large decimal encoding represents zero"));
+    }
+    if negative {
+      const I128_MIN_MAGNITUDE: u128 = 1u128 << 127;
+      if value <= I128_MIN_MAGNITUDE {
+        let signed = if value == I128_MIN_MAGNITUDE {
+          i128::MIN
+        } else {
+          -(value as i128)
+        };
+        return Ok(Unscaled::Inline(signed));
+      }
+    } else if let Ok(signed) = i128::try_from(value) {
+      return Ok(Unscaled::Inline(signed));
+    }
   }
-  Ok(if negative { -value } else { value })
+  let value = BigInt::from_bytes_le(Sign::Plus, magnitude);
+  Ok(Unscaled::Big(if negative { -value } else { value }))
 }

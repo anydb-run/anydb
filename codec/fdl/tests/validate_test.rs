@@ -11,7 +11,7 @@ fn duplicate_tag_reports_the_second_tag_location() {
   assert_eq!(err.line(), 3);
   assert_eq!(err.col(), 13);
   assert!(matches!(
-    &err.kind,
+    &err.kind(),
     ErrorKind::DuplicateTag {
       tag: 1,
       first_line: 2
@@ -24,17 +24,20 @@ fn duplicate_tag_reports_the_second_tag_location() {
 #[test]
 fn tag_zero_is_reserved() {
   let src = "message A {\n  int32 x = 0;\n}\n";
-  assert!(matches!(error(src).kind, ErrorKind::ZeroTag));
+  assert!(matches!(error(src).kind(), ErrorKind::ZeroTag));
 }
 
 #[test]
 fn negative_and_too_large_tags_are_rejected() {
   let negative = "message A {\n  int32 x = -1;\n}\n";
-  assert!(matches!(error(negative).kind, ErrorKind::TagOutOfRange(-1)));
+  assert!(matches!(
+    error(negative).kind(),
+    ErrorKind::TagOutOfRange(-1)
+  ));
 
   let too_large = "message A {\n  int32 x = 536870912;\n}\n";
   assert!(matches!(
-    error(too_large).kind,
+    error(too_large).kind(),
     ErrorKind::TagOutOfRange(536_870_912)
   ));
 }
@@ -46,7 +49,7 @@ fn duplicate_enum_value_is_rejected() {
   assert_eq!(err.line(), 3);
   assert_eq!(err.col(), 7);
   assert!(matches!(
-    &err.kind,
+    &err.kind(),
     ErrorKind::DuplicateEnumValue {
       value: 0,
       first_line: 2
@@ -61,7 +64,7 @@ fn undefined_type_reports_the_reference_location() {
   assert_eq!(err.line(), 2);
   assert_eq!(err.col(), 3);
   assert!(matches!(
-    &err.kind,
+    &err.kind(),
     ErrorKind::UndefinedType { name } if name == "Missing"
   ));
 }
@@ -77,13 +80,13 @@ message B {
 }
 "#;
   assert!(matches!(
-    &error(src).kind,
+    &error(src).kind(),
     ErrorKind::ValueCycle { path } if path == "A -> B -> A"
   ));
 
   let self_ref = "message Node {\n  Node next = 1;\n}\n";
   assert!(matches!(
-    &error(self_ref).kind,
+    &error(self_ref).kind(),
     ErrorKind::ValueCycle { path } if path == "Node -> Node"
   ));
 }
@@ -105,7 +108,7 @@ message Node {
 }
 "#;
   assert!(matches!(
-    &error(optional).kind,
+    &error(optional).kind(),
     ErrorKind::ValueCycle { .. }
   ));
 }
@@ -116,7 +119,7 @@ fn duplicate_and_out_of_range_type_ids_are_rejected() {
   let err = error(src);
   assert_eq!(err.line(), 4);
   assert!(matches!(
-    &err.kind,
+    &err.kind(),
     ErrorKind::DuplicateTypeId {
       id: 5,
       first_line: 1
@@ -125,7 +128,7 @@ fn duplicate_and_out_of_range_type_ids_are_rejected() {
 
   let out_of_range = "message A [id = 4294967296] {\n  int32 x = 1;\n}\n";
   assert!(matches!(
-    error(out_of_range).kind,
+    error(out_of_range).kind(),
     ErrorKind::TypeIdOutOfRange(4_294_967_296)
   ));
 }
@@ -152,11 +155,11 @@ fn syntax_errors_carry_line_and_column() {
   let err = error(src);
   assert_eq!(err.line(), 2);
   assert_eq!(err.col(), 13);
-  assert!(matches!(&err.kind, ErrorKind::UnexpectedToken { .. }));
+  assert!(matches!(&err.kind(), ErrorKind::UnexpectedToken { .. }));
 
   let src = "message A {\n  /* never closed\n";
   let err = error(src);
-  assert!(matches!(err.kind, ErrorKind::UnterminatedComment));
+  assert!(matches!(err.kind(), ErrorKind::UnterminatedComment));
   assert_eq!(err.line(), 2);
 }
 
@@ -164,19 +167,19 @@ fn syntax_errors_carry_line_and_column() {
 fn duplicate_declaration_and_names_are_rejected() {
   let dup_decl = "message A {\n  int32 x = 1;\n}\nmessage A {\n  int32 y = 2;\n}\n";
   assert!(matches!(
-    &error(dup_decl).kind,
+    &error(dup_decl).kind(),
     ErrorKind::DuplicateDecl { name } if name == "A"
   ));
 
   let dup_field = "message M {\n  int32 x = 1;\n  string x = 2;\n}\n";
   assert!(matches!(
-    &error(dup_field).kind,
+    &error(dup_field).kind(),
     ErrorKind::DuplicateName { name } if name == "x"
   ));
 
   let dup_value = "enum E {\n  A = 0;\n  A = 1;\n}\n";
   assert!(matches!(
-    &error(dup_value).kind,
+    &error(dup_value).kind(),
     ErrorKind::DuplicateName { name } if name == "A"
   ));
 }
@@ -185,7 +188,7 @@ fn duplicate_declaration_and_names_are_rejected() {
 fn enum_values_must_fit_i32() {
   let src = "enum E {\n  A = 2147483648;\n}\n";
   assert!(matches!(
-    error(src).kind,
+    error(src).kind(),
     ErrorKind::EnumValueOutOfRange(2_147_483_648)
   ));
 }
@@ -194,7 +197,7 @@ fn enum_values_must_fit_i32() {
 fn duplicate_id_option_is_rejected() {
   let src = "message M [id = 1, id = 2] {\n  int32 x = 1;\n}\n";
   assert!(matches!(
-    &error(src).kind,
+    &error(src).kind(),
     ErrorKind::DuplicateTypeOption { name } if name == "id"
   ));
 }
@@ -203,7 +206,7 @@ fn duplicate_id_option_is_rejected() {
 fn map_keys_reject_modifiers() {
   let src = "message M {\n  map<ref string, int32> m = 1;\n}\n";
   assert!(matches!(
-    &error(src).kind,
+    &error(src).kind(),
     ErrorKind::UnexpectedToken { .. }
   ));
 }
@@ -216,7 +219,7 @@ fn map_keys_must_be_orderable() {
     "message M {\n  map<Address, int32> m = 1;\n}\nmessage Address {\n  int32 x = 1;\n}\n",
   ] {
     assert!(matches!(
-      &error(src).kind,
+      &error(src).kind(),
       ErrorKind::MapKeyUnsupported { .. }
     ));
   }
@@ -236,7 +239,7 @@ union U {
 }
 "#;
   assert!(matches!(
-    &error(src).kind,
+    &error(src).kind(),
     ErrorKind::ValueCycle { path } if path == "A -> U -> A"
   ));
 }
@@ -244,11 +247,11 @@ union U {
 #[test]
 fn empty_enums_and_unions_are_rejected() {
   assert!(matches!(
-    &error("enum E {\n}\n").kind,
+    &error("enum E {\n}\n").kind(),
     ErrorKind::EmptyDecl { name } if name == "E"
   ));
   assert!(matches!(
-    &error("union U {\n}\n").kind,
+    &error("union U {\n}\n").kind(),
     ErrorKind::EmptyDecl { name } if name == "U"
   ));
 }
@@ -266,4 +269,63 @@ message Other {
 }
 "#;
   parse_checked(src).expect("comments between path segments are skipped");
+}
+
+#[test]
+fn negative_enum_values_are_rejected() {
+  let src = "enum E {\n  A = -1;\n}\n";
+  assert!(matches!(
+    error(src).kind(),
+    ErrorKind::EnumValueOutOfRange(-1)
+  ));
+}
+
+#[test]
+fn normalized_identifier_collisions_are_rejected() {
+  for src in [
+    "message M {\n  int32 userId = 1;\n  int32 user_id = 2;\n}\n",
+    "enum E {\n  FOO_BAR = 0;\n  FooBar = 1;\n}\n",
+    "message FooBar {\n  int32 x = 1;\n}\nmessage foo_bar {\n  int32 y = 1;\n}\n",
+  ] {
+    assert!(matches!(
+      error(src).kind(),
+      ErrorKind::DuplicateRustName { .. }
+    ));
+  }
+}
+
+#[test]
+fn reserved_type_id_and_declaration_names_are_rejected() {
+  assert!(matches!(
+    error("message M [id = 4294967295] {\n  int32 x = 1;\n}\n").kind(),
+    ErrorKind::ReservedTypeId(4_294_967_295)
+  ));
+  for src in [
+    "message FdlBytes {\n  int32 x = 1;\n}\n",
+    "message fdl_bytes {\n  int32 x = 1;\n}\n",
+    "message result {\n  int32 x = 1;\n}\n",
+  ] {
+    assert!(matches!(
+      error(src).kind(),
+      ErrorKind::ReservedRustName { .. }
+    ));
+  }
+  assert!(matches!(
+    error("message type_id {\n  int32 x = 1;\n}\n").kind(),
+    ErrorKind::ReservedRustName { .. }
+  ));
+}
+
+#[test]
+fn deep_nesting_is_rejected() {
+  let mut src = String::from("message M {\n  ");
+  for _ in 0..200 {
+    src.push_str("list<");
+  }
+  src.push_str("int32");
+  for _ in 0..200 {
+    src.push('>');
+  }
+  src.push_str(" x = 1;\n}\n");
+  assert!(matches!(error(&src).kind(), ErrorKind::NestingTooDeep(_)));
 }

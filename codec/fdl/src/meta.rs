@@ -29,7 +29,10 @@ pub struct ForyFieldMeta {
 }
 
 impl ForyFieldMeta {
-  /// Tag id as the column identifier used by the catalog and table layer.
+  /// Column identifier for a message field tag.
+  ///
+  /// Enum values and union cases reuse [`Self::tag`] for their ordinal or case
+  /// id, which is not a table column and must not be passed to the catalog.
   pub const fn col_id(&self) -> ColId {
     ColId::new(self.tag)
   }

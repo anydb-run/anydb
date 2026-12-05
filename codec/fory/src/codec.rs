@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
   decimal,
   error::{Error, Result},
-  meta::{MetaRead, MetaWrite},
+  meta::{MAX_DEPTH, MetaRead, MetaWrite},
   schema::TypeDef,
   type_id as tid,
   wire::{
@@ -21,10 +21,23 @@ use crate::{
   },
 };
 
+/// Largest accepted element count in one list or map.
+pub(crate) const MAX_CONTAINER_ITEM: usize = 1 << 24;
+/// Largest run of zero-byte items accepted before an element budget failure.
+pub(crate) const MAX_UNBACKED_ITEM: usize = 1 << 16;
+/// Initial list capacity is capped so a crafted length never preallocates.
+const LIST_CAPACITY_MAX: usize = 4096;
+
 /// A value that writes its own Fory body.
 pub trait ForyEncode {
   /// Wire type id written into field metadata.
   fn fory_type_id() -> u32;
+
+  /// User type id when this value carries struct metadata.
+  #[inline]
+  fn type_id_opt() -> Option<u32> {
+    None
+  }
 
   /// Whether a collection owner must write this value's type metadata once.
   #[inline]
@@ -88,6 +101,9 @@ pub trait ForyDecode<'a>: Sized {
 
 /// A struct that describes its Fory TypeDef.
 pub trait ForyTypeDef {
+  /// Known user type id, letting a stream reuse a previous table entry.
+  const TYPE_ID: u32 = u32::MAX;
+
   /// Static TypeDef used for the first value in a stream.
   fn type_def() -> TypeDef;
 }
@@ -124,8 +140,12 @@ impl<'a> EncodeContext<'a> {
 
   /// Writes a nested struct with its inline type metadata.
   pub fn write_struct<T: ForyEncode + ForyTypeDef>(&mut self, value: &T) -> Result<()> {
-    let type_def = T::type_def();
-    self.meta.write_type_info(self.out, &type_def)?;
+    if self.meta.has(T::TYPE_ID) {
+      self.meta.write_type_ref(self.out, T::TYPE_ID)?;
+    } else {
+      let type_def = T::type_def();
+      self.meta.write_type_info(self.out, &type_def)?;
+    }
     value.encode(self)
   }
 
@@ -198,6 +218,7 @@ impl<'a> EncodeContext<'a> {
 pub struct DecodeContext<'a> {
   reader: Reader<'a>,
   meta: MetaRead,
+  depth: usize,
 }
 
 impl<'a> DecodeContext<'a> {
@@ -206,6 +227,7 @@ impl<'a> DecodeContext<'a> {
     Self {
       reader: Reader::new(bytes),
       meta: MetaRead::default(),
+      depth: 0,
     }
   }
 
@@ -235,14 +257,26 @@ impl<'a> DecodeContext<'a> {
     if flag != tid::REF_NOT_NULL && flag != tid::REF_VALUE {
       return Err(Error::Corrupt("root reference flag is invalid"));
     }
-    self.meta.read_type_info(&mut self.reader)?;
-    T::decode(self)
+    let index = self.meta.read_type_info(&mut self.reader, self.depth)?;
+    self.validate_wire(index, &T::type_def())?;
+    let value = T::decode(self)?;
+    if !self.reader.is_empty() {
+      return Err(Error::Corrupt("trailing bytes after the root value"));
+    }
+    Ok(value)
   }
 
   /// Reads a nested struct with its inline type metadata.
   pub fn read_struct<T: ForyDecode<'a> + ForyTypeDef>(&mut self) -> Result<T> {
-    self.meta.read_type_info(&mut self.reader)?;
-    T::decode(self)
+    if self.depth >= MAX_DEPTH {
+      return Err(Error::Corrupt("struct nesting exceeds the depth limit"));
+    }
+    let index = self.meta.read_type_info(&mut self.reader, self.depth)?;
+    self.validate_wire(index, &T::type_def())?;
+    self.depth += 1;
+    let value = T::decode(self);
+    self.depth -= 1;
+    value
   }
 
   /// Reads a non-null nested struct field.
@@ -262,8 +296,39 @@ impl<'a> DecodeContext<'a> {
 
   /// Consumes one inline collection element type header.
   pub fn skip_type_info(&mut self) -> Result<()> {
-    self.meta.read_type_info(&mut self.reader).map(|_| ())
+    self
+      .meta
+      .read_wire_info(&mut self.reader, self.depth)
+      .map(|_| ())
   }
+
+  fn validate_wire(&self, index: usize, expected: &TypeDef) -> Result<()> {
+    let wire = self.meta.type_def_rc(index)?;
+    validate_typedef(&wire, expected)
+  }
+}
+
+/// Checks that the wire TypeDef matches the statically declared one.
+fn validate_typedef(wire: &TypeDef, expected: &TypeDef) -> Result<()> {
+  if wire.type_id != expected.type_id {
+    return Err(Error::Corrupt(
+      "wire type id does not match the declared type",
+    ));
+  }
+  if wire.field_li.len() != expected.field_li.len() {
+    return Err(Error::Corrupt(
+      "wire field count does not match the declared type",
+    ));
+  }
+  for (local, remote) in expected.field_li.iter().zip(&wire.field_li) {
+    if local.tag != remote.tag {
+      return Err(Error::Corrupt("wire field tag order does not match"));
+    }
+    if local.field_type().id != remote.field_type().id {
+      return Err(Error::Corrupt("wire field type does not match"));
+    }
+  }
+  Ok(())
 }
 
 macro_rules! encode_fixed {
@@ -461,8 +526,7 @@ impl ForyEncode for [u8] {
 
   #[inline]
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
-    put_bytes(ctx.out, self);
-    Ok(())
+    put_bytes(ctx.out, self)
   }
 }
 
@@ -474,8 +538,7 @@ impl ForyEncode for &[u8] {
 
   #[inline]
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
-    put_bytes(ctx.out, self);
-    Ok(())
+    put_bytes(ctx.out, self)
   }
 }
 
@@ -494,8 +557,7 @@ impl ForyEncode for Uuid {
 
   #[inline]
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
-    put_bytes(ctx.out, self.as_bytes());
-    Ok(())
+    put_bytes(ctx.out, self.as_bytes())
   }
 }
 
@@ -524,8 +586,8 @@ impl ForyEncode for Timestamp {
 
 impl<'a> ForyDecode<'a> for Timestamp {
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
-    let (seconds, nanos) = ctx.reader.read_timestamp()?;
-    Timestamp::new(seconds, nanos as i32).map_err(|_| Error::Corrupt("timestamp is out of range"))
+    let (sec, nano) = ctx.reader.read_timestamp()?;
+    Timestamp::new(sec, nano as i32).map_err(|_| Error::Corrupt("timestamp is out of range"))
   }
 }
 
@@ -573,6 +635,11 @@ impl<T: ForyEncode> ForyEncode for Option<T> {
   #[inline]
   fn fory_type_id() -> u32 {
     T::fory_type_id()
+  }
+
+  #[inline]
+  fn type_id_opt() -> Option<u32> {
+    T::type_id_opt()
   }
 
   #[inline]
@@ -652,6 +719,11 @@ impl<T: ForyEncode> ForyEncode for Vec<T> {
     tid::LIST
   }
 
+  #[inline]
+  fn type_id_opt() -> Option<u32> {
+    T::type_id_opt()
+  }
+
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
     let len = u32::try_from(self.len()).map_err(|_| Error::Value("list is too long"))?;
     put_var_u32(ctx.out, len);
@@ -681,7 +753,7 @@ impl<T: ForyEncode> ForyEncode for Vec<T> {
 impl<'a, T: ForyDecode<'a>> ForyDecode<'a> for Vec<T> {
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let len = ctx.reader.read_var_u32()? as usize;
-    if len > MAX_CONTAINER_ITEMS {
+    if len > MAX_CONTAINER_ITEM {
       return Err(Error::Corrupt("list length exceeds the container limit"));
     }
     if len == 0 {
@@ -699,9 +771,20 @@ impl<'a, T: ForyDecode<'a>> ForyDecode<'a> for Vec<T> {
     if !declared {
       ctx.skip_type_info()?;
     }
-    let mut item_li = Vec::with_capacity(len);
+    let capacity = len.min(ctx.reader.remaining()).min(LIST_CAPACITY_MAX);
+    let mut item_li = Vec::with_capacity(capacity);
+    let mut unbacked = 0;
     for _ in 0..len {
+      let before = ctx.reader.position();
       item_li.push(T::decode_nullable(ctx, has_null)?);
+      if ctx.reader.position() == before {
+        unbacked += 1;
+        if unbacked > MAX_UNBACKED_ITEM {
+          return Err(Error::Corrupt("list items consume no wire bytes"));
+        }
+      } else {
+        unbacked = 0;
+      }
     }
     Ok(item_li)
   }
@@ -714,7 +797,7 @@ impl<K: ForyEncode, V: ForyEncode> ForyEncode for BTreeMap<K, V> {
   }
 
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
-    encode_map_body(ctx, self.iter())
+    encode_map_body(ctx, self.len(), self.iter())
   }
 }
 
@@ -736,7 +819,7 @@ impl<K: ForyEncode, V: ForyEncode> ForyEncode for HashMap<K, V> {
   }
 
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
-    encode_map_body(ctx, self.iter())
+    encode_map_body(ctx, self.len(), self.iter())
   }
 }
 
@@ -756,6 +839,11 @@ where
 }
 
 fn put_collection_type<T: ForyEncode>(ctx: &mut EncodeContext<'_>) -> Result<()> {
+  if let Some(type_id) = T::type_id_opt()
+    && ctx.meta.has(type_id)
+  {
+    return ctx.meta.write_type_ref(ctx.out, type_id);
+  }
   let type_def =
     T::type_def_opt().ok_or(Error::Value("collection element type metadata is missing"))?;
   ctx.write_type_def(&type_def)
@@ -763,25 +851,25 @@ fn put_collection_type<T: ForyEncode>(ctx: &mut EncodeContext<'_>) -> Result<()>
 
 fn encode_map_body<'a, K: ForyEncode + 'a, V: ForyEncode + 'a>(
   ctx: &mut EncodeContext<'_>,
+  len: usize,
   iter: impl Iterator<Item = (&'a K, &'a V)>,
 ) -> Result<()> {
   if K::is_option() {
     return Err(Error::Value("map keys cannot be optional"));
   }
-  let entry_li: Vec<(&K, &V)> = iter.collect();
-  let len = u32::try_from(entry_li.len()).map_err(|_| Error::Value("map is too long"))?;
-  put_var_u32(ctx.out, len);
-  if entry_li.is_empty() {
+  let len_u32 = u32::try_from(len).map_err(|_| Error::Value("map is too long"))?;
+  put_var_u32(ctx.out, len_u32);
+  if len == 0 {
     return Ok(());
   }
   let key_declared = !K::needs_type_info();
   let value_declared = !V::needs_type_info();
   let value_nullable = V::is_option();
-  let mut index = 0usize;
-  while index < entry_li.len() {
-    let Some((key, value)) = entry_li.get(index) else {
-      return Err(Error::Value("map entry index is out of range"));
-    };
+  let mut iter = iter.peekable();
+  // Entries are streamed in stack chunks so no heap vector of references is
+  // allocated for an arbitrarily large map.
+  let mut buf: [Option<(&K, &V)>; tid::MAP_CHUNK_MAX] = [None; tid::MAP_CHUNK_MAX];
+  while let Some((key, value)) = iter.next() {
     if value_nullable && value.is_none() {
       let mut header = tid::VALUE_NULL;
       if key_declared {
@@ -792,18 +880,23 @@ fn encode_map_body<'a, K: ForyEncode + 'a, V: ForyEncode + 'a>(
         put_collection_type::<K>(ctx)?;
       }
       key.encode(ctx)?;
-      index += 1;
       continue;
     }
-    let start = index;
-    let end = (start + tid::MAP_CHUNK_MAX).min(entry_li.len());
-    while index < end {
-      if value_nullable && entry_li[index].1.is_none() {
+    let mut count = 0;
+    buf[count] = Some((key, value));
+    count += 1;
+    while count < tid::MAP_CHUNK_MAX {
+      if value_nullable && iter.peek().is_some_and(|(_, value)| value.is_none()) {
         break;
       }
-      index += 1;
+      match iter.next() {
+        Some(pair) => {
+          buf[count] = Some(pair);
+          count += 1;
+        }
+        None => break,
+      }
     }
-    let count = index - start;
     let mut header = 0u8;
     if key_declared {
       header |= tid::DECL_KEY_TYPE;
@@ -819,7 +912,7 @@ fn encode_map_body<'a, K: ForyEncode + 'a, V: ForyEncode + 'a>(
     if !value_declared {
       put_collection_type::<V>(ctx)?;
     }
-    for (key, value) in &entry_li[start..index] {
+    for (key, value) in buf[..count].iter().flatten() {
       key.encode(ctx)?;
       value.encode_nullable(ctx, false)?;
     }
@@ -836,10 +929,11 @@ where
   K: ForyDecode<'a>,
   V: ForyDecode<'a>,
 {
-  if len > MAX_CONTAINER_ITEMS {
+  if len > MAX_CONTAINER_ITEM {
     return Err(Error::Corrupt("map length exceeds the container limit"));
   }
   let mut read = 0usize;
+  let mut unbacked = 0;
   while read < len {
     let header = ctx.reader.read_u8()?;
     if header & (tid::TRACKING_REF | tid::TRACKING_VALUE_REF) != 0 {
@@ -871,13 +965,20 @@ where
       ctx.skip_type_info()?;
     }
     for _ in 0..chunk {
+      let before = ctx.reader.position();
       let key = K::decode(ctx)?;
       let value = V::decode_nullable(ctx, false)?;
       insert(key, value);
+      if ctx.reader.position() == before {
+        unbacked += 1;
+        if unbacked > MAX_UNBACKED_ITEM {
+          return Err(Error::Corrupt("map entries consume no wire bytes"));
+        }
+      } else {
+        unbacked = 0;
+      }
     }
     read += chunk;
   }
   Ok(())
 }
-
-const MAX_CONTAINER_ITEMS: usize = 1 << 24;

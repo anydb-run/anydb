@@ -6,7 +6,7 @@ use core::str;
 use crate::error::{Error, Result};
 
 /// Nanoseconds in one second, the bound of the Xlang unsigned field.
-const NANOS_PER_SECOND: u32 = 1_000_000_000;
+const NANO_PER_SEC: u32 = 1_000_000_000;
 
 /// Appends an unsigned 64-bit LEB128 value.
 ///
@@ -59,26 +59,25 @@ pub fn put_str(out: &mut Vec<u8>, value: &str) {
 }
 
 /// Appends a byte sequence with a 32-bit byte length.
-pub fn put_bytes(out: &mut Vec<u8>, value: &[u8]) {
-  put_var_u32(out, value.len() as u32);
+pub fn put_bytes(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
+  let len = u32::try_from(value.len()).map_err(|_| Error::Value("bytes are too long"))?;
+  put_var_u32(out, len);
   out.extend_from_slice(value);
+  Ok(())
 }
 
 /// Appends a Fory timestamp as seconds and nanoseconds.
-pub fn put_timestamp(out: &mut Vec<u8>, seconds: i64, subsec_nanosecond: i32) {
+pub fn put_timestamp(out: &mut Vec<u8>, sec: i64, subsec_nanosecond: i32) {
   // Xlang timestamps carry an unsigned nanosecond field. jiff keeps the
   // sub-second component signed for pre-epoch instants, so borrow one second
-  // to normalize `-500_000_000` ns into `seconds - 1` plus `500_000_000` ns.
-  let (seconds, nanos) = if subsec_nanosecond < 0 {
-    (
-      seconds - 1,
-      (NANOS_PER_SECOND as i32 + subsec_nanosecond) as u32,
-    )
+  // to normalize `-500_000_000` ns into `sec - 1` plus `500_000_000` ns.
+  let (sec, nano) = if subsec_nanosecond < 0 {
+    (sec - 1, (NANO_PER_SEC as i32 + subsec_nanosecond) as u32)
   } else {
-    (seconds, subsec_nanosecond as u32)
+    (sec, subsec_nanosecond as u32)
   };
-  out.extend_from_slice(&seconds.to_le_bytes());
-  out.extend_from_slice(&nanos.to_le_bytes());
+  out.extend_from_slice(&sec.to_le_bytes());
+  out.extend_from_slice(&nano.to_le_bytes());
 }
 
 /// A cursor over an encoded Fory payload.
@@ -238,6 +237,9 @@ impl<'a> Reader<'a> {
     let mut value = 0u32;
     for index in 0..5 {
       let byte = self.read_u8()?;
+      if index == 4 && byte > 0x0f {
+        return Err(Error::Corrupt("varuint32 overflows"));
+      }
       value |= u32::from(byte & 0x7f) << (index * 7);
       if byte & 0x80 == 0 {
         return Ok(value);
@@ -320,12 +322,12 @@ impl<'a> Reader<'a> {
 
   /// Reads a Fory timestamp as `(seconds, nanoseconds)`.
   pub fn read_timestamp(&mut self) -> Result<(i64, u32)> {
-    let seconds = self.read_i64()?;
-    let nanos = self.read_u32()?;
-    if nanos >= NANOS_PER_SECOND {
+    let sec = self.read_i64()?;
+    let nano = self.read_u32()?;
+    if nano >= NANO_PER_SEC {
       return Err(Error::Corrupt("timestamp nanoseconds are out of range"));
     }
-    Ok((seconds, nanos))
+    Ok((sec, nano))
   }
 
   /// Reads Fory's tagged signed 64-bit integer.

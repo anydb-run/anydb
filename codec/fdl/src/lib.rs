@@ -37,5 +37,5 @@ pub fn parse_checked(src: &str) -> Result<FdlFile<'_>> {
 
 /// Parses, validates and renders a `.fdl` source string as Rust code.
 pub fn to_rust(src: &str) -> Result<String> {
-  Ok(render_rust(&parse_checked(src)?))
+  render_rust(&parse_checked(src)?)
 }

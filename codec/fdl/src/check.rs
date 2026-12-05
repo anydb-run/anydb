@@ -1,12 +1,11 @@
 //! Semantic validation of a parsed schema.
 
-use anydb_int::{ExtInt, Uint32};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use smallvec::SmallVec;
 
 use crate::{
   ast::{Decl, EnumDecl, FdlFile, Field, Scalar, Span, TypeExpr},
   error::{Error, ErrorKind, Result},
+  render::{is_reserved_decl_name, is_reserved_module_name, pascal_case, rust_ident, snake_case},
 };
 
 /// Fory reserves field tags at or above this bound.
@@ -14,9 +13,10 @@ const TAG_LIMIT: i64 = 1 << 29;
 
 pub(crate) fn validate(file: &FdlFile<'_>) -> Result<()> {
   let mut checker = Checker::new(file.source());
-  checker.collect(&file.decl_li, &[])?;
-  checker.check(&file.decl_li, &[])?;
-  checker.detect_cycle()
+  checker.collect(&file.decl_li, &mut Vec::new())?;
+  checker.check(&file.decl_li, &mut Vec::new())?;
+  checker.detect_cycle()?;
+  checker.reject_union_fields(&file.decl_li, &mut Vec::new())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,7 @@ enum Color {
   Black,
 }
 
+#[derive(Clone, Copy)]
 struct Edge {
   target: u32,
   span: Span,
@@ -65,19 +66,28 @@ impl<'a> Checker<'a> {
     Error::new(kind, span, self.src)
   }
 
-  fn collect(&mut self, decl_li: &[Decl<'a>], scope: &[&'a str]) -> Result<()> {
+  fn collect(&mut self, decl_li: &[Decl<'a>], scope: &mut Vec<&'a str>) -> Result<()> {
+    let mut type_name_set: HashSet<String> = HashSet::new();
+    let mut module_name_set: HashSet<String> = HashSet::new();
     for decl in decl_li {
       let (name, kind, span, id) = match decl {
         Decl::Message(decl) => (decl.name, DeclKind::Message, decl.span, decl.id),
         Decl::Enum(decl) => (decl.name, DeclKind::Enum, decl.span, decl.id),
         Decl::Union(decl) => (decl.name, DeclKind::Union, decl.span, decl.id),
       };
+      let rust_name = rust_ident(&pascal_case(name));
+      if is_reserved_decl_name(&rust_name) {
+        return Err(self.err(ErrorKind::ReservedRustName { name: rust_name }, span));
+      }
       let path = join_path(scope, name);
-      let node = self.name_li.len() as u32;
-
-      if self.index.insert(path.clone(), node).is_some() {
+      if self.index.contains_key(&path) {
         return Err(self.err(ErrorKind::DuplicateDecl { name: path }, span));
       }
+      if !type_name_set.insert(rust_name.clone()) {
+        return Err(self.err(ErrorKind::DuplicateRustName { name: rust_name }, span));
+      }
+      let node = self.name_li.len() as u32;
+      self.index.insert(path.clone(), node);
       self.name_li.push(path);
       self.kind_li.push(kind);
       self.edge_li.push(Vec::new());
@@ -86,7 +96,10 @@ impl<'a> Checker<'a> {
       }
 
       if let Some(id) = id {
-        if Uint32::from_i128(i128::from(id.value)).is_err() {
+        if id.value == u32::MAX as i64 {
+          return Err(self.err(ErrorKind::ReservedTypeId(id.value), id.span));
+        }
+        if u32::try_from(id.value).is_err() {
           return Err(self.err(ErrorKind::TypeIdOutOfRange(id.value), id.span));
         }
         if let Some(first) = self.id_li.insert(id.value, id.span) {
@@ -101,23 +114,30 @@ impl<'a> Checker<'a> {
       }
 
       if let Decl::Message(decl) = decl {
-        let mut child_scope = scope.to_vec();
-        child_scope.push(name);
-        self.collect(&decl.decl_li, &child_scope)?;
+        let module_name = rust_ident(&snake_case(name));
+        if is_reserved_module_name(&module_name) {
+          return Err(self.err(ErrorKind::ReservedRustName { name: module_name }, span));
+        }
+        if !module_name_set.insert(module_name.clone()) {
+          return Err(self.err(ErrorKind::DuplicateRustName { name: module_name }, span));
+        }
+        scope.push(name);
+        self.collect(&decl.decl_li, scope)?;
+        scope.pop();
       }
     }
     Ok(())
   }
 
-  fn check(&mut self, decl_li: &[Decl<'a>], scope: &[&'a str]) -> Result<()> {
+  fn check(&mut self, decl_li: &[Decl<'a>], scope: &mut Vec<&'a str>) -> Result<()> {
     for decl in decl_li {
       match decl {
         Decl::Message(decl) => {
           let owner = self.index[&join_path(scope, decl.name)];
           self.check_field_li(&decl.field_li, owner)?;
-          let mut child_scope = scope.to_vec();
-          child_scope.push(decl.name);
-          self.check(&decl.decl_li, &child_scope)?;
+          scope.push(decl.name);
+          self.check(&decl.decl_li, scope)?;
+          scope.pop();
         }
         Decl::Enum(decl) => self.check_enum(decl)?,
         Decl::Union(decl) => {
@@ -140,12 +160,20 @@ impl<'a> Checker<'a> {
   fn check_field_li(&mut self, field_li: &[Field<'a>], owner: u32) -> Result<()> {
     let mut tag_li: HashMap<i64, Span> = HashMap::new();
     let mut name_li: HashSet<&'a str> = HashSet::new();
+    let mut rust_name_li: HashSet<String> = HashSet::new();
     for field in field_li {
       if !name_li.insert(field.name) {
         return Err(self.err(
           ErrorKind::DuplicateName {
             name: field.name.to_string(),
           },
+          field.name_span,
+        ));
+      }
+      let rust_name = rust_ident(&snake_case(field.name));
+      if !rust_name_li.insert(rust_name.clone()) {
+        return Err(self.err(
+          ErrorKind::DuplicateRustName { name: rust_name },
           field.name_span,
         ));
       }
@@ -179,6 +207,55 @@ impl<'a> Checker<'a> {
       }
     }
     Ok(())
+  }
+
+  /// Rejects message fields that directly hold a union, whose row wire form is
+  /// not supported yet. Run after cycle detection so cycles keep precedence.
+  fn reject_union_fields(&self, decl_li: &[Decl<'a>], scope: &mut Vec<&'a str>) -> Result<()> {
+    for decl in decl_li {
+      let Decl::Message(message) = decl else {
+        continue;
+      };
+      let owner = self.index[&join_path(scope, message.name)];
+      for field in &message.field_li {
+        self.reject_union_field(&field.ty, owner, field.name, field.type_span)?;
+      }
+      scope.push(message.name);
+      self.reject_union_fields(&message.decl_li, scope)?;
+      scope.pop();
+    }
+    Ok(())
+  }
+
+  fn reject_union_field(
+    &self,
+    ty: &TypeExpr<'a>,
+    owner: u32,
+    name: &str,
+    span: Span,
+  ) -> Result<()> {
+    match ty {
+      TypeExpr::Scalar(_) => Ok(()),
+      TypeExpr::Named(path) => {
+        if let Some(target) = self.resolve(owner, path)
+          && self.kind_li[target as usize] == DeclKind::Union
+        {
+          return Err(self.err(
+            ErrorKind::UnionFieldUnsupported {
+              name: name.to_string(),
+              union: path.to_string(),
+            },
+            span,
+          ));
+        }
+        Ok(())
+      }
+      TypeExpr::List(list) => self.reject_union_field(&list.elem, owner, name, list.elem_span),
+      TypeExpr::Map(map) => {
+        self.reject_union_field(&map.key, owner, name, map.key_span)?;
+        self.reject_union_field(&map.value, owner, name, map.value_span)
+      }
+    }
   }
 
   fn check_type(&self, ty: &TypeExpr<'a>, owner: u32, span: Span) -> Result<()> {
@@ -223,6 +300,7 @@ impl<'a> Checker<'a> {
     }
     let mut value_li: HashMap<i64, Span> = HashMap::new();
     let mut name_li: HashSet<&'a str> = HashSet::new();
+    let mut rust_name_li: HashSet<String> = HashSet::new();
     for value in &decl.value_li {
       if !name_li.insert(value.name) {
         return Err(self.err(
@@ -232,7 +310,12 @@ impl<'a> Checker<'a> {
           value.span,
         ));
       }
-      if value.value < i32::MIN as i64 || value.value > i32::MAX as i64 {
+      let rust_name = rust_ident(&pascal_case(value.name));
+      if !rust_name_li.insert(rust_name.clone()) {
+        return Err(self.err(ErrorKind::DuplicateRustName { name: rust_name }, value.span));
+      }
+      // Fory Xlang enum ordinals are non-negative `u32` values.
+      if value.value < 0 || value.value > i32::MAX as i64 {
         return Err(self.err(
           ErrorKind::EnumValueOutOfRange(value.value),
           value.value_span,
@@ -253,13 +336,15 @@ impl<'a> Checker<'a> {
 
   /// Resolves a named reference from the declaration's own path outward.
   fn resolve(&self, owner: u32, path: &str) -> Option<u32> {
-    let owner_path = &self.name_li[owner as usize];
-    let scope_li: Vec<&str> = owner_path.split('.').collect();
     if path.is_empty() {
       return None;
     }
-    for depth in (0..=scope_li.len()).rev() {
-      let mut candidate = scope_li[..depth].join(".");
+    let owner_path = &self.name_li[owner as usize];
+    let mut candidate = String::new();
+    let mut end = owner_path.len();
+    loop {
+      candidate.clear();
+      candidate.push_str(&owner_path[..end]);
       if !candidate.is_empty() {
         candidate.push('.');
       }
@@ -267,58 +352,57 @@ impl<'a> Checker<'a> {
       if let Some(&target) = self.index.get(&candidate) {
         return Some(target);
       }
+      if end == 0 {
+        return None;
+      }
+      end = owner_path[..end].rfind('.').unwrap_or(0);
     }
-    None
   }
 
   fn detect_cycle(&self) -> Result<()> {
     let mut color = vec![Color::White; self.name_li.len()];
-    let mut stack: SmallVec<[u32; 16]> = SmallVec::new();
-    for &node in &self.node_li {
-      if color[node as usize] == Color::White
-        && let Some((cycle, span)) = self.dfs(node, &mut color, &mut stack)
-      {
-        let path = cycle
-          .iter()
-          .map(|id| self.name_li[*id as usize].as_str())
-          .collect::<Vec<_>>()
-          .join(" -> ");
-        return Err(self.err(ErrorKind::ValueCycle { path }, span));
+    for &root in &self.node_li {
+      if color[root as usize] != Color::White {
+        continue;
+      }
+      color[root as usize] = Color::Gray;
+      let mut stack: Vec<(u32, usize)> = vec![(root, 0)];
+      while !stack.is_empty() {
+        let top = stack.len() - 1;
+        let (node, edge_index) = stack[top];
+        if let Some(edge) = self.edge_li[node as usize].get(edge_index).copied() {
+          stack[top].1 += 1;
+          match color[edge.target as usize] {
+            Color::White => {
+              color[edge.target as usize] = Color::Gray;
+              stack.push((edge.target, 0));
+            }
+            Color::Gray => {
+              let position = stack
+                .iter()
+                .position(|(candidate, _)| *candidate == edge.target)
+                .unwrap_or(0);
+              let mut cycle: Vec<u32> = stack[position..]
+                .iter()
+                .map(|(candidate, _)| *candidate)
+                .collect();
+              cycle.push(edge.target);
+              let path = cycle
+                .iter()
+                .map(|id| self.name_li[*id as usize].as_str())
+                .collect::<Vec<_>>()
+                .join(" -> ");
+              return Err(self.err(ErrorKind::ValueCycle { path }, edge.span));
+            }
+            Color::Black => {}
+          }
+        } else {
+          color[node as usize] = Color::Black;
+          stack.pop();
+        }
       }
     }
     Ok(())
-  }
-
-  fn dfs(
-    &self,
-    node: u32,
-    color: &mut [Color],
-    stack: &mut SmallVec<[u32; 16]>,
-  ) -> Option<(Vec<u32>, Span)> {
-    color[node as usize] = Color::Gray;
-    stack.push(node);
-
-    for edge in &self.edge_li[node as usize] {
-      match color[edge.target as usize] {
-        Color::White => {
-          if let Some(found) = self.dfs(edge.target, color, stack) {
-            return Some(found);
-          }
-        }
-        Color::Gray => {
-          if let Some(pos) = stack.iter().position(|&candidate| candidate == edge.target) {
-            let mut cycle = stack[pos..].to_vec();
-            cycle.push(edge.target);
-            return Some((cycle, edge.span));
-          }
-        }
-        Color::Black => {}
-      }
-    }
-
-    stack.pop();
-    color[node as usize] = Color::Black;
-    None
   }
 }
 

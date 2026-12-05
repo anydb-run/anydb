@@ -16,16 +16,13 @@ workspace = true
 [dependencies]
 hipstr = "0.8.2"
 ihash = "0.2.5"
-jiff = "1.1.0"
 anydb_base.workspace = true
-anydb_int.workspace = true
+anydb_fory.workspace = true
 phf = { version = "0.14.0", features = ["macros"] }
-smallvec = "1.16.6"
-sonic-rs = "0.5.12"
 thiserror = "2.0.21"
-uuid = "1.29.3"
 
 [dev-dependencies]
 ctor = "1.0.14"
+jiff = "1.1.0"
 log_init = "0.1.40"
-anydb_fory.workspace = true
+uuid = "1.29.3"

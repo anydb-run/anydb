@@ -1,7 +1,7 @@
 //! Optional compression frame with CRC32 and adaptive LZ4 selection.
 
-use crc32fast::hash as crc32;
-use lz4_flex::block::{compress, decompress};
+use anydb_base::crc32;
+use lz4_flex::block::{compress_into, decompress, get_maximum_output_size};
 
 use crate::error::{Error, Result};
 
@@ -72,11 +72,13 @@ impl Frame {
   /// Wraps `raw` in a frame with the selected codec.
   pub fn pack(raw: &[u8], codec: FrameCodec) -> Result<Vec<u8>> {
     let raw_len = Self::checked_len(raw)?;
-    if codec == FrameCodec::Lz4 {
-      let payload = compress(raw);
-      Ok(Self::frame_bytes(raw, raw_len, codec, &payload))
-    } else {
-      Ok(Self::frame_bytes(raw, raw_len, codec, raw))
+    match codec {
+      FrameCodec::None => Ok(Self::frame_bytes(raw, raw_len, FrameCodec::None, raw)),
+      FrameCodec::Lz4 => {
+        let mut out = Self::compressed_buffer(raw)?;
+        Self::fill_header(&mut out, raw, raw_len, FrameCodec::Lz4);
+        Ok(out)
+      }
     }
   }
 
@@ -86,20 +88,33 @@ impl Frame {
   pub fn pack_adaptive(raw: &[u8]) -> Result<Vec<u8>> {
     let raw_len = Self::checked_len(raw)?;
     let ambiguous = Self::is_frame(raw);
-    if raw.len() < COMPRESS_MIN && !ambiguous {
-      return Ok(raw.to_vec());
+    if raw.len() < COMPRESS_MIN {
+      return if ambiguous {
+        Ok(Self::frame_bytes(raw, raw_len, FrameCodec::None, raw))
+      } else {
+        Ok(raw.to_vec())
+      };
     }
-    let compressed = compress(raw);
-    if compressed.len() + FRAME_HEADER_LEN < raw.len() {
-      Ok(Self::frame_bytes(
-        raw,
-        raw_len,
-        FrameCodec::Lz4,
-        &compressed,
-      ))
-    } else {
+    let mut out = Self::compressed_buffer(raw)?;
+    let compressed_len = out.len() - FRAME_HEADER_LEN;
+    if compressed_len + FRAME_HEADER_LEN < raw.len() {
+      Self::fill_header(&mut out, raw, raw_len, FrameCodec::Lz4);
+      Ok(out)
+    } else if ambiguous {
       Ok(Self::frame_bytes(raw, raw_len, FrameCodec::None, raw))
+    } else {
+      Ok(raw.to_vec())
     }
+  }
+
+  /// Compresses `raw` into a buffer whose first frame header is left zeroed.
+  fn compressed_buffer(raw: &[u8]) -> Result<Vec<u8>> {
+    let max = get_maximum_output_size(raw.len());
+    let mut out = vec![0u8; FRAME_HEADER_LEN + max];
+    let written = compress_into(raw, &mut out[FRAME_HEADER_LEN..])
+      .map_err(|_| Error::Frame("lz4 compression failed"))?;
+    out.truncate(FRAME_HEADER_LEN + written);
+    Ok(out)
   }
 
   fn checked_len(raw: &[u8]) -> Result<u32> {
@@ -110,15 +125,22 @@ impl Frame {
     Ok(raw_len)
   }
 
+  fn fill_header(out: &mut [u8], raw: &[u8], raw_len: u32, codec: FrameCodec) {
+    if let Some(header) = out.get_mut(..FRAME_HEADER_LEN) {
+      header[..FRAME_MAGIC.len()].copy_from_slice(&FRAME_MAGIC);
+      header[4] = FRAME_VERSION;
+      header[5] = codec.tag();
+      header[6] = 0;
+      header[7] = 0;
+      header[8..12].copy_from_slice(&raw_len.to_le_bytes());
+      header[12..16].copy_from_slice(&crc32(raw).to_le_bytes());
+    }
+  }
+
   fn frame_bytes(raw: &[u8], raw_len: u32, codec: FrameCodec, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-    out.extend_from_slice(&FRAME_MAGIC);
-    out.push(FRAME_VERSION);
-    out.push(codec.tag());
-    out.push(0);
-    out.push(0);
-    out.extend_from_slice(&raw_len.to_le_bytes());
-    out.extend_from_slice(&crc32(raw).to_le_bytes());
+    out.resize(FRAME_HEADER_LEN, 0);
+    Self::fill_header(&mut out, raw, raw_len, codec);
     out.extend_from_slice(payload);
     out
   }

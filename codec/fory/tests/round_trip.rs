@@ -1,7 +1,7 @@
 use anydb_base::{ColId, Datum, PgNumeric, RowSlice};
 use anydb_fory::{
-  DecodeSpec, FieldDef, ForyType, MetaContext, Projection, TableCodec, TypeCatalog, TypeDef,
-  decode_payload, decode_shared, encode_payload, encode_shared,
+  DecodeSpec, FieldDef, ForyType, Projection, TableCodec, TypeCatalog, TypeDef, decode_payload,
+  decode_shared, encode_payload, encode_shared,
 };
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -125,7 +125,7 @@ fn all_scalars_round_trip() {
       (16, Datum::Timestamp(ts)),
       (17, Datum::Numeric(&num)),
       (18, Datum::Text("{\"a\":[1,2]}")),
-      (19, Datum::Bytea(b"{\"b\":true}")),
+      (19, Datum::Jsonb(b"{\"b\":true}")),
     ],
   );
 
@@ -280,7 +280,7 @@ fn metadata_hash_rejects_corruption() {
 #[test]
 fn table_codec_resolves_shared_version() {
   let schema = TypeDef::new(140, "Versioned", vec![field(0, "v", ForyType::I64, false)]).unwrap();
-  let mut context = MetaContext::new();
+  let mut context = TypeCatalog::new();
   context.insert(7, 3, schema.clone());
   let codec = context.codec(7, 3).unwrap();
   let mut row = RowSlice::new();
@@ -376,7 +376,7 @@ fn jsonb_accepts_non_utf8_bytes() {
   let schema = TypeDef::new(172, "JsonbRow", vec![field(0, "v", ForyType::Jsonb, false)]).unwrap();
   let raw = [0xff, 0x00, 0xfe];
   let mut row = RowSlice::new();
-  row.push(Datum::Bytea(&raw));
+  row.push(Datum::Jsonb(&raw));
   let catalog = TypeCatalog::new();
   let bytes = encode_shared(&row, &schema, &catalog).unwrap();
   let mut numeric_li = Vec::new();
@@ -392,7 +392,7 @@ fn jsonb_accepts_non_utf8_bytes() {
     &mut numeric_li,
   )
   .unwrap();
-  assert_eq!(decoded.get(0), Some(Datum::Bytea(&raw)));
+  assert_eq!(decoded.get(0), Some(Datum::Jsonb(&raw)));
 }
 
 #[test]

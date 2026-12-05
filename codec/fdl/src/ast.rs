@@ -48,7 +48,7 @@ impl<'a> FdlFile<'a> {
   }
 
   /// Renders this schema as a self-contained Rust model.
-  pub fn render_rust(&self) -> String {
+  pub fn render_rust(&self) -> Result<String> {
     render_rust(self)
   }
 }
@@ -275,9 +275,9 @@ pub enum TypeExpr<'a> {
   /// Named message, enum or union; normalized dotted path.
   Named(LocalHipStr<'a>),
   /// `list<T>` or a `repeated` field.
-  List(ListType<'a>),
+  List(Box<ListType<'a>>),
   /// `map<K, V>`.
-  Map(MapType<'a>),
+  Map(Box<MapType<'a>>),
 }
 
 /// Scalar types accepted by the Fory IDL grammar.
