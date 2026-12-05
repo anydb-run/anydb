@@ -8,7 +8,7 @@ use core::{cell::RefCell, cmp::Ordering, fmt, future::Future, mem::size_of, ops:
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, JsonbDoc, JsonbRef, JsonbValRef, KeyBound,
+  ColId, DatabaseId, Datum, Error, JsonbDoc, JsonbRef, JsonbValRef, KeyBound,
   LockStrength as AstLockStrength, LockStrength as StoreLockStrength, LockWait as AstLockWait,
   LockWait, Oid, OwnedDatum, RoleScope, ScopeId, SqlType, TableId, TenantId, TimeoutBudget,
 };
@@ -4518,10 +4518,10 @@ pub(crate) fn exec_diag(err: ExecError) -> Box<PgDiag> {
     // The shared error carries neutral `table` wording; PostgreSQL reports
     // the relation form with the exact object name.
     match base {
-      anydb_base::Error::UndefinedTable(name) => {
+      Error::UndefinedTable(name) => {
         return Box::new(PgErr::relation_does_not_exist(name));
       }
-      anydb_base::Error::DuplicateTable(name) => {
+      Error::DuplicateTable(name) => {
         return Box::new(PgErr::relation_already_exists(name));
       }
       _ => {}
