@@ -44,7 +44,7 @@ pub(crate) fn call<'a>(
         Some(OwnedDatum::Numeric(num)) => Ok(Datum::Numeric(ctx.alloc_numeric(num))),
         Some(OwnedDatum::Inet(net)) => Ok(Datum::Inet(net)),
         Some(OwnedDatum::Bytea(raw)) => Ok(Datum::Bytea(ctx.alloc_raw(raw.as_slice()))),
-        Some(OwnedDatum::Vector(vec)) => Ok(Datum::Vector(ctx.alloc_vector(&vec))),
+        Some(OwnedDatum::Vector(vec)) => Ok(Datum::Vector(ctx.alloc_vector_owned(vec))),
         Some(_) | None => Err(Error::InvalidArgument("unsupported array element value")),
       }
     }
@@ -155,15 +155,26 @@ pub(crate) fn call<'a>(
         return Ok(Datum::Null);
       }
       let arr = as_array(lhs)?;
+      ensure_1d(arr)?;
       let needle = arg(arg_li, 1, id)?;
+      let lbound = i64::from(arr.lbound(0).unwrap_or(1));
+      // PostgreSQL defaults the search start to the array lower bound. A start
+      // below the bound is clamped by `saturating_sub`.
       let start = match arg_li.get(2).copied() {
-        None | Some(Datum::Null) => 1_i32,
-        Some(d) => i32::try_from(as_i64(d)?).map_err(|_| Error::NumericOutOfRange("start"))?,
+        None | Some(Datum::Null) => lbound,
+        Some(d) => {
+          i64::from(i32::try_from(as_i64(d)?).map_err(|_| Error::NumericOutOfRange("start"))?)
+        }
       };
-      Ok(match arr.position(needle, start) {
-        Some(pos) => Datum::Int4(pos),
-        None => Datum::Null,
-      })
+      let start_idx = usize::try_from(start.saturating_sub(lbound).max(0)).unwrap_or(usize::MAX);
+      for index in start_idx..arr.len() {
+        if elem_equal(arr, index, needle, ctx)? {
+          let pos = i32::try_from(lbound + i64::try_from(index).unwrap_or(0))
+            .map_err(|_| Error::NumericOutOfRange("array position"))?;
+          return Ok(Datum::Int4(pos));
+        }
+      }
+      Ok(Datum::Null)
     }
     FuncId::ArrayMake => {
       let elem_ty = arg_li
@@ -303,14 +314,7 @@ pub(crate) fn call<'a>(
       let lbound = i64::from(arr.lbound(0).unwrap_or(1));
       let mut item_li = Vec::new();
       for index in 0..arr.len() {
-        let equal = match arr.get_datum(index) {
-          Some(datum) => value_equal(datum, needle, ctx)?,
-          None => {
-            let owned = arr.get_owned(index).unwrap_or(OwnedDatum::Null);
-            value_equal(owned.as_datum(), needle, ctx)?
-          }
-        };
-        if equal {
+        if elem_equal(arr, index, needle, ctx)? {
           let pos = i32::try_from(lbound + i64::try_from(index).unwrap_or(0))
             .map_err(|_| Error::NumericOutOfRange("array position"))?;
           item_li.push(OwnedDatum::Int4(pos));
@@ -340,6 +344,25 @@ pub(crate) fn call<'a>(
       build_array(ctx, arr.elem_type(), &item_li)
     }
     _ => Err(Error::InvalidArgument("not an array function")),
+  }
+}
+
+/// Compares one array element against `needle` with scalar equality rules.
+///
+/// Fixed-width elements compare zero-copy; varlen elements are decoded into an
+/// owning value first. `NULL` matches `NULL`, as `IS NOT DISTINCT FROM`.
+fn elem_equal<'a>(
+  arr: SqlArrayRef<'a>,
+  index: usize,
+  needle: Datum<'a>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<bool> {
+  match arr.get_datum(index) {
+    Some(datum) => value_equal(datum, needle, ctx),
+    None => {
+      let owned = arr.get_owned(index).unwrap_or(OwnedDatum::Null);
+      value_equal(owned.as_datum(), needle, ctx)
+    }
   }
 }
 
