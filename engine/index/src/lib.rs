@@ -2,10 +2,12 @@
 //! backfill.
 //!
 //! Keys are emitted in the exact shape TiKV 9 `IndexScanExecutor` expects:
-//! `t{phys_id}_i{index_id}{scope?}{key columns}{handle?}`. Unique common
-//! handles always use `IndexValueForClusteredIndexVersion1`, `NULLS DISTINCT`
-//! demotes `NULL`-bearing keys to non-unique, and `INCLUDE` payloads stay
-//! local because TiKV cannot decode value-resident columns.
+//! `t{phys_id}_i{index_id}{scope?}{key columns}{handle?}`. Unique integer
+//! handles store raw big-endian bytes, non-unique integer handles append
+//! `[INT_TAG, encode_i64(v)]`, unique common handles use
+//! `IndexValueForClusteredIndexVersion1`, `NULLS DISTINCT` demotes
+//! `NULL`-bearing keys to non-unique, and `INCLUDE` payloads stay local
+//! because TiKV cannot decode value-resident columns.
 
 mod error;
 mod expr;
@@ -18,18 +20,23 @@ mod spec;
 pub use error::{Error, Result};
 pub use expr::{EXPR_MAGIC, EXPR_VERSION, ExprPlan, compile_expr, encode_expr};
 pub use hnsw::{
-  ADJACENCY_TAG, DeltaQueue, Hnsw, KvHnsw, KvHnswIndex, TOMBSTONE_TAG, UpperLayerCache, VECTOR_TAG,
+  ADJACENCY_TAG, DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, DELTA_TAG,
+  DeltaQueue, Hnsw, KvHnsw, KvHnswIndex, META_TAG, TOMBSTONE_TAG, UpperLayerCache, VECTOR_TAG,
   VectorMetric, decode_adjacency, decode_vector, encode_adjacency, encode_vector,
 };
 pub use key::{
-  CLUSTERED_VALUE_HEAD_LEN, DecodedKeyTail, FIRST_USER_PHYS_TABLE_ID, Handle, IndexEntry,
-  IndexKeyBuf, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_unique_value,
-  encode_key_col_into, encode_unique_value, index_key, index_key_into, index_prefix,
-  index_prefix_into, index_range, validate_layout,
+  CLUSTERED_VALUE_HEAD_LEN, DecodedKeyTail, Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf,
+  LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, MAX_OLD_ENCODED_VALUE_LEN, ScalarValue,
+  decode_index_tail, decode_unique_value, encode_key_col_into, encode_unique_value,
+  encode_value_datum, include_datum, index_key, index_key_into, index_prefix, index_prefix_into,
+  index_range, key_datum, scalar, validate_layout,
 };
 pub use online::{
   AdminCheckReport, EntryPair, KvMutation, Maintainer, admin_check_index, diff_entry_mutation_li,
   write_reorg_batch,
 };
-pub use row::Row;
-pub use spec::{DecodedIndexEntry, IndexSpec, supports_tikv_index_pushdown};
+pub use row::{Row, RowView};
+pub use spec::{
+  DecodedIndexEntry, IndexSpec, is_tikv_index_wire, supports_tikv_index_pushdown,
+  supports_tikv_index_pushdown_types,
+};

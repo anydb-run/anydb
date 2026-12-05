@@ -9,7 +9,8 @@ use anydb_index::{
   DeltaQueue, Error, Handle, Hnsw, IndexSpec, KvHnsw, KvHnswIndex, KvMutation, Maintainer, Row,
   ScalarValue, VectorMetric, admin_check_index, compile_expr, decode_adjacency,
   decode_unique_value, decode_vector, encode_adjacency, encode_expr, encode_unique_value,
-  encode_vector, supports_tikv_index_pushdown, write_reorg_batch,
+  encode_vector, is_tikv_index_wire, supports_tikv_index_pushdown,
+  supports_tikv_index_pushdown_types, write_reorg_batch,
 };
 use anydb_kv::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -46,7 +47,9 @@ fn reorg_batch_one_pc_skips_the_commit_rpc() -> TestResult {
       KvMutation::put(b"idx-a".to_vec(), b"a".to_vec()),
       KvMutation::put(b"idx-b".to_vec(), b"b".to_vec()),
     ];
-    let written = write_reorg_batch(&kv, &mutation_li, TimeoutBudget::empty()).await?;
+    let start_ts = cluster.tso_one();
+    let written =
+      write_reorg_batch(&kv, start_ts, &mutation_li, false, TimeoutBudget::empty()).await?;
     assert_eq!(written, 2);
     assert_eq!(cluster.commit_call_cnt(), 0);
     assert_eq!(cluster.prewrite_call_cnt(), 1);
@@ -127,11 +130,13 @@ fn unique_null_distinct_with_include_preserves_payload() -> TestResult {
 }
 
 #[test]
-fn handle_int_with_leading_msb_03_roundtrips() -> TestResult {
-  let raw = 0x0300_0000_0000_0001_u64 ^ (1_u64 << 63);
-  let value = raw as i64;
+fn handle_int_roundtrips_native_big_endian_and_avoids_clustered_header() -> TestResult {
+  // These eight bytes start with the clustered v1 prefix `[0, 125, 1, 127]`;
+  // TiKV still decodes them as a raw `IntHandle` because the payload is only
+  // eight bytes long.
+  let value = i64::from_be_bytes([0x00, 0x7d, 0x01, 0x7f, 0x11, 0x22, 0x33, 0x44]);
   let encoded = encode_unique_value(&Handle::Int(value))?;
-  assert_eq!(encoded.first(), Some(&0x03));
+  assert_eq!(encoded, value.to_be_bytes());
   assert_eq!(decode_unique_value(&encoded)?, Handle::Int(value));
 
   let spec = unique_spec(false);
@@ -403,7 +408,9 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
       }
     }
     assert_eq!(mutation_li.len(), row_li.len());
-    let written = write_reorg_batch(&kv, &mutation_li, TimeoutBudget::empty()).await?;
+    let start_ts = cluster.tso_one();
+    let written =
+      write_reorg_batch(&kv, start_ts, &mutation_li, false, TimeoutBudget::empty()).await?;
     assert_eq!(written, row_li.len());
 
     let range = spec.range()?;
@@ -436,11 +443,12 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
 
     let public = spec.clone().with_state(IndexState::Public);
     assert!(Maintainer::new(&public).is_visible());
-    let insert_li = Maintainer::new(&public).on_insert(&row_li[0].0, &row_li[0].1)?;
-    assert_eq!(insert_li.len(), 1);
-    let delete_li = Maintainer::new(&public).on_delete(&row_li[0].0, &row_li[0].1)?;
-    assert_eq!(delete_li.len(), 1);
-    assert_eq!(delete_li[0].value, None);
+    let insert = Maintainer::new(&public).on_insert(&row_li[0].0, &row_li[0].1)?;
+    assert!(insert.is_some());
+    let delete = Maintainer::new(&public)
+      .on_delete(&row_li[0].0, &row_li[0].1)?
+      .ok_or(Error::CorruptEntry("missing delete mutation"))?;
+    assert_eq!(delete.value, None);
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -483,7 +491,7 @@ fn kv_hnsw_scope_isolation_vector_wire_and_delta_queue() -> TestResult {
     let mut queue = DeltaQueue::new(left);
     queue.enqueue(1);
     queue.enqueue(2);
-    assert_eq!(queue.drain_async(1).await, vec![1]);
+    assert_eq!(queue.take_batch(1), vec![1]);
     assert_eq!(queue.len(), 1);
     Ok::<(), Error>(())
   })?;
@@ -506,9 +514,9 @@ fn kv_hnsw_index_flush_and_search() -> TestResult {
     index.put_node(1, &[0.0, 0.0, 0.0, 0.0], &[2, 3]).await?;
     index.put_node(2, &[0.1, 0.0, 0.0, 0.0], &[1]).await?;
     index.put_node(3, &[9.0, 9.0, 9.0, 9.0], &[1]).await?;
-    index.enqueue(1);
-    index.enqueue(2);
-    index.enqueue(3);
+    index.enqueue(1).await?;
+    index.enqueue(2).await?;
+    index.enqueue(3).await?;
     assert_eq!(index.flush_delta(10).await?, 3);
     assert_eq!(index.delta_len(), 0);
 
@@ -643,5 +651,217 @@ fn numeric_inet_and_jsonb_keys_are_ordered_and_canonical() -> TestResult {
   let jsonb = |text: &'static [u8]| key(Datum::Jsonb(text).into_owned()).unwrap();
   assert_eq!(jsonb(b"{\"a\":1}"), jsonb(b"{\"a\":1}"));
   assert_ne!(jsonb(b"{\"a\":1}"), jsonb(b"{\"a\":2}"));
+  Ok(())
+}
+
+#[test]
+fn every_binary_and_unary_operator_roundtrips_through_the_stable_wire_code() -> TestResult {
+  use anydb_expr::UnaryOp;
+
+  let binary_li = [
+    BinaryOp::Add,
+    BinaryOp::Sub,
+    BinaryOp::Mul,
+    BinaryOp::Div,
+    BinaryOp::Mod,
+    BinaryOp::BitAnd,
+    BinaryOp::BitOr,
+    BinaryOp::BitXor,
+    BinaryOp::Shl,
+    BinaryOp::Shr,
+    BinaryOp::Concat,
+    BinaryOp::Eq,
+    BinaryOp::Ne,
+    BinaryOp::Lt,
+    BinaryOp::Le,
+    BinaryOp::Gt,
+    BinaryOp::Ge,
+    BinaryOp::Like,
+    BinaryOp::LikeInsensitive,
+    BinaryOp::SimilarTo,
+    BinaryOp::RegexMatch,
+    BinaryOp::RegexMatchInsensitive,
+  ];
+  for op in binary_li {
+    let node_li = [
+      ExprNode::Int8(1),
+      ExprNode::Int8(2),
+      ExprNode::Binary {
+        op,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    let plan = compile_expr(&encode_expr(&node_li, &[], ExprId(2))?, Vec::new())?;
+    match &plan.node_li()[2] {
+      ExprNode::Binary { op: decoded, .. } => assert_eq!(*decoded, op),
+      other => return Err(format!("unexpected node {other:?}").into()),
+    }
+  }
+  let unary_li = [
+    UnaryOp::Neg,
+    UnaryOp::Not,
+    UnaryOp::BitNot,
+    UnaryOp::Abs,
+    UnaryOp::IsNull,
+    UnaryOp::IsNotNull,
+    UnaryOp::IsTrue,
+    UnaryOp::IsFalse,
+    UnaryOp::IsUnknown,
+  ];
+  for op in unary_li {
+    let node_li = [ExprNode::Int8(1), ExprNode::Unary { op, arg: ExprId(0) }];
+    let plan = compile_expr(&encode_expr(&node_li, &[], ExprId(1))?, Vec::new())?;
+    match &plan.node_li()[1] {
+      ExprNode::Unary { op: decoded, .. } => assert_eq!(*decoded, op),
+      other => return Err(format!("unexpected node {other:?}").into()),
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn case_with_odd_branch_count_is_rejected() -> TestResult {
+  let node_li = [
+    ExprNode::Bool(true),
+    ExprNode::Int8(1),
+    ExprNode::Case {
+      when_li: 0..1,
+      default: ExprId(1),
+    },
+  ];
+  let err = compile_expr(&encode_expr(&node_li, &[ExprId(0)], ExprId(2))?, Vec::new()).err();
+  assert!(err.is_some());
+  Ok(())
+}
+
+#[test]
+fn non_unique_integer_handle_tail_carries_the_tikv_int_tag() -> TestResult {
+  let spec = IndexSpec::new(
+    TenantId::new(1),
+    1024,
+    None,
+    IndexId::new(7),
+    vec![ColId::new(1)],
+  );
+  let base = row(b"pk", 42, "x");
+  let entry = spec
+    .entry(&base, &Handle::Int(42))?
+    .ok_or("missing non-unique entry")?;
+  let tail = &entry.key[entry.key.len() - 9..];
+  assert_eq!(tail[0], 0x03);
+  assert_eq!(spec.decode(&entry)?.handle, Handle::Int(42));
+  Ok(())
+}
+
+#[test]
+fn cosine_zero_vector_does_not_poison_the_heap() -> TestResult {
+  let mut graph = Hnsw::new(VectorMetric::Cosine, 8, 16, 4);
+  graph.insert(1, vec![0.0, 0.0, 0.0])?;
+  graph.insert(2, vec![1.0, 0.0, 0.0])?;
+  graph.insert(3, vec![0.0, 1.0, 0.0])?;
+  let found = graph.search(&[1.0, 0.0, 0.0], 2, 8)?;
+  assert!(!found.is_empty());
+  assert_eq!(found.first().map(|item| item.0), Some(2));
+  Ok(())
+}
+
+#[test]
+fn backfill_batch_rejects_duplicate_and_unique_conflicts() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let duplicate_li = vec![
+      KvMutation::put(b"idx-a".to_vec(), b"a".to_vec()),
+      KvMutation::put(b"idx-a".to_vec(), b"b".to_vec()),
+    ];
+    let start_ts = cluster.tso_one();
+    assert!(
+      write_reorg_batch(&kv, start_ts, &duplicate_li, false, TimeoutBudget::empty())
+        .await
+        .is_err()
+    );
+
+    let first_li = vec![KvMutation::put(b"idx-b".to_vec(), b"b".to_vec())];
+    write_reorg_batch(&kv, start_ts, &first_li, false, TimeoutBudget::empty()).await?;
+    let second_li = vec![KvMutation::put(b"idx-b".to_vec(), b"c".to_vec())];
+    let later_ts = cluster.tso_one();
+    assert!(
+      write_reorg_batch(&kv, later_ts, &second_li, true, TimeoutBudget::empty())
+        .await
+        .is_err()
+    );
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn evicted_cache_still_serves_search_from_the_same_snapshot() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: 11,
+      scope_id: None,
+    };
+    let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 1)?;
+    for node in 0..16_u64 {
+      let offset = node as f32 * 0.01;
+      index.put_node(node, &[offset, offset], &[]).await?;
+      index.enqueue(node).await?;
+    }
+    assert_eq!(index.flush_delta(32).await?, 16);
+    let found = index.search(&[0.05, 0.05], 3, 8).await?;
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().any(|(id, _)| *id == 5));
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
+  use anydb_base::SqlType;
+  use anydb_catalog::IndexKeyAttr;
+
+  let mut meta = IndexMeta::new(IndexId::new(3), "cover", 16_384, vec![ColId::new(1)]);
+  assert!(supports_tikv_index_pushdown(&meta));
+  assert!(supports_tikv_index_pushdown_types(
+    &meta,
+    &[SqlType::Int8, SqlType::Text]
+  ));
+  assert!(is_tikv_index_wire(SqlType::Uuid));
+  // Temporal, decimal, network and container encodings stay on the local path.
+  for kind in [
+    SqlType::Date,
+    SqlType::Time,
+    SqlType::Timestamp,
+    SqlType::Numeric,
+    SqlType::Jsonb,
+    SqlType::Inet,
+    SqlType::Int128,
+    SqlType::Int4Array,
+  ] {
+    assert!(!is_tikv_index_wire(kind), "{kind:?}");
+    assert!(!supports_tikv_index_pushdown_types(&meta, &[kind]));
+  }
+
+  meta.state = IndexState::WriteOnly;
+  assert!(!supports_tikv_index_pushdown(&meta));
+  meta.state = IndexState::Public;
+  meta.key_attr_li.push(IndexKeyAttr::new("c", ""));
+  assert!(!supports_tikv_index_pushdown(&meta));
+  meta.key_attr_li.clear();
+  meta.expr_raw = Some(vec![0x58, 0x45]);
+  assert!(!supports_tikv_index_pushdown(&meta));
+  meta.expr_raw = None;
+  meta.include_col_li.push(ColId::new(2));
+  assert!(!supports_tikv_index_pushdown(&meta));
   Ok(())
 }
