@@ -111,7 +111,10 @@ pub(crate) fn decode_body<'r>(
       .remote
       .wire_type(remote_index)
       .ok_or(Error::Corrupt("wire field type is missing"))?;
-    let Some(index) = local_index else {
+    let Some((index, slot)) = local_index
+      .and_then(|index| slot_li.get(index).copied().map(|slot| (index, slot)))
+      .filter(|(_, slot)| *slot != usize::MAX)
+    else {
       skip_field(
         reader,
         wire,
@@ -122,28 +125,6 @@ pub(crate) fn decode_body<'r>(
       )?;
       continue;
     };
-    let Some(slot) = slot_li.get(index).copied() else {
-      skip_field(
-        reader,
-        wire,
-        Some(&remote_field.ty),
-        spec.catalog,
-        meta.as_deref_mut(),
-        0,
-      )?;
-      continue;
-    };
-    if slot == usize::MAX {
-      skip_field(
-        reader,
-        wire,
-        Some(&remote_field.ty),
-        spec.catalog,
-        meta.as_deref_mut(),
-        0,
-      )?;
-      continue;
-    }
     if (wire.nullable || wire.track_ref) && read_ref_flag(reader)? {
       store_datum(
         &mut out_li,
@@ -346,12 +327,8 @@ fn decode_value<'r>(
         skip_inline_struct(reader, meta, index, catalog, 0)?;
         start
       } else {
-        let type_id = match remote.base() {
-          ForyType::Struct(type_id) => *type_id,
-          _ => *type_id,
-        };
         let start = reader.position();
-        skip_struct_body(reader, type_id, catalog, 0)?;
+        skip_struct_body(reader, *type_id, catalog, 0)?;
         start
       };
       let end = reader.position();

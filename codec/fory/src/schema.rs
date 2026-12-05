@@ -281,7 +281,7 @@ impl FieldType {
   }
 
   /// Converts this wire type into the schema type model.
-  pub fn to_type(&self) -> Result<ForyType> {
+  pub(crate) fn to_type(&self) -> Result<ForyType> {
     let base = match self.id {
       tid::BOOL => ForyType::Bool,
       tid::INT8 => ForyType::I8,
@@ -520,6 +520,14 @@ impl TypeDef {
     self.snake_name_li.get(index).map_or("", String::as_str)
   }
 
+  /// Whether this definition registers by name instead of a numeric type id.
+  ///
+  /// A numeric id can still carry name-identified fields, which the wire
+  /// grammar also registers by name.
+  pub(crate) fn is_named(&self) -> bool {
+    self.type_id == u32::MAX || self.field_li.iter().any(|field| field.tag < 0)
+  }
+
   /// Appends the encoded TypeDef frame, including the eight-byte header.
   pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
     let start = out.len();
@@ -566,18 +574,17 @@ impl TypeDef {
         "field wire types do not match the field list",
       ));
     }
-    let register_by_name =
-      self.type_id == u32::MAX || self.field_li.iter().any(|field| field.tag < 0);
+    let named = self.is_named();
     let mut header =
       meta::STRUCT_FLAG | meta::COMPATIBLE_FLAG | field_count.min(meta::SMALL_FIELD_CNT) as u8;
-    if register_by_name {
+    if named {
       header |= meta::REGISTER_BY_NAME_FLAG;
     }
     out.push(header);
     if field_count >= meta::SMALL_FIELD_CNT {
       put_var_u32(out, (field_count - meta::SMALL_FIELD_CNT) as u32);
     }
-    if register_by_name {
+    if named {
       let (namespace, name) = split_type_name(&self.name)?;
       meta::put_meta_string(out, namespace)?;
       meta::put_meta_string(out, name)?;

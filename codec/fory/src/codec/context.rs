@@ -6,7 +6,7 @@ use crate::{
   meta::{MAX_DEPTH, MetaRead, MetaWrite},
   schema::TypeDef,
   type_id as tid,
-  wire::Reader,
+  wire::{Reader, read_root_header},
 };
 
 /// Writer state for one Fory stream.
@@ -41,12 +41,8 @@ impl<'a> EncodeContext<'a> {
 
   /// Writes a nested struct with its inline type metadata.
   pub fn write_struct<T: ForyEncode + ForyTypeDef>(&mut self, value: &T) -> Result<()> {
-    if self.meta.has(T::TYPE_ID) {
-      self.meta.write_type_ref(self.out, T::TYPE_ID)?;
-    } else {
-      let type_def = T::type_def()?;
-      self.meta.write_type_info(self.out, &type_def)?;
-    }
+    let type_def = T::type_def()?;
+    self.write_type_def(&type_def)?;
     value.encode(self)
   }
 
@@ -72,19 +68,13 @@ impl<'a> EncodeContext<'a> {
     }
   }
 
-  /// Writes an explicitly typed struct.
-  pub fn write_type_def(&mut self, type_def: &TypeDef) -> Result<()> {
-    self.meta.write_type_info(self.out, type_def)
-  }
-
-  /// Whether a numeric type id already has a table index.
-  pub(crate) fn has_type(&self, type_id: u32) -> bool {
-    self.meta.has(type_id)
-  }
-
-  /// Writes a reference to a previously registered type id.
-  pub(crate) fn write_type_ref(&mut self, type_id: u32) -> Result<()> {
-    self.meta.write_type_ref(self.out, type_id)
+  /// Writes one struct type header, reusing an existing table entry.
+  pub(crate) fn write_type_def(&mut self, type_def: &TypeDef) -> Result<()> {
+    if self.meta.has(type_def) {
+      self.meta.write_type_ref(self.out, type_def)
+    } else {
+      self.meta.write_type_info(self.out, type_def)
+    }
   }
 
   pub(crate) fn push_bool(&mut self, value: bool) {
@@ -148,7 +138,7 @@ impl<'a> DecodeContext<'a> {
   }
 
   /// Borrows the underlying reader without creating a new cursor.
-  pub fn peek_reader(&self) -> &Reader<'a> {
+  pub(crate) fn peek_reader(&self) -> &Reader<'a> {
     &self.reader
   }
 
@@ -165,20 +155,7 @@ impl<'a> DecodeContext<'a> {
 
   /// Reads a complete root payload.
   pub fn read_root<T: ForyDecode<'a> + ForyTypeDef>(&mut self) -> Result<T> {
-    let head = self.reader.read_u8()?;
-    if head & !(tid::HEAD_XLANG | tid::HEAD_OUT_OF_BAND) != 0 {
-      return Err(Error::Corrupt("root header bitmap is invalid"));
-    }
-    if head & tid::HEAD_OUT_OF_BAND != 0 {
-      return Err(Error::Corrupt("out-of-band payloads are unsupported"));
-    }
-    let flag = self.reader.read_i8()?;
-    if flag == tid::REF_NULL {
-      return Err(Error::Corrupt("root value is null"));
-    }
-    if flag != tid::REF_NOT_NULL && flag != tid::REF_VALUE {
-      return Err(Error::Corrupt("root reference flag is invalid"));
-    }
+    read_root_header(&mut self.reader)?;
     let index = self.meta.read_type_info(&mut self.reader, self.depth)?;
     self.validate_wire(index, &T::type_def()?)?;
     let value = T::decode(self)?;
@@ -217,7 +194,7 @@ impl<'a> DecodeContext<'a> {
   }
 
   /// Consumes one inline collection element type header.
-  pub fn skip_type_info(&mut self) -> Result<()> {
+  pub(crate) fn skip_type_info(&mut self) -> Result<()> {
     self
       .meta
       .read_wire_info(&mut self.reader, self.depth)
@@ -237,6 +214,11 @@ fn validate_typedef(wire: &TypeDef, expected: &TypeDef) -> Result<()> {
       "wire type id does not match the declared type",
     ));
   }
+  if wire.type_id == u32::MAX && wire.name != expected.name {
+    return Err(Error::Corrupt(
+      "wire type name does not match the declared type",
+    ));
+  }
   if wire.field_li.len() != expected.field_li.len() {
     return Err(Error::Corrupt(
       "wire field count does not match the declared type",
@@ -248,6 +230,12 @@ fn validate_typedef(wire: &TypeDef, expected: &TypeDef) -> Result<()> {
     ))?;
     if local.tag != remote.tag {
       return Err(Error::Corrupt("wire field tag order does not match"));
+    }
+    if local.nullable != remote.nullable {
+      return Err(Error::Corrupt("wire field nullability does not match"));
+    }
+    if local.tag < 0 && wire.snake_name(index) != expected.snake_name(index) {
+      return Err(Error::Corrupt("wire field name does not match"));
     }
     let remote_wire = wire
       .wire_type(index)

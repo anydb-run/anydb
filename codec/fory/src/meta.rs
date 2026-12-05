@@ -234,11 +234,20 @@ enum TypeKey {
 
 impl TypeKey {
   fn of(type_def: &TypeDef) -> Self {
-    if type_def.type_id == u32::MAX {
+    if type_def.is_named() {
       Self::Name(type_def.name.clone())
     } else {
       Self::Id(type_def.type_id)
     }
+  }
+}
+
+/// Wire marker written before a struct value.
+fn struct_marker(type_def: &TypeDef) -> u8 {
+  if type_def.is_named() {
+    tid::NAMED_COMPATIBLE_STRUCT as u8
+  } else {
+    tid::COMPATIBLE_STRUCT as u8
   }
 }
 
@@ -250,15 +259,15 @@ pub struct MetaWrite {
 }
 
 impl MetaWrite {
-  /// Whether a numeric type id already has a table index.
-  pub fn has(&self, type_id: u32) -> bool {
-    type_id != u32::MAX && self.index_map.contains_key(&TypeKey::Id(type_id))
+  /// Whether this definition already has a table index.
+  pub fn has(&self, type_def: &TypeDef) -> bool {
+    self.index_map.contains_key(&TypeKey::of(type_def))
   }
 
   /// Writes a struct type header, inlining the TypeDef on first use.
   pub fn write_type_info(&mut self, out: &mut Vec<u8>, type_def: &TypeDef) -> Result<()> {
     let key = TypeKey::of(type_def);
-    out.push(tid::COMPATIBLE_STRUCT as u8);
+    out.push(struct_marker(type_def));
     if let Some(&index) = self.index_map.get(&key) {
       put_var_u32(out, (index << 1) | 1);
       return Ok(());
@@ -271,14 +280,14 @@ impl MetaWrite {
     Ok(())
   }
 
-  /// Writes a reference to a previously registered type id.
-  pub fn write_type_ref(&mut self, out: &mut Vec<u8>, type_id: u32) -> Result<()> {
+  /// Writes a reference to a previously registered definition.
+  pub(crate) fn write_type_ref(&mut self, out: &mut Vec<u8>, type_def: &TypeDef) -> Result<()> {
     let index = self
       .index_map
-      .get(&TypeKey::Id(type_id))
+      .get(&TypeKey::of(type_def))
       .copied()
-      .ok_or(Error::Schema("type id is not registered in this stream"))?;
-    out.push(tid::COMPATIBLE_STRUCT as u8);
+      .ok_or(Error::Schema("type is not registered in this stream"))?;
+    out.push(struct_marker(type_def));
     put_var_u32(out, (index << 1) | 1);
     Ok(())
   }
@@ -303,7 +312,7 @@ pub struct WireInfo {
 
 impl MetaRead {
   /// Reads a struct type header and returns its table index.
-  pub fn read_type_info(&mut self, reader: &mut Reader<'_>, depth: usize) -> Result<usize> {
+  pub(crate) fn read_type_info(&mut self, reader: &mut Reader<'_>, depth: usize) -> Result<usize> {
     let info = self.read_wire_info(reader, depth)?;
     info.type_def.ok_or(Error::UnsupportedType(info.id))
   }

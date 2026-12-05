@@ -17,6 +17,24 @@ fn field(tag: u32, name: &str, ty: ForyType, nullable: bool) -> FieldDef {
 }
 
 #[test]
+fn latin1_string_rejects_non_ascii() {
+  let mut reader = Reader::new(&[0x04, 0xff]);
+  assert!(reader.read_str().is_err());
+}
+
+#[test]
+fn latin1_string_accepts_ascii() {
+  let mut reader = Reader::new(&[0x04, b'A']);
+  assert_eq!(reader.read_str().unwrap(), "A");
+}
+
+#[test]
+fn utf8_string_accepts_multibyte() {
+  let mut reader = Reader::new(&[0x0a, 0xc3, 0xa9]);
+  assert_eq!(reader.read_str().unwrap(), "é");
+}
+
+#[test]
 fn oversized_varuint32_is_rejected() {
   let mut reader = Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x10]);
   assert!(reader.read_var_u32().is_err());

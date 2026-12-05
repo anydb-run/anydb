@@ -3,45 +3,20 @@
 
 use core::str;
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  type_id as tid,
+};
 
 /// Nanoseconds in one second, the bound of the Xlang unsigned field.
 const NANO_PER_SEC: u32 = 1_000_000_000;
 
-/// Appends an unsigned 64-bit LEB128 value.
-///
-/// Values whose top bit is set use Fory's compact nine-byte form: eight
-/// continuation bytes followed by the raw high byte.
-pub(crate) fn put_var_u64(out: &mut Vec<u8>, value: u64) {
-  if value < (1 << 63) {
-    let mut rest = value;
-    loop {
-      let byte = (rest & 0x7f) as u8;
-      rest >>= 7;
-      if rest == 0 {
-        out.push(byte);
-        return;
-      }
-      out.push(byte | 0x80);
-    }
-  }
-  for shift in (0..56).step_by(7) {
-    out.push(((value >> shift) as u8 & 0x7f) | 0x80);
-  }
-  out.push((value >> 56) as u8);
-}
-
-/// Appends an unsigned 32-bit LEB128 value.
-#[inline]
-pub(crate) fn put_var_u32(out: &mut Vec<u8>, value: u32) {
-  put_var_u64(out, u64::from(value));
-}
-
 /// Encodes an unsigned 64-bit LEB128 value into a caller buffer.
 ///
-/// Returns the number of bytes written, at most ten. This lets a caller
-/// reserve a fixed prefix, stream a body after it, and backfill the header
-/// without an intermediate allocation.
+/// Returns the number of bytes written, at most nine. Values whose top bit is
+/// set use Fory's compact nine-byte form: eight continuation bytes followed by
+/// the raw high byte. This lets a caller reserve a fixed prefix, stream a body
+/// after it, and backfill the header without an intermediate allocation.
 pub(crate) fn encode_var_u64(buf: &mut [u8; 10], value: u64) -> usize {
   if value < (1 << 63) {
     let mut rest = value;
@@ -64,18 +39,41 @@ pub(crate) fn encode_var_u64(buf: &mut [u8; 10], value: u64) -> usize {
   9
 }
 
+/// Appends an unsigned 64-bit LEB128 value.
+pub(crate) fn put_var_u64(out: &mut Vec<u8>, value: u64) {
+  let mut buf = [0u8; 10];
+  let len = encode_var_u64(&mut buf, value);
+  out.extend_from_slice(&buf[..len]);
+}
+
+/// Appends an unsigned 32-bit LEB128 value.
+#[inline]
+pub(crate) fn put_var_u32(out: &mut Vec<u8>, value: u32) {
+  put_var_u64(out, u64::from(value));
+}
+
+/// ZigZag-encodes a signed 32-bit value.
+#[inline]
+pub(crate) const fn zigzag_i32(value: i32) -> u32 {
+  ((value as u32) << 1) ^ ((value >> 31) as u32)
+}
+
+/// ZigZag-encodes a signed 64-bit value.
+#[inline]
+pub(crate) const fn zigzag_i64(value: i64) -> u64 {
+  ((value as u64) << 1) ^ ((value >> 63) as u64)
+}
+
 /// Appends a ZigZag-encoded signed 32-bit value.
 #[inline]
 pub(crate) fn put_var_i32(out: &mut Vec<u8>, value: i32) {
-  let zigzag = ((value as u32) << 1) ^ ((value >> 31) as u32);
-  put_var_u32(out, zigzag);
+  put_var_u32(out, zigzag_i32(value));
 }
 
 /// Appends a ZigZag-encoded signed 64-bit value.
 #[inline]
 pub(crate) fn put_var_i64(out: &mut Vec<u8>, value: i64) {
-  let zigzag = ((value as u64) << 1) ^ ((value >> 63) as u64);
-  put_var_u64(out, zigzag);
+  put_var_u64(out, zigzag_i64(value));
 }
 
 /// Appends a UTF-8 string with Fory's length-and-encoding header.
@@ -301,7 +299,7 @@ impl<'a> Reader<'a> {
   }
 
   /// Reads Fory's 36-bit string/collection length header.
-  pub fn read_var_u36(&mut self) -> Result<u64> {
+  pub(crate) fn read_var_u36(&mut self) -> Result<u64> {
     let mut value = 0u64;
     for index in 0..5 {
       let byte = self.read_u8()?;
@@ -320,14 +318,22 @@ impl<'a> Reader<'a> {
 
   /// Reads a Fory string and borrows its UTF-8 payload.
   ///
-  /// Latin-1 ASCII payloads are accepted because their bytes are valid UTF-8.
-  /// Non-ASCII Latin-1 and UTF-16 payloads require a text conversion that
-  /// cannot borrow, so they are rejected by the zero-copy reader.
+  /// Encoding `0` is Latin-1, which the zero-copy reader only accepts when
+  /// every byte is ASCII because ASCII is byte-identical to UTF-8. Encoding
+  /// `2` is UTF-8 and is validated directly. UTF-16 and non-ASCII Latin-1
+  /// require a text conversion that cannot borrow, so they are rejected.
   pub fn read_str(&mut self) -> Result<&'a str> {
     let header = self.read_var_u36()?;
     let len = usize::try_from(header >> 2).map_err(|_| Error::Corrupt("string is too long"))?;
     match header & 0b11 {
-      0 | 2 => {
+      0 => {
+        let raw = self.take(len)?;
+        if !raw.is_ascii() {
+          return Err(Error::Corrupt("Latin-1 string is not ASCII"));
+        }
+        str::from_utf8(raw).map_err(|_| Error::Corrupt("string is not valid UTF-8"))
+      }
+      2 => {
         let raw = self.take(len)?;
         str::from_utf8(raw).map_err(|_| Error::Corrupt("string is not valid UTF-8"))
       }
@@ -374,4 +380,26 @@ impl<'a> Reader<'a> {
     self.skip(1)?;
     self.read_u64()
   }
+}
+
+/// Reads and validates the root payload header shared by every stream.
+///
+/// The header is one bitmap byte followed by the root reference flag. Only an
+/// Xlang, non-out-of-band, non-null root value is accepted.
+pub(crate) fn read_root_header(reader: &mut Reader<'_>) -> Result<()> {
+  let head = reader.read_u8()?;
+  if head & !(tid::HEAD_XLANG | tid::HEAD_OUT_OF_BAND) != 0 {
+    return Err(Error::Corrupt("root header bitmap is invalid"));
+  }
+  if head & tid::HEAD_OUT_OF_BAND != 0 {
+    return Err(Error::Corrupt("out-of-band payloads are unsupported"));
+  }
+  let flag = reader.read_i8()?;
+  if flag == tid::REF_NULL {
+    return Err(Error::Corrupt("root value is null"));
+  }
+  if flag != tid::REF_NOT_NULL && flag != tid::REF_VALUE {
+    return Err(Error::Corrupt("root reference flag is invalid"));
+  }
+  Ok(())
 }
