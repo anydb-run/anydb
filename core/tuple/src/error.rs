@@ -5,7 +5,7 @@ use core::result;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].
-pub type Result<T> = result::Result<T, Error>;
+pub(crate) type Result<T> = result::Result<T, Error>;
 
 /// A violation of a TiKV wire format or a vector kernel contract.
 #[derive(Debug, Error)]

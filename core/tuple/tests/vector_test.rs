@@ -20,7 +20,7 @@ fn layout_matches_tikv() -> TestResult {
   let mut cursor = encoded.as_slice();
   let decoded = VectorFloat32Ref::decode(&mut cursor)?;
   assert_eq!(decoded.dim(), 2);
-  assert_eq!(decoded.as_raw(), vector.as_ref().as_raw());
+  assert_eq!(decoded.as_raw(), &encoded[4..]);
   assert!(cursor.is_empty());
 
   let empty_raw: &[u8] = &[];
@@ -46,20 +46,15 @@ fn rejects_non_finite_on_decode() {
   let mut raw = vec![1, 0, 0, 0];
   raw.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
   assert!(VectorFloat32Ref::decode(&mut raw.as_slice()).is_err());
-
-  assert!(VectorFloat32Ref::new(&[1, 2, 3]).is_err());
 }
 
 #[test]
 fn distance_kernel_matches_tikv() -> TestResult {
-  let left = VectorFloat32::from_f32(&[1.0, 2.0])?;
-  let right = VectorFloat32::from_f32(&[4.0, 6.0])?;
-  let left = left.as_ref();
-  let right = right.as_ref();
+  let left = VectorFloat32Ref::from_f32(&[1.0, 2.0])?;
+  let right = VectorFloat32Ref::from_f32(&[4.0, 6.0])?;
 
   assert_eq!(left.l1_distance(right)?, 7.0);
   assert_eq!(left.l2_distance(right)?, 5.0);
-  assert_eq!(left.l2_squared_distance(right)?, 25.0);
   assert_eq!(left.inner_product(right)?, 16.0);
   assert_eq!(left.negative_inner_product(right)?, -16.0);
   assert!((left.l2_norm() - 5.0_f64.sqrt()).abs() < f64::EPSILON);
@@ -69,13 +64,13 @@ fn distance_kernel_matches_tikv() -> TestResult {
 
 #[test]
 fn cosine_distance_and_zero_vector() -> TestResult {
-  let x = VectorFloat32::from_f32(&[1.0, 0.0])?;
-  let y = VectorFloat32::from_f32(&[0.0, 1.0])?;
-  assert_eq!(x.as_ref().cosine_distance(y.as_ref())?, 1.0);
+  let x = VectorFloat32Ref::from_f32(&[1.0, 0.0])?;
+  let y = VectorFloat32Ref::from_f32(&[0.0, 1.0])?;
+  assert_eq!(x.cosine_distance(y)?, 1.0);
 
-  let zero = VectorFloat32::from_f32(&[0.0, 0.0])?;
-  assert!(x.as_ref().cosine_distance(zero.as_ref())?.is_nan());
-  assert!(zero.as_ref().cosine_distance(zero.as_ref())?.is_nan());
+  let zero = VectorFloat32Ref::from_f32(&[0.0, 0.0])?;
+  assert!(x.cosine_distance(zero)?.is_nan());
+  assert!(zero.cosine_distance(zero)?.is_nan());
   Ok(())
 }
 
@@ -91,10 +86,10 @@ fn vector_decode_keeps_the_cursor_on_failure() {
 
 #[test]
 fn dimension_mismatch_is_rejected() -> TestResult {
-  let left = VectorFloat32::from_f32(&[1.0])?;
-  let right = VectorFloat32::from_f32(&[1.0, 2.0])?;
+  let left = VectorFloat32Ref::from_f32(&[1.0])?;
+  let right = VectorFloat32Ref::from_f32(&[1.0, 2.0])?;
   assert!(matches!(
-    left.as_ref().l2_distance(right.as_ref()),
+    left.l2_distance(right),
     Err(Error::VectorDimMismatch { left: 1, right: 2 })
   ));
   Ok(())

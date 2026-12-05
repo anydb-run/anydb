@@ -70,8 +70,10 @@ fn my_time_matches_tikv_packed_u64() -> TestResult {
     second: 0,
     micro: 0,
   };
-  assert_eq!(time.pack(), 0x19A5_8400_0000_0000);
-  assert_eq!(MyTime::unpack(time.pack()), time);
+  let mut raw = Vec::new();
+  encode_my_time(time, &mut raw);
+  assert_eq!(raw, 0x19A5_8400_0000_0000_u64.to_le_bytes());
+  assert_eq!(decode_my_time(&raw)?, time);
 
   let stamped = MyTime {
     year: 2023,
@@ -82,11 +84,9 @@ fn my_time_matches_tikv_packed_u64() -> TestResult {
     second: 20,
     micro: 123_456,
   };
-  assert_eq!(stamped.pack(), 0x19B1_9D63_5401_E240);
-  assert_eq!(MyTime::unpack(stamped.pack()), stamped);
-
   let mut raw = Vec::new();
   encode_my_time(stamped, &mut raw);
+  assert_eq!(raw, 0x19B1_9D63_5401_E240_u64.to_le_bytes());
   assert_eq!(raw.len(), 8);
   assert_eq!(decode_my_time(&raw)?, stamped);
   Ok(())
@@ -94,11 +94,10 @@ fn my_time_matches_tikv_packed_u64() -> TestResult {
 
 #[test]
 fn my_time_zero_is_the_empty_payload() -> TestResult {
-  assert_eq!(MyTime::ZERO.pack(), 0);
-  assert_eq!(MyTime::unpack(0), MyTime::ZERO);
+  let zero = MyTime::default();
   let mut raw = Vec::new();
-  encode_my_time(MyTime::ZERO, &mut raw);
+  encode_my_time(zero, &mut raw);
   assert_eq!(raw, [0x00]);
-  assert_eq!(decode_my_time(&raw)?, MyTime::ZERO);
+  assert_eq!(decode_my_time(&raw)?, zero);
   Ok(())
 }

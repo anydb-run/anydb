@@ -311,24 +311,12 @@ const KEY_NAN: u8 = 0x05;
 /// digits. Negative bodies are bitwise complemented so larger magnitudes sort
 /// first while equal values (`1.5` and `1.50`) share one key.
 pub fn encode_numeric_key(value: &SqlDecimal) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + 8 + I128_DIGIT_LEN + 1);
-  if value.is_nan() {
-    out.push(KEY_NAN);
-    return out;
-  }
-  if value.is_infinite() {
-    out.push(if value.is_negative() {
-      KEY_NEG_INFINITY
-    } else {
-      KEY_INFINITY
-    });
-    return out;
-  }
-  if value.is_zero() {
-    out.push(KEY_ZERO);
-    return out;
-  }
   let (coef, scale) = match value {
+    SqlDecimal::NaN => return vec![KEY_NAN],
+    SqlDecimal::Infinity => return vec![KEY_INFINITY],
+    SqlDecimal::NegInfinity => return vec![KEY_NEG_INFINITY],
+    // Zero and negative zero share the positive zero rank.
+    _ if value.is_zero() => return vec![KEY_ZERO],
     SqlDecimal::Small(small) => (small.coef(), small.scale()),
     SqlDecimal::Big(decimal) => {
       let (coef, exp) = decimal.normalized().as_bigint_and_exponent();
@@ -342,7 +330,8 @@ pub fn encode_numeric_key(value: &SqlDecimal) -> Vec<u8> {
       let exponent = i128::try_from(digit_str.len()).unwrap_or(i128::MAX) - i128::from(exp);
       let exponent =
         i64::try_from(exponent).unwrap_or(if exponent < 0 { i64::MIN } else { i64::MAX });
-      out.reserve(9 + digit_str.len());
+      // Rank, biased exponent, digits and the trailing terminator fit exactly.
+      let mut out = Vec::with_capacity(10 + digit_str.len());
       out.push(if negative { KEY_NEGATIVE } else { KEY_POSITIVE });
       let body_start = out.len();
       out.extend_from_slice(&(exponent as u64 ^ (1_u64 << 63)).to_be_bytes());
@@ -353,10 +342,6 @@ pub fn encode_numeric_key(value: &SqlDecimal) -> Vec<u8> {
           *byte = !*byte;
         }
       }
-      return out;
-    }
-    SqlDecimal::NaN | SqlDecimal::Infinity | SqlDecimal::NegInfinity => {
-      out.push(KEY_ZERO);
       return out;
     }
   };
@@ -383,6 +368,8 @@ pub fn encode_numeric_key(value: &SqlDecimal) -> Vec<u8> {
     end -= 1;
   }
   let negative = coef < 0;
+  // Rank, biased exponent, up to 40 digits and the terminator fit exactly.
+  let mut out = Vec::with_capacity(1 + 8 + I128_DIGIT_LEN + 1);
   out.push(if negative { KEY_NEGATIVE } else { KEY_POSITIVE });
   let body_start = out.len();
   out.extend_from_slice(&(exponent as u64 ^ (1_u64 << 63)).to_be_bytes());

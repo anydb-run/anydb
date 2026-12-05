@@ -18,7 +18,7 @@ use anydb_store::{
 };
 use anydb_tuple::{
   Error as TupleError, RowChecksumSpec, RowColumn, RowV2, encode_row as encode_row_v2,
-  encode_row_with_checksum,
+  encode_row_with_checksum_stream,
 };
 use crc32fast::Hasher;
 use hio::MockRuntime;
@@ -87,8 +87,7 @@ fn row_v2_roundtrip_default_backfill_and_checksum() -> TestResult {
     (ColId::new(2), OwnedDatum::Text("beta".into())),
     (ColId::new(300), OwnedDatum::Int4(11)),
   ])?;
-  let parsed = RowV2::parse(&raw)?;
-  assert!(parsed.is_big());
+  assert_eq!(raw[1] & 0x01, 1);
   let value_li = decode_row(
     &raw,
     &[ColId::new(1), ColId::new(2), ColId::new(300)],
@@ -139,8 +138,9 @@ fn row_v2_payloads_are_tagless_and_checksum_matches_tikv() -> TestResult {
   hasher.update(b"hi");
   hasher.update(&u32::try_from(expected_vector.len())?.to_le_bytes());
   hasher.update(&expected_vector);
+  let trailer = &row[row.len() - 5..];
   assert_eq!(
-    parsed.checksum().ok_or("missing checksum")?.value,
+    u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
     hasher.finalize()
   );
   Ok(())
@@ -169,19 +169,20 @@ fn partial_projection_hashes_raw_slices_without_decoding_other_columns() -> Test
     RowColumn::new(3, Some(big_raw.as_slice())),
     RowColumn::new(4, Some(vector_raw.as_slice())),
   ];
-  let raw = encode_row_with_checksum(&col_li, RowChecksumSpec::new(0, None), |id, value, out| {
-    if id == 1 {
-      out.extend_from_slice(&42_u64.to_le_bytes());
-    } else {
-      let len = u32::try_from(value.len()).map_err(|_| TupleError::InvalidLength {
-        kind: "test column",
-        actual: value.len(),
-      })?;
-      out.extend_from_slice(&len.to_le_bytes());
-      out.extend_from_slice(value);
-    }
-    Ok(())
-  })?;
+  let raw =
+    encode_row_with_checksum_stream(&col_li, RowChecksumSpec::new(0, None), |id, value, sink| {
+      if id == 1 {
+        sink.update(&42_u64.to_le_bytes());
+      } else {
+        let len = u32::try_from(value.len()).map_err(|_| TupleError::InvalidLength {
+          kind: "test column",
+          actual: value.len(),
+        })?;
+        sink.update(&len.to_le_bytes());
+        sink.update(value);
+      }
+      Ok(())
+    })?;
   let projected = decode_row(&raw, &[ColId::new(1)], &meta)?;
   assert_eq!(projected, vec![(ColId::new(1), OwnedDatum::Int8(42))]);
   // Asking for the invalid text column still reports the corrupt payload.

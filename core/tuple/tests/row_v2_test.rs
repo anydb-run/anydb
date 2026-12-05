@@ -1,7 +1,9 @@
 //! Byte-exact row v2 vectors cross-checked against TiKV 9 golden fixtures.
 
 use anydb_base::Crc32;
-use anydb_tuple::{Error, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum};
+use anydb_tuple::{
+  Error, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum_stream,
+};
 
 type TestResult = Result<(), Error>;
 
@@ -64,7 +66,7 @@ fn encode_small_golden() -> TestResult {
   assert_eq!(encoded, expected);
 
   let row = RowV2::parse(&encoded)?;
-  assert!(!row.is_big());
+  assert_eq!(encoded[1] & 0x01, 0);
   assert!(row.is_null(33));
   assert_eq!(row.get(1)?, Some(id1.as_slice()));
   assert_eq!(row.get(3)?, Some(id3.as_slice()));
@@ -95,7 +97,7 @@ fn encode_big_golden() -> TestResult {
   assert_eq!(encoded, expected);
 
   let row = RowV2::parse(&encoded)?;
-  assert!(row.is_big());
+  assert_eq!(encoded[1] & 0x01, 1);
   assert!(row.is_null(335));
   assert_eq!(row.get(1)?, Some(id1.as_slice()));
   assert_eq!(row.get(3)?, Some(id3.as_slice()));
@@ -132,14 +134,13 @@ fn checksum_trailer_and_verification() -> TestResult {
     RowColumn::new(1, Some(&first)),
     RowColumn::new(2, Some(&second)),
   ];
-  let canonical = |_: i64, value: &[u8], out: &mut Vec<u8>| {
-    out.extend_from_slice(value);
-    Ok(())
-  };
-  let encoded = encode_row_with_checksum(
+  let encoded = encode_row_with_checksum_stream(
     &col_li,
     RowChecksumSpec::new(1, Some(0x1234_5678)),
-    canonical,
+    |_, value, sink| {
+      sink.update(value);
+      Ok(())
+    },
   )?;
   let trailer = &encoded[encoded.len() - 9..];
   assert_eq!(trailer[0], 0b1001);
@@ -157,13 +158,6 @@ fn checksum_trailer_and_verification() -> TestResult {
   );
 
   let row = RowV2::parse(&encoded)?;
-  let checksum = match row.checksum() {
-    Some(checksum) => checksum,
-    None => return Err(Error::ChecksumLength(0)),
-  };
-  assert_eq!(checksum.version, 1);
-  assert_eq!(checksum.value, expected);
-  assert_eq!(checksum.extra, Some(0x1234_5678));
   row.verify_checksum_stream(|_, value, sink| {
     sink.update(value);
     Ok(())
@@ -187,10 +181,10 @@ fn checksum_uses_ascending_canonical_value() -> TestResult {
     RowColumn::new(1, Some(&compact_one)),
   ];
   let encoded =
-    encode_row_with_checksum(&col_li, RowChecksumSpec::new(0, None), |_, value, out| {
+    encode_row_with_checksum_stream(&col_li, RowChecksumSpec::new(0, None), |_, value, sink| {
       let mut wide = [0_u8; 8];
       wide[..value.len()].copy_from_slice(value);
-      out.extend_from_slice(&u64::from_le_bytes(wide).to_le_bytes());
+      sink.update(&wide);
       Ok(())
     })?;
 
@@ -209,18 +203,16 @@ fn checksum_uses_ascending_canonical_value() -> TestResult {
 #[test]
 fn checksum_five_byte_trailer() -> TestResult {
   let value = [7_u8];
-  let encoded = encode_row_with_checksum(
+  let encoded = encode_row_with_checksum_stream(
     &[RowColumn::new(1, Some(&value))],
     RowChecksumSpec::new(0, None),
-    |_, value, out: &mut Vec<u8>| {
-      out.extend_from_slice(value);
+    |_, value, sink| {
+      sink.update(value);
       Ok(())
     },
   )?;
   let trailer = &encoded[encoded.len() - 5..];
   assert_eq!(trailer[0], 0);
-  let row = RowV2::parse(&encoded)?;
-  assert_eq!(row.checksum().map(|checksum| checksum.extra), Some(None));
   Ok(())
 }
 
