@@ -5,8 +5,6 @@ use core::{
   ops::{BitAnd, BitOr, Not},
 };
 
-use ihash::{HashSet, HashSetExt};
-
 use crate::{
   TsConfig,
   config::normalize_lexeme,
@@ -38,7 +36,7 @@ impl WeightMask {
 
   /// Builds a one-letter mask, normalizing case and falling back to `'D'`.
   #[inline]
-  pub const fn from_weight(weight: u8) -> Self {
+  pub(crate) const fn from_weight(weight: u8) -> Self {
     match weight.to_ascii_uppercase() {
       b'A' => Self::A,
       b'B' => Self::B,
@@ -55,7 +53,7 @@ impl WeightMask {
 
   /// Whether the two masks share at least one weight.
   #[inline]
-  pub const fn intersects(self, other: Self) -> bool {
+  pub(crate) const fn intersects(self, other: Self) -> bool {
     self.0 & other.0 != 0
   }
 }
@@ -171,35 +169,6 @@ impl TsQuery {
     }
   }
 
-  /// Collects every distinct exact lexeme leaf in query order.
-  pub fn lexeme_li(&self) -> Vec<&str> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    self.collect_lexeme(&mut seen, &mut out);
-    out
-  }
-
-  fn collect_lexeme<'a>(&'a self, seen: &mut HashSet<&'a str>, out: &mut Vec<&'a str>) {
-    match self {
-      Self::Lexeme(text) => {
-        if seen.insert(text) {
-          out.push(text);
-        }
-      }
-      Self::Prefix(_) => {}
-      Self::Weighted { query, .. } | Self::Not(query) => query.collect_lexeme(seen, out),
-      Self::And(inner) | Self::Or(inner) => {
-        for item in inner {
-          item.collect_lexeme(seen, out);
-        }
-      }
-      Self::Phrase { left, right, .. } => {
-        left.collect_lexeme(seen, out);
-        right.collect_lexeme(seen, out);
-      }
-    }
-  }
-
   /// Evaluates the query against a stored vector.
   pub fn matches(&self, vector: &TsVector) -> bool {
     self.matches_with_mask(vector, WeightMask::ALL)
@@ -252,11 +221,16 @@ impl TsQuery {
       Self::Lexeme(text) => vector.find(text).map_or_else(SpanSet::default, |lexeme| {
         matching_pos_span_li(lexeme, mask)
       }),
-      Self::Prefix(pref) => vector
-        .prefix_slice(pref)
-        .iter()
-        .map(|lexeme| matching_pos_span_li(lexeme, mask))
-        .fold(SpanSet::default(), or_span),
+      Self::Prefix(pref) => {
+        let pos_li = vector
+          .prefix_slice(pref)
+          .iter()
+          .flat_map(|lexeme| lexeme.pos_weight_li())
+          .filter(|(_, weight)| WeightMask::from_weight(*weight).intersects(mask))
+          .map(|(position, _)| position)
+          .collect();
+        SpanSet::from_pos(pos_li, 0, false)
+      }
       Self::Weighted { query, weight_mask } => {
         query.span_set_with_mask(vector, mask & *weight_mask)
       }
@@ -314,7 +288,7 @@ pub(crate) struct SpanSet {
 }
 
 impl SpanSet {
-  fn from_pos(mut pos_li: Vec<u16>, width: u32, negate: bool) -> Self {
+  pub(crate) fn from_pos(mut pos_li: Vec<u16>, width: u32, negate: bool) -> Self {
     sort_dedup(&mut pos_li);
     Self {
       pos_li,
@@ -475,10 +449,9 @@ pub(crate) fn phrase_span(left: SpanSet, right: SpanSet, distance: u16) -> SpanS
 /// Positions of `lexeme` whose weight matches `mask`.
 pub(crate) fn matching_pos_span_li(lexeme: &TsLexeme, mask: WeightMask) -> SpanSet {
   let pos_li = lexeme
-    .position_li()
-    .enumerate()
-    .filter(|(idx, _)| WeightMask::from_weight(lexeme.pos_weight(*idx)).intersects(mask))
-    .map(|(_, position)| position)
+    .pos_weight_li()
+    .filter(|(_, weight)| WeightMask::from_weight(*weight).intersects(mask))
+    .map(|(position, _)| position)
     .collect();
   SpanSet::from_pos(pos_li, 0, false)
 }
@@ -511,17 +484,20 @@ impl fmt::Display for TsQuery {
 }
 
 /// Pushes the ordered display tasks for one node onto `stack`.
+///
+/// Tasks are appended in output order and the appended slice is reversed in
+/// place, keeping the LIFO pop order without a per-node temporary vector.
 fn push_display_task<'a>(stack: &mut Vec<DispTask<'a>>, node: &'a TsQuery) {
-  let mut task_li = Vec::new();
+  let base = stack.len();
   match node {
-    TsQuery::Lexeme(text) => task_li.push(DispTask::Quoted(text)),
+    TsQuery::Lexeme(text) => stack.push(DispTask::Quoted(text)),
     TsQuery::Prefix(text) => {
-      task_li.push(DispTask::Quoted(text));
-      task_li.push(DispTask::Text(":*"));
+      stack.push(DispTask::Quoted(text));
+      stack.push(DispTask::Text(":*"));
     }
     TsQuery::Weighted { query, weight_mask } => {
       if weight_mask.is_empty() {
-        task_li.push(DispTask::Node(query));
+        stack.push(DispTask::Node(query));
       } else {
         let group = matches!(
           query.as_ref(),
@@ -529,32 +505,32 @@ fn push_display_task<'a>(stack: &mut Vec<DispTask<'a>>, node: &'a TsQuery) {
         );
         let needs_prefix_star = matches!(query.as_ref(), TsQuery::Prefix(_));
         if group {
-          task_li.push(DispTask::Text("("));
+          stack.push(DispTask::Text("("));
         }
-        task_li.push(DispTask::Node(query));
+        stack.push(DispTask::Node(query));
         if group {
-          task_li.push(DispTask::Text(")"));
+          stack.push(DispTask::Text(")"));
         }
         if !needs_prefix_star {
-          task_li.push(DispTask::Char(':'));
+          stack.push(DispTask::Char(':'));
         }
-        task_li.push(DispTask::Mask(*weight_mask));
+        stack.push(DispTask::Mask(*weight_mask));
       }
     }
-    TsQuery::And(item_li) => push_joined_task(&mut task_li, item_li, " & ", true),
-    TsQuery::Or(item_li) => push_joined_task(&mut task_li, item_li, " | ", false),
+    TsQuery::And(item_li) => push_joined_task(stack, item_li, " & ", true),
+    TsQuery::Or(item_li) => push_joined_task(stack, item_li, " | ", false),
     TsQuery::Not(inner) => {
-      task_li.push(DispTask::Char('!'));
+      stack.push(DispTask::Char('!'));
       let group = matches!(
         inner.as_ref(),
         TsQuery::And(_) | TsQuery::Or(_) | TsQuery::Phrase { .. }
       );
       if group {
-        task_li.push(DispTask::Text("("));
+        stack.push(DispTask::Text("("));
       }
-      task_li.push(DispTask::Node(inner));
+      stack.push(DispTask::Node(inner));
       if group {
-        task_li.push(DispTask::Text(")"));
+        stack.push(DispTask::Text(")"));
       }
     }
     TsQuery::Phrase {
@@ -564,53 +540,51 @@ fn push_display_task<'a>(stack: &mut Vec<DispTask<'a>>, node: &'a TsQuery) {
     } => {
       let wrap_left = matches!(left.as_ref(), TsQuery::And(_) | TsQuery::Or(_));
       if wrap_left {
-        task_li.push(DispTask::Text("("));
+        stack.push(DispTask::Text("("));
       }
-      task_li.push(DispTask::Node(left));
+      stack.push(DispTask::Node(left));
       if wrap_left {
-        task_li.push(DispTask::Text(")"));
+        stack.push(DispTask::Text(")"));
       }
       if *distance == 1 {
-        task_li.push(DispTask::Text(" <-> "));
+        stack.push(DispTask::Text(" <-> "));
       } else {
-        task_li.push(DispTask::Distance(*distance));
+        stack.push(DispTask::Distance(*distance));
       }
       let wrap_right = matches!(
         right.as_ref(),
         TsQuery::And(_) | TsQuery::Or(_) | TsQuery::Phrase { .. }
       );
       if wrap_right {
-        task_li.push(DispTask::Text("("));
+        stack.push(DispTask::Text("("));
       }
-      task_li.push(DispTask::Node(right));
+      stack.push(DispTask::Node(right));
       if wrap_right {
-        task_li.push(DispTask::Text(")"));
+        stack.push(DispTask::Text(")"));
       }
     }
   }
-  for task in task_li.into_iter().rev() {
-    stack.push(task);
-  }
+  stack[base..].reverse();
 }
 
 /// Pushes a joined operand list with optional wrapping of `Or` children.
 fn push_joined_task<'a>(
-  task_li: &mut Vec<DispTask<'a>>,
+  stack: &mut Vec<DispTask<'a>>,
   item_li: &'a [TsQuery],
   separator: &'static str,
   wrap_or: bool,
 ) {
   for (idx, item) in item_li.iter().enumerate() {
     if idx != 0 {
-      task_li.push(DispTask::Text(separator));
+      stack.push(DispTask::Text(separator));
     }
     let wrap = wrap_or && matches!(item, TsQuery::Or(_));
     if wrap {
-      task_li.push(DispTask::Text("("));
+      stack.push(DispTask::Text("("));
     }
-    task_li.push(DispTask::Node(item));
+    stack.push(DispTask::Node(item));
     if wrap {
-      task_li.push(DispTask::Text(")"));
+      stack.push(DispTask::Text(")"));
     }
   }
 }

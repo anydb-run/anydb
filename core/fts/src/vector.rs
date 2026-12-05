@@ -107,7 +107,7 @@ impl TsLexeme {
   /// highest priority weight per position.
   pub fn with_pos_weight_li(
     text: impl Into<LocalHipStr<'static>>,
-    pair_li: Vec<(u16, u8)>,
+    pair_li: impl IntoIterator<Item = (u16, u8)>,
   ) -> Self {
     let mut lexeme = Self {
       text: text.into(),
@@ -133,7 +133,16 @@ impl TsLexeme {
   /// Iterates over every 1-based position in ascending order.
   #[inline]
   pub fn position_li(&self) -> impl Iterator<Item = u16> + '_ {
-    self.pos_word_li.iter().map(|&word| unpack_pos(word))
+    self.pos_weight_li().map(|(position, _)| position)
+  }
+
+  /// Iterates over every `(position, weight)` pair in ascending position order.
+  #[inline]
+  pub(crate) fn pos_weight_li(&self) -> impl Iterator<Item = (u16, u8)> + '_ {
+    self
+      .pos_word_li
+      .iter()
+      .map(|&word| (unpack_pos(word), unpack_weight(word)))
   }
 
   /// Number of stored positions.
@@ -186,12 +195,12 @@ impl TsLexeme {
 ///
 /// The highest-priority weight of a position wins, matching PostgreSQL
 /// `setweight` merging.
-fn fill_pos_pair(lexeme: &mut TsLexeme, mut pair_li: Vec<(u16, u8)>) {
-  pair_li.retain(|(position, _)| *position != 0);
-  for (position, weight) in &mut pair_li {
-    *position = (*position).min(POSITION_MAX);
-    *weight = normalize_weight(*weight);
-  }
+fn fill_pos_pair(lexeme: &mut TsLexeme, pair_li: impl IntoIterator<Item = (u16, u8)>) {
+  let mut pair_li: SmallVec<[(u16, u8); 8]> = pair_li
+    .into_iter()
+    .filter(|(position, _)| *position != 0)
+    .map(|(position, weight)| (position.min(POSITION_MAX), normalize_weight(weight)))
+    .collect();
   pair_li.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
   pair_li.dedup_by_key(|pair| pair.0);
   lexeme.pos_word_li.clear();
@@ -211,14 +220,6 @@ pub struct TsVector {
 }
 
 impl TsVector {
-  /// Creates an empty vector.
-  #[inline]
-  pub const fn new() -> Self {
-    Self {
-      lexeme_li: Vec::new(),
-    }
-  }
-
   /// Tokenizes `text` under `cfg` and builds a `TsVector`.
   ///
   /// Under [`crate::TsConfig::Simple`], `mcut::CutMode::Precise` keeps canonical
@@ -254,13 +255,9 @@ impl TsVector {
       if later.text != kept.text {
         return false;
       }
-      let mut pair_li = Vec::with_capacity(kept.position_cnt() + later.position_cnt());
-      for idx in 0..kept.position_cnt() {
-        pair_li.push((unpack_pos(kept.pos_word_li[idx]), kept.pos_weight(idx)));
-      }
-      for idx in 0..later.position_cnt() {
-        pair_li.push((unpack_pos(later.pos_word_li[idx]), later.pos_weight(idx)));
-      }
+      let mut pair_li: SmallVec<[(u16, u8); 8]> = SmallVec::new();
+      pair_li.extend(kept.pos_weight_li());
+      pair_li.extend(later.pos_weight_li());
       if pair_li.is_empty() {
         // Both operands were stripped: keep the highest-priority normalized weight.
         kept.weight = normalize_weight(kept.weight).min(normalize_weight(later.weight));
@@ -287,7 +284,7 @@ impl TsVector {
       }
       let (text, next) = parse_vector_lexeme(input, index)?;
       index = next;
-      let mut pair_li = Vec::new();
+      let mut pair_li: SmallVec<[(u16, u8); 8]> = SmallVec::new();
       if raw.get(index) == Some(&b':') {
         index += 1;
         loop {
@@ -335,18 +332,6 @@ impl TsVector {
   #[inline]
   pub fn lexeme_li(&self) -> &[TsLexeme] {
     &self.lexeme_li
-  }
-
-  /// Number of distinct lexemes.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.lexeme_li.len()
-  }
-
-  /// Whether the vector has no lexeme.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.lexeme_li.is_empty()
   }
 
   /// Finds one lexeme by normalized text.
@@ -415,14 +400,9 @@ impl TsVector {
       .max()
       .unwrap_or(0);
     for lexeme in &mut other.lexeme_li {
-      let mut pair_li = Vec::with_capacity(lexeme.position_cnt());
-      for idx in 0..lexeme.position_cnt() {
-        pair_li.push((
-          unpack_pos(lexeme.pos_word_li[idx])
-            .saturating_add(shift)
-            .min(POSITION_MAX),
-          lexeme.pos_weight(idx),
-        ));
+      let mut pair_li: SmallVec<[(u16, u8); 8]> = SmallVec::with_capacity(lexeme.position_cnt());
+      for (position, weight) in lexeme.pos_weight_li() {
+        pair_li.push((position.saturating_add(shift).min(POSITION_MAX), weight));
       }
       if !pair_li.is_empty() {
         // Clamping can collapse several positions onto `POSITION_MAX`.
@@ -517,16 +497,37 @@ impl TsVector {
       let lexeme = if position_cnt == 0 {
         TsLexeme::new(LocalHipStr::from(text), SmallVec::new(), weight)
       } else {
-        let mut pair_li: Vec<(u16, u8)> = Vec::with_capacity(position_cnt);
+        let mut pos_word_li: SmallVec<[u16; 8]> = SmallVec::with_capacity(position_cnt);
+        let mut ordered = true;
+        let mut prev = 0_u16;
+        let mut best_weight = WEIGHT_DEFAULT;
         for chunk in position_raw.as_chunks::<2>().0 {
-          let packed = u16::from_be_bytes(*chunk);
-          let position = packed & PACK_POS_MASK;
+          let word = u16::from_be_bytes(*chunk);
+          let position = unpack_pos(word);
           if position == 0 {
             return Err(TsError::Corrupt("tsvector position out of range"));
           }
-          pair_li.push((position, unpack_weight(packed)));
+          ordered &= position > prev;
+          prev = position;
+          best_weight = best_weight.min(unpack_weight(word));
+          pos_word_li.push(word);
         }
-        TsLexeme::with_pos_weight_li(LocalHipStr::from(text), pair_li)
+        if ordered {
+          // The encoder stores sorted, deduplicated packed positions, so the
+          // words can be kept verbatim without a second sort.
+          TsLexeme {
+            text: LocalHipStr::from(text),
+            pos_word_li,
+            weight: best_weight,
+          }
+        } else {
+          TsLexeme::with_pos_weight_li(
+            LocalHipStr::from(text),
+            pos_word_li
+              .iter()
+              .map(|&word| (unpack_pos(word), unpack_weight(word))),
+          )
+        }
       };
       if sorted && let Some(prev) = lexeme_li.last() {
         sorted = prev.text < lexeme.text;
@@ -659,16 +660,15 @@ impl fmt::Display for TsVector {
         out.write_char(' ')?;
       }
       write_quoted(out, lexeme.text.as_str())?;
-      if !lexeme.pos_word_li.is_empty() {
+      if lexeme.position_cnt() != 0 {
         out.write_char(':')?;
-        for (offset, &word) in lexeme.pos_word_li.iter().enumerate() {
+        for (offset, (position, weight)) in lexeme.pos_weight_li().enumerate() {
           if offset != 0 {
             out.write_char(',')?;
           }
-          out.write_str(itoa.format(unpack_pos(word)))?;
-          let pos_weight = lexeme.pos_weight(offset);
-          if pos_weight != WEIGHT_DEFAULT {
-            out.write_char(char::from(pos_weight))?;
+          out.write_str(itoa.format(position))?;
+          if weight != WEIGHT_DEFAULT {
+            out.write_char(char::from(weight))?;
           }
         }
       }

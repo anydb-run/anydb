@@ -353,13 +353,22 @@ pub(crate) fn lexf_each(text: &str, cfg: TsConfig, mut emit: impl FnMut(&str, u1
   } else {
     CutMode::Search
   };
-  let lex_cfg = LexConfig {
-    lang,
-    max_form: DEFAULT_MAX_FORM,
-    mode: Mode::NormAndStem,
+  // `expand_each` always yields the normalized lowercase surface first, so the
+  // stop-word check runs on that first form instead of a separate normalization.
+  let lex_cfg = if cfg == TsConfig::Simple {
+    LexConfig {
+      lang,
+      max_form: 1,
+      mode: Mode::Norm,
+    }
+  } else {
+    LexConfig {
+      lang,
+      max_form: DEFAULT_MAX_FORM,
+      mode: Mode::NormAndStem,
+    }
   };
   let mut scratch = Scratch::new();
-  let mut surface = String::new();
   let mut parent_end = 0_usize;
   let mut position = 0_u16;
   let mut parent_skipped = false;
@@ -384,23 +393,19 @@ pub(crate) fn lexf_each(text: &str, cfg: TsConfig, mut emit: impl FnMut(&str, u1
       parent_end = tok.end;
       parent_skipped = false;
     }
-    normalize_surface_into(tok.text, &mut scratch, &mut surface);
-    if cfg == TsConfig::Simple {
-      if !surface.is_empty() {
-        emit(&surface, position);
-      }
-      continue;
-    }
-    let stopword = is_cfg_stopword(cfg, lang, &surface);
-    if is_primary && stopword {
-      parent_skipped = true;
-    }
-    // Subwords of a contraction stopword such as `don't` must not leak.
-    if stopword || parent_skipped {
-      continue;
-    }
+    let mut first = true;
+    let mut keep = true;
     expand_each(tok.text, lex_cfg, &mut scratch, |form| {
-      if !form.is_empty() {
+      if first {
+        first = false;
+        let stopword = is_cfg_stopword(cfg, lang, form);
+        if is_primary && stopword {
+          parent_skipped = true;
+        }
+        // Subwords of a contraction stopword such as `don't` must not leak.
+        keep = !(stopword || parent_skipped);
+      }
+      if keep && !form.is_empty() {
         emit(form, position);
       }
     });

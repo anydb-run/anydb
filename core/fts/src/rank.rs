@@ -100,17 +100,21 @@ fn rank_eval(
     }),
     TsQuery::Prefix(prefix) => {
       let mut matched = false;
-      let mut span = SpanSet::default();
+      let mut pos_li = Vec::new();
       let mut score = 0.0_f32;
       for lexeme in vector.prefix_slice(prefix) {
         matched |= lexeme.weight_mask().intersects(mask);
-        span = or_span(span, matching_pos_span_li(lexeme, mask));
         score = score.max(score_lexeme(lexeme, mask));
-        if collect_cover {
-          push_masked_position(lexeme, mask, cover);
+        for (position, weight) in lexeme.pos_weight_li() {
+          if WeightMask::from_weight(weight).intersects(mask) {
+            pos_li.push(position);
+            if collect_cover {
+              cover.push(position);
+            }
+          }
         }
       }
-      RankNode::new(matched, span, score)
+      RankNode::new(matched, SpanSet::from_pos(pos_li, 0, false), score)
     }
     TsQuery::Weighted { query, weight_mask } => {
       rank_eval(query, vector, mask & *weight_mask, collect_cover, cover)
@@ -119,6 +123,7 @@ fn rank_eval(
       if item_li.is_empty() {
         return RankNode::absent();
       }
+      let cover_base = cover.len();
       let mut matched = true;
       let mut span = SpanSet::default();
       let mut score = 0.0_f32;
@@ -131,6 +136,11 @@ fn rank_eval(
           and_span(span, node.span)
         };
         score += node.score;
+      }
+      if !matched {
+        // A failed conjunction must not leave its partial covers behind for an
+        // enclosing `Or` to score.
+        cover.truncate(cover_base);
       }
       RankNode::new(matched, span, score)
     }
@@ -162,10 +172,14 @@ fn rank_eval(
       right,
       distance,
     } => {
+      let cover_base = cover.len();
       let left_node = rank_eval(left, vector, mask, collect_cover, cover);
       let right_node = rank_eval(right, vector, mask, collect_cover, cover);
       let span = phrase_span(left_node.span, right_node.span, *distance);
       let matched = span.is_match();
+      if !matched {
+        cover.truncate(cover_base);
+      }
       RankNode::new(matched, span, left_node.score + right_node.score)
     }
   }
@@ -182,8 +196,7 @@ fn score_lexeme(lexeme: &TsLexeme, mask: WeightMask) -> f32 {
   }
   let mut term_freq = 0_usize;
   let mut best_weight = WEIGHT_D;
-  for (idx, _) in lexeme.position_li().enumerate() {
-    let weight = lexeme.pos_weight(idx);
+  for (_, weight) in lexeme.pos_weight_li() {
     if WeightMask::from_weight(weight).intersects(mask) {
       term_freq += 1;
       best_weight = best_weight.min(weight);
@@ -196,11 +209,12 @@ fn score_lexeme(lexeme: &TsLexeme, mask: WeightMask) -> f32 {
 }
 
 fn push_masked_position(lexeme: &TsLexeme, mask: WeightMask, out: &mut Vec<u16>) {
-  for (idx, position) in lexeme.position_li().enumerate() {
-    if WeightMask::from_weight(lexeme.pos_weight(idx)).intersects(mask) {
-      out.push(position);
-    }
-  }
+  out.extend(
+    lexeme
+      .pos_weight_li()
+      .filter(|(_, weight)| WeightMask::from_weight(*weight).intersects(mask))
+      .map(|(position, _)| position),
+  );
 }
 
 #[inline]
