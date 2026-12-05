@@ -6,7 +6,7 @@
 //! multi-region transactions may use async commit.
 
 use std::{
-  mem::take,
+  mem::{size_of, take},
   time::{Duration, Instant},
 };
 
@@ -443,6 +443,27 @@ impl TxnState {
   #[inline]
   pub fn lock_key_li(&self) -> &[Vec<u8>] {
     &self.lock_li
+  }
+
+  /// Buffered mutations pending prewrite or commit.
+  #[inline]
+  pub fn mutation_li(&self) -> &[MutationEntry] {
+    &self.buffer
+  }
+
+  /// Heap bytes retained by buffered mutations.
+  pub fn buffer_byte(&self) -> usize {
+    self
+      .buffer
+      .iter()
+      .map(|entry| entry.key.capacity().saturating_add(entry.value.capacity()))
+      .sum::<usize>()
+      .saturating_add(
+        self
+          .buffer
+          .capacity()
+          .saturating_mul(size_of::<MutationEntry>()),
+      )
   }
 
   /// Whether `key` is currently locked by this transaction.
