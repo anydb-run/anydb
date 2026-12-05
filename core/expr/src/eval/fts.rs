@@ -6,7 +6,7 @@ use anydb_fts_core::{
   plainto_tsquery, to_tsquery, to_tsvector, ts_rank, ts_rank_cd, websearch_to_tsquery,
 };
 
-use super::{EvalCtx, func_call::arg, ops::as_text};
+use super::{EvalCtx, func_call::arg, op::as_text};
 use crate::{
   error::{Error, Result},
   func::FuncId,
@@ -28,27 +28,27 @@ pub(crate) fn call<'a>(
     FuncId::ToTsvector => {
       let (cfg, text) = parse_cfg_and_text(id, arg_li)?;
       let rendered = to_tsvector(text, cfg).to_string();
-      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
     FuncId::ToTsquery => {
       let (cfg, text) = parse_cfg_and_text(id, arg_li)?;
       let rendered = to_tsquery(text, cfg)?.to_string();
-      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
     FuncId::PlaintoTsquery => {
       let (cfg, text) = parse_cfg_and_text(id, arg_li)?;
       let rendered = plainto_tsquery(text, cfg).to_string();
-      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
     FuncId::PhrasetoTsquery => {
       let (cfg, text) = parse_cfg_and_text(id, arg_li)?;
       let rendered = phraseto_tsquery(text, cfg).to_string();
-      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
     FuncId::WebsearchToTsquery => {
       let (cfg, text) = parse_cfg_and_text(id, arg_li)?;
       let rendered = websearch_to_tsquery(text, cfg).to_string();
-      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
     FuncId::TsRank | FuncId::TsRankCd => {
       check_arg_range(id, arg_li, 2, 3)?;
@@ -58,7 +58,7 @@ pub(crate) fn call<'a>(
       // does not model those weightings, so a non-zero flag is rejected rather
       // than silently ignored.
       if let Some(normalization) = arg_li.get(2).copied() {
-        let flag = super::ops::as_i64(normalization)?;
+        let flag = super::op::as_i64(normalization)?;
         if !(0..=31).contains(&flag) {
           return Err(Error::InvalidArgument(
             "ts_rank normalization must be between 0 and 31",
@@ -97,19 +97,21 @@ pub(crate) fn call<'a>(
         ));
       }
       let out = parse_or_tokenize_vector(raw, TsConfig::Auto).setweight(weight);
-      Ok(Datum::Text(ctx.alloc_text(&out.to_string())))
+      Ok(Datum::Text(ctx.alloc_text_owned(out.to_string())))
     }
     FuncId::Strip => {
       check_arg_range(id, arg_li, 1, 1)?;
       let raw = as_text(arg(arg_li, 0, id)?)?;
       let out = parse_or_tokenize_vector(raw, TsConfig::Auto).strip();
-      Ok(Datum::Text(ctx.alloc_text(&out.to_string())))
+      Ok(Datum::Text(ctx.alloc_text_owned(out.to_string())))
     }
     FuncId::TsvectorConcat => {
       check_arg_range(id, arg_li, 2, 2)?;
       let left = parse_or_tokenize_vector(as_text(arg(arg_li, 0, id)?)?, TsConfig::Auto);
       let right = parse_or_tokenize_vector(as_text(arg(arg_li, 1, id)?)?, TsConfig::Auto);
-      Ok(Datum::Text(ctx.alloc_text(&left.concat(right).to_string())))
+      Ok(Datum::Text(
+        ctx.alloc_text_owned(left.concat(right).to_string()),
+      ))
     }
     _ => Err(Error::InvalidArgument("unsupported full-text function")),
   }

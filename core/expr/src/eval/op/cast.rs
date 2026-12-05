@@ -78,7 +78,7 @@ pub(crate) fn cast_value<'a>(
         from: from.name(),
         to: to.name(),
       })?;
-      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
     SqlType::Bytea => cast_to_bytea(value, ctx),
     SqlType::Uuid => cast_to_uuid(value),
@@ -99,7 +99,7 @@ pub(crate) fn cast_value<'a>(
         });
       };
       let rendered = parse_or_tokenize_vector(raw, TsConfig::Auto).to_string();
-      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
     SqlType::TsQuery => {
       let Datum::Text(raw) = value else {
@@ -109,7 +109,7 @@ pub(crate) fn cast_value<'a>(
         });
       };
       let rendered = to_tsquery(raw, TsConfig::Auto)?.to_string();
-      Ok(Datum::Text(ctx.alloc_text(&rendered)))
+      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
     _ => Err(Error::InvalidCast {
       from: from.name(),
@@ -215,13 +215,42 @@ fn cast_to_bit<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Resul
         });
       };
       let rendered = if to == SqlType::VarBit {
-        format!("{number:b}")
+        binary_text(number)
       } else {
-        format!("{:08b}", number as u8)
+        // A fixed `bit` mask is eight bits wide; reject rather than silently
+        // truncating a value that does not fit so callers cannot lose data.
+        let byte =
+          u8::try_from(number).map_err(|_| Error::NumericOutOfRange("bit width exceeds 8 bits"))?;
+        bit_text(byte)
       };
       Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
   }
+}
+
+/// Renders one integer as a minimal two's-complement binary string.
+fn binary_text(value: i64) -> String {
+  let raw = value as u64;
+  let bit_cnt = if value < 0 {
+    64
+  } else {
+    64 - raw.leading_zeros()
+  }
+  .max(1) as usize;
+  let mut out = String::with_capacity(bit_cnt);
+  for shift in (0..bit_cnt).rev() {
+    out.push(if (raw >> shift) & 1 == 1 { '1' } else { '0' });
+  }
+  out
+}
+
+/// Renders one byte as exactly eight binary digits.
+fn bit_text(byte: u8) -> String {
+  let mut out = String::with_capacity(8);
+  for shift in (0..8).rev() {
+    out.push(if (byte >> shift) & 1 == 1 { '1' } else { '0' });
+  }
+  out
 }
 
 /// Casts to an integer target.

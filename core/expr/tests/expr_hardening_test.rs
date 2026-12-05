@@ -1,0 +1,391 @@
+//! Regressions for expression safety, dialect policy and pushdown exactness.
+
+use anydb_base::{Datum, OwnedDatum, PgInterval, SqlType};
+use anydb_expr::{
+  BinaryOp, ColumnHint, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId,
+  PushdownGuard, SchemaHint, TiKvPushdownPolicy, UnaryOp, eval_row, is_tikv_pushable,
+};
+
+fn eval_param(
+  node_li: &[ExprNode],
+  arg_li: &[ExprId],
+  root: ExprId,
+  param_li: &[Datum<'_>],
+) -> Result<OwnedDatum, Error> {
+  let ir = ExprIr::new(node_li, arg_li);
+  let ctx = EvalCtx::new(&[], param_li);
+  eval_row(&ir, root, &ctx).map(Datum::into_owned)
+}
+
+fn decode_base64(text: &'static str) -> Result<OwnedDatum, Error> {
+  let node_li = [
+    ExprNode::Text(text),
+    ExprNode::Text("base64"),
+    ExprNode::FuncCall {
+      id: FuncId::Decode,
+      arg_li: 0..2,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  eval_param(&node_li, &arg_li, ExprId(2), &[])
+}
+
+#[test]
+fn base64_rejects_bad_padding_and_trailing_bits() {
+  assert_eq!(
+    decode_base64("TQ==").expect("valid base64").as_datum(),
+    Datum::Bytea(&[0x4d])
+  );
+  // Truncated padding, data after `=`, and non-zero padding bits are invalid.
+  for bad in ["TQ=", "TQ==AAAA", "TQ=A", "TR==", "T==="] {
+    assert!(
+      matches!(decode_base64(bad), Err(Error::InvalidArgument(_))),
+      "{bad} must be rejected"
+    );
+  }
+}
+
+#[test]
+fn fill_mode_reaches_month_and_day_names() {
+  let stamp = [ExprNode::Param(0), ExprNode::Param(1)];
+  let ir_node = [
+    stamp[0].clone(),
+    stamp[1].clone(),
+    ExprNode::FuncCall {
+      id: FuncId::ToChar,
+      arg_li: 0..2,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  let padded = eval_param(
+    &ir_node,
+    &arg_li,
+    ExprId(2),
+    &[Datum::Date(18_262), Datum::Text("Month")],
+  )
+  .expect("format month");
+  assert_eq!(padded.as_datum().as_text(), Some("January  "));
+
+  let filled = eval_param(
+    &ir_node,
+    &arg_li,
+    ExprId(2),
+    &[Datum::Date(18_262), Datum::Text("FMMonth")],
+  )
+  .expect("format FMMonth");
+  assert_eq!(filled.as_datum().as_text(), Some("January"));
+
+  let day = eval_param(
+    &ir_node,
+    &arg_li,
+    ExprId(2),
+    &[Datum::Date(18_262), Datum::Text("FMDAY")],
+  )
+  .expect("format FMDAY");
+  assert_eq!(day.as_datum().as_text(), Some("WEDNESDAY"));
+}
+
+fn cast_timetz(text: &'static str) -> Result<OwnedDatum, Error> {
+  let node_li = [
+    ExprNode::Text(text),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::TimeTz,
+    },
+  ];
+  eval_param(&node_li, &[], ExprId(1), &[])
+}
+
+#[test]
+fn timetz_offset_rejects_out_of_range_and_extra_fields() {
+  assert_eq!(
+    cast_timetz("12:00:00+01:02")
+      .expect("valid timetz")
+      .as_datum(),
+    Datum::TimeTz(43_200_000_000, 3_720)
+  );
+  for bad in ["12:00:00+01:60", "12:00:00+25:00", "12:00:00+01:02:03:04"] {
+    assert!(
+      matches!(cast_timetz(bad), Err(Error::InvalidText { .. })),
+      "{bad} must be rejected"
+    );
+  }
+}
+
+#[test]
+fn bit_cast_rejects_values_above_eight_bits() {
+  let wide = [
+    ExprNode::Int8(256),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Bit,
+    },
+  ];
+  assert!(matches!(
+    eval_param(&wide, &[], ExprId(1), &[]),
+    Err(Error::NumericOutOfRange(_))
+  ));
+
+  let max = [
+    ExprNode::Int8(255),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Bit,
+    },
+  ];
+  assert_eq!(
+    eval_param(&max, &[], ExprId(1), &[])
+      .expect("eight-bit value")
+      .as_datum()
+      .as_text(),
+    Some("11111111")
+  );
+}
+
+fn extract_quarter(month: i32) -> f64 {
+  let node_li = [
+    ExprNode::Text("quarter"),
+    ExprNode::Param(0),
+    ExprNode::FuncCall {
+      id: FuncId::Extract,
+      arg_li: 0..2,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  let interval = PgInterval {
+    month,
+    day: 0,
+    micro: 0,
+  };
+  let value = eval_param(&node_li, &arg_li, ExprId(2), &[Datum::Interval(interval)])
+    .expect("extract quarter");
+  match value.as_datum() {
+    Datum::Float8(value) => value,
+    other => panic!("expected float8, got {other:?}"),
+  }
+}
+
+#[test]
+fn interval_quarter_follows_postgres_sign() {
+  assert_eq!(extract_quarter(0), 1.0);
+  assert_eq!(extract_quarter(3), 2.0);
+  assert_eq!(extract_quarter(-3), -2.0);
+  assert_eq!(extract_quarter(-2), -1.0);
+}
+
+fn pushable(
+  node_li: &[ExprNode],
+  root: ExprId,
+  hint: &SchemaHint<'_>,
+  policy: EvalPolicy,
+) -> TiKvPushdownPolicy {
+  let ir = ExprIr::from_node_li(node_li);
+  is_tikv_pushable(&ir, root, hint, policy)
+}
+
+#[test]
+fn dialect_policy_blocks_non_postgres_text_semantics() {
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  let hint = SchemaHint::new(&text_hint, &[]);
+  let concat = [
+    ExprNode::Column(0),
+    ExprNode::Text("x"),
+    ExprNode::Binary {
+      op: BinaryOp::Concat,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert!(!pushable(&concat, ExprId(2), &hint, EvalPolicy::PG).is_local());
+  assert!(pushable(&concat, ExprId(2), &hint, EvalPolicy::ORACLE).is_local());
+
+  let empty = [ExprNode::Text("")];
+  assert!(pushable(&empty, ExprId(0), &hint, EvalPolicy::ORACLE).is_local());
+  assert!(!pushable(&empty, ExprId(0), &hint, EvalPolicy::PG).is_local());
+}
+
+#[test]
+fn like_template_with_dangling_escape_stays_local() {
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  let hint = SchemaHint::new(&text_hint, &[]);
+  let like = |pattern: &'static str| {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Text(pattern),
+      ExprNode::Binary {
+        op: BinaryOp::Like,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    pushable(&node_li, ExprId(2), &hint, EvalPolicy::PG)
+  };
+  assert!(!like("abc%").is_local());
+  assert!(like("abc\\").is_local());
+  assert!(!like("abc\\\\").is_local());
+}
+
+#[test]
+fn narrow_unsigned_complement_stays_local() {
+  let narrow = [
+    ExprNode::Uint1(0),
+    ExprNode::Unary {
+      op: UnaryOp::BitNot,
+      arg: ExprId(0),
+    },
+  ];
+  let wide = [
+    ExprNode::Uint8(0),
+    ExprNode::Unary {
+      op: UnaryOp::BitNot,
+      arg: ExprId(0),
+    },
+  ];
+  let hint = SchemaHint::empty();
+  assert!(pushable(&narrow, ExprId(1), &hint, EvalPolicy::PG).is_local());
+  assert!(!pushable(&wide, ExprId(1), &hint, EvalPolicy::PG).is_local());
+}
+
+#[test]
+fn mixed_temporal_and_integer_widths_are_gated() {
+  let temporal_hint = [
+    ColumnHint::new(SqlType::Date),
+    ColumnHint::new(SqlType::Timestamp),
+  ];
+  let hint = SchemaHint::new(&temporal_hint, &[]);
+  let cross = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert!(pushable(&cross, ExprId(2), &hint, EvalPolicy::PG).is_local());
+
+  let exact_hint = [
+    ColumnHint::new(SqlType::Int4),
+    ColumnHint::new(SqlType::Float8),
+  ];
+  let exact = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert!(
+    !pushable(
+      &exact,
+      ExprId(2),
+      &SchemaHint::new(&exact_hint, &[]),
+      EvalPolicy::PG
+    )
+    .is_local()
+  );
+
+  let lossy_hint = [
+    ColumnHint::new(SqlType::Int8),
+    ColumnHint::new(SqlType::Float8),
+  ];
+  assert!(
+    pushable(
+      &exact,
+      ExprId(2),
+      &SchemaHint::new(&lossy_hint, &[]),
+      EvalPolicy::PG
+    )
+    .is_local()
+  );
+
+  let sign_hint = [
+    ColumnHint::new(SqlType::Int4),
+    ColumnHint::new(SqlType::Uint4),
+  ];
+  let mixed_sign = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert!(
+    pushable(
+      &mixed_sign,
+      ExprId(2),
+      &SchemaHint::new(&sign_hint, &[]),
+      EvalPolicy::PG
+    )
+    .is_local()
+  );
+}
+
+#[test]
+fn case_null_branch_keeps_numeric_precision() {
+  let hint_li = [ColumnHint::new(SqlType::Bool), ColumnHint::numeric(10)];
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Null,
+    ExprNode::Case {
+      when_li: 0..2,
+      default: ExprId(2),
+    },
+    ExprNode::Int4(1),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(3),
+      right: ExprId(4),
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  let ir = ExprIr::new(&node_li, &arg_li);
+  let hint = SchemaHint::new(&hint_li, &[]);
+  // Losing the column precision would clear this to `LocalOnly`.
+  assert!(!is_tikv_pushable(&ir, ExprId(5), &hint, EvalPolicy::PG).is_local());
+}
+
+#[test]
+fn numeric_negation_and_absolute_value_are_released() {
+  let hint_li = [ColumnHint::numeric(20)];
+  let hint = SchemaHint::new(&hint_li, &[]);
+  for op in [UnaryOp::Neg, UnaryOp::Abs] {
+    let node_li = [ExprNode::Column(0), ExprNode::Unary { op, arg: ExprId(0) }];
+    assert!(matches!(
+      pushable(&node_li, ExprId(1), &hint, EvalPolicy::PG),
+      TiKvPushdownPolicy::GuardPushable(guard) if guard.contains(PushdownGuard::SAFE_NUMERIC)
+    ));
+  }
+}
+
+#[test]
+fn manual_hex_and_binary_formatters_match_postgres() {
+  let hex = |value: i64| {
+    let node_li = [
+      ExprNode::Int8(value),
+      ExprNode::FuncCall {
+        id: FuncId::ToHex,
+        arg_li: 0..1,
+      },
+    ];
+    let value = eval_param(&node_li, &[ExprId(0)], ExprId(1), &[]).expect("to_hex");
+    value.as_datum().as_text().map(str::to_owned)
+  };
+  assert_eq!(hex(0).as_deref(), Some("0"));
+  assert_eq!(hex(255).as_deref(), Some("ff"));
+  assert_eq!(hex(-1).as_deref(), Some("ffffffffffffffff"));
+
+  let bits = |value: i64, to: SqlType| {
+    let node_li = [ExprNode::Int8(value), ExprNode::Cast { arg: ExprId(0), to }];
+    let value = eval_param(&node_li, &[], ExprId(1), &[]).expect("bit cast");
+    value.as_datum().as_text().map(str::to_owned)
+  };
+  assert_eq!(bits(5, SqlType::VarBit).as_deref(), Some("101"));
+  assert_eq!(bits(5, SqlType::Bit).as_deref(), Some("00000101"));
+  assert_eq!(bits(-1, SqlType::VarBit).map(|text| text.len()), Some(64));
+}

@@ -22,12 +22,7 @@ pub use cast::{
   CAST_MATRIX, CLASS_LEN, CastContext, CastKind, TypeClass, can_cast, cast_kind, type_class,
 };
 pub use effect::EvalEffect;
-pub use error::{
-  Error, Result, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DIVISION_BY_ZERO,
-  SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_INVALID_REGULAR_EXPRESSION, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-  SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_UNDEFINED_FUNCTION,
-};
+pub use error::{Error, Result};
 pub use eval::{EvalCtx, EvalPolicy, MAX_FRAME, RegexStore, cast_datum, eval_row};
 pub use func::{FUNC_BY_NAME, FuncId, FuncSig};
 pub use ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp};

@@ -318,14 +318,14 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     if let Ok(value) = i64::try_from(value) {
       return self.literal(ExprNode::Int8(value), SqlType::Int8);
     }
-    self.literal(ExprNode::Int128(value), SqlType::Int128)
+    self.literal(ExprNode::Int128(value.into()), SqlType::Int128)
   }
 
   pub(super) fn lower_uint(&mut self, value: u128) -> Result<(ExprId, ExprTy)> {
     if let Ok(value) = u64::try_from(value) {
       return self.literal(ExprNode::Uint8(value), SqlType::Uint8);
     }
-    self.literal(ExprNode::Uint128(value), SqlType::Uint128)
+    self.literal(ExprNode::Uint128(value.into()), SqlType::Uint128)
   }
 
   pub(super) fn lower_text(&mut self, value: &str) -> Result<(ExprId, ExprTy)> {

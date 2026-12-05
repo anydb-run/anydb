@@ -321,6 +321,7 @@ fn pushdown_matrix_rejects_tikv_incompatible_shapes() {
       &ExprIr::from_node_li(node_li),
       root,
       &SchemaHint::new(col_li, &[]),
+      EvalPolicy::PG,
     )
   };
   let float_hint = [ColumnHint::new(SqlType::Float8)];
@@ -381,6 +382,7 @@ fn pushdown_matrix_rejects_tikv_incompatible_shapes() {
       &ExprIr::new(&case, &case_args),
       ExprId(2),
       &SchemaHint::new(&int_hint, &[]),
+      EvalPolicy::PG
     )
     .is_local()
   );

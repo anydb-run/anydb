@@ -4,7 +4,7 @@ use anydb_base::{Datum, OwnedDatum};
 
 use super::{
   EvalCtx,
-  ops::{as_f64, as_i64, eval_binary, eval_unary},
+  op::{as_f64, as_i64, eval_binary, eval_unary},
 };
 use crate::{
   error::{Error, Result},
@@ -121,7 +121,7 @@ fn width_bucket<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
     let Datum::Array(threshold_li) = two(arg_li)? else {
       return Err(Error::TypeMismatch {
         expected: "anyarray",
-        actual: super::ops::type_name(two(arg_li)?),
+        actual: super::op::type_name(two(arg_li)?),
       });
     };
     if threshold_li.is_empty() {

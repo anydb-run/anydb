@@ -178,7 +178,7 @@ pub(crate) fn eval_binary<'a>(
       let mut joined = String::with_capacity(left_text.len() + right_text.len());
       joined.push_str(&left_text);
       joined.push_str(&right_text);
-      Ok(Datum::Text(ctx.alloc_text(&joined)))
+      Ok(Datum::Text(ctx.alloc_text_owned(joined)))
     }
     BinaryOp::Add
     | BinaryOp::Sub
@@ -225,7 +225,7 @@ pub(crate) fn concat_non_propagating<'a>(
   let mut joined = String::with_capacity(left_text.len() + right_text.len());
   joined.push_str(&left_text);
   joined.push_str(&right_text);
-  Ok(Datum::Text(ctx.alloc_text(&joined)))
+  Ok(Datum::Text(ctx.alloc_text_owned(joined)))
 }
 
 /// Whether one non-`NULL` numeric datum is exactly zero.
@@ -624,11 +624,18 @@ pub(crate) fn float_binary<'a>(
       result
     }
     _ => {
-      // PostgreSQL rejects `%` on float operands with this wording, which the
-      // fuzz suites match as an expected error.
-      return Err(Error::InvalidArgument(
-        "operator does not exist: double precision % double precision",
-      ));
+      // PostgreSQL has no modulo overload for floating point operands, so the
+      // binder's 42883 `MissingOperator` is the exact error to raise.
+      let name = if result_f32 {
+        "real"
+      } else {
+        "double precision"
+      };
+      return Err(Error::MissingOperator {
+        left: name,
+        op: "%",
+        right: name,
+      });
     }
   };
   if result_f32 {

@@ -4,7 +4,7 @@ use std::{error, time::Instant};
 
 use anydb_base::{SqlType, TimeoutBudget};
 use anydb_expr::{
-  BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
+  BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
 };
 use anydb_kv::{
   CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, KvClient, MockCluster, MockTiKvClient,
@@ -287,7 +287,7 @@ fn assert_mixed_signature(
 ) -> TestResult {
   let ir = ExprIr::new(node_li, arg_li);
   let hint = SchemaHint::new(col_hint, &[]);
-  assert!(!is_tikv_pushable(&ir, root, &hint).is_local());
+  assert!(!is_tikv_pushable(&ir, root, &hint, EvalPolicy::PG).is_local());
   let expr = compile_expr_ir(&ir, root, &hint)?;
   assert_eq!(expr.sig, sig as i32);
   Ok(())

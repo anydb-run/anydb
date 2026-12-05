@@ -187,7 +187,7 @@ pub(crate) fn accumulate_interval(out: &mut PgInterval, value: f64, unit: &str) 
   let eq = |singular: &str, plural: &str| {
     unit.eq_ignore_ascii_case(singular) || unit.eq_ignore_ascii_case(plural)
   };
-  let micros = if eq("year", "years") || eq("yr", "yrs") || unit.eq_ignore_ascii_case("y") {
+  let micro_us = if eq("year", "years") || eq("yr", "yrs") || unit.eq_ignore_ascii_case("y") {
     out.month = out
       .month
       .checked_add(round_i32(value * 12.0)?)
@@ -226,7 +226,7 @@ pub(crate) fn accumulate_interval(out: &mut PgInterval, value: f64, unit: &str) 
   };
   out.micro = out
     .micro
-    .checked_add(round_i64(micros)?)
+    .checked_add(round_i64(micro_us)?)
     .ok_or(Error::NumericOutOfRange("interval"))?;
   Ok(())
 }

@@ -92,7 +92,12 @@ fn bool_and_wide_integers_use_index_tags() {
 
   let mut plan = PlanIr::new();
   let wide = expr(&mut plan, ExprNode::Column(0), SqlType::Int128, false);
-  let value = expr(&mut plan, ExprNode::Int128(1), SqlType::Int128, false);
+  let value = expr(
+    &mut plan,
+    ExprNode::Int128((1).into()),
+    SqlType::Int128,
+    false,
+  );
   let pred = compare(&mut plan, BinaryOp::Eq, wide, value);
   let expected = literal_key_bytes(&plan.as_ref(), SqlType::Int128, value).expect("encoded");
   let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");

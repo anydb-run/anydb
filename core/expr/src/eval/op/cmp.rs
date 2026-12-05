@@ -63,8 +63,8 @@ pub(crate) fn compare_datum(left: Datum<'_>, right: Datum<'_>) -> Result<Orderin
     }
     (Datum::Interval(a), Datum::Interval(b)) => interval_key(&a).cmp(&interval_key(&b)),
     (Datum::Vector(a), Datum::Vector(b)) => compare_vector(a, b),
-    (Datum::Date(days), Datum::Timestamp(b)) => date_to_timestamp(days)?.cmp(&b),
-    (Datum::Timestamp(a), Datum::Date(days)) => a.cmp(&date_to_timestamp(days)?),
+    (Datum::Date(day_cnt), Datum::Timestamp(b)) => date_to_timestamp(day_cnt)?.cmp(&b),
+    (Datum::Timestamp(a), Datum::Date(day_cnt)) => a.cmp(&date_to_timestamp(day_cnt)?),
     (Datum::Inet(a), Datum::Inet(b)) => a.cmp(&b),
     (Datum::Numeric(a), Datum::Numeric(b)) => a.cmp(b),
     (Datum::Array(a), Datum::Array(b)) => a.cmp(&b),

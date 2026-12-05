@@ -7,9 +7,9 @@ use anydb_base::{Datum, PgInterval};
 use uuid::Uuid;
 
 use super::{
-  EvalCtx, array, fts, json, math, ops,
-  ops::{as_f64, as_i64, as_text},
-  string, time, vector,
+  EvalCtx, array, fts, json, math, op,
+  op::{as_f64, as_i64, as_text},
+  text, time, vector,
 };
 use crate::{
   error::{Error, Result},
@@ -47,103 +47,103 @@ pub(crate) fn call<'a>(
     return Ok(Datum::Null);
   }
   match id {
-    FuncId::Lower => string::lower(arg(arg_li, 0, id)?, ctx),
-    FuncId::Upper => string::upper(arg(arg_li, 0, id)?, ctx),
-    FuncId::Casefold => string::casefold(arg(arg_li, 0, id)?, ctx),
+    FuncId::Lower => text::lower(arg(arg_li, 0, id)?, ctx),
+    FuncId::Upper => text::upper(arg(arg_li, 0, id)?, ctx),
+    FuncId::Casefold => text::casefold(arg(arg_li, 0, id)?, ctx),
     FuncId::Length | FuncId::CharLength | FuncId::CharacterLength => {
-      string::char_length(arg(arg_li, 0, id)?)
+      text::char_length(arg(arg_li, 0, id)?)
     }
-    FuncId::OctetLength => string::octet_length(arg(arg_li, 0, id)?),
-    FuncId::BitLength => string::bit_length(arg(arg_li, 0, id)?),
+    FuncId::OctetLength => text::octet_length(arg(arg_li, 0, id)?),
+    FuncId::BitLength => text::bit_length(arg(arg_li, 0, id)?),
     FuncId::GetBit => bit_get(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
     FuncId::MakeInterval => make_interval(arg_li),
-    FuncId::Substr | FuncId::Substring => string::substr(
+    FuncId::Substr | FuncId::Substring => text::substr(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg_li.get(2).copied(),
     ),
-    FuncId::Position => string::position(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
-    FuncId::Strpos => string::strpos(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
-    FuncId::Replace => string::replace(
+    FuncId::Position => text::position(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Strpos => text::strpos(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Replace => text::replace(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg(arg_li, 2, id)?,
       ctx,
     ),
-    FuncId::SplitPart => string::split_part(
+    FuncId::SplitPart => text::split_part(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg(arg_li, 2, id)?,
     ),
-    FuncId::Like => string::like(
+    FuncId::Like => text::like(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg_li.get(2).copied(),
     ),
-    FuncId::LikeInsensitive => string::ilike(
+    FuncId::LikeInsensitive => text::ilike(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg_li.get(2).copied(),
     ),
-    FuncId::Concat => string::concat(arg_li, ctx),
-    FuncId::ConcatWs => string::concat_ws(arg_li, ctx),
-    FuncId::Repeat => string::repeat(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
-    FuncId::Reverse => string::reverse(arg(arg_li, 0, id)?, ctx),
-    FuncId::Left => string::left(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
-    FuncId::Right => string::right(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Concat => text::concat(arg_li, ctx),
+    FuncId::ConcatWs => text::concat_ws(arg_li, ctx),
+    FuncId::Repeat => text::repeat(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::Reverse => text::reverse(arg(arg_li, 0, id)?, ctx),
+    FuncId::Left => text::left(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Right => text::right(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
     FuncId::Btrim | FuncId::Trim => {
-      string::trim(arg(arg_li, 0, id)?, arg_li.get(1).copied(), true, true)
+      text::trim(arg(arg_li, 0, id)?, arg_li.get(1).copied(), true, true)
     }
-    FuncId::Ltrim => string::trim(arg(arg_li, 0, id)?, arg_li.get(1).copied(), true, false),
-    FuncId::Rtrim => string::trim(arg(arg_li, 0, id)?, arg_li.get(1).copied(), false, true),
-    FuncId::Lpad => string::pad(
+    FuncId::Ltrim => text::trim(arg(arg_li, 0, id)?, arg_li.get(1).copied(), true, false),
+    FuncId::Rtrim => text::trim(arg(arg_li, 0, id)?, arg_li.get(1).copied(), false, true),
+    FuncId::Lpad => text::pad(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg_li.get(2).copied(),
       true,
       ctx,
     ),
-    FuncId::Rpad => string::pad(
+    FuncId::Rpad => text::pad(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg_li.get(2).copied(),
       false,
       ctx,
     ),
-    FuncId::StartsWith => string::starts_with(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
-    FuncId::Ascii => string::ascii(arg(arg_li, 0, id)?),
-    FuncId::Chr => string::chr(arg(arg_li, 0, id)?, ctx),
-    FuncId::Format => string::format_text(arg_li, ctx),
-    FuncId::ToChar => string::to_char(arg(arg_li, 0, id)?, arg_li.get(1).copied(), ctx),
-    FuncId::ToHex => string::to_hex(arg(arg_li, 0, id)?, ctx),
-    FuncId::Decode => string::decode(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
-    FuncId::Encode => string::encode(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
-    FuncId::ConvertTo => string::convert_to(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
-    FuncId::ConvertFrom => string::convert_from(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
-    FuncId::Sha224 => string::sha224(arg(arg_li, 0, id)?, ctx),
-    FuncId::Sha256 => string::sha256(arg(arg_li, 0, id)?, ctx),
-    FuncId::Sha384 => string::sha384(arg(arg_li, 0, id)?, ctx),
-    FuncId::Sha512 => string::sha512(arg(arg_li, 0, id)?, ctx),
-    FuncId::RegexpLike => string::regexp_like(
+    FuncId::StartsWith => text::starts_with(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::Ascii => text::ascii(arg(arg_li, 0, id)?),
+    FuncId::Chr => text::chr(arg(arg_li, 0, id)?, ctx),
+    FuncId::Format => text::format_text(arg_li, ctx),
+    FuncId::ToChar => text::to_char(arg(arg_li, 0, id)?, arg_li.get(1).copied(), ctx),
+    FuncId::ToHex => text::to_hex(arg(arg_li, 0, id)?, ctx),
+    FuncId::Decode => text::decode(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::Encode => text::encode(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::ConvertTo => text::convert_to(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::ConvertFrom => text::convert_from(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::Sha224 => text::sha224(arg(arg_li, 0, id)?, ctx),
+    FuncId::Sha256 => text::sha256(arg(arg_li, 0, id)?, ctx),
+    FuncId::Sha384 => text::sha384(arg(arg_li, 0, id)?, ctx),
+    FuncId::Sha512 => text::sha512(arg(arg_li, 0, id)?, ctx),
+    FuncId::RegexpLike => text::regexp_like(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg_li.get(2).copied(),
       ctx,
     ),
-    FuncId::RegexpMatch => string::regexp_match(
+    FuncId::RegexpMatch => text::regexp_match(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg_li.get(2).copied(),
       ctx,
     ),
-    FuncId::RegexpReplace => string::regexp_replace(
+    FuncId::RegexpReplace => text::regexp_replace(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg(arg_li, 2, id)?,
       arg_li.get(3).copied(),
       ctx,
     ),
-    FuncId::RegexpSplitToArray => string::regexp_split_to_array(
+    FuncId::RegexpSplitToArray => text::regexp_split_to_array(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg_li.get(2).copied(),
@@ -172,7 +172,7 @@ pub(crate) fn call<'a>(
     | FuncId::Sign
     | FuncId::Random
     | FuncId::WidthBucket => math::call(id, arg_li, ctx),
-    FuncId::Greatest | FuncId::Least => ops::greatest_least(id == FuncId::Greatest, arg_li),
+    FuncId::Greatest | FuncId::Least => op::greatest_least(id == FuncId::Greatest, arg_li),
     FuncId::Now
     | FuncId::TransactionTimestamp
     | FuncId::StatementTimestamp
@@ -240,11 +240,11 @@ pub(crate) fn call<'a>(
     | FuncId::Setweight
     | FuncId::Strip
     | FuncId::TsvectorConcat => fts::call(id, arg_li, ctx),
-    FuncId::PgSleep => {
+    FuncId::Sleep => {
       ctx.effect_sleep(as_f64(arg(arg_li, 0, id)?)?)?;
       Ok(Datum::Null)
     }
-    FuncId::PgNotify => {
+    FuncId::Notify => {
       ctx.effect_notify(as_text(arg(arg_li, 0, id)?)?, as_text(arg(arg_li, 1, id)?)?)?;
       Ok(Datum::Null)
     }
@@ -265,7 +265,7 @@ fn make_interval(arg_li: &[Datum<'_>]) -> Result<Datum<'static>> {
       *value = as_i64(*datum)?;
     }
   }
-  let secs = match arg_li.get(6) {
+  let sec = match arg_li.get(6) {
     Some(datum) if !datum.is_null() => as_f64(*datum)?,
     _ => 0.0,
   };
@@ -279,8 +279,8 @@ fn make_interval(arg_li: &[Datum<'_>]) -> Result<Datum<'static>> {
     .and_then(|value| value.checked_add(value_li[3]))
     .and_then(|value| i32::try_from(value).ok())
     .ok_or(Error::NumericOutOfRange("interval day"))?;
-  let seconds = value_li[4] as f64 * 3600.0 + value_li[5] as f64 * 60.0 + secs;
-  let micro = (seconds * 1_000_000.0).round();
+  let sec_total = value_li[4] as f64 * 3600.0 + value_li[5] as f64 * 60.0 + sec;
+  let micro = (sec_total * 1_000_000.0).round();
   if !micro.is_finite() || micro < i64::MIN as f64 || micro > i64::MAX as f64 {
     return Err(Error::NumericOutOfRange("interval microsecond"));
   }
@@ -293,10 +293,10 @@ fn make_interval(arg_li: &[Datum<'_>]) -> Result<Datum<'static>> {
 
 /// Reads one bit of a `bit`/`varbit` value, indexing from the left.
 fn bit_get(value: Datum<'_>, index: Datum<'_>) -> Result<Datum<'static>> {
-  let Datum::Text(bits) = value else {
+  let Datum::Text(bit_str) = value else {
     return Err(Error::InvalidArgument("get_bit requires a bit value"));
   };
-  if bits.bytes().any(|byte| !matches!(byte, b'0' | b'1')) {
+  if bit_str.bytes().any(|byte| !matches!(byte, b'0' | b'1')) {
     return Err(Error::InvalidArgument("get_bit requires a bit value"));
   }
   let index = match index {
@@ -313,7 +313,7 @@ fn bit_get(value: Datum<'_>, index: Datum<'_>) -> Result<Datum<'static>> {
   let Some(index) = usize::try_from(index).ok() else {
     return Err(Error::InvalidArgument("get_bit index"));
   };
-  let Some(bit) = bits.as_bytes().get(index) else {
+  let Some(bit) = bit_str.as_bytes().get(index) else {
     return Err(Error::InvalidArgument("get_bit index out of range"));
   };
   Ok(Datum::Int4(i32::from(*bit == b'1')))

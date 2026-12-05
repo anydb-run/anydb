@@ -7,7 +7,7 @@ use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 use super::super::{
   EvalCtx,
-  ops::{as_i64, as_text},
+  op::{as_i64, as_text},
 };
 use crate::{
   error::{Error, Result},
@@ -89,14 +89,31 @@ pub(crate) fn escape_decode(body: &str) -> Vec<u8> {
   out
 }
 
-/// Decodes standard base64, ignoring whitespace and requiring correct padding.
+/// Decodes standard base64, ignoring whitespace.
+///
+/// Padding must sit only at the end, may not exceed two characters, and the
+/// unused low bits of the final sextet must be zero; anything after `=` is
+/// rejected so a truncated or spliced payload cannot decode silently.
 pub(crate) fn base64_decode(body: &str) -> Option<Vec<u8>> {
   let mut out = Vec::with_capacity(body.len() * 3 / 4);
   let mut buf = 0u32;
   let mut bit_cnt = 0u8;
+  let mut data_cnt = 0usize;
+  let mut padding = 0u8;
   for byte in body.bytes() {
     if byte.is_ascii_whitespace() {
       continue;
+    }
+    if byte == b'=' {
+      padding = padding.checked_add(1)?;
+      if padding > 2 {
+        return None;
+      }
+      continue;
+    }
+    // A data byte after padding means the `=` was not a suffix.
+    if padding != 0 {
+      return None;
     }
     let value = match byte {
       b'A'..=b'Z' => byte - b'A',
@@ -104,16 +121,31 @@ pub(crate) fn base64_decode(body: &str) -> Option<Vec<u8>> {
       b'0'..=b'9' => byte - b'0' + 52,
       b'+' => 62,
       b'/' => 63,
-      b'=' => break,
       _ => return None,
     };
     buf = (buf << 6) | u32::from(value);
     bit_cnt += 6;
+    data_cnt += 1;
     if bit_cnt >= 8 {
       bit_cnt -= 8;
       out.push((buf >> bit_cnt) as u8);
       buf &= (1 << bit_cnt) - 1;
     }
+  }
+  let rem = data_cnt % 4;
+  if rem == 1 {
+    return None;
+  }
+  if padding != 0 {
+    if (data_cnt + usize::from(padding)) % 4 != 0 {
+      return None;
+    }
+    if usize::from(padding) != (4 - rem) % 4 {
+      return None;
+    }
+  }
+  if buf != 0 {
+    return None;
   }
   Some(out)
 }
@@ -124,8 +156,8 @@ pub(crate) fn to_hex<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum
   if value.is_null() {
     return Ok(Datum::Null);
   }
-  let text = format!("{:x}", as_i64(value)? as u64);
-  Ok(Datum::Text(ctx.alloc_text(&text)))
+  let text = hex_u64(as_i64(value)? as u64);
+  Ok(Datum::Text(ctx.alloc_text_owned(text)))
 }
 
 /// `casefold`.
@@ -198,7 +230,10 @@ pub(crate) fn replace<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   let replaced = text::replace_all(as_text(value)?, as_text(from)?, as_text(to)?);
-  Ok(Datum::Text(ctx.alloc_text(&replaced)))
+  if replaced.len() > MAX_RESULT {
+    return Err(Error::InvalidArgument("replace result is too large"));
+  }
+  Ok(Datum::Text(ctx.alloc_text_owned(replaced)))
 }
 
 /// `split_part`.
@@ -245,9 +280,9 @@ pub(crate) fn like_escape(escape: Option<Datum<'_>>) -> Result<Option<char>> {
   let Some(escape) = escape else {
     return Ok(Some('\\'));
   };
-  let mut chars = as_text(escape)?.chars();
-  let first = chars.next();
-  if first.is_some() && chars.next().is_some() {
+  let mut char_it = as_text(escape)?.chars();
+  let first = char_it.next();
+  if first.is_some() && char_it.next().is_some() {
     return Err(Error::InvalidArgument(
       "LIKE escape must be a single character",
     ));
@@ -260,13 +295,17 @@ pub(crate) fn concat<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<D
   let mut out = String::new();
   for datum in arg_li {
     if let Some(part) = text::datum_to_text(*datum) {
-      if out.len() + part.len() > MAX_RESULT {
+      let total = out
+        .len()
+        .checked_add(part.len())
+        .ok_or_else(|| Error::InvalidArgument("concat result is too large"))?;
+      if total > MAX_RESULT {
         return Err(Error::InvalidArgument("concat result is too large"));
       }
       out.push_str(&part);
     }
   }
-  Ok(Datum::Text(ctx.alloc_text(&out)))
+  Ok(Datum::Text(ctx.alloc_text_owned(out)))
 }
 
 /// `concat_ws`; the separator must be non-null and null values are skipped.
@@ -285,15 +324,26 @@ pub(crate) fn concat_ws<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Resul
       continue;
     };
     if !first {
+      let with_sep = out
+        .len()
+        .checked_add(separator.len())
+        .ok_or_else(|| Error::InvalidArgument("concat_ws result is too large"))?;
+      if with_sep > MAX_RESULT {
+        return Err(Error::InvalidArgument("concat_ws result is too large"));
+      }
       out.push_str(separator);
     }
     first = false;
-    if out.len() + part.len() > MAX_RESULT {
+    let total = out
+      .len()
+      .checked_add(part.len())
+      .ok_or_else(|| Error::InvalidArgument("concat_ws result is too large"))?;
+    if total > MAX_RESULT {
       return Err(Error::InvalidArgument("concat_ws result is too large"));
     }
     out.push_str(&part);
   }
-  Ok(Datum::Text(ctx.alloc_text(&out)))
+  Ok(Datum::Text(ctx.alloc_text_owned(out)))
 }
 
 /// `repeat`.
@@ -319,13 +369,13 @@ pub(crate) fn repeat<'a>(
   for _ in 0..count {
     out.push_str(source);
   }
-  Ok(Datum::Text(ctx.alloc_text(&out)))
+  Ok(Datum::Text(ctx.alloc_text_owned(out)))
 }
 
 /// `reverse`.
 pub(crate) fn reverse<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let reversed: String = as_text(value)?.chars().rev().collect();
-  Ok(Datum::Text(ctx.alloc_text(&reversed)))
+  Ok(Datum::Text(ctx.alloc_text_owned(reversed)))
 }
 
 /// `left`.
@@ -421,7 +471,7 @@ pub(crate) fn pad<'a>(
     out.push_str(source);
     out.extend(fill.chars().cycle().take(padding));
   }
-  Ok(Datum::Text(ctx.alloc_text(&out)))
+  Ok(Datum::Text(ctx.alloc_text_owned(out)))
 }
 
 /// `starts_with`.
@@ -445,7 +495,7 @@ pub(crate) fn chr<'a>(code: Datum<'_>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>
   let ch = char::from_u32(code).ok_or(Error::NumericInvalid("invalid code point"))?;
   let mut out = String::with_capacity(4);
   out.push(ch);
-  Ok(Datum::Text(ctx.alloc_text(&out)))
+  Ok(Datum::Text(ctx.alloc_text_owned(out)))
 }
 
 /// `encode(bytea, format)` for `hex`, `base64` and `escape`.
@@ -462,6 +512,26 @@ pub(crate) fn encode<'a>(
     _ => return Err(Error::InvalidArgument("unrecognized encoding")),
   };
   Ok(Datum::Text(ctx.alloc_text_owned(text)))
+}
+
+/// Renders one unsigned integer as minimal lowercase hexadecimal.
+fn hex_u64(mut value: u64) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  if value == 0 {
+    return String::from("0");
+  }
+  let mut digit_li = [0_u8; 16];
+  let mut pos = 16;
+  while value != 0 {
+    pos -= 1;
+    digit_li[pos] = HEX[(value & 0xf) as usize];
+    value >>= 4;
+  }
+  let mut out = String::with_capacity(16 - pos);
+  for byte in &digit_li[pos..] {
+    out.push(char::from(*byte));
+  }
+  out
 }
 
 fn hex_encode(raw: &[u8]) -> String {
@@ -481,16 +551,16 @@ fn base64_encode(raw: &[u8]) -> String {
     let first = u32::from(chunk[0]);
     let second = chunk.get(1).copied().map_or(0, u32::from);
     let third = chunk.get(2).copied().map_or(0, u32::from);
-    let bits = (first << 16) | (second << 8) | third;
-    out.push(TABLE[((bits >> 18) & 0x3f) as usize] as char);
-    out.push(TABLE[((bits >> 12) & 0x3f) as usize] as char);
+    let bit_word = (first << 16) | (second << 8) | third;
+    out.push(TABLE[((bit_word >> 18) & 0x3f) as usize] as char);
+    out.push(TABLE[((bit_word >> 12) & 0x3f) as usize] as char);
     out.push(if chunk.len() > 1 {
-      TABLE[((bits >> 6) & 0x3f) as usize] as char
+      TABLE[((bit_word >> 6) & 0x3f) as usize] as char
     } else {
       '='
     });
     out.push(if chunk.len() > 2 {
-      TABLE[(bits & 0x3f) as usize] as char
+      TABLE[(bit_word & 0x3f) as usize] as char
     } else {
       '='
     });

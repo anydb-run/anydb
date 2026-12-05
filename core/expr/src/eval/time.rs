@@ -10,7 +10,7 @@ use jiff::{
 
 use super::{
   EvalCtx,
-  ops::{as_f64, as_text, type_name},
+  op::{as_f64, as_text, type_name},
 };
 use crate::{
   error::{Error, Result},
@@ -258,7 +258,7 @@ fn extract<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   let unit = extract_unit(field).ok_or(Error::InvalidArgument("unsupported extract field"))?;
   let source = second(arg_li, 1)?;
   if let Datum::Interval(iv) = source {
-    // Intervals use PostgreSQL's month = 30 days convention for `epoch`.
+    // Intervals use PostgreSQL's month = 30 day_cnt convention for `epoch`.
     let value = match unit {
       ExtractUnit::Epoch => {
         f64::from(iv.month) * 2_592_000.0
@@ -274,7 +274,11 @@ fn extract<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
       ExtractUnit::Millisecond => (iv.micro % 60_000_000) as f64 / 1_000.0,
       ExtractUnit::Microsecond => (iv.micro % 60_000_000) as f64,
       ExtractUnit::Nanosecond => (iv.micro % 60_000_000) as f64 * 1_000.0,
-      ExtractUnit::Quarter => f64::from((iv.month / 3) % 4),
+      ExtractUnit::Quarter => f64::from(if iv.month >= 0 {
+        (iv.month % 12) / 3 + 1
+      } else {
+        -((iv.month.unsigned_abs() % 12) as i32 / 3 + 1)
+      }),
       ExtractUnit::Dow | ExtractUnit::IsoDow | ExtractUnit::Doy | ExtractUnit::Week => {
         return Err(Error::InvalidArgument(
           "unsupported extract field for interval",
@@ -340,13 +344,13 @@ fn age<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let mut out = String::with_capacity(32);
   out.push_str(sign);
   out.push_str(Buffer::new().format(day));
-  out.push_str(" days ");
+  out.push_str(" day_cnt ");
   push_two(&mut out, hour);
   out.push(':');
   push_two(&mut out, minute);
   out.push(':');
   push_two(&mut out, second);
-  Ok(Datum::Text(ctx.alloc_text(&out)))
+  Ok(Datum::Text(ctx.alloc_text_owned(out)))
 }
 
 /// Writes a two-digit zero-padded component.
@@ -426,7 +430,7 @@ fn timestamp_to_tz<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
 fn date_bin<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   let stride = match first(arg_li)? {
     Datum::Interval(value) => value,
-    Datum::Text(text) => super::ops::parse_interval_text(text)?,
+    Datum::Text(text) => super::op::parse_interval_text(text)?,
     other => {
       return Err(Error::TypeMismatch {
         expected: "interval",
@@ -449,8 +453,8 @@ fn date_bin<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   let diff = i128::from(source) - i128::from(origin);
   let bucket = diff.div_euclid(stride_micro);
   let result = i128::from(origin) + bucket * stride_micro;
-  let micros = i64::try_from(result).map_err(|_| Error::NumericOutOfRange("timestamp"))?;
-  Ok(Datum::Timestamp(Timestamp::from_microsecond(micros)?))
+  let micro_us = i64::try_from(result).map_err(|_| Error::NumericOutOfRange("timestamp"))?;
+  Ok(Datum::Timestamp(Timestamp::from_microsecond(micro_us)?))
 }
 
 /// First argument.
@@ -473,11 +477,11 @@ fn second<'a>(arg_li: &[Datum<'a>], index: usize) -> Result<Datum<'a>> {
 fn as_timestamp(datum: Datum<'_>) -> Result<Timestamp> {
   match datum {
     Datum::Timestamp(value) => Ok(value),
-    Datum::Date(days) => {
-      let micros = i64::from(days)
+    Datum::Date(day_cnt) => {
+      let micro_us = i64::from(day_cnt)
         .checked_mul(SECS_PER_DAY * 1_000_000)
         .ok_or(Error::NumericOutOfRange("timestamp"))?;
-      Timestamp::from_microsecond(micros).map_err(|_| Error::NumericOutOfRange("timestamp"))
+      Timestamp::from_microsecond(micro_us).map_err(|_| Error::NumericOutOfRange("timestamp"))
     }
     other => Err(Error::TypeMismatch {
       expected: "timestamptz",

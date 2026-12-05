@@ -1,5 +1,7 @@
 //! IR layout, compile-time folding, cast matrix and function registry.
 
+use core::mem::{align_of, size_of};
+
 use anydb_base::SqlType;
 use anydb_expr::{
   BinaryOp, CastContext, CastKind, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, can_cast, cast_kind,
@@ -124,4 +126,12 @@ fn function_registry_round_trips_every_name() {
   assert_eq!(FuncId::from_name("uuidv7"), Some(FuncId::UuidV7));
   assert_eq!(FuncId::from_name("no_such_function"), None);
   assert_eq!(FuncId::Lower.signature().ret, SqlType::Text);
+}
+
+#[test]
+fn expr_node_stays_compact() {
+  // The 128-bit literals are packed into 8-byte-aligned integers, so one node
+  // fits in three machine words and the flat IR stays cache friendly.
+  assert_eq!(size_of::<ExprNode>(), 24);
+  assert_eq!(align_of::<ExprNode>(), 8);
 }
