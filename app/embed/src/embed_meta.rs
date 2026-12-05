@@ -1261,6 +1261,16 @@ fn decode_part_val(r: &mut Reader<'_>) -> Result<PartValue> {
   }
 }
 
+/// Strips the PostgreSQL `pg_catalog.` qualifier before the engine-neutral
+/// configuration lookup.
+pub(crate) fn pg_config_name(raw: &str) -> &str {
+  let name = raw.trim();
+  match name.as_bytes().get(..11) {
+    Some(prefix) if prefix.eq_ignore_ascii_case(b"pg_catalog.") => &name[11..],
+    _ => name,
+  }
+}
+
 const fn ts_config_tag(cfg: TsConfig) -> u8 {
   match cfg {
     TsConfig::Auto => 0,

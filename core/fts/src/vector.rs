@@ -1,0 +1,697 @@
+//! Sorted `tsvector` storage, text/binary codecs and streaming tokenization.
+
+use core::{
+  fmt::{self, Write},
+  str::from_utf8,
+};
+use std::borrow::Cow;
+
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt};
+use itoa::Buffer as ItoaBuffer;
+use smallvec::{SmallVec, smallvec};
+
+use crate::{
+  config::{lexf_each, normalize_lexeme_with},
+  error::TsError,
+  query::WeightMask,
+};
+
+/// Highest relevance weight (`'A'`).
+pub const WEIGHT_A: u8 = b'A';
+/// Second relevance weight (`'B'`).
+pub const WEIGHT_B: u8 = b'B';
+/// Lowest relevance weight (`'D'`).
+pub const WEIGHT_D: u8 = b'D';
+/// Default weight assigned by [`TsVector::from_text`].
+const WEIGHT_DEFAULT: u8 = WEIGHT_D;
+/// Maximum 1-based token position PostgreSQL stores in a `tsvector`.
+pub const POSITION_MAX: u16 = 16_383;
+/// Wire format version encoding per-position weights cleanly.
+const TS_VECTOR_VERSION: u8 = 2;
+/// Shift storing the 2-bit weight tag inside a packed position word.
+const PACK_WEIGHT_SHIFT: u32 = 14;
+/// Mask extracting the 14-bit 1-based position from a packed word.
+const PACK_POS_MASK: u16 = POSITION_MAX;
+/// Mask extracting the 2-bit weight tag from a packed word.
+const PACK_WEIGHT_MASK: u16 = 0b11;
+
+/// Normalizes a weight letter to `'A'..='D'`, falling back to `'D'`.
+#[inline]
+pub(crate) const fn normalize_weight(weight: u8) -> u8 {
+  let upper = weight.to_ascii_uppercase();
+  if matches!(upper, WEIGHT_A..=WEIGHT_D) {
+    upper
+  } else {
+    WEIGHT_DEFAULT
+  }
+}
+
+/// Packs a position and weight letter into one 16-bit word.
+#[inline]
+const fn pack_pos(position: u16, weight: u8) -> u16 {
+  let tag = WEIGHT_D.saturating_sub(normalize_weight(weight)) & 0b11;
+  (position & PACK_POS_MASK) | ((tag as u16) << PACK_WEIGHT_SHIFT)
+}
+
+/// Extracts the 1-based position from a packed word.
+#[inline]
+const fn unpack_pos(word: u16) -> u16 {
+  word & PACK_POS_MASK
+}
+
+/// Extracts the weight letter from a packed word.
+#[inline]
+const fn unpack_weight(word: u16) -> u8 {
+  WEIGHT_D.saturating_sub(((word >> PACK_WEIGHT_SHIFT) & PACK_WEIGHT_MASK) as u8)
+}
+
+/// One normalized lexeme entry inside a [`TsVector`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsLexeme {
+  /// Normalized lexeme text.
+  text: LocalHipStr<'static>,
+  /// Sorted, deduplicated positions with their 2-bit weight tag.
+  pos_word_li: SmallVec<[u16; 8]>,
+  /// Highest-priority weight letter across the positions.
+  weight: u8,
+}
+
+impl TsLexeme {
+  /// Builds one lexeme, sorting and deduplicating its positions with uniform `weight`.
+  pub fn new(
+    text: impl Into<LocalHipStr<'static>>,
+    mut position_li: SmallVec<[u16; 4]>,
+    weight: u8,
+  ) -> Self {
+    position_li.retain(|position| *position != 0);
+    for position in &mut position_li {
+      *position = (*position).min(POSITION_MAX);
+    }
+    position_li.sort_unstable();
+    position_li.dedup();
+    let weight = normalize_weight(weight);
+    let pos_word_li = position_li
+      .iter()
+      .map(|&position| pack_pos(position, weight))
+      .collect();
+    Self {
+      text: text.into(),
+      pos_word_li,
+      weight,
+    }
+  }
+
+  /// Builds one lexeme from per-position `(position, weight)` pairs, keeping the
+  /// highest priority weight per position.
+  pub fn with_pos_weight_li(
+    text: impl Into<LocalHipStr<'static>>,
+    pair_li: Vec<(u16, u8)>,
+  ) -> Self {
+    let mut lexeme = Self {
+      text: text.into(),
+      pos_word_li: SmallVec::new(),
+      weight: WEIGHT_DEFAULT,
+    };
+    fill_pos_pair(&mut lexeme, pair_li);
+    lexeme
+  }
+
+  /// Normalized lexeme text.
+  #[inline]
+  pub fn text(&self) -> &str {
+    self.text.as_str()
+  }
+
+  /// Highest-priority weight letter across the lexeme.
+  #[inline]
+  pub const fn weight(&self) -> u8 {
+    self.weight
+  }
+
+  /// Iterates over every 1-based position in ascending order.
+  #[inline]
+  pub fn position_li(&self) -> impl Iterator<Item = u16> + '_ {
+    self.pos_word_li.iter().map(|&word| unpack_pos(word))
+  }
+
+  /// Number of stored positions.
+  #[inline]
+  pub fn position_cnt(&self) -> usize {
+    self.pos_word_li.len()
+  }
+
+  /// Effective weight at position index `idx`.
+  #[inline]
+  pub fn pos_weight(&self, idx: usize) -> u8 {
+    self
+      .pos_word_li
+      .get(idx)
+      .copied()
+      .map_or(self.weight, unpack_weight)
+  }
+
+  /// Set of weights present on this lexeme.
+  #[inline]
+  pub(crate) fn weight_mask(&self) -> WeightMask {
+    if self.pos_word_li.is_empty() {
+      return WeightMask::from_weight(self.weight);
+    }
+    self
+      .pos_word_li
+      .iter()
+      .fold(WeightMask::NONE, |mask, &word| {
+        mask | WeightMask::from_weight(unpack_weight(word))
+      })
+  }
+
+  /// Rewrites every position weight to `weight`.
+  fn set_weight_all(&mut self, weight: u8) {
+    let weight = normalize_weight(weight);
+    self.weight = weight;
+    for word in &mut self.pos_word_li {
+      *word = pack_pos(unpack_pos(*word), weight);
+    }
+  }
+
+  /// Drops every position and resets the weight.
+  fn strip_position(&mut self) {
+    self.pos_word_li.clear();
+    self.weight = WEIGHT_DEFAULT;
+  }
+}
+
+/// Replaces a lexeme's positions and weights from `(position, weight)` pairs.
+///
+/// The highest-priority weight of a position wins, matching PostgreSQL
+/// `setweight` merging.
+fn fill_pos_pair(lexeme: &mut TsLexeme, mut pair_li: Vec<(u16, u8)>) {
+  pair_li.retain(|(position, _)| *position != 0);
+  for (position, weight) in &mut pair_li {
+    *position = (*position).min(POSITION_MAX);
+    *weight = normalize_weight(*weight);
+  }
+  pair_li.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+  pair_li.dedup_by_key(|pair| pair.0);
+  lexeme.pos_word_li.clear();
+  let mut best_weight = WEIGHT_DEFAULT;
+  for (position, weight) in pair_li {
+    lexeme.pos_word_li.push(pack_pos(position, weight));
+    best_weight = best_weight.min(weight);
+  }
+  lexeme.weight = best_weight;
+}
+
+/// Parsed `tsvector`: lexemes sorted lexicographically by text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TsVector {
+  /// Sorted lexemes.
+  lexeme_li: Vec<TsLexeme>,
+}
+
+impl TsVector {
+  /// Creates an empty vector.
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      lexeme_li: Vec::new(),
+    }
+  }
+
+  /// Tokenizes `text` under `cfg` and builds a `TsVector`.
+  ///
+  /// Under [`crate::TsConfig::Simple`], `mcut::CutMode::Precise` keeps canonical
+  /// lowercased surface tokens with no stemming or stop-word filtering. Under
+  /// `Auto` or language-specific configs, `mcut::CutMode::Search` plus
+  /// `lexf::expand_each` emit both surface and root forms sharing the parent
+  /// token's 1-based ordinal.
+  pub fn from_text(text: &str, cfg: crate::TsConfig) -> Self {
+    let mut map: HashMap<LocalHipStr<'static>, SmallVec<[u16; 4]>> = HashMap::new();
+    lexf_each(text, cfg, |form, position| match map.get_mut(form) {
+      Some(pos_li) => {
+        if pos_li.last() != Some(&position) {
+          pos_li.push(position);
+        }
+      }
+      None => {
+        map.insert(LocalHipStr::from(form), smallvec![position]);
+      }
+    });
+    let mut lexeme_li: Vec<TsLexeme> = map
+      .into_iter()
+      .map(|(word, pos_li)| TsLexeme::new(word, pos_li, WEIGHT_DEFAULT))
+      .collect();
+    lexeme_li.sort_unstable_by(|left, right| left.text.cmp(&right.text));
+    Self { lexeme_li }
+  }
+
+  /// Builds a vector from explicit lexemes, merging duplicates and keeping the
+  /// highest weight per position.
+  pub fn from_lexeme_li(mut lexeme_li: Vec<TsLexeme>) -> Self {
+    lexeme_li.sort_unstable_by(|left, right| left.text.cmp(&right.text));
+    lexeme_li.dedup_by(|later, kept| {
+      if later.text != kept.text {
+        return false;
+      }
+      let mut pair_li = Vec::with_capacity(kept.position_cnt() + later.position_cnt());
+      for idx in 0..kept.position_cnt() {
+        pair_li.push((unpack_pos(kept.pos_word_li[idx]), kept.pos_weight(idx)));
+      }
+      for idx in 0..later.position_cnt() {
+        pair_li.push((unpack_pos(later.pos_word_li[idx]), later.pos_weight(idx)));
+      }
+      if pair_li.is_empty() {
+        // Both operands were stripped: keep the highest-priority normalized weight.
+        kept.weight = normalize_weight(kept.weight).min(normalize_weight(later.weight));
+      } else {
+        fill_pos_pair(kept, pair_li);
+      }
+      true
+    });
+    Self { lexeme_li }
+  }
+
+  /// Parses the PostgreSQL text form `'lex':1,2A 'other':3`.
+  pub fn parse(input: &str) -> Result<Self, TsError> {
+    let mut out = Vec::new();
+    let mut scratch = lexf::Scratch::new();
+    let raw = input.as_bytes();
+    let mut index = 0;
+    while index < raw.len() {
+      while index < raw.len() && raw[index].is_ascii_whitespace() {
+        index += 1;
+      }
+      if index == raw.len() {
+        break;
+      }
+      let (text, next) = parse_vector_lexeme(input, index)?;
+      index = next;
+      let mut pair_li = Vec::new();
+      if raw.get(index) == Some(&b':') {
+        index += 1;
+        loop {
+          while index < raw.len() && raw[index].is_ascii_whitespace() {
+            index += 1;
+          }
+          let start = index;
+          while index < raw.len() && raw[index].is_ascii_digit() {
+            index += 1;
+          }
+          if start == index {
+            return Err(TsError::Syntax("missing position"));
+          }
+          let position: u16 = input[start..index]
+            .parse()
+            .map_err(|_| TsError::Syntax("position out of range"))?;
+          if position == 0 || position > POSITION_MAX {
+            return Err(TsError::Syntax("position out of range"));
+          }
+          let mut pos_weight = WEIGHT_DEFAULT;
+          if index < raw.len() && matches!(raw[index].to_ascii_uppercase(), WEIGHT_A..=WEIGHT_D) {
+            pos_weight = raw[index].to_ascii_uppercase();
+            index += 1;
+          }
+          pair_li.push((position, pos_weight));
+          match raw.get(index) {
+            Some(b',') => index += 1,
+            None => break,
+            Some(byte) if byte.is_ascii_whitespace() => break,
+            Some(_) => {
+              return Err(TsError::Syntax("unexpected byte after tsvector position"));
+            }
+          }
+        }
+      }
+      let norm = normalize_lexeme_with(&text, &mut scratch);
+      if !norm.is_empty() {
+        out.push(TsLexeme::with_pos_weight_li(norm.as_ref(), pair_li));
+      }
+    }
+    Ok(Self::from_lexeme_li(out))
+  }
+
+  /// Sorted lexemes, exposed read-only so ordering invariant holds.
+  #[inline]
+  pub fn lexeme_li(&self) -> &[TsLexeme] {
+    &self.lexeme_li
+  }
+
+  /// Number of distinct lexemes.
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.lexeme_li.len()
+  }
+
+  /// Whether the vector has no lexeme.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.lexeme_li.is_empty()
+  }
+
+  /// Finds one lexeme by normalized text.
+  #[inline]
+  pub fn find(&self, text: &str) -> Option<&TsLexeme> {
+    self
+      .lexeme_li
+      .binary_search_by(|lexeme| lexeme.text.as_str().cmp(text))
+      .ok()
+      .and_then(|index| self.lexeme_li.get(index))
+  }
+
+  /// Iterates over every lexeme starting with `prefix`.
+  pub(crate) fn prefix_slice(&self, prefix: &str) -> &[TsLexeme] {
+    if prefix.is_empty() {
+      return &[];
+    }
+    let start = self
+      .lexeme_li
+      .partition_point(|lexeme| lexeme.text.as_str() < prefix);
+    let end =
+      start + self.lexeme_li[start..].partition_point(|lexeme| lexeme.text.starts_with(prefix));
+    &self.lexeme_li[start..end]
+  }
+
+  /// Iterates over the positions of one lexeme, or yields nothing when absent.
+  #[inline]
+  pub fn position_li(&self, text: &str) -> impl Iterator<Item = u16> + '_ {
+    self
+      .find(text)
+      .into_iter()
+      .flat_map(|lexeme| lexeme.position_li())
+  }
+
+  /// Whether the vector contains `text`.
+  #[inline]
+  pub fn contains(&self, text: &str) -> bool {
+    self.find(text).is_some()
+  }
+
+  /// Assigns `weight` (`'A'..='D'`) to every lexeme in the vector.
+  #[must_use]
+  pub fn setweight(mut self, weight: u8) -> Self {
+    for lexeme in &mut self.lexeme_li {
+      lexeme.set_weight_all(weight);
+    }
+    self
+  }
+
+  /// Removes all position and weight information cleanly.
+  #[must_use]
+  pub fn strip(mut self) -> Self {
+    for lexeme in &mut self.lexeme_li {
+      lexeme.strip_position();
+    }
+    self
+  }
+
+  /// Concatenates `other` after shifting its positions past the maximum position of `self`.
+  #[must_use]
+  pub fn concat(self, mut other: Self) -> Self {
+    let shift = self
+      .lexeme_li
+      .iter()
+      .flat_map(|lexeme| lexeme.position_li())
+      .max()
+      .unwrap_or(0);
+    for lexeme in &mut other.lexeme_li {
+      let mut pair_li = Vec::with_capacity(lexeme.position_cnt());
+      for idx in 0..lexeme.position_cnt() {
+        pair_li.push((
+          unpack_pos(lexeme.pos_word_li[idx])
+            .saturating_add(shift)
+            .min(POSITION_MAX),
+          lexeme.pos_weight(idx),
+        ));
+      }
+      if !pair_li.is_empty() {
+        // Clamping can collapse several positions onto `POSITION_MAX`.
+        fill_pos_pair(lexeme, pair_li);
+      }
+    }
+    let mut merged = self.lexeme_li;
+    merged.extend(other.lexeme_li);
+    Self::from_lexeme_li(merged)
+  }
+
+  /// Encodes the vector into its compact stored form.
+  ///
+  /// Counts that cannot be represented without truncation are rejected instead
+  /// of silently clamped.
+  pub fn encode(&self) -> Result<Vec<u8>, TsError> {
+    let lexeme_cnt =
+      u32::try_from(self.lexeme_li.len()).map_err(|_| TsError::Overflow("lexeme count"))?;
+    let mut out = Vec::with_capacity(1 + 4 + self.lexeme_li.len() * 8);
+    out.push(TS_VECTOR_VERSION);
+    out.extend_from_slice(&lexeme_cnt.to_be_bytes());
+    for lexeme in &self.lexeme_li {
+      let text = lexeme.text.as_str();
+      if text.is_empty() {
+        return Err(TsError::Corrupt("empty tsvector lexeme"));
+      }
+      let text_len = u32::try_from(text.len()).map_err(|_| TsError::Overflow("lexeme length"))?;
+      out.extend_from_slice(&text_len.to_be_bytes());
+      out.extend_from_slice(text.as_bytes());
+      out.push(lexeme.weight);
+      let position_cnt =
+        u16::try_from(lexeme.position_cnt()).map_err(|_| TsError::Overflow("position count"))?;
+      out.extend_from_slice(&position_cnt.to_be_bytes());
+      for &word in &lexeme.pos_word_li {
+        out.extend_from_slice(&word.to_be_bytes());
+      }
+    }
+    Ok(out)
+  }
+
+  /// Decodes the compact stored form.
+  pub fn decode(raw: &[u8]) -> Result<Self, TsError> {
+    let Some((&version, rest)) = raw.split_first() else {
+      return Err(TsError::Corrupt("empty tsvector"));
+    };
+    if version != TS_VECTOR_VERSION {
+      return Err(TsError::Corrupt("unsupported tsvector version"));
+    }
+    let (cnt_raw, mut data) = rest
+      .split_at_checked(4)
+      .ok_or(TsError::Corrupt("tsvector count"))?;
+    let lexeme_cnt = u32::from_be_bytes(
+      cnt_raw
+        .try_into()
+        .map_err(|_| TsError::Corrupt("tsvector count"))?,
+    ) as usize;
+    let mut lexeme_li: Vec<TsLexeme> = Vec::with_capacity(lexeme_cnt.min(data.len() / 7));
+    let mut sorted = true;
+    for _ in 0..lexeme_cnt {
+      let (text_len_raw, tail) = data
+        .split_at_checked(4)
+        .ok_or(TsError::Corrupt("tsvector lexeme length"))?;
+      let text_len = u32::from_be_bytes(
+        text_len_raw
+          .try_into()
+          .map_err(|_| TsError::Corrupt("tsvector lexeme length"))?,
+      ) as usize;
+      let (text_raw, tail) = tail
+        .split_at_checked(text_len)
+        .ok_or(TsError::Corrupt("tsvector lexeme body"))?;
+      let text = from_utf8(text_raw).map_err(|_| TsError::Corrupt("tsvector text"))?;
+      if text.is_empty() {
+        return Err(TsError::Corrupt("empty tsvector lexeme"));
+      }
+      let (&weight, tail) = tail
+        .split_first()
+        .ok_or(TsError::Corrupt("tsvector weight"))?;
+      if !matches!(weight, WEIGHT_A..=WEIGHT_D) {
+        return Err(TsError::Corrupt("invalid tsvector weight"));
+      }
+      let (position_cnt_raw, tail) = tail
+        .split_at_checked(2)
+        .ok_or(TsError::Corrupt("tsvector position count"))?;
+      let position_cnt = u16::from_be_bytes(
+        position_cnt_raw
+          .try_into()
+          .map_err(|_| TsError::Corrupt("tsvector position count"))?,
+      ) as usize;
+      let (position_raw, tail) = tail
+        .split_at_checked(position_cnt * 2)
+        .ok_or(TsError::Corrupt("tsvector positions"))?;
+      let lexeme = if position_cnt == 0 {
+        TsLexeme::new(LocalHipStr::from(text), SmallVec::new(), weight)
+      } else {
+        let mut pair_li: Vec<(u16, u8)> = Vec::with_capacity(position_cnt);
+        for chunk in position_raw.as_chunks::<2>().0 {
+          let packed = u16::from_be_bytes(*chunk);
+          let position = packed & PACK_POS_MASK;
+          if position == 0 {
+            return Err(TsError::Corrupt("tsvector position out of range"));
+          }
+          pair_li.push((position, unpack_weight(packed)));
+        }
+        TsLexeme::with_pos_weight_li(LocalHipStr::from(text), pair_li)
+      };
+      if sorted && let Some(prev) = lexeme_li.last() {
+        sorted = prev.text < lexeme.text;
+      }
+      lexeme_li.push(lexeme);
+      data = tail;
+    }
+    if !data.is_empty() {
+      return Err(TsError::Corrupt("trailing tsvector bytes"));
+    }
+    if sorted {
+      Ok(Self { lexeme_li })
+    } else {
+      Ok(Self::from_lexeme_li(lexeme_li))
+    }
+  }
+}
+
+/// Streams every normalized form and its 1-based position without building a
+/// [`TsVector`].
+///
+/// Engine frontends such as Valkey `FT.*` can reuse `mcut` segmentation and
+/// `lexf` expansion while writing their own index format.
+pub fn tokenize_each(text: &str, cfg: crate::TsConfig, emit: impl FnMut(&str, u16)) {
+  lexf_each(text, cfg, emit);
+}
+
+/// Parses one vector lexeme, returning its unescaped text and the next input index.
+fn parse_vector_lexeme<'a>(input: &'a str, start: usize) -> Result<(Cow<'a, str>, usize), TsError> {
+  let raw = input.as_bytes();
+  if raw.get(start) != Some(&b'\'') {
+    return parse_bare_lexeme(input, start);
+  }
+  let mut out = String::new();
+  let mut index = start + 1;
+  while index < raw.len() {
+    match raw[index] {
+      b'\'' if raw.get(index + 1) == Some(&b'\'') => {
+        out.push('\'');
+        index += 2;
+      }
+      b'\'' => return Ok((Cow::Owned(out), index + 1)),
+      b'\\' if index + 1 < raw.len() => {
+        let escaped = input[index + 1..]
+          .chars()
+          .next()
+          .ok_or(TsError::Syntax("tsvector escape"))?;
+        out.push(escaped);
+        index += 1 + escaped.len_utf8();
+      }
+      _ => {
+        let ch = input[index..]
+          .chars()
+          .next()
+          .ok_or(TsError::Syntax("tsvector utf8"))?;
+        out.push(ch);
+        index += ch.len_utf8();
+      }
+    }
+  }
+  Err(TsError::Syntax("unterminated tsvector lexeme"))
+}
+
+/// Parses one unquoted vector lexeme, honouring backslash escapes.
+fn parse_bare_lexeme(input: &str, start: usize) -> Result<(Cow<'_, str>, usize), TsError> {
+  let raw = input.as_bytes();
+  let mut end = start;
+  let mut escaped = false;
+  while end < raw.len() {
+    match raw[end] {
+      b'\\' => {
+        escaped = true;
+        end += 1;
+        if end < raw.len() {
+          let ch = input[end..]
+            .chars()
+            .next()
+            .ok_or(TsError::Syntax("tsvector escape"))?;
+          end += ch.len_utf8();
+        }
+      }
+      byte if byte.is_ascii_whitespace() || byte == b':' => break,
+      _ => {
+        let ch = input[end..]
+          .chars()
+          .next()
+          .ok_or(TsError::Syntax("tsvector utf8"))?;
+        end += ch.len_utf8();
+      }
+    }
+  }
+  if end == start {
+    return Err(TsError::Syntax("empty tsvector lexeme"));
+  }
+  if !escaped {
+    return Ok((Cow::Borrowed(&input[start..end]), end));
+  }
+  let mut out = String::with_capacity(end - start);
+  let mut index = start;
+  while index < end {
+    let ch = input[index..]
+      .chars()
+      .next()
+      .ok_or(TsError::Syntax("tsvector utf8"))?;
+    if ch == '\\' {
+      let next = index + 1;
+      if next < end {
+        let escaped = input[next..]
+          .chars()
+          .next()
+          .ok_or(TsError::Syntax("tsvector escape"))?;
+        out.push(escaped);
+        index = next + escaped.len_utf8();
+      } else {
+        index = next;
+      }
+    } else {
+      out.push(ch);
+      index += ch.len_utf8();
+    }
+  }
+  Ok((Cow::Owned(out), end))
+}
+
+impl fmt::Display for TsVector {
+  fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut itoa = ItoaBuffer::new();
+    for (idx, lexeme) in self.lexeme_li.iter().enumerate() {
+      if idx != 0 {
+        out.write_char(' ')?;
+      }
+      write_quoted(out, lexeme.text.as_str())?;
+      if !lexeme.pos_word_li.is_empty() {
+        out.write_char(':')?;
+        for (offset, &word) in lexeme.pos_word_li.iter().enumerate() {
+          if offset != 0 {
+            out.write_char(',')?;
+          }
+          out.write_str(itoa.format(unpack_pos(word)))?;
+          let pos_weight = lexeme.pos_weight(offset);
+          if pos_weight != WEIGHT_DEFAULT {
+            out.write_char(char::from(pos_weight))?;
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+}
+
+/// Writes one single-quoted, backslash-escaped lexeme.
+pub(crate) fn write_quoted(out: &mut impl fmt::Write, text: &str) -> fmt::Result {
+  out.write_char('\'')?;
+  let mut start = 0_usize;
+  for (index, ch) in text.char_indices() {
+    if matches!(ch, '\'' | '\\') {
+      if index > start {
+        out.write_str(&text[start..index])?;
+      }
+      out.write_char('\\')?;
+      out.write_char(ch)?;
+      start = index + ch.len_utf8();
+    }
+  }
+  if start < text.len() {
+    out.write_str(&text[start..])?;
+  }
+  out.write_char('\'')
+}

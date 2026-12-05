@@ -96,12 +96,17 @@ fn multilingual_script_and_compound() -> TestResult {
   let cjk_phrase = to_tsvector("中华人民共和国宪法", TsConfig::Auto);
   assert!(phraseto_tsquery("中华人民共和国 宪法", TsConfig::Auto).matches(&cjk_phrase));
 
-  // Case-insensitive pg_catalog config lookup and non-ASCII config rejection (no char-boundary panic).
-  assert_eq!(
-    TsConfig::from_name("PG_CATALOG.ENGLISH"),
-    Some(TsConfig::English)
-  );
+  // The engine-neutral parser rejects a schema qualifier; the PG SQL caller
+  // strips `pg_catalog.` before lookup.
+  assert_eq!(TsConfig::from_name("PG_CATALOG.ENGLISH"), None);
   assert_eq!(TsConfig::from_name("数据库查询配置"), None);
+  assert_eq!(
+    text_datum(eval_text_fn(
+      FuncId::ToTsquery,
+      &["pg_catalog.english", "cats"]
+    )?),
+    text_datum(eval_text_fn(FuncId::ToTsquery, &["english", "cats"])?)
+  );
 
   // Japanese Katakana <-> Hiragana (both direct tsquery and plainto_tsquery).
   let ja_vec = to_tsvector("サクラ カタカナ検索システム", TsConfig::Auto);
@@ -219,7 +224,7 @@ fn phrase_websearch_prefix_weight_and_builtin() -> TestResult {
   assert!(
     TsVector::parse(&stripped)?
       .find("planner")
-      .is_some_and(|l| l.position_li.is_empty())
+      .is_some_and(|l| l.position_cnt() == 0)
   );
 
   let q = text_datum(eval_text_fn(FuncId::PhrasetoTsquery, &["database engine"])?);
@@ -241,7 +246,7 @@ fn phrase_websearch_prefix_weight_and_builtin() -> TestResult {
   // Per-position weights and weight-scoped tsquery filtering.
   let weighted = TsVector::parse("'cat':1A,2B 'quick':3A 'fox':4B")?;
   assert_eq!(
-    TsVector::decode(&weighted.encode())?,
+    TsVector::decode(&weighted.encode()?)?,
     weighted,
     "per-position weights must round-trip binary encode/decode"
   );

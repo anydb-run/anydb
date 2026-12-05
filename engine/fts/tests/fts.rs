@@ -11,7 +11,7 @@ use anydb_fts::{
     CHUNK_DOC_CNT, CompactReport, DocSet, GinConfig, GinDocKey, GinStore, GinWriteKey, ShardedGin,
   },
 };
-use anydb_fts_core::{TsConfig, TsQuery, TsVector, ts_rank};
+use anydb_fts_core::{TsConfig, TsQuery, TsVector, WeightMask, ts_rank};
 use anydb_index::Handle;
 use hio::MockRuntime;
 
@@ -94,17 +94,17 @@ fn handle(index: usize) -> Handle {
 #[test]
 fn english_tokenizer_keeps_position_gaps_over_stopwords() {
   let vector = TsVector::from_text("The quick brown fox", TsConfig::English);
-  assert_eq!(vector.position_li("quick"), [2]);
-  assert_eq!(vector.position_li("brown"), [3]);
-  assert_eq!(vector.position_li("fox"), [4]);
+  assert_eq!(vector.position_li("quick").collect::<Vec<_>>(), [2]);
+  assert_eq!(vector.position_li("brown").collect::<Vec<_>>(), [3]);
+  assert_eq!(vector.position_li("fox").collect::<Vec<_>>(), [4]);
   assert!(!vector.contains("the"));
 
   let simple = TsVector::from_text("The quick brown fox", TsConfig::Simple);
   assert!(simple.contains("the"));
-  assert_eq!(simple.position_li("the"), [1]);
+  assert_eq!(simple.position_li("the").collect::<Vec<_>>(), [1]);
 
   let repeated = TsVector::from_text("dog dog cat", TsConfig::Simple);
-  assert_eq!(repeated.position_li("dog"), [1, 2]);
+  assert_eq!(repeated.position_li("dog").collect::<Vec<_>>(), [1, 2]);
   let dog_rank = ts_rank(&TsQuery::lexeme("dog"), &repeated);
   let cat_rank = ts_rank(&TsQuery::lexeme("cat"), &repeated);
   assert!(dog_rank > cat_rank, "term frequency must raise the rank");
@@ -157,7 +157,7 @@ fn phrase_distance_and_boolean_operators() {
 #[test]
 fn tsvector_wire_roundtrip_and_text_form() {
   let vector = TsVector::from_text("alpha beta alpha", TsConfig::Simple);
-  let encoded = vector.encode();
+  let encoded = vector.encode().expect("encode");
   assert_eq!(TsVector::decode(&encoded).expect("decode"), vector);
 
   let parsed = TsVector::parse("'alpha':1,3 'beta':2").expect("parse vector");
@@ -186,7 +186,7 @@ fn merged_lexeme_weights_keep_the_highest_priority() {
     ("'foo':1C 'foo':2D", b'C'),
   ] {
     let vector = TsVector::parse(input).expect("parse weighted vector");
-    let weight = vector.find("foo").expect("weighted lexeme").weight;
+    let weight = vector.find("foo").expect("weighted lexeme").weight();
     assert_eq!(weight, expected, "PostgreSQL ranks A above D in {input}");
   }
 }
@@ -392,7 +392,7 @@ fn not_inside_phrase_keeps_position_level_candidates() -> TestResult {
       },
       TsQuery::Weighted {
         query: Box::new(TsQuery::Not(Box::new(TsQuery::lexeme("a")))),
-        weight_mask: anydb_fts_core::WEIGHT_A,
+        weight_mask: WeightMask::A,
       },
     ];
     for query in query_li {
