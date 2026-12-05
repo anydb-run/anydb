@@ -8,8 +8,8 @@
 
 use std::io::Error as IoError;
 
-use anydb_base::{EngineKind, Error as BaseError, Result as BaseResult, Tso};
-use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, ReplSourceSpi};
+use anydb_base::{EngineKind, Error as BaseError, Result as BaseResult};
+use anydb_engine_spi::{ReplSourceSpi, ReplicaTag};
 use hio_sync::AbortToken;
 
 use crate::{
@@ -26,22 +26,31 @@ pub const REPL_SOURCE_TAG: u8 = 1;
 /// TiKV `txn_source` value of one inbound replication transaction.
 pub const REPL_INBOUND_SOURCE: u64 = REPL_SOURCE_TAG as u64;
 
+/// Native batch of decoded `pgoutput` records from one publisher transaction.
+pub struct PgReplBatch<'a> {
+  /// Anti-loop tag the applier writes onto the resulting TiKV mutations.
+  pub source_tag: ReplicaTag,
+  /// Decoded `pgoutput` frames in publisher order.
+  pub record_li: &'a [&'a [u8]],
+  /// Publisher WAL position after the last record of this batch.
+  pub checkpoint_lsn: u64,
+}
+
 /// Applies decoded upstream change records to the inbound sink.
 ///
-/// The batch mutation `value` holds one decoded upstream record. Ordering and
-/// the `resolved_ts` checkpoint belong to the publisher stream; the sink only
-/// replays them in the publisher's commit order.
+/// The batch carries native `pgoutput` frames and a WAL LSN checkpoint; the
+/// TiKV-shaped `LogicalBatch` never reaches the inbound side.
 pub struct PgReplSource<'a, S: InboundSink> {
   state: &'a mut InboundState,
   sink: &'a mut S,
-  checkpoint: Tso,
+  checkpoint: u64,
 }
 
 impl<'a, S: InboundSink> PgReplSource<'a, S> {
   /// Creates an applier over one decoding state and inbound sink.
   #[must_use]
   pub const fn new(state: &'a mut InboundState, sink: &'a mut S) -> Self {
-    let checkpoint = Tso::new(state.applied_lsn());
+    let checkpoint = state.applied_lsn();
     Self {
       state,
       sink,
@@ -58,51 +67,45 @@ impl<'a, S: InboundSink> PgReplSource<'a, S> {
 
 impl<S: InboundSink> ReplSourceSpi for PgReplSource<'_, S> {
   const ENGINE: EngineKind = EngineKind::Pg;
+  type Batch<'a>
+    = PgReplBatch<'a>
+  where
+    Self: 'a;
+  type Checkpoint = u64;
 
   #[inline]
-  fn txn_source_tag(&self) -> u8 {
-    REPL_SOURCE_TAG
+  fn txn_source_tag(&self) -> ReplicaTag {
+    ReplicaTag::new(REPL_SOURCE_TAG).expect("the PostgreSQL replica tag is in 1..=15")
   }
 
-  async fn apply_batch(&mut self, batch: &LogicalBatch<'_>, abort: &AbortToken) -> BaseResult<Tso> {
-    if batch.engine != Self::ENGINE {
+  async fn apply_batch<'a>(
+    &'a mut self,
+    batch: &'a Self::Batch<'a>,
+    abort: &'a AbortToken,
+  ) -> BaseResult<u64> {
+    if batch.source_tag != self.txn_source_tag() {
       return Err(base_error(Error::Protocol(
-        "logical batch belongs to another engine".into(),
+        "inbound batch is not tagged as a replica write".into(),
       )));
     }
-    for mutation in batch.mutation_li {
+    for record in batch.record_li {
       if abort.is_aborted() {
         return Err(base_error(Error::Protocol(
           "inbound apply aborted before the batch completed".into(),
         )));
       }
-      if mutation.origin != CdcOrigin::Replica(REPL_SOURCE_TAG) {
-        return Err(base_error(Error::Protocol(
-          "inbound batch mutation is not tagged as a replica write".into(),
-        )));
-      }
-      if mutation.op != ChangeOp::Put {
-        return Err(base_error(Error::Protocol(
-          "inbound pgoutput record must be a put".into(),
-        )));
-      }
-      let record = mutation.value.ok_or_else(|| {
-        base_error(Error::Protocol(
-          "inbound pgoutput record carries no payload".into(),
-        ))
-      })?;
       self
         .state
         .apply_with_tag(record, self.sink, REPL_SOURCE_TAG)
         .await
         .map_err(base_error)?;
     }
-    self.checkpoint = batch.resolved_ts;
+    self.checkpoint = batch.checkpoint_lsn;
     Ok(self.checkpoint)
   }
 
   #[inline]
-  fn checkpoint_ts(&self) -> Tso {
+  fn checkpoint(&self) -> u64 {
     self.checkpoint
   }
 }

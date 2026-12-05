@@ -13,13 +13,19 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["server"]
+# Transport-server seam: the SPI traits stay usable by pure logic crates
+# (`engine/tenant`, `engine/usage`, `engine/cdc`, `pg/spi`) without pulling the
+# kernel network drivers or rustls.
+server = ["dep:hio"]
+
 [dependencies]
 anydb_base.workspace = true
 hio = { workspace = true, default-features = false, features = [
   "tcp",
   "uds",
-  "sync"
-] }
+  "tls"
+], optional = true }
 hio_sync.workspace = true
-hio_tls.workspace = true
 hipstr = "0.8.2"

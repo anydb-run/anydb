@@ -9,8 +9,8 @@
 use core::{future::Future, net::SocketAddr, time::Duration};
 
 use anydb_base::Error;
-use hio::{sync::AbortToken, tcp::TcpStream, uds::UnixStream};
-use hio_tls::TlsState;
+use hio::{tcp::TcpStream, tls::TlsState, uds::UnixStream};
+use hio_sync::AbortToken;
 
 use crate::session::IdleSessionSpi;
 
@@ -45,14 +45,19 @@ pub enum IdleTls {
 
 impl IdleTls {
   /// Constructs an [`IdleTls`] from a mode and optional userspace TLS state.
-  pub fn from_parts(mode: IdleTlsMode, state: Option<TlsState>) -> Self {
-    match mode {
-      IdleTlsMode::Plain => Self::Plain,
-      IdleTlsMode::Ktls => Self::Ktls,
-      IdleTlsMode::UserTls => match state {
-        Some(state) => Self::UserTls(Box::new(state)),
-        None => Self::Plain,
-      },
+  ///
+  /// # Errors
+  ///
+  /// Rejects an inconsistent pair: a userspace mode without state, or a plain
+  /// or kernel mode that still carries userspace state. Silent downgrade to
+  /// plaintext would damage the TLS record stream of a connection that the
+  /// tenant requires encrypted.
+  pub fn from_parts(mode: IdleTlsMode, state: Option<TlsState>) -> Result<Self, Error> {
+    match (mode, state) {
+      (IdleTlsMode::Plain, None) => Ok(Self::Plain),
+      (IdleTlsMode::Ktls, None) => Ok(Self::Ktls),
+      (IdleTlsMode::UserTls, Some(state)) => Ok(Self::UserTls(Box::new(state))),
+      _ => Err(Error::Protocol("inconsistent idle TLS mode and state")),
     }
   }
 
@@ -123,9 +128,12 @@ pub enum HandshakeOutcome<C> {
 /// Result of one active session run.
 pub enum RunOutcome<I> {
   /// The session reached a clean boundary; the driver parks the connection.
-  Idle(IdleParkReq<I>),
-  /// The session closed; the driver releases the connection identifier.
-  Closed(u64),
+  ///
+  /// The request is boxed because a parked protocol session is far larger than
+  /// the enum discriminant, and the driver stores it behind a box anyway.
+  Idle(Box<IdleParkReq<I>>),
+  /// The session closed; the driver releases its connection identifier.
+  Closed,
 }
 
 /// Result of an inline handling attempt on a parked connection.
@@ -156,8 +164,6 @@ pub trait ProtocolServerSpi {
   type Conn;
   /// Protocol session state kept while the socket rests in the idle pool.
   type Idle: IdleSessionSpi;
-  /// Protocol-specific key of a cancel frame, consumed during [`Self::handshake`].
-  type CancelKeyMeta;
 
   /// Negotiates one accepted transport into a session or a cancel frame.
   fn handshake(
@@ -187,13 +193,18 @@ pub trait ProtocolServerSpi {
 
   /// Serves one short request directly on a parked connection.
   ///
-  /// The default keeps the generic unpark path. A protocol whose short requests
-  /// are self-contained (Valkey inline commands, PostgreSQL `Sync`-only
-  /// batches) may answer from `rx_buf` into `tx_buf` and avoid the whole
-  /// rehydrate/serialize cycle.
+  /// The driver only calls this for [`IdleTlsMode::Plain`] and
+  /// [`IdleTlsMode::Ktls`] connections. It never passes userspace TLS: those
+  /// bytes are ciphertext and must reach the restored `TlsStream` unchanged.
+  ///
+  /// After returning [`InlineOutcome::Handled`] the driver re-reads
+  /// `slot.idle_deadline_ms()` and refreshes the parked deadline, so a session
+  /// that keeps serving inline requests cannot be reaped by its original
+  /// timeout.
   fn try_inline_idle(
     &self,
     _slot: &mut Self::Idle,
+    _tls: IdleTlsMode,
     _rx_buf: &[u8],
     _tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
@@ -202,8 +213,10 @@ pub trait ProtocolServerSpi {
 
   /// Forwards one cross-core cancel request consumed from the core inbox.
   ///
-  /// Returns `true` when the request matched a session owned by this core.
-  fn handle_cancel(&self, _pid: u32, _secret: &[u8]) -> bool {
+  /// The identifier is the protocol-independent session token carried in the
+  /// cancel payload. Returns `true` when the request matched a session owned by
+  /// this core.
+  fn handle_cancel(&self, _id: u64, _secret: &[u8]) -> bool {
     false
   }
 }

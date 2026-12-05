@@ -20,22 +20,23 @@ use core::{
   mem::take,
   time::Duration,
 };
-use std::{collections::VecDeque, io::ErrorKind, rc::Rc};
+use std::{collections::VecDeque, io::ErrorKind, rc::Rc, time::Instant};
 
 use anydb_engine_spi::{
-  HandshakeOutcome, IdleParkReq, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+  HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTlsMode, InlineOutcome, ProtocolServerSpi,
+  RawConn, ResumedConn, RunOutcome,
 };
 use hio::{
-  Either,
-  idle::IdleKey,
+  Either, JoinHandle,
+  idle::{IdleEvent, IdleKey},
   select, spawn_local,
   sync::{AbortSource, AbortToken, Gate, Notify},
   time::{sleep, timeout},
 };
-use ihash::HashMap;
 
 use crate::{
   CancelPort, Error, IdleConnPool, IdleResume, IdleTake, IdleWake, NetListener, Shutdown,
+  stream::ktls_close_raw,
 };
 
 /// Upper bound on the shutdown drain, so a stalled session cannot pin the core.
@@ -184,8 +185,14 @@ pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H> = NoHook> {
   incoming: Rc<RefCell<VecDeque<RawConn>>>,
   /// Sessions that parked or closed and await main-loop bookkeeping.
   done: DoneQueue<H::Idle>,
-  /// Abort source of every live session, active or parked.
-  abort_li: HashMap<u64, AbortSource>,
+  /// Single abort broadcast every live session observes during shutdown.
+  shutdown_abort: AbortSource,
+  /// Accept task, awaited and reclaimed during shutdown.
+  accept_task: Option<JoinHandle<()>>,
+  /// Cancel pump task, awaited and reclaimed during shutdown.
+  cancel_task: Option<JoinHandle<()>>,
+  /// Reusable readiness buffer for the idle pool.
+  event_li: Vec<IdleEvent>,
   /// Live connection counters.
   stat: CoreStat,
   /// Next connection identifier.
@@ -240,7 +247,8 @@ where
     cfg: CoreCfg,
     stop: Shutdown,
   ) -> crate::Result<Self> {
-    let idle = IdleConnPool::new(cfg.idle_sweep, cfg.idle_batch)?;
+    let notify = Rc::new(Notify::new());
+    let idle = IdleConnPool::new_with_notify(cfg.idle_sweep, cfg.idle_batch, Rc::clone(&notify))?;
     Ok(Self {
       handler: Rc::new(handler),
       hook: Rc::new(hook),
@@ -250,10 +258,19 @@ where
       gate: Rc::new(Gate::new()),
       cancel: None,
       stop,
-      notify: Rc::new(Notify::new()),
+      notify,
       incoming: Rc::new(RefCell::new(VecDeque::new())),
       done: Rc::new(RefCell::new(VecDeque::new())),
-      abort_li: HashMap::default(),
+      shutdown_abort: AbortSource::new(),
+      accept_task: None,
+      cancel_task: None,
+      event_li: vec![
+        IdleEvent {
+          key: IdleKey::from_u64(0),
+          hup: false,
+        };
+        cfg.idle_batch.max(1)
+      ],
       stat: CoreStat::new(),
       next_id: 1,
       rx_buf: vec![0_u8; 4096],
@@ -300,25 +317,35 @@ where
     let Some(listener) = self.listener.take() else {
       return Err(Error::State("core server is already running"));
     };
+    let listener_slot = Rc::new(RefCell::new(Some(listener)));
+    let accept_slot = Rc::clone(&listener_slot);
     let incoming = Rc::clone(&self.incoming);
     let notify = Rc::clone(&self.notify);
     let accept_stop = self.stop.clone();
-    spawn_local(async move {
+    self.accept_task = Some(spawn_local(async move {
       loop {
-        match select(listener.accept_raw(), accept_stop.wait()).await {
-          Either::Right(()) => break,
-          Either::Left(Ok(raw)) => {
+        if accept_stop.hit() {
+          break;
+        }
+        let Some(listener) = accept_slot.borrow_mut().take() else {
+          break;
+        };
+        let outcome = select(accept_stop.wait(), listener.accept_raw()).await;
+        *accept_slot.borrow_mut() = Some(listener);
+        match outcome {
+          Either::Left(()) => break,
+          Either::Right(Ok(raw)) => {
             incoming.borrow_mut().push_back(raw);
             notify.notify_one();
           }
-          Either::Left(Err(err)) => {
+          Either::Right(Err(err)) => {
             // A bad peer must not take the listener down for the whole core.
             log::debug!("anydb_net: accept failed: {err:?}");
             sleep(Duration::from_millis(10)).await;
           }
         }
       }
-    });
+    }));
     self.start_cancel_pump();
 
     loop {
@@ -337,23 +364,27 @@ where
       let notify = Rc::clone(&self.notify);
       let stop = self.stop.clone();
       if self.idle.is_empty() {
-        match select(notify.notified(), stop.wait()).await {
-          Either::Right(()) => break,
-          Either::Left(()) => continue,
+        match select(stop.wait(), notify.notified()).await {
+          Either::Left(()) => break,
+          Either::Right(()) => continue,
         }
       }
-      let idle_fut = self.idle.next_event();
-      match select(idle_fut, select(notify.notified(), stop.wait())).await {
-        Either::Right(Either::Right(())) => break,
+      let idle_fut = self.idle.next_event_into(&mut self.event_li);
+      match select(stop.wait(), select(notify.notified(), idle_fut)).await {
+        Either::Left(()) => break,
         Either::Right(Either::Left(())) => {}
-        Either::Left(Ok(wake)) => {
+        Either::Right(Either::Right(Ok(wake))) => {
           self.handle_wake(wake).await;
           self.publish_stat();
         }
-        Either::Left(Err(err)) => log::debug!("anydb_net: idle wait failed: {err:?}"),
+        Either::Right(Either::Right(Err(err))) => {
+          // A persistent driver failure must not spin the core at 100% CPU.
+          log::debug!("anydb_net: idle wait failed: {err:?}");
+          sleep(Duration::from_millis(10)).await;
+        }
       }
     }
-    self.shutdown_drain().await;
+    self.shutdown_drain(listener_slot).await;
     Ok(())
   }
 
@@ -365,9 +396,7 @@ where
         break;
       };
       let id = self.alloc_id();
-      let source = AbortSource::new();
-      let token = source.token();
-      self.abort_li.insert(id, source);
+      let token = self.shutdown_abort.token();
       self.spawn_raw(raw, id, token);
     }
   }
@@ -395,9 +424,14 @@ where
   /// Spawns the task that reattaches and runs one unparked session.
   fn spawn_resume(&mut self, resumed: ResumedConn<H::Idle>) {
     let id = resumed.id;
-    let source = AbortSource::new();
-    let token = source.token();
-    self.abort_li.insert(id, source);
+    // Never overwrite an abort that already fired while the connection was
+    // parked; the resumed session must observe its cancellation through
+    // `resume` before the fresh shutdown token takes over.
+    let token = if resumed.abort.is_aborted() {
+      resumed.abort.clone()
+    } else {
+      self.shutdown_abort.token()
+    };
     let Ok(guard) = self.gate.enter_owned() else {
       self.done.borrow_mut().push_back(SessionEnd::Closed(id));
       self.notify.notify_one();
@@ -438,13 +472,22 @@ where
   }
 
   /// Parks one dehydrated transport unless shutdown already began.
-  async fn park_session(&mut self, park: IdleParkReq<H::Idle>) {
+  async fn park_session(&mut self, mut park: IdleParkReq<H::Idle>) {
     let id = park.id;
+    if park.deep_at_ms == 0 && !self.cfg.deep_idle.is_zero() {
+      let delay = u64::try_from(self.cfg.deep_idle.as_millis()).unwrap_or(u64::MAX);
+      park.deep_at_ms = crate::unix_now_ms().saturating_add(delay);
+    }
     if self.stop.hit() {
-      // A session that reached an idle boundary after shutdown started is
-      // closed instead of parked; the protocol has already reported its
-      // shutdown diagnostic.
-      drop(park);
+      // A session that reached an idle boundary after shutdown started still
+      // receives the protocol shutdown diagnostic instead of a silent close.
+      let resumed = park_to_resumed(park);
+      if timeout(DRAIN_TIMEOUT, self.hook.shutdown_idle(resumed))
+        .await
+        .is_err()
+      {
+        log::debug!("anydb_net: shutdown diagnostic for {id} timed out");
+      }
       self.close_id(id).await;
       return;
     }
@@ -471,8 +514,9 @@ where
         }
         let _ = self.idle.reclaim_tick();
       }
-      IdleWake::Ready(event_li) => {
-        for event in event_li {
+      IdleWake::Ready(cnt) => {
+        for idx in 0..cnt.min(self.event_li.len()) {
+          let event = self.event_li[idx];
           let prefix = if event.hup {
             Vec::new()
           } else {
@@ -495,6 +539,14 @@ where
   /// buffers are taken and restored, so a steady stream of inline requests
   /// performs no heap work.
   async fn try_inline(&mut self, key: IdleKey) -> InlineStep {
+    let Some(mode) = self.idle.slot(key).map(|slot| slot.tls.mode()) else {
+      return InlineStep::Unpark(Vec::new());
+    };
+    // Userspace TLS owns the ciphertext window: a raw socket read would consume
+    // record bytes that the restored `TlsStream` can never decrypt again.
+    if mode == IdleTlsMode::UserTls {
+      return InlineStep::Unpark(Vec::new());
+    }
     let mut rx = take(&mut self.rx_buf);
     if rx.is_empty() {
       rx.resize(4096, 0);
@@ -502,22 +554,34 @@ where
     let mut tx = take(&mut self.tx_buf);
     tx.clear();
     let handler = Rc::clone(&self.handler);
+    let deep_idle = self.cfg.deep_idle;
     let step = match self.idle.try_recv(key, &mut rx) {
       // A spurious readiness must not unpark: re-arm the one-shot watch and
-      // leave the connection parked.
-      Err(Error::Io(err)) if err.kind() == ErrorKind::WouldBlock => {
-        let _ = self.idle.rearm(key);
-        InlineStep::Parked
-      }
+      // leave the connection parked. A failed rearm loses the only readable
+      // notification of an EPOLLONESHOT slot, so the connection must close
+      // instead of becoming a zombie.
+      Err(Error::Io(err)) if err.kind() == ErrorKind::WouldBlock => match self.idle.rearm(key) {
+        Ok(()) => InlineStep::Parked,
+        Err(err) => {
+          log::debug!("anydb_net: idle rearm failed: {err:?}");
+          self.close_parked(key).await;
+          InlineStep::Closed
+        }
+      },
       // A clean end of stream closes the parked connection without rehydration.
       Ok(0) => {
+        self.close_parked(key).await;
+        InlineStep::Closed
+      }
+      Err(Error::Io(err)) if ktls_close_raw(err.raw_os_error()) => {
+        // kTLS reports `close_notify` through the error queue as EIO.
         self.close_parked(key).await;
         InlineStep::Closed
       }
       Err(_) => InlineStep::Unpark(Vec::new()),
       Ok(cnt) => {
         let outcome = match self.idle.slot_mut(key) {
-          Some(slot) => handler.try_inline_idle(&mut slot.session, &rx[..cnt], &mut tx),
+          Some(slot) => handler.try_inline_idle(&mut slot.session, mode, &rx[..cnt], &mut tx),
           None => InlineOutcome::Unpark,
         };
         match outcome {
@@ -535,10 +599,27 @@ where
               self.close_parked(key).await;
               InlineStep::Closed
             } else {
-              let _ = self.idle.rearm(key);
+              let now_ms = crate::unix_now_ms();
+              if let Some(slot) = self.idle.slot_mut(key) {
+                slot.idle_deadline_ms = slot.session.idle_deadline_ms();
+                slot.deep_at_ms = if deep_idle.is_zero() {
+                  0
+                } else {
+                  now_ms.saturating_add(u64::try_from(deep_idle.as_millis()).unwrap_or(u64::MAX))
+                };
+              }
               if consumed >= cnt {
-                InlineStep::Parked
+                match self.idle.rearm(key) {
+                  Ok(()) => InlineStep::Parked,
+                  Err(err) => {
+                    log::debug!("anydb_net: idle rearm failed: {err:?}");
+                    self.close_parked(key).await;
+                    InlineStep::Closed
+                  }
+                }
               } else {
+                // A pipelined tail needs the full path; no redundant rearm
+                // precedes the unpark, which already removes the watch.
                 InlineStep::Unpark(rx[consumed..cnt].to_vec())
               }
             }
@@ -565,7 +646,6 @@ where
 
   /// Releases one connection identifier and notifies the protocol hook.
   async fn close_id(&mut self, id: u64) {
-    self.abort_li.remove(&id);
     self.hook.conn_closed(id).await;
   }
 
@@ -598,20 +678,20 @@ where
     };
     let handler = Rc::clone(&self.handler);
     let stop = self.stop.clone();
-    spawn_local(async move {
+    self.cancel_task = Some(spawn_local(async move {
       loop {
         if stop.hit() {
           break;
         }
-        match select(port.recv(), stop.wait()).await {
-          Either::Right(()) => break,
-          Either::Left(Some(req)) => {
-            let _ = handler.handle_cancel(req.pid, req.secret_slice());
+        match select(stop.wait(), port.recv()).await {
+          Either::Left(()) => break,
+          Either::Right(Some(req)) => {
+            let _ = handler.handle_cancel(u64::from(req.pid), req.secret_slice());
           }
-          Either::Left(None) => break,
+          Either::Right(None) => break,
         }
       }
-    });
+    }));
   }
 
   /// Publishes the live active and parked connection counts.
@@ -628,12 +708,35 @@ where
     id
   }
 
-  /// Notifies parked connections, drains idle state and aborts stragglers.
-  async fn shutdown_drain(&mut self) {
+  /// Closes the accept gate, drains idle state and aborts stragglers.
+  async fn shutdown_drain(&mut self, listener_slot: Rc<RefCell<Option<NetListener>>>) {
     self.hook.shutdown_started();
+    // Closing the gate first stops new sessions from entering while parked
+    // connections still receive their shutdown diagnostic.
+    drop(self.gate.close());
+    if let Some(task) = self.accept_task.take() {
+      let _ = task.await;
+    }
+    if let Some(task) = self.cancel_task.take() {
+      let _ = task.await;
+    }
+    // The accept task returns the listener on exit, so the port is released
+    // before the core reports shutdown and a restart cannot hit EADDRINUSE.
+    let listener = listener_slot.borrow_mut().take();
+    if let Some(listener) = listener {
+      let _ = listener.close().await;
+    }
     let outcome = self.idle.drain_all();
+    let deadline = Instant::now() + DRAIN_TIMEOUT;
     for resumed in outcome.resumed_li {
-      self.hook.shutdown_idle(resumed).await;
+      let remaining = deadline.saturating_duration_since(Instant::now());
+      if timeout(remaining, self.hook.shutdown_idle(resumed))
+        .await
+        .is_err()
+      {
+        log::debug!("anydb_net: shutdown diagnostic timed out");
+        break;
+      }
     }
     for id in outcome.lost_id_li {
       self.close_id(id).await;
@@ -646,9 +749,7 @@ where
       .is_err()
     {
       self.hook.shutdown_abort();
-      for source in self.abort_li.values() {
-        source.abort();
-      }
+      self.shutdown_abort.abort();
       if timeout(DRAIN_TIMEOUT, self.gate.close()).await.is_err() {
         log::debug!("anydb_net: shutdown drain exceeded {DRAIN_TIMEOUT:?}");
       }
@@ -658,7 +759,7 @@ where
     // dropped queue.
     self.reap_done().await;
     self.done.borrow_mut().clear();
-    self.abort_li.clear();
+    self.incoming.borrow_mut().clear();
     self.publish_stat();
   }
 }
@@ -699,8 +800,20 @@ async fn run_conn<H: ProtocolServerSpi>(
   match handler.run_active(conn, token, idle_park_delay).await {
     RunOutcome::Idle(mut park) => {
       park.id = id;
-      SessionEnd::Parked(Box::new(park))
+      SessionEnd::Parked(park)
     }
-    RunOutcome::Closed(_) => SessionEnd::Closed(id),
+    RunOutcome::Closed => SessionEnd::Closed(id),
+  }
+}
+
+/// Rebuilds a resumed-connection view over one finished session request.
+fn park_to_resumed<S>(park: IdleParkReq<S>) -> ResumedConn<S> {
+  ResumedConn {
+    id: park.id,
+    io: park.io,
+    tls: park.tls,
+    abort: park.abort,
+    rx_prefix: Vec::new(),
+    session: park.session,
   }
 }

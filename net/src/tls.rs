@@ -12,10 +12,10 @@ use std::{fs, io::BufReader, path::Path, rc::Rc, sync::Arc};
 use hio::{
   buf::BufPool,
   net::current_net_core,
-  signal::{SignalError, watch_reload_with},
+  signal::{SignalError, SignalWatch, watch_reload_with},
+  tls::{TlsAcceptor, TlsError},
   try_current_driver,
 };
-use hio_tls::{TlsAcceptor, TlsError};
 use hipstr::HipStr;
 use rustls::{
   ServerConfig,
@@ -92,6 +92,8 @@ struct SlotInner {
   pool: Rc<BufPool>,
   /// ALPN protocols offered in preference order.
   alpn_li: Vec<Vec<u8>>,
+  /// Installed SIGHUP watch, cancelled when the slot is re-armed or dropped.
+  watch: RefCell<Option<SignalWatch>>,
 }
 
 impl TlsAcceptorSlot {
@@ -140,6 +142,7 @@ impl TlsAcceptorSlot {
         source: RefCell::new(source),
         pool,
         alpn_li,
+        watch: RefCell::new(None),
       }),
     })
   }
@@ -163,8 +166,10 @@ impl TlsAcceptorSlot {
   /// Returns a material or rustls configuration failure; the previous acceptor
   /// stays installed.
   pub fn reload(&self) -> Result<()> {
-    let source = self.inner.source.borrow().clone();
-    let acceptor = build_acceptor(&source, &self.inner.pool, &self.inner.alpn_li)?;
+    let acceptor = {
+      let source = self.inner.source.borrow();
+      build_acceptor(&source, &self.inner.pool, &self.inner.alpn_li)?
+    };
     *self.inner.cur.borrow_mut() = acceptor;
     Ok(())
   }
@@ -190,20 +195,55 @@ impl TlsAcceptorSlot {
   pub fn arm_reload(&self) -> Result<()> {
     let driver = try_current_driver().ok_or(Error::Signal(SignalError::NoRuntime))?;
     let slot = self.clone();
-    watch_reload_with(driver, move || {
+    let watch = watch_reload_with(driver, move || {
       if let Err(err) = slot.reload() {
         log::error!("anydb_net: TLS certificate reload failed: {err}");
       }
     })?;
+    // The slot owns the watch, so dropping or re-arming the acceptor cancels
+    // the previous signal task instead of leaking it for the runtime's life.
+    let previous = self.inner.watch.replace(Some(watch));
+    if let Some(previous) = previous {
+      previous.cancel();
+    }
     Ok(())
+  }
+
+  /// Cancels the installed SIGHUP watch, if any.
+  pub fn disarm_reload(&self) {
+    if let Some(watch) = self.inner.watch.borrow_mut().take() {
+      watch.cancel();
+    }
   }
 
   /// Path of the certificate file, or `None` for a DER source.
   #[inline]
-  pub fn cert_path(&self) -> Option<String> {
+  pub fn cert_path(&self) -> Option<HipStr<'static>> {
     match &*self.inner.source.borrow() {
-      TlsSource::Pem { cert, .. } => Some(cert.to_string()),
+      TlsSource::Pem { cert, .. } => Some(cert.clone()),
       TlsSource::Der { .. } => None,
+    }
+  }
+
+  /// Resolves the negotiated ALPN identifier reported by the TLS stream.
+  ///
+  /// The underlying stream keeps only the `h2`/`http/1.1` tag after a kTLS
+  /// offload, so a database protocol is returned from the configured list. A
+  /// single configured protocol is unambiguous; multiple protocols that the
+  /// kernel cannot distinguish stay unknown rather than being misreported.
+  #[inline]
+  pub fn negotiated_alpn(&self, reported: Option<&[u8]>, offloaded: bool) -> Option<Box<[u8]>> {
+    if let Some(protocol) = reported {
+      return Some(Box::from(protocol));
+    }
+    // Only a kernel-offloaded stream lost the userspace protocol record; a
+    // live userspace machine reporting `None` really negotiated nothing.
+    if !offloaded {
+      return None;
+    }
+    match self.inner.alpn_li.as_slice() {
+      [only] => Some(Box::from(only.as_slice())),
+      _ => None,
     }
   }
 }

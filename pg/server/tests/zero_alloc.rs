@@ -12,10 +12,10 @@ use std::{alloc::System, borrow::Cow, io, net::Ipv4Addr, rc::Rc};
 
 use anydb_base::{Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg};
 use anydb_engine_spi::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, InlineOutcome,
-  ProtocolServerSpi, RawConn, RunOutcome,
+  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, IdleTlsMode,
+  InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
-use anydb_net::{CoreCfg, CoreServer, IdleTls, ListenerCfg, NetListener, ResumedConn};
+use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener};
 use anydb_pg_net::{Incoming, Shutdown};
 use anydb_pg_proto::{
   BeMessage, BindMessage, DataRowFieldList, DescribeMessage, ExecuteMessage, FeMessage,
@@ -430,7 +430,7 @@ impl IdleSessionSpi for InlineIdle {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _overlay: DehydratedOverlay) -> Result<(), BaseError> {
+  fn rehydrate_overlay(&mut self, _epoch: u64, _payload: &[u8]) -> Result<(), BaseError> {
     Ok(())
   }
 }
@@ -454,7 +454,6 @@ struct InlineHandler {
 impl ProtocolServerSpi for InlineHandler {
   type Conn = InlineConn;
   type Idle = InlineIdle;
-  type CancelKeyMeta = ();
 
   async fn handshake(&self, raw: RawConn) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
     match raw {
@@ -476,27 +475,27 @@ impl ProtocolServerSpi for InlineHandler {
     while got.is_empty() {
       let (res, buf) = conn.io.read(vec![0_u8; 1]).await;
       if !matches!(res, Ok(1)) {
-        return RunOutcome::Closed(0);
+        return RunOutcome::Closed;
       }
       got.push(buf[0]);
     }
     if conn.io.write_all(got[..1].to_vec()).await.0.is_err() {
-      return RunOutcome::Closed(0);
+      return RunOutcome::Closed;
     }
     if !idle_park_delay.is_zero() {
       let _ = select(sleep(idle_park_delay), abort.aborted()).await;
     }
     if abort.is_aborted() {
-      return RunOutcome::Closed(0);
+      return RunOutcome::Closed;
     }
-    RunOutcome::Idle(IdleParkReq {
+    RunOutcome::Idle(Box::new(IdleParkReq {
       id: 0,
       io: conn.io,
       tls: IdleTls::Plain,
       abort,
       session: InlineIdle,
       deep_at_ms: 0,
-    })
+    }))
   }
 
   async fn resume(&self, idle: ResumedConn<Self::Idle>) -> Result<Self::Conn, BaseError> {
@@ -509,6 +508,7 @@ impl ProtocolServerSpi for InlineHandler {
   fn try_inline_idle(
     &self,
     _slot: &mut Self::Idle,
+    _tls: IdleTlsMode,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {

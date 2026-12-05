@@ -4,10 +4,9 @@ use core::mem::size_of;
 use std::{io, net::Ipv4Addr, rc::Rc, time::Duration};
 
 use anydb_base::Error as BaseError;
-use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi};
+use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTlsMode};
 use anydb_net::{
-  Error, IdleConnPool, IdleParkReq, IdleSlot, IdleTake, IdleTls, IdleTlsMode, IdleWake,
-  ListenerCfg, NetConn, NetListener, unix_now_ms,
+  Error, IdleConnPool, IdleSlot, IdleTake, IdleWake, ListenerCfg, NetConn, NetListener, unix_now_ms,
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt, page_byte},
@@ -34,7 +33,10 @@ impl MockSession {
     Self {
       can_dehydrate: true,
       idle_deadline_ms,
-      overlay: Some(DehydratedOverlay { epoch, payload }),
+      overlay: Some(DehydratedOverlay {
+        epoch,
+        payload: payload.into_boxed_slice(),
+      }),
       rehydrated: None,
     }
   }
@@ -53,8 +55,11 @@ impl IdleSessionSpi for MockSession {
     self.overlay.take()
   }
 
-  fn rehydrate_overlay(&mut self, overlay: DehydratedOverlay) -> Result<(), BaseError> {
-    self.rehydrated = Some(overlay);
+  fn rehydrate_overlay(&mut self, epoch: u64, payload: &[u8]) -> Result<(), BaseError> {
+    self.rehydrated = Some(DehydratedOverlay {
+      epoch,
+      payload: payload.to_vec().into_boxed_slice(),
+    });
     Ok(())
   }
 }
@@ -81,8 +86,8 @@ async fn tier0_to_tier1_park_and_resume() -> io::Result<()> {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
     let pool_buf = Rc::clone(&conn.pool);
     let peer = conn.peer;
-    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
-    assert_eq!(mode, IdleTlsMode::Plain);
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
+    assert_eq!(transport.tls.mode(), IdleTlsMode::Plain);
 
     let mut idle_pool =
       IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
@@ -91,7 +96,7 @@ async fn tier0_to_tier1_park_and_resume() -> io::Result<()> {
       .park(IdleParkReq {
         id: 101,
         io: transport.io,
-        tls: IdleTls::from_parts(mode, transport.tls),
+        tls: transport.tls,
         abort: abort.token(),
         session: MockSession::with_overlay(0, 7, b"guc=1;prep=2".to_vec()),
         deep_at_ms: 0,
@@ -101,10 +106,11 @@ async fn tier0_to_tier1_park_and_resume() -> io::Result<()> {
 
     let event = loop {
       match idle_pool.next_event().await.map_err(io::Error::other)? {
-        IdleWake::Ready(event_li) => {
-          break event_li
-            .into_iter()
-            .next()
+        IdleWake::Ready(cnt) => {
+          break idle_pool
+            .event_slice(cnt)
+            .first()
+            .copied()
             .ok_or_else(|| io::Error::other("missing ready event"))?;
         }
         IdleWake::Sweep => {}
@@ -123,13 +129,13 @@ async fn tier0_to_tier1_park_and_resume() -> io::Result<()> {
       .as_ref()
       .ok_or_else(|| io::Error::other("missing rehydrated overlay"))?;
     assert_eq!(restored.epoch, 7);
-    assert_eq!(restored.payload, b"guc=1;prep=2");
+    assert_eq!(restored.payload.as_ref(), b"guc=1;prep=2");
 
     let mut conn = NetConn::from_idle_transport(
       peer,
       anydb_net::IdleTransport {
         io: resumed.io,
-        tls: resumed.tls.into_state(),
+        tls: resumed.tls,
         pool: pool_buf,
       },
     );
@@ -169,7 +175,7 @@ async fn park_shrinks_hot_overlay_and_deep_sleep_uses_one_page() -> io::Result<(
 
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
-    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
     let now = unix_now_ms().max(1000);
     let mut idle_pool =
       IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
@@ -181,7 +187,7 @@ async fn park_shrinks_hot_overlay_and_deep_sleep_uses_one_page() -> io::Result<(
       .park(IdleParkReq {
         id: 303,
         io: transport.io,
-        tls: IdleTls::from_parts(mode, transport.tls),
+        tls: transport.tls,
         abort: abort.token(),
         session: MockSession::with_overlay(now + 60_000, 3, payload),
         deep_at_ms: now,
@@ -233,7 +239,7 @@ async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
 
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
-    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
     let now = unix_now_ms().max(1000);
     let mut idle_pool =
       IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
@@ -242,7 +248,7 @@ async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
       .park(IdleParkReq {
         id: 202,
         io: transport.io,
-        tls: IdleTls::from_parts(mode, transport.tls),
+        tls: transport.tls,
         abort: abort.token(),
         session: MockSession::with_overlay(now + 60_000, 42, big_payload),
         deep_at_ms: now + 20,
@@ -256,10 +262,11 @@ async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
 
     let event = loop {
       match idle_pool.next_event().await.map_err(io::Error::other)? {
-        IdleWake::Ready(event_li) => {
-          break event_li
-            .into_iter()
-            .next()
+        IdleWake::Ready(cnt) => {
+          break idle_pool
+            .event_slice(cnt)
+            .first()
+            .copied()
             .ok_or_else(|| io::Error::other("missing ready event"))?;
         }
         IdleWake::Sweep => {}
@@ -277,7 +284,7 @@ async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
       .as_ref()
       .ok_or_else(|| io::Error::other("missing rehydrated deep overlay"))?;
     assert_eq!(restored.epoch, 42);
-    assert_eq!(restored.payload, expected_payload);
+    assert_eq!(restored.payload.as_ref(), expected_payload);
     Ok(())
   };
 
@@ -311,13 +318,13 @@ async fn sweep_expires_deadline_and_aborted_slots() -> io::Result<()> {
     let now = unix_now_ms().max(1000);
 
     let c1 = listener.accept_plain().await.map_err(io::Error::other)?;
-    let (t1, m1) = c1.into_idle_transport().map_err(io::Error::other)?;
+    let t1 = c1.into_idle_transport().map_err(io::Error::other)?;
     let abort1 = AbortSource::new();
     idle_pool
       .park(IdleParkReq {
         id: 1,
         io: t1.io,
-        tls: IdleTls::from_parts(m1, t1.tls),
+        tls: t1.tls,
         abort: abort1.token(),
         session: MockSession::with_overlay(now + 50, 1, b"exp".to_vec()),
         deep_at_ms: 0,
@@ -325,13 +332,13 @@ async fn sweep_expires_deadline_and_aborted_slots() -> io::Result<()> {
       .map_err(io::Error::other)?;
 
     let c2 = listener.accept_plain().await.map_err(io::Error::other)?;
-    let (t2, m2) = c2.into_idle_transport().map_err(io::Error::other)?;
+    let t2 = c2.into_idle_transport().map_err(io::Error::other)?;
     let abort2 = AbortSource::new();
     idle_pool
       .park(IdleParkReq {
         id: 2,
         io: t2.io,
-        tls: IdleTls::from_parts(m2, t2.tls),
+        tls: t2.tls,
         abort: abort2.token(),
         session: MockSession::with_overlay(0, 2, b"abt".to_vec()),
         deep_at_ms: 0,
@@ -374,7 +381,7 @@ async fn peer_hangup_reports_closed() -> io::Result<()> {
 
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
-    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
     let mut idle_pool =
       IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
@@ -382,7 +389,7 @@ async fn peer_hangup_reports_closed() -> io::Result<()> {
       .park(IdleParkReq {
         id: 77,
         io: transport.io,
-        tls: IdleTls::from_parts(mode, transport.tls),
+        tls: transport.tls,
         abort: abort.token(),
         session: MockSession {
           can_dehydrate: true,
@@ -396,10 +403,11 @@ async fn peer_hangup_reports_closed() -> io::Result<()> {
 
     let event = loop {
       match idle_pool.next_event().await.map_err(io::Error::other)? {
-        IdleWake::Ready(event_li) => {
-          break event_li
-            .into_iter()
-            .next()
+        IdleWake::Ready(cnt) => {
+          break idle_pool
+            .event_slice(cnt)
+            .first()
+            .copied()
             .ok_or_else(|| io::Error::other("missing hup event"))?;
         }
         IdleWake::Sweep => {}
@@ -437,7 +445,7 @@ async fn rejects_non_dehydratable_session() -> io::Result<()> {
 
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
-    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
     let mut idle_pool =
       IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
@@ -445,7 +453,7 @@ async fn rejects_non_dehydratable_session() -> io::Result<()> {
       .park(IdleParkReq {
         id: 99,
         io: transport.io,
-        tls: IdleTls::from_parts(mode, transport.tls),
+        tls: transport.tls,
         abort: abort.token(),
         session: MockSession {
           can_dehydrate: false,
@@ -492,14 +500,14 @@ async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
     let now = unix_now_ms().max(1000);
     for idx in 0..CNT {
       let conn = listener.accept_plain().await.map_err(io::Error::other)?;
-      let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+      let transport = conn.into_idle_transport().map_err(io::Error::other)?;
       let abort = AbortSource::new();
       let deep_at_ms = if idx < CNT / 2 { now + 10 } else { now + 5000 };
       idle_pool
         .park(IdleParkReq {
           id: idx as u64 + 1,
           io: transport.io,
-          tls: IdleTls::from_parts(mode, transport.tls),
+          tls: transport.tls,
           abort: abort.token(),
           session: MockSession::with_overlay(now + 200, idx as u64, vec![idx as u8; 64]),
           deep_at_ms,
@@ -551,7 +559,7 @@ async fn inline_try_recv_send_rearm_serves_without_unpark() -> io::Result<()> {
 
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
-    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
     let mut idle_pool =
       IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
@@ -559,7 +567,7 @@ async fn inline_try_recv_send_rearm_serves_without_unpark() -> io::Result<()> {
       .park_keyed(IdleParkReq {
         id: 7,
         io: transport.io,
-        tls: IdleTls::from_parts(mode, transport.tls),
+        tls: transport.tls,
         abort: abort.token(),
         session: MockSession::with_overlay(0, 1, b"inline".to_vec()),
         deep_at_ms: 0,

@@ -352,10 +352,7 @@ impl CdcPipeline<GrpcCdcSource> {
 /// value are local writes.
 #[must_use]
 pub fn origin_of(txn_source: u64) -> CdcOrigin {
-  let Ok(tag) = u8::try_from(txn_source) else {
-    return CdcOrigin::Local;
-  };
-  CdcOrigin::replica(tag).unwrap_or(CdcOrigin::Local)
+  CdcOrigin::from_txn_source(txn_source)
 }
 
 /// Converts one client event into the owned pipeline view.

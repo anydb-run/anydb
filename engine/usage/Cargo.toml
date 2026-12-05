@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
-anydb_engine_spi.workspace = true
+anydb_engine_spi = { workspace = true, default-features = false }
 anydb_tuple.workspace = true
 hio = { workspace = true, features = ["chan"] }
 ihash = "0.2.5"

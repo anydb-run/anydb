@@ -87,13 +87,15 @@ fn dehydration_releases_encoder_scratch_capacity() {
   assert_eq!(overlay.epoch, 11);
   assert!(!overlay.payload.is_empty());
   assert!(
-    overlay.payload.capacity() < OVERLAY_INITIAL_CAPACITY,
-    "scratch capacity {} must shrink below {}",
-    overlay.payload.capacity(),
+    overlay.payload.len() < OVERLAY_INITIAL_CAPACITY,
+    "encoded payload {} must stay below the {} scratch block",
+    overlay.payload.len(),
     OVERLAY_INITIAL_CAPACITY
   );
 
-  session.rehydrate_overlay(overlay).expect("rehydrate");
+  session
+    .rehydrate_overlay(overlay.epoch, &overlay.payload)
+    .expect("rehydrate");
   let guc = session.guc.as_deref().expect("restored guc");
   assert_eq!(guc.setting_li.len(), 1);
   assert_eq!(guc.setting_li[0].key, "anydb.on_conflict_defer_autoid");

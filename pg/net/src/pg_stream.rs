@@ -19,6 +19,7 @@
 use core::{cell::Cell, fmt, time::Duration};
 use std::rc::Rc;
 
+use anydb_engine_spi::IdleTls;
 use anydb_net::{IdleTransport, IoStream, NetConn, RecvBuf};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, BufPool, ReadRentExt, SizeClass, WriteRentExt},
@@ -26,7 +27,6 @@ use hio::{
   tcp::TcpStream,
   time::timeout,
 };
-use hio_tls::TlsState;
 
 use crate::{
   cfg::{FRAME_HEADER_LEN, LEN_FIELD_LEN, MIN_FRAME_LEN, MIN_STARTUP_LEN, StreamCfg},
@@ -81,8 +81,8 @@ pub struct StartupPacket<'a> {
 pub struct IdleState {
   /// Plain TCP transport below TLS.
   pub io: TcpStream,
-  /// Userspace TLS state; `None` after kernel offload or for a plain stream.
-  pub tls: Option<TlsState>,
+  /// Parked TLS mode and optional userspace state.
+  pub tls: IdleTls,
   /// Channel tuning.
   pub cfg: StreamCfg,
   /// Per-core pool the rebuilt channel leases from.
@@ -700,7 +700,7 @@ impl PgStream<IoStream> {
       return Err(Error::IdleWouldBlock);
     }
     let Self { io, pool, cfg, .. } = self;
-    let (transport, _) = NetConn::new(None, io, pool).into_idle_transport()?;
+    let transport = NetConn::new(None, io, pool).into_idle_transport()?;
     Ok(IdleState {
       io: transport.io,
       tls: transport.tls,

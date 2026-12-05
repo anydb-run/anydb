@@ -10,7 +10,8 @@ use core::{future::Future, mem::take, pin::Pin, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutKind};
-use anydb_net::{IdleParkReq, IdleTls, IdleTlsMode, unix_now_ms};
+use anydb_engine_spi::IdleParkReq;
+use anydb_net::unix_now_ms;
 use anydb_pg_err::{
   PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION,
   SQLSTATE_QUERY_CANCELED,
@@ -1451,7 +1452,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     drop(session);
     let secret = cancel.secret;
     let peer = conn.peer;
-    let tls_mode = stream_tls_mode(&conn);
     let Ok(state) = conn.into_idle() else {
       return Ok(RunEnd::Closed { pid });
     };
@@ -1474,7 +1474,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     Ok(RunEnd::Idle(Box::new(IdleParkReq {
       id: 0,
       io,
-      tls: IdleTls::from_parts(tls_mode, tls),
+      tls,
       abort,
       session: PgIdleSession {
         pid,
@@ -1570,19 +1570,6 @@ fn send_show_description(conn: &mut Conn, name: &str) -> Result<Control> {
   let field = FieldDescription::new(name, SqlType::Text, FormatCode::Text);
   encode::send_row_description(conn, slice::from_ref(&field))?;
   Ok(Control::Continue)
-}
-
-/// Reads the TLS mode of a channel before draining it.
-fn stream_tls_mode(conn: &Conn) -> IdleTlsMode {
-  if conn.stream.io().is_tls() {
-    if conn.stream.io().is_ktls_offloaded() {
-      IdleTlsMode::Ktls
-    } else {
-      IdleTlsMode::UserTls
-    }
-  } else {
-    IdleTlsMode::Plain
-  }
 }
 
 /// Returns true if `sql` contains `;` outside single- or double-quoted strings.

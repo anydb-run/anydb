@@ -1,6 +1,12 @@
 //! Integration tests verifying static-dispatch SPI traits and multi-protocol login routing.
 
-use core::{convert::Infallible, future::Future, mem::size_of};
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  mem::size_of,
+  task::Context,
+  time::Duration,
+};
 
 use anydb_base::{
   DatabaseId, EngineKind, Error, KeyspaceLayout, RoleId, RoleScope, TenantId, TimeoutBudget,
@@ -8,18 +14,21 @@ use anydb_base::{
 };
 use anydb_engine_spi::{
   CdcOrigin, ChangeOp, ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq,
-  EngineModuleSpi, EngineSessionSpi, IdleSessionSpi, LogicalBatch, LogicalMutation, LoginRoute,
-  ReplSinkSpi, ReplSourceSpi, SessionIdentity, UsageSinkSpi,
+  EngineModuleSpi, EngineSessionSpi, IdleSessionSpi, IdleTls, IdleTlsMode, InlineOutcome,
+  LogicalBatch, LogicalMutation, LoginRoute, ProtocolServerSpi, ReplSinkSpi, ReplSourceSpi,
+  ReplicaTag, SessionIdentity, UsageSinkSpi,
 };
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
 
-struct MockAuth;
+struct MockAuth {
+  released: Cell<u64>,
+}
 
 impl EngineAuthSpi for MockAuth {
   type Lookup = TenantId;
 
-  async fn resolve_auth(&mut self, req: &EngineLoginReq<'_>) -> Result<Self::Lookup, Error> {
+  async fn resolve_auth(&self, req: &EngineLoginReq<'_>) -> Result<Self::Lookup, Error> {
     let resolved = req.resolve();
     if resolved.tenant_name == Some("acme") {
       return Ok(TenantId::new(42));
@@ -28,17 +37,18 @@ impl EngineAuthSpi for MockAuth {
   }
 
   async fn acquire_conn_lease(
-    &mut self,
+    &self,
     engine: EngineKind,
     tenant_id: TenantId,
     db_id: DatabaseId,
     role_id: RoleId,
   ) -> Result<ConnLease, Error> {
-    Ok(ConnLease::new(engine, tenant_id, db_id, role_id))
+    Ok(ConnLease::new(engine, tenant_id, db_id, role_id, 7, 60_000))
   }
 
-  fn release_conn_lease(&mut self, lease: ConnLease) {
-    assert_eq!(lease.engine(), EngineKind::Valkey);
+  async fn release_conn_lease(&self, lease: ConnLease) -> Result<(), Error> {
+    self.released.set(lease.lease_id());
+    Ok(())
   }
 }
 
@@ -61,18 +71,20 @@ impl IdleSessionSpi for MockSession {
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
     Some(DehydratedOverlay {
       epoch: self.saved_epoch,
-      payload: vec![1, 2, 3],
+      payload: vec![1, 2, 3].into_boxed_slice(),
     })
   }
 
-  fn rehydrate_overlay(&mut self, overlay: DehydratedOverlay) -> Result<(), Error> {
-    self.saved_epoch = overlay.epoch;
+  fn rehydrate_overlay(&mut self, epoch: u64, payload: &[u8]) -> Result<(), Error> {
+    assert_eq!(payload, [1, 2, 3]);
+    self.saved_epoch = epoch;
     Ok(())
   }
 }
 
 impl EngineSessionSpi for MockSession {
   const ENGINE: EngineKind = EngineKind::Valkey;
+  type Idle = Self;
 
   fn identity(&self) -> &SessionIdentity {
     &self.id
@@ -82,8 +94,9 @@ impl EngineSessionSpi for MockSession {
     self.budget
   }
 
-  async fn abort_on_timeout(&mut self, kind: TimeoutKind) {
+  async fn rollback_on_timeout(&mut self, kind: TimeoutKind) -> Result<(), Error> {
     self.aborted = Some(kind);
+    Ok(())
   }
 
   fn take_usage_slice(&mut self, window_start_ms: u64) -> Option<UsageSlice> {
@@ -98,6 +111,10 @@ impl EngineSessionSpi for MockSession {
     slice.window_start_ms = window_start_ms;
     Some(slice)
   }
+
+  fn into_idle(self) -> Option<Self::Idle> {
+    Some(self)
+  }
 }
 
 struct MockRepl {
@@ -106,21 +123,23 @@ struct MockRepl {
 
 impl ReplSourceSpi for MockRepl {
   const ENGINE: EngineKind = EngineKind::Valkey;
+  type Batch<'a> = LogicalBatch<'a>;
+  type Checkpoint = Tso;
 
-  fn txn_source_tag(&self) -> u8 {
-    3
+  fn txn_source_tag(&self) -> ReplicaTag {
+    ReplicaTag::new(3).expect("valid replica tag")
   }
 
-  async fn apply_batch(
-    &mut self,
-    batch: &LogicalBatch<'_>,
-    _abort: &hio_sync::AbortToken,
+  async fn apply_batch<'a>(
+    &'a mut self,
+    batch: &'a Self::Batch<'a>,
+    _abort: &'a hio_sync::AbortToken,
   ) -> Result<Tso, Error> {
     self.last_ts = batch.resolved_ts;
     Ok(self.last_ts)
   }
 
-  fn checkpoint_ts(&self) -> Tso {
+  fn checkpoint(&self) -> Tso {
     self.last_ts
   }
 }
@@ -151,18 +170,51 @@ impl EngineModuleSpi for MockValkeyModule {
   type Session = MockSession;
   type ReplSource = MockRepl;
   type ReplSink = MockRepl;
+  type Server = MockServer;
+}
+
+/// Minimal protocol server proving the driver seam stays statically dispatched.
+struct MockServer;
+
+impl ProtocolServerSpi for MockServer {
+  type Conn = ();
+  type Idle = MockSession;
+
+  async fn handshake(
+    &self,
+    _raw: anydb_engine_spi::RawConn,
+  ) -> Result<anydb_engine_spi::HandshakeOutcome<Self::Conn>, Error> {
+    Err(Error::Protocol("not implemented"))
+  }
+
+  async fn run_active(
+    &self,
+    _conn: Self::Conn,
+    _abort: hio_sync::AbortToken,
+    _idle_park_delay: Duration,
+  ) -> anydb_engine_spi::RunOutcome<Self::Idle> {
+    anydb_engine_spi::RunOutcome::Closed
+  }
+
+  async fn resume(
+    &self,
+    _idle: anydb_engine_spi::ResumedConn<Self::Idle>,
+  ) -> Result<Self::Conn, Error> {
+    Err(Error::Protocol("not implemented"))
+  }
 }
 
 struct MockUsageCollector {
-  slice_li: Vec<UsageSlice>,
+  slice_li: RefCell<Vec<UsageSlice>>,
 }
 
 impl UsageSinkSpi for MockUsageCollector {
-  fn record_slice(&mut self, slice: UsageSlice) {
-    self.slice_li.push(slice);
+  fn record_slice(&self, slice: UsageSlice) -> bool {
+    self.slice_li.borrow_mut().push(slice);
+    true
   }
 
-  async fn flush(&mut self) -> Result<(), Error> {
+  async fn flush(&self) -> Result<(), Error> {
     Ok(())
   }
 }
@@ -170,16 +222,10 @@ impl UsageSinkSpi for MockUsageCollector {
 fn block_ready<F: Future>(fut: F) -> F::Output {
   use core::{
     pin::pin,
-    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+    task::{Poll, Waker},
   };
-  const fn noop(_: *const ()) {}
-  fn clone(p: *const ()) -> RawWaker {
-    RawWaker::new(p, &VTABLE)
-  }
-  const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-  // SAFETY: no-op vtable with unit pointer never dereferences memory.
-  let waker = unsafe { Waker::from_raw(RawWaker::new(&(), &VTABLE)) };
-  let mut cx = Context::from_waker(&waker);
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
   let fut = pin!(fut);
   match fut.poll(&mut cx) {
     Poll::Ready(out) => out,
@@ -214,13 +260,63 @@ fn login_routing_precedence_across_engines() {
 }
 
 #[test]
+fn sni_tenant_rejects_malformed_hosts() {
+  let base = EngineLoginReq {
+    engine: EngineKind::Pg,
+    role_name: "app",
+    database_name: "db",
+    tenant_hint: None,
+    sni_host: None,
+    is_tls: true,
+    default_tenant: None,
+  };
+  let tenant = |host: &'static str| {
+    EngineLoginReq {
+      sni_host: Some(host),
+      ..base
+    }
+    .sni_tenant()
+  };
+  assert_eq!(tenant("acme.anydb.run"), Some("acme"));
+  assert_eq!(tenant("acme.anydb.run."), Some("acme"));
+  assert_eq!(tenant("127.0.0.1"), None);
+  assert_eq!(tenant("127.0.0.1."), None);
+  assert_eq!(tenant("[::ffff:127.0.0.1]"), None);
+  assert_eq!(tenant("acme.."), None);
+  assert_eq!(tenant("acme. "), None);
+  assert_eq!(tenant(".acme"), None);
+  assert_eq!(tenant("acme"), None);
+}
+
+#[test]
 fn cdc_origin_validates_anti_loop_range() {
   assert_eq!(CdcOrigin::Local.txn_source(), 0);
   assert!(!CdcOrigin::Local.is_replica());
   assert!(CdcOrigin::replica(0).is_err());
   assert!(CdcOrigin::replica(16).is_err());
-  let rep = CdcOrigin::replica(15);
-  assert!(matches!(rep, Ok(CdcOrigin::Replica(15))));
+  assert_eq!(CdcOrigin::replica(15).expect("valid").txn_source(), 15);
+  assert_eq!(CdcOrigin::from_txn_source(0), CdcOrigin::Local);
+  assert_eq!(CdcOrigin::from_txn_source(16), CdcOrigin::Local);
+  assert_eq!(CdcOrigin::from_txn_source(u64::MAX), CdcOrigin::Local);
+  assert_eq!(
+    CdcOrigin::from_txn_source(3 | (1_u64 << 40)),
+    CdcOrigin::Replica(ReplicaTag::new(3).expect("valid"))
+  );
+  assert_eq!(size_of::<CdcOrigin>(), 1);
+}
+
+#[test]
+fn idle_tls_from_parts_rejects_inconsistent_pairs() {
+  assert!(matches!(
+    IdleTls::from_parts(IdleTlsMode::Plain, None),
+    Ok(IdleTls::Plain)
+  ));
+  assert!(matches!(
+    IdleTls::from_parts(IdleTlsMode::Ktls, None),
+    Ok(IdleTls::Ktls)
+  ));
+  assert!(IdleTls::from_parts(IdleTlsMode::UserTls, None).is_err());
+  assert!(IdleTls::from_parts(IdleTlsMode::Plain, None).is_ok());
 }
 
 #[test]
@@ -232,7 +328,9 @@ fn module_auth_session_repl_and_metering_compose_statically() {
     "anydb_valkey"
   );
 
-  let mut auth = MockAuth;
+  let auth = MockAuth {
+    released: Cell::new(0),
+  };
   let lease = block_ready(auth.acquire_conn_lease(
     EngineKind::Valkey,
     TenantId::new(10),
@@ -242,7 +340,10 @@ fn module_auth_session_repl_and_metering_compose_statically() {
   assert!(lease.is_ok());
   if let Ok(token) = lease {
     assert_eq!(token.tenant_id(), TenantId::new(10));
-    auth.release_conn_lease(token);
+    assert_eq!(token.lease_id(), 7);
+    assert_eq!(token.expires_at_ms(), 60_000);
+    assert!(block_ready(auth.release_conn_lease(token)).is_ok());
+    assert_eq!(auth.released.get(), 7);
   }
 
   let mut session = MockSession {
@@ -271,30 +372,31 @@ fn module_auth_session_repl_and_metering_compose_statically() {
   let overlay = session.dehydrate_overlay();
   assert!(overlay.is_some());
   if let Some(ov) = overlay {
-    assert!(session.rehydrate_overlay(ov).is_ok());
+    assert!(session.rehydrate_overlay(ov.epoch, &ov.payload).is_ok());
   }
+  assert!(block_ready(session.rollback_on_timeout(TimeoutKind::Statement)).is_ok());
+  assert_eq!(session.aborted, Some(TimeoutKind::Statement));
 
-  let mut collector = MockUsageCollector {
-    slice_li: Vec::new(),
+  let collector = MockUsageCollector {
+    slice_li: RefCell::new(Vec::new()),
   };
   if let Some(slice) = session.take_usage_slice(1_000) {
-    collector.record_slice(slice);
+    assert!(collector.record_slice(slice));
   }
-  assert_eq!(collector.slice_li.len(), 1);
+  assert_eq!(collector.slice_li.borrow().len(), 1);
   assert!(block_ready(collector.flush()).is_ok());
 
   let mut repl = MockRepl { last_ts: Tso::ZERO };
   let src = AbortSource::new();
-  let mut mut_item = LogicalMutation {
+  let mut_item = LogicalMutation {
     op: ChangeOp::Put,
     key: b"k1",
     value: Some(b"v1"),
     old_value: None,
     start_ts: Tso::new(1),
     commit_ts: Tso::new(2),
-    origin: CdcOrigin::Local,
+    origin: CdcOrigin::Replica(repl.txn_source_tag()),
   };
-  mut_item.origin = CdcOrigin::Replica(repl.txn_source_tag());
   let mut_li = [mut_item];
   let batch = LogicalBatch {
     engine: EngineKind::Valkey,
@@ -304,8 +406,14 @@ fn module_auth_session_repl_and_metering_compose_statically() {
   let abort = src.token();
   let applied = block_ready(repl.apply_batch(&batch, &abort));
   assert!(matches!(applied, Ok(ts) if ts == Tso::new(2)));
-  assert_eq!(repl.checkpoint_ts(), Tso::new(2));
+  assert_eq!(repl.checkpoint(), Tso::new(2));
   let frame = block_ready(repl.encode_batch(&batch, &abort));
   assert!(matches!(frame, Ok(Some(1))));
-  assert_eq!(size_of::<Infallible>(), 0);
+
+  assert!(matches!(
+    MockServer.try_inline_idle(&mut session, IdleTlsMode::Plain, &[], &mut Vec::new()),
+    InlineOutcome::Unpark
+  ));
+  assert!(!MockServer.handle_cancel(1, &[]));
+  assert!(session.into_idle().is_some());
 }

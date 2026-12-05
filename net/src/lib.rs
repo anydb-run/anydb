@@ -12,10 +12,9 @@ mod shutdown;
 mod stream;
 mod tls;
 
-pub use anydb_engine_spi::{IdleParkReq, IdleTls, IdleTlsMode, RawConn, ResumedConn};
 pub use buf::RecvBuf;
 pub use cancel::{
-  CANCEL_KEY_LEN, CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq, CancelRouter,
+  CANCEL_INBOX_CAP, CANCEL_KEY_LEN, CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq,
   CancelRx, CancelTx, MAX_CANCEL_SECRET_LEN, MIN_CANCEL_SECRET_LEN, derive_cancel_secret,
   serve_cancel,
 };

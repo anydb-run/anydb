@@ -33,7 +33,7 @@ ihash = "0.2.5"
 log = "0.4.35"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_engine_spi.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_net.workspace = true
 anydb_parser.workspace = true
 anydb_pg_err.workspace = true

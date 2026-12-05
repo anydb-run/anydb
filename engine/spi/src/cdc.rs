@@ -1,12 +1,52 @@
 //! Shared CDC mutation batch, anti-loop origin tagging and replication SPI traits.
 
-use core::future::Future;
+use core::{future::Future, num::NonZeroU8};
 
 use anydb_base::{EngineKind, Error, Tso};
 use hio_sync::AbortToken;
 
 /// Anti-loop `txn_source` ceiling supported by TiKV CDC (`1..=15` reserved for inbound replicas).
 pub const MAX_REPLICA_SOURCE_TAG: u8 = 15;
+
+/// Validated non-zero anti-loop `txn_source` tag.
+///
+/// The private field and the `1..=15` constructor invariant make an illegal
+/// tag unrepresentable: `CdcOrigin` still fits in one byte thanks to the
+/// `NonZeroU8` niche, and no caller can build a replica origin that TiKV CDC
+/// would either ignore or confuse with its reserved high bits.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReplicaTag(NonZeroU8);
+
+impl ReplicaTag {
+  /// Smallest valid tag, used by single-source default configurations.
+  pub const MIN: Self = match NonZeroU8::new(1) {
+    Some(tag) => Self(tag),
+    None => unreachable!(),
+  };
+
+  /// Validates a replica source tag in `1..=15`.
+  ///
+  /// # Errors
+  ///
+  /// Rejects zero (local origin) and any value above the TiKV-reserved range.
+  pub const fn new(tag: u8) -> Result<Self, Error> {
+    if tag == 0 || tag > MAX_REPLICA_SOURCE_TAG {
+      return Err(Error::Scope("cdc replica source tag must be in 1..=15"));
+    }
+    match NonZeroU8::new(tag) {
+      Some(tag) => Ok(Self(tag)),
+      None => Err(Error::Scope("cdc replica source tag must be in 1..=15")),
+    }
+  }
+
+  /// Numeric low-byte tag written onto TiKV mutation requests.
+  #[inline]
+  #[must_use]
+  pub const fn get(self) -> u8 {
+    self.0.get()
+  }
+}
 
 /// Origin of a storage mutation used by `engine/cdc` to suppress replication echo loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -15,16 +55,34 @@ pub enum CdcOrigin {
   #[default]
   Local,
   /// Inbound replication write tagged with low-byte `txn_source` in `1..=15`.
-  Replica(u8),
+  Replica(ReplicaTag),
 }
 
 impl CdcOrigin {
   /// Validates a replica source tag in `1..=15`.
-  pub const fn replica(tag: u8) -> Result<Self, Error> {
-    if tag == 0 || tag > MAX_REPLICA_SOURCE_TAG {
-      return Err(Error::Scope("cdc replica source tag must be in 1..=15"));
+  ///
+  /// # Errors
+  ///
+  /// Forwards the [`ReplicaTag::new`] validation failure.
+  pub fn replica(tag: u8) -> Result<Self, Error> {
+    match ReplicaTag::new(tag) {
+      Ok(tag) => Ok(Self::Replica(tag)),
+      Err(err) => Err(err),
     }
-    Ok(Self::Replica(tag))
+  }
+
+  /// Decodes a raw TiKV `txn_source` using the TiKV 9 low-byte mask.
+  ///
+  /// TiKV reserves the high bits for flags such as `LOSSY_DDL_REORG_SOURCE`,
+  /// so only `raw & 0xFF` carries the anti-loop tag.
+  #[inline]
+  #[must_use]
+  pub fn from_txn_source(raw: u64) -> Self {
+    let low = (raw & 0xFF) as u8;
+    match ReplicaTag::new(low) {
+      Ok(tag) => Self::Replica(tag),
+      Err(_) => Self::Local,
+    }
   }
 
   /// Whether this write came from a remote replication source.
@@ -40,7 +98,7 @@ impl CdcOrigin {
   pub const fn txn_source(self) -> u8 {
     match self {
       Self::Local => 0,
-      Self::Replica(tag) => tag,
+      Self::Replica(tag) => tag.get(),
     }
   }
 }
@@ -85,22 +143,35 @@ pub struct LogicalBatch<'a> {
 }
 
 /// Inbound replica applier SPI driven by external primary replication streams.
+///
+/// Each engine owns its native record format and checkpoint: PostgreSQL uses
+/// `pgoutput` frames with a WAL LSN, MariaDB uses GTID, Oracle uses SCN and
+/// Valkey uses `(replid, offset)`. The TiKV-shaped [`LogicalBatch`] stays on the
+/// outbound [`ReplSinkSpi`] side only.
 pub trait ReplSourceSpi {
   /// Engine receiving inbound replicated changes.
   const ENGINE: EngineKind;
 
+  /// Borrowed native batch of one upstream commit.
+  type Batch<'a>
+  where
+    Self: 'a;
+
+  /// Native durable checkpoint of the upstream stream.
+  type Checkpoint: Copy + PartialEq + Eq;
+
   /// Non-zero `txn_source` tag written onto TiKV mutations to prevent CDC echo loops.
-  fn txn_source_tag(&self) -> u8;
+  fn txn_source_tag(&self) -> ReplicaTag;
 
-  /// Applies a decoded upstream batch transactionally and returns the persisted checkpoint TSO.
-  fn apply_batch(
-    &mut self,
-    batch: &LogicalBatch<'_>,
-    abort: &AbortToken,
-  ) -> impl Future<Output = Result<Tso, Error>>;
+  /// Applies a decoded upstream batch transactionally and returns its checkpoint.
+  fn apply_batch<'a>(
+    &'a mut self,
+    batch: &'a Self::Batch<'a>,
+    abort: &'a AbortToken,
+  ) -> impl Future<Output = Result<Self::Checkpoint, Error>> + 'a;
 
-  /// Last durably persisted source checkpoint TSO.
-  fn checkpoint_ts(&self) -> Tso;
+  /// Last durably persisted source checkpoint.
+  fn checkpoint(&self) -> Self::Checkpoint;
 }
 
 /// Outbound replication encoder SPI driven by `engine/cdc` `ResolvedTs` change streams.
@@ -120,6 +191,6 @@ pub trait ReplSinkSpi {
     abort: &AbortToken,
   ) -> impl Future<Output = Result<Option<Self::Frame<'a>>, Error>>;
 
-  /// Advances the durable subscriber confirmation watermark (feeding PD `ServiceSafePointV2`).
+  /// Advances the durable subscriber confirmation watermark for the PD 9 GC safe point.
   fn ack_watermark(&mut self, confirmed_ts: Tso) -> impl Future<Output = Result<(), Error>>;
 }

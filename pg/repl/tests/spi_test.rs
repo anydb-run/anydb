@@ -9,13 +9,13 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_engine_spi::{
-  CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi,
+  CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
 };
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg};
 use anydb_pg_repl::{
   ChangeBatch, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec, Origin,
-  PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend, ReplConfig, Result, SlotState,
-  StreamSetup, slot_key,
+  PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend, ReplConfig, Result,
+  SlotState, StreamSetup, slot_key,
 };
 use anydb_store::encode_row;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
@@ -339,36 +339,24 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
   }
   .encode(PgOutputVersion::V4, &mut frame)
   .expect("encode begin");
-  let mutation = LogicalMutation {
-    op: ChangeOp::Put,
-    key: &[],
-    value: Some(&frame),
-    old_value: None,
-    start_ts: Tso::new(10),
-    commit_ts: Tso::new(100),
-    origin: CdcOrigin::Replica(REPL_SOURCE_TAG),
-  };
-  let batch = LogicalBatch {
-    engine: EngineKind::Pg,
-    resolved_ts: Tso::new(100),
-    mutation_li: &[mutation],
+  let record_li = [frame.as_slice()];
+  let batch = PgReplBatch {
+    source_tag: ReplicaTag::new(REPL_SOURCE_TAG).expect("valid tag"),
+    record_li: &record_li,
+    checkpoint_lsn: 100,
   };
   let abort = AbortSource::new().token();
   let checkpoint = runtime.block_on(async {
     let mut source = PgReplSource::new(&mut state, &mut sink);
     source.apply_batch(&batch, &abort).await
   });
-  assert_eq!(checkpoint.expect("apply").get(), 100);
+  assert_eq!(checkpoint.expect("apply"), 100);
   assert_eq!(sink.begin_li, vec![u64::from(REPL_SOURCE_TAG)]);
 
-  let local = [LogicalMutation {
-    origin: CdcOrigin::Local,
-    ..mutation
-  }];
-  let local_batch = LogicalBatch {
-    engine: EngineKind::Pg,
-    resolved_ts: Tso::new(100),
-    mutation_li: &local,
+  let local_batch = PgReplBatch {
+    source_tag: ReplicaTag::new(2).expect("valid tag"),
+    record_li: &record_li,
+    checkpoint_lsn: 100,
   };
   let mut source = PgReplSource::new(&mut state, &mut sink);
   assert!(

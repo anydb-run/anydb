@@ -15,33 +15,29 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
-anydb_engine_spi.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
 hio = { workspace = true, default-features = false, features = [
   "tcp",
-  "udp",
   "uds",
-  "dns",
   "signal",
   "chan",
-  "mesh",
   "sync",
-  "macro",
   "tls",
   "ext",
   "idle-poll"
 ] }
-hio_buf.workspace = true
-hio_tls.workspace = true
 hio_trait.workspace = true
 hipstr = "0.8.2"
 ihash = "0.2.5"
 log = "0.4.35"
+ring = "0.17.14"
 rustls = { version = "0.23.48", default-features = false, features = [
   "ring",
   "std",
   "tls12"
 ] }
 rustls-pemfile = "2.2.0"
+subtle = "2.6.1"
 thiserror = "2.0.21"
 
 [dev-dependencies]

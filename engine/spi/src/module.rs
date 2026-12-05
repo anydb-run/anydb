@@ -3,6 +3,8 @@
 use anydb_base::{EngineKind, KeyspaceLayout};
 use hipstr::LocalHipStr;
 
+#[cfg(feature = "server")]
+use crate::server::ProtocolServerSpi;
 use crate::{
   auth::EngineAuthSpi,
   cdc::{ReplSinkSpi, ReplSourceSpi},
@@ -28,6 +30,10 @@ pub trait EngineModuleSpi {
 
   /// Outbound replication emitter (AnyDB -> downstream subscriber).
   type ReplSink: ReplSinkSpi;
+
+  /// Per-core protocol server driven by the generic network layer.
+  #[cfg(feature = "server")]
+  type Server: ProtocolServerSpi;
 
   /// Resolves the engine's isolated API v2 keyspace name from `layout`.
   #[inline]

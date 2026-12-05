@@ -53,18 +53,33 @@ pub struct ResolvedLogin<'a> {
 
 impl<'a> EngineLoginReq<'a> {
   /// Extracts `<tenant>` from `<tenant>.<domain>` when TLS SNI is present and not an IP literal.
+  ///
+  /// A trailing root dot is accepted exactly once, and bracketed IPv6 hosts,
+  /// embedded ports and empty labels are rejected so a malformed SNI name can
+  /// never route to a bogus tenant.
   #[inline]
   #[must_use]
   pub fn sni_tenant(&self) -> Option<&'a str> {
     if !self.is_tls {
       return None;
     }
-    let host = self.sni_host?;
+    let raw = self.sni_host?;
+    let host = raw.strip_suffix('.').unwrap_or(raw);
+    if host.is_empty()
+      || host.contains([':', '[', ']'])
+      || host.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+      return None;
+    }
     if host.parse::<IpAddr>().is_ok() {
       return None;
     }
     let (tenant, domain) = host.split_once('.')?;
-    (!tenant.is_empty() && !domain.is_empty()).then_some(tenant)
+    let valid = !tenant.is_empty()
+      && !domain.is_empty()
+      && !domain.starts_with('.')
+      && domain.split('.').all(|label| !label.is_empty());
+    valid.then_some(tenant)
   }
 
   /// Splits `<role>@<tenant>` using the rightmost `@`.
@@ -154,6 +169,8 @@ pub struct ConnLease {
   tenant_id: TenantId,
   db_id: DatabaseId,
   role_id: RoleId,
+  lease_id: u64,
+  expires_at_ms: u64,
 }
 
 impl ConnLease {
@@ -164,12 +181,16 @@ impl ConnLease {
     tenant_id: TenantId,
     db_id: DatabaseId,
     role_id: RoleId,
+    lease_id: u64,
+    expires_at_ms: u64,
   ) -> Self {
     Self {
       engine,
       tenant_id,
       db_id,
       role_id,
+      lease_id,
+      expires_at_ms,
     }
   }
 
@@ -200,22 +221,41 @@ impl ConnLease {
   pub const fn role_id(&self) -> RoleId {
     self.role_id
   }
+
+  /// Unique lease identifier used by the durable `SYS_CONN_LEASE` row.
+  #[inline]
+  #[must_use]
+  pub const fn lease_id(&self) -> u64 {
+    self.lease_id
+  }
+
+  /// Coarse Unix millisecond expiry used by the TiKV-side TTL sweep.
+  #[inline]
+  #[must_use]
+  pub const fn expires_at_ms(&self) -> u64 {
+    self.expires_at_ms
+  }
 }
 
 /// Protocol-agnostic authentication lookup and connection-slot accounting boundary.
+///
+/// Every method takes `&self`: one per-core shared service is handed to many
+/// concurrent handshake tasks, and a cache miss that awaits TiKV must not block
+/// the other logins of the same core. Implementations keep mutable counters in
+/// `Cell`/`RefCell` and never hold such a borrow across an await.
 pub trait EngineAuthSpi {
   /// Engine-specific lookup payload containing tenant/db/role metadata and credentials.
   type Lookup;
 
   /// Resolves tenant, database, role metadata and credential verifier for a login attempt.
   fn resolve_auth(
-    &mut self,
+    &self,
     req: &EngineLoginReq<'_>,
   ) -> impl Future<Output = Result<Self::Lookup, Error>>;
 
   /// Reserves one connection slot across tenant, database and role caps.
   fn acquire_conn_lease(
-    &mut self,
+    &self,
     engine: EngineKind,
     tenant_id: TenantId,
     db_id: DatabaseId,
@@ -223,5 +263,21 @@ pub trait EngineAuthSpi {
   ) -> impl Future<Output = Result<ConnLease, Error>>;
 
   /// Releases a previously acquired [`ConnLease`].
-  fn release_conn_lease(&mut self, lease: ConnLease);
+  ///
+  /// The release is asynchronous and fallible because the durable
+  /// `SYS_CONN_LEASE` row must be deleted on TiKV; callers that cannot report a
+  /// failure must still observe it instead of silently leaking the slot.
+  fn release_conn_lease(&self, lease: ConnLease) -> impl Future<Output = Result<(), Error>>;
+
+  /// Extends the TTL of an existing lease, returning its new expiry token.
+  ///
+  /// The default keeps local-only implementations: they hold no durable row
+  /// and therefore have nothing to renew.
+  fn renew_conn_lease(
+    &self,
+    _lease: &ConnLease,
+    _ttl_ms: u64,
+  ) -> impl Future<Output = Result<ConnLease, Error>> {
+    async { Err(Error::Protocol("connection lease renewal is not supported")) }
+  }
 }

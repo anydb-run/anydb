@@ -1,6 +1,6 @@
 //! Worker-side usage sink and Infra-core collector over one `hio::chan` ring.
 
-use core::result::Result as CoreResult;
+use core::{cell::Cell, result::Result as CoreResult};
 
 use anydb_base::{Error as BaseError, UsageSlice};
 use anydb_engine_spi::UsageSinkSpi;
@@ -14,7 +14,7 @@ use crate::{error::Result, rollup::UsageRollup, store::UsageStore};
 /// ring increments [`Self::dropped_cnt`] instead of blocking a SQL worker.
 pub struct UsageSink {
   tx: MAsyncTx<mpmc::Ring<UsageSlice>>,
-  dropped_cnt: u64,
+  dropped_cnt: Cell<u64>,
 }
 
 impl UsageSink {
@@ -22,28 +22,35 @@ impl UsageSink {
   #[inline]
   #[must_use]
   pub fn new(tx: MAsyncTx<mpmc::Ring<UsageSlice>>) -> Self {
-    Self { tx, dropped_cnt: 0 }
+    Self {
+      tx,
+      dropped_cnt: Cell::new(0),
+    }
   }
 
   /// Number of slices dropped because the ring was full or closed.
   #[inline]
   #[must_use]
-  pub const fn dropped_cnt(&self) -> u64 {
-    self.dropped_cnt
+  pub fn dropped_cnt(&self) -> u64 {
+    self.dropped_cnt.get()
   }
 }
 
 impl UsageSinkSpi for UsageSink {
-  fn record_slice(&mut self, slice: UsageSlice) {
+  fn record_slice(&self, slice: UsageSlice) -> bool {
     if slice.is_zero() {
-      return;
+      return true;
     }
     if self.tx.try_send(slice).is_err() {
-      self.dropped_cnt = self.dropped_cnt.saturating_add(1);
+      self
+        .dropped_cnt
+        .set(self.dropped_cnt.get().saturating_add(1));
+      return false;
     }
+    true
   }
 
-  async fn flush(&mut self) -> CoreResult<(), BaseError> {
+  async fn flush(&self) -> CoreResult<(), BaseError> {
     Ok(())
   }
 }

@@ -180,11 +180,6 @@ impl From<NetError> for Error {
       NetError::IdleWouldBlock => Self::IdleWouldBlock,
       NetError::TlsMaterial => Self::TlsMaterial,
       NetError::NotTcp => Self::NotTcp,
-      NetError::TlsUnavailable => Self::TlsUnavailable,
-      NetError::TlsRequired => Self::TlsRequired,
-      NetError::StartupTimeout => Self::StartupTimeout,
-      NetError::IdleTimeout => Self::IdleTimeout,
-      NetError::Cancelled => Self::Cancelled,
       NetError::State(label) => Self::State(label),
       other => Self::Io(other.into()),
     }
