@@ -231,19 +231,12 @@ impl SqlDecimal {
 
   /// Rounds a finite value to `scale` fractional digits, half away from zero.
   ///
-  /// This matches PostgreSQL `round(numeric, scale)`. `NaN` and infinities are
-  /// returned unchanged.
+  /// This matches PostgreSQL `round(numeric, scale)`. Digits are zero-padded
+  /// on the right and rounded half away from zero when the scale shrinks.
+  /// `NaN` and infinities are returned unchanged. `scale` is clamped to
+  /// PostgreSQL's legal range so an untrusted value cannot force a
+  /// multi-gigabyte allocation.
   pub fn round(&self, scale: i64) -> Self {
-    self.with_scale(scale)
-  }
-
-  /// Rescales a finite value to `scale` fractional digits.
-  ///
-  /// Digits are zero-padded on the right and rounded half away from zero when
-  /// the scale shrinks. `NaN` and infinities are returned unchanged. `scale`
-  /// is clamped to PostgreSQL's legal range so an untrusted value cannot force
-  /// a multi-gigabyte allocation.
-  pub fn with_scale(&self, scale: i64) -> Self {
     let scale = scale.clamp(MIN_NUMERIC_SCALE, MAX_FRACTION_DIGIT_LEN as i64);
     match self {
       Self::Small(small) => {

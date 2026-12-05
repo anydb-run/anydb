@@ -1,6 +1,5 @@
 use anydb_base::{BatchChunk, Datum, SelVec, SqlType};
 use jiff::Timestamp;
-use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 #[test]
@@ -87,22 +86,6 @@ fn mask_selection_skips_inactive_row() {
 }
 
 #[test]
-fn roaring_selection_handles_sparse_row() {
-  let mut chunk = BatchChunk::new(&[SqlType::Int4]).unwrap();
-  for value in 0..8 {
-    chunk.push_row(&[Datum::Int4(value)]).unwrap();
-  }
-  let mut bitmap = RoaringBitmap::new();
-  bitmap.insert(0);
-  bitmap.insert(7);
-  chunk.select(SelVec::Bitmap(bitmap));
-  assert_eq!(chunk.selected().collect::<Vec<_>>(), vec![0, 7]);
-
-  chunk.select(SelVec::All);
-  assert_eq!(chunk.selected().count(), 8);
-}
-
-#[test]
 fn selection_count_and_iter_ignore_row_past_row_len() {
   let mask = SelVec::from_mask(vec![0b1011]);
   assert_eq!(mask.count(0), 0);
@@ -122,14 +105,6 @@ fn selection_count_and_iter_ignore_row_past_row_len() {
   assert_eq!(mixed.iter(128).collect::<Vec<_>>(), vec![1, 64]);
   let tail = SelVec::from_mask(vec![0b1100]);
   assert!(tail.iter(2).next().is_none());
-
-  let mut bitmap = RoaringBitmap::new();
-  bitmap.insert(1);
-  bitmap.insert(70);
-  let sparse = SelVec::Bitmap(bitmap);
-  assert_eq!(sparse.count(64), 1);
-  assert_eq!(sparse.iter(64).collect::<Vec<_>>(), vec![1]);
-  assert_eq!(sparse.count(71), 2);
 }
 
 #[test]

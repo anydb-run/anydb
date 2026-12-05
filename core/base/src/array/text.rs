@@ -134,7 +134,7 @@ fn write_owned_elem_text(datum: &OwnedDatum, out: &mut Vec<u8>) {
     OwnedDatum::Int128(v) => push_int(out, *v),
     OwnedDatum::Uint128(v) => push_int(out, *v),
     OwnedDatum::Oid(v) => push_int(out, *v),
-    OwnedDatum::Float4(v) => write_float_text(f64::from(*v), out),
+    OwnedDatum::Float4(v) => write_f32_text(*v, out),
     OwnedDatum::Float8(v) => write_float_text(*v, out),
     OwnedDatum::Text(v) => out.extend_from_slice(v.as_bytes()),
     OwnedDatum::Bytea(raw) => write_hex_bytea(raw.as_slice(), out),
@@ -185,6 +185,25 @@ fn write_owned_elem_text(datum: &OwnedDatum, out: &mut Vec<u8>) {
 fn push_int<T: itoa::Integer>(out: &mut Vec<u8>, value: T) {
   let mut buffer = ItoaBuffer::new();
   out.extend_from_slice(buffer.format(value).as_bytes());
+}
+
+/// Writes one `float4` with PostgreSQL's special-value spelling.
+///
+/// The value is formatted at its own precision so `0.1_f32` renders as `0.1`
+/// instead of the widened `f64` expansion.
+pub(crate) fn write_f32_text(value: f32, out: &mut Vec<u8>) {
+  if value.is_nan() {
+    out.extend_from_slice(b"NaN");
+  } else if value.is_infinite() {
+    out.extend_from_slice(if value.is_sign_negative() {
+      b"-Infinity"
+    } else {
+      b"Infinity"
+    });
+  } else {
+    let mut buffer = ZmijBuffer::new();
+    out.extend_from_slice(buffer.format_finite(value).as_bytes());
+  }
 }
 
 /// Writes one float with PostgreSQL's special-value spelling.

@@ -1,4 +1,4 @@
-use anydb_base::{Crc32, crc32, is_valid, now_us};
+use anydb_base::{Crc32, JsonbDoc, crc32, now_us};
 
 #[test]
 fn crc32_matches_the_check_value() {
@@ -15,9 +15,9 @@ fn crc32_streaming_matches_one_shot() {
 
 #[test]
 fn json_validation_accepts_well_formed_document() {
-  assert!(is_valid(br#"{"a":1}"#));
-  assert!(is_valid(b"[]"));
-  assert!(!is_valid(b"{"));
+  assert!(JsonbDoc::from_json_bytes(br#"{"a":1}"#).is_ok());
+  assert!(JsonbDoc::from_json_bytes(b"[]").is_ok());
+  assert!(JsonbDoc::from_json_bytes(b"{").is_err());
 }
 
 #[test]

@@ -684,7 +684,7 @@ fn cmp_val(lhs: JsonbValRef<'_>, rhs: JsonbValRef<'_>, depth: usize) -> Ordering
         let (Some((lk, lv)), Some((rk, rv))) = (lo.object_pair(idx), ro.object_pair(idx)) else {
           return Ordering::Equal;
         };
-        let key_ord = lk.as_bytes().cmp(rk.as_bytes());
+        let key_ord = cmp_key_bytes(lk.as_bytes(), rk.as_bytes());
         if key_ord != Ordering::Equal {
           return key_ord;
         }

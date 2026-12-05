@@ -76,7 +76,7 @@ fn main() -> Result<(), Error> {
 - `OwnedDatum`：拥有文本、字节串与向量，可重新借出为 `Datum`。
 - `SqlInterval`：PostgreSQL `interval` 的月、日与微秒三段表示，月与日是日历量而非固定时长。
 - `RowSlice<'a>`：`SmallVec` 内联 16 个值的行。
-- `BatchChunk`：定宽列缓冲、空值位图与 `SelVec` 活跃行选择；`SelVec` 支持全选、位掩码与 `RoaringBitmap`。
+- `BatchChunk`：定宽列缓冲、空值位图与 `SelVec` 活跃行选择；`SelVec` 支持全选与位掩码。
 
 ### 超时
 
@@ -90,5 +90,5 @@ fn main() -> Result<(), Error> {
 
 - `Error`：分类错误，`sqlstate` 映射 PostgreSQL SQLSTATE。
 - `Result<T>`：固定使用 `Error` 的结果别名。
-- `crc32`、`now_us`、`is_valid`：记录校验、微秒级粗粒度时钟与不构建 DOM 的 JSON 合法性检查。
+- `crc32`、`now_us`：记录校验与微秒级粗粒度时钟。
 

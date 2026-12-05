@@ -663,7 +663,7 @@ pub(super) fn write_fixed_elem_text(ty: SqlType, raw: &[u8], out: &mut Vec<u8>) 
       None => return false,
     },
     SqlType::Float4 | SqlType::BinaryFloat => match read_le!(4, f32::from_le_bytes) {
-      Some(value) => super::text::write_float_text(f64::from(value), out),
+      Some(value) => super::text::write_f32_text(value, out),
       None => return false,
     },
     SqlType::Float8 | SqlType::BinaryDouble => match read_le!(8, f64::from_le_bytes) {

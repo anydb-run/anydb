@@ -125,7 +125,11 @@ fn unlimited_tenant_keeps_child_layer_authoritative() {
 
   // Every child layer also unlimited: no deadline at all.
   let open = EffectiveTimeout::resolve(TimeoutCfg::default(), unlimited, unlimited, unlimited);
-  assert!(open.is_empty());
+  assert_eq!(open.statement_ms, 0);
+  assert_eq!(open.transaction_ms, 0);
+  assert_eq!(open.idle_in_txn_ms, 0);
+  assert_eq!(open.lock_ms, 0);
+  assert_eq!(open.idle_session_ms, 0);
   assert_eq!(open.lock_ttl_cap_ms, 0);
 
   // An unlimited tenant does not erase a database or role bound.

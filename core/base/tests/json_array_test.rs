@@ -1,13 +1,13 @@
 use anydb_base::{
   Datum, JsonbDoc, JsonbKind, JsonbRef, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayRef, SqlType,
-  is_valid, jsonb_from_datum,
+  jsonb_from_datum,
 };
 
 #[test]
 fn indexed_jsonb_round_trip_lookup_and_contains() {
   let raw = br#"{"z": 2, "a": 1, "a": 10, "arr": [true, null, "hi", {"nested": 42}]}"#;
   let doc = JsonbDoc::from_json_bytes(raw).unwrap();
-  assert!(is_valid(doc.as_bytes()));
+  assert!(JsonbRef::from_bytes(doc.as_bytes()).is_some());
   let jb: JsonbRef<'_> = doc.as_ref();
   assert_eq!(jb.kind(), JsonbKind::Object);
   assert_eq!(jb.object_len(), Some(3));
