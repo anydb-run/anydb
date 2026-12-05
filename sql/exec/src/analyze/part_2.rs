@@ -1,3 +1,5 @@
+use prost::Message;
+
 /// Decodes one statistics payload.
 pub fn decode_analyze_resp(data: &[u8]) -> Result<AnalyzeResp> {
   let mut reader = Reader { data, pos: 0 };
@@ -107,12 +109,12 @@ fn decode_native_analyze(plan: &AnalyzePlan, raw_li: &[Vec<u8>]) -> Option<Analy
   let mut acc: Option<AnalyzeResp> = None;
   for raw in raw_li {
     let resp = if plan.is_index() {
-      match prost::Message::decode(raw.as_slice()) {
+      match Message::decode(raw.as_slice()) {
         Ok(decoded) => native_index_resp(plan, &decoded),
         Err(_) => continue,
       }
     } else {
-      match prost::Message::decode(raw.as_slice()) {
+      match Message::decode(raw.as_slice()) {
         Ok(decoded) => native_column_resp(plan, &decoded),
         Err(_) => continue,
       }

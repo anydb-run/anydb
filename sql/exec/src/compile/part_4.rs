@@ -151,9 +151,29 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
         .agg_item_li
         .get(*index as usize)
         .ok_or(Error::Invalid("aggregate item is out of range"))?;
-      if item.order_by {
-        return Err(Error::Unsupported("aggregate ORDER BY"));
-      }
+      let order_li = if item.order_li.is_empty() {
+        Vec::new()
+      } else {
+        let key_li = plan_ref
+          .sort_key_li
+          .get(item.order_li.start as usize..item.order_li.end as usize)
+          .ok_or(Error::Invalid("aggregate order range is out of range"))?;
+        key_li
+          .iter()
+          .map(|key| {
+            let null_order = if key.null_order == NullOrder::Default {
+              default_null_order::<D>(key.dir)
+            } else {
+              key.null_order
+            };
+            AggOrderKey {
+              expr: self.expr(key.expr),
+              dir: key.dir,
+              null_order,
+            }
+          })
+          .collect()
+      };
       let arg = item.arg.map(|expr| self.expr(expr));
       let delim = item.delim.map(|expr| self.expr(expr));
       let filter = item.filter.map(|expr| self.pred(expr));
@@ -163,7 +183,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
         func: item.func,
         arg,
         delim,
-        order_by: item.order_by,
+        order_li,
         distinct: item.distinct,
         filter,
         partial: None,

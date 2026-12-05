@@ -75,6 +75,15 @@ impl AggState {
   }
 
   pub(crate) fn feed(&mut self, value: Option<&OwnedDatum>) -> Result<()> {
+    self.feed_ordered(value, &[])
+  }
+
+  /// Feeds one contribution together with the aggregate-local sort key.
+  pub(crate) fn feed_ordered(
+    &mut self,
+    value: Option<&OwnedDatum>,
+    key_li: &[OwnedDatum],
+  ) -> Result<()> {
     match self {
       Self::Count(count) => {
         // `None` is `count(*)`; `Some(Null)` is `count(col)` over a `NULL`.
@@ -169,19 +178,19 @@ impl AggState {
       }
       Self::StringAgg { item_li, .. } => {
         if let Some(value) = non_null(value) {
-          item_li.push_back(datum_text(value));
+          item_li.push_back((datum_text(value), key_li.to_vec()));
         }
       }
       Self::ArrayAgg { item_li } => {
         // `array_agg` keeps SQL `NULL` elements.
         if let Some(value) = value {
-          item_li.push_back(value.clone());
+          item_li.push_back((value.clone(), key_li.to_vec()));
         }
       }
       Self::JsonbAgg { item_li } => {
         // `jsonb_agg` renders SQL `NULL` as JSON `null`.
         if let Some(value) = value {
-          item_li.push_back(value.clone());
+          item_li.push_back((value.clone(), key_li.to_vec()));
         }
       }
       Self::JsonbObjectAgg { .. } => {}
@@ -191,8 +200,18 @@ impl AggState {
 
   /// Feeds one `(key, value)` pair into `jsonb_object_agg`.
   pub(crate) fn feed_pair(&mut self, key: String, value: OwnedDatum) {
+    self.feed_pair_ordered(key, value, &[]);
+  }
+
+  /// Feeds one `(key, value)` pair together with the aggregate-local sort key.
+  pub(crate) fn feed_pair_ordered(
+    &mut self,
+    key: String,
+    value: OwnedDatum,
+    key_li: &[OwnedDatum],
+  ) {
     if let Self::JsonbObjectAgg { pair_li } = self {
-      pair_li.push_back((key, value));
+      pair_li.push_back(((key, value), key_li.to_vec()));
     }
   }
 
@@ -328,7 +347,12 @@ impl AggState {
   ///
   /// `SUM` keeps an exact integer or decimal total and only narrows to the
   /// declared column type, so `int8` sums never lose precision through `f64`.
-  pub(crate) fn finalize_typed(&self, func: AggFunc, ty: SqlType) -> Result<OwnedDatum> {
+  pub(crate) fn finalize_typed(
+    &self,
+    func: AggFunc,
+    ty: SqlType,
+    order_li: &[AggOrderKey],
+  ) -> Result<OwnedDatum> {
     if matches!(func, AggFunc::BitAnd | AggFunc::BitOr) {
       let value = match self {
         Self::BitAnd(value) | Self::BitOr(value) => *value,
@@ -396,7 +420,11 @@ impl AggState {
       if item_li.is_empty() {
         return Ok(OwnedDatum::Null);
       }
-      let slice: Vec<OwnedDatum> = item_li.iter().cloned().collect();
+      let ordered_item_li = ordered_ref_li(item_li, order_li);
+      let slice: Vec<OwnedDatum> = ordered_item_li
+        .iter()
+        .map(|(value, _)| (*value).clone())
+        .collect();
       let elem_ty = slice
         .iter()
         .find_map(OwnedDatum::sql_type)
@@ -461,10 +489,10 @@ impl AggState {
         _ => {}
       }
     }
-    self.finalize(func)
+    self.finalize(func, order_li)
   }
 
-  pub(crate) fn finalize(&self, func: AggFunc) -> Result<OwnedDatum> {
+  pub(crate) fn finalize(&self, func: AggFunc, order_li: &[AggOrderKey]) -> Result<OwnedDatum> {
     Ok(match self {
       Self::Count(count) => OwnedDatum::Int8(i64::try_from(*count).unwrap_or(i64::MAX)),
       Self::Sum {
@@ -509,26 +537,26 @@ impl AggState {
           OwnedDatum::Null
         } else {
           let sep = delim.as_deref().unwrap_or(",");
-          OwnedDatum::Text(
-            item_li
-              .iter()
-              .enumerate()
-              .fold(String::new(), |mut out, (index, item)| {
-                if index != 0 {
-                  out.push_str(sep);
-                }
-                out.push_str(item);
-                out
-              })
-              .into(),
-          )
+          let ordered_li = ordered_ref_li(item_li, order_li);
+          let mut out = String::new();
+          for (index, item) in ordered_li.iter().enumerate() {
+            if index != 0 {
+              out.push_str(sep);
+            }
+            out.push_str(item.0.as_str());
+          }
+          OwnedDatum::Text(out.into())
         }
       }
       Self::ArrayAgg { item_li } => {
         if item_li.is_empty() {
           OwnedDatum::Null
         } else {
-          OwnedDatum::Text(array_text(item_li).into())
+          let value_li: Vec<OwnedDatum> = ordered_ref_li(item_li, order_li)
+            .iter()
+            .map(|item| item.0.clone())
+            .collect();
+          OwnedDatum::Text(array_text(&value_li).into())
         }
       }
       Self::Avg {
@@ -556,7 +584,10 @@ impl AggState {
         if item_li.is_empty() {
           OwnedDatum::Null
         } else {
-          let value_li: Vec<Datum<'_>> = item_li.iter().map(OwnedDatum::as_datum).collect();
+          let value_li: Vec<Datum<'_>> = ordered_ref_li(item_li, order_li)
+            .iter()
+            .map(|item| item.0.as_datum())
+            .collect();
           let doc = jsonb_build_array(&value_li)
             .map_err(|_| Error::Invalid("jsonb_agg could not build a JSON array"))?;
           OwnedDatum::Jsonb(doc.into_bytes())
@@ -566,9 +597,9 @@ impl AggState {
         if pair_li.is_empty() {
           OwnedDatum::Null
         } else {
-          let value_li: Vec<(&str, Datum<'_>)> = pair_li
+          let value_li: Vec<(&str, Datum<'_>)> = ordered_ref_li(pair_li, order_li)
             .iter()
-            .map(|(key, value)| (key.as_str(), value.as_datum()))
+            .map(|item| (item.0.0.as_str(), item.0.1.as_datum()))
             .collect();
           let doc = jsonb_build_object(&value_li)
             .map_err(|_| Error::Invalid("jsonb_object_agg could not build a JSON object"))?;
@@ -576,6 +607,59 @@ impl AggState {
         }
       }
     })
+  }
+}
+
+/// Returns accumulated items in aggregate-local `ORDER BY` order.
+fn ordered_ref_li<'a, T>(
+  item_li: &'a VecDeque<(T, Vec<OwnedDatum>)>,
+  order_li: &[AggOrderKey],
+) -> Vec<&'a (T, Vec<OwnedDatum>)> {
+  let mut ref_li: Vec<&(T, Vec<OwnedDatum>)> = item_li.iter().collect();
+  if !order_li.is_empty() {
+    ref_li.sort_by(|left, right| cmp_order_key_li(&left.1, &right.1, order_li));
+  }
+  ref_li
+}
+
+/// Orders two stored sort keys, honoring direction and null placement.
+fn cmp_order_key_li(
+  left: &[OwnedDatum],
+  right: &[OwnedDatum],
+  order_li: &[AggOrderKey],
+) -> Ordering {
+  for (index, key) in order_li.iter().enumerate() {
+    let left_value = left.get(index).unwrap_or(&OwnedDatum::Null);
+    let right_value = right.get(index).unwrap_or(&OwnedDatum::Null);
+    let order = match (left_value.is_null(), right_value.is_null()) {
+      (true, true) => Ordering::Equal,
+      (true, false) => null_placement(key),
+      (false, true) => null_placement(key).reverse(),
+      (false, false) => {
+        let order = cmp_datum(left_value, right_value);
+        if key.dir == SortDir::Desc {
+          order.reverse()
+        } else {
+          order
+        }
+      }
+    };
+    if order != Ordering::Equal {
+      return order;
+    }
+  }
+  Ordering::Equal
+}
+
+/// Position of a `NULL` relative to a non-null value.
+const fn null_placement(key: &AggOrderKey) -> Ordering {
+  match key.null_order {
+    NullOrder::First => Ordering::Less,
+    NullOrder::Last => Ordering::Greater,
+    NullOrder::Default => match key.dir {
+      SortDir::Desc => Ordering::Less,
+      SortDir::Asc | SortDir::Default => Ordering::Greater,
+    },
   }
 }
 

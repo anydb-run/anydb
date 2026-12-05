@@ -235,7 +235,7 @@ pub fn analyze_aggregate(
     if !pushable_agg(item.func) {
       return reject("aggregate family not pushable");
     }
-    if item.order_by {
+    if !item.order_li.is_empty() {
       return reject("aggregate ORDER BY");
     }
     if let Some(reason) = blacklist(item, plan, hint_li) {

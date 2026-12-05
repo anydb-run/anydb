@@ -222,6 +222,10 @@ fn propagate_required(
           if let Some(filter) = item.filter {
             mark_expr_col(&expr_ir, filter, target)?;
           }
+          let key_slice = plan.sort_key_li.get(range_usize(item.order_li.clone()))?;
+          for key in key_slice {
+            mark_expr_col(&expr_ir, key.expr, target)?;
+          }
         }
       }
       PlanNode::Join(join) => {
@@ -457,7 +461,7 @@ fn rewrite_pruned(
         };
         let agg_ref_li: Vec<u32> = agg_ref_li.to_vec();
         for agg_idx in agg_ref_li {
-          let Some(mut item) = plan.agg_item_li.get(agg_idx as usize).copied() else {
+          let Some(mut item) = plan.agg_item_li.get(agg_idx as usize).cloned() else {
             return false;
           };
           if let Some(arg) = item.arg {
@@ -477,6 +481,26 @@ fn rewrite_pruned(
               return false;
             };
             item.filter = Some(new_filter);
+          }
+          if !item.order_li.is_empty() {
+            let Some(old_key_li) = plan.sort_key_li.get(range_usize(item.order_li.clone())) else {
+              return false;
+            };
+            let old_key_li: Vec<SortKey> = old_key_li.to_vec();
+            let Ok(start) = u32::try_from(plan.sort_key_li.len()) else {
+              return false;
+            };
+            for mut key in old_key_li {
+              let Some(new_expr) = remap_expr(plan, key.expr, in_map) else {
+                return false;
+              };
+              key.expr = new_expr;
+              plan.sort_key_li.push(key);
+            }
+            let Ok(end) = u32::try_from(plan.sort_key_li.len()) else {
+              return false;
+            };
+            item.order_li = start..end;
           }
           plan.agg_item_li[agg_idx as usize] = item;
         }

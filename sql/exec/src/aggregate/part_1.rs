@@ -9,6 +9,17 @@ pub struct PartialStateCol {
   pub variance: Option<usize>,
 }
 
+/// One aggregate-local `ORDER BY` key.
+#[derive(Clone, Debug)]
+pub struct AggOrderKey {
+  /// Key expression evaluated against each input row.
+  pub expr: ScalarExpr,
+  /// Sort direction.
+  pub dir: SortDir,
+  /// Null placement, already resolved from the dialect default.
+  pub null_order: NullOrder,
+}
+
 /// One aggregate invocation.
 #[derive(Clone, Debug)]
 pub struct AggSpec {
@@ -18,8 +29,8 @@ pub struct AggSpec {
   pub arg: Option<ScalarExpr>,
   /// Separator of `string_agg` or value expression of `jsonb_object_agg`.
   pub delim: Option<ScalarExpr>,
-  /// Whether aggregate-local `ORDER BY` was specified.
-  pub order_by: bool,
+  /// Aggregate-local `ORDER BY` keys, applied to order-sensitive aggregates.
+  pub order_li: Vec<AggOrderKey>,
   /// Whether `DISTINCT` was present.
   pub distinct: bool,
   /// `FILTER (WHERE ...)`.
@@ -35,7 +46,7 @@ impl AggSpec {
       func,
       arg,
       delim: None,
-      order_by: false,
+      order_li: Vec::new(),
       distinct: false,
       filter: None,
       partial: None,
@@ -149,6 +160,13 @@ pub(crate) enum SumMode {
   Float,
 }
 
+/// One accumulated datum together with its aggregate-local sort key.
+type OrderedDatum = (OwnedDatum, Vec<OwnedDatum>);
+/// One accumulated text item together with its aggregate-local sort key.
+type OrderedText = (String, Vec<OwnedDatum>);
+/// One accumulated `jsonb_object_agg` pair together with its sort key.
+type OrderedPair = ((String, OwnedDatum), Vec<OwnedDatum>);
+
 #[derive(Debug, Clone)]
 pub(crate) enum AggState {
   Count(u64),
@@ -176,17 +194,17 @@ pub(crate) enum AggState {
   BitAnd(Option<i128>),
   BitOr(Option<i128>),
   StringAgg {
-    item_li: VecDeque<String>,
+    item_li: VecDeque<OrderedText>,
     delim: Option<String>,
   },
   ArrayAgg {
-    item_li: VecDeque<OwnedDatum>,
+    item_li: VecDeque<OrderedDatum>,
   },
   JsonbAgg {
-    item_li: VecDeque<OwnedDatum>,
+    item_li: VecDeque<OrderedDatum>,
   },
   JsonbObjectAgg {
-    pair_li: VecDeque<(String, OwnedDatum)>,
+    pair_li: VecDeque<OrderedPair>,
   },
   Avg {
     /// Exact signed integer sum (for exact `AVG(bigint)` without `f64` 53-bit truncation).

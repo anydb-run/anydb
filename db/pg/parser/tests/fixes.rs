@@ -1,6 +1,8 @@
 //! Regression coverage for the Wave 1 parser correctness fixes.
 
-use anydb_parser::{Expr, FromKind, Literal, Node, SetExpr, Stmt, parse, parse_ir};
+use anydb_parser::{
+  CreateObject, DropBehavior, Expr, FromKind, Literal, Node, SetExpr, Stmt, parse, parse_ir,
+};
 use anydb_sql_ir::IrStmt;
 
 fn first_stmt_id(sql: &str) -> (anydb_parser::Parsed<'_>, anydb_parser::StmtId) {
@@ -167,19 +169,19 @@ fn nested_type_named_calls_parse_in_linear_time() {
 #[test]
 fn create_index_nulls_distinct_flag_is_not_inverted() {
   let (parsed, id) = first_stmt_id("CREATE UNIQUE INDEX i ON t (a) NULLS DISTINCT");
-  let anydb_parser::Stmt::Create(create) = parsed.arena.stmt(id) else {
+  let Stmt::Create(create) = parsed.arena.stmt(id) else {
     panic!("not a create")
   };
-  let anydb_parser::CreateObject::Index(index) = &create.object else {
+  let CreateObject::Index(index) = &create.object else {
     panic!("not a create index")
   };
   assert!(!index.nulls_not_distinct);
 
   let (parsed, id) = first_stmt_id("CREATE UNIQUE INDEX i ON t (a) NULLS NOT DISTINCT");
-  let anydb_parser::Stmt::Create(create) = parsed.arena.stmt(id) else {
+  let Stmt::Create(create) = parsed.arena.stmt(id) else {
     panic!("not a create")
   };
-  let anydb_parser::CreateObject::Index(index) = &create.object else {
+  let CreateObject::Index(index) = &create.object else {
     panic!("not a create index")
   };
   assert!(index.nulls_not_distinct);
@@ -188,13 +190,13 @@ fn create_index_nulls_distinct_flag_is_not_inverted() {
 #[test]
 fn alter_if_exists_is_recorded() {
   let (parsed, id) = first_stmt_id("ALTER TABLE IF EXISTS public.t ADD COLUMN c int");
-  let anydb_parser::Stmt::Alter(alter) = parsed.arena.stmt(id) else {
+  let Stmt::Alter(alter) = parsed.arena.stmt(id) else {
     panic!("not an alter")
   };
   assert!(alter.if_exists);
 
   let (parsed, id) = first_stmt_id("ALTER TABLE public.t ADD COLUMN c int");
-  let anydb_parser::Stmt::Alter(alter) = parsed.arena.stmt(id) else {
+  let Stmt::Alter(alter) = parsed.arena.stmt(id) else {
     panic!("not an alter")
   };
   assert!(!alter.if_exists);
@@ -203,18 +205,18 @@ fn alter_if_exists_is_recorded() {
 #[test]
 fn grant_behaviour_and_grant_option_are_recorded() {
   let (parsed, id) = first_stmt_id("GRANT SELECT ON public.t TO alice WITH GRANT OPTION");
-  let anydb_parser::Stmt::Grant(grant) = parsed.arena.stmt(id) else {
+  let Stmt::Grant(grant) = parsed.arena.stmt(id) else {
     panic!("not a grant")
   };
   assert!(grant.grant_option);
 
   let (parsed, id) = first_stmt_id("REVOKE GRANT OPTION FOR SELECT ON public.t FROM alice CASCADE");
-  let anydb_parser::Stmt::Grant(grant) = parsed.arena.stmt(id) else {
+  let Stmt::Grant(grant) = parsed.arena.stmt(id) else {
     panic!("not a revoke")
   };
   assert!(grant.revoke);
   assert!(grant.grant_option);
-  assert_eq!(grant.behavior, Some(anydb_parser::DropBehavior::Cascade));
+  assert_eq!(grant.behavior, Some(DropBehavior::Cascade));
 }
 
 #[test]

@@ -9,6 +9,7 @@
 use core::{hash::Hasher, iter::repeat_n, str::from_utf8};
 
 use anydb_base::{JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, OwnedDatum, PgNumeric, SqlType};
+use ihash::IHasher;
 use xor_filter::{
   Bf8, Bf8Ref, Error as XorError, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch,
 };
@@ -176,7 +177,7 @@ fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option
 
 /// Canonical hash shared by the build and probe sides.
 pub fn canonical_hash(key: &OwnedDatum, ty: SqlType) -> Option<u64> {
-  let mut sink = HashSink(ihash::IHasher::new());
+  let mut sink = HashSink(IHasher::new());
   encode_into(key, ty, &mut sink)?;
   Some(sink.0.finish())
 }

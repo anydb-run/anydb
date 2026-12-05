@@ -289,7 +289,7 @@ impl AggFunc {
 }
 
 /// One aggregate invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AggItem {
   /// Aggregate identity.
   pub func: AggFunc,
@@ -301,8 +301,10 @@ pub struct AggItem {
   pub distinct: bool,
   /// `FILTER (WHERE ...)` predicate.
   pub filter: Option<ExprId>,
-  /// Whether an aggregate-local `ORDER BY` was present.
-  pub order_by: bool,
+  /// Index into [`PlanRef::sort_key_li`] for the aggregate-local `ORDER BY`.
+  ///
+  /// An empty range means the aggregate has no local ordering.
+  pub order_li: Range<u32>,
 }
 
 /// One window function invocation.

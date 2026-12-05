@@ -74,7 +74,7 @@ fn sum_f64(int: i128, dec: Option<&BigDecimal>, float: f64, mode: SumMode) -> f6
 }
 
 /// Renders one `array_agg` result as a PostgreSQL array literal.
-fn array_text(item_li: &VecDeque<OwnedDatum>) -> String {
+fn array_text(item_li: &[OwnedDatum]) -> String {
   let mut out = String::from("{");
   for (index, value) in item_li.iter().enumerate() {
     if index != 0 {
@@ -283,7 +283,7 @@ pub(crate) fn finalize_group_agg(
       .state_li
       .get(agg_index)
       .map_or(Ok(OwnedDatum::Null), |slot| {
-        slot.finalize_typed(agg.func, ty)
+        slot.finalize_typed(agg.func, ty, &agg.order_li)
       })?;
     out.push(value);
   }

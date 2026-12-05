@@ -1,3 +1,5 @@
+use anydb_base::JsonbDoc;
+
 /// One half-open logical key range.
 type KeyPair = (Vec<u8>, Vec<u8>);
 
@@ -490,7 +492,7 @@ fn copr_uint(raw: u64, ty: SqlType) -> OwnedDatum {
 
 /// Wraps PostgreSQL JSON text into the binary `Jsonb` representation.
 fn jsonb_from_text(raw: &str) -> OwnedDatum {
-  match anydb_base::JsonbDoc::from_json_str(raw) {
+  match JsonbDoc::from_json_str(raw) {
     Ok(doc) => OwnedDatum::Jsonb(doc.into_bytes()),
     Err(_) => OwnedDatum::Null,
   }

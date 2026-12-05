@@ -76,6 +76,19 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi>(
     if is_object && value.as_ref().is_none_or(OwnedDatum::is_null) {
       return Err(Error::NullValueNotAllowed("field name must not be null"));
     }
+    let order_value_li = if agg.order_li.is_empty() {
+      Vec::new()
+    } else {
+      let mut key_li = Vec::with_capacity(agg.order_li.len());
+      for key in &agg.order_li {
+        key_li.push(if has_bound {
+          key.expr.eval_with_col_li_in(row, col_slice, ctx)?
+        } else {
+          key.expr.eval_in(row, ctx)?
+        });
+      }
+      key_li
+    };
     if let Some(distinct) = state
       .distinct_li
       .get_mut(agg_index)
@@ -101,7 +114,11 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi>(
         continue;
       };
       if let Some(slot) = state.state_li.get_mut(agg_index) {
-        slot.feed_pair(datum_text(key), pair_value.unwrap_or(OwnedDatum::Null));
+        slot.feed_pair_ordered(
+          datum_text(key),
+          pair_value.unwrap_or(OwnedDatum::Null),
+          &order_value_li,
+        );
       }
       continue;
     }
@@ -120,7 +137,7 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi>(
       }
     }
     if let Some(slot) = state.state_li.get_mut(agg_index) {
-      slot.feed(value.as_ref())?;
+      slot.feed_ordered(value.as_ref(), &order_value_li)?;
     }
   }
   Ok(())

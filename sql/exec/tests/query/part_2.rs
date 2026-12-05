@@ -1,3 +1,5 @@
+use anydb_exec::Error;
+
 #[test]
 fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
   use anydb_base::JsonbDoc;
@@ -77,7 +79,7 @@ fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
       .expect_err("jsonb_object_agg must reject a NULL key");
     assert!(matches!(
       err.downcast_ref::<anydb_exec::Error>(),
-      Some(anydb_exec::Error::NullValueNotAllowed(_))
+      Some(Error::NullValueNotAllowed(_))
     ));
     Ok(())
   });
@@ -282,6 +284,54 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       Either::Right(()) => unreachable!(),
     };
     assert_eq!(err.sqlstate(), "57014");
+    Ok(())
+  });
+  res
+}
+
+#[test]
+fn aggregate_local_order_by_sorts_collected_items() -> TestResult {
+  use anydb_exec::AggOrderKey;
+
+  let rt = MockRuntime::new()?;
+  let res: TestResult = rt.block_on(async {
+    let input = values(
+      vec![SqlType::Text, SqlType::Int8],
+      vec![
+        vec![OwnedDatum::Text("b".into()), int(2)],
+        vec![OwnedDatum::Text("a".into()), int(3)],
+        vec![OwnedDatum::Text("c".into()), int(1)],
+        vec![OwnedDatum::Text("d".into()), OwnedDatum::Null],
+      ],
+    );
+    let mut array = AggSpec::new(AggFunc::ArrayAgg, Some(ScalarExpr::Col(0)));
+    array.order_li.push(AggOrderKey {
+      expr: ScalarExpr::Col(1),
+      dir: SortDir::Asc,
+      null_order: NullOrder::Last,
+    });
+    let mut text = AggSpec::new(AggFunc::StringAgg, Some(ScalarExpr::Col(0)));
+    text.delim = Some(ScalarExpr::Const(OwnedDatum::Text("|".into())));
+    text.order_li.push(AggOrderKey {
+      expr: ScalarExpr::Col(1),
+      dir: SortDir::Desc,
+      null_order: NullOrder::First,
+    });
+    let mut exec = PhysExec::Aggregate(AggregateExec::new(
+      input,
+      Vec::new(),
+      Vec::new(),
+      vec![array, text],
+      vec![SqlType::Text, SqlType::Text],
+    ));
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    assert_eq!(
+      collect(&mut exec, &mut ctx).await?,
+      vec![vec![
+        OwnedDatum::Text("{\"c\",\"b\",\"a\",\"d\"}".into()),
+        OwnedDatum::Text("d|a|b|c".into()),
+      ]]
+    );
     Ok(())
   });
   res
