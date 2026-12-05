@@ -9,7 +9,6 @@
 
 use std::{
   io::{Read, Write},
-  string::String,
   time::Instant,
 };
 
@@ -138,25 +137,6 @@ impl WireEncoding {
   }
 }
 
-/// Options of one unary call.
-#[derive(Clone, Debug, Default)]
-pub struct GrpcCallOpt {
-  /// Extra HTTP/2 request headers.
-  pub header_li: Vec<(String, String)>,
-}
-
-impl GrpcCallOpt {
-  /// Builds options from borrowed header pairs.
-  pub fn with_header_li(header_li: &[(&str, &str)]) -> Self {
-    Self {
-      header_li: header_li
-        .iter()
-        .map(|(name, val)| ((*name).to_string(), (*val).to_string()))
-        .collect(),
-    }
-  }
-}
-
 /// One gRPC channel bound to a single HTTP/2 connection.
 pub struct GrpcChannel {
   conn: H2CoreConn,
@@ -206,17 +186,15 @@ impl GrpcChannel {
     Req: Message,
     Resp: Message + Default,
   {
-    self
-      .unary_with(path, req, &GrpcCallOpt::default(), budget, now)
-      .await
+    self.unary_with(path, req, &[], budget, now).await
   }
 
-  /// Sends one unary request with extra headers.
+  /// Sends one unary request with extra borrowed headers.
   pub async fn unary_with<Req, Resp>(
     &self,
     path: &str,
     req: &Req,
-    opt: &GrpcCallOpt,
+    extra_header_li: &[(&str, &str)],
     budget: TimeoutBudget,
     now: Instant,
   ) -> Result<Resp, GrpcError>
@@ -227,13 +205,26 @@ impl GrpcChannel {
     if let Some(kind) = budget.expired_kind(now) {
       return Err(GrpcError::Timeout(kind));
     }
-    let inner = self.unary_inner(path, req, opt);
+    // Propagate the caller deadline so a stalled link does not leave TiKV
+    // executing a DAG or KV request after the client gave up.
+    let mut header_li = Vec::with_capacity(extra_header_li.len() + 1);
+    header_li.extend_from_slice(extra_header_li);
+    let timeout_val = budget.effective_deadline().map(|deadline| {
+      format!(
+        "{}u",
+        deadline.saturating_duration_since(now).as_micros().max(1)
+      )
+    });
+    if let Some(val) = &timeout_val {
+      header_li.push(("grpc-timeout", val.as_str()));
+    }
+    let inner = self.unary_inner(path, req, &header_li);
     match budget.effective_deadline() {
       Some(deadline) => match timeout_at(deadline, inner).await {
         Ok(res) => res,
         Err(_elapsed) => Err(GrpcError::Timeout(
           budget
-            .expired_kind(Instant::now())
+            .expired_kind(deadline)
             .unwrap_or(TimeoutKind::Statement),
         )),
       },
@@ -246,30 +237,47 @@ impl GrpcChannel {
     &self,
     path: &str,
     req: &Req,
-    opt: &GrpcCallOpt,
+    extra_li: &[(&str, &str)],
   ) -> Result<Resp, GrpcError>
   where
     Req: Message,
     Resp: Message + Default,
   {
-    let extra_li: Vec<(&str, &str)> = opt
-      .header_li
-      .iter()
-      .map(|(name, val)| (name.as_str(), val.as_str()))
-      .collect();
-    let mut stream = self.conn.open(path, &extra_li)?;
+    let mut stream = self.conn.open(path, extra_li)?;
     let max_decode_byte_cnt = self.conn.compression_cfg().max_decode_byte_cnt;
     let body = encode_msg_with(req, self.conn.compression_cfg())?;
     stream.send_body(body, true).await?;
-    let mut acc = LocalBufMut::new();
+    // Keep the first DATA buffer zero-copy and only spill when the response
+    // spans several chunks.
+    let mut first: Option<LocalBuf> = None;
+    let mut spill = LocalBufMut::new();
+    let mut spilled = false;
     let mut wire = WireEncoding::Identity;
     let status = loop {
       match stream.recv_event().await? {
-        H2Event::Head(field_li) => {
-          check_http_status(&field_li)?;
+        H2Event::Head(status) => {
+          check_http_status(status)?;
           wire = stream.wire_encoding();
         }
-        H2Event::Data(buf, _wire) => acc.put_slice(buf.as_slice()),
+        H2Event::Data(buf, _wire) => {
+          let new_len = first.as_ref().map_or(0, LocalBuf::len)
+            + if spilled { spill.len() } else { 0 }
+            + buf.len();
+          if new_len > PREFIX_LEN + max_decode_byte_cnt {
+            return Err(GrpcError::Protocol(
+              "response frame exceeds max_decode_byte_cnt",
+            ));
+          }
+          if spilled {
+            spill.put_slice(buf.as_slice());
+          } else if let Some(prev) = first.take() {
+            spill.put_slice(prev.as_slice());
+            spill.put_slice(buf.as_slice());
+            spilled = true;
+          } else {
+            first = Some(buf);
+          }
+        }
         H2Event::End(status) => break status,
         H2Event::Reset(code) => return Err(reset_error(code)),
         H2Event::Closed => return Err(GrpcError::Closed),
@@ -283,7 +291,12 @@ impl GrpcChannel {
     if status.code != STATUS_OK {
       return Err(GrpcError::Status(status));
     }
-    decode_one(acc.as_slice(), wire, max_decode_byte_cnt)
+    let raw: &[u8] = if spilled {
+      spill.as_slice()
+    } else {
+      first.as_ref().map_or(&[], LocalBuf::as_slice)
+    };
+    decode_one(raw, wire, max_decode_byte_cnt)
   }
 
   /// Opens a bidirectional stream and its request head.
@@ -298,13 +311,12 @@ impl GrpcChannel {
 }
 
 /// Rejects a response head whose `:status` is not `200`.
-pub(crate) fn check_http_status(field_li: &[(String, String)]) -> Result<(), GrpcError> {
-  for (name, val) in field_li {
-    if name == ":status" && val != "200" {
-      return Err(GrpcError::Protocol("response returned a non-200 status"));
-    }
+pub(crate) fn check_http_status(status: u16) -> Result<(), GrpcError> {
+  if status == 200 {
+    Ok(())
+  } else {
+    Err(GrpcError::Protocol("response returned a non-200 status"))
   }
-  Ok(())
 }
 
 /// Decodes exactly one length-prefixed message from `raw`.
@@ -321,9 +333,9 @@ fn decode_one<M: Message + Default>(
   let end = PREFIX_LEN
     .checked_add(len)
     .ok_or(GrpcError::Protocol("response length overflows"))?;
-  if raw.len() < end {
+  if raw.len() != end {
     return Err(GrpcError::Protocol(
-      "response shorter than its declared length",
+      "response length differs from its declared length",
     ));
   }
   let mut scratch = Vec::new();
@@ -336,26 +348,38 @@ fn decode_one<M: Message + Default>(
   )
 }
 
+/// Largest body a five-byte prefix can describe without overflowing a `u32`.
+fn frame_cap(body_len: usize) -> Result<usize, GrpcError> {
+  let total = PREFIX_LEN
+    .checked_add(body_len)
+    .ok_or(GrpcError::Protocol("message too large"))?;
+  if u32::try_from(total).is_err() {
+    return Err(GrpcError::Protocol("message too large"));
+  }
+  Ok(total)
+}
+
 /// Encodes one message with its five-byte gRPC prefix.
 pub(crate) fn encode_msg<M: Message>(msg: &M) -> Result<LocalBuf, GrpcError> {
   let body_len = msg.encoded_len();
-  let mut out = LocalBufMut::with_shared_cap(PREFIX_LEN + body_len);
+  let total = frame_cap(body_len)?;
+  let mut out = LocalBufMut::with_shared_cap(total);
   out.put_slice(&[0u8; PREFIX_LEN]);
   {
     let mut writer = ProstBuf { buf: &mut out };
     msg.encode(&mut writer)?;
   }
-  let total = out.len() - PREFIX_LEN;
-  let total = u32::try_from(total).map_err(|_| GrpcError::Protocol("message too large"))?;
-  out.as_mut_slice()[1..PREFIX_LEN].copy_from_slice(&total.to_be_bytes());
+  let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol("message too large"))?;
+  out.as_mut_slice()[1..PREFIX_LEN].copy_from_slice(&sent.to_be_bytes());
   Ok(out.freeze())
 }
 
 /// Encodes one message, compressing frames at or above the configured size.
 ///
-/// The frame keeps flag `0x00` when compression is disabled, when the payload
-/// is below `min_byte_cnt`, or when gzip would not make it smaller. Only a
-/// strictly smaller gzip output is emitted with flag `0x01`.
+/// The payload is encoded exactly once into a prefixed buffer. Compression
+/// writes into a pre-sized vector that keeps room for the five-byte prefix, and
+/// the unframed identity buffer is reused unchanged when gzip does not shrink
+/// the payload.
 pub(crate) fn encode_msg_with<M: Message>(
   msg: &M,
   cfg: GrpcCompressionCfg,
@@ -367,37 +391,37 @@ pub(crate) fn encode_msg_with<M: Message>(
   else {
     return encode_msg(msg);
   };
-  if msg.encoded_len() < min_byte_cnt {
+  let body_len = msg.encoded_len();
+  if body_len < min_byte_cnt {
     return encode_msg(msg);
   }
-  let raw = msg.encode_to_vec();
-  let level = level.clamp(MIN_GZIP_LEVEL, MAX_GZIP_LEVEL);
-  let compressed = gzip_payload(&raw, level)?;
-  if compressed.len() >= raw.len() {
-    return frame_from_body(FLAG_IDENTITY, &raw);
+  let total = frame_cap(body_len)?;
+  let mut raw = LocalBufMut::with_shared_cap(total);
+  raw.put_slice(&[0u8; PREFIX_LEN]);
+  {
+    let mut writer = ProstBuf { buf: &mut raw };
+    msg.encode(&mut writer)?;
   }
-  frame_from_body(FLAG_COMPRESSED, &compressed)
-}
-
-/// Builds one gRPC frame around an already encoded payload.
-fn frame_from_body(flag: u8, payload: &[u8]) -> Result<LocalBuf, GrpcError> {
-  let len = u32::try_from(payload.len()).map_err(|_| GrpcError::Protocol("message too large"))?;
-  let mut out = LocalBufMut::with_shared_cap(PREFIX_LEN + payload.len());
-  out.put_slice(&[flag]);
-  out.put_slice(&len.to_be_bytes());
-  out.put_slice(payload);
-  Ok(out.freeze())
-}
-
-/// Compresses one payload as RFC 1952 gzip.
-fn gzip_payload(raw: &[u8], level: u8) -> Result<Vec<u8>, GrpcError> {
-  let mut enc = GzEncoder::new(Vec::new(), Compression::new(u32::from(level)));
+  let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol("message too large"))?;
+  raw.as_mut_slice()[1..PREFIX_LEN].copy_from_slice(&sent.to_be_bytes());
+  let level = level.clamp(MIN_GZIP_LEVEL, MAX_GZIP_LEVEL);
+  let mut compressed = Vec::with_capacity(PREFIX_LEN + body_len / 2);
+  compressed.resize(PREFIX_LEN, 0);
+  let mut enc = GzEncoder::new(compressed, Compression::new(u32::from(level)));
   enc
-    .write_all(raw)
+    .write_all(&raw.as_slice()[PREFIX_LEN..])
     .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
-  enc
+  let mut compressed = enc
     .finish()
-    .map_err(|_| GrpcError::Protocol("gzip compression failed"))
+    .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
+  let compressed_len = compressed.len() - PREFIX_LEN;
+  if compressed_len >= body_len {
+    return Ok(raw.freeze());
+  }
+  compressed[0] = FLAG_COMPRESSED;
+  let sent = u32::try_from(compressed_len).map_err(|_| GrpcError::Protocol("message too large"))?;
+  compressed[1..PREFIX_LEN].copy_from_slice(&sent.to_be_bytes());
+  Ok(LocalBuf::from_vec(compressed))
 }
 
 /// Decodes one gRPC frame payload under the response stream's encoding.
@@ -465,7 +489,7 @@ impl GrpcReceiver {
         return Ok(msg);
       }
       match self.recv_event().await? {
-        H2Event::Head(field_li) => check_http_status(&field_li)?,
+        H2Event::Head(status) => check_http_status(status)?,
         H2Event::Data(buf, _wire) => self.pending_buffer().put_slice(buf.as_slice()),
         H2Event::End(status) => {
           if !self.pending_buffer().is_empty() {
@@ -492,21 +516,30 @@ impl GrpcReceiver {
 
   /// Extracts one complete message from the pending buffer.
   fn take_msg<M: Message + Default>(&mut self) -> Result<Option<M>, GrpcError> {
-    let pending = self.pending_buffer();
-    if pending.len() < PREFIX_LEN {
-      return Ok(None);
+    let (flag, len) = {
+      let pending = self.pending_buffer();
+      if pending.len() < PREFIX_LEN {
+        return Ok(None);
+      }
+      let head = pending.as_slice();
+      (
+        head[0],
+        u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize,
+      )
+    };
+    let max_decode_byte_cnt = self.max_decode_byte_cnt();
+    if len > max_decode_byte_cnt {
+      return Err(GrpcError::Protocol(
+        "response frame exceeds max_decode_byte_cnt",
+      ));
     }
-    let head = pending.as_slice();
-    let flag = head[0];
-    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
     let end = PREFIX_LEN
       .checked_add(len)
       .ok_or(GrpcError::Protocol("response length overflows"))?;
-    if pending.len() < end {
+    if self.pending_buffer().len() < end {
       return Ok(None);
     }
     let wire = self.wire_encoding();
-    let max_decode_byte_cnt = self.max_decode_byte_cnt();
     let frame = self.pending_buffer().split_to_frozen(end);
     let scratch = self.scratch_buffer();
     Ok(Some(decode_payload(

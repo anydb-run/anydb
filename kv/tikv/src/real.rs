@@ -1,6 +1,6 @@
 //! Real TiKV 9 client over the single-core gRPC channel.
 
-use core::future::Future;
+use core::{borrow::Borrow, future::Future};
 use std::{
   cell::{Cell, RefCell},
   collections::{BTreeMap, BTreeSet},
@@ -327,7 +327,7 @@ impl TiKvClient {
     &self,
     store_id: u64,
     req: Req,
-    cmd: kvrpcpb::BatchCmd,
+    cmd: tikvpb::batch_req::Cmd,
     pick: Pick,
     budget: TimeoutBudget,
   ) -> KvResult<Resp>
@@ -358,7 +358,7 @@ impl TiKvClient {
   where
     Req: Message,
     Resp: Message + Default + RegionErrorView,
-    Build: FnMut(&kvrpcpb::Context) -> (Req, kvrpcpb::BatchCmd),
+    Build: FnMut(&kvrpcpb::Context) -> (Req, tikvpb::batch_req::Cmd),
     Pick: Fn(tikvpb::batch_resp::Cmd) -> Result<Resp, KvError>,
   {
     let pick_ref = &pick;
@@ -399,10 +399,10 @@ impl TiKvClient {
           };
           let idempotent = matches!(
             &cmd,
-            kvrpcpb::BatchCmd::Get(_)
-              | kvrpcpb::BatchCmd::BatchGet(_)
-              | kvrpcpb::BatchCmd::Scan(_)
-              | kvrpcpb::BatchCmd::BufferBatchGet(_)
+            tikvpb::batch_req::Cmd::Get(_)
+              | tikvpb::batch_req::Cmd::BatchGet(_)
+              | tikvpb::batch_req::Cmd::Scan(_)
+              | tikvpb::batch_req::Cmd::BufferBatchGet(_)
           );
           let resp = match self
             .kv_call(target_store_id, req, cmd, pick_ref, budget)
@@ -683,7 +683,8 @@ impl TiKvClient {
 
   /// Converts one key error into the client error space.
   #[doc(hidden)]
-  pub fn key_error(error: kvrpcpb::KeyError) -> KvError {
+  pub fn key_error(error: impl Borrow<kvrpcpb::KeyError>) -> KvError {
+    let error = error.borrow();
     if let Some(lock) = error.locked.as_ref() {
       return KvError::KeyLocked(Box::new(LockedKey::from_info(lock)));
     }
@@ -706,8 +707,9 @@ impl TiKvClient {
   ///
   /// `NotLeader` and `EpochNotMatch` update the cache without a PD round trip;
   /// only an error without recovery data evicts the stale entry.
-  fn region_error(&self, meta: &RegionMeta, error: errorpb::Error) -> KvError {
-    match recover_region_error(&mut self.transport.cache().borrow_mut(), meta, &error) {
+  fn region_error(&self, meta: &RegionMeta, error: impl Borrow<errorpb::Error>) -> KvError {
+    let error = error.borrow();
+    match recover_region_error(&mut self.transport.cache().borrow_mut(), meta, error) {
       RegionRecovery::DataNotReady => KvError::DataNotReady,
       RegionRecovery::LeaderChanged => KvError::RegionError("region leader changed"),
       RegionRecovery::EpochChanged => KvError::RegionError("region epoch changed"),
@@ -898,7 +900,7 @@ impl TiKvClient {
               key_li: key_li.clone(),
               version: ts,
             };
-            let cmd = kvrpcpb::BatchCmd::BatchGet(req.clone());
+            let cmd = tikvpb::batch_req::Cmd::BatchGet(req.clone());
             (req, cmd)
           },
           pick_batch_get,
@@ -916,7 +918,7 @@ impl TiKvClient {
           other => return Err(other),
         }
       }
-      self.record_usage(request_source.as_deref(), resp.exec_details_v2.as_ref());
+      self.record_usage(request_source.as_deref(), resp.exec_details_v2.as_deref());
       let mut retry = false;
       let mut pair_li = Vec::with_capacity(resp.pair_li.len());
       for pair in resp.pair_li {
@@ -974,7 +976,7 @@ impl TiKvClient {
                 key: key.clone(),
                 version: req.ts,
               };
-              let cmd = kvrpcpb::BatchCmd::Get(attempt.clone());
+              let cmd = tikvpb::batch_req::Cmd::Get(attempt.clone());
               (attempt, cmd)
             },
             pick_get,
@@ -1000,7 +1002,10 @@ impl TiKvClient {
             other => return Err(other),
           }
         }
-        self.record_usage(req.request_source.as_deref(), resp.exec_details_v2.as_ref());
+        self.record_usage(
+          req.request_source.as_deref(),
+          resp.exec_details_v2.as_deref(),
+        );
         return Ok((!resp.not_found).then_some(resp.value));
       }
     }
@@ -1452,7 +1457,7 @@ impl KvClient for TiKvClient {
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(ctx.clone());
-              let cmd = kvrpcpb::BatchCmd::BatchRollback(attempt.clone());
+              let cmd = tikvpb::batch_req::Cmd::BatchRollback(attempt.clone());
               (attempt, cmd)
             },
             pick_batch_rollback,
@@ -1549,7 +1554,7 @@ impl KvClient for TiKvClient {
               |ctx| {
                 let mut attempt = call.clone();
                 attempt.context = Some(with_source(ctx, req.request_source.as_deref()));
-                let cmd = kvrpcpb::BatchCmd::PessimisticLock(attempt.clone());
+                let cmd = tikvpb::batch_req::Cmd::PessimisticLock(attempt.clone());
                 (attempt, cmd)
               },
               pick_pessimistic_lock,
@@ -1692,7 +1697,10 @@ impl KvClient for TiKvClient {
           );
         }
         self.record_write_bytes(req.request_source.as_deref(), region_byte_cnt);
-        self.record_write(req.request_source.as_deref(), resp.exec_details_v2.as_ref());
+        self.record_write(
+          req.request_source.as_deref(),
+          resp.exec_details_v2.as_deref(),
+        );
         if no_result {
           if !raw_val_li.is_empty() && raw_val_li.len() != sent_li.len() {
             return Err(
@@ -1763,7 +1771,7 @@ impl KvClient for TiKvClient {
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(ctx.clone());
-              let cmd = kvrpcpb::BatchCmd::PessimisticRollback(attempt.clone());
+              let cmd = tikvpb::batch_req::Cmd::PessimisticRollback(attempt.clone());
               (attempt, cmd)
             },
             pick_pessimistic_rollback,
@@ -1820,7 +1828,7 @@ impl KvClient for TiKvClient {
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(ctx.clone());
-              let cmd = kvrpcpb::BatchCmd::CheckSecondaryLocks(attempt.clone());
+              let cmd = tikvpb::batch_req::Cmd::CheckSecondaryLocks(attempt.clone());
               (attempt, cmd)
             },
             pick_check_secondary_locks,
@@ -1873,7 +1881,7 @@ impl KvClient for TiKvClient {
         |ctx| {
           let mut attempt = call.clone();
           attempt.context = Some(ctx.clone());
-          let cmd = kvrpcpb::BatchCmd::CheckTxnStatus(attempt.clone());
+          let cmd = tikvpb::batch_req::Cmd::CheckTxnStatus(attempt.clone());
           (attempt, cmd)
         },
         pick_check_txn_status,
@@ -1940,7 +1948,7 @@ impl KvClient for TiKvClient {
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(ctx.clone());
-              let cmd = kvrpcpb::BatchCmd::ResolveLock(attempt.clone());
+              let cmd = tikvpb::batch_req::Cmd::ResolveLock(attempt.clone());
               (attempt, cmd)
             },
             pick_resolve_lock,
@@ -1985,7 +1993,7 @@ impl KvClient for TiKvClient {
         |ctx| {
           let mut attempt = call.clone();
           attempt.context = Some(ctx.clone());
-          let cmd = kvrpcpb::BatchCmd::TxnHeartBeat(attempt.clone());
+          let cmd = tikvpb::batch_req::Cmd::TxnHeartBeat(attempt.clone());
           (attempt, cmd)
         },
         pick_txn_heartbeat,
@@ -2043,7 +2051,7 @@ impl KvClient for TiKvClient {
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(ctx.clone());
-              let cmd = kvrpcpb::BatchCmd::Flush(attempt.clone());
+              let cmd = tikvpb::batch_req::Cmd::Flush(attempt.clone());
               (attempt, cmd)
             },
             pick_flush,
@@ -2104,7 +2112,7 @@ impl KvClient for TiKvClient {
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(with_source(ctx, req.request_source.as_deref()));
-              let cmd = kvrpcpb::BatchCmd::BufferBatchGet(attempt.clone());
+              let cmd = tikvpb::batch_req::Cmd::BufferBatchGet(attempt.clone());
               (attempt, cmd)
             },
             pick_buffer_batch_get,
@@ -2124,7 +2132,10 @@ impl KvClient for TiKvClient {
         if let Some(error) = resp.error {
           return Err(Self::key_error(error));
         }
-        self.record_usage(req.request_source.as_deref(), resp.exec_details_v2.as_ref());
+        self.record_usage(
+          req.request_source.as_deref(),
+          resp.exec_details_v2.as_deref(),
+        );
         for pair in resp.pair_li {
           if let Some(error) = pair.error {
             return Err(Self::key_error(error));
@@ -2408,7 +2419,7 @@ impl TiKvClient {
             let mut ctx = with_source(built, req.request_source.as_deref());
             ctx.txn_source = req.txn_source;
             attempt.context = Some(ctx);
-            let cmd = kvrpcpb::BatchCmd::Prewrite(attempt.clone());
+            let cmd = tikvpb::batch_req::Cmd::Prewrite(attempt.clone());
             (attempt, cmd)
           },
           pick_prewrite,
@@ -2437,7 +2448,10 @@ impl TiKvClient {
         }
       }
       self.record_write_bytes(req.request_source.as_deref(), region_byte_cnt);
-      self.record_write(req.request_source.as_deref(), resp.exec_details_v2.as_ref());
+      self.record_write(
+        req.request_source.as_deref(),
+        resp.exec_details_v2.as_deref(),
+      );
       return Ok(PrewriteRegionOutcome::Done {
         min_commit_ts: resp.min_commit_ts,
         one_pc_commit_ts: resp.one_pc_commit_ts,
@@ -2471,7 +2485,7 @@ impl TiKvClient {
         |ctx| {
           let mut attempt = call.clone();
           attempt.context = Some(with_source(ctx, req.request_source.as_deref()));
-          let cmd = kvrpcpb::BatchCmd::Commit(attempt.clone());
+          let cmd = tikvpb::batch_req::Cmd::Commit(attempt.clone());
           (attempt, cmd)
         },
         pick_commit,
@@ -2496,7 +2510,10 @@ impl TiKvClient {
       return Err(Self::key_error(error));
     }
     self.record_write_bytes(req.request_source.as_deref(), region_byte_cnt);
-    self.record_write(req.request_source.as_deref(), resp.exec_details_v2.as_ref());
+    self.record_write(
+      req.request_source.as_deref(),
+      resp.exec_details_v2.as_deref(),
+    );
     Ok(())
   }
 
@@ -2585,7 +2602,7 @@ impl TiKvClient {
                   end_key: end.clone(),
                   sample_step: 0,
                 };
-                let cmd = kvrpcpb::BatchCmd::Scan(call.clone());
+                let cmd = tikvpb::batch_req::Cmd::Scan(call.clone());
                 (call, cmd)
               },
               pick_scan,
@@ -2611,10 +2628,7 @@ impl TiKvClient {
               other => return Err(other),
             }
           }
-          self.record_usage(
-            Some(req.request_source.as_str()),
-            resp.exec_details_v2.as_ref(),
-          );
+          self.record_usage(Some(req.request_source.as_str()), None);
           let mut retry = false;
           let pair_cnt = resp.pair_li.len();
           for pair in resp.pair_li {
@@ -2729,7 +2743,7 @@ impl TiKvClient {
                   end_key: region_lower.clone(),
                   sample_step: 0,
                 };
-                let cmd = kvrpcpb::BatchCmd::Scan(call.clone());
+                let cmd = tikvpb::batch_req::Cmd::Scan(call.clone());
                 (call, cmd)
               },
               pick_scan,
@@ -2755,10 +2769,7 @@ impl TiKvClient {
               other => return Err(other),
             }
           }
-          self.record_usage(
-            Some(req.request_source.as_str()),
-            resp.exec_details_v2.as_ref(),
-          );
+          self.record_usage(Some(req.request_source.as_str()), None);
           let mut retry = false;
           let pair_cnt = resp.pair_li.len();
           for pair in resp.pair_li {
@@ -2875,11 +2886,11 @@ impl TiKvClient {
       out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
       self.record_usage(
         Some(req.request_source.as_str()),
-        resp.exec_details_v2.as_ref(),
+        resp.exec_details_v2.as_deref(),
       );
       sample_details(
         out,
-        resp.exec_details_v2.as_ref(),
+        resp.exec_details_v2.as_deref(),
         Some(req.request_source.as_str()),
       );
       if req.req_type == REQ_TYPE_ANALYZE {
@@ -3039,9 +3050,9 @@ impl TiKvClient {
         if resp.batch_response_li.is_empty() && !entry_li.is_empty() {
           attempt_usage.accumulate(
             Some(req.request_source.as_str()),
-            resp.exec_details_v2.as_ref(),
+            resp.exec_details_v2.as_deref(),
           );
-          sample_rtt(&mut out, resp.exec_details_v2.as_ref());
+          sample_rtt(&mut out, resp.exec_details_v2.as_deref());
           out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
           if req.req_type == REQ_TYPE_ANALYZE {
             if !resp.data.is_empty() {
@@ -3087,7 +3098,7 @@ impl TiKvClient {
           if !batch_resp.other_error.is_empty() {
             return Err(KvError::Coprocessor("tikv store batch task failed"));
           }
-          let details = batch_resp.exec_details_v2.as_ref();
+          let details = batch_resp.exec_details_v2.as_deref();
           attempt_usage.accumulate(Some(req.request_source.as_str()), details);
           sample_rtt(&mut out, details);
           if req.req_type == REQ_TYPE_ANALYZE {
@@ -3557,7 +3568,7 @@ macro_rules! impl_region_error_view {
   ($($resp:ty),* $(,)?) => {
     $(impl RegionErrorView for $resp {
       fn region_error_ref(&self) -> Option<&errorpb::Error> {
-        self.region_error.as_ref()
+        self.region_error.as_deref()
       }
     })*
   };

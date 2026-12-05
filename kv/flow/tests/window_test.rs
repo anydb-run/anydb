@@ -32,12 +32,13 @@ fn slow_score_shrinks_and_healthy_sample_recovers() {
   assert_eq!(win.limit(), 4);
   assert_eq!(win.paging_size(), 64);
 
-  // A score above one halves the window and divides the page size.
+  // A score above one shrinks the window proportionally instead of dividing
+  // the raw score, so a single sample never collapses it to the floor.
   win.record_feedback(8, 120);
-  assert_eq!(win.cwnd(), 1);
-  assert_eq!(win.limit(), 1);
-  assert_eq!(win.ssthresh(), 1);
-  assert_eq!(win.paging_size(), 8);
+  assert_eq!(win.cwnd(), 2);
+  assert_eq!(win.limit(), 2);
+  assert_eq!(win.ssthresh(), 2);
+  assert_eq!(win.paging_size(), 31);
 
   // Healthy samples increase both additively up to their ceilings.
   for _ in 0..200 {
@@ -47,6 +48,21 @@ fn slow_score_shrinks_and_healthy_sample_recovers() {
   assert_eq!(win.limit(), 16);
   assert_eq!(win.paging_size(), 512);
   assert_eq!(win.last_rtt_us(), 120);
+}
+
+#[test]
+fn repeated_feedback_sequence_is_ignored_once() {
+  let win = AdaptiveWindow::new(cfg());
+  win.record_feedback_seq(1, 8, 10);
+  assert_eq!(win.cwnd(), 2);
+  // The same cached snapshot returned on later RPCs must not shrink again.
+  win.record_feedback_seq(1, 8, 10);
+  assert_eq!(win.cwnd(), 2);
+  // A caller without a sequence number still applies every sample.
+  win.record_feedback_seq(0, 8, 10);
+  assert_eq!(win.cwnd(), 1);
+  win.record_feedback_seq(2, 8, 10);
+  assert_eq!(win.cwnd(), 1);
 }
 
 #[test]
@@ -62,9 +78,9 @@ fn lowered_window_blocks_and_resumes() -> TestResult {
     let p4 = win.acquire_permit(budget, now, None).await?;
     assert_eq!(win.available_permit(), 0);
 
-    // Shrink to one permit while all four are leased out.
+    // Shrink to half while all four permits are leased out.
     win.record_feedback(4, 50);
-    assert_eq!(win.limit(), 1);
+    assert_eq!(win.limit(), 2);
 
     let deadline = Instant::now() + Duration::from_millis(5);
     let timed = TimeoutBudget::new(Some(deadline), None, None);
@@ -78,7 +94,7 @@ fn lowered_window_blocks_and_resumes() -> TestResult {
     for _ in 0..5 {
       win.record_feedback(1, 50);
     }
-    assert_eq!(win.limit(), 6);
+    assert_eq!(win.limit(), 7);
     let p5 = win.acquire_permit(budget, Instant::now(), None).await?;
     drop(p5);
     drop(p4);

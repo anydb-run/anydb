@@ -9,9 +9,7 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutKind};
-use anydb_flow::{
-  AdaptiveWindow, FlowError, WindowCfg, bounded_fanout, flow_channel, oneshot_pair,
-};
+use anydb_flow::{AdaptiveWindow, FlowError, WindowCfg, bounded_fanout, with_budget};
 use hio::{MockRuntime, sync::AbortSource, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -31,37 +29,18 @@ fn window() -> AdaptiveWindow {
 }
 
 #[test]
-fn bounded_channel_applies_backpressure() -> TestResult {
+fn with_budget_times_out_and_cancels() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (tx, mut rx) = flow_channel::<u32>(2);
-    let empty = TimeoutBudget::empty();
     let now = Instant::now();
-    tx.send_budget(1, empty, now, None).await?;
-    tx.send_budget(2, empty, now, None).await?;
-
-    let deadline = Instant::now() + Duration::from_millis(3);
+    let deadline = now + Duration::from_millis(3);
     let timed = TimeoutBudget::new(Some(deadline), None, None);
-    let blocked = tx.send_budget(3, timed, Instant::now(), None).await;
-    match blocked {
+    let out = with_budget(sleep(Duration::from_millis(50)), timed, now, None).await;
+    match out {
       Err(FlowError::Timeout(kind)) => assert_eq!(kind, TimeoutKind::Statement),
-      _ => return Err(io::Error::other("expected backpressure timeout").into()),
+      _ => return Err(io::Error::other("expected a budget timeout").into()),
     }
 
-    assert_eq!(rx.recv_budget(empty, Instant::now(), None).await?, 1);
-    tx.send_budget(3, empty, Instant::now(), None).await?;
-    assert_eq!(rx.recv_budget(empty, Instant::now(), None).await?, 2);
-    assert_eq!(rx.recv_budget(empty, Instant::now(), None).await?, 3);
-    Ok::<(), FlowError>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn cancelled_token_stops_a_blocked_receive() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let (_tx, mut rx) = flow_channel::<u32>(1);
     let source = Rc::new(AbortSource::new());
     let token = source.token();
     let flag = Rc::clone(&source);
@@ -70,28 +49,14 @@ fn cancelled_token_stops_a_blocked_receive() -> TestResult {
       flag.abort();
     })
     .detach();
-    let out = rx
-      .recv_budget(TimeoutBudget::empty(), Instant::now(), Some(&token))
-      .await;
+    let out = with_budget(
+      sleep(Duration::from_millis(50)),
+      TimeoutBudget::empty(),
+      Instant::now(),
+      Some(&token),
+    )
+    .await;
     assert!(matches!(out, Err(FlowError::Canceled)));
-    Ok::<(), FlowError>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn oneshot_delivers_a_single_reply() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let (tx, mut rx) = oneshot_pair::<u32>();
-    match tx.send(9) {
-      Ok(()) => {}
-      Err(_) => return Err(FlowError::Fatal("reply slot closed")),
-    }
-    let val = rx
-      .recv_budget(TimeoutBudget::empty(), Instant::now(), None)
-      .await?;
-    assert_eq!(val, 9);
     Ok::<(), FlowError>(())
   })?;
   Ok(())

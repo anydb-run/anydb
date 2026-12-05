@@ -7,20 +7,20 @@
 
 use std::{
   cell::{Cell, RefCell},
-  future::poll_fn,
+  collections::VecDeque,
   rc::Rc,
-  task::Poll,
   time::Instant,
 };
 
-use anydb_base::{TimeoutBudget, TimeoutKind};
+use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{
   kvrpcpb::HealthFeedback,
   path::tikv::BATCH_COMMANDS,
   tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchReq, BatchResp},
 };
-use hio::{JoinHandle, sync::oneshot, time::timeout_at, try_spawn_local_in};
+use hio::{JoinHandle, sync::oneshot, time::timeout_at, try_spawn_local_in, yield_now};
 use hio_slab::{GenSlab, ReadyKey};
+use prost::Message;
 
 use crate::{
   error::GrpcError,
@@ -28,6 +28,11 @@ use crate::{
   h2::{GrpcReceiver, GrpcSender},
   sched::OLTP_GROUP,
 };
+
+/// Largest number of commands coalesced into one frame.
+const BATCH_MAX_CNT: usize = 64;
+/// Largest encoded payload sent in one frame: 4 MiB.
+const BATCH_MAX_BYTE_CNT: usize = 4 * 1024 * 1024;
 
 /// One request waiting for its response slot.
 struct PendingCmd {
@@ -76,19 +81,29 @@ impl Drop for SlotGuard<'_> {
   }
 }
 
-const BATCH_MAX_CNT: usize = 64;
+/// One coalesced request and its encoded size.
+struct QueuedCmd {
+  id: u64,
+  req: BatchReq,
+  size: usize,
+}
 
 /// Coalesced outbound request buffer drained asynchronously per micro-turn.
 struct FlushQueue {
-  queued_li: Vec<(u64, BatchReq)>,
+  queued_li: VecDeque<QueuedCmd>,
   scheduled: bool,
   flush_task: Option<JoinHandle<()>>,
   sender: Rc<GrpcSender>,
   compression: GrpcCompressionCfg,
   slab: Rc<RefCell<GenSlab<PendingCmd>>>,
+  dead: Rc<Cell<bool>>,
 }
 
-fn fail_pending_ids(slab: &RefCell<GenSlab<PendingCmd>>, id_li: &[u64], first_err: GrpcError) {
+/// Fails every waiter of a coalesced frame with the failure that stopped it.
+///
+/// The first waiter keeps the exact error; the rest observe a closed stream
+/// because [`GrpcError`] is not cloneable.
+fn fail_pending_id_li(slab: &RefCell<GenSlab<PendingCmd>>, id_li: &[u64], first_err: GrpcError) {
   let mut table = slab.borrow_mut();
   let mut err = Some(first_err);
   for &id in id_li {
@@ -99,61 +114,70 @@ fn fail_pending_ids(slab: &RefCell<GenSlab<PendingCmd>>, id_li: &[u64], first_er
   }
 }
 
-async fn yield_once() {
-  let mut yielded = false;
-  poll_fn(|cx| {
-    if yielded {
-      Poll::Ready(())
-    } else {
-      yielded = true;
-      cx.waker().wake_by_ref();
-      Poll::Pending
-    }
-  })
-  .await;
-}
-
 async fn flush_queue(queue: Rc<RefCell<FlushQueue>>) {
   // Yield once so sibling ready tasks on the current executor tick enqueue before draining.
-  yield_once().await;
+  yield_now().await;
   loop {
-    let (batch, sender, compression, slab) = {
+    let (msg, sender, compression, slab, dead) = {
       let mut q = queue.borrow_mut();
       if q.queued_li.is_empty() {
         q.scheduled = false;
         q.flush_task = None;
         break;
       }
-      let take_cnt = q.queued_li.len().min(BATCH_MAX_CNT);
-      let batch: Vec<(u64, BatchReq)> = q.queued_li.drain(..take_cnt).collect();
+      let mut request_li = Vec::with_capacity(q.queued_li.len().min(BATCH_MAX_CNT));
+      let mut request_id_li = Vec::with_capacity(request_li.capacity());
+      let mut byte_cnt = 0usize;
+      {
+        let slab_rc = Rc::clone(&q.slab);
+        let table = slab_rc.borrow();
+        while request_li.len() < BATCH_MAX_CNT {
+          let Some((id, size)) = q.queued_li.front().map(|front| (front.id, front.size)) else {
+            break;
+          };
+          // A timed-out or cancelled caller removed its slot; never send its
+          // ACID mutation to TiKV after the client gave up on it.
+          if !table.contains(ReadyKey::decode(id)) {
+            q.queued_li.pop_front();
+            continue;
+          }
+          if !request_li.is_empty() && byte_cnt + size > BATCH_MAX_BYTE_CNT {
+            break;
+          }
+          let Some(item) = q.queued_li.pop_front() else {
+            break;
+          };
+          byte_cnt += item.size;
+          request_id_li.push(item.id);
+          request_li.push(item.req);
+        }
+      }
       (
-        batch,
+        BatchCommandsRequest {
+          request_li,
+          request_id_li,
+        },
         Rc::clone(&q.sender),
         q.compression,
         Rc::clone(&q.slab),
+        Rc::clone(&q.dead),
       )
     };
-    let mut request_li = Vec::with_capacity(batch.len());
-    let mut request_id_li = Vec::with_capacity(batch.len());
-    for (id, req) in batch {
-      request_id_li.push(id);
-      request_li.push(req);
+    if msg.request_li.is_empty() {
+      continue;
     }
     // The encoded message owns the request identifiers; borrowing them after
     // encoding avoids one `Vec` clone per coalesced frame.
-    let msg = BatchCommandsRequest {
-      request_li,
-      request_id_li,
-    };
     let body = match encode_msg_with(&msg, compression) {
       Ok(body) => body,
       Err(err) => {
-        fail_pending_ids(&slab, &msg.request_id_li, err);
+        fail_pending_id_li(&slab, &msg.request_id_li, err);
         continue;
       }
     };
     if let Err(err) = sender.send_body(body).await {
-      fail_pending_ids(&slab, &msg.request_id_li, err);
+      dead.set(true);
+      fail_pending_id_li(&slab, &msg.request_id_li, err);
     }
   }
 }
@@ -165,6 +189,7 @@ pub struct BatchCmdMux {
   queue: Rc<RefCell<FlushQueue>>,
   feedback: Rc<Cell<Option<HealthFeedback>>>,
   load: Rc<Cell<u64>>,
+  dead: Rc<Cell<bool>>,
   pump: Option<JoinHandle<()>>,
 }
 
@@ -174,13 +199,15 @@ impl BatchCmdMux {
     let (sender, receiver) = channel.bidi_stream(BATCH_COMMANDS, &[])?;
     let sender = Rc::new(sender);
     let slab = Rc::new(RefCell::new(GenSlab::new()));
+    let dead = Rc::new(Cell::new(false));
     let queue = Rc::new(RefCell::new(FlushQueue {
-      queued_li: Vec::with_capacity(16),
+      queued_li: VecDeque::with_capacity(16),
       scheduled: false,
       flush_task: None,
       sender: Rc::clone(&sender),
       compression: channel.compression_cfg(),
       slab: Rc::clone(&slab),
+      dead: Rc::clone(&dead),
     }));
     let feedback = Rc::new(Cell::new(None));
     let load = Rc::new(Cell::new(0));
@@ -188,8 +215,9 @@ impl BatchCmdMux {
       let slab = Rc::clone(&slab);
       let feedback = Rc::clone(&feedback);
       let load = Rc::clone(&load);
+      let dead = Rc::clone(&dead);
       try_spawn_local_in(OLTP_GROUP, async move {
-        pump_loop(receiver, slab, feedback, load).await;
+        pump_loop(receiver, slab, feedback, load, dead).await;
       })
       .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
     };
@@ -199,6 +227,7 @@ impl BatchCmdMux {
       queue,
       feedback,
       load,
+      dead,
       pump: Some(pump),
     })
   }
@@ -210,6 +239,9 @@ impl BatchCmdMux {
     budget: TimeoutBudget,
     now: Instant,
   ) -> Result<BatchResp, GrpcError> {
+    if self.dead.get() {
+      return Err(GrpcError::Closed);
+    }
     if let Some(kind) = budget.expired_kind(now) {
       return Err(GrpcError::Timeout(kind));
     }
@@ -217,9 +249,14 @@ impl BatchCmdMux {
     let key = self.slab.borrow_mut().insert(PendingCmd { tx });
     let mut guard = SlotGuard::new(&self.slab, &self.queue, key);
     let request_id = key.encode();
+    let size = req.encoded_len();
     let need_spawn = {
       let mut q = self.queue.borrow_mut();
-      q.queued_li.push((request_id, req));
+      q.queued_li.push_back(QueuedCmd {
+        id: request_id,
+        req,
+        size,
+      });
       if q.scheduled {
         false
       } else {
@@ -242,8 +279,8 @@ impl BatchCmdMux {
         Err(_elapsed) => {
           return Err(GrpcError::Timeout(
             budget
-              .expired_kind(Instant::now())
-              .unwrap_or(TimeoutKind::Statement),
+              .expired_kind(deadline)
+              .unwrap_or(anydb_base::TimeoutKind::Statement),
           ));
         }
       },
@@ -258,6 +295,12 @@ impl BatchCmdMux {
   #[inline]
   pub fn pending_cnt(&self) -> usize {
     self.slab.borrow().len()
+  }
+
+  /// Whether the stream can still carry commands.
+  #[inline]
+  pub fn is_usable(&self) -> bool {
+    !self.dead.get()
   }
 
   /// Latest store health signal seen on the stream.
@@ -280,6 +323,7 @@ impl BatchCmdMux {
 
 impl Drop for BatchCmdMux {
   fn drop(&mut self) {
+    self.dead.set(true);
     if let Some(task) = self.queue.borrow_mut().flush_task.take() {
       task.abort();
     }
@@ -295,10 +339,24 @@ async fn pump_loop(
   slab: Rc<RefCell<GenSlab<PendingCmd>>>,
   feedback: Rc<Cell<Option<HealthFeedback>>>,
   load: Rc<Cell<u64>>,
+  dead: Rc<Cell<bool>>,
 ) {
   loop {
-    let Ok(resp) = receiver.recv_msg::<BatchCommandsResponse>().await else {
-      break;
+    let resp = match receiver.recv_msg::<BatchCommandsResponse>().await {
+      Ok(resp) => resp,
+      Err(err) => {
+        dead.set(true);
+        let mut table = slab.borrow_mut();
+        let key_li: Vec<ReadyKey> = table.iter().map(|(key, _)| key).collect();
+        let mut first = Some(err);
+        for key in key_li {
+          if let Some(pending) = table.remove(key) {
+            let send_err = first.take().unwrap_or(GrpcError::Closed);
+            let _ = pending.tx.send(Err(send_err));
+          }
+        }
+        break;
+      }
     };
     let BatchCommandsResponse {
       response_li,

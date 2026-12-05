@@ -241,12 +241,6 @@ impl AnalyzeExec {
   }
 
   fn build_request(&self, start_ts: u64) -> tipb::AnalyzeReq {
-    let column_id_li = self
-      .plan
-      .column_id_li
-      .iter()
-      .map(|col| i64::from(col.get()))
-      .collect();
     let column_info_li: Vec<tipb::ColumnInfo> = self
       .plan
       .column_id_li
@@ -256,48 +250,40 @@ impl AnalyzeExec {
     let sample_size = i64::try_from(self.plan.sample_size).unwrap_or(i64::MAX);
     let col_req = match self.plan.kind {
       AnalyzeKind::Index => None,
-      _ => Some(tipb::AnalyzeColumnsReq {
-        column_id_li,
-        column_info_li: column_info_li.clone(),
-        primary_column_id: i64::from(self.plan.primary_col_id.get()),
+      _ => Some(Box::new(tipb::AnalyzeColumnsReq {
+        bucket_size: i64::from(self.plan.bucket_cnt),
         sample_size,
         sketch_size: 0,
-        bucket_size: i64::from(self.plan.bucket_cnt),
-        cmsketch_depth: i64::from(self.plan.cmsketch_depth),
-        cmsketch_width: i64::from(self.plan.cmsketch_width),
-        ndv: 0,
-        topn_size: 0,
-        common_handle: None,
-        sample_rate: self.plan.sample_rate,
-        sample_num: self.plan.sample_size,
-        need_buckets: true,
-      }),
+        column_info_li: column_info_li.clone(),
+        cmsketch_depth: Some(i32::try_from(self.plan.cmsketch_depth).unwrap_or(i32::MAX)),
+        cmsketch_width: Some(i32::try_from(self.plan.cmsketch_width).unwrap_or(i32::MAX)),
+        primary_column_id_li: vec![i64::from(self.plan.primary_col_id.get())],
+        version: None,
+        primary_prefix_column_id_li: Vec::new(),
+        column_group_li: Vec::new(),
+        sample_rate: Some(self.plan.sample_rate),
+      })),
     };
     let idx_req = match self.plan.kind {
-      AnalyzeKind::Index | AnalyzeKind::Mixed => Some(tipb::AnalyzeIndexReq {
-        index_id: self.plan.index_id.unwrap_or(0),
-        column_info_li,
-        num_buckets: i64::from(self.plan.bucket_cnt),
-        cmsketch_depth: i64::from(self.plan.cmsketch_depth),
-        cmsketch_width: i64::from(self.plan.cmsketch_width),
+      AnalyzeKind::Index | AnalyzeKind::Mixed => Some(Box::new(tipb::AnalyzeIndexReq {
+        bucket_size: i64::from(self.plan.bucket_cnt),
+        num_column: i32::try_from(column_info_li.len()).unwrap_or(i32::MAX),
+        cmsketch_depth: Some(i32::try_from(self.plan.cmsketch_depth).unwrap_or(i32::MAX)),
+        cmsketch_width: Some(i32::try_from(self.plan.cmsketch_width).unwrap_or(i32::MAX)),
         sample_size,
         sketch_size: 0,
-        bucket_size: i64::from(self.plan.bucket_cnt),
-        topn_size: 0,
-        need_buckets: true,
-        sample_rate: self.plan.sample_rate,
-        sample_num: self.plan.sample_size,
-      }),
+        top_n_size: None,
+        version: None,
+      })),
       _ => None,
     };
     tipb::AnalyzeReq {
       tp: self.plan.kind.code(),
-      start_ts,
-      col_req,
-      idx_req,
+      start_ts_fallback: start_ts,
       flag: 0,
       time_zone_offset: 0,
-      collect_execution_summary: false,
+      idx_req,
+      col_req,
     }
   }
 

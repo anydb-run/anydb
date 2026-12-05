@@ -54,10 +54,10 @@ fn not_leader_updates_the_cache_and_retries() -> TestResult {
         async move {
           if first {
             Err(RegionAttemptError::Region(Box::new(errorpb::Error {
-              not_leader: Some(errorpb::NotLeader {
+              not_leader: Some(Box::new(errorpb::NotLeader {
                 region_id,
                 leader: Some(leader_peer()),
-              }),
+              })),
               ..Default::default()
             })))
           } else {
@@ -107,12 +107,12 @@ fn server_is_busy_backs_off_and_retries() -> TestResult {
         async move {
           if first {
             Err(RegionAttemptError::Region(Box::new(errorpb::Error {
-              server_is_busy: Some(errorpb::ServerIsBusy {
+              server_is_busy: Some(Box::new(errorpb::ServerIsBusy {
                 reason: String::new(),
                 backoff_ms: 1,
                 estimated_wait_ms: 1,
                 applied_index: 0,
-              }),
+              })),
               ..Default::default()
             })))
           } else {
@@ -151,12 +151,12 @@ fn retry_stops_at_the_lock_budget() -> TestResult {
       Instant::now(),
       |_current| async move {
         Err(RegionAttemptError::Region(Box::new(errorpb::Error {
-          server_is_busy: Some(errorpb::ServerIsBusy {
+          server_is_busy: Some(Box::new(errorpb::ServerIsBusy {
             reason: String::new(),
             backoff_ms: 50,
             estimated_wait_ms: 50,
             applied_index: 0,
-          }),
+          })),
           ..Default::default()
         })))
       },
@@ -363,7 +363,7 @@ fn invalidated_region_refreshes_from_pd() -> TestResult {
         async move {
           if first {
             Err(RegionAttemptError::Region(Box::new(errorpb::Error {
-              region_not_found: Some(errorpb::RegionNotFound { region_id }),
+              region_not_found: Some(Box::new(errorpb::RegionNotFound { region_id })),
               ..Default::default()
             })))
           } else {

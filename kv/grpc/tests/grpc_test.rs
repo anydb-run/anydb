@@ -20,11 +20,11 @@ use anydb_kv_proto::{
     ChangeDataEvent, ChangeDataRequest, Header, KvApi, Register, ResolvedTs,
     change_data_request::Request,
   },
-  kvrpcpb::{BatchCmd, GetRequest, GetResponse, HealthFeedback},
+  kvrpcpb::{GetRequest, GetResponse, HealthFeedback},
   path,
   tikvpb::{
     BatchCommandsEmptyRequest, BatchCommandsEmptyResponse, BatchCommandsRequest,
-    BatchCommandsResponse, BatchReq, BatchResp, batch_resp,
+    BatchCommandsResponse, BatchReq, BatchResp, batch_req::Cmd as BatchCmd, batch_resp,
   },
 };
 use flate2::{
@@ -671,7 +671,7 @@ fn ping_ack_and_goaway_marks_connection_unusable() -> TestResult {
       Ok(_) => return Err("new stream after GOAWAY must fail".into()),
       Err(err) => err,
     };
-    assert!(matches!(err, GrpcError::Protocol(_)));
+    assert!(matches!(err, GrpcError::Closed));
     let _ = release_tx.send(());
     srv.await??;
     Ok::<(), Box<dyn error::Error>>(())
@@ -977,7 +977,8 @@ fn batch_mux_drop_sends_at_most_one_reset() -> TestResult {
     let _ = release_tx.send(());
     srv.await??;
 
-    // Dropping after close sends no reset at all.
+    // Dropping after close still cancels the unfinished response direction, so
+    // the server sees exactly one reset rather than leaked stream work.
     let (client, server_io) = pair(&rt)?;
     let (release_tx, release_rx) = oneshot::channel();
     let srv = hio::try_spawn_local(async move {
@@ -992,7 +993,7 @@ fn batch_mux_drop_sends_at_most_one_reset() -> TestResult {
           reset_cnt += 1;
         }
       }
-      assert_eq!(reset_cnt, 0);
+      assert_eq!(reset_cnt, 1);
       Ok::<(), hio::IoError>(())
     })?;
     let conn = H2CoreConn::from_split("test", client.clone(), client, H2Cfg::default())?;
@@ -1093,7 +1094,7 @@ fn out_of_range_max_frame_setting_is_rejected() -> TestResult {
       Ok(_) => return Err("connection must reject new streams".into()),
       Err(err) => err,
     };
-    assert!(matches!(err, GrpcError::Protocol(_)));
+    assert!(matches!(err, GrpcError::Closed));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -1119,6 +1120,7 @@ fn half_closed_sender_keeps_receiver_alive() -> TestResult {
           request_id: req.request_id,
         }),
       };
+      s.send_head(id, &[(":status", "200")], false).await?;
       s.send_data(id, &grpc_payload(&event), false).await?;
       s.send_head(id, &[("grpc-status", "0")], true).await?;
       let _ = release_rx.await;

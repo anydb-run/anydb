@@ -11,7 +11,7 @@ use std::time::Instant;
 use anydb_base::{TimeoutBudget, TimeoutKind};
 use hio::{Either, sync::AbortToken, time::sleep};
 
-use crate::error::FlowError;
+use crate::{error::FlowError, stream::with_budget};
 
 /// Maximum exponent applied to the base delay, which keeps the shift in range.
 const MAX_SHIFT: u32 = 20;
@@ -54,14 +54,21 @@ pub enum RetryClass {
 }
 
 impl RetryClass {
-  /// Whether a failure of this class may be retried.
+  /// Whether a failure of this class may be replayed blindly.
   ///
-  /// [`RetryClass::UndeterminedResult`] is retryable only through a
-  /// `CheckTxnStatus` verification round, never by blindly repeating a write;
-  /// see [`RetryClass::needs_txn_status_check`].
+  /// [`RetryClass::UndeterminedResult`] never may: the write may already have
+  /// committed, so the caller has to run `CheckTxnStatus` first. A
+  /// [`RetryClass::DiskFull`] failure is only replayable when TiKV declared the
+  /// request safe on an almost full store.
   #[inline]
   pub const fn is_retryable(self) -> bool {
-    !matches!(self, Self::Fatal)
+    match self {
+      Self::Fatal | Self::UndeterminedResult => false,
+      Self::DiskFull {
+        allowed_on_almost_full,
+      } => allowed_on_almost_full,
+      _ => true,
+    }
   }
 
   /// Whether the caller must verify the transaction status before retrying.
@@ -143,9 +150,9 @@ impl RetryBackoff {
   /// Delay before retry number `attempt` (one-based).
   ///
   /// Returns `None` when the class is not retryable or the remaining budget is
-  /// already zero. Otherwise the returned delay never exceeds `remain`, so a
-  /// caller can sleep it without overshooting the statement, transaction or
-  /// lock deadline.
+  /// already zero. Jitter is subtracted from the exponential step, so the
+  /// spread survives the `max_delay` ceiling instead of collapsing into one
+  /// deterministic period that would synchronize every stateless node.
   pub fn delay(
     &self,
     class: RetryClass,
@@ -162,17 +169,18 @@ impl RetryBackoff {
     // A store that reports its own wait must be honored before the local
     // exponential schedule is applied; otherwise a short local base retries a
     // congested store far too early.
-    let step = match class.server_delay() {
-      Some(fixed) => fixed.min(self.cfg.max_delay),
+    let raw = match class.server_delay() {
+      Some(fixed) => fixed,
       None => {
         let base = self
           .cfg
           .base_delay
           .as_nanos()
           .saturating_mul(1u128 << attempt.saturating_sub(1).min(MAX_SHIFT));
-        Duration::from_nanos(u64::try_from(base).unwrap_or(u64::MAX)).min(self.cfg.max_delay)
+        Duration::from_nanos(u64::try_from(base).unwrap_or(u64::MAX))
       }
     };
+    let step = raw.min(self.cfg.max_delay);
     let jitter_max = step
       .as_nanos()
       .saturating_mul(u128::from(self.cfg.jitter_pct))
@@ -183,7 +191,7 @@ impl RetryBackoff {
       let hi = u64::try_from(jitter_max).unwrap_or(u64::MAX);
       Duration::from_nanos(fastrand::u64(0..=hi))
     };
-    let delay = step.saturating_add(jitter).min(self.cfg.max_delay);
+    let delay = step.saturating_sub(jitter);
     Some(match rem {
       Some(rem) => delay.min(rem),
       None => delay,
@@ -193,22 +201,17 @@ impl RetryBackoff {
 
 /// One failed attempt together with its retry classification.
 #[derive(Debug)]
-pub struct RetryFailure {
+pub struct RetryFailure<E = FlowError> {
   /// Which retry policy applies.
   pub class: RetryClass,
   /// Error reported if retrying stops.
-  ///
-  /// [`run_with_retry`] returns it unchanged for [`RetryClass::Fatal`]. For a
-  /// retryable class it is discarded once the attempt limit or deadline is
-  /// reached, and [`FlowError::RetryExhausted`] or [`FlowError::Timeout`] is
-  /// returned instead.
-  pub error: FlowError,
+  pub error: E,
 }
 
-impl RetryFailure {
+impl<E> RetryFailure<E> {
   /// Wraps `error` under `class`.
   #[inline]
-  pub const fn new(class: RetryClass, error: FlowError) -> Self {
+  pub const fn new(class: RetryClass, error: E) -> Self {
     Self { class, error }
   }
 }
@@ -244,14 +247,14 @@ pub(crate) fn budget_timeout_kind(budget: TimeoutBudget) -> TimeoutKind {
     .unwrap_or(TimeoutKind::Statement)
 }
 
-/// Runs `op` until it succeeds, a fatal class is returned, the attempt limit is
-/// reached, the budget expires or `abort` fires.
+/// Runs `op` until it succeeds, a non-replayable class is returned, the attempt
+/// limit is reached, the budget expires or `abort` fires.
 ///
-/// `now` supplies the current instant so tests can drive a simulated clock
-/// independently of [`Instant::now`]. The backoff sleep is clamped to the
-/// remaining budget and raced against `abort`, so neither a retry nor a
-/// cancellation can outlive the caller's deadline.
-pub async fn run_with_retry<T, O, Fut, N>(
+/// Every attempt is raced against the budget and the abort token, so a blocking
+/// step inside `op` cannot outlive the caller's deadline. The last failure is
+/// returned unchanged once retrying stops, which keeps the root cause available
+/// to the caller.
+pub async fn run_with_retry<T, O, Fut, N, E>(
   cfg: RetryCfg,
   budget: TimeoutBudget,
   abort: &AbortToken,
@@ -260,33 +263,55 @@ pub async fn run_with_retry<T, O, Fut, N>(
 ) -> Result<T, FlowError>
 where
   O: FnMut() -> Fut,
-  Fut: Future<Output = Result<T, RetryFailure>>,
+  Fut: Future<Output = Result<T, RetryFailure<E>>>,
   N: Fn() -> Instant,
+  E: Into<FlowError>,
 {
+  if cfg.max_attempt == 0 {
+    return Err(FlowError::RetryExhausted);
+  }
   let backoff = RetryBackoff::new(cfg);
   let mut attempt = 0u32;
   loop {
     precheck(budget, now(), Some(abort))?;
-    match op().await {
+    let outcome = with_budget(op(), budget, now(), Some(abort)).await?;
+    let fail = match outcome {
       Ok(value) => return Ok(value),
-      Err(fail) if fail.class.is_retryable() => {
-        attempt = attempt.saturating_add(1);
-        if attempt >= cfg.max_attempt {
-          return Err(FlowError::RetryExhausted);
-        }
-        let at = now();
-        if let Some(kind) = budget.expired_kind(at) {
-          return Err(FlowError::Timeout(kind));
-        }
-        let Some(delay) = backoff.delay(fail.class, attempt, budget.remaining_dur(at)) else {
-          return Err(FlowError::RetryExhausted);
-        };
-        match hio::select(sleep(delay), abort.aborted()).await {
-          Either::Left(()) => {}
-          Either::Right(()) => return Err(FlowError::Canceled),
-        }
-      }
-      Err(fail) => return Err(fail.error),
+      Err(fail) => fail,
+    };
+    let error = fail.error.into();
+    let class = fail.class;
+    if !class.is_retryable() {
+      return Err(error);
+    }
+    if abort.is_aborted() {
+      return Err(FlowError::Canceled);
+    }
+    let at = now();
+    if let Some(kind) = budget.expired_kind(at) {
+      return Err(FlowError::Timeout(kind));
+    }
+    attempt = attempt.saturating_add(1);
+    if attempt >= cfg.max_attempt {
+      return Err(error);
+    }
+    let rem = budget.remaining_dur(at);
+    let Some(delay) = backoff.delay(class, attempt, rem) else {
+      return Err(FlowError::RetryExhausted);
+    };
+    if let Some(rem) = rem
+      && delay >= rem
+    {
+      // Sleeping for the whole remaining budget only to time out afterwards
+      // wastes the window; surface the deadline now.
+      let kind = budget
+        .expired_kind(at + rem)
+        .unwrap_or(TimeoutKind::Statement);
+      return Err(FlowError::Timeout(kind));
+    }
+    match hio::select(sleep(delay), abort.aborted()).await {
+      Either::Left(()) => {}
+      Either::Right(()) => return Err(FlowError::Canceled),
     }
   }
 }

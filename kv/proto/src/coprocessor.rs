@@ -1,8 +1,6 @@
 //! Coprocessor messages mirrored from `coprocessor.proto` of kvproto
 //! `08fddd37b0f5526219ac9730c51d4689cf3b6d33`.
 
-use std::string::String;
-
 use prost::Message;
 
 use crate::{errorpb, kvrpcpb, metapb};
@@ -11,8 +9,6 @@ use crate::{errorpb, kvrpcpb, metapb};
 pub const REQ_TYPE_DAG: i64 = 103;
 /// Request type of an `ANALYZE` call.
 pub const REQ_TYPE_ANALYZE: i64 = 104;
-/// Request type of a checksum call.
-pub const REQ_TYPE_CHECKSUM: i64 = 105;
 
 /// Half-open key range `[start, end)`.
 #[derive(Clone, PartialEq, Message)]
@@ -52,11 +48,11 @@ pub struct StoreBatchTaskResponse {
   #[prost(bytes = "vec", tag = "1")]
   pub data: Vec<u8>,
   /// Region error.
-  #[prost(message, optional, tag = "2")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Blocking lock.
-  #[prost(message, optional, tag = "3")]
-  pub locked: Option<kvrpcpb::LockInfo>,
+  #[prost(message, optional, boxed, tag = "3")]
+  pub locked: Option<Box<kvrpcpb::LockInfo>>,
   /// Human readable error.
   #[prost(string, tag = "4")]
   pub other_error: String,
@@ -64,8 +60,8 @@ pub struct StoreBatchTaskResponse {
   #[prost(uint64, tag = "5")]
   pub task_id: u64,
   /// Execution details.
-  #[prost(message, optional, tag = "6")]
-  pub exec_details_v2: Option<kvrpcpb::ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "6")]
+  pub exec_details_v2: Option<Box<kvrpcpb::ExecDetailsV2>>,
 }
 
 /// A DAG or batch coprocessor request.
@@ -119,11 +115,11 @@ pub struct Response {
   #[prost(bytes = "vec", tag = "1")]
   pub data: Vec<u8>,
   /// Region error.
-  #[prost(message, optional, tag = "2")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Blocking lock.
-  #[prost(message, optional, tag = "3")]
-  pub locked: Option<kvrpcpb::LockInfo>,
+  #[prost(message, optional, boxed, tag = "3")]
+  pub locked: Option<Box<kvrpcpb::LockInfo>>,
   /// Human readable error.
   #[prost(string, tag = "4")]
   pub other_error: String,
@@ -140,8 +136,8 @@ pub struct Response {
   #[prost(bool, tag = "9")]
   pub can_be_cached: bool,
   /// Execution details.
-  #[prost(message, optional, tag = "11")]
-  pub exec_details_v2: Option<kvrpcpb::ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "11")]
+  pub exec_details_v2: Option<Box<kvrpcpb::ExecDetailsV2>>,
   /// Latest bucket version of the region.
   #[prost(uint64, tag = "12")]
   pub latest_buckets_version: u64,

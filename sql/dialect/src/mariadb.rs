@@ -155,6 +155,16 @@ impl SqlDialect for MariaDbDialect {
         vendor_errno: 1399,
         message: "Operation cannot execute inside an active transaction",
       },
+      Error::Canceled => DialectDiag {
+        code: "70100",
+        vendor_errno: 1317,
+        message: "Query execution was interrupted",
+      },
+      Error::Internal(_) => DialectDiag {
+        code: "HY000",
+        vendor_errno: 1105,
+        message: "Unknown error",
+      },
       Error::Io(_) => DialectDiag {
         code: "08S01",
         vendor_errno: 1081,

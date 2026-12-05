@@ -29,10 +29,91 @@ pub struct BatchCommandsEmptyResponse {
 pub struct BatchReq {
   /// Command payload.
   #[prost(
-    oneof = "kvrpcpb::BatchCmd",
+    oneof = "batch_req::Cmd",
     tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 22, 23, 24, 25, 26, 33, 35, 36, 37, 38, 39, 40, 255"
   )]
-  pub cmd: Option<kvrpcpb::BatchCmd>,
+  pub cmd: Option<batch_req::Cmd>,
+}
+
+/// Request payload variants of [`BatchReq`].
+pub mod batch_req {
+  use prost::Oneof;
+
+  use crate::{coprocessor, kvrpcpb, tikvpb};
+
+  /// Request payload.
+  #[derive(Clone, PartialEq, Oneof)]
+  pub enum Cmd {
+    /// Point read.
+    #[prost(message, tag = "1")]
+    Get(kvrpcpb::GetRequest),
+    /// Range scan.
+    #[prost(message, tag = "2")]
+    Scan(kvrpcpb::ScanRequest),
+    /// Prewrite.
+    #[prost(message, tag = "3")]
+    Prewrite(kvrpcpb::PrewriteRequest),
+    /// Commit.
+    #[prost(message, tag = "4")]
+    Commit(kvrpcpb::CommitRequest),
+    /// Cleanup.
+    #[prost(message, tag = "6")]
+    Cleanup(kvrpcpb::CleanupRequest),
+    /// Batch read.
+    #[prost(message, tag = "7")]
+    BatchGet(kvrpcpb::BatchGetRequest),
+    /// Batch rollback.
+    #[prost(message, tag = "8")]
+    BatchRollback(kvrpcpb::BatchRollbackRequest),
+    /// Lock scan.
+    #[prost(message, tag = "9")]
+    ScanLock(kvrpcpb::ScanLockRequest),
+    /// Lock resolution.
+    #[prost(message, tag = "10")]
+    ResolveLock(kvrpcpb::ResolveLockRequest),
+    /// Range deletion.
+    #[prost(message, tag = "12")]
+    DeleteRange(kvrpcpb::DeleteRangeRequest),
+    /// Coprocessor request.
+    #[prost(message, tag = "22")]
+    Coprocessor(coprocessor::Request),
+    /// Pessimistic lock.
+    #[prost(message, tag = "23")]
+    PessimisticLock(kvrpcpb::PessimisticLockRequest),
+    /// Pessimistic rollback.
+    #[prost(message, tag = "24")]
+    PessimisticRollback(kvrpcpb::PessimisticRollbackRequest),
+    /// Transaction status check.
+    #[prost(message, tag = "25")]
+    CheckTxnStatus(kvrpcpb::CheckTxnStatusRequest),
+    /// Transaction heartbeat.
+    #[prost(message, tag = "26")]
+    TxnHeartBeat(kvrpcpb::TxnHeartBeatRequest),
+    /// Secondary lock check.
+    #[prost(message, tag = "33")]
+    CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksRequest),
+    /// Flashback phase two.
+    #[prost(message, tag = "35")]
+    FlashbackToVersion(kvrpcpb::FlashbackToVersionRequest),
+    /// Flashback phase one.
+    #[prost(message, tag = "36")]
+    PrepareFlashbackToVersion(kvrpcpb::PrepareFlashbackToVersionRequest),
+    /// Pipelined flush.
+    #[prost(message, tag = "37")]
+    Flush(kvrpcpb::FlushRequest),
+    /// Buffer batch read.
+    #[prost(message, tag = "38")]
+    BufferBatchGet(kvrpcpb::BufferBatchGetRequest),
+    /// Health feedback request.
+    #[prost(message, tag = "39")]
+    GetHealthFeedback(kvrpcpb::GetHealthFeedbackRequest),
+    /// Transaction status broadcast.
+    #[prost(message, tag = "40")]
+    BroadcastTxnStatus(kvrpcpb::BroadcastTxnStatusRequest),
+    /// Test-only empty command.
+    #[prost(message, tag = "255")]
+    Empty(tikvpb::BatchCommandsEmptyRequest),
+  }
 }
 
 /// One command batch sent over `tikvpb.Tikv/BatchCommands`.

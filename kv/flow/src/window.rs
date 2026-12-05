@@ -11,12 +11,18 @@ use std::time::Instant;
 use anydb_base::TimeoutBudget;
 use hio::sync::{AbortToken, Semaphore, SemaphorePermit};
 
-use crate::{error::FlowError, stream::drive};
+use crate::{error::FlowError, stream::with_budget};
 
 /// Slowest score still considered healthy.
 const HEALTHY_SLOW_SCORE: u32 = 1;
-/// Smallest divisor applied to a throttled window, so a score of two halves it.
-const MIN_SHRINK_DIVISOR: u32 = 2;
+/// Smallest TiKV score that triggers a throttle.
+const THROTTLE_SLOW_SCORE: u32 = 2;
+/// Highest score TiKV reports.
+const MAX_SLOW_SCORE: u32 = 100;
+/// Percentage of the window removed at the smallest throttling score.
+const MIN_SHRINK_PCT: u32 = 50;
+/// Percentage of the window removed at the highest score.
+const MAX_SHRINK_PCT: u32 = 90;
 /// Score used when only the measured RTT crosses its ceiling.
 const RTT_SLOW_SCORE: u32 = 2;
 
@@ -100,6 +106,7 @@ pub struct AdaptiveWindow {
   paging_size: Cell<u32>,
   ssthresh: Cell<u32>,
   last_rtt_us: Cell<u64>,
+  last_feedback_seq: Cell<u64>,
 }
 
 impl AdaptiveWindow {
@@ -130,6 +137,7 @@ impl AdaptiveWindow {
       paging_size: Cell::new(init_paging_size),
       ssthresh: Cell::new(max_cwnd),
       last_rtt_us: Cell::new(0),
+      last_feedback_seq: Cell::new(0),
     }
   }
 
@@ -175,12 +183,28 @@ impl AdaptiveWindow {
     self.sem.available_permit()
   }
 
-  /// Applies one raw health sample.
+  /// Applies one raw health sample without sequence de-duplication.
   ///
-  /// A `slow_score` above one shrinks the window and paging size
-  /// multiplicatively, while a healthy sample grows both additively. A
-  /// configured RTT ceiling promotes a slow round trip to a throttled sample.
+  /// Callers that can observe `HealthFeedback.feedback_seq_no` should prefer
+  /// [`Self::record_feedback_seq`] so a cached snapshot returned on every RPC
+  /// does not shrink the window repeatedly.
   pub fn record_feedback(&self, slow_score: u32, rtt_us: u64) {
+    self.record_feedback_seq(0, slow_score, rtt_us);
+  }
+
+  /// Applies one health sample identified by its monotonic sequence number.
+  ///
+  /// A repeated or stale snapshot is ignored. The score maps to a bounded
+  /// multiplicative decrease instead of a raw divisor, and a healthy sample
+  /// doubles the window during slow start or grows it additively once
+  /// `ssthresh` is reached.
+  pub fn record_feedback_seq(&self, feedback_seq_no: u64, slow_score: u32, rtt_us: u64) {
+    if feedback_seq_no != 0 {
+      if feedback_seq_no <= self.last_feedback_seq.get() {
+        return;
+      }
+      self.last_feedback_seq.set(feedback_seq_no);
+    }
     self.last_rtt_us.set(rtt_us);
     let mut signal = HealthSignal::from_slow_score(slow_score);
     if self.cfg.rtt_ceiling_us != 0 && rtt_us > self.cfg.rtt_ceiling_us {
@@ -203,16 +227,17 @@ impl AdaptiveWindow {
     }
   }
 
-  /// Additive increase of the window and paging size.
+  /// Slow-start doubling below `ssthresh`, additive increase above it.
   fn on_healthy(&self) {
     let cur = self.cwnd.get();
-    if cur < self.cfg.max_cwnd {
-      let next = cur
-        .saturating_add(self.cfg.increase_step)
-        .min(self.cfg.max_cwnd);
-      self.cwnd.set(next);
-      self.sem.update_limit(next as usize);
+    let next = if cur < self.ssthresh.get() {
+      cur.saturating_mul(2).min(self.ssthresh.get())
+    } else {
+      cur.saturating_add(self.cfg.increase_step)
     }
+    .min(self.cfg.max_cwnd);
+    self.cwnd.set(next);
+    self.sem.update_limit(next as usize);
     let page = self.paging_size.get();
     let next_page = page
       .saturating_add(self.cfg.paging_step)
@@ -220,16 +245,21 @@ impl AdaptiveWindow {
     self.paging_size.set(next_page);
   }
 
-  /// Multiplicative decrease damped by the TiKV slowdown score.
+  /// Multiplicative decrease bounded by the TiKV slowdown score.
   fn on_throttled(&self, slow_score: u32) {
-    let divisor = slow_score.max(MIN_SHRINK_DIVISOR);
-    let cur = self.cwnd.get();
-    let next = (cur / divisor).max(self.cfg.min_cwnd);
+    let score = slow_score.clamp(THROTTLE_SLOW_SCORE, MAX_SLOW_SCORE);
+    let span = u64::from(MAX_SHRINK_PCT - MIN_SHRINK_PCT);
+    let over = u64::from(score - THROTTLE_SLOW_SCORE);
+    let den = u64::from(MAX_SLOW_SCORE - THROTTLE_SLOW_SCORE);
+    let pct = u64::from(MIN_SHRINK_PCT) + over.saturating_mul(span) / den;
+    let cur = u64::from(self.cwnd.get());
+    let next = (cur - cur.saturating_mul(pct) / 100).max(u64::from(self.cfg.min_cwnd)) as u32;
     self.ssthresh.set(next);
     self.cwnd.set(next);
     self.sem.update_limit(next as usize);
-    let page = self.paging_size.get();
-    let next_page = (page / divisor).max(self.cfg.min_paging_size);
+    let page = u64::from(self.paging_size.get());
+    let next_page =
+      (page - page.saturating_mul(pct) / 100).max(u64::from(self.cfg.min_paging_size)) as u32;
     self.paging_size.set(next_page);
   }
 
@@ -244,7 +274,7 @@ impl AdaptiveWindow {
     now: Instant,
     abort: Option<&AbortToken>,
   ) -> Result<SemaphorePermit<'_>, FlowError> {
-    drive(self.sem.acquire(1), budget, now, abort)
+    with_budget(self.sem.acquire(1), budget, now, abort)
       .await?
       .map_err(|_| FlowError::Closed)
   }

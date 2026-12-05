@@ -4,7 +4,7 @@
 //! Keyspaces are an independent service: creation happens through the PD HTTP
 //! API v2, so this module exposes only the four gRPC calls of `keyspacepb`.
 
-use std::{collections::BTreeMap, string::String};
+use std::collections::BTreeMap;
 
 use prost::Message;
 

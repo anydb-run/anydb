@@ -1,11 +1,9 @@
 //! Transactional key/value messages mirrored from `kvrpcpb.proto` of kvproto
 //! `08fddd37b0f5526219ac9730c51d4689cf3b6d33`.
 
-use std::string::String;
+use prost::Message;
 
-use prost::{Message, Oneof, bytes::Bytes};
-
-use crate::{coprocessor::Request, errorpb, metapb, tikvpb::BatchCommandsEmptyRequest};
+use crate::{errorpb, metapb};
 
 /// Encoding generation of keys and values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
@@ -73,6 +71,10 @@ pub enum Op {
   PessimisticLock = 5,
   /// Require the key to be absent.
   CheckNotExists = 6,
+  /// Write a shared lock.
+  SharedLock = 7,
+  /// Acquire a shared pessimistic lock.
+  SharedPessimisticLock = 8,
 }
 
 /// Value assertion attached to a mutation.
@@ -322,8 +324,8 @@ pub struct Context {
   #[prost(uint64, repeated, tag = "22")]
   pub committed_lock_li: Vec<u64>,
   /// Trace context.
-  #[prost(message, optional, tag = "23")]
-  pub trace_context: Option<TraceContext>,
+  #[prost(message, optional, boxed, tag = "23")]
+  pub trace_context: Option<Box<TraceContext>>,
   /// Metrics label of the request source.
   #[prost(string, tag = "24")]
   pub request_source: String,
@@ -334,8 +336,8 @@ pub struct Context {
   #[prost(uint32, tag = "27")]
   pub busy_threshold_ms: u32,
   /// Resource control override.
-  #[prost(message, optional, tag = "28")]
-  pub resource_control_context: Option<ResourceControlContext>,
+  #[prost(message, optional, boxed, tag = "28")]
+  pub resource_control_context: Option<Box<ResourceControlContext>>,
   /// Keyspace of the request under API v2.
   #[prost(uint32, tag = "32")]
   pub keyspace_id: u32,
@@ -343,8 +345,8 @@ pub struct Context {
   #[prost(uint64, tag = "33")]
   pub buckets_version: u64,
   /// Statement that produced the request.
-  #[prost(message, optional, tag = "34")]
-  pub source_stmt: Option<SourceStmt>,
+  #[prost(message, optional, boxed, tag = "34")]
+  pub source_stmt: Option<Box<SourceStmt>>,
   /// Cluster identifier.
   #[prost(uint64, tag = "35")]
   pub cluster_id: u64,
@@ -368,11 +370,11 @@ pub struct GetRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct GetResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// Value bytes.
   #[prost(bytes = "vec", tag = "3")]
   pub value: Vec<u8>,
@@ -380,8 +382,8 @@ pub struct GetResponse {
   #[prost(bool, tag = "4")]
   pub not_found: bool,
   /// Execution details.
-  #[prost(message, optional, tag = "6")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "6")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Scan a key range at a snapshot.
@@ -417,17 +419,14 @@ pub struct ScanRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct ScanResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Scanned pairs.
   #[prost(message, repeated, tag = "2")]
   pub pair_li: Vec<KvPair>,
   /// Key level error covering the whole scan.
-  #[prost(message, optional, tag = "3")]
-  pub error: Option<KeyError>,
-  /// Execution details.
-  #[prost(message, optional, tag = "4")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "3")]
+  pub error: Option<Box<KeyError>>,
 }
 
 /// One mutation in a write batch.
@@ -515,8 +514,8 @@ pub struct ForUpdateTsConstraint {
 #[derive(Clone, PartialEq, Message)]
 pub struct PrewriteResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Per-key errors.
   #[prost(message, repeated, tag = "2")]
   pub error_li: Vec<KeyError>,
@@ -527,8 +526,8 @@ pub struct PrewriteResponse {
   #[prost(uint64, tag = "4")]
   pub one_pc_commit_ts: u64,
   /// Execution details.
-  #[prost(message, optional, tag = "5")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "5")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Lock a set of keys before writing them.
@@ -602,8 +601,8 @@ pub struct PessimisticLockKeyResult {
 #[derive(Clone, PartialEq, Message)]
 pub struct PessimisticLockResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Per-key errors.
   #[prost(message, repeated, tag = "2")]
   pub error_li: Vec<KeyError>,
@@ -620,8 +619,8 @@ pub struct PessimisticLockResponse {
   #[prost(bool, repeated, tag = "6")]
   pub not_found_li: Vec<bool>,
   /// Execution details.
-  #[prost(message, optional, tag = "7")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "7")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
   /// Per-key results in force-lock mode.
   #[prost(message, repeated, tag = "8")]
   pub result_li: Vec<PessimisticLockKeyResult>,
@@ -648,14 +647,14 @@ pub struct PessimisticRollbackRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct PessimisticRollbackResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Per-key errors.
   #[prost(message, repeated, tag = "2")]
   pub error_li: Vec<KeyError>,
   /// Execution details.
-  #[prost(message, optional, tag = "3")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "3")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Refresh the TTL of a large transaction.
@@ -685,17 +684,17 @@ pub struct TxnHeartBeatRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct TxnHeartBeatResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// TTL actually stored.
   #[prost(uint64, tag = "3")]
   pub lock_ttl: u64,
   /// Execution details.
-  #[prost(message, optional, tag = "4")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "4")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Ask the server to resolve a transaction's status.
@@ -737,11 +736,11 @@ pub struct CheckTxnStatusRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct CheckTxnStatusResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// Remaining lock TTL.
   #[prost(uint64, tag = "3")]
   pub lock_ttl: u64,
@@ -755,8 +754,8 @@ pub struct CheckTxnStatusResponse {
   #[prost(message, optional, tag = "6")]
   pub lock_info: Option<LockInfo>,
   /// Execution details.
-  #[prost(message, optional, tag = "7")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "7")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Check the locks of an async commit transaction's secondaries.
@@ -777,11 +776,11 @@ pub struct CheckSecondaryLocksRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct CheckSecondaryLocksResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// Locks still owned by the transaction.
   #[prost(message, repeated, tag = "3")]
   pub lock_li: Vec<LockInfo>,
@@ -789,8 +788,8 @@ pub struct CheckSecondaryLocksResponse {
   #[prost(uint64, tag = "4")]
   pub commit_ts: u64,
   /// Execution details.
-  #[prost(message, optional, tag = "5")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "5")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Second phase of a two-phase commit.
@@ -823,17 +822,17 @@ pub struct CommitRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct CommitResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// Commit timestamp derived from the minimum commit timestamp.
   #[prost(uint64, tag = "3")]
   pub commit_version: u64,
   /// Execution details.
-  #[prost(message, optional, tag = "4")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "4")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Unlock a key and roll back its lock if needed.
@@ -857,11 +856,11 @@ pub struct CleanupRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct CleanupResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// Commit timestamp when the key was already committed.
   #[prost(uint64, tag = "3")]
   pub commit_version: u64,
@@ -885,17 +884,17 @@ pub struct BatchGetRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct BatchGetResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Read pairs.
   #[prost(message, repeated, tag = "2")]
   pub pair_li: Vec<KvPair>,
   /// Execution details.
-  #[prost(message, optional, tag = "4")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "4")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
   /// Key level error covering the whole batch.
-  #[prost(message, optional, tag = "5")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "5")]
+  pub error: Option<Box<KeyError>>,
 }
 
 /// Roll back a prewritten transaction.
@@ -919,14 +918,14 @@ pub struct BatchRollbackRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct BatchRollbackResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// Execution details.
-  #[prost(message, optional, tag = "3")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "3")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Scan for locks below a timestamp.
@@ -953,17 +952,17 @@ pub struct ScanLockRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct ScanLockResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// Locks found.
   #[prost(message, repeated, tag = "3")]
   pub lock_li: Vec<LockInfo>,
   /// Execution details.
-  #[prost(message, optional, tag = "4")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "4")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Resolve all locks of one or more transactions.
@@ -1007,14 +1006,14 @@ pub struct TxnInfo {
 #[derive(Clone, PartialEq, Message)]
 pub struct ResolveLockResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// Execution details.
-  #[prost(message, optional, tag = "3")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "3")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Delete a key range.
@@ -1038,8 +1037,8 @@ pub struct DeleteRangeRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct DeleteRangeResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Human readable error.
   #[prost(string, tag = "2")]
   pub error: String,
@@ -1063,8 +1062,8 @@ pub struct UnsafeDestroyRangeRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct UnsafeDestroyRangeResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Human readable error.
   #[prost(string, tag = "2")]
   pub error: String,
@@ -1094,8 +1093,8 @@ pub struct PrepareFlashbackToVersionRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct PrepareFlashbackToVersionResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Human readable error.
   #[prost(string, tag = "2")]
   pub error: String,
@@ -1128,8 +1127,8 @@ pub struct FlashbackToVersionRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct FlashbackToVersionResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Human readable error.
   #[prost(string, tag = "2")]
   pub error: String,
@@ -1168,14 +1167,14 @@ pub struct FlushRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct FlushResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Per-key errors.
   #[prost(message, repeated, tag = "2")]
   pub error_li: Vec<KeyError>,
   /// Execution details.
-  #[prost(message, optional, tag = "3")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "3")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Read data flushed by the same pipelined transaction.
@@ -1196,17 +1195,17 @@ pub struct BufferBatchGetRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct BufferBatchGetResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Key level error.
-  #[prost(message, optional, tag = "2")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
   /// Read pairs.
   #[prost(message, repeated, tag = "3")]
   pub pair_li: Vec<KvPair>,
   /// Execution details.
-  #[prost(message, optional, tag = "4")]
-  pub exec_details_v2: Option<ExecDetailsV2>,
+  #[prost(message, optional, boxed, tag = "4")]
+  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Ask a store to report its health.
@@ -1221,8 +1220,8 @@ pub struct GetHealthFeedbackRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct GetHealthFeedbackResponse {
   /// Region error.
-  #[prost(message, optional, tag = "1")]
-  pub region_error: Option<errorpb::Error>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
   /// Health feedback of the store.
   #[prost(message, optional, tag = "2")]
   pub health_feedback: Option<HealthFeedback>,
@@ -1322,8 +1321,8 @@ pub struct LockInfo {
 #[derive(Clone, PartialEq, Message)]
 pub struct KeyError {
   /// Conflicting lock.
-  #[prost(message, optional, tag = "1")]
-  pub locked: Option<LockInfo>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub locked: Option<Box<LockInfo>>,
   /// Retryable message kept for older clients.
   #[prost(string, tag = "2")]
   pub retryable: String,
@@ -1331,35 +1330,35 @@ pub struct KeyError {
   #[prost(string, tag = "3")]
   pub abort: String,
   /// Structured write conflict.
-  #[prost(message, optional, tag = "4")]
-  pub conflict: Option<WriteConflict>,
+  #[prost(message, optional, boxed, tag = "4")]
+  pub conflict: Option<Box<WriteConflict>>,
   /// Key already exists.
-  #[prost(message, optional, tag = "5")]
-  pub already_exist: Option<AlreadyExist>,
+  #[prost(message, optional, boxed, tag = "5")]
+  pub already_exist: Option<Box<AlreadyExist>>,
   /// Deadlock detected.
-  #[prost(message, optional, tag = "6")]
-  pub deadlock: Option<Deadlock>,
+  #[prost(message, optional, boxed, tag = "6")]
+  pub deadlock: Option<Box<Deadlock>>,
   /// Commit timestamp below the minimum commit timestamp.
-  #[prost(message, optional, tag = "7")]
-  pub commit_ts_expired: Option<CommitTsExpired>,
+  #[prost(message, optional, boxed, tag = "7")]
+  pub commit_ts_expired: Option<Box<CommitTsExpired>>,
   /// Transaction not found.
-  #[prost(message, optional, tag = "8")]
-  pub txn_not_found: Option<TxnNotFound>,
+  #[prost(message, optional, boxed, tag = "8")]
+  pub txn_not_found: Option<Box<TxnNotFound>>,
   /// Commit timestamp above the allowed limit.
-  #[prost(message, optional, tag = "9")]
-  pub commit_ts_too_large: Option<CommitTsTooLarge>,
+  #[prost(message, optional, boxed, tag = "9")]
+  pub commit_ts_too_large: Option<Box<CommitTsTooLarge>>,
   /// Assertion failed.
-  #[prost(message, optional, tag = "10")]
-  pub assertion_failed: Option<AssertionFailed>,
+  #[prost(message, optional, boxed, tag = "10")]
+  pub assertion_failed: Option<Box<AssertionFailed>>,
   /// Primary lock mismatch.
-  #[prost(message, optional, tag = "11")]
-  pub primary_mismatch: Option<PrimaryMismatch>,
+  #[prost(message, optional, boxed, tag = "11")]
+  pub primary_mismatch: Option<Box<PrimaryMismatch>>,
   /// Txn lock not found.
-  #[prost(message, optional, tag = "12")]
-  pub txn_lock_not_found: Option<TxnLockNotFound>,
+  #[prost(message, optional, boxed, tag = "12")]
+  pub txn_lock_not_found: Option<Box<TxnLockNotFound>>,
   /// Extra debugging information.
-  #[prost(message, optional, tag = "100")]
-  pub debug_info: Option<DebugInfo>,
+  #[prost(message, optional, boxed, tag = "100")]
+  pub debug_info: Option<Box<DebugInfo>>,
 }
 
 /// Write conflict reason.
@@ -1647,14 +1646,14 @@ pub struct MvccLock {
 #[derive(Clone, PartialEq, Message)]
 pub struct KvPair {
   /// Error for this key.
-  #[prost(message, optional, tag = "1")]
-  pub error: Option<KeyError>,
+  #[prost(message, optional, boxed, tag = "1")]
+  pub error: Option<Box<KeyError>>,
   /// Key bytes.
-  #[prost(bytes = "bytes", tag = "2")]
-  pub key: Bytes,
+  #[prost(bytes = "vec", tag = "2")]
+  pub key: Vec<u8>,
   /// Value bytes.
-  #[prost(bytes = "bytes", tag = "3")]
-  pub value: Bytes,
+  #[prost(bytes = "vec", tag = "3")]
+  pub value: Vec<u8>,
 }
 
 /// Wall clock breakdown of a request.
@@ -1698,34 +1697,6 @@ pub struct TimeDetailV2 {
   /// Time spent waiting for a gRPC executor.
   #[prost(uint64, tag = "7")]
   pub kv_grpc_wait_time_ns: u64,
-}
-
-/// Scan counters.
-#[derive(Clone, Copy, PartialEq, Message)]
-pub struct ScanInfo {
-  /// Total keys considered.
-  #[prost(int64, tag = "1")]
-  pub total: i64,
-  /// Keys processed.
-  #[prost(int64, tag = "2")]
-  pub processed: i64,
-  /// Bytes read.
-  #[prost(int64, tag = "3")]
-  pub read_bytes: i64,
-}
-
-/// Legacy scan detail.
-#[derive(Clone, Copy, PartialEq, Message)]
-pub struct ScanDetail {
-  /// Write column family scan.
-  #[prost(message, optional, tag = "1")]
-  pub write: Option<ScanInfo>,
-  /// Lock column family scan.
-  #[prost(message, optional, tag = "2")]
-  pub lock: Option<ScanInfo>,
-  /// Default column family scan.
-  #[prost(message, optional, tag = "3")]
-  pub data: Option<ScanInfo>,
 }
 
 /// Detailed scan counters.
@@ -1870,78 +1841,4 @@ pub struct ExecDetailsV2 {
   /// Nanosecond time detail.
   #[prost(message, optional, tag = "4")]
   pub time_detail_v2: Option<TimeDetailV2>,
-}
-
-/// One command of a batch request.
-#[derive(Clone, PartialEq, Oneof)]
-pub enum BatchCmd {
-  /// Point read.
-  #[prost(message, tag = "1")]
-  Get(GetRequest),
-  /// Range scan.
-  #[prost(message, tag = "2")]
-  Scan(ScanRequest),
-  /// Prewrite.
-  #[prost(message, tag = "3")]
-  Prewrite(PrewriteRequest),
-  /// Commit.
-  #[prost(message, tag = "4")]
-  Commit(CommitRequest),
-  /// Cleanup.
-  #[prost(message, tag = "6")]
-  Cleanup(CleanupRequest),
-  /// Batch read.
-  #[prost(message, tag = "7")]
-  BatchGet(BatchGetRequest),
-  /// Batch rollback.
-  #[prost(message, tag = "8")]
-  BatchRollback(BatchRollbackRequest),
-  /// Lock scan.
-  #[prost(message, tag = "9")]
-  ScanLock(ScanLockRequest),
-  /// Lock resolution.
-  #[prost(message, tag = "10")]
-  ResolveLock(ResolveLockRequest),
-  /// Range deletion.
-  #[prost(message, tag = "12")]
-  DeleteRange(DeleteRangeRequest),
-  /// Coprocessor request.
-  #[prost(message, tag = "22")]
-  Coprocessor(Request),
-  /// Pessimistic lock.
-  #[prost(message, tag = "23")]
-  PessimisticLock(PessimisticLockRequest),
-  /// Pessimistic rollback.
-  #[prost(message, tag = "24")]
-  PessimisticRollback(PessimisticRollbackRequest),
-  /// Transaction status check.
-  #[prost(message, tag = "25")]
-  CheckTxnStatus(CheckTxnStatusRequest),
-  /// Transaction heartbeat.
-  #[prost(message, tag = "26")]
-  TxnHeartBeat(TxnHeartBeatRequest),
-  /// Secondary lock check.
-  #[prost(message, tag = "33")]
-  CheckSecondaryLocks(CheckSecondaryLocksRequest),
-  /// Flashback phase two.
-  #[prost(message, tag = "35")]
-  FlashbackToVersion(FlashbackToVersionRequest),
-  /// Flashback phase one.
-  #[prost(message, tag = "36")]
-  PrepareFlashbackToVersion(PrepareFlashbackToVersionRequest),
-  /// Pipelined flush.
-  #[prost(message, tag = "37")]
-  Flush(FlushRequest),
-  /// Buffer batch read.
-  #[prost(message, tag = "38")]
-  BufferBatchGet(BufferBatchGetRequest),
-  /// Health feedback request.
-  #[prost(message, tag = "39")]
-  GetHealthFeedback(GetHealthFeedbackRequest),
-  /// Transaction status broadcast.
-  #[prost(message, tag = "40")]
-  BroadcastTxnStatus(BroadcastTxnStatusRequest),
-  /// Test-only empty command.
-  #[prost(message, tag = "255")]
-  Empty(BatchCommandsEmptyRequest),
 }

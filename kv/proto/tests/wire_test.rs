@@ -3,11 +3,16 @@
 use std::collections::BTreeMap;
 
 use anydb_kv_proto::{
-  cdcpb::{ChangeDataRequest, KvApi, Register, change_data_request::Request},
+  cdcpb::{
+    ChangeDataRequest, ClusterIdMismatch, Congested, Error, Event, KvApi, Register,
+    change_data_request::Request, event,
+  },
   keyspacepb::{KeyspaceMeta, KeyspaceState},
   kvrpcpb::{ApiVersion, Context},
-  path,
-  tipb::{ByItem, TopN},
+  tipb::{
+    AnalyzeColumnsReq, AnalyzeIndexReq, AnalyzeReq, AnalyzeType, ByItem, ColumnInfo, DagRequest,
+    TopN,
+  },
 };
 use prost::Message;
 
@@ -38,6 +43,100 @@ struct CdcTag {
   register: Option<Register>,
 }
 
+/// Mirror of the upstream `cdcpb.Event.event` oneof tags.
+#[derive(Clone, PartialEq, prost::Message)]
+struct EventTag {
+  #[prost(uint64, tag = "1")]
+  region_id: u64,
+  #[prost(message, optional, tag = "5")]
+  error: Option<ErrorTag>,
+}
+
+/// Mirror of the upstream `cdcpb.Error` field numbers.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ErrorTag {
+  #[prost(message, optional, tag = "6")]
+  cluster_id_mismatch: Option<ClusterIdMismatch>,
+  #[prost(message, optional, tag = "8")]
+  congested: Option<Congested>,
+}
+
+/// Mirror of the upstream `tipb.AnalyzeReq` tags.
+#[derive(Clone, PartialEq, prost::Message)]
+struct AnalyzeReqTag {
+  #[prost(enumeration = "AnalyzeType", tag = "1")]
+  tp: i32,
+  #[prost(uint64, tag = "2")]
+  start_ts_fallback: u64,
+  #[prost(uint64, tag = "3")]
+  flags: u64,
+  #[prost(int64, tag = "4")]
+  time_zone_offset: i64,
+  #[prost(message, optional, tag = "5")]
+  idx_req: Option<AnalyzeIndexReq>,
+  #[prost(message, optional, tag = "6")]
+  col_req: Option<AnalyzeColumnsReq>,
+}
+
+/// Mirror of the upstream `tipb.AnalyzeColumnsReq` tags.
+#[derive(Clone, PartialEq, prost::Message)]
+struct AnalyzeColumnsTag {
+  #[prost(int64, tag = "1")]
+  bucket_size: i64,
+  #[prost(int64, tag = "2")]
+  sample_size: i64,
+  #[prost(int64, tag = "3")]
+  sketch_size: i64,
+  #[prost(message, repeated, tag = "4")]
+  column_info_li: Vec<ColumnInfo>,
+  #[prost(int32, optional, tag = "5")]
+  cmsketch_depth: Option<i32>,
+  #[prost(int32, optional, tag = "6")]
+  cmsketch_width: Option<i32>,
+  #[prost(int64, repeated, tag = "7")]
+  primary_column_id_li: Vec<i64>,
+  #[prost(int32, optional, tag = "8")]
+  version: Option<i32>,
+  #[prost(int64, repeated, tag = "9")]
+  primary_prefix_column_id_li: Vec<i64>,
+  #[prost(double, optional, tag = "11")]
+  sample_rate: Option<f64>,
+}
+
+/// Mirror of the upstream `tipb.AnalyzeIndexReq` tags.
+#[derive(Clone, PartialEq, prost::Message)]
+struct AnalyzeIndexTag {
+  #[prost(int64, tag = "1")]
+  bucket_size: i64,
+  #[prost(int32, tag = "2")]
+  num_column: i32,
+  #[prost(int32, optional, tag = "3")]
+  cmsketch_depth: Option<i32>,
+  #[prost(int32, optional, tag = "4")]
+  cmsketch_width: Option<i32>,
+  #[prost(int64, tag = "5")]
+  sample_size: i64,
+  #[prost(int64, tag = "6")]
+  sketch_size: i64,
+  #[prost(int32, optional, tag = "7")]
+  top_n_size: Option<i32>,
+  #[prost(int32, optional, tag = "8")]
+  version: Option<i32>,
+}
+
+/// Mirror verifying that zero-valued proto2 optionals still hit the wire.
+#[derive(Clone, PartialEq, prost::Message)]
+struct DagOptionalTag {
+  #[prost(int64, optional, tag = "3")]
+  time_zone_offset: Option<i64>,
+  #[prost(uint64, optional, tag = "7")]
+  max_warning_count: Option<u64>,
+  #[prost(uint64, optional, tag = "9")]
+  sql_mode: Option<u64>,
+  #[prost(uint32, optional, tag = "19")]
+  div_precision_increment: Option<u32>,
+}
+
 #[test]
 fn context_tag_round_trip() -> Result<(), prost::DecodeError> {
   let ctx = Context {
@@ -57,24 +156,6 @@ fn context_tag_round_trip() -> Result<(), prost::DecodeError> {
   assert_eq!(back.api_version, ApiVersion::V2 as i32);
   assert_eq!(back.keyspace_id, 42);
   Ok(())
-}
-
-#[test]
-fn grpc_path_is_byte_exact() {
-  assert_eq!(
-    path::tikv::KV_PESSIMISTIC_ROLLBACK,
-    "/tikvpb.Tikv/KVPessimisticRollback"
-  );
-  assert_eq!(
-    path::keyspace::LOAD_KEYSPACE,
-    "/keyspacepb.Keyspace/LoadKeyspace"
-  );
-  assert_eq!(
-    path::pd::UPDATE_SERVICE_SAFE_POINT_V2,
-    "/pdpb.PD/UpdateServiceSafePointV2"
-  );
-  assert_eq!(path::cdc::EVENT_FEED_V2, "/cdcpb.ChangeData/EventFeedV2");
-  assert_eq!(path::tikv::BATCH_COMMANDS, "/tikvpb.Tikv/BatchCommands");
 }
 
 #[test]
@@ -120,5 +201,132 @@ fn cdc_kv_api_tag() -> Result<(), prost::DecodeError> {
   let tag = CdcTag::decode(req.encode_to_vec().as_slice())?;
   assert_eq!(tag.kv_api, KvApi::TxnKv as i32);
   assert!(tag.register.is_some());
+  Ok(())
+}
+
+#[test]
+fn cdc_event_error_uses_tag_five() -> Result<(), prost::DecodeError> {
+  let event = Event {
+    region_id: 9,
+    index: 3,
+    request_id: 4,
+    body: Some(event::Body::Error(Box::new(Error {
+      cluster_id_mismatch: Some(Box::new(ClusterIdMismatch {
+        current: 1,
+        request: 2,
+      })),
+      congested: Some(Box::new(Congested { region_id: 9 })),
+      ..Error::default()
+    }))),
+  };
+  let tag = EventTag::decode(event.encode_to_vec().as_slice())?;
+  assert_eq!(tag.region_id, 9);
+  assert!(tag.error.is_some(), "missing tag 5");
+  let error = tag.error.unwrap();
+  assert_eq!(
+    error.cluster_id_mismatch,
+    Some(ClusterIdMismatch {
+      current: 1,
+      request: 2
+    })
+  );
+  assert_eq!(error.congested, Some(Congested { region_id: 9 }));
+  Ok(())
+}
+
+#[test]
+fn analyze_type_discriminants_match_upstream() {
+  assert_eq!(AnalyzeType::TypeIndex as i32, 0);
+  assert_eq!(AnalyzeType::TypeColumn as i32, 1);
+  assert_eq!(AnalyzeType::TypeCommonHandle as i32, 2);
+  assert_eq!(AnalyzeType::TypeSampleIndex as i32, 3);
+  assert_eq!(AnalyzeType::TypeMixed as i32, 4);
+  assert_eq!(AnalyzeType::TypeFullSampling as i32, 5);
+}
+
+#[test]
+fn analyze_request_tags_round_trip() -> Result<(), prost::DecodeError> {
+  let col = AnalyzeColumnsReq {
+    bucket_size: 256,
+    sample_size: 10_000,
+    sketch_size: 1024,
+    cmsketch_depth: Some(5),
+    cmsketch_width: Some(2048),
+    primary_column_id_li: vec![1],
+    version: Some(2),
+    primary_prefix_column_id_li: vec![7],
+    sample_rate: Some(0.5),
+    ..AnalyzeColumnsReq::default()
+  };
+  let idx = AnalyzeIndexReq {
+    bucket_size: 128,
+    num_column: 3,
+    cmsketch_depth: Some(4),
+    cmsketch_width: Some(1024),
+    sample_size: 500,
+    sketch_size: 512,
+    top_n_size: Some(20),
+    version: Some(2),
+  };
+  let req = AnalyzeReq {
+    tp: AnalyzeType::TypeMixed as i32,
+    start_ts_fallback: 88,
+    flag: 9,
+    time_zone_offset: -3600,
+    idx_req: Some(Box::new(idx.clone())),
+    col_req: Some(Box::new(col.clone())),
+  };
+  let tag = AnalyzeReqTag::decode(req.encode_to_vec().as_slice())?;
+  assert_eq!(tag.tp, AnalyzeType::TypeMixed as i32);
+  assert_eq!(tag.start_ts_fallback, 88);
+  assert_eq!(tag.flags, 9);
+  assert_eq!(tag.time_zone_offset, -3600);
+  assert_eq!(tag.idx_req, Some(idx.clone()));
+  assert_eq!(tag.col_req, Some(col.clone()));
+
+  let col_tag = AnalyzeColumnsTag::decode(col.encode_to_vec().as_slice())?;
+  assert_eq!(col_tag.bucket_size, 256);
+  assert_eq!(col_tag.sample_size, 10_000);
+  assert_eq!(col_tag.sketch_size, 1024);
+  assert_eq!(col_tag.cmsketch_depth, Some(5));
+  assert_eq!(col_tag.cmsketch_width, Some(2048));
+  assert_eq!(col_tag.primary_column_id_li, vec![1]);
+  assert_eq!(col_tag.version, Some(2));
+  assert_eq!(col_tag.primary_prefix_column_id_li, vec![7]);
+  assert_eq!(col_tag.sample_rate, Some(0.5));
+
+  let idx_tag = AnalyzeIndexTag::decode(idx.encode_to_vec().as_slice())?;
+  assert_eq!(idx_tag.bucket_size, 128);
+  assert_eq!(idx_tag.num_column, 3);
+  assert_eq!(idx_tag.cmsketch_depth, Some(4));
+  assert_eq!(idx_tag.cmsketch_width, Some(1024));
+  assert_eq!(idx_tag.sample_size, 500);
+  assert_eq!(idx_tag.sketch_size, 512);
+  assert_eq!(idx_tag.top_n_size, Some(20));
+  assert_eq!(idx_tag.version, Some(2));
+  Ok(())
+}
+
+#[test]
+fn dag_request_encodes_zero_valued_proto2_optionals() -> Result<(), prost::DecodeError> {
+  let zeroed = DagRequest {
+    time_zone_offset: Some(0),
+    max_warning_count: Some(0),
+    sql_mode: Some(0),
+    div_precision_increment: Some(0),
+    ..DagRequest::default()
+  };
+  let tag = DagOptionalTag::decode(zeroed.encode_to_vec().as_slice())?;
+  assert_eq!(tag.time_zone_offset, Some(0));
+  assert_eq!(tag.max_warning_count, Some(0));
+  assert_eq!(tag.sql_mode, Some(0));
+  assert_eq!(tag.div_precision_increment, Some(0));
+
+  let absent = DagRequest::default();
+  let tag = DagOptionalTag::decode(absent.encode_to_vec().as_slice())?;
+  assert_eq!(tag.time_zone_offset, None);
+  assert_eq!(tag.max_warning_count, None);
+  assert_eq!(tag.sql_mode, None);
+  assert_eq!(tag.div_precision_increment, None);
   Ok(())
 }

@@ -15,7 +15,7 @@ use std::{
 use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_flow::{AdaptiveWindow, WindowCfg};
 use anydb_grpc::{BatchCmdMux, GrpcChannel, GrpcError, H2Cfg, sched::install_default_share};
-use anydb_kv_proto::{kvrpcpb, metapb, path, tikvpb};
+use anydb_kv_proto::{metapb, path, tikvpb};
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
@@ -423,7 +423,7 @@ impl TiKvTransport {
     &self,
     store_id: u64,
     req: Req,
-    cmd: kvrpcpb::BatchCmd,
+    cmd: tikvpb::batch_req::Cmd,
     pick: Pick,
     budget: TimeoutBudget,
   ) -> KvResult<Resp>
@@ -435,10 +435,10 @@ impl TiKvTransport {
     let path = cmd_path(&cmd);
     let idempotent = matches!(
       &cmd,
-      kvrpcpb::BatchCmd::Get(_)
-        | kvrpcpb::BatchCmd::BatchGet(_)
-        | kvrpcpb::BatchCmd::Scan(_)
-        | kvrpcpb::BatchCmd::BufferBatchGet(_)
+      tikvpb::batch_req::Cmd::Get(_)
+        | tikvpb::batch_req::Cmd::BatchGet(_)
+        | tikvpb::batch_req::Cmd::Scan(_)
+        | tikvpb::batch_req::Cmd::BufferBatchGet(_)
     );
     let now = Instant::now();
     let window = self.window(store_id);
@@ -696,22 +696,22 @@ pub(crate) fn is_conn_gone(error: &GrpcError) -> bool {
 }
 
 /// gRPC path of one multiplexed command, used by the unary fallback.
-fn cmd_path(cmd: &kvrpcpb::BatchCmd) -> &'static str {
+fn cmd_path(cmd: &tikvpb::batch_req::Cmd) -> &'static str {
   match cmd {
-    kvrpcpb::BatchCmd::Get(_) => path::tikv::KV_GET,
-    kvrpcpb::BatchCmd::Scan(_) => path::tikv::KV_SCAN,
-    kvrpcpb::BatchCmd::Prewrite(_) => path::tikv::KV_PREWRITE,
-    kvrpcpb::BatchCmd::Commit(_) => path::tikv::KV_COMMIT,
-    kvrpcpb::BatchCmd::BatchGet(_) => path::tikv::KV_BATCH_GET,
-    kvrpcpb::BatchCmd::BatchRollback(_) => path::tikv::KV_BATCH_ROLLBACK,
-    kvrpcpb::BatchCmd::ResolveLock(_) => path::tikv::KV_RESOLVE_LOCK,
-    kvrpcpb::BatchCmd::PessimisticLock(_) => path::tikv::KV_PESSIMISTIC_LOCK,
-    kvrpcpb::BatchCmd::PessimisticRollback(_) => path::tikv::KV_PESSIMISTIC_ROLLBACK,
-    kvrpcpb::BatchCmd::CheckTxnStatus(_) => path::tikv::KV_CHECK_TXN_STATUS,
-    kvrpcpb::BatchCmd::TxnHeartBeat(_) => path::tikv::KV_TXN_HEART_BEAT,
-    kvrpcpb::BatchCmd::CheckSecondaryLocks(_) => path::tikv::KV_CHECK_SECONDARY_LOCKS,
-    kvrpcpb::BatchCmd::Flush(_) => path::tikv::KV_FLUSH,
-    kvrpcpb::BatchCmd::BufferBatchGet(_) => path::tikv::KV_BUFFER_BATCH_GET,
+    tikvpb::batch_req::Cmd::Get(_) => path::tikv::KV_GET,
+    tikvpb::batch_req::Cmd::Scan(_) => path::tikv::KV_SCAN,
+    tikvpb::batch_req::Cmd::Prewrite(_) => path::tikv::KV_PREWRITE,
+    tikvpb::batch_req::Cmd::Commit(_) => path::tikv::KV_COMMIT,
+    tikvpb::batch_req::Cmd::BatchGet(_) => path::tikv::KV_BATCH_GET,
+    tikvpb::batch_req::Cmd::BatchRollback(_) => path::tikv::KV_BATCH_ROLLBACK,
+    tikvpb::batch_req::Cmd::ResolveLock(_) => path::tikv::KV_RESOLVE_LOCK,
+    tikvpb::batch_req::Cmd::PessimisticLock(_) => path::tikv::KV_PESSIMISTIC_LOCK,
+    tikvpb::batch_req::Cmd::PessimisticRollback(_) => path::tikv::KV_PESSIMISTIC_ROLLBACK,
+    tikvpb::batch_req::Cmd::CheckTxnStatus(_) => path::tikv::KV_CHECK_TXN_STATUS,
+    tikvpb::batch_req::Cmd::TxnHeartBeat(_) => path::tikv::KV_TXN_HEART_BEAT,
+    tikvpb::batch_req::Cmd::CheckSecondaryLocks(_) => path::tikv::KV_CHECK_SECONDARY_LOCKS,
+    tikvpb::batch_req::Cmd::Flush(_) => path::tikv::KV_FLUSH,
+    tikvpb::batch_req::Cmd::BufferBatchGet(_) => path::tikv::KV_BUFFER_BATCH_GET,
     _ => path::tikv::KV_GET,
   }
 }

@@ -1,8 +1,6 @@
 //! Region errors mirrored from `errorpb.proto` of kvproto
 //! `08fddd37b0f5526219ac9730c51d4689cf3b6d33`.
 
-use std::string::String;
-
 use prost::Message;
 
 use crate::metapb::{Peer, Region};
@@ -222,66 +220,66 @@ pub struct Error {
   #[prost(string, tag = "1")]
   pub message: String,
   /// Leadership moved.
-  #[prost(message, optional, tag = "2")]
-  pub not_leader: Option<NotLeader>,
+  #[prost(message, optional, boxed, tag = "2")]
+  pub not_leader: Option<Box<NotLeader>>,
   /// Region disappeared.
-  #[prost(message, optional, tag = "3")]
-  pub region_not_found: Option<RegionNotFound>,
+  #[prost(message, optional, boxed, tag = "3")]
+  pub region_not_found: Option<Box<RegionNotFound>>,
   /// Key outside the region range.
-  #[prost(message, optional, tag = "4")]
-  pub key_not_in_region: Option<KeyNotInRegion>,
+  #[prost(message, optional, boxed, tag = "4")]
+  pub key_not_in_region: Option<Box<KeyNotInRegion>>,
   /// Stale region metadata.
-  #[prost(message, optional, tag = "5")]
-  pub epoch_not_match: Option<EpochNotMatch>,
+  #[prost(message, optional, boxed, tag = "5")]
+  pub epoch_not_match: Option<Box<EpochNotMatch>>,
   /// Store overloaded.
-  #[prost(message, optional, tag = "6")]
-  pub server_is_busy: Option<ServerIsBusy>,
+  #[prost(message, optional, boxed, tag = "6")]
+  pub server_is_busy: Option<Box<ServerIsBusy>>,
   /// Stale raft term.
-  #[prost(message, optional, tag = "7")]
-  pub stale_command: Option<StaleCommand>,
+  #[prost(message, optional, boxed, tag = "7")]
+  pub stale_command: Option<Box<StaleCommand>>,
   /// Wrong store.
-  #[prost(message, optional, tag = "8")]
-  pub store_not_match: Option<StoreNotMatch>,
+  #[prost(message, optional, boxed, tag = "8")]
+  pub store_not_match: Option<Box<StoreNotMatch>>,
   /// Entry above the raft limit.
-  #[prost(message, optional, tag = "9")]
-  pub raft_entry_too_large: Option<RaftEntryTooLarge>,
+  #[prost(message, optional, boxed, tag = "9")]
+  pub raft_entry_too_large: Option<Box<RaftEntryTooLarge>>,
   /// Max timestamp not synced.
-  #[prost(message, optional, tag = "10")]
-  pub max_timestamp_not_synced: Option<MaxTimestampNotSynced>,
+  #[prost(message, optional, boxed, tag = "10")]
+  pub max_timestamp_not_synced: Option<Box<MaxTimestampNotSynced>>,
   /// Read index not ready.
-  #[prost(message, optional, tag = "11")]
-  pub read_index_not_ready: Option<ReadIndexNotReady>,
+  #[prost(message, optional, boxed, tag = "11")]
+  pub read_index_not_ready: Option<Box<ReadIndexNotReady>>,
   /// Region merging.
-  #[prost(message, optional, tag = "12")]
-  pub proposal_in_merging_mode: Option<ProposalInMergingMode>,
+  #[prost(message, optional, boxed, tag = "12")]
+  pub proposal_in_merging_mode: Option<Box<ProposalInMergingMode>>,
   /// Replica not caught up.
-  #[prost(message, optional, tag = "13")]
-  pub data_is_not_ready: Option<DataIsNotReady>,
+  #[prost(message, optional, boxed, tag = "13")]
+  pub data_is_not_ready: Option<Box<DataIsNotReady>>,
   /// Region not initialized.
-  #[prost(message, optional, tag = "14")]
-  pub region_not_initialized: Option<RegionNotInitialized>,
+  #[prost(message, optional, boxed, tag = "14")]
+  pub region_not_initialized: Option<Box<RegionNotInitialized>>,
   /// Disk full.
-  #[prost(message, optional, tag = "15")]
-  pub disk_full: Option<DiskFull>,
+  #[prost(message, optional, boxed, tag = "15")]
+  pub disk_full: Option<Box<DiskFull>>,
   /// Online recovery running.
-  #[prost(message, optional, tag = "16")]
-  pub recovery_in_progress: Option<RecoveryInProgress>,
+  #[prost(message, optional, boxed, tag = "16")]
+  pub recovery_in_progress: Option<Box<RecoveryInProgress>>,
   /// Flashback running.
-  #[prost(message, optional, tag = "17")]
-  pub flashback_in_progress: Option<FlashbackInProgress>,
+  #[prost(message, optional, boxed, tag = "17")]
+  pub flashback_in_progress: Option<Box<FlashbackInProgress>>,
   /// Flashback not prepared.
-  #[prost(message, optional, tag = "18")]
-  pub flashback_not_prepared: Option<FlashbackNotPrepared>,
+  #[prost(message, optional, boxed, tag = "18")]
+  pub flashback_not_prepared: Option<Box<FlashbackNotPrepared>>,
   /// Region served by a witness.
-  #[prost(message, optional, tag = "19")]
-  pub is_witness: Option<IsWitness>,
+  #[prost(message, optional, boxed, tag = "19")]
+  pub is_witness: Option<Box<IsWitness>>,
   /// Wrong peer.
-  #[prost(message, optional, tag = "20")]
-  pub mismatch_peer_id: Option<MismatchPeerId>,
+  #[prost(message, optional, boxed, tag = "20")]
+  pub mismatch_peer_id: Option<Box<MismatchPeerId>>,
   /// Bucket version mismatch.
-  #[prost(message, optional, tag = "21")]
-  pub bucket_version_not_match: Option<BucketVersionNotMatch>,
+  #[prost(message, optional, boxed, tag = "21")]
+  pub bucket_version_not_match: Option<Box<BucketVersionNotMatch>>,
   /// Undetermined apply result.
-  #[prost(message, optional, tag = "22")]
-  pub undetermined_result: Option<UndeterminedResult>,
+  #[prost(message, optional, boxed, tag = "22")]
+  pub undetermined_result: Option<Box<UndeterminedResult>>,
 }

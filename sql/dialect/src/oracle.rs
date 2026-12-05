@@ -157,6 +157,16 @@ impl SqlDialect for OracleDialect {
         vendor_errno: 1453,
         message: "operation cannot run inside an active transaction",
       },
+      Error::Canceled => DialectDiag {
+        code: "ORA-01013",
+        vendor_errno: 1013,
+        message: "user requested cancel of current operation",
+      },
+      Error::Internal(_) => DialectDiag {
+        code: "ORA-00600",
+        vendor_errno: 600,
+        message: "internal error code, arguments: [...]",
+      },
       Error::Io(_) => DialectDiag {
         code: "ORA-03113",
         vendor_errno: 3113,

@@ -1,23 +1,19 @@
-//! Typed, deadline-aware wrappers over the `hio` single-core channels and a
-//! bounded-concurrency fan-out runner.
+//! Deadline-aware combinators and a bounded-concurrency fan-out runner.
 //!
-//! No ring buffer and no waker list lives here: buffering, backpressure and
-//! wakeups come from [`hio::sync::mpsc`], one-shot replies from
-//! [`hio::sync::oneshot`], cancellation from [`hio::sync::AbortToken`] and
+//! No ring buffer and no waker list lives here: deadlines come from
+//! [`hio::time::timeout_at`], cancellation from [`hio::sync::AbortToken`] and
 //! orderly drain from [`hio::sync::Gate`].
 
 use core::future::Future;
-use std::{mem, rc::Rc, time::Instant};
+use std::{cell::RefCell, collections::VecDeque, mem, rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use hio::{
   Either, JoinHandle,
-  sync::{
-    AbortToken, Gate,
-    mpsc::{self, Receiver, Sender},
-    oneshot,
-  },
+  rt::tuning::SchedGroup,
+  sync::{AbortToken, Gate},
   time::timeout_at,
+  try_spawn_local_in,
 };
 
 use crate::{
@@ -27,7 +23,7 @@ use crate::{
 };
 
 /// Waits for `fut` under `budget` and races it against cooperative abort.
-pub(crate) async fn drive<F: Future>(
+pub async fn with_budget<F: Future>(
   fut: F,
   budget: TimeoutBudget,
   now: Instant,
@@ -58,111 +54,6 @@ pub(crate) async fn drive<F: Future>(
   }
 }
 
-/// Producer half of a bounded flow channel.
-pub struct FlowTx<T> {
-  tx: Sender<T>,
-}
-
-impl<T> FlowTx<T> {
-  /// Sends `val`, waiting for a free slot while the receiver keeps up.
-  ///
-  /// The wait respects `budget` and `abort`; a closed receiver reports
-  /// [`FlowError::Closed`].
-  pub async fn send_budget(
-    &self,
-    val: T,
-    budget: TimeoutBudget,
-    now: Instant,
-    abort: Option<&AbortToken>,
-  ) -> Result<(), FlowError> {
-    match drive(self.tx.send(val), budget, now, abort).await? {
-      Ok(()) => Ok(()),
-      Err(_closed) => Err(FlowError::Closed),
-    }
-  }
-
-  /// Whether the receiver has closed.
-  #[inline]
-  pub fn is_closed(&self) -> bool {
-    self.tx.is_closed()
-  }
-}
-
-impl<T> Clone for FlowTx<T> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self {
-      tx: self.tx.clone(),
-    }
-  }
-}
-
-/// Consumer half of a bounded flow channel.
-pub struct FlowRx<T> {
-  rx: Receiver<T>,
-}
-
-impl<T> FlowRx<T> {
-  /// Receives the next value under `budget` and `abort`.
-  ///
-  /// A drained and closed channel reports [`FlowError::Closed`].
-  pub async fn recv_budget(
-    &mut self,
-    budget: TimeoutBudget,
-    now: Instant,
-    abort: Option<&AbortToken>,
-  ) -> Result<T, FlowError> {
-    match drive(self.rx.recv(), budget, now, abort).await? {
-      Some(val) => Ok(val),
-      None => Err(FlowError::Closed),
-    }
-  }
-
-  /// Closes the channel, waking every blocked sender.
-  #[inline]
-  pub fn close(&mut self) {
-    self.rx.close();
-  }
-}
-
-/// Creates a bounded flow channel with room for `cap` values.
-///
-/// # Panics
-///
-/// Panics when `cap` is zero, because a channel needs at least one slot.
-#[inline]
-pub fn flow_channel<T>(cap: usize) -> (FlowTx<T>, FlowRx<T>) {
-  let (tx, rx) = mpsc::channel(cap);
-  (FlowTx { tx }, FlowRx { rx })
-}
-
-/// Single-value reply slot with deadline and abort support.
-pub struct Oneshot<T> {
-  rx: oneshot::Receiver<T>,
-}
-
-/// Creates a one-shot reply pair.
-#[inline]
-pub fn oneshot_pair<T>() -> (oneshot::Sender<T>, Oneshot<T>) {
-  let (tx, rx) = oneshot::channel();
-  (tx, Oneshot { rx })
-}
-
-impl<T> Oneshot<T> {
-  /// Waits for the single reply under `budget` and `abort`.
-  pub async fn recv_budget(
-    &mut self,
-    budget: TimeoutBudget,
-    now: Instant,
-    abort: Option<&AbortToken>,
-  ) -> Result<T, FlowError> {
-    match drive(&mut self.rx, budget, now, abort).await? {
-      Ok(val) => Ok(val),
-      Err(_closed) => Err(FlowError::Closed),
-    }
-  }
-}
-
 /// Cancels every still-running worker if the runner is dropped early.
 ///
 /// Dropping a [`hio::JoinHandle`] only detaches its task, so an abandoned
@@ -170,18 +61,18 @@ impl<T> Oneshot<T> {
 /// hands the handles back through [`Self::take`] once the normal path is about
 /// to drain them, and cancels them from `Drop` otherwise.
 struct HandleGuard<T> {
-  handle_li: Vec<JoinHandle<Result<T, FlowError>>>,
+  handle_li: Vec<JoinHandle<T>>,
 }
 
 impl<T> HandleGuard<T> {
   #[inline]
-  fn new(handle_li: Vec<JoinHandle<Result<T, FlowError>>>) -> Self {
+  fn new(handle_li: Vec<JoinHandle<T>>) -> Self {
     Self { handle_li }
   }
 
   /// Removes every handle so the caller can await them without a second cancel.
   #[inline]
-  fn take(&mut self) -> Vec<JoinHandle<Result<T, FlowError>>> {
+  fn take(&mut self) -> Vec<JoinHandle<T>> {
     mem::take(&mut self.handle_li)
   }
 }
@@ -194,17 +85,37 @@ impl<T> Drop for HandleGuard<T> {
   }
 }
 
+/// Failure reported for a job whose worker never stored a result.
+fn fallback_error(budget: TimeoutBudget, abort: &AbortToken) -> FlowError {
+  if abort.is_aborted() {
+    return FlowError::Canceled;
+  }
+  match budget.expired_kind(Instant::now()) {
+    Some(kind) => FlowError::Timeout(kind),
+    None => FlowError::Closed,
+  }
+}
+
+/// Fills the result vector of a run rejected before any worker started.
+fn reject_all<T>(
+  cnt: usize,
+  budget: TimeoutBudget,
+  abort: &AbortToken,
+) -> Vec<Result<T, FlowError>> {
+  let mut out_li = Vec::with_capacity(cnt);
+  for _ in 0..cnt {
+    out_li.push(Err(fallback_error(budget, abort)));
+  }
+  out_li
+}
+
 /// Runs `worker` over every job with concurrency bounded by `window`.
 ///
-/// Each job takes one [`AdaptiveWindow`] permit, so at most `window.limit()`
-/// workers run at once. The returned results keep job order; a failed permit
-/// acquisition, a worker error or a cancelled task becomes an `Err` entry.
-/// A [`Gate`] opened before the first spawn and closed afterwards makes the
-/// runner wait until every worker has drained.
-///
-/// Dropping the returned future before completion cancels every worker through
-/// [`HandleGuard`], so abandoned permits return to the window instead of being
-/// held by detached tasks.
+/// A fixed pool of at most `window.limit()` workers consumes one shared job
+/// cursor, so the task count stays `O(cwnd)` instead of `O(N)` even when a
+/// partition fan-out carries thousands of jobs. Every worker execution is
+/// raced against the budget and the abort token, and the [`HandleGuard`]
+/// cancels the pool when the returned future is dropped.
 pub async fn bounded_fanout<I, F, Fut, T>(
   window: Rc<AdaptiveWindow>,
   job_li: Vec<I>,
@@ -218,40 +129,73 @@ where
   Fut: Future<Output = Result<T, FlowError>> + 'static,
   T: 'static,
 {
+  let cnt = job_li.len();
+  if cnt == 0 {
+    return Vec::new();
+  }
+  if let Err(err) = precheck(budget, Instant::now(), Some(abort)) {
+    let _ = err;
+    return reject_all(cnt, budget, abort);
+  }
   let gate = Rc::new(Gate::new());
   let worker = Rc::new(worker);
   let token = abort.clone();
-  let mut handle_li = Vec::with_capacity(job_li.len());
-  for job in job_li {
+  let cursor = Rc::new(RefCell::new(
+    job_li
+      .into_iter()
+      .enumerate()
+      .collect::<VecDeque<(usize, I)>>(),
+  ));
+  let out_li = Rc::new(RefCell::new(
+    (0..cnt)
+      .map(|_| None)
+      .collect::<Vec<Option<Result<T, FlowError>>>>(),
+  ));
+  let pool_cnt = window.limit().max(1).min(cnt);
+  let mut handle_li = Vec::with_capacity(pool_cnt);
+  for _ in 0..pool_cnt {
     let guard = gate.enter_owned().ok();
     let win = Rc::clone(&window);
     let worker = Rc::clone(&worker);
     let token = token.clone();
-    let handle = hio::spawn_local(async move {
+    let cursor = Rc::clone(&cursor);
+    let out_li = Rc::clone(&out_li);
+    let Ok(handle) = try_spawn_local_in(SchedGroup::DEFAULT, async move {
       let _guard = guard;
-      let permit = win
-        .acquire_permit(budget, Instant::now(), Some(&token))
-        .await;
-      match permit {
-        Ok(permit) => {
-          let out = (*worker)(job).await;
-          drop(permit);
-          out
-        }
-        Err(err) => Err(err),
+      loop {
+        let Some((idx, job)) = cursor.borrow_mut().pop_front() else {
+          break;
+        };
+        let out = match win
+          .acquire_permit(budget, Instant::now(), Some(&token))
+          .await
+        {
+          Ok(permit) => {
+            let out = with_budget((*worker)(job), budget, Instant::now(), Some(&token)).await;
+            drop(permit);
+            match out {
+              Ok(res) => res,
+              Err(err) => Err(err),
+            }
+          }
+          Err(err) => Err(err),
+        };
+        out_li.borrow_mut()[idx] = Some(out);
       }
-    });
+    }) else {
+      break;
+    };
     handle_li.push(handle);
   }
   let mut hand = HandleGuard::new(handle_li);
   gate.close().await;
   let handle_li = hand.take();
-  let mut out_li = Vec::with_capacity(handle_li.len());
   for handle in handle_li {
-    match handle.await {
-      Ok(out) => out_li.push(out),
-      Err(_closed) => out_li.push(Err(FlowError::Closed)),
-    }
+    let _ = handle.await;
   }
-  out_li
+  let mut out = out_li.borrow_mut();
+  out
+    .drain(..)
+    .map(|opt| opt.unwrap_or_else(|| Err(fallback_error(budget, abort))))
+    .collect()
 }

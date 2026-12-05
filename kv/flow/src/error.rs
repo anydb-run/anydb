@@ -40,7 +40,7 @@ impl FlowError {
   #[inline]
   pub const fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
-      Self::Timeout(kind) => Some(*kind),
+      Self::Timeout(kind) | Self::Base(BaseError::Timeout(kind)) => Some(*kind),
       _ => None,
     }
   }
@@ -50,12 +50,14 @@ impl From<FlowError> for BaseError {
   fn from(err: FlowError) -> Self {
     match err {
       FlowError::Timeout(kind) => BaseError::Timeout(kind),
-      // PostgreSQL reports a user cancellation with the same SQLSTATE as a
-      // statement timeout, so the frontend can reuse its cancel path.
-      FlowError::Canceled => BaseError::Timeout(TimeoutKind::Statement),
+      // A cancellation is not a statement timeout: engines such as MariaDB map
+      // the two to different error codes.
+      FlowError::Canceled => BaseError::Canceled,
       FlowError::Closed => BaseError::Protocol("flow stream closed"),
       FlowError::RetryExhausted => BaseError::LimitExceeded("flow retry attempts exhausted"),
-      FlowError::Fatal(msg) => BaseError::Protocol(msg),
+      // A fatal flow failure is an internal invariant break, not a wire
+      // protocol violation.
+      FlowError::Fatal(msg) => BaseError::Internal(msg),
       FlowError::Base(inner) => inner,
       FlowError::Io(inner) => BaseError::Io(inner),
     }

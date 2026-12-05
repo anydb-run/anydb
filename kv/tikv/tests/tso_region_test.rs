@@ -119,10 +119,10 @@ fn not_leader_updates_the_cache_without_pd() -> TestResult {
       is_witness: false,
     };
     let error = errorpb::Error {
-      not_leader: Some(errorpb::NotLeader {
+      not_leader: Some(Box::new(errorpb::NotLeader {
         region_id: meta.id,
         leader: Some(leader),
-      }),
+      })),
       ..Default::default()
     };
     assert_eq!(
@@ -176,9 +176,9 @@ fn epoch_not_match_inserts_current_regions_inline() -> TestResult {
       flashback_start_ts: 0,
     };
     let error = errorpb::Error {
-      epoch_not_match: Some(errorpb::EpochNotMatch {
+      epoch_not_match: Some(Box::new(errorpb::EpochNotMatch {
         current_region_li: vec![region],
-      }),
+      })),
       ..Default::default()
     };
     assert_eq!(
@@ -211,10 +211,10 @@ fn bucket_version_not_match_updates_boundaries_and_splits() -> TestResult {
     let mut encoded = Vec::new();
     anydb_tuple::encode_memcmp(&split, &mut encoded);
     let error = errorpb::Error {
-      bucket_version_not_match: Some(errorpb::BucketVersionNotMatch {
+      bucket_version_not_match: Some(Box::new(errorpb::BucketVersionNotMatch {
         version: 7,
         key_li: vec![encoded],
-      }),
+      })),
       ..Default::default()
     };
     assert_eq!(

@@ -188,6 +188,14 @@ pub enum Error {
   #[error("{0}")]
   Timeout(TimeoutKind),
 
+  /// The user or a cooperating caller cancelled the operation.
+  #[error("operation canceled")]
+  Canceled,
+
+  /// An internal invariant or unexpected state failed.
+  #[error("internal error: {0}")]
+  Internal(&'static str),
+
   /// A statement was issued while the transaction is already aborted.
   #[error("current transaction is aborted, commands ignored until end of transaction block")]
   FailedTxn,
@@ -234,6 +242,8 @@ impl Error {
       Self::Codec(_) => SQLSTATE_DATA_EXCEPTION,
       Self::Sql(_) => SQLSTATE_SYNTAX_ERROR,
       Self::Timeout(kind) => kind.sqlstate(),
+      Self::Canceled => SQLSTATE_QUERY_CANCELED,
+      Self::Internal(_) => SQLSTATE_INTERNAL_ERROR,
       Self::FailedTxn => SQLSTATE_IN_FAILED_TXN,
       Self::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
       Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,

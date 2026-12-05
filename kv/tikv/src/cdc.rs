@@ -18,7 +18,7 @@ use anydb_base::TimeoutBudget;
 use anydb_grpc::{GrpcChannel, GrpcReceiver, GrpcSender, H2Cfg};
 use anydb_kv_proto::{
   cdcpb::{self, EventRow, OpType},
-  path,
+  kvrpcpb, path,
 };
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -508,9 +508,9 @@ impl GrpcCdcSource {
       end_key: req.observed_end.clone(),
       request_id,
       extra_op: if req.extra_op_old_value {
-        cdcpb::ExtraOp::ReadOldValue as i32
+        kvrpcpb::ExtraOp::ReadOldValue as i32
       } else {
-        cdcpb::ExtraOp::Noop as i32
+        kvrpcpb::ExtraOp::Noop as i32
       },
       kv_api: cdcpb::KvApi::TiDb as i32,
       filter_loop: req.filter_loop,
@@ -581,7 +581,7 @@ impl CdcSource for GrpcCdcSource {
           };
           region_resolved_li.push((region_event.region_id, ts));
         }
-        Some(cdcpb::event::Body::LongTxn(_)) | None => {}
+        Some(cdcpb::event::Body::LongTxn(_)) | Some(cdcpb::event::Body::Error(_)) | None => {}
       }
     }
     let store_ts = event.resolved_ts.as_ref().map_or(0, |resolved| resolved.ts);
@@ -639,9 +639,9 @@ pub fn change_data_request(
     end_key,
     request_id,
     extra_op: if extra_op_old_value {
-      cdcpb::ExtraOp::ReadOldValue as i32
+      kvrpcpb::ExtraOp::ReadOldValue as i32
     } else {
-      cdcpb::ExtraOp::Noop as i32
+      kvrpcpb::ExtraOp::Noop as i32
     },
     kv_api: cdcpb::KvApi::TiDb as i32,
     filter_loop,

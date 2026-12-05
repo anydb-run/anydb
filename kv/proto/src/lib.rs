@@ -67,10 +67,6 @@ pub mod path {
     pub const COPROCESSOR: &str = "/tikvpb.Tikv/Coprocessor";
     /// Multiplexed batch commands.
     pub const BATCH_COMMANDS: &str = "/tikvpb.Tikv/BatchCommands";
-    /// Region split.
-    pub const SPLIT_REGION: &str = "/tikvpb.Tikv/SplitRegion";
-    /// Read index.
-    pub const READ_INDEX: &str = "/tikvpb.Tikv/ReadIndex";
     /// Store safe timestamp.
     pub const GET_STORE_SAFE_TS: &str = "/tikvpb.Tikv/GetStoreSafeTS";
     /// Store health feedback.
@@ -105,6 +101,18 @@ pub mod path {
     pub const UPDATE_SERVICE_SAFE_POINT_V2: &str = "/pdpb.PD/UpdateServiceSafePointV2";
     /// Minimum cluster timestamp.
     pub const GET_MIN_TS: &str = "/pdpb.PD/GetMinTS";
+    /// GC state of one keyspace.
+    pub const GET_GC_STATE: &str = "/pdpb.PD/GetGCState";
+    /// Install or replace one GC barrier.
+    pub const SET_GC_BARRIER: &str = "/pdpb.PD/SetGCBarrier";
+    /// Remove one GC barrier.
+    pub const DELETE_GC_BARRIER: &str = "/pdpb.PD/DeleteGCBarrier";
+    /// Advance the GC safe point of a keyspace.
+    pub const ADVANCE_GC_SAFE_POINT: &str = "/pdpb.PD/AdvanceGCSafePoint";
+    /// Advance the transaction safe point of a keyspace.
+    pub const ADVANCE_TXN_SAFE_POINT: &str = "/pdpb.PD/AdvanceTxnSafePoint";
+    /// GC state of every keyspace.
+    pub const GET_ALL_KEYSPACES_GC_STATES: &str = "/pdpb.PD/GetAllKeyspacesGCStates";
   }
 
   /// Methods of the independent `keyspacepb.Keyspace` service.

@@ -213,7 +213,7 @@ impl KeyspaceCodec {
       request_source: cfg.request_source.to_owned(),
       txn_source: cfg.txn_source,
       busy_threshold_ms: cfg.busy_threshold_ms,
-      resource_control_context: Some(resource_control),
+      resource_control_context: Some(Box::new(resource_control)),
       keyspace_id: self.id.get(),
       buckets_version: cfg.buckets_version,
       source_stmt: None,

@@ -1,11 +1,9 @@
 //! Change data capture messages mirrored from `cdcpb.proto` of kvproto
 //! `08fddd37b0f5526219ac9730c51d4689cf3b6d33`.
 
-use std::string::String;
-
 use prost::Message;
 
-use crate::metapb;
+use crate::{errorpb, kvrpcpb, metapb};
 
 /// Identifier of the client in a CDC stream.
 #[derive(Clone, PartialEq, Message)]
@@ -16,16 +14,6 @@ pub struct Header {
   /// TiCDC version, for example `9.0.0`.
   #[prost(string, tag = "2")]
   pub ticdc_version: String,
-}
-
-/// Extra operation requested from the feed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
-#[repr(i32)]
-pub enum ExtraOp {
-  /// Emit only the new value.
-  Noop = 0,
-  /// Emit the previous value of updated keys.
-  ReadOldValue = 1,
 }
 
 /// Key/value API family of a feed.
@@ -149,6 +137,70 @@ pub struct EventLongTxn {
   pub txn_info_li: Vec<TxnInfo>,
 }
 
+/// A duplicate registration request reached the same region.
+#[derive(Clone, Copy, PartialEq, Message)]
+pub struct DuplicateRequest {
+  /// Region that rejected the duplicate registration.
+  #[prost(uint64, tag = "1")]
+  pub region_id: u64,
+}
+
+/// The client and server protocol versions are incompatible.
+#[derive(Clone, PartialEq, Message)]
+pub struct Compatibility {
+  /// Version the server requires.
+  #[prost(string, tag = "1")]
+  pub required_version: String,
+}
+
+/// The requested cluster identifier does not match the server cluster.
+#[derive(Clone, Copy, PartialEq, Message)]
+pub struct ClusterIdMismatch {
+  /// Cluster identifier of the server.
+  #[prost(uint64, tag = "1")]
+  pub current: u64,
+  /// Cluster identifier carried by the request.
+  #[prost(uint64, tag = "2")]
+  pub request: u64,
+}
+
+/// A region feed is congested and drops events.
+#[derive(Clone, Copy, PartialEq, Message)]
+pub struct Congested {
+  /// Region that triggered the congestion.
+  #[prost(uint64, tag = "1")]
+  pub region_id: u64,
+}
+
+/// Region level failure delivered on an event feed.
+#[derive(Clone, PartialEq, Message)]
+pub struct Error {
+  /// Leadership moved.
+  #[prost(message, optional, boxed, tag = "1")]
+  pub not_leader: Option<Box<errorpb::NotLeader>>,
+  /// Region disappeared.
+  #[prost(message, optional, boxed, tag = "2")]
+  pub region_not_found: Option<Box<errorpb::RegionNotFound>>,
+  /// Region metadata changed.
+  #[prost(message, optional, boxed, tag = "3")]
+  pub epoch_not_match: Option<Box<errorpb::EpochNotMatch>>,
+  /// Registration was already served by this region.
+  #[prost(message, optional, boxed, tag = "4")]
+  pub duplicate_request: Option<Box<DuplicateRequest>>,
+  /// Protocol version mismatch.
+  #[prost(message, optional, boxed, tag = "5")]
+  pub compatibility: Option<Box<Compatibility>>,
+  /// Cluster identifier mismatch.
+  #[prost(message, optional, boxed, tag = "6")]
+  pub cluster_id_mismatch: Option<Box<ClusterIdMismatch>>,
+  /// Store overloaded.
+  #[prost(message, optional, boxed, tag = "7")]
+  pub server_is_busy: Option<Box<errorpb::ServerIsBusy>>,
+  /// Feed congestion.
+  #[prost(message, optional, boxed, tag = "8")]
+  pub congested: Option<Box<Congested>>,
+}
+
 /// Event delivered by a region feed.
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
@@ -162,7 +214,7 @@ pub struct Event {
   #[prost(uint64, tag = "7")]
   pub request_id: u64,
   /// Event payload.
-  #[prost(oneof = "event::Body", tags = "3, 6, 8")]
+  #[prost(oneof = "event::Body", tags = "3, 5, 6, 8")]
   pub body: Option<event::Body>,
 }
 
@@ -170,7 +222,7 @@ pub struct Event {
 pub mod event {
   use prost::Oneof;
 
-  use super::{EventEntries, EventLongTxn};
+  use super::{Error, EventEntries, EventLongTxn};
 
   /// Event body.
   #[derive(Clone, PartialEq, Oneof)]
@@ -178,6 +230,9 @@ pub mod event {
     /// Changed rows.
     #[prost(message, tag = "3")]
     Entries(EventEntries),
+    /// Region level failure.
+    #[prost(message, tag = "5")]
+    Error(Box<Error>),
     /// Deprecated resolved timestamp.
     #[prost(uint64, tag = "6")]
     ResolvedTs(u64),
@@ -253,7 +308,7 @@ pub struct ChangeDataRequest {
   #[prost(uint64, tag = "7")]
   pub request_id: u64,
   /// Extra operation requested from the feed.
-  #[prost(enumeration = "ExtraOp", tag = "8")]
+  #[prost(enumeration = "kvrpcpb::ExtraOp", tag = "8")]
   pub extra_op: i32,
   /// Key/value API family.
   #[prost(enumeration = "KvApi", tag = "11")]

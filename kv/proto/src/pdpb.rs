@@ -1,10 +1,10 @@
 //! Placement driver messages mirrored from `pdpb.proto` of kvproto
 //! `08fddd37b0f5526219ac9730c51d4689cf3b6d33`.
 //!
-//! GC safe points use only the API v2 calls; the deprecated v1 messages are
-//! intentionally absent.
+//! GC safe points expose the PD 9 barrier API alongside the legacy API v2
+//! calls; the removed v1 messages are intentionally absent.
 
-use std::{collections::BTreeMap, string::String};
+use std::collections::BTreeMap;
 
 use prost::Message;
 
@@ -467,6 +467,204 @@ pub struct UpdateServiceSafePointV2Response {
   /// Minimum safe point across every service.
   #[prost(uint64, tag = "4")]
   pub min_safe_point: u64,
+}
+
+/// Keyspace a GC request applies to.
+#[derive(Clone, Copy, PartialEq, Message)]
+pub struct KeyspaceScope {
+  /// Keyspace identifier.
+  #[prost(uint32, tag = "1")]
+  pub keyspace_id: u32,
+}
+
+/// One GC barrier installed on a keyspace.
+#[derive(Clone, PartialEq, Message)]
+pub struct GcBarrierInfo {
+  /// Caller chosen barrier identifier.
+  #[prost(string, tag = "1")]
+  pub barrier_id: String,
+  /// Safe point the barrier protects.
+  #[prost(uint64, tag = "2")]
+  pub barrier_ts: u64,
+  /// Seconds before the barrier expires.
+  #[prost(int64, tag = "3")]
+  pub ttl_second: i64,
+}
+
+/// GC state of one keyspace.
+#[derive(Clone, PartialEq, Message)]
+pub struct GcState {
+  /// Keyspace the state belongs to.
+  #[prost(message, optional, tag = "1")]
+  pub keyspace_scope: Option<KeyspaceScope>,
+  /// Whether the keyspace has its own GC safe point.
+  #[prost(bool, tag = "2")]
+  pub is_keyspace_level_gc: bool,
+  /// Transaction safe point.
+  #[prost(uint64, tag = "3")]
+  pub txn_safe_point: u64,
+  /// GC safe point.
+  #[prost(uint64, tag = "4")]
+  pub gc_safe_point: u64,
+  /// Installed barriers.
+  #[prost(message, repeated, tag = "5")]
+  pub gc_barrier_li: Vec<GcBarrierInfo>,
+}
+
+/// Read the GC state of one keyspace.
+#[derive(Clone, PartialEq, Message)]
+pub struct GetGcStateRequest {
+  /// Request header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<RequestHeader>,
+  /// Keyspace scope.
+  #[prost(message, optional, tag = "2")]
+  pub keyspace_scope: Option<KeyspaceScope>,
+}
+
+/// Result of [`GetGcStateRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct GetGcStateResponse {
+  /// Response header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+  /// GC state of the keyspace.
+  #[prost(message, optional, tag = "2")]
+  pub gc_state: Option<GcState>,
+}
+
+/// Install or replace one GC barrier.
+#[derive(Clone, PartialEq, Message)]
+pub struct SetGcBarrierRequest {
+  /// Request header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<RequestHeader>,
+  /// Keyspace scope.
+  #[prost(message, optional, tag = "2")]
+  pub keyspace_scope: Option<KeyspaceScope>,
+  /// Barrier identifier.
+  #[prost(string, tag = "3")]
+  pub barrier_id: String,
+  /// Safe point the barrier protects.
+  #[prost(uint64, tag = "4")]
+  pub barrier_ts: u64,
+  /// Seconds before the barrier expires.
+  #[prost(int64, tag = "5")]
+  pub ttl_second: i64,
+}
+
+/// Result of [`SetGcBarrierRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct SetGcBarrierResponse {
+  /// Response header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+  /// Barrier after the update.
+  #[prost(message, optional, tag = "2")]
+  pub new_barrier_info: Option<GcBarrierInfo>,
+}
+
+/// Remove one GC barrier.
+#[derive(Clone, PartialEq, Message)]
+pub struct DeleteGcBarrierRequest {
+  /// Request header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<RequestHeader>,
+  /// Keyspace scope.
+  #[prost(message, optional, tag = "2")]
+  pub keyspace_scope: Option<KeyspaceScope>,
+  /// Barrier identifier.
+  #[prost(string, tag = "3")]
+  pub barrier_id: String,
+}
+
+/// Result of [`DeleteGcBarrierRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct DeleteGcBarrierResponse {
+  /// Response header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+  /// Barrier that was removed.
+  #[prost(message, optional, tag = "2")]
+  pub deleted_barrier_info: Option<GcBarrierInfo>,
+}
+
+/// Advance the GC safe point of a keyspace.
+#[derive(Clone, PartialEq, Message)]
+pub struct AdvanceGcSafePointRequest {
+  /// Request header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<RequestHeader>,
+  /// Keyspace scope.
+  #[prost(message, optional, tag = "2")]
+  pub keyspace_scope: Option<KeyspaceScope>,
+  /// Requested safe point.
+  #[prost(uint64, tag = "3")]
+  pub target: u64,
+}
+
+/// Result of [`AdvanceGcSafePointRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct AdvanceGcSafePointResponse {
+  /// Response header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+  /// Safe point before the update.
+  #[prost(uint64, tag = "2")]
+  pub old_gc_safe_point: u64,
+  /// Safe point after the update.
+  #[prost(uint64, tag = "3")]
+  pub new_gc_safe_point: u64,
+}
+
+/// Advance the transaction safe point of a keyspace.
+#[derive(Clone, PartialEq, Message)]
+pub struct AdvanceTxnSafePointRequest {
+  /// Request header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<RequestHeader>,
+  /// Keyspace scope.
+  #[prost(message, optional, tag = "2")]
+  pub keyspace_scope: Option<KeyspaceScope>,
+  /// Requested safe point.
+  #[prost(uint64, tag = "3")]
+  pub target: u64,
+}
+
+/// Result of [`AdvanceTxnSafePointRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct AdvanceTxnSafePointResponse {
+  /// Response header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+  /// Safe point before the update.
+  #[prost(uint64, tag = "2")]
+  pub old_txn_safe_point: u64,
+  /// Safe point after the update.
+  #[prost(uint64, tag = "3")]
+  pub new_txn_safe_point: u64,
+  /// Human readable reason when the safe point was not advanced.
+  #[prost(string, tag = "4")]
+  pub blocker_description: String,
+}
+
+/// Read the GC state of every keyspace.
+#[derive(Clone, PartialEq, Message)]
+pub struct GetAllKeyspacesGcStatesRequest {
+  /// Request header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<RequestHeader>,
+}
+
+/// Result of [`GetAllKeyspacesGcStatesRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct GetAllKeyspacesGcStatesResponse {
+  /// Response header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+  /// GC states in keyspace order.
+  #[prost(message, repeated, tag = "2")]
+  pub gc_state_li: Vec<GcState>,
 }
 
 /// Ask for the minimum timestamp of the cluster.

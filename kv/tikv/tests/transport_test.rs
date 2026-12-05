@@ -22,11 +22,13 @@ use anydb_kv::{
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState, LoadKeyspaceRequest, LoadKeyspaceResponse},
   kvrpcpb::{
-    BatchCmd, BatchGetResponse, ExecDetailsV2, GetResponse, HealthFeedback, KvPair,
-    PrewriteResponse, StoreSafeTsRequest, StoreSafeTsResponse, TimeDetailV2,
+    BatchGetResponse, ExecDetailsV2, GetResponse, HealthFeedback, KvPair, PrewriteResponse,
+    StoreSafeTsRequest, StoreSafeTsResponse, TimeDetailV2,
   },
   metapb::{Peer, RegionEpoch},
-  tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_resp},
+  tikvpb::{
+    BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req::Cmd as BatchCmd, batch_resp,
+  },
 };
 use hio::{
   Either, IoError, MockRuntime, Runtime,
@@ -575,13 +577,13 @@ fn shared_transport_multiplexes_keyspace_handles_with_strict_prefix_and_usage_is
                 cmd: Some(batch_resp::Cmd::Get(GetResponse {
                   value: format!("val_{ks_id}").into_bytes(),
                   not_found: false,
-                  exec_details_v2: Some(ExecDetailsV2 {
+                  exec_details_v2: Some(Box::new(ExecDetailsV2 {
                     time_detail_v2: Some(TimeDetailV2 {
                       process_wall_time_ns: cpu_ns,
                       ..Default::default()
                     }),
                     ..Default::default()
-                  }),
+                  })),
                   ..Default::default()
                 })),
               });
@@ -955,8 +957,8 @@ fn warm_point_get_and_batch_point_get_share_one_region() -> TestResult {
                     .key_li
                     .into_iter()
                     .map(|key| KvPair {
-                      key: key.into(),
-                      value: b"payload".to_vec().into(),
+                      key,
+                      value: b"payload".to_vec(),
                       error: None,
                     })
                     .collect();

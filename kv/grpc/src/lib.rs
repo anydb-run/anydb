@@ -16,7 +16,7 @@ pub use error::{
   STATUS_UNKNOWN,
 };
 pub use grpc::{
-  DEFAULT_GZIP_LEVEL, DEFAULT_GZIP_MIN_BYTE_CNT, DEFAULT_MAX_DECODE_BYTE_CNT, GrpcCallOpt,
-  GrpcChannel, GrpcCompression, GrpcCompressionCfg, WireEncoding,
+  DEFAULT_GZIP_LEVEL, DEFAULT_GZIP_MIN_BYTE_CNT, DEFAULT_MAX_DECODE_BYTE_CNT, GrpcChannel,
+  GrpcCompression, GrpcCompressionCfg, WireEncoding,
 };
 pub use h2::{GrpcReceiver, GrpcSender, GrpcStream, H2Cfg, H2CoreConn};

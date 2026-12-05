@@ -550,7 +550,7 @@ impl DagPlan {
       start_ts_fallback: start_ts,
       executor_li,
       root_executor: None,
-      time_zone_offset: self.time_zone_offset,
+      time_zone_offset: Some(self.time_zone_offset),
       flag: self.flag,
       output_offset_li: (0..out_col_cnt).collect(),
       encode_type: self.encode_type as i32,
@@ -690,12 +690,12 @@ fn encode_node(node: &ExecNode) -> tipb::Executor {
       range_li,
     } => tipb::Executor {
       tp: ExecType::TypeTableScan as i32,
-      tbl_scan: Some(tipb::TableScan {
+      tbl_scan: Some(Box::new(tipb::TableScan {
         table_id: *table_id,
         column_li: column_li.clone(),
         range_li: range_li.clone(),
         ..Default::default()
-      }),
+      })),
       ..Default::default()
     },
     ExecNode::IndexScan {
@@ -707,32 +707,32 @@ fn encode_node(node: &ExecNode) -> tipb::Executor {
       primary_col_id_li,
     } => tipb::Executor {
       tp: ExecType::TypeIndexScan as i32,
-      idx_scan: Some(tipb::IndexScan {
+      idx_scan: Some(Box::new(tipb::IndexScan {
         table_id: *table_id,
         index_id: *index_id,
         column_li: column_li.clone(),
         desc: *desc,
         unique: *unique,
         primary_column_id_li: primary_col_id_li.clone(),
-      }),
+      })),
       ..Default::default()
     },
     ExecNode::Selection { condition_li, .. } => tipb::Executor {
       tp: ExecType::TypeSelection as i32,
-      selection: Some(tipb::Selection {
+      selection: Some(Box::new(tipb::Selection {
         condition_li: condition_li.clone(),
         child: None,
         ..Default::default()
-      }),
+      })),
       ..Default::default()
     },
     ExecNode::Projection { expr_li, .. } => tipb::Executor {
       tp: ExecType::TypeProjection as i32,
-      projection: Some(tipb::Projection {
+      projection: Some(Box::new(tipb::Projection {
         expr_li: expr_li.clone(),
         child: None,
         ..Default::default()
-      }),
+      })),
       ..Default::default()
     },
     ExecNode::Aggregation {
@@ -746,13 +746,13 @@ fn encode_node(node: &ExecNode) -> tipb::Executor {
       } else {
         ExecType::TypeAggregation as i32
       },
-      aggregation: Some(tipb::Aggregation {
+      aggregation: Some(Box::new(tipb::Aggregation {
         group_by_li: group_by_li.clone(),
         agg_func_li: agg_func_li.clone(),
         streamed: *streamed,
         child: None,
         ..Default::default()
-      }),
+      })),
       ..Default::default()
     },
     ExecNode::TopN {
@@ -762,12 +762,12 @@ fn encode_node(node: &ExecNode) -> tipb::Executor {
       ..
     } => tipb::Executor {
       tp: ExecType::TypeTopN as i32,
-      top_n: Some(tipb::TopN {
+      top_n: Some(Box::new(tipb::TopN {
         order_by_li: order_by_li.clone(),
         limit: *limit,
         partition_by_li: partition_by_li.clone(),
         child: None,
-      }),
+      })),
       ..Default::default()
     },
     ExecNode::Limit {
@@ -776,11 +776,11 @@ fn encode_node(node: &ExecNode) -> tipb::Executor {
       ..
     } => tipb::Executor {
       tp: ExecType::TypeLimit as i32,
-      limit: Some(tipb::Limit {
+      limit: Some(Box::new(tipb::Limit {
         limit: *limit,
         partition_by_li: partition_by_li.clone(),
         child: None,
-      }),
+      })),
       ..Default::default()
     },
   }

@@ -12,7 +12,7 @@ use std::{
   collections::VecDeque,
   mem,
   rc::Rc,
-  string::String,
+  str,
 };
 
 use hio::{
@@ -37,6 +37,10 @@ const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Default per-stream receive window: 4 MiB.
 const DEFAULT_WINDOW: u32 = 4 * 1024 * 1024;
 
+/// Connection receive window: larger than any single stream so one stalled
+/// consumer cannot starve the streams multiplexed beside it.
+const CONN_RECV_WINDOW: u32 = 16 * 1024 * 1024;
+
 /// Largest frame this client accepts from a peer.
 const MAX_FRAME_SIZE: usize = 16_384;
 
@@ -45,6 +49,19 @@ const MIN_PEER_FRAME: usize = 16_384;
 
 /// Length of one frame header.
 const FRAME_HEAD_LEN: usize = 9;
+
+/// Largest payload a frame header can describe: its length field is 24 bits.
+const MAX_FRAME_LEN: usize = 0x00ff_ffff;
+
+/// Effective connection receive window advertised at startup.
+#[inline]
+const fn conn_initial_win(cfg: H2Cfg) -> u32 {
+  if cfg.initial_window > CONN_RECV_WINDOW {
+    cfg.initial_window
+  } else {
+    CONN_RECV_WINDOW
+  }
+}
 
 /// Bytes one read-ahead block holds.
 const READ_AHEAD: usize = 2 * (MAX_FRAME_SIZE + FRAME_HEAD_LEN);
@@ -59,14 +76,14 @@ const MAX_HEADER_BLOCK: usize = 64 * 1024;
 const WRITE_BATCH_CNT: usize = 64;
 
 /// Outbound bytes per `write_vec_all` call.
-const WRITE_BATCH_BYTES: usize = 64 * 1024;
+const WRITE_BATCH_BYTE_CNT: usize = 64 * 1024;
 
 /// Frame types.
 const FRAME_DATA: u8 = 0x0;
-const FRAME_HEADERS: u8 = 0x1;
+const FRAME_HEADER: u8 = 0x1;
 const FRAME_PRIORITY: u8 = 0x2;
 const FRAME_RST_STREAM: u8 = 0x3;
-const FRAME_SETTINGS: u8 = 0x4;
+const FRAME_SETTING: u8 = 0x4;
 const FRAME_PUSH_PROMISE: u8 = 0x5;
 const FRAME_PING: u8 = 0x6;
 const FRAME_GOAWAY: u8 = 0x7;
@@ -76,14 +93,14 @@ const FRAME_CONTINUATION: u8 = 0x9;
 /// Frame flags.
 const FLAG_END_STREAM: u8 = 0x1;
 const FLAG_ACK: u8 = 0x1;
-const FLAG_END_HEADERS: u8 = 0x4;
+const FLAG_END_HEADER: u8 = 0x4;
 const FLAG_PADDED: u8 = 0x8;
 const FLAG_PRIORITY: u8 = 0x20;
 
 /// Setting identifiers.
 const SETTING_HEADER_TABLE: u16 = 0x1;
 const SETTING_ENABLE_PUSH: u16 = 0x2;
-const SETTING_MAX_STREAM: u16 = 0x3;
+const SETTING_MAX_CONCURRENT_STREAM: u16 = 0x3;
 const SETTING_INITIAL_WINDOW: u16 = 0x4;
 const SETTING_MAX_FRAME: u16 = 0x5;
 
@@ -98,7 +115,11 @@ const CODE_FRAME_SIZE: u32 = 0x6;
 /// `REFUSED_STREAM` code.
 const CODE_REFUSED: u32 = 0x7;
 /// `CANCEL` reset code.
-pub const CODE_CANCEL: u32 = 0x8;
+const CODE_CANCEL: u32 = 0x8;
+/// `STREAM_CLOSED` code.
+const CODE_STREAM_CLOSED: u32 = 0x5;
+/// `COMPRESSION_ERROR` code.
+const CODE_COMPRESSION: u32 = 0x9;
 
 /// Largest legal stream identifier.
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
@@ -140,8 +161,8 @@ impl Default for H2Cfg {
 
 /// Event delivered to one stream.
 pub(crate) enum H2Event {
-  /// Final response headers.
-  Head(Vec<(String, String)>),
+  /// Final response `:status` pseudo-header.
+  Head(u16),
   /// A body chunk together with the wire bytes it occupied.
   Data(LocalBuf, usize),
   /// End of the stream with the gRPC status from the trailers.
@@ -203,14 +224,15 @@ impl H2Shared {
     self.push_chunk(frame);
   }
 
-  /// Encodes a request head and returns its `HEADERS` frame.
+  /// Encodes a request head, splitting it into `HEADERS` and `CONTINUATION`
+  /// frames when it exceeds the peer's maximum frame size.
   fn encode_head(
     &self,
     id: u32,
     path: &str,
     extra_li: &[(&str, &str)],
     end_stream: bool,
-  ) -> LocalBuf {
+  ) -> Vec<LocalBuf> {
     let mut block = LocalBufMut::with_shared_cap(256 + path.len());
     {
       let mut enc = self.enc.borrow_mut();
@@ -237,8 +259,34 @@ impl H2Shared {
         enc.encode_header(&mut block, name, val);
       }
     }
-    let flag = FLAG_END_HEADERS | if end_stream { FLAG_END_STREAM } else { 0 };
-    frame_buf(FRAME_HEADERS, flag, id, block.as_slice())
+    let peer_max_frame = self.state.borrow().peer_max_frame.max(1);
+    let raw = block.as_slice();
+    let mut frame_li = Vec::with_capacity(raw.len() / peer_max_frame + 1);
+    let mut off = 0usize;
+    while off < raw.len() {
+      let end = (off + peer_max_frame).min(raw.len());
+      let last = end == raw.len();
+      let (kind, flag) = if off == 0 {
+        let mut flag = if end_stream { FLAG_END_STREAM } else { 0 };
+        if last {
+          flag |= FLAG_END_HEADER;
+        }
+        (FRAME_HEADER, flag)
+      } else {
+        (FRAME_CONTINUATION, if last { FLAG_END_HEADER } else { 0 })
+      };
+      frame_li.push(frame_buf(kind, flag, id, &raw[off..end]));
+      off = end;
+    }
+    if raw.is_empty() {
+      frame_li.push(frame_buf(
+        FRAME_HEADER,
+        FLAG_END_HEADER | if end_stream { FLAG_END_STREAM } else { 0 },
+        id,
+        &[],
+      ));
+    }
+    frame_li
   }
 
   /// Sends `body` as `DATA` frames, splitting by frame size and both windows.
@@ -303,7 +351,7 @@ impl H2Shared {
       self.push_chunk(body.slice(off..off + allowed));
       off += allowed;
       sent.set(off);
-      if flag != 0 {
+      if last {
         return Ok(());
       }
     }
@@ -324,16 +372,14 @@ impl H2Shared {
   fn open(&self) -> Result<u32, GrpcError> {
     let mut st = self.state.borrow_mut();
     if st.closed || st.goaway {
-      return Err(GrpcError::Protocol(
-        "connection is not accepting new streams",
-      ));
+      return Err(GrpcError::Closed);
     }
     let id = st.next_id;
     if id > MAX_STREAM_ID {
-      return Err(GrpcError::Protocol("stream identifier space exhausted"));
+      return Err(GrpcError::Closed);
     }
-    if st.stream_map.len() as u32 >= st.peer_max_stream {
-      return Err(GrpcError::Protocol("peer concurrent stream limit reached"));
+    if st.stream_map.len() >= st.peer_max_stream as usize {
+      return Err(GrpcError::Unavailable);
     }
     st.next_id = id + 2;
     let send_win = i64::from(st.peer_initial_win);
@@ -378,13 +424,20 @@ impl H2Shared {
       &event,
       H2Event::End(_) | H2Event::Reset(_) | H2Event::Closed
     );
-    let mut st = self.state.borrow_mut();
-    if let Some(slot) = st.stream_map.get_mut(&id) {
-      slot.event_li.push_back(event);
-      if terminal {
-        slot.ended = true;
+    {
+      let mut st = self.state.borrow_mut();
+      if let Some(slot) = st.stream_map.get_mut(&id) {
+        slot.event_li.push_back(event);
+        if terminal {
+          slot.ended = true;
+        }
+        slot.notify.notify_one();
       }
-      slot.notify.notify_one();
+    }
+    if terminal {
+      // A sender suspended on a zero flow-control window must observe that the
+      // stream reached a terminal state instead of waiting forever.
+      self.send_notify.notify_waiter_li();
     }
   }
 
@@ -429,23 +482,19 @@ impl H2Shared {
     }
   }
 
-  /// Refunds consumed DATA bytes to the connection and its stream.
+  /// Refunds consumed DATA bytes to one stream.
+  ///
+  /// Connection-level credit is granted as soon as a frame arrives in the read
+  /// pump, so a slow consumer cannot stall every other stream multiplexed on
+  /// the same connection.
   fn credit(&self, id: u32, wire: usize) {
     if wire == 0 {
       return;
     }
-    let mut conn_inc = None;
     let mut stream_inc = None;
     {
       let mut st = self.state.borrow_mut();
       let half = ((st.initial_win / 2) as usize).max(1);
-      st.conn_recv_credit += wire;
-      if st.conn_recv_credit >= half {
-        let inc = st.conn_recv_credit;
-        st.conn_recv_credit = 0;
-        st.conn_recv_win += inc as i64;
-        conn_inc = Some(inc);
-      }
       if let Some(slot) = st.stream_map.get_mut(&id)
         && !slot.ended
       {
@@ -458,50 +507,36 @@ impl H2Shared {
         }
       }
     }
-    if let Some(inc) = conn_inc {
-      self.push_frame(window_frame(0, inc));
-    }
     if let Some(inc) = stream_inc {
       self.push_frame(window_frame(id, inc));
     }
   }
 
-  /// Removes a stream slot, refunds undelivered bytes and wakes its reader.
+  /// Removes a stream slot and wakes both halves of the stream.
   ///
   /// Returns whether a slot existed. The wake happens after the state borrow
   /// is released, so a parked `GrpcReceiver` re-checks the map and observes
-  /// `GrpcError::Closed` instead of waiting forever.
+  /// `GrpcError::Closed` instead of waiting forever, and a sender suspended on
+  /// the flow-control window observes the missing slot on its next probe.
   fn remove(&self, id: u32) -> bool {
-    let (slot, refund) = {
-      let mut st = self.state.borrow_mut();
-      let slot = st.stream_map.remove(&id);
-      let mut refund = 0usize;
-      if let Some(slot) = &slot {
-        for event in &slot.event_li {
-          if let H2Event::Data(_, wire) = event {
-            refund += *wire;
-          }
-        }
-      }
-      st.conn_recv_credit += refund;
-      (slot, refund)
-    };
+    let slot = self.state.borrow_mut().stream_map.remove(&id);
     if let Some(slot) = &slot {
       slot.notify.notify_waiter_li();
     }
-    if refund > 0 {
-      self.flush_conn_credit();
-    }
+    self.send_notify.notify_waiter_li();
     slot.is_some()
   }
 
   /// Flushes accumulated connection credit once it is non-zero.
+  ///
+  /// The connection window is refilled on frame arrival, so the bookkeeping
+  /// value stays at the advertised size and only the peer-facing
+  /// `WINDOW_UPDATE` is emitted here.
   fn flush_conn_credit(&self) {
     let inc = {
       let mut st = self.state.borrow_mut();
       let inc = st.conn_recv_credit;
       st.conn_recv_credit = 0;
-      st.conn_recv_win += inc as i64;
       inc
     };
     if inc > 0 {
@@ -549,6 +584,22 @@ impl H2Shared {
       st.conn_send_win = next;
     } else if let Some(slot) = st.stream_map.get_mut(&id) {
       let next = slot.send_win + i64::from(inc);
+      if next > MAX_WINDOW {
+        return Err(CODE_FLOW);
+      }
+      slot.send_win = next;
+    }
+    self.send_notify.notify_waiter_li();
+    Ok(())
+  }
+
+  /// Applies a peer `SETTINGS_INITIAL_WINDOW_SIZE` to every open stream.
+  fn on_initial_window(&self, val: u32) -> Result<(), u32> {
+    let mut st = self.state.borrow_mut();
+    let delta = i64::from(val) - i64::from(st.peer_initial_win);
+    st.peer_initial_win = val;
+    for slot in st.stream_map.values_mut() {
+      let next = slot.send_win + delta;
       if next > MAX_WINDOW {
         return Err(CODE_FLOW);
       }
@@ -626,6 +677,7 @@ impl GrpcStream {
       id: self.id,
       ended: false,
       cancelled,
+      wire: WireEncoding::Identity,
       pending: LocalBufMut::new(),
       scratch: Vec::new(),
     };
@@ -710,14 +762,10 @@ impl GrpcSender {
       return Ok(());
     }
     let sent = Cell::new(0);
-    let res = self
+    self
       .shared
       .send_data(self.id, LocalBuf::new(), true, &sent)
-      .await;
-    if res.is_ok() {
-      self.cancelled.set(true);
-    }
-    res
+      .await
   }
 
   /// Stream identifier.
@@ -729,6 +777,10 @@ impl GrpcSender {
 
 impl Drop for GrpcSender {
   fn drop(&mut self) {
+    // A half-closed request direction keeps the stream alive for its receiver.
+    if self.ended.get() {
+      return;
+    }
     if !self.cancelled.replace(true) {
       self.shared.cancel(self.id, CODE_CANCEL);
       self.shared.remove(self.id);
@@ -742,6 +794,7 @@ pub struct GrpcReceiver {
   id: u32,
   ended: bool,
   cancelled: Rc<Cell<bool>>,
+  wire: WireEncoding,
   pending: LocalBufMut,
   scratch: Vec<u8>,
 }
@@ -751,7 +804,10 @@ impl GrpcReceiver {
   pub async fn recv_status(&mut self) -> Result<GrpcStatus, GrpcError> {
     loop {
       match self.recv_event().await? {
-        H2Event::Head(field_li) => check_http_status(&field_li)?,
+        H2Event::Head(status) => {
+          check_http_status(status)?;
+          self.wire = self.shared.wire_encoding(self.id);
+        }
         H2Event::Data(..) => {}
         H2Event::End(Some(status)) => return Ok(status),
         H2Event::End(None) => {
@@ -771,10 +827,11 @@ impl GrpcReceiver {
     &mut self.pending
   }
 
-  /// Declared `grpc-encoding` of the response stream.
+  /// Declared `grpc-encoding` of the response stream, cached when the head
+  /// arrives so decoding one message costs no extra borrow or map lookup.
   #[inline]
   pub(crate) fn wire_encoding(&self) -> WireEncoding {
-    self.shared.wire_encoding(self.id)
+    self.wire
   }
 
   /// Hard cap of one decompressed response frame.
@@ -792,13 +849,14 @@ impl GrpcReceiver {
   /// Waits for the next body chunk or the end of the stream.
   pub(crate) async fn recv_event(&mut self) -> Result<H2Event, GrpcError> {
     let event = self.shared.next_event(self.id).await?;
-    if matches!(
-      &event,
-      H2Event::End(_) | H2Event::Reset(_) | H2Event::Closed
-    ) {
-      self.ended = true;
-      self.cancelled.set(true);
-      self.shared.remove(self.id);
+    match &event {
+      H2Event::Head(_) => self.wire = self.shared.wire_encoding(self.id),
+      H2Event::End(_) | H2Event::Reset(_) | H2Event::Closed => {
+        self.ended = true;
+        self.cancelled.set(true);
+        self.shared.remove(self.id);
+      }
+      H2Event::Data(..) => {}
     }
     Ok(event)
   }
@@ -806,7 +864,9 @@ impl GrpcReceiver {
 
 impl Drop for GrpcReceiver {
   fn drop(&mut self) {
-    if !self.cancelled.replace(true) {
+    // A receiver dropped before the remote END_STREAM cancels the call even
+    // when the local request direction was already half-closed.
+    if !self.ended && !self.cancelled.replace(true) {
       self.shared.cancel(self.id, CODE_CANCEL);
     }
     self.shared.remove(self.id);
@@ -853,7 +913,7 @@ impl H2CoreConn {
         peer_initial_win: 65_535,
         peer_max_frame: MIN_PEER_FRAME,
         conn_send_win: 65_535,
-        conn_recv_win: i64::from(cfg.initial_window.max(65_535)),
+        conn_recv_win: i64::from(conn_initial_win(cfg)),
         conn_recv_credit: 0,
         initial_win: cfg.initial_window,
       }),
@@ -885,8 +945,9 @@ impl H2CoreConn {
   /// Opens a new stream and queues its request head.
   pub fn open(&self, path: &str, extra_li: &[(&str, &str)]) -> Result<GrpcStream, GrpcError> {
     let id = self.shared.open()?;
-    let head = self.shared.encode_head(id, path, extra_li, false);
-    self.shared.push_frame(head);
+    for frame in self.shared.encode_head(id, path, extra_li, false) {
+      self.shared.push_frame(frame);
+    }
     Ok(GrpcStream {
       shared: Rc::clone(&self.shared),
       id,
@@ -945,18 +1006,30 @@ impl Drop for H2CoreConn {
 }
 
 /// Builds one complete frame.
+///
+/// Frames that fit a [`LocalBuf`] inline payload stay on the stack, which keeps
+/// the 9-byte DATA header and the small control frames allocation free.
 fn frame_buf(kind: u8, flag: u8, id: u32, payload: &[u8]) -> LocalBuf {
-  let mut dst = LocalBufMut::with_shared_cap(FRAME_HEAD_LEN + payload.len());
-  put_frame_head(&mut dst, payload.len(), kind, flag, id);
-  dst.put_slice(payload);
-  dst.freeze()
+  let total = FRAME_HEAD_LEN + payload.len();
+  debug_assert!(payload.len() <= MAX_FRAME_LEN);
+  if total <= LocalBuf::INLINE_CAP {
+    let mut inline = [0u8; LocalBuf::INLINE_CAP];
+    fill_frame_head(&mut inline, payload.len(), kind, flag, id);
+    inline[FRAME_HEAD_LEN..total].copy_from_slice(payload);
+    LocalBuf::copy_from_slice(&inline[..total])
+  } else {
+    let mut dst = LocalBufMut::with_shared_cap(total);
+    put_frame_head(&mut dst, payload.len(), kind, flag, id);
+    dst.put_slice(payload);
+    dst.freeze()
+  }
 }
 
 /// Builds a frame header whose payload is queued separately.
 fn data_head(len: usize, flag: u8, id: u32) -> LocalBuf {
-  let mut dst = LocalBufMut::with_shared_cap(FRAME_HEAD_LEN);
-  put_frame_head(&mut dst, len, FRAME_DATA, flag, id);
-  dst.freeze()
+  let mut inline = [0u8; FRAME_HEAD_LEN];
+  fill_frame_head(&mut inline, len, FRAME_DATA, flag, id);
+  LocalBuf::copy_from_slice(&inline)
 }
 
 /// Builds a `WINDOW_UPDATE` frame.
@@ -977,22 +1050,29 @@ fn goaway_payload(last_id: u32, code: u32) -> [u8; 8] {
   out
 }
 
-/// Appends a nine-byte frame header.
-fn put_frame_head(dst: &mut LocalBufMut, len: usize, kind: u8, flag: u8, id: u32) {
-  let mut head = [0u8; FRAME_HEAD_LEN];
+/// Writes a nine-byte frame header into `head`.
+fn fill_frame_head(head: &mut [u8], len: usize, kind: u8, flag: u8, id: u32) {
+  debug_assert!(head.len() >= FRAME_HEAD_LEN);
+  debug_assert!(len <= MAX_FRAME_LEN);
   head[0] = (len >> 16) as u8;
   head[1] = (len >> 8) as u8;
   head[2] = len as u8;
   head[3] = kind;
   head[4] = flag;
-  head[5..].copy_from_slice(&(id & MAX_STREAM_ID).to_be_bytes());
+  head[5..FRAME_HEAD_LEN].copy_from_slice(&(id & MAX_STREAM_ID).to_be_bytes());
+}
+
+/// Appends a nine-byte frame header.
+fn put_frame_head(dst: &mut LocalBufMut, len: usize, kind: u8, flag: u8, id: u32) {
+  let mut head = [0u8; FRAME_HEAD_LEN];
+  fill_frame_head(&mut head, len, kind, flag, id);
   dst.put_slice(&head);
 }
 
 /// Builds a `SETTINGS` frame.
-fn settings_frame(pair_li: &[(u16, u32)]) -> LocalBuf {
+fn setting_frame(pair_li: &[(u16, u32)]) -> LocalBuf {
   let mut dst = LocalBufMut::with_shared_cap(FRAME_HEAD_LEN + pair_li.len() * 6);
-  put_frame_head(&mut dst, pair_li.len() * 6, FRAME_SETTINGS, 0, 0);
+  put_frame_head(&mut dst, pair_li.len() * 6, FRAME_SETTING, 0, 0);
   for &(key, val) in pair_li {
     dst.put_slice(&key.to_be_bytes());
     dst.put_slice(&val.to_be_bytes());
@@ -1001,11 +1081,11 @@ fn settings_frame(pair_li: &[(u16, u32)]) -> LocalBuf {
 }
 
 /// Drains up to one write batch from the outbound queue.
-fn take_batch(shared: &H2Shared) -> Vec<LocalBuf> {
+fn take_batch(shared: &H2Shared, mut batch: Vec<LocalBuf>) -> Vec<LocalBuf> {
   let mut queue = shared.out.borrow_mut();
-  let mut batch = Vec::with_capacity(queue.len().min(WRITE_BATCH_CNT));
+  batch.clear();
   let mut byte_cnt = 0usize;
-  while batch.len() < WRITE_BATCH_CNT && byte_cnt < WRITE_BATCH_BYTES {
+  while batch.len() < WRITE_BATCH_CNT && byte_cnt < WRITE_BATCH_BYTE_CNT {
     let Some(chunk) = queue.pop_front() else {
       break;
     };
@@ -1020,15 +1100,14 @@ async fn write_pump<Tx: AsyncWriteRent>(mut tx: Tx, shared: Rc<H2Shared>, cfg: H
   let mut preface = LocalBufMut::with_shared_cap(256);
   preface.put_slice(PREFACE);
   preface.put_slice(
-    settings_frame(&[
+    setting_frame(&[
       (SETTING_HEADER_TABLE, 0),
       (SETTING_ENABLE_PUSH, 0),
       (SETTING_INITIAL_WINDOW, cfg.initial_window),
     ])
     .as_slice(),
   );
-  let inc = cfg
-    .initial_window
+  let inc = conn_initial_win(cfg)
     .saturating_sub(65_535)
     .min(MAX_WINDOW_INC) as usize;
   if inc > 0 {
@@ -1039,20 +1118,23 @@ async fn write_pump<Tx: AsyncWriteRent>(mut tx: Tx, shared: Rc<H2Shared>, cfg: H
     shared.fail_all();
     return;
   }
+  let mut spare = Vec::new();
   loop {
-    let batch = take_batch(&shared);
+    let batch = take_batch(&shared, mem::take(&mut spare));
     if batch.is_empty() {
+      spare = batch;
       if !shared.live.get() {
         break;
       }
       shared.write_notify.notified().await;
       continue;
     }
-    let (res, _accepted, _batch) = tx.write_vec_all(batch).await;
+    let (res, _accepted, back) = tx.write_vec_all(batch).await;
     if res.is_err() {
       shared.fail_all();
       return;
     }
+    spare = back;
   }
   let _ = tx.flush().await;
 }
@@ -1145,7 +1227,7 @@ async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>, cfg: H2C
       return;
     }
     match frame.kind {
-      FRAME_SETTINGS => {
+      FRAME_SETTING => {
         if frame.id != 0 {
           shared.fail_with(CODE_PROTOCOL);
           return;
@@ -1170,7 +1252,7 @@ async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>, cfg: H2C
           pos += 6;
           match key {
             SETTING_HEADER_TABLE => shared.enc.borrow_mut().set_max_size(val as usize),
-            SETTING_MAX_STREAM => {
+            SETTING_MAX_CONCURRENT_STREAM => {
               shared.state.borrow_mut().peer_max_stream = val;
             }
             SETTING_ENABLE_PUSH if val != 0 => fail = Some(CODE_PROTOCOL),
@@ -1195,7 +1277,7 @@ async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>, cfg: H2C
           shared.fail_with(code);
           return;
         }
-        shared.push_frame(frame_buf(FRAME_SETTINGS, FLAG_ACK, 0, &[]));
+        shared.push_frame(frame_buf(FRAME_SETTING, FLAG_ACK, 0, &[]));
       }
       FRAME_PING => {
         if frame.id != 0 || frame.payload.len() != 8 {
@@ -1217,6 +1299,16 @@ async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>, cfg: H2C
         }
         let raw = frame.payload.as_slice();
         let inc = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) & MAX_STREAM_ID;
+        if frame.id != 0 {
+          let idle = {
+            let st = shared.state.borrow();
+            frame.id >= st.next_id || frame.id % 2 == 0
+          };
+          if idle {
+            shared.fail_with(CODE_PROTOCOL);
+            return;
+          }
+        }
         if inc == 0 {
           if frame.id == 0 {
             shared.fail_with(CODE_PROTOCOL);
@@ -1292,57 +1384,103 @@ async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>, cfg: H2C
         }
       }
       FRAME_DATA => {
-        if frame.id == 0 {
+        let id = frame.id;
+        if id == 0 {
           shared.fail_with(CODE_PROTOCOL);
           return;
         }
-        let body = match data_body(&frame) {
+        let idle = {
+          let st = shared.state.borrow();
+          id >= st.next_id || id % 2 == 0
+        };
+        if idle {
+          shared.fail_with(CODE_PROTOCOL);
+          return;
+        }
+        let wire = frame.payload.len();
+        let end = frame.flag & FLAG_END_STREAM != 0;
+        let body = match data_body(frame) {
           Ok(body) => body,
           Err(code) => {
             shared.fail_with(code);
             return;
           }
         };
-        let wire = frame.payload.len();
-        let end = frame.flag & FLAG_END_STREAM != 0;
-        let mut fail = None;
-        let mut dropped = 0usize;
-        {
+        let mut reset = None;
+        let mut ended = false;
+        let mut conn_over = false;
+        let flush = {
           let mut st = shared.state.borrow_mut();
+          // Refill the connection window on arrival so one stalled stream
+          // cannot starve every other stream multiplexed on the connection.
           st.conn_recv_win -= wire as i64;
           if st.conn_recv_win < 0 {
-            fail = Some(CODE_FLOW);
-          } else if let Some(slot) = st.stream_map.get_mut(&frame.id) {
-            slot.recv_win -= wire as i64;
-            if slot.recv_win < 0 {
-              fail = Some(CODE_FLOW);
-            } else {
-              slot.event_li.push_back(H2Event::Data(body, wire));
-              if end {
-                slot.event_li.push_back(H2Event::End(None));
-                slot.ended = true;
-              }
-              slot.notify.notify_one();
-            }
+            conn_over = true;
           } else {
-            dropped = wire;
+            st.conn_recv_win += wire as i64;
+            st.conn_recv_credit += wire;
           }
-          if dropped > 0 {
-            st.conn_recv_credit += dropped;
+          let half = ((st.initial_win / 2) as usize).max(1);
+          let flush = st.conn_recv_credit >= half;
+          if let Some(slot) = st.stream_map.get_mut(&id) {
+            if slot.ended {
+              reset = Some(CODE_STREAM_CLOSED);
+            } else {
+              slot.recv_win -= wire as i64;
+              if slot.recv_win < 0 {
+                reset = Some(CODE_FLOW);
+              } else {
+                slot.event_li.push_back(H2Event::Data(body, wire));
+                if end {
+                  slot.event_li.push_back(H2Event::End(None));
+                  slot.ended = true;
+                  ended = true;
+                }
+                slot.notify.notify_one();
+              }
+            }
           }
-        }
-        if let Some(code) = fail {
-          shared.fail_with(code);
+          flush
+        };
+        if conn_over {
+          shared.fail_with(CODE_FLOW);
           return;
         }
-        if dropped > 0 {
+        if flush {
           shared.flush_conn_credit();
         }
+        if let Some(code) = reset {
+          // A stream-level flow-control error only resets that stream; the
+          // connection stays usable for every other multiplexed call.
+          shared.cancel(id, code);
+          shared.push_event(id, H2Event::Reset(code));
+        } else if ended {
+          shared.send_notify.notify_waiter_li();
+        }
       }
-      FRAME_HEADERS => {
+      FRAME_HEADER => {
         if frame.id == 0 {
           shared.fail_with(CODE_PROTOCOL);
           return;
+        }
+        let idle = {
+          let st = shared.state.borrow();
+          frame.id >= st.next_id || frame.id % 2 == 0
+        };
+        if idle {
+          shared.fail_with(CODE_PROTOCOL);
+          return;
+        }
+        let ended = shared
+          .state
+          .borrow()
+          .stream_map
+          .get(&frame.id)
+          .is_none_or(|slot| slot.ended);
+        if ended {
+          shared.cancel(frame.id, CODE_STREAM_CLOSED);
+          shared.push_event(frame.id, H2Event::Reset(CODE_STREAM_CLOSED));
+          continue;
         }
         let block = match strip_head_padding(&frame) {
           Ok(block) => block,
@@ -1352,18 +1490,9 @@ async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>, cfg: H2C
           }
         };
         let end_stream = frame.flag & FLAG_END_STREAM != 0;
-        if frame.flag & FLAG_END_HEADERS != 0 {
-          if finish_head(
-            &shared,
-            &mut decoder,
-            cfg,
-            frame.id,
-            block.as_slice(),
-            end_stream,
-          )
-          .is_err()
-          {
-            shared.fail_with(CODE_PROTOCOL);
+        if frame.flag & FLAG_END_HEADER != 0 {
+          if let Err(code) = finish_head(&shared, &mut decoder, cfg, frame.id, &block, end_stream) {
+            shared.fail_with(code);
             return;
           }
         } else {
@@ -1371,7 +1500,7 @@ async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>, cfg: H2C
             shared.fail_with(CODE_PROTOCOL);
             return;
           }
-          let mut acc = LocalBufMut::with_shared_cap(cfg.max_header_block);
+          let mut acc = LocalBufMut::with_shared_cap(block.len().max(1));
           acc.put_slice(block.as_slice());
           pending_head = Some((frame.id, acc, end_stream, 1));
         }
@@ -1389,9 +1518,10 @@ async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>, cfg: H2C
           return;
         }
         acc.put_slice(frame.payload.as_slice());
-        if frame.flag & FLAG_END_HEADERS != 0 {
-          if finish_head(&shared, &mut decoder, cfg, id, acc.as_slice(), end_stream).is_err() {
-            shared.fail_with(CODE_PROTOCOL);
+        if frame.flag & FLAG_END_HEADER != 0 {
+          let block = acc.freeze();
+          if let Err(code) = finish_head(&shared, &mut decoder, cfg, id, &block, end_stream) {
+            shared.fail_with(code);
             return;
           }
         } else {
@@ -1408,9 +1538,9 @@ async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>, cfg: H2C
 }
 
 /// Payload bytes after padding, or the connection error code.
-fn data_body(frame: &Frame) -> Result<LocalBuf, u32> {
+fn data_body(frame: Frame) -> Result<LocalBuf, u32> {
   if frame.flag & FLAG_PADDED == 0 {
-    return Ok(frame.payload.clone());
+    return Ok(frame.payload);
   }
   let raw = frame.payload.as_slice();
   let Some(&pad) = raw.first() else {
@@ -1449,11 +1579,23 @@ fn strip_head_padding(frame: &Frame) -> Result<LocalBuf, u32> {
 }
 
 /// Header names that HTTP/2 forbids on the wire.
-fn is_forbidden_header(name: &str) -> bool {
+fn is_forbidden_header(name: &[u8]) -> bool {
   matches!(
     name,
-    "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+    b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade"
   )
+}
+
+/// Parses a three-digit `:status` value.
+fn parse_status(val: &[u8]) -> Option<u16> {
+  if val.len() != 3 || !val.iter().all(u8::is_ascii_digit) {
+    return None;
+  }
+  let mut out = 0u16;
+  for digit in val {
+    out = out * 10 + u16::from(*digit - b'0');
+  }
+  Some(out)
 }
 
 /// Combines the gRPC status fields decoded from one block.
@@ -1472,54 +1614,64 @@ fn combine_status(code: Option<i32>, message: Option<String>) -> Option<GrpcStat
 }
 
 /// Decodes one complete header block and routes it to its stream.
+///
+/// The block is decoded in place from its [`LocalBuf`], and only the payload
+/// values that matter (`grpc-message`) allocate.
 fn finish_head(
   shared: &H2Shared,
   decoder: &mut HpackDecoder,
   cfg: H2Cfg,
   id: u32,
-  block: &[u8],
+  block: &LocalBuf,
   end_stream: bool,
-) -> Result<(), ()> {
+) -> Result<(), u32> {
   let field_li = decoder
-    .decode(block, cfg.max_header_block)
-    .map_err(|_| ())?;
+    .decode_buf(block, cfg.max_header_block)
+    .map_err(|_| CODE_COMPRESSION)?;
   let trailing = shared.head_seen(id);
   let mut grpc_status: Option<i32> = None;
   let mut grpc_message: Option<String> = None;
-  let mut status_code: Option<String> = None;
+  let mut status_code: Option<u16> = None;
   let mut wire = WireEncoding::Identity;
-  let mut head_li = Vec::with_capacity(field_li.len());
   for field in field_li {
-    let name = String::from_utf8_lossy(field.name.as_slice()).into_owned();
-    let val = String::from_utf8_lossy(field.val.as_slice()).into_owned();
-    if is_forbidden_header(&name) {
-      return Err(());
+    let name = field.name.as_slice();
+    if name.is_empty() || is_forbidden_header(name) {
+      return Err(CODE_PROTOCOL);
     }
-    match name.as_str() {
-      "grpc-status" => grpc_status = val.parse::<i32>().ok(),
-      "grpc-message" => grpc_message = Some(percent_decode(&val)),
-      "grpc-encoding" if !trailing => wire = WireEncoding::from_header(&val),
-      ":status" => status_code = Some(val.clone()),
-      name if name.starts_with(':') && trailing => {
-        return Err(());
+    if name.starts_with(b":") {
+      if trailing {
+        return Err(CODE_PROTOCOL);
+      }
+      if name == b":status" {
+        status_code = parse_status(field.val.as_slice());
+      }
+      continue;
+    }
+    match name {
+      b"grpc-status" => {
+        grpc_status = str::from_utf8(field.val.as_slice())
+          .ok()
+          .and_then(|val| val.parse::<i32>().ok());
+      }
+      b"grpc-message" => grpc_message = Some(percent_decode(field.val.as_slice())),
+      b"grpc-encoding" if !trailing => {
+        wire = str::from_utf8(field.val.as_slice())
+          .map_or(WireEncoding::Unsupported, WireEncoding::from_header);
       }
       _ => {}
     }
-    head_li.push((name, val));
   }
   if trailing {
-    if !end_stream || head_li.iter().any(|(name, _)| name.starts_with(':')) {
-      return Err(());
+    if !end_stream {
+      return Err(CODE_PROTOCOL);
     }
     shared.push_event(id, H2Event::End(combine_status(grpc_status, grpc_message)));
     return Ok(());
   }
-  if let Some(code) = status_code.as_deref()
-    && code.len() == 3
-    && code.starts_with('1')
-  {
+  let http_status = status_code.ok_or(CODE_PROTOCOL)?;
+  if (100..200).contains(&http_status) {
     if end_stream {
-      return Err(());
+      return Err(CODE_PROTOCOL);
     }
     return Ok(());
   }
@@ -1530,10 +1682,10 @@ fn finish_head(
       code: STATUS_UNKNOWN,
       message: String::from("missing grpc-status"),
     }));
-    shared.push_event(id, H2Event::Head(head_li));
+    shared.push_event(id, H2Event::Head(http_status));
     shared.push_event(id, H2Event::End(status));
   } else {
-    shared.push_event(id, H2Event::Head(head_li));
+    shared.push_event(id, H2Event::Head(http_status));
   }
   Ok(())
 }
@@ -1555,8 +1707,7 @@ pub(crate) fn reset_error(code: u32) -> GrpcError {
 }
 
 /// Decodes percent escapes used by `grpc-message`.
-fn percent_decode(src: &str) -> String {
-  let raw = src.as_bytes();
+fn percent_decode(raw: &[u8]) -> String {
   let mut out = Vec::with_capacity(raw.len());
   let mut pos = 0;
   while pos < raw.len() {
@@ -1582,23 +1733,5 @@ fn hex_val(byte: u8) -> Option<u8> {
     b'a'..=b'f' => Some(byte - b'a' + 10),
     b'A'..=b'F' => Some(byte - b'A' + 10),
     _ => None,
-  }
-}
-
-impl H2Shared {
-  /// Applies a peer `SETTINGS_INITIAL_WINDOW_SIZE` to every open stream.
-  fn on_initial_window(&self, val: u32) -> Result<(), u32> {
-    let mut st = self.state.borrow_mut();
-    let delta = i64::from(val) - i64::from(st.peer_initial_win);
-    st.peer_initial_win = val;
-    for slot in st.stream_map.values_mut() {
-      let next = slot.send_win + delta;
-      if next > MAX_WINDOW {
-        return Err(CODE_FLOW);
-      }
-      slot.send_win = next;
-    }
-    self.send_notify.notify_waiter_li();
-    Ok(())
   }
 }

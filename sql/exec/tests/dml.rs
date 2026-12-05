@@ -802,10 +802,10 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
     assert_eq!(analyze.req_type(), 104);
     assert!(analyze.not_fill_cache());
     let request = analyze.last_request().ok_or("missing request")?;
-    assert!(request.start_ts > 0);
+    assert!(request.start_ts_fallback > 0);
     assert_eq!(request.tp, 1);
     let col_req = request.col_req.as_ref().ok_or("missing column request")?;
-    assert_eq!(col_req.column_id_li, vec![2]);
+    assert_eq!(col_req.primary_column_id_li, vec![2]);
     assert_eq!(col_req.sample_size, 100);
     let resp = analyze.last_resp().ok_or("missing response")?;
     assert_eq!(resp.row_cnt, 3);

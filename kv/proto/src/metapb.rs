@@ -1,8 +1,6 @@
 //! Cluster metadata mirrored from `metapb.proto` of kvproto
 //! `08fddd37b0f5526219ac9730c51d4689cf3b6d33`.
 
-use std::string::String;
-
 use prost::Message;
 
 /// Lifecycle state of a store.

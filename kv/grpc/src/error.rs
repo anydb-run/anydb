@@ -37,9 +37,6 @@ pub enum GrpcError {
   /// Response could not be decoded.
   #[error(transparent)]
   Decode(#[from] DecodeError),
-  /// HPACK block could not be encoded or decoded.
-  #[error("hpack: {0}")]
-  Hpack(String),
   /// Peer violated the HTTP/2 or gRPC framing.
   #[error("protocol: {0}")]
   Protocol(&'static str),

@@ -340,7 +340,7 @@ fn retried_store_batch_attempt_is_not_double_counted() {
 #[test]
 fn assertion_failed_maps_to_conflict() {
   let error = kvrpcpb::KeyError {
-    assertion_failed: Some(kvrpcpb::AssertionFailed::default()),
+    assertion_failed: Some(Box::new(kvrpcpb::AssertionFailed::default())),
     ..Default::default()
   };
   assert!(matches!(TiKvClient::key_error(error), KvError::Conflict));

@@ -109,7 +109,8 @@ fn attempt_limit_reports_exhaustion() -> TestResult {
       },
     )
     .await;
-    assert!(matches!(out, Err(FlowError::RetryExhausted)));
+    // The last failure is returned unchanged so the caller keeps its root cause.
+    assert!(matches!(out, Err(FlowError::Closed)));
     assert_eq!(attempt.get(), 3);
     Ok::<(), FlowError>(())
   })?;
@@ -240,6 +241,83 @@ fn abort_cancels_the_backoff_sleep() -> TestResult {
 }
 
 #[test]
+fn zero_attempt_budget_never_calls_op() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = AbortSource::new();
+    let token = source.token();
+    let attempt = Cell::new(0u32);
+    let out = run_with_retry(
+      cfg(1, 2, 0),
+      TimeoutBudget::empty(),
+      &token,
+      Instant::now,
+      || {
+        attempt.set(attempt.get() + 1);
+        async { Ok::<u32, RetryFailure>(1) }
+      },
+    )
+    .await;
+    assert!(matches!(out, Err(FlowError::RetryExhausted)));
+    assert_eq!(attempt.get(), 0);
+    Ok::<(), FlowError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn undetermined_result_is_returned_without_replay() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = AbortSource::new();
+    let token = source.token();
+    let attempt = Cell::new(0u32);
+    let out = run_with_retry(
+      cfg(1, 2, 8),
+      TimeoutBudget::empty(),
+      &token,
+      Instant::now,
+      || {
+        attempt.set(attempt.get() + 1);
+        async {
+          Err::<u32, _>(RetryFailure::new(
+            RetryClass::UndeterminedResult,
+            FlowError::Fatal("verify txn status"),
+          ))
+        }
+      },
+    )
+    .await;
+    match out {
+      Err(FlowError::Fatal(msg)) => assert_eq!(msg, "verify txn status"),
+      _ => return Err(io::Error::other("expected the undetermined write error").into()),
+    }
+    assert_eq!(attempt.get(), 1);
+    Ok::<(), FlowError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn jitter_spreads_retries_at_the_delay_ceiling() {
+  let backoff = RetryBackoff::new(RetryCfg {
+    base_delay: Duration::from_millis(100),
+    max_delay: Duration::from_millis(100),
+    max_attempt: 10,
+    jitter_pct: 50,
+  });
+  let mut seen_lower = false;
+  for _ in 0..64 {
+    let delay = backoff
+      .delay(RetryClass::StoreBusy, 8, None)
+      .expect("delay must exist");
+    assert!(delay <= Duration::from_millis(100));
+    seen_lower |= delay < Duration::from_millis(100);
+  }
+  assert!(seen_lower, "jitter must survive the max_delay ceiling");
+}
+
+#[test]
 fn server_is_busy_honors_the_reported_wait() {
   let backoff = RetryBackoff::new(cfg(1, 10_000, 10));
   assert_eq!(
@@ -272,31 +350,34 @@ fn retry_matrix_classifies_tikv9_recovery_classes() {
     RetryClass::DiskFull {
       allowed_on_almost_full: true,
     },
-    RetryClass::UndeterminedResult,
   ] {
     assert!(class.is_retryable(), "{class:?} must be retryable");
   }
   assert!(!RetryClass::Fatal.is_retryable());
+  // An undetermined write may already have committed; it is never replayed.
+  assert!(!RetryClass::UndeterminedResult.is_retryable());
   assert!(RetryClass::UndeterminedResult.needs_txn_status_check());
+  // A store that rejects almost-full writes must not burn the retry budget.
+  assert!(
+    !RetryClass::DiskFull {
+      allowed_on_almost_full: false
+    }
+    .is_retryable()
+  );
   assert!(!RetryClass::DataIsNotReady.needs_txn_status_check());
   assert!(RetryClass::DataIsNotReady.requires_leader());
   assert!(RetryClass::ReadIndexNotReady.requires_leader());
   assert!(!RetryClass::ServerIsBusy { backoff_ms: 1 }.requires_leader());
   let backoff = RetryBackoff::new(cfg(1, 1_000, 10));
-  assert!(
-    backoff
-      .delay(RetryClass::UndeterminedResult, 3, None)
-      .is_some()
-  );
-  assert!(
-    backoff
-      .delay(
-        RetryClass::DiskFull {
-          allowed_on_almost_full: false
-        },
-        3,
-        None
-      )
-      .is_some()
+  assert_eq!(backoff.delay(RetryClass::UndeterminedResult, 3, None), None);
+  assert_eq!(
+    backoff.delay(
+      RetryClass::DiskFull {
+        allowed_on_almost_full: false
+      },
+      3,
+      None
+    ),
+    None
   );
 }
