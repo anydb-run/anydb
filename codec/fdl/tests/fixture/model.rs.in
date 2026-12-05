@@ -85,7 +85,6 @@ impl<'a> ForyDecode<'a> for Status {
 }
 
 impl ForyTypeDef for Status {
-  const TYPE_ID: u32 = 100u32;
   fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       100u32,
@@ -157,7 +156,6 @@ impl<'a> ForyDecode<'a> for Address {
 }
 
 impl ForyTypeDef for Address {
-  const TYPE_ID: u32 = 101u32;
   fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       101u32,
@@ -325,7 +323,6 @@ impl<'a> ForyDecode<'a> for User {
 }
 
 impl ForyTypeDef for User {
-  const TYPE_ID: u32 = 200u32;
   fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       200u32,
@@ -422,7 +419,6 @@ pub mod user {
   }
 
   impl ForyTypeDef for Phone {
-    const TYPE_ID: u32 = 201u32;
     fn type_def() -> Result<TypeDef> {
       TypeDef::new(
         201u32,
@@ -505,7 +501,6 @@ impl<'a> ForyDecode<'a> for Shape {
 }
 
 impl ForyTypeDef for Shape {
-  const TYPE_ID: u32 = 102u32;
   fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       102u32,

@@ -242,23 +242,6 @@ fn read_meta_string(reader: &mut Reader<'_>) -> Result<String> {
     .map_err(|_| Error::Corrupt("type name is not valid UTF-8"))
 }
 
-/// Identity of a TypeDef inside one stream, keeping name-registered types apart.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TypeKey {
-  Id(u32),
-  Name(String),
-}
-
-impl TypeKey {
-  fn of(type_def: &TypeDef) -> Self {
-    if type_def.is_named() {
-      Self::Name(type_def.name.clone())
-    } else {
-      Self::Id(type_def.type_id)
-    }
-  }
-}
-
 /// Wire marker written before a struct value.
 fn struct_marker(type_def: &TypeDef) -> u8 {
   if type_def.is_named() {
@@ -271,16 +254,22 @@ fn struct_marker(type_def: &TypeDef) -> u8 {
 /// Streaming writer-side metadata table.
 #[derive(Debug, Default)]
 pub struct MetaWrite {
-  index_map: HashMap<TypeKey, u32>,
+  id_map: HashMap<u32, u32>,
+  name_map: HashMap<String, u32>,
   next: u32,
 }
 
 impl MetaWrite {
   /// Writes a struct type header, inlining the TypeDef on first use.
   pub fn write_type_info(&mut self, out: &mut Vec<u8>, type_def: &TypeDef) -> Result<()> {
-    let key = TypeKey::of(type_def);
     out.push(struct_marker(type_def));
-    if let Some(&index) = self.index_map.get(&key) {
+    let named = type_def.is_named();
+    let cached = if named {
+      self.name_map.get(type_def.name.as_str()).copied()
+    } else {
+      self.id_map.get(&type_def.type_id).copied()
+    };
+    if let Some(index) = cached {
       put_var_u32(out, (index << 1) | 1);
       return Ok(());
     }
@@ -289,7 +278,11 @@ impl MetaWrite {
       .next
       .checked_add(1)
       .ok_or(Error::Schema("metadata type index overflows"))?;
-    self.index_map.insert(key, index);
+    if named {
+      self.name_map.insert(type_def.name.clone(), index);
+    } else {
+      self.id_map.insert(type_def.type_id, index);
+    }
     put_var_u32(out, index << 1);
     type_def.encode_into(out)?;
     Ok(())

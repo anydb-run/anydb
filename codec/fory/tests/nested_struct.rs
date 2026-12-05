@@ -60,8 +60,6 @@ struct Leaf {
 }
 
 impl ForyTypeDef for Leaf {
-  const TYPE_ID: u32 = 201;
-
   fn type_def() -> Result<TypeDef> {
     Ok(leaf_schema())
   }
@@ -107,8 +105,6 @@ struct Mid {
 }
 
 impl ForyTypeDef for Mid {
-  const TYPE_ID: u32 = 202;
-
   fn type_def() -> Result<TypeDef> {
     Ok(mid_schema())
   }
@@ -156,8 +152,6 @@ struct Root {
 }
 
 impl ForyTypeDef for Root {
-  const TYPE_ID: u32 = 203;
-
   fn type_def() -> Result<TypeDef> {
     Ok(root_schema())
   }
