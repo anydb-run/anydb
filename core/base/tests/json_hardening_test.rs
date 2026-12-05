@@ -8,6 +8,41 @@ use anydb_base::{
 /// Leading byte of an indexed binary JSONB document.
 const JSONB_BIN_MAGIC: u8 = 0x01;
 
+/// Header fields of the indexed binary layout mirrored from the encoder.
+const KIND_SHIFT: u32 = 30;
+const TAG_SHIFT: u32 = 29;
+const KIND_ARRAY: u32 = 1;
+const KIND_SCALAR: u32 = 3;
+const TAG_INT64: u32 = 3;
+const TAG_CONTAINER: u32 = 6;
+
+/// Builds one scalar container block (`KIND_SCALAR | 1`) holding `value`.
+fn scalar_container_block(value: i64) -> Vec<u8> {
+  let mut block = Vec::with_capacity(16);
+  block.extend_from_slice(&((KIND_SCALAR << KIND_SHIFT) | 1).to_le_bytes());
+  block.extend_from_slice(&((TAG_INT64 << TAG_SHIFT) | 8).to_le_bytes());
+  block.extend_from_slice(&value.to_le_bytes());
+  block
+}
+
+/// Builds a root binary document whose only block is a scalar container.
+fn scalar_document(value: i64) -> Vec<u8> {
+  let mut raw = vec![JSONB_BIN_MAGIC];
+  raw.extend_from_slice(&scalar_container_block(value));
+  raw
+}
+
+/// Builds an array document whose sole element is a nested scalar container,
+/// a shape the encoder never emits.
+fn nested_scalar_array_doc(value: i64) -> Vec<u8> {
+  let block = scalar_container_block(value);
+  let mut raw = vec![JSONB_BIN_MAGIC];
+  raw.extend_from_slice(&((KIND_ARRAY << KIND_SHIFT) | 1).to_le_bytes());
+  raw.extend_from_slice(&((TAG_CONTAINER << TAG_SHIFT) | block.len() as u32).to_le_bytes());
+  raw.extend_from_slice(&block);
+  raw
+}
+
 /// Builds a single-scalar binary document carrying `payload` as a number tag.
 fn number_scalar_doc(payload: &[u8]) -> Vec<u8> {
   let mut raw = vec![JSONB_BIN_MAGIC];
@@ -31,6 +66,15 @@ fn number_scalar_requires_a_complete_json_token() {
       "{invalid:?}"
     );
   }
+}
+
+#[test]
+fn nested_container_rejects_scalar_wrapper() {
+  // The encoder inlines scalar documents into their parent, so a nested
+  // scalar container is malformed and must not validate.
+  assert!(JsonbRef::from_bytes(&nested_scalar_array_doc(7)).is_none());
+  // The same scalar header remains valid as the document root.
+  assert!(JsonbRef::from_bytes(&scalar_document(7)).is_some());
 }
 
 #[test]

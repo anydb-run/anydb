@@ -29,7 +29,9 @@ pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<usize
   let jentry_cnt = match kind_tag {
     KIND_ARRAY => count,
     KIND_OBJECT => count.checked_mul(2)?,
-    KIND_SCALAR if count == 1 => 1,
+    // A scalar wrapper is only meaningful as the document root; nested
+    // containers always hold arrays or objects.
+    KIND_SCALAR if depth == 0 && count == 1 => 1,
     _ => return None,
   };
   let table_end = 4_usize.checked_add(jentry_cnt.checked_mul(4)?)?;
