@@ -22,10 +22,13 @@ static RESERVED_DECL_SET: Set<&'static str> = phf_set! {
 };
 
 /// Module names reserved because the generated code imports a module of the
-/// same name.
+/// same name, or because a Rust primitive type lives in the same namespace and
+/// a child module must not shadow it.
 static RESERVED_MODULE_SET: Set<&'static str> = phf_set! {
   "type_id", "std", "core", "alloc", "anydb_fory", "anydb_fdl", "anydb_base", "uuid",
   "jiff", "sonic_rs",
+  "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16",
+  "u32", "u64", "u128", "usize", "f32", "f64",
 };
 
 /// Converts an identifier to PascalCase and prefixes a leading digit.

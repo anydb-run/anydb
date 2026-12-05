@@ -204,15 +204,26 @@ impl<'a> DecodeContext<'a> {
 }
 
 /// Checks that the wire TypeDef matches the statically declared one.
+///
+/// A definition that is registered by name on the wire carries `u32::MAX`
+/// instead of its numeric id, including a numeric definition that declares
+/// name-identified fields; those compare by name, every other definition
+/// compares by numeric id.
 fn validate_typedef(wire: &TypeDef, expected: &TypeDef) -> Result<()> {
-  if wire.type_id != expected.type_id {
+  if expected.is_named() {
+    if wire.type_id != u32::MAX {
+      return Err(Error::Corrupt(
+        "wire type id does not match the declared type",
+      ));
+    }
+    if wire.name != expected.name {
+      return Err(Error::Corrupt(
+        "wire type name does not match the declared type",
+      ));
+    }
+  } else if wire.type_id != expected.type_id {
     return Err(Error::Corrupt(
       "wire type id does not match the declared type",
-    ));
-  }
-  if wire.type_id == u32::MAX && wire.name != expected.name {
-    return Err(Error::Corrupt(
-      "wire type name does not match the declared type",
     ));
   }
   if wire.field_li.len() != expected.field_li.len() {

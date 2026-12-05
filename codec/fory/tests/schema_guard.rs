@@ -123,6 +123,27 @@ impl<'a> ForyDecode<'a> for NamedBeta {
   }
 }
 
+struct MixedNamed;
+
+impl ForyTypeDef for MixedNamed {
+  const TYPE_ID: u32 = 701;
+
+  fn type_def() -> Result<TypeDef> {
+    TypeDef::new(
+      701,
+      "Mixed",
+      vec![FieldDef::by_name("alpha", ForyType::I32, false)],
+    )
+  }
+}
+
+impl<'a> ForyDecode<'a> for MixedNamed {
+  fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
+    let _ = i32::decode(ctx)?;
+    Ok(Self)
+  }
+}
+
 #[test]
 fn nullable_mismatch_is_rejected() {
   let remote = TypeDef::new(
@@ -190,4 +211,12 @@ fn numeric_id_with_name_field_registers_by_name() {
   assert_eq!(decoded.type_id, u32::MAX);
   assert_eq!(decoded.name, "Mixed");
   assert_eq!(decoded.field_li[0].tag, -1);
+}
+
+#[test]
+fn numeric_definition_with_named_field_decodes() {
+  // The wire registers this definition by name because it declares a
+  // name-identified field, even though its local id is numeric.
+  let raw = wire(&MixedNamed::type_def().unwrap());
+  assert!(decode::<MixedNamed>(&raw).is_ok());
 }

@@ -78,10 +78,7 @@ impl Frame {
     let raw_len = Self::checked_len(raw)?;
     match codec {
       FrameCodec::None => Ok(Self::wrap(raw, raw_len, FrameCodec::None, raw)),
-      FrameCodec::Lz4 => {
-        let payload = Self::compress_max(raw)?;
-        Ok(Self::wrap(raw, raw_len, FrameCodec::Lz4, &payload))
-      }
+      FrameCodec::Lz4 => Self::compress_frame(raw, raw_len),
     }
   }
 
@@ -91,16 +88,11 @@ impl Frame {
   pub fn pack_adaptive(raw: &[u8]) -> Result<Vec<u8>> {
     let raw_len = Self::checked_len(raw)?;
     let ambiguous = Self::is_frame(raw);
-    if raw.len() < COMPRESS_MIN {
-      return if ambiguous {
-        Ok(Self::wrap(raw, raw_len, FrameCodec::None, raw))
-      } else {
-        Ok(raw.to_vec())
-      };
-    }
-    let payload = Self::compress_max(raw)?;
-    if payload.len() < raw.len() {
-      return Ok(Self::wrap(raw, raw_len, FrameCodec::Lz4, &payload));
+    if raw.len() >= COMPRESS_MIN {
+      let packed = Self::compress_frame(raw, raw_len)?;
+      if packed.len() - FRAME_HEADER_LEN < raw.len() {
+        return Ok(packed);
+      }
     }
     if ambiguous {
       Ok(Self::wrap(raw, raw_len, FrameCodec::None, raw))
@@ -109,12 +101,17 @@ impl Frame {
     }
   }
 
-  /// Compresses into a worst-case output buffer.
-  fn compress_max(raw: &[u8]) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; get_maximum_output_size(raw.len())];
-    let written =
-      compress_into(raw, &mut out).map_err(|_| Error::Frame("lz4 compression failed"))?;
-    out.truncate(written);
+  /// Compresses directly into one header-prefixed buffer.
+  ///
+  /// The payload is written after the fixed header without an intermediate
+  /// buffer, then the header is filled in place and the buffer truncated to
+  /// the compressed length.
+  fn compress_frame(raw: &[u8], raw_len: u32) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; FRAME_HEADER_LEN + get_maximum_output_size(raw.len())];
+    let written = compress_into(raw, &mut out[FRAME_HEADER_LEN..])
+      .map_err(|_| Error::Frame("lz4 compression failed"))?;
+    out[..FRAME_HEADER_LEN].copy_from_slice(&Self::header(raw, raw_len, FrameCodec::Lz4));
+    out.truncate(FRAME_HEADER_LEN + written);
     Ok(out)
   }
 

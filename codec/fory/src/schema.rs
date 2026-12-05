@@ -76,7 +76,7 @@ pub enum ForyType {
 
 impl ForyType {
   /// Removes one optional layer.
-  pub fn base(&self) -> &Self {
+  pub(crate) fn base(&self) -> &Self {
     match self {
       Self::Optional(inner) => inner.base(),
       _ => self,
@@ -153,13 +153,8 @@ impl ForyType {
     }
   }
 
-  /// Whether a collection owner must write this value's type metadata once.
-  pub fn needs_type_info(&self) -> bool {
-    matches!(self.base(), Self::Struct(_))
-  }
-
   /// Field metadata for this type, optionally marked nullable.
-  pub fn field_type(&self, nullable: bool) -> FieldType {
+  pub(crate) fn field_type(&self, nullable: bool) -> FieldType {
     match self {
       Self::Optional(inner) => inner.field_type(true),
       Self::List(elem) => FieldType::new(tid::LIST, nullable, false, vec![elem.field_type(false)]),
@@ -189,7 +184,12 @@ pub struct FieldType {
 
 impl FieldType {
   /// Builds one field type.
-  pub const fn new(id: u32, nullable: bool, track_ref: bool, generic_li: Vec<FieldType>) -> Self {
+  pub(crate) const fn new(
+    id: u32,
+    nullable: bool,
+    track_ref: bool,
+    generic_li: Vec<FieldType>,
+  ) -> Self {
     Self {
       id,
       nullable,
@@ -506,7 +506,7 @@ impl TypeDef {
   }
 
   /// O(1) lookup of a field index by tag id.
-  pub fn index_by_tag(&self, tag: u32) -> Option<usize> {
+  pub(crate) fn index_by_tag(&self, tag: u32) -> Option<usize> {
     self.tag_index.get(&tag).copied()
   }
 
