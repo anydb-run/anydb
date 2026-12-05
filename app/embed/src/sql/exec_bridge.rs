@@ -67,6 +67,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{pinned, util};
 use crate::{
+  embed_meta::pg_config_name,
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   pl_host::PlSessionHost,
   sql::dml::{build_pl_host, flush_pl_host},
@@ -2138,7 +2139,7 @@ fn tsvector_col_slot(
         [single] => (Some(TsConfig::Auto), *single),
         [cfg_expr, doc] => {
           let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot)?;
-          (Some(TsConfig::from_name(&cfg_name)?), *doc)
+          (Some(TsConfig::from_name(pg_config_name(&cfg_name))?), *doc)
         }
         _ => return None,
       };
@@ -2169,7 +2170,7 @@ fn extract_ts_query(plan: &PlanRef<'_>, expr: ExprId, eval_slot: &SlotValue) -> 
     [cfg_expr, doc] => {
       let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot)?;
       (
-        TsConfig::from_name(&cfg_name)?,
+        TsConfig::from_name(pg_config_name(&cfg_name))?,
         eval_const_text(plan, *doc, eval_slot)?,
       )
     }

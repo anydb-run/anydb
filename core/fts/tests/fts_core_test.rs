@@ -5,30 +5,35 @@ use anydb_fts_core::{
   plainto_tsquery, to_tsquery, to_tsvector, ts_rank,
 };
 
+const ERROR_VECTOR: &str = "valid tsvector";
+const ERROR_QUERY: &str = "valid query";
+const ERROR_WEIGHTED: &str = "valid weighted query";
+const ERROR_MATCH: &str = "match";
+
 #[test]
-fn cjk_and_multilingual_segmentation_preserves_phrase_positions() {
+fn cjk_and_multilingual_segmentation_preserves_phrase_position() {
   let vec = to_tsvector("数据库查询优化引擎", TsConfig::Auto);
   assert!(plainto_tsquery("数据库", TsConfig::Auto).matches(&vec));
   assert!(phraseto_tsquery("数据库 查询", TsConfig::Auto).matches(&vec));
 
   let en = to_tsvector("Cutting sharp tools rapidly", TsConfig::English);
-  let q = to_tsquery("cut <-> sharp", TsConfig::English).expect("valid query");
+  let q = to_tsquery("cut <-> sharp", TsConfig::English).expect(ERROR_QUERY);
   assert!(q.matches(&en));
 }
 
 #[test]
-fn tsvector_binary_roundtrip_and_weights() {
+fn tsvector_binary_roundtrip_and_weight() {
   let vec = to_tsvector("cat", TsConfig::Simple)
     .setweight(WEIGHT_A)
     .concat(to_tsvector("dog", TsConfig::Simple).setweight(WEIGHT_B));
-  let encoded = vec.encode();
-  let decoded = TsVector::decode(&encoded).expect("valid tsvector");
+  let encoded = vec.encode().expect(ERROR_VECTOR);
+  let decoded = TsVector::decode(&encoded).expect(ERROR_VECTOR);
   assert_eq!(decoded, vec);
 
-  let q_a = TsQuery::parse("cat:A").expect("valid weighted query");
+  let q_a = TsQuery::parse("cat:A").expect(ERROR_WEIGHTED);
   assert!(q_a.matches(&decoded));
   assert!(ts_rank(&q_a, &decoded) > 0.0);
-  assert!(eval_tsvector_match(&decoded.to_string(), "cat:A & dog:B").expect("match"));
+  assert!(eval_tsvector_match(&decoded.to_string(), "cat:A & dog:B").expect(ERROR_MATCH));
 }
 
 #[test]

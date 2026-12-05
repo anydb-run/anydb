@@ -58,6 +58,7 @@ use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
 
 use crate::{
+  embed_meta::pg_config_name,
   pl_host::PlSessionHost,
   sql::{
     dml::coerce_for_column,
@@ -1992,7 +1993,7 @@ fn ts_call_arg(text: &str, name: &str) -> Option<(TsConfig, String)> {
     .map(unquote_text);
   let first = literal_li.next()?;
   let (cfg, body) = match literal_li.next() {
-    Some(body) => (TsConfig::from_name(&first)?, body),
+    Some(body) => (TsConfig::from_name(pg_config_name(&first))?, body),
     None => (TsConfig::Auto, first),
   };
   Some((cfg, body))

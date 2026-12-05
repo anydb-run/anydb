@@ -686,12 +686,12 @@ impl ShardedGin {
       .put(&self.key.handle_key(handle), &doc_id.to_be_bytes())
       .await?;
     store
-      .put(&self.key.doc_vector_key(doc_id), &vector.encode())
+      .put(&self.key.doc_vector_key(doc_id), &vector.encode()?)
       .await?;
     for lexeme in vector.lexeme_li() {
       store
         .put(
-          &self.key.delta_key(&lexeme.text, doc_id),
+          &self.key.delta_key(lexeme.text(), doc_id),
           &[DELTA_LIVE as u8],
         )
         .await?;
@@ -721,7 +721,7 @@ impl ShardedGin {
     for lexeme in vector.lexeme_li() {
       store
         .put(
-          &self.key.delta_key(&lexeme.text, doc_id),
+          &self.key.delta_key(lexeme.text(), doc_id),
           &[DELTA_DEAD as u8],
         )
         .await?;
@@ -1010,7 +1010,7 @@ impl ShardedGin {
         TsQuery::Lexeme(lexeme) => self.lexeme_doc_set(store, lexeme).await,
         TsQuery::Prefix(prefix) => self.prefix_doc_set(store, prefix).await,
         TsQuery::Weighted { query, weight_mask } => {
-          if *weight_mask == 0 {
+          if weight_mask.is_empty() {
             return Ok(DocSet::new());
           }
           if contains_not(query) {

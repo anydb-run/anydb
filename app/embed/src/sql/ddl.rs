@@ -57,6 +57,7 @@ use super::{
   util::{has_kw_prefix, split_top_level, unix_now_ms},
 };
 use crate::{
+  embed_meta::pg_config_name,
   engine::{
     CreateTableSpec, EmbedCatalog, EngineCtx, PublicationEntry, SequenceEntry, SubscriptionEntry,
     ViewEntry, seed_id, seed_oid,
@@ -4503,12 +4504,13 @@ fn extract_index_col_name(
                   lit: Literal::String { value, .. },
                   ..
                 }) => {
-                  let cfg = TsConfig::from_name(value.as_str()).ok_or_else(|| {
-                    PgDiag::new(
-                      SQLSTATE_UNDEFINED_OBJECT,
-                      format!("text search configuration \"{value}\" does not exist"),
-                    )
-                  })?;
+                  let cfg =
+                    TsConfig::from_name(pg_config_name(value.as_str())).ok_or_else(|| {
+                      PgDiag::new(
+                        SQLSTATE_UNDEFINED_OBJECT,
+                        format!("text search configuration \"{value}\" does not exist"),
+                      )
+                    })?;
                   Some(cfg)
                 }
                 _ => None,
