@@ -26,7 +26,7 @@ const DECIMAL_MAX_FRACTION: u8 = 30;
 /// Width of the `precision | fraction` header.
 const DECIMAL_HEAD_LEN: usize = 2;
 /// Decimal digits stored in one word.
-const DIGITS_PER_WORD: usize = 9;
+const DIGIT_PER_WORD: usize = 9;
 /// Words in the fixed TiKV decimal buffer.
 const WORD_BUF_LEN: usize = 9;
 /// Width of one word.
@@ -82,55 +82,17 @@ impl<'a> DecimalRef<'a> {
 
   /// Writes the canonical plain decimal text without an exponent.
   fn write_text(&self, out: &mut Vec<u8>) -> Result<()> {
-    let payload = self.payload();
-    let mask = if payload[0] & 0x80 != 0 { 0 } else { u32::MAX };
-    let negative = mask != 0;
-    let int_cnt = usize::from(self.precision - self.fraction);
-    let frac_cnt = usize::from(self.fraction);
-    let (int_word, int_left) = split_word_cnt(int_cnt);
-    let (frac_word, frac_left) = split_word_cnt(frac_cnt);
-    let mut cursor = 0_usize;
-    let mut first = true;
-
     let mut int_buf = [b'0'; DECIMAL_MAX_PRECISION as usize];
     let mut int_len = 0_usize;
-    if int_left > 0 {
-      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[int_left], &mut first)? ^ mask;
-      if value >= TEN_POW[int_left] {
-        return Err(Error::Decimal);
-      }
-      push_digit_li(&mut int_buf, &mut int_len, value, int_left)?;
-    }
-    for _ in 0..int_word {
-      let value = read_word(payload, &mut cursor, WORD_SIZE, &mut first)? ^ mask;
-      if value > WORD_MAX {
-        return Err(Error::Decimal);
-      }
-      push_digit_li(&mut int_buf, &mut int_len, value, DIGITS_PER_WORD)?;
-    }
-
     let mut frac_buf = [b'0'; DECIMAL_MAX_PRECISION as usize];
     let mut frac_len = 0_usize;
-    for _ in 0..frac_word {
-      let value = read_word(payload, &mut cursor, WORD_SIZE, &mut first)? ^ mask;
-      if value > WORD_MAX {
-        return Err(Error::Decimal);
+    let negative = self.visit_word(|value, width, frac| {
+      if frac {
+        push_digit_li(&mut frac_buf, &mut frac_len, value, width)
+      } else {
+        push_digit_li(&mut int_buf, &mut int_len, value, width)
       }
-      push_digit_li(&mut frac_buf, &mut frac_len, value, DIGITS_PER_WORD)?;
-    }
-    if frac_left > 0 {
-      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[frac_left], &mut first)? ^ mask;
-      if value
-        .checked_mul(TEN_POW[DIGITS_PER_WORD - frac_left])
-        .is_none_or(|scaled| scaled > WORD_MAX)
-      {
-        return Err(Error::Decimal);
-      }
-      push_digit_li(&mut frac_buf, &mut frac_len, value, frac_left)?;
-    }
-    if cursor != payload.len() {
-      return Err(Error::Decimal);
-    }
+    })?;
 
     let zero = int_buf[..int_len].iter().all(|digit| *digit == b'0')
       && frac_buf[..frac_len].iter().all(|digit| *digit == b'0');
@@ -161,59 +123,70 @@ impl<'a> DecimalRef<'a> {
     if self.precision > 38 {
       return None;
     }
-    let payload = self.payload();
-    let mask = if payload[0] & 0x80 != 0 { 0 } else { u32::MAX };
-    let negative = mask != 0;
-    let int_cnt = usize::from(self.precision - self.fraction);
-    let frac_cnt = usize::from(self.fraction);
-    let (int_word, int_left) = split_word_cnt(int_cnt);
-    let (frac_word, frac_left) = split_word_cnt(frac_cnt);
-    let mut cursor = 0_usize;
-    let mut first = true;
     let mut coef = 0_i128;
-    let mut push_group = |value: u32, width: usize| -> Option<()> {
-      coef = coef.checked_mul(i128::from(TEN_POW[width]))?;
-      coef = coef.checked_add(i128::from(value))?;
-      Some(())
-    };
-    if int_left > 0 {
-      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[int_left], &mut first).ok()? ^ mask;
-      if value >= TEN_POW[int_left] {
-        return None;
-      }
-      push_group(value, int_left)?;
-    }
-    for _ in 0..int_word {
-      let value = read_word(payload, &mut cursor, WORD_SIZE, &mut first).ok()? ^ mask;
-      if value > WORD_MAX {
-        return None;
-      }
-      push_group(value, DIGITS_PER_WORD)?;
-    }
-    for _ in 0..frac_word {
-      let value = read_word(payload, &mut cursor, WORD_SIZE, &mut first).ok()? ^ mask;
-      if value > WORD_MAX {
-        return None;
-      }
-      push_group(value, DIGITS_PER_WORD)?;
-    }
-    if frac_left > 0 {
-      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[frac_left], &mut first).ok()? ^ mask;
-      if value
-        .checked_mul(TEN_POW[DIGITS_PER_WORD - frac_left])
-        .is_none_or(|scaled| scaled > WORD_MAX)
-      {
-        return None;
-      }
-      push_group(value, frac_left)?;
-    }
-    if cursor != payload.len() {
-      return None;
-    }
+    let negative = self
+      .visit_word(|value, width, _| {
+        coef = coef
+          .checked_mul(i128::from(TEN_POW[width]))
+          .and_then(|scaled| scaled.checked_add(i128::from(value)))
+          .ok_or(Error::Decimal)?;
+        Ok(())
+      })
+      .ok()?;
     Some((
       if negative { -coef } else { coef },
       i16::from(self.fraction),
     ))
+  }
+
+  /// Validates and visits every word group in payload order.
+  ///
+  /// `visit` receives the decoded value, its digit width and whether the group
+  /// belongs to the fraction. Returns whether the value is negative.
+  fn visit_word(&self, mut visit: impl FnMut(u32, usize, bool) -> Result<()>) -> Result<bool> {
+    let payload = self.payload();
+    let negative = payload[0] & 0x80 == 0;
+    let mask = if negative { u32::MAX } else { 0 };
+    let int_cnt = usize::from(self.precision - self.fraction);
+    let (int_word, int_left) = split_word_cnt(int_cnt);
+    let (frac_word, frac_left) = split_word_cnt(usize::from(self.fraction));
+    let mut cursor = 0_usize;
+    let mut first = true;
+    if int_left > 0 {
+      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[int_left], &mut first)? ^ mask;
+      if value >= TEN_POW[int_left] {
+        return Err(Error::Decimal);
+      }
+      visit(value, int_left, false)?;
+    }
+    for _ in 0..int_word {
+      let value = read_word(payload, &mut cursor, WORD_SIZE, &mut first)? ^ mask;
+      if value > WORD_MAX {
+        return Err(Error::Decimal);
+      }
+      visit(value, DIGIT_PER_WORD, false)?;
+    }
+    for _ in 0..frac_word {
+      let value = read_word(payload, &mut cursor, WORD_SIZE, &mut first)? ^ mask;
+      if value > WORD_MAX {
+        return Err(Error::Decimal);
+      }
+      visit(value, DIGIT_PER_WORD, true)?;
+    }
+    if frac_left > 0 {
+      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[frac_left], &mut first)? ^ mask;
+      if value
+        .checked_mul(TEN_POW[DIGIT_PER_WORD - frac_left])
+        .is_none_or(|scaled| scaled > WORD_MAX)
+      {
+        return Err(Error::Decimal);
+      }
+      visit(value, frac_left, true)?;
+    }
+    if cursor != payload.len() {
+      return Err(Error::Decimal);
+    }
+    Ok(negative)
   }
 }
 
@@ -262,7 +235,7 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
   let precision = precision as u8;
   let fraction = frac_cnt as u8;
   let int_cnt = usize::from(precision - fraction);
-  if int_cnt.div_ceil(DIGITS_PER_WORD) + frac_cnt.div_ceil(DIGITS_PER_WORD) > WORD_BUF_LEN {
+  if int_cnt.div_ceil(DIGIT_PER_WORD) + frac_cnt.div_ceil(DIGIT_PER_WORD) > WORD_BUF_LEN {
     return Err(Error::Decimal);
   }
 
@@ -284,19 +257,19 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
     let value = group_value(if int_digit_li.is_empty() {
       b"000000000"
     } else {
-      &int_digit_li[cursor..cursor + DIGITS_PER_WORD]
+      &int_digit_li[cursor..cursor + DIGIT_PER_WORD]
     });
     write_word(out, value, WORD_SIZE, mask, &mut written);
-    cursor += DIGITS_PER_WORD;
+    cursor += DIGIT_PER_WORD;
   }
   let (frac_word, frac_left) = split_word_cnt(frac_cnt);
   for index in 0..frac_word {
-    let start = index * DIGITS_PER_WORD;
-    let value = group_value(&frac[start..start + DIGITS_PER_WORD]);
+    let start = index * DIGIT_PER_WORD;
+    let value = group_value(&frac[start..start + DIGIT_PER_WORD]);
     write_word(out, value, WORD_SIZE, mask, &mut written);
   }
   if frac_left > 0 {
-    let start = frac_word * DIGITS_PER_WORD;
+    let start = frac_word * DIGIT_PER_WORD;
     let value = group_value(&frac[start..start + frac_left]);
     write_word(out, value, DIG_TO_BYTE[frac_left], mask, &mut written);
   }
@@ -369,19 +342,17 @@ pub fn encode_numeric_key(value: &SqlDecimal) -> Vec<u8> {
       let exponent = i128::try_from(digit_str.len()).unwrap_or(i128::MAX) - i128::from(exp);
       let exponent =
         i64::try_from(exponent).unwrap_or(if exponent < 0 { i64::MIN } else { i64::MAX });
-      let mut body = Vec::with_capacity(9 + digit_str.len());
-      body.extend_from_slice(&(exponent as u64 ^ (1_u64 << 63)).to_be_bytes());
-      body.extend_from_slice(digit_str.as_bytes());
-      body.push(0);
+      out.reserve(9 + digit_str.len());
+      out.push(if negative { KEY_NEGATIVE } else { KEY_POSITIVE });
+      let body_start = out.len();
+      out.extend_from_slice(&(exponent as u64 ^ (1_u64 << 63)).to_be_bytes());
+      out.extend_from_slice(digit_str.as_bytes());
+      out.push(0);
       if negative {
-        for byte in &mut body {
+        for byte in &mut out[body_start..] {
           *byte = !*byte;
         }
-        out.push(KEY_NEGATIVE);
-      } else {
-        out.push(KEY_POSITIVE);
       }
-      out.extend_from_slice(&body);
       return out;
     }
     SqlDecimal::NaN | SqlDecimal::Infinity | SqlDecimal::NegInfinity => {
@@ -440,7 +411,7 @@ fn header(raw: &[u8]) -> Result<(u8, u8, usize)> {
     return Err(Error::Decimal);
   }
   let int_cnt = usize::from(precision - fraction);
-  if int_cnt.div_ceil(DIGITS_PER_WORD) + usize::from(fraction).div_ceil(DIGITS_PER_WORD)
+  if int_cnt.div_ceil(DIGIT_PER_WORD) + usize::from(fraction).div_ceil(DIGIT_PER_WORD)
     > WORD_BUF_LEN
   {
     return Err(Error::Decimal);
@@ -465,8 +436,8 @@ fn header(raw: &[u8]) -> Result<(u8, u8, usize)> {
 /// Splits a digit count into full nine-digit words and a leading remainder.
 #[inline]
 const fn split_word_cnt(cnt: usize) -> (usize, usize) {
-  let word = cnt / DIGITS_PER_WORD;
-  (word, cnt - word * DIGITS_PER_WORD)
+  let word = cnt / DIGIT_PER_WORD;
+  (word, cnt - word * DIGIT_PER_WORD)
 }
 
 /// Reads one word, sign-extending sub-word widths like TiKV `read_word`.

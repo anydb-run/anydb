@@ -242,6 +242,9 @@ impl VectorFloat32 {
     }
     #[cfg(not(target_endian = "little"))]
     {
+      if u32::try_from(value.len()).is_err() {
+        return Err(Error::VectorDimTooLarge(value.len()));
+      }
       // Validate before allocating so a bad element cannot leak a half-built
       // buffer.
       for (index, element) in value.iter().enumerate() {

@@ -122,7 +122,7 @@ fn numeric_key_orders_and_normalizes() {
 }
 
 #[test]
-fn numeric_key_handles_i128_edges() {
+fn numeric_key_handles_i128_edge() {
   let min = encode_numeric_key(&SqlDecimal::small(i128::MIN, 0));
   let max = encode_numeric_key(&SqlDecimal::small(i128::MAX, 0));
   assert!(min < max);
