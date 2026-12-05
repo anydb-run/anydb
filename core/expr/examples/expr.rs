@@ -1,7 +1,7 @@
 //! Flat expression IR, constant folding, single-row and batch evaluation.
 
 use anydb_base::{BatchChunk, Datum, SqlType};
-use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, eval_batch, eval_row};
+use anydb_expr::{BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_batch, eval_row};
 
 /// A constant expression: `2 + 3`.
 const SUM_NODE_LI: &[ExprNode] = &[
@@ -58,7 +58,7 @@ fn main() -> Result<(), anydb_expr::Error> {
   batch.push_row(&[Datum::Null])?;
 
   let filter = ExprIr::from_node_li(FILTER_NODE_LI);
-  eval_batch(&filter, ExprId(2), &mut batch, &[])?;
+  eval_batch(&filter, ExprId(2), &mut batch, &[], EvalPolicy::PG)?;
   assert_eq!(batch.selected().collect::<Vec<_>>(), vec![1]);
   Ok(())
 }

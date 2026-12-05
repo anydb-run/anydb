@@ -127,10 +127,6 @@ pub enum Error {
   #[error("datetime: {0}")]
   Time(#[from] jiff::Error),
 
-  /// A checked integer operation failed.
-  #[error("integer: {0}")]
-  Int(anydb_int::ExtIntError),
-
   /// A shared batch or datum contract was violated.
   #[error(transparent)]
   Base(#[from] anydb_base::Error),
@@ -160,7 +156,7 @@ impl Error {
       Self::Regex(_) | Self::FancyRegex(_) => SQLSTATE_INVALID_REGULAR_EXPRESSION,
       Self::Json(_) | Self::Ts(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
       Self::Time(_) => SQLSTATE_INVALID_DATETIME_FORMAT,
-      Self::Int(_) | Self::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
       Self::Base(error) => error.sqlstate(),
     }
   }

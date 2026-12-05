@@ -9,6 +9,7 @@ mod dml;
 mod expr;
 mod rls;
 mod select;
+mod sys_func;
 
 use core::ops::Range;
 
@@ -27,6 +28,7 @@ use anydb_plan::{
 pub use dml::{canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
+pub use sys_func::is_sys_func_name;
 
 /// One visible column of a query scope.
 #[derive(Debug, Clone, PartialEq, Eq)]

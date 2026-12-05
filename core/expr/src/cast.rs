@@ -143,6 +143,10 @@ pub const fn type_class(kind: SqlType) -> TypeClass {
     Bytea => TypeClass::Bytea,
     Uuid => TypeClass::Uuid,
     Json | Jsonb => TypeClass::Json,
+    BinaryFloat => TypeClass::Float4,
+    BinaryDouble => TypeClass::Float8,
+    Raw | Blob | Clob => TypeClass::Bytea,
+    Year => TypeClass::Int2,
     Date => TypeClass::Date,
     Time | TimeTz => TypeClass::Time,
     Timestamp => TypeClass::Timestamp,
@@ -220,8 +224,12 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
     };
   }
   if matches!(from, Other) || matches!(to, Other) {
+    // Two different `Other` types (a point and an array, say) have no shared
+    // representation; only the same type casts to itself.
+    if from as u8 == to as u8 {
+      return Implicit;
+    }
     return match (from, to) {
-      (Other, Other) => Implicit,
       (Other, Text) => Assignment,
       (Text, Other) => Explicit,
       _ => None,

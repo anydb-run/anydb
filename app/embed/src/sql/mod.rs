@@ -24,7 +24,7 @@ use anydb_base::{
 };
 use anydb_catalog::{BoundedLru, DatabaseMeta, TableMeta};
 use anydb_exec::UsageAccumulator;
-use anydb_expr::{EvalCtx, EvalEffect, cast_datum, eval_effect_finish, eval_effect_start};
+use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_fts::{
   notify::{Notification, NotifyBuffer},
   rls::Cmd as RlsCmd,
@@ -1009,6 +1009,7 @@ impl EmbedSqlSession {
               self.auth.db_id,
               0,
             ),
+            effect: Rc::new(RefCell::new(EvalEffect::default())),
           });
           Box::pin(try_exec_ddl(
             &self.engine,
@@ -2133,6 +2134,7 @@ impl EmbedSqlSession {
         self.auth.db_id,
         self.usage.pending().sql_cpu_us,
       );
+      let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
       let bridge = BridgeCtx {
         engine: &self.engine,
         auth: &self.auth,
@@ -2147,11 +2149,11 @@ impl EmbedSqlSession {
         abort,
         backend_pid,
         usage_snapshot,
+        effect: Rc::clone(&eval_effect),
       };
 
       let root = plan.root();
       let defer_autoid = self.defer_autoid;
-      let eval_effect = eval_effect_start();
       let exec_fut = async {
         match plan.node(root) {
           Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
@@ -2226,7 +2228,6 @@ impl EmbedSqlSession {
             let effect = eval_effect.borrow();
             (self.stage_eval_notify(&effect), effect.sleep_sec)
           };
-          let _ = eval_effect_finish();
           match staged {
             Ok(()) => match delay_abortable(sleep_sec, abort).await {
               Ok(()) => Ok(tuple),
@@ -2235,10 +2236,7 @@ impl EmbedSqlSession {
             Err(diag) => Err(diag),
           }
         }
-        Err(diag) => {
-          let _ = eval_effect_finish();
-          Err(diag)
-        }
+        Err(diag) => Err(diag),
       };
 
       match outcome {

@@ -144,6 +144,9 @@ impl ScalarExpr {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
       now_micros: Some(ctx.now_micros),
+      effect: ctx
+        .effect()
+        .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),
     };
     self.eval_at_offset(row, 0, env)
   }
@@ -195,6 +198,9 @@ impl ScalarExpr {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
       now_micros: Some(ctx.now_micros),
+      effect: ctx
+        .effect()
+        .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),
     };
     self.eval_with_cols_env(row, col_li, env)
   }
@@ -392,6 +398,9 @@ impl Predicate {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
       now_micros: Some(ctx.now_micros),
+      effect: ctx
+        .effect()
+        .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),
     };
     Ok(self.test_env(row, env)?.unwrap_or(false))
   }

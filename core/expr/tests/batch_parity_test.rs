@@ -2,7 +2,7 @@
 
 use anydb_base::{BatchChunk, Datum, SelVec, SqlType};
 use anydb_expr::{
-  BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, eval_batch, eval_batch_project, eval_row,
+  BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_batch, eval_batch_project, eval_row,
 };
 use proptest::prelude::*;
 
@@ -77,7 +77,7 @@ proptest! {
     ];
     let expected = scalar_selection(&node_li, &[], ExprId(2), &batch);
     let ir = ExprIr::from_node_li(&node_li);
-    eval_batch(&ir, ExprId(2), &mut batch, &[]).expect("batch eval");
+    eval_batch(&ir, ExprId(2), &mut batch, &[], EvalPolicy::PG).expect("batch eval");
     let actual: Vec<usize> = batch.selected().collect();
     prop_assert_eq!(actual, expected);
   }
@@ -110,7 +110,7 @@ proptest! {
     ];
     let expected = scalar_selection(&node_li, &[], ExprId(2), &batch);
     let ir = ExprIr::from_node_li(&node_li);
-    eval_batch(&ir, ExprId(2), &mut batch, &[]).expect("batch eval");
+    eval_batch(&ir, ExprId(2), &mut batch, &[], EvalPolicy::PG).expect("batch eval");
     let actual: Vec<usize> = batch.selected().collect();
     prop_assert_eq!(actual, expected);
   }
@@ -152,7 +152,7 @@ proptest! {
     ];
     let expected = scalar_selection(&node_li, &[], ExprId(5), &batch);
     let ir = ExprIr::from_node_li(&node_li);
-    eval_batch(&ir, ExprId(5), &mut batch, &[]).expect("batch eval");
+    eval_batch(&ir, ExprId(5), &mut batch, &[], EvalPolicy::PG).expect("batch eval");
     let actual: Vec<usize> = batch.selected().collect();
     prop_assert_eq!(actual, expected);
   }
@@ -192,7 +192,7 @@ proptest! {
         }
       }
     }
-    let actual = eval_batch_project(&ir, ExprId(2), &batch, &[]);
+    let actual = eval_batch_project(&ir, ExprId(2), &batch, &[], EvalPolicy::PG);
     if scalar_failed {
       prop_assert!(actual.is_err());
     } else {
@@ -215,7 +215,7 @@ fn projection_checks_overflow() {
     },
   ];
   let ir = ExprIr::from_node_li(&node_li);
-  assert!(eval_batch_project(&ir, ExprId(2), &batch, &[]).is_err());
+  assert!(eval_batch_project(&ir, ExprId(2), &batch, &[], EvalPolicy::PG).is_err());
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn null_constant_selects_nothing() {
     },
   ];
   let ir = ExprIr::from_node_li(&node_li);
-  eval_batch(&ir, ExprId(2), &mut batch, &[]).expect("batch eval");
+  eval_batch(&ir, ExprId(2), &mut batch, &[], EvalPolicy::PG).expect("batch eval");
   assert_eq!(batch.selected().collect::<Vec<_>>(), Vec::<usize>::new());
 }
 
@@ -250,7 +250,7 @@ fn wide_constant_falls_back_to_scalar() {
     },
   ];
   let ir = ExprIr::from_node_li(&node_li);
-  eval_batch(&ir, ExprId(2), &mut batch, &[]).expect("batch eval");
+  eval_batch(&ir, ExprId(2), &mut batch, &[], EvalPolicy::PG).expect("batch eval");
   assert_eq!(batch.selected().collect::<Vec<_>>(), vec![0, 1, 2]);
 }
 
@@ -277,7 +277,7 @@ fn boolean_combinations_preserve_selection() {
   ];
   let expected = scalar_selection(&node_li, &[], ExprId(5), &batch);
   let ir = ExprIr::from_node_li(&node_li);
-  eval_batch(&ir, ExprId(5), &mut batch, &[]).expect("batch eval");
+  eval_batch(&ir, ExprId(5), &mut batch, &[], EvalPolicy::PG).expect("batch eval");
   assert_eq!(batch.selected().collect::<Vec<_>>(), expected);
   assert_eq!(expected, vec![0, 1, 3]);
 }
@@ -297,7 +297,7 @@ fn existing_selection_is_intersected() {
     },
   ];
   let ir = ExprIr::from_node_li(&node_li);
-  eval_batch(&ir, ExprId(2), &mut batch, &[]).expect("batch eval");
+  eval_batch(&ir, ExprId(2), &mut batch, &[], EvalPolicy::PG).expect("batch eval");
   assert_eq!(batch.selected().collect::<Vec<_>>(), vec![1]);
 }
 
@@ -315,7 +315,8 @@ fn projection_returns_owning_values() {
     },
   ];
   let ir = ExprIr::from_node_li(&node_li);
-  let out = anydb_expr::eval_batch_project(&ir, ExprId(2), &batch, &[]).expect("project");
+  let out =
+    anydb_expr::eval_batch_project(&ir, ExprId(2), &batch, &[], EvalPolicy::PG).expect("project");
   assert_eq!(out[0].as_datum(), Datum::Int4(12));
   assert_eq!(out[1].as_datum(), Datum::Null);
   assert_eq!(out[2].as_datum(), Datum::Int4(14));

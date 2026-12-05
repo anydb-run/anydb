@@ -43,7 +43,7 @@ pub(crate) fn call<'a>(
       match arr.get_owned(pos) {
         Some(OwnedDatum::Numeric(num)) => Ok(Datum::Numeric(ctx.alloc_numeric(num))),
         Some(OwnedDatum::Inet(net)) => Ok(Datum::Inet(net)),
-        Some(OwnedDatum::Bytea(raw)) => Ok(Datum::Bytea(ctx.alloc_bytes(raw.as_slice()))),
+        Some(OwnedDatum::Bytea(raw)) => Ok(Datum::Bytea(ctx.alloc_raw(raw.as_slice()))),
         Some(OwnedDatum::Vector(vec)) => Ok(Datum::Vector(ctx.alloc_vector(&vec))),
         Some(_) | None => Err(Error::InvalidArgument("unsupported array element value")),
       }
@@ -176,11 +176,9 @@ pub(crate) fn call<'a>(
         return Ok(Datum::Null);
       }
       let arr = as_array(lhs)?;
+      ensure_1d(arr)?;
       if arr.ndim() == 0 {
         return build_array(ctx, arr.elem_type(), &[]);
-      }
-      if arr.ndim() != 1 {
-        return Ok(Datum::Null);
       }
       let lbound = i64::from(arr.lbound(0).unwrap_or(1));
       let len = i64::try_from(arr.len()).map_err(|_| Error::NumericOutOfRange("array length"))?;
@@ -195,7 +193,10 @@ pub(crate) fn call<'a>(
       for index in start..=end {
         let pos =
           usize::try_from(index - lbound).map_err(|_| Error::NumericOutOfRange("array slice"))?;
-        item_li.push(arr.get_owned(pos).unwrap_or(OwnedDatum::Null));
+        item_li.push(match arr.get_datum(pos) {
+          Some(datum) => OwnedDatum::from(datum),
+          None => arr.get_owned(pos).unwrap_or(OwnedDatum::Null),
+        });
       }
       build_array(ctx, arr.elem_type(), &item_li)
     }
@@ -250,6 +251,7 @@ pub(crate) fn call<'a>(
         return Ok(Datum::Null);
       }
       let arr = as_array(lhs)?;
+      ensure_1d(arr)?;
       let delim = as_text(raw_delim)?;
       let null_text = match arg_li.get(2).copied() {
         None | Some(Datum::Null) => None,
@@ -258,19 +260,20 @@ pub(crate) fn call<'a>(
       let mut out = String::new();
       let mut first = true;
       for index in 0..arr.len() {
-        let item = arr.get_owned(index).unwrap_or(OwnedDatum::Null);
-        if item.is_null() {
-          let Some(text) = null_text else {
+        let text = if arr.is_null(index) {
+          let Some(null_text) = null_text else {
             continue;
           };
-          if !first {
-            out.push_str(delim);
+          String::from(null_text)
+        } else {
+          match arr.get_datum(index) {
+            Some(datum) => datum_to_text(datum).unwrap_or_default(),
+            None => arr
+              .get_owned(index)
+              .map(|owned| datum_to_text(owned.as_datum()).unwrap_or_default())
+              .unwrap_or_default(),
           }
-          out.push_str(text);
-          first = false;
-          continue;
-        }
-        let text = datum_to_text(item.as_datum()).unwrap_or_default();
+        };
         if !first {
           out.push_str(delim);
         }
@@ -285,12 +288,19 @@ pub(crate) fn call<'a>(
         return Ok(Datum::Null);
       }
       let arr = as_array(lhs)?;
+      ensure_1d(arr)?;
       let needle = arg(arg_li, 1, id)?;
       let lbound = i64::from(arr.lbound(0).unwrap_or(1));
       let mut item_li = Vec::new();
       for index in 0..arr.len() {
-        let item = arr.get_owned(index).unwrap_or(OwnedDatum::Null);
-        if value_equal(item.as_datum(), needle, ctx)? {
+        let equal = match arr.get_datum(index) {
+          Some(datum) => value_equal(datum, needle, ctx)?,
+          None => {
+            let owned = arr.get_owned(index).unwrap_or(OwnedDatum::Null);
+            value_equal(owned.as_datum(), needle, ctx)?
+          }
+        };
+        if equal {
           let pos = i32::try_from(lbound + i64::try_from(index).unwrap_or(0))
             .map_err(|_| Error::NumericOutOfRange("array position"))?;
           item_li.push(OwnedDatum::Int4(pos));
@@ -304,10 +314,14 @@ pub(crate) fn call<'a>(
         return Ok(Datum::Null);
       }
       let arr = as_array(lhs)?;
+      ensure_1d(arr)?;
       let needle = arg(arg_li, 1, id)?;
       let mut item_li = Vec::new();
       for index in 0..arr.len() {
-        let item = arr.get_owned(index).unwrap_or(OwnedDatum::Null);
+        let item = match arr.get_datum(index) {
+          Some(datum) => OwnedDatum::from(datum),
+          None => arr.get_owned(index).unwrap_or(OwnedDatum::Null),
+        };
         if value_equal(item.as_datum(), needle, ctx)? {
           continue;
         }
@@ -337,6 +351,16 @@ fn build_array<'a>(
     .alloc_array(built.as_bytes())
     .ok_or(Error::InvalidArgument("corrupt constructed array"))?;
   Ok(Datum::Array(stored))
+}
+
+/// Rejects a multidimensional array where only a flat sequence is defined.
+fn ensure_1d(arr: PgArrayRef<'_>) -> Result<()> {
+  if arr.ndim() > 1 {
+    return Err(Error::InvalidArgument(
+      "multidimensional arrays are not supported",
+    ));
+  }
+  Ok(())
 }
 
 fn as_array(datum: Datum<'_>) -> Result<PgArrayRef<'_>> {

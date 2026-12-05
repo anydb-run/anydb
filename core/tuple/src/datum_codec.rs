@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use crate::{
   error::{Error, Result},
-  key_codec::{decode_i64, decode_memcmp, encode_i64, encode_memcmp, encoded_memcmp_len},
+  key_codec::{TupleBuf, checked_memcmp_len, decode_i64, decode_memcmp, encode_i64, encode_memcmp},
   vector::VectorFloat32Ref,
 };
 
@@ -70,17 +70,18 @@ pub enum KeyDatum<'a> {
 }
 
 /// Encodes one datum in comparable key form.
-pub fn encode_key(value: &KeyDatum<'_>, out: &mut Vec<u8>) -> Result<()> {
+pub fn encode_key<B: TupleBuf>(value: &KeyDatum<'_>, out: &mut B) -> Result<()> {
   encode(value, true, out)
 }
 
 /// Encodes one datum in non-comparable value form.
-pub fn encode_value(value: &KeyDatum<'_>, out: &mut Vec<u8>) -> Result<()> {
+pub fn encode_value<B: TupleBuf>(value: &KeyDatum<'_>, out: &mut B) -> Result<()> {
   encode(value, false, out)
 }
 
 /// Encodes a slice of datums in comparable key form.
-pub fn encode_key_li(value_li: &[KeyDatum<'_>], out: &mut Vec<u8>) -> Result<()> {
+pub fn encode_key_li<B: TupleBuf>(value_li: &[KeyDatum<'_>], out: &mut B) -> Result<()> {
+  ensure_min_last(value_li)?;
   for value in value_li {
     encode(value, true, out)?;
   }
@@ -88,15 +89,28 @@ pub fn encode_key_li(value_li: &[KeyDatum<'_>], out: &mut Vec<u8>) -> Result<()>
 }
 
 /// Encodes a slice of datums in non-comparable value form.
-pub fn encode_value_li(value_li: &[KeyDatum<'_>], out: &mut Vec<u8>) -> Result<()> {
+pub fn encode_value_li<B: TupleBuf>(value_li: &[KeyDatum<'_>], out: &mut B) -> Result<()> {
+  ensure_min_last(value_li)?;
   for value in value_li {
     encode(value, false, out)?;
   }
   Ok(())
 }
 
+/// Rejects a [`KeyDatum::Min`] followed by another datum.
+fn ensure_min_last(value_li: &[KeyDatum<'_>]) -> Result<()> {
+  if let Some(pos) = value_li
+    .iter()
+    .position(|value| matches!(value, KeyDatum::Min))
+    && pos + 1 != value_li.len()
+  {
+    return Err(Error::MinNotLast);
+  }
+  Ok(())
+}
+
 /// Writes one datum, selecting the comparable or value representation.
-fn encode(value: &KeyDatum<'_>, comparable: bool, out: &mut Vec<u8>) -> Result<()> {
+fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> Result<()> {
   match value {
     KeyDatum::Null => out.push(NIL_TAG),
     KeyDatum::Min => out.push(BYTES_TAG),
@@ -253,7 +267,10 @@ pub fn split_datum(data: &[u8]) -> Result<DatumSplit<'_>> {
     .ok_or(Error::UnexpectedEof("datum tag"))?;
   let len = match tag {
     NIL_TAG | MAX_TAG => 0,
-    BYTES_TAG => encoded_memcmp_len(rest),
+    // A lone `KeyDatum::Min` carries the tag without a frame; every other byte
+    // string must be a complete, well-formed memcomparable frame.
+    BYTES_TAG if rest.is_empty() => 0,
+    BYTES_TAG => checked_memcmp_len(rest)?,
     COMPACT_BYTES_TAG => {
       let (len, prefix_len) = decode_var_i64(rest)?;
       prefix_len
@@ -283,10 +300,13 @@ pub fn split_datum(data: &[u8]) -> Result<DatumSplit<'_>> {
         let mut dim_buf = [0_u8; 4];
         dim_buf.copy_from_slice(dim_raw);
         let dim = u32::from_le_bytes(dim_buf) as usize;
-        4 + dim.checked_mul(4).ok_or(Error::InvalidLength {
-          kind: "vector",
-          actual: rest.len(),
-        })?
+        dim
+          .checked_mul(4)
+          .and_then(|size| size.checked_add(4))
+          .ok_or(Error::InvalidLength {
+            kind: "vector",
+            actual: rest.len(),
+          })?
       }
     }
     other => return Err(Error::InvalidTag(other)),
@@ -359,7 +379,9 @@ const DIG_2_BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
 fn decimal_len(raw: &[u8]) -> Result<usize> {
   let (&precision, tail) = raw.split_first().ok_or(Error::Decimal)?;
   let (&fraction, _) = tail.split_first().ok_or(Error::Decimal)?;
-  if precision < fraction {
+  // TiKV `DecimalDecoder::read_decimal` requires a non-zero precision of at
+  // most 81 digits and at least one payload byte carrying the sign.
+  if precision == 0 || precision > 81 || precision < fraction {
     return Err(Error::Decimal);
   }
   let int_cnt = usize::from(precision - fraction);
@@ -373,7 +395,7 @@ fn decimal_len(raw: &[u8]) -> Result<usize> {
     + DIG_2_BYTES[int_left]
     + frac_word * WORD_SIZE
     + DIG_2_BYTES[frac_left];
-  if raw.len() < len {
+  if len < 3 || raw.len() < len {
     return Err(Error::UnexpectedEof("decimal datum"));
   }
   Ok(len)
@@ -427,7 +449,8 @@ fn json_len(raw: &[u8]) -> Result<usize> {
 }
 
 /// Writes an unsigned varint exactly as TiKV `encode_var_u64`.
-pub fn encode_var_u64(mut value: u64, out: &mut Vec<u8>) {
+pub fn encode_var_u64<B: TupleBuf>(mut value: u64, out: &mut B) {
+  out.reserve(10);
   while value >= 0x80 {
     out.push(0x80 | (value & 0x7F) as u8);
     value >>= 7;
@@ -436,7 +459,7 @@ pub fn encode_var_u64(mut value: u64, out: &mut Vec<u8>) {
 }
 
 /// Writes a signed varint exactly as TiKV `encode_var_i64`.
-pub fn encode_var_i64(value: i64, out: &mut Vec<u8>) {
+pub fn encode_var_i64<B: TupleBuf>(value: i64, out: &mut B) {
   let mut raw = (value as u64) << 1;
   if value < 0 {
     raw = !raw;
@@ -450,11 +473,12 @@ pub fn decode_var_u64(raw: &[u8]) -> Result<(u64, usize)> {
   let mut shift = 0_u32;
   for (index, byte) in raw.iter().copied().enumerate().take(10) {
     if index == 9 {
-      // The tenth byte contributes one bit and must not have continuation set.
-      if byte >= 0x80 {
+      // The tenth byte contributes exactly one bit: it must not request a
+      // continuation and any higher bit would overflow the 64-bit container.
+      if byte > 1 {
         return Err(Error::VarInt);
       }
-      value |= u64::from(byte & 0x01) << shift;
+      value |= u64::from(byte) << shift;
       return Ok((value, 10));
     }
     value |= u64::from(byte & 0x7F) << shift;

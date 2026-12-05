@@ -156,6 +156,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       host: self.sys_host.as_deref(),
       policy: dialect_policy::<D>(),
       now_micros: None,
+      effect: self.sys_host.as_ref().and_then(|host| host.effect()),
     }
   }
 

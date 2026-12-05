@@ -6,7 +6,7 @@
 //! value stack and never allocate.
 
 use coarsetime::Clock;
-use fancy_regex::Regex as FancyRegexRegex;
+use fancy_regex::{Regex as FancyRegexRegex, RegexBuilder as FancyRegexBuilder};
 use ihash::HashMap;
 use regex::Regex as RegexRegex;
 use uuid::Uuid;
@@ -15,8 +15,10 @@ mod fts;
 mod func_call;
 mod json;
 mod math;
-pub(crate) mod ops;
-mod string;
+pub(crate) mod op;
+pub(crate) use op as ops;
+pub(crate) mod text;
+pub(crate) use text as string;
 mod time;
 mod vector;
 
@@ -24,13 +26,13 @@ use core::{
   cell::{Cell, RefCell},
   ops::Range,
 };
-use std::thread_local;
 
 use anydb_base::{Datum, PgArrayRef, PgNumeric, SqlType};
 pub(crate) use ops::type_name;
 use smallvec::SmallVec;
 
 use crate::{
+  effect::EvalEffect,
   error::{Error, Result},
   func::FuncId,
   ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp},
@@ -40,11 +42,14 @@ use crate::{
 /// Maximum number of pending frames for one expression.
 pub const MAX_FRAME: usize = 512;
 
-/// Maximum entries retained in the thread-local regex cache.
+/// Default bound on any [`RegexStore`], including session-shared stores.
+const DEFAULT_REGEX_CAP: usize = 512;
+/// Maximum entries retained in the per-thread regex cache.
 const THREAD_REGEX_CACHE_CAP: usize = 64;
-
-/// Regular-expression cache keyed by pattern and then by inline flags.
-type RegexCache<T> = HashMap<String, HashMap<String, T>>;
+/// Entries sampled when evicting one compiled regular expression.
+const REGEX_EVICT_SAMPLE: usize = 8;
+/// Backtracking step limit for the `fancy_regex` fallback engine.
+const FANCY_BACKTRACK_LIMIT: usize = 1_000_000;
 
 /// Compiled regular expression tiered between linear-time DFA (`regex`)
 /// and backtracking (`fancy_regex`) engines.
@@ -54,41 +59,112 @@ pub(crate) enum CompiledRegex {
   Fancy(FancyRegexRegex),
 }
 
-/// Lifetime-independent cache of compiled regular expressions shared across rows.
-#[derive(Debug, Clone, Default)]
+/// Cache key of one compiled regular expression.
+type RegexKey = (String, u8);
+
+/// One cached regular expression with its last-use stamp.
+#[derive(Debug, Clone)]
+struct RegexEntry {
+  compiled: CompiledRegex,
+  last: u64,
+}
+
+/// Lifetime-independent, bounded cache of compiled regular expressions shared
+/// across rows.
+#[derive(Debug, Clone)]
 pub struct RegexStore {
-  regex_li: RegexCache<CompiledRegex>,
-  entry_cnt: usize,
+  entry_li: HashMap<RegexKey, RegexEntry>,
+  cap: usize,
+  clock: u64,
+}
+
+impl Default for RegexStore {
+  fn default() -> Self {
+    Self {
+      entry_li: HashMap::default(),
+      cap: DEFAULT_REGEX_CAP,
+      clock: 0,
+    }
+  }
 }
 
 impl RegexStore {
-  fn get(&self, pattern: &str, flag: &str) -> Option<&CompiledRegex> {
-    self
-      .regex_li
-      .get(pattern)
-      .and_then(|flag_map| flag_map.get(flag))
+  /// Builds a cache bounded to `cap` entries.
+  pub fn with_capacity(cap: usize) -> Self {
+    Self {
+      entry_li: HashMap::default(),
+      cap: cap.max(1),
+      clock: 0,
+    }
   }
 
-  fn insert(&mut self, pattern: &str, flag: &str, compiled: CompiledRegex, cap: Option<usize>) {
-    if cap.is_some_and(|limit| self.entry_cnt >= limit) {
-      self.regex_li.clear();
-      self.entry_cnt = 0;
+  /// Touches one entry, returning it with a fresh use stamp.
+  fn lookup(&mut self, pattern: &str, mask: u8) -> Option<&CompiledRegex> {
+    self.clock += 1;
+    let clock = self.clock;
+    let entry = self.entry_li.get_mut(&(pattern.to_owned(), mask))?;
+    entry.last = clock;
+    Some(&entry.compiled)
+  }
+
+  /// Inserts one compiled expression, evicting a sampled oldest entry when the
+  /// cache is full, and returns the stored reference.
+  fn insert(
+    &mut self,
+    pattern: &str,
+    mask: u8,
+    compiled: CompiledRegex,
+    cap: Option<usize>,
+  ) -> &CompiledRegex {
+    if let Some(limit) = cap {
+      self.cap = limit.max(1);
     }
-    let prev = self
-      .regex_li
-      .entry(pattern.to_owned())
-      .or_default()
-      .insert(flag.to_owned(), compiled);
-    if prev.is_none() {
-      self.entry_cnt += 1;
+    self.clock += 1;
+    let now = self.clock;
+    if self.entry_li.len() >= self.cap {
+      self.evict_one();
+    }
+    let entry = self
+      .entry_li
+      .entry((pattern.to_owned(), mask))
+      .or_insert(RegexEntry {
+        compiled,
+        last: now,
+      });
+    entry.last = now;
+    &entry.compiled
+  }
+
+  /// Evicts one of the least recently used sampled entries.
+  fn evict_one(&mut self) {
+    let mut victim: Option<(RegexKey, u64)> = None;
+    for (key, entry) in self.entry_li.iter().take(REGEX_EVICT_SAMPLE) {
+      if victim.as_ref().is_none_or(|(_, last)| entry.last < *last) {
+        victim = Some((key.clone(), entry.last));
+      }
+    }
+    if let Some((key, _)) = victim {
+      self.entry_li.remove(&key);
     }
   }
 }
 
-thread_local! {
-  static THREAD_REGEX_CACHE: RefCell<RegexStore> = RefCell::new(RegexStore::default());
+/// Compresses the inline flags used for compilation into one bitmask.
+fn regex_flag_mask(flag: &str) -> u8 {
+  let mut mask = 0_u8;
+  for byte in flag.bytes() {
+    match byte {
+      b'i' => mask |= 1 << 0,
+      b'm' => mask |= 1 << 1,
+      b's' => mask |= 1 << 2,
+      b'x' => mask |= 1 << 3,
+      _ => {}
+    }
+  }
+  mask
 }
 
+/// Looks up or compiles one regular expression in a bounded cache.
 fn with_regex_cache<R>(
   cache: &RefCell<RegexStore>,
   cap: Option<usize>,
@@ -96,20 +172,30 @@ fn with_regex_cache<R>(
   flag: &str,
   f: impl FnOnce(&CompiledRegex) -> Result<R>,
 ) -> Result<R> {
-  if let Some(hit) = cache.borrow().get(pattern, flag) {
+  let mask = regex_flag_mask(flag);
+  if let Some(hit) = cache.borrow_mut().lookup(pattern, mask) {
     return f(hit);
   }
   let source = flagged_source(pattern, flag);
   let compiled = match RegexRegex::new(&source) {
     Ok(fast) => CompiledRegex::Fast(fast),
-    Err(_) => CompiledRegex::Fancy(FancyRegexRegex::new(&source)?),
+    // Only a syntax error may fall back to the backtracking engine; a pattern
+    // rejected for size must stay rejected instead of becoming a ReDoS vector.
+    Err(regex::Error::Syntax(_)) => CompiledRegex::Fancy(
+      FancyRegexBuilder::new(&source)
+        .backtrack_limit(FANCY_BACKTRACK_LIMIT)
+        .build()?,
+    ),
+    Err(error) => return Err(Error::Regex(error)),
   };
-  cache.borrow_mut().insert(pattern, flag, compiled, cap);
-  let store = cache.borrow();
-  let hit = store
-    .get(pattern, flag)
-    .ok_or(Error::InvalidArgument("regex cache entry missing"))?;
+  let mut store = cache.borrow_mut();
+  let hit = store.insert(pattern, mask, compiled, cap);
   f(hit)
+}
+
+thread_local! {
+  static THREAD_REGEX_CACHE: RefCell<RegexStore> =
+    RefCell::new(RegexStore::with_capacity(THREAD_REGEX_CACHE_CAP));
 }
 
 /// Engine-neutral runtime policy for dialect-specific expression semantics.
@@ -197,12 +283,29 @@ impl Default for EvalPolicy {
 ///
 /// The arena means string and `numeric` results can borrow from the context
 /// for the lifetime of one `eval_row` call, while arithmetic stays untouched.
+/// Result arena owned by the context or borrowed from a batch driver.
+enum ScratchSlot<'a> {
+  Owned(Scratch),
+  Borrowed(&'a Scratch),
+}
+
+impl ScratchSlot<'_> {
+  #[inline]
+  fn get(&self) -> &Scratch {
+    match self {
+      Self::Owned(scratch) => scratch,
+      Self::Borrowed(scratch) => scratch,
+    }
+  }
+}
+
 pub struct EvalCtx<'a> {
   col_li: &'a [Datum<'a>],
   param_li: &'a [Datum<'a>],
-  scratch: Scratch,
-  now_micros: Cell<Option<i64>>,
+  scratch: ScratchSlot<'a>,
+  now_micro: Cell<Option<i64>>,
   ext_regex: Option<&'a RefCell<RegexStore>>,
+  effect: Option<&'a RefCell<EvalEffect>>,
   policy: EvalPolicy,
 }
 
@@ -212,9 +315,10 @@ impl<'a> EvalCtx<'a> {
     Self {
       col_li,
       param_li,
-      scratch: Scratch::default(),
-      now_micros: Cell::new(None),
+      scratch: ScratchSlot::Owned(Scratch::default()),
+      now_micro: Cell::new(None),
       ext_regex: None,
+      effect: None,
       policy: EvalPolicy::PG,
     }
   }
@@ -225,24 +329,27 @@ impl<'a> EvalCtx<'a> {
     param_li: &'a [Datum<'a>],
     ext_regex: &'a RefCell<RegexStore>,
   ) -> Self {
-    Self {
-      col_li,
-      param_li,
-      scratch: Scratch::default(),
-      now_micros: Cell::new(None),
-      ext_regex: Some(ext_regex),
-      policy: EvalPolicy::PG,
-    }
+    Self::new(col_li, param_li).with_regex_store(ext_regex)
   }
 
   /// Builds a context with an explicit statement timestamp.
-  pub fn with_now(col_li: &'a [Datum<'a>], param_li: &'a [Datum<'a>], now_micros: i64) -> Self {
+  pub fn with_now(col_li: &'a [Datum<'a>], param_li: &'a [Datum<'a>], now_micro: i64) -> Self {
+    Self::new(col_li, param_li).with_now_micro(now_micro)
+  }
+
+  /// Builds a context borrowing a batch-wide result arena.
+  pub(crate) fn with_scratch(
+    col_li: &'a [Datum<'a>],
+    param_li: &'a [Datum<'a>],
+    scratch: &'a Scratch,
+  ) -> Self {
     Self {
       col_li,
       param_li,
-      scratch: Scratch::default(),
-      now_micros: Cell::new(Some(now_micros)),
+      scratch: ScratchSlot::Borrowed(scratch),
+      now_micro: Cell::new(None),
       ext_regex: None,
+      effect: None,
       policy: EvalPolicy::PG,
     }
   }
@@ -251,7 +358,7 @@ impl<'a> EvalCtx<'a> {
   #[must_use]
   pub fn with_now_opt(self, now_micros: Option<i64>) -> Self {
     if let Some(ts) = now_micros {
-      self.now_micros.set(Some(ts));
+      self.now_micro.set(Some(ts));
     }
     self
   }
@@ -263,6 +370,27 @@ impl<'a> EvalCtx<'a> {
     self
   }
 
+  /// Installs the statement timestamp.
+  #[must_use]
+  pub fn with_now_micro(self, now_micro: i64) -> Self {
+    self.now_micro.set(Some(now_micro));
+    self
+  }
+
+  /// Installs the shared compiled-regex cache.
+  #[must_use]
+  pub const fn with_regex_store(mut self, ext_regex: &'a RefCell<RegexStore>) -> Self {
+    self.ext_regex = Some(ext_regex);
+    self
+  }
+
+  /// Binds the collector owned by the executing session.
+  #[must_use]
+  pub const fn with_effect(mut self, effect: &'a RefCell<EvalEffect>) -> Self {
+    self.effect = Some(effect);
+    self
+  }
+
   /// Dialect expression policy in effect.
   #[inline]
   pub const fn policy(&self) -> EvalPolicy {
@@ -271,15 +399,45 @@ impl<'a> EvalCtx<'a> {
 
   /// Statement timestamp in microseconds since the Unix epoch.
   #[inline]
-  pub fn now_micros(&self) -> i64 {
-    match self.now_micros.get() {
+  pub fn now_micro(&self) -> i64 {
+    match self.now_micro.get() {
       Some(ts) => ts,
       None => {
-        let ts = coarse_now_micros();
-        self.now_micros.set(Some(ts));
+        let ts = coarse_now_micro();
+        self.now_micro.set(Some(ts));
         ts
       }
     }
+  }
+
+  /// Records one `pg_notify` effect against the bound session collector.
+  ///
+  /// # Errors
+  ///
+  /// Fails when the statement was evaluated without a session collector.
+  pub(crate) fn effect_notify(&self, channel: &str, payload: &str) -> Result<()> {
+    let Some(effect) = self.effect else {
+      return Err(Error::InvalidArgument(
+        "system function requires session context",
+      ));
+    };
+    effect.borrow_mut().push_notify(channel, payload);
+    Ok(())
+  }
+
+  /// Adds one `pg_sleep` duration to the bound session collector.
+  ///
+  /// # Errors
+  ///
+  /// Fails when the statement was evaluated without a session collector.
+  pub(crate) fn effect_sleep(&self, sec: f64) -> Result<()> {
+    let Some(effect) = self.effect else {
+      return Err(Error::InvalidArgument(
+        "system function requires session context",
+      ));
+    };
+    effect.borrow_mut().add_sleep(sec);
+    Ok(())
   }
 
   /// Column value at `slot`.
@@ -305,37 +463,51 @@ impl<'a> EvalCtx<'a> {
   /// Copies text into the result arena.
   #[inline]
   pub(crate) fn alloc_text(&self, text: &str) -> &str {
-    self.scratch.alloc_text(text)
+    self.scratch.get().alloc_text(text)
+  }
+
+  /// Adopts an existing string without copying it.
+  #[inline]
+  pub(crate) fn alloc_text_owned(&self, text: String) -> &str {
+    self.scratch.get().alloc_text_owned(text)
   }
 
   /// Copies bytes into the result arena.
   #[inline]
-  pub(crate) fn alloc_bytes(&self, raw: &[u8]) -> &[u8] {
-    self.scratch.alloc_bytes(raw)
+  pub(crate) fn alloc_raw(&self, raw: &[u8]) -> &[u8] {
+    self.scratch.get().alloc_raw(raw)
   }
 
   /// Allocates a value owned by the arena.
   #[inline]
   pub(crate) fn alloc_numeric(&self, value: PgNumeric) -> &PgNumeric {
-    self.scratch.alloc_numeric(value)
+    self.scratch.get().alloc_numeric(value)
   }
 
   /// Copies packed array bytes into the result arena and returns a borrowed [`PgArrayRef`].
   #[inline]
   pub(crate) fn alloc_array(&self, raw: &[u8]) -> Option<PgArrayRef<'_>> {
-    PgArrayRef::from_bytes(self.scratch.alloc_bytes(raw))
+    PgArrayRef::from_bytes(self.scratch.get().alloc_raw(raw))
   }
 
   /// Copies vector elements into the result arena and returns a borrowed slice.
   #[inline]
   pub(crate) fn alloc_vector(&self, value_li: &[f32]) -> &[f32] {
-    self.scratch.alloc_vector(value_li)
+    self.scratch.get().alloc_vector(value_li)
+  }
+
+  /// Adopts an existing vector without copying its elements.
+  #[inline]
+  pub(crate) fn alloc_vector_owned(&self, value_li: Vec<f32>) -> &[f32] {
+    self.scratch.get().alloc_vector_owned(value_li)
   }
 
   /// Drops allocated results while keeping their capacity.
   #[inline]
   pub fn reset(&mut self) {
-    self.scratch.reset();
+    if let ScratchSlot::Owned(scratch) = &mut self.scratch {
+      scratch.reset();
+    }
   }
 
   /// Runs `f` with a borrowed cached compiled regular expression, preferring
@@ -357,6 +529,16 @@ impl<'a> EvalCtx<'a> {
 /// Casts one borrowed datum into `to` using `ctx` for text/numeric arena outputs.
 pub fn cast_datum<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   ops::cast_value(value, to, ctx)
+}
+
+/// Folds an empty text value into SQL `NULL` under Oracle semantics.
+#[inline]
+pub(crate) fn normalize<'a>(ctx: &EvalCtx<'a>, value: Datum<'a>) -> Datum<'a> {
+  if ctx.policy().empty_str_is_null && matches!(value, Datum::Text("")) {
+    Datum::Null
+  } else {
+    value
+  }
 }
 
 /// Prepends inline flags to a regular expression source.
@@ -435,7 +617,7 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
         let value = val_li
           .pop()
           .ok_or(Error::InvalidArgument("missing operand"))?;
-        val_li.push(ops::eval_unary(op, value, ctx)?);
+        val_li.push(normalize(ctx, ops::eval_unary(op, value, ctx)?));
       }
       Task::Binary(op) => {
         let right = val_li
@@ -444,13 +626,13 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
         let left = val_li
           .pop()
           .ok_or(Error::InvalidArgument("missing operand"))?;
-        val_li.push(ops::eval_binary(op, left, right, ctx)?);
+        val_li.push(normalize(ctx, ops::eval_binary(op, left, right, ctx)?));
       }
       Task::Cast(to) => {
         let value = val_li
           .pop()
           .ok_or(Error::InvalidArgument("missing operand"))?;
-        val_li.push(ops::cast_value(value, to, ctx)?);
+        val_li.push(normalize(ctx, ops::cast_value(value, to, ctx)?));
       }
       Task::Func { id, arg_len } => {
         let len = arg_len as usize;
@@ -460,7 +642,7 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
           .ok_or(Error::InvalidArgument("missing function arguments"))?;
         let value = func_call::call(id, &val_li[start..], ctx)?;
         val_li.truncate(start);
-        val_li.push(value);
+        val_li.push(normalize(ctx, value));
       }
       Task::AndTest(right) => {
         let left = val_li
@@ -546,6 +728,17 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
         let condition = val_li
           .pop()
           .ok_or(Error::InvalidArgument("missing condition"))?;
+        // A `CASE` arm is a boolean predicate; any other value is a binder bug
+        // and must not be silently treated as false.
+        match condition {
+          Datum::Bool(_) | Datum::Null => {}
+          other => {
+            return Err(Error::TypeMismatch {
+              expected: "bool",
+              actual: ops::type_name(other),
+            });
+          }
+        }
         if matches!(condition, Datum::Bool(true)) {
           let then_id = arg_at(ir, when_li.start + pos * 2 + 1)?;
           task_li.push(Task::Eval(then_id));
@@ -562,9 +755,12 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
         }
       }
       Task::Coalesce { arg_li, pos } => {
-        let value = val_li
-          .pop()
-          .ok_or(Error::InvalidArgument("missing argument"))?;
+        let value = normalize(
+          ctx,
+          val_li
+            .pop()
+            .ok_or(Error::InvalidArgument("missing argument"))?,
+        );
         if !value.is_null() {
           val_li.push(value);
         } else if pos + 1 < arg_li.end - arg_li.start {
@@ -625,17 +821,11 @@ fn eval_node<'a>(
     ExprNode::Uint128(value) => val_li.push(Datum::Uint128(*value)),
     ExprNode::Float4(value) => val_li.push(Datum::Float4(*value)),
     ExprNode::Float8(value) => val_li.push(Datum::Float8(*value)),
-    ExprNode::Text(text) => {
-      if ctx.policy().empty_str_is_null && text.is_empty() {
-        val_li.push(Datum::Null);
-      } else {
-        val_li.push(Datum::Text(text));
-      }
-    }
+    ExprNode::Text(text) => val_li.push(normalize(ctx, Datum::Text(text))),
     ExprNode::Bytea(raw) => val_li.push(Datum::Bytea(raw)),
     ExprNode::Uuid(raw) => val_li.push(Datum::Uuid(Uuid::from_bytes(*raw))),
-    ExprNode::Column(slot) => val_li.push(ctx.column(*slot)?),
-    ExprNode::Param(slot) => val_li.push(ctx.param(*slot)?),
+    ExprNode::Column(slot) => val_li.push(normalize(ctx, ctx.column(*slot)?)),
+    ExprNode::Param(slot) => val_li.push(normalize(ctx, ctx.param(*slot)?)),
     ExprNode::Unary { op, arg } => {
       task_li.push(Task::Unary(*op));
       task_li.push(Task::Eval(*arg));
@@ -759,7 +949,7 @@ fn or_checked<'a>(left: Datum<'a>, right: Datum<'a>) -> Result<Datum<'a>> {
 }
 
 /// Coarse wall-clock timestamp in microseconds.
-fn coarse_now_micros() -> i64 {
+fn coarse_now_micro() -> i64 {
   i64::try_from(Clock::now_since_epoch().as_micros()).unwrap_or(i64::MAX)
 }
 

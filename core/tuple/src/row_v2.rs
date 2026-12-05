@@ -8,9 +8,18 @@
 //! `u32_le`. Column identifiers start at one. A checksum trailer is either
 //! `header(1) | crc32_le(4)` or `header(1) | crc32_le(4) | extra_crc32_le(4)`.
 
+use core::cmp::Ordering;
+
 use crc32fast::Hasher;
+use smallvec::SmallVec;
 
 use crate::error::{Error, Result};
+
+/// Inline capacity of the encoder column tables.
+const COL_INLINE_CNT: usize = 32;
+
+/// One non-null column while encoding.
+type ColumnPair<'a> = (i64, &'a [u8]);
 
 /// First byte of every v2 row.
 pub const ROW_VERSION: u8 = 0x80;
@@ -79,14 +88,21 @@ pub struct ChecksumSink<'a>(&'a mut Hasher);
 impl ChecksumSink<'_> {
   /// Feeds canonical column bytes straight into the active CRC32 hasher.
   #[inline]
-  pub fn update(&mut self, bytes: &[u8]) {
-    self.0.update(bytes);
+  pub fn update(&mut self, raw: &[u8]) {
+    self.0.update(raw);
   }
 }
 
 /// Encodes a row without a checksum trailer.
 pub fn encode_row(col_li: &[RowColumn<'_>]) -> Result<Vec<u8>> {
-  encode_row_inner(col_li, None, |_, _, _| Ok(()))
+  let mut out = Vec::new();
+  encode_row_into(col_li, &mut out)?;
+  Ok(out)
+}
+
+/// Encodes a row without a checksum trailer into a reusable buffer.
+pub fn encode_row_into(col_li: &[RowColumn<'_>], out: &mut Vec<u8>) -> Result<()> {
+  encode_row_inner(col_li, None, out, |_, _, _| Ok(()))
 }
 
 /// Encodes a row with a CRC32 trailer computed over canonical column values.
@@ -120,32 +136,84 @@ pub fn encode_row_with_checksum_stream<F>(
 where
   F: FnMut(i64, &[u8], &mut ChecksumSink<'_>) -> Result<()>,
 {
+  let mut out = Vec::new();
+  encode_row_with_checksum_stream_into(col_li, spec, &mut out, canonical)?;
+  Ok(out)
+}
+
+/// Encodes a row with a streaming CRC32 callback into a reusable buffer.
+pub fn encode_row_with_checksum_stream_into<F>(
+  col_li: &[RowColumn<'_>],
+  spec: RowChecksumSpec,
+  out: &mut Vec<u8>,
+  canonical: F,
+) -> Result<()>
+where
+  F: FnMut(i64, &[u8], &mut ChecksumSink<'_>) -> Result<()>,
+{
   if spec.version > 0b111 {
     return Err(Error::ChecksumHeader(spec.version));
   }
-  encode_row_inner(col_li, Some(spec), canonical)
+  encode_row_inner(col_li, Some(spec), out, canonical)
 }
 
 /// Shared encoder; the canonicalizer is only invoked when a checksum is set.
 fn encode_row_inner<F>(
   col_li: &[RowColumn<'_>],
   checksum: Option<RowChecksumSpec>,
+  out: &mut Vec<u8>,
   mut canonical: F,
-) -> Result<Vec<u8>>
+) -> Result<()>
 where
   F: FnMut(i64, &[u8], &mut ChecksumSink<'_>) -> Result<()>,
 {
-  let mut non_null = Vec::with_capacity(col_li.len());
-  let mut null_id = Vec::with_capacity(col_li.len());
+  let mut non_null: SmallVec<[ColumnPair<'_>; COL_INLINE_CNT]> =
+    SmallVec::with_capacity(col_li.len());
+  let mut null_id: SmallVec<[i64; COL_INLINE_CNT]> = SmallVec::with_capacity(col_li.len());
+  let mut payload_len = 0_usize;
+  let mut max_id = 0_i64;
+  let mut non_null_ascending = true;
+  let mut null_ascending = true;
+  let mut last_non_null = 0_i64;
+  let mut last_null = 0_i64;
   for column in col_li {
     validate_id(column.id)?;
+    max_id = max_id.max(column.id);
     match column.value {
-      Some(value) => non_null.push((column.id, value)),
-      None => null_id.push(column.id),
+      Some(value) => {
+        payload_len = payload_len
+          .checked_add(value.len())
+          .ok_or(Error::OffsetOverflow)?;
+        if column.id <= last_non_null {
+          non_null_ascending = false;
+        }
+        last_non_null = column.id;
+        non_null.push((column.id, value));
+      }
+      None => {
+        if column.id <= last_null {
+          null_ascending = false;
+        }
+        last_null = column.id;
+        null_id.push(column.id);
+      }
     }
   }
-  non_null.sort_unstable_by_key(|(id, _)| *id);
-  null_id.sort_unstable();
+  if non_null.len() > u16::MAX as usize || null_id.len() > u16::MAX as usize {
+    return Err(Error::InvalidLength {
+      kind: "row column count",
+      actual: non_null.len().max(null_id.len()),
+    });
+  }
+  if payload_len > u32::MAX as usize {
+    return Err(Error::OffsetOverflow);
+  }
+  if !non_null_ascending {
+    non_null.sort_unstable_by_key(|(id, _)| *id);
+  }
+  if !null_ascending {
+    null_id.sort_unstable();
+  }
   for pair in non_null.windows(2) {
     if pair[0].0 == pair[1].0 {
       return Err(Error::ColumnOrder(pair[0].0));
@@ -156,44 +224,36 @@ where
       return Err(Error::ColumnOrder(pair[0]));
     }
   }
-  for id in &null_id {
-    if non_null
-      .binary_search_by_key(id, |(column_id, _)| *column_id)
-      .is_ok()
-    {
-      return Err(Error::ColumnOrder(*id));
+  if !(non_null_ascending && null_ascending) || overlap_possible(&non_null, &null_id) {
+    let mut non_null_pos = 0_usize;
+    let mut null_pos = 0_usize;
+    while non_null_pos < non_null.len() && null_pos < null_id.len() {
+      let left = non_null[non_null_pos].0;
+      let right = null_id[null_pos];
+      match left.cmp(&right) {
+        Ordering::Equal => return Err(Error::ColumnOrder(left)),
+        Ordering::Less => non_null_pos += 1,
+        Ordering::Greater => null_pos += 1,
+      }
     }
   }
 
-  if non_null.len() > u16::MAX as usize || null_id.len() > u16::MAX as usize {
-    return Err(Error::InvalidLength {
-      kind: "row column count",
-      actual: non_null.len().max(null_id.len()),
-    });
-  }
+  let big = payload_len > u16::MAX as usize || max_id > SMALL_ID_MAX;
+  let id_w = if big { 4 } else { 1 };
+  let off_w = if big { 4 } else { 2 };
+  let trailer_len = match checksum {
+    None => 0,
+    Some(spec) if spec.extra.is_some() => 9,
+    Some(_) => 5,
+  };
+  let capacity = 6
+    + (non_null.len() + null_id.len()) * id_w
+    + non_null.len() * off_w
+    + payload_len
+    + trailer_len;
+  out.clear();
+  out.reserve(capacity);
 
-  let mut payload_len = 0_usize;
-  for (_, value) in &non_null {
-    payload_len = payload_len
-      .checked_add(value.len())
-      .ok_or(Error::OffsetOverflow)?;
-  }
-  if payload_len > u32::MAX as usize {
-    return Err(Error::OffsetOverflow);
-  }
-
-  let mut big = payload_len > u16::MAX as usize;
-  for &(id, _) in &non_null {
-    if id > SMALL_ID_MAX {
-      big = true;
-    }
-  }
-  if null_id.iter().any(|id| *id > SMALL_ID_MAX) {
-    big = true;
-  }
-
-  let mut out =
-    Vec::with_capacity(8 + (non_null.len() + null_id.len()) * 4 + non_null.len() * 4 + payload_len);
   out.push(ROW_VERSION);
   let mut flag = 0_u8;
   if big {
@@ -207,16 +267,16 @@ where
   out.extend_from_slice(&(null_id.len() as u16).to_le_bytes());
 
   for &(id, _) in &non_null {
-    push_id(&mut out, big, id);
+    push_id(out, big, id);
   }
   for &id in &null_id {
-    push_id(&mut out, big, id);
+    push_id(out, big, id);
   }
 
   let mut offset = 0_usize;
   for (_, value) in &non_null {
     offset += value.len();
-    push_offset(&mut out, big, offset)?;
+    push_offset(out, big, offset)?;
   }
   for (_, value) in &non_null {
     out.extend_from_slice(value);
@@ -238,7 +298,26 @@ where
       out.extend_from_slice(&extra.to_le_bytes());
     }
   }
-  Ok(out)
+  Ok(())
+}
+
+/// Whether two individually sorted identifier lists may intersect.
+///
+/// When both lists are already ascending a cheap range comparison can still
+/// prove they are disjoint, letting the dual-pointer pass be skipped.
+#[inline]
+fn overlap_possible(non_null: &[ColumnPair<'_>], null_id: &[i64]) -> bool {
+  match (
+    non_null.first(),
+    non_null.last(),
+    null_id.first(),
+    null_id.last(),
+  ) {
+    (Some(first), Some(last), Some(null_first), Some(null_last)) => {
+      first.0 <= *null_last && *null_first <= last.0
+    }
+    _ => false,
+  }
 }
 
 /// Rejects identifiers outside the v2 range.
@@ -294,8 +373,23 @@ pub struct RowV2<'a> {
   checksum: Option<RowChecksum>,
 }
 
+/// One projected column of [`RowV2::project_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCell<'a> {
+  /// The row stores a value.
+  Value(&'a [u8]),
+  /// The row explicitly stores SQL `NULL`.
+  Null,
+  /// The column is absent from this row, so a schema default applies.
+  Absent,
+}
+
 impl<'a> RowV2<'a> {
-  /// Parses and validates a row payload.
+  /// Splits the header in constant time.
+  ///
+  /// Structural order, offset monotonicity and identifier disjointness are not
+  /// checked here so point lookups stay `O(1)`; call [`Self::validate`] when a
+  /// row crosses a trust boundary.
   pub fn parse(origin: &'a [u8]) -> Result<Self> {
     let mut cursor = origin;
     let version = take(&mut cursor, 1, "row version")?[0];
@@ -345,7 +439,10 @@ impl<'a> RowV2<'a> {
       let payload_len = if non_null_cnt == 0 {
         0
       } else {
-        read_offset(offset_raw, big, non_null_cnt - 1)
+        offset_at_raw(offset_raw, big, non_null_cnt - 1).ok_or(Error::InvalidLength {
+          kind: "row offset",
+          actual: non_null_cnt,
+        })?
       };
       if payload_len > cursor.len() {
         return Err(Error::InvalidLength {
@@ -358,7 +455,11 @@ impl<'a> RowV2<'a> {
       (&cursor[..payload_len], Some(checksum))
     } else {
       if non_null_cnt != 0 {
-        let payload_len = read_offset(offset_raw, big, non_null_cnt - 1);
+        let payload_len =
+          offset_at_raw(offset_raw, big, non_null_cnt - 1).ok_or(Error::InvalidLength {
+            kind: "row offset",
+            actual: non_null_cnt,
+          })?;
         if payload_len != cursor.len() {
           return Err(Error::InvalidLength {
             kind: "row payload",
@@ -373,10 +474,6 @@ impl<'a> RowV2<'a> {
       }
       (cursor, None)
     };
-
-    validate_id_list(non_null_id, big, non_null_cnt)?;
-    validate_id_list(null_id, big, null_cnt)?;
-    validate_offset_list(offset_raw, big, non_null_cnt, value.len())?;
 
     Ok(Self {
       origin,
@@ -408,30 +505,80 @@ impl<'a> RowV2<'a> {
     self.checksum
   }
 
+  /// Number of explicitly null columns.
+  #[inline]
+  fn null_cnt(&self) -> usize {
+    self.null_id.len() / if self.big { 4 } else { 1 }
+  }
+
   /// Reads one non-null identifier.
   #[inline]
   fn id_at(&self, index: usize) -> i64 {
-    read_id(self.non_null_id, self.big, index) as i64
+    if self.big {
+      let (chunk_li, _) = self.non_null_id.as_chunks::<4>();
+      chunk_li
+        .get(index)
+        .map_or(0, |chunk| u32::from_le_bytes(*chunk) as i64)
+    } else {
+      self
+        .non_null_id
+        .get(index)
+        .map_or(0, |byte| i64::from(*byte))
+    }
   }
 
   /// Reads one null identifier.
   #[inline]
   fn null_id_at(&self, index: usize) -> i64 {
-    read_id(self.null_id, self.big, index) as i64
+    if self.big {
+      let (chunk_li, _) = self.null_id.as_chunks::<4>();
+      chunk_li
+        .get(index)
+        .map_or(0, |chunk| u32::from_le_bytes(*chunk) as i64)
+    } else {
+      self.null_id.get(index).map_or(0, |byte| i64::from(*byte))
+    }
+  }
+
+  /// Reads one cumulative offset, or `None` when the list is truncated.
+  #[inline]
+  fn offset_at(&self, index: usize) -> Option<usize> {
+    offset_at_raw(self.offset_raw, self.big, index)
   }
 
   /// Extracts the value at non-null slot `index`.
   fn value_at(&self, index: usize) -> Result<&'a [u8]> {
-    let end = read_offset(self.offset_raw, self.big, index);
+    let end = self.offset_at(index).ok_or(Error::InvalidLength {
+      kind: "row offset",
+      actual: index,
+    })?;
     let start = if index == 0 {
       0
     } else {
-      read_offset(self.offset_raw, self.big, index - 1)
+      self.offset_at(index - 1).ok_or(Error::InvalidLength {
+        kind: "row offset",
+        actual: index,
+      })?
     };
     self.value.get(start..end).ok_or(Error::InvalidLength {
       kind: "row value",
       actual: end,
     })
+  }
+
+  /// Binary-searches one sorted identifier list without per-element width
+  /// branches.
+  #[inline]
+  fn search_id(&self, column_id: i64) -> Option<usize> {
+    if self.big {
+      let (chunk_li, _) = self.non_null_id.as_chunks::<4>();
+      let target = u32::try_from(column_id).ok()?;
+      chunk_li
+        .binary_search_by_key(&target, |chunk| u32::from_le_bytes(*chunk))
+        .ok()
+    } else {
+      self.non_null_id.binary_search(&(column_id as u8)).ok()
+    }
   }
 
   /// Returns the value of `column_id`, or `None` when it is null or absent.
@@ -442,27 +589,16 @@ impl<'a> RowV2<'a> {
     if column_id < ID_MIN || column_id > self.id_upper() {
       return Ok(None);
     }
-    let mut low = 0_usize;
-    let mut high = self.non_null_cnt;
-    while low < high {
-      let mid = low + (high - low) / 2;
-      if self.id_at(mid) < column_id {
-        low = mid + 1;
-      } else {
-        high = mid;
-      }
-    }
-    if low < self.non_null_cnt && self.id_at(low) == column_id {
-      Ok(Some(self.value_at(low)?))
-    } else {
-      Ok(None)
+    match self.search_id(column_id) {
+      Some(index) => self.value_at(index).map(Some),
+      None => Ok(None),
     }
   }
 
-  /// Returns `column_id`'s value, or `default` when it is null or absent.
+  /// Returns `column_id`'s value, or `default` when the column is absent.
   ///
-  /// PostgreSQL added columns use this to present a schema default without
-  /// rewriting existing rows.
+  /// An explicit SQL `NULL` always stays `None`; only a column missing from
+  /// both identifier lists (an added column) yields `default`.
   pub fn get_or_default(
     &self,
     column_id: i64,
@@ -478,18 +614,13 @@ impl<'a> RowV2<'a> {
   /// Projects sorted identifiers without decoding unrelated columns.
   ///
   /// `column_id_li` must be strictly ascending; both identifier lists are
-  /// walked by dual pointers, so the cost is `O(C + K)`. An explicit SQL `NULL`
-  /// yields `None`; a column absent from both lists is an added column and
-  /// yields `default`.
-  pub fn project_into(
-    &self,
-    column_id_li: &[i64],
-    default: Option<&'a [u8]>,
-    out: &mut Vec<Option<&'a [u8]>>,
-  ) -> Result<()> {
+  /// walked by dual pointers, so the cost is `O(C + K)`. The output
+  /// distinguishes an explicit SQL `NULL` from a column absent from the row,
+  /// so the caller can fill per-column schema defaults.
+  pub fn project_into(&self, column_id_li: &[i64], out: &mut Vec<RowCell<'a>>) -> Result<()> {
     out.clear();
     out.reserve(column_id_li.len());
-    let null_cnt = self.null_id.len() / if self.big { 4 } else { 1 };
+    let null_cnt = self.null_cnt();
     let mut next_non_null = 0_usize;
     let mut next_null = 0_usize;
     let mut previous = 0_i64;
@@ -505,11 +636,11 @@ impl<'a> RowV2<'a> {
         next_null += 1;
       }
       if next_non_null < self.non_null_cnt && self.id_at(next_non_null) == column_id {
-        out.push(Some(self.value_at(next_non_null)?));
+        out.push(RowCell::Value(self.value_at(next_non_null)?));
       } else if next_null < null_cnt && self.null_id_at(next_null) == column_id {
-        out.push(None);
+        out.push(RowCell::Null);
       } else {
-        out.push(default);
+        out.push(RowCell::Absent);
       }
     }
     Ok(())
@@ -520,18 +651,83 @@ impl<'a> RowV2<'a> {
     if column_id < ID_MIN || column_id > self.id_upper() {
       return false;
     }
-    let count = self.null_id.len() / if self.big { 4 } else { 1 };
-    let mut low = 0_usize;
-    let mut high = count;
-    while low < high {
-      let mid = low + (high - low) / 2;
-      if self.null_id_at(mid) < column_id {
-        low = mid + 1;
-      } else {
-        high = mid;
+    if self.big {
+      let (chunk_li, _) = self.null_id.as_chunks::<4>();
+      let Ok(target) = u32::try_from(column_id) else {
+        return false;
+      };
+      chunk_li
+        .binary_search_by_key(&target, |chunk| u32::from_le_bytes(*chunk))
+        .is_ok()
+    } else {
+      self.null_id.binary_search(&(column_id as u8)).is_ok()
+    }
+  }
+
+  /// Fully validates identifier ordering, offset monotonicity and identifier
+  /// disjointness in one `O(C)` scan.
+  pub fn validate(&self) -> Result<()> {
+    self.validate_id_list(self.non_null_id)?;
+    self.validate_id_list(self.null_id)?;
+    let mut previous = 0_usize;
+    for index in 0..self.non_null_cnt {
+      let offset = self.offset_at(index).ok_or(Error::InvalidLength {
+        kind: "row offset",
+        actual: index,
+      })?;
+      if offset < previous || offset > self.value.len() {
+        return Err(Error::InvalidLength {
+          kind: "row offset",
+          actual: offset,
+        });
+      }
+      previous = offset;
+    }
+    if self.non_null_cnt != 0 && previous != self.value.len() {
+      return Err(Error::InvalidLength {
+        kind: "row payload",
+        actual: previous,
+      });
+    }
+    let null_cnt = self.null_cnt();
+    let mut non_null_pos = 0_usize;
+    let mut null_pos = 0_usize;
+    while non_null_pos < self.non_null_cnt && null_pos < null_cnt {
+      let left = self.id_at(non_null_pos);
+      let right = self.null_id_at(null_pos);
+      match left.cmp(&right) {
+        Ordering::Equal => return Err(Error::ColumnOrder(left)),
+        Ordering::Less => non_null_pos += 1,
+        Ordering::Greater => null_pos += 1,
       }
     }
-    low < count && self.null_id_at(low) == column_id
+    Ok(())
+  }
+
+  /// Validates one raw identifier list as non-zero and strictly ascending.
+  fn validate_id_list(&self, raw: &[u8]) -> Result<()> {
+    let mut previous = 0_i64;
+    let mut check = |id: i64, first: bool| -> Result<()> {
+      if id < ID_MIN {
+        return Err(Error::InvalidColumnId(id));
+      }
+      if !first && id <= previous {
+        return Err(Error::ColumnOrder(id));
+      }
+      previous = id;
+      Ok(())
+    };
+    if self.big {
+      let (chunk_li, _) = raw.as_chunks::<4>();
+      for (index, chunk) in chunk_li.iter().enumerate() {
+        check(u32::from_le_bytes(*chunk) as i64, index == 0)?;
+      }
+    } else {
+      for (index, byte) in raw.iter().enumerate() {
+        check(i64::from(*byte), index == 0)?;
+      }
+    }
+    Ok(())
   }
 
   /// Recomputes the CRC32 trailer over canonical column values.
@@ -590,27 +786,6 @@ fn read_u16(raw: &[u8]) -> Result<u16> {
   Ok(u16::from_le_bytes(buf))
 }
 
-/// Reads one identifier from a raw list.
-fn read_id(raw: &[u8], big: bool, index: usize) -> u32 {
-  if big {
-    let start = index * 4;
-    u32::from_le_bytes([raw[start], raw[start + 1], raw[start + 2], raw[start + 3]])
-  } else {
-    u32::from(raw[index])
-  }
-}
-
-/// Reads one cumulative offset from a raw list.
-fn read_offset(raw: &[u8], big: bool, index: usize) -> usize {
-  if big {
-    let start = index * 4;
-    u32::from_le_bytes([raw[start], raw[start + 1], raw[start + 2], raw[start + 3]]) as usize
-  } else {
-    let start = index * 2;
-    u16::from_le_bytes([raw[start], raw[start + 1]]) as usize
-  }
-}
-
 /// Splits `len` bytes off the front of `cursor`.
 fn take<'a>(cursor: &mut &'a [u8], len: usize, kind: &'static str) -> Result<&'a [u8]> {
   if cursor.len() < len {
@@ -621,36 +796,21 @@ fn take<'a>(cursor: &mut &'a [u8], len: usize, kind: &'static str) -> Result<&'a
   Ok(head)
 }
 
-/// Validates that a raw identifier list is non-zero and strictly ascending.
-fn validate_id_list(raw: &[u8], big: bool, count: usize) -> Result<()> {
-  let mut previous = 0_i64;
-  for index in 0..count {
-    let id = read_id(raw, big, index) as i64;
-    if id < ID_MIN {
-      return Err(Error::InvalidColumnId(id));
-    }
-    if index > 0 && id <= previous {
-      return Err(Error::ColumnOrder(id));
-    }
-    previous = id;
+/// Reads one cumulative offset from a raw list, or `None` when truncated.
+fn offset_at_raw(raw: &[u8], big: bool, index: usize) -> Option<usize> {
+  if big {
+    raw
+      .as_chunks::<4>()
+      .0
+      .get(index)
+      .map(|chunk| u32::from_le_bytes(*chunk) as usize)
+  } else {
+    raw
+      .as_chunks::<2>()
+      .0
+      .get(index)
+      .map(|chunk| usize::from(u16::from_le_bytes(*chunk)))
   }
-  Ok(())
-}
-
-/// Validates that offsets are nondecreasing and inside the payload.
-fn validate_offset_list(raw: &[u8], big: bool, count: usize, payload_len: usize) -> Result<()> {
-  let mut previous = 0_usize;
-  for index in 0..count {
-    let offset = read_offset(raw, big, index);
-    if offset < previous || offset > payload_len {
-      return Err(Error::InvalidLength {
-        kind: "row offset",
-        actual: offset,
-      });
-    }
-    previous = offset;
-  }
-  Ok(())
 }
 
 /// Parses a five- or nine-byte checksum trailer.

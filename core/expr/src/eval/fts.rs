@@ -54,6 +54,22 @@ pub(crate) fn call<'a>(
       check_arg_range(id, arg_li, 2, 3)?;
       let raw_vec = as_text(arg(arg_li, 0, id)?)?;
       let raw_query = as_text(arg(arg_li, 1, id)?)?;
+      // PostgreSQL accepts a 0..=31 normalization bitmask; the shared kernel
+      // does not model those weightings, so a non-zero flag is rejected rather
+      // than silently ignored.
+      if let Some(normalization) = arg_li.get(2).copied() {
+        let flag = super::ops::as_i64(normalization)?;
+        if !(0..=31).contains(&flag) {
+          return Err(Error::InvalidArgument(
+            "ts_rank normalization must be between 0 and 31",
+          ));
+        }
+        if flag != 0 {
+          return Err(Error::InvalidArgument(
+            "ts_rank normalization flags are not supported",
+          ));
+        }
+      }
       if raw_query.trim().is_empty() {
         return Ok(Datum::Float8(0.0));
       }

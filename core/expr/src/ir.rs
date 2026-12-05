@@ -291,136 +291,335 @@ impl<'a> ExprIr<'a> {
 
   /// Folds a constant integer expression to `i64`.
   ///
-  /// Only literal integers and the checked integer operators are folded;
-  /// anything else yields `None`. This is a `const fn`, so it can run while a
-  /// generated module is being compiled.
+  /// The declared width of every intermediate value is preserved, so folding
+  /// agrees with [`crate::eval_row`] on narrow overflow, bitwise complement and
+  /// shifts; a shape that cannot be made to agree yields `None`. The explicit
+  /// depth bound keeps a cyclic or very deep IR from overflowing the stack.
   pub const fn fold_i64(&self, root: ExprId) -> Option<i64> {
-    let Some(node) = self.node(root) else {
-      return None;
-    };
-    match node {
-      ExprNode::Int1(value) => Some(*value as i64),
-      ExprNode::Int2(value) => Some(*value as i64),
-      ExprNode::Int4(value) => Some(*value as i64),
-      ExprNode::Int8(value) => Some(*value),
-      ExprNode::Int128(value) => {
-        if *value >= i64::MIN as i128 && *value <= i64::MAX as i128 {
-          Some(*value as i64)
+    match self.fold_typed(root, 0) {
+      Some((_, value)) => {
+        if value >= i64::MIN as i128 && value <= i64::MAX as i128 {
+          Some(value as i64)
         } else {
           None
         }
       }
-      ExprNode::Uint1(value) => Some(*value as i64),
-      ExprNode::Uint2(value) => Some(*value as i64),
-      ExprNode::Uint4(value) => Some(*value as i64),
+      None => None,
+    }
+  }
+
+  /// Folds one node, returning its declared type and mathematical value.
+  const fn fold_typed(&self, root: ExprId, depth: usize) -> Option<(SqlType, i128)> {
+    if depth > MAX_FOLD_DEPTH {
+      return None;
+    }
+    let Some(node) = self.node(root) else {
+      return None;
+    };
+    match node {
+      ExprNode::Int1(value) => Some((SqlType::Int1, *value as i128)),
+      ExprNode::Int2(value) => Some((SqlType::Int2, *value as i128)),
+      ExprNode::Int4(value) => Some((SqlType::Int4, *value as i128)),
+      ExprNode::Int8(value) => Some((SqlType::Int8, *value as i128)),
+      ExprNode::Int128(value) => Some((SqlType::Int128, *value)),
+      ExprNode::Uint1(value) => Some((SqlType::Uint1, *value as i128)),
+      ExprNode::Uint2(value) => Some((SqlType::Uint2, *value as i128)),
+      ExprNode::Uint4(value) => Some((SqlType::Uint4, *value as i128)),
       ExprNode::Uint8(value) => {
         if *value <= i64::MAX as u64 {
-          Some(*value as i64)
+          Some((SqlType::Uint8, *value as i128))
         } else {
           None
         }
       }
       ExprNode::Uint128(value) => {
         if *value <= i64::MAX as u128 {
-          Some(*value as i64)
+          Some((SqlType::Uint128, *value as i128))
         } else {
           None
         }
       }
-      ExprNode::Unary { op, arg } => match self.fold_i64(*arg) {
-        Some(value) => match op {
-          UnaryOp::Neg => value.checked_neg(),
-          UnaryOp::BitNot => Some(!value),
+      ExprNode::Unary { op, arg } => {
+        let (kind, value) = match self.fold_typed(*arg, depth + 1) {
+          Some(folded) => folded,
+          None => return None,
+        };
+        match op {
+          UnaryOp::Neg => {
+            if !is_signed_kind(kind) {
+              return None;
+            }
+            let value = match value.checked_neg() {
+              Some(value) => value,
+              None => return None,
+            };
+            if fits_signed(kind, value) {
+              Some((kind, value))
+            } else {
+              None
+            }
+          }
+          UnaryOp::BitNot => {
+            if is_signed_kind(kind) {
+              let width = width_of(kind);
+              Some((kind, truncate_signed(width, !value)))
+            } else {
+              let width = width_of(kind);
+              let value = !value & mask_of(width);
+              if fits_unsigned(kind, value) {
+                Some((kind, value))
+              } else {
+                None
+              }
+            }
+          }
           _ => None,
-        },
-        None => None,
-      },
-      ExprNode::Binary { op, left, right } => {
-        let left = match self.fold_i64(*left) {
-          Some(value) => value,
-          None => return None,
-        };
-        let right = match self.fold_i64(*right) {
-          Some(value) => value,
-          None => return None,
-        };
-        fold_binary(*op, left, right)
+        }
       }
-      ExprNode::Cast { arg, to } => match self.fold_i64(*arg) {
-        Some(value) => fold_cast(value, *to),
-        None => None,
-      },
+      ExprNode::Binary { op, left, right } => {
+        let (left_kind, left_value) = match self.fold_typed(*left, depth + 1) {
+          Some(folded) => folded,
+          None => return None,
+        };
+        let (right_kind, right_value) = match self.fold_typed(*right, depth + 1) {
+          Some(folded) => folded,
+          None => return None,
+        };
+        fold_binary_typed(*op, left_kind, left_value, right_kind, right_value)
+      }
+      ExprNode::Cast { arg, to } => {
+        let (_, value) = match self.fold_typed(*arg, depth + 1) {
+          Some(folded) => folded,
+          None => return None,
+        };
+        if is_signed_kind(*to) {
+          if fits_signed(*to, value) {
+            Some((*to, value))
+          } else {
+            None
+          }
+        } else if fits_unsigned(*to, value) {
+          Some((*to, value))
+        } else {
+          None
+        }
+      }
       _ => None,
     }
   }
 }
 
-/// Applies one checked integer operator during constant folding.
-const fn fold_binary(op: BinaryOp, left: i64, right: i64) -> Option<i64> {
-  match op {
-    BinaryOp::Add => left.checked_add(right),
-    BinaryOp::Sub => left.checked_sub(right),
-    BinaryOp::Mul => left.checked_mul(right),
-    BinaryOp::Div => {
-      if right == 0 {
-        None
-      } else {
-        left.checked_div(right)
-      }
-    }
-    BinaryOp::Mod => {
-      if right == 0 {
-        None
-      } else {
-        left.checked_rem(right)
-      }
-    }
-    BinaryOp::BitAnd => Some(left & right),
-    BinaryOp::BitOr => Some(left | right),
-    BinaryOp::BitXor => Some(left ^ right),
-    BinaryOp::Shl => {
-      if right < 0 || right >= i64::BITS as i64 {
-        None
-      } else {
-        left.checked_shl(right as u32)
-      }
-    }
-    BinaryOp::Shr => {
-      if right < 0 || right >= i64::BITS as i64 {
-        None
-      } else {
-        left.checked_shr(right as u32)
-      }
-    }
-    _ => None,
+/// Maximum recursion depth of constant folding.
+const MAX_FOLD_DEPTH: usize = 128;
+
+/// Declared width of an integer type in bits.
+const fn width_of(kind: SqlType) -> u32 {
+  match kind {
+    SqlType::Int1 | SqlType::Uint1 => 8,
+    SqlType::Int2 | SqlType::Uint2 => 16,
+    SqlType::Int4 | SqlType::Uint4 => 32,
+    SqlType::Int8 | SqlType::Uint8 => 64,
+    _ => 128,
   }
 }
 
-/// Narrows a folded `i64` to an integer target type.
-const fn fold_cast(value: i64, to: SqlType) -> Option<i64> {
-  match to {
-    SqlType::Int1 => {
-      if value >= i8::MIN as i64 && value <= i8::MAX as i64 {
-        Some(value)
-      } else {
-        None
+/// Whether a type is signed.
+const fn is_signed_kind(kind: SqlType) -> bool {
+  matches!(
+    kind,
+    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
+  )
+}
+
+/// Whether a type is unsigned.
+const fn is_unsigned_kind(kind: SqlType) -> bool {
+  matches!(
+    kind,
+    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
+  )
+}
+
+/// All-ones mask of `width` bits.
+const fn mask_of(width: u32) -> i128 {
+  if width >= 128 {
+    i128::MAX
+  } else {
+    (1_i128 << width) - 1
+  }
+}
+
+/// Truncates to `width` bits and sign-extends the result.
+const fn truncate_signed(width: u32, value: i128) -> i128 {
+  if width >= 128 {
+    return value;
+  }
+  let mask = mask_of(width);
+  let low = value & mask;
+  if low & (1_i128 << (width - 1)) != 0 {
+    low - (1_i128 << width)
+  } else {
+    low
+  }
+}
+
+/// Whether `value` fits one signed type.
+const fn fits_signed(kind: SqlType, value: i128) -> bool {
+  if !is_signed_kind(kind) {
+    return false;
+  }
+  let width = width_of(kind);
+  if width >= 128 {
+    return true;
+  }
+  let bound = 1_i128 << (width - 1);
+  value >= -bound && value < bound
+}
+
+/// Whether `value` fits one unsigned type.
+const fn fits_unsigned(kind: SqlType, value: i128) -> bool {
+  if !is_unsigned_kind(kind) || value < 0 {
+    return false;
+  }
+  let width = width_of(kind);
+  if width >= 128 {
+    return true;
+  }
+  value <= mask_of(width)
+}
+
+/// Widens one signed type to the wider of two operands.
+const fn wider_signed(left: SqlType, right: SqlType) -> SqlType {
+  if width_of(right) > width_of(left) {
+    right
+  } else {
+    left
+  }
+}
+
+/// Applies one checked operator while preserving the declared width.
+const fn fold_binary_typed(
+  op: BinaryOp,
+  left_kind: SqlType,
+  left: i128,
+  right_kind: SqlType,
+  right: i128,
+) -> Option<(SqlType, i128)> {
+  if is_signed_kind(left_kind) && is_signed_kind(right_kind) {
+    let kind = wider_signed(left_kind, right_kind);
+    let value = match op {
+      BinaryOp::Add => left.checked_add(right),
+      BinaryOp::Sub => left.checked_sub(right),
+      BinaryOp::Mul => left.checked_mul(right),
+      BinaryOp::Div => {
+        if right == 0 {
+          None
+        } else {
+          left.checked_div(right)
+        }
       }
-    }
-    SqlType::Int2 => {
-      if value >= i16::MIN as i64 && value <= i16::MAX as i64 {
-        Some(value)
-      } else {
-        None
+      BinaryOp::Mod => {
+        if right == 0 {
+          None
+        } else {
+          left.checked_rem(right)
+        }
       }
-    }
-    SqlType::Int4 => {
-      if value >= i32::MIN as i64 && value <= i32::MAX as i64 {
-        Some(value)
-      } else {
-        None
+      BinaryOp::BitAnd => Some(truncate_signed(width_of(kind), left & right)),
+      BinaryOp::BitOr => Some(truncate_signed(width_of(kind), left | right)),
+      BinaryOp::BitXor => Some(truncate_signed(width_of(kind), left ^ right)),
+      BinaryOp::Shl | BinaryOp::Shr => return fold_shift(kind, op, left, right),
+      _ => None,
+    };
+    return match value {
+      Some(value) if fits_signed(kind, value) => Some((kind, value)),
+      _ => None,
+    };
+  }
+  if is_unsigned_kind(left_kind) && is_unsigned_kind(right_kind) {
+    let kind = if width_of(right_kind) > width_of(left_kind) {
+      right_kind
+    } else {
+      left_kind
+    };
+    let value = match op {
+      BinaryOp::Add => left.checked_add(right),
+      BinaryOp::Sub => left.checked_sub(right),
+      BinaryOp::Mul => left.checked_mul(right),
+      BinaryOp::Div => {
+        if right == 0 {
+          None
+        } else {
+          left.checked_div(right)
+        }
       }
-    }
-    SqlType::Int8 => Some(value),
-    _ => None,
+      BinaryOp::Mod => {
+        if right == 0 {
+          None
+        } else {
+          left.checked_rem(right)
+        }
+      }
+      BinaryOp::BitAnd => Some((left & right) & mask_of(width_of(kind))),
+      BinaryOp::BitOr => Some((left | right) & mask_of(width_of(kind))),
+      BinaryOp::BitXor => Some((left ^ right) & mask_of(width_of(kind))),
+      BinaryOp::Shl | BinaryOp::Shr => return fold_shift(kind, op, left, right),
+      _ => None,
+    };
+    return match value {
+      Some(value) if fits_unsigned(kind, value) => Some((kind, value)),
+      _ => None,
+    };
+  }
+  // Mixed signedness has no single-width result, so it is left unfolded.
+  None
+}
+
+/// Folds one shift inside the operand width.
+const fn fold_shift(
+  kind: SqlType,
+  op: BinaryOp,
+  left: i128,
+  right: i128,
+) -> Option<(SqlType, i128)> {
+  let mut count = right;
+  let mut op = op;
+  if count < 0 {
+    count = match count.checked_neg() {
+      Some(value) => value,
+      None => return None,
+    };
+    op = match op {
+      BinaryOp::Shl => BinaryOp::Shr,
+      BinaryOp::Shr => BinaryOp::Shl,
+      _ => return None,
+    };
+  }
+  let width = width_of(kind);
+  if count >= width as i128 {
+    return Some((
+      kind,
+      if matches!(op, BinaryOp::Shr) && is_signed_kind(kind) && left < 0 {
+        -1
+      } else {
+        0
+      },
+    ));
+  }
+  let shift = count as u32;
+  if is_signed_kind(kind) {
+    let value = if matches!(op, BinaryOp::Shl) {
+      truncate_signed(width, ((left as u128) << shift) as i128)
+    } else {
+      left >> shift
+    };
+    Some((kind, value))
+  } else {
+    let mask = mask_of(width) as u128;
+    let value = if matches!(op, BinaryOp::Shl) {
+      (((left as u128) << shift) & mask) as i128
+    } else {
+      ((left as u128 & mask) >> shift) as i128
+    };
+    Some((kind, value))
   }
 }

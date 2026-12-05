@@ -1,6 +1,6 @@
 //! Calendar and time-zone built-ins backed by `jiff`.
 
-use anydb_base::Datum;
+use anydb_base::{Datum, now_us};
 use itoa::Buffer;
 use jiff::{
   Timestamp,
@@ -33,9 +33,10 @@ pub(crate) fn call<'a>(
     FuncId::Now
     | FuncId::TransactionTimestamp
     | FuncId::StatementTimestamp
-    | FuncId::ClockTimestamp
     | FuncId::CurrentTimestamp
     | FuncId::LocalTimestamp => now(ctx),
+    // `clock_timestamp` observes the live wall clock, not the statement start.
+    FuncId::ClockTimestamp => Ok(Datum::Timestamp(Timestamp::from_microsecond(now_us())?)),
     FuncId::CurrentDate => current_date(ctx),
     FuncId::CurrentTime | FuncId::LocalTime => current_time(ctx),
     FuncId::DateTrunc => truncate(arg_li),
@@ -57,7 +58,7 @@ pub(crate) fn call<'a>(
 /// `now()` family; all use the statement timestamp of the context.
 fn now(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
   Ok(Datum::Timestamp(Timestamp::from_microsecond(
-    ctx.now_micros(),
+    ctx.now_micro(),
   )?))
 }
 
@@ -79,14 +80,14 @@ fn to_timestamp(value: Datum<'_>) -> Result<Datum<'static>> {
 
 /// `current_date`: UTC calendar day of the statement timestamp.
 fn current_date(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
-  let days = ctx.now_micros().div_euclid(MICROS_PER_DAY);
-  let days = i32::try_from(days).map_err(|_| Error::NumericOutOfRange("date"))?;
-  Ok(Datum::Date(days))
+  let day_cnt = ctx.now_micro().div_euclid(MICROS_PER_DAY);
+  let day_cnt = i32::try_from(day_cnt).map_err(|_| Error::NumericOutOfRange("date"))?;
+  Ok(Datum::Date(day_cnt))
 }
 
 /// `current_time`/`localtime`: wall-clock time of the statement timestamp.
 fn current_time(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
-  Ok(Datum::Time(ctx.now_micros().rem_euclid(MICROS_PER_DAY)))
+  Ok(Datum::Time(ctx.now_micro().rem_euclid(MICROS_PER_DAY)))
 }
 
 /// Unit accepted by `date_trunc`.
@@ -312,11 +313,21 @@ fn extract<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
 
 /// `age` renders the day/time difference as text.
 fn age<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
-  let left = as_timestamp(first(arg_li)?)?;
-  let right = if arg_li.len() > 1 {
-    as_timestamp(second(arg_li, 1)?)?
+  // PostgreSQL `age(timestamp)` is `current_date - timestamp`, i.e. the
+  // argument is subtracted from today's midnight.
+  let (left, right) = if arg_li.len() > 1 {
+    (
+      as_timestamp(first(arg_li)?)?,
+      as_timestamp(second(arg_li, 1)?)?,
+    )
   } else {
-    Timestamp::from_microsecond(ctx.now_micros())?
+    let today_day = ctx.now_micro().div_euclid(MICROS_PER_DAY);
+    let today = Timestamp::from_microsecond(
+      today_day
+        .checked_mul(MICROS_PER_DAY)
+        .ok_or(Error::NumericOutOfRange("date"))?,
+    )?;
+    (today, as_timestamp(first(arg_li)?)?)
   };
   let total = left.as_second().saturating_sub(right.as_second());
   let sign = if total < 0 { "-" } else { "" };

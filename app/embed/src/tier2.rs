@@ -2497,7 +2497,8 @@ fn is_fromless_srf_select(sql: &str) -> bool {
   let Some(fn_name) = node_list_name(&parsed.arena, *name) else {
     return false;
   };
-  FuncId::from_name(&fn_name.to_ascii_lowercase()).is_none()
+  let lower = fn_name.to_ascii_lowercase();
+  FuncId::from_name(&lower).is_none() && !anydb_pg_binder::is_sys_func_name(&lower)
 }
 
 fn parse_returns_table_cols(src: &str) -> Vec<(String, SqlType)> {
