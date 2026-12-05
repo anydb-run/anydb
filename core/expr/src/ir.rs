@@ -556,7 +556,7 @@ const fn fold_binary_typed(
       BinaryOp::BitAnd => Some(truncate_signed(width_of(kind), left & right)),
       BinaryOp::BitOr => Some(truncate_signed(width_of(kind), left | right)),
       BinaryOp::BitXor => Some(truncate_signed(width_of(kind), left ^ right)),
-      BinaryOp::Shl | BinaryOp::Shr => return fold_shift(kind, op, left, right),
+      BinaryOp::Shl | BinaryOp::Shr => return fold_shift(left_kind, op, left, right),
       _ => None,
     };
     return match value {
@@ -591,7 +591,7 @@ const fn fold_binary_typed(
       BinaryOp::BitAnd => Some(((left as u128 & right as u128) & umask_of(width_of(kind))) as i128),
       BinaryOp::BitOr => Some(((left as u128 | right as u128) & umask_of(width_of(kind))) as i128),
       BinaryOp::BitXor => Some(((left as u128 ^ right as u128) & umask_of(width_of(kind))) as i128),
-      BinaryOp::Shl | BinaryOp::Shr => return fold_shift(kind, op, left, right),
+      BinaryOp::Shl | BinaryOp::Shr => return fold_shift(left_kind, op, left, right),
       _ => None,
     };
     return match value {

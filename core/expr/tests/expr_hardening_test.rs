@@ -335,7 +335,7 @@ fn narrow_unsigned_complement_stays_local() {
 }
 
 #[test]
-fn mixed_temporal_and_integer_widths_are_gated() {
+fn mixed_temporal_and_integer_width_is_gated() {
   let temporal_hint = [
     ColumnHint::new(SqlType::Date),
     ColumnHint::new(SqlType::Timestamp),

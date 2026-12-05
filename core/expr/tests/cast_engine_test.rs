@@ -112,7 +112,7 @@ fn engine_alias_maps_to_postgres_storage_class() {
 }
 
 #[test]
-fn engine_array_spellings_round_trip() {
+fn engine_array_spelling_round_trip() {
   let case_li = [
     (
       "{2024,1999}",
@@ -154,7 +154,7 @@ fn engine_array_spellings_round_trip() {
 }
 
 #[test]
-fn engine_array_elements_convert_between_arrays() {
+fn engine_array_element_converts_between_array() {
   let case_li = [
     (
       "{1,18446744073709551615}",

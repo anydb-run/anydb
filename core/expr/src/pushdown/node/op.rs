@@ -162,7 +162,11 @@ fn arithmetic_info(
     );
   }
   if left.kind == Some(SqlType::Numeric) || right.kind == Some(SqlType::Numeric) {
-    let policy = if left.numeric_safe() && right.numeric_safe() {
+    let policy = if widens_numeric(left.kind)
+      && widens_numeric(right.kind)
+      && left.numeric_safe()
+      && right.numeric_safe()
+    {
       base.merge(TiKvPushdownPolicy::GuardPushable(
         PushdownGuard::SAFE_NUMERIC,
       ))
@@ -213,7 +217,12 @@ fn div_mod_policy(
     // TiKV raises a division-by-zero warning that yields NULL, so a `numeric`
     // quotient or remainder may only be pushed when the dialect expects NULL
     // and both operands stay inside `MyDecimal` precision.
-    return if eval_policy.div_by_zero_null && left.numeric_safe() && right.numeric_safe() {
+    return if eval_policy.div_by_zero_null
+      && widens_numeric(left.kind)
+      && widens_numeric(right.kind)
+      && left.numeric_safe()
+      && right.numeric_safe()
+    {
       base.merge(TiKvPushdownPolicy::GuardPushable(
         PushdownGuard::SAFE_NUMERIC,
       ))
@@ -250,6 +259,11 @@ fn widens_f64(kind: Option<SqlType>) -> bool {
     Some(kind) if is_integer(Some(kind)) => integer_fits_f64(kind),
     Some(kind) => is_float(Some(kind)),
   }
+}
+
+/// Whether a value widens exactly into `numeric`.
+fn widens_numeric(kind: Option<SqlType>) -> bool {
+  kind.is_none() || kind == Some(SqlType::Numeric) || is_integer(kind)
 }
 
 /// Facts for a cast.

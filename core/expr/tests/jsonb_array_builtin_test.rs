@@ -316,7 +316,7 @@ fn jsonb_pg19_edge_case() {
 }
 
 #[test]
-fn timezone_both_directions_dst_and_interval_clock() {
+fn timezone_both_direction_dst_and_interval_clock() {
   // TIMESTAMPTZ -> TIMESTAMP
   let utc_instant = Timestamp::from_str("2024-07-15T16:00:00Z").expect("instant");
   let ny_wall = call(

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use anydb_base::{Datum, SqlArrayBuilder, SqlType, write_pg_array_elem};
+use anydb_base::{Datum, SqlArrayBuilder, SqlType};
 
 use super::super::{CompiledRegex, EvalCtx, op::as_text};
 use crate::{
@@ -176,16 +176,8 @@ pub(crate) fn regexp_split_to_array<'a>(
     builder.push_datum(Datum::Text(piece))?;
   }
   let array = builder.finish()?;
-  let array = array.as_ref();
   let mut out = Vec::with_capacity(source.len() + piece_li.len().saturating_mul(3) + 2);
-  out.push(b'{');
-  for index in 0..array.len() {
-    if index != 0 {
-      out.push(b',');
-    }
-    write_pg_array_elem(&array, index, &mut out);
-  }
-  out.push(b'}');
+  array.as_ref().write_pg_text(&mut out);
   Ok(Datum::Text(ctx.alloc_text_owned(
     String::from_utf8(out).unwrap_or_default(),
   )))

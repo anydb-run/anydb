@@ -387,7 +387,7 @@ fn calendar_text_cast_and_timezone() {
   ];
   let date = eval(&node_li, &[], ExprId(1)).unwrap();
   match date.as_datum() {
-    Datum::Date(days) => assert_eq!(days, 18_262),
+    Datum::Date(day_cnt) => assert_eq!(day_cnt, 18_262),
     other => panic!("expected date, got {other:?}"),
   }
   let date_text = eval(&node_li, &[], ExprId(2)).unwrap();
