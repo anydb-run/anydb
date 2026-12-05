@@ -2092,6 +2092,11 @@ pub fn ts_rank(query: &TsQuery, vector: &TsVector) -> f32 {
     return 0.0;
   }
   let mut score = rank_node(query, vector, 1.0, WEIGHT_MASK_ALL);
+  // A vacuously true query such as `!(a <-> b)` matches but carries no
+  // positive lexeme, so PostgreSQL ranks it as zero instead of boosting it.
+  if score == 0.0 {
+    return 0.0;
+  }
   if query.needs_recheck() {
     score = score.mul_add(1.5, 0.5);
   }

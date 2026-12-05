@@ -29,9 +29,9 @@ enum Operand<'a> {
 struct SimdJob<'a> {
   /// Column kind, either `int4` or `int8`.
   kind: SqlType,
-  /// Raw big-endian bytes of the left column.
+  /// Raw native-endian bytes of the left column.
   left_raw: &'a [u8],
-  /// Raw big-endian bytes of the right column, if it is a column.
+  /// Raw native-endian bytes of the right column, if it is a column.
   right_raw: Option<&'a [u8]>,
   /// Constant right operand, if it is a value.
   right_const: Option<i64>,
@@ -47,7 +47,7 @@ struct SimdJob<'a> {
 
 /// Everything one SIMD `int4` projection needs.
 struct ProjectJob<'a> {
-  /// Raw big-endian bytes of the column.
+  /// Raw native-endian bytes of the column.
   raw: &'a [u8],
   /// Column, for null bits.
   col: &'a ColumnChunk,
@@ -580,18 +580,18 @@ const fn compare_i64_scalar(op: BinaryOp, left: i64, right: i64) -> bool {
   }
 }
 
-/// Reads one big-endian `int4`.
+/// Reads one native-endian `int4`.
 fn read_i32(raw: &[u8], row: usize) -> i32 {
   let offset = row * 4;
   let word: [u8; 4] = raw[offset..offset + 4].try_into().unwrap_or_default();
-  i32::from_be_bytes(word)
+  i32::from_ne_bytes(word)
 }
 
-/// Reads one big-endian `int8`.
+/// Reads one native-endian `int8`.
 fn read_i64(raw: &[u8], row: usize) -> i64 {
   let offset = row * 8;
   let word: [u8; 8] = raw[offset..offset + 8].try_into().unwrap_or_default();
-  i64::from_be_bytes(word)
+  i64::from_ne_bytes(word)
 }
 
 /// Whether a SIMD lane is null on either side.

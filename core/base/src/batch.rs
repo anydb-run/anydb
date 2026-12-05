@@ -1,8 +1,8 @@
 //! Columnar micro-batch storage for fixed-width columns.
 //!
-//! A [`BatchChunk`] keeps one contiguous big-endian buffer per column, a null
-//! bitmap per column and one active-row selection shared by the chunk. The
-//! layout is ready for SIMD evaluation over contiguous lanes.
+//! A [`BatchChunk`] keeps one contiguous native-endian buffer per column, a
+//! null bitmap per column and one active-row selection shared by the chunk.
+//! The layout is ready for SIMD evaluation over contiguous lanes.
 
 use core::ops::Range;
 

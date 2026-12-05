@@ -373,7 +373,9 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
         jsonb_insert(raw, &path_li, patch, flag)
       }
       .map_err(|err| match err {
-        AnydbBaseError::KeyRange(msg) | AnydbBaseError::Scope(msg) => Error::InvalidArgument(msg),
+        AnydbBaseError::KeyRange(msg)
+        | AnydbBaseError::Scope(msg)
+        | AnydbBaseError::InvalidParameter(msg) => Error::InvalidArgument(msg),
         _ => Error::Json("cannot mutate jsonb document"),
       })?;
       Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))

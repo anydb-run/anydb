@@ -582,6 +582,11 @@ impl SqlType {
   /// The array pair table above is the single source of truth; this only
   /// projects it through [`SqlType::oid`].
   pub const fn array_oid(self) -> Option<Oid> {
+    // Only scalar types name an array type; the reverse lookup of an array
+    // type must stay unambiguous.
+    if self.is_array() {
+      return None;
+    }
     let array_ty = self.array_of();
     if array_ty.array_element().is_some() {
       Some(array_ty.oid())
