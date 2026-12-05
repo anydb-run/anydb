@@ -556,55 +556,6 @@ impl<'a> SqlArrayRef<'a> {
     if saw_null { None } else { Some(false) }
   }
 
-  /// PostgreSQL `array_position(self, needle [, start_1based])` (1-based index of first match).
-  ///
-  /// Matches `NULL` elements via `IS NOT DISTINCT FROM`, matching PostgreSQL semantics.
-  pub fn position(&self, needle: Datum<'_>, start_1based: i32) -> Option<i32> {
-    if self.ndim() != 1 || self.is_empty() {
-      return None;
-    }
-    let lbound = self.lbound(0).unwrap_or(1);
-    // PostgreSQL clamps a start below the lower bound to the first element.
-    let start_idx = start_1based.saturating_sub(lbound).max(0) as usize;
-    if start_idx >= self.len() {
-      return None;
-    }
-    if needle.is_null() {
-      if !self.has_null() {
-        return None;
-      }
-      for idx in start_idx..self.len() {
-        if self.is_null(idx) {
-          return lbound.checked_add(i32::try_from(idx).ok()?);
-        }
-      }
-      return None;
-    }
-    let ty = self.elem_type();
-    let mut needle_owned = None;
-    for idx in start_idx..self.len() {
-      if self.is_null(idx) {
-        continue;
-      }
-      let Some(raw) = self.raw_elem_slice(idx) else {
-        continue;
-      };
-      let matched = match raw_matches_datum(ty, raw, needle) {
-        Some(value) => value,
-        None => {
-          let needle_owned = needle_owned.get_or_insert_with(|| needle.into_owned());
-          self
-            .get_owned(idx)
-            .is_some_and(|item| owned_array_elem_eq(&item, needle_owned))
-        }
-      };
-      if matched {
-        return lbound.checked_add(i32::try_from(idx).ok()?);
-      }
-    }
-    None
-  }
-
   /// PostgreSQL `||` concatenation for 1D arrays.
   pub fn concat(&self, other: Self) -> Result<SqlArray, Error> {
     // The element type must agree even when one side is empty.

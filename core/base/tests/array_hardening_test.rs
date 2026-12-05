@@ -42,15 +42,6 @@ fn mixed_depth_ragged_literal_is_rejected() {
 }
 
 #[test]
-fn position_clamps_start_below_the_lower_bound() {
-  let arr = parse(SqlType::Int4, "[5:7]={10,20,30}");
-  assert_eq!(arr.as_ref().position(Datum::Int4(20), 1), Some(6));
-  assert_eq!(arr.as_ref().position(Datum::Int4(10), 0), Some(5));
-  assert_eq!(arr.as_ref().position(Datum::Null, 1), None);
-  assert_eq!(arr.as_ref().position(Datum::Int4(99), 1), None);
-}
-
-#[test]
 fn array_ordering_is_element_first_then_shape() {
   let shorter = SqlArray::from_i32_slice(&[2]).unwrap();
   let longer = SqlArray::from_i32_slice(&[1, 2]).unwrap();
@@ -415,8 +406,6 @@ fn int4_and_date_never_cross_match() {
   assert_eq!(int_arr.as_ref().any_eq(Datum::Date(day)), Some(false));
   assert_eq!(date_arr.as_ref().any_eq(Datum::Date(day)), Some(true));
   assert_eq!(date_arr.as_ref().any_eq(Datum::Int4(day)), Some(false));
-  assert_eq!(date_arr.as_ref().position(Datum::Int4(day), 1), None);
-  assert_eq!(int_arr.as_ref().position(Datum::Date(day), 1), None);
 }
 
 #[test]
@@ -453,4 +442,30 @@ fn empty_pseudo_type_array_uses_a_safe_placeholder() {
   assert!(SqlArray::from_owned_slice(SqlType::Void, &[]).is_err());
   assert!(SqlArray::parse_pg_text(SqlType::Void, b"{}").is_err());
   assert!(SqlArray::parse_pg_text(SqlType::Void, b"{1}").is_err());
+}
+
+#[test]
+fn xid_and_cid_array_share_uint4_storage() {
+  for ty in [SqlType::Xid, SqlType::Cid] {
+    let arr =
+      SqlArray::from_datum_slice(ty, &[Datum::Uint4(7), Datum::Null, Datum::Uint4(9)]).unwrap();
+    let reader = arr.as_ref();
+    assert_eq!(reader.elem_type(), ty);
+    assert_eq!(reader.get_owned(0), Some(OwnedDatum::Uint4(7)));
+    assert_eq!(reader.get_owned(1), Some(OwnedDatum::Null));
+    assert_eq!(reader.get_owned(2), Some(OwnedDatum::Uint4(9)));
+    assert_eq!(reader.any_eq(Datum::Uint4(9)), Some(true));
+    assert_eq!(reader.any_eq(Datum::Uint4(5)), None);
+    assert_eq!(arr.to_string(), "{7,NULL,9}");
+
+    let parsed = parse(ty, "{10,20,30}");
+    assert_eq!(parsed.to_string(), "{10,20,30}");
+    assert_eq!(parsed.as_ref().get_owned(1), Some(OwnedDatum::Uint4(20)));
+    assert!(parsed.as_ref().contains(parse(ty, "{20,30}").as_ref()));
+    assert!(parsed.as_ref().overlaps(parse(ty, "{30,99}").as_ref()));
+    assert!(parse(ty, "{10}") < parse(ty, "{10,20}"));
+
+    let reparsed = SqlArray::parse_pg_text(ty, arr.to_string().as_bytes()).unwrap();
+    assert_eq!(reparsed, arr, "{ty:?}");
+  }
 }

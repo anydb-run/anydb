@@ -412,7 +412,7 @@ impl SqlArrayBuilder {
           .map_err(|_| Error::InvalidText("invalid int4"))?;
         self.push_fixed_bytes(&val.to_le_bytes())?;
       }
-      SqlType::Uint4 | SqlType::Oid => {
+      SqlType::Uint4 | SqlType::Xid | SqlType::Cid | SqlType::Oid => {
         let val: u32 = raw
           .trim()
           .parse()

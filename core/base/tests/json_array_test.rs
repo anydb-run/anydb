@@ -68,8 +68,8 @@ fn packed_array_int4_and_text_with_null() {
 
   assert_eq!(iref.any_eq(Datum::Int4(30)), Some(true));
   assert_eq!(iref.any_eq(Datum::Int4(99)), None); // NULL present -> SQL unknown
-  assert_eq!(iref.position(Datum::Null, 1), Some(2));
-  assert_eq!(iref.position(Datum::Int4(20), 1), Some(4));
+  assert_eq!(iref.raw_elem_slice(1), None);
+  assert_eq!(iref.get_i32(3), Some(20));
 
   let sub_present = SqlArray::from_i32_slice(&[30, 10]).unwrap();
   let sub_null = SqlArray::from_owned_slice(SqlType::Int4, &[OwnedDatum::Null]).unwrap();
