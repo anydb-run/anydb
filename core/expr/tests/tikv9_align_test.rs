@@ -312,6 +312,28 @@ fn constant_folding_matches_runtime_width() {
     node_li.push(unary(UnaryOp::Neg, ExprId(index)));
   }
   assert_eq!(ExprIr::from_node_li(&node_li).fold_i64(ExprId(200)), None);
+
+  // A `Uint128` value that reaches bit 127 must not be masked back to zero.
+  let high_shift = [
+    ExprNode::Uint128(1_u128.into()),
+    ExprNode::Uint128(127_u128.into()),
+    binary(BinaryOp::Shl, ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(ExprIr::from_node_li(&high_shift).fold_i64(ExprId(2)), None);
+  let bounded_shift = [
+    ExprNode::Uint128(1_u128.into()),
+    ExprNode::Uint128(62_u128.into()),
+    binary(BinaryOp::Shl, ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(
+    ExprIr::from_node_li(&bounded_shift).fold_i64(ExprId(2)),
+    Some(1_i64 << 62)
+  );
+  let complement = [
+    ExprNode::Uint128(0_u128.into()),
+    unary(UnaryOp::BitNot, ExprId(0)),
+  ];
+  assert_eq!(ExprIr::from_node_li(&complement).fold_i64(ExprId(1)), None);
 }
 
 #[test]

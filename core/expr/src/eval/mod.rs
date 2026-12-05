@@ -8,6 +8,7 @@
 use core::cell::{Cell, RefCell};
 
 use anydb_base::{Datum, SqlArrayRef, SqlDecimal, SqlType, now_us};
+use itoa::Buffer;
 
 use crate::{
   effect::EvalEffect,
@@ -48,6 +49,9 @@ pub struct EvalPolicy {
   /// Whether `NULL` propagates through `||` (PostgreSQL/MariaDB) instead of
   /// acting as the empty string (Oracle).
   pub concat_null_propagates: bool,
+  /// Whether `NULL` propagates through the `concat` function. PostgreSQL and
+  /// Oracle skip `NULL` arguments, while MariaDB propagates them.
+  pub concat_fn_null_propagates: bool,
   /// Whether division or modulo by zero yields `NULL` (MariaDB) instead of an
   /// error (PostgreSQL/Oracle).
   pub div_by_zero_null: bool,
@@ -61,6 +65,7 @@ impl EvalPolicy {
   pub const PG: Self = Self {
     empty_str_is_null: false,
     concat_null_propagates: true,
+    concat_fn_null_propagates: false,
     div_by_zero_null: false,
     overflow_saturate: false,
   };
@@ -69,6 +74,7 @@ impl EvalPolicy {
   pub const ORACLE: Self = Self {
     empty_str_is_null: true,
     concat_null_propagates: false,
+    concat_fn_null_propagates: false,
     div_by_zero_null: false,
     overflow_saturate: false,
   };
@@ -77,6 +83,7 @@ impl EvalPolicy {
   pub const MARIADB: Self = Self {
     empty_str_is_null: false,
     concat_null_propagates: true,
+    concat_fn_null_propagates: true,
     div_by_zero_null: true,
     overflow_saturate: true,
   };
@@ -252,12 +259,6 @@ impl<'a> EvalCtx<'a> {
       .ok_or(Error::BadParam(slot))
   }
 
-  /// Copies text into the result arena.
-  #[inline]
-  pub(crate) fn alloc_text(&self, text: &str) -> &str {
-    self.scratch.get().alloc_text(text)
-  }
-
   /// Adopts an existing string without copying it.
   #[inline]
   pub(crate) fn alloc_text_owned(&self, text: String) -> &str {
@@ -318,6 +319,17 @@ pub fn cast_datum<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Re
   // NULL under the Oracle policy.
   let value = normalize(ctx, value);
   Ok(normalize(ctx, op::cast_value(value, to, ctx)?))
+}
+
+/// Appends one two-digit zero-padded decimal component.
+#[inline]
+pub(crate) fn push_two_digit(out: &mut String, value: u64) {
+  let mut buf = Buffer::new();
+  let digit_text = buf.format(value);
+  if digit_text.len() < 2 {
+    out.push('0');
+  }
+  out.push_str(digit_text);
 }
 
 /// Folds an empty text value into SQL `NULL` under Oracle semantics.

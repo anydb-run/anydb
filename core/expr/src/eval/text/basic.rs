@@ -249,15 +249,15 @@ pub(crate) fn like_escape(escape: Option<Datum<'_>>) -> Result<Option<char>> {
   Ok(first)
 }
 
-/// `concat`; `NULL` handling follows the dialect concatenation policy.
+/// `concat`; `NULL` handling follows the dialect function policy.
 ///
-/// When `concat_null_propagates` is set, a `NULL` argument makes the whole
+/// When `concat_fn_null_propagates` is set, a `NULL` argument makes the whole
 /// result `NULL`; otherwise `NULL` arguments are skipped.
 pub(crate) fn concat<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let mut out = String::new();
   for datum in arg_li {
     if datum.is_null() {
-      if ctx.policy().concat_null_propagates {
+      if ctx.policy().concat_fn_null_propagates {
         return Ok(Datum::Null);
       }
       continue;
@@ -421,12 +421,12 @@ pub(crate) fn pad<'a>(
   let source_len = source.chars().count();
   if source_len >= target {
     let end = text::char_offset(source, target);
-    return Ok(Datum::Text(ctx.alloc_text(&source[..end])));
+    return Ok(Datum::Text(&source[..end]));
   }
   let padding = target - source_len;
   let fill_char_cnt = fill.chars().count();
   if fill_char_cnt == 0 {
-    return Ok(Datum::Text(ctx.alloc_text(source)));
+    return Ok(Datum::Text(source));
   }
   let pad_byte = (padding / fill_char_cnt)
     .saturating_mul(fill.len())

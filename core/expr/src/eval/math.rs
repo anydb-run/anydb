@@ -4,6 +4,7 @@ use anydb_base::{Datum, OwnedDatum};
 
 use super::{
   EvalCtx,
+  func_call::arg,
   op::{as_f64, as_i64, eval_binary, eval_unary},
 };
 use crate::{
@@ -19,14 +20,14 @@ pub(crate) fn call<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   match id {
-    FuncId::Abs => eval_unary(UnaryOp::Abs, one(arg_li)?, ctx),
-    FuncId::Mod => eval_binary(BinaryOp::Mod, one(arg_li)?, two(arg_li)?, ctx),
-    FuncId::Ceil | FuncId::Ceiling => unary_float(arg_li, f64::ceil),
-    FuncId::Floor => unary_float(arg_li, f64::floor),
-    FuncId::Trunc => unary_float(arg_li, f64::trunc),
-    FuncId::Round => round(arg_li, ctx),
+    FuncId::Abs => eval_unary(UnaryOp::Abs, arg(arg_li, 0, id)?, ctx),
+    FuncId::Mod => eval_binary(BinaryOp::Mod, arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::Ceil | FuncId::Ceiling => unary_float(arg_li, id, f64::ceil),
+    FuncId::Floor => unary_float(arg_li, id, f64::floor),
+    FuncId::Trunc => unary_float(arg_li, id, f64::trunc),
+    FuncId::Round => round(arg_li, id, ctx),
     FuncId::Sqrt => {
-      let value = as_f64(one(arg_li)?)?;
+      let value = as_f64(arg(arg_li, 0, id)?)?;
       if value < 0.0 {
         return Err(Error::NumericInvalid(
           "cannot take square root of a negative number",
@@ -34,9 +35,9 @@ pub(crate) fn call<'a>(
       }
       Ok(Datum::Float8(value.sqrt()))
     }
-    FuncId::Exp => unary_float(arg_li, f64::exp),
+    FuncId::Exp => unary_float(arg_li, id, f64::exp),
     FuncId::Ln => {
-      let value = as_f64(one(arg_li)?)?;
+      let value = as_f64(arg(arg_li, 0, id)?)?;
       if value <= 0.0 {
         return Err(Error::NumericInvalid(
           "cannot take logarithm of a non-positive number",
@@ -46,8 +47,8 @@ pub(crate) fn call<'a>(
     }
     FuncId::Log => {
       let (base, value) = match arg_li.len() {
-        1 => (10.0, as_f64(one(arg_li)?)?),
-        2 => (as_f64(one(arg_li)?)?, as_f64(two(arg_li)?)?),
+        1 => (10.0, as_f64(arg(arg_li, 0, id)?)?),
+        2 => (as_f64(arg(arg_li, 0, id)?)?, as_f64(arg(arg_li, 1, id)?)?),
         _ => {
           return Err(Error::ArgLen {
             name: id.sql_name(),
@@ -67,7 +68,7 @@ pub(crate) fn call<'a>(
       Ok(Datum::Float8(value.ln() / base.ln()))
     }
     FuncId::Log10 => {
-      let value = as_f64(one(arg_li)?)?;
+      let value = as_f64(arg(arg_li, 0, id)?)?;
       if value <= 0.0 {
         return Err(Error::NumericInvalid(
           "cannot take logarithm of a non-positive number",
@@ -76,12 +77,12 @@ pub(crate) fn call<'a>(
       Ok(Datum::Float8(value.log10()))
     }
     FuncId::Power | FuncId::Pow => {
-      let base = as_f64(one(arg_li)?)?;
-      let exponent = as_f64(two(arg_li)?)?;
+      let base = as_f64(arg(arg_li, 0, id)?)?;
+      let exponent = as_f64(arg(arg_li, 1, id)?)?;
       Ok(Datum::Float8(base.powf(exponent)))
     }
     FuncId::Sign => {
-      let value = as_f64(one(arg_li)?)?;
+      let value = as_f64(arg(arg_li, 0, id)?)?;
       // SQL `sign(0)` is zero, including `-0.0`; only a NaN propagates.
       Ok(Datum::Float8(if value == 0.0 {
         0.0
@@ -90,24 +91,24 @@ pub(crate) fn call<'a>(
       }))
     }
     FuncId::Random => Ok(Datum::Float8(fastrand::f64())),
-    FuncId::WidthBucket => width_bucket(arg_li),
+    FuncId::WidthBucket => width_bucket(arg_li, id),
     _ => Err(Error::InvalidArgument("not a mathematical function")),
   }
 }
 
 /// Applies one unary float function.
-fn unary_float<'a>(arg_li: &[Datum<'a>], apply: fn(f64) -> f64) -> Result<Datum<'a>> {
-  Ok(Datum::Float8(apply(as_f64(one(arg_li)?)?)))
+fn unary_float<'a>(arg_li: &[Datum<'a>], id: FuncId, apply: fn(f64) -> f64) -> Result<Datum<'a>> {
+  Ok(Datum::Float8(apply(as_f64(arg(arg_li, 0, id)?)?)))
 }
 
 /// `round`; `numeric` keeps its type and rounds half away from zero.
-fn round<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
-  match one(arg_li)? {
+fn round<'a>(arg_li: &[Datum<'a>], id: FuncId, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  match arg(arg_li, 0, id)? {
     Datum::Numeric(value) if arg_li.len() == 1 => {
       Ok(Datum::Numeric(ctx.alloc_numeric(value.round(0))))
     }
     Datum::Numeric(value) => {
-      let scale = as_i64(two(arg_li)?)?;
+      let scale = as_i64(arg(arg_li, 1, id)?)?;
       Ok(Datum::Numeric(ctx.alloc_numeric(value.round(scale))))
     }
     value => Ok(Datum::Float8(as_f64(value)?.round())),
@@ -115,13 +116,13 @@ fn round<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
 }
 
 /// `width_bucket(op, thresholds[])` and `width_bucket(op, min, max, count)`.
-fn width_bucket<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  let op = as_f64(one(arg_li)?)?;
+fn width_bucket<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
+  let op = as_f64(arg(arg_li, 0, id)?)?;
   if arg_li.len() == 2 {
-    let Datum::Array(threshold_li) = two(arg_li)? else {
+    let Datum::Array(threshold_li) = arg(arg_li, 1, id)? else {
       return Err(Error::TypeMismatch {
         expected: "anyarray",
-        actual: super::op::type_name(two(arg_li)?),
+        actual: super::op::type_name(arg(arg_li, 1, id)?),
       });
     };
     if threshold_li.is_empty() {
@@ -155,19 +156,9 @@ fn width_bucket<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
       .map(Datum::Int4)
       .map_err(|_| Error::NumericOutOfRange("width_bucket"));
   }
-  let first = as_f64(two(arg_li)?)?;
-  let second = as_f64(
-    arg_li
-      .get(2)
-      .copied()
-      .ok_or(Error::InvalidArgument("missing bucket bound"))?,
-  )?;
-  let count = as_i64(
-    arg_li
-      .get(3)
-      .copied()
-      .ok_or(Error::InvalidArgument("missing bucket count"))?,
-  )?;
+  let first = as_f64(arg(arg_li, 1, id)?)?;
+  let second = as_f64(arg(arg_li, 2, id)?)?;
+  let count = as_i64(arg(arg_li, 3, id)?)?;
   if count <= 0 {
     return Err(Error::InvalidArgument("bucket count must be positive"));
   }
@@ -219,20 +210,4 @@ fn bucket_in_range(num: f64, den: f64, half_num: f64, half_den: f64, count: i64)
   let scale = (ratio * count as f64).floor() as i64;
   let clamped = if scale >= count { count - 1 } else { scale };
   clamped.saturating_add(1)
-}
-
-/// First required argument.
-fn one<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  arg_li
-    .first()
-    .copied()
-    .ok_or(Error::InvalidArgument("missing argument"))
-}
-
-/// Second required argument.
-fn two<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  arg_li
-    .get(1)
-    .copied()
-    .ok_or(Error::InvalidArgument("missing argument"))
 }

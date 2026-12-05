@@ -1,11 +1,12 @@
 //! Temporal `to_char` templates.
 
+use anydb_base::MICRO_PER_DAY;
 use itoa::Buffer as ItoaBuffer;
 use jiff::{Timestamp, tz::TimeZone};
 
 use crate::{
   error::{Error, Result},
-  eval::op::MICRO_PER_DAY,
+  eval::push_two_digit,
 };
 
 /// Converts an epoch day into a UTC midnight timestamp.
@@ -510,20 +511,10 @@ pub(crate) fn zone_text(offset_sec: i32) -> String {
   let mut out = String::with_capacity(6);
   out.push(if offset_sec < 0 { '-' } else { '+' });
   let abs = offset_sec.unsigned_abs();
-  push_two_digit(&mut out, abs / 3600);
+  push_two_digit(&mut out, u64::from(abs / 3600));
   out.push(':');
-  push_two_digit(&mut out, abs % 3600 / 60);
+  push_two_digit(&mut out, u64::from(abs % 3600 / 60));
   out
-}
-
-/// Appends one two-digit decimal component.
-pub(crate) fn push_two_digit(out: &mut String, value: u32) {
-  let mut buf = ItoaBuffer::new();
-  let digit_text = buf.format(value);
-  if digit_text.len() < 2 {
-    out.push('0');
-  }
-  out.push_str(digit_text);
 }
 
 /// Appends the English ordinal suffix of one value.

@@ -4,7 +4,7 @@
 //! backtracking matcher with no intermediate pattern array. Number formatting
 //! goes through `itoa` and `zmij` instead of `format!`.
 
-use anydb_base::{Datum, JsonbRef, write_date, write_time, write_time_tz};
+use anydb_base::{Datum, JsonbRef, write_date, write_hex_bytea, write_time, write_time_tz};
 use itoa::Buffer as ItoaBuffer;
 use memchr::memmem;
 use zmij::Buffer as ZmijBuffer;
@@ -197,8 +197,7 @@ pub(crate) fn like_match_insensitive_with(
 ) -> Result<bool> {
   // The escape character is folded as well, so `ESCAPE 'A'` survives folding.
   let escape = escape.map(|ch| {
-    let folded = casefold(&ch.to_string());
-    let mut char_it = folded.chars();
+    let mut char_it = ch.to_lowercase();
     match (char_it.next(), char_it.next()) {
       (Some(folded), None) => folded,
       _ => ch,
@@ -315,28 +314,21 @@ pub(crate) fn split_part<'a>(text: &'a str, delim: &str, field: i64) -> Option<&
   }
 }
 
-/// Appends one byte slice as lowercase hexadecimal digits.
-fn push_hex(out: &mut String, raw: &[u8]) {
-  const DIGIT: &[u8; 16] = b"0123456789abcdef";
-  for &byte in raw {
-    out.push(DIGIT[(byte >> 4) as usize] as char);
-    out.push(DIGIT[(byte & 0x0f) as usize] as char);
-  }
-}
-
 /// Encodes bytes as lowercase hexadecimal digits.
 pub(crate) fn hex_encode(raw: &[u8]) -> String {
-  let mut out = String::with_capacity(raw.len().saturating_mul(2));
-  push_hex(&mut out, raw);
+  let mut raw_out = Vec::with_capacity(raw.len().saturating_mul(2).saturating_add(2));
+  write_hex_bytea(raw, &mut raw_out);
+  // Drop the `\x` prefix that the shared `bytea` renderer emits.
+  let mut out = String::from_utf8(raw_out).unwrap_or_default();
+  out.drain(..2);
   out
 }
 
 /// Encodes bytes as the `bytea` text form with the `\x` prefix.
 pub(crate) fn bytea_text(raw: &[u8]) -> String {
-  let mut out = String::with_capacity(raw.len().saturating_mul(2).saturating_add(2));
-  out.push_str("\\x");
-  push_hex(&mut out, raw);
-  out
+  let mut out = Vec::with_capacity(raw.len().saturating_mul(2).saturating_add(2));
+  write_hex_bytea(raw, &mut out);
+  String::from_utf8(out).unwrap_or_default()
 }
 
 /// Decodes PostgreSQL `bytea` hex or escape input.

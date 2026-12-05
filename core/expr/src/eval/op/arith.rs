@@ -283,13 +283,13 @@ pub(crate) fn arithmetic<'a>(
   ) {
     return Err(missing_operator(op, left, right));
   }
-  if matches!(left, Datum::Numeric(_)) || matches!(right, Datum::Numeric(_)) {
-    return numeric_binary(op, left, right, ctx);
-  }
   if matches!(left, Datum::Float4(_) | Datum::Float8(_))
     || matches!(right, Datum::Float4(_) | Datum::Float8(_))
   {
     return float_binary(op, left, right, ctx);
+  }
+  if matches!(left, Datum::Numeric(_)) || matches!(right, Datum::Numeric(_)) {
+    return numeric_binary(op, left, right, ctx);
   }
   Err(missing_operator(op, left, right))
 }

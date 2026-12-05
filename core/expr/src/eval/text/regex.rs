@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use anydb_base::Datum;
+use anydb_base::{Datum, SqlArrayBuilder, SqlType, write_pg_array_elem};
 
 use super::super::{CompiledRegex, EvalCtx, op::as_text};
 use crate::{
@@ -66,7 +66,7 @@ pub(crate) fn regexp_match<'a>(
     let Some(matched) = matched else {
       return Ok(Datum::Null);
     };
-    Ok(Datum::Text(ctx.alloc_text(matched)))
+    Ok(Datum::Text(matched))
   })
 }
 
@@ -160,53 +160,35 @@ pub(crate) fn regexp_split_to_array<'a>(
   let pattern = as_text(pattern)?;
   let flag = regex_flag(flag)?;
   let compile = compile_regex_flag(&flag);
-  let mut out = String::from("{");
-  let mut first = true;
-  ctx.with_compiled_regex(pattern, compile.as_ref(), |compiled| match compiled {
-    CompiledRegex::Fast(regex) => {
-      for piece in regex.split(source) {
-        append_pg_array_elem(&mut out, piece, &mut first)?;
-      }
-      Ok(())
-    }
+  let piece_li = ctx.with_compiled_regex(pattern, compile.as_ref(), |compiled| match compiled {
+    CompiledRegex::Fast(regex) => Ok(regex.split(source).collect::<Vec<_>>()),
     CompiledRegex::Fancy(regex) => {
+      let mut out = Vec::new();
       for piece in regex.split(source) {
-        append_pg_array_elem(&mut out, piece?, &mut first)?;
+        out.push(piece?);
       }
-      Ok(())
+      Ok(out)
     }
   })?;
-  text::push_bounded(&mut out, "}")?;
-  Ok(Datum::Text(ctx.alloc_text_owned(out)))
-}
-
-/// Appends one comma-separated PostgreSQL text-array element.
-fn append_pg_array_elem(out: &mut String, piece: &str, first: &mut bool) -> Result<()> {
-  if !*first {
-    text::push_bounded(out, ",")?;
+  let mut builder =
+    SqlArrayBuilder::with_capacity(SqlType::Text, piece_li.len(), false, source.len())?;
+  for piece in &piece_li {
+    builder.push_datum(Datum::Text(piece))?;
   }
-  *first = false;
-  push_pg_array_elem(out, piece)
-}
-
-/// Appends one PostgreSQL text-array element, quoting delimiters, empty, or `"NULL"`.
-pub(crate) fn push_pg_array_elem(out: &mut String, piece: &str) -> Result<()> {
-  let needs_quote = piece.is_empty()
-    || piece.eq_ignore_ascii_case("null")
-    || piece
-      .bytes()
-      .any(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b',' | b'"' | b'\\'));
-  if !needs_quote {
-    return text::push_bounded(out, piece);
-  }
-  text::push_bounded(out, "\"")?;
-  for ch in piece.chars() {
-    if matches!(ch, '"' | '\\') {
-      text::push_bounded(out, "\\")?;
+  let array = builder.finish()?;
+  let array = array.as_ref();
+  let mut out = Vec::with_capacity(source.len() + piece_li.len().saturating_mul(3) + 2);
+  out.push(b'{');
+  for index in 0..array.len() {
+    if index != 0 {
+      out.push(b',');
     }
-    push_char(out, ch)?;
+    write_pg_array_elem(&array, index, &mut out);
   }
-  text::push_bounded(out, "\"")
+  out.push(b'}');
+  Ok(Datum::Text(ctx.alloc_text_owned(
+    String::from_utf8(out).unwrap_or_default(),
+  )))
 }
 
 /// Appends one character while enforcing the result bound.

@@ -165,10 +165,23 @@ pub(super) fn merge_kind(left: Option<SqlType>, right: Option<SqlType>) -> Optio
           Some(SqlType::Numeric)
         }
       } else {
-        Some(left)
+        None
       }
     }
   }
+}
+
+/// Whether an integer type is exactly representable in `f64`.
+pub(super) fn integer_fits_f64(kind: SqlType) -> bool {
+  matches!(
+    kind,
+    SqlType::Int1
+      | SqlType::Int2
+      | SqlType::Int4
+      | SqlType::Uint1
+      | SqlType::Uint2
+      | SqlType::Uint4
+  )
 }
 
 /// Chooses the wider integer type for arithmetic result inference.

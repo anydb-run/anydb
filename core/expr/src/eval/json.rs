@@ -9,7 +9,7 @@ use anydb_base::{
 use smallvec::SmallVec;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Value};
 
-use super::{EvalCtx, op::as_text};
+use super::{EvalCtx, func_call::arg, op::as_text};
 use crate::{
   error::{Error, Result},
   func::FuncId,
@@ -22,8 +22,8 @@ pub(crate) fn call<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   if id == FuncId::JsonbConcat {
-    let left = parse(first(arg_li)?)?;
-    let right = parse(second(arg_li)?)?;
+    let left = parse(arg(arg_li, 0, id)?)?;
+    let right = parse(arg(arg_li, 1, id)?)?;
     return concat_doc(left, right, ctx);
   }
   if matches!(
@@ -38,7 +38,7 @@ pub(crate) fn call<'a>(
   ) {
     return call_construct(id, arg_li, ctx);
   }
-  let lhs = first(arg_li)?;
+  let lhs = arg(arg_li, 0, id)?;
   if let Datum::Jsonb(raw) = lhs
     && let Some(jb) = JsonbRef::from_bytes(raw)
   {
@@ -55,7 +55,7 @@ fn call_binary<'a>(
 ) -> Result<Datum<'a>> {
   match id {
     FuncId::JsonbGet => {
-      let key = as_text(second(arg_li)?)?;
+      let key = as_text(arg(arg_li, 1, id)?)?;
       let Some(val) = jb.navigate(key) else {
         return Ok(Datum::Null);
       };
@@ -64,7 +64,7 @@ fn call_binary<'a>(
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(out)))
     }
     FuncId::JsonbGetText => {
-      let key = as_text(second(arg_li)?)?;
+      let key = as_text(arg(arg_li, 1, id)?)?;
       let Some(val) = jb.navigate(key) else {
         return Ok(Datum::Null);
       };
@@ -76,7 +76,7 @@ fn call_binary<'a>(
       Ok(Datum::Text(ctx.alloc_text_owned(text)))
     }
     FuncId::JsonbPathGet => {
-      let seg_li = path_segment_li(second(arg_li)?)?;
+      let seg_li = path_segment_li(arg(arg_li, 1, id)?)?;
       let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
       let Some(val) = jb.navigate_path(&ref_li) else {
         return Ok(Datum::Null);
@@ -86,7 +86,7 @@ fn call_binary<'a>(
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(out)))
     }
     FuncId::JsonbPathGetText => {
-      let seg_li = path_segment_li(second(arg_li)?)?;
+      let seg_li = path_segment_li(arg(arg_li, 1, id)?)?;
       let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
       let Some(val) = jb.navigate_path(&ref_li) else {
         return Ok(Datum::Null);
@@ -99,7 +99,7 @@ fn call_binary<'a>(
       Ok(Datum::Text(ctx.alloc_text_owned(text)))
     }
     FuncId::JsonbContains => {
-      let rhs = second(arg_li)?;
+      let rhs = arg(arg_li, 1, id)?;
       match rhs {
         Datum::Jsonb(raw) => {
           if let Some(needle) = JsonbRef::from_bytes(raw) {
@@ -117,7 +117,7 @@ fn call_binary<'a>(
       }
     }
     FuncId::JsonbExists => {
-      let key = as_text(second(arg_li)?)?;
+      let key = as_text(arg(arg_li, 1, id)?)?;
       Ok(Datum::Bool(jb.exists_key(key)))
     }
     FuncId::JsonbTypeof => Ok(Datum::Text(jb.kind().type_name())),
@@ -219,7 +219,7 @@ fn call_text<'a>(
   match id {
     FuncId::JsonbGet => {
       let value = parse(lhs)?;
-      let key = as_text(second(arg_li)?)?;
+      let key = as_text(arg(arg_li, 1, id)?)?;
       match navigate(&value, key) {
         Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(to_json(found)?))),
         None => Ok(Datum::Null),
@@ -227,7 +227,7 @@ fn call_text<'a>(
     }
     FuncId::JsonbGetText => {
       let value = parse(lhs)?;
-      let key = as_text(second(arg_li)?)?;
+      let key = as_text(arg(arg_li, 1, id)?)?;
       match navigate(&value, key).and_then(scalar_text) {
         Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(found))),
         None => Ok(Datum::Null),
@@ -235,7 +235,7 @@ fn call_text<'a>(
     }
     FuncId::JsonbPathGet => {
       let value = parse(lhs)?;
-      let seg_li = path_segment_li(second(arg_li)?)?;
+      let seg_li = path_segment_li(arg(arg_li, 1, id)?)?;
       let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
       match navigate_path(&value, &ref_li) {
         Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(to_json(found)?))),
@@ -244,7 +244,7 @@ fn call_text<'a>(
     }
     FuncId::JsonbPathGetText => {
       let value = parse(lhs)?;
-      let seg_li = path_segment_li(second(arg_li)?)?;
+      let seg_li = path_segment_li(arg(arg_li, 1, id)?)?;
       let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
       match navigate_path(&value, &ref_li).and_then(scalar_text) {
         Some(found) => Ok(Datum::Text(ctx.alloc_text_owned(found))),
@@ -253,12 +253,12 @@ fn call_text<'a>(
     }
     FuncId::JsonbContains => {
       let left = parse(lhs)?;
-      let right = parse(second(arg_li)?)?;
+      let right = parse(arg(arg_li, 1, id)?)?;
       Ok(Datum::Bool(contains(&left, &right)))
     }
     FuncId::JsonbExists => {
       let value = parse(lhs)?;
-      Ok(Datum::Bool(exists(&value, as_text(second(arg_li)?)?)))
+      Ok(Datum::Bool(exists(&value, as_text(arg(arg_li, 1, id)?)?)))
     }
     FuncId::JsonbTypeof => {
       let value = parse(lhs)?;
@@ -448,24 +448,24 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
           }
           Ok((as_text(pair[0])?, pair[1]))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<SmallVec<[(&str, Datum<'a>); 8]>>>()?;
       let doc =
         jsonb_build_object(&pair_li).map_err(|_| Error::Json("cannot build jsonb object"))?;
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::ToJsonb | FuncId::ToJson => {
-      let value = first(arg_li)?;
+      let value = arg(arg_li, 0, id)?;
       let doc = jsonb_from_datum(value).map_err(|_| Error::Json("cannot convert to jsonb"))?;
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::JsonbStripNulls => {
-      let raw = jsonb_raw(first(arg_li)?)?;
+      let raw = jsonb_raw(arg(arg_li, 0, id)?)?;
       let doc = jsonb_strip_nulls(raw).map_err(|_| Error::Json("cannot strip jsonb nulls"))?;
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::JsonbSet | FuncId::JsonbInsert => {
-      let target = first(arg_li)?;
-      let path = second(arg_li)?;
+      let target = arg(arg_li, 0, id)?;
+      let path = arg(arg_li, 1, id)?;
       let value = arg_li
         .get(2)
         .copied()
@@ -532,20 +532,4 @@ fn path_segment_li<'a>(datum: Datum<'a>) -> Result<SmallVec<[Cow<'a, str>; 8]>> 
     return Ok(out);
   }
   Ok(split_json_path(as_text(datum)?))
-}
-
-/// First argument.
-fn first<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  arg_li
-    .first()
-    .copied()
-    .ok_or(Error::InvalidArgument("missing argument"))
-}
-
-/// Second argument.
-fn second<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  arg_li
-    .get(1)
-    .copied()
-    .ok_or(Error::InvalidArgument("missing argument"))
 }

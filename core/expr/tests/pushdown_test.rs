@@ -594,3 +594,113 @@ fn vector_case_and_coalesce_stay_local() {
   let ir = ExprIr::new(&coalesce, &coalesce_arg);
   assert!(is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
 }
+
+#[test]
+fn case_and_coalesce_require_one_comparison_class() {
+  let hint_li = [
+    ColumnHint::new(SqlType::Bool),
+    ColumnHint::new(SqlType::Int4),
+    ColumnHint::new(SqlType::Text),
+    ColumnHint::new(SqlType::Date),
+    ColumnHint::new(SqlType::Timestamp),
+    ColumnHint::new(SqlType::Int8),
+    ColumnHint::new(SqlType::Float8),
+  ];
+  let hint = SchemaHint::new(&hint_li, &[]);
+  // (Int4, Text): TiKV has no signature that returns both.
+  let case = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Column(2),
+    ExprNode::Case {
+      when_li: 0..2,
+      default: ExprId(2),
+    },
+  ];
+  let case_arg = [ExprId(0), ExprId(1)];
+  assert!(
+    is_tikv_pushable(
+      &ExprIr::new(&case, &case_arg),
+      ExprId(3),
+      &hint,
+      EvalPolicy::PG
+    )
+    .is_local()
+  );
+  // (Date, Timestamp) mixes two temporal kinds.
+  let coalesce = [
+    ExprNode::Column(3),
+    ExprNode::Column(4),
+    ExprNode::Coalesce(0..2),
+  ];
+  let coalesce_arg = [ExprId(0), ExprId(1)];
+  assert!(
+    is_tikv_pushable(
+      &ExprIr::new(&coalesce, &coalesce_arg),
+      ExprId(2),
+      &hint,
+      EvalPolicy::PG
+    )
+    .is_local()
+  );
+  // An `Int8` branch is not exact in `f64`.
+  let wide = [
+    ExprNode::Column(5),
+    ExprNode::Column(6),
+    ExprNode::Coalesce(0..2),
+  ];
+  assert!(
+    is_tikv_pushable(
+      &ExprIr::new(&wide, &coalesce_arg),
+      ExprId(2),
+      &hint,
+      EvalPolicy::PG
+    )
+    .is_local()
+  );
+  // A narrow integer widens exactly, so the mixed branch keeps its guard.
+  let narrow = [
+    ExprNode::Column(1),
+    ExprNode::Column(6),
+    ExprNode::Coalesce(0..2),
+  ];
+  assert!(matches!(
+    is_tikv_pushable(
+      &ExprIr::new(&narrow, &coalesce_arg),
+      ExprId(2),
+      &hint,
+      EvalPolicy::PG
+    ),
+    TiKvPushdownPolicy::GuardPushable(guard)
+      if guard.contains(PushdownGuard::NON_NAN_FLOAT)
+  ));
+}
+
+#[test]
+fn numeric_division_is_local_without_null_on_zero() {
+  let hint_li = [ColumnHint::numeric(10), ColumnHint::numeric(10)];
+  let hint = SchemaHint::new(&hint_li, &[]);
+  let binary = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Div,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let ir = ExprIr::from_node_li(&binary);
+  assert!(is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
+
+  let modulo = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::FuncCall {
+      id: FuncId::Mod,
+      arg_li: 0..2,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  let ir = ExprIr::new(&modulo, &arg_li);
+  assert!(is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
+}

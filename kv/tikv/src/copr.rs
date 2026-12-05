@@ -831,32 +831,57 @@ enum Kind {
   Unknown,
 }
 
-/// Widens two operand types exactly like the pushdown classifier's
-/// `merge_kind`, so mixed operands pick the same typed signature the
-/// optimizer assumed.
-fn wider_sql_type(left: SqlType, right: SqlType) -> SqlType {
+/// Widens two operand types like the pushdown classifier, so mixed operands
+/// pick the same typed signature the optimizer assumed. Incompatible families
+/// yield `None` instead of silently keeping the left operand.
+fn wider_sql_type(left: SqlType, right: SqlType) -> Option<SqlType> {
   if left == right {
-    return left;
+    return Some(left);
   }
   if left == SqlType::Unknown {
-    return right;
+    return Some(right);
   }
   if right == SqlType::Unknown {
-    return left;
+    return Some(left);
   }
   if is_float_type(left) || is_float_type(right) {
-    SqlType::Float8
-  } else if left == SqlType::Numeric || right == SqlType::Numeric {
-    SqlType::Numeric
-  } else if is_integer_type(left) && is_integer_type(right) {
-    if integer_rank(right) > integer_rank(left) {
+    return Some(SqlType::Float8);
+  }
+  if left == SqlType::Numeric || right == SqlType::Numeric {
+    return Some(SqlType::Numeric);
+  }
+  if is_integer_type(left) && is_integer_type(right) {
+    if is_unsigned_type(left) != is_unsigned_type(right) {
+      return None;
+    }
+    return Some(if integer_rank(right) > integer_rank(left) {
       right
     } else {
       left
-    }
-  } else {
-    left
+    });
   }
+  if is_text_type(left) && is_text_type(right) {
+    return Some(SqlType::Text);
+  }
+  None
+}
+
+/// Whether a type is an unsigned integer.
+#[inline]
+fn is_unsigned_type(kind: SqlType) -> bool {
+  matches!(
+    kind,
+    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
+  )
+}
+
+/// Whether a type is a character string.
+#[inline]
+fn is_text_type(kind: SqlType) -> bool {
+  matches!(
+    kind,
+    SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Char | SqlType::Name
+  )
 }
 
 /// Whether a type is binary floating point.
@@ -1069,6 +1094,7 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindM
           infer_kind(ir, *left, schema, memo),
           infer_kind(ir, *right, schema, memo),
         )
+        .unwrap_or(SqlType::Unknown)
       }
     }
     ExprNode::And(..) | ExprNode::Or(..) | ExprNode::Not(..) | ExprNode::IsDistinct { .. } => {
@@ -1078,7 +1104,8 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindM
       let mut kind = infer_kind(ir, *default, schema, memo);
       if let Some(arg_li) = ir.arg_slice(when_li.clone()) {
         for pair in arg_li.as_chunks::<2>().0 {
-          kind = wider_sql_type(kind, infer_kind(ir, pair[1], schema, memo));
+          kind =
+            wider_sql_type(kind, infer_kind(ir, pair[1], schema, memo)).unwrap_or(SqlType::Unknown);
         }
       }
       kind
@@ -1087,7 +1114,7 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindM
       .arg_slice(range.clone())
       .map_or(SqlType::Unknown, |arg_li| {
         arg_li.iter().fold(SqlType::Unknown, |kind, arg| {
-          wider_sql_type(kind, infer_kind(ir, *arg, schema, memo))
+          wider_sql_type(kind, infer_kind(ir, *arg, schema, memo)).unwrap_or(SqlType::Unknown)
         })
       }),
     ExprNode::NullIf(left, _) => infer_kind(ir, *left, schema, memo),
@@ -1099,7 +1126,7 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindM
       let arg_kind = if *func == FuncId::Mod {
         arg_slice.map_or(SqlType::Unknown, |arg_li| {
           arg_li.iter().fold(SqlType::Unknown, |kind, arg| {
-            wider_sql_type(kind, infer_kind(ir, *arg, schema, memo))
+            wider_sql_type(kind, infer_kind(ir, *arg, schema, memo)).unwrap_or(SqlType::Unknown)
           })
         })
       } else {
@@ -1225,10 +1252,15 @@ fn compile_node(
         // operand is numeric; coercing to the left operand would emit e.g.
         // `Concat(int, str)` and change the result.
         BinaryOp::Concat | BinaryOp::Like | BinaryOp::LikeInsensitive => SqlType::Text,
-        _ => resolve_null_kind(wider_sql_type(
-          infer_kind(ir, *left, schema, memo),
-          infer_kind(ir, *right, schema, memo),
-        )),
+        _ => resolve_null_kind(
+          wider_sql_type(
+            infer_kind(ir, *left, schema, memo),
+            infer_kind(ir, *right, schema, memo),
+          )
+          .ok_or(KvError::Coprocessor(
+            "binary operand types are incompatible",
+          ))?,
+        ),
       };
       let left_expr = coerce_expr_to(ir, *left, schema, operand_type, memo)?;
       let right_expr = coerce_expr_to(ir, *right, schema, operand_type, memo)?;
@@ -1266,10 +1298,13 @@ fn compile_node(
       right,
       negated,
     } => {
-      let operand_type = resolve_null_kind(wider_sql_type(
-        infer_kind(ir, *left, schema, memo),
-        infer_kind(ir, *right, schema, memo),
-      ));
+      let operand_type = resolve_null_kind(
+        wider_sql_type(
+          infer_kind(ir, *left, schema, memo),
+          infer_kind(ir, *right, schema, memo),
+        )
+        .ok_or(KvError::Coprocessor("operand types are incompatible"))?,
+      );
       let left_expr = coerce_expr_to(ir, *left, schema, operand_type, memo)?;
       let right_expr = coerce_expr_to(ir, *right, schema, operand_type, memo)?;
       let eq = scalar(
@@ -1295,7 +1330,8 @@ fn compile_node(
       }
       let mut case_kind = infer_kind(ir, *default, schema, memo);
       for pair in pair_li {
-        case_kind = wider_sql_type(case_kind, infer_kind(ir, pair[1], schema, memo));
+        case_kind = wider_sql_type(case_kind, infer_kind(ir, pair[1], schema, memo))
+          .ok_or(KvError::Coprocessor("case branch types are incompatible"))?;
       }
       let case_kind = resolve_null_kind(case_kind);
       let mut child_li = Vec::with_capacity(pair_li.len() * 2 + 1);
@@ -1314,9 +1350,13 @@ fn compile_node(
       let arg_li = ir
         .arg_slice(arg_li.clone())
         .ok_or(KvError::Coprocessor("coalesce argument range is invalid"))?;
-      let coalesce_kind = resolve_null_kind(arg_li.iter().fold(SqlType::Unknown, |kind, arg| {
-        wider_sql_type(kind, infer_kind(ir, *arg, schema, memo))
-      }));
+      let mut coalesce_kind = SqlType::Unknown;
+      for arg in arg_li {
+        coalesce_kind = wider_sql_type(coalesce_kind, infer_kind(ir, *arg, schema, memo)).ok_or(
+          KvError::Coprocessor("coalesce branch types are incompatible"),
+        )?;
+      }
+      let coalesce_kind = resolve_null_kind(coalesce_kind);
       let child_li = arg_li
         .iter()
         .map(|child| coerce_expr_to(ir, *child, schema, coalesce_kind, memo))
@@ -1329,10 +1369,15 @@ fn compile_node(
     }
     ExprNode::NullIf(left, right) => {
       let left_kind = resolve_null_kind(infer_kind(ir, *left, schema, memo));
-      let cmp_kind = resolve_null_kind(wider_sql_type(
-        infer_kind(ir, *left, schema, memo),
-        infer_kind(ir, *right, schema, memo),
-      ));
+      let cmp_kind = resolve_null_kind(
+        wider_sql_type(
+          infer_kind(ir, *left, schema, memo),
+          infer_kind(ir, *right, schema, memo),
+        )
+        .ok_or(KvError::Coprocessor(
+          "nullif operand types are incompatible",
+        ))?,
+      );
       let left_cmp = coerce_expr_to(ir, *left, schema, cmp_kind, memo)?;
       let right_cmp = coerce_expr_to(ir, *right, schema, cmp_kind, memo)?;
       let eq = scalar(

@@ -6,8 +6,8 @@ use super::{
   super::{
     CollationHint, PushdownGuard, TiKvPushdownPolicy,
     kind::{
-      COMPARE_TEXT, binary_prec, classes_compatible, comparison_class, is_float, is_integer,
-      is_text, is_unsigned_integer, merge_collation, merge_kind, same_integer_sign,
+      COMPARE_TEXT, binary_prec, classes_compatible, comparison_class, integer_fits_f64, is_float,
+      is_integer, is_text, is_unsigned_integer, merge_collation, merge_kind, same_integer_sign,
     },
   },
   NodeInfo,
@@ -184,13 +184,13 @@ fn div_mod_policy(
   base: TiKvPushdownPolicy,
   eval_policy: EvalPolicy,
 ) -> TiKvPushdownPolicy {
-  // Division by zero and overflow follow the host dialect policy, not TiKV's
+  // Overflow and division by zero follow the host dialect policy, not TiKV's
   // NULL-mapping evaluator.
-  if eval_policy.div_by_zero_null || eval_policy.overflow_saturate {
+  if eval_policy.overflow_saturate {
     return TiKvPushdownPolicy::LocalOnly;
   }
   if is_float(left.kind) || is_float(right.kind) {
-    if !(widens_f64(left.kind) && widens_f64(right.kind)) {
+    if eval_policy.div_by_zero_null || !(widens_f64(left.kind) && widens_f64(right.kind)) {
       return TiKvPushdownPolicy::LocalOnly;
     }
     return base.merge(TiKvPushdownPolicy::GuardPushable(
@@ -200,13 +200,19 @@ fn div_mod_policy(
     ));
   }
   if left.kind == Some(SqlType::Numeric) || right.kind == Some(SqlType::Numeric) {
-    return if left.numeric_safe() && right.numeric_safe() {
+    // TiKV raises a division-by-zero warning that yields NULL, so a `numeric`
+    // quotient or remainder may only be pushed when the dialect expects NULL
+    // and both operands stay inside `MyDecimal` precision.
+    return if eval_policy.div_by_zero_null && left.numeric_safe() && right.numeric_safe() {
       base.merge(TiKvPushdownPolicy::GuardPushable(
         PushdownGuard::SAFE_NUMERIC,
       ))
     } else {
       TiKvPushdownPolicy::LocalOnly
     };
+  }
+  if eval_policy.div_by_zero_null {
+    return TiKvPushdownPolicy::LocalOnly;
   }
   if is_integer(left.kind) && is_integer(right.kind) && same_integer_sign(left.kind, right.kind) {
     return base.merge(TiKvPushdownPolicy::GuardPushable(
@@ -234,19 +240,6 @@ fn widens_f64(kind: Option<SqlType>) -> bool {
     Some(kind) if is_integer(Some(kind)) => integer_fits_f64(kind),
     Some(kind) => is_float(Some(kind)),
   }
-}
-
-/// Whether an integer type is exactly representable in `f64`.
-fn integer_fits_f64(kind: SqlType) -> bool {
-  matches!(
-    kind,
-    SqlType::Int1
-      | SqlType::Int2
-      | SqlType::Int4
-      | SqlType::Uint1
-      | SqlType::Uint2
-      | SqlType::Uint4
-  )
 }
 
 /// Facts for a cast.

@@ -45,13 +45,6 @@ pub(crate) struct Scratch {
 }
 
 impl Scratch {
-  /// Copies `text` into the arena and returns a slice valid for `'s`.
-  pub(crate) fn alloc_text(&self, text: &str) -> &str {
-    let raw = self.alloc_raw(text.as_bytes());
-    // SAFETY: the bytes came from a `&str` and are never mutated afterwards.
-    unsafe { str::from_utf8_unchecked(raw) }
-  }
-
   /// Adopts an existing string without copying its bytes.
   pub(crate) fn alloc_text_owned(&self, text: String) -> &str {
     if text.is_empty() {

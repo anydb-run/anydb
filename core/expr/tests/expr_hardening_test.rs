@@ -104,7 +104,13 @@ fn timetz_offset_rejects_out_of_range_and_extra_field() {
       .as_datum(),
     Datum::TimeTz(43_200_000_000, 3_720)
   );
-  for bad in ["12:00:00+01:60", "12:00:00+25:00", "12:00:00+01:02:03:04"] {
+  for bad in [
+    "12:00:00+01:60",
+    "12:00:00+25:00",
+    "12:00:00+01:02:03:04",
+    "12:00:00+-5:-30",
+    "12:00:00++1:00",
+  ] {
     assert!(
       matches!(cast_timetz(bad), Err(Error::InvalidText { .. })),
       "{bad} must be rejected"

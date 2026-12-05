@@ -267,7 +267,13 @@ fn arithmetic_bitwise_and_text_lower_to_tipb() {
           right: ExprId(1),
         },
       ];
-      assert_pushable(&node_li, &[], ExprId(2), &[hint, hint]);
+      // TiKV reports division by zero as a warning that yields NULL, which
+      // contradicts PostgreSQL's `22012`, so numeric division stays local.
+      if kind == SqlType::Numeric && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+        assert_local(&node_li, ExprId(2), &[hint, hint]);
+      } else {
+        assert_pushable(&node_li, &[], ExprId(2), &[hint, hint]);
+      }
     }
   }
   // A float remainder has no TiKV signature.

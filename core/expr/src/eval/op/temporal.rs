@@ -3,7 +3,7 @@
 use core::str::FromStr;
 use std::borrow::Cow;
 
-use anydb_base::{Datum, SqlInterval};
+use anydb_base::{Datum, MICRO_PER_DAY, SqlInterval};
 use jiff::{
   Span, Timestamp,
   civil::{Date as CivilDate, DateTime as CivilDateTime, Time as CivilTime},
@@ -214,15 +214,15 @@ pub(crate) fn parse_timetz_text(raw: &str) -> Option<(i64, i32)> {
         (1_i32, zone.strip_prefix('+')?)
       };
       let mut part_li = body.split(':');
-      let hour: i32 = part_li.next()?.parse().ok()?;
+      let hour = parse_zone_part(part_li.next()?)?;
       // Minutes and seconds are optional, but each must be in range and no
       // fourth `:` segment may follow.
-      let minute: i32 = match part_li.next() {
-        Some(part) => part.parse().ok()?,
+      let minute = match part_li.next() {
+        Some(part) => parse_zone_part(part)?,
         None => 0,
       };
-      let second: i32 = match part_li.next() {
-        Some(part) => part.parse().ok()?,
+      let second = match part_li.next() {
+        Some(part) => parse_zone_part(part)?,
         None => 0,
       };
       if part_li.next().is_some() || hour > 15 || minute > 59 || second > 59 {
@@ -232,10 +232,18 @@ pub(crate) fn parse_timetz_text(raw: &str) -> Option<(i64, i32)> {
         .checked_mul(3_600)?
         .checked_add(minute.checked_mul(60)?)?
         .checked_add(second)?;
-      sign.checked_mul(total)?
+      sign.checked_mul(i32::try_from(total).ok()?)?
     }
   };
   Some((micro, offset))
+}
+
+/// Parses one numeric time-zone offset segment, rejecting signs and blanks.
+fn parse_zone_part(part: &str) -> Option<u32> {
+  if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  part.parse().ok()
 }
 
 /// Rewrites a trailing PostgreSQL time-zone offset to RFC 3339 form.

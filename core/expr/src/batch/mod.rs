@@ -16,7 +16,7 @@ use crate::{
 
 mod simd;
 
-use simd::{out_of_range, try_simd_mask, try_simd_project};
+use simd::{try_simd_mask, try_simd_project};
 
 /// Bits in one selection word.
 pub(super) const WORD_BIT: usize = 64;
@@ -66,17 +66,7 @@ pub fn eval_batch_project<'a>(
   if batch.selection().is_all()
     && let Some(precomputed) = try_simd_project(ir, root, batch, param_li, policy)
   {
-    let value_li = precomputed?;
-    let mut out = Vec::with_capacity(batch.selection().count(row_len));
-    for row in batch.selection().iter(row_len) {
-      match value_li.get(row).copied().flatten() {
-        Some(value) => out.push(OwnedDatum::Int4(
-          i32::try_from(value).map_err(|_| out_of_range())?,
-        )),
-        None => out.push(OwnedDatum::Null),
-      }
-    }
-    return Ok(out);
+    return precomputed;
   }
   let referenced = referenced_col_mask(ir, root, batch.col_len());
   let width = referenced
@@ -87,14 +77,7 @@ pub fn eval_batch_project<'a>(
   let mut col_li: SmallVec<[Datum<'_>; 8]> = SmallVec::with_capacity(width);
   let mut scratch = Scratch::default();
   for row in batch.selection().iter(row_len) {
-    col_li.clear();
-    for (col, used) in referenced.iter().take(width).enumerate() {
-      col_li.push(if *used {
-        batch.get(row, col)?
-      } else {
-        Datum::Null
-      });
-    }
+    collect_row(batch, row, &referenced, width, &mut col_li)?;
     let value = {
       let ctx = EvalCtx::with_scratch(&col_li, param_li, &scratch).with_policy(policy);
       eval_row(ir, root, &ctx)?.into_owned()
@@ -103,6 +86,26 @@ pub fn eval_batch_project<'a>(
     out.push(value);
   }
   Ok(out)
+}
+
+/// Collects one row's referenced column values, padding skipped slots with
+/// `NULL` so the scalar evaluator sees a stable slot layout.
+fn collect_row<'a>(
+  batch: &'a BatchChunk,
+  row: usize,
+  referenced: &[bool],
+  width: usize,
+  col_li: &mut SmallVec<[Datum<'a>; 8]>,
+) -> Result<()> {
+  col_li.clear();
+  for (col, used) in referenced.iter().take(width).enumerate() {
+    col_li.push(if *used {
+      batch.get(row, col)?
+    } else {
+      Datum::Null
+    });
+  }
+  Ok(())
 }
 
 /// Marks the column slots referenced by the expression subtree.
@@ -148,14 +151,7 @@ fn scalar_filter_mask<'a>(
   let mut col_li: SmallVec<[Datum<'_>; 8]> = SmallVec::with_capacity(width);
   let mut scratch = Scratch::default();
   for row in batch.selection().iter(row_len) {
-    col_li.clear();
-    for (col, used) in referenced.iter().take(width).enumerate() {
-      col_li.push(if *used {
-        batch.get(row, col)?
-      } else {
-        Datum::Null
-      });
-    }
+    collect_row(batch, row, &referenced, width, &mut col_li)?;
     // The predicate result borrows the arena, so inspect it before rewinding.
     let is_true = {
       let ctx = EvalCtx::with_scratch(&col_li, param_li, &scratch).with_policy(policy);
