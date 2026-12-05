@@ -151,7 +151,7 @@ fn jsonb_validation_rejects_excessive_nesting() {
 }
 
 #[test]
-fn numeric_scale_is_clamped_and_negative_fractions_truncate_to_zero() {
+fn numeric_scale_is_clamped_and_negative_fraction_truncates_to_zero() {
   let rounded = SqlDecimal::from_str("1.5").unwrap().with_scale(i64::MAX);
   assert!(rounded.is_finite());
   assert!(rounded.to_string().len() < 20_000);

@@ -19,9 +19,8 @@ use core::{
 use std::net::IpAddr;
 
 use anydb_base::{
-  Datum, JsonbDoc, JsonbRef, MAX_SMALL_SCALE, OwnedDatum, PG_EPOCH_UNIX_DAY, SqlArray,
-  SqlArrayBuilder, SqlArrayRef, SqlDecimal, SqlInterval, SqlType, write_date, write_time,
-  write_time_tz,
+  Datum, JsonbDoc, JsonbRef, MAX_SMALL_SCALE, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayBuilder,
+  SqlArrayRef, SqlDecimal, SqlInterval, SqlType, write_date, write_time, write_time_tz,
 };
 use anydb_int::{
   ExtInt, Int8, Int16, Int32, Int64, Int128, Uint8, Uint16, Uint32, Uint64, Uint128,
@@ -55,6 +54,9 @@ use crate::{
   oid::FormatCode,
   repl::PgLsn,
 };
+
+/// Days from the Unix epoch (1970-01-01) to the PostgreSQL epoch (2000-01-01).
+pub const PG_EPOCH_UNIX_DAY: i32 = 10_957;
 
 /// Microseconds between the Unix epoch and the PostgreSQL epoch (2000-01-01).
 pub const PG_EPOCH_UNIX_MICRO: i64 = 946_684_800_000_000;

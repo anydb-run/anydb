@@ -958,7 +958,6 @@ name = "anydb_tuple"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
- "crc32fast",
  "smallvec",
  "thiserror 2.0.21",
 ]

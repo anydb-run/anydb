@@ -1,7 +1,7 @@
 use core::mem::size_of;
 
 use anydb_base::{
-  Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, RowSlice, SqlInterval, SqlType, civil_from_day, write_date,
+  Datum, MICRO_PER_DAY, OwnedDatum, RowSlice, SqlInterval, SqlType, civil_from_day, write_date,
   write_time, write_time_tz,
 };
 use jiff::Timestamp;
@@ -152,14 +152,14 @@ fn new_datum_variant_round_trips_through_owned() {
 #[test]
 fn civil_and_date_formatting_match_proleptic_gregorian() {
   assert_eq!(civil_from_day(0), (1970, 1, 1));
-  assert_eq!(civil_from_day(PG_EPOCH_UNIX_DAY), (2000, 1, 1));
+  assert_eq!(civil_from_day(10_957), (2000, 1, 1));
   assert_eq!(civil_from_day(19_723), (2024, 1, 1));
   assert_eq!(civil_from_day(-719_162), (1, 1, 1));
   assert_eq!(civil_from_day(-719_163), (0, 12, 31));
 
   let mut text = String::new();
   assert_eq!(
-    write_date(&mut text, PG_EPOCH_UNIX_DAY).map(|()| text.as_str()),
+    write_date(&mut text, 10_957).map(|()| text.as_str()),
     Ok("2000-01-01")
   );
   text.clear();
@@ -185,7 +185,7 @@ fn time_formatting_handles_sign_and_trims_fraction() {
     (3_723_000_000, "01:02:03"),
     (86_399_999_999, "23:59:59.999999"),
     (-1_500_000, "-00:00:01.5"),
-    (-86_400_000_000, "-24:00:00"),
+    (-MICRO_PER_DAY, "-24:00:00"),
   ];
   for (micro, expected) in case_li {
     let mut text = String::new();

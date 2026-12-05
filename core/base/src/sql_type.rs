@@ -1,8 +1,10 @@
 //! Engine-neutral SQL scalar type identifiers and categories.
 //!
-//! The dense [`SqlType::type_id`] tag is the shared catalog and columnar
-//! identifier. PostgreSQL wire OIDs live in `db/pg/err::OidMap`, so this crate
-//! never depends on a wire protocol.
+//! [`SqlType`] is the complete scalar type set shared by every SQL engine
+//! (PostgreSQL, MariaDB, Oracle), and its dense [`SqlType::type_id`] tag is the
+//! common catalog and columnar identifier. The PostgreSQL wire OID table is
+//! owned solely by `db/pg/err::OidMap`, so this crate never depends on a wire
+//! protocol.
 
 /// Declares the SQL type enum, its stable dense id and its display name.
 macro_rules! sql_type_table {

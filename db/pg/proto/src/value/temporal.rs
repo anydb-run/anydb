@@ -192,9 +192,6 @@ const fn is_leap_year(year: i32) -> bool {
   year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
-/// Microseconds in one day.
-const MICRO_PER_DAY: i64 = 86_400_000_000;
-
 /// Parses `time` text as microseconds since midnight.
 ///
 /// PostgreSQL accepts `00:00:00` through `24:00:00` for `time` and `timetz`.

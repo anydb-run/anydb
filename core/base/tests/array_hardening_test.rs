@@ -1,6 +1,8 @@
 //! PostgreSQL array parsing, comparison, subscript and text-element edge cases.
 
-use anydb_base::{Datum, OwnedDatum, SqlArray, SqlArrayBuilder, SqlInterval, SqlType};
+use anydb_base::{
+  Datum, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayBuilder, SqlInterval, SqlType,
+};
 
 fn parse(ty: SqlType, text: &str) -> SqlArray {
   SqlArray::parse_pg_text(ty, text.as_bytes()).expect("valid array text")
@@ -197,7 +199,7 @@ fn builder_rejects_width_mismatch_and_overflow() {
 }
 
 #[test]
-fn text_backed_array_types_are_byte_comparable() {
+fn text_backed_array_type_is_byte_comparable() {
   const VALUE_LI: [&str; 17] = [
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
   ];
@@ -227,7 +229,7 @@ fn timestamp_accepts_bc_and_utc_suffix_and_clock_omits_seconds() {
       // Year zero is a leap year, so 1 BC starts 366 days before 1 AD.
       assert_eq!(
         ad.as_microsecond() - bc.as_microsecond(),
-        366 * 86_400_000_000
+        366 * MICRO_PER_DAY
       );
     }
     other => panic!("unexpected {other:?}"),
@@ -245,4 +247,49 @@ fn timestamp_accepts_bc_and_utc_suffix_and_clock_omits_seconds() {
     Some(OwnedDatum::Time(45_240_000_000))
   );
   assert_eq!(short, parse(SqlType::Time, r#"{"12:34:00"}"#));
+}
+
+#[test]
+fn extreme_year_literal_is_rejected_without_overflow() {
+  for (ty, text) in [
+    (SqlType::Date, r#"{"99999999999999999-03-01"}"#),
+    (SqlType::Date, r#"{"-9223372036854775808-01-01 BC"}"#),
+    (
+      SqlType::Timestamp,
+      r#"{"99999999999999999-03-01 00:00:00"}"#,
+    ),
+    (
+      SqlType::Timestamp,
+      r#"{"-9223372036854775808-01-01 00:00:00 BC"}"#,
+    ),
+  ] {
+    assert!(
+      SqlArray::parse_pg_text(ty, text.as_bytes()).is_err(),
+      "{text}"
+    );
+  }
+}
+
+#[test]
+fn vector_element_equality_matches_postgres() {
+  let nan_payload = SqlArray::from_datum_slice(
+    SqlType::Vector,
+    &[Datum::Vector(&[f32::from_bits(0x7fc0_0001)])],
+  )
+  .unwrap();
+  assert_eq!(
+    nan_payload.as_ref().any_eq(Datum::Vector(&[f32::NAN])),
+    Some(true)
+  );
+
+  let zero = SqlArray::from_datum_slice(SqlType::Vector, &[Datum::Vector(&[0.0, 1.0])]).unwrap();
+  assert_eq!(
+    zero.as_ref().any_eq(Datum::Vector(&[-0.0, 1.0])),
+    Some(true)
+  );
+  assert_eq!(zero.as_ref().any_eq(Datum::Vector(&[0.0])), Some(false));
+  assert_eq!(
+    zero.as_ref().any_eq(Datum::Vector(&[0.0, 2.0])),
+    Some(false)
+  );
 }

@@ -11,7 +11,7 @@ use super::{
   TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING, TAG_TRUE,
   cmp_key_bytes, read_jentry, validate::MAX_JSON_DEPTH,
 };
-use crate::{array::SqlArrayRef, error::Error, numeric::SqlDecimal};
+use crate::{array::SqlArrayRef, datum::write_hex_bytea, error::Error, numeric::SqlDecimal};
 
 pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
   if depth > MAX_JSON_DEPTH {
@@ -199,12 +199,7 @@ pub(crate) fn write_datum_payload(
       Ok(TAG_STRING)
     }
     Datum::Bytea(raw) => {
-      out.extend_from_slice(b"\\x");
-      const HEX: &[u8; 16] = b"0123456789abcdef";
-      for byte in raw {
-        out.push(HEX[usize::from(byte >> 4)]);
-        out.push(HEX[usize::from(byte & 0x0f)]);
-      }
+      write_hex_bytea(raw, out);
       Ok(TAG_STRING)
     }
     Datum::Jsonb(raw) => {

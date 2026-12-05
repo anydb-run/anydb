@@ -1,6 +1,6 @@
 //! Row v2 CRC32 trailer.
 
-use crc32fast::Hasher;
+use anydb_base::Crc32;
 
 use super::{RowChecksum, RowV2};
 use crate::error::{Error, Result};
@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 /// Streaming CRC32 sink passed to canonicalizers in
 /// [`encode_row_with_checksum_stream`](super::encode_row_with_checksum_stream)
 /// and [`RowV2::verify_checksum_stream`].
-pub struct ChecksumSink<'a>(pub(super) &'a mut Hasher);
+pub struct ChecksumSink<'a>(pub(super) &'a mut Crc32);
 
 impl ChecksumSink<'_> {
   /// Feeds canonical column bytes straight into the active CRC32 hasher.
@@ -31,7 +31,7 @@ impl RowV2<'_> {
     let Some(stored) = self.checksum else {
       return Ok(());
     };
-    let mut hasher = Hasher::new();
+    let mut hasher = Crc32::new();
     let mut sink = ChecksumSink(&mut hasher);
     for index in 0..self.non_null_cnt {
       canonical(self.id_at(index), self.value_at(index)?, &mut sink)?;

@@ -1,8 +1,16 @@
-use anydb_base::{crc32, is_valid, now_us};
+use anydb_base::{Crc32, crc32, is_valid, now_us};
 
 #[test]
 fn crc32_matches_the_check_value() {
   assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+}
+
+#[test]
+fn crc32_streaming_matches_one_shot() {
+  let mut hasher = Crc32::new();
+  hasher.update(b"1234");
+  hasher.update(b"56789");
+  assert_eq!(hasher.finalize(), crc32(b"123456789"));
 }
 
 #[test]
