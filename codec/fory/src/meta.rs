@@ -273,7 +273,10 @@ impl MetaWrite {
       return Ok(());
     }
     let index = self.next;
-    self.next = self.next.saturating_add(1);
+    self.next = self
+      .next
+      .checked_add(1)
+      .ok_or(Error::Schema("metadata type index overflows"))?;
     self.index_map.insert(key, index);
     put_var_u32(out, index << 1);
     type_def.encode_into(out)?;

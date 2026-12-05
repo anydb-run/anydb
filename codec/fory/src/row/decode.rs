@@ -327,8 +327,14 @@ fn decode_value<'r>(
         skip_inline_struct(reader, meta, index, catalog, 0)?;
         start
       } else {
+        // The shared body carries no inline header, so the remote schema id is
+        // authoritative; the local id only names the field being decoded.
+        let nested_id = match remote.base() {
+          ForyType::Struct(remote_id) => *remote_id,
+          _ => *type_id,
+        };
         let start = reader.position();
-        skip_struct_body(reader, *type_id, catalog, 0)?;
+        skip_struct_body(reader, nested_id, catalog, 0)?;
         start
       };
       let end = reader.position();

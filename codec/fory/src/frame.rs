@@ -10,7 +10,7 @@ pub const FRAME_MAGIC: [u8; 4] = *b"PFRA";
 /// Current frame version.
 pub const FRAME_VERSION: u8 = 1;
 /// Fixed header size.
-pub const FRAME_HEADER_LEN: usize = 16;
+const FRAME_HEADER_LEN: usize = 16;
 /// Largest uncompressed body accepted by default.
 ///
 /// A crafted compressed payload could otherwise claim a gigabyte from a few

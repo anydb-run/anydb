@@ -167,11 +167,6 @@ pub const fn is_enum(id: u32) -> bool {
   matches!(id, ENUM | NAMED_ENUM)
 }
 
-/// Whether a wire id names a union kind.
-pub const fn is_union(id: u32) -> bool {
-  matches!(id, UNION | TYPED_UNION | NAMED_UNION)
-}
-
 /// Whether a wire id names a dense primitive array.
 pub const fn is_primitive_array(id: u32) -> bool {
   matches!(

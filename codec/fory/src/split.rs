@@ -14,11 +14,11 @@ pub const SPLIT_RECORD_SIZE: usize = 80 * 1024;
 /// KV single-value hard limit for one split unit.
 pub const SPLIT_VALUE_MAX: usize = 100_000;
 /// Suffix of an unsplit record.
-pub const UNSPLIT_SUFFIX: i64 = 0;
+const UNSPLIT_SUFFIX: i64 = 0;
 /// First suffix of a split record.
-pub const START_SPLIT_SUFFIX: i64 = 1;
+const START_SPLIT_SUFFIX: i64 = 1;
 /// Suffix carrying the record version.
-pub const VERSION_SUFFIX: i64 = -1;
+const VERSION_SUFFIX: i64 = -1;
 /// Tuple-encoded integer zero marker byte.
 const CODE_INT_ZERO: u8 = 0x14;
 
@@ -67,7 +67,7 @@ pub struct SplitPart {
 pub struct SplitRecord {
   /// Restored record bytes.
   pub value: Vec<u8>,
-  /// Version bytes stored under [`VERSION_SUFFIX`].
+  /// Version bytes stored under the version suffix key.
   pub version: Option<Vec<u8>>,
 }
 
@@ -84,17 +84,17 @@ impl SplitHelper {
   }
 
   /// Key of an unsplit record.
-  pub fn unsplit_key(key: &[u8]) -> Vec<u8> {
+  pub(crate) fn unsplit_key(key: &[u8]) -> Vec<u8> {
     Self::suffix_key(key, UNSPLIT_SUFFIX)
   }
 
   /// Key of chunk `index`, which starts at one.
-  pub fn split_key(key: &[u8], index: i64) -> Vec<u8> {
+  pub(crate) fn split_key(key: &[u8], index: i64) -> Vec<u8> {
     Self::suffix_key(key, index)
   }
 
   /// Key of the inline version record.
-  pub fn version_key(key: &[u8]) -> Vec<u8> {
+  pub(crate) fn version_key(key: &[u8]) -> Vec<u8> {
     Self::suffix_key(key, VERSION_SUFFIX)
   }
 
@@ -104,7 +104,11 @@ impl SplitHelper {
   }
 
   /// Splits a value, or returns one unsplit part.
-  pub fn split_with(key: &[u8], value: &[u8], config: &SplitConfig) -> Result<Vec<SplitPart>> {
+  pub(crate) fn split_with(
+    key: &[u8],
+    value: &[u8],
+    config: &SplitConfig,
+  ) -> Result<Vec<SplitPart>> {
     config.check()?;
     if value.len() <= config.chunk_size {
       return Ok(vec![SplitPart {
@@ -196,7 +200,7 @@ impl SplitJoiner {
   }
 
   /// Adds one owned part, moving the chunk bytes without copying them.
-  pub fn push_owned(&mut self, suffix: i64, value: Vec<u8>) -> Result<()> {
+  pub(crate) fn push_owned(&mut self, suffix: i64, value: Vec<u8>) -> Result<()> {
     match suffix {
       VERSION_SUFFIX => {
         if self.version.is_some() {

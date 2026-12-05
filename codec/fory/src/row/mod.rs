@@ -113,7 +113,9 @@ impl TypeCatalog {
 ///
 /// Nested struct fields take shared-schema bodies as produced by
 /// [`encode_shared`]; they are re-encoded with an inline TypeDef header at every
-/// depth so the payload stays readable without the catalog.
+/// depth so the payload stays readable without the catalog. Collections with
+/// struct elements or values are rejected because a shared body does not carry
+/// the inline headers this self-describing form requires.
 pub fn encode_payload(
   row: &RowSlice<'_>,
   schema: &TypeDef,
