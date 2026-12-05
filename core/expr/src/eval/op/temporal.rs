@@ -44,11 +44,23 @@ pub(crate) fn temporal_arithmetic(
     }),
     (Datum::Date(day_cnt), other) if (add || sub) && is_integer(other) => {
       let delta = integer_value(other).ok_or_else(|| Error::NumericOutOfRange("date"))?;
-      Datum::Date(narrow_day(i128::from(day_cnt) + sign * delta)?)
+      let delta = sign
+        .checked_mul(delta)
+        .ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      let total = i128::from(day_cnt)
+        .checked_add(delta)
+        .ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      Datum::Date(narrow_day(total)?)
     }
     (other, Datum::Date(day_cnt)) if add && is_integer(other) => {
       let delta = integer_value(other).ok_or_else(|| Error::NumericOutOfRange("date"))?;
-      Datum::Date(narrow_day(i128::from(day_cnt) + delta)?)
+      let delta = sign
+        .checked_mul(delta)
+        .ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      let total = i128::from(day_cnt)
+        .checked_add(delta)
+        .ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      Datum::Date(narrow_day(total)?)
     }
     (Datum::Timestamp(left), Datum::Timestamp(right)) if sub => interval_diff(&left, &right)?,
     (Datum::Timestamp(left), Datum::Date(right)) if sub => {

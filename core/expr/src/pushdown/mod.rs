@@ -191,7 +191,7 @@ const MEMO_INLINE_CNT: usize = 64;
 
 /// Decides whether the subtree at `root` may be pushed to TiKV under `policy`.
 ///
-/// The traversal memoizes one [`NodeInfo`] per node, so shared subexpressions
+/// The traversal memoizes one `NodeInfo` per node, so shared subexpressions
 /// are visited once and the cost is `O(V + E)`.
 pub fn is_tikv_pushable(
   ir: &ExprIr<'_>,

@@ -78,14 +78,16 @@ pub(crate) fn cast_value<'a>(
     | SqlType::Bpchar
     | SqlType::Char
     | SqlType::Name
-    | SqlType::Cstring => {
+    | SqlType::Cstring
+    | SqlType::Clob => {
       let rendered = text::datum_to_text(value).ok_or(Error::InvalidCast {
         from: from.name(),
         to: to.name(),
       })?;
       Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
-    SqlType::Bytea | SqlType::Raw | SqlType::Blob | SqlType::Clob => cast_to_bytea(value, ctx),
+    SqlType::Bytea | SqlType::Raw | SqlType::Blob => cast_to_bytea(value, ctx),
+    SqlType::Set64 => cast_to_integer(value, SqlType::Uint8),
     SqlType::Uuid => cast_to_uuid(value),
     SqlType::Json | SqlType::Jsonb => cast_to_json(value, to, ctx),
     SqlType::Interval => cast_to_interval(value),
