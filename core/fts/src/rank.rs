@@ -107,7 +107,7 @@ fn rank_eval(
         score = score.max(score_lexeme(lexeme, mask));
         for (position, weight) in lexeme.pos_weight_li() {
           if WeightMask::from_weight(weight).intersects(mask) {
-            pos_li.push(position);
+            pos_li.push(u32::from(position));
             if collect_cover {
               cover.push(position);
             }
