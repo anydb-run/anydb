@@ -11,8 +11,7 @@ use core::{
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anydb_base::{
-  Datum, JsonbDoc, JsonbRef, PgArrayBuilder, PgInterval, PgNumeric, SqlType,
-  parse_array_text_tokens,
+  Datum, JsonbDoc, JsonbRef, PgArrayBuilder, PgInterval, PgNumeric, SqlType, parse_array_text,
 };
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
@@ -1411,7 +1410,7 @@ fn cast_to_array<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Res
       store_array(builder, ctx)
     }
     Datum::Text(raw) => {
-      let parsed = parse_array_text_tokens(raw)?;
+      let parsed = parse_array_text(raw)?;
       let has_null = parsed.item_li.iter().any(Option::is_none);
       let mut builder =
         PgArrayBuilder::with_dim_li(elem_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;

@@ -1914,7 +1914,7 @@ pub fn decode_pg_array_text(elem_ty: SqlType, raw: &[u8]) -> Result<PgArray> {
   }
   let text = raw_str(raw)?;
   let parsed =
-    anydb_base::parse_array_text_tokens(text).map_err(|_| ProtoError::BadValue("array text"))?;
+    anydb_base::parse_array_text(text).map_err(|_| ProtoError::BadValue("array text"))?;
   if parsed.item_li.is_empty() {
     return Ok(PgArray::empty(elem_ty));
   }

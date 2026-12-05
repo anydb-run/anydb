@@ -1,13 +1,13 @@
 //! TiPB wire fidelity: DAG flattening, literal endianness, typed signatures
-//! and chunk/row response decoding.
+//! and chunk response decoding.
 
 use std::{borrow::Cow, error};
 
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, SchemaHint};
 use anydb_kv::{
-  CoprRow, CoprValue, DagPlan, PagingRamp, column_ref, compare, compile_expr_ir, decode_select,
-  field_type, float_literal, int_literal, uint_literal, vector_literal,
+  CoprValue, DagPlan, PagingRamp, column_ref, compare, compile_expr_ir, decode_select, field_type,
+  float_literal, int_literal, uint_literal, vector_literal,
 };
 use anydb_kv_proto::tipb::{
   self, ColumnInfo, EncodeType, ExprType, FieldType, RowMeta, ScalarFuncSig,
@@ -41,7 +41,7 @@ fn dag_request_flattens_executors_and_populates_offsets() -> TestResult {
       int_literal(2),
     )?])
     .with_projection(vec![column_ref(0, SqlType::Int8)]);
-  let req = plan.to_dag_request(42);
+  let req = plan.to_dag_request();
   assert!(req.root_executor.is_none(), "root_executor is TiFlash only");
   assert_eq!(req.executor_li.len(), 3);
   assert_eq!(req.executor_li[0].tp, tipb::ExecType::TypeTableScan as i32);
@@ -52,7 +52,6 @@ fn dag_request_flattens_executors_and_populates_offsets() -> TestResult {
   assert_eq!(req.flag & (1 << 5), 1 << 5);
   assert_eq!(req.flag & (1 << 1), 1 << 1);
   assert_eq!(req.flag & (1 << 8), 1 << 8);
-  assert_eq!(req.start_ts_fallback, 42);
   assert_eq!(plan.out_col_cnt(), 1);
   assert_eq!(plan.out_field_li().len(), 1);
   Ok(())
@@ -61,7 +60,7 @@ fn dag_request_flattens_executors_and_populates_offsets() -> TestResult {
 #[test]
 fn index_scan_encodes_primary_column_alignment() -> TestResult {
   let plan = DagPlan::index_scan(1024, 7, vec![column(3, 253)], true, vec![1, 2]);
-  let req = plan.to_dag_request(1);
+  let req = plan.to_dag_request();
   let Some(scan) = req.executor_li[0].idx_scan.as_ref() else {
     return Err("index scan missing".into());
   };
@@ -190,29 +189,6 @@ fn decode_select_reads_chunk_columns() -> TestResult {
   assert_eq!(
     row_li[1].col_li,
     vec![CoprValue::Null, CoprValue::Text("bb".into())]
-  );
-  Ok(())
-}
-
-#[test]
-fn decode_select_reads_default_row_datums() -> TestResult {
-  let mut data = Vec::new();
-  encode_value(&KeyDatum::Int(5), &mut data)?;
-  encode_value(&KeyDatum::Bytea(Cow::Borrowed(b"x")), &mut data)?;
-  let resp = tipb::SelectResponse {
-    row_li: vec![tipb::Row {
-      handle: b"h".to_vec(),
-      data,
-    }],
-    encode_type: EncodeType::TypeDefault as i32,
-    ..Default::default()
-  };
-  let mut row_li: Vec<CoprRow> = Vec::new();
-  decode_select(&mut row_li, &resp.encode_to_vec(), &[])?;
-  assert_eq!(row_li.len(), 1);
-  assert_eq!(
-    row_li[0].col_li,
-    vec![CoprValue::Int(5), CoprValue::Text("x".into())]
   );
   Ok(())
 }
@@ -370,7 +346,7 @@ fn avg_and_group_by_expand_output_offsets() -> TestResult {
     )],
     true,
   );
-  let req = plan.to_dag_request(1);
+  let req = plan.to_dag_request();
   assert_eq!(plan.out_col_cnt(), 3, "AVG expands to count and sum");
   assert_eq!(req.output_offset_li, vec![0, 1, 2]);
   let field_li = plan.out_field_li();

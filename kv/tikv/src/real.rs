@@ -695,8 +695,6 @@ impl TiKvClient {
       || error.already_exist.is_some()
       || error.assertion_failed.is_some()
       || error.commit_ts_too_large.is_some()
-      || !error.abort.is_empty()
-      || !error.retryable.is_empty()
     {
       return KvError::Conflict;
     }
@@ -1532,7 +1530,6 @@ impl KvClient for TiKvClient {
           for_update_ts: req.for_update_ts,
           is_first_lock: req.first_lock,
           wait_timeout: req.wait_timeout,
-          force: force_single,
           return_values: req.return_value,
           min_commit_ts: 0,
           check_existence: false,
@@ -3429,7 +3426,7 @@ fn sample_details(
 
 /// Copies only the RTT hint, leaving usage to a caller-managed accumulator.
 fn sample_rtt(out: &mut CoprBatch, details: Option<&kvrpcpb::ExecDetailsV2>) {
-  let Some(time) = details.and_then(|details| details.time_detail.as_ref()) else {
+  let Some(time) = details.and_then(|details| details.time_detail_v2.as_ref()) else {
     return;
   };
   out.rtt_us = out.rtt_us.max(time.total_rpc_wall_time_ns / 1_000);

@@ -1527,12 +1527,6 @@ pub fn parse_array_text(raw: &str) -> Result<ParsedArrayText, Error> {
   })
 }
 
-/// Compatibility alias for [`parse_array_text`].
-#[inline]
-pub fn parse_array_text_tokens(raw: &str) -> Result<ParsedArrayText, Error> {
-  parse_array_text(raw)
-}
-
 fn parse_group(
   text: &str,
   cursor: &mut usize,
