@@ -10,7 +10,7 @@ use crate::{
   config::{is_cfg_stopword, normalize_lexeme_with},
   error::TsError,
   query::{TsQuery, WeightMask},
-  vector::{POSITION_MAX, TsVector},
+  vector::{POSITION_MAX, TsVector, parse_quoted_lexeme},
 };
 
 /// Maximum operator nesting accepted from untrusted `tsquery` text.
@@ -20,6 +20,8 @@ const MAX_QUERY_DEPTH: usize = 256;
 /// This bounds parse, evaluation, display and drop recursion so a hostile
 /// phrase chain cannot exhaust the stack.
 const MAX_QUERY_NODE: usize = 2_048;
+/// Error raised when the parse budget [`MAX_QUERY_NODE`] is exceeded.
+const MAX_NODE_ERR: &str = "tsquery exceeds maximum node count";
 
 /// Parses a boolean/phrase `tsquery` string under `cfg`, expanding non-prefix
 /// terms cleanly.
@@ -72,18 +74,18 @@ fn plain_to_query_lang(
   let mut part_li = Vec::new();
   let mut parent_end = 0_usize;
 
-  for tok in MCUT.cut(text, CutMode::Precise) {
+  MCUT.cut_each(text, CutMode::Precise, |tok| {
     if tok.kind == TokenKind::Punct {
-      continue;
+      return;
     }
     if tok.start < parent_end {
-      continue;
+      return;
     }
     parent_end = tok.end;
     if let TermExpand::Query(node) = expand_query_term(tok.text, cfg, lex_cfg, false, scratch) {
       part_li.push(node);
     }
-  }
+  });
   TsQuery::and_li(part_li)
 }
 
@@ -109,12 +111,13 @@ fn phrase_to_query_lang(
   let mut gap = 1_u16;
   let mut term_cnt = 0_usize;
 
-  for tok in MCUT.cut(text, CutMode::Precise) {
-    if tok.kind == TokenKind::Punct {
-      continue;
+  let mut overflow = false;
+  MCUT.cut_each(text, CutMode::Precise, |tok| {
+    if overflow || tok.kind == TokenKind::Punct {
+      return;
     }
     if tok.start < parent_end {
-      continue;
+      return;
     }
     parent_end = tok.end;
     match expand_query_term(tok.text, cfg, lex_cfg, false, scratch) {
@@ -126,9 +129,10 @@ fn phrase_to_query_lang(
       TermExpand::Query(term) => {
         term_cnt += 1;
         if term_cnt > MAX_QUERY_NODE {
-          return TsQuery::And(Vec::new());
+          overflow = true;
+          return;
         }
-        chain = match chain {
+        chain = match chain.take() {
           None => Some(term),
           Some(prev) => Some(prev.followed_by(term, gap)),
         };
@@ -136,6 +140,9 @@ fn phrase_to_query_lang(
       }
       TermExpand::Empty => {}
     }
+  });
+  if overflow {
+    return TsQuery::And(Vec::new());
   }
   chain.unwrap_or_else(|| TsQuery::And(Vec::new()))
 }
@@ -334,7 +341,7 @@ impl QueryParser<'_> {
   fn bump(&mut self, count: usize) -> Result<(), TsError> {
     self.node_cnt = self.node_cnt.saturating_add(count);
     if self.node_cnt > MAX_QUERY_NODE {
-      return Err(TsError::Syntax("tsquery exceeds maximum node count"));
+      return Err(TsError::Syntax(MAX_NODE_ERR));
     }
     Ok(())
   }
@@ -478,7 +485,9 @@ impl QueryParser<'_> {
         Ok(wrap_weight_mask(query, weight_mask))
       }
       Some(b'\'') => {
-        let text = self.parse_quoted()?;
+        let (text, next) =
+          parse_quoted_lexeme(self.input, self.index, "unterminated quoted lexeme")?;
+        self.index = next;
         let (is_prefix, weight_mask) = self.parse_term_modifier()?;
         let query = expand_query_term(&text, self.cfg, self.lex_cfg, is_prefix, &mut self.scratch)
           .into_query();
@@ -512,20 +521,19 @@ impl QueryParser<'_> {
     text: &str,
     prefix_only: bool,
   ) -> Result<Option<TsQuery>, TsError> {
+    let cfg = self.cfg;
+    let lex_cfg = self.lex_cfg;
+    let mut node_cnt = self.node_cnt;
+    let scratch = &mut self.scratch;
     let mut chain: Option<TsQuery> = None;
     let mut term_cnt = 0_usize;
     let mut gap = 1_u16;
-    for tok in MCUT.cut(text, CutMode::Precise) {
-      if tok.kind == TokenKind::Punct {
-        continue;
+    let mut failed: Option<TsError> = None;
+    MCUT.cut_each(text, CutMode::Precise, |tok| {
+      if failed.is_some() || tok.kind == TokenKind::Punct {
+        return;
       }
-      match expand_query_term(
-        tok.text,
-        self.cfg,
-        self.lex_cfg,
-        prefix_only,
-        &mut self.scratch,
-      ) {
+      match expand_query_term(tok.text, cfg, lex_cfg, prefix_only, scratch) {
         TermExpand::Stopword => {
           if chain.is_some() {
             gap = gap.saturating_add(1);
@@ -533,15 +541,23 @@ impl QueryParser<'_> {
         }
         TermExpand::Empty => {}
         TermExpand::Query(term) => {
-          self.bump(1)?;
+          node_cnt = node_cnt.saturating_add(1);
+          if node_cnt > MAX_QUERY_NODE {
+            failed = Some(TsError::Syntax(MAX_NODE_ERR));
+            return;
+          }
           term_cnt += 1;
-          chain = Some(match chain {
+          chain = Some(match chain.take() {
             Some(prev) => prev.followed_by(term, gap),
             None => term,
           });
           gap = 1;
         }
       }
+    });
+    self.node_cnt = node_cnt;
+    if let Some(err) = failed {
+      return Err(err);
     }
     let Some(chain) = chain else {
       return Ok(None);
@@ -591,39 +607,6 @@ impl QueryParser<'_> {
       Some(_) => return Err(TsError::Syntax("invalid tsquery modifier")),
     }
     Ok((prefix, weight_mask))
-  }
-
-  fn parse_quoted(&mut self) -> Result<String, TsError> {
-    self.index += 1;
-    let mut out = String::new();
-    while let Some(&byte) = self.byte_li.get(self.index) {
-      if byte == b'\\' {
-        self.index += 1;
-        let escaped = self.input[self.index..]
-          .chars()
-          .next()
-          .ok_or(TsError::Syntax("unterminated quoted lexeme escape"))?;
-        out.push(escaped);
-        self.index += escaped.len_utf8();
-        continue;
-      }
-      if byte == b'\'' {
-        if self.byte_li.get(self.index + 1) == Some(&b'\'') {
-          out.push('\'');
-          self.index += 2;
-          continue;
-        }
-        self.index += 1;
-        return Ok(out);
-      }
-      let ch = self.input[self.index..]
-        .chars()
-        .next()
-        .ok_or(TsError::Syntax("utf-8"))?;
-      out.push(ch);
-      self.index += ch.len_utf8();
-    }
-    Err(TsError::Syntax("unterminated quoted lexeme"))
   }
 }
 

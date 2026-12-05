@@ -9,14 +9,10 @@ use std::borrow::Cow;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 use itoa::Buffer as ItoaBuffer;
-use lexf::Scratch;
+use lexf::{LangHint, LexConfig, Mode, Scratch, expand_each};
 use smallvec::{SmallVec, smallvec};
 
-use crate::{
-  config::{lexf_each, normalize_lexeme_with},
-  error::TsError,
-  query::WeightMask,
-};
+use crate::{config::lexf_each, error::TsError, query::WeightMask};
 
 /// Highest relevance weight (`'A'`).
 pub(crate) const WEIGHT_A: u8 = b'A';
@@ -221,7 +217,7 @@ impl TsVector {
     // Positions arrive in non-decreasing order, so each form's packed words are
     // already ordered and only adjacent duplicates need skipping.
     let mut map: HashMap<LocalHipStr<'static>, SmallVec<[u16; 8]>> = HashMap::new();
-    tokenize_each(text, cfg, |form, position| {
+    lexf_each(text, cfg, |form, position| {
       let word = pack_pos(position, WEIGHT_DEFAULT);
       match map.get_mut(form) {
         Some(pos_word_li) => {
@@ -319,9 +315,25 @@ impl TsVector {
           }
         }
       }
-      let norm = normalize_lexeme_with(&text, &mut scratch);
+      // `expand_each` always yields the normalized surface first; keep only
+      // that form, written straight into its final storage.
+      let mut norm = LocalHipStr::from("");
+      expand_each(
+        text.trim(),
+        LexConfig {
+          lang: LangHint::Auto,
+          max_form: 1,
+          mode: Mode::Norm,
+        },
+        &mut scratch,
+        |form| {
+          if norm.is_empty() {
+            norm = LocalHipStr::from(form);
+          }
+        },
+      );
       if !norm.is_empty() {
-        out.push(TsLexeme::with_pos_weight_li(norm.as_ref(), pair_li));
+        out.push(TsLexeme::with_pos_weight_li(norm, pair_li));
       }
     }
     Ok(Self::from_lexeme_li(out))
@@ -545,46 +557,73 @@ impl TsVector {
   }
 }
 
-/// Streams every normalized form and its 1-based position without building a
-/// [`TsVector`].
-pub(crate) fn tokenize_each(text: &str, cfg: crate::TsConfig, emit: impl FnMut(&str, u16)) {
-  lexf_each(text, cfg, emit);
-}
-
-/// Parses one vector lexeme, returning its unescaped text and the next input index.
-fn parse_vector_lexeme<'a>(input: &'a str, start: usize) -> Result<(Cow<'a, str>, usize), TsError> {
+/// Parses one single-quoted lexeme starting at the quote at `start`.
+///
+/// Returns the unescaped text and the index just past the closing quote.
+/// `\'` and `''` both denote a literal quote. A body without escapes or
+/// doubled quotes is returned as a borrowed slice; otherwise it is rebuilt
+/// into an owned string. `unclosed_err` names the caller's literal kind.
+pub(crate) fn parse_quoted_lexeme<'a>(
+  input: &'a str,
+  start: usize,
+  unclosed_err: &'static str,
+) -> Result<(Cow<'a, str>, usize), TsError> {
   let raw = input.as_bytes();
-  if raw.get(start) != Some(&b'\'') {
-    return parse_bare_lexeme(input, start);
+  let body_start = start + 1;
+  let mut index = body_start;
+  // Fast path: scan for an escape or doubled quote before the closing quote.
+  while let Some(&byte) = raw.get(index) {
+    match byte {
+      b'\'' if raw.get(index + 1) == Some(&b'\'') => break,
+      b'\'' => return Ok((Cow::Borrowed(&input[body_start..index]), index + 1)),
+      b'\\' => break,
+      _ => {
+        let ch = input[index..]
+          .chars()
+          .next()
+          .ok_or(TsError::Syntax(unclosed_err))?;
+        index += ch.len_utf8();
+      }
+    }
   }
+  // Slow path: rebuild the body, resolving escapes and doubled quotes.
   let mut out = String::new();
-  let mut index = start + 1;
-  while index < raw.len() {
-    match raw[index] {
+  let mut index = body_start;
+  while let Some(&byte) = raw.get(index) {
+    match byte {
       b'\'' if raw.get(index + 1) == Some(&b'\'') => {
         out.push('\'');
         index += 2;
       }
       b'\'' => return Ok((Cow::Owned(out), index + 1)),
-      b'\\' if index + 1 < raw.len() => {
-        let escaped = input[index + 1..]
+      b'\\' => {
+        let next = index + 1;
+        let escaped = input[next..]
           .chars()
           .next()
-          .ok_or(TsError::Syntax("tsvector escape"))?;
+          .ok_or(TsError::Syntax(unclosed_err))?;
         out.push(escaped);
-        index += 1 + escaped.len_utf8();
+        index = next + escaped.len_utf8();
       }
       _ => {
         let ch = input[index..]
           .chars()
           .next()
-          .ok_or(TsError::Syntax("tsvector utf8"))?;
+          .ok_or(TsError::Syntax(unclosed_err))?;
         out.push(ch);
         index += ch.len_utf8();
       }
     }
   }
-  Err(TsError::Syntax("unterminated tsvector lexeme"))
+  Err(TsError::Syntax(unclosed_err))
+}
+
+/// Parses one vector lexeme, returning its unescaped text and the next input index.
+fn parse_vector_lexeme<'a>(input: &'a str, start: usize) -> Result<(Cow<'a, str>, usize), TsError> {
+  if input.as_bytes().get(start) != Some(&b'\'') {
+    return parse_bare_lexeme(input, start);
+  }
+  parse_quoted_lexeme(input, start, "unterminated tsvector lexeme")
 }
 
 /// Parses one unquoted vector lexeme, honouring backslash escapes.

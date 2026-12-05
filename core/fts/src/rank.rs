@@ -34,7 +34,7 @@ impl RankNode {
 /// rewarding exact-surface hits over stem-only hits and exact phrases.
 pub fn ts_rank(query: &TsQuery, vector: &TsVector) -> f32 {
   let mut cover = Vec::new();
-  let node = rank_eval(query, vector, WeightMask::ALL, false, &mut cover);
+  let node = rank_eval(query, vector, WeightMask::ALL, false, false, &mut cover);
   // A vacuously true query such as `!(a <-> b)` matches but carries no
   // positive lexeme, so PostgreSQL ranks it as zero instead of boosting it.
   if !node.matched || node.score == 0.0 {
@@ -46,7 +46,7 @@ pub fn ts_rank(query: &TsQuery, vector: &TsVector) -> f32 {
 /// PostgreSQL-style cover-density `ts_rank_cd`.
 pub fn ts_rank_cd(query: &TsQuery, vector: &TsVector) -> f32 {
   let mut cover = Vec::new();
-  let node = rank_eval(query, vector, WeightMask::ALL, true, &mut cover);
+  let node = rank_eval(query, vector, WeightMask::ALL, false, true, &mut cover);
   if !node.matched || node.score == 0.0 {
     return 0.0;
   }
@@ -76,12 +76,16 @@ fn recheck_boost(query: &TsQuery, score: f32) -> f32 {
 /// Single bottom-up pass returning the match, its phrase span and its score.
 ///
 /// Phrase nodes reuse the spans computed for their children, so a nested
-/// phrase chain is walked exactly once. When `collect_cover` is set, positive
-/// lexeme and prefix positions are appended to `cover` in the same traversal.
+/// phrase chain is walked exactly once. `need_span` is only set while
+/// evaluating phrase operands; every other caller discards positions and
+/// merges, which saves the sort and range work on top-level ranking. When
+/// `collect_cover` is set, positive lexeme and prefix positions are appended
+/// to `cover` in the same traversal.
 fn rank_eval(
   query: &TsQuery,
   vector: &TsVector,
   mask: WeightMask,
+  need_span: bool,
   collect_cover: bool,
   cover: &mut Vec<u16>,
 ) -> RankNode {
@@ -91,7 +95,11 @@ fn rank_eval(
   match query {
     TsQuery::Lexeme(text) => vector.find(text).map_or_else(RankNode::absent, |lexeme| {
       let matched = lexeme.weight_mask().intersects(mask);
-      let span = matching_pos_span_li(lexeme, mask);
+      let span = if need_span {
+        matching_pos_span_li(lexeme, mask)
+      } else {
+        SpanSet::default()
+      };
       let score = score_lexeme(lexeme, mask);
       if collect_cover {
         push_masked_position(lexeme, mask, cover);
@@ -107,18 +115,30 @@ fn rank_eval(
         score = score.max(score_lexeme(lexeme, mask));
         for (position, weight) in lexeme.pos_weight_li() {
           if WeightMask::from_weight(weight).intersects(mask) {
-            pos_li.push(u32::from(position));
+            if need_span {
+              pos_li.push(u32::from(position));
+            }
             if collect_cover {
               cover.push(position);
             }
           }
         }
       }
-      RankNode::new(matched, SpanSet::from_pos(pos_li, 0, false), score)
+      let span = if need_span {
+        SpanSet::from_pos(pos_li, 0, false)
+      } else {
+        SpanSet::default()
+      };
+      RankNode::new(matched, span, score)
     }
-    TsQuery::Weighted { query, weight_mask } => {
-      rank_eval(query, vector, mask & *weight_mask, collect_cover, cover)
-    }
+    TsQuery::Weighted { query, weight_mask } => rank_eval(
+      query,
+      vector,
+      mask & *weight_mask,
+      need_span,
+      collect_cover,
+      cover,
+    ),
     TsQuery::And(item_li) => {
       if item_li.is_empty() {
         return RankNode::absent();
@@ -128,14 +148,21 @@ fn rank_eval(
       let mut span = SpanSet::default();
       let mut score = 0.0_f32;
       for (idx, item) in item_li.iter().enumerate() {
-        let node = rank_eval(item, vector, mask, collect_cover, cover);
+        let node = rank_eval(item, vector, mask, need_span, collect_cover, cover);
         matched &= node.matched;
-        span = if idx == 0 {
-          node.span
-        } else {
-          and_span(span, node.span)
-        };
+        if need_span {
+          span = if idx == 0 {
+            node.span
+          } else {
+            and_span(span, node.span)
+          };
+        }
         score += node.score;
+        // A failed conjunction can no longer match nor keep its covers, so the
+        // remaining operands need not be evaluated at all.
+        if !matched {
+          break;
+        }
       }
       if !matched {
         // A failed conjunction must not leave its partial covers behind for an
@@ -149,18 +176,25 @@ fn rank_eval(
       let mut span = SpanSet::default();
       let mut score = 0.0_f32;
       for item in item_li {
-        let node = rank_eval(item, vector, mask, collect_cover, cover);
+        let node = rank_eval(item, vector, mask, need_span, collect_cover, cover);
         matched |= node.matched;
-        span = or_span(span, node.span);
+        if need_span {
+          span = or_span(span, node.span);
+        }
         score += node.score;
       }
       RankNode::new(matched, span, score)
     }
     // A negated operand must never contribute cover density.
     TsQuery::Not(inner) => {
-      let node = rank_eval(inner, vector, mask, false, cover);
-      let mut span = node.span;
-      span.negate = !span.negate;
+      let node = rank_eval(inner, vector, mask, need_span, false, cover);
+      let span = if need_span {
+        let mut span = node.span;
+        span.negate = !span.negate;
+        span
+      } else {
+        SpanSet::default()
+      };
       RankNode {
         matched: !node.matched,
         span,
@@ -173,8 +207,10 @@ fn rank_eval(
       distance,
     } => {
       let cover_base = cover.len();
-      let left_node = rank_eval(left, vector, mask, collect_cover, cover);
-      let right_node = rank_eval(right, vector, mask, collect_cover, cover);
+      // Phrase matching consumes the child position sets, so they are always
+      // requested regardless of the enclosing node's `need_span`.
+      let left_node = rank_eval(left, vector, mask, true, collect_cover, cover);
+      let right_node = rank_eval(right, vector, mask, true, collect_cover, cover);
       let span = phrase_span(left_node.span, right_node.span, *distance);
       let matched = span.is_match();
       if !matched {
