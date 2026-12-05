@@ -112,7 +112,7 @@ fn four_layer_timeout_resolves_to_the_documented_sqlstate() {
     TimeoutCeiling::default(),
     TimeoutCeiling::default(),
   );
-  assert!(enterprise.is_empty());
+  assert_eq!(enterprise, EffectiveTimeout::default());
   assert_eq!(enterprise.statement_ms, 0);
 
   // Lowering the tenant ceiling at runtime clamps already configured child
