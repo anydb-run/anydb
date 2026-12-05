@@ -223,7 +223,12 @@ pub enum Error {
 const fn kv_sqlstate(err: &KvError) -> &'static str {
   match err {
     KvError::Timeout(kind) => kind.sqlstate(),
-    KvError::Conflict | KvError::KeyLocked(_) => SQLSTATE_SERIALIZATION_FAILURE,
+    KvError::Conflict
+    | KvError::KeyLocked(_)
+    | KvError::CommitTsExpired
+    | KvError::TxnNotFound
+    | KvError::TxnLockNotFound
+    | KvError::PrimaryMismatch => SQLSTATE_SERIALIZATION_FAILURE,
     KvError::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
     KvError::RegionError(_) | KvError::DataNotReady | KvError::Coprocessor(_) | KvError::Cdc(_) => {
       SQLSTATE_PROTOCOL_VIOLATION

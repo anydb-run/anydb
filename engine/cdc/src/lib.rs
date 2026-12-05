@@ -10,7 +10,7 @@
 //! Three concerns stay in this crate:
 //! - strict `ResolvedTs` ordering with a bounded spill buffer and the
 //!   `OldValueCache` point-lookup fallback owned by the TiKV client;
-//! - PD `ServiceSafePointV2` registration under the stable
+//! - PD 9 GC barrier registration under the stable
 //!   `anydb_ks{id}_{engine}_slot_{slot}` identifier;
 //! - `txn_source` anti-loop filtering (`1..=15`) plus cross-core key/prefix
 //!   change hooks built from `hio_mesh` primitives.

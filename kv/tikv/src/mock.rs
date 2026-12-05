@@ -35,7 +35,7 @@ use crate::{
   copr::{CoprBatch, CoprRow, CoprValue, DagPlan, ExecNode, TP_BLOB},
   error::{KvError, KvResult, LockedKey},
   keyspace::{KeyspaceCodec, KeyspaceSource, MIN_PHYSICAL_TABLE_ID, resolve_keyspace_layout},
-  pd::{GcPd, TsoAlloc, TsoSource},
+  pd::{GcBarrier, GcPd, GcState, TsoAlloc, TsoSource, TxnSafePointAdvance},
   region::{LocalRegionCache, RegionMeta},
   txn::{MutOp, MutationEntry, ReadMode},
   usage::RpcUsage,
@@ -106,8 +106,8 @@ impl VersionLi {
 /// Keys flushed or prewritten by one transaction, in key order.
 type TxnWriteMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
-/// Registered service safe points.
-type ServiceSafePointMap = BTreeMap<(u32, Vec<u8>), (u64, i64)>;
+/// GC barriers keyed by keyspace and identifier.
+type BarrierMap = BTreeMap<(u32, String), (u64, i64)>;
 
 /// One committed write list.
 pub type WriteLi = Vec<(Vec<u8>, Option<Vec<u8>>)>;
@@ -232,7 +232,8 @@ struct ClusterState {
   /// Monotonic tie-breaker for commits sharing one timestamp.
   commit_seq: u64,
   gc_safe_point: BTreeMap<u32, u64>,
-  service_safe_point: ServiceSafePointMap,
+  txn_safe_point: BTreeMap<u32, u64>,
+  barrier_map: BarrierMap,
   copr_call_li: Vec<MockCoprCall>,
   table_li: BTreeMap<i64, Vec<CoprRow>>,
   destroy_li: PairLi,
@@ -300,7 +301,8 @@ impl MockCluster {
         commit_by_start: HashMap::new(),
         commit_seq: 0,
         gc_safe_point: BTreeMap::new(),
-        service_safe_point: BTreeMap::new(),
+        txn_safe_point: BTreeMap::new(),
+        barrier_map: BTreeMap::new(),
         copr_call_li: Vec::new(),
         table_li: BTreeMap::new(),
         destroy_li: Vec::new(),
@@ -1092,50 +1094,90 @@ impl TsoSource for MockCluster {
 }
 
 impl GcPd for MockCluster {
-  async fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> KvResult<u64> {
-    Ok(
-      *self
-        .state
-        .borrow()
-        .gc_safe_point
-        .get(&keyspace_id)
-        .unwrap_or(&0),
-    )
+  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
+    let state = self.state.borrow();
+    let barrier_li = state
+      .barrier_map
+      .range((keyspace_id, String::new())..)
+      .take_while(|((ks, _), _)| *ks == keyspace_id)
+      .map(|((_, id), (ts, ttl))| GcBarrier {
+        barrier_id: id.clone(),
+        barrier_ts: *ts,
+        ttl_second: *ttl,
+      })
+      .collect();
+    Ok(GcState {
+      is_keyspace_level_gc: true,
+      txn_safe_point: state.txn_safe_point.get(&keyspace_id).copied().unwrap_or(0),
+      gc_safe_point: state.gc_safe_point.get(&keyspace_id).copied().unwrap_or(0),
+      barrier_li,
+    })
   }
 
-  async fn update_gc_safe_point_v2(&self, keyspace_id: u32, safe_point: u64) -> KvResult<u64> {
-    let mut state = self.state.borrow_mut();
-    let slot = state.gc_safe_point.entry(keyspace_id).or_insert(0);
-    *slot = (*slot).max(safe_point);
-    Ok(*slot)
-  }
-
-  async fn update_service_safe_point_v2(
+  async fn advance_txn_safe_point(
     &self,
     keyspace_id: u32,
-    service_id: &[u8],
-    safe_point: u64,
-    ttl: i64,
-  ) -> KvResult<u64> {
+    target: u64,
+  ) -> KvResult<TxnSafePointAdvance> {
     let mut state = self.state.borrow_mut();
-    if ttl < 0 {
-      state
-        .service_safe_point
-        .remove(&(keyspace_id, service_id.to_vec()));
-    } else {
-      state
-        .service_safe_point
-        .insert((keyspace_id, service_id.to_vec()), (safe_point, ttl));
+    let old = state.txn_safe_point.get(&keyspace_id).copied().unwrap_or(0);
+    let floor = state
+      .barrier_map
+      .range((keyspace_id, String::new())..)
+      .take_while(|((ks, _), _)| *ks == keyspace_id)
+      .map(|(_, (ts, _))| *ts)
+      .min()
+      .unwrap_or(target);
+    let next = target.min(floor);
+    let new = old.max(next);
+    state.txn_safe_point.insert(keyspace_id, new);
+    // The simulated GC safe point follows the transaction safe point, as PD 9
+    // derives it from `gc_life_time` once no barrier pins it back.
+    let gc = state.gc_safe_point.entry(keyspace_id).or_insert(0);
+    *gc = (*gc).max(new);
+    Ok(TxnSafePointAdvance {
+      old_txn_safe_point: old,
+      new_txn_safe_point: new,
+      blocker_description: if new < target {
+        String::from("gc barrier blocks the transaction safe point")
+      } else {
+        String::new()
+      },
+    })
+  }
+
+  async fn set_gc_barrier(
+    &self,
+    keyspace_id: u32,
+    barrier_id: &str,
+    barrier_ts: u64,
+    ttl_second: i64,
+  ) -> KvResult<GcBarrier> {
+    let mut state = self.state.borrow_mut();
+    state.barrier_map.insert(
+      (keyspace_id, barrier_id.to_owned()),
+      (barrier_ts, ttl_second),
+    );
+    Ok(GcBarrier {
+      barrier_id: barrier_id.to_owned(),
+      barrier_ts,
+      ttl_second,
+    })
+  }
+
+  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<GcBarrier> {
+    let mut state = self.state.borrow_mut();
+    match state
+      .barrier_map
+      .remove(&(keyspace_id, barrier_id.to_owned()))
+    {
+      Some((barrier_ts, ttl_second)) => Ok(GcBarrier {
+        barrier_id: barrier_id.to_owned(),
+        barrier_ts,
+        ttl_second,
+      }),
+      None => Ok(GcBarrier::default()),
     }
-    Ok(
-      state
-        .service_safe_point
-        .range((keyspace_id, Vec::new())..)
-        .take_while(|((ks, _), _)| *ks == keyspace_id)
-        .map(|(_, (point, _))| *point)
-        .min()
-        .unwrap_or(safe_point),
-    )
   }
 }
 
@@ -1184,6 +1226,7 @@ impl CdcSource for MockCluster {
       row_li,
       resolved_ts,
       region_resolved_li: vec![(1, resolved_ts)],
+      active_region_li: vec![1],
     })
   }
 
@@ -1481,7 +1524,7 @@ impl KvClient for MockTiKvClient {
       let value = match entry.op {
         MutOp::Put => Some(entry.value.clone()),
         MutOp::Delete => None,
-        MutOp::Lock => continue,
+        MutOp::Lock | MutOp::SharedLock => continue,
       };
       self
         .cluster
@@ -1517,7 +1560,8 @@ impl KvClient for MockTiKvClient {
     if let Some(kind) = budget.expired_kind(now) {
       return Err(KvError::Timeout(kind));
     }
-    Ok(self.cluster.state.borrow().physical_ms)
+    let state = self.cluster.state.borrow();
+    Ok(compose(state.physical_ms, state.logical))
   }
 
   async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
@@ -1586,7 +1630,7 @@ fn mutation_write_li(keyspace: &KeyspaceCodec, mutation_li: &[MutationEntry]) ->
     let value = match entry.op {
       MutOp::Put => Some(entry.value.clone()),
       MutOp::Delete => None,
-      MutOp::Lock => continue,
+      MutOp::Lock | MutOp::SharedLock => continue,
     };
     out.push((keyspace.pack_key(&entry.key), value));
   }

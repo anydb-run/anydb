@@ -67,6 +67,18 @@ pub enum KvError {
   /// The storage layer detected a lock cycle.
   #[error("deadlock detected")]
   Deadlock,
+  /// The requested commit timestamp is below the minimum commit timestamp.
+  #[error("commit timestamp expired")]
+  CommitTsExpired,
+  /// The primary key carries no lock and no commit record.
+  #[error("transaction not found")]
+  TxnNotFound,
+  /// The transaction lock disappeared before commit.
+  #[error("transaction lock not found")]
+  TxnLockNotFound,
+  /// The key belongs to a different primary transaction.
+  #[error("primary key mismatch")]
+  PrimaryMismatch,
   /// Region metadata is stale or the request must be retried elsewhere.
   #[error("region error: {0}")]
   RegionError(&'static str),
@@ -105,6 +117,10 @@ impl From<KvError> for BaseError {
       KvError::Timeout(kind) => Self::Timeout(kind),
       KvError::Conflict | KvError::KeyLocked(_) => Self::Conflict,
       KvError::Deadlock => Self::Deadlock,
+      KvError::CommitTsExpired
+      | KvError::TxnNotFound
+      | KvError::TxnLockNotFound
+      | KvError::PrimaryMismatch => Self::Conflict,
       KvError::RegionError(msg) => Self::Protocol(msg),
       KvError::DataNotReady => Self::Protocol("replica data is not ready"),
       KvError::InvalidKeyspace(msg) | KvError::UnsafeDestroyRejected(msg) => Self::Scope(msg),

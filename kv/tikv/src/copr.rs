@@ -6,6 +6,7 @@
 //! containing `TopN` or partitioned `Limit` disable paging, because TiKV
 //! silently passes rows through when `2 * n > paging_size`.
 
+use core::mem::replace;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
 
 use anydb_base::{SqlType, TimeoutBudget};
@@ -13,15 +14,14 @@ use anydb_expr::{
   BinaryOp, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, TiKvPushdownPolicy, UnaryOp,
   is_tikv_pushable,
 };
-use anydb_flow::{AdaptiveWindow, WindowCfg};
+use anydb_flow::AdaptiveWindow;
 use anydb_kv_proto::{
   coprocessor,
   tipb::{self, ExecType, ExprType, FieldType, ScalarFuncSig},
 };
 use anydb_tuple::{KeyDatum, VectorFloat32Ref, encode_i64, encode_value_f64};
-use hio::spawn_local_in;
+use hio::try_spawn_local_in;
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 use crate::{
@@ -40,6 +40,8 @@ pub const REQ_TYPE_ANALYZE: i64 = coprocessor::REQ_TYPE_ANALYZE;
 pub const DEFAULT_PAGING_SIZE: u64 = 64;
 /// Upper bound of the adaptive paging ramp.
 pub const MAX_PAGING_SIZE: u64 = 1024;
+/// Maximum regions dispatched by one coprocessor round.
+const COPR_CHUNK_REGION_CNT: usize = 256;
 /// `IN_SELECT_STMT` DAG flag.
 pub const FLAG_IN_SELECT_STMT: u64 = 1 << 5;
 /// `TRUNCATE_AS_WARNING` DAG flag.
@@ -63,6 +65,8 @@ const TP_VAR_STRING: i32 = 253;
 pub(crate) const TP_BLOB: i32 = 252;
 /// MySQL `FieldTypeTp::TiDbVectorFloat32`.
 const TP_VECTOR_FLOAT32: i32 = 225;
+/// MySQL `FieldTypeTp::JSON` (TiDB binary JSON).
+const TP_JSON: i32 = 245;
 /// MySQL `FieldTypeTp::Timestamp`.
 const TP_TIMESTAMP: i32 = 7;
 /// MySQL `FieldTypeTp::Date`.
@@ -77,6 +81,9 @@ const UNSIGNED_FLAG: u32 = 1 << 5;
 const COLLATE_UTF8MB4_BIN: i32 = -46;
 /// MySQL `Binary` collation.
 const COLLATE_BINARY: i32 = 63;
+
+/// Memo of inferred result types shared by one compilation.
+type KindMemo = RefCell<Vec<Option<SqlType>>>;
 
 /// Adaptive page-size ramp shared by every continuation of one range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -794,7 +801,8 @@ pub fn compile_expr_ir(
   if is_tikv_pushable(ir, root, schema).is_local() {
     return Err(KvError::Coprocessor("expression must stay local"));
   }
-  compile_node(ir, root, schema)
+  let memo = RefCell::new(vec![None; ir.node_li().len()]);
+  compile_node(ir, root, schema, &memo)
 }
 
 /// Coarse result family used to pick a typed `ScalarFuncSig`.
@@ -962,8 +970,9 @@ fn coerce_compiled(
   schema: &SchemaHint<'_>,
   target: SqlType,
   child: tipb::Expr,
+  memo: &KindMemo,
 ) -> KvResult<tipb::Expr> {
-  let from = resolve_null_kind(infer_kind(ir, id, schema));
+  let from = resolve_null_kind(infer_kind(ir, id, schema, memo));
   if needs_cast(from, target) {
     Ok(scalar(
       cast_sig(wire_kind(from), wire_kind(target)),
@@ -999,21 +1008,25 @@ fn coerce_expr_to(
   id: ExprId,
   schema: &SchemaHint<'_>,
   target: SqlType,
+  memo: &KindMemo,
 ) -> KvResult<tipb::Expr> {
   let target = resolve_null_kind(target);
   if matches!(ir.node(id), Some(ExprNode::Null)) {
     return Ok(null_expr(target));
   }
-  let child = compile_node(ir, id, schema)?;
-  coerce_compiled(ir, id, schema, target, child)
+  let child = compile_node(ir, id, schema, memo)?;
+  coerce_compiled(ir, id, schema, target, child, memo)
 }
 
 /// Infers the result type of one IR node.
-fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> SqlType {
+fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindMemo) -> SqlType {
+  if let Some(kind) = memo.borrow().get(id.index()).copied().flatten() {
+    return kind;
+  }
   let Some(node) = ir.node(id) else {
     return SqlType::Unknown;
   };
-  match node {
+  let kind = match node {
     ExprNode::Null => SqlType::Unknown,
     ExprNode::Bool(_) => SqlType::Bool,
     ExprNode::Int1(_) => SqlType::Int1,
@@ -1041,7 +1054,7 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> SqlType {
       | UnaryOp::IsTrue
       | UnaryOp::IsFalse
       | UnaryOp::IsUnknown => SqlType::Bool,
-      UnaryOp::Neg | UnaryOp::Abs => infer_kind(ir, *arg, schema),
+      UnaryOp::Neg | UnaryOp::Abs => infer_kind(ir, *arg, schema, memo),
       UnaryOp::BitNot | UnaryOp::Not => SqlType::Int8,
     },
     ExprNode::Binary { op, left, right } => {
@@ -1051,8 +1064,8 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> SqlType {
         SqlType::Text
       } else {
         wider_sql_type(
-          infer_kind(ir, *left, schema),
-          infer_kind(ir, *right, schema),
+          infer_kind(ir, *left, schema, memo),
+          infer_kind(ir, *right, schema, memo),
         )
       }
     }
@@ -1060,10 +1073,10 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> SqlType {
       SqlType::Bool
     }
     ExprNode::Case { when_li, default } => {
-      let mut kind = infer_kind(ir, *default, schema);
+      let mut kind = infer_kind(ir, *default, schema, memo);
       if let Some(arg_li) = ir.arg_slice(when_li.clone()) {
         for pair in arg_li.as_chunks::<2>().0 {
-          kind = wider_sql_type(kind, infer_kind(ir, pair[1], schema));
+          kind = wider_sql_type(kind, infer_kind(ir, pair[1], schema, memo));
         }
       }
       kind
@@ -1072,19 +1085,25 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> SqlType {
       .arg_slice(range.clone())
       .map_or(SqlType::Unknown, |arg_li| {
         arg_li.iter().fold(SqlType::Unknown, |kind, arg| {
-          wider_sql_type(kind, infer_kind(ir, *arg, schema))
+          wider_sql_type(kind, infer_kind(ir, *arg, schema, memo))
         })
       }),
-    ExprNode::NullIf(left, _) => infer_kind(ir, *left, schema),
+    ExprNode::NullIf(left, _) => infer_kind(ir, *left, schema, memo),
     ExprNode::Cast { to, .. } => *to,
     ExprNode::FuncCall { id: func, arg_li } => {
       let arg_kind = ir
         .arg_slice(arg_li.clone())
         .and_then(|arg_li| arg_li.first().copied())
-        .map_or(SqlType::Unknown, |first| infer_kind(ir, first, schema));
+        .map_or(SqlType::Unknown, |first| {
+          infer_kind(ir, first, schema, memo)
+        });
       func_ret_kind(*func, arg_kind)
     }
+  };
+  if let Some(slot) = memo.borrow_mut().get_mut(id.index()) {
+    *slot = Some(kind);
   }
+  kind
 }
 
 /// Result type of one built-in function.
@@ -1122,11 +1141,16 @@ fn func_ret_kind(func: FuncId, arg_kind: SqlType) -> SqlType {
 }
 
 /// Recursively compiles one node with its inferred result type.
-fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResult<tipb::Expr> {
+fn compile_node(
+  ir: &ExprIr<'_>,
+  id: ExprId,
+  schema: &SchemaHint<'_>,
+  memo: &KindMemo,
+) -> KvResult<tipb::Expr> {
   let node = ir
     .node(id)
     .ok_or(KvError::Coprocessor("expression index out of range"))?;
-  let kind = infer_kind(ir, id, schema);
+  let kind = infer_kind(ir, id, schema, memo);
   match node {
     ExprNode::Null => Ok(literal(ExprType::Null, Vec::new(), SqlType::Unknown)),
     ExprNode::Bool(value) => Ok(literal(
@@ -1148,12 +1172,12 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
     ExprNode::Bytea(value) => Ok(literal(ExprType::Bytes, value.to_vec(), SqlType::Bytea)),
     ExprNode::Column(slot) => Ok(column_ref(*slot, kind)),
     ExprNode::Unary { op, arg } => {
-      let arg_type = infer_kind(ir, *arg, schema);
+      let arg_type = infer_kind(ir, *arg, schema, memo);
       let family = wire_kind(arg_type);
       let expr = match op {
         UnaryOp::Neg | UnaryOp::Abs => {
           let target = resolve_null_kind(arg_type);
-          let child = coerce_expr_to(ir, *arg, schema, target)?;
+          let child = coerce_expr_to(ir, *arg, schema, target, memo)?;
           let sig = if *op == UnaryOp::Neg {
             unary_neg_sig(wire_kind(target))
           } else {
@@ -1162,7 +1186,7 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
           scalar(sig, target, vec![child])
         }
         UnaryOp::Not | UnaryOp::BitNot => {
-          let child = coerce_expr_to(ir, *arg, schema, SqlType::Int8)?;
+          let child = coerce_expr_to(ir, *arg, schema, SqlType::Int8, memo)?;
           let sig = if *op == UnaryOp::Not {
             ScalarFuncSig::UnaryNotInt
           } else {
@@ -1172,7 +1196,7 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
         }
         UnaryOp::IsNull | UnaryOp::IsNotNull | UnaryOp::IsUnknown => {
           let target = family_type(wire_kind(resolve_null_kind(arg_type)));
-          let child = coerce_expr_to(ir, *arg, schema, target)?;
+          let child = coerce_expr_to(ir, *arg, schema, target, memo)?;
           let inner = scalar(is_null_sig(wire_kind(target)), SqlType::Bool, vec![child]);
           if *op == UnaryOp::IsNotNull {
             scalar(ScalarFuncSig::UnaryNotInt, SqlType::Int8, vec![inner])
@@ -1190,19 +1214,25 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
             ScalarFuncSig::IntIsTrue | ScalarFuncSig::IntIsFalse => SqlType::Int8,
             _ => family_type(family),
           };
-          let child = coerce_expr_to(ir, *arg, schema, target)?;
+          let child = coerce_expr_to(ir, *arg, schema, target, memo)?;
           scalar(sig, SqlType::Bool, vec![child])
         }
       };
       Ok(expr)
     }
     ExprNode::Binary { op, left, right } => {
-      let operand_type = resolve_null_kind(wider_sql_type(
-        infer_kind(ir, *left, schema),
-        infer_kind(ir, *right, schema),
-      ));
-      let left_expr = coerce_expr_to(ir, *left, schema, operand_type)?;
-      let right_expr = coerce_expr_to(ir, *right, schema, operand_type)?;
+      let operand_type = match op {
+        // String concatenation and pattern matching are textual even when one
+        // operand is numeric; coercing to the left operand would emit e.g.
+        // `Concat(int, str)` and change the result.
+        BinaryOp::Concat | BinaryOp::Like | BinaryOp::LikeInsensitive => SqlType::Text,
+        _ => resolve_null_kind(wider_sql_type(
+          infer_kind(ir, *left, schema, memo),
+          infer_kind(ir, *right, schema, memo),
+        )),
+      };
+      let left_expr = coerce_expr_to(ir, *left, schema, operand_type, memo)?;
+      let right_expr = coerce_expr_to(ir, *right, schema, operand_type, memo)?;
       let sig = binary_sig(*op, wire_kind(operand_type))?;
       let mut child_li = vec![left_expr, right_expr];
       if matches!(op, BinaryOp::Like | BinaryOp::LikeInsensitive) {
@@ -1215,22 +1245,22 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
       ScalarFuncSig::LogicalAnd,
       SqlType::Bool,
       vec![
-        coerce_expr_to(ir, *left, schema, SqlType::Int8)?,
-        coerce_expr_to(ir, *right, schema, SqlType::Int8)?,
+        coerce_expr_to(ir, *left, schema, SqlType::Int8, memo)?,
+        coerce_expr_to(ir, *right, schema, SqlType::Int8, memo)?,
       ],
     )),
     ExprNode::Or(left, right) => Ok(scalar(
       ScalarFuncSig::LogicalOr,
       SqlType::Bool,
       vec![
-        coerce_expr_to(ir, *left, schema, SqlType::Int8)?,
-        coerce_expr_to(ir, *right, schema, SqlType::Int8)?,
+        coerce_expr_to(ir, *left, schema, SqlType::Int8, memo)?,
+        coerce_expr_to(ir, *right, schema, SqlType::Int8, memo)?,
       ],
     )),
     ExprNode::Not(arg) => Ok(scalar(
       ScalarFuncSig::UnaryNotInt,
       SqlType::Int8,
-      vec![coerce_expr_to(ir, *arg, schema, SqlType::Int8)?],
+      vec![coerce_expr_to(ir, *arg, schema, SqlType::Int8, memo)?],
     )),
     ExprNode::IsDistinct {
       left,
@@ -1238,11 +1268,11 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
       negated,
     } => {
       let operand_type = resolve_null_kind(wider_sql_type(
-        infer_kind(ir, *left, schema),
-        infer_kind(ir, *right, schema),
+        infer_kind(ir, *left, schema, memo),
+        infer_kind(ir, *right, schema, memo),
       ));
-      let left_expr = coerce_expr_to(ir, *left, schema, operand_type)?;
-      let right_expr = coerce_expr_to(ir, *right, schema, operand_type)?;
+      let left_expr = coerce_expr_to(ir, *left, schema, operand_type, memo)?;
+      let right_expr = coerce_expr_to(ir, *right, schema, operand_type, memo)?;
       let eq = scalar(
         null_eq_sig(wire_kind(operand_type)),
         SqlType::Bool,
@@ -1264,17 +1294,17 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
       if !rest.is_empty() {
         return Err(KvError::Coprocessor("case argument range is invalid"));
       }
-      let mut case_kind = infer_kind(ir, *default, schema);
+      let mut case_kind = infer_kind(ir, *default, schema, memo);
       for pair in pair_li {
-        case_kind = wider_sql_type(case_kind, infer_kind(ir, pair[1], schema));
+        case_kind = wider_sql_type(case_kind, infer_kind(ir, pair[1], schema, memo));
       }
       let case_kind = resolve_null_kind(case_kind);
       let mut child_li = Vec::with_capacity(pair_li.len() * 2 + 1);
       for pair in pair_li {
-        child_li.push(coerce_expr_to(ir, pair[0], schema, SqlType::Int8)?);
-        child_li.push(coerce_expr_to(ir, pair[1], schema, case_kind)?);
+        child_li.push(coerce_expr_to(ir, pair[0], schema, SqlType::Int8, memo)?);
+        child_li.push(coerce_expr_to(ir, pair[1], schema, case_kind, memo)?);
       }
-      child_li.push(coerce_expr_to(ir, *default, schema, case_kind)?);
+      child_li.push(coerce_expr_to(ir, *default, schema, case_kind, memo)?);
       Ok(scalar(
         case_when_sig(wire_kind(case_kind)),
         case_kind,
@@ -1286,11 +1316,11 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
         .arg_slice(arg_li.clone())
         .ok_or(KvError::Coprocessor("coalesce argument range is invalid"))?;
       let coalesce_kind = resolve_null_kind(arg_li.iter().fold(SqlType::Unknown, |kind, arg| {
-        wider_sql_type(kind, infer_kind(ir, *arg, schema))
+        wider_sql_type(kind, infer_kind(ir, *arg, schema, memo))
       }));
       let child_li = arg_li
         .iter()
-        .map(|child| coerce_expr_to(ir, *child, schema, coalesce_kind))
+        .map(|child| coerce_expr_to(ir, *child, schema, coalesce_kind, memo))
         .collect::<KvResult<Vec<_>>>()?;
       Ok(scalar(
         coalesce_sig(wire_kind(coalesce_kind)),
@@ -1299,19 +1329,19 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
       ))
     }
     ExprNode::NullIf(left, right) => {
-      let left_kind = resolve_null_kind(infer_kind(ir, *left, schema));
+      let left_kind = resolve_null_kind(infer_kind(ir, *left, schema, memo));
       let cmp_kind = resolve_null_kind(wider_sql_type(
-        infer_kind(ir, *left, schema),
-        infer_kind(ir, *right, schema),
+        infer_kind(ir, *left, schema, memo),
+        infer_kind(ir, *right, schema, memo),
       ));
-      let left_cmp = coerce_expr_to(ir, *left, schema, cmp_kind)?;
-      let right_cmp = coerce_expr_to(ir, *right, schema, cmp_kind)?;
+      let left_cmp = coerce_expr_to(ir, *left, schema, cmp_kind, memo)?;
+      let right_cmp = coerce_expr_to(ir, *right, schema, cmp_kind, memo)?;
       let eq = scalar(
         null_eq_sig(wire_kind(cmp_kind)),
         SqlType::Bool,
         vec![left_cmp, right_cmp],
       );
-      let left_expr = coerce_expr_to(ir, *left, schema, left_kind)?;
+      let left_expr = coerce_expr_to(ir, *left, schema, left_kind, memo)?;
       Ok(scalar(
         case_when_sig(wire_kind(left_kind)),
         left_kind,
@@ -1319,8 +1349,8 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
       ))
     }
     ExprNode::Cast { arg, to } => {
-      let child = compile_node(ir, *arg, schema)?;
-      let from = wire_kind(infer_kind(ir, *arg, schema));
+      let child = compile_node(ir, *arg, schema, memo)?;
+      let from = wire_kind(infer_kind(ir, *arg, schema, memo));
       Ok(scalar(cast_sig(from, wire_kind(*to)), *to, vec![child]))
     }
     ExprNode::FuncCall { id: func, arg_li } => {
@@ -1329,11 +1359,11 @@ fn compile_node(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>) -> KvResul
         .ok_or(KvError::Coprocessor("function argument range is invalid"))?;
       let arg_expr_li = arg_id_li
         .iter()
-        .map(|arg| compile_node(ir, *arg, schema))
+        .map(|arg| compile_node(ir, *arg, schema, memo))
         .collect::<KvResult<Vec<_>>>()?;
-      let arg_kind = arg_id_li
-        .first()
-        .map_or(SqlType::Unknown, |first| infer_kind(ir, *first, schema));
+      let arg_kind = arg_id_li.first().map_or(SqlType::Unknown, |first| {
+        infer_kind(ir, *first, schema, memo)
+      });
       func_expr(*func, wire_kind(arg_kind), kind, arg_expr_li)
     }
     ExprNode::Int128(_) | ExprNode::Uint128(_) | ExprNode::Uuid(_) | ExprNode::Param(_) => {
@@ -1558,28 +1588,28 @@ fn case_when_sig(kind: Kind) -> ScalarFuncSig {
 /// Cast signature from one family to another.
 fn cast_sig(from: Kind, to: Kind) -> ScalarFuncSig {
   match (from, to) {
-    (Kind::Int | Kind::Uint, Kind::Int) => ScalarFuncSig::CastIntAsInt,
+    (Kind::Int | Kind::Uint, Kind::Int | Kind::Uint) => ScalarFuncSig::CastIntAsInt,
     (Kind::Int | Kind::Uint, Kind::Real) => ScalarFuncSig::CastIntAsReal,
     (Kind::Int | Kind::Uint, Kind::Str) => ScalarFuncSig::CastIntAsString,
     (Kind::Int | Kind::Uint, Kind::Decimal) => ScalarFuncSig::CastIntAsDecimal,
     (Kind::Int | Kind::Uint, Kind::Time) => ScalarFuncSig::CastIntAsTime,
     (Kind::Int | Kind::Uint, Kind::Duration) => ScalarFuncSig::CastIntAsDuration,
     (Kind::Int | Kind::Uint, Kind::Json) => ScalarFuncSig::CastIntAsJson,
-    (Kind::Real, Kind::Int) => ScalarFuncSig::CastRealAsInt,
+    (Kind::Real, Kind::Int | Kind::Uint) => ScalarFuncSig::CastRealAsInt,
     (Kind::Real, Kind::Real) => ScalarFuncSig::CastRealAsReal,
     (Kind::Real, Kind::Str) => ScalarFuncSig::CastRealAsString,
     (Kind::Real, Kind::Decimal) => ScalarFuncSig::CastRealAsDecimal,
     (Kind::Real, Kind::Time) => ScalarFuncSig::CastRealAsTime,
     (Kind::Real, Kind::Duration) => ScalarFuncSig::CastRealAsDuration,
     (Kind::Real, Kind::Json) => ScalarFuncSig::CastRealAsJson,
-    (Kind::Decimal, Kind::Int) => ScalarFuncSig::CastDecimalAsInt,
+    (Kind::Decimal, Kind::Int | Kind::Uint) => ScalarFuncSig::CastDecimalAsInt,
     (Kind::Decimal, Kind::Real) => ScalarFuncSig::CastDecimalAsReal,
     (Kind::Decimal, Kind::Str) => ScalarFuncSig::CastDecimalAsString,
     (Kind::Decimal, Kind::Decimal) => ScalarFuncSig::CastDecimalAsDecimal,
     (Kind::Decimal, Kind::Time) => ScalarFuncSig::CastDecimalAsTime,
     (Kind::Decimal, Kind::Duration) => ScalarFuncSig::CastDecimalAsDuration,
     (Kind::Decimal, Kind::Json) => ScalarFuncSig::CastDecimalAsJson,
-    (Kind::Str, Kind::Int) => ScalarFuncSig::CastStringAsInt,
+    (Kind::Str, Kind::Int | Kind::Uint) => ScalarFuncSig::CastStringAsInt,
     (Kind::Str, Kind::Real) => ScalarFuncSig::CastStringAsReal,
     (Kind::Str, Kind::Str) => ScalarFuncSig::CastStringAsString,
     (Kind::Str, Kind::Decimal) => ScalarFuncSig::CastStringAsDecimal,
@@ -1587,28 +1617,28 @@ fn cast_sig(from: Kind, to: Kind) -> ScalarFuncSig {
     (Kind::Str, Kind::Duration) => ScalarFuncSig::CastStringAsDuration,
     (Kind::Str, Kind::Json) => ScalarFuncSig::CastStringAsJson,
     (Kind::Str, Kind::Vector) => ScalarFuncSig::CastStringAsVectorFloat32,
-    (Kind::Time, Kind::Int) => ScalarFuncSig::CastTimeAsInt,
+    (Kind::Time, Kind::Int | Kind::Uint) => ScalarFuncSig::CastTimeAsInt,
     (Kind::Time, Kind::Real) => ScalarFuncSig::CastTimeAsReal,
     (Kind::Time, Kind::Str) => ScalarFuncSig::CastTimeAsString,
     (Kind::Time, Kind::Decimal) => ScalarFuncSig::CastTimeAsDecimal,
     (Kind::Time, Kind::Time) => ScalarFuncSig::CastTimeAsTime,
     (Kind::Time, Kind::Duration) => ScalarFuncSig::CastTimeAsDuration,
     (Kind::Time, Kind::Json) => ScalarFuncSig::CastTimeAsJson,
-    (Kind::Duration, Kind::Int) => ScalarFuncSig::CastDurationAsInt,
+    (Kind::Duration, Kind::Int | Kind::Uint) => ScalarFuncSig::CastDurationAsInt,
     (Kind::Duration, Kind::Real) => ScalarFuncSig::CastDurationAsReal,
     (Kind::Duration, Kind::Str) => ScalarFuncSig::CastDurationAsString,
     (Kind::Duration, Kind::Decimal) => ScalarFuncSig::CastDurationAsDecimal,
     (Kind::Duration, Kind::Time) => ScalarFuncSig::CastDurationAsTime,
     (Kind::Duration, Kind::Duration) => ScalarFuncSig::CastDurationAsDuration,
     (Kind::Duration, Kind::Json) => ScalarFuncSig::CastDurationAsJson,
-    (Kind::Json, Kind::Int) => ScalarFuncSig::CastJsonAsInt,
+    (Kind::Json, Kind::Int | Kind::Uint) => ScalarFuncSig::CastJsonAsInt,
     (Kind::Json, Kind::Real) => ScalarFuncSig::CastJsonAsReal,
     (Kind::Json, Kind::Str) => ScalarFuncSig::CastJsonAsString,
     (Kind::Json, Kind::Decimal) => ScalarFuncSig::CastJsonAsDecimal,
     (Kind::Json, Kind::Time) => ScalarFuncSig::CastJsonAsTime,
     (Kind::Json, Kind::Duration) => ScalarFuncSig::CastJsonAsDuration,
     (Kind::Json, Kind::Json) => ScalarFuncSig::CastJsonAsJson,
-    (Kind::Vector, Kind::Int) => ScalarFuncSig::CastVectorFloat32AsInt,
+    (Kind::Vector, Kind::Int | Kind::Uint) => ScalarFuncSig::CastVectorFloat32AsInt,
     (Kind::Vector, Kind::Real) => ScalarFuncSig::CastVectorFloat32AsReal,
     (Kind::Vector, Kind::Str) => ScalarFuncSig::CastVectorFloat32AsString,
     (Kind::Vector, Kind::Decimal) => ScalarFuncSig::CastVectorFloat32AsDecimal,
@@ -1877,17 +1907,22 @@ pub fn vector_distance(func: FuncId, left: tipb::Expr, right: tipb::Expr) -> KvR
 
 /// Builds an aggregate expression such as `count`, `sum`, `avg` or `var`.
 pub fn aggregate(tp: ExprType, child: tipb::Expr, distinct: bool) -> tipb::Expr {
-  let ret_kind = match tp {
-    ExprType::Count => SqlType::Int8,
-    ExprType::Avg | ExprType::Sum => SqlType::Float8,
-    _ => SqlType::Float8,
+  let ret_field = match tp {
+    ExprType::Count => field_type(SqlType::Int8),
+    ExprType::Avg | ExprType::Sum => field_type(SqlType::Float8),
+    // `MIN`/`MAX`/`FIRST`/`LAST` keep the child type; forcing float would
+    // misdeclare a string, decimal or timestamp aggregate.
+    _ => child
+      .field_type
+      .clone()
+      .unwrap_or_else(|| field_type(SqlType::Float8)),
   };
   tipb::Expr {
     tp: tp as i32,
     val: Vec::new(),
     child_li: vec![child],
     sig: 0,
-    field_type: Some(field_type(ret_kind)),
+    field_type: Some(ret_field),
     rpn_arg_len: 0,
     has_distinct: distinct,
     order_by_li: Vec::new(),
@@ -1904,10 +1939,44 @@ pub fn order_by(expr: tipb::Expr, desc: bool) -> tipb::ByItem {
   }
 }
 
+/// Inputs shared by every chunk of one coprocessor dispatch.
+struct CoprDispatch<'a> {
+  plan: &'a DagPlan,
+  opt: CoprOpt,
+  dag_data: &'a [u8],
+  out_field_li: &'a [FieldType],
+  start_ts: u64,
+  budget: TimeoutBudget,
+  now: Instant,
+}
+
+impl CoprDispatch<'_> {
+  /// Builds one backend request for the given tasks.
+  fn request(&self, task_li: Vec<CoprTask>, paging_size: u64, single_region: bool) -> CoprReq {
+    CoprReq {
+      dag_data: self.dag_data.to_vec(),
+      out_field_li: self.out_field_li.to_vec(),
+      task_li,
+      plan: self.plan.clone(),
+      start_ts: self.start_ts,
+      paging_size,
+      is_cache_enabled: self.opt.is_cache_enabled,
+      cache_if_match_version: self.opt.cache_if_match_version,
+      req_type: self.opt.req_type,
+      single_region,
+      read_mode: self.opt.read_mode,
+      busy_threshold_ms: self.opt.busy_threshold_ms,
+      not_fill_cache: self.opt.not_fill_cache,
+      request_source: LocalHipStr::from(self.opt.request_source),
+      budget: self.budget,
+      now: self.now,
+    }
+  }
+}
+
 /// Coprocessor scheduling client over one backend.
 pub struct CoprClient<B> {
   backend: Rc<B>,
-  window_map: RefCell<HashMap<u64, Rc<AdaptiveWindow>>>,
 }
 
 impl<B: KvClient + 'static> CoprClient<B> {
@@ -1915,7 +1984,6 @@ impl<B: KvClient + 'static> CoprClient<B> {
   pub fn new(backend: B) -> Self {
     Self {
       backend: Rc::new(backend),
-      window_map: RefCell::new(HashMap::new()),
     }
   }
 
@@ -1925,17 +1993,9 @@ impl<B: KvClient + 'static> CoprClient<B> {
     &self.backend
   }
 
-  /// Returns the adaptive window of one store.
+  /// Returns the adaptive window shared with the backend's KV path.
   fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    if let Some(window) = self.window_map.borrow().get(&store_id) {
-      return Rc::clone(window);
-    }
-    let window = Rc::new(AdaptiveWindow::new(WindowCfg::new()));
-    self
-      .window_map
-      .borrow_mut()
-      .insert(store_id, Rc::clone(&window));
-    window
+    self.backend.window(store_id)
   }
 
   /// Resolves the page size used for one store.
@@ -1948,24 +2008,48 @@ impl<B: KvClient + 'static> CoprClient<B> {
       .min(self.window(store_id).paging_size() as u64)
   }
 
-  /// Runs one coprocessor request.
+  /// Resolves the contiguous covered prefix of `[start, end)`.
+  ///
+  /// A chunk stays below the region-cache capacity, so a range spanning more
+  /// regions than the cache can hold still dispatches instead of failing the
+  /// whole-range coverage check.
+  async fn covered_route_li(&self, start: &[u8], end: &[u8]) -> KvResult<Vec<Route>> {
+    let mut route_li = self.backend.route(start, end);
+    if route_li
+      .first()
+      .is_none_or(|route| route.start.as_slice() != start)
+    {
+      self.backend.warm_range(start, end).await?;
+      route_li = self.backend.route(start, end);
+    }
+    let mut out = Vec::new();
+    let mut cursor = start.to_vec();
+    for route in route_li {
+      if route.start.as_slice() != cursor.as_slice() {
+        break;
+      }
+      cursor = route.end.clone();
+      out.push(route);
+      if out.len() >= COPR_CHUNK_REGION_CNT {
+        break;
+      }
+    }
+    Ok(out)
+  }
+
+  /// Runs one coprocessor request in bounded region chunks.
   pub async fn execute(&self, run: CoprRun<'_>) -> KvResult<CoprBatch> {
     let plan = run.plan;
-    let start_ts = run.start_ts;
     let opt = run.opt;
+    let start_ts = run.start_ts;
     let budget = run.budget;
     let now = run.now;
+    let out_field_li = if run.out_field_li.is_empty() {
+      plan.out_field_li()
+    } else {
+      run.out_field_li.clone()
+    };
     let range = self.backend.keyspace().pack_range(run.begin, run.end);
-    let mut route_li = self.backend.route(&range.start, &range.end);
-    // A cold or partially warm cache leaves a hole in the route; ask the
-    // backend to resolve the missing regions from PD before dispatching.
-    if !route_covers(&route_li, &range.start, &range.end) {
-      self.backend.warm_range(&range.start, &range.end).await?;
-      route_li = self.backend.route(&range.start, &range.end);
-    }
-    if route_li.is_empty() {
-      return Err(KvError::Coprocessor("no region covers the request range"));
-    }
     // The simulator executes the Rust-level plan directly and never reads the
     // encoded bytes, so only a real backend pays for the protobuf encoding.
     let dag_data = if self.backend.uses_encoded_plan() {
@@ -1976,7 +2060,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
     let mut out = CoprBatch {
       row_li: Vec::new(),
       raw_li: Vec::new(),
-      region_cnt: route_li.len(),
+      region_cnt: 0,
       is_cache_hit: false,
       cache_last_version: 0,
       paging_size: 0,
@@ -1984,37 +2068,59 @@ impl<B: KvClient + 'static> CoprClient<B> {
       rtt_us: 0,
       usage: RpcUsage::default(),
     };
+    let mut cursor = range.start.clone();
+    while cursor < range.end {
+      let route_li = self.covered_route_li(&cursor, &range.end).await?;
+      let Some(next) = route_li.last().map(|route| route.end.clone()) else {
+        return Err(KvError::Coprocessor("no region covers the request range"));
+      };
+      if next <= cursor {
+        break;
+      }
+      cursor = next;
+      out.region_cnt = out.region_cnt.saturating_add(route_li.len());
+      self
+        .dispatch_route_li(
+          route_li,
+          &CoprDispatch {
+            plan,
+            opt,
+            dag_data: &dag_data,
+            out_field_li: &out_field_li,
+            start_ts,
+            budget,
+            now,
+          },
+          &mut out,
+        )
+        .await?;
+    }
+    Ok(out)
+  }
+
+  /// Dispatches one bounded route chunk and merges the results into `out`.
+  async fn dispatch_route_li(
+    &self,
+    route_li: Vec<Route>,
+    dispatch: &CoprDispatch<'_>,
+    out: &mut CoprBatch,
+  ) -> KvResult<()> {
+    let plan = dispatch.plan;
+    let opt = dispatch.opt;
     if opt.is_cache_enabled {
       for route in route_li {
         let window = self.window(route.store_id);
         let paging_size = self.paging_size(plan, opt, route.store_id);
-        let req = CoprReq {
-          dag_data: dag_data.clone(),
-          out_field_li: plan.out_field_li(),
-          task_li: vec![task_from(&route)],
-          plan: plan.clone(),
-          start_ts,
-          paging_size,
-          is_cache_enabled: true,
-          cache_if_match_version: opt.cache_if_match_version,
-          req_type: opt.req_type,
-          single_region: true,
-          read_mode: opt.read_mode,
-          busy_threshold_ms: opt.busy_threshold_ms,
-          not_fill_cache: opt.not_fill_cache,
-          request_source: LocalHipStr::from(opt.request_source),
-          budget,
-          now,
-        };
+        let req = dispatch.request(vec![task_from(&route)], paging_size, true);
         let batch = self.backend.coprocessor(req).await?;
         window.record_feedback(
           u32::try_from(batch.slow_score.max(1)).unwrap_or(1),
           batch.rtt_us,
         );
         out.paging_size = paging_size;
-        merge(&mut out, batch);
+        merge(out, batch);
       }
-      return Ok(out);
+      return Ok(());
     }
     let mut store_map: BTreeMap<u64, Vec<CoprTask>> = BTreeMap::new();
     for route in route_li {
@@ -2023,38 +2129,20 @@ impl<B: KvClient + 'static> CoprClient<B> {
         .or_default()
         .push(task_from(&route));
     }
-    let out_field_li = plan.out_field_li();
     if store_map.len() <= 1 {
       for (store_id, task_li) in store_map {
         let window = self.window(store_id);
         let paging_size = self.paging_size(plan, opt, store_id);
-        let req = CoprReq {
-          dag_data: dag_data.clone(),
-          out_field_li: out_field_li.clone(),
-          task_li,
-          plan: plan.clone(),
-          start_ts,
-          paging_size,
-          is_cache_enabled: false,
-          cache_if_match_version: opt.cache_if_match_version,
-          req_type: opt.req_type,
-          single_region: false,
-          read_mode: opt.read_mode,
-          busy_threshold_ms: opt.busy_threshold_ms,
-          not_fill_cache: opt.not_fill_cache,
-          request_source: LocalHipStr::from(opt.request_source),
-          budget,
-          now,
-        };
+        let req = dispatch.request(task_li, paging_size, false);
         let batch = self.backend.coprocessor(req).await?;
         window.record_feedback(
           u32::try_from(batch.slow_score.max(1)).unwrap_or(1),
           batch.rtt_us,
         );
         out.paging_size = paging_size;
-        merge(&mut out, batch);
+        merge(out, batch);
       }
-      return Ok(out);
+      return Ok(());
     }
     // Different stores are independent, so their batch RPCs run on the same
     // core concurrently and the caller waits for the slowest one only.
@@ -2063,33 +2151,30 @@ impl<B: KvClient + 'static> CoprClient<B> {
       let window = self.window(store_id);
       let paging_size = self.paging_size(plan, opt, store_id);
       let backend = Rc::clone(&self.backend);
-      let req = CoprReq {
-        dag_data: dag_data.clone(),
-        out_field_li: out_field_li.clone(),
-        task_li,
-        plan: plan.clone(),
-        start_ts,
-        paging_size,
-        is_cache_enabled: false,
-        cache_if_match_version: opt.cache_if_match_version,
-        req_type: opt.req_type,
-        single_region: false,
-        read_mode: opt.read_mode,
-        busy_threshold_ms: opt.busy_threshold_ms,
-        not_fill_cache: opt.not_fill_cache,
-        request_source: LocalHipStr::from(opt.request_source),
-        budget,
-        now,
-      };
+      let spawn_window = Rc::clone(&window);
+      let req = dispatch.request(task_li, paging_size, false);
+      let spawn_req = req.clone();
       let class = copr_class(opt.req_type, opt.not_fill_cache, opt.request_source);
-      handle_li.push(spawn_local_in(class.group(), async move {
-        let batch = backend.coprocessor(req).await?;
-        window.record_feedback(
+      match try_spawn_local_in(class.group(), async move {
+        let batch = backend.coprocessor(spawn_req).await?;
+        spawn_window.record_feedback(
           u32::try_from(batch.slow_score.max(1)).unwrap_or(1),
           batch.rtt_us,
         );
         Ok::<_, KvError>((batch, paging_size))
-      }));
+      }) {
+        Ok(handle) => handle_li.push(handle),
+        // No local executor: run this store synchronously instead of panicking.
+        Err(_) => {
+          let batch = self.backend.coprocessor(req).await?;
+          window.record_feedback(
+            u32::try_from(batch.slow_score.max(1)).unwrap_or(1),
+            batch.rtt_us,
+          );
+          out.paging_size = out.paging_size.max(paging_size);
+          merge(out, batch);
+        }
+      }
     }
     for handle in handle_li {
       let (batch, paging_size) = match handle.await {
@@ -2099,55 +2184,53 @@ impl<B: KvClient + 'static> CoprClient<B> {
         }
       };
       out.paging_size = out.paging_size.max(paging_size);
-      merge(&mut out, batch);
+      merge(out, batch);
     }
-    Ok(out)
+    Ok(())
   }
 
   /// Dispatches a native `REQ_TYPE_ANALYZE` statistics request across matching regions.
   pub async fn execute_analyze(&self, run: AnalyzeRun<'_>) -> KvResult<CoprBatch> {
     let range = self.backend.keyspace().pack_range(run.begin, run.end);
-    let mut route_li = self.backend.route(&range.start, &range.end);
-    if !route_covers(&route_li, &range.start, &range.end) {
-      self.backend.warm_range(&range.start, &range.end).await?;
-      route_li = self.backend.route(&range.start, &range.end);
+    let mut out: Option<CoprBatch> = None;
+    let mut cursor = range.start.clone();
+    while cursor < range.end {
+      let route_li = self.covered_route_li(&cursor, &range.end).await?;
+      let Some(next) = route_li.last().map(|route| route.end.clone()) else {
+        return Err(KvError::Coprocessor("no region covers the analyze range"));
+      };
+      if next <= cursor {
+        break;
+      }
+      cursor = next;
+      let single_region = route_li.len() == 1;
+      let task_li: Vec<CoprTask> = route_li.iter().map(task_from).collect();
+      let req = CoprReq {
+        dag_data: run.analyze_data.to_vec(),
+        out_field_li: Vec::new(),
+        task_li,
+        plan: DagPlan::table_scan(0, Vec::new()),
+        start_ts: run.start_ts,
+        paging_size: 0,
+        is_cache_enabled: false,
+        cache_if_match_version: 0,
+        req_type: REQ_TYPE_ANALYZE,
+        single_region,
+        read_mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: LocalHipStr::from("internal_stats"),
+        budget: run.budget,
+        now: run.now,
+      };
+      let batch = self.backend.coprocessor(req).await?;
+      match out.as_mut() {
+        Some(out) => merge(out, batch),
+        None => out = Some(batch),
+      }
     }
-    if route_li.is_empty() {
-      return Err(KvError::Coprocessor("no region covers the analyze range"));
-    }
-    let task_li: Vec<CoprTask> = route_li.iter().map(task_from).collect();
-    let req = CoprReq {
-      dag_data: run.analyze_data.to_vec(),
-      out_field_li: Vec::new(),
-      task_li,
-      plan: DagPlan::table_scan(0, Vec::new()),
-      start_ts: run.start_ts,
-      paging_size: 0,
-      is_cache_enabled: false,
-      cache_if_match_version: 0,
-      req_type: REQ_TYPE_ANALYZE,
-      single_region: route_li.len() == 1,
-      read_mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: LocalHipStr::from("internal_stats"),
-      budget: run.budget,
-      now: run.now,
-    };
-    self.backend.coprocessor(req).await
+    out.ok_or(KvError::Coprocessor("no region covers the analyze range"))
   }
-}
-
-/// Whether the routed sub-ranges tile `[start, end)` without a hole.
-fn route_covers(route_li: &[Route], start: &[u8], end: &[u8]) -> bool {
-  let mut cursor = start;
-  for route in route_li {
-    if route.start.as_slice() != cursor {
-      return false;
-    }
-    cursor = route.end.as_slice();
-  }
-  cursor == end
 }
 
 /// Builds one batch task from a route.
@@ -2328,8 +2411,12 @@ fn decode_chunk(
       .get(index)
       .map_or_else(Vec::new, |meta| meta.handle.to_be_bytes().to_vec());
     let col_li = column_li
-      .iter()
-      .map(|column| column.get(index).cloned().unwrap_or(CoprValue::Null))
+      .iter_mut()
+      .map(|column| {
+        column
+          .get_mut(index)
+          .map_or(CoprValue::Null, |value| replace(value, CoprValue::Null))
+      })
       .collect();
     out.push(CoprRow::new(handle, col_li));
   }
@@ -2368,7 +2455,11 @@ fn decode_chunk_column(cursor: &mut &[u8], field: &FieldType) -> KvResult<Vec<Co
       (None, data_len)
     }
     None => {
-      let mut offset_li = Vec::with_capacity(len + 1);
+      let required = len.saturating_add(1).saturating_mul(8);
+      if cursor.len() < required {
+        return Err(KvError::Coprocessor("chunk offset table is truncated"));
+      }
+      let mut offset_li = Vec::with_capacity(len.saturating_add(1));
       let mut previous = 0_usize;
       for _ in 0..=len {
         let raw = read_i64_le(cursor)?;
@@ -2457,6 +2548,8 @@ fn decode_chunk_value(field: &FieldType, raw: &[u8]) -> CoprValue {
       }
     }
     TP_BLOB => CoprValue::Bytea(raw.to_vec()),
+    // TiDB stores JSON in its own binary representation, not UTF-8 text.
+    TP_JSON => CoprValue::Bytea(raw.to_vec()),
     TP_DURATION => raw
       .get(..8)
       .and_then(|raw| raw.try_into().ok())

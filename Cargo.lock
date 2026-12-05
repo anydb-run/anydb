@@ -135,6 +135,7 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_kv",
+ "anydb_kv_proto",
  "anydb_tuple",
  "hio",
  "hio_slab",
@@ -172,6 +173,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_kv",
+ "anydb_kv_proto",
  "anydb_tuple",
  "hio",
  "hio_slab",
@@ -235,6 +237,7 @@ dependencies = [
  "anydb_catalog",
  "anydb_index",
  "anydb_kv",
+ "anydb_kv_proto",
  "anydb_store",
  "anydb_tuple",
  "hio",
@@ -483,12 +486,12 @@ dependencies = [
  "anydb_expr",
  "anydb_flow",
  "anydb_grpc",
- "anydb_int",
  "anydb_kv_proto",
  "anydb_tuple",
  "enum_dispatch",
  "hio",
  "hio_mock",
+ "hio_req",
  "hio_trait",
  "hipstr",
  "ihash",
@@ -496,7 +499,6 @@ dependencies = [
  "smallvec",
  "sonic-rs",
  "thiserror 2.0.21",
- "xor_filter",
 ]
 
 [[package]]

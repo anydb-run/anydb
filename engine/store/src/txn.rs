@@ -1217,7 +1217,7 @@ impl SqlTxn {
     self.state == TxnStateTag::Active
       && self.depth == 0
       && self.txn.txn_state().mode == TxnMode::Optimistic
-      && self.txn.txn_state().lock_li.is_empty()
+      && self.txn.txn_state().lock_key_li().is_empty()
   }
 
   /// Persists one optimistic chunk and keeps read-your-own-writes.

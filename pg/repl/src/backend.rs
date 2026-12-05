@@ -211,10 +211,10 @@ pub trait ReplBackend: Clone {
   /// Resolves the schema name advertised in `Relation`.
   fn schema_name(&self, schema_id: u64) -> impl Future<Output = Result<String>>;
 
-  /// Publishes a PD API v2 service safe point.
+  /// Installs or renews one PD GC barrier.
   fn update_service_safe_point(
     &self,
-    service_id: &[u8],
+    service_id: &str,
     safe_point: u64,
     ttl: i64,
   ) -> impl Future<Output = Result<()>>;

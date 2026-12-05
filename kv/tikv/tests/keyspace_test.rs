@@ -4,7 +4,7 @@ use std::{error, time::Instant};
 
 use anydb_base::{RootScope, TimeoutBudget};
 use anydb_kv::{
-  GcCoordinator, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, MockTxn, SafePointV2,
+  GcBound, GcCoordinator, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, MockTxn,
   TxnCfg, resolve_keyspace, unsafe_destroy_range,
 };
 use anydb_kv_proto::keyspacepb::KeyspaceState;
@@ -202,7 +202,7 @@ fn gc_coordinator_namespaces_services_and_gates_destroy() -> TestResult {
     let client = MockTiKvClient::new(cluster.clone(), alpha.clone());
     let coordinator = GcCoordinator::new(&alpha, 3);
     let expected = format!("anydb_ks{}_slot_3", alpha.id().get());
-    assert_eq!(coordinator.service_id(), expected.as_bytes());
+    assert_eq!(coordinator.service_id(), expected.as_str());
     assert!(GcCoordinator::validate_service_id(
       alpha.id().get(),
       coordinator.service_id()
@@ -215,9 +215,9 @@ fn gc_coordinator_namespaces_services_and_gates_destroy() -> TestResult {
     let safe_point = coordinator.advance(&cluster, true, 100, 60).await?;
     assert_eq!(safe_point.min(), 100);
 
-    let blocked = SafePointV2 {
+    let blocked = GcBound {
       gc_safe_point: 100,
-      service_safe_point: 90,
+      txn_safe_point: 90,
     };
     let range = row_key(1024, b"");
     let done = coordinator
@@ -225,9 +225,9 @@ fn gc_coordinator_namespaces_services_and_gates_destroy() -> TestResult {
       .await?;
     assert_eq!(done, 0);
 
-    let eligible = SafePointV2 {
+    let eligible = GcBound {
       gc_safe_point: 200,
-      service_safe_point: 200,
+      txn_safe_point: 200,
     };
     let done = coordinator
       .drain_destroy(&client, eligible, 100, &[(range, Vec::new())])

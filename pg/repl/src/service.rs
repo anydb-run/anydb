@@ -395,7 +395,7 @@ fn bytea_column(name: &str) -> FieldDescription<'_> {
 impl<B: ReplBackend> PgReplService<B> {
   /// PD service identifier used by the slot safe point.
   #[must_use]
-  pub fn slot_service_id(&self, slot: &SlotState) -> Vec<u8> {
+  pub fn slot_service_id(&self, slot: &SlotState) -> String {
     service_id(self.backend.keyspace_id(), slot.slot_id)
   }
 }

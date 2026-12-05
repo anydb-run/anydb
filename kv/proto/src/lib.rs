@@ -94,12 +94,6 @@ pub mod path {
     pub const SCAN_REGIONS: &str = "/pdpb.PD/ScanRegions";
     /// Batch region scan.
     pub const BATCH_SCAN_REGIONS: &str = "/pdpb.PD/BatchScanRegions";
-    /// Read a keyspace safe point.
-    pub const GET_GC_SAFE_POINT_V2: &str = "/pdpb.PD/GetGCSafePointV2";
-    /// Advance a keyspace safe point.
-    pub const UPDATE_GC_SAFE_POINT_V2: &str = "/pdpb.PD/UpdateGCSafePointV2";
-    /// Register a service safe point.
-    pub const UPDATE_SERVICE_SAFE_POINT_V2: &str = "/pdpb.PD/UpdateServiceSafePointV2";
     /// Minimum cluster timestamp.
     pub const GET_MIN_TS: &str = "/pdpb.PD/GetMinTS";
     /// GC state of one keyspace.

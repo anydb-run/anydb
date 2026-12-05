@@ -75,7 +75,7 @@ impl RpcUsage {
 
   /// Records value bytes of a write request.
   #[inline]
-  pub fn add_write_bytes(&mut self, byte_cnt: usize) {
+  pub fn add_write_byte(&mut self, byte_cnt: usize) {
     self.write_byte_cnt = self
       .write_byte_cnt
       .saturating_add(u64::try_from(byte_cnt).unwrap_or(u64::MAX));
@@ -83,11 +83,11 @@ impl RpcUsage {
 
   /// Records write bytes only when the request belongs to a tenant bill.
   #[inline]
-  pub fn add_billed_write_bytes(&mut self, request_source: Option<&str>, byte_cnt: usize) {
+  pub fn add_billed_write_byte(&mut self, request_source: Option<&str>, byte_cnt: usize) {
     if is_internal(request_source) {
       return;
     }
-    self.add_write_bytes(byte_cnt);
+    self.add_write_byte(byte_cnt);
   }
 }
 

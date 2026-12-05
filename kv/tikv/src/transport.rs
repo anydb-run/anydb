@@ -15,7 +15,7 @@ use std::{
 use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_flow::{AdaptiveWindow, WindowCfg};
 use anydb_grpc::{BatchCmdMux, GrpcChannel, GrpcError, H2Cfg, sched::install_default_share};
-use anydb_kv_proto::{metapb, path, tikvpb};
+use anydb_kv_proto::{kvrpcpb::HealthFeedback, metapb, path, tikvpb};
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
@@ -67,9 +67,11 @@ struct TransportInner {
   flight: SingleFlight<Rc<RegionMeta>>,
   window_map: RefCell<WindowMap>,
   health_map: RefCell<HashMap<u64, u32>>,
+  feedback_seq_map: RefCell<HashMap<u64, u64>>,
   resolved_cache: RefCell<ResolvedLockCache>,
   peer_cursor: Cell<usize>,
   keyspace_map: RefCell<HashMap<KeyspaceSlot, KeyspaceCodec>>,
+  store_flight: SingleFlight<Rc<StoreConn>>,
 }
 
 /// Single-core shared TiKV cluster transport.
@@ -106,9 +108,11 @@ impl TiKvTransport {
         flight: SingleFlight::new(),
         window_map: RefCell::new(HashMap::new()),
         health_map: RefCell::new(HashMap::new()),
+        feedback_seq_map: RefCell::new(HashMap::new()),
         resolved_cache: RefCell::new(ResolvedLockCache::new()),
         peer_cursor: Cell::new(0),
         keyspace_map: RefCell::new(HashMap::new()),
+        store_flight: SingleFlight::new(),
       }),
     }
   }
@@ -320,6 +324,16 @@ impl TiKvTransport {
     if removed.is_some_and(|conn| Rc::ptr_eq(&conn.channel, &self.inner.channel)) {
       self.inner.bootstrap_dead.set(true);
     }
+    // The startup snapshot may advertise an address that already moved; drop
+    // it so the next connect resolves the store through PD instead of
+    // reconnecting to the dead endpoint.
+    self
+      .inner
+      .store_li
+      .borrow_mut()
+      .retain(|store| store.id != store_id);
+    self.inner.health_map.borrow_mut().remove(&store_id);
+    self.inner.feedback_seq_map.borrow_mut().remove(&store_id);
   }
 
   /// Returns the pooled connection of one store.
@@ -329,6 +343,29 @@ impl TiKvTransport {
   /// its real address; a different store always gets its own connection instead
   /// of silently sending its requests to the wrong node.
   pub(crate) async fn store_conn(&self, store_id: u64) -> KvResult<Rc<StoreConn>> {
+    if let Some(conn) = self.inner.store_map.borrow().get(&store_id) {
+      return Ok(Rc::clone(conn));
+    }
+    // Coalesce concurrent misses: only the leader opens a TCP socket and a
+    // multiplexed stream, every follower shares its result.
+    let key = store_id.to_le_bytes();
+    if let Some(receiver) = self.inner.store_flight.wait(&key) {
+      return match receiver.await {
+        Ok(Ok(conn)) => Ok(conn),
+        _ => Err(KvError::RegionError("store connection failed")),
+      };
+    }
+    let result = self.open_store_conn(store_id).await;
+    let payload = match &result {
+      Ok(conn) => Ok(Rc::clone(conn)),
+      Err(_) => Err("store connection failed"),
+    };
+    self.inner.store_flight.complete(&key, payload);
+    result
+  }
+
+  /// Opens one store connection outside the single-flight gate.
+  async fn open_store_conn(&self, store_id: u64) -> KvResult<Rc<StoreConn>> {
     if let Some(conn) = self.inner.store_map.borrow().get(&store_id) {
       return Ok(Rc::clone(conn));
     }
@@ -389,7 +426,17 @@ impl TiKvTransport {
   }
 
   /// Resolves the advertised address of one store.
+  ///
+  /// PD is authoritative: the startup snapshot can predate a store restart or
+  /// address change, so it is only a fallback for a transport without PD.
   async fn store_addr(&self, store_id: u64) -> KvResult<Option<String>> {
+    let pd = self.pd();
+    if let Some(pd) = pd.as_ref()
+      && let Some(store) = pd.get_store(store_id).await?
+      && !store.address.is_empty()
+    {
+      return Ok(Some(store.address));
+    }
     if let Some(addr) = self
       .inner
       .store_li
@@ -399,14 +446,6 @@ impl TiKvTransport {
       .map(|store| store.address.clone())
     {
       return Ok(Some(addr));
-    }
-    let pd = self.pd();
-    let store = match pd.as_ref() {
-      Some(pd) => pd.get_store(store_id).await?,
-      None => None,
-    };
-    if let Some(store) = store {
-      return Ok(Some(store.address));
     }
     if self.inner.store_li.borrow().is_empty() && pd.is_none() {
       return Ok(self.inner.addr.clone());
@@ -419,16 +458,14 @@ impl TiKvTransport {
   /// Falls back to a unary call on the pooled channel when the multiplexed
   /// stream is unavailable, so a mocked or single-endpoint deployment still
   /// works without opening a second socket.
-  pub(crate) async fn kv_call<Req, Resp, Pick>(
+  pub(crate) async fn kv_call<Resp, Pick>(
     &self,
     store_id: u64,
-    req: Req,
     cmd: tikvpb::batch_req::Cmd,
     pick: Pick,
     budget: TimeoutBudget,
   ) -> KvResult<Resp>
   where
-    Req: Message,
     Resp: Message + Default,
     Pick: Fn(tikvpb::batch_resp::Cmd) -> Result<Resp, KvError>,
   {
@@ -444,14 +481,12 @@ impl TiKvTransport {
     let window = self.window(store_id);
     let conn = self.store_conn(store_id).await?;
     if let Some(mux) = conn.mux.as_ref() {
-      let batch = tikvpb::BatchReq { cmd: Some(cmd) };
+      let batch = tikvpb::BatchReq {
+        cmd: Some(cmd.clone()),
+      };
       match mux.submit(batch, budget, now).await {
         Ok(resp) => {
-          if let Some(feedback) = mux.health_feedback() {
-            let score = u32::try_from(feedback.slow_score.max(1)).unwrap_or(1);
-            window.record_feedback(score, 0);
-            self.record_health(store_id, score);
-          }
+          self.observe_feedback(store_id, &window, mux.health_feedback());
           let cmd = resp
             .cmd
             .ok_or(KvError::RegionError("empty batch command response"))?;
@@ -469,16 +504,89 @@ impl TiKvTransport {
           if !idempotent {
             return Err(error.into());
           }
+          return self.unary_fallback(store_id, path, cmd, budget, now).await;
         }
       }
     }
-    let result = conn.channel.unary(path, &req, budget, now).await;
+    self.unary_fallback(store_id, path, cmd, budget, now).await
+  }
+
+  /// Replays one request on the pooled unary channel, cloning only here.
+  async fn unary_fallback<Resp: Message + Default>(
+    &self,
+    store_id: u64,
+    path: &'static str,
+    cmd: tikvpb::batch_req::Cmd,
+    budget: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<Resp> {
+    let conn = self.store_conn(store_id).await?;
+    let result = match cmd {
+      tikvpb::batch_req::Cmd::Get(req) => conn.channel.unary(path, &req, budget, now).await,
+      tikvpb::batch_req::Cmd::BatchGet(req) => conn.channel.unary(path, &req, budget, now).await,
+      tikvpb::batch_req::Cmd::Scan(req) => conn.channel.unary(path, &req, budget, now).await,
+      tikvpb::batch_req::Cmd::BufferBatchGet(req) => {
+        conn.channel.unary(path, &req, budget, now).await
+      }
+      tikvpb::batch_req::Cmd::Prewrite(req) => conn.channel.unary(path, &req, budget, now).await,
+      tikvpb::batch_req::Cmd::Commit(req) => conn.channel.unary(path, &req, budget, now).await,
+      tikvpb::batch_req::Cmd::BatchRollback(req) => {
+        conn.channel.unary(path, &req, budget, now).await
+      }
+      tikvpb::batch_req::Cmd::ResolveLock(req) => conn.channel.unary(path, &req, budget, now).await,
+      tikvpb::batch_req::Cmd::PessimisticLock(req) => {
+        conn.channel.unary(path, &req, budget, now).await
+      }
+      tikvpb::batch_req::Cmd::PessimisticRollback(req) => {
+        conn.channel.unary(path, &req, budget, now).await
+      }
+      tikvpb::batch_req::Cmd::CheckTxnStatus(req) => {
+        conn.channel.unary(path, &req, budget, now).await
+      }
+      tikvpb::batch_req::Cmd::TxnHeartBeat(req) => {
+        conn.channel.unary(path, &req, budget, now).await
+      }
+      tikvpb::batch_req::Cmd::CheckSecondaryLocks(req) => {
+        conn.channel.unary(path, &req, budget, now).await
+      }
+      tikvpb::batch_req::Cmd::Flush(req) => conn.channel.unary(path, &req, budget, now).await,
+      _ => Err(GrpcError::Protocol("batch command has no unary method")),
+    };
     if let Err(error) = &result
       && is_conn_gone(error)
     {
       self.evict_store(store_id);
     }
     result.map_err(Into::into)
+  }
+
+  /// Applies only a feedback sample whose sequence number is newer.
+  fn observe_feedback(
+    &self,
+    store_id: u64,
+    window: &Rc<AdaptiveWindow>,
+    feedback: Option<HealthFeedback>,
+  ) {
+    let Some(feedback) = feedback else {
+      return;
+    };
+    let seq = feedback.feedback_seq_no;
+    let fresh = {
+      let mut seq_map = self.inner.feedback_seq_map.borrow_mut();
+      match seq_map.get(&store_id) {
+        Some(last) if seq <= *last => false,
+        _ => {
+          seq_map.insert(store_id, seq);
+          true
+        }
+      }
+    };
+    if !fresh {
+      return;
+    }
+    let score = u32::try_from(feedback.slow_score.max(1)).unwrap_or(1);
+    window.record_feedback(score, 0);
+    self.record_health(store_id, score);
   }
 }
 
@@ -663,6 +771,10 @@ impl KvClient for KeyspaceHandle {
 
   fn uses_encoded_plan(&self) -> bool {
     self.client.uses_encoded_plan()
+  }
+
+  fn window(&self, store_id: u64) -> Rc<anydb_flow::AdaptiveWindow> {
+    self.client.window(store_id)
   }
 
   async fn warm_range(&self, start: &[u8], end: &[u8]) -> KvResult<()> {

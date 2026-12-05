@@ -1,8 +1,8 @@
 //! Placement driver messages mirrored from `pdpb.proto` of kvproto
 //! `08fddd37b0f5526219ac9730c51d4689cf3b6d33`.
 //!
-//! GC safe points expose the PD 9 barrier API alongside the legacy API v2
-//! calls; the removed v1 messages are intentionally absent.
+//! GC safe points expose only the PD 9 GC barrier API; the removed v1 and v2
+//! safe-point messages are intentionally absent.
 
 use std::collections::BTreeMap;
 
@@ -383,90 +383,6 @@ pub struct GetAllStoresResponse {
   /// Known stores.
   #[prost(message, repeated, tag = "2")]
   pub store_li: Vec<metapb::Store>,
-}
-
-/// Read the GC safe point of a keyspace.
-#[derive(Clone, PartialEq, Message)]
-pub struct GetGcSafePointV2Request {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-  /// Keyspace identifier.
-  #[prost(uint32, tag = "2")]
-  pub keyspace_id: u32,
-}
-
-/// Result of [`GetGcSafePointV2Request`].
-#[derive(Clone, PartialEq, Message)]
-pub struct GetGcSafePointV2Response {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// Current safe point.
-  #[prost(uint64, tag = "2")]
-  pub safe_point: u64,
-}
-
-/// Advance the GC safe point of a keyspace.
-#[derive(Clone, PartialEq, Message)]
-pub struct UpdateGcSafePointV2Request {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-  /// Keyspace identifier.
-  #[prost(uint32, tag = "2")]
-  pub keyspace_id: u32,
-  /// New safe point.
-  #[prost(uint64, tag = "3")]
-  pub safe_point: u64,
-}
-
-/// Result of [`UpdateGcSafePointV2Request`].
-#[derive(Clone, PartialEq, Message)]
-pub struct UpdateGcSafePointV2Response {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// Safe point after the update.
-  #[prost(uint64, tag = "2")]
-  pub new_safe_point: u64,
-}
-
-/// Register a service safe point with a TTL.
-#[derive(Clone, PartialEq, Message)]
-pub struct UpdateServiceSafePointV2Request {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-  /// Keyspace identifier.
-  #[prost(uint32, tag = "2")]
-  pub keyspace_id: u32,
-  /// Service identifier, for example `ks7_backup`.
-  #[prost(bytes = "vec", tag = "3")]
-  pub service_id: Vec<u8>,
-  /// Requested safe point.
-  #[prost(uint64, tag = "4")]
-  pub safe_point: u64,
-  /// Seconds before the entry expires; negative removes it.
-  #[prost(int64, tag = "5")]
-  pub ttl: i64,
-}
-
-/// Result of [`UpdateServiceSafePointV2Request`].
-#[derive(Clone, PartialEq, Message)]
-pub struct UpdateServiceSafePointV2Response {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// Service identifier.
-  #[prost(bytes = "vec", tag = "2")]
-  pub service_id: Vec<u8>,
-  /// TTL actually stored.
-  #[prost(int64, tag = "3")]
-  pub ttl: i64,
-  /// Minimum safe point across every service.
-  #[prost(uint64, tag = "4")]
-  pub min_safe_point: u64,
 }
 
 /// Keyspace a GC request applies to.

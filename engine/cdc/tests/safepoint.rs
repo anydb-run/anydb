@@ -1,4 +1,4 @@
-//! Stable PD `ServiceSafePointV2` identifiers and lease lifecycle.
+//! Stable PD 9 GC barrier identifiers and lease lifecycle.
 
 use std::error;
 
@@ -17,7 +17,7 @@ fn service_id_is_keyspace_and_engine_namespaced() -> TestResult {
     for slot in 0..3_u16 {
       let registration = SafePointRegistration::new(&keyspace, engine, slot);
       let expected = format!("anydb_ks{}_{engine}_slot_{slot}", keyspace.id().get());
-      assert_eq!(registration.service_id(), expected.as_bytes());
+      assert_eq!(registration.service_id(), expected.as_str());
       assert!(registration.validate().is_ok());
       assert!(SafePointRegistration::is_namespaced(
         keyspace.id().get(),
@@ -86,9 +86,9 @@ fn mock_gc_pd_keeps_lease_per_keyspace() -> TestResult {
     a.arm_default(&cluster, Tso::new(10)).await?;
     b.arm_default(&cluster, Tso::new(20)).await?;
     assert_eq!(
-      cluster.get_gc_safe_point_v2(first.id().get()).await?,
+      cluster.get_gc_state(first.id().get()).await?.gc_safe_point,
       0,
-      "service leases must not mutate the GC safe point"
+      "GC barriers must not mutate the GC safe point"
     );
     assert_eq!(a.release(&cluster).await?, Tso::new(0));
     assert_eq!(b.release(&cluster).await?, Tso::new(0));

@@ -4,7 +4,7 @@
 //! consumes an already ordered, old-value-complete `LogicalBatch` and encodes
 //! `pgoutput` v1-v4 frames. Ordering, the `OldValueCache` fallback and the
 //! anti-loop `txn_source` filter stay in `engine/cdc`; this module only keeps
-//! the PostgreSQL wire rules, the slot lease and its `ServiceSafePointV2`
+//! the PostgreSQL wire rules, the slot lease and its GC barrier
 //! watermark.
 
 use std::{collections::VecDeque, io::Error as IoError, rc::Rc};
@@ -116,7 +116,7 @@ pub struct PgReplSink<B: ReplBackend> {
   cfg: ReplConfig,
   slot_key: Vec<u8>,
   slot: SlotState,
-  service_id: Vec<u8>,
+  service_id: String,
   version: PgOutputVersion,
   origin: Origin,
   publication_oid_li: Option<Vec<u32>>,

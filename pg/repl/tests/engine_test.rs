@@ -154,7 +154,7 @@ impl ReplBackend for MockBackend {
 
   async fn update_service_safe_point(
     &self,
-    service_id: &[u8],
+    service_id: &str,
     safe_point: u64,
     ttl: i64,
   ) -> Result<()> {
@@ -162,7 +162,7 @@ impl ReplBackend for MockBackend {
       .inner
       .borrow_mut()
       .safe_li
-      .push((service_id.to_vec(), safe_point, ttl));
+      .push((service_id.as_bytes().to_vec(), safe_point, ttl));
     Ok(())
   }
 
@@ -501,7 +501,7 @@ fn standby_status_persists_the_slot_and_safe_point() {
   assert_eq!(decoded.confirmed_flush_lsn, 400);
   let safe_li = backend.safe_li();
   assert_eq!(safe_li.len(), 1);
-  assert_eq!(safe_li[0].0, service_id(3, slot_id("slot_a")));
+  assert_eq!(safe_li[0].0, service_id(3, slot_id("slot_a")).into_bytes());
   assert_eq!(safe_li[0].1, 199);
 }
 

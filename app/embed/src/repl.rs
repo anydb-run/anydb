@@ -394,18 +394,19 @@ impl ReplBackend for EmbedReplBackend {
 
   async fn update_service_safe_point(
     &self,
-    service_id: &[u8],
+    service_id: &str,
     safe_point: u64,
     ttl: i64,
   ) -> Result<()> {
+    let keyspace_id = self.keyspace.id().get();
     if let Some(pd) = &self.real_pd {
-      pd.update_service_safe_point_v2(self.keyspace.id().get(), service_id, safe_point, ttl)
+      pd.set_gc_barrier(keyspace_id, service_id, safe_point, ttl)
         .await
         .map_err(backend)?;
     } else {
       self
         .cluster
-        .update_gc_safe_point_v2(self.keyspace.id().get(), safe_point)
+        .set_gc_barrier(keyspace_id, service_id, safe_point, ttl)
         .await
         .map_err(backend)?;
     }

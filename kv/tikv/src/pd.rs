@@ -1,21 +1,21 @@
-//! PD client, single-core TSO micro-batcher, API v2 safe points and GC helper.
+//! PD 9 client, single-core TSO micro-batcher, GC barriers and GC helper.
 
 use std::{
   cell::{Cell, RefCell},
   mem::take,
   rc::Rc,
   string::String,
-  time::{Duration, Instant},
+  time::Instant,
 };
 
 use anydb_base::{TimeoutBudget, Tso};
-use anydb_grpc::{GrpcChannel, H2Cfg, sched::OLTP_GROUP};
+use anydb_grpc::{GrpcChannel, GrpcSender, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{
   keyspacepb::{self, KeyspaceMeta},
   metapb::Store,
   path, pdpb,
 };
-use hio::{spawn_local_in, sync::oneshot, time::sleep};
+use hio::{sync::oneshot, try_spawn_local_in, yield_now};
 
 use crate::{
   backend::KvClient,
@@ -50,23 +50,80 @@ impl<T: TsoSource + ?Sized> TsoSource for Rc<T> {
   }
 }
 
-/// PD API v2 safe points of one keyspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SafePointV2 {
-  /// Keyspace GC safe point.
-  pub gc_safe_point: u64,
-  /// Minimum registered service safe point.
-  pub service_safe_point: u64,
+/// One GC barrier installed on a keyspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcBarrier {
+  /// Caller chosen barrier identifier.
+  pub barrier_id: String,
+  /// Timestamp the barrier protects.
+  pub barrier_ts: u64,
+  /// Seconds before the barrier expires.
+  pub ttl_second: i64,
 }
 
-impl SafePointV2 {
+/// PD 9 GC state of one keyspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcState {
+  /// Whether the keyspace owns an independent GC safe point.
+  pub is_keyspace_level_gc: bool,
+  /// Transaction safe point the barriers pin.
+  pub txn_safe_point: u64,
+  /// GC safe point derived from the transaction safe point and GC lifetime.
+  pub gc_safe_point: u64,
+  /// Barriers currently installed on the keyspace.
+  pub barrier_li: Vec<GcBarrier>,
+}
+
+impl GcState {
+  /// Returns the smallest installed barrier timestamp, or zero when unbarred.
+  #[inline]
+  pub fn barrier_floor(&self) -> u64 {
+    self
+      .barrier_li
+      .iter()
+      .map(|barrier| barrier.barrier_ts)
+      .min()
+      .unwrap_or(0)
+  }
+}
+
+/// Result of one transaction safe-point advancement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TxnSafePointAdvance {
+  /// Safe point before the update.
+  pub old_txn_safe_point: u64,
+  /// Safe point after the update.
+  pub new_txn_safe_point: u64,
+  /// Human readable reason when the safe point was not advanced.
+  pub blocker_description: String,
+}
+
+/// Earliest timestamp still needed by every GC participant of one keyspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GcBound {
+  /// Transaction safe point pinned by barriers.
+  pub txn_safe_point: u64,
+  /// GC safe point derived from the transaction safe point.
+  pub gc_safe_point: u64,
+}
+
+impl GcBound {
+  /// Builds the bound reported by one PD GC state.
+  #[inline]
+  pub const fn from_state(state: &GcState) -> Self {
+    Self {
+      txn_safe_point: state.txn_safe_point,
+      gc_safe_point: state.gc_safe_point,
+    }
+  }
+
   /// Earliest point protected by either boundary.
   #[inline]
   pub const fn min(self) -> u64 {
-    if self.gc_safe_point < self.service_safe_point {
+    if self.gc_safe_point < self.txn_safe_point {
       self.gc_safe_point
     } else {
-      self.service_safe_point
+      self.txn_safe_point
     }
   }
 
@@ -77,85 +134,83 @@ impl SafePointV2 {
   }
 }
 
-/// PD API v2 safe point operations used by the GC coordinator.
+/// PD 9 GC barrier operations used by the GC coordinator.
 pub trait GcPd {
-  /// Reads the keyspace GC safe point.
-  fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> impl Future<Output = KvResult<u64>>;
+  /// Reads the GC state of one keyspace.
+  fn get_gc_state(&self, keyspace_id: u32) -> impl Future<Output = KvResult<GcState>>;
 
-  /// Advances the keyspace GC safe point.
-  fn update_gc_safe_point_v2(
+  /// Advances the transaction safe point of one keyspace.
+  fn advance_txn_safe_point(
     &self,
     keyspace_id: u32,
-    safe_point: u64,
-  ) -> impl Future<Output = KvResult<u64>>;
+    target: u64,
+  ) -> impl Future<Output = KvResult<TxnSafePointAdvance>>;
 
-  /// Registers or removes one service safe point.
-  fn update_service_safe_point_v2(
+  /// Installs or replaces one GC barrier.
+  fn set_gc_barrier(
     &self,
     keyspace_id: u32,
-    service_id: &[u8],
-    safe_point: u64,
-    ttl: i64,
-  ) -> impl Future<Output = KvResult<u64>>;
+    barrier_id: &str,
+    barrier_ts: u64,
+    ttl_second: i64,
+  ) -> impl Future<Output = KvResult<GcBarrier>>;
+
+  /// Removes one GC barrier.
+  fn delete_gc_barrier(
+    &self,
+    keyspace_id: u32,
+    barrier_id: &str,
+  ) -> impl Future<Output = KvResult<GcBarrier>>;
 }
 
 /// Per-keyspace GC coordinator.
 ///
 /// Only the lease holder registered through `SYS_GC_LEASE` calls this type.
-/// Every service identifier is namespaced by keyspace so two instances can
-/// never overwrite each other's safe point.
+/// Every barrier identifier is namespaced by keyspace so two instances can
+/// never overwrite each other's protected timestamp.
 #[derive(Debug, Clone)]
 pub struct GcCoordinator {
   keyspace: KeyspaceCodec,
-  service_id: Vec<u8>,
+  barrier_id: String,
 }
 
 impl GcCoordinator {
-  /// Builds the coordinator and its namespaced service identifier.
+  /// Builds the coordinator and its namespaced barrier identifier.
   pub fn new(keyspace: &KeyspaceCodec, slot: u16) -> Self {
     Self {
       keyspace: keyspace.clone(),
-      service_id: format!("anydb_ks{}_slot_{slot}", keyspace.id().get()).into_bytes(),
+      barrier_id: format!("anydb_ks{}_slot_{slot}", keyspace.id().get()),
     }
   }
 
-  /// Namespaced service identifier.
+  /// Namespaced barrier identifier.
   #[inline]
-  pub fn service_id(&self) -> &[u8] {
-    &self.service_id
+  pub fn service_id(&self) -> &str {
+    &self.barrier_id
   }
 
-  /// Validates that `service_id` belongs to `keyspace_id`.
-  pub fn validate_service_id(keyspace_id: u32, service_id: &[u8]) -> bool {
+  /// Validates that `barrier_id` belongs to `keyspace_id`.
+  pub fn validate_service_id(keyspace_id: u32, barrier_id: &str) -> bool {
     let prefix = format!("anydb_ks{keyspace_id}_");
-    service_id.starts_with(prefix.as_bytes())
+    barrier_id.starts_with(prefix.as_str())
   }
 
-  /// Advances the service and GC safe points, then reports the effective floor.
+  /// Installs the barrier and advances the transaction safe point.
   pub async fn advance<P: GcPd>(
     &self,
     pd: &P,
     lease_held: bool,
     candidate: u64,
     ttl: i64,
-  ) -> KvResult<SafePointV2> {
+  ) -> KvResult<GcBound> {
     let ks = self.keyspace.id().get();
     if !lease_held {
-      return Ok(SafePointV2 {
-        gc_safe_point: pd.get_gc_safe_point_v2(ks).await?,
-        service_safe_point: 0,
-      });
+      return Ok(GcBound::from_state(&pd.get_gc_state(ks).await?));
     }
-    let service_safe_point = pd
-      .update_service_safe_point_v2(ks, &self.service_id, candidate, ttl)
+    pd.set_gc_barrier(ks, &self.barrier_id, candidate, ttl)
       .await?;
-    let gc_safe_point = pd
-      .update_gc_safe_point_v2(ks, candidate.min(service_safe_point))
-      .await?;
-    Ok(SafePointV2 {
-      gc_safe_point,
-      service_safe_point,
-    })
+    pd.advance_txn_safe_point(ks, candidate).await?;
+    Ok(GcBound::from_state(&pd.get_gc_state(ks).await?))
   }
 
   /// Destroys the eligible ranges once both safe points passed `drop_ts`.
@@ -165,7 +220,7 @@ impl GcCoordinator {
   pub async fn drain_destroy<B: KvClient>(
     &self,
     backend: &B,
-    safe_point: SafePointV2,
+    safe_point: GcBound,
     drop_ts: u64,
     range_li: &[DestroyRangePair],
   ) -> KvResult<usize> {
@@ -194,19 +249,46 @@ impl GcCoordinator {
   }
 }
 
+/// One persistent TSO stream of the PD client.
+struct TsoStream {
+  sender: GrpcSender,
+  receiver: anydb_grpc::GrpcReceiver,
+}
+
 /// PD member and leader discovery over one h2c channel.
 pub struct PdClient {
-  channel: GrpcChannel,
+  channel: RefCell<Rc<GrpcChannel>>,
+  tso_stream: RefCell<Option<TsoStream>>,
+  endpoint_li: Vec<String>,
   cluster_id: u64,
-  leader_addr: String,
+  leader_addr: RefCell<String>,
   caller_id: String,
 }
 
 impl PdClient {
   /// Connects to one PD member and discovers the current leader.
   pub async fn connect(addr: &str, cfg: H2Cfg) -> KvResult<Self> {
-    let (host, port) = split_addr(addr)?;
-    let channel = GrpcChannel::connect(host, port, cfg).await?;
+    Self::connect_li(vec![addr.to_owned()], cfg).await
+  }
+
+  /// Connects to the first reachable member of `addr_li` and follows the leader.
+  pub async fn connect_li(addr_li: Vec<String>, cfg: H2Cfg) -> KvResult<Self> {
+    if addr_li.is_empty() {
+      return Err(KvError::RegionError("pd endpoint list is empty"));
+    }
+    let mut last_error = None;
+    for addr in &addr_li {
+      match Self::open_member(addr, &addr_li, cfg).await {
+        Ok(client) => return Ok(client),
+        Err(error) => last_error = Some(error),
+      }
+    }
+    Err(last_error.unwrap_or(KvError::RegionError("no reachable pd endpoint")))
+  }
+
+  /// Opens one member, then reconnects to the reported leader when possible.
+  async fn open_member(addr: &str, endpoint_li: &[String], cfg: H2Cfg) -> KvResult<Self> {
+    let channel = connect_channel(addr, cfg).await?;
     let req = pdpb::GetMembersRequest {
       header: Some(request_header(0, "anydb")),
     };
@@ -224,10 +306,21 @@ impl PdClient {
       .as_ref()
       .and_then(|leader| leader.client_url_li.first())
       .map_or_else(|| addr.to_owned(), String::clone);
+    let channel = match connect_channel(&leader_url(&leader_addr), cfg).await {
+      Ok(leader_channel) if leader_url(&leader_addr) != canonical_addr(addr) => {
+        Rc::new(leader_channel)
+      }
+      Ok(_) => Rc::new(channel),
+      // A leader that just moved can be transiently unreachable; the follower
+      // channel still serves the next request and the redirect is retried.
+      Err(_) => Rc::new(channel),
+    };
     Ok(Self {
-      channel,
+      channel: RefCell::new(channel),
+      tso_stream: RefCell::new(None),
+      endpoint_li: endpoint_li.to_vec(),
       cluster_id,
-      leader_addr,
+      leader_addr: RefCell::new(leader_addr),
       caller_id: String::from("anydb"),
     })
   }
@@ -235,17 +328,24 @@ impl PdClient {
   /// Wraps an already connected PD channel.
   pub fn with_channel(channel: GrpcChannel, cluster_id: u64, leader_addr: String) -> Self {
     Self {
-      channel,
+      channel: RefCell::new(Rc::new(channel)),
+      tso_stream: RefCell::new(None),
+      endpoint_li: vec![leader_addr.clone()],
       cluster_id,
-      leader_addr,
+      leader_addr: RefCell::new(leader_addr),
       caller_id: String::from("anydb"),
     }
+  }
+
+  /// Current channel snapshot; callers never hold the cell across an await.
+  fn channel(&self) -> Rc<GrpcChannel> {
+    Rc::clone(&self.channel.borrow())
   }
 
   /// HTTP/2 configuration of the PD channel.
   #[inline]
   pub fn h2_cfg(&self) -> H2Cfg {
-    self.channel.cfg()
+    self.channel().cfg()
   }
 
   /// Cluster identifier reported by PD.
@@ -256,8 +356,56 @@ impl PdClient {
 
   /// Address of the current PD leader.
   #[inline]
-  pub fn leader_addr(&self) -> &str {
-    &self.leader_addr
+  pub fn leader_addr(&self) -> String {
+    self.leader_addr.borrow().clone()
+  }
+
+  /// Re-discovers the leader and reconnects the channel after a failure.
+  async fn follow_leader(&self) -> KvResult<()> {
+    let req = pdpb::GetMembersRequest {
+      header: Some(request_header(self.cluster_id, &self.caller_id)),
+    };
+    let resp: pdpb::GetMembersResponse = self
+      .channel()
+      .unary(
+        path::pd::GET_MEMBERS,
+        &req,
+        TimeoutBudget::empty(),
+        Instant::now(),
+      )
+      .await?;
+    let Some(leader) = resp.leader.as_ref() else {
+      return Err(KvError::RegionError("pd reported no leader"));
+    };
+    let leader_addr = leader
+      .client_url_li
+      .first()
+      .cloned()
+      .ok_or(KvError::RegionError("pd leader has no client url"))?;
+    *self.leader_addr.borrow_mut() = leader_addr.clone();
+    let cfg = self.h2_cfg();
+    let mut channel = None;
+    if let Ok(opened) = connect_channel(&leader_url(&leader_addr), cfg).await {
+      channel = Some(Rc::new(opened));
+    } else {
+      // Fall back to every configured endpoint; a stale leader URL must not
+      // strand the client when another member still answers.
+      for endpoint in &self.endpoint_li {
+        if let Ok(opened) = connect_channel(endpoint, cfg).await {
+          channel = Some(Rc::new(opened));
+          break;
+        }
+      }
+    }
+    match channel {
+      Some(channel) => {
+        *self.channel.borrow_mut() = channel;
+        Ok(())
+      }
+      None => Err(KvError::RegionError(
+        "pd failover has no reachable endpoint",
+      )),
+    }
   }
 
   /// Loads one keyspace by name.
@@ -267,7 +415,7 @@ impl PdClient {
       name: name.to_owned(),
     };
     let resp: keyspacepb::LoadKeyspaceResponse = self
-      .channel
+      .channel()
       .unary(
         path::keyspace::LOAD_KEYSPACE,
         &req,
@@ -297,7 +445,39 @@ impl PdClient {
       contain_all_key_range: false,
     };
     let resp: pdpb::BatchScanRegionsResponse = self
-      .channel
+      .channel()
+      .unary(
+        path::pd::BATCH_SCAN_REGIONS,
+        &req,
+        TimeoutBudget::empty(),
+        Instant::now(),
+      )
+      .await?;
+    check_header(resp.header.as_ref())?;
+    Ok(resp.region_li)
+  }
+
+  /// Scans every region covering `range_li` in one round trip.
+  pub async fn batch_scan_regions(
+    &self,
+    range_li: &[DestroyRangePair],
+    limit: i32,
+  ) -> KvResult<Vec<pdpb::PdRegion>> {
+    let req = pdpb::BatchScanRegionsRequest {
+      header: Some(request_header(self.cluster_id, &self.caller_id)),
+      need_buckets: true,
+      range_li: range_li
+        .iter()
+        .map(|(start, end)| pdpb::PdKeyRange {
+          start_key: start.clone(),
+          end_key: end.clone(),
+        })
+        .collect(),
+      limit,
+      contain_all_key_range: false,
+    };
+    let resp: pdpb::BatchScanRegionsResponse = self
+      .channel()
       .unary(
         path::pd::BATCH_SCAN_REGIONS,
         &req,
@@ -317,7 +497,7 @@ impl PdClient {
       need_buckets: true,
     };
     let resp: pdpb::GetRegionResponse = self
-      .channel
+      .channel()
       .unary(
         path::pd::GET_REGION,
         &req,
@@ -342,7 +522,7 @@ impl PdClient {
       store_id,
     };
     let resp: pdpb::GetStoreResponse = self
-      .channel
+      .channel()
       .unary(
         path::pd::GET_STORE,
         &req,
@@ -361,7 +541,7 @@ impl PdClient {
       exclude_tombstone_stores: true,
     };
     let resp: pdpb::GetAllStoresResponse = self
-      .channel
+      .channel()
       .unary(
         path::pd::GET_ALL_STORES,
         &req,
@@ -379,7 +559,7 @@ impl PdClient {
       .map_err(|_| KvError::RegionError("pd keyspace name encoding failed"))?;
     let body = format!("{{\"name\":{encoded}}}");
     let status = post_json(
-      &self.http_base(),
+      &self.http_base()?,
       "/pd/api/v2/keyspaces",
       &body,
       TimeoutBudget::empty(),
@@ -392,38 +572,66 @@ impl PdClient {
   }
 
   /// Plain-HTTP base URL derived from the leader client URL.
-  fn http_base(&self) -> String {
-    let host = self
-      .leader_addr
+  fn http_base(&self) -> KvResult<String> {
+    let leader_addr = self.leader_addr();
+    let rest = leader_addr
       .strip_prefix("http://")
-      .unwrap_or(&self.leader_addr);
-    format!("http://{}", host.trim_end_matches('/'))
+      .ok_or(KvError::RegionError("pd http url must use http://"))?;
+    Ok(format!("http://{}", rest.trim_end_matches('/')))
   }
 
-  /// Allocates one TSO batch over the bidirectional stream.
+  /// Allocates one TSO batch over the persistent bidirectional stream.
   pub async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
-    let (sender, mut receiver) = self.channel.bidi_stream(path::pd::TSO, &[])?;
+    if count == 0 {
+      return Err(KvError::RegionError("pd tso batch count is zero"));
+    }
     let req = pdpb::TsoRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
       count,
       dc_location: String::new(),
     };
-    sender.send_msg(&req).await?;
-    sender.close_send().await?;
-    let resp: pdpb::TsoResponse = receiver.recv_msg().await?;
-    check_header(resp.header.as_ref())?;
-    let ts = resp
-      .timestamp
-      .ok_or(KvError::RegionError("pd tso response missing timestamp"))?;
-    let physical = u64::try_from(ts.physical)
-      .map_err(|_| KvError::RegionError("pd tso returned negative physical timestamp"))?;
-    let logical_end = u64::try_from(ts.logical)
-      .map_err(|_| KvError::RegionError("pd tso returned negative logical timestamp"))?;
-    Ok(TsoAlloc {
-      physical,
-      logical_end,
-      suffix_bits: ts.suffix_bits,
-    })
+    let mut stream = self.tso_stream.borrow_mut().take();
+    let mut attempt = 0_u32;
+    loop {
+      if stream.is_none() {
+        let (sender, receiver) = self.channel().bidi_stream(path::pd::TSO, &[])?;
+        stream = Some(TsoStream { sender, receiver });
+      }
+      let Some(active) = stream.as_mut() else {
+        return Err(KvError::RegionError("pd tso stream is unavailable"));
+      };
+      if let Err(error) = active.sender.send_msg(&req).await {
+        stream = None;
+        if attempt == 0 {
+          attempt = 1;
+          self.follow_leader().await?;
+          continue;
+        }
+        return Err(error.into());
+      }
+      match active.receiver.recv_msg::<pdpb::TsoResponse>().await {
+        Ok(resp) => {
+          check_header(resp.header.as_ref())?;
+          if resp.count != count {
+            return Err(KvError::RegionError("pd tso returned a short batch"));
+          }
+          let ts = resp
+            .timestamp
+            .ok_or(KvError::RegionError("pd tso response missing timestamp"))?;
+          *self.tso_stream.borrow_mut() = stream;
+          return ts_alloc(&ts);
+        }
+        Err(error) => {
+          stream = None;
+          if attempt == 0 {
+            attempt = 1;
+            self.follow_leader().await?;
+            continue;
+          }
+          return Err(error.into());
+        }
+      }
+    }
   }
 }
 
@@ -444,74 +652,148 @@ impl TsoSource for PdClient {
 }
 
 impl GcPd for PdClient {
-  async fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> KvResult<u64> {
-    let req = pdpb::GetGcSafePointV2Request {
+  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
+    let req = pdpb::GetGcStateRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
-      keyspace_id,
+      keyspace_scope: Some(pdpb::KeyspaceScope { keyspace_id }),
     };
-    let resp: pdpb::GetGcSafePointV2Response = self
-      .channel
+    let resp: pdpb::GetGcStateResponse = self
+      .channel()
       .unary(
-        path::pd::GET_GC_SAFE_POINT_V2,
+        path::pd::GET_GC_STATE,
         &req,
         TimeoutBudget::empty(),
         Instant::now(),
       )
       .await?;
     check_header(resp.header.as_ref())?;
-    Ok(resp.safe_point)
+    let state = resp
+      .gc_state
+      .ok_or(KvError::RegionError("pd gc state is missing"))?;
+    Ok(gc_state_of(&state))
   }
 
-  async fn update_gc_safe_point_v2(&self, keyspace_id: u32, safe_point: u64) -> KvResult<u64> {
-    let req = pdpb::UpdateGcSafePointV2Request {
-      header: Some(request_header(self.cluster_id, &self.caller_id)),
-      keyspace_id,
-      safe_point,
-    };
-    let resp: pdpb::UpdateGcSafePointV2Response = self
-      .channel
-      .unary(
-        path::pd::UPDATE_GC_SAFE_POINT_V2,
-        &req,
-        TimeoutBudget::empty(),
-        Instant::now(),
-      )
-      .await?;
-    check_header(resp.header.as_ref())?;
-    Ok(resp.new_safe_point)
-  }
-
-  async fn update_service_safe_point_v2(
+  async fn advance_txn_safe_point(
     &self,
     keyspace_id: u32,
-    service_id: &[u8],
-    safe_point: u64,
-    ttl: i64,
-  ) -> KvResult<u64> {
-    if !GcCoordinator::validate_service_id(keyspace_id, service_id) {
-      return Err(KvError::InvalidKeyspace(
-        "service safe point id is not namespaced by keyspace",
-      ));
-    }
-    let req = pdpb::UpdateServiceSafePointV2Request {
+    target: u64,
+  ) -> KvResult<TxnSafePointAdvance> {
+    let req = pdpb::AdvanceTxnSafePointRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
-      keyspace_id,
-      service_id: service_id.to_vec(),
-      safe_point,
-      ttl,
+      keyspace_scope: Some(pdpb::KeyspaceScope { keyspace_id }),
+      target,
     };
-    let resp: pdpb::UpdateServiceSafePointV2Response = self
-      .channel
+    let resp: pdpb::AdvanceTxnSafePointResponse = self
+      .channel()
       .unary(
-        path::pd::UPDATE_SERVICE_SAFE_POINT_V2,
+        path::pd::ADVANCE_TXN_SAFE_POINT,
         &req,
         TimeoutBudget::empty(),
         Instant::now(),
       )
       .await?;
     check_header(resp.header.as_ref())?;
-    Ok(resp.min_safe_point)
+    Ok(TxnSafePointAdvance {
+      old_txn_safe_point: resp.old_txn_safe_point,
+      new_txn_safe_point: resp.new_txn_safe_point,
+      blocker_description: resp.blocker_description,
+    })
   }
+
+  async fn set_gc_barrier(
+    &self,
+    keyspace_id: u32,
+    barrier_id: &str,
+    barrier_ts: u64,
+    ttl_second: i64,
+  ) -> KvResult<GcBarrier> {
+    if !GcCoordinator::validate_service_id(keyspace_id, barrier_id) {
+      return Err(KvError::InvalidKeyspace(
+        "gc barrier id is not namespaced by keyspace",
+      ));
+    }
+    let req = pdpb::SetGcBarrierRequest {
+      header: Some(request_header(self.cluster_id, &self.caller_id)),
+      keyspace_scope: Some(pdpb::KeyspaceScope { keyspace_id }),
+      barrier_id: barrier_id.to_owned(),
+      barrier_ts,
+      ttl_second,
+    };
+    let resp: pdpb::SetGcBarrierResponse = self
+      .channel()
+      .unary(
+        path::pd::SET_GC_BARRIER,
+        &req,
+        TimeoutBudget::empty(),
+        Instant::now(),
+      )
+      .await?;
+    check_header(resp.header.as_ref())?;
+    resp
+      .new_barrier_info
+      .as_ref()
+      .map(barrier_of)
+      .ok_or(KvError::RegionError(
+        "pd set gc barrier returned no barrier",
+      ))
+  }
+
+  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<GcBarrier> {
+    let req = pdpb::DeleteGcBarrierRequest {
+      header: Some(request_header(self.cluster_id, &self.caller_id)),
+      keyspace_scope: Some(pdpb::KeyspaceScope { keyspace_id }),
+      barrier_id: barrier_id.to_owned(),
+    };
+    let resp: pdpb::DeleteGcBarrierResponse = self
+      .channel()
+      .unary(
+        path::pd::DELETE_GC_BARRIER,
+        &req,
+        TimeoutBudget::empty(),
+        Instant::now(),
+      )
+      .await?;
+    check_header(resp.header.as_ref())?;
+    resp
+      .deleted_barrier_info
+      .as_ref()
+      .map(barrier_of)
+      .ok_or(KvError::RegionError(
+        "pd delete gc barrier returned no barrier",
+      ))
+  }
+}
+
+/// Converts one wire GC state into the client view.
+fn gc_state_of(state: &pdpb::GcState) -> GcState {
+  GcState {
+    is_keyspace_level_gc: state.is_keyspace_level_gc,
+    txn_safe_point: state.txn_safe_point,
+    gc_safe_point: state.gc_safe_point,
+    barrier_li: state.gc_barrier_li.iter().map(barrier_of).collect(),
+  }
+}
+
+/// Converts one wire barrier into the client view.
+fn barrier_of(barrier: &pdpb::GcBarrierInfo) -> GcBarrier {
+  GcBarrier {
+    barrier_id: barrier.barrier_id.clone(),
+    barrier_ts: barrier.barrier_ts,
+    ttl_second: barrier.ttl_second,
+  }
+}
+
+/// Converts one wire timestamp into a TSO allocation.
+fn ts_alloc(ts: &pdpb::Timestamp) -> KvResult<TsoAlloc> {
+  let physical = u64::try_from(ts.physical)
+    .map_err(|_| KvError::RegionError("pd tso returned negative physical timestamp"))?;
+  let logical_end = u64::try_from(ts.logical)
+    .map_err(|_| KvError::RegionError("pd tso returned negative logical timestamp"))?;
+  Ok(TsoAlloc {
+    physical,
+    logical_end,
+    suffix_bits: ts.suffix_bits,
+  })
 }
 
 /// Rejects a PD response that carries a non-`Ok` status.
@@ -536,6 +818,30 @@ fn request_header(cluster_id: u64, caller_id: &str) -> pdpb::RequestHeader {
   }
 }
 
+/// Strips the scheme of one client URL, rejecting an unsupported scheme.
+fn leader_url(url: &str) -> String {
+  url
+    .strip_prefix("http://")
+    .or_else(|| url.strip_prefix("https://"))
+    .unwrap_or(url)
+    .trim_end_matches('/')
+    .to_owned()
+}
+
+/// Canonical `host:port` form of one endpoint.
+fn canonical_addr(addr: &str) -> String {
+  leader_url(addr)
+}
+
+/// Connects to one `host:port`, tolerating a client URL with a scheme.
+async fn connect_channel(addr: &str, cfg: H2Cfg) -> KvResult<GrpcChannel> {
+  let addr = leader_url(addr);
+  let (host, port) = split_addr(&addr)?;
+  GrpcChannel::connect(host, port, cfg)
+    .await
+    .map_err(Into::into)
+}
+
 /// Splits `host:port` into its two parts.
 fn split_addr(addr: &str) -> KvResult<(&str, u16)> {
   let (host, port) = addr
@@ -547,23 +853,49 @@ fn split_addr(addr: &str) -> KvResult<(&str, u16)> {
   Ok((host, port))
 }
 
+/// Number of scheduler yields used to coalesce one TSO batch.
+const COALESCE_YIELD_CNT: u32 = 64;
+
 /// State shared by every clone of one [`TsoBatcher`].
 struct BatchState<S> {
   source: S,
   pending: RefCell<Vec<oneshot::Sender<KvResult<u64>>>>,
-  scheduled: Cell<bool>,
+  in_flight: Cell<bool>,
   last: Cell<u64>,
 }
 
 impl<S: TsoSource> BatchState<S> {
-  /// Drains the pending waiters into one PD request.
-  async fn flush(&self) {
-    let waiter_li = take(&mut *self.pending.borrow_mut());
-    self.scheduled.set(false);
-    let count = u32::try_from(waiter_li.len()).unwrap_or(u32::MAX);
-    if count == 0 {
-      return;
+  /// Drains every pending waiter, one strictly ordered batch at a time.
+  async fn drain(&self) {
+    // Yield once so siblings already scheduled on this core enqueue before the
+    // first batch is taken; this replaces the old fixed 1 ms latency floor
+    // without giving up coalescing.
+    yield_now().await;
+    loop {
+      let mut waiter_li = take(&mut *self.pending.borrow_mut());
+      if waiter_li.is_empty() {
+        self.in_flight.set(false);
+        // Close the race between the empty check and clearing `in_flight`.
+        if self.pending.borrow().is_empty() || self.in_flight.replace(true) {
+          return;
+        }
+        continue;
+      }
+      // Collect callers that become runnable during the same micro-turn. A
+      // bounded number of yields replaces the old fixed 1 ms window without
+      // adding wall-clock latency or letting continuous load starve a flush.
+      for _ in 0..COALESCE_YIELD_CNT {
+        yield_now().await;
+        let more = take(&mut *self.pending.borrow_mut());
+        waiter_li.extend(more);
+      }
+      self.flush(waiter_li).await;
     }
+  }
+
+  /// Drains the pending waiters into one PD request.
+  async fn flush(&self, waiter_li: Vec<oneshot::Sender<KvResult<u64>>>) {
+    let count = u32::try_from(waiter_li.len()).unwrap_or(u32::MAX);
     match self.source.tso_batch(count).await {
       Ok(alloc) => {
         let Some(step) = 1u64.checked_shl(alloc.suffix_bits) else {
@@ -621,7 +953,7 @@ impl<S: TsoSource + 'static> TsoBatcher<S> {
       state: Rc::new(BatchState {
         source,
         pending: RefCell::new(Vec::new()),
-        scheduled: Cell::new(false),
+        in_flight: Cell::new(false),
         last: Cell::new(0),
       }),
     }
@@ -631,12 +963,17 @@ impl<S: TsoSource + 'static> TsoBatcher<S> {
   pub async fn tso(&self) -> KvResult<u64> {
     let (tx, rx) = oneshot::channel();
     self.state.pending.borrow_mut().push(tx);
-    if !self.state.scheduled.replace(true) {
+    if !self.state.in_flight.replace(true) {
       let state = Rc::clone(&self.state);
-      let _task = spawn_local_in(OLTP_GROUP, async move {
-        sleep(Duration::from_millis(1)).await;
-        state.flush().await;
-      });
+      if try_spawn_local_in(OLTP_GROUP, async move {
+        state.drain().await;
+      })
+      .is_err()
+      {
+        // No local executor: drain on the calling task so a timestamp is never
+        // left waiting for a task that cannot run.
+        self.state.drain().await;
+      }
     }
     match rx.await {
       Ok(result) => result,

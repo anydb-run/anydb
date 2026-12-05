@@ -28,7 +28,7 @@ fn accumulates_scan_and_write_counters() {
   assert_eq!(usage.tikv_cpu_ns, 1_700);
   assert_eq!(usage.processed_key_cnt, 11);
   assert_eq!(usage.processed_byte_cnt, 512);
-  usage.add_write_bytes(64);
+  usage.add_write_byte(64);
   assert_eq!(usage.write_byte_cnt, 64);
   assert!(!usage.is_zero());
 }
@@ -71,15 +71,15 @@ fn saturating_add_never_wraps() {
 fn internal_write_sources_are_not_billed() {
   for source in ["internal_ddl", "internal_catalog", "internal_gc"] {
     let mut usage = RpcUsage::default();
-    usage.add_billed_write_bytes(Some(source), 4096);
+    usage.add_billed_write_byte(Some(source), 4096);
     assert_eq!(
       usage.write_byte_cnt, 0,
       "{source} must not bill write bytes"
     );
   }
   let mut usage = RpcUsage::default();
-  usage.add_billed_write_bytes(Some("external"), 128);
+  usage.add_billed_write_byte(Some("external"), 128);
   assert_eq!(usage.write_byte_cnt, 128);
-  usage.add_billed_write_bytes(None, 64);
+  usage.add_billed_write_byte(None, 64);
   assert_eq!(usage.write_byte_cnt, 192);
 }

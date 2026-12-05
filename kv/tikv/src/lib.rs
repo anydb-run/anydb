@@ -24,7 +24,6 @@ mod transport;
 mod txn;
 mod usage;
 
-pub use anydb_kv_proto::kvrpcpb::Assertion;
 pub use backend::{
   BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
   CommitReq, CommitResp, CoprReq, CoprTask, DestroyReq, FlushReq, ForceLockResult, GetReq,
@@ -49,13 +48,15 @@ pub use keyspace::{
   resolve_keyspace_layout, table_key, unsafe_destroy_range,
 };
 pub use lock::{
-  LockResolver, MAX_LOCK_BACKOFF, RESOLVE_LOCK_LITE_MAX_TXN_SIZE, ResolveOutcome, ResolvedLockCache,
+  LockResolver, MAX_LOCK_BACKOFF, RESOLVE_LOCK_LITE_MAX_TXN_SIZE, RESOLVED_LOCK_CACHE_CAP,
+  ResolveOutcome, ResolvedLockCache,
 };
 pub use mock::{
   MockChange, MockCluster, MockCommit, MockCoprCall, MockLock, MockRegion, MockTiKvClient,
 };
 pub use pd::{
-  DestroyRangePair, GcCoordinator, GcPd, PdClient, SafePointV2, TsoAlloc, TsoBatcher, TsoSource,
+  DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcPd, GcState, PdClient, TsoAlloc,
+  TsoBatcher, TsoSource, TxnSafePointAdvance,
 };
 pub use real::{
   AttemptUsage, RegionAttemptError, TiKvClient, carry_copr_route, combined_min_commit_ts,

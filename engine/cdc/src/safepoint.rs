@@ -1,6 +1,6 @@
-//! PD `ServiceSafePointV2` registration shared by every CDC consumer.
+//! PD 9 GC barrier registration shared by every CDC consumer.
 //!
-//! A service identifier is namespaced by keyspace and engine:
+//! A barrier identifier is namespaced by keyspace and engine:
 //! `anydb_ks{keyspace_id}_{engine}_slot_{slot}`. Two keyspaces of one PD
 //! cluster, or two engines of one keyspace, can therefore never overwrite each
 //! other's protected timestamp. An inbound replica and an outbound publisher use
@@ -11,31 +11,31 @@ use anydb_kv::{GcPd, KeyspaceCodec};
 
 use crate::{Error, Result};
 
-/// Default PD service safe-point lease in seconds.
+/// Default PD GC barrier lease in seconds.
 pub const SAFE_POINT_TTL_S: i64 = 60;
 
-/// Builds the standard CDC service identifier of one keyspace slot.
+/// Builds the standard CDC barrier identifier of one keyspace slot.
 #[must_use]
-pub fn service_id(keyspace_id: u32, engine: EngineKind, slot: u16) -> Vec<u8> {
+pub fn service_id(keyspace_id: u32, engine: EngineKind, slot: u16) -> String {
   service_id_wide(keyspace_id, engine, u64::from(slot))
 }
 
-/// Builds the standard CDC service identifier of a wide (64-bit) slot key.
+/// Builds the standard CDC barrier identifier of a wide (64-bit) slot key.
 ///
 /// PostgreSQL slot identities are 64-bit hashes, so they cannot share the
 /// 16-bit slot field the other engines use without risking a collision.
 #[must_use]
-pub fn service_id_wide(keyspace_id: u32, engine: EngineKind, slot: u64) -> Vec<u8> {
-  format!("anydb_ks{keyspace_id}_{engine}_slot_{slot}").into_bytes()
+pub fn service_id_wide(keyspace_id: u32, engine: EngineKind, slot: u64) -> String {
+  format!("anydb_ks{keyspace_id}_{engine}_slot_{slot}")
 }
 
-/// One registered PD service safe point.
+/// One registered PD GC barrier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafePointRegistration {
   keyspace_id: u32,
   engine: EngineKind,
   slot: u16,
-  service_id: Vec<u8>,
+  service_id: String,
 }
 
 impl SafePointRegistration {
@@ -68,17 +68,17 @@ impl SafePointRegistration {
     self.slot
   }
 
-  /// PD service identifier.
+  /// PD barrier identifier.
   #[inline]
-  pub fn service_id(&self) -> &[u8] {
+  pub fn service_id(&self) -> &str {
     &self.service_id
   }
 
   /// Whether `service_id` belongs to `keyspace_id`.
   #[must_use]
-  pub fn is_namespaced(keyspace_id: u32, service_id: &[u8]) -> bool {
+  pub fn is_namespaced(keyspace_id: u32, service_id: &str) -> bool {
     let prefix = format!("anydb_ks{keyspace_id}_");
-    service_id.starts_with(prefix.as_bytes())
+    service_id.starts_with(prefix.as_str())
   }
 
   /// Validates that the stored identifier carries this keyspace namespace.
@@ -94,9 +94,9 @@ impl SafePointRegistration {
     }
   }
 
-  /// Registers or renews the safe point at `safe_point`.
+  /// Installs or renews the GC barrier at `safe_point`.
   ///
-  /// Returns the minimum safe point currently registered for the keyspace.
+  /// Returns the minimum barrier timestamp currently installed on the keyspace.
   ///
   /// # Errors
   ///
@@ -106,13 +106,13 @@ impl SafePointRegistration {
     if ttl_s <= 0 {
       return Err(Error::InvalidSafePointTtl);
     }
-    let point = pd
-      .update_service_safe_point_v2(self.keyspace_id, &self.service_id, safe_point.get(), ttl_s)
+    pd.set_gc_barrier(self.keyspace_id, &self.service_id, safe_point.get(), ttl_s)
       .await?;
-    Ok(Tso::new(point))
+    let state = pd.get_gc_state(self.keyspace_id).await?;
+    Ok(Tso::new(state.barrier_floor()))
   }
 
-  /// Renews the safe point with the default lease.
+  /// Renews the barrier with the default lease.
   ///
   /// # Errors
   ///
@@ -121,17 +121,17 @@ impl SafePointRegistration {
     self.arm(pd, safe_point, SAFE_POINT_TTL_S).await
   }
 
-  /// Removes the registration by publishing a negative lease.
+  /// Removes the registration.
   ///
-  /// Returns the minimum safe point left on the keyspace.
+  /// Returns the minimum barrier timestamp left on the keyspace.
   ///
   /// # Errors
   ///
   /// Forwards the PD request failure.
   pub async fn release<P: GcPd>(&self, pd: &P) -> Result<Tso> {
-    let point = pd
-      .update_service_safe_point_v2(self.keyspace_id, &self.service_id, 0, -1)
+    pd.delete_gc_barrier(self.keyspace_id, &self.service_id)
       .await?;
-    Ok(Tso::new(point))
+    let state = pd.get_gc_state(self.keyspace_id).await?;
+    Ok(Tso::new(state.barrier_floor()))
   }
 }
