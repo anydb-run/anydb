@@ -13,6 +13,15 @@ use crate::error::{Error, Result};
 /// Preferred row count of one output batch.
 pub const DEFAULT_CHUNK_ROW_CNT: usize = 1024;
 
+/// Rejects a blocking operator whose materialized state exceeds `work_mem`.
+pub fn ensure_work_mem(used_byte: usize, limit_byte: usize) -> Result<()> {
+  if used_byte > limit_byte {
+    Err(Error::WorkMemExceeded)
+  } else {
+    Ok(())
+  }
+}
+
 /// One materialized row.
 pub type DataRow = Vec<OwnedDatum>;
 

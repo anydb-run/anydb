@@ -163,6 +163,10 @@ pub enum Error {
   #[error("{0}")]
   InvalidArgument(&'static str),
 
+  /// A `NOT NULL` input such as a `jsonb_object_agg` key was NULL (`22004`).
+  #[error("{0}")]
+  NullValueNotAllowed(&'static str),
+
   /// Negative window frame preceding/following offset (`22013`).
   #[error("{0}")]
   InvalidWindowFrame(&'static str),
@@ -181,6 +185,15 @@ impl Error {
       Self::Store(err) => err.sqlstate(),
       Self::Kv(err) => match err {
         KvError::Timeout(kind) => kind.sqlstate(),
+        KvError::Conflict
+        | KvError::KeyLocked(_)
+        | KvError::CommitTsExpired
+        | KvError::TxnNotFound
+        | KvError::TxnLockNotFound
+        | KvError::PrimaryMismatch => anydb_base::SQLSTATE_SERIALIZATION_FAILURE,
+        KvError::Deadlock => anydb_base::SQLSTATE_DEADLOCK_DETECTED,
+        KvError::Base(err) => err.sqlstate(),
+        KvError::Grpc(_) => anydb_base::SQLSTATE_IO_ERROR,
         _ => anydb_base::SQLSTATE_DATA_EXCEPTION,
       },
       Self::Expr(err) => err.sqlstate(),
@@ -204,6 +217,7 @@ impl Error {
       Self::InvalidLimit(_) => "2201W",
       Self::InvalidOffset(_) => "2201X",
       Self::InvalidArgument(_) => "22014",
+      Self::NullValueNotAllowed(_) => "22004",
       Self::InvalidWindowFrame(_) => "22013",
       Self::AdvisoryLockWait => anydb_base::SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::PolicyViolation => anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -213,7 +227,7 @@ impl Error {
       Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
       Self::UnresolvedSlot(_) => SQLSTATE_UNDEFINED_COLUMN,
       Self::RowWidth => anydb_base::SQLSTATE_DATATYPE_MISMATCH,
-      Self::Diag(diag) => Box::leak(String::from(diag.sqlstate).into_boxed_str()),
+      Self::Diag(diag) => diag.sqlstate,
     }
   }
 

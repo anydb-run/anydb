@@ -1,0 +1,657 @@
+impl TableScanExec {
+  /// Creates a table scan over one [`TableStore`].
+  pub fn new(
+    store: TableStore,
+    txn: Rc<Mutex<SqlTxn>>,
+    projection: Vec<ColId>,
+    out_ty: Vec<SqlType>,
+  ) -> Self {
+    Self {
+      store_li: vec![store],
+      store_idx: 0,
+      parent_meta: None,
+      txn,
+      projection,
+      decode_slot_li: None,
+      filter_slot_li: Vec::new(),
+      out_ty,
+      sys_col_li: Vec::new(),
+      residual: None,
+      lock: None,
+      start: None,
+      stop: None,
+      range_li: Vec::new(),
+      range_idx: 0,
+      reverse: false,
+      limit: UNBOUNDED_SCAN_LIMIT,
+      emitted: 0,
+      pending: VecDeque::new(),
+      page_cursor: None,
+      done: false,
+    }
+  }
+
+  /// Limits column decoding to the referenced output slot indices while keeping
+  /// the full [`Self::out_ty`] row width (unreferenced slots stay `NULL`).
+  pub fn with_decode_slot_li(mut self, slot_li: Vec<usize>) -> Self {
+    self.decode_slot_li = Some(slot_li);
+    self
+  }
+
+  /// Supplies residual-filter projection slots so [`Self`] can decode filter columns
+  /// before materializing remaining projected columns on surviving rows.
+  pub fn with_filter_slot_li(mut self, slot_li: Vec<usize>) -> Self {
+    self.filter_slot_li = slot_li;
+    self
+  }
+
+  /// Requests `FOR UPDATE` / `FOR SHARE` style pessimistic row locks.
+  pub fn with_lock(mut self, strength: LockStrength, policy: LockWait) -> Self {
+    self.lock = Some((strength, policy));
+    self
+  }
+
+  /// Replaces the scanned stores (used for declarative partitioned tables).
+  pub fn with_store_li(mut self, store_li: Vec<TableStore>) -> Self {
+    self.store_li = store_li;
+    self.store_idx = 0;
+    self
+  }
+
+  /// Attaches the parent table schema so child partitions with differing `ColId`s align cleanly.
+  pub fn with_parent_meta(mut self, parent: TableMeta) -> Self {
+    self.parent_meta = Some(parent);
+    self
+  }
+
+  /// Appends implicit PostgreSQL system columns after the user projection.
+  pub fn with_sys_col_li(mut self, sys_col_li: Vec<SystemColumn>) -> Self {
+    self.sys_col_li = sys_col_li;
+    self
+  }
+
+  /// Attaches a residual filter evaluated locally on each projected row.
+  pub fn with_residual(mut self, residual: Predicate) -> Self {
+    self.residual = Some(residual);
+    self
+  }
+
+  /// Clamps the scanned key range to `[start, stop)`.
+  pub fn with_bound(mut self, start: Vec<u8>, stop: Vec<u8>) -> Self {
+    self.start = Some(start);
+    self.stop = Some(stop);
+    self
+  }
+
+  /// Sets the inclusive lower handle boundary for this scan.
+  pub fn with_start(mut self, start: Vec<u8>) -> Self {
+    self.start = Some(start);
+    self
+  }
+
+  /// Sets the exclusive upper handle boundary for this scan.
+  pub fn with_stop(mut self, stop: Vec<u8>) -> Self {
+    self.stop = Some(stop);
+    self
+  }
+
+  /// Configures multiple disjoint or prefix handle ranges to scan sequentially.
+  pub fn with_range_li(mut self, range_li: TableRangeLi) -> Self {
+    self.range_li = range_li;
+    self.range_idx = 0;
+    self
+  }
+
+  /// Scans each range in descending handle order when `reverse` is true.
+  pub const fn with_reverse(mut self, reverse: bool) -> Self {
+    self.reverse = reverse;
+    self
+  }
+
+  /// Caps the total row count emitted by the scan; zero short-circuits.
+  pub fn with_limit(mut self, limit: u32) -> Self {
+    self.limit = limit;
+    self
+  }
+
+  /// Whether this is an unbounded forward scan over one base table without system columns.
+  pub fn is_plain_unbounded(&self) -> bool {
+    !self.reverse
+      && self.start.is_none()
+      && self.stop.is_none()
+      && self.range_li.is_empty()
+      && self.store_li.len() == 1
+      && self.parent_meta.is_none()
+      && self.sys_col_li.is_empty()
+      && self.limit == UNBOUNDED_SCAN_LIMIT
+  }
+
+  /// Whether this scan targets a single unpartitioned table eligible for PK lookup join.
+  pub fn is_pk_lookup_target(&self) -> bool {
+    self.store_li.len() == 1
+      && self.parent_meta.is_none()
+      && self.sys_col_li.is_empty()
+      && self.lock.is_none()
+      && self.start.is_none()
+      && self.stop.is_none()
+      && self.range_li.is_empty()
+      && self.limit == UNBOUNDED_SCAN_LIMIT
+  }
+
+  /// Base-table metadata when this scan targets a single unpartitioned table.
+  pub fn single_meta(&self) -> Option<&TableMeta> {
+    if self.store_li.len() == 1 && self.parent_meta.is_none() {
+      self.store_li.first().map(TableStore::meta)
+    } else {
+      None
+    }
+  }
+
+  /// Projected column identifiers of this scan.
+  pub fn projection(&self) -> &[ColId] {
+    &self.projection
+  }
+
+  /// Releases internal parts for batched primary-key lookup joins when eligible.
+  pub fn into_pk_lookup_part(self) -> Option<PlainScanPart> {
+    if !self.is_pk_lookup_target() {
+      return None;
+    }
+    let store = self.store_li.into_iter().next()?;
+    Some((store, self.txn, self.projection, self.residual, self.out_ty))
+  }
+
+  fn advance_cursor(&mut self) {
+    let range_cnt = self.range_li.len().max(1);
+    self.range_idx = self.range_idx.saturating_add(1);
+    self.page_cursor = None;
+    if self.range_idx >= range_cnt {
+      self.range_idx = 0;
+      self.store_idx = self.store_idx.saturating_add(1);
+    }
+    if self.store_idx >= self.store_li.len() {
+      self.done = true;
+    }
+  }
+
+  /// Advances the per-range resume cursor, or moves to the next range/store
+  /// once a page returned fewer rows than requested.
+  fn finish_page(
+    &mut self,
+    page_cnt: usize,
+    last_key: Option<Vec<u8>>,
+    scan_lim: u32,
+    hit_limit: bool,
+  ) {
+    if hit_limit {
+      self.done = true;
+      return;
+    }
+    if page_cnt < scan_lim as usize {
+      self.advance_cursor();
+      return;
+    }
+    let Some(last_key) = last_key else {
+      self.advance_cursor();
+      return;
+    };
+    // Scanned keys are physical `prefix || handle` keys, while the next bound
+    // is a handle that `row_span` prefixes again; strip the prefix first.
+    let Some(mut handle) = self
+      .store_li
+      .get(self.store_idx)
+      .and_then(|store| store.decode_row_handle(&last_key).ok())
+      .map(|handle| handle.encode_handle())
+    else {
+      self.advance_cursor();
+      return;
+    };
+    if !self.reverse {
+      handle.push(0);
+    }
+    self.page_cursor = Some(handle);
+  }
+
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
+    loop {
+      ctx.checkpoint().await?;
+      let remaining = self.pending.len();
+      if remaining >= DEFAULT_CHUNK_ROW_CNT || (remaining > 0 && self.done) {
+        let take_cnt = DEFAULT_CHUNK_ROW_CNT.min(remaining);
+        let row_li: Vec<DataRow> = self.pending.drain(..take_cnt).collect();
+        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?));
+      }
+      if self.done {
+        return Ok(None);
+      }
+      let Some(store) = self.store_li.get(self.store_idx) else {
+        self.done = true;
+        continue;
+      };
+      if self.limit == 0 {
+        self.done = true;
+        return Ok(None);
+      }
+      let remaining_lim = (self.limit as usize).saturating_sub(self.emitted);
+      if remaining_lim == 0 {
+        self.done = true;
+        continue;
+      }
+      let (base_start, base_stop) = if self.range_li.is_empty() {
+        (self.start.as_deref(), self.stop.as_deref())
+      } else if let Some((s, e)) = self.range_li.get(self.range_idx) {
+        (s.as_deref(), e.as_deref())
+      } else {
+        self.advance_cursor();
+        continue;
+      };
+      let mut cur_start = base_start.map(<[u8]>::to_vec);
+      let mut cur_stop = base_stop.map(<[u8]>::to_vec);
+      if let Some(cursor) = &self.page_cursor {
+        if self.reverse {
+          cur_stop = Some(match cur_stop {
+            Some(stop) if !stop.is_empty() => stop.min(cursor.clone()),
+            _ => cursor.clone(),
+          });
+        } else {
+          cur_start = Some(match cur_start {
+            Some(start) if cursor.as_slice() > start.as_slice() => cursor.clone(),
+            Some(start) => start,
+            None => cursor.clone(),
+          });
+        }
+      }
+      let cur_start = cur_start.as_deref();
+      let cur_stop = cur_stop.as_deref();
+      let scan_lim = u32::try_from(DEFAULT_CHUNK_ROW_CNT.min(remaining_lim)).unwrap_or(u32::MAX);
+      let oid = store.meta().pg_oid;
+      let user_len = self.projection.len();
+      let total_len = user_len.saturating_add(self.sys_col_li.len());
+      let same_schema = self
+        .parent_meta
+        .as_ref()
+        .is_none_or(|parent| store.meta().table_id == parent.table_id);
+      let effective_proj: Cow<'_, [ColId]> = if same_schema {
+        Cow::Borrowed(&self.projection)
+      } else {
+        let parent = self
+          .parent_meta
+          .as_ref()
+          .ok_or(Error::Invalid("missing parent metadata for partition"))?;
+        Cow::Owned(
+          self
+            .projection
+            .iter()
+            .map(|pid| {
+              parent
+                .column(*pid)
+                .and_then(|pcol| {
+                  store
+                    .meta()
+                    .column_li
+                    .iter()
+                    .find(|ccol| {
+                      !ccol.dropped
+                        && if D::COLUMN_CASE_SENSITIVE {
+                          ccol.name.as_str() == pcol.name.as_str()
+                        } else {
+                          ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str())
+                        }
+                    })
+                    .map(|ccol| ccol.col_id)
+                })
+                .unwrap_or(*pid)
+            })
+            .collect(),
+        )
+      };
+
+      if let Some((strength, policy)) = self.lock {
+        let (pair_li, start_ts, is_rc) = {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          let ts = txn.start_ts();
+          let rc = txn.isolation().is_read_committed();
+          let pair_li = ctx
+            .race(Box::pin(store.scan_raw_dir(
+              &mut txn,
+              (cur_start, cur_stop),
+              scan_lim,
+              self.reverse,
+            )))
+            .await?
+            .map_err(Error::Store)?;
+          (pair_li, ts, rc)
+        };
+        let decode_spec = LockedDecodeSpec {
+          store,
+          projection: &effective_proj,
+          sys_col_li: &self.sys_col_li,
+          residual: self.residual.as_ref(),
+          start_ts,
+        };
+        let page_cnt = pair_li.len();
+        let last_key = pair_li.last().map(|(key, _)| key.clone());
+        let mut hit_limit = false;
+        for (idx, (raw_key, raw_val)) in pair_li.into_iter().enumerate() {
+          let Some(mut row) = decode_and_filter_row(&decode_spec, &raw_val, idx, ctx)? else {
+            continue;
+          };
+          let fresh_opt = {
+            let mut txn = ctx.race(self.txn.lock()).await?;
+            ctx
+              .race(txn.get_for_update(&raw_key, strength, policy))
+              .await?
+              .map_err(Error::Store)?
+          };
+          let Some(fresh_raw) = fresh_opt else {
+            continue;
+          };
+          if is_rc {
+            let Some(fresh_row) = decode_and_filter_row(&decode_spec, &fresh_raw, idx, ctx)? else {
+              continue;
+            };
+            row = fresh_row;
+          }
+          self.emitted = self.emitted.saturating_add(1);
+          self.pending.push_back(row);
+          if self.emitted >= self.limit as usize {
+            hit_limit = true;
+            break;
+          }
+        }
+        self.finish_page(page_cnt, last_key, scan_lim, hit_limit);
+        continue;
+      }
+
+      // Two-phase selective late materialization: evaluate `residual` using only
+      // filter-referenced slots before decoding the remaining projected columns.
+      if same_schema
+        && self.sys_col_li.is_empty()
+        && !self.filter_slot_li.is_empty()
+        && let Some(residual) = &self.residual
+      {
+        let rest_slot_li: Vec<usize> = match &self.decode_slot_li {
+          Some(active) => active
+            .iter()
+            .copied()
+            .filter(|slot| !self.filter_slot_li.contains(slot))
+            .collect(),
+          None => (0..user_len)
+            .filter(|slot| !self.filter_slot_li.contains(slot))
+            .collect(),
+        };
+        if !rest_slot_li.is_empty() {
+          let pair_li = {
+            let mut txn = ctx.race(self.txn.lock()).await?;
+            ctx
+              .race(Box::pin(store.scan_raw_dir(
+                &mut txn,
+                (cur_start, cur_stop),
+                scan_lim,
+                self.reverse,
+              )))
+              .await?
+              .map_err(Error::Store)?
+          };
+          let page_cnt = pair_li.len();
+          let last_key = pair_li.last().map(|(key, _)| key.clone());
+          let mut hit_li = Vec::with_capacity(pair_li.len().min(remaining_lim));
+          for (_, raw) in pair_li {
+            let prepared = store.prepare_row(&raw).map_err(Error::Store)?;
+            let mut row = vec![OwnedDatum::Null; user_len];
+            prepared
+              .decode_slots(&self.projection, &self.filter_slot_li, &mut row)
+              .map_err(Error::Store)?;
+            if !residual.matches_in(&row, ctx)? {
+              continue;
+            }
+            prepared
+              .decode_slots(&self.projection, &rest_slot_li, &mut row)
+              .map_err(Error::Store)?;
+            hit_li.push(row);
+            if hit_li.len() >= remaining_lim {
+              break;
+            }
+          }
+          self.finish_page(page_cnt, last_key, scan_lim, false);
+          for row in hit_li {
+            self.emitted = self.emitted.saturating_add(1);
+            self.pending.push_back(row);
+            if self.emitted >= self.limit as usize {
+              self.done = true;
+              break;
+            }
+          }
+          continue;
+        }
+      }
+
+      if same_schema && let Some(slot_li) = &self.decode_slot_li {
+        let (pair_li, start_ts) = {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          let ts = txn.start_ts();
+          let pair_li = if self.reverse {
+            ctx
+              .race(Box::pin(store.scan_sparse_reverse(
+                &mut txn,
+                (cur_start, cur_stop),
+                scan_lim,
+                &self.projection,
+                slot_li,
+              )))
+              .await?
+              .map_err(Error::Store)?
+          } else {
+            ctx
+              .race(Box::pin(store.scan_sparse(
+                &mut txn,
+                (cur_start, cur_stop),
+                scan_lim,
+                &self.projection,
+                slot_li,
+              )))
+              .await?
+              .map_err(Error::Store)?
+          };
+          (pair_li, ts)
+        };
+        let slot_li_cloned = slot_li.clone();
+        let page_cnt = pair_li.len();
+        let last_key = pair_li.last().map(|(key, _)| key.clone());
+        let mut hit_limit = false;
+        for (idx, (_, mut row)) in pair_li.into_iter().enumerate() {
+          if !self.sys_col_li.is_empty() {
+            row.resize(total_len, OwnedDatum::Null);
+            for (sys_idx, sys) in self.sys_col_li.iter().enumerate() {
+              let slot = user_len.saturating_add(sys_idx);
+              if slot_li_cloned.contains(&slot) {
+                row[slot] = match sys {
+                  SystemColumn::TableOid => OwnedDatum::Oid(oid),
+                  SystemColumn::Xmin => {
+                    OwnedDatum::Int8(i64::try_from(start_ts).unwrap_or(i64::MAX))
+                  }
+                  SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{})", idx + 1).into()),
+                };
+              }
+            }
+          }
+          if let Some(residual) = &self.residual
+            && !residual.matches_in(&row, ctx)?
+          {
+            continue;
+          }
+          self.emitted = self.emitted.saturating_add(1);
+          self.pending.push_back(row);
+          if self.emitted >= self.limit as usize {
+            hit_limit = true;
+            break;
+          }
+        }
+        self.finish_page(page_cnt, last_key, scan_lim, hit_limit);
+        continue;
+      }
+
+      if same_schema {
+        let (pair_li, start_ts) = {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          let ts = txn.start_ts();
+          let pair_li = ctx
+            .race(Box::pin(store.scan_raw_dir(
+              &mut txn,
+              (cur_start, cur_stop),
+              scan_lim,
+              self.reverse,
+            )))
+            .await?
+            .map_err(Error::Store)?;
+          (pair_li, ts)
+        };
+        let page_cnt = pair_li.len();
+        let last_key = pair_li.last().map(|(key, _)| key.clone());
+        let mut hit_limit = false;
+        for (idx, (_, raw)) in pair_li.into_iter().enumerate() {
+          let mut row = store
+            .decode_projected(&raw, &self.projection)
+            .map_err(Error::Store)?;
+          if !self.sys_col_li.is_empty() {
+            append_sys_col(&mut row, &self.sys_col_li, oid, start_ts, idx);
+          }
+          if let Some(residual) = &self.residual
+            && !residual.matches_in(&row, ctx)?
+          {
+            continue;
+          }
+          self.emitted = self.emitted.saturating_add(1);
+          self.pending.push_back(row);
+          if self.emitted >= self.limit as usize {
+            hit_limit = true;
+            break;
+          }
+        }
+        self.finish_page(page_cnt, last_key, scan_lim, hit_limit);
+        continue;
+      }
+      let decode_proj: Option<Vec<ColId>> = self.decode_slot_li.as_ref().map(|slot_li| {
+        let mut proj = Vec::with_capacity(slot_li.len());
+        for &slot in slot_li {
+          if let Some(&col_id) = effective_proj.get(slot)
+            && !proj.contains(&col_id)
+          {
+            proj.push(col_id);
+          }
+        }
+        proj
+      });
+      let scan_proj = decode_proj.as_deref().unwrap_or(effective_proj.as_ref());
+      let (pair_li, start_ts) = {
+        let mut txn = ctx.race(self.txn.lock()).await?;
+        let ts = txn.start_ts();
+        let pair_li = if self.reverse {
+          ctx
+            .race(Box::pin(store.scan_reverse(
+              &mut txn, cur_start, cur_stop, scan_lim, scan_proj,
+            )))
+            .await?
+            .map_err(Error::Store)?
+        } else {
+          ctx
+            .race(Box::pin(
+              store.scan(&mut txn, cur_start, cur_stop, scan_lim, scan_proj),
+            ))
+            .await?
+            .map_err(Error::Store)?
+        };
+        (pair_li, ts)
+      };
+      let page_cnt = pair_li.len();
+      let last_key = pair_li.last().map(|(key, _)| key.clone());
+      let mut hit_limit = false;
+      for (idx, (_, value_li)) in pair_li.into_iter().enumerate() {
+        let row = if let Some(slot_li) = &self.decode_slot_li {
+          let mut sparse = vec![OwnedDatum::Null; total_len];
+          for (col_id, val) in value_li {
+            let mut val_opt = Some(val);
+            let mut first_slot: Option<usize> = None;
+            for &slot in slot_li {
+              if slot < user_len && effective_proj[slot] == col_id {
+                if let Some(moved) = val_opt.take() {
+                  sparse[slot] = moved;
+                  first_slot = Some(slot);
+                } else if let Some(first) = first_slot {
+                  sparse[slot] = sparse[first].clone();
+                }
+              }
+            }
+          }
+          for (sys_idx, sys) in self.sys_col_li.iter().enumerate() {
+            let slot = user_len.saturating_add(sys_idx);
+            if slot_li.contains(&slot) {
+              sparse[slot] = match sys {
+                SystemColumn::TableOid => OwnedDatum::Oid(oid),
+                SystemColumn::Xmin => OwnedDatum::Int8(i64::try_from(start_ts).unwrap_or(i64::MAX)),
+                SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{})", idx + 1).into()),
+              };
+            }
+          }
+          sparse
+        } else {
+          let mut full = project_row_owned(value_li, effective_proj.as_ref());
+          append_sys_col(&mut full, &self.sys_col_li, oid, start_ts, idx);
+          full
+        };
+        if let Some(residual) = &self.residual
+          && !residual.matches_in(&row, ctx)?
+        {
+          continue;
+        }
+        self.emitted = self.emitted.saturating_add(1);
+        self.pending.push_back(row);
+        if self.emitted >= self.limit as usize {
+          hit_limit = true;
+          break;
+        }
+      }
+      self.finish_page(page_cnt, last_key, scan_lim, hit_limit);
+    }
+  }
+}
+
+/// Shared decode and residual filter configuration for locked point/table scans.
+struct LockedDecodeSpec<'a> {
+  store: &'a TableStore,
+  projection: &'a [ColId],
+  sys_col_li: &'a [SystemColumn],
+  residual: Option<&'a Predicate>,
+  start_ts: u64,
+}
+
+/// Decodes one serialized row, appends requested system columns, and checks residual predicate.
+fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi>(
+  spec: &LockedDecodeSpec<'_>,
+  raw_val: &[u8],
+  idx: usize,
+  ctx: &ExecContext<D, P>,
+) -> Result<Option<DataRow>> {
+  let mut row = spec
+    .store
+    .decode_projected(raw_val, spec.projection)
+    .map_err(Error::Store)?;
+  if !spec.sys_col_li.is_empty() {
+    append_sys_col(
+      &mut row,
+      spec.sys_col_li,
+      spec.store.meta().pg_oid,
+      spec.start_ts,
+      idx,
+    );
+  }
+  if let Some(residual) = spec.residual
+    && !residual.matches_in(&row, ctx)?
+  {
+    return Ok(None);
+  }
+  Ok(Some(row))
+}

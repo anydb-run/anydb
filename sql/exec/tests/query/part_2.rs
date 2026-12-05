@@ -1,0 +1,288 @@
+#[test]
+fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
+  use anydb_base::JsonbDoc;
+
+  let rt = MockRuntime::new()?;
+  let res: TestResult = rt.block_on(async {
+    let input = values(
+      vec![SqlType::Text, SqlType::Int8],
+      vec![
+        vec![OwnedDatum::Text("a".into()), int(1)],
+        vec![OwnedDatum::Text("b".into()), int(2)],
+      ],
+    );
+    let spec = WindowSpec {
+      partition_col_li: Vec::new(),
+      order_key_li: Vec::new(),
+      func: WindowFuncSpec::AggregatePairExpr(
+        AggFunc::JsonbObjectAgg,
+        ScalarExpr::Col(0),
+        ScalarExpr::Col(1),
+      ),
+      frame: Some(FrameSpec {
+        unit: FrameUnit::Rows,
+        start: FrameBound::CurrentRow,
+        end: Some(FrameBound::Following(1)),
+        exclusion: FrameExclusion::NoOthers,
+      }),
+    };
+    let exec = WindowExec::new(
+      input,
+      vec![spec],
+      2,
+      vec![SqlType::Text, SqlType::Int8, SqlType::Jsonb],
+    );
+    let mut exec = PhysExec::Window(exec);
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut ctx).await?;
+    let json_at = |row_idx: usize| -> String {
+      let OwnedDatum::Jsonb(raw) = &row_li[row_idx][2] else {
+        panic!("expected jsonb");
+      };
+      JsonbDoc::from_raw_bytes(raw.clone())
+        .expect("jsonb")
+        .to_json_string()
+    };
+    assert_eq!(json_at(0), r#"{"a":1,"b":2}"#);
+    assert_eq!(json_at(1), r#"{"b":2}"#);
+
+    let null_input = values(
+      vec![SqlType::Text, SqlType::Int8],
+      vec![vec![OwnedDatum::Null, int(9)]],
+    );
+    let null_exec = WindowExec::new(
+      null_input,
+      vec![WindowSpec {
+        partition_col_li: Vec::new(),
+        order_key_li: Vec::new(),
+        func: WindowFuncSpec::AggregatePairExpr(
+          AggFunc::JsonbObjectAgg,
+          ScalarExpr::Col(0),
+          ScalarExpr::Col(1),
+        ),
+        frame: Some(FrameSpec {
+          unit: FrameUnit::Rows,
+          start: FrameBound::UnboundedPreceding,
+          end: Some(FrameBound::UnboundedFollowing),
+          exclusion: FrameExclusion::NoOthers,
+        }),
+      }],
+      2,
+      vec![SqlType::Text, SqlType::Int8, SqlType::Jsonb],
+    );
+    let mut null_exec = PhysExec::Window(null_exec);
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let err = collect(&mut null_exec, &mut ctx)
+      .await
+      .expect_err("jsonb_object_agg must reject a NULL key");
+    assert!(matches!(
+      err.downcast_ref::<anydb_exec::Error>(),
+      Some(anydb_exec::Error::NullValueNotAllowed(_))
+    ));
+    Ok(())
+  });
+  res
+}
+
+#[test]
+fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
+  use std::{
+    cell::Cell,
+    future::{Future, pending},
+    rc::Rc,
+  };
+
+  use anydb_exec::{
+    Error as ExecError, FilterExec, Predicate, ProjectExec, Result as ExecResult, SysEvalHost,
+    SysViewHostSpi,
+  };
+  use anydb_expr::{ExprNode, FuncId};
+  use anydb_plan::{ExprTy, PlanIr};
+  use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
+  use hio::{
+    Either, select,
+    sync::{AbortSource, Notify},
+    time::sleep,
+  };
+
+  #[derive(Clone)]
+  struct MockAdvisoryHost {
+    locked: Rc<Cell<bool>>,
+    notify: Rc<Notify>,
+  }
+
+  impl SysViewProviderSpi for MockAdvisoryHost {
+    fn is_billing_view(_oid: u32) -> bool {
+      false
+    }
+    fn is_system_relation(_schema: &str, _name: &str) -> bool {
+      false
+    }
+  }
+
+  impl SysViewHostSpi for MockAdvisoryHost {
+    fn eval_builtin(&self, name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
+      if name == "pg_advisory_lock" {
+        if self.locked.get() {
+          return Err(ExecError::AdvisoryLockWait);
+        }
+        self.locked.set(true);
+        return Ok(OwnedDatum::Null);
+      }
+      if name == "pg_try_advisory_lock" {
+        return Ok(OwnedDatum::Bool(!self.locked.get()));
+      }
+      Ok(OwnedDatum::Null)
+    }
+
+    fn regclass_oid(&self, _text: &str) -> ExecResult<u32> {
+      Ok(0)
+    }
+
+    fn setting(&self, _name: &str) -> Option<String> {
+      None
+    }
+
+    fn scan_row_li(&self, _oid: u32, _attrelid: Option<u32>) -> ExecResult<Vec<DataRow>> {
+      Ok(Vec::new())
+    }
+
+    fn wait_advisory(&self) -> impl Future<Output = ExecResult<()>> {
+      let notify = Rc::clone(&self.notify);
+      async move {
+        notify.notified().await;
+        Ok(())
+      }
+    }
+  }
+
+  let rt = MockRuntime::new()?;
+  let res: TestResult = rt.block_on(async {
+    let locked = Rc::new(Cell::new(true));
+    let notify = Rc::new(Notify::new());
+    let host = Rc::new(SysEvalHost::new(MockAdvisoryHost {
+      locked: Rc::clone(&locked),
+      notify: Rc::clone(&notify),
+    }));
+
+    let mut plan = PlanIr::new();
+    let arg_id = plan
+      .push_expr(
+        ExprNode::Int8(42),
+        ExprTy {
+          sql_type: SqlType::Int8,
+          nullable: false,
+        },
+      )
+      .expect("arg");
+    let start = u32::try_from(plan.expr_arg_li.len()).expect("start");
+    plan.expr_arg_li.push(arg_id);
+    let end = u32::try_from(plan.expr_arg_li.len()).expect("end");
+    let arg_range = start..end;
+    let call_id = plan
+      .push_expr(
+        ExprNode::FuncCall {
+          id: FuncId::ExtFunc,
+          arg_li: arg_range,
+        },
+        ExprTy {
+          sql_type: SqlType::Void,
+          nullable: true,
+        },
+      )
+      .expect("call");
+    plan
+      .set_func_name(call_id, "pg_advisory_lock")
+      .expect("func name");
+    let plan_rc = Rc::new(plan);
+    let expr = ScalarExpr::Bound {
+      plan: Rc::clone(&plan_rc),
+      expr: call_id,
+      slot: Default::default(),
+    };
+
+    // 1. ProjectExec retries cooperatively until unlocked.
+    let mut proj = PhysExec::Project(ProjectExec::new(
+      values(vec![SqlType::Int8], vec![vec![int(1)]]),
+      vec![expr.clone()],
+      vec![SqlType::Void],
+    ));
+    let mut ctx = ExecContext::<PgDialect, MockAdvisoryHost>::new_in(TimeoutBudget::empty())
+      .with_sys_host(Rc::clone(&host));
+    let chunk = match select(proj.next_chunk(&mut ctx), async {
+      sleep(Duration::from_millis(10)).await;
+      locked.set(false);
+      notify.notify_waiter_li();
+      pending::<()>().await;
+    })
+    .await
+    {
+      Either::Left(res) => res?.expect("project chunk"),
+      Either::Right(()) => unreachable!(),
+    };
+    assert_eq!(chunk.row_len(), 1);
+    assert!(locked.get());
+
+    // 2. ValuesExec retries cooperatively when lock is initially held.
+    let mut vals = PhysExec::Values(ValuesExec::from_expr_li(
+      vec![SqlType::Void],
+      vec![vec![expr.clone()]],
+    ));
+    let chunk = match select(vals.next_chunk(&mut ctx), async {
+      sleep(Duration::from_millis(10)).await;
+      locked.set(false);
+      notify.notify_waiter_li();
+      pending::<()>().await;
+    })
+    .await
+    {
+      Either::Left(res) => res?.expect("values chunk"),
+      Either::Right(()) => unreachable!(),
+    };
+    assert_eq!(chunk.row_len(), 1);
+    assert!(locked.get());
+
+    // 3. FilterExec respects deadline and AbortToken cancellation while waiting.
+    let mut filter = PhysExec::Filter(FilterExec::new(
+      values(vec![SqlType::Int8], vec![vec![int(1)]]),
+      Predicate::IsNull(expr.clone()),
+      vec![SqlType::Int8],
+    ));
+    let deadline = Instant::now() + Duration::from_millis(15);
+    let mut timeout_ctx = ExecContext::<PgDialect, MockAdvisoryHost>::new_in(TimeoutBudget::new(
+      Some(deadline),
+      None,
+      None,
+    ))
+    .with_sys_host(Rc::clone(&host));
+    let err = filter
+      .next_chunk(&mut timeout_ctx)
+      .await
+      .expect_err("must timeout");
+    assert_eq!(err.sqlstate(), "57014");
+
+    // 4. AbortToken cancels a waiting FilterExec immediately.
+    let abort_src = AbortSource::new();
+    let mut abort_filter = PhysExec::Filter(FilterExec::new(
+      values(vec![SqlType::Int8], vec![vec![int(1)]]),
+      Predicate::IsNull(expr),
+      vec![SqlType::Int8],
+    ));
+    let mut abort_ctx = ExecContext::<PgDialect, MockAdvisoryHost>::new_in(TimeoutBudget::empty())
+      .with_sys_host(Rc::clone(&host))
+      .with_abort(abort_src.token());
+    let err = match select(abort_filter.next_chunk(&mut abort_ctx), async {
+      sleep(Duration::from_millis(5)).await;
+      abort_src.abort();
+      pending::<()>().await;
+    })
+    .await
+    {
+      Either::Left(res) => res.expect_err("must cancel"),
+      Either::Right(()) => unreachable!(),
+    };
+    assert_eq!(err.sqlstate(), "57014");
+    Ok(())
+  });
+  res
+}
