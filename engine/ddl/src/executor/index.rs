@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use anydb_base::{ColId, IndexId, ScopeId, TimeoutBudget};
-use anydb_catalog::{IndexMeta, IndexState, TableMeta, obj_key, tso_physical_ms};
+use anydb_catalog::{IndexMeta, IndexState, SchemaDiffKind, TableMeta, obj_key, tso_physical_ms};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
@@ -385,7 +385,7 @@ impl<B: KvClient> DdlExecutor<B> {
         .schema_mutation_li(
           &current,
           ver_ts,
-          anydb_catalog::SchemaDiffKind::Alter,
+          SchemaDiffKind::Alter,
           TimeoutBudget::empty(),
         )
         .await?;

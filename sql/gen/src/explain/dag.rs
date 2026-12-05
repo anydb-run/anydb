@@ -2,7 +2,7 @@
 
 use anydb_base::{KeyBound, KeyRange, ScopeId, TableId, strinc};
 use anydb_plan::{
-  PlanRef,
+  PlanNode, PlanRef,
   opt::{PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
 };
 use anydb_sql_dialect::{PgDialect, SqlDialect};
@@ -184,7 +184,7 @@ impl TiKvDag {
   /// Derives the operator chain using dialect `D`'s pushdown policy.
   pub fn from_plan_for<D: SqlDialect>(plan: &PlanRef) -> Self {
     let root = match plan.node(plan.root) {
-      Some(anydb_plan::PlanNode::Explain(node)) => node.input,
+      Some(PlanNode::Explain(node)) => node.input,
       _ => plan.root,
     };
     let mut dag = Self::default();
@@ -248,14 +248,14 @@ fn scan_range_li(plan: &PlanRef) -> Vec<KeyRangeDetail> {
   let mut out = Vec::new();
   for node in plan.node_li {
     match node {
-      anydb_plan::PlanNode::Scan(scan) => {
+      PlanNode::Scan(scan) => {
         out.push(range_detail(
           scan.table_id,
           scan.scope_id,
           table_range(scan.table_id, scan.scope_id),
         ));
       }
-      anydb_plan::PlanNode::IndexScan(scan) => {
+      PlanNode::IndexScan(scan) => {
         out.push(range_detail(
           scan.table_id,
           scan.scope_id,

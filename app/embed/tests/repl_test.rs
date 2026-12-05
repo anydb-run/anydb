@@ -8,6 +8,7 @@ use anydb::{
   parse_conninfo,
 };
 use anydb_base::{ColId, SqlType, TimeoutBudget, TimeoutCeiling, now_us};
+use anydb_fts::TiKvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_pg_proto::{
@@ -32,7 +33,7 @@ async fn gin_hit_li(
   query: &TsQuery,
 ) -> Result<Vec<Handle>, Box<dyn error::Error>> {
   let mut txn = engine.begin_aux_txn().await?;
-  let mut store = anydb_fts::TiKvGinStore::new(&mut txn);
+  let mut store = TiKvGinStore::new(&mut txn);
   engine
     .tier2
     .gin_search(&mut store, parent_id, col_id, query)
