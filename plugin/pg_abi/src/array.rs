@@ -6,7 +6,7 @@ use core::{
   slice,
 };
 
-use anydb_base::{Oid, OwnedDatum, PgArray, SqlType};
+use anydb_base::{Oid, OwnedDatum, SqlArray, SqlType};
 use anydb_pg_err::OidMap;
 
 use crate::{
@@ -69,10 +69,10 @@ fn pg_align_byte(ty: u8) -> usize {
 }
 
 /// Allocates a PostgreSQL `ArrayType*` representing `arr` in the active `MemoryContext`.
-pub fn pg_array_from_owned(arr: &PgArray) -> Result<*mut c_void> {
+pub fn pg_array_from_owned(arr: &SqlArray) -> Result<*mut c_void> {
   let r = arr.as_ref();
-  let elem_oid = r.elem_oid();
-  let elem_ty = SqlType::from_oid(Oid(elem_oid))
+  let elem_oid = OidMap::oid(r.elem_type()).0;
+  let elem_ty = OidMap::from_oid(Oid(elem_oid))
     .ok_or_else(|| AbiError::UnsupportedType(format!("unknown array element OID {elem_oid}")))?;
   let Some((elmlen, elmbyval, elmalign)) = builtin_elem_layout(elem_oid) else {
     return Err(AbiError::UnsupportedType(format!(
@@ -145,20 +145,20 @@ pub fn pg_array_from_owned(arr: &PgArray) -> Result<*mut c_void> {
   Ok(arr)
 }
 
-/// Converts a PostgreSQL `ArrayType*` pointer into [`PgArray`].
+/// Converts a PostgreSQL `ArrayType*` pointer into [`SqlArray`].
 ///
 /// # Safety
 /// `ptr` must point to a valid PG `ArrayType`.
-pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<PgArray> {
+pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<SqlArray> {
   if ptr.is_null() {
-    return Ok(PgArray::empty(SqlType::Text));
+    return Ok(SqlArray::empty(SqlType::Text));
   }
   // SAFETY: Reads fixed PG `ArrayType` header.
   let hdr = unsafe { read_unaligned(ptr.cast::<PgArrayHeader>()) };
   let elem_oid = hdr.elemtype;
-  let elem_ty = SqlType::from_oid(Oid(elem_oid)).unwrap_or(SqlType::Text);
+  let elem_ty = OidMap::from_oid(Oid(elem_oid)).unwrap_or(SqlType::Text);
   if hdr.ndim <= 0 {
-    return Ok(PgArray::empty(elem_ty));
+    return Ok(SqlArray::empty(elem_ty));
   }
   let (elmlen, elmbyval, elmalign) = builtin_elem_layout(elem_oid).ok_or_else(|| {
     AbiError::UnsupportedType(format!("unsupported PG ArrayType element OID {elem_oid}"))
@@ -180,7 +180,7 @@ pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<PgArray> {
   unsafe { deconstruct_array_impl(&req) };
   let count = usize::try_from(nelems).unwrap_or(0);
   if count == 0 || elems_ptr.is_null() {
-    return Ok(PgArray::empty(elem_ty));
+    return Ok(SqlArray::empty(elem_ty));
   }
   let mut owned_li = Vec::with_capacity(count);
   for i in 0..count {
@@ -192,7 +192,7 @@ pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<PgArray> {
     let val = unsafe { pg_datum_to_owned(d, isnull, elem_ty) }?;
     owned_li.push(val);
   }
-  PgArray::from_owned_slice(elem_ty, &owned_li)
+  SqlArray::from_owned_slice(elem_ty, &owned_li)
     .map_err(|e| AbiError::UnsupportedType(e.to_string()))
 }
 

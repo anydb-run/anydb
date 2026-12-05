@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use anydb_base::{Datum, JsonbDoc, OwnedDatum, PgArray, PgInterval, SqlType};
+use anydb_base::{Datum, JsonbDoc, OwnedDatum, SqlArray, SqlInterval, SqlType};
 use anydb_expr::{Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, eval_row};
 use jiff::Timestamp;
 
@@ -64,7 +64,7 @@ fn jsonb_constructors_and_mutators() {
   assert_eq!(jsonb_text(&scalar), "7");
 
   let target = JsonbDoc::from_json_str(r#"{"a":{"b":1},"c":null}"#).expect("target");
-  let path = PgArray::from_text_slice(&["a", "b"]);
+  let path = SqlArray::from_text_slice(&["a", "b"]).unwrap();
   let patch = JsonbDoc::from_json_str("2").expect("patch");
   let updated = call(
     FuncId::JsonbSet,
@@ -82,7 +82,7 @@ fn jsonb_constructors_and_mutators() {
   assert_eq!(jsonb_text(&stripped), r#"{"a":{"b":1}}"#);
 
   let list = JsonbDoc::from_json_str("[1,3]").expect("list");
-  let insert_path = PgArray::from_text_slice(&["1"]);
+  let insert_path = SqlArray::from_text_slice(&["1"]).unwrap();
   let inserted = call(
     FuncId::JsonbInsert,
     &[
@@ -104,7 +104,7 @@ fn array_string_helpers() {
   .expect("string_to_array");
   assert_eq!(array_text(&split), "{a,b,c}");
 
-  let array = PgArray::from_text_slice(&["x", "y", "z"]);
+  let array = SqlArray::from_text_slice(&["x", "y", "z"]).unwrap();
   let joined = call(
     FuncId::ArrayToString,
     &[Datum::Array(array.as_ref()), Datum::Text("-")],
@@ -112,7 +112,7 @@ fn array_string_helpers() {
   .expect("array_to_string");
   assert_eq!(joined, OwnedDatum::Text("x-y-z".into()));
 
-  let number_li = PgArray::from_i32_slice(&[10, 20, 20, 30]);
+  let number_li = SqlArray::from_i32_slice(&[10, 20, 20, 30]).unwrap();
   let positions = call(
     FuncId::ArrayPositions,
     &[Datum::Array(number_li.as_ref()), Datum::Int4(20)],
@@ -142,7 +142,7 @@ fn width_bucket_and_date_bin() {
   .expect("width_bucket");
   assert_eq!(bucket, OwnedDatum::Int4(3));
 
-  let threshold = PgArray::from_f64_slice(&[0.0, 10.0, 20.0]);
+  let threshold = SqlArray::from_f64_slice(&[0.0, 10.0, 20.0]).unwrap();
   let array_bucket = call(
     FuncId::WidthBucket,
     &[Datum::Float8(15.0), Datum::Array(threshold.as_ref())],
@@ -152,7 +152,7 @@ fn width_bucket_and_date_bin() {
 
   let source = Timestamp::from_str("2024-01-01T00:17:00Z").expect("source");
   let origin = Timestamp::from_str("2024-01-01T00:00:00Z").expect("origin");
-  let stride = PgInterval {
+  let stride = SqlInterval {
     month: 0,
     day: 0,
     micro: 15 * 60 * 1_000_000,
@@ -229,7 +229,7 @@ fn jsonb_pg19_edge_cases() {
 
   let target = JsonbDoc::from_json_str(r#"{"a":1}"#).expect("target");
   let patch = JsonbDoc::from_json_str("2").expect("patch");
-  let empty_path = PgArray::empty(SqlType::Text);
+  let empty_path = SqlArray::empty(SqlType::Text);
 
   let unchanged_empty = call(
     FuncId::JsonbSet,
@@ -359,7 +359,7 @@ fn timezone_both_directions_dst_and_interval_clock() {
   );
 
   // DateBinTs preserves Timestamp semantics.
-  let stride = PgInterval {
+  let stride = SqlInterval {
     month: 0,
     day: 0,
     micro: 15 * 60 * 1_000_000,
@@ -381,7 +381,7 @@ fn timezone_both_directions_dst_and_interval_clock() {
   // Interval clock sign applies to entire duration (-01:30:00 = -90m) and uppercase units work.
   assert_eq!(
     cast_text_to_interval("-01:30:00").expect("-01:30:00"),
-    OwnedDatum::Interval(PgInterval {
+    OwnedDatum::Interval(SqlInterval {
       month: 0,
       day: 0,
       micro: -5_400_000_000,
@@ -389,7 +389,7 @@ fn timezone_both_directions_dst_and_interval_clock() {
   );
   assert_eq!(
     cast_text_to_interval("2 DAYS 500 MS").expect("2 DAYS 500 MS"),
-    OwnedDatum::Interval(PgInterval {
+    OwnedDatum::Interval(SqlInterval {
       month: 0,
       day: 2,
       micro: 500_000,
@@ -519,7 +519,7 @@ fn width_bucket_edge_cases() {
   ));
 
   // 2-arg array thresholds: reject empty, NULL, NaN; NaN operand returns len.
-  let empty_thresh = PgArray::empty(SqlType::Float8);
+  let empty_thresh = SqlArray::empty(SqlType::Float8);
   assert!(matches!(
     call(
       FuncId::WidthBucket,
@@ -527,7 +527,7 @@ fn width_bucket_edge_cases() {
     ),
     Err(Error::InvalidArgument(_))
   ));
-  let null_thresh = PgArray::from_owned_slice(
+  let null_thresh = SqlArray::from_owned_slice(
     SqlType::Float8,
     &[OwnedDatum::Float8(1.0), OwnedDatum::Null],
   )
@@ -539,7 +539,7 @@ fn width_bucket_edge_cases() {
     ),
     Err(Error::InvalidArgument(_))
   ));
-  let nan_thresh = PgArray::from_f64_slice(&[1.0, f64::NAN]);
+  let nan_thresh = SqlArray::from_f64_slice(&[1.0, f64::NAN]).unwrap();
   assert!(matches!(
     call(
       FuncId::WidthBucket,
@@ -547,7 +547,7 @@ fn width_bucket_edge_cases() {
     ),
     Err(Error::InvalidArgument(_))
   ));
-  let valid_thresh = PgArray::from_f64_slice(&[0.0, 10.0, 20.0]);
+  let valid_thresh = SqlArray::from_f64_slice(&[0.0, 10.0, 20.0]).unwrap();
   assert_eq!(
     call(
       FuncId::WidthBucket,
@@ -612,7 +612,7 @@ fn array_null_and_empty_pg19_edge_cases() {
   );
 
   // Open-ended array slicing: arr[2:], arr[:3], arr[:]
-  let full = PgArray::from_i32_slice(&[10, 20, 30, 40]);
+  let full = SqlArray::from_i32_slice(&[10, 20, 30, 40]).unwrap();
   assert_eq!(
     array_text(
       &call(
@@ -645,7 +645,7 @@ fn array_null_and_empty_pg19_edge_cases() {
   );
 
   // Empty array slices to '{}'
-  let empty = PgArray::empty(SqlType::Int4);
+  let empty = SqlArray::empty(SqlType::Int4);
   let empty_slice = call(
     FuncId::ArraySlice,
     &[Datum::Array(empty.as_ref()), Datum::Int4(1), Datum::Int4(2)],
@@ -681,7 +681,7 @@ fn array_null_and_empty_pg19_edge_cases() {
   assert_eq!(array_text(&null_null_str), "{a,b}");
 
   // array_to_string PG19 NULL behavior
-  let arr_with_null = PgArray::from_owned_slice(
+  let arr_with_null = SqlArray::from_owned_slice(
     SqlType::Int4,
     &[OwnedDatum::Int4(1), OwnedDatum::Null, OwnedDatum::Int4(2)],
   )
@@ -728,7 +728,7 @@ fn array_null_and_empty_pg19_edge_cases() {
   );
 
   // array_positions / array_remove with NULL needle
-  let arr_nulls = PgArray::from_owned_slice(
+  let arr_nulls = SqlArray::from_owned_slice(
     SqlType::Int4,
     &[
       OwnedDatum::Int4(1),

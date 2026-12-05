@@ -13,7 +13,7 @@
 
 use core::{result::Result as StdResult, str::from_utf8};
 
-use anydb_base::{ColId, JsonbDoc, OwnedDatum, PgArray, PgInterval, PgNumeric, SqlType};
+use anydb_base::{ColId, JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_tuple::{
   ChecksumSink, Error as AnyDbTupleError, MyTime, NANOS_PER_MICRO, RowChecksumSpec, RowColumn,
@@ -106,7 +106,7 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
 pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
   if pg_type.is_array() {
     return Ok(OwnedDatum::Array(
-      PgArray::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptRow("array payload"))?,
+      SqlArray::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptRow("array payload"))?,
     ));
   }
   Ok(match pg_type {
@@ -248,11 +248,11 @@ fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     }
     SqlType::Interval => {
       let (month, day, micro) = split_interval(raw)?;
-      OwnedDatum::Interval(PgInterval { month, day, micro })
+      OwnedDatum::Interval(SqlInterval { month, day, micro })
     }
     // Every array type shares the same packed payload.
     ty if ty.is_array() || ty == SqlType::AnyArray => OwnedDatum::Array(
-      PgArray::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptRow("array payload"))?,
+      SqlArray::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptRow("array payload"))?,
     ),
     _ => OwnedDatum::Bytea(raw.into()),
   })
@@ -370,7 +370,7 @@ fn split_time_tz(raw: &[u8]) -> Result<(i64, i32)> {
 ///
 /// Non-finite and out-of-range values cannot be represented by `MyDecimal`, are
 /// never eligible for TiKV pushdown and stay in the local tagged text form.
-fn encode_numeric(value: &PgNumeric, out: &mut Vec<u8>) -> Result<()> {
+fn encode_numeric(value: &SqlDecimal, out: &mut Vec<u8>) -> Result<()> {
   if value.is_nan() || value.is_infinite() {
     push_local_numeric(value, out);
     return Ok(());
@@ -385,7 +385,7 @@ fn encode_numeric(value: &PgNumeric, out: &mut Vec<u8>) -> Result<()> {
 }
 
 /// Appends the local tagged text form of a non-finite or wide numeric.
-fn push_local_numeric(value: &PgNumeric, out: &mut Vec<u8>) {
+fn push_local_numeric(value: &SqlDecimal, out: &mut Vec<u8>) {
   out.push(LOCAL_DECIMAL_TAG);
   value.write_text_bytes(out);
 }
@@ -395,7 +395,7 @@ fn decode_numeric_datum(raw: &[u8]) -> Result<OwnedDatum> {
   if raw.first() == Some(&LOCAL_DECIMAL_TAG) {
     let text = from_utf8(raw.get(1..).unwrap_or_default())
       .map_err(|_| Error::CorruptRow("decimal text payload"))?;
-    let value: PgNumeric = text
+    let value: SqlDecimal = text
       .parse()
       .map_err(|_| Error::CorruptRow("numeric payload"))?;
     return Ok(OwnedDatum::Numeric(value));

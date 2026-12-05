@@ -48,7 +48,7 @@ pub fn relation<'a>(meta: &'a TableMeta, nspname: &'a str) -> PgOutputMsg<'a> {
         0
       },
       name: column.name.as_str(),
-      data_type: column.wire_oid().0,
+      data_type: OidMap::wire_oid(column.pg_type, column.elem_type).0,
       type_modifier: column.typmod,
     })
     .collect();
@@ -127,11 +127,11 @@ impl TypeAnnouncer {
 
   /// Returns the announcement for `sql_type`, or `None` when already sent.
   pub fn announce(&mut self, sql_type: SqlType) -> Option<PgOutputMsg<'static>> {
-    if !sql_type.is_extension() || !self.seen.insert(sql_type.oid().0) {
+    if !OidMap::is_extension(sql_type) || !self.seen.insert(OidMap::oid(sql_type).0) {
       return None;
     }
     Some(PgOutputMsg::Type {
-      remote_oid: sql_type.oid().0,
+      remote_oid: OidMap::oid(sql_type).0,
       nspname: EXTENSION_NAMESPACE,
       typname: sql_type.name(),
       stream_xid: None,
@@ -140,7 +140,7 @@ impl TypeAnnouncer {
 
   /// Returns the array `Type ('Y')` announcement for extension element `elem_ty`, if not yet sent.
   pub fn announce_array(&mut self, elem_ty: SqlType) -> Option<PgOutputMsg<'static>> {
-    if !elem_ty.is_extension() {
+    if !OidMap::is_extension(elem_ty) {
       return None;
     }
     let arr_oid = OidMap::array_oid(elem_ty)?.0;
@@ -163,13 +163,13 @@ impl TypeAnnouncer {
       if column.dropped {
         continue;
       }
-      if column.pg_type.is_extension() {
+      if OidMap::is_extension(column.pg_type) {
         if let Some(msg) = self.announce(column.pg_type) {
           out.push(msg);
         }
       } else if column.pg_type == SqlType::AnyArray
         && let Some(elem_ty) = column.elem_type
-        && elem_ty.is_extension()
+        && OidMap::is_extension(elem_ty)
       {
         if let Some(msg) = self.announce(elem_ty) {
           out.push(msg);
@@ -184,7 +184,7 @@ impl TypeAnnouncer {
 
   /// Forgets one announced type, for example after a subscription restart.
   pub fn forget(&mut self, sql_type: SqlType) {
-    self.seen.remove(&sql_type.oid().0);
+    self.seen.remove(&OidMap::oid(sql_type).0);
   }
 
   /// Number of announced types.
@@ -246,11 +246,11 @@ pub fn encode_row_cell_li(
   let mut ext_array_li = Vec::with_capacity(value_li.len());
   for (col_id, value) in value_li {
     ext_array_li.push(
-      matches!(value, OwnedDatum::Array(arr) if arr.as_ref().elem_type().is_extension())
+      matches!(value, OwnedDatum::Array(arr) if OidMap::is_extension(arr.as_ref().elem_type()))
         || meta
           .column(*col_id)
           .and_then(|col| col.elem_type)
-          .is_some_and(SqlType::is_extension),
+          .is_some_and(OidMap::is_extension),
     );
   }
   encode_row_cell_with(value_li, binary, &ext_array_li)

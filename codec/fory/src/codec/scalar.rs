@@ -1,6 +1,6 @@
 //! Scalar, string, binary and optional value implementations.
 
-use anydb_base::PgNumeric;
+use anydb_base::SqlDecimal;
 use jiff::Timestamp;
 use sonic_rs::Value;
 use uuid::Uuid;
@@ -282,7 +282,7 @@ impl<'a> ForyDecode<'a> for Timestamp {
   }
 }
 
-impl ForyEncode for PgNumeric {
+impl ForyEncode for SqlDecimal {
   #[inline]
   fn fory_type_id() -> u32 {
     tid::DECIMAL
@@ -294,7 +294,7 @@ impl ForyEncode for PgNumeric {
   }
 }
 
-impl<'a> ForyDecode<'a> for PgNumeric {
+impl<'a> ForyDecode<'a> for SqlDecimal {
   #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     decimal::read_numeric(ctx.reader())

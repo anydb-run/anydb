@@ -380,7 +380,7 @@ fn offset_datum(value: &OwnedDatum, delta: i64) -> Option<OwnedDatum> {
     OwnedDatum::Float8(value) => OwnedDatum::Float8(*value + delta as f64),
     OwnedDatum::Numeric(value) => {
       let decimal = value.to_big_decimal()?;
-      OwnedDatum::Numeric(PgNumeric::finite(decimal + BigDecimal::from(delta)))
+      OwnedDatum::Numeric(SqlDecimal::finite(decimal + BigDecimal::from(delta)))
     }
     OwnedDatum::Date(value) => {
       OwnedDatum::Date(i32::try_from(i64::from(*value).checked_add(delta)?).ok()?)

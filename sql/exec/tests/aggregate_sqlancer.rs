@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering, error::Error};
 
-use anydb_base::{OwnedDatum, PgNumeric, SqlType, TimeoutBudget};
+use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, ValuesExec, cmp_datum,
 };
@@ -99,11 +99,11 @@ fn bit_aggregates_ignore_nulls_and_return_null_when_empty() -> TestResult<()> {
 
 #[test]
 fn numeric_compares_by_value_against_integer_widths() {
-  let numeric = OwnedDatum::Numeric(PgNumeric::finite("2.5".parse().expect("decimal")));
+  let numeric = OwnedDatum::Numeric(SqlDecimal::finite("2.5".parse().expect("decimal")));
   assert_eq!(cmp_datum(&numeric, &int4(2)), Ordering::Greater);
   assert_eq!(cmp_datum(&int4(2), &numeric), Ordering::Less);
   assert_eq!(cmp_datum(&numeric, &OwnedDatum::Int8(2)), Ordering::Greater);
-  let exact = OwnedDatum::Numeric(PgNumeric::finite("3.00".parse().expect("decimal")));
+  let exact = OwnedDatum::Numeric(SqlDecimal::finite("3.00".parse().expect("decimal")));
   assert_eq!(cmp_datum(&exact, &int4(3)), Ordering::Equal);
   assert_eq!(cmp_datum(&int4(3), &exact), Ordering::Equal);
   let float = OwnedDatum::Float8(2.0);

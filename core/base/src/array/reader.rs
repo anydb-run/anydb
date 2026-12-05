@@ -6,8 +6,8 @@ use hipstr::LocalHipByt;
 use ihash::{HashSet, HashSetExt};
 
 use super::{
-  FLAG_FIXED, FLAG_HAS_DIM, FLAG_HAS_NULL, FLAG_KNOWN, HEADER_LEN, MAX_ARRAY_DIM, PgArray,
-  PgArrayBuilder,
+  FLAG_FIXED, FLAG_HAS_DIM, FLAG_HAS_NULL, FLAG_KNOWN, HEADER_LEN, MAX_ARRAY_DIM, SqlArray,
+  SqlArrayBuilder,
   elem::{
     cmp_elem_slice, decode_owned_varlen_elem, decode_zero_copy_elem, fixed_elem_width,
     is_byte_comparable, is_text_like_elem, owned_array_elem_eq, raw_matches_datum, set_key_of_elem,
@@ -17,15 +17,14 @@ use super::{
 use crate::{
   datum::{Datum, OwnedDatum},
   error::Error,
-  id::Oid,
   sql_type::SqlType,
 };
 
 /// Zero-copy reader over a flat packed PostgreSQL array buffer.
 #[derive(Debug, Clone, Copy)]
-pub struct PgArrayRef<'a>(&'a [u8]);
+pub struct SqlArrayRef<'a>(&'a [u8]);
 
-impl<'a> PgArrayRef<'a> {
+impl<'a> SqlArrayRef<'a> {
   /// Validates the flat array header, dimensions, null bitmap, and payload bounds.
   ///
   /// Validation is strict: unknown flag bits, a non-positive declared
@@ -44,7 +43,7 @@ impl<'a> PgArrayRef<'a> {
       return None;
     }
     let elem_width = u16::from_le_bytes([raw[2], raw[3]]) as usize;
-    let elem_oid = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let elem_type_id = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
     let elem_cnt = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
     let mut cursor = HEADER_LEN;
 
@@ -86,7 +85,7 @@ impl<'a> PgArrayRef<'a> {
     }
 
     if (flag & FLAG_FIXED) != 0 {
-      let ty = SqlType::from_oid(Oid(elem_oid))?;
+      let ty = SqlType::from_type_id(elem_type_id)?;
       let expected = fixed_elem_width(ty)?;
       if elem_width != expected || elem_width == 0 {
         return None;
@@ -127,7 +126,7 @@ impl<'a> PgArrayRef<'a> {
     Some(Self(raw))
   }
 
-  /// Wraps a buffer whose invariants were validated by the owning [`PgArray`].
+  /// Wraps a buffer whose invariants were validated by the owning [`SqlArray`].
   #[inline]
   pub(super) fn from_validated(raw: &'a [u8]) -> Self {
     debug_assert!(Self::from_bytes(raw).is_some());
@@ -140,16 +139,16 @@ impl<'a> PgArrayRef<'a> {
     self.0
   }
 
-  /// Element PostgreSQL type OID.
+  /// Engine-neutral element type tag.
   #[inline]
-  pub fn elem_oid(&self) -> u32 {
+  pub fn elem_type_id(&self) -> u32 {
     u32::from_le_bytes([self.0[4], self.0[5], self.0[6], self.0[7]])
   }
 
   /// Resolved [`SqlType`] of array elements.
   #[inline]
   pub fn elem_type(&self) -> SqlType {
-    SqlType::from_oid(Oid(self.elem_oid())).unwrap_or(SqlType::Unknown)
+    SqlType::from_type_id(self.elem_type_id()).unwrap_or(SqlType::Unknown)
   }
 
   /// Number of dimensions (`0` for empty array).
@@ -300,7 +299,7 @@ impl<'a> PgArrayRef<'a> {
   /// `O(1)` typed getter for `int4[]` elements.
   #[inline]
   pub fn get_i32(&self, idx: usize) -> Option<i32> {
-    if self.elem_oid() != SqlType::Int4.oid().0 {
+    if self.elem_type_id() != SqlType::Int4.type_id() {
       return None;
     }
     let raw: [u8; 4] = self.raw_elem_slice(idx)?.try_into().ok()?;
@@ -310,7 +309,7 @@ impl<'a> PgArrayRef<'a> {
   /// `O(1)` typed getter for `int8[]` elements.
   #[inline]
   pub fn get_i64(&self, idx: usize) -> Option<i64> {
-    if self.elem_oid() != SqlType::Int8.oid().0 {
+    if self.elem_type_id() != SqlType::Int8.type_id() {
       return None;
     }
     let raw: [u8; 8] = self.raw_elem_slice(idx)?.try_into().ok()?;
@@ -320,7 +319,7 @@ impl<'a> PgArrayRef<'a> {
   /// `O(1)` typed getter for `float8[]` elements.
   #[inline]
   pub fn get_f64(&self, idx: usize) -> Option<f64> {
-    if self.elem_oid() != SqlType::Float8.oid().0 {
+    if self.elem_type_id() != SqlType::Float8.type_id() {
       return None;
     }
     let raw: [u8; 8] = self.raw_elem_slice(idx)?.try_into().ok()?;
@@ -392,7 +391,7 @@ impl<'a> PgArrayRef<'a> {
   ///
   /// Per PostgreSQL `array_contain_compare`, a SQL `NULL` in `other` never matches anything.
   pub fn contains(&self, other: Self) -> bool {
-    if other.elem_oid() != self.elem_oid() && !self.is_empty() && !other.is_empty() {
+    if other.elem_type_id() != self.elem_type_id() && !self.is_empty() && !other.is_empty() {
       return false;
     }
     if other.is_empty() {
@@ -447,27 +446,10 @@ impl<'a> PgArrayRef<'a> {
       }
       return true;
     }
-    if let (Some(left_set), Some(right_set)) = (self.normalized_set(), other.normalized_set()) {
-      return right_set.iter().all(|key| left_set.contains(key));
-    }
-    let left_li: Vec<OwnedDatum> = (0..left_len)
-      .map(|idx| self.get_owned(idx).unwrap_or(OwnedDatum::Null))
-      .collect();
-    for r_idx in 0..right_len {
-      let Some(r_val) = other.get_owned(r_idx) else {
-        return false;
-      };
-      if r_val.is_null() {
-        return false;
-      }
-      let found = left_li
-        .iter()
-        .any(|l_val| !l_val.is_null() && owned_array_elem_eq(l_val, &r_val));
-      if !found {
-        return false;
-      }
-    }
-    true
+    let (Some(left_set), Some(right_set)) = (self.normalized_set(), other.normalized_set()) else {
+      return false;
+    };
+    right_set.iter().all(|key| left_set.contains(key))
   }
 
   /// PostgreSQL `<@` contained-by test.
@@ -481,7 +463,7 @@ impl<'a> PgArrayRef<'a> {
     if self.is_empty() || other.is_empty() {
       return false;
     }
-    if other.elem_oid() != self.elem_oid() {
+    if other.elem_type_id() != self.elem_type_id() {
       return false;
     }
     let left_len = self.len();
@@ -517,32 +499,15 @@ impl<'a> PgArrayRef<'a> {
       }
       return false;
     }
-    if let (Some(left_set), Some(right_set)) = (self.normalized_set(), other.normalized_set()) {
-      let (small, large) = if left_set.len() <= right_set.len() {
-        (&left_set, &right_set)
-      } else {
-        (&right_set, &left_set)
-      };
-      return small.iter().any(|key| large.contains(key));
-    }
-    let left_li: Vec<OwnedDatum> = (0..left_len)
-      .map(|idx| self.get_owned(idx).unwrap_or(OwnedDatum::Null))
-      .collect();
-    for r_idx in 0..right_len {
-      let Some(r_val) = other.get_owned(r_idx) else {
-        continue;
-      };
-      if r_val.is_null() {
-        continue;
-      }
-      if left_li
-        .iter()
-        .any(|l_val| !l_val.is_null() && owned_array_elem_eq(l_val, &r_val))
-      {
-        return true;
-      }
-    }
-    false
+    let (Some(left_set), Some(right_set)) = (self.normalized_set(), other.normalized_set()) else {
+      return false;
+    };
+    let (small, large) = if left_set.len() <= right_set.len() {
+      (&left_set, &right_set)
+    } else {
+      (&right_set, &left_set)
+    };
+    small.iter().any(|key| large.contains(key))
   }
 
   /// Normalizes every non-null varlen element to an equality key, or `None`
@@ -645,22 +610,18 @@ impl<'a> PgArrayRef<'a> {
   }
 
   /// PostgreSQL `||` concatenation for 1D arrays.
-  pub fn concat(&self, other: Self) -> Result<PgArray, Error> {
+  pub fn concat(&self, other: Self) -> Result<SqlArray, Error> {
     // The element type must agree even when one side is empty.
-    if other.elem_oid() != self.elem_oid() {
+    if other.elem_type_id() != self.elem_type_id() {
       return Err(Error::DatumType);
     }
+    // Both views were already validated, so copying their bytes keeps the
+    // layout invariants without an `O(N)` rescan.
     if self.is_empty() {
-      return Ok(
-        PgArray::from_raw_bytes(LocalHipByt::from(other.0))
-          .unwrap_or_else(|| PgArray::empty(other.elem_type())),
-      );
+      return Ok(SqlArray::from_validated(LocalHipByt::from(other.0)));
     }
     if other.is_empty() {
-      return Ok(
-        PgArray::from_raw_bytes(LocalHipByt::from(self.0))
-          .unwrap_or_else(|| PgArray::empty(self.elem_type())),
-      );
+      return Ok(SqlArray::from_validated(LocalHipByt::from(self.0)));
     }
     if self.ndim() > 1 || other.ndim() > 1 {
       // Flattening a multidimensional array would silently drop its shape.
@@ -673,28 +634,28 @@ impl<'a> PgArrayRef<'a> {
     let total_len = self.len() + other.len();
     let lbound = self.lbound(0).unwrap_or(1);
     let mut builder = if lbound == 1 {
-      PgArrayBuilder::with_capacity(ty, total_len, has_null, 0)?
+      SqlArrayBuilder::with_capacity(ty, total_len, has_null, 0)?
     } else {
       let total_i32 = i32::try_from(total_len)
         .map_err(|_| Error::LimitExceeded("array element count overflow"))?;
-      PgArrayBuilder::with_dim_li(ty, &[total_i32], &[lbound], has_null, 0)?
+      SqlArrayBuilder::with_dim_li(ty, &[total_i32], &[lbound], has_null, 0)?
     };
     for idx in 0..self.len() {
       if self.is_null(idx) {
-        builder.push_null();
+        builder.push_null()?;
       } else if self.is_fixed() {
         builder.push_fixed_bytes(self.raw_elem_slice(idx).unwrap_or(&[]));
       } else {
-        builder.push_varlen_bytes(self.raw_elem_slice(idx).unwrap_or(&[]));
+        builder.push_varlen_bytes(self.raw_elem_slice(idx).unwrap_or(&[]))?;
       }
     }
     for idx in 0..other.len() {
       if other.is_null(idx) {
-        builder.push_null();
+        builder.push_null()?;
       } else if other.is_fixed() {
         builder.push_fixed_bytes(other.raw_elem_slice(idx).unwrap_or(&[]));
       } else {
-        builder.push_varlen_bytes(other.raw_elem_slice(idx).unwrap_or(&[]));
+        builder.push_varlen_bytes(other.raw_elem_slice(idx).unwrap_or(&[]))?;
       }
     }
     builder.finish()
@@ -706,29 +667,29 @@ impl<'a> PgArrayRef<'a> {
   }
 }
 
-impl PartialEq for PgArrayRef<'_> {
+impl PartialEq for SqlArrayRef<'_> {
   fn eq(&self, other: &Self) -> bool {
     self.cmp(other) == Ordering::Equal
   }
 }
 
-impl Eq for PgArrayRef<'_> {}
+impl Eq for SqlArrayRef<'_> {}
 
-impl PartialOrd for PgArrayRef<'_> {
+impl PartialOrd for SqlArrayRef<'_> {
   fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
     Some(self.cmp(other))
   }
 }
 
-impl Ord for PgArrayRef<'_> {
+impl Ord for SqlArrayRef<'_> {
   /// PostgreSQL `array_cmp`: element-wise dictionary order first, then total
   /// length, dimension count, dimension lengths and lower bounds.
   fn cmp(&self, other: &Self) -> Ordering {
     if self.0 == other.0 {
       return Ordering::Equal;
     }
-    let l_oid = self.elem_oid();
-    let r_oid = other.elem_oid();
+    let l_oid = self.elem_type_id();
+    let r_oid = other.elem_type_id();
     if l_oid != r_oid {
       return l_oid.cmp(&r_oid);
     }
@@ -773,7 +734,7 @@ impl Ord for PgArrayRef<'_> {
   }
 }
 
-impl fmt::Display for PgArrayRef<'_> {
+impl fmt::Display for SqlArrayRef<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut buf = Vec::with_capacity(self.len().saturating_mul(8).saturating_add(4));
     write_pg_text(self, &mut buf);

@@ -570,7 +570,7 @@ fn utc_micro(micro: i64, offset: i32) -> i64 {
 }
 
 /// PostgreSQL interval comparison on a 30-day month basis.
-fn interval_micro(value: anydb_base::PgInterval) -> i128 {
+fn interval_micro(value: anydb_base::SqlInterval) -> i128 {
   i128::from(value.month)
     .saturating_mul(30 * 86_400_000_000)
     .saturating_add(i128::from(value.day).saturating_mul(86_400_000_000))

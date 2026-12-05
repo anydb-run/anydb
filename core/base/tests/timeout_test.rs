@@ -54,7 +54,7 @@ fn resolve_picks_the_smallest_non_zero_layer() {
 }
 
 #[test]
-fn resolve_falls_through_zero_layers() {
+fn resolve_falls_through_zero_layer() {
   // A zero session leaves the role ceiling.
   let effective = EffectiveTimeout::resolve(TimeoutCfg::default(), TENANT, DATABASE, ROLE);
   assert_eq!(effective.statement_ms, 3_000);
@@ -120,7 +120,7 @@ fn resolve_never_lets_a_session_bypass_a_ceiling() {
 }
 
 #[test]
-fn unlimited_tenant_keeps_child_layers_authoritative() {
+fn unlimited_tenant_keeps_child_layer_authoritative() {
   let unlimited = TimeoutCeiling::default();
 
   // Every child layer also unlimited: no deadline at all.

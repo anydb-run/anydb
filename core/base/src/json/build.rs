@@ -12,10 +12,10 @@ use super::{
   escape::write_escaped_json_str,
 };
 use crate::{
-  array::PgArrayRef,
+  array::SqlArrayRef,
   datum::{Datum, OwnedDatum, write_date, write_time, write_time_tz},
   error::Error,
-  numeric::PgNumeric,
+  numeric::SqlDecimal,
 };
 
 /// Builds a JSONB array from SQL values.
@@ -70,6 +70,9 @@ pub fn jsonb_build_object(pair_li: &[(&str, Datum<'_>)]) -> Result<JsonbDoc, Err
   for (idx, (key, _)) in sorted_li.iter().enumerate() {
     out.extend_from_slice(key.as_bytes());
     let cumulative_end = out.len() - payload_start;
+    if cumulative_end > OFF_MASK as usize {
+      return Err(Error::LimitExceeded("jsonb container exceeds 512 MiB"));
+    }
     let entry = (super::TAG_STRING << TAG_SHIFT) | (cumulative_end as u32);
     let pos = table_start + idx * 4;
     out[pos..pos + 4].copy_from_slice(&entry.to_le_bytes());
@@ -100,9 +103,12 @@ pub fn jsonb_from_datum(datum: Datum<'_>) -> Result<JsonbDoc, Error> {
   if tag == TAG_CONTAINER {
     out.extend_from_slice(&payload);
   } else {
+    if payload.len() > OFF_MASK as usize {
+      return Err(Error::LimitExceeded("jsonb scalar exceeds 512 MiB"));
+    }
     let header = (KIND_SCALAR << KIND_SHIFT) | 1;
     out.extend_from_slice(&header.to_le_bytes());
-    let entry = (tag << TAG_SHIFT) | (payload.len() as u32 & OFF_MASK);
+    let entry = (tag << TAG_SHIFT) | (payload.len() as u32);
     out.extend_from_slice(&entry.to_le_bytes());
     out.extend_from_slice(&payload);
   }
@@ -171,9 +177,9 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
       }
     }
     Datum::Numeric(value) => match value {
-      PgNumeric::NaN => out.push_str("\"NaN\""),
-      PgNumeric::Infinity => out.push_str("\"Infinity\""),
-      PgNumeric::NegInfinity => out.push_str("\"-Infinity\""),
+      SqlDecimal::NaN => out.push_str("\"NaN\""),
+      SqlDecimal::Infinity => out.push_str("\"Infinity\""),
+      SqlDecimal::NegInfinity => out.push_str("\"-Infinity\""),
       _ => {
         let _ = write!(out, "{value}");
       }
@@ -227,7 +233,7 @@ fn write_float_json(value: f64, out: &mut String) {
 }
 
 /// Writes a packed array as nested JSON arrays that preserve its dimensions.
-fn write_array_datum_json(array: &PgArrayRef<'_>, out: &mut String) -> Result<(), Error> {
+fn write_array_datum_json(array: &SqlArrayRef<'_>, out: &mut String) -> Result<(), Error> {
   let ndim = array.ndim();
   if ndim == 0 || array.is_empty() {
     out.push_str("[]");
@@ -246,7 +252,7 @@ fn write_array_datum_json(array: &PgArrayRef<'_>, out: &mut String) -> Result<()
 }
 
 fn write_array_dim_json(
-  array: &PgArrayRef<'_>,
+  array: &SqlArrayRef<'_>,
   dim_li: &[usize],
   flat_idx: &mut usize,
   out: &mut String,

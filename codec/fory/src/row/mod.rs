@@ -5,7 +5,7 @@ mod decode;
 mod encode;
 mod skip;
 
-use anydb_base::{ColId, Datum, PgNumeric, RowSlice};
+use anydb_base::{ColId, Datum, RowSlice, SqlDecimal};
 pub(crate) use decode::decode_body;
 pub(crate) use encode::encode_body;
 
@@ -89,7 +89,7 @@ impl<'a> TableCodec<'a> {
     raw: &'r [u8],
     projection: Projection<'_>,
     missing: Datum<'r>,
-    numeric_li: &'r mut Vec<PgNumeric>,
+    numeric_li: &'r mut Vec<SqlDecimal>,
   ) -> Result<RowSlice<'r>> {
     let spec = DecodeSpec {
       remote: self.schema,
@@ -130,7 +130,7 @@ pub fn decode_payload<'r>(
   local: &TypeDef,
   projection: Projection<'_>,
   missing: Datum<'r>,
-  numeric_li: &'r mut Vec<PgNumeric>,
+  numeric_li: &'r mut Vec<SqlDecimal>,
 ) -> Result<RowSlice<'r>> {
   let mut reader = Reader::new(raw);
   let head = reader.read_u8()?;
@@ -179,7 +179,7 @@ pub fn encode_shared(
 pub fn decode_shared<'r>(
   raw: &'r [u8],
   spec: DecodeSpec<'_, 'r>,
-  numeric_li: &'r mut Vec<PgNumeric>,
+  numeric_li: &'r mut Vec<SqlDecimal>,
 ) -> Result<RowSlice<'r>> {
   let mut reader = Reader::new(raw);
   let row = decode_body(&mut reader, &spec, None, numeric_li)?;

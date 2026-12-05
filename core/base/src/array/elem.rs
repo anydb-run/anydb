@@ -11,18 +11,18 @@ use ipnet::IpNet;
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use super::temporal::{interval_cmp_micro, time_tz_utc_micro};
+use super::temporal::{interval_cmp_micro, interval_span_micro, time_tz_utc, time_tz_utc_micro};
 use crate::{
-  datum::{Datum, OwnedDatum, PgInterval},
+  datum::{Datum, OwnedDatum, SqlInterval},
   error::Error,
   json::JsonbRef,
-  numeric::PgNumeric,
+  numeric::SqlDecimal,
   sql_type::SqlType,
 };
 
-/// Fixed byte width of `ty` when stored directly in a packed [`PgArray`](super::PgArray).
+/// Fixed byte width of `ty` when stored directly in a packed [`SqlArray`](super::SqlArray).
 #[inline]
-pub const fn fixed_elem_width(ty: SqlType) -> Option<usize> {
+pub(super) const fn fixed_elem_width(ty: SqlType) -> Option<usize> {
   match ty {
     SqlType::Bool | SqlType::Int1 | SqlType::Uint1 => Some(1),
     SqlType::Int2 | SqlType::Uint2 => Some(2),
@@ -163,7 +163,7 @@ pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<
       let month = i32::from_le_bytes(slice.get(..4)?.try_into().ok()?);
       let day = i32::from_le_bytes(slice.get(4..8)?.try_into().ok()?);
       let micro = i64::from_le_bytes(slice.get(8..16)?.try_into().ok()?);
-      Some(Datum::Interval(PgInterval { month, day, micro }))
+      Some(Datum::Interval(SqlInterval { month, day, micro }))
     }
     SqlType::Bytea => Some(Datum::Bytea(slice)),
     SqlType::Jsonb => JsonbRef::from_bytes(slice).map(|_| Datum::Jsonb(slice)),
@@ -176,7 +176,7 @@ pub(super) fn decode_owned_varlen_elem(ty: SqlType, slice: &[u8]) -> Option<Owne
   match ty {
     SqlType::Numeric => {
       let text = from_utf8(slice).ok()?;
-      text.parse::<PgNumeric>().ok().map(OwnedDatum::Numeric)
+      text.parse::<SqlDecimal>().ok().map(OwnedDatum::Numeric)
     }
     SqlType::Inet | SqlType::Cidr => decode_inet_bytes(slice).map(OwnedDatum::Inet),
     SqlType::Vector => {
@@ -227,8 +227,8 @@ fn decode_inet_bytes(slice: &[u8]) -> Option<IpNet> {
   }
 }
 
-/// Canonical equality key for a varlen element type, or `None` when the type
-/// has no normalization cheaper than the `O(N*M)` comparison.
+/// Canonical equality key for one element, or `None` when the datum kind does
+/// not match the declared element type.
 pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>> {
   match (ty, item) {
     (SqlType::Numeric, OwnedDatum::Numeric(value)) => Some(value.canonical_key()),
@@ -240,7 +240,7 @@ pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>>
     (SqlType::Vector, OwnedDatum::Vector(value)) => {
       let mut key = Vec::with_capacity(value.len() * 4);
       for item in value {
-        key.extend_from_slice(&item.to_le_bytes());
+        key.extend_from_slice(&normalize_f32(*item).to_le_bytes());
       }
       Some(key)
     }
@@ -250,7 +250,48 @@ pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>>
       reader.write_canonical_json(&mut key);
       Some(key)
     }
+    (SqlType::Float4, OwnedDatum::Float4(value)) => {
+      Some(normalize_f32(*value).to_le_bytes().to_vec())
+    }
+    (SqlType::Float8, OwnedDatum::Float8(value)) => {
+      Some(normalize_f64(*value).to_le_bytes().to_vec())
+    }
+    (SqlType::TimeTz, OwnedDatum::TimeTz(micro, offset)) => {
+      Some(time_tz_utc(*micro, *offset).to_le_bytes().to_vec())
+    }
+    (SqlType::Interval, OwnedDatum::Interval(value)) => Some(
+      interval_span_micro(value.month, value.day, value.micro)
+        .to_le_bytes()
+        .to_vec(),
+    ),
+    // Types without a dedicated canonical form (for example `json`, `raw` or
+    // `clob`) compare by their stored bytes, so the raw payload is the key.
+    (_, OwnedDatum::Bytea(value)) => Some(value.to_vec()),
     _ => None,
+  }
+}
+
+/// Collapses both zero signs to `+0.0` and every NaN payload to `f32::NAN`.
+#[inline]
+const fn normalize_f32(value: f32) -> f32 {
+  if value.is_nan() {
+    f32::NAN
+  } else if value == 0.0 {
+    0.0
+  } else {
+    value
+  }
+}
+
+/// Collapses both zero signs to `+0.0` and every NaN payload to `f64::NAN`.
+#[inline]
+const fn normalize_f64(value: f64) -> f64 {
+  if value.is_nan() {
+    f64::NAN
+  } else if value == 0.0 {
+    0.0
+  } else {
+    value
   }
 }
 
@@ -333,6 +374,12 @@ pub(super) fn owned_array_elem_eq(left: &OwnedDatum, right: &OwnedDatum) -> bool
     }
     (OwnedDatum::Float8(a), OwnedDatum::Float4(b)) => {
       (a.is_nan() && b.is_nan()) || *a == f64::from(*b)
+    }
+    (OwnedDatum::TimeTz(a_micro, a_offset), OwnedDatum::TimeTz(b_micro, b_offset)) => {
+      time_tz_utc(*a_micro, *a_offset) == time_tz_utc(*b_micro, *b_offset)
+    }
+    (OwnedDatum::Interval(a), OwnedDatum::Interval(b)) => {
+      interval_span_micro(a.month, a.day, a.micro) == interval_span_micro(b.month, b.day, b.micro)
     }
     (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => match (
       JsonbRef::from_bytes(a.as_slice()),
@@ -437,8 +484,8 @@ pub(super) fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
       cmp_float_pg(lv, rv)
     }
     SqlType::Numeric => {
-      let lv = from_utf8(l).ok().and_then(|s| s.parse::<PgNumeric>().ok());
-      let rv = from_utf8(r).ok().and_then(|s| s.parse::<PgNumeric>().ok());
+      let lv = from_utf8(l).ok().and_then(|s| s.parse::<SqlDecimal>().ok());
+      let rv = from_utf8(r).ok().and_then(|s| s.parse::<SqlDecimal>().ok());
       lv.cmp(&rv)
     }
     SqlType::TimeTz => {

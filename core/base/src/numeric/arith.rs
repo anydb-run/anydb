@@ -1,44 +1,44 @@
-//! Special-value arithmetic for [`PgNumeric`].
+//! Special-value arithmetic for [`SqlDecimal`].
 
-use super::PgNumeric;
+use super::SqlDecimal;
 
-pub(super) fn sign_product(left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
+pub(super) fn sign_product(left: &SqlDecimal, right: &SqlDecimal) -> SqlDecimal {
   let neg_left = left.is_negative();
   let neg_right = right.is_negative();
   if neg_left ^ neg_right {
-    PgNumeric::NegInfinity
+    SqlDecimal::NegInfinity
   } else {
-    PgNumeric::Infinity
+    SqlDecimal::Infinity
   }
 }
 
-pub(super) fn special_add(left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
+pub(super) fn special_add(left: &SqlDecimal, right: &SqlDecimal) -> SqlDecimal {
   if left.is_nan() || right.is_nan() {
-    return PgNumeric::NaN;
+    return SqlDecimal::NaN;
   }
   match (left, right) {
-    (PgNumeric::Infinity, PgNumeric::NegInfinity)
-    | (PgNumeric::NegInfinity, PgNumeric::Infinity) => PgNumeric::NaN,
-    (PgNumeric::NegInfinity, _) | (_, PgNumeric::NegInfinity) => PgNumeric::NegInfinity,
-    _ => PgNumeric::Infinity,
+    (SqlDecimal::Infinity, SqlDecimal::NegInfinity)
+    | (SqlDecimal::NegInfinity, SqlDecimal::Infinity) => SqlDecimal::NaN,
+    (SqlDecimal::NegInfinity, _) | (_, SqlDecimal::NegInfinity) => SqlDecimal::NegInfinity,
+    _ => SqlDecimal::Infinity,
   }
 }
 
-pub(super) fn special_sub(left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
+pub(super) fn special_sub(left: &SqlDecimal, right: &SqlDecimal) -> SqlDecimal {
   if left.is_nan() || right.is_nan() {
-    return PgNumeric::NaN;
+    return SqlDecimal::NaN;
   }
   match (left, right) {
-    (PgNumeric::Infinity, PgNumeric::Infinity)
-    | (PgNumeric::NegInfinity, PgNumeric::NegInfinity) => PgNumeric::NaN,
-    (PgNumeric::NegInfinity, _) | (_, PgNumeric::Infinity) => PgNumeric::NegInfinity,
-    _ => PgNumeric::Infinity,
+    (SqlDecimal::Infinity, SqlDecimal::Infinity)
+    | (SqlDecimal::NegInfinity, SqlDecimal::NegInfinity) => SqlDecimal::NaN,
+    (SqlDecimal::NegInfinity, _) | (_, SqlDecimal::Infinity) => SqlDecimal::NegInfinity,
+    _ => SqlDecimal::Infinity,
   }
 }
 
-pub(super) fn special_mul(left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
+pub(super) fn special_mul(left: &SqlDecimal, right: &SqlDecimal) -> SqlDecimal {
   if left.is_nan() || right.is_nan() || left.is_zero() || right.is_zero() {
-    PgNumeric::NaN
+    SqlDecimal::NaN
   } else {
     sign_product(left, right)
   }

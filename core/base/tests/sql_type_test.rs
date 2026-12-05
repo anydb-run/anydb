@@ -1,21 +1,21 @@
-use anydb_base::{Oid, SqlType};
+use anydb_base::SqlType;
 
 #[test]
-fn every_type_round_trip_through_oid() {
+fn every_type_round_trip_through_type_id() {
   for sql_type in SqlType::list() {
-    assert_eq!(SqlType::from_oid(sql_type.oid()), Some(sql_type));
+    assert_eq!(SqlType::from_type_id(sql_type.type_id()), Some(sql_type));
     assert!(!sql_type.name().is_empty());
   }
 }
 
 #[test]
-fn extension_range_is_explicit() {
-  assert!(SqlType::Int1.is_extension());
-  assert!(SqlType::Uint128.is_extension());
-  assert!(!SqlType::Int4.is_extension());
-  assert_eq!(SqlType::Int8.oid(), Oid(20));
-  assert_eq!(SqlType::Timestamp.oid(), Oid(1114));
-  assert_eq!(SqlType::Uuid.oid(), Oid(2950));
+fn out_of_range_type_id_is_rejected() {
+  let max = SqlType::list()
+    .map(SqlType::type_id)
+    .max()
+    .expect("the type table is not empty");
+  assert!(SqlType::from_type_id(max + 1).is_none());
+  assert!(SqlType::from_type_id(u32::MAX).is_none());
 }
 
 #[test]
@@ -40,17 +40,14 @@ const DIALECT_TYPE_LI: [SqlType; 7] = [
 ];
 
 #[test]
-fn dialect_types_round_trip_through_oid_and_array() {
+fn dialect_type_round_trip_through_array() {
   for sql_type in DIALECT_TYPE_LI {
-    assert!(sql_type.is_extension());
-    assert_eq!(SqlType::from_oid(sql_type.oid()), Some(sql_type));
-    let array_oid = sql_type.array_oid().expect("dialect type has an array OID");
-    assert_eq!(SqlType::element_type(array_oid), Some(sql_type));
+    assert_eq!(sql_type.array_of().array_element(), Some(sql_type));
   }
 }
 
 #[test]
-fn dialect_type_names_and_categories() {
+fn dialect_type_name_and_category() {
   assert_eq!(SqlType::Year.name(), "year");
   assert_eq!(SqlType::Set64.name(), "set64");
   assert_eq!(SqlType::BinaryFloat.name(), "binary_float");

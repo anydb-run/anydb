@@ -317,7 +317,7 @@ const fn scalar_rust(kind: Scalar) -> &'static str {
     Scalar::Bytes | Scalar::Jsonb => "FdlBytes",
     Scalar::Uuid => "Uuid",
     Scalar::Timestamp => "Timestamp",
-    Scalar::Decimal => "PgNumeric",
+    Scalar::Decimal => "SqlDecimal",
     Scalar::Json => "Value",
   }
 }

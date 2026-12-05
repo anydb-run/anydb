@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use anydb_base::{BatchChunk, Datum, Error, KeyRange, PgNumeric, SqlType, TenantId};
+use anydb_base::{BatchChunk, Datum, Error, KeyRange, SqlDecimal, SqlType, TenantId};
 
 fn main() -> Result<(), Error> {
   // Tenant 0 is reserved for the system catalog; user tenants are non-zero.
@@ -14,7 +14,7 @@ fn main() -> Result<(), Error> {
   assert!(range.contains(b"user:1"));
 
   // PostgreSQL numeric carries NaN and both infinities.
-  let value = PgNumeric::from_str("12.34")?;
+  let value = SqlDecimal::from_str("12.34")?;
   assert_eq!(value.to_string(), "12.34");
 
   // A columnar batch holds fixed-width columns and a separate null bitmap.

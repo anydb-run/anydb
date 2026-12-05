@@ -673,7 +673,7 @@ pub unsafe extern "C" fn heap_form_tuple(
     let mut ty_li = Vec::with_capacity(n);
     for i in 0..n {
       let oid = (*base.add(i)).atttypid;
-      let ty = SqlType::from_oid(Oid(oid)).unwrap_or(SqlType::Text);
+      let ty = OidMap::from_oid(Oid(oid)).unwrap_or(SqlType::Text);
       let null_flag = !isnull.is_null() && *isnull.add(i);
       let d = if values.is_null() { 0 } else { *values.add(i) };
       let val = pg_datum_to_owned(d, null_flag, ty).unwrap_or(OwnedDatum::Null);

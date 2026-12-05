@@ -1,16 +1,15 @@
 //! Indexed binary JSONB encoding from a parsed JSON value.
 
-use hipstr::LocalHipByt;
 use itoa::Buffer as ItoaBuffer;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 use zmij::Buffer as ZmijBuffer;
 
 use super::{
-  COUNT_MASK, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, MAX_JSON_DEPTH, OFF_MASK,
-  TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING, TAG_TRUE,
-  cmp_key_bytes,
+  COUNT_MASK, JSONB_BIN_MAGIC, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, MAX_JSON_DEPTH,
+  OFF_MASK, TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING,
+  TAG_TRUE, cmp_key_bytes,
 };
-use crate::{array::PgArrayRef, error::Error, numeric::PgNumeric};
+use crate::{array::SqlArrayRef, error::Error, numeric::SqlDecimal};
 
 pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
   if depth > MAX_JSON_DEPTH {
@@ -207,23 +206,41 @@ pub(crate) fn write_datum_payload(
       Ok(TAG_STRING)
     }
     Datum::Jsonb(raw) => {
-      let doc = super::super::JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
+      // Validate the borrowed document in place; an owned clone would double
+      // the copy cost before the bytes are appended anyway.
+      if raw.first().copied() != Some(JSONB_BIN_MAGIC) {
+        return Err(Error::InvalidText("invalid jsonb datum"));
+      }
+      let doc_depth = super::validate::validate_container(&raw[1..], 0)
         .ok_or(Error::InvalidText("invalid jsonb datum"))?;
-      out.extend_from_slice(&doc.as_bytes()[1..]);
+      if depth + doc_depth > MAX_JSON_DEPTH {
+        return Err(Error::LimitExceeded("jsonb nesting exceeds 64 levels"));
+      }
+      out.extend_from_slice(&raw[1..]);
       Ok(TAG_CONTAINER)
     }
     Datum::Float4(value) => push_f64(f64::from(value), out),
     Datum::Float8(value) => push_f64(value, out),
     Datum::Numeric(value) => push_numeric(value, out),
     Datum::Vector(value_li) => {
+      if value_li.len() > COUNT_MASK as usize {
+        return Err(Error::LimitExceeded("jsonb array element count overflow"));
+      }
       let header = (KIND_ARRAY << KIND_SHIFT) | (value_li.len() as u32);
       out.extend_from_slice(&header.to_le_bytes());
       let table_start = out.len();
-      out.resize(table_start + value_li.len() * 4, 0);
+      let table_len = value_li
+        .len()
+        .checked_mul(4)
+        .ok_or(Error::LimitExceeded("jsonb entry table overflow"))?;
+      out.resize(table_start + table_len, 0);
       let payload_start = out.len();
       for (idx, value) in value_li.iter().enumerate() {
         let tag = push_f64(f64::from(*value), out)?;
         let cumulative_end = out.len() - payload_start;
+        if cumulative_end > OFF_MASK as usize {
+          return Err(Error::LimitExceeded("jsonb container exceeds 512 MiB"));
+        }
         let entry = (tag << TAG_SHIFT) | (cumulative_end as u32);
         let pos = table_start + idx * 4;
         out[pos..pos + 4].copy_from_slice(&entry.to_le_bytes());
@@ -259,7 +276,7 @@ pub(crate) fn write_datum_payload(
 
 /// Encodes one packed array dimension as a nested JSON array container.
 fn write_array_payload(
-  array: PgArrayRef<'_>,
+  array: SqlArrayRef<'_>,
   dim_li: &[usize],
   flat_idx: &mut usize,
   out: &mut Vec<u8>,
@@ -362,17 +379,17 @@ fn push_f64(value: f64, out: &mut Vec<u8>) -> Result<u32, Error> {
   }
 }
 
-fn push_numeric(value: &PgNumeric, out: &mut Vec<u8>) -> Result<u32, Error> {
+fn push_numeric(value: &SqlDecimal, out: &mut Vec<u8>) -> Result<u32, Error> {
   match value {
-    PgNumeric::NaN => {
+    SqlDecimal::NaN => {
       out.extend_from_slice(b"NaN");
       Ok(TAG_STRING)
     }
-    PgNumeric::Infinity => {
+    SqlDecimal::Infinity => {
       out.extend_from_slice(b"Infinity");
       Ok(TAG_STRING)
     }
-    PgNumeric::NegInfinity => {
+    SqlDecimal::NegInfinity => {
       out.extend_from_slice(b"-Infinity");
       Ok(TAG_STRING)
     }

@@ -4,8 +4,8 @@ use core::slice::from_ref;
 use std::rc::Rc;
 
 use anydb_base::{
-  JsonbDoc, OwnedDatum, PgArray, PgArrayBuilder, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_SYNTAX_ERROR,
-  SqlType,
+  JsonbDoc, OwnedDatum, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_SYNTAX_ERROR, SqlArray,
+  SqlArrayBuilder, SqlType,
 };
 /// PostgreSQL `null_value_not_allowed`.
 const SQLSTATE_NULL_VALUE_NOT_ALLOWED: &str = "22004";
@@ -51,11 +51,11 @@ fn array(values: &[Option<&str>]) -> OwnedDatum {
   let has_null = values.iter().any(Option::is_none);
   let blob_hint: usize = values.iter().flatten().map(|value| value.len()).sum();
   let mut builder =
-    PgArrayBuilder::with_capacity(SqlType::Text, values.len(), has_null, blob_hint).unwrap();
+    SqlArrayBuilder::with_capacity(SqlType::Text, values.len(), has_null, blob_hint).unwrap();
   for value in values {
     match value {
-      Some(item) => builder.push_varlen_bytes(item.as_bytes()),
-      None => builder.push_null(),
+      Some(item) => builder.push_varlen_bytes(item.as_bytes()).unwrap(),
+      None => builder.push_null().unwrap(),
     }
   }
   OwnedDatum::Array(builder.finish().unwrap())
@@ -157,7 +157,7 @@ fn avals_preserves_nulls_and_akeys_is_sorted() {
 #[test]
 fn hstore_from_array_validates_shape_and_type() {
   let registry = registry();
-  let odd = OwnedDatum::Array(PgArray::from_text_slice(&["a"]));
+  let odd = OwnedDatum::Array(SqlArray::from_text_slice(&["a"]).unwrap());
   let mut ctx = LocalPluginCallCtx::default();
   assert!(
     registry
@@ -168,7 +168,7 @@ fn hstore_from_array_validates_shape_and_type() {
   );
 
   let matrix =
-    OwnedDatum::Array(PgArray::parse_pg_text(SqlType::Text, b"{{a,b,c},{d,e,f}}").unwrap());
+    OwnedDatum::Array(SqlArray::parse_pg_text(SqlType::Text, b"{{a,b,c},{d,e,f}}").unwrap());
   assert!(
     registry
       .resolve_func("hstore", 1)
@@ -178,7 +178,7 @@ fn hstore_from_array_validates_shape_and_type() {
   );
 
   let cube = OwnedDatum::Array(
-    PgArray::parse_pg_text(SqlType::Text, b"{{{\"a\",\"1\"}},{{\"b\",\"2\"}}}").unwrap(),
+    SqlArray::parse_pg_text(SqlType::Text, b"{{{\"a\",\"1\"}},{{\"b\",\"2\"}}}").unwrap(),
   );
   assert!(
     registry
@@ -188,7 +188,7 @@ fn hstore_from_array_validates_shape_and_type() {
       .is_err()
   );
 
-  let int_array = OwnedDatum::Array(PgArray::from_i32_slice(&[1, 2]));
+  let int_array = OwnedDatum::Array(SqlArray::from_i32_slice(&[1, 2]).unwrap());
   let err = registry
     .resolve_func("hstore", 1)
     .unwrap()
@@ -217,7 +217,7 @@ fn hstore_from_array_validates_shape_and_type() {
   );
 
   let two_columns =
-    OwnedDatum::Array(PgArray::parse_pg_text(SqlType::Text, b"{{a,1},{b,2}}").unwrap());
+    OwnedDatum::Array(SqlArray::parse_pg_text(SqlType::Text, b"{{a,1},{b,2}}").unwrap());
   assert_eq!(
     text_of(
       &registry
@@ -239,7 +239,10 @@ fn slice_rejects_non_text_and_ignores_null_keys() {
     .resolve_func("slice", 2)
     .unwrap()
     .eval_scalar(
-      &[hs.clone(), OwnedDatum::Array(PgArray::from_i32_slice(&[1]))],
+      &[
+        hs.clone(),
+        OwnedDatum::Array(SqlArray::from_i32_slice(&[1]).unwrap()),
+      ],
       &mut ctx,
     )
     .unwrap_err();
@@ -261,7 +264,7 @@ fn slice_rejects_non_text_and_ignores_null_keys() {
     .unwrap();
   assert_eq!(text_of(&sliced), "");
 
-  let key_matrix = OwnedDatum::Array(PgArray::parse_pg_text(SqlType::Text, b"{{b,x}}").unwrap());
+  let key_matrix = OwnedDatum::Array(SqlArray::parse_pg_text(SqlType::Text, b"{{b,x}}").unwrap());
   let sliced = registry
     .resolve_func("slice_array", 2)
     .unwrap()

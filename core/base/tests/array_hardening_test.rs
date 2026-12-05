@@ -1,13 +1,13 @@
 //! PostgreSQL array parsing, comparison, subscript and text-element edge cases.
 
-use anydb_base::{Datum, OwnedDatum, PgArray, PgArrayBuilder, PgInterval, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlArray, SqlArrayBuilder, SqlInterval, SqlType};
 
-fn parse(ty: SqlType, text: &str) -> PgArray {
-  PgArray::parse_pg_text(ty, text.as_bytes()).expect("valid array text")
+fn parse(ty: SqlType, text: &str) -> SqlArray {
+  SqlArray::parse_pg_text(ty, text.as_bytes()).expect("valid array text")
 }
 
 #[test]
-fn multibyte_escapes_and_escaped_literals_are_preserved() {
+fn multibyte_escape_and_escaped_literal_are_preserved() {
   let arr = parse(SqlType::Text, r#"{"\你"}"#);
   assert_eq!(arr.as_ref().get_str(0), Some("你"));
 
@@ -19,11 +19,11 @@ fn multibyte_escapes_and_escaped_literals_are_preserved() {
 }
 
 #[test]
-fn malformed_bounds_and_empty_dimensions_are_rejected() {
-  assert!(PgArray::parse_pg_text(SqlType::Int4, b"[1:3]={1,2}").is_err());
-  assert!(PgArray::parse_pg_text(SqlType::Int4, b"{{}}").is_err());
-  assert!(PgArray::parse_pg_text(SqlType::Int4, b"{1,2").is_err());
-  assert!(PgArray::parse_pg_text(SqlType::Int4, b"[1:2]={1,2}").is_ok());
+fn malformed_bound_and_empty_dimension_are_rejected() {
+  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:3]={1,2}").is_err());
+  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"{{}}").is_err());
+  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"{1,2").is_err());
+  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:2]={1,2}").is_ok());
 }
 
 #[test]
@@ -37,30 +37,30 @@ fn position_clamps_start_below_the_lower_bound() {
 
 #[test]
 fn array_ordering_is_element_first_then_shape() {
-  let shorter = PgArray::from_i32_slice(&[2]);
-  let longer = PgArray::from_i32_slice(&[1, 2]);
+  let shorter = SqlArray::from_i32_slice(&[2]).unwrap();
+  let longer = SqlArray::from_i32_slice(&[1, 2]).unwrap();
   assert!(shorter > longer);
 
-  let same_prefix_a = PgArray::from_i32_slice(&[1]);
-  let same_prefix_b = PgArray::from_i32_slice(&[1, 2]);
+  let same_prefix_a = SqlArray::from_i32_slice(&[1]).unwrap();
+  let same_prefix_b = SqlArray::from_i32_slice(&[1, 2]).unwrap();
   assert!(same_prefix_a < same_prefix_b);
 }
 
 #[test]
-fn float_arrays_follow_postgresql_total_order() {
-  let nan = PgArray::from_f64_slice(&[f64::NAN]);
-  let infinity = PgArray::from_f64_slice(&[f64::INFINITY]);
-  let negative_infinity = PgArray::from_f64_slice(&[f64::NEG_INFINITY]);
+fn float_array_follow_postgresql_total_order() {
+  let nan = SqlArray::from_f64_slice(&[f64::NAN]).unwrap();
+  let infinity = SqlArray::from_f64_slice(&[f64::INFINITY]).unwrap();
+  let negative_infinity = SqlArray::from_f64_slice(&[f64::NEG_INFINITY]).unwrap();
   assert!(nan > infinity);
   assert!(infinity > negative_infinity);
   assert_eq!(
-    PgArray::from_f64_slice(&[-0.0]),
-    PgArray::from_f64_slice(&[0.0])
+    SqlArray::from_f64_slice(&[-0.0]).unwrap(),
+    SqlArray::from_f64_slice(&[0.0]).unwrap()
   );
 }
 
 #[test]
-fn temporal_and_vector_elements_round_trip_from_text() {
+fn temporal_and_vector_element_round_trip_from_text() {
   let date = parse(SqlType::Date, r#"{"2018-01-01"}"#);
   assert!(matches!(
     date.as_ref().get_owned(0),
@@ -85,7 +85,7 @@ fn temporal_and_vector_elements_round_trip_from_text() {
   match interval.as_ref().get_owned(0) {
     Some(OwnedDatum::Interval(value)) => assert_eq!(
       value,
-      PgInterval {
+      SqlInterval {
         month: 14,
         day: 3,
         micro: 14_706_000_000,
@@ -112,10 +112,66 @@ fn boolean_text_is_case_insensitive() {
 }
 
 #[test]
+fn time_literal_rejects_negative_and_fractional_hour_24() {
+  assert!(SqlArray::parse_pg_text(SqlType::Time, b"{24:00:00}").is_ok());
+  assert!(SqlArray::parse_pg_text(SqlType::Time, b"{24:00:00.5}").is_err());
+  assert!(SqlArray::parse_pg_text(SqlType::Time, b"{-01:00:00}").is_err());
+}
+
+#[test]
+fn float_and_temporal_key_match_comparison() {
+  let nan_payload = SqlArray::from_datum_slice(
+    SqlType::Float8,
+    &[Datum::Float8(f64::from_bits(0x7ff8_0000_0000_0001))],
+  )
+  .unwrap();
+  let nan_std = SqlArray::from_datum_slice(SqlType::Float8, &[Datum::Float8(f64::NAN)]).unwrap();
+  assert!(nan_std.as_ref().contains(nan_payload.as_ref()));
+
+  let zero = SqlArray::from_datum_slice(SqlType::Float8, &[Datum::Float8(0.0)]).unwrap();
+  let negative_zero = SqlArray::from_datum_slice(SqlType::Float8, &[Datum::Float8(-0.0)]).unwrap();
+  assert!(negative_zero.as_ref().contains(zero.as_ref()));
+
+  let utc =
+    SqlArray::from_datum_slice(SqlType::TimeTz, &[Datum::TimeTz(3_600_000_000, 3_600)]).unwrap();
+  let same_instant = SqlArray::from_datum_slice(SqlType::TimeTz, &[Datum::TimeTz(0, 0)]).unwrap();
+  assert!(utc.as_ref().contains(same_instant.as_ref()));
+  assert_eq!(utc.as_ref().any_eq(Datum::TimeTz(0, 0)), Some(true));
+
+  let month = SqlArray::from_datum_slice(
+    SqlType::Interval,
+    &[Datum::Interval(SqlInterval {
+      month: 1,
+      day: 0,
+      micro: 0,
+    })],
+  )
+  .unwrap();
+  let thirty_day = SqlArray::from_datum_slice(
+    SqlType::Interval,
+    &[Datum::Interval(SqlInterval {
+      month: 0,
+      day: 30,
+      micro: 0,
+    })],
+  )
+  .unwrap();
+  assert!(month.as_ref().contains(thirty_day.as_ref()));
+  assert_eq!(
+    month.as_ref().any_eq(Datum::Interval(SqlInterval {
+      month: 0,
+      day: 30,
+      micro: 0,
+    })),
+    Some(true)
+  );
+}
+
+#[test]
 fn builder_upgrades_to_a_null_bitmap_on_demand() {
-  let mut builder = PgArrayBuilder::with_capacity(SqlType::Int4, 2, false, 0).unwrap();
+  let mut builder = SqlArrayBuilder::with_capacity(SqlType::Int4, 2, false, 0).unwrap();
   builder.push_fixed_bytes(&7_i32.to_le_bytes());
-  builder.push_null();
+  builder.push_null().unwrap();
   let array = builder.finish().unwrap();
   let reader = array.as_ref();
   assert!(reader.has_null());

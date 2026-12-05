@@ -17,7 +17,7 @@ static KEYWORD_SET: Set<&'static str> = phf_set! {
 static RESERVED_DECL_SET: Set<&'static str> = phf_set! {
   "FdlBytes", "ForyDeclKind", "ForyFieldMeta", "ForySchemaMeta", "DecodeContext",
   "EncodeContext", "ForyDecode", "ForyEncode", "ForyTypeDef", "Result", "TypeDef",
-  "FieldDef", "ForyType", "Error", "Uuid", "Timestamp", "PgNumeric", "Value",
+  "FieldDef", "ForyType", "Error", "Uuid", "Timestamp", "SqlDecimal", "Value",
   "BTreeMap", "Option", "Vec", "Box", "String",
 };
 

@@ -195,7 +195,7 @@ unsafe fn name_text_cmp(name: *const c_void, text: *const c_void, name_on_left: 
 
 /// Mirrors `Interval` (`TimeOffset time; int32 day; int32 month;`).
 #[repr(C)]
-struct PgInterval {
+struct SqlInterval {
   time: i64,
   day: i32,
   month: i32,
@@ -567,12 +567,12 @@ v1_shim!(timetz_cmp, "timetz_cmp", |fc| {
   ret_i32(order as i32)
 });
 v1_shim!(interval_cmp, "interval_cmp", |fc| {
-  let left = arg_ptr(fc, 0).cast::<PgInterval>();
-  let right = arg_ptr(fc, 1).cast::<PgInterval>();
+  let left = arg_ptr(fc, 0).cast::<SqlInterval>();
+  let right = arg_ptr(fc, 1).cast::<SqlInterval>();
   if left.is_null() || right.is_null() {
     return 0;
   }
-  let span = |value: &PgInterval| -> i128 {
+  let span = |value: &SqlInterval| -> i128 {
     value.time as i128
       + value.day as i128 * USECS_PER_DAY as i128
       + value.month as i128 * INTERVAL_DAYS_PER_MONTH * USECS_PER_DAY as i128

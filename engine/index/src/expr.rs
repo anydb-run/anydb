@@ -13,7 +13,7 @@
 
 use core::{ops::Range, str};
 
-use anydb_base::{ColId, Datum, Oid, OwnedDatum, SqlType};
+use anydb_base::{ColId, Datum, OwnedDatum, SqlType};
 use anydb_expr::{
   BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, eval_row,
 };
@@ -480,7 +480,7 @@ impl Writer {
       ExprNode::Cast { arg, to } => {
         self.u8(tag::CAST);
         self.u32(arg.0);
-        self.u32(to.oid().0);
+        self.u32(to.type_id());
       }
       ExprNode::FuncCall { id, arg_li } => {
         self.u8(tag::FUNC_CALL);
@@ -652,8 +652,7 @@ impl<'a> Reader<'a> {
       tag::NULL_IF => ExprNode::NullIf(ExprId(self.u32()?), ExprId(self.u32()?)),
       tag::CAST => {
         let arg = ExprId(self.u32()?);
-        let oid = Oid::new(self.u32()?);
-        let to = SqlType::from_oid(oid).ok_or(Error::BadExprRaw)?;
+        let to = SqlType::from_type_id(self.u32()?).ok_or(Error::BadExprRaw)?;
         ExprNode::Cast { arg, to }
       }
       tag::FUNC_CALL => {

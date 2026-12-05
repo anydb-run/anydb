@@ -430,7 +430,7 @@ fn array_value(elem_ty: SqlType, row_li: &[DataRow]) -> Result<OwnedDatum> {
     .iter()
     .map(|row| row.first().cloned().unwrap_or(OwnedDatum::Null))
     .collect();
-  Ok(OwnedDatum::Array(PgArray::from_owned_slice(
+  Ok(OwnedDatum::Array(SqlArray::from_owned_slice(
     elem_ty, &item_li,
   )?))
 }

@@ -6,7 +6,7 @@ use anydb_int::{Int128, Uint128};
 use bigdecimal::BigDecimal;
 
 use super::{
-  MAX_SMALL_SCALE, PgNumeric,
+  MAX_SMALL_SCALE, SqlDecimal,
   small::{CompactI128, POW10},
 };
 use crate::error::Error;
@@ -18,7 +18,7 @@ const MAX_INTEGER_DIGIT_LEN: usize = 131_072;
 const MAX_FRACTION_DIGIT_LEN: usize = 16_383;
 
 /// Fast zero-allocation parser for decimal literals up to 38 digits.
-fn parse_small_ascii(raw: &[u8]) -> Option<PgNumeric> {
+fn parse_small_ascii(raw: &[u8]) -> Option<SqlDecimal> {
   if raw.is_empty() || raw.len() > 64 {
     return None;
   }
@@ -116,7 +116,7 @@ fn parse_small_ascii(raw: &[u8]) -> Option<PgNumeric> {
   } else {
     i128::try_from(coef).ok()?
   };
-  Some(PgNumeric::Small {
+  Some(SqlDecimal::Small {
     coef: CompactI128::new(signed),
     scale: scale as i16,
   })
@@ -196,7 +196,7 @@ fn validate_wide_literal(raw: &str) -> bool {
   scale <= MAX_FRACTION_DIGIT_LEN as i64 && int_digit <= MAX_INTEGER_DIGIT_LEN as i64
 }
 
-impl FromStr for PgNumeric {
+impl FromStr for SqlDecimal {
   type Err = Error;
 
   fn from_str(text: &str) -> Result<Self, Self::Err> {
@@ -226,7 +226,7 @@ impl FromStr for PgNumeric {
   }
 }
 
-impl From<BigDecimal> for PgNumeric {
+impl From<BigDecimal> for SqlDecimal {
   #[inline]
   fn from(value: BigDecimal) -> Self {
     Self::finite(value)
@@ -236,7 +236,7 @@ impl From<BigDecimal> for PgNumeric {
 macro_rules! from_integer {
   ($($ty:ty),* $(,)?) => {
     $(
-      impl From<$ty> for PgNumeric {
+      impl From<$ty> for SqlDecimal {
         #[inline]
         fn from(value: $ty) -> Self {
           Self::Small {
@@ -251,7 +251,7 @@ macro_rules! from_integer {
 
 from_integer!(i8, i16, i32, i64, u8, u16, u32, u64);
 
-impl From<i128> for PgNumeric {
+impl From<i128> for SqlDecimal {
   #[inline]
   fn from(value: i128) -> Self {
     Self::Small {
@@ -261,7 +261,7 @@ impl From<i128> for PgNumeric {
   }
 }
 
-impl From<u128> for PgNumeric {
+impl From<u128> for SqlDecimal {
   #[inline]
   fn from(value: u128) -> Self {
     match i128::try_from(value) {
@@ -274,7 +274,7 @@ impl From<u128> for PgNumeric {
   }
 }
 
-impl From<Int128> for PgNumeric {
+impl From<Int128> for SqlDecimal {
   #[inline]
   fn from(value: Int128) -> Self {
     Self::Small {
@@ -284,7 +284,7 @@ impl From<Int128> for PgNumeric {
   }
 }
 
-impl From<Uint128> for PgNumeric {
+impl From<Uint128> for SqlDecimal {
   #[inline]
   fn from(value: Uint128) -> Self {
     Self::from(value.get())

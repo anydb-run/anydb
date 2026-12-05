@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use anydb_base::{ColId, IndexId, OwnedDatum, PgNumeric, TableId};
+use anydb_base::{ColId, IndexId, OwnedDatum, SqlDecimal, TableId};
 use anydb_catalog::{GeneratedKind, TableMeta};
 
 use crate::error::EngineError;
@@ -106,7 +106,7 @@ fn external_byte_cnt(value: &OwnedDatum) -> usize {
     OwnedDatum::Text(text) if !text.is_inline() => text.capacity(),
     OwnedDatum::Bytea(raw) | OwnedDatum::Jsonb(raw) if !raw.is_inline() => raw.capacity(),
     OwnedDatum::Vector(vec) => vec.capacity().saturating_mul(size_of::<f32>()),
-    OwnedDatum::Numeric(PgNumeric::Big(_)) => 64,
+    OwnedDatum::Numeric(SqlDecimal::Big(_)) => 64,
     _ => 0,
   }
 }

@@ -1,7 +1,7 @@
 //! Calendar, time and interval parsing primitives shared by array element
 //! parsing and text rendering.
 
-use crate::datum::PgInterval;
+use crate::datum::SqlInterval;
 
 /// Days from the Unix epoch for a proleptic Gregorian date.
 fn unix_day_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
@@ -64,6 +64,8 @@ pub(super) fn parse_time_micro(text: &str) -> Option<i64> {
 fn parse_clock_micro(text: &str, wide_hour: bool) -> Option<i64> {
   let text = text.trim();
   let (body, negative) = match text.strip_prefix('-') {
+    // A negative clock reading is only meaningful as an interval component.
+    Some(_) if !wide_hour => return None,
     Some(rest) => (rest, true),
     None => (text.strip_prefix('+').unwrap_or(text), false),
   };
@@ -85,9 +87,6 @@ fn parse_clock_micro(text: &str, wide_hour: bool) -> Option<i64> {
   {
     return None;
   }
-  if !wide_hour && hour == 24 && (minute != 0 || second != 0) {
-    return None;
-  }
   let mut micro = 0_i64;
   let mut scale = 100_000_i64;
   for byte in fraction.bytes() {
@@ -98,6 +97,10 @@ fn parse_clock_micro(text: &str, wide_hour: bool) -> Option<i64> {
       micro += i64::from(byte - b'0') * scale;
       scale /= 10;
     }
+  }
+  // `24:00:00` is the only accepted hour-24 form; any fraction is invalid.
+  if !wide_hour && hour == 24 && (minute != 0 || second != 0 || micro != 0) {
+    return None;
   }
   let total = hour
     .checked_mul(3_600_000_000)?
@@ -165,8 +168,8 @@ pub(super) fn parse_timestamp_micro(text: &str) -> Option<i64> {
     .checked_sub(i64::from(offset).checked_mul(1_000_000)?)
 }
 
-/// Parses the interval text produced by [`PgInterval`] display.
-pub(super) fn parse_interval(text: &str) -> Option<PgInterval> {
+/// Parses the interval text produced by [`SqlInterval`] display.
+pub(super) fn parse_interval(text: &str) -> Option<SqlInterval> {
   let mut token_iter = text.split_ascii_whitespace();
   let mut month = 0_i32;
   let mut day = 0_i32;
@@ -196,7 +199,7 @@ pub(super) fn parse_interval(text: &str) -> Option<PgInterval> {
       return None;
     }
   }
-  saw_token.then_some(PgInterval { month, day, micro })
+  saw_token.then_some(SqlInterval { month, day, micro })
 }
 
 /// Parses a `[1.0,2.0]` vector literal.
@@ -211,11 +214,25 @@ pub(super) fn parse_vector(text: &str) -> Option<Vec<f32>> {
     .collect()
 }
 
+/// Microseconds after UTC midnight for a `timetz` value and its offset.
+#[inline]
+pub(super) fn time_tz_utc(micro: i64, offset: i32) -> i128 {
+  i128::from(micro) - i128::from(offset) * 1_000_000
+}
+
 /// Decodes `timetz` bytes into microseconds after UTC midnight.
 pub(super) fn time_tz_utc_micro(raw: &[u8]) -> Option<i128> {
   let micro = i64::from_le_bytes(raw.get(..8)?.try_into().ok()?);
   let offset = i32::from_le_bytes(raw.get(8..12)?.try_into().ok()?);
-  Some(i128::from(micro) - i128::from(offset) * 1_000_000)
+  Some(time_tz_utc(micro, offset))
+}
+
+/// PostgreSQL's comparable microsecond span for interval components.
+///
+/// A month counts as 30 days and a day as 24 hours, matching `interval_cmp`.
+#[inline]
+pub(super) fn interval_span_micro(month: i32, day: i32, micro: i64) -> i128 {
+  i128::from(month) * 2_592_000_000_000 + i128::from(day) * 86_400_000_000 + i128::from(micro)
 }
 
 /// Decodes `interval` bytes into PostgreSQL's comparable microsecond span.
@@ -223,6 +240,5 @@ pub(super) fn interval_cmp_micro(raw: &[u8]) -> Option<i128> {
   let month = i32::from_le_bytes(raw.get(..4)?.try_into().ok()?);
   let day = i32::from_le_bytes(raw.get(4..8)?.try_into().ok()?);
   let micro = i64::from_le_bytes(raw.get(8..16)?.try_into().ok()?);
-  let day_micro = 86_400_i128 * 1_000_000;
-  Some(i128::from(month) * 30 * day_micro + i128::from(day) * day_micro + i128::from(micro))
+  Some(interval_span_micro(month, day, micro))
 }

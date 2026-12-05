@@ -8,10 +8,9 @@ use core::{cmp::Ordering, str::from_utf8};
 use std::borrow::Cow;
 
 use anydb_base::{
-  Datum, JsonbDoc, OwnedDatum, PgArray, PgArrayBuilder, PgArrayRef, SQLSTATE_DATA_EXCEPTION,
-  SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_SYNTAX_ERROR, SqlType, jsonb_build_object,
-  write_datum_json,
+  Datum, JsonbDoc, OwnedDatum, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_SYNTAX_ERROR,
+  SqlArray, SqlArrayBuilder, SqlArrayRef, SqlType, jsonb_build_object, write_datum_json,
 };
 use anydb_plugin_spi::{
   PgPlugin, PluginErr, PluginFuncDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
@@ -545,7 +544,7 @@ fn text_arg(datum: &OwnedDatum) -> Result<&str> {
   }
 }
 
-fn ensure_text_array(array: PgArrayRef<'_>) -> Result<()> {
+fn ensure_text_array(array: SqlArrayRef<'_>) -> Result<()> {
   if !array.is_empty() && !is_text_elem(array.elem_type()) {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
@@ -555,7 +554,7 @@ fn ensure_text_array(array: PgArrayRef<'_>) -> Result<()> {
   Ok(())
 }
 
-fn array_text_at(array: PgArrayRef<'_>, idx: usize) -> Result<Option<&str>> {
+fn array_text_at(array: SqlArrayRef<'_>, idx: usize) -> Result<Option<&str>> {
   if array.is_null(idx) {
     return Ok(None);
   }
@@ -658,7 +657,9 @@ fn fn_akeys(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDa
   };
   let pair_li = sorted_pair_li(text_arg(raw)?)?;
   let key_li: Vec<&str> = pair_li.iter().map(|(key, _)| key.as_ref()).collect();
-  Ok(OwnedDatum::Array(PgArray::from_text_slice(&key_li)))
+  SqlArray::from_text_slice(&key_li)
+    .map(OwnedDatum::Array)
+    .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array length"))
 }
 
 fn fn_avals(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -673,12 +674,16 @@ fn fn_avals(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDa
     .map(|value| value.len())
     .sum();
   let mut builder =
-    PgArrayBuilder::with_capacity(SqlType::Text, pair_li.len(), has_null, blob_hint)
+    SqlArrayBuilder::with_capacity(SqlType::Text, pair_li.len(), has_null, blob_hint)
       .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array length"))?;
   for (_, value) in &pair_li {
     match value {
-      Some(val) => builder.push_varlen_bytes(val.as_bytes()),
-      None => builder.push_null(),
+      Some(val) => builder
+        .push_varlen_bytes(val.as_bytes())
+        .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array element"))?,
+      None => builder
+        .push_null()
+        .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array element"))?,
     }
   }
   let array = builder
@@ -960,7 +965,7 @@ fn fn_slice_array(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
   ensure_text_array(array)?;
   let ndim = array.ndim();
   if ndim == 0 {
-    return Ok(OwnedDatum::Array(PgArray::empty(SqlType::Text)));
+    return Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text)));
   }
   let pair_li = sorted_pair_li(text_arg(raw)?)?;
   let mut dim_li = Vec::with_capacity(ndim);
@@ -984,7 +989,7 @@ fn fn_slice_array(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
   let has_null = value_li.iter().any(Option::is_none);
   let blob_hint: usize = value_li.iter().flatten().map(|val| val.len()).sum();
   let mut builder =
-    PgArrayBuilder::with_dim_li(SqlType::Text, &dim_li, &lbound_li, has_null, blob_hint).map_err(
+    SqlArrayBuilder::with_dim_li(SqlType::Text, &dim_li, &lbound_li, has_null, blob_hint).map_err(
       |_| {
         plugin_err(
           SQLSTATE_DATA_EXCEPTION,
@@ -994,8 +999,12 @@ fn fn_slice_array(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
     )?;
   for value in value_li {
     match value {
-      Some(val) => builder.push_varlen_bytes(val.as_bytes()),
-      None => builder.push_null(),
+      Some(val) => builder
+        .push_varlen_bytes(val.as_bytes())
+        .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array element"))?,
+      None => builder
+        .push_null()
+        .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array element"))?,
     }
   }
   let array = builder
@@ -1159,10 +1168,10 @@ fn fn_hstore_to_matrix(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Res
   Ok(OwnedDatum::Array(hstore_to_array_internal(&pair_li, 2)?))
 }
 
-fn hstore_to_array_internal(pair_li: &[Pair<'_>], ndim: usize) -> Result<PgArray> {
+fn hstore_to_array_internal(pair_li: &[Pair<'_>], ndim: usize) -> Result<SqlArray> {
   let count = pair_li.len();
   if count == 0 {
-    return Ok(PgArray::empty(SqlType::Text));
+    return Ok(SqlArray::empty(SqlType::Text));
   }
   let has_null = pair_li.iter().any(|(_, value)| value.is_none());
   let blob_hint: usize = pair_li
@@ -1170,18 +1179,24 @@ fn hstore_to_array_internal(pair_li: &[Pair<'_>], ndim: usize) -> Result<PgArray
     .map(|(key, value)| key.len() + value.as_ref().map_or(0, |val| val.len()))
     .sum();
   let mut builder = if ndim == 1 {
-    PgArrayBuilder::with_capacity(SqlType::Text, count * 2, has_null, blob_hint)
+    SqlArrayBuilder::with_capacity(SqlType::Text, count * 2, has_null, blob_hint)
       .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "failed to build hstore array"))?
   } else {
     let dim_li = [i32::try_from(count).unwrap_or(i32::MAX), 2];
-    PgArrayBuilder::with_dim_li(SqlType::Text, &dim_li, &[1, 1], has_null, blob_hint)
+    SqlArrayBuilder::with_dim_li(SqlType::Text, &dim_li, &[1, 1], has_null, blob_hint)
       .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "failed to build hstore array"))?
   };
   for (key, value) in pair_li {
-    builder.push_varlen_bytes(key.as_bytes());
+    builder
+      .push_varlen_bytes(key.as_bytes())
+      .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array element"))?;
     match value {
-      Some(val) => builder.push_varlen_bytes(val.as_bytes()),
-      None => builder.push_null(),
+      Some(val) => builder
+        .push_varlen_bytes(val.as_bytes())
+        .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array element"))?,
+      None => builder
+        .push_null()
+        .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array element"))?,
     }
   }
   builder

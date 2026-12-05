@@ -1,7 +1,7 @@
 use anydb_base::{TSO_LOGICAL_MASK, Tso};
 
 #[test]
-fn tso_composes_and_extracts_components() {
+fn tso_composes_and_extracts_component() {
   assert_eq!(Tso::ZERO.get(), 0);
 
   let physical_ms = 1_760_000_000_123_u64;
@@ -20,7 +20,7 @@ fn tso_composes_and_extracts_components() {
 }
 
 #[test]
-fn tso_rejects_out_of_range_components_and_lengths() {
+fn tso_rejects_out_of_range_component_and_length() {
   assert!(Tso::compose(1, TSO_LOGICAL_MASK + 1).is_err());
   assert!(Tso::compose(u64::MAX, 0).is_err());
   assert!(Tso::from_be_bytes(&[0; 7]).is_err());

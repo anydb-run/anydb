@@ -24,7 +24,7 @@ struct NumericSplit {
   fraction: String,
 }
 
-fn finite_numeric_split(value: &PgNumeric) -> Result<NumericSplit> {
+fn finite_numeric_split(value: &SqlDecimal) -> Result<NumericSplit> {
   let (unscaled, exp) = value.unscaled().ok_or(ProtoError::BadValue("numeric"))?;
   let text = unscaled.to_string();
   let (negative, digit_raw) = match text.strip_prefix('-') {
@@ -101,7 +101,7 @@ fn finite_numeric_split(value: &PgNumeric) -> Result<NumericSplit> {
   }
 }
 
-pub(crate) fn write_numeric_text(out: &mut Vec<u8>, value: &PgNumeric) -> Result<()> {
+pub(crate) fn write_numeric_text(out: &mut Vec<u8>, value: &SqlDecimal) -> Result<()> {
   if value.is_finite() || value.is_nan() || value.is_infinite() {
     value.write_text_bytes(out);
   }
@@ -170,15 +170,15 @@ fn write_small_numeric_binary(out: &mut Vec<u8>, coef: i128, scale: i16) -> Resu
   Ok(())
 }
 
-pub(crate) fn write_numeric_binary(out: &mut Vec<u8>, value: &PgNumeric) -> Result<()> {
+pub(crate) fn write_numeric_binary(out: &mut Vec<u8>, value: &SqlDecimal) -> Result<()> {
   match value {
-    PgNumeric::NaN => return write_numeric_special(out, NUMERIC_NAN),
-    PgNumeric::Infinity => return write_numeric_special(out, NUMERIC_PINF),
-    PgNumeric::NegInfinity => return write_numeric_special(out, NUMERIC_NINF),
-    PgNumeric::Small { coef, scale } if (0..=MAX_SMALL_SCALE).contains(scale) => {
+    SqlDecimal::NaN => return write_numeric_special(out, NUMERIC_NAN),
+    SqlDecimal::Infinity => return write_numeric_special(out, NUMERIC_PINF),
+    SqlDecimal::NegInfinity => return write_numeric_special(out, NUMERIC_NINF),
+    SqlDecimal::Small { coef, scale } if (0..=MAX_SMALL_SCALE).contains(scale) => {
       return write_small_numeric_binary(out, coef.get(), *scale);
     }
-    PgNumeric::Small { .. } | PgNumeric::Big(_) => {}
+    SqlDecimal::Small { .. } | SqlDecimal::Big(_) => {}
   }
   let split = finite_numeric_split(value)?;
   let mut int_group_li = group_integer(&split.integer);
@@ -266,7 +266,7 @@ fn group_fraction(digit_raw: &str) -> SmallVec<[u16; 32]> {
   group_li
 }
 
-pub(crate) fn read_numeric_binary(raw: &[u8]) -> Result<PgNumeric> {
+pub(crate) fn read_numeric_binary(raw: &[u8]) -> Result<SqlDecimal> {
   let mut r = Reader::new(raw);
   let digit_len = r.i16()?;
   if digit_len < 0 {
@@ -281,15 +281,15 @@ pub(crate) fn read_numeric_binary(raw: &[u8]) -> Result<PgNumeric> {
   match sign {
     NUMERIC_NAN => {
       r.finish()?;
-      return Ok(PgNumeric::NaN);
+      return Ok(SqlDecimal::NaN);
     }
     NUMERIC_PINF => {
       r.finish()?;
-      return Ok(PgNumeric::Infinity);
+      return Ok(SqlDecimal::Infinity);
     }
     NUMERIC_NINF => {
       r.finish()?;
-      return Ok(PgNumeric::NegInfinity);
+      return Ok(SqlDecimal::NegInfinity);
     }
     NUMERIC_POS | NUMERIC_NEG => {}
     _ => return Err(ProtoError::BadValue("numeric sign")),
@@ -366,7 +366,7 @@ pub(crate) fn read_numeric_binary(raw: &[u8]) -> Result<PgNumeric> {
     text.push_str(&fraction);
   }
   text
-    .parse::<PgNumeric>()
+    .parse::<SqlDecimal>()
     .map_err(|_| ProtoError::BadValue("numeric"))
 }
 
@@ -404,7 +404,7 @@ fn try_read_small_numeric(
   weight: i16,
   negative: bool,
   dscale: u16,
-) -> Result<Option<PgNumeric>> {
+) -> Result<Option<SqlDecimal>> {
   const POW10_U128: [u128; 39] = build_pow10_u128();
   let scale = i32::from(dscale);
   let mut acc: u128 = 0;
@@ -459,7 +459,7 @@ fn try_read_small_numeric(
   } else {
     signed
   };
-  Ok(Some(PgNumeric::small(coef, dscale as i16)))
+  Ok(Some(SqlDecimal::small(coef, dscale as i16)))
 }
 
 const fn build_pow10_u128() -> [u128; 39] {

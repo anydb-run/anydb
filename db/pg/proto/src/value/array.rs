@@ -1,4 +1,6 @@
-//! Flat `PgArray` text and binary codecs.
+//! Flat `SqlArray` text and binary codecs.
+
+use anydb_pg_err::OidMap;
 
 use super::*;
 
@@ -15,7 +17,7 @@ pub fn encode_array_text(
     });
   }
   let arr =
-    PgArray::from_datum_slice(sql_type, value_li).map_err(|_| ProtoError::BadValue("array"))?;
+    SqlArray::from_datum_slice(sql_type, value_li).map_err(|_| ProtoError::BadValue("array"))?;
   arr.as_ref().write_pg_text(out);
   Ok(())
 }
@@ -38,7 +40,7 @@ pub fn encode_array_binary(
     });
   }
   let arr =
-    PgArray::from_datum_slice(sql_type, value_li).map_err(|_| ProtoError::BadValue("array"))?;
+    SqlArray::from_datum_slice(sql_type, value_li).map_err(|_| ProtoError::BadValue("array"))?;
   write_pg_array_binary(arr.as_ref(), out)
 }
 
@@ -60,7 +62,7 @@ pub fn decode_array_binary(sql_type: SqlType, raw: &[u8]) -> Result<Vec<OwnedDat
 }
 
 /// Copies every packed element of `arr` into its owning representation.
-fn collect_owned(arr: PgArray) -> Result<Vec<OwnedDatum>> {
+fn collect_owned(arr: SqlArray) -> Result<Vec<OwnedDatum>> {
   let view = arr.as_ref();
   let mut value_li = Vec::with_capacity(view.len());
   for idx in 0..view.len() {
@@ -73,13 +75,13 @@ fn collect_owned(arr: PgArray) -> Result<Vec<OwnedDatum>> {
   Ok(value_li)
 }
 
-/// Parses a PostgreSQL text-format array `{...}` directly into a flat [`PgArray`].
-pub fn decode_pg_array_text(elem_ty: SqlType, raw: &[u8]) -> Result<PgArray> {
+/// Parses a PostgreSQL text-format array `{...}` directly into a flat [`SqlArray`].
+pub fn decode_pg_array_text(elem_ty: SqlType, raw: &[u8]) -> Result<SqlArray> {
   let text = raw_str(raw)?;
   let parsed =
     anydb_base::parse_array_text(text).map_err(|_| ProtoError::BadValue("array text"))?;
   if parsed.item_li.is_empty() {
-    return Ok(PgArray::empty(elem_ty));
+    return Ok(SqlArray::empty(elem_ty));
   }
   if parsed.item_li.len() > MAX_ARRAY_LEN {
     return Err(ProtoError::LengthLimit {
@@ -89,12 +91,14 @@ pub fn decode_pg_array_text(elem_ty: SqlType, raw: &[u8]) -> Result<PgArray> {
   }
   let has_null = parsed.item_li.iter().any(Option::is_none);
   let mut builder =
-    PgArrayBuilder::with_dim_li(elem_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)
+    SqlArrayBuilder::with_dim_li(elem_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)
       .map_err(|_| ProtoError::BadValue("array text"))?;
   let mut buf = DecodeBuf::new();
   for item in parsed.item_li {
     match item {
-      None => builder.push_null(),
+      None => builder
+        .push_null()
+        .map_err(|_| ProtoError::BadValue("array element"))?,
       Some(elem_str) => {
         let datum = buf.decode_text(elem_ty, elem_str.as_bytes())?;
         builder
@@ -108,16 +112,16 @@ pub fn decode_pg_array_text(elem_ty: SqlType, raw: &[u8]) -> Result<PgArray> {
     .map_err(|_| ProtoError::BadValue("array element count"))
 }
 
-/// Decodes a PostgreSQL wire binary array directly into a single flat [`PgArray`].
-pub fn decode_pg_array_binary(raw: &[u8]) -> Result<PgArray> {
-  decode_pg_array_binary_with(raw, |oid| SqlType::from_oid(anydb_base::Oid(oid)))
+/// Decodes a PostgreSQL wire binary array directly into a single flat [`SqlArray`].
+pub fn decode_pg_array_binary(raw: &[u8]) -> Result<SqlArray> {
+  decode_pg_array_binary_with(raw, |oid| OidMap::from_oid(anydb_base::Oid(oid)))
 }
 
 /// Decodes a PostgreSQL wire binary array using a custom element-OID resolver for extension types.
 pub fn decode_pg_array_binary_with(
   raw: &[u8],
   resolve_elem: impl FnOnce(u32) -> Option<SqlType>,
-) -> Result<PgArray> {
+) -> Result<SqlArray> {
   let mut r = Reader::new(raw);
   let ndim = r.i32()?;
   if !(0..=6).contains(&ndim) {
@@ -131,7 +135,7 @@ pub fn decode_pg_array_binary_with(
   let elem_ty = resolve_elem(elem_oid).ok_or(ProtoError::BadValue("array element OID"))?;
   if ndim == 0 {
     r.finish()?;
-    return Ok(PgArray::empty(elem_ty));
+    return Ok(SqlArray::empty(elem_ty));
   }
   let mut dim_li = SmallVec::<[i32; 6]>::with_capacity(ndim as usize);
   let mut lbound_li = SmallVec::<[i32; 6]>::with_capacity(ndim as usize);
@@ -163,7 +167,7 @@ pub fn decode_pg_array_binary_with(
   }
   if total_len == 0 {
     r.finish()?;
-    return Ok(PgArray::empty(elem_ty));
+    return Ok(SqlArray::empty(elem_ty));
   }
   // Every element carries at least a four-byte length word, so a small frame
   // can never justify a large allocation.
@@ -173,13 +177,15 @@ pub fn decode_pg_array_binary_with(
       got: r.remaining(),
     });
   }
-  let mut builder = PgArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, has_null != 0, 0)
+  let mut builder = SqlArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, has_null != 0, 0)
     .map_err(|_| ProtoError::BadValue("array dims"))?;
   match elem_ty {
     SqlType::Int4 => {
       for _ in 0..total_len {
         match nullable_len(r.i32()?, "array element length")? {
-          None => builder.push_null(),
+          None => builder
+            .push_null()
+            .map_err(|_| ProtoError::BadValue("array element"))?,
           Some(4) => {
             let val = i32::from_be_bytes(fixed(r.take(4)?)?);
             builder.push_fixed_bytes(&val.to_le_bytes());
@@ -191,7 +197,9 @@ pub fn decode_pg_array_binary_with(
     SqlType::Int8 => {
       for _ in 0..total_len {
         match nullable_len(r.i32()?, "array element length")? {
-          None => builder.push_null(),
+          None => builder
+            .push_null()
+            .map_err(|_| ProtoError::BadValue("array element"))?,
           Some(8) => {
             let val = i64::from_be_bytes(fixed(r.take(8)?)?);
             builder.push_fixed_bytes(&val.to_le_bytes());
@@ -203,7 +211,9 @@ pub fn decode_pg_array_binary_with(
     SqlType::Float8 => {
       for _ in 0..total_len {
         match nullable_len(r.i32()?, "array element length")? {
-          None => builder.push_null(),
+          None => builder
+            .push_null()
+            .map_err(|_| ProtoError::BadValue("array element"))?,
           Some(8) => {
             let val = f64::from_bits(u64::from_be_bytes(fixed(r.take(8)?)?));
             builder.push_fixed_bytes(&val.to_le_bytes());
@@ -215,11 +225,15 @@ pub fn decode_pg_array_binary_with(
     SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Name | SqlType::Char => {
       for _ in 0..total_len {
         match nullable_len(r.i32()?, "array element length")? {
-          None => builder.push_null(),
+          None => builder
+            .push_null()
+            .map_err(|_| ProtoError::BadValue("array element"))?,
           Some(size) => {
             let raw = r.take(size)?;
             let _ = raw_str(raw)?;
-            builder.push_varlen_bytes(raw);
+            builder
+              .push_varlen_bytes(raw)
+              .map_err(|_| ProtoError::BadValue("array element"))?;
           }
         }
       }
@@ -228,7 +242,9 @@ pub fn decode_pg_array_binary_with(
       let mut buf = DecodeBuf::new();
       for _ in 0..total_len {
         match nullable_len(r.i32()?, "array element length")? {
-          None => builder.push_null(),
+          None => builder
+            .push_null()
+            .map_err(|_| ProtoError::BadValue("array element"))?,
           Some(size) => {
             let datum = buf.decode_binary(elem_ty, r.take(size)?)?;
             builder
@@ -245,8 +261,8 @@ pub fn decode_pg_array_binary_with(
     .map_err(|_| ProtoError::BadValue("array element count"))
 }
 
-/// Encodes a packed [`PgArrayRef`] in PostgreSQL wire binary format without intermediate `Vec<OwnedDatum>`.
-pub fn write_pg_array_binary(arr: PgArrayRef<'_>, out: &mut Vec<u8>) -> Result<()> {
+/// Encodes a packed [`SqlArrayRef`] in PostgreSQL wire binary format without intermediate `Vec<OwnedDatum>`.
+pub fn write_pg_array_binary(arr: SqlArrayRef<'_>, out: &mut Vec<u8>) -> Result<()> {
   let len = arr.len();
   if len > MAX_ARRAY_LEN {
     return Err(ProtoError::LengthLimit {
@@ -259,7 +275,7 @@ pub fn write_pg_array_binary(arr: PgArrayRef<'_>, out: &mut Vec<u8>) -> Result<(
   let ndim = if len == 0 { 0 } else { arr.ndim() };
   out.extend_from_slice(&(ndim as i32).to_be_bytes());
   out.extend_from_slice(&i32::from(arr.has_null()).to_be_bytes());
-  out.extend_from_slice(&arr.elem_oid().to_be_bytes());
+  out.extend_from_slice(&OidMap::oid(arr.elem_type()).0.to_be_bytes());
   if ndim == 0 {
     return Ok(());
   }

@@ -8,7 +8,7 @@ use core::{
 use std::collections::VecDeque;
 
 use anydb_base::{
-  Datum, OwnedDatum, PgArray, PgNumeric, SqlType, jsonb_build_array, jsonb_build_object,
+  Datum, OwnedDatum, SqlArray, SqlDecimal, SqlType, jsonb_build_array, jsonb_build_object,
 };
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::SqlDialect;

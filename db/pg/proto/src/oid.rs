@@ -1,8 +1,7 @@
 //! Wire type OIDs, array OIDs and format codes.
 //!
-//! Scalar and array OIDs come from [`anydb_base::SqlType`] through
-//! [`anydb_pg_err::OidMap`], which is the single source of truth shared with
-//! the diagnostics layer.
+//! Scalar and array OIDs come from [`anydb_pg_err::OidMap`], the single
+//! PostgreSQL OID source shared with the diagnostics layer.
 
 use anydb_base::{Oid, SqlType};
 use anydb_pg_err::OidMap;
@@ -42,6 +41,18 @@ impl FormatCode {
   pub const fn is_binary(self) -> bool {
     matches!(self, Self::Binary)
   }
+}
+
+/// PostgreSQL wire OID of `sql_type`.
+#[inline]
+pub const fn type_oid(sql_type: SqlType) -> Oid {
+  OidMap::oid(sql_type)
+}
+
+/// Reverse of [`type_oid`].
+#[inline]
+pub const fn type_from_oid(oid: Oid) -> Option<SqlType> {
+  OidMap::from_oid(oid)
 }
 
 /// OID of the one-dimensional array of `sql_type`.
@@ -135,7 +146,7 @@ pub fn extension_array_element(name: &str) -> Option<SqlType> {
 
 /// Session-local extension type OIDs learned from a logical replication stream.
 ///
-/// Built-in OIDs are fixed by [`SqlType::oid`]; extension types are assigned by
+/// Built-in OIDs are fixed by [`OidMap::oid`]; extension types are assigned by
 /// the publisher, so a subscriber maps the announced `remote_oid` back to its
 /// own [`SqlType`] (and element [`SqlType`] for extension arrays). Both
 /// directions are kept so a `Relation` frame can resolve its column types and

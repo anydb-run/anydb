@@ -30,7 +30,7 @@ const MIN_NUMERIC_SCALE: i64 = -1000;
 /// Finite values up to 38 decimal digits and scale `0..=38` live inline in
 /// [`Self::Small`] without heap allocation. Larger values spill to [`Self::Big`].
 #[derive(Debug, Clone)]
-pub enum PgNumeric {
+pub enum SqlDecimal {
   /// Not a number.
   NaN,
   /// Positive infinity.
@@ -48,7 +48,7 @@ pub enum PgNumeric {
   Big(Box<BigDecimal>),
 }
 
-impl PgNumeric {
+impl SqlDecimal {
   /// Builds an inline finite decimal when `(coef, scale)` fits `Small`, or spills to `Big`.
   #[inline]
   pub fn small(coef: i128, scale: i16) -> Self {
@@ -599,15 +599,20 @@ impl PgNumeric {
   }
 
   /// Appends the normalized equality key form into `out`.
-  pub fn write_canonical_bytes(&self, out: &mut Vec<u8>) {
+  pub(crate) fn write_canonical_bytes(&self, out: &mut Vec<u8>) {
     match self {
       Self::NaN => out.extend_from_slice(b"NaN"),
       Self::Infinity => out.extend_from_slice(b"Inf"),
       Self::NegInfinity => out.extend_from_slice(b"-Inf"),
       Self::Small { coef, scale } => {
         let mut coef = coef.get();
+        // Every zero representation collapses to one key regardless of scale.
+        if coef == 0 {
+          out.extend_from_slice(b"0e0");
+          return;
+        }
         let mut exp = -i64::from(*scale);
-        while coef != 0 && coef % 10 == 0 {
+        while coef % 10 == 0 {
           coef /= 10;
           exp += 1;
         }
@@ -646,7 +651,7 @@ impl PgNumeric {
   }
 }
 
-impl fmt::Display for PgNumeric {
+impl fmt::Display for SqlDecimal {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::NaN => f.write_str("NaN"),
@@ -658,15 +663,15 @@ impl fmt::Display for PgNumeric {
   }
 }
 
-impl PartialEq for PgNumeric {
+impl PartialEq for SqlDecimal {
   fn eq(&self, other: &Self) -> bool {
     self.cmp(other) == Ordering::Equal
   }
 }
 
-impl Eq for PgNumeric {}
+impl Eq for SqlDecimal {}
 
-impl Ord for PgNumeric {
+impl Ord for SqlDecimal {
   fn cmp(&self, other: &Self) -> Ordering {
     match (self, other) {
       (
@@ -693,7 +698,7 @@ impl Ord for PgNumeric {
   }
 }
 
-impl PartialOrd for PgNumeric {
+impl PartialOrd for SqlDecimal {
   fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
     Some(self.cmp(other))
   }

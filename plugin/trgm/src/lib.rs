@@ -9,7 +9,7 @@
 
 use core::{cmp::Ordering, str::from_utf8};
 
-use anydb_base::{OwnedDatum, PgArrayBuilder, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
+use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArrayBuilder, SqlType};
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
   PluginVolatility, Result, plugin_err,
@@ -603,7 +603,7 @@ fn fn_show_trgm(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   let value = text_one(arg_li, "show_trgm")?;
   let trgm_li = unique_trgm_li(value);
   let mut builder =
-    PgArrayBuilder::with_capacity(SqlType::Text, trgm_li.len(), false, trgm_li.len() * 3)
+    SqlArrayBuilder::with_capacity(SqlType::Text, trgm_li.len(), false, trgm_li.len() * 3)
       .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "trigram array length"))?;
   let mut buf = [0_u8; 12];
   for trgm in &trgm_li {
@@ -612,7 +612,9 @@ fn fn_show_trgm(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
       let encoded = ch.encode_utf8(&mut buf[len..]);
       len += encoded.len();
     }
-    builder.push_varlen_bytes(&buf[..len]);
+    builder
+      .push_varlen_bytes(&buf[..len])
+      .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "trigram array element"))?;
   }
   let array = builder
     .finish()

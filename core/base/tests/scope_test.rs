@@ -29,7 +29,7 @@ fn root_scope_default_named_and_numeric_id() {
 }
 
 #[test]
-fn key_prefix_packs_strips_and_bounds_range() {
+fn key_prefix_packs_strips_and_bound_range() {
   let empty = KeyPrefix::empty();
   let inner = KeyRange::new(b"a", b"b");
   assert_eq!(empty.pack_range(&inner), inner);
@@ -86,7 +86,7 @@ fn keyspace_upper_bound_matches_tikv_api_v2() {
 }
 
 #[test]
-fn keyspace_prefix_and_pd_names_stay_within_pd_9_limits() {
+fn keyspace_prefix_and_pd_name_stay_within_pd_9_limit() {
   use anydb_base::{KeyspaceLayout, MAX_KEYSPACE_NAME_LEN, MAX_KEYSPACE_PREFIX_LEN};
 
   assert_eq!(MAX_KEYSPACE_PREFIX_LEN, 12);
@@ -103,7 +103,7 @@ fn keyspace_prefix_and_pd_names_stay_within_pd_9_limits() {
 }
 
 #[test]
-fn named_root_scope_rejects_non_pd_characters_and_long_names() {
+fn named_root_scope_rejects_non_pd_character_and_long_name() {
   assert!(RootScope::named("anydb-1").is_ok());
   assert!(RootScope::named("").is_err());
   assert!(RootScope::named("with space").is_err());

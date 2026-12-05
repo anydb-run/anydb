@@ -21,7 +21,7 @@ anydb 各层共用的基础类型：租户与对象标识、权限位、键区�
 ```rust
 use std::str::FromStr;
 
-use anydb_base::{BatchChunk, Datum, Error, KeyRange, PgNumeric, SqlType, TenantId};
+use anydb_base::{BatchChunk, Datum, Error, KeyRange, SqlDecimal, SqlType, TenantId};
 
 fn main() -> Result<(), Error> {
   // 0 号租户保留给系统目录，业务租户必须非零。
@@ -33,7 +33,7 @@ fn main() -> Result<(), Error> {
   assert!(range.contains(b"user:1"));
 
   // PostgreSQL numeric 支持 NaN 与正负无穷。
-  let value = PgNumeric::from_str("12.34")?;
+  let value = SqlDecimal::from_str("12.34")?;
   assert_eq!(value.to_string(), "12.34");
 
   // 列式微批保存定宽列，并用独立位图记录空值。
@@ -68,14 +68,14 @@ fn main() -> Result<(), Error> {
 
 ### 数值与类型
 
-- `PgNumeric`：有限十进制加 `NaN`、`Infinity`、`-Infinity`，排序遵循 PostgreSQL；支持解析、格式化与半远离零舍入。
+- `SqlDecimal`：有限十进制加 `NaN`、`Infinity`、`-Infinity`，排序遵循 PostgreSQL；支持解析、格式化与半远离零舍入。
 - `SqlType`：PostgreSQL 19 内建类型与扩展类型（`i8`、`u8`、`u16`、`u32`、`u64`、`i128`、`u128`、`vector`），`oid` / `from_oid` 双向映射与数组 OID 正反映射。
 
 ### 数据模型
 
 - `Datum<'a>`：借用文本、字节串与数值，零拷贝解码；另有 `Date`（Unix 纪元天数）、`Time` / `TimeTz`（微秒）、`Interval`、`Vector`、`Oid` 与 `Jsonb`。
 - `OwnedDatum`：拥有文本、字节串与向量，可重新借出为 `Datum`。
-- `PgInterval`：PostgreSQL `interval` 的月、日与微秒三段表示，月与日是日历量而非固定时长。
+- `SqlInterval`：PostgreSQL `interval` 的月、日与微秒三段表示，月与日是日历量而非固定时长。
 - `RowSlice<'a>`：`SmallVec` 内联 16 个值的行。
 - `BatchChunk`：定宽列缓冲、空值位图与 `SelVec` 活跃行选择；`SelVec` 支持全选、位掩码与 `RoaringBitmap`。
 

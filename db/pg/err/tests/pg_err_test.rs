@@ -1,6 +1,6 @@
 //! PostgreSQL diagnostic catalogue, canonical constructor and OID coverage.
 
-use anydb_base::SqlType;
+use anydb_base::{Oid, SqlType};
 use anydb_pg_err::{
   OidMap, PgDiag, PgErr, lookup_condition, lookup_errmsg_sqlstate, lookup_sqlstate,
 };
@@ -8,6 +8,7 @@ use anydb_pg_err::{
 /// Every canonical constructor with the SQLSTATE PostgreSQL 19 raises.
 fn constructor_li() -> Vec<(PgDiag, &'static str, bool)> {
   vec![
+    (PgErr::relation_does_not_exist("orders"), "42P01", true),
     (PgErr::relation_already_exists("orders"), "42P07", true),
     (PgErr::column_does_not_exist("total"), "42703", true),
     (PgErr::division_by_zero(), "22012", true),
@@ -142,13 +143,26 @@ fn condition_lookup_uses_pg19_catalogue() {
 #[test]
 fn oid_map_matches_pg19_catalogue() {
   for sql_type in SqlType::list() {
+    assert_eq!(OidMap::from_oid(OidMap::oid(sql_type)), Some(sql_type));
     let Some(array_oid) = OidMap::array_oid(sql_type) else {
       continue;
     };
     assert_eq!(OidMap::element_type(array_oid), Some(sql_type));
   }
-  assert_eq!(OidMap::EXT_BASE, SqlType::EXT_BASE);
+  assert_eq!(OidMap::EXT_BASE, 0x6869_0000);
   assert_eq!(OidMap::ARRAY_EXT_BASE, OidMap::EXT_BASE + 0x100);
+  assert_eq!(OidMap::VECTOR, OidMap::EXT_BASE + 8);
+  assert!(OidMap::is_extension(SqlType::Int1));
+  assert!(OidMap::is_extension(SqlType::Uint128));
+  assert!(!OidMap::is_extension(SqlType::Int4));
+  for (sql_type, want) in [
+    (SqlType::Int8, 20),
+    (SqlType::Timestamp, 1_114),
+    (SqlType::Uuid, 2_950),
+  ] {
+    assert_eq!(OidMap::oid(sql_type), Oid(want));
+    assert_eq!(OidMap::from_oid(Oid(want)), Some(sql_type));
+  }
 
   // PostgreSQL 14-19 stock OIDs that the old table omitted.
   assert_eq!(OidMap::ANY_MULTI_RANGE, 4_537);

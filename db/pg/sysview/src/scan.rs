@@ -3320,7 +3320,13 @@ fn attribute_row<S: MetaSource>(
       .enum_by_oid(scope.tenant, scope.db, oid)
       .map(|item| item.array_oid)
   });
-  let wire_oid = column.catalog_type_oid(array_oid).0;
+  let wire_oid = OidMap::catalog_type_oid(
+    column.pg_type,
+    column.elem_type,
+    column.enum_type_oid,
+    array_oid,
+  )
+  .0;
   let type_row = type_by_oid(wire_oid);
   let attlen = type_row.map_or(-1, |row| row.len);
   let attbyval = type_row.is_some_and(|row| row.byval);
@@ -3366,7 +3372,7 @@ fn spec_attribute_row_li(spec: &RelationSpec) -> Vec<Row> {
     .iter()
     .enumerate()
     .map(|(idx, column)| {
-      let wire_oid = column.sql_type.oid().0;
+      let wire_oid = OidMap::oid(column.sql_type).0;
       let type_row = type_by_oid(wire_oid);
       let attlen = type_row.map_or(-1, |row| row.len);
       let attbyval = type_row.is_some_and(|row| row.byval);

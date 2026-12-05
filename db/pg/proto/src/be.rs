@@ -4,6 +4,7 @@ use core::mem::size_of;
 use std::borrow::Cow;
 
 use anydb_base::{Oid, SqlType};
+use anydb_pg_err::OidMap;
 use itoa::Buffer;
 use phf::{Map, phf_map};
 use smallvec::SmallVec;
@@ -45,7 +46,7 @@ impl<'a> FieldDescription<'a> {
       name,
       table_oid: Oid::new(0),
       column_attnum: 0,
-      type_oid: sql_type.oid(),
+      type_oid: OidMap::oid(sql_type),
       type_len: type_len(sql_type),
       type_mod: -1,
       format,

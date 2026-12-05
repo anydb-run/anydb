@@ -27,15 +27,13 @@ mod timeout;
 mod usage;
 mod version;
 
-pub use array::{
-  ParsedArrayText, PgArray, PgArrayBuilder, PgArrayRef, fixed_elem_width, parse_array_text,
-};
+pub use array::{ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text};
 pub use batch::{BatchChunk, ColumnChunk, SelVec};
 pub use checksum::crc32;
-pub use clock::{now_mono_us, now_us, update_wall_clock};
+pub use clock::{now_us, update_wall_clock};
 pub use credential::{AuthCredential, CredentialKind};
 pub use datum::{
-  Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, ROW_INLINE_LEN, RowSlice, civil_from_day,
+  Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, ROW_INLINE_LEN, RowSlice, SqlInterval, civil_from_day,
   write_date, write_time, write_time_tz,
 };
 pub use diag::SqlDiag;
@@ -56,13 +54,29 @@ pub use json::{
 };
 pub use key::{KeyBound, KeyRange, strinc};
 pub use lock::{LockStrength, LockWait};
-pub use numeric::{CompactI128, CompactU128, MAX_SMALL_SCALE, PgNumeric};
+pub use numeric::{CompactI128, CompactU128, MAX_SMALL_SCALE, SqlDecimal};
 pub use scope::{KEYSPACE_PREFIX_LEN, KeyPrefix, KeyspaceId, MAX_KEYSPACE_ID, RootScope};
 pub use sql_type::SqlType;
-pub use sqlstate::*;
+pub use sqlstate::{
+  SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DATA_EXCEPTION,
+  SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_DIVISION_BY_ZERO,
+  SQLSTATE_DUPLICATE_ALIAS, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_DUPLICATE_TABLE,
+  SQLSTATE_EXCLUSION_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IDLE_IN_TXN_TIMEOUT,
+  SQLSTATE_IDLE_SESSION_TIMEOUT, SQLSTATE_IN_FAILED_TXN, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_AUTHORIZATION, SQLSTATE_INVALID_COLUMN_REFERENCE,
+  SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_OBJECT_DEFINITION,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_REGULAR_EXPRESSION,
+  SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_INVALID_TRANSACTION_TERMINATION,
+  SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
+  SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_PROTOCOL_VIOLATION,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_SYNTAX_ERROR,
+  SQLSTATE_TRANSACTION_TIMEOUT, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION,
+  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
+  SQLSTATE_WRONG_OBJECT_TYPE,
+};
 pub use tier::{StorageTier, TierPolicy, TierWritePolicy};
 pub use timeout::{
   EffectiveTimeout, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, resolve_conn_limit,
 };
 pub use usage::UsageSlice;
-pub use version::{TSO_LEN, TSO_LOGICAL_BITS, TSO_LOGICAL_MASK, Tso};
+pub use version::{TSO_LOGICAL_BITS, TSO_LOGICAL_MASK, Tso};

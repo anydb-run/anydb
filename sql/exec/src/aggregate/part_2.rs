@@ -391,7 +391,7 @@ impl AggState {
                 .unwrap_or(0.0),
             ),
             _ => OwnedDatum::Numeric(
-              total.map_or_else(|| PgNumeric::from(0), |d| PgNumeric::finite(d.clone())),
+              total.map_or_else(|| SqlDecimal::from(0), |d| SqlDecimal::finite(d.clone())),
             ),
           }
         }
@@ -409,7 +409,7 @@ impl AggState {
           SqlType::Float8 => OwnedDatum::Float8(*int as f64),
           // `sum(int8)`, `sum(uint8)`, `sum(int128)` and `sum(uint128)`
           // return `numeric`, which holds the exact total.
-          _ => OwnedDatum::Numeric(PgNumeric::from(*int)),
+          _ => OwnedDatum::Numeric(SqlDecimal::from(*int)),
         },
       });
     }
@@ -429,7 +429,7 @@ impl AggState {
         .iter()
         .find_map(OwnedDatum::sql_type)
         .unwrap_or(SqlType::Text);
-      return Ok(OwnedDatum::Array(PgArray::from_owned_slice(
+      return Ok(OwnedDatum::Array(SqlArray::from_owned_slice(
         elem_ty, &slice,
       )?));
     }
@@ -453,15 +453,15 @@ impl AggState {
               let den_i128 = i128::from(*cnt);
               if *int % den_i128 == 0 {
                 let exact = BigDecimal::from(*int / den_i128).with_scale(16);
-                OwnedDatum::Numeric(PgNumeric::finite(exact))
+                OwnedDatum::Numeric(SqlDecimal::finite(exact))
               } else {
-                let num = PgNumeric::from(*int);
-                let den = PgNumeric::from(den_i128);
+                let num = SqlDecimal::from(*int);
+                let den = SqlDecimal::from(den_i128);
                 // PostgreSQL reports `avg(int)` with a scale of 16.
                 let exact = num.div_ref(&den).map_or_else(
                   || {
                     let d = BigDecimal::from(*int) / BigDecimal::from(*cnt);
-                    PgNumeric::finite(d.with_scale_round(16, RoundingMode::HalfUp))
+                    SqlDecimal::finite(d.with_scale_round(16, RoundingMode::HalfUp))
                   },
                   |value| value.round(16),
                 );
@@ -471,7 +471,7 @@ impl AggState {
             SumMode::Numeric => {
               let total = dec.clone().unwrap_or_else(|| BigDecimal::from(*int));
               let avg = (total / BigDecimal::from(*cnt)).with_scale_round(16, RoundingMode::HalfUp);
-              OwnedDatum::Numeric(PgNumeric::finite(avg))
+              OwnedDatum::Numeric(SqlDecimal::finite(avg))
             }
             SumMode::Float => numeric_from_f64(*float / (*cnt as f64)),
           });
@@ -695,7 +695,7 @@ fn numeric_from_f64(value: f64) -> OwnedDatum {
   raw
     .parse::<BigDecimal>()
     .map_or(OwnedDatum::Float8(value), |dec| {
-      OwnedDatum::Numeric(PgNumeric::finite(dec))
+      OwnedDatum::Numeric(SqlDecimal::finite(dec))
     })
 }
 

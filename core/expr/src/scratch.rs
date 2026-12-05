@@ -12,7 +12,7 @@ use core::{
   slice, str,
 };
 
-use anydb_base::PgNumeric;
+use anydb_base::SqlDecimal;
 
 /// Bytes reserved by one fresh byte chunk.
 const BYTE_CHUNK: usize = 4096;
@@ -29,7 +29,7 @@ struct Arena {
   raw_own_li: Vec<Vec<u8>>,
   vector_chunk_li: Vec<Vec<f32>>,
   vector_owned_li: Vec<Vec<f32>>,
-  numeric_chunk_li: Vec<Vec<PgNumeric>>,
+  numeric_chunk_li: Vec<Vec<SqlDecimal>>,
 }
 
 /// Owns every allocated result of one evaluation.
@@ -125,7 +125,7 @@ impl Scratch {
   }
 
   /// Allocates a `numeric` value in the arena.
-  pub(crate) fn alloc_numeric(&self, value: PgNumeric) -> &PgNumeric {
+  pub(crate) fn alloc_numeric(&self, value: SqlDecimal) -> &SqlDecimal {
     let mut arena = self.arena.borrow_mut();
     let mut idx = self.numeric_chunk.get();
     let mut used = self.numeric_used.get();

@@ -10,7 +10,7 @@ use super::{
   TAG_STRING, TAG_TRUE, cmp_key_bytes, num_cmp::cmp_decimal_text, read_jentry,
   validate::validate_container,
 };
-use crate::numeric::PgNumeric;
+use crate::numeric::SqlDecimal;
 
 /// Zero-copy reader over an indexed binary JSONB container.
 #[derive(Debug, Clone, Copy)]
@@ -262,7 +262,7 @@ impl<'a> JsonbRef<'a> {
             match cmp_key_bytes(l_key.as_bytes(), r_key.as_bytes()) {
               Ordering::Less => l_idx += 1,
               Ordering::Equal => {
-                if !val_contains(l_val, r_val, depth + 1) {
+                if !val_contains(l_val, r_val, depth) {
                   return false;
                 }
                 l_idx += 1;
@@ -286,7 +286,7 @@ impl<'a> JsonbRef<'a> {
           let mut found = false;
           for l_idx in 0..l_cnt {
             if let Some(l_item) = self.entry(l_idx)
-              && val_contains(l_item, r_item, depth + 1)
+              && val_contains(l_item, r_item, depth)
             {
               found = true;
               break;
@@ -304,7 +304,7 @@ impl<'a> JsonbRef<'a> {
         };
         for l_idx in 0..l_cnt {
           if let Some(l_item) = self.entry(l_idx)
-            && val_contains(l_item, r_val, depth + 1)
+            && val_contains(l_item, r_val, depth)
           {
             return true;
           }
@@ -312,7 +312,7 @@ impl<'a> JsonbRef<'a> {
         false
       }
       (KIND_SCALAR, KIND_SCALAR) => match (self.scalar_val(), needle.scalar_val()) {
-        (Some(l), Some(r)) => val_contains(l, r, depth + 1),
+        (Some(l), Some(r)) => val_contains(l, r, depth),
         _ => false,
       },
       _ => false,
@@ -360,7 +360,7 @@ impl<'a> JsonbRef<'a> {
 
   /// Writes a canonical byte form whose equality matches [`Ord`].
   ///
-  /// Numbers are normalized through [`PgNumeric`], so `1` and `1.0` share one
+  /// Numbers are normalized through [`SqlDecimal`], so `1` and `1.0` share one
   /// key. Used by array containment hash sets.
   pub(crate) fn write_canonical_json(&self, out: &mut Vec<u8>) {
     let (kind_tag, count) = self.header();
@@ -713,16 +713,39 @@ fn val_contains(outer: JsonbValRef<'_>, inner: JsonbValRef<'_>, depth: usize) ->
     (TAG_STRING, TAG_STRING) => outer.data == inner.data,
     (TAG_INT64, TAG_INT64) => outer.data == inner.data,
     (TAG_INT64 | TAG_NUMBER, TAG_INT64 | TAG_NUMBER) => {
-      val_to_numeric(outer).is_some_and(|l| val_to_numeric(inner).is_some_and(|r| l == r))
+      match (val_to_numeric(outer), val_to_numeric(inner)) {
+        (Some(l), Some(r)) => l == r,
+        // A number outside the `SqlDecimal` range still has an exact decimal
+        // token, so compare the rendered forms instead of reporting a miss.
+        _ => {
+          let (mut l_buf, mut r_buf) = (Buffer::new(), Buffer::new());
+          let (Some(l), Some(r)) = (
+            numeric_token(outer, &mut l_buf),
+            numeric_token(inner, &mut r_buf),
+          ) else {
+            return false;
+          };
+          cmp_decimal_text(l, r) == Ordering::Equal
+        }
+      }
     }
     _ => false,
   }
 }
 
-fn val_to_numeric(val: JsonbValRef<'_>) -> Option<PgNumeric> {
+/// Renders a JSON number value as its decimal token bytes.
+fn numeric_token<'a>(val: JsonbValRef<'a>, buf: &'a mut Buffer) -> Option<&'a [u8]> {
   match val.tag {
-    TAG_INT64 => val.as_i64().map(PgNumeric::from),
-    TAG_NUMBER => from_utf8(val.data).ok()?.parse::<PgNumeric>().ok(),
+    TAG_INT64 => Some(buf.format(val.as_i64()?).as_bytes()),
+    TAG_NUMBER => Some(val.data),
+    _ => None,
+  }
+}
+
+fn val_to_numeric(val: JsonbValRef<'_>) -> Option<SqlDecimal> {
+  match val.tag {
+    TAG_INT64 => val.as_i64().map(SqlDecimal::from),
+    TAG_NUMBER => from_utf8(val.data).ok()?.parse::<SqlDecimal>().ok(),
     _ => None,
   }
 }

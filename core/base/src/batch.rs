@@ -28,6 +28,34 @@ fn narrow<const N: usize>(raw: &[u8]) -> Result<[u8; N]> {
     .map_err(|_| Error::Batch("column width mismatch"))
 }
 
+/// Whether a columnar type has a complete native-endian encoder/decoder pair.
+///
+/// Types with a fixed width but no wire representation here (`year`, `set64`,
+/// the Oracle binary floats) are rejected when the column is created instead of
+/// failing later in [`ColumnChunk::push_datum`].
+const fn has_fixed_codec(kind: SqlType) -> bool {
+  matches!(
+    kind,
+    SqlType::Bool
+      | SqlType::Int1
+      | SqlType::Uint1
+      | SqlType::Int2
+      | SqlType::Uint2
+      | SqlType::Int4
+      | SqlType::Uint4
+      | SqlType::Int8
+      | SqlType::Uint8
+      | SqlType::Int128
+      | SqlType::Uint128
+      | SqlType::Float4
+      | SqlType::Float8
+      | SqlType::Uuid
+      | SqlType::Timestamp
+      | SqlType::Date
+      | SqlType::Time
+  )
+}
+
 /// Active-row selection for a batch chunk.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SelVec {
@@ -181,6 +209,9 @@ impl ColumnChunk {
     if width > MAX_FIXED_WIDTH {
       return Err(Error::Batch("column width exceeds inline buffer"));
     }
+    if !has_fixed_codec(kind) {
+      return Err(Error::Batch("column type has no fixed codec"));
+    }
     Ok(Self {
       kind,
       width,
@@ -253,6 +284,9 @@ impl ColumnChunk {
 
   /// Validates that `datum` fits this column without mutating it.
   pub fn check(&self, datum: Datum<'_>) -> Result<()> {
+    if !has_fixed_codec(self.kind) {
+      return Err(Error::Batch("column type has no fixed codec"));
+    }
     if datum.is_null() || datum.sql_type() == Some(self.kind) {
       Ok(())
     } else {
@@ -366,6 +400,8 @@ impl BatchChunk {
     if field_li.len() != self.col_li.len() {
       return Err(Error::Batch("row width mismatch"));
     }
+    // Validate every column first: a rejected row must not leave the column
+    // lengths out of step with `row_len`.
     for (col, datum) in self.col_li.iter().zip(field_li) {
       col.check(*datum)?;
     }
@@ -426,6 +462,8 @@ fn encode_fixed(kind: SqlType, datum: Datum<'_>, out: &mut [u8]) -> Result<()> {
     (SqlType::Timestamp, Datum::Timestamp(value)) => {
       out.copy_from_slice(&value.as_microsecond().to_ne_bytes());
     }
+    (SqlType::Date, Datum::Date(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Time, Datum::Time(value)) => out.copy_from_slice(&value.to_ne_bytes()),
     _ => return Err(Error::DatumType),
   }
   Ok(())
@@ -455,6 +493,8 @@ fn decode_fixed<'a>(kind: SqlType, raw: &'a [u8]) -> Result<Datum<'a>> {
       Timestamp::from_microsecond(i64::from_ne_bytes(narrow(raw)?))
         .map_err(|_| Error::DatumType)?,
     ),
+    SqlType::Date => Datum::Date(i32::from_ne_bytes(narrow(raw)?)),
+    SqlType::Time => Datum::Time(i64::from_ne_bytes(narrow(raw)?)),
     _ => return Err(Error::DatumType),
   };
   Ok(datum)

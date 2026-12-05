@@ -6,7 +6,7 @@ use anydb_base::{
 };
 
 #[test]
-fn engine_kind_aliases_and_keyspace_layout() -> Result<(), anydb_base::Error> {
+fn engine_kind_alias_and_keyspace_layout() -> Result<(), anydb_base::Error> {
   assert_eq!(EngineKind::from_name("PostgreSQL"), Some(EngineKind::Pg));
   assert_eq!(EngineKind::from_name("mysql"), Some(EngineKind::MariaDb));
   assert_eq!(EngineKind::from_name("IvorySQL"), Some(EngineKind::Oracle));
@@ -38,7 +38,7 @@ fn engine_kind_aliases_and_keyspace_layout() -> Result<(), anydb_base::Error> {
 }
 
 #[test]
-fn credential_debug_never_leaks_secret_bytes() {
+fn credential_debug_never_leaks_secret_byte() {
   let secret = b"top_secret_verifier_payload".to_vec();
   let cred = AuthCredential::ScramSha256(secret);
   assert!(cred.is_enabled());

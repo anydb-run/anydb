@@ -2,7 +2,7 @@
 
 use core::str;
 
-use anydb_base::{Datum, PgNumeric, ROW_INLINE_LEN, RowSlice};
+use anydb_base::{Datum, ROW_INLINE_LEN, RowSlice, SqlDecimal};
 use jiff::Timestamp;
 use smallvec::SmallVec;
 use uuid::Uuid;
@@ -28,7 +28,7 @@ pub(crate) fn decode_body<'r>(
   reader: &mut Reader<'r>,
   spec: &DecodeSpec<'_, 'r>,
   meta: Option<&mut MetaRead>,
-  numeric_li: &'r mut Vec<PgNumeric>,
+  numeric_li: &'r mut Vec<SqlDecimal>,
 ) -> Result<RowSlice<'r>> {
   let local_len = spec.local.field_li.len();
   let mut slot_li: SmallVec<[usize; ROW_INLINE_LEN]> = SmallVec::with_capacity(local_len);

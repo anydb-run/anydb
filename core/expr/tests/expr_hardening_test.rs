@@ -1,6 +1,6 @@
 //! Regressions for expression safety, dialect policy and pushdown exactness.
 
-use anydb_base::{Datum, OwnedDatum, PgInterval, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlInterval, SqlType};
 use anydb_expr::{
   BinaryOp, ColumnHint, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId,
   PushdownGuard, SchemaHint, TiKvPushdownPolicy, UnaryOp, eval_row, is_tikv_pushable,
@@ -152,7 +152,7 @@ fn extract_quarter(month: i32) -> f64 {
     },
   ];
   let arg_li = [ExprId(0), ExprId(1)];
-  let interval = PgInterval {
+  let interval = SqlInterval {
     month,
     day: 0,
     micro: 0,

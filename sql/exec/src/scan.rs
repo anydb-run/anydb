@@ -17,7 +17,7 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, Datum, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum, PgNumeric, SqlType,
+  ColId, Datum, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum, SqlDecimal, SqlType,
   TimeoutBudget, strinc,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};

@@ -9,7 +9,7 @@ use hipstr::LocalHipStr;
 use smallvec::SmallVec;
 
 use crate::{
-  engine::MAX_KEYSPACE_NAME_LEN,
+  engine::{DEFAULT_KEYSPACE_PREFIX, MAX_KEYSPACE_NAME_LEN},
   error::{Error, Result},
   key::{KeyBound, KeyRange},
 };
@@ -29,9 +29,6 @@ const API_V2_KEYSPACE_END: u8 = b'y';
 
 /// Inclusive upper bound for TiKV API v2 24-bit keyspace identifiers.
 pub const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
-
-/// Default named keyspace for one `anydb` cluster instance.
-const DEFAULT_KEYSPACE: &str = "anydb";
 
 /// Validated 24-bit TiKV API v2 keyspace identifier (`0..=0x00FF_FFFF`).
 ///
@@ -213,7 +210,7 @@ impl RootScope {
   /// Returns the keyspace name if [`RootScope::Default`] or [`RootScope::Named`].
   pub fn keyspace_name(&self) -> Option<&str> {
     match self {
-      Self::Default => Some(DEFAULT_KEYSPACE),
+      Self::Default => Some(DEFAULT_KEYSPACE_PREFIX),
       Self::Named(name) => Some(name.as_str()),
       Self::Id(_) => None,
     }

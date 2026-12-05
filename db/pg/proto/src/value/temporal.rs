@@ -279,8 +279,8 @@ pub(crate) fn parse_time_tz(text: &str) -> Result<(i64, i32)> {
 }
 
 /// Parses PostgreSQL `interval` text.
-pub(crate) fn parse_interval(text: &str) -> Result<PgInterval> {
-  let mut interval = PgInterval::default();
+pub(crate) fn parse_interval(text: &str) -> Result<SqlInterval> {
+  let mut interval = SqlInterval::default();
   let mut pending = None;
   let mut saw_token = false;
   for token in text.split_ascii_whitespace() {
@@ -314,7 +314,7 @@ pub(crate) fn parse_interval(text: &str) -> Result<PgInterval> {
   Ok(interval)
 }
 
-fn apply_interval_unit(interval: &mut PgInterval, unit: &str, value: i64) -> Result<()> {
+fn apply_interval_unit(interval: &mut SqlInterval, unit: &str, value: i64) -> Result<()> {
   if unit.eq_ignore_ascii_case("year") || unit.eq_ignore_ascii_case("years") {
     add_interval_i32(&mut interval.month, value, 12)
   } else if unit.eq_ignore_ascii_case("mon")

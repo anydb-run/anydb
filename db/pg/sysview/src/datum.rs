@@ -6,7 +6,7 @@
 //! and narrow integer columns serialize on the PostgreSQL wire with the right
 //! type instead of collapsing to `int8` or leaking Rust debug output.
 
-use anydb_base::{OwnedDatum, PgNumeric, SqlType};
+use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
 use bigdecimal::BigDecimal;
 use jiff::Timestamp;
 
@@ -42,13 +42,13 @@ pub const fn float(value: f64) -> OwnedDatum {
 
 /// Builds an unsigned byte-second `numeric` cell.
 pub fn numeric_u128(value: u128) -> OwnedDatum {
-  OwnedDatum::Numeric(PgNumeric::finite(BigDecimal::from(value)))
+  OwnedDatum::Numeric(SqlDecimal::finite(BigDecimal::from(value)))
 }
 
 /// Builds a `numeric` cell from its decimal text form.
 pub fn numeric_text(value: &str) -> OwnedDatum {
   match value.parse::<BigDecimal>() {
-    Ok(decimal) => OwnedDatum::Numeric(PgNumeric::finite(decimal)),
+    Ok(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
     Err(_) => text(value),
   }
 }
@@ -222,7 +222,7 @@ fn coerce(value: OwnedDatum, sql_type: SqlType) -> OwnedDatum {
       OwnedDatum::Int4(raw) => numeric_i64(i64::from(raw)),
       OwnedDatum::Int2(raw) => numeric_i64(i64::from(raw)),
       OwnedDatum::Oid(raw) => numeric_i64(i64::from(raw)),
-      OwnedDatum::Uint8(raw) => OwnedDatum::Numeric(PgNumeric::finite(BigDecimal::from(raw))),
+      OwnedDatum::Uint8(raw) => OwnedDatum::Numeric(SqlDecimal::finite(BigDecimal::from(raw))),
       OwnedDatum::Text(raw) => numeric_text(raw.as_str()),
       other => other,
     },
@@ -252,7 +252,7 @@ fn to_i32(value: &OwnedDatum) -> Option<i32> {
 }
 
 fn numeric_i64(value: i64) -> OwnedDatum {
-  OwnedDatum::Numeric(PgNumeric::finite(BigDecimal::from(value)))
+  OwnedDatum::Numeric(SqlDecimal::finite(BigDecimal::from(value)))
 }
 
 fn text_of(value: &OwnedDatum) -> OwnedDatum {

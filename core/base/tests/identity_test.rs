@@ -11,7 +11,7 @@ fn node_id_rejects_zero_and_keeps_nonzero() {
 }
 
 #[test]
-fn generated_identifiers_are_nonzero_and_well_sized() {
+fn generated_identifier_are_nonzero_and_well_sized() {
   assert_ne!(NodeId::generate().get(), 0);
 
   let owner = LeaseOwnerId::generate();

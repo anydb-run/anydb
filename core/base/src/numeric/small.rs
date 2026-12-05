@@ -4,9 +4,9 @@ use core::{cmp::Ordering, fmt, str::from_utf8};
 
 use bigdecimal::{BigDecimal, num_bigint::BigInt};
 
-use super::PgNumeric;
+use super::SqlDecimal;
 
-/// Maximum fractional scale stored inline in [`PgNumeric::Small`].
+/// Maximum fractional scale stored inline in [`SqlDecimal::Small`].
 pub const MAX_SMALL_SCALE: i16 = 38;
 
 /// Powers of ten `10^0..=10^38` that fit in `i128`.
@@ -22,7 +22,7 @@ const fn build_pow10() -> [i128; 39] {
   table
 }
 
-/// 8-byte-aligned 128-bit signed integer so [`PgNumeric`] fits in 24 bytes
+/// 8-byte-aligned 128-bit signed integer so [`SqlDecimal`] fits in 24 bytes
 /// and keeps [`OwnedDatum`](crate::OwnedDatum) compact.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -145,7 +145,7 @@ pub(super) fn round_half_away(coef: i128, divisor: i128) -> i128 {
 }
 
 /// Attempts exact zero-allocation division for `Small` operands.
-pub(super) fn try_small_exact_div(lc: i128, ls: i16, rc: i128, rs: i16) -> Option<PgNumeric> {
+pub(super) fn try_small_exact_div(lc: i128, ls: i16, rc: i128, rs: i16) -> Option<SqlDecimal> {
   let base_diff = i32::from(ls) - i32::from(rs);
   for extra in 0_i32..=18 {
     let res_scale = base_diff + extra;
@@ -163,7 +163,7 @@ pub(super) fn try_small_exact_div(lc: i128, ls: i16, rc: i128, rs: i16) -> Optio
     if num.checked_rem(rc) == Some(0)
       && let Some(coef) = num.checked_div(rc)
     {
-      return Some(PgNumeric::Small {
+      return Some(SqlDecimal::Small {
         coef: CompactI128::new(coef),
         scale: res_scale as i16,
       });

@@ -12,7 +12,7 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, PgInterval, PgNumeric, RoleId, SchemaId, SqlType,
+  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlInterval, SqlType,
   TableId, TenantId, TierPolicy,
 };
 use anydb_catalog::{
@@ -1206,7 +1206,7 @@ fn transition_segment_round_trips_every_scalar() {
     OwnedDatum::Date(19_000),
     OwnedDatum::Time(123_456),
     OwnedDatum::TimeTz(123_456, -3_600),
-    OwnedDatum::Interval(PgInterval {
+    OwnedDatum::Interval(SqlInterval {
       month: 1,
       day: 2,
       micro: 3,
@@ -1215,7 +1215,7 @@ fn transition_segment_round_trips_every_scalar() {
     OwnedDatum::Oid(42),
     OwnedDatum::Jsonb(LocalHipByt::from(&br#"{"a":1}"#[..])),
     OwnedDatum::Inet("10.0.0.0/8".parse().unwrap()),
-    OwnedDatum::Numeric(PgNumeric::from_str("1.25").unwrap()),
+    OwnedDatum::Numeric(SqlDecimal::from_str("1.25").unwrap()),
   ]);
   let mut spill = TestSpill::default();
   let mut buffer = TransitionBuffer::new(0);

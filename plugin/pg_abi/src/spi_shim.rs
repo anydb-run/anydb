@@ -10,6 +10,7 @@ use core::{
 };
 
 use anydb_base::{OwnedDatum, SqlType};
+use anydb_pg_err::OidMap;
 use anydb_plugin_spi::{PluginErr, PluginHost, PluginSqlResult};
 
 use crate::{
@@ -244,7 +245,10 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
   // SAFETY: Builds `PgTupleDesc` matching `sql_res` schema.
   let tupdesc = unsafe { create_template_tuple_desc(ncol as c_int) };
   for (i, name) in sql_res.col_name_li.iter().enumerate() {
-    let oid = sql_res.col_ty_li.get(i).map_or(25, |t| t.oid().get());
+    let oid = sql_res
+      .col_ty_li
+      .get(i)
+      .map_or(25, |t| OidMap::oid(*t).get());
     let mut cname = name.as_bytes().to_vec();
     cname.push(0);
     // SAFETY: Initializes entry `i + 1` in `tupdesc`.
