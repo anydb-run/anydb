@@ -502,3 +502,101 @@ fn tikv_dag_decodes_blob_cells_by_target_type() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn tikv_dag_decodes_text_cell_by_target_type() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let jsonb = JsonbDoc::from_json_str("{\"k\":[1]}").expect("jsonb");
+    cluster.seed_table(
+      1024,
+      vec![CoprRow::new(
+        Vec::new(),
+        vec![
+          CoprValue::Text("{\"j\":0}".into()),
+          CoprValue::Text("{\"k\":[1]}".into()),
+          CoprValue::Text("plain".into()),
+        ],
+      )],
+    );
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let exec = TiKvDagExec::new(
+      KvBackend::Mock(client),
+      DagPlan::table_scan(1024, Vec::new()),
+      Vec::new(),
+      Vec::new(),
+      cluster.tso_one(),
+      vec![SqlType::Json, SqlType::Jsonb, SqlType::Text],
+    );
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(exec)));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(
+      row_li,
+      vec![vec![
+        OwnedDatum::Text("{\"j\":0}".into()),
+        OwnedDatum::Jsonb(jsonb.into_bytes()),
+        OwnedDatum::Text("plain".into()),
+      ]]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn tikv_dag_decodes_uint_cell_to_scalar_type() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let jsonb = JsonbDoc::from_json_str("6").expect("jsonb");
+    cluster.seed_table(
+      1024,
+      vec![CoprRow::new(
+        Vec::new(),
+        vec![
+          CoprValue::Uint(3),
+          CoprValue::Uint(4),
+          CoprValue::Uint(5),
+          CoprValue::Uint(6),
+          CoprValue::Uint(7),
+          CoprValue::Uint(8),
+        ],
+      )],
+    );
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let out_ty = vec![
+      SqlType::Float4,
+      SqlType::Float8,
+      SqlType::Numeric,
+      SqlType::Jsonb,
+      SqlType::Json,
+      SqlType::Text,
+    ];
+    let exec = TiKvDagExec::new(
+      KvBackend::Mock(client),
+      DagPlan::table_scan(1024, Vec::new()),
+      Vec::new(),
+      Vec::new(),
+      cluster.tso_one(),
+      out_ty,
+    );
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(exec)));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(
+      row_li,
+      vec![vec![
+        OwnedDatum::Float4(3.0),
+        OwnedDatum::Float8(4.0),
+        OwnedDatum::Numeric(SqlDecimal::from(5_i128)),
+        OwnedDatum::Jsonb(jsonb.into_bytes()),
+        OwnedDatum::Text("7".into()),
+        OwnedDatum::Text("8".into()),
+      ]]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

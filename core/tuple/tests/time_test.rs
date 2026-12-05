@@ -148,10 +148,10 @@ fn chunk_pack_decodes_the_time_layout() {
     second: 58,
     micro: 123_456,
   };
-  assert_eq!(MyTime::unpack_chunk_bits(pack_chunk(stamped)), stamped);
-  assert_eq!(MyTime::unpack_chunk_bits(0), MyTime::default());
+  assert_eq!(MyTime::unpack_chunk_bit(pack_chunk(stamped)), stamped);
+  assert_eq!(MyTime::unpack_chunk_bit(0), MyTime::default());
 
-  let saturated = MyTime::unpack_chunk_bits(u64::MAX);
+  let saturated = MyTime::unpack_chunk_bit(u64::MAX);
   assert_eq!(saturated.year, 0x3FFF);
   assert_eq!(saturated.month, 0x0F);
   assert_eq!(saturated.day, 0x1F);

@@ -2677,7 +2677,7 @@ fn decode_chunk_value(field: &FieldType, raw: &[u8]) -> CoprValue {
       .get(..8)
       .and_then(|raw| raw.try_into().ok())
       .map_or(CoprValue::Null, |raw| {
-        MyTime::unpack_chunk_bits(u64::from_le_bytes(raw))
+        MyTime::unpack_chunk_bit(u64::from_le_bytes(raw))
           .to_unix_day()
           .map_or(CoprValue::Null, |day| CoprValue::Int(i64::from(day)))
       }),
@@ -2686,7 +2686,7 @@ fn decode_chunk_value(field: &FieldType, raw: &[u8]) -> CoprValue {
         .get(..8)
         .and_then(|raw| raw.try_into().ok())
         .map_or(CoprValue::Null, |raw| {
-          MyTime::unpack_chunk_bits(u64::from_le_bytes(raw))
+          MyTime::unpack_chunk_bit(u64::from_le_bytes(raw))
             .to_unix_micro()
             .map_or(CoprValue::Null, CoprValue::Int)
         })
