@@ -162,14 +162,19 @@ pub(crate) fn cast_to_time(value: Datum<'_>) -> Result<Datum<'static>> {
   if let Datum::TimeTz(micro_us, _) = value {
     return Ok(Datum::Time(micro_us));
   }
-  if let Datum::Text(raw) = value
-    && let Ok(parsed) = CivilTime::from_str(raw.trim())
-  {
-    let micro_us = i64::from(parsed.hour()) * 3_600_000_000
-      + i64::from(parsed.minute()) * 60_000_000
-      + i64::from(parsed.second()) * 1_000_000
-      + i64::from(parsed.subsec_nanosecond() / 1_000);
-    return Ok(Datum::Time(micro_us));
+  if let Datum::Text(raw) = value {
+    let text = raw.trim();
+    // `24:00:00` is the only valid hour-24 reading; `jiff` rejects it.
+    if text == "24:00:00" {
+      return Ok(Datum::Time(MICRO_PER_DAY));
+    }
+    if let Ok(parsed) = CivilTime::from_str(text) {
+      let micro_us = i64::from(parsed.hour()) * 3_600_000_000
+        + i64::from(parsed.minute()) * 60_000_000
+        + i64::from(parsed.second()) * 1_000_000
+        + i64::from(parsed.subsec_nanosecond() / 1_000);
+      return Ok(Datum::Time(micro_us));
+    }
   }
   let stamp = cast_to_timestamp(value)?;
   Ok(Datum::Time(
@@ -211,12 +216,17 @@ pub(crate) fn parse_timetz_text(raw: &str) -> Option<(i64, i32)> {
     Some(index) => (&text[..index], Some(&text[index..])),
     None => (text, None),
   };
-  let parsed = CivilTime::from_str(time_text.trim()).ok()?;
-  let micro = i64::from(parsed.hour())
-    .checked_mul(3_600_000_000)?
-    .checked_add(i64::from(parsed.minute()).checked_mul(60_000_000)?)?
-    .checked_add(i64::from(parsed.second()).checked_mul(1_000_000)?)?
-    .checked_add(i64::from(parsed.subsec_nanosecond() / 1_000))?;
+  // `24:00:00` is the only valid hour-24 reading; `jiff` rejects it.
+  let micro = if time_text.trim() == "24:00:00" {
+    MICRO_PER_DAY
+  } else {
+    let parsed = CivilTime::from_str(time_text.trim()).ok()?;
+    i64::from(parsed.hour())
+      .checked_mul(3_600_000_000)?
+      .checked_add(i64::from(parsed.minute()).checked_mul(60_000_000)?)?
+      .checked_add(i64::from(parsed.second()).checked_mul(1_000_000)?)?
+      .checked_add(i64::from(parsed.subsec_nanosecond() / 1_000))?
+  };
   let offset = match zone_text {
     None => 0,
     Some(zone) => {

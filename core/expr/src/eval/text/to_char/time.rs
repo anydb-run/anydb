@@ -56,7 +56,13 @@ pub(crate) fn stamp_part(stamp: Timestamp) -> StampPart {
 
 /// Splits one time-of-day value into template fields.
 pub(crate) fn time_part(micro_us: i64, offset_sec: i32) -> StampPart {
-  let tod = micro_us.rem_euclid(MICRO_PER_DAY);
+  // `24:00:00` stays on its own day rather than wrapping back to midnight;
+  // every other out-of-range value still folds into `[0, MICRO_PER_DAY)`.
+  let tod = if (0..=MICRO_PER_DAY).contains(&micro_us) {
+    micro_us
+  } else {
+    micro_us.rem_euclid(MICRO_PER_DAY)
+  };
   StampPart {
     year: 1970,
     month: 1,

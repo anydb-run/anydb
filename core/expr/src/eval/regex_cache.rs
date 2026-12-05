@@ -169,15 +169,24 @@ impl RegexStore {
   }
 }
 
+/// `i`: case-insensitive matching.
+const MASK_IGNORE_CASE: u8 = 1 << 0;
+/// `m`: `^` and `$` match line boundaries.
+const MASK_MULTILINE: u8 = 1 << 1;
+/// `s`: `.` matches newlines.
+const MASK_DOTALL: u8 = 1 << 2;
+/// `x`: insignificant whitespace and comments.
+const MASK_EXTENDED: u8 = 1 << 3;
+
 /// Compresses the inline flags used for compilation into one bitmask.
 fn regex_flag_mask(flag: &str) -> u8 {
   let mut mask = 0_u8;
   for byte in flag.bytes() {
     match byte {
-      b'i' => mask |= 1 << 0,
-      b'm' => mask |= 1 << 1,
-      b's' => mask |= 1 << 2,
-      b'x' => mask |= 1 << 3,
+      b'i' => mask |= MASK_IGNORE_CASE,
+      b'm' => mask |= MASK_MULTILINE,
+      b's' => mask |= MASK_DOTALL,
+      b'x' => mask |= MASK_EXTENDED,
       _ => {}
     }
   }
@@ -196,7 +205,7 @@ pub(crate) fn with_regex_cache<R>(
   if let Some(hit) = cache.borrow_mut().lookup(pattern, mask) {
     return f(hit);
   }
-  let source = flagged_source(pattern, flag);
+  let source = flagged_source(pattern, mask);
   let compiled = match RegexRegex::new(&source) {
     Ok(fast) => CompiledRegex::Fast(fast),
     // Only a syntax error may fall back to the backtracking engine; a pattern
@@ -232,18 +241,28 @@ thread_local! {
     RefCell::new(RegexStore::with_capacity(THREAD_REGEX_CACHE_CAP));
 }
 
-/// Prepends inline flags to a regular expression source.
+/// Prepends the canonical inline flags selected by `mask` to a pattern.
 ///
-/// An empty flag set borrows the pattern, so the common case copies nothing.
-fn flagged_source<'a>(pattern: &'a str, flag: &str) -> Cow<'a, str> {
-  if flag.is_empty() {
-    Cow::Borrowed(pattern)
-  } else {
-    let mut source = String::with_capacity(pattern.len() + flag.len() + 4);
-    source.push_str("(?");
-    source.push_str(flag);
-    source.push(')');
-    source.push_str(pattern);
-    Cow::Owned(source)
+/// The mask only carries `i`/`m`/`s`/`x`, so replacement-only flags such as
+/// `g` never reach the pattern and repeated flags collapse automatically. An
+/// empty mask borrows the pattern, so the common case copies nothing.
+fn flagged_source<'a>(pattern: &'a str, mask: u8) -> Cow<'a, str> {
+  if mask == 0 {
+    return Cow::Borrowed(pattern);
   }
+  let mut source = String::with_capacity(pattern.len() + 7);
+  source.push_str("(?");
+  for (bit, flag) in [
+    (MASK_IGNORE_CASE, 'i'),
+    (MASK_MULTILINE, 'm'),
+    (MASK_DOTALL, 's'),
+    (MASK_EXTENDED, 'x'),
+  ] {
+    if mask & bit != 0 {
+      source.push(flag);
+    }
+  }
+  source.push(')');
+  source.push_str(pattern);
+  Cow::Owned(source)
 }
