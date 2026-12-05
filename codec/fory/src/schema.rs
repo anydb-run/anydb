@@ -387,7 +387,7 @@ impl FieldDef {
 pub struct FieldSortKey<'a> {
   /// Tag id, or a negative value for a name-identified field.
   pub tag: i64,
-  /// Field name used to break ties between name-identified fields.
+  /// Canonical snake_case name used to order name-identified fields.
   pub name: &'a str,
   /// Whether an explicit null is admitted.
   pub nullable: bool,
@@ -460,7 +460,7 @@ impl TypeDef {
       }
     }
     validate_field_li(&field_li)?;
-    sort_field_li(&mut field_li);
+    let field_li = sort_field_li(field_li);
     let wire_li = field_li.iter().map(FieldDef::field_type).collect();
     Ok(Self::from_wire(type_id, name.to_owned(), field_li, wire_li))
   }
@@ -695,14 +695,26 @@ fn validate_hash(header: i64, body: &[u8]) -> Result<()> {
   Ok(())
 }
 
-fn sort_field_li(field_li: &mut [FieldDef]) {
-  field_li.sort_by(|left, right| sort_key(left).compare(&sort_key(right)));
+fn sort_field_li(field_li: Vec<FieldDef>) -> Vec<FieldDef> {
+  // Name-identified fields compare by their canonical snake_case name, as
+  // Apache Fory does; precompute it once instead of per comparison.
+  let snake_li: Vec<String> = field_li
+    .iter()
+    .map(|field| to_snake_case(&field.name))
+    .collect();
+  let mut pair_li: Vec<(FieldSortKey<'_>, FieldDef)> = field_li
+    .into_iter()
+    .zip(&snake_li)
+    .map(|(field, name)| (sort_key(&field, name), field))
+    .collect();
+  pair_li.sort_by(|left, right| left.0.compare(&right.0));
+  pair_li.into_iter().map(|(_, field)| field).collect()
 }
 
-fn sort_key(field: &FieldDef) -> FieldSortKey<'_> {
+fn sort_key<'a>(field: &FieldDef, name: &'a str) -> FieldSortKey<'a> {
   FieldSortKey {
     tag: i64::from(field.tag),
-    name: &field.name,
+    name,
     nullable: field.nullable,
     primitive: field.ty.is_primitive(),
     compressed: field.ty.is_compressed(),

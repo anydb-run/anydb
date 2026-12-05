@@ -76,6 +76,18 @@ impl ForyTypeDef for NonNullInt {
 }
 
 impl<'a> ForyDecode<'a> for NonNullInt {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let _ = i32::decode(ctx)?;
     Ok(Self)
@@ -95,6 +107,18 @@ impl ForyTypeDef for NamedA {
 }
 
 impl<'a> ForyDecode<'a> for NamedA {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let _ = i32::decode(ctx)?;
     Ok(Self)
@@ -114,6 +138,18 @@ impl ForyTypeDef for NamedB {
 }
 
 impl<'a> ForyDecode<'a> for NamedB {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let _ = i32::decode(ctx)?;
     Ok(Self)
@@ -133,6 +169,18 @@ impl ForyTypeDef for NamedAlpha {
 }
 
 impl<'a> ForyDecode<'a> for NamedAlpha {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let _ = i32::decode(ctx)?;
     Ok(Self)
@@ -152,6 +200,18 @@ impl ForyTypeDef for NamedBeta {
 }
 
 impl<'a> ForyDecode<'a> for NamedBeta {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let _ = i32::decode(ctx)?;
     Ok(Self)
@@ -173,6 +233,18 @@ impl ForyTypeDef for MixedNamed {
 }
 
 impl<'a> ForyDecode<'a> for MixedNamed {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let _ = i32::decode(ctx)?;
     Ok(Self)
@@ -193,6 +265,18 @@ impl ForyTypeDef for VecI8 {
 }
 
 impl<'a> ForyDecode<'a> for VecI8 {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let _ = Vec::<i8>::decode(ctx)?;
     Ok(Self)
@@ -210,6 +294,18 @@ impl ForyTypeDef for VecI32 {
 }
 
 impl<'a> ForyDecode<'a> for VecI32 {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let _ = Vec::<i32>::decode(ctx)?;
     Ok(Self)
@@ -227,6 +323,18 @@ impl ForyTypeDef for MapI32 {
 }
 
 impl<'a> ForyDecode<'a> for MapI32 {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let _ = BTreeMap::<i32, i32>::decode(ctx)?;
     Ok(Self)
@@ -352,4 +460,159 @@ fn empty_list_element_mismatch_is_rejected() {
     decode::<VecI32>(&raw),
     Err(Error::Corrupt("wire field type does not match"))
   ));
+}
+
+const TARGET_ID: u32 = 720;
+const WRONG_ID: u32 = 721;
+
+struct TargetStruct;
+struct WrongStruct;
+
+impl ForyTypeDef for TargetStruct {
+  const TYPE_ID: u32 = TARGET_ID;
+
+  fn type_def() -> Result<TypeDef> {
+    TypeDef::new(
+      TARGET_ID,
+      "Target",
+      vec![field(0, "v", ForyType::I32, false)],
+    )
+  }
+}
+
+impl ForyEncode for TargetStruct {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
+  fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
+    1i32.encode(ctx)
+  }
+}
+
+impl<'a> ForyDecode<'a> for TargetStruct {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
+  fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
+    let _ = i32::decode(ctx)?;
+    Ok(Self)
+  }
+}
+
+impl ForyTypeDef for WrongStruct {
+  const TYPE_ID: u32 = WRONG_ID;
+
+  fn type_def() -> Result<TypeDef> {
+    TypeDef::new(WRONG_ID, "Wrong", vec![field(0, "v", ForyType::I64, false)])
+  }
+}
+
+impl ForyEncode for WrongStruct {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
+  fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
+    1i64.encode(ctx)
+  }
+}
+
+fn encode_value<T: ForyEncode>(value: &T) -> Vec<u8> {
+  let mut out = Vec::new();
+  value.encode(&mut EncodeContext::new(&mut out)).unwrap();
+  out
+}
+
+fn decode_value<T: for<'a> ForyDecode<'a>>(raw: &[u8]) -> Result<T> {
+  T::decode(&mut DecodeContext::new(raw))
+}
+
+#[test]
+fn list_struct_element_type_mismatch_is_rejected() {
+  let raw = encode_value(&vec![WrongStruct]);
+  assert!(matches!(
+    decode_value::<Vec<TargetStruct>>(&raw),
+    Err(Error::Corrupt(
+      "wire type id does not match the declared type"
+    ))
+  ));
+}
+
+#[test]
+fn map_struct_value_type_mismatch_is_rejected() {
+  let raw = encode_value(&BTreeMap::from([("k".to_owned(), WrongStruct)]));
+  assert!(matches!(
+    decode_value::<BTreeMap<String, TargetStruct>>(&raw),
+    Err(Error::Corrupt(
+      "wire type id does not match the declared type"
+    ))
+  ));
+}
+
+#[test]
+fn declared_struct_element_requires_metadata() {
+  let mut raw = encode_value(&vec![TargetStruct]);
+  raw[1] |= type_id::DECL_ELEMENT_TYPE;
+  assert!(matches!(
+    decode_value::<Vec<TargetStruct>>(&raw),
+    Err(Error::Corrupt(
+      "collection element type metadata is required"
+    ))
+  ));
+}
+
+#[test]
+fn scalar_element_with_inline_string_metadata_is_rejected() {
+  let raw = [0x01, type_id::IS_SAME_TYPE, type_id::STRING as u8];
+  assert!(matches!(
+    decode_value::<Vec<i32>>(&raw[..]),
+    Err(Error::Corrupt(
+      "wire collection element type does not match"
+    ))
+  ));
+}
+
+#[test]
+fn name_identified_fields_are_ordered_by_snake_case() {
+  let type_def = TypeDef::new(
+    730,
+    "MixedCase",
+    vec![
+      FieldDef::by_name("userName", ForyType::Text, false),
+      FieldDef::by_name("user_a", ForyType::Text, false),
+    ],
+  )
+  .unwrap();
+  let name_li: Vec<&str> = type_def
+    .field_li
+    .iter()
+    .map(|field| field.name.as_str())
+    .collect();
+  assert_eq!(name_li, ["user_a", "userName"]);
 }

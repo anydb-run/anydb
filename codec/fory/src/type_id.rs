@@ -165,10 +165,18 @@ pub(crate) const fn is_enum(id: u32) -> bool {
   matches!(id, ENUM | NAMED_ENUM)
 }
 
-/// Whether two wire ids name the same kind, treating the struct and enum
-/// families as interchangeable members of their own kind.
+/// Whether a wire id names a union kind.
+pub(crate) const fn is_union(id: u32) -> bool {
+  matches!(id, UNION | TYPED_UNION | NAMED_UNION)
+}
+
+/// Whether two wire ids name the same kind, treating the struct, enum and
+/// union families as interchangeable members of their own kind.
 pub(crate) const fn compatible_wire_id(local: u32, remote: u32) -> bool {
-  local == remote || (is_struct(local) && is_struct(remote)) || (is_enum(local) && is_enum(remote))
+  local == remote
+    || (is_struct(local) && is_struct(remote))
+    || (is_enum(local) && is_enum(remote))
+    || (is_union(local) && is_union(remote))
 }
 
 /// Whether a wire id names a dense primitive array.

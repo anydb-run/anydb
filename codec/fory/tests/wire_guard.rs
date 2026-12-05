@@ -436,6 +436,10 @@ impl ForyEncode for Nest {
 }
 
 impl<'a> ForyDecode<'a> for Nest {
+  fn fory_type_id() -> u32 {
+    type_id::LIST
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     Ok(Self(Vec::<Nest>::decode(ctx)?))
   }
@@ -454,6 +458,10 @@ impl ForyEncode for MapNest {
 }
 
 impl<'a> ForyDecode<'a> for MapNest {
+  fn fory_type_id() -> u32 {
+    type_id::MAP
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     Ok(Self(BTreeMap::<String, MapNest>::decode(ctx)?))
   }

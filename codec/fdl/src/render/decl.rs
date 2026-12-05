@@ -203,6 +203,10 @@ fn render_enum<'a>(
   out.push('\n');
 
   wline!(out, level, "impl<'a> ForyDecode<'a> for {rust_name} {{");
+  line(out, level + 1, "fn fory_type_id() -> u32 {");
+  line(out, level + 2, "type_id::ENUM");
+  line(out, level + 1, "}");
+  out.push('\n');
   line(
     out,
     level + 1,
@@ -335,6 +339,10 @@ fn render_union<'a>(
   out.push('\n');
 
   wline!(out, level, "impl<'a> ForyDecode<'a> for {rust_name} {{");
+  line(out, level + 1, "fn fory_type_id() -> u32 {");
+  line(out, level + 2, "type_id::TYPED_UNION");
+  line(out, level + 1, "}");
+  out.push('\n');
   line(
     out,
     level + 1,
@@ -449,14 +457,6 @@ fn render_message_encode<'a>(
   );
   line(out, level + 1, "}");
   out.push('\n');
-  line(out, level + 1, "fn type_id_opt() -> Option<u32> {");
-  line(
-    out,
-    level + 2,
-    "Option::Some(<Self as ForyTypeDef>::TYPE_ID)",
-  );
-  line(out, level + 1, "}");
-  out.push('\n');
   line(
     out,
     level + 1,
@@ -503,6 +503,26 @@ fn render_message_decode<'a>(
   let rust_name = rust_ident(&pascal_case(message.name));
   let field_li = &message.field_li;
   wline!(out, level, "impl<'a> ForyDecode<'a> for {rust_name} {{");
+  line(out, level + 1, "fn fory_type_id() -> u32 {");
+  line(out, level + 2, "type_id::COMPATIBLE_STRUCT");
+  line(out, level + 1, "}");
+  out.push('\n');
+  line(out, level + 1, "fn needs_type_info() -> bool {");
+  line(out, level + 2, "true");
+  line(out, level + 1, "}");
+  out.push('\n');
+  line(
+    out,
+    level + 1,
+    "fn type_def_opt() -> Result<Option<TypeDef>> {",
+  );
+  line(
+    out,
+    level + 2,
+    "Ok(Option::Some(<Self as ForyTypeDef>::type_def()?))",
+  );
+  line(out, level + 1, "}");
+  out.push('\n');
   line(
     out,
     level + 1,
