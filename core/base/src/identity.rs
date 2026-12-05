@@ -46,9 +46,6 @@ impl fmt::Display for NodeId {
 pub struct LeaseOwnerId([u8; 16]);
 
 impl LeaseOwnerId {
-  /// All-zero nonce, used only by tests and pre-allocated placeholders.
-  pub const ZERO: Self = Self([0; 16]);
-
   /// Wraps fixed owner bytes.
   #[inline]
   pub const fn new(raw: [u8; 16]) -> Self {

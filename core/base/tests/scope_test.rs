@@ -22,9 +22,9 @@ fn root_scope_default_named_and_numeric_id() {
   assert!(RootScope::named("").is_err());
   assert!(RootScope::named("a/b").is_err());
 
-  let numeric = RootScope::id(7).unwrap();
+  let numeric = RootScope::Id(KeyspaceId::new(7).unwrap());
   assert_eq!(numeric.keyspace_name(), None);
-  assert!(RootScope::id(MAX_KEYSPACE_ID + 1).is_err());
+  assert!(KeyspaceId::new(MAX_KEYSPACE_ID + 1).is_err());
 }
 
 #[test]

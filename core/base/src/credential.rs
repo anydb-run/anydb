@@ -97,7 +97,7 @@ impl AuthCredential {
   /// Borrows the raw credential material regardless of the verifier kind.
   #[inline]
   #[must_use]
-  pub fn as_bytes(&self) -> &[u8] {
+  fn as_bytes(&self) -> &[u8] {
     match self {
       Self::None => &[],
       Self::ScramSha256(v) | Self::CachingSha2(v) | Self::OracleVerifier(v) => v,

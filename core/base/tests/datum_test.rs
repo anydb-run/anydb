@@ -1,8 +1,8 @@
 use core::mem::size_of;
 
 use anydb_base::{
-  Datum, MICRO_PER_DAY, OwnedDatum, RowSlice, SqlInterval, SqlType, civil_from_day, write_date,
-  write_time, write_time_tz,
+  Datum, MICRO_PER_DAY, OwnedDatum, RowSlice, SqlInterval, SqlType, write_date, write_time,
+  write_time_tz,
 };
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -150,29 +150,24 @@ fn new_datum_variant_round_trips_through_owned() {
 }
 
 #[test]
-fn civil_and_date_formatting_match_proleptic_gregorian() {
-  assert_eq!(civil_from_day(0), (1970, 1, 1));
-  assert_eq!(civil_from_day(10_957), (2000, 1, 1));
-  assert_eq!(civil_from_day(19_723), (2024, 1, 1));
-  assert_eq!(civil_from_day(-719_162), (1, 1, 1));
-  assert_eq!(civil_from_day(-719_163), (0, 12, 31));
-
-  let mut text = String::new();
-  assert_eq!(
-    write_date(&mut text, 10_957).map(|()| text.as_str()),
-    Ok("2000-01-01")
-  );
-  text.clear();
-  assert_eq!(
-    write_date(&mut text, 19_723).map(|()| text.as_str()),
-    Ok("2024-01-01")
-  );
-  text.clear();
-  // Year zero has no representation, so PostgreSQL renders it as 1 BC.
-  assert_eq!(
-    write_date(&mut text, -719_163).map(|()| text.as_str()),
-    Ok("0001-12-31 BC")
-  );
+fn date_formatting_matches_proleptic_gregorian() {
+  let case_li = [
+    (0, "1970-01-01"),
+    (10_957, "2000-01-01"),
+    (19_723, "2024-01-01"),
+    (-719_162, "0001-01-01"),
+    // Year zero has no representation, so PostgreSQL renders it as 1 BC.
+    (-719_163, "0001-12-31 BC"),
+    (i32::MAX, "infinity"),
+    (i32::MIN, "-infinity"),
+  ];
+  for (epoch_day, expected) in case_li {
+    let mut text = String::new();
+    assert_eq!(
+      write_date(&mut text, epoch_day).map(|()| text.as_str()),
+      Ok(expected)
+    );
+  }
 }
 
 #[test]

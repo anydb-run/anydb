@@ -50,18 +50,6 @@ impl Tso {
     self.0
   }
 
-  /// Extracts the physical millisecond component (upper 46 bits).
-  #[inline]
-  pub const fn physical_ms(self) -> u64 {
-    self.0 >> TSO_LOGICAL_BITS
-  }
-
-  /// Extracts the logical counter component (lower 18 bits).
-  #[inline]
-  pub const fn logical(self) -> u64 {
-    self.0 & TSO_LOGICAL_MASK
-  }
-
   /// Encodes the TSO in big-endian byte order.
   #[inline]
   pub const fn to_be_bytes(self) -> [u8; TSO_LEN] {

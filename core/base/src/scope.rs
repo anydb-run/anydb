@@ -108,11 +108,6 @@ impl RootScope {
     Ok(Self::Named(LocalHipStr::from(name)))
   }
 
-  /// Wraps a numeric 24-bit API v2 keyspace ID.
-  pub fn id(raw: u32) -> Result<Self> {
-    Ok(Self::Id(KeyspaceId::new(raw)?))
-  }
-
   /// Returns the keyspace name if [`RootScope::Default`] or [`RootScope::Named`].
   pub fn keyspace_name(&self) -> Option<&str> {
     match self {

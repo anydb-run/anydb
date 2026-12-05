@@ -194,12 +194,6 @@ impl ColumnChunk {
     self.kind
   }
 
-  /// Number of stored rows.
-  #[inline]
-  pub const fn row_len(&self) -> usize {
-    self.row_len
-  }
-
   /// Contiguous native-endian bytes of every stored row.
   #[inline]
   pub fn as_slice(&self) -> &[u8] {
@@ -254,7 +248,7 @@ impl ColumnChunk {
 
   /// Decodes one value; a null row yields [`Datum::Null`].
   fn get(&self, row: usize) -> Result<Datum<'_>> {
-    if row >= self.row_len() {
+    if row >= self.row_len {
       return Err(Error::Batch("row out of range"));
     }
     if self.is_null(row) {
