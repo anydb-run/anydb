@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// Nanoseconds in one microsecond.
-pub const NANOS_PER_MICRO: i64 = 1_000;
+pub const NANO_PER_MICRO: i64 = 1_000;
 
 /// Appends one signed integer in the minimal Row v2 little-endian width.
 pub fn encode_v2_i64<B: TupleBuf>(value: i64, out: &mut B) {

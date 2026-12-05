@@ -14,7 +14,7 @@ mod vector;
 
 pub use datum_codec::{
   INT_TAG, KeyDatum, UINT_TAG, decode, decode_comparable_f64, encode_key, encode_key_li,
-  encode_value, encode_value_f64, encode_value_li,
+  encode_value, encode_value_f64,
 };
 pub use decimal::{decode_numeric, encode_decimal, encode_numeric_key};
 pub use error::{Error, Result};
@@ -29,7 +29,7 @@ pub use row_v2::{
   encode_row_with_checksum, encode_row_with_checksum_stream,
 };
 pub use time::{
-  MyTime, NANOS_PER_MICRO, decode_duration, decode_my_time, decode_v2_i64, decode_v2_u64,
+  MyTime, NANO_PER_MICRO, decode_duration, decode_my_time, decode_v2_i64, decode_v2_u64,
   encode_duration, encode_my_time, encode_v2_i64, encode_v2_u64,
 };
 pub use vector::{VectorFloat32, VectorFloat32Ref};

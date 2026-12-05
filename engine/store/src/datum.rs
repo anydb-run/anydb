@@ -16,7 +16,7 @@ use core::{result::Result as StdResult, str::from_utf8};
 use anydb_base::{ColId, JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_tuple::{
-  ChecksumSink, Error as AnyDbTupleError, MyTime, NANOS_PER_MICRO, RowChecksumSpec, RowColumn,
+  ChecksumSink, Error as AnyDbTupleError, MyTime, NANO_PER_MICRO, RowChecksumSpec, RowColumn,
   RowV2, decode_comparable_f64, decode_duration, decode_my_time, decode_numeric, decode_v2_i64,
   decode_v2_u64, encode_decimal, encode_duration, encode_my_time, encode_row_with_checksum_stream,
   encode_v2_i64, encode_v2_u64, encode_value_f64,
@@ -75,7 +75,7 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
     }
     // TiKV `TP_DURATION` carries nanoseconds in the minimal signed width.
     OwnedDatum::Time(value) => {
-      encode_duration(value.saturating_mul(NANOS_PER_MICRO), out);
+      encode_duration(value.saturating_mul(NANO_PER_MICRO), out);
     }
     OwnedDatum::TimeTz(value, offset) => {
       out.extend_from_slice(&value.to_be_bytes());
@@ -136,7 +136,7 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     SqlType::Timestamp | SqlType::TimestampTz => {
       OwnedDatum::Timestamp(unpack_timestamp(decode_my_time(raw)?)?)
     }
-    SqlType::Time => OwnedDatum::Time(decode_duration(raw)? / NANOS_PER_MICRO),
+    SqlType::Time => OwnedDatum::Time(decode_duration(raw)? / NANO_PER_MICRO),
     SqlType::Vector => {
       let dim = raw
         .get(..4)

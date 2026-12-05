@@ -15,9 +15,9 @@ use crate::{
 /// SQL `NULL`.
 const NIL_TAG: u8 = 0x00;
 /// Memcomparable byte string.
-const BYTES_TAG: u8 = 0x01;
+const BYTEA_TAG: u8 = 0x01;
 /// Length-prefixed byte string.
-const COMPACT_BYTES_TAG: u8 = 0x02;
+const COMPACT_BYTEA_TAG: u8 = 0x02;
 /// Comparable signed integer.
 pub const INT_TAG: u8 = 0x03;
 /// Comparable unsigned integer.
@@ -43,7 +43,7 @@ const MAX_TAG: u8 = 0xFA;
 ///
 /// `Bytea` stores the logical byte string, not the padded memcomparable form.
 /// `Decimal` and `Json` borrow their TiKV payload after the tag. `Min` encodes
-/// as the backward-compatible empty `BYTES` datum.
+/// as the backward-compatible empty `BYTEA` datum.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyDatum<'a> {
   /// SQL `NULL`.
@@ -89,15 +89,6 @@ pub fn encode_key_li<B: TupleBuf>(value_li: &[KeyDatum<'_>], out: &mut B) -> Res
   Ok(())
 }
 
-/// Encodes a slice of datums in non-comparable value form.
-pub fn encode_value_li<B: TupleBuf>(value_li: &[KeyDatum<'_>], out: &mut B) -> Result<()> {
-  ensure_min_last(value_li)?;
-  for value in value_li {
-    encode(value, false, out)?;
-  }
-  Ok(())
-}
-
 /// Rejects a [`KeyDatum::Min`] followed by another datum.
 fn ensure_min_last(value_li: &[KeyDatum<'_>]) -> Result<()> {
   if let Some(pos) = value_li
@@ -114,14 +105,14 @@ fn ensure_min_last(value_li: &[KeyDatum<'_>]) -> Result<()> {
 fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> Result<()> {
   match value {
     KeyDatum::Null => out.push(NIL_TAG),
-    KeyDatum::Min => out.push(BYTES_TAG),
+    KeyDatum::Min => out.push(BYTEA_TAG),
     KeyDatum::Max => out.push(MAX_TAG),
     KeyDatum::Bytea(raw) => {
       if comparable {
-        out.push(BYTES_TAG);
+        out.push(BYTEA_TAG);
         encode_memcmp(raw, out);
       } else {
-        out.push(COMPACT_BYTES_TAG);
+        out.push(COMPACT_BYTEA_TAG);
         encode_var_i64(raw.len() as i64, out);
         out.extend_from_slice(raw);
       }
@@ -188,12 +179,12 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
     NIL_TAG => (KeyDatum::Null, 0),
     // A lone `KeyDatum::Min` carries the tag without a frame, mirroring
     // `encode`.
-    BYTES_TAG if rest.is_empty() => (KeyDatum::Min, 0),
-    BYTES_TAG => {
+    BYTEA_TAG if rest.is_empty() => (KeyDatum::Min, 0),
+    BYTEA_TAG => {
       let (raw, used) = decode_memcmp(rest)?;
       (KeyDatum::Bytea(Cow::Owned(raw)), used)
     }
-    COMPACT_BYTES_TAG => {
+    COMPACT_BYTEA_TAG => {
       let (len, prefix_len) = decode_var_i64(rest)?;
       let len = usize::try_from(len).map_err(|_| Error::InvalidLength {
         kind: "compact bytes",

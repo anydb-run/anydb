@@ -5,12 +5,12 @@ use std::borrow::Cow;
 use anydb_base::Error as AnydbBaseError;
 use anydb_tuple::{
   Error, KeyDatum, VectorFloat32, decode, decode_comparable_f64, encode_key, encode_key_li,
-  encode_value, encode_value_li,
+  encode_value,
 };
 
 const NIL_TAG: u8 = 0x00;
-const BYTES_TAG: u8 = 0x01;
-const COMPACT_BYTES_TAG: u8 = 0x02;
+const BYTEA_TAG: u8 = 0x01;
+const COMPACT_BYTEA_TAG: u8 = 0x02;
 const INT_TAG: u8 = 0x03;
 const UINT_TAG: u8 = 0x04;
 const FLOAT_TAG: u8 = 0x05;
@@ -31,7 +31,7 @@ fn wire_tag_golden() -> TestResult {
   let vector = VectorFloat32::from_f32(&[1.0])?;
   let value_li = [
     (KeyDatum::Null, NIL_TAG),
-    (KeyDatum::Bytea(Cow::Borrowed(b"x".as_slice())), BYTES_TAG),
+    (KeyDatum::Bytea(Cow::Borrowed(b"x".as_slice())), BYTEA_TAG),
     (KeyDatum::Int(1), INT_TAG),
     (KeyDatum::Uint(1), UINT_TAG),
     (KeyDatum::Float(1.0), FLOAT_TAG),
@@ -55,7 +55,7 @@ fn wire_tag_golden() -> TestResult {
   assert_eq!(out[0], VAR_UINT_TAG);
   out.clear();
   encode_value(&KeyDatum::Bytea(Cow::Borrowed(b"x".as_slice())), &mut out)?;
-  assert_eq!(out[0], COMPACT_BYTES_TAG);
+  assert_eq!(out[0], COMPACT_BYTEA_TAG);
   Ok(())
 }
 
@@ -137,7 +137,7 @@ fn compact_byte_length_uses_signed_varint() -> TestResult {
   )?;
   assert_eq!(
     encoded,
-    vec![COMPACT_BYTES_TAG, 10, 104, 101, 108, 108, 111]
+    vec![COMPACT_BYTEA_TAG, 10, 104, 101, 108, 108, 111]
   );
 
   let mut cursor = encoded.as_slice();
@@ -198,7 +198,7 @@ fn memcomparable_byte_golden() -> TestResult {
     &KeyDatum::Bytea(Cow::Borrowed(b"abc".as_slice())),
     &mut encoded,
   )?;
-  assert_eq!(encoded, vec![BYTES_TAG, 97, 98, 99, 0, 0, 0, 0, 0, 250]);
+  assert_eq!(encoded, vec![BYTEA_TAG, 97, 98, 99, 0, 0, 0, 0, 0, 250]);
 
   let mut eight = Vec::new();
   encode_key(
@@ -208,7 +208,7 @@ fn memcomparable_byte_golden() -> TestResult {
   assert_eq!(
     eight,
     vec![
-      BYTES_TAG, 49, 50, 51, 52, 53, 54, 55, 56, 255, 0, 0, 0, 0, 0, 0, 0, 0, 247,
+      BYTEA_TAG, 49, 50, 51, 52, 53, 54, 55, 56, 255, 0, 0, 0, 0, 0, 0, 0, 0, 247,
     ]
   );
 
@@ -308,9 +308,9 @@ fn invalid_tag_is_rejected() {
 #[test]
 fn decode_rejects_truncated_and_malformed_frame() {
   let bad_li = [
-    &[BYTES_TAG, 1, 2, 3][..],
-    &[BYTES_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF][..],
-    &[BYTES_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0x00][..],
+    &[BYTEA_TAG, 1, 2, 3][..],
+    &[BYTEA_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF][..],
+    &[BYTEA_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0x00][..],
   ];
   for bad in bad_li {
     let mut cursor = bad;
@@ -334,7 +334,7 @@ fn truncated_fixed_width_datum_reports_eof() {
 }
 
 #[test]
-fn varint_rejects_overflow_above_64_bits() -> TestResult {
+fn varint_rejects_overflow_beyond_u64() -> TestResult {
   let mut raw = [0x80_u8; 10];
   raw[9] = 0x02;
   let mut encoded = Vec::new();
@@ -353,8 +353,8 @@ fn varint_rejects_overflow_above_64_bits() -> TestResult {
 }
 
 #[test]
-fn lone_bytes_tag_decodes_as_min() -> TestResult {
-  let mut cursor = [BYTES_TAG].as_slice();
+fn lone_bytea_tag_decodes_as_min() -> TestResult {
+  let mut cursor = [BYTEA_TAG].as_slice();
   assert_eq!(decode(&mut cursor)?, KeyDatum::Min);
   assert!(cursor.is_empty());
   Ok(())
@@ -366,10 +366,6 @@ fn min_must_be_the_last_datum() -> TestResult {
   let mut out = Vec::new();
   assert!(matches!(
     encode_key_li(&bad, &mut out),
-    Err(Error::MinNotLast)
-  ));
-  assert!(matches!(
-    encode_value_li(&bad, &mut out),
     Err(Error::MinNotLast)
   ));
   assert!(encode_key_li(&[KeyDatum::Min], &mut out).is_ok());
