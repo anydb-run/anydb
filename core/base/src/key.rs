@@ -29,7 +29,7 @@ impl KeyBound {
 
   /// Whether this endpoint is unbounded.
   #[inline]
-  pub const fn is_unbounded(&self) -> bool {
+  pub(crate) const fn is_unbounded(&self) -> bool {
     matches!(self, Self::Unbounded)
   }
 

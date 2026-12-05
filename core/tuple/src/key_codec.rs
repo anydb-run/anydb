@@ -2,7 +2,7 @@
 //!
 //! Every key produced here starts at the TiKV table marker `b't'` and never
 //! carries the API v2 keyspace prefix: the single prefix choke point is
-//! `kv/tikv`, which reuses [`anydb_base::KeyPrefix`].
+//! `kv/tikv`, which reuses [`anydb_base::KeyspaceId`].
 
 use anydb_base::{KeyBound, KeyRange};
 use smallvec::{Array, SmallVec};

@@ -1,4 +1,4 @@
-//! Global root scope, TiKV API v2 keyspace IDs, and physical key prefixes.
+//! Global root scope and TiKV API v2 keyspace IDs.
 //!
 //! TiKV API v2 reserves the leading `b'x'` byte plus a 24-bit big-endian
 //! `keyspace_id` (`0..=0x00FF_FFFF`, 4 bytes total) for cluster-level isolation.
@@ -11,14 +11,10 @@ use smallvec::SmallVec;
 use crate::{
   engine::{DEFAULT_KEYSPACE_PREFIX, MAX_KEYSPACE_NAME_LEN},
   error::{Error, Result},
-  key::{KeyBound, KeyRange},
 };
 
 /// API v2 keyspace marker byte defined by TiKV (`components/api_version`).
 const API_V2_KEYSPACE_MARKER: u8 = b'x';
-
-/// Byte length of the encoded TiKV API v2 keyspace prefix (`'x'` + 24-bit ID).
-pub(crate) const KEYSPACE_PREFIX_LEN: usize = 4;
 
 /// Exclusive end marker for the last possible API v2 keyspace.
 ///
@@ -80,85 +76,6 @@ impl KeyspaceId {
       return upper;
     }
     SmallVec::from_buf(Self(self.0 + 1).api_v2_prefix())
-  }
-}
-
-/// Physical key prefix applied at the root of a `anydb` instance.
-///
-/// Inline capacity matches the four-byte TiKV API v2 prefix, so those prefixes
-/// never heap-allocate.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct KeyPrefix {
-  raw: SmallVec<[u8; KEYSPACE_PREFIX_LEN]>,
-}
-
-impl KeyPrefix {
-  /// The empty prefix (unprefixed raw mode or relative key construction).
-  #[inline]
-  pub fn empty() -> Self {
-    Self {
-      raw: SmallVec::new(),
-    }
-  }
-
-  /// Prefix bytes.
-  #[inline]
-  pub fn as_slice(&self) -> &[u8] {
-    &self.raw
-  }
-
-  /// Whether the prefix has no byte.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.raw.is_empty()
-  }
-
-  /// Number of prefix bytes.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.raw.len()
-  }
-
-  /// Prepends the prefix to `key`.
-  pub fn pack(&self, key: &[u8]) -> Vec<u8> {
-    let mut packed = Vec::with_capacity(self.raw.len() + key.len());
-    packed.extend_from_slice(&self.raw);
-    packed.extend_from_slice(key);
-    packed
-  }
-
-  /// Strips the prefix from `key`, returning `None` when it does not match.
-  #[inline]
-  pub fn strip<'a>(&self, key: &'a [u8]) -> Option<&'a [u8]> {
-    key.strip_prefix(self.raw.as_slice())
-  }
-
-  /// Packs `range` under this prefix.
-  pub fn pack_range(&self, range: &KeyRange) -> KeyRange {
-    if self.raw.is_empty() {
-      return range.clone();
-    }
-    let full = KeyRange::prefix_range(&self.raw);
-    let begin = match &range.begin {
-      KeyBound::Unbounded => full.begin,
-      KeyBound::Included(key) => KeyBound::Included(self.pack(key)),
-      KeyBound::Excluded(key) => KeyBound::Excluded(self.pack(key)),
-    };
-    let end = match &range.end {
-      KeyBound::Unbounded => full.end,
-      KeyBound::Included(key) => KeyBound::Included(self.pack(key)),
-      KeyBound::Excluded(key) => KeyBound::Excluded(self.pack(key)),
-    };
-    KeyRange::with_bound(begin, end)
-  }
-
-  /// Key range covering every key under this prefix.
-  pub fn range(&self) -> KeyRange {
-    if self.raw.is_empty() {
-      KeyRange::all()
-    } else {
-      KeyRange::prefix_range(&self.raw)
-    }
   }
 }
 

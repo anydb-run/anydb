@@ -162,7 +162,7 @@ impl<'a> JsonbRef<'a> {
 
   /// Returns object entry value for `key` via `O(log K)` binary search, with zero allocations.
   #[inline]
-  pub fn get_key(&self, key: &str) -> Option<JsonbValRef<'a>> {
+  pub(crate) fn get_key(&self, key: &str) -> Option<JsonbValRef<'a>> {
     let count = self.object_len()?;
     let idx = self.find_key_index(count, key.as_bytes())?;
     self.entry(count + idx)

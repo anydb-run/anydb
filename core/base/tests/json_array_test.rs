@@ -1,5 +1,6 @@
 use anydb_base::{
-  Datum, JsonbDoc, JsonbKind, JsonbRef, OwnedDatum, SqlArray, SqlArrayRef, SqlType, is_valid,
+  Datum, JsonbDoc, JsonbKind, JsonbRef, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayRef, SqlType,
+  is_valid, jsonb_from_datum,
 };
 
 #[test]
@@ -11,12 +12,15 @@ fn indexed_jsonb_round_trip_lookup_and_contains() {
   assert_eq!(jb.kind(), JsonbKind::Object);
   assert_eq!(jb.object_len(), Some(3));
   // Duplicate key `"a"` keeps last occurrence (`10`).
-  assert_eq!(jb.get_key("a").and_then(|v| v.as_i64()), Some(10));
-  assert_eq!(jb.get_key("z").and_then(|v| v.as_i64()), Some(2));
+  assert_eq!(jb.navigate_path(&["a"]).and_then(|v| v.as_i64()), Some(10));
+  assert_eq!(jb.navigate_path(&["z"]).and_then(|v| v.as_i64()), Some(2));
   assert!(jb.exists_key("arr"));
   assert!(!jb.exists_key("missing"));
 
-  let arr = jb.get_key("arr").and_then(|v| v.as_container()).unwrap();
+  let arr = jb
+    .navigate_path(&["arr"])
+    .and_then(|v| v.as_container())
+    .unwrap();
   assert_eq!(arr.kind(), JsonbKind::Array);
   assert_eq!(arr.array_len(), Some(4));
   assert_eq!(arr.get_index(-1).unwrap().kind(), JsonbKind::Object);
@@ -120,7 +124,7 @@ fn jsonb_nested_array_containment_and_ordering() {
 
 #[test]
 fn jsonb_datum_and_mutation_edge_case() {
-  use anydb_base::{SqlDecimal, jsonb_from_datum, jsonb_insert, jsonb_set};
+  use anydb_base::{SqlDecimal, jsonb_insert, jsonb_set};
 
   // Bytea must encode as single-backslash \x<hex> inside JSON string.
   let bytea_doc = jsonb_from_datum(Datum::Bytea(b"\xde\xad\xbe\xef")).unwrap();
@@ -222,5 +226,28 @@ fn jsonb_datum_and_mutation_edge_case() {
       .unwrap()
       .to_json_string(),
     "[10,20,2]"
+  );
+}
+
+#[test]
+fn time_end_of_day_keeps_twenty_four_hour_text() {
+  assert_eq!(
+    jsonb_from_datum(Datum::Time(MICRO_PER_DAY))
+      .unwrap()
+      .to_json_string(),
+    r#""24:00:00""#
+  );
+  assert_eq!(
+    jsonb_from_datum(Datum::TimeTz(MICRO_PER_DAY, 0))
+      .unwrap()
+      .to_json_string(),
+    r#""24:00:00+00:00""#
+  );
+  // Any value past the legal end of day wraps back into `[00:00:00, 24:00:00)`.
+  assert_eq!(
+    jsonb_from_datum(Datum::Time(MICRO_PER_DAY + 1))
+      .unwrap()
+      .to_json_string(),
+    r#""00:00:00.000001""#
   );
 }

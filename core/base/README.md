@@ -24,8 +24,8 @@ use std::str::FromStr;
 use anydb_base::{BatchChunk, Datum, Error, KeyRange, SqlDecimal, SqlType, TenantId};
 
 fn main() -> Result<(), Error> {
-  // 0 号租户保留给系统目录，业务租户必须非零。
-  let tenant = TenantId::new(7).check_user()?;
+  // 0 号租户保留给系统目录。
+  let tenant = TenantId::new(7);
   assert_eq!(tenant.get(), 7);
 
   // 半开区间 [prefix, strinc(prefix))；全 0xFF 前缀延伸到键空间末尾。
@@ -48,7 +48,7 @@ fn main() -> Result<(), Error> {
 
 ### 标识与权限
 
-- `TenantId`：`u64` 租户标识，`SYS` 为 0 并保留给系统目录；`check_user` 拒绝系统租户。
+- `TenantId`：`u64` 租户标识，0 号保留给系统目录。
 - `DatabaseId`、`SchemaId`、`TableId`、`ScopeId`、`ColId`、`IndexId`、`RoleId`、`Oid`：四级命名空间与目录对象标识（`ScopeId` 用于 Mode A 共享模板前导隔离，`ColId` 同时用作 Fory Tag ID）。
 - `StorageEpoch`：存储代际，`advance` 用于 O(1) 截断与隔离旧任务。
 - `PrivFlag`：`USAGE`、`CREATE`、`CONNECT`、`SELECT`、`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE`、`REFERENCES`、`TRIGGER`、`MAINTAIN` 权限位，支持位运算与 `ALL` 组合。
@@ -63,7 +63,6 @@ fn main() -> Result<(), Error> {
 
 - `Tso`：TiKV PD 分配的 64 位单调 Timestamp Oracle（高 46 位物理毫秒 + 低 18 位逻辑计数器），提供 `compose`、`physical_ms`、`logical`、`to_be_bytes` / `from_be_bytes`。
 - `KeyspaceId`：校验 TiKV API v2 的 24-bit 集群 keyspace ID（上限 `0x00FF_FFFF`），`api_v2_prefix` 输出 4 字节 `[b'x', b2, b1, b0]`；`api_v2_upper_bound` 给出排他上界，末位 keyspace 返回 `[b'y']` 以匹配 TiKV 的非空 `end_key` 规则。
-- `KeyPrefix`：内联栈存储的物理键前缀（内联 4 字节，不堆分配），提供 `empty`、`pack` / `strip`、`pack_range` 与 `range`。
 - `RootScope`：TiKV 集群级根隔离域，包含 `Default`（`"anydb"`）、`Named`（`named` 构造并校验非空且不含 `'/'`）与 `Id(KeyspaceId)`。
 
 ### 数值与类型
@@ -89,7 +88,7 @@ fn main() -> Result<(), Error> {
 
 ### 错误与工具
 
-- `Error`：分类错误，`sqlstate` 映射 PostgreSQL SQLSTATE，`is_retryable` 标记可重试冲突。
+- `Error`：分类错误，`sqlstate` 映射 PostgreSQL SQLSTATE。
 - `Result<T>`：固定使用 `Error` 的结果别名。
 - `crc32`、`now_us`、`is_valid`：记录校验、微秒级粗粒度时钟与不构建 DOM 的 JSON 合法性检查。
 

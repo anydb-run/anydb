@@ -65,7 +65,7 @@ impl SqlDialect for OracleDialect {
         vendor_errno: 1722,
         message: "invalid number",
       },
-      Error::Permission | Error::SysTenant => DialectDiag {
+      Error::Permission => DialectDiag {
         code: "ORA-01031",
         vendor_errno: 1031,
         message: "insufficient privileges",

@@ -9,7 +9,6 @@ fn sqlstate_maps_every_category() {
   assert_eq!(Error::NumericInvalid("nan").sqlstate(), "22P02");
   assert_eq!(Error::NumericNotFinite.sqlstate(), "22003");
   assert_eq!(Error::Permission.sqlstate(), "42501");
-  assert_eq!(Error::SysTenant.sqlstate(), "42501");
   assert_eq!(Error::Conflict.sqlstate(), "40001");
   assert_eq!(Error::LimitExceeded("plan").sqlstate(), "54000");
   assert_eq!(Error::UndefinedTable("t").sqlstate(), "42P01");
@@ -42,12 +41,6 @@ fn diag_uses_neutral_table_wording() {
     "table \"orders\" already exists"
   );
   assert_eq!(duplicate.table.as_deref(), Some("orders"));
-}
-
-#[test]
-fn conflict_is_retryable() {
-  assert!(Error::Conflict.is_retryable());
-  assert!(!Error::Permission.is_retryable());
 }
 
 #[test]

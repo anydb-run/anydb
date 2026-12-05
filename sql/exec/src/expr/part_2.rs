@@ -208,29 +208,6 @@ fn date_text(epoch_day: i32) -> String {
   format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Civil date of one day offset from the Unix epoch.
-fn civil_from_day(epoch_day: i32) -> (i32, u32, u32) {
-  let z = epoch_day + 719_468;
-  let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-  let day_of_era = z - era * 146_097;
-  let year_of_era =
-    (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-  let year = year_of_era + era * 400;
-  let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-  let month_prime = (5 * day_of_year + 2) / 153;
-  let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-  let month = if month_prime < 10 {
-    month_prime + 3
-  } else {
-    month_prime - 9
-  };
-  (
-    year + i32::from(month <= 2),
-    u32::try_from(month).unwrap_or(1),
-    u32::try_from(day).unwrap_or(1),
-  )
-}
-
 /// `time` output as `HH:MM:SS[.ffffff]`.
 fn time_text(micro: i64) -> String {
   // PostgreSQL allows the exact end of day as `24:00:00`.

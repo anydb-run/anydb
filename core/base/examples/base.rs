@@ -5,8 +5,8 @@ use std::str::FromStr;
 use anydb_base::{BatchChunk, Datum, Error, KeyRange, SqlDecimal, SqlType, TenantId};
 
 fn main() -> Result<(), Error> {
-  // Tenant 0 is reserved for the system catalog; user tenants are non-zero.
-  let tenant = TenantId::new(7).check_user()?;
+  // Tenant 0 is reserved for the system catalog.
+  let tenant = TenantId::new(7);
   assert_eq!(tenant.get(), 7);
 
   // Half-open [prefix, strinc(prefix)) range; an all-0xFF prefix is unbounded.

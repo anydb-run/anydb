@@ -134,7 +134,13 @@ fn embedded_scalar_jsonb_keeps_scalar_semantics() {
   // `?` and `->>` see a plain scalar, not a nested scalar container.
   assert!(obj.as_ref().exists_key("n"));
   let mut text = Vec::new();
-  assert!(obj.as_ref().get_key("n").unwrap().write_text(&mut text));
+  assert!(
+    obj
+      .as_ref()
+      .navigate_path(&["n"])
+      .unwrap()
+      .write_text(&mut text)
+  );
   assert_eq!(text, b"7");
   assert!(
     obj
