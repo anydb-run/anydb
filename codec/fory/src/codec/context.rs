@@ -70,11 +70,7 @@ impl<'a> EncodeContext<'a> {
 
   /// Writes one struct type header, reusing an existing table entry.
   pub(crate) fn write_type_def(&mut self, type_def: &TypeDef) -> Result<()> {
-    if self.meta.has(type_def) {
-      self.meta.write_type_ref(self.out, type_def)
-    } else {
-      self.meta.write_type_info(self.out, type_def)
-    }
+    self.meta.write_type_info(self.out, type_def)
   }
 
   pub(crate) fn push_bool(&mut self, value: bool) {
@@ -202,8 +198,8 @@ impl<'a> DecodeContext<'a> {
   }
 
   fn validate_wire(&self, index: usize, expected: &TypeDef) -> Result<()> {
-    let wire = self.meta.type_def_rc(index)?;
-    validate_typedef(&wire, expected)
+    let wire = self.meta.type_def(index)?;
+    validate_typedef(wire, expected)
   }
 }
 

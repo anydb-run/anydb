@@ -22,35 +22,6 @@ const VERSION_SUFFIX: i64 = -1;
 /// Tuple-encoded integer zero marker byte.
 const CODE_INT_ZERO: u8 = 0x14;
 
-/// Split behavior for one save.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SplitConfig {
-  /// Whether oversized values may occupy several keys.
-  pub split_long: bool,
-  /// Chunk size in bytes.
-  pub chunk_size: usize,
-}
-
-impl Default for SplitConfig {
-  fn default() -> Self {
-    Self {
-      split_long: true,
-      chunk_size: SPLIT_RECORD_SIZE,
-    }
-  }
-}
-
-impl SplitConfig {
-  /// Rejects a chunk size outside `(0, SPLIT_VALUE_MAX]`.
-  pub fn check(&self) -> Result<()> {
-    if self.chunk_size == 0 || self.chunk_size > SPLIT_VALUE_MAX {
-      Err(Error::Split("chunk size is outside the safe range"))
-    } else {
-      Ok(())
-    }
-  }
-}
-
 /// One key/value pair produced by a split.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitPart {
@@ -98,31 +69,18 @@ impl SplitHelper {
     Self::suffix_key(key, VERSION_SUFFIX)
   }
 
-  /// Splits a value with the default configuration.
-  pub fn split(key: &[u8], value: &[u8]) -> Result<Vec<SplitPart>> {
-    Self::split_with(key, value, &SplitConfig::default())
-  }
-
   /// Splits a value, or returns one unsplit part.
-  pub(crate) fn split_with(
-    key: &[u8],
-    value: &[u8],
-    config: &SplitConfig,
-  ) -> Result<Vec<SplitPart>> {
-    config.check()?;
-    if value.len() <= config.chunk_size {
+  pub fn split(key: &[u8], value: &[u8]) -> Result<Vec<SplitPart>> {
+    if value.len() <= SPLIT_RECORD_SIZE {
       return Ok(vec![SplitPart {
         key: Self::unsplit_key(key),
         value: value.to_vec(),
         suffix: UNSPLIT_SUFFIX,
       }]);
     }
-    if !config.split_long {
-      return Err(Error::Split("record exceeds the split size limit"));
-    }
-    let count = value.len().div_ceil(config.chunk_size);
+    let count = value.len().div_ceil(SPLIT_RECORD_SIZE);
     let mut part_li = Vec::with_capacity(count);
-    for (offset, chunk) in value.chunks(config.chunk_size).enumerate() {
+    for (offset, chunk) in value.chunks(SPLIT_RECORD_SIZE).enumerate() {
       let suffix = START_SPLIT_SUFFIX
         .checked_add(offset as i64)
         .ok_or(Error::Split("split index overflows"))?;

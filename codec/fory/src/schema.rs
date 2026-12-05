@@ -598,7 +598,11 @@ impl TypeDef {
   }
 
   /// Decodes a TypeDef frame including its eight-byte header.
-  pub(crate) fn from_reader(reader: &mut Reader<'_>, depth: usize) -> Result<Self> {
+  pub(crate) fn from_reader(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    is_struct: bool,
+  ) -> Result<Self> {
     let header = reader.read_i64()?;
     if header & meta::RESERVED_META_MASK != 0 {
       return Err(Error::Corrupt("metadata header has reserved flags"));
@@ -618,7 +622,7 @@ impl TypeDef {
     let body = reader.take(size)?;
     validate_hash(header, body)?;
     let mut body_reader = Reader::new(body);
-    let type_def = meta::read_body(&mut body_reader, depth)?;
+    let type_def = meta::read_body(&mut body_reader, depth, is_struct)?;
     if !body_reader.is_empty() {
       return Err(Error::Corrupt("metadata size does not match its body"));
     }
