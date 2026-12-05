@@ -7,7 +7,7 @@
 //!
 //! The chunk format is a different packing: TiKV's `TypeChunk` stores
 //! `Time(u64)` with the calendar fields in the high sixty bits and the `fsp`
-//! plus time type in the low four bits. [`MyTime::unpack_chunk_bits`] reads
+//! plus time type in the low four bits. [`MyTime::unpack_chunk_bit`] reads
 //! that layout and [`MyTime::to_unix_day`] / [`MyTime::to_unix_micro`] place
 //! a validated civil value on the Unix timeline.
 
@@ -192,21 +192,21 @@ impl MyTime {
     }
   }
 
-  /// Unpacks TiKV's `TypeChunk` `Time(u64)` bit layout into the civil fields.
+  /// Unpacks one TiKV `TypeChunk` `Time(u64)` bit layout into the civil fields.
   ///
-  /// Chunk bits hold `year 63..50`, `month 49..46`, `day 45..41`,
+  /// The bit packs `year 63..50`, `month 49..46`, `day 45..41`,
   /// `hour 40..36`, `minute 35..30`, `second 29..24`, `micro 23..4` and
   /// `fsp` plus time type in `3..0`.
   #[inline]
-  pub const fn unpack_chunk_bits(bits: u64) -> Self {
+  pub const fn unpack_chunk_bit(bit: u64) -> Self {
     Self {
-      year: ((bits >> 50) & 0x3FFF) as u32,
-      month: ((bits >> 46) & 0x0F) as u32,
-      day: ((bits >> 41) & 0x1F) as u32,
-      hour: ((bits >> 36) & 0x1F) as u32,
-      minute: ((bits >> 30) & 0x3F) as u32,
-      second: ((bits >> 24) & 0x3F) as u32,
-      micro: ((bits >> 4) & 0xF_FFFF) as u32,
+      year: ((bit >> 50) & 0x3FFF) as u32,
+      month: ((bit >> 46) & 0x0F) as u32,
+      day: ((bit >> 41) & 0x1F) as u32,
+      hour: ((bit >> 36) & 0x1F) as u32,
+      minute: ((bit >> 30) & 0x3F) as u32,
+      second: ((bit >> 24) & 0x3F) as u32,
+      micro: ((bit >> 4) & 0xF_FFFF) as u32,
     }
   }
 

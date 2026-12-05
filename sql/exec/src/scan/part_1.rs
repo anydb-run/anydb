@@ -518,6 +518,12 @@ fn copr_uint(raw: u64, ty: SqlType) -> OwnedDatum {
     SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).unwrap_or(u32::MAX)),
     SqlType::Bool => OwnedDatum::Bool(raw != 0),
     SqlType::Int128 => OwnedDatum::Int128(i128::from(raw)),
+    SqlType::Float4 | SqlType::BinaryFloat => OwnedDatum::Float4(raw as f32),
+    SqlType::Float8 | SqlType::BinaryDouble => OwnedDatum::Float8(raw as f64),
+    SqlType::Numeric | SqlType::Money => OwnedDatum::Numeric(SqlDecimal::from(i128::from(raw))),
+    SqlType::Jsonb => jsonb_from_text(&raw.to_string()),
+    SqlType::Json | SqlType::Uuid => OwnedDatum::Text(raw.to_string().into()),
+    ty if is_text_ty(ty) => OwnedDatum::Text(raw.to_string().into()),
     SqlType::Date | SqlType::Time | SqlType::Timestamp | SqlType::TimestampTz | SqlType::Interval => {
       i64::try_from(raw).map_or(OwnedDatum::Null, |value| copr_int(value, ty))
     }
@@ -556,7 +562,8 @@ fn copr_text(raw: &str, ty: SqlType) -> OwnedDatum {
     SqlType::Bytea | SqlType::Raw | SqlType::Blob => {
       OwnedDatum::Bytea(raw.as_bytes().to_vec().into())
     }
-    SqlType::Jsonb | SqlType::Json => jsonb_from_text(raw),
+    SqlType::Jsonb => jsonb_from_text(raw),
+    SqlType::Json => OwnedDatum::Text(raw.to_owned().into()),
     SqlType::Uuid => raw.parse().map_or_else(
       |_| OwnedDatum::Text(raw.to_owned().into()),
       OwnedDatum::Uuid,
