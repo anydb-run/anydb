@@ -112,8 +112,8 @@ fn collect_row<'a>(
 fn referenced_col_mask(ir: &ExprIr<'_>, root: ExprId, col_len: usize) -> SmallVec<[bool; 32]> {
   let mut used: SmallVec<[bool; 32]> = SmallVec::from_elem(false, col_len);
   let node_len = ir.node_li().len();
-  let mut seen = vec![false; node_len];
-  let mut stack = vec![root];
+  let mut seen: SmallVec<[bool; 64]> = SmallVec::from_elem(false, node_len);
+  let mut stack: SmallVec<[ExprId; 32]> = SmallVec::from_slice(&[root]);
   while let Some(id) = stack.pop() {
     if !id.is_valid(node_len) || seen[id.index()] {
       continue;

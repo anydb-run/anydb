@@ -27,10 +27,22 @@ pub(crate) fn cast_value<'a>(
   if value.is_null() {
     return Ok(Datum::Null);
   }
-  let from = value.sql_type().ok_or(Error::InvalidCast {
-    from: "null",
-    to: to.name(),
-  })?;
+  // `xid`/`cid` are stored as 32-bit unsigned integers. The flat array layout
+  // has no `_xid`/`_cid` element tag, so their arrays share the `u32[]`
+  // representation and convert exactly like `u32[]`.
+  let to = match to.array_element() {
+    Some(SqlType::Xid | SqlType::Cid) => SqlType::Uint4Array,
+    _ => to,
+  };
+  // `Datum::Array` reports the generic `anyarray` tag; resolve the concrete
+  // array type from the element tag so the element pair drives the matrix.
+  let from = match value {
+    Datum::Array(arr) => arr.elem_type().array_of(),
+    other => other.sql_type().ok_or(Error::InvalidCast {
+      from: "null",
+      to: to.name(),
+    })?,
+  };
   if from == to {
     return Ok(value);
   }
@@ -88,6 +100,9 @@ pub(crate) fn cast_value<'a>(
     }
     SqlType::Bytea | SqlType::Raw | SqlType::Blob => cast_to_bytea(value, ctx),
     SqlType::Set64 => cast_to_integer(value, SqlType::Uint8),
+    // `xid` and `cid` are 32-bit unsigned identifiers with no dedicated
+    // `Datum` payload; they convert exactly like `u32`.
+    SqlType::Xid | SqlType::Cid => cast_to_integer(value, SqlType::Uint4),
     SqlType::Uuid => cast_to_uuid(value),
     SqlType::Json | SqlType::Jsonb => cast_to_json(value, to, ctx),
     SqlType::Interval => cast_to_interval(value),

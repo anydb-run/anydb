@@ -155,6 +155,59 @@ fn cast_matrix_classifies_postgres_context() {
 }
 
 #[test]
+fn cast_matrix_links_concrete_array_and_opaque_type() {
+  // A type casts to itself even when it shares the opaque `Other` class.
+  assert!(can_cast(
+    SqlType::Point,
+    SqlType::Point,
+    CastContext::Implicit
+  ));
+  // Unrelated opaque and array types have no shared representation.
+  assert!(!can_cast(
+    SqlType::Point,
+    SqlType::Xml,
+    CastContext::Explicit
+  ));
+  assert!(!can_cast(
+    SqlType::Point,
+    SqlType::Int4Array,
+    CastContext::Explicit
+  ));
+  assert!(!can_cast(
+    SqlType::Int4Array,
+    SqlType::DateArray,
+    CastContext::Explicit
+  ));
+  // Array casts follow their element pair rather than the coarse array class.
+  assert!(can_cast(
+    SqlType::Int4Array,
+    SqlType::Int8Array,
+    CastContext::Implicit
+  ));
+  assert!(can_cast(
+    SqlType::Int4Array,
+    SqlType::TextArray,
+    CastContext::Assignment
+  ));
+  // Opaque types still exchange with text in one direction only.
+  assert!(can_cast(
+    SqlType::Point,
+    SqlType::Text,
+    CastContext::Assignment
+  ));
+  assert!(!can_cast(
+    SqlType::Point,
+    SqlType::Text,
+    CastContext::Implicit
+  ));
+  assert!(can_cast(
+    SqlType::Text,
+    SqlType::Point,
+    CastContext::Explicit
+  ));
+}
+
+#[test]
 fn function_registry_round_trips_every_name() {
   let mut count = 0;
   for id in FuncId::iter() {

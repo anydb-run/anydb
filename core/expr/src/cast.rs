@@ -241,10 +241,8 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
   }
   if matches!(from, Other) || matches!(to, Other) {
     // Two different `Other` types (a point and an array, say) have no shared
-    // representation; only the same type casts to itself.
-    if from as u8 == to as u8 {
-      return Implicit;
-    }
+    // representation. Same-type identity is resolved by `cast_kind` before the
+    // matrix lookup, so this branch never needs an identity shortcut.
     return match (from, to) {
       (Other, Text) => Assignment,
       (Text, Other) => Explicit,
@@ -375,8 +373,18 @@ const fn class_at(index: usize) -> TypeClass {
 static CAST_MATRIX: [[CastKind; CLASS_LEN]; CLASS_LEN] = build_matrix();
 
 /// Cast kind available from `from` to `to`.
+///
+/// Identity and array element pairing are resolved on the concrete [`SqlType`]
+/// first, because every array type collapses into a single coarse class. Two
+/// unrelated array types would otherwise look mutually castable.
 #[inline]
 pub(crate) const fn cast_kind(from: SqlType, to: SqlType) -> CastKind {
+  if from as u32 == to as u32 {
+    return CastKind::Implicit;
+  }
+  if let (Some(from_elem), Some(to_elem)) = (from.array_element(), to.array_element()) {
+    return cast_kind(from_elem, to_elem);
+  }
   CAST_MATRIX[class_index(type_class(from))][class_index(type_class(to))]
 }
 

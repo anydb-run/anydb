@@ -629,9 +629,13 @@ pub(crate) fn convert_from<'a>(
 ) -> Result<Datum<'a>> {
   let raw = as_bytea(value)?;
   let text = match encoding_name(as_text(encoding)?) {
-    Encoding::Utf8 => from_utf8(raw)
-      .map_err(|_| Error::InvalidArgument("invalid UTF8 byte sequence"))?
-      .to_owned(),
+    // UTF8 input already borrows the caller's bytes; returning it directly
+    // avoids both the heap copy and the arena copy.
+    Encoding::Utf8 => {
+      return from_utf8(raw)
+        .map(Datum::Text)
+        .map_err(|_| Error::InvalidArgument("invalid UTF8 byte sequence"));
+    }
     Encoding::SqlAscii => String::from_utf8_lossy(raw).into_owned(),
     Encoding::Latin1 => raw.iter().map(|&byte| char::from(byte)).collect(),
     Encoding::Unknown => return Err(Error::InvalidArgument("unsupported conversion encoding")),
