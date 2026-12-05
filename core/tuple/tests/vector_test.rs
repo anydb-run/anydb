@@ -1,8 +1,13 @@
 //! `VectorFloat32` wire layout and TiKV distance kernels.
 
+use core::mem::size_of;
+
 use anydb_tuple::{Error, VectorFloat32, VectorFloat32Ref};
 
 type TestResult = Result<(), Error>;
+
+const DIM_LEN: usize = size_of::<u32>();
+const ELEMENT_LEN: usize = size_of::<f32>();
 
 #[test]
 fn layout_matches_tikv() -> TestResult {
@@ -20,34 +25,42 @@ fn layout_matches_tikv() -> TestResult {
   let mut cursor = encoded.as_slice();
   let decoded = VectorFloat32Ref::decode(&mut cursor)?;
   assert_eq!(decoded.dim(), 2);
-  assert_eq!(decoded.as_raw(), &encoded[4..]);
+  assert_eq!(decoded.as_raw(), &encoded[DIM_LEN..]);
   assert!(cursor.is_empty());
 
   let empty_raw: &[u8] = &[];
   let mut empty_cursor = empty_raw;
   let empty_ref = VectorFloat32Ref::decode(&mut empty_cursor)?;
   assert!(empty_ref.is_empty());
+  assert!(empty_ref.as_raw().is_empty());
   Ok(())
 }
 
 #[test]
-fn raw_payload_length_must_align_to_element_width() -> TestResult {
+fn wire_payload_length_must_align_to_element_width() {
+  // The wire header announces whole elements, so a payload whose byte length
+  // is not a multiple of four is truncated at decode time instead of being
+  // read unaligned.
   for len in [1_usize, 2, 3, 5, 6, 7] {
-    let raw = vec![0_u8; len];
+    let dim = u32::try_from(len.div_ceil(ELEMENT_LEN)).expect("dimension fits u32");
+    let mut raw = vec![0_u8; DIM_LEN + len];
+    raw[..DIM_LEN].copy_from_slice(&dim.to_le_bytes());
+    let mut cursor = raw.as_slice();
     assert!(matches!(
-      VectorFloat32Ref::new(&raw),
-      Err(Error::VectorLength(bad)) if bad == len
+      VectorFloat32Ref::decode(&mut cursor),
+      Err(Error::UnexpectedEof("vector payload"))
     ));
+    assert_eq!(cursor, raw.as_slice());
   }
 
-  let raw = [1.0_f32, 2.0]
-    .into_iter()
-    .flat_map(f32::to_le_bytes)
-    .collect::<Vec<_>>();
-  let vector = VectorFloat32Ref::new(&raw)?;
-  assert_eq!(vector.dim(), 2);
-  assert_eq!(vector.as_raw(), raw.as_slice());
-  Ok(())
+  let vector = VectorFloat32::from_f32(&[1.0, 2.0]).expect("valid vector");
+  let mut encoded = Vec::new();
+  vector.encode(&mut encoded);
+  let mut cursor = encoded.as_slice();
+  let decoded = VectorFloat32Ref::decode(&mut cursor).expect("valid vector");
+  assert_eq!(decoded.dim(), 2);
+  assert_eq!(decoded.as_raw(), &encoded[DIM_LEN..]);
+  assert!(cursor.is_empty());
 }
 
 #[test]
@@ -74,8 +87,9 @@ fn distance_kernel_matches_tikv() -> TestResult {
   let right = VectorFloat32Ref::from_f32(&[4.0, 6.0])?;
 
   assert_eq!(left.l1_distance(right)?, 7.0);
-  assert_eq!(left.l2_squared_distance(right)?, 25.0);
-  assert_eq!(left.l2_distance(right)?, 5.0);
+  let l2 = left.l2_distance(right)?;
+  assert_eq!(l2, 5.0);
+  assert_eq!(l2.powi(2), 25.0);
   assert_eq!(left.inner_product(right)?, 16.0);
   assert_eq!(left.negative_inner_product(right)?, -16.0);
   assert!((left.l2_norm() - 5.0_f64.sqrt()).abs() < f64::EPSILON);
@@ -96,22 +110,16 @@ fn cosine_distance_and_zero_vector() -> TestResult {
 }
 
 #[test]
-fn owned_decode_round_trips_the_wire_payload() -> TestResult {
+fn borrowed_decode_round_trip_preserves_the_wire_payload() -> TestResult {
   let vector = VectorFloat32::from_f32(&[1.0, 2.0])?;
   let mut encoded = Vec::new();
   vector.encode(&mut encoded);
 
   let mut cursor = encoded.as_slice();
-  let decoded = VectorFloat32::decode(&mut cursor)?;
+  let decoded = VectorFloat32Ref::decode(&mut cursor)?;
   assert!(cursor.is_empty());
-  assert_eq!(decoded.encoded_len(), encoded.len());
-  let mut reencoded = Vec::new();
-  decoded.encode(&mut reencoded);
-  assert_eq!(reencoded, encoded);
-
-  let empty_raw: &[u8] = &[];
-  let mut empty_cursor = empty_raw;
-  assert_eq!(VectorFloat32::decode(&mut empty_cursor)?.encoded_len(), 4);
+  assert_eq!(decoded.as_raw().len() + DIM_LEN, vector.encoded_len());
+  assert_eq!(decoded.as_raw(), &encoded[DIM_LEN..]);
   Ok(())
 }
 

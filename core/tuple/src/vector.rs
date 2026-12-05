@@ -44,7 +44,7 @@ impl<'a> VectorFloat32Ref<'a> {
   /// of four, [`Error::VectorDimTooLarge`] when the element count overflows the
   /// wire header, and [`Error::VectorNotFinite`] for a `NaN` or infinite
   /// element.
-  pub fn new(raw: &'a [u8]) -> Result<Self> {
+  pub(crate) fn new(raw: &'a [u8]) -> Result<Self> {
     if !raw.len().is_multiple_of(F32_LEN) {
       return Err(Error::VectorLength(raw.len()));
     }
@@ -147,7 +147,7 @@ impl<'a> VectorFloat32Ref<'a> {
   }
 
   /// Writes the wire payload: `u32_le(dim)` followed by the elements.
-  pub fn encode<B: TupleBuf>(&self, out: &mut B) {
+  pub(crate) fn encode<B: TupleBuf>(&self, out: &mut B) {
     out.reserve(self.encoded_len());
     out.extend_from_slice(&(self.dim() as u32).to_le_bytes());
     out.extend_from_slice(self.raw);
@@ -180,7 +180,7 @@ impl<'a> VectorFloat32Ref<'a> {
   /// # Errors
   ///
   /// Returns [`Error::VectorDimMismatch`] when the dimensions differ.
-  pub fn l2_squared_distance(&self, other: Self) -> Result<f64> {
+  pub(crate) fn l2_squared_distance(&self, other: Self) -> Result<f64> {
     self.check_dim(other)?;
     let mut distance = 0.0_f32;
     for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
@@ -269,19 +269,6 @@ impl VectorFloat32 {
       }
       Ok(Self { raw })
     }
-  }
-
-  /// Reads an owned vector from `data`, consuming its wire payload.
-  ///
-  /// An empty input maps to the canonical empty vector, matching
-  /// [`VectorFloat32Ref::decode`].
-  ///
-  /// # Errors
-  ///
-  /// Returns the same errors as [`VectorFloat32Ref::decode`], and the cursor
-  /// advances only after the payload has been fully validated.
-  pub fn decode(data: &mut &[u8]) -> Result<Self> {
-    Ok(VectorFloat32Ref::decode(data)?.to_owned())
   }
 
   /// Borrows the payload.

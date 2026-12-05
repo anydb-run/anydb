@@ -195,7 +195,7 @@ fn vector_parse_unescapes_bare_lexeme() {
 }
 
 #[test]
-fn quoted_lexeme_escape_forms_are_equivalent() {
+fn quoted_lexeme_escape_form_is_equivalent() {
   // Backslash and doubled-quote escapes must decode identically in the vector
   // and query parsers that share the quoted-lexeme reader.
   let escaped_vec = TsVector::parse(r"'don\'t':1").expect(ERROR_VECTOR);
