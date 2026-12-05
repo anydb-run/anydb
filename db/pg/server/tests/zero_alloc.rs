@@ -1,6 +1,7 @@
 //! Allocation gate: steady-state wire dispatch, frame encoding and the inline
 //! idle scratch buffer stay off the heap.
 
+use anydb_base::EngineKind;
 mod support;
 
 use core::{
@@ -391,7 +392,7 @@ async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
   let lookup = auth
     .lookup(
       &EngineLoginReq {
-        engine: anydb_base::EngineKind::Pg,
+        engine: EngineKind::Pg,
         role_name: support::USER,
         database_name: support::DATABASE,
         tenant_hint: Some(support::TENANT),

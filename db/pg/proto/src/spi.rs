@@ -28,7 +28,7 @@ use anydb_pg_err::{PgDiag, SQLSTATE_TOO_MANY_CONNECTIONS};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 
-use crate::TransactionStatus;
+use crate::{FormatCode, TransactionStatus};
 
 /// Result carrying the boxed PostgreSQL wire diagnostic.
 ///
@@ -516,9 +516,9 @@ pub fn format_code_li(src: &[i16]) -> Vec<crate::FormatCode> {
     .iter()
     .map(|&code| {
       if code == 1 {
-        crate::FormatCode::Binary
+        FormatCode::Binary
       } else {
-        crate::FormatCode::Text
+        FormatCode::Text
       }
     })
     .collect()

@@ -15,8 +15,8 @@ use std::{
 };
 
 use anydb_base::{
-  DatabaseId, EngineKind, Oid, RoleId, RoleScope, SqlType, TenantId, TimeoutBudget, TimeoutCeiling,
-  TimeoutCfg,
+  AuthCredential, DatabaseId, EngineKind, Oid, RoleId, RoleScope, SqlType, TenantId, TimeoutBudget,
+  TimeoutCeiling, TimeoutCfg,
 };
 use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
 use anydb_engine_spi::{ConnLease, EngineLoginReq, SessionIdentity};
@@ -262,8 +262,8 @@ pub fn mock_lookup(tenant: &TenantMeta, database: &DatabaseMeta, role: &RoleMeta
   let credential = role
     .scram_verifier
     .as_ref()
-    .map_or(anydb_base::AuthCredential::None, |raw| {
-      anydb_base::AuthCredential::ScramSha256(raw.clone())
+    .map_or(AuthCredential::None, |raw| {
+      AuthCredential::ScramSha256(raw.clone())
     });
   AuthLookup {
     identity: mock_identity(tenant, database, role),
