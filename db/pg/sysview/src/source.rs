@@ -1086,12 +1086,36 @@ impl SnapshotSource {
     self
   }
 
-  /// Default database used by the unscoped builders.
+  /// Connected database used by the unscoped builders.
+  ///
+  /// A session snapshot carries every sibling database in `db_li` so that
+  /// `pg_database` lists them, but its schema, table, view and sequence rows
+  /// only cover the connected database. Anchoring on those rows therefore
+  /// identifies the session scope, whereas `db_li` order is arbitrary.
   fn default_db(&self) -> DatabaseId {
     self
-      .db_li
+      .schema_li
       .first()
-      .map_or(DatabaseId::new(0), |meta| meta.db_id)
+      .map(|schema| schema.db_id)
+      .or_else(|| self.table_li.first().map(|table| table.meta.db_id))
+      .or_else(|| {
+        self
+          .sequence_li
+          .first()
+          .and_then(|sequence| self.db_for_schema(sequence.schema_id))
+      })
+      .or_else(|| {
+        self
+          .view_li
+          .first()
+          .and_then(|view| self.db_for_schema(view.schema_id))
+      })
+      .unwrap_or_else(|| {
+        self
+          .db_li
+          .first()
+          .map_or(DatabaseId::new(0), |meta| meta.db_id)
+      })
   }
 
   /// Rebuilds every index.
