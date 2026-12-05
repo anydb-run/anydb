@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 use itoa::Buffer as ItoaBuffer;
+use lexf::Scratch;
 use smallvec::{SmallVec, smallvec};
 
 use crate::{
@@ -274,7 +275,7 @@ impl TsVector {
   /// Parses the PostgreSQL text form `'lex':1,2A 'other':3`.
   pub fn parse(input: &str) -> Result<Self, TsError> {
     let mut out = Vec::new();
-    let mut scratch = lexf::Scratch::new();
+    let mut scratch = Scratch::new();
     let raw = input.as_bytes();
     let mut index = 0;
     while index < raw.len() {

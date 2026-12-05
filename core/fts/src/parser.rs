@@ -6,6 +6,7 @@ use lexf::{DEFAULT_MAX_FORM, LangHint, LexConfig, Mode, Scratch, expand_each};
 use mcut::{Cut, CutMode, MCUT, TokenKind};
 
 use crate::{
+  TsConfig,
   config::{is_cfg_stopword, normalize_lexeme_with, normalize_surface_into},
   error::TsError,
   query::{TsQuery, WeightMask},
@@ -228,7 +229,7 @@ fn expand_query_term(
   scratch: &mut Scratch,
 ) -> Option<TsQuery> {
   if prefix_only {
-    if cfg == crate::TsConfig::Simple {
+    if cfg == TsConfig::Simple {
       let norm = normalize_lexeme_with(term, scratch);
       return (!norm.is_empty()).then_some(TsQuery::Prefix(norm));
     }
@@ -248,7 +249,7 @@ fn expand_query_term(
     );
     return (!form_li.is_empty()).then(|| TsQuery::or_li(form_li));
   }
-  if cfg == crate::TsConfig::Simple {
+  if cfg == TsConfig::Simple {
     let norm = normalize_lexeme_with(term, scratch);
     return (!norm.is_empty()).then_some(TsQuery::Lexeme(norm));
   }
@@ -641,8 +642,8 @@ pub fn eval_tsvector_match(left: &str, right: &str) -> Result<bool, TsError> {
   if right.trim().is_empty() {
     return Ok(false);
   }
-  let vector = parse_or_tokenize_vector(left, crate::TsConfig::Auto);
-  let query = parse_or_build_query(right, crate::TsConfig::Auto)?;
+  let vector = parse_or_tokenize_vector(left, TsConfig::Auto);
+  let query = parse_or_build_query(right, TsConfig::Auto)?;
   Ok(query.matches(&vector))
 }
 
