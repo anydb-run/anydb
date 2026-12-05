@@ -13,13 +13,14 @@ use std::{
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_kv::{
-  ASYNC_COMMIT_MAX_MUTATION_CNT, Assertion, BufferGetReq, CheckSecondaryReq, CheckSecondaryResp,
+  ASYNC_COMMIT_MAX_MUTATION_CNT, BufferGetReq, CheckSecondaryReq, CheckSecondaryResp,
   CheckTxnStatusReq, CheckTxnStatusResp, CommitKind, CommitPlan, CommitReq, CommitResp, CoprBatch,
   CoprReq, DestroyReq, FlushReq, FlushedKeySet, GetReq, HeartbeatReq, KeyspaceCodec, KvClient,
   KvError, KvIdentity, KvResult, MockCluster, MockTiKvClient, MockTxn, MutationEntry,
   ONE_PC_MAX_MUTATION_CNT, PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp, ReadMode,
   ResolveLockReq, RollbackReq, Route, ScanReq, TiKvTxn, TxnCfg, TxnMode,
 };
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::encode_i64;
 use hio::{MockRuntime, Runtime, time::sleep};
 
@@ -566,7 +567,7 @@ fn rollback_releases_lock_after_budget_expires() -> TestResult {
 }
 
 #[test]
-fn cleanup_rollback_releases_lock_after_budget_expires() -> TestResult {
+fn failed_lock_keeps_earlier_locks_until_rollback() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -590,7 +591,15 @@ fn cleanup_rollback_releases_lock_after_budget_expires() -> TestResult {
       Ok(()) => return Err(KvError::RegionError("expected a statement timeout")),
     };
     assert!(matches!(err, KvError::Timeout(TimeoutKind::Statement)));
-    assert_eq!(cluster.lock_cnt(), 0, "cleanup rollback leaked a lock");
+    // A failed statement must not release a lock an earlier statement of the
+    // same transaction still owns; only the transaction's own rollback does.
+    assert_eq!(
+      cluster.lock_cnt(),
+      1,
+      "a failed statement released an earlier statement's lock"
+    );
+    txn.rollback().await?;
+    assert_eq!(cluster.lock_cnt(), 0, "rollback leaked a lock");
     Ok::<(), KvError>(())
   })?;
   Ok(())

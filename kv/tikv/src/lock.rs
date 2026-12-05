@@ -2,17 +2,18 @@
 //!
 //! A blocking lock is resolved through the same rounds TiDB uses:
 //! `CheckTxnStatus` on the primary, `CheckSecondaryLocks` for async-commit
-//! secondaries, and finally `ResolveLock` (or `ResolveLockLite` when the
-//! transaction touches few keys). An active lock is retried under the caller's
+//! secondaries, and finally `ResolveKey` (or a transaction-wide resolve when the
+//! transaction is large). An active lock is retried under the caller's
 //! [`TimeoutBudget`] instead of spinning without a bound.
 
 use std::{
   cell::RefCell,
+  collections::VecDeque,
   rc::Rc,
   time::{Duration, Instant},
 };
 
-use anydb_base::{TimeoutBudget, TimeoutKind};
+use anydb_base::{TSO_LOGICAL_BITS, TimeoutBudget, TimeoutKind};
 use anydb_kv_proto::kvrpcpb::Action;
 use hio::time::sleep;
 use ihash::{HashMap, HashMapExt};
@@ -22,11 +23,14 @@ use crate::{
   error::{KvError, KvResult, LockedKey},
 };
 
-/// Largest transaction size still resolved through `ResolveLockLite`.
+/// Largest transaction size still resolved through a per-key `ResolveLock`.
 pub const RESOLVE_LOCK_LITE_MAX_TXN_SIZE: u64 = 16;
 
 /// Largest single backoff sleep while waiting for an active lock.
 pub const MAX_LOCK_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Fixed capacity of one core-wide resolved-lock cache.
+pub const RESOLVED_LOCK_CACHE_CAP: usize = 1024;
 
 /// Result of resolving one blocking lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,30 +50,61 @@ struct ResolvePlan<'a> {
   now: Instant,
 }
 
-/// Cache of already resolved transactions, keyed by start timestamp.
-#[derive(Debug, Default)]
+/// Fixed-capacity LRU cache of already resolved transactions.
+#[derive(Debug)]
 pub struct ResolvedLockCache {
-  outcome_map: HashMap<u64, ResolveOutcome>,
+  outcome_map: HashMap<u64, (ResolveOutcome, u64)>,
+  order_li: VecDeque<(u64, u64)>,
+  clock: u64,
+  capacity: usize,
+}
+
+impl Default for ResolvedLockCache {
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl ResolvedLockCache {
-  /// Creates an empty cache.
+  /// Creates an empty cache with the default capacity.
   pub fn new() -> Self {
+    Self::with_capacity(RESOLVED_LOCK_CACHE_CAP)
+  }
+
+  /// Creates an empty cache holding at most `capacity` transactions.
+  pub fn with_capacity(capacity: usize) -> Self {
     Self {
       outcome_map: HashMap::new(),
+      order_li: VecDeque::new(),
+      clock: 0,
+      capacity: capacity.max(1),
     }
   }
 
   /// Cached outcome of one transaction.
   #[inline]
   pub fn get(&self, start_ts: u64) -> Option<ResolveOutcome> {
-    self.outcome_map.get(&start_ts).copied()
+    self.outcome_map.get(&start_ts).map(|(outcome, _)| *outcome)
   }
 
-  /// Remembers one outcome.
-  #[inline]
+  /// Remembers one outcome, evicting the least recently used transaction.
   pub fn insert(&mut self, start_ts: u64, outcome: ResolveOutcome) {
-    self.outcome_map.insert(start_ts, outcome);
+    self.clock = self.clock.saturating_add(1);
+    let stamp = self.clock;
+    self.outcome_map.insert(start_ts, (outcome, stamp));
+    self.order_li.push_back((stamp, start_ts));
+    while self.outcome_map.len() > self.capacity {
+      let Some((evict_stamp, evict_ts)) = self.order_li.pop_front() else {
+        break;
+      };
+      if self
+        .outcome_map
+        .get(&evict_ts)
+        .is_some_and(|(_, current)| *current == evict_stamp)
+      {
+        self.outcome_map.remove(&evict_ts);
+      }
+    }
   }
 
   /// Number of cached transactions.
@@ -86,18 +121,19 @@ impl ResolvedLockCache {
 
   /// Transactions whose locks may be bypassed at `read_ts`.
   ///
-  /// TiKV matches these against `lock.ts` (`start_ts`). A committed
-  /// transaction is omitted while `commit_ts <= read_ts`, because its value is
-  /// part of the snapshot and must still be read through `access_locks`; a
-  /// commit after the read timestamp is invisible and may be skipped.
+  /// A write request (`read_ts == 0`) never carries resolved-lock hints: TiKV
+  /// must still see every lock and a stale hint must not leak into a write.
   pub fn bypass_start_li(&self, read_ts: u64) -> Vec<u64> {
+    if read_ts == 0 {
+      return Vec::new();
+    }
     self
       .outcome_map
       .iter()
-      .filter_map(|(start_ts, outcome)| match outcome {
+      .filter_map(|(start_ts, (outcome, _))| match outcome {
         ResolveOutcome::RolledBack => Some(*start_ts),
         ResolveOutcome::Committed(commit_ts) => {
-          if read_ts == 0 || *commit_ts > read_ts {
+          if *commit_ts > read_ts {
             Some(*start_ts)
           } else {
             None
@@ -119,7 +155,7 @@ impl ResolvedLockCache {
     self
       .outcome_map
       .iter()
-      .filter_map(|(start_ts, outcome)| match outcome {
+      .filter_map(|(start_ts, (outcome, _))| match outcome {
         ResolveOutcome::Committed(commit_ts) if *commit_ts <= read_ts => Some(*start_ts),
         _ => None,
       })
@@ -173,10 +209,31 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
   budget: TimeoutBudget,
   now: Instant,
 ) -> KvResult<ResolveOutcome> {
-  if let Some(outcome) = cache.borrow().get(lock.lock_ts) {
+  let cached = cache.borrow().get(lock.lock_ts);
+  if let Some(outcome) = cached {
+    // A cached outcome must still clear the lock we actually hit: TiKV write
+    // RPCs never bypass a lock from `Context.resolved_lock_li`, so a secondary
+    // lock in another region would otherwise be retried forever.
+    let commit_ts = match outcome {
+      ResolveOutcome::RolledBack => 0,
+      ResolveOutcome::Committed(commit_ts) => commit_ts,
+    };
+    resolve_key_li_with(
+      backend,
+      lock,
+      ResolvePlan {
+        use_async_commit: lock.use_async_commit,
+        secondary_li: &lock.secondary_li,
+        commit_ts,
+        budget,
+        now,
+      },
+    )
+    .await?;
     return Ok(outcome);
   }
-  let caller_start_ts = match backend.tso().await {
+  let start = Instant::now();
+  let mut last_ts = match backend.tso().await {
     Ok(ts) => ts.max(lock.lock_ts.saturating_add(1)),
     Err(_) => lock.lock_ts.saturating_add(1),
   };
@@ -188,24 +245,38 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     if let Some(kind) = budget.expired_kind(at) {
       return Err(KvError::Timeout(kind));
     }
+    // TiKV compares lock expiry against the request's physical timestamp. A
+    // timestamp sampled once before the loop can never let a lock expire on a
+    // later retry, so refresh it from PD (or a monotonic elapsed offset).
+    let current_ts = match backend.tso().await {
+      Ok(ts) => {
+        last_ts = last_ts.max(ts);
+        last_ts
+      }
+      Err(_) => {
+        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        last_ts = last_ts.saturating_add(elapsed_ms << TSO_LOGICAL_BITS);
+        last_ts
+      }
+    };
     let resp = backend
       .check_txn_status(CheckTxnStatusReq {
         primary: lock.primary.clone(),
         lock_ts: lock.lock_ts,
-        caller_start_ts,
-        current_ts: caller_start_ts,
+        caller_start_ts: current_ts,
+        current_ts,
         rollback_if_not_exist: true,
         resolving_pessimistic_lock: lock.for_update_ts != 0,
         verify_is_primary: true,
         budget,
-        now,
+        now: at,
       })
       .await?;
-    if resp.lock_ttl == 0
-      && let Some(primary_lock) = &resp.lock
-    {
+    if let Some(primary_lock) = &resp.lock {
       // Secondaries do not store sibling keys; hydrate async-commit metadata
-      // from the primary lock returned by `CheckTxnStatus`.
+      // from the primary lock returned by `CheckTxnStatus`. TiKV 9 keeps a
+      // non-zero TTL even for an expired async-commit lock, so hydration must
+      // not be gated on `lock_ttl == 0`.
       use_async_commit |= primary_lock.use_async_commit;
       if secondary_li.is_empty() && !primary_lock.secondary_li.is_empty() {
         secondary_li = primary_lock.secondary_li.clone();
@@ -221,7 +292,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
           secondary_li: &secondary_li,
           commit_ts: resp.commit_ts,
           budget,
-          now,
+          now: at,
         },
       )
       .await?;
@@ -229,16 +300,17 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
       cache.borrow_mut().insert(lock.lock_ts, outcome);
       return Ok(outcome);
     }
-    // Async-commit recovery runs only after the primary lock expired
-    // (`lock_ttl == 0`). Probing secondaries while the owner is alive writes
-    // rollback records and aborts healthy transactions.
-    if use_async_commit && !secondary_li.is_empty() && resp.lock_ttl == 0 {
+    let lock_expired = lock_expired_of(&resp, current_ts);
+    // Async-commit recovery runs only after the primary lock expired. Probing
+    // secondaries while the owner is alive writes rollback records and aborts
+    // healthy transactions.
+    if use_async_commit && !secondary_li.is_empty() && lock_expired {
       let probe = backend
         .check_secondary_lock(CheckSecondaryReq {
           key_li: secondary_li.clone(),
           start_ts: lock.lock_ts,
           budget,
-          now,
+          now: at,
         })
         .await?;
       if probe.commit_ts != 0 {
@@ -250,7 +322,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
             secondary_li: &secondary_li,
             commit_ts: probe.commit_ts,
             budget,
-            now,
+            now: at,
           },
         )
         .await?;
@@ -275,7 +347,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
             secondary_li: &secondary_li,
             commit_ts,
             budget,
-            now,
+            now: at,
           },
         )
         .await?;
@@ -291,7 +363,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
           secondary_li: &secondary_li,
           commit_ts: 0,
           budget,
-          now,
+          now: at,
         },
       )
       .await?;
@@ -299,7 +371,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
       cache.borrow_mut().insert(lock.lock_ts, outcome);
       return Ok(outcome);
     }
-    if is_rollback_action(resp.action) {
+    if is_rollback_action(resp.action) || is_gone_response(&resp) {
       resolve_key_li_with(
         backend,
         lock,
@@ -308,7 +380,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
           secondary_li: &secondary_li,
           commit_ts: 0,
           budget,
-          now,
+          now: at,
         },
       )
       .await?;
@@ -355,6 +427,7 @@ async fn resolve_key_li_with<B: KvClient>(
   backend
     .resolve_lock(ResolveLockReq {
       primary: lock.primary.clone(),
+      blocking_key: lock.key.clone(),
       key_li,
       start_ts: lock.lock_ts,
       commit_ts: plan.commit_ts,
@@ -362,6 +435,33 @@ async fn resolve_key_li_with<B: KvClient>(
       now: plan.now,
     })
     .await
+}
+
+/// Whether one `CheckTxnStatus` response proves the transaction is gone.
+///
+/// TiKV 9 answers a rolled-back primary with `Action::NoAction`, `commit_ts == 0`
+/// and no lock view; treating it as active would spin until the timeout.
+#[inline]
+fn is_gone_response(resp: &CheckTxnStatusResp) -> bool {
+  resp.commit_ts == 0
+    && resp.lock_ttl == 0
+    && resp.lock.is_none()
+    && matches!(Action::try_from(resp.action), Ok(Action::NoAction))
+}
+
+/// Whether the primary lock of one async-commit transaction already expired.
+///
+/// TiKV 9 does not zero `lock_ttl` on an expired async-commit lock, so expiry
+/// is `lock start physical + remaining ttl < current physical`.
+fn lock_expired_of(resp: &CheckTxnStatusResp, current_ts: u64) -> bool {
+  let current_phys = current_ts >> TSO_LOGICAL_BITS;
+  match &resp.lock {
+    Some(primary_lock) => {
+      let lock_phys = primary_lock.lock_ts >> TSO_LOGICAL_BITS;
+      lock_phys.saturating_add(resp.lock_ttl) < current_phys
+    }
+    None => resp.lock_ttl == 0,
+  }
 }
 
 /// Whether a `CheckTxnStatus` action means the transaction is gone.

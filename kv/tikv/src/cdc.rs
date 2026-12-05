@@ -18,7 +18,7 @@ use anydb_base::TimeoutBudget;
 use anydb_grpc::{GrpcChannel, GrpcReceiver, GrpcSender, H2Cfg};
 use anydb_kv_proto::{
   cdcpb::{self, EventRow, OpType},
-  kvrpcpb, path,
+  kvrpcpb, metapb, path,
 };
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -96,6 +96,10 @@ pub struct CdcPollResp {
   pub resolved_ts: u64,
   /// Per-region resolved timestamps.
   pub region_resolved_li: Vec<(u64, u64)>,
+  /// Regions still registered on the source, used to prune merged regions.
+  ///
+  /// An empty list means the source does not track region topology.
+  pub active_region_li: Vec<u64>,
 }
 
 /// Minimal source of a change feed.
@@ -125,10 +129,12 @@ struct OldValueEntry {
 /// updated key of a long-running subscription.
 #[derive(Debug)]
 pub struct OldValueCache {
-  entry_map: HashMap<(Vec<u8>, u64), OldValueEntry>,
-  tick_map: BTreeMap<u64, (Vec<u8>, u64)>,
+  /// Values keyed first by timestamp, so a miss never allocates a composite key.
+  entry_map: HashMap<u64, HashMap<Vec<u8>, OldValueEntry>>,
+  tick_map: BTreeMap<u64, (u64, Vec<u8>)>,
   clock: u64,
   capacity: usize,
+  cnt: usize,
 }
 
 impl OldValueCache {
@@ -144,20 +150,18 @@ impl OldValueCache {
       tick_map: BTreeMap::new(),
       clock: 0,
       capacity: capacity.max(1),
+      cnt: 0,
     }
   }
 
   /// Looks up one `(key, ts)` pair and marks it as most recently used.
   pub fn get(&mut self, key: &[u8], ts: u64) -> Option<Option<Vec<u8>>> {
-    let lookup = (key.to_vec(), ts);
-    let (value, tick) = {
-      let entry = self.entry_map.get(&lookup)?;
-      (entry.value.clone(), entry.tick)
-    };
+    let entry = self.entry_map.get(&ts)?.get(key)?;
+    let (value, tick) = (entry.value.clone(), entry.tick);
     self.tick_map.remove(&tick);
     self.clock = self.clock.saturating_add(1);
-    self.tick_map.insert(self.clock, lookup.clone());
-    if let Some(entry) = self.entry_map.get_mut(&lookup) {
+    self.tick_map.insert(self.clock, (ts, key.to_vec()));
+    if let Some(entry) = self.entry_map.get_mut(&ts).and_then(|map| map.get_mut(key)) {
       entry.tick = self.clock;
     }
     Some(value)
@@ -165,44 +169,50 @@ impl OldValueCache {
 
   /// Stores one value, evicting the least recently used entry when full.
   pub fn insert(&mut self, key: &[u8], ts: u64, value: Option<Vec<u8>>) {
-    let lookup = (key.to_vec(), ts);
-    if let Some(entry) = self.entry_map.get_mut(&lookup) {
+    if let Some(entry) = self.entry_map.get_mut(&ts).and_then(|map| map.get_mut(key)) {
       self.tick_map.remove(&entry.tick);
       self.clock = self.clock.saturating_add(1);
-      self.tick_map.insert(self.clock, lookup);
+      self.tick_map.insert(self.clock, (ts, key.to_vec()));
       entry.value = value;
       entry.tick = self.clock;
       return;
     }
-    while self.entry_map.len() >= self.capacity {
-      let Some((&tick, evicted)) = self.tick_map.iter().next() else {
+    while self.cnt >= self.capacity {
+      let Some((&tick, (old_ts, old_key))) = self.tick_map.iter().next() else {
         break;
       };
-      let evicted = evicted.clone();
+      let (old_ts, old_key) = (*old_ts, old_key.clone());
       self.tick_map.remove(&tick);
-      self.entry_map.remove(&evicted);
+      if let Some(map) = self.entry_map.get_mut(&old_ts) {
+        map.remove(&old_key);
+        if map.is_empty() {
+          self.entry_map.remove(&old_ts);
+        }
+      }
+      self.cnt = self.cnt.saturating_sub(1);
     }
     self.clock = self.clock.saturating_add(1);
-    self.tick_map.insert(self.clock, lookup.clone());
-    self.entry_map.insert(
-      lookup,
+    self.tick_map.insert(self.clock, (ts, key.to_vec()));
+    self.entry_map.entry(ts).or_default().insert(
+      key.to_vec(),
       OldValueEntry {
         value,
         tick: self.clock,
       },
     );
+    self.cnt = self.cnt.saturating_add(1);
   }
 
   /// Number of cached values.
   #[inline]
   pub fn len(&self) -> usize {
-    self.entry_map.len()
+    self.cnt
   }
 
   /// Whether the cache is empty.
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.entry_map.is_empty()
+    self.cnt == 0
   }
 }
 
@@ -250,6 +260,24 @@ impl ResolvedWatermark {
       self.heap.pop();
     }
     None
+  }
+
+  /// Drops one region whose feed disappeared.
+  pub fn prune(&mut self, region_id: u64) {
+    self.latest.remove(&region_id);
+  }
+
+  /// Keeps only regions that are still registered.
+  ///
+  /// A split or merge retires the old `region_id`; without pruning, its last
+  /// observation would pin `min_resolved()` forever and stall event delivery.
+  pub fn retain(&mut self, region_li: &[u64]) {
+    let keep: HashSet<u64> = region_li.iter().copied().collect();
+    self.latest.retain(|region_id, _| keep.contains(region_id));
+    self.heap.clear();
+    for (region_id, ts) in &self.latest {
+      self.heap.push(Reverse((*ts, *region_id)));
+    }
   }
 
   /// Number of tracked regions.
@@ -334,6 +362,9 @@ impl<S: CdcSource> CdcClient<S> {
       extra_op_old_value: self.extra_op_old_value,
     };
     let resp = self.source.poll_commit(req).await?;
+    if !resp.active_region_li.is_empty() {
+      self.watermark.retain(&resp.active_region_li);
+    }
     for (region_id, ts) in resp.region_resolved_li {
       self.watermark.observe(region_id, ts);
     }
@@ -439,22 +470,36 @@ impl<S: CdcSource> CdcClient<S> {
   }
 }
 
-/// One live `EventFeedV2` stream.
-struct CdcStream {
-  _sender: GrpcSender,
+/// One live `EventFeedV2` stream and the regions registered on it.
+struct StoreStream {
+  sender: GrpcSender,
   receiver: GrpcReceiver,
+  region_id_set: HashSet<u64>,
 }
 
-/// Real multiplexed `EventFeedV2` source over one h2c channel.
+/// One region registered on a store stream.
+#[derive(Debug, Clone)]
+struct RegionFeed {
+  region_id: u64,
+  start_key: Vec<u8>,
+  end_key: Vec<u8>,
+  epoch: metapb::RegionEpoch,
+  store_id: u64,
+  request_id: u64,
+}
+
+/// Real multiplexed `EventFeedV2` source over the shared TiKV transport.
 ///
-/// The stream is opened once and reused for every poll. A reset connection is
-/// re-established from the caller's `checkpoint_ts`, so a subscriber never
-/// re-registers, reads one frame and tears the stream down per call.
+/// Every store hosting a keyspace region gets one multiplexed stream, and every
+/// `(region_id, region_epoch)` pair is registered on its leader store. A region
+/// error re-registers the moved region, and an obsolete region is pruned from
+/// the resolved watermark so a merged or split region can never pin it.
 pub struct GrpcCdcSource {
   channel: Rc<GrpcChannel>,
   cluster_id: u64,
   kv: Option<TiKvClient>,
-  stream: RefCell<Option<CdcStream>>,
+  store_stream: RefCell<HashMap<u64, StoreStream>>,
+  region_map: RefCell<HashMap<u64, RegionFeed>>,
   request_id: Cell<u64>,
 }
 
@@ -465,7 +510,8 @@ impl GrpcCdcSource {
       channel,
       cluster_id,
       kv: None,
-      stream: RefCell::new(None),
+      store_stream: RefCell::new(HashMap::new()),
+      region_map: RefCell::new(HashMap::new()),
       request_id: Cell::new(1),
     }
   }
@@ -476,36 +522,105 @@ impl GrpcCdcSource {
     self.channel.cfg()
   }
 
-  /// Installs the read client used to recover a cold-miss old value.
+  /// Installs the read client used to discover regions and recover old values.
   pub fn with_kv(mut self, kv: TiKvClient) -> Self {
     self.kv = Some(kv);
     self
   }
 
-  /// Whether a live stream is currently cached.
+  /// Whether at least one live stream is currently cached.
   #[inline]
   pub fn is_connected(&self) -> bool {
-    self.stream.borrow().is_some()
+    !self.store_stream.borrow().is_empty()
   }
 
-  /// Opens the stream and sends the initial registration.
-  async fn connect(&self, req: &CdcPollReq) -> KvResult<CdcStream> {
-    let (sender, receiver) = self.channel.bidi_stream(
-      path::cdc::EVENT_FEED_V2,
-      &[("features", "stream-multiplexing")],
-    )?;
+  /// Discovers every keyspace region covered by the observed bounds.
+  async fn discover_region_li(&self, req: &CdcPollReq) -> KvResult<Vec<RegionFeed>> {
+    let Some(kv) = self.kv.as_ref() else {
+      return Ok(Vec::new());
+    };
+    let Some(pd) = kv.transport().pd() else {
+      return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut cursor = req.observed_start.clone();
+    while cursor < req.observed_end {
+      let region_li = pd.scan_region(&cursor, &req.observed_end, 128).await?;
+      if region_li.is_empty() {
+        break;
+      }
+      let mut last_end = None;
+      for entry in region_li {
+        let Some(region) = entry.region else {
+          continue;
+        };
+        let leader = entry
+          .leader
+          .or_else(|| region.peer_li.iter().find(|peer| !peer.is_witness).copied())
+          .filter(|peer| peer.store_id != 0);
+        let Some(leader) = leader else {
+          continue;
+        };
+        out.push(RegionFeed {
+          region_id: region.id,
+          start_key: decode_mce(&region.start_key),
+          end_key: decode_mce(&region.end_key),
+          epoch: region.region_epoch.unwrap_or(metapb::RegionEpoch {
+            conf_ver: 0,
+            version: 0,
+          }),
+          store_id: leader.store_id,
+          request_id: 0,
+        });
+        // PD already returns MemComparable keys here, matching the bound the
+        // scan was issued with.
+        last_end = Some(region.end_key.clone());
+      }
+      match last_end {
+        Some(next) if next.as_slice() > cursor.as_slice() => cursor = next,
+        _ => break,
+      }
+    }
+    Ok(out)
+  }
+
+  /// Opens the store stream, if needed, and registers `feed` on it.
+  async fn register_region(&self, feed: &mut RegionFeed, req: &CdcPollReq) -> KvResult<()> {
+    if !self.store_stream.borrow().contains_key(&feed.store_id) {
+      let channel = match (feed.store_id, self.kv.as_ref()) {
+        (0, _) => Rc::clone(&self.channel),
+        (store_id, Some(kv)) => {
+          let conn = kv.transport().store_conn(store_id).await?;
+          Rc::clone(&conn.channel)
+        }
+        (_, None) => Rc::clone(&self.channel),
+      };
+      let (sender, receiver) = channel.bidi_stream(
+        path::cdc::EVENT_FEED_V2,
+        &[("features", "stream-multiplexing")],
+      )?;
+      self.store_stream.borrow_mut().insert(
+        feed.store_id,
+        StoreStream {
+          sender,
+          receiver,
+          region_id_set: HashSet::new(),
+        },
+      );
+    }
     let request_id = self.request_id.get();
     self.request_id.set(request_id.saturating_add(1));
+    feed.request_id = request_id;
     let register = cdcpb::ChangeDataRequest {
       header: Some(cdcpb::Header {
         cluster_id: self.cluster_id,
         ticdc_version: TICDC_VERSION.to_owned(),
       }),
-      region_id: 0,
-      region_epoch: None,
+      region_id: feed.region_id,
+      region_epoch: Some(feed.epoch),
       checkpoint_ts: req.checkpoint_ts,
-      start_key: req.observed_start.clone(),
-      end_key: req.observed_end.clone(),
+      start_key: feed.start_key.clone(),
+      end_key: feed.end_key.clone(),
       request_id,
       extra_op: if req.extra_op_old_value {
         kvrpcpb::ExtraOp::ReadOldValue as i32
@@ -518,82 +633,221 @@ impl GrpcCdcSource {
         cdcpb::Register {},
       )),
     };
-    sender.send_msg(&register).await?;
-    Ok(CdcStream {
-      _sender: sender,
-      receiver,
-    })
+    let Some(mut stream) = self.store_stream.borrow_mut().remove(&feed.store_id) else {
+      return Err(KvError::Cdc("cdc store stream disappeared"));
+    };
+    let result = stream.sender.send_msg(&register).await;
+    if result.is_ok() {
+      stream.region_id_set.insert(feed.region_id);
+    }
+    self.store_stream.borrow_mut().insert(feed.store_id, stream);
+    result?;
+    Ok(())
+  }
+
+  /// Registers every discovered region and replaces the previous mapping.
+  async fn register_all(&self, req: &CdcPollReq) -> KvResult<()> {
+    let feed_li = self.discover_region_li(req).await?;
+    if feed_li.is_empty() {
+      // Without PD (or with an empty cluster) fall back to one legacy stream
+      // registered on the bootstrap channel, which keeps single-endpoint
+      // deployments and mocks working.
+      let mut feed = RegionFeed {
+        region_id: 0,
+        start_key: req.observed_start.clone(),
+        end_key: req.observed_end.clone(),
+        epoch: metapb::RegionEpoch {
+          conf_ver: 0,
+          version: 0,
+        },
+        store_id: 0,
+        request_id: 0,
+      };
+      if self.region_map.borrow().is_empty() && self.store_stream.borrow().is_empty() {
+        self.register_region(&mut feed, req).await?;
+        self.region_map.borrow_mut().insert(0, feed);
+      }
+      return Ok(());
+    }
+    let old_li: Vec<RegionFeed> = self
+      .region_map
+      .borrow_mut()
+      .drain()
+      .map(|(_, f)| f)
+      .collect();
+    for feed in old_li {
+      self.deregister(&feed).await;
+    }
+    for mut feed in feed_li {
+      self.register_region(&mut feed, req).await?;
+      self.region_map.borrow_mut().insert(feed.region_id, feed);
+    }
+    Ok(())
+  }
+
+  /// Best-effort deregistration of one region from its store stream.
+  async fn deregister(&self, feed: &RegionFeed) {
+    let Some(mut stream) = self.store_stream.borrow_mut().remove(&feed.store_id) else {
+      return;
+    };
+    if !stream.region_id_set.remove(&feed.region_id) {
+      self.store_stream.borrow_mut().insert(feed.store_id, stream);
+      return;
+    }
+    let request = cdcpb::ChangeDataRequest {
+      header: Some(cdcpb::Header {
+        cluster_id: self.cluster_id,
+        ticdc_version: TICDC_VERSION.to_owned(),
+      }),
+      region_id: feed.region_id,
+      region_epoch: Some(feed.epoch),
+      checkpoint_ts: 0,
+      start_key: Vec::new(),
+      end_key: Vec::new(),
+      request_id: feed.request_id,
+      extra_op: kvrpcpb::ExtraOp::Noop as i32,
+      kv_api: cdcpb::KvApi::TiDb as i32,
+      filter_loop: false,
+      request: Some(cdcpb::change_data_request::Request::Deregister(
+        cdcpb::Deregister {},
+      )),
+    };
+    let _ = stream.sender.send_msg(&request).await;
+    self.store_stream.borrow_mut().insert(feed.store_id, stream);
+  }
+
+  /// Re-registers the moved region, or drops it when it no longer exists.
+  async fn recover_region(
+    &self,
+    region_id: u64,
+    error: &cdcpb::Error,
+    req: &CdcPollReq,
+  ) -> KvResult<()> {
+    let feed = self.region_map.borrow_mut().remove(&region_id);
+    let Some(mut feed) = feed else {
+      return Ok(());
+    };
+    self.deregister(&feed).await;
+    if error.region_not_found.is_some() {
+      // The region was merged away; its resolved watermark must not pin GC.
+      return Ok(());
+    }
+    let Some(kv) = self.kv.as_ref() else {
+      return Ok(());
+    };
+    let Some(pd) = kv.transport().pd() else {
+      return Ok(());
+    };
+    let Some(entry) = pd.get_region(&feed.start_key).await? else {
+      return Ok(());
+    };
+    let Some(region) = entry.region else {
+      return Ok(());
+    };
+    let leader = entry
+      .leader
+      .or_else(|| region.peer_li.iter().find(|peer| !peer.is_witness).copied());
+    let Some(leader) = leader.filter(|peer| peer.store_id != 0) else {
+      return Ok(());
+    };
+    feed.region_id = region.id;
+    feed.start_key = decode_mce(&region.start_key);
+    feed.end_key = decode_mce(&region.end_key);
+    feed.epoch = region.region_epoch.unwrap_or(metapb::RegionEpoch {
+      conf_ver: 0,
+      version: 0,
+    });
+    feed.store_id = leader.store_id;
+    self.register_region(&mut feed, req).await?;
+    self.region_map.borrow_mut().insert(feed.region_id, feed);
+    Ok(())
+  }
+
+  /// Reconnects one store stream and re-registers every region it hosted.
+  async fn reconnect_store(&self, store_id: u64, req: &CdcPollReq) -> KvResult<()> {
+    self.store_stream.borrow_mut().remove(&store_id);
+    let feed_li: Vec<RegionFeed> = self
+      .region_map
+      .borrow()
+      .values()
+      .filter(|feed| feed.store_id == store_id)
+      .cloned()
+      .collect();
+    for mut feed in feed_li {
+      self.register_region(&mut feed, req).await?;
+      self.region_map.borrow_mut().insert(feed.region_id, feed);
+    }
+    Ok(())
   }
 }
 
 impl CdcSource for GrpcCdcSource {
   async fn poll_commit(&self, req: CdcPollReq) -> KvResult<CdcPollResp> {
-    let cached = self.stream.borrow_mut().take();
-    let mut stream = match cached {
-      Some(stream) => stream,
-      None => self.connect(&req).await?,
-    };
-    let event = match stream.receiver.recv_msg::<cdcpb::ChangeDataEvent>().await {
-      Ok(event) => {
-        // Cache the still-healthy stream; only the reconnect arm may replace
-        // it with a newer one.
-        *self.stream.borrow_mut() = Some(stream);
-        event
-      }
-      Err(_) => {
-        // The peer closed or reset the stream. Reconnect once from the
-        // caller's checkpoint so no committed row is skipped.
-        let mut retry = self.connect(&req).await?;
-        // Only cache the replacement stream once it actually delivered a
-        // frame; a failed reconnect must not be reused.
-        let event = retry.receiver.recv_msg::<cdcpb::ChangeDataEvent>().await?;
-        *self.stream.borrow_mut() = Some(retry);
-        event
-      }
-    };
+    if self.region_map.borrow().is_empty() {
+      self.register_all(&req).await?;
+    }
+    let store_id_li: Vec<u64> = self.store_stream.borrow().keys().copied().collect();
     let mut row_li = Vec::new();
-    let mut body_resolved_ts = 0_u64;
-    let mut region_resolved_li: Vec<(u64, u64)> = event
-      .resolved_ts
-      .as_ref()
-      .map(|resolved| {
-        resolved
-          .region_li
-          .iter()
-          .copied()
-          .map(|region_id| (region_id, resolved.ts))
-          .collect()
-      })
-      .unwrap_or_default();
-    for region_event in event.event_li {
-      // The deprecated per-region `ResolvedTs` body carries one region's
-      // watermark; feed each observation directly into the per-region heap so
-      // two regions take their minimum rather than maximum.
-      match region_event.body {
-        Some(cdcpb::event::Body::Entries(entry_payload)) => {
-          row_li.extend(entry_payload.entry_li);
+    let mut resolved_ts = 0_u64;
+    let mut region_resolved_li: Vec<(u64, u64)> = Vec::new();
+    for store_id in store_id_li {
+      let Some(mut stream) = self.store_stream.borrow_mut().remove(&store_id) else {
+        continue;
+      };
+      let event = stream.receiver.recv_msg::<cdcpb::ChangeDataEvent>().await;
+      if event.is_ok() {
+        self.store_stream.borrow_mut().insert(store_id, stream);
+      }
+      let event = match event {
+        Ok(event) => event,
+        Err(_) => {
+          self.reconnect_store(store_id, &req).await?;
+          continue;
         }
-        Some(cdcpb::event::Body::ResolvedTs(ts)) => {
-          body_resolved_ts = if body_resolved_ts == 0 {
-            ts
-          } else {
-            body_resolved_ts.min(ts)
-          };
-          region_resolved_li.push((region_event.region_id, ts));
+      };
+      let active_set: HashSet<u64> = self.region_map.borrow().keys().copied().collect();
+      let mut error_li = Vec::new();
+      for region_event in event.event_li {
+        let region_active = active_set.contains(&region_event.region_id);
+        match region_event.body {
+          Some(cdcpb::event::Body::Entries(entry_payload)) => {
+            if region_active {
+              row_li.extend(entry_payload.entry_li);
+            }
+          }
+          Some(cdcpb::event::Body::ResolvedTs(ts)) => {
+            if region_active {
+              region_resolved_li.push((region_event.region_id, ts));
+            }
+          }
+          Some(cdcpb::event::Body::Error(error)) => {
+            error_li.push((region_event.region_id, error));
+          }
+          Some(cdcpb::event::Body::LongTxn(_)) | None => {}
         }
-        Some(cdcpb::event::Body::LongTxn(_)) | Some(cdcpb::event::Body::Error(_)) | None => {}
+      }
+      for (region_id, error) in error_li {
+        self.recover_region(region_id, &error, &req).await?;
+      }
+      if let Some(resolved) = event.resolved_ts.as_ref() {
+        resolved_ts = if resolved_ts == 0 {
+          resolved.ts
+        } else {
+          resolved_ts.min(resolved.ts)
+        };
+        for region_id in &resolved.region_li {
+          if active_set.contains(region_id) {
+            region_resolved_li.push((*region_id, resolved.ts));
+          }
+        }
       }
     }
-    let store_ts = event.resolved_ts.as_ref().map_or(0, |resolved| resolved.ts);
-    let resolved_ts = match (store_ts, body_resolved_ts) {
-      (0, body) => body,
-      (store, 0) => store,
-      (store, body) => store.min(body),
-    };
+    let active_region_li: Vec<u64> = self.region_map.borrow().keys().copied().collect();
     Ok(CdcPollResp {
       row_li,
       resolved_ts,
       region_resolved_li,
+      active_region_li,
     })
   }
 
@@ -614,6 +868,14 @@ impl CdcSource for GrpcCdcSource {
       .await
       .ok()?;
     value_li.pop().flatten()
+  }
+}
+
+/// Decodes one MemComparable region key, tolerating a plain key.
+fn decode_mce(raw: &[u8]) -> Vec<u8> {
+  match anydb_tuple::decode_memcmp(raw) {
+    Ok((decoded, _)) => decoded,
+    Err(_) => raw.to_vec(),
   }
 }
 

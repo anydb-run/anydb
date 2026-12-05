@@ -1,15 +1,16 @@
-//! Range GC gated behind the API v2 safe point.
+//! Range GC gated behind the PD 9 transaction safe point.
 //!
 //! A `TRUNCATE` or `DROP` only records the ranges that became unreachable and
-//! returns; no SST is touched. A per-keyspace [`GcCoordinator`] advances the
-//! service and GC safe points and drains a task only after both passed the
-//! drop timestamp, so no reader or replication slot can still observe it.
+//! returns; no SST is touched. A per-keyspace [`GcCoordinator`] installs a GC
+//! barrier, advances the transaction safe point and drains a task only after
+//! the resulting safe points passed the drop timestamp, so no reader or
+//! replication slot can still observe it.
 
 use std::time::Instant;
 
 use anydb_base::{KeyBound, KeyRange, ScopeId, TimeoutBudget};
 use anydb_catalog::{Catalog, FIRST_USER_PHYS_TABLE_ID, GcLease, gc_task_key, gc_task_prefix};
-use anydb_kv::{GcCoordinator, GcPd, KvClient, MutationEntry, ReadMode, SafePointV2, ScanReq};
+use anydb_kv::{GcBound, GcCoordinator, GcPd, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_store::{index_scope_range, row_scope_range};
 use anydb_tuple::{TABLE_PREFIX, decode_i64, encode_i64};
 
@@ -352,7 +353,7 @@ impl GcQueue {
     &mut self,
     coordinator: &GcCoordinator,
     backend: &B,
-    safe_point: SafePointV2,
+    safe_point: GcBound,
   ) -> Result<usize> {
     self.last_safe_point = self.last_safe_point.max(safe_point.gc_safe_point);
     let mut done = 0;
@@ -452,7 +453,7 @@ pub struct GcAdvance {
   pub lease_held: bool,
   /// Candidate safe point, normally the oldest live transaction timestamp.
   pub candidate: u64,
-  /// Service safe-point registration TTL in seconds.
+  /// GC barrier lease in seconds.
   pub ttl: i64,
 }
 

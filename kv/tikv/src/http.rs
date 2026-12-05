@@ -9,8 +9,12 @@ use hio::{
   tcp::connect_host,
   time::timeout_at,
 };
+use hio_req::find_lf;
 
 use crate::error::{KvError, KvResult};
+
+/// Largest accepted HTTP response head.
+const MAX_HEAD_BYTE_CNT: usize = 64 * 1024;
 
 /// Posts a JSON body and returns the numeric response status.
 pub async fn post_json(
@@ -40,25 +44,51 @@ async fn exchange(host: &str, port: u16, request: Vec<u8>) -> KvResult<u16> {
     .await
     .map_err(|error| KvError::Grpc(GrpcError::Io(error)))?;
   let mut offset = 0;
+  let mut chunk = LocalBuf::copy_from_slice(&request);
   while offset < request.len() {
-    let chunk = LocalBuf::copy_from_slice(&request[offset..]);
-    let (result, _) = stream.write(chunk).await;
+    let (result, returned) = stream.write(chunk).await;
     let written = result.map_err(|error| KvError::Grpc(GrpcError::Io(error)))?;
     if written == 0 {
-      break;
+      return Err(KvError::Grpc(GrpcError::Closed));
     }
     offset += written;
+    if offset >= request.len() {
+      break;
+    }
+    // A short write is rare; only then is the remainder re-buffered.
+    chunk = LocalBuf::copy_from_slice(&request[offset..]);
+    drop(returned);
   }
   let mut acc = Vec::new();
+  let mut scan_pos = 0_usize;
+  let mut buf = LocalBufMut::with_shared_cap(8 * 1024);
   loop {
-    let buf = LocalBufMut::with_shared_cap(8 * 1024);
-    let (result, buf) = stream.read(buf).await;
+    let (result, returned) = stream.read(buf).await;
+    buf = returned;
     let read = result.map_err(|error| KvError::Grpc(GrpcError::Io(error)))?;
     if read == 0 {
       break;
     }
     acc.extend_from_slice(buf.as_slice());
-    if acc.windows(4).any(|window| window == b"\r\n\r\n") {
+    buf.clear();
+    if acc.len() > MAX_HEAD_BYTE_CNT {
+      return Err(KvError::Grpc(GrpcError::Protocol(
+        "pd http response head is too large",
+      )));
+    }
+    // Advance the end-of-head scan over only the newly appended bytes.
+    let mut cursor = scan_pos;
+    let mut complete = false;
+    while let Some(rel) = find_lf(&acc[cursor..]) {
+      let idx = cursor + rel;
+      if idx >= 3 && acc[idx - 3..=idx] == *b"\r\n\r\n" {
+        complete = true;
+        break;
+      }
+      cursor = idx + 1;
+    }
+    scan_pos = acc.len().saturating_sub(3);
+    if complete {
       break;
     }
   }

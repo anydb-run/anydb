@@ -1224,26 +1224,9 @@ impl EngineCtx {
         "pd_endpoint_li must not be empty",
       )));
     }
-    let mut connected_pd = None;
-    let mut last_err = None;
-    for addr in &cfg.pd_endpoint_li {
-      match PdClient::connect(addr, Default::default()).await {
-        Ok(pd) => {
-          connected_pd = Some(pd);
-          break;
-        }
-        Err(err) => last_err = Some(err),
-      }
-    }
-    let pd = match connected_pd {
-      Some(pd) => pd,
-      None => {
-        return Err(match last_err {
-          Some(err) => Error::Kv(err),
-          None => Error::Config(String::from("pd_endpoint_li must not be empty")),
-        });
-      }
-    };
+    let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
+      .await
+      .map_err(Error::Kv)?;
     let mut h2_cfg = pd.h2_cfg();
     h2_cfg.compression.accept_encoding = cfg.grpc_compression.accept_encoding;
     h2_cfg.compression.max_decode_byte_cnt = cfg.grpc_compression.max_decode_byte;

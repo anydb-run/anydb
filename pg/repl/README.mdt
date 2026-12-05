@@ -28,7 +28,7 @@ The mapping is a total order for the low 59 TSO bits. `assert_commit_ts` rejects
 
 The `streaming`, `two_phase` and `messages` options of `START_REPLICATION` reach `StreamSetup` and the publisher unchanged. `streaming` requires `proto_version` 2 or higher, and `two_phase` requires version 3 plus a slot created with `two_phase`, otherwise the command fails.
 
-Slot state is persisted in `SYS_REPL_SLOT` with a monotonic lease epoch. Acquire, acknowledgement and release are compare-and-put writes against the observed row, so two workers cannot both win an epoch; a stale worker fails `LeaseFenced` instead of overwriting the confirmed position. Every `StandbyStatusUpdate` also calls PD `UpdateServiceSafePointV2` with the shared `engine/cdc` service id `anydb_ks{id}_pg_slot_{id}` at `confirmed_commit_ts - 1`.
+Slot state is persisted in `SYS_REPL_SLOT` with a monotonic lease epoch. Acquire, acknowledgement and release are compare-and-put writes against the observed row, so two workers cannot both win an epoch; a stale worker fails `LeaseFenced` instead of overwriting the confirmed position. Every `StandbyStatusUpdate` also installs a PD 9 GC barrier through `SetGCBarrier` with the shared `engine/cdc` identifier `anydb_ks{id}_pg_slot_{id}` at `confirmed_commit_ts - 1`.
 
 `SYS_REPL_SNAPSHOT` stores `SNAPSHOT 'export' | 'use' | 'nothing'` bookkeeping cluster-wide, so a `tablesync` worker on another core reads the same `snapshot_ts`. Exporting also registers a PD service safe point so GC cannot collect the snapshot before the initial `COPY` finishes.
 

@@ -223,7 +223,7 @@ impl<S: CdcSource> CdcPipeline<S> {
   ///
   /// # Errors
   ///
-  /// Forwards the PD service safe-point failure.
+  /// Forwards the PD GC barrier failure.
   pub async fn arm_safe_point<P: GcPd>(
     &self,
     pd: &P,

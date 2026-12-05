@@ -216,12 +216,12 @@ pub fn slot_key(tenant_id: u64, db_id: u64, name: &str) -> Vec<u8> {
   repl_slot_key(tenant_id, db_id, slot_id(name))
 }
 
-/// Namespaced PD `ServiceSafePointV2` identifier of one slot.
+/// Namespaced PD GC barrier identifier of one slot.
 ///
 /// Delegates to the shared `engine/cdc` scheme so the keyspace and engine
 /// prefix keeps two keyspaces, or two engines of one keyspace, from
-/// overwriting each other's service safe point.
-pub fn service_id(keyspace_id: u32, slot_id: u64) -> Vec<u8> {
+/// overwriting each other's protected timestamp.
+pub fn service_id(keyspace_id: u32, slot_id: u64) -> String {
   anydb_cdc::service_id_wide(keyspace_id, EngineKind::Pg, slot_id)
 }
 

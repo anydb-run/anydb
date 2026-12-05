@@ -15,7 +15,8 @@ use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, ShardedIdAllocator,
   TableMeta, gc_task_key, obj_key, oid_key, oid_value,
 };
-use anydb_kv::{Assertion, GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{TableStore, decode_row, encode_row, index_scope_range, row_scope_range};
 use hio::maybe_yield;
 use hipstr::LocalHipStr;

@@ -296,6 +296,21 @@ impl LocalRegionCache {
     }
   }
 
+  /// Region holding the largest key strictly below `key`.
+  ///
+  /// A descending scan walks one region at a time from the exclusive upper
+  /// bound, so it never needs the whole range resident at once.
+  pub fn find_before(&self, key: &[u8]) -> Option<Rc<RegionMeta>> {
+    let mut state = self.state.borrow_mut();
+    let found = state
+      .map
+      .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
+      .next_back()
+      .map(|(_, meta)| Rc::clone(meta))?;
+    state.touch(found.id);
+    Some(found)
+  }
+
   /// Region with the given identifier.
   #[inline]
   pub fn by_id(&self, region_id: u64) -> Option<Rc<RegionMeta>> {
@@ -312,6 +327,24 @@ impl LocalRegionCache {
     let start = meta.start_key.clone();
     let end = meta.end_key.clone();
     let mut state = self.state.borrow_mut();
+    // A delayed response must never regress a newer epoch. Reject an entry
+    // whose version or configuration version is strictly older than what is
+    // already cached for the same region.
+    if let Some(old) = state.by_id.get(&meta.id).cloned()
+      && epoch_older(&meta.epoch, &old.epoch)
+    {
+      return;
+    }
+    // A merge can move an existing region's start key leftward. Remove the
+    // previous start-key slot first, otherwise it stays resident forever and
+    // `invalidate(region_id)` can no longer reach it through `by_id`.
+    if let Some(old) = state.by_id.get(&meta.id).cloned()
+      && old.start_key != meta.start_key
+      && let btree_map::Entry::Occupied(entry) = state.map.entry(old.start_key.clone())
+      && entry.get().id == meta.id
+    {
+      entry.remove();
+    }
     let lower = state
       .map
       .range::<[u8], _>((Bound::Unbounded, Bound::Included(start.as_slice())))
@@ -599,17 +632,20 @@ pub fn recover_region_error(
     }
     let mut insert_li = Vec::with_capacity(epoch.current_region_li.len());
     for region in &epoch.current_region_li {
+      // Never route to a witness or learner replica: neither serves reads or
+      // writes. Preserve the peer role instead of flattening it to voter.
       let leader = region
         .peer_li
         .iter()
+        .filter(|peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32)
         .find(|peer| peer.store_id == meta.store_id)
-        .or_else(|| region.peer_li.first())
-        .map(|peer| metapb::Peer {
-          id: peer.id,
-          store_id: peer.store_id,
-          role: 0,
-          is_witness: peer.is_witness,
-        });
+        .or_else(|| {
+          region
+            .peer_li
+            .iter()
+            .find(|peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32)
+        })
+        .copied();
       let mut next = RegionMeta::from_pd(region, leader.as_ref());
       next.start_key = decode_region_key(&region.start_key);
       next.end_key = decode_region_key(&region.end_key);
@@ -627,12 +663,26 @@ pub fn recover_region_error(
     RegionRecovery::BucketChanged
   } else if error.data_is_not_ready.is_some() {
     RegionRecovery::DataNotReady
-  } else if error.region_not_found.is_some() || error.key_not_in_region.is_some() {
+  } else if error.region_not_found.is_some()
+    || error.key_not_in_region.is_some()
+    || error.store_not_match.is_some()
+    || error.mismatch_peer_id.is_some()
+    || error.is_witness.is_some()
+  {
+    // These errors prove the cached store/peer mapping is stale; keeping the
+    // entry would route the retry to the same wrong replica forever.
     cache.invalidate(meta.id);
     RegionRecovery::Invalidated
   } else {
     RegionRecovery::Unrecovered
   }
+}
+
+/// Whether `next` is strictly older than `current`.
+#[inline]
+fn epoch_older(next: &metapb::RegionEpoch, current: &metapb::RegionEpoch) -> bool {
+  next.version < current.version
+    || (next.version == current.version && next.conf_ver < current.conf_ver)
 }
 
 /// Decodes one keyspace response key, tolerating plain physical keys.

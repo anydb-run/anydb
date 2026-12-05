@@ -215,7 +215,7 @@ impl KeyspaceCodec {
       busy_threshold_ms: cfg.busy_threshold_ms,
       resource_control_context: Some(Box::new(resource_control)),
       keyspace_id: self.id.get(),
-      buckets_version: cfg.buckets_version,
+      buckets_version: cfg.bucket_version,
       source_stmt: None,
       cluster_id: cfg.cluster_id,
     })
@@ -238,7 +238,7 @@ pub struct ContextCfg<'a> {
   /// Resource control group name.
   pub resource_group: &'a str,
   /// Bucket version of the routed region; zero disables buckets.
-  pub buckets_version: u64,
+  pub bucket_version: u64,
   /// Follower-read hedge threshold in milliseconds.
   pub busy_threshold_ms: u32,
   /// Metrics label of the request source.
@@ -266,7 +266,7 @@ impl Default for ContextCfg<'_> {
       read_mode: ReadMode::Leader,
       txn_source: 0,
       resource_group: "default",
-      buckets_version: 0,
+      bucket_version: 0,
       busy_threshold_ms: 0,
       request_source: "external",
       not_fill_cache: false,
@@ -368,9 +368,12 @@ pub async fn unsafe_destroy_range<B: KvClient>(
 
 /// Builds the physical key of `table` plus `handle`.
 pub fn table_key(codec: &KeyspaceCodec, table: i64, handle: &[u8]) -> Vec<u8> {
-  let mut logical = Vec::with_capacity(1 + ID_LEN + handle.len());
-  logical.push(TABLE_PREFIX);
-  logical.extend_from_slice(&encode_i64(table));
-  logical.extend_from_slice(handle);
-  codec.pack_key(&logical)
+  // Build the physical key in one allocation instead of a logical buffer plus
+  // a second keyspace-prefix copy.
+  let mut key = Vec::with_capacity(codec.prefix().len() + 1 + ID_LEN + handle.len());
+  key.extend_from_slice(codec.prefix().as_slice());
+  key.push(TABLE_PREFIX);
+  key.extend_from_slice(&encode_i64(table));
+  key.extend_from_slice(handle);
+  key
 }

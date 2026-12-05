@@ -21,6 +21,7 @@ thiserror = "2.0.21"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
 anydb_store.workspace = true
 anydb_tuple.workspace = true
 

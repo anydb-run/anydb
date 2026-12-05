@@ -11,9 +11,10 @@ use anydb_base::{
   DatabaseId, RoleId, SchemaId, ScopeId, TableId, TenantId, TimeoutBudget, TimeoutCeiling, strinc,
 };
 use anydb_kv::{
-  Assertion, CommitReq, DEFAULT_LOCK_TTL_MS, GetReq, KvClient, KvError, MutationEntry, PrewriteReq,
-  ReadMode, RollbackReq, ScanReq,
+  CommitReq, DEFAULT_LOCK_TTL_MS, GetReq, KvClient, KvError, MutationEntry, PrewriteReq, ReadMode,
+  RollbackReq, ScanReq,
 };
+use anydb_kv_proto::kvrpcpb::Assertion;
 
 use crate::{
   cache::{CatalogCache, CatalogInvalidation},

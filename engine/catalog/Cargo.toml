@@ -22,6 +22,7 @@ ipnet = "2.12.3"
 jiff = "1.1.0"
 anydb_base.workspace = true
 anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true
 smallvec = "1.16.6"
 thiserror = "2.0.21"

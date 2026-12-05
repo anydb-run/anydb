@@ -127,7 +127,7 @@ impl ReplBackend for MockBackend {
 
   async fn update_service_safe_point(
     &self,
-    service_id: &[u8],
+    service_id: &str,
     safe_point: u64,
     ttl: i64,
   ) -> Result<()> {
@@ -135,7 +135,7 @@ impl ReplBackend for MockBackend {
       .inner
       .borrow_mut()
       .safe_li
-      .push((service_id.to_vec(), safe_point, ttl));
+      .push((service_id.as_bytes().to_vec(), safe_point, ttl));
     Ok(())
   }
 

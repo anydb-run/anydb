@@ -289,9 +289,10 @@ fn lock_cache_partitions_by_read_timestamp() {
   assert!(!bypass.contains(&20));
   assert!(!access.contains(&20));
 
-  // A write RPC has read_ts == 0: nothing is readable, everything optional.
+  // A write RPC has read_ts == 0: no resolved-lock hint may be attached, or a
+  // stale hint from an earlier read would leak into every write.
   assert!(cache.access_start_li(0).is_empty());
-  assert_eq!(cache.bypass_start_li(0).len(), 3);
+  assert!(cache.bypass_start_li(0).is_empty());
 }
 
 fn exec_details(cpu_ns: u64) -> kvrpcpb::ExecDetailsV2 {

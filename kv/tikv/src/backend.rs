@@ -1,11 +1,13 @@
 //! Backend abstraction shared by the real TiKV client and the mock cluster.
 
-use std::{collections::BTreeSet, time::Instant};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
+use anydb_flow::{AdaptiveWindow, WindowCfg};
 use anydb_kv_proto::{coprocessor::KeyRange, tipb::FieldType};
 use enum_dispatch::enum_dispatch;
 use hipstr::LocalHipStr;
+use ihash::HashSet;
 
 use crate::{
   copr::{CoprBatch, DagPlan},
@@ -204,7 +206,7 @@ pub struct RollbackReq {
 /// Ask TiKV for the status of one transaction through its primary key.
 #[derive(Debug, Clone)]
 pub struct CheckTxnStatusReq {
-  /// Primary logical key.
+  /// Physical primary key, already keyspace-prefixed.
   pub primary: Vec<u8>,
   /// Start timestamp of the transaction being resolved.
   pub lock_ts: u64,
@@ -240,9 +242,15 @@ pub struct CheckTxnStatusResp {
 /// Resolve the locks of one transaction.
 #[derive(Debug, Clone)]
 pub struct ResolveLockReq {
-  /// Physical primary key, used to route the resolution RPC.
+  /// Physical primary key, used to route the transaction-wide resolution RPC.
   pub primary: Vec<u8>,
-  /// Physical keys to resolve; non-empty selects `ResolveLockLite`.
+  /// Physical blocking key whose region must also be resolved.
+  ///
+  /// A large transaction is resolved transaction-wide on the primary region,
+  /// but the write path must still clear the lock it actually hit, which may
+  /// live in another region.
+  pub blocking_key: Vec<u8>,
+  /// Physical keys to resolve; non-empty selects a per-key `ResolveLock`.
   pub key_li: Vec<Vec<u8>>,
   /// Start timestamp of the transaction being resolved.
   pub start_ts: u64,
@@ -308,7 +316,7 @@ pub struct BufferGetReq {
 /// Probe secondary locks of an async-commit transaction.
 #[derive(Debug, Clone)]
 pub struct CheckSecondaryReq {
-  /// Logical secondary keys to probe.
+  /// Physical secondary keys to probe, already keyspace-prefixed.
   pub key_li: Vec<Vec<u8>>,
   /// Transaction start timestamp.
   pub start_ts: u64,
@@ -531,6 +539,16 @@ pub trait KvClient: KvIdentity {
   /// Splits one physical range across the region cache.
   fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route>;
 
+  /// Adaptive concurrency window of one store.
+  ///
+  /// A real transport shares the window with its `BatchCmdMux` feedback, so
+  /// the coprocessor and KV paths throttle one store with one estimator. A
+  /// backend without a shared transport gets a private window.
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    let _ = store_id;
+    Rc::new(AdaptiveWindow::new(WindowCfg::new()))
+  }
+
   /// Whether a coprocessor request needs the protobuf-encoded plan.
   ///
   /// The in-memory simulator executes the Rust-level plan and never reads
@@ -575,7 +593,7 @@ pub trait KvClient: KvIdentity {
       return usize::MAX;
     };
     end.push(0);
-    let id_set: BTreeSet<u64> = self
+    let id_set: HashSet<u64> = self
       .route(&begin, &end)
       .into_iter()
       .map(|route| route.region_id)
@@ -759,6 +777,13 @@ impl KvClient for KvBackend {
     match self {
       Self::TiKv(client) => client.uses_encoded_plan(),
       Self::Mock(client) => client.uses_encoded_plan(),
+    }
+  }
+
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    match self {
+      Self::TiKv(client) => client.window(store_id),
+      Self::Mock(client) => client.window(store_id),
     }
   }
 

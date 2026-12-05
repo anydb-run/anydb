@@ -435,9 +435,9 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
     // GC safe points are per keyspace: advancing alpha must not move beta.
     let alpha_id = alpha.id().get();
     let beta_id = beta.id().get();
-    cluster.update_gc_safe_point_v2(alpha_id, 500).await?;
-    assert_eq!(cluster.get_gc_safe_point_v2(alpha_id).await?, 500);
-    assert_eq!(cluster.get_gc_safe_point_v2(beta_id).await?, 0);
+    cluster.advance_txn_safe_point(alpha_id, 500).await?;
+    assert_eq!(cluster.get_gc_state(alpha_id).await?.gc_safe_point, 500);
+    assert_eq!(cluster.get_gc_state(beta_id).await?.gc_safe_point, 0);
     assert_ne!(alpha_id, beta_id);
 
     // Destroying alpha's range leaves every beta key in place, and a physical

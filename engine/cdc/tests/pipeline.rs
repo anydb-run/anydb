@@ -257,6 +257,7 @@ impl CdcSource for ColdSource {
       row_li: vec![row],
       resolved_ts: 50,
       region_resolved_li: vec![(1, 50)],
+      active_region_li: vec![1],
     })
   }
 
