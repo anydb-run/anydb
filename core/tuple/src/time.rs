@@ -130,7 +130,7 @@ pub struct MyTime {
 
 impl MyTime {
   /// The all-zero value, which TiKV encodes as a single zero `u64`.
-  pub const ZERO: Self = Self {
+  pub(crate) const ZERO: Self = Self {
     year: 0,
     month: 0,
     day: 0,
@@ -142,7 +142,7 @@ impl MyTime {
 
   /// Packs the civil fields into TiKV's `u64` layout.
   #[inline]
-  pub const fn pack(self) -> u64 {
+  pub(crate) const fn pack(self) -> u64 {
     if self.year == 0
       && self.month == 0
       && self.day == 0
@@ -160,7 +160,7 @@ impl MyTime {
 
   /// Unpacks TiKV's `u64` layout into the civil fields.
   #[inline]
-  pub const fn unpack(packed: u64) -> Self {
+  pub(crate) const fn unpack(packed: u64) -> Self {
     if packed == 0 {
       return Self::ZERO;
     }

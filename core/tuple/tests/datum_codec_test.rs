@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use anydb_base::Error as AnydbBaseError;
 use anydb_tuple::{
-  Error, KeyDatum, VectorFloat32, decode, decode_comparable_f64, encode_key, encode_key_li,
-  encode_value,
+  Error, KeyDatum, VectorFloat32, VectorFloat32Ref, decode, decode_comparable_f64, encode_key,
+  encode_key_li, encode_value,
 };
 
 const NIL_TAG: u8 = 0x00;
@@ -28,7 +28,7 @@ type TestResult = Result<(), Error>;
 fn wire_tag_golden() -> TestResult {
   let decimal = [1_u8, 0, 129];
   let json = [0x04_u8, 0x01];
-  let vector = VectorFloat32::from_f32(&[1.0])?;
+  let vector = VectorFloat32Ref::from_f32(&[1.0])?;
   let value_li = [
     (KeyDatum::Null, NIL_TAG),
     (KeyDatum::Bytea(Cow::Borrowed(b"x".as_slice())), BYTEA_TAG),
@@ -38,7 +38,7 @@ fn wire_tag_golden() -> TestResult {
     (KeyDatum::Decimal(&decimal), DECIMAL_TAG),
     (KeyDatum::Duration(1), DURATION_TAG),
     (KeyDatum::Json(&json), JSON_TAG),
-    (KeyDatum::Vector(vector.as_ref()), VECTOR_FLOAT32_TAG),
+    (KeyDatum::Vector(vector), VECTOR_FLOAT32_TAG),
     (KeyDatum::Max, MAX_TAG),
   ];
   for (value, tag) in value_li {
@@ -222,13 +222,13 @@ fn memcomparable_byte_golden() -> TestResult {
 
 #[test]
 fn decode_multiple_datum() -> TestResult {
-  let vector = VectorFloat32::from_f32(&[1.0, 2.0])?;
+  let vector = VectorFloat32Ref::from_f32(&[1.0, 2.0])?;
   let value_li = [
     KeyDatum::Int(7),
     KeyDatum::Bytea(Cow::Borrowed(b"ab".as_slice())),
     KeyDatum::Null,
     KeyDatum::Max,
-    KeyDatum::Vector(vector.as_ref()),
+    KeyDatum::Vector(vector),
   ];
   let mut encoded = Vec::new();
   encode_key_li(&value_li, &mut encoded)?;

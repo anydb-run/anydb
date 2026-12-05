@@ -17,7 +17,7 @@ pub use datum_codec::{
   encode_value, encode_value_f64,
 };
 pub use decimal::{decode_numeric, encode_decimal, encode_numeric_key};
-pub use error::{Error, Result};
+pub use error::Error;
 pub use key_codec::{
   ID_LEN, INDEX_PREFIX_SEP, INT_HANDLE_LEN, KeyBuf, NON_UNIQUE_INDEX_VALUE, PREFIX_LEN,
   RECORD_PREFIX_SEP, SIGN_MARK, TABLE_PREFIX, TupleBuf, decode_i64, decode_memcmp,
@@ -25,8 +25,7 @@ pub use key_codec::{
   encode_scope_datum, push_index_prefix, push_record_prefix, scope_index_range, scope_range,
 };
 pub use row_v2::{
-  ChecksumSink, RowChecksum, RowChecksumSpec, RowColumn, RowV2, encode_row,
-  encode_row_with_checksum, encode_row_with_checksum_stream,
+  ChecksumSink, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum_stream,
 };
 pub use time::{
   MyTime, NANO_PER_MICRO, decode_duration, decode_my_time, decode_v2_i64, decode_v2_u64,

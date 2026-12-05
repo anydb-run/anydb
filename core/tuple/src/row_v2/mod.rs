@@ -13,7 +13,7 @@ mod decode;
 mod encode;
 
 pub use checksum::ChecksumSink;
-pub use encode::{encode_row, encode_row_with_checksum, encode_row_with_checksum_stream};
+pub use encode::{encode_row, encode_row_with_checksum_stream};
 
 /// Inline capacity of the encoder column tables.
 pub(crate) const COL_INLINE_CNT: usize = 32;
@@ -72,7 +72,7 @@ impl RowChecksumSpec {
 
 /// Checksum trailer read from a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowChecksum {
+pub(super) struct RowChecksum {
   /// Three-bit format version.
   pub version: u8,
   /// CRC32 of the canonical non-null values.

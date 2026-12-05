@@ -1,6 +1,6 @@
 //! Encode and read a row, then compare two vectors.
 
-use anydb_tuple::{KeyDatum, RowColumn, RowV2, VectorFloat32, encode_key, encode_row};
+use anydb_tuple::{KeyDatum, RowColumn, RowV2, VectorFloat32Ref, encode_key, encode_row};
 
 fn main() -> Result<(), anydb_tuple::Error> {
   let id = 7_i64.to_le_bytes();
@@ -16,9 +16,9 @@ fn main() -> Result<(), anydb_tuple::Error> {
   assert!(parsed.is_null(3));
   assert!(!parsed.is_null(4));
 
-  let left = VectorFloat32::from_f32(&[1.0, 2.0])?;
-  let right = VectorFloat32::from_f32(&[4.0, 6.0])?;
-  assert_eq!(left.as_ref().l2_distance(right.as_ref())?, 5.0);
+  let left = VectorFloat32Ref::from_f32(&[1.0, 2.0])?;
+  let right = VectorFloat32Ref::from_f32(&[4.0, 6.0])?;
+  assert_eq!(left.l2_distance(right)?, 5.0);
 
   let mut key = Vec::new();
   encode_key(&KeyDatum::Int(-1), &mut key)?;

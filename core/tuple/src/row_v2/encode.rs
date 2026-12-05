@@ -18,28 +18,6 @@ pub fn encode_row(col_li: &[RowColumn<'_>]) -> Result<Vec<u8>> {
   Ok(out)
 }
 
-/// Encodes a row with a CRC32 trailer computed over canonical column values.
-///
-/// `canonical` receives each non-null column in ascending identifier order and
-/// must append the type-specific canonical bytes from TiKV's
-/// `encode_for_checksum` to the scratch buffer.
-pub fn encode_row_with_checksum<F>(
-  col_li: &[RowColumn<'_>],
-  spec: RowChecksumSpec,
-  mut canonical: F,
-) -> Result<Vec<u8>>
-where
-  F: FnMut(i64, &[u8], &mut Vec<u8>) -> Result<()>,
-{
-  let mut scratch = Vec::new();
-  encode_row_with_checksum_stream(col_li, spec, |id, value, sink| {
-    scratch.clear();
-    canonical(id, value, &mut scratch)?;
-    sink.update(&scratch);
-    Ok(())
-  })
-}
-
 /// Encodes a row with a streaming CRC32 callback that avoids intermediate `Vec` buffers.
 pub fn encode_row_with_checksum_stream<F>(
   col_li: &[RowColumn<'_>],

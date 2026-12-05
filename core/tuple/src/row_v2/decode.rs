@@ -1,8 +1,8 @@
 //! Row v2 parser and column accessors.
 
 use super::{
-  FLAG_BIG, FLAG_CHECKSUM, FLAG_MASK, ID_MAX, ID_MIN, ROW_VERSION, RowChecksum, RowV2,
-  SMALL_ID_MAX, checksum::parse_checksum,
+  FLAG_BIG, FLAG_CHECKSUM, FLAG_MASK, ID_MAX, ID_MIN, ROW_VERSION, RowV2, SMALL_ID_MAX,
+  checksum::parse_checksum,
 };
 use crate::error::{Error, Result};
 
@@ -105,18 +105,6 @@ impl<'a> RowV2<'a> {
       value,
       checksum,
     })
-  }
-
-  /// Whether the row uses the big layout.
-  #[inline]
-  pub const fn is_big(&self) -> bool {
-    self.big
-  }
-
-  /// Checksum trailer, when present.
-  #[inline]
-  pub const fn checksum(&self) -> Option<RowChecksum> {
-    self.checksum
   }
 
   /// Reads one non-null identifier.

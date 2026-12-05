@@ -295,11 +295,22 @@ pub(crate) fn memcmp_span(raw: &[u8]) -> Result<MemcmpSpan> {
 /// bytes consumed.
 pub fn decode_memcmp(raw: &[u8]) -> Result<(Vec<u8>, usize)> {
   let span = memcmp_span(raw)?;
+  // An empty value still occupies one fully padded group, so skip the heap
+  // allocation the caller would otherwise discard.
+  if span.exact == 0 {
+    return Ok((Vec::new(), span.total));
+  }
   let (group_li, _) = raw[..span.total].as_chunks::<ENC_GROUP_LEN>();
+  let Some((last, head)) = group_li.split_last() else {
+    return Ok((Vec::new(), span.total));
+  };
+  // The final group may be zero padded; copy only its decoded bytes so the
+  // exact-capacity buffer never reallocates or truncates.
+  let tail_len = span.exact - head.len() * ENC_GROUP_SIZE;
   let mut out = Vec::with_capacity(span.exact);
-  for group in group_li {
+  for group in head {
     out.extend_from_slice(&group[..ENC_GROUP_SIZE]);
   }
-  out.truncate(span.exact);
+  out.extend_from_slice(&last[..tail_len]);
   Ok((out, span.total))
 }
