@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use anydb_base::Error as AnydbBaseError;
 use anydb_tuple::{
   Error, KeyDatum, VectorFloat32, decode, decode_comparable_f64, encode_key, encode_key_li,
   encode_value, encode_value_li,
@@ -326,8 +327,8 @@ fn truncated_fixed_width_datum_reports_eof() {
     let error = decode(&mut cursor).unwrap_err();
     assert!(matches!(error, Error::UnexpectedEof(_)), "{tag:#04x}");
     assert!(matches!(
-      anydb_base::Error::from(error),
-      anydb_base::Error::Codec(_)
+      AnydbBaseError::from(error),
+      AnydbBaseError::Codec(_)
     ));
   }
 }
