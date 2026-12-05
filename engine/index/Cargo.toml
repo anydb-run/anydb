@@ -14,13 +14,15 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-hio.workspace = true
 hipstr = "0.8.2"
 ihash = "0.2.5"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_expr.workspace = true
+anydb_flow.workspace = true
+anydb_grpc.workspace = true
 anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true
 smallvec = "1.16.6"
 thiserror = "2.0.21"

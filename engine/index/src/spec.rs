@@ -1,26 +1,27 @@
 //! Static description of one index and its key/value codec.
 //!
 //! The codec follows TiKV 9 `IndexScanExecutor`: unique integer handles store
-//! eight bytes, unique common handles store the versioned clustered value, and
-//! non-unique entries append the handle to the key. PostgreSQL `NULLS
-//! DISTINCT` is implemented with `any_col_is_null`: any `NULL` key column
-//! demotes the entry to non-unique and appends the handle, while `NULLS NOT
-//! DISTINCT` keeps the strict key and enforces uniqueness across `NULL` groups.
+//! eight raw big-endian bytes, unique common handles store the versioned
+//! clustered value, and non-unique entries append `[INT_TAG, handle]` (or the
+//! common memcomparable handle) to the key. PostgreSQL `NULLS DISTINCT` is
+//! implemented with `any_col_is_null`: any `NULL` key column demotes the entry
+//! to non-unique and appends the handle, while `NULLS NOT DISTINCT` keeps the
+//! strict key and enforces uniqueness across `NULL` groups.
 
-use anydb_base::{ColId, IndexId, KeyRange, ScopeId, TenantId};
+use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, TenantId};
 use anydb_catalog::{IndexMeta, IndexState};
+use anydb_tuple::{INT_TAG, NON_UNIQUE_INDEX_VALUE, decode_i64};
 
 use crate::{
   error::{Error, Result},
   expr::ExprPlan,
   key::{
-    Handle, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue,
-    decode_key_datum_li, decode_unique_value, decode_value_datum_li, encode_key_col_into,
-    encode_local_include, encode_local_unique_with_include, encode_unique_value,
-    encode_value_datum, index_key_into, index_prefix, index_range, non_unique_marker,
-    validate_layout,
+    Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,
+    LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_index_tail, decode_key_datum_li,
+    decode_unique_value, decode_value_datum_li, encode_key_col_into, encode_unique_value,
+    encode_value_datum, index_prefix, index_prefix_into, index_range, validate_layout,
   },
-  row::Row,
+  row::RowView,
 };
 
 /// Decoded view of one entry, enough for an index-only local scan.
@@ -165,8 +166,14 @@ impl IndexSpec {
   /// Rejects a specification the writer cannot maintain.
   pub fn validate(&self) -> Result<()> {
     validate_layout(self.phys_table_id, self.index_id, self.scope_id)?;
-    if self.expr.is_none() && self.key_col_li.is_empty() {
-      return Err(Error::InvalidSpec("index has no key columns"));
+    match (&self.expr, self.key_col_li.is_empty()) {
+      (Some(_), false) => {
+        return Err(Error::InvalidSpec(
+          "an index cannot mix an expression key with key columns",
+        ));
+      }
+      (None, true) => return Err(Error::InvalidSpec("index has no key columns")),
+      _ => {}
     }
     if let Some(pred) = &self.pred {
       pred.validate()?;
@@ -183,6 +190,36 @@ impl IndexSpec {
     self.state.is_public()
   }
 
+  /// Every column the index reads from a row, deduplicated.
+  ///
+  /// Backfill and maintenance use this to project only the columns the index
+  /// actually needs instead of decoding the full relation.
+  pub fn referenced_col_li(&self) -> Vec<ColId> {
+    let mut out: Vec<ColId> = Vec::new();
+    let mut push = |col_id: ColId| {
+      if !out.contains(&col_id) {
+        out.push(col_id);
+      }
+    };
+    for &col_id in &self.key_col_li {
+      push(col_id);
+    }
+    for &col_id in &self.include_col_li {
+      push(col_id);
+    }
+    if let Some(pred) = &self.pred {
+      for &col_id in pred.referenced_col_li() {
+        push(col_id);
+      }
+    }
+    if let Some(expr) = &self.expr {
+      for &col_id in expr.referenced_col_li() {
+        push(col_id);
+      }
+    }
+    out
+  }
+
   /// Prefix covering every entry of this index.
   pub fn prefix(&self) -> Result<Vec<u8>> {
     index_prefix(self.phys_table_id, self.index_id, self.scope_id)
@@ -194,7 +231,7 @@ impl IndexSpec {
   }
 
   /// Whether the row passes the partial predicate.
-  pub fn admits(&self, row: &Row) -> Result<bool> {
+  pub fn admits(&self, row: &impl RowView) -> Result<bool> {
     match &self.pred {
       Some(pred) => pred.matches(row),
       None => Ok(true),
@@ -202,72 +239,74 @@ impl IndexSpec {
   }
 
   /// Encodes key columns into `out` and reports whether any column is `NULL`.
-  fn encode_key_col_li(&self, row: &Row, out: &mut IndexKeyBuf) -> Result<bool> {
-    let mut any_null = false;
+  fn encode_key_col_li(&self, row: &impl RowView, out: &mut IndexKeyBuf) -> Result<bool> {
     match &self.expr {
-      Some(expr) => {
-        let value = expr.eval(row)?;
-        let datum = value.as_datum();
-        any_null = datum.is_null();
+      Some(expr) => expr.eval_with(row, |datum| {
+        let any_null = datum.is_null();
         encode_key_col_into(datum, out)?;
-      }
+        Ok(any_null)
+      }),
       None => {
+        let mut any_null = false;
         for &col_id in &self.key_col_li {
           let value = row.get(col_id).ok_or(Error::MissingColumn(col_id))?;
           let datum = value.as_datum();
           any_null |= datum.is_null();
           encode_key_col_into(datum, out)?;
         }
+        Ok(any_null)
       }
     }
-    Ok(any_null)
   }
 
-  /// Encodes the `INCLUDE` payload of one row.
-  fn encode_include(&self, row: &Row) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+  /// Appends the `INCLUDE` payload of one row to `out`.
+  fn encode_include(&self, row: &impl RowView, out: &mut Vec<u8>) -> Result<()> {
     for &col_id in &self.include_col_li {
       let value = row.get(col_id).ok_or(Error::MissingColumn(col_id))?;
-      encode_value_datum(value.as_datum(), &mut out)?;
+      encode_value_datum(value.as_datum(), out)?;
     }
-    Ok(out)
+    Ok(())
   }
 
   /// Encodes one index entry, or `None` when the partial predicate rejects it.
-  pub fn entry(&self, row: &Row, handle: &Handle) -> Result<Option<IndexEntry>> {
+  pub fn entry(&self, row: &impl RowView, handle: &Handle) -> Result<Option<IndexEntry>> {
     if !self.admits(row)? {
       return Ok(None);
     }
-    let mut col_buf = IndexKeyBuf::new();
-    let any_null = self.encode_key_col_li(row, &mut col_buf)?;
-    let handle_byte = handle.encode_handle();
-    let append_handle = !self.unique || (any_null && !self.nulls_not_distinct);
     let mut key_buf = IndexKeyBuf::new();
-    index_key_into(
+    index_prefix_into(
       self.phys_table_id,
       self.index_id,
       self.scope_id,
-      &col_buf,
-      append_handle.then_some(handle_byte.as_slice()),
       &mut key_buf,
     )?;
-    let include = self.encode_include(row)?;
-    let value = if self.unique {
-      if append_handle {
-        if include.is_empty() {
-          non_unique_marker()
-        } else {
-          encode_local_include(&include)
-        }
-      } else if include.is_empty() {
-        encode_unique_value(handle)?
+    let any_null = self.encode_key_col_li(row, &mut key_buf)?;
+    let append_handle = !self.unique || (any_null && !self.nulls_not_distinct);
+    if append_handle {
+      handle.write_index_tail(&mut key_buf);
+    }
+    let has_include = !self.include_col_li.is_empty();
+    let value = if self.unique && !append_handle {
+      if has_include {
+        let handle_byte = handle.encode_index_tail();
+        let len = u16::try_from(handle_byte.len()).map_err(|_| Error::IdOverflow)?;
+        let mut value = Vec::with_capacity(4 + handle_byte.len() + 16);
+        value.push(LOCAL_UNIQUE_INCLUDE_TAG);
+        value.push(u8::from(handle.is_common()));
+        value.extend_from_slice(&len.to_le_bytes());
+        value.extend_from_slice(&handle_byte);
+        self.encode_include(row, &mut value)?;
+        value
       } else {
-        encode_local_unique_with_include(handle, &include)?
+        encode_unique_value(handle)?
       }
-    } else if include.is_empty() {
-      non_unique_marker()
+    } else if has_include {
+      let mut value = Vec::with_capacity(1 + 16);
+      value.push(LOCAL_INCLUDE_TAG);
+      self.encode_include(row, &mut value)?;
+      value
     } else {
-      encode_local_include(&include)
+      NON_UNIQUE_INDEX_VALUE.to_vec()
     };
     Ok(Some(IndexEntry {
       key: key_buf.into_vec(),
@@ -276,8 +315,25 @@ impl IndexSpec {
   }
 
   /// Encodes the key of one row without building its value.
-  pub fn key_of(&self, row: &Row, handle: &Handle) -> Result<Option<Vec<u8>>> {
-    Ok(self.entry(row, handle)?.map(|entry| entry.key))
+  ///
+  /// A covering index therefore never requires the `INCLUDE` columns to be
+  /// present when only the key is needed (for example a delete).
+  pub fn key_of(&self, row: &impl RowView, handle: &Handle) -> Result<Option<Vec<u8>>> {
+    if !self.admits(row)? {
+      return Ok(None);
+    }
+    let mut key_buf = IndexKeyBuf::new();
+    index_prefix_into(
+      self.phys_table_id,
+      self.index_id,
+      self.scope_id,
+      &mut key_buf,
+    )?;
+    let any_null = self.encode_key_col_li(row, &mut key_buf)?;
+    if !self.unique || (any_null && !self.nulls_not_distinct) {
+      handle.write_index_tail(&mut key_buf);
+    }
+    Ok(Some(key_buf.into_vec()))
   }
 
   /// Decodes one entry into key columns, `INCLUDE` columns and its handle.
@@ -293,35 +349,43 @@ impl IndexSpec {
       self.key_col_li.len()
     };
     let (key_li, tail) = decode_key_datum_li(body, key_n)?;
-    let tail_handle = if tail.is_empty() {
-      None
-    } else if tail.len() == 8 {
-      Some(Handle::from_pk_tuple(&tail))
-    } else {
-      Some(Handle::Common(tail.clone()))
-    };
-
+    let tail_handle = (!tail.is_empty()).then(|| decode_index_tail(&tail));
     let has_include = !self.include_col_li.is_empty();
     let first = entry.value.first().copied();
-    let mut include_li = Vec::new();
-    let handle = if self.unique {
-      if has_include && first == Some(LOCAL_UNIQUE_INCLUDE_TAG) {
-        let (handle, include) = decode_local_unique_include(&entry.value)?;
-        include_li = include;
-        handle
-      } else if let Some(tail_handle) = tail_handle {
-        if has_include && first == Some(LOCAL_INCLUDE_TAG) {
-          include_li = decode_value_datum_li(&entry.value[1..])?;
+
+    let (handle, include_li) = if self.unique {
+      match (tail_handle, has_include) {
+        (Some(handle), true) => {
+          if first != Some(LOCAL_INCLUDE_TAG) {
+            return Err(Error::CorruptEntry(
+              "demoted unique entry has no include tag",
+            ));
+          }
+          (handle, decode_include(self, &entry.value[1..])?)
         }
-        tail_handle
-      } else {
-        decode_unique_value(&entry.value)?
+        (Some(handle), false) => {
+          require_marker(&entry.value)?;
+          (handle, Vec::new())
+        }
+        (None, true) => {
+          if first != Some(LOCAL_UNIQUE_INCLUDE_TAG) {
+            return Err(Error::CorruptEntry("unique include entry has no tag"));
+          }
+          decode_local_unique_include(self, &entry.value)?
+        }
+        (None, false) => (decode_unique_value(&entry.value)?, Vec::new()),
       }
     } else {
-      if has_include && first == Some(LOCAL_INCLUDE_TAG) {
-        include_li = decode_value_datum_li(&entry.value[1..])?;
+      let handle = tail_handle.ok_or(Error::CorruptEntry("non-unique entry has no handle tail"))?;
+      if has_include {
+        if first != Some(LOCAL_INCLUDE_TAG) {
+          return Err(Error::CorruptEntry("covered entry has no include tag"));
+        }
+        (handle, decode_include(self, &entry.value[1..])?)
+      } else {
+        require_marker(&entry.value)?;
+        (handle, Vec::new())
       }
-      tail_handle.ok_or(Error::CorruptEntry("non-unique entry has no handle tail"))?
     };
     Ok(DecodedIndexEntry {
       key_li,
@@ -331,9 +395,35 @@ impl IndexSpec {
   }
 }
 
+/// Rejects a value that is not the non-unique marker.
+fn require_marker(value: &[u8]) -> Result<()> {
+  if value == NON_UNIQUE_INDEX_VALUE.as_slice() {
+    Ok(())
+  } else {
+    Err(Error::CorruptEntry("unexpected non-unique index value"))
+  }
+}
+
+/// Decodes an `INCLUDE` payload and validates the declared column count.
+fn decode_include(spec: &IndexSpec, raw: &[u8]) -> Result<Vec<ScalarValue>> {
+  let include_li = decode_value_datum_li(raw)?;
+  if include_li.len() != spec.include_col_li.len() {
+    return Err(Error::CorruptEntry("include column count mismatch"));
+  }
+  Ok(include_li)
+}
+
 /// Decodes the local unique-value layout that carries `INCLUDE` columns.
-fn decode_local_unique_include(value: &[u8]) -> Result<(Handle, Vec<ScalarValue>)> {
-  let common = value.get(1).is_some_and(|flag| *flag != 0);
+fn decode_local_unique_include(
+  spec: &IndexSpec,
+  value: &[u8],
+) -> Result<(Handle, Vec<ScalarValue>)> {
+  let common = match value.get(1) {
+    Some(0) => false,
+    Some(1) => true,
+    Some(_) => return Err(Error::CorruptEntry("local unique include flag")),
+    None => return Err(Error::CorruptEntry("local unique include header")),
+  };
   let len_raw = value
     .get(2..4)
     .ok_or(Error::CorruptEntry("local unique include header"))?;
@@ -346,20 +436,68 @@ fn decode_local_unique_include(value: &[u8]) -> Result<(Handle, Vec<ScalarValue>
   let include_raw = value
     .get(4 + len..)
     .ok_or(Error::CorruptEntry("local unique include payload"))?;
-  let include_li = decode_value_datum_li(include_raw)?;
+  let include_li = decode_include(spec, include_raw)?;
   let handle = if common {
+    if handle_byte.is_empty() {
+      return Err(Error::CorruptEntry("empty common handle"));
+    }
     Handle::Common(handle_byte.to_vec())
   } else {
-    Handle::from_pk_tuple(handle_byte)
+    if handle_byte.len() != INDEX_INT_HANDLE_LEN || handle_byte.first() != Some(&INT_TAG) {
+      return Err(Error::CorruptEntry("local unique integer handle width"));
+    }
+    Handle::Int(decode_i64(&handle_byte[1..])?)
   };
   Ok((handle, include_li))
 }
 
 /// Whether TiKV `IndexScanExecutor` can decode every returned column.
 ///
-/// TiKV only decodes columns present in the index key. An `INCLUDE` payload
-/// lives in the value, so such an index must be read by the local `KvScan`.
+/// Callers that only hold [`IndexMeta`] cannot prove the key column wire
+/// format, so this checks every index-level fact. Use
+/// [`supports_tikv_index_pushdown_types`] when the table column types are also
+/// available.
 #[inline]
 pub fn supports_tikv_index_pushdown(meta: &IndexMeta) -> bool {
-  meta.include_col_li.is_empty()
+  meta.state.is_public()
+    && meta.include_col_li.is_empty()
+    && meta.expr_raw.is_none()
+    && meta.key_attr_li.iter().all(|attr| attr.is_default())
+}
+
+/// Whether TiKV can decode this index given the key column types.
+///
+/// Only types whose datum encoding matches the TiKV 9 `FieldType` wire format
+/// are admitted; temporal, decimal, JSON, network, wide-integer and container
+/// keys stay on the local scan path.
+pub fn supports_tikv_index_pushdown_types(meta: &IndexMeta, key_type_li: &[SqlType]) -> bool {
+  supports_tikv_index_pushdown(meta) && key_type_li.iter().all(|kind| is_tikv_index_wire(*kind))
+}
+
+/// Whether one key column type uses the TiKV index wire encoding unchanged.
+#[inline]
+pub const fn is_tikv_index_wire(kind: SqlType) -> bool {
+  matches!(
+    kind,
+    SqlType::Bool
+      | SqlType::Int1
+      | SqlType::Uint1
+      | SqlType::Int2
+      | SqlType::Uint2
+      | SqlType::Int4
+      | SqlType::Uint4
+      | SqlType::Int8
+      | SqlType::Uint8
+      | SqlType::Float4
+      | SqlType::Float8
+      | SqlType::Text
+      | SqlType::Varchar
+      | SqlType::Char
+      | SqlType::Bpchar
+      | SqlType::Name
+      | SqlType::Unknown
+      | SqlType::Bytea
+      | SqlType::Uuid
+      | SqlType::Vector
+  )
 }

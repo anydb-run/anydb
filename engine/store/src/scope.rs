@@ -6,23 +6,19 @@
 //! another tenant's scope.
 
 use anydb_base::{KeyRange, ScopeId};
-use anydb_tuple::{TABLE_PREFIX, encode_i64, encode_scope_datum, scope_index_range, scope_range};
+use anydb_catalog::SYS_SSI_EPOCH;
+use anydb_tuple::{
+  INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, encode_i64, encode_scope_datum,
+  scope_index_range, scope_range,
+};
 
-/// Reserved system table holding the per-`(table, scope)` SSI epoch rows.
-///
-/// The epoch is a version counter: every `SERIALIZABLE` predicate writer bumps
-/// it in the same transaction as its data, so a reader can assert at commit
-/// that no unseen predicate write advanced it.
-pub const SYS_SSI_EPOCH: i64 = 72;
-
-/// Record marker shared with the catalog and index layers.
-const RECORD_MARKER: [u8; 2] = *b"_r";
+use crate::error::{Error, Result};
 
 /// Appends `b't' || encode_i64(table_id) || b"_r"` to `out`.
 pub fn push_record_prefix(out: &mut Vec<u8>, phys_table_id: i64) {
   out.push(TABLE_PREFIX);
   out.extend_from_slice(&encode_i64(phys_table_id));
-  out.extend_from_slice(&RECORD_MARKER);
+  out.extend_from_slice(&RECORD_PREFIX_SEP);
 }
 
 /// Row prefix of one table or one Mode A scope.
@@ -51,7 +47,7 @@ pub fn index_scope_range(phys_table_id: i64, index_id: i64, scope_id: Option<Sco
       let mut prefix = Vec::with_capacity(19);
       prefix.push(TABLE_PREFIX);
       prefix.extend_from_slice(&encode_i64(phys_table_id));
-      prefix.extend_from_slice(b"_i");
+      prefix.extend_from_slice(&INDEX_PREFIX_SEP);
       prefix.extend_from_slice(&encode_i64(index_id));
       KeyRange::prefix_range(&prefix)
     }
@@ -70,10 +66,18 @@ pub fn ssi_epoch_key(phys_table_id: i64, scope_id: Option<ScopeId>) -> Vec<u8> {
 }
 
 /// Decodes an epoch row value, treating a missing row as generation zero.
-pub fn decode_epoch(raw: Option<&[u8]>) -> u64 {
-  raw
-    .and_then(|raw| raw.get(..8))
-    .and_then(|chunk| chunk.try_into().ok())
-    .map(u64::from_be_bytes)
-    .unwrap_or(0)
+///
+/// A non-empty payload of any width other than eight is corruption, not
+/// generation zero: silently folding it to zero would hide an epoch advance
+/// during serializable validation.
+pub fn decode_epoch(raw: Option<&[u8]>) -> Result<u64> {
+  match raw {
+    None => Ok(0),
+    Some(raw) => {
+      let chunk: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| Error::CorruptRow("SSI epoch width"))?;
+      Ok(u64::from_be_bytes(chunk))
+    }
+  }
 }

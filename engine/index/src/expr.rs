@@ -6,17 +6,23 @@
 //! zero-allocation row kernel. Text and byte-string literals live in owned
 //! arenas inside the plan; evaluation borrows them for the duration of one
 //! call and never leaks memory.
+//!
+//! Operators use an explicit stable wire code instead of a Rust enum
+//! discriminant, so a future variant insertion upstream cannot reinterpret
+//! bytes already persisted in the TiKV catalog.
 
 use core::{ops::Range, str};
 
 use anydb_base::{ColId, Datum, Oid, OwnedDatum, SqlType};
-use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, eval_row};
+use anydb_expr::{
+  BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, eval_row,
+};
 use hipstr::{LocalHipByt, LocalHipStr};
 use smallvec::SmallVec;
 
 use crate::{
   error::{Error, Result},
-  row::Row,
+  row::RowView,
 };
 
 /// Magic prefix of the serialized expression format.
@@ -73,6 +79,7 @@ pub struct ExprPlan {
   root: ExprId,
   slot_col_li: Vec<ColId>,
   param_li: Vec<OwnedDatum>,
+  policy: EvalPolicy,
 }
 
 impl ExprPlan {
@@ -92,6 +99,27 @@ impl ExprPlan {
   #[inline]
   pub const fn root(&self) -> ExprId {
     self.root
+  }
+
+  /// Columns the compiled expression actually references, deduplicated in
+  /// first-use order.
+  #[inline]
+  pub fn referenced_col_li(&self) -> &[ColId] {
+    &self.slot_col_li
+  }
+
+  /// Dialect policy attached to evaluation.
+  #[inline]
+  pub const fn policy(&self) -> EvalPolicy {
+    self.policy
+  }
+
+  /// Installs a dialect expression policy.
+  #[must_use]
+  #[inline]
+  pub const fn with_policy(mut self, policy: EvalPolicy) -> Self {
+    self.policy = policy;
+    self
   }
 
   /// Rejects a plan with out-of-range node, argument or literal indices.
@@ -114,6 +142,11 @@ impl ExprPlan {
         }
         ExprNode::Case { when_li, default } => {
           require_range(when_li, self.arg_li.len())?;
+          // `when_li` interleaves condition and result ids, so an odd count
+          // makes the evaluator read past the end of its own range.
+          if !(when_li.end - when_li.start).is_multiple_of(2) {
+            return Err(Error::InvalidSpec("CASE branch count is odd"));
+          }
           require_node(*default, self.node_li.len())?;
         }
         ExprNode::Coalesce(range) => require_range(range, self.arg_li.len())?,
@@ -134,7 +167,17 @@ impl ExprPlan {
   }
 
   /// Evaluates the plan for `row` and owns the result.
-  pub fn eval(&self, row: &Row) -> Result<OwnedDatum> {
+  pub fn eval(&self, row: &impl RowView) -> Result<OwnedDatum> {
+    self.eval_with(row, |value| Ok(value.into_owned()))
+  }
+
+  /// Evaluates the plan for `row`, passing the borrowed result to `consume`
+  /// before the evaluation arena is dropped.
+  pub fn eval_with<R>(
+    &self,
+    row: &impl RowView,
+    consume: impl FnOnce(Datum<'_>) -> Result<R>,
+  ) -> Result<R> {
     let slot_li: SmallVec<[Datum<'_>; SLOT_INLINE]> = self
       .slot_col_li
       .iter()
@@ -148,18 +191,18 @@ impl ExprPlan {
     let param_li: SmallVec<[Datum<'_>; SLOT_INLINE]> =
       self.param_li.iter().map(OwnedDatum::as_datum).collect();
     let ir = ExprIr::new(&self.node_li, &self.arg_li);
-    let ctx = EvalCtx::new(&slot_li, &param_li);
+    let ctx = EvalCtx::new(&slot_li, &param_li).with_policy(self.policy);
     let value = eval_row(&ir, self.root, &ctx)?;
-    Ok(value.into_owned())
+    consume(value)
   }
 
   /// Evaluates a `WHERE` predicate; `NULL` and `false` both exclude the row.
-  pub fn matches(&self, row: &Row) -> Result<bool> {
-    match self.eval(row)? {
-      OwnedDatum::Bool(value) => Ok(value),
-      OwnedDatum::Null => Ok(false),
+  pub fn matches(&self, row: &impl RowView) -> Result<bool> {
+    self.eval_with(row, |value| match value {
+      Datum::Bool(value) => Ok(value),
+      Datum::Null => Ok(false),
       _ => Err(Error::PredicateType),
-    }
+    })
   }
 }
 
@@ -188,20 +231,49 @@ fn require_range(range: &Range<u32>, len: usize) -> Result<()> {
   }
 }
 
+/// Remaps column slots onto the subset the expression references.
+///
+/// The caller supplies the full table column list, but evaluation must not
+/// scan it per row nor fail on a column the expression never reads. Slots are
+/// deduplicated in first-use order and the surviving `Column` nodes are
+/// rewritten in place.
+fn remap_column(node_li: &mut [ExprNode], slot_col_li: &[ColId]) -> Result<Vec<ColId>> {
+  let mut slot_map = vec![u32::MAX; slot_col_li.len()];
+  let mut used = Vec::new();
+  for node in node_li.iter_mut() {
+    let ExprNode::Column(slot) = node else {
+      continue;
+    };
+    let old = *slot as usize;
+    let target = match slot_map.get(old) {
+      Some(&mapped) if mapped != u32::MAX => mapped,
+      Some(_) => {
+        let mapped = u32::try_from(used.len()).map_err(|_| Error::IdOverflow)?;
+        slot_map[old] = mapped;
+        used.push(slot_col_li[old]);
+        mapped
+      }
+      None => return Err(Error::InvalidSpec("column slot is out of range")),
+    };
+    *slot = target;
+  }
+  Ok(used)
+}
+
 /// Compiles serialized expression bytes into an evaluation plan.
-pub fn compile_expr(bytes: &[u8], slot_col_li: Vec<ColId>) -> Result<ExprPlan> {
-  let mut r = Reader::new(bytes);
+pub fn compile_expr(raw: &[u8], slot_col_li: Vec<ColId>) -> Result<ExprPlan> {
+  let mut r = Reader::new(raw);
   if r.u16()? != EXPR_MAGIC || r.u8()? != EXPR_VERSION {
-    return Err(Error::BadExprBytes);
+    return Err(Error::BadExprRaw);
   }
   let node_n = r.u32()? as usize;
   // Every node consumes at least one tag byte.
   if node_n > r.remain() {
-    return Err(Error::BadExprBytes);
+    return Err(Error::BadExprRaw);
   }
   let arg_n = r.u32()? as usize;
   if arg_n > r.remain() / 4 {
-    return Err(Error::BadExprBytes);
+    return Err(Error::BadExprRaw);
   }
   let mut node_li = Vec::with_capacity(node_n);
   let mut param_li = Vec::new();
@@ -214,14 +286,16 @@ pub fn compile_expr(bytes: &[u8], slot_col_li: Vec<ColId>) -> Result<ExprPlan> {
   }
   let root = ExprId(r.u32()?);
   if !r.is_empty() {
-    return Err(Error::BadExprBytes);
+    return Err(Error::BadExprRaw);
   }
+  let slot_col_li = remap_column(&mut node_li, &slot_col_li)?;
   let plan = ExprPlan {
     node_li,
     arg_li,
     root,
     slot_col_li,
     param_li,
+    policy: EvalPolicy::PG,
   };
   plan.validate()?;
   Ok(plan)
@@ -356,12 +430,12 @@ impl Writer {
       }
       ExprNode::Unary { op, arg } => {
         self.u8(tag::UNARY);
-        self.u8(*op as u8);
+        self.u8(unary_code(*op));
         self.u32(arg.0);
       }
       ExprNode::Binary { op, left, right } => {
         self.u8(tag::BINARY);
-        self.u8(*op as u8);
+        self.u8(binary_code(*op));
         self.u32(left.0);
         self.u32(right.0);
       }
@@ -438,14 +512,14 @@ impl<'a> Reader<'a> {
   }
 
   fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-    let end = self.pos.checked_add(len).ok_or(Error::BadExprBytes)?;
-    let raw = self.data.get(self.pos..end).ok_or(Error::BadExprBytes)?;
+    let end = self.pos.checked_add(len).ok_or(Error::BadExprRaw)?;
+    let raw = self.data.get(self.pos..end).ok_or(Error::BadExprRaw)?;
     self.pos = end;
     Ok(raw)
   }
 
   fn u8(&mut self) -> Result<u8> {
-    self.take(1)?.first().copied().ok_or(Error::BadExprBytes)
+    self.take(1)?.first().copied().ok_or(Error::BadExprRaw)
   }
 
   fn u16(&mut self) -> Result<u16> {
@@ -523,7 +597,7 @@ impl<'a> Reader<'a> {
       tag::FLOAT8 => ExprNode::Float8(self.f64()?),
       tag::TEXT => {
         let raw = self.raw()?;
-        let text = str::from_utf8(raw).map_err(|_| Error::BadExprBytes)?;
+        let text = str::from_utf8(raw).map_err(|_| Error::BadExprRaw)?;
         let slot = param_slot(param_li.len())?;
         param_li.push(OwnedDatum::Text(LocalHipStr::from(text)));
         ExprNode::Param(slot)
@@ -546,12 +620,12 @@ impl<'a> Reader<'a> {
         ));
       }
       tag::UNARY => {
-        let op = unary_op(self.u8()?)?;
+        let op = unary_from(self.u8()?)?;
         let arg = ExprId(self.u32()?);
         ExprNode::Unary { op, arg }
       }
       tag::BINARY => {
-        let op = binary_op(self.u8()?)?;
+        let op = binary_from(self.u8()?)?;
         let left = ExprId(self.u32()?);
         let right = ExprId(self.u32()?);
         ExprNode::Binary { op, left, right }
@@ -579,23 +653,69 @@ impl<'a> Reader<'a> {
       tag::CAST => {
         let arg = ExprId(self.u32()?);
         let oid = Oid::new(self.u32()?);
-        let to = SqlType::from_oid(oid).ok_or(Error::BadExprBytes)?;
+        let to = SqlType::from_oid(oid).ok_or(Error::BadExprRaw)?;
         ExprNode::Cast { arg, to }
       }
       tag::FUNC_CALL => {
         let raw = self.raw()?;
-        let name = str::from_utf8(raw).map_err(|_| Error::BadExprBytes)?;
-        let id = FuncId::from_name(name).ok_or(Error::BadExprBytes)?;
+        let name = str::from_utf8(raw).map_err(|_| Error::BadExprRaw)?;
+        let id = FuncId::from_name(name).ok_or(Error::BadExprRaw)?;
         let arg_li = self.range()?;
         ExprNode::FuncCall { id, arg_li }
       }
-      _ => return Err(Error::BadExprBytes),
+      _ => return Err(Error::BadExprRaw),
     })
   }
 }
 
-/// Maps a raw unary operator discriminant.
-fn unary_op(raw: u8) -> Result<UnaryOp> {
+/// Stable wire code of one unary operator.
+const fn unary_code(op: UnaryOp) -> u8 {
+  match op {
+    UnaryOp::Neg => 0,
+    UnaryOp::Not => 1,
+    UnaryOp::BitNot => 2,
+    UnaryOp::Abs => 3,
+    UnaryOp::IsNull => 4,
+    UnaryOp::IsNotNull => 5,
+    UnaryOp::IsTrue => 6,
+    UnaryOp::IsFalse => 7,
+    UnaryOp::IsUnknown => 8,
+  }
+}
+
+/// Stable wire code of one binary operator.
+///
+/// The codes are part of the persisted `expr_raw`/`pred_raw` format and must
+/// never be derived from an enum discriminant.
+const fn binary_code(op: BinaryOp) -> u8 {
+  match op {
+    BinaryOp::Add => 0,
+    BinaryOp::Sub => 1,
+    BinaryOp::Mul => 2,
+    BinaryOp::Div => 3,
+    BinaryOp::Mod => 4,
+    BinaryOp::BitAnd => 5,
+    BinaryOp::BitOr => 6,
+    BinaryOp::BitXor => 7,
+    BinaryOp::Shl => 8,
+    BinaryOp::Shr => 9,
+    BinaryOp::Concat => 10,
+    BinaryOp::Eq => 11,
+    BinaryOp::Ne => 12,
+    BinaryOp::Lt => 13,
+    BinaryOp::Le => 14,
+    BinaryOp::Gt => 15,
+    BinaryOp::Ge => 16,
+    BinaryOp::Like => 17,
+    BinaryOp::LikeInsensitive => 18,
+    BinaryOp::SimilarTo => 19,
+    BinaryOp::RegexMatch => 20,
+    BinaryOp::RegexMatchInsensitive => 21,
+  }
+}
+
+/// Decodes a stable unary operator code.
+fn unary_from(raw: u8) -> Result<UnaryOp> {
   Ok(match raw {
     0 => UnaryOp::Neg,
     1 => UnaryOp::Not,
@@ -606,12 +726,12 @@ fn unary_op(raw: u8) -> Result<UnaryOp> {
     6 => UnaryOp::IsTrue,
     7 => UnaryOp::IsFalse,
     8 => UnaryOp::IsUnknown,
-    _ => return Err(Error::BadExprBytes),
+    _ => return Err(Error::BadExprRaw),
   })
 }
 
-/// Maps a raw binary operator discriminant.
-fn binary_op(raw: u8) -> Result<BinaryOp> {
+/// Decodes a stable binary operator code.
+fn binary_from(raw: u8) -> Result<BinaryOp> {
   Ok(match raw {
     0 => BinaryOp::Add,
     1 => BinaryOp::Sub,
@@ -632,8 +752,9 @@ fn binary_op(raw: u8) -> Result<BinaryOp> {
     16 => BinaryOp::Ge,
     17 => BinaryOp::Like,
     18 => BinaryOp::LikeInsensitive,
-    19 => BinaryOp::RegexMatch,
-    20 => BinaryOp::RegexMatchInsensitive,
-    _ => return Err(Error::BadExprBytes),
+    19 => BinaryOp::SimilarTo,
+    20 => BinaryOp::RegexMatch,
+    21 => BinaryOp::RegexMatchInsensitive,
+    _ => return Err(Error::BadExprRaw),
   })
 }
