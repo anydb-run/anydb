@@ -24,7 +24,8 @@ use anydb_exec::{
   eval_plugin_srf,
 };
 use anydb_expr::{BinaryOp, ColumnHint, EvalEffect, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
-use anydb_fts::fts::{
+use anydb_fts::{GinStore, TiKvGinStore};
+use anydb_fts_core::{
   TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsquery, websearch_to_tsquery,
 };
 use anydb_gen::{
@@ -237,7 +238,16 @@ pub(crate) async fn execute_query_plan_rc(
       .await?;
       cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
     }
-    let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, sys_host.clone(), cte_state)?;
+    let gin = {
+      let plan_ref = PlanIr::as_ref(&plan_rc);
+      if plan_has_tsvector_match(&plan_ref) {
+        Box::pin(build_gin_pushdown(ctx, &plan_ref, &param_li)).await
+      } else {
+        GinPushdown::default()
+      }
+    };
+    let mut exec =
+      compile_plan_rc_with_spi(ctx, plan_rc, &param_li, sys_host.clone(), cte_state, gin)?;
     let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
       .with_abort(ctx.abort.clone())
       .with_effect(Rc::clone(&ctx.effect));
@@ -383,16 +393,11 @@ fn compile_plan_rc_with_spi(
   param_li: &[OwnedDatum],
   sys_host: Option<Rc<PgHost>>,
   cte_state: CteStateMap,
+  gin: GinPushdown,
 ) -> PgResult<PhysExec> {
   check_billing_privilege(&plan_rc, ctx.auth)?;
   // A covering GIN index answers its expression predicate exactly, so drop
   // that conjunct from the residual filter before compilation.
-  let plan_ref = PlanIr::as_ref(&plan_rc);
-  let gin = if plan_has_tsvector_match(&plan_ref) {
-    build_gin_pushdown(ctx, &plan_ref, param_li)
-  } else {
-    GinPushdown::default()
-  };
   let plan_rc = if gin.cover_li.is_empty() {
     plan_rc
   } else {
@@ -448,7 +453,7 @@ fn plan_has_tsvector_match(plan: &PlanRef<'_>) -> bool {
 }
 
 /// Collects exact GIN index answers plus the predicates they fully cover.
-fn build_gin_pushdown(
+async fn build_gin_pushdown(
   ctx: &BridgeCtx<'_>,
   plan: &PlanRef<'_>,
   param_li: &[OwnedDatum],
@@ -477,6 +482,10 @@ fn build_gin_pushdown(
   };
   let eval_slot = eval_slot_val(param_li);
   let tier2 = &ctx.engine.tier2;
+  // The index is read from the caller's snapshot, so the search binds directly
+  // to the open transaction instead of a process-local copy.
+  let mut txn = ctx.txn.lock().await;
+  let mut store = TiKvGinStore::new(&mut txn);
   let mut cand_map: HashMap<PlanId, Vec<Handle>> = HashMap::default();
   let mut cover_li: Vec<(PlanId, ExprId)> = Vec::new();
   for (idx, node) in plan.node_li.iter().enumerate() {
@@ -500,12 +509,15 @@ fn build_gin_pushdown(
       continue;
     };
     let Some(cand) = extract_gin_handle_li(
+      &mut store,
       plan,
       scan_id,
       &pred_li,
       meta,
       (&scan_proj, tier2, &eval_slot),
-    ) else {
+    )
+    .await
+    else {
       continue;
     };
     cand_map.insert(scan_id, cand.handle_li);
@@ -1992,7 +2004,8 @@ struct GinCandidate {
 }
 
 /// Extracts candidate row handles from any `tsvector @@ tsquery` predicate matching a GIN index.
-fn extract_gin_handle_li(
+async fn extract_gin_handle_li(
+  store: &mut impl GinStore,
   plan: &PlanRef<'_>,
   scan_id: PlanId,
   pred_li: &[(PlanId, ExprId)],
@@ -2034,8 +2047,9 @@ fn extract_gin_handle_li(
           let Some(query) = extract_ts_query(plan, *query_expr, eval_slot) else {
             continue;
           };
-          if let Some(Ok(handle_li)) =
-            tier2.gin_search_cfg(table.table_id.get(), col_id, req_cfg, &query)
+          if let Some(Ok(handle_li)) = tier2
+            .gin_search_cfg(store, table.table_id.get(), col_id, req_cfg, &query)
+            .await
           {
             // A stored `tsvector` column has no known build config and a
             // row-security scan must keep its predicate, so both stay as

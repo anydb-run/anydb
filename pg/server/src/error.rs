@@ -7,7 +7,8 @@
 use core::result::Result as StdResult;
 
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD,
+  PgDiag, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_PASSWORD, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
   SQLSTATE_PROTOCOL_VIOLATION,
 };
 use anydb_pg_net::Error as NetError;
@@ -43,6 +44,47 @@ pub enum Error {
   /// The session state machine reached an inconsistent state.
   #[error("{0}")]
   State(&'static str),
+  /// A durable `SYS_NOTIFY_LOG` row does not follow its layout.
+  #[error("corrupt notification row: {0}")]
+  CorruptRow(&'static str),
+  /// A `NOTIFY` payload exceeds the PostgreSQL limit.
+  #[error("NOTIFY payload is {len} bytes, the maximum is {max}")]
+  PayloadTooLong {
+    /// Observed payload length.
+    len: usize,
+    /// Maximum accepted length.
+    max: usize,
+  },
+  /// A `LISTEN`/`NOTIFY` channel name exceeds the PostgreSQL limit or is empty.
+  #[error("invalid notification channel {name:?}")]
+  InvalidChannel {
+    /// Rejected channel name.
+    name: Box<str>,
+  },
+  /// A channel or payload contains an embedded NUL byte.
+  #[error("notification {field} contains a NUL byte")]
+  EmbeddedNul {
+    /// Offending field name.
+    field: &'static str,
+  },
+  /// A savepoint name does not exist in the notification overlay.
+  #[error("notification savepoint does not exist")]
+  MissingSavepoint,
+  /// The savepoint stack already reached its depth limit.
+  #[error("notification savepoint depth limit reached")]
+  SavepointDepth,
+  /// The cross-core wake matrix rejected a core index.
+  #[error(transparent)]
+  Mesh(#[from] hio_mesh::MeshError),
+  /// The reactor wake handle failed.
+  #[error("worker reactor wake failed")]
+  Wake,
+  /// The durable notification log rejected a transaction operation.
+  #[error(transparent)]
+  Store(#[from] anydb_store::Error),
+  /// The ordered CDC subscription failed.
+  #[error(transparent)]
+  Cdc(#[from] anydb_cdc::Error),
 }
 
 impl Error {
@@ -58,6 +100,18 @@ impl Error {
       Self::Scram(_) => PgDiag::new(SQLSTATE_INVALID_PASSWORD, "password authentication failed"),
       Self::Buf(err) => PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, err.to_string()),
       Self::Io(err) => PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, err.to_string()),
+      Self::CorruptRow(_) => PgDiag::new(SQLSTATE_INTERNAL_ERROR, self.to_string()),
+      Self::PayloadTooLong { .. } | Self::SavepointDepth => {
+        PgDiag::new(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, self.to_string())
+      }
+      Self::InvalidChannel { .. } | Self::EmbeddedNul { .. } => {
+        PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, self.to_string())
+      }
+      Self::Store(err) => PgDiag::new(err.sqlstate(), err.to_string()),
+      Self::MissingSavepoint => PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, self.to_string()),
+      Self::Mesh(_) | Self::Wake | Self::Cdc(_) => {
+        PgDiag::new(SQLSTATE_INTERNAL_ERROR, self.to_string())
+      }
       Self::Startup(message) | Self::Login(message) | Self::State(message) => {
         let code = if matches!(self, Self::Startup(_) | Self::Login(_)) {
           SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION

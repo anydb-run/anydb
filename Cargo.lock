@@ -102,6 +102,7 @@ dependencies = [
  "anydb_pg_net",
  "anydb_pg_proto",
  "anydb_pg_repl",
+ "anydb_pg_server",
  "anydb_pg_spi",
  "anydb_plan",
  "anydb_plpgsql",
@@ -262,7 +263,6 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_exec",
- "anydb_fts",
  "anydb_kv",
  "anydb_net",
  "anydb_parser",
@@ -403,20 +403,13 @@ dependencies = [
 name = "anydb_fts"
 version = "0.1.0"
 dependencies = [
+ "anydb_autoid",
  "anydb_base",
- "anydb_catalog",
  "anydb_fts_core",
  "anydb_index",
  "anydb_store",
- "anydb_tuple",
- "ctor",
  "hio",
- "hio_mesh",
- "hio_mock",
- "hipstr",
- "ihash",
  "log",
- "log_init",
  "roaring",
  "thiserror 2.0.21",
 ]
@@ -610,6 +603,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "phf",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -714,17 +708,22 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
+ "anydb_cdc",
  "anydb_engine_spi",
+ "anydb_kv",
  "anydb_net",
  "anydb_parser",
  "anydb_pg_err",
  "anydb_pg_net",
  "anydb_pg_proto",
  "anydb_pg_spi",
+ "anydb_store",
+ "anydb_tuple",
  "ctor",
  "fastrand",
  "hio",
  "hio_buf",
+ "hio_mesh",
  "hio_mock",
  "hio_tls",
  "hipstr",

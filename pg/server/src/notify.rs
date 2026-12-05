@@ -7,27 +7,33 @@
 //! `t{10}_r{tenant || db || bucket || start_ts || seq}` inside the caller's
 //! transaction, so a rollback leaves no row behind.
 //!
-//! [`NotifyHub`] subscribes from the `now_tso` passed at construction and never
-//! replays older history. It fans committed events out through
-//! `hio_mesh::WakeMatrix`/`CoreWakeGate`, and each session buffers the
-//! `NotificationResponse ('A')` frame until the next `ReadyForQuery('I')`
-//! boundary, so a frame never splits a `DataRow` stream.
+//! [`NotifyHub`] does not poll the log by `start_ts`. It consumes the ordered
+//! `engine/cdc` change stream, which releases committed rows in `commit_ts`
+//! order with a resolved watermark. A transaction that starts early but
+//! commits late is therefore delivered exactly once, and no node rescans the
+//! log. The hub is node-wide and keyed by `(tenant, database, channel)`; each
+//! session buffers its `NotificationResponse ('A')` frame until the next
+//! `ReadyForQuery('I')` boundary, so a frame never splits a `DataRow` stream.
 
-use core::{mem::take, ops::Bound, str::from_utf8};
-use std::collections::BTreeMap;
+use core::{future::Future, mem::take, str::from_utf8};
+use std::rc::Rc;
 
-use anydb_base::{DatabaseId, KeyBound, KeyRange, TSO_LOGICAL_BITS, TenantId, strinc};
+use anydb_base::{DatabaseId, KeyBound, KeyRange, TSO_LOGICAL_BITS, TenantId, Tso, strinc};
 use anydb_catalog::SYS_NOTIFY_LOG;
+use anydb_cdc::{CdcChangeBatch, CdcPipeline};
+use anydb_engine_spi::ChangeOp;
+use anydb_kv::CdcSource;
 use anydb_store::SqlTxn;
-use anydb_tuple::{PREFIX_LEN, TABLE_PREFIX, encode_i64};
+use anydb_tuple::{PREFIX_LEN, SIGN_MARK, TABLE_PREFIX};
 use hio::RemoteWake;
 use hio_mesh::WakeMatrix;
+use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::{
-  KvPair,
-  error::{Error, Result},
-};
+use crate::{Error, Result};
+
+/// One owned key/value pair of a notification-log scan.
+pub type KvPair = (Vec<u8>, Vec<u8>);
 
 /// Maximum accepted `NOTIFY` payload length.
 pub const NOTIFY_PAYLOAD_MAX: usize = 8_000;
@@ -37,14 +43,16 @@ pub const NOTIFY_CHANNEL_MAX: usize = 63;
 pub const NOTIFY_BUCKET_MS: u64 = 60_000;
 /// Wire tag of a `NotificationResponse` message.
 pub const NOTIFICATION_RESPONSE_TAG: u8 = b'A';
+/// Maximum rows fetched by one notification-log scan page.
+pub const NOTIFY_SCAN_PAGE: u32 = 512;
 
 /// One channel and payload pair.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Notification {
   /// Channel name.
-  channel: Box<str>,
+  channel: LocalHipStr<'static>,
   /// Payload text.
-  payload: Box<str>,
+  payload: LocalHipStr<'static>,
 }
 
 impl Notification {
@@ -66,21 +74,21 @@ impl Notification {
       return Err(Error::EmbeddedNul { field: "payload" });
     }
     Ok(Self {
-      channel: channel.into(),
-      payload: payload.into(),
+      channel: LocalHipStr::from(channel),
+      payload: LocalHipStr::from(payload),
     })
   }
 
   /// Channel name.
   #[inline]
   pub fn channel(&self) -> &str {
-    &self.channel
+    self.channel.as_str()
   }
 
   /// Payload text.
   #[inline]
   pub fn payload(&self) -> &str {
-    &self.payload
+    self.payload.as_str()
   }
 
   /// Validates one channel name.
@@ -168,9 +176,10 @@ impl NotifyBuffer {
 
   /// Stages an already validated notification, deduplicating per transaction.
   pub fn notify_one(&mut self, notification: Notification) -> Result<bool> {
-    if !self.seen.insert(notification.clone()) {
+    if self.seen.contains(&notification) {
       return Ok(false);
     }
+    self.seen.insert(notification.clone());
     self.entry_li.push(NotifyEntry {
       depth: self.depth,
       notification,
@@ -208,19 +217,22 @@ impl NotifyBuffer {
   /// Rolls back to a savepoint, discarding notifications staged inside it.
   ///
   /// Returns the number of discarded notifications. The named savepoint stays
-  /// open, so a second `ROLLBACK TO` remains valid.
+  /// open. Only the discarded entries leave the deduplication set, so the cost
+  /// is proportional to the rolled-back work.
   pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<usize> {
     let depth = self.find_savepoint(name)?;
-    let before = self.entry_li.len();
-    self.entry_li.retain(|entry| entry.depth < depth);
-    self.savepoint_li.retain(|item| item.depth <= depth);
-    self.seen = self
+    let discarded_from = self
       .entry_li
       .iter()
-      .map(|entry| entry.notification.clone())
-      .collect();
+      .position(|entry| entry.depth >= depth)
+      .unwrap_or(self.entry_li.len());
+    let discarded_li = self.entry_li.split_off(discarded_from);
+    for entry in &discarded_li {
+      self.seen.remove(&entry.notification);
+    }
+    self.savepoint_li.retain(|item| item.depth <= depth);
     self.depth = depth;
-    Ok(before - self.entry_li.len())
+    Ok(discarded_li.len())
   }
 
   /// Discards every staged notification.
@@ -265,18 +277,28 @@ pub const fn notify_bucket(tso: u64) -> u64 {
   tso_physical_ms(tso) / NOTIFY_BUCKET_MS
 }
 
-/// Shared `t{10}_r` prefix of the notification log.
-fn notify_code_prefix() -> Vec<u8> {
-  let mut out = Vec::with_capacity(PREFIX_LEN);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(SYS_NOTIFY_LOG));
-  out.extend_from_slice(b"_r");
+/// Compile-time `t{10}_r` prefix of the notification log.
+const fn notify_code_prefix() -> [u8; PREFIX_LEN] {
+  let raw = ((SYS_NOTIFY_LOG as u64) ^ SIGN_MARK).to_be_bytes();
+  let mut out = [0_u8; PREFIX_LEN];
+  out[0] = TABLE_PREFIX;
+  let mut idx = 0;
+  while idx < raw.len() {
+    out[1 + idx] = raw[idx];
+    idx += 1;
+  }
+  out[1 + raw.len()] = b'_';
+  out[2 + raw.len()] = b'r';
   out
 }
 
+/// Shared `t{10}_r` prefix of the notification log.
+const NOTIFY_CODE_PREFIX: [u8; PREFIX_LEN] = notify_code_prefix();
+
 /// Prefix covering one `(tenant, database)` notification log.
 pub fn notify_db_prefix(tenant: TenantId, db: DatabaseId) -> Vec<u8> {
-  let mut out = notify_code_prefix();
+  let mut out = Vec::with_capacity(PREFIX_LEN + 16);
+  out.extend_from_slice(&NOTIFY_CODE_PREFIX);
   out.extend_from_slice(&tenant.get().to_be_bytes());
   out.extend_from_slice(&db.get().to_be_bytes());
   out
@@ -284,7 +306,10 @@ pub fn notify_db_prefix(tenant: TenantId, db: DatabaseId) -> Vec<u8> {
 
 /// Prefix covering one time bucket of one `(tenant, database)` log.
 pub fn notify_bucket_prefix(tenant: TenantId, db: DatabaseId, bucket: u64) -> Vec<u8> {
-  let mut out = notify_db_prefix(tenant, db);
+  let mut out = Vec::with_capacity(PREFIX_LEN + 24);
+  out.extend_from_slice(&NOTIFY_CODE_PREFIX);
+  out.extend_from_slice(&tenant.get().to_be_bytes());
+  out.extend_from_slice(&db.get().to_be_bytes());
   out.extend_from_slice(&bucket.to_be_bytes());
   out
 }
@@ -305,7 +330,7 @@ pub fn notify_gc_range(tenant: TenantId, db: DatabaseId, bucket: u64) -> KeyRang
 }
 
 /// Scan bounds for events committed at or after `since_ts`.
-pub fn notify_scan_bounds(tenant: TenantId, db: DatabaseId, since_ts: u64) -> (Vec<u8>, Vec<u8>) {
+pub fn notify_scan_bound(tenant: TenantId, db: DatabaseId, since_ts: u64) -> (Vec<u8>, Vec<u8>) {
   let mut begin = notify_bucket_prefix(tenant, db, notify_bucket(since_ts));
   begin.extend_from_slice(&since_ts.to_be_bytes());
   let db_prefix = notify_db_prefix(tenant, db);
@@ -330,7 +355,7 @@ pub struct NotifyLogKey {
 
 /// Parses one durable notification key.
 pub fn parse_notify_log_key(key: &[u8]) -> Option<NotifyLogKey> {
-  let raw = key.strip_prefix(notify_code_prefix().as_slice())?;
+  let raw = key.strip_prefix(NOTIFY_CODE_PREFIX.as_slice())?;
   if raw.len() != 5 * 8 {
     return None;
   }
@@ -343,19 +368,28 @@ pub fn parse_notify_log_key(key: &[u8]) -> Option<NotifyLogKey> {
   })
 }
 
-/// Encodes one notification value.
-pub fn encode_notification(notification: &Notification) -> Vec<u8> {
+/// Encodes one notification value with the notifying backend PID.
+pub fn encode_notification(sender_pid: u32, notification: &Notification) -> Vec<u8> {
   let channel_len = u32::try_from(notification.channel().len()).unwrap_or(u32::MAX);
-  let mut out = Vec::with_capacity(4 + notification.channel().len() + notification.payload().len());
+  let mut out = Vec::with_capacity(8 + notification.channel().len() + notification.payload().len());
+  out.extend_from_slice(&sender_pid.to_be_bytes());
   out.extend_from_slice(&channel_len.to_be_bytes());
   out.extend_from_slice(notification.channel().as_bytes());
   out.extend_from_slice(notification.payload().as_bytes());
   out
 }
 
-/// Decodes one notification value.
-pub fn decode_notification(raw: &[u8]) -> Result<Notification> {
-  let (len_raw, tail) = raw
+/// Decodes one notification value and its notifying backend PID.
+pub fn decode_notification(raw: &[u8]) -> Result<(u32, Notification)> {
+  let (pid_raw, tail) = raw
+    .split_at_checked(4)
+    .ok_or(Error::CorruptRow("notification value header"))?;
+  let sender_pid = u32::from_be_bytes(
+    pid_raw
+      .try_into()
+      .map_err(|_| Error::CorruptRow("notification sender pid"))?,
+  );
+  let (len_raw, tail) = tail
     .split_at_checked(4)
     .ok_or(Error::CorruptRow("notification value header"))?;
   let channel_len = u32::from_be_bytes(
@@ -368,7 +402,7 @@ pub fn decode_notification(raw: &[u8]) -> Result<Notification> {
     .ok_or(Error::CorruptRow("notification channel body"))?;
   let channel = from_utf8(channel).map_err(|_| Error::CorruptRow("channel text"))?;
   let payload = from_utf8(payload).map_err(|_| Error::CorruptRow("payload text"))?;
-  Notification::new(channel, payload)
+  Ok((sender_pid, Notification::new(channel, payload)?))
 }
 
 /// Reads one big-endian `u64`.
@@ -389,13 +423,30 @@ impl NotifyLogWrite for SqlTxn {
   }
 }
 
-/// Scannable durable notification log.
-pub trait NotifyLogStore: NotifyLogWrite {
-  /// Scans the half-open range `[begin, end)`.
-  fn scan(&mut self, begin: &[u8], end: &[u8]) -> Result<Vec<KvPair>>;
+/// Asynchronous scannable durable notification log.
+pub trait NotifyLogStore {
+  /// Scans at most `limit` rows of the half-open range `[begin, end)`.
+  fn scan(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+  ) -> impl Future<Output = Result<Vec<KvPair>>>;
 
   /// Removes one row.
-  fn delete(&mut self, key: &[u8]) -> Result<()>;
+  fn delete(&mut self, key: &[u8]) -> impl Future<Output = Result<()>>;
+}
+
+impl NotifyLogStore for SqlTxn {
+  async fn scan(&mut self, begin: &[u8], end: &[u8], limit: u32) -> Result<Vec<KvPair>> {
+    SqlTxn::scan(self, begin, end, limit)
+      .await
+      .map_err(Error::from)
+  }
+
+  async fn delete(&mut self, key: &[u8]) -> Result<()> {
+    SqlTxn::delete(self, key).map_err(Error::from)
+  }
 }
 
 /// Rows appended by one transaction commit.
@@ -411,12 +462,15 @@ pub struct CommittedNotify {
 ///
 /// The writes share the business mutation overlay of `txn`, so the caller's
 /// `COMMIT` makes them durable atomically and its `ROLLBACK` discards them.
+/// The notifying backend PID is persisted so every receiving node reports the
+/// sender, not the listener itself.
 pub fn stage_commit<W: NotifyLogWrite>(
   txn: &mut W,
   tenant: TenantId,
   db: DatabaseId,
   start_ts: u64,
-  notification_li: &[Notification],
+  sender_pid: u32,
+  notification_li: &[&Notification],
 ) -> Result<CommittedNotify> {
   let mut out = CommittedNotify {
     key_li: Vec::with_capacity(notification_li.len()),
@@ -425,96 +479,40 @@ pub fn stage_commit<W: NotifyLogWrite>(
   for (seq, notification) in notification_li.iter().enumerate() {
     let seq = u64::try_from(seq).unwrap_or(u64::MAX);
     let key = notify_log_key(tenant, db, start_ts, seq);
-    let value = encode_notification(notification);
+    let value = encode_notification(sender_pid, notification);
     txn.put(&key, &value)?;
     out.key_li.push(key);
   }
   Ok(out)
 }
 
-/// Commits the buffer into a transaction and clears it.
+/// Commits the buffer into a transaction and clears it only after success.
 pub fn commit_buffer<W: NotifyLogWrite>(
   buffer: &mut NotifyBuffer,
   txn: &mut W,
   tenant: TenantId,
   db: DatabaseId,
   start_ts: u64,
+  sender_pid: u32,
 ) -> Result<CommittedNotify> {
-  let notification_li = buffer.commit();
-  stage_commit(txn, tenant, db, start_ts, &notification_li)
-}
-
-/// Ordered in-memory durable notification log.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct MemNotifyLog {
-  /// Keyed rows.
-  map: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
-impl MemNotifyLog {
-  /// Creates an empty log.
-  #[inline]
-  pub fn new() -> Self {
-    Self {
-      map: BTreeMap::new(),
-    }
-  }
-
-  /// Number of stored rows.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.map.len()
-  }
-
-  /// Whether the log is empty.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.map.is_empty()
-  }
-
-  /// Clears every row.
-  #[inline]
-  pub fn clear(&mut self) {
-    self.map.clear();
-  }
-}
-
-impl NotifyLogWrite for MemNotifyLog {
-  fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-    self.map.insert(key.to_vec(), value.to_vec());
-    Ok(())
-  }
-}
-
-impl NotifyLogStore for MemNotifyLog {
-  fn scan(&mut self, begin: &[u8], end: &[u8]) -> Result<Vec<KvPair>> {
-    let range = if end.is_empty() {
-      self
-        .map
-        .range::<[u8], _>((Bound::Included(begin), Bound::Unbounded))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-    } else {
-      self
-        .map
-        .range::<[u8], _>((Bound::Included(begin), Bound::Excluded(end)))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-    };
-    Ok(range)
-  }
-
-  fn delete(&mut self, key: &[u8]) -> Result<()> {
-    self.map.remove(key);
-    Ok(())
-  }
+  let notification_li: Vec<&Notification> = buffer
+    .entry_li
+    .iter()
+    .map(|entry| &entry.notification)
+    .collect();
+  let out = stage_commit(txn, tenant, db, start_ts, sender_pid, &notification_li)?;
+  buffer.commit();
+  Ok(out)
 }
 
 /// Garbage-collects whole time buckets strictly below `cutoff_bucket`.
 ///
-/// The range begins at the `(tenant, database)` prefix, so the pass can never
-/// delete another database's notifications.
-pub fn gc_before_bucket(
+/// The caller derives `cutoff_bucket` from PD `SafePointV2` or the minimum
+/// active `start_ts`, so a bucket is deleted only after every transaction that
+/// could still commit into it became visible. The range begins at the
+/// `(tenant, database)` prefix, so the pass can never delete another database's
+/// notifications.
+pub async fn gc_before_bucket(
   store: &mut impl NotifyLogStore,
   tenant: TenantId,
   db: DatabaseId,
@@ -523,22 +521,35 @@ pub fn gc_before_bucket(
   let range = notify_gc_range(tenant, db, cutoff_bucket);
   let begin = range.begin.as_key().unwrap_or(&[]).to_vec();
   let end = range.end.as_key().unwrap_or(&[]).to_vec();
-  let pair_li = store.scan(&begin, &end)?;
-  let cnt = pair_li.len();
-  for (key, _) in pair_li {
-    store.delete(&key)?;
+  let mut cnt = 0;
+  let mut cursor = begin;
+  loop {
+    if !end.is_empty() && cursor >= end {
+      break;
+    }
+    let page = store.scan(&cursor, &end, NOTIFY_SCAN_PAGE).await?;
+    let Some((last_key, _)) = page.last() else {
+      break;
+    };
+    let mut next = last_key.clone();
+    next.push(0);
+    cursor = next;
+    cnt += page.len();
+    for (key, _) in page {
+      store.delete(&key).await?;
+    }
   }
   Ok(cnt)
 }
 
 /// Garbage-collects notifications whose transaction started before `cutoff_ts`.
-pub fn gc_before_ts(
+pub async fn gc_before_ts(
   store: &mut impl NotifyLogStore,
   tenant: TenantId,
   db: DatabaseId,
   cutoff_ts: u64,
 ) -> Result<usize> {
-  gc_before_bucket(store, tenant, db, notify_bucket(cutoff_ts))
+  gc_before_bucket(store, tenant, db, notify_bucket(cutoff_ts)).await
 }
 
 /// One `NotificationResponse ('A')` wire frame.
@@ -551,10 +562,13 @@ pub struct NotificationFrame {
 }
 
 impl NotificationFrame {
-  /// Builds one frame.
+  /// Builds one frame from the notifying sender's backend PID.
   #[inline]
-  pub fn new(pid: u32, notification: Notification) -> Self {
-    Self { pid, notification }
+  pub fn new(sender_pid: u32, notification: Notification) -> Self {
+    Self {
+      pid: sender_pid,
+      notification,
+    }
   }
 
   /// Channel and payload of the frame.
@@ -665,18 +679,12 @@ impl SessionNotifyQueue {
   }
 
   /// Drains buffered frames without waiting for a protocol boundary.
-  ///
-  /// The infra core uses this to hand frames to the worker that owns the
-  /// session; only that worker calls [`Self::ready_for_query`] on its queue.
   #[inline]
   pub fn drain_pending(&mut self) -> Vec<NotificationFrame> {
     take(&mut self.pending)
   }
 
   /// Emits buffered frames strictly at `ReadyForQuery('I')`.
-  ///
-  /// A `T` or `E` boundary keeps the frames queued, so the client always sees
-  /// them between complete commands.
   pub fn ready_for_query(&mut self, tag: ReadyTag) -> Vec<NotificationFrame> {
     self.in_result_set = false;
     self.ready_cnt = self.ready_cnt.saturating_add(1);
@@ -692,6 +700,25 @@ impl SessionNotifyQueue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub u64);
 
+/// One `(tenant, database, channel)` subscription key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NotifyKey {
+  tenant: TenantId,
+  db: DatabaseId,
+  channel: LocalHipStr<'static>,
+}
+
+/// State owned by one subscribed session.
+#[derive(Debug, Default)]
+struct SessionEntry {
+  /// Worker core owning the session.
+  core: usize,
+  /// Frames waiting for the idle boundary.
+  queue: SessionNotifyQueue,
+  /// Channels this session listens on.
+  sub_li: HashSet<NotifyKey>,
+}
+
 /// Fan-out statistics of one poll.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollReport {
@@ -701,86 +728,40 @@ pub struct PollReport {
   pub delivered: usize,
   /// Worker cores woken after their queues were filled.
   pub woken_core_li: Vec<usize>,
+  /// CDC watermark through which every committed transaction was delivered.
+  pub resolved_ts: Tso,
 }
 
-/// Cross-core notification fan-out hub.
+/// Node-wide cross-core notification fan-out hub.
+///
+/// One hub serves every tenant and database of a node; the wake matrix is
+/// shared through `Rc` instead of being owned per subscription.
 pub struct NotifyHub<W: RemoteWake> {
-  /// Tenant of the subscribed database.
-  tenant: TenantId,
-  /// Database of the subscribed log.
-  db: DatabaseId,
-  /// Startup watermark; older history is never replayed.
-  since_ts: u64,
-  /// Durable keys already delivered by [`Self::poll`].
-  ///
-  /// A key-order watermark is unsafe: a transaction that starts earlier can
-  /// commit later, so its key sorts before one already consumed. The hub
-  /// therefore rescans from [`Self::since_ts`] and deduplicates by key.
-  /// [`Self::advance_since_ts`] prunes entries behind a safe commit horizon,
-  /// so the set stays bounded under a long-running subscription.
-  delivered_key: HashSet<Vec<u8>>,
   /// Worker wake matrix.
-  wake: WakeMatrix<W>,
+  wake: Rc<WakeMatrix<W>>,
   /// Channel subscribers.
-  sub_li: HashMap<Box<str>, Vec<SessionId>>,
-  /// Per-session frame queues.
-  session_li: HashMap<SessionId, SessionNotifyQueue>,
-  /// Worker core owning each session.
-  core_of: HashMap<SessionId, usize>,
-  /// Backend process id reported in each frame.
-  pid_of: HashMap<SessionId, u32>,
+  sub_li: HashMap<NotifyKey, HashSet<SessionId>>,
+  /// Per-session state.
+  session_li: HashMap<SessionId, SessionEntry>,
+  /// Sessions that received a frame per core, for an O(dirty) drain.
+  core_dirty: HashMap<usize, HashSet<SessionId>>,
 }
 
 impl<W: RemoteWake> NotifyHub<W> {
-  /// Builds a hub that subscribes strictly from `now_tso`.
-  ///
-  /// Pass the PD `now_tso()` captured at startup: [`Self::poll`] begins at
-  /// that timestamp, so pre-startup history is never replayed to a client.
-  pub fn new(tenant: TenantId, db: DatabaseId, now_tso: u64, wake: WakeMatrix<W>) -> Self {
+  /// Builds an empty node-wide hub over one shared wake matrix.
+  pub fn new(wake: Rc<WakeMatrix<W>>) -> Self {
     Self {
-      tenant,
-      db,
-      since_ts: now_tso,
-      delivered_key: HashSet::new(),
       wake,
       sub_li: HashMap::new(),
       session_li: HashMap::new(),
-      core_of: HashMap::new(),
-      pid_of: HashMap::new(),
+      core_dirty: HashMap::new(),
     }
   }
 
-  /// Startup subscription timestamp.
+  /// Number of live sessions.
   #[inline]
-  pub const fn since_ts(&self) -> u64 {
-    self.since_ts
-  }
-
-  /// Number of durable keys remembered for deduplication.
-  #[inline]
-  pub fn delivered_cnt(&self) -> usize {
-    self.delivered_key.len()
-  }
-
-  /// Advances the replay watermark to `safe_ts` and prunes unreachable keys.
-  ///
-  /// The caller asserts that every notification below `safe_ts` was already
-  /// consumed by [`Self::poll`] or removed by GC. A garbage-collection safe
-  /// commit horizon then guarantees that no transaction starting below
-  /// `safe_ts` can become visible. Such keys sort before the new
-  /// [`Self::since_ts`] scan bound, so [`Self::poll`] can never see them again
-  /// and the delivered-key set drops them. Keys without a decodable `start_ts`
-  /// never deliver a frame and are dropped as well.
-  ///
-  /// Returns the number of pruned keys. The watermark never moves backwards.
-  pub fn advance_since_ts(&mut self, safe_ts: u64) -> usize {
-    self.since_ts = self.since_ts.max(safe_ts);
-    let since_ts = self.since_ts;
-    let before = self.delivered_key.len();
-    self
-      .delivered_key
-      .retain(|key| parse_notify_log_key(key).is_some_and(|parsed| parsed.start_ts >= since_ts));
-    before - self.delivered_key.len()
+  pub fn session_cnt(&self) -> usize {
+    self.session_li.len()
   }
 
   /// Subscribes one session to `channel` on `core`.
@@ -788,95 +769,157 @@ impl<W: RemoteWake> NotifyHub<W> {
     &mut self,
     session: SessionId,
     core: usize,
-    pid: u32,
+    tenant: TenantId,
+    db: DatabaseId,
     channel: &str,
   ) -> Result<()> {
     Notification::validate_channel(channel)?;
     // Reject a core the matrix cannot address before recording the session.
     self.wake.gate(core)?;
-    let subscriber_li = self.sub_li.entry(channel.into()).or_default();
-    if !subscriber_li.contains(&session) {
-      subscriber_li.push(session);
+    let key = NotifyKey {
+      tenant,
+      db,
+      channel: LocalHipStr::from(channel),
+    };
+    self.sub_li.entry(key.clone()).or_default().insert(session);
+    let entry = self.session_li.entry(session).or_default();
+    if entry.core != core {
+      if let Some(session_li) = self.core_dirty.get_mut(&entry.core) {
+        session_li.remove(&session);
+        if session_li.is_empty() {
+          self.core_dirty.remove(&entry.core);
+        }
+      }
+      entry.core = core;
     }
-    self.session_li.entry(session).or_default();
-    self.core_of.insert(session, core);
-    self.pid_of.insert(session, pid);
+    entry.sub_li.insert(key);
     Ok(())
   }
 
-  /// Removes one channel subscription.
-  pub fn unsubscribe(&mut self, session: SessionId, channel: &str) {
-    if let Some(subscriber_li) = self.sub_li.get_mut(channel) {
-      subscriber_li.retain(|item| *item != session);
+  /// Removes one channel subscription in O(1).
+  pub fn unsubscribe(
+    &mut self,
+    session: SessionId,
+    tenant: TenantId,
+    db: DatabaseId,
+    channel: &str,
+  ) {
+    let key = NotifyKey {
+      tenant,
+      db,
+      channel: LocalHipStr::from(channel),
+    };
+    if let Some(entry) = self.session_li.get_mut(&session) {
+      entry.sub_li.remove(&key);
+    }
+    if let Some(subscriber_li) = self.sub_li.get_mut(&key) {
+      subscriber_li.remove(&session);
       if subscriber_li.is_empty() {
-        self.sub_li.remove(channel);
+        self.sub_li.remove(&key);
       }
     }
   }
 
   /// Drops every subscription and buffered frame of one session.
-  pub fn disconnect(&mut self, session: SessionId) {
-    for subscriber_li in self.sub_li.values_mut() {
-      subscriber_li.retain(|item| *item != session);
-    }
-    self
-      .sub_li
-      .retain(|_, subscriber_li| !subscriber_li.is_empty());
-    self.session_li.remove(&session);
-    self.core_of.remove(&session);
-    self.pid_of.remove(&session);
-  }
-
-  /// Number of sessions subscribed to `channel`.
-  pub fn subscriber_cnt(&self, channel: &str) -> usize {
-    self.sub_li.get(channel).map_or(0, |items| items.len())
-  }
-
-  /// Polls the durable log and fans new events out to their sessions.
   ///
-  /// Only rows at or after [`Self::since_ts`] are considered. After queuing
-  /// frames, every worker core that received one is woken through its
-  /// `CoreWakeGate`; an idle reactor then re-enters its loop and drains the
-  /// session queue at the next protocol boundary.
-  pub fn poll(&mut self, store: &mut impl NotifyLogStore) -> Result<PollReport> {
-    let (begin, end) = notify_scan_bounds(self.tenant, self.db, self.since_ts);
-    let pair_li = store.scan(&begin, &end)?;
-    let mut report = PollReport {
-      scanned: pair_li.len(),
-      ..PollReport::default()
+  /// The cost is proportional to the session's own channel count, never to
+  /// the number of sessions or channels on the node.
+  pub fn disconnect(&mut self, session: SessionId) {
+    let Some(entry) = self.session_li.remove(&session) else {
+      return;
     };
-    let mut woken: HashSet<usize> = HashSet::new();
-    for (key, value) in pair_li {
-      if self.delivered_key.contains(&key) {
-        continue;
-      }
-      let Some(parsed) = parse_notify_log_key(&key) else {
-        self.delivered_key.insert(key);
-        continue;
-      };
-      if parsed.start_ts < self.since_ts {
-        self.delivered_key.insert(key);
-        continue;
-      }
-      let notification = decode_notification(&value)?;
-      self.delivered_key.insert(key);
-      let Some(subscriber_li) = self.sub_li.get(notification.channel()) else {
-        continue;
-      };
-      let pid_li: Vec<(SessionId, u32)> = subscriber_li
-        .iter()
-        .filter_map(|session| self.pid_of.get(session).map(|pid| (*session, *pid)))
-        .collect();
-      for (session, pid) in pid_li {
-        let Some(queue) = self.session_li.get_mut(&session) else {
-          continue;
-        };
-        queue.push(NotificationFrame::new(pid, notification.clone()));
-        report.delivered += 1;
-        if let Some(core) = self.core_of.get(&session) {
-          woken.insert(*core);
+    for key in &entry.sub_li {
+      if let Some(subscriber_li) = self.sub_li.get_mut(key) {
+        subscriber_li.remove(&session);
+        if subscriber_li.is_empty() {
+          self.sub_li.remove(key);
         }
       }
+    }
+    for session_li in self.core_dirty.values_mut() {
+      session_li.remove(&session);
+    }
+    self
+      .core_dirty
+      .retain(|_, session_li| !session_li.is_empty());
+  }
+
+  /// Number of sessions subscribed to `(tenant, db, channel)`.
+  pub fn subscriber_cnt(&self, tenant: TenantId, db: DatabaseId, channel: &str) -> usize {
+    let key = NotifyKey {
+      tenant,
+      db,
+      channel: LocalHipStr::from(channel),
+    };
+    self.sub_li.get(&key).map_or(0, HashSet::len)
+  }
+
+  /// Polls one `engine/cdc` pipeline and fans new events out.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the CDC subscription failure or a worker wake failure.
+  pub async fn poll<S: CdcSource>(&mut self, pipeline: &mut CdcPipeline<S>) -> Result<PollReport> {
+    let batch = pipeline.poll().await?;
+    self.poll_batch(&batch)
+  }
+
+  /// Fans one ordered CDC batch out to its subscribed sessions.
+  ///
+  /// Rows are keyed by `(tenant, database, channel)` and carry the sender's
+  /// backend PID. A corrupt row is logged and skipped without aborting the
+  /// batch, so frames queued earlier in the same batch still wake their cores.
+  pub fn poll_batch(&mut self, batch: &CdcChangeBatch) -> Result<PollReport> {
+    let mut report = PollReport {
+      resolved_ts: batch.resolved_ts,
+      ..PollReport::default()
+    };
+    let mut dirty_li: Vec<(usize, SessionId)> = Vec::new();
+    let mut woken: HashSet<usize> = HashSet::new();
+    for change in &batch.change_li {
+      report.scanned += 1;
+      if change.op != ChangeOp::Put {
+        continue;
+      }
+      let Some(value) = change.value.as_deref() else {
+        continue;
+      };
+      let Some(parsed) = parse_notify_log_key(&change.key) else {
+        log::warn!(
+          key_len = change.key.len();
+          "notify CDC row is not a SYS_NOTIFY_LOG key"
+        );
+        continue;
+      };
+      let (sender_pid, notification) = match decode_notification(value) {
+        Ok(decoded) => decoded,
+        Err(err) => {
+          log::warn!("notify CDC row is corrupt: {err}");
+          continue;
+        }
+      };
+      let key = NotifyKey {
+        tenant: parsed.tenant,
+        db: parsed.db,
+        channel: notification.channel.clone(),
+      };
+      let Some(subscriber_li) = self.sub_li.get(&key) else {
+        continue;
+      };
+      for session in subscriber_li {
+        let Some(entry) = self.session_li.get_mut(session) else {
+          continue;
+        };
+        entry
+          .queue
+          .push(NotificationFrame::new(sender_pid, notification.clone()));
+        report.delivered += 1;
+        dirty_li.push((entry.core, *session));
+      }
+    }
+    for (core, session) in dirty_li {
+      self.core_dirty.entry(core).or_default().insert(session);
+      woken.insert(core);
     }
     report.woken_core_li.extend(woken.iter().copied());
     report.woken_core_li.sort_unstable();
@@ -892,10 +935,6 @@ impl<W: RemoteWake> NotifyHub<W> {
   }
 
   /// Arms one worker core for sleep and rechecks its queues.
-  ///
-  /// A worker reactor calls this immediately before parking; [`Self::poll`]
-  /// then reaches its `RemoteWake` only on the real sleep edge. Tests use it to
-  /// observe that edge deterministically.
   pub fn prepare_sleep(&self, core: usize, has_pending: impl FnOnce() -> bool) -> Result<bool> {
     Ok(self.wake.prepare_sleep(core, has_pending)?)
   }
@@ -911,13 +950,18 @@ impl<W: RemoteWake> NotifyHub<W> {
     self
       .session_li
       .get_mut(&session)
-      .map_or_else(Vec::new, |queue| queue.ready_for_query(tag))
+      .map_or_else(Vec::new, |entry| entry.queue.ready_for_query(tag))
   }
 
-  /// Buffers one frame for a session, used when a test or adapter emits a
-  /// notification directly.
+  /// Buffers one frame for an already subscribed session.
   pub fn push_frame(&mut self, session: SessionId, frame: NotificationFrame) {
-    self.session_li.entry(session).or_default().push(frame);
+    let Some(core) = self.session_li.get(&session).map(|entry| entry.core) else {
+      return;
+    };
+    if let Some(entry) = self.session_li.get_mut(&session) {
+      entry.queue.push(frame);
+    }
+    self.core_dirty.entry(core).or_default().insert(session);
   }
 
   /// Number of buffered frames of one session.
@@ -925,33 +969,40 @@ impl<W: RemoteWake> NotifyHub<W> {
     self
       .session_li
       .get(&session)
-      .map_or(0, SessionNotifyQueue::pending_cnt)
+      .map_or(0, |entry| entry.queue.pending_cnt())
   }
 
   /// Drains every frame buffered for sessions owned by `core`.
   ///
-  /// The infra core ships this batch over the mesh to that worker, which then
-  /// owns the final [`SessionNotifyQueue`] and releases frames at the idle
-  /// boundary. The hub never needs to share its map with another core.
+  /// Only sessions that received a frame since the previous drain are visited,
+  /// so an idle core costs one hash lookup instead of an O(sessions) walk.
   pub fn drain_core_frame_li(&mut self, core: usize) -> Vec<(SessionId, NotificationFrame)> {
+    let Some(session_li) = self.core_dirty.remove(&core) else {
+      return Vec::new();
+    };
+    let mut session_li: Vec<SessionId> = session_li.into_iter().collect();
+    session_li.sort_unstable();
     let mut out = Vec::new();
-    for (session, queue) in &mut self.session_li {
-      if self.core_of.get(session) != Some(&core) {
+    for session in session_li {
+      let Some(entry) = self.session_li.get_mut(&session) else {
         continue;
-      }
+      };
       out.extend(
-        queue
+        entry
+          .queue
           .drain_pending()
           .into_iter()
-          .map(|frame| (*session, frame)),
+          .map(|frame| (session, frame)),
       );
     }
-    out.sort_by_key(|(session, _)| *session);
     out
   }
 
   /// Mutable session queue, for protocol-boundary tests.
   pub fn session_queue_mut(&mut self, session: SessionId) -> Option<&mut SessionNotifyQueue> {
-    self.session_li.get_mut(&session)
+    self
+      .session_li
+      .get_mut(&session)
+      .map(|entry| &mut entry.queue)
   }
 }

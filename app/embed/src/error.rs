@@ -19,6 +19,9 @@ pub enum Error {
   /// TiKV client failure.
   #[error(transparent)]
   Kv(#[from] anydb_kv::KvError),
+  /// Transactional table store failure.
+  #[error(transparent)]
+  Store(#[from] anydb_store::Error),
   /// Auto-increment cache failure.
   #[error(transparent)]
   AutoId(#[from] anydb_autoid::AutoIdErr),

@@ -1,31 +1,38 @@
-//! Sharded GIN posting lists over TiKV-compatible index keys.
+//! Stateless sharded GIN posting lists over TiKV-compatible index keys.
 //!
-//! Online writes touch only append-shaped delta keys
-//! `t{phys}_i{idx}{scope}{lexeme}\x01{doc_id}`, whose value is `+1` for a live
-//! document and `-1` for a tombstone. Two writers that index different rows
-//! therefore never contend on one compressed posting-list key.
+//! Every key lives under one shared `t{phys}_i{index}{scope}` prefix:
 //!
-//! A background compactor folds deltas into `0x00 || u48_be(chunk)` shards,
-//! each a `roaring::RoaringBitmap` holding at most `2^16` document offsets. A
-//! shard is a few KiB, far below the 1.5 MiB TiKV Raft entry ceiling. Queries
-//! stream whole 32-bit chunks: the roaring container kernels perform the
-//! intersections and unions, and exact `<->` phrase or `ts_rank` verification
-//! runs on the stored `tsvector` row only for the surviving candidates.
+//! - `0x00 || lexeme || 0x01 || u48_be(chunk)`: one compressed shard holding a
+//!   `roaring::RoaringBitmap` of at most `2^16` document offsets;
+//! - `0x02 || u64_be(doc_id)`: the compact primary-key handle of one document;
+//! - `0x03 || common || handle`: the document number of one handle;
+//! - `0x04 || lexeme || 0x01 || u64_be(doc_id)`: an append-shaped
+//!   `+1`/`-1` delta written by one online indexing operation;
+//! - `0x06 || u64_be(doc_id)`: the stored `tsvector`, fetched only for an exact
+//!   phrase or rank recheck.
+//!
+//! Lexemes are escaped byte-wise (`0x00` and `0x01` become two-byte sequences)
+//! so every valid UTF-8 `tsvector` lexeme is indexable, the `0x01` separator is
+//! unique, and a prefix scan stays strictly inside its own tag range.
+//!
+//! The engine is stateless: no document-id watermark, no resident posting
+//! list, and no reload pass. Document numbers come from the cluster-wide
+//! `anydb_autoid` `GinDoc` sequence, and every read or write runs through the
+//! asynchronous `!Send` [`GinStore`] bound to the caller's transaction.
 
-use core::{
-  ops::{BitOrAssign, Bound},
-  str::from_utf8,
-};
-use std::collections::BTreeMap;
+use core::{future::Future, ops::BitOrAssign};
+use std::collections::{BTreeMap, VecDeque};
 
-use anydb_base::{IndexId, KeyRange, ScopeId, strinc};
+use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
+use anydb_base::{DatabaseId, IndexId, KeyRange, ScopeId, TenantId, strinc};
+use anydb_fts_core::{TsConfig, TsQuery, TsVector};
 use anydb_index::Handle;
+use anydb_store::SqlTxn;
 use roaring::RoaringBitmap;
 
 use crate::{
   KvPair,
   error::{Error, Result},
-  fts::{TsConfig, TsQuery, TsVector},
 };
 
 /// Number of low document-id bits owned by one compressed shard.
@@ -34,21 +41,27 @@ pub const CHUNK_BITS: u8 = 16;
 pub const CHUNK_DOC_CNT: u64 = 1 << CHUNK_BITS;
 /// Mask selecting the shard-local offset of a document id.
 pub const CHUNK_MASK: u64 = CHUNK_DOC_CNT - 1;
+/// Maximum key pairs fetched by one store scan page.
+pub const SCAN_PAGE: u32 = 1_024;
 
 /// Tag of one compressed posting-list shard.
 const CHUNK_TAG: u8 = 0x00;
-/// Separator between a lexeme and its document id in a delta key.
-const DELTA_SEP: u8 = 0x01;
-/// Tag of one document row.
-const DOC_TAG: u8 = 0x02;
+/// Tag of one compact document-to-handle row.
+const DOC_HANDLE_TAG: u8 = 0x02;
 /// Tag of one handle-to-document row.
 const HANDLE_TAG: u8 = 0x03;
-/// Tag of the reserved document-id watermark row.
-const META_TAG: u8 = 0x05;
-/// Flag stored in bit 31 of the doc header when the handle is a common handle.
-const DOC_COMMON_BIT: u32 = 1 << 31;
-/// Document identifiers reserved by one watermark write.
-const DOC_WINDOW: u64 = 4_096;
+/// Tag of one append-shaped posting delta.
+const DELTA_TAG: u8 = 0x04;
+/// Separator between an escaped lexeme and its fixed-width suffix.
+const DELTA_SEP: u8 = 0x01;
+/// Exclusive upper tag of the delta range.
+const DELTA_END_TAG: u8 = 0x05;
+/// Tag of one stored document vector.
+const DOC_VECTOR_TAG: u8 = 0x06;
+/// Escape marker for a literal `0x00` byte.
+const ESCAPE_ZERO: u8 = 0x02;
+/// Escape marker for a literal `0x01` byte.
+const ESCAPE_ONE: u8 = 0x03;
 /// Delta value of a live document.
 const DELTA_LIVE: i8 = 1;
 /// Delta value of a tombstone.
@@ -63,7 +76,7 @@ pub struct GinConfig {
   pub index_id: IndexId,
   /// Optional Mode A scope, embedded as `[0x04, u64_be]`.
   pub scope_id: Option<ScopeId>,
-  /// Tokenizer configuration applied by [`ShardedGin::insert`].
+  /// Tokenizer configuration applied by [`ShardedGin::insert_text`].
   pub tokenizer: TsConfig,
 }
 
@@ -103,6 +116,133 @@ pub struct ScanSpan {
   pub end: Vec<u8>,
 }
 
+/// Identity of one document-number sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GinDocKey {
+  /// Tenant owning the sequence.
+  pub tenant_id: TenantId,
+  /// Database owning the sequence.
+  pub db_id: DatabaseId,
+}
+
+impl GinDocKey {
+  /// Builds one sequence identity.
+  #[inline]
+  pub const fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
+    Self { tenant_id, db_id }
+  }
+}
+
+/// Document-number context of one write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GinWriteKey {
+  /// Owning sequence.
+  pub doc: GinDocKey,
+  /// Wall-clock millisecond passed to the adaptive allocator.
+  pub now_ms: u64,
+}
+
+impl GinWriteKey {
+  /// Builds one write context.
+  #[inline]
+  pub const fn new(doc: GinDocKey, now_ms: u64) -> Self {
+    Self { doc, now_ms }
+  }
+}
+
+/// Allocates globally unique monotonic GIN document numbers.
+///
+/// The production implementation is
+/// [`anydb_autoid::BoundedAutoIdCache`], which reserves windows with a CAS on
+/// the cluster-wide `SYS_AUTOID` row in an independent system transaction.
+pub trait GinDocAlloc {
+  /// Allocates one document number.
+  fn next_doc_id(&self, key: GinDocKey, now_ms: u64) -> impl Future<Output = Result<u64>>;
+}
+
+impl<S: AutoIdStore> GinDocAlloc for BoundedAutoIdCache<S> {
+  async fn next_doc_id(&self, key: GinDocKey, now_ms: u64) -> Result<u64> {
+    let auto_key = AutoIdKey::new(
+      key.tenant_id.get(),
+      key.db_id.get(),
+      u64::from(AutoIdKind::GinDoc.tag()),
+    );
+    let raw = self.alloc_one(auto_key, AutoIdKind::GinDoc, now_ms).await?;
+    u64::try_from(raw).map_err(|_| Error::GinDocId(raw))
+  }
+}
+
+/// Asynchronous single-core access to the posting-list keyspace.
+///
+/// Every method borrows the owning transaction mutably and the returned future
+/// is `!Send`, so a TiKV transaction binds without blocking an `hio` reactor.
+pub trait GinStore {
+  /// Reads one key.
+  fn get(&mut self, key: &[u8]) -> impl Future<Output = Result<Option<Vec<u8>>>>;
+
+  /// Reads multiple keys in order.
+  fn batch_get(&mut self, key_li: &[Vec<u8>])
+  -> impl Future<Output = Result<Vec<Option<Vec<u8>>>>>;
+
+  /// Stores one key, overwriting any previous value.
+  fn put(&mut self, key: &[u8], value: &[u8]) -> impl Future<Output = Result<()>>;
+
+  /// Removes one key.
+  fn delete(&mut self, key: &[u8]) -> impl Future<Output = Result<()>>;
+
+  /// Scans at most `limit` pairs of the half-open range `[begin, end)`.
+  ///
+  /// An empty `end` means unbounded. Pagination keeps one compaction or prefix
+  /// query from materializing the whole index.
+  fn scan(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+  ) -> impl Future<Output = Result<Vec<KvPair>>>;
+}
+
+/// One TiKV SQL transaction presented as a [`GinStore`].
+pub struct TiKvGinStore<'a> {
+  txn: &'a mut SqlTxn,
+}
+
+impl<'a> TiKvGinStore<'a> {
+  /// Wraps one open transaction.
+  #[inline]
+  pub fn new(txn: &'a mut SqlTxn) -> Self {
+    Self { txn }
+  }
+
+  /// Borrows the wrapped transaction.
+  #[inline]
+  pub fn txn(&self) -> &SqlTxn {
+    self.txn
+  }
+}
+
+impl GinStore for TiKvGinStore<'_> {
+  async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    self.txn.get(key).await.map_err(Error::from)
+  }
+
+  async fn batch_get(&mut self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+    self.txn.batch_get(key_li).await.map_err(Error::from)
+  }
+
+  async fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    self.txn.put(key, value).map_err(Error::from)
+  }
+
+  async fn delete(&mut self, key: &[u8]) -> Result<()> {
+    self.txn.delete(key).map_err(Error::from)
+  }
+
+  async fn scan(&mut self, begin: &[u8], end: &[u8], limit: u32) -> Result<Vec<KvPair>> {
+    self.txn.scan(begin, end, limit).await.map_err(Error::from)
+  }
+}
+
 /// Byte-key space of one GIN index.
 #[derive(Debug, Clone)]
 pub struct GinKeySpace {
@@ -129,7 +269,7 @@ impl GinKeySpace {
     &self.prefix
   }
 
-  /// Delta key `prefix || lexeme || 0x01 || u64_be(doc_id)`.
+  /// Delta key `prefix || 0x04 || escape(lexeme) || 0x01 || u64_be(doc_id)`.
   pub fn delta_key(&self, lexeme: &str, doc_id: u64) -> Vec<u8> {
     let mut out = self.delta_prefix(lexeme);
     out.extend_from_slice(&doc_id.to_be_bytes());
@@ -138,98 +278,85 @@ impl GinKeySpace {
 
   /// Prefix covering every delta of one lexeme.
   pub fn delta_prefix(&self, lexeme: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(self.prefix.len() + lexeme.len() + 1);
-    out.extend_from_slice(&self.prefix);
-    out.extend_from_slice(lexeme.as_bytes());
+    let mut out = self.tag_prefix(DELTA_TAG);
+    push_lexeme(&mut out, lexeme);
     out.push(DELTA_SEP);
     out
   }
 
-  /// Chunk key `prefix || 0x00 || lexeme || 0x01 || u48_be(chunk)`.
+  /// Prefix covering every delta whose lexeme starts with `prefix`.
+  pub fn delta_prefix_scan(&self, prefix: &str) -> Vec<u8> {
+    let mut out = self.tag_prefix(DELTA_TAG);
+    push_lexeme(&mut out, prefix);
+    out
+  }
+
+  /// Single contiguous delta range `[prefix || 0x04, prefix || 0x05)`.
+  pub fn delta_scan_span(&self) -> ScanSpan {
+    ScanSpan {
+      begin: self.tag_prefix(DELTA_TAG),
+      end: self.tag_prefix(DELTA_END_TAG),
+    }
+  }
+
+  /// Chunk key `prefix || 0x00 || escape(lexeme) || 0x01 || u48_be(chunk)`.
   pub fn chunk_key(&self, lexeme: &str, chunk: u64) -> Vec<u8> {
-    let mut out = self.chunk_lexeme_prefix(lexeme);
+    let mut escaped = Vec::with_capacity(lexeme.len());
+    push_lexeme(&mut escaped, lexeme);
+    self.chunk_key_escaped(&escaped, chunk)
+  }
+
+  /// Chunk key from an already escaped lexeme.
+  pub fn chunk_key_escaped(&self, escaped: &[u8], chunk: u64) -> Vec<u8> {
+    let mut out = self.tag_prefix(CHUNK_TAG);
+    out.extend_from_slice(escaped);
+    out.push(DELTA_SEP);
     push_u48(&mut out, chunk);
     out
   }
 
   /// Prefix covering every compressed shard of one lexeme.
   pub fn chunk_lexeme_prefix(&self, lexeme: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(self.prefix.len() + lexeme.len() + 2);
-    out.extend_from_slice(&self.prefix);
-    out.push(CHUNK_TAG);
-    out.extend_from_slice(lexeme.as_bytes());
+    let mut out = self.tag_prefix(CHUNK_TAG);
+    push_lexeme(&mut out, lexeme);
     out.push(DELTA_SEP);
     out
   }
 
   /// Prefix covering every compressed shard whose lexeme starts with `prefix`.
   pub fn chunk_prefix_scan(&self, prefix: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(self.prefix.len() + 1 + prefix.len());
-    out.extend_from_slice(&self.prefix);
-    out.push(CHUNK_TAG);
-    out.extend_from_slice(prefix.as_bytes());
+    let mut out = self.tag_prefix(CHUNK_TAG);
+    push_lexeme(&mut out, prefix);
     out
   }
 
   /// Prefix covering every compressed shard.
   pub fn chunk_prefix(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(self.prefix.len() + 1);
-    out.extend_from_slice(&self.prefix);
-    out.push(CHUNK_TAG);
-    out
+    self.tag_prefix(CHUNK_TAG)
   }
 
-  /// Scans only the delta-key ranges, skipping control-tagged rows.
-  ///
-  /// A lexeme starts with an ASCII alphanumeric byte or a UTF-8 byte at or
-  /// above `0x80`; document, handle, chunk and watermark rows start below `0x30`.
-  /// Compaction therefore never materializes those rows.
-  pub fn delta_scan_range_li(&self) -> [ScanSpan; 2] {
-    let mut a_begin = self.prefix.clone();
-    a_begin.push(b'0');
-    let mut a_end = self.prefix.clone();
-    a_end.push(b'{');
-    let mut h_begin = self.prefix.clone();
-    h_begin.push(0x80);
-    let h_end = strinc(&self.prefix).unwrap_or_default();
-    [
-      ScanSpan {
-        begin: a_begin,
-        end: a_end,
-      },
-      ScanSpan {
-        begin: h_begin,
-        end: h_end,
-      },
-    ]
+  /// Parses a chunk key back into its escaped lexeme and shard id.
+  pub fn parse_chunk_key<'a>(&self, key: &'a [u8]) -> Option<(&'a [u8], u64)> {
+    let (escaped, suffix) = split_tag_suffix(key, self.prefix.as_slice(), CHUNK_TAG, 6)?;
+    Some((escaped, read_u48(suffix)?))
   }
 
-  /// Parses a chunk key back into its lexeme and shard id.
-  pub fn parse_chunk_key(&self, key: &[u8]) -> Option<(Box<str>, u64)> {
-    let raw = key.strip_prefix(self.prefix.as_slice())?;
-    let (tag, rest) = raw.split_first()?;
-    if *tag != CHUNK_TAG {
-      return None;
-    }
-    let (lexeme, suffix) = split_lexeme_suffix(rest, 6)?;
-    let chunk = read_u48(suffix)?;
-    Some((lexeme, chunk))
-  }
-
-  /// Document row key `prefix || 0x02 || u64_be(doc_id)`.
-  pub fn doc_key(&self, doc_id: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(self.prefix.len() + 9);
-    out.extend_from_slice(&self.prefix);
-    out.push(DOC_TAG);
+  /// Document handle row key `prefix || 0x02 || u64_be(doc_id)`.
+  pub fn doc_handle_key(&self, doc_id: u64) -> Vec<u8> {
+    let mut out = self.tag_prefix(DOC_HANDLE_TAG);
     out.extend_from_slice(&doc_id.to_be_bytes());
     out
   }
 
-  /// Prefix covering every document row.
-  pub fn doc_prefix(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(self.prefix.len() + 1);
-    out.extend_from_slice(&self.prefix);
-    out.push(DOC_TAG);
+  /// Prefix covering every document handle row.
+  pub fn doc_handle_prefix(&self) -> Vec<u8> {
+    self.tag_prefix(DOC_HANDLE_TAG)
+  }
+
+  /// Document vector row key `prefix || 0x06 || u64_be(doc_id)`.
+  pub fn doc_vector_key(&self, doc_id: u64) -> Vec<u8> {
+    let mut out = self.tag_prefix(DOC_VECTOR_TAG);
+    out.extend_from_slice(&doc_id.to_be_bytes());
     out
   }
 
@@ -244,50 +371,68 @@ impl GinKeySpace {
     out
   }
 
-  /// Watermark row key `prefix || 0x05`.
-  pub fn meta_key(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(self.prefix.len() + 1);
-    out.extend_from_slice(&self.prefix);
-    out.push(META_TAG);
-    out
+  /// Parses a delta key back into its escaped lexeme and document id.
+  pub fn parse_delta<'a>(&self, key: &'a [u8]) -> Option<(&'a [u8], u64)> {
+    let (escaped, suffix) = split_tag_suffix(key, self.prefix.as_slice(), DELTA_TAG, 8)?;
+    Some((escaped, read_u64(suffix)?))
   }
 
-  /// Parses a delta key back into its lexeme and document id.
-  pub fn parse_delta(&self, key: &[u8]) -> Option<(Box<str>, u64)> {
-    let raw = key.strip_prefix(self.prefix.as_slice())?;
-    let first = *raw.first()?;
-    if first < 0x20 || first == 0x7f {
-      return None;
-    }
-    let (lexeme, suffix) = split_lexeme_suffix(raw, 8)?;
-    let doc_id = read_u64(suffix)?;
-    Some((lexeme, doc_id))
-  }
-
-  /// Parses a document row key back into its document id.
-  pub fn parse_doc(&self, key: &[u8]) -> Option<u64> {
+  /// Parses a document handle row key back into its document id.
+  pub fn parse_doc_handle(&self, key: &[u8]) -> Option<u64> {
     let raw = key.strip_prefix(self.prefix.as_slice())?;
     let (tag, rest) = raw.split_first()?;
-    if *tag != DOC_TAG || rest.len() != 8 {
+    if *tag != DOC_HANDLE_TAG || rest.len() != 8 {
       return None;
     }
     read_u64(rest)
   }
+
+  /// Builds `prefix || tag`.
+  fn tag_prefix(&self, tag: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(self.prefix.len() + 1);
+    out.extend_from_slice(&self.prefix);
+    out.push(tag);
+    out
+  }
 }
 
-type LexemeSuffix<'a> = (Box<str>, &'a [u8]);
+/// Appends one lexeme with `0x00`/`0x01` escaped.
+fn push_lexeme(out: &mut Vec<u8>, lexeme: &str) {
+  for &byte in lexeme.as_bytes() {
+    match byte {
+      0x00 => {
+        out.push(0x00);
+        out.push(ESCAPE_ZERO);
+      }
+      0x01 => {
+        out.push(0x00);
+        out.push(ESCAPE_ONE);
+      }
+      _ => out.push(byte),
+    }
+  }
+}
 
-fn split_lexeme_suffix(raw: &[u8], suffix_len: usize) -> Option<LexemeSuffix<'_>> {
-  let separator = raw.len().checked_sub(suffix_len + 1)?;
-  if raw.get(separator) != Some(&DELTA_SEP) {
+/// Escaped lexeme and fixed-width suffix of one parsed key.
+type KeyParts<'a> = (&'a [u8], &'a [u8]);
+
+/// Splits `prefix || tag || escaped_lexeme || 0x01 || suffix`.
+fn split_tag_suffix<'a>(
+  key: &'a [u8],
+  prefix: &[u8],
+  tag: u8,
+  suffix_len: usize,
+) -> Option<KeyParts<'a>> {
+  let raw = key.strip_prefix(prefix)?;
+  let (found, rest) = raw.split_first()?;
+  if *found != tag {
     return None;
   }
-  let lexeme = raw.get(..separator)?;
-  if !is_valid_lexeme_bytes(lexeme) {
+  let separator = rest.len().checked_sub(suffix_len + 1)?;
+  if rest.get(separator) != Some(&DELTA_SEP) {
     return None;
   }
-  let suffix = raw.get(separator + 1..)?;
-  from_utf8(lexeme).ok().map(|text| (text.into(), suffix))
+  Some((rest.get(..separator)?, rest.get(separator + 1..)?))
 }
 
 /// Appends one 48-bit big-endian shard identifier.
@@ -311,138 +456,21 @@ fn read_u64(raw: &[u8]) -> Option<u64> {
   raw.get(..8)?.try_into().ok().map(u64::from_be_bytes)
 }
 
-/// Whether the first byte of a lexeme falls inside `delta_scan_range_li`.
+/// Cursor beginning strictly after `key`.
+fn after_key(key: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(key.len() + 1);
+  out.extend_from_slice(key);
+  out.push(0);
+  out
+}
+
+/// Whether `cursor` already reached the exclusive scan bound.
 #[inline]
-fn is_lexeme_first_byte(byte: u8) -> bool {
-  byte.is_ascii_alphanumeric() || byte >= 0x80
-}
-
-/// Whether subsequent bytes of a normalized lexeme are safe index key bytes.
-#[inline]
-fn is_lexeme_inner_byte(byte: u8) -> bool {
-  is_lexeme_first_byte(byte)
-    || matches!(byte, b'-' | b'_' | b'\'' | b'.' | b',' | b'+' | b'/' | b':')
-}
-
-/// Whether raw key bytes form a valid indexed lexeme.
-#[inline]
-fn is_valid_lexeme_bytes(raw: &[u8]) -> bool {
-  let Some((&first, rest)) = raw.split_first() else {
-    return false;
-  };
-  is_lexeme_first_byte(first) && rest.iter().copied().all(is_lexeme_inner_byte)
-}
-
-/// Whether `text` can be represented in a delta or chunk key.
-#[inline]
-fn is_valid_lexeme(text: &str) -> bool {
-  is_valid_lexeme_bytes(text.as_bytes())
-}
-
-/// Synchronous single-core access to the posting-list keyspace.
-///
-/// The engine uses one store per owned core, so no lock or atomic is needed:
-/// a transaction adapter buffers [`Self::put`] and applies scans at its
-/// snapshot. This crate ships [`MemGinStore`] for embedded and test use.
-pub trait GinStore {
-  /// Reads one key.
-  fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>>;
-
-  /// Reads multiple keys in order.
-  fn batch_get(&mut self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-    let mut out = Vec::with_capacity(key_li.len());
-    for key in key_li {
-      out.push(self.get(key)?);
-    }
-    Ok(out)
-  }
-
-  /// Stores one key, overwriting any previous value.
-  fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
-
-  /// Removes one key.
-  fn delete(&mut self, key: &[u8]) -> Result<()>;
-
-  /// Scans the half-open range `[begin, end)`; an empty `end` is unbounded.
-  fn scan(&mut self, begin: &[u8], end: &[u8]) -> Result<Vec<KvPair>>;
-}
-
-/// Ordered in-memory [`GinStore`] used by tests and embedded deployments.
-#[derive(Debug, Default, Clone)]
-pub struct MemGinStore {
-  /// Keyed rows.
-  map: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
-impl MemGinStore {
-  /// Creates an empty store.
-  #[inline]
-  pub fn new() -> Self {
-    Self {
-      map: BTreeMap::new(),
-    }
-  }
-
-  /// Number of stored rows.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.map.len()
-  }
-
-  /// Whether no row is stored.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.map.is_empty()
-  }
-
-  /// Scans every key starting with `prefix`.
-  pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<KvPair> {
-    let end = strinc(prefix).unwrap_or_default();
-    self
-      .map
-      .range::<[u8], _>((Bound::Included(prefix), Bound::Excluded(end.as_slice())))
-      .map(|(key, value)| (key.clone(), value.clone()))
-      .collect()
-  }
-}
-
-impl GinStore for MemGinStore {
-  fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-    Ok(self.map.get(key).cloned())
-  }
-
-  fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-    self.map.insert(key.to_vec(), value.to_vec());
-    Ok(())
-  }
-
-  fn delete(&mut self, key: &[u8]) -> Result<()> {
-    self.map.remove(key);
-    Ok(())
-  }
-
-  fn scan(&mut self, begin: &[u8], end: &[u8]) -> Result<Vec<KvPair>> {
-    let range = if end.is_empty() {
-      self
-        .map
-        .range::<[u8], _>((Bound::Included(begin), Bound::Unbounded))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-    } else {
-      self
-        .map
-        .range::<[u8], _>((Bound::Included(begin), Bound::Excluded(end)))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-    };
-    Ok(range)
-  }
+fn past_end(cursor: &[u8], end: &[u8]) -> bool {
+  !end.is_empty() && cursor >= end
 }
 
 /// Set of document identifiers grouped by compressed shard.
-///
-/// Each entry is one 32-bit roaring chunk, so intersections and unions stream
-/// chunk by chunk without materializing a global `u64` bitmap.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DocSet {
   /// Shard id to its 16-bit document offsets.
@@ -554,8 +582,9 @@ impl DocSet {
   /// Builds the universe `0..=max_doc_id`.
   pub fn universe(max_doc_id: u64) -> Self {
     let mut out = Self::new();
-    for chunk in 0..=(max_doc_id >> CHUNK_BITS) {
-      let last = if chunk == (max_doc_id >> CHUNK_BITS) {
+    let last_chunk = max_doc_id >> CHUNK_BITS;
+    for chunk in 0..=last_chunk {
+      let last = if chunk == last_chunk {
         (max_doc_id & CHUNK_MASK) as u32
       } else {
         CHUNK_MASK as u32
@@ -570,17 +599,6 @@ impl DocSet {
   }
 }
 
-/// One pending delta scanned from the store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DeltaRecord {
-  /// Normalized lexeme.
-  lexeme: Box<str>,
-  /// Document identifier.
-  doc_id: u64,
-  /// `+1` for a live document, `-1` for a tombstone.
-  op: i8,
-}
-
 /// Statistics of one compaction pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactReport {
@@ -592,81 +610,31 @@ pub struct CompactReport {
   pub chunk_delete_cnt: usize,
 }
 
-/// Monotonic document allocator and sharded posting-list operator.
+/// One delta group of a compaction page.
+struct DeltaGroup {
+  /// Escaped lexeme shared by the group.
+  escaped: Vec<u8>,
+  /// Shard owning every document of the group.
+  chunk: u64,
+  /// `(doc_id, op)` pairs in page order.
+  op_li: Vec<(u64, i8)>,
+}
+
+/// Stateless sharded posting-list operator.
 pub struct ShardedGin {
   /// Index key space.
   key: GinKeySpace,
-  /// Tokenizer applied by [`Self::insert`].
+  /// Tokenizer applied by [`Self::insert_text`].
   tokenizer: TsConfig,
-  /// Next monotonic document id.
-  next_doc_id: u64,
-  /// Exclusive ceiling reserved by the persisted watermark row.
-  reserved_doc_id: u64,
 }
 
 impl ShardedGin {
-  /// Creates an empty index that has not loaded existing document rows.
+  /// Builds the operator over one index key space.
   pub fn new(cfg: GinConfig) -> Result<Self> {
     Ok(Self {
       key: GinKeySpace::new(cfg)?,
       tokenizer: cfg.tokenizer,
-      next_doc_id: 0,
-      reserved_doc_id: 0,
     })
-  }
-
-  /// Opens an index and continues the monotonic document id sequence.
-  pub fn open(store: &mut impl GinStore, cfg: GinConfig) -> Result<Self> {
-    let mut out = Self::new(cfg)?;
-    out.load(store)?;
-    Ok(out)
-  }
-
-  /// Recomputes the next document id from the stored document rows.
-  ///
-  /// The identifier is monotonic per index and never persisted in one hot
-  /// counter row: a single core owns the index, and a restart derives the
-  /// watermark from the document keys it already wrote.
-  pub fn load(&mut self, store: &mut impl GinStore) -> Result<()> {
-    let begin = self.key.doc_prefix();
-    let end = strinc(&begin).unwrap_or_default();
-    let mut max_doc = None;
-    for (key, _) in store.scan(&begin, &end)? {
-      if let Some(doc_id) = self.key.parse_doc(&key) {
-        max_doc = Some(max_doc.map_or(doc_id, |seen: u64| seen.max(doc_id)));
-      }
-    }
-    let persisted = store
-      .get(&self.key.meta_key())?
-      .and_then(|raw| read_u64(&raw))
-      .unwrap_or(0);
-    let next = max_doc.map_or(0, |doc_id| doc_id.saturating_add(1));
-    self.next_doc_id = next.max(persisted);
-    self.reserved_doc_id = self.next_doc_id;
-    Ok(())
-  }
-
-  /// Reserves the next document-id window in one watermark row.
-  fn reserve_doc_window(&mut self, store: &mut impl GinStore) -> Result<()> {
-    let reserved = self
-      .next_doc_id
-      .checked_add(DOC_WINDOW)
-      .ok_or(Error::CorruptRow("document id exhausted"))?;
-    store.put(&self.key.meta_key(), &encode_reserved(reserved))?;
-    self.reserved_doc_id = reserved;
-    Ok(())
-  }
-
-  /// Allocates one monotonic document id, persisting each new window first.
-  fn allocate_doc_id(&mut self, store: &mut impl GinStore) -> Result<u64> {
-    if self.next_doc_id >= self.reserved_doc_id {
-      self.reserve_doc_window(store)?;
-    }
-    let doc_id = self.next_doc_id;
-    self.next_doc_id = doc_id
-      .checked_add(1)
-      .ok_or(Error::CorruptRow("document id exhausted"))?;
-    Ok(doc_id)
   }
 
   /// Index metadata.
@@ -675,157 +643,191 @@ impl ShardedGin {
     self.key.config()
   }
 
-  /// Next monotonic document id.
+  /// Index key space.
   #[inline]
-  pub const fn next_doc_id(&self) -> u64 {
-    self.next_doc_id
+  pub fn key(&self) -> &GinKeySpace {
+    &self.key
   }
 
   /// Indexes `text` for `handle`, replacing any previous document of that handle.
-  pub fn insert(&mut self, store: &mut impl GinStore, handle: &Handle, text: &str) -> Result<u64> {
+  pub async fn insert_text<A: GinDocAlloc>(
+    &self,
+    store: &mut impl GinStore,
+    alloc: &A,
+    write: GinWriteKey,
+    handle: &Handle,
+    text: &str,
+  ) -> Result<u64> {
     let vector = TsVector::from_text(text, self.tokenizer);
-    self.insert_vector(store, handle, &vector)
+    self.insert(store, alloc, write, handle, &vector).await
   }
 
   /// Indexes a pre-tokenized vector for `handle`.
-  pub fn insert_vector(
-    &mut self,
+  ///
+  /// A new document number is allocated even when the handle already exists,
+  /// so an in-place update never resurrects a tombstoned offset or collides
+  /// with a concurrent writer on another stateless node.
+  pub async fn insert<A: GinDocAlloc>(
+    &self,
     store: &mut impl GinStore,
+    alloc: &A,
+    write: GinWriteKey,
     handle: &Handle,
     vector: &TsVector,
   ) -> Result<u64> {
-    for lexeme in vector.lexeme_li() {
-      if !is_valid_lexeme(&lexeme.text) {
-        return Err(Error::CorruptRow("lexeme is not indexable"));
-      }
+    let doc_id = alloc.next_doc_id(write.doc, write.now_ms).await?;
+    if let Some(old_doc) = self.doc_of_handle(store, handle).await? {
+      self.tombstone_doc(store, old_doc).await?;
     }
-    let handle_key = self.key.handle_key(handle);
-    if let Some(old_raw) = store.get(&handle_key)? {
-      let old_doc = read_u64(&old_raw).ok_or(Error::CorruptRow("handle row"))?;
-      self.tombstone_doc(store, old_doc)?;
-    }
-    let doc_id = self.allocate_doc_id(store)?;
-    store.put(&self.key.doc_key(doc_id), &encode_doc(handle, vector)?)?;
-    store.put(&handle_key, &doc_id.to_be_bytes())?;
+    store
+      .put(&self.key.doc_handle_key(doc_id), &encode_handle(handle))
+      .await?;
+    store
+      .put(&self.key.handle_key(handle), &doc_id.to_be_bytes())
+      .await?;
+    store
+      .put(&self.key.doc_vector_key(doc_id), &vector.encode())
+      .await?;
     for lexeme in vector.lexeme_li() {
-      store.put(
-        &self.key.delta_key(&lexeme.text, doc_id),
-        &[DELTA_LIVE as u8],
-      )?;
+      store
+        .put(
+          &self.key.delta_key(&lexeme.text, doc_id),
+          &[DELTA_LIVE as u8],
+        )
+        .await?;
     }
     Ok(doc_id)
   }
 
   /// Removes the document indexed for `handle`.
-  pub fn delete(&mut self, store: &mut impl GinStore, handle: &Handle) -> Result<Option<u64>> {
+  pub async fn delete(&self, store: &mut impl GinStore, handle: &Handle) -> Result<Option<u64>> {
     let handle_key = self.key.handle_key(handle);
-    let Some(raw) = store.get(&handle_key)? else {
+    let Some(raw) = store.get(&handle_key).await? else {
       return Ok(None);
     };
     let doc_id = read_u64(&raw).ok_or(Error::CorruptRow("handle row"))?;
-    store.delete(&handle_key)?;
-    self.tombstone_doc(store, doc_id)?;
+    store.delete(&handle_key).await?;
+    self.tombstone_doc(store, doc_id).await?;
     Ok(Some(doc_id))
   }
 
   /// Stages tombstones for every lexeme of one document.
-  fn tombstone_doc(&mut self, store: &mut impl GinStore, doc_id: u64) -> Result<()> {
-    let doc_key = self.key.doc_key(doc_id);
-    let Some(raw) = store.get(&doc_key)? else {
+  async fn tombstone_doc(&self, store: &mut impl GinStore, doc_id: u64) -> Result<()> {
+    let vector_key = self.key.doc_vector_key(doc_id);
+    let Some(raw) = store.get(&vector_key).await? else {
       return Ok(());
     };
-    let (_, vector) = decode_doc(&raw)?;
+    let vector = TsVector::decode(&raw)?;
     for lexeme in vector.lexeme_li() {
-      store.put(
-        &self.key.delta_key(&lexeme.text, doc_id),
-        &[DELTA_DEAD as u8],
-      )?;
+      store
+        .put(
+          &self.key.delta_key(&lexeme.text, doc_id),
+          &[DELTA_DEAD as u8],
+        )
+        .await?;
     }
-    store.delete(&doc_key)?;
+    store.delete(&vector_key).await?;
+    store.delete(&self.key.doc_handle_key(doc_id)).await?;
     Ok(())
   }
 
-  /// Reads the stored vector of one document.
-  pub fn doc_vector(&self, store: &mut impl GinStore, doc_id: u64) -> Result<Option<TsVector>> {
-    let Some(raw) = store.get(&self.key.doc_key(doc_id))? else {
+  /// Document number currently mapped to `handle`.
+  async fn doc_of_handle(&self, store: &mut impl GinStore, handle: &Handle) -> Result<Option<u64>> {
+    let Some(raw) = store.get(&self.key.handle_key(handle)).await? else {
       return Ok(None);
     };
-    let (_, vector) = decode_doc(&raw)?;
-    Ok(Some(vector))
+    read_u64(&raw)
+      .map(Some)
+      .ok_or(Error::CorruptRow("handle row"))
   }
 
-  /// Merges every pending delta into compressed shards.
-  ///
-  /// A pass reads one snapshot of the delta keys, applies their `+1`/`-1`
-  /// values to the matching shard, writes the shard, and finally deletes
-  /// exactly the delta keys it consumed.
-  pub fn compact(&mut self, store: &mut impl GinStore) -> Result<CompactReport> {
-    let mut pair_li = Vec::new();
-    for span in self.key.delta_scan_range_li() {
-      pair_li.extend(store.scan(&span.begin, &span.end)?);
-    }
-    let mut record_li = Vec::with_capacity(pair_li.len());
-    let mut key_li = Vec::with_capacity(pair_li.len() / 2);
-    for (key, value) in pair_li {
-      let Some((lexeme, doc_id)) = self.key.parse_delta(&key) else {
-        continue;
-      };
-      let Some(&raw) = value.first() else {
-        return Err(Error::CorruptRow("empty delta value"));
-      };
-      let op = raw as i8;
-      if op != DELTA_LIVE && op != DELTA_DEAD {
-        return Err(Error::CorruptRow("unknown delta operation"));
-      }
-      record_li.push(DeltaRecord { lexeme, doc_id, op });
-      key_li.push(key);
-    }
-    record_li.sort_unstable_by(|left, right| {
-      (left.lexeme.as_ref(), left.doc_id).cmp(&(right.lexeme.as_ref(), right.doc_id))
-    });
-    let mut report = CompactReport {
-      delta_cnt: key_li.len(),
-      ..CompactReport::default()
+  /// Reads the stored vector of one document.
+  pub async fn doc_vector(
+    &self,
+    store: &mut impl GinStore,
+    doc_id: u64,
+  ) -> Result<Option<TsVector>> {
+    let Some(raw) = store.get(&self.key.doc_vector_key(doc_id)).await? else {
+      return Ok(None);
     };
-    let mut start = 0;
-    while start < record_li.len() {
-      let lexeme = record_li[start].lexeme.clone();
-      let chunk = record_li[start].doc_id >> CHUNK_BITS;
-      let mut end_index = start + 1;
-      while end_index < record_li.len()
-        && record_li[end_index].lexeme == lexeme
-        && record_li[end_index].doc_id >> CHUNK_BITS == chunk
-      {
-        end_index += 1;
+    Ok(Some(TsVector::decode(&raw)?))
+  }
+
+  /// Merges pending deltas into compressed shards in bounded pages.
+  pub async fn compact(&self, store: &mut impl GinStore) -> Result<CompactReport> {
+    let span = self.key.delta_scan_span();
+    let mut report = CompactReport::default();
+    let mut cursor = span.begin.clone();
+    loop {
+      if past_end(&cursor, &span.end) {
+        break;
       }
-      let chunk_key = self.key.chunk_key(&lexeme, chunk);
-      let (mut bitmap, existed) = match store.get(&chunk_key)? {
-        Some(raw) => (RoaringBitmap::deserialize_from(raw.as_slice())?, true),
-        None => (RoaringBitmap::new(), false),
+      let page = store.scan(&cursor, &span.end, SCAN_PAGE).await?;
+      let Some((last_key, _)) = page.last() else {
+        break;
       };
-      for record in &record_li[start..end_index] {
-        let offset = (record.doc_id & CHUNK_MASK) as u32;
-        if record.op == DELTA_LIVE {
-          bitmap.insert(offset);
-        } else {
-          bitmap.remove(offset);
+      cursor = after_key(last_key);
+      report.delta_cnt += page.len();
+      let mut group_li: Vec<DeltaGroup> = Vec::new();
+      for (key, value) in &page {
+        let Some((escaped, doc_id)) = self.key.parse_delta(key) else {
+          continue;
+        };
+        let Some(&raw) = value.first() else {
+          return Err(Error::CorruptRow("empty delta value"));
+        };
+        let op = raw as i8;
+        if op != DELTA_LIVE && op != DELTA_DEAD {
+          return Err(Error::CorruptRow("unknown delta operation"));
+        }
+        let chunk = doc_id >> CHUNK_BITS;
+        match group_li.last_mut() {
+          Some(last) if last.escaped.as_slice() == escaped && last.chunk == chunk => {
+            last.op_li.push((doc_id, op));
+          }
+          _ => group_li.push(DeltaGroup {
+            escaped: escaped.to_vec(),
+            chunk,
+            op_li: vec![(doc_id, op)],
+          }),
         }
       }
-      if bitmap.is_empty() {
-        if existed {
-          store.delete(&chunk_key)?;
-          report.chunk_delete_cnt += 1;
+      if !group_li.is_empty() {
+        let key_li: Vec<Vec<u8>> = group_li
+          .iter()
+          .map(|group| self.key.chunk_key_escaped(&group.escaped, group.chunk))
+          .collect();
+        let raw_li = store.batch_get(&key_li).await?;
+        for (group, raw_opt) in group_li.iter().zip(raw_li) {
+          let (mut bitmap, existed) = match raw_opt {
+            Some(raw) => (RoaringBitmap::deserialize_from(raw.as_slice())?, true),
+            None => (RoaringBitmap::new(), false),
+          };
+          for &(doc_id, op) in &group.op_li {
+            let offset = (doc_id & CHUNK_MASK) as u32;
+            if op == DELTA_LIVE {
+              bitmap.insert(offset);
+            } else {
+              bitmap.remove(offset);
+            }
+          }
+          let chunk_key = self.key.chunk_key_escaped(&group.escaped, group.chunk);
+          if bitmap.is_empty() {
+            if existed {
+              store.delete(&chunk_key).await?;
+              report.chunk_delete_cnt += 1;
+            }
+          } else {
+            let mut raw = Vec::with_capacity(bitmap.serialized_size());
+            bitmap.serialize_into(&mut raw)?;
+            store.put(&chunk_key, &raw).await?;
+            report.chunk_write_cnt += 1;
+          }
         }
-      } else {
-        let mut raw = Vec::with_capacity(bitmap.serialized_size());
-        bitmap.serialize_into(&mut raw)?;
-        store.put(&chunk_key, &raw)?;
-        report.chunk_write_cnt += 1;
       }
-      start = end_index;
-    }
-    for key in key_li {
-      store.delete(&key)?;
+      for (key, _) in page {
+        store.delete(&key).await?;
+      }
     }
     log::debug!(
       delta = report.delta_cnt,
@@ -837,76 +839,118 @@ impl ShardedGin {
   }
 
   /// Posting set of one lexeme: compressed shards overlaid with live deltas.
-  pub fn lexeme_doc_set(&mut self, store: &mut impl GinStore, lexeme: &str) -> Result<DocSet> {
+  pub async fn lexeme_doc_set(&self, store: &mut impl GinStore, lexeme: &str) -> Result<DocSet> {
     let mut out = DocSet::new();
+    let mut escaped = Vec::with_capacity(lexeme.len());
+    push_lexeme(&mut escaped, lexeme);
     let chunk_begin = self.key.chunk_lexeme_prefix(lexeme);
     let chunk_end = strinc(&chunk_begin).unwrap_or_default();
-    for (key, value) in store.scan(&chunk_begin, &chunk_end)? {
-      let Some((_, chunk)) = self.key.parse_chunk_key(&key) else {
-        continue;
+    let mut cursor = chunk_begin;
+    loop {
+      let page = store.scan(&cursor, &chunk_end, SCAN_PAGE).await?;
+      let Some((last_key, _)) = page.last() else {
+        break;
       };
-      let bitmap = RoaringBitmap::deserialize_from(value.as_slice())?;
-      if !bitmap.is_empty() {
-        out.chunk_li.insert(chunk, bitmap);
+      cursor = after_key(last_key);
+      for (key, value) in page {
+        let Some((found, chunk)) = self.key.parse_chunk_key(&key) else {
+          continue;
+        };
+        if found != escaped.as_slice() {
+          continue;
+        }
+        let bitmap = RoaringBitmap::deserialize_from(value.as_slice())?;
+        if !bitmap.is_empty() {
+          out.chunk_li.insert(chunk, bitmap);
+        }
+      }
+      if past_end(&cursor, &chunk_end) {
+        break;
       }
     }
-    let begin = self.key.delta_prefix(lexeme);
-    let end = strinc(&begin).unwrap_or_default();
-    for (key, value) in store.scan(&begin, &end)? {
-      let Some((_, doc_id)) = self.key.parse_delta(&key) else {
-        continue;
+    let delta_begin = self.key.delta_prefix(lexeme);
+    let delta_end = strinc(&delta_begin).unwrap_or_default();
+    let mut cursor = delta_begin;
+    loop {
+      let page = store.scan(&cursor, &delta_end, SCAN_PAGE).await?;
+      let Some((last_key, _)) = page.last() else {
+        break;
       };
-      apply_delta(&mut out, doc_id, &value)?;
+      cursor = after_key(last_key);
+      for (key, value) in page {
+        let Some((found, doc_id)) = self.key.parse_delta(&key) else {
+          continue;
+        };
+        if found != escaped.as_slice() {
+          continue;
+        }
+        apply_delta(&mut out, doc_id, &value)?;
+      }
+      if past_end(&cursor, &delta_end) {
+        break;
+      }
     }
     Ok(out)
   }
 
   /// Posting set of every lexeme starting with `prefix`.
-  pub fn prefix_doc_set(&mut self, store: &mut impl GinStore, prefix: &str) -> Result<DocSet> {
+  ///
+  /// Chunk keys and delta keys are merge-joined by escaped lexeme, so only one
+  /// lexeme's shard set is resident while a prefix matches many lexemes.
+  pub async fn prefix_doc_set(&self, store: &mut impl GinStore, prefix: &str) -> Result<DocSet> {
     if prefix.is_empty() {
       return Ok(DocSet::new());
     }
-    let mut per_lexeme: BTreeMap<Box<str>, DocSet> = BTreeMap::new();
-
     let chunk_begin = self.key.chunk_prefix_scan(prefix);
     let chunk_end = strinc(&chunk_begin).unwrap_or_default();
-    for (key, value) in store.scan(&chunk_begin, &chunk_end)? {
-      if let Some((lexeme, chunk)) = self.key.parse_chunk_key(&key)
-        && lexeme.starts_with(prefix)
-      {
-        let bitmap = RoaringBitmap::deserialize_from(value.as_slice())?;
-        if !bitmap.is_empty() {
-          per_lexeme
-            .entry(lexeme)
-            .or_default()
-            .chunk_li
-            .insert(chunk, bitmap);
-        }
-      }
-    }
-
-    let mut delta_begin = Vec::with_capacity(self.key.prefix().len() + prefix.len());
-    delta_begin.extend_from_slice(self.key.prefix());
-    delta_begin.extend_from_slice(prefix.as_bytes());
+    let delta_begin = self.key.delta_prefix_scan(prefix);
     let delta_end = strinc(&delta_begin).unwrap_or_default();
-    for (key, value) in store.scan(&delta_begin, &delta_end)? {
-      if let Some((lexeme, doc_id)) = self.key.parse_delta(&key)
-        && lexeme.starts_with(prefix)
-      {
-        let set = per_lexeme.entry(lexeme).or_default();
-        apply_delta(set, doc_id, &value)?;
-      }
-    }
-
+    let mut chunks = PageCursor::new(chunk_begin, chunk_end);
+    let mut deltas = PageCursor::new(delta_begin, delta_end);
     let mut out = DocSet::new();
-    for set in per_lexeme.values() {
-      out.or_assign(set);
+    loop {
+      chunks.ensure(store, SCAN_PAGE).await?;
+      deltas.ensure(store, SCAN_PAGE).await?;
+      let chunk_lexeme = chunks.peek_escaped_chunk(&self.key);
+      let delta_lexeme = deltas.peek_escaped_delta(&self.key);
+      let Some(lexeme) = min_lexeme(chunk_lexeme, delta_lexeme).map(<[u8]>::to_vec) else {
+        break;
+      };
+      let mut set = DocSet::new();
+      while let Some(escaped) = chunks.peek_escaped_chunk(&self.key) {
+        if escaped != lexeme.as_slice() {
+          break;
+        }
+        let Some((key, value)) = chunks.pop() else {
+          break;
+        };
+        if let Some((_, chunk)) = self.key.parse_chunk_key(&key) {
+          let bitmap = RoaringBitmap::deserialize_from(value.as_slice())?;
+          if !bitmap.is_empty() {
+            set.chunk_li.insert(chunk, bitmap);
+          }
+        }
+        chunks.ensure(store, SCAN_PAGE).await?;
+      }
+      while let Some(escaped) = deltas.peek_escaped_delta(&self.key) {
+        if escaped != lexeme.as_slice() {
+          break;
+        }
+        let Some((key, value)) = deltas.pop() else {
+          break;
+        };
+        if let Some((_, doc_id)) = self.key.parse_delta(&key) {
+          apply_delta(&mut set, doc_id, &value)?;
+        }
+        deltas.ensure(store, SCAN_PAGE).await?;
+      }
+      out.or_assign(&set);
     }
     Ok(out)
   }
 
   /// Resolves document identifiers back to their stored primary-key [`Handle`]s.
-  pub fn resolve_handle_li(
+  pub async fn resolve_handle_li(
     &self,
     store: &mut impl GinStore,
     doc_id_li: &[u64],
@@ -914,101 +958,165 @@ impl ShardedGin {
     if doc_id_li.is_empty() {
       return Ok(Vec::new());
     }
-    let key_li: Vec<Vec<u8>> = doc_id_li.iter().map(|&id| self.key.doc_key(id)).collect();
-    let raw_li = store.batch_get(&key_li)?;
+    let key_li: Vec<Vec<u8>> = doc_id_li
+      .iter()
+      .map(|&id| self.key.doc_handle_key(id))
+      .collect();
+    let raw_li = store.batch_get(&key_li).await?;
     let mut handle_li = Vec::with_capacity(raw_li.len());
     for raw in raw_li.into_iter().flatten() {
-      handle_li.push(decode_doc_handle(&raw)?);
+      handle_li.push(decode_handle(&raw)?);
     }
     Ok(handle_li)
   }
 
   /// Every live document id of this index.
-  pub fn all_doc_set(&mut self, store: &mut impl GinStore) -> Result<DocSet> {
-    let begin = self.key.doc_prefix();
+  pub async fn all_doc_set(&self, store: &mut impl GinStore) -> Result<DocSet> {
+    let begin = self.key.doc_handle_prefix();
     let end = strinc(&begin).unwrap_or_default();
     let mut out = DocSet::new();
-    for (key, _) in store.scan(&begin, &end)? {
-      if let Some(doc_id) = self.key.parse_doc(&key) {
-        out.insert(doc_id);
+    let mut cursor = begin;
+    loop {
+      let page = store.scan(&cursor, &end, SCAN_PAGE).await?;
+      let Some((last_key, _)) = page.last() else {
+        break;
+      };
+      cursor = after_key(last_key);
+      for (key, _) in page {
+        if let Some(doc_id) = self.key.parse_doc_handle(&key) {
+          out.insert(doc_id);
+        }
+      }
+      if past_end(&cursor, &end) {
+        break;
       }
     }
     Ok(out)
   }
 
   /// Evaluates the boolean bitmap of `query`.
-  fn eval(&mut self, store: &mut impl GinStore, query: &TsQuery) -> Result<DocSet> {
-    match query {
-      TsQuery::Lexeme(lexeme) => self.lexeme_doc_set(store, lexeme),
-      TsQuery::Prefix(prefix) => self.prefix_doc_set(store, prefix),
-      TsQuery::Weighted { query, .. } => self.eval(store, query),
-      TsQuery::And(item_li) => {
-        let mut flat = Vec::new();
-        collect_and_terms(item_li, &mut flat);
-        // Evaluate selective terms (`Lexeme`) before wide scans (`Prefix`/`Or`/`Not`) so an empty intersection short-circuits before scanning all documents.
-        flat.sort_by_key(|item| query_cost_rank(item));
-        let mut iter = flat.into_iter();
-        let mut out = match iter.next() {
-          Some(first) => self.eval(store, first)?,
-          None => return Ok(DocSet::new()),
-        };
-        if out.is_empty() {
-          return Ok(out);
+  ///
+  /// `Not` inside a phrase or under a weight mask is position- or
+  /// weight-sensitive, so those branches degrade to a superset and defer the
+  /// exact decision to the recheck pass instead of subtracting documents at
+  /// the document level.
+  fn eval<'a, S: GinStore>(
+    &'a self,
+    store: &'a mut S,
+    query: &'a TsQuery,
+  ) -> impl Future<Output = Result<DocSet>> + 'a {
+    Box::pin(async move {
+      match query {
+        TsQuery::Lexeme(lexeme) => self.lexeme_doc_set(store, lexeme).await,
+        TsQuery::Prefix(prefix) => self.prefix_doc_set(store, prefix).await,
+        TsQuery::Weighted { query, weight_mask } => {
+          if *weight_mask == 0 {
+            return Ok(DocSet::new());
+          }
+          if contains_not(query) {
+            return self.all_doc_set(store).await;
+          }
+          self.eval(&mut *store, query).await
         }
-        for item in iter {
-          let other = self.eval(store, item)?;
-          out.and_assign(&other);
+        TsQuery::And(item_li) => {
+          let mut flat = Vec::new();
+          collect_and_term_li(item_li, &mut flat);
+          let mut positive_li = Vec::new();
+          let mut negative_li = Vec::new();
+          for item in flat {
+            match item {
+              TsQuery::Not(inner) => negative_li.push(inner.as_ref()),
+              other => positive_li.push(other),
+            }
+          }
+          if positive_li.is_empty() && negative_li.is_empty() {
+            return Ok(DocSet::new());
+          }
+          // Selective terms first so an empty intersection short-circuits before
+          // a wide prefix or disjunction scan.
+          positive_li.sort_by_key(|item| query_cost_rank(item));
+          let mut out = match positive_li.first() {
+            Some(first) => self.eval(&mut *store, first).await?,
+            None => self.all_doc_set(store).await?,
+          };
+          for item in positive_li.iter().skip(1) {
+            if out.is_empty() {
+              return Ok(out);
+            }
+            let other = self.eval(&mut *store, item).await?;
+            out.and_assign(&other);
+          }
           if out.is_empty() {
-            break;
+            return Ok(out);
+          }
+          for inner in negative_li {
+            if inner.needs_recheck() {
+              continue;
+            }
+            let excluded = self.eval(&mut *store, inner).await?;
+            out.difference_assign(&excluded);
+            if out.is_empty() {
+              break;
+            }
+          }
+          Ok(out)
+        }
+        TsQuery::Or(item_li) => {
+          let mut out = DocSet::new();
+          for item in item_li {
+            let other = self.eval(&mut *store, item).await?;
+            out.or_assign(&other);
+          }
+          Ok(out)
+        }
+        TsQuery::Not(inner) => {
+          if inner.needs_recheck() {
+            return self.all_doc_set(store).await;
+          }
+          let mut universe = self.all_doc_set(store).await?;
+          let excluded = self.eval(&mut *store, inner).await?;
+          universe.difference_assign(&excluded);
+          Ok(universe)
+        }
+        TsQuery::Phrase { left, right, .. } => {
+          let left_not = contains_not(left);
+          let right_not = contains_not(right);
+          match (left_not, right_not) {
+            (true, true) => self.all_doc_set(store).await,
+            (true, false) => self.eval(&mut *store, right).await,
+            (false, true) => self.eval(&mut *store, left).await,
+            (false, false) => {
+              let mut out = self.eval(&mut *store, left).await?;
+              if out.is_empty() {
+                return Ok(out);
+              }
+              let other = self.eval(&mut *store, right).await?;
+              out.and_assign(&other);
+              Ok(out)
+            }
           }
         }
-        Ok(out)
       }
-      TsQuery::Or(item_li) => {
-        let mut out = DocSet::new();
-        for item in item_li {
-          let other = self.eval(store, item)?;
-          out.or_assign(&other);
-        }
-        Ok(out)
-      }
-      TsQuery::Not(inner) => {
-        // `eval` approximates a phrase as plain co-occurrence, so subtracting
-        // it would drop documents where the operands occur but not in order,
-        // e.g. `!('quick' <-> 'brown')` must still match `"brown quick"`.
-        // Return the universe and let `search` verify the exact query.
-        if inner.needs_recheck() {
-          return self.all_doc_set(store);
-        }
-        let mut universe = self.all_doc_set(store)?;
-        let excluded = self.eval(store, inner)?;
-        universe.difference_assign(&excluded);
-        Ok(universe)
-      }
-      TsQuery::Phrase { left, right, .. } => {
-        let mut out = self.eval(store, left)?;
-        let other = self.eval(store, right)?;
-        out.and_assign(&other);
-        Ok(out)
-      }
-    }
+    })
   }
-
   /// Runs one query, verifying exact phrases against stored `tsvector` rows.
-  pub fn search(&mut self, store: &mut impl GinStore, query: &TsQuery) -> Result<Vec<u64>> {
-    let candidate_set = self.eval(store, query)?;
+  pub async fn search(&self, store: &mut impl GinStore, query: &TsQuery) -> Result<Vec<u64>> {
+    let candidate_set = self.eval(store, query).await?;
     let doc_id_li: Vec<u64> = candidate_set.iter().collect();
     if !query.needs_recheck() || doc_id_li.is_empty() {
       return Ok(doc_id_li);
     }
-    let key_li: Vec<Vec<u8>> = doc_id_li.iter().map(|&id| self.key.doc_key(id)).collect();
-    let raw_li = store.batch_get(&key_li)?;
+    let key_li: Vec<Vec<u8>> = doc_id_li
+      .iter()
+      .map(|&id| self.key.doc_vector_key(id))
+      .collect();
+    let raw_li = store.batch_get(&key_li).await?;
     let mut out = Vec::with_capacity(doc_id_li.len());
     for (doc_id, raw_opt) in doc_id_li.into_iter().zip(raw_li) {
       let Some(raw) = raw_opt else {
         continue;
       };
-      let (_, vector) = decode_doc(&raw)?;
+      let vector = TsVector::decode(&raw)?;
       if query.matches(&vector) {
         out.push(doc_id);
       }
@@ -1017,28 +1125,41 @@ impl ShardedGin {
   }
 
   /// Runs one query and returns the matching table primary-key [`Handle`]s.
-  pub fn search_handles(
-    &mut self,
+  pub async fn search_handle_li(
+    &self,
     store: &mut impl GinStore,
     query: &TsQuery,
   ) -> Result<Vec<Handle>> {
-    let candidate_set = self.eval(store, query)?;
+    let candidate_set = self.eval(store, query).await?;
     let doc_id_li: Vec<u64> = candidate_set.iter().collect();
     if doc_id_li.is_empty() {
       return Ok(Vec::new());
     }
-    let key_li: Vec<Vec<u8>> = doc_id_li.iter().map(|&id| self.key.doc_key(id)).collect();
-    let raw_li = store.batch_get(&key_li)?;
-    let need_recheck = query.needs_recheck();
-    let mut handle_li = Vec::with_capacity(raw_li.len());
-    for raw in raw_li.into_iter().flatten() {
-      if need_recheck {
-        let (handle, vector) = decode_doc(&raw)?;
-        if query.matches(&vector) {
-          handle_li.push(handle);
-        }
-      } else {
-        handle_li.push(decode_doc_handle(&raw)?);
+    let handle_key_li: Vec<Vec<u8>> = doc_id_li
+      .iter()
+      .map(|&id| self.key.doc_handle_key(id))
+      .collect();
+    let handle_raw_li = store.batch_get(&handle_key_li).await?;
+    if !query.needs_recheck() {
+      let mut handle_li = Vec::with_capacity(handle_raw_li.len());
+      for raw in handle_raw_li.into_iter().flatten() {
+        handle_li.push(decode_handle(&raw)?);
+      }
+      return Ok(handle_li);
+    }
+    let vector_key_li: Vec<Vec<u8>> = doc_id_li
+      .iter()
+      .map(|&id| self.key.doc_vector_key(id))
+      .collect();
+    let vector_raw_li = store.batch_get(&vector_key_li).await?;
+    let mut handle_li = Vec::with_capacity(doc_id_li.len());
+    for (handle_raw, vector_raw) in handle_raw_li.into_iter().zip(vector_raw_li) {
+      let (Some(handle_raw), Some(vector_raw)) = (handle_raw, vector_raw) else {
+        continue;
+      };
+      let vector = TsVector::decode(&vector_raw)?;
+      if query.matches(&vector) {
+        handle_li.push(decode_handle(&handle_raw)?);
       }
     }
     Ok(handle_li)
@@ -1047,6 +1168,75 @@ impl ShardedGin {
   /// Half-open range of every compressed shard of this index.
   pub fn chunk_range(&self) -> KeyRange {
     KeyRange::prefix_range(&self.key.chunk_prefix())
+  }
+}
+
+/// One paginated scan cursor over a fixed key range.
+struct PageCursor {
+  begin: Vec<u8>,
+  end: Vec<u8>,
+  page: VecDeque<KvPair>,
+  done: bool,
+}
+
+impl PageCursor {
+  /// Creates a cursor over `[begin, end)`.
+  fn new(begin: Vec<u8>, end: Vec<u8>) -> Self {
+    Self {
+      begin,
+      end,
+      page: VecDeque::new(),
+      done: false,
+    }
+  }
+
+  /// Fetches the next page when the buffered one is empty.
+  async fn ensure(&mut self, store: &mut impl GinStore, limit: u32) -> Result<()> {
+    if !self.page.is_empty() || self.done {
+      return Ok(());
+    }
+    if past_end(&self.begin, &self.end) {
+      self.done = true;
+      return Ok(());
+    }
+    let page = store.scan(&self.begin, &self.end, limit).await?;
+    if page.is_empty() {
+      self.done = true;
+      return Ok(());
+    }
+    self.page.extend(page);
+    Ok(())
+  }
+
+  /// Pops one pair and advances the page bound once the page drains.
+  fn pop(&mut self) -> Option<KvPair> {
+    let pair = self.page.pop_front()?;
+    if self.page.is_empty() {
+      self.begin = after_key(&pair.0);
+    }
+    Some(pair)
+  }
+
+  /// Escaped lexeme of the front chunk key.
+  fn peek_escaped_chunk<'a>(&'a self, key: &GinKeySpace) -> Option<&'a [u8]> {
+    key
+      .parse_chunk_key(&self.page.front()?.0)
+      .map(|(esc, _)| esc)
+  }
+
+  /// Escaped lexeme of the front delta key.
+  fn peek_escaped_delta<'a>(&'a self, key: &GinKeySpace) -> Option<&'a [u8]> {
+    key.parse_delta(&self.page.front()?.0).map(|(esc, _)| esc)
+  }
+}
+
+/// Smaller of two optional escaped lexemes.
+fn min_lexeme<'a>(left: Option<&'a [u8]>, right: Option<&'a [u8]>) -> Option<&'a [u8]> {
+  match (left, right) {
+    (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+    (Some(a), None) => Some(a),
+    (None, Some(b)) => Some(b),
+    (None, None) => None,
   }
 }
 
@@ -1064,17 +1254,30 @@ fn apply_delta(out: &mut DocSet, doc_id: u64, value: &[u8]) -> Result<()> {
   Ok(())
 }
 
-fn collect_and_terms<'a>(item_li: &'a [TsQuery], out: &mut Vec<&'a TsQuery>) {
+fn collect_and_term_li<'a>(item_li: &'a [TsQuery], out: &mut Vec<&'a TsQuery>) {
   for item in item_li {
     if let TsQuery::And(nested) = item {
-      collect_and_terms(nested, out);
+      collect_and_term_li(nested, out);
     } else {
       out.push(item);
     }
   }
 }
 
+/// Whether a query subtree contains any `Not` node.
+fn contains_not(query: &TsQuery) -> bool {
+  use TsQuery;
+  match query {
+    TsQuery::Not(_) => true,
+    TsQuery::And(item_li) | TsQuery::Or(item_li) => item_li.iter().any(contains_not),
+    TsQuery::Weighted { query, .. } => contains_not(query),
+    TsQuery::Phrase { left, right, .. } => contains_not(left) || contains_not(right),
+    TsQuery::Lexeme(_) | TsQuery::Prefix(_) => false,
+  }
+}
+
 fn query_cost_rank(query: &TsQuery) -> u8 {
+  use TsQuery;
   match query {
     TsQuery::Lexeme(_) => 0,
     TsQuery::Weighted { query, .. } => query_cost_rank(query),
@@ -1086,62 +1289,23 @@ fn query_cost_rank(query: &TsQuery) -> u8 {
   }
 }
 
-/// Encodes one persisted watermark value.
-#[inline]
-fn encode_reserved(reserved: u64) -> [u8; 8] {
-  reserved.to_be_bytes()
-}
-
-/// Encodes the document row: common-handle flag + length, handle bytes and vector.
-fn encode_doc(handle: &Handle, vector: &TsVector) -> Result<Vec<u8>> {
+/// Encodes one handle value: common flag plus raw handle bytes.
+fn encode_handle(handle: &Handle) -> Vec<u8> {
   let raw = handle.encode_handle();
-  let len_u32 = u32::try_from(raw.len())
-    .ok()
-    .filter(|len| *len < DOC_COMMON_BIT)
-    .ok_or(Error::CorruptRow("document handle too long"))?;
-  let tag = len_u32
-    | if handle.is_common() {
-      DOC_COMMON_BIT
-    } else {
-      0
-    };
-  let encoded_vector = vector.encode();
-  let mut out = Vec::with_capacity(4 + raw.len() + encoded_vector.len());
-  out.extend_from_slice(&tag.to_be_bytes());
+  let mut out = Vec::with_capacity(1 + raw.len());
+  out.push(u8::from(handle.is_common()));
   out.extend_from_slice(&raw);
-  out.extend_from_slice(&encoded_vector);
-  Ok(out)
+  out
 }
 
-fn split_doc_header(raw: &[u8]) -> Result<(Handle, &[u8])> {
-  let (tag_raw, tail) = raw
-    .split_at_checked(4)
-    .ok_or(Error::CorruptRow("document row header"))?;
-  let tag = u32::from_be_bytes(
-    tag_raw
-      .try_into()
-      .map_err(|_| Error::CorruptRow("document handle length"))?,
-  );
-  let is_common = (tag & DOC_COMMON_BIT) != 0;
-  let handle_len = (tag & !DOC_COMMON_BIT) as usize;
-  let (handle_raw, tail) = tail
-    .split_at_checked(handle_len)
-    .ok_or(Error::CorruptRow("document handle bytes"))?;
-  let handle = if is_common {
-    Handle::Common(handle_raw.to_vec())
-  } else {
-    Handle::from_pk_tuple(handle_raw)
-  };
-  Ok((handle, tail))
-}
-
-/// Decodes only the primary-key [`Handle`] of one document row.
-fn decode_doc_handle(raw: &[u8]) -> Result<Handle> {
-  split_doc_header(raw).map(|(handle, _)| handle)
-}
-
-/// Decodes the primary-key [`Handle`] and vector of one document row.
-fn decode_doc(raw: &[u8]) -> Result<(Handle, TsVector)> {
-  let (handle, tail) = split_doc_header(raw)?;
-  Ok((handle, TsVector::decode(tail)?))
+/// Decodes one handle value.
+fn decode_handle(raw: &[u8]) -> Result<Handle> {
+  let (common, body) = raw
+    .split_first()
+    .ok_or(Error::CorruptRow("document handle value"))?;
+  match *common {
+    0 => Ok(Handle::from_pk_tuple(body)),
+    1 => Ok(Handle::Common(body.to_vec())),
+    _ => Err(Error::CorruptRow("document handle flag")),
+  }
 }

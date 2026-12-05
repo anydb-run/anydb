@@ -9,6 +9,7 @@
 
 mod binder;
 mod ddl;
+pub mod rls;
 
 pub use anydb_plan::{BindContext, RoleContext};
 pub use binder::{

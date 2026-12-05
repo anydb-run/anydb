@@ -35,6 +35,7 @@ pg = [
   "dep:anydb_pg_proto",
   "dep:anydb_pg_repl",
   "dep:anydb_pg_binder",
+  "dep:anydb_pg_server",
   "dep:anydb_sql_dialect",
   "dep:anydb_sql_ir",
   "dep:anydb_pg_spi"
@@ -93,6 +94,7 @@ anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_exec = { workspace = true, optional = true }
 anydb_expr.workspace = true
 anydb_fts = { workspace = true, optional = true }
+anydb_fts_core.workspace = true
 anydb_gen = { workspace = true, optional = true }
 anydb_grpc.workspace = true
 anydb_index.workspace = true
@@ -103,6 +105,7 @@ anydb_parser = { workspace = true, optional = true }
 anydb_partition = { workspace = true, optional = true }
 anydb_pg_err = { workspace = true, optional = true }
 anydb_pg_binder = { workspace = true, optional = true }
+anydb_pg_server = { workspace = true, optional = true }
 anydb_sql_dialect = { workspace = true, optional = true }
 anydb_sql_ir = { workspace = true, optional = true }
 anydb_pg_net = { workspace = true, optional = true }

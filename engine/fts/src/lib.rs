@@ -1,32 +1,29 @@
-//! Tier-2 full-text search, row-level security and cluster `LISTEN`/`NOTIFY`.
+//! Stateless, protocol-agnostic sharded GIN engine on TiKV-compatible keys.
 //!
-//! The crate has three independent subsystems:
+//! `anydb_fts` owns one subsystem only: the inverted posting index shared by
+//! PostgreSQL, MariaDB, Oracle and Valkey `FT.*`. Document rows carry a compact
+//! handle lookup and a separate vector row, append-shaped delta keys hold the
+//! online writes, and a background pass folds them into fixed `2^16`-document
+//! `roaring` shards.
 //!
-//! - [`fts`] parses `tsvector`/`tsquery`, tokenizes documents and ranks matches.
-//!   [`gin`] stores its posting lists as append-shaped delta keys that a
-//!   background pass folds into fixed `2^16`-document `roaring` shards. A shard
-//!   stays a few KiB, well below the TiKV 1.5 MiB Raft entry limit, and two
-//!   writers indexing different rows never contend on the same compressed key.
-//! - [`rls`] combines `PERMISSIVE` and `RESTRICT` policies, enforces `WITH CHECK`
-//!   with SQLSTATE `42501`, and builds a `LEAKPROOF` security barrier that keeps
-//!   unsafe user predicates above the policy filters. Mode A `_scope_id`
-//!   isolation stays below `BYPASSRLS`, so a superuser never crosses tenants.
-//! - [`notify`] stages `NOTIFY` in a savepoint-aware transaction overlay, writes
-//!   the surviving events atomically to `SYS_NOTIFY_LOG`, garbage-collects old
-//!   time buckets, and fans committed events to worker reactors through
-//!   `hio_mesh::WakeMatrix`. Session queues release `'A'` frames only at a
-//!   `ReadyForQuery('I')` boundary.
+//! The engine keeps no in-memory index state. Document numbers come from the
+//! cluster-wide `anydb_autoid` sequence, [`GinStore`] is an asynchronous
+//! `!Send` RPITIT that binds directly to a [`anydb_store::SqlTxn`], and
+//! [`gin::TiKvGinStore`] adapts one transaction to the posting-list keyspace.
+//! Any number of stateless compute nodes can therefore index and query the
+//! same physical index without coordination beyond TiKV and `SYS_AUTOID`.
 //!
-//! Everything is single-core state: owners use `&mut`/`Cell` and hand work to
-//! another reactor through the mesh, never through shared maps or locks.
+//! PostgreSQL-only row security and wire `LISTEN`/`NOTIFY` do not belong here;
+//! they live in `anydb_pg_binder` and `anydb_pg_server` respectively.
 
 pub mod error;
-pub mod fts;
 pub mod gin;
-pub mod notify;
-pub mod rls;
 
 /// One owned key/value pair of a store scan.
 pub type KvPair = (Vec<u8>, Vec<u8>);
 
 pub use error::{Error, Result};
+pub use gin::{
+  CHUNK_BITS, CHUNK_DOC_CNT, CHUNK_MASK, CompactReport, DocSet, GinConfig, GinDocAlloc, GinDocKey,
+  GinKeySpace, GinStore, GinWriteKey, SCAN_PAGE, ScanSpan, ShardedGin, TiKvGinStore,
+};

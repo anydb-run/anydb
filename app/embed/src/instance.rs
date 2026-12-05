@@ -13,11 +13,11 @@ use anydb_catalog::{
   CatalogInvalidation, DatabaseMeta, MetaStream, RoleMeta, TenantMeta, usage_bucket_key,
   usage_current_key, usage_lease_key,
 };
-use anydb_ddl::{GcAdvance, GcQueue, Result as DdlResult};
-use anydb_fts::rls::Cmd as RlsCmd;
+use anydb_ddl::{GcAdvance, GcQueue, GcTask, Result as DdlResult};
 use anydb_kv::{
   CdcBatch, CdcClient, GcCoordinator, GcPd, GrpcCdcSource, KvClient, KvResult, MockCluster,
 };
+use anydb_pg_binder::rls::Cmd as RlsCmd;
 use anydb_pg_spi::{
   AuthLookupSpi, ExecOutput, LoginReq, PgResult, SessionAuth, SqlSessionSpi, TxnState,
 };

@@ -85,7 +85,7 @@ pub use module::{EngineModuleDesc, module_addr, module_desc, module_li};
 #[cfg(feature = "pg")]
 pub use repl::EmbedReplBackend;
 #[cfg(feature = "pg")]
-pub use repl_sub::{ConnInfoSpec, EmbedInboundSink, parse_conninfo};
+pub use repl_sub::{ConnInfoSpec, EmbedInboundSink, InboundSinkStorage, parse_conninfo};
 #[cfg(feature = "pg")]
 pub use sql::{EmbedSqlSession, EmbedTable, QueryOutcome};
 pub use usage::UsageFlushMsg;
