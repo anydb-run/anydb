@@ -55,7 +55,7 @@ impl SqlDialect for PgDialect {
       Error::DivisionByZero => "division by zero",
       Error::NumericInvalid(_) | Error::InvalidText(_) => "invalid input syntax",
       Error::NumericNotFinite => "value out of range: not finite",
-      Error::Permission | Error::SysTenant => "permission denied",
+      Error::Permission => "permission denied",
       Error::Conflict => "could not serialize access due to concurrent update",
       Error::LimitExceeded(_) => "program limit exceeded",
       Error::UndefinedTable(_) | Error::Catalog(_) => "relation does not exist",

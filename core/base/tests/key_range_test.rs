@@ -14,7 +14,7 @@ fn prefix_range_stops_at_the_successor() {
 #[test]
 fn all_ff_prefix_reaches_the_keyspace_edge() {
   let range = KeyRange::prefix_range(&[0xFF, 0xFF]);
-  assert!(range.end.is_unbounded());
+  assert!(matches!(range.end, KeyBound::Unbounded));
   assert!(range.contains(&[0xFF, 0xFF, 0x01]));
   assert!(!range.contains(&[0xFE, 0xFF, 0xFF]));
   assert_eq!(strinc(&[0xFF, 0xFF]), None);
@@ -23,7 +23,7 @@ fn all_ff_prefix_reaches_the_keyspace_edge() {
 #[test]
 fn empty_prefix_spans_everything() {
   let range = KeyRange::prefix_range(b"");
-  assert!(range.end.is_unbounded());
+  assert!(matches!(range.end, KeyBound::Unbounded));
   assert!(range.contains(b""));
   assert!(range.contains(b"any key"));
 }

@@ -1,13 +1,9 @@
 use anydb_base::{DatabaseId, PrivFlag, SchemaId, ScopeId, StorageEpoch, TableId, TenantId};
 
 #[test]
-fn tenant_id_reserves_system_zero() {
-  assert!(TenantId::SYS.is_sys());
-  assert_eq!(TenantId::SYS.get(), 0);
-  assert!(TenantId::SYS.check_user().is_err());
-  let user = TenantId::new(7);
-  assert!(!user.is_sys());
-  assert!(user.check_user().is_ok());
+fn tenant_zero_is_the_system_catalog_slot() {
+  assert_eq!(TenantId::new(0).get(), 0);
+  assert_eq!(TenantId::new(7).get(), 7);
 
   let db = DatabaseId::new(11);
   let schema = SchemaId::new(22);

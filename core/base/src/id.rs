@@ -8,8 +8,6 @@ use core::{
   ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not},
 };
 
-use crate::error::Error;
-
 macro_rules! define_id {
   ($name:ident, $raw:ty, $doc:literal) => {
     #[doc = $doc]
@@ -58,27 +56,6 @@ define_id!(
   u64,
   "Identifies one tenant in the 4-level TenantId -> DatabaseId -> SchemaId -> TableId hierarchy; zero is reserved for system catalog metadata."
 );
-
-impl TenantId {
-  /// System tenant holding catalog and cross-tenant metadata.
-  pub const SYS: Self = Self(0);
-
-  /// Whether this is the reserved system tenant.
-  #[inline]
-  pub const fn is_sys(self) -> bool {
-    self.0 == Self::SYS.0
-  }
-
-  /// Rejects [`TenantId::SYS`], accepting every user tenant.
-  #[inline]
-  pub fn check_user(self) -> Result<Self, Error> {
-    if self.is_sys() {
-      Err(Error::SysTenant)
-    } else {
-      Ok(self)
-    }
-  }
-}
 
 define_id!(
   DatabaseId,

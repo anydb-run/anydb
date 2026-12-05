@@ -1,6 +1,5 @@
-use anydb_base::{EngineKind, KeyPrefix, KeyRange, KeyspaceId, RootScope};
+use anydb_base::{EngineKind, KeyspaceId, RootScope};
 
-const KEYSPACE_PREFIX_LEN: usize = 4;
 const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
 
 #[test]
@@ -29,24 +28,11 @@ fn root_scope_default_named_and_numeric_id() {
 }
 
 #[test]
-fn key_prefix_empty_is_an_identity() {
-  let empty = KeyPrefix::empty();
-  assert!(empty.is_empty());
-  assert_eq!(empty.len(), 0);
-  assert!(empty.range().is_all());
-
-  let inner = KeyRange::new(b"a", b"b");
-  assert_eq!(empty.pack_range(&inner), inner);
-  assert_eq!(empty.pack(b"key"), b"key");
-  assert_eq!(empty.strip(b"key"), Some(b"key".as_slice()));
-}
-
-#[test]
 fn keyspace_upper_bound_matches_tikv_api_v2() {
   let normal = KeyspaceId::new(0x0012_3456).unwrap();
   let upper = normal.api_v2_upper_bound();
   assert_eq!(upper.as_slice(), &[b'x', 0x12, 0x34, 0x57]);
-  assert_eq!(upper.len(), KEYSPACE_PREFIX_LEN);
+  assert_eq!(upper.len(), normal.api_v2_prefix().len());
   assert_eq!(upper.to_vec(), vec![b'x', 0x12, 0x34, 0x57]);
 
   let last = KeyspaceId::new(MAX_KEYSPACE_ID).unwrap();

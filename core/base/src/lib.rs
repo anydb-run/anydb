@@ -51,7 +51,7 @@ pub use json::{
 pub use key::{KeyBound, KeyRange, strinc};
 pub use lock::{LockStrength, LockWait};
 pub use numeric::{CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal, SqlDecimal};
-pub use scope::{KeyPrefix, KeyspaceId, RootScope};
+pub use scope::{KeyspaceId, RootScope};
 pub use sql_type::SqlType;
 pub use sqlstate::{
   SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DATA_EXCEPTION,

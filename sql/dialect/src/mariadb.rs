@@ -73,7 +73,7 @@ impl SqlDialect for MariaDbDialect {
         vendor_errno: 1292,
         message: "Truncated incorrect value",
       },
-      Error::Permission | Error::SysTenant => DialectDiag {
+      Error::Permission => DialectDiag {
         code: "42000",
         vendor_errno: 1142,
         message: "Access denied for command",

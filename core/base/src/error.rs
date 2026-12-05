@@ -56,10 +56,6 @@ pub enum Error {
   #[error("permission denied")]
   Permission,
 
-  /// The reserved system tenant is not a user database.
-  #[error("system tenant is reserved")]
-  SysTenant,
-
   /// Write-write, read-set or scan conflict; retrying is safe.
   #[error("transaction conflict")]
   Conflict,
@@ -150,11 +146,6 @@ pub enum Error {
 }
 
 impl Error {
-  /// Whether the caller may safely retry the whole transaction.
-  pub const fn is_retryable(&self) -> bool {
-    matches!(self, Self::Conflict)
-  }
-
   /// ISO SQLSTATE code exposed by the server layer.
   pub const fn sqlstate(&self) -> &'static str {
     match self {
@@ -162,7 +153,7 @@ impl Error {
       Self::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
       Self::NumericInvalid(_) | Self::InvalidText(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
       Self::InvalidParameter(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
-      Self::Permission | Self::SysTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::Permission => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::Conflict => SQLSTATE_SERIALIZATION_FAILURE,
       Self::LimitExceeded(_) => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
       Self::UndefinedTable(_) | Self::Catalog(_) => SQLSTATE_UNDEFINED_TABLE,
@@ -222,7 +213,6 @@ impl Error {
       Self::DivisionByZero => SqlDiag::new(sqlstate, "division by zero"),
       Self::NumericNotFinite => SqlDiag::new(sqlstate, "numeric value is not finite"),
       Self::Permission => SqlDiag::new(sqlstate, "permission denied"),
-      Self::SysTenant => SqlDiag::new(sqlstate, "system tenant is reserved"),
       Self::Conflict => SqlDiag::new(sqlstate, "transaction conflict"),
       Self::DatumType => SqlDiag::new(sqlstate, "datatype mismatch"),
       Self::Auth => SqlDiag::new(sqlstate, "authentication failed"),

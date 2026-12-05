@@ -23,7 +23,6 @@ fn sample_error_li() -> Vec<Error> {
     Error::InvalidParameter("limit"),
     Error::NumericNotFinite,
     Error::Permission,
-    Error::SysTenant,
     Error::Conflict,
     Error::LimitExceeded("depth"),
     Error::UndefinedTable("users"),

@@ -208,10 +208,10 @@ pub(crate) fn write_scalar_text(datum: Datum<'_>, out: &mut impl fmt::Write) -> 
       let _ = write_date(out, day);
     }
     Datum::Time(micro) => {
-      let _ = write_time(out, micro.rem_euclid(MICRO_PER_DAY));
+      let _ = write_time(out, normalize_time_micro(micro));
     }
     Datum::TimeTz(micro, offset) => {
-      let _ = write_time_tz(out, micro.rem_euclid(MICRO_PER_DAY), offset);
+      let _ = write_time_tz(out, normalize_time_micro(micro), offset);
     }
     Datum::Interval(value) => {
       let _ = write!(out, "{value}");
@@ -222,6 +222,16 @@ pub(crate) fn write_scalar_text(datum: Datum<'_>, out: &mut impl fmt::Write) -> 
     _ => return Err(Error::DatumType),
   }
   Ok(())
+}
+
+/// Normalizes a `time` microsecond count while preserving PostgreSQL's legal
+/// end-of-day value (`24:00:00`, exactly `MICRO_PER_DAY`).
+fn normalize_time_micro(micro: i64) -> i64 {
+  if (0..=MICRO_PER_DAY).contains(&micro) {
+    micro
+  } else {
+    micro.rem_euclid(MICRO_PER_DAY)
+  }
 }
 
 fn write_float_json(value: f64, out: &mut String) {
