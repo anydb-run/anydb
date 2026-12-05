@@ -1,0 +1,284 @@
+//! query portion of the active session state machine.
+
+use super::*;
+
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Executes one `SimpleQuery` message.
+  pub(super) async fn simple_query(&mut self, sql: &str) -> Result<Control> {
+    self.in_pipeline = false;
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if self.replication && R::is_repl_cmd(trimmed) && !has_unquoted_semicolon(trimmed) {
+      let control = self.repl_query(trimmed).await?;
+      if matches!(control, Control::Close) {
+        return Ok(Control::Close);
+      }
+      self.sync_txn();
+      encode::send_ready(&mut self.conn, self.txn)?;
+      return Ok(Control::StopBatch);
+    }
+    let frag_li = match query::split_simple(sql) {
+      Ok(frag_li) => frag_li,
+      Err(diag) => {
+        if self.txn != TransactionStatus::Idle {
+          self.mark_failed().await;
+        }
+        encode::send_error(&mut self.conn, &diag)?;
+        self.sync_txn();
+        encode::send_ready(&mut self.conn, self.txn)?;
+        return Ok(Control::StopBatch);
+      }
+    };
+    // A multi-statement simple query runs in one implicit transaction, so a
+    // later failure rolls back the earlier writes instead of auto-committing
+    // them independently.
+    if frag_li.len() > 1
+      && self.txn == TransactionStatus::Idle
+      && frag_li.iter().all(|frag| {
+        sql_is_batchable(frag.text)
+          && !(self.replication && R::is_repl_cmd(frag.text))
+          && guc::detect_guc_cmd(frag.text).is_none()
+      })
+    {
+      let budget = self.timeout.statement_budget(Instant::now());
+      let abort = self.cancel.token.clone();
+      match timeout::race(
+        self.session.begin_simple_batch(budget, &abort),
+        budget,
+        &abort,
+      )
+      .await
+      {
+        timeout::Race::Done(Ok(())) => {}
+        timeout::Race::Done(Err(diag)) => {
+          encode::send_error(&mut self.conn, &diag)?;
+          self.sync_txn();
+          encode::send_ready(&mut self.conn, self.txn)?;
+          return Ok(Control::StopBatch);
+        }
+        timeout::Race::Abort => {
+          if self.shutdown_terminate().await? {
+            return Ok(Control::Close);
+          }
+          self.rearm_cancel();
+          encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+          self.sync_txn();
+          encode::send_ready(&mut self.conn, self.txn)?;
+          return Ok(Control::StopBatch);
+        }
+        timeout::Race::Timeout(kind) => {
+          self.registry.abort(self.pid);
+          encode::send_diag(
+            &mut self.conn,
+            &timeout::timeout_diag(kind),
+            timeout::timeout_severity(kind),
+          )?;
+          self.sync_txn();
+          encode::send_ready(&mut self.conn, self.txn)?;
+          return Ok(Control::StopBatch);
+        }
+      }
+      let mut commit = true;
+      for frag in frag_li {
+        match pinned(|| self.run_fragment(frag.text, frag.char_base)).await? {
+          Control::Continue => {}
+          Control::StopBatch => {
+            commit = false;
+            break;
+          }
+          Control::Close => {
+            let _ = self.session.end_simple_batch(false).await;
+            return Ok(Control::Close);
+          }
+        }
+      }
+      if self.copy_in.is_some() {
+        return Ok(Control::StopBatch);
+      }
+      if let Err(diag) = self.session.end_simple_batch(commit).await {
+        encode::send_error(&mut self.conn, &diag)?;
+      }
+      self.sync_txn();
+      encode::send_ready(&mut self.conn, self.txn)?;
+      return Ok(Control::StopBatch);
+    }
+    if frag_li.is_empty() {
+      encode::send_be(&mut self.conn, &BeMessage::EmptyQueryResponse)?;
+    } else {
+      for frag in frag_li {
+        match pinned(|| self.run_fragment(frag.text, frag.char_base)).await? {
+          Control::Continue => {}
+          Control::StopBatch => break,
+          Control::Close => return Ok(Control::Close),
+        }
+      }
+    }
+    if self.copy_in.is_some() {
+      return Ok(Control::StopBatch);
+    }
+    self.sync_txn();
+    encode::send_ready(&mut self.conn, self.txn)?;
+    Ok(Control::StopBatch)
+  }
+
+  /// Runs one fragment of a simple query.
+  pub(super) async fn run_fragment(&mut self, sql: &str, char_base: u32) -> Result<Control> {
+    // A failed transaction must reach the executor so it answers `25P02`
+    // instead of the front end silently applying a server-owned GUC.
+    if self.txn != TransactionStatus::FailedTransaction
+      && let Some(cmd) = guc::detect_guc_cmd(sql)
+    {
+      return pinned(|| self.apply_guc(cmd)).await;
+    }
+    if let Some(_snapshot) = query::set_transaction_snapshot(sql)
+      && self.txn == TransactionStatus::Idle
+    {
+      let diag = PgDiag::new(
+        SQLSTATE_ACTIVE_SQL_TXN,
+        "SET TRANSACTION SNAPSHOT can only be used in a transaction block",
+      )
+      .with_hint("Start a transaction block with BEGIN first.");
+      encode::send_error(&mut self.conn, &diag)?;
+      self.sync_txn();
+      return Ok(Control::StopBatch);
+    }
+    if self.replication && R::is_repl_cmd(sql) {
+      return pinned(|| self.repl_query(sql)).await;
+    }
+    pinned(|| self.run_statement(sql, char_base)).await
+  }
+
+  /// Runs one SQL statement through the executor.
+  pub(super) async fn run_statement(&mut self, sql: &str, char_base: u32) -> Result<Control> {
+    let budget = self.timeout.statement_budget(Instant::now());
+    let abort = self.cancel.token.clone();
+    let raced = pinned(|| {
+      timeout::race(
+        self.session.execute_simple(sql, budget, &abort),
+        budget,
+        &abort,
+      )
+    })
+    .await;
+    match raced {
+      timeout::Race::Done(Ok(out_li)) => {
+        let mut copy_tag = None;
+        let mut syncs_guc = false;
+        for out in &out_li {
+          syncs_guc |= output_syncs_guc(out);
+          encode::send_output(&mut self.conn, out)?;
+          if self.conn.stream.pending_out() >= RESULT_FLUSH_BYTES {
+            self.conn.flush().await?;
+          }
+          match out {
+            ExecOutput::CopyIn { .. } => {
+              self.copy_in = Some(false);
+              self.refresh_timeout();
+              self.sync_txn();
+              return Ok(Control::StopBatch);
+            }
+            ExecOutput::CopyOut(start) => copy_tag = Some(start.cmd_tag.to_string()),
+            ExecOutput::RowSet(_) | ExecOutput::Command { .. } => {}
+          }
+        }
+        drop(out_li);
+        if syncs_guc {
+          self.sync_guc_from_session();
+        }
+        if let Some(tag) = copy_tag {
+          let control = self.stream_copy_out(&tag, budget, &abort).await?;
+          self.refresh_timeout();
+          self.sync_txn();
+          return Ok(control);
+        }
+        self.refresh_timeout();
+        self.sync_txn();
+        Ok(Control::Continue)
+      }
+      timeout::Race::Done(Err(diag)) => {
+        // During shutdown the executor's cooperative cancellation is reported
+        // as the administrator FATAL, not as an ordinary query error.
+        if self.shutdown_terminate().await? {
+          return Ok(Control::Close);
+        }
+        encode::send_error(&mut self.conn, &query::offset_diag(*diag, char_base))?;
+        self.sync_txn();
+        Ok(Control::StopBatch)
+      }
+      timeout::Race::Abort => {
+        if self.shutdown_terminate().await? {
+          return Ok(Control::Close);
+        }
+        self.mark_failed().await;
+        self.rearm_cancel();
+        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+        self.sync_txn();
+        Ok(Control::StopBatch)
+      }
+      timeout::Race::Timeout(kind) => {
+        self.registry.abort(self.pid);
+        if kind.is_fatal() {
+          self.rollback().await;
+        } else {
+          self.mark_failed().await;
+        }
+        encode::send_diag(
+          &mut self.conn,
+          &timeout::timeout_diag(kind),
+          timeout::timeout_severity(kind),
+        )?;
+        if kind.is_fatal() {
+          return Ok(Control::Close);
+        }
+        self.rearm_cancel();
+        self.sync_txn();
+        Ok(Control::StopBatch)
+      }
+    }
+  }
+
+  /// Applies a server-owned GUC command.
+  pub(super) async fn apply_guc(&mut self, cmd: GucCmd) -> Result<Control> {
+    match cmd {
+      GucCmd::Show => self.send_show_guc()?,
+      GucCmd::Set(value) => {
+        let text = if value { GUC_ON } else { GUC_OFF };
+        if let Err(diag) = self.session.set_guc(ON_CONFLICT_DEFER_AUTOID, text).await {
+          if self.txn != TransactionStatus::Idle {
+            self.mark_failed().await;
+            self.sync_txn();
+          }
+          encode::send_error(&mut self.conn, &diag)?;
+          return Ok(Control::StopBatch);
+        }
+        self.guc.apply(cmd);
+        self.refresh_timeout();
+        encode::send_command(&mut self.conn, cmd.tag())?;
+      }
+      GucCmd::Reset => {
+        if let Err(diag) = self.session.set_guc(ON_CONFLICT_DEFER_AUTOID, GUC_ON).await {
+          if self.txn != TransactionStatus::Idle {
+            self.mark_failed().await;
+            self.sync_txn();
+          }
+          encode::send_error(&mut self.conn, &diag)?;
+          return Ok(Control::StopBatch);
+        }
+        self.guc.apply(cmd);
+        self.refresh_timeout();
+        encode::send_command(&mut self.conn, cmd.tag())?;
+      }
+    }
+    Ok(Control::Continue)
+  }
+
+  /// Replies to `SHOW anydb.on_conflict_defer_autoid`.
+  pub(super) fn send_show_guc(&mut self) -> Result<()> {
+    let field = FieldDescription::new(ON_CONFLICT_DEFER_AUTOID, SqlType::Text, FormatCode::Text);
+    encode::send_row_description(&mut self.conn, slice::from_ref(&field))?;
+    let value = self.guc.defer_autoid_text();
+    let field_li = [Some(value.as_bytes())];
+    let row: DataRowFieldList<'_> = Cow::Borrowed(&field_li);
+    encode::send_row_list(&mut self.conn, slice::from_ref(&row))?;
+    encode::send_command(&mut self.conn, GucCmd::Show.tag())
+  }
+}

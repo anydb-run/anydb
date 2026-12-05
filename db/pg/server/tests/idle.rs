@@ -70,7 +70,7 @@ fn dehydration_releases_encoder_scratch_capacity() {
     proto_ver: 0x0003_0000,
     replication: false,
     secret: CancelSecret::Mac([7; 4]),
-    auth: Box::new(idle_auth()),
+    auth: Rc::new(idle_auth()),
     guc: Some(Box::new(GucDelta {
       setting_li: vec![GucSetting {
         key: "anydb.on_conflict_defer_autoid".into(),
@@ -82,6 +82,7 @@ fn dehydration_releases_encoder_scratch_capacity() {
     cfg: StreamCfg::default(),
     pool: Rc::new(BufPool::new()),
     idle_deadline_ms: 0,
+    idle_timeout_ms: 0,
   };
 
   let overlay = session.dehydrate_overlay().expect("overlay");

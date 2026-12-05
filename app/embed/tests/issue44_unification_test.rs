@@ -14,7 +14,6 @@ use anydb_pg_proto::{
   AuthLookup, BindReq, ExecOutput, SqlSessionSpi, TransactionStatus, borrowed_param_li,
   format_code_li,
 };
-use anydb_pg_repl::ReplBackend;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -764,9 +763,8 @@ fn non_mock_engine_repl_and_instance_gc_readiness() -> TestResult {
 
     let cfg = AnyDbConfig::default();
     let mut instance = AnyDbInstance::new(cfg).await?;
-    let engine = instance.engine_handle();
 
-    // EmbedReplBackend over EngineCtx supports historical read_at and poll.
+    // EmbedReplBackend over EngineCtx supports slot persistence and poll.
     let mut session = instance.session()?;
     let _ = session
       .execute("CREATE TABLE repl_t (id int8 PRIMARY KEY, v text)")
@@ -774,13 +772,6 @@ fn non_mock_engine_repl_and_instance_gc_readiness() -> TestResult {
     let _ = session
       .execute("INSERT INTO repl_t VALUES (1, 'one')")
       .await;
-
-    let repl = engine.repl_backend(session.tenant_id().get(), session.database_id().get());
-    let head_ts = engine.tso.tso().await?;
-    let snap_val = repl
-      .read_at(b"nonexistent_key", head_ts.saturating_sub(1))
-      .await?;
-    assert!(snap_val.is_none());
 
     // Instance infra_tick drives SYS_GC_LEASE + CDC + usage compaction; shutdown releases slot.
     let _ = instance.infra_tick().await?;

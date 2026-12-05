@@ -5,7 +5,6 @@ use std::{net::SocketAddr, rc::Rc};
 
 use anydb_base::Oid;
 use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi, SessionIdentity};
-use anydb_net::IdleSlot;
 use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::{GucDelta, GucSetting};
 use hio_buf::BufPool;
@@ -18,18 +17,16 @@ use crate::{
 };
 
 /// Initial capacity when encoding a non-empty PostgreSQL session overlay.
-///
-/// The encoder starts from one page-sized scratch block and shrinks the result
-/// to its encoded length before the overlay is parked.
 pub const OVERLAY_INITIAL_CAPACITY: usize = 256;
 /// Serialized overlay flag: section present.
 const SECTION_PRESENT: u8 = 1;
+/// Smallest encoded width of one GUC setting: two `u32` length prefixes.
+const GUC_MIN_WIDTH: usize = 8;
+/// Smallest encoded width of one prepared entry: name/sql lengths and OID count.
+const PREP_MIN_WIDTH: usize = 12;
 
 /// Copied session overlay recovered from an idle connection.
 pub type Overlay = (Option<Box<GucDelta>>, Option<Box<PrepTable>>);
-
-/// Inline idle slot alias preserved for crate-level documentation and callers.
-pub type IdleConn = IdleSlot<PgIdleSession>;
 
 /// PostgreSQL session state parked inside [`anydb_net::IdleConnPool`].
 pub struct PgIdleSession {
@@ -43,8 +40,8 @@ pub struct PgIdleSession {
   pub replication: bool,
   /// Cancellation secret derived for this connection generation.
   pub secret: CancelSecret,
-  /// Immutable authentication facts.
-  pub auth: Box<SessionIdentity>,
+  /// Immutable authentication facts shared by every rehydration.
+  pub auth: Rc<SessionIdentity>,
   /// Copy-on-write GUC overlay.
   pub guc: Option<Box<GucDelta>>,
   /// Prepared statement table.
@@ -57,6 +54,8 @@ pub struct PgIdleSession {
   pub pool: Rc<BufPool>,
   /// Coarse Unix millisecond deadline for `idle_session_timeout`, or `0` if unlimited.
   pub idle_deadline_ms: u64,
+  /// Resolved `idle_session_timeout` used to re-arm after an inline heartbeat.
+  pub idle_timeout_ms: u64,
 }
 
 impl IdleSessionSpi for PgIdleSession {
@@ -82,11 +81,13 @@ impl IdleSessionSpi for PgIdleSession {
       return None;
     }
     let mut payload = Vec::with_capacity(OVERLAY_INITIAL_CAPACITY);
-    encode_guc(&mut payload, self.guc.as_deref());
-    encode_prep(&mut payload, self.prep.as_deref());
-    // A typical session overlay encodes to a few dozen bytes. The boxed slice
-    // drops the scratch capacity so a million parked connections retain only
-    // the bytes they actually use.
+    if !encode_guc(&mut payload, self.guc.as_deref())
+      || !encode_prep(&mut payload, self.prep.as_deref())
+    {
+      // An overlay larger than a `u32` length field is not representable; keep
+      // the live state instead of silently truncating it.
+      return None;
+    }
     self.guc = None;
     self.prep = None;
     Some(DehydratedOverlay {
@@ -96,38 +97,51 @@ impl IdleSessionSpi for PgIdleSession {
   }
 
   fn rehydrate_overlay(&mut self, _epoch: u64, payload: &[u8]) -> Result<(), anydb_base::Error> {
-    let (guc, prep) = decode_overlay(payload);
+    let (guc, prep) =
+      decode_overlay(payload).map_err(|_| anydb_base::Error::Codec("corrupt idle overlay"))?;
     self.guc = guc;
     self.prep = prep;
     Ok(())
   }
 }
 
-/// Appends the GUC overlay section.
-fn encode_guc(out: &mut Vec<u8>, guc: Option<&GucDelta>) {
+/// Appends the GUC overlay section; `false` when a length overflows `u32`.
+fn encode_guc(out: &mut Vec<u8>, guc: Option<&GucDelta>) -> bool {
   match guc {
     Some(guc) if !guc.setting_li.is_empty() => {
       out.push(SECTION_PRESENT);
-      push_u32(out, guc.setting_li.len() as u32);
+      let Ok(cnt) = u32::try_from(guc.setting_li.len()) else {
+        return false;
+      };
+      push_u32(out, cnt);
       for setting in &guc.setting_li {
-        push_str(out, setting.key.as_str());
-        push_str(out, setting.val.as_str());
+        if !push_str(out, setting.key.as_str()) || !push_str(out, setting.val.as_str()) {
+          return false;
+        }
       }
     }
     _ => out.push(0),
   }
+  true
 }
 
 /// Appends the prepared statement section.
-fn encode_prep(out: &mut Vec<u8>, prep: Option<&PrepTable>) {
+fn encode_prep(out: &mut Vec<u8>, prep: Option<&PrepTable>) -> bool {
   match prep {
     Some(prep) if !prep.is_empty() => {
       out.push(SECTION_PRESENT);
-      push_u32(out, prep.len() as u32);
+      let Ok(cnt) = u32::try_from(prep.len()) else {
+        return false;
+      };
+      push_u32(out, cnt);
       for (name, entry) in prep {
-        push_str(out, name.as_str());
-        push_str(out, &entry.sql);
-        push_u32(out, entry.param_oid_li.len() as u32);
+        if !push_str(out, name.as_str()) || !push_str(out, &entry.sql) {
+          return false;
+        }
+        let Ok(oid_cnt) = u32::try_from(entry.param_oid_li.len()) else {
+          return false;
+        };
+        push_u32(out, oid_cnt);
         for oid in &entry.param_oid_li {
           push_u32(out, oid.get());
         }
@@ -135,12 +149,17 @@ fn encode_prep(out: &mut Vec<u8>, prep: Option<&PrepTable>) {
     }
     _ => out.push(0),
   }
+  true
 }
 
-/// Appends a length-prefixed byte string.
-fn push_str(out: &mut Vec<u8>, value: &str) {
-  push_u32(out, value.len() as u32);
+/// Appends a length-prefixed byte string; `false` when the length overflows.
+fn push_str(out: &mut Vec<u8>, value: &str) -> bool {
+  let Ok(len) = u32::try_from(value.len()) else {
+    return false;
+  };
+  push_u32(out, len);
   out.extend_from_slice(value.as_bytes());
+  true
 }
 
 /// Appends a big-endian `u32`.
@@ -148,12 +167,15 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
   out.extend_from_slice(&value.to_be_bytes());
 }
 
-/// Decodes both overlay sections; malformed input yields empty overlays.
-fn decode_overlay(raw: &[u8]) -> Overlay {
+/// Decodes both overlay sections; malformed input is an error, never silent.
+fn decode_overlay(raw: &[u8]) -> Result<Overlay, ()> {
   let mut cur = Cur { raw, pos: 0 };
-  let guc = cur.guc();
-  let prep = cur.prep();
-  (guc, prep)
+  let guc = cur.guc()?;
+  let prep = cur.prep()?;
+  if cur.pos != raw.len() {
+    return Err(());
+  }
+  Ok((guc, prep))
 }
 
 /// Bounds checked overlay cursor.
@@ -172,71 +194,73 @@ impl<'a> Cur<'a> {
     Some(value)
   }
 
-  /// Reads one big-endian `u32`.
+  /// Reads one big-endian `u32` using checked arithmetic.
   fn u32(&mut self) -> Option<u32> {
-    let raw = self.raw.get(self.pos..self.pos + 4)?;
-    self.pos += 4;
+    let end = self.pos.checked_add(4)?;
+    let raw = self.raw.get(self.pos..end)?;
+    self.pos = end;
     Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
   }
 
-  /// Reads one length-prefixed UTF-8 string.
-  fn string(&mut self) -> Option<LocalHipStr<'static>> {
-    let len = self.u32()? as usize;
-    let raw = self.raw.get(self.pos..self.pos + len)?;
-    self.pos += len;
-    let text = from_utf8(raw).ok()?;
-    Some(LocalHipStr::from(text.to_owned()))
+  /// Borrows one length-prefixed UTF-8 string without copying.
+  fn string(&mut self) -> Option<&'a str> {
+    let len = usize::try_from(self.u32()?).ok()?;
+    let end = self.pos.checked_add(len)?;
+    let raw = self.raw.get(self.pos..end)?;
+    self.pos = end;
+    from_utf8(raw).ok()
   }
 
   /// Reads the GUC section.
-  fn guc(&mut self) -> Option<Box<GucDelta>> {
-    if self.u8()? == 0 {
-      return None;
+  fn guc(&mut self) -> Result<Option<Box<GucDelta>>, ()> {
+    if self.u8().ok_or(())? == 0 {
+      return Ok(None);
     }
-    let cnt = self.u32()? as usize;
-    if cnt > self.raw.len() {
-      return None;
+    let cnt = usize::try_from(self.u32().ok_or(())?).map_err(|_| ())?;
+    if cnt > self.raw.len().saturating_sub(self.pos) / GUC_MIN_WIDTH {
+      return Err(());
     }
-    let mut delta = GucDelta {
-      setting_li: Vec::with_capacity(cnt.min(self.raw.len())),
-    };
+    let mut setting_li = Vec::with_capacity(cnt);
     for _ in 0..cnt {
-      let key = self.string()?;
-      let val = self.string()?;
-      delta.setting_li.push(GucSetting { key, val });
+      let key = self.string().ok_or(())?;
+      let val = self.string().ok_or(())?;
+      setting_li.push(GucSetting {
+        key: LocalHipStr::from(key.to_owned()),
+        val: LocalHipStr::from(val.to_owned()),
+      });
     }
-    Some(Box::new(delta))
+    Ok(Some(Box::new(GucDelta { setting_li })))
   }
 
   /// Reads the prepared statement section.
-  fn prep(&mut self) -> Option<Box<PrepTable>> {
-    if self.u8()? == 0 {
-      return None;
+  fn prep(&mut self) -> Result<Option<Box<PrepTable>>, ()> {
+    if self.u8().ok_or(())? == 0 {
+      return Ok(None);
     }
-    let cnt = self.u32()? as usize;
-    if cnt > self.raw.len() {
-      return None;
+    let cnt = usize::try_from(self.u32().ok_or(())?).map_err(|_| ())?;
+    if cnt > self.raw.len().saturating_sub(self.pos) / PREP_MIN_WIDTH {
+      return Err(());
     }
     let mut table: PrepTable = HashMap::default();
     for _ in 0..cnt {
-      let name = self.string()?;
-      let sql = self.string()?;
-      let oid_cnt = self.u32()? as usize;
-      if oid_cnt > self.raw.len() {
-        return None;
+      let name = self.string().ok_or(())?;
+      let sql = self.string().ok_or(())?;
+      let oid_cnt = usize::try_from(self.u32().ok_or(())?).map_err(|_| ())?;
+      if oid_cnt > self.raw.len().saturating_sub(self.pos) / 4 {
+        return Err(());
       }
-      let mut param_oid_li = Vec::with_capacity(oid_cnt.min(self.raw.len()));
+      let mut param_oid_li = Vec::with_capacity(oid_cnt);
       for _ in 0..oid_cnt {
-        param_oid_li.push(Oid::new(self.u32()?));
+        param_oid_li.push(Oid::new(self.u32().ok_or(())?));
       }
       table.insert(
-        name,
+        LocalHipStr::from(name.to_owned()),
         PrepEntry {
-          sql: sql.to_string(),
+          sql: sql.to_owned(),
           param_oid_li,
         },
       );
     }
-    Some(Box::new(table))
+    Ok(Some(Box::new(table)))
   }
 }

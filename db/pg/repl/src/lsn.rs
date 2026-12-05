@@ -1,10 +1,11 @@
 //! Deterministic total-order mapping between TiKV commit timestamps and
 //! PostgreSQL log sequence numbers.
 //!
-//! TiKV allocates a monotonically increasing 64-bit TSO whose low 59 bits are
-//! guaranteed to stay unique until 2248. A commit timestamp is therefore a
-//! dense total order over committed transactions. PostgreSQL only needs an LSN
-//! to be monotonic, so the codec maps
+//! TiKV allocates a monotonically increasing 64-bit TSO whose physical part is
+//! Unix milliseconds and whose low [`anydb_base::TSO_LOGICAL_BITS`] bits are a
+//! logical counter. A commit timestamp is therefore a dense total order over
+//! committed transactions. PostgreSQL only needs an LSN to be monotonic, so the
+//! codec maps
 //!
 //! ```text
 //! begin.final_lsn  = commit_ts << 1
@@ -13,8 +14,9 @@
 //! ```
 //!
 //! The low bit reserves one position for the commit record itself, which keeps
-//! `commit_lsn < end_lsn` and leaves every byte of the 59-bit window
-//! representable without collisions.
+//! `commit_lsn < end_lsn`. Because the shift uses only one bit, the full 63-bit
+//! commit timestamp fits a `u64` LSN without collision; with 18 logical bits
+//! that leaves 45 physical millisecond bits, valid until the year 3084.
 
 use anydb_base::now_us;
 use anydb_pg_proto::PG_EPOCH_UNIX_MICRO;
@@ -23,10 +25,10 @@ use ihash::hash64;
 use crate::error::{Error, Result};
 
 /// Number of low TiKV TSO bits that form the replication order.
-pub const TSO_ORDER_BIT_CNT: u32 = 59;
+pub const TSO_ORDER_BIT_CNT: u32 = 63;
 
 /// Largest commit timestamp the LSN mapping can represent.
-pub const TSO_ORDER_MASK: u64 = (1_u64 << TSO_ORDER_BIT_CNT) - 1;
+pub const TSO_ORDER_MASK: u64 = u64::MAX >> 1;
 
 /// Marker bit that distinguishes the commit record position.
 const COMMIT_TAG: u64 = 1;
@@ -36,7 +38,7 @@ const COMMIT_TAG: u64 = 1;
 pub struct LsnTsoCodec;
 
 impl LsnTsoCodec {
-  /// Rejects a commit timestamp outside the advertised 59-bit window.
+  /// Rejects a commit timestamp outside the advertised 63-bit window.
   ///
   /// A deployment runs this assertion once during startup so an unexpected PD
   /// clock change cannot silently alias two transactions onto one LSN.
@@ -118,13 +120,13 @@ impl LsnTsoCodec {
   }
 }
 
-/// Current wall clock as non-negative Unix microseconds.
+/// TSO physical milliseconds of one commit timestamp.
 ///
-/// Lease and snapshot expiry only move forward; a pre-epoch clock reading is
-/// clamped to zero so persisted timestamps remain unsigned.
+/// Cross-node lease and snapshot expiry must advance with the globally monotonic
+/// PD clock rather than a node-local wall clock.
 #[inline]
-pub fn now_stamp() -> u64 {
-  u64::try_from(now_us()).unwrap_or(0)
+pub fn tso_physical_ms(tso: u64) -> u64 {
+  tso >> anydb_base::TSO_LOGICAL_BITS
 }
 
 /// Stable `IDENTIFY_SYSTEM.systemid` bound to one PD cluster and keyspace.

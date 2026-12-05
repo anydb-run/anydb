@@ -5,12 +5,11 @@
 //! that lands on a different core therefore resolves the same `snapshot_ts` and
 //! reads an identical snapshot instead of falling back to a core-local value.
 
-use core::str::from_utf8;
-
 use anydb_catalog::repl_snapshot_key;
 
 use crate::{
   error::{Error, Result},
+  reader::Reader,
   slot::slot_id,
 };
 
@@ -20,7 +19,7 @@ const SNAPSHOT_FORMAT: u8 = 1;
 /// What `CREATE_REPLICATION_SLOT` asked the publisher to do with a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SnapshotAction {
-  /// Take a snapshot that later connections import by slot name.
+  /// Reuse an existing cluster-wide snapshot.
   Use,
   /// Export a new cluster-wide snapshot.
   #[default]
@@ -32,11 +31,14 @@ pub enum SnapshotAction {
 impl SnapshotAction {
   /// Parses the option value `'use'`, `'export'` or `'nothing'`.
   pub fn parse(value: &str) -> Result<Self> {
-    match value {
-      "use" => Ok(Self::Use),
-      "export" => Ok(Self::Export),
-      "nothing" => Ok(Self::Nothing),
-      _ => Err(Error::Syntax(format!("unknown SNAPSHOT action {value}"))),
+    if value.eq_ignore_ascii_case("use") {
+      Ok(Self::Use)
+    } else if value.eq_ignore_ascii_case("export") {
+      Ok(Self::Export)
+    } else if value.eq_ignore_ascii_case("nothing") {
+      Ok(Self::Nothing)
+    } else {
+      Err(Error::Syntax(format!("unknown SNAPSHOT action {value}")))
     }
   }
 
@@ -60,8 +62,8 @@ pub struct SnapshotRecord {
   pub snapshot_ts: u64,
   /// Owner lease that exported the snapshot.
   pub owner_lease: u64,
-  /// Expiry in Unix microseconds.
-  pub ttl_us: u64,
+  /// Expiry in PD TSO physical milliseconds.
+  pub ttl_ms: u64,
   /// Creating database.
   pub db_id: u64,
 }
@@ -69,20 +71,20 @@ pub struct SnapshotRecord {
 impl SnapshotRecord {
   /// Builds an exported snapshot record.
   #[must_use]
-  pub fn new(name: &str, snapshot_ts: u64, owner_lease: u64, ttl_us: u64, db_id: u64) -> Self {
+  pub fn new(name: &str, snapshot_ts: u64, owner_lease: u64, ttl_ms: u64, db_id: u64) -> Self {
     Self {
       name: name.to_owned(),
       snapshot_ts,
       owner_lease,
-      ttl_us,
+      ttl_ms,
       db_id,
     }
   }
 
-  /// Whether the record is still valid at `now_us`.
+  /// Whether the record is still valid at `now_ms`.
   #[inline]
-  pub fn is_live(&self, now_us: u64) -> bool {
-    self.ttl_us > now_us
+  pub fn is_live(&self, now_ms: u64) -> bool {
+    self.ttl_ms > now_ms
   }
 
   /// Encodes the row value.
@@ -91,9 +93,9 @@ impl SnapshotRecord {
     out.push(SNAPSHOT_FORMAT);
     out.extend_from_slice(&self.snapshot_ts.to_be_bytes());
     out.extend_from_slice(&self.owner_lease.to_be_bytes());
-    out.extend_from_slice(&self.ttl_us.to_be_bytes());
+    out.extend_from_slice(&self.ttl_ms.to_be_bytes());
     out.extend_from_slice(&self.db_id.to_be_bytes());
-    let len = u16::try_from(self.name.len()).unwrap_or(u16::MAX);
+    let len = u16::try_from(self.name.len()).unwrap_or_else(|_| floor_boundary(&self.name));
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&self.name.as_bytes()[..usize::from(len)]);
     out
@@ -102,25 +104,23 @@ impl SnapshotRecord {
   /// Decodes a persisted row value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
     let mut r = Reader::new(raw);
-    if r.u8()? != SNAPSHOT_FORMAT {
+    if r.u8().ok_or(Error::Corrupt("snapshot truncated"))? != SNAPSHOT_FORMAT {
       return Err(Error::Corrupt("snapshot format"));
     }
-    let snapshot_ts = r.u64()?;
-    let owner_lease = r.u64()?;
-    let ttl_us = r.u64()?;
-    let db_id = r.u64()?;
-    let len = usize::from(r.u16()?);
-    let name = from_utf8(r.take(len)?)
-      .map_err(|_| Error::Corrupt("snapshot utf8"))?
-      .to_owned();
-    if r.remaining() != 0 {
+    let next = |r: &mut Reader<'_>| r.u64().ok_or(Error::Corrupt("snapshot truncated"));
+    let snapshot_ts = next(&mut r)?;
+    let owner_lease = next(&mut r)?;
+    let ttl_ms = next(&mut r)?;
+    let db_id = next(&mut r)?;
+    let name = r.u16_string().ok_or(Error::Corrupt("snapshot name"))?;
+    if !r.is_empty() {
       return Err(Error::Corrupt("snapshot trailing bytes"));
     }
     Ok(Self {
       name,
       snapshot_ts,
       owner_lease,
-      ttl_us,
+      ttl_ms,
       db_id,
     })
   }
@@ -132,51 +132,11 @@ pub fn snapshot_key(tenant_id: u64, db_id: u64, name: &str) -> Vec<u8> {
   repl_snapshot_key(tenant_id, db_id, slot_id(name))
 }
 
-/// Minimal big-endian reader for persisted snapshot rows.
-struct Reader<'a> {
-  raw: &'a [u8],
-  pos: usize,
-}
-
-impl<'a> Reader<'a> {
-  const fn new(raw: &'a [u8]) -> Self {
-    Self { raw, pos: 0 }
+/// Largest UTF-8 character boundary at or below `u16::MAX`.
+fn floor_boundary(text: &str) -> u16 {
+  let mut end = text.len().min(usize::from(u16::MAX));
+  while end > 0 && !text.is_char_boundary(end) {
+    end -= 1;
   }
-
-  fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-    let end = self
-      .pos
-      .checked_add(len)
-      .ok_or(Error::Corrupt("snapshot length overflow"))?;
-    let chunk = self
-      .raw
-      .get(self.pos..end)
-      .ok_or(Error::Corrupt("snapshot truncated"))?;
-    self.pos = end;
-    Ok(chunk)
-  }
-
-  fn u8(&mut self) -> Result<u8> {
-    Ok(self.take(1)?[0])
-  }
-
-  fn u16(&mut self) -> Result<u16> {
-    let chunk: [u8; 2] = self
-      .take(2)?
-      .try_into()
-      .map_err(|_| Error::Corrupt("snapshot u16"))?;
-    Ok(u16::from_be_bytes(chunk))
-  }
-
-  fn u64(&mut self) -> Result<u64> {
-    let chunk: [u8; 8] = self
-      .take(8)?
-      .try_into()
-      .map_err(|_| Error::Corrupt("snapshot u64"))?;
-    Ok(u64::from_be_bytes(chunk))
-  }
-
-  const fn remaining(&self) -> usize {
-    self.raw.len() - self.pos
-  }
+  u16::try_from(end).unwrap_or(0)
 }

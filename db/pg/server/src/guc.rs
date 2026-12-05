@@ -14,8 +14,6 @@ use hipstr::LocalHipStr;
 
 /// Deferred auto-id behaviour exposed as a session GUC.
 pub const ON_CONFLICT_DEFER_AUTOID: &str = "anydb.on_conflict_defer_autoid";
-/// Startup option forwarded to the executor after login.
-pub const SESSION_REPLICATION_ROLE: &str = "session_replication_role";
 /// Value reported by `SHOW` for a boolean GUC that is enabled.
 pub const GUC_ON: &str = "on";
 /// Value reported by `SHOW` for a boolean GUC that is disabled.
@@ -109,6 +107,11 @@ impl GucState {
 /// produces the authoritative syntax diagnostic.
 #[must_use]
 pub fn detect_guc_cmd(sql: &str) -> Option<GucCmd> {
+  // A SET/SHOW/RESET first word is a cheap O(1) rejection for the vast majority
+  // of statements, before any full-text scan.
+  if !starts_with_guc_verb(sql) {
+    return None;
+  }
   if !contains_ascii_ci(sql.as_bytes(), ON_CONFLICT_DEFER_AUTOID.as_bytes()) {
     return None;
   }
@@ -116,7 +119,9 @@ pub fn detect_guc_cmd(sql: &str) -> Option<GucCmd> {
   let stmt = parsed.stmt(*parsed.stmt_li.first()?);
   match stmt {
     Stmt::Set(set) => {
-      if !name_is_guc(&parsed.arena, set.name) {
+      // `SET LOCAL` is transaction-scoped and must reach the executor so its
+      // rollback semantics stay authoritative.
+      if set.local || !name_is_guc(&parsed.arena, set.name) {
         return None;
       }
       if set.is_default {
@@ -130,6 +135,34 @@ pub fn detect_guc_cmd(sql: &str) -> Option<GucCmd> {
     Stmt::Reset(reset) => name_is_guc(&parsed.arena, reset.name).then_some(GucCmd::Reset),
     _ => None,
   }
+}
+
+/// Whether `sql` begins with `SET`, `SHOW` or `RESET` after whitespace/comments.
+fn starts_with_guc_verb(sql: &str) -> bool {
+  let mut rest = sql.trim_start();
+  loop {
+    if let Some(tail) = rest.strip_prefix("--") {
+      rest = tail
+        .split_once('\n')
+        .map_or("", |(_, next)| next)
+        .trim_start();
+    } else if let Some(tail) = rest.strip_prefix("/*") {
+      rest = tail
+        .split_once("*/")
+        .map_or("", |(_, next)| next)
+        .trim_start();
+    } else {
+      break;
+    }
+  }
+  let bytes = rest.as_bytes();
+  [b"set".as_slice(), b"show".as_slice(), b"reset".as_slice()]
+    .iter()
+    .any(|verb| {
+      bytes.len() > verb.len()
+        && bytes[..verb.len()].eq_ignore_ascii_case(verb)
+        && (bytes[verb.len()].is_ascii_whitespace() || matches!(bytes[verb.len()], b'\'' | b'"'))
+    })
 }
 
 /// Case-insensitive byte substring search.
@@ -158,6 +191,8 @@ struct NamePart<'a> {
   first: Option<&'a str>,
   /// Second component.
   second: Option<&'a str>,
+  /// Whether a third or later component appeared.
+  extra: bool,
 }
 
 impl NamePart<'_> {
@@ -167,11 +202,12 @@ impl NamePart<'_> {
       Some(pair) => pair,
       None => return false,
     };
-    matches!(
-      (self.first, self.second),
-      (Some(first), Some(second))
-        if first.eq_ignore_ascii_case(schema) && second.eq_ignore_ascii_case(name)
-    )
+    !self.extra
+      && matches!(
+        (self.first, self.second),
+        (Some(first), Some(second))
+          if first.eq_ignore_ascii_case(schema) && second.eq_ignore_ascii_case(name)
+      )
   }
 }
 
@@ -194,6 +230,8 @@ fn set_part<'a>(out: &mut NamePart<'a>, part: &'a str) {
     out.first = Some(part);
   } else if out.second.is_none() {
     out.second = Some(part);
+  } else {
+    out.extra = true;
   }
 }
 

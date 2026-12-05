@@ -47,19 +47,19 @@ pub async fn scram_handshake(conn: &mut Conn, verifier: &[u8]) -> Result<()> {
   )
   .await?;
   let final_msg = exchange.client_final(&read_text(conn, AuthKind::SaslResponse).await?)?;
-  send(
+  // The final proof and the success notice travel in one flush.
+  encode::send_be(
     conn,
     &BeMessage::AuthenticationSaslFinal {
       data: final_msg.as_bytes(),
     },
-  )
-  .await?;
-  send(conn, &BeMessage::AuthenticationOk).await?;
+  )?;
+  encode::send_be(conn, &BeMessage::AuthenticationOk)?;
   conn.flush().await?;
   Ok(())
 }
 
-/// Sends one authentication message and flushes it immediately.
+/// Queues one authentication message and flushes it immediately.
 async fn send(conn: &mut Conn, message: &BeMessage<'_>) -> Result<()> {
   encode::send_be(conn, message)?;
   conn.flush().await?;

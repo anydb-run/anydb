@@ -171,12 +171,14 @@ impl<'a> StartupParam<'a> {
 }
 
 /// Settings extracted from the libpq `options` string.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartupOption<'a> {
   /// Tenant selected with `-c tenant=...` or `-c anydb.tenant=...`.
   pub tenant: Option<&'a str>,
   /// `session_replication_role`, preserved for the executor.
   pub session_replication_role: Option<&'a str>,
+  /// Every other `-c key=value` assignment forwarded as a session GUC.
+  pub guc_li: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> StartupOption<'a> {
@@ -215,6 +217,8 @@ fn apply_assignment<'a>(assign: &'a str, out: &mut StartupOption<'a>) {
     out.tenant = Some(value);
   } else if key.eq_ignore_ascii_case("session_replication_role") {
     out.session_replication_role = Some(value);
+  } else {
+    out.guc_li.push((key, value));
   }
 }
 

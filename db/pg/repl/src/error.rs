@@ -6,21 +6,14 @@
 use core::result;
 
 use anydb_base::{
-  SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_PROTOCOL_VIOLATION,
-  SQLSTATE_SYNTAX_ERROR,
+  Error as BaseError, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_SYNTAX_ERROR,
 };
-use anydb_pg_err::PgDiag;
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_DATA_CORRUPTED, SQLSTATE_OBJECT_IN_USE, SQLSTATE_UNDEFINED_OBJECT,
+};
 use thiserror::Error;
-
-/// SQLSTATE `object_in_use`, matching PostgreSQL's `55006`.
-const SQLSTATE_OBJECT_IN_USE: &str = "55006";
-/// SQLSTATE `undefined_object`, matching PostgreSQL's `42704`.
-const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
-/// SQLSTATE `internal_error`, matching PostgreSQL's `XX000`.
-const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
-/// SQLSTATE `data_corrupted`, matching PostgreSQL's `XX001`.
-const SQLSTATE_DATA_CORRUPTED: &str = "XX001";
 
 /// Result alias shared by the replication engine.
 pub type Result<T> = result::Result<T, Error>;
@@ -106,5 +99,31 @@ impl From<Error> for PgDiag {
       Error::Backend(_) | Error::Hook(_) => SQLSTATE_INTERNAL_ERROR,
     };
     PgDiag::new(sqlstate, err.to_string())
+  }
+}
+
+impl From<Error> for BaseError {
+  /// Maps one replication failure onto the engine SPI error surface.
+  ///
+  /// The mapping keeps each category distinct instead of collapsing every
+  /// failure into an opaque IO error, so an engine driver can react to a
+  /// conflict or a limit correctly.
+  fn from(err: Error) -> Self {
+    match err {
+      Error::Syntax(_) | Error::Protocol(_) | Error::BadLsn(_) => {
+        Self::Protocol("logical replication protocol failure")
+      }
+      Error::Unsupported(_) => Self::Unsupported("logical replication feature"),
+      Error::SlotMissing(_) | Error::SnapshotMissing(_) => {
+        Self::Catalog("replication object is missing")
+      }
+      Error::SlotInUse(_) | Error::LeaseFenced(..) => Self::Internal("replication slot is in use"),
+      Error::SlotExists(_) => Self::Catalog("replication slot already exists"),
+      Error::PermissionDenied => Self::Permission,
+      Error::TsoOverflow(_) => Self::Tso("commit timestamp exceeds the LSN window"),
+      Error::BufferOverflow(_) => Self::LimitExceeded("replication buffer"),
+      Error::Corrupt(_) => Self::Codec("corrupt replication state"),
+      Error::Backend(_) | Error::Hook(_) => Self::Internal("replication backend failure"),
+    }
   }
 }

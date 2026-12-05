@@ -6,6 +6,7 @@
 //! filtering already happen inside `engine/cdc`; the heap here only merges the
 //! metadata stream that the catalog emits beside the data feed.
 
+use core::pin::pin;
 use std::collections::VecDeque;
 
 use anydb_cdc::ResolvedHeap;
@@ -17,9 +18,9 @@ use hio_sync::AbortToken;
 
 use crate::{
   backend::{ChangeBatch, MetaEvent, ReplBackend, ReplConfig},
-  command::Origin,
+  command::{Origin, StreamingMode},
   error::Result,
-  lsn::{LsnTsoCodec, lsn_text},
+  lsn::LsnTsoCodec,
   sink::{PgReplSink, RowChange},
   slot::SlotState,
 };
@@ -47,7 +48,7 @@ struct TxnPending {
 /// One step of a pending transaction.
 enum TxnStep {
   Begin { commit_ts: u64, start_ts: u64 },
-  Item { commit_ts: u64, item: StreamItem },
+  Item { commit_ts: u64 },
   Commit { commit_ts: u64 },
 }
 
@@ -62,12 +63,14 @@ pub struct StreamSetup {
   pub publication_oid_li: Option<Vec<u32>>,
   /// Whether tuples use the binary representation.
   pub binary: bool,
-  /// Whether the subscriber negotiated streaming transactions.
-  pub streaming: bool,
+  /// Streaming mode requested by the subscriber.
+  pub streaming: StreamingMode,
   /// Whether the subscriber negotiated two-phase messages.
   pub two_phase: bool,
   /// Whether the subscriber requested logical decoding messages.
   pub logical_message: bool,
+  /// Subscriber-requested start position; `0` resumes at the slot waterline.
+  pub start_lsn: u64,
 }
 
 /// Outbound replication stream owned by one PostgreSQL session.
@@ -76,6 +79,7 @@ pub struct PgReplStream<B: ReplBackend> {
   heap: ResolvedHeap<StreamItem>,
   resolved_ts: u64,
   poll_ts: u64,
+  start_commit_ts: u64,
   started: bool,
   finished: bool,
   txn: Option<TxnPending>,
@@ -87,12 +91,14 @@ impl<B: ReplBackend> PgReplStream<B> {
   /// Creates a stream continuing `slot`.
   #[must_use]
   pub fn new(backend: B, cfg: ReplConfig, slot: SlotState, setup: StreamSetup) -> Self {
-    let poll_ts = slot.confirmed_commit_ts;
+    let start_commit_ts = LsnTsoCodec::lsn_to_commit_ts(setup.start_lsn).unwrap_or(0);
+    let poll_ts = slot.confirmed_commit_ts.max(start_commit_ts);
     Self {
       sink: PgReplSink::new(backend, cfg, slot, setup),
       heap: ResolvedHeap::new(),
       resolved_ts: 0,
       poll_ts,
+      start_commit_ts,
       started: false,
       finished: false,
       txn: None,
@@ -130,7 +136,7 @@ impl<B: ReplBackend> PgReplStream<B> {
   /// `true` means a batch was absorbed, even if it carried no event that is
   /// resolved yet.
   async fn fill(&mut self) -> Result<bool> {
-    self.sink.ensure_lease().await?;
+    self.sink.maintain().await?;
     let Some(batch) = self.sink.poll_batch(self.poll_ts).await? else {
       return Ok(false);
     };
@@ -157,32 +163,51 @@ impl<B: ReplBackend> PgReplStream<B> {
   }
 
   /// Starts one transaction whose commit position is resolved.
+  ///
+  /// Transactions at or below a subscriber-requested `start_lsn` are skipped
+  /// entirely instead of being replayed.
   fn start_txn(&mut self) -> bool {
-    let Some(first) = self.heap.pop_ready(self.resolved_ts) else {
-      return false;
-    };
-    let commit_ts = first.commit_ts;
-    let mut item_li = VecDeque::new();
-    item_li.push_back(first.item);
-    while self.heap.peek_commit_ts() == Some(commit_ts) {
-      if let Some(entry) = self.heap.pop() {
-        item_li.push_back(entry.item);
+    loop {
+      let Some(first) = self.heap.pop_ready(self.resolved_ts) else {
+        return false;
+      };
+      let commit_ts = first.commit_ts;
+      let mut item_li = VecDeque::new();
+      item_li.push_back(first.item);
+      while self.heap.peek_commit_ts() == Some(commit_ts) {
+        if let Some(entry) = self.heap.pop() {
+          item_li.push_back(entry.item);
+        }
       }
+      if commit_ts < self.start_commit_ts {
+        continue;
+      }
+      // A metadata event shares its commit timestamp with the DML of the same
+      // transaction but carries `start_ts = 0`; keep the DML start timestamp so
+      // the synthesized xid stays stable.
+      let start_ts = item_li
+        .iter()
+        .find_map(|item| match item {
+          StreamItem::Data(event) => Some(event.start_ts),
+          StreamItem::Meta(_) => None,
+        })
+        .unwrap_or(first.start_ts);
+      self.txn = Some(TxnPending {
+        commit_ts,
+        start_ts,
+        item_li,
+        begun: false,
+      });
+      return true;
     }
-    self.txn = Some(TxnPending {
-      commit_ts,
-      start_ts: first.start_ts,
-      item_li,
-      begun: false,
-    });
-    true
   }
 
   /// Advances the pending transaction by one message and returns.
   ///
   /// At most one item is applied per call, which lets `next_frame` drain the
-  /// queued frames before the next item is encoded. A transaction larger than
-  /// the buffer bound therefore streams instead of failing.
+  /// queued frames before the next item is encoded. The item is popped only
+  /// after `apply_meta`/`apply_row` completes, so a cancelled future never
+  /// loses a row change.
   async fn step_txn(&mut self) -> Result<()> {
     let step = {
       let Some(txn) = self.txn.as_mut() else {
@@ -194,10 +219,9 @@ impl<B: ReplBackend> PgReplStream<B> {
           commit_ts: txn.commit_ts,
           start_ts: txn.start_ts,
         }
-      } else if let Some(item) = txn.item_li.pop_front() {
+      } else if txn.item_li.front().is_some() {
         TxnStep::Item {
           commit_ts: txn.commit_ts,
-          item,
         }
       } else {
         TxnStep::Commit {
@@ -210,13 +234,25 @@ impl<B: ReplBackend> PgReplStream<B> {
         commit_ts,
         start_ts,
       } => self.sink.begin_txn(commit_ts, start_ts),
-      TxnStep::Item { commit_ts, item } => match item {
-        StreamItem::Meta(meta) => self.sink.apply_meta(commit_ts, &meta).await,
-        StreamItem::Data(event) => {
-          let change = RowChange::from_event(&event);
-          self.sink.apply_row(commit_ts, &change).await
+      TxnStep::Item { commit_ts } => {
+        {
+          let Some(txn) = self.txn.as_ref() else {
+            return Ok(());
+          };
+          match txn.item_li.front() {
+            Some(StreamItem::Meta(meta)) => self.sink.apply_meta(commit_ts, meta).await?,
+            Some(StreamItem::Data(event)) => {
+              let change = RowChange::from_event(event);
+              self.sink.apply_row(commit_ts, &change).await?;
+            }
+            None => {}
+          }
         }
-      },
+        if let Some(txn) = self.txn.as_mut() {
+          txn.item_li.pop_front();
+        }
+        Ok(())
+      }
       TxnStep::Commit { commit_ts } => {
         self.txn = None;
         self.sink.commit_txn(commit_ts)
@@ -248,10 +284,16 @@ impl<B: ReplBackend> ReplStreamSpi for PgReplStream<B> {
           .map_err(|err| Box::new(PgDiag::from(err)))?;
         return Ok(None);
       }
+      // Renew the lease and PD safe point even while one transaction streams
+      // for longer than a lease TTL; the call is a no-op until its interval.
+      self
+        .sink
+        .maintain()
+        .await
+        .map_err(|err| Box::new(PgDiag::from(err)))?;
       if self.txn.is_some() {
-        // Boxing keeps the per-message apply state off the caller's stack;
-        // a publisher future is otherwise embedded whole in the session loop.
-        Box::pin(self.step_txn())
+        self
+          .step_txn()
           .await
           .map_err(|err| Box::new(PgDiag::from(err)))?;
         continue;
@@ -259,9 +301,12 @@ impl<B: ReplBackend> ReplStreamSpi for PgReplStream<B> {
       if self.start_txn() {
         continue;
       }
-      let has_more = match select(Box::pin(self.fill()), abort.aborted()).await {
-        Either::Left(res) => res.map_err(|err| Box::new(PgDiag::from(err)))?,
-        Either::Right(()) => false,
+      let has_more = {
+        let fill = pin!(self.fill());
+        match select(fill, abort.aborted()).await {
+          Either::Left(res) => res.map_err(|err| Box::new(PgDiag::from(err)))?,
+          Either::Right(()) => false,
+        }
       };
       if !has_more {
         self.finished = true;
@@ -307,10 +352,4 @@ impl<B: ReplBackend> ReplStreamSpi for PgReplStream<B> {
     }
     Ok(())
   }
-}
-
-/// Position after which the stream may resume.
-#[inline]
-pub fn resume_text(commit_ts: u64) -> String {
-  lsn_text(LsnTsoCodec::end_lsn(commit_ts))
 }

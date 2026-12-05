@@ -14,15 +14,14 @@ use anydb_pg_proto::{
   FieldDescription, FormatCode, PgOutputVersion, PgResult, ReplHandlerSpi, ReplOutcome,
 };
 use hio_sync::AbortToken;
-use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  backend::{ReplBackend, ReplConfig},
-  command::{CreateSlotReq, ReplCommand, StartReplReq, parse},
+  backend::{ReplBackend, ReplConfig, ReplWrite},
+  command::{CreateSlotReq, ReplCommand, StartReplReq, StreamingMode, parse},
   error::{Error, Result},
-  lsn::{LsnTsoCodec, lsn_text, now_stamp, system_id},
+  lsn::{LsnTsoCodec, lsn_text, system_id, tso_physical_ms},
   publisher::{PgReplStream, StreamSetup},
-  slot::{SlotState, safe_point, service_id, slot_key},
+  slot::{SlotState, safe_point, service_id, slot_key, validate_ident},
   snapshot::{SnapshotAction, SnapshotRecord, snapshot_key},
 };
 
@@ -33,7 +32,6 @@ const LEASE_ATTEMPT_CNT: usize = 4;
 pub struct PgReplService<B: ReplBackend> {
   backend: B,
   cfg: ReplConfig,
-  slot_map: HashMap<u64, SlotState>,
   row_li: Vec<Vec<Option<Vec<u8>>>>,
 }
 
@@ -44,7 +42,6 @@ impl<B: ReplBackend> PgReplService<B> {
     Self {
       backend,
       cfg,
-      slot_map: HashMap::new(),
       row_li: Vec::new(),
     }
   }
@@ -61,9 +58,10 @@ impl<B: ReplBackend> PgReplService<B> {
     &self.cfg
   }
 
-  /// Asserts that the current TSO still fits the 59-bit LSN window.
-  pub fn assert_startup(&self) -> Result<()> {
-    LsnTsoCodec::assert_commit_ts(self.backend.current_tso()).map(|_| ())
+  /// Asserts that the current PD TSO still fits the LSN window.
+  pub async fn assert_startup(&self) -> Result<()> {
+    let tso = self.backend.current_tso().await?;
+    LsnTsoCodec::assert_commit_ts(tso).map(|_| ())
   }
 
   /// Loads one slot from `SYS_REPL_SLOT`.
@@ -74,20 +72,24 @@ impl<B: ReplBackend> PgReplService<B> {
       return Err(Error::SlotMissing(name.to_owned()));
     };
     let state = SlotState::decode(&raw)?;
-    self.slot_map.insert(state.slot_id, state.clone());
+    if state.name != name {
+      return Err(Error::Corrupt("slot name hash collision"));
+    }
     Ok(state)
   }
 
   /// Handles `IDENTIFY_SYSTEM`.
-  fn identify_system(&mut self) {
+  async fn identify_system(&mut self) -> Result<()> {
+    let tso = self.backend.current_tso().await?;
     let identity = system_id(self.backend.cluster_id(), self.backend.keyspace_id());
-    let xlogpos = lsn_text(self.backend.current_lsn());
+    let xlogpos = lsn_text(LsnTsoCodec::end_lsn(tso));
     self.row_li = vec![vec![
       Some(identity.to_string().into_bytes()),
       Some(self.cfg.timeline.to_string().into_bytes()),
       Some(xlogpos.into_bytes()),
       Some(self.cfg.db_name.clone().into_bytes()),
     ]];
+    Ok(())
   }
 
   /// Handles `TIMELINE_HISTORY`.
@@ -105,72 +107,83 @@ impl<B: ReplBackend> PgReplService<B> {
     if !req.plugin.eq_ignore_ascii_case("pgoutput") {
       return Err(Error::Unsupported("output plugin"));
     }
-    if req.name.is_empty() {
-      return Err(Error::Syntax("empty slot name".into()));
-    }
-    let now = now_stamp();
-    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), req.name);
+    let name = req.name.as_ref();
+    validate_ident(name)?;
+    let tso = self.backend.current_tso().await?;
+    LsnTsoCodec::assert_commit_ts(tso)?;
+    let now_ms = tso_physical_ms(tso);
     let snapshot_ts = match req.option.snapshot {
       SnapshotAction::Nothing => 0,
-      SnapshotAction::Export | SnapshotAction::Use => self.backend.current_tso(),
+      SnapshotAction::Use | SnapshotAction::Export => tso,
     };
-    // A fresh slot always starts at its own snapshot position. Reusing an old
-    // slot position here would make the initial COPY skip rows that changed
-    // between the two exports.
-    let mut state = SlotState::new(req.name, req.plugin, self.backend.current_lsn());
-    state.acquire(self.cfg.owner_id, now, self.cfg.lease_ttl_us)?;
+    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let mut state = SlotState::new(name, req.plugin.as_ref(), LsnTsoCodec::end_lsn(tso));
+    state.acquire(self.cfg.owner_id, now_ms, self.cfg.lease_ttl_ms)?;
     // Creation only assigns the first epoch; the lease stays free so another
     // `SO_REUSEPORT` core can claim the slot on `START_REPLICATION` or
-    // `DROP_REPLICATION_SLOT`. `SnapshotRecord.owner_lease` still records
-    // epoch 1 below.
+    // `DROP_REPLICATION_SLOT`.
     state.release();
     state.two_phase = req.option.two_phase;
     state.failover = req.option.failover;
     state.temporary = req.temporary;
-    let consistent_ts = if snapshot_ts == 0 {
-      self.backend.current_tso()
-    } else {
-      snapshot_ts
-    };
     state.snapshot_ts = snapshot_ts;
-    state.confirmed_commit_ts = consistent_ts;
-    state.confirmed_flush_lsn = LsnTsoCodec::commit_lsn(consistent_ts);
-    state.restart_lsn = state.confirmed_flush_lsn;
 
-    let encoded = state.encode();
-    if !self.backend.compare_and_put(&key, None, &encoded).await? {
-      return Err(Error::SlotExists(req.name.to_owned()));
-    }
-    self.slot_map.insert(state.slot_id, state.clone());
-
-    let snapshot_name = if snapshot_ts == 0 {
-      None
-    } else {
-      let record = SnapshotRecord::new(
-        req.name,
+    let snapshot = (req.option.snapshot == SnapshotAction::Export).then(|| {
+      SnapshotRecord::new(
+        name,
         snapshot_ts,
         state.lease_epoch,
-        now.saturating_add(self.cfg.snapshot_ttl_us),
+        now_ms.saturating_add(self.cfg.snapshot_ttl_ms),
         self.cfg.db_id.get(),
-      );
-      let snapshot = snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), req.name);
-      self.backend.put(&snapshot, &record.encode()).await?;
-      // Pin the exported snapshot against PD GC until the record expires or a
-      // subscriber acknowledgement advances the slot.
-      let ttl_s = (self.cfg.snapshot_ttl_us / 1_000_000).min(i64::MAX as u64) as i64;
-      self
+      )
+    });
+    let mut write_li = vec![ReplWrite::Put {
+      key: key.clone(),
+      value: state.encode(),
+    }];
+    if let Some(record) = &snapshot {
+      write_li.push(ReplWrite::Put {
+        key: snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name),
+        value: record.encode(),
+      });
+    }
+    let guard_li = [(key, None)];
+    if !self.backend.write_atomic(&guard_li, &write_li).await? {
+      return Err(Error::SlotExists(name.to_owned()));
+    }
+    if snapshot_ts != 0 {
+      // Round up so a sub-second TTL never disarms PD GC protection.
+      let ttl_s = self
+        .cfg
+        .snapshot_ttl_ms
+        .div_ceil(1_000)
+        .max(1)
+        .min(i64::MAX as u64) as i64;
+      let service = service_id(self.backend.keyspace_id(), state.slot_id);
+      if let Err(err) = self
         .backend
-        .update_service_safe_point(
-          &service_id(self.backend.keyspace_id(), state.slot_id),
-          safe_point(snapshot_ts),
-          ttl_s,
-        )
-        .await?;
-      Some(req.name.to_owned())
-    };
+        .update_service_safe_point(&service, safe_point(snapshot_ts), ttl_s)
+        .await
+      {
+        // PD is not part of the TiKV transaction; remove the two rows so a
+        // failed guard install cannot orphan them.
+        let rollback_li = [
+          ReplWrite::Delete {
+            key: slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name),
+          },
+          ReplWrite::Delete {
+            key: snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name),
+          },
+        ];
+        let _ = self.backend.write_atomic(&[], &rollback_li).await;
+        return Err(err);
+      }
+    }
 
     let consistent_point = lsn_text(state.confirmed_flush_lsn);
-    let snapshot_payload = snapshot_name.map(String::into_bytes);
+    let snapshot_payload = snapshot
+      .as_ref()
+      .map(|record| record.name.clone().into_bytes());
     self.row_li = vec![vec![
       Some(state.name.clone().into_bytes()),
       Some(consistent_point.into_bytes()),
@@ -192,17 +205,40 @@ impl<B: ReplBackend> PgReplService<B> {
   }
 
   /// Handles `DROP_REPLICATION_SLOT`.
-  async fn drop_slot(&mut self, name: &str) -> Result<()> {
+  async fn drop_slot(&mut self, name: &str, wait: bool) -> Result<()> {
+    if wait {
+      return Err(Error::Unsupported("DROP_REPLICATION_SLOT ... WAIT"));
+    }
     let state = self.load_slot(name).await?;
-    let now = now_stamp();
-    if state.is_live(now) && state.lease_owner != self.cfg.owner_id {
+    let tso = self.backend.current_tso().await?;
+    if state.is_live(tso_physical_ms(tso)) {
       return Err(Error::SlotInUse(state.name.clone()));
     }
-    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), &state.name);
-    self.backend.delete(&key).await?;
-    let snapshot = snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), &state.name);
-    self.backend.delete(&snapshot).await?;
-    self.slot_map.remove(&state.slot_id);
+    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let raw = self
+      .backend
+      .get(&key)
+      .await?
+      .ok_or_else(|| Error::SlotMissing(name.to_owned()))?;
+    let snapshot = snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let write_li = [
+      ReplWrite::Delete { key: key.clone() },
+      ReplWrite::Delete {
+        key: snapshot.clone(),
+      },
+    ];
+    let guard_li = [(key, Some(raw))];
+    if !self.backend.write_atomic(&guard_li, &write_li).await? {
+      return Err(Error::SlotInUse(state.name.clone()));
+    }
+    self
+      .backend
+      .update_service_safe_point(
+        &service_id(self.backend.keyspace_id(), state.slot_id),
+        0,
+        -1,
+      )
+      .await?;
     Ok(())
   }
 
@@ -210,6 +246,7 @@ impl<B: ReplBackend> PgReplService<B> {
   async fn start_replication(&mut self, req: &StartReplReq<'_>) -> Result<PgReplStream<B>> {
     let name = req
       .slot_name
+      .as_deref()
       .ok_or_else(|| Error::Syntax("START_REPLICATION requires SLOT".into()))?;
     let publication_oid_li = self
       .backend
@@ -225,9 +262,14 @@ impl<B: ReplBackend> PgReplService<B> {
     let version = req.option.proto_version;
     // `pgoutput` gates each optional message family on the negotiated version.
     // Validate before taking the lease so a rejected command never pins a slot.
-    if req.option.streaming && version < PgOutputVersion::V2 {
+    if req.option.streaming.is_streaming() && version < PgOutputVersion::V2 {
       return Err(Error::Protocol(
         "streaming requires pgoutput protocol version 2 or higher".into(),
+      ));
+    }
+    if req.option.streaming == StreamingMode::Parallel && version < PgOutputVersion::V4 {
+      return Err(Error::Protocol(
+        "parallel streaming requires pgoutput protocol version 4".into(),
       ));
     }
     if req.option.two_phase && version < PgOutputVersion::V3 {
@@ -235,6 +277,12 @@ impl<B: ReplBackend> PgReplService<B> {
         "two_phase requires pgoutput protocol version 3 or higher".into(),
       ));
     }
+    // A non-zero start LSN must be a position this codec produced.
+    let start_ts = if req.start_lsn == 0 {
+      0
+    } else {
+      LsnTsoCodec::lsn_to_commit_ts(req.start_lsn)?
+    };
     let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
     let mut acquired = None;
     for _ in 0..LEASE_ATTEMPT_CNT {
@@ -244,21 +292,21 @@ impl<B: ReplBackend> PgReplService<B> {
           "two_phase requires a replication slot created with two_phase enabled".into(),
         ));
       }
-      let now = now_stamp();
-      if state.is_live(now) && state.lease_owner != self.cfg.owner_id {
+      let tso = self.backend.current_tso().await?;
+      let now_ms = tso_physical_ms(tso);
+      if state.is_live(now_ms) {
         return Err(Error::SlotInUse(name.to_owned()));
       }
       let expected = state.encode();
       // Every START takes a new epoch, which fences a stream left behind by an
       // earlier connection even when the same worker owns the slot.
-      state.acquire(self.cfg.owner_id, now, self.cfg.lease_ttl_us)?;
+      state.acquire(self.cfg.owner_id, now_ms, self.cfg.lease_ttl_ms)?;
       let encoded = state.encode();
       if self
         .backend
         .compare_and_put(&key, Some(&expected), &encoded)
         .await?
       {
-        self.slot_map.insert(state.slot_id, state.clone());
         acquired = Some(state);
         break;
       }
@@ -273,6 +321,9 @@ impl<B: ReplBackend> PgReplService<B> {
       streaming: req.option.streaming,
       two_phase: req.option.two_phase,
       logical_message: req.option.logical_message,
+      // The effective start is the later of the durable slot waterline and the
+      // subscriber's requested seek position.
+      start_lsn: LsnTsoCodec::commit_lsn(state.confirmed_commit_ts.max(start_ts)),
     };
     Ok(PgReplStream::new(
       self.backend.clone(),
@@ -326,7 +377,10 @@ impl<B: ReplBackend> ReplHandlerSpi for PgReplService<B> {
     }
     match parse(cmd).map_err(|err| Box::new(PgDiag::from(err)))? {
       ReplCommand::IdentifySystem => {
-        self.identify_system();
+        self
+          .identify_system()
+          .await
+          .map_err(|err| Box::new(PgDiag::from(err)))?;
         Ok(self.row_set(
           vec![
             text_column("systemid"),
@@ -361,9 +415,9 @@ impl<B: ReplBackend> ReplHandlerSpi for PgReplService<B> {
           "CREATE_REPLICATION_SLOT",
         ))
       }
-      ReplCommand::DropSlot { name, .. } => {
+      ReplCommand::DropSlot { name, wait } => {
         self
-          .drop_slot(name)
+          .drop_slot(name.as_ref(), wait)
           .await
           .map_err(|err| Box::new(PgDiag::from(err)))?;
         Ok(ReplOutcome::Done {
@@ -372,7 +426,7 @@ impl<B: ReplBackend> ReplHandlerSpi for PgReplService<B> {
       }
       ReplCommand::ReadSlot { name } => {
         self
-          .read_slot(name)
+          .read_slot(name.as_ref())
           .await
           .map_err(|err| Box::new(PgDiag::from(err)))?;
         Ok(self.row_set(
@@ -408,12 +462,4 @@ fn typed_column(name: &str, sql_type: SqlType) -> FieldDescription<'_> {
 /// Binary `bytea` `RowDescription` column.
 fn bytea_column(name: &str) -> FieldDescription<'_> {
   FieldDescription::new(name, SqlType::Bytea, FormatCode::Binary)
-}
-
-impl<B: ReplBackend> PgReplService<B> {
-  /// PD service identifier used by the slot safe point.
-  #[must_use]
-  pub fn slot_service_id(&self, slot: &SlotState) -> String {
-    service_id(self.backend.keyspace_id(), slot.slot_id)
-  }
 }

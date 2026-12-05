@@ -21,6 +21,15 @@ pub struct Fragment<'a> {
   pub char_base: u32,
 }
 
+/// Incremental byte-to-character cursor for statement offsets.
+#[derive(Default)]
+struct CharCursor {
+  /// Byte offset already converted.
+  off: usize,
+  /// Characters before `off`.
+  cnt: u32,
+}
+
 /// Splits `sql` on top-level semicolons.
 ///
 /// # Errors
@@ -35,6 +44,7 @@ pub fn split_simple<'a>(sql: &'a str) -> Result<Vec<Fragment<'a>>, Box<PgDiag>> 
   // Comments and whitespace are trivia, so a fragment only exists when at
   // least one real token appeared between two semicolons.
   let mut has_token = false;
+  let mut cursor = CharCursor::default();
   loop {
     let token = lexer.next_token().map_err(|err| {
       Box::new(PgDiag::new(err.sqlstate(), err.message.clone()).with_position(err.char_pos.max(1)))
@@ -47,12 +57,13 @@ pub fn split_simple<'a>(sql: &'a str) -> Result<Vec<Fragment<'a>>, Box<PgDiag>> 
           token.span.start() as usize,
           has_token,
           &mut frag_li,
+          &mut cursor,
         );
         has_token = false;
         start = token.span.end() as usize;
       }
       Tag::Eof => {
-        push_fragment(sql, start, sql.len(), has_token, &mut frag_li);
+        push_fragment(sql, start, sql.len(), has_token, &mut frag_li, &mut cursor);
         break;
       }
       _ => has_token = true,
@@ -68,6 +79,7 @@ fn push_fragment<'a>(
   end: usize,
   has_token: bool,
   out: &mut Vec<Fragment<'a>>,
+  cursor: &mut CharCursor,
 ) {
   if !has_token {
     return;
@@ -79,9 +91,15 @@ fn push_fragment<'a>(
   }
   let lead = raw.len() - raw.trim_start().len();
   let frag_start = start + lead;
+  // Fragments are emitted in increasing byte order, so the character count is
+  // advanced once per byte instead of rescanning the whole prefix.
+  cursor.cnt = cursor
+    .cnt
+    .saturating_add(u32::try_from(sql[cursor.off..frag_start].chars().count()).unwrap_or(u32::MAX));
+  cursor.off = frag_start;
   out.push(Fragment {
     text: trimmed,
-    char_base: sql[..frag_start].chars().count() as u32,
+    char_base: cursor.cnt,
   });
 }
 
@@ -113,6 +131,12 @@ pub fn offset_diag(mut diag: PgDiag, char_base: u32) -> PgDiag {
 /// statement outside a transaction block with PostgreSQL's `25001`.
 #[must_use]
 pub fn set_transaction_snapshot(sql: &str) -> Option<String> {
+  let head = sql.trim_start();
+  let bytes = head.as_bytes();
+  if bytes.len() < 4 || !bytes[..3].eq_ignore_ascii_case(b"set") || !bytes[3].is_ascii_whitespace()
+  {
+    return None;
+  }
   let mut lexer = Lexer::new(sql);
   for expected in ["set", "transaction", "snapshot"] {
     let token = lexer.next_token().ok()?;

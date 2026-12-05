@@ -45,14 +45,18 @@ pub async fn read_payload(conn: &mut Conn, managed: bool) -> Result<Option<(u8, 
   )
 }
 
-/// Completes reading one frame assuming the connection is already readable or buffered.
-pub async fn read_payload_ready(conn: &mut Conn, managed: bool) -> Result<Option<(u8, Vec<u8>)>> {
+/// Completes one ready read into `dst`, reusing its allocation across frames.
+pub async fn read_payload_ready_into(
+  conn: &mut Conn,
+  managed: bool,
+  dst: &mut Vec<u8>,
+) -> Result<Option<u8>> {
   let frame = if managed {
     conn.read_frame_ready().await?
   } else {
     conn.stream.read_frame_ready().await?
   };
-  Ok(frame.map(|frame| (frame.tag, frame.body.to_vec())))
+  Ok(copy_frame_into(frame, dst))
 }
 
 /// Copies a borrowed frame's body into `dst`, returning its tag byte.

@@ -17,10 +17,10 @@ use anydb_catalog::{Catalog, MetaStream, TableMeta, parse_obj_key, repl_slot_pre
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
-  CdcEvent, CdcOp, CdcSource, GcPd, GetReq, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient,
-  MockCluster, PdClient, ReadMode, ScanReq, TiKvClient,
+  CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient, MockCluster,
+  PdClient, ReadMode, ScanReq, TiKvClient,
 };
-use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, Result, SlotState};
+use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
 
@@ -178,7 +178,7 @@ impl EmbedReplBackend {
   pub async fn list_repl_slot_li(&self) -> Result<Vec<SlotState>> {
     let begin = repl_slot_prefix(self.tenant_id, self.db_id);
     let end = strinc(&begin).ok_or(Error::Corrupt("slot prefix"))?;
-    let ts = self.current_tso();
+    let ts = self.current_tso().await?;
     let pair_li = self
       .catalog
       .backend()
@@ -216,15 +216,13 @@ impl ReplBackend for EmbedReplBackend {
       .map_or_else(|| self.cluster.cluster_id(), |pd| pd.cluster_id())
   }
 
-  fn current_tso(&self) -> u64 {
-    if self.real_client.is_some() {
-      return self.last_tso.get().max(1);
+  async fn current_tso(&self) -> Result<u64> {
+    if let Some(client) = &self.real_client {
+      let tso = client.tso().await.map_err(backend)?;
+      self.last_tso.set(tso);
+      return Ok(tso);
     }
-    self.cluster.tso_one()
-  }
-
-  fn current_lsn(&self) -> u64 {
-    self.current_tso()
+    Ok(self.cluster.tso_one())
   }
 
   async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -338,24 +336,38 @@ impl ReplBackend for EmbedReplBackend {
     }))
   }
 
-  async fn read_at(&self, key: &[u8], ts: u64) -> Result<Option<Vec<u8>>> {
-    if ts == 0 {
-      return self.catalog.get_raw(key).await.map_err(backend);
-    }
-    let resp = self
-      .catalog
-      .backend()
-      .get(GetReq {
-        key_li: vec![key.to_vec()],
-        ts,
-        mode: ReadMode::Leader,
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-        request_source: Some("internal_repl".into()),
-      })
+  async fn write_atomic(
+    &self,
+    guard_li: &[(Vec<u8>, Option<Vec<u8>>)],
+    write_li: &[ReplWrite],
+  ) -> Result<bool> {
+    let mut txn = match &self.real_client {
+      Some(client) => SqlTxn::begin_tikv(client.clone(), SqlTxnCfg::new().optimistic())
+        .await
+        .map_err(backend)?,
+      None => SqlTxn::begin_mock(
+        self.cluster.clone(),
+        self.keyspace.clone(),
+        SqlTxnCfg::new().optimistic(),
+      )
       .await
-      .map_err(backend)?;
-    Ok(resp.into_iter().next().flatten())
+      .map_err(backend)?,
+    };
+    for (key, expected) in guard_li {
+      let current = txn.get(key).await.map_err(backend)?;
+      if current.as_ref() != expected.as_ref() {
+        txn.rollback().await.map_err(backend)?;
+        return Ok(false);
+      }
+    }
+    for write in write_li {
+      match write {
+        ReplWrite::Put { key, value } => txn.put(key, value).map_err(backend)?,
+        ReplWrite::Delete { key } => txn.delete(key).map_err(backend)?,
+      }
+    }
+    txn.commit().await.map_err(backend)?;
+    Ok(true)
   }
 
   async fn table(&self, phys_table_id: i64, scope_id: Option<u64>) -> Result<Option<TableMeta>> {

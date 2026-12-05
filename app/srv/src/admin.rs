@@ -4,8 +4,7 @@ use core::{cell::RefCell, fmt::Write as _, net::SocketAddr, str::from_utf8, time
 use std::{collections::BTreeMap, rc::Rc};
 
 use anydb::RuntimeMetrics;
-use anydb_net::{ListenerCfg, NetConn, NetListener, Shutdown};
-use anydb_pg_server::ServerStat;
+use anydb_net::{CoreStat as ServerStat, ListenerCfg, NetConn, NetListener, Shutdown};
 use anydb_usage::{UsageFilter, UsageRollup};
 use hio::{
   Either,

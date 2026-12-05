@@ -1,7 +1,7 @@
 //! Slot persistence, lease fencing and safe-point naming.
 
 use anydb_pg_repl::{
-  LsnTsoCodec, SlotState, SnapshotRecord, safe_point, service_id, slot_id, slot_key,
+  LsnTsoCodec, SlotState, SnapshotRecord, TSO_ORDER_MASK, safe_point, service_id, slot_id, slot_key,
 };
 
 #[test]
@@ -39,7 +39,13 @@ fn subscriber_acknowledgement_is_monotonic() {
     .acknowledge(LsnTsoCodec::end_lsn(10))
     .expect("stale ack");
   assert_eq!(state.confirmed_commit_ts, 20);
-  assert!(state.acknowledge(u64::MAX).is_err());
+  // With 63 order bits every u64 LSN maps to a commit position; only the
+  // reserved commit tag at position zero is invalid.
+  assert_eq!(
+    LsnTsoCodec::lsn_to_commit_ts(u64::MAX).expect("max lsn"),
+    TSO_ORDER_MASK
+  );
+  assert!(LsnTsoCodec::lsn_to_commit_ts(1).is_err());
 }
 
 #[test]
