@@ -3,7 +3,13 @@
 //! Row v2 stores signed and unsigned integers in the narrowest little-endian
 //! width that preserves the value: one, two, four or eight bytes. `Duration`
 //! uses the signed form over nanoseconds, and `Time`/`Date`/`Timestamp` share
-//! the packed `u64` produced by `MyTime::to_packed_u64`.
+//! the packed `u64` produced by [`MyTime::pack`].
+//!
+//! The chunk format is a different packing: TiKV's `TypeChunk` stores
+//! `Time(u64)` with the calendar fields in the high sixty bits and the `fsp`
+//! plus time type in the low four bits. [`MyTime::unpack_chunk_bits`] reads
+//! that layout and [`MyTime::to_unix_day`] / [`MyTime::to_unix_micro`] place
+//! a validated civil value on the Unix timeline.
 
 use crate::{
   error::{Error, Result},
@@ -12,6 +18,13 @@ use crate::{
 
 /// Nanoseconds in one microsecond.
 pub const NANO_PER_MICRO: i64 = 1_000;
+
+/// Microseconds in one second.
+const MICRO_PER_SEC: i64 = 1_000_000;
+/// Microseconds in one civil day.
+const MICRO_PER_DAY: i64 = 86_400 * MICRO_PER_SEC;
+/// Largest valid microsecond within one second.
+const MICRO_MAX: u32 = 1_000_000;
 
 /// Appends one signed integer in the minimal Row v2 little-endian width.
 pub fn encode_v2_i64<B: TupleBuf>(value: i64, out: &mut B) {
@@ -158,9 +171,9 @@ impl MyTime {
     (((ymd << 17) | hms) << 24) | self.micro as u64
   }
 
-  /// Unpacks TiKV's `u64` layout into the civil fields.
+  /// Unpacks TiKV's Row v2 `u64` layout into the civil fields.
   #[inline]
-  pub(crate) const fn unpack(packed: u64) -> Self {
+  pub const fn unpack(packed: u64) -> Self {
     if packed == 0 {
       return Self::ZERO;
     }
@@ -178,6 +191,100 @@ impl MyTime {
       micro: (packed & ((1_u64 << 24) - 1)) as u32,
     }
   }
+
+  /// Unpacks TiKV's `TypeChunk` `Time(u64)` bit layout into the civil fields.
+  ///
+  /// Chunk bits hold `year 63..50`, `month 49..46`, `day 45..41`,
+  /// `hour 40..36`, `minute 35..30`, `second 29..24`, `micro 23..4` and
+  /// `fsp` plus time type in `3..0`.
+  #[inline]
+  pub const fn unpack_chunk_bits(bits: u64) -> Self {
+    Self {
+      year: ((bits >> 50) & 0x3FFF) as u32,
+      month: ((bits >> 46) & 0x0F) as u32,
+      day: ((bits >> 41) & 0x1F) as u32,
+      hour: ((bits >> 36) & 0x1F) as u32,
+      minute: ((bits >> 30) & 0x3F) as u32,
+      second: ((bits >> 24) & 0x3F) as u32,
+      micro: ((bits >> 4) & 0xF_FFFF) as u32,
+    }
+  }
+
+  /// Days since the Unix epoch after validating the Gregorian calendar.
+  ///
+  /// Rejects year zero, months outside `1..=12`, days past the end of the
+  /// month, and out-of-range time fields with [`Error::Temporal`].
+  pub fn to_unix_day(self) -> Result<i32> {
+    self.check_calendar()?;
+    let day = days_from_civil(self.year, self.month, self.day);
+    i32::try_from(day).map_err(|_| Error::Temporal("year"))
+  }
+
+  /// Microseconds since the Unix epoch after validating the calendar.
+  ///
+  /// Returns [`Error::Temporal`] when a field is invalid or the result does
+  /// not fit `i64`.
+  pub fn to_unix_micro(self) -> Result<i64> {
+    let day = i64::from(self.to_unix_day()?);
+    let second =
+      i64::from(self.hour) * 3_600 + i64::from(self.minute) * 60 + i64::from(self.second);
+    day
+      .checked_mul(MICRO_PER_DAY)
+      .and_then(|micro| micro.checked_add(second * MICRO_PER_SEC))
+      .and_then(|micro| micro.checked_add(i64::from(self.micro)))
+      .ok_or(Error::Temporal("unix microsecond overflow"))
+  }
+
+  /// Checks the civil fields against the proleptic Gregorian calendar.
+  fn check_calendar(self) -> Result<()> {
+    if self.year == 0 {
+      return Err(Error::Temporal("year"));
+    }
+    if self.month == 0 || self.month > 12 {
+      return Err(Error::Temporal("month"));
+    }
+    if self.day == 0 || self.day > day_in_month(self.year, self.month) {
+      return Err(Error::Temporal("day"));
+    }
+    if self.hour >= 24 {
+      return Err(Error::Temporal("hour"));
+    }
+    if self.minute >= 60 {
+      return Err(Error::Temporal("minute"));
+    }
+    if self.second >= 60 {
+      return Err(Error::Temporal("second"));
+    }
+    if self.micro >= MICRO_MAX {
+      return Err(Error::Temporal("microsecond"));
+    }
+    Ok(())
+  }
+}
+
+/// Days in one Gregorian month, accounting for leap years.
+const fn day_in_month(year: u32, month: u32) -> u32 {
+  match month {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+    4 | 6 | 9 | 11 => 30,
+    2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+    2 => 28,
+    _ => 0,
+  }
+}
+
+/// Days from 1970-01-01 to a validated proleptic Gregorian date.
+///
+/// Howard Hinnant's `days_from_civil`, kept in `i64` so the public `year`
+/// field cannot silently overflow the `i32` result.
+fn days_from_civil(year: u32, month: u32, day: u32) -> i64 {
+  let year = i64::from(year) - if month <= 2 { 1 } else { 0 };
+  let era = year / 400;
+  let yoe = year - era * 400;
+  let month = i64::from(month);
+  let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146_097 + doe - 719_468
 }
 
 /// Appends one packed MySQL `Time` using the Row v2 unsigned width.

@@ -1,9 +1,30 @@
 //! TiKV `MyDecimal` wire vectors and PostgreSQL `numeric` key ordering.
 
 use anydb_base::SqlDecimal;
-use anydb_tuple::{decode_numeric, encode_decimal, encode_numeric_key};
+use anydb_tuple::{decode_chunk_decimal, decode_numeric, encode_decimal, encode_numeric_key};
 
 type TestResult = Result<(), anydb_tuple::Error>;
+
+/// Bytes in one TiKV chunk `#[repr(C)]` decimal struct.
+const CHUNK_DECIMAL_LEN: usize = 40;
+
+/// Builds one chunk decimal struct from its word list.
+fn chunk_decimal(
+  int_cnt: u8,
+  frac_cnt: u8,
+  negative: u8,
+  word_li: &[u32],
+) -> [u8; CHUNK_DECIMAL_LEN] {
+  let mut raw = [0_u8; CHUNK_DECIMAL_LEN];
+  raw[0] = int_cnt;
+  raw[1] = frac_cnt;
+  raw[3] = negative;
+  for (index, word) in word_li.iter().enumerate() {
+    let start = 4 + index * 4;
+    raw[start..start + 4].copy_from_slice(&word.to_le_bytes());
+  }
+  raw
+}
 
 #[test]
 fn my_decimal_layout_matches_tikv() -> TestResult {
@@ -127,4 +148,102 @@ fn numeric_key_handles_i128_edge() {
   let max = encode_numeric_key(&SqlDecimal::small(i128::MAX, 0));
   assert!(min < max);
   assert!(min[0] < max[0]);
+}
+
+#[test]
+fn chunk_decimal_layout_matches_tikv() -> TestResult {
+  let case_li: [(&str, [u8; CHUNK_DECIMAL_LEN]); 3] = [
+    ("1.5", chunk_decimal(1, 1, 0, &[1, 500_000_000])),
+    ("0.12345", chunk_decimal(1, 5, 0, &[0, 123_450_000])),
+    (
+      "-12345678901234567890.005",
+      chunk_decimal(20, 3, 1, &[12, 345_678_901, 234_567_890, 5_000_000]),
+    ),
+  ];
+  for (text, raw) in case_li {
+    assert_eq!(
+      decode_chunk_decimal(&raw)?,
+      text.parse::<SqlDecimal>().unwrap(),
+      "{text}"
+    );
+  }
+
+  let zero = decode_chunk_decimal(&chunk_decimal(1, 0, 0, &[0]))?;
+  assert_eq!(zero, SqlDecimal::small(0, 0));
+
+  let mut raw = chunk_decimal(1, 1, 0, &[1, 500_000_000]);
+  raw[2] = 200;
+  assert_eq!(
+    decode_chunk_decimal(&raw)?,
+    "1.5".parse::<SqlDecimal>().unwrap()
+  );
+  Ok(())
+}
+
+#[test]
+fn chunk_decimal_negative_zero_is_positive() -> TestResult {
+  let raw_li = [
+    chunk_decimal(1, 0, 1, &[0]),
+    chunk_decimal(1, 2, 1, &[0, 0]),
+    chunk_decimal(0, 0, 1, &[]),
+  ];
+  for raw in raw_li {
+    let value = decode_chunk_decimal(&raw)?;
+    assert_eq!(value, SqlDecimal::small(0, 0));
+    assert!(!value.is_negative());
+  }
+  Ok(())
+}
+
+#[test]
+fn chunk_decimal_decodes_multi_word_fraction() -> TestResult {
+  let int_text = "123456789".repeat(7);
+  let frac_text = "1234567890";
+  let word_li = [
+    123_456_789,
+    123_456_789,
+    123_456_789,
+    123_456_789,
+    123_456_789,
+    123_456_789,
+    123_456_789,
+    123_456_789,
+    0,
+  ];
+  let value = decode_chunk_decimal(&chunk_decimal(63, 10, 0, &word_li))?;
+  assert_eq!(
+    value,
+    format!("{int_text}.{frac_text}")
+      .parse::<SqlDecimal>()
+      .unwrap()
+  );
+  assert!(!value.is_small());
+  Ok(())
+}
+
+#[test]
+fn chunk_decimal_rejects_malformed_structs() {
+  assert!(decode_chunk_decimal(&[0_u8; 39]).is_err());
+  assert!(decode_chunk_decimal(&[0_u8; 41]).is_err());
+
+  let mut raw = chunk_decimal(1, 0, 0, &[1]);
+  raw[3] = 2;
+  assert!(decode_chunk_decimal(&raw).is_err());
+
+  raw[3] = 0;
+  raw[0] = 82;
+  assert!(decode_chunk_decimal(&raw).is_err());
+
+  raw[0] = 50;
+  raw[1] = 50;
+  assert!(decode_chunk_decimal(&raw).is_err());
+
+  let oversized = chunk_decimal(9, 0, 0, &[1_000_000_000]);
+  assert!(decode_chunk_decimal(&oversized).is_err());
+
+  let hidden = chunk_decimal(2, 0, 0, &[100]);
+  assert!(decode_chunk_decimal(&hidden).is_err());
+
+  let wide = chunk_decimal(76, 5, 0, &[0; 9]);
+  assert!(decode_chunk_decimal(&wide).is_err());
 }

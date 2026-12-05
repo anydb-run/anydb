@@ -72,6 +72,10 @@ pub enum Error {
   #[error("invalid decimal payload")]
   Decimal,
 
+  /// A packed calendar value is outside the Gregorian domain.
+  #[error("invalid temporal value: {0}")]
+  Temporal(&'static str),
+
   /// A binary JSON payload is malformed.
   #[error("invalid json payload")]
   Json,
@@ -144,6 +148,7 @@ impl From<Error> for anydb_base::Error {
       Error::VarInt | Error::Decimal | Error::Json | Error::KeyPadding(_) | Error::MinNotLast => {
         Base::Codec("datum codec")
       }
+      Error::Temporal(_) => Base::InvalidParameter("temporal value"),
     }
   }
 }

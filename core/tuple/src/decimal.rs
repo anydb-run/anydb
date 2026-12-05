@@ -35,6 +35,12 @@ const WORD_SIZE: usize = 4;
 const WORD_MAX: u32 = 999_999_999;
 /// Stack buffer large enough for one unsigned 128-bit coefficient.
 const I128_DIGIT_LEN: usize = 40;
+/// Bytes in one TiKV chunk `#[repr(C)]` decimal struct.
+const CHUNK_DECIMAL_LEN: usize = 40;
+/// Offset of `word_buf` inside the chunk decimal struct.
+const CHUNK_WORD_OFF: usize = 4;
+/// Stack buffer for one chunk decimal's canonical text.
+const CHUNK_TEXT_LEN: usize = 84;
 
 /// Bytes needed for `0..=9` leading digits.
 const DIG_TO_BYTE: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
@@ -291,6 +297,86 @@ pub fn decode_numeric(raw: &[u8]) -> Result<SqlDecimal> {
     .map_err(|_| Error::Decimal)
 }
 
+/// Decodes one 40-byte TiKV 9 chunk `Decimal` struct into a [`SqlDecimal`].
+///
+/// The struct is `int_cnt | frac_cnt | _result_frac_cnt | negative |
+/// word_buf[9]`, and each word is stored in little-endian byte order. Integer
+/// words hold up to nine digits, the first one carrying `int_cnt % 9` digits
+/// when that remainder is non-zero. Fraction words are left-aligned, and the
+/// last one is truncated to `frac_cnt` digits. Every zero magnitude collapses
+/// to positive zero.
+pub fn decode_chunk_decimal(raw: &[u8]) -> Result<SqlDecimal> {
+  if raw.len() != CHUNK_DECIMAL_LEN {
+    return Err(Error::Decimal);
+  }
+  let int_cnt = usize::from(raw[0]);
+  let frac_cnt = usize::from(raw[1]);
+  let negative = raw[3];
+  if negative > 1
+    || int_cnt > usize::from(DECIMAL_MAX_PRECISION)
+    || frac_cnt > usize::from(DECIMAL_MAX_PRECISION)
+    || int_cnt + frac_cnt > usize::from(DECIMAL_MAX_PRECISION)
+  {
+    return Err(Error::Decimal);
+  }
+  let (int_word_cnt, lead) = split_word_cnt(int_cnt);
+  let (frac_word_cnt, frac_left) = split_word_cnt(frac_cnt);
+  let int_word_total = int_word_cnt + usize::from(lead > 0);
+  let frac_word_total = frac_word_cnt + usize::from(frac_left > 0);
+  let used = int_word_total + frac_word_total;
+  if used > WORD_BUF_LEN {
+    return Err(Error::Decimal);
+  }
+  let mut word_li = [0_u32; WORD_BUF_LEN];
+  for (index, word) in word_li[..used].iter_mut().enumerate() {
+    let start = CHUNK_WORD_OFF + index * WORD_SIZE;
+    let bytes = raw.get(start..start + WORD_SIZE).ok_or(Error::Decimal)?;
+    let value = u32::from_le_bytes(bytes.try_into().map_err(|_| Error::Decimal)?);
+    if value > WORD_MAX {
+      return Err(Error::Decimal);
+    }
+    *word = value;
+  }
+  if lead > 0 && word_li[0] >= TEN_POW[lead] {
+    return Err(Error::Decimal);
+  }
+  let zero = word_li[..used].iter().all(|word| *word == 0);
+  let mut text = [0_u8; CHUNK_TEXT_LEN];
+  let mut len = 0_usize;
+  if negative == 1 && !zero {
+    text[0] = b'-';
+    len = 1;
+  }
+  if int_cnt == 0 {
+    push_digit_li(&mut text, &mut len, 0, 1)?;
+  } else {
+    for (index, word) in word_li[..int_word_total].iter().enumerate() {
+      let width = if index == 0 && lead > 0 {
+        lead
+      } else {
+        DIGIT_PER_WORD
+      };
+      push_digit_li(&mut text, &mut len, *word, width)?;
+    }
+  }
+  if frac_cnt > 0 {
+    if len >= CHUNK_TEXT_LEN {
+      return Err(Error::Decimal);
+    }
+    text[len] = b'.';
+    len += 1;
+    let frac_start = len;
+    for word in &word_li[int_word_total..used] {
+      push_digit_li(&mut text, &mut len, *word, DIGIT_PER_WORD)?;
+    }
+    len = frac_start + frac_cnt;
+  }
+  from_utf8(&text[..len])
+    .map_err(|_| Error::Decimal)?
+    .parse()
+    .map_err(|_| Error::Decimal)
+}
+
 /// Rank byte for negative infinity in a numeric sort key.
 const KEY_NEG_INFINITY: u8 = 0x00;
 /// Rank byte for a negative finite value.
@@ -483,12 +569,7 @@ fn group_value(digit_li: &[u8]) -> u32 {
 }
 
 /// Writes exactly `width` zero-padded digits of `value`.
-fn push_digit_li(
-  buf: &mut [u8; DECIMAL_MAX_PRECISION as usize],
-  len: &mut usize,
-  value: u32,
-  width: usize,
-) -> Result<()> {
+fn push_digit_li(buf: &mut [u8], len: &mut usize, value: u32, width: usize) -> Result<()> {
   if *len + width > buf.len() {
     return Err(Error::Decimal);
   }
