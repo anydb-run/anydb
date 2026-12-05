@@ -4,16 +4,14 @@
 
 # anydb_fts
 
-Three tier-2 capabilities for anydb: full-text search, row-level security and cluster event notifications.
+Stateless sharded GIN full-text search for every AnyDB protocol.
 
-The subsystems are independent and follow the thread-per-core ownership model: sessions, plan caches and storage handles are never shared across threads, and cross-core work travels through `hio_mesh`.
+PostgreSQL, MariaDB, Oracle and Valkey `FT.*` share the same inverted index. The crate is protocol-agnostic and keeps no SQL, row-security or `LISTEN`/`NOTIFY` code: those live in `anydb_pg_binder::rls` and `anydb_pg_server::notify`.
 
-## Full-text search
-
-`TsVector` keeps lexemes sorted by text together with positions and weights; `TsQuery` supports `&`, `|`, `!` and positional `<->` phrases.
+`TsVector` keeps sorted lexemes with positions and weights; `TsQuery` supports `&`, `|`, `!` and positional `<->` phrases. The tokenizer folds ASCII case only and never stems.
 
 ```rust
-use anydb_fts::fts::{TsConfig, TsQuery, TsVector, ts_rank};
+use anydb_fts_core::{TsConfig, TsQuery, TsVector, ts_rank};
 
 let vector = TsVector::from_text("the quick brown fox", TsConfig::English);
 assert_eq!(vector.position_li("quick"), [2]);
@@ -23,123 +21,53 @@ assert!(query.matches(&vector));
 let score = ts_rank(&query, &vector);
 ```
 
-The English configuration drops stopwords while still advancing the position counter, so a phrase gap over a stopword matches PostgreSQL. Tokenization folds ASCII case only; multi-byte characters keep their original bytes.
+## Key layout
 
-The inverted index never stores one posting list under a single key:
+Every key shares the `t{phys}_i{index}{scope}` prefix:
 
-- Online writes append `t{phys}_i{idx}{scope}{lexeme}\x01{doc_id}` with value `+1`; a tombstone is `-1`. Different rows use different document ids and never contend on one compressed shard key.
-- A background pass merges deltas into `t{phys}_i{idx}{scope}\x00{u48 shard}{lexeme}`, whose value is a `roaring::RoaringBitmap`. A shard holds at most `2^16` document offsets, usually a few KiB, far below the 1.5 MiB TiKV Raft entry ceiling.
-- A lexeme-to-shard directory `\x06{lexeme}\x01{u48 shard}` lets a query visit only populated chunks; compaction scans only the two delta-key ranges instead of every index row.
-- Document rows `\x02{doc_id}` store the handle and `tsvector`; the reverse handle row `\x03{kind}{handle}` stores the document id.
-- Document ids are monotonic. A reserved window of 4096 ids is persisted in the `\x05` watermark row, so restart, deletes and compaction never move the sequence backwards.
+- `0x00 || lexeme || 0x01 || u48 chunk`: one compressed `roaring` shard of at most `2^16` document offsets;
+- `0x02 || u64 doc_id`: the compact primary-key handle;
+- `0x03 || common || handle`: the document number of one handle;
+- `0x04 || lexeme || 0x01 || u64 doc_id`: an append-shaped `+1` live or `-1` tombstone delta;
+- `0x06 || u64 doc_id`: the stored vector, fetched only for an exact recheck.
 
-Queries intersect, union and subtract whole 32-bit shards. `<->` phrases and `ts_rank` first filter with the bitmaps, then fetch the stored `tsvector` of each candidate for exact verification; the bitmap is only a lossy prefilter. Negating a phrase query cannot subtract that lossy co-occurrence set, so `!('quick' <-> 'brown')` keeps the whole document universe as candidates and lets the exact recheck accept `"brown quick"`. Merging duplicate weighted lexemes keeps the highest PostgreSQL priority, where `A > B > C > D` is the reverse of ASCII order.
+Lexemes escape `0x00` and `0x01` byte-wise, so every valid UTF-8 lexeme is indexable, the separator is unique and a prefix scan stays inside its own tag range. The delta range is the single interval `[prefix || 0x04, prefix || 0x05)`.
+
+## Stateless engine
+
+`ShardedGin` holds only the key space and tokenizer. It has no document-id watermark, no resident posting list and no reload pass. Document numbers come from the cluster-wide `anydb_autoid` `GinDoc` sequence, allocated with a CAS on `SYS_AUTOID` in an independent system transaction, so any number of compute nodes can index the same physical index.
+
+`GinStore` is an asynchronous `!Send` RPITIT bound directly to `anydb_store::SqlTxn`; `TiKvGinStore` adapts one transaction to the keyspace. `scan` is paginated by an explicit limit, and compaction merges deltas page by page with `batch_get` instead of materializing the whole index.
 
 ```rust
 use anydb_base::IndexId;
-use anydb_fts::gin::{GinConfig, MemGinStore, ShardedGin};
+use anydb_fts::{GinConfig, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
 
-let cfg = GinConfig::new(1024, IndexId::new(7), None);
-let mut store = MemGinStore::new();
-let mut gin = ShardedGin::open(&mut store, cfg).unwrap();
-gin.insert(&mut store, &anydb_index::Handle::Int(1), "quick brown fox").unwrap();
-gin.compact(&mut store).unwrap();
+let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(7), None)).unwrap();
+let mut store = TiKvGinStore::new(&mut txn);
+let write = GinWriteKey::new(GinDocKey::new(tenant_id, db_id), now_ms);
+let doc_id = gin
+  .insert_text(&mut store, &allocator, write, &handle, "quick brown fox")
+  .await?;
 ```
 
-A deployment implements `GinStore` to buffer `put`/`delete` into the current transaction and serve `scan` at its snapshot; `MemGinStore` serves embedded and test use.
+Any allocator implementing `GinDocAlloc` works; `anydb_autoid::BoundedAutoIdCache` implements it directly.
 
-## Row-level security
+Queries intersect, union and subtract whole 32-bit shards. `<->` phrases and weighted queries first filter with the bitmaps, then fetch the stored vector of each surviving candidate for exact verification. `Not` inside a phrase is position-level, not a document complement, and `A & !B` subtracts `B` without scanning the whole index. When the exact meaning is unsure, the candidate set degrades to a superset and the recheck decides.
 
-`RlsPolicy` maps one `pg_policy` row. `RlsPlanner::compile` turns an `RlsRequest` into `using`, `check`, a security barrier and the plan cache key.
+## Related crates
 
-```rust
-use anydb_base::RoleId;
-use anydb_fts::rls::{Cmd, PolicyCmd, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow};
-
-let policies = vec![
-  RlsPolicy::permissive(1, 100, PolicyCmd::Select).with_using(RlsExpr::pred("owner", true)),
-  RlsPolicy::restrictive(2, 100, PolicyCmd::Select).with_using(RlsExpr::pred("region", true)),
-];
-let request = RlsRequest::new(100, RoleId(7), Cmd::Select, &policies);
-let plan = RlsPlanner::compile(&request).unwrap();
-let row = RlsRow::new().with_pred("owner", true).with_pred("region", true);
-assert!(plan.visible(&row).unwrap());
-```
-
-Composition matches PostgreSQL: `PERMISSIVE` policies are `OR`-ed, `RESTRICT` policies are `AND`-ed, and the two groups are `AND`-ed. A command without an applicable permissive policy is default-deny. An empty `role_li` means `PUBLIC`.
-
-`WITH CHECK` covers `INSERT`, `UPDATE`, `INSERT ... ON CONFLICT DO UPDATE`, `MERGE` and `COPY FROM`. An update without `WITH CHECK` falls back to `USING`. A failed check returns `Error::RlsViolation` with SQLSTATE `42501`, naming the first policy that actually contributed a `WITH CHECK` expression rather than a `USING`-only or `SELECT`-only policy.
-
-The `LEAKPROOF` barrier splits predicates into two parts:
-
-- `barrier.pushdown` holds only leakproof expressions, safe to push into storage or indexes;
-- `barrier.local` holds everything that must run above the barrier.
-
-A non-leakproof user qualifier never runs before the policy predicates, so `1 / (secret - 10)` cannot observe a row the policy hides. `AND` splits per operand; an `OR` stays local when any disjunct is not leakproof.
-
-The Mode A `_scope_id` predicate is always added to `using` and `check` and sits below `BYPASSRLS`. A superuser crosses rows inside one database but never crosses tenants.
-
-The plan cache key `PlanCacheKey { role_id, bypass_rls, policy_version, mode_a_scope }` carries the effective role after view security and the scope baked into the predicates. A `SECURITY DEFINER` view matches policies against its owner and carries the owner's `bypass_rls`/`is_owner` flags explicitly through `SecurityMode::definer`, so an invoker with `BYPASSRLS` or table ownership can never elevate it; `SECURITY INVOKER` uses the caller's flags.
-
-`INSERT ... ON CONFLICT DO UPDATE` and `MERGE` can take several actions in one statement. `RlsPlan::branch_check_li` and `branch_using_li` keep one predicate per action; `enforce_branch` and `visible_branch` evaluate only the branch that actually runs, while `enforce` remains the conservative `AND` of every branch.
-
-`FilterPlan::barrier` reports whether the merged policy and user qualifiers still need a barrier node; a fully leakproof policy can combine with a non-leakproof user qualifier and turn the flag back on.
-
-## Cluster notifications
-
-`NotifyBuffer` stages `NOTIFY` inside a transaction:
-
-- payloads are capped at 8000 bytes and channel names at 63 bytes;
-- a repeated `(channel, payload)` pair is deduplicated per transaction;
-- `SAVEPOINT` records the depth, `RELEASE` merges inner notifications into the parent, and `ROLLBACK TO` discards only the inner layer;
-- only the caller's `COMMIT` makes `commit_buffer` append the surviving notifications to the same transaction's `MutationOverlay`.
-
-`SYS_NOTIFY_LOG` key layout:
-
-```text
-t{10}_r {tenant_id} {database_id} {time_bucket} {start_ts} {seq}
-```
-
-Every scan and GC pass starts at the `(tenant_id, database_id)` prefix, so no other tenant or database is visible. Time buckets split the TSO physical milliseconds every 60 seconds; GC removes whole buckets only and never the current one.
-
-```rust
-use anydb_base::{DatabaseId, TenantId};
-use anydb_fts::notify::{MemNotifyLog, NotifyBuffer, commit_buffer};
-
-let mut log = MemNotifyLog::new();
-let mut buffer = NotifyBuffer::new();
-buffer.notify("orders", "created").unwrap();
-commit_buffer(&mut buffer, &mut log, TenantId(1), DatabaseId(2), 1 << 18).unwrap();
-```
-
-`NotifyHub` captures the startup `now_tso` and subscribes from that timestamp without replaying older history. `poll` rescans from that watermark and deduplicates by durable key: the key is ordered by `start_ts`, but transactions become visible in commit order, so a key-order watermark would drop a long transaction that commits late. The delivered-key set is the price of that correctness; `advance_since_ts` advances the watermark to a GC safe commit horizon and prunes every key below it, so the set stays bounded under a long-running subscription.
-
-`poll` queues `'A'` frames in the target sessions and wakes the owning worker cores through the `WakeMatrix`/`CoreWakeGate` pair. A running core costs no system call; only the sleep edge wakes. `drain_core_frame_li` hands every queued frame of one core to the infra core, which ships the batch over the mesh; the worker owns the final `SessionNotifyQueue` and calls `ready_for_query` itself.
-
-Each session releases frames only at a `ReadyForQuery('I')` boundary. `T` and `E` boundaries keep them queued, so a notification never splits a multi-row `DataRow` stream.
-
-```rust
-use hio_mesh::WakeMatrix;
-use anydb_fts::notify::{NotifyHub, ReadyTag, SessionId};
-```
+- Row-level security: `anydb_pg_binder::rls` implements default-deny, role inheritance, SELECT policies for column-reading DML, per-branch `WITH CHECK` attribution and the three-stage security barrier.
+- Cluster notifications: `anydb_pg_server::notify` stages `NOTIFY`, writes `sender_pid` into `SYS_NOTIFY_LOG`, and fans committed rows out from the ordered `anydb_cdc` change stream in `commit_ts` order.
 
 ## Constraints
 
-- One index and one subscription set belong to one core; writers do not share memory and hand off through `hio_mesh`.
 - Positions use `u16`, so one document represents at most 16383 token positions.
 - Tokenization folds ASCII case only and performs no stemming; the `english` configuration only drops stopwords.
 - Positional phrase operands must be lexemes or phrase chains; a boolean subexpression has no position span for `<->`.
-- `NotifyHub` subscribes at hub granularity and rescans from the startup watermark with key deduplication; the durable log is never used as a commit-order queue on its own.
-- `drain_core_frame_li` is the cross-core handoff: frames leave the hub map and travel over the mesh to the worker that owns the session.
-- GC removes whole time buckets and never the current bucket.
 
 ## Tests
 
-`engine/fts/tests/` covers:
-
-- 100k-document high-frequency intersections, cross-shard compaction through the shard directory, `<->` and `<N>` phrases, tombstones and reinsertion;
-- RLS permissive/restrictive composition, default deny, `WITH CHECK` `42501`, per-branch conflict/`MERGE` checks, the `LEAKPROOF` barrier, Mode A scope and the plan cache key;
-- notification deduplication, `SAVEPOINT` rollback, commit/rollback log writes, tenant/database isolation, no startup replay, late-committing transactions, cross-core frame handoff, sleeping-core wake-ups and the `ReadyForQuery('I')` frame boundary.
-
+`engine/fts/tests/` covers 100k-document intersections, cross-shard compaction, phrases and `<N>` distances, tombstones, multilingual prefixes and compound lexemes, every valid UTF-8 lexeme, `Not` inside phrases and weighted queries, and the stateless document sequence.
 
 ${ ./i18n/en/README.md }

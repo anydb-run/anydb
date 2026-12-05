@@ -1,11 +1,10 @@
-//! Policy composition, `WITH CHECK`, `LEAKPROOF` barrier and scope isolation.
+//! Policy composition, `WITH CHECK`, role inheritance, the `LEAKPROOF`
+//! barrier and Mode A scope isolation.
 
 use anydb_base::{RoleId, ScopeId};
-use anydb_fts::{
-  Error,
-  rls::{
-    Cmd, PlanCacheKey, PolicyCmd, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow, SecurityMode,
-  },
+use anydb_pg_binder::rls::{
+  Cmd, PlanCacheKey, PolicyCmd, RlsError, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow,
+  SecurityMode,
 };
 
 const TABLE: u64 = 100;
@@ -19,6 +18,14 @@ fn permissive(id: u64, cmd: PolicyCmd, using: Option<RlsExpr>) -> RlsPolicy {
 
 fn restrictive(id: u64, cmd: PolicyCmd, using: RlsExpr) -> RlsPolicy {
   RlsPolicy::restrictive(id, TABLE, cmd).with_using(using)
+}
+
+#[test]
+fn policy_cmd_select_applies_to_merge_and_on_conflict_update() {
+  assert!(PolicyCmd::Select.applies_to(Cmd::Merge));
+  assert!(PolicyCmd::Select.applies_to(Cmd::InsertOnConflictUpdate));
+  assert!(!PolicyCmd::Select.applies_to(Cmd::Insert));
+  assert!(!PolicyCmd::Select.applies_to(Cmd::Delete));
 }
 
 #[test]
@@ -59,6 +66,44 @@ fn role_mismatch_is_default_deny() {
 }
 
 #[test]
+fn inherited_role_membership_applies_group_policies() {
+  // The role owns no policy itself; a group role grants both a permissive and
+  // a restrictive policy, so skipping inheritance would both leak and bypass.
+  let policy_li = vec![
+    permissive(2, PolicyCmd::Select, Some(RlsExpr::pred("member_ok", true)))
+      .with_role_li(vec![RoleId(10)]),
+    restrictive(3, PolicyCmd::Select, RlsExpr::pred("not_secret", true))
+      .with_role_li(vec![RoleId(10)]),
+  ];
+  let member_li = [RoleId(10)];
+  let req = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
+    .with_role_member_li(&member_li)
+    .with_member_version(4);
+  let plan = RlsPlanner::compile(&req).expect("compile");
+  assert_eq!(plan.applied_policy_li, [2, 3]);
+  assert_eq!(plan.cache_key.role_member_version, 4);
+  assert!(
+    plan
+      .visible(
+        &RlsRow::new()
+          .with_pred("member_ok", true)
+          .with_pred("not_secret", true)
+      )
+      .expect("eval")
+  );
+  assert!(
+    !plan
+      .visible(
+        &RlsRow::new()
+          .with_pred("member_ok", true)
+          .with_pred("not_secret", false)
+      )
+      .expect("eval"),
+    "a member must not bypass a restrictive group policy"
+  );
+}
+
+#[test]
 fn insert_with_check_raises_42501() {
   let policy_li =
     vec![RlsPolicy::permissive(7, TABLE, PolicyCmd::Insert).with_check(RlsExpr::pred("ok", true))];
@@ -73,10 +118,9 @@ fn insert_with_check_raises_42501() {
   let err = plan
     .enforce(Cmd::Insert, &bad)
     .expect_err("check must fail");
-  assert!(matches!(err, Error::RlsViolation { .. }));
+  assert!(matches!(err, RlsError::PolicyViolation { policy_id: 7 }));
   assert_eq!(err.sqlstate(), "42501");
 
-  // COPY FROM shares INSERT check semantics.
   let err = plan.enforce(Cmd::CopyFrom, &bad).expect_err("copy check");
   assert_eq!(err.sqlstate(), "42501");
 }
@@ -88,8 +132,47 @@ fn rls_without_policies_is_default_deny() {
   let plan = RlsPlanner::compile(&req).expect("compile");
   let row = RlsRow::new();
   let err = plan.enforce(Cmd::Insert, &row).expect_err("default deny");
-  assert!(matches!(err, Error::RlsDefaultDeny));
+  assert!(matches!(err, RlsError::DefaultDeny));
   assert_eq!(err.sqlstate(), "42501");
+}
+
+#[test]
+fn empty_with_check_is_default_deny_not_allow_all() {
+  // An INSERT policy with only a USING qual has no effective check qual, so it
+  // must be skipped; zero contributing permissive policies deny every row.
+  let policy_li = vec![permissive(
+    1,
+    PolicyCmd::Insert,
+    Some(RlsExpr::pred("ignored", true)),
+  )];
+  let req = RlsRequest::new(TABLE, ROLE, Cmd::Insert, &policy_li);
+  let plan = RlsPlanner::compile(&req).expect("compile");
+  let row = RlsRow::new().with_pred("ignored", true);
+  assert!(matches!(
+    plan.enforce(Cmd::Insert, &row),
+    Err(RlsError::DefaultDeny)
+  ));
+
+  // A policy with no expressions at all is equally default-deny.
+  let policy_li = vec![RlsPolicy::permissive(2, TABLE, PolicyCmd::Insert)];
+  let req = RlsRequest::new(TABLE, ROLE, Cmd::Insert, &policy_li);
+  let plan = RlsPlanner::compile(&req).expect("compile");
+  assert!(matches!(
+    plan.enforce(Cmd::Insert, &RlsRow::new()),
+    Err(RlsError::DefaultDeny)
+  ));
+}
+
+#[test]
+fn explicit_false_check_is_attributed_to_its_policy() {
+  let policy_li =
+    vec![RlsPolicy::permissive(9, TABLE, PolicyCmd::Insert).with_check(RlsExpr::False)];
+  let req = RlsRequest::new(TABLE, ROLE, Cmd::Insert, &policy_li);
+  let plan = RlsPlanner::compile(&req).expect("compile");
+  match plan.enforce(Cmd::Insert, &RlsRow::new()) {
+    Err(RlsError::PolicyViolation { policy_id }) => assert_eq!(policy_id, 9),
+    other => panic!("expected an explicit false check violation, got {other:?}"),
+  }
 }
 
 #[test]
@@ -121,9 +204,12 @@ fn on_conflict_update_needs_insert_and_update_checks() {
   let plan = RlsPlanner::compile(&req).expect("compile");
 
   assert_eq!(plan.branch_check_li.len(), 2);
-  assert_eq!(plan.branch_using_li.len(), 2);
+  assert_eq!(
+    plan.branch_using_li.len(),
+    1,
+    "no column read means no SELECT branch"
+  );
 
-  // The INSERT branch evaluates only the INSERT check.
   let insert_row = RlsRow::new().with_pred("ins_ok", true);
   assert!(plan.enforce_branch(PolicyCmd::Insert, &insert_row).is_ok());
   let bad_insert = RlsRow::new().with_pred("ins_ok", false);
@@ -132,7 +218,6 @@ fn on_conflict_update_needs_insert_and_update_checks() {
     .expect_err("insert branch");
   assert_eq!(err.sqlstate(), "42501");
 
-  // The conflict-update branch evaluates only the UPDATE check and USING.
   let update_row = RlsRow::new()
     .with_pred("upd_ok", true)
     .with_pred("upd_old", true);
@@ -147,12 +232,52 @@ fn on_conflict_update_needs_insert_and_update_checks() {
     .with_pred("upd_old", true);
   assert!(plan.enforce_branch(PolicyCmd::Update, &bad_update).is_err());
 
-  // The conservative combined check still requires both predicates.
   let both = RlsRow::new()
     .with_pred("ins_ok", true)
     .with_pred("upd_ok", true)
     .with_pred("upd_old", true);
   assert!(plan.enforce(Cmd::InsertOnConflictUpdate, &both).is_ok());
+}
+
+#[test]
+fn column_reading_update_also_applies_select_policies() {
+  let policy_li = vec![
+    permissive(1, PolicyCmd::Update, Some(RlsExpr::pred("upd_ok", true))),
+    restrictive(2, PolicyCmd::Select, RlsExpr::pred("visible", true)),
+  ];
+  let plain = RlsRequest::new(TABLE, ROLE, Cmd::Update, &policy_li);
+  let plan = RlsPlanner::compile(&plain).expect("plain update");
+  assert_eq!(
+    plan
+      .branch_using_li
+      .iter()
+      .map(|(cmd, _)| *cmd)
+      .collect::<Vec<_>>(),
+    [PolicyCmd::Update],
+    "a write-only update does not run SELECT policies"
+  );
+  assert_eq!(plan.applied_policy_li, [1]);
+
+  let reading = plain.with_reads_column(true);
+  let plan = RlsPlanner::compile(&reading).expect("column read");
+  assert_eq!(
+    plan
+      .branch_using_li
+      .iter()
+      .map(|(cmd, _)| *cmd)
+      .collect::<Vec<_>>(),
+    [PolicyCmd::Select, PolicyCmd::Update]
+  );
+  assert_eq!(plan.applied_policy_li, [1, 2]);
+  assert!(
+    !plan
+      .visible_branch(
+        PolicyCmd::Select,
+        &RlsRow::new().with_pred("visible", false)
+      )
+      .expect("select using"),
+    "a restrictive FOR SELECT policy must filter a column-reading update"
+  );
 }
 
 #[test]
@@ -174,8 +299,10 @@ fn leakproof_barrier_keeps_unsafe_predicates_local() {
   let unsafe_user = RlsExpr::pred("user_secret", false);
   let filter = plan.barrier.plan_user(unsafe_user.clone());
   assert!(filter.pushdown.is_leakproof());
-  assert!(!filter.local.is_leakproof());
-  assert!(filter.local.contains_pred("user_secret"));
+  assert!(!filter.policy_local.is_leakproof());
+  assert!(!filter.user_local.is_leakproof());
+  assert!(filter.user_local.contains_pred("user_secret"));
+  assert!(!filter.policy_local.contains_pred("user_secret"));
   assert!(!filter.pushdown.contains_pred("user_secret"));
   assert!(filter.barrier, "the merged plan still needs a barrier");
 
@@ -183,12 +310,12 @@ fn leakproof_barrier_keeps_unsafe_predicates_local() {
   let filter = plan.barrier.plan_user(safe_user);
   assert!(filter.pushdown.is_leakproof());
   assert!(filter.pushdown.contains_pred("user_safe"));
+  assert!(filter.user_local.is_true());
   assert!(
     filter.barrier,
-    "a leakproof qualifier joins the pushdown side"
+    "the policy-local stage still needs a barrier"
   );
 
-  // A fully leakproof policy needs no barrier at all.
   let policy_li = vec![permissive(
     2,
     PolicyCmd::Select,
@@ -198,7 +325,6 @@ fn leakproof_barrier_keeps_unsafe_predicates_local() {
   let plan = RlsPlanner::compile(&req).expect("compile");
   assert!(!plan.barrier.barrier);
 
-  // A catalog `LEAKPROOF` policy flag makes its whole expression pushable.
   let policy_li =
     vec![permissive(3, PolicyCmd::Select, Some(RlsExpr::pred("opaque", false))).leakproof()];
   let req = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li);
@@ -206,7 +332,6 @@ fn leakproof_barrier_keeps_unsafe_predicates_local() {
   assert!(!plan.barrier.barrier);
   assert!(plan.barrier.pushdown.is_leakproof());
 
-  // A disjunction with one non-leakproof branch stays entirely local.
   let policy_li = vec![permissive(
     4,
     PolicyCmd::Select,
@@ -256,11 +381,12 @@ fn mode_a_scope_stays_below_bypass_rls() {
   let err = plan
     .enforce(Cmd::Insert, &RlsRow::new().with_scope(Some(ScopeId(6))))
     .expect_err("scope violation");
+  assert!(matches!(err, RlsError::ScopeViolation));
   assert_eq!(err.sqlstate(), "42501");
 }
 
 #[test]
-fn plan_cache_key_tracks_role_bypass_and_version() {
+fn plan_cache_key_tracks_role_bypass_rls_and_membership() {
   let policy_li = vec![permissive(1, PolicyCmd::Select, None)];
   let base = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li).with_version(7);
   let key = RlsPlanner::compile(&base).expect("compile").cache_key;
@@ -289,11 +415,39 @@ fn plan_cache_key_tracks_role_bypass_and_version() {
     "a cached plan must not cross a Mode A scope"
   );
 
+  // ENABLE/DISABLE ROW LEVEL SECURITY must not share a cached plan, even
+  // though both compile to a bypassed plan.
+  let disabled = base.clone().with_rls_enabled(false);
+  let disabled_plan = RlsPlanner::compile(&disabled).expect("disabled");
+  assert!(disabled_plan.bypassed);
+  assert!(disabled_plan.cache_key.bypass_rls);
+  assert!(!disabled_plan.cache_key.rls_enabled);
+  assert_ne!(key, disabled_plan.cache_key);
+
+  let other_cmd = RlsRequest::new(TABLE, ROLE, Cmd::Update, &policy_li).with_version(7);
+  assert_ne!(key, RlsPlanner::compile(&other_cmd).expect("cmd").cache_key);
+
+  let member_li = [RoleId(10)];
+  let membership = base
+    .clone()
+    .with_role_member_li(&member_li)
+    .with_member_version(3);
+  assert_ne!(
+    key,
+    RlsPlanner::compile(&membership)
+      .expect("membership")
+      .cache_key
+  );
+
   let expected = PlanCacheKey {
     role_id: ROLE,
     bypass_rls: false,
     policy_version: 7,
     mode_a_scope: None,
+    table_id: TABLE,
+    cmd: Cmd::Select,
+    rls_enabled: true,
+    role_member_version: 0,
   };
   assert_eq!(key, expected);
 }
@@ -304,6 +458,7 @@ fn security_definer_uses_the_view_owner() {
     permissive(1, PolicyCmd::Select, Some(RlsExpr::pred("owner_ok", true)))
       .with_role_li(vec![RoleId(2)]),
   ];
+  let owner_member_li = [RoleId(10)];
   let invoker = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li);
   let plan = RlsPlanner::compile(&invoker).expect("compile");
   assert!(plan.applied_policy_li.is_empty());
@@ -316,7 +471,8 @@ fn security_definer_uses_the_view_owner() {
   );
 
   let definer = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
-    .with_security(SecurityMode::definer(RoleId(2), false, false));
+    .with_security(SecurityMode::definer(RoleId(2), false, false))
+    .with_owner_role_member_li(&owner_member_li);
   let plan = RlsPlanner::compile(&definer).expect("compile");
   assert_eq!(plan.effective_role, RoleId(2));
   assert_eq!(plan.applied_policy_li, [1]);
@@ -325,6 +481,18 @@ fn security_definer_uses_the_view_owner() {
       .visible(&RlsRow::new().with_pred("owner_ok", true))
       .expect("eval")
   );
+
+  // The definer owner's inherited memberships select the owner's policies too.
+  let group_policy = vec![
+    permissive(2, PolicyCmd::Select, Some(RlsExpr::pred("group_ok", true)))
+      .with_role_li(vec![RoleId(10)]),
+  ];
+  let definer = RlsRequest::new(TABLE, ROLE, Cmd::Select, &group_policy)
+    .with_security(SecurityMode::definer(RoleId(2), false, false))
+    .with_role_member_li(&[RoleId(10)])
+    .with_owner_role_member_li(&owner_member_li);
+  let plan = RlsPlanner::compile(&definer).expect("compile");
+  assert_eq!(plan.applied_policy_li, [2]);
 }
 
 #[test]
@@ -335,8 +503,6 @@ fn security_definer_uses_owner_privileges_not_invoker() {
     Some(RlsExpr::pred("owner_ok", false)),
   )];
 
-  // The invoker owns the table and has BYPASSRLS, but the definer owner does
-  // not: the invoker's privileges must never elevate the function.
   let req = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
     .with_bypass(true)
     .with_owner(true)
@@ -346,14 +512,12 @@ fn security_definer_uses_owner_privileges_not_invoker() {
   assert!(!plan.cache_key.bypass_rls);
   assert_eq!(plan.applied_policy_li, [1]);
 
-  // Conversely, the owner's BYPASSRLS applies even when the invoker lacks it.
   let req = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
     .with_security(SecurityMode::definer(RoleId(2), true, false));
   let plan = RlsPlanner::compile(&req).expect("compile");
   assert!(plan.bypassed);
   assert!(plan.applied_policy_li.is_empty());
 
-  // The owner's table ownership bypasses unless FORCE ROW LEVEL SECURITY.
   let req = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
     .with_security(SecurityMode::definer(RoleId(2), false, true));
   assert!(RlsPlanner::compile(&req).expect("compile").bypassed);
@@ -371,12 +535,27 @@ fn check_violation_names_the_policy_that_contributed_the_check() {
   let plan = RlsPlanner::compile(&req).expect("compile");
   assert_eq!(plan.applied_policy_li, [5, 6]);
 
-  // Policy 5 appears first because the UPDATE `USING` branch sees it, but it
-  // contributes no INSERT check; the violation must name policy 6.
   let bad = RlsRow::new().with_pred("ins_ok", false);
   match plan.enforce_branch(PolicyCmd::Insert, &bad) {
-    Err(Error::RlsViolation { policy_id }) => assert_eq!(policy_id, 6),
+    Err(RlsError::PolicyViolation { policy_id }) => assert_eq!(policy_id, 6),
     other => panic!("expected an INSERT check violation, got {other:?}"),
+  }
+}
+
+#[test]
+fn restrictive_failure_names_the_restrictive_policy() {
+  let policy_li = vec![
+    RlsPolicy::permissive(5, TABLE, PolicyCmd::Insert).with_check(RlsExpr::pred("ok", true)),
+    RlsPolicy::restrictive(7, TABLE, PolicyCmd::Insert).with_check(RlsExpr::pred("restrict", true)),
+  ];
+  let req = RlsRequest::new(TABLE, ROLE, Cmd::Insert, &policy_li);
+  let plan = RlsPlanner::compile(&req).expect("compile");
+  let row = RlsRow::new()
+    .with_pred("ok", true)
+    .with_pred("restrict", false);
+  match plan.enforce(Cmd::Insert, &row) {
+    Err(RlsError::PolicyViolation { policy_id }) => assert_eq!(policy_id, 7),
+    other => panic!("expected a restrictive check violation, got {other:?}"),
   }
 }
 
@@ -417,7 +596,11 @@ fn merge_exposes_per_action_branches() {
     using_cmd_li,
     [PolicyCmd::Select, PolicyCmd::Update, PolicyCmd::Delete]
   );
-  let check_cmd_li: Vec<PolicyCmd> = plan.branch_check_li.iter().map(|(cmd, _)| *cmd).collect();
+  let check_cmd_li: Vec<PolicyCmd> = plan
+    .branch_check_li
+    .iter()
+    .map(|branch| branch.cmd)
+    .collect();
   assert_eq!(check_cmd_li, [PolicyCmd::Insert, PolicyCmd::Update]);
 
   let insert_row = RlsRow::new().with_pred("ins_ok", true);

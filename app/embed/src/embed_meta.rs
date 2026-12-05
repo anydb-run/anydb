@@ -7,14 +7,12 @@ use anydb_base::{
   TenantId, TierPolicy, TierWritePolicy, Tso,
 };
 use anydb_catalog::{EnumLabelMeta, EnumTypeMeta, TableMeta};
-use anydb_fts::{
-  fts::TsConfig,
-  rls::{PolicyCmd, RlsExpr, RlsPolicy, RlsPred},
-};
+use anydb_fts_core::TsConfig;
 use anydb_parser::PolicyCommand;
 use anydb_partition::{
   BoundValue, DecimalKey, FloatKey, PartBound, PartValue, PartitionMeta, PartitionStrategy,
 };
+use anydb_pg_binder::rls::{PolicyCmd, RlsExpr, RlsPolicy, RlsPred};
 use anydb_plan::{ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta};
 use anydb_trigger::{Enable, Event, EventSet, Level, Timing, TransitionName, TriggerMeta};
 use anydb_tuple::{TABLE_PREFIX, encode_i64};

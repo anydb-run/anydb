@@ -5,6 +5,8 @@ use std::{rc::Rc, str::from_utf8};
 
 use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId};
 use anydb_catalog::{GeneratedKind, TableMeta};
+use anydb_exec::AutoIdCache;
+use anydb_fts::TiKvGinStore;
 use anydb_index::Handle;
 use anydb_kv::{KeyspaceCodec, MockCluster, TiKvClient};
 use anydb_partition::PartValue;
@@ -26,8 +28,9 @@ use crate::{
   sql::{
     dml::{coerce_for_column, col_pos_map, remap_row_if_needed},
     exec_bridge::{encode_pk_handle, handle_col, handle_of},
+    util::unix_now_ms,
   },
-  tier2::{Tier2State, datum_to_part_value},
+  tier2::{GinDocAllocator, GinOp, GinWriteCtx, Tier2State, datum_to_part_value},
 };
 
 type WriteTarget = (TableMeta, TableStore, Handle, Vec<(ColId, OwnedDatum)>);
@@ -264,6 +267,16 @@ fn apply_conninfo_kv(spec: &mut ConnInfoSpec, key: &str, val: &str) -> Result<()
 
 /// Applies replicated changes from a remote publisher straight into local
 /// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
+/// Storage binding of one inbound replication sink.
+pub struct InboundSinkStorage {
+  /// Local cluster handle used for mock transactions.
+  pub cluster: MockCluster,
+  /// Real TiKV client when the sink targets a cluster.
+  pub real_client: Option<TiKvClient>,
+  /// Resolved keyspace of the target database.
+  pub keyspace: KeyspaceCodec,
+}
+
 pub struct EmbedInboundSink {
   cluster: MockCluster,
   real_client: Option<TiKvClient>,
@@ -277,23 +290,23 @@ pub struct EmbedInboundSink {
   rel_table: HashMap<u32, InboundRelation>,
   last_rel: Option<InboundRelation>,
   tier2: Tier2State,
+  auto_id: Rc<AutoIdCache>,
 }
 
 impl EmbedInboundSink {
   /// Creates an inbound sink targeting one `(tenant_id, db_id)` database.
   #[must_use]
   pub fn new(
-    cluster: MockCluster,
-    real_client: Option<TiKvClient>,
-    keyspace: KeyspaceCodec,
+    storage: InboundSinkStorage,
     dir: Rc<RefCell<CatalogDirectory>>,
     tenant_id: TenantId,
     db_id: DatabaseId,
+    auto_id: Rc<AutoIdCache>,
   ) -> Self {
     Self {
-      cluster,
-      real_client,
-      keyspace,
+      cluster: storage.cluster,
+      real_client: storage.real_client,
+      keyspace: storage.keyspace,
       dir,
       tenant_id,
       db_id,
@@ -303,6 +316,7 @@ impl EmbedInboundSink {
       rel_table: HashMap::default(),
       last_rel: None,
       tier2: Tier2State::new(),
+      auto_id,
     }
   }
 
@@ -381,16 +395,23 @@ impl EmbedInboundSink {
       .iter()
       .map(|(leaf_meta, _)| self.extract_handle_from_row(relation, key, leaf_meta))
       .collect::<ReplResult<_>>()?;
-    let txn = self.ensure_txn().await?;
-    for ((_, leaf_store), leaf_handle) in leaf_li.iter().zip(handle_li) {
-      if leaf_store
-        .delete(txn, &leaf_handle)
-        .await
-        .map_err(|err| ReplError::Hook(err.to_string()))?
-      {
-        let _ = self.tier2.gin_delete(parent_table_id, &leaf_handle);
-        break;
+    let mut gin_deleted = None;
+    {
+      let txn = self.ensure_txn().await?;
+      for ((_, leaf_store), leaf_handle) in leaf_li.iter().zip(handle_li) {
+        if leaf_store
+          .delete(txn, &leaf_handle)
+          .await
+          .map_err(|err| ReplError::Hook(err.to_string()))?
+        {
+          gin_deleted = Some((parent_table_id, leaf_handle));
+          break;
+        }
       }
+    }
+    if let Some((table_id, handle)) = gin_deleted {
+      let op = self.tier2.gin_op_delete(table_id, &handle);
+      self.apply_gin_op(op).await?;
     }
     Ok(())
   }
@@ -531,6 +552,39 @@ impl EmbedInboundSink {
       .active_txn
       .as_mut()
       .ok_or_else(|| ReplError::Hook(String::from("missing inbound transaction")))
+  }
+
+  /// Applies one staged GIN mutation to the active inbound transaction.
+  async fn apply_gin_op(&mut self, op: Option<GinOp>) -> ReplResult<()> {
+    let Some(op) = op else {
+      return Ok(());
+    };
+    if self.active_txn.is_none() {
+      let txn = self.begin_txn(self.txn_source).await?;
+      self.active_txn = Some(txn);
+    }
+    let Self {
+      active_txn,
+      tier2,
+      auto_id,
+      tenant_id,
+      db_id,
+      ..
+    } = self;
+    let txn = active_txn
+      .as_mut()
+      .ok_or_else(|| ReplError::Hook(String::from("missing inbound transaction")))?;
+    let mut store = TiKvGinStore::new(txn);
+    let alloc = GinDocAllocator::new(auto_id.as_ref());
+    let ctx = GinWriteCtx {
+      tenant_id: *tenant_id,
+      db_id: *db_id,
+      now_ms: unix_now_ms(),
+    };
+    tier2
+      .gin_apply_op_li(&mut store, &alloc, ctx, vec![op])
+      .await
+      .map_err(ReplError::Hook)
   }
 
   fn map_full_row(
@@ -706,9 +760,10 @@ impl InboundSink for EmbedInboundSink {
         .insert(txn, &write_handle, &target_val_li)
         .map_err(|err| ReplError::Hook(err.to_string()))?;
     }
-    let _ = self
+    let op = self
       .tier2
-      .gin_upsert(meta.table_id.get(), &write_handle, &ord_row, &col_pos);
+      .gin_op_upsert(meta.table_id.get(), &write_handle, &ord_row, &col_pos);
+    self.apply_gin_op(op).await?;
     Ok(())
   }
 
@@ -755,7 +810,8 @@ impl InboundSink for EmbedInboundSink {
     };
     let (updated, prev_deleted) = updated;
     if prev_deleted && let Some(ref prev_handle) = old_handle {
-      let _ = self.tier2.gin_delete(meta.table_id.get(), prev_handle);
+      let op = self.tier2.gin_op_delete(meta.table_id.get(), prev_handle);
+      self.apply_gin_op(op).await?;
     }
 
     if !updated {
@@ -777,9 +833,10 @@ impl InboundSink for EmbedInboundSink {
         .delete_from_leaf_li(relation, old_row, meta.table_id.get(), &leaf_li)
         .await?;
     }
-    let _ = self
+    let op = self
       .tier2
-      .gin_upsert(meta.table_id.get(), &new_handle, &ord_row, &col_pos);
+      .gin_op_upsert(meta.table_id.get(), &new_handle, &ord_row, &col_pos);
+    self.apply_gin_op(op).await?;
     Ok(())
   }
 
@@ -797,7 +854,8 @@ impl InboundSink for EmbedInboundSink {
       .delete(txn, &handle)
       .await
       .map_err(|err| ReplError::Hook(err.to_string()))?;
-    let _ = self.tier2.gin_delete(meta.table_id.get(), &handle);
+    let op = self.tier2.gin_op_delete(meta.table_id.get(), &handle);
+    self.apply_gin_op(op).await?;
     Ok(())
   }
 
@@ -838,7 +896,8 @@ impl InboundSink for EmbedInboundSink {
         }
       }
       for handle in deleted_handle_li {
-        let _ = self.tier2.gin_delete(parent_table_id, &handle);
+        let op = self.tier2.gin_op_delete(parent_table_id, &handle);
+        self.apply_gin_op(op).await?;
       }
     }
     Ok(())
@@ -929,12 +988,15 @@ pub(crate) fn spawn_subscription(
   };
   let (run_id, abort) = engine.register_subscription_abort(auth.tenant_id, auth.db_id, &entry.name);
   let sink = EmbedInboundSink::new(
-    engine.cluster.clone(),
-    engine.real_client.clone(),
-    engine.keyspace.clone(),
+    InboundSinkStorage {
+      cluster: engine.cluster.clone(),
+      real_client: engine.real_client.clone(),
+      keyspace: engine.keyspace.clone(),
+    },
     Rc::clone(&engine.dir),
     auth.tenant_id,
     auth.db_id,
+    Rc::clone(&engine.auto_id),
   )
   .with_tier2(engine.tier2.clone_repl_handle());
   let sub_entry = entry.clone();

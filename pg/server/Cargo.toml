@@ -30,11 +30,16 @@ hio_buf.workspace = true
 fastrand = "2.5.0"
 hipstr = "0.8.2"
 ihash = "0.2.5"
-log = "0.4.35"
+log = { version = "0.4.35", features = ["kv"] }
 anydb_base.workspace = true
 anydb_catalog.workspace = true
+anydb_cdc.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_kv.workspace = true
 anydb_net.workspace = true
+anydb_store.workspace = true
+anydb_tuple.workspace = true
+hio_mesh.workspace = true
 anydb_parser.workspace = true
 anydb_pg_err.workspace = true
 anydb_pg_net.workspace = true

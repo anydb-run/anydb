@@ -4,10 +4,12 @@ use core::time::Duration;
 use std::{error, rc::Rc, time::Instant};
 
 use anydb::{
-  AnyDbConfig, EmbedInboundSink, EmbedReplBackend, EmbedSqlSession, EngineCtx, parse_conninfo,
+  AnyDbConfig, EmbedInboundSink, EmbedReplBackend, EmbedSqlSession, EngineCtx, InboundSinkStorage,
+  parse_conninfo,
 };
 use anydb_base::{ColId, SqlType, TimeoutBudget, TimeoutCeiling, now_us};
 use anydb_fts_core::TsQuery;
+use anydb_index::Handle;
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, OldTuple, PgOutputColumn, PgOutputMsg, PgOutputVersion, ReplMsg,
   TupleData, TupleValue,
@@ -21,6 +23,23 @@ use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Searches one committed GIN index through an independent snapshot.
+async fn gin_hit_li(
+  engine: &EngineCtx,
+  parent_id: u64,
+  col_id: ColId,
+  query: &TsQuery,
+) -> Result<Vec<Handle>, Box<dyn error::Error>> {
+  let mut txn = engine.begin_aux_txn().await?;
+  let mut store = anydb_fts::TiKvGinStore::new(&mut txn);
+  engine
+    .tier2
+    .gin_search(&mut store, parent_id, col_id, query)
+    .await
+    .ok_or("missing gin")?
+    .map_err(Into::into)
+}
 
 #[test]
 fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
@@ -208,12 +227,15 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     .await?;
 
     let mut sink = EmbedInboundSink::new(
-      engine.cluster.clone(),
-      None,
-      engine.keyspace.clone(),
+      InboundSinkStorage {
+        cluster: engine.cluster.clone(),
+        real_client: None,
+        keyspace: engine.keyspace.clone(),
+      },
       Rc::clone(&engine.dir),
       tenant.tenant_id,
       database.db_id,
+      Rc::clone(&engine.auto_id),
     );
     let mut state = InboundState::new(PgOutputVersion::V4);
 
@@ -768,12 +790,15 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
     };
 
     let mut sink = EmbedInboundSink::new(
-      engine.cluster.clone(),
-      None,
-      engine.keyspace.clone(),
+      InboundSinkStorage {
+        cluster: engine.cluster.clone(),
+        real_client: None,
+        keyspace: engine.keyspace.clone(),
+      },
       Rc::clone(&engine.dir),
       tenant.tenant_id,
       database.db_id,
+      Rc::clone(&engine.auto_id),
     )
     .with_tier2(engine.tier2.clone_repl_handle());
 
@@ -796,10 +821,7 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
     assert_eq!(hi_row_li, vec![vec![Some(b"150".to_vec()), None]]);
 
     let q_hello = TsQuery::parse("hello")?;
-    let hit_before_li = engine
-      .tier2
-      .gin_search(parent_id, body_col_id, &q_hello)
-      .ok_or("missing gin")??;
+    let hit_before_li = gin_hit_li(&engine, parent_id, body_col_id, &q_hello).await?;
     assert_eq!(hit_before_li.len(), 1);
 
     // Update row 5 -> 155 across partitions and refresh GIN tokens.
@@ -826,17 +848,12 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
       ]
     );
     assert!(
-      engine
-        .tier2
-        .gin_search(parent_id, body_col_id, &q_hello)
-        .ok_or("missing gin")??
+      gin_hit_li(&engine, parent_id, body_col_id, &q_hello)
+        .await?
         .is_empty()
     );
     let q_moved = TsQuery::parse("moved_token")?;
-    let hit_moved_li = engine
-      .tier2
-      .gin_search(parent_id, body_col_id, &q_moved)
-      .ok_or("missing gin")??;
+    let hit_moved_li = gin_hit_li(&engine, parent_id, body_col_id, &q_moved).await?;
     assert_eq!(hit_moved_li.len(), 1);
     assert_ne!(hit_moved_li, hit_before_li);
 
@@ -853,10 +870,8 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
     let hi_final = run_sql(&mut session, "SELECT count(*) FROM p_docs_hi").await?;
     assert_eq!(cell_txt(&hi_final[0], 0), "0");
     assert!(
-      engine
-        .tier2
-        .gin_search(parent_id, body_col_id, &q_moved)
-        .ok_or("missing gin")??
+      gin_hit_li(&engine, parent_id, body_col_id, &q_moved)
+        .await?
         .is_empty()
     );
     Ok::<(), Box<dyn error::Error>>(())

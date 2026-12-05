@@ -11,10 +11,8 @@ use anydb_catalog::{
 };
 use anydb_ddl::{GcTask, persist_gc_task};
 use anydb_exec::DataRow;
-use anydb_fts::{
-  fts::TsConfig,
-  rls::{PolicyCmd, RlsPolicy},
-};
+use anydb_fts::TiKvGinStore;
+use anydb_fts_core::TsConfig;
 use anydb_index::{Handle, IndexSpec, KvHnsw, KvHnswIndex, Row as IndexRow, VectorMetric};
 use anydb_parser::{
   AlterActionKind, AlterExtensionAction, AlterExtensionDef, AlterObject, AstArena, Constraint,
@@ -23,7 +21,10 @@ use anydb_parser::{
   SubscriptionAction, TableDef, TriggerTiming as ParserTriggerTiming, TypeDefKind, TypeName, parse,
 };
 use anydb_partition::{BoundValue, PartBound, PartValue, PartitionStrategy};
-use anydb_pg_binder::{bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr};
+use anydb_pg_binder::{
+  bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr,
+  rls::{PolicyCmd, RlsPolicy},
+};
 use anydb_pg_err::{
   PgDiag, SQLSTATE_DUPLICATE_DATABASE, SQLSTATE_DUPLICATE_TABLE, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION,
@@ -50,7 +51,7 @@ use super::{
   clean_ident,
   exec_bridge::{BridgeCtx, execute_query_plan, handle_col, handle_of, internal, store_diag},
   pinned, resolve_drop_arg_type, resolve_type_and_elem,
-  util::{has_kw_prefix, split_top_level},
+  util::{has_kw_prefix, split_top_level, unix_now_ms},
 };
 use crate::{
   engine::{
@@ -61,8 +62,8 @@ use crate::{
   repl_sub::spawn_subscription,
   sql::EmbedTable,
   tier2::{
-    GinSpec, SigArgTy, TriggerEvent, TriggerLevel, TriggerSpec, TriggerTiming, build_trigger_spec,
-    sql_routine_from_source_in,
+    GinDocAllocator, GinSpec, GinWriteCtx, SigArgTy, TriggerEvent, TriggerLevel, TriggerSpec,
+    TriggerTiming, build_trigger_spec, sql_routine_from_source_in,
   },
 };
 
@@ -1786,34 +1787,54 @@ async fn exec_create_index(
         .enumerate()
         .map(|(ord, c)| (c.col_id, ord))
         .collect();
-      for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
-        for (raw_key, val_li) in backfill_row_li {
-          let h = target_store
-            .decode_row_handle(raw_key)
-            .map_err(store_diag)?;
-          let ord_val_li: Vec<OwnedDatum> = table_meta
-            .column_li
-            .iter()
-            .map(|pcol| {
-              let child_cid = if target_meta.table_id == table_meta.table_id {
-                Some(pcol.col_id)
-              } else {
-                target_meta
-                  .column_li
-                  .iter()
-                  .find(|ccol| {
-                    !ccol.dropped && ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str())
-                  })
-                  .map(|ccol| ccol.col_id)
-              };
-              child_cid
-                .and_then(|cid| val_li.iter().find(|(c, _)| *c == cid))
-                .map_or(OwnedDatum::Null, |(_, v)| v.clone())
-            })
-            .collect();
-          let _ = engine
-            .tier2
-            .gin_upsert(table_meta.table_id.get(), &h, &ord_val_li, &col_pos_li);
+      let alloc = GinDocAllocator::new(engine.auto_id.as_ref());
+      let ctx = GinWriteCtx {
+        tenant_id: auth.tenant_id,
+        db_id: auth.db_id,
+        now_ms: unix_now_ms(),
+      };
+      if let Some(txn_rc) = txn.as_ref() {
+        let mut guard = txn_rc.lock().await;
+        let mut store = TiKvGinStore::new(&mut guard);
+        for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
+          for (raw_key, val_li) in backfill_row_li {
+            let h = target_store
+              .decode_row_handle(raw_key)
+              .map_err(store_diag)?;
+            let ord_val_li = ordered_parent_val_li(&table_meta, target_meta, val_li);
+            if let Some(op) =
+              engine
+                .tier2
+                .gin_op_upsert(table_meta.table_id.get(), &h, &ord_val_li, &col_pos_li)
+            {
+              engine
+                .tier2
+                .gin_apply_op_li(&mut store, &alloc, ctx, vec![op])
+                .await
+                .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+            }
+          }
+        }
+      } else if let Some(ref mut eph) = ephemeral_txn {
+        let mut store = TiKvGinStore::new(eph);
+        for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
+          for (raw_key, val_li) in backfill_row_li {
+            let h = target_store
+              .decode_row_handle(raw_key)
+              .map_err(store_diag)?;
+            let ord_val_li = ordered_parent_val_li(&table_meta, target_meta, val_li);
+            if let Some(op) =
+              engine
+                .tier2
+                .gin_op_upsert(table_meta.table_id.get(), &h, &ord_val_li, &col_pos_li)
+            {
+              engine
+                .tier2
+                .gin_apply_op_li(&mut store, &alloc, ctx, vec![op])
+                .await
+                .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+            }
+          }
         }
       }
     } else if is_hnsw {
@@ -3490,6 +3511,12 @@ async fn exec_truncate(
       target_meta_li.push(meta);
     }
   }
+  let alloc = GinDocAllocator::new(engine.auto_id.as_ref());
+  let ctx = GinWriteCtx {
+    tenant_id: auth.tenant_id,
+    db_id: auth.db_id,
+    now_ms: unix_now_ms(),
+  };
   let mut guard = txn_rc.lock().await;
   for meta in target_meta_li {
     let handle = handle_col(&meta);
@@ -3502,7 +3529,14 @@ async fn exec_truncate(
     for (raw_key, _) in pair_li {
       let h = store.decode_row_handle(&raw_key).map_err(store_diag)?;
       store.delete(&mut guard, &h).await.map_err(store_diag)?;
-      let _ = engine.tier2.gin_delete(meta.table_id.get(), &h);
+      if let Some(op) = engine.tier2.gin_op_delete(meta.table_id.get(), &h) {
+        let mut gin_store = TiKvGinStore::new(&mut guard);
+        engine
+          .tier2
+          .gin_apply_op_li(&mut gin_store, &alloc, ctx, vec![op])
+          .await
+          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      }
     }
   }
   Ok(())
@@ -4292,6 +4326,32 @@ async fn drop_table_storage(engine: &EngineCtx, auth: &SessionAuth, embed: Embed
     }
   }
   true
+}
+
+/// Reorders a child row's values into the parent column order.
+fn ordered_parent_val_li(
+  table_meta: &TableMeta,
+  target_meta: &TableMeta,
+  val_li: &[(ColId, OwnedDatum)],
+) -> Vec<OwnedDatum> {
+  table_meta
+    .column_li
+    .iter()
+    .map(|pcol| {
+      let child_cid = if target_meta.table_id == table_meta.table_id {
+        Some(pcol.col_id)
+      } else {
+        target_meta
+          .column_li
+          .iter()
+          .find(|ccol| !ccol.dropped && ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str()))
+          .map(|ccol| ccol.col_id)
+      };
+      child_cid
+        .and_then(|cid| val_li.iter().find(|(c, _)| *c == cid))
+        .map_or(OwnedDatum::Null, |(_, v)| v.clone())
+    })
+    .collect()
 }
 
 /// Registers a named GIN text-search index definition in `Tier2State`.

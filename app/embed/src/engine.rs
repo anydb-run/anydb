@@ -29,7 +29,7 @@ use anydb_plan::{
 };
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
-use anydb_store::TableStore;
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_sysview::{
   AdvisoryLockState, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SequenceState,
   SubscriptionMeta, TriggerMeta,
@@ -1064,7 +1064,7 @@ pub struct EngineCtx {
   /// Catalog bound to this core's TiKV client.
   pub catalog: Rc<Catalog<KvBackend>>,
   /// Per-core auto-increment windows.
-  pub auto_id: AutoIdCache,
+  pub auto_id: Rc<AutoIdCache>,
   /// Executor state shared by statements of this core.
   pub exec: ExecContext,
   /// Login name table of this core.
@@ -1163,13 +1163,13 @@ impl EngineCtx {
     let cluster = MockCluster::new();
     let keyspace = resolve_mock_keyspace(&cluster, cfg)?;
     let catalog = Rc::new(Catalog::new(mock_backend(&cluster, &keyspace))?);
-    let auto_id = AutoIdCache::TiKv(
+    let auto_id = Rc::new(AutoIdCache::TiKv(
       BoundedAutoIdCache::new(
         TiKvAutoIdStore::new(Rc::new(mock_backend(&cluster, &keyspace))),
         cfg.autoid,
       )
       .map_err(Error::AutoId)?,
-    );
+    ));
     let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
     let tso = TsoBatcher::new(EmbedTso::Mock(cluster.clone()));
     let (plugin_reg, plugin_host) = init_plugins();
@@ -1260,13 +1260,13 @@ impl EngineCtx {
       .with_pd(Rc::clone(&pd))
       .with_store_li(store_li);
     let catalog = Rc::new(Catalog::new(KvBackend::TiKv(client.clone()))?);
-    let auto_id = AutoIdCache::TiKv(
+    let auto_id = Rc::new(AutoIdCache::TiKv(
       BoundedAutoIdCache::new(
         TiKvAutoIdStore::new(Rc::new(KvBackend::TiKv(client.clone()))),
         cfg.autoid,
       )
       .map_err(Error::AutoId)?,
-    );
+    ));
     let copr_client = Rc::new(CoprClient::new(KvBackend::TiKv(client.clone())));
     let cluster = MockCluster::new();
     let tso = TsoBatcher::new(EmbedTso::Pd(Rc::clone(&pd)));
@@ -1321,13 +1321,13 @@ impl EngineCtx {
     Ok(Self {
       node_id: self.node_id,
       catalog: Rc::new(Catalog::new(mock_backend(&self.cluster, &self.keyspace))?),
-      auto_id: AutoIdCache::TiKv(
+      auto_id: Rc::new(AutoIdCache::TiKv(
         BoundedAutoIdCache::new(
           TiKvAutoIdStore::new(Rc::new(mock_backend(&self.cluster, &self.keyspace))),
           cfg.autoid,
         )
         .map_err(Error::AutoId)?,
-      ),
+      )),
       exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
       dir: Rc::new(RefCell::new(CatalogDirectory::default())),
       cluster: self.cluster.clone(),
@@ -1381,6 +1381,23 @@ impl EngineCtx {
       Some(client) => KvBackend::TiKv(client.clone()),
       None => mock_backend(&self.cluster, &self.keyspace),
     }
+  }
+
+  /// Opens one independent system transaction on this core's storage.
+  ///
+  /// Used for auxiliary work such as GIN index maintenance that must become
+  /// durable after the user transaction commits without joining it.
+  ///
+  /// # Errors
+  ///
+  /// Returns the transaction-begin failure.
+  pub async fn begin_aux_txn(&self) -> Result<SqlTxn> {
+    let cfg = SqlTxnCfg::new().with_budget(TimeoutBudget::empty());
+    let txn = match &self.real_client {
+      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg).await?,
+      None => SqlTxn::begin_mock(self.cluster.clone(), self.keyspace.clone(), cfg).await?,
+    };
+    Ok(txn)
   }
 
   /// Queue of dropped physical ranges awaiting safe-point destruction.
