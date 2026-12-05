@@ -686,13 +686,13 @@ fn memcomparable_ranges_order_numerically() -> Result<(), Error> {
     .ok_or(Error::InvalidPlan("missing range"))?;
   let low = literal_key_bytes(
     &reference,
-    anydb_base::SqlType::Int8,
+    SqlType::Int8,
     find_literal(&plan, pred, 5).ok_or(Error::InvalidPlan("literal 5"))?,
   )
   .ok_or(Error::InvalidPlan("literal 5"))?;
   let high = literal_key_bytes(
     &reference,
-    anydb_base::SqlType::Int8,
+    SqlType::Int8,
     find_literal(&plan, pred, 10).ok_or(Error::InvalidPlan("literal 10"))?,
   )
   .ok_or(Error::InvalidPlan("literal 10"))?;

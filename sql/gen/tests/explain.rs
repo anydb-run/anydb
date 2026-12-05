@@ -1,6 +1,6 @@
 //! `EXPLAIN` text/JSON schema tests, including pgAdmin 4 compatibility.
 
-use anydb_base::{IndexId, LockStrength, PrivFlag, ScopeId, TableId, TierPolicy};
+use anydb_base::{IndexId, LockStrength, PrivFlag, ScopeId, SqlType, TableId, TierPolicy};
 use anydb_expr::ExprId;
 use anydb_gen::{
   CopCache, ExplainOption, LockResolver, NamedExplain, NodeStat, Paging, RelationName, ReplicaRead,
@@ -298,7 +298,7 @@ fn tikv_dag_is_bottom_up_and_range_is_real() {
     .push_expr(
       ExprNode::Column(0),
       ExprTy {
-        sql_type: anydb_base::SqlType::Int8,
+        sql_type: SqlType::Int8,
         nullable: false,
       },
     )
@@ -307,7 +307,7 @@ fn tikv_dag_is_bottom_up_and_range_is_real() {
     .push_expr(
       ExprNode::Int4(7),
       ExprTy {
-        sql_type: anydb_base::SqlType::Int4,
+        sql_type: SqlType::Int4,
         nullable: false,
       },
     )
@@ -320,7 +320,7 @@ fn tikv_dag_is_bottom_up_and_range_is_real() {
         right: lit,
       },
       ExprTy {
-        sql_type: anydb_base::SqlType::Bool,
+        sql_type: SqlType::Bool,
         nullable: true,
       },
     )

@@ -15,7 +15,7 @@ use anydb_pg_server::{
     notify_scan_bound, parse_notify_log_key,
   },
 };
-use hio::RemoteWake;
+use hio::{MockRuntime, RemoteWake};
 use hio_mesh::WakeMatrix;
 
 const TENANT: TenantId = TenantId(1);
@@ -270,7 +270,7 @@ fn commit_buffer_keeps_notifications_when_the_writer_fails() {
 
 #[test]
 fn durable_log_is_isolated_by_tenant_and_database() -> Result<(), Box<dyn StdError>> {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut log = MemLog::new();
     let other_db = DatabaseId(3);

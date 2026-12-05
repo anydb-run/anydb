@@ -8,6 +8,7 @@
 //! convergence barrier. A user statement fences its commit through
 //! [`SchemaValidator`].
 
+use anydb_tuple::RowV2;
 mod backfill;
 mod flashback;
 mod index;
@@ -1063,7 +1064,7 @@ pub(crate) fn index_range_li(meta: &TableMeta, scope: ScopeId) -> Result<Vec<Key
 
 /// Re-uses the row decoder to distinguish an absent column from SQL `NULL`.
 pub(crate) fn row_has_column(raw: &[u8], col_id: ColId) -> Result<bool> {
-  let row = anydb_tuple::RowV2::parse(raw).map_err(|err| Error::Kv(KvError::Tuple(err)))?;
+  let row = RowV2::parse(raw).map_err(|err| Error::Kv(KvError::Tuple(err)))?;
   let id = i64::from(col_id.get());
   Ok(row.get(id).is_ok_and(|value| value.is_some()) || row.is_null(id))
 }

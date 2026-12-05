@@ -1,5 +1,6 @@
 //! Range/list/hash routing, pruning, fan-out bounds and detach lifecycle.
 
+use anydb_base::KeyRange;
 #[path = "support/partition_fixture.rs"]
 mod fixture;
 mod support;
@@ -414,7 +415,7 @@ fn ordered_plan_stops_after_limit_rows() -> TestResult {
     7,
   )
   .expect("range-aligned plan");
-  let outcome = block_on(plan.execute(&host, &anydb_base::KeyRange::all()))?;
+  let outcome = block_on(plan.execute(&host, &KeyRange::all()))?;
   assert_eq!(outcome.row_li.len(), 7);
   assert_eq!(outcome.part_scanned, 2);
   assert!(outcome.stopped_early);
@@ -430,7 +431,7 @@ fn ordered_plan_stops_after_limit_rows() -> TestResult {
     7,
   )
   .expect("descending plan");
-  let outcome = block_on(plan.execute(&host, &anydb_base::KeyRange::all()))?;
+  let outcome = block_on(plan.execute(&host, &KeyRange::all()))?;
   assert_eq!(outcome.part_scanned, 2);
   assert!(outcome.stopped_early);
 
@@ -484,7 +485,7 @@ fn ordered_plan_rejects_a_short_non_exhausted_page() -> TestResult {
     7,
   )
   .expect("range-aligned plan");
-  let outcome = block_on(plan.execute(&host, &anydb_base::KeyRange::all()))?;
+  let outcome = block_on(plan.execute(&host, &KeyRange::all()))?;
   assert_eq!(
     outcome.row_li.len(),
     3,

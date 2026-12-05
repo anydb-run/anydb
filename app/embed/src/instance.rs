@@ -7,13 +7,14 @@ use core::{
 use std::{path::PathBuf, rc::Rc, sync::OnceLock, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EffectiveTimeout, LeaseOwnerId, RoleId, RoleScope, TenantId, TimeoutCfg, UsageSlice,
+  DatabaseId, EffectiveTimeout, LeaseOwnerId, RoleId, RoleScope, TenantId, TimeoutBudget,
+  TimeoutCfg, UsageSlice,
 };
 use anydb_catalog::{
   CatalogInvalidation, DatabaseMeta, MetaStream, RoleMeta, TenantMeta, usage_bucket_key,
   usage_current_key, usage_lease_key,
 };
-use anydb_ddl::{GcAdvance, GcQueue, GcTask, Result as DdlResult};
+use anydb_ddl::{GcAdvance, GcQueue, Result as DdlResult};
 use anydb_kv::{
   CdcBatch, CdcClient, GcCoordinator, GcPd, GrpcCdcSource, KvClient, KvResult, MockCluster,
 };
@@ -1394,7 +1395,7 @@ async fn advance_drain_queue<P: GcPd, B: KvClient>(
 ) -> DdlResult<usize> {
   let mut taken = take(&mut *slot.borrow_mut());
   let res = taken
-    .advance_and_drain(gc, pd, backend, policy, anydb_base::TimeoutBudget::empty())
+    .advance_and_drain(gc, pd, backend, policy, TimeoutBudget::empty())
     .await;
   *slot.borrow_mut() = taken;
   res

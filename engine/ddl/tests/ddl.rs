@@ -12,8 +12,8 @@ use anydb_catalog::{
 };
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlJobState, DdlKind, DdlQueue, Error as DdlError,
-  GcQueue, GcTask, RegionFlashbackHook, Result as DdlResult, load_table, shard_of, table_range,
-  validate_range,
+  GcQueue, GcTask, RegionFlashbackHook, Result as DdlResult, SchemaValidator, load_table, shard_of,
+  table_range, validate_range,
 };
 use anydb_index::{Handle, IndexEntry, IndexSpec, ScalarValue};
 use anydb_kv::{CdcPollReq, CdcSource, GcCoordinator, KvClient, MockCluster, MockTiKvClient};
@@ -1096,7 +1096,7 @@ fn schema_validator_fences_a_stale_table_version() -> TestResult {
     let meta = table_meta(1, 31, 8192, None);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    let fence = anydb_ddl::SchemaValidator::from_meta(&meta);
+    let fence = SchemaValidator::from_meta(&meta);
     let reader = backend(&cluster)?;
     fence
       .check(&reader, TimeoutBudget::empty())
