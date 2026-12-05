@@ -76,8 +76,6 @@ pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
 pub const SQLSTATE_CARDINALITY_VIOLATION: &str = "21000";
 /// `invalid_column_reference`.
 pub const SQLSTATE_INVALID_COLUMN_REFERENCE: &str = "42P10";
-/// `exclusion_violation`.
-pub const SQLSTATE_EXCLUSION_VIOLATION: &str = "23P01";
 /// `no_active_sql_transaction`.
 pub const SQLSTATE_NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
 /// `invalid_transaction_termination`.

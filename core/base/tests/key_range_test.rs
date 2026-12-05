@@ -40,31 +40,13 @@ fn empty_and_invalid_range_is_detected() {
   assert!(KeyRange::new(b"a", b"a").is_empty());
   assert!(KeyRange::new(b"b", b"a").is_empty());
   assert!(!KeyRange::new(b"a", b"b").is_empty());
-  assert!(KeyRange::checked(b"b", b"a").is_err());
-  assert!(KeyRange::checked(b"a", b"b").is_ok());
-  assert!(KeyRange::all().is_all());
-  assert!(!KeyRange::prefix_range(b"a").is_all());
-}
-
-#[test]
-fn fingerprint_is_stable_and_distinguishes_bound() {
-  let left = KeyRange::prefix_range(b"abc");
-  let right = KeyRange::prefix_range(b"abc");
-  assert_eq!(left.fingerprint(), right.fingerprint());
-  assert_ne!(
-    left.fingerprint(),
-    KeyRange::prefix_range(b"abd").fingerprint()
-  );
-  assert_ne!(
-    KeyRange::new(b"a", b"b").fingerprint(),
-    KeyRange::new(b"a", b"c").fingerprint()
-  );
-  // Without a length prefix both ranges feed `01 61 02 02 62` into the
-  // hasher; the length prefix must keep them apart.
-  assert_ne!(
-    KeyRange::new(b"a", [0x02_u8, b'b']).fingerprint(),
-    KeyRange::new([b'a', 0x02], b"b").fingerprint()
-  );
+  let all = KeyRange::all();
+  assert!(matches!(all.begin, KeyBound::Unbounded));
+  assert!(matches!(all.end, KeyBound::Unbounded));
+  assert!(!matches!(
+    KeyRange::prefix_range(b"a").end,
+    KeyBound::Unbounded
+  ));
 }
 
 #[test]

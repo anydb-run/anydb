@@ -31,7 +31,7 @@ impl SmallDecimal {
 
   /// Builds an inline decimal, or `None` when `scale` is outside `0..=38`.
   #[inline]
-  pub const fn new(coef: i128, scale: i16) -> Option<Self> {
+  pub(super) const fn new(coef: i128, scale: i16) -> Option<Self> {
     if scale >= 0 && scale <= MAX_SMALL_SCALE {
       Some(Self {
         coef: CompactI128::new(coef),

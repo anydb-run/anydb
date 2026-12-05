@@ -84,13 +84,6 @@ impl AuthCredential {
     }
   }
 
-  /// Whether password authentication is configured.
-  #[inline]
-  #[must_use]
-  pub const fn is_enabled(&self) -> bool {
-    !matches!(self, Self::None)
-  }
-
   /// Borrows the raw byte slice for `SCRAM-SHA-256`, if present.
   #[inline]
   #[must_use]

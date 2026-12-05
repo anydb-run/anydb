@@ -64,8 +64,8 @@ fn date_and_time_round_trip() {
   chunk.push_row(&[date, time]).unwrap();
   chunk.push_row(&[Datum::Null, Datum::Time(0)]).unwrap();
 
-  assert_eq!(chunk.column(0).unwrap().width(), 4);
-  assert_eq!(chunk.column(1).unwrap().width(), 8);
+  assert_eq!(chunk.column(0).unwrap().as_slice().len(), 8);
+  assert_eq!(chunk.column(1).unwrap().as_slice().len(), 16);
   assert_eq!(chunk.get(0, 0).unwrap(), date);
   assert_eq!(chunk.get(0, 1).unwrap(), time);
   assert_eq!(chunk.get(1, 0).unwrap(), Datum::Null);
@@ -142,8 +142,7 @@ fn timestamp_and_uuid_are_contiguous() {
     .unwrap();
   assert_eq!(chunk.get(0, 0).unwrap(), Datum::Timestamp(stamp));
   assert_eq!(chunk.get(0, 1).unwrap(), Datum::Uuid(id));
-  assert_eq!(chunk.column(0).unwrap().width(), 8);
-  assert_eq!(chunk.column(1).unwrap().width(), 16);
+  assert_eq!(chunk.column(0).unwrap().as_slice().len(), 8);
   assert_eq!(chunk.column(1).unwrap().as_slice().len(), 16);
 }
 

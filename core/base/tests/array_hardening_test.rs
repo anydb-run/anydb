@@ -1,7 +1,7 @@
 //! PostgreSQL array parsing, comparison, subscript and text-element edge cases.
 
 use anydb_base::{
-  Datum, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayBuilder, SqlInterval, SqlType,
+  Datum, Error, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayBuilder, SqlInterval, SqlType,
 };
 
 fn parse(ty: SqlType, text: &str) -> SqlArray {
@@ -26,6 +26,19 @@ fn malformed_bound_and_empty_dimension_are_rejected() {
   assert!(SqlArray::parse_pg_text(SqlType::Int4, b"{{}}").is_err());
   assert!(SqlArray::parse_pg_text(SqlType::Int4, b"{1,2").is_err());
   assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:2]={1,2}").is_ok());
+}
+
+#[test]
+fn mixed_depth_ragged_literal_is_rejected() {
+  for text in ["{{{1}},{2}}", "{{1},{{2}}}", "{{{1,2}},{3}}"] {
+    assert!(
+      matches!(
+        SqlArray::parse_pg_text(SqlType::Int4, text.as_bytes()),
+        Err(Error::InvalidText("ragged multidimensional array"))
+      ),
+      "{text}"
+    );
+  }
 }
 
 #[test]

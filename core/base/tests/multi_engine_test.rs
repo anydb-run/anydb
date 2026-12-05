@@ -39,7 +39,7 @@ fn engine_kind_alias_and_keyspace_layout() -> Result<(), anydb_base::Error> {
 fn credential_debug_never_leaks_secret_byte() {
   let secret = b"top_secret_verifier_payload".to_vec();
   let cred = AuthCredential::ScramSha256(secret);
-  assert!(cred.is_enabled());
+  assert_ne!(cred.kind(), CredentialKind::None);
   assert_eq!(cred.kind(), CredentialKind::ScramSha256);
   let dbg = format!("{cred:?}");
   assert!(!dbg.contains("top_secret_verifier_payload"));

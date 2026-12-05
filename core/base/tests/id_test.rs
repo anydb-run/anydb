@@ -16,10 +16,9 @@ fn tenant_zero_is_the_system_catalog_slot() {
 }
 
 #[test]
-fn storage_epoch_advances_without_overflow() {
+fn storage_epoch_starts_at_the_first_generation() {
   assert_eq!(StorageEpoch::FIRST.get(), 1);
-  assert_eq!(StorageEpoch::FIRST.advance().get(), 2);
-  assert_eq!(StorageEpoch::new(u64::MAX).advance().get(), u64::MAX);
+  assert_eq!(StorageEpoch::new(u64::MAX).get(), u64::MAX);
 }
 
 #[test]
@@ -28,13 +27,13 @@ fn priv_flag_compose() {
   assert!(read.contains(PrivFlag::SELECT));
   assert!(read.contains(PrivFlag::REFERENCES));
   assert!(!read.contains(PrivFlag::INSERT));
-  assert!(read.intersects(PrivFlag::REFERENCES));
+  assert!(!(read & PrivFlag::REFERENCES).is_empty());
   assert!(!read.is_empty());
   assert!(PrivFlag::NONE.is_empty());
 
   let granted = read | PrivFlag::INSERT;
-  assert_eq!(granted.difference(PrivFlag::INSERT), read);
-  assert_eq!(granted.intersection(read), read);
+  assert_eq!(granted & !PrivFlag::INSERT, read);
+  assert_eq!(granted & read, read);
 
   let all = PrivFlag::ALL;
   assert!(all.contains(PrivFlag::USAGE));

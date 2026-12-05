@@ -1,10 +1,6 @@
 //! Half-open key ranges over the ordered byte keyspace.
 
-use core::{cmp::Ordering, hash::Hasher};
-
-use ihash::IHasher;
-
-use crate::error::Error;
+use core::cmp::Ordering;
 
 /// One endpoint of a [`KeyRange`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -25,12 +21,6 @@ impl KeyBound {
       Self::Unbounded => None,
       Self::Included(key) | Self::Excluded(key) => Some(key),
     }
-  }
-
-  /// Whether this endpoint is unbounded.
-  #[inline]
-  pub(crate) const fn is_unbounded(&self) -> bool {
-    matches!(self, Self::Unbounded)
   }
 
   /// Whether `key` is not below this lower bound.
@@ -86,17 +76,6 @@ impl KeyRange {
     Self { begin, end }
   }
 
-  /// Half-open range rejected when `begin` is not below `end`.
-  #[inline]
-  pub fn checked(begin: impl AsRef<[u8]>, end: impl AsRef<[u8]>) -> Result<Self, Error> {
-    let begin = begin.as_ref();
-    let end = end.as_ref();
-    if begin >= end {
-      return Err(Error::KeyRange("begin must be below end"));
-    }
-    Ok(Self::new(begin, end))
-  }
-
   /// Every key starting with `prefix`.
   ///
   /// An empty or all-`0xFF` prefix has no finite successor, so the end stays
@@ -141,39 +120,6 @@ impl KeyRange {
         (&self.begin, &self.end),
         (KeyBound::Included(_), KeyBound::Included(_))
       ),
-    }
-  }
-
-  /// Whether this range spans the whole keyspace.
-  #[inline]
-  pub const fn is_all(&self) -> bool {
-    self.begin.is_unbounded() && self.end.is_unbounded()
-  }
-
-  /// Stable 64-bit digest of both endpoints.
-  ///
-  /// Long transactions fold this digest into their read-set fingerprint.
-  pub fn fingerprint(&self) -> u64 {
-    let mut hasher = IHasher::new();
-    write_bound(&mut hasher, &self.begin);
-    write_bound(&mut hasher, &self.end);
-    hasher.finish()
-  }
-}
-
-/// Feeds one endpoint into a read-set hasher.
-fn write_bound(hasher: &mut IHasher, bound: &KeyBound) {
-  match bound {
-    KeyBound::Unbounded => hasher.write_u8(0),
-    KeyBound::Included(key) => {
-      hasher.write_u8(1);
-      hasher.write_usize(key.len());
-      hasher.write(key);
-    }
-    KeyBound::Excluded(key) => {
-      hasher.write_u8(2);
-      hasher.write_usize(key.len());
-      hasher.write(key);
     }
   }
 }

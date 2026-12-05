@@ -497,7 +497,7 @@ impl SqlDecimal {
   ///
   /// Trailing fractional zeros are stripped so `1`, `1.0` and `1.00` share one
   /// key, which lets array containment use a hash set.
-  pub fn canonical_key(&self) -> Vec<u8> {
+  pub(crate) fn canonical_key(&self) -> Vec<u8> {
     let mut out = Vec::with_capacity(24);
     self.write_canonical_bytes(&mut out);
     out
