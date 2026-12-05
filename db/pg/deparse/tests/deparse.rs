@@ -355,3 +355,130 @@ fn merge_alter_drop_truncate_comment_roundtrip() {
     assert_parses(&text);
   }
 }
+
+#[test]
+fn star_argument_deparses_without_panicking() {
+  let text = deparse_sql("SELECT count(*), max(a) FROM public.t").expect("star arg");
+  assert!(text.contains("count(*)"), "{text}");
+  assert_parses(&text);
+}
+
+#[test]
+fn keyword_function_forms_keep_their_grammar() {
+  for sql in [
+    "EXTRACT(year FROM ts)",
+    "POSITION('a' IN s)",
+    "OVERLAY(s PLACING 'x' FROM 1)",
+    "TRIM(' ' FROM s)",
+    "trim(s)",
+    "COALESCE(a, b)",
+    "GREATEST(a, b)",
+    "LEAST(a, b)",
+    "NULLIF(a, b)",
+  ] {
+    let text = deparse_expr_sql(sql).expect(sql);
+    assert_parses(&format!("SELECT {text}"));
+    assert!(!text.contains("pg_catalog.\"coalesce\""), "{text}");
+  }
+}
+
+#[test]
+fn named_window_and_frame_deparse_losslessly() {
+  let named = deparse_sql("SELECT sum(x) OVER w FROM public.t WINDOW w AS (ORDER BY y)")
+    .expect("named window");
+  assert!(named.contains("OVER w"), "{named}");
+  assert_parses(&named);
+
+  let frame = deparse_sql(
+    "SELECT sum(x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM public.t",
+  )
+  .expect("frame");
+  assert!(
+    frame.contains("ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"),
+    "{frame}"
+  );
+  assert_parses(&frame);
+}
+
+#[test]
+fn comma_separated_identifier_lists_do_not_use_dots() {
+  for sql in [
+    "SELECT * FROM public.t JOIN public.s USING (x, y)",
+    "SELECT * FROM public.t AS v(a, b)",
+    "CREATE VIEW public.v(x, y) AS SELECT a, b FROM public.t",
+    "CREATE INDEX i ON public.t (a) INCLUDE (b, c)",
+    "CREATE TABLE public.t (a int, b int, PRIMARY KEY (a, b))",
+  ] {
+    let text = deparse_sql(sql).expect(sql);
+    assert!(!text.contains("x.y"), "{text}");
+    assert!(!text.contains("a.b"), "{text}");
+    assert_parses(&text);
+  }
+}
+
+#[test]
+fn misc_expression_grammar_roundtrips() {
+  assert_eq!(deparse_expr_sql("B'1010'").expect("bit"), "B'1010'");
+  assert_eq!(deparse_expr_sql("X'FF'").expect("hex"), "X'FF'");
+  let text = deparse_expr_sql("ts AT LOCAL").expect("at local");
+  assert!(text.contains("AT LOCAL"), "{text}");
+  assert_parses(&format!("SELECT {text}"));
+
+  let text = deparse_expr_sql("s IS NFC NORMALIZED").expect("normalized");
+  assert!(text.contains("NORMALIZED"), "{text}");
+
+  let text = deparse_expr_sql("$1.f").expect("param field");
+  assert!(text.contains("($1).f"), "{text}");
+
+  let sql = "SELECT a FROM public.t ORDER BY a USING > NULLS FIRST";
+  let text = deparse_sql(sql).expect("using");
+  assert!(text.contains("USING >"), "{text}");
+  assert_parses(&text);
+
+  let sql = "SELECT a, b FROM public.t GROUP BY ROLLUP ((a, b), c)";
+  let text = deparse_sql(sql).expect("rollup");
+  assert!(!text.contains("GROUPING SETS (a, b)"), "{text}");
+  assert_parses(&text);
+
+  let text = deparse_sql("TABLE public.t").expect("table");
+  assert!(text.contains('*'), "{text}");
+  assert_parses(&text);
+}
+
+#[test]
+fn custom_type_modifiers_keep_every_argument() {
+  let text = deparse_expr_sql("CAST(x AS geometry(Point, 4326))").expect("geometry cast");
+  // Unquoted type names fold to lower case, but both arguments must survive.
+  assert!(text.contains("geometry(point, 4326)"), "{text}");
+  assert!(!text.contains("(,"), "{text}");
+  assert_parses(&format!("SELECT {text}"));
+}
+
+#[test]
+fn create_flags_and_ctas_roundtrip() {
+  for sql in [
+    "CREATE TABLE public.t AS SELECT 1",
+    "CREATE TABLE IF NOT EXISTS public.t (a int)",
+    "CREATE VIEW IF NOT EXISTS public.v AS SELECT 1",
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON public.t (a)",
+    "CREATE SEQUENCE IF NOT EXISTS public.s",
+  ] {
+    let text = deparse_sql(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    assert_parses(&text);
+  }
+}
+
+#[test]
+fn comment_and_drop_keywords_stay_unquoted() {
+  let text = deparse_sql("COMMENT ON TABLE public.t IS 'orders'").expect("comment");
+  assert!(!text.contains("\"table\""), "{text}");
+  assert_parses(&text);
+
+  let text = deparse_sql("DROP TRIGGER trig ON public.t").expect("drop trigger");
+  assert!(text.contains(" ON "), "{text}");
+  assert_parses(&text);
+
+  let text = deparse_sql("DROP POLICY p ON public.t").expect("drop policy");
+  assert!(text.contains(" ON "), "{text}");
+  assert_parses(&text);
+}

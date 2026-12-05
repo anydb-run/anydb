@@ -21,6 +21,13 @@ use phf::phf_map;
 
 use super::{Binder, name_text, select::common_type, sys_func::PgSysFunc};
 
+/// `BETWEEN` modifiers.
+#[derive(Debug, Clone, Copy)]
+struct BetweenFlag {
+  negated: bool,
+  symmetric: bool,
+}
+
 /// One statically known operator overload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OperatorSpec {
@@ -122,8 +129,18 @@ impl<C: CatalogView> Binder<'_, C> {
         low,
         high,
         negated,
+        symmetric,
         ..
-      } => self.bind_between(arena, *expr, *low, *high, *negated),
+      } => self.bind_between(
+        arena,
+        *expr,
+        *low,
+        *high,
+        BetweenFlag {
+          negated: *negated,
+          symmetric: *symmetric,
+        },
+      ),
       Expr::InList {
         expr,
         value_li,
@@ -766,13 +783,8 @@ impl<C: CatalogView> Binder<'_, C> {
       )
     };
     let expr = match func {
-      PgSysFunc::PgBackendPid => self.make_expr(
-        ExprNode::Int4(0),
-        ExprTy {
-          sql_type: SqlType::Int4,
-          nullable: false,
-        },
-      )?,
+      // `pg_backend_pid()` must resolve the live session PID at runtime, so it
+      // deliberately falls through to the system-function call path.
       PgSysFunc::Version => self.make_expr(
         ExprNode::Text("PostgreSQL 19.0 on anydb 0.1"),
         ExprTy {
@@ -782,15 +794,15 @@ impl<C: CatalogView> Binder<'_, C> {
       )?,
       PgSysFunc::CurrentDatabase | PgSysFunc::CurrentCatalog => {
         let text = self.ctx.current_db_name.to_string();
-        text_value(self, text, SqlType::Text)?
+        text_value(self, text, SqlType::Name)?
       }
       PgSysFunc::CurrentUser | PgSysFunc::SessionUser | PgSysFunc::CurrentRole => {
         let text = self.ctx.user_name.to_string();
-        text_value(self, text, SqlType::Text)?
+        text_value(self, text, SqlType::Name)?
       }
       PgSysFunc::CurrentSchema => {
         let schema = self.ctx.search_path.iter().find_map(|entry| {
-          let name = if entry == "$user" {
+          let name = if entry == "$user" || entry == "\"$user\"" {
             self.ctx.user_name.as_str()
           } else {
             entry.as_str()
@@ -1505,52 +1517,74 @@ impl<C: CatalogView> Binder<'_, C> {
     expr: ExprAstId,
     low: ExprAstId,
     high: ExprAstId,
-    negated: bool,
+    flag: BetweenFlag,
   ) -> Result<ExprId> {
+    let BetweenFlag { negated, symmetric } = flag;
     let value = self.bind_expr(arena, expr)?;
     let low = self.bind_expr(arena, low)?;
     let high = self.bind_expr(arena, high)?;
     let (value_low, low, _) = self.unify_pair(value, low, CastContext::Implicit, None)?;
     let (value_high, high, _) = self.unify_pair(value, high, CastContext::Implicit, None)?;
-    let lower = self.make_expr(
-      ExprNode::Binary {
-        op: if negated { BinaryOp::Lt } else { BinaryOp::Ge },
-        left: value_low,
-        right: low,
-      },
-      ExprTy {
-        sql_type: SqlType::Bool,
-        nullable: true,
-      },
-    )?;
-    let upper = self.make_expr(
-      ExprNode::Binary {
-        op: if negated { BinaryOp::Gt } else { BinaryOp::Le },
-        left: value_high,
-        right: high,
-      },
-      ExprTy {
-        sql_type: SqlType::Bool,
-        nullable: true,
-      },
-    )?;
-    if negated {
-      self.make_expr(
-        ExprNode::Or(lower, upper),
-        ExprTy {
-          sql_type: SqlType::Bool,
-          nullable: true,
-        },
-      )
+    let (lo_op, hi_op) = if negated {
+      (BinaryOp::Lt, BinaryOp::Gt)
     } else {
-      self.make_expr(
-        ExprNode::And(lower, upper),
-        ExprTy {
-          sql_type: SqlType::Bool,
-          nullable: true,
-        },
-      )
+      (BinaryOp::Ge, BinaryOp::Le)
+    };
+    let lower = self.make_bool_binary(lo_op, value_low, low)?;
+    let upper = self.make_bool_binary(hi_op, value_high, high)?;
+    if !symmetric {
+      return if negated {
+        self.make_bool_or(lower, upper)
+      } else {
+        self.make_bool_and(lower, upper)
+      };
     }
+    // `BETWEEN SYMMETRIC` also accepts the bounds in reverse order.
+    let ge_high = self.make_bool_binary(BinaryOp::Ge, value_high, high)?;
+    let le_low = self.make_bool_binary(BinaryOp::Le, value_low, low)?;
+    let lt_low = self.make_bool_binary(BinaryOp::Lt, value_low, low)?;
+    let gt_high = self.make_bool_binary(BinaryOp::Gt, value_high, high)?;
+    let lt_high = self.make_bool_binary(BinaryOp::Lt, value_high, high)?;
+    let gt_low = self.make_bool_binary(BinaryOp::Gt, value_low, low)?;
+    if negated {
+      let first = self.make_bool_or(lt_low, gt_high)?;
+      let second = self.make_bool_or(lt_high, gt_low)?;
+      self.make_bool_and(first, second)
+    } else {
+      let first = self.make_bool_and(lower, upper)?;
+      let second = self.make_bool_and(ge_high, le_low)?;
+      self.make_bool_or(first, second)
+    }
+  }
+
+  fn make_bool_binary(&mut self, op: BinaryOp, left: ExprId, right: ExprId) -> Result<ExprId> {
+    self.make_expr(
+      ExprNode::Binary { op, left, right },
+      ExprTy {
+        sql_type: SqlType::Bool,
+        nullable: true,
+      },
+    )
+  }
+
+  fn make_bool_and(&mut self, left: ExprId, right: ExprId) -> Result<ExprId> {
+    self.make_expr(
+      ExprNode::And(left, right),
+      ExprTy {
+        sql_type: SqlType::Bool,
+        nullable: true,
+      },
+    )
+  }
+
+  fn make_bool_or(&mut self, left: ExprId, right: ExprId) -> Result<ExprId> {
+    self.make_expr(
+      ExprNode::Or(left, right),
+      ExprTy {
+        sql_type: SqlType::Bool,
+        nullable: true,
+      },
+    )
   }
 
   fn bind_in_list(

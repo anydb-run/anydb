@@ -11,11 +11,8 @@ mod binder;
 mod ddl;
 pub mod rls;
 
-pub use anydb_plan::{BindContext, RoleContext};
 pub use binder::{
   Binder, bind_sql, canonical_index_elem, canonical_index_expr, encode_index_expr_raw,
   index_elem_attr, is_sys_func_name,
 };
-pub use ddl::{
-  SchemaSnapshotExt, snapshot_from_ddl, snapshot_from_ddl_for_db, snapshot_from_ddl_full,
-};
+pub use ddl::SchemaSnapshotExt;

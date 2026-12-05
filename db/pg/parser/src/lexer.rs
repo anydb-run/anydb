@@ -83,6 +83,19 @@ pub struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
+  /// Token-context state that a parser rewind must restore.
+  #[inline]
+  pub(crate) fn state(&self) -> (bool, u32) {
+    (self.named_param_ok, self.bracket_depth)
+  }
+
+  /// Restores the token-context state captured by [`Lexer::state`].
+  #[inline]
+  pub(crate) fn restore_state(&mut self, named_param_ok: bool, bracket_depth: u32) {
+    self.named_param_ok = named_param_ok;
+    self.bracket_depth = bracket_depth;
+  }
+
   /// Creates a scanner over `src`.
   #[inline]
   pub const fn new(src: &'a str) -> Self {
@@ -511,6 +524,7 @@ impl<'a> Lexer<'a> {
     }
     self.pos = content_start;
     let mut value = String::new();
+    let mut pending = Vec::new();
     let mut chunk = self.pos;
     loop {
       let Some(at) = memchr2(b'\'', b'\\', &self.raw[self.pos..]).map(|at| self.pos + at) else {
@@ -519,11 +533,13 @@ impl<'a> Lexer<'a> {
       match self.raw[at] {
         b'\'' => {
           if self.raw.get(at + 1) == Some(&b'\'') {
+            self.flush_escape_bytes(&mut pending, &mut value, start)?;
             value.push_str(&self.src[chunk..at]);
             value.push('\'');
             self.pos = at + 2;
             chunk = self.pos;
           } else {
+            self.flush_escape_bytes(&mut pending, &mut value, start)?;
             value.push_str(&self.src[chunk..at]);
             if self.continues_after(at)? {
               chunk = self.pos;
@@ -537,9 +553,14 @@ impl<'a> Lexer<'a> {
           }
         }
         _ => {
-          value.push_str(&self.src[chunk..at]);
+          // Only flush buffered bytes before literal text; adjacent byte
+          // escapes must stay in one UTF-8 sequence.
+          if chunk < at {
+            self.flush_escape_bytes(&mut pending, &mut value, start)?;
+            value.push_str(&self.src[chunk..at]);
+          }
           self.pos = at;
-          self.decode_escape(&mut value, start)?;
+          self.decode_escape(&mut value, &mut pending, start)?;
           chunk = self.pos;
         }
       }
@@ -547,33 +568,48 @@ impl<'a> Lexer<'a> {
   }
 
   /// Decodes one backslash escape, leaving `self.pos` after it.
-  fn decode_escape(&mut self, out: &mut String, token_start: usize) -> Result<()> {
+  ///
+  /// Octal and `\x` escapes produce bytes: PostgreSQL concatenates adjacent
+  /// byte escapes into one UTF-8 sequence, so they buffer until text or a
+  /// codepoint escape flushes them.
+  fn decode_escape(
+    &mut self,
+    out: &mut String,
+    pending: &mut Vec<u8>,
+    token_start: usize,
+  ) -> Result<()> {
     self.pos += 1;
     let Some(b) = self.byte(0) else {
       return Err(unterminated_string(self.src, token_start, b'\''));
     };
     match b {
       b'b' => {
+        self.flush_escape_bytes(pending, out, token_start)?;
         out.push('\u{0008}');
         self.pos += 1;
       }
       b'f' => {
+        self.flush_escape_bytes(pending, out, token_start)?;
         out.push('\u{000c}');
         self.pos += 1;
       }
       b'n' => {
+        self.flush_escape_bytes(pending, out, token_start)?;
         out.push('\n');
         self.pos += 1;
       }
       b'r' => {
+        self.flush_escape_bytes(pending, out, token_start)?;
         out.push('\r');
         self.pos += 1;
       }
       b't' => {
+        self.flush_escape_bytes(pending, out, token_start)?;
         out.push('\t');
         self.pos += 1;
       }
       b'\\' | b'\'' | b'"' => {
+        self.flush_escape_bytes(pending, out, token_start)?;
         out.push(b as char);
         self.pos += 1;
       }
@@ -586,9 +622,11 @@ impl<'a> Lexer<'a> {
           value = value * 8 + (digit - b'0') as u32;
           self.pos += 1;
         }
-        out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+        pending.push(value as u8);
       }
-      b'x' | b'X' => {
+      b'x' => {
+        // Only lower-case `\x` starts a hexadecimal byte escape.
+        self.pos += 1;
         let mut value = 0u32;
         let mut count = 0;
         for _ in 0..2 {
@@ -600,13 +638,14 @@ impl<'a> Lexer<'a> {
           count += 1;
         }
         if count == 0 {
+          self.flush_escape_bytes(pending, out, token_start)?;
           out.push('x');
-          self.pos += 1;
         } else {
-          out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+          pending.push(value as u8);
         }
       }
       b'u' | b'U' => {
+        self.flush_escape_bytes(pending, out, token_start)?;
         let digit = if b == b'u' { 4 } else { 8 };
         self.pos += 1;
         let value = self.read_escape_hex(digit, token_start)?;
@@ -626,18 +665,53 @@ impl<'a> Lexer<'a> {
         } else {
           value
         };
+        if codepoint == 0 {
+          return Err(invalid_unicode(self.src, token_start));
+        }
         match char::from_u32(codepoint) {
           Some(ch) => out.push(ch),
           None => return Err(invalid_unicode(self.src, token_start)),
         }
       }
       _ => {
+        self.flush_escape_bytes(pending, out, token_start)?;
         let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+        if ch == '\0' {
+          return Err(invalid_unicode(self.src, token_start));
+        }
         out.push(ch);
         self.pos += ch.len_utf8();
       }
     }
     Ok(())
+  }
+
+  /// Decodes buffered octal/hex bytes as UTF-8, rejecting NUL and invalid
+  /// sequences.
+  fn flush_escape_bytes(
+    &self,
+    pending: &mut Vec<u8>,
+    out: &mut String,
+    token_start: usize,
+  ) -> Result<()> {
+    if pending.is_empty() {
+      return Ok(());
+    }
+    if pending.contains(&0) {
+      pending.clear();
+      return Err(invalid_unicode(self.src, token_start));
+    }
+    match str::from_utf8(pending) {
+      Ok(text) => {
+        out.push_str(text);
+        pending.clear();
+        Ok(())
+      }
+      Err(_) => {
+        pending.clear();
+        Err(invalid_unicode(self.src, token_start))
+      }
+    }
   }
 
   /// Reads exactly `digit` hexadecimal digits of an escape sequence.
@@ -882,7 +956,12 @@ impl<'a> Lexer<'a> {
 
   /// Rejects an identifier glued to a numeric literal.
   fn check_number_junk(&self, start: usize) -> Result<()> {
-    if self.byte(0).is_some_and(is_ident_start) {
+    // A digit right after a radix or float literal is trailing junk too:
+    // `0b102`, `0o78` and `1.2e3.4` must not split into two tokens.
+    if self
+      .byte(0)
+      .is_some_and(|b| is_ident_start(b) || b.is_ascii_digit())
+    {
       return Err(trailing_junk(self.src, start));
     }
     Ok(())

@@ -18,6 +18,10 @@ use anydb_plan::{
   },
 };
 use hipstr::LocalHipStr;
+use ihash::{HashSet, HashSetExt};
+
+/// PostgreSQL caps the expanded grouping-set count at 4096.
+const MAX_GROUPING_SETS: usize = 4_096;
 
 use super::{
   Binder, BodyOut, BoundColumn, CteBinding, ExprTy, FromOut, OutCol, QueryOut, RelationBinding,
@@ -897,7 +901,13 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     let mut set_li = vec![Vec::<ExprId>::new()];
     for part in part_li {
-      let mut next = Vec::new();
+      let capacity = set_li.len().saturating_mul(part.len());
+      if capacity > MAX_GROUPING_SETS {
+        return Err(Error::Unsupported(
+          "GROUPING SETS expanded beyond the maximum of 4096 sets",
+        ));
+      }
+      let mut next = Vec::with_capacity(capacity);
       for base in &set_li {
         for alt in &part {
           let mut set = base.clone();
@@ -931,6 +941,7 @@ impl<C: CatalogView> Binder<'_, C> {
       return Ok((expr_li, col_li, Vec::new()));
     }
     let mut grouping_set_li = Vec::new();
+    let mut seen = HashSet::new();
     for set in &set_li {
       let mut positions = Vec::with_capacity(set.len());
       for expr in set {
@@ -941,7 +952,9 @@ impl<C: CatalogView> Binder<'_, C> {
           }
         }
       }
-      if distinct && grouping_set_li.contains(&positions) {
+      // `((a, b), (b, a))` is one grouping set, so compare sorted positions.
+      positions.sort_unstable();
+      if distinct && !seen.insert(positions.clone()) {
         continue;
       }
       grouping_set_li.push(positions);
@@ -1008,6 +1021,11 @@ impl<C: CatalogView> Binder<'_, C> {
         let Some(mask_cnt) = mask_cnt else {
           return Err(Error::Unsupported("CUBE with more than 63 elements"));
         };
+        if mask_cnt > MAX_GROUPING_SETS {
+          return Err(Error::Unsupported(
+            "CUBE expanded beyond the maximum of 4096 grouping sets",
+          ));
+        }
         let mut out = Vec::with_capacity(mask_cnt);
         for mask in (0..mask_cnt).rev() {
           let mut set = Vec::new();

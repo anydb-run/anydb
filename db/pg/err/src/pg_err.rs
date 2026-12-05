@@ -8,10 +8,10 @@
 use crate::{
   PgDiag,
   pg_err_gen::{
-    SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_DUPLICATE_TABLE,
-    SQLSTATE_EXCLUSION_VIOLATION, SQLSTATE_INVALID_COLUMN_REFERENCE, SQLSTATE_SYNTAX_ERROR,
-    SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
-    SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_DUPLICATE_ALIAS,
+    SQLSTATE_DUPLICATE_TABLE, SQLSTATE_EXCLUSION_VIOLATION, SQLSTATE_INVALID_COLUMN_REFERENCE,
+    SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE,
   },
 };
 
@@ -125,11 +125,14 @@ impl PgErr {
     )
   }
 
-  /// `42601 table name "<name>" specified more than once`.
+  /// `42712 table name "<name>" specified more than once`.
+  ///
+  /// PostgreSQL 19 raises `ERRCODE_DUPLICATE_ALIAS` for both RETURNING alias
+  /// collisions and FROM-clause collisions.
   #[must_use]
   pub fn duplicate_returning_alias(name: &str) -> PgDiag {
     PgDiag::new(
-      SQLSTATE_SYNTAX_ERROR,
+      SQLSTATE_DUPLICATE_ALIAS,
       format!("table name \"{name}\" specified more than once"),
     )
     .with_table(name)

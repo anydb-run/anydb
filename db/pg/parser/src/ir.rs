@@ -350,7 +350,7 @@ fn convert_insert(parsed: &Parsed<'_>, insert: &AstInsertStmt<'_>) -> ir::Result
       .alias
       .as_ref()
       .map(|alias| convert_ident(alias.name.as_str(), alias.name.quoted)),
-    column_li: convert_ident_li(parsed, insert.column_li),
+    column_li: convert_insert_column_li(parsed, insert.column_li)?,
     source,
     on_conflict: None,
     returning_li: convert_returning(parsed, insert.returning_li)?,
@@ -756,6 +756,30 @@ fn convert_ident_li(parsed: &Parsed<'_>, list: NodeList) -> Vec<ir::Ident> {
     }
   }
   out
+}
+
+/// Converts an INSERT target column list.
+///
+/// The parser stores each target as an `Expr::ColumnRef`; a subscripted or
+/// field-qualified target cannot be represented by the shared IR.
+fn convert_insert_column_li(parsed: &Parsed<'_>, list: NodeList) -> ir::Result<Vec<ir::Ident>> {
+  let mut out = Vec::with_capacity(list.len());
+  for &id in parsed.arena.list_slice(list) {
+    match parsed.arena.node(id) {
+      Node::Ident(ident) => out.push(convert_ident(ident.as_str(), ident.quoted)),
+      Node::Expr(Expr::ColumnRef { field_li, .. }) => {
+        let [part] = parsed.arena.list_slice(*field_li) else {
+          return Err(unsupported("INSERT target column"));
+        };
+        let Node::Ident(ident) = parsed.arena.node(*part) else {
+          return Err(unsupported("INSERT target column"));
+        };
+        out.push(convert_ident(ident.as_str(), ident.quoted));
+      }
+      _ => return Err(unsupported("INSERT target column")),
+    }
+  }
+  Ok(out)
 }
 
 fn convert_name(parsed: &Parsed<'_>, list: NodeList) -> ir::Result<ObjectName> {

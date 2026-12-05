@@ -135,15 +135,32 @@ pub fn parse_body(src: &str) -> Result<BlockAst> {
 }
 
 /// Parser state.
+/// Hard cap on parser recursion; matches the compiler and evaluator.
+const MAX_RECURSION_DEPTH: u16 = 256;
+
 struct Parser<'a> {
   cursor: Cursor<'a>,
+  depth: u16,
 }
 
 impl<'a> Parser<'a> {
   fn new(src: &'a str) -> Result<Self> {
     Ok(Self {
       cursor: Cursor::new(src)?,
+      depth: 0,
     })
+  }
+
+  /// Runs `body` one recursion level deeper, rejecting excessive nesting.
+  fn guard<T>(&mut self, body: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    self.depth = self.depth.saturating_add(1);
+    if self.depth > MAX_RECURSION_DEPTH {
+      self.depth -= 1;
+      return Err(Error::DepthLimit);
+    }
+    let out = body(&mut *self);
+    self.depth -= 1;
+    out
   }
 
   // ---------------------------------------------------------------- header
@@ -488,6 +505,10 @@ impl<'a> Parser<'a> {
   // ----------------------------------------------------------------- block
 
   fn parse_block(&mut self, label: Option<String>, nested: bool) -> Result<BlockAst> {
+    self.guard(|parser| parser.parse_block_inner(label, nested))
+  }
+
+  fn parse_block_inner(&mut self, label: Option<String>, nested: bool) -> Result<BlockAst> {
     let decl_li = if self.cursor.eat_word("declare")? {
       self.parse_decl_li()?
     } else {
@@ -642,6 +663,10 @@ impl<'a> Parser<'a> {
   }
 
   fn parse_stmt(&mut self) -> Result<Stmt> {
+    self.guard(|parser| parser.parse_stmt_inner())
+  }
+
+  fn parse_stmt_inner(&mut self) -> Result<Stmt> {
     if self.cursor.operator() == Some("<<") {
       return self.parse_labeled_stmt();
     }
@@ -1390,7 +1415,7 @@ impl<'a> Parser<'a> {
   // ------------------------------------------------------------ expressions
 
   fn parse_expr(&mut self) -> Result<ExprAst> {
-    self.parse_or()
+    self.guard(|parser| parser.parse_or())
   }
 
   fn parse_or(&mut self) -> Result<ExprAst> {
@@ -1422,7 +1447,7 @@ impl<'a> Parser<'a> {
   fn parse_not(&mut self) -> Result<ExprAst> {
     if self.cursor.eat_word("not")? {
       let start = self.cursor.span();
-      let expr = self.parse_not()?;
+      let expr = self.guard(|parser| parser.parse_not())?;
       return Ok(ExprAst {
         kind: ExprKind::Unary(UnOp::Not, Box::new(expr)),
         span: start.join(self.cursor.span()),
@@ -1586,7 +1611,7 @@ impl<'a> Parser<'a> {
     if let Some(op) = op {
       let start = self.cursor.span();
       self.cursor.bump()?;
-      let expr = self.parse_unary()?;
+      let expr = self.guard(|parser| parser.parse_unary())?;
       return Ok(ExprAst {
         kind: ExprKind::Unary(op, Box::new(expr)),
         span: start.join(self.cursor.span()),
@@ -1644,42 +1669,112 @@ impl<'a> Parser<'a> {
     Ok(expr)
   }
 
+  /// Collects exactly the PostgreSQL type syntax after `::`.
+  ///
+  /// Only a schema-qualified base name, the recognised multi-word types,
+  /// one typmod and array suffixes are consumed; any other keyword or
+  /// identifier marks the end of the type and the start of the next
+  /// expression or statement token.
   fn collect_cast_type(&mut self) -> Result<String> {
     let start = self.cursor.span().start();
-    let mut end = start;
-    loop {
-      match self.cursor.tag() {
-        Tag::Ident | Tag::Keyword => {
+    if !matches!(self.cursor.tag(), Tag::Ident | Tag::Keyword) {
+      return Ok(String::new());
+    }
+    let mut end = self.cursor.span().end();
+    let mut base = self.cursor.word().unwrap_or_default().to_ascii_lowercase();
+    self.cursor.bump()?;
+    // `schema.type` or `catalog.schema.type`.
+    while self.cursor.tag() == Tag::Dot
+      && matches!(self.cursor.peek_tag(), Tag::Ident | Tag::Keyword)
+    {
+      self.cursor.bump()?;
+      end = self.cursor.span().end();
+      base = self.cursor.word().unwrap_or_default().to_ascii_lowercase();
+      self.cursor.bump()?;
+    }
+    match base.as_str() {
+      "double" if self.cursor.is_word("precision") => {
+        end = self.cursor.span().end();
+        self.cursor.bump()?;
+      }
+      "character" | "char" | "nchar" | "bit" if self.cursor.is_word("varying") => {
+        end = self.cursor.span().end();
+        self.cursor.bump()?;
+      }
+      "national" => {
+        if self.cursor.is_word("character") || self.cursor.is_word("char") {
           end = self.cursor.span().end();
           self.cursor.bump()?;
-        }
-        Tag::Dot => {
-          end = self.cursor.span().end();
-          self.cursor.bump()?;
-        }
-        Tag::LBracket | Tag::RBracket => {
-          end = self.cursor.span().end();
-          self.cursor.bump()?;
-        }
-        Tag::LParen => {
-          let mut depth = 0i32;
-          while !self.cursor.eof() {
-            match self.cursor.tag() {
-              Tag::LParen => depth += 1,
-              Tag::RParen => depth -= 1,
-              _ => {}
-            }
+          if self.cursor.is_word("varying") {
             end = self.cursor.span().end();
             self.cursor.bump()?;
-            if depth == 0 {
-              break;
-            }
           }
         }
-        _ => break,
+      }
+      "time" | "timestamp" => {
+        end = self.consume_typmod(end)?;
+        if self.cursor.is_word("with") || self.cursor.is_word("without") {
+          end = self.cursor.span().end();
+          self.cursor.bump()?;
+          if self.cursor.is_word("time") {
+            end = self.cursor.span().end();
+            self.cursor.bump()?;
+          }
+          if self.cursor.is_word("zone") {
+            end = self.cursor.span().end();
+            self.cursor.bump()?;
+          }
+        }
+      }
+      "interval" => {
+        while matches!(
+          self.cursor.word(),
+          Some("year" | "month" | "day" | "hour" | "minute" | "second" | "to")
+        ) {
+          end = self.cursor.span().end();
+          self.cursor.bump()?;
+        }
+      }
+      _ => {}
+    }
+    // A typmod `(p)` or `(p, s)` may follow any base type.
+    end = self.consume_typmod(end)?;
+    // One or more array suffixes: `[]` or `[n]`.
+    while self.cursor.tag() == Tag::LBracket {
+      end = self.cursor.span().end();
+      self.cursor.bump()?;
+      while !matches!(self.cursor.tag(), Tag::RBracket | Tag::Eof | Tag::Semicolon) {
+        end = self.cursor.span().end();
+        self.cursor.bump()?;
+      }
+      if self.cursor.tag() == Tag::RBracket {
+        end = self.cursor.span().end();
+        self.cursor.bump()?;
       }
     }
     Ok(self.cursor.src()[start as usize..end as usize].to_owned())
+  }
+
+  /// Consumes one balanced parenthesised typmod, returning the new end offset.
+  fn consume_typmod(&mut self, mut end: u32) -> Result<u32> {
+    if self.cursor.tag() != Tag::LParen {
+      return Ok(end);
+    }
+    let mut depth = 0i32;
+    loop {
+      match self.cursor.tag() {
+        Tag::LParen => depth += 1,
+        Tag::RParen => depth -= 1,
+        Tag::Eof | Tag::Semicolon => return Ok(end),
+        _ => {}
+      }
+      end = self.cursor.span().end();
+      self.cursor.bump()?;
+      if depth == 0 {
+        break;
+      }
+    }
+    Ok(end)
   }
 
   fn parse_primary(&mut self) -> Result<ExprAst> {

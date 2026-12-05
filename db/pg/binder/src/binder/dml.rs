@@ -1338,6 +1338,10 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     if let Some(pred) = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Update)? {
       filter = Some(self.combine_and(filter, pred)?);
     }
+    // UPDATE reads every candidate row, so the SELECT policy also applies.
+    if let Some(pred) = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)? {
+      filter = Some(self.combine_and(filter, pred)?);
+    }
     let start = self.plan.mark_assignment();
     for &node_id in arena.list_slice(update.set_li) {
       let Node::Assign(assign) = arena.node(node_id) else {
@@ -1419,6 +1423,10 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       None => None,
     };
     if let Some(pred) = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Delete)? {
+      filter = Some(self.combine_and(filter, pred)?);
+    }
+    // DELETE reads every candidate row, so the SELECT policy also applies.
+    if let Some(pred) = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)? {
       filter = Some(self.combine_and(filter, pred)?);
     }
     self.pop_scope()?;
@@ -1653,6 +1661,11 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       let relation = self.resolve_relation(&part_li)?;
       match self.relation_of(&relation)? {
         ResolvedRelation::Table(table) => {
+          if self.role_subject_to_rls(table) {
+            return Err(Error::Unsupported(
+              "COPY of a table protected by row-level security",
+            ));
+          }
           table_id = Some(table.meta.table_id);
           schema_sig = table.meta.table_version;
           scope_id = table.meta.scope_id;
