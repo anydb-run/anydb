@@ -43,6 +43,17 @@ fn modulo_matches_numeric_mod_safe() {
 }
 
 #[test]
+fn modulo_zero_divisor_rejects_infinity_but_keeps_nan() {
+  let zero = SqlDecimal::from(0_i32);
+  let five = SqlDecimal::from(5_i32);
+
+  assert_eq!(SqlDecimal::Infinity.rem_ref(&zero), None);
+  assert_eq!(SqlDecimal::NegInfinity.rem_ref(&zero), None);
+  assert!(SqlDecimal::NaN.rem_ref(&zero).unwrap().is_nan());
+  assert_eq!(five.rem_ref(&SqlDecimal::Infinity), Some(five.clone()));
+}
+
+#[test]
 fn wide_value_print_plain_decimal_without_scientific_notation() {
   let wide = SqlDecimal::from_str("1e50").unwrap();
   let text = wide.to_string();

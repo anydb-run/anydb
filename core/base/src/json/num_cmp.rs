@@ -2,12 +2,60 @@
 
 use core::cmp::Ordering;
 
+use itoa::Buffer;
+
 /// Compares two decimal tokens exactly when [`SqlDecimal`](crate::numeric::SqlDecimal)
 /// cannot represent them.
 pub(super) fn cmp_decimal_text(left: &[u8], right: &[u8]) -> Ordering {
   match (DecKey::parse(left), DecKey::parse(right)) {
     (Some(left), Some(right)) => left.cmp(&right),
     _ => left.cmp(right),
+  }
+}
+
+/// Appends the canonical equality key of a JSON number token that
+/// [`SqlDecimal`](crate::numeric::SqlDecimal) cannot represent.
+///
+/// The `[-]<trimmed_sig>e<exp>` form matches
+/// [`SqlDecimal::write_canonical_bytes`](crate::numeric::SqlDecimal::write_canonical_bytes),
+/// so a value with a huge exponent keys the same as its normalized finite
+/// equivalent. Unparseable tokens keep the raw-bytes fallback.
+pub(super) fn write_canonical_decimal_text(raw: &[u8], out: &mut Vec<u8>) {
+  let Some(key) = DecKey::parse(raw) else {
+    out.push(b'n');
+    out.extend_from_slice(raw);
+    return;
+  };
+  let DecKey {
+    negative,
+    zero,
+    point,
+    digit,
+  } = key;
+  if zero {
+    out.extend_from_slice(b"0e0");
+    return;
+  }
+  let trim_len = digit.iter().rposition(|&d| d != 0).map_or(0, |idx| idx + 1);
+  let exp = point.add_delta(-(trim_len as i128));
+  if negative {
+    out.push(b'-');
+  }
+  out.extend(digit[..trim_len].iter().map(|&d| b'0' + d));
+  out.push(b'e');
+  write_dec_exp(&exp, out);
+}
+
+/// Appends an exact decimal exponent without allocating a string.
+fn write_dec_exp(exp: &DecExp, out: &mut Vec<u8>) {
+  match exp {
+    DecExp::Small(value) => out.extend_from_slice(Buffer::new().format(*value).as_bytes()),
+    DecExp::Big { neg, digit } => {
+      if *neg {
+        out.push(b'-');
+      }
+      out.extend(digit.iter().map(|&d| b'0' + d));
+    }
   }
 }
 
