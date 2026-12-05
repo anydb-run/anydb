@@ -219,21 +219,11 @@ impl SplitJoiner {
       }
       return Err(Error::Split("record has no value"));
     }
-    let mut stream = self.stream;
-    let mut next = self.next;
-    let tail_len: usize = self.chunk_map.values().map(Vec::len).sum();
-    stream.reserve(tail_len);
-    for (index, chunk) in self.chunk_map {
-      if index != next {
-        return Err(Error::Split("split chunks are not contiguous"));
-      }
-      stream.extend_from_slice(&chunk);
-      next = next
-        .checked_add(1)
-        .ok_or(Error::Split("split index overflows"))?;
+    if !self.chunk_map.is_empty() {
+      return Err(Error::Split("split chunks are not contiguous"));
     }
     Ok(SplitRecord {
-      value: stream,
+      value: self.stream,
       version: self.version,
     })
   }

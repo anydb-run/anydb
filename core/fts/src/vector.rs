@@ -177,25 +177,33 @@ impl TsLexeme {
   }
 }
 
-/// Replaces a lexeme's positions and weights from `(position, weight)` pairs.
+/// Replaces a lexeme's positions and weights from a reusable pair buffer.
 ///
-/// The highest-priority weight of a position wins, matching PostgreSQL
-/// `setweight` merging.
-fn fill_pos_pair(lexeme: &mut TsLexeme, pair_li: impl IntoIterator<Item = (u16, u8)>) {
-  let mut pair_li: SmallVec<[(u16, u8); 8]> = pair_li
-    .into_iter()
-    .filter(|(position, _)| *position != 0)
-    .map(|(position, weight)| (position.min(POSITION_MAX), normalize_weight(weight)))
-    .collect();
+/// Drops zero positions, clamps to [`POSITION_MAX`], normalizes weights, sorts
+/// by position then weight, and keeps the highest-priority weight per position.
+/// The lexeme's own weight becomes the highest priority seen, matching
+/// PostgreSQL `setweight` merging.
+fn fill_pos_slice(lexeme: &mut TsLexeme, pair_li: &mut SmallVec<[(u16, u8); 8]>) {
+  pair_li.retain(|(position, _)| *position != 0);
+  for (position, weight) in pair_li.iter_mut() {
+    *position = (*position).min(POSITION_MAX);
+    *weight = normalize_weight(*weight);
+  }
   pair_li.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
   pair_li.dedup_by_key(|pair| pair.0);
   lexeme.pos_word_li.clear();
   let mut best_weight = WEIGHT_DEFAULT;
-  for (position, weight) in pair_li {
+  for &(position, weight) in pair_li.iter() {
     lexeme.pos_word_li.push(pack_pos(position, weight));
     best_weight = best_weight.min(weight);
   }
   lexeme.weight = best_weight;
+}
+
+/// Replaces a lexeme's positions and weights from `(position, weight)` pairs.
+fn fill_pos_pair(lexeme: &mut TsLexeme, pair_li: impl IntoIterator<Item = (u16, u8)>) {
+  let mut pair_li: SmallVec<[(u16, u8); 8]> = pair_li.into_iter().collect();
+  fill_pos_slice(lexeme, &mut pair_li);
 }
 
 /// Parsed `tsvector`: lexemes sorted lexicographically by text.
@@ -244,23 +252,43 @@ impl TsVector {
 
   /// Builds a vector from explicit lexemes, merging duplicates and keeping the
   /// highest weight per position.
+  ///
+  /// After sorting, equal texts form contiguous runs. One linear pass collapses
+  /// each run in place, so the whole merge stays `O(N log N)` even when a single
+  /// text repeats many times.
   pub(crate) fn from_lexeme_li(mut lexeme_li: Vec<TsLexeme>) -> Self {
     lexeme_li.sort_unstable_by(|left, right| left.text.cmp(&right.text));
-    lexeme_li.dedup_by(|later, kept| {
-      if later.text != kept.text {
-        return false;
+    let mut pair_li: SmallVec<[(u16, u8); 8]> = SmallVec::new();
+    let mut write = 0;
+    let mut read = 0;
+    while read < lexeme_li.len() {
+      let mut end = read + 1;
+      while end < lexeme_li.len() && lexeme_li[end].text == lexeme_li[read].text {
+        end += 1;
       }
-      let mut pair_li: SmallVec<[(u16, u8); 8]> = SmallVec::new();
-      pair_li.extend(kept.pos_weight_li());
-      pair_li.extend(later.pos_weight_li());
-      if pair_li.is_empty() {
-        // Both operands were stripped: keep the highest-priority normalized weight.
-        kept.weight = normalize_weight(kept.weight).min(normalize_weight(later.weight));
-      } else {
-        fill_pos_pair(kept, pair_li);
+      if end - read > 1 {
+        pair_li.clear();
+        let mut best_weight = WEIGHT_DEFAULT;
+        for item in &lexeme_li[read..end] {
+          pair_li.extend(item.pos_weight_li());
+          best_weight = best_weight.min(normalize_weight(item.weight));
+        }
+        if write != read {
+          lexeme_li.swap(write, read);
+        }
+        if pair_li.is_empty() {
+          // Every duplicate was stripped: keep the highest-priority weight.
+          lexeme_li[write].weight = best_weight;
+        } else {
+          fill_pos_slice(&mut lexeme_li[write], &mut pair_li);
+        }
+      } else if write != read {
+        lexeme_li.swap(write, read);
       }
-      true
-    });
+      write += 1;
+      read = end;
+    }
+    lexeme_li.truncate(write);
     Self { lexeme_li }
   }
 
