@@ -8,12 +8,12 @@
 //!
 //! Temporal and decimal columns use the native TiKV Row v2 payloads: a packed
 //! MySQL `Time` for `date`/`timestamp`, nanoseconds for `time` and a binary
-//! `MyDecimal` for `numeric`. `jsonb` deliberately stays local text and the
+//! `MyDecimal` for `numeric`. `jsonb` is stored as its validated indexed binary form and the
 //! coprocessor guard excludes it from pushdown.
 
 use core::{fmt::Write as _, result::Result as StdResult, str::from_utf8};
 
-use anydb_base::{ColId, OwnedDatum, PgArray, PgInterval, PgNumeric, SqlType};
+use anydb_base::{ColId, JsonbDoc, OwnedDatum, PgArray, PgInterval, PgNumeric, SqlType};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_tuple::{
   ChecksumSink, Error as AnyDbTupleError, RowChecksumSpec, RowColumn, RowV2, decode_comparable_f64,
@@ -316,7 +316,12 @@ fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     SqlType::Uuid => {
       OwnedDatum::Uuid(Uuid::from_slice(raw).map_err(|_| Error::CorruptRow("uuid"))?)
     }
-    SqlType::Jsonb => OwnedDatum::Jsonb(LocalHipByt::from(raw)),
+    SqlType::Jsonb => {
+      let doc = JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
+        .or_else(|| JsonbDoc::from_json_bytes(raw).ok())
+        .ok_or(Error::CorruptRow("jsonb payload"))?;
+      OwnedDatum::Jsonb(doc.into_bytes())
+    }
     SqlType::Inet | SqlType::Cidr => OwnedDatum::Inet(
       from_utf8(raw)
         .ok()

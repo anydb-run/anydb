@@ -269,7 +269,7 @@ fn push_label_set(out: &mut String, key: &UsageKey) {
   out.push_str("{engine=\"");
   out.push_str(key.engine.as_str());
   out.push_str("\",node_id=\"");
-  push_u64(out, u64::from(key.node_id));
+  push_u64(out, key.node_id);
   out.push_str("\",tenant_id=\"");
   push_u64(out, key.tenant_id);
   out.push_str("\",db_id=\"");

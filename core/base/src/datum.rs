@@ -222,7 +222,7 @@ pub enum Datum<'a> {
   Vector(&'a [f32]),
   /// `oid`.
   Oid(u32),
-  /// `jsonb`, stored as its canonical JSON text.
+  /// `jsonb`, stored as a validated indexed binary [`JsonbDoc`](crate::JsonbDoc).
   Jsonb(&'a [u8]),
   /// `inet` or `cidr`.
   Inet(IpNet),
@@ -381,7 +381,7 @@ pub enum OwnedDatum {
   Vector(Vec<f32>),
   /// `oid`.
   Oid(u32),
-  /// `jsonb`, stored as canonical JSON text.
+  /// `jsonb`, stored as a validated indexed binary [`JsonbDoc`](crate::JsonbDoc).
   Jsonb(LocalHipByt<'static>),
   /// `inet` or `cidr`.
   Inet(IpNet),

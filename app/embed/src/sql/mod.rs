@@ -927,7 +927,7 @@ impl EmbedSqlSession {
   }
 
   /// Drains the billing slice accumulated since the previous call.
-  pub fn take_usage(&mut self, node_id: u32) -> UsageFlushMsg {
+  pub fn take_usage(&mut self, node_id: u64) -> UsageFlushMsg {
     let delta = self.usage.commit(self.auth.tenant_id, self.auth.db_id);
     let msg = UsageFlushMsg {
       node_id,
@@ -2714,7 +2714,7 @@ impl EmbedSqlSession {
     if self.usage_tx.is_none() {
       return;
     }
-    let msg = self.take_usage(self.engine.node_id);
+    let msg = self.take_usage(u64::from(self.engine.node_id));
     if !msg.is_zero()
       && let Some(tx) = &self.usage_tx
     {

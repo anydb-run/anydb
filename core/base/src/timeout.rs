@@ -13,7 +13,7 @@
 use core::{fmt, result::Result, time::Duration};
 use std::time::Instant;
 
-use crate::error::{
+use crate::sqlstate::{
   SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_IDLE_SESSION_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE,
   SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT,
 };
@@ -35,7 +35,7 @@ pub enum TimeoutKind {
 }
 
 impl TimeoutKind {
-  /// PostgreSQL SQLSTATE reported for this kind.
+  /// ISO SQLSTATE reported for this kind.
   #[inline]
   pub const fn sqlstate(self) -> &'static str {
     match self {
@@ -59,7 +59,7 @@ impl TimeoutKind {
     )
   }
 
-  /// Exact PostgreSQL 19 error message for this timeout.
+  /// Exact wire error message for this timeout.
   #[inline]
   pub const fn message(self) -> &'static str {
     match self {

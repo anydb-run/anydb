@@ -15,9 +15,9 @@ use crate::{
 #[repr(C)]
 pub struct UsageSlice {
   engine_tag: u8,
-  pad: [u8; 3],
+  pad: [u8; 7],
   /// Cluster node identifier.
-  pub node_id: u32,
+  pub node_id: u64,
   /// Tenant identifier (`u64`).
   pub tenant_id: u64,
   /// Database identifier (`u64`) inside the target engine.
@@ -50,14 +50,14 @@ impl UsageSlice {
   #[must_use]
   pub const fn new(
     engine: EngineKind,
-    node_id: u32,
+    node_id: u64,
     tenant_id: TenantId,
     db_id: DatabaseId,
     role_id: RoleId,
   ) -> Self {
     Self {
       engine_tag: engine as u8,
-      pad: [0; 3],
+      pad: [0; 7],
       node_id,
       tenant_id: tenant_id.get(),
       db_id: db_id.get(),
@@ -113,4 +113,4 @@ impl UsageSlice {
   }
 }
 
-const _: () = assert!(size_of::<UsageSlice>() == 104);
+const _: () = assert!(size_of::<UsageSlice>() == 112);

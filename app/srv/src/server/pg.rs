@@ -536,6 +536,7 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
       ) {
         break;
       }
+      anydb_base::update_wall_clock();
       let mut guard = tick_inst.lock().await;
       if let Some(inst) = guard.as_mut()
         && let Err(err) = inst.infra_tick().await

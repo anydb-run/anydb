@@ -1437,18 +1437,18 @@ fn build_infra_cdc(cfg: &AnyDbConfig, engine: &EngineCtx) -> Option<InfraCdc> {
 }
 
 /// Encodes one usage slice into fixed big-endian fields for `SYS_USAGE_*` storage.
-fn encode_usage_slice(msg: UsageFlushMsg) -> [u8; 76] {
-  let mut out = [0_u8; 76];
-  out[0..4].copy_from_slice(&msg.node_id.to_be_bytes());
-  out[4..12].copy_from_slice(&msg.tenant_id.to_be_bytes());
-  out[12..20].copy_from_slice(&msg.db_id.to_be_bytes());
-  out[20..28].copy_from_slice(&msg.sql_cpu_us.to_be_bytes());
-  out[28..36].copy_from_slice(&msg.tikv_cpu_us.to_be_bytes());
-  out[36..44].copy_from_slice(&msg.processed_key_cnt.to_be_bytes());
-  out[44..52].copy_from_slice(&msg.processed_byte_cnt.to_be_bytes());
-  out[52..60].copy_from_slice(&msg.write_byte_cnt.to_be_bytes());
-  out[60..68].copy_from_slice(&msg.request_cnt.to_be_bytes());
-  out[68..76].copy_from_slice(&msg.window_start_ms.to_be_bytes());
+fn encode_usage_slice(msg: UsageFlushMsg) -> [u8; 80] {
+  let mut out = [0_u8; 80];
+  out[0..8].copy_from_slice(&msg.node_id.to_be_bytes());
+  out[8..16].copy_from_slice(&msg.tenant_id.to_be_bytes());
+  out[16..24].copy_from_slice(&msg.db_id.to_be_bytes());
+  out[24..32].copy_from_slice(&msg.sql_cpu_us.to_be_bytes());
+  out[32..40].copy_from_slice(&msg.tikv_cpu_us.to_be_bytes());
+  out[40..48].copy_from_slice(&msg.processed_key_cnt.to_be_bytes());
+  out[48..56].copy_from_slice(&msg.processed_byte_cnt.to_be_bytes());
+  out[56..64].copy_from_slice(&msg.write_byte_cnt.to_be_bytes());
+  out[64..72].copy_from_slice(&msg.request_cnt.to_be_bytes());
+  out[72..80].copy_from_slice(&msg.window_start_ms.to_be_bytes());
   out
 }
 

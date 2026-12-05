@@ -2985,7 +2985,10 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
             .push_datum(item.as_datum())
             .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         }
-        Ok(OwnedDatum::Array(builder.finish()))
+        let array = builder
+          .finish()
+          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        Ok(OwnedDatum::Array(array))
       }
       OwnedDatum::Text(text) => {
         let elem = col.elem_type.unwrap_or(SqlType::Text);

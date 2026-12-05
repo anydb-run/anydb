@@ -50,14 +50,15 @@ fn hstore_in(registry: &PluginRegistry, raw: &str) -> String {
 fn array(values: &[Option<&str>]) -> OwnedDatum {
   let has_null = values.iter().any(Option::is_none);
   let blob_hint: usize = values.iter().flatten().map(|value| value.len()).sum();
-  let mut builder = PgArrayBuilder::with_capacity(SqlType::Text, values.len(), has_null, blob_hint);
+  let mut builder =
+    PgArrayBuilder::with_capacity(SqlType::Text, values.len(), has_null, blob_hint).unwrap();
   for value in values {
     match value {
       Some(item) => builder.push_varlen_bytes(item.as_bytes()),
       None => builder.push_null(),
     }
   }
-  OwnedDatum::Array(builder.finish())
+  OwnedDatum::Array(builder.finish().unwrap())
 }
 
 fn jsonb_text(datum: OwnedDatum) -> String {

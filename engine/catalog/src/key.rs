@@ -498,10 +498,10 @@ pub fn usage_current_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
 }
 
 /// Key of one node's current billing counters.
-pub fn usage_current_key(tenant_id: u64, db_id: u64, node_id: u32) -> Vec<u8> {
+pub fn usage_current_key(tenant_id: u64, db_id: u64, node_id: u64) -> Vec<u8> {
   let mut out = usage_current_prefix(tenant_id, db_id);
-  out.reserve(4);
-  push_u32(&mut out, node_id);
+  out.reserve(8);
+  push_u64(&mut out, node_id);
   out
 }
 
@@ -514,11 +514,11 @@ pub fn usage_bucket_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
 }
 
 /// Key of one node's hourly bucket, where `bucket_hour` is Unix epoch hours.
-pub fn usage_bucket_key(tenant_id: u64, db_id: u64, bucket_hour: u64, node_id: u32) -> Vec<u8> {
+pub fn usage_bucket_key(tenant_id: u64, db_id: u64, bucket_hour: u64, node_id: u64) -> Vec<u8> {
   let mut out = usage_bucket_prefix(tenant_id, db_id);
-  out.reserve(ID_LEN + 4);
+  out.reserve(ID_LEN + 8);
   push_u64(&mut out, bucket_hour);
-  push_u32(&mut out, node_id);
+  push_u64(&mut out, node_id);
   out
 }
 
@@ -532,10 +532,10 @@ pub fn usage_table_prefix(tenant_id: u64, db_id: u64, table_id: u64) -> Vec<u8> 
 }
 
 /// Key of one node's per-table byte counters.
-pub fn usage_table_key(tenant_id: u64, db_id: u64, table_id: u64, node_id: u32) -> Vec<u8> {
+pub fn usage_table_key(tenant_id: u64, db_id: u64, table_id: u64, node_id: u64) -> Vec<u8> {
   let mut out = usage_table_prefix(tenant_id, db_id, table_id);
-  out.reserve(4);
-  push_u32(&mut out, node_id);
+  out.reserve(8);
+  push_u64(&mut out, node_id);
   out
 }
 
@@ -548,10 +548,10 @@ pub fn usage_lease_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
 }
 
 /// Key of one node's usage compaction lease.
-pub fn usage_lease_key(tenant_id: u64, db_id: u64, node_id: u32) -> Vec<u8> {
+pub fn usage_lease_key(tenant_id: u64, db_id: u64, node_id: u64) -> Vec<u8> {
   let mut out = usage_lease_prefix(tenant_id, db_id);
-  out.reserve(4);
-  push_u32(&mut out, node_id);
+  out.reserve(8);
+  push_u64(&mut out, node_id);
   out
 }
 

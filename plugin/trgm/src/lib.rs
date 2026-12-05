@@ -603,7 +603,8 @@ fn fn_show_trgm(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   let value = text_one(arg_li, "show_trgm")?;
   let trgm_li = unique_trgm_li(value);
   let mut builder =
-    PgArrayBuilder::with_capacity(SqlType::Text, trgm_li.len(), false, trgm_li.len() * 3);
+    PgArrayBuilder::with_capacity(SqlType::Text, trgm_li.len(), false, trgm_li.len() * 3)
+      .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "trigram array length"))?;
   let mut buf = [0_u8; 12];
   for trgm in &trgm_li {
     let mut len = 0;
@@ -613,7 +614,10 @@ fn fn_show_trgm(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
     }
     builder.push_varlen_bytes(&buf[..len]);
   }
-  Ok(OwnedDatum::Array(builder.finish()))
+  let array = builder
+    .finish()
+    .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "trigram array"))?;
+  Ok(OwnedDatum::Array(array))
 }
 
 fn fn_show_limit(_arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> Result<OwnedDatum> {

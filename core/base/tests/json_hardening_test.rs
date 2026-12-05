@@ -45,7 +45,7 @@ fn datum_arrays_keep_nested_dimensions() {
   for value in 1_i32..=4 {
     builder.push_fixed_bytes(&value.to_le_bytes());
   }
-  let array = builder.finish();
+  let array = builder.finish().unwrap();
   let mut out = String::new();
   write_datum_json(Datum::Array(array.as_ref()), &mut out).unwrap();
   assert_eq!(out, "[[1,2],[3,4]]");

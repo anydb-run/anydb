@@ -25,9 +25,9 @@ pub const SYS_USAGE_TENANT_HOURLY: i64 = 194;
 pub const SYS_USAGE_TENANT_DAILY: i64 = 195;
 
 /// Length of one engine row tail after the table prefix.
-const ENGINE_TAIL_LEN: usize = 8 + 8 + 1 + 8 + 8 + 4;
+const ENGINE_TAIL_LEN: usize = 8 + 8 + 1 + 8 + 8 + 8;
 /// Length of one tenant row tail after the table prefix.
-const TENANT_TAIL_LEN: usize = 8 + 8 + 1 + 8 + 8 + 4;
+const TENANT_TAIL_LEN: usize = 8 + 8 + 1 + 8 + 8 + 8;
 /// Exact length of one engine row key.
 const ENGINE_KEY_LEN: usize = PREFIX_LEN + ENGINE_TAIL_LEN;
 /// Exact length of one tenant row key.
@@ -63,7 +63,7 @@ pub fn engine_daily_key(key: &UsageKey, bucket_day: u64) -> KeyBuf {
 
 /// Key of one engine bucket of `table_id`.
 fn engine_key(table_id: i64, key: &UsageKey, bucket: u64) -> KeyBuf {
-  let mut out = tenant_prefix_with(table_id, key.tenant_id, 8 + 1 + 8 + 8 + 4);
+  let mut out = tenant_prefix_with(table_id, key.tenant_id, 8 + 1 + 8 + 8 + 8);
   out.extend_from_slice(&bucket.to_be_bytes());
   out.push(key.engine as u8);
   out.extend_from_slice(&key.db_id.to_be_bytes());
@@ -83,7 +83,7 @@ pub fn tenant_hourly_key(
   engine: EngineKind,
   db_id: u64,
   role_id: u64,
-  node_id: u32,
+  node_id: u64,
 ) -> KeyBuf {
   tenant_key(
     SYS_USAGE_TENANT_HOURLY,
@@ -106,7 +106,7 @@ pub fn tenant_daily_key(
   engine: EngineKind,
   db_id: u64,
   role_id: u64,
-  node_id: u32,
+  node_id: u64,
 ) -> KeyBuf {
   tenant_key(
     SYS_USAGE_TENANT_DAILY,
@@ -129,12 +129,12 @@ struct TenantBucketId {
   engine: EngineKind,
   db_id: u64,
   role_id: u64,
-  node_id: u32,
+  node_id: u64,
 }
 
 /// Key of one tenant total bucket of `table_id`.
 fn tenant_key(table_id: i64, id: TenantBucketId) -> KeyBuf {
-  let mut out = tenant_prefix_with(table_id, id.tenant_id, 8 + 1 + 8 + 8 + 4);
+  let mut out = tenant_prefix_with(table_id, id.tenant_id, 8 + 1 + 8 + 8 + 8);
   out.extend_from_slice(&id.bucket.to_be_bytes());
   out.push(id.engine as u8);
   out.extend_from_slice(&id.db_id.to_be_bytes());
@@ -155,7 +155,7 @@ pub fn decode_engine_key(key: &[u8]) -> Option<(i64, UsageKey, u64)> {
   let engine = EngineKind::from_tag(*key.get(PREFIX_LEN + 16)?)?;
   let db_id = u64_at(key, PREFIX_LEN + 17)?;
   let role_id = u64_at(key, PREFIX_LEN + 25)?;
-  let node_id = u32_at(key, PREFIX_LEN + 33)?;
+  let node_id = u64_at(key, PREFIX_LEN + 33)?;
   Some((
     table_id,
     UsageKey {
@@ -170,7 +170,7 @@ pub fn decode_engine_key(key: &[u8]) -> Option<(i64, UsageKey, u64)> {
 }
 
 /// Parsed identity of one tenant total key.
-pub type TenantKeyParts = (i64, u64, u64, EngineKind, u64, u64, u32);
+pub type TenantKeyParts = (i64, u64, u64, EngineKind, u64, u64, u64);
 
 /// Decodes the identity of one tenant total key.
 #[must_use]
@@ -184,7 +184,7 @@ pub fn decode_tenant_key(key: &[u8]) -> Option<TenantKeyParts> {
   let engine = EngineKind::from_tag(*key.get(PREFIX_LEN + 16)?)?;
   let db_id = u64_at(key, PREFIX_LEN + 17)?;
   let role_id = u64_at(key, PREFIX_LEN + 25)?;
-  let node_id = u32_at(key, PREFIX_LEN + 33)?;
+  let node_id = u64_at(key, PREFIX_LEN + 33)?;
   Some((table_id, tenant_id, bucket, engine, db_id, role_id, node_id))
 }
 
@@ -252,10 +252,4 @@ fn table_id_of(key: &[u8]) -> Option<i64> {
 fn u64_at(key: &[u8], offset: usize) -> Option<u64> {
   let raw: [u8; 8] = key.get(offset..offset + 8)?.try_into().ok()?;
   Some(u64::from_be_bytes(raw))
-}
-
-/// Reads one big-endian `u32` at `offset`.
-fn u32_at(key: &[u8], offset: usize) -> Option<u32> {
-  let raw: [u8; 4] = key.get(offset..offset + 4)?.try_into().ok()?;
-  Some(u32::from_be_bytes(raw))
 }

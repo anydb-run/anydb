@@ -1,4 +1,4 @@
-//! Tenant and object identifiers plus PostgreSQL privilege bits.
+//! Tenant and object identifiers plus the shared SQL privilege bits.
 
 use core::{
   fmt,
@@ -163,7 +163,7 @@ impl StorageEpoch {
   }
 }
 
-/// Bit flags for the privileges grantable on a PostgreSQL object.
+/// Bit flags for the privileges grantable on a catalog object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct PrivFlag(pub u32);
