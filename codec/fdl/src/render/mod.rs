@@ -4,13 +4,16 @@
 //! crate paths so a user declaration never collides with an import.
 
 mod ctx;
-mod emit;
+mod decl;
 pub(crate) mod ident;
-mod order;
+mod preamble;
+mod value;
+
+use std::fmt::{Arguments, Write};
 
 use self::ctx::RenderCtx;
 pub(crate) use self::ident::{
-  is_reserved_decl_name, is_reserved_module_name, pascal_case, rust_ident, snake_case,
+  is_reserved_decl_name, is_reserved_module_name, pascal_case, rust_ident,
 };
 use crate::{
   ast::{Decl, FdlFile, Field, Scalar, TypeExpr},
@@ -22,26 +25,55 @@ const HEADER: &str = "// DON'T EDIT , GEN BY anydb_fdl";
 /// One Rust indentation level.
 const INDENT: &str = "  ";
 
+/// Emits indentation without allocating a per-line string.
+fn push_indent(out: &mut String, level: usize) {
+  for _ in 0..level {
+    out.push_str(INDENT);
+  }
+}
+
+fn line(out: &mut String, level: usize, text: &str) {
+  push_indent(out, level);
+  out.push_str(text);
+  out.push('\n');
+}
+
+/// Writes one formatted, indented line.
+fn write_line(out: &mut String, level: usize, fmt_arg: Arguments<'_>) {
+  push_indent(out, level);
+  let _ = Write::write_fmt(out, fmt_arg);
+  out.push('\n');
+}
+
+macro_rules! wline {
+  ($out:expr, $level:expr, $($arg:tt)*) => {
+    $crate::render::write_line($out, $level, format_args!($($arg)*))
+  };
+}
+
+pub(crate) use wline;
+
 /// Renders one schema as a self-contained Rust model.
 ///
-/// The AST is validated first, so a direct call cannot emit code that panics
-/// or fails to compile because of an unchecked declaration.
+/// The AST is validated first, so a direct call cannot emit code that fails
+/// because of an unchecked declaration.
 pub fn render_rust(file: &FdlFile<'_>) -> Result<String> {
   file.validate()?;
   let ctx = RenderCtx::new(&file.decl_li);
-  let feature = Feature::from_decl_li(&file.decl_li);
+  let full = Feature::new(&file.decl_li);
+  let scope = Feature::scope(&file.decl_li);
   let mut out = String::with_capacity(4096);
   out.push_str(HEADER);
   out.push_str("\n\n");
-  if feature.any() {
-    emit::render_import_li(&mut out, &feature, 0);
+  if scope.any() {
+    preamble::render_import_li(&mut out, &scope, 0);
     out.push('\n');
   }
-  if Feature::uses_bytes(&file.decl_li) {
-    emit::render_fdl_bytes(&mut out, 0);
+  if full.bin {
+    preamble::render_fdl_bin(&mut out, 0);
     out.push('\n');
   }
-  emit::render_module(
+  decl::render_module(
     &ctx,
     &file.decl_li,
     &mut Vec::new(),
@@ -55,13 +87,14 @@ pub fn render_rust(file: &FdlFile<'_>) -> Result<String> {
   Ok(out)
 }
 
+/// Imports and helper types used by one module subtree.
 #[derive(Debug, Default)]
 pub(crate) struct Feature {
   message: bool,
   message_field: bool,
   enum_decl: bool,
   union: bool,
-  bytes: bool,
+  bin: bool,
   map: bool,
   numeric: bool,
   uuid: bool,
@@ -70,58 +103,58 @@ pub(crate) struct Feature {
 }
 
 impl Feature {
-  pub(crate) fn any(&self) -> bool {
-    self.message || self.enum_decl || self.union
-  }
-
+  /// Scans every declaration, including nested messages.
   pub(crate) fn new(decl_li: &[Decl<'_>]) -> Self {
     let mut feature = Self::default();
     for decl in decl_li {
-      match decl {
-        Decl::Message(message) => {
-          feature.message = true;
-          if !message.field_li.is_empty() {
-            feature.message_field = true;
-          }
-          for field in &message.field_li {
-            feature.scan_type(&field.ty);
-          }
-        }
-        Decl::Enum(_) => feature.enum_decl = true,
-        Decl::Union(union) => {
-          feature.union = true;
-          for case in &union.case_li {
-            feature.scan_type(&case.ty);
-          }
-        }
-      }
+      feature.scan_decl(decl, true);
     }
     feature
   }
 
-  fn from_decl_li(decl_li: &[Decl<'_>]) -> Self {
-    Self::new(decl_li)
+  /// Scans only the declarations rendered in one module scope.
+  pub(crate) fn scope(decl_li: &[Decl<'_>]) -> Self {
+    let mut feature = Self::default();
+    for decl in decl_li {
+      feature.scan_decl(decl, false);
+    }
+    feature
   }
 
-  /// Whether any declaration, at any nesting level, uses `bytes`/`jsonb`.
-  pub(crate) fn uses_bytes(decl_li: &[Decl<'_>]) -> bool {
-    decl_li.iter().any(|decl| match decl {
+  pub(crate) fn any(&self) -> bool {
+    self.message || self.enum_decl || self.union
+  }
+
+  fn scan_decl(&mut self, decl: &Decl<'_>, recurse: bool) {
+    match decl {
       Decl::Message(message) => {
-        message
-          .field_li
-          .iter()
-          .any(|field| type_uses_bytes(&field.ty))
-          || Self::uses_bytes(&message.decl_li)
+        self.message = true;
+        if !message.field_li.is_empty() {
+          self.message_field = true;
+        }
+        for field in &message.field_li {
+          self.scan_type(&field.ty);
+        }
+        if recurse {
+          for child in &message.decl_li {
+            self.scan_decl(child, true);
+          }
+        }
       }
-      Decl::Enum(_) => false,
-      Decl::Union(union) => union.case_li.iter().any(|case| type_uses_bytes(&case.ty)),
-    })
+      Decl::Enum(_) => self.enum_decl = true,
+      Decl::Union(union) => {
+        self.union = true;
+        for case in &union.case_li {
+          self.scan_type(&case.ty);
+        }
+      }
+    }
   }
 
   fn scan_type(&mut self, ty: &TypeExpr<'_>) {
     match ty {
       TypeExpr::Scalar(kind) => match kind {
-        Scalar::Bytes | Scalar::Jsonb => self.bytes = true,
+        Scalar::Bytes | Scalar::Jsonb => self.bin = true,
         Scalar::Uuid => self.uuid = true,
         Scalar::Timestamp => self.timestamp = true,
         Scalar::Decimal => self.numeric = true,
@@ -136,15 +169,6 @@ impl Feature {
         self.scan_type(&map.value);
       }
     }
-  }
-}
-
-fn type_uses_bytes(ty: &TypeExpr<'_>) -> bool {
-  match ty {
-    TypeExpr::Scalar(Scalar::Bytes | Scalar::Jsonb) => true,
-    TypeExpr::Scalar(_) | TypeExpr::Named(_) => false,
-    TypeExpr::List(list) => type_uses_bytes(&list.elem),
-    TypeExpr::Map(map) => type_uses_bytes(&map.key) || type_uses_bytes(&map.value),
   }
 }
 
@@ -187,4 +211,8 @@ fn type_desc(ty: &TypeExpr<'_>) -> String {
       format!("map<{}, {value}>", type_desc(&map.key))
     }
   }
+}
+
+pub(crate) fn is_collection(ty: &TypeExpr<'_>) -> bool {
+  matches!(ty, TypeExpr::List(_) | TypeExpr::Map(..))
 }

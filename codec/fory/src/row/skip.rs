@@ -53,7 +53,7 @@ pub(crate) fn skip_value(
     tid::TAGGED_INT64 => reader.read_tagged_i64().map(|_| ()),
     tid::TAGGED_UINT64 => reader.read_tagged_u64().map(|_| ()),
     tid::STRING => reader.read_str().map(|_| ()),
-    tid::BINARY | tid::UINT8_ARRAY => reader.read_bytes().map(|_| ()),
+    tid::BINARY | tid::UINT8_ARRAY => reader.read_bin().map(|_| ()),
     tid::TIMESTAMP => reader.read_timestamp().map(|_| ()),
     tid::DATE => reader.read_var_i64().map(|_| ()),
     tid::DURATION => {
@@ -110,17 +110,21 @@ pub(crate) fn skip_inline_struct(
   if depth > MAX_DEPTH {
     return Err(Error::Corrupt("struct nesting exceeds the depth limit"));
   }
-  let field_len = meta.type_def(index)?.field_li.len();
-  for field_index in 0..field_len {
-    let wire = {
-      let type_def = meta.type_def(index)?;
-      type_def
-        .field_li
-        .get(field_index)
-        .ok_or(Error::Corrupt("metadata field index is out of range"))?
-        .field_type()
-    };
-    skip_field(reader, &wire, None, catalog, Some(meta), depth + 1)?;
+  // Clone the shared handle once so the mutable metadata borrow inside the
+  // loop stays free and no wire type is rebuilt per field.
+  let type_def = meta.type_def_rc(index)?;
+  for (field_index, field) in type_def.field_li.iter().enumerate() {
+    let wire = type_def
+      .wire_type(field_index)
+      .ok_or(Error::Corrupt("metadata field index is out of range"))?;
+    skip_field(
+      reader,
+      wire,
+      Some(&field.ty),
+      catalog,
+      Some(meta),
+      depth + 1,
+    )?;
   }
   Ok(())
 }
@@ -138,11 +142,13 @@ pub(crate) fn skip_struct_body(
   let type_def = catalog
     .get_type(type_id)
     .ok_or(Error::Schema("nested struct type is not defined"))?;
-  for field in &type_def.field_li {
-    let wire = field.field_type();
+  for (index, field) in type_def.field_li.iter().enumerate() {
+    let wire = type_def
+      .wire_type(index)
+      .ok_or(Error::Corrupt("metadata field index is out of range"))?;
     skip_field(
       reader,
-      &wire,
+      wire,
       Some(&field.ty),
       Some(catalog),
       None,
@@ -284,10 +290,13 @@ fn skip_info(
       let meta = meta.ok_or(Error::UnsupportedType(info.id))?;
       return skip_inline_struct(reader, meta, index, catalog, depth);
     }
-    let type_id = match local.map(ForyType::base) {
-      Some(ForyType::Struct(type_id)) => *type_id,
-      _ => u32::MAX,
-    };
+    let type_id = info
+      .user_type_id
+      .or_else(|| match local.map(ForyType::base) {
+        Some(ForyType::Struct(type_id)) => Some(*type_id),
+        _ => None,
+      })
+      .unwrap_or(u32::MAX);
     return skip_struct_body(reader, type_id, catalog, depth);
   }
   skip_value(

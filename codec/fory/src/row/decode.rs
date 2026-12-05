@@ -16,7 +16,7 @@ use crate::{
     coerce::read_num,
     skip::{read_ref_flag, skip_field, skip_inline_struct, skip_struct_body, skip_value},
   },
-  schema::{FieldDef, FieldType, ForyType, TypeDef},
+  schema::{FieldDef, FieldType, ForyType},
   type_id as tid,
   wire::Reader,
 };
@@ -30,9 +30,6 @@ pub(crate) fn decode_body<'r>(
   meta: Option<&mut MetaRead>,
   numeric_li: &'r mut Vec<PgNumeric>,
 ) -> Result<RowSlice<'r>> {
-  if meta.is_some() {
-    validate_remote_tags(spec.remote)?;
-  }
   let local_len = spec.local.field_li.len();
   let mut slot_li: SmallVec<[usize; ROW_INLINE_LEN]> = SmallVec::with_capacity(local_len);
   slot_li.resize(local_len, usize::MAX);
@@ -84,7 +81,7 @@ pub(crate) fn decode_body<'r>(
   let mut numeric_slot_li: SmallVec<[NumericSlot; 4]> = SmallVec::new();
   let mut meta = meta;
 
-  let mut matched_name_li: SmallVec<[usize; 8]> = SmallVec::new();
+  let mut matched_name = SmallVec::<[u64; 1]>::new();
   for (remote_index, remote_field) in spec.remote.field_li.iter().enumerate() {
     let local_index = match remote_field.tag_id() {
       Some(tag) => spec.local.index_by_tag(tag),
@@ -100,22 +97,24 @@ pub(crate) fn decode_body<'r>(
               .get(index)
               .is_some_and(|field| field.tag < 0)
           });
-        if let Some(index) = found {
-          if matched_name_li.contains(&index) {
-            return Err(Error::Corrupt(
-              "remote name field matches an already used local field",
-            ));
-          }
-          matched_name_li.push(index);
+        if let Some(index) = found
+          && mark_index(&mut matched_name, index)
+        {
+          return Err(Error::Corrupt(
+            "remote name field matches an already used local field",
+          ));
         }
         found
       }
     };
-    let wire = remote_field.field_type();
+    let wire = spec
+      .remote
+      .wire_type(remote_index)
+      .ok_or(Error::Corrupt("wire field type is missing"))?;
     let Some(index) = local_index else {
       skip_field(
         reader,
-        &wire,
+        wire,
         Some(&remote_field.ty),
         spec.catalog,
         meta.as_deref_mut(),
@@ -126,7 +125,7 @@ pub(crate) fn decode_body<'r>(
     let Some(slot) = slot_li.get(index).copied() else {
       skip_field(
         reader,
-        &wire,
+        wire,
         Some(&remote_field.ty),
         spec.catalog,
         meta.as_deref_mut(),
@@ -137,7 +136,7 @@ pub(crate) fn decode_body<'r>(
     if slot == usize::MAX {
       skip_field(
         reader,
-        &wire,
+        wire,
         Some(&remote_field.ty),
         spec.catalog,
         meta.as_deref_mut(),
@@ -174,7 +173,7 @@ pub(crate) fn decode_body<'r>(
     }
     let value = decode_value(
       reader,
-      &wire,
+      wire,
       &remote_field.ty,
       &local_field.ty,
       spec.catalog,
@@ -196,17 +195,19 @@ pub(crate) fn decode_body<'r>(
   Ok(RowSlice::from_slice(&out_li))
 }
 
-fn validate_remote_tags(remote: &TypeDef) -> Result<()> {
-  let mut seen: SmallVec<[u32; ROW_INLINE_LEN]> = SmallVec::new();
-  for field in &remote.field_li {
-    if let Some(tag) = field.tag_id() {
-      if seen.contains(&tag) {
-        return Err(Error::Corrupt("remote type definition has duplicate tags"));
-      }
-      seen.push(tag);
-    }
+/// Marks `index` in the bit map, returning whether it was already set.
+fn mark_index(bit_li: &mut SmallVec<[u64; 1]>, index: usize) -> bool {
+  let word = index / 64;
+  let bit = 1u64 << (index % 64);
+  while bit_li.len() <= word {
+    bit_li.push(0);
   }
-  Ok(())
+  let Some(slot) = bit_li.get_mut(word) else {
+    return false;
+  };
+  let already = *slot & bit != 0;
+  *slot |= bit;
+  already
 }
 
 fn decode_value<'r>(
@@ -280,7 +281,7 @@ fn decode_value<'r>(
     ForyType::Text | ForyType::Json => match wire.id {
       tid::STRING => Ok(Datum::Text(reader.read_str()?)),
       tid::BINARY | tid::UINT8_ARRAY => {
-        let raw = reader.read_bytes()?;
+        let raw = reader.read_bin()?;
         str::from_utf8(raw)
           .map(Datum::Text)
           .map_err(|_| Error::Corrupt("text payload is not valid UTF-8"))
@@ -288,18 +289,18 @@ fn decode_value<'r>(
       other => Err(Error::UnsupportedType(other)),
     },
     ForyType::Jsonb => match wire.id {
-      tid::BINARY | tid::UINT8_ARRAY => Ok(Datum::Jsonb(reader.read_bytes()?)),
+      tid::BINARY | tid::UINT8_ARRAY => Ok(Datum::Jsonb(reader.read_bin()?)),
       _ => Err(Error::UnsupportedType(wire.id)),
     },
     ForyType::Bytes => match wire.id {
-      tid::BINARY | tid::UINT8_ARRAY => Ok(Datum::Bytea(reader.read_bytes()?)),
+      tid::BINARY | tid::UINT8_ARRAY => Ok(Datum::Bytea(reader.read_bin()?)),
       _ => Err(Error::UnsupportedType(wire.id)),
     },
     ForyType::Uuid => {
       if !matches!(wire.id, tid::BINARY | tid::UINT8_ARRAY) {
         return Err(Error::UnsupportedType(wire.id));
       }
-      let raw = reader.read_bytes()?;
+      let raw = reader.read_bin()?;
       let raw: [u8; 16] = raw
         .try_into()
         .map_err(|_| Error::Corrupt("uuid payload is not sixteen bytes"))?;
@@ -312,10 +313,10 @@ fn decode_value<'r>(
           .map_err(|_| Error::Corrupt("timestamp is out of range"))?;
         Ok(Datum::Timestamp(timestamp))
       } else {
-        let micros = read_num(reader, wire.id)?.into_i128()?;
-        let micros =
-          i64::try_from(micros).map_err(|_| Error::Corrupt("timestamp is out of range"))?;
-        let timestamp = Timestamp::from_microsecond(micros)
+        let micro = read_num(reader, wire.id)?.into_i128()?;
+        let micro =
+          i64::try_from(micro).map_err(|_| Error::Corrupt("timestamp is out of range"))?;
+        let timestamp = Timestamp::from_microsecond(micro)
           .map_err(|_| Error::Corrupt("timestamp is out of range"))?;
         Ok(Datum::Timestamp(timestamp))
       }
@@ -375,6 +376,7 @@ fn decode_value<'r>(
       Ok(Datum::Bytea(reader.range(start, end)?))
     }
     ForyType::Optional(_) => Err(Error::Value("nested optional value is unsupported")),
+    ForyType::Opaque => Err(Error::UnsupportedType(wire.id)),
   }
 }
 

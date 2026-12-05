@@ -16,7 +16,7 @@ fn first_line_is_the_fixed_marker() {
 }
 
 #[test]
-fn renders_direct_fory_trait_impls_without_derives() {
+fn renders_direct_fory_trait_impl_without_derive() {
   let rust = to_rust(FIXTURE_FDL).expect("fixture renders");
   assert!(!rust.contains("#[derive("));
   assert!(!rust.contains("ForyStruct"));
@@ -37,7 +37,7 @@ fn renders_direct_fory_trait_impls_without_derives() {
 }
 
 #[test]
-fn renders_nested_modules_and_auto_type_ids() {
+fn renders_nested_module_and_auto_type_id() {
   let src = r#"
 message Root {
   message Inner {
@@ -55,7 +55,7 @@ message Root {
 }
 
 #[test]
-fn renders_all_scalar_mappings() {
+fn renders_all_scalar_mapping() {
   let src = r#"
 message M [id = 7] {
   bool a = 1;
@@ -103,7 +103,7 @@ fn rendering_is_deterministic() {
 }
 
 #[test]
-fn acronym_and_leading_underscore_identifiers_are_valid_rust() {
+fn acronym_and_leading_underscore_identifier_is_valid_rust() {
   let src = r#"
 message HTTPServer [id = 1] {
   int32 userID = 1;
@@ -147,7 +147,7 @@ message Foo [id = 1] {
 }
 
 #[test]
-fn union_typed_message_fields_are_rejected() {
+fn union_typed_message_field_is_rejected() {
   let src = "message M {\n  U u = 1;\n}\nunion U {\n  int32 x = 1;\n}\n";
   let err = parse_checked(src).expect_err("union fields are rejected");
   assert!(matches!(
@@ -166,7 +166,7 @@ fn empty_message_imports_only_what_it_uses() {
 }
 
 #[test]
-fn nested_bytes_share_one_root_type() {
+fn nested_binary_share_one_root_type() {
   let src = r#"
 message Root [id = 1] {
   bytes blob = 1;
@@ -179,4 +179,20 @@ message Root [id = 1] {
   let rust = to_rust(src).expect("nested bytes render");
   assert_eq!(rust.matches("pub struct FdlBytes").count(), 1);
   assert!(rust.contains("super::FdlBytes"));
+}
+
+#[test]
+fn deeply_nested_binary_uses_one_root_type() {
+  let src = r#"
+message Root [id = 1] {
+  message Mid [id = 2] {
+    message Leaf [id = 3] {
+      bytes blob = 1;
+    }
+  }
+}
+"#;
+  let rust = to_rust(src).expect("nested binary renders");
+  assert_eq!(rust.matches("pub struct FdlBytes").count(), 1);
+  assert!(rust.contains("super::super::FdlBytes"));
 }

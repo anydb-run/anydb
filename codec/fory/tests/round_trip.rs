@@ -12,13 +12,13 @@ fn init() {
 }
 
 fn decode_row<'a>(
-  bytes: &'a [u8],
+  raw: &'a [u8],
   table: TableCodec<'a>,
   projection: Projection<'a>,
   missing: Datum<'a>,
   numeric_li: &'a mut Vec<PgNumeric>,
 ) -> anydb_fory::Result<RowSlice<'a>> {
-  table.decode(bytes, projection, missing, numeric_li)
+  table.decode(raw, projection, missing, numeric_li)
 }
 
 fn field(tag: u32, name: &str, ty: ForyType, nullable: bool) -> FieldDef {
@@ -84,10 +84,10 @@ fn pre_epoch_timestamp_round_trips() {
   let timestamp = Timestamp::new(-1, -500_000_000).unwrap();
   let row = row_by_tag(&schema, &[(0, Datum::Timestamp(timestamp))]);
   let catalog = TypeCatalog::new();
-  let bytes = encode_shared(&row, &schema, &catalog).unwrap();
+  let wire = encode_shared(&row, &schema, &catalog).unwrap();
   let mut numeric_li = Vec::new();
   let decoded = decode_row(
-    &bytes,
+    &wire,
     TableCodec::new(&schema, &catalog),
     Projection::All,
     Datum::Null,
@@ -98,7 +98,7 @@ fn pre_epoch_timestamp_round_trips() {
 }
 
 #[test]
-fn all_scalars_round_trip() {
+fn all_scalar_round_trip() {
   let schema = scalar_schema();
   let uuid = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
   let ts = Timestamp::new(1_700_000_000, 123_456_789).unwrap();
@@ -130,10 +130,10 @@ fn all_scalars_round_trip() {
   );
 
   let catalog = TypeCatalog::new();
-  let bytes = encode_shared(&row, &schema, &catalog).unwrap();
+  let wire = encode_shared(&row, &schema, &catalog).unwrap();
   let mut numeric_li = Vec::new();
   let decoded = decode_row(
-    &bytes,
+    &wire,
     TableCodec::new(&schema, &catalog),
     Projection::All,
     Datum::Null,
@@ -152,7 +152,7 @@ fn all_scalars_round_trip() {
 }
 
 #[test]
-fn decimal_specials_round_trip() {
+fn decimal_special_round_trip() {
   let schema = TypeDef::new(
     101,
     "Special",
@@ -163,10 +163,10 @@ fn decimal_specials_round_trip() {
     let mut row = RowSlice::new();
     row.push(Datum::Numeric(&value));
     let catalog = TypeCatalog::new();
-    let bytes = encode_shared(&row, &schema, &catalog).unwrap();
+    let wire = encode_shared(&row, &schema, &catalog).unwrap();
     let mut numeric_li = Vec::new();
     let decoded = decode_row(
-      &bytes,
+      &wire,
       TableCodec::new(&schema, &catalog),
       Projection::All,
       Datum::Null,
@@ -203,26 +203,26 @@ fn payload_round_trip_with_nested_struct() {
   let mut inner = RowSlice::new();
   inner.push(Datum::Int4(42));
   inner.push(Datum::Bool(true));
-  let inner_bytes = encode_shared(&inner, catalog.get_type(111).unwrap(), &catalog).unwrap();
+  let inner_wire = encode_shared(&inner, catalog.get_type(111).unwrap(), &catalog).unwrap();
   let mut row = RowSlice::new();
-  row.push(Datum::Bytea(&inner_bytes));
-  row.push(Datum::Bytea(&inner_bytes));
-  let bytes = encode_payload(&row, &schema, &catalog).unwrap();
+  row.push(Datum::Bytea(&inner_wire));
+  row.push(Datum::Bytea(&inner_wire));
+  let wire = encode_payload(&row, &schema, &catalog).unwrap();
   let mut numeric_li = Vec::new();
   let decoded = decode_payload(
-    &bytes,
+    &wire,
     &schema,
     Projection::All,
     Datum::Null,
     &mut numeric_li,
   )
   .unwrap();
-  assert_eq!(decoded.get(0), Some(Datum::Bytea(&inner_bytes)));
-  assert_eq!(decoded.get(1), Some(Datum::Bytea(&inner_bytes)));
+  assert_eq!(decoded.get(0), Some(Datum::Bytea(&inner_wire)));
+  assert_eq!(decoded.get(1), Some(Datum::Bytea(&inner_wire)));
 }
 
 #[test]
-fn payload_round_trip_with_collections() {
+fn payload_round_trip_with_collection() {
   let schema = TypeDef::new(
     120,
     "Collections",
@@ -243,10 +243,10 @@ fn payload_round_trip_with_collections() {
   row.push(Datum::Bytea(&TAG_BODY));
   row.push(Datum::Bytea(&NUM_BODY));
   let catalog = TypeCatalog::new();
-  let bytes = encode_payload(&row, &schema, &catalog).unwrap();
+  let wire = encode_payload(&row, &schema, &catalog).unwrap();
   let mut numeric_li = Vec::new();
   let decoded = decode_payload(
-    &bytes,
+    &wire,
     &schema,
     Projection::All,
     Datum::Null,
@@ -262,12 +262,12 @@ fn metadata_hash_rejects_corruption() {
   let schema = TypeDef::new(130, "Corrupt", vec![field(0, "v", ForyType::I64, false)]).unwrap();
   let mut row = RowSlice::new();
   row.push(Datum::Int8(7));
-  let mut bytes = encode_payload(&row, &schema, &TypeCatalog::new()).unwrap();
-  bytes[12] ^= 0x01;
+  let mut wire = encode_payload(&row, &schema, &TypeCatalog::new()).unwrap();
+  wire[12] ^= 0x01;
   let mut numeric_li = Vec::new();
   assert!(
     decode_payload(
-      &bytes,
+      &wire,
       &schema,
       Projection::All,
       Datum::Null,
@@ -285,10 +285,10 @@ fn table_codec_resolves_shared_version() {
   let codec = context.codec(7, 3).unwrap();
   let mut row = RowSlice::new();
   row.push(Datum::Int8(11));
-  let bytes = codec.encode(&row).unwrap();
+  let wire = codec.encode(&row).unwrap();
   let mut numeric_li = Vec::new();
   let decoded = codec
-    .decode(&bytes, Projection::All, Datum::Null, &mut numeric_li)
+    .decode(&wire, Projection::All, Datum::Null, &mut numeric_li)
     .unwrap();
   assert_eq!(decoded.get(0), Some(Datum::Int8(11)));
   assert!(context.codec(7, 4).is_err());
@@ -305,10 +305,10 @@ fn large_typedef_body_round_trips() {
   for value in 0..150i64 {
     row.push(Datum::Int8(value));
   }
-  let bytes = encode_payload(&row, &schema, &TypeCatalog::new()).unwrap();
+  let wire = encode_payload(&row, &schema, &TypeCatalog::new()).unwrap();
   let mut numeric_li = Vec::new();
   let decoded = decode_payload(
-    &bytes,
+    &wire,
     &schema,
     Projection::All,
     Datum::Null,
@@ -321,7 +321,7 @@ fn large_typedef_body_round_trips() {
 }
 
 #[test]
-fn duplicate_tag_projection_fills_all_slots() {
+fn duplicate_tag_projection_fills_all_slot() {
   let schema = TypeDef::new(
     170,
     "Dup",
@@ -335,11 +335,11 @@ fn duplicate_tag_projection_fills_all_slots() {
   row.push(Datum::Int4(11));
   row.push(Datum::Int4(22));
   let catalog = TypeCatalog::new();
-  let bytes = encode_shared(&row, &schema, &catalog).unwrap();
+  let wire = encode_shared(&row, &schema, &catalog).unwrap();
   let tag_li = [ColId::new(1), ColId::new(1)];
   let mut numeric_li = Vec::new();
   let decoded = decode_shared(
-    &bytes,
+    &wire,
     DecodeSpec {
       remote: &schema,
       local: &schema,
@@ -372,16 +372,16 @@ fn enum_negative_ordinal_is_rejected() {
 }
 
 #[test]
-fn jsonb_accepts_non_utf8_bytes() {
+fn jsonb_accepts_non_utf8_binary() {
   let schema = TypeDef::new(172, "JsonbRow", vec![field(0, "v", ForyType::Jsonb, false)]).unwrap();
   let raw = [0xff, 0x00, 0xfe];
   let mut row = RowSlice::new();
   row.push(Datum::Jsonb(&raw));
   let catalog = TypeCatalog::new();
-  let bytes = encode_shared(&row, &schema, &catalog).unwrap();
+  let wire = encode_shared(&row, &schema, &catalog).unwrap();
   let mut numeric_li = Vec::new();
   let decoded = decode_shared(
-    &bytes,
+    &wire,
     DecodeSpec {
       remote: &schema,
       local: &schema,
@@ -396,10 +396,39 @@ fn jsonb_accepts_non_utf8_bytes() {
 }
 
 #[test]
-fn uuid_byte_payload_requires_sixteen_bytes() {
+fn uuid_wire_payload_is_fixed_16() {
   let schema = TypeDef::new(173, "UuidRow", vec![field(0, "v", ForyType::Uuid, false)]).unwrap();
   let mut row = RowSlice::new();
   row.push(Datum::Bytea(&[1, 2, 3]));
   let catalog = TypeCatalog::new();
   assert!(encode_shared(&row, &schema, &catalog).is_err());
+}
+
+#[test]
+fn extra_row_value_is_rejected() {
+  let schema = TypeDef::new(180, "One", vec![field(0, "v", ForyType::I64, false)]).unwrap();
+  let mut row = RowSlice::new();
+  row.push(Datum::Int8(1));
+  row.push(Datum::Int8(2));
+  assert!(encode_shared(&row, &schema, &TypeCatalog::new()).is_err());
+}
+
+#[test]
+fn raw_body_with_trailing_byte_is_rejected() {
+  let schema = TypeDef::new(
+    121,
+    "Wrapped",
+    vec![field(
+      0,
+      "list",
+      ForyType::List(Box::new(ForyType::Text)),
+      false,
+    )],
+  )
+  .unwrap();
+  // One string element followed by a stray byte.
+  let raw = [0x01, 0x0c, 0x06, 0x61, 0xff];
+  let mut row = RowSlice::new();
+  row.push(Datum::Bytea(&raw));
+  assert!(encode_shared(&row, &schema, &TypeCatalog::new()).is_err());
 }

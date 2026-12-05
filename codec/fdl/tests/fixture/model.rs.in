@@ -78,13 +78,12 @@ impl<'a> ForyDecode<'a> for Status {
 
 impl ForyTypeDef for Status {
   const TYPE_ID: u32 = 100u32;
-  fn type_def() -> TypeDef {
+  fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       100u32,
       "Status",
       vec![],
     )
-    .expect("the generated FDL type definition is valid")
   }
 }
 
@@ -115,8 +114,8 @@ impl ForyEncode for Address {
     true
   }
 
-  fn type_def_opt() -> Option<TypeDef> {
-    Option::Some(<Self as ForyTypeDef>::type_def())
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    Ok(Option::Some(<Self as ForyTypeDef>::type_def()?))
   }
 
   fn type_id_opt() -> Option<u32> {
@@ -143,7 +142,7 @@ impl<'a> ForyDecode<'a> for Address {
 
 impl ForyTypeDef for Address {
   const TYPE_ID: u32 = 101u32;
-  fn type_def() -> TypeDef {
+  fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       101u32,
       "Address",
@@ -152,7 +151,6 @@ impl ForyTypeDef for Address {
         FieldDef { tag: 2i32, name: String::from("city"), ty: ForyType::Text, nullable: true },
       ],
     )
-    .expect("the generated FDL type definition is valid")
   }
 }
 
@@ -217,8 +215,8 @@ impl ForyEncode for User {
     true
   }
 
-  fn type_def_opt() -> Option<TypeDef> {
-    Option::Some(<Self as ForyTypeDef>::type_def())
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    Ok(Option::Some(<Self as ForyTypeDef>::type_def()?))
   }
 
   fn type_id_opt() -> Option<u32> {
@@ -304,7 +302,7 @@ impl<'a> ForyDecode<'a> for User {
 
 impl ForyTypeDef for User {
   const TYPE_ID: u32 = 200u32;
-  fn type_def() -> TypeDef {
+  fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       200u32,
       "User",
@@ -330,7 +328,6 @@ impl ForyTypeDef for User {
         FieldDef { tag: 19i32, name: String::from("small"), ty: ForyType::I128, nullable: false },
       ],
     )
-    .expect("the generated FDL type definition is valid")
   }
 }
 
@@ -366,8 +363,8 @@ pub mod user {
       true
     }
 
-    fn type_def_opt() -> Option<TypeDef> {
-      Option::Some(<Self as ForyTypeDef>::type_def())
+    fn type_def_opt() -> Result<Option<TypeDef>> {
+      Ok(Option::Some(<Self as ForyTypeDef>::type_def()?))
     }
 
     fn type_id_opt() -> Option<u32> {
@@ -394,7 +391,7 @@ pub mod user {
 
   impl ForyTypeDef for Phone {
     const TYPE_ID: u32 = 201u32;
-    fn type_def() -> TypeDef {
+    fn type_def() -> Result<TypeDef> {
       TypeDef::new(
         201u32,
         "Phone",
@@ -403,7 +400,6 @@ pub mod user {
           FieldDef { tag: 2i32, name: String::from("kind"), ty: ForyType::Enum(100u32), nullable: false },
         ],
       )
-      .expect("the generated FDL type definition is valid")
     }
   }
 
@@ -474,13 +470,12 @@ impl<'a> ForyDecode<'a> for Shape {
 
 impl ForyTypeDef for Shape {
   const TYPE_ID: u32 = 102u32;
-  fn type_def() -> TypeDef {
+  fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       102u32,
       "Shape",
       vec![],
     )
-    .expect("the generated FDL type definition is valid")
   }
 }
 

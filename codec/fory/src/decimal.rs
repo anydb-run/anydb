@@ -22,7 +22,7 @@ const MAGNITUDE_MAX: usize = 10_000;
 ///
 /// `NaN` and both infinities use a scale outside the official range so the
 /// finite path stays byte-identical to Apache Fory.
-pub fn put_numeric(out: &mut Vec<u8>, value: &PgNumeric) -> Result<()> {
+pub(crate) fn put_numeric(out: &mut Vec<u8>, value: &PgNumeric) -> Result<()> {
   match value {
     PgNumeric::NaN => put_special(out, 1)?,
     PgNumeric::Infinity => put_special(out, 2)?,
@@ -103,7 +103,7 @@ fn put_unscaled(out: &mut Vec<u8>, value: &BigInt) -> Result<()> {
 }
 
 /// Decodes a PostgreSQL numeric.
-pub fn read_numeric(reader: &mut Reader<'_>) -> Result<PgNumeric> {
+pub(crate) fn read_numeric(reader: &mut Reader<'_>) -> Result<PgNumeric> {
   let scale = reader.read_var_i32()?;
   if scale > SPECIAL_SCALE {
     return match scale - SPECIAL_SCALE {
@@ -117,16 +117,8 @@ pub fn read_numeric(reader: &mut Reader<'_>) -> Result<PgNumeric> {
     return Err(Error::Corrupt("decimal scale exceeds the Fory range"));
   }
   match read_unscaled(reader)? {
-    Unscaled::Inline(coef) => {
-      if let Ok(small_scale) = i16::try_from(scale) {
-        Ok(PgNumeric::small(coef, small_scale))
-      } else {
-        Ok(PgNumeric::finite(BigDecimal::new(
-          BigInt::from(coef),
-          i64::from(scale),
-        )))
-      }
-    }
+    // The scale was range-checked above, so it always fits the small form.
+    Unscaled::Inline(coef) => Ok(PgNumeric::small(coef, scale as i16)),
     Unscaled::Big(unscaled) => Ok(PgNumeric::finite(BigDecimal::new(
       unscaled,
       i64::from(scale),
@@ -135,7 +127,7 @@ pub fn read_numeric(reader: &mut Reader<'_>) -> Result<PgNumeric> {
 }
 
 /// Skips a PostgreSQL numeric without allocating its magnitude.
-pub fn skip_numeric(reader: &mut Reader<'_>) -> Result<()> {
+pub(crate) fn skip_numeric(reader: &mut Reader<'_>) -> Result<()> {
   let scale = reader.read_var_i32()?;
   if scale > SPECIAL_SCALE {
     return match scale - SPECIAL_SCALE {

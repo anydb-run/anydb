@@ -53,7 +53,7 @@ message User [id = 200] {
   map<string, int32> score = 23;
   repeated Address address_li = 24;
   ref User parent = 25;
-  list<ref Address> friend_li = 26;
+  list<Address> friend_li = 26;
   Phone phone = 27;
   Address home id = 28;
   string flagged = 29 [packed = true];
@@ -73,7 +73,7 @@ fn find_message<'f, 'a>(file: &'f FdlFile<'a>, name: &str) -> &'f Message<'a> {
 }
 
 #[test]
-fn parses_package_options_and_imports() {
+fn parse_package_option_and_import() {
   let file = parse_checked(SCHEMA).expect("schema parses");
   let package = file.package.as_ref().expect("package present");
   assert_eq!(package.path, "com.example.models");
@@ -89,7 +89,7 @@ fn parses_package_options_and_imports() {
 }
 
 #[test]
-fn parses_nested_types_and_scalars() {
+fn parse_nested_type_and_scalar() {
   let file = parse_checked(SCHEMA).expect("schema parses");
   let user = find_message(&file, "User");
   assert_eq!(user.id.expect("message id").value, 200);
@@ -132,7 +132,7 @@ fn parses_nested_types_and_scalars() {
 }
 
 #[test]
-fn parses_collections_modifiers_and_tags() {
+fn parse_collection_modifier_and_tag() {
   let file = parse_checked(SCHEMA).expect("schema parses");
   let user = find_message(&file, "User");
   assert!(user.field_li[0].optional);
@@ -157,7 +157,8 @@ fn parses_collections_modifiers_and_tags() {
   let TypeExpr::List(friend_li) = &user.field_li[25].ty else {
     panic!("friend_li is not a list");
   };
-  assert!(friend_li.reference);
+  assert!(!friend_li.reference);
+  assert_eq!(friend_li.elem.as_ref(), &TypeExpr::Named("Address".into()));
 
   assert_eq!(user.field_li[27].tag, 28);
   assert_eq!(user.field_li[28].tag, 29);
@@ -166,7 +167,7 @@ fn parses_collections_modifiers_and_tags() {
 }
 
 #[test]
-fn parses_nested_collections_and_element_modifiers() {
+fn parse_nested_collection_and_element_modifier() {
   let src = "message M {\n  list<map<string, list<optional i32>>> nested = 1;\n}\n";
   let file = parse_checked(src).expect("schema parses");
   let Decl::Message(message) = &file.decl_li[0] else {
@@ -186,7 +187,7 @@ fn parses_nested_collections_and_element_modifiers() {
 }
 
 #[test]
-fn crlf_input_keeps_line_numbers() {
+fn crlf_input_keeps_line_number() {
   let src = "message M {\r\n  int32 x = 1;\r\n  int32 y = 1;\r\n}\r\n";
   let err = anydb_fdl::parse_checked(src).expect_err("duplicate tag");
   assert_eq!(err.line(), 3);
@@ -208,14 +209,14 @@ fn utf8_bom_is_ignored() {
 }
 
 #[test]
-fn duplicate_package_declarations_are_rejected() {
+fn duplicate_package_declaration_is_rejected() {
   let src = "package a;\npackage b;\nmessage M {\n  int32 x = 1;\n}\n";
   let err = anydb_fdl::parse_checked(src).expect_err("duplicate package");
   assert!(matches!(err.kind(), ErrorKind::DuplicatePackage));
 }
 
 #[test]
-fn message_body_option_id_is_honoured_and_conflicts_are_rejected() {
+fn message_body_option_id_is_honoured_and_conflict_is_rejected() {
   let src = "message M {\n  option id = 7;\n  int32 x = 1;\n}\n";
   let file = parse_checked(src).expect("message body id");
   assert_eq!(file.decl_li[0].id().expect("id").value, 7);
@@ -226,7 +227,7 @@ fn message_body_option_id_is_honoured_and_conflicts_are_rejected() {
 }
 
 #[test]
-fn field_id_options_are_validated() {
+fn field_id_option_is_validated() {
   for src in [
     "message M {\n  int32 x = 1 [id = 2];\n}\n",
     "message M {\n  int32 x [id = 1, id = 2];\n}\n",
@@ -251,4 +252,32 @@ fn i64_min_integer_literal_parses() {
   let src = "option min_i64 = -9223372036854775808;\nmessage M {\n  int32 x = 1;\n}\n";
   let file = parse_checked(src).expect("i64::MIN parses");
   assert_eq!(file.option_li[0].value, OptionValue::Int(i64::MIN));
+}
+
+#[test]
+fn collection_element_ref_is_parsed_but_rejected() {
+  let src = "message M {\n  list<ref M> child_li = 1;\n}\n";
+  let file = anydb_fdl::parse(src).expect("raw parse keeps the modifier");
+  let Decl::Message(message) = &file.decl_li[0] else {
+    panic!("declaration is not a message");
+  };
+  let TypeExpr::List(list) = &message.field_li[0].ty else {
+    panic!("field is not a list");
+  };
+  assert!(list.reference);
+  let err = anydb_fdl::parse_checked(src).expect_err("nested ref is rejected");
+  assert!(matches!(
+    err.kind(),
+    ErrorKind::RefPositionUnsupported { .. }
+  ));
+}
+
+#[test]
+fn field_ref_on_a_collection_is_rejected() {
+  let src = "message M {\n  ref list<int32> item_li = 1;\n}\n";
+  let err = anydb_fdl::parse_checked(src).expect_err("collection ref is rejected");
+  assert!(matches!(
+    err.kind(),
+    ErrorKind::RefPositionUnsupported { .. }
+  ));
 }

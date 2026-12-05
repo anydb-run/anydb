@@ -86,7 +86,7 @@ impl<'a> TableCodec<'a> {
   /// Decodes one row body, filling absent fields with `missing`.
   pub fn decode<'r>(
     &self,
-    bytes: &'r [u8],
+    raw: &'r [u8],
     projection: Projection<'_>,
     missing: Datum<'r>,
     numeric_li: &'r mut Vec<PgNumeric>,
@@ -98,7 +98,7 @@ impl<'a> TableCodec<'a> {
       projection,
       missing,
     };
-    decode_shared(bytes, spec, numeric_li)
+    decode_shared(raw, spec, numeric_li)
   }
 }
 
@@ -126,13 +126,13 @@ pub fn encode_payload(
 
 /// Decodes a self-describing payload, mapping remote fields onto `local`.
 pub fn decode_payload<'r>(
-  bytes: &'r [u8],
+  raw: &'r [u8],
   local: &TypeDef,
   projection: Projection<'_>,
   missing: Datum<'r>,
   numeric_li: &'r mut Vec<PgNumeric>,
 ) -> Result<RowSlice<'r>> {
-  let mut reader = Reader::new(bytes);
+  let mut reader = Reader::new(raw);
   let head = reader.read_u8()?;
   if head & !(tid::HEAD_XLANG | tid::HEAD_OUT_OF_BAND) != 0 {
     return Err(Error::Corrupt("root header bitmap is invalid"));
@@ -177,35 +177,14 @@ pub fn encode_shared(
 
 /// Decodes one shared-schema row from `remote` into `local`.
 pub fn decode_shared<'r>(
-  bytes: &'r [u8],
+  raw: &'r [u8],
   spec: DecodeSpec<'_, 'r>,
   numeric_li: &'r mut Vec<PgNumeric>,
 ) -> Result<RowSlice<'r>> {
-  let mut reader = Reader::new(bytes);
+  let mut reader = Reader::new(raw);
   let row = decode_body(&mut reader, &spec, None, numeric_li)?;
   if !reader.is_empty() {
     return Err(Error::Corrupt("trailing bytes after the shared row"));
   }
   Ok(row)
-}
-
-/// Converts an upper-case acronym aware field name to snake_case.
-pub(crate) fn to_snake_case(name: &str) -> String {
-  let byte_li = name.as_bytes();
-  let mut out = String::with_capacity(name.len() + 4);
-  for (index, ch) in name.char_indices() {
-    if ch.is_ascii_uppercase() {
-      if index > 0 {
-        let prev = byte_li.get(index - 1).copied().unwrap_or(b'_');
-        let next_lower = byte_li.get(index + 1).is_some_and(u8::is_ascii_lowercase);
-        if prev != b'_' && (!prev.is_ascii_uppercase() || next_lower) {
-          out.push('_');
-        }
-      }
-      out.push(ch.to_ascii_lowercase());
-    } else {
-      out.push(ch);
-    }
-  }
-  out
 }

@@ -6,7 +6,7 @@
 
 use hipstr::LocalHipStr;
 
-use crate::{check::validate, error::Result, parse::parse as parse_src, render::render_rust};
+use crate::{check::validate, error::Result, render::render_rust};
 
 /// One-based source location of a token or declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,11 +32,6 @@ pub struct FdlFile<'a> {
 }
 
 impl<'a> FdlFile<'a> {
-  /// Parses `src` without running semantic validation.
-  pub fn parse(src: &'a str) -> Result<Self> {
-    parse_src(src)
-  }
-
   /// Original source text.
   pub fn source(&self) -> &'a str {
     self.source
@@ -140,38 +135,12 @@ impl<'a> Decl<'a> {
     }
   }
 
-  /// Location of the declared name.
-  pub fn name_span(&self) -> Span {
-    match self {
-      Self::Message(decl) => decl.name_span,
-      Self::Enum(decl) => decl.name_span,
-      Self::Union(decl) => decl.name_span,
-    }
-  }
-
-  /// Location of the declaration keyword.
-  pub fn span(&self) -> Span {
-    match self {
-      Self::Message(decl) => decl.span,
-      Self::Enum(decl) => decl.span,
-      Self::Union(decl) => decl.span,
-    }
-  }
-
   /// Optional numeric type id.
   pub fn id(&self) -> Option<TypeId> {
     match self {
       Self::Message(decl) => decl.id,
       Self::Enum(decl) => decl.id,
       Self::Union(decl) => decl.id,
-    }
-  }
-
-  /// Declarations nested inside a message; empty for enums and unions.
-  pub fn decl_li(&self) -> &[Self] {
-    match self {
-      Self::Message(decl) => &decl.decl_li,
-      Self::Enum(_) | Self::Union(_) => &[],
     }
   }
 }

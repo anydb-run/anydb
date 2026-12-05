@@ -89,7 +89,7 @@ fn tail_block(raw: &[u8]) -> (u64, u64) {
 
 /// Computes MurmurHash3 over `raw` followed by a two-byte tail without
 /// allocating a joined buffer.
-pub fn murmur3_x64_128_with_tail(raw: &[u8], tail: [u8; 2], seed: u64) -> (u64, u64) {
+pub(crate) fn murmur3_x64_128_with_tail(raw: &[u8], tail: [u8; 2], seed: u64) -> (u64, u64) {
   let mut h1 = seed;
   let mut h2 = seed;
   let (chunk_li, remainder) = raw.as_chunks::<16>();

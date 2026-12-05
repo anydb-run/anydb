@@ -108,6 +108,12 @@ pub enum ErrorKind {
   /// An enum value does not fit the generated `i32` representation.
   #[error("enum value {0} is outside i32")]
   EnumValueOutOfRange(i64),
+  /// A `ref` modifier appears where the generated model cannot box the value.
+  #[error("field `{name}` uses `ref` where only a direct non-collection field supports it")]
+  RefPositionUnsupported {
+    /// Field name.
+    name: String,
+  },
   /// A map key cannot be ordered by the generated `BTreeMap`.
   #[error("map key type `{kind}` has no total ordering")]
   MapKeyUnsupported {
