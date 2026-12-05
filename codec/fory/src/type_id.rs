@@ -1,53 +1,53 @@
 //! Apache Fory Xlang wire type ids and header constants.
 
 /// Unknown or polymorphic type marker.
-pub const UNKNOWN: u32 = 0;
+pub(crate) const UNKNOWN: u32 = 0;
 /// Boolean.
-pub const BOOL: u32 = 1;
+pub(crate) const BOOL: u32 = 1;
 /// Signed 8-bit integer.
-pub const INT8: u32 = 2;
+pub(crate) const INT8: u32 = 2;
 /// Signed 16-bit integer.
-pub const INT16: u32 = 3;
+pub(crate) const INT16: u32 = 3;
 /// Fixed-width signed 32-bit integer.
-pub const INT32: u32 = 4;
+pub(crate) const INT32: u32 = 4;
 /// ZigZag variable-width signed 32-bit integer.
-pub const VARINT32: u32 = 5;
+pub(crate) const VARINT32: u32 = 5;
 /// Fixed-width signed 64-bit integer.
-pub const INT64: u32 = 6;
+pub(crate) const INT64: u32 = 6;
 /// ZigZag variable-width signed 64-bit integer.
-pub const VARINT64: u32 = 7;
+pub(crate) const VARINT64: u32 = 7;
 /// Tagged signed 64-bit integer.
-pub const TAGGED_INT64: u32 = 8;
+pub(crate) const TAGGED_INT64: u32 = 8;
 /// Unsigned 8-bit integer.
-pub const UINT8: u32 = 9;
+pub(crate) const UINT8: u32 = 9;
 /// Unsigned 16-bit integer.
-pub const UINT16: u32 = 10;
+pub(crate) const UINT16: u32 = 10;
 /// Fixed-width unsigned 32-bit integer.
-pub const UINT32: u32 = 11;
+pub(crate) const UINT32: u32 = 11;
 /// Variable-width unsigned 32-bit integer.
-pub const VAR_UINT32: u32 = 12;
+pub(crate) const VAR_UINT32: u32 = 12;
 /// Fixed-width unsigned 64-bit integer.
-pub const UINT64: u32 = 13;
+pub(crate) const UINT64: u32 = 13;
 /// Variable-width unsigned 64-bit integer.
-pub const VAR_UINT64: u32 = 14;
+pub(crate) const VAR_UINT64: u32 = 14;
 /// Tagged unsigned 64-bit integer.
-pub const TAGGED_UINT64: u32 = 15;
+pub(crate) const TAGGED_UINT64: u32 = 15;
 /// 8-bit float.
-pub const FLOAT8: u32 = 16;
+pub(crate) const FLOAT8: u32 = 16;
 /// 16-bit float.
-pub const FLOAT16: u32 = 17;
+pub(crate) const FLOAT16: u32 = 17;
 /// Brain float 16.
-pub const BFLOAT16: u32 = 18;
+pub(crate) const BFLOAT16: u32 = 18;
 /// 32-bit float.
-pub const FLOAT32: u32 = 19;
+pub(crate) const FLOAT32: u32 = 19;
 /// 64-bit float.
-pub const FLOAT64: u32 = 20;
+pub(crate) const FLOAT64: u32 = 20;
 /// UTF-8 string.
 pub const STRING: u32 = 21;
 /// List or vector.
 pub const LIST: u32 = 22;
 /// Set.
-pub const SET: u32 = 23;
+pub(crate) const SET: u32 = 23;
 /// Map.
 pub const MAP: u32 = 24;
 /// Enum by numeric id.
@@ -55,67 +55,67 @@ pub const ENUM: u32 = 25;
 /// Enum registered by name.
 pub const NAMED_ENUM: u32 = 26;
 /// Struct without compatible metadata.
-pub const STRUCT: u32 = 27;
+pub(crate) const STRUCT: u32 = 27;
 /// Compatible struct carrying inline metadata.
 pub const COMPATIBLE_STRUCT: u32 = 28;
 /// Struct registered by name.
-pub const NAMED_STRUCT: u32 = 29;
+pub(crate) const NAMED_STRUCT: u32 = 29;
 /// Compatible struct registered by name.
 pub const NAMED_COMPATIBLE_STRUCT: u32 = 30;
 /// Extension type.
-pub const EXT: u32 = 31;
+pub(crate) const EXT: u32 = 31;
 /// Extension type registered by name.
-pub const NAMED_EXT: u32 = 32;
+pub(crate) const NAMED_EXT: u32 = 32;
 /// Untyped union.
-pub const UNION: u32 = 33;
+pub(crate) const UNION: u32 = 33;
 /// Union with numeric id.
 pub const TYPED_UNION: u32 = 34;
 /// Union registered by name.
-pub const NAMED_UNION: u32 = 35;
+pub(crate) const NAMED_UNION: u32 = 35;
 /// Unit value.
-pub const NONE: u32 = 36;
+pub(crate) const NONE: u32 = 36;
 /// Duration.
-pub const DURATION: u32 = 37;
+pub(crate) const DURATION: u32 = 37;
 /// Timestamp with seconds and nanoseconds.
-pub const TIMESTAMP: u32 = 38;
+pub(crate) const TIMESTAMP: u32 = 38;
 /// Calendar date.
-pub const DATE: u32 = 39;
+pub(crate) const DATE: u32 = 39;
 /// Arbitrary-precision decimal.
-pub const DECIMAL: u32 = 40;
+pub(crate) const DECIMAL: u32 = 40;
 /// Byte sequence.
 pub const BINARY: u32 = 41;
 /// Dense boolean array.
-pub const BOOL_ARRAY: u32 = 43;
+pub(crate) const BOOL_ARRAY: u32 = 43;
 /// Dense signed 8-bit array.
-pub const INT8_ARRAY: u32 = 44;
+pub(crate) const INT8_ARRAY: u32 = 44;
 /// Dense signed 16-bit array.
-pub const INT16_ARRAY: u32 = 45;
+pub(crate) const INT16_ARRAY: u32 = 45;
 /// Dense signed 32-bit array.
-pub const INT32_ARRAY: u32 = 46;
+pub(crate) const INT32_ARRAY: u32 = 46;
 /// Dense signed 64-bit array.
-pub const INT64_ARRAY: u32 = 47;
+pub(crate) const INT64_ARRAY: u32 = 47;
 /// Dense unsigned 8-bit array.
-pub const UINT8_ARRAY: u32 = 48;
+pub(crate) const UINT8_ARRAY: u32 = 48;
 /// Dense unsigned 16-bit array.
-pub const UINT16_ARRAY: u32 = 49;
+pub(crate) const UINT16_ARRAY: u32 = 49;
 /// Dense unsigned 32-bit array.
-pub const UINT32_ARRAY: u32 = 50;
+pub(crate) const UINT32_ARRAY: u32 = 50;
 /// Dense unsigned 64-bit array.
-pub const UINT64_ARRAY: u32 = 51;
+pub(crate) const UINT64_ARRAY: u32 = 51;
 /// Dense 8-bit float array.
-pub const FLOAT8_ARRAY: u32 = 52;
+pub(crate) const FLOAT8_ARRAY: u32 = 52;
 /// Dense 16-bit float array.
-pub const FLOAT16_ARRAY: u32 = 53;
+pub(crate) const FLOAT16_ARRAY: u32 = 53;
 /// Dense brain-float array.
-pub const BFLOAT16_ARRAY: u32 = 54;
+pub(crate) const BFLOAT16_ARRAY: u32 = 54;
 /// Dense 32-bit float array.
-pub const FLOAT32_ARRAY: u32 = 55;
+pub(crate) const FLOAT32_ARRAY: u32 = 55;
 /// Dense 64-bit float array.
-pub const FLOAT64_ARRAY: u32 = 56;
+pub(crate) const FLOAT64_ARRAY: u32 = 56;
 /// Rust-specific unsigned 128-bit integer.
-pub const U128: u32 = 64;
+pub(crate) const U128: u32 = 64;
 /// Rust-specific signed 128-bit integer.
-pub const INT128: u32 = 65;
+pub(crate) const INT128: u32 = 65;
 
 /// Cross-language flag in the root header bitmap.
 pub const HEAD_XLANG: u8 = 0x01;

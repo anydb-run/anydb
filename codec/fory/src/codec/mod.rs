@@ -101,9 +101,6 @@ pub trait ForyDecode<'a>: Sized {
 
 /// A struct that describes its Fory TypeDef.
 pub trait ForyTypeDef {
-  /// Known user type id, letting a stream reuse a previous table entry.
-  const TYPE_ID: u32 = u32::MAX;
-
   /// Static TypeDef used for the first value in a stream.
   fn type_def() -> Result<TypeDef>;
 }

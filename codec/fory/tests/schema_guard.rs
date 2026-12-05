@@ -64,8 +64,6 @@ fn map_schema(type_id: u32, name: &str, key: ForyType, value: ForyType) -> TypeD
 struct NonNullInt;
 
 impl ForyTypeDef for NonNullInt {
-  const TYPE_ID: u32 = 700;
-
   fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       700,
@@ -221,8 +219,6 @@ impl<'a> ForyDecode<'a> for NamedBeta {
 struct MixedNamed;
 
 impl ForyTypeDef for MixedNamed {
-  const TYPE_ID: u32 = 701;
-
   fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       701,
@@ -257,8 +253,6 @@ const MAP_ID: u32 = 711;
 struct VecI8;
 
 impl ForyTypeDef for VecI8 {
-  const TYPE_ID: u32 = LIST_ID;
-
   fn type_def() -> Result<TypeDef> {
     Ok(list_schema(LIST_ID, "VecI8", ForyType::I8))
   }
@@ -286,8 +280,6 @@ impl<'a> ForyDecode<'a> for VecI8 {
 struct VecI32;
 
 impl ForyTypeDef for VecI32 {
-  const TYPE_ID: u32 = LIST_ID;
-
   fn type_def() -> Result<TypeDef> {
     Ok(list_schema(LIST_ID, "VecI32", ForyType::I32))
   }
@@ -315,8 +307,6 @@ impl<'a> ForyDecode<'a> for VecI32 {
 struct MapI32;
 
 impl ForyTypeDef for MapI32 {
-  const TYPE_ID: u32 = MAP_ID;
-
   fn type_def() -> Result<TypeDef> {
     Ok(map_schema(MAP_ID, "MapI32", ForyType::I32, ForyType::I32))
   }
@@ -469,8 +459,6 @@ struct TargetStruct;
 struct WrongStruct;
 
 impl ForyTypeDef for TargetStruct {
-  const TYPE_ID: u32 = TARGET_ID;
-
   fn type_def() -> Result<TypeDef> {
     TypeDef::new(
       TARGET_ID,
@@ -518,8 +506,6 @@ impl<'a> ForyDecode<'a> for TargetStruct {
 }
 
 impl ForyTypeDef for WrongStruct {
-  const TYPE_ID: u32 = WRONG_ID;
-
   fn type_def() -> Result<TypeDef> {
     TypeDef::new(WRONG_ID, "Wrong", vec![field(0, "v", ForyType::I64, false)])
   }

@@ -572,7 +572,6 @@ fn render_type_def<'b>(
   level: usize,
 ) {
   wline!(out, level, "impl ForyTypeDef for {rust_name} {{");
-  wline!(out, level + 1, "const TYPE_ID: u32 = {type_id}u32;");
   line(out, level + 1, "fn type_def() -> Result<TypeDef> {");
   line(out, level + 2, "TypeDef::new(");
   wline!(out, level + 3, "{type_id}u32,");
