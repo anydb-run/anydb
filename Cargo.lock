@@ -323,7 +323,6 @@ dependencies = [
  "anydb_fts_core",
  "anydb_int",
  "anydb_tuple",
- "crc32fast",
  "ctor",
  "fancy-regex",
  "fastrand",

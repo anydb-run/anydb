@@ -5,7 +5,7 @@
 //! signature for binder overload checks.
 
 use anydb_base::SqlType;
-use strum::{EnumIter, IntoEnumIterator};
+use strum::EnumIter;
 
 /// Minimal signature of a built-in function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,11 +53,6 @@ macro_rules! func_table {
       /// Resolves a SQL name to its built-in id.
       pub fn from_name(name: &str) -> Option<Self> {
         FUNC_BY_NAME.get(name).copied()
-      }
-
-      /// Iterates over every built-in in declaration order.
-      pub fn list() -> impl Iterator<Item = Self> {
-        Self::iter()
       }
     }
 
@@ -211,13 +206,13 @@ func_table! {
   Sha384 => "sha384", [SqlType::Bytea], SqlType::Bytea, false;
   Sha512 => "sha512", [SqlType::Bytea], SqlType::Bytea, false;
   ToTimestamp => "to_timestamp", [SqlType::Float8], SqlType::TimestampTz, false;
-  Sleep => "pg_sleep", [SqlType::Float8], SqlType::Void, false;
-  Notify => "pg_notify", [SqlType::Text, SqlType::Text], SqlType::Void, false;
+  Sleep => "sleep", [SqlType::Float8], SqlType::Void, false;
+  Notify => "notify", [SqlType::Text, SqlType::Text], SqlType::Void, false;
   ExtFunc => "__ext_func", [], SqlType::AnyElement, true;
 }
 
 impl FuncId {
-  /// Whether evaluation requires the PostgreSQL session and virtual catalog context.
+  /// Whether evaluation requires the engine session and virtual catalog context.
   pub const fn is_sys_func(self) -> bool {
     matches!(self, Self::ExtFunc)
   }

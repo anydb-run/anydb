@@ -37,17 +37,16 @@ pub(crate) fn decode<'a>(
     return Ok(Datum::Null);
   }
   let body = as_text(value)?;
-  let format = as_text(format)?.to_ascii_lowercase();
-  let raw = match format.as_str() {
-    "hex" => {
-      text::hex_decode(body).ok_or_else(|| Error::InvalidArgument("invalid hexadecimal data"))?
-    }
-    "base64" => base64_decode(body).ok_or_else(|| Error::InvalidArgument("invalid base64 data"))?,
+  let format = as_text(format)?;
+  let raw = if format.eq_ignore_ascii_case("hex") {
+    text::hex_decode(body).ok_or_else(|| Error::InvalidArgument("invalid hexadecimal data"))?
+  } else if format.eq_ignore_ascii_case("base64") {
+    base64_decode(body).ok_or_else(|| Error::InvalidArgument("invalid base64 data"))?
+  } else if format.eq_ignore_ascii_case("escape") {
     // `decode(..., 'escape')` shares the strict bytea escape parser.
-    "escape" => {
-      text::bytea_decode(body).ok_or_else(|| Error::InvalidArgument("invalid escape data"))?
-    }
-    _ => return Err(Error::InvalidArgument("unrecognized encoding")),
+    text::bytea_decode(body).ok_or_else(|| Error::InvalidArgument("invalid escape data"))?
+  } else {
+    return Err(Error::InvalidArgument("unrecognized encoding"));
   };
   Ok(Datum::Bytea(ctx.alloc_raw_owned(raw)))
 }
@@ -478,11 +477,15 @@ pub(crate) fn encode<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   let raw = as_bytea(value)?;
-  let text = match as_text(format)?.to_ascii_lowercase().as_str() {
-    "hex" => text::hex_encode(raw),
-    "base64" => base64_encode(raw),
-    "escape" => escape_encode(raw),
-    _ => return Err(Error::InvalidArgument("unrecognized encoding")),
+  let format = as_text(format)?;
+  let text = if format.eq_ignore_ascii_case("hex") {
+    text::hex_encode(raw)
+  } else if format.eq_ignore_ascii_case("base64") {
+    base64_encode(raw)
+  } else if format.eq_ignore_ascii_case("escape") {
+    escape_encode(raw)
+  } else {
+    return Err(Error::InvalidArgument("unrecognized encoding"));
   };
   Ok(Datum::Text(ctx.alloc_text_owned(text)))
 }

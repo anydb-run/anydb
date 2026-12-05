@@ -40,7 +40,7 @@ fn text_cast_to_typed_array() -> Result<(), Error> {
 }
 
 #[test]
-fn array_casts_convert_the_element_type() -> Result<(), Error> {
+fn array_cast_converts_the_element_type() -> Result<(), Error> {
   let node_li = [
     ExprNode::Text("{1,2}"),
     ExprNode::Cast {
@@ -60,7 +60,7 @@ fn array_casts_convert_the_element_type() -> Result<(), Error> {
 }
 
 #[test]
-fn malformed_typed_array_literals_are_rejected() -> Result<(), Error> {
+fn malformed_typed_array_literal_is_rejected() -> Result<(), Error> {
   assert!(cast_array("{1,x}", SqlType::Int4Array).is_err());
   assert!(cast_array("{1,2", SqlType::Int4Array).is_err());
   Ok(())

@@ -63,13 +63,6 @@ impl ColumnHint {
     }
   }
 
-  /// Sets the numeric precision.
-  #[inline]
-  pub const fn with_numeric_prec(mut self, numeric_prec: Option<u16>) -> Self {
-    self.numeric_prec = numeric_prec;
-    self
-  }
-
   /// Sets the collation class.
   #[inline]
   pub const fn with_collation(mut self, collation: CollationHint) -> Self {
@@ -172,12 +165,6 @@ pub enum TiKvPushdownPolicy {
 }
 
 impl TiKvPushdownPolicy {
-  /// Whether the expression is exactly equivalent.
-  #[inline]
-  pub const fn is_exact(self) -> bool {
-    matches!(self, Self::ExactPushable)
-  }
-
   /// Whether the expression must stay local.
   #[inline]
   pub const fn is_local(self) -> bool {

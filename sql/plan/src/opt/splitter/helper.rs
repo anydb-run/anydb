@@ -28,7 +28,7 @@ pub(crate) fn needs_local_limit(state: &WalkState) -> bool {
 }
 
 /// Null placement a forward or reverse primary-key scan produces.
-pub(crate) const fn natural_scan_nulls(dir: SortDir) -> NullOrder {
+pub(crate) const fn natural_scan_null(dir: SortDir) -> NullOrder {
   match dir {
     SortDir::Desc => NullOrder::Last,
     SortDir::Default | SortDir::Asc => NullOrder::First,
@@ -446,8 +446,8 @@ pub(crate) fn visit_expr(
 }
 
 pub(crate) fn push_range(stack: &mut Vec<ExprId>, plan: &PlanRef<'_>, range: Range<u32>) {
-  if let Some(args) = plan.expr.arg_slice(range) {
-    stack.extend(args.iter().rev().copied());
+  if let Some(arg_li) = plan.expr.arg_slice(range) {
+    stack.extend(arg_li.iter().rev().copied());
   }
 }
 
@@ -494,7 +494,7 @@ pub(crate) fn table_sort_ok<D: SqlDialect>(
   // The physical scan yields a fixed null placement; a differing requested
   // placement needs the local sort.
   let resolved = resolve_null_order::<D>(key.dir, key.null_order);
-  if resolved != natural_scan_nulls(key.dir) {
+  if resolved != natural_scan_null(key.dir) {
     return (false, false);
   }
   let Some(ExprNode::Column(slot)) = plan.expr.node(key.expr) else {

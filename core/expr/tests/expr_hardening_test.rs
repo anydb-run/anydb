@@ -226,6 +226,88 @@ fn like_template_with_dangling_escape_stays_local() {
 }
 
 #[test]
+fn bit_cast_rejects_float_boolean_and_date_source() {
+  let float = [
+    ExprNode::Float8(1.5),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Bit,
+    },
+  ];
+  assert!(matches!(
+    eval_param(&float, &[], ExprId(1), &[]),
+    Err(Error::InvalidCast { .. })
+  ));
+
+  let boolean = [
+    ExprNode::Bool(true),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::VarBit,
+    },
+  ];
+  assert!(matches!(
+    eval_param(&boolean, &[], ExprId(1), &[]),
+    Err(Error::InvalidCast { .. })
+  ));
+
+  let date = [
+    ExprNode::Param(0),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Bit,
+    },
+  ];
+  assert!(matches!(
+    eval_param(&date, &[], ExprId(1), &[Datum::Date(0)]),
+    Err(Error::InvalidCast { .. })
+  ));
+}
+
+#[test]
+fn concatenated_like_pattern_stays_local() {
+  let text_hint = [
+    ColumnHint::new(SqlType::Text),
+    ColumnHint::new(SqlType::Text),
+  ];
+  let hint = SchemaHint::new(&text_hint, &[]);
+  // `col LIKE ('foo' || '\')`: the concatenation ends in a dangling escape.
+  let dangling = [
+    ExprNode::Column(0),
+    ExprNode::Text("foo"),
+    ExprNode::Text("\\"),
+    ExprNode::Binary {
+      op: BinaryOp::Concat,
+      left: ExprId(1),
+      right: ExprId(2),
+    },
+    ExprNode::Binary {
+      op: BinaryOp::Like,
+      left: ExprId(0),
+      right: ExprId(3),
+    },
+  ];
+  assert!(pushable(&dangling, ExprId(4), &hint, EvalPolicy::PG).is_local());
+
+  // A column-built pattern is escape-unknown even when both sides are text.
+  let dynamic = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Concat,
+      left: ExprId(1),
+      right: ExprId(1),
+    },
+    ExprNode::Binary {
+      op: BinaryOp::Like,
+      left: ExprId(0),
+      right: ExprId(2),
+    },
+  ];
+  assert!(pushable(&dynamic, ExprId(3), &hint, EvalPolicy::PG).is_local());
+}
+
+#[test]
 fn narrow_unsigned_complement_stays_local() {
   let narrow = [
     ExprNode::Uint1(0),

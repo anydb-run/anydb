@@ -22,7 +22,7 @@ pub enum CastContext {
 impl CastContext {
   /// Strongest cast kind this context accepts.
   #[inline]
-  pub const fn required(self) -> CastKind {
+  pub(crate) const fn required(self) -> CastKind {
     match self {
       Self::Implicit => CastKind::Implicit,
       Self::Assignment => CastKind::Assignment,
@@ -34,7 +34,7 @@ impl CastContext {
 /// How two types may be connected by a cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
-pub enum CastKind {
+pub(crate) enum CastKind {
   /// No cast is allowed.
   None = 0,
   /// Coercion chosen automatically by the binder.
@@ -111,12 +111,14 @@ pub enum TypeClass {
   Fts,
   /// PostgreSQL object identifier and `reg*` alias types.
   Oid,
+  /// `bit` and `varbit`.
+  Bit,
   /// Anything without a dedicated class.
   Other,
 }
 
 /// Number of type classes.
-const CLASS_LEN: usize = 28;
+const CLASS_LEN: usize = 29;
 
 /// Maps a SQL type to its cast class.
 pub const fn type_class(kind: SqlType) -> TypeClass {
@@ -156,6 +158,7 @@ pub const fn type_class(kind: SqlType) -> TypeClass {
     Vector => TypeClass::Vector,
     TsVector | TsQuery => TypeClass::Fts,
     Oid | Regclass | Regproc | Regtype | Regnamespace | Regrole | Regconfig => TypeClass::Oid,
+    Bit | VarBit => TypeClass::Bit,
     _ => TypeClass::Other,
   }
 }
@@ -220,6 +223,18 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
       | (Int1 | Int2 | Uint1 | Uint2 | Int128 | Uint128, Oid) => Assignment,
       (Oid, Text) => Assignment,
       (Text, Oid) => Explicit,
+      _ => None,
+    };
+  }
+  if matches!(from, Bit) || matches!(to, Bit) {
+    // Bit strings exchange with text and integers only; a float, boolean or
+    // date has no textual bit pattern to render, so those pairs stay invalid.
+    return match (from, to) {
+      (Bit, Bit) => Implicit,
+      (Bit, Text) => Assignment,
+      (Text, Bit) => Explicit,
+      _ if is_integer(from) && matches!(to, Bit) => Explicit,
+      _ if matches!(from, Bit) && is_integer(to) => Explicit,
       _ => None,
     };
   }
@@ -350,6 +365,7 @@ const fn class_at(index: usize) -> TypeClass {
     24 => TypeClass::Vector,
     25 => TypeClass::Fts,
     26 => TypeClass::Oid,
+    27 => TypeClass::Bit,
     _ => TypeClass::Other,
   }
 }
@@ -359,7 +375,7 @@ static CAST_MATRIX: [[CastKind; CLASS_LEN]; CLASS_LEN] = build_matrix();
 
 /// Cast kind available from `from` to `to`.
 #[inline]
-pub const fn cast_kind(from: SqlType, to: SqlType) -> CastKind {
+pub(crate) const fn cast_kind(from: SqlType, to: SqlType) -> CastKind {
   CAST_MATRIX[class_index(type_class(from))][class_index(type_class(to))]
 }
 

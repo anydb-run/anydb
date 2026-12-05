@@ -10,18 +10,12 @@ use jiff::{
 
 use super::{
   EvalCtx,
-  op::{as_f64, as_text, type_name},
+  op::{MICRO_PER_DAY, SEC_PER_DAY, as_f64, as_text, type_name},
 };
 use crate::{
   error::{Error, Result},
   func::FuncId,
 };
-
-/// Seconds in one day.
-const SECS_PER_DAY: i64 = 86_400;
-
-/// Microseconds in one day.
-const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 /// Dispatches one time built-in.
 pub(crate) fn call<'a>(
@@ -80,14 +74,14 @@ fn to_timestamp(value: Datum<'_>) -> Result<Datum<'static>> {
 
 /// `current_date`: UTC calendar day of the statement timestamp.
 fn current_date(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
-  let day_cnt = ctx.now_micro().div_euclid(MICROS_PER_DAY);
+  let day_cnt = ctx.now_micro().div_euclid(MICRO_PER_DAY);
   let day_cnt = i32::try_from(day_cnt).map_err(|_| Error::NumericOutOfRange("date"))?;
   Ok(Datum::Date(day_cnt))
 }
 
 /// `current_time`/`localtime`: wall-clock time of the statement timestamp.
 fn current_time(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
-  Ok(Datum::Time(ctx.now_micro().rem_euclid(MICROS_PER_DAY)))
+  Ok(Datum::Time(ctx.now_micro().rem_euclid(MICRO_PER_DAY)))
 }
 
 /// Unit accepted by `date_trunc`.
@@ -325,10 +319,10 @@ fn age<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
       as_timestamp(second(arg_li, 1)?)?,
     )
   } else {
-    let today_day = ctx.now_micro().div_euclid(MICROS_PER_DAY);
+    let today_day = ctx.now_micro().div_euclid(MICRO_PER_DAY);
     let today = Timestamp::from_microsecond(
       today_day
-        .checked_mul(MICROS_PER_DAY)
+        .checked_mul(MICRO_PER_DAY)
         .ok_or(Error::NumericOutOfRange("date"))?,
     )?;
     (today, as_timestamp(first(arg_li)?)?)
@@ -336,8 +330,8 @@ fn age<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let total = left.as_second().saturating_sub(right.as_second());
   let sign = if total < 0 { "-" } else { "" };
   let absolute = total.unsigned_abs();
-  let day = absolute / SECS_PER_DAY as u64;
-  let remainder = absolute % SECS_PER_DAY as u64;
+  let day = absolute / SEC_PER_DAY as u64;
+  let remainder = absolute % SEC_PER_DAY as u64;
   let hour = remainder / 3_600;
   let minute = remainder % 3_600 / 60;
   let second = remainder % 60;
@@ -444,7 +438,7 @@ fn date_bin<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
     ));
   }
   let stride_micro =
-    i128::from(stride.day) * SECS_PER_DAY as i128 * 1_000_000 + i128::from(stride.micro);
+    i128::from(stride.day) * SEC_PER_DAY as i128 * 1_000_000 + i128::from(stride.micro);
   if stride_micro <= 0 {
     return Err(Error::InvalidArgument("date_bin stride must be positive"));
   }
@@ -479,7 +473,7 @@ fn as_timestamp(datum: Datum<'_>) -> Result<Timestamp> {
     Datum::Timestamp(value) => Ok(value),
     Datum::Date(day_cnt) => {
       let micro_us = i64::from(day_cnt)
-        .checked_mul(SECS_PER_DAY * 1_000_000)
+        .checked_mul(SEC_PER_DAY * 1_000_000)
         .ok_or(Error::NumericOutOfRange("timestamp"))?;
       Timestamp::from_microsecond(micro_us).map_err(|_| Error::NumericOutOfRange("timestamp"))
     }

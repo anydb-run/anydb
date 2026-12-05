@@ -27,9 +27,6 @@ pub(crate) fn cast_value<'a>(
   if value.is_null() {
     return Ok(Datum::Null);
   }
-  if matches!(to, SqlType::Bit | SqlType::VarBit) {
-    return cast_to_bit(value, to, ctx);
-  }
   let from = value.sql_type().ok_or(Error::InvalidCast {
     from: "null",
     to: to.name(),
@@ -37,11 +34,16 @@ pub(crate) fn cast_value<'a>(
   if from == to {
     return Ok(value);
   }
+  // Validate the source/target pair before the bit renderer runs, so a float,
+  // boolean or date cannot be turned into a bit mask behind the matrix.
   if !cast_kind(from, to).allows(CastContext::Explicit) {
     return Err(Error::InvalidCast {
       from: from.name(),
       to: to.name(),
     });
+  }
+  if matches!(to, SqlType::Bit | SqlType::VarBit) {
+    return cast_to_bit(value, to, ctx);
   }
   if to.is_array() {
     return cast_to_array(value, to, ctx);

@@ -152,7 +152,7 @@ pub(crate) fn call<'a>(
     FuncId::UuidV4 | FuncId::GenRandomUuid => Ok(Datum::Uuid(Uuid::new_v4())),
     FuncId::UuidV7 => Ok(Datum::Uuid(Uuid::now_v7())),
     FuncId::Crc32 => {
-      let value = crc32fast::hash(as_text(arg(arg_li, 0, id)?)?.as_bytes());
+      let value = anydb_base::crc32(as_text(arg(arg_li, 0, id)?)?.as_bytes());
       Ok(Datum::Int4(value as i32))
     }
     FuncId::Abs

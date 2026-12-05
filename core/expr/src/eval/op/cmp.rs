@@ -82,8 +82,8 @@ pub(crate) fn compare_datum(left: Datum<'_>, right: Datum<'_>) -> Result<Orderin
 /// Total order of one interval, using PostgreSQL's 30-day month and 24-hour
 /// day convention.
 pub(crate) fn interval_key(interval: &SqlInterval) -> i128 {
-  i128::from(interval.month) * 30 * i128::from(MICROS_PER_DAY)
-    + i128::from(interval.day) * i128::from(MICROS_PER_DAY)
+  i128::from(interval.month) * 30 * i128::from(MICRO_PER_DAY)
+    + i128::from(interval.day) * i128::from(MICRO_PER_DAY)
     + i128::from(interval.micro)
 }
 

@@ -1,7 +1,9 @@
 //! Dialect expression policy: empty string, concatenation, division and overflow.
 
-use anydb_base::{Datum, OwnedDatum};
-use anydb_expr::{BinaryOp, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_row};
+use anydb_base::{Datum, OwnedDatum, SqlType};
+use anydb_expr::{
+  BinaryOp, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, cast_datum, eval_row,
+};
 
 fn eval_with(node_li: &[ExprNode], root: ExprId, policy: EvalPolicy) -> Result<OwnedDatum, Error> {
   let ir = ExprIr::from_node_li(node_li);
@@ -71,6 +73,36 @@ fn mariadb_division_by_zero_yields_null_and_saturates_overflow() {
   let sub = arithmetic(BinaryOp::Sub, ExprNode::Int1(-128), ExprNode::Int1(1));
   let value = eval_with(&sub, ExprId(2), EvalPolicy::MARIADB).unwrap();
   assert_eq!(value, OwnedDatum::Int1(-128));
+}
+
+#[test]
+fn mariadb_float_modulo_still_reports_missing_operator() {
+  // `%` has no floating overload, so the NULL-on-division-by-zero policy must
+  // not hide the binder's `42883` diagnostic.
+  let modulo = arithmetic(BinaryOp::Mod, ExprNode::Float8(1.0), ExprNode::Float8(0.0));
+  assert!(matches!(
+    eval_with(&modulo, ExprId(2), EvalPolicy::MARIADB),
+    Err(Error::MissingOperator { .. })
+  ));
+  assert!(matches!(
+    eval_with(&modulo, ExprId(2), EvalPolicy::PG),
+    Err(Error::MissingOperator { .. })
+  ));
+}
+
+#[test]
+fn cast_datum_normalizes_empty_text_under_oracle_policy() {
+  let ctx = EvalCtx::new(&[], &[]).with_policy(EvalPolicy::ORACLE);
+  // An empty input is NULL before the cast, so parsing never sees `""`.
+  assert!(
+    cast_datum(Datum::Text(""), SqlType::Int4, &ctx)
+      .expect("empty text stays NULL")
+      .is_null()
+  );
+  assert_eq!(
+    cast_datum(Datum::Text("12"), SqlType::Int4, &ctx).expect("non-empty text parses"),
+    Datum::Int4(12)
+  );
 }
 
 #[test]
