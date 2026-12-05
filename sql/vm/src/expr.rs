@@ -2,6 +2,7 @@ use core::cmp::Ordering;
 
 use anydb_base::{OwnedDatum, PgNumeric};
 use anydb_sql_dialect::{DivByZeroMode, OverflowMode, SqlDialect};
+use hipstr::LocalHipStr;
 
 use crate::{Error, Result, scope::VarScope};
 
@@ -144,7 +145,7 @@ impl RoutineExpr {
       Self::Variable(name) => scope
         .lookup(name)
         .cloned()
-        .ok_or_else(|| Error::UndefinedVar(hipstr::LocalHipStr::from(name.clone()))),
+        .ok_or_else(|| Error::UndefinedVar(LocalHipStr::from(name.clone()))),
       Self::Negate(value) => negate(&value.eval_with(scope, policy, next)?, policy),
       Self::Not(value) => match value.eval_with(scope, policy, next)? {
         OwnedDatum::Bool(flag) => Ok(OwnedDatum::Bool(!flag)),

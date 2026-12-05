@@ -4,8 +4,8 @@ use std::{error, slice::from_ref};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{
-  FlushedKeySet, GcState, LocalRegionCache, MockCluster, MockTxn, RESOLVED_LOCK_CACHE_CAP,
-  ReadMode, ResolveOutcome, ResolvedLockCache, ResolvedWatermark, TxnCfg, TxnMode,
+  FlushedKeySet, GcPd, GcState, LocalRegionCache, MockCluster, MockTxn, RESOLVED_LOCK_CACHE_CAP,
+  ReadMode, RegionMeta, ResolveOutcome, ResolvedLockCache, ResolvedWatermark, TxnCfg, TxnMode,
 };
 use anydb_kv_proto::metapb;
 use anydb_tuple::encode_i64;
@@ -35,7 +35,7 @@ fn region(id: u64, start: &[u8], end: &[u8], version: u64) -> anydb_kv::RegionMe
     is_in_flashback: false,
     flashback_start_ts: 0,
   };
-  anydb_kv::RegionMeta::from_pd(&region, None)
+  RegionMeta::from_pd(&region, None)
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn mock_runtime_is_usable_for_gc_state() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let state: GcState = anydb_kv::GcPd::get_gc_state(&cluster, 1).await?;
+    let state: GcState = GcPd::get_gc_state(&cluster, 1).await?;
     assert_eq!(state.txn_safe_point, 0);
     assert!(state.barrier_li.is_empty());
     Ok::<(), anydb_kv::KvError>(())

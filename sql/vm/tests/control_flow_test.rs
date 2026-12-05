@@ -8,7 +8,7 @@ use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
   ArithOp, CompareOp, Diagnostic, Error, ExceptionHandler, ExceptionWhen, ForStmt, HandlerKind,
   IfBranch, LogicalOp, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi,
-  RoutineStmt, RoutineVm, SqlClass,
+  RoutineStmt, RoutineVm, SqlClass, SqlState,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -386,7 +386,7 @@ fn unhandled_and_other_condition_dispatch_by_sqlstate() {
     ))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
-      when: ExceptionWhen::SqlState(anydb_sql_vm::SqlState::new("22012")),
+      when: ExceptionWhen::SqlState(SqlState::new("22012")),
       body: Box::new(block(vec![exec("caught")])),
     }],
   };
@@ -417,7 +417,7 @@ fn catch_all_refuses_fatal_cancellation_and_empty_class_is_not_a_wildcard() {
     block_on(vm.run(&cancelled)),
     Err(Error::Raised(_))
   ));
-  assert!(!ExceptionWhen::Class(SqlClass::new("")).matches(anydb_sql_vm::SqlState::new("22012")));
+  assert!(!ExceptionWhen::Class(SqlClass::new("")).matches(SqlState::new("22012")));
 }
 
 #[test]
