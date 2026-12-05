@@ -1,4 +1,4 @@
-//! `FORMAT_V6` fixed-body and `FORMAT_V7` optional dialect TLV round-trips.
+//! Canonical single-format body and optional dialect TLV round-trips.
 
 use anydb_base::{
   ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
@@ -7,6 +7,9 @@ use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, MariaDbTableExt, OBJ_HEADER_LEN, OracleTableExt, PgTableExt,
   ReplicaIdentity, Result, TableExt, TableExtList, TableMeta,
 };
+
+/// The one canonical body layout byte.
+const FORMAT: u8 = 1;
 
 type TestResult = Result<()>;
 
@@ -57,12 +60,11 @@ fn all_ext() -> TableExtList {
 }
 
 #[test]
-fn format_v6_round_trips_the_fixed_body() -> TestResult {
+fn canonical_body_round_trips_without_a_trailer() -> TestResult {
   let meta = table_meta();
   let raw = meta.encode_with_ext(21, &TableExtList::default())?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 6);
+  assert_eq!(raw[OBJ_HEADER_LEN], FORMAT);
   assert_eq!(TableMeta::decode(&raw)?, meta);
-
   let (decoded, ext_li) = TableMeta::decode_with_ext(&raw)?;
   assert_eq!(decoded, meta);
   assert!(ext_li.is_empty());
@@ -70,64 +72,48 @@ fn format_v6_round_trips_the_fixed_body() -> TestResult {
 }
 
 #[test]
-fn format_v5_default_value_stays_readable() -> TestResult {
+fn plain_encoder_and_empty_extension_agree() -> TestResult {
   let meta = table_meta();
-  let raw = meta.encode(21)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 5);
-  assert_eq!(TableMeta::decode(&raw)?, meta);
+  assert_eq!(
+    meta.encode(21)?,
+    meta.encode_with_ext(21, &TableExtList::default())?
+  );
   Ok(())
 }
 
 #[test]
-fn format_v7_round_trips_every_dialect_extension() -> TestResult {
+fn dialect_extensions_round_trip_losslessly() -> TestResult {
   let meta = table_meta();
   let ext_li = all_ext();
   let raw = meta.encode_with_ext(21, &ext_li)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 7);
-
   let (decoded, decoded_ext) = TableMeta::decode_with_ext(&raw)?;
   assert_eq!(decoded, meta);
   assert_eq!(decoded_ext, ext_li);
   assert_eq!(decoded_ext.pg().map(|ext| ext.toast_rel_id), Some(42));
   assert_eq!(decoded_ext.maria_db().map(|ext| ext.row_format), Some(2));
   assert_eq!(decoded_ext.oracle().map(|ext| ext.parallel_degree), Some(8));
-
   // The plain decoder ignores the trailer but still materializes the table.
   assert_eq!(TableMeta::decode(&raw)?, meta);
   Ok(())
 }
 
 #[test]
-fn extension_trailer_never_widens_the_fixed_mode_a_b_header() -> TestResult {
+fn extension_trailer_never_widens_the_fixed_body() -> TestResult {
   let meta = table_meta();
-  let v5 = meta.encode(21)?;
-  let v6 = meta.encode_with_ext(21, &TableExtList::default())?;
-  assert_eq!(v5.len(), v6.len());
-  assert_eq!(v5[OBJ_HEADER_LEN], 5);
-  assert_eq!(v6[OBJ_HEADER_LEN], 6);
-  // Every byte outside the format byte is identical, including the 16-byte
-  // object header that the CDC invalidation path reads.
-  assert_eq!(v5[..OBJ_HEADER_LEN], v6[..OBJ_HEADER_LEN]);
-  assert_eq!(v5[OBJ_HEADER_LEN + 1..], v6[OBJ_HEADER_LEN + 1..]);
-
-  let v7 = meta.encode_with_ext(21, &all_ext())?;
-  assert_eq!(v7[OBJ_HEADER_LEN], 7);
-  assert!(v7.len() > v6.len());
-  assert_eq!(v7[..OBJ_HEADER_LEN], v6[..OBJ_HEADER_LEN]);
-  assert_eq!(v7[OBJ_HEADER_LEN + 1..v6.len()], v6[OBJ_HEADER_LEN + 1..]);
+  let plain = meta.encode(21)?;
+  let extended = meta.encode_with_ext(21, &all_ext())?;
+  assert!(extended.len() > plain.len());
+  assert_eq!(plain[..], extended[..plain.len()]);
   Ok(())
 }
 
 #[test]
-fn format_v7_skips_an_unknown_tlv_record() -> TestResult {
+fn unknown_tlv_record_is_skipped() -> TestResult {
   let meta = table_meta();
   let mut raw = meta.encode(21)?;
-  raw[OBJ_HEADER_LEN] = 7;
-  // Unknown tag 0x7fff with a three-byte payload must be ignored.
   raw.extend_from_slice(&0x7fff_u16.to_be_bytes());
   raw.extend_from_slice(&3_u32.to_be_bytes());
   raw.extend_from_slice(b"new");
-
   let (decoded, ext_li) = TableMeta::decode_with_ext(&raw)?;
   assert_eq!(decoded, meta);
   assert!(ext_li.is_empty());
@@ -135,10 +121,9 @@ fn format_v7_skips_an_unknown_tlv_record() -> TestResult {
 }
 
 #[test]
-fn format_v7_rejects_a_truncated_tlv_record() -> TestResult {
+fn truncated_tlv_record_is_rejected() -> TestResult {
   let meta = table_meta();
   let mut raw = meta.encode(21)?;
-  raw[OBJ_HEADER_LEN] = 7;
   raw.extend_from_slice(&1_u16.to_be_bytes());
   raw.extend_from_slice(&64_u32.to_be_bytes());
   raw.extend_from_slice(b"short");
@@ -148,11 +133,9 @@ fn format_v7_rejects_a_truncated_tlv_record() -> TestResult {
 }
 
 #[test]
-fn format_v7_rejects_a_known_record_with_a_trailing_byte() -> TestResult {
+fn known_record_with_a_trailing_byte_is_rejected() -> TestResult {
   let meta = table_meta();
   let mut raw = meta.encode(21)?;
-  raw[OBJ_HEADER_LEN] = 7;
-  // A valid PostgreSQL payload is `raw_len || reloptions || toast_relid`.
   let mut payload = Vec::new();
   payload.extend_from_slice(&0_u32.to_be_bytes());
   payload.extend_from_slice(&0_u32.to_be_bytes());
@@ -166,10 +149,10 @@ fn format_v7_rejects_a_known_record_with_a_trailing_byte() -> TestResult {
 }
 
 #[test]
-fn format_v7_rejects_an_unknown_format_byte() -> TestResult {
+fn unknown_format_byte_is_rejected() -> TestResult {
   let meta = table_meta();
   let mut raw = meta.encode(21)?;
-  raw[OBJ_HEADER_LEN] = 8;
+  raw[OBJ_HEADER_LEN] = 9;
   assert!(TableMeta::decode(&raw).is_err());
   Ok(())
 }

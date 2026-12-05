@@ -1512,7 +1512,7 @@ impl Tier2State {
       .collect()
   }
 
-  /// Exports persisted Tier-2 metadata for `SYS_META_EMBED`.
+  /// Exports persisted Tier-2 metadata for the embedded snapshot row.
   pub(crate) fn snapshot(&self) -> Tier2Snapshot {
     let func_src_li = self.func_src_map.borrow().values().cloned().collect();
     let trigger_li = self
@@ -1562,7 +1562,7 @@ impl Tier2State {
     }
   }
 
-  /// Restores persisted Tier-2 metadata after `SYS_META_EMBED` reload.
+  /// Restores persisted Tier-2 metadata after the embedded snapshot row reload.
   ///
   /// `expression_of` classifies a GIN key as raw text (expression index or
   /// plain text column); the flag is derived from the catalog, not persisted.

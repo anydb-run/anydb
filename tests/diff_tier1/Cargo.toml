@@ -24,6 +24,7 @@ anydb_pg_spi.workspace = true
 anydb_sysview.workspace = true
 
 [dev-dependencies]
+anydb_autoid.workspace = true
 anydb_fts.workspace = true
 anydb_srv.workspace = true
 anydb_kv.workspace = true

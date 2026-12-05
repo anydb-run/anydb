@@ -2,8 +2,9 @@
 //!
 //! Every object value starts with the fixed 16-byte [`ObjHeader`], so the CDC
 //! invalidation path can decode an epoch without materializing the descriptor.
-//! The remaining body is versioned and length-delimited; a malformed value is
-//! rejected before any large allocation.
+//! There is exactly one canonical layout: a fixed core body followed by an
+//! optional dialect TLV trailer. A malformed value is rejected before any
+//! large allocation.
 
 use core::str;
 
@@ -27,24 +28,8 @@ use crate::{
   },
 };
 
-/// Original body layout, still accepted on read.
-const FORMAT_V1: u8 = 1;
-/// Layout with the tier trailer and extended identity fields.
-const FORMAT_V2: u8 = 2;
-/// Layout with the tenant/database connection cap and timeout ceilings.
-const FORMAT_V3: u8 = 3;
-/// Table descriptor layout adding constraint OIDs and table RLS/owner metadata.
-const FORMAT_V4: u8 = 4;
-/// Table descriptor layout adding per-key collation and operator class metadata on indexes.
-const FORMAT_V5: u8 = 5;
-/// Table descriptor layout that freezes the fixed body and reserves the
-/// optional dialect TLV trailer.
-const FORMAT_V6: u8 = 6;
-/// Table descriptor layout appending optional dialect TLV records after the
-/// fixed `FORMAT_V6` body.
-const FORMAT_V7: u8 = 7;
-/// Body layout written by non-table metadata encoders.
-const FORMAT: u8 = FORMAT_V3;
+/// Canonical body layout written and read by every encoder.
+const FORMAT: u8 = 1;
 /// Encoded width of the [`TierPolicy`] trailer.
 const TIER_TRAILER_LEN: usize = 26;
 
@@ -56,6 +41,17 @@ const TAG_MARIADB_TABLE_EXT: u16 = 2;
 const TAG_ORACLE_TABLE_EXT: u16 = 3;
 /// TLV tag of an [`EnumOidExt`] record.
 const TAG_ENUM_OID_EXT: u16 = 4;
+
+/// Minimum wire width of one encoded column descriptor.
+const COLUMN_MIN_WIRE: usize = 20;
+/// Minimum wire width of one encoded constraint descriptor.
+const CONSTRAINT_MIN_WIRE: usize = 8;
+/// Minimum wire width of one encoded index descriptor.
+const INDEX_MIN_WIRE: usize = 16;
+/// Minimum wire width of one `(col_id, enum_oid)` entry.
+const ENUM_ENTRY_WIRE: usize = 8;
+/// Minimum wire width of one column identifier.
+const COL_ID_WIRE: usize = 4;
 
 /// Tag of one encoded [`OwnedDatum`].
 mod datum_tag {
@@ -95,10 +91,16 @@ struct Writer {
 }
 
 impl Writer {
-  fn new(header: &[u8]) -> Self {
+  fn with_capacity(cap: usize) -> Self {
     Self {
-      buf: header.to_vec(),
+      buf: Vec::with_capacity(cap),
     }
+  }
+
+  fn new(header: &[u8]) -> Self {
+    let mut buf = Vec::with_capacity(128);
+    buf.extend_from_slice(header);
+    Self { buf }
   }
 
   fn u8(&mut self, value: u8) {
@@ -168,6 +170,10 @@ impl<'a> Reader<'a> {
     Self { data, pos: 0 }
   }
 
+  fn remaining(&self) -> usize {
+    self.data.len().saturating_sub(self.pos)
+  }
+
   fn take(&mut self, len: usize) -> Result<&'a [u8]> {
     let end = self.pos.checked_add(len).ok_or(Error::CorruptValue)?;
     let raw = self.data.get(self.pos..end).ok_or(Error::CorruptValue)?;
@@ -224,13 +230,19 @@ impl<'a> Reader<'a> {
 
   fn raw(&mut self) -> Result<&'a [u8]> {
     let len = self.u32()? as usize;
+    if len > self.remaining() {
+      return Err(Error::CorruptValue);
+    }
     self.take(len)
   }
 
-  fn text(&mut self) -> Result<LocalHipStr<'static>> {
+  fn str_ref(&mut self) -> Result<&'a str> {
     let raw = self.raw()?;
-    let text = str::from_utf8(raw).map_err(|_| Error::CorruptValue)?;
-    Ok(LocalHipStr::from(text))
+    str::from_utf8(raw).map_err(|_| Error::CorruptValue)
+  }
+
+  fn text(&mut self) -> Result<LocalHipStr<'static>> {
+    Ok(LocalHipStr::from(self.str_ref()?))
   }
 
   fn opt_raw(&mut self) -> Result<Option<Vec<u8>>> {
@@ -246,43 +258,34 @@ impl<'a> Reader<'a> {
   }
 }
 
-/// Encodes one table descriptor in the fixed `FORMAT_V5` layout, switching to
-/// `FORMAT_V7` with an enum OID TLV record when any column is enum-typed.
+/// Encodes one table descriptor with no dialect extension.
 pub(crate) fn encode_table_meta(meta: &TableMeta, catalog_epoch: u64) -> Result<Vec<u8>> {
-  let Some(enum_ext) = EnumOidExt::of(meta) else {
-    return encode_table_body(meta, catalog_epoch, FORMAT_V5, None);
-  };
-  let ext_li = TableExtList::new(vec![TableExt::EnumOid(enum_ext)]);
-  encode_table_body(meta, catalog_epoch, FORMAT_V7, Some(&ext_li))
+  let ext_li = EnumOidExt::of(meta)
+    .map(|ext| TableExtList::new(vec![TableExt::EnumOid(ext)]))
+    .unwrap_or_default();
+  encode_table_body(meta, catalog_epoch, &ext_li)
 }
 
-/// Encodes one table descriptor in `FORMAT_V6` when no extension is present,
-/// or `FORMAT_V7` with the optional TLV trailer after the unchanged fixed body.
+/// Encodes one table descriptor together with its dialect extension records.
 pub(crate) fn encode_table_meta_with_ext(
   meta: &TableMeta,
   catalog_epoch: u64,
   ext_li: &TableExtList,
 ) -> Result<Vec<u8>> {
   let enum_ext = EnumOidExt::of(meta);
-  if ext_li.is_empty() && enum_ext.is_none() {
-    return encode_table_body(meta, catalog_epoch, FORMAT_V6, None);
-  }
   let mut merged = ext_li.ext_li.clone();
   merged.retain(|ext| !matches!(ext, TableExt::EnumOid(_)));
   if let Some(enum_ext) = enum_ext {
     merged.push(TableExt::EnumOid(enum_ext));
   }
-  let merged = TableExtList::new(merged);
-  encode_table_body(meta, catalog_epoch, FORMAT_V7, Some(&merged))
+  encode_table_body(meta, catalog_epoch, &TableExtList::new(merged))
 }
 
-/// Encodes the shared table body; only the leading format byte and the
-/// trailing TLV trailer depend on the version.
+/// Encodes the canonical fixed body plus the optional TLV trailer.
 fn encode_table_body(
   meta: &TableMeta,
   catalog_epoch: u64,
-  format: u8,
-  ext_li: Option<&TableExtList>,
+  ext_li: &TableExtList,
 ) -> Result<Vec<u8>> {
   let header = ObjHeader {
     table_version: meta.table_version,
@@ -290,7 +293,7 @@ fn encode_table_body(
   }
   .encode();
   let mut w = Writer::new(&header);
-  w.u8(format);
+  w.u8(FORMAT);
   w.u64(meta.tenant_id.get());
   w.u64(meta.db_id.get());
   w.u64(meta.schema_id.get());
@@ -325,49 +328,53 @@ fn encode_table_body(
   w.u8(u8::from(meta.rls));
   w.u8(u8::from(meta.force_rls));
   w.u64(meta.owner.get());
-  if let Some(ext_li) = ext_li {
+  if !ext_li.is_empty() {
     encode_table_ext_li(&mut w, ext_li)?;
   }
   Ok(w.buf)
 }
 
 /// Appends every optional dialect extension as one `tag || len || payload`
-/// TLV record. Unknown tags are skipped on read for forward compatibility.
+/// TLV record directly into the destination buffer, back-filling each length.
 fn encode_table_ext_li(w: &mut Writer, ext_li: &TableExtList) -> Result<()> {
   for ext in &ext_li.ext_li {
-    let mut payload = Writer::new(&[]);
     let tag = match ext {
-      TableExt::Pg(pg) => {
-        payload.raw(&pg.reloption_raw)?;
-        payload.u32(pg.toast_rel_id);
-        TAG_PG_TABLE_EXT
-      }
-      TableExt::MariaDb(mdb) => {
-        payload.text(mdb.engine.as_str())?;
-        payload.u8(mdb.row_format);
-        payload.text(mdb.charset.as_str())?;
-        payload.text(mdb.collate.as_str())?;
-        TAG_MARIADB_TABLE_EXT
-      }
-      TableExt::Oracle(oracle) => {
-        payload.text(oracle.tablespace.as_str())?;
-        payload.u64(oracle.pdb_id);
-        payload.u8(u8::from(oracle.compress));
-        payload.u16(oracle.parallel_degree);
-        TAG_ORACLE_TABLE_EXT
-      }
-      TableExt::EnumOid(enum_ext) => {
-        payload.u32(u32::try_from(enum_ext.entry_li.len()).map_err(|_| Error::CorruptValue)?);
-        for (col_id, oid) in &enum_ext.entry_li {
-          payload.u32(col_id.get());
-          payload.u32(*oid);
-        }
-        TAG_ENUM_OID_EXT
-      }
+      TableExt::Pg(_) => TAG_PG_TABLE_EXT,
+      TableExt::MariaDb(_) => TAG_MARIADB_TABLE_EXT,
+      TableExt::Oracle(_) => TAG_ORACLE_TABLE_EXT,
+      TableExt::EnumOid(_) => TAG_ENUM_OID_EXT,
     };
     w.u16(tag);
-    w.u32(u32::try_from(payload.buf.len()).map_err(|_| Error::CorruptValue)?);
-    w.buf.extend_from_slice(&payload.buf);
+    let len_pos = w.buf.len();
+    w.u32(0);
+    let start = w.buf.len();
+    match ext {
+      TableExt::Pg(pg) => {
+        w.raw(&pg.reloption_raw)?;
+        w.u32(pg.toast_rel_id);
+      }
+      TableExt::MariaDb(mdb) => {
+        w.text(mdb.engine.as_str())?;
+        w.u8(mdb.row_format);
+        w.text(mdb.charset.as_str())?;
+        w.text(mdb.collate.as_str())?;
+      }
+      TableExt::Oracle(oracle) => {
+        w.text(oracle.tablespace.as_str())?;
+        w.u64(oracle.pdb_id);
+        w.u8(u8::from(oracle.compress));
+        w.u16(oracle.parallel_degree);
+      }
+      TableExt::EnumOid(enum_ext) => {
+        w.u32(u32::try_from(enum_ext.entry_li.len()).map_err(|_| Error::CorruptValue)?);
+        for (col_id, oid) in &enum_ext.entry_li {
+          w.u32(col_id.get());
+          w.u32(*oid);
+        }
+      }
+    }
+    let len = u32::try_from(w.buf.len() - start).map_err(|_| Error::CorruptValue)?;
+    w.buf[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
   }
   Ok(())
 }
@@ -401,15 +408,15 @@ fn decode_table_ext_li(r: &mut Reader<'_>) -> Result<TableExtList> {
         parallel_degree: payload.u16()?,
       }),
       TAG_ENUM_OID_EXT => {
-        let entry_cnt = bounded_len(payload.u32()?, payload.data.len())?;
-        let mut entry_li = Vec::with_capacity(entry_cnt);
-        for _ in 0..entry_cnt {
+        let entry_n = bounded_len(payload.u32()?, payload.remaining(), ENUM_ENTRY_WIRE)?;
+        let mut entry_li = Vec::with_capacity(entry_n);
+        for _ in 0..entry_n {
           entry_li.push((ColId::new(payload.u32()?), payload.u32()?));
         }
         TableExt::EnumOid(EnumOidExt { entry_li })
       }
-      // Unknown records stay readable so an older core can still decode a
-      // value written by a newer dialect-aware core.
+      // Unknown records stay readable so a newer dialect-aware core can append
+      // records without breaking this decoder.
       _ => continue,
     };
     if !payload.is_empty() {
@@ -469,18 +476,16 @@ pub(crate) fn decode_table_meta(raw: &[u8]) -> Result<TableMeta> {
   Ok(decode_table_meta_inner(raw)?.0)
 }
 
-/// Decodes one table descriptor together with its optional dialect
-/// extensions. `FORMAT_V6` and older values yield an empty extension list.
+/// Decodes one table descriptor together with its optional dialect extensions.
 pub(crate) fn decode_table_meta_ext(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   decode_table_meta_inner(raw)
 }
 
-/// Decodes the fixed body plus the optional `FORMAT_V7` TLV trailer.
+/// Decodes the fixed body plus the optional TLV trailer.
 fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   let header = ObjHeader::decode(raw)?;
   let mut r = Reader::new(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?);
-  let format = r.u8()?;
-  if !(FORMAT_V1..=FORMAT_V7).contains(&format) {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);
@@ -497,47 +502,31 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   };
   let temporary = read_bool(&mut r)?;
   let unlogged = read_bool(&mut r)?;
-  let replica_identity = ReplicaIdentity::from_u8(r.u8()?)?;
+  let replica_identity = ReplicaIdentity::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   let relallfrozen = r.i64()?;
-  let column_n = bounded_len(r.u32()?, r.data.len())?;
+  let column_n = bounded_len(r.u32()?, r.remaining(), COLUMN_MIN_WIRE)?;
   let mut column_li = Vec::with_capacity(column_n);
   for _ in 0..column_n {
     column_li.push(decode_column(&mut r)?);
   }
-  let constraint_n = bounded_len(r.u32()?, r.data.len())?;
+  let constraint_n = bounded_len(r.u32()?, r.remaining(), CONSTRAINT_MIN_WIRE)?;
   let mut constraint_li = Vec::with_capacity(constraint_n);
   for _ in 0..constraint_n {
-    constraint_li.push(decode_constraint(&mut r, format)?);
+    constraint_li.push(decode_constraint(&mut r)?);
   }
-  let index_n = bounded_len(r.u32()?, r.data.len())?;
+  let index_n = bounded_len(r.u32()?, r.remaining(), INDEX_MIN_WIRE)?;
   let mut index_li = Vec::with_capacity(index_n);
   for _ in 0..index_n {
-    index_li.push(decode_index(&mut r, format)?);
+    index_li.push(decode_index(&mut r)?);
   }
-  let tier_policy = if format >= FORMAT_V2 {
-    if r.data.len().saturating_sub(r.pos) < TIER_TRAILER_LEN {
-      return Err(Error::CorruptValue);
-    }
-    decode_tier(&mut r)?
-  } else {
-    TierPolicy::HOT_ONLY
-  };
-  let (rls, force_rls, owner) = if format >= FORMAT_V4 {
-    (
-      read_bool(&mut r)?,
-      read_bool(&mut r)?,
-      RoleId::new(r.u64()?),
-    )
-  } else {
-    (false, false, RoleId::new(0))
-  };
-  let ext_li = if format >= FORMAT_V7 {
-    decode_table_ext_li(&mut r)?
-  } else if !r.is_empty() {
+  if r.remaining() < TIER_TRAILER_LEN {
     return Err(Error::CorruptValue);
-  } else {
-    TableExtList::default()
-  };
+  }
+  let tier_policy = decode_tier(&mut r)?;
+  let rls = read_bool(&mut r)?;
+  let force_rls = read_bool(&mut r)?;
+  let owner = RoleId::new(r.u64()?);
+  let ext_li = decode_table_ext_li(&mut r)?;
   if let Some(enum_ext) = ext_li.enum_oid() {
     for (col_id, oid) in &enum_ext.entry_li {
       if let Some(column) = column_li.iter_mut().find(|column| column.col_id == *col_id) {
@@ -573,7 +562,14 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
 fn encode_column(w: &mut Writer, column: &ColumnMeta) -> Result<()> {
   w.u32(column.col_id.get());
   w.text(column.name.as_str())?;
-  w.u32(column.wire_oid().0);
+  w.u32(column.pg_type.oid().0);
+  match column.elem_type {
+    Some(elem) => {
+      w.u8(1);
+      w.u32(elem.oid().0);
+    }
+    None => w.u8(0),
+  }
   w.i32(column.typmod);
   w.u8(u8::from(column.not_null));
   match &column.default_val {
@@ -591,10 +587,11 @@ fn encode_column(w: &mut Writer, column: &ColumnMeta) -> Result<()> {
 fn decode_column(r: &mut Reader<'_>) -> Result<ColumnMeta> {
   let col_id = ColId::new(r.u32()?);
   let name = r.text()?;
-  let oid = Oid::new(r.u32()?);
-  let (pg_type, elem_type) = match SqlType::element_type(oid) {
-    Some(elem) => (SqlType::AnyArray, Some(elem)),
-    None => (SqlType::from_oid(oid).ok_or(Error::CorruptValue)?, None),
+  let pg_type = SqlType::from_oid(Oid::new(r.u32()?)).ok_or(Error::CorruptValue)?;
+  let elem_type = match r.u8()? {
+    0 => None,
+    1 => Some(SqlType::from_oid(Oid::new(r.u32()?)).ok_or(Error::CorruptValue)?),
+    _ => return Err(Error::CorruptValue),
   };
   let typmod = r.i32()?;
   let not_null = read_bool(r)?;
@@ -603,7 +600,7 @@ fn decode_column(r: &mut Reader<'_>) -> Result<ColumnMeta> {
     1 => Some(decode_datum(r)?),
     _ => return Err(Error::CorruptValue),
   };
-  let attgenerated = GeneratedKind::from_u8(r.u8()?)?;
+  let attgenerated = GeneratedKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   let dropped = read_bool(r)?;
   Ok(ColumnMeta {
     col_id,
@@ -632,13 +629,13 @@ fn encode_constraint(w: &mut Writer, constraint: &ConstraintMeta) -> Result<()> 
   w.opt_raw(constraint.expr_raw.as_deref())
 }
 
-fn decode_constraint(r: &mut Reader<'_>, format: u8) -> Result<ConstraintMeta> {
+fn decode_constraint(r: &mut Reader<'_>) -> Result<ConstraintMeta> {
   let name = r.text()?;
-  let pg_oid = if format >= FORMAT_V4 { r.u32()? } else { 0 };
-  let kind = ConstraintKind::from_u8(r.u8()?)?;
+  let pg_oid = r.u32()?;
+  let kind = ConstraintKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   let conenforced = read_bool(r)?;
   let conperiod = read_bool(r)?;
-  let column_n = bounded_len(r.u32()?, r.data.len())?;
+  let column_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
   let mut col_li = Vec::with_capacity(column_n);
   for _ in 0..column_n {
     col_li.push(ColId::new(r.u32()?));
@@ -680,28 +677,23 @@ fn encode_index(w: &mut Writer, index: &IndexMeta) -> Result<()> {
   Ok(())
 }
 
-fn decode_index(r: &mut Reader<'_>, format: u8) -> Result<IndexMeta> {
+fn decode_index(r: &mut Reader<'_>) -> Result<IndexMeta> {
   let index_id = IndexId::new(r.u64()?);
   let name = r.text()?;
   let pg_oid = r.u32()?;
-  let key_n = bounded_len(r.u32()?, r.data.len())?;
+  let key_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
   let mut key_col_li = Vec::with_capacity(key_n);
   for _ in 0..key_n {
     key_col_li.push(ColId::new(r.u32()?));
   }
-  let key_attr_li = if format >= FORMAT_V5 {
-    let attr_n = bounded_len(r.u32()?, r.data.len())?;
-    let mut li = Vec::with_capacity(attr_n);
-    for _ in 0..attr_n {
-      let collation = r.text()?;
-      let opclass = r.text()?;
-      li.push(IndexKeyAttr { collation, opclass });
-    }
-    li
-  } else {
-    Vec::new()
-  };
-  let include_n = bounded_len(r.u32()?, r.data.len())?;
+  let attr_n = bounded_len(r.u32()?, r.remaining(), 8)?;
+  let mut key_attr_li = Vec::with_capacity(attr_n);
+  for _ in 0..attr_n {
+    let collation = r.text()?;
+    let opclass = r.text()?;
+    key_attr_li.push(IndexKeyAttr { collation, opclass });
+  }
+  let include_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
   let mut include_col_li = Vec::with_capacity(include_n);
   for _ in 0..include_n {
     include_col_li.push(ColId::new(r.u32()?));
@@ -710,7 +702,7 @@ fn decode_index(r: &mut Reader<'_>, format: u8) -> Result<IndexMeta> {
   let nulls_not_distinct = read_bool(r)?;
   let expr_raw = r.opt_raw()?;
   let pred_raw = r.opt_raw()?;
-  let state = IndexState::from_u8(r.u8()?)?;
+  let state = IndexState::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   Ok(IndexMeta {
     index_id,
     name,
@@ -853,14 +845,18 @@ fn decode_datum(r: &mut Reader<'_>) -> Result<OwnedDatum> {
     datum_tag::BOOL => OwnedDatum::Bool(read_bool(r)?),
     datum_tag::INT1 => OwnedDatum::Int1(r.u8()? as i8),
     datum_tag::UINT1 => OwnedDatum::Uint1(r.u8()?),
-    datum_tag::INT2 => OwnedDatum::Int2(r.i32()? as i16),
-    datum_tag::UINT2 => OwnedDatum::Uint2(r.u32()? as u16),
+    datum_tag::INT2 => OwnedDatum::Int2(i16::try_from(r.i32()?).map_err(|_| Error::CorruptValue)?),
+    datum_tag::UINT2 => {
+      OwnedDatum::Uint2(u16::try_from(r.u32()?).map_err(|_| Error::CorruptValue)?)
+    }
     datum_tag::INT4 => OwnedDatum::Int4(r.i32()?),
     datum_tag::UINT4 => OwnedDatum::Uint4(r.u32()?),
     datum_tag::INT8 => OwnedDatum::Int8(r.i64()?),
     datum_tag::UINT8 => OwnedDatum::Uint8(r.u64()?),
     datum_tag::INT128 => OwnedDatum::Int128(r.i128()?),
-    datum_tag::UINT128 => OwnedDatum::Uint128(r.i128()? as u128),
+    datum_tag::UINT128 => {
+      OwnedDatum::Uint128(u128::try_from(r.i128()?).map_err(|_| Error::CorruptValue)?)
+    }
     datum_tag::FLOAT4 => OwnedDatum::Float4(r.f32()?),
     datum_tag::FLOAT8 => OwnedDatum::Float8(f64::from_bits(r.u64()?)),
     datum_tag::TEXT => OwnedDatum::Text(r.text()?),
@@ -885,7 +881,7 @@ fn decode_datum(r: &mut Reader<'_>) -> Result<OwnedDatum> {
     }),
     datum_tag::VECTOR => {
       let dim = r.u32()? as usize;
-      if dim > r.data.len() / 4 {
+      if dim > r.remaining() / 4 {
         return Err(Error::CorruptValue);
       }
       let mut value = Vec::with_capacity(dim);
@@ -896,24 +892,16 @@ fn decode_datum(r: &mut Reader<'_>) -> Result<OwnedDatum> {
     }
     datum_tag::OID => OwnedDatum::Oid(r.u32()?),
     datum_tag::JSONB => OwnedDatum::Jsonb(LocalHipByt::from(r.raw()?)),
-    datum_tag::INET => {
-      let text = r.text()?;
-      OwnedDatum::Inet(
-        text
-          .as_str()
-          .parse::<IpNet>()
-          .map_err(|_| Error::CorruptValue)?,
-      )
-    }
-    datum_tag::NUMERIC => {
-      let text = r.text()?;
-      OwnedDatum::Numeric(
-        text
-          .as_str()
-          .parse::<PgNumeric>()
-          .map_err(|_| Error::CorruptValue)?,
-      )
-    }
+    datum_tag::INET => OwnedDatum::Inet(
+      r.str_ref()?
+        .parse::<IpNet>()
+        .map_err(|_| Error::CorruptValue)?,
+    ),
+    datum_tag::NUMERIC => OwnedDatum::Numeric(
+      r.str_ref()?
+        .parse::<PgNumeric>()
+        .map_err(|_| Error::CorruptValue)?,
+    ),
     datum_tag::ARRAY => OwnedDatum::Array(
       PgArray::from_raw_bytes(LocalHipByt::from(r.raw()?)).ok_or(Error::CorruptValue)?,
     ),
@@ -923,12 +911,12 @@ fn decode_datum(r: &mut Reader<'_>) -> Result<OwnedDatum> {
 
 /// Encodes one database descriptor.
 pub(crate) fn encode_database(meta: &DatabaseMeta) -> Result<Vec<u8>> {
-  let mut w = Writer::new(&[]);
+  let mut w = Writer::with_capacity(192);
   w.u8(FORMAT);
   w.u32(meta.pg_oid);
   w.text(meta.name.as_str())?;
   w.text(meta.datlocale.as_str())?;
-  w.u8(meta.datlocprovider as u8);
+  w.u8(u8::try_from(u32::from(meta.datlocprovider)).map_err(|_| Error::CorruptValue)?);
   w.i32(meta.encoding);
   w.text(meta.collate.as_str())?;
   w.text(meta.ctype.as_str())?;
@@ -942,8 +930,7 @@ pub(crate) fn encode_database(meta: &DatabaseMeta) -> Result<Vec<u8>> {
 /// Decodes one database descriptor.
 pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
   let mut r = Reader::new(raw);
-  let format = r.u8()?;
-  if !(FORMAT_V1..=FORMAT_V3).contains(&format) {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
   let pg_oid = r.u32()?;
@@ -953,16 +940,10 @@ pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
   let encoding = r.i32()?;
   let collate = r.text()?;
   let ctype = r.text()?;
-  let (db_id, owner_role_id) = if format >= FORMAT_V2 {
-    (DatabaseId::new(r.u64()?), RoleId::new(r.u64()?))
-  } else {
-    (DatabaseId::new(0), RoleId::new(0))
-  };
-  let (timeout_ceiling, max_conn) = if format >= FORMAT_V3 {
-    (decode_ceiling(&mut r)?, r.u32()?)
-  } else {
-    (TimeoutCeiling::default(), 0)
-  };
+  let db_id = DatabaseId::new(r.u64()?);
+  let owner_role_id = RoleId::new(r.u64()?);
+  let timeout_ceiling = decode_ceiling(&mut r)?;
+  let max_conn = r.u32()?;
   if !r.is_empty() {
     return Err(Error::CorruptValue);
   }
@@ -983,7 +964,7 @@ pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
 
 /// Encodes one tenant descriptor.
 pub(crate) fn encode_tenant(meta: &TenantMeta) -> Result<Vec<u8>> {
-  let mut w = Writer::new(&[]);
+  let mut w = Writer::with_capacity(160);
   w.u8(FORMAT);
   w.u64(meta.tenant_id.get());
   w.text(meta.name.as_str())?;
@@ -997,21 +978,15 @@ pub(crate) fn encode_tenant(meta: &TenantMeta) -> Result<Vec<u8>> {
 /// Decodes one tenant descriptor.
 pub(crate) fn decode_tenant(raw: &[u8]) -> Result<TenantMeta> {
   let mut r = Reader::new(raw);
-  let format = r.u8()?;
-  if !(FORMAT_V1..=FORMAT_V3).contains(&format) {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);
   let name = r.text()?;
   let catalog_epoch = r.u64()?;
   let timeout_ceiling = decode_ceiling(&mut r)?;
-  let (require_tls, max_conn) = if format >= FORMAT_V3 {
-    (read_bool(&mut r)?, r.u32()?)
-  } else if format == FORMAT_V2 {
-    (read_bool(&mut r)?, 0)
-  } else {
-    (false, 0)
-  };
+  let require_tls = read_bool(&mut r)?;
+  let max_conn = r.u32()?;
   if !r.is_empty() {
     return Err(Error::CorruptValue);
   }
@@ -1027,7 +1002,7 @@ pub(crate) fn decode_tenant(raw: &[u8]) -> Result<TenantMeta> {
 
 /// Encodes one tenant-scoped role descriptor.
 pub(crate) fn encode_role(meta: &RoleMeta) -> Result<Vec<u8>> {
-  let mut w = Writer::new(&[]);
+  let mut w = Writer::with_capacity(192);
   w.u8(FORMAT);
   w.u64(meta.tenant_id.get());
   w.u64(meta.role_id.get());
@@ -1062,10 +1037,7 @@ pub(crate) fn encode_role(meta: &RoleMeta) -> Result<Vec<u8>> {
 /// Decodes one tenant-scoped role descriptor.
 pub(crate) fn decode_role(raw: &[u8]) -> Result<RoleMeta> {
   let mut r = Reader::new(raw);
-  let format = r.u8()?;
-  // Roles first appear in `FORMAT_V3`; later versions keep the same body until
-  // an explicit migration bumps the decoder together with the encoder.
-  if !(FORMAT_V3..=FORMAT).contains(&format) {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);
@@ -1154,52 +1126,13 @@ fn read_bool(r: &mut Reader<'_>) -> Result<bool> {
   }
 }
 
-/// Rejects a length that cannot fit the remaining bytes.
-fn bounded_len(len: u32, remain: usize) -> Result<usize> {
+/// Rejects an element count that cannot fit the remaining bytes at the
+/// minimum encoded width of one element.
+fn bounded_len(len: u32, remain: usize, min_elem_wire: usize) -> Result<usize> {
   let len = usize::try_from(len).map_err(|_| Error::CorruptValue)?;
-  if len > remain {
+  let min_elem_wire = min_elem_wire.max(1);
+  if len > remain / min_elem_wire {
     return Err(Error::CorruptValue);
   }
   Ok(len)
-}
-
-impl GeneratedKind {
-  /// Decodes a raw discriminant.
-  pub(crate) fn from_u8(raw: u8) -> Result<Self> {
-    match raw {
-      0 => Ok(Self::None),
-      1 => Ok(Self::Stored),
-      2 => Ok(Self::Virtual),
-      _ => Err(Error::CorruptValue),
-    }
-  }
-}
-
-impl ReplicaIdentity {
-  /// Decodes a raw discriminant.
-  pub(crate) fn from_u8(raw: u8) -> Result<Self> {
-    match raw {
-      0 => Ok(Self::Default),
-      1 => Ok(Self::Nothing),
-      2 => Ok(Self::Full),
-      3 => Ok(Self::Index),
-      _ => Err(Error::CorruptValue),
-    }
-  }
-}
-
-impl ConstraintKind {
-  /// Decodes a raw discriminant.
-  pub(crate) fn from_u8(raw: u8) -> Result<Self> {
-    match raw {
-      0 => Ok(Self::Check),
-      1 => Ok(Self::ForeignKey),
-      2 => Ok(Self::PrimaryKey),
-      3 => Ok(Self::Unique),
-      4 => Ok(Self::Trigger),
-      5 => Ok(Self::Exclusion),
-      6 => Ok(Self::NotNull),
-      _ => Err(Error::CorruptValue),
-    }
-  }
 }

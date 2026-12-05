@@ -2,6 +2,7 @@
 
 use core::result;
 
+use anydb_autoid::AutoIdErr;
 use anydb_base::{
   Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_UNDEFINED_TABLE, SqlDiag, TimeoutKind,
 };
@@ -28,6 +29,10 @@ pub enum Error {
   /// Catalog metadata is malformed or missing.
   #[error(transparent)]
   Catalog(#[from] CatalogError),
+
+  /// Global identifier allocation failed.
+  #[error(transparent)]
+  AutoId(#[from] AutoIdErr),
 
   /// A Row v2 or key payload is malformed.
   #[error(transparent)]
@@ -75,6 +80,7 @@ impl Error {
       Self::Kv(KvError::Deadlock) => SQLSTATE_DEADLOCK_DETECTED,
       Self::Kv(_) => "58000",
       Self::Catalog(err) => err.sqlstate(),
+      Self::AutoId(err) => err.sqlstate(),
       Self::Tuple(_) | Self::InvalidJob(_) => "XX000",
       Self::Base(err) => err.sqlstate(),
       Self::TableNotFound(_) => SQLSTATE_UNDEFINED_TABLE,
@@ -88,6 +94,7 @@ impl Error {
     match self {
       Self::Store(error) => error.to_diag(),
       Self::Catalog(error) => error.to_diag(),
+      Self::AutoId(error) => SqlDiag::new(error.sqlstate(), error.to_string()),
       Self::Base(error) => error.to_diag(),
       _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }

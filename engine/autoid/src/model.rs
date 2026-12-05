@@ -1,4 +1,4 @@
-//! Configuration, cache key and identifier type of the auto-increment layer.
+//! Configuration, cache key and identifier domains of the auto-increment layer.
 
 use crate::error::{AutoIdErr, Result};
 
@@ -63,9 +63,9 @@ impl AutoIdCfg {
         reason: "max_step must not be below min_step",
       });
     }
-    if self.max_step > i64::MAX as u64 || self.max_step_i32 > i64::MAX as u64 {
+    if self.max_step > i64::MAX as u64 || self.max_step_i32 > i32::MAX as u64 {
       return Err(AutoIdErr::Config {
-        reason: "max_step must fit a signed identifier",
+        reason: "max_step must fit its identifier width",
       });
     }
     Ok(())
@@ -79,7 +79,7 @@ pub struct AutoIdKey {
   pub tenant_id: u64,
   /// Database owning the sequence.
   pub db_id: u64,
-  /// Sequence identifier, such as `table_id` combined with a column number.
+  /// Sequence identifier, such as the identifier domain tag.
   pub seq_id: u64,
 }
 
@@ -96,21 +96,106 @@ impl AutoIdKey {
 }
 
 /// Value domain of one auto-increment sequence.
+///
+/// The first three variants are SQL `SERIAL` domains; the remaining variants
+/// are the cluster-global identifier domains that were previously served by the
+/// deleted legacy sharded allocator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AutoIdKind {
+  /// `SMALLSERIAL` / `INT2` sequence.
+  Int2,
   /// `SERIAL` / `INT4` sequence.
   Int4,
   /// `BIGSERIAL` / `INT8` sequence.
   Int8,
+  /// Per-database user OID.
+  Oid,
+  /// Dedicated physical table id.
+  PhysTable,
+  /// Tenant id.
+  Tenant,
+  /// Database id.
+  Database,
+  /// Schema id.
+  Schema,
+  /// Logical table id.
+  Table,
+  /// Mode A isolation scope.
+  Scope,
+  /// Logical view id.
+  View,
+  /// Sequence object id.
+  Sequence,
+  /// Synthetic row handle.
+  RowId,
+  /// GIN document number.
+  GinDoc,
+  /// Durable GC task id.
+  GcTask,
+  /// DDL job id.
+  DdlJob,
 }
 
 impl AutoIdKind {
+  /// Stable key component; every domain owns an independent watermark row.
+  #[inline]
+  pub const fn tag(self) -> u8 {
+    match self {
+      Self::Int2 => 0,
+      Self::Int4 => 1,
+      Self::Int8 => 2,
+      Self::Oid => 3,
+      Self::PhysTable => 4,
+      Self::Tenant => 5,
+      Self::Database => 6,
+      Self::Schema => 7,
+      Self::Table => 8,
+      Self::Scope => 9,
+      Self::View => 10,
+      Self::Sequence => 11,
+      Self::RowId => 12,
+      Self::GinDoc => 13,
+      Self::GcTask => 14,
+      Self::DdlJob => 15,
+    }
+  }
+
+  /// Smallest identifier this domain hands out.
+  #[inline]
+  pub const fn first_val(self) -> i64 {
+    match self {
+      Self::Oid => anydb_catalog::FIRST_USER_OID as i64,
+      Self::PhysTable => anydb_catalog::FIRST_USER_PHYS_TABLE_ID,
+      _ => 1,
+    }
+  }
+
   /// Largest identifier this type can represent.
   #[inline]
   pub const fn max_val(self) -> i64 {
     match self {
+      Self::Int2 => i16::MAX as i64,
       Self::Int4 => i32::MAX as i64,
-      Self::Int8 => i64::MAX,
+      Self::Oid => u32::MAX as i64,
+      Self::Int8
+      | Self::PhysTable
+      | Self::Tenant
+      | Self::Database
+      | Self::Schema
+      | Self::Table
+      | Self::Scope
+      | Self::View
+      | Self::Sequence
+      | Self::RowId
+      | Self::GinDoc
+      | Self::GcTask
+      | Self::DdlJob => i64::MAX,
     }
+  }
+
+  /// Whether this domain is capped by the 32-bit adaptive step ceiling.
+  #[inline]
+  pub const fn is_32bit(self) -> bool {
+    matches!(self, Self::Int2 | Self::Int4 | Self::Oid)
   }
 }

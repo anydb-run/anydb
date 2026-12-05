@@ -42,7 +42,7 @@ use ihash::{HashMap, hash64};
 
 use crate::{
   config::{AnyDbConfig, GrpcCompression},
-  embed_meta::EmbedMetaImage,
+  embed_meta::{EmbedMetaImage, embed_snapshot_key},
   error::{Error, Result},
   metrics::RuntimeMetrics,
   plugin_host::EmbedPluginHost,
@@ -911,7 +911,7 @@ impl CatalogDirectory {
     self.tenant_by_name.len()
   }
 
-  /// Exports every directory collection for `SYS_META_EMBED` serialization.
+  /// Exports every directory collection for the embedded snapshot row serialization.
   pub(crate) fn export_all(&self) -> DirExport {
     let tenant_li = self
       .tenant_by_name
@@ -974,7 +974,7 @@ impl CatalogDirectory {
     }
   }
 
-  /// Replaces the entire directory from a decoded `SYS_META_EMBED` snapshot.
+  /// Replaces the entire directory from a decoded the embedded snapshot row.
   pub(crate) fn restore_from_image(&mut self, img: &EmbedMetaImage) {
     self.tenant_by_name.clear();
     self.tenant_name.clear();
@@ -1101,7 +1101,7 @@ pub struct EngineCtx {
   inv_tx: RefCell<Option<MAsyncTx<mpmc::Ring<CatalogInvalidation>>>>,
   /// Monotonic local catalog epoch bumped on DDL / invalidation.
   catalog_epoch: Cell<u64>,
-  /// Whether this core received an invalidation requiring `SYS_META_EMBED` reload.
+  /// Whether this core received an invalidation requiring the embedded snapshot row reload.
   dir_dirty: Cell<bool>,
   /// Monotonic table sequence so re-created tables never reuse dropped physical ranges.
   next_table_seq: Cell<u64>,
@@ -1165,7 +1165,7 @@ impl EngineCtx {
     let catalog = Rc::new(Catalog::new(mock_backend(&cluster, &keyspace))?);
     let auto_id = AutoIdCache::TiKv(
       BoundedAutoIdCache::new(
-        TiKvAutoIdStore::new(mock_backend(&cluster, &keyspace)),
+        TiKvAutoIdStore::new(Rc::new(mock_backend(&cluster, &keyspace))),
         cfg.autoid,
       )
       .map_err(Error::AutoId)?,
@@ -1262,7 +1262,7 @@ impl EngineCtx {
     let catalog = Rc::new(Catalog::new(KvBackend::TiKv(client.clone()))?);
     let auto_id = AutoIdCache::TiKv(
       BoundedAutoIdCache::new(
-        TiKvAutoIdStore::new(KvBackend::TiKv(client.clone())),
+        TiKvAutoIdStore::new(Rc::new(KvBackend::TiKv(client.clone()))),
         cfg.autoid,
       )
       .map_err(Error::AutoId)?,
@@ -1323,7 +1323,7 @@ impl EngineCtx {
       catalog: Rc::new(Catalog::new(mock_backend(&self.cluster, &self.keyspace))?),
       auto_id: AutoIdCache::TiKv(
         BoundedAutoIdCache::new(
-          TiKvAutoIdStore::new(mock_backend(&self.cluster, &self.keyspace)),
+          TiKvAutoIdStore::new(Rc::new(mock_backend(&self.cluster, &self.keyspace))),
           cfg.autoid,
         )
         .map_err(Error::AutoId)?,
@@ -1438,7 +1438,7 @@ impl EngineCtx {
     next
   }
 
-  /// Persists the embedded directory and Tier-2 definitions into `SYS_META_EMBED`.
+  /// Persists the embedded directory and Tier-2 definitions into the embedded snapshot row.
   ///
   /// # Errors
   ///
@@ -1459,17 +1459,20 @@ impl EngineCtx {
       );
       image.encode()?
     };
-    self.catalog.put_embed_meta(&encoded).await?;
+    self
+      .catalog
+      .put_raw(&embed_snapshot_key(), &encoded)
+      .await?;
     Ok(())
   }
 
-  /// Reloads the embedded directory and Tier-2 definitions from `SYS_META_EMBED`.
+  /// Reloads the embedded directory and Tier-2 definitions from the embedded snapshot row.
   ///
   /// # Errors
   ///
   /// Returns catalog read or decode failure.
   pub async fn reload_embed_meta(&self) -> Result<bool> {
-    let Some(raw) = self.catalog.get_embed_meta().await? else {
+    let Some(raw) = self.catalog.get_raw(&embed_snapshot_key()).await? else {
       self.dir_dirty.set(false);
       return Ok(false);
     };
@@ -1818,10 +1821,7 @@ impl EngineCtx {
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
     };
-    self
-      .catalog
-      .register_database(tenant_id, db_id, &meta)
-      .await?;
+    self.catalog.register_database(tenant_id, &meta).await?;
     {
       let mut dir = self.dir.borrow_mut();
       dir.insert_database(tenant_id, name, db_id);

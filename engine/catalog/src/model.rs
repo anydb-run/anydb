@@ -7,8 +7,8 @@
 use core::fmt;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, Oid, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId, SqlType,
-  TableId, TenantId, TierPolicy, TimeoutCeiling,
+  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, Oid, OwnedDatum, RoleId, RoleScope, SchemaId,
+  ScopeId, SqlType, TableId, TenantId, TierPolicy, TimeoutCeiling,
 };
 use hipstr::LocalHipStr;
 
@@ -21,7 +21,7 @@ use crate::{
 pub const OBJ_HEADER_LEN: usize = 16;
 
 /// How a generated column is materialized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::FromRepr)]
 #[repr(u8)]
 pub enum GeneratedKind {
   /// Ordinary stored column.
@@ -56,7 +56,7 @@ impl GeneratedKind {
 }
 
 /// PostgreSQL `pg_class.relreplident` value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::FromRepr)]
 #[repr(u8)]
 pub enum ReplicaIdentity {
   /// Primary key or first unique index.
@@ -95,7 +95,7 @@ impl ReplicaIdentity {
 }
 
 /// PostgreSQL `pg_constraint.contype` value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::FromRepr)]
 #[repr(u8)]
 pub enum ConstraintKind {
   /// `CHECK`.
@@ -145,7 +145,7 @@ impl ConstraintKind {
 }
 
 /// Lifecycle of one secondary index during online DDL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::FromRepr)]
 #[repr(u8)]
 pub enum IndexState {
   /// Not present in the catalog.
@@ -259,7 +259,13 @@ impl EnumTypeMeta {
 
   /// Appends one label at the end unless it already exists.
   pub fn push_label(&mut self, name: &str, pg_oid: u32) {
-    let order = self.label_li.len() as f32 + 1.0;
+    if self.has_label(name) {
+      return;
+    }
+    let order = self
+      .label_li
+      .last()
+      .map_or(1.0, |last| last.sort_order + 1.0);
     self.label_li.push(EnumLabelMeta {
       name: LocalHipStr::from(name),
       pg_oid,
@@ -343,8 +349,9 @@ impl ColumnMeta {
   /// the value as `text`; only catalog introspection exposes the enum OID.
   #[inline]
   pub const fn catalog_type_oid(&self, array_oid: Option<u32>) -> Oid {
+    let array = self.pg_type.is_array() || matches!(self.pg_type, SqlType::AnyArray);
     match (self.enum_type_oid, array_oid) {
-      (Some(_), Some(arr)) if matches!(self.pg_type, SqlType::AnyArray) => Oid::new(arr),
+      (Some(_), Some(arr)) if array => Oid::new(arr),
       (Some(oid), _) => Oid::new(oid),
       (None, _) => self.wire_oid(),
     }
@@ -462,7 +469,7 @@ impl IndexMeta {
   }
 }
 
-/// PostgreSQL-only facts carried in the optional `FORMAT_V7` trailer.
+/// PostgreSQL-only facts carried in the optional dialect TLV trailer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PgTableExt {
   /// Raw `pg_class.reloptions` bytes.
@@ -471,7 +478,7 @@ pub struct PgTableExt {
   pub toast_rel_id: u32,
 }
 
-/// MariaDB-only facts carried in the optional `FORMAT_V7` trailer.
+/// MariaDB-only facts carried in the optional dialect TLV trailer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MariaDbTableExt {
   /// Storage engine name such as `InnoDB` or `Aria`.
@@ -484,7 +491,7 @@ pub struct MariaDbTableExt {
   pub collate: LocalHipStr<'static>,
 }
 
-/// Oracle-only facts carried in the optional `FORMAT_V7` trailer.
+/// Oracle-only facts carried in the optional dialect TLV trailer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OracleTableExt {
   /// Target tablespace name.
@@ -497,7 +504,7 @@ pub struct OracleTableExt {
   pub parallel_degree: u16,
 }
 
-/// User-defined enum bindings carried in the optional `FORMAT_V7` trailer.
+/// User-defined enum bindings carried in the optional dialect TLV trailer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EnumOidExt {
   /// `(column, enum type oid)` pairs for columns declared with an enum type.
@@ -537,9 +544,9 @@ pub enum TableExt {
 
 /// Ordered list of optional dialect extension records.
 ///
-/// An empty list encodes the extension-capable `FORMAT_V6` body without a
-/// trailer; any record switches the value to `FORMAT_V7`. The fixed Mode A/B
-/// body is never widened by dialect-specific fields.
+/// An empty list encodes the canonical body without a trailer; any record
+/// appends a TLV trailer. The fixed Mode A/B body is never widened by
+/// dialect-specific fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableExtList {
   /// Extension records, in write order.
@@ -683,14 +690,13 @@ impl TableMeta {
 
   /// Encodes the full descriptor behind the fixed object header.
   ///
-  /// The default value stays in `FORMAT_V5` and only switches to `FORMAT_V7`
-  /// with an optional enum OID TLV record when a column uses an `ENUM` type.
+  /// Enum OID bindings travel in the optional TLV trailer when a column uses a
+  /// user-defined `ENUM` type.
   pub fn encode(&self, catalog_epoch: u64) -> Result<Vec<u8>> {
     codec::encode_table_meta(self, catalog_epoch)
   }
 
-  /// Encodes the descriptor in `FORMAT_V6` with an empty trailer, or
-  /// `FORMAT_V7` once at least one dialect extension or enum binding is present.
+  /// Encodes the descriptor with an optional dialect TLV trailer.
   pub fn encode_with_ext(&self, catalog_epoch: u64, ext_li: &TableExtList) -> Result<Vec<u8>> {
     codec::encode_table_meta_with_ext(self, catalog_epoch, ext_li)
   }
@@ -908,19 +914,41 @@ impl RoleMemberMeta {
 }
 
 /// Encoded width of one GC lease row.
-pub const GC_LEASE_LEN: usize = 20;
+pub const GC_LEASE_LEN: usize = 32;
+/// Encoded width of one compute node lease row.
+pub const NODE_LEASE_LEN: usize = 48;
+/// Encoded width of one online DDL lease row.
+pub const DDL_LEASE_LEN: usize = 32;
+/// Encoded width of one advisory lock lease row.
+pub const ADVISORY_LOCK_LEN: usize = 32;
+/// Encoded width of one subscription lease row.
+pub const SUB_LEASE_LEN: usize = 32;
+/// Encoded width of one cancel signal row.
+pub const CANCEL_SIGNAL_LEN: usize = 33;
+/// Encoded width of one connection lease row.
+pub const CONN_LEASE_LEN: usize = 48;
+/// Encoded width of one schema version fence row.
+pub const SCHEMA_VER_LEN: usize = 16;
+
+/// Milliseconds of the PD TSO physical clock encoded in a timestamp.
+#[inline]
+pub const fn tso_physical_ms(ts: u64) -> u64 {
+  ts >> anydb_base::TSO_LOGICAL_BITS
+}
 
 /// Per-keyspace GC coordinator lease.
 ///
-/// Only the core holding a non-expired lease may advance the V2 GC safe point.
+/// The holder is a process-unique 128-bit nonce and expiry is a PD TSO physical
+/// millisecond, so two stateless compute nodes can never both believe they own
+/// the same lease because of a reused core number or local clock drift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GcLease {
-  /// Core currently owning the lease.
-  pub owner_core: u32,
+  /// Process-unique lease owner.
+  pub owner_id: LeaseOwnerId,
   /// Monotonic lease generation used to fence stale owners.
   pub lease_epoch: u64,
-  /// Wall-clock expiry in milliseconds.
-  pub expire_ts: u64,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
 }
 
 impl GcLease {
@@ -928,33 +956,424 @@ impl GcLease {
   #[inline]
   pub fn encode(&self) -> [u8; GC_LEASE_LEN] {
     let mut out = [0_u8; GC_LEASE_LEN];
-    out[..4].copy_from_slice(&self.owner_core.to_be_bytes());
-    out[4..12].copy_from_slice(&self.lease_epoch.to_be_bytes());
-    out[12..].copy_from_slice(&self.expire_ts.to_be_bytes());
+    out[..16].copy_from_slice(self.owner_id.as_bytes());
+    out[16..24].copy_from_slice(&self.lease_epoch.to_be_bytes());
+    out[24..].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
     out
   }
 
   /// Decodes the fixed-width lease value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let head = raw.get(..GC_LEASE_LEN).ok_or(Error::CorruptValue)?;
-    let mut owner = [0_u8; 4];
-    owner.copy_from_slice(head.get(..4).ok_or(Error::CorruptValue)?);
-    let mut epoch = [0_u8; 8];
-    epoch.copy_from_slice(head.get(4..12).ok_or(Error::CorruptValue)?);
-    let mut expire = [0_u8; 8];
-    expire.copy_from_slice(head.get(12..).ok_or(Error::CorruptValue)?);
+    if raw.len() != GC_LEASE_LEN {
+      return Err(Error::CorruptValue);
+    }
     Ok(Self {
-      owner_core: u32::from_be_bytes(owner),
-      lease_epoch: u64::from_be_bytes(epoch),
-      expire_ts: u64::from_be_bytes(expire),
+      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      lease_epoch: read_u64_at(raw, 16)?,
+      expire_ts_ms: read_u64_at(raw, 24)?,
     })
   }
 
-  /// Whether the lease is still valid at `now_ts`.
+  /// Whether the lease is still valid at a PD TSO physical millisecond.
   #[inline]
-  pub const fn is_live(&self, now_ts: u64) -> bool {
-    self.expire_ts > now_ts
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expire_ts_ms > now_ms
   }
+}
+
+/// Cluster-wide liveness and activity watermark of one compute node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeLease {
+  /// Globally assigned node identifier.
+  pub node_id: NodeId,
+  /// Process-unique owner nonce.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Schema version this node has applied.
+  pub applied_schema_ver: u64,
+  /// Oldest active transaction `start_ts` of this node.
+  pub oldest_active_start_ts: u64,
+}
+
+impl NodeLease {
+  /// Encodes the fixed-width lease value.
+  pub fn encode(&self) -> [u8; NODE_LEASE_LEN] {
+    let mut out = [0_u8; NODE_LEASE_LEN];
+    out[..8].copy_from_slice(&self.node_id.get().to_be_bytes());
+    out[8..24].copy_from_slice(self.owner_id.as_bytes());
+    out[24..32].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[32..40].copy_from_slice(&self.applied_schema_ver.to_be_bytes());
+    out[40..].copy_from_slice(&self.oldest_active_start_ts.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != NODE_LEASE_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      node_id: NodeId::new(read_u64_at(raw, 0)?).ok_or(Error::CorruptValue)?,
+      owner_id: read_owner(raw.get(8..24).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 24)?,
+      applied_schema_ver: read_u64_at(raw, 32)?,
+      oldest_active_start_ts: read_u64_at(raw, 40)?,
+    })
+  }
+
+  /// Whether the node heartbeat is still live.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expire_ts_ms > now_ms
+  }
+}
+
+/// Cross-node online DDL scheduler lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DdlLease {
+  /// Process-unique lease owner.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Job currently scheduled by the owner.
+  pub job_id: u64,
+}
+
+impl DdlLease {
+  /// Encodes the fixed-width lease value.
+  pub fn encode(&self) -> [u8; DDL_LEASE_LEN] {
+    let mut out = [0_u8; DDL_LEASE_LEN];
+    out[..16].copy_from_slice(self.owner_id.as_bytes());
+    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[24..].copy_from_slice(&self.job_id.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != DDL_LEASE_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 16)?,
+      job_id: read_u64_at(raw, 24)?,
+    })
+  }
+
+  /// Whether the lease is live at `now_ms`.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expire_ts_ms > now_ms
+  }
+}
+
+/// Advisory lock lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdvisoryLock {
+  /// Process-unique lease owner.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Stable hash of the advisory lock key.
+  pub lock_id: u64,
+}
+
+impl AdvisoryLock {
+  /// Encodes the fixed-width lease value.
+  pub fn encode(&self) -> [u8; ADVISORY_LOCK_LEN] {
+    let mut out = [0_u8; ADVISORY_LOCK_LEN];
+    out[..16].copy_from_slice(self.owner_id.as_bytes());
+    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[24..].copy_from_slice(&self.lock_id.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != ADVISORY_LOCK_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 16)?,
+      lock_id: read_u64_at(raw, 24)?,
+    })
+  }
+}
+
+/// Inbound replication subscription lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SubLease {
+  /// Process-unique lease owner.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Subscription slot identifier.
+  pub slot_id: u64,
+}
+
+impl SubLease {
+  /// Encodes the fixed-width lease value.
+  pub fn encode(&self) -> [u8; SUB_LEASE_LEN] {
+    let mut out = [0_u8; SUB_LEASE_LEN];
+    out[..16].copy_from_slice(self.owner_id.as_bytes());
+    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[24..].copy_from_slice(&self.slot_id.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != SUB_LEASE_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 16)?,
+      slot_id: read_u64_at(raw, 24)?,
+    })
+  }
+}
+
+/// Reason carried by one cross-node cancel signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::FromRepr)]
+#[repr(u8)]
+pub enum CancelReason {
+  /// Statement or transaction deadline.
+  #[default]
+  Timeout = 0,
+  /// Explicit `pg_cancel_backend`.
+  Cancel = 1,
+  /// Explicit `pg_terminate_backend`.
+  Terminate = 2,
+  /// Idle session eviction.
+  Idle = 3,
+}
+
+impl CancelReason {
+  /// Decodes a raw discriminant.
+  pub const fn from_u8(raw: u8) -> Option<Self> {
+    match raw {
+      0 => Some(Self::Timeout),
+      1 => Some(Self::Cancel),
+      2 => Some(Self::Terminate),
+      3 => Some(Self::Idle),
+      _ => None,
+    }
+  }
+}
+
+/// Cross-node query cancel signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CancelSignal {
+  /// Process-unique origin nonce.
+  pub origin_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Target process identifier.
+  pub pid: u64,
+  /// Cancellation reason.
+  pub reason: CancelReason,
+}
+
+impl CancelSignal {
+  /// Encodes the fixed-width signal value.
+  pub fn encode(&self) -> [u8; CANCEL_SIGNAL_LEN] {
+    let mut out = [0_u8; CANCEL_SIGNAL_LEN];
+    out[..16].copy_from_slice(self.origin_id.as_bytes());
+    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[24..32].copy_from_slice(&self.pid.to_be_bytes());
+    out[32] = self.reason as u8;
+    out
+  }
+
+  /// Decodes the fixed-width signal value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != CANCEL_SIGNAL_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      origin_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 16)?,
+      pid: read_u64_at(raw, 24)?,
+      reason: CancelReason::from_u8(*raw.get(32).ok_or(Error::CorruptValue)?)
+        .ok_or(Error::CorruptValue)?,
+    })
+  }
+}
+
+/// Global connection slot lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnLease {
+  /// Process-unique lease owner.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Node owning the connection.
+  pub node_id: NodeId,
+  /// Role the connection authenticated as.
+  pub role_id: RoleId,
+  /// Monotonic connection sequence of the node.
+  pub conn_seq: u64,
+}
+
+impl ConnLease {
+  /// Encodes the fixed-width lease value.
+  pub fn encode(&self) -> [u8; CONN_LEASE_LEN] {
+    let mut out = [0_u8; CONN_LEASE_LEN];
+    out[..16].copy_from_slice(self.owner_id.as_bytes());
+    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[24..32].copy_from_slice(&self.node_id.get().to_be_bytes());
+    out[32..40].copy_from_slice(&self.role_id.get().to_be_bytes());
+    out[40..].copy_from_slice(&self.conn_seq.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != CONN_LEASE_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 16)?,
+      node_id: NodeId::new(read_u64_at(raw, 24)?).ok_or(Error::CorruptValue)?,
+      role_id: RoleId::new(read_u64_at(raw, 32)?),
+      conn_seq: read_u64_at(raw, 40)?,
+    })
+  }
+}
+
+/// Per-database monotonic schema version fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SchemaVer {
+  /// Latest committed schema version.
+  pub version: u64,
+  /// PD TSO physical publication time in milliseconds.
+  pub updated_ts_ms: u64,
+}
+
+impl SchemaVer {
+  /// Encodes the fixed-width version value.
+  pub fn encode(&self) -> [u8; SCHEMA_VER_LEN] {
+    let mut out = [0_u8; SCHEMA_VER_LEN];
+    out[..8].copy_from_slice(&self.version.to_be_bytes());
+    out[8..].copy_from_slice(&self.updated_ts_ms.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width version value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != SCHEMA_VER_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      version: read_u64_at(raw, 0)?,
+      updated_ts_ms: read_u64_at(raw, 8)?,
+    })
+  }
+}
+
+/// Kind of one incremental schema diff record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::FromRepr)]
+#[repr(u8)]
+pub enum SchemaDiffKind {
+  /// A table descriptor was created.
+  #[default]
+  Create = 0,
+  /// A table descriptor was replaced.
+  Alter = 1,
+  /// A table descriptor was detached.
+  Drop = 2,
+}
+
+impl SchemaDiffKind {
+  /// Decodes a raw discriminant.
+  pub const fn from_u8(raw: u8) -> Option<Self> {
+    match raw {
+      0 => Some(Self::Create),
+      1 => Some(Self::Alter),
+      2 => Some(Self::Drop),
+      _ => None,
+    }
+  }
+}
+
+/// One incremental schema diff record.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SchemaDiff {
+  /// Schema version this record advances to.
+  pub version: u64,
+  /// Kind of change.
+  pub kind: SchemaDiffKind,
+  /// Logical table affected by the change.
+  pub table_id: TableId,
+  /// Opaque diff payload.
+  pub payload: Vec<u8>,
+}
+
+impl SchemaDiff {
+  /// Encodes one diff record.
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(17 + self.payload.len());
+    out.extend_from_slice(&self.version.to_be_bytes());
+    out.push(self.kind as u8);
+    out.extend_from_slice(&self.table_id.get().to_be_bytes());
+    let len = u32::try_from(self.payload.len()).map_err(|_| Error::CorruptValue)?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&self.payload);
+    Ok(out)
+  }
+
+  /// Decodes one diff record.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() < 21 {
+      return Err(Error::CorruptValue);
+    }
+    let version = read_u64_at(raw, 0)?;
+    let kind = SchemaDiffKind::from_u8(*raw.get(8).ok_or(Error::CorruptValue)?)
+      .ok_or(Error::CorruptValue)?;
+    let table_id = TableId::new(read_u64_at(raw, 9)?);
+    let len = u32::from_be_bytes(
+      raw
+        .get(17..21)
+        .ok_or(Error::CorruptValue)?
+        .try_into()
+        .map_err(|_| Error::CorruptValue)?,
+    ) as usize;
+    let end = 21usize.checked_add(len).ok_or(Error::CorruptValue)?;
+    let payload = raw.get(21..end).ok_or(Error::CorruptValue)?.to_vec();
+    if end != raw.len() {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      version,
+      kind,
+      table_id,
+      payload,
+    })
+  }
+}
+
+/// Reads one 128-bit lease owner at the start of `raw`.
+#[inline]
+fn read_owner(raw: &[u8]) -> Result<LeaseOwnerId> {
+  let bytes: [u8; 16] = raw.try_into().map_err(|_| Error::CorruptValue)?;
+  Ok(LeaseOwnerId::new(bytes))
+}
+
+/// Reads one big-endian `u64` at `offset`.
+#[inline]
+fn read_u64_at(raw: &[u8], offset: usize) -> Result<u64> {
+  let end = offset.checked_add(8).ok_or(Error::CorruptValue)?;
+  let bytes: [u8; 8] = raw
+    .get(offset..end)
+    .ok_or(Error::CorruptValue)?
+    .try_into()
+    .map_err(|_| Error::CorruptValue)?;
+  Ok(u64::from_be_bytes(bytes))
 }
 
 /// Object identity of one catalog cache entry.
