@@ -4,11 +4,12 @@
 use core::iter::repeat_n;
 
 use anydb_fts_core::{
-  POSITION_MAX, TsConfig, TsError, TsLexeme, TsQuery, TsVector, WEIGHT_A, WEIGHT_D, WeightMask,
-  eval_tsvector_match, parse_or_tokenize_vector, plainto_tsquery, to_tsquery, to_tsvector,
-  tokenize_each, ts_rank, ts_rank_cd, websearch_to_tsquery,
+  TsConfig, TsError, TsQuery, TsVector, WeightMask, eval_tsvector_match, parse_or_tokenize_vector,
+  plainto_tsquery, to_tsquery, to_tsvector, ts_rank, ts_rank_cd, websearch_to_tsquery,
 };
 
+/// Mirror of the crate-internal PostgreSQL maximum position for boundary tests.
+const POSITION_MAX: u16 = 16_383;
 const ERROR_QUERY: &str = "valid query";
 const ERROR_VECTOR: &str = "valid tsvector";
 
@@ -59,7 +60,7 @@ fn weighted_expansion_round_trips_through_parse() {
   let reparsed = TsQuery::parse(&text).unwrap();
   assert_eq!(reparsed, query);
 
-  let vector = to_tsvector("cutting", TsConfig::English).setweight(WEIGHT_A);
+  let vector = to_tsvector("cutting", TsConfig::English).setweight(b'A');
   assert!(reparsed.matches(&vector));
 
   // A zero mask must not emit a trailing colon.
@@ -157,25 +158,18 @@ fn position_saturates_instead_of_truncating_long_document() {
 
 #[test]
 fn lexeme_merge_derives_weight_from_position() {
-  let stripped = TsLexeme::new("cat", Default::default(), WEIGHT_A);
-  let positioned = TsLexeme::with_pos_weight_li("cat", vec![(1, WEIGHT_D)]);
-  let vector = TsVector::from_lexeme_li(vec![stripped, positioned]);
-  let lexeme = vector.find("cat").unwrap();
-  assert_eq!(lexeme.weight(), WEIGHT_D);
+  let stripped = to_tsvector("cat", TsConfig::Simple).strip().setweight(b'A');
+  let positioned = TsVector::parse("'cat':1D").expect(ERROR_VECTOR);
+  let vector = stripped.concat(positioned);
+  let lexeme = vector.find("cat").expect(ERROR_VECTOR);
+  assert_eq!(lexeme.weight(), b'D');
   assert_eq!(lexeme.position_li().collect::<Vec<_>>(), [1]);
-  assert_eq!(lexeme.pos_weight(0), WEIGHT_D);
 }
 
 #[test]
 fn concat_deduplicates_position_after_clamping() {
-  let first = TsVector::from_lexeme_li(vec![TsLexeme::with_pos_weight_li(
-    "a",
-    vec![(POSITION_MAX - 1, WEIGHT_D), (POSITION_MAX, WEIGHT_D)],
-  )]);
-  let second = TsVector::from_lexeme_li(vec![TsLexeme::with_pos_weight_li(
-    "a",
-    vec![(1, WEIGHT_D), (2, WEIGHT_D)],
-  )]);
+  let first = TsVector::parse("'a':16382D,16383D").expect(ERROR_VECTOR);
+  let second = TsVector::parse("'a':1D,2D").expect(ERROR_VECTOR);
   let merged = first.concat(second);
   let lexeme = merged.find("a").unwrap();
   // Both appended positions clamp onto `POSITION_MAX` and deduplicate, while
@@ -202,16 +196,14 @@ fn vector_parse_unescapes_bare_lexeme() {
 
 #[test]
 fn binary_codec_rejects_invalid_position() {
-  let v2 = [2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', WEIGHT_D, 0, 1, 0, 0];
+  let v2 = [2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', b'D', 0, 1, 0, 0];
   assert!(TsVector::decode(&v2).is_err());
 }
 
 #[test]
 fn binary_codec_normalizes_unordered_position() {
   // One lexeme `c` with positions 2 then 1, forcing the slow decode path.
-  let raw = [
-    2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', WEIGHT_D, 0, 2, 0, 2, 0, 1,
-  ];
+  let raw = [2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', b'D', 0, 2, 0, 2, 0, 1];
   let vector = TsVector::decode(&raw).expect(ERROR_VECTOR);
   assert_eq!(
     vector
@@ -225,7 +217,7 @@ fn binary_codec_normalizes_unordered_position() {
 
 #[test]
 fn binary_codec_rejects_empty_lexeme_and_invalid_weight() {
-  let empty_lexeme = [2_u8, 0, 0, 0, 1, 0, 0, 0, 0, WEIGHT_D, 0, 0];
+  let empty_lexeme = [2_u8, 0, 0, 0, 1, 0, 0, 0, 0, b'D', 0, 0];
   assert!(TsVector::decode(&empty_lexeme).is_err());
 
   let bad_weight = [2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', b'Z', 0, 0];
@@ -330,10 +322,7 @@ fn prefix_span_unions_every_matching_position() {
 
 #[test]
 fn weighted_scoring_only_counts_matching_weight_position() {
-  let vector = TsVector::from_lexeme_li(vec![TsLexeme::with_pos_weight_li(
-    "cat",
-    vec![(1, WEIGHT_A), (2, WEIGHT_D)],
-  )]);
+  let vector = TsVector::parse("'cat':1A,2D").expect(ERROR_VECTOR);
   let all = TsQuery::lexeme("cat");
   let only_d = TsQuery::Weighted {
     query: Box::new(TsQuery::lexeme("cat")),
@@ -346,27 +335,43 @@ fn weighted_scoring_only_counts_matching_weight_position() {
 }
 
 #[test]
-fn tokenize_each_matches_tsvector_emission() {
-  let text = "running 数据库系统 cats";
-  let mut emitted = Vec::new();
-  tokenize_each(text, TsConfig::Auto, |form, position| {
-    emitted.push((form.to_owned(), position));
-  });
-  assert!(emitted.iter().all(|(form, _)| !form.is_empty()));
+fn and_folds_false_sentinel_instead_of_dropping_it() {
+  let false_query = TsQuery::And(Vec::new());
+  let cat = TsQuery::lexeme("cat");
+  let folded = TsQuery::and_li(vec![false_query, cat.clone()]);
+  assert_eq!(folded, TsQuery::And(Vec::new()));
+  assert!(!folded.matches(&to_tsvector("cat", TsConfig::Simple)));
 
-  let vector = to_tsvector(text, TsConfig::Auto);
-  let mut expected: Vec<(String, u16)> = vector
-    .lexeme_li()
-    .iter()
-    .flat_map(|lexeme| {
-      lexeme
-        .position_li()
-        .map(|position| (lexeme.text().to_owned(), position))
-    })
-    .collect();
-  emitted.sort_unstable();
-  expected.sort_unstable();
-  assert_eq!(emitted, expected);
+  let nested = TsQuery::and_li(vec![TsQuery::And(vec![cat, TsQuery::lexeme("dog")])]);
+  assert_eq!(
+    nested,
+    TsQuery::And(vec![TsQuery::lexeme("cat"), TsQuery::lexeme("dog")])
+  );
+}
+
+#[test]
+fn phrase_offset_past_position_max_does_not_alias() {
+  // Both lexemes sit on the maximum position, so `'a' <-> 'b'` would need
+  // position 16384; widening evaluation positions to `u32` keeps it unmatched.
+  let vector = TsVector::parse("'a':16383 'b':16383").expect(ERROR_VECTOR);
+  assert!(
+    !to_tsquery("'a' <-> 'b'", TsConfig::Simple)
+      .expect(ERROR_QUERY)
+      .matches(&vector)
+  );
+  assert!(
+    to_tsquery("'a' <0> 'b'", TsConfig::Simple)
+      .expect(ERROR_QUERY)
+      .matches(&vector)
+  );
+}
+
+#[test]
+fn bare_operand_gap_skips_stopword() {
+  let query = to_tsquery("quick,the,fox", TsConfig::English).expect(ERROR_QUERY);
+  let text = query.to_string();
+  assert!(text.starts_with("'quick' <2> 'fox'"), "{text}");
+  assert!(query.matches(&to_tsvector("quick the fox", TsConfig::English)));
 }
 
 #[test]

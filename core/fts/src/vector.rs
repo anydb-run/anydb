@@ -19,15 +19,15 @@ use crate::{
 };
 
 /// Highest relevance weight (`'A'`).
-pub const WEIGHT_A: u8 = b'A';
+pub(crate) const WEIGHT_A: u8 = b'A';
 /// Second relevance weight (`'B'`).
-pub const WEIGHT_B: u8 = b'B';
+pub(crate) const WEIGHT_B: u8 = b'B';
 /// Lowest relevance weight (`'D'`).
-pub const WEIGHT_D: u8 = b'D';
+pub(crate) const WEIGHT_D: u8 = b'D';
 /// Default weight assigned by [`TsVector::from_text`].
 const WEIGHT_DEFAULT: u8 = WEIGHT_D;
 /// Maximum 1-based token position PostgreSQL stores in a `tsvector`.
-pub const POSITION_MAX: u16 = 16_383;
+pub(crate) const POSITION_MAX: u16 = 16_383;
 /// Wire format version encoding per-position weights cleanly.
 const TS_VECTOR_VERSION: u8 = 2;
 /// Shift storing the 2-bit weight tag inside a packed position word.
@@ -80,7 +80,7 @@ pub struct TsLexeme {
 
 impl TsLexeme {
   /// Builds one lexeme, sorting and deduplicating its positions with uniform `weight`.
-  pub fn new(
+  pub(crate) fn new(
     text: impl Into<LocalHipStr<'static>>,
     mut position_li: SmallVec<[u16; 4]>,
     weight: u8,
@@ -105,7 +105,7 @@ impl TsLexeme {
 
   /// Builds one lexeme from per-position `(position, weight)` pairs, keeping the
   /// highest priority weight per position.
-  pub fn with_pos_weight_li(
+  pub(crate) fn with_pos_weight_li(
     text: impl Into<LocalHipStr<'static>>,
     pair_li: impl IntoIterator<Item = (u16, u8)>,
   ) -> Self {
@@ -149,16 +149,6 @@ impl TsLexeme {
   #[inline]
   pub fn position_cnt(&self) -> usize {
     self.pos_word_li.len()
-  }
-
-  /// Effective weight at position index `idx`.
-  #[inline]
-  pub fn pos_weight(&self, idx: usize) -> u8 {
-    self
-      .pos_word_li
-      .get(idx)
-      .copied()
-      .map_or(self.weight, unpack_weight)
   }
 
   /// Set of weights present on this lexeme.
@@ -228,20 +218,29 @@ impl TsVector {
   /// `lexf::expand_each` emit both surface and root forms sharing the parent
   /// token's 1-based ordinal.
   pub fn from_text(text: &str, cfg: crate::TsConfig) -> Self {
-    let mut map: HashMap<LocalHipStr<'static>, SmallVec<[u16; 4]>> = HashMap::new();
-    lexf_each(text, cfg, |form, position| match map.get_mut(form) {
-      Some(pos_li) => {
-        if pos_li.last() != Some(&position) {
-          pos_li.push(position);
+    // Positions arrive in non-decreasing order, so each form's packed words are
+    // already ordered and only adjacent duplicates need skipping.
+    let mut map: HashMap<LocalHipStr<'static>, SmallVec<[u16; 8]>> = HashMap::new();
+    tokenize_each(text, cfg, |form, position| {
+      let word = pack_pos(position, WEIGHT_DEFAULT);
+      match map.get_mut(form) {
+        Some(pos_word_li) => {
+          if pos_word_li.last() != Some(&word) {
+            pos_word_li.push(word);
+          }
         }
-      }
-      None => {
-        map.insert(LocalHipStr::from(form), smallvec![position]);
+        None => {
+          map.insert(LocalHipStr::from(form), smallvec![word]);
+        }
       }
     });
     let mut lexeme_li: Vec<TsLexeme> = map
       .into_iter()
-      .map(|(word, pos_li)| TsLexeme::new(word, pos_li, WEIGHT_DEFAULT))
+      .map(|(text, pos_word_li)| TsLexeme {
+        text,
+        pos_word_li,
+        weight: WEIGHT_DEFAULT,
+      })
       .collect();
     lexeme_li.sort_unstable_by(|left, right| left.text.cmp(&right.text));
     Self { lexeme_li }
@@ -249,7 +248,7 @@ impl TsVector {
 
   /// Builds a vector from explicit lexemes, merging duplicates and keeping the
   /// highest weight per position.
-  pub fn from_lexeme_li(mut lexeme_li: Vec<TsLexeme>) -> Self {
+  pub(crate) fn from_lexeme_li(mut lexeme_li: Vec<TsLexeme>) -> Self {
     lexeme_li.sort_unstable_by(|left, right| left.text.cmp(&right.text));
     lexeme_li.dedup_by(|later, kept| {
       if later.text != kept.text {
@@ -548,10 +547,7 @@ impl TsVector {
 
 /// Streams every normalized form and its 1-based position without building a
 /// [`TsVector`].
-///
-/// Engine frontends such as Valkey `FT.*` can reuse `mcut` segmentation and
-/// `lexf` expansion while writing their own index format.
-pub fn tokenize_each(text: &str, cfg: crate::TsConfig, emit: impl FnMut(&str, u16)) {
+pub(crate) fn tokenize_each(text: &str, cfg: crate::TsConfig, emit: impl FnMut(&str, u16)) {
   lexf_each(text, cfg, emit);
 }
 

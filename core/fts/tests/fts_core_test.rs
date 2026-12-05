@@ -1,8 +1,8 @@
 //! Standalone multilingual segmentation and query tests for `anydb_fts_core`.
 
 use anydb_fts_core::{
-  TsConfig, TsQuery, TsVector, WEIGHT_A, WEIGHT_B, eval_tsvector_match, phraseto_tsquery,
-  plainto_tsquery, to_tsquery, to_tsvector, ts_rank,
+  TsConfig, TsQuery, TsVector, eval_tsvector_match, phraseto_tsquery, plainto_tsquery, to_tsquery,
+  to_tsvector, ts_rank,
 };
 
 const ERROR_VECTOR: &str = "valid tsvector";
@@ -24,8 +24,8 @@ fn cjk_and_multilingual_segmentation_preserves_phrase_position() {
 #[test]
 fn tsvector_binary_roundtrip_and_weight() {
   let vec = to_tsvector("cat", TsConfig::Simple)
-    .setweight(WEIGHT_A)
-    .concat(to_tsvector("dog", TsConfig::Simple).setweight(WEIGHT_B));
+    .setweight(b'A')
+    .concat(to_tsvector("dog", TsConfig::Simple).setweight(b'B'));
   let encoded = vec.encode().expect(ERROR_VECTOR);
   let decoded = TsVector::decode(&encoded).expect(ERROR_VECTOR);
   assert_eq!(decoded, vec);

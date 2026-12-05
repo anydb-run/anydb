@@ -313,21 +313,6 @@ pub(crate) fn is_cfg_stopword(cfg: TsConfig, lang: LangHint, word: &str) -> bool
     && is_stopword(word)
 }
 
-/// Normalizes one token into the caller-provided buffer as its canonical surface form.
-pub(crate) fn normalize_surface_into(input: &str, scratch: &mut Scratch, out: &mut String) {
-  out.clear();
-  let cfg = LexConfig {
-    lang: LangHint::Auto,
-    max_form: 1,
-    mode: Mode::Norm,
-  };
-  expand_each(input, cfg, scratch, |form| {
-    if out.is_empty() {
-      out.push_str(form);
-    }
-  });
-}
-
 /// Normalizes a standalone lexeme into its canonical surface form.
 pub(crate) fn normalize_lexeme(raw: &str) -> Box<str> {
   normalize_lexeme_with(raw, &mut Scratch::new())
@@ -335,9 +320,19 @@ pub(crate) fn normalize_lexeme(raw: &str) -> Box<str> {
 
 /// Normalizes a lexeme while reusing the caller's scratch buffers.
 pub(crate) fn normalize_lexeme_with(raw: &str, scratch: &mut Scratch) -> Box<str> {
-  let mut buf = String::new();
-  normalize_surface_into(raw.trim(), scratch, &mut buf);
-  buf.into_boxed_str()
+  let cfg = LexConfig {
+    lang: LangHint::Auto,
+    max_form: 1,
+    mode: Mode::Norm,
+  };
+  // `expand_each` always emits the normalized surface first; keep only that form.
+  let mut out = Box::<str>::from("");
+  expand_each(raw.trim(), cfg, scratch, |form| {
+    if out.is_empty() {
+      out = Box::<str>::from(form);
+    }
+  });
+  out
 }
 
 /// Single-pass `mcut` + `lexf` pipeline shared by vector building and streaming.

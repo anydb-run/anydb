@@ -514,26 +514,34 @@ impl QueryParser<'_> {
   ) -> Result<Option<TsQuery>, TsError> {
     let mut chain: Option<TsQuery> = None;
     let mut term_cnt = 0_usize;
+    let mut gap = 1_u16;
     for tok in MCUT.cut(text, CutMode::Precise) {
       if tok.kind == TokenKind::Punct {
         continue;
       }
-      let Some(term) = expand_query_term(
+      match expand_query_term(
         tok.text,
         self.cfg,
         self.lex_cfg,
         prefix_only,
         &mut self.scratch,
-      )
-      .into_query() else {
-        continue;
-      };
-      self.bump(1)?;
-      term_cnt += 1;
-      chain = Some(match chain {
-        Some(prev) => prev.followed_by(term, 1),
-        None => term,
-      });
+      ) {
+        TermExpand::Stopword => {
+          if chain.is_some() {
+            gap = gap.saturating_add(1);
+          }
+        }
+        TermExpand::Empty => {}
+        TermExpand::Query(term) => {
+          self.bump(1)?;
+          term_cnt += 1;
+          chain = Some(match chain {
+            Some(prev) => prev.followed_by(term, gap),
+            None => term,
+          });
+          gap = 1;
+        }
+      }
     }
     let Some(chain) = chain else {
       return Ok(None);

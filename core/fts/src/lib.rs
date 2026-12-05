@@ -20,7 +20,7 @@ pub use parser::{
 };
 pub use query::{TsQuery, WeightMask};
 pub use rank::{ts_rank, ts_rank_cd};
-pub use vector::{POSITION_MAX, TsLexeme, TsVector, WEIGHT_A, WEIGHT_B, WEIGHT_D, tokenize_each};
+pub use vector::{TsLexeme, TsVector};
 
 /// Tokenizes `text` under `cfg` into a multilingual [`TsVector`].
 pub fn to_tsvector(text: &str, cfg: TsConfig) -> TsVector {

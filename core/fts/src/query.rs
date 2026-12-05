@@ -10,7 +10,7 @@ use crate::{
   config::normalize_lexeme,
   error::TsError,
   parser::to_tsquery,
-  vector::{POSITION_MAX, TsLexeme, TsVector, write_quoted},
+  vector::{TsLexeme, TsVector, write_quoted},
 };
 
 /// Strongly typed set of relevance weight letters.
@@ -119,17 +119,21 @@ impl TsQuery {
   }
 
   /// Combines operands with `AND`, flattening and collapsing trivial shapes.
-  pub fn and_li(mut item_li: Vec<Self>) -> Self {
+  ///
+  /// An empty [`Self::And`] is the boolean `FALSE` sentinel, so any operand list
+  /// containing one collapses to `FALSE` instead of dropping the sentinel.
+  pub fn and_li(item_li: Vec<Self>) -> Self {
     let mut out = Vec::with_capacity(item_li.len());
-    for item in item_li.drain(..) {
+    for item in item_li {
       match item {
+        Self::And(inner) if inner.is_empty() => return Self::And(Vec::new()),
         Self::And(inner) => out.extend(inner),
         other => out.push(other),
       }
     }
     match out.len() {
       0 => Self::And(out),
-      1 => out.pop().unwrap_or(Self::And(Vec::new())),
+      1 => out.pop().unwrap_or_else(|| Self::And(Vec::new())),
       _ => Self::And(out),
     }
   }
@@ -227,7 +231,7 @@ impl TsQuery {
           .iter()
           .flat_map(|lexeme| lexeme.pos_weight_li())
           .filter(|(_, weight)| WeightMask::from_weight(*weight).intersects(mask))
-          .map(|(position, _)| position)
+          .map(|(position, _)| u32::from(position))
           .collect();
         SpanSet::from_pos(pos_li, 0, false)
       }
@@ -282,14 +286,26 @@ impl TsQuery {
 /// flips the meaning for `Not` without enumerating every document position.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpanSet {
-  pub(crate) pos_li: Vec<u16>,
+  /// Transient end positions, widened to `u32` so phrase offsets past
+  /// `POSITION_MAX` stay distinct instead of aliasing onto the maximum.
+  pub(crate) pos_li: Vec<u32>,
   pub(crate) width: u32,
   pub(crate) negate: bool,
 }
 
 impl SpanSet {
-  pub(crate) fn from_pos(mut pos_li: Vec<u16>, width: u32, negate: bool) -> Self {
+  /// Builds a set from unordered 1-based document positions.
+  pub(crate) fn from_pos(mut pos_li: Vec<u32>, width: u32, negate: bool) -> Self {
     sort_dedup(&mut pos_li);
+    Self {
+      pos_li,
+      width,
+      negate,
+    }
+  }
+
+  /// Builds a set from positions that are already sorted and deduplicated.
+  fn from_sorted_pos(pos_li: Vec<u32>, width: u32, negate: bool) -> Self {
     Self {
       pos_li,
       width,
@@ -305,9 +321,9 @@ impl SpanSet {
 }
 
 #[inline]
-fn sort_dedup(position_li: &mut Vec<u16>) {
-  position_li.sort_unstable();
-  position_li.dedup();
+fn sort_dedup(pos_li: &mut Vec<u32>) {
+  pos_li.sort_unstable();
+  pos_li.dedup();
 }
 
 // Output-selection flags mirroring PostgreSQL `TSPO_*`.
@@ -317,24 +333,26 @@ const EMIT_BOTH: u8 = 0x04;
 
 /// Merge-joins two sorted end-position lists, returning the selected positions.
 ///
-/// This is the `O(|left| + |right|)` equivalent of `TS_phrase_output`.
+/// This is the `O(|left| + |right|)` equivalent of `TS_phrase_output`. Adding a
+/// constant offset keeps each input ordered, so the merged output is ordered
+/// too; only adjacent saturation duplicates need removing.
 fn merge_position_li(
-  left: &[u16],
-  right: &[u16],
+  left: &[u32],
+  right: &[u32],
   emit: u8,
   left_offset: u32,
   right_offset: u32,
-) -> Vec<u16> {
+) -> Vec<u32> {
   let mut out = Vec::with_capacity(left.len() + right.len());
   let mut left_idx = 0_usize;
   let mut right_idx = 0_usize;
   loop {
     let left_pos = left
       .get(left_idx)
-      .map(|position| u32::from(*position).saturating_add(left_offset));
+      .map(|position| position.saturating_add(left_offset));
     let right_pos = right
       .get(right_idx)
-      .map(|position| u32::from(*position).saturating_add(right_offset));
+      .map(|position| position.saturating_add(right_offset));
     let output_pos = match (left_pos, right_pos) {
       (None, None) => break,
       (Some(pos), None) => {
@@ -366,10 +384,10 @@ fn merge_position_li(
       }
     };
     if let Some(position) = output_pos {
-      out.push(position.min(u32::from(POSITION_MAX)) as u16);
+      out.push(position);
     }
   }
-  sort_dedup(&mut out);
+  out.dedup();
   out
 }
 
@@ -392,7 +410,7 @@ pub(crate) fn and_span(left: SpanSet, right: SpanSet) -> SpanSet {
     width.saturating_sub(left.width),
     width.saturating_sub(right.width),
   );
-  SpanSet::from_pos(pos_li, width, negate)
+  SpanSet::from_sorted_pos(pos_li, width, negate)
 }
 
 /// Unions two operands, preserving negation as PostgreSQL does for `OP_OR`.
@@ -418,7 +436,7 @@ pub(crate) fn or_span(left: SpanSet, right: SpanSet) -> SpanSet {
     width.saturating_sub(left_width),
     width.saturating_sub(right_width),
   );
-  SpanSet::from_pos(pos_li, width, negate)
+  SpanSet::from_sorted_pos(pos_li, width, negate)
 }
 
 /// Matches `left` followed by `right`, right-aligning the right operand.
@@ -443,7 +461,7 @@ pub(crate) fn phrase_span(left: SpanSet, right: SpanSet, distance: u16) -> SpanS
     distance.saturating_add(right.width),
     0,
   );
-  SpanSet::from_pos(pos_li, width, negate)
+  SpanSet::from_sorted_pos(pos_li, width, negate)
 }
 
 /// Positions of `lexeme` whose weight matches `mask`.
@@ -451,7 +469,7 @@ pub(crate) fn matching_pos_span_li(lexeme: &TsLexeme, mask: WeightMask) -> SpanS
   let pos_li = lexeme
     .pos_weight_li()
     .filter(|(_, weight)| WeightMask::from_weight(*weight).intersects(mask))
-    .map(|(position, _)| position)
+    .map(|(position, _)| u32::from(position))
     .collect();
   SpanSet::from_pos(pos_li, 0, false)
 }
