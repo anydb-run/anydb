@@ -445,6 +445,35 @@ fn empty_pseudo_type_array_uses_a_safe_placeholder() {
 }
 
 #[test]
+fn year_zero_calendar_literal_is_rejected() {
+  // PostgreSQL has no year zero; the calendar jumps from 1 BC to 1 AD.
+  for (ty, text) in [
+    (SqlType::Date, r#"{0000-01-01}"#),
+    (SqlType::Date, r#"{0000-01-01 BC}"#),
+    (SqlType::Timestamp, r#"{0000-01-01}"#),
+    (SqlType::Timestamp, r#"{0000-01-01 BC}"#),
+    (SqlType::Timestamp, r#"{0000-01-01 00:00:00}"#),
+    (SqlType::Timestamp, r#"{0000-01-01 00:00:00 BC}"#),
+  ] {
+    assert!(
+      SqlArray::parse_pg_text(ty, text.as_bytes()).is_err(),
+      "{ty:?} {text}"
+    );
+  }
+  for (ty, text) in [
+    (SqlType::Date, r#"{0001-01-01}"#),
+    (SqlType::Date, r#"{0001-01-01 BC}"#),
+    (SqlType::Timestamp, r#"{0001-01-01 00:00:00}"#),
+    (SqlType::Timestamp, r#"{0001-01-01 00:00:00 BC}"#),
+  ] {
+    assert!(
+      SqlArray::parse_pg_text(ty, text.as_bytes()).is_ok(),
+      "{ty:?} {text}"
+    );
+  }
+}
+
+#[test]
 fn xid_and_cid_array_share_uint4_storage() {
   for ty in [SqlType::Xid, SqlType::Cid] {
     let arr =

@@ -86,7 +86,8 @@ fn parse_civil_day(body: &str, bc: bool) -> Option<i64> {
   let year: i64 = year_text.parse().ok()?;
   let month: u32 = month_text.parse().ok()?;
   let day: u32 = day_text.parse().ok()?;
-  if !(-YEAR_LIMIT..=YEAR_LIMIT).contains(&year) {
+  // PostgreSQL has no year zero: the calendar runs 1 BC, then 1 AD.
+  if !(1..=YEAR_LIMIT).contains(&year) {
     return None;
   }
   let year = if bc { 1_i64.checked_sub(year)? } else { year };
