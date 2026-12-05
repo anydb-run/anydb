@@ -1,5 +1,7 @@
 //! Byte-exact row v2 vectors cross-checked against TiKV 9 golden fixtures.
 
+use core::mem::size_of;
+
 use anydb_base::Crc32;
 use anydb_tuple::{
   Error, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum_stream,
@@ -252,4 +254,9 @@ fn overlap_survives_the_o1_parse() -> TestResult {
   assert_eq!(row.get(1)?, Some(&[7_u8][..]));
   assert!(row.is_null(1));
   Ok(())
+}
+
+#[test]
+fn parsed_row_stays_compact() {
+  assert_eq!(size_of::<RowV2<'static>>(), 88);
 }

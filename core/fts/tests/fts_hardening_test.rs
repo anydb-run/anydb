@@ -66,7 +66,7 @@ fn weighted_expansion_round_trips_through_parse() {
   // A zero mask must not emit a trailing colon.
   let zero = TsQuery::Weighted {
     query: Box::new(TsQuery::Lexeme("x".into())),
-    weight_mask: WeightMask::NONE,
+    weight_mask: WeightMask::default(),
   };
   assert_eq!(zero.to_string(), "'x'");
 }
@@ -163,7 +163,7 @@ fn lexeme_merge_derives_weight_from_position() {
   let vector = stripped.concat(positioned);
   let lexeme = vector.find("cat").expect(ERROR_VECTOR);
   assert_eq!(lexeme.weight(), b'D');
-  assert_eq!(lexeme.position_li().collect::<Vec<_>>(), [1]);
+  assert_eq!(vector.position_li("cat").collect::<Vec<_>>(), [1]);
 }
 
 #[test]
@@ -171,11 +171,10 @@ fn concat_deduplicates_position_after_clamping() {
   let first = TsVector::parse("'a':16382D,16383D").expect(ERROR_VECTOR);
   let second = TsVector::parse("'a':1D,2D").expect(ERROR_VECTOR);
   let merged = first.concat(second);
-  let lexeme = merged.find("a").unwrap();
   // Both appended positions clamp onto `POSITION_MAX` and deduplicate, while
   // the first operand keeps its own earlier position.
   assert_eq!(
-    lexeme.position_li().collect::<Vec<_>>(),
+    merged.position_li("a").collect::<Vec<_>>(),
     [POSITION_MAX - 1, POSITION_MAX]
   );
 }
@@ -190,8 +189,7 @@ fn vector_parse_rejects_stray_byte_after_a_position() {
 #[test]
 fn vector_parse_unescapes_bare_lexeme() {
   let vector = TsVector::parse(r"ca\t:1").expect(ERROR_VECTOR);
-  let lexeme = vector.find("cat").expect(ERROR_VECTOR);
-  assert_eq!(lexeme.position_li().collect::<Vec<_>>(), [1]);
+  assert_eq!(vector.position_li("cat").collect::<Vec<_>>(), [1]);
 }
 
 #[test]
@@ -221,14 +219,7 @@ fn binary_codec_normalizes_unordered_position() {
   // One lexeme `c` with positions 2 then 1, forcing the slow decode path.
   let raw = [2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', b'D', 0, 2, 0, 2, 0, 1];
   let vector = TsVector::decode(&raw).expect(ERROR_VECTOR);
-  assert_eq!(
-    vector
-      .find("c")
-      .expect(ERROR_VECTOR)
-      .position_li()
-      .collect::<Vec<_>>(),
-    [1, 2]
-  );
+  assert_eq!(vector.position_li("c").collect::<Vec<_>>(), [1, 2]);
 }
 
 #[test]
@@ -264,7 +255,7 @@ fn mixed_width_phrase_right_aligns_narrow_operand() {
   let vector = to_tsvector("a b c d", TsConfig::Simple);
   let narrow = TsQuery::lexeme("a");
   let wide = TsQuery::lexeme("b").followed_by(TsQuery::lexeme("c"), 1);
-  let left = TsQuery::or_li(vec![narrow, wide]);
+  let left = narrow | wide;
   let query = left.followed_by(TsQuery::lexeme("d"), 2);
   assert!(query.matches(&vector));
 }
@@ -290,14 +281,10 @@ fn rank_ignores_non_matching_and_negated_operand() {
   let not_cat = to_tsquery("!cat", TsConfig::Simple).unwrap();
   assert_eq!(ts_rank_cd(&not_cat, &doubled), 0.0);
 
-  let left = TsQuery::or_li(vec![
-    to_tsquery("cat", TsConfig::Simple).unwrap(),
-    to_tsquery("dog", TsConfig::Simple).unwrap(),
-  ]);
-  let right = TsQuery::or_li(vec![
-    to_tsquery("dog", TsConfig::Simple).unwrap(),
-    to_tsquery("cat", TsConfig::Simple).unwrap(),
-  ]);
+  let left =
+    to_tsquery("cat", TsConfig::Simple).unwrap() | to_tsquery("dog", TsConfig::Simple).unwrap();
+  let right =
+    to_tsquery("dog", TsConfig::Simple).unwrap() | to_tsquery("cat", TsConfig::Simple).unwrap();
   let document = to_tsvector("cat dog", TsConfig::Simple);
   assert_eq!(ts_rank(&left, &document), ts_rank(&right, &document));
 }
@@ -379,10 +366,7 @@ fn prefix_span_unions_every_matching_position() {
 fn weighted_scoring_only_counts_matching_weight_position() {
   let vector = TsVector::parse("'cat':1A,2D").expect(ERROR_VECTOR);
   let all = TsQuery::lexeme("cat");
-  let only_d = TsQuery::Weighted {
-    query: Box::new(TsQuery::lexeme("cat")),
-    weight_mask: WeightMask::D,
-  };
+  let only_d = TsQuery::parse("cat:D").expect(ERROR_QUERY);
   let all_score = ts_rank(&all, &vector);
   let d_score = ts_rank(&only_d, &vector);
   assert!(d_score > 0.0);

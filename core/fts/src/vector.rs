@@ -128,7 +128,7 @@ impl TsLexeme {
 
   /// Iterates over every 1-based position in ascending order.
   #[inline]
-  pub fn position_li(&self) -> impl Iterator<Item = u16> + '_ {
+  pub(crate) fn position_li(&self) -> impl Iterator<Item = u16> + '_ {
     self.pos_weight_li().map(|(position, _)| position)
   }
 

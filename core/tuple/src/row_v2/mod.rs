@@ -70,17 +70,6 @@ impl RowChecksumSpec {
   }
 }
 
-/// Checksum trailer read from a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RowChecksum {
-  /// Three-bit format version.
-  pub version: u8,
-  /// CRC32 of the canonical non-null values.
-  pub value: u32,
-  /// Optional second CRC32.
-  pub extra: Option<u32>,
-}
-
 /// A parsed row v2 payload.
 #[derive(Debug, Clone, Copy)]
 pub struct RowV2<'a> {
@@ -96,6 +85,6 @@ pub struct RowV2<'a> {
   offset_raw: &'a [u8],
   /// Compact value payload.
   value: &'a [u8],
-  /// Checksum trailer, when present.
-  checksum: Option<RowChecksum>,
+  /// CRC32 trailer value, when present.
+  checksum: Option<u32>,
 }
