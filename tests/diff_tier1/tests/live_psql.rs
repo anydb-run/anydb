@@ -2,8 +2,8 @@
 
 use std::{error, process::Command, rc::Rc, time::Duration};
 
-use anydb::{AnyDbConfig, AnyDbInstance, EmbedAuthLookup, EmbedSqlSession, TlsMode};
-use anydb_net::{Shutdown, TlsAcceptorSlot, TlsSource};
+use anydb::{AnyDbConfig, AnyDbInstance, EmbedAuthLookup, EmbedSqlSession};
+use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Server, ServerCfg};
