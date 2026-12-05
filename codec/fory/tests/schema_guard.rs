@@ -594,6 +594,17 @@ fn name_registered_type_rejects_empty_name() {
 }
 
 #[test]
+fn name_registered_type_rejects_empty_name_part() {
+  for name in [".Foo", "Foo.", ".", ""] {
+    let result = TypeDef::new(u32::MAX, name, Vec::new());
+    assert!(
+      matches!(result, Err(Error::Schema(_))),
+      "name {name:?} must be rejected"
+    );
+  }
+}
+
+#[test]
 fn numeric_id_with_empty_named_field_is_rejected() {
   let result = TypeDef::new(
     732,

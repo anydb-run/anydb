@@ -636,7 +636,9 @@ impl TypeDef {
 /// Splits a declared type name into its Fory namespace and type name.
 fn split_type_name(name: &str) -> Result<(&str, &str)> {
   match name.rsplit_once('.') {
-    Some((namespace, local)) if !local.is_empty() => Ok((namespace, local)),
+    Some((namespace, local)) if !namespace.is_empty() && !local.is_empty() => {
+      Ok((namespace, local))
+    }
     Some(_) => Err(Error::Schema("name-registered type must have a name")),
     None if !name.is_empty() => Ok(("", name)),
     None => Err(Error::Schema("name-registered type must have a name")),
