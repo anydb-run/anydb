@@ -324,6 +324,43 @@ fn rank_cd_ignores_failed_phrase_cover() {
 }
 
 #[test]
+fn rank_phrase_discards_failed_conjunct_position() {
+  let document = to_tsvector("a c", TsConfig::Simple);
+  for text in ["('a' & 'b') | 'd'", "('a' & 'missing') | 'b'"] {
+    let query = to_tsquery(&format!("({text}) <-> 'c'"), TsConfig::Simple).expect(ERROR_QUERY);
+    assert!(!query.matches(&document), "{query} must not match");
+    assert_eq!(ts_rank(&query, &document), 0.0, "{query}");
+    assert_eq!(ts_rank_cd(&query, &document), 0.0, "{query}");
+  }
+}
+
+#[test]
+fn rank_phrase_scores_surviving_disjunct_only() {
+  let document = to_tsvector("a d c", TsConfig::Simple);
+  let query = to_tsquery("(('a' & 'b') | 'd') <-> 'c'", TsConfig::Simple).expect(ERROR_QUERY);
+  let baseline = to_tsquery("'d' <-> 'c'", TsConfig::Simple).expect(ERROR_QUERY);
+  assert!(query.matches(&document));
+  assert_eq!(ts_rank(&query, &document), ts_rank(&baseline, &document));
+  assert_eq!(
+    ts_rank_cd(&query, &document),
+    ts_rank_cd(&baseline, &document)
+  );
+}
+
+#[test]
+fn rank_phrase_keeps_negated_conjunct_position() {
+  let document = to_tsvector("a b c", TsConfig::Simple);
+  let query = to_tsquery("((!'a') & 'b') <-> 'c'", TsConfig::Simple).expect(ERROR_QUERY);
+  let baseline = to_tsquery("'b' <-> 'c'", TsConfig::Simple).expect(ERROR_QUERY);
+  assert!(query.matches(&document));
+  assert_eq!(ts_rank(&query, &document), ts_rank(&baseline, &document));
+  assert_eq!(
+    ts_rank_cd(&query, &document),
+    ts_rank_cd(&baseline, &document)
+  );
+}
+
+#[test]
 fn prefix_span_unions_every_matching_position() {
   let vector = to_tsvector("car cart cat", TsConfig::Simple);
   let query = to_tsquery("'car':* <-> 'cat'", TsConfig::Simple).unwrap();
@@ -333,7 +370,9 @@ fn prefix_span_unions_every_matching_position() {
       .unwrap()
       .matches(&vector)
   );
-  assert!(ts_rank_cd(&to_tsquery("'car':*", TsConfig::Simple).unwrap(), &vector) > 0.0);
+  let prefix = to_tsquery("'car':*", TsConfig::Simple).unwrap();
+  assert!(ts_rank(&prefix, &vector) > 0.0);
+  assert!(ts_rank_cd(&prefix, &vector) > 0.0);
 }
 
 #[test]

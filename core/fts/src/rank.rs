@@ -24,7 +24,10 @@ impl RankNode {
   fn new(matched: bool, span: SpanSet, score: f32) -> Self {
     Self {
       matched,
-      span,
+      // A failed operand must not leak residual positions to an enclosing
+      // `Or` or `Phrase`, which would score or match on positions the
+      // operand itself rejected.
+      span: if matched { span } else { SpanSet::default() },
       score: if matched { score } else { 0.0 },
     }
   }
@@ -113,13 +116,17 @@ fn rank_eval(
       for lexeme in vector.prefix_slice(prefix) {
         matched |= lexeme.weight_mask().intersects(mask);
         score = score.max(score_lexeme(lexeme, mask));
-        for (position, weight) in lexeme.pos_weight_li() {
-          if WeightMask::from_weight(weight).intersects(mask) {
-            if need_span {
-              pos_li.push(u32::from(position));
-            }
-            if collect_cover {
-              cover.push(position);
+        // Top-level ranking discards both positions and cover, so there is no
+        // reason to rescan every matched lexeme's position array.
+        if need_span || collect_cover {
+          for (position, weight) in lexeme.pos_weight_li() {
+            if WeightMask::from_weight(weight).intersects(mask) {
+              if need_span {
+                pos_li.push(u32::from(position));
+              }
+              if collect_cover {
+                cover.push(position);
+              }
             }
           }
         }
@@ -156,6 +163,10 @@ fn rank_eval(
           } else {
             and_span(span, node.span)
           };
+          // Boolean-true operands can still be position-disjoint (for example
+          // `!'a' & 'a'`), and the phrase layer works on positions, so the
+          // intersection, not the child flags, decides conjunction success.
+          matched &= span.is_match();
         }
         score += node.score;
         // A failed conjunction can no longer match nor keep its covers, so the
@@ -185,20 +196,20 @@ fn rank_eval(
       }
       RankNode::new(matched, span, score)
     }
-    // A negated operand must never contribute cover density.
+    // A negated operand must never contribute cover density. Inside a phrase
+    // it is a position-level complement, so the flipped span, not the child's
+    // boolean result, decides whether it matches; using the child result would
+    // fail `(!'a' & 'b')` whenever `'a'` is present even though the complement
+    // still holds at `'b'`.
     TsQuery::Not(inner) => {
       let node = rank_eval(inner, vector, mask, need_span, false, cover);
-      let span = if need_span {
+      if need_span {
         let mut span = node.span;
         span.negate = !span.negate;
-        span
+        let matched = span.is_match();
+        RankNode::new(matched, span, 0.0)
       } else {
-        SpanSet::default()
-      };
-      RankNode {
-        matched: !node.matched,
-        span,
-        score: 0.0,
+        RankNode::new(!node.matched, SpanSet::default(), 0.0)
       }
     }
     TsQuery::Phrase {
