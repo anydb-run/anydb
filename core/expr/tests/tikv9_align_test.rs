@@ -7,6 +7,24 @@ use anydb_expr::{
   PushdownGuard, SchemaHint, TiKvPushdownPolicy, UnaryOp, eval_row, is_tikv_pushable,
 };
 
+/// Oracle semantics: empty string is `NULL` and `||` ignores `NULL`.
+const ORACLE_POLICY: EvalPolicy = EvalPolicy {
+  empty_str_is_null: true,
+  concat_null_propagates: false,
+  concat_fn_null_propagates: false,
+  div_by_zero_null: false,
+  overflow_saturate: false,
+};
+
+/// MariaDB semantics: division by zero yields `NULL` and overflow saturates.
+const MARIADB_POLICY: EvalPolicy = EvalPolicy {
+  empty_str_is_null: false,
+  concat_null_propagates: true,
+  concat_fn_null_propagates: true,
+  div_by_zero_null: true,
+  overflow_saturate: true,
+};
+
 fn binary(op: BinaryOp, left: ExprId, right: ExprId) -> ExprNode {
   ExprNode::Binary { op, left, right }
 }
@@ -127,7 +145,7 @@ fn oracle_empty_string_is_null_everywhere() -> Result<(), Error> {
   let empty = [Datum::Text("")];
   let is_null = [ExprNode::Column(0), unary(UnaryOp::IsNull, ExprId(0))];
   assert_eq!(
-    eval_col(&is_null, &[], ExprId(1), &empty, EvalPolicy::ORACLE)?.as_datum(),
+    eval_col(&is_null, &[], ExprId(1), &empty, ORACLE_POLICY)?.as_datum(),
     Datum::Bool(true)
   );
 
@@ -142,7 +160,7 @@ fn oracle_empty_string_is_null_everywhere() -> Result<(), Error> {
       &[ExprId(0), ExprId(1)],
       ExprId(2),
       &empty,
-      EvalPolicy::ORACLE
+      ORACLE_POLICY
     )?
     .as_datum(),
     Datum::Text("x")
@@ -150,7 +168,7 @@ fn oracle_empty_string_is_null_everywhere() -> Result<(), Error> {
 
   let length = [ExprNode::Column(0), call(FuncId::Length, 1)];
   assert_eq!(
-    eval_col(&length, &[ExprId(0)], ExprId(1), &empty, EvalPolicy::ORACLE)?.as_datum(),
+    eval_col(&length, &[ExprId(0)], ExprId(1), &empty, ORACLE_POLICY)?.as_datum(),
     Datum::Null
   );
 
@@ -164,7 +182,7 @@ fn oracle_empty_string_is_null_everywhere() -> Result<(), Error> {
     },
   ];
   assert_eq!(
-    eval_col(&distinct, &[], ExprId(2), &empty, EvalPolicy::ORACLE)?.as_datum(),
+    eval_col(&distinct, &[], ExprId(2), &empty, ORACLE_POLICY)?.as_datum(),
     Datum::Bool(false)
   );
   Ok(())
@@ -485,7 +503,7 @@ fn pushdown_policy_guards_arithmetic_and_cast() {
       &ExprIr::from_node_li(&sum),
       ExprId(2),
       &hint,
-      EvalPolicy::MARIADB
+      MARIADB_POLICY
     )
     .is_local()
   );
@@ -501,7 +519,7 @@ fn pushdown_policy_guards_arithmetic_and_cast() {
       &ExprIr::from_node_li(&cast),
       ExprId(1),
       &hint,
-      EvalPolicy::MARIADB
+      MARIADB_POLICY
     )
     .is_local()
   );
