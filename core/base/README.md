@@ -62,8 +62,8 @@ fn main() -> Result<(), Error> {
 ### 版本与键空间
 
 - `Tso`：TiKV PD 分配的 64 位单调 Timestamp Oracle（高 46 位物理毫秒 + 低 18 位逻辑计数器），提供 `compose`、`physical_ms`、`logical`、`to_be_bytes` / `from_be_bytes`。
-- `KeyspaceId`：校验 TiKV API v2 的 24-bit 集群 keyspace ID（上限 `MAX_KEYSPACE_ID = 0x00FF_FFFF`），`api_v2_prefix` 输出 4 字节 `[b'x', b2, b1, b0]`；`api_v2_upper_bound` 给出排他上界，末位 keyspace 返回 `[b'y']` 以匹配 TiKV 的非空 `end_key` 规则。
-- `KeyPrefix`：内联栈存储的物理键前缀（`SmallVec<[u8; KEYSPACE_PREFIX_LEN]>`），提供 `from_keyspace`、`from_slice`、`pack` / `strip`、`pack_range` 与 `range`。
+- `KeyspaceId`：校验 TiKV API v2 的 24-bit 集群 keyspace ID（上限 `0x00FF_FFFF`），`api_v2_prefix` 输出 4 字节 `[b'x', b2, b1, b0]`；`api_v2_upper_bound` 给出排他上界，末位 keyspace 返回 `[b'y']` 以匹配 TiKV 的非空 `end_key` 规则。
+- `KeyPrefix`：内联栈存储的物理键前缀（内联 4 字节，不堆分配），提供 `empty`、`pack` / `strip`、`pack_range` 与 `range`。
 - `RootScope`：TiKV 集群级根隔离域，包含 `Default`（`"anydb"`）、`Named`（`named` 构造并校验非空且不含 `'/'`）与 `Id(KeyspaceId)`。
 
 ### 数值与类型

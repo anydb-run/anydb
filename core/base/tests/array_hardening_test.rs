@@ -250,7 +250,7 @@ fn timestamp_accepts_bc_and_utc_suffix_and_clock_omits_second() {
 }
 
 #[test]
-fn date_clock_and_offset_fields_reject_signed_segments() {
+fn date_clock_and_offset_field_reject_signed_segment() {
   for (ty, text) in [
     (SqlType::Date, r#"{"2024-+01-+01"}"#),
     (SqlType::Time, r#"{"12:+30:00"}"#),
@@ -311,4 +311,133 @@ fn vector_element_equality_matches_postgres() {
     zero.as_ref().any_eq(Datum::Vector(&[0.0, 2.0])),
     Some(false)
   );
+}
+
+#[test]
+fn dialect_element_array_round_trip_through_text() {
+  let year = SqlArray::from_datum_slice(SqlType::Year, &[Datum::Int2(2024), Datum::Null]).unwrap();
+  assert_eq!(year.as_ref().get_owned(0), Some(OwnedDatum::Int2(2024)));
+  assert_eq!(year.as_ref().get_owned(1), Some(OwnedDatum::Null));
+  assert_eq!(year.to_string(), "{2024,NULL}");
+  let parsed = SqlArray::parse_pg_text(SqlType::Year, b"{1999,-1}").unwrap();
+  assert_eq!(parsed.as_ref().get_owned(0), Some(OwnedDatum::Int2(1999)));
+  assert_eq!(parsed.as_ref().get_owned(1), Some(OwnedDatum::Int2(-1)));
+
+  let set = SqlArray::from_datum_slice(SqlType::Set64, &[Datum::Uint8(u64::MAX)]).unwrap();
+  assert_eq!(set.as_ref().get_owned(0), Some(OwnedDatum::Uint8(u64::MAX)));
+  assert_eq!(set.to_string(), "{18446744073709551615}");
+
+  let binary_float =
+    SqlArray::from_datum_slice(SqlType::BinaryFloat, &[Datum::Float4(1.5)]).unwrap();
+  assert_eq!(
+    binary_float.as_ref().get_owned(0),
+    Some(OwnedDatum::Float4(1.5))
+  );
+  assert_eq!(binary_float.to_string(), "{1.5}");
+
+  let binary_double =
+    SqlArray::from_datum_slice(SqlType::BinaryDouble, &[Datum::Float8(2.5)]).unwrap();
+  assert_eq!(
+    binary_double.as_ref().get_owned(0),
+    Some(OwnedDatum::Float8(2.5))
+  );
+  assert_eq!(binary_double.to_string(), "{2.5}");
+}
+
+#[test]
+fn byte_and_document_element_array_round_trip() {
+  for ty in [SqlType::Bytea, SqlType::Raw, SqlType::Blob] {
+    let arr = SqlArray::from_datum_slice(ty, &[Datum::Bytea(b"\x01\xff")]).unwrap();
+    match arr.as_ref().get_owned(0) {
+      Some(OwnedDatum::Bytea(value)) => assert_eq!(value.as_slice(), b"\x01\xff"),
+      other => panic!("unexpected {other:?}"),
+    }
+    let reparsed = SqlArray::parse_pg_text(ty, arr.to_string().as_bytes()).unwrap();
+    assert_eq!(reparsed, arr, "{ty:?}");
+  }
+
+  for ty in [SqlType::Clob, SqlType::Json] {
+    let arr = SqlArray::from_datum_slice(ty, &[Datum::Text(r#"{"a":1}"#)]).unwrap();
+    assert_eq!(arr.as_ref().get_str(0), Some(r#"{"a":1}"#));
+    let reparsed = SqlArray::parse_pg_text(ty, arr.to_string().as_bytes()).unwrap();
+    assert_eq!(reparsed, arr, "{ty:?}");
+  }
+}
+
+#[test]
+fn date_infinity_sentinel_round_trips_through_text() {
+  for (text, day, expected) in [
+    ("infinity", i32::MAX, "infinity"),
+    ("+infinity", i32::MAX, "infinity"),
+    ("-infinity", i32::MIN, "-infinity"),
+  ] {
+    let arr = SqlArray::parse_pg_text(SqlType::Date, format!("{{{text}}}").as_bytes()).unwrap();
+    assert_eq!(
+      arr.as_ref().get_owned(0),
+      Some(OwnedDatum::Date(day)),
+      "{text}"
+    );
+    assert_eq!(arr.to_string(), format!("{{{expected}}}"), "{text}");
+  }
+}
+
+#[test]
+fn invalid_utf8_text_array_element_decodes_to_none() {
+  let mut builder = SqlArrayBuilder::with_capacity(SqlType::Text, 1, false, 1).unwrap();
+  builder.push_varlen_bytes(&[0xff, 0xfe]).unwrap();
+  let array = builder.finish().unwrap();
+  let reader = array.as_ref();
+  assert_eq!(reader.raw_elem_slice(0), Some(&[0xff, 0xfe][..]));
+  assert_eq!(reader.get_datum(0), None);
+  assert_eq!(reader.get_owned(0), None);
+  assert_eq!(reader.get_str(0), None);
+}
+
+#[test]
+fn int4_and_date_never_cross_match() {
+  let day = 17_532;
+  let int_arr = SqlArray::from_datum_slice(SqlType::Int4, &[Datum::Int4(day)]).unwrap();
+  let date_arr = SqlArray::from_datum_slice(SqlType::Date, &[Datum::Date(day)]).unwrap();
+  assert_eq!(int_arr.as_ref().any_eq(Datum::Int4(day)), Some(true));
+  assert_eq!(int_arr.as_ref().any_eq(Datum::Date(day)), Some(false));
+  assert_eq!(date_arr.as_ref().any_eq(Datum::Date(day)), Some(true));
+  assert_eq!(date_arr.as_ref().any_eq(Datum::Int4(day)), Some(false));
+  assert_eq!(date_arr.as_ref().position(Datum::Int4(day), 1), None);
+  assert_eq!(int_arr.as_ref().position(Datum::Date(day), 1), None);
+}
+
+#[test]
+fn whitespace_only_empty_literal_matches_compact_form() {
+  for ty in [SqlType::Int4, SqlType::Text] {
+    let compact = SqlArray::parse_pg_text(ty, b"{}").unwrap();
+    let spaced = SqlArray::parse_pg_text(ty, b"{ }").unwrap();
+    assert_eq!(compact, spaced, "{ty:?}");
+    assert!(spaced.as_ref().is_empty());
+  }
+  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:0]={}").is_err());
+  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:0]={ }").is_err());
+}
+
+#[test]
+fn builder_rejects_pseudo_element_type() {
+  for ty in [SqlType::Void, SqlType::Trigger, SqlType::AnyArray] {
+    assert!(
+      SqlArrayBuilder::with_capacity(ty, 1, false, 0).is_err(),
+      "{ty:?}"
+    );
+    assert!(
+      SqlArrayBuilder::with_dim_li(ty, &[1], &[1], false, 0).is_err(),
+      "{ty:?}"
+    );
+  }
+}
+
+#[test]
+fn empty_pseudo_type_array_uses_a_safe_placeholder() {
+  let empty = SqlArray::empty(SqlType::Void);
+  assert!(empty.as_ref().is_empty());
+  assert!(SqlArray::from_datum_slice(SqlType::Void, &[]).is_err());
+  assert!(SqlArray::from_owned_slice(SqlType::Void, &[]).is_err());
+  assert!(SqlArray::parse_pg_text(SqlType::Void, b"{}").is_err());
+  assert!(SqlArray::parse_pg_text(SqlType::Void, b"{1}").is_err());
 }

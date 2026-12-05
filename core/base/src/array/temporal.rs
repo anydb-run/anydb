@@ -95,7 +95,7 @@ fn parse_civil_day(body: &str, bc: bool) -> Option<i64> {
 
 /// Parses a PostgreSQL `date` literal into days from the Unix epoch.
 pub(super) fn parse_date_day(text: &str) -> Option<i32> {
-  if text.eq_ignore_ascii_case("infinity") {
+  if text.eq_ignore_ascii_case("infinity") || text.eq_ignore_ascii_case("+infinity") {
     return Some(i32::MAX);
   }
   if text.eq_ignore_ascii_case("-infinity") {

@@ -15,7 +15,7 @@ pub(crate) const TSO_LEN: usize = size_of::<u64>();
 pub const TSO_LOGICAL_BITS: u32 = 18;
 
 /// Bitmask extracting the 18-bit logical counter from a [`Tso`].
-pub const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BITS) - 1;
+pub(crate) const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BITS) - 1;
 
 /// Monotonic 64-bit TiKV Timestamp Oracle (TSO) assigned by PD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

@@ -30,13 +30,13 @@ impl<'a> JsonbRef<'a> {
     Self::from_container(&raw[1..])
   }
 
-  /// Validates a container block without a leading [`JSONB_BIN_MAGIC`].
+  /// Validates a container block without a leading `JSONB_BIN_MAGIC`.
   ///
   /// Rejects a truncated payload, trailing bytes, non-monotonic offsets,
   /// unknown tags and nesting deeper than [`MAX_JSON_DEPTH`]. A client-supplied
   /// buffer therefore cannot pass validation and reach TiKV while decoding to
   /// an empty or `null` document later.
-  pub fn from_container(container: &'a [u8]) -> Option<Self> {
+  pub(crate) fn from_container(container: &'a [u8]) -> Option<Self> {
     validate_container(container, 0)?;
     Some(Self { container })
   }

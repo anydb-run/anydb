@@ -52,7 +52,7 @@ pub fn parse_array_text(raw: &str) -> Result<ParsedArrayText, Error> {
       .ok_or(Error::InvalidText("missing '=' after array bounds"))?
       .trim_start();
   }
-  if rest == "{}" {
+  if is_empty_literal(rest) {
     if !bound_li.is_empty() {
       return Err(Error::InvalidText(
         "non-empty array bounds cannot describe an empty literal",
@@ -106,6 +106,14 @@ pub fn parse_array_text(raw: &str) -> Result<ParsedArrayText, Error> {
   })
 }
 
+/// Whether `text` is an empty array literal, treating `{ }` like `{}`.
+fn is_empty_literal(text: &str) -> bool {
+  text
+    .strip_prefix('{')
+    .and_then(|inner| inner.strip_suffix('}'))
+    .is_some_and(|inner| inner.trim().is_empty())
+}
+
 fn parse_group(
   text: &str,
   cursor: &mut usize,
@@ -137,15 +145,9 @@ fn parse_group(
       .ok_or(Error::InvalidText("unterminated array literal"))?;
     if ch == b'}' {
       if count == 0 {
-        // A top-level `{}` is handled before parsing; an empty nested group
-        // such as `{{}}` is not a valid multidimensional array.
-        if depth > 0 {
-          return Err(Error::InvalidText(
-            "empty nested array dimension is not allowed",
-          ));
-        }
-        *cursor += 1;
-        break;
+        // A whitespace-only top-level group is handled before parsing, so an
+        // empty group here is always an invalid nested dimension.
+        return Err(Error::InvalidText("empty array dimension is not allowed"));
       }
       return Err(Error::InvalidText("unexpected '}' in array literal"));
     }

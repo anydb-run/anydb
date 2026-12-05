@@ -138,7 +138,7 @@ impl TimeoutCeiling {
   /// A zero parent field means the parent imposes no bound, so any child value
   /// is accepted. The first offending field is reported as its
   /// [`TimeoutKind`]. `lock_ttl_cap_ms` is a storage knob rather than a
-  /// session timeout, so it is only clamped at runtime by [`Self::clamp_to`].
+  /// session timeout, so it is not part of this validation.
   pub fn validate_child(self, parent: Self) -> Result<(), TimeoutKind> {
     for (kind, own, limit) in [
       (
@@ -187,23 +187,6 @@ impl TimeoutCeiling {
       return Err(kind);
     }
     Ok(())
-  }
-
-  /// Clamps every field to `parent`, treating a zero parent field as unbounded.
-  ///
-  /// The runtime path uses this after a tenant administrator lowers the
-  /// tenant ceiling, so existing database and role rows take effect on the
-  /// next statement without a migration.
-  #[inline]
-  pub const fn clamp_to(self, parent: Self) -> Self {
-    Self {
-      statement_ms: smaller_nonzero(self.statement_ms, parent.statement_ms),
-      transaction_ms: smaller_nonzero(self.transaction_ms, parent.transaction_ms),
-      idle_in_txn_ms: smaller_nonzero(self.idle_in_txn_ms, parent.idle_in_txn_ms),
-      lock_ms: smaller_nonzero(self.lock_ms, parent.lock_ms),
-      idle_session_ms: smaller_nonzero(self.idle_session_ms, parent.idle_session_ms),
-      lock_ttl_cap_ms: smaller_nonzero(self.lock_ttl_cap_ms, parent.lock_ttl_cap_ms),
-    }
   }
 }
 

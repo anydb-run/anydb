@@ -17,8 +17,6 @@ fn engine_kind_alias_and_keyspace_layout() -> Result<(), anydb_base::Error> {
   assert_eq!(EngineKind::MariaDb.default_port(), 3306);
   assert_eq!(EngineKind::Oracle.default_port(), 1521);
   assert_eq!(EngineKind::Valkey.default_port(), 6379);
-  assert!(!EngineKind::Valkey.is_sql());
-  assert!(EngineKind::Oracle.is_sql());
 
   assert!(KeyspaceLayout::new("").is_err());
   assert!(KeyspaceLayout::new("bad/prefix").is_err());

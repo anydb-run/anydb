@@ -28,6 +28,7 @@ pub use parse::{ParsedArrayText, parse_array_text};
 pub use reader::SqlArrayRef;
 pub use text::write_pg_array_elem;
 
+use self::elem::{fixed_elem_width, is_valid_varlen_elem};
 use crate::{
   datum::{Datum, OwnedDatum},
   error::Error,
@@ -41,13 +42,38 @@ pub(crate) const FLAG_HAS_DIM: u8 = 4;
 pub(crate) const FLAG_KNOWN: u8 = FLAG_HAS_NULL | FLAG_FIXED | FLAG_HAS_DIM;
 pub(crate) const MAX_ARRAY_DIM: usize = 6;
 
+/// Whether `ty` has a fixed-width or varlen array element representation.
+#[inline]
+const fn is_array_elem(ty: SqlType) -> bool {
+  fixed_elem_width(ty).is_some() || is_valid_varlen_elem(ty)
+}
+
+/// Rejects an element type that cannot occupy either array element layout.
+#[inline]
+fn ensure_elem_ty(elem_ty: SqlType) -> Result<(), Error> {
+  if is_array_elem(elem_ty) {
+    Ok(())
+  } else {
+    Err(Error::DatumType)
+  }
+}
+
 /// Owned flat packed PostgreSQL array stored in one contiguous byte buffer.
 #[derive(Debug, Clone)]
 pub struct SqlArray(LocalHipByt<'static>);
 
 impl SqlArray {
   /// Empty zero-dimensional array for element type `elem_ty`.
+  ///
+  /// An element type without a valid array representation (a pseudo type or an
+  /// array type id) falls back to `text`: an empty array carries no element
+  /// payload, so only the placeholder tag changes.
   pub fn empty(elem_ty: SqlType) -> Self {
+    let elem_ty = if is_array_elem(elem_ty) {
+      elem_ty
+    } else {
+      SqlType::Text
+    };
     SqlArrayBuilder::empty(elem_ty).finish_empty()
   }
 
@@ -82,6 +108,7 @@ impl SqlArray {
 
   /// Packs borrowed [`Datum`] elements for element type `elem_ty`.
   pub fn from_datum_slice(elem_ty: SqlType, item_li: &[Datum<'_>]) -> Result<Self, Error> {
+    ensure_elem_ty(elem_ty)?;
     if item_li.is_empty() {
       return Ok(Self::empty(elem_ty));
     }
@@ -95,6 +122,7 @@ impl SqlArray {
 
   /// Packs owned [`OwnedDatum`] elements for element type `elem_ty`.
   pub fn from_owned_slice(elem_ty: SqlType, item_li: &[OwnedDatum]) -> Result<Self, Error> {
+    ensure_elem_ty(elem_ty)?;
     if item_li.is_empty() {
       return Ok(Self::empty(elem_ty));
     }
@@ -121,6 +149,7 @@ impl SqlArray {
 
   /// Parses PostgreSQL array text literal `{...}` for element type `elem_ty`.
   pub fn parse_pg_text(elem_ty: SqlType, raw: &[u8]) -> Result<Self, Error> {
+    ensure_elem_ty(elem_ty)?;
     let text = from_utf8(raw).map_err(|_| Error::InvalidText("invalid utf-8 array text"))?;
     let trimmed = text.trim_ascii();
     if trimmed == "{}" {

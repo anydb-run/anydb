@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
   FLAG_FIXED, FLAG_HAS_DIM, FLAG_HAS_NULL, HEADER_LEN, MAX_ARRAY_DIM, SqlArray,
-  elem::{encode_fixed_datum, encode_inet_bytes, fixed_elem_width},
+  elem::{encode_fixed_datum, encode_inet_bytes, fixed_elem_width, is_bytea_like_elem},
   temporal::{
     parse_date_day, parse_interval, parse_time_micro, parse_time_tz, parse_timestamp_micro,
   },
@@ -77,6 +77,7 @@ impl SqlArrayBuilder {
     has_null: bool,
     blob_hint: usize,
   ) -> Result<Self, Error> {
+    super::ensure_elem_ty(elem_ty)?;
     let elem_width = fixed_elem_width(elem_ty).unwrap_or(0);
     let is_fixed = elem_width > 0;
     let ndim = u8::from(len > 0);
@@ -133,6 +134,7 @@ impl SqlArrayBuilder {
     has_null: bool,
     blob_hint: usize,
   ) -> Result<Self, Error> {
+    super::ensure_elem_ty(elem_ty)?;
     if dim_li.len() > MAX_ARRAY_DIM {
       return Err(Error::LimitExceeded("array exceeds 6 dimensions"));
     }
@@ -326,7 +328,7 @@ impl SqlArrayBuilder {
       Datum::Text(text) if is_text_like(self.elem_ty) => {
         self.push_varlen_bytes(text.as_bytes())?;
       }
-      Datum::Bytea(raw) if self.elem_ty == SqlType::Bytea => {
+      Datum::Bytea(raw) if is_bytea_like_elem(self.elem_ty) => {
         self.push_varlen_bytes(raw)?;
       }
       Datum::Jsonb(raw) if self.elem_ty == SqlType::Jsonb => {
@@ -389,7 +391,7 @@ impl SqlArrayBuilder {
           .map_err(|_| Error::InvalidText("invalid uint1"))?;
         self.push_fixed_bytes(&val.to_le_bytes())?;
       }
-      SqlType::Int2 => {
+      SqlType::Int2 | SqlType::Year => {
         let val: i16 = raw
           .trim()
           .parse()
@@ -424,7 +426,7 @@ impl SqlArrayBuilder {
           .map_err(|_| Error::InvalidText("invalid int8"))?;
         self.push_fixed_bytes(&val.to_le_bytes())?;
       }
-      SqlType::Uint8 | SqlType::PgLsn => {
+      SqlType::Uint8 | SqlType::PgLsn | SqlType::Set64 => {
         let val: u64 = raw
           .trim()
           .parse()
@@ -445,14 +447,14 @@ impl SqlArrayBuilder {
           .map_err(|_| Error::InvalidText("invalid uint128"))?;
         self.push_fixed_bytes(&val.to_le_bytes())?;
       }
-      SqlType::Float4 => {
+      SqlType::Float4 | SqlType::BinaryFloat => {
         let val: f32 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid float4"))?;
         self.push_fixed_bytes(&val.to_le_bytes())?;
       }
-      SqlType::Float8 => {
+      SqlType::Float8 | SqlType::BinaryDouble => {
         let val: f64 = raw
           .trim()
           .parse()
@@ -520,7 +522,7 @@ impl SqlArrayBuilder {
         let doc = JsonbDoc::from_json_str(raw)?;
         self.push_varlen_bytes(doc.as_bytes())?;
       }
-      SqlType::Bytea => {
+      SqlType::Bytea | SqlType::Raw | SqlType::Blob => {
         let trimmed = raw.trim();
         let raw_byte = parse_hex_bytea(trimmed)?;
         self.push_varlen_bytes(&raw_byte)?;

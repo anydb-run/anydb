@@ -3,9 +3,17 @@
 use std::str::FromStr;
 
 use anydb_base::{
-  Datum, JSONB_BIN_MAGIC, JsonbDoc, JsonbRef, SqlArray, SqlArrayBuilder, SqlArrayRef, SqlDecimal,
-  SqlType,
+  Datum, JsonbDoc, JsonbRef, SqlArray, SqlArrayBuilder, SqlArrayRef, SqlDecimal, SqlType,
 };
+
+/// Leading byte of an indexed binary JSONB document.
+const JSONB_BIN_MAGIC: u8 = 0x01;
+
+fn jsonb_doc(container: &[u8]) -> Vec<u8> {
+  let mut raw = vec![JSONB_BIN_MAGIC];
+  raw.extend_from_slice(container);
+  raw
+}
 
 fn array_buffer(flag: u8, ndim: u8, width: u16, type_id: u32, len: u32) -> Vec<u8> {
   let mut raw = Vec::new();
@@ -71,6 +79,24 @@ fn array_reader_rejects_fixed_and_unknown_type_in_varlen_layout() {
 }
 
 #[test]
+fn array_reader_rejects_pseudo_and_array_element_type() {
+  // Pseudo types and array type ids have no varlen element representation.
+  for ty in [
+    SqlType::Void,
+    SqlType::Trigger,
+    SqlType::Any,
+    SqlType::AnyElement,
+    SqlType::AnyArray,
+    SqlType::Int4Array,
+    SqlType::TextArray,
+  ] {
+    let mut raw = array_buffer(0, 0, 0, ty.type_id(), 0);
+    raw.extend_from_slice(&0_u32.to_le_bytes());
+    assert!(SqlArrayRef::from_bytes(&raw).is_none(), "{ty:?}");
+  }
+}
+
+#[test]
 fn direct_jsonb_encoding_preserves_array_dimension() {
   let mut builder =
     SqlArrayBuilder::with_dim_li(SqlType::Int4, &[2, 2], &[1, 1], false, 0).unwrap();
@@ -107,14 +133,14 @@ fn jsonb_validation_rejects_bad_scalar_and_unsorted_key() {
   bad_int.extend_from_slice(&((3_u32 << 30) | 1).to_le_bytes());
   bad_int.extend_from_slice(&((3_u32 << 29) | 4).to_le_bytes());
   bad_int.extend_from_slice(&[1, 2, 3, 4]);
-  assert!(JsonbRef::from_container(&bad_int).is_none());
+  assert!(JsonbRef::from_bytes(&jsonb_doc(&bad_int)).is_none());
 
   // Null tag must carry an empty payload.
   let mut bad_null = Vec::new();
   bad_null.extend_from_slice(&((3_u32 << 30) | 1).to_le_bytes());
   bad_null.extend_from_slice(&(1_u32).to_le_bytes());
   bad_null.push(0);
-  assert!(JsonbRef::from_container(&bad_null).is_none());
+  assert!(JsonbRef::from_bytes(&jsonb_doc(&bad_null)).is_none());
 
   // Object keys `b`, `a` are not in canonical `(length, bytes)` order.
   let mut unordered = Vec::new();
@@ -123,7 +149,7 @@ fn jsonb_validation_rejects_bad_scalar_and_unsorted_key() {
     unordered.extend_from_slice(&((5_u32 << 29) | value).to_le_bytes());
   }
   unordered.extend_from_slice(b"ba");
-  assert!(JsonbRef::from_container(&unordered).is_none());
+  assert!(JsonbRef::from_bytes(&jsonb_doc(&unordered)).is_none());
 }
 
 #[test]
@@ -144,6 +170,41 @@ fn huge_exponent_orders_the_mantissa_tail() {
     JsonbDoc::from_json_str("1.5000e99999999999999999999").unwrap(),
     shorter
   );
+}
+
+#[test]
+fn huge_exponent_compares_exactly_without_saturation() {
+  // 20 and 21 nines both overflow `i64` but still fit `i128`.
+  let twenty = JsonbDoc::from_json_str(&format!("1e{}", "9".repeat(20))).unwrap();
+  let twenty_one = JsonbDoc::from_json_str(&format!("1e{}", "9".repeat(21))).unwrap();
+  assert!(twenty_one > twenty);
+  assert!(twenty < twenty_one);
+
+  // 44 and 45 nines exceed `i128` and go through the canonical decimal digits.
+  let forty_four = JsonbDoc::from_json_str(&format!("1e{}", "9".repeat(44))).unwrap();
+  let forty_five = JsonbDoc::from_json_str(&format!("1e{}", "9".repeat(45))).unwrap();
+  assert!(forty_five > forty_four);
+  assert!(forty_four < forty_five);
+
+  // A negative exponent reverses the order of the same magnitudes.
+  let neg_twenty = JsonbDoc::from_json_str(&format!("1e-{}", "9".repeat(20))).unwrap();
+  let neg_twenty_one = JsonbDoc::from_json_str(&format!("1e-{}", "9".repeat(21))).unwrap();
+  assert!(neg_twenty > neg_twenty_one);
+  assert!(neg_twenty_one < neg_twenty);
+}
+
+#[test]
+fn huge_exponent_carry_and_borrow_stay_exact() {
+  let pow37 = format!("1{}", "0".repeat(37));
+  // `10^37 - 1` plus the single integer digit carries into `10^37`.
+  let carry = JsonbDoc::from_json_str(&format!("1e{}", "9".repeat(37))).unwrap();
+  let plain = JsonbDoc::from_json_str(&format!("0.1e{pow37}")).unwrap();
+  assert_eq!(carry, plain);
+
+  // `10^37` minus the two-digit fraction shift borrows below the threshold.
+  let borrow = JsonbDoc::from_json_str(&format!("0.01e{pow37}")).unwrap();
+  let shorter = JsonbDoc::from_json_str(&format!("1e{}8", "9".repeat(36))).unwrap();
+  assert_eq!(borrow, shorter);
 }
 
 #[test]
@@ -186,4 +247,13 @@ fn jsonb_document_reject_unvalidated_text_in_datum_json() {
 
   let err = anydb_base::write_datum_json(Datum::Jsonb(br#"{"a":1}"#), &mut out);
   assert!(err.is_err());
+}
+
+#[test]
+fn zero_with_huge_exponent_orders_between_negative_and_positive() {
+  let zero = JsonbDoc::from_json_str("0e999999999999999999999").unwrap();
+  let one = JsonbDoc::from_json_str("1e999999999999999999999").unwrap();
+  let neg_one = JsonbDoc::from_json_str("-1e999999999999999999999").unwrap();
+  assert!(zero < one);
+  assert!(zero > neg_one);
 }

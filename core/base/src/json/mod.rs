@@ -1,6 +1,6 @@
 //! Indexed binary JSONB container with `O(log K)` key lookup and `O(1)` array indexing.
 //!
-//! Documents start with [`JSONB_BIN_MAGIC`] (`0x01`) followed by a recursive container
+//! Documents start with `JSONB_BIN_MAGIC` (`0x01`) followed by a recursive container
 //! block compatible with zero-copy slicing:
 //! - Header (`u32_le`): top 2 bits = kind (`1` Array, `2` Object, `3` Scalar), low 30 bits = entry count.
 //! - `JEntry` table (`u32_le` per entry): top 3 bits = tag (`Null=0`, `False=1`, `True=2`,
@@ -29,7 +29,7 @@ use crate::error::Error;
 /// Leading magic byte distinguishing indexed binary JSONB from raw UTF-8 JSON text.
 ///
 /// Valid UTF-8 JSON documents cannot start with `0x01`.
-pub const JSONB_BIN_MAGIC: u8 = 0x01;
+pub(crate) const JSONB_BIN_MAGIC: u8 = 0x01;
 
 pub(crate) const KIND_SHIFT: u32 = 30;
 pub(crate) const COUNT_MASK: u32 = (1 << 30) - 1;
@@ -118,7 +118,7 @@ impl Ord for JsonbDoc {
 impl JsonbDoc {
   /// Parses untrusted UTF-8 JSON text and encodes it into indexed binary JSONB.
   ///
-  /// A leading [`JSONB_BIN_MAGIC`] is not accepted here: client text must never
+  /// A leading `JSONB_BIN_MAGIC` is not accepted here: client text must never
   /// be treated as an internal binary container. Use [`Self::from_raw_bytes`]
   /// for already validated binary payloads.
   pub fn from_json_bytes(raw: &[u8]) -> Result<Self, Error> {
@@ -149,7 +149,7 @@ impl JsonbDoc {
     JsonbRef::from_validated(&self.0.as_slice()[1..])
   }
 
-  /// Borrows the complete binary representation including [`JSONB_BIN_MAGIC`].
+  /// Borrows the complete binary representation including `JSONB_BIN_MAGIC`.
   #[inline]
   pub fn as_bytes(&self) -> &[u8] {
     self.0.as_slice()

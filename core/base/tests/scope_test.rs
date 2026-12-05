@@ -1,7 +1,7 @@
-use anydb_base::{
-  EngineKind, KEYSPACE_PREFIX_LEN, KeyBound, KeyPrefix, KeyRange, KeyspaceId, MAX_KEYSPACE_ID,
-  RootScope,
-};
+use anydb_base::{EngineKind, KeyPrefix, KeyRange, KeyspaceId, RootScope};
+
+const KEYSPACE_PREFIX_LEN: usize = 4;
+const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
 
 #[test]
 fn keyspace_id_enforces_24_bit_limit_and_api_v2_prefix() {
@@ -29,32 +29,16 @@ fn root_scope_default_named_and_numeric_id() {
 }
 
 #[test]
-fn key_prefix_packs_strips_and_bound_range() {
+fn key_prefix_empty_is_an_identity() {
   let empty = KeyPrefix::empty();
+  assert!(empty.is_empty());
+  assert_eq!(empty.len(), 0);
+  assert!(empty.range().is_all());
+
   let inner = KeyRange::new(b"a", b"b");
   assert_eq!(empty.pack_range(&inner), inner);
-
-  let prefix = KeyPrefix::from_keyspace(KeyspaceId::new(7).unwrap());
-  assert_eq!(prefix.len(), 4);
-  assert_eq!(prefix.as_slice(), &[b'x', 0, 0, 7]);
-
-  let packed = prefix.pack(b"t\x80\0\0\0\0\0\0\x01_r");
-  assert_eq!(
-    prefix.strip(&packed),
-    Some(b"t\x80\0\0\0\0\0\0\x01_r".as_slice())
-  );
-  assert_eq!(prefix.strip(b"wrong"), None);
-  assert!(!prefix.range().is_all());
-
-  let packed_range = prefix.pack_range(&inner);
-  assert!(packed_range.contains(&prefix.pack(b"a")));
-  assert!(!packed_range.contains(&prefix.pack(b"b")));
-
-  let open_range = KeyRange::with_bound(KeyBound::Excluded(b"a".to_vec()), KeyBound::Unbounded);
-  let packed_open = prefix.pack_range(&open_range);
-  assert!(!packed_open.contains(&prefix.pack(b"a")));
-  assert!(packed_open.contains(&prefix.pack(b"z")));
-  assert!(!packed_open.contains(&[b'x', 0, 0, 8]));
+  assert_eq!(empty.pack(b"key"), b"key");
+  assert_eq!(empty.strip(b"key"), Some(b"key".as_slice()));
 }
 
 #[test]
@@ -69,10 +53,6 @@ fn keyspace_upper_bound_matches_tikv_api_v2() {
   let upper = last.api_v2_upper_bound();
   assert_eq!(upper.as_slice(), b"y");
   assert_eq!(upper.to_vec(), vec![b'y']);
-
-  // The existing prefix range already ends at the same non-empty bound.
-  let range = KeyPrefix::from_keyspace(last).range();
-  assert!(matches!(&range.end, KeyBound::Excluded(end) if end == b"y"));
 
   // Out-of-range ids cannot be constructed at all.
   assert!(KeyspaceId::new(u32::MAX).is_err());

@@ -10,7 +10,8 @@ use super::{
   SqlArrayBuilder,
   elem::{
     cmp_elem_slice, decode_owned_varlen_elem, decode_zero_copy_elem, fixed_elem_width,
-    is_byte_comparable, is_text_like_elem, owned_array_elem_eq, raw_matches_datum, set_key_of_elem,
+    is_byte_comparable, is_text_like_elem, is_valid_varlen_elem, owned_array_elem_eq,
+    raw_matches_datum, set_key_of_elem,
   },
   text::write_pg_text,
 };
@@ -99,10 +100,11 @@ impl<'a> SqlArrayRef<'a> {
       if elem_width != 0 {
         return None;
       }
-      // The varlen layout is only valid for a known non-fixed element type;
-      // an arbitrary type id must not degrade into `Unknown` or `Bytea`.
+      // The varlen layout is only valid for an element type that explicitly
+      // supports it; a fixed, pseudo or array type id must not degrade into
+      // `Unknown` or `Bytea`.
       let ty = SqlType::from_type_id(elem_type_id)?;
-      if fixed_elem_width(ty).is_some() {
+      if !is_valid_varlen_elem(ty) {
         return None;
       }
       let offset_byte_len = elem_cnt.checked_add(1)?.checked_mul(4)?;
@@ -183,7 +185,7 @@ impl<'a> SqlArrayRef<'a> {
 
   /// Whether elements are stored at fixed byte stride.
   #[inline]
-  pub const fn is_fixed(&self) -> bool {
+  pub(crate) const fn is_fixed(&self) -> bool {
     (self.0[0] & FLAG_FIXED) != 0
   }
 
@@ -373,24 +375,6 @@ impl<'a> SqlArrayRef<'a> {
       return Some(borrowed.into_owned());
     }
     decode_owned_varlen_elem(ty, slice)
-  }
-
-  /// Random subscript using PostgreSQL's lower bound (`1` by default) for 1D arrays.
-  ///
-  /// Returns `OwnedDatum::Null` when out of bounds or element is `NULL`, matching PostgreSQL.
-  #[inline]
-  pub fn get_1based_owned(&self, pg_idx: i64) -> OwnedDatum {
-    if self.ndim() != 1 {
-      return OwnedDatum::Null;
-    }
-    let lbound = self.lbound(0).unwrap_or(1) as i64;
-    let Some(rel) = pg_idx.checked_sub(lbound) else {
-      return OwnedDatum::Null;
-    };
-    if rel < 0 || rel as usize >= self.len() {
-      return OwnedDatum::Null;
-    }
-    self.get_owned(rel as usize).unwrap_or(OwnedDatum::Null)
   }
 
   /// PostgreSQL `@>` containment: every element in `other` matches a non-null element in `self`.

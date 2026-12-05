@@ -1,4 +1,4 @@
-use anydb_base::SqlType;
+use anydb_base::{BatchChunk, SqlType};
 
 #[test]
 fn every_type_round_trip_through_type_id() {
@@ -64,10 +64,11 @@ fn dialect_type_name_and_category() {
 
 #[test]
 fn width_and_category() {
-  assert_eq!(SqlType::Int4.fixed_width(), Some(4));
-  assert_eq!(SqlType::Int128.fixed_width(), Some(16));
-  assert_eq!(SqlType::Timestamp.fixed_width(), Some(8));
-  assert_eq!(SqlType::Text.fixed_width(), None);
+  let chunk = BatchChunk::new(&[SqlType::Int4, SqlType::Int128, SqlType::Timestamp]).unwrap();
+  assert_eq!(chunk.column(0).unwrap().width(), 4);
+  assert_eq!(chunk.column(1).unwrap().width(), 16);
+  assert_eq!(chunk.column(2).unwrap().width(), 8);
+  assert!(BatchChunk::new(&[SqlType::Text]).is_err());
   assert!(SqlType::Numeric.is_numeric());
   assert!(SqlType::Float8.is_numeric());
   assert!(SqlType::Int4.is_integer());

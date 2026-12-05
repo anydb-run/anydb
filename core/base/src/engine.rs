@@ -3,7 +3,6 @@
 use core::fmt;
 
 use hipstr::LocalHipStr;
-use strum::EnumIter;
 
 use crate::error::{Error, Result};
 
@@ -18,10 +17,10 @@ pub(crate) const MAX_KEYSPACE_PREFIX_LEN: usize = 12;
 pub(crate) const MAX_KEYSPACE_NAME_LEN: usize = 20;
 
 /// Default instance keyspace prefix when unset in configuration.
-pub const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
+pub(crate) const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
 
 /// Concrete database engine modules supported by anydb.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, EnumIter)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum EngineKind {
   /// PostgreSQL wire and SQL engine (`5432`).
@@ -67,13 +66,6 @@ impl EngineKind {
       Self::Oracle => 1521,
       Self::Valkey => 6379,
     }
-  }
-
-  /// Whether this engine executes SQL statements through `sql/plan` and `sql/exec`.
-  #[inline]
-  #[must_use]
-  pub const fn is_sql(self) -> bool {
-    !matches!(self, Self::Valkey)
   }
 
   /// Parses an engine name or common ecosystem alias (case-insensitive).
