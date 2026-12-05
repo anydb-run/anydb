@@ -286,7 +286,8 @@ fn expand_query_term(
       TermExpand::Query(TsQuery::Lexeme(norm))
     };
   }
-  let mut alt_li = Vec::new();
+  let mut single: Option<TsQuery> = None;
+  let mut alt_li: Option<Vec<TsQuery>> = None;
   let mut first = true;
   let mut stopword = false;
   expand_each(
@@ -301,17 +302,28 @@ fn expand_query_term(
         first = false;
         stopword = is_cfg_stopword(cfg, lex_cfg.lang, form);
       }
-      if !stopword {
-        alt_li.push(TsQuery::Lexeme(form.into()));
+      if stopword {
+        return;
+      }
+      let query = TsQuery::Lexeme(form.into());
+      if let Some(alt_li) = &mut alt_li {
+        alt_li.push(query);
+      } else if let Some(prev) = single.take() {
+        // Allocate the alternative list only once a second form appears.
+        alt_li = Some(vec![prev, query]);
+      } else {
+        single = Some(query);
       }
     },
   );
   if stopword {
     TermExpand::Stopword
-  } else if alt_li.is_empty() {
-    TermExpand::Empty
-  } else {
+  } else if let Some(alt_li) = alt_li {
     TermExpand::Query(TsQuery::or_li(alt_li))
+  } else if let Some(single) = single {
+    TermExpand::Query(single)
+  } else {
+    TermExpand::Empty
   }
 }
 
@@ -347,28 +359,30 @@ impl QueryParser<'_> {
   }
 
   fn parse_or(&mut self) -> Result<Option<TsQuery>, TsError> {
-    let mut item_li = Vec::new();
-    if let Some(first) = self.parse_and()? {
-      item_li.push(first);
-    }
+    let mut single = self.parse_and()?;
+    let mut item_li: Option<Vec<TsQuery>> = None;
     loop {
       self.skip_space();
       if self.byte_li.get(self.index) != Some(&b'|') {
         break;
       }
       self.index += 1;
-      if let Some(next) = self.parse_and()? {
-        item_li.push(next);
-      }
+      let Some(next) = self.parse_and()? else {
+        continue;
+      };
+      // Allocate the operand list only once a second operand exists.
+      let item_li = item_li.get_or_insert_with(|| single.take().into_iter().collect());
+      item_li.push(next);
     }
-    Ok((!item_li.is_empty()).then(|| TsQuery::or_li(item_li)))
+    match item_li {
+      Some(item_li) => Ok(Some(TsQuery::or_li(item_li))),
+      None => Ok(single),
+    }
   }
 
   fn parse_and(&mut self) -> Result<Option<TsQuery>, TsError> {
-    let mut item_li = Vec::new();
-    if let Some(first) = self.parse_phrase()? {
-      item_li.push(first);
-    }
+    let mut single = self.parse_phrase()?;
+    let mut item_li: Option<Vec<TsQuery>> = None;
     loop {
       self.skip_space();
       // Only an explicit `&` continues an AND; a bare operand is a syntax
@@ -377,11 +391,17 @@ impl QueryParser<'_> {
         Some(b'&') => self.index += 1,
         _ => break,
       }
-      if let Some(next) = self.parse_phrase()? {
-        item_li.push(next);
-      }
+      let Some(next) = self.parse_phrase()? else {
+        continue;
+      };
+      // Allocate the operand list only once a second operand exists.
+      let item_li = item_li.get_or_insert_with(|| single.take().into_iter().collect());
+      item_li.push(next);
     }
-    Ok((!item_li.is_empty()).then(|| TsQuery::and_li(item_li)))
+    match item_li {
+      Some(item_li) => Ok(Some(TsQuery::and_li(item_li))),
+      None => Ok(single),
+    }
   }
 
   fn parse_phrase(&mut self) -> Result<Option<TsQuery>, TsError> {

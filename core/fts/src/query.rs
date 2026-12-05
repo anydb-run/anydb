@@ -122,7 +122,14 @@ impl TsQuery {
   ///
   /// An empty [`Self::And`] is the boolean `FALSE` sentinel, so any operand list
   /// containing one collapses to `FALSE` instead of dropping the sentinel.
-  pub fn and_li(item_li: Vec<Self>) -> Self {
+  pub fn and_li(mut item_li: Vec<Self>) -> Self {
+    match item_li.as_slice() {
+      [] => return Self::And(Vec::new()),
+      [item] if !matches!(item, Self::And(_) | Self::Or(_)) => {
+        return item_li.pop().unwrap_or_else(|| Self::And(Vec::new()));
+      }
+      _ => {}
+    }
     let mut out = Vec::with_capacity(item_li.len());
     for item in item_li {
       match item {
@@ -132,7 +139,6 @@ impl TsQuery {
       }
     }
     match out.len() {
-      0 => Self::And(out),
       1 => out.pop().unwrap_or_else(|| Self::And(Vec::new())),
       _ => Self::And(out),
     }
@@ -140,6 +146,13 @@ impl TsQuery {
 
   /// Combines operands with `OR`, flattening and collapsing trivial shapes.
   pub(crate) fn or_li(mut item_li: Vec<Self>) -> Self {
+    match item_li.as_slice() {
+      [] => return Self::Or(Vec::new()),
+      [item] if !matches!(item, Self::And(_) | Self::Or(_)) => {
+        return item_li.pop().unwrap_or_else(|| Self::Or(Vec::new()));
+      }
+      _ => {}
+    }
     let mut out = Vec::with_capacity(item_li.len());
     for item in item_li.drain(..) {
       match item {
@@ -148,8 +161,7 @@ impl TsQuery {
       }
     }
     match out.len() {
-      0 => Self::Or(out),
-      1 => out.pop().unwrap_or(Self::Or(Vec::new())),
+      1 => out.pop().unwrap_or_else(|| Self::Or(Vec::new())),
       _ => Self::Or(out),
     }
   }

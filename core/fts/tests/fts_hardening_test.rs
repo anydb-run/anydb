@@ -466,6 +466,52 @@ fn duplicate_lexeme_keeps_highest_weight_per_position() {
 }
 
 #[test]
+fn single_operand_query_collapses_to_bare_operand() {
+  assert_eq!(
+    to_tsquery("'cat'", TsConfig::Simple).expect(ERROR_QUERY),
+    TsQuery::lexeme("cat")
+  );
+  assert_eq!(
+    plainto_tsquery("cat", TsConfig::Simple),
+    TsQuery::lexeme("cat")
+  );
+  // A `|` whose right operand is a stop word leaves one operand, which must
+  // not be wrapped in an `Or` node.
+  assert_eq!(
+    to_tsquery("'cat' | 'the'", TsConfig::English).expect(ERROR_QUERY),
+    TsQuery::lexeme("cat")
+  );
+  assert_eq!(
+    to_tsquery("('cat')", TsConfig::Simple).expect(ERROR_QUERY),
+    TsQuery::lexeme("cat")
+  );
+}
+
+#[test]
+fn multi_operand_query_keeps_operator_shape() {
+  assert_eq!(
+    to_tsquery("'cat' | 'dog'", TsConfig::Simple).expect(ERROR_QUERY),
+    TsQuery::Or(vec![TsQuery::lexeme("cat"), TsQuery::lexeme("dog")])
+  );
+  assert_eq!(
+    to_tsquery("'cat' & 'dog'", TsConfig::Simple).expect(ERROR_QUERY),
+    TsQuery::And(vec![TsQuery::lexeme("cat"), TsQuery::lexeme("dog")])
+  );
+}
+
+#[test]
+fn concat_shift_uses_last_position_under_mixed_weight_tags() {
+  // `'a'` packs position 2 with tag `D` and position 7 with tag `B`, so the
+  // packed words are not numerically ordered; the ascending-position invariant
+  // still makes the last word the maximum position.
+  let first = TsVector::parse("'a':2D,7B").expect(ERROR_VECTOR);
+  let other = TsVector::parse("'b':1D 'c':1D,2D,3D").expect(ERROR_VECTOR);
+  let merged = first.concat(other);
+  assert_eq!(merged.to_string(), "'a':2,7B 'b':8 'c':8,9,10");
+  assert_eq!(merged.position_li("c").collect::<Vec<_>>(), [8, 9, 10]);
+}
+
+#[test]
 fn stripped_duplicate_lexeme_keeps_best_weight() {
   let left = TsVector::parse("'cat':1C")
     .expect(ERROR_VECTOR)

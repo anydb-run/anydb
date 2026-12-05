@@ -432,18 +432,21 @@ impl TsVector {
   /// Concatenates `other` after shifting its positions past the maximum position of `self`.
   #[must_use]
   pub fn concat(self, mut other: Self) -> Self {
+    // Each lexeme stores positions in ascending order, so its last word holds
+    // the largest position and the scan stays O(lexeme count).
     let shift = self
       .lexeme_li
       .iter()
-      .flat_map(|lexeme| lexeme.position_li())
+      .filter_map(|lexeme| lexeme.pos_word_li.last().copied().map(unpack_pos))
       .max()
       .unwrap_or(0);
     if shift > 0 {
+      let mut pair_li: SmallVec<[(u16, u8); 8]> = SmallVec::new();
       for lexeme in &mut other.lexeme_li {
         if lexeme.position_cnt() == 0 {
           continue;
         }
-        let mut pair_li: SmallVec<[(u16, u8); 8]> = SmallVec::with_capacity(lexeme.position_cnt());
+        pair_li.clear();
         for (position, weight) in lexeme.pos_weight_li() {
           pair_li.push((position.saturating_add(shift).min(POSITION_MAX), weight));
         }
