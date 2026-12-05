@@ -6,6 +6,7 @@
 //! while invalidating cached snapshots and plans via `catalog_epoch`.
 
 use anydb_parser::{CreateObject, Node, NodeId};
+use anydb_pg_proto::pg_error;
 mod ddl;
 pub(crate) mod dml;
 pub(crate) mod exec_bridge;
@@ -23,6 +24,7 @@ use anydb_base::{
   TimeoutCeiling, TimeoutCfg, TimeoutKind, now_us,
 };
 use anydb_catalog::{BoundedLru, DatabaseMeta, TableMeta};
+use anydb_engine_spi::SessionIdentity;
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_fts::TiKvGinStore;
@@ -34,16 +36,14 @@ use anydb_pg_err::{
   SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR,
 };
 use anydb_pg_proto::{
-  CLIENT_ENCODING, DATE_STYLE, DecodeBuf, FieldDescription, FormatCode, INTEGER_DATETIMES,
-  SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, TIME_ZONE,
-  decode_pg_array_binary_with, decode_pg_array_text, encode_datum_text, encode_datum_typed,
+  BindReq, CLIENT_ENCODING, CopyOutStart, DATE_STYLE, DecodeBuf, ExecOutput, FieldDescription,
+  FormatCode, GucDelta, GucSetting, INTEGER_DATETIMES, NotificationItem, PgResult, RowBatch,
+  SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, SqlSessionSpi,
+  StmtDescription, TIME_ZONE, TransactionStatus, decode_pg_array_binary_with, decode_pg_array_text,
+  encode_datum_text, encode_datum_typed,
 };
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
 use anydb_pg_server::notify::{Notification, NotifyBuffer};
-use anydb_pg_spi::{
-  ExecOutput, GucDelta, GucSetting, NotificationItem, PgResult, RowBatch, SessionAuth,
-  SqlSessionSpi, StmtDescription, TxnState,
-};
 use anydb_plan::{
   BindContext, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta, RoleContext, StmtKind,
   opt::prune_columns,
@@ -56,11 +56,12 @@ use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOut
 use anydb_sysview::ReplicationSlotMeta;
 use hio::{
   chan::{MAsyncTx, mpmc},
+  select,
   sync::Mutex,
   time::{sleep, timeout_at},
   yield_now,
 };
-use hio_sync::AbortToken;
+use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 use itoa::Buffer as ItoaBuffer;
@@ -194,30 +195,30 @@ fn render_output_slice<'a>(
   suspended: bool,
 ) -> ExecOutput<'a> {
   if let Some(copy) = &out.copy_out {
-    return ExecOutput::CopyOut {
+    return ExecOutput::CopyOut(CopyOutStart {
       binary: copy.binary,
-      col_format_li: copy.col_format_li.clone(),
-      chunk_li: copy.chunk_li.clone(),
-      cmd_tag: out.tag.clone(),
-    };
+      col_format_li: Cow::Borrowed(copy.col_format_li.as_slice()),
+      cmd_tag: Cow::Borrowed(out.tag.as_str()),
+    });
   }
   if let Some(copy) = &out.copy_in {
+    let col_format_li = vec![
+      if copy.binary {
+        FormatCode::Binary
+      } else {
+        FormatCode::Text
+      };
+      copy.col_cnt
+    ];
     return ExecOutput::CopyIn {
       binary: copy.binary,
-      col_format_li: vec![
-        if copy.binary {
-          FormatCode::Binary
-        } else {
-          FormatCode::Text
-        };
-        copy.col_cnt
-      ],
+      col_format_li: Cow::Owned(col_format_li),
     };
   }
   let total = out.row_cnt();
   if out.col_name_li.is_empty() && total == 0 {
     return ExecOutput::Command {
-      cmd_tag: out.tag.clone(),
+      cmd_tag: Cow::Borrowed(out.tag.as_str()),
     };
   }
   let col_li = out
@@ -238,7 +239,7 @@ fn render_output_slice<'a>(
     (start..end)
       .map(|row_idx| {
         let base = row_idx * col_cnt;
-        let fields: Vec<Option<&'a [u8]>> = out.flat_span_li[base..base + col_cnt]
+        let fields: Vec<Option<&[u8]>> = out.flat_span_li[base..base + col_cnt]
           .iter()
           .map(|&(pos, len)| {
             if pos == FLAT_NULL_START {
@@ -261,7 +262,7 @@ fn render_output_slice<'a>(
   ExecOutput::RowSet(RowBatch {
     col_li,
     row_li,
-    cmd_tag: out.tag.clone(),
+    cmd_tag: Cow::Borrowed(out.tag.as_str()),
     suspended,
   })
 }
@@ -431,11 +432,11 @@ impl SqlCursor {
 /// Embedded executor bound to one authenticated session.
 pub struct EmbedSqlSession {
   engine: Rc<EngineCtx>,
-  auth: SessionAuth,
+  auth: SessionIdentity,
   session_timeout: TimeoutCfg,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   txn_start: Option<Instant>,
-  txn_state: TxnState,
+  txn_state: TransactionStatus,
   guc: HashMap<String, String>,
   prepared: HashMap<String, Prepared>,
   portal: HashMap<String, Portal>,
@@ -457,6 +458,10 @@ pub struct EmbedSqlSession {
   out_tag: String,
   out_copy: Option<CopyOutPayload>,
   out_copy_in: Option<CopyInPayload>,
+  /// Chunks of the active `COPY TO STDOUT` stream pulled by the server.
+  active_copy_out: Vec<Vec<u8>>,
+  /// Read offset into `active_copy_out`.
+  copy_out_off: usize,
   copy_in_state: Option<CopyInState>,
   out_suspended: bool,
   /// Outputs of the statements completed by the current simple query.
@@ -473,6 +478,8 @@ pub struct EmbedSqlSession {
   metrics: Rc<RuntimeMetrics>,
   /// Tier-2 session identifier used for `LISTEN`/`NOTIFY` fan-out.
   tier2_id: u64,
+  /// Event-driven wake handle signalled by the Tier-2 notification fan-out.
+  notify_wake: Rc<Notify>,
   /// Wire backend process id published by the server.
   backend_pid: u32,
   /// Notifications staged inside the current transaction.
@@ -524,11 +531,12 @@ struct CteOutput<'a> {
 impl EmbedSqlSession {
   /// Opens a session for one authenticated login.
   #[must_use]
-  pub fn new(engine: Rc<EngineCtx>, auth: SessionAuth) -> Self {
+  pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity) -> Self {
     let defer_autoid = engine.on_conflict_defer_autoid;
     let metrics = Rc::clone(&engine.metrics);
     let usage_tx = engine.usage_tx.borrow().clone();
     let tier2_id = engine.tier2.new_session();
+    let notify_wake = engine.tier2.wake_handle(tier2_id);
     let plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
     Self {
       engine,
@@ -536,7 +544,7 @@ impl EmbedSqlSession {
       session_timeout: TimeoutCfg::default(),
       txn: None,
       txn_start: None,
-      txn_state: TxnState::Idle,
+      txn_state: TransactionStatus::Idle,
       guc: HashMap::new(),
       prepared: HashMap::new(),
       portal: HashMap::new(),
@@ -558,6 +566,8 @@ impl EmbedSqlSession {
       out_tag: String::new(),
       out_copy: None,
       out_copy_in: None,
+      active_copy_out: Vec::new(),
+      copy_out_off: 0,
       copy_in_state: None,
       out_suspended: false,
       multi_out: Vec::new(),
@@ -569,6 +579,7 @@ impl EmbedSqlSession {
       defer_autoid,
       metrics,
       tier2_id,
+      notify_wake,
       backend_pid: 0,
       notify_buf: NotifyBuffer::new(),
       gin_pending: Rc::new(RefCell::new(GinPending::default())),
@@ -688,11 +699,11 @@ impl EmbedSqlSession {
   fn stage_eval_notify(&mut self, effect: &EvalEffect) -> PgResult<()> {
     for (channel, payload) in &effect.notify_li {
       let notification = Notification::new(channel, payload)
-        .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+        .map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
       self
         .notify_buf
         .notify_one(notification)
-        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     }
     Ok(())
   }
@@ -704,7 +715,7 @@ impl EmbedSqlSession {
       .tier2
       .take_pending(self.tier2_id)
       .into_iter()
-      .map(|(_, channel, payload)| (channel, payload))
+      .map(|(_, channel, payload)| (channel.to_string(), payload.to_string()))
       .collect()
   }
 
@@ -720,19 +731,34 @@ impl EmbedSqlSession {
     Box::pin(async move {
       const STMT: &str = "anydb$copy_in";
       const PORTAL: &str = "anydb$copy_in";
-      self.parse(STMT, insert_sql, &[]).await?;
-      let fmt_code = if binary { 1_i16 } else { 0_i16 };
+      self
+        .parse(STMT, insert_sql, &[], TimeoutBudget::empty(), abort)
+        .await?;
+      let fmt_code = if binary {
+        FormatCode::Binary
+      } else {
+        FormatCode::Text
+      };
       let mut cnt = 0_u64;
       for row in row_li {
         if abort.is_aborted() {
           self.abort_statement().await?;
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_QUERY_CANCELED,
             "canceling statement due to user request",
           ));
         }
         let fmt_li = vec![fmt_code; row.len()];
-        self.bind(PORTAL, STMT, &fmt_li, row, &[]).await?;
+        let val_li: Vec<Option<&[u8]>> = row.iter().map(|value| value.as_deref()).collect();
+        self
+          .bind(BindReq {
+            portal: PORTAL,
+            stmt: STMT,
+            param_format_li: &fmt_li,
+            param_val_li: &val_li,
+            result_format_li: &[],
+          })
+          .await?;
         let out = self.execute_portal(PORTAL, 0, timeout, abort).await?;
         drop(out);
         cnt = cnt.saturating_add(1);
@@ -772,7 +798,7 @@ impl EmbedSqlSession {
 
   /// Authentication facts of the session.
   #[inline]
-  pub const fn auth(&self) -> &SessionAuth {
+  pub const fn auth(&self) -> &SessionIdentity {
     &self.auth
   }
 
@@ -897,7 +923,7 @@ impl EmbedSqlSession {
         return pinned(|| self.exec_rollback()).await;
       }
 
-      if self.txn_state == TxnState::Failed {
+      if self.txn_state == TransactionStatus::FailedTransaction {
         return Err(failed_txn_diag());
       }
 
@@ -1001,7 +1027,7 @@ impl EmbedSqlSession {
 
       if is_ddl_keyword(text) {
         let catalog = pinned(|| self.catalog_snapshot()).await?;
-        let explicit = self.txn_state == TxnState::InTxn;
+        let explicit = self.txn_state == TransactionStatus::InTransaction;
         if self.txn.is_none() {
           self.txn = Some(Rc::new(Mutex::new(
             pinned(|| self.begin_txn_with(budget, IsolationLevel::ReadCommitted)).await?,
@@ -1082,7 +1108,7 @@ impl EmbedSqlSession {
         })
       })
       .await;
-      if outcome.is_err() && self.txn_state == TxnState::InTxn {
+      if outcome.is_err() && self.txn_state == TransactionStatus::InTransaction {
         let _ = pinned(|| self.abort_statement()).await;
       }
       outcome
@@ -1122,7 +1148,7 @@ impl EmbedSqlSession {
         .engine
         .tier2
         .register_function(text, replace)
-        .map_err(|err| PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
+        .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
       self.engine.persist_embed_meta().await.map_err(store_diag)?;
       self.engine.bump_catalog_epoch();
       self.cached_catalog = None;
@@ -1137,7 +1163,7 @@ impl EmbedSqlSession {
         .engine
         .tier2
         .register_function(text, replace)
-        .map_err(|err| PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
+        .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
       self.engine.persist_embed_meta().await.map_err(store_diag)?;
       self.engine.bump_catalog_epoch();
       self.cached_catalog = None;
@@ -1148,7 +1174,7 @@ impl EmbedSqlSession {
       let name = routine_name(text)
         .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing routine name"))?;
       if !self.engine.tier2.has_function(&name) {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           anydb_pg_err::SQLSTATE_UNDEFINED_FUNCTION,
           format!("procedure \"{name}\" does not exist"),
         ));
@@ -1178,7 +1204,7 @@ impl EmbedSqlSession {
         .engine
         .tier2
         .listen(self.tier2_id, &channel)
-        .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err))?;
+        .map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err))?;
       self.out_tag = String::from("LISTEN");
       return Ok(true);
     }
@@ -1189,7 +1215,7 @@ impl EmbedSqlSession {
         .engine
         .tier2
         .unlisten(self.tier2_id, channel)
-        .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err))?;
+        .map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err))?;
       self.out_tag = String::from("UNLISTEN");
       return Ok(true);
     }
@@ -1197,12 +1223,12 @@ impl EmbedSqlSession {
       let (channel, payload) =
         parse_notify(text).ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "invalid NOTIFY"))?;
       let notification = Notification::new(&channel, &payload)
-        .map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+        .map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
       self
         .notify_buf
         .notify_one(notification)
-        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      if self.txn_state == TxnState::Idle {
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      if self.txn_state == TransactionStatus::Idle {
         let committed = self.notify_buf.commit();
         self
           .engine
@@ -1221,7 +1247,7 @@ impl EmbedSqlSession {
     routine: Option<&str>,
     budget: TimeoutBudget,
   ) -> PgResult<Option<OwnedDatum>> {
-    let explicit = self.txn_state == TxnState::InTxn;
+    let explicit = self.txn_state == TransactionStatus::InTransaction;
     if self.txn.is_none() {
       self.txn = Some(Rc::new(Mutex::new(
         self
@@ -1254,7 +1280,7 @@ impl EmbedSqlSession {
           (Ok(scalar), host.txn_commit, host.txn_rollback)
         }
         Err(err) => {
-          return Err(PgDiag::new(SQLSTATE_INTERNAL_ERROR, err));
+          return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err));
         }
       }
     };
@@ -1266,7 +1292,7 @@ impl EmbedSqlSession {
       self.gin_discard();
       self.notify_buf.rollback();
       self.txn_start = None;
-      self.txn_state = TxnState::Idle;
+      self.txn_state = TransactionStatus::Idle;
     } else if host_commit || !explicit {
       self.release_xact_advisory();
       if let Some(rc) = self.txn.take()
@@ -1282,7 +1308,7 @@ impl EmbedSqlSession {
           .tier2
           .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
         self.txn_start = None;
-        self.txn_state = TxnState::Idle;
+        self.txn_state = TransactionStatus::Idle;
       }
     }
     res
@@ -1297,7 +1323,7 @@ impl EmbedSqlSession {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<()> {
-    let explicit = self.txn_state == TxnState::InTxn;
+    let explicit = self.txn_state == TransactionStatus::InTransaction;
     if self.txn.is_none() {
       let txn = self
         .begin_txn_with(budget, IsolationLevel::ReadCommitted)
@@ -1305,7 +1331,7 @@ impl EmbedSqlSession {
       self.txn = Some(Rc::new(Mutex::new(txn)));
     }
     if !explicit {
-      self.txn_state = TxnState::InTxn;
+      self.txn_state = TransactionStatus::InTransaction;
     }
     let outcome = Box::pin(self.do_stmt_run(plan, &plan.stmt_li, budget, abort)).await;
     match outcome {
@@ -1314,12 +1340,12 @@ impl EmbedSqlSession {
           if let Some(txn_rc) = self.txn.take()
             && let Err(err) = pinned(|| self.commit_txn(txn_rc)).await
           {
-            self.txn_state = TxnState::Idle;
+            self.txn_state = TransactionStatus::Idle;
             return Err(store_diag(err));
           }
           self.release_xact_advisory();
           self.txn_start = None;
-          self.txn_state = TxnState::Idle;
+          self.txn_state = TransactionStatus::Idle;
         }
         Ok(())
       }
@@ -1372,7 +1398,7 @@ impl EmbedSqlSession {
           }
         }
         _ => {
-          return Err(PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, "DO statement"));
+          return Err(pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, "DO statement"));
         }
       }
     }
@@ -1435,7 +1461,7 @@ impl EmbedSqlSession {
       self.txn_start = Some(txn_start);
       self.txn = Some(Rc::new(Mutex::new(txn)));
     }
-    self.txn_state = TxnState::InTxn;
+    self.txn_state = TransactionStatus::InTransaction;
     self.out_tag = String::from("BEGIN");
     Ok(())
   }
@@ -1482,7 +1508,7 @@ impl EmbedSqlSession {
       .await
       .map_err(store_error_diag)?;
     self.gin_pending.borrow_mut().rollback_to(name);
-    self.txn_state = TxnState::InTxn;
+    self.txn_state = TransactionStatus::InTransaction;
     self.out_tag = String::from("ROLLBACK");
     Ok(())
   }
@@ -1496,13 +1522,13 @@ impl EmbedSqlSession {
       .advisory
       .borrow_mut()
       .release_xact(self.advisory_session());
-    if self.txn_state == TxnState::Failed {
+    if self.txn_state == TransactionStatus::FailedTransaction {
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
       }
       self.gin_discard();
       self.notify_buf.rollback();
-      self.txn_state = TxnState::Idle;
+      self.txn_state = TransactionStatus::Idle;
       self.out_tag = String::from("ROLLBACK");
       return Ok(());
     }
@@ -1511,7 +1537,7 @@ impl EmbedSqlSession {
     {
       self.gin_discard();
       self.notify_buf.rollback();
-      self.txn_state = TxnState::Idle;
+      self.txn_state = TransactionStatus::Idle;
       return Err(store_error_diag(err));
     }
     let committed = self.notify_buf.commit();
@@ -1519,7 +1545,7 @@ impl EmbedSqlSession {
       .engine
       .tier2
       .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
-    self.txn_state = TxnState::Idle;
+    self.txn_state = TransactionStatus::Idle;
     self.out_tag = String::from("COMMIT");
     Ok(())
   }
@@ -1544,7 +1570,7 @@ impl EmbedSqlSession {
       return Err(store_diag(err));
     }
     self.notify_buf.rollback();
-    self.txn_state = TxnState::Idle;
+    self.txn_state = TransactionStatus::Idle;
     self.out_tag = String::from("ROLLBACK");
     Ok(())
   }
@@ -1559,19 +1585,19 @@ impl EmbedSqlSession {
     let (name, query) = parse_declare(text)
       .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "syntax error in DECLARE CURSOR"))?;
     if find_keyword(text, "WITH HOLD", 0).is_some() {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         "holdable cursors are not supported",
       ));
     }
-    if self.txn_state != TxnState::InTxn {
-      return Err(PgDiag::new(
+    if self.txn_state != TransactionStatus::InTransaction {
+      return Err(pg_error(
         SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
         "DECLARE CURSOR can only be used in transaction blocks",
       ));
     }
     if self.cursor.contains_key(&name) {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_DUPLICATE_CURSOR,
         format!("cursor \"{name}\" already exists"),
       ));
@@ -1618,7 +1644,7 @@ impl EmbedSqlSession {
       .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "syntax error in FETCH"))?;
     let (col_name_li, col_ty_li, row_li, taken) = {
       let Some(cursor) = self.cursor.get_mut(&name) else {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           SQLSTATE_INVALID_CURSOR_NAME,
           format!("cursor \"{name}\" does not exist"),
         ));
@@ -1665,7 +1691,7 @@ impl EmbedSqlSession {
     } else {
       let name = clean_ident(rest);
       if self.cursor.remove(&name).is_none() {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           SQLSTATE_INVALID_CURSOR_NAME,
           format!("cursor \"{name}\" does not exist"),
         ));
@@ -1712,8 +1738,8 @@ impl EmbedSqlSession {
       || (starts_with_ci(rest, "TRANSACTION") && rest[11..].starts_with(char::is_whitespace))
     {
       if contains_ci(rest, "SNAPSHOT") {
-        if self.txn_state != TxnState::InTxn {
-          return Err(PgDiag::new(
+        if self.txn_state != TransactionStatus::InTransaction {
+          return Err(pg_error(
             "25001",
             "SET TRANSACTION SNAPSHOT can only be used in a transaction block",
           ));
@@ -1738,11 +1764,11 @@ impl EmbedSqlSession {
             )
           })?;
         let record = SnapshotRecord::decode(&raw)
-          .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         if record.db_id != self.auth.db_id.get()
           || !record.is_live(u64::try_from(now_us()).unwrap_or(0))
         {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_INVALID_PARAMETER_VALUE,
             format!("invalid snapshot identifier \"{snap_name}\""),
           ));
@@ -1751,7 +1777,7 @@ impl EmbedSqlSession {
           let mut guard = txn_rc.lock().await;
           if !guard.overlay().is_empty() {
             self.txn = Some(Rc::clone(&txn_rc));
-            return Err(PgDiag::new(
+            return Err(pg_error(
               "25001",
               "SET TRANSACTION SNAPSHOT must be called before any query",
             ));
@@ -2131,7 +2157,7 @@ impl EmbedSqlSession {
         }
       };
       let out_col_cnt = col_ty_li.len();
-      let explicit = self.txn_state == TxnState::InTxn;
+      let explicit = self.txn_state == TransactionStatus::InTransaction;
       if self.txn.is_none() {
         self.txn = Some(Rc::new(Mutex::new(
           self
@@ -2235,7 +2261,7 @@ impl EmbedSqlSession {
             let kind = budget
               .expired_kind(Instant::now())
               .unwrap_or(TimeoutKind::Statement);
-            Err(PgDiag::new(kind.sqlstate(), kind.message()))
+            Err(pg_error(kind.sqlstate(), kind.message()))
           }
         },
         None => exec_fut.await,
@@ -2364,7 +2390,7 @@ impl EmbedSqlSession {
         Err(diag) => {
           // Keep explicit transactions alive in Failed state so ROLLBACK TO SAVEPOINT works.
           if explicit {
-            self.txn_state = TxnState::Failed;
+            self.txn_state = TransactionStatus::FailedTransaction;
           } else {
             self.release_xact_advisory();
             if let Some(txn_rc) = self.txn.take() {
@@ -2374,7 +2400,7 @@ impl EmbedSqlSession {
             self.gin_discard();
             self.notify_buf.rollback();
             self.txn_start = None;
-            self.txn_state = TxnState::Idle;
+            self.txn_state = TransactionStatus::Idle;
           }
           Err(diag)
         }
@@ -2398,9 +2424,10 @@ impl EmbedSqlSession {
   }
 
   async fn abort_statement(&mut self) -> PgResult<()> {
-    let explicit = self.txn_state == TxnState::InTxn || self.txn_state == TxnState::Failed;
+    let explicit = self.txn_state == TransactionStatus::InTransaction
+      || self.txn_state == TransactionStatus::FailedTransaction;
     if explicit {
-      self.txn_state = TxnState::Failed;
+      self.txn_state = TransactionStatus::FailedTransaction;
     } else {
       self.release_xact_advisory();
       if let Some(txn_rc) = self.txn.take() {
@@ -2409,7 +2436,7 @@ impl EmbedSqlSession {
       self.gin_discard();
       self.notify_buf.rollback();
       self.txn_start = None;
-      self.txn_state = TxnState::Idle;
+      self.txn_state = TransactionStatus::Idle;
     }
     Ok(())
   }
@@ -2527,14 +2554,14 @@ impl EmbedSqlSession {
           }),
           FormatCode::Text => decode_pg_array_text(elem_ty, raw),
         }
-        .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         OwnedDatum::Array(arr)
       } else {
         match fmt {
           FormatCode::Binary => decode_buf
             .decode_binary(raw_ty, raw)
             .map(OwnedDatum::from)
-            .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?,
+            .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?,
           FormatCode::Text => match decode_buf.decode_text(raw_ty, raw) {
             Ok(datum) => OwnedDatum::from(datum),
             Err(_) => datum_from_text(raw_ty, raw),
@@ -2592,11 +2619,11 @@ impl EmbedSqlSession {
     {
       return Ok(false);
     }
-    let autocommit = self.txn_state != TxnState::InTxn;
+    let autocommit = self.txn_state != TransactionStatus::InTransaction;
     if autocommit {
       let txn = pinned(|| self.begin_txn_with(budget, IsolationLevel::ReadCommitted)).await?;
       self.txn = Some(Rc::new(Mutex::new(txn)));
-      self.txn_state = TxnState::InTxn;
+      self.txn_state = TransactionStatus::InTransaction;
     }
     let result = Box::pin(self.run_cte_dml_phases(
       &parsed,
@@ -2612,7 +2639,7 @@ impl EmbedSqlSession {
     .await;
     if autocommit {
       let txn = self.txn.take();
-      self.txn_state = TxnState::Idle;
+      self.txn_state = TransactionStatus::Idle;
       match (&result, txn) {
         (Ok(()), Some(txn)) => {
           if let Err(err) = self.commit_txn(txn).await {
@@ -2670,7 +2697,7 @@ impl EmbedSqlSession {
         continue;
       }
       if !data_modifying_returns(&parsed, cte.query) {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           SQLSTATE_FEATURE_NOT_SUPPORTED,
           "data-modifying CTE without RETURNING",
         ));
@@ -2729,13 +2756,13 @@ impl EmbedSqlSession {
         continue;
       }
       if !data_modifying_returns(parsed, cte.query) {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           SQLSTATE_FEATURE_NOT_SUPPORTED,
           "data-modifying CTE without RETURNING",
         ));
       }
       let Some(span) = data_modifying_span(parsed, cte.query) else {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           SQLSTATE_FEATURE_NOT_SUPPORTED,
           "data-modifying CTE statement",
         ));
@@ -2820,14 +2847,14 @@ impl EmbedSqlSession {
           }),
           FormatCode::Text => decode_pg_array_text(elem_ty, raw),
         }
-        .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         OwnedDatum::Array(arr)
       } else {
         match fmt {
           FormatCode::Binary => decode_buf
             .decode_binary(raw_ty, raw)
             .map(OwnedDatum::from)
-            .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?,
+            .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?,
           FormatCode::Text => datum_from_text(raw_ty, raw),
         }
       };
@@ -2838,8 +2865,20 @@ impl EmbedSqlSession {
 }
 
 impl SqlSessionSpi for EmbedSqlSession {
-  fn txn_status(&self) -> TxnState {
+  fn txn_status(&self) -> TransactionStatus {
     self.txn_state
+  }
+
+  fn can_dehydrate(&self) -> bool {
+    self.txn_state == TransactionStatus::Idle
+      && self.copy_in_state.is_none()
+      && !self.engine.tier2.is_listening(self.tier2_id)
+      && self.cursor.is_empty()
+      && !self
+        .engine
+        .advisory
+        .borrow()
+        .session_holds(self.advisory_session())
   }
 
   async fn execute_simple<'s>(
@@ -2853,11 +2892,11 @@ impl SqlSessionSpi for EmbedSqlSession {
       let _active = metrics.enter_active();
       if abort.is_aborted() {
         let _ = pinned(|| self.abort_statement()).await;
-        return Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
       }
       if let Some(kind) = timeout.expired_kind(Instant::now()) {
         let _ = pinned(|| self.abort_statement()).await;
-        return Err(PgDiag::new(kind.sqlstate(), kind.message()));
+        return Err(pg_error(kind.sqlstate(), kind.message()));
       }
       let stmt_li = split_statement(sql);
       self.multi_out.clear();
@@ -2866,20 +2905,19 @@ impl SqlSessionSpi for EmbedSqlSession {
         self.reset_output();
         if abort.is_aborted() {
           let _ = pinned(|| self.abort_statement()).await;
-          return Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+          return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
         }
         let started = Instant::now();
         let budget = stricter(timeout, self.budget_at(started));
-        self
-          .dispatch(DispatchReq {
-            sql: text,
-            budget,
-            abort,
-            max_row: None,
-            param_li: Vec::new(),
-            result_fmt_li: &[],
-          })
-          .await?;
+        Box::pin(self.dispatch(DispatchReq {
+          sql: text,
+          budget,
+          abort,
+          max_row: None,
+          param_li: Vec::new(),
+          result_fmt_li: &[],
+        }))
+        .await?;
         let out = MultiOut {
           col_name_li: take(&mut self.col_name_li),
           col_ty_li: take(&mut self.col_ty_li),
@@ -2896,6 +2934,16 @@ impl SqlSessionSpi for EmbedSqlSession {
         self.multi_out.push(out);
       }
       self.flush_usage();
+      // Move COPY TO chunks into the streaming cursor before rendering the
+      // borrowed output headers.
+      self.active_copy_out.clear();
+      self.copy_out_off = 0;
+      for entry in &mut self.multi_out {
+        if let Some(copy) = entry.copy_out.as_mut() {
+          self.active_copy_out = take(&mut copy.chunk_li);
+          break;
+        }
+      }
       Ok(
         self
           .multi_out
@@ -2907,7 +2955,19 @@ impl SqlSessionSpi for EmbedSqlSession {
     .await
   }
 
-  async fn parse(&mut self, name: &str, sql: &str, param_oid_li: &[u32]) -> PgResult<()> {
+  async fn parse(
+    &mut self,
+    name: &str,
+    sql: &str,
+    param_oid_li: &[Oid],
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    if abort.is_aborted() {
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+    }
+    let raw_oid_li: Vec<u32> = param_oid_li.iter().map(|oid| oid.get()).collect();
+    let param_oid_li = raw_oid_li.as_slice();
     let stripped = strip_comment(sql);
     let text = stripped.trim().trim_end_matches(';').trim();
     self
@@ -2950,8 +3010,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     let is_query_or_dml = if text.is_empty() {
       false
     } else {
-      let parsed =
-        parse(text).map_err(|err| PgDiag::new(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+      let parsed = parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
       parsed.stmt_li.first().is_some_and(|&stmt_id| {
         matches!(
           parsed.stmt(stmt_id),
@@ -3036,16 +3095,16 @@ impl SqlSessionSpi for EmbedSqlSession {
     Ok(())
   }
 
-  async fn bind(
-    &mut self,
-    portal: &str,
-    stmt: &str,
-    param_format_li: &[i16],
-    param_val_li: &[Option<Vec<u8>>],
-    result_format_li: &[i16],
-  ) -> PgResult<()> {
+  async fn bind(&mut self, req: BindReq<'_>) -> PgResult<()> {
+    let BindReq {
+      portal,
+      stmt,
+      param_format_li,
+      param_val_li,
+      result_format_li,
+    } = req;
     if !self.prepared.contains_key(stmt) {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
         "unknown statement",
       ));
@@ -3053,12 +3112,16 @@ impl SqlSessionSpi for EmbedSqlSession {
     let parsed_param_fmt = expand_format_code_li(param_format_li, param_val_li.len())?;
     let col_cnt = self.prepared.get(stmt).map_or(0, |p| p.col_ty_li.len());
     let parsed_result_fmt = expand_format_code_li(result_format_li, col_cnt)?;
+    let param_val_li = param_val_li
+      .iter()
+      .map(|value| value.map(<[u8]>::to_vec))
+      .collect();
     self.portal.insert(
       portal.to_owned(),
       Portal {
         stmt: stmt.to_owned(),
         param_format_li: parsed_param_fmt,
-        param_val_li: param_val_li.to_vec(),
+        param_val_li,
         result_format_li: parsed_result_fmt,
         row_off: 0,
         cache: None,
@@ -3078,7 +3141,15 @@ impl SqlSessionSpi for EmbedSqlSession {
       .zip(prepared.col_ty_li.iter())
       .map(|(name, ty)| FieldDescription::new(name, *ty, FormatCode::Text))
       .collect();
-    Ok((prepared.param_oid_li.as_ref().clone(), col_li))
+    Ok(StmtDescription {
+      param_oid_li: prepared
+        .param_oid_li
+        .iter()
+        .copied()
+        .map(Oid::new)
+        .collect(),
+      field_li: col_li,
+    })
   }
 
   async fn describe_portal<'s>(&'s self, portal: &str) -> PgResult<Vec<FieldDescription<'s>>> {
@@ -3120,15 +3191,15 @@ impl SqlSessionSpi for EmbedSqlSession {
       let _active = metrics.enter_active();
       if abort.is_aborted() {
         let _ = pinned(|| self.abort_statement()).await;
-        return Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
       }
       if let Some(kind) = timeout.expired_kind(Instant::now()) {
         let _ = pinned(|| self.abort_statement()).await;
-        return Err(PgDiag::new(kind.sqlstate(), kind.message()));
+        return Err(pg_error(kind.sqlstate(), kind.message()));
       }
       let started = Instant::now();
       let budget = stricter(timeout, self.budget_at(started));
-      if self.txn_state == TxnState::Failed {
+      if self.txn_state == TransactionStatus::FailedTransaction {
         return Err(failed_txn_diag());
       }
       let need_run = self
@@ -3180,7 +3251,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           )
         };
         if can_fast_exec {
-          if self.txn_state == TxnState::Failed {
+          if self.txn_state == TransactionStatus::FailedTransaction {
             return Err(failed_txn_diag());
           }
           self.reset_output();
@@ -3220,7 +3291,7 @@ impl SqlSessionSpi for EmbedSqlSession {
             catalog,
           }))
           .await;
-          if outcome.is_err() && self.txn_state == TxnState::InTxn {
+          if outcome.is_err() && self.txn_state == TransactionStatus::InTransaction {
             let _ = self.abort_statement().await;
           }
           outcome?;
@@ -3244,16 +3315,15 @@ impl SqlSessionSpi for EmbedSqlSession {
           } else {
             Vec::new()
           };
-          self
-            .dispatch(DispatchReq {
-              sql: &trimmed_sql,
-              budget,
-              abort,
-              max_row: None,
-              param_li,
-              result_fmt_li: &result_fmt_li,
-            })
-            .await?;
+          Box::pin(self.dispatch(DispatchReq {
+            sql: &trimmed_sql,
+            budget,
+            abort,
+            max_row: None,
+            param_li,
+            result_fmt_li: &result_fmt_li,
+          }))
+          .await?;
         }
         let built = PortalCache {
           col_name_li: take(&mut self.col_name_li),
@@ -3296,6 +3366,16 @@ impl SqlSessionSpi for EmbedSqlSession {
         bound.row_off = end;
       }
       self.flush_usage();
+      self.active_copy_out.clear();
+      self.copy_out_off = 0;
+      if let Some(cache) = self
+        .portal
+        .get_mut(portal)
+        .and_then(|bound| bound.cache.as_mut())
+        && let Some(copy) = cache.copy_out.as_mut()
+      {
+        self.active_copy_out = take(&mut copy.chunk_li);
+      }
       let bound = self
         .portal
         .get(portal)
@@ -3308,9 +3388,18 @@ impl SqlSessionSpi for EmbedSqlSession {
     .await
   }
 
-  async fn copy_in_data(&mut self, data: &[u8]) -> PgResult<()> {
+  async fn copy_in_data(
+    &mut self,
+    data: &[u8],
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    if abort.is_aborted() {
+      self.copy_in_state = None;
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
+    }
     let Some(state) = self.copy_in_state.as_mut() else {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_PROTOCOL_VIOLATION,
         "COPY data outside COPY FROM STDIN",
       ));
@@ -3319,10 +3408,32 @@ impl SqlSessionSpi for EmbedSqlSession {
     Ok(())
   }
 
+  async fn next_copy_out(
+    &mut self,
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<Option<Vec<u8>>> {
+    if abort.is_aborted() {
+      self.active_copy_out.clear();
+      self.copy_out_off = 0;
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
+    }
+    let Some(chunk) = self.active_copy_out.get_mut(self.copy_out_off) else {
+      return Ok(None);
+    };
+    self.copy_out_off = self.copy_out_off.saturating_add(1);
+    Ok(Some(take(chunk)))
+  }
+
+  async fn wait_notification(&mut self, abort: &AbortToken) {
+    let wake = Rc::clone(&self.notify_wake);
+    let _ = select(wake.notified(), abort.aborted()).await;
+  }
+
   async fn copy_in_finish(&mut self, timeout: TimeoutBudget, abort: &AbortToken) -> PgResult<u64> {
     Box::pin(async move {
       let Some(state) = self.copy_in_state.take() else {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           SQLSTATE_PROTOCOL_VIOLATION,
           "COPY FROM STDIN is not active",
         ));
@@ -3342,7 +3453,7 @@ impl SqlSessionSpi for EmbedSqlSession {
 
   async fn copy_in_abort(&mut self) -> PgResult<()> {
     self.copy_in_state = None;
-    if self.txn_state == TxnState::InTxn {
+    if self.txn_state == TransactionStatus::InTransaction {
       self.mark_failed().await?;
     } else {
       self.exec_rollback().await?;
@@ -3402,16 +3513,15 @@ impl SqlSessionSpi for EmbedSqlSession {
     Ok(())
   }
 
-  fn get_guc(&self, key: &str) -> Option<String> {
+  fn get_guc(&self, key: &str) -> Option<Cow<'_, str>> {
     let key = key.to_ascii_lowercase();
-    self
-      .engine
-      .plugin_reg
-      .borrow()
-      .get_guc(&key)
-      .map(str::to_owned)
-      .or_else(|| self.guc.get(&key).cloned())
-      .or_else(|| Some(self.default_guc(&key)))
+    if let Some(val) = self.guc.get(&key) {
+      return Some(Cow::Borrowed(val.as_str()));
+    }
+    if let Some(val) = self.engine.plugin_reg.borrow().get_guc(&key) {
+      return Some(Cow::Owned(val.to_owned()));
+    }
+    Some(Cow::Owned(self.default_guc(&key)))
   }
 
   fn timeout_cfg(&self) -> TimeoutCfg {
@@ -3429,7 +3539,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     self.gin_discard();
     self.notify_buf.rollback();
     self.txn_start = None;
-    self.txn_state = TxnState::Idle;
+    self.txn_state = TransactionStatus::Idle;
     Ok(())
   }
 
@@ -3439,18 +3549,14 @@ impl SqlSessionSpi for EmbedSqlSession {
     self.abort_statement().await
   }
 
-  fn session_epoch(&self) -> u64 {
-    self.epoch
-  }
-
   fn guc_delta(&self) -> GucDelta {
     GucDelta {
       setting_li: self
         .guc
         .iter()
         .map(|(key, val)| GucSetting {
-          key: key.clone(),
-          val: val.clone(),
+          key: LocalHipStr::from(key.clone()),
+          val: LocalHipStr::from(val.clone()),
         })
         .collect(),
     }
@@ -3458,7 +3564,9 @@ impl SqlSessionSpi for EmbedSqlSession {
 
   async fn restore_guc_delta(&mut self, delta: &GucDelta) -> PgResult<()> {
     for setting in &delta.setting_li {
-      self.set_guc(&setting.key, &setting.val).await?;
+      self
+        .set_guc(setting.key.as_str(), setting.val.as_str())
+        .await?;
     }
     self.epoch = self.epoch.saturating_add(1);
     Ok(())
@@ -3467,23 +3575,11 @@ impl SqlSessionSpi for EmbedSqlSession {
 
 // --- format & comment helpers ----------------------------------------------
 
-fn expand_format_code_li(raw_li: &[i16], slot_cnt: usize) -> PgResult<Vec<FormatCode>> {
-  let mut parsed = Vec::with_capacity(raw_li.len());
-  for code in raw_li {
-    match code {
-      0 => parsed.push(FormatCode::Text),
-      1 => parsed.push(FormatCode::Binary),
-      _ => {
-        return Err(PgDiag::new(
-          SQLSTATE_PROTOCOL_VIOLATION,
-          format!("unsupported format code: {code}"),
-        ));
-      }
-    }
-  }
+fn expand_format_code_li(raw_li: &[FormatCode], slot_cnt: usize) -> PgResult<Vec<FormatCode>> {
+  let parsed = raw_li.to_vec();
   if slot_cnt == 0 {
     if parsed.len() > 1 {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_PROTOCOL_VIOLATION,
         format!("bind supplies {} format codes for 0 slots", parsed.len()),
       ));
@@ -3494,7 +3590,7 @@ fn expand_format_code_li(raw_li: &[i16], slot_cnt: usize) -> PgResult<Vec<Format
     [] => Ok(vec![FormatCode::Text; slot_cnt]),
     [single] => Ok(vec![*single; slot_cnt]),
     many if many.len() == slot_cnt => Ok(parsed),
-    _ => Err(PgDiag::new(
+    _ => Err(pg_error(
       SQLSTATE_PROTOCOL_VIOLATION,
       format!(
         "bind supplies {} format codes for {slot_cnt} slots",
@@ -3880,22 +3976,22 @@ fn earlier(left: Option<Instant>, right: Option<Instant>) -> Option<Instant> {
   }
 }
 
-fn plan_diag(err: PlanError) -> PgDiag {
-  err.to_diag()
+fn plan_diag(err: PlanError) -> Box<PgDiag> {
+  Box::new(err.to_diag())
 }
 
-fn store_error_diag(err: StoreError) -> PgDiag {
+fn store_error_diag(err: StoreError) -> Box<PgDiag> {
   let message = match &err {
     StoreError::Serialization(_) => {
       String::from("could not serialize access due to read/write dependencies among transactions")
     }
     _ => err.to_string(),
   };
-  PgDiag::new(err.sqlstate(), message)
+  pg_error(err.sqlstate(), message)
 }
 
-fn internal(message: &str) -> PgDiag {
-  PgDiag::new(SQLSTATE_INTERNAL_ERROR, message)
+fn internal(message: &str) -> Box<PgDiag> {
+  pg_error(SQLSTATE_INTERNAL_ERROR, message)
 }
 
 fn value_type(value: &OwnedDatum) -> SqlType {
@@ -4160,7 +4256,7 @@ async fn delay_abortable(sec: f64, abort: &AbortToken) -> PgResult<()> {
   let deadline = Instant::now() + Duration::from_secs_f64(sec.min(86_400.0));
   loop {
     if abort.is_aborted() {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_QUERY_CANCELED,
         "canceling statement due to user request",
       ));
@@ -4216,23 +4312,20 @@ fn savepoint_name<'a>(text: &'a str, prefix: &str) -> PgResult<&'a str> {
   };
   let name = util::unquote(rest);
   if name.is_empty() {
-    return Err(PgDiag::new(
-      SQLSTATE_SYNTAX_ERROR,
-      "savepoint name is missing",
-    ));
+    return Err(pg_error(SQLSTATE_SYNTAX_ERROR, "savepoint name is missing"));
   }
   Ok(name)
 }
 
-fn no_txn_diag(command: &str) -> PgDiag {
-  PgDiag::new(
+fn no_txn_diag(command: &str) -> Box<PgDiag> {
+  pg_error(
     SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
     format!("{command} can only be used in transaction blocks"),
   )
 }
 
-fn failed_txn_diag() -> PgDiag {
-  PgDiag::new(
+fn failed_txn_diag() -> Box<PgDiag> {
+  pg_error(
     "25P02",
     "current transaction is aborted, commands ignored until end of transaction block",
   )
@@ -4537,7 +4630,7 @@ fn parse_bool_text(value: &str) -> PgResult<bool> {
   match value.trim().to_ascii_lowercase().as_str() {
     "on" | "true" | "1" | "yes" => Ok(true),
     "off" | "false" | "0" | "no" => Ok(false),
-    _ => Err(PgDiag::new(
+    _ => Err(pg_error(
       SQLSTATE_INVALID_PARAMETER_VALUE,
       format!("invalid boolean value \"{value}\""),
     )),
@@ -4645,7 +4738,7 @@ fn decode_copy_text_row(line: &[u8], delimiter: u8, col_cnt: usize) -> PgResult<
     }
   }
   if row.len() != col_cnt {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       SQLSTATE_BAD_COPY,
       format!("COPY row has {} fields, expected {col_cnt}", row.len()),
     ));
@@ -4761,15 +4854,12 @@ fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRowLi> {
   const SIGNATURE: &[u8] = b"PGCOPY\n\xff\r\n\0";
   const HEADER_LEN: usize = 19;
   if buf.len() < HEADER_LEN || &buf[..SIGNATURE.len()] != SIGNATURE {
-    return Err(PgDiag::new(SQLSTATE_BAD_COPY, "invalid binary COPY header"));
+    return Err(pg_error(SQLSTATE_BAD_COPY, "invalid binary COPY header"));
   }
   let flags = u32::from_be_bytes([buf[11], buf[12], buf[13], buf[14]]);
   let ext_len = u32::from_be_bytes([buf[15], buf[16], buf[17], buf[18]]);
   if flags & 0x7fff_0000 != 0 {
-    return Err(PgDiag::new(
-      SQLSTATE_BAD_COPY,
-      "unsupported binary COPY flags",
-    ));
+    return Err(pg_error(SQLSTATE_BAD_COPY, "unsupported binary COPY flags"));
   }
   let mut pos = HEADER_LEN
     .checked_add(ext_len as usize)
@@ -4783,7 +4873,7 @@ fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRowLi> {
       if pos == buf.len() {
         break;
       }
-      return Err(PgDiag::new(SQLSTATE_BAD_COPY, "truncated binary COPY row"));
+      return Err(pg_error(SQLSTATE_BAD_COPY, "truncated binary COPY row"));
     };
     pos += 2;
     let field_cnt = i16::from_be_bytes([hi, lo]);
@@ -4791,7 +4881,7 @@ fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRowLi> {
       break;
     }
     if field_cnt < 0 || field_cnt as usize != col_cnt {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_BAD_COPY,
         "binary COPY row has the wrong field count",
       ));
@@ -4799,7 +4889,7 @@ fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRowLi> {
     let mut row = Vec::with_capacity(col_cnt);
     for _ in 0..col_cnt {
       let Some(bytes) = buf.get(pos..pos + 4) else {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           SQLSTATE_BAD_COPY,
           "truncated binary COPY field length",
         ));
@@ -4813,10 +4903,7 @@ fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRowLi> {
       let len = usize::try_from(len)
         .map_err(|_| PgDiag::new(SQLSTATE_BAD_COPY, "negative binary COPY field length"))?;
       let Some(value) = buf.get(pos..pos + len) else {
-        return Err(PgDiag::new(
-          SQLSTATE_BAD_COPY,
-          "truncated binary COPY field",
-        ));
+        return Err(pg_error(SQLSTATE_BAD_COPY, "truncated binary COPY field"));
       };
       pos += len;
       row.push(Some(value.to_vec()));

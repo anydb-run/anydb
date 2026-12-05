@@ -10,6 +10,7 @@ use anydb_catalog::{
   IndexKeyAttr, IndexMeta, IndexState, TableMeta,
 };
 use anydb_ddl::{GcTask, persist_gc_task};
+use anydb_engine_spi::SessionIdentity;
 use anydb_exec::DataRow;
 use anydb_fts::TiKvGinStore;
 use anydb_fts_core::TsConfig;
@@ -32,7 +33,7 @@ use anydb_pg_err::{
   SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION,
   SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
 };
-use anydb_pg_spi::{PgResult, SessionAuth};
+use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
   BindContext, ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta,
 };
@@ -104,7 +105,7 @@ fn node_id_parts(arena: &AstArena<'_>, id: NodeId) -> Vec<String> {
 #[inline(never)]
 fn resolve_create_schema(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   parts: &[String],
   search_li: &[String],
 ) -> PgResult<(SchemaId, String)> {
@@ -133,7 +134,7 @@ fn resolve_create_schema(
       return Ok((schema.schema_id, name));
     }
   }
-  Err(PgDiag::new(
+  Err(pg_error(
     "3F000",
     String::from("no schema has been selected to create in"),
   ))
@@ -143,7 +144,7 @@ fn resolve_create_schema(
 #[inline(never)]
 fn resolve_object_schema<F>(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   parts: &[String],
   search_li: &[String],
   exists: F,
@@ -177,7 +178,7 @@ where
 #[inline(never)]
 fn enum_oid_of(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   parts: &[&str],
   search_li: &[String],
 ) -> Option<u32> {
@@ -212,7 +213,7 @@ fn check_schema_name(name: &str) -> PgResult<()> {
     .any(|reserved| name.eq_ignore_ascii_case(reserved))
     || name.to_ascii_lowercase().starts_with("pg_")
   {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       "42939",
       format!("unacceptable schema name \"{name}\""),
     ));
@@ -226,7 +227,7 @@ fn check_schema_name(name: &str) -> PgResult<()> {
 /// (so normal DML / query / session commands proceed cleanly).
 pub(crate) async fn try_exec_ddl(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   catalog: &EmbedCatalog,
   bridge: Option<&BridgeCtx<'_>>,
@@ -275,7 +276,7 @@ pub(crate) async fn try_exec_ddl(
             .database(auth.tenant_id, &name)
             .is_some()
           {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               SQLSTATE_DUPLICATE_DATABASE,
               format!("database \"{name}\" already exists"),
             ));
@@ -389,7 +390,7 @@ pub(crate) async fn try_exec_ddl(
             .borrow()
             .has_subscription(auth.tenant_id, auth.db_id, &name)
           {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               "42710",
               format!("subscription \"{name}\" already exists"),
             ));
@@ -538,7 +539,7 @@ pub(crate) async fn try_exec_ddl(
             let new_name = node_list_name(arena, new_node)?;
             let dir = engine.dir.borrow();
             if new_name != name && dir.has_subscription(auth.tenant_id, auth.db_id, &new_name) {
-              return Err(PgDiag::new(
+              return Err(pg_error(
                 "42710",
                 format!("subscription \"{new_name}\" already exists"),
               ));
@@ -695,7 +696,7 @@ pub(crate) async fn try_exec_ddl(
 #[inline(never)]
 fn exec_create_schema(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &anydb_parser::SchemaDef,
 ) -> PgResult<()> {
@@ -709,7 +710,7 @@ fn exec_create_schema(
     if def.if_not_exists {
       return Ok(());
     }
-    return Err(PgDiag::new(
+    return Err(pg_error(
       "42P06",
       format!("schema \"{name}\" already exists"),
     ));
@@ -743,7 +744,7 @@ fn enum_label_text(arena: &AstArena<'_>, id: NodeId) -> Option<String> {
 #[inline(never)]
 fn exec_create_enum(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &anydb_parser::TypeDef,
   search_li: &[String],
@@ -758,10 +759,7 @@ fn exec_create_enum(
     if def.if_not_exists {
       return Ok(());
     }
-    return Err(PgDiag::new(
-      "42710",
-      format!("type \"{name}\" already exists"),
-    ));
+    return Err(pg_error("42710", format!("type \"{name}\" already exists")));
   }
   let pg_oid = seed_oid(&format!("enum.{}.{}", schema_id.get(), name));
   let array_oid = seed_oid(&format!("_enum.{}.{}", schema_id.get(), name));
@@ -774,7 +772,7 @@ fn exec_create_enum(
       .iter()
       .any(|item: &EnumLabelMeta| item.name.as_str() == label)
     {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         "42710",
         format!("enum label \"{label}\" already exists"),
       ));
@@ -803,7 +801,7 @@ fn exec_create_enum(
 #[inline(never)]
 fn exec_alter_type(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   tbl: &anydb_parser::AlterTable,
   sql: &str,
@@ -851,7 +849,7 @@ fn exec_alter_type(
         if if_not_exists {
           continue;
         }
-        return Err(PgDiag::new(
+        return Err(pg_error(
           "42710",
           format!("enum label \"{label}\" already exists"),
         ));
@@ -864,7 +862,7 @@ fn exec_alter_type(
           .iter()
           .position(|entry| entry.name.as_str() == anchor)
         else {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             "22023",
             format!("enum label \"{anchor}\" does not exist"),
           ));
@@ -891,13 +889,13 @@ fn exec_alter_type(
         continue;
       };
       if !item.has_label(old) {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           "42704",
           format!("enum label \"{old}\" does not exist"),
         ));
       }
       if item.has_label(new) {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           "42710",
           format!("enum label \"{new}\" already exists"),
         ));
@@ -920,7 +918,7 @@ fn exec_alter_type(
       .enum_in(auth.tenant_id, auth.db_id, schema_id, &new_name)
       .is_some()
     {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         "42710",
         format!("type \"{new_name}\" already exists"),
       ));
@@ -940,12 +938,12 @@ fn exec_alter_type(
 #[inline(never)]
 async fn drop_schema(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   name: &str,
   stmt: &anydb_parser::DropStmt,
 ) -> PgResult<()> {
   if check_schema_name(name).is_err() {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       "2BP01",
       format!("cannot drop schema {name} because it is required by the database system"),
     ));
@@ -959,7 +957,7 @@ async fn drop_schema(
       if stmt.if_exists {
         return Ok(());
       }
-      return Err(PgDiag::new(
+      return Err(pg_error(
         "3F000",
         format!("schema \"{name}\" does not exist"),
       ));
@@ -997,7 +995,7 @@ async fn drop_schema(
     || !sequence_name_li.is_empty()
     || !enum_name_li.is_empty();
   if non_empty && stmt.behavior != Some(DropBehavior::Cascade) {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       "2BP01",
       format!("cannot drop schema {name} because other objects depend on it"),
     ));
@@ -1025,7 +1023,7 @@ async fn drop_schema(
 #[inline(never)]
 fn drop_enum_type(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   parts: &[String],
   search_li: &[String],
   name: &str,
@@ -1042,10 +1040,7 @@ fn drop_enum_type(
     if stmt.if_exists {
       return Ok(());
     }
-    return Err(PgDiag::new(
-      "42704",
-      format!("type \"{name}\" does not exist"),
-    ));
+    return Err(pg_error("42704", format!("type \"{name}\" does not exist")));
   };
   let mut dir = engine.dir.borrow_mut();
   let Some(item) = dir
@@ -1066,7 +1061,7 @@ fn drop_enum_type(
     .map(|(table_name, table)| (table.meta.schema_id, table_name.to_owned()))
     .collect();
   if !dependent_li.is_empty() && stmt.behavior != Some(DropBehavior::Cascade) {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       "2BP01",
       format!("cannot drop type {type_name} because other objects depend on it"),
     ));
@@ -1135,7 +1130,7 @@ fn value_anchor(text: &str) -> Option<(String, bool)> {
 
 async fn exec_create_table(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &TableDef,
   sql: &str,
@@ -1219,7 +1214,7 @@ async fn exec_create_table(
     if def.if_not_exists {
       return Ok(());
     }
-    return Err(PgDiag::new(
+    return Err(pg_error(
       "42P07",
       format!("relation \"{}\" already exists", parsed.name),
     ));
@@ -1308,7 +1303,7 @@ async fn exec_create_table(
 
 struct RegisterPartitionArgs<'a> {
   engine: &'a EngineCtx,
-  auth: &'a SessionAuth,
+  auth: &'a SessionIdentity,
   table_name: &'a str,
   meta: &'a TableMeta,
   strategy_name: &'a str,
@@ -1356,7 +1351,7 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
         key_col_li,
         PartitionStrategy::Hash { modulus: part_cnt },
       )
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
     for rem in 0..part_cnt {
       let child_name = format!("{table_name}_p{rem}");
       let child_meta = create_table_from_parent(engine, auth, &child_name, meta).await?;
@@ -1372,7 +1367,7 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
             remainder: rem,
           },
         )
-        .map_err(|err| PgDiag::new(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+        .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
     }
   } else {
     let strategy = if strategy_name.eq_ignore_ascii_case("RANGE") {
@@ -1393,14 +1388,14 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
         key_col_li,
         strategy,
       )
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   Ok(())
 }
 
 async fn create_table_from_parent(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   name: &str,
   parent: &TableMeta,
 ) -> PgResult<TableMeta> {
@@ -1435,7 +1430,7 @@ async fn create_table_from_parent(
 
 async fn create_partition_child(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   child_name: &str,
   parent_name: &str,
   bound_raw: &str,
@@ -1464,7 +1459,7 @@ async fn create_partition_child(
       child_meta.phys_table_id,
       bound,
     )
-    .map_err(|err| PgDiag::new(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+    .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
   if let Some((strategy_name, key_col_name, modulus)) = sub_part {
     register_partition_scheme(RegisterPartitionArgs {
       engine,
@@ -1482,7 +1477,7 @@ async fn create_partition_child(
 
 async fn exec_create_index(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   arena: &AstArena<'_>,
   def: (&anydb_parser::IndexDef, &[String]),
@@ -1550,7 +1545,7 @@ async fn exec_create_index(
   if is_hnsw {
     let reg = engine.plugin_reg.borrow();
     if !reg.has_index_am("hnsw") && !reg.is_installed("vector") {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         "access method \"hnsw\" requires extension \"vector\"",
       ));
@@ -1578,7 +1573,7 @@ async fn exec_create_index(
       if def.if_not_exists {
         return Ok(());
       }
-      return Err(PgDiag::new(
+      return Err(pg_error(
         "42P07",
         format!("relation \"{index_name}\" already exists"),
       ));
@@ -1626,13 +1621,13 @@ async fn exec_create_index(
       return Ok(());
     }
     if is_gin && def.unique {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         "access method \"gin\" does not support unique indexes",
       ));
     }
     if method.eq_ignore_ascii_case("hash") && def.unique {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         "access method \"hash\" does not support unique indexes",
       ));
@@ -1770,7 +1765,7 @@ async fn exec_create_index(
             if let Ok(Some(key)) = spec.key_of(&idx_row, &h)
               && !seen_key_set.insert(key)
             {
-              return Err(PgDiag::new(
+              return Err(pg_error(
                 SQLSTATE_UNIQUE_VIOLATION,
                 format!("could not create unique index \"{index_name}\""),
               ));
@@ -1819,7 +1814,7 @@ async fn exec_create_index(
                 .tier2
                 .gin_apply_op_li(&mut store, &alloc, ctx, vec![op])
                 .await
-                .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+                .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
             }
           }
         }
@@ -1840,7 +1835,7 @@ async fn exec_create_index(
                 .tier2
                 .gin_apply_op_li(&mut store, &alloc, ctx, vec![op])
                 .await
-                .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+                .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
             }
           }
         }
@@ -1857,7 +1852,7 @@ async fn exec_create_index(
         scope_id: table_meta.scope_id,
       };
       let mut hnsw = KvHnswIndex::new(engine.kv_backend(), kv_spec, hnsw_metric, 4096)
-        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       for (_, target_store, backfill_row_li) in &scanned_target_li {
         for (idx, (raw_key, val_li)) in backfill_row_li.iter().enumerate() {
           if let Some((_, OwnedDatum::Vector(vec))) = val_li.iter().find(|(cid, _)| *cid == col_id)
@@ -1873,7 +1868,7 @@ async fn exec_create_index(
             hnsw
               .put_node(node_id, vec, &[])
               .await
-              .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           }
         }
       }
@@ -1949,7 +1944,7 @@ async fn exec_create_index(
       scope_id: table_meta.scope_id,
     };
     let hnsw = KvHnswIndex::new(engine.kv_backend(), kv_spec, hnsw_metric, 4096)
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     engine.tier2.register_hnsw_built(
       table_meta.table_id.get(),
       new_index.index_id.get(),
@@ -1999,7 +1994,7 @@ async fn exec_create_index(
 
 struct CreateViewArgs<'a> {
   engine: &'a EngineCtx,
-  auth: &'a SessionAuth,
+  auth: &'a SessionIdentity,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   bridge: Option<&'a BridgeCtx<'a>>,
   catalog: &'a EmbedCatalog,
@@ -2046,7 +2041,7 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
     let plan = bind_sql(catalog, bind_ctx, role_ctx, &query_sql).map_err(|err| err.to_diag())?;
     let explicit_li = collect_ident_list(arena, def.column_li);
     if !explicit_li.is_empty() && explicit_li.len() > plan.output_li().len() {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
         "CREATE VIEW specifies more column names than columns",
       ));
@@ -2151,7 +2146,7 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
 
 async fn exec_refresh_matview(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   bridge: Option<&BridgeCtx<'_>>,
   catalog: &EmbedCatalog,
@@ -2169,7 +2164,7 @@ async fn exec_refresh_matview(
       )
     })?;
   if !entry.materialized {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       "42809",
       format!("\"{name}\" is not a materialized view"),
     ));
@@ -2256,7 +2251,7 @@ async fn exec_refresh_matview(
 
 fn exec_create_policy(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &anydb_parser::PolicyDef,
   sql: &str,
@@ -2336,7 +2331,7 @@ fn exec_create_policy(
 
 fn exec_create_trigger(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &anydb_parser::TriggerDef,
   sql: &str,
@@ -2400,7 +2395,7 @@ fn exec_create_trigger(
     old_table,
     new_table,
   })
-  .map_err(|err| PgDiag::new(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+  .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
   let table_id = engine
     .dir
     .borrow()
@@ -2415,7 +2410,7 @@ fn exec_create_trigger(
   engine
     .tier2
     .register_trigger(table_id, meta)
-    .map_err(|err| PgDiag::new(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+    .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
   Ok(())
 }
 
@@ -2471,7 +2466,7 @@ fn parse_trigger_transition(sql: &str) -> (Option<String>, Option<String>) {
 
 fn exec_alter_table(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   tbl: &anydb_parser::AlterTable,
   sql: &str,
@@ -2701,7 +2696,7 @@ fn exec_alter_table(
           if let Some(OwnedDatum::Text(expr)) = &col.default_val
             && ident_in_text(expr.as_str(), &dropped_name)
           {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               "2BP01",
               format!("cannot drop column \"{col_name}\" because other objects depend on it"),
             ));
@@ -2815,7 +2810,7 @@ fn exec_alter_table(
               child_meta.phys_table_id,
               bound,
             )
-            .map_err(|err| PgDiag::new(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+            .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
           return Ok(());
         }
       }
@@ -2890,7 +2885,7 @@ fn rename_to_target(text: &str) -> Option<String> {
 /// Renames one table while keeping its identifier, indexes and constraints.
 fn alter_table_rename(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   schema_id: SchemaId,
   table_name: &str,
   new_name: &str,
@@ -2903,7 +2898,7 @@ fn alter_table_rename(
     .table_in(auth.tenant_id, auth.db_id, schema_id, new_name)
     .is_some()
   {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       SQLSTATE_DUPLICATE_TABLE,
       format!("relation \"{new_name}\" already exists"),
     ));
@@ -2922,7 +2917,7 @@ fn alter_table_rename(
 #[inline(never)]
 fn alter_table_set_schema(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   src_schema: SchemaId,
   table_name: &str,
   dst_schema_name: &str,
@@ -2944,7 +2939,7 @@ fn alter_table_set_schema(
     .table_in(auth.tenant_id, auth.db_id, dst_schema, table_name)
     .is_some()
   {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       "42P07",
       format!("relation \"{table_name}\" already exists in schema \"{dst_schema_name}\""),
     ));
@@ -3027,12 +3022,12 @@ fn parse_attach_partition(raw: &str) -> Option<(String, String)> {
 
 async fn exec_alter_database(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   name: &str,
   sql: &str,
 ) -> PgResult<()> {
   let Some(db_id) = engine.dir.borrow().database(auth.tenant_id, name) else {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       SQLSTATE_UNDEFINED_TABLE,
       format!("database \"{name}\" does not exist"),
     ));
@@ -3056,7 +3051,7 @@ async fn exec_alter_database(
 
 async fn exec_alter_role(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   name: &str,
   sql: &str,
 ) -> PgResult<()> {
@@ -3114,7 +3109,7 @@ fn apply_timeout_set(sql: &str, ceiling: &mut anydb_base::TimeoutCeiling) {
 #[inline(never)]
 async fn exec_drop_database(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   drop: &anydb_parser::DropStmt,
 ) -> PgResult<()> {
@@ -3136,10 +3131,10 @@ async fn exec_drop_database(
     let db_id = match db_id {
       Ok(db_id) => db_id,
       Err(_) if drop.if_exists => continue,
-      Err(diag) => return Err(diag),
+      Err(diag) => return Err(diag.into()),
     };
     if db_id == auth.db_id {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_OBJECT_IN_USE,
         "cannot drop the currently open database",
       ));
@@ -3193,7 +3188,7 @@ async fn exec_drop_database(
 /// Drops tenant roles; role names are not schema-qualified.
 async fn exec_drop_role(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   drop: &anydb_parser::DropStmt,
 ) -> PgResult<()> {
@@ -3211,7 +3206,7 @@ async fn exec_drop_role(
       if drop.if_exists {
         continue;
       }
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_UNDEFINED_OBJECT,
         format!("role \"{name}\" does not exist"),
       ));
@@ -3227,7 +3222,7 @@ async fn exec_drop_role(
 
 async fn exec_drop(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   drop: &anydb_parser::DropStmt,
   sql: &str,
@@ -3246,7 +3241,7 @@ async fn exec_drop(
     DropKind::Table => {
       for (parts, name) in part_li.iter().zip(&name_li) {
         if sysview_relation(name).is_some() {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
             "cannot drop a system or billing view",
           ));
@@ -3262,7 +3257,7 @@ async fn exec_drop(
           if drop.if_exists {
             continue;
           }
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
             format!("table \"{name}\" does not exist"),
           ));
@@ -3300,7 +3295,7 @@ async fn exec_drop(
           found = true;
         }
         if !found && !drop.if_exists {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
             format!("index \"{idx_name}\" does not exist"),
           ));
@@ -3320,7 +3315,7 @@ async fn exec_drop(
           if drop.if_exists {
             continue;
           }
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
             format!("view \"{name}\" does not exist"),
           ));
@@ -3349,7 +3344,7 @@ async fn exec_drop(
             }
           }
           None if !drop.if_exists => {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               SQLSTATE_UNDEFINED_TABLE,
               format!("view \"{name}\" does not exist"),
             ));
@@ -3371,7 +3366,7 @@ async fn exec_drop(
           if drop.if_exists {
             continue;
           }
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
             format!("sequence \"{name}\" does not exist"),
           ));
@@ -3439,14 +3434,14 @@ async fn exec_drop(
         Some(tid) => {
           let removed = engine.tier2.drop_trigger(tid, trig_name);
           if !removed && !drop.if_exists {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               SQLSTATE_UNDEFINED_OBJECT,
               format!("trigger \"{trig_name}\" for table \"{tbl_name}\" does not exist"),
             ));
           }
         }
         None if !drop.if_exists => {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
             format!("relation \"{tbl_name}\" does not exist"),
           ));
@@ -3472,7 +3467,7 @@ async fn exec_drop(
 
 async fn exec_truncate(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   arena: &AstArena<'_>,
   trunc: &anydb_parser::TruncateStmt,
@@ -3543,7 +3538,7 @@ async fn exec_truncate(
           .tier2
           .gin_apply_op_li(&mut gin_store, &alloc, ctx, vec![op])
           .await
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
       }
     }
   }
@@ -3621,8 +3616,8 @@ fn index_key_supported(ty: SqlType) -> bool {
 }
 
 /// Diagnostic for a unique index whose key type has no encoding.
-fn unsupported_unique_key(ty: SqlType) -> PgDiag {
-  PgDiag::new(
+fn unsupported_unique_key(ty: SqlType) -> Box<PgDiag> {
+  pg_error(
     SQLSTATE_FEATURE_NOT_SUPPORTED,
     format!(
       "cannot cast data type \"{}\" to a unique index key",
@@ -3948,7 +3943,7 @@ where
         .iter()
         .any(|name| ident_in_text(expr.as_str(), name))
       {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           "42P17",
           "A generated column cannot reference another generated column.",
         ));
@@ -3957,7 +3952,7 @@ where
   }
   if column_li.is_empty() && def.query.is_none() && like_source_name(def.span.slice(sql)).is_none()
   {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       SQLSTATE_SYNTAX_ERROR,
       "CREATE TABLE has no columns",
     ));
@@ -4059,7 +4054,7 @@ fn node_list_name(arena: &AstArena<'_>, node_li: NodeList) -> PgResult<String> {
   }
   name
     .filter(|n| !n.is_empty())
-    .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing object name"))
+    .ok_or_else(|| pg_error(SQLSTATE_SYNTAX_ERROR, "missing object name"))
 }
 
 fn node_name(arena: &AstArena<'_>, id: NodeId) -> Option<String> {
@@ -4274,7 +4269,7 @@ fn column_type(
   (ty, elem, false)
 }
 
-async fn drop_one_table(engine: &EngineCtx, auth: &SessionAuth, name: &str) -> bool {
+async fn drop_one_table(engine: &EngineCtx, auth: &SessionIdentity, name: &str) -> bool {
   let Some(embed) = engine
     .dir
     .borrow_mut()
@@ -4288,7 +4283,7 @@ async fn drop_one_table(engine: &EngineCtx, auth: &SessionAuth, name: &str) -> b
 #[inline(never)]
 async fn drop_one_table_in(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   schema_id: SchemaId,
   name: &str,
 ) -> bool {
@@ -4304,7 +4299,7 @@ async fn drop_one_table_in(
 }
 
 #[inline(never)]
-async fn drop_table_storage(engine: &EngineCtx, auth: &SessionAuth, embed: EmbedTable) -> bool {
+async fn drop_table_storage(engine: &EngineCtx, auth: &SessionIdentity, embed: EmbedTable) -> bool {
   engine.tier2.drop_table_gin(embed.meta.table_id.get());
   engine.tier2.drop_table_hnsw(embed.meta.table_id.get());
   engine.tier2.drop_policy(embed.meta.table_id.get(), None);
@@ -4372,7 +4367,7 @@ fn register_gin_index(
   expression: bool,
 ) -> PgResult<()> {
   let Some(&col_id) = new_index.key_col_li.first() else {
-    return Err(PgDiag::new(
+    return Err(pg_error(
       SQLSTATE_INVALID_OBJECT_DEFINITION,
       "GIN index requires at least one key column",
     ));
@@ -4388,7 +4383,7 @@ fn register_gin_index(
       expression,
       index_name: index_name.to_owned(),
     })
-    .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))
 }
 
 /// Whether a column type can feed the text-search GIN runtime.
@@ -4606,7 +4601,7 @@ fn parse_part_bound(raw: &str) -> PgResult<PartBound> {
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid REMAINDER"))?;
     return Ok(PartBound::Hash { modulus, remainder });
   }
-  Err(PgDiag::new(
+  Err(pg_error(
     SQLSTATE_SYNTAX_ERROR,
     "unsupported partition bound",
   ))
@@ -4664,7 +4659,11 @@ fn expr_unquoted_text(
   )
 }
 
-fn default_routine_schema(engine: &EngineCtx, auth: &SessionAuth, search_li: &[String]) -> String {
+fn default_routine_schema(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  search_li: &[String],
+) -> String {
   let dir = engine.dir.borrow();
   for entry in search_li {
     let candidate = if entry == "$user" {
@@ -4716,9 +4715,9 @@ pub(crate) fn exec_drop_function(
     let dropped = engine
       .tier2
       .drop_function_sig(schema, name, arg_sig.as_deref())
-      .map_err(|err| PgDiag::new("42725", err))?;
+      .map_err(|err| pg_error("42725", err))?;
     if !dropped && !drop.if_exists {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function {raw} does not exist"),
       ));
@@ -4729,7 +4728,7 @@ pub(crate) fn exec_drop_function(
 
 fn exec_create_function(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &FunctionDef,
   sql: &str,
@@ -4743,7 +4742,7 @@ fn exec_create_function(
   engine
     .tier2
     .register_sql_function(routine, replace)
-    .map_err(|err| PgDiag::new("42723", err))?;
+    .map_err(|err| pg_error("42723", err))?;
   Ok(Some(String::from("CREATE FUNCTION")))
 }
 
@@ -4809,7 +4808,7 @@ fn exec_create_c_function(
 
 struct ExtCreateArgs<'a> {
   engine: &'a EngineCtx,
-  auth: &'a SessionAuth,
+  auth: &'a SessionIdentity,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   catalog: &'a EmbedCatalog,
   bridge: Option<&'a BridgeCtx<'a>>,
@@ -4860,7 +4859,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
       if def.if_not_exists {
         return Ok(());
       }
-      return Err(PgDiag::new(
+      return Err(pg_error(
         "42710",
         format!("extension \"{name}\" already exists"),
       ));
@@ -4874,7 +4873,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
     for dep in &prepared.require_li {
       if !engine.plugin_reg.borrow().is_installed(dep) {
         if !def.cascade {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_UNDEFINED_OBJECT,
             format!("required extension \"{dep}\" is not installed"),
           ));
@@ -4929,7 +4928,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
   #[cfg(not(feature = "pg_abi"))]
   {
     let _ = (auth, txn, catalog, bridge);
-    Err(PgDiag::new(
+    Err(pg_error(
       SQLSTATE_FEATURE_NOT_SUPPORTED,
       format!("extension \"{name}\" is not available"),
     ))
@@ -4963,7 +4962,7 @@ fn register_script_type_li(engine: &EngineCtx, stmt_li: &[String]) -> Vec<String
 #[cfg(feature = "pg_abi")]
 struct ExtNameReq<'a> {
   engine: &'a EngineCtx,
-  auth: &'a SessionAuth,
+  auth: &'a SessionIdentity,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   catalog: &'a EmbedCatalog,
   bridge: Option<&'a BridgeCtx<'a>>,
@@ -5029,7 +5028,7 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
 #[cfg(feature = "pg_abi")]
 async fn run_extension_script_li(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   catalog: &EmbedCatalog,
   bridge: Option<&BridgeCtx<'_>>,
@@ -5059,7 +5058,7 @@ async fn run_extension_script_li(
 
 struct ExtAlterArgs<'a> {
   engine: &'a EngineCtx,
-  auth: &'a SessionAuth,
+  auth: &'a SessionIdentity,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   catalog: &'a EmbedCatalog,
   bridge: Option<&'a BridgeCtx<'a>>,

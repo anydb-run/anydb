@@ -8,34 +8,52 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx};
-use anydb_base::{RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_base::{Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_proto::{
+  AuthLookup, BindReq, ExecOutput, SqlSessionSpi, TransactionStatus, borrowed_param_li,
+  format_code_li,
+};
 use anydb_pg_repl::ReplBackend;
-use anydb_pg_spi::{AuthLookup, ExecOutput, SessionAuth, SqlSessionSpi, TxnState};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn diag(error: anydb_pg_err::PgDiag) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-fn diag_code(error: anydb_pg_err::PgDiag) -> String {
+fn diag_code(error: Box<anydb_pg_err::PgDiag>) -> String {
   error.sqlstate.to_owned()
 }
 
-async fn new_seeded_engine() -> Result<(Rc<EngineCtx>, AuthLookup), Box<dyn error::Error>> {
+async fn new_seeded_engine() -> Result<
+  (
+    Rc<EngineCtx>,
+    AuthLookup,
+    anydb_catalog::TenantMeta,
+    anydb_catalog::DatabaseMeta,
+    anydb_catalog::RoleMeta,
+  ),
+  Box<dyn error::Error>,
+> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  Ok((engine, AuthLookup::new(tenant, database, role)))
+  Ok((
+    engine,
+    auth_lookup(tenant.clone(), database.clone(), role.clone()),
+    tenant,
+    database,
+    role,
+  ))
 }
 
 async fn new_session() -> Result<(Rc<EngineCtx>, EmbedSqlSession), Box<dyn error::Error>> {
-  let (engine, lookup) = new_seeded_engine().await?;
-  let session = EmbedSqlSession::new(Rc::clone(&engine), SessionAuth::new(&lookup));
+  let (engine, lookup, ..) = new_seeded_engine().await?;
+  let session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
   Ok((engine, session))
 }
 
@@ -75,16 +93,15 @@ async fn exec_ok(
     .await
     .map_err(diag)?;
   match out.into_iter().last() {
-    Some(ExecOutput::Command { cmd_tag }) | Some(ExecOutput::CopyOut { cmd_tag, .. }) => {
-      Ok(cmd_tag)
-    }
+    Some(ExecOutput::Command { cmd_tag }) => Ok(cmd_tag.into_owned()),
+    Some(ExecOutput::CopyOut(start)) => Ok(start.cmd_tag.into_owned()),
     Some(ExecOutput::CopyIn { .. }) => Ok(String::from("COPY")),
-    Some(ExecOutput::RowSet(batch)) => Ok(batch.cmd_tag),
+    Some(ExecOutput::RowSet(batch)) => Ok(batch.cmd_tag.into_owned()),
     None => Ok(String::new()),
   }
 }
 
-async fn exec_err(session: &mut EmbedSqlSession, sql: &str) -> anydb_pg_err::PgDiag {
+async fn exec_err(session: &mut EmbedSqlSession, sql: &str) -> Box<anydb_pg_err::PgDiag> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -328,16 +345,12 @@ fn dml_from_using_pk_returning_constraints_and_binary_portal() -> TestResult {
 
     // Extended query protocol: binary parameter and binary result format codes.
     session
-      .parse(
-        "q_bin",
-        "SELECT id, tag FROM items WHERE id = $1",
-        &[20],
-      )
+      .parse("q_bin", "SELECT id, tag FROM items WHERE id = $1", &[Oid::new(20)], TimeoutBudget::empty(), &AbortSource::new().token())
       .await
       .map_err(diag)?;
     let bin_param = 99_i64.to_be_bytes().to_vec();
     session
-      .bind("p_bin", "q_bin", &[1], &[Some(bin_param)], &[1, 0])
+      .bind(BindReq { portal: "p_bin", stmt: "q_bin", param_format_li: &format_code_li(&[1]), param_val_li: &borrowed_param_li(&[Some(bin_param)]), result_format_li: &format_code_li(&[1, 0]) })
       .await
       .map_err(diag)?;
     let abort = AbortSource::new();
@@ -366,8 +379,8 @@ fn dml_from_using_pk_returning_constraints_and_binary_portal() -> TestResult {
 fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, lookup) = new_seeded_engine().await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), SessionAuth::new(&lookup));
+    let (engine, lookup, tenant, database, _role) = new_seeded_engine().await?;
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity.clone());
     let epoch0 = engine.catalog_epoch();
 
     // strip_comments with nested block & line comments.
@@ -463,15 +476,15 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
     );
     let bob_role = engine
       .create_role(
-        lookup.tenant.tenant_id,
-        lookup.database.db_id,
+        tenant.tenant_id,
+        database.db_id,
         "billing_reader",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let bob_lookup = AuthLookup::new(lookup.tenant.clone(), lookup.database.clone(), bob_role);
-    let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), SessionAuth::new(&bob_lookup));
+    let bob_lookup = auth_lookup(tenant.clone(), database.clone(), bob_role);
+    let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), bob_lookup.identity);
     assert_eq!(
       diag_code(exec_err(&mut bob_session, "SELECT * FROM pg_stat_tenant_usage").await),
       "42501"
@@ -481,7 +494,7 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
       "42501"
     );
 
-    let mut admin_session = EmbedSqlSession::new(Rc::clone(&engine), SessionAuth::new(&lookup));
+    let mut admin_session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
     assert!(
       !run_rows(&mut admin_session, "SELECT * FROM pg_stat_tenant_usage")
         .await?
@@ -492,11 +505,11 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
     exec_ok(&mut session, "BEGIN").await?;
     let ddl_err = exec_err(&mut session, "DROP TABLE does_not_exist").await;
     assert_ne!(ddl_err.sqlstate, "25P02");
-    assert_eq!(session.txn_status(), TxnState::Failed);
+    assert_eq!(session.txn_status(), TransactionStatus::FailedTransaction);
     let aborted = exec_err(&mut session, "SELECT 1").await;
     assert_eq!(aborted.sqlstate, "25P02");
     exec_ok(&mut session, "ROLLBACK").await?;
-    assert_eq!(session.txn_status(), TxnState::Idle);
+    assert_eq!(session.txn_status(), TransactionStatus::Idle);
 
     // Timeout budget check from BEGIN.
     exec_ok(&mut session, "BEGIN").await?;
@@ -523,23 +536,18 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
 fn rls_permissive_restrictive_and_force_owner_vs_non_owner() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, alice_lookup) = new_seeded_engine().await?;
+    let (engine, alice_lookup, alice_tenant, alice_database, _role) = new_seeded_engine().await?;
     let owner_role = engine
       .create_role(
-        alice_lookup.tenant.tenant_id,
-        alice_lookup.database.db_id,
+        alice_tenant.tenant_id,
+        alice_database.db_id,
         "doc_owner",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let owner_lookup = AuthLookup::new(
-      alice_lookup.tenant.clone(),
-      alice_lookup.database.clone(),
-      owner_role,
-    );
-    let mut owner_session =
-      EmbedSqlSession::new(Rc::clone(&engine), SessionAuth::new(&owner_lookup));
+    let owner_lookup = auth_lookup(alice_tenant.clone(), alice_database.clone(), owner_role);
+    let mut owner_session = EmbedSqlSession::new(Rc::clone(&engine), owner_lookup.identity);
     exec_ok(
       &mut owner_session,
       "CREATE TABLE docs (id int8 PRIMARY KEY, owner text, secret bool)",
@@ -573,19 +581,15 @@ fn rls_permissive_restrictive_and_force_owner_vs_non_owner() -> TestResult {
     // Non-owner session is subject to permissive & restrictive policies immediately.
     let bob_role = engine
       .create_role(
-        alice_lookup.tenant.tenant_id,
-        alice_lookup.database.db_id,
+        alice_tenant.tenant_id,
+        alice_database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let bob_lookup = AuthLookup::new(
-      alice_lookup.tenant.clone(),
-      alice_lookup.database.clone(),
-      bob_role,
-    );
-    let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), SessionAuth::new(&bob_lookup));
+    let bob_lookup = auth_lookup(alice_tenant.clone(), alice_database.clone(), bob_role);
+    let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), bob_lookup.identity.clone());
     let bob_rows = run_rows(&mut bob_session, "SELECT id FROM docs ORDER BY id").await?;
     assert_eq!(bob_rows, vec![vec![Some(b"1".to_vec())]]);
 
@@ -598,8 +602,7 @@ fn rls_permissive_restrictive_and_force_owner_vs_non_owner() -> TestResult {
     .await?;
     let owner_after = run_rows(&mut owner_session, "SELECT id FROM docs ORDER BY id").await?;
     assert_eq!(owner_after, vec![vec![Some(b"1".to_vec())]]);
-    let mut super_session =
-      EmbedSqlSession::new(Rc::clone(&engine), SessionAuth::new(&alice_lookup));
+    let mut super_session = EmbedSqlSession::new(Rc::clone(&engine), alice_lookup.identity);
     let super_rows = run_rows(&mut super_session, "SELECT id FROM docs ORDER BY id").await?;
     assert_eq!(super_rows.len(), 3);
     Ok::<(), Box<dyn error::Error>>(())

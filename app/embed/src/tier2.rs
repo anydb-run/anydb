@@ -52,6 +52,7 @@ use anydb_trigger::{
   TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost, TriggerMeta,
   TriggerRunner, TriggerSet,
 };
+use hio_sync::Notify;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
@@ -654,12 +655,23 @@ impl Tier2State {
 }
 
 /// Notification state of one session.
-#[derive(Default)]
 struct SessionTier2 {
   /// Channels this session listens on.
   listen: HashSet<Box<str>>,
   /// Notifications delivered but not yet consumed: `(pid, channel, payload)`.
-  pending: Vec<(u32, String, String)>,
+  pending: Vec<(u32, LocalHipStr<'static>, LocalHipStr<'static>)>,
+  /// Event-driven wake handle observed by the session's notification waiter.
+  wake: Rc<Notify>,
+}
+
+impl Default for SessionTier2 {
+  fn default() -> Self {
+    Self {
+      listen: HashSet::default(),
+      pending: Vec::new(),
+      wake: Rc::new(Notify::new()),
+    }
+  }
 }
 
 impl Tier2State {
@@ -736,9 +748,10 @@ impl Tier2State {
         if state.listen.contains(notification.channel()) {
           state.pending.push((
             pid,
-            notification.channel().to_owned(),
-            notification.payload().to_owned(),
+            LocalHipStr::from(notification.channel().to_owned()),
+            LocalHipStr::from(notification.payload().to_owned()),
           ));
+          state.wake.notify_one();
         }
       }
     }
@@ -753,8 +766,20 @@ impl Tier2State {
       .is_some_and(|state| !state.listen.is_empty())
   }
 
+  /// Returns the event-driven wake handle of one session.
+  pub fn wake_handle(&self, session: u64) -> Rc<Notify> {
+    self
+      .session_map
+      .borrow()
+      .get(&session)
+      .map_or_else(|| Rc::new(Notify::new()), |state| Rc::clone(&state.wake))
+  }
+
   /// Drains the notifications queued for one session.
-  pub fn take_pending(&self, session: u64) -> Vec<(u32, String, String)> {
+  pub fn take_pending(
+    &self,
+    session: u64,
+  ) -> Vec<(u32, LocalHipStr<'static>, LocalHipStr<'static>)> {
     let mut map = self.session_map.borrow_mut();
     map
       .get_mut(&session)

@@ -1,0 +1,207 @@
+//! Resolution and enforcement of the five PostgreSQL session timeouts.
+//!
+//! Every value is the smallest non-zero one among the session request, the
+//! tenant ceiling, the database ceiling and the role ceiling. There is no
+//! process-wide runtime cap, and `0` never disables a configured upper bound.
+//! The server recomputes the effective values after every `SET` so a tenant
+//! administrator lowering a ceiling takes effect on the next statement.
+
+use core::{future::Future, time::Duration};
+use std::time::Instant;
+
+use anydb_base::{EffectiveTimeout, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind};
+use anydb_pg_err::PgDiag;
+use anydb_pg_proto::Severity;
+use hio::{Either, select, sync::AbortToken, time::sleep_until};
+
+/// Why a race between a session future and its stop condition ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Race<T> {
+  /// The session future completed.
+  Done(T),
+  /// A `CancelRequest` or disconnect aborted the work.
+  Abort,
+  /// One of the configured deadlines expired.
+  Timeout(TimeoutKind),
+}
+
+/// Resolved deadlines of one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutState {
+  /// Effective policy after every layer was resolved.
+  pub effective: EffectiveTimeout,
+  /// Start of the current transaction block, if one is open.
+  pub txn_start: Option<Instant>,
+}
+
+impl Default for TimeoutState {
+  #[inline]
+  fn default() -> Self {
+    Self {
+      effective: EffectiveTimeout::default(),
+      txn_start: None,
+    }
+  }
+}
+
+impl TimeoutState {
+  /// Resolves the session request against the three policy ceilings.
+  #[inline]
+  pub fn resolve(
+    session: TimeoutCfg,
+    tenant: TimeoutCeiling,
+    database: TimeoutCeiling,
+    role: TimeoutCeiling,
+  ) -> Self {
+    Self {
+      effective: EffectiveTimeout::resolve(session, tenant, database, role),
+      txn_start: None,
+    }
+  }
+
+  /// Re-resolves the policy after a `SET` changed the session request.
+  #[inline]
+  pub fn refresh(
+    &mut self,
+    session: TimeoutCfg,
+    tenant: TimeoutCeiling,
+    database: TimeoutCeiling,
+    role: TimeoutCeiling,
+  ) {
+    self.effective = EffectiveTimeout::resolve(session, tenant, database, role);
+  }
+
+  /// Starts the transaction deadline when a transaction block opens.
+  #[inline]
+  pub fn begin_txn(&mut self, now: Instant) {
+    self.txn_start.get_or_insert(now);
+  }
+
+  /// Clears the transaction deadline when the block ends.
+  #[inline]
+  pub fn end_txn(&mut self) {
+    self.txn_start = None;
+  }
+
+  /// Budget of one statement starting at `now`.
+  ///
+  /// `lock_timeout` only counts while a statement is actually waiting for a
+  /// lock, so the budget starts without a lock deadline. The executor arms it
+  /// with [`TimeoutBudget::with_lock_deadline`] when a wait starts and clears
+  /// it when the wait ends; a normal scan or computation is never aborted by a
+  /// small `lock_timeout`.
+  #[must_use]
+  pub fn statement_budget(&self, now: Instant) -> TimeoutBudget {
+    TimeoutBudget::new(
+      deadline(now, self.effective.statement_ms),
+      self.txn_deadline(),
+      None,
+    )
+  }
+
+  /// Absolute transaction deadline, if one is configured.
+  #[inline]
+  pub fn txn_deadline(&self) -> Option<Instant> {
+    self
+      .txn_start
+      .and_then(|start| deadline(start, self.effective.transaction_ms))
+  }
+
+  /// Deadline of a session waiting for its next command inside a transaction.
+  ///
+  /// The transaction deadline wins an exact tie because it is the `FATAL`
+  /// `25P04` condition.
+  #[must_use]
+  pub fn wait_deadline(&self, last_activity: Instant) -> Option<(Instant, TimeoutKind)> {
+    let txn = self.txn_deadline();
+    let idle = deadline(last_activity, self.effective.idle_in_txn_ms);
+    match (txn, idle) {
+      (Some(txn), Some(idle)) if idle < txn => Some((idle, TimeoutKind::IdleInTransaction)),
+      (Some(txn), _) => Some((txn, TimeoutKind::Transaction)),
+      (None, Some(idle)) => Some((idle, TimeoutKind::IdleInTransaction)),
+      (None, None) => None,
+    }
+  }
+
+  /// Deadline of a connection that just became idle.
+  #[inline]
+  pub fn idle_session_deadline(&self, idle_since: Instant) -> Option<Instant> {
+    deadline(idle_since, self.effective.idle_session_ms)
+  }
+}
+
+/// Adds `ms` milliseconds to `start`, or reports no deadline for zero.
+///
+/// `Instant::checked_add` keeps an absurd configured value from panicking.
+#[inline]
+fn deadline(start: Instant, ms: u64) -> Option<Instant> {
+  if ms == 0 {
+    return None;
+  }
+  start.checked_add(Duration::from_millis(ms))
+}
+
+/// Race one session future against its deadlines and abort signal.
+///
+/// The future is dropped before this returns, so the caller can immediately
+/// call [`anydb_pg_proto::SqlSessionSpi::abort_and_rollback`].
+pub async fn race<T, F>(fut: F, budget: TimeoutBudget, abort: &AbortToken) -> Race<T>
+where
+  F: Future<Output = T>,
+{
+  if abort.is_aborted() {
+    return Race::Abort;
+  }
+  let stop = async {
+    match budget.effective_deadline() {
+      Some(deadline) => match select(abort.aborted(), sleep_until(deadline)).await {
+        Either::Left(()) => Stop::Abort,
+        Either::Right(()) => Stop::Deadline,
+      },
+      None => {
+        abort.aborted().await;
+        Stop::Abort
+      }
+    }
+  };
+  match select(fut, stop).await {
+    Either::Left(out) => Race::Done(out),
+    Either::Right(Stop::Abort) => Race::Abort,
+    Either::Right(Stop::Deadline) => Race::Timeout(
+      budget
+        .expired_kind(Instant::now())
+        .unwrap_or(TimeoutKind::Statement),
+    ),
+  }
+}
+
+/// Internal stop reason of the racing future.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+  /// The abort signal fired.
+  Abort,
+  /// The earliest deadline passed.
+  Deadline,
+}
+
+/// Diagnostic PostgreSQL emits when a deadline fires.
+#[must_use]
+pub fn timeout_diag(kind: TimeoutKind) -> PgDiag {
+  PgDiag::new(kind.sqlstate(), kind.message())
+}
+
+/// Severity of a fired timeout.
+#[inline]
+pub const fn timeout_severity(kind: TimeoutKind) -> Severity {
+  if kind.is_fatal() {
+    Severity::Fatal
+  } else {
+    Severity::Error
+  }
+}
+
+/// Diagnostic of a user-triggered cancellation.
+#[must_use]
+pub fn cancel_diag() -> PgDiag {
+  PgDiag::new("57014", "canceling statement due to user request")
+}

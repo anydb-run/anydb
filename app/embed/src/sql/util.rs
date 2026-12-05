@@ -3,8 +3,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_parser::parse;
-use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_PARAMETER_VALUE};
-use anydb_pg_spi::PgResult;
+use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
+use anydb_pg_proto::{PgResult, pg_error};
 use ihash::HashMap;
 
 /// Split one rendered `search_path` value into schema names.
@@ -320,7 +320,7 @@ pub(crate) fn parse_duration_ms(value: &str) -> PgResult<u64> {
     .trim()
     .trim_matches(|ch: char| ch == '\'' || ch == ';');
   let invalid = || {
-    PgDiag::new(
+    pg_error(
       SQLSTATE_INVALID_PARAMETER_VALUE,
       format!("invalid value for timeout configuration: \"{value}\""),
     )

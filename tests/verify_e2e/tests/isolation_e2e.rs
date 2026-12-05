@@ -10,23 +10,24 @@ use std::{error, time::Instant};
 
 use anydb::{AnyDbConfig, EmbedAuthLookup, EngineCtx, engine::seed_id};
 use anydb_base::{
-  DatabaseId, EffectiveTimeout, RoleId, RoleScope, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  DatabaseId, EffectiveTimeout, EngineKind, RoleId, RoleScope, SQLSTATE_INSUFFICIENT_PRIVILEGE,
   SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId, TimeoutBudget, TimeoutCeiling,
   TimeoutCfg, TimeoutKind,
 };
-use anydb_catalog::{Error as CatalogError, SYS_META_ROLE};
+use anydb_catalog::Error as CatalogError;
+use anydb_engine_spi::{EngineLoginReq, LoginRoute};
 use anydb_kv::{
   GcPd, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, MockTxn, TxnCfg,
   unsafe_destroy_range,
 };
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
-use anydb_pg_spi::{AuthLookupSpi, LoginReq, LoginRoute, SYS_META_ROLE as SPI_META_ROLE};
+use anydb_pg_proto::AuthLookupSpi;
 use anydb_plan::{
   BILLING_CURRENT_OID, BILLING_USAGE_HOURLY_OID, BindContext, Error as PlanError, PlanId, PlanIr,
   PlanNode, RoleContext, SchemaSnapshot, SysViewScanNode, is_billing_view_oid,
 };
 use anydb_verify_e2e::{TestResult, pg_error, row_key};
-use hio::MockRuntime;
+use hio::{MockRuntime, sync::AbortSource};
 
 const TENANT_CEILING: TimeoutCeiling = TimeoutCeiling {
   statement_ms: 5_000,
@@ -247,34 +248,45 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
         .await?
         .is_none()
     );
-    assert_eq!(SYS_META_ROLE, SPI_META_ROLE);
-
-    let mut auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), None);
+    let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), None);
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let budget = TimeoutBudget::empty();
     let own = auth
-      .lookup(&LoginReq {
-        role_name: "shared",
-        database_name: "",
-        tenant_hint: Some("tenant_a"),
-        sni_host: None,
-        is_tls: false,
-        default_tenant: None,
-      })
+      .lookup(
+        &EngineLoginReq {
+          engine: EngineKind::Pg,
+          role_name: "shared",
+          database_name: "",
+          tenant_hint: Some("tenant_a"),
+          sni_host: None,
+          is_tls: false,
+          default_tenant: None,
+        },
+        budget,
+        &token,
+      )
       .await;
     assert_eq!(
-      own.expect("own-tenant login").role.role_id,
+      own.expect("own-tenant login").identity.role_id,
       shared_a.role_id
     );
 
     // A role that only exists in tenant B is invisible to a tenant A login.
     let denied = auth
-      .lookup(&LoginReq {
-        role_name: "admin_b",
-        database_name: "",
-        tenant_hint: Some("tenant_a"),
-        sni_host: None,
-        is_tls: false,
-        default_tenant: Some("tenant_a"),
-      })
+      .lookup(
+        &EngineLoginReq {
+          engine: EngineKind::Pg,
+          role_name: "admin_b",
+          database_name: "",
+          tenant_hint: Some("tenant_a"),
+          sni_host: None,
+          is_tls: false,
+          default_tenant: Some("tenant_a"),
+        },
+        budget,
+        &token,
+      )
       .await;
     match denied {
       Err(diag) => assert_eq!(diag.sqlstate, "28000"),
@@ -283,31 +295,42 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     // The same role succeeds when routed to its own tenant through either the
     // startup `tenant` hint or the `role@tenant` compound form.
     let hinted = auth
-      .lookup(&LoginReq {
-        role_name: "admin_b",
-        database_name: "",
-        tenant_hint: Some("tenant_b"),
-        sni_host: None,
-        is_tls: false,
-        default_tenant: None,
-      })
+      .lookup(
+        &EngineLoginReq {
+          engine: EngineKind::Pg,
+          role_name: "admin_b",
+          database_name: "",
+          tenant_hint: Some("tenant_b"),
+          sni_host: None,
+          is_tls: false,
+          default_tenant: None,
+        },
+        budget,
+        &token,
+      )
       .await
       .map_err(pg_error)?;
-    assert_eq!(hinted.role.role_id, role_b.role_id);
+    assert_eq!(hinted.identity.role_id, role_b.role_id);
     let compound = auth
-      .lookup(&LoginReq {
-        role_name: "admin_b@tenant_b",
-        database_name: "",
-        tenant_hint: None,
-        sni_host: None,
-        is_tls: false,
-        default_tenant: None,
-      })
+      .lookup(
+        &EngineLoginReq {
+          engine: EngineKind::Pg,
+          role_name: "admin_b@tenant_b",
+          database_name: "",
+          tenant_hint: None,
+          sni_host: None,
+          is_tls: false,
+          default_tenant: None,
+        },
+        budget,
+        &token,
+      )
       .await
       .map_err(pg_error)?;
-    assert_eq!(compound.role.role_id, role_b.role_id);
+    assert_eq!(compound.identity.role_id, role_b.role_id);
     // TLS SNI routing resolves the tenant from the leftmost label.
-    let req = LoginReq {
+    let req = EngineLoginReq {
+      engine: EngineKind::Pg,
       role_name: "admin_b",
       database_name: "",
       tenant_hint: None,
@@ -316,8 +339,8 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       default_tenant: None,
     };
     assert_eq!(req.resolve().route, LoginRoute::Sni);
-    let sni = auth.lookup(&req).await.map_err(pg_error)?;
-    assert_eq!(sni.role.role_id, role_b.role_id);
+    let sni = auth.lookup(&req, budget, &token).await.map_err(pg_error)?;
+    assert_eq!(sni.identity.role_id, role_b.role_id);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

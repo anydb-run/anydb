@@ -165,6 +165,17 @@ impl AdvisoryLockState {
       .is_some_and(|holder_li| holder_li.iter().any(|holder| holder.session == session))
   }
 
+  /// Whether `session` holds at least one advisory lock.
+  ///
+  /// An idle session that still holds a lock must not be dehydrated, because
+  /// dropping it would silently release the lock.
+  pub fn session_holds(&self, session: u64) -> bool {
+    self
+      .holder_map
+      .values()
+      .any(|holder_li| holder_li.iter().any(|holder| holder.session == session))
+  }
+
   /// Total number of live holders across every key.
   pub fn holder_cnt(&self) -> usize {
     self

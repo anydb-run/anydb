@@ -16,6 +16,7 @@ use anydb_base::{
   LockWait, Oid, OwnedDatum, RoleScope, ScopeId, SqlType, TableId, TenantId, TimeoutBudget,
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
+use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   Compiler, CteStateMap, DataChunk, DataRow, Error as ExecError, EvalEnv, ExecContext, FilterExec,
   IndexLookUpExec, LeafFn, PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr,
@@ -41,7 +42,7 @@ use anydb_pg_err::{
   PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
 };
-use anydb_pg_spi::{PgResult, SessionAuth};
+use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
   Assignment, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, Slot, SysViewScanNode,
   SystemColumn, TableFunc, TableFuncNode, is_billing_view_oid,
@@ -59,8 +60,8 @@ use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::{
   AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, RELATION_LI, RoutineMeta,
-  SessionAuth as AnyDbSysviewSessionAuth, SnapshotSource, SysContext, UsageCounter, UsageSnapshot,
-  relation_by_oid, schema_pg_oid,
+  SessionAuth as AnyDbSysviewSessionIdentity, SnapshotSource, SysContext, UsageCounter,
+  UsageSnapshot, relation_by_oid, schema_pg_oid,
 };
 use anydb_trigger::RowImage;
 use hio::sync::Mutex;
@@ -81,7 +82,7 @@ pub(crate) type PgHost = SysEvalHost<PgSysViewProvider>;
 /// Shared execution inputs passed from the session into query compilation.
 pub(crate) struct BridgeCtx<'a> {
   pub engine: &'a EngineCtx,
-  pub auth: &'a SessionAuth,
+  pub auth: &'a SessionIdentity,
   pub txn: Rc<Mutex<SqlTxn>>,
   pub overlay_empty: bool,
   pub txn_start_ts: u64,
@@ -105,7 +106,7 @@ impl BridgeCtx<'_> {
   }
 
   pub fn sys_context(&self, now_ts: i64) -> SysContext {
-    let sys_auth = AnyDbSysviewSessionAuth::database_scoped(
+    let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
       self.auth.tenant_id,
       self.auth.db_id,
       self.auth.role_id,
@@ -321,7 +322,7 @@ pub(crate) async fn execute_explain(
       .map(|(name, value)| (name.to_string(), value.to_string()))
       .collect();
     let option = ExplainOption::from_option_li(mapped)
-      .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+      .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
 
     check_billing_privilege(plan, ctx.auth)?;
     let mut inner_plan = plan.clone().with_root(inner_root);
@@ -363,13 +364,13 @@ pub(crate) async fn execute_explain(
       &stat_src,
       option.tikv.then_some(&tikv_dag),
     )
-    .map_err(|err| PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))
+    .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))
   })
   .await
 }
 
 /// Enforces AST/plan-based executor privilege guard for billing views.
-fn check_billing_privilege(plan: &PlanIr, auth: &SessionAuth) -> PgResult<()> {
+fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
   if auth.is_superuser || !matches!(auth.scope, RoleScope::DatabaseScoped) {
     return Ok(());
   }
@@ -377,7 +378,7 @@ fn check_billing_privilege(plan: &PlanIr, auth: &SessionAuth) -> PgResult<()> {
     if let PlanNode::SysViewScan(scan) = node
       && is_billing_view_oid(scan.view_oid)
     {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
         "billing views require the billing reader privilege",
       ));
@@ -607,7 +608,7 @@ fn pl_return_oid(src: &str, ret: RetKind) -> u32 {
 
 fn build_snapshot_source(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   catalog: &EmbedCatalog,
 ) -> SnapshotSource {
   let dir = engine.dir.borrow();
@@ -888,13 +889,13 @@ fn static_sqlstate(code: &str) -> &'static str {
 /// transaction bridge.
 pub(crate) fn build_sys_host_for_parts(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   catalog: &EmbedCatalog,
   guc: &HashMap<String, String>,
   backend_pid: i32,
 ) -> Rc<PgHost> {
   let source = build_snapshot_source(engine, auth, catalog);
-  let sys_auth = AnyDbSysviewSessionAuth::database_scoped(
+  let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
     auth.tenant_id,
     auth.db_id,
     auth.role_id,
@@ -1648,7 +1649,7 @@ struct SubLeafCfg<'a> {
   txn: Rc<Mutex<SqlTxn>>,
   catalog_opt: Option<&'a EmbedCatalog>,
   view_li: &'a [ViewEntry],
-  auth: &'a SessionAuth,
+  auth: &'a SessionIdentity,
   sys_ctx: Option<&'a SysContext>,
   param_owned: &'a [OwnedDatum],
   sys_host: Option<Rc<PgHost>>,
@@ -1733,7 +1734,7 @@ struct SysScanCfg<'a> {
   scan: &'a SysViewScanNode,
   catalog_opt: Option<&'a EmbedCatalog>,
   view_li: &'a [ViewEntry],
-  auth: &'a SessionAuth,
+  auth: &'a SessionIdentity,
   sys_ctx: Option<&'a SysContext>,
   plan_rc: &'a Rc<PlanIr>,
   param_owned: &'a [OwnedDatum],
@@ -3859,7 +3860,7 @@ pub(crate) fn build_usage_snapshot(
 /// Resolves `table_id` inside the authenticated session's tenant & database.
 pub(crate) fn table_meta_for(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   table_id: TableId,
 ) -> PgResult<TableMeta> {
   engine
@@ -3868,7 +3869,7 @@ pub(crate) fn table_meta_for(
     .table_by_id(auth.tenant_id, auth.db_id, table_id)
     .map(|table| table.meta.clone())
     .ok_or_else(|| {
-      PgDiag::new(
+      pg_error(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation with table id {} does not exist", table_id.get()),
       )
@@ -4269,7 +4270,7 @@ fn jsonb_val_text(value: JsonbValRef<'_>) -> OwnedDatum {
   }
 }
 
-fn build_explain_name_src(engine: &EngineCtx, auth: &SessionAuth) -> ExplainNameSrc {
+fn build_explain_name_src(engine: &EngineCtx, auth: &SessionIdentity) -> ExplainNameSrc {
   let dir = engine.dir.borrow();
   let relation_li = dir
     .table_li(auth.tenant_id, auth.db_id)
@@ -4482,25 +4483,25 @@ fn collect_expr_cols(plan: &PlanRef<'_>, root: ExprId, scan_width: usize, out: &
   }
 }
 
-pub(crate) fn exec_diag(err: ExecError) -> PgDiag {
+pub(crate) fn exec_diag(err: ExecError) -> Box<PgDiag> {
   if let ExecError::Base(base) = &err {
     let diag = PgDialect::map_error(base);
-    return PgDiag::new(diag.code, diag.message);
+    return pg_error(diag.code, diag.message);
   }
   let diag = err.to_diag();
-  PgDiag::new(diag.sqlstate, diag.message)
+  pg_error(diag.sqlstate, diag.message)
 }
 
-pub(crate) fn store_diag(err: impl fmt::Display) -> PgDiag {
-  PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string())
+pub(crate) fn store_diag(err: impl fmt::Display) -> Box<PgDiag> {
+  pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string())
 }
 
-pub(crate) fn internal(message: &str) -> PgDiag {
-  PgDiag::new(SQLSTATE_INTERNAL_ERROR, message)
+pub(crate) fn internal(message: &str) -> Box<PgDiag> {
+  pg_error(SQLSTATE_INTERNAL_ERROR, message)
 }
 
-fn plan_diag_err(err: anydb_plan::Error) -> PgDiag {
-  err.to_diag()
+fn plan_diag_err(err: anydb_plan::Error) -> Box<PgDiag> {
+  Box::new(err.to_diag())
 }
 
 pub(crate) fn now_sec() -> i64 {

@@ -3,10 +3,9 @@
 
 use std::{error, rc::Rc};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::TimeoutCeiling;
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
-use anydb_pg_spi::{AuthLookup, SessionAuth};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -23,7 +22,7 @@ async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
     .await?;
   Ok(EmbedSqlSession::new(
     engine,
-    SessionAuth::new(&AuthLookup::new(tenant, database, role)),
+    auth_lookup(tenant, database, role).identity.clone(),
   ))
 }
 

@@ -27,7 +27,7 @@ anydb_pg_err.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_proto.workspace = true
 anydb_pg_server.workspace = true
-anydb_pg_spi.workspace = true
+anydb_engine_spi.workspace = true
 anydb_tuple.workspace = true
 anydb_net.workspace = true
 

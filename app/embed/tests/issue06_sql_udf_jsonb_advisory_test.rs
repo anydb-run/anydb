@@ -435,9 +435,9 @@ fn timezone_dst_at_local_date_bin_json_subscript_and_window_two_arg() -> TestRes
 fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
   use std::rc::Rc;
 
-  use anydb::{EmbedSqlSession, EngineCtx};
+  use anydb::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
   use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCeiling};
-  use anydb_pg_spi::{AuthLookup, ExecOutput, SessionAuth, SqlSessionSpi};
+  use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, borrowed_param_li, format_code_li};
   use hio_sync::AbortSource;
 
   struct SimpleRes {
@@ -476,7 +476,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+    let auth = auth_lookup(tenant, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     // Extra whitespace in CREATE OR REPLACE, `'plpgsql'` literal inside SQL body,
@@ -611,11 +611,11 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
 
     // Extended Query (parse/bind/execute_portal) with LANGUAGE sql UDF + parameter.
     session
-      .parse("p_bump", "SELECT bump($1::int, 5)", &[])
+      .parse("p_bump", "SELECT bump($1::int, 5)", &[], TimeoutBudget::empty(), &AbortSource::new().token())
       .await
       .map_err(|d| d.message.to_string())?;
     session
-      .bind("b_bump", "p_bump", &[0], &[Some(b"10".to_vec())], &[0])
+      .bind(BindReq { portal: "b_bump", stmt: "p_bump", param_format_li: &format_code_li(&[0]), param_val_li: &borrowed_param_li(&[Some(b"10".to_vec())]), result_format_li: &format_code_li(&[0]) })
       .await
       .map_err(|d| d.message.to_string())?;
     let abort = AbortSource::new();

@@ -2,9 +2,9 @@
 
 use std::{error, rc::Rc, thread::Builder};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_spi::{AuthLookup, ExecOutput, SessionAuth, SqlSessionSpi};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, borrowed_param_li, format_code_li};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -26,7 +26,7 @@ where
     .map_err(|err| -> Box<dyn error::Error> { err.into() })
 }
 
-fn diag(error: anydb_pg_err::PgDiag) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
@@ -35,7 +35,7 @@ async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+  let auth = auth_lookup(tenant, database, role).identity.clone();
   Ok(EmbedSqlSession::new(engine, auth))
 }
 
@@ -85,7 +85,11 @@ fn copy_in_text_and_binary_streams() -> TestResult {
         }] if col_format_li.len() == 2
       ));
       session
-        .copy_in_data(b"1\thello\\tworld\n2\t\\N\n")
+        .copy_in_data(
+          b"1\thello\\tworld\n2\t\\N\n",
+          TimeoutBudget::empty(),
+          &AbortSource::new().token(),
+        )
         .await
         .map_err(diag)?;
       let row_cnt = session
@@ -119,8 +123,22 @@ fn copy_in_text_and_binary_streams() -> TestResult {
       push_binary_row(&mut stream, 8, None);
       stream.extend_from_slice(&(-1_i16).to_be_bytes());
       let split = stream.len() / 2;
-      session.copy_in_data(&stream[..split]).await.map_err(diag)?;
-      session.copy_in_data(&stream[split..]).await.map_err(diag)?;
+      session
+        .copy_in_data(
+          &stream[..split],
+          TimeoutBudget::empty(),
+          &AbortSource::new().token(),
+        )
+        .await
+        .map_err(diag)?;
+      session
+        .copy_in_data(
+          &stream[split..],
+          TimeoutBudget::empty(),
+          &AbortSource::new().token(),
+        )
+        .await
+        .map_err(diag)?;
       assert_eq!(
         session
           .copy_in_finish(budget, &abort.token())
@@ -182,7 +200,10 @@ fn copy_in_rejects_malformed_row() -> TestResult {
         .execute_simple("copy bad_copy from stdin", budget, &abort.token())
         .await
         .map_err(diag)?;
-      session.copy_in_data(b"1\n").await.map_err(diag)?;
+      session
+        .copy_in_data(b"1\n", TimeoutBudget::empty(), &AbortSource::new().token())
+        .await
+        .map_err(diag)?;
       let err = session
         .copy_in_finish(budget, &abort.token())
         .await
@@ -205,11 +226,23 @@ fn client_parameter_oid_is_cast_to_plan_type() -> TestResult {
       let abort = AbortSource::new();
       // psycopg declares `%s::int4` as int2 when the value fits.
       session
-        .parse("s", "select $1::int4 as v", &[21])
+        .parse(
+          "s",
+          "select $1::int4 as v",
+          &[Oid::new(21)],
+          TimeoutBudget::empty(),
+          &AbortSource::new().token(),
+        )
         .await
         .map_err(diag)?;
       session
-        .bind("p", "s", &[1], &[Some(2_i16.to_be_bytes().to_vec())], &[])
+        .bind(BindReq {
+          portal: "p",
+          stmt: "s",
+          param_format_li: &format_code_li(&[1]),
+          param_val_li: &borrowed_param_li(&[Some(2_i16.to_be_bytes().to_vec())]),
+          result_format_li: &format_code_li(&[]),
+        })
         .await
         .map_err(diag)?;
       let out = session

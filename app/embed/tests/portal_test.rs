@@ -2,15 +2,15 @@
 
 use std::{error, rc::Rc};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_spi::{AuthLookup, ExecOutput, SessionAuth, SqlSessionSpi};
+use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, borrowed_param_li, format_code_li};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn sql<T>(out: anydb_pg_spi::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
@@ -22,10 +22,30 @@ fn zero_max_row_means_unlimited_not_empty() -> TestResult {
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+    let auth = auth_lookup(tenant, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(engine, auth);
-    sql(session.parse("s", "SELECT 1 AS one", &[]).await)?;
-    sql(session.bind("p", "s", &[], &[], &[]).await)?;
+    sql(
+      session
+        .parse(
+          "s",
+          "SELECT 1 AS one",
+          &[],
+          TimeoutBudget::empty(),
+          &AbortSource::new().token(),
+        )
+        .await,
+    )?;
+    sql(
+      session
+        .bind(BindReq {
+          portal: "p",
+          stmt: "s",
+          param_format_li: &format_code_li(&[]),
+          param_val_li: &borrowed_param_li(&[]),
+          result_format_li: &format_code_li(&[]),
+        })
+        .await,
+    )?;
     let abort = AbortSource::new();
     let out = sql(
       session
@@ -53,7 +73,7 @@ fn command_after_select_does_not_reuse_columns() -> TestResult {
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+    let auth = auth_lookup(tenant, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     let abort = AbortSource::new();
     let token = abort.token();

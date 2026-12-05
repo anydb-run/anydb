@@ -103,7 +103,6 @@ dependencies = [
  "anydb_pg_proto",
  "anydb_pg_repl",
  "anydb_pg_server",
- "anydb_pg_spi",
  "anydb_plan",
  "anydb_plpgsql",
  "anydb_plugin",
@@ -262,6 +261,7 @@ dependencies = [
  "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
+ "anydb_engine_spi",
  "anydb_exec",
  "anydb_kv",
  "anydb_net",
@@ -271,7 +271,6 @@ dependencies = [
  "anydb_pg_net",
  "anydb_pg_proto",
  "anydb_pg_server",
- "anydb_pg_spi",
  "anydb_plan",
  "anydb_sql_ir",
  "anydb_srv",
@@ -653,11 +652,13 @@ name = "anydb_pg_proto"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "anydb_engine_spi",
  "anydb_int",
  "anydb_pg_err",
  "base64",
  "ctor",
  "getrandom 0.4.3",
+ "hio_sync",
  "hipstr",
  "hmac 0.13.0",
  "ihash",
@@ -692,7 +693,6 @@ dependencies = [
  "anydb_pg_err",
  "anydb_pg_net",
  "anydb_pg_proto",
- "anydb_pg_spi",
  "anydb_store",
  "anydb_tuple",
  "ctor",
@@ -720,7 +720,6 @@ dependencies = [
  "anydb_pg_err",
  "anydb_pg_net",
  "anydb_pg_proto",
- "anydb_pg_spi",
  "anydb_store",
  "anydb_tuple",
  "ctor",
@@ -736,21 +735,6 @@ dependencies = [
  "log_init",
  "rcgen",
  "rustls",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "anydb_pg_spi"
-version = "0.1.0"
-dependencies = [
- "anydb_base",
- "anydb_catalog",
- "anydb_engine_spi",
- "anydb_pg_err",
- "anydb_pg_proto",
- "hio_sync",
- "hipstr",
- "ihash",
  "thiserror 2.0.21",
 ]
 
@@ -903,7 +887,6 @@ dependencies = [
  "anydb_pg_proto",
  "anydb_pg_repl",
  "anydb_pg_server",
- "anydb_pg_spi",
  "anydb_plugin",
  "anydb_plugin_spi",
  "anydb_usage",
@@ -1025,6 +1008,7 @@ dependencies = [
  "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
+ "anydb_engine_spi",
  "anydb_kv",
  "anydb_net",
  "anydb_pg_binder",
@@ -1033,7 +1017,6 @@ dependencies = [
  "anydb_pg_proto",
  "anydb_pg_repl",
  "anydb_pg_server",
- "anydb_pg_spi",
  "anydb_plan",
  "anydb_srv",
  "anydb_store",

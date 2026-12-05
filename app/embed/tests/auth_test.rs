@@ -2,15 +2,23 @@
 
 use std::error;
 
-use anydb::{AnyDbConfig, EmbedAuthLookup, EngineCtx};
-use anydb_base::{RoleId, RoleScope, TimeoutCeiling};
-use anydb_pg_spi::{AuthLookupSpi, LoginReq, LoginRoute};
+use anydb::{AnyDbConfig, EmbedAuthLookup, EngineCtx, auth::auth_lookup};
+use anydb_base::{EngineKind, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_engine_spi::{EngineLoginReq, LoginRoute};
+use anydb_pg_proto::{AuthLookup, AuthLookupSpi, PgResult};
 use hio::MockRuntime;
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn sql<T>(out: anydb_pg_spi::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
+}
+
+async fn lookup(auth: &EmbedAuthLookup, req: &EngineLoginReq<'_>) -> PgResult<AuthLookup> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  auth.lookup(req, TimeoutBudget::empty(), &token).await
 }
 
 fn login_req<'a>(
@@ -18,8 +26,9 @@ fn login_req<'a>(
   database: &'a str,
   hint: Option<&'a str>,
   sni: Option<&'a str>,
-) -> LoginReq<'a> {
-  LoginReq {
+) -> EngineLoginReq<'a> {
+  EngineLoginReq {
+    engine: EngineKind::Pg,
     role_name: role,
     database_name: database,
     tenant_hint: hint,
@@ -37,43 +46,28 @@ fn login_routes_select_the_expected_tenant() -> TestResult {
     engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
+    let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
 
-    let default = sql(
-      auth
-        .lookup(&login_req("alice", "acme_db", None, None))
-        .await,
-    )?;
-    assert_eq!(default.tenant.name.as_str(), "acme");
-    assert_eq!(default.role.name.as_str(), "alice");
-    assert_eq!(default.tenant.timeout_ceiling.statement_ms, 0);
+    let default = sql(lookup(&auth, &login_req("alice", "acme_db", None, None)).await)?;
+    assert_eq!(default.identity.tenant_name.as_str(), "acme");
+    assert_eq!(default.identity.role_name.as_str(), "alice");
+    assert_eq!(default.identity.tenant_ceiling.statement_ms, 0);
 
-    let hint = sql(
-      auth
-        .lookup(&login_req("alice", "acme_db", Some("acme"), None))
-        .await,
-    )?;
-    assert_eq!(hint.tenant.name.as_str(), "acme");
+    let hint = sql(lookup(&auth, &login_req("alice", "acme_db", Some("acme"), None)).await)?;
+    assert_eq!(hint.identity.tenant_name.as_str(), "acme");
 
-    let compound = sql(
-      auth
-        .lookup(&login_req("alice@acme", "acme_db", None, None))
-        .await,
-    )?;
-    assert_eq!(compound.role.name.as_str(), "alice");
-    assert_eq!(compound.effective_conn_limit, None);
+    let compound = sql(lookup(&auth, &login_req("alice@acme", "acme_db", None, None)).await)?;
+    assert_eq!(compound.identity.role_name.as_str(), "alice");
+    assert_eq!(compound.identity.effective_conn_limit, None);
 
     let sni = sql(
-      auth
-        .lookup(&login_req(
-          "alice",
-          "acme_db",
-          None,
-          Some("acme.example.com"),
-        ))
-        .await,
+      lookup(
+        &auth,
+        &login_req("alice", "acme_db", None, Some("acme.example.com")),
+      )
+      .await,
     )?;
-    assert_eq!(sni.tenant.name.as_str(), "acme");
+    assert_eq!(sni.identity.tenant_name.as_str(), "acme");
     let resolved = login_req("alice", "acme_db", None, Some("acme.example.com")).resolve();
     assert_eq!(resolved.route, LoginRoute::Sni);
     Ok::<(), Box<dyn error::Error>>(())
@@ -89,9 +83,8 @@ fn unknown_tenant_is_rejected_with_28000() -> TestResult {
     engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), None);
-    let err = auth
-      .lookup(&login_req("alice", "acme_db", Some("ghost"), None))
+    let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), None);
+    let err = lookup(&auth, &login_req("alice", "acme_db", Some("ghost"), None))
       .await
       .expect_err("unknown tenant must fail");
     assert_eq!(err.sqlstate, "28000");
@@ -111,21 +104,24 @@ fn connection_slots_respect_the_tenant_cap() -> TestResult {
     let mut capped = tenant.clone();
     capped.max_conn = 1;
     engine.catalog.register_tenant(&capped).await?;
-    let mut auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
+    let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
+    let cap_lookup = auth_lookup(capped.clone(), database.clone(), role.clone());
+    let abort = AbortSource::new();
+    let token = abort.token();
     let first = sql(
       auth
-        .acquire_conn_slot(tenant.tenant_id, database.db_id, role.role_id)
+        .acquire_conn_slot(&cap_lookup, TimeoutBudget::empty(), &token)
         .await,
     )?;
     let err = auth
-      .acquire_conn_slot(tenant.tenant_id, database.db_id, role.role_id)
+      .acquire_conn_slot(&cap_lookup, TimeoutBudget::empty(), &token)
       .await
       .expect_err("the second slot exceeds the cap");
     assert_eq!(err.sqlstate, "53300");
-    auth.release_conn_slot(first);
+    auth.release_conn_slot(first).await;
     assert!(
       auth
-        .acquire_conn_slot(tenant.tenant_id, database.db_id, role.role_id)
+        .acquire_conn_slot(&cap_lookup, TimeoutBudget::empty(), &token)
         .await
         .is_ok()
     );
@@ -160,9 +156,8 @@ fn non_login_role_is_rejected() -> TestResult {
       timeout_ceiling: TimeoutCeiling::default(),
     };
     engine.catalog.create_role(&group).await?;
-    let mut auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
-    let err = auth
-      .lookup(&login_req("grp", "acme_db", None, None))
+    let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
+    let err = lookup(&auth, &login_req("grp", "acme_db", None, None))
       .await
       .expect_err("a group role cannot log in");
     assert_eq!(err.sqlstate, "28000");

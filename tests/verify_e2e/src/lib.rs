@@ -13,7 +13,7 @@ use std::{
 use anydb::EmbedSqlSession;
 use anydb_base::TimeoutBudget;
 use anydb_pg_err::PgDiag;
-use anydb_pg_spi::SqlSessionSpi;
+use anydb_pg_proto::SqlSessionSpi;
 use anydb_srv::config::DaemonCfg;
 use anydb_tuple::encode_i64;
 use hio::{net::current_net_core, sync::AbortSource, tcp::TcpStream};
@@ -88,7 +88,7 @@ pub type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Maps a PostgreSQL diagnostic into the test error type.
 #[must_use]
-pub fn pg_error(diag: PgDiag) -> Box<dyn error::Error> {
+pub fn pg_error(diag: Box<PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", diag.message, diag.sqlstate).into()
 }
 

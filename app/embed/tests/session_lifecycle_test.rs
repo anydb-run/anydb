@@ -1,0 +1,93 @@
+//! Idle-dehydration preconditions of the embedded session.
+
+use std::{error, rc::Rc};
+
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
+}
+
+#[test]
+fn dehydration_requires_a_stateless_idle_session() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let (tenant, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(tenant, database, role).identity;
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    let abort = AbortSource::new();
+    let token = abort.token();
+    sql(
+      session
+        .execute_simple(
+          "CREATE TABLE dehydrate_probe (id int8)",
+          TimeoutBudget::empty(),
+          &token,
+        )
+        .await,
+    )?;
+    assert!(session.can_dehydrate());
+
+    sql(
+      session
+        .execute_simple("LISTEN probe_channel", TimeoutBudget::empty(), &token)
+        .await,
+    )?;
+    assert!(
+      !session.can_dehydrate(),
+      "a session with LISTEN registrations must not be dehydrated"
+    );
+    sql(
+      session
+        .execute_simple("UNLISTEN *", TimeoutBudget::empty(), &token)
+        .await,
+    )?;
+    assert!(session.can_dehydrate());
+
+    sql(
+      session
+        .execute_simple("BEGIN", TimeoutBudget::empty(), &token)
+        .await,
+    )?;
+    assert!(
+      !session.can_dehydrate(),
+      "an open transaction must keep the active session alive"
+    );
+    sql(
+      session
+        .execute_simple("ROLLBACK", TimeoutBudget::empty(), &token)
+        .await,
+    )?;
+    assert!(session.can_dehydrate());
+
+    let out = sql(
+      session
+        .execute_simple(
+          "COPY dehydrate_probe FROM STDIN",
+          TimeoutBudget::empty(),
+          &token,
+        )
+        .await,
+    )?;
+    let copy_in = matches!(out.first(), Some(ExecOutput::CopyIn { .. }));
+    drop(out);
+    assert!(copy_in, "expected an open COPY FROM STDIN stream");
+    assert!(
+      !session.can_dehydrate(),
+      "an open COPY FROM STDIN stream must not be dehydrated"
+    );
+    sql(session.copy_in_abort().await)?;
+    assert!(session.can_dehydrate());
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}

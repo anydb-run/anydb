@@ -1,25 +1,31 @@
 //! Catalog-backed login routing and connection admission.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId};
+use anydb_base::{
+  AuthCredential, DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutBudget, now_us,
+  resolve_conn_limit,
+};
 use anydb_catalog::{Catalog, DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_engine_spi::{ConnLease, EngineLoginReq, SessionIdentity};
 use anydb_kv::KvBackend;
 use anydb_pg_err::{
   PgDiag, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_CATALOG_NAME,
 };
-use anydb_pg_spi::{
-  AuthLookup, AuthLookupSpi, ConnSlotGuard, LoginReq, PgResult, conn_limit_exceeded,
-};
+use anydb_pg_proto::{AuthLookup, AuthLookupSpi, PgResult, conn_limit_exceeded, pg_error};
 use hio::{
   Either,
   chan::{MAsyncRx, MAsyncTx, OneshotTx, TrySendErr, mpmc, oneshot},
   select,
 };
+use hio_sync::AbortToken;
 use ihash::HashMap;
 
 use crate::engine::{CatalogDirectory, EngineCtx};
+
+/// TTL of the durable connection lease row written by an acquire.
+const CONN_LEASE_TTL_MS: u64 = 300_000;
 
 /// Sender handle to the node-wide connection slot coordinator.
 pub type SlotCoordinatorTx = MAsyncTx<mpmc::Ring<SlotCmd>>;
@@ -213,6 +219,8 @@ pub struct EmbedAuthLookup {
   slot_tx: Option<SlotCoordinatorTx>,
   slot_stop_rx: Option<MAsyncRx<mpmc::Null>>,
   pending_release: Rc<RefCell<Vec<PendingRelease>>>,
+  /// Monotonic identifier of the next connection lease.
+  lease_seq: Cell<u64>,
 }
 
 impl EmbedAuthLookup {
@@ -231,6 +239,7 @@ impl EmbedAuthLookup {
       slot_tx: None,
       slot_stop_rx: None,
       pending_release: Rc::new(RefCell::new(Vec::new())),
+      lease_seq: Cell::new(1),
     }
   }
 
@@ -267,11 +276,12 @@ impl EmbedAuthLookup {
       slot_tx: self.slot_tx.clone(),
       slot_stop_rx: self.slot_stop_rx.clone(),
       pending_release: Rc::clone(&self.pending_release),
+      lease_seq: Cell::new(self.lease_seq.get()),
     }
   }
 
   /// Resolves the tenant name selected by the login route.
-  fn tenant_name<'a>(&'a self, req: &'a LoginReq<'a>) -> Option<&'a str> {
+  fn tenant_name<'a>(&'a self, req: &'a EngineLoginReq<'a>) -> Option<&'a str> {
     let resolved = req.resolve();
     resolved
       .tenant_name
@@ -280,19 +290,97 @@ impl EmbedAuthLookup {
   }
 
   /// Rejects a login that names an unknown database.
-  fn database_missing(name: &str) -> PgDiag {
-    PgDiag::new(
+  fn database_missing(name: &str) -> Box<PgDiag> {
+    pg_error(
       SQLSTATE_INVALID_CATALOG_NAME,
       format!("database \"{name}\" does not exist"),
     )
   }
+
+  /// Issues one connection lease from the resolved policy caps.
+  fn new_lease(&self, identity: &SessionIdentity) -> ConnLease {
+    let lease_id = self.lease_seq.get();
+    self.lease_seq.set(lease_id.saturating_add(1));
+    let expires_at_ms = u64::try_from(now_us() / 1000).unwrap_or(0) + CONN_LEASE_TTL_MS;
+    ConnLease::new(
+      EngineKind::Pg,
+      identity.tenant_id,
+      identity.db_id,
+      identity.role_id,
+      lease_id,
+      expires_at_ms,
+    )
+  }
+}
+
+/// Builds the shared identity of one catalog role.
+///
+/// The embedded tests and the seeded instance share this conversion so the
+/// identity fields never drift from the catalog descriptors.
+#[must_use]
+pub fn session_identity(
+  tenant: &TenantMeta,
+  database: &DatabaseMeta,
+  role: &RoleMeta,
+) -> SessionIdentity {
+  SessionIdentity {
+    engine: EngineKind::Pg,
+    tenant_id: tenant.tenant_id,
+    tenant_name: tenant.name.clone(),
+    db_id: database.db_id,
+    db_name: database.name.clone(),
+    role_id: role.role_id,
+    role_name: role.name.clone(),
+    scope: role.scope,
+    is_superuser: role.scope == RoleScope::ClusterSuperuser,
+    bypass_rls: role.bypass_rls,
+    can_replicate: role.can_replicate,
+    require_tls: tenant.require_tls,
+    tenant_ceiling: tenant.timeout_ceiling,
+    db_ceiling: database.timeout_ceiling,
+    role_ceiling: role.timeout_ceiling,
+    effective_conn_limit: resolve_conn_limit(tenant.max_conn, database.max_conn, role.conn_limit),
+  }
+}
+
+/// Builds one resolved login from catalog descriptors.
+#[must_use]
+pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: RoleMeta) -> AuthLookup {
+  let identity = session_identity(&tenant, &database, &role);
+  let credential = role
+    .scram_verifier
+    .as_ref()
+    .map_or(AuthCredential::None, |raw| {
+      AuthCredential::ScramSha256(raw.clone())
+    });
+  AuthLookup {
+    identity,
+    valid_until_us: role
+      .valid_until_us
+      .and_then(|value| u64::try_from(value).ok()),
+    credential,
+    tenant_cap: tenant.max_conn,
+    db_cap: database.max_conn,
+    role_cap: u32::try_from(role.conn_limit).unwrap_or(0),
+  }
 }
 
 impl AuthLookupSpi for EmbedAuthLookup {
-  async fn lookup(&mut self, req: &LoginReq<'_>) -> PgResult<AuthLookup> {
+  async fn lookup(
+    &self,
+    req: &EngineLoginReq<'_>,
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<AuthLookup> {
+    if abort.is_aborted() {
+      return Err(pg_error(
+        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+        "login was cancelled",
+      ));
+    }
     if let Some(engine) = &self.engine {
       engine.sync_catalog_if_dirty().await.map_err(|err| {
-        PgDiag::new(
+        pg_error(
           SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
           err.to_string(),
         )
@@ -301,13 +389,13 @@ impl AuthLookupSpi for EmbedAuthLookup {
     let resolved = req.resolve();
     let role_name = resolved.role_name;
     let tenant_name = self.tenant_name(req).ok_or_else(|| {
-      PgDiag::new(
+      pg_error(
         SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
         "no tenant selected for the login",
       )
     })?;
     let tenant_id = self.dir.borrow().tenant(tenant_name).ok_or_else(|| {
-      PgDiag::new(
+      pg_error(
         SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
         format!("tenant \"{tenant_name}\" does not exist"),
       )
@@ -317,13 +405,13 @@ impl AuthLookupSpi for EmbedAuthLookup {
       .get_tenant(tenant_id)
       .await
       .map_err(|err| {
-        PgDiag::new(
+        pg_error(
           SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
           err.to_string(),
         )
       })?
       .ok_or_else(|| {
-        PgDiag::new(
+        pg_error(
           SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
           format!("tenant \"{tenant_name}\" does not exist"),
         )
@@ -334,28 +422,31 @@ impl AuthLookupSpi for EmbedAuthLookup {
       .get_role_by_name(tenant_id, role_name)
       .await
       .map_err(|err| {
-        PgDiag::new(
+        pg_error(
           SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
           err.to_string(),
         )
       })?
       .ok_or_else(|| {
-        PgDiag::new(
+        pg_error(
           SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
           "password authentication failed",
         )
       })?;
     if !role.can_login {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
         "role is not permitted to log in",
       ));
     }
 
     let db_id = if req.database_name.is_empty() {
-      role
-        .allowed_db_id
-        .ok_or_else(|| Self::database_missing(role_name))?
+      role.allowed_db_id.ok_or_else(|| {
+        pg_error(
+          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+          "role has no default database",
+        )
+      })?
     } else {
       self
         .dir
@@ -367,7 +458,7 @@ impl AuthLookupSpi for EmbedAuthLookup {
       .catalog
       .get_database(tenant_id, db_id)
       .await
-      .map_err(|err| PgDiag::new(SQLSTATE_INVALID_CATALOG_NAME, err.to_string()))?
+      .map_err(|err| pg_error(SQLSTATE_INVALID_CATALOG_NAME, err.to_string()))?
       .ok_or_else(|| Self::database_missing(req.database_name))?;
     // Like PostgreSQL, a cluster superuser may open every database of its
     // tenant even though the role row names one home database.
@@ -376,51 +467,30 @@ impl AuthLookupSpi for EmbedAuthLookup {
         .allowed_db_id
         .is_some_and(|allowed| allowed != database.db_id)
     {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
         "role is not permitted to connect to this database",
       ));
     }
-    Ok(AuthLookup::new(tenant, database, role))
+    Ok(auth_lookup(tenant, database, role))
   }
 
   async fn acquire_conn_slot(
-    &mut self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    role_id: RoleId,
-  ) -> PgResult<ConnSlotGuard> {
-    let tenant = self
-      .catalog
-      .get_tenant(tenant_id)
-      .await
-      .map_err(|err| {
-        PgDiag::new(
-          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
-          err.to_string(),
-        )
-      })?
-      .ok_or_else(conn_limit_exceeded)?;
-    let database = self
-      .catalog
-      .get_database(tenant_id, db_id)
-      .await
-      .map_err(|err| PgDiag::new(SQLSTATE_INVALID_CATALOG_NAME, err.to_string()))?
-      .ok_or_else(conn_limit_exceeded)?;
-    let role = self
-      .catalog
-      .get_role(tenant_id, role_id)
-      .await
-      .map_err(|err| {
-        PgDiag::new(
-          SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
-          err.to_string(),
-        )
-      })?
-      .ok_or_else(conn_limit_exceeded)?;
-    let role_cap = u32::try_from(role.conn_limit).unwrap_or(0);
+    &self,
+    lookup: &AuthLookup,
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<ConnLease> {
+    if abort.is_aborted() {
+      return Err(conn_limit_exceeded());
+    }
+    let identity = &lookup.identity;
+    let tenant_id = identity.tenant_id;
+    let db_id = identity.db_id;
+    let role_id = identity.role_id;
     if let Some(tx) = &self.slot_tx {
-      // Flush any locally queued releases first so an incoming acquire cannot overtake a closed slot.
+      // Flush locally queued releases first so an incoming acquire cannot
+      // overtake a closed slot.
       loop {
         let next = self.pending_release.borrow_mut().pop();
         let Some((rel_tenant, rel_db, rel_role)) = next else {
@@ -440,9 +510,9 @@ impl AuthLookupSpi for EmbedAuthLookup {
         tenant_id,
         db_id,
         role_id,
-        tenant_cap: tenant.max_conn,
-        db_cap: database.max_conn,
-        role_cap,
+        tenant_cap: lookup.tenant_cap,
+        db_cap: lookup.db_cap,
+        role_cap: lookup.role_cap,
         reply: reply_tx,
       };
       if !send_slot_cmd(tx, cmd, self.slot_stop_rx.as_ref()).await {
@@ -456,7 +526,7 @@ impl AuthLookupSpi for EmbedAuthLookup {
         None => reply_rx.await.ok(),
       };
       return match reply {
-        Some(true) => Ok(ConnSlotGuard::new(tenant_id, db_id, role_id)),
+        Some(true) => Ok(self.new_lease(identity)),
         _ => Err(conn_limit_exceeded()),
       };
     }
@@ -464,21 +534,22 @@ impl AuthLookupSpi for EmbedAuthLookup {
       tenant_id,
       db_id,
       role_id,
-      tenant_cap: tenant.max_conn,
-      db_cap: database.max_conn,
-      role_cap,
+      tenant_cap: lookup.tenant_cap,
+      db_cap: lookup.db_cap,
+      role_cap: lookup.role_cap,
     }) {
       return Err(conn_limit_exceeded());
     }
-    Ok(ConnSlotGuard::new(tenant_id, db_id, role_id))
+    Ok(self.new_lease(identity))
   }
 
-  fn release_conn_slot(&mut self, slot: ConnSlotGuard) {
-    let tenant_id = slot.tenant_id();
-    let db_id = slot.db_id();
-    let role_id = slot.role_id();
+  async fn release_conn_slot(&self, lease: ConnLease) {
+    let tenant_id = lease.tenant_id();
+    let db_id = lease.db_id();
+    let role_id = lease.role_id();
     if let Some(tx) = &self.slot_tx {
-      // Push locally if the ring is transiently full so releases are never silently lost.
+      // Push locally if the ring is transiently full so releases are never
+      // silently lost.
       match tx.try_send(SlotCmd::Release {
         tenant_id,
         db_id,

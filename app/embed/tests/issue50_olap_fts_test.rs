@@ -4,13 +4,13 @@
 use std::error;
 
 use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, QueryOutcome};
-use anydb_base::TimeoutBudget;
-use anydb_pg_spi::{ExecOutput, SqlSessionSpi};
+use anydb_base::{Oid, TimeoutBudget};
+use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, borrowed_param_li};
 use hio::{MockRuntime, sync::AbortSource};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn sql<T>(out: anydb_pg_spi::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
@@ -199,22 +199,18 @@ fn multilingual_fts_gin_pushdown_matches_seq_scan_with_params_and_self_join() ->
     let abort = AbortSource::new();
     sql(
       spi_session
-        .parse(
-          "s_gin",
-          "SELECT id FROM docs_gin WHERE to_tsvector('auto', body) @@ plainto_tsquery('auto', $1) ORDER BY id",
-          &[25],
-        )
+        .parse("s_gin", "SELECT id FROM docs_gin WHERE to_tsvector('auto', body) @@ plainto_tsquery('auto', $1) ORDER BY id", &[Oid::new(25)], TimeoutBudget::empty(), &abort.token())
         .await,
     )?;
     sql(
       spi_session
-        .bind(
-          "p_gin",
-          "s_gin",
-          &[],
-          &[Some("全文索引".as_bytes().to_vec())],
-          &[],
-        )
+        .bind(BindReq {
+          portal: "p_gin",
+          stmt: "s_gin",
+          param_format_li: &[],
+          param_val_li: &borrowed_param_li(&[Some("全文索引".as_bytes().to_vec())]),
+          result_format_li: &[],
+        })
         .await,
     )?;
     let gin_zh = sql(
@@ -232,22 +228,18 @@ fn multilingual_fts_gin_pushdown_matches_seq_scan_with_params_and_self_join() ->
     };
     sql(
       spi_session
-        .parse(
-          "s_seq",
-          "SELECT id FROM docs_seq WHERE to_tsvector('auto', body) @@ plainto_tsquery('auto', $1) ORDER BY id",
-          &[25],
-        )
+        .parse("s_seq", "SELECT id FROM docs_seq WHERE to_tsvector('auto', body) @@ plainto_tsquery('auto', $1) ORDER BY id", &[Oid::new(25)], TimeoutBudget::empty(), &abort.token())
         .await,
     )?;
     sql(
       spi_session
-        .bind(
-          "p_seq",
-          "s_seq",
-          &[],
-          &[Some("全文索引".as_bytes().to_vec())],
-          &[],
-        )
+        .bind(BindReq {
+          portal: "p_seq",
+          stmt: "s_seq",
+          param_format_li: &[],
+          param_val_li: &borrowed_param_li(&[Some("全文索引".as_bytes().to_vec())]),
+          result_format_li: &[],
+        })
         .await,
     )?;
     let seq_zh = sql(
@@ -354,29 +346,32 @@ fn composite_pk_disjunctive_tuple_in_and_dml_ranges() -> TestResult {
     let abort = AbortSource::new();
     sql(
       spi
-        .parse(
-          "s_tuple_in",
-          "SELECT SUM(amount) FROM order_line WHERE (w_id, d_id, o_id) IN (($1, $2, $3), ($4, $5, $6))",
-          &[23, 23, 23, 23, 23, 23],
-        )
+        .parse("s_tuple_in", "SELECT SUM(amount) FROM order_line WHERE (w_id, d_id, o_id) IN (($1, $2, $3), ($4, $5, $6))", &[
+            Oid::new(23),
+            Oid::new(23),
+            Oid::new(23),
+            Oid::new(23),
+            Oid::new(23),
+            Oid::new(23),
+          ], TimeoutBudget::empty(), &abort.token())
         .await,
     )?;
     sql(
       spi
-        .bind(
-          "p_tuple_in",
-          "s_tuple_in",
-          &[],
-          &[
+        .bind(BindReq {
+          portal: "p_tuple_in",
+          stmt: "s_tuple_in",
+          param_format_li: &[],
+          param_val_li: &borrowed_param_li(&[
             Some(b"1".to_vec()),
             Some(b"1".to_vec()),
             Some(b"10".to_vec()),
             Some(b"1".to_vec()),
             Some(b"2".to_vec()),
             Some(b"20".to_vec()),
-          ],
-          &[],
-        )
+          ]),
+          result_format_li: &[],
+        })
         .await,
     )?;
     let param_out = sql(

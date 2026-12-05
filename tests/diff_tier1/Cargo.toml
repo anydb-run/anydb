@@ -20,7 +20,7 @@ anydb_exec.workspace = true
 anydb_parser.workspace = true
 anydb_pg_err.workspace = true
 anydb_pg_proto.workspace = true
-anydb_pg_spi.workspace = true
+anydb_engine_spi.workspace = true
 anydb_sysview.workspace = true
 anydb_net.workspace = true
 

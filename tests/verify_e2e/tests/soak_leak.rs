@@ -14,14 +14,13 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, tier2::Tier2State};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::Tier2State};
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, MemAutoIdStore};
 use anydb_base::{
   LockStrength, LockWait, SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE,
   SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_kv::{KeyspaceCodec, MockCluster};
-use anydb_pg_spi::{AuthLookup, SessionAuth};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{DeterministicRng, TestResult, exec_sql, loopback_pair};
 use hio::{MockRuntime, idle::idle_set_with, slab::SLOT_PER_PAGE};
@@ -59,7 +58,7 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role.clone()));
+    let auth = auth_lookup(tenant, database, role.clone()).identity.clone();
     let mut listener_session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut ddl_session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_sql(&mut listener_session, "LISTEN soak_chan").await?;

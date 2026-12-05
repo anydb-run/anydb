@@ -4,10 +4,10 @@ use core::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use anydb_base::SqlType;
+use anydb_pg_err::SQLSTATE_FEATURE_NOT_SUPPORTED;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
-use anydb_pg_err::{PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED};
-use anydb_pg_spi::PgResult;
+use anydb_pg_proto::{PgResult, pg_error};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin::pg_abi::{CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
 #[cfg(feature = "pg_abi")]
@@ -125,7 +125,7 @@ impl EmbedPluginHost {
     record: bool,
   ) -> PgResult<()> {
     if !self.native_abi_enabled() {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         "native PostgreSQL C extensions require the `pg_abi` feature",
       ));
@@ -153,7 +153,7 @@ impl EmbedPluginHost {
           },
           registry,
         )
-        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       registry.register_func(func_def);
 
       if record {
@@ -187,7 +187,7 @@ impl EmbedPluginHost {
         registry,
         record,
       );
-      Err(PgDiag::new(
+      Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         "native PostgreSQL C extensions require the `pg_abi` feature",
       ))
@@ -214,7 +214,7 @@ impl EmbedPluginHost {
     cascade: bool,
   ) -> PgResult<PreparedControlInstall> {
     if !self.native_abi_enabled() {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         format!("extension \"{name}\" is not available"),
       ));
@@ -228,7 +228,7 @@ impl EmbedPluginHost {
         version,
         cascade,
       })
-      .map_err(|err| PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))
+      .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))
   }
 
   /// Prepares upgrade script statements from a `.control` upgrade chain.
@@ -241,7 +241,7 @@ impl EmbedPluginHost {
     target_schema: &str,
   ) -> PgResult<(String, Vec<String>)> {
     if !self.native_abi_enabled() {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         format!("extension \"{name}\" upgrade is not available"),
       ));
@@ -250,7 +250,7 @@ impl EmbedPluginHost {
       .abi
       .borrow()
       .prepare_control_update(name, from_ver, to_ver, target_schema)
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
   }
 
   /// Installed extensions merged from the per-core registry.

@@ -21,12 +21,12 @@ use anydb::{
 };
 use anydb_base::UsageSlice;
 use anydb_catalog::CatalogInvalidation;
+use anydb_engine_spi::SessionIdentity;
 use anydb_net::{CancelHub, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
-use anydb_pg_proto::ServerSecret;
+use anydb_pg_proto::{PgResult, ServerSecret};
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::{CancelCfg, Server, ServerCfg, ServerStat, SessionOpenSpi};
-use anydb_pg_spi::{PgResult, SessionAuth};
 use anydb_plugin_spi::PluginSet;
 use anydb_usage::UsageRollup;
 use hio::{
@@ -98,12 +98,12 @@ impl SessionOpenSpi for TikvOpener {
   type Session = EmbedSqlSession;
   type Repl = PgReplService<EmbedReplBackend>;
 
-  async fn open_session(&mut self, auth: &SessionAuth) -> PgResult<Self::Session> {
+  async fn open_session(&mut self, auth: &SessionIdentity) -> PgResult<Self::Session> {
     self.engine.metrics.mark_busy();
     Ok(EmbedSqlSession::new(Rc::clone(&self.engine), auth.clone()))
   }
 
-  async fn open_repl(&mut self, auth: &SessionAuth) -> PgResult<Self::Repl> {
+  async fn open_repl(&mut self, auth: &SessionIdentity) -> PgResult<Self::Repl> {
     let backend = self
       .engine
       .repl_backend(auth.tenant_id.get(), auth.db_id.get())

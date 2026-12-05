@@ -3,10 +3,10 @@
 
 use std::{error, rc::Rc, thread::Builder, time::Instant};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, own_output};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_base::TimeoutCeiling;
 use anydb_pg_err::PgDiag;
-use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi};
+use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -35,7 +35,7 @@ async fn new_engine_session_pair()
   let (tenant, db, role) = engine
     .seed("rc_tenant", "rc_db", "rc_user", TimeoutCeiling::default())
     .await?;
-  let auth = SessionAuth::new(&AuthLookup::new(tenant, db, role));
+  let auth = auth_lookup(tenant, db, role).identity.clone();
   let s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   let s2 = EmbedSqlSession::new(engine, auth);
   Ok((s1, s2))
@@ -45,10 +45,7 @@ async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOut
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
-  let out_li = session
-    .execute_simple(query, budget, &token)
-    .await
-    .map_err(Box::new)?;
+  let out_li = session.execute_simple(query, budget, &token).await?;
   Ok(
     out_li
       .into_iter()

@@ -1,4 +1,4 @@
-//! Pure Rust PostgreSQL v3 client over `pg/net` and `pg/proto`.
+//! Pure Rust PostgreSQL v3 client over `db/pg/net` and `db/pg/proto`.
 
 mod client;
 mod reader;
