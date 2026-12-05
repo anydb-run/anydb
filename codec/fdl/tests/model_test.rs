@@ -127,7 +127,7 @@ fn optional_ref_user_round_trips() {
 }
 
 #[test]
-fn union_variants_round_trip() {
+fn union_variant_round_trip() {
   let value = Shape::Address(address("Union", None));
   match roundtrip(&value) {
     Shape::Address(item) => assert_eq!(item.street, "Union"),
@@ -160,7 +160,7 @@ fn union_variants_round_trip() {
 }
 
 #[test]
-fn schema_meta_exposes_tag_ids() {
+fn schema_meta_exposes_tag_id() {
   let meta = User::FORY_SCHEMA_META;
   assert_eq!(meta.type_id, 200);
   assert_eq!(meta.kind, ForyDeclKind::Message);

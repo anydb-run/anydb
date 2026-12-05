@@ -14,6 +14,7 @@ mod lex;
 mod meta;
 mod parse;
 mod render;
+mod resolve;
 
 pub use ast::{
   Decl, EnumDecl, EnumValue, FdlFile, Field, Import, ListType, MapType, Message, OptionDecl,

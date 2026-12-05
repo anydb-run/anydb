@@ -1,15 +1,18 @@
 //! Renderer symbol table and type-expression mapping.
 
-use anydb_fory::type_id as wire;
+use core::cmp::Ordering;
+
+use anydb_fory::{FieldSortKey, ForyType, to_snake_case, type_id as wire};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   ast::{Decl, Field, Scalar, TypeExpr},
   meta::ForyDeclKind,
   render::{
-    ident::{pascal_case, rust_ident, snake_case},
-    order::scalar_wire,
+    ident::{pascal_case, rust_ident},
+    is_collection,
   },
+  resolve::resolve_path,
 };
 
 pub(crate) struct DeclInfo<'a> {
@@ -64,7 +67,7 @@ impl<'a> RenderCtx<'a> {
         type_id: 0,
       });
       if let Decl::Message(message) = decl {
-        module.push(rust_ident(&snake_case(simple)));
+        module.push(rust_ident(&to_snake_case(simple)));
         self.collect(&message.decl_li, scope, module);
         module.pop();
       }
@@ -99,22 +102,11 @@ impl<'a> RenderCtx<'a> {
   }
 
   pub(crate) fn resolve(&self, scope: &[&str], path: &str) -> Option<&DeclInfo<'a>> {
-    if path.is_empty() {
-      return None;
-    }
-    let mut candidate = String::new();
-    for depth in (0..=scope.len()).rev() {
-      candidate.clear();
-      for segment in &scope[..depth] {
-        candidate.push_str(segment);
-        candidate.push('.');
-      }
-      candidate.push_str(path);
-      if let Some(&index) = self.index.get(&candidate) {
-        return self.info_li.get(index as usize);
-      }
-    }
-    None
+    let owner_path = join_scope(scope);
+    resolve_path(&owner_path, path, |candidate| {
+      self.index.get(candidate).copied()
+    })
+    .and_then(|index| self.info_li.get(index as usize))
   }
 
   pub(crate) fn info_by_scope(&self, scope: &[&str]) -> Option<&DeclInfo<'a>> {
@@ -145,12 +137,13 @@ impl<'a> RenderCtx<'a> {
 
   pub(crate) fn type_rust(&self, ty: &TypeExpr<'_>, scope: &[&str], module: &[String]) -> String {
     match ty {
-      TypeExpr::Scalar(Scalar::Bytes | Scalar::Jsonb) => fdl_bytes_path(module),
+      TypeExpr::Scalar(Scalar::Bytes | Scalar::Jsonb) => fdl_bin_path(module),
       TypeExpr::Scalar(kind) => scalar_rust(*kind).to_string(),
-      TypeExpr::Named(path) => self.resolve(scope, path.as_str()).map_or_else(
-        || raw_rust_path(path.as_str()),
-        |info| self.rust_path(info, module),
-      ),
+      // Validation guarantees that a named type resolves, so the raw path is
+      // only a total fallback the renderer never takes.
+      TypeExpr::Named(path) => self
+        .resolve(scope, path.as_str())
+        .map_or_else(|| path.to_string(), |info| self.rust_path(info, module)),
       TypeExpr::List(list) => {
         let elem = self.type_rust(&list.elem, scope, module);
         if list.optional {
@@ -207,7 +200,7 @@ impl<'a> RenderCtx<'a> {
 
   pub(crate) fn fory_type_expr(&self, ty: &TypeExpr<'_>, optional: bool, scope: &[&str]) -> String {
     let base = match ty {
-      TypeExpr::Scalar(kind) => scalar_fory(*kind).to_string(),
+      TypeExpr::Scalar(kind) => format!("ForyType::{:?}", scalar_fory_type(*kind)),
       TypeExpr::Named(path) => {
         let info = self.resolve(scope, path.as_str());
         let kind = info.map_or(ForyDeclKind::Enum, |info| match info.decl {
@@ -242,7 +235,7 @@ impl<'a> RenderCtx<'a> {
 
   pub(crate) fn wire_id(&self, ty: &TypeExpr<'_>, scope: &[&str]) -> u32 {
     match ty {
-      TypeExpr::Scalar(kind) => scalar_wire(*kind),
+      TypeExpr::Scalar(kind) => scalar_fory_type(*kind).wire_id(),
       TypeExpr::Named(_) => match self.decl_kind(ty, scope) {
         Some(ForyDeclKind::Message) | None => wire::COMPATIBLE_STRUCT,
         Some(ForyDeclKind::Enum) => wire::ENUM,
@@ -254,33 +247,54 @@ impl<'a> RenderCtx<'a> {
   }
 }
 
-pub(crate) fn fdl_bytes_path(module: &[String]) -> String {
+/// Computes the canonical field order shared with `anydb_fory::TypeDef`.
+pub(crate) fn canonical_order(
+  ctx: &RenderCtx<'_>,
+  field_li: &[Field<'_>],
+  scope: &[&str],
+) -> Vec<usize> {
+  let mut order_li: Vec<usize> = (0..field_li.len()).collect();
+  order_li.sort_by(|&left, &right| {
+    let (Some(left_field), Some(right_field)) = (field_li.get(left), field_li.get(right)) else {
+      return Ordering::Equal;
+    };
+    sort_key(ctx, left_field, scope).compare(&sort_key(ctx, right_field, scope))
+  });
+  order_li
+}
+
+fn sort_key<'a>(ctx: &RenderCtx<'_>, field: &Field<'a>, scope: &[&str]) -> FieldSortKey<'a> {
+  let (primitive, compressed, sort_size, wire_id) = match &field.ty {
+    TypeExpr::Scalar(kind) => {
+      let ty = scalar_fory_type(*kind);
+      (
+        ty.is_primitive(),
+        ty.is_compressed(),
+        ty.primitive_sort_size(),
+        ty.wire_id(),
+      )
+    }
+    TypeExpr::Named(_) | TypeExpr::List(_) | TypeExpr::Map(..) => {
+      (false, false, 0, ctx.wire_id(&field.ty, scope))
+    }
+  };
+  FieldSortKey {
+    tag: field.tag,
+    name: field.name,
+    nullable: field.optional,
+    primitive,
+    compressed,
+    sort_size,
+    wire_id,
+  }
+}
+
+pub(crate) fn fdl_bin_path(module: &[String]) -> String {
   let mut out = String::new();
   for _ in 0..module.len() {
     out.push_str("super::");
   }
   out.push_str("FdlBytes");
-  out
-}
-
-fn is_collection(ty: &TypeExpr<'_>) -> bool {
-  matches!(ty, TypeExpr::List(_) | TypeExpr::Map(..))
-}
-
-fn raw_rust_path(path: &str) -> String {
-  let mut segments = path
-    .split('.')
-    .map(str::trim)
-    .filter(|segment| !segment.is_empty());
-  let Some(ty) = segments.next_back() else {
-    return String::new();
-  };
-  let mut out = String::new();
-  for segment in segments {
-    out.push_str(&rust_ident(&snake_case(segment)));
-    out.push_str("::");
-  }
-  out.push_str(&rust_ident(&pascal_case(ty)));
   out
 }
 
@@ -308,28 +322,28 @@ const fn scalar_rust(kind: Scalar) -> &'static str {
   }
 }
 
-const fn scalar_fory(kind: Scalar) -> &'static str {
+const fn scalar_fory_type(kind: Scalar) -> ForyType {
   match kind {
-    Scalar::Bool => "ForyType::Bool",
-    Scalar::I8 => "ForyType::I8",
-    Scalar::U8 => "ForyType::U8",
-    Scalar::I16 => "ForyType::I16",
-    Scalar::U16 => "ForyType::U16",
-    Scalar::I32 => "ForyType::I32",
-    Scalar::U32 => "ForyType::U32",
-    Scalar::I64 => "ForyType::I64",
-    Scalar::U64 => "ForyType::U64",
-    Scalar::I128 => "ForyType::I128",
-    Scalar::U128 => "ForyType::U128",
-    Scalar::F32 => "ForyType::F32",
-    Scalar::F64 => "ForyType::F64",
-    Scalar::Text => "ForyType::Text",
-    Scalar::Bytes => "ForyType::Bytes",
-    Scalar::Uuid => "ForyType::Uuid",
-    Scalar::Timestamp => "ForyType::Timestamp",
-    Scalar::Decimal => "ForyType::Decimal",
-    Scalar::Json => "ForyType::Json",
-    Scalar::Jsonb => "ForyType::Jsonb",
+    Scalar::Bool => ForyType::Bool,
+    Scalar::I8 => ForyType::I8,
+    Scalar::U8 => ForyType::U8,
+    Scalar::I16 => ForyType::I16,
+    Scalar::U16 => ForyType::U16,
+    Scalar::I32 => ForyType::I32,
+    Scalar::U32 => ForyType::U32,
+    Scalar::I64 => ForyType::I64,
+    Scalar::U64 => ForyType::U64,
+    Scalar::I128 => ForyType::I128,
+    Scalar::U128 => ForyType::U128,
+    Scalar::F32 => ForyType::F32,
+    Scalar::F64 => ForyType::F64,
+    Scalar::Text => ForyType::Text,
+    Scalar::Bytes => ForyType::Bytes,
+    Scalar::Uuid => ForyType::Uuid,
+    Scalar::Timestamp => ForyType::Timestamp,
+    Scalar::Decimal => ForyType::Decimal,
+    Scalar::Json => ForyType::Json,
+    Scalar::Jsonb => ForyType::Jsonb,
   }
 }
 

@@ -11,7 +11,9 @@ use crate::{
   row::coerce::{datum_to_bool, datum_to_f64, datum_to_i128, datum_to_u128},
   schema::{ForyType, TypeDef},
   type_id as tid,
-  wire::{put_bytes, put_str, put_timestamp, put_var_i32, put_var_i64, put_var_u32, put_var_u64},
+  wire::{
+    Reader, put_bin, put_str, put_timestamp, put_var_i32, put_var_i64, put_var_u32, put_var_u64,
+  },
 };
 
 pub(crate) fn encode_body(
@@ -21,6 +23,9 @@ pub(crate) fn encode_body(
   catalog: Option<&TypeCatalog>,
   meta: Option<&mut MetaWrite>,
 ) -> Result<()> {
+  if row.len() > schema.field_li.len() {
+    return Err(Error::Value("row has more values than the schema fields"));
+  }
   let mut meta = meta;
   for (index, field) in schema.field_li.iter().enumerate() {
     let datum = row.get(index).unwrap_or(Datum::Null);
@@ -111,17 +116,17 @@ pub(crate) fn encode_value(
       put_str(out, text);
     }
     ForyType::Jsonb => match datum {
-      Datum::Jsonb(raw) | Datum::Bytea(raw) => put_bytes(out, raw)?,
-      Datum::Text(text) => put_bytes(out, text.as_bytes())?,
+      Datum::Jsonb(raw) | Datum::Bytea(raw) => put_bin(out, raw)?,
+      Datum::Text(text) => put_bin(out, text.as_bytes())?,
       _ => return Err(Error::Value("value is not bytes")),
     },
     ForyType::Bytes => {
       let raw = datum.as_bytea().ok_or(Error::Value("value is not bytes"))?;
-      put_bytes(out, raw)?;
+      put_bin(out, raw)?;
     }
     ForyType::Uuid => match datum {
-      Datum::Uuid(uuid) => put_bytes(out, uuid.as_bytes())?,
-      Datum::Bytea(raw) if raw.len() == 16 => put_bytes(out, raw)?,
+      Datum::Uuid(uuid) => put_bin(out, uuid.as_bytes())?,
+      Datum::Bytea(raw) if raw.len() == 16 => put_bin(out, raw)?,
       Datum::Bytea(_) => return Err(Error::Value("uuid payload is not sixteen bytes")),
       _ => return Err(Error::Value("value is not a uuid")),
     },
@@ -159,6 +164,7 @@ pub(crate) fn encode_value(
       let type_def = catalog
         .get_type(*type_id)
         .ok_or(Error::Schema("nested struct type is not defined"))?;
+      validate_raw(raw, ty.base(), Some(catalog))?;
       if let Some(meta) = meta {
         meta.write_type_info(out, type_def)?;
       }
@@ -168,9 +174,22 @@ pub(crate) fn encode_value(
       let raw = datum
         .as_bytea()
         .ok_or(Error::Value("collection value is not a raw body"))?;
+      validate_raw(raw, ty.base(), catalog)?;
       out.extend_from_slice(raw);
     }
     ForyType::Optional(_) => return Err(Error::Value("nested optional value is unsupported")),
+    ForyType::Opaque => return Err(Error::Value("value type has no local representation")),
+  }
+  Ok(())
+}
+
+/// Checks that a raw nested body is exactly one well-formed Fory value.
+fn validate_raw(raw: &[u8], ty: &ForyType, catalog: Option<&TypeCatalog>) -> Result<()> {
+  let wire = ty.field_type(false);
+  let mut reader = Reader::new(raw);
+  super::skip::skip_value(&mut reader, &wire, Some(ty), catalog, None, 0)?;
+  if !reader.is_empty() {
+    return Err(Error::Value("raw body has trailing bytes"));
   }
   Ok(())
 }

@@ -1,11 +1,13 @@
 //! Semantic validation of a parsed schema.
 
+use anydb_fory::to_snake_case;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   ast::{Decl, EnumDecl, FdlFile, Field, Scalar, Span, TypeExpr},
   error::{Error, ErrorKind, Result},
-  render::{is_reserved_decl_name, is_reserved_module_name, pascal_case, rust_ident, snake_case},
+  render::{is_reserved_decl_name, is_reserved_module_name, pascal_case, rust_ident},
+  resolve::resolve_path,
 };
 
 /// Fory reserves field tags at or above this bound.
@@ -16,7 +18,12 @@ pub(crate) fn validate(file: &FdlFile<'_>) -> Result<()> {
   checker.collect(&file.decl_li, &mut Vec::new())?;
   checker.check(&file.decl_li, &mut Vec::new())?;
   checker.detect_cycle()?;
-  checker.reject_union_fields(&file.decl_li, &mut Vec::new())
+  // Union-typed values are recorded during the single type walk but reported
+  // only after cycle detection so a real value cycle keeps precedence.
+  if let Some(err) = checker.union_err {
+    return Err(err);
+  }
+  Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +54,7 @@ struct Checker<'a> {
   edge_li: Vec<Vec<Edge>>,
   node_li: Vec<u32>,
   id_li: HashMap<i64, Span>,
+  union_err: Option<Error>,
 }
 
 impl<'a> Checker<'a> {
@@ -59,6 +67,7 @@ impl<'a> Checker<'a> {
       edge_li: Vec::new(),
       node_li: Vec::new(),
       id_li: HashMap::new(),
+      union_err: None,
     }
   }
 
@@ -83,7 +92,9 @@ impl<'a> Checker<'a> {
       if self.index.contains_key(&path) {
         return Err(self.err(ErrorKind::DuplicateDecl { name: path }, span));
       }
-      if !type_name_set.insert(rust_name.clone()) {
+      // Structs, enums and modules share the Rust type namespace, so a type and
+      // a sibling child module may not carry the same generated name.
+      if module_name_set.contains(&rust_name) || !type_name_set.insert(rust_name.clone()) {
         return Err(self.err(ErrorKind::DuplicateRustName { name: rust_name }, span));
       }
       let node = self.name_li.len() as u32;
@@ -114,12 +125,17 @@ impl<'a> Checker<'a> {
       }
 
       if let Decl::Message(decl) = decl {
-        let module_name = rust_ident(&snake_case(name));
+        let module_name = rust_ident(&to_snake_case(name));
         if is_reserved_module_name(&module_name) {
           return Err(self.err(ErrorKind::ReservedRustName { name: module_name }, span));
         }
-        if !module_name_set.insert(module_name.clone()) {
-          return Err(self.err(ErrorKind::DuplicateRustName { name: module_name }, span));
+        // A child module is only emitted when the message nests declarations,
+        // and that is when its name can collide with a type in this scope.
+        if !decl.decl_li.is_empty() {
+          if type_name_set.contains(&module_name) {
+            return Err(self.err(ErrorKind::DuplicateRustName { name: module_name }, span));
+          }
+          module_name_set.insert(module_name);
         }
         scope.push(name);
         self.collect(&decl.decl_li, scope)?;
@@ -134,7 +150,7 @@ impl<'a> Checker<'a> {
       match decl {
         Decl::Message(decl) => {
           let owner = self.index[&join_path(scope, decl.name)];
-          self.check_field_li(&decl.field_li, owner)?;
+          self.check_field_li(&decl.field_li, owner, false)?;
           scope.push(decl.name);
           self.check(&decl.decl_li, scope)?;
           scope.pop();
@@ -150,14 +166,14 @@ impl<'a> Checker<'a> {
               decl.span,
             ));
           }
-          self.check_field_li(&decl.case_li, owner)?;
+          self.check_field_li(&decl.case_li, owner, true)?;
         }
       }
     }
     Ok(())
   }
 
-  fn check_field_li(&mut self, field_li: &[Field<'a>], owner: u32) -> Result<()> {
+  fn check_field_li(&mut self, field_li: &[Field<'a>], owner: u32, is_union: bool) -> Result<()> {
     let mut tag_li: HashMap<i64, Span> = HashMap::new();
     let mut name_li: HashSet<&'a str> = HashSet::new();
     let mut rust_name_li: HashSet<String> = HashSet::new();
@@ -170,7 +186,13 @@ impl<'a> Checker<'a> {
           field.name_span,
         ));
       }
-      let rust_name = rust_ident(&snake_case(field.name));
+      // Union variants and enum values are rendered in PascalCase, while
+      // message fields use snake_case.
+      let rust_name = if is_union {
+        rust_ident(&pascal_case(field.name))
+      } else {
+        rust_ident(&to_snake_case(field.name))
+      };
       if !rust_name_li.insert(rust_name.clone()) {
         return Err(self.err(
           ErrorKind::DuplicateRustName { name: rust_name },
@@ -193,11 +215,18 @@ impl<'a> Checker<'a> {
         ));
       }
 
-      self.check_type(&field.ty, owner, field.type_span)?;
+      if field.reference && matches!(field.ty, TypeExpr::List(_) | TypeExpr::Map(..)) {
+        return Err(self.err(
+          ErrorKind::RefPositionUnsupported {
+            name: field.name.to_string(),
+          },
+          field.type_span,
+        ));
+      }
+      let direct = self.check_type(&field.ty, owner, field.name, field.type_span)?;
 
       if !field.reference
-        && let TypeExpr::Named(path) = &field.ty
-        && let Some(target) = self.resolve(owner, path)
+        && let Some(target) = direct
         && self.kind_li[target as usize] != DeclKind::Enum
       {
         self.edge_li[owner as usize].push(Edge {
@@ -209,38 +238,31 @@ impl<'a> Checker<'a> {
     Ok(())
   }
 
-  /// Rejects message fields that directly hold a union, whose row wire form is
-  /// not supported yet. Run after cycle detection so cycles keep precedence.
-  fn reject_union_fields(&self, decl_li: &[Decl<'a>], scope: &mut Vec<&'a str>) -> Result<()> {
-    for decl in decl_li {
-      let Decl::Message(message) = decl else {
-        continue;
-      };
-      let owner = self.index[&join_path(scope, message.name)];
-      for field in &message.field_li {
-        self.reject_union_field(&field.ty, owner, field.name, field.type_span)?;
-      }
-      scope.push(message.name);
-      self.reject_union_fields(&message.decl_li, scope)?;
-      scope.pop();
-    }
-    Ok(())
-  }
-
-  fn reject_union_field(
-    &self,
+  /// Validates one type expression and records the direct named target.
+  ///
+  /// A named union is recorded as an error but only reported after cycle
+  /// detection; collections yield no direct target because they break value
+  /// cycles on their own.
+  fn check_type(
+    &mut self,
     ty: &TypeExpr<'a>,
     owner: u32,
     name: &str,
     span: Span,
-  ) -> Result<()> {
+  ) -> Result<Option<u32>> {
     match ty {
-      TypeExpr::Scalar(_) => Ok(()),
+      TypeExpr::Scalar(_) => Ok(None),
       TypeExpr::Named(path) => {
-        if let Some(target) = self.resolve(owner, path)
-          && self.kind_li[target as usize] == DeclKind::Union
-        {
+        let Some(target) = self.resolve(owner, path) else {
           return Err(self.err(
+            ErrorKind::UndefinedType {
+              name: path.to_string(),
+            },
+            span,
+          ));
+        };
+        if self.kind_li[target as usize] == DeclKind::Union && self.union_err.is_none() {
+          self.union_err = Some(self.err(
             ErrorKind::UnionFieldUnsupported {
               name: name.to_string(),
               union: path.to_string(),
@@ -248,33 +270,29 @@ impl<'a> Checker<'a> {
             span,
           ));
         }
-        Ok(())
+        Ok(Some(target))
       }
-      TypeExpr::List(list) => self.reject_union_field(&list.elem, owner, name, list.elem_span),
-      TypeExpr::Map(map) => {
-        self.reject_union_field(&map.key, owner, name, map.key_span)?;
-        self.reject_union_field(&map.value, owner, name, map.value_span)
-      }
-    }
-  }
-
-  fn check_type(&self, ty: &TypeExpr<'a>, owner: u32, span: Span) -> Result<()> {
-    match ty {
-      TypeExpr::Scalar(_) => Ok(()),
-      TypeExpr::Named(path) => {
-        if self.resolve(owner, path).is_some() {
-          Ok(())
-        } else {
-          Err(self.err(
-            ErrorKind::UndefinedType {
-              name: path.to_string(),
+      TypeExpr::List(list) => {
+        if list.reference {
+          return Err(self.err(
+            ErrorKind::RefPositionUnsupported {
+              name: name.to_string(),
             },
-            span,
-          ))
+            list.elem_span,
+          ));
         }
+        self.check_type(&list.elem, owner, name, list.elem_span)?;
+        Ok(None)
       }
-      TypeExpr::List(list) => self.check_type(&list.elem, owner, list.elem_span),
       TypeExpr::Map(map) => {
+        if map.value_reference {
+          return Err(self.err(
+            ErrorKind::RefPositionUnsupported {
+              name: name.to_string(),
+            },
+            map.value_span,
+          ));
+        }
         if !map_key_supported(&map.key) {
           return Err(self.err(
             ErrorKind::MapKeyUnsupported {
@@ -283,8 +301,9 @@ impl<'a> Checker<'a> {
             map.key_span,
           ));
         }
-        self.check_type(&map.key, owner, map.key_span)?;
-        self.check_type(&map.value, owner, map.value_span)
+        self.check_type(&map.key, owner, name, map.key_span)?;
+        self.check_type(&map.value, owner, name, map.value_span)?;
+        Ok(None)
       }
     }
   }
@@ -336,27 +355,9 @@ impl<'a> Checker<'a> {
 
   /// Resolves a named reference from the declaration's own path outward.
   fn resolve(&self, owner: u32, path: &str) -> Option<u32> {
-    if path.is_empty() {
-      return None;
-    }
-    let owner_path = &self.name_li[owner as usize];
-    let mut candidate = String::new();
-    let mut end = owner_path.len();
-    loop {
-      candidate.clear();
-      candidate.push_str(&owner_path[..end]);
-      if !candidate.is_empty() {
-        candidate.push('.');
-      }
-      candidate.push_str(path);
-      if let Some(&target) = self.index.get(&candidate) {
-        return Some(target);
-      }
-      if end == 0 {
-        return None;
-      }
-      end = owner_path[..end].rfind('.').unwrap_or(0);
-    }
+    resolve_path(&self.name_li[owner as usize], path, |candidate| {
+      self.index.get(candidate).copied()
+    })
   }
 
   fn detect_cycle(&self) -> Result<()> {

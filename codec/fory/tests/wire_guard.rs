@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use anydb_base::{ColId, Datum, RowSlice};
 use anydb_fory::{
-  DecodeContext, DecodeSpec, FieldDef, ForyDecode, ForyType, MetaRead, Projection, Reader,
+  DecodeContext, DecodeSpec, EncodeContext, FRAME_MAGIC, FRAME_RAW_MAX, FRAME_VERSION, FieldDef,
+  ForyDecode, ForyEncode, ForyType, Frame, MetaRead, MetaWrite, Projection, Reader, Result,
   TableCodec, TypeCatalog, TypeDef, decode_shared, encode_shared, type_id,
 };
 
@@ -24,14 +27,14 @@ fn oversized_varuint32_is_rejected() {
 
 #[test]
 fn crafted_vec_length_does_not_preallocate() {
-  let bytes = [
+  let wire = [
     0x80,
     0x80,
     0x80,
     0x08, // 1 << 24
     type_id::IS_SAME_TYPE | type_id::DECL_ELEMENT_TYPE,
   ];
-  let mut ctx = DecodeContext::new(&bytes);
+  let mut ctx = DecodeContext::new(&wire);
   assert!(<Vec<u8> as ForyDecode>::decode(&mut ctx).is_err());
 }
 
@@ -39,9 +42,9 @@ fn crafted_vec_length_does_not_preallocate() {
 fn crafted_list_length_does_not_preallocate() {
   // A huge declared length with no element bytes must fail fast instead of
   // reserving gigabytes or spinning.
-  let mut bytes = Vec::new();
-  bytes.extend_from_slice(&[0x80, 0x80, 0x80, 0x08]); // 1 << 24 as var_u32
-  bytes.push(type_id::IS_SAME_TYPE | type_id::DECL_ELEMENT_TYPE);
+  let mut wire = Vec::new();
+  wire.extend_from_slice(&[0x80, 0x80, 0x80, 0x08]); // 1 << 24 as var_u32
+  wire.push(type_id::IS_SAME_TYPE | type_id::DECL_ELEMENT_TYPE);
   let mut numeric_li = Vec::new();
   let schema = TypeDef::new(
     301,
@@ -57,11 +60,11 @@ fn crafted_list_length_does_not_preallocate() {
     projection: Projection::All,
     missing: Datum::Null,
   };
-  assert!(decode_shared(&bytes, spec, &mut numeric_li).is_err());
+  assert!(decode_shared(&wire, spec, &mut numeric_li).is_err());
 }
 
 #[test]
-fn empty_struct_elements_hit_the_unbacked_budget() {
+fn empty_struct_element_hit_unbacked_budget() {
   let mut catalog = TypeCatalog::new();
   catalog.insert_type(TypeDef::new(410, "Empty", Vec::new()).unwrap());
   let schema = TypeDef::new(
@@ -69,16 +72,16 @@ fn empty_struct_elements_hit_the_unbacked_budget() {
     "Holder",
     vec![field(
       0,
-      "items",
+      "item_li",
       ForyType::List(Box::new(ForyType::Struct(410))),
       false,
     )],
   )
   .unwrap();
-  // Declared same-type struct elements with a huge count consume zero bytes.
-  let mut bytes = Vec::new();
-  bytes.extend_from_slice(&[0x80, 0x80, 0x80, 0x08]); // 1 << 24
-  bytes.push(type_id::IS_SAME_TYPE | type_id::DECL_ELEMENT_TYPE);
+  // Declared same-type struct elements with a huge count consume zero wire.
+  let mut wire = Vec::new();
+  wire.extend_from_slice(&[0x80, 0x80, 0x80, 0x08]); // 1 << 24
+  wire.push(type_id::IS_SAME_TYPE | type_id::DECL_ELEMENT_TYPE);
   let mut numeric_li = Vec::new();
   let spec = DecodeSpec {
     remote: &schema,
@@ -87,24 +90,24 @@ fn empty_struct_elements_hit_the_unbacked_budget() {
     projection: Projection::All,
     missing: Datum::Null,
   };
-  assert!(decode_shared(&bytes, spec, &mut numeric_li).is_err());
+  assert!(decode_shared(&wire, spec, &mut numeric_li).is_err());
 }
 
 #[test]
 fn metadata_body_limit_is_enforced() {
-  let mut bytes = vec![type_id::COMPATIBLE_STRUCT as u8, 0];
+  let mut wire = vec![type_id::COMPATIBLE_STRUCT as u8, 0];
   // Inline size marker 255 plus an extra length that exceeds the 1 MiB cap.
   let mut header = [0u8; 8];
   header[0] = 255;
-  bytes.extend_from_slice(&header);
-  bytes.extend_from_slice(&[0x80, 0x80, 0x40]); // 1 << 20
+  wire.extend_from_slice(&header);
+  wire.extend_from_slice(&[0x80, 0x80, 0x40]); // 1 << 20
   let mut meta = MetaRead::default();
-  let mut reader = Reader::new(&bytes);
+  let mut reader = Reader::new(&wire);
   assert!(meta.read_wire_info(&mut reader, 0).is_err());
 }
 
 #[test]
-fn catalog_registration_does_not_clobber_versions() {
+fn catalog_registration_keeps_old_version() {
   let v1 = TypeDef::new(500, "V1", vec![field(0, "a", ForyType::I64, false)]).unwrap();
   let v2 = TypeDef::new(500, "V2", vec![field(0, "b", ForyType::Text, false)]).unwrap();
   let mut catalog = TypeCatalog::new();
@@ -135,7 +138,7 @@ fn top_level_optional_is_normalized_to_nullable() {
 }
 
 #[test]
-fn acronym_name_identified_fields_match() {
+fn acronym_name_identified_field_match() {
   let remote = TypeDef::new(
     600,
     "Remote",
@@ -151,10 +154,10 @@ fn acronym_name_identified_fields_match() {
   let mut row = RowSlice::new();
   row.push(Datum::Int4(9));
   let catalog = TypeCatalog::new();
-  let bytes = encode_shared(&row, &remote, &catalog).unwrap();
+  let wire = encode_shared(&row, &remote, &catalog).unwrap();
   let mut numeric_li = Vec::new();
   let decoded = decode_shared(
-    &bytes,
+    &wire,
     DecodeSpec {
       remote: &remote,
       local: &local,
@@ -175,16 +178,16 @@ fn jsonb_decodes_to_jsonb() {
   let mut row = RowSlice::new();
   row.push(Datum::Jsonb(raw));
   let catalog = TypeCatalog::new();
-  let bytes = encode_shared(&row, &schema, &catalog).unwrap();
+  let wire = encode_shared(&row, &schema, &catalog).unwrap();
   let mut numeric_li = Vec::new();
   let decoded = TableCodec::new(&schema, &catalog)
-    .decode(&bytes, Projection::All, Datum::Null, &mut numeric_li)
+    .decode(&wire, Projection::All, Datum::Null, &mut numeric_li)
     .unwrap();
   assert_eq!(decoded.get(0), Some(Datum::Jsonb(raw)));
 }
 
 #[test]
-fn typedef_new_normalizes_optional_literals() {
+fn typedef_new_normalizes_optional_literal() {
   let schema = TypeDef::new(
     602,
     "OptionalLiteral",
@@ -200,4 +203,157 @@ fn typedef_new_normalizes_optional_literals() {
   assert!(field.nullable);
   assert_eq!(field.ty, ForyType::I32);
   assert_eq!(field.field_type().nullable, field.nullable);
+}
+
+#[test]
+fn name_registered_type_get_distinct_index() {
+  let first = TypeDef::new(
+    u32::MAX,
+    "com.example.A",
+    vec![field(0, "x", ForyType::I32, false)],
+  )
+  .unwrap();
+  let second = TypeDef::new(
+    u32::MAX,
+    "com.example.B",
+    vec![field(0, "y", ForyType::Text, false)],
+  )
+  .unwrap();
+  let mut out = Vec::new();
+  let mut writer = MetaWrite::default();
+  writer.write_type_info(&mut out, &first).unwrap();
+  writer.write_type_info(&mut out, &second).unwrap();
+
+  let mut reader = Reader::new(&out);
+  let mut meta = MetaRead::default();
+  let first_info = meta.read_wire_info(&mut reader, 0).unwrap();
+  let second_info = meta.read_wire_info(&mut reader, 0).unwrap();
+  assert_ne!(first_info.type_def, second_info.type_def);
+  let first_back = meta.type_def(first_info.type_def.unwrap()).unwrap();
+  let second_back = meta.type_def(second_info.type_def.unwrap()).unwrap();
+  assert_eq!(first_back.name, "com.example.A");
+  assert_eq!(second_back.name, "com.example.B");
+  assert_eq!(first_back.type_id, u32::MAX);
+  assert_eq!(second_back.type_id, u32::MAX);
+}
+
+#[test]
+fn name_identified_field_register_by_name() {
+  let type_def = TypeDef::new(
+    91,
+    "Named",
+    vec![FieldDef::by_name("userID", ForyType::I32, false)],
+  )
+  .unwrap();
+  let mut out = Vec::new();
+  let mut writer = MetaWrite::default();
+  writer.write_type_info(&mut out, &type_def).unwrap();
+
+  let mut reader = Reader::new(&out);
+  let mut meta = MetaRead::default();
+  let info = meta.read_wire_info(&mut reader, 0).unwrap();
+  let decoded = meta.type_def(info.type_def.unwrap()).unwrap();
+  assert_eq!(decoded.type_id, u32::MAX);
+  assert_eq!(decoded.name, "Named");
+  assert_eq!(decoded.field_li[0].tag, -1);
+  assert_eq!(decoded.field_li[0].name, "userID");
+  assert_eq!(decoded.index_by_snake_name("user_id"), Some(0));
+}
+
+#[test]
+fn frame_body_limit_is_enforced() {
+  let mut frame = Vec::new();
+  frame.extend_from_slice(&FRAME_MAGIC);
+  frame.push(FRAME_VERSION);
+  frame.push(1);
+  frame.extend_from_slice(&[0, 0]);
+  frame.extend_from_slice(&(FRAME_RAW_MAX + 1).to_le_bytes());
+  frame.extend_from_slice(&0u32.to_le_bytes());
+  frame.extend_from_slice(&[0u8; 4]);
+  assert!(Frame::unpack(&frame).is_err());
+  assert!(Frame::unpack_with_max(&frame, FRAME_RAW_MAX as usize + 1).is_err());
+}
+
+struct Nest(Vec<Nest>);
+
+impl ForyEncode for Nest {
+  fn fory_type_id() -> u32 {
+    type_id::LIST
+  }
+
+  fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
+    self.0.encode(ctx)
+  }
+}
+
+impl<'a> ForyDecode<'a> for Nest {
+  fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
+    Ok(Self(Vec::<Nest>::decode(ctx)?))
+  }
+}
+
+struct MapNest(BTreeMap<String, MapNest>);
+
+impl ForyEncode for MapNest {
+  fn fory_type_id() -> u32 {
+    type_id::MAP
+  }
+
+  fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
+    self.0.encode(ctx)
+  }
+}
+
+impl<'a> ForyDecode<'a> for MapNest {
+  fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
+    Ok(Self(BTreeMap::<String, MapNest>::decode(ctx)?))
+  }
+}
+
+fn nest_payload(depth: usize) -> Vec<u8> {
+  let value = (0..depth).fold(Nest(Vec::new()), |inner, _| Nest(vec![inner]));
+  let mut out = Vec::new();
+  value.encode(&mut EncodeContext::new(&mut out)).unwrap();
+  out
+}
+
+fn map_payload(depth: usize) -> Vec<u8> {
+  let value = (0..depth).fold(MapNest(BTreeMap::new()), |inner, _| {
+    MapNest(BTreeMap::from([(String::from("k"), inner)]))
+  });
+  let mut out = Vec::new();
+  value.encode(&mut EncodeContext::new(&mut out)).unwrap();
+  out
+}
+
+#[test]
+fn nested_container_hit_depth_limit() {
+  let shallow = nest_payload(8);
+  assert!(Nest::decode(&mut DecodeContext::new(&shallow)).is_ok());
+  let deep = nest_payload(70);
+  assert!(Nest::decode(&mut DecodeContext::new(&deep)).is_err());
+
+  let shallow = map_payload(4);
+  assert!(MapNest::decode(&mut DecodeContext::new(&shallow)).is_ok());
+  let deep = map_payload(70);
+  assert!(MapNest::decode(&mut DecodeContext::new(&deep)).is_err());
+}
+
+#[test]
+fn tag_field_skips_snake_name_indexing() {
+  let schema = TypeDef::new(92, "Tagged", vec![field(0, "userID", ForyType::I32, false)]).unwrap();
+  assert!(schema.index_by_snake_name("user_id").is_none());
+}
+
+#[test]
+fn duplicate_snake_name_is_rejected() {
+  let result = TypeDef::new(
+    93,
+    "DuplicateSnake",
+    vec![
+      FieldDef::by_name("userID", ForyType::I32, false),
+      FieldDef::by_name("user_id", ForyType::Text, false),
+    ],
+  );
+  assert!(result.is_err());
 }

@@ -8,10 +8,10 @@ use ihash::{HashMap, HashSet, HashSetExt};
 use crate::{
   error::{Error, Result},
   hash::murmur3_x64_128_with_tail,
+  ident::to_snake_case,
   meta::{self, MAX_TYPE_FIELD},
-  row::to_snake_case,
   type_id as tid,
-  wire::{Reader, put_var_u32},
+  wire::{Reader, encode_var_u64, put_var_u32},
 };
 
 /// Largest field tag accepted by the Fory metadata grammar.
@@ -70,6 +70,8 @@ pub enum ForyType {
   Struct(u32),
   /// Enum identified by its Fory user type id.
   Enum(u32),
+  /// Wire type with no local value mapping; it can only be skipped.
+  Opaque,
 }
 
 impl ForyType {
@@ -106,6 +108,7 @@ impl ForyType {
       Self::Map(..) => tid::MAP,
       Self::Struct(_) => tid::COMPATIBLE_STRUCT,
       Self::Enum(_) => tid::ENUM,
+      Self::Opaque => tid::UNKNOWN,
     }
   }
 
@@ -139,7 +142,7 @@ impl ForyType {
   /// This is only used to order fields canonically. Variable-width and
   /// length-prefixed types report zero and never rely on this value as a
   /// wire size.
-  pub(crate) fn primitive_sort_size(&self) -> u8 {
+  pub fn primitive_sort_size(&self) -> u8 {
     match self.base() {
       Self::Bool | Self::I8 | Self::U8 => 1,
       Self::I16 | Self::U16 => 2,
@@ -306,7 +309,7 @@ impl FieldType {
         ForyType::Struct(u32::MAX)
       }
       tid::ENUM | tid::NAMED_ENUM => ForyType::Enum(u32::MAX),
-      other => return Err(Error::UnsupportedType(other)),
+      _ => return Err(Error::UnsupportedType(self.id)),
     };
     Ok(base)
   }
@@ -376,6 +379,59 @@ impl FieldDef {
   }
 }
 
+/// Ordering key that sorts fields into the canonical Fory wire order.
+///
+/// The codec uses it for `TypeDef` construction and the FDL generator reuses it
+/// so both sides emit the same field order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldSortKey<'a> {
+  /// Tag id, or a negative value for a name-identified field.
+  pub tag: i64,
+  /// Field name used to break ties between name-identified fields.
+  pub name: &'a str,
+  /// Whether an explicit null is admitted.
+  pub nullable: bool,
+  /// Whether the value is a fixed-size numeric primitive.
+  pub primitive: bool,
+  /// Whether the value uses Fory's compressed integer encoding.
+  pub compressed: bool,
+  /// Fixed sort width of a primitive, zero otherwise.
+  pub sort_size: u8,
+  /// Wire type id used as the last numeric tie-breaker.
+  pub wire_id: u32,
+}
+
+impl FieldSortKey<'_> {
+  /// Compares two keys in canonical wire order.
+  pub fn compare(&self, other: &Self) -> Ordering {
+    let left_group = self.group();
+    let right_group = other.group();
+    left_group.cmp(&right_group).then_with(|| {
+      if left_group == 2 {
+        tag_order(self.tag, self.name, other.tag, other.name)
+          .then_with(|| self.name.cmp(other.name))
+      } else {
+        self
+          .compressed
+          .cmp(&other.compressed)
+          .then_with(|| other.sort_size.cmp(&self.sort_size))
+          .then_with(|| self.wire_id.cmp(&other.wire_id))
+          .then_with(|| tag_order(self.tag, self.name, other.tag, other.name))
+      }
+    })
+  }
+
+  fn group(&self) -> u8 {
+    if !self.primitive {
+      2
+    } else if self.nullable {
+      1
+    } else {
+      0
+    }
+  }
+}
+
 /// One struct or message definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDef {
@@ -385,8 +441,8 @@ pub struct TypeDef {
   pub name: String,
   /// Fields in canonical wire order.
   pub field_li: Vec<FieldDef>,
+  wire_li: Vec<FieldType>,
   tag_index: HashMap<u32, usize>,
-  name_index: HashMap<String, usize>,
   snake_name_li: Vec<String>,
   snake_index: HashMap<String, usize>,
 }
@@ -405,37 +461,48 @@ impl TypeDef {
     }
     validate_field_li(&field_li)?;
     sort_field_li(&mut field_li);
-    Ok(Self::from_wire(type_id, name.to_owned(), field_li))
+    let wire_li = field_li.iter().map(FieldDef::field_type).collect();
+    Ok(Self::from_wire(type_id, name.to_owned(), field_li, wire_li))
   }
 
-  /// Builds a definition whose field order is already canonical.
-  pub(crate) fn from_wire(type_id: u32, name: String, field_li: Vec<FieldDef>) -> Self {
+  /// Builds a definition whose field order and wire types are authoritative.
+  pub(crate) fn from_wire(
+    type_id: u32,
+    name: String,
+    field_li: Vec<FieldDef>,
+    wire_li: Vec<FieldType>,
+  ) -> Self {
     let mut tag_index = HashMap::default();
-    let mut name_index = HashMap::default();
     let mut snake_index = HashMap::default();
     let mut snake_name_li = Vec::with_capacity(field_li.len());
     for (index, field) in field_li.iter().enumerate() {
       if let Some(tag) = field.tag_id() {
         tag_index.insert(tag, index);
+        snake_name_li.push(String::new());
+        continue;
       }
-      if !field.name.is_empty() {
-        name_index.insert(field.name.clone(), index);
+      if field.name.is_empty() {
+        snake_name_li.push(String::new());
+      } else {
         let snake = to_snake_case(&field.name);
         snake_index.insert(snake.clone(), index);
         snake_name_li.push(snake);
-      } else {
-        snake_name_li.push(String::new());
       }
     }
     Self {
       type_id,
       name,
       field_li,
+      wire_li,
       tag_index,
-      name_index,
       snake_name_li,
       snake_index,
     }
+  }
+
+  /// Exact wire type of the field at `index`.
+  pub(crate) fn wire_type(&self, index: usize) -> Option<&FieldType> {
+    self.wire_li.get(index)
   }
 
   /// O(1) lookup of a field index by tag id.
@@ -443,74 +510,84 @@ impl TypeDef {
     self.tag_index.get(&tag).copied()
   }
 
-  /// O(1) lookup of a field index by name.
-  pub fn index_by_name(&self, name: &str) -> Option<usize> {
-    self.name_index.get(name).copied()
-  }
-
   /// O(1) lookup of a field index by its snake_case name.
   pub fn index_by_snake_name(&self, name: &str) -> Option<usize> {
     self.snake_index.get(name).copied()
   }
 
-  /// Precomputed snake_case name of the field at `index`.
+  /// Precomputed snake_case name of a name-identified field.
   pub(crate) fn snake_name(&self, index: usize) -> &str {
     self.snake_name_li.get(index).map_or("", String::as_str)
   }
 
-  /// Looks up a field by tag id.
-  pub fn field_by_tag(&self, tag: u32) -> Option<&FieldDef> {
-    self
-      .index_by_tag(tag)
-      .and_then(|index| self.field_li.get(index))
-  }
-
-  /// Looks up a field by name.
-  pub fn field_by_name(&self, name: &str) -> Option<&FieldDef> {
-    self
-      .index_by_name(name)
-      .and_then(|index| self.field_li.get(index))
-  }
-
-  /// Encoded TypeDef frame including the eight-byte header.
-  pub fn bytes(&self) -> Result<Vec<u8>> {
-    let body = self.body_bytes()?;
-    let size = body.len();
-    let inline = size.min(0xff) as u64;
+  /// Appends the encoded TypeDef frame, including the eight-byte header.
+  pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+    let start = out.len();
+    out.extend_from_slice(&[0u8; 8]);
+    let body_start = out.len();
+    self.body_bin(out)?;
+    let size = out.len() - body_start;
+    let inline = size.min(0xff);
+    let mut hash_start = body_start;
+    if size >= meta::TYPE_META_SIZE_INLINE {
+      let extra = u32::try_from(size - meta::TYPE_META_SIZE_INLINE)
+        .map_err(|_| Error::Schema("metadata body is too large"))?;
+      let mut prefix = [0u8; 10];
+      let prefix_len = encode_var_u64(&mut prefix, u64::from(extra));
+      let end = out.len();
+      out.resize(end + prefix_len, 0);
+      out.copy_within(body_start..end, body_start + prefix_len);
+      if let Some(slot) = out.get_mut(body_start..body_start + prefix_len) {
+        slot.copy_from_slice(&prefix[..prefix_len]);
+      }
+      hash_start = body_start + prefix_len;
+    }
+    let body = &out[hash_start..];
     let tail = [inline as u8, (inline >> 8) as u8];
-    let digest = murmur3_x64_128_with_tail(&body, tail, 47).0 as i64;
+    let digest = murmur3_x64_128_with_tail(body, tail, 47).0 as i64;
     let hash = digest
       .wrapping_shl(meta::TYPE_META_HASH_SHIFT)
       .wrapping_abs() as u64;
     let header = hash as i64 | inline as i64;
-    let mut out = Vec::with_capacity(8 + size);
-    out.extend_from_slice(&header.to_le_bytes());
-    if size >= meta::TYPE_META_SIZE_INLINE {
-      let extra = u32::try_from(size - meta::TYPE_META_SIZE_INLINE)
-        .map_err(|_| Error::Schema("metadata body is too large"))?;
-      put_var_u32(&mut out, extra);
+    if let Some(slot) = out.get_mut(start..start + 8) {
+      slot.copy_from_slice(&header.to_le_bytes());
     }
-    out.extend_from_slice(&body);
-    Ok(out)
+    Ok(())
   }
 
-  /// Encoded TypeDef body without the eight-byte header.
-  pub(crate) fn body_bytes(&self) -> Result<Vec<u8>> {
+  /// Appends the TypeDef body without the eight-byte header.
+  fn body_bin(&self, out: &mut Vec<u8>) -> Result<()> {
     let field_count = self.field_li.len();
     if field_count > MAX_TYPE_FIELD {
       return Err(Error::Schema("too many fields"));
     }
-    let mut out = Vec::new();
-    let small = field_count.min(meta::SMALL_FIELD_CNT) as u8;
-    out.push(meta::STRUCT_FLAG | meta::COMPATIBLE_FLAG | small);
+    if self.wire_li.len() != field_count {
+      return Err(Error::Schema(
+        "field wire types do not match the field list",
+      ));
+    }
+    let register_by_name =
+      self.type_id == u32::MAX || self.field_li.iter().any(|field| field.tag < 0);
+    let mut header =
+      meta::STRUCT_FLAG | meta::COMPATIBLE_FLAG | field_count.min(meta::SMALL_FIELD_CNT) as u8;
+    if register_by_name {
+      header |= meta::REGISTER_BY_NAME_FLAG;
+    }
+    out.push(header);
     if field_count >= meta::SMALL_FIELD_CNT {
-      put_var_u32(&mut out, (field_count - meta::SMALL_FIELD_CNT) as u32);
+      put_var_u32(out, (field_count - meta::SMALL_FIELD_CNT) as u32);
     }
-    put_var_u32(&mut out, self.type_id);
-    for field in &self.field_li {
-      meta::put_field(&mut out, field)?;
+    if register_by_name {
+      let (namespace, name) = split_type_name(&self.name)?;
+      meta::put_meta_string(out, namespace)?;
+      meta::put_meta_string(out, name)?;
+    } else {
+      put_var_u32(out, self.type_id);
     }
-    Ok(out)
+    for (field, wire) in self.field_li.iter().zip(&self.wire_li) {
+      meta::put_field(out, field, wire)?;
+    }
+    Ok(())
   }
 
   /// Decodes a TypeDef frame including its eight-byte header.
@@ -542,6 +619,17 @@ impl TypeDef {
   }
 }
 
+/// Splits a declared type name into its Fory namespace and type name.
+fn split_type_name(name: &str) -> Result<(&str, &str)> {
+  if name.is_empty() {
+    return Err(Error::Schema("name-registered type must have a name"));
+  }
+  Ok(match name.rsplit_once('.') {
+    Some((namespace, local)) => (namespace, local),
+    None => ("", name),
+  })
+}
+
 /// Rejects the field shapes that the wire grammar cannot represent.
 pub(crate) fn validate_field_li(field_li: &[FieldDef]) -> Result<()> {
   if field_li.len() > MAX_TYPE_FIELD {
@@ -549,6 +637,7 @@ pub(crate) fn validate_field_li(field_li: &[FieldDef]) -> Result<()> {
   }
   let mut tag_set: HashSet<u32> = HashSet::new();
   let mut name_set: HashSet<&str> = HashSet::new();
+  let mut snake_set: HashSet<String> = HashSet::new();
   for field in field_li {
     if field.tag < -1 || field.tag > MAX_FIELD_ID {
       return Err(Error::Schema("field tag is outside the Fory range"));
@@ -563,6 +652,9 @@ pub(crate) fn validate_field_li(field_li: &[FieldDef]) -> Result<()> {
       }
       if !name_set.insert(field.name.as_str()) {
         return Err(Error::Schema("duplicate field name"));
+      }
+      if !snake_set.insert(to_snake_case(&field.name)) {
+        return Err(Error::Schema("duplicate snake_case field name"));
       }
     }
   }
@@ -593,53 +685,26 @@ fn validate_hash(header: i64, body: &[u8]) -> Result<()> {
 }
 
 fn sort_field_li(field_li: &mut [FieldDef]) {
-  field_li.sort_by(|left, right| {
-    let left_group = field_group(left);
-    let right_group = field_group(right);
-    left_group.cmp(&right_group).then_with(|| {
-      if left_group == 2 {
-        non_primitive_order(left, right)
-      } else {
-        numeric_order(left, right)
-      }
-    })
-  });
+  field_li.sort_by(|left, right| sort_key(left).compare(&sort_key(right)));
 }
 
-fn field_group(field: &FieldDef) -> u8 {
-  if !field.ty.is_primitive() {
-    2
-  } else if field.nullable {
-    1
-  } else {
-    0
+fn sort_key(field: &FieldDef) -> FieldSortKey<'_> {
+  FieldSortKey {
+    tag: i64::from(field.tag),
+    name: &field.name,
+    nullable: field.nullable,
+    primitive: field.ty.is_primitive(),
+    compressed: field.ty.is_compressed(),
+    sort_size: field.ty.primitive_sort_size(),
+    wire_id: field.ty.wire_id(),
   }
 }
 
-fn numeric_order(left: &FieldDef, right: &FieldDef) -> Ordering {
-  left
-    .ty
-    .is_compressed()
-    .cmp(&right.ty.is_compressed())
-    .then_with(|| {
-      right
-        .ty
-        .primitive_sort_size()
-        .cmp(&left.ty.primitive_sort_size())
-    })
-    .then_with(|| left.ty.wire_id().cmp(&right.ty.wire_id()))
-    .then_with(|| tag_order(left, right))
-}
-
-fn non_primitive_order(left: &FieldDef, right: &FieldDef) -> Ordering {
-  tag_order(left, right).then_with(|| left.name.cmp(&right.name))
-}
-
-fn tag_order(left: &FieldDef, right: &FieldDef) -> Ordering {
-  match (left.tag_id(), right.tag_id()) {
-    (Some(a), Some(b)) => a.cmp(&b),
-    (Some(_), None) => Ordering::Less,
-    (None, Some(_)) => Ordering::Greater,
-    (None, None) => left.name.cmp(&right.name),
+fn tag_order(left_tag: i64, left_name: &str, right_tag: i64, right_name: &str) -> Ordering {
+  match (left_tag >= 0, right_tag >= 0) {
+    (true, true) => left_tag.cmp(&right_tag),
+    (true, false) => Ordering::Less,
+    (false, true) => Ordering::Greater,
+    (false, false) => left_name.cmp(right_name),
   }
 }

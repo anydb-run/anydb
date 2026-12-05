@@ -1,139 +1,27 @@
-//! Rust source emission for validated declarations.
+//! Declaration, metadata and trait implementation emission.
 
-use core::fmt::Write;
+use core::iter::empty;
+
+use anydb_fory::to_snake_case;
 
 use crate::{
-  ast::{Decl, EnumDecl, Message, TypeExpr, Union},
+  ast::{Decl, EnumDecl, Message, Union},
   meta::ForyDeclKind,
   render::{
-    Feature, INDENT,
-    ctx::RenderCtx,
+    Feature,
+    ctx::{RenderCtx, canonical_order},
     field_desc,
-    ident::{pascal_case, rust_ident, snake_case},
-    order::canonical_order,
+    ident::{pascal_case, rust_ident},
+    line,
+    value::{ValuePlan, decode_expr, encode_value},
+    wline,
   },
 };
-
-/// Emits indentation without allocating a per-line string.
-fn push_indent(out: &mut String, level: usize) {
-  for _ in 0..level {
-    out.push_str(INDENT);
-  }
-}
-
-fn line(out: &mut String, level: usize, text: &str) {
-  push_indent(out, level);
-  out.push_str(text);
-  out.push('\n');
-}
-
-macro_rules! wline {
-  ($out:expr, $level:expr, $($arg:tt)*) => {{
-    push_indent($out, $level);
-    let _ = writeln!($out, $($arg)*);
-  }};
-}
 
 fn ensure_blank_line(out: &mut String) {
   if !out.is_empty() && !out.ends_with("\n\n") {
     out.push('\n');
   }
-}
-
-/// Emits only the imports used by the declarations in one module scope.
-pub(crate) fn render_import_li(out: &mut String, feature: &Feature, level: usize) {
-  if !feature.any() {
-    return;
-  }
-  let mut fdl_li = vec!["ForyDeclKind", "ForySchemaMeta"];
-  if feature.message_field || feature.enum_decl || feature.union {
-    fdl_li.push("ForyFieldMeta");
-  }
-  line(
-    out,
-    level,
-    &format!("use anydb_fdl::{{{}}};", fdl_li.join(", ")),
-  );
-  let mut fory_li = vec![
-    "DecodeContext",
-    "EncodeContext",
-    "ForyDecode",
-    "ForyEncode",
-    "ForyTypeDef",
-    "Result",
-    "TypeDef",
-  ];
-  if feature.message_field {
-    fory_li.push("FieldDef");
-    fory_li.push("ForyType");
-  }
-  if feature.enum_decl || feature.union {
-    fory_li.push("Error");
-  }
-  line(
-    out,
-    level,
-    &format!("use anydb_fory::{{{}}};", fory_li.join(", ")),
-  );
-  line(out, level, "use anydb_fory::type_id;");
-  if feature.numeric {
-    line(out, level, "use anydb_base::PgNumeric;");
-  }
-  if feature.uuid {
-    line(out, level, "use uuid::Uuid;");
-  }
-  if feature.timestamp {
-    line(out, level, "use jiff::Timestamp;");
-  }
-  if feature.json {
-    line(out, level, "use sonic_rs::Value;");
-  }
-  if feature.map {
-    line(out, level, "use std::collections::BTreeMap;");
-  }
-}
-
-/// Renders the `bytes`/`jsonb` owner type once at the generated-file root.
-pub(crate) fn render_fdl_bytes(out: &mut String, level: usize) {
-  line(
-    out,
-    level,
-    "/// Owned binary value used by the FDL `bytes` scalar.",
-  );
-  line(out, level, "pub struct FdlBytes(pub Vec<u8>);");
-  out.push('\n');
-  line(out, level, "impl ForyEncode for FdlBytes {");
-  line(out, level + 1, "fn fory_type_id() -> u32 {");
-  line(out, level + 2, "type_id::BINARY");
-  line(out, level + 1, "}");
-  out.push('\n');
-  line(
-    out,
-    level + 1,
-    "fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {",
-  );
-  line(
-    out,
-    level + 2,
-    "<[u8] as ForyEncode>::encode(self.0.as_slice(), ctx)",
-  );
-  line(out, level + 1, "}");
-  line(out, level, "}");
-  out.push('\n');
-  line(out, level, "impl<'a> ForyDecode<'a> for FdlBytes {");
-  line(
-    out,
-    level + 1,
-    "fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {",
-  );
-  line(
-    out,
-    level + 2,
-    "Ok(Self(<&'a [u8] as ForyDecode<'a>>::decode(ctx)?.to_vec()))",
-  );
-  line(out, level + 1, "}");
-  line(out, level, "}");
-  out.push('\n');
 }
 
 pub(crate) fn render_module<'a>(
@@ -174,7 +62,7 @@ fn render_message<'a>(
   );
   wline!(out, level, "pub struct {rust_name} {{");
   for field in &message.field_li {
-    let field_rust = rust_ident(&snake_case(field.name));
+    let field_rust = rust_ident(&to_snake_case(field.name));
     let ty = ctx.field_rust(field, scope, module);
     wline!(out, level + 1, "pub {field_rust}: {ty},");
   }
@@ -191,7 +79,7 @@ fn render_message<'a>(
     },
     message.field_li.iter().map(|field| {
       (
-        field.tag as u32,
+        field.tag,
         field.name,
         field_desc(field),
         ctx.wire_id(&field.ty, scope),
@@ -201,25 +89,32 @@ fn render_message<'a>(
     level,
   );
 
-  let order_li = canonical_order(&message.field_li);
+  let order_li = canonical_order(ctx, &message.field_li, scope);
   render_message_encode(ctx, message, scope, &order_li, level, out);
-  render_message_decode(
-    ctx,
-    message,
-    (scope.as_slice(), order_li.as_slice()),
-    module,
-    level,
+  render_message_decode(ctx, message, (scope, &order_li), module, level, out);
+  render_type_def(
     out,
+    &rust_name,
+    message.name,
+    type_id,
+    message.field_li.iter().map(|field| {
+      (
+        field.tag,
+        field.name,
+        ctx.fory_type_expr(&field.ty, false, scope),
+        field.optional,
+      )
+    }),
+    level,
   );
-  render_message_type_def(ctx, message, scope, type_id, level, out);
 
   if !message.decl_li.is_empty() {
-    let child_module = rust_ident(&snake_case(message.name));
+    let child_module = rust_ident(&to_snake_case(message.name));
     module.push(child_module.clone());
     wline!(out, level, "pub mod {child_module} {{");
-    let child_feature = Feature::new(&message.decl_li);
+    let child_feature = Feature::scope(&message.decl_li);
     if child_feature.any() {
-      render_import_li(out, &child_feature, level + 1);
+      super::preamble::render_import_li(out, &child_feature, level + 1);
       out.push('\n');
     }
     render_module(ctx, &message.decl_li, scope, module, level + 1, out);
@@ -270,7 +165,7 @@ fn render_enum<'a>(
     },
     decl.value_li.iter().map(|value| {
       (
-        value.value as u32,
+        value.value,
         value.name,
         String::from("enum value"),
         0,
@@ -280,7 +175,7 @@ fn render_enum<'a>(
     level,
   );
 
-  line(out, level, &format!("impl ForyEncode for {rust_name} {{"));
+  wline!(out, level, "impl ForyEncode for {rust_name} {{");
   line(out, level + 1, "fn fory_type_id() -> u32 {");
   line(out, level + 2, "type_id::ENUM");
   line(out, level + 1, "}");
@@ -307,11 +202,7 @@ fn render_enum<'a>(
   line(out, level, "}");
   out.push('\n');
 
-  line(
-    out,
-    level,
-    &format!("impl<'a> ForyDecode<'a> for {rust_name} {{"),
-  );
+  wline!(out, level, "impl<'a> ForyDecode<'a> for {rust_name} {{");
   line(
     out,
     level + 1,
@@ -343,7 +234,7 @@ fn render_enum<'a>(
   line(out, level, "}");
   out.push('\n');
 
-  render_empty_type_def(&rust_name, decl.name, type_id, level, out);
+  render_type_def(out, &rust_name, decl.name, type_id, empty(), level);
   scope.pop();
 }
 
@@ -388,7 +279,7 @@ fn render_union<'a>(
     },
     union.case_li.iter().map(|case| {
       (
-        case.tag as u32,
+        case.tag,
         case.name,
         field_desc(case),
         ctx.wire_id(&case.ty, scope),
@@ -398,7 +289,7 @@ fn render_union<'a>(
     level,
   );
 
-  line(out, level, &format!("impl ForyEncode for {rust_name} {{"));
+  wline!(out, level, "impl ForyEncode for {rust_name} {{");
   line(out, level + 1, "fn fory_type_id() -> u32 {");
   line(out, level + 2, "type_id::TYPED_UNION");
   line(out, level + 1, "}");
@@ -443,11 +334,7 @@ fn render_union<'a>(
   line(out, level, "}");
   out.push('\n');
 
-  line(
-    out,
-    level,
-    &format!("impl<'a> ForyDecode<'a> for {rust_name} {{"),
-  );
+  wline!(out, level, "impl<'a> ForyDecode<'a> for {rust_name} {{");
   line(
     out,
     level + 1,
@@ -480,7 +367,7 @@ fn render_union<'a>(
   line(out, level, "}");
   out.push('\n');
 
-  render_empty_type_def(&rust_name, union.name, type_id, level, out);
+  render_type_def(out, &rust_name, union.name, type_id, empty(), level);
   scope.pop();
 }
 
@@ -494,7 +381,7 @@ struct MetaHead<'a> {
 fn render_schema_meta<'b>(
   out: &mut String,
   head: &MetaHead<'_>,
-  field_iter: impl Iterator<Item = (u32, &'b str, String, u32, bool)>,
+  field_iter: impl Iterator<Item = (i64, &'b str, String, u32, bool)>,
   level: usize,
 ) {
   let kind_text = match head.kind {
@@ -502,7 +389,7 @@ fn render_schema_meta<'b>(
     ForyDeclKind::Enum => "ForyDeclKind::Enum",
     ForyDeclKind::Union => "ForyDeclKind::Union",
   };
-  line(out, level, &format!("impl {} {{", head.rust_name));
+  wline!(out, level, "impl {} {{", head.rust_name);
   line(
     out,
     level + 1,
@@ -541,7 +428,7 @@ fn render_message_encode<'a>(
 ) {
   let rust_name = rust_ident(&pascal_case(message.name));
   let field_li = &message.field_li;
-  line(out, level, &format!("impl ForyEncode for {rust_name} {{"));
+  wline!(out, level, "impl ForyEncode for {rust_name} {{");
   line(out, level + 1, "fn fory_type_id() -> u32 {");
   line(out, level + 2, "type_id::COMPATIBLE_STRUCT");
   line(out, level + 1, "}");
@@ -550,11 +437,15 @@ fn render_message_encode<'a>(
   line(out, level + 2, "true");
   line(out, level + 1, "}");
   out.push('\n');
-  line(out, level + 1, "fn type_def_opt() -> Option<TypeDef> {");
+  line(
+    out,
+    level + 1,
+    "fn type_def_opt() -> Result<Option<TypeDef>> {",
+  );
   line(
     out,
     level + 2,
-    "Option::Some(<Self as ForyTypeDef>::type_def())",
+    "Ok(Option::Some(<Self as ForyTypeDef>::type_def()?))",
   );
   line(out, level + 1, "}");
   out.push('\n');
@@ -576,7 +467,7 @@ fn render_message_encode<'a>(
   }
   for index in order_li {
     if let Some(field) = field_li.get(*index) {
-      let name = rust_ident(&snake_case(field.name));
+      let name = rust_ident(&to_snake_case(field.name));
       let value = format!("self.{name}");
       let ref_ = format!("&self.{name}");
       encode_value(
@@ -603,19 +494,15 @@ fn render_message_encode<'a>(
 fn render_message_decode<'a>(
   ctx: &RenderCtx<'a>,
   message: &'a Message<'a>,
-  fields: (&[&'a str], &[usize]),
+  layout: (&[&'a str], &[usize]),
   module: &[String],
   level: usize,
   out: &mut String,
 ) {
-  let (scope, order_li) = fields;
+  let (scope, order_li) = layout;
   let rust_name = rust_ident(&pascal_case(message.name));
   let field_li = &message.field_li;
-  line(
-    out,
-    level,
-    &format!("impl<'a> ForyDecode<'a> for {rust_name} {{"),
-  );
+  wline!(out, level, "impl<'a> ForyDecode<'a> for {rust_name} {{");
   line(
     out,
     level + 1,
@@ -646,7 +533,7 @@ fn render_message_decode<'a>(
         out,
         level + 3,
         "{}: value_{index},",
-        rust_ident(&snake_case(field.name))
+        rust_ident(&to_snake_case(field.name))
       );
     }
     line(out, level + 2, "})");
@@ -656,200 +543,37 @@ fn render_message_decode<'a>(
   out.push('\n');
 }
 
-fn render_message_type_def<'a>(
-  ctx: &RenderCtx<'a>,
-  message: &'a Message<'a>,
-  scope: &[&'a str],
-  type_id: u32,
-  level: usize,
+fn render_type_def<'b>(
   out: &mut String,
+  rust_name: &str,
+  name: &str,
+  type_id: u32,
+  field_iter: impl Iterator<Item = (i64, &'b str, String, bool)>,
+  level: usize,
 ) {
-  let rust_name = rust_ident(&pascal_case(message.name));
-  let name = message.name;
-  let field_li = &message.field_li;
-  line(out, level, &format!("impl ForyTypeDef for {rust_name} {{"));
+  wline!(out, level, "impl ForyTypeDef for {rust_name} {{");
   wline!(out, level + 1, "const TYPE_ID: u32 = {type_id}u32;");
-  line(out, level + 1, "fn type_def() -> TypeDef {");
+  line(out, level + 1, "fn type_def() -> Result<TypeDef> {");
   line(out, level + 2, "TypeDef::new(");
   wline!(out, level + 3, "{type_id}u32,");
   wline!(out, level + 3, "\"{name}\",");
-  if field_li.is_empty() {
+  let mut iter = field_iter.peekable();
+  if iter.peek().is_none() {
     line(out, level + 3, "vec![],");
   } else {
     line(out, level + 3, "vec![");
-    for field in field_li {
-      let ty = ctx.fory_type_expr(&field.ty, false, scope);
+    for (tag, field_name, ty, nullable) in iter {
       wline!(
         out,
         level + 4,
-        "FieldDef {{ tag: {}i32, name: String::from(\"{}\"), ty: {ty}, nullable: {} }},",
-        field.tag,
-        field.name,
-        field.optional
+        "FieldDef {{ tag: {tag}i32, name: String::from(\"{field_name}\"), \
+         ty: {ty}, nullable: {nullable} }},"
       );
     }
     line(out, level + 3, "],");
   }
   line(out, level + 2, ")");
-  line(
-    out,
-    level + 2,
-    ".expect(\"the generated FDL type definition is valid\")",
-  );
   line(out, level + 1, "}");
   line(out, level, "}");
   out.push('\n');
-}
-
-fn render_empty_type_def(
-  rust_name: &str,
-  name: &str,
-  type_id: u32,
-  level: usize,
-  out: &mut String,
-) {
-  line(out, level, &format!("impl ForyTypeDef for {rust_name} {{"));
-  wline!(out, level + 1, "const TYPE_ID: u32 = {type_id}u32;");
-  line(out, level + 1, "fn type_def() -> TypeDef {");
-  line(out, level + 2, "TypeDef::new(");
-  wline!(out, level + 3, "{type_id}u32,");
-  wline!(out, level + 3, "\"{name}\",");
-  line(out, level + 3, "vec![],");
-  line(out, level + 2, ")");
-  line(
-    out,
-    level + 2,
-    ".expect(\"the generated FDL type definition is valid\")",
-  );
-  line(out, level + 1, "}");
-  line(out, level, "}");
-  out.push('\n');
-}
-
-struct ValuePlan<'a, 'b> {
-  value: &'b str,
-  ref_: &'b str,
-  ty: &'a TypeExpr<'a>,
-  reference: bool,
-  optional: bool,
-}
-
-fn encode_value<'a>(
-  out: &mut String,
-  level: usize,
-  plan: ValuePlan<'a, '_>,
-  scope: &[&'a str],
-  ctx: &RenderCtx<'a>,
-) {
-  let ty = plan.ty;
-  let is_struct = ctx.is_message(ty, scope);
-  let direct_ref = plan.reference && !is_collection(ty);
-  let optional = plan.optional;
-  if is_struct {
-    if direct_ref {
-      if optional {
-        line(out, level, &format!("match {} {{", plan.ref_));
-        line(out, level + 1, "Option::Some(value) => {");
-        line(
-          out,
-          level + 2,
-          "ctx.out().push(type_id::REF_NOT_NULL as u8);",
-        );
-        line(out, level + 2, "ctx.write_struct(value.as_ref())?;");
-        line(out, level + 1, "}");
-        line(out, level + 1, "Option::None => {");
-        line(out, level + 2, "ctx.out().push(type_id::REF_NULL as u8);");
-        line(out, level + 1, "}");
-        line(out, level, "}");
-      } else {
-        line(
-          out,
-          level,
-          &format!("ctx.write_struct({}.as_ref())?;", plan.value),
-        );
-      }
-    } else if optional {
-      line(
-        out,
-        level,
-        &format!("ctx.write_opt_struct_field({})?;", plan.ref_),
-      );
-    } else {
-      line(
-        out,
-        level,
-        &format!("ctx.write_struct_field({})?;", plan.ref_),
-      );
-    }
-    return;
-  }
-  if direct_ref {
-    if optional {
-      line(out, level, &format!("match {} {{", plan.ref_));
-      line(out, level + 1, "Option::Some(value) => {");
-      line(
-        out,
-        level + 2,
-        "ctx.out().push(type_id::REF_NOT_NULL as u8);",
-      );
-      line(out, level + 2, "ForyEncode::encode(value.as_ref(), ctx)?;");
-      line(out, level + 1, "}");
-      line(out, level + 1, "Option::None => {");
-      line(out, level + 2, "ctx.out().push(type_id::REF_NULL as u8);");
-      line(out, level + 1, "}");
-      line(out, level, "}");
-    } else {
-      line(
-        out,
-        level,
-        &format!("ForyEncode::encode({}.as_ref(), ctx)?;", plan.value),
-      );
-    }
-    return;
-  }
-  line(
-    out,
-    level,
-    &format!("ForyEncode::encode({}, ctx)?;", plan.ref_),
-  );
-}
-
-fn decode_expr<'a>(
-  ty: &TypeExpr<'a>,
-  reference: bool,
-  optional: bool,
-  scope: &[&'a str],
-  module: &[String],
-  ctx: &RenderCtx<'a>,
-) -> String {
-  let is_struct = ctx.is_message(ty, scope);
-  let base = ctx.type_rust(ty, scope, module);
-  let direct_ref = reference && !is_collection(ty);
-  if is_struct {
-    if direct_ref {
-      if optional {
-        format!("ctx.read_opt_struct_field::<{base}>()?.map(Box::new)")
-      } else {
-        format!("Box::new(ctx.read_struct_field::<{base}>()?)")
-      }
-    } else if optional {
-      format!("ctx.read_opt_struct_field::<{base}>()?")
-    } else {
-      format!("ctx.read_struct_field::<{base}>()?")
-    }
-  } else if direct_ref {
-    if optional {
-      format!("<Option<{base}> as ForyDecode>::decode(ctx)?.map(Box::new)")
-    } else {
-      format!("Box::new(<{base} as ForyDecode>::decode(ctx)?)")
-    }
-  } else if optional {
-    format!("<Option<{base}> as ForyDecode>::decode(ctx)?")
-  } else {
-    format!("<{base} as ForyDecode>::decode(ctx)?")
-  }
-}
-
-fn is_collection(ty: &TypeExpr<'_>) -> bool {
-  matches!(ty, TypeExpr::List(_) | TypeExpr::Map(..))
 }

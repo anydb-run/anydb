@@ -16,6 +16,7 @@ mod decimal;
 mod error;
 mod frame;
 mod hash;
+mod ident;
 mod meta;
 mod row;
 mod schema;
@@ -26,13 +27,15 @@ mod wire;
 pub use codec::{DecodeContext, EncodeContext, ForyDecode, ForyEncode, ForyTypeDef};
 pub use error::{Error, Result};
 pub use frame::{
-  COMPRESS_MIN, FRAME_HEADER_LEN, FRAME_MAGIC, FRAME_RAW_MAX, Frame, FrameBody, FrameCodec,
+  COMPRESS_MIN, FRAME_HEADER_LEN, FRAME_MAGIC, FRAME_RAW_MAX, FRAME_VERSION, Frame, FrameBody,
+  FrameCodec,
 };
+pub use ident::to_snake_case;
 pub use meta::{MetaRead, MetaWrite, TypeCatalog, WireInfo};
 pub use row::{
   DecodeSpec, Projection, TableCodec, decode_payload, decode_shared, encode_payload, encode_shared,
 };
-pub use schema::{FieldDef, FieldType, ForyType, TypeDef};
+pub use schema::{FieldDef, FieldSortKey, FieldType, ForyType, TypeDef};
 pub use split::{
   SPLIT_RECORD_SIZE, SPLIT_VALUE_MAX, START_SPLIT_SUFFIX, SplitConfig, SplitHelper, SplitJoiner,
   SplitPart, SplitRecord, UNSPLIT_SUFFIX, VERSION_SUFFIX,

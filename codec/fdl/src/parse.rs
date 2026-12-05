@@ -301,7 +301,8 @@ impl<'a> Parser<'a> {
     Ok(option_li)
   }
 
-  fn extract_id(&self, option_li: &[TypeOption<'a>]) -> Result<Option<TypeId>> {
+  /// Extracts the single `id` option shared by declarations and fields.
+  fn extract_id(&self, option_li: &[TypeOption<'a>]) -> Result<Option<(i64, Span)>> {
     let mut id = None;
     for option in option_li {
       if option.name != "id" {
@@ -316,21 +317,17 @@ impl<'a> Parser<'a> {
           self.src,
         ));
       }
-      if let OptionValue::Int(value) = option.value {
-        id = Some(TypeId {
-          value,
-          span: option.value_span,
-        });
-        continue;
-      }
-      return Err(Error::new(
-        ErrorKind::UnexpectedToken {
-          expected: "an integer type id",
-          found: option.value.describe(),
-        },
-        option.value_span,
-        self.src,
-      ));
+      let OptionValue::Int(value) = option.value else {
+        return Err(Error::new(
+          ErrorKind::UnexpectedToken {
+            expected: "an integer id",
+            found: option.value.describe(),
+          },
+          option.value_span,
+          self.src,
+        ));
+      };
+      id = Some((value, option.value_span));
     }
     Ok(id)
   }
@@ -340,7 +337,9 @@ impl<'a> Parser<'a> {
     while self.cur.kind == TokenKind::Punct(Punct::LBracket) {
       option_li.extend(self.parse_type_option_li()?);
     }
-    let id = self.extract_id(&option_li)?;
+    let id = self
+      .extract_id(&option_li)?
+      .map(|(value, span)| TypeId { value, span });
     Ok((option_li, id))
   }
 
@@ -380,7 +379,9 @@ impl<'a> Parser<'a> {
       }
     }
     self.expect_punct(Punct::RBrace, "`}`")?;
-    let id = self.extract_id(&option_li)?;
+    let id = self
+      .extract_id(&option_li)?
+      .map(|(value, span)| TypeId { value, span });
 
     Ok(Message {
       name,
@@ -499,32 +500,7 @@ impl<'a> Parser<'a> {
     while self.cur.kind == TokenKind::Punct(Punct::LBracket) {
       option_li.extend(self.parse_type_option_li()?);
     }
-    let mut option_id: Option<(i64, Span)> = None;
-    for option in &option_li {
-      if option.name != "id" {
-        continue;
-      }
-      if option_id.is_some() {
-        return Err(Error::new(
-          ErrorKind::DuplicateTypeOption {
-            name: "id".to_string(),
-          },
-          option.span,
-          self.src,
-        ));
-      }
-      let OptionValue::Int(value) = option.value else {
-        return Err(Error::new(
-          ErrorKind::UnexpectedToken {
-            expected: "an integer field id",
-            found: option.value.describe(),
-          },
-          option.value_span,
-          self.src,
-        ));
-      };
-      option_id = Some((value, option.value_span));
-    }
+    let option_id = self.extract_id(&option_li)?;
     let (tag, tag_span) = match (tag, option_id) {
       (Some(_), Some((_, span))) => {
         return Err(Error::new(

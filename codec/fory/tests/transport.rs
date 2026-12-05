@@ -13,7 +13,7 @@ fn payload(size: usize) -> Vec<u8> {
 }
 
 #[test]
-fn split_boundaries_round_trip() {
+fn split_boundary_round_trip() {
   let key = b"table/row";
   for size in [79 * 1024, 80 * 1024, 100 * 1024, 512 * 1024] {
     let value = payload(size);
@@ -42,7 +42,7 @@ fn split_version_part_round_trips() {
 }
 
 #[test]
-fn joiner_rejects_broken_chunks() {
+fn joiner_rejects_broken_chunk() {
   let mut joiner = SplitJoiner::new();
   joiner.push(3, b"c").unwrap();
   joiner.push(1, b"a").unwrap();
@@ -58,7 +58,7 @@ fn joiner_rejects_broken_chunks() {
 }
 
 #[test]
-fn short_payloads_skip_framing() {
+fn short_payload_skip_framing() {
   let raw = payload(COMPRESS_MIN - 1);
   let packed = Frame::pack_adaptive(&raw).unwrap();
   assert_eq!(packed, raw);
@@ -132,10 +132,23 @@ fn frame_magic_prefix_is_always_framed() {
 }
 
 #[test]
-fn split_config_rejects_oversized_chunks() {
+fn split_config_rejects_oversized_chunk() {
   let config = anydb_fory::SplitConfig {
     chunk_size: anydb_fory::SPLIT_VALUE_MAX + 1,
     ..SplitConfig::default()
   };
   assert!(config.check().is_err());
+}
+
+#[test]
+fn split_suffix_rejects_non_canonical_form() {
+  const CODE_INT_ZERO: u8 = 0x14;
+  let prefix = b"table/row";
+  let mut leading_zero = prefix.to_vec();
+  leading_zero.extend_from_slice(&[CODE_INT_ZERO + 2, 0, 5]);
+  assert!(SplitHelper::decode_suffix(prefix, &leading_zero).is_err());
+
+  let mut negative_zero = prefix.to_vec();
+  negative_zero.extend_from_slice(&[CODE_INT_ZERO - 1, 0xff]);
+  assert!(SplitHelper::decode_suffix(prefix, &negative_zero).is_err());
 }

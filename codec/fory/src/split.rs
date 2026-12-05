@@ -243,11 +243,6 @@ impl SplitJoiner {
     Ok(())
   }
 
-  /// Whether at least one chunk has been seen.
-  pub fn is_split(&self) -> bool {
-    self.split_seen
-  }
-
   /// Finishes reassembly, validating that chunks are contiguous from one.
   pub fn finish(self) -> Result<SplitRecord> {
     if let Some(value) = self.unsplit {
@@ -301,6 +296,12 @@ fn unpack_int(raw: &[u8]) -> Result<i64> {
   };
   if width == 0 || width > 8 || payload.len() != width {
     return Err(Error::Split("packed suffix width is invalid"));
+  }
+  // Reject leading zero bytes and the non-canonical `-0` spelling; both would
+  // let one suffix decode from several distinct keys.
+  let high = if negative { !payload[0] } else { payload[0] };
+  if high == 0 {
+    return Err(Error::Split("packed suffix is not canonical"));
   }
   let mut magnitude = 0u64;
   for &byte in payload {

@@ -28,7 +28,7 @@ fn tag_zero_is_reserved() {
 }
 
 #[test]
-fn negative_and_too_large_tags_are_rejected() {
+fn negative_and_too_large_tag_is_rejected() {
   let negative = "message A {\n  int32 x = -1;\n}\n";
   assert!(matches!(
     error(negative).kind(),
@@ -70,7 +70,7 @@ fn undefined_type_reports_the_reference_location() {
 }
 
 #[test]
-fn direct_value_cycles_are_rejected() {
+fn direct_value_cycle_is_rejected() {
   let src = r#"
 message A {
   B b = 1;
@@ -92,7 +92,7 @@ message B {
 }
 
 #[test]
-fn ref_and_collections_break_cycles() {
+fn ref_and_collection_break_cycle() {
   let src = r#"
 message Node {
   ref Node parent = 1;
@@ -114,7 +114,7 @@ message Node {
 }
 
 #[test]
-fn duplicate_and_out_of_range_type_ids_are_rejected() {
+fn duplicate_and_out_of_range_type_id_is_rejected() {
   let src = "message A [id = 5] {\n  int32 x = 1;\n}\nenum B [id = 5] {\n  X = 0;\n}\n";
   let err = error(src);
   assert_eq!(err.line(), 4);
@@ -134,7 +134,7 @@ fn duplicate_and_out_of_range_type_ids_are_rejected() {
 }
 
 #[test]
-fn nested_types_resolve_through_parent_scope() {
+fn nested_type_resolve_through_parent_scope() {
   let src = r#"
 message Outer {
   message Inner {
@@ -150,7 +150,7 @@ message Other {
 }
 
 #[test]
-fn syntax_errors_carry_line_and_column() {
+fn syntax_error_carry_line_and_column() {
   let src = "message A {\n  int32 x = ;\n}\n";
   let err = error(src);
   assert_eq!(err.line(), 2);
@@ -164,7 +164,7 @@ fn syntax_errors_carry_line_and_column() {
 }
 
 #[test]
-fn duplicate_declaration_and_names_are_rejected() {
+fn duplicate_declaration_and_name_are_rejected() {
   let dup_decl = "message A {\n  int32 x = 1;\n}\nmessage A {\n  int32 y = 2;\n}\n";
   assert!(matches!(
     &error(dup_decl).kind(),
@@ -185,7 +185,7 @@ fn duplicate_declaration_and_names_are_rejected() {
 }
 
 #[test]
-fn enum_values_must_fit_i32() {
+fn enum_value_must_fit_i32() {
   let src = "enum E {\n  A = 2147483648;\n}\n";
   assert!(matches!(
     error(src).kind(),
@@ -203,7 +203,7 @@ fn duplicate_id_option_is_rejected() {
 }
 
 #[test]
-fn map_keys_reject_modifiers() {
+fn map_key_reject_modifier() {
   let src = "message M {\n  map<ref string, int32> m = 1;\n}\n";
   assert!(matches!(
     &error(src).kind(),
@@ -212,7 +212,7 @@ fn map_keys_reject_modifiers() {
 }
 
 #[test]
-fn map_keys_must_be_orderable() {
+fn map_key_must_be_orderable() {
   for src in [
     "message M {\n  map<float32, int32> m = 1;\n}\n",
     "message M {\n  map<bytes, int32> m = 1;\n}\n",
@@ -229,7 +229,7 @@ fn map_keys_must_be_orderable() {
 }
 
 #[test]
-fn union_cases_participate_in_value_cycles() {
+fn union_case_participate_in_value_cycle() {
   let src = r#"
 message A {
   U u = 1;
@@ -245,7 +245,7 @@ union U {
 }
 
 #[test]
-fn empty_enums_and_unions_are_rejected() {
+fn empty_enum_and_union_are_rejected() {
   assert!(matches!(
     &error("enum E {\n}\n").kind(),
     ErrorKind::EmptyDecl { name } if name == "E"
@@ -257,7 +257,7 @@ fn empty_enums_and_unions_are_rejected() {
 }
 
 #[test]
-fn comments_inside_qualified_paths_resolve() {
+fn comment_inside_qualified_path_resolve() {
   let src = r#"
 message Outer {
   message Inner {
@@ -272,7 +272,7 @@ message Other {
 }
 
 #[test]
-fn negative_enum_values_are_rejected() {
+fn negative_enum_value_is_rejected() {
   let src = "enum E {\n  A = -1;\n}\n";
   assert!(matches!(
     error(src).kind(),
@@ -281,7 +281,7 @@ fn negative_enum_values_are_rejected() {
 }
 
 #[test]
-fn normalized_identifier_collisions_are_rejected() {
+fn normalized_identifier_collision_is_rejected() {
   for src in [
     "message M {\n  int32 userId = 1;\n  int32 user_id = 2;\n}\n",
     "enum E {\n  FOO_BAR = 0;\n  FooBar = 1;\n}\n",
@@ -295,7 +295,7 @@ fn normalized_identifier_collisions_are_rejected() {
 }
 
 #[test]
-fn reserved_type_id_and_declaration_names_are_rejected() {
+fn reserved_type_id_and_declaration_name_are_rejected() {
   assert!(matches!(
     error("message M [id = 4294967295] {\n  int32 x = 1;\n}\n").kind(),
     ErrorKind::ReservedTypeId(4_294_967_295)
@@ -328,4 +328,35 @@ fn deep_nesting_is_rejected() {
   }
   src.push_str(" x = 1;\n}\n");
   assert!(matches!(error(&src).kind(), ErrorKind::NestingTooDeep(_)));
+}
+
+#[test]
+fn union_variant_use_pascal_case_name() {
+  let src = "union U {\n  int32 foo_1 = 1;\n  int32 foo1 = 2;\n}\n";
+  assert!(matches!(
+    error(src).kind(),
+    ErrorKind::DuplicateRustName { .. }
+  ));
+}
+
+#[test]
+fn letterless_message_cannot_shadow_its_child_module() {
+  let src = "message _1 {\n  message Inner {\n    int32 x = 1;\n  }\n}\n";
+  assert!(matches!(
+    error(src).kind(),
+    ErrorKind::DuplicateRustName { .. }
+  ));
+}
+
+#[test]
+fn collection_element_ref_is_rejected() {
+  for src in [
+    "message M {\n  list<ref M> child_li = 1;\n}\n",
+    "message M {\n  map<string, ref M> child_map = 1;\n}\n",
+  ] {
+    assert!(matches!(
+      error(src).kind(),
+      ErrorKind::RefPositionUnsupported { .. }
+    ));
+  }
 }
