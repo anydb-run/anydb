@@ -3,6 +3,15 @@
 use anydb_base::{Datum, OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType};
 use anydb_expr::{Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, eval_row};
 
+/// Oracle semantics: an empty string behaves like `NULL`.
+const ORACLE_POLICY: EvalPolicy = EvalPolicy {
+  empty_str_is_null: true,
+  concat_null_propagates: false,
+  concat_fn_null_propagates: false,
+  div_by_zero_null: false,
+  overflow_saturate: false,
+};
+
 fn cast_array(text: &'static str, to: SqlType) -> Result<OwnedDatum, Error> {
   let node_li = [ExprNode::Text(text), ExprNode::Cast { arg: ExprId(0), to }];
   let ir = ExprIr::new(&node_li, &[]);
@@ -289,7 +298,7 @@ fn array_search_rejects_multidimensional_input() {
 #[test]
 fn array_search_agrees_under_oracle_policy() {
   let arr = SqlArray::from_text_slice(&["", "a", ""]).expect("text array");
-  for policy in [EvalPolicy::PG, EvalPolicy::ORACLE] {
+  for policy in [EvalPolicy::PG, ORACLE_POLICY] {
     assert_eq!(
       search(&arr, Datum::Text(""), None, policy),
       (Some(1), vec![1, 3])

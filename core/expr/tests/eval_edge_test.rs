@@ -7,6 +7,24 @@ use anydb_expr::{
 };
 use jiff::Timestamp;
 
+/// Oracle semantics: empty string is `NULL` and `||` ignores `NULL`.
+const ORACLE_POLICY: EvalPolicy = EvalPolicy {
+  empty_str_is_null: true,
+  concat_null_propagates: false,
+  concat_fn_null_propagates: false,
+  div_by_zero_null: false,
+  overflow_saturate: false,
+};
+
+/// MariaDB semantics: division by zero yields `NULL` and overflow saturates.
+const MARIADB_POLICY: EvalPolicy = EvalPolicy {
+  empty_str_is_null: false,
+  concat_null_propagates: true,
+  concat_fn_null_propagates: true,
+  div_by_zero_null: true,
+  overflow_saturate: true,
+};
+
 fn eval(
   node_li: &[ExprNode],
   arg_li: &[ExprId],
@@ -113,7 +131,7 @@ fn division_checks_operand_type_before_zero_policy() {
     ExprNode::Int4(0),
     div(ExprId(0), ExprId(1)),
   ];
-  for policy in [EvalPolicy::PG, EvalPolicy::MARIADB] {
+  for policy in [EvalPolicy::PG, MARIADB_POLICY] {
     assert!(matches!(
       eval(&text_zero, &[], ExprId(2), &[], policy),
       Err(Error::MissingOperator { .. })
@@ -166,7 +184,7 @@ fn numeric_special_modulo_and_division_raise_division_by_zero() -> Result<(), Er
 fn negation_and_absolute_saturate_under_mariadb() -> Result<(), Error> {
   let negate = [ExprNode::Int1(-128), unary(UnaryOp::Neg, ExprId(0))];
   assert_eq!(
-    eval(&negate, &[], ExprId(1), &[], EvalPolicy::MARIADB)?.as_datum(),
+    eval(&negate, &[], ExprId(1), &[], MARIADB_POLICY)?.as_datum(),
     Datum::Int1(127)
   );
   assert!(matches!(
@@ -176,7 +194,7 @@ fn negation_and_absolute_saturate_under_mariadb() -> Result<(), Error> {
 
   let absolute = [ExprNode::Int1(-128), unary(UnaryOp::Abs, ExprId(0))];
   assert_eq!(
-    eval(&absolute, &[], ExprId(1), &[], EvalPolicy::MARIADB)?.as_datum(),
+    eval(&absolute, &[], ExprId(1), &[], MARIADB_POLICY)?.as_datum(),
     Datum::Int1(127)
   );
   Ok(())
@@ -189,10 +207,10 @@ fn concat_builtin_follows_the_null_policy() -> Result<(), Error> {
   // PostgreSQL and Oracle skip a NULL argument.
   let postgres = eval(&node_li, &arg_li, ExprId(2), &[], EvalPolicy::PG)?;
   assert_eq!(text(&postgres), "a");
-  let oracle = eval(&node_li, &arg_li, ExprId(2), &[], EvalPolicy::ORACLE)?;
+  let oracle = eval(&node_li, &arg_li, ExprId(2), &[], ORACLE_POLICY)?;
   assert_eq!(text(&oracle), "a");
   // MariaDB propagates it.
-  let mariadb = eval(&node_li, &arg_li, ExprId(2), &[], EvalPolicy::MARIADB)?;
+  let mariadb = eval(&node_li, &arg_li, ExprId(2), &[], MARIADB_POLICY)?;
   assert!(mariadb.is_null());
   Ok(())
 }

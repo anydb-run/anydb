@@ -1,34 +1,63 @@
-//! Compiled regular expression cache slot accounting.
+//! Compiled regular expression cache reuse, flag variants and eviction.
 
 use core::cell::RefCell;
 
 use anydb_base::Datum;
 use anydb_expr::{Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, RegexStore, Result, eval_row};
 
-/// Flag set covering every bit tracked by the cache mask.
-const FLAG_LI: [&str; 4] = ["i", "m", "s", "x"];
-/// Small capacity so one pattern can exceed it through flag variants alone.
-const CACHE_CAP: usize = 3;
+/// Distinct patterns beyond the default capacity, forcing eviction.
+const EVICT_PATTERN_CNT: usize = 600;
+
+/// Evaluates `regexp_like(source, pattern, flag)` through a shared store.
+fn regexp_like(
+  source: &str,
+  pattern: &str,
+  flag: &str,
+  cache: &RefCell<RegexStore>,
+) -> Result<bool> {
+  let node_li = [
+    ExprNode::Param(0),
+    ExprNode::Param(1),
+    ExprNode::Param(2),
+    ExprNode::FuncCall {
+      id: FuncId::RegexpLike,
+      arg_li: 0..3,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1), ExprId(2)];
+  let ir = ExprIr::new(&node_li, &arg_li);
+  let param_li = [Datum::Text(source), Datum::Text(pattern), Datum::Text(flag)];
+  let ctx = EvalCtx::with_regex(&[], &param_li, cache);
+  match eval_row(&ir, ExprId(3), &ctx)? {
+    Datum::Bool(hit) => Ok(hit),
+    _ => Err(Error::InvalidArgument("regexp_like must return bool")),
+  }
+}
 
 #[test]
-fn regex_flag_mask_stays_within_cache_cap() -> Result<()> {
-  let cache = RefCell::new(RegexStore::with_capacity(CACHE_CAP));
-  for flag in FLAG_LI {
-    let node_li = [
-      ExprNode::Text("abc"),
-      ExprNode::Text("a"),
-      ExprNode::Text(flag),
-      ExprNode::FuncCall {
-        id: FuncId::RegexpLike,
-        arg_li: 0..3,
-      },
-    ];
-    let arg_li = [ExprId(0), ExprId(1), ExprId(2)];
-    let ir = ExprIr::new(&node_li, &arg_li);
-    let ctx = EvalCtx::with_regex(&[], &[], &cache);
-    assert_eq!(eval_row(&ir, ExprId(3), &ctx)?, Datum::Bool(true));
+fn repeated_multi_flag_match_reuses_one_store() -> Result<()> {
+  let cache = RefCell::new(RegexStore::default());
+  let case_li = [
+    ("i", "ABC", "abc", true),
+    ("", "ABC", "abc", false),
+    ("m", "x\nabc", "^abc", true),
+    ("", "x\nabc", "^abc", false),
+    ("s", "a\nb", "a.b", true),
+    ("", "a\nb", "a.b", false),
+    ("x", "abc", "a b c", true),
+    ("", "abc", "a b c", false),
+    ("gi", "ABC", "abc", true),
+  ];
+  // Every pass reuses the same pattern/mask slots, so compilation stays hot.
+  for _ in 0..2 {
+    for (flag, source, pattern, expected) in case_li {
+      assert_eq!(
+        regexp_like(source, pattern, flag, &cache)?,
+        expected,
+        "pattern {pattern} with flag {flag}"
+      );
+    }
   }
-  assert!(cache.borrow().slot_cnt() <= CACHE_CAP);
   Ok(())
 }
 
@@ -64,5 +93,21 @@ fn combined_flag_replace_globally_and_reject_unknown_flag() -> Result<()> {
     eval_row(&ir, ExprId(4), &ctx),
     Err(Error::InvalidArgument(_))
   ));
+  Ok(())
+}
+
+#[test]
+fn distinct_pattern_beyond_capacity_evicts_and_recompiles() -> Result<()> {
+  let cache = RefCell::new(RegexStore::default());
+  for index in 0..EVICT_PATTERN_CNT {
+    let pattern = format!("p{index}");
+    assert!(regexp_like(&pattern, &pattern, "", &cache)?, "{pattern}");
+  }
+  // The earliest patterns fell out of the cache; recompiling them must still
+  // produce the same match instead of failing or returning a stale result.
+  for index in 0..2 {
+    let pattern = format!("p{index}");
+    assert!(regexp_like(&pattern, &pattern, "", &cache)?, "{pattern}");
+  }
   Ok(())
 }

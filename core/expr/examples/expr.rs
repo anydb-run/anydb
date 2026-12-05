@@ -1,7 +1,9 @@
 //! Flat expression IR, constant folding, single-row and batch evaluation.
 
-use anydb_base::{BatchChunk, Datum, SqlType};
-use anydb_expr::{BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_batch, eval_row};
+use anydb_base::{BatchChunk, Datum, OwnedDatum, SqlType};
+use anydb_expr::{
+  BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_batch, eval_batch_project, eval_row,
+};
 
 /// A constant expression: `2 + 3`.
 const SUM_NODE_LI: &[ExprNode] = &[
@@ -56,6 +58,14 @@ fn main() -> Result<(), anydb_expr::Error> {
   batch.push_row(&[Datum::Int4(3)])?;
   batch.push_row(&[Datum::Int4(9)])?;
   batch.push_row(&[Datum::Null])?;
+
+  // Projection: evaluate `column + 3` for every row and collect owning values.
+  let project = ExprIr::from_node_li(ROW_NODE_LI);
+  let projected = eval_batch_project(&project, ExprId(2), &batch, &[], EvalPolicy::PG)?;
+  assert_eq!(
+    projected,
+    vec![OwnedDatum::Int4(6), OwnedDatum::Int4(12), OwnedDatum::Null]
+  );
 
   let filter = ExprIr::from_node_li(FILTER_NODE_LI);
   eval_batch(&filter, ExprId(2), &mut batch, &[], EvalPolicy::PG)?;

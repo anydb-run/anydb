@@ -6,6 +6,15 @@ use anydb_expr::{
   PushdownGuard, SchemaHint, TiKvPushdownPolicy, UnaryOp, eval_row, is_tikv_pushable,
 };
 
+/// Oracle semantics: empty string is `NULL` and `||` ignores `NULL`.
+const ORACLE_POLICY: EvalPolicy = EvalPolicy {
+  empty_str_is_null: true,
+  concat_null_propagates: false,
+  concat_fn_null_propagates: false,
+  div_by_zero_null: false,
+  overflow_saturate: false,
+};
+
 fn eval_param(
   node_li: &[ExprNode],
   arg_li: &[ExprId],
@@ -32,12 +41,23 @@ fn decode_base64(text: &'static str) -> Result<OwnedDatum, Error> {
 
 #[test]
 fn base64_rejects_bad_padding_and_trailing_bit() {
-  assert_eq!(
-    decode_base64("TQ==").expect("valid base64").as_datum(),
-    Datum::Bytea(&[0x4d])
-  );
-  // Truncated padding, data after `=`, and non-zero padding bits are invalid.
-  for bad in ["TQ=", "TQ==AAAA", "TQ=A", "TR==", "T==="] {
+  for (text, expected) in [
+    ("TQ==", &[0x4d][..]),
+    ("TWE=", b"Ma".as_slice()),
+    ("TWFu", b"Man".as_slice()),
+    ("", &[][..]),
+  ] {
+    assert_eq!(
+      decode_base64(text).expect("valid base64").as_datum(),
+      Datum::Bytea(expected),
+      "{text} must decode"
+    );
+  }
+  // Missing padding truncates the final quartet, so `TQ`/`TWE` cannot be
+  // accepted; data after `=` and non-zero padding bits are also invalid.
+  for bad in [
+    "TQ", "TWE", "TQ=", "TWFu=", "TQ==AAAA", "TQ=A", "TR==", "T===",
+  ] {
     assert!(
       matches!(decode_base64(bad), Err(Error::InvalidArgument(_))),
       "{bad} must be rejected"
@@ -203,10 +223,10 @@ fn dialect_policy_blocks_non_postgres_text_rule() {
     },
   ];
   assert!(!pushable(&concat, ExprId(2), &hint, EvalPolicy::PG).is_local());
-  assert!(pushable(&concat, ExprId(2), &hint, EvalPolicy::ORACLE).is_local());
+  assert!(pushable(&concat, ExprId(2), &hint, ORACLE_POLICY).is_local());
 
   let empty = [ExprNode::Text("")];
-  assert!(pushable(&empty, ExprId(0), &hint, EvalPolicy::ORACLE).is_local());
+  assert!(pushable(&empty, ExprId(0), &hint, ORACLE_POLICY).is_local());
   assert!(!pushable(&empty, ExprId(0), &hint, EvalPolicy::PG).is_local());
 }
 

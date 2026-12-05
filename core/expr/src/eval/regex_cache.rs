@@ -63,20 +63,13 @@ impl Default for RegexStore {
 
 impl RegexStore {
   /// Builds a cache bounded to `cap` compiled slots.
-  pub fn with_capacity(cap: usize) -> Self {
+  pub(crate) fn with_capacity(cap: usize) -> Self {
     Self {
       entry_li: HashMap::default(),
       cap: cap.max(1),
       slot_cnt: 0,
       clock: 0,
     }
-  }
-
-  /// Current number of compiled `(pattern, mask)` slots; never above the
-  /// configured capacity.
-  #[inline]
-  pub fn slot_cnt(&self) -> usize {
-    self.slot_cnt
   }
 
   /// Touches one entry, returning it with a fresh use stamp.

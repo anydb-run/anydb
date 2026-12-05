@@ -53,9 +53,10 @@ pub(crate) fn decode<'a>(
 
 /// Decodes standard base64, ignoring whitespace.
 ///
-/// Padding must sit only at the end, may not exceed two characters, and the
-/// unused low bits of the final sextet must be zero; anything after `=` is
-/// rejected so a truncated or spliced payload cannot decode silently.
+/// Padding must sit only at the end, must match the length the final quartet
+/// requires, and the unused low bits of the final sextet must be zero; anything
+/// after `=` is rejected so a truncated or spliced payload cannot decode
+/// silently.
 pub(crate) fn base64_decode(body: &str) -> Option<Vec<u8>> {
   let mut out = Vec::with_capacity(body.len() * 3 / 4);
   let mut buf = 0u32;
@@ -98,13 +99,12 @@ pub(crate) fn base64_decode(body: &str) -> Option<Vec<u8>> {
   if rem == 1 {
     return None;
   }
-  if padding != 0 {
-    if (data_cnt + usize::from(padding)) % 4 != 0 {
-      return None;
-    }
-    if usize::from(padding) != (4 - rem) % 4 {
-      return None;
-    }
+  // Padding is mandatory for a short final quartet: `TQ` must arrive as `TQ==`,
+  // so an unpadded or mispadded payload is rejected instead of silently
+  // decoding the truncated prefix.
+  let expected_padding = (4 - rem) % 4;
+  if usize::from(padding) != expected_padding {
+    return None;
   }
   if buf != 0 {
     return None;
