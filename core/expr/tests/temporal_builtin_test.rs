@@ -226,6 +226,47 @@ fn string_overload_evaluate_optional_argument() -> Result<(), Error> {
 }
 
 #[test]
+fn non_positive_year_text_is_rejected() {
+  let text_li = [
+    "0000-01-01",
+    "{0000-01-01}",
+    "0000-01-01 00:00:00",
+    "{0000-01-01 00:00:00}",
+    "+000000-01-01",
+    "-0001-01-01",
+  ];
+  let type_li = [
+    SqlType::Date,
+    SqlType::Timestamp,
+    SqlType::DateArray,
+    SqlType::TimestampArray,
+  ];
+  for text in text_li {
+    for to in type_li {
+      let node_li = [ExprNode::Text(text), cast(0, to)];
+      assert!(
+        eval(&node_li, &[], ExprId(1)).is_err(),
+        "{text} must not cast to {to:?}"
+      );
+    }
+  }
+
+  // A positive input year stays valid even when the UTC offset moves the
+  // instant into the previous calendar year.
+  let ok_li = [
+    ("0001-01-01T00:00:00+02:00", SqlType::Timestamp),
+    ("{0001-01-01T00:00:00+02:00}", SqlType::TimestampArray),
+  ];
+  for (text, to) in ok_li {
+    let node_li = [ExprNode::Text(text), cast(0, to)];
+    assert!(
+      eval(&node_li, &[], ExprId(1)).is_ok(),
+      "{text} must cast to {to:?}"
+    );
+  }
+}
+
+#[test]
 fn like_escape_uses_the_explicit_character() -> Result<(), Error> {
   let node_li = [
     ExprNode::Text("a%c"),

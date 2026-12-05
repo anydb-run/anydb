@@ -136,7 +136,7 @@ fn numeric_boundary_and_three_valued_logic() -> TestResult {
        -0.0::float8 = 0.0::float8, (1e400::float8)::text",
     )
     .await?;
-    assert_eq!(row, vec![vec!["f", "t", "t", "inf"]]);
+    assert_eq!(row, vec![vec!["f", "t", "t", "Infinity"]]);
 
     let (_, _, row) = run(
       &mut session,

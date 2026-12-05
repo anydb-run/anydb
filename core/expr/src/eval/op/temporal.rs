@@ -315,9 +315,30 @@ fn tz_suffix_normalize(text: &str) -> Cow<'_, str> {
   Cow::Owned(out)
 }
 
+/// Error raised for unparsable or non-positive timestamp text.
+const ERR_INVALID_TIMESTAMP: Error = Error::NumericInvalid("invalid timestamp text");
+
+/// Rejects text whose ISO year field is negative or all zeros.
+///
+/// `jiff` accepts the ISO `0000` year and negative extended years, while the
+/// SQL layer only admits a positive calendar year. The check runs on the raw
+/// text so a `0001` year shifted back to UTC year `0` by an offset stays valid.
+fn reject_non_positive_year(text: &str) -> Result<()> {
+  if text.starts_with('-') {
+    return Err(ERR_INVALID_TIMESTAMP);
+  }
+  let unsigned = text.strip_prefix('+').unwrap_or(text);
+  let year = unsigned.split_once('-').map_or(unsigned, |(year, _)| year);
+  if !year.is_empty() && year.bytes().all(|byte| byte == b'0') {
+    return Err(ERR_INVALID_TIMESTAMP);
+  }
+  Ok(())
+}
+
 /// Parses PostgreSQL date, timestamp and RFC 3339 text.
 pub(crate) fn parse_timestamp_text(raw: &str) -> Result<jiff::Timestamp> {
   let trimmed = raw.trim();
+  reject_non_positive_year(trimmed)?;
   let trimmed = tz_suffix_normalize(trimmed);
   let trimmed = trimmed.as_ref();
   if let Ok(stamp) = Timestamp::from_str(trimmed) {
@@ -336,17 +357,26 @@ pub(crate) fn parse_timestamp_text(raw: &str) -> Result<jiff::Timestamp> {
     return Ok(stamp);
   }
   if let Ok(datetime) = CivilDateTime::from_str(trimmed) {
+    if datetime.year() <= 0 {
+      return Err(ERR_INVALID_TIMESTAMP);
+    }
     return Ok(datetime.to_zoned_datetime(TimeZone::UTC)?.timestamp());
   }
   if let Some(spaced) = &spaced
     && let Ok(datetime) = CivilDateTime::from_str(spaced)
   {
+    if datetime.year() <= 0 {
+      return Err(ERR_INVALID_TIMESTAMP);
+    }
     return Ok(datetime.to_zoned_datetime(TimeZone::UTC)?.timestamp());
   }
   if let Ok(date) = CivilDate::from_str(trimmed) {
+    if date.year() <= 0 {
+      return Err(ERR_INVALID_TIMESTAMP);
+    }
     return Ok(date.to_zoned_datetime(TimeZone::UTC)?.timestamp());
   }
-  Err(Error::NumericInvalid("invalid timestamp text"))
+  Err(ERR_INVALID_TIMESTAMP)
 }
 
 /// Casts to `timestamp`.

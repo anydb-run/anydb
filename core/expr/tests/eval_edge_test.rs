@@ -198,6 +198,67 @@ fn concat_builtin_follows_the_null_policy() -> Result<(), Error> {
 }
 
 #[test]
+fn float_text_output_uses_postgresql_special_spellings() -> Result<(), Error> {
+  let value_li = [
+    (Datum::Float4(f32::INFINITY), "Infinity"),
+    (Datum::Float4(f32::NEG_INFINITY), "-Infinity"),
+    (Datum::Float4(f32::NAN), "NaN"),
+    (Datum::Float4(1.5), "1.5"),
+    (Datum::Float8(f64::INFINITY), "Infinity"),
+    (Datum::Float8(f64::NEG_INFINITY), "-Infinity"),
+    (Datum::Float8(f64::NAN), "NaN"),
+    (Datum::Float8(2.25), "2.25"),
+  ];
+  for (value, expected) in value_li {
+    let cast_li = [
+      ExprNode::Column(0),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to: SqlType::Text,
+      },
+    ];
+    assert_eq!(
+      text(&eval(&cast_li, &[], ExprId(1), &[value], EvalPolicy::PG)?),
+      expected,
+      "cast {value:?}"
+    );
+
+    let concat_li = [ExprNode::Column(0), call(FuncId::Concat, 1)];
+    let concat_arg_li = [ExprId(0)];
+    assert_eq!(
+      text(&eval(
+        &concat_li,
+        &concat_arg_li,
+        ExprId(1),
+        &[value],
+        EvalPolicy::PG
+      )?),
+      expected,
+      "concat {value:?}"
+    );
+
+    let format_li = [
+      ExprNode::Text("%s"),
+      ExprNode::Column(0),
+      call(FuncId::Format, 2),
+    ];
+    let format_arg_li = [ExprId(0), ExprId(1)];
+    assert_eq!(
+      text(&eval(
+        &format_li,
+        &format_arg_li,
+        ExprId(2),
+        &[value],
+        EvalPolicy::PG
+      )?),
+      expected,
+      "format {value:?}"
+    );
+  }
+  Ok(())
+}
+
+#[test]
 fn similar_to_matches_newline_and_keeps_bracket_class() -> Result<(), Error> {
   // `%` matches a newline because `SIMILAR TO` compiles with the dotall flag.
   let newline = [
