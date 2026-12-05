@@ -1,11 +1,8 @@
 //! Row images exchanged with the host, plus the result of a row trigger.
 
-use core::{
-  fmt::{self, Write as _},
-  mem::size_of,
-};
+use core::mem::size_of;
 
-use anydb_base::{ColId, IndexId, OwnedDatum, PgInterval, TableId};
+use anydb_base::{ColId, IndexId, OwnedDatum, PgNumeric, TableId};
 use anydb_catalog::{GeneratedKind, TableMeta};
 
 use crate::error::EngineError;
@@ -86,94 +83,93 @@ impl RowImage {
   }
 
   /// Approximate in-memory size, used to bound the transition buffer.
+  ///
+  /// Only RAM actually owned by the image is counted: the inline header, the
+  /// value vector capacity and heap bytes of oversized strings, blobs, vectors
+  /// and numerics. No `Display` formatting runs here.
   pub fn approx_byte_cnt(&self) -> usize {
-    size_of::<u32>() + self.val_li.iter().map(datum_byte_cnt).sum::<usize>()
+    let base = size_of::<Self>().saturating_add(
+      self
+        .val_li
+        .capacity()
+        .saturating_mul(size_of::<OwnedDatum>()),
+    );
+    self.val_li.iter().fold(base, |acc, value| {
+      acc.saturating_add(external_byte_cnt(value))
+    })
   }
 }
 
-/// Sink that counts the bytes a `Display` value would write.
-struct LengthSink(usize);
-
-impl fmt::Write for LengthSink {
-  fn write_str(&mut self, text: &str) -> fmt::Result {
-    self.0 = self.0.saturating_add(text.len());
-    Ok(())
-  }
-}
-
-/// Encoded byte count of a text-encoded scalar without allocating.
-fn text_len(value: &impl fmt::Display) -> usize {
-  let mut sink = LengthSink(0);
-  let _ = write!(sink, "{value}");
-  sink.0
-}
-
-/// Approximate encoded size of one datum.
-pub(crate) fn datum_byte_cnt(value: &OwnedDatum) -> usize {
-  let head = 1;
+/// Heap bytes owned by one datum beyond `size_of::<OwnedDatum>()`.
+fn external_byte_cnt(value: &OwnedDatum) -> usize {
   match value {
-    OwnedDatum::Null => head,
-    OwnedDatum::Bool(_)
-    | OwnedDatum::Int1(_)
-    | OwnedDatum::Uint1(_)
-    | OwnedDatum::Int2(_)
-    | OwnedDatum::Uint2(_)
-    | OwnedDatum::Int4(_)
-    | OwnedDatum::Uint4(_)
-    | OwnedDatum::Float4(_)
-    | OwnedDatum::Oid(_)
-    | OwnedDatum::Date(_) => head + 4,
-    OwnedDatum::Int8(_) | OwnedDatum::Uint8(_) | OwnedDatum::Float8(_) | OwnedDatum::Time(_) => {
-      head + 8
-    }
-    OwnedDatum::Timestamp(value) => head + 4 + text_len(value),
-    OwnedDatum::Int128(_) | OwnedDatum::Uint128(_) => head + 16,
-    OwnedDatum::TimeTz(..) => head + 12,
-    OwnedDatum::Interval(PgInterval { .. }) => head + 16,
-    OwnedDatum::Uuid(_) => head + 16,
-    OwnedDatum::Text(text) => head + 4 + text.len(),
-    OwnedDatum::Bytea(raw) | OwnedDatum::Jsonb(raw) => head + 4 + raw.len(),
-    OwnedDatum::Vector(vec) => head + 4 + vec.len() * size_of::<f32>(),
-    OwnedDatum::Inet(value) => head + 4 + text_len(value),
-    OwnedDatum::Numeric(value) => head + 4 + text_len(value),
-    OwnedDatum::Array(value) => head + 4 + value.as_bytes().len(),
+    OwnedDatum::Text(text) if !text.is_inline() => text.capacity(),
+    OwnedDatum::Bytea(raw) | OwnedDatum::Jsonb(raw) if !raw.is_inline() => raw.capacity(),
+    OwnedDatum::Vector(vec) => vec.capacity().saturating_mul(size_of::<f32>()),
+    OwnedDatum::Numeric(PgNumeric::Big(_)) => 64,
+    _ => 0,
   }
 }
 
 /// Column ids whose stored value differs between `old` and `new`.
+///
+/// Floating-point and vector columns compare bitwise so `NaN` is not treated
+/// as perpetually dirty.
 pub fn changed_col_li(meta: &TableMeta, old: &RowImage, new: &RowImage) -> Vec<ColId> {
   let mut changed = Vec::new();
   for (ordinal, column) in meta.column_li.iter().enumerate() {
     if column.dropped {
       continue;
     }
-    if old.val_li.get(ordinal) != new.val_li.get(ordinal) {
+    if !datum_eq(old.val_li.get(ordinal), new.val_li.get(ordinal)) {
       changed.push(column.col_id);
     }
   }
   changed
 }
 
+/// SQL `IS NOT DISTINCT FROM` for one column pair, with bitwise float equality.
+fn datum_eq(left: Option<&OwnedDatum>, right: Option<&OwnedDatum>) -> bool {
+  match (left, right) {
+    (Some(OwnedDatum::Float4(a)), Some(OwnedDatum::Float4(b))) => a.to_bits() == b.to_bits(),
+    (Some(OwnedDatum::Float8(a)), Some(OwnedDatum::Float8(b))) => a.to_bits() == b.to_bits(),
+    (Some(OwnedDatum::Vector(a)), Some(OwnedDatum::Vector(b))) => {
+      a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+    _ => left == right,
+  }
+}
+
 /// Whether the table carries any generated column.
 ///
 /// Virtual columns are included because `CHECK` and `NOT NULL` validate the
 /// computed value even when it is not stored.
-pub fn needs_generated(meta: &TableMeta) -> bool {
+pub(crate) fn needs_generated(meta: &TableMeta) -> bool {
   meta
     .column_li
     .iter()
     .any(|column| !column.dropped && column.attgenerated != GeneratedKind::None)
 }
 
-/// One secondary-index key change produced by a row rewrite.
+/// Full key and value bytes of one secondary-index entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexEntry {
+  /// Encoded index key.
+  pub key: Vec<u8>,
+  /// Encoded index value, including covering/unique payload bytes.
+  pub value: Vec<u8>,
+}
+
+/// One secondary-index entry change produced by a row rewrite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexMutation {
   /// Affected index.
   pub index_id: IndexId,
-  /// Old key, absent for an insert.
-  pub old_key: Option<Vec<u8>>,
-  /// New key, absent when the partial predicate excludes the row.
-  pub new_key: Option<Vec<u8>>,
+  /// Old entry, absent for an insert.
+  pub old: Option<IndexEntry>,
+  /// New entry, absent when the partial predicate excludes the row or the row
+  /// left the index's partition.
+  pub new: Option<IndexEntry>,
 }
 
 /// Outcome of a row trigger chain.

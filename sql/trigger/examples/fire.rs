@@ -5,7 +5,10 @@
 use std::{
   error::Error as StdError,
   fmt,
+  future::Future,
   io::{Write, stdout},
+  pin::pin,
+  task::{Context, Poll, Waker},
 };
 
 use anydb_base::{
@@ -16,9 +19,9 @@ use anydb_catalog::{
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
-  Action, Enable, Error, Event, EventSet, HostFailure, Level, ReplRole, RowImage, SpillHandle,
-  StackGuard, Timing, TransitionSpill, TransitionTable, TriggerHost, TriggerMeta, TriggerRunner,
-  TriggerSet,
+  Action, Enable, Error, Event, EventSet, HostFailure, IndexEntry, Level, ReplRole, RowImage,
+  SpillHandle, StackGuard, Timing, TransitionSpill, TransitionTable, TriggerHost, TriggerMeta,
+  TriggerRunner, TriggerSet,
 };
 use hipstr::LocalHipStr;
 
@@ -47,12 +50,12 @@ struct MemorySpill {
 impl TransitionSpill for MemorySpill {
   type Error = DemoError;
 
-  fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, DemoError> {
+  async fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, DemoError> {
     self.segment_li.push(raw.to_vec());
     Ok(SpillHandle(self.segment_li.len() as u64 - 1))
   }
 
-  fn read(&mut self, handle: SpillHandle) -> Result<Vec<u8>, DemoError> {
+  async fn read(&self, handle: SpillHandle) -> Result<Vec<u8>, DemoError> {
     self
       .segment_li
       .get(handle.0 as usize)
@@ -60,7 +63,7 @@ impl TransitionSpill for MemorySpill {
       .ok_or(DemoError)
   }
 
-  fn release(&mut self, _handle: SpillHandle) -> Result<(), DemoError> {
+  async fn release(&mut self, _handle: SpillHandle) -> Result<(), DemoError> {
     Ok(())
   }
 }
@@ -71,7 +74,7 @@ struct DemoHost;
 impl TriggerHost for DemoHost {
   type Error = DemoError;
 
-  fn eval_when(
+  async fn eval_when(
     &mut self,
     _expr: &str,
     _old: Option<&RowImage>,
@@ -80,7 +83,7 @@ impl TriggerHost for DemoHost {
     Ok(true)
   }
 
-  fn invoke_row(
+  async fn invoke_row(
     &mut self,
     _trigger: &TriggerMeta,
     _event: Event,
@@ -90,7 +93,7 @@ impl TriggerHost for DemoHost {
     Ok(new.cloned())
   }
 
-  fn invoke_statement<S: TransitionSpill>(
+  async fn invoke_statement<S: TransitionSpill>(
     &mut self,
     _trigger: &TriggerMeta,
     _event: Event,
@@ -99,7 +102,11 @@ impl TriggerHost for DemoHost {
     Ok(())
   }
 
-  fn recompute_generated(&mut self, meta: &TableMeta, row: &mut RowImage) -> Result<(), DemoError> {
+  async fn recompute_generated(
+    &mut self,
+    meta: &TableMeta,
+    row: &mut RowImage,
+  ) -> Result<(), DemoError> {
     let qty = match row.get(meta, ColId::new(2)) {
       Some(OwnedDatum::Int4(value)) => *value,
       _ => return Ok(()),
@@ -110,19 +117,19 @@ impl TriggerHost for DemoHost {
     Ok(())
   }
 
-  fn check_expr(&mut self, _expr_raw: &[u8], _row: &RowImage) -> Result<bool, DemoError> {
+  async fn check_expr(&mut self, _expr_raw: &[u8], _row: &RowImage) -> Result<bool, DemoError> {
     Ok(true)
   }
 
-  fn index_key(
+  async fn index_entry(
     &mut self,
     _index: &IndexMeta,
     _row: &RowImage,
-  ) -> Result<Option<Vec<u8>>, DemoError> {
+  ) -> Result<Option<IndexEntry>, DemoError> {
     Ok(None)
   }
 
-  fn route_partition(
+  async fn route_partition(
     &mut self,
     _meta: &TableMeta,
     _row: &RowImage,
@@ -171,6 +178,17 @@ fn demo_table() -> TableMeta {
   }
 }
 
+fn block_on<F: Future>(future: F) -> F::Output {
+  let mut future = pin!(future);
+  let mut context = Context::from_waker(Waker::noop());
+  loop {
+    match future.as_mut().poll(&mut context) {
+      Poll::Ready(value) => return value,
+      Poll::Pending => {}
+    }
+  }
+}
+
 fn main() -> Result<(), Error<DemoError>> {
   let meta = demo_table();
   let mut trigger = TriggerMeta::new(
@@ -205,7 +223,7 @@ fn main() -> Result<(), Error<DemoError>> {
     OwnedDatum::Int4(3),
     OwnedDatum::Int8(4),
   ]);
-  let action = runner.before_row(Event::Update, Some(&old), new, &[ColId::new(2)])?;
+  let action = block_on(runner.before_row(Event::Update, Some(&old), new, &[ColId::new(2)]))?;
   let mut out = stdout();
   let fired = set.phase(Timing::Before, Level::Row, Event::Update).len();
   let _ = writeln!(out, "fired {fired} BEFORE UPDATE row trigger");

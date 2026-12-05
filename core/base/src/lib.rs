@@ -17,6 +17,7 @@ mod id;
 mod identity;
 mod json;
 mod key;
+mod lock;
 mod numeric;
 mod scope;
 mod sql_type;
@@ -68,6 +69,7 @@ pub use json::{
   write_datum_json,
 };
 pub use key::{KeyBound, KeyRange, strinc};
+pub use lock::{LockStrength, LockWait};
 pub use numeric::{CompactI128, MAX_SMALL_SCALE, PgNumeric};
 pub use scope::{KEYSPACE_PREFIX_LEN, KeyPrefix, KeyspaceId, MAX_KEYSPACE_ID, RootScope};
 pub use sql_type::SqlType;

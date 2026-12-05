@@ -1,30 +1,28 @@
 use std::result;
 
+use hipstr::LocalHipStr;
 use thiserror::Error;
 
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, SqlState};
 
 /// Failure of one procedural routine execution.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
   /// A referenced variable is not declared in any active frame.
   #[error("undefined variable `{0}`")]
-  UndefinedVar(String),
+  UndefinedVar(LocalHipStr<'static>),
   /// A frame already declares a variable with this name.
   #[error("duplicate variable `{0}`")]
-  DuplicateVar(String),
+  DuplicateVar(LocalHipStr<'static>),
   /// An assignment targeted a constant variable.
   #[error("cannot assign to constant `{0}`")]
-  ConstantVar(String),
-  /// The scope has no active frame; this indicates a VM bug.
-  #[error("variable scope has no active frame")]
-  NoScopeFrame,
+  ConstantVar(LocalHipStr<'static>),
   /// A cursor with the requested name is not open.
   #[error("undefined cursor `{0}`")]
-  UndefinedCursor(String),
+  UndefinedCursor(LocalHipStr<'static>),
   /// A cursor with the requested name is already open.
   #[error("cursor `{0}` is already open")]
-  CursorAlreadyOpen(String),
+  CursorAlreadyOpen(LocalHipStr<'static>),
   /// A fetched row does not match the number of `INTO` targets.
   #[error("cursor row width {got} does not match target width {want}")]
   RowWidth {
@@ -33,26 +31,21 @@ pub enum Error {
     /// Number of `INTO` targets.
     want: usize,
   },
-  /// A labelled control statement names a loop that is not active.
-  #[error("undefined loop label `{0}`")]
-  UndefinedLabel(String),
+  /// A labelled control statement names a loop or block that is not active.
+  #[error("undefined label `{0}`")]
+  UndefinedLabel(LocalHipStr<'static>),
   /// `EXIT` or `CONTINUE` escaped the routine without entering a loop.
   #[error("loop control used outside a loop")]
   ControlOutsideLoop,
-  /// A condition raised by the routine body was not caught by any handler.
-  #[error("unhandled exception {sqlstate}: {message}")]
-  Unhandled {
-    /// SQLSTATE of the condition.
-    sqlstate: String,
-    /// Message text.
-    message: String,
-  },
+  /// A `FOR` bound evaluated to SQL `NULL`.
+  #[error("null value not allowed for a loop bound")]
+  NullBound,
   /// `RAISE` propagated an application condition.
   #[error("raised exception {0}")]
-  Raised(Diagnostic),
+  Raised(Box<Diagnostic>),
   /// The host reported a database error.
   #[error("host error {0}")]
-  Host(Diagnostic),
+  Host(Box<Diagnostic>),
   /// A condition expression did not evaluate to `bool` or `NULL`.
   #[error("expected a boolean condition")]
   NotBoolean,
@@ -68,21 +61,42 @@ pub enum Error {
   /// A value cannot be represented by the VM's loop counter.
   #[error("value out of range")]
   ValueOutOfRange,
+  /// The routine nests deeper than the configured stack budget.
+  #[error("stack depth limit exceeded")]
+  DepthLimit,
+  /// A cooperating caller cancelled the routine.
+  #[error("operation canceled")]
+  Canceled,
 }
 
 impl Error {
   /// Returns the SQLSTATE carried by the condition, if any.
-  pub fn sqlstate(&self) -> Option<&str> {
-    match self {
-      Self::Unhandled { sqlstate, .. } => Some(sqlstate),
-      Self::Raised(diag) | Self::Host(diag) => Some(&diag.sqlstate),
-      _ => None,
-    }
+  pub fn sqlstate(&self) -> Option<SqlState> {
+    Some(match self {
+      Self::UndefinedVar(_) => SqlState::UNDEFINED_COLUMN,
+      Self::DuplicateVar(_) => SqlState::DUPLICATE_COLUMN,
+      Self::ConstantVar(_) => SqlState::INVALID_OBJECT_DEFINITION,
+      Self::UndefinedCursor(_) => SqlState::UNDEFINED_CURSOR,
+      Self::CursorAlreadyOpen(_) => SqlState::DUPLICATE_CURSOR,
+      Self::RowWidth { .. } | Self::TypeMismatch | Self::NotBoolean => SqlState::DATATYPE_MISMATCH,
+      Self::UndefinedLabel(_) | Self::ControlOutsideLoop => SqlState::SYNTAX_ERROR,
+      Self::NullBound => SqlState::NULL_VALUE_NOT_ALLOWED,
+      Self::DivisionByZero => SqlState::DIVISION_BY_ZERO,
+      Self::Overflow | Self::ValueOutOfRange => SqlState::NUMERIC_OUT_OF_RANGE,
+      Self::DepthLimit => SqlState::PROGRAM_LIMIT_EXCEEDED,
+      Self::Canceled => SqlState::QUERY_CANCELED,
+      Self::Raised(diag) | Self::Host(diag) => diag.sqlstate,
+    })
   }
 
   /// Creates a host-originated error from a diagnostic.
   pub fn host(diagnostic: Diagnostic) -> Self {
-    Self::Host(diagnostic)
+    Self::Host(Box::new(diagnostic))
+  }
+
+  /// Creates an application error from a diagnostic.
+  pub fn raised(diagnostic: Diagnostic) -> Self {
+    Self::Raised(Box::new(diagnostic))
   }
 }
 

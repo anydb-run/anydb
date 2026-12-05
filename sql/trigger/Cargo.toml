@@ -22,8 +22,3 @@ anydb_fory.workspace = true
 anydb_sql_dialect.workspace = true
 thiserror = "2.0.21"
 
-[dev-dependencies]
-ctor = "1.0.14"
-hio = { workspace = true, features = ["mock"] }
-hio_mock.workspace = true
-log_init = "0.1.40"

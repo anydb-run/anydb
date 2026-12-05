@@ -58,7 +58,12 @@ fn corrupt() -> EngineError {
 /// Encodes and frames a whole segment.
 pub(crate) fn encode_segment(row_li: &[RowImage]) -> Result<Vec<u8>, EngineError> {
   let count = u32::try_from(row_li.len()).map_err(|_| corrupt())?;
-  let mut out = Vec::new();
+  let capacity = row_li
+    .iter()
+    .map(|row| 4usize.saturating_add(row.val_li.len().saturating_mul(9)))
+    .sum::<usize>()
+    .saturating_add(4);
+  let mut out = Vec::with_capacity(capacity);
   out.extend_from_slice(&count.to_le_bytes());
   for row in row_li {
     let width = u32::try_from(row.len()).map_err(|_| corrupt())?;

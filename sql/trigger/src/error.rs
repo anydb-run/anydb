@@ -9,7 +9,8 @@ use core::error::Error as CoreError;
 
 use anydb_base::{
   ColId, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  SQLSTATE_SYNTAX_ERROR,
 };
 use hipstr::LocalHipStr;
 use thiserror::Error;
@@ -23,12 +24,8 @@ pub const SQLSTATE_STACK_DEPTH: &str = "54001";
 pub const SQLSTATE_NOT_NULL_VIOLATION: &str = "23502";
 /// `check_violation`.
 pub const SQLSTATE_CHECK_VIOLATION: &str = "23514";
-/// `invalid_object_definition`, used by `CREATE TRIGGER` shape checks.
-pub const SQLSTATE_INVALID_OBJECT_DEFINITION: &str = "42P17";
 /// `duplicate_column`.
 pub const SQLSTATE_DUPLICATE_COLUMN: &str = "42701";
-/// `internal_error`, used when a spilled transition segment cannot be read.
-pub const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
 
 /// Error contract of a trigger host.
 ///
@@ -123,6 +120,9 @@ pub enum EngineError {
   /// The per-transaction command counter would overflow.
   #[error("command counter overflow")]
   CommandIdExhausted,
+  /// A relation has too many triggers for the compact dispatch table.
+  #[error("too many triggers on one relation")]
+  TriggerLimitExceeded,
 }
 
 impl EngineError {
@@ -151,7 +151,7 @@ impl EngineError {
       | Self::TransitionOnConflict => SQLSTATE_FEATURE_NOT_SUPPORTED,
       Self::TransitionMissing | Self::SpillCodec(_) | Self::RowEvent(_) => SQLSTATE_INTERNAL_ERROR,
       Self::RowShape(_) => SQLSTATE_DATATYPE_MISMATCH,
-      Self::CommandIdExhausted => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Self::CommandIdExhausted | Self::TriggerLimitExceeded => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
       Self::NotNullViolation(_) => SQLSTATE_NOT_NULL_VIOLATION,
       Self::CheckViolation(_) => SQLSTATE_CHECK_VIOLATION,
     }

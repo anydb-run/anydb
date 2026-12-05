@@ -3,10 +3,10 @@
 use anydb_parser::{ErrorKind, GroupingSet};
 mod common;
 
-use anydb_base::SqlType;
+use anydb_base::{LockStrength, LockWait, SqlType};
 use anydb_parser::{
-  Distinct, Expr, FrameBound, FromKind, JoinKind, Limit, LockStrength, LockWait, Node, NullOrder,
-  SetExpr, SetOp, SortDir, parse,
+  Distinct, Expr, FrameBound, FromKind, JoinKind, Limit, Node, NullOrder, SetExpr, SetOp, SortDir,
+  parse,
 };
 
 #[test]

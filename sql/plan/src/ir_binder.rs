@@ -13,8 +13,8 @@ use anydb_catalog::{ColumnMeta, ReplicaIdentity};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode, FuncId, UnaryOp as PlanUnaryOp};
 use anydb_sql_dialect::{NamespaceModel, PgDialect, SqlDialect};
 use anydb_sql_ir::{
-  BinaryOp, DeleteStmt, FromItem, InsertSource, InsertStmt, IrExpr, IrStmt, JoinKind, NullOrder,
-  ObjectName, SelectItem, SelectStmt, UnaryOp, UpdateStmt,
+  BinaryOp, DeleteStmt, FromItem, InsertSource, InsertStmt, IrExpr, IrStmt, JoinCondition,
+  JoinKind, ObjectName, ParamRef, QueryStmt, SelectItem, SetExpr, UnaryOp, UpdateStmt,
 };
 
 use crate::{
@@ -161,7 +161,7 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
         let out = self.bind_delete(delete)?;
         (out.plan, out.col_li, StmtKind::Delete)
       }
-      IrStmt::Merge(_) | IrStmt::Ddl(_) | IrStmt::Show(_) => {
+      IrStmt::Merge(_) | IrStmt::Ddl(_) | IrStmt::Show(_) | IrStmt::Transaction(_) => {
         return Err(Error::Unsupported(
           "shared IR statement family over the generic binder",
         ));
@@ -185,24 +185,29 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
 
   // --- statements ---------------------------------------------------------
 
-  fn bind_select(&mut self, select: &SelectStmt) -> Result<SelectOut> {
-    if !select.with_li.is_empty() {
+  fn bind_select(&mut self, select: &QueryStmt) -> Result<SelectOut> {
+    if select.with.is_some() {
       return Err(Error::Unsupported("WITH clause over the generic binder"));
     }
-    if !select.group_by_li.is_empty() || select.having.is_some() {
+    if !select.locking_li.is_empty() {
+      return Err(Error::Unsupported("row locking over the generic binder"));
+    }
+    let SetExpr::Select(core) = &select.body else {
+      return Err(Error::Unsupported(
+        "set operation or VALUES over the generic binder",
+      ));
+    };
+    if !core.group_by_li.is_empty() || core.having.is_some() {
       return Err(Error::Unsupported("GROUP BY over the generic binder"));
     }
-    if select.set_op.is_some() {
-      return Err(Error::Unsupported("set operation over the generic binder"));
-    }
-    let (mut plan, scope) = self.bind_from_li(&select.from_li)?;
-    if let Some(predicate) = &select.where_clause {
+    let (mut plan, scope) = self.bind_from_li(&core.from_li)?;
+    if let Some(predicate) = &core.where_clause {
       let (pred, _) = self.lower_expr(predicate, &scope)?;
       plan = self
         .plan
         .push_node(PlanNode::Filter { input: plan, pred })?;
     }
-    let (item_li, col_li) = self.bind_target_li(&select.item_li, &scope)?;
+    let (item_li, col_li) = self.bind_target_li(&core.item_li, &scope)?;
     let item_start = self.plan.mark_project_item();
     for item in item_li {
       self.plan.push_project_item(item)?;
@@ -212,7 +217,7 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
       input: plan,
       item_li: item_range,
     })?;
-    if select.distinct {
+    if core.distinct {
       plan = self.plan.push_node(PlanNode::Distinct {
         input: plan,
         on_li: 0..0,
@@ -225,10 +230,7 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
         self.plan.push_sort_key(SortKey {
           expr,
           dir: item.direction,
-          null_order: resolve_null_order::<D>(
-            item.direction,
-            item.nulls.unwrap_or(NullOrder::Default),
-          ),
+          null_order: resolve_null_order::<D>(item.direction, item.null_order),
         })?;
       }
       let key_li = self.plan.sort_range_tail(key_start)?;
@@ -260,7 +262,7 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
   }
 
   fn bind_insert(&mut self, insert: &InsertStmt) -> Result<SelectOut> {
-    if !insert.with_li.is_empty() {
+    if insert.with.is_some() {
       return Err(Error::Unsupported("WITH clause over the generic binder"));
     }
     if insert.on_conflict.is_some() {
@@ -318,7 +320,7 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
   }
 
   fn bind_update(&mut self, update: &UpdateStmt) -> Result<SelectOut> {
-    if !update.with_li.is_empty() {
+    if update.with.is_some() {
       return Err(Error::Unsupported("WITH clause over the generic binder"));
     }
     if !update.from_li.is_empty() {
@@ -368,7 +370,7 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
   }
 
   fn bind_delete(&mut self, delete: &DeleteStmt) -> Result<SelectOut> {
-    if !delete.with_li.is_empty() {
+    if delete.with.is_some() {
       return Err(Error::Unsupported("WITH clause over the generic binder"));
     }
     if !delete.using_li.is_empty() {
@@ -486,9 +488,16 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
         kind,
         left,
         right,
-        on,
-        using_li,
+        condition,
       } => {
+        let (using_li, on) = match condition {
+          JoinCondition::None => (&[][..], None),
+          JoinCondition::On(predicate) => (&[][..], Some(predicate.as_ref())),
+          JoinCondition::Using(column_li) => (column_li.as_slice(), None),
+          JoinCondition::Natural => {
+            return Err(Error::Unsupported("NATURAL JOIN over the generic binder"));
+          }
+        };
         let (left_plan, mut scope) = self.bind_from_item(left)?;
         let (right_plan, mut right_scope) = self.bind_from_item(right)?;
         let offset = scope.width();
@@ -737,7 +746,13 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
       IrExpr::Int(value) => self.lower_int(*value),
       IrExpr::Uint(value) => self.lower_uint(*value),
       IrExpr::Float(value) => self.literal(ExprNode::Float8(*value), SqlType::Float8),
-      IrExpr::Text(value) => self.lower_text(value),
+      IrExpr::Numeric(value) => {
+        let slot = self.plan.push_slot(Slot::Literal(BoundValue::Numeric(
+          value.as_str().to_owned(),
+        )))?;
+        self.literal(ExprNode::Param(slot), SqlType::Numeric)
+      }
+      IrExpr::Text(value) => self.lower_text(value.as_str()),
       IrExpr::Bytea(value) => {
         let slot = self
           .plan
@@ -755,8 +770,13 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
         let id = self.plan.push_expr(ExprNode::Column(col.slot), ty)?;
         Ok((id, ty))
       }
-      IrExpr::Parameter(index) => {
-        let slot_index = index.saturating_sub(1);
+      IrExpr::Param(reference) => {
+        let ParamRef::Positional(index) = reference else {
+          return Err(Error::Unsupported(
+            "named parameter over the generic binder",
+          ));
+        };
+        let slot_index = index.get().saturating_sub(1);
         while self.plan.param_li.len() <= slot_index as usize {
           let id = self.plan.param_li.len() as u32;
           self.plan.param_li.push(ParamInfo {
@@ -806,17 +826,6 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
             right,
             negated: true,
           },
-          BinaryOp::NotLike => ExprNode::Not(self.plan.push_expr(
-            ExprNode::Binary {
-              op: PlanBinaryOp::Like,
-              left,
-              right,
-            },
-            ExprTy {
-              sql_type: SqlType::Bool,
-              nullable,
-            },
-          )?),
           other => ExprNode::Binary {
             op: lower_binary_op(*other),
             left,
@@ -825,10 +834,8 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
         };
         let ty = if is_predicate(*op)
           || matches!(op, BinaryOp::And | BinaryOp::Or)
-          || matches!(
-            op,
-            BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom | BinaryOp::NotLike
-          ) {
+          || matches!(op, BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom)
+        {
           ExprTy {
             sql_type: SqlType::Bool,
             nullable,
@@ -847,15 +854,48 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
         let id = self.plan.push_expr(node, ty)?;
         Ok((id, ty))
       }
-      IrExpr::FuncCall {
-        name,
-        arg_li,
-        distinct,
+      IrExpr::Like {
+        expr,
+        pattern,
+        escape,
+        negated,
+        case_insensitive,
       } => {
-        if *distinct || arg_li.is_empty() {
+        if *case_insensitive || escape.is_some() {
+          return Err(Error::Unsupported("LIKE modifier over the generic binder"));
+        }
+        let (left, _) = self.lower_expr(expr, scope)?;
+        let (right, _) = self.lower_expr(pattern, scope)?;
+        let bool_ty = ExprTy {
+          sql_type: SqlType::Bool,
+          nullable: true,
+        };
+        let like = self.plan.push_expr(
+          ExprNode::Binary {
+            op: PlanBinaryOp::Like,
+            left,
+            right,
+          },
+          bool_ty,
+        )?;
+        let id = if *negated {
+          self.plan.push_expr(ExprNode::Not(like), bool_ty)?
+        } else {
+          like
+        };
+        Ok((id, bool_ty))
+      }
+      IrExpr::FuncCall(call) => {
+        if call.distinct
+          || call.arg_li.is_empty()
+          || call.filter.is_some()
+          || !call.order_by_li.is_empty()
+          || call.over.is_some()
+        {
           return Err(Error::Unsupported("function call over the generic binder"));
         }
-        let Some(name_text) = name.last().map(fold::<D>) else {
+        let arg_li = &call.arg_li;
+        let Some(name_text) = call.name.last().map(fold::<D>) else {
           return Err(Error::Unsupported("function name"));
         };
         let Some(func) = FuncId::from_name(&name_text) else {
@@ -922,6 +962,7 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
         low,
         high,
         negated,
+        symmetric: _,
       } => {
         let (subject, ty) = self.lower_expr(expr, scope)?;
         let (low, _) = self.lower_expr(low, scope)?;
@@ -956,6 +997,8 @@ impl<'c, C: CatalogView, D: SqlDialect> IrBinder<'c, C, D> {
         Ok((id, bool_ty))
       }
       IrExpr::InList { .. }
+      | IrExpr::InSubquery { .. }
+      | IrExpr::Exists { .. }
       | IrExpr::Array { .. }
       | IrExpr::Row { .. }
       | IrExpr::Subquery(_)
@@ -1236,7 +1279,8 @@ fn alias_of<D: SqlDialect>(alias: Option<&anydb_sql_ir::Ident>, table: &TableSna
 fn output_name<D: SqlDialect>(expr: &IrExpr) -> String {
   match expr {
     IrExpr::Column { name, .. } => fold::<D>(name),
-    IrExpr::FuncCall { name, .. } => name
+    IrExpr::FuncCall(call) => call
+      .name
       .last()
       .map_or_else(|| String::from("?column?"), fold::<D>),
     _ => String::from("?column?"),
@@ -1253,8 +1297,6 @@ const fn is_predicate(op: BinaryOp) -> bool {
       | BinaryOp::LtEq
       | BinaryOp::Gt
       | BinaryOp::GtEq
-      | BinaryOp::Like
-      | BinaryOp::NotLike
       | BinaryOp::IsDistinctFrom
       | BinaryOp::IsNotDistinctFrom
   )
@@ -1278,8 +1320,6 @@ const fn lower_binary_op(op: BinaryOp) -> PlanBinaryOp {
     BinaryOp::BitAnd => PlanBinaryOp::BitAnd,
     BinaryOp::BitOr => PlanBinaryOp::BitOr,
     BinaryOp::BitXor => PlanBinaryOp::BitXor,
-    BinaryOp::Like => PlanBinaryOp::Like,
-    BinaryOp::NotLike => PlanBinaryOp::Like,
     BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => PlanBinaryOp::Eq,
     BinaryOp::And | BinaryOp::Or => PlanBinaryOp::Eq,
   }

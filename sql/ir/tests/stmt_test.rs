@@ -1,10 +1,15 @@
-use anydb_base::SqlType;
+use core::num::NonZeroU32;
+
+use anydb_base::{LockStrength, LockWait, SqlType};
 use anydb_sql_ir::{
-  Assignment, BinaryOp, ColumnDef, ConflictAction, ConflictClause, Cte, DdlAction, DdlStmt,
-  DeleteStmt, FromItem, Ident, InsertSource, InsertStmt, IrExpr, JoinKind, MergeAction, MergeMatch,
-  MergeSource, MergeStmt, MergeWhen, NullOrder, ObjectName, OrderByItem, SelectItem, SelectStmt,
-  ShowStmt, ShowTarget, SortDir, TableDef, TableRef, TypeName, UpdateStmt,
+  Assignment, BinaryOp, ColumnDef, ConflictAction, ConflictClause, ConflictTarget, ConstraintKind,
+  Cte, DdlAction, DdlStmt, DeleteStmt, FromItem, Ident, IndexColumn, IndexDef, InsertSource,
+  InsertStmt, IrExpr, IrStmt, IsolationLevel, JoinCondition, JoinKind, LockingClause, MergeAction,
+  MergeMatch, MergeSource, MergeStmt, MergeWhen, NullOrder, ObjectName, OrderByItem, ParamRef,
+  QueryStmt, SelectCore, SelectItem, SetExpr, SortDir, TableConstraint, TableDef, TableRef,
+  TxnStmt, TypeMod, TypeName, UpdateStmt, WhenClause, WithClause,
 };
+use hipstr::LocalHipStr;
 
 fn column(name: &str) -> IrExpr {
   IrExpr::Column {
@@ -28,15 +33,23 @@ fn item(name: &str) -> SelectItem {
   }
 }
 
+fn core(item_li: Vec<SelectItem>, from_li: Vec<FromItem>) -> SetExpr {
+  SetExpr::Select(Box::new(SelectCore {
+    item_li,
+    from_li,
+    ..SelectCore::default()
+  }))
+}
+
 #[test]
-fn select_keeps_cte_join_filter_and_ordering() {
+fn query_keeps_cte_join_filter_and_ordering() {
   let cte = Cte {
     name: Ident::new("recent"),
     column_li: vec![Ident::new("id")],
-    query: Box::new(SelectStmt {
-      item_li: vec![item("id")],
-      ..SelectStmt::default()
-    }),
+    query: Box::new(IrStmt::Select(Box::new(QueryStmt {
+      body: core(vec![item("id")], Vec::new()),
+      ..QueryStmt::default()
+    }))),
     materialized: Some(true),
   };
   let left = FromItem::Table {
@@ -47,76 +60,94 @@ fn select_keeps_cte_join_filter_and_ordering() {
     name: ObjectName::simple("customers"),
     alias: Some(Ident::new("c")),
   };
-  let stmt = SelectStmt {
-    with_li: vec![cte],
-    distinct: true,
-    item_li: vec![item("o_id")],
-    from_li: vec![FromItem::Join {
-      kind: JoinKind::Left,
-      left: Box::new(left),
-      right: Box::new(right),
-      on: Some(equal(column("o_id"), column("c_id"))),
-      using_li: Vec::new(),
-    }],
-    where_clause: Some(IrExpr::IsNull {
-      expr: Box::new(column("deleted_at")),
-      negated: true,
-    }),
-    group_by_li: vec![column("o_id")],
-    having: Some(IrExpr::Binary {
-      op: BinaryOp::Gt,
-      left: Box::new(IrExpr::FuncCall {
-        name: ObjectName::simple("count"),
-        arg_li: vec![IrExpr::Star],
-        distinct: false,
-      }),
-      right: Box::new(IrExpr::Int(3)),
-    }),
+  let stmt = QueryStmt {
+    with: Some(Box::new(WithClause {
+      recursive: true,
+      cte_li: vec![cte],
+    })),
+    body: SetExpr::Select(Box::new(SelectCore {
+      distinct: true,
+      item_li: vec![item("o_id")],
+      from_li: vec![FromItem::Join {
+        kind: JoinKind::Left,
+        left: Box::new(left),
+        right: Box::new(right),
+        condition: JoinCondition::On(Box::new(equal(column("o_id"), column("c_id")))),
+      }],
+      where_clause: Some(Box::new(IrExpr::IsNull {
+        expr: Box::new(column("deleted_at")),
+        negated: true,
+      })),
+      group_by_li: vec![column("o_id")],
+      having: Some(Box::new(IrExpr::Binary {
+        op: BinaryOp::Gt,
+        left: Box::new(IrExpr::FuncCall(Box::new(anydb_sql_ir::FuncCall {
+          name: ObjectName::simple("count"),
+          arg_li: vec![IrExpr::Star],
+          distinct: false,
+          filter: None,
+          order_by_li: Vec::new(),
+          over: None,
+        }))),
+        right: Box::new(IrExpr::Int(3)),
+      })),
+    })),
     order_by_li: vec![OrderByItem {
       expr: column("o_id"),
       direction: SortDir::Desc,
-      nulls: Some(NullOrder::Last),
+      null_order: NullOrder::Last,
     }],
-    limit: Some(IrExpr::Int(10)),
-    offset: Some(IrExpr::Int(5)),
-    ..SelectStmt::default()
+    limit: Some(Box::new(IrExpr::Int(10))),
+    offset: Some(Box::new(IrExpr::Int(5))),
+    locking_li: vec![LockingClause {
+      strength: LockStrength::Update,
+      of_li: Vec::new(),
+      wait: LockWait::SkipLocked,
+    }],
   };
 
-  assert!(stmt.distinct);
-  assert_eq!(stmt.with_li.len(), 1);
-  assert_eq!(stmt.with_li[0].materialized, Some(true));
-  match &stmt.from_li[0] {
+  let with = stmt.with.as_deref().expect("WITH clause");
+  assert!(with.recursive);
+  assert_eq!(with.cte_li[0].materialized, Some(true));
+  let SetExpr::Select(body) = &stmt.body else {
+    panic!("expected a plain SELECT body");
+  };
+  assert!(body.distinct);
+  match &body.from_li[0] {
     FromItem::Join {
       kind: JoinKind::Left,
-      on: Some(IrExpr::Binary {
-        op: BinaryOp::Eq, ..
-      }),
-      left,
+      condition: JoinCondition::On(predicate),
       ..
-    } => match left.as_ref() {
-      FromItem::Table { name, .. } => assert_eq!(name.to_dotted(), "orders"),
-      _ => panic!("expected a base table on the left side"),
-    },
-    _ => panic!("expected a left join"),
+    } => assert!(matches!(
+      predicate.as_ref(),
+      IrExpr::Binary {
+        op: BinaryOp::Eq,
+        ..
+      }
+    )),
+    _ => panic!("expected a left join with an ON predicate"),
   }
-  assert_eq!(stmt.order_by_li[0].nulls, Some(NullOrder::Last));
-  assert_eq!(stmt.limit, Some(IrExpr::Int(10)));
+  assert_eq!(stmt.order_by_li[0].null_order, NullOrder::Last);
+  assert_eq!(stmt.limit.as_deref(), Some(&IrExpr::Int(10)));
+  assert_eq!(stmt.locking_li[0].wait, LockWait::SkipLocked);
 }
 
 #[test]
 fn insert_carries_values_conflict_and_returning() {
   let stmt = InsertStmt {
-    with_li: Vec::new(),
+    with: None,
     table: ObjectName::simple("events"),
     alias: None,
     column_li: vec![Ident::new("id"), Ident::new("payload")],
     source: InsertSource::RowList(vec![
-      vec![IrExpr::Int(1), IrExpr::Text("a".into())],
-      vec![IrExpr::Int(2), IrExpr::Text("b".into())],
+      vec![IrExpr::Int(1), IrExpr::Text(LocalHipStr::from("a"))],
+      vec![IrExpr::Int(2), IrExpr::Text(LocalHipStr::from("b"))],
     ]),
     on_conflict: Some(ConflictClause {
-      column_li: vec![Ident::new("id")],
-      constraint: None,
+      target: ConflictTarget::ColumnList {
+        column_li: vec![Ident::new("id")],
+        where_clause: None,
+      },
       action: ConflictAction::DoUpdate {
         set_li: vec![Assignment {
           target: Ident::new("payload"),
@@ -152,31 +183,31 @@ fn update_and_delete_share_assignment_shape() {
     },
   };
   let update = UpdateStmt {
-    with_li: Vec::new(),
+    with: None,
     table: ObjectName::simple("users"),
     alias: Some(Ident::new("u")),
     set_li: vec![assignment],
     from_li: Vec::new(),
-    where_clause: Some(equal(column("id"), IrExpr::Int(7))),
+    where_clause: Some(Box::new(equal(column("id"), IrExpr::Int(7)))),
     returning_li: vec![item("score")],
   };
   let delete = DeleteStmt {
-    with_li: Vec::new(),
+    with: None,
     table: ObjectName::simple("users"),
     alias: None,
     using_li: Vec::new(),
-    where_clause: Some(IrExpr::InList {
+    where_clause: Some(Box::new(IrExpr::InList {
       expr: Box::new(column("id")),
       item_li: vec![IrExpr::Int(1), IrExpr::Int(2)],
       negated: false,
-    }),
+    })),
     returning_li: Vec::new(),
   };
 
   assert_eq!(update.set_li.len(), 1);
   assert!(update.where_clause.is_some());
   assert!(delete.returning_li.is_empty());
-  match delete.where_clause {
+  match delete.where_clause.as_deref() {
     Some(IrExpr::InList { item_li, .. }) => assert_eq!(item_li.len(), 2),
     _ => panic!("expected an IN list"),
   }
@@ -185,15 +216,15 @@ fn update_and_delete_share_assignment_shape() {
 #[test]
 fn merge_keeps_match_classes_and_actions() {
   let stmt = MergeStmt {
-    with_li: Vec::new(),
+    with: None,
     target: TableRef {
       name: ObjectName::simple("inventory"),
       alias: Some(Ident::new("i")),
     },
     source: MergeSource::Subquery {
-      query: Box::new(SelectStmt {
-        item_li: vec![item("sku")],
-        ..SelectStmt::default()
+      query: Box::new(QueryStmt {
+        body: core(vec![item("sku")], Vec::new()),
+        ..QueryStmt::default()
       }),
       alias: Ident::new("s"),
     },
@@ -211,7 +242,7 @@ fn merge_keeps_match_classes_and_actions() {
       },
       MergeWhen {
         match_kind: MergeMatch::NotMatchedByTarget,
-        condition: Some(IrExpr::Bool(true)),
+        condition: Some(Box::new(IrExpr::Bool(true))),
         action: MergeAction::Insert {
           column_li: vec![Ident::new("sku")],
           value_li: vec![column("s_sku")],
@@ -230,59 +261,168 @@ fn merge_keeps_match_classes_and_actions() {
 }
 
 #[test]
-fn ddl_covers_dialect_types_and_flags() {
+fn ddl_encodes_flags_on_their_variants() {
   let table = TableDef {
     column_li: vec![
       ColumnDef {
         name: Ident::new("founded"),
-        type_name: TypeName::named(SqlType::Year, "YEAR"),
+        type_name: TypeName::new(SqlType::Year),
         nullable: false,
         default: None,
-        comment: Some("founding year".into()),
+        comment: Some(LocalHipStr::from("founding year")),
       },
       ColumnDef {
         name: Ident::new("payload"),
-        type_name: TypeName::new(SqlType::Blob),
+        type_name: TypeName::new(SqlType::Blob)
+          .with_typmod(TypeMod::Length(64))
+          .with_array_dim(2),
         nullable: true,
         default: None,
         comment: None,
       },
     ],
-    constraint_li: Vec::new(),
+    constraint_li: vec![TableConstraint {
+      name: Some(Ident::new("pk_company")),
+      kind: ConstraintKind::PrimaryKey(vec![Ident::new("founded")]),
+    }],
     temporary: false,
   };
-  let ddl = DdlStmt::new(
-    DdlAction::CreateTable(Box::new(table)),
-    ObjectName::simple("company"),
-  )
-  .with_if_not_exists()
-  .with_cascade();
+  let ddl = DdlStmt {
+    action: DdlAction::CreateTable {
+      table: ObjectName::simple("company"),
+      def: Box::new(table),
+      if_not_exists: true,
+    },
+  };
 
-  assert!(ddl.if_not_exists);
-  assert!(ddl.cascade);
   match &ddl.action {
-    DdlAction::CreateTable(def) => {
+    DdlAction::CreateTable {
+      def, if_not_exists, ..
+    } => {
+      assert!(*if_not_exists);
       assert_eq!(def.column_li[0].type_name.sql_type, SqlType::Year);
-      assert_eq!(def.column_li[1].type_name.sql_type, SqlType::Blob);
+      assert_eq!(def.column_li[1].type_name.typmod, TypeMod::Length(64));
+      assert_eq!(def.column_li[1].type_name.array_dim, 2);
       assert!(!def.column_li[0].nullable);
+      assert_eq!(
+        def.constraint_li[0].name.as_ref().map(Ident::as_str),
+        Some("pk_company")
+      );
     }
     _ => panic!("expected CREATE TABLE"),
   }
+
+  let index = IndexDef {
+    name: Some(Ident::new("idx_company")),
+    table: ObjectName::simple("company"),
+    column_li: vec![IndexColumn {
+      expr: column("founded"),
+      direction: SortDir::Asc,
+      null_order: NullOrder::First,
+    }],
+    unique: true,
+    method: Some(LocalHipStr::from("btree")),
+  };
+  assert_eq!(index.table.to_dotted(), "company");
+  assert_eq!(index.column_li[0].null_order, NullOrder::First);
 }
 
 #[test]
 fn show_distinguishes_scalar_and_list_targets() {
-  let show = ShowStmt {
-    target: ShowTarget::TableList {
+  let show = anydb_sql_ir::ShowStmt {
+    target: anydb_sql_ir::ShowTarget::TableList {
       schema: Some(Ident::new("public")),
     },
     filter: Some("user%".into()),
   };
   match &show.target {
-    ShowTarget::TableList { schema } => {
+    anydb_sql_ir::ShowTarget::TableList { schema } => {
       assert_eq!(schema.as_ref().map(Ident::as_str), Some("public"));
     }
     _ => panic!("expected SHOW TABLES"),
   }
   assert_eq!(show.filter.as_deref(), Some("user%"));
+}
+
+#[test]
+fn ident_display_escapes_embedded_quote() {
+  let plain = Ident::new("plain");
+  assert_eq!(plain.to_string(), "plain");
+  let quoted = Ident::quoted("a\"b");
+  assert_eq!(quoted.to_string(), "\"a\"\"b\"");
+  let name = ObjectName::new(vec![Ident::new("public"), quoted]);
+  assert_eq!(name.to_dotted(), "public.a\"b");
+  assert_eq!(name.to_string(), "public.\"a\"\"b\"");
+}
+
+#[test]
+fn expression_carries_exact_numeric_like_and_parameter() {
+  let numeric = IrExpr::Numeric(LocalHipStr::from("19.99"));
+  assert!(matches!(numeric, IrExpr::Numeric(_)));
+
+  let like = IrExpr::Like {
+    expr: Box::new(column("name")),
+    pattern: Box::new(IrExpr::Text(LocalHipStr::from("a%"))),
+    escape: Some(Box::new(IrExpr::Text(LocalHipStr::from("\\")))),
+    negated: false,
+    case_insensitive: true,
+  };
+  match like {
+    IrExpr::Like {
+      escape: Some(_),
+      case_insensitive: true,
+      ..
+    } => {}
+    _ => panic!("expected an ILIKE with ESCAPE"),
+  }
+
+  let param = IrExpr::Param(ParamRef::Positional(NonZeroU32::new(1).expect("non-zero")));
+  assert!(matches!(param, IrExpr::Param(ParamRef::Positional(_))));
+  let named = IrExpr::Param(ParamRef::Named(LocalHipStr::from("emp_id")));
+  assert!(matches!(named, IrExpr::Param(ParamRef::Named(_))));
+
+  let between = IrExpr::Between {
+    expr: Box::new(column("score")),
+    low: Box::new(IrExpr::Int(1)),
+    high: Box::new(IrExpr::Int(9)),
+    negated: false,
+    symmetric: true,
+  };
+  assert!(matches!(
+    between,
+    IrExpr::Between {
+      symmetric: true,
+      ..
+    }
+  ));
+
+  let case = IrExpr::Case {
+    operand: None,
+    when_li: vec![WhenClause {
+      when: IrExpr::Bool(true),
+      then: IrExpr::Int(1),
+    }],
+    else_expr: None,
+  };
+  assert!(matches!(case, IrExpr::Case { .. }));
+}
+
+#[test]
+fn transaction_statements_cover_begin_and_savepoint() {
+  let begin = IrStmt::Transaction(TxnStmt::Begin {
+    isolation: IsolationLevel::Serializable,
+    read_only: true,
+  });
+  assert!(matches!(
+    begin,
+    IrStmt::Transaction(TxnStmt::Begin {
+      isolation: IsolationLevel::Serializable,
+      read_only: true,
+    })
+  ));
+  let savepoint = IrStmt::Transaction(TxnStmt::Savepoint(Ident::new("sp1")));
+  assert!(matches!(
+    savepoint,
+    IrStmt::Transaction(TxnStmt::Savepoint(_))
+  ));
 }

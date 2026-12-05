@@ -3,7 +3,10 @@
 //! The engine never evaluates SQL, recomputes generated columns or knows how a
 //! partition is chosen. It sequences triggers, applies PostgreSQL firing rules
 //! and drives the revalidation order; every operation that needs an executor
-//! arrives here.
+//! arrives here as a `!Send` RPITIT future so TiKV I/O never blocks the
+//! reactor.
+
+use core::future::Future;
 
 use anydb_base::TableId;
 use anydb_catalog::{IndexMeta, TableMeta};
@@ -11,7 +14,7 @@ use anydb_catalog::{IndexMeta, TableMeta};
 use crate::{
   error::HostFailure,
   meta::{Event, TriggerMeta},
-  row::RowImage,
+  row::{IndexEntry, RowImage},
   spill::{TransitionSpill, TransitionTable},
 };
 
@@ -31,32 +34,36 @@ pub trait TriggerHost {
     expr: &str,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-  ) -> Result<bool, Self::Error>;
+  ) -> impl Future<Output = Result<bool, Self::Error>>;
 
   /// Calls a row trigger function.
   ///
-  /// A `None` return is the function's `NULL`: `BEFORE` row triggers use it to
-  /// suppress the row. The caller ignores it for `AFTER` and `INSTEAD OF`.
+  /// A `None` return suppresses the row for `BEFORE` and `INSTEAD OF`; it is
+  /// ignored for `AFTER`.
   fn invoke_row(
     &mut self,
     trigger: &TriggerMeta,
     event: Event,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-  ) -> Result<Option<RowImage>, Self::Error>;
+  ) -> impl Future<Output = Result<Option<RowImage>, Self::Error>>;
 
   /// Calls a row trigger function that declared `REFERENCING` tables.
   ///
   /// The default forwards to [`TriggerHost::invoke_row`] and ignores the
-  /// transition view; hosts that execute SQL must override it.
+  /// transition view; hosts that execute SQL override it.
   fn invoke_row_with_transition<S: TransitionSpill>(
     &mut self,
     trigger: &TriggerMeta,
     event: Event,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-    _transition: &mut TransitionTable<'_, S>,
-  ) -> Result<Option<RowImage>, Self::Error> {
+    transition: &mut TransitionTable<'_, S>,
+  ) -> impl Future<Output = Result<Option<RowImage>, Self::Error>>
+  where
+    S::Error: HostFailure,
+  {
+    let _ = transition;
     self.invoke_row(trigger, event, old, new)
   }
 
@@ -69,31 +76,37 @@ pub trait TriggerHost {
     trigger: &TriggerMeta,
     event: Event,
     transition: Option<&mut TransitionTable<'_, S>>,
-  ) -> Result<(), Self::Error>;
+  ) -> impl Future<Output = Result<(), Self::Error>>
+  where
+    S::Error: HostFailure;
 
   /// Recomputes every generated column after a `BEFORE` rewrite.
   fn recompute_generated(
     &mut self,
     meta: &TableMeta,
     row: &mut RowImage,
-  ) -> Result<(), Self::Error>;
+  ) -> impl Future<Output = Result<(), Self::Error>>;
 
   /// Evaluates one serialized `CHECK` expression.
-  fn check_expr(&mut self, expr_raw: &[u8], row: &RowImage) -> Result<bool, Self::Error>;
+  fn check_expr(
+    &mut self,
+    expr_raw: &[u8],
+    row: &RowImage,
+  ) -> impl Future<Output = Result<bool, Self::Error>>;
 
-  /// Builds the key of `index` for `row`.
+  /// Builds the full key and value entry of `index` for `row`.
   ///
   /// `None` means a partial-index predicate excludes the row.
-  fn index_key(
+  fn index_entry(
     &mut self,
     index: &IndexMeta,
     row: &RowImage,
-  ) -> Result<Option<Vec<u8>>, Self::Error>;
+  ) -> impl Future<Output = Result<Option<IndexEntry>, Self::Error>>;
 
   /// Returns the partition `row` belongs to when routing changed.
   fn route_partition(
     &mut self,
     meta: &TableMeta,
     row: &RowImage,
-  ) -> Result<Option<TableId>, Self::Error>;
+  ) -> impl Future<Output = Result<Option<TableId>, Self::Error>>;
 }

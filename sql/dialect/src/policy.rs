@@ -61,9 +61,24 @@ pub enum DivByZeroMode {
 /// Arithmetic overflow handling for integer/decimal expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowMode {
-  /// Raise numeric-out-of-range error (PostgreSQL / Oracle).
+  /// Raise numeric-out-of-range error (PostgreSQL, Oracle and MariaDB).
+  ///
+  /// MariaDB raises `ER_DATA_OUT_OF_RANGE` (`1690`, SQLSTATE `22003`) for every
+  /// overflowing expression; saturation only applies to column-store coercion.
   Error,
-  /// Wrap/saturate or emit warning depending on `sql_mode` (MariaDB).
+  /// Saturate and emit a warning instead of failing the statement.
+  SaturateWarning,
+}
+
+/// Overflow handling when a value is stored into a column with a narrower type.
+///
+/// MariaDB non-strict `sql_mode` clamps the stored value and emits a warning,
+/// while expression evaluation itself always raises `ER_DATA_OUT_OF_RANGE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmlCoercion {
+  /// Reject the assignment with an out-of-range diagnostic.
+  Error,
+  /// Clamp the stored value and emit a warning.
   SaturateWarning,
 }
 

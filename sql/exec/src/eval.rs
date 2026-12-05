@@ -16,7 +16,7 @@ use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
 use anydb_plugin_spi::{
   PluginCallCtx, PluginFuncDef, PluginRegistry, PluginSqlResult, Result as PluginResult, plugin_err,
 };
-use anydb_sql_dialect::{NoopSysViewProvider, SqlDialect, SysViewProviderSpi};
+use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use bigdecimal::BigDecimal;
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
@@ -57,7 +57,25 @@ pub trait SysViewHostSpi: SysViewProviderSpi {
   }
 }
 
-impl SysViewHostSpi for NoopSysViewProvider {
+/// Default provider used when the statement needs no linked system catalog.
+///
+/// Every context-free classification is negative and every session-bound
+/// lookup reports the missing context, so an unsupported relation yields a
+/// regular undefined-relation diagnostic instead of a silent empty scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NoSysViewProvider;
+
+impl SysViewProviderSpi for NoSysViewProvider {
+  fn is_billing_view(_oid: u32) -> bool {
+    false
+  }
+
+  fn is_system_relation(_schema: &str, _name: &str) -> bool {
+    false
+  }
+}
+
+impl SysViewHostSpi for NoSysViewProvider {
   fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     Err(Error::Invalid(
       "session context is missing for system function",
@@ -79,7 +97,7 @@ impl SysViewHostSpi for NoopSysViewProvider {
 
 /// Evaluation environment: dialect policy, statement time, optional host and
 /// the session effect collector bound to the running statement.
-pub struct EvalEnv<'a, P: SysViewHostSpi = NoopSysViewProvider> {
+pub struct EvalEnv<'a, P: SysViewHostSpi = NoSysViewProvider> {
   /// Linked system-view host, when the statement needs one.
   pub host: Option<&'a SysEvalHost<P>>,
   /// Dialect expression policy.
@@ -100,7 +118,7 @@ impl<P: SysViewHostSpi> Copy for EvalEnv<'_, P> {}
 
 /// Runtime slot values plus the evaluation environment.
 #[derive(Clone, Copy)]
-pub struct EvalInput<'a, P: SysViewHostSpi = NoopSysViewProvider> {
+pub struct EvalInput<'a, P: SysViewHostSpi = NoSysViewProvider> {
   /// Bound parameters, lanes and shared subquery state.
   pub slot: &'a SlotValue,
   /// Dialect policy and optional system-view host.
@@ -170,7 +188,7 @@ pub type PluginGucSyncFn = Rc<dyn Fn(&str, &str)>;
 
 /// System-view provider plus plugin services used by one statement.
 #[derive(Clone)]
-pub struct SysEvalHost<P: SysViewProviderSpi = NoopSysViewProvider> {
+pub struct SysEvalHost<P: SysViewProviderSpi = NoSysViewProvider> {
   /// Dialect provider carrying the session and catalog snapshot.
   pub provider: P,
   /// Optional per-core extension function/GUC registry.
@@ -799,7 +817,7 @@ pub fn eval_expr_with<'a>(
     row,
     slot,
     scratch,
-    EvalEnv::<NoopSysViewProvider>::pg(),
+    EvalEnv::<NoSysViewProvider>::pg(),
   )
 }
 
@@ -836,7 +854,7 @@ pub fn eval_expr_with_cols<'a>(
     row,
     col_li,
     scratch,
-    EvalInput::new(slot, EvalEnv::<NoopSysViewProvider>::pg()),
+    EvalInput::new(slot, EvalEnv::<NoSysViewProvider>::pg()),
   )
 }
 
@@ -873,7 +891,7 @@ pub fn eval_expr_with_offset<'a>(
     row,
     col_offset,
     scratch,
-    EvalInput::new(slot, EvalEnv::<NoopSysViewProvider>::pg()),
+    EvalInput::new(slot, EvalEnv::<NoSysViewProvider>::pg()),
   )
 }
 
@@ -1360,7 +1378,7 @@ pub fn eval_expr_offset<'a>(
     row,
     col_offset,
     slot,
-    EvalEnv::<NoopSysViewProvider>::pg(),
+    EvalEnv::<NoSysViewProvider>::pg(),
   )
 }
 
@@ -1405,7 +1423,7 @@ pub fn eval_bool(
   row: &[OwnedDatum],
   slot: &SlotValue,
 ) -> Result<Option<bool>> {
-  eval_bool_env(plan, expr, row, slot, EvalEnv::<NoopSysViewProvider>::pg())
+  eval_bool_env(plan, expr, row, slot, EvalEnv::<NoSysViewProvider>::pg())
 }
 
 /// Evaluates one expression to a boolean under `env`.

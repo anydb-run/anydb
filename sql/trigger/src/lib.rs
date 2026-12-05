@@ -35,15 +35,14 @@ mod stack;
 pub use command::{CommandId, CommandScope, CommandTracker, visible_to};
 pub use error::{
   EngineError, Error, HostFailure, SQLSTATE_CHECK_VIOLATION, SQLSTATE_DUPLICATE_COLUMN,
-  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_NOT_NULL_VIOLATION,
-  SQLSTATE_STACK_DEPTH,
+  SQLSTATE_NOT_NULL_VIOLATION, SQLSTATE_STACK_DEPTH,
 };
 pub use host::TriggerHost;
 pub use meta::{
   Enable, Event, EventSet, Level, PHASE_CNT, ReplRole, Timing, TransitionName, TriggerMask,
-  TriggerMeta, TriggerSet,
+  TriggerMeta, TriggerOrder, TriggerSet,
 };
-pub use row::{Action, IndexMutation, RowAction, RowImage, changed_col_li};
+pub use row::{Action, IndexEntry, IndexMutation, RowAction, RowImage, changed_col_li};
 pub use runner::TriggerRunner;
 pub use spill::{
   DEFAULT_WORK_MEM, SpillHandle, TransitionBuffer, TransitionCapture, TransitionIter,

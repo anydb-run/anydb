@@ -683,7 +683,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
   };
   use anydb_expr::{ExprNode, FuncId};
   use anydb_plan::{ExprTy, PlanIr};
-  use anydb_sql_dialect::{PgDialect, SysViewLookup, SysViewProviderSpi};
+  use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
   use hio::{
     Either, select,
     sync::{AbortSource, Notify},
@@ -697,27 +697,11 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
   }
 
   impl SysViewProviderSpi for MockAdvisoryHost {
-    type Value = String;
-    type Scan = ();
-    type Row = Vec<String>;
-
     fn is_billing_view(_oid: u32) -> bool {
       false
     }
     fn is_system_relation(_schema: &str, _name: &str) -> bool {
       false
-    }
-    fn scan_relation(_lookup: &SysViewLookup) -> Option<Self::Scan> {
-      None
-    }
-    fn eval_builtin(_name: &str, _arg_li: &[Self::Value]) -> Option<Self::Value> {
-      None
-    }
-    fn resolve_regclass(_text: &str) -> Option<u32> {
-      None
-    }
-    fn get_setting(_name: &str) -> Option<String> {
-      None
     }
   }
 

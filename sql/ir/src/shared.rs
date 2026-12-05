@@ -47,37 +47,13 @@ pub enum NullOrder {
   Last,
 }
 
-/// Row-locking strength.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LockStrength {
-  /// `FOR UPDATE`.
-  Update,
-  /// `FOR NO KEY UPDATE`.
-  NoKeyUpdate,
-  /// `FOR SHARE`.
-  Share,
-  /// `FOR KEY SHARE`.
-  KeyShare,
-}
-
-/// Row-locking wait policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum LockWait {
-  /// Block until the lock is available.
-  #[default]
-  Block,
-  /// `NOWAIT`.
-  NoWait,
-  /// `SKIP LOCKED`.
-  SkipLocked,
-}
-
 /// Window frame unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FrameUnit {
   /// `ROWS`.
   Rows,
   /// `RANGE`.
+  #[default]
   Range,
   /// `GROUPS`.
   Groups,

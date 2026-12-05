@@ -252,6 +252,7 @@ fn statement_trigger_fires_once_per_timing() -> TestResult {
       engine
         .tier2
         .fire_statement(table_id, &meta, TriggerEvent::Insert, TriggerTiming::Before)
+        .await
         .expect("before phase"),
       1
     );
@@ -259,6 +260,7 @@ fn statement_trigger_fires_once_per_timing() -> TestResult {
       engine
         .tier2
         .fire_statement(table_id, &meta, TriggerEvent::Insert, TriggerTiming::After)
+        .await
         .expect("after phase"),
       1
     );

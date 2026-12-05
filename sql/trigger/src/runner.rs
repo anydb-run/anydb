@@ -3,9 +3,10 @@
 //! One runner instance drives one DML statement. The executor calls
 //! [`TriggerRunner::fire_statement`] before and after the scan, and
 //! [`TriggerRunner::before_row`] / [`TriggerRunner::after_row`] around every
-//! affected tuple. `BEFORE` row triggers run in `tgname` order; a row rewrite
-//! then passes the generated-column, constraint, index and routing checks
-//! before the statement is allowed to write it.
+//! affected tuple. `BEFORE` row triggers run in firing order; a row rewrite
+//! then passes routing, generated-column, constraint and index checks before
+//! the statement is allowed to write it. Every host call is `!Send` RPITIT, so
+//! TiKV I/O stays on the owning reactor.
 
 use core::marker::PhantomData;
 
@@ -67,11 +68,8 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     self.role
   }
 
-  /// Fires `BEFORE` or `AFTER` statement triggers in `tgname` order.
-  ///
-  /// `capture` must be present when any firing trigger declares
-  /// `REFERENCING`; otherwise the engine reports a missing capture.
-  pub fn fire_statement(
+  /// Fires `BEFORE` or `AFTER` statement triggers in firing order.
+  pub async fn fire_statement(
     &mut self,
     timing: Timing,
     event: Event,
@@ -81,7 +79,6 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     if !self.set.mask().has(timing, Level::Statement, event) {
       return Ok(());
     }
-    let mut capture = capture;
     for &idx in self.set.phase(timing, Level::Statement, event) {
       let Some(trigger) = self.set.trigger(idx) else {
         continue;
@@ -90,7 +87,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         continue;
       }
       if let Some(expr) = &trigger.when_expr
-        && !self.host.eval_when(expr, None, None)?
+        && !self.host.eval_when(expr, None, None).await?
       {
         continue;
       }
@@ -111,32 +108,24 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
           return Err(EngineError::TransitionMissing.into());
         }
       }
-      let mut transition = match capture.as_deref_mut() {
+      let mut transition = match capture.as_deref() {
         Some(capture) if trigger.transition.has_any() => {
-          Some(capture.view(&mut *self.spill, &trigger.transition))
+          Some(capture.view(&*self.spill, &trigger.transition))
         }
         _ => None,
       };
       let _token = self.stack.enter()?;
       self
         .host
-        .invoke_statement(trigger, event, transition.as_mut())?;
+        .invoke_statement(trigger, event, transition.as_mut())
+        .await?;
     }
     Ok(())
   }
 
   /// Fires `BEFORE INSERT` / `BEFORE UPDATE` row triggers and revalidates the
   /// possibly rewritten `NEW` row.
-  ///
-  /// `target_col_li` is the `SET` target list of an `UPDATE`, the only input
-  /// `UPDATE OF` triggers match against; a `BEFORE` rewrite never adds columns
-  /// to it. The executor calls this only when [`crate::TriggerMask::has`]
-  /// reports a `BEFORE ROW` trigger for the event. Once called, the returned
-  /// [`RowAction`] is authoritative: `index_li` and `route` already include
-  /// the work the trigger chain implied, even when role filtering skipped
-  /// every trigger. `RowAction::changed_col_li` is the maintenance set (target
-  /// plus actual rewrites), not the `UPDATE OF` input.
-  pub fn before_row(
+  pub async fn before_row(
     &mut self,
     event: Event,
     old: Option<&RowImage>,
@@ -148,7 +137,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     if let Some(old) = old {
       old.check_shape(self.meta)?;
     }
-    let Some(mut row) = self.fire_before_row(event, old, new, target_col_li)? else {
+    let Some(mut row) = self.fire_before_row(event, old, new, target_col_li).await? else {
       debug!(
         target: "anydb_trigger",
         "BEFORE {event} row trigger suppressed the row"
@@ -156,13 +145,21 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       return Ok(RowAction::skip());
     };
     let mut changed = target_col_li.to_vec();
-    let index_li = self.revalidate(old, &mut row, &mut changed)?;
-    let route = self.host.route_partition(self.meta, &row)?;
+    // Routing runs before index maintenance so a cross-partition move emits
+    // deletes against the source partition only.
+    let route = self.host.route_partition(self.meta, &row).await?;
+    let cross_partition = match (old, route) {
+      (Some(old), Some(route)) => self.host.route_partition(self.meta, old).await? != Some(route),
+      _ => false,
+    };
+    let index_li = self
+      .revalidate(old, &mut row, &mut changed, cross_partition)
+      .await?;
     Ok(RowAction::proceed(row, changed, index_li, route))
   }
 
   /// Fires `BEFORE DELETE` row triggers; `Action::Skip` drops the tuple.
-  pub fn before_delete(&mut self, old: &RowImage) -> Result<Action, Error<H::Error>> {
+  pub async fn before_delete(&mut self, old: &RowImage) -> Result<Action, Error<H::Error>> {
     old.check_shape(self.meta)?;
     if !self
       .set
@@ -179,14 +176,15 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         continue;
       }
       if let Some(expr) = &trigger.when_expr
-        && !self.host.eval_when(expr, Some(old), None)?
+        && !self.host.eval_when(expr, Some(old), None).await?
       {
         continue;
       }
       let _token = self.stack.enter()?;
       if self
         .host
-        .invoke_row(trigger, Event::Delete, Some(old), None)?
+        .invoke_row(trigger, Event::Delete, Some(old), None)
+        .await?
         .is_none()
       {
         debug!(
@@ -201,13 +199,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
   }
 
   /// Fires `AFTER` row triggers. Return values are ignored, as in PostgreSQL.
-  ///
-  /// The executor queues row events and calls this at statement end, in row
-  /// order, after all tuples changed and before `AFTER STATEMENT` triggers.
-  /// `target_col_li` must be the `SET` target list, never the maintenance list
-  /// returned in [`RowAction::changed_col_li`]; PostgreSQL's `UPDATE OF`
-  /// matches only columns named by the statement.
-  pub fn after_row(
+  pub async fn after_row(
     &mut self,
     event: Event,
     old: Option<&RowImage>,
@@ -225,7 +217,6 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     if !self.set.mask().has(Timing::After, Level::Row, event) {
       return Ok(());
     }
-    let mut capture = capture;
     for &idx in self.set.phase(Timing::After, Level::Row, event) {
       let Some(trigger) = self.set.trigger(idx) else {
         continue;
@@ -234,7 +225,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         continue;
       }
       if let Some(expr) = &trigger.when_expr
-        && !self.host.eval_when(expr, old, new)?
+        && !self.host.eval_when(expr, old, new).await?
       {
         continue;
       }
@@ -252,32 +243,27 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
               .is_none_or(|_| capture.new.is_some())
         });
         let Some(mut table) = capture
-          .as_deref_mut()
+          .as_deref()
           .filter(|_| registered)
-          .map(|capture| capture.view(&mut *self.spill, &trigger.transition))
+          .map(|capture| capture.view(&*self.spill, &trigger.transition))
         else {
           return Err(EngineError::TransitionMissing.into());
         };
         let _token = self.stack.enter()?;
         let _ = self
           .host
-          .invoke_row_with_transition(trigger, event, old, new, &mut table)?;
+          .invoke_row_with_transition(trigger, event, old, new, &mut table)
+          .await?;
         continue;
       }
       let _token = self.stack.enter()?;
-      let _ = self.host.invoke_row(trigger, event, old, new)?;
+      let _ = self.host.invoke_row(trigger, event, old, new).await?;
     }
     Ok(())
   }
 
   /// Fires `INSTEAD OF` row triggers on a view.
-  ///
-  /// The chain behaves like a `BEFORE` row chain: a `NULL` result suppresses
-  /// the row and stops dispatch, while a rewritten `INSERT` or `UPDATE` row is
-  /// handed to the next trigger and returned to the caller so `RETURNING`
-  /// observes it. `DELETE` has no row to rewrite and reports
-  /// [`Action::Continue`].
-  pub fn instead_of_row(
+  pub async fn instead_of_row(
     &mut self,
     event: Event,
     old: Option<&RowImage>,
@@ -308,7 +294,8 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         );
         match self
           .host
-          .invoke_row(trigger, event, old, new_row.as_ref())?
+          .invoke_row(trigger, event, old, new_row.as_ref())
+          .await?
         {
           Some(rewritten) if matches!(event, Event::Insert | Event::Update) => {
             rewritten.check_shape(self.meta)?;
@@ -333,19 +320,17 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
   }
 
   /// Adds the old/new images of one processed row to the transition capture.
-  ///
-  /// Takes ownership so the batch path does not clone every tuple.
-  pub fn capture_row(
+  pub async fn capture_row(
     &mut self,
     capture: &mut TransitionCapture,
     old: Option<RowImage>,
     new: Option<RowImage>,
   ) -> Result<(), Error<H::Error>> {
     if let Some(row) = old {
-      capture.push_old(&mut *self.spill, row)?;
+      capture.push_old(&mut *self.spill, row).await?;
     }
     if let Some(row) = new {
-      capture.push_new(&mut *self.spill, row)?;
+      capture.push_new(&mut *self.spill, row).await?;
     }
     Ok(())
   }
@@ -357,7 +342,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
   }
 
   /// Runs the `BEFORE` row chain; `None` means a trigger returned `NULL`.
-  fn fire_before_row(
+  async fn fire_before_row(
     &mut self,
     event: Event,
     old: Option<&RowImage>,
@@ -375,12 +360,16 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         continue;
       }
       if let Some(expr) = &trigger.when_expr
-        && !self.host.eval_when(expr, old, Some(&new))?
+        && !self.host.eval_when(expr, old, Some(&new)).await?
       {
         continue;
       }
       let _token = self.stack.enter()?;
-      match self.host.invoke_row(trigger, event, old, Some(&new))? {
+      match self
+        .host
+        .invoke_row(trigger, event, old, Some(&new))
+        .await?
+      {
         Some(rewritten) => {
           rewritten.check_shape(self.meta)?;
           new = rewritten;
@@ -391,17 +380,18 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     Ok(Some(new))
   }
 
-  /// Recomputes generated columns, checks constraints, rebuilds index keys and
-  /// reports a partition move for a rewritten row.
-  fn revalidate(
+  /// Recomputes generated columns, checks constraints and rebuilds index
+  /// entries for a rewritten row.
+  async fn revalidate(
     &mut self,
     old: Option<&RowImage>,
     new: &mut RowImage,
     changed: &mut Vec<ColId>,
+    cross_partition: bool,
   ) -> Result<Vec<IndexMutation>, Error<H::Error>> {
     let meta = self.meta;
     if needs_generated(meta) {
-      self.host.recompute_generated(meta, new)?;
+      self.host.recompute_generated(meta, new).await?;
     }
     if let Some(old) = old {
       for col_id in changed_col_li(meta, old, new) {
@@ -410,7 +400,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         }
       }
     }
-    check_not_null(meta, new)?;
+    check_not_null::<D>(meta, new)?;
     for constraint in &meta.constraint_li {
       if !constraint.conenforced {
         continue;
@@ -418,14 +408,17 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       match constraint.kind {
         ConstraintKind::Check => {
           if let Some(expr_raw) = &constraint.expr_raw
-            && !self.host.check_expr(expr_raw, new)?
+            && !self.host.check_expr(expr_raw, new).await?
           {
             return Err(EngineError::CheckViolation(constraint.name.clone()).into());
           }
         }
         ConstraintKind::NotNull => {
           for &col_id in &constraint.col_li {
-            if new.get(meta, col_id).is_some_and(OwnedDatum::is_null) {
+            if new
+              .get(meta, col_id)
+              .is_none_or(|value| is_null::<D>(value))
+            {
               let name = column_name(meta, col_id).unwrap_or(constraint.name.as_str());
               return Err(EngineError::NotNullViolation(name.into()).into());
             }
@@ -438,6 +431,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         | ConstraintKind::Exclusion => {}
       }
     }
+    let pk_changed = primary_key_changed(meta, changed);
     let mut index_li = Vec::new();
     for index in &meta.index_li {
       match index.state {
@@ -446,15 +440,14 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
           let Some(old_row) = old else {
             continue;
           };
-          if !index_depends(index, changed) {
+          if !index_depends(index, changed, pk_changed) {
             continue;
           }
-          let old_key = self.host.index_key(index, old_row)?;
-          if old_key.is_some() {
+          if let Some(old) = self.host.index_entry(index, old_row).await? {
             index_li.push(IndexMutation {
               index_id: index.index_id,
-              old_key,
-              new_key: None,
+              old: Some(old),
+              new: None,
             });
           }
           continue;
@@ -463,26 +456,35 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       }
       match old {
         None => {
-          let new_key = self.host.index_key(index, new)?;
-          if new_key.is_some() {
+          if let Some(new) = self.host.index_entry(index, new).await? {
             index_li.push(IndexMutation {
               index_id: index.index_id,
-              old_key: None,
-              new_key,
+              old: None,
+              new: Some(new),
             });
           }
         }
         Some(old_row) => {
-          if !index_depends(index, changed) {
+          if !index_depends(index, changed, pk_changed) {
             continue;
           }
-          let old_key = self.host.index_key(index, old_row)?;
-          let new_key = self.host.index_key(index, new)?;
-          if old_key != new_key {
+          let old_entry = self.host.index_entry(index, old_row).await?;
+          if cross_partition {
+            if let Some(old) = old_entry {
+              index_li.push(IndexMutation {
+                index_id: index.index_id,
+                old: Some(old),
+                new: None,
+              });
+            }
+            continue;
+          }
+          let new_entry = self.host.index_entry(index, new).await?;
+          if old_entry != new_entry {
             index_li.push(IndexMutation {
               index_id: index.index_id,
-              old_key,
-              new_key,
+              old: old_entry,
+              new: new_entry,
             });
           }
         }
@@ -492,10 +494,16 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
   }
 }
 
+/// Whether `value` is SQL `NULL`, including Oracle's empty-string equivalence.
+fn is_null<D: SqlDialect>(value: &OwnedDatum) -> bool {
+  match value {
+    OwnedDatum::Null => true,
+    OwnedDatum::Text(text) => D::is_empty_str_null(text.as_str()),
+    _ => false,
+  }
+}
+
 /// Validates that the row images match the shape implied by `event`.
-///
-/// `INSERT` carries only `NEW`, `UPDATE` carries both images, and `DELETE`
-/// carries only `OLD`. Any other event has no row-level firing at all.
 fn check_row_presence(
   event: Event,
   old: Option<&RowImage>,
@@ -517,12 +525,16 @@ fn check_row_presence(
 }
 
 /// Checks first-class column `NOT NULL` flags.
-fn check_not_null(meta: &TableMeta, new: &RowImage) -> Result<(), EngineError> {
+fn check_not_null<D: SqlDialect>(meta: &TableMeta, new: &RowImage) -> Result<(), EngineError> {
   for (ordinal, column) in meta.column_li.iter().enumerate() {
     if column.dropped || !column.not_null {
       continue;
     }
-    if new.val_li.get(ordinal).is_none_or(|value| value.is_null()) {
+    if new
+      .val_li
+      .get(ordinal)
+      .is_none_or(|value| is_null::<D>(value))
+    {
       return Err(EngineError::NotNullViolation(column.name.clone()));
     }
   }
@@ -538,11 +550,24 @@ fn column_name(meta: &TableMeta, col_id: ColId) -> Option<&str> {
     .map(|column| column.name.as_str())
 }
 
-/// Whether an index key can change when `changed_col_li` changes.
+/// Whether any primary-key or handle column changed.
+fn primary_key_changed(meta: &TableMeta, changed_col_li: &[ColId]) -> bool {
+  meta.constraint_li.iter().any(|constraint| {
+    matches!(constraint.kind, ConstraintKind::PrimaryKey)
+      && constraint
+        .col_li
+        .iter()
+        .any(|col_id| changed_col_li.contains(col_id))
+  })
+}
+
+/// Whether a secondary index can change when `changed_col_li` changes.
 ///
-/// Expression and partial indexes are treated as depending on every column,
-/// because their serialized expressions are opaque here.
-fn index_depends(index: &IndexMeta, changed_col_li: &[ColId]) -> bool {
+/// A primary-key or handle rewrite affects every non-absent secondary index.
+fn index_depends(index: &IndexMeta, changed_col_li: &[ColId], pk_changed: bool) -> bool {
+  if pk_changed {
+    return true;
+  }
   if index.expr_raw.is_some() || index.pred_raw.is_some() {
     return !changed_col_li.is_empty();
   }

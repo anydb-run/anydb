@@ -6,15 +6,15 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
-  TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, IndexId, LockStrength, LockWait, OwnedDatum, RoleId, SchemaId, ScopeId,
+  SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta, obj_key};
 use anydb_index::Handle;
 use anydb_kv::{CdcPollReq, CdcSource, MockCluster, MockTxn, ReadMode, TxnCfg, TxnMode};
 use anydb_store::{
-  Error, IsolationLevel, LockStrength, LockWaitPolicy, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag,
-  decode_row, decode_row_projected, encode_row, parse_prepared_row,
+  Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, decode_row,
+  decode_row_projected, encode_row, parse_prepared_row,
 };
 use anydb_tuple::{
   Error as TupleError, RowChecksumSpec, RowColumn, RowV2, encode_row as encode_row_v2,
@@ -384,20 +384,12 @@ fn savepoint_rolls_back_only_new_lock_and_write() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     txn
-      .lock_key_li(
-        &[b"row-a".to_vec()],
-        LockStrength::Update,
-        LockWaitPolicy::Wait,
-      )
+      .lock_key_li(&[b"row-a".to_vec()], LockStrength::Update, LockWait::Block)
       .await?;
     assert_eq!(txn.first_locked_depth(b"row-a"), Some(0));
     txn.savepoint("s1")?;
     txn
-      .lock_key_li(
-        &[b"row-b".to_vec()],
-        LockStrength::Update,
-        LockWaitPolicy::Wait,
-      )
+      .lock_key_li(&[b"row-b".to_vec()], LockStrength::Update, LockWait::Block)
       .await?;
     assert_eq!(txn.first_locked_depth(b"row-b"), Some(1));
     txn.put(b"row-a", b"a-new")?;
@@ -437,11 +429,7 @@ fn release_savepoint_merges_lock_into_parent_depth() -> TestResult {
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     txn.savepoint("s1")?;
     txn
-      .lock_key_li(
-        &[b"row-c".to_vec()],
-        LockStrength::Update,
-        LockWaitPolicy::Wait,
-      )
+      .lock_key_li(&[b"row-c".to_vec()], LockStrength::Update, LockWait::Block)
       .await?;
     assert_eq!(txn.first_locked_depth(b"row-c"), Some(1));
     txn.release_savepoint("s1")?;
@@ -482,20 +470,12 @@ fn nowait_skip_locked_and_for_share_upgrade() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let mut holder = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     holder
-      .lock_key_li(
-        &[b"row-1".to_vec()],
-        LockStrength::Update,
-        LockWaitPolicy::Wait,
-      )
+      .lock_key_li(&[b"row-1".to_vec()], LockStrength::Update, LockWait::Block)
       .await?;
 
     let mut waiter = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let err = waiter
-      .lock_key_li(
-        &[b"row-1".to_vec()],
-        LockStrength::Update,
-        LockWaitPolicy::NoWait,
-      )
+      .lock_key_li(&[b"row-1".to_vec()], LockStrength::Update, LockWait::NoWait)
       .await
       .err()
       .ok_or("expected a lock error")?;
@@ -507,7 +487,7 @@ fn nowait_skip_locked_and_for_share_upgrade() -> TestResult {
       .lock_key_li(
         &[b"row-1".to_vec(), b"row-2".to_vec()],
         LockStrength::Update,
-        LockWaitPolicy::SkipLocked,
+        LockWait::SkipLocked,
       )
       .await?;
     assert_eq!(acquired, vec![b"row-2".to_vec()]);
@@ -521,11 +501,7 @@ fn nowait_skip_locked_and_for_share_upgrade() -> TestResult {
 
     let mut sharer = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let acquired = sharer
-      .lock_key_li(
-        &[b"row-3".to_vec()],
-        LockStrength::Share,
-        LockWaitPolicy::Wait,
-      )
+      .lock_key_li(&[b"row-3".to_vec()], LockStrength::Share, LockWait::Block)
       .await?;
     assert_eq!(acquired, vec![b"row-3".to_vec()]);
     assert_eq!(sharer.first_locked_depth(b"row-3"), Some(0));
@@ -670,11 +646,7 @@ fn txn_source_marks_replication_and_pipelined_flush_blocks_savepoint() -> TestRe
     let cfg = SqlTxnCfg::new().pessimistic();
     let mut locked = begin(&cluster, cfg).await?;
     locked
-      .lock_key_li(
-        &[b"k0".to_vec()],
-        LockStrength::Update,
-        LockWaitPolicy::Wait,
-      )
+      .lock_key_li(&[b"k0".to_vec()], LockStrength::Update, LockWait::Block)
       .await?;
     locked.put(b"k1", b"x")?;
     let err = locked.flush_chunk().await.err().ok_or("expected")?;
