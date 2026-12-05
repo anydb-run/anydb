@@ -1,7 +1,7 @@
 //! TiKV `MyDecimal` wire vectors and PostgreSQL `numeric` key ordering.
 
 use anydb_base::SqlDecimal;
-use anydb_tuple::{DecimalRef, decode_decimal, decode_numeric, encode_decimal, encode_numeric_key};
+use anydb_tuple::{decode_numeric, encode_decimal, encode_numeric_key};
 
 type TestResult = Result<(), anydb_tuple::Error>;
 
@@ -19,10 +19,25 @@ fn my_decimal_layout_matches_tikv() -> TestResult {
     let mut raw = Vec::new();
     encode_decimal(text.as_bytes(), &mut raw)?;
     assert_eq!(raw, expected, "{text}");
-    let mut decoded = Vec::new();
-    decode_decimal(&raw, &mut decoded)?;
-    assert_eq!(decoded, text.as_bytes(), "{text}");
+    let expected_value: SqlDecimal = text.parse().unwrap();
+    assert_eq!(decode_numeric(&raw)?, expected_value, "{text}");
   }
+  Ok(())
+}
+
+#[test]
+fn negative_zero_uses_the_positive_mask() -> TestResult {
+  let case_li: [(&str, &[u8]); 2] = [("-0", &[1, 0, 0x80]), ("-0.00", &[2, 2, 0x80])];
+  for (text, expected) in case_li {
+    let mut raw = Vec::new();
+    encode_decimal(text.as_bytes(), &mut raw)?;
+    assert_eq!(raw, expected, "{text}");
+  }
+  let negative_zero: SqlDecimal = "-0.00".parse().unwrap();
+  assert_eq!(
+    encode_numeric_key(&negative_zero),
+    encode_numeric_key(&SqlDecimal::small(0, 0))
+  );
   Ok(())
 }
 
@@ -38,11 +53,8 @@ fn my_decimal_negative_word_sign_extend() -> TestResult {
     let mut raw = Vec::new();
     encode_decimal(text.as_bytes(), &mut raw)?;
     let expected: SqlDecimal = text.parse().unwrap();
+    assert!(expected.is_negative(), "{text}");
     assert_eq!(decode_numeric(&raw)?, expected, "{text}");
-    let decimal = DecimalRef::new(&raw)?;
-    assert!(decimal.is_negative());
-    let (coef, scale) = decimal.small_coefficient().unwrap();
-    assert_eq!(SqlDecimal::small(coef, scale), expected, "{text}");
   }
   Ok(())
 }
@@ -59,12 +71,33 @@ fn my_decimal_rejects_out_of_range_text() {
 }
 
 #[test]
-fn decimal_ref_requires_the_exact_payload() -> TestResult {
+fn decimal_payload_requires_the_exact_length() -> TestResult {
   let mut raw = Vec::new();
   encode_decimal(b"12.3", &mut raw)?;
-  assert!(DecimalRef::new(&raw).is_ok());
+  assert!(decode_numeric(&raw).is_ok());
   raw.push(0);
-  assert!(DecimalRef::new(&raw).is_err());
+  assert!(decode_numeric(&raw).is_err());
+  Ok(())
+}
+
+#[test]
+fn leading_integer_group_rejects_a_hidden_digit() {
+  // precision=2, fraction=0 holds one two-digit word; 100 does not fit and must
+  // be rejected instead of silently dropping its leading digit.
+  assert!(decode_numeric(&[2, 0, 0xE4]).is_err());
+}
+
+#[test]
+fn decimal_rejects_a_tenth_word() -> TestResult {
+  let too_wide = format!("{}.5", "1".repeat(73));
+  let mut raw = Vec::new();
+  assert!(encode_decimal(too_wide.as_bytes(), &mut raw).is_err());
+  assert!(raw.is_empty());
+
+  let widest = "1".repeat(81);
+  assert!(encode_decimal(widest.as_bytes(), &mut raw).is_ok());
+
+  assert!(decode_numeric(&[74, 1]).is_err());
   Ok(())
 }
 
@@ -72,10 +105,26 @@ fn decimal_ref_requires_the_exact_payload() -> TestResult {
 fn numeric_key_orders_and_normalizes() {
   let key = |text: &str| encode_numeric_key(&text.parse::<SqlDecimal>().unwrap());
   assert_eq!(key("1.5"), key("1.50"));
+  assert_eq!(key("-1.5"), key("-1.50"));
   assert_eq!(key("0"), key("-0"));
   assert!(key("-2") < key("-1"));
   assert!(key("-1") < key("0"));
   assert!(key("0") < key("1"));
   assert!(key("1.5") < key("1.51"));
   assert!(key("9") < key("10"));
+  assert_eq!(
+    encode_numeric_key(&SqlDecimal::small(150, 2)),
+    encode_numeric_key(&SqlDecimal::small(15, 1))
+  );
+  assert!(
+    encode_numeric_key(&SqlDecimal::small(-15, 1)) < encode_numeric_key(&SqlDecimal::small(15, 1))
+  );
+}
+
+#[test]
+fn numeric_key_handles_i128_edges() {
+  let min = encode_numeric_key(&SqlDecimal::small(i128::MIN, 0));
+  let max = encode_numeric_key(&SqlDecimal::small(i128::MAX, 0));
+  assert!(min < max);
+  assert!(min[0] < max[0]);
 }

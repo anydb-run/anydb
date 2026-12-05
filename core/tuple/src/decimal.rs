@@ -20,20 +20,24 @@ use crate::{
 };
 
 /// Largest precision the TiKV nine-word buffer can represent.
-pub const DECIMAL_MAX_PRECISION: u8 = 81;
+const DECIMAL_MAX_PRECISION: u8 = 81;
 /// Largest fractional digit count a MySQL `DECIMAL` column accepts.
-pub const DECIMAL_MAX_FRACTION: u8 = 30;
+const DECIMAL_MAX_FRACTION: u8 = 30;
 /// Width of the `precision | fraction` header.
-pub const DECIMAL_HEAD_LEN: usize = 2;
+const DECIMAL_HEAD_LEN: usize = 2;
 /// Decimal digits stored in one word.
-pub const DIGITS_PER_WORD: usize = 9;
+const DIGITS_PER_WORD: usize = 9;
+/// Words in the fixed TiKV decimal buffer.
+const WORD_BUF_LEN: usize = 9;
 /// Width of one word.
-pub const WORD_SIZE: usize = 4;
+const WORD_SIZE: usize = 4;
 /// Largest value one full word can carry.
-pub const WORD_MAX: u32 = 999_999_999;
+const WORD_MAX: u32 = 999_999_999;
+/// Stack buffer large enough for one unsigned 128-bit coefficient.
+const I128_DIGIT_LEN: usize = 40;
 
 /// Bytes needed for `0..=9` leading digits.
-const DIG_2_BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+const DIG_TO_BYTE: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
 /// Powers of ten used by the word validators.
 const TEN_POW: [u32; 10] = [
   1,
@@ -49,8 +53,8 @@ const TEN_POW: [u32; 10] = [
 ];
 
 /// A validated borrowed `MyDecimal` payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecimalRef<'a> {
+#[derive(Debug, Clone, Copy)]
+struct DecimalRef<'a> {
   raw: &'a [u8],
   precision: u8,
   fraction: u8,
@@ -58,7 +62,7 @@ pub struct DecimalRef<'a> {
 
 impl<'a> DecimalRef<'a> {
   /// Validates one complete `MyDecimal` payload.
-  pub fn new(raw: &'a [u8]) -> Result<Self> {
+  fn new(raw: &'a [u8]) -> Result<Self> {
     let (precision, fraction, len) = header(raw)?;
     if len != raw.len() {
       return Err(Error::Decimal);
@@ -70,23 +74,6 @@ impl<'a> DecimalRef<'a> {
     })
   }
 
-  /// Total decimal digit count.
-  #[inline]
-  pub const fn precision(&self) -> u8 {
-    self.precision
-  }
-
-  /// Fractional digit count.
-  #[inline]
-  pub const fn fraction(&self) -> u8 {
-    self.fraction
-  }
-
-  /// Whether the payload stores a negative value.
-  pub fn is_negative(&self) -> bool {
-    self.payload()[0] & 0x80 == 0
-  }
-
   /// Borrowed payload after the header.
   #[inline]
   fn payload(&self) -> &'a [u8] {
@@ -94,7 +81,7 @@ impl<'a> DecimalRef<'a> {
   }
 
   /// Writes the canonical plain decimal text without an exponent.
-  pub fn write_text(&self, out: &mut Vec<u8>) -> Result<()> {
+  fn write_text(&self, out: &mut Vec<u8>) -> Result<()> {
     let payload = self.payload();
     let mask = if payload[0] & 0x80 != 0 { 0 } else { u32::MAX };
     let negative = mask != 0;
@@ -108,8 +95,8 @@ impl<'a> DecimalRef<'a> {
     let mut int_buf = [b'0'; DECIMAL_MAX_PRECISION as usize];
     let mut int_len = 0_usize;
     if int_left > 0 {
-      let value = read_word(payload, &mut cursor, DIG_2_BYTES[int_left], &mut first)? ^ mask;
-      if value >= TEN_POW[int_left + 1] {
+      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[int_left], &mut first)? ^ mask;
+      if value >= TEN_POW[int_left] {
         return Err(Error::Decimal);
       }
       push_digit_li(&mut int_buf, &mut int_len, value, int_left)?;
@@ -132,7 +119,7 @@ impl<'a> DecimalRef<'a> {
       push_digit_li(&mut frac_buf, &mut frac_len, value, DIGITS_PER_WORD)?;
     }
     if frac_left > 0 {
-      let value = read_word(payload, &mut cursor, DIG_2_BYTES[frac_left], &mut first)? ^ mask;
+      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[frac_left], &mut first)? ^ mask;
       if value
         .checked_mul(TEN_POW[DIGITS_PER_WORD - frac_left])
         .is_none_or(|scaled| scaled > WORD_MAX)
@@ -170,7 +157,7 @@ impl<'a> DecimalRef<'a> {
   ///
   /// This is the allocation-free path for ordinary values; callers fall back
   /// to [`Self::write_text`] when a value exceeds its precision.
-  pub fn small_coefficient(&self) -> Option<(i128, i16)> {
+  fn small_coefficient(&self) -> Option<(i128, i16)> {
     if self.precision > 38 {
       return None;
     }
@@ -190,8 +177,8 @@ impl<'a> DecimalRef<'a> {
       Some(())
     };
     if int_left > 0 {
-      let value = read_word(payload, &mut cursor, DIG_2_BYTES[int_left], &mut first).ok()? ^ mask;
-      if value >= TEN_POW[int_left + 1] {
+      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[int_left], &mut first).ok()? ^ mask;
+      if value >= TEN_POW[int_left] {
         return None;
       }
       push_group(value, int_left)?;
@@ -211,7 +198,7 @@ impl<'a> DecimalRef<'a> {
       push_group(value, DIGITS_PER_WORD)?;
     }
     if frac_left > 0 {
-      let value = read_word(payload, &mut cursor, DIG_2_BYTES[frac_left], &mut first).ok()? ^ mask;
+      let value = read_word(payload, &mut cursor, DIG_TO_BYTE[frac_left], &mut first).ok()? ^ mask;
       if value
         .checked_mul(TEN_POW[DIGITS_PER_WORD - frac_left])
         .is_none_or(|scaled| scaled > WORD_MAX)
@@ -236,7 +223,7 @@ impl<'a> DecimalRef<'a> {
 /// `.` with ASCII digits. The function validates and sizes the payload before
 /// writing, so a rejected value leaves `out` untouched.
 pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
-  let (negative, body) = match text.split_first() {
+  let (mut negative, body) = match text.split_first() {
     Some((b'-', rest)) => (true, rest),
     _ => (false, text),
   };
@@ -255,6 +242,11 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
     .position(|byte| *byte != b'0')
     .unwrap_or(int_raw.len());
   let int_digit_li = &int_raw[int_start..];
+  // TiKV `write_decimal` clears the sign of a zero magnitude, so `-0` and
+  // `-0.00` carry the positive zero mask and sort with `0`.
+  if int_digit_li.is_empty() && frac.iter().all(|byte| *byte == b'0') {
+    negative = false;
+  }
   let frac_cnt = frac.len();
   let significant = int_digit_li
     .len()
@@ -270,6 +262,9 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
   let precision = precision as u8;
   let fraction = frac_cnt as u8;
   let int_cnt = usize::from(precision - fraction);
+  if int_cnt.div_ceil(DIGITS_PER_WORD) + frac_cnt.div_ceil(DIGITS_PER_WORD) > WORD_BUF_LEN {
+    return Err(Error::Decimal);
+  }
 
   out.push(precision);
   out.push(fraction);
@@ -282,7 +277,7 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
     } else {
       &int_digit_li[..int_left]
     });
-    write_word(out, value, DIG_2_BYTES[int_left], mask, &mut written);
+    write_word(out, value, DIG_TO_BYTE[int_left], mask, &mut written);
   }
   let mut cursor = int_left;
   for _ in 0..int_word {
@@ -303,14 +298,9 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
   if frac_left > 0 {
     let start = frac_word * DIGITS_PER_WORD;
     let value = group_value(&frac[start..start + frac_left]);
-    write_word(out, value, DIG_2_BYTES[frac_left], mask, &mut written);
+    write_word(out, value, DIG_TO_BYTE[frac_left], mask, &mut written);
   }
   Ok(())
-}
-
-/// Decodes a `MyDecimal` payload into canonical plain decimal text.
-pub fn decode_decimal(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
-  DecimalRef::new(raw)?.write_text(out)
 }
 
 /// Decodes a `MyDecimal` payload into a [`SqlDecimal`] without re-parsing text
@@ -328,6 +318,19 @@ pub fn decode_numeric(raw: &[u8]) -> Result<SqlDecimal> {
     .map_err(|_| Error::Decimal)
 }
 
+/// Rank byte for negative infinity in a numeric sort key.
+const KEY_NEG_INFINITY: u8 = 0x00;
+/// Rank byte for a negative finite value.
+const KEY_NEGATIVE: u8 = 0x01;
+/// Rank byte for zero.
+const KEY_ZERO: u8 = 0x02;
+/// Rank byte for a positive finite value.
+const KEY_POSITIVE: u8 = 0x03;
+/// Rank byte for positive infinity.
+const KEY_INFINITY: u8 = 0x04;
+/// Rank byte for `NaN`.
+const KEY_NAN: u8 = 0x05;
+
 /// Order-preserving key bytes for PostgreSQL `numeric`.
 ///
 /// The key starts with a rank byte (`-Infinity < negative < zero < positive <
@@ -335,57 +338,90 @@ pub fn decode_numeric(raw: &[u8]) -> Result<SqlDecimal> {
 /// digits. Negative bodies are bitwise complemented so larger magnitudes sort
 /// first while equal values (`1.5` and `1.50`) share one key.
 pub fn encode_numeric_key(value: &SqlDecimal) -> Vec<u8> {
-  const NEG_INFINITY: u8 = 0x00;
-  const NEGATIVE: u8 = 0x01;
-  const ZERO: u8 = 0x02;
-  const POSITIVE: u8 = 0x03;
-  const INFINITY: u8 = 0x04;
-  const NOT_A_NUMBER: u8 = 0x05;
-
-  let mut out = Vec::with_capacity(24);
+  let mut out = Vec::with_capacity(1 + 8 + I128_DIGIT_LEN + 1);
   if value.is_nan() {
-    out.push(NOT_A_NUMBER);
+    out.push(KEY_NAN);
     return out;
   }
   if value.is_infinite() {
     out.push(if value.is_negative() {
-      NEG_INFINITY
+      KEY_NEG_INFINITY
     } else {
-      INFINITY
+      KEY_INFINITY
     });
     return out;
   }
-  let Some(decimal) = value.to_big_decimal() else {
-    out.push(ZERO);
-    return out;
-  };
-  let (coef, exp) = decimal.normalized().as_bigint_and_exponent();
-  let coef_text = coef.to_string();
-  let (negative, digit_str) = match coef_text.strip_prefix('-') {
-    Some(rest) => (true, rest),
-    None => (false, coef_text.as_str()),
-  };
-  if digit_str == "0" {
-    out.push(ZERO);
+  if value.is_zero() {
+    out.push(KEY_ZERO);
     return out;
   }
+  let (coef, scale) = match value {
+    SqlDecimal::Small { coef, scale } => (coef.get(), *scale),
+    SqlDecimal::Big(decimal) => {
+      let (coef, exp) = decimal.normalized().as_bigint_and_exponent();
+      let coef_text = coef.to_string();
+      let (negative, digit_str) = match coef_text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, coef_text.as_str()),
+      };
+      // Value = 0.<digits> * 10^exponent, where `exponent` is the decimal point
+      // position after the first significant digit.
+      let exponent = i128::try_from(digit_str.len()).unwrap_or(i128::MAX) - i128::from(exp);
+      let exponent =
+        i64::try_from(exponent).unwrap_or(if exponent < 0 { i64::MIN } else { i64::MAX });
+      let mut body = Vec::with_capacity(9 + digit_str.len());
+      body.extend_from_slice(&(exponent as u64 ^ (1_u64 << 63)).to_be_bytes());
+      body.extend_from_slice(digit_str.as_bytes());
+      body.push(0);
+      if negative {
+        for byte in &mut body {
+          *byte = !*byte;
+        }
+        out.push(KEY_NEGATIVE);
+      } else {
+        out.push(KEY_POSITIVE);
+      }
+      out.extend_from_slice(&body);
+      return out;
+    }
+    SqlDecimal::NaN | SqlDecimal::Infinity | SqlDecimal::NegInfinity => {
+      out.push(KEY_ZERO);
+      return out;
+    }
+  };
+
+  // Format `|coef|` on the stack; trimming the coefficient's trailing zeros
+  // mirrors `BigDecimal::normalized` without any heap allocation.
+  let mut buf = [0_u8; I128_DIGIT_LEN];
+  let mut pos = I128_DIGIT_LEN;
+  let mut magnitude = coef.unsigned_abs();
+  loop {
+    pos -= 1;
+    buf[pos] = b'0' + (magnitude % 10) as u8;
+    magnitude /= 10;
+    if magnitude == 0 {
+      break;
+    }
+  }
+  let digit_cnt = I128_DIGIT_LEN - pos;
   // Value = 0.<digits> * 10^exponent, where `exponent` is the decimal point
   // position after the first significant digit.
-  let exponent = i128::try_from(digit_str.len()).unwrap_or(i128::MAX) - i128::from(exp);
-  let exponent = i64::try_from(exponent).unwrap_or(if exponent < 0 { i64::MIN } else { i64::MAX });
-  let mut body = Vec::with_capacity(9 + digit_str.len());
-  body.extend_from_slice(&(exponent as u64 ^ (1_u64 << 63)).to_be_bytes());
-  body.extend_from_slice(digit_str.as_bytes());
-  body.push(0);
+  let exponent = digit_cnt as i64 - i64::from(scale);
+  let mut end = pos + digit_cnt;
+  while end > pos + 1 && buf[end - 1] == b'0' {
+    end -= 1;
+  }
+  let negative = coef < 0;
+  out.push(if negative { KEY_NEGATIVE } else { KEY_POSITIVE });
+  let body_start = out.len();
+  out.extend_from_slice(&(exponent as u64 ^ (1_u64 << 63)).to_be_bytes());
+  out.extend_from_slice(&buf[pos..end]);
+  out.push(0);
   if negative {
-    for byte in &mut body {
+    for byte in &mut out[body_start..] {
       *byte = !*byte;
     }
-    out.push(NEGATIVE);
-  } else {
-    out.push(POSITIVE);
   }
-  out.extend_from_slice(&body);
   out
 }
 
@@ -403,16 +439,22 @@ fn header(raw: &[u8]) -> Result<(u8, u8, usize)> {
   if precision == 0 || precision > DECIMAL_MAX_PRECISION || fraction > precision {
     return Err(Error::Decimal);
   }
-  let (int_word, int_left) = split_word_cnt(usize::from(precision - fraction));
+  let int_cnt = usize::from(precision - fraction);
+  if int_cnt.div_ceil(DIGITS_PER_WORD) + usize::from(fraction).div_ceil(DIGITS_PER_WORD)
+    > WORD_BUF_LEN
+  {
+    return Err(Error::Decimal);
+  }
+  let (int_word, int_left) = split_word_cnt(int_cnt);
   let (frac_word, frac_left) = split_word_cnt(usize::from(fraction));
   let len = DECIMAL_HEAD_LEN
     + int_word
       .checked_mul(WORD_SIZE)
-      .and_then(|size| size.checked_add(DIG_2_BYTES[int_left]))
+      .and_then(|size| size.checked_add(DIG_TO_BYTE[int_left]))
       .ok_or(Error::Decimal)?
     + frac_word
       .checked_mul(WORD_SIZE)
-      .and_then(|size| size.checked_add(DIG_2_BYTES[frac_left]))
+      .and_then(|size| size.checked_add(DIG_TO_BYTE[frac_left]))
       .ok_or(Error::Decimal)?;
   if len < 3 {
     return Err(Error::Decimal);
@@ -476,8 +518,8 @@ fn write_word<B: TupleBuf>(out: &mut B, value: u32, width: usize, mask: u32, wri
 }
 
 /// Parses one group of at most nine ASCII digits.
-fn group_value(digits: &[u8]) -> u32 {
-  digits
+fn group_value(digit_li: &[u8]) -> u32 {
+  digit_li
     .iter()
     .fold(0_u32, |value, digit| value * 10 + u32::from(digit - b'0'))
 }

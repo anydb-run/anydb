@@ -1,15 +1,27 @@
-//! Comparable datum vector and PostgreSQL float ordering.
+//! Comparable datum vectors and PostgreSQL float ordering.
 
 use std::borrow::Cow;
 
 use anydb_tuple::{
-  BYTES_TAG, COMPACT_BYTES_TAG, DECIMAL_TAG, DURATION_TAG, Error, FLOAT_TAG, INT_TAG, JSON_TAG,
-  KeyDatum, MAX_TAG, NIL_TAG, UINT_TAG, VAR_INT_TAG, VAR_UINT_TAG, VECTOR_FLOAT32_TAG,
-  VectorFloat32, decode, decode_comparable_f64, decode_var_i64, decode_var_u64,
-  encode_comparable_f64, encode_key, encode_key_li, encode_value, encode_value_li, split_datum,
+  Error, KeyDatum, VectorFloat32, decode, decode_comparable_f64, encode_key, encode_key_li,
+  encode_value, encode_value_li,
 };
 
-type TestResult = Result<(), anydb_tuple::Error>;
+const NIL_TAG: u8 = 0x00;
+const BYTES_TAG: u8 = 0x01;
+const COMPACT_BYTES_TAG: u8 = 0x02;
+const INT_TAG: u8 = 0x03;
+const UINT_TAG: u8 = 0x04;
+const FLOAT_TAG: u8 = 0x05;
+const DECIMAL_TAG: u8 = 0x06;
+const DURATION_TAG: u8 = 0x07;
+const VAR_INT_TAG: u8 = 0x08;
+const VAR_UINT_TAG: u8 = 0x09;
+const JSON_TAG: u8 = 0x0A;
+const VECTOR_FLOAT32_TAG: u8 = 0x14;
+const MAX_TAG: u8 = 0xFA;
+
+type TestResult = Result<(), Error>;
 
 #[test]
 fn wire_tag_golden() -> TestResult {
@@ -70,14 +82,15 @@ fn float_order_matches_postgres_nan() -> TestResult {
 
   let negative_nan = f64::from_bits(0xFFF8_0000_0000_0001);
   assert!(negative_nan.is_nan());
-  assert_eq!(
-    encode_comparable_f64(negative_nan),
-    encode_comparable_f64(f64::NAN)
-  );
-  let decoded = decode_comparable_f64(encode_comparable_f64(f64::NAN));
+  let mut negative_key = Vec::new();
+  encode_key(&KeyDatum::Float(negative_nan), &mut negative_key)?;
+  assert_eq!(&negative_key[1..], &encoded_li[6][1..]);
+  let mut nan_raw = [0_u8; 8];
+  nan_raw.copy_from_slice(&encoded_li[6][1..]);
+  let decoded = decode_comparable_f64(u64::from_be_bytes(nan_raw));
   assert!(decoded.is_nan());
   assert!(decoded.is_sign_positive());
-  assert!(encode_comparable_f64(f64::NAN) > encode_comparable_f64(f64::INFINITY));
+  assert!(encoded_li[6] > encoded_li[5]);
   Ok(())
 }
 
@@ -207,7 +220,7 @@ fn memcomparable_byte_golden() -> TestResult {
 }
 
 #[test]
-fn split_multiple_datum() -> TestResult {
+fn decode_multiple_datum() -> TestResult {
   let vector = VectorFloat32::from_f32(&[1.0, 2.0])?;
   let value_li = [
     KeyDatum::Int(7),
@@ -220,10 +233,7 @@ fn split_multiple_datum() -> TestResult {
   encode_key_li(&value_li, &mut encoded)?;
   let mut remaining = encoded.as_slice();
   for value in &value_li {
-    let (head, tail) = split_datum(remaining)?;
-    remaining = tail;
-    let mut head_cursor = head;
-    assert_eq!(&decode(&mut head_cursor)?, value);
+    assert_eq!(&decode(&mut remaining)?, value);
   }
   assert!(remaining.is_empty());
   Ok(())
@@ -246,7 +256,9 @@ fn varint_golden() -> TestResult {
   encoded.clear();
   encode_value(&KeyDatum::Int(300), &mut encoded)?;
   assert_eq!(encoded, vec![VAR_INT_TAG, 0xD8, 0x04]);
-  assert_eq!(decode_var_i64(&encoded[1..])?, (300, 2));
+  let mut cursor = encoded.as_slice();
+  assert_eq!(decode(&mut cursor)?, KeyDatum::Int(300));
+  assert!(cursor.is_empty());
   Ok(())
 }
 
@@ -290,18 +302,33 @@ fn vector_rejects_non_finite() {
 fn invalid_tag_is_rejected() {
   let mut cursor = [0x7F_u8].as_slice();
   assert!(decode(&mut cursor).is_err());
-  assert!(split_datum(&[0x7F]).is_err());
 }
 
 #[test]
-fn split_datum_rejects_truncated_and_malformed_frame() {
+fn decode_rejects_truncated_and_malformed_frame() {
   let bad_li = [
     &[BYTES_TAG, 1, 2, 3][..],
     &[BYTES_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF][..],
     &[BYTES_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0x00][..],
   ];
   for bad in bad_li {
-    assert!(split_datum(bad).is_err(), "{bad:?}");
+    let mut cursor = bad;
+    assert!(decode(&mut cursor).is_err(), "{bad:?}");
+  }
+}
+
+#[test]
+fn truncated_fixed_width_datum_reports_eof() {
+  for tag in [INT_TAG, UINT_TAG, FLOAT_TAG, DURATION_TAG] {
+    let mut raw = vec![tag];
+    raw.extend_from_slice(&[0; 7]);
+    let mut cursor = raw.as_slice();
+    let error = decode(&mut cursor).unwrap_err();
+    assert!(matches!(error, Error::UnexpectedEof(_)), "{tag:#04x}");
+    assert!(matches!(
+      anydb_base::Error::from(error),
+      anydb_base::Error::Codec(_)
+    ));
   }
 }
 
@@ -309,9 +336,18 @@ fn split_datum_rejects_truncated_and_malformed_frame() {
 fn varint_rejects_overflow_above_64_bits() -> TestResult {
   let mut raw = [0x80_u8; 10];
   raw[9] = 0x02;
-  assert!(decode_var_u64(&raw).is_err());
+  let mut encoded = Vec::new();
+  encoded.push(VAR_INT_TAG);
+  encoded.extend_from_slice(&raw);
+  let mut cursor = encoded.as_slice();
+  assert!(decode(&mut cursor).is_err());
+
   raw[9] = 0x01;
-  assert_eq!(decode_var_u64(&raw)?, (1_u64 << 63, 10));
+  encoded.truncate(1);
+  encoded.extend_from_slice(&raw);
+  let mut cursor = encoded.as_slice();
+  assert_eq!(decode(&mut cursor)?, KeyDatum::Int(1_i64 << 62));
+  assert!(cursor.is_empty());
   Ok(())
 }
 
@@ -320,10 +356,6 @@ fn lone_bytes_tag_decodes_as_min() -> TestResult {
   let mut cursor = [BYTES_TAG].as_slice();
   assert_eq!(decode(&mut cursor)?, KeyDatum::Min);
   assert!(cursor.is_empty());
-
-  let (head, tail) = split_datum(&[BYTES_TAG])?;
-  assert_eq!(head, &[BYTES_TAG]);
-  assert!(tail.is_empty());
   Ok(())
 }
 

@@ -99,8 +99,8 @@ pub fn decode_v2_u64(raw: &[u8]) -> Result<u64> {
 
 /// Appends a `Duration` in nanoseconds using the Row v2 signed width.
 #[inline]
-pub fn encode_duration<B: TupleBuf>(nanos: i64, out: &mut B) {
-  encode_v2_i64(nanos, out);
+pub fn encode_duration<B: TupleBuf>(nano: i64, out: &mut B) {
+  encode_v2_i64(nano, out);
 }
 
 /// Reads a `Duration` in nanoseconds from its Row v2 signed width.

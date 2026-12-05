@@ -133,50 +133,6 @@ pub fn push_index_prefix<B: TupleBuf>(out: &mut B, table_id: i64, index_id: i64)
   out.extend_from_slice(&encode_i64(index_id));
 }
 
-/// Appends `b't' || encode_i64(table_id) || b"_r" || encode_i64(handle)`.
-pub fn encode_int_handle_row_key_into<B: TupleBuf>(table_id: i64, handle: i64, out: &mut B) {
-  push_record_prefix(out, table_id);
-  out.extend_from_slice(&encode_i64(handle));
-}
-
-/// Builds `b't' || encode_i64(table_id) || b"_r" || encode_i64(handle)`.
-pub fn encode_int_handle_row_key(table_id: i64, handle: i64) -> KeyBuf {
-  let mut out = KeyBuf::with_capacity(PREFIX_LEN + INT_HANDLE_LEN);
-  encode_int_handle_row_key_into(table_id, handle, &mut out);
-  out
-}
-
-/// Appends a row key whose handle is an already memcomparable-encoded common
-/// handle.
-pub fn encode_common_handle_row_key_into<B: TupleBuf>(table_id: i64, handle: &[u8], out: &mut B) {
-  push_record_prefix(out, table_id);
-  out.extend_from_slice(handle);
-}
-
-/// Builds a row key whose handle is an already memcomparable-encoded common
-/// handle.
-pub fn encode_common_handle_row_key(table_id: i64, handle: &[u8]) -> KeyBuf {
-  let mut out = KeyBuf::with_capacity(PREFIX_LEN + handle.len());
-  encode_common_handle_row_key_into(table_id, handle, &mut out);
-  out
-}
-
-/// Appends `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id) ||
-/// encoded_col`, optionally followed by the memcomparable handle tail.
-pub fn encode_index_key_into<B: TupleBuf>(
-  table_id: i64,
-  index_id: i64,
-  encoded_col: &[u8],
-  handle_tail: Option<&[u8]>,
-  out: &mut B,
-) {
-  push_index_prefix(out, table_id, index_id);
-  out.extend_from_slice(encoded_col);
-  if let Some(handle) = handle_tail {
-    out.extend_from_slice(handle);
-  }
-}
-
 /// Builds `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id) ||
 /// encoded_col`, optionally followed by the memcomparable handle tail.
 pub fn encode_index_key(
@@ -187,23 +143,12 @@ pub fn encode_index_key(
 ) -> KeyBuf {
   let tail_len = handle_tail.map_or(0, <[u8]>::len);
   let mut out = KeyBuf::with_capacity(PREFIX_LEN + ID_LEN + encoded_col.len() + tail_len);
-  encode_index_key_into(table_id, index_id, encoded_col, handle_tail, &mut out);
+  push_index_prefix(&mut out, table_id, index_id);
+  out.extend_from_slice(encoded_col);
+  if let Some(handle) = handle_tail {
+    out.extend_from_slice(handle);
+  }
   out
-}
-
-/// Appends an index seek key without a handle tail.
-pub fn encode_index_seek_key_into<B: TupleBuf>(
-  table_id: i64,
-  index_id: i64,
-  encoded_col: &[u8],
-  out: &mut B,
-) {
-  encode_index_key_into(table_id, index_id, encoded_col, None, out);
-}
-
-/// Builds an index seek key without a handle tail.
-pub fn encode_index_seek_key(table_id: i64, index_id: i64, encoded_col: &[u8]) -> KeyBuf {
-  encode_index_key(table_id, index_id, encoded_col, None)
 }
 
 /// Encodes a unique clustered-index value as
@@ -344,11 +289,6 @@ pub(crate) fn memcmp_span(raw: &[u8]) -> Result<MemcmpSpan> {
     });
   }
   Err(Error::UnexpectedEof("memcomparable bytes"))
-}
-
-/// Validated length of the first memcomparable value in `raw`.
-pub(crate) fn checked_memcmp_len(raw: &[u8]) -> Result<usize> {
-  memcmp_span(raw).map(|span| span.total)
 }
 
 /// Decodes one ascending memcomparable value, returning it and the number of
