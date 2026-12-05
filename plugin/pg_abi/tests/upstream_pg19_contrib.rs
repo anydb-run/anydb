@@ -513,6 +513,7 @@ fn map_sql_type(name: &str) -> SqlType {
 }
 
 fn plugin_err(sqlstate: &'static str, message: impl Into<String>) -> PluginErr {
+  let message: String = message.into();
   Box::new(SqlDiag::new(sqlstate, message))
 }
 

@@ -63,6 +63,11 @@ impl SqlDialect for MariaDbDialect {
         vendor_errno: 1366,
         message: "Incorrect decimal or numeric value",
       },
+      Error::InvalidText(_) => DialectDiag {
+        code: "22007",
+        vendor_errno: 1292,
+        message: "Truncated incorrect value",
+      },
       Error::Permission | Error::SysTenant => DialectDiag {
         code: "42000",
         vendor_errno: 1142,
@@ -88,7 +93,7 @@ impl SqlDialect for MariaDbDialect {
         vendor_errno: 1050,
         message: "Table already exists",
       },
-      Error::KeyRange(_) | Error::Scope(_) => DialectDiag {
+      Error::KeyRange(_) | Error::Scope(_) | Error::InvalidParameter(_) => DialectDiag {
         code: "HY000",
         vendor_errno: 1210,
         message: "Incorrect arguments",

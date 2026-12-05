@@ -316,28 +316,28 @@ impl Error {
         self.sqlstate(),
         format!("relation \"{name}\" does not exist"),
       )
-      .with_table(name),
+      .with_table(name.as_str()),
       Self::UndefinedColumn { name } => SqlDiag::new(
         self.sqlstate(),
         format!("column \"{name}\" does not exist"),
       )
-      .with_column(name),
+      .with_column(name.as_str()),
       Self::MissingFromEntry { table } => SqlDiag::new(
         self.sqlstate(),
         format!("missing FROM-clause entry for table \"{table}\""),
       )
-      .with_table(table),
+      .with_table(table.as_str()),
       Self::ConstraintNotFound { name, table } => SqlDiag::new(
         self.sqlstate(),
         format!("constraint \"{name}\" for table \"{table}\" does not exist"),
       )
-      .with_constraint(name)
-      .with_table(table),
+      .with_constraint(name.as_str())
+      .with_table(table.as_str()),
       Self::DuplicateAlias { name } => SqlDiag::new(
         self.sqlstate(),
         format!("table name \"{name}\" specified more than once"),
       )
-      .with_table(name),
+      .with_table(name.as_str()),
       Self::InsufficientPrivilege { relation, reason } => SqlDiag::new(
         self.sqlstate(),
         format!("permission denied for relation \"{relation}\": {reason}"),

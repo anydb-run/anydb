@@ -1,4 +1,4 @@
-use anydb_fdl::{parse_checked, render_rust, to_rust};
+use anydb_fdl::{ErrorKind, parse_checked, render_rust, to_rust};
 
 const FIXTURE_FDL: &str = include_str!("fixture/model.fdl");
 const FIXTURE_RS: &str = include_str!("fixture/model.rs.in");
@@ -152,7 +152,7 @@ fn union_typed_message_fields_are_rejected() {
   let err = parse_checked(src).expect_err("union fields are rejected");
   assert!(matches!(
     err.kind(),
-    anydb_fdl::ErrorKind::UnionFieldUnsupported { .. }
+    ErrorKind::UnionFieldUnsupported { .. }
   ));
 }
 

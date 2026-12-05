@@ -14,9 +14,9 @@ fn credential_li() -> Vec<AuthCredential> {
   vec![
     AuthCredential::None,
     AuthCredential::ScramSha256(b"scram-stored-key".to_vec()),
-    AuthCredential::MysqlNative(vec![0x11; 20]),
+    AuthCredential::MysqlNative([0x11; 20]),
     AuthCredential::CachingSha2(b"sha2$digest".to_vec()),
-    AuthCredential::Ed25519(vec![0x22; 32]),
+    AuthCredential::Ed25519([0x22; 32]),
     AuthCredential::OracleVerifier(b"o5logon".to_vec()),
     AuthCredential::ValkeySha256([0x33; 32]),
   ]
@@ -138,17 +138,16 @@ fn credential_raw(credential: &AuthCredential) -> &[u8] {
   match credential {
     AuthCredential::None => &[],
     AuthCredential::ScramSha256(bytes)
-    | AuthCredential::MysqlNative(bytes)
     | AuthCredential::CachingSha2(bytes)
-    | AuthCredential::Ed25519(bytes)
     | AuthCredential::OracleVerifier(bytes) => bytes.as_slice(),
-    AuthCredential::ValkeySha256(bytes) => bytes.as_slice(),
+    AuthCredential::MysqlNative(bytes) => bytes.as_slice(),
+    AuthCredential::Ed25519(bytes) | AuthCredential::ValkeySha256(bytes) => bytes.as_slice(),
   }
 }
 
 #[test]
 fn role_value_keeps_the_credential_kind_and_length() {
-  let raw = role(AuthCredential::Ed25519(vec![9; 32]))
+  let raw = role(AuthCredential::Ed25519([9; 32]))
     .encode()
     .expect("encode");
   let decoded = TenantRole::decode(&raw).expect("decode");

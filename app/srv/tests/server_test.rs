@@ -165,7 +165,7 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
         info.role.role_id,
       )
       .await
-      .map_err(|diag| diag.message)?;
+      .map_err(|diag| diag.message.to_string())?;
     let slot2 = auth_b
       .acquire_conn_slot(
         info.tenant.tenant_id,
@@ -173,7 +173,7 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
         info.role.role_id,
       )
       .await
-      .map_err(|diag| diag.message)?;
+      .map_err(|diag| diag.message.to_string())?;
     let rejected = auth_b
       .acquire_conn_slot(
         info.tenant.tenant_id,
@@ -194,7 +194,7 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
         info.role.role_id,
       )
       .await
-      .map_err(|diag| diag.message)?;
+      .map_err(|diag| diag.message.to_string())?;
     auth_b.release_conn_slot(slot2);
     auth_b.release_conn_slot(slot3);
     coord_stop.trigger();

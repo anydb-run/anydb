@@ -339,11 +339,10 @@ fn encode_credential(w: &mut Writer, credential: &AuthCredential) -> Result<()> 
   match credential {
     AuthCredential::None => Ok(()),
     AuthCredential::ScramSha256(bytes)
-    | AuthCredential::MysqlNative(bytes)
     | AuthCredential::CachingSha2(bytes)
-    | AuthCredential::Ed25519(bytes)
     | AuthCredential::OracleVerifier(bytes) => w.raw(bytes),
-    AuthCredential::ValkeySha256(bytes) => w.raw(bytes),
+    AuthCredential::MysqlNative(bytes) => w.raw(bytes),
+    AuthCredential::Ed25519(bytes) | AuthCredential::ValkeySha256(bytes) => w.raw(bytes),
   }
 }
 
@@ -352,9 +351,15 @@ fn decode_credential(r: &mut Reader<'_>) -> Result<AuthCredential> {
   Ok(match r.u8()? {
     credential_tag::NONE => AuthCredential::None,
     credential_tag::SCRAM_SHA256 => AuthCredential::ScramSha256(r.raw()?.to_vec()),
-    credential_tag::MYSQL_NATIVE => AuthCredential::MysqlNative(r.raw()?.to_vec()),
+    credential_tag::MYSQL_NATIVE => {
+      let bytes: [u8; 20] = r.raw()?.try_into().map_err(|_| Error::CorruptValue)?;
+      AuthCredential::MysqlNative(bytes)
+    }
     credential_tag::CACHING_SHA2 => AuthCredential::CachingSha2(r.raw()?.to_vec()),
-    credential_tag::ED25519 => AuthCredential::Ed25519(r.raw()?.to_vec()),
+    credential_tag::ED25519 => {
+      let bytes: [u8; 32] = r.raw()?.try_into().map_err(|_| Error::CorruptValue)?;
+      AuthCredential::Ed25519(bytes)
+    }
     credential_tag::ORACLE_VERIFIER => AuthCredential::OracleVerifier(r.raw()?.to_vec()),
     credential_tag::VALKEY_SHA256 => {
       let raw = r.raw()?;

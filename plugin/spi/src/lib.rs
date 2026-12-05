@@ -23,6 +23,7 @@ pub type Result<T> = StdResult<T, PluginErr>;
 /// Constructs a boxed [`SqlDiag`] for plugin return paths.
 #[inline]
 pub fn plugin_err(sqlstate: &'static str, message: impl Into<String>) -> PluginErr {
+  let message: String = message.into();
   Box::new(SqlDiag::new(sqlstate, message))
 }
 

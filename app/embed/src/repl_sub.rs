@@ -558,9 +558,8 @@ impl EmbedInboundSink {
             .find(|(_, c)| c.name.eq_ignore_ascii_case(col_meta.name.as_str()))
         });
       let datum = match matched.and_then(|(idx, _)| decoded_li.get(idx).cloned()) {
-        Some(raw_datum) => {
-          coerce_for_column(col_meta, raw_datum).map_err(|diag| ReplError::Hook(diag.message))?
-        }
+        Some(raw_datum) => coerce_for_column(col_meta, raw_datum)
+          .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
         None => col_meta.default_val.clone().unwrap_or(OwnedDatum::Null),
       };
       val_li.push((col_meta.col_id, datum));
@@ -602,9 +601,8 @@ impl EmbedInboundSink {
         .unwrap_or(0);
       let datum = decoded_li.get(idx).cloned().unwrap_or(OwnedDatum::Null);
       let coerced = match meta.column(hcol) {
-        Some(col_meta) => {
-          coerce_for_column(col_meta, datum).map_err(|diag| ReplError::Hook(diag.message))?
-        }
+        Some(col_meta) => coerce_for_column(col_meta, datum)
+          .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
         None => datum,
       };
       return Ok(handle_of(&coerced));
@@ -646,9 +644,8 @@ impl EmbedInboundSink {
     let decoded = decode_inbound_row(&single_rel, &single_row, &self.oid_map)?;
     let datum = decoded.into_iter().next().unwrap_or(OwnedDatum::Null);
     let coerced = match meta.column(hcol) {
-      Some(col_meta) => {
-        coerce_for_column(col_meta, datum).map_err(|diag| ReplError::Hook(diag.message))?
-      }
+      Some(col_meta) => coerce_for_column(col_meta, datum)
+        .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
       None => datum,
     };
     Ok(handle_of(&coerced))

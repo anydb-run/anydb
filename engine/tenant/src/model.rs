@@ -327,8 +327,9 @@ impl TenantSnapshot {
 
   /// Resolves the connection cap across tenant, engine and role layers.
   ///
-  /// A zero result means unlimited, matching [`resolve_conn_limit`].
-  pub fn conn_cap(&self, engine: EngineKind, role: Option<&TenantRole>) -> u32 {
+  /// `None` means unlimited, `Some(0)` forbids every connection and `Some(n)`
+  /// caps the layer at `n`, matching [`resolve_conn_limit`].
+  pub fn conn_cap(&self, engine: EngineKind, role: Option<&TenantRole>) -> Option<u32> {
     let allocation_cap = self.allocation(engine).map_or(0, |item| item.max_conn);
     let role_cap = role.map_or(-1, |item| item.conn_limit);
     resolve_conn_limit(self.meta.max_conn, allocation_cap, role_cap)

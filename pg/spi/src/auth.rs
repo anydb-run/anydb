@@ -128,7 +128,9 @@ pub struct AuthLookup {
   /// Whether the tenant requires TLS for every session.
   pub require_tls: bool,
   /// Effective connection cap after the tenant, database and role layers.
-  pub effective_conn_limit: u32,
+  ///
+  /// `None` is unlimited and `Some(0)` forbids every connection.
+  pub effective_conn_limit: Option<u32>,
 }
 
 impl AuthLookup {

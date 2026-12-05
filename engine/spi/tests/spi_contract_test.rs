@@ -262,7 +262,7 @@ fn module_auth_session_repl_and_metering_compose_statically() {
       tenant_ceiling: TimeoutCeiling::default(),
       db_ceiling: TimeoutCeiling::default(),
       role_ceiling: TimeoutCeiling::default(),
-      effective_conn_limit: 100,
+      effective_conn_limit: Some(100),
     },
     budget: TimeoutBudget::empty(),
     aborted: None,

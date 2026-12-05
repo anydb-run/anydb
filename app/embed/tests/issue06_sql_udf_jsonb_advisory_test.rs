@@ -613,16 +613,16 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
     session
       .parse("p_bump", "SELECT bump($1::int, 5)", &[])
       .await
-      .map_err(|d| d.message)?;
+      .map_err(|d| d.message.to_string())?;
     session
       .bind("b_bump", "p_bump", &[0], &[Some(b"10".to_vec())], &[0])
       .await
-      .map_err(|d| d.message)?;
+      .map_err(|d| d.message.to_string())?;
     let abort = AbortSource::new();
     let ext_out = session
       .execute_portal("b_bump", 0, TimeoutBudget::empty(), &abort.token())
       .await
-      .map_err(|d| d.message)?;
+      .map_err(|d| d.message.to_string())?;
     let ExecOutput::RowSet(batch) = ext_out else {
       panic!("expected extended rowset");
     };

@@ -52,14 +52,16 @@ impl SqlDialect for PgDialect {
     let message = match err {
       Error::NumericOutOfRange(_) => "numeric value out of range",
       Error::DivisionByZero => "division by zero",
-      Error::NumericInvalid(_) => "invalid input syntax",
+      Error::NumericInvalid(_) | Error::InvalidText(_) => "invalid input syntax",
       Error::NumericNotFinite => "value out of range: not finite",
       Error::Permission | Error::SysTenant => "permission denied",
       Error::Conflict => "could not serialize access due to concurrent update",
       Error::LimitExceeded(_) => "program limit exceeded",
       Error::UndefinedTable(_) | Error::Catalog(_) => "relation does not exist",
       Error::DuplicateTable(_) => "relation already exists",
-      Error::KeyRange(_) | Error::Scope(_) => "invalid parameter value",
+      Error::KeyRange(_) | Error::Scope(_) | Error::InvalidParameter(_) => {
+        "invalid parameter value"
+      }
       Error::Tso(_) | Error::Codec(_) => "invalid data encoding",
       Error::DatumType => "datatype mismatch",
       Error::Batch(_) | Error::Protocol(_) => "protocol violation",

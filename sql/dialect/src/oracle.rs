@@ -60,7 +60,7 @@ impl SqlDialect for OracleDialect {
         vendor_errno: 1476,
         message: "divisor is equal to zero",
       },
-      Error::NumericInvalid(_) => DialectDiag {
+      Error::NumericInvalid(_) | Error::InvalidText(_) => DialectDiag {
         code: "ORA-01722",
         vendor_errno: 1722,
         message: "invalid number",
@@ -90,7 +90,7 @@ impl SqlDialect for OracleDialect {
         vendor_errno: 955,
         message: "name is already used by an existing object",
       },
-      Error::KeyRange(_) | Error::Scope(_) => DialectDiag {
+      Error::KeyRange(_) | Error::Scope(_) | Error::InvalidParameter(_) => DialectDiag {
         code: "ORA-00900",
         vendor_errno: 900,
         message: "invalid parameter or scope",

@@ -143,31 +143,30 @@ impl TenantPlane {
       .get(&(engine, tenant_id))
       .copied()
       .unwrap_or(0);
-    if tenant_cap > 0 && tenant_used >= tenant_cap {
+    if let Some(cap) = tenant_cap.filter(|cap| tenant_used >= *cap) {
       return Err(Error::ConnLimitExceeded {
         tenant_id,
-        cap: tenant_cap,
+        cap,
         used: tenant_used,
       });
     }
-    // A positive `rolconnlimit` is a separate cap over the same engine.
-    let role = snapshot.role_by_id(engine, role_id);
-    let role_cap = role.map_or(0, |role| {
-      if role.conn_limit > 0 {
-        role.conn_limit as u32
-      } else {
-        0
-      }
-    });
+    // A zero `rolconnlimit` forbids every connection and a negative one inherits.
+    let role_cap = snapshot
+      .role_by_id(engine, role_id)
+      .and_then(|role| match role.conn_limit {
+        0 => Some(0_u32),
+        cap if cap > 0 => Some(cap as u32),
+        _ => None,
+      });
     let role_used = self
       .role_conn
       .get(&(engine, tenant_id, role_id))
       .copied()
       .unwrap_or(0);
-    if role_cap > 0 && role_used >= role_cap {
+    if let Some(cap) = role_cap.filter(|cap| role_used >= *cap) {
       return Err(Error::ConnLimitExceeded {
         tenant_id,
-        cap: role_cap,
+        cap,
         used: role_used,
       });
     }

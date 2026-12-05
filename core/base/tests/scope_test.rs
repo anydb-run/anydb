@@ -1,5 +1,6 @@
 use anydb_base::{
-  KEYSPACE_PREFIX_LEN, KeyBound, KeyPrefix, KeyRange, KeyspaceId, MAX_KEYSPACE_ID, RootScope,
+  EngineKind, KEYSPACE_PREFIX_LEN, KeyBound, KeyPrefix, KeyRange, KeyspaceId, MAX_KEYSPACE_ID,
+  RootScope,
 };
 
 #[test]
@@ -95,7 +96,7 @@ fn keyspace_prefix_and_pd_names_stay_within_pd_9_limits() {
   assert!(KeyspaceLayout::new("bad.name").is_err());
 
   let layout = KeyspaceLayout::new("abcdefghijkl").unwrap();
-  let maria = layout.engine_name(anydb_base::EngineKind::MariaDb);
+  let maria = layout.engine_name(EngineKind::MariaDb);
   assert_eq!(maria.as_str(), "abcdefghijkl_mariadb");
   assert_eq!(maria.len(), 20);
   assert!(maria.is_inline());

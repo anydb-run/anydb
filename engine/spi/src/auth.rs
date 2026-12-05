@@ -139,7 +139,9 @@ pub struct SessionIdentity {
   /// Role timeout ceiling.
   pub role_ceiling: TimeoutCeiling,
   /// Effective connection limit resolved across tenant, database and role.
-  pub effective_conn_limit: u32,
+  ///
+  /// `None` is unlimited and `Some(0)` forbids every connection.
+  pub effective_conn_limit: Option<u32>,
 }
 
 /// Linear connection-slot token issued by [`EngineAuthSpi::acquire_conn_lease`].

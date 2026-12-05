@@ -1351,7 +1351,7 @@ impl EngineCtx {
     let mut fresh = PluginRegistry::new();
     set
       .populate(&mut fresh)
-      .map_err(|err| Error::Config(err.message))?;
+      .map_err(|err| Error::Config(err.message.to_string()))?;
     *self.plugin_reg.borrow_mut() = fresh;
     self.plugin_host.configure_from_set(set);
     Ok(())

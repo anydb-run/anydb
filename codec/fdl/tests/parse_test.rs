@@ -1,4 +1,4 @@
-use anydb_fdl::{Decl, FdlFile, Message, OptionValue, Scalar, TypeExpr, parse_checked};
+use anydb_fdl::{Decl, ErrorKind, FdlFile, Message, OptionValue, Scalar, TypeExpr, parse_checked};
 
 const SCHEMA: &str = r#"// Apache Fory IDL surface, without any SQL keyword.
 package com.example.models alias models_v1;
@@ -211,7 +211,7 @@ fn utf8_bom_is_ignored() {
 fn duplicate_package_declarations_are_rejected() {
   let src = "package a;\npackage b;\nmessage M {\n  int32 x = 1;\n}\n";
   let err = anydb_fdl::parse_checked(src).expect_err("duplicate package");
-  assert!(matches!(err.kind(), anydb_fdl::ErrorKind::DuplicatePackage));
+  assert!(matches!(err.kind(), ErrorKind::DuplicatePackage));
 }
 
 #[test]
@@ -222,10 +222,7 @@ fn message_body_option_id_is_honoured_and_conflicts_are_rejected() {
 
   let conflict = "message M [id = 1] {\n  option id = 2;\n  int32 x = 1;\n}\n";
   let err = parse_checked(conflict).expect_err("conflicting ids");
-  assert!(matches!(
-    err.kind(),
-    anydb_fdl::ErrorKind::DuplicateTypeOption { .. }
-  ));
+  assert!(matches!(err.kind(), ErrorKind::DuplicateTypeOption { .. }));
 }
 
 #[test]
@@ -238,13 +235,12 @@ fn field_id_options_are_validated() {
     let err = parse_checked(src).expect_err("invalid field id option");
     assert!(matches!(
       err.kind(),
-      anydb_fdl::ErrorKind::DuplicateTypeOption { .. }
-        | anydb_fdl::ErrorKind::UnexpectedToken { .. }
+      ErrorKind::DuplicateTypeOption { .. } | ErrorKind::UnexpectedToken { .. }
     ));
   }
   let ok = "message M {\n  int32 x [id = 5];\n}\n";
   let file = parse_checked(ok).expect("id option supplies the tag");
-  let anydb_fdl::Decl::Message(message) = &file.decl_li[0] else {
+  let Decl::Message(message) = &file.decl_li[0] else {
     panic!("not a message");
   };
   assert_eq!(message.field_li[0].tag, 5);

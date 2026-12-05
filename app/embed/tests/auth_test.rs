@@ -61,7 +61,7 @@ fn login_routes_select_the_expected_tenant() -> TestResult {
         .await,
     )?;
     assert_eq!(compound.role.name.as_str(), "alice");
-    assert_eq!(compound.effective_conn_limit, 0);
+    assert_eq!(compound.effective_conn_limit, None);
 
     let sni = sql(
       auth

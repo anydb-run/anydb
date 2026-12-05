@@ -2,6 +2,8 @@
 
 use core::{cmp::Ordering, fmt, mem::MaybeUninit, slice, str};
 
+use itoa::Buffer;
+
 use crate::{ExtIntError, TEXT_MAX_LEN};
 
 /// 10^19, the largest power of ten that fits a `u64`.
@@ -17,13 +19,13 @@ pub struct IntText {
 impl IntText {
   /// Formats a signed value into its decimal representation.
   pub(crate) fn from_signed(value: i128) -> Self {
-    let mut buffer = itoa::Buffer::new();
+    let mut buffer = Buffer::new();
     Self::from_ascii(buffer.format(value))
   }
 
   /// Formats an unsigned value into its decimal representation.
   pub(crate) fn from_unsigned(value: u128) -> Self {
-    let mut buffer = itoa::Buffer::new();
+    let mut buffer = Buffer::new();
     Self::from_ascii(buffer.format(value))
   }
 

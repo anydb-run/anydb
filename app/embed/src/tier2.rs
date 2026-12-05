@@ -1912,7 +1912,7 @@ pub(crate) fn recompute_generated_with_host(
       .map_err(|err| Tier2Error(err.to_string()))?;
     // The expression result must match the declared column type before the
     // row is encoded; otherwise a wider literal produces an undecodable cell.
-    let val = coerce_for_column(col, val).map_err(|err| Tier2Error(err.message.clone()))?;
+    let val = coerce_for_column(col, val).map_err(|err| Tier2Error(err.message.to_string()))?;
     if let Some(slot) = row.val_li.get_mut(idx) {
       *slot = val;
     }

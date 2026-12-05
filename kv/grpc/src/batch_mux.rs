@@ -12,7 +12,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, TimeoutKind};
 use anydb_kv_proto::{
   kvrpcpb::HealthFeedback,
   path::tikv::BATCH_COMMANDS,
@@ -280,7 +280,7 @@ impl BatchCmdMux {
           return Err(GrpcError::Timeout(
             budget
               .expired_kind(deadline)
-              .unwrap_or(anydb_base::TimeoutKind::Statement),
+              .unwrap_or(TimeoutKind::Statement),
           ));
         }
       },

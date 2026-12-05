@@ -258,6 +258,24 @@ fn role_connection_limit_tightens_an_unlimited_tenant() -> TestResult {
 }
 
 #[test]
+fn zero_role_connection_limit_forbids_every_connection() -> TestResult {
+  let mut plane = TenantPlane::new(4)?;
+  let snap = snapshot(EnabledEngineSet::ALL, false, 0, 0, 0);
+  assert_eq!(snap.conn_cap(EngineKind::Pg, None), None);
+  assert_eq!(snap.conn_cap(EngineKind::Pg, snap.role_li.first()), Some(0));
+  plane.install_snapshot(snap);
+  let tenant_id = TenantId::new(7);
+  let db_id = DatabaseId::new(1);
+  let role_id = RoleId::new(11);
+
+  assert!(matches!(
+    plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, role_id),
+    Err(Error::ConnLimitExceeded { cap: 0, .. })
+  ));
+  Ok(())
+}
+
+#[test]
 fn double_release_is_reported_as_underflow() -> TestResult {
   let mut plane = TenantPlane::new(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
