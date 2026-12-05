@@ -1,8 +1,8 @@
 //! PostgreSQL 19 fixed-width integer types and the `vector` type.
 //!
 //! Seven SQL types are registered: `i8`, `u8`, `u16`, `u32`, `u64`, `i128`
-//! and `u128`. Every operation delegates to `anydb_int`, so the extension and
-//! the anydb engine share one checked arithmetic, text and binary core.
+//! and `u128`. Arithmetic, decimal text and binary codecs delegate to
+//! `anydb_int`, while the PostgreSQL hash folds live in this crate.
 //!
 //! The `vector` type adds pgvector-compatible text and binary representations
 //! over the TiKV `VectorFloat32` distance kernels.

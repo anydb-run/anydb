@@ -13,8 +13,8 @@ fn main() -> Result<(), ExtIntError> {
   value.encode_be(&mut buf)?;
   assert_eq!(Uint64::decode_be(&buf)?, value);
 
-  // Decimal text is written into a stack buffer.
-  assert_eq!(value.text().as_str(), "18446744073709551615");
+  // Decimal text is exact and allocation-free for every width.
+  assert_eq!(value.to_string(), "18446744073709551615");
   assert_eq!(Uint64::parse_text("42")?, Uint64::new(42));
   Ok(())
 }

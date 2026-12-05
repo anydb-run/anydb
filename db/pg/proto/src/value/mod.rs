@@ -13,7 +13,6 @@ mod temporal;
 use core::{
   fmt::{self, Write as _},
   iter::repeat_n,
-  num::ParseIntError,
   result::Result as StdResult,
   str::{self, FromStr},
 };
@@ -24,7 +23,9 @@ use anydb_base::{
   PgArrayBuilder, PgArrayRef, PgInterval, PgNumeric, SqlType, write_date, write_time,
   write_time_tz,
 };
-use anydb_int::{ExtInt, Int8, Int128, Uint8, Uint16, Uint32, Uint64, Uint128};
+use anydb_int::{
+  ExtInt, Int8, Int16, Int32, Int64, Int128, Uint8, Uint16, Uint32, Uint64, Uint128,
+};
 pub use array::{
   decode_array_binary, decode_array_text, decode_pg_array_binary, decode_pg_array_binary_with,
   decode_pg_array_text, encode_array_binary, encode_array_text, write_pg_array_binary,
@@ -367,13 +368,15 @@ impl DecodeBuf {
       SqlType::Bool => Ok(Datum::Bool(parse_bool(raw_str(raw)?)?)),
       SqlType::Int1 => parse_ext(raw, Int8::parse_text).map(|v| Datum::Int1(v.get())),
       SqlType::Uint1 => parse_ext(raw, Uint8::parse_text).map(|v| Datum::Uint1(v.get())),
-      SqlType::Int2 => parse_num::<i16>(raw).map(Datum::Int2),
+      SqlType::Int2 => parse_ext(raw, Int16::parse_text).map(|v| Datum::Int2(v.get())),
       SqlType::Uint2 => parse_ext(raw, Uint16::parse_text).map(|v| Datum::Uint2(v.get())),
-      SqlType::Int4 => parse_num::<i32>(raw).map(Datum::Int4),
+      SqlType::Int4 => parse_ext(raw, Int32::parse_text).map(|v| Datum::Int4(v.get())),
       SqlType::Uint4 => parse_ext(raw, Uint32::parse_text).map(|v| Datum::Uint4(v.get())),
-      SqlType::Oid => parse_num::<u32>(raw).map(Datum::Oid),
-      SqlType::Xid | SqlType::Cid => parse_num::<u32>(raw).map(Datum::Uint4),
-      SqlType::Int8 => parse_num::<i64>(raw).map(Datum::Int8),
+      SqlType::Oid => parse_ext(raw, Uint32::parse_text).map(|v| Datum::Oid(v.get())),
+      SqlType::Xid | SqlType::Cid => {
+        parse_ext(raw, Uint32::parse_text).map(|v| Datum::Uint4(v.get()))
+      }
+      SqlType::Int8 => parse_ext(raw, Int64::parse_text).map(|v| Datum::Int8(v.get())),
       SqlType::Uint8 => parse_ext(raw, Uint64::parse_text).map(|v| Datum::Uint8(v.get())),
       SqlType::Int128 => parse_ext(raw, Int128::parse_text).map(|v| Datum::Int128(v.get())),
       SqlType::Uint128 => parse_ext(raw, Uint128::parse_text).map(|v| Datum::Uint128(v.get())),
@@ -583,13 +586,6 @@ fn raw_str(raw: &[u8]) -> Result<&str> {
 fn parse_ext<T, E>(raw: &[u8], parse: impl Fn(&str) -> StdResult<T, E>) -> Result<T> {
   let text = raw_str(raw)?;
   parse(text).map_err(|_| ProtoError::BadValue("integer"))
-}
-
-fn parse_num<T: FromStr<Err = ParseIntError>>(raw: &[u8]) -> Result<T> {
-  raw_str(raw)?
-    .trim_ascii()
-    .parse()
-    .map_err(|_| ProtoError::BadValue("integer"))
 }
 
 fn parse_bool(text: &str) -> Result<bool> {

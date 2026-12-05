@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_int::ExtInt;
+use anydb_int::{ExtInt, Int8, Int128, Uint8, Uint16, Uint32, Uint64, Uint128};
 use pgrx::{AnyNumeric, pg_sys};
 
 use crate::error;
@@ -320,11 +320,78 @@ macro_rules! define_float_arith {
 define_float_arith!(f32_add, f32_sub, f32_mul, f32_div, f32_rem, f32);
 define_float_arith!(f64_add, f64_sub, f64_mul, f64_div, f64_rem, f64);
 
+/// Folds a fixed-width integer into PostgreSQL's 32-bit hash input.
+pub trait HashFold: Copy {
+  /// Returns the fold consumed by `hash_bytes_uint32`.
+  fn hash_fold(self) -> u32;
+}
+
+/// XOR-folds a 128-bit value into 32 bits.
+#[inline]
+fn fold_u128(value: u128) -> u32 {
+  (value as u32) ^ ((value >> 32) as u32) ^ ((value >> 64) as u32) ^ ((value >> 96) as u32)
+}
+
+impl HashFold for Int8 {
+  #[inline]
+  fn hash_fold(self) -> u32 {
+    self.get() as i32 as u32
+  }
+}
+
+impl HashFold for Uint8 {
+  #[inline]
+  fn hash_fold(self) -> u32 {
+    u32::from(self.get())
+  }
+}
+
+impl HashFold for Uint16 {
+  #[inline]
+  fn hash_fold(self) -> u32 {
+    u32::from(self.get())
+  }
+}
+
+impl HashFold for Uint32 {
+  #[inline]
+  fn hash_fold(self) -> u32 {
+    self.get()
+  }
+}
+
+impl HashFold for Uint64 {
+  #[inline]
+  fn hash_fold(self) -> u32 {
+    let value = self.get();
+    (value as u32) ^ ((value >> 32) as u32)
+  }
+}
+
+impl HashFold for Int128 {
+  #[inline]
+  fn hash_fold(self) -> u32 {
+    let value = self.get();
+    let folded = fold_u128(value as u128);
+    // PostgreSQL inverts the high half for negative `int8` values, so the
+    // folded 128-bit hash inverts the sign-extended result to stay compatible
+    // across the shared integer hash family.
+    if value < 0 { !folded } else { folded }
+  }
+}
+
+impl HashFold for Uint128 {
+  #[inline]
+  fn hash_fold(self) -> u32 {
+    fold_u128(self.get())
+  }
+}
+
 /// Wraps PostgreSQL's `hash_bytes_uint32` for the hash support functions.
-pub fn hash32(value: u32) -> i32 {
+pub fn hash32<T: HashFold>(value: T) -> i32 {
   // SAFETY: `hash_bytes_uint32` takes its argument by value and dereferences
   // no pointer.
-  unsafe { pg_sys::hash_bytes_uint32(value) as i32 }
+  unsafe { pg_sys::hash_bytes_uint32(value.hash_fold()) as i32 }
 }
 
 macro_rules! impl_builtin {
