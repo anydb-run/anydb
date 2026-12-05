@@ -13,6 +13,7 @@ use core::cell::RefCell;
 use std::{ops::RangeInclusive, rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
+use anydb_kv::KvError;
 use hio::{
   ReclaimId, sync::Notify, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim,
 };
@@ -915,7 +916,7 @@ impl<S: AutoIdStore> Drop for BoundedAutoIdCache<S> {
 /// Fails fast when the caller statement budget already expired.
 fn check_budget(budget: &TimeoutBudget) -> Result<()> {
   if let Some(kind) = budget.expired_kind(Instant::now()) {
-    return Err(AutoIdErr::Kv(anydb_kv::KvError::Timeout(kind)));
+    return Err(AutoIdErr::Kv(KvError::Timeout(kind)));
   }
   Ok(())
 }
