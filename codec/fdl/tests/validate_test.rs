@@ -317,6 +317,29 @@ fn reserved_type_id_and_declaration_name_are_rejected() {
 }
 
 #[test]
+fn primitive_type_name_cannot_shadow_a_module() {
+  for (src, expected) in [
+    (
+      "message Outer {\n  message i32 {\n    int32 x = 1;\n  }\n}\n",
+      "i32",
+    ),
+    (
+      "message Outer {\n  message bool {\n    int32 x = 1;\n  }\n}\n",
+      "bool",
+    ),
+    (
+      "message f64 {\n  message Inner {\n    int32 x = 1;\n  }\n}\n",
+      "f64",
+    ),
+  ] {
+    assert!(matches!(
+      error(src).kind(),
+      ErrorKind::ReservedRustName { name } if name == expected
+    ));
+  }
+}
+
+#[test]
 fn deep_nesting_is_rejected() {
   let mut src = String::from("message M {\n  ");
   for _ in 0..200 {

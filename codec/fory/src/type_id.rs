@@ -84,8 +84,6 @@ pub const DATE: u32 = 39;
 pub const DECIMAL: u32 = 40;
 /// Byte sequence.
 pub const BINARY: u32 = 41;
-/// Object array.
-pub const ARRAY: u32 = 42;
 /// Dense boolean array.
 pub const BOOL_ARRAY: u32 = 43;
 /// Dense signed 8-bit array.
@@ -155,7 +153,7 @@ pub const DECL_VALUE_TYPE: u8 = 0b100_000;
 pub const MAP_CHUNK_MAX: usize = 255;
 
 /// Whether a wire id names a struct kind.
-pub const fn is_struct(id: u32) -> bool {
+pub(crate) const fn is_struct(id: u32) -> bool {
   matches!(
     id,
     STRUCT | COMPATIBLE_STRUCT | NAMED_STRUCT | NAMED_COMPATIBLE_STRUCT
@@ -163,12 +161,12 @@ pub const fn is_struct(id: u32) -> bool {
 }
 
 /// Whether a wire id names an enum kind.
-pub const fn is_enum(id: u32) -> bool {
+pub(crate) const fn is_enum(id: u32) -> bool {
   matches!(id, ENUM | NAMED_ENUM)
 }
 
 /// Whether a wire id names a dense primitive array.
-pub const fn is_primitive_array(id: u32) -> bool {
+pub(crate) const fn is_primitive_array(id: u32) -> bool {
   matches!(
     id,
     BOOL_ARRAY

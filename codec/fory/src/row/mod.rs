@@ -30,7 +30,7 @@ pub enum Projection<'a> {
 
 impl Projection<'_> {
   /// Whether a tag is selected.
-  pub fn selected(&self, tag: u32) -> bool {
+  pub(crate) fn selected(&self, tag: u32) -> bool {
     match self {
       Self::All => true,
       Self::TagList(tag_li) => tag_li.iter().any(|item| item.get() == tag),
