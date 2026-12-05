@@ -116,9 +116,18 @@ impl ReadStrategy {
     self
   }
 
-  /// Marks the read as read only or part of a write statement.
+  /// Marks the read as read only or part of a write or locking statement.
+  ///
+  /// A writing or locking statement must observe the linearizable leader
+  /// timestamp, so every relaxing hint is cleared here.
   pub const fn with_read_only(mut self, read_only: bool) -> Self {
     self.read_only = read_only;
+    if !read_only {
+      self.cop_cache = false;
+      self.replica_read = ReplicaRead::Leader;
+      self.stale_read = StaleRead::None;
+      self.rc_check_ts = false;
+    }
     self
   }
 
@@ -134,8 +143,14 @@ impl ReadStrategy {
     self
   }
 
-  /// Whether the two dispatch modes are consistent.
+  /// Whether the strategy satisfies every dispatch invariant.
   pub const fn is_consistent(&self) -> bool {
-    !(self.cop_cache && self.use_store_batch)
+    let dispatch_ok = !(self.cop_cache && self.use_store_batch);
+    let linearizable = self.read_only
+      || (!self.cop_cache
+        && matches!(self.replica_read, ReplicaRead::Leader)
+        && matches!(self.stale_read, StaleRead::None)
+        && !self.rc_check_ts);
+    dispatch_ok && linearizable
   }
 }

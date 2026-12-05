@@ -12,14 +12,10 @@ mod error;
 mod explain;
 mod writer;
 
-pub use error::{
-  Error, Result, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_EXPRESSION,
-  SQLSTATE_INVALID_OPTION, SQLSTATE_UNDEFINED_OBJECT,
-};
+pub use error::{Error, Result};
 pub use explain::{
   CopCache, ExplainFormat, ExplainName, ExplainOption, ExplainStat, KeyRangeDetail, LockResolver,
   NamedExplain, NodeStat, Paging, RelationName, ReplicaRead, ReplicaReadMode, RpcStat,
-  RuntimeExplain, ScanDetail, SerializeMode, TiKvDag, TiKvOperator, explain, qualified_name,
-  stmt_label, write_json_string,
+  RuntimeExplain, ScanDetail, SerializeMode, TiKvDag, TiKvOperator, explain,
 };
 pub use writer::{SqlWriter, quote_ident, quote_literal, write_ident, write_literal};

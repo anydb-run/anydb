@@ -14,8 +14,6 @@ use anydb_expr::{ExprId, ExprIr, ExprNode};
 use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
 use hipstr::LocalHipStr;
 
-use crate::{Error, Result};
-
 /// Index of one plan node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
@@ -30,30 +28,10 @@ impl PlanId {
 }
 
 /// Owned text used for names embedded in a plan.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Name {
-  /// A `'static` slice owned by generated code.
-  Static(&'static str),
-  /// Runtime text owned by [`PlanIr`].
-  Owned(Box<str>),
-}
-
-impl Name {
-  /// Borrows the text.
-  #[inline]
-  pub fn as_str(&self) -> &str {
-    match self {
-      Self::Static(text) => text,
-      Self::Owned(text) => text,
-    }
-  }
-}
-
-impl From<&str> for Name {
-  fn from(text: &str) -> Self {
-    Self::Owned(Box::from(text))
-  }
-}
+///
+/// Short names inline inside [`LocalHipStr`], so the common column and function
+/// name costs no heap allocation.
+pub type Name = LocalHipStr<'static>;
 
 /// One bound literal kept outside the expression node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,27 +234,35 @@ pub enum AggFunc {
 }
 
 impl AggFunc {
-  /// Resolves an aggregate name, ignoring ASCII case.
+  /// Resolves an aggregate name, ignoring ASCII case without allocating.
   pub fn from_name(name: &str) -> Option<Self> {
-    Some(match name.to_ascii_lowercase().as_str() {
-      "count" => Self::Count,
-      "sum" => Self::Sum,
-      "avg" => Self::Avg,
-      "min" => Self::Min,
-      "max" => Self::Max,
-      "bool_and" => Self::BoolAnd,
-      "bool_or" => Self::BoolOr,
-      "bit_and" => Self::BitAnd,
-      "bit_or" => Self::BitOr,
-      "every" => Self::Every,
-      "string_agg" => Self::StringAgg,
-      "array_agg" => Self::ArrayAgg,
-      "var_pop" => Self::VarPop,
-      "var_samp" | "variance" => Self::VarSamp,
-      "jsonb_agg" => Self::JsonbAgg,
-      "jsonb_object_agg" => Self::JsonbObjectAgg,
-      _ => return None,
-    })
+    const NAME_LI: [(&str, AggFunc); 16] = [
+      ("count", AggFunc::Count),
+      ("sum", AggFunc::Sum),
+      ("avg", AggFunc::Avg),
+      ("min", AggFunc::Min),
+      ("max", AggFunc::Max),
+      ("bool_and", AggFunc::BoolAnd),
+      ("bool_or", AggFunc::BoolOr),
+      ("bit_and", AggFunc::BitAnd),
+      ("bit_or", AggFunc::BitOr),
+      ("every", AggFunc::Every),
+      ("string_agg", AggFunc::StringAgg),
+      ("array_agg", AggFunc::ArrayAgg),
+      ("var_pop", AggFunc::VarPop),
+      ("var_samp", AggFunc::VarSamp),
+      ("jsonb_agg", AggFunc::JsonbAgg),
+      ("jsonb_object_agg", AggFunc::JsonbObjectAgg),
+    ];
+    if let Some((_, func)) = NAME_LI
+      .iter()
+      .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+    {
+      return Some(*func);
+    }
+    name
+      .eq_ignore_ascii_case("variance")
+      .then_some(Self::VarSamp)
   }
 
   /// Canonical `pg_catalog` name.
@@ -484,9 +470,9 @@ pub struct LockSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReturningOldNew {
   /// Alias exposing the pre-statement row.
-  pub old_alias: String,
+  pub old_alias: LocalHipStr<'static>,
   /// Alias exposing the post-statement row.
-  pub new_alias: String,
+  pub new_alias: LocalHipStr<'static>,
   /// Whether the `WITH (OLD AS ..., NEW AS ...)` form made both sides
   /// addressable; otherwise both aliases read the new row.
   pub explicit: bool,
@@ -992,13 +978,13 @@ pub enum PlanNode {
     right: PlanId,
   },
   /// `INSERT`.
-  Insert(InsertNode),
+  Insert(Box<InsertNode>),
   /// `UPDATE`.
-  Update(UpdateNode),
+  Update(Box<UpdateNode>),
   /// `DELETE`.
-  Delete(DeleteNode),
+  Delete(Box<DeleteNode>),
   /// `MERGE`.
-  Merge(MergeNode),
+  Merge(Box<MergeNode>),
   /// `COPY`.
   Copy(CopyNode),
   /// Validated DDL.
@@ -1344,304 +1330,4 @@ impl<'a> PlanRef<'a> {
   }
 }
 
-// --- builder helpers -------------------------------------------------------
-
-impl PlanIr {
-  /// Records that `setop` is the `UNION` of recursive CTE `reference`.
-  pub fn mark_recursive_cte(&mut self, setop: PlanId, reference: PlanId) {
-    if !self.recursive_cte_li.contains(&(setop, reference)) {
-      self.recursive_cte_li.push((setop, reference));
-    }
-  }
-
-  /// Records one row-locking request.
-  pub fn push_lock(&mut self, lock: LockSpec) {
-    if !self.lock_li.contains(&lock) {
-      self.lock_li.push(lock);
-    }
-  }
-
-  /// Records that `id` carries a row-security `USING` predicate in its filter.
-  pub fn mark_rls_scan(&mut self, id: PlanId) {
-    if !self.rls_scan_li.contains(&id) {
-      self.rls_scan_li.push(id);
-    }
-  }
-
-  /// Appends one plan node.
-  pub fn push_node(&mut self, node: PlanNode) -> Result<PlanId> {
-    let id = PlanId(
-      u32::try_from(self.node_li.len())
-        .map_err(|_| Error::Internal("plan node count exceeds u32"))?,
-    );
-    self.node_li.push(node);
-    Ok(id)
-  }
-
-  /// Appends one expression node and its type.
-  pub fn push_expr(&mut self, node: ExprNode, ty: ExprTy) -> Result<ExprId> {
-    let id = ExprId(
-      u32::try_from(self.expr_node_li.len())
-        .map_err(|_| Error::Internal("expression count exceeds u32"))?,
-    );
-    self.expr_node_li.push(node);
-    self.expr_ty_li.push(ty);
-    self.func_name_index.push(None);
-    Ok(id)
-  }
-
-  /// Records the canonical `pg_catalog` name of a function call.
-  pub fn set_func_name(&mut self, expr: ExprId, name: &str) -> Result<()> {
-    let name_id = u32::try_from(self.func_name_li.len())
-      .map_err(|_| Error::Internal("function name count exceeds u32"))?;
-    self.func_name_li.push(Name::from(name));
-    let slot = self
-      .func_name_index
-      .get_mut(expr.index())
-      .ok_or(Error::Internal("function expression vanished"))?;
-    *slot = Some(name_id);
-    Ok(())
-  }
-
-  /// Appends one runtime-resolved leaf.
-  pub fn push_slot(&mut self, slot: Slot) -> Result<u32> {
-    let id =
-      u32::try_from(self.slot_li.len()).map_err(|_| Error::Internal("slot count exceeds u32"))?;
-    self.slot_li.push(slot);
-    Ok(id)
-  }
-
-  /// Appends one name.
-  pub fn push_name(&mut self, text: &str) -> Result<u32> {
-    let id =
-      u32::try_from(self.name_li.len()).map_err(|_| Error::Internal("name count exceeds u32"))?;
-    self.name_li.push(Name::from(text));
-    Ok(id)
-  }
-
-  /// Appends one explicit expression reference.
-  pub fn push_expr_ref(&mut self, expr: ExprId) -> Result<u32> {
-    let id = u32::try_from(self.expr_ref_li.len())
-      .map_err(|_| Error::Internal("expression reference count exceeds u32"))?;
-    self.expr_ref_li.push(expr);
-    Ok(id)
-  }
-
-  /// Appends one plan reference.
-  pub fn push_plan_ref(&mut self, plan: PlanId) -> Result<u32> {
-    let id = u32::try_from(self.plan_ref_li.len())
-      .map_err(|_| Error::Internal("plan reference count exceeds u32"))?;
-    self.plan_ref_li.push(plan);
-    Ok(id)
-  }
-
-  /// Appends one column reference.
-  pub fn push_col_ref(&mut self, col: ColId) -> Result<u32> {
-    let id = u32::try_from(self.col_ref_li.len())
-      .map_err(|_| Error::Internal("column reference count exceeds u32"))?;
-    self.col_ref_li.push(col);
-    Ok(id)
-  }
-
-  /// Appends one projection item.
-  pub fn push_project_item(&mut self, item: ProjectItem) -> Result<u32> {
-    let id = u32::try_from(self.project_item_li.len())
-      .map_err(|_| Error::Internal("project item count exceeds u32"))?;
-    self.project_item_li.push(item);
-    Ok(id)
-  }
-
-  /// Appends one sort key.
-  pub fn push_sort_key(&mut self, key: SortKey) -> Result<u32> {
-    let id = u32::try_from(self.sort_key_li.len())
-      .map_err(|_| Error::Internal("sort key count exceeds u32"))?;
-    self.sort_key_li.push(key);
-    Ok(id)
-  }
-
-  /// Appends one aggregate item and returns its index.
-  pub fn push_agg_item(&mut self, item: AggItem) -> Result<u32> {
-    let id = u32::try_from(self.agg_item_li.len())
-      .map_err(|_| Error::Internal("aggregate count exceeds u32"))?;
-    self.agg_item_li.push(item);
-    Ok(id)
-  }
-
-  /// Appends one aggregate reference.
-  pub fn push_agg_ref(&mut self, index: u32) -> Result<u32> {
-    let id = u32::try_from(self.agg_ref_li.len())
-      .map_err(|_| Error::Internal("aggregate reference count exceeds u32"))?;
-    self.agg_ref_li.push(index);
-    Ok(id)
-  }
-
-  /// Appends one window item and returns its index.
-  pub fn push_window_item(&mut self, item: WindowItem) -> Result<u32> {
-    let id = u32::try_from(self.window_item_li.len())
-      .map_err(|_| Error::Internal("window item count exceeds u32"))?;
-    self.window_item_li.push(item);
-    Ok(id)
-  }
-
-  /// Appends one window reference.
-  pub fn push_window_ref(&mut self, index: u32) -> Result<u32> {
-    let id = u32::try_from(self.window_ref_li.len())
-      .map_err(|_| Error::Internal("window reference count exceeds u32"))?;
-    self.window_ref_li.push(index);
-    Ok(id)
-  }
-
-  /// Appends one assignment.
-  pub fn push_assignment(&mut self, assignment: Assignment) -> Result<u32> {
-    let id = u32::try_from(self.assignment_li.len())
-      .map_err(|_| Error::Internal("assignment count exceeds u32"))?;
-    self.assignment_li.push(assignment);
-    Ok(id)
-  }
-
-  /// Appends one foreign-key validation scan.
-  pub fn push_fk_scan(&mut self, scan: FkScan) -> Result<u32> {
-    let id = u32::try_from(self.fk_scan_li.len())
-      .map_err(|_| Error::Internal("foreign-key scan count exceeds u32"))?;
-    self.fk_scan_li.push(scan);
-    Ok(id)
-  }
-
-  /// Appends one `MERGE` clause.
-  pub fn push_merge_when(&mut self, when: MergeWhenPlan) -> Result<u32> {
-    let id = u32::try_from(self.merge_when_li.len())
-      .map_err(|_| Error::Internal("MERGE clause count exceeds u32"))?;
-    self.merge_when_li.push(when);
-    Ok(id)
-  }
-
-  /// Appends one output column.
-  pub fn push_output(&mut self, col: OutputCol) {
-    self.output_li.push(col);
-  }
-
-  /// Appends one pinned source, skipping an identical entry.
-  pub fn push_source(&mut self, source: SourceRef) {
-    if !self.source_li.contains(&source) {
-      self.source_li.push(source);
-    }
-  }
-
-  /// Marks the current length of the expression reference list.
-  #[inline]
-  pub fn mark_expr_ref(&self) -> usize {
-    self.expr_ref_li.len()
-  }
-
-  /// Marks the current length of the plan reference list.
-  #[inline]
-  pub fn mark_plan_ref(&self) -> usize {
-    self.plan_ref_li.len()
-  }
-
-  /// Marks the current length of the column reference list.
-  #[inline]
-  pub fn mark_col_ref(&self) -> usize {
-    self.col_ref_li.len()
-  }
-
-  /// Marks the current length of the sort key list.
-  #[inline]
-  pub fn mark_sort_key(&self) -> usize {
-    self.sort_key_li.len()
-  }
-
-  /// Marks the current length of the aggregate reference list.
-  #[inline]
-  pub fn mark_agg_ref(&self) -> usize {
-    self.agg_ref_li.len()
-  }
-
-  /// Marks the current length of the window reference list.
-  #[inline]
-  pub fn mark_window_ref(&self) -> usize {
-    self.window_ref_li.len()
-  }
-
-  /// Marks the current length of the project item list.
-  #[inline]
-  pub fn mark_project_item(&self) -> usize {
-    self.project_item_li.len()
-  }
-
-  /// Marks the current length of the assignment list.
-  #[inline]
-  pub fn mark_assignment(&self) -> usize {
-    self.assignment_li.len()
-  }
-
-  /// Marks the current length of the foreign-key scan list.
-  #[inline]
-  pub fn mark_fk_scan(&self) -> usize {
-    self.fk_scan_li.len()
-  }
-
-  /// Marks the current length of the `MERGE` clause list.
-  #[inline]
-  pub fn mark_merge_when(&self) -> usize {
-    self.merge_when_li.len()
-  }
-
-  /// Converts a marked start index into a `u32` range ending at `end`.
-  pub fn range_to(&self, start: usize, end: usize) -> Result<Range<u32>> {
-    Ok(
-      u32::try_from(start).map_err(|_| Error::Internal("range start exceeds u32"))?
-        ..u32::try_from(end).map_err(|_| Error::Internal("range end exceeds u32"))?,
-    )
-  }
-
-  /// Converts a marked start index into a range ending at the expression tail.
-  pub fn range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.expr_ref_li.len())
-  }
-
-  /// Converts a marked start index into a range ending at the plan reference tail.
-  pub fn plan_range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.plan_ref_li.len())
-  }
-
-  /// Converts a marked start index into a range ending at the column reference tail.
-  pub fn col_range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.col_ref_li.len())
-  }
-
-  /// Converts a marked start index into a range ending at the sort key tail.
-  pub fn sort_range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.sort_key_li.len())
-  }
-
-  /// Converts a marked start index into a range ending at the aggregate reference tail.
-  pub fn agg_range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.agg_ref_li.len())
-  }
-
-  /// Converts a marked start index into a range ending at the window reference tail.
-  pub fn window_range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.window_ref_li.len())
-  }
-
-  /// Converts a marked start index into a range ending at the project item tail.
-  pub fn project_range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.project_item_li.len())
-  }
-
-  /// Converts a marked start index into a range ending at the assignment tail.
-  pub fn assignment_range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.assignment_li.len())
-  }
-
-  /// Converts a marked start index into a range ending at the foreign-key scan tail.
-  pub fn fk_range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.fk_scan_li.len())
-  }
-
-  /// Converts a marked start index into a range ending at the `MERGE` clause tail.
-  pub fn merge_range_tail(&self, start: usize) -> Result<Range<u32>> {
-    self.range_to(start, self.merge_when_li.len())
-  }
-}
+mod builder;

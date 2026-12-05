@@ -1,0 +1,94 @@
+//! Planner-facing view of the static system catalog.
+//!
+//! [`RELATION_LI`](crate::RELATION_LI) is the single source of truth for
+//! PostgreSQL virtual relations. [`virtual_relation`] materializes one of those
+//! specs as the [`TableSnapshot`] the shared planner resolves names through,
+//! and [`PgSysCatalog`] injects it through the `anydb_plan` SPI. Keeping the
+//! definitions here leaves `sql/plan` free of PostgreSQL catalog tables.
+
+use anydb_base::{ColId, RoleId, TableId, TierPolicy};
+use anydb_catalog::{ColumnMeta, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_plan::{
+  OFFLINE_DB_ID, OFFLINE_TENANT_ID, SysCatalogProvider, TableSnapshot,
+  catalog::{INFORMATION_SCHEMA_ID, PG_CATALOG_SCHEMA_ID},
+};
+
+use crate::{INFORMATION_SCHEMA, PG_CATALOG, relation_in};
+
+/// Base logical table identifier assigned to a synthesized relation.
+const VIRTUAL_TABLE_BASE: u64 = 9_000_000;
+/// First constraint OID reserved for virtual `NOT NULL` constraints.
+const VIRTUAL_CONSTRAINT_BASE: u32 = 100_000;
+/// Column stride of one relation's virtual constraint OID block.
+const VIRTUAL_CONSTRAINT_STRIDE: u32 = 64;
+
+/// Builds one synthesized system relation from the static registry.
+pub fn virtual_relation(schema: &str, name: &str) -> Option<TableSnapshot> {
+  let spec = relation_in(schema, name)?;
+  let schema_id = if spec.schema.eq_ignore_ascii_case(PG_CATALOG) {
+    PG_CATALOG_SCHEMA_ID
+  } else if spec.schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
+    INFORMATION_SCHEMA_ID
+  } else {
+    return None;
+  };
+  let table_id = TableId::new(VIRTUAL_TABLE_BASE.saturating_add(u64::from(spec.oid)));
+  let mut column_li = Vec::with_capacity(spec.col_li.len());
+  let mut constraint_li = Vec::new();
+  for (index, col) in spec.col_li.iter().enumerate() {
+    let col_id = ColId::new(u32::try_from(index + 1).ok()?);
+    let mut column = ColumnMeta::new(col_id, col.name, col.sql_type);
+    column.not_null = col.not_null;
+    if col.not_null {
+      let con_oid = FIRST_USER_OID
+        .saturating_add(VIRTUAL_CONSTRAINT_BASE)
+        .saturating_add(spec.oid.saturating_mul(VIRTUAL_CONSTRAINT_STRIDE))
+        .saturating_add(col_id.get());
+      constraint_li.push(
+        ConstraintMeta::not_null(
+          &format!("{}_{}_not_null", spec.name, col.name),
+          vec![col_id],
+        )
+        .with_pg_oid(con_oid),
+      );
+    }
+    column_li.push(column);
+  }
+  let meta = TableMeta {
+    tenant_id: OFFLINE_TENANT_ID,
+    db_id: OFFLINE_DB_ID,
+    schema_id,
+    table_id,
+    name: spec.name.into(),
+    pg_oid: spec.oid,
+    phys_table_id: table_id.get() as i64,
+    scope_id: None,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    column_li,
+    constraint_li,
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  };
+  Some(TableSnapshot::from_meta(meta))
+}
+
+/// Zero-cost provider injected into the shared planner for PostgreSQL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PgSysCatalog;
+
+impl SysCatalogProvider for PgSysCatalog {
+  fn is_system_schema(schema: &str) -> bool {
+    schema.eq_ignore_ascii_case(PG_CATALOG) || schema.eq_ignore_ascii_case(INFORMATION_SCHEMA)
+  }
+
+  fn relation(schema: &str, name: &str) -> Option<TableSnapshot> {
+    virtual_relation(schema, name)
+  }
+}

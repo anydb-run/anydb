@@ -1615,7 +1615,6 @@ impl EngineCtx {
     let table_li: Vec<TableSnapshot> = dir
       .table_li(tenant_id, db_id)
       .map(|(_, table)| TableSnapshot {
-        rls: table.meta.rls,
         meta: table.meta.clone(),
         policy_li: table.policy_li.clone(),
         fk_li: table.fk_li.clone(),

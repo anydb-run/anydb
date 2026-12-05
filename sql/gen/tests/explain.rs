@@ -14,7 +14,7 @@ fn options(pair_li: &[(&str, &str)]) -> ExplainOption {
     .iter()
     .map(|(name, value)| (String::from(*name), String::from(*value)))
     .collect();
-  ExplainOption::from_option_li(&owned).expect("valid explain options")
+  ExplainOption::from_option_li(owned).expect("valid explain options")
 }
 
 fn sample_plan() -> PlanIr {
@@ -190,7 +190,7 @@ fn tikv_dag_is_attached_and_rendered() {
 fn insert_conflict_select_is_annotated() {
   let mut plan = PlanIr::new();
   let node = plan
-    .push_node(PlanNode::Insert(anydb_plan::InsertNode {
+    .push_node(PlanNode::Insert(Box::new(anydb_plan::InsertNode {
       table_id: TableId::new(1),
       schema_sig: 1,
       scope_id: None,
@@ -214,7 +214,7 @@ fn insert_conflict_select_is_annotated() {
         required_priv: PrivFlag::INSERT,
       }),
       fk_li: 0..0,
-    }))
+    })))
     .expect("insert node");
   let plan = plan.with_root(node);
   let text = explain(
@@ -230,19 +230,19 @@ fn insert_conflict_select_is_annotated() {
 }
 
 #[test]
-fn invalid_option_combination_reports_0a000() {
+fn invalid_option_combination_reports_22023() {
   let owned = vec![
     (String::from("timing"), String::from("true")),
     (String::from("format"), String::from("json")),
   ];
-  let err = ExplainOption::from_option_li(&owned).expect_err("timing requires analyze");
-  assert_eq!(err.sqlstate(), "0A000");
-  let err = ExplainOption::from_option_li(&[
+  let err = ExplainOption::from_option_li(owned).expect_err("timing requires analyze");
+  assert_eq!(err.sqlstate(), "22023");
+  let err = ExplainOption::from_option_li([
     (String::from("analyze"), String::from("true")),
     (String::from("generic_plan"), String::from("true")),
   ])
-  .expect_err("generic plan rejects analyze");
-  assert_eq!(err.sqlstate(), "0A000");
+  .expect_err("generic plan is unsupported");
+  assert_eq!(err.sqlstate(), "22023");
 }
 
 #[test]
@@ -291,10 +291,56 @@ fn summary_off_suppresses_planning_and_execution_time() {
 
 #[test]
 fn tikv_dag_is_bottom_up_and_range_is_real() {
-  let plan = sample_plan();
+  use anydb_expr::{BinaryOp, ExprNode};
+  use anydb_plan::ExprTy;
+  let mut plan = PlanIr::new();
+  let col = plan
+    .push_expr(
+      ExprNode::Column(0),
+      ExprTy {
+        sql_type: anydb_base::SqlType::Int8,
+        nullable: false,
+      },
+    )
+    .expect("column");
+  let lit = plan
+    .push_expr(
+      ExprNode::Int4(7),
+      ExprTy {
+        sql_type: anydb_base::SqlType::Int4,
+        nullable: false,
+      },
+    )
+    .expect("literal");
+  let pred = plan
+    .push_expr(
+      ExprNode::Binary {
+        op: BinaryOp::Eq,
+        left: col,
+        right: lit,
+      },
+      ExprTy {
+        sql_type: anydb_base::SqlType::Bool,
+        nullable: true,
+      },
+    )
+    .expect("expr");
+  let scan = plan
+    .push_node(PlanNode::Scan(ScanNode {
+      table_id: TableId::new(1),
+      schema_sig: 1,
+      scope_id: Some(ScopeId::new(7)),
+      col_li: 0..0,
+      key_slot: 0,
+      sys_col_li: Vec::new(),
+      filter: Some(pred),
+      tier_policy: TierPolicy::HOT_ONLY,
+    }))
+    .expect("scan");
+  let plan = plan.with_root(scan);
   let dag = TiKvDag::from_plan(&plan.as_ref());
   let op_li: Vec<&str> = dag.operator_li.iter().map(|op| op.op.as_str()).collect();
-  assert_eq!(op_li, ["TableScan", "Selection", "TypeTopN"]);
+  assert_eq!(op_li, ["TableScan", "Selection"]);
   let range = dag.range_li.first().expect("range");
   assert_ne!(range.start_key, "00");
   assert_ne!(range.end_key, "ff");

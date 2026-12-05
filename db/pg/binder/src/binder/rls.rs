@@ -20,7 +20,7 @@ impl<C: CatalogView> Binder<'_, C> {
   /// Returns whether RLS policies apply to the bound table and session role.
   #[inline]
   fn role_subject_to_rls(&self, table: &TableSnapshot) -> bool {
-    (table.rls || table.meta.rls)
+    table.meta.rls
       && self.role.enforces_rls()
       && (table.meta.force_rls || self.role.role_id != table.meta.owner)
   }

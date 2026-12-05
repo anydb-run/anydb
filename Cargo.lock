@@ -436,6 +436,8 @@ dependencies = [
  "anydb_plan",
  "anydb_sql_dialect",
  "anydb_sql_ir",
+ "anydb_tuple",
+ "ihash",
  "sonic-rs",
  "thiserror 2.0.21",
 ]
@@ -600,6 +602,7 @@ dependencies = [
  "anydb_parser",
  "anydb_plan",
  "anydb_plugin_spi",
+ "anydb_sysview",
  "hipstr",
  "ihash",
  "phf",
@@ -624,6 +627,7 @@ dependencies = [
  "anydb_sql_dialect",
  "hipstr",
  "phf",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -764,10 +768,8 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_tuple",
- "ctor",
  "hipstr",
  "ihash",
- "log_init",
  "smallvec",
  "thiserror 2.0.21",
  "xor_filter",

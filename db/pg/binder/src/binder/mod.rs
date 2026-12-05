@@ -21,10 +21,11 @@ use anydb_plan::{
   BindContext, Error, Result, RoleContext,
   catalog::{
     CatalogView, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG_SCHEMA,
-    PG_CATALOG_SCHEMA_ID, TableSnapshot, ViewMeta, is_system_schema, virtual_relation,
+    PG_CATALOG_SCHEMA_ID, TableSnapshot, ViewMeta, is_system_schema,
   },
   ir::{BoundValue, ExprTy, OutputCol, ParamInfo, PlanId, PlanIr, PlanNode, Slot, StmtKind},
 };
+use anydb_sysview::virtual_relation;
 pub use dml::{canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};

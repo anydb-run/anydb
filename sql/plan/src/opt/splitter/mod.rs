@@ -1,6 +1,6 @@
 //! Greedy legality splitter between TiKV coprocessor and the local executor.
 
-use core::{marker::PhantomData, slice};
+use core::{marker::PhantomData, ops::Range, slice};
 
 use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, StorageTier, TierPolicy};
 use anydb_catalog::IndexMeta;
@@ -18,7 +18,7 @@ use crate::{
   context::resolve_null_order,
   ir::{
     AggFunc, AggItem, AggregateNode, BoundValue, IndexScanNode, PlanId, PlanNode, PlanRef,
-    ScanNode, ScanRoute, Slot, SortKey, WindowFunc, WindowItem, WindowNode,
+    ScanNode, ScanRoute, Slot, SortKey, StmtKind, WindowFunc, WindowItem, WindowNode,
   },
   opt::{
     analyze::{REQ_TYPE_DAG, output_offset_li},
@@ -244,8 +244,6 @@ pub struct SplitterCtx {
   pub hnsw_index: bool,
   /// Catalog metadata of the chosen index.
   pub index_meta: Option<IndexMeta>,
-  /// Query row limit.
-  pub limit: Option<u64>,
   /// Column hints for pushdown classification.
   pub col_hint_li: Vec<ColumnHint>,
   /// Replica routing hint.
@@ -269,7 +267,6 @@ impl Default for SplitterCtx {
       cop_cache: false,
       hnsw_index: false,
       index_meta: None,
-      limit: None,
       col_hint_li: Vec::new(),
       replica_read: ReplicaRead::Leader,
       stale_read: StaleRead::None,
@@ -336,8 +333,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
 
   /// Splits the pipeline rooted at `root`.
   pub fn split(self, root: PlanId) -> Result<PushdownPlan> {
-    let mut state = WalkState::default();
-    self.walk(root, &mut state)?;
+    let mut active = vec![false; self.plan.node_li.len()];
+    let state = self.walk(root, &mut active)?;
     let scope_id = state
       .scan
       .as_ref()
@@ -358,9 +355,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if state.has_join {
         local_li.push(LocalExec::Join);
       }
-      if !state.filter_li.is_empty() {
+      if state.scan.is_some() || state.index.is_some() {
+        local_li.push(LocalExec::KvScan);
+      }
+      if !state.filter_li.is_empty() || state.above_filter_cnt > 0 {
         local_li.push(LocalExec::LocalFilter {
-          pred_cnt: u32::try_from(state.filter_li.len()).unwrap_or(u32::MAX),
+          pred_cnt: filter_cnt(&state),
         });
       }
       if state.agg.is_some() {
@@ -375,7 +375,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if state.distinct {
         local_li.push(LocalExec::Distinct);
       }
-      if state.limit.is_some() || state.offset_non_const || state.offset.unwrap_or(0) > 0 {
+      if needs_local_limit(&state) {
         local_li.push(LocalExec::Limit);
       }
       return Ok(PushdownPlan {
@@ -417,7 +417,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if state.unsupported {
         local_li.push(LocalExec::Exchange);
       }
-      if state.kv_scan {
+      if state.scan.is_some() || state.index.is_some() {
         local_li.push(LocalExec::KvScan);
       }
       if state.agg.is_some() {
@@ -432,13 +432,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if state.distinct {
         local_li.push(LocalExec::Distinct);
       }
-      if state.limit.is_some() || state.offset_non_const {
+      if needs_local_limit(&state) {
         local_li.push(LocalExec::Limit);
       }
       let read = self.read_strategy();
       let out_field_li = state.out_ty_li.clone();
       let offset_li = output_offset_li(out_col_cnt(&state));
-      let primary_col_id_li = state.primary_col_id_li.clone();
       return Ok(PushdownPlan {
         exec_li,
         local_li,
@@ -450,12 +449,17 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         runtime_filter: None,
         output_offset_li: offset_li,
         out_field_li,
-        primary_col_id_li,
+        primary_col_id_li: Vec::new(),
         req_type: REQ_TYPE_DAG,
         scan_route,
       });
     }
 
+    let order_preserved = state.agg.is_none()
+      && state.window.is_none()
+      && !state.distinct
+      && !state.filter_above
+      && !state.has_join;
     let mut pushed_sort = false;
     if let Some(index) = &state.index {
       let supports = self
@@ -475,8 +479,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         // virtual scope column instead of taking it from the trailing slice.
         let mut primary_col_id_li = handle_col_id_li(&self.plan, index, 1);
         register_scope_col(&mut primary_col_id_li, index.scope_id);
-        state.primary_col_id_li = primary_col_id_li.clone();
         let (desc, sort_ok) = self.index_sort_ok(index, &state);
+        pushed_sort = sort_ok && order_preserved;
         exec_li.push(TiKvExec::IndexScan {
           desc,
           index_id: index.index_id,
@@ -484,48 +488,59 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           primary_col_id_li,
           scope_id: index.scope_id,
         });
-        pushed_sort = sort_ok;
       } else {
         local_li.push(LocalExec::KvScan);
       }
     } else if let Some(scan) = &state.scan {
-      let mut primary_col_id_li = self
-        .plan
-        .col_ref_li
-        .get(scan.col_li.start as usize)
-        .copied()
-        .map_or_else(Vec::new, |col| vec![col]);
+      let mut primary_col_id_li = primary_col_id_li(&self.plan, scan);
       register_scope_col(&mut primary_col_id_li, scan.scope_id);
-      state.primary_col_id_li = primary_col_id_li.clone();
-      let (desc, sort_ok) = table_sort_ok(&self.plan, scan, &state);
+      let (desc, sort_ok) = table_sort_ok::<D>(&self.plan, scan, &state);
+      pushed_sort = sort_ok && order_preserved;
       exec_li.push(TiKvExec::TableScan {
         desc,
         primary_col_id_li,
         scope_id: scan.scope_id,
       });
-      pushed_sort = sort_ok;
+    }
+    let primary_col_id_li = state
+      .scan
+      .as_ref()
+      .map(|scan| primary_col_id_li(&self.plan, scan))
+      .unwrap_or_default();
+    let mut primary_col_id_li = primary_col_id_li;
+    if let Some(scan) = &state.scan {
+      register_scope_col(&mut primary_col_id_li, scan.scope_id);
+    }
+    if let Some(index) = &state.index {
+      primary_col_id_li = handle_col_id_li(&self.plan, index, 1);
+      register_scope_col(&mut primary_col_id_li, index.scope_id);
     }
 
     // The scan branch above has populated the handle columns, so the output
     // metadata is built only now.
     let out_field_li = state.out_ty_li.clone();
     let offset_li = output_offset_li(out_col_cnt(&state));
-    let primary_col_id_li = state.primary_col_id_li.clone();
 
     if !exec_li.is_empty() {
       let local_cnt = self.push_selection(&state, &mut exec_li, &mut local_li);
-      let offset_ok = !state.offset_non_const;
+      let offset_ok = !state.offset_non_const && !state.limit_non_const;
       let row_limit = state
         .limit
         .zip(state.offset)
         .map(|(limit, offset)| limit.saturating_add(offset));
       let simple_input =
         state.agg.is_none() && state.window.is_none() && !state.distinct && !state.filter_above;
-      if state.project_cnt > 0
+      let projection_ok = state.project_cnt > 0
         && state.agg.is_none()
         && state.window.is_none()
+        && !state.distinct
         && !state.filter_above
-      {
+        && state.sort_cnt == 0
+        && state.above_filter_cnt == 0
+        && local_cnt == 0
+        && !state.has_join
+        && self.projection_safe(&state);
+      if projection_ok {
         exec_li.push(TiKvExec::Projection {
           item_cnt: state.project_cnt,
         });
@@ -603,7 +618,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if state.distinct {
         local_li.push(LocalExec::Distinct);
       }
-      if state.limit.is_some() || state.offset_non_const || state.offset.unwrap_or(0) > 0 {
+      if needs_local_limit(&state) {
         local_li.push(LocalExec::Limit);
       }
     }
@@ -626,17 +641,38 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     })
   }
 
+  /// Whether every projection expression is safe to evaluate inside TiKV.
+  fn projection_safe(&self, state: &WalkState) -> bool {
+    let (col_hint_li, param_hint_li) = self.schema_hint(state);
+    let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
+    state.project_item_li.iter().all(|expr| {
+      if state.rls && !is_leakproof(&self.plan, *expr) {
+        return false;
+      }
+      if !dialect_pushdown_safe::<D>(&self.plan, *expr, &hint) {
+        return false;
+      }
+      matches!(
+        is_tikv_pushable(&self.plan.expr, *expr, &hint),
+        TiKvPushdownPolicy::ExactPushable
+      )
+    })
+  }
+
+  /// Forces a linear-consistent read strategy for locking or writing statements.
   fn read_strategy(&self) -> ReadStrategy {
     let base = if self.ctx.cop_cache {
       ReadStrategy::cop_cache()
     } else {
       ReadStrategy::store_batch()
     };
+    let read_only = self.plan.lock_li.is_empty() && self.plan.stmt_kind == StmtKind::Select;
     base
       .with_replica_read(self.ctx.replica_read)
       .with_stale_read(self.ctx.stale_read)
       .with_busy_threshold_ms(self.ctx.busy_threshold_ms)
       .with_rc_check_ts(self.ctx.rc_check_ts)
+      .with_read_only(read_only)
   }
 
   fn range_li(&self, state: &WalkState, scope_id: Option<ScopeId>) -> Result<Vec<KeyRange>> {
@@ -646,6 +682,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         None => KeyRange::all(),
       }]);
     };
+    if key_slot == u32::MAX {
+      return Ok(vec![match scope_id {
+        Some(scope) => scope_range(scope),
+        None => KeyRange::all(),
+      }]);
+    }
     let mut acc: Option<Vec<KeyRange>> = None;
     for &filter in &state.filter_li {
       // Pruning the key range also happens before the security barrier: a
@@ -673,13 +715,18 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     exec_li: &mut Vec<TiKvExec>,
     local_li: &mut Vec<LocalExec>,
   ) -> u32 {
+    let mut local_cnt = state.above_filter_cnt;
     if state.filter_li.is_empty() {
-      return 0;
+      if local_cnt > 0 {
+        local_li.push(LocalExec::LocalFilter {
+          pred_cnt: local_cnt,
+        });
+      }
+      return local_cnt;
     }
     let (col_hint_li, param_hint_li) = self.schema_hint(state);
     let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
     let mut push_li = Vec::new();
-    let mut local_cnt = 0u32;
     // Evaluate RLS predicates ahead of user filters to preserve security-barrier order.
     let ordered_filter_li: Vec<ExprId> = state
       .rls_filter_li
@@ -733,16 +780,40 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
 
   fn schema_hint(&self, state: &WalkState) -> (Vec<ColumnHint>, Vec<ColumnHint>) {
     let mut col_hint_li = self.ctx.col_hint_li.clone();
+    let max_slot = self
+      .plan
+      .expr
+      .node_li()
+      .iter()
+      .filter_map(|node| match node {
+        ExprNode::Column(slot) => Some(*slot as usize),
+        _ => None,
+      })
+      .max();
+    if let Some(max_slot) = max_slot
+      && col_hint_li.len() <= max_slot
+    {
+      col_hint_li.resize(max_slot + 1, ColumnHint::new(SqlType::Unknown));
+    }
+    // Fill slots reserved above with the real column type; an already-known
+    // hint from the caller always wins.
     for (index, node) in self.plan.expr.node_li().iter().enumerate() {
-      if let ExprNode::Column(slot) = node
-        && col_hint_li.len() <= *slot as usize
-      {
-        let ty = self
-          .plan
-          .expr_ty_li
-          .get(index)
-          .map_or(SqlType::Unknown, |ty| ty.sql_type);
-        col_hint_li.resize(*slot as usize + 1, ColumnHint::new(ty));
+      let ExprNode::Column(slot) = node else {
+        continue;
+      };
+      let Some(hint) = col_hint_li.get_mut(*slot as usize) else {
+        continue;
+      };
+      if hint.kind != SqlType::Unknown {
+        continue;
+      }
+      let ty = self
+        .plan
+        .expr_ty_li
+        .get(index)
+        .map_or(SqlType::Unknown, |ty| ty.sql_type);
+      if ty != SqlType::Unknown {
+        *hint = ColumnHint::new(ty);
       }
     }
     let _ = state;
@@ -806,19 +877,43 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       return (false, false);
     }
     match key.dir {
-      SortDir::Asc => (false, true),
+      SortDir::Asc | SortDir::Default => (false, true),
       SortDir::Desc => (true, true),
-      SortDir::Default => (false, false),
     }
   }
 
-  fn walk(&self, id: PlanId, state: &mut WalkState) -> Result<()> {
+  /// Post-order walk: every operator merges its children before deciding
+  /// whether a filter sits above a shape-changing operator.
+  fn walk(&self, id: PlanId, active: &mut [bool]) -> Result<WalkState> {
+    let index = id.index();
+    if index >= self.plan.node_li.len() {
+      return Err(Error::InvalidPlan("plan node is missing"));
+    }
+    if active[index] {
+      // Recursive CTE back-edge: stop descending and keep the plan local.
+      return Ok(WalkState {
+        barrier: true,
+        ..WalkState::default()
+      });
+    }
+    active[index] = true;
+    let state = self.walk_node(id, active);
+    active[index] = false;
+    state
+  }
+
+  fn walk_node(&self, id: PlanId, active: &mut [bool]) -> Result<WalkState> {
     let Some(node) = self.plan.node(id) else {
       return Err(Error::InvalidPlan("plan node is missing"));
     };
     match node {
       PlanNode::Scan(scan) => {
-        state.key_slot = Some(scan.key_slot);
+        let mut state = WalkState {
+          key_slot: Some(scan.key_slot),
+          scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
+          scan: Some(scan.clone()),
+          ..WalkState::default()
+        };
         let rls = self.plan.is_rls_scan(id);
         if let Some(filter) = scan.filter {
           state.filter_li.push(filter);
@@ -827,12 +922,15 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
             state.rls_filter_li.push(filter);
           }
         }
-        state.scan_col_cnt = scan.col_li.end.saturating_sub(scan.col_li.start);
-        state.scan = Some(scan.clone());
-        Ok(())
+        Ok(state)
       }
       PlanNode::IndexScan(scan) => {
-        state.key_slot = Some(scan.key_slot);
+        let mut state = WalkState {
+          key_slot: Some(scan.key_slot),
+          scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
+          index: Some(scan.clone()),
+          ..WalkState::default()
+        };
         let rls = self.plan.is_rls_scan(id);
         if let Some(filter) = scan.filter {
           state.filter_li.push(filter);
@@ -841,40 +939,49 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
             state.rls_filter_li.push(filter);
           }
         }
-        state.scan_col_cnt = scan.col_li.end.saturating_sub(scan.col_li.start);
-        state.index = Some(scan.clone());
-        Ok(())
+        Ok(state)
       }
       PlanNode::Filter { input, pred } => {
-        if state.agg.is_some() || state.window.is_some() || state.barrier {
+        let mut state = self.walk(*input, active)?;
+        if state.shape_changed || state.barrier {
           state.filter_above = true;
+          state.above_filter_cnt = state.above_filter_cnt.saturating_add(1);
+        } else {
+          state.filter_li.push(*pred);
         }
-        state.filter_li.push(*pred);
-        self.walk(*input, state)
+        Ok(state)
       }
       PlanNode::Project { input, item_li } => {
+        let mut state = self.walk(*input, active)?;
         state.project_cnt = item_li.end.saturating_sub(item_li.start);
-        // The outermost projection defines the result schema, so its item
-        // types become the response `FieldType` list.
-        if state.out_ty_li.is_empty() {
-          for index in item_li.start..item_li.end {
-            if let Some(item) = self.plan.project_item_li.get(index as usize) {
-              state.out_ty_li.push(self.plan.expr_ty(item.expr).sql_type);
-            }
+        state.project_item_li.clear();
+        // The outermost projection defines the result schema; a later
+        // post-order visit overwrites an inner projection's metadata.
+        state.out_ty_li.clear();
+        for index in item_li.start..item_li.end {
+          if let Some(item) = self.plan.project_item_li.get(index as usize) {
+            state.project_item_li.push(item.expr);
+            state.out_ty_li.push(self.plan.expr_ty(item.expr).sql_type);
           }
         }
-        self.walk(*input, state)
+        state.shape_changed = true;
+        Ok(state)
       }
       PlanNode::Aggregate(agg) => {
+        let mut state = self.walk(agg.input, active)?;
         state.agg = Some(agg.clone());
-        self.walk(agg.input, state)
+        state.shape_changed = true;
+        Ok(state)
       }
       PlanNode::Window(window) => {
-        state.window = Some(window.clone());
+        let mut state = self.walk(window.input, active)?;
         state.window_k = window_limit(&self.plan, window, &state.filter_li);
-        self.walk(window.input, state)
+        state.window = Some(window.clone());
+        state.shape_changed = true;
+        Ok(state)
       }
       PlanNode::Sort { input, key_li } => {
+        let mut state = self.walk(*input, active)?;
         state.sort_key_li.clear();
         for index in key_li.start..key_li.end {
           if let Some(key) = self.plan.sort_key_li.get(index as usize) {
@@ -884,23 +991,32 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           }
         }
         state.sort_cnt = state.sort_key_li.len() as u32;
-        self.walk(*input, state)
+        Ok(state)
       }
       PlanNode::Limit {
         input,
         limit,
         offset,
       } => {
-        if state.limit.is_some() || state.offset.is_some() || state.offset_non_const {
+        let mut state = self.walk(*input, active)?;
+        if state.limit.is_some()
+          || state.offset.is_some()
+          || state.offset_non_const
+          || state.limit_non_const
+        {
           // Nested `Limit` nodes cannot safely merge pushed bounds into one scan limit.
           state.limit = None;
           state.offset = None;
+          state.limit_non_const = true;
           state.offset_non_const = true;
           state.filter_above = true;
           state.barrier = true;
         } else {
           if let Some(limit) = limit {
-            state.limit = literal_u64(&self.plan, *limit);
+            match literal_u64(&self.plan, *limit) {
+              Some(value) => state.limit = Some(value),
+              None => state.limit_non_const = true,
+            }
           }
           match offset {
             Some(offset) => match literal_u64(&self.plan, *offset) {
@@ -910,18 +1026,21 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
             None => state.offset = Some(0),
           }
         }
-        self.walk(*input, state)
+        state.shape_changed = true;
+        Ok(state)
       }
       PlanNode::Distinct { input, .. } => {
+        let mut state = self.walk(*input, active)?;
         state.distinct = true;
-        self.walk(*input, state)
+        state.shape_changed = true;
+        Ok(state)
       }
-      PlanNode::Lateral { input, .. } | PlanNode::CteRef(input) => self.walk(*input, state),
-      PlanNode::Join(_) => {
-        state.has_join = true;
-        state.barrier = true;
-        Ok(())
-      }
+      PlanNode::Lateral { input, .. } | PlanNode::CteRef(input) => self.walk(*input, active),
+      PlanNode::Join(_) => Ok(WalkState {
+        has_join: true,
+        barrier: true,
+        ..WalkState::default()
+      }),
       PlanNode::SetOp { .. }
       | PlanNode::Values(_)
       | PlanNode::TableFunc(_)
@@ -933,15 +1052,15 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       | PlanNode::Merge(_)
       | PlanNode::Copy(_)
       | PlanNode::Ddl(_)
-      | PlanNode::Explain(_) => {
-        state.unsupported = true;
-        state.barrier = true;
-        Ok(())
-      }
-      PlanNode::SingleRow => {
-        state.unsupported = true;
-        Ok(())
-      }
+      | PlanNode::Explain(_) => Ok(WalkState {
+        unsupported: true,
+        barrier: true,
+        ..WalkState::default()
+      }),
+      PlanNode::SingleRow => Ok(WalkState {
+        unsupported: true,
+        ..WalkState::default()
+      }),
     }
   }
 }
@@ -958,813 +1077,29 @@ struct WalkState {
   rls_filter_li: Vec<ExprId>,
   /// Whether a row-security predicate filters this scan.
   rls: bool,
+  /// Count of filters that sit above a shape-changing operator.
+  above_filter_cnt: u32,
   sort_key_li: Vec<SortKey>,
   sort_cnt: u32,
   limit: Option<u64>,
   offset: Option<u64>,
   offset_non_const: bool,
+  limit_non_const: bool,
   project_cnt: u32,
+  project_item_li: Vec<ExprId>,
   key_slot: Option<u32>,
   has_join: bool,
-  kv_scan: bool,
   distinct: bool,
   unsupported: bool,
   barrier: bool,
   filter_above: bool,
+  /// Whether an operator between the scan and this point changed row shape.
+  shape_changed: bool,
   out_ty_li: Vec<SqlType>,
-  primary_col_id_li: Vec<ColId>,
   scan_col_cnt: u32,
 }
 
-/// Null placement a forward or reverse primary-key scan produces.
-const fn natural_scan_nulls(dir: SortDir) -> NullOrder {
-  match dir {
-    SortDir::Desc => NullOrder::Last,
-    SortDir::Default | SortDir::Asc => NullOrder::First,
-  }
-}
+mod helpers;
 
-/// Whether `ty` is one of the unsigned integer widths.
-const fn is_unsigned_type(ty: SqlType) -> bool {
-  matches!(
-    ty,
-    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
-  )
-}
-
-/// Whether `D` evaluates every operator in `root` identically inside TiKV.
-fn dialect_pushdown_safe<D: SqlDialect>(
-  plan: &PlanRef<'_>,
-  root: ExprId,
-  hint: &SchemaHint<'_>,
-) -> bool {
-  let mut safe = true;
-  visit_expr(plan, root, &mut |_, node| match node {
-    ExprNode::Binary {
-      op: BinaryOp::Div | BinaryOp::Mod,
-      ..
-    } => safe &= D::tikv_pushdown_safe(PushdownFeature::DivExpr),
-    ExprNode::Binary {
-      op: BinaryOp::Concat,
-      ..
-    } => safe &= D::tikv_pushdown_safe(PushdownFeature::ConcatExpr),
-    ExprNode::Binary {
-      op: BinaryOp::LikeInsensitive,
-      ..
-    } => safe &= D::tikv_pushdown_safe(PushdownFeature::CaseInsensitiveLike),
-    ExprNode::Text("") => safe &= D::tikv_pushdown_safe(PushdownFeature::EmptyStringNull),
-    ExprNode::Param(slot) => {
-      if matches!(
-        plan.slot_li.get(*slot as usize),
-        Some(Slot::Literal(BoundValue::Text(text))) if text.is_empty()
-      ) {
-        safe &= D::tikv_pushdown_safe(PushdownFeature::EmptyStringNull);
-      }
-    }
-    ExprNode::Column(slot) => {
-      if hint
-        .column(*slot)
-        .is_some_and(|col| is_unsigned_type(col.kind))
-      {
-        safe &= D::tikv_pushdown_safe(PushdownFeature::UnsignedInt);
-      }
-    }
-    ExprNode::Null
-    | ExprNode::Bool(_)
-    | ExprNode::Int1(_)
-    | ExprNode::Uint1(_)
-    | ExprNode::Int2(_)
-    | ExprNode::Uint2(_)
-    | ExprNode::Int4(_)
-    | ExprNode::Uint4(_)
-    | ExprNode::Int8(_)
-    | ExprNode::Uint8(_)
-    | ExprNode::Int128(_)
-    | ExprNode::Uint128(_)
-    | ExprNode::Float4(_)
-    | ExprNode::Float8(_)
-    | ExprNode::Text(_)
-    | ExprNode::Bytea(_)
-    | ExprNode::Uuid(_)
-    | ExprNode::Unary { .. }
-    | ExprNode::Cast { .. }
-    | ExprNode::And(..)
-    | ExprNode::Or(..)
-    | ExprNode::Not(_)
-    | ExprNode::IsDistinct { .. }
-    | ExprNode::Case { .. }
-    | ExprNode::Coalesce(_)
-    | ExprNode::NullIf(..)
-    | ExprNode::FuncCall { .. }
-    | ExprNode::Binary { .. } => {}
-  });
-  safe
-}
-
-/// Number of columns emitted when no projection sits above the scan.
-fn out_col_cnt(state: &WalkState) -> usize {
-  if state.out_ty_li.is_empty() {
-    state.scan_col_cnt as usize
-  } else {
-    state.out_ty_li.len()
-  }
-}
-
-/// Whether one binary operator can be evaluated without raising an error.
-///
-/// This is the conservative `LEAKPROOF` whitelist used in front of a
-/// row-security barrier: arithmetic that can overflow or divide by zero,
-/// pattern matching, concatenation and every user function stay out.
-const fn binary_leakproof(op: BinaryOp) -> bool {
-  matches!(
-    op,
-    BinaryOp::Eq
-      | BinaryOp::Ne
-      | BinaryOp::Lt
-      | BinaryOp::Le
-      | BinaryOp::Gt
-      | BinaryOp::Ge
-      | BinaryOp::BitAnd
-      | BinaryOp::BitOr
-      | BinaryOp::BitXor
-  )
-}
-
-/// Whether `expr` is safe to evaluate before a row-security predicate.
-fn is_leakproof(plan: &PlanRef<'_>, expr: ExprId) -> bool {
-  let Some(node) = plan.expr.node(expr) else {
-    return false;
-  };
-  match node {
-    ExprNode::Null
-    | ExprNode::Bool(_)
-    | ExprNode::Int1(_)
-    | ExprNode::Uint1(_)
-    | ExprNode::Int2(_)
-    | ExprNode::Uint2(_)
-    | ExprNode::Int4(_)
-    | ExprNode::Uint4(_)
-    | ExprNode::Int8(_)
-    | ExprNode::Uint8(_)
-    | ExprNode::Int128(_)
-    | ExprNode::Uint128(_)
-    | ExprNode::Float4(_)
-    | ExprNode::Float8(_)
-    | ExprNode::Text(_)
-    | ExprNode::Bytea(_)
-    | ExprNode::Uuid(_)
-    | ExprNode::Column(_)
-    | ExprNode::Param(_) => true,
-    ExprNode::Unary { op, arg } => {
-      matches!(
-        op,
-        UnaryOp::Not
-          | UnaryOp::IsNull
-          | UnaryOp::IsNotNull
-          | UnaryOp::IsTrue
-          | UnaryOp::IsFalse
-          | UnaryOp::IsUnknown
-          | UnaryOp::BitNot
-      ) && is_leakproof(plan, *arg)
-    }
-    ExprNode::Binary { op, left, right } => {
-      binary_leakproof(*op) && is_leakproof(plan, *left) && is_leakproof(plan, *right)
-    }
-    ExprNode::And(left, right) | ExprNode::Or(left, right) => {
-      is_leakproof(plan, *left) && is_leakproof(plan, *right)
-    }
-    ExprNode::Not(inner) => is_leakproof(plan, *inner),
-    ExprNode::IsDistinct { left, right, .. } => {
-      is_leakproof(plan, *left) && is_leakproof(plan, *right)
-    }
-    // Casts, `CASE`, `COALESCE`, `NULLIF` and every function call may raise.
-    ExprNode::Cast { .. }
-    | ExprNode::Case { .. }
-    | ExprNode::Coalesce(_)
-    | ExprNode::NullIf(..)
-    | ExprNode::FuncCall { .. } => false,
-  }
-}
-
-/// Splits a conjunctive predicate into its top-level `AND` leaves.
-pub fn conjunct_li(plan: &PlanRef<'_>, root: ExprId) -> Vec<ExprId> {
-  let mut out = Vec::new();
-  let mut stack = vec![root];
-  while let Some(id) = stack.pop() {
-    match plan.expr.node(id) {
-      Some(ExprNode::And(left, right)) => {
-        stack.push(*left);
-        stack.push(*right);
-      }
-      Some(_) => out.push(id),
-      None => {}
-    }
-  }
-  out.reverse();
-  out
-}
-
-/// Classifies one logical aggregate for TiKV pushdown.
-pub fn analyze_aggregate(
-  plan: &PlanRef<'_>,
-  agg: &AggregateNode,
-  hint_li: &[ColumnHint],
-) -> AggAnalysis {
-  let mut partial: Option<PartialAggKind> = None;
-  for index in agg.group_li.start..agg.group_li.end {
-    let Some(expr) = plan.expr_ref_li.get(index as usize) else {
-      continue;
-    };
-    if let Some(reason) = group_key_blacklist(plan, *expr, hint_li) {
-      return AggAnalysis {
-        pushable: false,
-        partial: None,
-        two_stage: true,
-        reason: Some(reason),
-      };
-    }
-  }
-  for index in agg.agg_li.start..agg.agg_li.end {
-    let Some(&agg_ref) = plan.agg_ref_li.get(index as usize) else {
-      continue;
-    };
-    let Some(item) = plan.agg_item_li.get(agg_ref as usize) else {
-      continue;
-    };
-    if let Some(reason) = blacklist(item, plan, hint_li) {
-      return AggAnalysis {
-        pushable: false,
-        partial: None,
-        two_stage: true,
-        reason: Some(reason),
-      };
-    }
-    let kind = match item.func {
-      AggFunc::Avg => Some(PartialAggKind::Avg),
-      AggFunc::VarPop => Some(PartialAggKind::VarPop),
-      AggFunc::VarSamp => Some(PartialAggKind::VarSamp),
-      other => Some(PartialAggKind::Plain(other)),
-    };
-    partial = match (partial, kind) {
-      (Some(existing), Some(next)) if existing != next => {
-        return AggAnalysis {
-          pushable: false,
-          partial: None,
-          two_stage: true,
-          reason: Some("mixed partial aggregate families"),
-        };
-      }
-      (Some(existing), _) => Some(existing),
-      (None, next) => next,
-    };
-  }
-  AggAnalysis {
-    pushable: true,
-    partial,
-    two_stage: matches!(
-      partial,
-      Some(PartialAggKind::Avg | PartialAggKind::VarPop | PartialAggKind::VarSamp)
-    ),
-    reason: None,
-  }
-}
-
-fn blacklist(item: &AggItem, plan: &PlanRef<'_>, hint_li: &[ColumnHint]) -> Option<&'static str> {
-  if matches!(item.func, AggFunc::StringAgg | AggFunc::ArrayAgg) {
-    return Some("string or array aggregate");
-  }
-  if item.distinct && !matches!(item.func, AggFunc::Min | AggFunc::Max) {
-    return Some("DISTINCT aggregate");
-  }
-  if item.filter.is_some() {
-    return Some("aggregate FILTER");
-  }
-  if let Some(arg) = item.arg
-    && let Some(reason) = expr_agg_blacklist(plan, arg, hint_li)
-  {
-    return Some(reason);
-  }
-  if let Some(delim) = item.delim
-    && expr_blacklist(plan, delim, hint_li).is_some()
-  {
-    return Some("unsafe string delimiter");
-  }
-  None
-}
-
-fn group_key_blacklist(
-  plan: &PlanRef<'_>,
-  root: ExprId,
-  hint_li: &[ColumnHint],
-) -> Option<&'static str> {
-  let mut reason = None;
-  visit_expr(plan, root, &mut |id, node| {
-    if reason.is_some() {
-      return;
-    }
-    if let ExprNode::Column(slot) = node {
-      match hint_li.get(*slot as usize) {
-        Some(hint) => {
-          if matches!(hint.kind, SqlType::Float4 | SqlType::Float8) {
-            reason = Some("unverified stream aggregation over a float key");
-          } else if hint.kind == SqlType::Numeric
-            && !matches!(hint.numeric_prec, Some(prec) if prec <= 38)
-          {
-            reason = Some("numeric precision exceeds TiKV MyDecimal");
-          } else if hint.collation == CollationHint::Locale {
-            reason = Some("non-binary collation in stream aggregation");
-          }
-        }
-        None if plan.expr_ty(id).sql_type == SqlType::Numeric => {
-          reason = Some("numeric precision exceeds TiKV MyDecimal");
-        }
-        None => {}
-      }
-    }
-    if reason.is_none()
-      && matches!(plan.expr_ty(id).sql_type, SqlType::Float4 | SqlType::Float8)
-      && !matches!(node, ExprNode::Column(_))
-    {
-      reason = Some("unverified stream aggregation over a float expression");
-    }
-  });
-  reason
-}
-
-fn expr_agg_blacklist(
-  plan: &PlanRef<'_>,
-  root: ExprId,
-  hint_li: &[ColumnHint],
-) -> Option<&'static str> {
-  expr_blacklist(plan, root, hint_li).map(|_| "unsafe aggregate argument")
-}
-
-fn expr_blacklist(plan: &PlanRef<'_>, root: ExprId, hint_li: &[ColumnHint]) -> Option<()> {
-  let mut unsafe_expr = false;
-  visit_expr(plan, root, &mut |id, node| {
-    if let ExprNode::Column(slot) = node {
-      match hint_li.get(*slot as usize) {
-        Some(hint) => {
-          if hint.kind == SqlType::Numeric && !matches!(hint.numeric_prec, Some(prec) if prec <= 38)
-          {
-            unsafe_expr = true;
-          }
-          if hint.collation == CollationHint::Locale {
-            unsafe_expr = true;
-          }
-        }
-        None if plan.expr_ty(id).sql_type == SqlType::Numeric => unsafe_expr = true,
-        None => {}
-      }
-    } else if plan.expr_ty(id).sql_type == SqlType::Numeric {
-      unsafe_expr = true;
-    }
-  });
-  if unsafe_expr { Some(()) } else { None }
-}
-
-fn visit_expr(plan: &PlanRef<'_>, root: ExprId, visit: &mut impl FnMut(ExprId, &ExprNode)) {
-  let Some(node) = plan.expr.node(root) else {
-    return;
-  };
-  visit(root, node);
-  match node {
-    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-      visit_expr(plan, *arg, visit);
-    }
-    ExprNode::Binary { left, right, .. }
-    | ExprNode::And(left, right)
-    | ExprNode::Or(left, right)
-    | ExprNode::IsDistinct { left, right, .. }
-    | ExprNode::NullIf(left, right) => {
-      visit_expr(plan, *left, visit);
-      visit_expr(plan, *right, visit);
-    }
-    ExprNode::Case { when_li, default } => {
-      for index in when_li.start..when_li.end {
-        if let Some(arg) = plan.expr.arg(index) {
-          visit_expr(plan, arg, visit);
-        }
-      }
-      visit_expr(plan, *default, visit);
-    }
-    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-      for index in range.start..range.end {
-        if let Some(arg) = plan.expr.arg(index) {
-          visit_expr(plan, arg, visit);
-        }
-      }
-    }
-    ExprNode::Null
-    | ExprNode::Bool(_)
-    | ExprNode::Int1(_)
-    | ExprNode::Uint1(_)
-    | ExprNode::Int2(_)
-    | ExprNode::Uint2(_)
-    | ExprNode::Int4(_)
-    | ExprNode::Uint4(_)
-    | ExprNode::Int8(_)
-    | ExprNode::Uint8(_)
-    | ExprNode::Int128(_)
-    | ExprNode::Uint128(_)
-    | ExprNode::Float4(_)
-    | ExprNode::Float8(_)
-    | ExprNode::Text(_)
-    | ExprNode::Bytea(_)
-    | ExprNode::Uuid(_)
-    | ExprNode::Column(_)
-    | ExprNode::Param(_) => {}
-  }
-}
-
-/// Extracts a `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)` top-N.
-pub fn detect_partition_top_n(
-  plan: &PlanRef<'_>,
-  window: &WindowNode,
-  k: Option<u64>,
-) -> Option<PartitionTopN> {
-  let k = k?;
-  if k == 0 || window.window_li.end.saturating_sub(window.window_li.start) != 1 {
-    return None;
-  }
-  if let Some(index) = (window.window_li.start..window.window_li.end).next() {
-    let window_ref = plan.window_ref_li.get(index as usize)?;
-    let item: &WindowItem = plan.window_item_li.get(*window_ref as usize)?;
-    if !matches!(
-      item.func,
-      WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank
-    ) || item.partition_li.end <= item.partition_li.start
-      || item.order_li.end <= item.order_li.start
-    {
-      return None;
-    }
-    let mut partition_by = Vec::new();
-    for expr_index in item.partition_li.start..item.partition_li.end {
-      let expr = plan.expr_ref_li.get(expr_index as usize)?;
-      match plan.expr.node(*expr) {
-        Some(ExprNode::Column(slot)) => partition_by.push(*slot),
-        _ => return None,
-      }
-    }
-    let mut order_li = Vec::new();
-    for key_index in item.order_li.start..item.order_li.end {
-      if let Some(key) = plan.sort_key_li.get(key_index as usize) {
-        order_li.push(*key);
-      }
-    }
-    return Some(PartitionTopN {
-      partition_by,
-      order_li,
-      k,
-    });
-  }
-  None
-}
-
-/// Resolves a sort key that projects a hidden item back to its expression.
-fn resolve_sort_expr(plan: &PlanRef<'_>, input: PlanId, expr: ExprId) -> ExprId {
-  let Some(ExprNode::Column(slot)) = plan.expr.node(expr) else {
-    return expr;
-  };
-  let Some(PlanNode::Project { item_li, .. }) = plan.node(input) else {
-    return expr;
-  };
-  let Some(index) = item_li.start.checked_add(*slot) else {
-    return expr;
-  };
-  if index >= item_li.end {
-    return expr;
-  }
-  plan
-    .project_item_li
-    .get(index as usize)
-    .map_or(expr, |item| item.expr)
-}
-
-/// Extracts a vector `ORDER BY distance LIMIT k`.
-pub fn detect_vector_top_n(
-  plan: &PlanRef<'_>,
-  sort_key_li: &[SortKey],
-  k: Option<u64>,
-) -> Option<VectorTopN> {
-  let k = k?;
-  let key = sort_key_li.first()?;
-  if key.dir != SortDir::Asc {
-    return None;
-  }
-  let metric = match plan.expr.node(key.expr)? {
-    ExprNode::FuncCall { id, .. } if is_vector_metric(*id) => *id,
-    _ => return None,
-  };
-  Some(VectorTopN { metric, k })
-}
-
-fn is_vector_metric(id: FuncId) -> bool {
-  matches!(
-    id,
-    FuncId::VecL1Distance
-      | FuncId::VecL2Distance
-      | FuncId::VecCosineDistance
-      | FuncId::VecNegativeInnerProduct
-  )
-}
-
-fn window_limit(plan: &PlanRef<'_>, window: &WindowNode, filter_li: &[ExprId]) -> Option<u64> {
-  filter_li
-    .iter()
-    .find_map(|filter| partition_limit(plan, window, slice::from_ref(filter)))
-    .or_else(|| {
-      window
-        .qualify
-        .and_then(|qualify| qualify_limit(plan, qualify))
-    })
-}
-
-fn qualify_limit(plan: &PlanRef<'_>, qualify: ExprId) -> Option<u64> {
-  for conjunct in conjunct_li(plan, qualify) {
-    let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(conjunct) else {
-      continue;
-    };
-    if !matches!(op, BinaryOp::Le | BinaryOp::Lt) {
-      continue;
-    }
-    let slot = match plan.expr.node(*left)? {
-      ExprNode::Param(slot) => *slot,
-      ExprNode::Column(slot) => *slot,
-      _ => continue,
-    };
-    if !matches!(plan.slot_li.get(slot as usize), Some(Slot::Window(_))) {
-      continue;
-    }
-    let Some(value) = literal_u64(plan, *right) else {
-      continue;
-    };
-    return Some(if *op == BinaryOp::Lt {
-      value.saturating_sub(1)
-    } else {
-      value
-    });
-  }
-  None
-}
-
-fn partition_limit(plan: &PlanRef<'_>, window: &WindowNode, filter_li: &[ExprId]) -> Option<u64> {
-  for filter in filter_li {
-    for conjunct in conjunct_li(plan, *filter) {
-      let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(conjunct) else {
-        continue;
-      };
-      if !matches!(op, BinaryOp::Le | BinaryOp::Lt) {
-        continue;
-      }
-      let Some(ExprNode::Column(slot)) = plan.expr.node(*left) else {
-        continue;
-      };
-      if *slot < window.input_col_len {
-        continue;
-      }
-      let Some(value) = literal_u64(plan, *right) else {
-        continue;
-      };
-      return Some(if *op == BinaryOp::Lt {
-        value.saturating_sub(1)
-      } else {
-        value
-      });
-    }
-  }
-  None
-}
-
-/// Handle columns of one index scan, taken from the tail of its column range.
-fn handle_col_id_li(
-  plan: &PlanRef<'_>,
-  scan: &IndexScanNode,
-  primary_col_id_len: u32,
-) -> Vec<ColId> {
-  let start = scan.col_li.start as usize;
-  let end = scan.col_li.end as usize;
-  let Some(col_li) = plan.col_ref_li.get(start..end) else {
-    return Vec::new();
-  };
-  let keep = (primary_col_id_len as usize).min(col_li.len());
-  col_li[col_li.len() - keep..].to_vec()
-}
-
-fn table_sort_ok(plan: &PlanRef<'_>, scan: &ScanNode, state: &WalkState) -> (bool, bool) {
-  if state.sort_key_li.len() != 1 {
-    return (false, false);
-  }
-  let key = state.sort_key_li[0];
-  if key.null_order != NullOrder::Default {
-    return (false, false);
-  }
-  let Some(ExprNode::Column(slot)) = plan.expr.node(key.expr) else {
-    return (false, false);
-  };
-  if *slot != scan.key_slot {
-    return (false, false);
-  }
-  match key.dir {
-    SortDir::Asc => (false, true),
-    SortDir::Desc => (true, true),
-    SortDir::Default => (false, false),
-  }
-}
-
-/// Whether every guard bit is proven by declared types and precisions.
-fn guard_satisfied(
-  guard: anydb_expr::PushdownGuard,
-  plan: &PlanRef<'_>,
-  hint: &SchemaHint<'_>,
-  root: ExprId,
-) -> bool {
-  let allowed = PushdownGuard::NON_NAN_FLOAT
-    .union(PushdownGuard::SAFE_NUMERIC)
-    .union(PushdownGuard::SAFE_INTEGER_ARITH)
-    .union(PushdownGuard::SAFE_INTEGER_DIV);
-  if !allowed.contains(guard) {
-    return false;
-  }
-  if guard.contains(PushdownGuard::NON_NAN_FLOAT) && expr_has_float(plan, hint) {
-    return false;
-  }
-  if guard.contains(PushdownGuard::SAFE_NUMERIC) && expr_has_unsafe_numeric(plan, hint) {
-    return false;
-  }
-  if (guard.contains(PushdownGuard::SAFE_INTEGER_ARITH)
-    || guard.contains(PushdownGuard::SAFE_INTEGER_DIV))
-    && expr_has_arith(plan, root)
-  {
-    return false;
-  }
-  true
-}
-
-fn expr_has_arith(plan: &PlanRef<'_>, root: ExprId) -> bool {
-  let mut hit = false;
-  visit_expr(plan, root, &mut |_id, node| {
-    if matches!(
-      node,
-      ExprNode::Unary {
-        op: UnaryOp::Neg | UnaryOp::BitNot,
-        ..
-      } | ExprNode::Binary {
-        op: BinaryOp::Add
-          | BinaryOp::Sub
-          | BinaryOp::Mul
-          | BinaryOp::Div
-          | BinaryOp::Mod
-          | BinaryOp::Shl
-          | BinaryOp::Shr,
-        ..
-      }
-    ) {
-      hit = true;
-    }
-  });
-  hit
-}
-
-fn expr_has_float(plan: &PlanRef<'_>, hint: &SchemaHint<'_>) -> bool {
-  let mut has_float = false;
-  for_each_expr(plan, |id, node| {
-    let kind = match node {
-      ExprNode::Column(slot) => hint.column(*slot).map(|item| item.kind),
-      ExprNode::Param(slot) => hint.param(*slot).map(|item| item.kind),
-      _ => Some(plan.expr_ty(id).sql_type),
-    };
-    if matches!(kind, Some(SqlType::Float4 | SqlType::Float8)) {
-      has_float = true;
-    }
-  });
-  has_float
-}
-
-fn expr_has_unsafe_numeric(plan: &PlanRef<'_>, hint: &SchemaHint<'_>) -> bool {
-  let mut unsafe_numeric = false;
-  for_each_expr(plan, |id, node| {
-    let kind = match node {
-      ExprNode::Column(slot) => {
-        let item = hint.column(*slot);
-        if let Some(item) = item
-          && item.kind == SqlType::Numeric
-          && !matches!(item.numeric_prec, Some(prec) if prec <= 38)
-        {
-          unsafe_numeric = true;
-        }
-        item.map(|item| item.kind)
-      }
-      ExprNode::Param(slot) => hint.param(*slot).map(|item| item.kind),
-      _ => {
-        let kind = plan.expr_ty(id).sql_type;
-        if kind == SqlType::Numeric {
-          unsafe_numeric = true;
-        }
-        Some(kind)
-      }
-    };
-    let _ = kind;
-  });
-  unsafe_numeric
-}
-
-fn for_each_expr(plan: &PlanRef<'_>, mut visit: impl FnMut(ExprId, &ExprNode)) {
-  for (index, node) in plan.expr.node_li().iter().enumerate() {
-    let Ok(index) = u32::try_from(index) else {
-      break;
-    };
-    visit(ExprId(index), node);
-  }
-}
-
-/// Builds a runtime Bloom hint from a large static `IN (...)` list.
-fn static_in_hint(
-  plan: &PlanRef<'_>,
-  filter: ExprId,
-  ctx: &SplitterCtx,
-) -> Option<RuntimeFilterHint> {
-  if matches!(plan.expr.node(filter), Some(ExprNode::Not(_))) {
-    return None;
-  }
-  let mut slot = None;
-  let mut has_null = false;
-  let mut key_li = Vec::new();
-  if !collect_in_values(plan, filter, &mut slot, &mut has_null, &mut key_li) {
-    return None;
-  }
-  if has_null || key_li.len() < 128 {
-    return None;
-  }
-  let hint = slot.and_then(|slot| ctx.col_hint_li.get(slot as usize).copied());
-  if hint.is_some_and(|item| item.collation == CollationHint::Locale) {
-    return None;
-  }
-  let filter = FastLocalBloom::from_keys(&key_li).ok()?;
-  Some(RuntimeFilterHint {
-    kind: RuntimeFilterKind::StaticIn,
-    sql_type: hint.map_or(SqlType::Int8, |item| item.kind),
-    has_null,
-    collation_is_binary: true,
-    build_row_cnt: key_li.len() as u64,
-    filter: Some(filter),
-  })
-}
-
-fn collect_in_values(
-  plan: &PlanRef<'_>,
-  id: ExprId,
-  slot: &mut Option<u32>,
-  has_null: &mut bool,
-  key_li: &mut Vec<Vec<u8>>,
-) -> bool {
-  match plan.expr.node(id) {
-    Some(ExprNode::Or(left, right)) => {
-      collect_in_values(plan, *left, slot, has_null, key_li)
-        && collect_in_values(plan, *right, slot, has_null, key_li)
-    }
-    Some(ExprNode::Binary {
-      op: BinaryOp::Eq,
-      left,
-      right,
-    }) => {
-      let (column, value) = match (plan.expr.node(*left), plan.expr.node(*right)) {
-        (Some(ExprNode::Column(column)), _) => (*column, *right),
-        (_, Some(ExprNode::Column(column))) => (*column, *left),
-        _ => return false,
-      };
-      match slot {
-        Some(existing) if *existing != column => return false,
-        Some(_) => {}
-        None => *slot = Some(column),
-      }
-      if matches!(plan.expr.node(value), Some(ExprNode::Null)) {
-        *has_null = true;
-        return true;
-      }
-      match literal_key_bytes(plan, value) {
-        Some(bytes) => key_li.push(bytes),
-        None => return false,
-      }
-      true
-    }
-    _ => false,
-  }
-}
-
-fn literal_u64(plan: &PlanRef<'_>, id: ExprId) -> Option<u64> {
-  match plan.expr.node(id)? {
-    ExprNode::Int1(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint1(value) => Some(u64::from(*value)),
-    ExprNode::Int2(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint2(value) => Some(u64::from(*value)),
-    ExprNode::Int4(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint4(value) => Some(u64::from(*value)),
-    ExprNode::Int8(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint8(value) => Some(*value),
-    ExprNode::Int128(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint128(value) => u64::try_from(*value).ok(),
-    ExprNode::Cast { arg, .. } => literal_u64(plan, *arg),
-    _ => None,
-  }
-}
+use helpers::*;
+pub use helpers::{analyze_aggregate, conjunct_li, detect_partition_top_n, detect_vector_top_n};

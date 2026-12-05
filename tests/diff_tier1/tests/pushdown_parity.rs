@@ -31,9 +31,9 @@ use anydb_kv::{
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_spi::{AuthLookup, SessionAuth};
 use anydb_plan::{
-  AggFunc, BindContext, PlanIr, PlanNode, RoleContext, SchemaSnapshot, SharedTableSpec,
+  AggFunc, BindContext, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
   opt::{LocalExec, PgSplitter, SplitterCtx, TiKvExec},
-  shared_table,
+  test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
