@@ -248,6 +248,9 @@ where
   K: ForyDecode<'a>,
   V: ForyDecode<'a>,
 {
+  if K::is_option() {
+    return Err(Error::Value("map keys cannot be optional"));
+  }
   if len > MAX_CONTAINER_ITEM {
     return Err(Error::Corrupt("map length exceeds the container limit"));
   }

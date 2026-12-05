@@ -122,6 +122,36 @@ fn frame_checksum_rejects_corruption() {
   assert!(Frame::unpack(&raw_frame).is_err());
 }
 
+/// Payload whose LZ4 savings stay inside the 16-byte frame header cost.
+fn border_payload() -> Vec<u8> {
+  let mut state = 0xdead_beef ^ 512u64;
+  let mut raw: Vec<u8> = (0..512)
+    .map(|_| {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      state as u8
+    })
+    .collect();
+  let fill = raw[0];
+  let tail = raw.len() - 19;
+  raw[tail..].fill(fill);
+  raw
+}
+
+#[test]
+fn adaptive_frame_stays_raw_when_framing_would_grow() {
+  const HEADER_LEN: usize = 16;
+  let raw = border_payload();
+  let compressed = Frame::pack(&raw, FrameCodec::Lz4).unwrap();
+  // The framed copy is larger than the raw payload, so it must be discarded.
+  assert!(compressed.len() >= raw.len());
+  assert!(compressed.len() < raw.len() + HEADER_LEN);
+  let packed = Frame::pack_adaptive(&raw).unwrap();
+  assert_eq!(packed, raw);
+  assert_eq!(Frame::unpack(&packed).unwrap().as_ref(), raw.as_slice());
+}
+
 #[test]
 fn frame_magic_prefix_is_always_framed() {
   let mut raw = b"PFRA".to_vec();

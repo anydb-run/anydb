@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anydb_base::ColId;
 use anydb_fory::{
   DecodeContext, EncodeContext, Error, FieldDef, ForyDecode, ForyEncode, ForyType, ForyTypeDef,
-  MetaRead, MetaWrite, Result, TypeDef, type_id,
+  MetaRead, MetaWrite, Reader, Result, TypeDef, type_id,
 };
 
 #[ctor::ctor(unsafe)]
@@ -604,6 +604,69 @@ fn name_registered_type_rejects_empty_name() {
   assert!(matches!(
     result,
     Err(Error::Schema("name-registered type must have a name"))
+  ));
+}
+
+#[test]
+fn numeric_id_with_empty_named_field_is_rejected() {
+  let result = TypeDef::new(
+    732,
+    "NumericNamed",
+    vec![FieldDef::by_name("", ForyType::I32, false)],
+  );
+  assert!(matches!(
+    result,
+    Err(Error::Schema("name-identified field must have a name"))
+  ));
+}
+
+#[test]
+fn numeric_id_with_named_field_requires_a_type_name() {
+  for name in ["", ".", "ns."] {
+    let result = TypeDef::new(
+      731,
+      name,
+      vec![FieldDef::by_name("v", ForyType::I32, false)],
+    );
+    assert!(
+      matches!(
+        result,
+        Err(Error::Schema("name-registered type must have a name"))
+      ),
+      "name {name:?} must be rejected"
+    );
+  }
+}
+
+// Valid TypeMeta frames the encoder produces for the names "." and "ns.";
+// both carry an empty local name that the reader must reject.
+const EMPTY_TYPE_NAME_FRAME: [u8; 13] = [30, 0, 3, 224, 48, 22, 47, 90, 205, 51, 224, 0, 0];
+const EMPTY_LOCAL_NAME_FRAME: [u8; 15] = [
+  30, 0, 5, 112, 175, 36, 168, 100, 237, 84, 224, 8, 110, 115, 0,
+];
+
+#[test]
+fn wire_name_registered_type_rejects_empty_local_name() {
+  for wire in [
+    EMPTY_TYPE_NAME_FRAME.as_slice(),
+    EMPTY_LOCAL_NAME_FRAME.as_slice(),
+  ] {
+    let mut reader = Reader::new(wire);
+    assert!(matches!(
+      MetaRead::default().read_wire_info(&mut reader, 0),
+      Err(Error::Corrupt("name-registered type must have a name"))
+    ));
+  }
+}
+
+#[test]
+fn optional_map_key_is_rejected_on_decode() {
+  // The encoder already rejects optional keys; an empty map must fail the
+  // same way before any entry is read.
+  let result = BTreeMap::<Option<i32>, i32>::decode(&mut DecodeContext::new(&[0]));
+  assert!(matches!(
+    result,
+    Err(Error::Value("map keys cannot be optional"))
   ));
 }
 

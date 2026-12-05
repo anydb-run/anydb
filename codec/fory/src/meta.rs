@@ -190,6 +190,9 @@ pub(crate) fn read_body(reader: &mut Reader<'_>, depth: usize, is_struct: bool) 
   let name = if register_by_name {
     let namespace = read_meta_string(reader)?;
     let local = read_meta_string(reader)?;
+    if local.is_empty() {
+      return Err(Error::Corrupt("name-registered type must have a name"));
+    }
     if namespace.is_empty() {
       local
     } else {
@@ -310,11 +313,11 @@ pub struct MetaRead {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireInfo {
   /// Wire type id.
-  pub id: u32,
+  pub(crate) id: u32,
   /// Struct TypeDef index when the value carries metadata.
   pub type_def: Option<usize>,
   /// Numeric user type id carried by kinds that declare one.
-  pub user_type_id: Option<u32>,
+  pub(crate) user_type_id: Option<u32>,
 }
 
 impl MetaRead {
