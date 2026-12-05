@@ -246,6 +246,7 @@ fn relation_message() -> PgOutputMsg<'static> {
 
 fn update_message() -> PgOutputMsg<'static> {
   PgOutputMsg::Update {
+    stream_xid: None,
     rel_id: 10,
     // PostgreSQL 19 emits a full-width `'K'` tuple with `'n'` on every
     // non-key column.
@@ -382,6 +383,7 @@ fn full_width_key_tuple_yields_a_key_only_sink_row() {
     state
       .apply(
         &encode(&PgOutputMsg::Delete {
+          stream_xid: None,
           rel_id: 10,
           old: OldTuple::Key(TupleData {
             // Full width: the key sits in the second column.
@@ -412,6 +414,7 @@ fn full_replica_identity_uses_the_whole_row_as_key() {
     state
       .apply(
         &encode(&PgOutputMsg::Delete {
+          stream_xid: None,
           rel_id: 10,
           old: OldTuple::Full(TupleData {
             col_li: vec![TupleValue::Text(b"payload"), TupleValue::Text(b"1")],
@@ -458,6 +461,7 @@ fn delete_without_a_usable_identity_is_rejected() {
     let result = state
       .apply(
         &encode(&PgOutputMsg::Delete {
+          stream_xid: None,
           rel_id: 10,
           old: OldTuple::Key(TupleData {
             col_li: vec![TupleValue::Null],
@@ -516,6 +520,7 @@ fn toast_marker_is_rejected_outside_an_update() {
       .await
       .expect("relation");
     let insert = PgOutputMsg::Insert {
+      stream_xid: None,
       rel_id: 10,
       tuple: TupleData {
         col_li: vec![TupleValue::Text(b"1"), TupleValue::Toast],

@@ -6,7 +6,7 @@ use sha2::Sha256;
 
 use super::{
   SCRAM_KEY_LEN, SCRAM_RAW_NONCE_LEN, ScramError, ScramResult, ServerFirstMessage, base64_decode,
-  base64_decode_array, base64_encode, base64_encode_into, ct_eq, random_nonce,
+  base64_decode_array, base64_encode, base64_encode_into, ct_eq, message, random_nonce,
   secret::{hmac_sha256, sha256},
   valid_nonce,
 };
@@ -65,7 +65,12 @@ impl ClientExchange {
   }
 
   /// Verifies `server-first-message` and returns `client-final-message`.
+  ///
+  /// Can only be called once; a repeated call is rejected.
   pub fn final_message(&mut self, server_first: &str) -> ScramResult<String> {
+    if self.expected_server_signature.is_some() {
+      return Err(ScramError::BadState);
+    }
     let server = ServerFirstMessage::parse(server_first)?;
     if !server.nonce.starts_with(&self.nonce) || server.nonce.len() <= self.nonce.len() {
       return Err(ScramError::NonceMismatch);
@@ -83,23 +88,23 @@ impl ClientExchange {
     let stored_key = sha256(&client_key);
     let server_key = hmac_sha256(&salted, &[&b"Server Key"[..]])?;
 
-    let channel_binding = base64_encode("n,,");
-    let mut without_proof = String::with_capacity(16 + channel_binding.len() + server.nonce.len());
+    // Base64 of the `n,,` GS2 header is a compile-time constant.
+    const NO_CHANNEL_BINDING_B64: &str = "biws";
+    let mut without_proof =
+      String::with_capacity(16 + NO_CHANNEL_BINDING_B64.len() + server.nonce.len());
     without_proof.push_str("c=");
-    without_proof.push_str(&channel_binding);
+    without_proof.push_str(NO_CHANNEL_BINDING_B64);
     without_proof.push_str(",r=");
     without_proof.push_str(server.nonce);
 
-    let mut auth_message = Vec::with_capacity(
-      self.client_first_bare.len() + server_first.len() + without_proof.len() + 2,
-    );
-    auth_message.extend_from_slice(self.client_first_bare.as_bytes());
-    auth_message.push(b',');
-    auth_message.extend_from_slice(server_first.as_bytes());
-    auth_message.push(b',');
-    auth_message.extend_from_slice(without_proof.as_bytes());
-
-    let client_signature = hmac_sha256(&stored_key, &[&auth_message[..]])?;
+    let auth_part_li: [&[u8]; 5] = [
+      self.client_first_bare.as_bytes(),
+      b",",
+      server_first.as_bytes(),
+      b",",
+      without_proof.as_bytes(),
+    ];
+    let client_signature = hmac_sha256(&stored_key, &auth_part_li)?;
     let mut proof = [0u8; SCRAM_KEY_LEN];
     for (out, (key, signature)) in proof
       .iter_mut()
@@ -107,7 +112,7 @@ impl ClientExchange {
     {
       *out = key ^ signature;
     }
-    self.expected_server_signature = Some(hmac_sha256(&server_key, &[&auth_message[..]])?);
+    self.expected_server_signature = Some(hmac_sha256(&server_key, &auth_part_li)?);
 
     let mut out = without_proof;
     out.push_str(",p=");
@@ -116,7 +121,10 @@ impl ClientExchange {
   }
 
   /// Verifies `server-final-message`.
-  pub fn verify_server_final(&self, input: &str) -> ScramResult<()> {
+  ///
+  /// RFC 5802 permits optional extensions after the verifier, so any `k=value`
+  /// tail is validated and ignored rather than rejected.
+  pub fn verify_server_final(&mut self, input: &str) -> ScramResult<()> {
     let expected = self
       .expected_server_signature
       .as_ref()
@@ -124,13 +132,17 @@ impl ClientExchange {
     if let Some(error) = input.strip_prefix("e=") {
       return Err(ScramError::ServerError(error.to_owned()));
     }
-    let value = input.strip_prefix("v=").ok_or(ScramError::BadMessage)?;
+    let (verifier, extension) = input.split_once(',').unwrap_or((input, ""));
+    let value = verifier.strip_prefix("v=").ok_or(ScramError::BadMessage)?;
     let signature = base64_decode_array::<SCRAM_KEY_LEN>(value.as_bytes())?;
-    if ct_eq(expected, &signature) {
-      Ok(())
-    } else {
-      Err(ScramError::AuthFailed)
+    if !ct_eq(expected, &signature) {
+      return Err(ScramError::AuthFailed);
     }
+    if !extension.is_empty() {
+      message::validate_extension(extension.split(','))?;
+    }
+    self.expected_server_signature = None;
+    Ok(())
   }
 
   /// User name supplied at construction.

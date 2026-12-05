@@ -1,13 +1,17 @@
 //! Backend (server to client) messages.
 
+use core::mem::size_of;
 use std::borrow::Cow;
 
 use anydb_base::{Oid, SqlType};
 use itoa::Buffer;
 use phf::{Map, phf_map};
+use smallvec::SmallVec;
 
 use crate::{
-  buf::{Reader, check_field_count, check_param_count, nullable_len, tagged_len, write},
+  buf::{
+    Reader, check_field_count, check_param_count, nullable_len, tagged_len, tagged_need, write,
+  },
   error::{ProtoError, Result},
   limit::{MAX_FRAME_LEN, MAX_PARAM_COUNT, MAX_SASL_METHOD},
   oid::{FormatCode, array_oid, type_len},
@@ -271,6 +275,9 @@ impl<'a> ErrorResponse<'a> {
 
   fn decode(r: &mut Reader<'a>) -> Result<Self> {
     let mut response = Self::default();
+    // `V` is the non-localized severity and takes precedence over the
+    // localized `S`, which PostgreSQL may send in any field order.
+    let mut saw_non_localized = false;
     loop {
       let field = r.u8()?;
       if field == 0 {
@@ -278,7 +285,11 @@ impl<'a> ErrorResponse<'a> {
       }
       let value = r.cstr()?;
       match field {
-        b'S' | b'V' => response.severity = Severity::parse(value),
+        b'V' => {
+          response.severity = Severity::parse(value);
+          saw_non_localized = true;
+        }
+        b'S' if !saw_non_localized => response.severity = Severity::parse(value),
         b'C' => response.sqlstate = SqlState::try_from(value.as_bytes())?,
         b'M' => response.message = value,
         b'D' => response.detail = Some(value),
@@ -436,8 +447,9 @@ pub enum BeMessage<'a> {
     /// Backend process id.
     process_id: i32,
     /// Cancellation secret; protocol 3.0 sends four bytes and protocol 3.2 up
-    /// to 256.
-    secret: Cow<'a, [u8]>,
+    /// to 256. The inline capacity keeps the common 32-bit secret allocation
+    /// free.
+    secret: SmallVec<[u8; 4]>,
   },
   /// End of a query cycle.
   ReadyForQuery {
@@ -456,9 +468,11 @@ pub enum BeMessage<'a> {
   /// Empty query string.
   EmptyQueryResponse,
   /// Error report.
-  ErrorResponse(ErrorResponse<'a>),
+  ///
+  /// Boxed so this cold-path payload does not inflate every `BeMessage` value.
+  ErrorResponse(Box<ErrorResponse<'a>>),
   /// Non-fatal notice.
-  NoticeResponse(ErrorResponse<'a>),
+  NoticeResponse(Box<ErrorResponse<'a>>),
   /// Parse completed.
   ParseComplete,
   /// Bind completed.
@@ -504,6 +518,10 @@ pub enum BeMessage<'a> {
   },
 }
 
+/// The cold `ErrorResponse` payload is boxed, so the hot variants are not
+/// inflated by it.
+const _: () = assert!(size_of::<BeMessage<'static>>() <= 40);
+
 impl<'a> BeMessage<'a> {
   /// Decodes one message from the front of `input`.
   ///
@@ -525,23 +543,36 @@ impl<'a> BeMessage<'a> {
 
   /// Decodes one complete frame under a caller supplied byte limit.
   pub fn parse_frame_with_limit(frame: &'a [u8], max_frame_len: usize) -> Result<Self> {
-    let Some(total) = tagged_len(frame, max_frame_len)? else {
+    let Some(total) = tagged_need(frame, max_frame_len)? else {
       return Err(ProtoError::Eof {
         need: 5,
         got: frame.len(),
       });
     };
+    if frame.len() < total {
+      return Err(ProtoError::Eof {
+        need: total,
+        got: frame.len(),
+      });
+    }
     if total != frame.len() {
       return Err(ProtoError::Trailing(frame.len() - total));
     }
-    Self::decode(frame[0], &frame[5..])
+    Self::parse_body(frame[0], &frame[5..])
   }
 
-  /// Builds a protocol 3.0 `BackendKeyData` from a 32-bit secret.
+  /// Decodes one message body already split from its tag byte.
+  #[inline]
+  pub fn parse_body(tag: u8, body: &'a [u8]) -> Result<Self> {
+    Self::decode(tag, body)
+  }
+
+  /// Builds a protocol 3.0 `BackendKeyData` from a 32-bit secret without
+  /// touching the heap.
   pub fn backend_key_data_v3(process_id: i32, secret_key: i32) -> Self {
     Self::BackendKeyData {
       process_id,
-      secret: Cow::Owned(secret_key.to_be_bytes().to_vec()),
+      secret: SmallVec::from_slice(&secret_key.to_be_bytes()),
     }
   }
 
@@ -563,7 +594,7 @@ impl<'a> BeMessage<'a> {
         }
         Self::BackendKeyData {
           process_id,
-          secret: Cow::Borrowed(secret),
+          secret: SmallVec::from_slice(secret),
         }
       }
       b'Z' => {
@@ -582,8 +613,8 @@ impl<'a> BeMessage<'a> {
         r.finish()?;
         Self::EmptyQueryResponse
       }
-      b'E' => Self::ErrorResponse(ErrorResponse::decode(&mut r)?),
-      b'N' => Self::NoticeResponse(ErrorResponse::decode(&mut r)?),
+      b'E' => Self::ErrorResponse(Box::new(ErrorResponse::decode(&mut r)?)),
+      b'N' => Self::NoticeResponse(Box::new(ErrorResponse::decode(&mut r)?)),
       b'1' => {
         r.finish()?;
         Self::ParseComplete
@@ -658,7 +689,19 @@ impl<'a> BeMessage<'a> {
   }
 
   /// Appends the encoded frame to `out`.
+  ///
+  /// On failure the buffer is truncated back to its starting length, so a
+  /// partially written frame never reaches the caller's write queue.
   pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+    let start = out.len();
+    let res = self.encode_inner(out);
+    if res.is_err() {
+      out.truncate(start);
+    }
+    res
+  }
+
+  fn encode_inner(&self, out: &mut Vec<u8>) -> Result<()> {
     match self {
       Self::AuthenticationOk => encode_auth(out, 0),
       Self::AuthenticationCleartextPassword => encode_auth(out, 3),
@@ -672,6 +715,9 @@ impl<'a> BeMessage<'a> {
         let pos = write::begin(out, Some(b'R'));
         write::i32(out, 10);
         for method in method_li.iter() {
+          if method.is_empty() {
+            return Err(ProtoError::BadValue("SASL method"));
+          }
           write::cstr(out, method)?;
         }
         out.push(0);
@@ -743,7 +789,7 @@ impl<'a> BeMessage<'a> {
       Self::CloseComplete => write::empty(out, b'3'),
       Self::ParameterDescription(oid_li) => {
         let pos = write::begin(out, Some(b't'));
-        write::i16(out, write::count_i16(oid_li.len())?);
+        write::u16(out, write::count_u16(oid_li.len())?);
         for oid in oid_li.iter() {
           write::u32(out, oid.get());
         }
@@ -884,7 +930,7 @@ fn decode_data_row<'a>(r: &mut Reader<'a>) -> Result<DataRowFieldList<'a>> {
 }
 
 fn decode_parameter_description<'a>(r: &mut Reader<'a>) -> Result<Cow<'a, [Oid]>> {
-  let count = check_param_count(r.i16()?, "parameter count")?;
+  let count = check_param_count(r.u16()?, "parameter count")?;
   let mut oid_li = Vec::with_capacity(count.min(r.remaining() / 4));
   for _ in 0..count {
     oid_li.push(Oid::new(r.u32()?));

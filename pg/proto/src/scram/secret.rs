@@ -42,10 +42,7 @@ impl ServerSecret {
     let (param, key_raw) = rest.split_once('$').ok_or(ScramError::BadSecret)?;
     let (iteration_count, salt_base64) = param.split_once(':').ok_or(ScramError::BadSecret)?;
     let (stored_key, server_key) = key_raw.split_once(':').ok_or(ScramError::BadSecret)?;
-    let iteration_count: u32 = iteration_count.parse().map_err(|_| ScramError::BadSecret)?;
-    if iteration_count == 0 || iteration_count > super::SCRAM_MAX_ITERATION {
-      return Err(ScramError::BadIterationCount);
-    }
+    let iteration_count = super::message::parse_iteration(iteration_count)?;
     let salt = base64_decode(salt_base64.as_bytes())?;
     if salt.is_empty() || salt.len() > super::SCRAM_MAX_SALT_LEN {
       return Err(ScramError::BadSecret);
@@ -107,12 +104,16 @@ impl ServerSecret {
   }
 
   /// Verifies the client proof and derives the signature the client expects.
+  ///
+  /// `auth_part_li` is the `client-first-bare`, the server-first message and
+  /// the client-final-without-proof, in that order, so the caller never has to
+  /// concatenate them.
   pub(crate) fn finish(
     &self,
-    auth_message: &[u8],
+    auth_part_li: &[&[u8]],
     proof: &[u8; super::SCRAM_KEY_LEN],
   ) -> ScramResult<[u8; super::SCRAM_KEY_LEN]> {
-    let client_signature = hmac_sha256(&self.stored_key, &[auth_message])?;
+    let client_signature = hmac_sha256(&self.stored_key, auth_part_li)?;
     let mut client_key = [0u8; super::SCRAM_KEY_LEN];
     for (out, (proof, signature)) in client_key
       .iter_mut()
@@ -124,7 +125,7 @@ impl ServerSecret {
     if !ct_eq(&computed, &self.stored_key) {
       return Err(ScramError::AuthFailed);
     }
-    hmac_sha256(&self.server_key, &[auth_message])
+    hmac_sha256(&self.server_key, auth_part_li)
   }
 }
 

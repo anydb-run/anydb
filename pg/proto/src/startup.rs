@@ -6,7 +6,7 @@ use core::{fmt, iter::from_fn, str::from_utf8};
 use itoa::Buffer;
 
 use crate::{
-  buf::{Reader, startup_len, write},
+  buf::{Reader, startup_len, startup_need, write},
   error::{ProtoError, Result},
   limit::MAX_STARTUP_PACKET_LEN,
 };
@@ -129,11 +129,15 @@ impl<'a> StartupParam<'a> {
     from_fn(move || Some((part_iter.next()?, part_iter.next()?)))
   }
 
-  /// Value of the first parameter named `name`.
+  /// Value of the last parameter named `name`.
+  ///
+  /// PostgreSQL lets a later duplicate override an earlier one, so the final
+  /// occurrence wins.
   pub fn get(&self, name: &str) -> Option<&'a str> {
     self
       .iter()
-      .find_map(|(key, value)| (key == name).then_some(value))
+      .filter_map(|(key, value)| (key == name).then_some(value))
+      .last()
   }
 
   /// `user` parameter.
@@ -258,12 +262,18 @@ impl<'a> FeStartupPacket<'a> {
 
   /// Decodes exactly one complete packet.
   pub fn parse_one(raw: &'a [u8]) -> Result<Self> {
-    let Some(total) = startup_len(raw, MAX_STARTUP_PACKET_LEN)? else {
+    let Some(total) = startup_need(raw, MAX_STARTUP_PACKET_LEN)? else {
       return Err(ProtoError::Eof {
         need: 8,
         got: raw.len(),
       });
     };
+    if raw.len() < total {
+      return Err(ProtoError::Eof {
+        need: total,
+        got: raw.len(),
+      });
+    }
     if raw.len() != total {
       return Err(ProtoError::Trailing(raw.len() - total));
     }
@@ -306,7 +316,18 @@ impl<'a> FeStartupPacket<'a> {
   }
 
   /// Appends the encoded packet to `out`.
+  ///
+  /// On failure the buffer is truncated back to its starting length.
   pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+    let start = out.len();
+    let res = self.encode_inner(out);
+    if res.is_err() {
+      out.truncate(start);
+    }
+    res
+  }
+
+  fn encode_inner(&self, out: &mut Vec<u8>) -> Result<()> {
     match self {
       Self::StartupMessage { version, param } => {
         let pos = write::begin(out, None);
@@ -343,18 +364,17 @@ impl<'a> FeStartupPacket<'a> {
 }
 
 fn parse_param<'a>(body: &'a [u8]) -> Result<StartupParam<'a>> {
-  let Some((&0, raw)) = body.split_last() else {
-    return Err(ProtoError::MissingNul);
-  };
-  let raw = from_utf8(raw)?;
-  let mut part_iter = raw.split_terminator('\0');
+  // Every `name\0value\0` pair must be followed by the packet-terminating NUL.
+  let mut r = Reader::new(body);
   loop {
-    match (part_iter.next(), part_iter.next()) {
-      (None, None) => break,
-      (Some(""), Some(_)) => return Err(ProtoError::BadValue("startup parameter name")),
-      (Some(_), Some(_)) => {}
-      _ => return Err(ProtoError::BadValue("startup parameters")),
+    let key = r.cstr()?;
+    if key.is_empty() {
+      break;
     }
+    r.cstr()?;
   }
+  r.finish()?;
+  // `r` consumed the final NUL, so the borrowed parameter text excludes it.
+  let raw = from_utf8(&body[..body.len() - 1])?;
   Ok(StartupParam { raw })
 }

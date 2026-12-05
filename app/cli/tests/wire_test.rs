@@ -9,9 +9,8 @@ use anydb_cli::{
   error::Error as CliError,
   wire::{ClientCfg, PgClient},
 };
-use anydb_pg_net::{
-  Conn, Error as NetError, Incoming, Listener, NetCfg, TlsAcceptorSlot, TlsMode, TlsSource,
-};
+use anydb_net::{TlsAcceptorSlot, TlsMode, TlsSource};
+use anydb_pg_net::{Conn, Error as NetError, Incoming, Listener, NetCfg};
 use anydb_pg_proto::{
   BeMessage, ErrorResponse, FieldDescription, FormatCode, SCRAM_SHA_256, ServerExchange,
   ServerSecret, SqlState, TransactionStatus, md5_password,
@@ -253,7 +252,7 @@ async fn serve(
     &mut conn,
     BeMessage::BackendKeyData {
       process_id: 42,
-      secret: Cow::Borrowed(&[1, 2, 3, 4][..]),
+      secret: vec![1_u8, 2, 3, 4].into(),
     },
   )
   .await?;
@@ -285,10 +284,10 @@ async fn serve(
         if sql.contains("FAIL") {
           send_be(
             &mut conn,
-            BeMessage::ErrorResponse(ErrorResponse::error(
+            BeMessage::ErrorResponse(Box::new(ErrorResponse::error(
               SqlState::UNDEFINED_TABLE,
               "mock failure",
-            )),
+            ))),
           )
           .await?;
           send_be(
@@ -303,10 +302,10 @@ async fn serve(
         if let Some(state) = error_state {
           send_be(
             &mut conn,
-            BeMessage::ErrorResponse(ErrorResponse::error(
+            BeMessage::ErrorResponse(Box::new(ErrorResponse::error(
               state,
               "requested cap exceeds the tenant ceiling",
-            )),
+            ))),
           )
           .await?;
           send_be(

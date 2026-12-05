@@ -7,9 +7,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use anydb_base::{Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, PgNumeric, SqlType};
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
-  ArrayOid, DecodeBuf, FormatCode, PG_EPOCH_UNIX_MICRO, ProtoError, array_oid, decode_array_binary,
-  decode_array_text, element_oid, encode_array_binary, encode_array_text, encode_datum_binary,
-  encode_datum_text, encode_datum_typed, type_len,
+  DecodeBuf, FormatCode, MAX_ARRAY_LEN, PG_EPOCH_UNIX_MICRO, ProtoError, array_oid,
+  decode_array_binary, decode_array_text, decode_pg_array_binary, element_oid, encode_array_binary,
+  encode_array_text, encode_datum_binary, encode_datum_text, encode_datum_typed, type_len,
+  write_pg_array_binary,
 };
 use ipnet::IpNet;
 use jiff::Timestamp;
@@ -301,11 +302,14 @@ fn bytea_text_form() {
 
 #[test]
 fn array_oid_is_distinct() {
-  assert_eq!(array_oid(SqlType::Int1), Some(ArrayOid::INT1));
-  assert_eq!(element_oid(ArrayOid::INT1), Some(SqlType::Int1));
-  assert_eq!(array_oid(SqlType::Uint128), Some(ArrayOid::UINT128));
-  assert_ne!(ArrayOid::INT1.get(), ArrayOid::UINT1.get());
-  assert_ne!(ArrayOid::EXT_BASE, OidMap::EXT_BASE);
+  assert_eq!(array_oid(SqlType::Int1), Some(SqlType::Int1Array.oid()));
+  assert_eq!(element_oid(SqlType::Int1Array.oid()), Some(SqlType::Int1));
+  assert_eq!(
+    array_oid(SqlType::Uint128),
+    Some(SqlType::Uint128Array.oid())
+  );
+  assert_ne!(SqlType::Int1Array.oid(), SqlType::Uint1Array.oid());
+  assert_ne!(SqlType::Int1Array.oid().get(), OidMap::EXT_BASE);
   assert_eq!(type_len(SqlType::Int128), 16);
   assert_eq!(type_len(SqlType::Date), 4);
   assert_eq!(type_len(SqlType::Interval), 16);
@@ -750,9 +754,11 @@ fn temporal_and_extension_text_decode() {
     buf.decode_text(SqlType::Time, b"01:02:03").unwrap(),
     Datum::Time(3_723_000_000)
   );
+  // `time` is restricted to the PostgreSQL range `00:00:00..=24:00:00`.
+  assert!(buf.decode_text(SqlType::Time, b"-00:00:01.5").is_err());
   assert_eq!(
-    buf.decode_text(SqlType::Time, b"-00:00:01.5").unwrap(),
-    Datum::Time(-1_500_000)
+    buf.decode_text(SqlType::Time, b"24:00:00").unwrap(),
+    Datum::Time(86_400_000_000)
   );
   assert_eq!(
     buf
@@ -1001,4 +1007,148 @@ fn postgres19_wire_binary_golden_parity() {
     "000000020000000000000017000000020000000100000002000000010000000400000001000000040000000200000004000000030000000400000004"
   );
   assert_eq!(decode_pg_array_binary(&bin).unwrap(), arr2d);
+}
+
+#[test]
+fn json_cstring_and_oid_text_round_trip() {
+  let mut buf = DecodeBuf::new();
+  assert_eq!(
+    buf.decode_text(SqlType::Json, br#"{"a":1}"#).unwrap(),
+    Datum::Text(r#"{"a":1}"#)
+  );
+  assert_eq!(
+    buf.decode_text(SqlType::Cstring, b"name").unwrap(),
+    Datum::Text("name")
+  );
+  assert_eq!(
+    buf.decode_text(SqlType::Unknown, b"?").unwrap(),
+    Datum::Text("?")
+  );
+  assert_eq!(
+    buf.decode_text(SqlType::Oid, b"42").unwrap(),
+    Datum::Oid(42)
+  );
+  assert_eq!(
+    buf
+      .decode_binary(SqlType::Oid, &42_u32.to_be_bytes())
+      .unwrap(),
+    Datum::Oid(42)
+  );
+}
+
+#[test]
+fn infinite_date_binary_is_reported_as_unsupported() {
+  let mut buf = DecodeBuf::new();
+  for raw in [i32::MIN.to_be_bytes(), i32::MAX.to_be_bytes()] {
+    assert!(matches!(
+      buf.decode_binary(SqlType::Date, &raw),
+      Err(ProtoError::Unsupported("date", "infinity"))
+    ));
+  }
+}
+
+#[test]
+fn bit_and_pg_lsn_typed_encodings_match_postgres() {
+  let mut out = Vec::new();
+  encode_datum_typed(
+    SqlType::Bit,
+    Datum::Text("10101"),
+    FormatCode::Binary,
+    &mut out,
+  )
+  .unwrap();
+  assert_eq!(out, [0, 0, 0, 5, 0b1010_1000]);
+
+  let mut buf = DecodeBuf::new();
+  assert_eq!(
+    buf.decode_binary(SqlType::Bit, &out).unwrap(),
+    Datum::Text("10101")
+  );
+
+  out.clear();
+  encode_datum_typed(
+    SqlType::PgLsn,
+    Datum::Uint8(0x1_0000_0002),
+    FormatCode::Text,
+    &mut out,
+  )
+  .unwrap();
+  assert_eq!(out, b"1/00000002");
+}
+
+#[test]
+fn cidr_rejects_host_bits_and_encodes_truncated() {
+  let host = IpNet::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 24).unwrap();
+  let mut buf = DecodeBuf::new();
+  assert!(buf.decode_text(SqlType::Cidr, b"127.0.0.1/24").is_err());
+
+  let mut out = Vec::new();
+  encode_datum_typed(
+    SqlType::Cidr,
+    Datum::Inet(host),
+    FormatCode::Binary,
+    &mut out,
+  )
+  .unwrap();
+  assert_eq!(
+    buf.decode_binary(SqlType::Cidr, &out).unwrap(),
+    Datum::Inet(host.trunc())
+  );
+}
+
+#[test]
+fn binary_array_rejects_small_packet_with_huge_dimension() {
+  let mut raw = Vec::new();
+  raw.extend_from_slice(&1_i32.to_be_bytes());
+  raw.extend_from_slice(&0_i32.to_be_bytes());
+  raw.extend_from_slice(&SqlType::Int4.oid().get().to_be_bytes());
+  raw.extend_from_slice(&(MAX_ARRAY_LEN as i32).to_be_bytes());
+  raw.extend_from_slice(&1_i32.to_be_bytes());
+  // No element length words: the decoder must fail before allocating.
+  assert!(matches!(
+    decode_pg_array_binary(&raw),
+    Err(ProtoError::Eof { .. })
+  ));
+}
+
+#[test]
+fn binary_array_rejects_zero_dimension_cap_bypass() {
+  let mut raw = Vec::new();
+  raw.extend_from_slice(&2_i32.to_be_bytes());
+  raw.extend_from_slice(&0_i32.to_be_bytes());
+  raw.extend_from_slice(&SqlType::Int4.oid().get().to_be_bytes());
+  raw.extend_from_slice(&0_i32.to_be_bytes());
+  raw.extend_from_slice(&1_i32.to_be_bytes());
+  raw.extend_from_slice(&2_000_000_000_i32.to_be_bytes());
+  raw.extend_from_slice(&1_i32.to_be_bytes());
+  assert!(matches!(
+    decode_pg_array_binary(&raw),
+    Err(ProtoError::LengthLimit { .. })
+  ));
+}
+
+#[test]
+fn empty_array_is_written_with_zero_dimensions() {
+  use anydb_base::PgArrayBuilder;
+  let builder = PgArrayBuilder::with_dim_li(SqlType::Int4, &[0], &[1], false, 0).unwrap();
+  let arr = builder.finish();
+  let mut out = Vec::new();
+  write_pg_array_binary(arr.as_ref(), &mut out).unwrap();
+  assert_eq!(&out[..4], &0_i32.to_be_bytes());
+}
+
+#[test]
+fn typed_array_encoding_checks_element_type() {
+  use anydb_base::PgArray;
+  let text_arr = PgArray::from_text_slice(&["a", "b"]);
+  let mut out = Vec::new();
+  assert!(
+    encode_datum_typed(
+      SqlType::Int4Array,
+      Datum::Array(text_arr.as_ref()),
+      FormatCode::Binary,
+      &mut out
+    )
+    .is_err()
+  );
 }

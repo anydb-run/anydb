@@ -2,12 +2,11 @@
 
 use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
 
-use anydb_pg_net::{
-  Error, Incoming, IoStream, Listener, NetCfg, PgStream, StreamCfg, TlsAcceptorSlot, TlsMode,
-  TlsSource, connect_tcp,
+use anydb_net::{IoStream, TlsAcceptorSlot, TlsMode, TlsSource};
+use anydb_pg_net::{Error, Incoming, Listener, NetCfg, PgStream, StreamCfg, connect_tcp};
+use hio::{
+  buf::WriteRentExt, net::current_net_core, tcp::connect, time::timeout, tls::TlsConnector,
 };
-use hio::{buf::WriteRentExt, net::current_net_core, tcp::connect, time::timeout};
-use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 

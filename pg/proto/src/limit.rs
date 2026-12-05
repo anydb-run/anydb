@@ -7,7 +7,10 @@ pub const MAX_STARTUP_PACKET_LEN: usize = 10_000;
 pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 
 /// Cap on parameters in one `Parse` or `Bind` message.
-pub const MAX_PARAM_COUNT: usize = i16::MAX as usize;
+///
+/// PostgreSQL decodes the parameter and format counts as unsigned 16-bit
+/// integers, so the upper bound is 65,535 rather than `i16::MAX`.
+pub const MAX_PARAM_COUNT: usize = u16::MAX as usize;
 
 /// Cap on columns in one `RowDescription` or `DataRow` message.
 pub const MAX_FIELD_COUNT: usize = 1_664;

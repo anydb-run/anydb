@@ -110,7 +110,7 @@ impl FrameDecoder {
     let Some(total) = tagged_len(raw, self.max_frame_len)? else {
       return Ok(None);
     };
-    let message = FeMessage::parse_frame_with_limit(&raw[..total], auth, self.max_frame_len)?;
+    let message = FeMessage::parse_body(raw[0], &raw[5..total], auth)?;
     self.head += total;
     Ok(Some(message))
   }
@@ -121,7 +121,7 @@ impl FrameDecoder {
     let Some(total) = tagged_len(raw, self.max_frame_len)? else {
       return Ok(None);
     };
-    let message = BeMessage::parse_frame_with_limit(&raw[..total], self.max_frame_len)?;
+    let message = BeMessage::parse_body(raw[0], &raw[5..total])?;
     self.head += total;
     Ok(Some(message))
   }

@@ -13,17 +13,18 @@ use std::{
   time::Duration,
 };
 
-use anydb_pg_net::{
-  CancelHub, CancelPort, CancelRegistry, Conn, Error, IoStream, Listener, NetCfg, PgStream,
-  Shutdown, StreamCfg, TlsAcceptorSlot, TlsSource, connect_tcp, connect_uds, serve_cancel,
+use anydb_net::{
+  CancelHub, CancelPort, CancelRegistry, IoStream, Shutdown, TlsAcceptorSlot, TlsSource,
+  serve_cancel,
 };
+use anydb_pg_net::{Conn, Error, Listener, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   chan::{MAsyncRx, MAsyncTx, mpmc},
   net::{AsyncReadable, current_net_core},
   time::{sleep, timeout},
+  tls::TlsConnector,
 };
-use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 

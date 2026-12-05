@@ -7,7 +7,8 @@
 
 use core::{iter::from_fn, str::from_utf8, time::Duration};
 
-use anydb_pg_net::{DEFAULT_STARTUP_TIMEOUT, NetCfg, TlsMode};
+use anydb_net::TlsMode;
+use anydb_pg_net::{DEFAULT_STARTUP_TIMEOUT, NetCfg};
 use anydb_pg_proto::{PROTOCOL_VERSION_3, PROTOCOL_VERSION_3_2, ProtocolVersion};
 use anydb_pg_spi::LoginReq;
 use hipstr::LocalHipStr;

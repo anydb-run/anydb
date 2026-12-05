@@ -10,7 +10,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_pg_net::{
+use anydb_net::{
   CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq, MAX_CANCEL_SECRET_LEN,
 };
 use anydb_pg_proto::PROTOCOL_VERSION_3_2;

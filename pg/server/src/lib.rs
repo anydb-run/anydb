@@ -42,7 +42,6 @@ mod session;
 mod startup;
 mod timeout;
 
-pub use anydb_pg_net::TlsMode;
 pub use cancel::CancelCfg;
 #[doc(hidden)]
 pub use cancel::CancelSecret;

@@ -22,6 +22,7 @@ anydb_pg_err.workspace = true
 anydb_pg_proto.workspace = true
 anydb_pg_spi.workspace = true
 anydb_sysview.workspace = true
+anydb_net.workspace = true
 
 [dev-dependencies]
 anydb_autoid.workspace = true

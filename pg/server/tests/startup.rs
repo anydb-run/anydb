@@ -5,7 +5,7 @@ mod support;
 use core::{cell::RefCell, str::from_utf8};
 use std::{rc::Rc, time::Duration};
 
-use anydb_pg_net::{Shutdown, TlsMode};
+use anydb_net::{Shutdown, TlsMode};
 use anydb_pg_proto::{ClientExchange, FeMessage, SaslInitialResponse, SaslResponse};
 use anydb_pg_server::Server;
 use hio::{

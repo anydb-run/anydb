@@ -87,13 +87,13 @@ fn verifier_round_trip() {
 #[test]
 fn handshake_steps_are_ordered() {
   let secret = vector_secret();
-  let server = ServerExchange::with_nonce_text(&secret, SERVER_NONCE).unwrap();
+  let mut server = ServerExchange::with_nonce_text(&secret, SERVER_NONCE).unwrap();
   assert!(matches!(
     server.client_final(CLIENT_FINAL),
     Err(ScramError::BadState)
   ));
 
-  let client = ClientExchange::with_nonce_text("user", "pencil", CLIENT_NONCE).unwrap();
+  let mut client = ClientExchange::with_nonce_text("user", "pencil", CLIENT_NONCE).unwrap();
   assert!(matches!(
     client.verify_server_final(SERVER_FINAL),
     Err(ScramError::BadState)
@@ -159,4 +159,55 @@ fn malformed_input_is_rejected() {
   assert!(ServerFirstMessage::parse("r=abc,s=@@,i=4096").is_err());
   assert!(ServerFirstMessage::parse("r=abc,s=YWJj,i=0").is_err());
   let _ = random_nonce().unwrap();
+}
+
+#[test]
+fn server_first_requires_rfc5802_attribute_order() {
+  // Reordered attributes are rejected instead of being matched anywhere.
+  assert!(
+    ServerFirstMessage::parse("s=W22ZaJ0SNY7soEsUEjb6gQ==,r=rOprNGfwEbeRWgbNEkqO,i=4096").is_err()
+  );
+  // A leading `+` or zero is not a valid positive iteration count.
+  assert!(ServerFirstMessage::parse(SERVER_FIRST.replace("i=4096", "i=+4096").as_str()).is_err());
+  assert!(ServerFirstMessage::parse(SERVER_FIRST.replace("i=4096", "i=04096").as_str()).is_err());
+  // Unknown extensions after the mandatory trio are accepted.
+  let with_ext = format!("{SERVER_FIRST},x=ext");
+  assert!(ServerFirstMessage::parse(&with_ext).is_ok());
+}
+
+#[test]
+fn handshake_state_is_closed() {
+  let secret = vector_secret();
+  let mut server = ServerExchange::with_nonce_text(&secret, SERVER_NONCE).unwrap();
+  let server_first = server.client_first(CLIENT_FIRST).unwrap();
+  assert!(matches!(
+    server.client_first(CLIENT_FIRST),
+    Err(ScramError::BadState)
+  ));
+  let client_final = {
+    let mut client = ClientExchange::with_nonce_text("user", "pencil", CLIENT_NONCE).unwrap();
+    client.final_message(&server_first).unwrap()
+  };
+  assert!(server.client_final(&client_final).is_ok());
+  assert!(matches!(
+    server.client_final(&client_final),
+    Err(ScramError::BadState)
+  ));
+}
+
+#[test]
+fn client_final_accepts_server_extensions() {
+  let secret = vector_secret();
+  let mut client = ClientExchange::with_nonce_text("user", "pencil", CLIENT_NONCE).unwrap();
+  let mut server = ServerExchange::with_nonce_text(&secret, SERVER_NONCE).unwrap();
+  let server_first = server.client_first(CLIENT_FIRST).unwrap();
+  let client_final = client.final_message(&server_first).unwrap();
+  let server_final = server.client_final(&client_final).unwrap();
+  let with_ext = format!("{server_final},x=ext");
+  client.verify_server_final(&with_ext).unwrap();
+  // A second verification cannot reuse the stored signature.
+  assert!(matches!(
+    client.verify_server_final(&server_final),
+    Err(ScramError::BadState)
+  ));
 }

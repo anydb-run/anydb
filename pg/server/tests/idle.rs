@@ -7,7 +7,8 @@ use std::{rc::Rc, time::Duration};
 
 use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutCeiling};
 use anydb_engine_spi::IdleSessionSpi;
-use anydb_pg_net::{Shutdown, StreamCfg};
+use anydb_net::Shutdown;
+use anydb_pg_net::StreamCfg;
 use anydb_pg_server::{
   CancelSecret, OVERLAY_INITIAL_CAPACITY, PgIdleSession, Server, SessionOpenSpi,
 };

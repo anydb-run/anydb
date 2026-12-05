@@ -11,12 +11,12 @@ use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutKind};
 use anydb_engine_spi::IdleParkReq;
-use anydb_net::unix_now_ms;
+use anydb_net::{CancelRegistry, unix_now_ms};
 use anydb_pg_err::{
   PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION,
   SQLSTATE_QUERY_CANCELED,
 };
-use anydb_pg_net::{CancelRegistry, Conn, IdleState};
+use anydb_pg_net::{Conn, IdleState};
 use anydb_pg_proto::{
   AuthKind, BeMessage, CopyResponse, DataRowFieldList, FeMessage, FieldDescription, FormatCode,
   PROTOCOL_VERSION_3, Severity, StatementOrPortal,

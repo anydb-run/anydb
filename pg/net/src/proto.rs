@@ -1,23 +1,19 @@
 //! PostgreSQL v3 startup packet constants shared by the transport layers.
 
+use anydb_pg_proto::{MAX_CANCEL_SECRET_LEN, MIN_CANCEL_SECRET_LEN};
+
 use crate::cfg::{LEN_FIELD_LEN, STARTUP_HEAD_LEN};
 
-/// PostgreSQL `SSLRequest` code.
-pub(crate) const SSL_REQUEST_CODE: u32 = 0x04D2_162F;
-/// PostgreSQL `GSSENCRequest` code.
-pub(crate) const GSSENC_REQUEST_CODE: u32 = 0x04D2_1630;
-/// PostgreSQL `CancelRequest` code.
-pub(crate) const CANCEL_REQUEST_CODE: u32 = 0x04D2_162E;
-/// Major version and base code of a `StartupMessage`.
-pub(crate) const STARTUP_CODE: u32 = 0x0003_0000;
 /// Length of a negotiation request, which carries no payload.
 pub(crate) const NEGOTIATION_LEN: u32 = (LEN_FIELD_LEN * 2) as u32;
 /// Bytes of the pid field in a `CancelRequest` body.
 pub(crate) const CANCEL_PID_LEN: usize = 4;
-/// Smallest `CancelRequest` length field: header, pid and a four-byte secret.
-pub(crate) const MIN_CANCEL_LEN: u32 = 16;
-/// Largest `CancelRequest` length field: header, pid and a 256-byte secret.
-pub(crate) const MAX_CANCEL_LEN: u32 = 268;
+/// Smallest `CancelRequest` length field: header, pid and the smallest secret.
+pub(crate) const MIN_CANCEL_LEN: u32 =
+  (STARTUP_HEAD_LEN + CANCEL_PID_LEN + MIN_CANCEL_SECRET_LEN) as u32;
+/// Largest `CancelRequest` length field: header, pid and the largest secret.
+pub(crate) const MAX_CANCEL_LEN: u32 =
+  (STARTUP_HEAD_LEN + CANCEL_PID_LEN + MAX_CANCEL_SECRET_LEN) as u32;
 /// First byte of a TLS ClientHello record, used by direct TLS negotiation.
 pub(crate) const TLS_HANDSHAKE_BYTE: u8 = 0x16;
 /// Accepted negotiation hand-offs before the peer is rejected.

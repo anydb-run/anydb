@@ -4,7 +4,8 @@ mod support;
 
 use std::{rc::Rc, time::Duration};
 
-use anydb_pg_net::{CancelHub, Listener, Shutdown};
+use anydb_net::{CancelHub, Shutdown};
+use anydb_pg_net::Listener;
 use anydb_pg_server::{CancelCfg, Server};
 use hio::{sync::Notify, time::sleep};
 use support::{

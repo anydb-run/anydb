@@ -120,10 +120,12 @@ impl<'a> Reader<'a> {
   }
 }
 
-/// Length of one tagged frame at the front of `raw`, including the tag.
+/// Total length one tagged frame at the front of `raw` will occupy.
 ///
-/// Returns `Ok(None)` when `raw` does not yet hold the whole frame.
-pub(crate) fn tagged_len(raw: &[u8], max: usize) -> Result<Option<usize>> {
+/// Returns `Ok(None)` when the tag or the four length bytes are missing, and
+/// `Ok(Some(total))` even when the body has not fully arrived, so callers can
+/// report the exact number of bytes still required.
+pub(crate) fn tagged_need(raw: &[u8], max: usize) -> Result<Option<usize>> {
   let Some((_tag, rest)) = raw.split_first() else {
     return Ok(None);
   };
@@ -146,13 +148,20 @@ pub(crate) fn tagged_len(raw: &[u8], max: usize) -> Result<Option<usize>> {
       len: total,
     });
   }
-  Ok((raw.len() >= total).then_some(total))
+  Ok(Some(total))
 }
 
-/// Length of one untagged startup packet at the front of `raw`.
+/// Length of one complete tagged frame at the front of `raw`.
 ///
-/// Startup packets have no tag: the leading `Int32` length covers itself.
-pub(crate) fn startup_len(raw: &[u8], max: usize) -> Result<Option<usize>> {
+/// Returns `Ok(None)` until every byte of the frame has arrived.
+pub(crate) fn tagged_len(raw: &[u8], max: usize) -> Result<Option<usize>> {
+  Ok(tagged_need(raw, max)?.filter(|&total| raw.len() >= total))
+}
+
+/// Total length one untagged startup packet at the front of `raw` will occupy.
+///
+/// Returns `Ok(Some(len))` even when the body has not fully arrived.
+pub(crate) fn startup_need(raw: &[u8], max: usize) -> Result<Option<usize>> {
   let Some(len_raw) = raw.get(..LEN_WIDTH) else {
     return Ok(None);
   };
@@ -169,10 +178,17 @@ pub(crate) fn startup_len(raw: &[u8], max: usize) -> Result<Option<usize>> {
       len,
     });
   }
-  Ok((raw.len() >= len).then_some(len))
+  Ok(Some(len))
 }
 
-/// Checks a signed wire count against a hard limit and the bytes available.
+/// Length of one complete untagged startup packet at the front of `raw`.
+///
+/// Startup packets have no tag: the leading `Int32` length covers itself.
+pub(crate) fn startup_len(raw: &[u8], max: usize) -> Result<Option<usize>> {
+  Ok(startup_need(raw, max)?.filter(|&len| raw.len() >= len))
+}
+
+/// Checks a signed wire count against a hard limit.
 pub(crate) fn check_count(count: i16, what: &'static str, max: usize) -> Result<usize> {
   if count < 0 {
     return Err(ProtoError::BadNumber(what, i64::from(count)));
@@ -184,10 +200,17 @@ pub(crate) fn check_count(count: i16, what: &'static str, max: usize) -> Result<
   Ok(count)
 }
 
-/// Checks the count of protocol parameters.
+/// Checks an unsigned 16-bit count of protocol parameters or formats.
+///
+/// PostgreSQL reads these counts with `pq_getmsgint(msg, 2)`, which is an
+/// unsigned 16-bit value in `0..=65_535`.
 #[inline]
-pub(crate) fn check_param_count(count: i16, what: &'static str) -> Result<usize> {
-  check_count(count, what, MAX_PARAM_COUNT)
+pub(crate) fn check_param_count(count: u16, what: &'static str) -> Result<usize> {
+  let count = usize::from(count);
+  if count > MAX_PARAM_COUNT {
+    return Err(ProtoError::LengthLimit { what, len: count });
+  }
+  Ok(count)
 }
 
 /// Checks the count of result or copy columns.
@@ -207,6 +230,8 @@ pub(crate) fn nullable_len(len: i32, what: &'static str) -> Result<Option<usize>
 
 /// Big-endian writers into a growable output buffer.
 pub(crate) mod write {
+  use memchr::memchr;
+
   use super::{LEN_WIDTH, ProtoError, Result};
 
   #[inline]
@@ -216,6 +241,11 @@ pub(crate) mod write {
 
   #[inline]
   pub(crate) fn i16(out: &mut Vec<u8>, value: i16) {
+    out.extend_from_slice(&value.to_be_bytes());
+  }
+
+  #[inline]
+  pub(crate) fn u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_be_bytes());
   }
 
@@ -241,9 +271,10 @@ pub(crate) mod write {
 
   /// Appends a NUL terminated byte string.
   pub(crate) fn cstr_raw(out: &mut Vec<u8>, raw: &[u8]) -> Result<()> {
-    if raw.contains(&0) {
+    if memchr(0, raw).is_some() {
       return Err(ProtoError::EmbeddedNul("C string"));
     }
+    out.reserve(raw.len() + 1);
     out.extend_from_slice(raw);
     out.push(0);
     Ok(())
@@ -282,9 +313,16 @@ pub(crate) mod write {
     end(out, pos)
   }
 
-  /// Converts a collection length into the `Int16` count field.
+  /// Converts a collection length into the signed `Int16` count field.
   #[inline]
   pub(crate) fn count_i16(len: usize) -> Result<i16> {
     i16::try_from(len).map_err(|_| ProtoError::TooLarge)
+  }
+
+  /// Converts a collection length into the unsigned 16-bit count field used by
+  /// parameter and format counts.
+  #[inline]
+  pub(crate) fn count_u16(len: usize) -> Result<u16> {
+    u16::try_from(len).map_err(|_| ProtoError::TooLarge)
   }
 }

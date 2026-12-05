@@ -16,35 +16,35 @@ use core::{
   str::{Utf8Error, from_utf8},
 };
 
+use anydb_net::IoStream;
 use anydb_pg_proto::{
   ClientExchange, FeMessage, FeStartupPacket, ProtoError, ProtocolVersion, ReplMsg, SCRAM_SHA_256,
   SaslInitialResponse, SaslResponse, StartupParamBuilder,
 };
-use hio::{buf::WriteRentExt, net::current_net_core, tcp::connect_host};
-use hio_tls::TlsConnector;
-use hipstr::HipStr;
+use hio::{net::current_net_core, tcp::connect_host, tls::TlsConnector};
+use hipstr::LocalHipStr;
 
-use crate::{Error, IoStream, PgStream, Result, StreamCfg};
+use crate::{Error, PgStream, Result, StreamCfg, cfg::FRAME_HEADER_LEN};
 
 /// Connection and authentication settings of one replication client.
 #[derive(Clone)]
 pub struct ReplCfg {
   /// Publisher host name or numeric address.
-  pub host: HipStr<'static>,
+  pub host: LocalHipStr<'static>,
   /// Publisher port.
   pub port: u16,
   /// Replication user.
-  pub user: HipStr<'static>,
+  pub user: LocalHipStr<'static>,
   /// Database to replicate.
-  pub database: HipStr<'static>,
+  pub database: LocalHipStr<'static>,
   /// Cleartext password used for `SCRAM-SHA-256`.
-  pub password: HipStr<'static>,
+  pub password: LocalHipStr<'static>,
   /// Optional `application_name`.
-  pub application_name: Option<HipStr<'static>>,
+  pub application_name: Option<LocalHipStr<'static>>,
   /// TLS connector; `None` connects in plaintext.
   pub tls: Option<TlsConnector>,
   /// DNS name the certificate must cover; defaults to `host`.
-  pub server_name: Option<HipStr<'static>>,
+  pub server_name: Option<LocalHipStr<'static>>,
   /// Frame channel tuning.
   pub stream: StreamCfg,
 }
@@ -52,11 +52,11 @@ pub struct ReplCfg {
 impl ReplCfg {
   /// Builds a plaintext configuration.
   pub fn new(
-    host: impl Into<HipStr<'static>>,
+    host: impl Into<LocalHipStr<'static>>,
     port: u16,
-    user: impl Into<HipStr<'static>>,
-    database: impl Into<HipStr<'static>>,
-    password: impl Into<HipStr<'static>>,
+    user: impl Into<LocalHipStr<'static>>,
+    database: impl Into<LocalHipStr<'static>>,
+    password: impl Into<LocalHipStr<'static>>,
   ) -> Self {
     Self {
       host: host.into(),
@@ -80,14 +80,14 @@ impl ReplCfg {
 
   /// Sets the certificate DNS name checked during the TLS handshake.
   #[must_use]
-  pub fn with_server_name(mut self, name: impl Into<HipStr<'static>>) -> Self {
+  pub fn with_server_name(mut self, name: impl Into<LocalHipStr<'static>>) -> Self {
     self.server_name = Some(name.into());
     self
   }
 
   /// Sets the reported `application_name`.
   #[must_use]
-  pub fn with_application_name(mut self, name: impl Into<HipStr<'static>>) -> Self {
+  pub fn with_application_name(mut self, name: impl Into<LocalHipStr<'static>>) -> Self {
     self.application_name = Some(name.into());
     self
   }
@@ -101,6 +101,8 @@ pub struct PgReplClient {
   process_id: i32,
   /// Cancellation secret issued by `BackendKeyData`.
   secret: Vec<u8>,
+  /// Reusable scratch buffer for outbound replication frames.
+  draft: Vec<u8>,
 }
 
 impl PgReplClient {
@@ -118,7 +120,7 @@ impl PgReplClient {
     if let Some(connector) = cfg.tls.as_ref() {
       let mut probe = PgStream::new(io, cfg.stream);
       if !probe.request_ssl().await? {
-        return Err(Error::TlsRequired);
+        return Err(Error::TlsDeclined);
       }
       let IoStream::Tcp(tcp) = probe.into_inner() else {
         return Err(Error::NotTcp);
@@ -135,6 +137,7 @@ impl PgReplClient {
       stream,
       process_id,
       secret,
+      draft: Vec::new(),
     })
   }
 
@@ -156,9 +159,9 @@ impl PgReplClient {
   ///
   /// Returns an encoding or transport failure.
   pub async fn send(&mut self, msg: &ReplMsg<'_>) -> Result<()> {
-    let mut body = Vec::with_capacity(34);
-    msg.encode(&mut body)?;
-    self.stream.write_frame(b'd', &body).await?;
+    self.draft.clear();
+    msg.encode(&mut self.draft)?;
+    self.stream.write_frame(b'd', &self.draft).await?;
     Ok(())
   }
 
@@ -183,21 +186,20 @@ impl PgReplClient {
   /// Returns the send failure, the server's `ErrorResponse`, or any message
   /// other than a `CopyBothResponse`.
   pub async fn start_replication(&mut self, query: &str) -> Result<()> {
-    send_fe(&mut self.stream, &FeMessage::Query { query }).await?;
+    let mut out = Vec::with_capacity(64);
+    send_fe(&mut self.stream, &mut out, &FeMessage::Query { query }).await?;
     loop {
-      // Replication startup messages are small and one-shot; copy the body so
-      // the error path can own its text before the next read.
-      let (tag, body) = match self.stream.read_frame().await? {
-        Some(frame) => (frame.tag, frame.body.to_vec()),
-        None => return Err(Error::UnexpectedEof),
+      let Some(frame) = self.stream.read_frame().await? else {
+        return Err(Error::UnexpectedEof);
       };
-      match tag {
+      match frame.tag {
+        // These carry no state we need, so they are skipped without copying.
+        b'N' | b'S' | b'A' => {}
         b'W' => return Ok(()),
         b'E' => {
-          let message = error_message(&body).unwrap_or("replication start rejected");
+          let message = error_message(frame.body).unwrap_or("replication start rejected");
           return Err(Error::ReplRejected(message.to_owned()));
         }
-        b'N' | b'S' | b'A' => {}
         tag => return Err(Error::ReplUnexpectedTag(tag)),
       }
     }
@@ -392,8 +394,22 @@ async fn send_startup(stream: &mut PgStream<IoStream>, cfg: &ReplCfg) -> Result<
   };
   let mut out = Vec::with_capacity(128);
   packet.encode(&mut out)?;
-  stream.io_mut().write_all(out).await.0?;
-  Ok(())
+  stream.write_raw(&out).await
+}
+
+/// Closed authentication state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthState {
+  /// Waiting for the first authentication request.
+  Init,
+  /// `SASLInitialResponse` sent.
+  SaslInitialSent,
+  /// `SASLResponse` sent, waiting for the server proof.
+  SaslFinalSent,
+  /// Server proof verified.
+  SaslVerified,
+  /// `AuthenticationOk` received.
+  AuthOk,
 }
 
 /// Runs `SCRAM-SHA-256` until `ReadyForQuery`.
@@ -401,32 +417,49 @@ async fn authenticate(stream: &mut PgStream<IoStream>, cfg: &ReplCfg) -> Result<
   let mut exchange: Option<ClientExchange> = None;
   let mut process_id = 0i32;
   let mut secret = Vec::new();
-  let mut auth_ok = false;
-  let mut sasl_verified = false;
+  let mut out = Vec::with_capacity(128);
+  let mut state = AuthState::Init;
 
   loop {
-    // Authentication runs before the replication stream, so one copy per
-    // message keeps the transport free for the handshake writes.
-    let (tag, body) = match stream.read_frame().await? {
-      Some(frame) => (frame.tag, frame.body.to_vec()),
-      None => return Err(Error::UnexpectedEof),
+    let Some(frame) = stream.read_frame().await? else {
+      return Err(Error::UnexpectedEof);
     };
+    if matches!(frame.tag, b'S' | b'N' | b'A') {
+      continue;
+    }
+    // Only messages that produce a response are copied; the skips above keep
+    // their borrowed payload.
+    let tag = frame.tag;
+    let body = frame.body.to_vec();
     match tag {
       b'R' => {
+        if body.len() < 4 {
+          return Err(Error::UnexpectedEof);
+        }
         let code = read_i32(&body)?;
         match code {
           0 => {
+            if body.len() != 4 {
+              return Err(Error::Proto(ProtoError::BadValue("AuthenticationOk")));
+            }
             // A SASL exchange that never reached the server-final proof must
             // not be accepted: `AuthenticationOk` alone would let a malicious
             // publisher skip mutual authentication.
-            if exchange.is_some() && !sasl_verified {
-              return Err(Error::ReplRejected(
-                "server sent AuthenticationOk before SCRAM verification".to_owned(),
-              ));
+            match state {
+              AuthState::Init | AuthState::SaslVerified => state = AuthState::AuthOk,
+              _ => {
+                return Err(Error::ReplRejected(
+                  "server sent AuthenticationOk before SCRAM verification".to_owned(),
+                ));
+              }
             }
-            auth_ok = true;
           }
           10 => {
+            if state != AuthState::Init {
+              return Err(Error::ReplRejected(
+                "server repeated the SASL mechanism list".to_owned(),
+              ));
+            }
             if !method_li(&body[4..]).any(|method| method == SCRAM_SHA_256) {
               return Err(Error::ReplRejected(
                 "server does not offer SCRAM-SHA-256".to_owned(),
@@ -436,6 +469,7 @@ async fn authenticate(stream: &mut PgStream<IoStream>, cfg: &ReplCfg) -> Result<
             let first = client.first();
             send_fe(
               stream,
+              &mut out,
               &FeMessage::SaslInitialResponse(SaslInitialResponse {
                 mechanism: SCRAM_SHA_256,
                 data: Some(first.as_bytes()),
@@ -443,24 +477,37 @@ async fn authenticate(stream: &mut PgStream<IoStream>, cfg: &ReplCfg) -> Result<
             )
             .await?;
             exchange = Some(client);
+            state = AuthState::SaslInitialSent;
           }
           11 => {
+            if state != AuthState::SaslInitialSent {
+              return Err(Error::ReplRejected(
+                "server sent an unexpected SASL challenge".to_owned(),
+              ));
+            }
             let server_first = from_utf8(&body[4..])?;
             let client = exchange.as_mut().ok_or(Error::ReplUnexpectedTag(b'R'))?;
             let final_msg = client.final_message(server_first)?;
             send_fe(
               stream,
+              &mut out,
               &FeMessage::SaslResponse(SaslResponse {
                 data: final_msg.as_bytes(),
               }),
             )
             .await?;
+            state = AuthState::SaslFinalSent;
           }
           12 => {
+            if state != AuthState::SaslFinalSent {
+              return Err(Error::ReplRejected(
+                "server sent an unexpected SASL verifier".to_owned(),
+              ));
+            }
             let server_final = from_utf8(&body[4..])?;
-            let client = exchange.as_ref().ok_or(Error::ReplUnexpectedTag(b'R'))?;
+            let client = exchange.as_mut().ok_or(Error::ReplUnexpectedTag(b'R'))?;
             client.verify_server_final(server_final)?;
-            sasl_verified = true;
+            state = AuthState::SaslVerified;
           }
           code => {
             return Err(Error::ReplRejected(format!(
@@ -474,19 +521,27 @@ async fn authenticate(stream: &mut PgStream<IoStream>, cfg: &ReplCfg) -> Result<
         return Err(Error::ReplRejected(message.to_owned()));
       }
       b'K' => {
+        if state != AuthState::AuthOk {
+          return Err(Error::ReplRejected(
+            "server sent BackendKeyData before AuthenticationOk".to_owned(),
+          ));
+        }
         let secret_len = body.len().saturating_sub(4);
-        if !(4..=256).contains(&secret_len) {
+        if !(anydb_pg_proto::MIN_CANCEL_SECRET_LEN..=anydb_pg_proto::MAX_CANCEL_SECRET_LEN)
+          .contains(&secret_len)
+        {
           return Err(Error::Proto(ProtoError::BadValue("backend key secret")));
         }
         process_id = read_i32(&body)?;
         secret = body[4..].to_vec();
       }
-      b'S' | b'N' => {}
-      b'Z' if auth_ok => break,
       b'Z' => {
-        return Err(Error::ReplRejected(
-          "server sent ReadyForQuery before AuthenticationOk".to_owned(),
-        ));
+        if state != AuthState::AuthOk {
+          return Err(Error::ReplRejected(
+            "server sent ReadyForQuery before AuthenticationOk".to_owned(),
+          ));
+        }
+        break;
       }
       tag => return Err(Error::ReplUnexpectedTag(tag)),
     }
@@ -494,12 +549,17 @@ async fn authenticate(stream: &mut PgStream<IoStream>, cfg: &ReplCfg) -> Result<
   Ok((process_id, secret))
 }
 
-/// Encodes and writes one frontend message without buffering.
-async fn send_fe(stream: &mut PgStream<IoStream>, msg: &FeMessage<'_>) -> Result<()> {
-  let mut out = Vec::with_capacity(64);
-  msg.encode(&mut out)?;
-  stream.io_mut().write_all(out).await.0?;
-  Ok(())
+/// Encodes and writes one frontend message through the frame channel.
+async fn send_fe(
+  stream: &mut PgStream<IoStream>,
+  out: &mut Vec<u8>,
+  msg: &FeMessage<'_>,
+) -> Result<()> {
+  out.clear();
+  msg.encode(out)?;
+  // `FeMessage::encode` writes the tag, the length field and the body.
+  stream.write_frame(out[0], &out[FRAME_HEADER_LEN..]).await?;
+  stream.flush().await
 }
 
 /// Reads a big-endian `i32` at the front of `body`.

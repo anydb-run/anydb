@@ -11,7 +11,7 @@ pub const DEFAULT_READ_CHUNK: usize = 16 * 1024;
 /// Pending write bytes that trigger an automatic flush.
 pub const DEFAULT_FLUSH_THRESHOLD: usize = 64 * 1024;
 /// Largest frame the channel accepts, including its tag and length field.
-pub const DEFAULT_MAX_FRAME: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_FRAME: usize = anydb_pg_proto::MAX_FRAME_LEN;
 /// Deadline for one startup negotiation, which includes the TLS handshake.
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// A typed frame header: one tag byte plus the four-byte length field.

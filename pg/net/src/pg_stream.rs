@@ -21,8 +21,9 @@ use std::rc::Rc;
 
 use anydb_engine_spi::IdleTls;
 use anydb_net::{IdleTransport, IoStream, NetConn, RecvBuf};
+use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, SSL_REQUEST_CODE};
 use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, BufPool, ReadRentExt, SizeClass, WriteRentExt},
+  buf::{AsyncReadRent, AsyncWriteRent, BufPool, SizeClass},
   net::{AsyncReadable, current_net_core},
   tcp::TcpStream,
   time::timeout,
@@ -31,7 +32,7 @@ use hio::{
 use crate::{
   cfg::{FRAME_HEADER_LEN, LEN_FIELD_LEN, MIN_FRAME_LEN, MIN_STARTUP_LEN, StreamCfg},
   error::{Error, Result},
-  proto::SSL_REQUEST_CODE,
+  proto::{TLS_ACCEPT, TLS_REJECT},
 };
 
 /// Restores the poisoning contract of one in-flight buffer transfer.
@@ -243,8 +244,11 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
     if len < MIN_STARTUP_LEN {
       return Err(Error::StartupTooShort(total));
     }
-    if total > self.cfg.max_frame {
-      return Err(Error::FrameTooLarge(total, self.cfg.max_frame));
+    // An unauthenticated peer must not be able to force a large buffer before
+    // the first password exchange.
+    let max_startup = self.cfg.max_frame.min(MAX_STARTUP_PACKET_LEN);
+    if total > max_startup {
+      return Err(Error::FrameTooLarge(total, max_startup));
     }
     self.need(total).await?;
     let start = self.rpos + LEN_FIELD_LEN;
@@ -343,6 +347,26 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
     Ok(())
   }
 
+  /// Queues raw bytes, such as a startup packet, and flushes them.
+  ///
+  /// The bytes still travel through the pooled write buffer and the poisoning
+  /// guard, so they cannot be interleaved with queued frames.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Cancelled`] after a cancelled transfer or the transport
+  /// failure of the flush.
+  pub async fn write_raw(&mut self, raw: &[u8]) -> Result<()> {
+    self.ensure_live()?;
+    self.reserve_out(raw.len());
+    let wbuf = match self.wbuf_b.as_mut() {
+      Some(second) => second,
+      None => self.wbuf.as_mut().ok_or(Error::Cancelled)?,
+    };
+    wbuf.push(raw);
+    self.flush().await
+  }
+
   /// Writes every queued frame to the transport.
   ///
   /// A batch that overflowed the first segment drains both segments through
@@ -405,36 +429,33 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
   /// Returns the transport failure of the request or the reply.
   pub async fn request_ssl(&mut self) -> Result<bool> {
     self.ensure_live()?;
-    let mut req = [0u8; 8];
-    req[..LEN_FIELD_LEN].copy_from_slice(&(8u32).to_be_bytes());
+    let mut req = [0u8; LEN_FIELD_LEN * 2];
+    let req_len = req.len() as u32;
+    req[..LEN_FIELD_LEN].copy_from_slice(&req_len.to_be_bytes());
     req[LEN_FIELD_LEN..].copy_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
-    let (res, _) = {
-      let mut guard = TransferGuard {
-        poisoned: &self.poisoned,
-        done: false,
-      };
-      let out = self.io.write_all(req.to_vec()).await;
-      guard.done = true;
-      out
+    // The request goes through the pooled write buffer so the first exchange
+    // does not allocate a throwaway vector.
+    self.reserve_out(req.len());
+    let wbuf = match self.wbuf_b.as_mut() {
+      Some(second) => second,
+      None => self.wbuf.as_mut().ok_or(Error::Cancelled)?,
     };
-    if res.is_err() {
-      self.poisoned.set(true);
+    wbuf.push(&req);
+    self.flush().await?;
+    self.need(1).await?;
+    let reply = self
+      .rbuf
+      .as_ref()
+      .map(|rbuf| rbuf.as_slice()[self.rpos])
+      .ok_or(Error::UnexpectedEof)?;
+    self.rpos += 1;
+    match reply {
+      TLS_ACCEPT => Ok(true),
+      TLS_REJECT => Ok(false),
+      _ => Err(Error::Proto(anydb_pg_proto::ProtoError::BadValue(
+        "SSL reply",
+      ))),
     }
-    res?;
-    let (res, reply) = {
-      let mut guard = TransferGuard {
-        poisoned: &self.poisoned,
-        done: false,
-      };
-      let out = self.io.read_exact(vec![0u8; 1]).await;
-      guard.done = true;
-      out
-    };
-    if res.is_err() {
-      self.poisoned.set(true);
-    }
-    res?;
-    Ok(reply[0] == b'S')
   }
 
   /// Waits until a read would make progress without consuming a byte.
@@ -455,6 +476,10 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
     if self.buffered_in() > 0 || self.io.has_buffered_read() {
       return Ok(());
     }
+    // Drop a consumed pooled or heap block before parking so an idle session
+    // holds no receive buffer for the whole wait.
+    self.rbuf = None;
+    self.rpos = 0;
     match self.cfg.idle_timeout {
       Some(dur) => match timeout(dur, self.io.readable()).await {
         Ok(res) => res?,
@@ -521,7 +546,14 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
 
   /// Reserves room and reads one chunk into the spare tail.
   async fn fill_chunk(&mut self, want: usize) -> Result<usize> {
-    self.reserve(want);
+    // Ordinary chunks reserve exactly, so `fill` can read the whole window;
+    // a wire length above that window grows progressively instead of trusting
+    // the declared size up front.
+    if want <= self.cfg.read_chunk.saturating_mul(KEEP_CHUNK_CNT) {
+      self.reserve_exact(want);
+    } else {
+      self.reserve_read_window(want);
+    }
     self.fill(want).await
   }
 
@@ -554,8 +586,12 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
     Ok(res?)
   }
 
-  /// Reclaims consumed bytes and reserves room for at least `want` new bytes.
-  fn reserve(&mut self, want: usize) {
+  /// Reclaims consumed bytes and grows the window gradually toward `want`.
+  ///
+  /// The requested size may come from an untrusted wire length, so a single
+  /// call never allocates the full target; `fill` keeps calling until the frame
+  /// is complete.
+  fn reserve_read_window(&mut self, want: usize) {
     let Self {
       rbuf,
       pool,
@@ -564,6 +600,21 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
       ..
     } = self;
     reserve_recv(rbuf, pool, *cfg, rpos, want);
+  }
+
+  /// Reclaims consumed bytes and guarantees `cap - len >= need` afterwards.
+  ///
+  /// Callers only pass sizes they have already bounded, so the exact
+  /// reservation cannot be driven past the configured ceiling.
+  fn reserve_exact(&mut self, need: usize) {
+    let Self {
+      rbuf,
+      pool,
+      cfg,
+      rpos,
+      ..
+    } = self;
+    reserve_exact_recv(rbuf, pool, *cfg, rpos, need);
   }
 
   /// Ensures the tail write segment can accept `need` more bytes.
@@ -603,91 +654,6 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
 }
 
 impl PgStream<IoStream> {
-  /// Reads the next frame, priming the plain-TCP path with one managed receive.
-  ///
-  /// `recv_managed` hands a pool block straight from the driver, so the first
-  /// read of an idle interval does not lease a second block. TLS streams keep
-  /// the ordinary path because their userspace state owns the record window.
-  ///
-  /// # Errors
-  ///
-  /// Forwards the readiness, framing and transport failures.
-  pub async fn read_frame_managed(&mut self) -> Result<Option<Frame<'_>>> {
-    self.ensure_live()?;
-    if self.buffered_in() > 0 {
-      return self.read_frame_body().await;
-    }
-    self.wait_readable().await?;
-    self.read_frame_ready_managed().await
-  }
-
-  /// Completes a managed frame read assuming bytes are buffered or the socket is readable.
-  ///
-  /// # Errors
-  ///
-  /// Forwards the framing and transport failures of [`Self::read_frame_managed`].
-  pub async fn read_frame_ready_managed(&mut self) -> Result<Option<Frame<'_>>> {
-    self.ensure_live()?;
-    if self.buffered_in() > 0 {
-      return self.read_frame_body().await;
-    }
-    if matches!(&self.io, IoStream::Tcp(_)) && self.fill_managed().await? == 0 {
-      return Ok(None);
-    }
-    self.read_frame_body().await
-  }
-
-  /// Receives one managed block and appends it to the frame buffer.
-  ///
-  /// The block is copied once into the channel buffer; no temporary heap vector
-  /// is allocated. A cancelled or failed receive poisons the channel through
-  /// [`TransferGuard`].
-  async fn fill_managed(&mut self) -> Result<usize> {
-    let mut rbuf = self.rbuf.take();
-    let mut rpos = self.rpos;
-    let outcome = {
-      let IoStream::Tcp(io) = &self.io else {
-        self.rbuf = rbuf;
-        self.rpos = rpos;
-        return Ok(0);
-      };
-      let poisoned = &self.poisoned;
-      let res = {
-        let mut guard = TransferGuard {
-          poisoned,
-          done: false,
-        };
-        let out = io.recv_managed().await;
-        guard.done = out.is_ok();
-        out
-      };
-      match res {
-        Ok(buf) => {
-          let raw = buf.as_ref();
-          if raw.is_empty() {
-            // Clean EOF: allocate nothing, the idle channel stays empty.
-            Ok(0)
-          } else {
-            let byte_cnt = raw.len();
-            reserve_recv(&mut rbuf, &self.pool, self.cfg, &mut rpos, byte_cnt);
-            if let Some(buffer) = rbuf.as_mut() {
-              buffer.push(raw);
-            }
-            Ok(byte_cnt)
-          }
-        }
-        Err(err) => {
-          self.rbuf = rbuf;
-          self.rpos = rpos;
-          return Err(err.into());
-        }
-      }
-    };
-    self.rbuf = rbuf;
-    self.rpos = rpos;
-    outcome
-  }
-
   /// Dehydrates an idle channel into its transport and TLS state.
   ///
   /// # Errors
@@ -749,10 +715,10 @@ impl<S: AsyncReadRent + AsyncWriteRent> fmt::Debug for PgStream<S> {
   }
 }
 
-/// Reclaims consumed bytes and reserves room in a detached receive buffer.
+/// Reclaims consumed bytes and grows a detached receive buffer progressively.
 ///
-/// Kept outside `PgStream` so the managed-receive path can reserve while it
-/// still borrows the transport.
+/// The growth is deliberately capped per call, so an untrusted declared frame
+/// length never triggers one oversized allocation.
 fn reserve_recv(
   rbuf: &mut Option<RecvBuf>,
   pool: &BufPool,
@@ -761,7 +727,8 @@ fn reserve_recv(
   want: usize,
 ) {
   let Some(mut buf) = rbuf.take() else {
-    *rbuf = Some(RecvBuf::alloc(pool, want.max(initial_size(cfg))));
+    let target = want.min(cfg.read_chunk).max(initial_size(cfg));
+    *rbuf = Some(RecvBuf::alloc(pool, target));
     return;
   };
   let len = buf.len();
@@ -769,7 +736,12 @@ fn reserve_recv(
     buf.clear();
     *rpos = 0;
     if buf.cap() > cfg.read_chunk.saturating_mul(KEEP_CHUNK_CNT) {
-      buf = RecvBuf::alloc(pool, initial_size(cfg));
+      // Shrink directly to one read chunk instead of borrowing a small block
+      // and immediately replacing it, while still growing an untrusted wire
+      // length gradually.
+      let target = want.min(cfg.read_chunk).max(initial_size(cfg));
+      *rbuf = Some(RecvBuf::alloc(pool, target));
+      return;
     }
   } else if *rpos > 0 && buf.cap() - len < want {
     buf.compact(*rpos);
@@ -788,13 +760,51 @@ fn reserve_recv(
   *rbuf = Some(next);
 }
 
-/// Grows `buf` in place so its spare capacity holds `need` more bytes.
+/// Reclaims consumed bytes and guarantees `cap - len >= need` afterwards.
+fn reserve_exact_recv(
+  rbuf: &mut Option<RecvBuf>,
+  pool: &BufPool,
+  cfg: StreamCfg,
+  rpos: &mut usize,
+  need: usize,
+) {
+  let Some(mut buf) = rbuf.take() else {
+    *rbuf = Some(RecvBuf::alloc(pool, need.max(initial_size(cfg))));
+    return;
+  };
+  let len = buf.len();
+  if *rpos == len {
+    buf.clear();
+    *rpos = 0;
+  } else if *rpos > 0 {
+    buf.compact(*rpos);
+    *rpos = 0;
+  }
+  let len = buf.len();
+  let spare = buf.cap() - len;
+  if spare >= need {
+    *rbuf = Some(buf);
+    return;
+  }
+  let target = len.saturating_add(need).max(initial_size(cfg));
+  let mut next = RecvBuf::alloc(pool, target);
+  next.push(&buf.as_slice()[..len]);
+  *rbuf = Some(next);
+}
+
+/// Grows `buf` so its spare capacity holds `need` more bytes.
+///
+/// A batch that keeps growing doubles the block, which keeps `push_frame`
+/// amortized `O(1)` instead of copying the whole prefix on every append.
 fn grow_segment(buf: &mut RecvBuf, pool: &BufPool, cfg: StreamCfg, need: usize) {
   let len = buf.len();
   if buf.cap().saturating_sub(len) >= need {
     return;
   }
-  let target = len.saturating_add(need).max(initial_size(cfg));
+  let target = len
+    .saturating_add(need)
+    .max(buf.cap().saturating_mul(2))
+    .max(initial_size(cfg));
   let mut next = RecvBuf::alloc(pool, target);
   next.push(&buf.as_slice()[..len]);
   *buf = next;

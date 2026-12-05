@@ -2,9 +2,10 @@
 
 use std::path::Path;
 
+use anydb_net::IoStream;
 use hio::{net::current_net_core, tcp::connect_host, uds::UnixStream};
 
-use crate::{IoStream, PgStream, StreamCfg, error::Result};
+use crate::{PgStream, StreamCfg, error::Result};
 
 /// Destination of one client connection.
 pub enum Endpoint<'a> {
