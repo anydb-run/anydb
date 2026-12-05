@@ -2,43 +2,37 @@
 //!
 //! Every value starts with a format byte and is length-delimited, so a
 //! malformed value is rejected before any large allocation. Credentials are
-//! encoded as a tag plus length-prefixed verifier bytes; no plaintext password
-//! form exists in the record model.
+//! encoded as a [`CredentialKind`] tag plus length-prefixed verifier bytes; no
+//! plaintext password form exists in the record model.
 
 use core::str;
 
-use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{
+  AuthCredential, CredentialKind, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling,
+};
 use hipstr::LocalHipStr;
 
 use crate::{
   error::{Error, Result},
   model::{
-    AclRecord, EnabledEngineSet, EngineAllocation, PlatformRoleBinding, TenantMeta, TenantRole,
+    AclRecord, ConnLeaseSlice, EnabledEngineSet, EngineAllocation, PlatformRoleBinding, TenantMeta,
+    TenantRole,
   },
 };
 
 /// Only value layout written by this crate.
 const FORMAT_V1: u8 = 1;
 
-/// Tag of one encoded [`AuthCredential`].
-mod credential_tag {
-  pub const NONE: u8 = 0;
-  pub const SCRAM_SHA256: u8 = 1;
-  pub const MYSQL_NATIVE: u8 = 2;
-  pub const CACHING_SHA2: u8 = 3;
-  pub const ED25519: u8 = 4;
-  pub const ORACLE_VERIFIER: u8 = 5;
-  pub const VALKEY_SHA256: u8 = 6;
-}
-
-/// Append-only writer.
+/// Append-only writer with exact preallocation.
 struct Writer {
   buf: Vec<u8>,
 }
 
 impl Writer {
-  fn new() -> Self {
-    Self { buf: Vec::new() }
+  fn with_capacity(cap: usize) -> Self {
+    Self {
+      buf: Vec::with_capacity(cap),
+    }
   }
 
   fn u8(&mut self, value: u8) {
@@ -92,8 +86,7 @@ impl<'a> Reader<'a> {
 
   fn u32(&mut self) -> Result<u32> {
     let raw = self.take(4)?;
-    let mut buf = [0_u8; 4];
-    buf.copy_from_slice(raw);
+    let buf: [u8; 4] = raw.try_into().map_err(|_| Error::CorruptValue)?;
     Ok(u32::from_be_bytes(buf))
   }
 
@@ -103,8 +96,7 @@ impl<'a> Reader<'a> {
 
   fn u64(&mut self) -> Result<u64> {
     let raw = self.take(8)?;
-    let mut buf = [0_u8; 8];
-    buf.copy_from_slice(raw);
+    let buf: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptValue)?;
     Ok(u64::from_be_bytes(buf))
   }
 
@@ -128,16 +120,21 @@ impl<'a> Reader<'a> {
   }
 }
 
+/// Exact byte length of one encoded tenant row.
+fn tenant_len(meta: &TenantMeta) -> usize {
+  1 + 8 + 4 + meta.name.len() + 48 + 4 + 1 + 1
+}
+
 /// Encodes one tenant row.
 pub(crate) fn encode_tenant(meta: &TenantMeta) -> Result<Vec<u8>> {
-  let mut w = Writer::new();
+  let mut w = Writer::with_capacity(tenant_len(meta));
   w.u8(FORMAT_V1);
   w.u64(meta.tenant_id.get());
   w.text(meta.name.as_str())?;
   encode_ceiling(&mut w, meta.timeout_ceiling);
   w.u32(meta.max_conn);
   w.u8(u8::from(meta.require_tls));
-  w.u8(meta.enabled_engines.bits());
+  w.u8(meta.enabled_engine_set.raw());
   Ok(w.buf)
 }
 
@@ -152,7 +149,7 @@ pub(crate) fn decode_tenant(raw: &[u8]) -> Result<TenantMeta> {
   let timeout_ceiling = decode_ceiling(&mut r)?;
   let max_conn = r.u32()?;
   let require_tls = read_bool(&mut r)?;
-  let enabled_engines = EnabledEngineSet::from_bits(r.u8()?);
+  let enabled_engine_set = EnabledEngineSet::try_from_raw(r.u8()?).ok_or(Error::CorruptValue)?;
   r.expect_end()?;
   Ok(TenantMeta {
     tenant_id,
@@ -160,13 +157,13 @@ pub(crate) fn decode_tenant(raw: &[u8]) -> Result<TenantMeta> {
     timeout_ceiling,
     max_conn,
     require_tls,
-    enabled_engines,
+    enabled_engine_set,
   })
 }
 
 /// Encodes one engine allocation row.
 pub(crate) fn encode_allocation(allocation: &EngineAllocation) -> Result<Vec<u8>> {
-  let mut w = Writer::new();
+  let mut w = Writer::with_capacity(18);
   w.u8(FORMAT_V1);
   w.u64(allocation.tenant_id.get());
   w.u8(allocation.engine as u8);
@@ -196,9 +193,10 @@ pub(crate) fn decode_allocation(raw: &[u8]) -> Result<EngineAllocation> {
 
 /// Encodes one platform role binding row.
 pub(crate) fn encode_binding(binding: &PlatformRoleBinding) -> Result<Vec<u8>> {
-  let mut w = Writer::new();
+  let mut w = Writer::with_capacity(1 + 8 + 1 + 8 + 1 + 1);
   w.u8(FORMAT_V1);
   w.u64(binding.tenant_id.get());
+  w.u8(binding.engine as u8);
   w.u64(binding.role_id.get());
   w.u8(binding.scope.to_u8());
   w.u8(u8::from(binding.enabled));
@@ -212,21 +210,61 @@ pub(crate) fn decode_binding(raw: &[u8]) -> Result<PlatformRoleBinding> {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);
+  let engine = EngineKind::from_tag(r.u8()?).ok_or(Error::CorruptValue)?;
   let role_id = RoleId::new(r.u64()?);
   let scope = RoleScope::from_u8(r.u8()?).ok_or(Error::CorruptValue)?;
   let enabled = read_bool(&mut r)?;
   r.expect_end()?;
   Ok(PlatformRoleBinding {
     tenant_id,
+    engine,
     role_id,
     scope,
     enabled,
   })
 }
 
+/// Encodes one durable connection quota slice.
+pub(crate) fn encode_conn_lease(slice: &ConnLeaseSlice) -> Result<Vec<u8>> {
+  let mut w = Writer::with_capacity(1 + 8 + 1 + 4 + 4 + 8);
+  w.u8(FORMAT_V1);
+  w.u64(slice.tenant_id.get());
+  w.u8(slice.engine as u8);
+  w.u32(slice.node_id);
+  w.u32(slice.granted);
+  w.u64(slice.expires_at_ms);
+  Ok(w.buf)
+}
+
+/// Decodes one durable connection quota slice.
+pub(crate) fn decode_conn_lease(raw: &[u8]) -> Result<ConnLeaseSlice> {
+  let mut r = Reader::new(raw);
+  if r.u8()? != FORMAT_V1 {
+    return Err(Error::CorruptValue);
+  }
+  let tenant_id = TenantId::new(r.u64()?);
+  let engine = EngineKind::from_tag(r.u8()?).ok_or(Error::CorruptValue)?;
+  let node_id = r.u32()?;
+  let granted = r.u32()?;
+  let expires_at_ms = r.u64()?;
+  r.expect_end()?;
+  Ok(ConnLeaseSlice {
+    tenant_id,
+    engine,
+    node_id,
+    granted,
+    expires_at_ms,
+  })
+}
+
+/// Exact byte length of one encoded role row.
+fn role_len(role: &TenantRole) -> usize {
+  1 + 8 + 8 + 1 + 4 + role.name.len() + 1 + 1 + 1 + 1 + 4 + 48 + 1 + 4 + role.credential.byte_len()
+}
+
 /// Encodes one tenant role row, including its protocol verifier.
 pub(crate) fn encode_role(role: &TenantRole) -> Result<Vec<u8>> {
-  let mut w = Writer::new();
+  let mut w = Writer::with_capacity(role_len(role));
   w.u8(FORMAT_V1);
   w.u64(role.tenant_id.get());
   w.u64(role.role_id.get());
@@ -275,15 +313,20 @@ pub(crate) fn decode_role(raw: &[u8]) -> Result<TenantRole> {
   })
 }
 
+/// Exact byte length of one encoded ACL row.
+fn acl_len(record: &AclRecord) -> usize {
+  1 + 8 + 8 + 1 + 4 + record.pattern.len() + 8 + 1 + 4 + record.credential.byte_len()
+}
+
 /// Encodes one ACL row, including its protocol verifier.
 pub(crate) fn encode_acl(record: &AclRecord) -> Result<Vec<u8>> {
-  let mut w = Writer::new();
+  let mut w = Writer::with_capacity(acl_len(record));
   w.u8(FORMAT_V1);
   w.u64(record.tenant_id.get());
   w.u64(record.role_id.get());
   w.u8(record.engine as u8);
   w.text(record.pattern.as_str())?;
-  w.u64(record.flags);
+  w.u64(record.flag);
   encode_credential(&mut w, &record.credential)?;
   Ok(w.buf)
 }
@@ -298,7 +341,7 @@ pub(crate) fn decode_acl(raw: &[u8]) -> Result<AclRecord> {
   let role_id = RoleId::new(r.u64()?);
   let engine = EngineKind::from_tag(r.u8()?).ok_or(Error::CorruptValue)?;
   let pattern = r.text()?;
-  let flags = r.u64()?;
+  let flag = r.u64()?;
   let credential = decode_credential(&mut r)?;
   r.expect_end()?;
   Ok(AclRecord {
@@ -306,7 +349,7 @@ pub(crate) fn decode_acl(raw: &[u8]) -> Result<AclRecord> {
     engine,
     role_id,
     pattern,
-    flags,
+    flag,
     credential,
   })
 }
@@ -335,52 +378,38 @@ fn decode_ceiling(r: &mut Reader<'_>) -> Result<TimeoutCeiling> {
 
 /// Appends one tagged credential.
 fn encode_credential(w: &mut Writer, credential: &AuthCredential) -> Result<()> {
-  w.u8(credential_tag_of(credential));
+  w.u8(credential.kind().as_u8());
   match credential {
     AuthCredential::None => Ok(()),
-    AuthCredential::ScramSha256(bytes)
-    | AuthCredential::CachingSha2(bytes)
-    | AuthCredential::OracleVerifier(bytes) => w.raw(bytes),
-    AuthCredential::MysqlNative(bytes) => w.raw(bytes),
-    AuthCredential::Ed25519(bytes) | AuthCredential::ValkeySha256(bytes) => w.raw(bytes),
+    AuthCredential::ScramSha256(raw)
+    | AuthCredential::CachingSha2(raw)
+    | AuthCredential::OracleVerifier(raw) => w.raw(raw),
+    AuthCredential::MysqlNative(raw) => w.raw(raw),
+    AuthCredential::Ed25519(raw) | AuthCredential::ValkeySha256(raw) => w.raw(raw),
   }
 }
 
 /// Decodes one tagged credential.
 fn decode_credential(r: &mut Reader<'_>) -> Result<AuthCredential> {
-  Ok(match r.u8()? {
-    credential_tag::NONE => AuthCredential::None,
-    credential_tag::SCRAM_SHA256 => AuthCredential::ScramSha256(r.raw()?.to_vec()),
-    credential_tag::MYSQL_NATIVE => {
-      let bytes: [u8; 20] = r.raw()?.try_into().map_err(|_| Error::CorruptValue)?;
-      AuthCredential::MysqlNative(bytes)
+  let kind = CredentialKind::from_u8(r.u8()?).ok_or(Error::CorruptValue)?;
+  Ok(match kind {
+    CredentialKind::None => AuthCredential::None,
+    CredentialKind::ScramSha256 => AuthCredential::ScramSha256(r.raw()?.to_vec()),
+    CredentialKind::MysqlNative => {
+      let raw: [u8; 20] = r.raw()?.try_into().map_err(|_| Error::CorruptValue)?;
+      AuthCredential::MysqlNative(raw)
     }
-    credential_tag::CACHING_SHA2 => AuthCredential::CachingSha2(r.raw()?.to_vec()),
-    credential_tag::ED25519 => {
-      let bytes: [u8; 32] = r.raw()?.try_into().map_err(|_| Error::CorruptValue)?;
-      AuthCredential::Ed25519(bytes)
+    CredentialKind::CachingSha2 => AuthCredential::CachingSha2(r.raw()?.to_vec()),
+    CredentialKind::Ed25519 => {
+      let raw: [u8; 32] = r.raw()?.try_into().map_err(|_| Error::CorruptValue)?;
+      AuthCredential::Ed25519(raw)
     }
-    credential_tag::ORACLE_VERIFIER => AuthCredential::OracleVerifier(r.raw()?.to_vec()),
-    credential_tag::VALKEY_SHA256 => {
-      let raw = r.raw()?;
-      let bytes: [u8; 32] = raw.try_into().map_err(|_| Error::CorruptValue)?;
-      AuthCredential::ValkeySha256(bytes)
+    CredentialKind::OracleVerifier => AuthCredential::OracleVerifier(r.raw()?.to_vec()),
+    CredentialKind::ValkeySha256 => {
+      let raw: [u8; 32] = r.raw()?.try_into().map_err(|_| Error::CorruptValue)?;
+      AuthCredential::ValkeySha256(raw)
     }
-    _ => return Err(Error::CorruptValue),
   })
-}
-
-/// Storage tag of one credential variant.
-fn credential_tag_of(credential: &AuthCredential) -> u8 {
-  match credential {
-    AuthCredential::None => credential_tag::NONE,
-    AuthCredential::ScramSha256(_) => credential_tag::SCRAM_SHA256,
-    AuthCredential::MysqlNative(_) => credential_tag::MYSQL_NATIVE,
-    AuthCredential::CachingSha2(_) => credential_tag::CACHING_SHA2,
-    AuthCredential::Ed25519(_) => credential_tag::ED25519,
-    AuthCredential::OracleVerifier(_) => credential_tag::ORACLE_VERIFIER,
-    AuthCredential::ValkeySha256(_) => credential_tag::VALKEY_SHA256,
-  }
 }
 
 /// Reads one boolean byte.

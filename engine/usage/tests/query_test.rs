@@ -52,6 +52,11 @@ fn query_filter_parses_documented_parameters() {
   assert!(UsageFilter::parse_query("engine=unknown").is_err());
   assert!(UsageFilter::parse_query("tenant_id=x").is_err());
   assert!(UsageFilter::parse_query("kind=weekly").is_err());
+  // Unknown parameters are ignored whether or not they carry a value.
+  assert!(UsageFilter::parse_query("pretty&note").is_ok());
+  assert!(UsageFilter::parse_query("future=1").is_ok());
+  // A known parameter without a value is a structured error.
+  assert!(UsageFilter::parse_query("tenant_id").is_err());
 }
 
 #[test]
@@ -85,20 +90,40 @@ fn json_can_restrict_the_bucket_kind() {
 }
 
 #[test]
-fn prometheus_aggregates_per_key() {
+fn prometheus_aggregates_per_key_and_includes_the_node_label() {
   let text = rollup().render_prometheus();
   assert!(text.contains("# TYPE anydb_usage_sql_cpu_us_total counter"));
+  assert!(text.contains("# HELP anydb_usage_processed_byte_total"));
+  assert!(text.contains("# TYPE anydb_usage_logical_byte_delta gauge"));
   assert!(
     text.contains(
-      "anydb_usage_sql_cpu_us_total{engine=\"pg\",tenant_id=\"1\",db_id=\"10\",role_id=\"1\"} 100"
+      "anydb_usage_sql_cpu_us_total{engine=\"pg\",node_id=\"2\",tenant_id=\"1\",db_id=\"10\",role_id=\"1\"} 100"
     ),
     "{text}"
   );
   assert!(
     text.contains(
-      "anydb_usage_sql_cpu_us_total{engine=\"mariadb\",tenant_id=\"1\",db_id=\"10\",role_id=\"1\"} 200"
+      "anydb_usage_sql_cpu_us_total{engine=\"mariadb\",node_id=\"2\",tenant_id=\"1\",db_id=\"10\",role_id=\"1\"} 200"
     ),
     "{text}"
   );
   assert!(text.contains("anydb_usage_read_op_total{"));
+  assert!(text.contains("anydb_usage_write_byte_total{"));
+  assert!(text.contains("anydb_usage_logical_byte_delta{"));
+}
+
+#[test]
+fn prometheus_counter_survives_a_flush() {
+  let runtime = hio::MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let (sink, mut collector) = anydb_usage::channel(4);
+    use anydb_engine_spi::UsageSinkSpi;
+    sink.record_slice(slice(EngineKind::Pg, 1, 10, 1, 100, 1_000));
+    let store = anydb_usage::MemoryUsageStore::new();
+    assert_eq!(collector.flush(&store).await.expect("flush"), 4);
+    let text = collector.rollup().render_prometheus();
+    assert!(
+      text.contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",node_id=\"2\",tenant_id=\"1\",db_id=\"10\",role_id=\"1\"} 100")
+    );
+  });
 }

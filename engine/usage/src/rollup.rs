@@ -1,30 +1,39 @@
 //! Infra-core usage rollup over hourly, daily and cross-engine tenant buckets.
+//!
+//! Pending (not yet persisted) deltas and the monotonic Prometheus counters are
+//! separate maps: a flush drains only the deltas, so a scrape after a flush
+//! keeps every counter at or above its previous value.
 
-use core::{hash::Hash, mem::take};
-
-use anydb_base::UsageSlice;
+use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
 use ihash::HashMap;
 
 use crate::{
-  bucket::{DAY_MS, HOUR_MS, UsageKey, UsageRow, UsageTarget},
-  codec::encode_value,
-  key::{engine_daily_key, engine_hourly_key, tenant_daily_key, tenant_hourly_key},
+  bucket::{DAY_MS, HOUR_MS, UsageCounter, UsageKey, UsageRow, UsageTarget, UsageTotal},
+  codec::{encode_total_value, encode_value},
+  key::{
+    SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, engine_daily_key, engine_hourly_key,
+    tenant_daily_key, tenant_hourly_key,
+  },
 };
 
-type EngineMap = HashMap<(UsageKey, u64), UsageSlice>;
-type TenantMap = HashMap<(u64, u64, u64, u64), UsageSlice>;
+type EngineMap = HashMap<(UsageKey, u64), UsageCounter>;
+/// `(bucket, engine, role, node) -> total` for one `(tenant, database)`.
+type TenantDbMap = HashMap<(u64, EngineKind, u64, u32), UsageTotal>;
+type TenantMap = HashMap<(u64, u64), TenantDbMap>;
 
 /// Cross-engine billing rollup owned by the Infra core.
 #[derive(Debug, Default)]
 pub struct UsageRollup {
-  /// Engine-local hourly buckets keyed by `(key, bucket_hour)`.
-  pub(crate) hourly_map: EngineMap,
-  /// Engine-local daily buckets keyed by `(key, bucket_day)`.
-  pub(crate) daily_map: EngineMap,
-  /// Cross-engine hourly tenant totals keyed by `(tenant, db, role, bucket_hour)`.
-  pub(crate) tenant_hourly_map: TenantMap,
-  /// Cross-engine daily tenant totals keyed by `(tenant, db, role, bucket_day)`.
-  pub(crate) tenant_daily_map: TenantMap,
+  /// Pending engine-local hourly buckets keyed by `(key, bucket_hour)`.
+  pub(crate) hourly_pending: EngineMap,
+  /// Pending engine-local daily buckets keyed by `(key, bucket_day)`.
+  pub(crate) daily_pending: EngineMap,
+  /// Pending tenant hourly totals keyed by `(tenant, db)` then node identity.
+  pub(crate) tenant_hourly_pending: TenantMap,
+  /// Pending tenant daily totals keyed by `(tenant, db)` then node identity.
+  pub(crate) tenant_daily_pending: TenantMap,
+  /// Monotonic lifetime counters exposed to Prometheus.
+  pub(crate) realtime: HashMap<UsageKey, UsageCounter>,
 }
 
 impl UsageRollup {
@@ -35,107 +44,77 @@ impl UsageRollup {
     Self::default()
   }
 
-  /// Folds one usage slice into every bucket it contributes to.
-  pub fn ingest(&mut self, slice: UsageSlice) {
+  /// Folds one usage slice into every pending bucket it contributes to.
+  ///
+  /// Returns `false` when the slice is empty, belongs to the system tenant or
+  /// names no protocol engine.
+  pub fn ingest(&mut self, slice: UsageSlice) -> bool {
     if slice.is_zero() || slice.tenant_id == 0 {
-      return;
+      return false;
     }
     let Some(key) = UsageKey::from_slice(&slice) else {
-      return;
+      return false;
     };
+    let counter = UsageCounter::from_slice(&slice);
     let bucket_hour = slice.window_start_ms / HOUR_MS;
     let bucket_day = slice.window_start_ms / DAY_MS;
 
-    let mut hourly = slice;
-    hourly.window_start_ms = bucket_hour.saturating_mul(HOUR_MS);
-    merge_into(&mut self.hourly_map, (key, bucket_hour), hourly);
-
-    let mut daily = slice;
-    daily.window_start_ms = bucket_day.saturating_mul(DAY_MS);
-    merge_into(&mut self.daily_map, (key, bucket_day), daily);
-
-    let mut tenant_hourly = slice;
-    tenant_hourly.node_id = 0;
-    tenant_hourly.window_start_ms = bucket_hour.saturating_mul(HOUR_MS);
-    merge_into(
-      &mut self.tenant_hourly_map,
-      (key.tenant_id, key.db_id, key.role_id, bucket_hour),
-      tenant_hourly,
+    merge_engine(&mut self.hourly_pending, (key, bucket_hour), counter);
+    merge_engine(&mut self.daily_pending, (key, bucket_day), counter);
+    merge_total(
+      &mut self.tenant_hourly_pending,
+      (key.tenant_id, key.db_id),
+      (bucket_hour, key.engine, key.role_id, key.node_id),
+      bucket_hour.saturating_mul(HOUR_MS),
+      counter,
     );
-
-    let mut tenant_daily = slice;
-    tenant_daily.node_id = 0;
-    tenant_daily.window_start_ms = bucket_day.saturating_mul(DAY_MS);
-    merge_into(
-      &mut self.tenant_daily_map,
-      (key.tenant_id, key.db_id, key.role_id, bucket_day),
-      tenant_daily,
+    merge_total(
+      &mut self.tenant_daily_pending,
+      (key.tenant_id, key.db_id),
+      (bucket_day, key.engine, key.role_id, key.node_id),
+      bucket_day.saturating_mul(DAY_MS),
+      counter,
     );
+    self
+      .realtime
+      .entry(key)
+      .and_modify(|prev| prev.merge(counter))
+      .or_insert(counter);
+    true
   }
 
-  /// Folds every slice of one batch.
-  pub fn ingest_li(&mut self, slice_li: &[UsageSlice]) {
-    for &slice in slice_li {
-      self.ingest(slice);
-    }
+  /// Folds every slice of one batch, returning how many were accepted.
+  pub fn ingest_li(&mut self, slice_li: &[UsageSlice]) -> usize {
+    slice_li.iter().filter(|slice| self.ingest(**slice)).count()
   }
 
   /// Engine-local hourly bucket of `key`.
   #[inline]
   #[must_use]
-  pub fn hourly_for(&self, key: UsageKey, bucket_hour: u64) -> Option<UsageSlice> {
-    self.hourly_map.get(&(key, bucket_hour)).copied()
+  pub fn hourly_for(&self, key: UsageKey, bucket_hour: u64) -> Option<UsageCounter> {
+    self.hourly_pending.get(&(key, bucket_hour)).copied()
   }
 
   /// Engine-local daily bucket of `key`.
   #[inline]
   #[must_use]
-  pub fn daily_for(&self, key: UsageKey, bucket_day: u64) -> Option<UsageSlice> {
-    self.daily_map.get(&(key, bucket_day)).copied()
+  pub fn daily_for(&self, key: UsageKey, bucket_day: u64) -> Option<UsageCounter> {
+    self.daily_pending.get(&(key, bucket_day)).copied()
   }
 
-  /// Cross-engine hourly tenant total for one role.
-  #[inline]
+  /// Hourly tenant total across every engine, role, node and bucket of one
+  /// database.
+  ///
+  /// The outer map is keyed by `(tenant, database)`, so this scans only the
+  /// buckets recorded for that database instead of every tenant row.
   #[must_use]
-  pub fn tenant_hourly_for(
-    &self,
-    tenant_id: u64,
-    db_id: u64,
-    role_id: u64,
-    bucket_hour: u64,
-  ) -> Option<UsageSlice> {
-    self
-      .tenant_hourly_map
-      .get(&(tenant_id, db_id, role_id, bucket_hour))
-      .copied()
-  }
-
-  /// Cross-engine daily tenant total for one role.
-  #[inline]
-  #[must_use]
-  pub fn tenant_daily_for(
-    &self,
-    tenant_id: u64,
-    db_id: u64,
-    role_id: u64,
-    bucket_day: u64,
-  ) -> Option<UsageSlice> {
-    self
-      .tenant_daily_map
-      .get(&(tenant_id, db_id, role_id, bucket_day))
-      .copied()
-  }
-
-  /// Hourly tenant total across every role and engine of one database.
-  #[must_use]
-  pub fn tenant_total(&self, tenant_id: u64, db_id: u64) -> Option<UsageSlice> {
-    let mut total: Option<UsageSlice> = None;
-    for (&(tid, did, ..), &slice) in &self.tenant_hourly_map {
-      if tid == tenant_id && did == db_id {
-        match &mut total {
-          Some(agg) => agg.merge(slice),
-          None => total = Some(slice),
-        }
+  pub fn tenant_total(&self, tenant_id: u64, db_id: u64) -> Option<UsageTotal> {
+    let db_map = self.tenant_hourly_pending.get(&(tenant_id, db_id))?;
+    let mut total: Option<UsageTotal> = None;
+    for &one in db_map.values() {
+      match &mut total {
+        Some(agg) => agg.merge(one),
+        None => total = Some(one),
       }
     }
     total
@@ -145,109 +124,205 @@ impl UsageRollup {
   #[inline]
   #[must_use]
   pub fn hourly_cnt(&self) -> usize {
-    self.hourly_map.len()
+    self.hourly_pending.len()
   }
 
   /// Number of engine-local daily buckets.
   #[inline]
   #[must_use]
   pub fn daily_cnt(&self) -> usize {
-    self.daily_map.len()
+    self.daily_pending.len()
   }
 
-  /// Whether no bucket was accumulated.
+  /// Whether no pending bucket remains.
   #[inline]
   #[must_use]
   pub fn is_empty(&self) -> bool {
-    self.hourly_map.is_empty() && self.daily_map.is_empty()
+    self.hourly_pending.is_empty()
+      && self.daily_pending.is_empty()
+      && self.tenant_hourly_pending.is_empty()
+      && self.tenant_daily_pending.is_empty()
   }
 
-  /// Encodes every current bucket without draining the rollup.
+  /// Drops pending buckets older than the given resolutions.
+  pub fn prune_before(&mut self, min_hour: u64, min_day: u64) {
+    self
+      .hourly_pending
+      .retain(|(_, bucket), _| *bucket >= min_hour);
+    self
+      .daily_pending
+      .retain(|(_, bucket), _| *bucket >= min_day);
+    prune_tenant_map(&mut self.tenant_hourly_pending, min_hour);
+    prune_tenant_map(&mut self.tenant_daily_pending, min_day);
+  }
+
+  /// Encodes every pending bucket without draining the rollup.
   #[must_use]
   pub fn row_li(&self) -> Vec<UsageRow> {
-    row_li_from(
-      &self.hourly_map,
-      &self.daily_map,
-      &self.tenant_hourly_map,
-      &self.tenant_daily_map,
-    )
+    let mut row_li = Vec::new();
+    for target in self.pending_target_li() {
+      row_li.extend(self.row_li_for(target));
+    }
+    row_li
+  }
+
+  /// Keyspaces with at least one pending row.
+  #[must_use]
+  pub fn pending_target_li(&self) -> Vec<UsageTarget> {
+    let mut target_li = Vec::new();
+    for engine in EngineKind::ALL {
+      if self
+        .hourly_pending
+        .keys()
+        .any(|(key, _)| key.engine == engine)
+        || self
+          .daily_pending
+          .keys()
+          .any(|(key, _)| key.engine == engine)
+      {
+        target_li.push(UsageTarget::Engine(engine));
+      }
+    }
+    if !self.tenant_hourly_pending.is_empty() || !self.tenant_daily_pending.is_empty() {
+      target_li.push(UsageTarget::Sys);
+    }
+    target_li
+  }
+
+  /// Encodes the pending rows of exactly one keyspace.
+  #[must_use]
+  pub fn row_li_for(&self, target: UsageTarget) -> Vec<UsageRow> {
+    let mut row_li = Vec::new();
+    match target {
+      UsageTarget::Engine(engine) => {
+        for (&(key, bucket), counter) in &self.hourly_pending {
+          if key.engine == engine {
+            row_li.push(engine_row(key, bucket, *counter, true));
+          }
+        }
+        for (&(key, bucket), counter) in &self.daily_pending {
+          if key.engine == engine {
+            row_li.push(engine_row(key, bucket, *counter, false));
+          }
+        }
+      }
+      UsageTarget::Sys => {
+        push_tenant_row_li(&mut row_li, &self.tenant_hourly_pending, true);
+        push_tenant_row_li(&mut row_li, &self.tenant_daily_pending, false);
+      }
+    }
+    row_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    row_li
+  }
+
+  /// Removes every pending row of one keyspace after a successful write.
+  pub fn commit_target(&mut self, target: UsageTarget) {
+    match target {
+      UsageTarget::Engine(engine) => {
+        self
+          .hourly_pending
+          .retain(|(key, _), _| key.engine != engine);
+        self
+          .daily_pending
+          .retain(|(key, _), _| key.engine != engine);
+      }
+      UsageTarget::Sys => {
+        self.tenant_hourly_pending.clear();
+        self.tenant_daily_pending.clear();
+      }
+    }
   }
 
   /// Drains and encodes every pending bucket.
   pub fn drain_row_li(&mut self) -> Vec<UsageRow> {
-    let hourly_map = take(&mut self.hourly_map);
-    let daily_map = take(&mut self.daily_map);
-    let tenant_hourly_map = take(&mut self.tenant_hourly_map);
-    let tenant_daily_map = take(&mut self.tenant_daily_map);
-    row_li_from(
-      &hourly_map,
-      &daily_map,
-      &tenant_hourly_map,
-      &tenant_daily_map,
-    )
+    let row_li = self.row_li();
+    self.clear();
+    row_li
   }
 
-  /// Discards every accumulated bucket.
+  /// Discards every pending bucket, keeping the monotonic counters.
   pub fn clear(&mut self) {
-    self.hourly_map.clear();
-    self.daily_map.clear();
-    self.tenant_hourly_map.clear();
-    self.tenant_daily_map.clear();
+    self.hourly_pending.clear();
+    self.daily_pending.clear();
+    self.tenant_hourly_pending.clear();
+    self.tenant_daily_pending.clear();
   }
 }
 
-fn merge_into<K>(map: &mut HashMap<K, UsageSlice>, key: K, slice: UsageSlice)
-where
-  K: Eq + Hash,
-{
+/// Emits the rows of one tenant total map.
+fn push_tenant_row_li(row_li: &mut Vec<UsageRow>, map: &TenantMap, hourly: bool) {
+  for (&(tenant_id, db_id), db_map) in map {
+    for (&(bucket, engine, role_id, node_id), total) in db_map {
+      let key = if hourly {
+        tenant_hourly_key(tenant_id, bucket, engine, db_id, role_id, node_id)
+      } else {
+        tenant_daily_key(tenant_id, bucket, engine, db_id, role_id, node_id)
+      };
+      row_li.push(UsageRow {
+        target: UsageTarget::Sys,
+        key,
+        value: encode_total_value(total),
+      });
+    }
+  }
+}
+
+/// Drops tenant buckets below one resolution.
+fn prune_tenant_map(map: &mut TenantMap, min_bucket: u64) {
+  map.retain(|_, db_map| {
+    db_map.retain(|(bucket, ..), _| *bucket >= min_bucket);
+    !db_map.is_empty()
+  });
+}
+
+/// Builds one engine bucket row.
+fn engine_row(key: UsageKey, bucket: u64, counter: UsageCounter, hourly: bool) -> UsageRow {
+  let (table_id, width) = if hourly {
+    (SYS_USAGE_ENGINE_HOURLY, HOUR_MS)
+  } else {
+    (SYS_USAGE_ENGINE_DAILY, DAY_MS)
+  };
+  let mut slice = UsageSlice::new(
+    key.engine,
+    key.node_id,
+    TenantId::new(key.tenant_id),
+    DatabaseId::new(key.db_id),
+    RoleId::new(key.role_id),
+  );
+  counter.apply(&mut slice);
+  slice.window_start_ms = bucket.saturating_mul(width);
+  UsageRow {
+    target: UsageTarget::Engine(key.engine),
+    key: if table_id == SYS_USAGE_ENGINE_HOURLY {
+      engine_hourly_key(&key, bucket)
+    } else {
+      engine_daily_key(&key, bucket)
+    },
+    value: encode_value(&slice),
+  }
+}
+
+/// Merges one counter into an engine map.
+fn merge_engine(map: &mut EngineMap, key: (UsageKey, u64), counter: UsageCounter) {
   map
     .entry(key)
-    .and_modify(|prev| prev.merge(slice))
-    .or_insert(slice);
+    .and_modify(|prev| prev.merge(counter))
+    .or_insert(counter);
 }
 
-fn row_li_from(
-  hourly_map: &EngineMap,
-  daily_map: &EngineMap,
-  tenant_hourly_map: &TenantMap,
-  tenant_daily_map: &TenantMap,
-) -> Vec<UsageRow> {
-  let mut row_li = Vec::with_capacity(
-    hourly_map.len() + daily_map.len() + tenant_hourly_map.len() + tenant_daily_map.len(),
-  );
-  for (&(key, bucket), slice) in hourly_map {
-    row_li.push(UsageRow {
-      target: UsageTarget::Engine(key.engine),
-      key: engine_hourly_key(&key, bucket),
-      value: encode_value(slice),
-    });
-  }
-  for (&(key, bucket), slice) in daily_map {
-    row_li.push(UsageRow {
-      target: UsageTarget::Engine(key.engine),
-      key: engine_daily_key(&key, bucket),
-      value: encode_value(slice),
-    });
-  }
-  for (&(tenant_id, db_id, role_id, bucket), slice) in tenant_hourly_map {
-    row_li.push(UsageRow {
-      target: UsageTarget::Sys,
-      key: tenant_hourly_key(tenant_id, db_id, role_id, bucket),
-      value: encode_value(slice),
-    });
-  }
-  for (&(tenant_id, db_id, role_id, bucket), slice) in tenant_daily_map {
-    row_li.push(UsageRow {
-      target: UsageTarget::Sys,
-      key: tenant_daily_key(tenant_id, db_id, role_id, bucket),
-      value: encode_value(slice),
-    });
-  }
-  row_li.sort_unstable_by(|left, right| {
-    left
-      .target
-      .cmp(&right.target)
-      .then_with(|| left.key.cmp(&right.key))
-  });
-  row_li
+/// Merges one counter into a tenant node map.
+fn merge_total(
+  map: &mut TenantMap,
+  db_key: (u64, u64),
+  node_key: (u64, EngineKind, u64, u32),
+  window_start_ms: u64,
+  counter: UsageCounter,
+) {
+  let total = UsageTotal::from_counter(db_key.0, node_key.3, window_start_ms, counter);
+  map
+    .entry(db_key)
+    .or_default()
+    .entry(node_key)
+    .and_modify(|prev| prev.merge(total))
+    .or_insert(total);
 }

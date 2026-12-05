@@ -2,22 +2,36 @@
 
 use std::error;
 
-use anydb_base::{EngineKind, Tso};
-use anydb_cdc::{Error, SAFE_POINT_TTL_S, SafePointRegistration};
+use anydb_base::{EngineKind, KeyspaceSlot, Tso};
+use anydb_cdc::{Error, SAFE_POINT_TTL_S, SafePointRegistration, service_id, service_id_wide};
 use anydb_kv::{GcCoordinator, GcPd, MockCluster};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 #[test]
-fn service_id_is_keyspace_and_engine_namespaced() -> TestResult {
+fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
   let cluster = MockCluster::new();
   let keyspace = cluster.codec("anydb")?;
-  for engine in EngineKind::ALL {
-    for slot in 0..3_u16 {
-      let registration = SafePointRegistration::new(&keyspace, engine, slot);
-      let expected = format!("anydb_ks{}_{engine}_slot_{slot}", keyspace.id().get());
+  let slot_li = [
+    KeyspaceSlot::Sys,
+    KeyspaceSlot::Engine(EngineKind::Pg),
+    KeyspaceSlot::Engine(EngineKind::MariaDb),
+    KeyspaceSlot::Engine(EngineKind::Oracle),
+    KeyspaceSlot::Engine(EngineKind::Valkey),
+  ];
+  for slot in slot_li {
+    for slot_id in 0..3_u64 {
+      let registration = SafePointRegistration::new(&keyspace, slot, slot_id, 7);
+      let expected = format!(
+        "anydb_ks{}_{}_node_7_slot_{slot_id}",
+        keyspace.id().get(),
+        slot.suffix()
+      );
       assert_eq!(registration.service_id(), expected.as_str());
+      assert_eq!(registration.slot(), slot);
+      assert_eq!(registration.slot_id(), slot_id);
+      assert_eq!(registration.node_nonce(), 7);
       assert!(registration.validate().is_ok());
       assert!(SafePointRegistration::is_namespaced(
         keyspace.id().get(),
@@ -31,8 +45,38 @@ fn service_id_is_keyspace_and_engine_namespaced() -> TestResult {
         keyspace.id().get() + 1,
         registration.service_id()
       ));
+      assert!(!SafePointRegistration::is_namespaced(
+        keyspace.id().get(),
+        "foreign"
+      ));
     }
   }
+  // PostgreSQL replication slots key their barrier by a 64-bit slot hash.
+  let wide = service_id_wide(keyspace.id().get(), EngineKind::Pg, 42);
+  assert_eq!(wide, format!("anydb_ks{}_pg_slot_42", keyspace.id().get()));
+  assert_eq!(service_id(keyspace.id().get(), EngineKind::Pg, 42), wide);
+  assert!(SafePointRegistration::is_namespaced(
+    keyspace.id().get(),
+    &wide
+  ));
+  Ok(())
+}
+
+#[test]
+fn node_nonce_keeps_two_subscribers_apart() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let keyspace = cluster.codec("anydb")?;
+    let a = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+    let b = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Pg), 0, 2);
+    assert_ne!(a.service_id(), b.service_id());
+    a.arm_default(&cluster, Tso::new(100)).await?;
+    b.arm_default(&cluster, Tso::new(200)).await?;
+    // Releasing one node's barrier must keep the other node's protection.
+    assert_eq!(a.release(&cluster).await?, Tso::new(200));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
   Ok(())
 }
 
@@ -42,8 +86,9 @@ fn arm_renew_and_release_pin_the_minimum() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let keyspace = cluster.codec("anydb")?;
-    let low = SafePointRegistration::new(&keyspace, EngineKind::Pg, 0);
-    let high = SafePointRegistration::new(&keyspace, EngineKind::Valkey, 1);
+    let low = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+    let high =
+      SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Valkey), 1, 1);
 
     assert_eq!(
       low.arm_default(&cluster, Tso::new(100)).await?,
@@ -74,6 +119,29 @@ fn arm_renew_and_release_pin_the_minimum() -> TestResult {
 }
 
 #[test]
+fn a_safe_point_behind_the_gc_bound_is_rejected() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let keyspace = cluster.codec("anydb")?;
+    cluster
+      .advance_txn_safe_point(keyspace.id().get(), 300)
+      .await?;
+    let registration =
+      SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+    assert!(matches!(
+      registration.arm_default(&cluster, Tso::new(200)).await,
+      Err(Error::SafePointBehindGc {
+        requested: 200,
+        min_safe_point: 300
+      })
+    ));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn mock_gc_pd_keeps_lease_per_keyspace() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -81,8 +149,8 @@ fn mock_gc_pd_keeps_lease_per_keyspace() -> TestResult {
     cluster.add_keyspace("other");
     let first = cluster.codec("anydb")?;
     let second = cluster.codec("other")?;
-    let a = SafePointRegistration::new(&first, EngineKind::Pg, 0);
-    let b = SafePointRegistration::new(&second, EngineKind::Pg, 0);
+    let a = SafePointRegistration::new(&first, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+    let b = SafePointRegistration::new(&second, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
     a.arm_default(&cluster, Tso::new(10)).await?;
     b.arm_default(&cluster, Tso::new(20)).await?;
     assert_eq!(

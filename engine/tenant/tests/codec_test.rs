@@ -7,7 +7,8 @@ use anydb_base::{
   AuthCredential, CredentialKind, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling,
 };
 use anydb_tenant::{
-  AclRecord, EnabledEngineSet, EngineAllocation, PlatformRoleBinding, TenantMeta, TenantRole,
+  AclRecord, ConnLeaseSlice, EnabledEngineSet, EngineAllocation, PlatformRoleBinding, TenantMeta,
+  TenantRole,
 };
 
 fn credential_li() -> Vec<AuthCredential> {
@@ -29,7 +30,7 @@ fn tenant_meta() -> TenantMeta {
     timeout_ceiling: TimeoutCeiling::strict_multi_tenant(),
     max_conn: 64,
     require_tls: true,
-    enabled_engines: EnabledEngineSet::ALL,
+    enabled_engine_set: EnabledEngineSet::ALL,
   }
 }
 
@@ -55,7 +56,7 @@ fn acl(credential: AuthCredential) -> AclRecord {
     engine: EngineKind::Valkey,
     role_id: RoleId::new(11),
     pattern: "~orders:*".into(),
-    flags: 0b1011,
+    flag: 0b1011,
     credential,
   }
 }
@@ -79,9 +80,10 @@ fn engine_allocation_round_trips() {
 }
 
 #[test]
-fn platform_role_binding_round_trips() {
+fn platform_role_binding_round_trips_with_its_engine() {
   let binding = PlatformRoleBinding {
     tenant_id: TenantId::new(7),
+    engine: EngineKind::Oracle,
     role_id: RoleId::new(11),
     scope: RoleScope::ClusterSuperuser,
     enabled: true,
@@ -137,11 +139,11 @@ fn debug_never_renders_the_verifier() {
 fn credential_raw(credential: &AuthCredential) -> &[u8] {
   match credential {
     AuthCredential::None => &[],
-    AuthCredential::ScramSha256(bytes)
-    | AuthCredential::CachingSha2(bytes)
-    | AuthCredential::OracleVerifier(bytes) => bytes.as_slice(),
-    AuthCredential::MysqlNative(bytes) => bytes.as_slice(),
-    AuthCredential::Ed25519(bytes) | AuthCredential::ValkeySha256(bytes) => bytes.as_slice(),
+    AuthCredential::ScramSha256(raw)
+    | AuthCredential::CachingSha2(raw)
+    | AuthCredential::OracleVerifier(raw) => raw.as_slice(),
+    AuthCredential::MysqlNative(raw) => raw.as_slice(),
+    AuthCredential::Ed25519(raw) | AuthCredential::ValkeySha256(raw) => raw.as_slice(),
   }
 }
 
@@ -172,4 +174,33 @@ fn malformed_value_is_rejected() {
   let tag_pos = bad_role.len() - 3 - 4 - 1;
   bad_role[tag_pos] = 0xff;
   assert!(TenantRole::decode(&bad_role).is_err());
+}
+
+#[test]
+fn enabled_engine_set_rejects_unknown_high_bits() {
+  assert_eq!(EnabledEngineSet::try_from_raw(0xF0), None);
+  assert_eq!(
+    EnabledEngineSet::try_from_raw(EnabledEngineSet::ALL.raw()),
+    Some(EnabledEngineSet::ALL)
+  );
+
+  let mut raw = tenant_meta().encode().expect("encode");
+  let last = raw.len() - 1;
+  raw[last] = 0xF0;
+  assert!(TenantMeta::decode(&raw).is_err());
+}
+
+#[test]
+fn connection_quota_slice_round_trips() {
+  let slice = ConnLeaseSlice {
+    tenant_id: TenantId::new(7),
+    engine: EngineKind::Valkey,
+    node_id: 42,
+    granted: 128,
+    expires_at_ms: 1_700_000_000_000,
+  };
+  assert_eq!(
+    ConnLeaseSlice::decode(&slice.encode().expect("encode")).expect("decode"),
+    slice
+  );
 }

@@ -1,7 +1,9 @@
 //! Fixed-width usage value round-trips and rejects corrupt input.
 
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
-use anydb_usage::{USAGE_VALUE_LEN, decode_total_value, decode_value, encode_value};
+use anydb_usage::{
+  USAGE_VALUE_LEN, UsageTotal, decode_total_value, decode_value, encode_total_value, encode_value,
+};
 
 fn slice() -> UsageSlice {
   let mut slice = UsageSlice::new(
@@ -23,6 +25,22 @@ fn slice() -> UsageSlice {
   slice
 }
 
+fn total() -> UsageTotal {
+  UsageTotal {
+    tenant_id: 7,
+    node_id: 9,
+    window_start_ms: 9_000,
+    sql_cpu_us: 1_000,
+    tikv_cpu_us: 2_000,
+    read_op_cnt: 3,
+    write_op_cnt: 4,
+    processed_byte_cnt: 5,
+    write_byte_cnt: 6,
+    net_byte_cnt: 7,
+    logical_byte_delta: -8,
+  }
+}
+
 #[test]
 fn value_round_trips_every_counter() {
   let original = slice();
@@ -36,6 +54,16 @@ fn value_round_trips_every_counter() {
 }
 
 #[test]
+fn total_value_round_trips_with_the_reserved_tag() {
+  let original = total();
+  let raw = encode_total_value(&original);
+  assert_eq!(raw[0], anydb_usage::ENGINE_TAG_TENANT);
+  assert_eq!(decode_total_value(&raw).expect("valid total"), original);
+  // Engine decoding rejects the reserved tenant tag.
+  assert!(decode_value(&raw).is_err());
+}
+
+#[test]
 fn malformed_values_are_rejected() {
   assert!(decode_value(&[]).is_err());
   assert!(decode_value(&[0_u8; 103]).is_err());
@@ -43,5 +71,13 @@ fn malformed_values_are_rejected() {
   let mut raw = encode_value(&slice());
   raw[0] = 42;
   assert!(decode_value(&raw).is_err());
-  assert!(decode_total_value(&raw).is_ok());
+  assert!(decode_total_value(&raw).is_err());
+
+  // A wrong format version and non-zero reserved bytes are rejected too.
+  let mut wrong_version = encode_value(&slice());
+  wrong_version[1] = 9;
+  assert!(decode_value(&wrong_version).is_err());
+  let mut reserved = encode_value(&slice());
+  reserved[2] = 1;
+  assert!(decode_value(&reserved).is_err());
 }

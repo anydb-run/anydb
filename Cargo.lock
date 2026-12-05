@@ -199,6 +199,7 @@ dependencies = [
  "hio",
  "hio_mesh",
  "hio_sync",
+ "hio_trait",
  "ihash",
  "thiserror 2.0.21",
 ]
@@ -996,6 +997,7 @@ dependencies = [
  "anydb_tuple",
  "hio",
  "ihash",
+ "itoa",
  "thiserror 2.0.21",
 ]
 
