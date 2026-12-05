@@ -73,7 +73,7 @@ impl TierWritePolicy {
 }
 
 /// Placement and write policy of one table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TierPolicy {
   /// Physical placement.
   pub tier: StorageTier,
@@ -85,6 +85,13 @@ pub struct TierPolicy {
   pub cold_watermark_ts: Tso,
   /// Storage generation of the current cold manifest.
   pub cold_epoch: StorageEpoch,
+}
+
+impl Default for TierPolicy {
+  #[inline]
+  fn default() -> Self {
+    Self::HOT_ONLY
+  }
 }
 
 impl TierPolicy {

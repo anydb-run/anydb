@@ -9,6 +9,7 @@ use hipstr::LocalHipStr;
 use smallvec::SmallVec;
 
 use crate::{
+  engine::MAX_KEYSPACE_NAME_LEN,
   error::{Error, Result},
   key::{KeyBound, KeyRange},
 };
@@ -33,9 +34,12 @@ pub const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
 const DEFAULT_KEYSPACE: &str = "anydb";
 
 /// Validated 24-bit TiKV API v2 keyspace identifier (`0..=0x00FF_FFFF`).
+///
+/// The field is private so no caller can construct an out-of-range ID that
+/// would truncate inside [`Self::api_v2_prefix`] and widen the scan interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
-pub struct KeyspaceId(pub u32);
+pub struct KeyspaceId(u32);
 
 impl KeyspaceId {
   /// Default keyspace identifier (`0`).
@@ -70,8 +74,7 @@ impl KeyspaceId {
   /// identifier. The final keyspace ends at `b'y'`, matching TiKV's
   /// `TXN_KEY_PREFIX_END`; API v2 never accepts an empty `end_key`.
   ///
-  /// The comparison is `>=` so a directly constructed out-of-range value such
-  /// as `KeyspaceId(u32::MAX)` cannot overflow `self.0 + 1`.
+  /// The comparison is `>=` so the final ID cannot overflow `self.0 + 1`.
   #[inline]
   pub fn api_v2_upper_bound(self) -> SmallVec<[u8; KEYSPACE_PREFIX_LEN]> {
     if self.0 >= MAX_KEYSPACE_ID {
@@ -205,10 +208,21 @@ pub enum RootScope {
 }
 
 impl RootScope {
-  /// Parses a non-empty named keyspace scope (rejecting empty or `'/'`-delimited segments).
+  /// Parses a PD 9 keyspace name.
+  ///
+  /// PD 9 accepts `^[-A-Za-z0-9_]{1,20}$`; applying the same rule locally
+  /// keeps `CreateKeyspace` from failing after a scope was accepted.
   pub fn named(name: &str) -> Result<Self> {
-    if name.is_empty() || name.contains('/') {
-      return Err(Error::Scope("invalid TiKV keyspace name"));
+    if name.is_empty() || name.len() > MAX_KEYSPACE_NAME_LEN {
+      return Err(Error::Scope("keyspace name must be between 1 and 20 bytes"));
+    }
+    if !name
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+      return Err(Error::Scope(
+        "keyspace name may only contain ASCII alphanumeric, '_' or '-'",
+      ));
     }
     Ok(Self::Named(LocalHipStr::from(name)))
   }

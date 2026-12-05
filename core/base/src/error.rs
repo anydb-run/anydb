@@ -108,6 +108,14 @@ pub enum Error {
   #[error("invalid numeric value: {0}")]
   NumericInvalid(&'static str),
 
+  /// User text does not match the expected representation (`22P02`).
+  #[error("invalid input syntax: {0}")]
+  InvalidText(&'static str),
+
+  /// A supplied parameter value is invalid for the operation (`22023`).
+  #[error("invalid parameter value: {0}")]
+  InvalidParameter(&'static str),
+
   /// The operation requires a finite value but received `NaN` or infinity.
   #[error("numeric value is not finite")]
   NumericNotFinite,
@@ -212,7 +220,8 @@ impl Error {
     match self {
       Self::NumericOutOfRange(_) | Self::NumericNotFinite => SQLSTATE_NUMERIC_OUT_OF_RANGE,
       Self::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
-      Self::NumericInvalid(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
+      Self::NumericInvalid(_) | Self::InvalidText(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
+      Self::InvalidParameter(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::Permission | Self::SysTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::Conflict => SQLSTATE_SERIALIZATION_FAILURE,
       Self::LimitExceeded(_) => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,

@@ -8,7 +8,14 @@ use strum::EnumIter;
 use crate::error::{Error, Result};
 
 /// Maximum byte length of a configured `keyspace_prefix`.
-pub const MAX_KEYSPACE_PREFIX_LEN: usize = 48;
+///
+/// PD 9 enforces `^[-A-Za-z0-9_]{1,20}$` on a keyspace name. The longest
+/// engine suffix is `_mariadb` (8 bytes), so a 12-byte prefix keeps every
+/// generated `<prefix>_<suffix>` name within the 20-byte limit.
+pub const MAX_KEYSPACE_PREFIX_LEN: usize = 12;
+
+/// Maximum byte length of a PD 9 keyspace name.
+pub const MAX_KEYSPACE_NAME_LEN: usize = 20;
 
 /// Default instance keyspace prefix when unset in configuration.
 pub const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
@@ -149,11 +156,11 @@ impl Default for KeyspaceLayout {
 }
 
 impl KeyspaceLayout {
-  /// Validates a `keyspace_prefix` (`1..=48` ASCII alphanumeric, `_` or `-` bytes).
+  /// Validates a `keyspace_prefix` (`1..=12` ASCII alphanumeric, `_` or `-` bytes).
   pub fn new(prefix: &str) -> Result<Self> {
     if prefix.is_empty() || prefix.len() > MAX_KEYSPACE_PREFIX_LEN {
       return Err(Error::Scope(
-        "keyspace_prefix must be between 1 and 48 bytes",
+        "keyspace_prefix must be between 1 and 12 bytes",
       ));
     }
     if !prefix
@@ -177,14 +184,16 @@ impl KeyspaceLayout {
   }
 
   /// Resolves the PD keyspace name for a given slot.
+  ///
+  /// Every legal name fits the inline capacity, so building it never allocates.
   #[must_use]
   pub fn name_for(&self, slot: KeyspaceSlot) -> LocalHipStr<'static> {
     let suffix = slot.suffix();
-    let mut name = String::with_capacity(self.prefix.len() + 1 + suffix.len());
+    let mut name = LocalHipStr::with_capacity(self.prefix.len() + 1 + suffix.len());
     name.push_str(self.prefix.as_str());
     name.push('_');
     name.push_str(suffix);
-    LocalHipStr::from(name)
+    name
   }
 
   /// Resolves the control-plane keyspace name `<prefix>_sys`.

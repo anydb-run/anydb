@@ -1,0 +1,257 @@
+//! Regression tests for the tsvector/tsquery hardening: bounded phrase
+//! evaluation, parser depth, weighted round-trips and rank semantics.
+
+use anydb_fts_core::{
+  POSITION_MAX, TsConfig, TsError, TsLexeme, TsQuery, TsVector, WEIGHT_A, WEIGHT_D,
+  eval_tsvector_match, parse_or_tokenize_vector, plainto_tsquery, to_tsquery, to_tsvector,
+  tokenize_each, ts_rank, ts_rank_cd, websearch_to_tsquery,
+};
+
+#[test]
+fn parser_rejects_deep_operator_nesting() {
+  let depth = 5_000;
+  let nested = format!("{}'cat'{}", "(".repeat(depth), ")".repeat(depth));
+  assert!(matches!(
+    to_tsquery(&nested, TsConfig::Simple),
+    Err(TsError::Syntax(_))
+  ));
+  let negated = format!("{}'cat'", "!".repeat(depth));
+  assert!(matches!(
+    to_tsquery(&negated, TsConfig::Simple),
+    Err(TsError::Syntax(_))
+  ));
+}
+
+#[test]
+fn long_phrase_evaluation_stays_linear() {
+  let word_li: Vec<String> = (0..40).map(|idx| format!("w{idx}")).collect();
+  let document = word_li.join(" ");
+  let vector = to_tsvector(&document, TsConfig::Simple);
+  let query_text = word_li
+    .iter()
+    .map(|word| format!("'{word}'"))
+    .collect::<Vec<_>>()
+    .join(" <-> ");
+  let query = to_tsquery(&query_text, TsConfig::Simple).unwrap();
+  assert!(query.matches(&vector));
+}
+
+#[test]
+fn weighted_expansion_round_trips_through_parse() {
+  let query = to_tsquery("cutting:A", TsConfig::English).unwrap();
+  let text = query.to_string();
+  assert!(!text.contains("):"), "{text}");
+  assert!(text.contains(":A"), "{text}");
+  let reparsed = TsQuery::parse(&text).unwrap();
+  assert_eq!(reparsed, query);
+
+  let vector = to_tsvector("cutting", TsConfig::English).setweight(WEIGHT_A);
+  assert!(reparsed.matches(&vector));
+
+  // A zero mask must not emit a trailing colon.
+  let zero = TsQuery::Weighted {
+    query: Box::new(TsQuery::Lexeme("x".into())),
+    weight_mask: 0,
+  };
+  assert_eq!(zero.to_string(), "'x'");
+}
+
+#[test]
+fn stopword_gap_distance_survives_phrase_parsing() {
+  let query = to_tsquery("quick <-> the <-> fox", TsConfig::English).unwrap();
+  let text = query.to_string();
+  assert!(text.contains("<2>"), "{text}");
+  assert!(query.matches(&to_tsvector("quick the fox", TsConfig::English)));
+}
+
+#[test]
+fn phrase_distance_zero_and_invalid_modifiers() {
+  let query = to_tsquery("'a' <0> 'b'", TsConfig::Simple).unwrap();
+  assert_eq!(query.to_string(), "'a' <0> 'b'");
+
+  for input in ["cat:Z", "cat:", "cat:AE"] {
+    assert!(
+      to_tsquery(input, TsConfig::Simple).is_err(),
+      "accepted {input}"
+    );
+  }
+  // A bare operand is not an implicit AND in PostgreSQL tsquery syntax.
+  assert!(to_tsquery("cat dog", TsConfig::Simple).is_err());
+  // Whitespace-only input is the canonical empty query.
+  assert_eq!(
+    to_tsquery("   ", TsConfig::Simple).unwrap(),
+    TsQuery::And(Vec::new())
+  );
+}
+
+#[test]
+fn websearch_handles_case_insensitive_or_and_negated_stopwords() {
+  let query = websearch_to_tsquery("cat or dog", TsConfig::English);
+  let text = query.to_string();
+  assert!(text.contains(" | "), "{text}");
+  assert!(query.matches(&to_tsvector("cat", TsConfig::English)));
+  assert!(query.matches(&to_tsvector("dog", TsConfig::English)));
+
+  assert_eq!(
+    websearch_to_tsquery("-the", TsConfig::English),
+    TsQuery::And(Vec::new())
+  );
+  assert_eq!(
+    websearch_to_tsquery("", TsConfig::English),
+    TsQuery::And(Vec::new())
+  );
+  assert!(
+    !plainto_tsquery("the", TsConfig::English).matches(&to_tsvector("the", TsConfig::English))
+  );
+}
+
+#[test]
+fn stripped_tsvectors_are_not_re_tokenized() {
+  let vector = parse_or_tokenize_vector("'cutting' 'tools'", TsConfig::Auto);
+  assert!(vector.contains("cutting"));
+  assert!(vector.contains("tools"));
+  assert!(
+    vector
+      .lexeme_li()
+      .iter()
+      .all(|lexeme| lexeme.position_li.is_empty())
+  );
+}
+
+#[test]
+fn contraction_stopwords_do_not_leak_subwords() {
+  let vector = to_tsvector("don't", TsConfig::English);
+  assert!(!vector.contains("don"));
+  assert!(!vector.contains("t"));
+}
+
+#[test]
+fn positions_saturate_instead_of_truncating_long_documents() {
+  let document = "x ".repeat(usize::from(POSITION_MAX) + 16);
+  let vector = to_tsvector(&document, TsConfig::Simple);
+  let position_li = vector.position_li("x");
+  assert_eq!(position_li.last(), Some(&POSITION_MAX));
+  assert_eq!(position_li.len(), usize::from(POSITION_MAX));
+}
+
+#[test]
+fn lexeme_merge_derives_weight_from_positions() {
+  let stripped = TsLexeme::new("cat", Default::default(), WEIGHT_A);
+  let positioned = TsLexeme::with_pos_weight_li("cat", vec![(1, WEIGHT_D)]);
+  let vector = TsVector::from_lexeme_li(vec![stripped, positioned]);
+  let lexeme = vector.find("cat").unwrap();
+  assert_eq!(lexeme.weight, WEIGHT_D);
+  assert_eq!(lexeme.position_li.as_slice(), &[1]);
+  assert_eq!(lexeme.pos_weight(0), WEIGHT_D);
+}
+
+#[test]
+fn concat_deduplicates_positions_after_clamping() {
+  let first = TsVector::from_lexeme_li(vec![TsLexeme::with_pos_weight_li(
+    "a",
+    vec![(POSITION_MAX - 1, WEIGHT_D), (POSITION_MAX, WEIGHT_D)],
+  )]);
+  let second = TsVector::from_lexeme_li(vec![TsLexeme::with_pos_weight_li(
+    "a",
+    vec![(1, WEIGHT_D), (2, WEIGHT_D)],
+  )]);
+  let merged = first.concat(second);
+  let lexeme = merged.find("a").unwrap();
+  // Both appended positions clamp onto `POSITION_MAX` and deduplicate, while
+  // the first operand keeps its own earlier position.
+  assert_eq!(
+    lexeme.position_li.as_slice(),
+    &[POSITION_MAX - 1, POSITION_MAX]
+  );
+}
+
+#[test]
+fn vector_parse_rejects_stray_bytes_after_a_position() {
+  assert!(TsVector::parse("'cat':1Z").is_err());
+  assert!(TsVector::parse("'cat':1AB").is_err());
+  assert!(TsVector::parse("'cat':1 'dog':2").is_ok());
+}
+
+#[test]
+fn binary_codec_rejects_position_zero() {
+  let v1 = [1_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', WEIGHT_D, 0, 1, 0, 0];
+  assert!(TsVector::decode(&v1).is_err());
+
+  let v2 = [2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', WEIGHT_D, 0, 1, 0, 0];
+  assert!(TsVector::decode(&v2).is_err());
+}
+
+#[test]
+fn rank_ignores_non_matching_and_negated_operands() {
+  let cat = to_tsvector("cat", TsConfig::Simple);
+  assert_eq!(
+    ts_rank(&to_tsquery("cat & zebra", TsConfig::Simple).unwrap(), &cat),
+    0.0
+  );
+  let negated = to_tsquery("cat & !cat", TsConfig::Simple).unwrap();
+  assert_eq!(ts_rank(&negated, &cat), 0.0);
+
+  let doubled = to_tsvector("cat cat", TsConfig::Simple);
+  let not_cat = to_tsquery("!cat", TsConfig::Simple).unwrap();
+  assert_eq!(ts_rank_cd(&not_cat, &doubled), 0.0);
+
+  let left = TsQuery::or_li(vec![
+    to_tsquery("cat", TsConfig::Simple).unwrap(),
+    to_tsquery("dog", TsConfig::Simple).unwrap(),
+  ]);
+  let right = TsQuery::or_li(vec![
+    to_tsquery("dog", TsConfig::Simple).unwrap(),
+    to_tsquery("cat", TsConfig::Simple).unwrap(),
+  ]);
+  let document = to_tsvector("cat dog", TsConfig::Simple);
+  assert_eq!(ts_rank(&left, &document), ts_rank(&right, &document));
+}
+
+#[test]
+fn weighted_scoring_only_counts_matching_weight_positions() {
+  let vector = TsVector::from_lexeme_li(vec![TsLexeme::with_pos_weight_li(
+    "cat",
+    vec![(1, WEIGHT_A), (2, WEIGHT_D)],
+  )]);
+  let all = TsQuery::lexeme("cat");
+  let only_d = TsQuery::Weighted {
+    query: Box::new(TsQuery::lexeme("cat")),
+    weight_mask: 0b0001,
+  };
+  let all_score = ts_rank(&all, &vector);
+  let d_score = ts_rank(&only_d, &vector);
+  assert!(d_score > 0.0);
+  assert!(d_score < all_score);
+}
+
+#[test]
+fn tokenize_each_matches_tsvector_emission() {
+  let text = "running 数据库系统 cats";
+  let mut emitted = Vec::new();
+  tokenize_each(text, TsConfig::Auto, |form, position| {
+    emitted.push((form.to_owned(), position));
+  });
+  assert!(emitted.iter().all(|(form, _)| !form.is_empty()));
+
+  let vector = to_tsvector(text, TsConfig::Auto);
+  let mut expected: Vec<(String, u16)> = vector
+    .lexeme_li()
+    .iter()
+    .flat_map(|lexeme| {
+      lexeme
+        .position_li
+        .iter()
+        .map(|&position| (lexeme.text.to_string(), position))
+    })
+    .collect();
+  emitted.sort_unstable();
+  expected.sort_unstable();
+  assert_eq!(emitted, expected);
+}
+
+#[test]
+fn quoted_prefix_folding_and_eval_parse_use_the_configured_language() {
+  assert!(eval_tsvector_match("数据库系统", "'數據':*").unwrap());
+  let direct = to_tsquery("'數據':*", TsConfig::Auto).unwrap();
+  assert!(direct.matches(&to_tsvector("数据库系统", TsConfig::Auto)));
+}

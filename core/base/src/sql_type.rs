@@ -578,107 +578,24 @@ impl SqlType {
   pub const CLOB_ARRAY: u32 = Self::ARRAY_EXT_BASE + 15;
 
   /// Maps a scalar [`SqlType`] to its 1-D PostgreSQL array OID.
+  ///
+  /// The array pair table above is the single source of truth; this only
+  /// projects it through [`SqlType::oid`].
   pub const fn array_oid(self) -> Option<Oid> {
-    Some(Oid(match self {
-      SqlType::Bool => 1_000,
-      SqlType::Bytea => 1_001,
-      SqlType::Char => 1_002,
-      SqlType::Name => 1_003,
-      SqlType::Int2 => 1_005,
-      SqlType::Int4 => 1_007,
-      SqlType::Text => 1_009,
-      SqlType::Oid => 1_028,
-      SqlType::Xid => 1_011,
-      SqlType::Cid => 1_012,
-      SqlType::Bpchar => 1_014,
-      SqlType::Varchar => 1_015,
-      SqlType::Int8 => 1_016,
-      SqlType::Float4 => 1_021,
-      SqlType::Float8 => 1_022,
-      SqlType::Inet => 1_041,
-      SqlType::Cidr => 651,
-      SqlType::MacAddr => 1_040,
-      SqlType::MacAddr8 => 775,
-      SqlType::Timestamp => 1_115,
-      SqlType::Date => 1_182,
-      SqlType::Time => 1_183,
-      SqlType::TimestampTz => 1_185,
-      SqlType::Interval => 1_187,
-      SqlType::Numeric => 1_231,
-      SqlType::Json => 199,
-      SqlType::Jsonb => 3_807,
-      SqlType::Bit => 1_561,
-      SqlType::VarBit => 1_563,
-      SqlType::Uuid => 2_951,
-      SqlType::Int1 => Self::INT1_ARRAY,
-      SqlType::Uint1 => Self::UINT1_ARRAY,
-      SqlType::Uint2 => Self::UINT2_ARRAY,
-      SqlType::Uint4 => Self::UINT4_ARRAY,
-      SqlType::Uint8 => Self::UINT8_ARRAY,
-      SqlType::Int128 => Self::INT128_ARRAY,
-      SqlType::Uint128 => Self::UINT128_ARRAY,
-      SqlType::Vector => Self::VECTOR_ARRAY,
-      SqlType::Year => Self::YEAR_ARRAY,
-      SqlType::Set64 => Self::SET64_ARRAY,
-      SqlType::BinaryFloat => Self::BINARY_FLOAT_ARRAY,
-      SqlType::BinaryDouble => Self::BINARY_DOUBLE_ARRAY,
-      SqlType::Raw => Self::RAW_ARRAY,
-      SqlType::Blob => Self::BLOB_ARRAY,
-      SqlType::Clob => Self::CLOB_ARRAY,
-      _ => return None,
-    }))
+    let array_ty = self.array_of();
+    if array_ty.array_element().is_some() {
+      Some(array_ty.oid())
+    } else {
+      None
+    }
   }
 
   /// Reverse of [`SqlType::array_oid`].
   pub const fn element_type(array_oid: Oid) -> Option<SqlType> {
-    Some(match array_oid.0 {
-      1_000 => SqlType::Bool,
-      1_001 => SqlType::Bytea,
-      1_002 => SqlType::Char,
-      1_003 => SqlType::Name,
-      1_005 => SqlType::Int2,
-      1_007 => SqlType::Int4,
-      1_009 => SqlType::Text,
-      1_028 => SqlType::Oid,
-      1_011 => SqlType::Xid,
-      1_012 => SqlType::Cid,
-      1_014 => SqlType::Bpchar,
-      1_015 => SqlType::Varchar,
-      1_016 => SqlType::Int8,
-      1_021 => SqlType::Float4,
-      1_022 => SqlType::Float8,
-      1_041 => SqlType::Inet,
-      651 => SqlType::Cidr,
-      1_040 => SqlType::MacAddr,
-      775 => SqlType::MacAddr8,
-      1_115 => SqlType::Timestamp,
-      1_182 => SqlType::Date,
-      1_183 => SqlType::Time,
-      1_185 => SqlType::TimestampTz,
-      1_187 => SqlType::Interval,
-      1_231 => SqlType::Numeric,
-      199 => SqlType::Json,
-      3_807 => SqlType::Jsonb,
-      1_561 => SqlType::Bit,
-      1_563 => SqlType::VarBit,
-      2_951 => SqlType::Uuid,
-      Self::INT1_ARRAY => SqlType::Int1,
-      Self::UINT1_ARRAY => SqlType::Uint1,
-      Self::UINT2_ARRAY => SqlType::Uint2,
-      Self::UINT4_ARRAY => SqlType::Uint4,
-      Self::UINT8_ARRAY => SqlType::Uint8,
-      Self::INT128_ARRAY => SqlType::Int128,
-      Self::UINT128_ARRAY => SqlType::Uint128,
-      Self::VECTOR_ARRAY => SqlType::Vector,
-      Self::YEAR_ARRAY => SqlType::Year,
-      Self::SET64_ARRAY => SqlType::Set64,
-      Self::BINARY_FLOAT_ARRAY => SqlType::BinaryFloat,
-      Self::BINARY_DOUBLE_ARRAY => SqlType::BinaryDouble,
-      Self::RAW_ARRAY => SqlType::Raw,
-      Self::BLOB_ARRAY => SqlType::Blob,
-      Self::CLOB_ARRAY => SqlType::Clob,
-      _ => return None,
-    })
+    match Self::from_oid(array_oid) {
+      Some(ty) => ty.array_element(),
+      None => None,
+    }
   }
 }
 

@@ -58,13 +58,13 @@ fn key_prefix_packs_strips_and_bounds_range() {
 
 #[test]
 fn keyspace_upper_bound_matches_tikv_api_v2() {
-  let normal = KeyspaceId(0x0012_3456);
+  let normal = KeyspaceId::new(0x0012_3456).unwrap();
   let upper = normal.api_v2_upper_bound();
   assert_eq!(upper.as_slice(), &[b'x', 0x12, 0x34, 0x57]);
   assert_eq!(upper.len(), KEYSPACE_PREFIX_LEN);
   assert_eq!(normal.api_v2_end_key(), vec![b'x', 0x12, 0x34, 0x57]);
 
-  let last = KeyspaceId(MAX_KEYSPACE_ID);
+  let last = KeyspaceId::new(MAX_KEYSPACE_ID).unwrap();
   let upper = last.api_v2_upper_bound();
   assert_eq!(upper.as_slice(), b"y");
   assert_eq!(last.api_v2_end_key(), vec![b'y']);
@@ -73,6 +73,41 @@ fn keyspace_upper_bound_matches_tikv_api_v2() {
   let range = KeyPrefix::from_keyspace(last).range();
   assert!(matches!(&range.end, KeyBound::Excluded(end) if end == b"y"));
 
-  // A directly constructed out-of-range id must not overflow `self.0 + 1`.
-  assert_eq!(KeyspaceId(u32::MAX).api_v2_upper_bound().as_slice(), b"y");
+  // Out-of-range ids cannot be constructed at all.
+  assert!(KeyspaceId::new(u32::MAX).is_err());
+  assert_eq!(
+    KeyspaceId::new(MAX_KEYSPACE_ID)
+      .unwrap()
+      .api_v2_upper_bound()
+      .as_slice(),
+    b"y"
+  );
+}
+
+#[test]
+fn keyspace_prefix_and_pd_names_stay_within_pd_9_limits() {
+  use anydb_base::{KeyspaceLayout, MAX_KEYSPACE_NAME_LEN, MAX_KEYSPACE_PREFIX_LEN};
+
+  assert_eq!(MAX_KEYSPACE_PREFIX_LEN, 12);
+  assert_eq!(MAX_KEYSPACE_NAME_LEN, 20);
+  assert!(KeyspaceLayout::new("abcdefghijkl").is_ok());
+  assert!(KeyspaceLayout::new("abcdefghijklm").is_err());
+  assert!(KeyspaceLayout::new("bad.name").is_err());
+
+  let layout = KeyspaceLayout::new("abcdefghijkl").unwrap();
+  let maria = layout.engine_name(anydb_base::EngineKind::MariaDb);
+  assert_eq!(maria.as_str(), "abcdefghijkl_mariadb");
+  assert_eq!(maria.len(), 20);
+  assert!(maria.is_inline());
+}
+
+#[test]
+fn named_root_scope_rejects_non_pd_characters_and_long_names() {
+  assert!(RootScope::named("anydb-1").is_ok());
+  assert!(RootScope::named("").is_err());
+  assert!(RootScope::named("with space").is_err());
+  assert!(RootScope::named("with.dot").is_err());
+  assert!(RootScope::named("with/slash").is_err());
+  assert!(RootScope::named(&"a".repeat(20)).is_ok());
+  assert!(RootScope::named(&"a".repeat(21)).is_err());
 }

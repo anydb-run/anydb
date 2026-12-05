@@ -19,6 +19,7 @@ use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   OwnedDatum,
+  array::PgArrayRef,
   datum::{Datum, write_date, write_time, write_time_tz},
   error::Error,
   numeric::PgNumeric,
@@ -44,6 +45,9 @@ const TAG_INT64: u32 = 3;
 const TAG_NUMBER: u32 = 4;
 const TAG_STRING: u32 = 5;
 const TAG_CONTAINER: u32 = 6;
+
+/// Maximum nesting accepted while validating an untrusted binary document.
+const MAX_JSON_DEPTH: usize = 64;
 
 /// JSON value classification matching PostgreSQL `jsonb_typeof`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,18 +91,41 @@ pub fn is_valid(raw: &[u8]) -> bool {
 }
 
 /// Owned indexed binary JSONB document stored in one contiguous byte buffer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct JsonbDoc(LocalHipByt<'static>);
 
+impl PartialEq for JsonbDoc {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.as_ref() == other.as_ref()
+  }
+}
+
+impl Eq for JsonbDoc {}
+
+impl PartialOrd for JsonbDoc {
+  #[inline]
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for JsonbDoc {
+  #[inline]
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.as_ref().cmp(&other.as_ref())
+  }
+}
+
 impl JsonbDoc {
-  /// Parses raw UTF-8 JSON bytes and encodes them into an indexed binary JSONB buffer.
+  /// Parses untrusted UTF-8 JSON text and encodes it into indexed binary JSONB.
+  ///
+  /// A leading [`JSONB_BIN_MAGIC`] is not accepted here: client text must never
+  /// be treated as an internal binary container. Use [`Self::from_raw_bytes`]
+  /// for already validated binary payloads.
   pub fn from_json_bytes(raw: &[u8]) -> Result<Self, Error> {
-    if let Some(existing) = JsonbRef::from_bytes(raw) {
-      let _ = existing;
-      return Ok(Self(LocalHipByt::from(raw)));
-    }
     let parsed: Value =
-      from_slice(raw).map_err(|_| Error::Protocol("invalid jsonb text document"))?;
+      from_slice(raw).map_err(|_| Error::InvalidText("invalid jsonb text document"))?;
     let mut out = Vec::with_capacity(raw.len().saturating_add(16));
     out.push(JSONB_BIN_MAGIC);
     encode_value(&parsed, &mut out)?;
@@ -171,23 +198,14 @@ impl<'a> JsonbRef<'a> {
     Self::from_container(&raw[1..])
   }
 
-  /// Validates a container block without a leading [`JSONB_BIN_MAGIC`] in `O(1)` time.
-  #[inline]
+  /// Validates a container block without a leading [`JSONB_BIN_MAGIC`].
+  ///
+  /// Rejects a truncated payload, trailing bytes, non-monotonic offsets,
+  /// unknown tags and nesting deeper than [`MAX_JSON_DEPTH`]. A client-supplied
+  /// buffer therefore cannot pass validation and reach TiKV while decoding to
+  /// an empty or `null` document later.
   pub fn from_container(container: &'a [u8]) -> Option<Self> {
-    let header_raw: [u8; 4] = container.get(..4)?.try_into().ok()?;
-    let header = u32::from_le_bytes(header_raw);
-    let kind_bits = header >> KIND_SHIFT;
-    let count = (header & COUNT_MASK) as usize;
-    let jentry_cnt = match kind_bits {
-      KIND_ARRAY => count,
-      KIND_OBJECT => count.checked_mul(2)?,
-      KIND_SCALAR if count == 1 => 1,
-      _ => return None,
-    };
-    let table_end = 4_usize.checked_add(jentry_cnt.checked_mul(4)?)?;
-    if container.len() < table_end {
-      return None;
-    }
+    validate_container(container, 0)?;
     Some(Self { container })
   }
 
@@ -518,6 +536,77 @@ impl<'a> JsonbRef<'a> {
   }
 }
 
+/// Reads the `idx`-th raw `JEntry`.
+#[inline]
+fn read_jentry(container: &[u8], idx: usize) -> Option<u32> {
+  let pos = 4_usize.checked_add(idx.checked_mul(4)?)?;
+  Some(u32::from_le_bytes(
+    container.get(pos..pos + 4)?.try_into().ok()?,
+  ))
+}
+
+/// Validates one container block and every nested container it carries.
+fn validate_container(container: &[u8], depth: usize) -> Option<()> {
+  if depth > MAX_JSON_DEPTH {
+    return None;
+  }
+  let header = u32::from_le_bytes(container.get(..4)?.try_into().ok()?);
+  let kind_bits = header >> KIND_SHIFT;
+  let count = (header & COUNT_MASK) as usize;
+  let jentry_cnt = match kind_bits {
+    KIND_ARRAY => count,
+    KIND_OBJECT => count.checked_mul(2)?,
+    KIND_SCALAR if count == 1 => 1,
+    _ => return None,
+  };
+  let table_end = 4_usize.checked_add(jentry_cnt.checked_mul(4)?)?;
+  if container.len() < table_end {
+    return None;
+  }
+  if jentry_cnt == 0 {
+    // An empty array or object is exactly the four-byte header.
+    return (container.len() == 4).then_some(());
+  }
+  let mut prev_end = 0_usize;
+  for idx in 0..jentry_cnt {
+    let entry = read_jentry(container, idx)?;
+    let tag = entry >> TAG_SHIFT;
+    let end = (entry & OFF_MASK) as usize;
+    if tag > TAG_CONTAINER {
+      return None;
+    }
+    if kind_bits == KIND_OBJECT && idx < count && tag != TAG_STRING {
+      return None;
+    }
+    if kind_bits == KIND_SCALAR && tag == TAG_CONTAINER {
+      return None;
+    }
+    if end < prev_end {
+      return None;
+    }
+    prev_end = end;
+  }
+  // The final cumulative offset must land exactly at the buffer end.
+  if table_end.checked_add(prev_end)? != container.len() {
+    return None;
+  }
+  for idx in 0..jentry_cnt {
+    let entry = read_jentry(container, idx)?;
+    if entry >> TAG_SHIFT != TAG_CONTAINER {
+      continue;
+    }
+    let end = (entry & OFF_MASK) as usize;
+    let start = if idx == 0 {
+      0
+    } else {
+      (read_jentry(container, idx - 1)? & OFF_MASK) as usize
+    };
+    let payload = container.get(table_end + start..table_end + end)?;
+    validate_container(payload, depth + 1)?;
+  }
+  Some(())
+}
+
 impl PartialEq for JsonbRef<'_> {
   #[inline]
   fn eq(&self, other: &Self) -> bool {
@@ -733,7 +822,7 @@ fn cmp_val(lhs: JsonbValRef<'_>, rhs: JsonbValRef<'_>) -> Ordering {
         let (Some((lk, lv)), Some((rk, rv))) = (lo.object_pair(idx), ro.object_pair(idx)) else {
           return Ordering::Equal;
         };
-        let key_ord = cmp_key_bytes(lk.as_bytes(), rk.as_bytes());
+        let key_ord = lk.as_bytes().cmp(rk.as_bytes());
         if key_ord != Ordering::Equal {
           return key_ord;
         }
@@ -854,7 +943,7 @@ pub fn jsonb_insert(
 
 fn parse_jsonb_text(text: &str) -> Result<JsonbDoc, Error> {
   let value: Value =
-    sonic_rs::from_str(text).map_err(|_| Error::Protocol("invalid jsonb value"))?;
+    sonic_rs::from_str(text).map_err(|_| Error::InvalidText("invalid jsonb value"))?;
   JsonbDoc::from_value(&value)
 }
 
@@ -862,9 +951,9 @@ fn parse_jsonb_value(raw: &[u8]) -> Result<Value, Error> {
   if let Some(reader) = JsonbRef::from_bytes(raw) {
     let mut text = Vec::with_capacity(raw.len().saturating_add(16));
     reader.write_json(&mut text);
-    return sonic_rs::from_slice(&text).map_err(|_| Error::Protocol("invalid jsonb document"));
+    return sonic_rs::from_slice(&text).map_err(|_| Error::InvalidText("invalid jsonb document"));
   }
-  sonic_rs::from_slice(raw).map_err(|_| Error::Protocol("invalid jsonb document"))
+  sonic_rs::from_slice(raw).map_err(|_| Error::InvalidText("invalid jsonb document"))
 }
 
 fn write_float_json<F: zmij::Float>(
@@ -933,9 +1022,9 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
     Datum::Timestamp(value) => {
       let _ = write!(out, "\"{value}\"");
     }
-    Datum::Date(days) => {
+    Datum::Date(day) => {
       out.push('"');
-      let _ = write_date(out, days);
+      let _ = write_date(out, day);
       out.push('"');
     }
     Datum::Time(micro) => {
@@ -994,18 +1083,56 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
         let _ = write!(out, "{value}");
       }
     },
-    Datum::Array(array) => {
-      out.push('[');
-      for index in 0..array.len() {
-        if index != 0 {
-          out.push(',');
-        }
-        let value = array.get_owned(index).unwrap_or(OwnedDatum::Null);
-        write_datum_json(value.as_datum(), out)?;
+    Datum::Array(array) => write_array_datum_json(&array, out)?,
+  }
+  Ok(())
+}
+
+/// Writes a packed array as nested JSON arrays that preserve its dimensions.
+fn write_array_datum_json(array: &PgArrayRef<'_>, out: &mut String) -> Result<(), Error> {
+  let ndim = array.ndim();
+  if ndim == 0 || array.is_empty() {
+    out.push_str("[]");
+    return Ok(());
+  }
+  let mut dim_li = [0_usize; 6];
+  for (idx, slot) in dim_li[..ndim].iter_mut().enumerate() {
+    let dim_len = array
+      .dim_len(idx)
+      .and_then(|value| usize::try_from(value).ok())
+      .unwrap_or(0);
+    *slot = dim_len;
+  }
+  let mut flat_idx = 0_usize;
+  write_array_dim_json(array, &dim_li[..ndim], &mut flat_idx, out)
+}
+
+fn write_array_dim_json(
+  array: &PgArrayRef<'_>,
+  dim_li: &[usize],
+  flat_idx: &mut usize,
+  out: &mut String,
+) -> Result<(), Error> {
+  out.push('[');
+  let count = dim_li[0];
+  if dim_li.len() == 1 {
+    for idx in 0..count {
+      if idx != 0 {
+        out.push(',');
       }
-      out.push(']');
+      let value = array.get_owned(*flat_idx).unwrap_or(OwnedDatum::Null);
+      write_datum_json(value.as_datum(), out)?;
+      *flat_idx += 1;
+    }
+  } else {
+    for idx in 0..count {
+      if idx != 0 {
+        out.push(',');
+      }
+      write_array_dim_json(array, &dim_li[1..], flat_idx, out)?;
     }
   }
+  out.push(']');
   Ok(())
 }
 
@@ -1106,7 +1233,7 @@ fn insert_member(
       return Ok(());
     };
     if object.contains_key(&segment) {
-      return Err(Error::KeyRange("cannot replace existing key"));
+      return Err(Error::InvalidParameter("cannot replace existing key"));
     }
     object.insert(segment, value);
     return Ok(());
@@ -1202,17 +1329,16 @@ fn encode_container(value: &Value, out: &mut Vec<u8>) -> Result<(), Error> {
   let mut pair_li: Vec<(&str, &Value)> = obj.iter().collect();
   pair_li.sort_by(|a, b| cmp_key_bytes(a.0.as_bytes(), b.0.as_bytes()));
   // Keep the last value when duplicate keys appear, matching PostgreSQL jsonb.
-  let mut uniq_li: Vec<(&str, &Value)> = Vec::with_capacity(pair_li.len());
-  for (key, val) in pair_li {
-    if let Some(last) = uniq_li.last_mut()
-      && last.0 == key
-    {
-      last.1 = val;
+  // Deduplicating in place avoids a second pair vector.
+  pair_li.dedup_by(|later, kept| {
+    if later.0 == kept.0 {
+      kept.1 = later.1;
+      true
     } else {
-      uniq_li.push((key, val));
+      false
     }
-  }
-  let count = uniq_li.len();
+  });
+  let count = pair_li.len();
   if count > COUNT_MASK as usize {
     return Err(Error::LimitExceeded("jsonb object key count overflow"));
   }
@@ -1222,7 +1348,7 @@ fn encode_container(value: &Value, out: &mut Vec<u8>) -> Result<(), Error> {
   out.resize(table_start + count * 8, 0);
   let payload_start = out.len();
 
-  for (idx, (key, _)) in uniq_li.iter().enumerate() {
+  for (idx, (key, _)) in pair_li.iter().enumerate() {
     out.extend_from_slice(key.as_bytes());
     let cum_end = out.len() - payload_start;
     if cum_end > OFF_MASK as usize {
@@ -1232,7 +1358,7 @@ fn encode_container(value: &Value, out: &mut Vec<u8>) -> Result<(), Error> {
     let pos = table_start + idx * 4;
     out[pos..pos + 4].copy_from_slice(&entry.to_le_bytes());
   }
-  for (idx, (_, val)) in uniq_li.iter().enumerate() {
+  for (idx, (_, val)) in pair_li.iter().enumerate() {
     let tag = write_any_payload(val, out)?;
     let cum_end = out.len() - payload_start;
     if cum_end > OFF_MASK as usize {

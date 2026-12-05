@@ -262,14 +262,22 @@ const fn min_nonzero_4(first: u64, second: u64, third: u64, fourth: u64) -> u64 
 /// Resolves the effective connection cap across the three policy layers.
 ///
 /// A zero tenant or database cap means "unlimited", and a negative role cap
-/// means "inherit", so neither constrains the result. Returns zero when no
-/// layer caps connections. The session layer cannot alter this value.
+/// means "inherit". An explicit role cap of zero forbids every connection, as
+/// PostgreSQL `ALTER ROLE ... CONNECTION LIMIT 0` requires, so it wins over the
+/// other layers. Returns `None` when no layer caps connections. The session
+/// layer cannot alter this value.
 #[inline]
-pub const fn resolve_conn_limit(tenant: u32, database: u32, role: i32) -> u32 {
+pub const fn resolve_conn_limit(tenant: u32, database: u32, role: i32) -> Option<u32> {
+  if role == 0 {
+    return Some(0);
+  }
   let role_cap = if role > 0 { role as u32 } else { 0 };
   // Every input is a `u32`, so widening and narrowing the shared `u64` helper
   // is exact.
-  min_nonzero_3(tenant as u64, database as u64, role_cap as u64) as u32
+  match min_nonzero_3(tenant as u64, database as u64, role_cap as u64) as u32 {
+    0 => None,
+    cap => Some(cap),
+  }
 }
 
 /// Smaller of two values, treating zero as "no request".

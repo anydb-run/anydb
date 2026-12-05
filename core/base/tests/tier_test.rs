@@ -58,3 +58,8 @@ fn discriminants_round_trip() {
   assert_eq!(StorageTier::from_u8(3), None);
   assert_eq!(TierWritePolicy::from_u8(3), None);
 }
+
+#[test]
+fn default_policy_is_exactly_hot_only() {
+  assert_eq!(TierPolicy::default(), TierPolicy::HOT_ONLY);
+}

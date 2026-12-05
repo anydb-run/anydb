@@ -127,7 +127,16 @@ impl KeyRange {
     };
     match begin.cmp(end) {
       Ordering::Greater => true,
-      Ordering::Less => false,
+      // `k` has no other key between itself and `k || [0x00]`, so two excluded
+      // neighbours enclose an empty interval.
+      Ordering::Less => {
+        matches!(
+          (&self.begin, &self.end),
+          (KeyBound::Excluded(_), KeyBound::Excluded(_))
+        ) && end.len() == begin.len() + 1
+          && end[begin.len()] == 0
+          && end[..begin.len()] == *begin
+      }
       Ordering::Equal => !matches!(
         (&self.begin, &self.end),
         (KeyBound::Included(_), KeyBound::Included(_))

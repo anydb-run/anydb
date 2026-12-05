@@ -66,3 +66,20 @@ fn fingerprint_is_stable_and_distinguishes_bound() {
     KeyRange::new([b'a', 0x02], b"b").fingerprint()
   );
 }
+
+#[test]
+fn adjacent_excluded_bounds_enclosing_no_key_are_empty() {
+  let empty = KeyRange::with_bound(
+    KeyBound::Excluded(b"a".to_vec()),
+    KeyBound::Excluded(b"a\0".to_vec()),
+  );
+  assert!(empty.is_empty());
+  assert!(!empty.contains(b"a"));
+  assert!(!empty.contains(b"a\0"));
+
+  let nonempty = KeyRange::with_bound(
+    KeyBound::Excluded(b"a".to_vec()),
+    KeyBound::Included(b"a\0".to_vec()),
+  );
+  assert!(!nonempty.is_empty());
+}

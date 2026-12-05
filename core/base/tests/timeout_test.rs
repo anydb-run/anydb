@@ -242,14 +242,16 @@ fn clamp_to_never_widens_a_ceiling() {
 fn connection_cap_takes_the_smallest_non_inherited_layer() {
   use anydb_base::resolve_conn_limit;
 
-  assert_eq!(resolve_conn_limit(100, 50, 20), 20);
+  assert_eq!(resolve_conn_limit(100, 50, 20), Some(20));
   // Zero means "unlimited" at the tenant/database layers, `-1` inherits.
-  assert_eq!(resolve_conn_limit(0, 50, -1), 50);
-  assert_eq!(resolve_conn_limit(100, 0, -1), 100);
-  assert_eq!(resolve_conn_limit(100, 50, -1), 50);
+  assert_eq!(resolve_conn_limit(0, 50, -1), Some(50));
+  assert_eq!(resolve_conn_limit(100, 0, -1), Some(100));
+  assert_eq!(resolve_conn_limit(100, 50, -1), Some(50));
   // No layer caps connections.
-  assert_eq!(resolve_conn_limit(0, 0, -1), 0);
-  assert_eq!(resolve_conn_limit(0, 0, 0), 0);
+  assert_eq!(resolve_conn_limit(0, 0, -1), None);
+  // `CONNECTION LIMIT 0` forbids every connection, even beside other caps.
+  assert_eq!(resolve_conn_limit(0, 0, 0), Some(0));
+  assert_eq!(resolve_conn_limit(100, 50, 0), Some(0));
 }
 
 #[test]

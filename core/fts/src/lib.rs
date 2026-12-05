@@ -14,6 +14,7 @@ use core::{
 
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use itoa::Buffer as ItoaBuffer;
 use lexf::{DEFAULT_MAX_FORM, LangHint, LexConfig, Mode, Scratch, detect_lang, expand_each};
 use mcut::{Cut, CutMode, MCUT, TokenKind};
 use smallvec::{SmallVec, smallvec};
@@ -30,7 +31,7 @@ pub const WEIGHT_D: u8 = b'D';
 /// Default weight assigned by [`TsVector::from_text`].
 pub const WEIGHT_DEFAULT: u8 = WEIGHT_D;
 /// Bitmask matching every `A..=D` weight.
-pub const WEIGHT_MASK_ALL: u8 = 0b1111;
+const WEIGHT_MASK_ALL: u8 = 0b1111;
 /// Maximum 1-based token position PostgreSQL stores in a `tsvector`.
 pub const POSITION_MAX: u16 = 16_383;
 /// Legacy wire format version for binary `tsvector` encoding.
@@ -41,6 +42,9 @@ const TS_VECTOR_VERSION: u8 = 2;
 const PACK_WEIGHT_SHIFT: u32 = 14;
 /// Mask extracting the 14-bit 1-based position from a packed v2 word.
 const PACK_POS_MASK: u16 = POSITION_MAX;
+
+/// Maximum operator nesting accepted from untrusted `tsquery` text.
+const MAX_QUERY_DEPTH: usize = 256;
 
 /// Sorted PostgreSQL English stop words skipped when `TsConfig::English`
 /// or auto-detected English runs.
@@ -276,24 +280,22 @@ impl TsConfig {
   /// Parses a PostgreSQL `regconfig` or ISO language name.
   pub fn from_name(raw: &str) -> Option<Self> {
     let name = raw.trim();
-    if name.eq_ignore_ascii_case("auto")
-      || name.eq_ignore_ascii_case("multilingual")
-      || name.eq_ignore_ascii_case("pg_catalog.auto")
-    {
-      return Some(Self::Auto);
-    }
-    if name.eq_ignore_ascii_case("simple") || name.eq_ignore_ascii_case("pg_catalog.simple") {
-      return Some(Self::Simple);
-    }
+    // Strip the schema qualifier once for every configuration name.
     let bare = if name
       .as_bytes()
       .get(..11)
-      .is_some_and(|p| p.eq_ignore_ascii_case(b"pg_catalog."))
+      .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"pg_catalog."))
     {
       &name[11..]
     } else {
       name
     };
+    if bare.eq_ignore_ascii_case("auto") || bare.eq_ignore_ascii_case("multilingual") {
+      return Some(Self::Auto);
+    }
+    if bare.eq_ignore_ascii_case("simple") {
+      return Some(Self::Simple);
+    }
     match LangHint::from_code(bare)? {
       LangHint::Auto | LangHint::Other => Some(Self::Auto),
       LangHint::En => Some(Self::English),
@@ -386,9 +388,13 @@ fn normalize_surface_into(input: &str, scratch: &mut Scratch, out: &mut String) 
 
 /// Normalizes a standalone lexeme into its canonical surface form.
 fn normalize_lexeme(raw: &str) -> Box<str> {
+  normalize_lexeme_with(raw, &mut Scratch::new())
+}
+
+/// Normalizes a lexeme while reusing the caller's scratch buffers.
+fn normalize_lexeme_with(raw: &str, scratch: &mut Scratch) -> Box<str> {
   let mut buf = String::new();
-  let mut scratch = Scratch::new();
-  normalize_surface_into(raw.trim(), &mut scratch, &mut buf);
+  normalize_surface_into(raw.trim(), scratch, &mut buf);
   buf.into_boxed_str()
 }
 
@@ -412,6 +418,10 @@ impl TsLexeme {
     mut position_li: SmallVec<[u16; 4]>,
     weight: u8,
   ) -> Self {
+    position_li.retain(|position| *position != 0);
+    for position in &mut position_li {
+      *position = (*position).min(POSITION_MAX);
+    }
     position_li.sort_unstable();
     position_li.dedup();
     let w = normalize_weight(weight);
@@ -427,27 +437,16 @@ impl TsLexeme {
   /// Builds one lexeme from per-position `(position, weight)` pairs, keeping highest priority weight per position.
   pub fn with_pos_weight_li(
     text: impl Into<LocalHipStr<'static>>,
-    mut pair_li: Vec<(u16, u8)>,
+    pair_li: Vec<(u16, u8)>,
   ) -> Self {
-    for (_, w) in &mut pair_li {
-      *w = normalize_weight(*w);
-    }
-    pair_li.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-    pair_li.dedup_by_key(|pair| pair.0);
-    let mut position_li = SmallVec::with_capacity(pair_li.len());
-    let mut pos_weight_li = SmallVec::with_capacity(pair_li.len());
-    let mut best_weight = WEIGHT_DEFAULT;
-    for (pos, w) in pair_li {
-      position_li.push(pos);
-      pos_weight_li.push(w);
-      best_weight = best_weight.min(w);
-    }
-    Self {
+    let mut lexeme = Self {
       text: text.into(),
-      position_li,
-      pos_weight_li,
-      weight: best_weight,
-    }
+      position_li: SmallVec::new(),
+      pos_weight_li: SmallVec::new(),
+      weight: WEIGHT_DEFAULT,
+    };
+    fill_pos_pair(&mut lexeme, pair_li);
+    lexeme
   }
 
   /// Effective weight at position index `idx`.
@@ -499,6 +498,29 @@ const fn weight_bit(weight: u8) -> u8 {
   }
 }
 
+/// Replaces a lexeme's positions and weights from `(position, weight)` pairs.
+///
+/// The highest-priority weight of a position wins, matching PostgreSQL
+/// `setweight` merging.
+fn fill_pos_pair(lexeme: &mut TsLexeme, mut pair_li: Vec<(u16, u8)>) {
+  pair_li.retain(|(position, _)| *position != 0);
+  for (position, weight) in &mut pair_li {
+    *position = (*position).min(POSITION_MAX);
+    *weight = normalize_weight(*weight);
+  }
+  pair_li.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+  pair_li.dedup_by_key(|pair| pair.0);
+  lexeme.position_li.clear();
+  lexeme.pos_weight_li.clear();
+  let mut best_weight = WEIGHT_DEFAULT;
+  for (position, weight) in pair_li {
+    lexeme.position_li.push(position);
+    lexeme.pos_weight_li.push(weight);
+    best_weight = best_weight.min(weight);
+  }
+  lexeme.weight = best_weight;
+}
+
 /// Parsed `tsvector`: lexemes sorted lexicographically by text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TsVector {
@@ -539,6 +561,7 @@ impl TsVector {
 
     let mut parent_end = 0_usize;
     let mut position = 0_u16;
+    let mut parent_skipped = false;
     let mut tok_li = MCUT.cut(text, cut_mode);
     tok_li.retain(|t| t.kind != TokenKind::Punct);
     if cut_mode == CutMode::Search {
@@ -549,11 +572,11 @@ impl TsVector {
     for tok in tok_li {
       let is_primary = tok.start >= parent_end;
       if is_primary {
-        if position == POSITION_MAX {
-          break;
-        }
-        position += 1;
+        // Long documents saturate at PostgreSQL `MAXENTRYPOS` instead of
+        // dropping every later lexeme.
+        position = position.saturating_add(1).min(POSITION_MAX);
         parent_end = tok.end;
+        parent_skipped = false;
       }
 
       if cfg == TsConfig::Simple {
@@ -563,7 +586,12 @@ impl TsVector {
       }
 
       normalize_surface_into(tok.text, &mut scratch, &mut surface);
-      if is_cfg_stopword(cfg, lang, &surface) {
+      let stopword = is_cfg_stopword(cfg, lang, &surface);
+      if is_primary && stopword {
+        parent_skipped = true;
+      }
+      // Subwords of a contraction stopword such as `don't` must not leak.
+      if stopword || parent_skipped {
         continue;
       }
 
@@ -594,27 +622,22 @@ impl TsVector {
       for (idx, &pos) in later.position_li.iter().enumerate() {
         pair_li.push((pos, later.pos_weight(idx)));
       }
-      let merged_weight = kept.weight.min(later.weight);
       if pair_li.is_empty() {
-        kept.weight = normalize_weight(merged_weight);
+        // Both operands were stripped: keep the highest-priority normalized
+        // weight.
+        kept.weight = normalize_weight(kept.weight).min(normalize_weight(later.weight));
       } else {
-        let merged = Self::merge_pairs(kept.text.clone(), pair_li);
-        kept.position_li = merged.position_li;
-        kept.pos_weight_li = merged.pos_weight_li;
-        kept.weight = merged.weight.min(normalize_weight(merged_weight));
+        fill_pos_pair(kept, pair_li);
       }
       true
     });
     Self { lexeme_li }
   }
 
-  fn merge_pairs(text: LocalHipStr<'static>, pair_li: Vec<(u16, u8)>) -> TsLexeme {
-    TsLexeme::with_pos_weight_li(text, pair_li)
-  }
-
   /// Parses the PostgreSQL text form `'lex':1,2A 'other':3`.
   pub fn parse(input: &str) -> Result<Self, TsError> {
     let mut out = Vec::new();
+    let mut scratch = Scratch::new();
     let raw = input.as_bytes();
     let mut index = 0;
     while index < raw.len() {
@@ -654,11 +677,15 @@ impl TsVector {
           pair_li.push((position, pos_weight));
           match raw.get(index) {
             Some(b',') => index += 1,
-            _ => break,
+            None => break,
+            Some(byte) if byte.is_ascii_whitespace() => break,
+            Some(_) => {
+              return Err(TsError::Syntax("unexpected byte after tsvector position"));
+            }
           }
         }
       }
-      let norm = normalize_lexeme(&text);
+      let norm = normalize_lexeme_with(&text, &mut scratch);
       if !norm.is_empty() {
         out.push(TsLexeme::with_pos_weight_li(norm.as_ref(), pair_li));
       }
@@ -755,8 +782,16 @@ impl TsVector {
       .max()
       .unwrap_or(0);
     for lexeme in &mut other.lexeme_li {
-      for pos in &mut lexeme.position_li {
-        *pos = pos.saturating_add(shift).min(POSITION_MAX);
+      let mut pair_li = Vec::with_capacity(lexeme.position_li.len());
+      for (idx, &position) in lexeme.position_li.iter().enumerate() {
+        pair_li.push((
+          position.saturating_add(shift).min(POSITION_MAX),
+          lexeme.pos_weight(idx),
+        ));
+      }
+      if !pair_li.is_empty() {
+        // Clamping can collapse several positions onto `POSITION_MAX`.
+        fill_pos_pair(lexeme, pair_li);
       }
     }
     let mut merged = self.lexeme_li;
@@ -788,7 +823,8 @@ impl TsVector {
         .enumerate()
       {
         let w_tag = u16::from(WEIGHT_D.saturating_sub(lexeme.pos_weight(idx)) & 0b11);
-        let packed = (*position & PACK_POS_MASK) | (w_tag << PACK_WEIGHT_SHIFT);
+        let clamped = (*position).clamp(1, POSITION_MAX);
+        let packed = clamped | (w_tag << PACK_WEIGHT_SHIFT);
         out.extend_from_slice(&packed.to_be_bytes());
       }
     }
@@ -841,25 +877,26 @@ impl TsVector {
         .split_at_checked(position_cnt * 2)
         .ok_or(TsError::Corrupt("tsvector positions"))?;
       let lexeme = if version == TS_VECTOR_VERSION_V1 {
-        let position_li: SmallVec<[u16; 4]> = position_raw
-          .as_chunks::<2>()
-          .0
-          .iter()
-          .map(|chunk| u16::from_be_bytes(*chunk))
-          .collect();
+        let mut position_li: SmallVec<[u16; 4]> = SmallVec::with_capacity(position_cnt);
+        for chunk in position_raw.as_chunks::<2>().0 {
+          let position = u16::from_be_bytes(*chunk);
+          if position == 0 || position > POSITION_MAX {
+            return Err(TsError::Corrupt("tsvector position out of range"));
+          }
+          position_li.push(position);
+        }
         TsLexeme::new(LocalHipStr::from(text), position_li, weight)
       } else {
-        let pair_li: Vec<(u16, u8)> = position_raw
-          .as_chunks::<2>()
-          .0
-          .iter()
-          .map(|chunk| {
-            let packed = u16::from_be_bytes(*chunk);
-            let pos = packed & PACK_POS_MASK;
-            let tag = ((packed >> PACK_WEIGHT_SHIFT) & 0b11) as u8;
-            (pos, WEIGHT_D.saturating_sub(tag))
-          })
-          .collect();
+        let mut pair_li: Vec<(u16, u8)> = Vec::with_capacity(position_cnt);
+        for chunk in position_raw.as_chunks::<2>().0 {
+          let packed = u16::from_be_bytes(*chunk);
+          let position = packed & PACK_POS_MASK;
+          if position == 0 || position > POSITION_MAX {
+            return Err(TsError::Corrupt("tsvector position out of range"));
+          }
+          let tag = ((packed >> PACK_WEIGHT_SHIFT) & 0b11) as u8;
+          pair_li.push((position, WEIGHT_D.saturating_sub(tag)));
+        }
         if pair_li.is_empty() {
           TsLexeme::new(LocalHipStr::from(text), SmallVec::new(), weight)
         } else {
@@ -892,7 +929,11 @@ fn insert_pos(
     return;
   }
   match map.get_mut(lexeme) {
-    Some(pos_li) => pos_li.push(position),
+    Some(pos_li) => {
+      if pos_li.last() != Some(&position) {
+        pos_li.push(position);
+      }
+    }
     None => {
       map.insert(LocalHipStr::from(lexeme), smallvec![position]);
     }
@@ -948,21 +989,14 @@ impl fmt::Display for TsVector {
       if idx != 0 {
         out.write_str(" ")?;
       }
-      out.write_str("'")?;
-      for ch in lexeme.text.chars() {
-        if matches!(ch, '\'' | '\\') {
-          out.write_str("\\")?;
-        }
-        write!(out, "{ch}")?;
-      }
-      out.write_str("'")?;
+      write_quoted(out, lexeme.text.as_str())?;
       if !lexeme.position_li.is_empty() {
         out.write_str(":")?;
         for (offset, position) in lexeme.position_li.iter().enumerate() {
           if offset != 0 {
             out.write_str(",")?;
           }
-          write!(out, "{position}")?;
+          out.write_str(ItoaBuffer::new().format(*position))?;
           let pos_weight = lexeme.pos_weight(offset);
           if pos_weight != WEIGHT_DEFAULT {
             write!(out, "{}", pos_weight as char)?;
@@ -1124,29 +1158,46 @@ impl TsQuery {
         .iter()
         .any(|item| item.matches_with_mask(vector, mask)),
       Self::Not(inner) => !inner.matches_with_mask(vector, mask),
-      Self::Phrase { .. } => !self.span_li_with_mask(vector, mask).is_empty(),
+      Self::Phrase { .. } => !self.span_set_with_mask(vector, mask).pos_li.is_empty(),
     }
   }
 
-  /// Position spans matched by this operand, supporting `Or` morphological alternatives and weights.
-  fn span_li_with_mask(&self, vector: &TsVector, mask: u8) -> Vec<(u16, u16)> {
+  /// Position set matched by this operand with its phrase width.
+  ///
+  /// Every combination sorts and deduplicates, so the cardinality stays bounded
+  /// by the number of document positions instead of growing geometrically
+  /// across a long phrase.
+  fn span_set_with_mask(&self, vector: &TsVector, mask: u8) -> SpanSet {
     if mask == 0 {
-      return Vec::new();
+      return SpanSet::default();
     }
     match self {
-      Self::Lexeme(text) => vector
-        .find(text)
-        .map_or_else(Vec::new, |lexeme| matching_pos_spans(lexeme, mask)),
-      Self::Prefix(pref) => vector
-        .prefix_slice(pref)
-        .iter()
-        .flat_map(|lexeme| matching_pos_spans(lexeme, mask))
-        .collect(),
-      Self::Weighted { query, weight_mask } => query.span_li_with_mask(vector, mask & *weight_mask),
+      Self::Lexeme(text) => vector.find(text).map_or_else(SpanSet::default, |lexeme| {
+        matching_pos_span_li(lexeme, mask)
+      }),
+      Self::Prefix(pref) => {
+        let mut out = SpanSet::default();
+        for lexeme in vector.prefix_slice(pref) {
+          out.merge(&matching_pos_span_li(lexeme, mask));
+        }
+        out
+      }
+      Self::Weighted { query, weight_mask } => {
+        query.span_set_with_mask(vector, mask & *weight_mask)
+      }
       Self::Or(item_li) => {
-        let mut out = Vec::new();
+        let mut out = SpanSet::default();
         for item in item_li {
-          out.extend(item.span_li_with_mask(vector, mask));
+          let set = item.span_set_with_mask(vector, mask);
+          if set.negate {
+            // A negated alternative matches every position its inner operand
+            // does not start at.
+            let mut complement = vector_position_li(vector);
+            complement.retain(|position| set.pos_li.binary_search(position).is_err());
+            out.merge(&SpanSet::new(complement, set.width, false));
+          } else {
+            out.merge(&set);
+          }
         }
         out
       }
@@ -1155,47 +1206,41 @@ impl TsQuery {
         right,
         distance,
       } => {
-        let left_li = left.span_li_with_mask(vector, mask);
-        let right_li = right.span_li_with_mask(vector, mask);
-        let mut out = Vec::new();
-        for (left_start, left_end) in left_li {
-          let want = left_end.saturating_add(*distance);
-          for (right_start, right_end) in &right_li {
-            if *right_start == want {
-              out.push((left_start, *right_end));
-            }
+        let left_set = left.span_set_with_mask(vector, mask);
+        let right_set = right.span_set_with_mask(vector, mask);
+        let width = left_set
+          .width
+          .saturating_add(*distance)
+          .saturating_add(right_set.width);
+        let mut pos_li = Vec::new();
+        for &start in &left_set.pos_li {
+          let want = start
+            .saturating_add(left_set.width)
+            .saturating_add(*distance);
+          let found = right_set.pos_li.binary_search(&want).is_ok();
+          if found != right_set.negate {
+            pos_li.push(start);
           }
         }
-        out
+        SpanSet::new(pos_li, width, left_set.negate)
       }
       Self::And(item_li) => {
         let Some((first, rest)) = item_li.split_first() else {
-          return Vec::new();
+          return SpanSet::default();
         };
-        let mut out = first.span_li_with_mask(vector, mask);
+        let mut acc = first.span_set_with_mask(vector, mask);
         for item in rest {
-          let other = item.span_li_with_mask(vector, mask);
-          out.retain(|span| other.contains(span));
-          if out.is_empty() {
+          acc = and_span(acc, item.span_set_with_mask(vector, mask));
+          if acc.pos_li.is_empty() {
             break;
           }
         }
-        out
+        acc
       }
       Self::Not(inner) => {
-        let excluded = inner.span_li_with_mask(vector, mask);
-        let mut all: Vec<u16> = vector
-          .lexeme_li
-          .iter()
-          .flat_map(|lexeme| lexeme.position_li.iter().copied())
-          .collect();
-        all.sort_unstable();
-        all.dedup();
-        all
-          .into_iter()
-          .map(|p| (p, p))
-          .filter(|span| !excluded.contains(span))
-          .collect()
+        let mut set = inner.span_set_with_mask(vector, mask);
+        set.negate = !set.negate;
+        set
       }
     }
   }
@@ -1215,6 +1260,9 @@ impl fmt::Display for TsQuery {
         out.write_str(":*")
       }
       Self::Weighted { query, weight_mask } => {
+        if *weight_mask == 0 {
+          return fmt::Display::fmt(query, out);
+        }
         let needs_prefix_star = matches!(query.as_ref(), Self::Prefix(_));
         if matches!(
           query.as_ref(),
@@ -1266,14 +1314,114 @@ impl fmt::Display for TsQuery {
   }
 }
 
-fn matching_pos_spans(lexeme: &TsLexeme, mask: u8) -> Vec<(u16, u16)> {
-  lexeme
+/// Sorted positions covered by one phrase operand plus its width.
+///
+/// `width` counts the positions the operand spans after its start, so a
+/// single lexeme has width `0` and a two-word phrase has width `1`. `negate`
+/// flips the meaning for `Not` without enumerating every document position.
+#[derive(Debug, Clone, Default)]
+struct SpanSet {
+  pos_li: Vec<u16>,
+  width: u16,
+  negate: bool,
+}
+
+impl SpanSet {
+  fn new(mut pos_li: Vec<u16>, width: u16, negate: bool) -> Self {
+    sort_dedup(&mut pos_li);
+    Self {
+      pos_li,
+      width,
+      negate,
+    }
+  }
+
+  fn merge(&mut self, other: &Self) {
+    self.pos_li.extend_from_slice(&other.pos_li);
+    sort_dedup(&mut self.pos_li);
+    self.width = self.width.max(other.width);
+    self.negate = false;
+  }
+
+  /// Whether this interval covers `position`.
+  #[inline]
+  fn covers(&self, position: u16) -> bool {
+    self.pos_li.iter().any(|&start| {
+      let end = start.saturating_add(self.width);
+      start <= position && position <= end
+    })
+  }
+}
+
+#[inline]
+fn sort_dedup(position_li: &mut Vec<u16>) {
+  position_li.sort_unstable();
+  position_li.dedup();
+}
+
+/// Intersects two phrase operands, honouring negation and different widths.
+fn and_span(left: SpanSet, right: SpanSet) -> SpanSet {
+  match (left.negate, right.negate) {
+    (false, false) => {
+      let mut pos_li = Vec::new();
+      for &left_start in &left.pos_li {
+        for &right_start in &right.pos_li {
+          let left_end = left_start.saturating_add(left.width);
+          let right_end = right_start.saturating_add(right.width);
+          if left_start <= right_end && right_start <= left_end {
+            pos_li.push(left_start.min(right_start));
+          }
+        }
+      }
+      SpanSet::new(pos_li, left.width.max(right.width), false)
+    }
+    (true, false) => {
+      let pos_li = right
+        .pos_li
+        .iter()
+        .copied()
+        .filter(|&start| !left.covers(start))
+        .collect();
+      SpanSet::new(pos_li, right.width, false)
+    }
+    (false, true) => {
+      let pos_li = left
+        .pos_li
+        .iter()
+        .copied()
+        .filter(|&start| !right.covers(start))
+        .collect();
+      SpanSet::new(pos_li, left.width, false)
+    }
+    (true, true) => {
+      let mut pos_li = left.pos_li;
+      pos_li.extend_from_slice(&right.pos_li);
+      SpanSet::new(pos_li, left.width.max(right.width), true)
+    }
+  }
+}
+
+/// Every position present in the document.
+fn vector_position_li(vector: &TsVector) -> Vec<u16> {
+  let mut pos_li: Vec<u16> = vector
+    .lexeme_li
+    .iter()
+    .flat_map(|lexeme| lexeme.position_li.iter().copied())
+    .collect();
+  sort_dedup(&mut pos_li);
+  pos_li
+}
+
+/// Positions of `lexeme` whose weight matches `mask`.
+fn matching_pos_span_li(lexeme: &TsLexeme, mask: u8) -> SpanSet {
+  let pos_li = lexeme
     .position_li
     .iter()
     .enumerate()
     .filter(|(idx, _)| weight_bit(lexeme.pos_weight(*idx)) & mask != 0)
-    .map(|(_, pos)| (*pos, *pos))
-    .collect()
+    .map(|(_, position)| *position)
+    .collect();
+  SpanSet::new(pos_li, 0, false)
 }
 
 fn write_weight_mask(out: &mut fmt::Formatter<'_>, mask: u8) -> fmt::Result {
@@ -1287,11 +1435,19 @@ fn write_weight_mask(out: &mut fmt::Formatter<'_>, mask: u8) -> fmt::Result {
 
 fn write_quoted(out: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
   out.write_str("'")?;
-  for ch in text.chars() {
+  let mut start = 0_usize;
+  for (index, ch) in text.char_indices() {
     if matches!(ch, '\'' | '\\') {
+      if index > start {
+        out.write_str(&text[start..index])?;
+      }
       out.write_str("\\")?;
+      out.write_str(&text[index..index + ch.len_utf8()])?;
+      start = index + ch.len_utf8();
     }
-    write!(out, "{ch}")?;
+  }
+  if start < text.len() {
+    out.write_str(&text[start..])?;
   }
   out.write_str("'")
 }
@@ -1343,13 +1499,77 @@ pub fn to_tsvector(text: &str, cfg: TsConfig) -> TsVector {
   TsVector::from_text(text, cfg)
 }
 
+/// Streams every normalized form and its 1-based position without building a
+/// [`TsVector`].
+///
+/// Engine frontends such as Valkey `FT.*` can reuse `mcut` segmentation and
+/// `lexf` expansion while writing their own index format. The callback runs
+/// once per emitted form; subwords of an English stop-word contraction are
+/// skipped exactly as in [`TsVector::from_text`].
+pub fn tokenize_each(text: &str, cfg: TsConfig, mut emit: impl FnMut(&str, u16)) {
+  let lang = cfg.resolve_lang(text);
+  let cut_mode = if cfg == TsConfig::Simple {
+    CutMode::Precise
+  } else {
+    CutMode::Search
+  };
+  let lex_cfg = LexConfig {
+    lang,
+    max_form: DEFAULT_MAX_FORM,
+    mode: Mode::NormAndStem,
+  };
+  let mut scratch = Scratch::new();
+  let mut surface = String::new();
+  let mut parent_end = 0_usize;
+  let mut position = 0_u16;
+  let mut parent_skipped = false;
+  let mut tok_li = MCUT.cut(text, cut_mode);
+  tok_li.retain(|token| token.kind != TokenKind::Punct);
+  if cut_mode == CutMode::Search {
+    tok_li.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+  }
+  for tok in tok_li {
+    let is_primary = tok.start >= parent_end;
+    if is_primary {
+      position = position.saturating_add(1).min(POSITION_MAX);
+      parent_end = tok.end;
+      parent_skipped = false;
+    }
+    if cfg == TsConfig::Simple {
+      normalize_surface_into(tok.text, &mut scratch, &mut surface);
+      if !surface.is_empty() {
+        emit(&surface, position);
+      }
+      continue;
+    }
+    normalize_surface_into(tok.text, &mut scratch, &mut surface);
+    let stopword = is_cfg_stopword(cfg, lang, &surface);
+    if is_primary && stopword {
+      parent_skipped = true;
+    }
+    if stopword || parent_skipped {
+      continue;
+    }
+    expand_each(tok.text, lex_cfg, &mut scratch, |form| {
+      if !form.is_empty() {
+        emit(form, position);
+      }
+    });
+  }
+}
+
 /// Parses a boolean/phrase `tsquery` string under `cfg`, expanding non-prefix terms cleanly.
 pub fn to_tsquery(input: &str, cfg: TsConfig) -> Result<TsQuery, TsError> {
+  if input.trim().is_empty() {
+    return Ok(TsQuery::And(Vec::new()));
+  }
   let lang = cfg.resolve_lang(input);
   let mut parser = QueryParser {
     input,
     byte_li: input.as_bytes(),
     index: 0,
+    depth: 0,
+    phrase_term_cnt: 0,
     cfg,
     lex_cfg: LexConfig {
       lang,
@@ -1371,12 +1591,20 @@ pub fn to_tsquery(input: &str, cfg: TsConfig) -> Result<TsQuery, TsError> {
 /// Converts plain unformatted search text into an `AND` query across segmented tokens.
 pub fn plainto_tsquery(text: &str, cfg: TsConfig) -> TsQuery {
   let lang = cfg.resolve_lang(text);
+  plain_to_query_lang(text, cfg, lang, &mut Scratch::new())
+}
+
+fn plain_to_query_lang(
+  text: &str,
+  cfg: TsConfig,
+  lang: LangHint,
+  scratch: &mut Scratch,
+) -> TsQuery {
   let lex_cfg = LexConfig {
     lang,
     max_form: DEFAULT_MAX_FORM,
     mode: Mode::NormAndStem,
   };
-  let mut scratch = Scratch::new();
   let mut surface = String::new();
   let mut part_li = Vec::new();
   let mut parent_end = 0_usize;
@@ -1389,11 +1617,11 @@ pub fn plainto_tsquery(text: &str, cfg: TsConfig) -> TsQuery {
       continue;
     }
     parent_end = tok.end;
-    normalize_surface_into(tok.text, &mut scratch, &mut surface);
+    normalize_surface_into(tok.text, scratch, &mut surface);
     if is_cfg_stopword(cfg, lang, &surface) {
       continue;
     }
-    if let Some(node) = expand_query_term(tok.text, cfg, lex_cfg, false, &mut scratch) {
+    if let Some(node) = expand_query_term(tok.text, cfg, lex_cfg, false, scratch) {
       part_li.push(node);
     }
   }
@@ -1403,16 +1631,25 @@ pub fn plainto_tsquery(text: &str, cfg: TsConfig) -> TsQuery {
 /// Converts plain text into a `<->` / `<N>` phrase query preserving stop-word gaps.
 pub fn phraseto_tsquery(text: &str, cfg: TsConfig) -> TsQuery {
   let lang = cfg.resolve_lang(text);
+  phrase_to_query_lang(text, cfg, lang, &mut Scratch::new())
+}
+
+fn phrase_to_query_lang(
+  text: &str,
+  cfg: TsConfig,
+  lang: LangHint,
+  scratch: &mut Scratch,
+) -> TsQuery {
   let lex_cfg = LexConfig {
     lang,
     max_form: DEFAULT_MAX_FORM,
     mode: Mode::NormAndStem,
   };
-  let mut scratch = Scratch::new();
   let mut surface = String::new();
   let mut chain: Option<(TsQuery, u16)> = None;
   let mut parent_end = 0_usize;
   let mut gap = 1_u16;
+  let mut term_cnt = 0_usize;
 
   for tok in MCUT.cut(text, CutMode::Precise) {
     if tok.kind == TokenKind::Punct {
@@ -1422,16 +1659,20 @@ pub fn phraseto_tsquery(text: &str, cfg: TsConfig) -> TsQuery {
       continue;
     }
     parent_end = tok.end;
-    normalize_surface_into(tok.text, &mut scratch, &mut surface);
+    normalize_surface_into(tok.text, scratch, &mut surface);
     if is_cfg_stopword(cfg, lang, &surface) {
       if chain.is_some() {
         gap = gap.saturating_add(1);
       }
       continue;
     }
-    let Some(term) = expand_query_term(tok.text, cfg, lex_cfg, false, &mut scratch) else {
+    let Some(term) = expand_query_term(tok.text, cfg, lex_cfg, false, scratch) else {
       continue;
     };
+    term_cnt += 1;
+    if term_cnt > MAX_QUERY_DEPTH {
+      return TsQuery::And(Vec::new());
+    }
     chain = match chain {
       None => Some((term, 1)),
       Some((prev, _)) => Some((prev.followed_by(term, gap), 1)),
@@ -1447,6 +1688,10 @@ pub fn websearch_to_tsquery(text: &str, cfg: TsConfig) -> TsQuery {
   let mut and_item_li = Vec::new();
   let raw = text.as_bytes();
   let mut idx = 0_usize;
+  // Resolve language once over the whole query and reuse one scratch, so a
+  // word such as German `in` is not misread as an English stop word.
+  let lang = cfg.resolve_lang(text);
+  let mut scratch = Scratch::new();
 
   while idx < raw.len() {
     while idx < raw.len() && raw[idx].is_ascii_whitespace() {
@@ -1474,7 +1719,7 @@ pub fn websearch_to_tsquery(text: &str, cfg: TsConfig) -> TsQuery {
       if idx < raw.len() && raw[idx] == b'"' {
         idx += 1;
       }
-      let phrase = phraseto_tsquery(inner, cfg);
+      let phrase = phrase_to_query_lang(inner, cfg, lang, &mut scratch);
       let is_empty = matches!(&phrase, TsQuery::And(li) if li.is_empty());
       if !is_empty {
         and_item_li.push(if negated { !phrase } else { phrase });
@@ -1486,31 +1731,30 @@ pub fn websearch_to_tsquery(text: &str, cfg: TsConfig) -> TsQuery {
       idx += 1;
     }
     let word = &text[start..idx];
-    if !negated && word == "OR" {
+    if !negated && word.eq_ignore_ascii_case("or") {
       if !and_item_li.is_empty() {
         or_branch_li.push(TsQuery::and_li(take(&mut and_item_li)));
       }
       continue;
     }
     // Feed multi-script chunks (e.g. CJK run in websearch query) through mcut cleanly.
-    let sub = plainto_tsquery(word, cfg);
+    let sub = plain_to_query_lang(word, cfg, lang, &mut scratch);
     let is_empty = matches!(&sub, TsQuery::And(li) if li.is_empty());
+    // A negated stop word or punctuation contributes nothing; emitting
+    // `!'the'` would force a full GIN scan.
     if !is_empty {
       let node = if negated { !sub } else { sub };
       and_item_li.push(node);
-    } else if negated {
-      let mut norm = String::new();
-      let mut scratch = Scratch::new();
-      normalize_surface_into(word, &mut scratch, &mut norm);
-      if !norm.is_empty() {
-        and_item_li.push(!TsQuery::Lexeme(norm.into_boxed_str()));
-      }
     }
   }
   if !and_item_li.is_empty() {
     or_branch_li.push(TsQuery::and_li(and_item_li));
   }
-  TsQuery::or_li(or_branch_li)
+  if or_branch_li.is_empty() {
+    TsQuery::And(Vec::new())
+  } else {
+    TsQuery::or_li(or_branch_li)
+  }
 }
 
 fn expand_query_term(
@@ -1522,7 +1766,7 @@ fn expand_query_term(
 ) -> Option<TsQuery> {
   if prefix_only {
     if cfg == TsConfig::Simple {
-      let norm = normalize_lexeme(term);
+      let norm = normalize_lexeme_with(term, scratch);
       return (!norm.is_empty()).then_some(TsQuery::Prefix(norm));
     }
     let mut form_li = Vec::new();
@@ -1542,7 +1786,7 @@ fn expand_query_term(
     return (!form_li.is_empty()).then(|| TsQuery::or_li(form_li));
   }
   if cfg == TsConfig::Simple {
-    let norm = normalize_lexeme(term);
+    let norm = normalize_lexeme_with(term, scratch);
     return (!norm.is_empty()).then_some(TsQuery::Lexeme(norm));
   }
   let mut surface = String::new();
@@ -1569,6 +1813,8 @@ struct QueryParser<'a> {
   input: &'a str,
   byte_li: &'a [u8],
   index: usize,
+  depth: usize,
+  phrase_term_cnt: usize,
   cfg: TsConfig,
   lex_cfg: LexConfig,
   scratch: Scratch,
@@ -1610,11 +1856,11 @@ impl QueryParser<'_> {
     }
     loop {
       self.skip_space();
+      // Only an explicit `&` continues an AND; a bare operand is a syntax
+      // error in PostgreSQL `tsquery`.
       match self.byte_li.get(self.index) {
         Some(b'&') => self.index += 1,
-        Some(b')') | None | Some(b'|') => break,
-        Some(_) if self.starts_primary() => {}
-        Some(_) => break,
+        _ => break,
       }
       if let Some(next) = self.parse_phrase()? {
         item_li.push(next);
@@ -1623,28 +1869,38 @@ impl QueryParser<'_> {
     Ok((!item_li.is_empty()).then(|| TsQuery::and_li(item_li)))
   }
 
-  fn starts_primary(&self) -> bool {
-    matches!(self.byte_li.get(self.index), Some(b'(' | b'!' | b'\''))
-      || self
-        .byte_li
-        .get(self.index)
-        .is_some_and(|byte| is_bare_query_byte(*byte))
-  }
-
   fn parse_phrase(&mut self) -> Result<Option<TsQuery>, TsError> {
     let mut left = self.parse_unary()?;
+    let mut pending = 0_u16;
+    if left.is_some() {
+      self.phrase_term_cnt = 1;
+    }
     loop {
       self.skip_space();
       let Some(distance) = self.parse_phrase_op()? else {
         break;
       };
       let right = self.parse_unary()?;
-      left = match (left, right) {
-        (Some(l), Some(r)) => Some(l.followed_by(r, distance)),
-        (Some(l), None) => Some(l),
-        (None, Some(r)) => Some(r),
-        (None, None) => None,
-      };
+      match right {
+        Some(right) => {
+          if left.is_some() {
+            if self.phrase_term_cnt >= MAX_QUERY_DEPTH {
+              return Err(TsError::Syntax("phrase exceeds maximum length"));
+            }
+            self.phrase_term_cnt += 1;
+          } else {
+            self.phrase_term_cnt = 1;
+          }
+          let gap = pending.saturating_add(distance);
+          left = match left {
+            Some(left) => Some(left.followed_by(right, gap)),
+            None => Some(right),
+          };
+          pending = 0;
+        }
+        // A skipped stopword keeps the distance for the next real operand.
+        None => pending = pending.saturating_add(distance),
+      }
     }
     Ok(left)
   }
@@ -1672,8 +1928,8 @@ impl QueryParser<'_> {
     let distance: u16 = self.input[start..cursor]
       .parse()
       .map_err(|_| TsError::Syntax("phrase distance out of range"))?;
-    if distance == 0 {
-      return Err(TsError::Syntax("phrase distance must be positive"));
+    if distance > POSITION_MAX {
+      return Err(TsError::Syntax("phrase distance out of range"));
     }
     self.index = cursor + 1;
     Ok(Some(distance))
@@ -1683,11 +1939,14 @@ impl QueryParser<'_> {
     self.skip_space();
     if self.byte_li.get(self.index) == Some(&b'!') {
       self.index += 1;
-      return Ok(
-        self
-          .parse_unary()?
-          .map(|inner| TsQuery::Not(Box::new(inner))),
-      );
+      self.depth += 1;
+      if self.depth > MAX_QUERY_DEPTH {
+        self.depth -= 1;
+        return Err(TsError::Syntax("tsquery nesting too deep"));
+      }
+      let inner = self.parse_unary();
+      self.depth -= 1;
+      return Ok(inner?.map(|inner| TsQuery::Not(Box::new(inner))));
     }
     self.parse_primary()
   }
@@ -1697,17 +1956,29 @@ impl QueryParser<'_> {
     match self.byte_li.get(self.index) {
       Some(b'(') => {
         self.index += 1;
-        let query = self.parse_or()?;
+        self.depth += 1;
+        if self.depth > MAX_QUERY_DEPTH {
+          self.depth -= 1;
+          return Err(TsError::Syntax("tsquery nesting too deep"));
+        }
+        let query = self.parse_or();
+        self.depth -= 1;
+        let query = query?;
         self.skip_space();
         if self.byte_li.get(self.index) != Some(&b')') {
           return Err(TsError::Syntax("missing closing parenthesis"));
         }
         self.index += 1;
-        Ok(query)
+        // A parenthesized group may carry weights, as `Display` emits.
+        let (is_prefix, weight_mask) = self.parse_term_modifier()?;
+        if is_prefix {
+          return Err(TsError::Syntax("prefix modifier needs a lexeme"));
+        }
+        Ok(wrap_weight_mask(query, weight_mask))
       }
       Some(b'\'') => {
         let text = self.parse_quoted()?;
-        let (is_prefix, weight_mask) = self.parse_term_modifier();
+        let (is_prefix, weight_mask) = self.parse_term_modifier()?;
         Ok(wrap_weight_mask(
           expand_query_term(&text, self.cfg, self.lex_cfg, is_prefix, &mut self.scratch),
           weight_mask,
@@ -1723,7 +1994,7 @@ impl QueryParser<'_> {
           self.index += 1;
         }
         let text = &self.input[start..self.index];
-        let (is_prefix, weight_mask) = self.parse_term_modifier();
+        let (is_prefix, weight_mask) = self.parse_term_modifier()?;
         Ok(wrap_weight_mask(
           expand_query_term(text, self.cfg, self.lex_cfg, is_prefix, &mut self.scratch),
           weight_mask,
@@ -1733,25 +2004,36 @@ impl QueryParser<'_> {
     }
   }
 
-  fn parse_term_modifier(&mut self) -> (bool, u8) {
+  fn parse_term_modifier(&mut self) -> Result<(bool, u8), TsError> {
     if self.byte_li.get(self.index) != Some(&b':') {
-      return (false, 0);
+      return Ok((false, 0));
     }
     self.index += 1;
     let mut prefix = false;
     let mut weight_mask = 0_u8;
-    while let Some(&b) = self.byte_li.get(self.index) {
-      if b == b'*' {
+    let mut saw_modifier = false;
+    while let Some(&byte) = self.byte_li.get(self.index) {
+      if byte == b'*' {
         prefix = true;
+        saw_modifier = true;
         self.index += 1;
-      } else if matches!(b.to_ascii_uppercase(), b'A'..=b'D') {
-        weight_mask |= weight_bit(b);
+      } else if matches!(byte.to_ascii_uppercase(), b'A'..=b'D') {
+        weight_mask |= weight_bit(byte);
+        saw_modifier = true;
         self.index += 1;
       } else {
         break;
       }
     }
-    (prefix, weight_mask)
+    if !saw_modifier {
+      return Err(TsError::Syntax("empty tsquery modifier"));
+    }
+    match self.byte_li.get(self.index).copied() {
+      None => {}
+      Some(byte) if byte.is_ascii_whitespace() || matches!(byte, b'&' | b'|' | b')' | b'<') => {}
+      Some(_) => return Err(TsError::Syntax("invalid tsquery modifier")),
+    }
+    Ok((prefix, weight_mask))
   }
 
   fn parse_quoted(&mut self) -> Result<String, TsError> {
@@ -1806,8 +2088,11 @@ const fn weight_factor(weight: u8) -> f32 {
 /// PostgreSQL-style `ts_rank`: term frequency weighted by lexeme weight,
 /// rewarding exact-surface hits over stem-only hits and exact phrases.
 pub fn ts_rank(query: &TsQuery, vector: &TsVector) -> f32 {
-  let mut score = rank_node(query, vector, 1.0);
-  if score > 0.0 && query.needs_recheck() && query.matches(vector) {
+  if !query.matches(vector) {
+    return 0.0;
+  }
+  let mut score = rank_node(query, vector, 1.0, WEIGHT_MASK_ALL);
+  if query.needs_recheck() {
     score = score.mul_add(1.5, 0.5);
   }
   score
@@ -1816,79 +2101,164 @@ pub fn ts_rank(query: &TsQuery, vector: &TsVector) -> f32 {
 /// PostgreSQL-style cover-density `ts_rank_cd`.
 pub fn ts_rank_cd(query: &TsQuery, vector: &TsVector) -> f32 {
   let base = ts_rank(query, vector);
-  let mut pos_li: Vec<u16> = query
-    .lexeme_li()
-    .into_iter()
-    .flat_map(|lex| vector.position_li(lex).iter().copied())
-    .collect();
+  if base == 0.0 {
+    return 0.0;
+  }
+  let mut pos_li = Vec::new();
+  collect_rank_position_li(query, vector, WEIGHT_MASK_ALL, &mut pos_li);
+  pos_li.sort_unstable();
+  pos_li.dedup();
   if pos_li.len() < 2 {
     return base;
   }
-  pos_li.sort_unstable();
-  pos_li.dedup();
   let cover = pos_li
     .last()
-    .and_then(|end| {
-      pos_li
-        .first()
-        .map(|start| end.saturating_sub(*start).max(1))
-    })
+    .zip(pos_li.first())
+    .map(|(end, start)| end.saturating_sub(*start).max(1))
     .unwrap_or(1) as f32;
   base + (pos_li.len() as f32) / cover
 }
 
-fn wrap_weight_mask(query: Option<TsQuery>, weight_mask: u8) -> Option<TsQuery> {
-  query.map(|q| {
-    if weight_mask != 0 {
-      TsQuery::Weighted {
-        query: Box::new(q),
-        weight_mask,
+/// Collects only positive (non-`Not`) lexeme and prefix positions for `ts_rank_cd`.
+fn collect_rank_position_li(query: &TsQuery, vector: &TsVector, mask: u8, out: &mut Vec<u16>) {
+  match query {
+    TsQuery::Lexeme(text) => {
+      if let Some(lexeme) = vector.find(text) {
+        push_masked_position(lexeme, mask, out);
       }
-    } else {
-      q
     }
-  })
+    TsQuery::Prefix(prefix) => {
+      for lexeme in vector.prefix_slice(prefix) {
+        push_masked_position(lexeme, mask, out);
+      }
+    }
+    TsQuery::Weighted { query, weight_mask } => {
+      collect_rank_position_li(query, vector, mask & *weight_mask, out)
+    }
+    TsQuery::And(item_li) | TsQuery::Or(item_li) => {
+      for item in item_li {
+        collect_rank_position_li(item, vector, mask, out);
+      }
+    }
+    TsQuery::Phrase { left, right, .. } => {
+      collect_rank_position_li(left, vector, mask, out);
+      collect_rank_position_li(right, vector, mask, out);
+    }
+    // A negated operand must never contribute cover density.
+    TsQuery::Not(_) => {}
+  }
 }
 
-fn rank_node(query: &TsQuery, vector: &TsVector, surface_boost: f32) -> f32 {
+fn push_masked_position(lexeme: &TsLexeme, mask: u8, out: &mut Vec<u16>) {
+  for (idx, &position) in lexeme.position_li.iter().enumerate() {
+    if weight_bit(lexeme.pos_weight(idx)) & mask != 0 {
+      out.push(position);
+    }
+  }
+}
+
+fn wrap_weight_mask(query: Option<TsQuery>, weight_mask: u8) -> Option<TsQuery> {
+  if weight_mask == 0 {
+    return query;
+  }
+  query.map(|query| apply_weight(query, weight_mask))
+}
+
+/// Pushes a weight mask down to the leaves so the text form round-trips
+/// through the PostgreSQL parser: `'cutting':A | 'cut':A` rather than
+/// `('cutting' | 'cut'):A`.
+fn apply_weight(query: TsQuery, mask: u8) -> TsQuery {
   match query {
-    TsQuery::Lexeme(text) => vector.find(text).map_or(0.0, |lex| {
-      let tf = (lex.occurrence_cnt().max(1)) as f32;
-      surface_boost * weight_factor(lex.weight) * (1.0 + (1.0 + tf).ln())
-    }),
-    TsQuery::Prefix(pref) => vector
-      .prefix_slice(pref)
+    TsQuery::Lexeme(text) => TsQuery::Weighted {
+      query: Box::new(TsQuery::Lexeme(text)),
+      weight_mask: mask,
+    },
+    TsQuery::Prefix(text) => TsQuery::Weighted {
+      query: Box::new(TsQuery::Prefix(text)),
+      weight_mask: mask,
+    },
+    TsQuery::Weighted { query, weight_mask } => TsQuery::Weighted {
+      query,
+      weight_mask: weight_mask & mask,
+    },
+    TsQuery::And(item_li) => TsQuery::And(
+      item_li
+        .into_iter()
+        .map(|item| apply_weight(item, mask))
+        .collect(),
+    ),
+    TsQuery::Or(item_li) => TsQuery::Or(
+      item_li
+        .into_iter()
+        .map(|item| apply_weight(item, mask))
+        .collect(),
+    ),
+    TsQuery::Not(inner) => TsQuery::Not(Box::new(apply_weight(*inner, mask))),
+    TsQuery::Phrase { .. } => TsQuery::Weighted {
+      query: Box::new(query),
+      weight_mask: mask,
+    },
+  }
+}
+
+fn rank_node(query: &TsQuery, vector: &TsVector, surface_boost: f32, mask: u8) -> f32 {
+  if !query.matches_with_mask(vector, mask) {
+    return 0.0;
+  }
+  match query {
+    TsQuery::Lexeme(text) => vector
+      .find(text)
+      .map_or(0.0, |lexeme| score_lexeme(lexeme, mask, surface_boost)),
+    TsQuery::Prefix(prefix) => vector
+      .prefix_slice(prefix)
       .iter()
-      .map(|lex| {
-        let tf = (lex.occurrence_cnt().max(1)) as f32;
-        weight_factor(lex.weight) * (1.0 + (1.0 + tf).ln())
-      })
+      .map(|lexeme| score_lexeme(lexeme, mask, surface_boost))
       .fold(0.0_f32, f32::max),
     TsQuery::Weighted { query, weight_mask } => {
-      if query.matches_with_mask(vector, *weight_mask) {
-        rank_node(query, vector, surface_boost)
-      } else {
-        0.0
-      }
+      rank_node(query, vector, surface_boost, mask & *weight_mask)
     }
     TsQuery::And(item_li) => item_li
       .iter()
-      .map(|item| rank_node(item, vector, surface_boost))
+      .map(|item| rank_node(item, vector, surface_boost, mask))
       .sum(),
     TsQuery::Or(item_li) => {
-      // `Or([surface, stem1, ...])` from query normalization places exact surface first.
-      let mut total = 0.0_f32;
-      for (idx, item) in item_li.iter().enumerate() {
-        let mult = if idx == 0 { 1.5 } else { 0.85 };
-        total += rank_node(item, vector, surface_boost * mult);
-      }
-      total
+      // Boolean `OR` is commutative: every alternative carries the same
+      // surface boost instead of the previous position-dependent weights.
+      item_li
+        .iter()
+        .map(|item| rank_node(item, vector, surface_boost, mask))
+        .sum()
     }
     TsQuery::Not(_) => 0.0,
     TsQuery::Phrase { left, right, .. } => {
-      rank_node(left, vector, surface_boost) + rank_node(right, vector, surface_boost)
+      rank_node(left, vector, surface_boost, mask) + rank_node(right, vector, surface_boost, mask)
     }
   }
+}
+
+/// Score of one lexeme, counting only positions whose weight matches `mask`.
+fn score_lexeme(lexeme: &TsLexeme, mask: u8, surface_boost: f32) -> f32 {
+  if lexeme.position_li.is_empty() {
+    return if weight_bit(lexeme.weight) & mask != 0 {
+      surface_boost * weight_factor(lexeme.weight) * (1.0 + 2.0_f32.ln())
+    } else {
+      0.0
+    };
+  }
+  let mut term_freq = 0_usize;
+  let mut best_weight = WEIGHT_DEFAULT;
+  for (idx, _) in lexeme.position_li.iter().enumerate() {
+    let weight = lexeme.pos_weight(idx);
+    if weight_bit(weight) & mask != 0 {
+      term_freq += 1;
+      best_weight = best_weight.min(weight);
+    }
+  }
+  if term_freq == 0 {
+    return 0.0;
+  }
+  let tf = term_freq as f32;
+  surface_boost * weight_factor(best_weight) * (1.0 + (1.0 + tf).ln())
 }
 
 /// Evaluates `vector @@ query` from raw SQL text values (parsing serialized `tsvector`
@@ -1905,37 +2275,20 @@ pub fn eval_tsvector_match(left: &str, right: &str) -> Result<bool, TsError> {
 /// Parses a serialized `tsvector` string if valid and positioned, or tokenizes plain text.
 pub fn parse_or_tokenize_vector(raw: &str, cfg: TsConfig) -> TsVector {
   let trimmed = raw.trim();
+  // A serialized (possibly stripped) tsvector literal must never be
+  // re-tokenized as plain text, which would fabricate positions and re-stem.
   if trimmed.starts_with('\'')
     && let Ok(parsed) = TsVector::parse(trimmed)
-    && parsed
-      .lexeme_li
-      .iter()
-      .any(|lexeme| !lexeme.position_li.is_empty())
   {
     return parsed;
   }
   TsVector::from_text(raw, cfg)
 }
 
-/// Returns whether the first query operand begins with a quoted lexeme literal.
-fn first_operand_is_quoted(raw: &str) -> bool {
-  let mut rest = raw.trim_start();
-  loop {
-    rest = rest.trim_start();
-    if let Some(next) = rest.strip_prefix('(').or_else(|| rest.strip_prefix('!')) {
-      rest = next;
-    } else {
-      break;
-    }
-  }
-  rest.starts_with('\'')
-}
-
-/// Parses a `tsquery` string cleanly using `cfg` (preserving already-quoted serialized queries).
+/// Parses a `tsquery` string using `cfg`, including quoted operands.
+///
+/// The configured language folding always applies; a quoted first operand no
+/// longer downgrades parsing to [`TsConfig::Simple`].
 pub fn parse_or_build_query(raw: &str, cfg: TsConfig) -> Result<TsQuery, TsError> {
-  let trimmed = raw.trim();
-  if first_operand_is_quoted(trimmed) {
-    return TsQuery::parse(trimmed);
-  }
-  to_tsquery(trimmed, cfg)
+  to_tsquery(raw.trim(), cfg)
 }

@@ -14,6 +14,7 @@ mod diag;
 mod engine;
 mod error;
 mod id;
+mod identity;
 mod json;
 mod key;
 mod numeric;
@@ -25,11 +26,12 @@ mod usage;
 mod version;
 
 pub use array::{
-  ParsedArrayText, PgArray, PgArrayBuilder, PgArrayRef, fixed_elem_width, parse_array_text_tokens,
+  ParsedArrayText, PgArray, PgArrayBuilder, PgArrayRef, fixed_elem_width, parse_array_text,
+  parse_array_text_tokens,
 };
 pub use batch::{BatchChunk, ColumnChunk, SelVec};
 pub use checksum::crc32;
-pub use clock::now_us;
+pub use clock::{now_mono_us, now_us, update_wall_clock};
 pub use credential::{AuthCredential, CredentialKind};
 pub use datum::{
   Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, ROW_INLINE_LEN, RowSlice, civil_from_day,
@@ -37,7 +39,8 @@ pub use datum::{
 };
 pub use diag::SqlDiag;
 pub use engine::{
-  DEFAULT_KEYSPACE_PREFIX, EngineKind, KeyspaceLayout, KeyspaceSlot, MAX_KEYSPACE_PREFIX_LEN,
+  DEFAULT_KEYSPACE_PREFIX, EngineKind, KeyspaceLayout, KeyspaceSlot, MAX_KEYSPACE_NAME_LEN,
+  MAX_KEYSPACE_PREFIX_LEN,
 };
 pub use error::{
   Error, Result, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DATA_EXCEPTION,
@@ -59,6 +62,7 @@ pub use id::{
   ColId, DatabaseId, IndexId, Oid, PrivFlag, RoleId, RoleScope, SchemaId, ScopeId, StorageEpoch,
   TableId, TenantId,
 };
+pub use identity::{LeaseOwnerId, NodeId};
 pub use json::{
   JSONB_BIN_MAGIC, JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, is_valid, jsonb_build_array,
   jsonb_build_object, jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,

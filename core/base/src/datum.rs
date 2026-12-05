@@ -40,37 +40,32 @@ const MICRO_PER_SEC: i64 = 1_000_000;
 
 impl fmt::Display for PgInterval {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    // PostgreSQL `EncodeInterval` under `INTSTYLE_POSTGRES` splits months into
+    // years and months, prints singular units for a magnitude of one, and
+    // prefixes a positive component with `+` once an earlier component was
+    // negative.
     let mut separator = "";
-    if self.month != 0 {
-      write!(
-        f,
-        "{}{} mon{}",
-        separator,
-        self.month,
-        if self.month.unsigned_abs() == 1 {
-          ""
-        } else {
-          "s"
-        }
-      )?;
-      separator = " ";
-    }
-    if self.day != 0 {
-      write!(
-        f,
-        "{}{} day{}",
-        separator,
-        self.day,
-        if self.day.unsigned_abs() == 1 {
-          ""
-        } else {
-          "s"
-        }
-      )?;
+    let mut after_negative = false;
+    let year = self.month / 12;
+    let mon = self.month % 12;
+    for (value, unit) in [(year, "year"), (mon, "mon"), (self.day, "day")] {
+      if value == 0 {
+        continue;
+      }
+      f.write_str(separator)?;
+      if after_negative && value > 0 {
+        f.write_str("+")?;
+      }
+      let plural = if value.unsigned_abs() == 1 { "" } else { "s" };
+      write!(f, "{value} {unit}{plural}")?;
+      after_negative |= value < 0;
       separator = " ";
     }
     if self.micro != 0 || separator.is_empty() {
       f.write_str(separator)?;
+      if after_negative && self.micro > 0 {
+        f.write_str("+")?;
+      }
       write_time(f, self.micro)?;
     }
     Ok(())

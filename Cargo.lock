@@ -424,6 +424,7 @@ version = "0.1.0"
 dependencies = [
  "hipstr",
  "ihash",
+ "itoa",
  "lexf",
  "mcut",
  "smallvec",
@@ -481,6 +482,9 @@ dependencies = [
 [[package]]
 name = "anydb_int"
 version = "0.1.0"
+dependencies = [
+ "itoa",
+]
 
 [[package]]
 name = "anydb_kv"

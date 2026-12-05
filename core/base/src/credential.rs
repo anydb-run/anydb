@@ -23,6 +23,29 @@ pub enum CredentialKind {
   ValkeySha256 = 6,
 }
 
+impl CredentialKind {
+  /// Raw discriminant used by storage serialization.
+  #[inline]
+  pub const fn as_u8(self) -> u8 {
+    self as u8
+  }
+
+  /// Decodes a raw discriminant.
+  #[inline]
+  pub const fn from_u8(raw: u8) -> Option<Self> {
+    match raw {
+      0 => Some(Self::None),
+      1 => Some(Self::ScramSha256),
+      2 => Some(Self::MysqlNative),
+      3 => Some(Self::CachingSha2),
+      4 => Some(Self::Ed25519),
+      5 => Some(Self::OracleVerifier),
+      6 => Some(Self::ValkeySha256),
+      _ => None,
+    }
+  }
+}
+
 /// Credential verifier attached to one tenant-scoped role or ACL user.
 ///
 /// The raw secret bytes are never printed by [`fmt::Debug`].
@@ -34,11 +57,11 @@ pub enum AuthCredential {
   /// PostgreSQL `SCRAM-SHA-256` verifier bytes.
   ScramSha256(Vec<u8>),
   /// MySQL / MariaDB `mysql_native_password` 20-byte hash.
-  MysqlNative(Vec<u8>),
+  MysqlNative([u8; 20]),
   /// MySQL / MariaDB `caching_sha2_password` verifier bytes.
   CachingSha2(Vec<u8>),
   /// MariaDB Ed25519 32-byte public key.
-  Ed25519(Vec<u8>),
+  Ed25519([u8; 32]),
   /// Oracle TNS verifier payload.
   OracleVerifier(Vec<u8>),
   /// Valkey ACL 32-byte SHA-256 digest.
@@ -78,19 +101,24 @@ impl AuthCredential {
     }
   }
 
+  /// Borrows the raw credential material regardless of the verifier kind.
+  #[inline]
+  #[must_use]
+  pub fn as_bytes(&self) -> &[u8] {
+    match self {
+      Self::None => &[],
+      Self::ScramSha256(v) | Self::CachingSha2(v) | Self::OracleVerifier(v) => v,
+      Self::MysqlNative(arr) => arr,
+      Self::Ed25519(arr) => arr,
+      Self::ValkeySha256(arr) => arr,
+    }
+  }
+
   /// Byte length of the wrapped credential material.
   #[inline]
   #[must_use]
-  pub const fn byte_len(&self) -> usize {
-    match self {
-      Self::None => 0,
-      Self::ScramSha256(v)
-      | Self::MysqlNative(v)
-      | Self::CachingSha2(v)
-      | Self::Ed25519(v)
-      | Self::OracleVerifier(v) => v.len(),
-      Self::ValkeySha256(arr) => arr.len(),
-    }
+  pub fn byte_len(&self) -> usize {
+    self.as_bytes().len()
   }
 }
 

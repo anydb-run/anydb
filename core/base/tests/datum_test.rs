@@ -267,3 +267,36 @@ fn interval_display_covers_each_field_and_sign() {
     assert_eq!(interval.to_string(), expected);
   }
 }
+
+#[test]
+fn interval_display_splits_years_and_marks_later_positive_components() {
+  let case_li = [
+    (
+      PgInterval {
+        month: 12,
+        day: 0,
+        micro: 0,
+      },
+      "1 year",
+    ),
+    (
+      PgInterval {
+        month: 14,
+        day: 0,
+        micro: 0,
+      },
+      "1 year 2 mons",
+    ),
+    (
+      PgInterval {
+        month: -12,
+        day: 1,
+        micro: 3_600_000_000,
+      },
+      "-1 year +1 day +01:00:00",
+    ),
+  ];
+  for (interval, expected) in case_li {
+    assert_eq!(interval.to_string(), expected);
+  }
+}

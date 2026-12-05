@@ -97,10 +97,17 @@ impl SelVec {
   pub fn count(&self, row_len: usize) -> usize {
     match self {
       Self::All => row_len,
-      Self::Bitmap(bitmap) => bitmap
-        .iter()
-        .take_while(|&row| (row as usize) < row_len)
-        .count(),
+      // `rank` sums container popcounts, so a sparse selection costs
+      // O(containers) instead of O(selected rows).
+      Self::Bitmap(bitmap) => {
+        if row_len == 0 {
+          0
+        } else if row_len > u32::MAX as usize {
+          bitmap.len() as usize
+        } else {
+          bitmap.rank((row_len - 1) as u32) as usize
+        }
+      }
       Self::Mask(mask) => {
         let word_len = row_len / WORD_BIT;
         let tail = row_len % WORD_BIT;
@@ -174,6 +181,7 @@ impl Iterator for SelIter<'_> {
 pub struct ColumnChunk {
   kind: SqlType,
   width: usize,
+  row_len: usize,
   buf: Vec<u8>,
   null_map: Vec<u64>,
 }
@@ -190,6 +198,7 @@ impl ColumnChunk {
     Ok(Self {
       kind,
       width,
+      row_len: 0,
       buf: Vec::new(),
       null_map: Vec::new(),
     })
@@ -209,20 +218,32 @@ impl ColumnChunk {
 
   /// Number of stored rows.
   #[inline]
-  pub fn row_len(&self) -> usize {
-    self.buf.len() / self.width
+  pub const fn row_len(&self) -> usize {
+    self.row_len
   }
 
   /// Whether no row is stored.
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.buf.is_empty()
+    self.row_len == 0
   }
 
-  /// Contiguous bytes of every stored row.
+  /// Contiguous native-endian bytes of every stored row.
   #[inline]
   pub fn as_slice(&self) -> &[u8] {
     &self.buf
+  }
+
+  /// Null bitmap words for bulk lane loads.
+  #[inline]
+  pub fn null_map(&self) -> &[u64] {
+    &self.null_map
+  }
+
+  /// Whether any row is null.
+  #[inline]
+  pub fn has_null(&self) -> bool {
+    !self.null_map.is_empty()
   }
 
   /// Whether `row` is null.
@@ -246,6 +267,7 @@ impl ColumnChunk {
       return Err(Error::Batch("column width mismatch"));
     }
     self.buf.extend_from_slice(raw);
+    self.row_len += 1;
     Ok(())
   }
 
@@ -261,17 +283,19 @@ impl ColumnChunk {
   /// Appends one value, encoding SQL `NULL` as a set null bit.
   pub fn push_datum(&mut self, datum: Datum<'_>) -> Result<()> {
     if datum.is_null() {
-      let row = self.row_len();
-      self.buf.resize(self.buf.len() + self.width, 0);
-      self.set_null(row);
+      self.set_null(self.row_len);
+      self
+        .buf
+        .extend_from_slice(&[0_u8; MAX_FIXED_WIDTH][..self.width]);
+      self.row_len += 1;
       return Ok(());
     }
-    let start = self.buf.len();
-    self.buf.resize(start + self.width, 0);
-    if let Err(err) = encode_fixed(self.kind, datum, &mut self.buf[start..]) {
-      self.buf.truncate(start);
-      return Err(err);
-    }
+    // Encode into a stack scratch first so a rejected datum never leaves a
+    // half-written slot.
+    let mut scratch = [0_u8; MAX_FIXED_WIDTH];
+    encode_fixed(self.kind, datum, &mut scratch[..self.width])?;
+    self.buf.extend_from_slice(&scratch[..self.width]);
+    self.row_len += 1;
     Ok(())
   }
 
@@ -291,6 +315,7 @@ impl ColumnChunk {
   pub fn clear(&mut self) {
     self.buf.clear();
     self.null_map.clear();
+    self.row_len = 0;
   }
 
   /// Sets the null bit for `row`, growing the bitmap if needed.
@@ -405,21 +430,21 @@ impl BatchChunk {
 fn encode_fixed(kind: SqlType, datum: Datum<'_>, out: &mut [u8]) -> Result<()> {
   match (kind, datum) {
     (SqlType::Bool, Datum::Bool(value)) => out[0] = u8::from(value),
-    (SqlType::Int1, Datum::Int1(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Uint1, Datum::Uint1(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Int2, Datum::Int2(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Uint2, Datum::Uint2(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Int4, Datum::Int4(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Uint4, Datum::Uint4(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Int8, Datum::Int8(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Uint8, Datum::Uint8(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Int128, Datum::Int128(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Uint128, Datum::Uint128(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Float4, Datum::Float4(value)) => out.copy_from_slice(&value.to_be_bytes()),
-    (SqlType::Float8, Datum::Float8(value)) => out.copy_from_slice(&value.to_be_bytes()),
+    (SqlType::Int1, Datum::Int1(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Uint1, Datum::Uint1(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Int2, Datum::Int2(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Uint2, Datum::Uint2(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Int4, Datum::Int4(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Uint4, Datum::Uint4(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Int8, Datum::Int8(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Uint8, Datum::Uint8(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Int128, Datum::Int128(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Uint128, Datum::Uint128(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Float4, Datum::Float4(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Float8, Datum::Float8(value)) => out.copy_from_slice(&value.to_ne_bytes()),
     (SqlType::Uuid, Datum::Uuid(value)) => out.copy_from_slice(value.as_bytes()),
     (SqlType::Timestamp, Datum::Timestamp(value)) => {
-      out.copy_from_slice(&value.as_microsecond().to_be_bytes());
+      out.copy_from_slice(&value.as_microsecond().to_ne_bytes());
     }
     _ => return Err(Error::DatumType),
   }
@@ -433,21 +458,21 @@ fn decode_fixed<'a>(kind: SqlType, raw: &'a [u8]) -> Result<Datum<'a>> {
       let field = narrow::<1>(raw)?;
       Datum::Bool(field[0] != 0)
     }
-    SqlType::Int1 => Datum::Int1(i8::from_be_bytes(narrow(raw)?)),
-    SqlType::Uint1 => Datum::Uint1(u8::from_be_bytes(narrow(raw)?)),
-    SqlType::Int2 => Datum::Int2(i16::from_be_bytes(narrow(raw)?)),
-    SqlType::Uint2 => Datum::Uint2(u16::from_be_bytes(narrow(raw)?)),
-    SqlType::Int4 => Datum::Int4(i32::from_be_bytes(narrow(raw)?)),
-    SqlType::Uint4 => Datum::Uint4(u32::from_be_bytes(narrow(raw)?)),
-    SqlType::Int8 => Datum::Int8(i64::from_be_bytes(narrow(raw)?)),
-    SqlType::Uint8 => Datum::Uint8(u64::from_be_bytes(narrow(raw)?)),
-    SqlType::Int128 => Datum::Int128(i128::from_be_bytes(narrow(raw)?)),
-    SqlType::Uint128 => Datum::Uint128(u128::from_be_bytes(narrow(raw)?)),
-    SqlType::Float4 => Datum::Float4(f32::from_be_bytes(narrow(raw)?)),
-    SqlType::Float8 => Datum::Float8(f64::from_be_bytes(narrow(raw)?)),
+    SqlType::Int1 => Datum::Int1(i8::from_ne_bytes(narrow(raw)?)),
+    SqlType::Uint1 => Datum::Uint1(u8::from_ne_bytes(narrow(raw)?)),
+    SqlType::Int2 => Datum::Int2(i16::from_ne_bytes(narrow(raw)?)),
+    SqlType::Uint2 => Datum::Uint2(u16::from_ne_bytes(narrow(raw)?)),
+    SqlType::Int4 => Datum::Int4(i32::from_ne_bytes(narrow(raw)?)),
+    SqlType::Uint4 => Datum::Uint4(u32::from_ne_bytes(narrow(raw)?)),
+    SqlType::Int8 => Datum::Int8(i64::from_ne_bytes(narrow(raw)?)),
+    SqlType::Uint8 => Datum::Uint8(u64::from_ne_bytes(narrow(raw)?)),
+    SqlType::Int128 => Datum::Int128(i128::from_ne_bytes(narrow(raw)?)),
+    SqlType::Uint128 => Datum::Uint128(u128::from_ne_bytes(narrow(raw)?)),
+    SqlType::Float4 => Datum::Float4(f32::from_ne_bytes(narrow(raw)?)),
+    SqlType::Float8 => Datum::Float8(f64::from_ne_bytes(narrow(raw)?)),
     SqlType::Uuid => Datum::Uuid(Uuid::from_slice(raw).map_err(|_| Error::DatumType)?),
     SqlType::Timestamp => Datum::Timestamp(
-      Timestamp::from_microsecond(i64::from_be_bytes(narrow(raw)?))
+      Timestamp::from_microsecond(i64::from_ne_bytes(narrow(raw)?))
         .map_err(|_| Error::DatumType)?,
     ),
     _ => return Err(Error::DatumType),

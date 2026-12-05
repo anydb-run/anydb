@@ -35,3 +35,17 @@ fn conflict_is_retryable() {
   assert!(Error::Conflict.is_retryable());
   assert!(!Error::Permission.is_retryable());
 }
+
+#[test]
+fn text_and_parameter_errors_use_standard_sqlstates() {
+  assert_eq!(Error::InvalidText("array").sqlstate(), "22P02");
+  assert_eq!(Error::InvalidParameter("jsonb").sqlstate(), "22023");
+  assert_eq!(
+    Error::InvalidText("array").to_string(),
+    "invalid input syntax: array"
+  );
+  assert_eq!(
+    Error::InvalidParameter("key").to_string(),
+    "invalid parameter value: key"
+  );
+}

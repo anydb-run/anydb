@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 hipstr = "0.8.2"
 ihash = "0.2.5"
+itoa = "1.0.19"
 lexf = "0.1.0"
 mcut = "0.1.1"
 smallvec = "1.16.6"
