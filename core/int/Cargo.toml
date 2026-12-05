@@ -1,6 +1,6 @@
 [package]
 name = "anydb_int"
-description = "Checked fixed-width integer core shared by the anydb engine and the PostgreSQL extension"
+description = "Checked fixed-width integer arithmetic, decimal text and binary codecs for anydb"
 keywords = ["integer", "no-std", "checked-arithmetic"]
 categories = ["no-std", "data-structures"]
 version.workspace = true

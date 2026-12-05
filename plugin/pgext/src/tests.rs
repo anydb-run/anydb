@@ -6,9 +6,10 @@ use std::{
   process::id,
 };
 
+use anydb_int::{Int128, Uint8, Uint128};
 use pgrx::prelude::*;
 
-use crate::vector::MAX_DIM;
+use crate::{op::HashFold as _, vector::MAX_DIM};
 
 fn text_of(sql: &str) -> String {
   Spi::get_one::<String>(sql)
@@ -212,6 +213,16 @@ fn btree_and_hash_index() {
     ),
     "1"
   );
+}
+
+#[pg_test]
+fn hash_fold_matches_pg_integer_hash() {
+  assert_eq!(Uint8::new(0x12).hash_fold(), 0x12);
+  assert_eq!(Uint128::new((1_u128 << 32) | 1).hash_fold(), 0);
+  // `hashint8(-1)` is `0xFFFF_FFFF`; the sign-aware fold must agree.
+  assert_eq!(Int128::new(-1).hash_fold(), 0xFFFF_FFFF);
+  // `hashint8(-(1 << 40))` XORs the low word with the inverted high word.
+  assert_eq!(Int128::new(-(1_i128 << 40)).hash_fold(), 0x0000_00FF);
 }
 
 #[pg_test]
