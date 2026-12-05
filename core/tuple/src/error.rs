@@ -80,13 +80,13 @@ pub enum Error {
   #[error("invalid memcomparable padding marker {0:#04x}")]
   KeyPadding(u8),
 
+  /// A datum carries [`crate::KeyDatum::Min`] before the last position.
+  #[error("KeyDatum::Min must be the last datum of a composite key")]
+  MinNotLast,
+
   /// A logical key is too short for the requested field.
   #[error("logical key is too short while decoding {0}")]
   ShortKey(&'static str),
-
-  /// A logical key does not start with the expected TiKV table prefix.
-  #[error("invalid logical key prefix for {0}")]
-  KeyPrefix(&'static str),
 
   /// A vector payload length is not a multiple of four bytes.
   #[error("vector byte length {0} is not a multiple of 4")]
@@ -125,7 +125,7 @@ impl From<Error> for anydb_base::Error {
       Error::InvalidColumnId(_) | Error::ColumnIdTooLarge(..) => {
         Base::Codec("invalid row column id")
       }
-      Error::ShortKey(_) | Error::KeyPrefix(_) => Base::KeyRange("logical key"),
+      Error::ShortKey(_) => Base::KeyRange("logical key"),
       Error::UnexpectedEof(_) | Error::InvalidTag(_) | Error::InvalidLength { .. } => {
         Base::Codec("tuple codec")
       }
@@ -135,7 +135,7 @@ impl From<Error> for anydb_base::Error {
       Error::ChecksumLength(_) | Error::ChecksumHeader(_) | Error::ChecksumMismatch { .. } => {
         Base::Codec("row v2 checksum")
       }
-      Error::VarInt | Error::Decimal | Error::Json | Error::KeyPadding(_) => {
+      Error::VarInt | Error::Decimal | Error::Json | Error::KeyPadding(_) | Error::MinNotLast => {
         Base::Codec("datum codec")
       }
     }

@@ -140,6 +140,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
     EvalEnv {
       host: self.sys_host.as_deref(),
       policy: dialect_policy::<D>(),
+      effect: self.sys_host.as_ref().and_then(|host| host.effect()),
     }
   }
 

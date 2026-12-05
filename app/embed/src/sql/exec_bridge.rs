@@ -22,7 +22,7 @@ use anydb_exec::{
   TableScanExec, TiKvDagExec, ValuesExec, dialect_policy, eval_expr, eval_expr_env,
   eval_plugin_srf,
 };
-use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
+use anydb_expr::{BinaryOp, ColumnHint, EvalEffect, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
 use anydb_fts::fts::{
   TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsquery, websearch_to_tsquery,
 };
@@ -95,6 +95,8 @@ pub(crate) struct BridgeCtx<'a> {
   pub abort: &'a hio_sync::AbortToken,
   pub backend_pid: i32,
   pub usage_snapshot: UsageSnapshot,
+  /// Session collector for deferred `pg_notify` and `pg_sleep` effects.
+  pub effect: Rc<RefCell<EvalEffect>>,
 }
 
 impl BridgeCtx<'_> {
@@ -220,8 +222,9 @@ pub(crate) async fn execute_query_plan_rc(
       pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
     };
     let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, sys_host.clone())?;
-    let mut exec_ctx =
-      ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget).with_abort(ctx.abort.clone());
+    let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
+      .with_abort(ctx.abort.clone())
+      .with_effect(Rc::clone(&ctx.effect));
     if let Some(host) = sys_host {
       exec_ctx = exec_ctx.with_sys_host(host);
     }
@@ -917,7 +920,8 @@ fn build_sys_host_with_pl(
   let plugin_reg = build_plugin_reg_for_query(ctx.engine, pl_host_cell);
   let mut host = SysEvalHost::new(PgSysViewProvider::new(ctx.sys_context(now_sec()), source))
     .with_plugin_reg(plugin_reg)
-    .with_guc_cb(guc_cb);
+    .with_guc_cb(guc_cb)
+    .with_effect(Rc::clone(&ctx.effect));
   if let Some(cb) = spi_cb {
     host = host.with_spi_cb(cb);
   }
@@ -1407,6 +1411,7 @@ fn make_leaf_fn(
         let env = EvalEnv {
           host: sys_host.as_deref(),
           policy: dialect_policy::<PgDialect>(),
+          effect: sys_host.as_ref().and_then(|host| host.effect()),
         };
         let mut eval_arg_li = Vec::with_capacity(arg_li.len());
         for expr in arg_li {
@@ -1883,6 +1888,7 @@ fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
     let env = EvalEnv {
       host: cfg.sys_host.as_deref(),
       policy: dialect_policy::<PgDialect>(),
+      effect: cfg.sys_host.as_ref().and_then(|host| host.effect()),
     };
     extract_sys_attrelid(&plan_ref, cfg.scan_id, cfg.scan.filter, &eval_slot, env)
   } else {

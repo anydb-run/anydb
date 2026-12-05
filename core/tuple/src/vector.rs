@@ -7,7 +7,10 @@
 
 use core::slice;
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  key_codec::TupleBuf,
+};
 
 /// Width of one `f32` element.
 const F32_LEN: usize = 4;
@@ -35,14 +38,13 @@ impl<'a> VectorFloat32Ref<'a> {
     if !raw.len().is_multiple_of(F32_LEN) {
       return Err(Error::VectorLength(raw.len()));
     }
-    let vector = Self { raw };
-    for index in 0..vector.dim() {
-      let value = vector.index(index);
-      if !value.is_finite() {
+    let (chunk_li, _) = raw.as_chunks::<F32_LEN>();
+    for (index, chunk) in chunk_li.iter().enumerate() {
+      if !f32::from_le_bytes(*chunk).is_finite() {
         return Err(Error::VectorNotFinite(index));
       }
     }
-    Ok(vector)
+    Ok(Self { raw })
   }
 
   /// Borrows a native `f32` slice without copying.
@@ -99,22 +101,17 @@ impl<'a> VectorFloat32Ref<'a> {
     DIM_LEN + self.raw.len()
   }
 
-  /// Reads element `index`.
+  /// Little-endian element chunks, with no bounds checks in the kernels.
   #[inline]
-  fn index(&self, index: usize) -> f32 {
-    let start = index * F32_LEN;
-    f32::from_le_bytes([
-      self.raw[start],
-      self.raw[start + 1],
-      self.raw[start + 2],
-      self.raw[start + 3],
-    ])
+  fn chunk_li(&self) -> &'a [[u8; F32_LEN]] {
+    self.raw.as_chunks::<F32_LEN>().0
   }
 
   /// Reads a vector from `data`, consuming its wire payload.
   ///
   /// An empty input maps to [`Self::EMPTY`], matching TiKV's legacy empty
-  /// vector representation.
+  /// vector representation. The cursor advances only after the payload has
+  /// been fully validated.
   pub fn decode(data: &mut &'a [u8]) -> Result<Self> {
     if data.is_empty() {
       return Ok(Self::EMPTY);
@@ -130,12 +127,14 @@ impl<'a> VectorFloat32Ref<'a> {
     let raw = data
       .get(DIM_LEN..end)
       .ok_or(Error::UnexpectedEof("vector payload"))?;
+    let vector = Self::new(raw)?;
     *data = &data[end..];
-    Self::new(raw)
+    Ok(vector)
   }
 
   /// Writes the wire payload: `u32_le(dim)` followed by the elements.
-  pub fn encode(&self, out: &mut Vec<u8>) {
+  pub fn encode<B: TupleBuf>(&self, out: &mut B) {
+    out.reserve(self.encoded_len());
     out.extend_from_slice(&(self.dim() as u32).to_le_bytes());
     out.extend_from_slice(self.raw);
   }
@@ -156,8 +155,8 @@ impl<'a> VectorFloat32Ref<'a> {
   pub fn l1_distance(&self, other: Self) -> Result<f64> {
     self.check_dim(other)?;
     let mut distance = 0.0_f32;
-    for index in 0..self.dim() {
-      distance += (self.index(index) - other.index(index)).abs();
+    for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
+      distance += (f32::from_le_bytes(*left) - f32::from_le_bytes(*right)).abs();
     }
     Ok(distance as f64)
   }
@@ -166,8 +165,8 @@ impl<'a> VectorFloat32Ref<'a> {
   pub fn l2_squared_distance(&self, other: Self) -> Result<f64> {
     self.check_dim(other)?;
     let mut distance = 0.0_f32;
-    for index in 0..self.dim() {
-      let diff = self.index(index) - other.index(index);
+    for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
+      let diff = f32::from_le_bytes(*left) - f32::from_le_bytes(*right);
       distance += diff * diff;
     }
     Ok(distance as f64)
@@ -182,8 +181,8 @@ impl<'a> VectorFloat32Ref<'a> {
   pub fn inner_product(&self, other: Self) -> Result<f64> {
     self.check_dim(other)?;
     let mut product = 0.0_f32;
-    for index in 0..self.dim() {
-      product += self.index(index) * other.index(index);
+    for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
+      product += f32::from_le_bytes(*left) * f32::from_le_bytes(*right);
     }
     Ok(product as f64)
   }
@@ -202,9 +201,9 @@ impl<'a> VectorFloat32Ref<'a> {
     let mut product = 0.0_f32;
     let mut norm_left = 0.0_f32;
     let mut norm_right = 0.0_f32;
-    for index in 0..self.dim() {
-      let left = self.index(index);
-      let right = other.index(index);
+    for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
+      let left = f32::from_le_bytes(*left);
+      let right = f32::from_le_bytes(*right);
       product += left * right;
       norm_left += left * left;
       norm_right += right * right;
@@ -219,8 +218,8 @@ impl<'a> VectorFloat32Ref<'a> {
   /// L2 norm, accumulated in `f64` to match pgvector and TiKV.
   pub fn l2_norm(&self) -> f64 {
     let mut norm = 0.0_f64;
-    for index in 0..self.dim() {
-      let value = self.index(index) as f64;
+    for chunk in self.chunk_li() {
+      let value = f64::from(f32::from_le_bytes(*chunk));
       norm += value * value;
     }
     norm.sqrt()
@@ -237,14 +236,25 @@ impl VectorFloat32 {
 
   /// Validates and encodes a native `f32` slice in little-endian order.
   pub fn from_f32(value: &[f32]) -> Result<Self> {
-    let mut raw = Vec::with_capacity(value.len() * F32_LEN);
-    for element in value {
-      if !element.is_finite() {
-        return Err(Error::VectorNotFinite(raw.len() / F32_LEN));
-      }
-      raw.extend_from_slice(&element.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+      Ok(VectorFloat32Ref::from_f32(value)?.to_owned())
     }
-    Ok(Self { raw })
+    #[cfg(not(target_endian = "little"))]
+    {
+      // Validate before allocating so a bad element cannot leak a half-built
+      // buffer.
+      for (index, element) in value.iter().enumerate() {
+        if !element.is_finite() {
+          return Err(Error::VectorNotFinite(index));
+        }
+      }
+      let mut raw = Vec::with_capacity(value.len() * F32_LEN);
+      for element in value {
+        raw.extend_from_slice(&element.to_le_bytes());
+      }
+      Ok(Self { raw })
+    }
   }
 
   /// Borrows the payload.
@@ -271,7 +281,7 @@ impl VectorFloat32 {
   }
 
   /// Writes the wire payload.
-  pub fn encode(&self, out: &mut Vec<u8>) {
+  pub fn encode<B: TupleBuf>(&self, out: &mut B) {
     self.as_ref().encode(out);
   }
 }

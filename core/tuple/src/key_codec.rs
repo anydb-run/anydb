@@ -4,15 +4,73 @@
 //! carries the API v2 keyspace prefix: the single prefix choke point is
 //! `kv/tikv`, which reuses [`anydb_base::KeyPrefix`].
 
-use core::iter::repeat_n;
-
 use anydb_base::{KeyBound, KeyRange};
 use smallvec::SmallVec;
 
-use crate::error::{Error, Result};
+use crate::{
+  datum_codec::UINT_TAG,
+  error::{Error, Result},
+};
 
 /// Stack buffer for one relative logical key.
 pub type KeyBuf = SmallVec<[u8; 64]>;
+
+/// Append-only byte sink shared by every tuple encoder.
+///
+/// The trait lets the same encoder write into a heap `Vec<u8>` or a stack
+/// `SmallVec`, so hot index-key paths never allocate an intermediate buffer.
+pub trait TupleBuf {
+  /// Ensures room for at least `additional` more bytes.
+  fn reserve(&mut self, additional: usize);
+
+  /// Appends one byte.
+  fn push(&mut self, byte: u8);
+
+  /// Appends a byte slice.
+  fn extend_from_slice(&mut self, raw: &[u8]);
+}
+
+impl TupleBuf for Vec<u8> {
+  #[inline]
+  fn reserve(&mut self, additional: usize) {
+    Vec::reserve(self, additional);
+  }
+
+  #[inline]
+  fn push(&mut self, byte: u8) {
+    Vec::push(self, byte);
+  }
+
+  #[inline]
+  fn extend_from_slice(&mut self, raw: &[u8]) {
+    Vec::extend_from_slice(self, raw);
+  }
+}
+
+macro_rules! impl_tuple_buf_small {
+  ($($n:literal),*) => {
+    $(
+      impl TupleBuf for SmallVec<[u8; $n]> {
+        #[inline]
+        fn reserve(&mut self, additional: usize) {
+          SmallVec::reserve(self, additional);
+        }
+
+        #[inline]
+        fn push(&mut self, byte: u8) {
+          SmallVec::push(self, byte);
+        }
+
+        #[inline]
+        fn extend_from_slice(&mut self, raw: &[u8]) {
+          SmallVec::extend_from_slice(self, raw);
+        }
+      }
+    )*
+  };
+}
+
+impl_tuple_buf_small!(8, 12, 16, 24, 32, 36, 64, 96, 128, 256, 512);
 
 /// TiKV table marker byte.
 pub const TABLE_PREFIX: u8 = b't';
@@ -41,16 +99,16 @@ pub const INDEX_COMMON_HANDLE_FLAG: u8 = 127;
 /// value only needs to stay below `MAX_OLD_ENCODED_VALUE_LEN`.
 pub const NON_UNIQUE_INDEX_VALUE: [u8; 1] = [0x01];
 
-/// TiKV comparable datum tag for `u64`, used by the Mode A scope prefix.
-pub const SCOPE_UINT_TAG: u8 = 0x04;
-/// Tag immediately above [`SCOPE_UINT_TAG`], used as the exclusive upper bound
-/// when the scope identifier is `u64::MAX`.
-pub const SCOPE_UPPER_TAG: u8 = 0x05;
+/// Tag immediately above the comparable `u64` tag, used as the exclusive upper
+/// bound when the scope identifier is `u64::MAX`.
+const SCOPE_UPPER_TAG: u8 = 0x05;
 
 /// Bytes per memcomparable group.
-pub const ENC_GROUP_SIZE: usize = 8;
+const ENC_GROUP_SIZE: usize = 8;
 /// Marker stored after a full memcomparable group.
-pub const ENC_MARKER: u8 = 0xFF;
+const ENC_MARKER: u8 = 0xFF;
+/// Width of one memcomparable group including its marker.
+const ENC_GROUP_LEN: usize = ENC_GROUP_SIZE + 1;
 
 /// Encodes a signed integer in TiKV comparable form: the sign bit is flipped
 /// and the result is big-endian.
@@ -152,7 +210,7 @@ pub fn encode_common_handle_index_value(handle: &[u8]) -> Result<KeyBuf> {
 #[inline]
 pub fn encode_scope_datum(scope_id: u64) -> [u8; 1 + ID_LEN] {
   let mut out = [0_u8; 1 + ID_LEN];
-  out[0] = SCOPE_UINT_TAG;
+  out[0] = UINT_TAG;
   out[1..].copy_from_slice(&scope_id.to_be_bytes());
   out
 }
@@ -207,23 +265,17 @@ pub fn scope_index_range(table_id: i64, index_id: i64, scope_id: u64) -> KeyRang
 ///
 /// This is TiKV `encode_bytes(.., false)`: eight-byte groups, zero padding and
 /// a marker byte `0xFF - pad`.
-pub fn encode_memcmp(raw: &[u8], out: &mut Vec<u8>) {
-  let len = raw.len();
-  let mut index = 0;
-  while index <= len {
-    let remain = len - index;
-    let pad;
-    if remain > ENC_GROUP_SIZE {
-      out.extend_from_slice(&raw[index..index + ENC_GROUP_SIZE]);
-      pad = 0;
-    } else {
-      pad = ENC_GROUP_SIZE - remain;
-      out.extend_from_slice(&raw[index..]);
-      out.extend(repeat_n(0_u8, pad));
-    }
-    out.push(ENC_MARKER - pad as u8);
-    index += ENC_GROUP_SIZE;
+pub fn encode_memcmp<B: TupleBuf>(raw: &[u8], out: &mut B) {
+  out.reserve((raw.len() / ENC_GROUP_SIZE + 1) * ENC_GROUP_LEN);
+  let (chunk_li, tail) = raw.as_chunks::<ENC_GROUP_SIZE>();
+  for chunk in chunk_li {
+    out.extend_from_slice(chunk);
+    out.push(ENC_MARKER);
   }
+  let pad = ENC_GROUP_SIZE - tail.len();
+  out.extend_from_slice(tail);
+  out.extend_from_slice(&[0_u8; ENC_GROUP_SIZE][..pad]);
+  out.push(ENC_MARKER - pad as u8);
 }
 
 /// Length of the first memcomparable value in `raw`, including its markers.
@@ -238,26 +290,24 @@ pub fn encoded_memcmp_len(raw: &[u8]) -> usize {
     if raw[index] != ENC_MARKER {
       return index + 1;
     }
-    index += ENC_GROUP_SIZE + 1;
+    index += ENC_GROUP_LEN;
   }
 }
 
-/// Decodes one ascending memcomparable value, returning it and the number of
-/// bytes consumed.
-pub fn decode_memcmp(raw: &[u8]) -> Result<(Vec<u8>, usize)> {
-  let mut out = Vec::with_capacity(raw.len() / (ENC_GROUP_SIZE + 1) * ENC_GROUP_SIZE);
+/// Validated length of the first memcomparable value in `raw`.
+///
+/// Unlike [`encoded_memcmp_len`], a truncated frame or a malformed marker is
+/// reported instead of being silently accepted.
+pub(crate) fn checked_memcmp_len(raw: &[u8]) -> Result<usize> {
   let mut offset = 0;
   loop {
-    let end = offset + ENC_GROUP_SIZE + 1;
-    let chunk = raw
+    let end = offset + ENC_GROUP_LEN;
+    let group = raw
       .get(offset..end)
       .ok_or(Error::UnexpectedEof("memcomparable bytes"))?;
-    let (&marker, body) = chunk
-      .split_last()
-      .ok_or(Error::UnexpectedEof("memcomparable bytes"))?;
+    let marker = group[ENC_GROUP_SIZE];
     let pad = (ENC_MARKER - marker) as usize;
     if pad == 0 {
-      out.extend_from_slice(body);
       offset = end;
       continue;
     }
@@ -265,10 +315,49 @@ pub fn decode_memcmp(raw: &[u8]) -> Result<(Vec<u8>, usize)> {
       return Err(Error::KeyPadding(marker));
     }
     let keep = ENC_GROUP_SIZE - pad;
-    out.extend_from_slice(&body[..keep]);
-    if body[keep..].iter().any(|byte| *byte != 0) {
+    if group[keep..ENC_GROUP_SIZE].iter().any(|byte| *byte != 0) {
       return Err(Error::KeyPadding(marker));
     }
-    return Ok((out, end));
+    return Ok(end);
   }
+}
+
+/// Decodes one ascending memcomparable value, returning it and the number of
+/// bytes consumed.
+pub fn decode_memcmp(raw: &[u8]) -> Result<(Vec<u8>, usize)> {
+  // First pass: scan only the marker bytes to learn the exact decoded length,
+  // so a short value inside a large block never reserves the whole block.
+  let mut offset = 0;
+  let (exact_len, total) = loop {
+    let end = offset + ENC_GROUP_LEN;
+    let group = raw
+      .get(offset..end)
+      .ok_or(Error::UnexpectedEof("memcomparable bytes"))?;
+    let marker = group[ENC_GROUP_SIZE];
+    let pad = (ENC_MARKER - marker) as usize;
+    if pad == 0 {
+      offset = end;
+      continue;
+    }
+    if pad > ENC_GROUP_SIZE {
+      return Err(Error::KeyPadding(marker));
+    }
+    let keep = ENC_GROUP_SIZE - pad;
+    if group[keep..ENC_GROUP_SIZE].iter().any(|byte| *byte != 0) {
+      return Err(Error::KeyPadding(marker));
+    }
+    break (offset + keep, end);
+  };
+
+  let mut out = Vec::with_capacity(exact_len);
+  let last = total - ENC_GROUP_LEN;
+  let mut pos = 0;
+  while pos < last {
+    out.extend_from_slice(&raw[pos..pos + ENC_GROUP_SIZE]);
+    pos += ENC_GROUP_LEN;
+  }
+  let marker = raw[total - 1];
+  let keep = ENC_GROUP_SIZE - (ENC_MARKER - marker) as usize;
+  out.extend_from_slice(&raw[last..last + keep]);
+  Ok((out, total))
 }

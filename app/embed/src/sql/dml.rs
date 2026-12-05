@@ -376,6 +376,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     let env = EvalEnv {
       host: sys_host,
       policy: dialect_policy::<PgDialect>(),
+      effect: sys_host.and_then(|host| host.effect()),
     };
     for chunk in expr_li.chunks(width) {
       let mut row = Vec::with_capacity(chunk.len());
@@ -1203,6 +1204,7 @@ async fn lock_and_refresh_dml_row(
     let eval_env = EvalEnv {
       host: sys_host,
       policy: dialect_policy::<PgDialect>(),
+      effect: sys_host.and_then(|host| host.effect()),
     };
     if !predicate_holds_env(plan_ref, filter, &fresh_eval, slot, eval_env).map_err(exec_diag)? {
       return Ok(None);
@@ -1353,6 +1355,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       let eval_env = EvalEnv {
         host: sys_host,
         policy: dialect_policy::<PgDialect>(),
+        effect: sys_host.and_then(|host| host.effect()),
       };
       if let Some(filter) = update.filter
         && !predicate_holds_env(plan_ref, filter, &eval_row, slot, eval_env).map_err(exec_diag)?
@@ -1687,6 +1690,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
       let eval_env = EvalEnv {
         host: sys_host,
         policy: dialect_policy::<PgDialect>(),
+        effect: sys_host.and_then(|host| host.effect()),
       };
       if let Some(filter) = delete.filter
         && !predicate_holds_env(plan_ref, filter, &eval_row, slot, eval_env).map_err(exec_diag)?
@@ -2815,6 +2819,7 @@ fn returning_row(args: ReturningRowArgs<'_>) -> PgResult<DataRow> {
   let eval_env = EvalEnv {
     host: sys_host,
     policy: dialect_policy::<PgDialect>(),
+    effect: sys_host.and_then(|host| host.effect()),
   };
   let mut out = Vec::with_capacity(expr_li.len());
   for expr in expr_li {

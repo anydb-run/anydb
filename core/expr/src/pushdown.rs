@@ -6,9 +6,10 @@
 //! pushed only when its semantics are provably equivalent, or when a guard
 //! proves the local layer will refine the result.
 
-use core::ops::BitOr;
+use core::{iter::repeat_n, ops::BitOr};
 
 use anydb_base::SqlType;
+use smallvec::SmallVec;
 
 use crate::{
   func::FuncId,
@@ -207,6 +208,9 @@ impl TiKvPushdownPolicy {
   }
 }
 
+/// Inline capacity of the pushdown traversal tables.
+const MEMO_INLINE_CNT: usize = 64;
+
 /// A scalar operator family recognized by the classifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarOp {
@@ -309,8 +313,8 @@ pub fn is_tikv_pushable(
   if !root.is_valid(node_len) {
     return TiKvPushdownPolicy::LocalOnly;
   }
-  let mut memo = vec![None; node_len];
-  let mut state = vec![Visit::New; node_len];
+  let mut memo: SmallVec<[Option<NodeInfo>; MEMO_INLINE_CNT]> = repeat_n(None, node_len).collect();
+  let mut state: SmallVec<[Visit; MEMO_INLINE_CNT]> = repeat_n(Visit::New, node_len).collect();
   let mut stack: Vec<(ExprId, bool)> = Vec::new();
   stack.push((root, false));
   while let Some((id, expanded)) = stack.pop() {
@@ -455,20 +459,20 @@ fn evaluate(
     ExprNode::Binary { op, left, right } => {
       binary_info(*op, child_info(memo, *left), child_info(memo, *right))
     }
-    ExprNode::And(left, right) => predicate_info(
-      child_info(memo, *left)
-        .policy
-        .merge(child_info(memo, *right).policy),
-    ),
-    ExprNode::Or(left, right) => predicate_info(
-      child_info(memo, *left)
-        .policy
-        .merge(child_info(memo, *right).policy),
-    ),
+    ExprNode::And(left, right) => logic_info(child_info(memo, *left), child_info(memo, *right)),
+    ExprNode::Or(left, right) => logic_info(child_info(memo, *left), child_info(memo, *right)),
     ExprNode::Not(arg) => {
       let child = child_info(memo, *arg);
-
-      predicate_info(child.policy)
+      if bool_operand(child.kind) {
+        predicate_info(child.policy)
+      } else {
+        NodeInfo {
+          policy: TiKvPushdownPolicy::LocalOnly,
+          kind: Some(SqlType::Bool),
+          collation: CollationHint::C,
+          numeric_prec: None,
+        }
+      }
     }
     ExprNode::IsDistinct { left, right, .. } => {
       let left = child_info(memo, *left);
@@ -485,8 +489,17 @@ fn evaluate(
         return NodeInfo::LOCAL;
       }
       let mut policy = TiKvPushdownPolicy::ExactPushable;
-      for id in arg_li {
+      for (index, id) in arg_li.iter().enumerate() {
         let child = child_info(memo, *id);
+        // Every WHEN arm must be boolean; TiKV has no implicit coercion.
+        if index % 2 == 0 && !bool_operand(child.kind) {
+          return NodeInfo {
+            policy: TiKvPushdownPolicy::LocalOnly,
+            kind: None,
+            collation: CollationHint::C,
+            numeric_prec: None,
+          };
+        }
         policy = policy.merge(child.policy);
       }
       let mut kind = None;
@@ -496,13 +509,13 @@ fn evaluate(
         let then = child_info(memo, pair[1]);
         kind = merge_kind(kind, then.kind);
         collation = merge_collation(collation, then.collation);
-        numeric_prec = min_precision(numeric_prec, then.numeric_prec);
+        numeric_prec = max_precision(numeric_prec, then.numeric_prec);
       }
       let fallback = child_info(memo, *default);
       policy = policy.merge(fallback.policy);
       kind = merge_kind(kind, fallback.kind);
       collation = merge_collation(collation, fallback.collation);
-      numeric_prec = min_precision(numeric_prec, fallback.numeric_prec);
+      numeric_prec = max_precision(numeric_prec, fallback.numeric_prec);
       if !kind.is_none_or(scalar_supported) {
         policy = TiKvPushdownPolicy::LocalOnly;
       } else if is_float(kind) {
@@ -533,7 +546,7 @@ fn evaluate(
         policy = policy.merge(child.policy);
         kind = merge_kind(kind, child.kind);
         collation = merge_collation(collation, child.collation);
-        numeric_prec = min_precision(numeric_prec, child.numeric_prec);
+        numeric_prec = max_precision(numeric_prec, child.numeric_prec);
       }
       if !kind.is_none_or(scalar_supported) {
         policy = TiKvPushdownPolicy::LocalOnly;
@@ -590,7 +603,7 @@ fn evaluate(
           let child = child_info(memo, *expr_id);
           policy = policy.merge(child.policy);
           collation = merge_collation(collation, child.collation);
-          numeric_prec = min_precision(numeric_prec, child.numeric_prec);
+          numeric_prec = max_precision(numeric_prec, child.numeric_prec);
           vector_arg &= child.kind == Some(SqlType::Vector);
         }
       }
@@ -635,17 +648,68 @@ fn column_info(hint: Option<ColumnHint>) -> NodeInfo {
   let Some(hint) = hint else {
     return NodeInfo::LOCAL;
   };
-  let policy =
-    if hint.kind == SqlType::Numeric && !matches!(hint.numeric_prec, Some(prec) if prec <= 38) {
-      TiKvPushdownPolicy::LocalOnly
-    } else {
-      TiKvPushdownPolicy::ExactPushable
-    };
+  let supported = column_supported(hint.kind)
+    && (hint.kind != SqlType::Numeric || matches!(hint.numeric_prec, Some(prec) if prec <= 38));
+  let policy = if supported {
+    TiKvPushdownPolicy::ExactPushable
+  } else {
+    TiKvPushdownPolicy::LocalOnly
+  };
   NodeInfo {
     policy,
     kind: Some(hint.kind),
     collation: hint.collation,
     numeric_prec: hint.numeric_prec,
+  }
+}
+
+/// Whether a column type has a native TiKV coprocessor representation.
+fn column_supported(kind: SqlType) -> bool {
+  matches!(
+    kind,
+    SqlType::Bool
+      | SqlType::Int1
+      | SqlType::Uint1
+      | SqlType::Int2
+      | SqlType::Uint2
+      | SqlType::Int4
+      | SqlType::Uint4
+      | SqlType::Int8
+      | SqlType::Uint8
+      | SqlType::Float4
+      | SqlType::Float8
+      | SqlType::Numeric
+      | SqlType::Text
+      | SqlType::Varchar
+      | SqlType::Char
+      | SqlType::Name
+      | SqlType::Bytea
+      | SqlType::Uuid
+      | SqlType::Date
+      | SqlType::Time
+      | SqlType::Timestamp
+      | SqlType::TimestampTz
+      | SqlType::Vector
+  )
+}
+
+/// Whether an operand can feed a three-valued logical operator.
+#[inline]
+fn bool_operand(kind: Option<SqlType>) -> bool {
+  matches!(kind, None | Some(SqlType::Bool))
+}
+
+/// Facts for a three-valued logical operator.
+fn logic_info(left: NodeInfo, right: NodeInfo) -> NodeInfo {
+  if bool_operand(left.kind) && bool_operand(right.kind) {
+    predicate_info(left.policy.merge(right.policy))
+  } else {
+    NodeInfo {
+      policy: TiKvPushdownPolicy::LocalOnly,
+      kind: Some(SqlType::Bool),
+      collation: CollationHint::C,
+      numeric_prec: None,
+    }
   }
 }
 
@@ -668,12 +732,22 @@ fn unary_info(op: UnaryOp, child: NodeInfo) -> NodeInfo {
     numeric_prec: child.numeric_prec,
   };
   match op {
-    UnaryOp::Not
-    | UnaryOp::IsNull
-    | UnaryOp::IsNotNull
-    | UnaryOp::IsTrue
-    | UnaryOp::IsFalse
-    | UnaryOp::IsUnknown => {
+    UnaryOp::IsNull | UnaryOp::IsNotNull | UnaryOp::IsUnknown => {
+      // TiKV stores floats as `NotNan<f64>`, which turns a NaN into SQL NULL,
+      // so `float_col IS NULL` needs the finite guard too.
+      if is_float(child.kind) {
+        info.policy = info.policy.merge(TiKvPushdownPolicy::GuardPushable(
+          PushdownGuard::NON_NAN_FLOAT,
+        ));
+      }
+      info.kind = Some(SqlType::Bool);
+      info.collation = CollationHint::C;
+      info.numeric_prec = None;
+    }
+    UnaryOp::Not | UnaryOp::IsTrue | UnaryOp::IsFalse => {
+      if !bool_operand(child.kind) {
+        info.policy = TiKvPushdownPolicy::LocalOnly;
+      }
       info.kind = Some(SqlType::Bool);
       info.collation = CollationHint::C;
       info.numeric_prec = None;
@@ -692,7 +766,8 @@ fn unary_info(op: UnaryOp, child: NodeInfo) -> NodeInfo {
       }
     }
     UnaryOp::BitNot => {
-      if !is_integer(child.kind) {
+      // TiKV applies MySQL unsigned semantics to a signed complement.
+      if !is_unsigned_integer(child.kind) {
         info.policy = TiKvPushdownPolicy::LocalOnly;
       }
     }
@@ -708,7 +783,7 @@ fn binary_info(op: BinaryOp, left: NodeInfo, right: NodeInfo) -> NodeInfo {
       policy: base,
       kind: Some(op.result_kind(left.kind, right.kind)),
       collation: merge_collation(left.collation, right.collation),
-      numeric_prec: min_precision(left.numeric_prec, right.numeric_prec),
+      numeric_prec: max_precision(left.numeric_prec, right.numeric_prec),
     };
   }
   let collation = merge_collation(left.collation, right.collation);
@@ -742,22 +817,27 @@ fn binary_info(op: BinaryOp, left: NodeInfo, right: NodeInfo) -> NodeInfo {
       (policy, Some(SqlType::Text), None)
     }
     BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
-      let policy = if is_integer(left.kind) && is_integer(right.kind) {
+      // TiKV converts both sides to `u64`; signed operands therefore disagree.
+      let policy = if is_unsigned_integer(left.kind) && is_unsigned_integer(right.kind) {
         base
       } else {
         TiKvPushdownPolicy::LocalOnly
       };
       (policy, Some(op.result_kind(left.kind, right.kind)), None)
     }
-    BinaryOp::Shl | BinaryOp::Shr => {
-      let policy = if is_integer(left.kind) && is_integer(right.kind) {
-        guard(base, PushdownGuard::SAFE_INTEGER_ARITH)
-      } else {
-        TiKvPushdownPolicy::LocalOnly
-      };
-      (policy, Some(op.result_kind(left.kind, right.kind)), None)
-    }
+    // MySQL shifts truncate and shift unsigned, unlike PostgreSQL's
+    // width-preserving, sign-extending shifts.
+    BinaryOp::Shl | BinaryOp::Shr => (
+      TiKvPushdownPolicy::LocalOnly,
+      Some(op.result_kind(left.kind, right.kind)),
+      None,
+    ),
     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => arithmetic_info(op, base, left, right),
+    BinaryOp::Mod if is_float(left.kind) || is_float(right.kind) => (
+      TiKvPushdownPolicy::LocalOnly,
+      Some(op.result_kind(left.kind, right.kind)),
+      None,
+    ),
     BinaryOp::Div | BinaryOp::Mod => {
       let policy = if is_float(left.kind) || is_float(right.kind) {
         guard(
@@ -974,6 +1054,7 @@ const COMPARE_BOOL: u8 = 3;
 const COMPARE_BYTEA: u8 = 4;
 const COMPARE_UUID: u8 = 5;
 const COMPARE_TEMPORAL: u8 = 6;
+const COMPARE_TIME: u8 = 7;
 
 /// Class of a type for comparison compatibility, or `None` when TiKV cannot
 /// compare it exactly.
@@ -985,9 +1066,8 @@ fn comparison_class(kind: Option<SqlType>) -> Option<u8> {
     Some(SqlType::Bool) => Some(COMPARE_BOOL),
     Some(SqlType::Bytea) => Some(COMPARE_BYTEA),
     Some(SqlType::Uuid) => Some(COMPARE_UUID),
-    Some(SqlType::Date | SqlType::Time | SqlType::Timestamp | SqlType::TimestampTz) => {
-      Some(COMPARE_TEMPORAL)
-    }
+    Some(SqlType::Time) => Some(COMPARE_TIME),
+    Some(SqlType::Date | SqlType::Timestamp | SqlType::TimestampTz) => Some(COMPARE_TEMPORAL),
     _ => None,
   }
 }
@@ -1020,9 +1100,16 @@ fn is_integer(kind: Option<SqlType>) -> bool {
         | SqlType::Uint4
         | SqlType::Int8
         | SqlType::Uint8
-        | SqlType::Int128
-        | SqlType::Uint128
     )
+  )
+}
+
+/// Whether a type is an unsigned integer of at most 64 bits.
+#[inline]
+fn is_unsigned_integer(kind: Option<SqlType>) -> bool {
+  matches!(
+    kind,
+    Some(SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8)
   )
 }
 
@@ -1075,11 +1162,11 @@ fn merge_collation(left: CollationHint, right: CollationHint) -> CollationHint {
   }
 }
 
-/// Keeps the smallest known precision; unknown wins.
+/// Keeps the largest known precision; unknown wins.
 #[inline]
-fn min_precision(left: Option<u16>, right: Option<u16>) -> Option<u16> {
+fn max_precision(left: Option<u16>, right: Option<u16>) -> Option<u16> {
   match (left, right) {
-    (Some(left), Some(right)) => Some(left.min(right)),
+    (Some(left), Some(right)) => Some(left.max(right)),
     _ => None,
   }
 }

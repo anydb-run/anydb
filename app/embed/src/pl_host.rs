@@ -841,6 +841,7 @@ impl PlSessionHost {
         let env = EvalEnv {
           host: Some(host.as_ref()),
           policy: dialect_policy::<anydb_sql_dialect::PgDialect>(),
+          effect: host.effect(),
         };
         return eval_expr_with_env(plan, expr, row, slot, &mut scratch, env)
           .map_err(|err| PlError::raise("22000", err.to_string()));
@@ -975,6 +976,19 @@ impl PlSessionHost {
   }
 
   fn eval_ext_scalar(&mut self, fname: &str, arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
+    // Dialect system functions are emitted as extension nodes by the binder;
+    // they are evaluated by the session host rather than the routine catalog.
+    if anydb_pg_binder::is_sys_func_name(fname) {
+      let host = self.sys_host.as_ref().ok_or_else(|| {
+        PlError::raise(
+          "42883",
+          format!("function \"{fname}\" requires session context"),
+        )
+      })?;
+      return host
+        .eval_builtin(fname, arg_li)
+        .map_err(|err| PlError::raise("22000", err.to_string()));
+    }
     if let Some(routine) = self
       .catalog
       .sql_func_li

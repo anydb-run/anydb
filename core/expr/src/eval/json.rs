@@ -55,7 +55,7 @@ fn call_binary<'a>(
       };
       let mut out = Vec::new();
       val.write_root_bin(&mut out);
-      Ok(Datum::Jsonb(ctx.alloc_bytes(&out)))
+      Ok(Datum::Jsonb(ctx.alloc_raw(&out)))
     }
     FuncId::JsonbGetText => {
       let key = as_text(second(arg_li)?)?;
@@ -70,18 +70,16 @@ fn call_binary<'a>(
       Ok(Datum::Text(ctx.alloc_text(text)))
     }
     FuncId::JsonbPathGet => {
-      let path = as_text(second(arg_li)?)?;
-      let seg_li = split_json_path(path);
+      let seg_li = path_segment_li(second(arg_li)?)?;
       let Some(val) = jb.navigate_path(&seg_li) else {
         return Ok(Datum::Null);
       };
       let mut out = Vec::new();
       val.write_root_bin(&mut out);
-      Ok(Datum::Jsonb(ctx.alloc_bytes(&out)))
+      Ok(Datum::Jsonb(ctx.alloc_raw(&out)))
     }
     FuncId::JsonbPathGetText => {
-      let path = as_text(second(arg_li)?)?;
-      let seg_li = split_json_path(path);
+      let seg_li = path_segment_li(second(arg_li)?)?;
       let Some(val) = jb.navigate_path(&seg_li) else {
         return Ok(Datum::Null);
       };
@@ -116,9 +114,12 @@ fn call_binary<'a>(
     }
     FuncId::JsonbTypeof => Ok(Datum::Text(jb.kind().pg_typeof())),
     FuncId::JsonbArrayLength => {
-      let len = jb
-        .array_len()
-        .unwrap_or(0)
+      let Some(len) = jb.array_len() else {
+        return Err(Error::InvalidArgument(
+          "cannot get array length of a non-array",
+        ));
+      };
+      let len = len
         .try_into()
         .map_err(|_| Error::NumericOutOfRange("array length"))?;
       Ok(Datum::Int4(len))
@@ -127,15 +128,52 @@ fn call_binary<'a>(
   }
 }
 
+/// Splits a textual JSON path such as `{a,"b,c"}` into navigation segments.
+///
+/// Commas and braces inside a double-quoted key never terminate a segment.
 fn split_json_path(path: &str) -> Vec<&str> {
-  let trimmed = path.trim().trim_matches(|ch| ch == '{' || ch == '}').trim();
-  if trimmed.is_empty() {
+  let trimmed = path.trim();
+  let body = trimmed
+    .strip_prefix('{')
+    .and_then(|rest| rest.strip_suffix('}'))
+    .unwrap_or(trimmed);
+  let body = body.trim();
+  if body.is_empty() {
     return Vec::new();
   }
-  trimmed
-    .split(',')
-    .map(|part| part.trim().trim_matches('"'))
-    .collect()
+  let mut out = Vec::new();
+  let mut start = 0_usize;
+  let mut quoted = false;
+  let mut escaped = false;
+  for (index, byte) in body.bytes().enumerate() {
+    if escaped {
+      escaped = false;
+      continue;
+    }
+    match byte {
+      b'\\' if quoted => escaped = true,
+      b'"' => quoted = !quoted,
+      b',' if !quoted => {
+        push_path_segment(body, start, index, &mut out);
+        start = index + 1;
+      }
+      _ => {}
+    }
+  }
+  push_path_segment(body, start, body.len(), &mut out);
+  out
+}
+
+/// Trims and unquotes one path segment.
+fn push_path_segment<'a>(body: &'a str, start: usize, end: usize, out: &mut Vec<&'a str>) {
+  let segment = body[start..end].trim();
+  let segment = segment
+    .strip_prefix('"')
+    .and_then(|rest| rest.strip_suffix('"'))
+    .unwrap_or(segment);
+  if !segment.is_empty() {
+    out.push(segment);
+  }
 }
 
 fn call_text<'a>(
@@ -163,14 +201,16 @@ fn call_text<'a>(
     }
     FuncId::JsonbPathGet => {
       let value = parse(lhs)?;
-      match navigate_path(&value, as_text(second(arg_li)?)?) {
+      let seg_li = path_segment_li(second(arg_li)?)?;
+      match navigate_path(&value, &seg_li) {
         Some(found) => Ok(Datum::Text(ctx.alloc_text(&to_json(found)?))),
         None => Ok(Datum::Null),
       }
     }
     FuncId::JsonbPathGetText => {
       let value = parse(lhs)?;
-      match navigate_path(&value, as_text(second(arg_li)?)?).and_then(scalar_text) {
+      let seg_li = path_segment_li(second(arg_li)?)?;
+      match navigate_path(&value, &seg_li).and_then(scalar_text) {
         Some(found) => Ok(Datum::Text(ctx.alloc_text(&found))),
         None => Ok(Datum::Null),
       }
@@ -190,9 +230,13 @@ fn call_text<'a>(
     }
     FuncId::JsonbArrayLength => {
       let value = parse(lhs)?;
-      let length = value
-        .as_array()
-        .map_or(0, |array| array.len())
+      let Some(array) = value.as_array() else {
+        return Err(Error::InvalidArgument(
+          "cannot get array length of a non-array",
+        ));
+      };
+      let length = array
+        .len()
         .try_into()
         .map_err(|_| Error::NumericOutOfRange("array length"))?;
       Ok(Datum::Int4(length))
@@ -247,14 +291,10 @@ fn navigate<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
   None
 }
 
-/// Navigates a comma-separated path.
-fn navigate_path<'v>(value: &'v Value, path: &str) -> Option<&'v Value> {
-  let path = path.trim().trim_matches(|ch| ch == '{' || ch == '}').trim();
-  if path.is_empty() {
-    return Some(value);
-  }
+/// Navigates one parsed path.
+fn navigate_path<'v>(value: &'v Value, seg_li: &[&str]) -> Option<&'v Value> {
   let mut current = value;
-  for segment in path.split(',').map(|part| part.trim().trim_matches('"')) {
+  for segment in seg_li {
     current = navigate(current, segment)?;
   }
   Some(current)
@@ -312,7 +352,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
   match id {
     FuncId::JsonbBuildArray => {
       let doc = jsonb_build_array(arg_li).map_err(|_| Error::Json("cannot build jsonb array"))?;
-      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
     }
     FuncId::JsonbBuildObject => {
       if arg_li.len() % 2 != 0 {
@@ -331,17 +371,17 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
       }
       let doc =
         jsonb_build_object(&pair_li).map_err(|_| Error::Json("cannot build jsonb object"))?;
-      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
     }
     FuncId::ToJsonb | FuncId::ToJson => {
       let value = first(arg_li)?;
       let doc = jsonb_from_datum(value).map_err(|_| Error::Json("cannot convert to jsonb"))?;
-      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
     }
     FuncId::JsonbStripNulls => {
-      let raw = jsonb_bytes(first(arg_li)?)?;
+      let raw = jsonb_raw(first(arg_li)?)?;
       let doc = jsonb_strip_nulls(raw).map_err(|_| Error::Json("cannot strip jsonb nulls"))?;
-      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
     }
     FuncId::JsonbSet | FuncId::JsonbInsert => {
       let target = first(arg_li)?;
@@ -353,8 +393,8 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
       if target.is_null() || path.is_null() || value.is_null() {
         return Ok(Datum::Null);
       }
-      let raw = jsonb_bytes(target)?;
-      let patch = jsonb_bytes(value)?;
+      let raw = jsonb_raw(target)?;
+      let patch = jsonb_raw(value)?;
       let path_li = path_segment_li(path)?;
       let flag = match arg_li.get(3).copied() {
         None => id == FuncId::JsonbSet,
@@ -378,13 +418,13 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
         | AnydbBaseError::InvalidParameter(msg) => Error::InvalidArgument(msg),
         _ => Error::Json("cannot mutate jsonb document"),
       })?;
-      Ok(Datum::Jsonb(ctx.alloc_bytes(doc.as_bytes())))
+      Ok(Datum::Jsonb(ctx.alloc_raw(doc.as_bytes())))
     }
     _ => Err(Error::InvalidArgument("not a jsonb constructor")),
   }
 }
 
-fn jsonb_bytes<'a>(datum: Datum<'a>) -> Result<&'a [u8]> {
+fn jsonb_raw<'a>(datum: Datum<'a>) -> Result<&'a [u8]> {
   match datum {
     Datum::Jsonb(raw) => Ok(raw),
     other => Err(Error::TypeMismatch {

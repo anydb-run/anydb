@@ -783,7 +783,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
     let call_id = plan
       .push_expr(
         ExprNode::FuncCall {
-          id: FuncId::PgAdvisoryLock,
+          id: FuncId::ExtFunc,
           arg_li: arg_range,
         },
         ExprTy {
@@ -792,6 +792,9 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
         },
       )
       .expect("call");
+    plan
+      .set_func_name(call_id, "pg_advisory_lock")
+      .expect("func name");
     let plan_rc = Rc::new(plan);
     let expr = ScalarExpr::Bound {
       plan: Rc::clone(&plan_rc),

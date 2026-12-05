@@ -9,6 +9,8 @@ use itoa::Buffer as ItoaBuffer;
 use memchr::memmem;
 use zmij::Buffer as ZmijBuffer;
 
+use crate::error::{Error, Result};
+
 /// A parsed `LIKE` pattern atom.
 enum Pat {
   /// `%`, zero or more characters.
@@ -29,20 +31,30 @@ fn char_at(text: &str, index: usize) -> Option<(char, usize)> {
 }
 
 /// Parses the next pattern atom, honouring the configured escape character.
-fn pat_step(pattern: &str, index: usize, escape: Option<char>) -> Option<(Pat, usize)> {
-  let (ch, next) = char_at(pattern, index)?;
-  match ch {
-    '%' => Some((Pat::Any, next)),
-    '_' => Some((Pat::One, next)),
-    _ if escape == Some(ch) => {
-      char_at(pattern, next).map(|(literal, after)| (Pat::Lit(literal), after))
-    }
-    _ => Some((Pat::Lit(ch), next)),
+///
+/// The escape test runs before the wildcard tests, so `ESCAPE '%'` and
+/// `ESCAPE '_'` keep their literal meaning. A dangling escape is an error.
+fn pat_step(pattern: &str, index: usize, escape: Option<char>) -> Result<Option<(Pat, usize)>> {
+  let Some((ch, next)) = char_at(pattern, index) else {
+    return Ok(None);
+  };
+  if escape == Some(ch) {
+    return match char_at(pattern, next) {
+      Some((literal, after)) => Ok(Some((Pat::Lit(literal), after))),
+      None => Err(Error::InvalidArgument(
+        "LIKE pattern must not end with escape character",
+      )),
+    };
   }
+  Ok(Some(match ch {
+    '%' => (Pat::Any, next),
+    '_' => (Pat::One, next),
+    _ => (Pat::Lit(ch), next),
+  }))
 }
 
 /// Matches `text` against a SQL `LIKE` pattern with `\` as the escape char.
-pub(crate) fn like_match(text: &str, pattern: &str) -> bool {
+pub(crate) fn like_match(text: &str, pattern: &str) -> Result<bool> {
   like_match_with(text, pattern, Some('\\'))
 }
 
@@ -78,16 +90,16 @@ pub(crate) fn similar_to_regex(pattern: &str) -> String {
 }
 
 /// Matches `text` against a SQL `LIKE` pattern with an explicit escape char.
-pub(crate) fn like_match_with(text: &str, pattern: &str, escape: Option<char>) -> bool {
+pub(crate) fn like_match_with(text: &str, pattern: &str, escape: Option<char>) -> Result<bool> {
   // Fast path: a pattern without wildcards is plain equality.
   if !pattern.contains(['%', '_']) && escape.is_none_or(|ch| !pattern.contains(ch)) {
-    return text == pattern;
+    return Ok(text == pattern);
   }
   let mut text_index = 0;
   let mut pat_index = 0;
   let mut star: Option<(usize, usize)> = None;
   while text_index < text.len() {
-    let step = pat_step(pattern, pat_index, escape);
+    let step = pat_step(pattern, pat_index, escape)?;
     match step {
       Some((Pat::Any, next)) => {
         star = Some((next, text_index));
@@ -116,31 +128,44 @@ pub(crate) fn like_match_with(text: &str, pattern: &str, escape: Option<char>) -
       None => {}
     }
     let Some((star_pat, star_text)) = star else {
-      return false;
+      return Ok(false);
     };
     let Some((_, after)) = char_at(text, star_text) else {
-      return false;
+      return Ok(false);
     };
     star = Some((star_pat, after));
     text_index = after;
     pat_index = star_pat;
   }
   loop {
-    match pat_step(pattern, pat_index, escape) {
+    match pat_step(pattern, pat_index, escape)? {
       Some((Pat::Any, next)) => pat_index = next,
-      Some(_) => return false,
-      None => return true,
+      Some(_) => return Ok(false),
+      None => return Ok(true),
     }
   }
 }
 
 /// Case-insensitive `LIKE`; both sides are case folded first.
-pub(crate) fn like_match_insensitive(text: &str, pattern: &str) -> bool {
+pub(crate) fn like_match_insensitive(text: &str, pattern: &str) -> Result<bool> {
   like_match_with(&casefold(text), &casefold(pattern), Some('\\'))
 }
 
 /// Case-insensitive `LIKE` with an explicit escape char.
-pub(crate) fn like_match_insensitive_with(text: &str, pattern: &str, escape: Option<char>) -> bool {
+pub(crate) fn like_match_insensitive_with(
+  text: &str,
+  pattern: &str,
+  escape: Option<char>,
+) -> Result<bool> {
+  // The escape character is folded as well, so `ESCAPE 'A'` survives folding.
+  let escape = escape.map(|ch| {
+    let folded = casefold(&ch.to_string());
+    let mut char_it = folded.chars();
+    match (char_it.next(), char_it.next()) {
+      (Some(folded), None) => folded,
+      _ => ch,
+    }
+  });
   like_match_with(&casefold(text), &casefold(pattern), escape)
 }
 
@@ -213,33 +238,30 @@ pub(crate) fn replace_all(text: &str, from: &str, to: &str) -> String {
   out
 }
 
-/// SQL `split_part`; `field` is one-based and negative values are rejected.
-pub(crate) fn split_part(text: &str, delim: &str, field: i64) -> Option<String> {
-  if field < 1 {
+/// SQL `split_part`; `field` is one-based and a negative value counts from the
+/// right (PostgreSQL 14+). Field zero yields `None`.
+pub(crate) fn split_part<'a>(text: &'a str, delim: &str, field: i64) -> Option<&'a str> {
+  if field == 0 {
     return None;
   }
-  let target = usize::try_from(field - 1).ok()?;
   if delim.is_empty() {
-    return Some(if target == 0 {
-      text.to_owned()
-    } else {
-      String::new()
-    });
+    return Some(if field == 1 || field == -1 { text } else { "" });
   }
-  let mut begin = 0;
-  let mut index = 0;
-  for hit in memmem::find_iter(text.as_bytes(), delim.as_bytes()) {
-    if index == target {
-      return Some(text[begin..hit].to_owned());
-    }
-    begin = hit + delim.len();
-    index += 1;
-  }
-  Some(if index == target {
-    text[begin..].to_owned()
+  if field > 0 {
+    Some(
+      text
+        .split(delim)
+        .nth(usize::try_from(field - 1).ok()?)
+        .unwrap_or(""),
+    )
   } else {
-    String::new()
-  })
+    Some(
+      text
+        .rsplit(delim)
+        .nth(usize::try_from(field.unsigned_abs() - 1).ok()?)
+        .unwrap_or(""),
+    )
+  }
 }
 
 /// Encodes bytes as PostgreSQL `bytea` hex output.

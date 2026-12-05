@@ -1,0 +1,273 @@
+//! One slice of the scalar operator kernel.
+
+use core::str::FromStr;
+
+use anydb_base::{Datum, PgInterval};
+use jiff::{
+  Span, Timestamp,
+  civil::{Date as CivilDate, DateTime as CivilDateTime, Time as CivilTime},
+  tz::TimeZone,
+};
+
+use super::*;
+use crate::{
+  error::{Error, Result},
+  ir::BinaryOp,
+};
+
+/// PostgreSQL calendar arithmetic.
+///
+/// Returns `None` when the operand pair is not a temporal overload, letting
+/// the numeric path report the usual type error.
+pub(crate) fn temporal_arithmetic(
+  op: BinaryOp,
+  left: Datum<'_>,
+  right: Datum<'_>,
+) -> Result<Option<Datum<'static>>> {
+  let add = op == BinaryOp::Add;
+  let sub = op == BinaryOp::Sub;
+  let sign = if add { 1_i128 } else { -1_i128 };
+  let value = match (left, right) {
+    (Datum::Date(left), Datum::Date(right)) if sub => {
+      let days = left
+        .checked_sub(right)
+        .ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      Datum::Int4(days)
+    }
+    (Datum::Time(left), Datum::Time(right)) if sub => Datum::Interval(PgInterval {
+      month: 0,
+      day: 0,
+      micro: left
+        .checked_sub(right)
+        .ok_or_else(|| Error::NumericOutOfRange("time"))?,
+    }),
+    (Datum::Date(days), other) if (add || sub) && is_integer(other) => {
+      let delta = integer_value(other).ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      Datum::Date(narrow_days(i128::from(days) + sign * delta)?)
+    }
+    (other, Datum::Date(days)) if add && is_integer(other) => {
+      let delta = integer_value(other).ok_or_else(|| Error::NumericOutOfRange("date"))?;
+      Datum::Date(narrow_days(i128::from(days) + delta)?)
+    }
+    (Datum::Timestamp(left), Datum::Timestamp(right)) if sub => interval_diff(&left, &right)?,
+    (Datum::Timestamp(left), Datum::Date(right)) if sub => {
+      let right = date_to_timestamp(right)?;
+      interval_diff(&left, &right)?
+    }
+    (Datum::Date(left), Datum::Timestamp(right)) if sub => {
+      let left = date_to_timestamp(left)?;
+      interval_diff(&left, &right)?
+    }
+    (Datum::Date(days), Datum::Interval(interval)) if add || sub => {
+      Datum::Timestamp(interval_shift(date_to_timestamp(days)?, &interval, sign)?)
+    }
+    (Datum::Interval(interval), Datum::Date(days)) if add => {
+      Datum::Timestamp(interval_shift(date_to_timestamp(days)?, &interval, 1)?)
+    }
+    (Datum::Timestamp(stamp), Datum::Interval(interval)) if add || sub => {
+      Datum::Timestamp(interval_shift(stamp, &interval, sign)?)
+    }
+    (Datum::Interval(interval), Datum::Timestamp(stamp)) if add => {
+      Datum::Timestamp(interval_shift(stamp, &interval, 1)?)
+    }
+    (Datum::Time(micros), Datum::Interval(interval)) if add || sub => {
+      Datum::Time(time_shift(micros, &interval, sign)?)
+    }
+    (Datum::Interval(interval), Datum::Time(micros)) if add => {
+      Datum::Time(time_shift(micros, &interval, 1)?)
+    }
+    (Datum::Interval(left), Datum::Interval(right)) if add || sub => {
+      Datum::Interval(interval_combine(&left, &right, sign)?)
+    }
+    _ => return Ok(None),
+  };
+  Ok(Some(value))
+}
+
+/// Shifts a `time` value by an interval, wrapping inside one day.
+pub(crate) fn time_shift(micros: i64, interval: &PgInterval, sign: i128) -> Result<i64> {
+  let delta = i128::from(interval.micro) + i128::from(interval.day) * i128::from(MICROS_PER_DAY);
+  let total = i128::from(micros) + sign * delta;
+  i64::try_from(total.rem_euclid(i128::from(MICROS_PER_DAY)))
+    .map_err(|_| Error::NumericOutOfRange("time"))
+}
+
+/// Narrows a day count to `i32`.
+pub(crate) fn narrow_days(value: i128) -> Result<i32> {
+  i32::try_from(value).map_err(|_| Error::NumericOutOfRange("date"))
+}
+
+/// Adds or subtracts a calendar interval in UTC.
+pub(crate) fn interval_shift(
+  stamp: Timestamp,
+  interval: &PgInterval,
+  sign: i128,
+) -> Result<Timestamp> {
+  let span = Span::new()
+    .months(i64::from(scaled_i32(interval.month, sign)?))
+    .days(i64::from(scaled_i32(interval.day, sign)?))
+    .microseconds(scaled_i64(interval.micro, sign)?);
+  Ok(
+    stamp
+      .to_zoned_datetime(TimeZone::UTC)
+      .checked_add(span)?
+      .timestamp(),
+  )
+}
+
+/// Converts days since the Unix epoch into a UTC midnight `Timestamp`.
+pub(crate) fn date_to_timestamp(days: i32) -> Result<jiff::Timestamp> {
+  let micros = i64::from(days)
+    .checked_mul(MICROS_PER_DAY)
+    .ok_or(Error::NumericOutOfRange("timestamp"))?;
+  timestamp_from_micros(micros)
+}
+
+/// Builds a timestamp from microseconds, mapping failures to a range error.
+pub(crate) fn timestamp_from_micros(micros: i64) -> Result<jiff::Timestamp> {
+  Timestamp::from_microsecond(micros).map_err(|_| Error::NumericOutOfRange("timestamp"))
+}
+
+/// Casts to `date` (days since the Unix epoch, matching PostgreSQL wire/storage conventions).
+pub(crate) fn cast_to_date(value: Datum<'_>) -> Result<Datum<'static>> {
+  match value {
+    Datum::Date(days) => Ok(Datum::Date(days)),
+    other => {
+      let stamp = cast_to_timestamp(other)?;
+      let days = stamp.as_microsecond().div_euclid(MICROS_PER_DAY);
+      let days = i32::try_from(days).map_err(|_| Error::NumericOutOfRange("date"))?;
+      Ok(Datum::Date(days))
+    }
+  }
+}
+
+/// Casts to `time` (microseconds since midnight).
+pub(crate) fn cast_to_time(value: Datum<'_>) -> Result<Datum<'static>> {
+  if let Datum::Time(micros) = value {
+    return Ok(Datum::Time(micros));
+  }
+  if let Datum::TimeTz(micros, _) = value {
+    return Ok(Datum::Time(micros));
+  }
+  if let Datum::Text(raw) = value
+    && let Ok(parsed) = CivilTime::from_str(raw.trim())
+  {
+    let micros = i64::from(parsed.hour()) * 3_600_000_000
+      + i64::from(parsed.minute()) * 60_000_000
+      + i64::from(parsed.second()) * 1_000_000
+      + i64::from(parsed.subsec_nanosecond() / 1_000);
+    return Ok(Datum::Time(micros));
+  }
+  let stamp = cast_to_timestamp(value)?;
+  Ok(Datum::Time(
+    stamp.as_microsecond().rem_euclid(MICROS_PER_DAY),
+  ))
+}
+
+/// Casts to `timetz`, defaulting the offset of a timestamp to UTC.
+pub(crate) fn cast_to_time_tz(value: Datum<'_>) -> Result<Datum<'static>> {
+  match value {
+    Datum::TimeTz(micro, offset) => Ok(Datum::TimeTz(micro, offset)),
+    Datum::Time(micro) => Ok(Datum::TimeTz(micro, 0)),
+    Datum::Timestamp(stamp) => Ok(Datum::TimeTz(
+      stamp.as_microsecond().rem_euclid(MICROS_PER_DAY),
+      0,
+    )),
+    Datum::Text(raw) => parse_timetz_text(raw)
+      .map(|(micro, offset)| Datum::TimeTz(micro, offset))
+      .ok_or_else(|| Error::InvalidText {
+        ty: "time with time zone",
+        value: String::from(raw.trim()),
+      }),
+    other => Err(Error::TypeMismatch {
+      expected: "timetz",
+      actual: type_name(other),
+    }),
+  }
+}
+
+/// Parses `HH:MM[:SS[.ffffff]][+-]HH[:MM[:SS]]` into microseconds and offset.
+pub(crate) fn parse_timetz_text(raw: &str) -> Option<(i64, i32)> {
+  let text = raw.trim();
+  let split = text
+    .char_indices()
+    .skip(1)
+    .find(|(_, ch)| matches!(ch, '+' | '-'))
+    .map(|(index, _)| index);
+  let (time_text, zone_text) = match split {
+    Some(index) => (&text[..index], Some(&text[index..])),
+    None => (text, None),
+  };
+  let parsed = CivilTime::from_str(time_text.trim()).ok()?;
+  let micro = i64::from(parsed.hour()) * 3_600_000_000
+    + i64::from(parsed.minute()) * 60_000_000
+    + i64::from(parsed.second()) * 1_000_000
+    + i64::from(parsed.subsec_nanosecond() / 1_000);
+  let offset = match zone_text {
+    None => 0,
+    Some(zone) => {
+      let (sign, body) = if let Some(body) = zone.strip_prefix('-') {
+        (-1_i32, body)
+      } else {
+        (1_i32, zone.strip_prefix('+')?)
+      };
+      let mut part_li = body.split(':');
+      let hour: i32 = part_li.next()?.parse().ok()?;
+      let minute: i32 = part_li.next().map_or(Some(0), |part| part.parse().ok())?;
+      let second: i32 = part_li.next().map_or(Some(0), |part| part.parse().ok())?;
+      sign * (hour * 3_600 + minute * 60 + second)
+    }
+  };
+  Some((micro, offset))
+}
+
+/// Parses PostgreSQL date, timestamp and RFC 3339 text.
+pub(crate) fn parse_timestamp_text(raw: &str) -> Result<jiff::Timestamp> {
+  let trimmed = raw.trim();
+  if let Ok(stamp) = Timestamp::from_str(trimmed) {
+    return Ok(stamp);
+  }
+  let spaced = trimmed.split_once(' ').map(|(date, time)| {
+    let mut joined = String::with_capacity(trimmed.len());
+    joined.push_str(date);
+    joined.push('T');
+    joined.push_str(time);
+    joined
+  });
+  if let Some(spaced) = &spaced
+    && let Ok(stamp) = Timestamp::from_str(spaced)
+  {
+    return Ok(stamp);
+  }
+  if let Ok(datetime) = CivilDateTime::from_str(trimmed) {
+    return Ok(datetime.to_zoned_datetime(TimeZone::UTC)?.timestamp());
+  }
+  if let Some(spaced) = &spaced
+    && let Ok(datetime) = CivilDateTime::from_str(spaced)
+  {
+    return Ok(datetime.to_zoned_datetime(TimeZone::UTC)?.timestamp());
+  }
+  if let Ok(date) = CivilDate::from_str(trimmed) {
+    return Ok(date.to_zoned_datetime(TimeZone::UTC)?.timestamp());
+  }
+  Err(Error::NumericInvalid("invalid timestamp text"))
+}
+
+/// Casts to `timestamp`.
+pub(crate) fn cast_to_timestamp(value: Datum<'_>) -> Result<jiff::Timestamp> {
+  match value {
+    Datum::Timestamp(value) => Ok(value),
+    Datum::Date(days) => date_to_timestamp(days),
+    Datum::Text(raw) => parse_timestamp_text(raw),
+    Datum::Int8(micros) => timestamp_from_micros(micros),
+    Datum::Numeric(numeric) => {
+      let micros = i64::try_from(numeric_to_i128(numeric)?)
+        .map_err(|_| Error::NumericOutOfRange("timestamp"))?;
+      timestamp_from_micros(micros)
+    }
+    other => Err(Error::TypeMismatch {
+      expected: "timestamp",
+      actual: type_name(other),
+    }),
+  }
+}

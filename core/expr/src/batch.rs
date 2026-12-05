@@ -10,8 +10,9 @@ use smallvec::SmallVec;
 
 use crate::{
   error::{Error, Result},
-  eval::{EvalCtx, eval_row, type_name},
+  eval::{EvalCtx, EvalPolicy, MAX_FRAME, eval_row, type_name},
   ir::{BinaryOp, ExprId, ExprIr, ExprNode},
+  scratch::Scratch,
 };
 
 /// Bits in one selection word.
@@ -68,15 +69,19 @@ pub fn eval_batch<'a>(
   root: ExprId,
   batch: &mut BatchChunk,
   param_li: &[Datum<'a>],
+  policy: EvalPolicy,
 ) -> Result<SelVec> {
   let row_len = batch.row_len();
-  let active = selection_mask(batch.selection(), row_len);
   let mut mask = match try_simd_mask(ir, root, batch, param_li)? {
     Some(mask) => mask,
-    None => scalar_filter_mask(ir, root, batch, param_li)?,
+    None => scalar_filter_mask(ir, root, batch, param_li, policy)?,
   };
-  for (word, active_word) in mask.iter_mut().zip(&active) {
-    *word &= *active_word;
+  // `All` needs no materialized active mask.
+  if !batch.selection().is_all() {
+    let active = selection_mask(batch.selection(), row_len);
+    for (word, active_word) in mask.iter_mut().zip(&active) {
+      *word &= *active_word;
+    }
   }
   let selection = SelVec::from_mask(mask);
   batch.select(selection.clone());
@@ -89,9 +94,14 @@ pub fn eval_batch_project<'a>(
   root: ExprId,
   batch: &BatchChunk,
   param_li: &[Datum<'a>],
+  policy: EvalPolicy,
 ) -> Result<Vec<OwnedDatum>> {
   let row_len = batch.row_len();
-  if let Some(precomputed) = try_simd_project(ir, root, batch, param_li) {
+  // A filtered batch evaluates only the selected rows through the scalar path,
+  // so SIMD never touches a masked-out row.
+  if batch.selection().is_all()
+    && let Some(precomputed) = try_simd_project(ir, root, batch, param_li)
+  {
     let value_li = precomputed?;
     let mut out = Vec::with_capacity(batch.selection().count(row_len));
     for row in batch.selection().iter(row_len) {
@@ -104,18 +114,87 @@ pub fn eval_batch_project<'a>(
     }
     return Ok(out);
   }
+  let referenced = referenced_col_mask(ir, root, batch.col_len());
+  let width = referenced
+    .iter()
+    .rposition(|flag| *flag)
+    .map_or(0, |index| index + 1);
   let mut out = Vec::with_capacity(batch.selection().count(row_len));
-  let mut col_li: SmallVec<[Datum<'_>; 8]> = SmallVec::new();
+  let mut col_li: SmallVec<[Datum<'_>; 8]> = SmallVec::with_capacity(width);
+  let mut scratch = Scratch::default();
   for row in batch.selection().iter(row_len) {
     col_li.clear();
-    for col in 0..batch.col_len() {
-      col_li.push(batch.get(row, col)?);
+    for (col, used) in referenced.iter().take(width).enumerate() {
+      col_li.push(if *used {
+        batch.get(row, col)?
+      } else {
+        Datum::Null
+      });
     }
-    let ctx = EvalCtx::new(&col_li, param_li);
-    let value = eval_row(ir, root, &ctx)?;
-    out.push(value.into_owned());
+    let value = {
+      let ctx = EvalCtx::with_scratch(&col_li, param_li, &scratch).with_policy(policy);
+      eval_row(ir, root, &ctx)?.into_owned()
+    };
+    scratch.reset();
+    out.push(value);
   }
   Ok(out)
+}
+
+/// Marks the column slots referenced by the expression subtree.
+fn referenced_col_mask(ir: &ExprIr<'_>, root: ExprId, col_len: usize) -> Vec<bool> {
+  let mut used = vec![false; col_len];
+  let node_len = ir.node_li().len();
+  let mut seen = vec![false; node_len];
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    if !id.is_valid(node_len) || seen[id.index()] {
+      continue;
+    }
+    seen[id.index()] = true;
+    let Some(node) = ir.node(id) else {
+      continue;
+    };
+    walk_children(node, ir, |child| stack.push(child));
+    if let ExprNode::Column(slot) = node
+      && let Ok(slot) = usize::try_from(*slot)
+      && slot < col_len
+    {
+      used[slot] = true;
+    }
+  }
+  used
+}
+
+/// Visits every child id of one node.
+fn walk_children(node: &ExprNode, ir: &ExprIr<'_>, mut visit: impl FnMut(ExprId)) {
+  match node {
+    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => visit(*arg),
+    ExprNode::Binary { left, right, .. }
+    | ExprNode::And(left, right)
+    | ExprNode::Or(left, right)
+    | ExprNode::NullIf(left, right)
+    | ExprNode::IsDistinct { left, right, .. } => {
+      visit(*left);
+      visit(*right);
+    }
+    ExprNode::Case { when_li, default } => {
+      if let Some(arg_li) = ir.arg_slice(when_li.clone()) {
+        for id in arg_li {
+          visit(*id);
+        }
+      }
+      visit(*default);
+    }
+    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+      if let Some(arg_li) = ir.arg_slice(range.clone()) {
+        for id in arg_li {
+          visit(*id);
+        }
+      }
+    }
+    _ => {}
+  }
 }
 
 /// Tries a SIMD `int4 +/- constant` projection; `None` means fall back.
@@ -209,17 +288,32 @@ fn scalar_filter_mask<'a>(
   root: ExprId,
   batch: &BatchChunk,
   param_li: &[Datum<'a>],
+  policy: EvalPolicy,
 ) -> Result<Vec<u64>> {
   let row_len = batch.row_len();
   let mut mask = vec![0_u64; word_len(row_len)];
-  let mut col_li: SmallVec<[Datum<'_>; 8]> = SmallVec::new();
+  let referenced = referenced_col_mask(ir, root, batch.col_len());
+  let width = referenced
+    .iter()
+    .rposition(|flag| *flag)
+    .map_or(0, |index| index + 1);
+  let mut col_li: SmallVec<[Datum<'_>; 8]> = SmallVec::with_capacity(width);
+  let mut scratch = Scratch::default();
   for row in batch.selection().iter(row_len) {
     col_li.clear();
-    for col in 0..batch.col_len() {
-      col_li.push(batch.get(row, col)?);
+    for (col, used) in referenced.iter().take(width).enumerate() {
+      col_li.push(if *used {
+        batch.get(row, col)?
+      } else {
+        Datum::Null
+      });
     }
-    let ctx = EvalCtx::new(&col_li, param_li);
-    match eval_row(ir, root, &ctx)? {
+    let value = {
+      let ctx = EvalCtx::with_scratch(&col_li, param_li, &scratch).with_policy(policy);
+      eval_row(ir, root, &ctx)?.into_owned()
+    };
+    scratch.reset();
+    match value.as_datum() {
       Datum::Bool(true) => set_bit(&mut mask, row),
       Datum::Bool(false) | Datum::Null => {}
       other => {
@@ -234,12 +328,96 @@ fn scalar_filter_mask<'a>(
 }
 
 /// Tries the SIMD path; `None` means the shape is unsupported.
+///
+/// The shape is checked first without allocating, so an `AND`/`OR` whose right
+/// side cannot run in SIMD never pays for the left side.
 fn try_simd_mask<'a>(
   ir: &ExprIr<'_>,
   root: ExprId,
   batch: &BatchChunk,
   param_li: &[Datum<'a>],
 ) -> Result<Option<Vec<u64>>> {
+  if !simd_eligible(ir, root, batch, param_li, 0) {
+    return Ok(None);
+  }
+  simd_mask(ir, root, batch, param_li, 0)
+}
+
+/// Whether the whole subtree can run on the SIMD path.
+fn simd_eligible<'a>(
+  ir: &ExprIr<'_>,
+  root: ExprId,
+  batch: &BatchChunk,
+  param_li: &[Datum<'a>],
+  depth: usize,
+) -> bool {
+  if depth > MAX_FRAME {
+    return false;
+  }
+  let Some(node) = ir.node(root) else {
+    return false;
+  };
+  match node {
+    ExprNode::Binary { op, left, right } if is_comparison(*op) => {
+      let Some(left) = operand(ir, *left, batch, param_li) else {
+        return false;
+      };
+      let Some(right) = operand(ir, *right, batch, param_li) else {
+        return false;
+      };
+      simd_operands_ok(batch, &left, &right)
+    }
+    ExprNode::And(left, right) | ExprNode::Or(left, right) => {
+      simd_eligible(ir, *left, batch, param_li, depth + 1)
+        && simd_eligible(ir, *right, batch, param_li, depth + 1)
+    }
+    _ => false,
+  }
+}
+
+/// Whether two resolved operands have a SIMD comparator.
+fn simd_operands_ok(batch: &BatchChunk, left: &Operand<'_>, right: &Operand<'_>) -> bool {
+  match (left, right) {
+    (Operand::Column(left), Operand::Column(right)) => {
+      let Some(left) = batch.column(*left) else {
+        return false;
+      };
+      let Some(right) = batch.column(*right) else {
+        return false;
+      };
+      left.kind() == right.kind() && simd_kind(left.kind()).is_some()
+    }
+    (Operand::Column(slot), Operand::Value(value))
+    | (Operand::Value(value), Operand::Column(slot)) => {
+      let Some(column) = batch.column(*slot) else {
+        return false;
+      };
+      if simd_kind(column.kind()).is_none() {
+        return false;
+      }
+      if value.is_null() {
+        return true;
+      }
+      let Some(constant) = const_i64(*value) else {
+        return false;
+      };
+      column.kind() != SqlType::Int4 || i32::try_from(constant).is_ok()
+    }
+    (Operand::Value(_), Operand::Value(_)) => false,
+  }
+}
+
+/// Computes one SIMD mask, sharing buffers in place.
+fn simd_mask<'a>(
+  ir: &ExprIr<'_>,
+  root: ExprId,
+  batch: &BatchChunk,
+  param_li: &[Datum<'a>],
+  depth: usize,
+) -> Result<Option<Vec<u64>>> {
+  if depth > MAX_FRAME {
+    return Ok(None);
+  }
   let Some(node) = ir.node(root) else {
     return Ok(None);
   };
@@ -253,35 +431,22 @@ fn try_simd_mask<'a>(
       };
       simd_compare(batch, left, right, *op)
     }
-    ExprNode::And(left, right) => {
-      let Some(left) = try_simd_mask(ir, *left, batch, param_li)? else {
+    ExprNode::And(left, right) | ExprNode::Or(left, right) => {
+      let Some(mut left_mask) = simd_mask(ir, *left, batch, param_li, depth + 1)? else {
         return Ok(None);
       };
-      let Some(right) = try_simd_mask(ir, *right, batch, param_li)? else {
+      let Some(right_mask) = simd_mask(ir, *right, batch, param_li, depth + 1)? else {
         return Ok(None);
       };
-      Ok(Some(
-        left
-          .into_iter()
-          .zip(right)
-          .map(|(a, b)| a & b)
-          .collect::<Vec<_>>(),
-      ))
-    }
-    ExprNode::Or(left, right) => {
-      let Some(left) = try_simd_mask(ir, *left, batch, param_li)? else {
-        return Ok(None);
-      };
-      let Some(right) = try_simd_mask(ir, *right, batch, param_li)? else {
-        return Ok(None);
-      };
-      Ok(Some(
-        left
-          .into_iter()
-          .zip(right)
-          .map(|(a, b)| a | b)
-          .collect::<Vec<_>>(),
-      ))
+      let and = matches!(node, ExprNode::And(..));
+      for (word, other) in left_mask.iter_mut().zip(right_mask) {
+        if and {
+          *word &= other;
+        } else {
+          *word |= other;
+        }
+      }
+      Ok(Some(left_mask))
     }
     _ => Ok(None),
   }

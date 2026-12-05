@@ -146,11 +146,19 @@ fn unary_and_predicate_node_lowers_to_tipb() {
   let int_hint = [ColumnHint::new(SqlType::Int4)];
   let real_hint = [ColumnHint::new(SqlType::Float8)];
   let uint_hint = [ColumnHint::new(SqlType::Uint8)];
+  let bool_hint = [ColumnHint::new(SqlType::Bool)];
   for op in [
-    UnaryOp::Not,
     UnaryOp::Neg,
     UnaryOp::Abs,
-    UnaryOp::BitNot,
+    UnaryOp::IsNull,
+    UnaryOp::IsNotNull,
+    UnaryOp::IsUnknown,
+  ] {
+    let node_li = [ExprNode::Column(0), ExprNode::Unary { op, arg: ExprId(0) }];
+    assert_pushable(&node_li, &[], ExprId(1), &int_hint);
+  }
+  for op in [
+    UnaryOp::Not,
     UnaryOp::IsNull,
     UnaryOp::IsNotNull,
     UnaryOp::IsTrue,
@@ -158,7 +166,7 @@ fn unary_and_predicate_node_lowers_to_tipb() {
     UnaryOp::IsUnknown,
   ] {
     let node_li = [ExprNode::Column(0), ExprNode::Unary { op, arg: ExprId(0) }];
-    assert_pushable(&node_li, &[], ExprId(1), &int_hint);
+    assert_pushable(&node_li, &[], ExprId(1), &bool_hint);
   }
   for op in [UnaryOp::Neg, UnaryOp::Abs] {
     let node_li = [ExprNode::Column(0), ExprNode::Unary { op, arg: ExprId(0) }];
@@ -172,6 +180,15 @@ fn unary_and_predicate_node_lowers_to_tipb() {
     },
   ];
   assert_pushable(&abs, &[], ExprId(1), &uint_hint);
+  // A signed complement is not the MySQL unsigned complement TiKV computes.
+  let bit_not = [
+    ExprNode::Column(0),
+    ExprNode::Unary {
+      op: UnaryOp::BitNot,
+      arg: ExprId(0),
+    },
+  ];
+  assert_local(&bit_not, ExprId(1), &int_hint);
 }
 
 #[test]
@@ -219,12 +236,7 @@ fn comparison_lower_to_typed_signature() {
 
 #[test]
 fn arithmetic_bitwise_and_text_lower_to_tipb() {
-  for kind in [
-    SqlType::Int4,
-    SqlType::Uint8,
-    SqlType::Float8,
-    SqlType::Numeric,
-  ] {
+  for kind in [SqlType::Int4, SqlType::Uint8, SqlType::Numeric] {
     let hint = if kind == SqlType::Numeric {
       ColumnHint::numeric(38)
     } else {
@@ -249,6 +261,31 @@ fn arithmetic_bitwise_and_text_lower_to_tipb() {
       assert_pushable(&node_li, &[], ExprId(2), &[hint, hint]);
     }
   }
+  // A float remainder has no TiKV signature.
+  let real_hint = ColumnHint::new(SqlType::Float8);
+  let float_mod = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Mod,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert_local(&float_mod, ExprId(2), &[real_hint, real_hint]);
+  let uint_hint = ColumnHint::new(SqlType::Uint8);
+  for op in [BinaryOp::BitAnd, BinaryOp::BitOr, BinaryOp::BitXor] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Column(1),
+      ExprNode::Binary {
+        op,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    assert_pushable(&node_li, &[], ExprId(2), &[uint_hint, uint_hint]);
+  }
   let int_hint = ColumnHint::new(SqlType::Int4);
   for op in [
     BinaryOp::BitAnd,
@@ -266,7 +303,7 @@ fn arithmetic_bitwise_and_text_lower_to_tipb() {
         right: ExprId(1),
       },
     ];
-    assert_pushable(&node_li, &[], ExprId(2), &[int_hint, int_hint]);
+    assert_local(&node_li, ExprId(2), &[int_hint, int_hint]);
   }
   let text_hint = ColumnHint::new(SqlType::Text);
   let like = [
@@ -319,7 +356,9 @@ fn logical_case_coalesce_nullif_and_distinct_lower_to_tipb() {
     },
   ];
   let case_arg = [ExprId(0), ExprId(1)];
-  assert_pushable(&case, &case_arg, ExprId(2), &int_hint);
+  assert_pushable(&case, &case_arg, ExprId(2), &[bool_hint[0], int_hint[0]]);
+  // A non-boolean WHEN arm has no TiKV equivalent.
+  assert_local(&case, ExprId(2), &[int_hint[0], int_hint[0]]);
 
   let coalesce = [
     ExprNode::Column(0),

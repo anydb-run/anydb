@@ -1,6 +1,8 @@
 //! Byte-exact row v2 vectors cross-checked against TiKV 9 golden fixtures.
 
-use anydb_tuple::{Error, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum};
+use anydb_tuple::{
+  Error, RowCell, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum,
+};
 use crc32fast::Hasher;
 
 type TestResult = Result<(), Error>;
@@ -117,14 +119,14 @@ fn projection_and_default() -> TestResult {
   let row = RowV2::parse(&encoded)?;
   let default = b"default";
   let mut out = Vec::new();
-  row.project_into(&[1, 2, 3, 5], Some(default), &mut out)?;
+  row.project_into(&[1, 2, 3, 5], &mut out)?;
   assert_eq!(
     out,
     vec![
-      Some(first.as_slice()),
-      Some(default.as_slice()),
-      None,
-      Some(fifth.as_slice())
+      RowCell::Value(first.as_slice()),
+      RowCell::Absent,
+      RowCell::Null,
+      RowCell::Value(fifth.as_slice())
     ]
   );
   assert_eq!(row.get_or_default(3, Some(default))?, None);
@@ -133,7 +135,7 @@ fn projection_and_default() -> TestResult {
     Some(default.as_slice())
   );
   assert!(matches!(
-    row.project_into(&[3, 1], None, &mut out),
+    row.project_into(&[3, 1], &mut out),
     Err(Error::ColumnOrder(1))
   ));
   Ok(())
@@ -262,4 +264,25 @@ fn rejects_truncated_and_bad_version() {
     RowV2::parse(&[0x80, 0, 1, 0]),
     Err(Error::UnexpectedEof(_))
   ));
+}
+
+#[test]
+fn validate_detects_null_and_value_overlap() -> TestResult {
+  // version | flag | non-null cnt | null cnt | value id | null id | offset | value
+  let malformed = [0x80, 0, 1, 0, 1, 0, 1, 1, 1, 0, 7];
+  let row = RowV2::parse(&malformed)?;
+  assert_eq!(row.get(1)?, Some(&[7_u8][..]));
+  assert!(row.is_null(1));
+  assert!(matches!(row.validate(), Err(Error::ColumnOrder(1))));
+  Ok(())
+}
+
+#[test]
+fn vector_decode_keeps_the_cursor_on_failure() {
+  let mut raw = Vec::new();
+  raw.extend_from_slice(&1_u32.to_le_bytes());
+  raw.extend_from_slice(&f32::NAN.to_le_bytes());
+  let mut cursor = raw.as_slice();
+  assert!(anydb_tuple::VectorFloat32Ref::decode(&mut cursor).is_err());
+  assert_eq!(cursor, raw.as_slice());
 }

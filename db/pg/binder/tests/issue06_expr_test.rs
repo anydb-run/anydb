@@ -36,6 +36,22 @@ fn func_call(plan: &PlanIr, id: FuncId) -> Option<(u32, u32)> {
   })
 }
 
+fn sys_call(plan: &PlanIr, name: &str) -> Option<(u32, u32)> {
+  plan
+    .expr_node_li
+    .iter()
+    .enumerate()
+    .find_map(|(index, node)| match node {
+      ExprNode::FuncCall { id, arg_li }
+        if *id == FuncId::ExtFunc
+          && plan.func_name(anydb_expr::ExprId(u32::try_from(index).ok()?)) == Some(name) =>
+      {
+        Some((arg_li.start, arg_li.end))
+      }
+      _ => None,
+    })
+}
+
 #[test]
 fn jsonb_build_object_keeps_every_argument() -> Result<(), Error> {
   let plan = bind("SELECT jsonb_build_object('a', 1, 'b', 2)")?;
@@ -138,13 +154,13 @@ fn advisory_lock_arg_casts_and_void_return() -> Result<(), Error> {
   let lock1 = bind("SELECT pg_advisory_lock(42)")?;
   assert_eq!(lock1.output_li()[0].sql_type, SqlType::Void);
   let (s1, e1) =
-    func_call(&lock1, FuncId::PgAdvisoryLock).ok_or_else(|| Error::Internal("missing 1-arg"))?;
+    sys_call(&lock1, "pg_advisory_lock").ok_or_else(|| Error::Internal("missing 1-arg"))?;
   assert_eq!(e1 - s1, 1);
 
   let lock2 = bind("SELECT pg_advisory_xact_lock(7, 9)")?;
   assert_eq!(lock2.output_li()[0].sql_type, SqlType::Void);
-  let (s2, e2) = func_call(&lock2, FuncId::PgAdvisoryXactLock)
-    .ok_or_else(|| Error::Internal("missing 2-arg"))?;
+  let (s2, e2) =
+    sys_call(&lock2, "pg_advisory_xact_lock").ok_or_else(|| Error::Internal("missing 2-arg"))?;
   assert_eq!(e2 - s2, 2);
   let arg_slice = lock2
     .expr_arg_li

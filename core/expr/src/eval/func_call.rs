@@ -12,7 +12,6 @@ use super::{
   string, time, vector,
 };
 use crate::{
-  effect::{notify_push, sleep_add},
   error::{Error, Result},
   func::FuncId,
 };
@@ -40,8 +39,6 @@ pub(crate) fn call<'a>(
       | FuncId::JsonbBuildArray
       | FuncId::JsonbSet
       | FuncId::JsonbInsert
-      | FuncId::ToJsonb
-      | FuncId::ToJson
       | FuncId::Greatest
       | FuncId::Least
   );
@@ -74,7 +71,6 @@ pub(crate) fn call<'a>(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
       arg(arg_li, 2, id)?,
-      ctx,
     ),
     FuncId::Like => string::like(
       arg(arg_li, 0, id)?,
@@ -233,11 +229,11 @@ pub(crate) fn call<'a>(
     | FuncId::Strip
     | FuncId::TsvectorConcat => fts::call(id, arg_li, ctx),
     FuncId::PgSleep => {
-      sleep_add(as_f64(arg(arg_li, 0, id)?)?)?;
+      ctx.effect_sleep(as_f64(arg(arg_li, 0, id)?)?)?;
       Ok(Datum::Null)
     }
     FuncId::PgNotify => {
-      notify_push(as_text(arg(arg_li, 0, id)?)?, as_text(arg(arg_li, 1, id)?)?)?;
+      ctx.effect_notify(as_text(arg(arg_li, 0, id)?)?, as_text(arg(arg_li, 1, id)?)?)?;
       Ok(Datum::Null)
     }
     other if other.is_sys_func() => Err(Error::InvalidArgument(

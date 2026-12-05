@@ -1,11 +1,11 @@
 //! Per-core execution context: deadlines, cancellation, accounting and portal
 //! suspension.
 
-use core::{future::Future, marker::PhantomData, mem::take, pin::Pin};
+use core::{cell::RefCell, future::Future, marker::PhantomData, mem::take, pin::Pin};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind};
-use anydb_expr::EvalPolicy;
+use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::RpcUsage;
 use anydb_sql_dialect::{
   DialectDiag, DivByZeroMode, NoopSysViewProvider, OverflowMode, PgDialect, SqlDialect,
@@ -161,6 +161,8 @@ pub struct ExecContext<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoopSysVie
   policy: EvalPolicy,
   /// Optional system-view host for system functions and `::regclass`.
   pub sys_host: Option<Rc<SysEvalHost<P>>>,
+  /// Session collector for deferred `pg_notify` and `pg_sleep` effects.
+  pub effect: Option<Rc<RefCell<EvalEffect>>>,
   /// Compile-time dialect marker.
   _dialect: PhantomData<D>,
 }
@@ -189,6 +191,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
       portal_buffer: None,
       policy: dialect_policy::<D>(),
       sys_host: None,
+      effect: None,
       _dialect: PhantomData,
     }
   }
@@ -198,6 +201,19 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
   pub fn with_sys_host(mut self, host: Rc<SysEvalHost<P>>) -> Self {
     self.sys_host = Some(host);
     self
+  }
+
+  /// Attaches the session effect collector of the running statement.
+  #[must_use]
+  pub fn with_effect(mut self, effect: Rc<RefCell<EvalEffect>>) -> Self {
+    self.effect = Some(effect);
+    self
+  }
+
+  /// Bound session effect collector.
+  #[inline]
+  pub fn effect(&self) -> Option<&RefCell<EvalEffect>> {
+    self.effect.as_deref()
   }
 
   /// Dialect expression policy of this context.

@@ -9,15 +9,13 @@
 //! Hot key construction writes into a reusable `SmallVec<[u8; 96]>`, so the
 //! intermediate scope, column and handle bytes never allocate.
 
-use core::iter::repeat_n;
 use std::{borrow::Cow, net::IpAddr};
 
 use anydb_base::{Datum, IndexId, KeyRange, PgNumeric, ScopeId};
 use anydb_tuple::{
-  BYTES_TAG, DURATION_TAG, FLOAT_TAG, INT_HANDLE_LEN, INT_TAG, KeyDatum, MAX_TAG, NIL_TAG,
-  NON_UNIQUE_INDEX_VALUE, UINT_TAG, VECTOR_FLOAT32_TAG, VectorFloat32Ref, decode, decode_i64,
-  encode_common_handle_index_value, encode_comparable_f64, encode_i64, encode_key,
-  encode_scope_datum, encode_value, scope_index_range,
+  INT_HANDLE_LEN, KeyDatum, NON_UNIQUE_INDEX_VALUE, VectorFloat32Ref, decode, decode_i64,
+  encode_common_handle_index_value, encode_i64, encode_key, encode_scope_datum, encode_value,
+  scope_index_range,
 };
 use smallvec::SmallVec;
 
@@ -34,11 +32,6 @@ pub const FIRST_USER_PHYS_TABLE_ID: i64 = 1024;
 
 /// Stack buffer for one logical index key.
 pub type IndexKeyBuf = SmallVec<[u8; 96]>;
-
-/// Bytes per memcomparable group.
-const ENC_GROUP_SIZE: usize = 8;
-/// Marker stored after a full memcomparable group.
-const ENC_MARKER: u8 = 0xFF;
 
 /// Physical handle of one index entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -253,68 +246,8 @@ fn numeric_key(value: &PgNumeric) -> Vec<u8> {
 
 /// Encodes one comparable key column into a stack buffer.
 pub fn encode_key_col_into(value: Datum<'_>, out: &mut IndexKeyBuf) -> Result<()> {
-  let datum = key_datum(value)?;
-  push_key_datum(&datum, out)
-}
-
-/// Writes one comparable datum without an intermediate `Vec`.
-fn push_key_datum(datum: &KeyDatum<'_>, out: &mut IndexKeyBuf) -> Result<()> {
-  match datum {
-    KeyDatum::Null => out.push(NIL_TAG),
-    KeyDatum::Min => out.push(BYTES_TAG),
-    KeyDatum::Max => out.push(MAX_TAG),
-    KeyDatum::Bytea(raw) => {
-      out.push(BYTES_TAG);
-      push_memcmp(raw, out);
-    }
-    KeyDatum::Int(value) => {
-      out.push(INT_TAG);
-      out.extend_from_slice(&encode_i64(*value));
-    }
-    KeyDatum::Uint(value) => {
-      out.push(UINT_TAG);
-      out.extend_from_slice(&value.to_be_bytes());
-    }
-    KeyDatum::Float(value) => {
-      out.push(FLOAT_TAG);
-      out.extend_from_slice(&encode_comparable_f64(*value).to_be_bytes());
-    }
-    KeyDatum::Duration(value) => {
-      out.push(DURATION_TAG);
-      out.extend_from_slice(&encode_i64(*value));
-    }
-    KeyDatum::Vector(vector) => {
-      out.push(VECTOR_FLOAT32_TAG);
-      out.extend_from_slice(&(vector.dim() as u32).to_le_bytes());
-      out.extend_from_slice(vector.as_raw());
-    }
-    KeyDatum::Decimal(_) | KeyDatum::Json(_) => {
-      let mut buf = Vec::new();
-      encode_key(datum, &mut buf)?;
-      out.extend_from_slice(&buf);
-    }
-  }
+  encode_key(&key_datum(value)?, out)?;
   Ok(())
-}
-
-/// Appends the ascending memcomparable encoding of `raw`.
-fn push_memcmp(raw: &[u8], out: &mut IndexKeyBuf) {
-  let len = raw.len();
-  let mut index = 0;
-  while index <= len {
-    let remain = len - index;
-    let pad;
-    if remain > ENC_GROUP_SIZE {
-      out.extend_from_slice(&raw[index..index + ENC_GROUP_SIZE]);
-      pad = 0;
-    } else {
-      pad = ENC_GROUP_SIZE - remain;
-      out.extend_from_slice(&raw[index..]);
-      out.extend(repeat_n(0_u8, pad));
-    }
-    out.push(ENC_MARKER - pad as u8);
-    index += ENC_GROUP_SIZE;
-  }
 }
 
 /// Encodes one non-comparable value payload (used by `INCLUDE` columns).

@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use anydb_tuple::{
   BYTES_TAG, COMPACT_BYTES_TAG, DECIMAL_TAG, DURATION_TAG, FLOAT_TAG, INT_TAG, JSON_TAG, KeyDatum,
   MAX_TAG, NIL_TAG, UINT_TAG, VAR_INT_TAG, VAR_UINT_TAG, VECTOR_FLOAT32_TAG, VectorFloat32, decode,
-  decode_comparable_f64, decode_var_i64, encode_comparable_f64, encode_key, encode_key_li,
-  encode_value, split_datum,
+  decode_comparable_f64, decode_var_i64, decode_var_u64, encode_comparable_f64, encode_key,
+  encode_key_li, encode_value, encode_value_li, split_datum,
 };
 
 type TestResult = Result<(), anydb_tuple::Error>;
@@ -291,4 +291,50 @@ fn invalid_tag_is_rejected() {
   let mut cursor = [0x7F_u8].as_slice();
   assert!(decode(&mut cursor).is_err());
   assert!(split_datum(&[0x7F]).is_err());
+}
+
+#[test]
+fn split_datum_rejects_truncated_and_malformed_frames() {
+  let bad_li = [
+    &[BYTES_TAG, 1, 2, 3][..],
+    &[BYTES_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF][..],
+    &[BYTES_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0x00][..],
+  ];
+  for bad in bad_li {
+    assert!(split_datum(bad).is_err(), "{bad:?}");
+  }
+}
+
+#[test]
+fn varint_rejects_overflow_above_64_bits() -> TestResult {
+  let mut raw = [0x80_u8; 10];
+  raw[9] = 0x02;
+  assert!(decode_var_u64(&raw).is_err());
+  raw[9] = 0x01;
+  assert_eq!(decode_var_u64(&raw)?, (1_u64 << 63, 10));
+  Ok(())
+}
+
+#[test]
+fn min_must_be_the_last_datum() -> TestResult {
+  let bad = [KeyDatum::Min, KeyDatum::Int(7)];
+  let mut out = Vec::new();
+  assert!(matches!(
+    encode_key_li(&bad, &mut out),
+    Err(anydb_tuple::Error::MinNotLast)
+  ));
+  assert!(matches!(
+    encode_value_li(&bad, &mut out),
+    Err(anydb_tuple::Error::MinNotLast)
+  ));
+  assert!(encode_key_li(&[KeyDatum::Min], &mut out).is_ok());
+  Ok(())
+}
+
+#[test]
+fn decimal_rejects_zero_and_oversized_precision() {
+  for raw in [&[0_u8, 0][..], &[82_u8, 0][..]] {
+    let mut out = Vec::new();
+    assert!(encode_key(&KeyDatum::Decimal(raw), &mut out).is_err());
+  }
 }

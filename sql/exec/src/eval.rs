@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use anydb_base::{Datum, OwnedDatum, PgNumeric, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlType};
 use anydb_expr::{
-  EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, RegexStore, cast_datum, eval_row,
+  EvalCtx, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, RegexStore, cast_datum, eval_row,
 };
 use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
 use anydb_plugin_spi::{
@@ -77,12 +77,15 @@ impl SysViewHostSpi for NoopSysViewProvider {
   }
 }
 
-/// Evaluation environment: dialect policy and optional system-view host.
+/// Evaluation environment: dialect policy, optional system-view host and the
+/// session effect collector bound to the running statement.
 pub struct EvalEnv<'a, P: SysViewHostSpi = NoopSysViewProvider> {
   /// Linked system-view host, when the statement needs one.
   pub host: Option<&'a SysEvalHost<P>>,
   /// Dialect expression policy.
   pub policy: EvalPolicy,
+  /// Session collector for `pg_notify` and `pg_sleep`.
+  pub effect: Option<&'a RefCell<EvalEffect>>,
 }
 
 impl<P: SysViewHostSpi> Clone for EvalEnv<'_, P> {
@@ -115,18 +118,30 @@ impl<'a, P: SysViewHostSpi> EvalEnv<'a, P> {
     Self {
       host: None,
       policy: EvalPolicy::PG,
+      effect: None,
     }
   }
 
   /// Environment with an explicit policy and no host.
   pub const fn new(policy: EvalPolicy) -> Self {
-    Self { host: None, policy }
+    Self {
+      host: None,
+      policy,
+      effect: None,
+    }
   }
 
   /// Attaches a system-view host.
   #[must_use]
   pub const fn with_host(mut self, host: &'a SysEvalHost<P>) -> Self {
     self.host = Some(host);
+    self
+  }
+
+  /// Binds the session effect collector.
+  #[must_use]
+  pub const fn with_effect(mut self, effect: &'a RefCell<EvalEffect>) -> Self {
+    self.effect = Some(effect);
     self
   }
 }
@@ -153,6 +168,8 @@ pub struct SysEvalHost<P: SysViewProviderSpi = NoopSysViewProvider> {
   pub spi_cb: Option<SpiExecFn>,
   /// Optional GUC sync callback propagated to native C variables.
   pub guc_cb: Option<PluginGucSyncFn>,
+  /// Session collector for deferred statement effects.
+  pub effect: Option<Rc<RefCell<EvalEffect>>>,
 }
 
 impl<P: SysViewProviderSpi> SysEvalHost<P> {
@@ -163,7 +180,21 @@ impl<P: SysViewProviderSpi> SysEvalHost<P> {
       plugin_reg: None,
       spi_cb: None,
       guc_cb: None,
+      effect: None,
     }
+  }
+
+  /// Bound session effect collector.
+  #[inline]
+  pub fn effect(&self) -> Option<&RefCell<EvalEffect>> {
+    self.effect.as_deref()
+  }
+
+  /// Attaches the session effect collector.
+  #[must_use]
+  pub fn with_effect(mut self, effect: Rc<RefCell<EvalEffect>>) -> Self {
+    self.effect = Some(effect);
+    self
   }
 
   /// Attaches the per-core extension registry.
@@ -678,6 +709,18 @@ fn expr_max_col(ir: &ExprIr<'_>, id: ExprId) -> Option<usize> {
   }
 }
 
+/// Binds an optional session effect collector to a newly built context.
+#[inline]
+pub(crate) fn bind_effect<'a>(
+  ctx: EvalCtx<'a>,
+  effect: Option<&'a RefCell<EvalEffect>>,
+) -> EvalCtx<'a> {
+  match effect {
+    Some(effect) => ctx.with_effect(effect),
+    None => ctx,
+  }
+}
+
 fn eval_subtree_with<'a, P: SysViewHostSpi>(
   plan: &'a PlanRef<'a>,
   expr: ExprId,
@@ -689,7 +732,10 @@ fn eval_subtree_with<'a, P: SysViewHostSpi>(
   let (col_li, lane) = input;
   if !has_sys {
     let ir: ExprIr<'a> = plan.expr;
-    let ctx = EvalCtx::with_regex(col_li, lane, regex).with_policy(args.env.policy);
+    let ctx = bind_effect(
+      EvalCtx::with_regex(col_li, lane, regex).with_policy(args.env.policy),
+      args.env.effect,
+    );
     return eval_row(&ir, expr, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
@@ -706,7 +752,10 @@ fn eval_subtree<'a, P: SysViewHostSpi>(
 ) -> Result<OwnedDatum> {
   if !subtree_has_sys(&plan.expr, expr) {
     let ir: ExprIr<'a> = plan.expr;
-    let ctx = EvalCtx::new(col_li, lane).with_policy(args.env.policy);
+    let ctx = bind_effect(
+      EvalCtx::new(col_li, lane).with_policy(args.env.policy),
+      args.env.effect,
+    );
     return eval_row(&ir, expr, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
@@ -958,7 +1007,10 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     lane_owned.iter().map(OwnedDatum::as_datum).collect();
   if !meta.has_sys {
     let ir: ExprIr<'a> = plan.expr;
-    let ctx = EvalCtx::with_regex(col_li, &lane, &scratch.regex).with_policy(args.env.policy);
+    let ctx = bind_effect(
+      EvalCtx::with_regex(col_li, &lane, &scratch.regex).with_policy(args.env.policy),
+      args.env.effect,
+    );
     return eval_row(&ir, expr, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
@@ -1086,7 +1138,10 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
 ) -> Result<OwnedDatum> {
   let ir = plan.expr;
   if !subtree_has_sys(&ir, expr) {
-    let ctx = EvalCtx::new(col_li, lane).with_policy(env.policy);
+    let ctx = bind_effect(
+      EvalCtx::new(col_li, lane).with_policy(env.policy),
+      env.effect,
+    );
     return eval_row(&ir, expr, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
@@ -1103,7 +1158,11 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
       for child in arg_id_li {
         eval_arg_li.push(eval_node_sys(plan, *child, col_li, lane, env)?);
       }
-      if *id == FuncId::PgTypeof {
+      let host = env.host.ok_or(Error::Invalid(
+        "session context is missing for system function",
+      ))?;
+      let fname = plan.func_name(expr).unwrap_or("");
+      if fname == "pg_typeof" {
         let name = eval_arg_li
           .first()
           .and_then(|val| val.as_datum().sql_type())
@@ -1112,22 +1171,17 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
           .name();
         return Ok(OwnedDatum::Text(name.into()));
       }
-      let host = env.host.ok_or(Error::Invalid(
-        "session context is missing for system function",
-      ))?;
-      if *id == FuncId::ExtFunc {
-        let fname = plan.func_name(expr).unwrap_or("");
-        let func_def = host
-          .plugin_reg
-          .as_ref()
-          .and_then(|reg| reg.borrow().resolve_func(fname, eval_arg_li.len()).cloned())
-          .ok_or(Error::Invalid("extension function is not registered"))?;
+      let func_def = host
+        .plugin_reg
+        .as_ref()
+        .and_then(|reg| reg.borrow().resolve_func(fname, eval_arg_li.len()).cloned());
+      if let Some(func_def) = func_def {
         let mut call_ctx = ExecPluginCallCtx { host };
         return func_def
           .eval_scalar(&eval_arg_li, &mut call_ctx)
           .map_err(Error::Diag);
       }
-      eval_builtin(host, id.sql_name(), &eval_arg_li)
+      eval_builtin(host, fname, &eval_arg_li)
     }
     ExprNode::Cast {
       arg,
@@ -1209,7 +1263,10 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
       eval_synth_node(node.clone(), &eval_arg_li, env.policy)
     }
     _ => {
-      let ctx = EvalCtx::new(col_li, lane).with_policy(env.policy);
+      let ctx = bind_effect(
+        EvalCtx::new(col_li, lane).with_policy(env.policy),
+        env.effect,
+      );
       eval_row(&ir, expr, &ctx)
         .map(OwnedDatum::from)
         .map_err(Error::Expr)
@@ -1412,6 +1469,9 @@ pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi>(
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
+      effect: ctx
+        .effect()
+        .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),
     };
     eval_expr_with_env(&plan_ref, expr, row, slot, scratch, env)
   })

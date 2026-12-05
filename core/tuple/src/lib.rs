@@ -21,13 +21,14 @@ pub use error::{Error, Result};
 pub use key_codec::{
   ID_LEN, INDEX_COMMON_HANDLE_FLAG, INDEX_PREFIX_SEP, INDEX_VERSION, INDEX_VERSION_FLAG,
   INT_HANDLE_LEN, KeyBuf, NON_UNIQUE_INDEX_VALUE, PREFIX_LEN, RECORD_PREFIX_SEP, SIGN_MARK,
-  TABLE_PREFIX, decode_i64, decode_memcmp, encode_common_handle_index_value,
+  TABLE_PREFIX, TupleBuf, decode_i64, decode_memcmp, encode_common_handle_index_value,
   encode_common_handle_row_key, encode_i64, encode_index_key, encode_index_seek_key,
   encode_int_handle_row_key, encode_memcmp, encode_scope_datum, encoded_memcmp_len,
   scope_index_range, scope_range,
 };
 pub use row_v2::{
-  ChecksumSink, FLAG_BIG, FLAG_CHECKSUM, ROW_VERSION, RowChecksum, RowChecksumSpec, RowColumn,
-  RowV2, encode_row, encode_row_with_checksum, encode_row_with_checksum_stream,
+  ChecksumSink, FLAG_BIG, FLAG_CHECKSUM, ROW_VERSION, RowCell, RowChecksum, RowChecksumSpec,
+  RowColumn, RowV2, encode_row, encode_row_into, encode_row_with_checksum,
+  encode_row_with_checksum_stream, encode_row_with_checksum_stream_into,
 };
 pub use vector::{VectorFloat32, VectorFloat32Ref};

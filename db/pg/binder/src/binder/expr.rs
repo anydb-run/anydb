@@ -19,7 +19,7 @@ use anydb_plan::{
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef};
 use phf::phf_map;
 
-use super::{Binder, name_text, select::common_type};
+use super::{Binder, name_text, select::common_type, sys_func::PgSysFunc};
 
 /// One statically known operator overload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -645,24 +645,30 @@ impl<C: CatalogView> Binder<'_, C> {
       Ok(col) => col,
       Err(err @ Error::UndefinedColumn { .. }) => {
         let text_li = name_text(arena, field_li);
-        if text_li.len() == 1
-          && let Some(func) = niladic_sys_func(text_li[0])
-        {
-          if let Some(expr) = self.bind_niladic_const(func)? {
-            return Ok(expr);
+        if text_li.len() == 1 {
+          if let Some(func) = niladic_sys_func(text_li[0]) {
+            let sig = func.signature();
+            let start = self.plan.expr_arg_li.len();
+            let arg_li = self.plan.range_to(start, start)?;
+            let node = self.make_expr(
+              ExprNode::FuncCall { id: func, arg_li },
+              ExprTy {
+                sql_type: sig.ret,
+                nullable: false,
+              },
+            )?;
+            self.canonicalize(node, &format!("pg_catalog.{}", func.sql_name()))?;
+            return Ok(node);
           }
-          let sig = func.signature();
-          let start = self.plan.expr_arg_li.len();
-          let arg_li = self.plan.range_to(start, start)?;
-          let node = self.make_expr(
-            ExprNode::FuncCall { id: func, arg_li },
-            ExprTy {
-              sql_type: sig.ret,
-              nullable: false,
-            },
-          )?;
-          self.canonicalize(node, &format!("pg_catalog.{}", func.sql_name()))?;
-          return Ok(node);
+          let lower = text_li[0].to_ascii_lowercase();
+          if let Some(func) = PgSysFunc::from_name(&lower)
+            && func.is_niladic()
+          {
+            if let Some(expr) = self.bind_sys_niladic_const(func)? {
+              return Ok(expr);
+            }
+            return self.make_pg_sys_call(func, Vec::new());
+          }
         }
         return Err(err);
       }
@@ -740,7 +746,7 @@ impl<C: CatalogView> Binder<'_, C> {
   /// Aggregate and window arguments are evaluated without a system-view host,
   /// so functions such as `pg_backend_pid()` must not survive binding inside
   /// those expressions.
-  fn bind_niladic_const(&mut self, func: FuncId) -> Result<Option<ExprId>> {
+  fn bind_sys_niladic_const(&mut self, func: PgSysFunc) -> Result<Option<ExprId>> {
     let text_value = |binder: &mut Self, text: String, ty: SqlType| -> Result<ExprId> {
       let slot = binder.make_slot(Slot::Literal(BoundValue::Text(text)))?;
       binder.make_expr(
@@ -752,29 +758,29 @@ impl<C: CatalogView> Binder<'_, C> {
       )
     };
     let expr = match func {
-      FuncId::PgBackendPid => self.make_expr(
+      PgSysFunc::PgBackendPid => self.make_expr(
         ExprNode::Int4(0),
         ExprTy {
           sql_type: SqlType::Int4,
           nullable: false,
         },
       )?,
-      FuncId::Version => self.make_expr(
+      PgSysFunc::Version => self.make_expr(
         ExprNode::Text("PostgreSQL 19.0 on anydb 0.1"),
         ExprTy {
           sql_type: SqlType::Text,
           nullable: false,
         },
       )?,
-      FuncId::CurrentDatabase | FuncId::CurrentCatalog => {
+      PgSysFunc::CurrentDatabase | PgSysFunc::CurrentCatalog => {
         let text = self.ctx.current_db_name.to_string();
         text_value(self, text, SqlType::Text)?
       }
-      FuncId::CurrentUser | FuncId::SessionUser | FuncId::CurrentRole => {
+      PgSysFunc::CurrentUser | PgSysFunc::SessionUser | PgSysFunc::CurrentRole => {
         let text = self.ctx.user_name.to_string();
         text_value(self, text, SqlType::Text)?
       }
-      FuncId::CurrentSchema => {
+      PgSysFunc::CurrentSchema => {
         let schema = self.ctx.search_path.iter().find_map(|entry| {
           let name = if entry == "$user" {
             self.ctx.user_name.as_str()
@@ -791,7 +797,7 @@ impl<C: CatalogView> Binder<'_, C> {
         };
         text_value(self, schema, SqlType::Name)?
       }
-      FuncId::PgIsInRecovery | FuncId::PgIsOtherTempSchema => self.make_expr(
+      PgSysFunc::PgIsInRecovery | PgSysFunc::PgIsOtherTempSchema => self.make_expr(
         ExprNode::Bool(false),
         ExprTy {
           sql_type: SqlType::Bool,
@@ -801,6 +807,81 @@ impl<C: CatalogView> Binder<'_, C> {
       _ => return Ok(None),
     };
     Ok(Some(expr))
+  }
+
+  /// Builds one dialect system-function call as an extension node.
+  fn make_pg_sys_call(&mut self, func: PgSysFunc, arg_id_li: Vec<ExprId>) -> Result<ExprId> {
+    let signature = func.signature();
+    let ret = if func == PgSysFunc::CurrentSchemas {
+      // PostgreSQL returns `name[]`; the runtime packs the visible schemas into
+      // a real array so subscripts behave like any other array.
+      SqlType::AnyArray
+    } else if is_any(signature.ret) {
+      arg_id_li
+        .first()
+        .map(|expr| self.ty_of(*expr).sql_type)
+        .unwrap_or(SqlType::Text)
+    } else {
+      signature.ret
+    };
+    let nullable = arg_id_li.iter().any(|expr| self.ty_of(*expr).nullable);
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.extend(arg_id_li);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let node = self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::ExtFunc,
+        arg_li,
+      },
+      ExprTy {
+        sql_type: ret,
+        nullable,
+      },
+    )?;
+    self.plan.set_func_name(node, func.sql_name())?;
+    Ok(node)
+  }
+
+  /// Binds one dialect system function with PostgreSQL coercion rules.
+  fn bind_pg_sys_func(
+    &mut self,
+    arena: &AstArena<'_>,
+    func: PgSysFunc,
+    arg_li: NodeList,
+  ) -> Result<ExprId> {
+    let signature = func.signature();
+    let mut arg_id_li = Vec::new();
+    for &item_id in arena.list_slice(arg_li) {
+      match arena.node(item_id) {
+        Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
+        Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
+        _ => {}
+      }
+    }
+    let arg_cnt = arg_id_li.len();
+    if arg_cnt == 0
+      && let Some(expr) = self.bind_sys_niladic_const(func)?
+    {
+      return Ok(expr);
+    }
+    let fixed = signature.arg_li.len();
+    if (arg_cnt < fixed && !signature.variadic)
+      || (arg_cnt > fixed && !signature.variadic)
+      || !func.variadic_arg_count_valid(arg_cnt)
+    {
+      return Err(Error::UndefinedFunction {
+        name: String::from(func.sql_name()),
+        arg_li: self.arg_name_li(arena, arg_li),
+      });
+    }
+    for (index, expr) in arg_id_li.iter_mut().enumerate() {
+      if let Some(target) = func.arg_target(index, arg_cnt)
+        && !is_any(target)
+      {
+        *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
+      }
+    }
+    self.make_pg_sys_call(func, arg_id_li)
   }
 
   fn bind_number(&mut self, text: &str, kind: NumKind) -> Result<ExprId> {
@@ -1871,11 +1952,6 @@ impl<C: CatalogView> Binder<'_, C> {
         }
       }
       let arg_cnt = arg_id_li.len();
-      if arg_cnt == 0
-        && let Some(expr) = self.bind_niladic_const(func)?
-      {
-        return Ok(expr);
-      }
       let fixed = signature.arg_li.len();
       if (arg_cnt < fixed && !signature.variadic)
         || (arg_cnt > fixed && !signature.variadic)
@@ -1985,47 +2061,33 @@ impl<C: CatalogView> Binder<'_, C> {
         }
         _ => {}
       }
-      if func.is_sys_func() {
-        for (index, expr) in arg_id_li.iter_mut().enumerate() {
-          if let Some(target) = sys_func_arg_target(func, index, arg_cnt)
-            && !is_any(target)
-          {
-            *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
-          }
-        }
-      } else {
-        for (index, &target) in signature.arg_li.iter().enumerate() {
-          if let Some(expr) = arg_id_li.get_mut(index)
-            && !is_any(target)
-            && !(matches!(func, FuncId::OctetLength | FuncId::BitLength)
-              && self.ty_of(*expr).sql_type == SqlType::Bytea)
-          {
-            *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
-          }
-        }
-        if signature.variadic
-          && let Some(&target) = signature.arg_li.last()
+      for (index, &target) in signature.arg_li.iter().enumerate() {
+        if let Some(expr) = arg_id_li.get_mut(index)
           && !is_any(target)
+          && !(matches!(func, FuncId::OctetLength | FuncId::BitLength)
+            && self.ty_of(*expr).sql_type == SqlType::Bytea)
         {
-          let var_target = if matches!(func, FuncId::TsRank | FuncId::TsRankCd) {
-            SqlType::Int4
-          } else if matches!(func, FuncId::JsonbSet | FuncId::JsonbInsert) {
-            SqlType::Bool
-          } else if matches!(func, FuncId::Lpad | FuncId::Rpad) {
-            SqlType::Text
-          } else {
-            target
-          };
-          for expr in arg_id_li.iter_mut().skip(fixed) {
-            *expr = self.cast_expr(*expr, var_target, CastContext::Implicit)?;
-          }
+          *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
         }
       }
-      let ret = if func == FuncId::CurrentSchemas {
-        // PostgreSQL returns `name[]`; the runtime packs the visible schemas
-        // into a real array so subscripts behave like any other array.
-        SqlType::AnyArray
-      } else if matches!(func, FuncId::Greatest | FuncId::Least) {
+      if signature.variadic
+        && let Some(&target) = signature.arg_li.last()
+        && !is_any(target)
+      {
+        let var_target = if matches!(func, FuncId::TsRank | FuncId::TsRankCd) {
+          SqlType::Int4
+        } else if matches!(func, FuncId::JsonbSet | FuncId::JsonbInsert) {
+          SqlType::Bool
+        } else if matches!(func, FuncId::Lpad | FuncId::Rpad) {
+          SqlType::Text
+        } else {
+          target
+        };
+        for expr in arg_id_li.iter_mut().skip(fixed) {
+          *expr = self.cast_expr(*expr, var_target, CastContext::Implicit)?;
+        }
+      }
+      let ret = if matches!(func, FuncId::Greatest | FuncId::Least) {
         // The result follows the common supertype of every argument.
         if extremum_ty != SqlType::Unknown {
           extremum_ty
@@ -2057,6 +2119,9 @@ impl<C: CatalogView> Binder<'_, C> {
       )?;
       self.canonicalize(node, &format!("pg_catalog.{}", func.sql_name()))?;
       return Ok(node);
+    }
+    if allow_builtin && let Some(func) = PgSysFunc::from_name(&func_name) {
+      return self.bind_pg_sys_func(arena, func, arg_li);
     }
 
     let mut arg_id_li = Vec::new();
@@ -2786,11 +2851,6 @@ fn temporal_binary_type(op: &str, left: SqlType, right: SqlType) -> Option<SqlTy
 
 fn niladic_sys_func(name: &str) -> Option<FuncId> {
   match name.to_ascii_lowercase().as_str() {
-    "current_user" | "user" => Some(FuncId::CurrentUser),
-    "session_user" => Some(FuncId::SessionUser),
-    "current_role" => Some(FuncId::CurrentRole),
-    "current_catalog" => Some(FuncId::CurrentCatalog),
-    "current_schema" => Some(FuncId::CurrentSchema),
     "current_date" => Some(FuncId::CurrentDate),
     "current_time" => Some(FuncId::CurrentTime),
     "current_timestamp" => Some(FuncId::CurrentTimestamp),
@@ -2808,31 +2868,10 @@ fn variadic_arg_count_valid(func_id: FuncId, arg_cnt: usize) -> bool {
     | FuncId::PhrasetoTsquery
     | FuncId::WebsearchToTsquery => (1..=2).contains(&arg_cnt),
     FuncId::TsRank | FuncId::TsRankCd => (2..=3).contains(&arg_cnt),
-    FuncId::CurrentSetting
-    | FuncId::PgGetConstraintdef
-    | FuncId::PgGetTriggerdef
-    | FuncId::PgGetRuledef
-    | FuncId::PgGetViewdef
-    | FuncId::ObjDescription
-    | FuncId::PgRelationSize => (1..=2).contains(&arg_cnt),
-    FuncId::PgGetExpr | FuncId::PgGetIndexdef => {
-      (1..=3).contains(&arg_cnt) && (func_id != FuncId::PgGetExpr || arg_cnt >= 2)
-    }
-    FuncId::HasTablePrivilege
-    | FuncId::HasDatabasePrivilege
-    | FuncId::HasSchemaPrivilege
-    | FuncId::HasFunctionPrivilege
-    | FuncId::HasSequencePrivilege
-    | FuncId::PgHasRole => (2..=3).contains(&arg_cnt),
     FuncId::JsonbSet | FuncId::JsonbInsert => (3..=4).contains(&arg_cnt),
     FuncId::WidthBucket => (2..=4).contains(&arg_cnt),
     FuncId::JsonbBuildObject => arg_cnt % 2 == 0,
     FuncId::StringToArray | FuncId::ArrayToString => (2..=3).contains(&arg_cnt),
-    FuncId::PgAdvisoryLock
-    | FuncId::PgTryAdvisoryLock
-    | FuncId::PgAdvisoryUnlock
-    | FuncId::PgAdvisoryXactLock
-    | FuncId::PgTryAdvisoryXactLock => (1..=2).contains(&arg_cnt),
     FuncId::Substr | FuncId::Substring => (2..=3).contains(&arg_cnt),
     FuncId::Lpad | FuncId::Rpad => (2..=3).contains(&arg_cnt),
     FuncId::Btrim | FuncId::Ltrim | FuncId::Rtrim => (1..=2).contains(&arg_cnt),
@@ -2840,57 +2879,5 @@ fn variadic_arg_count_valid(func_id: FuncId, arg_cnt: usize) -> bool {
     FuncId::Age => (1..=2).contains(&arg_cnt),
     FuncId::Greatest | FuncId::Least => arg_cnt >= 1,
     _ => true,
-  }
-}
-
-fn sys_func_arg_target(func_id: FuncId, index: usize, arg_cnt: usize) -> Option<SqlType> {
-  match (func_id, index) {
-    (FuncId::CurrentSetting, 0) => Some(SqlType::Text),
-    (FuncId::CurrentSetting, 1) => Some(SqlType::Bool),
-    (FuncId::PgGetExpr, 0) => Some(SqlType::AnyElement),
-    (FuncId::PgGetExpr, 1) => Some(SqlType::Oid),
-    (FuncId::PgGetExpr, 2) => Some(SqlType::Bool),
-    (FuncId::PgGetIndexdef, 0) => Some(SqlType::Oid),
-    (FuncId::PgGetIndexdef, 1) => Some(SqlType::Int4),
-    (FuncId::PgGetIndexdef, 2) => Some(SqlType::Bool),
-    (
-      FuncId::PgGetConstraintdef
-      | FuncId::PgGetTriggerdef
-      | FuncId::PgGetRuledef
-      | FuncId::PgGetViewdef,
-      1,
-    ) => Some(SqlType::Bool),
-    (FuncId::ObjDescription, 0) => Some(SqlType::Oid),
-    (FuncId::ObjDescription, 1) => Some(SqlType::Text),
-    (FuncId::PgRelationSize, 0) => Some(SqlType::Regclass),
-    (FuncId::PgRelationSize, 1) => Some(SqlType::Text),
-    (
-      FuncId::HasTablePrivilege
-      | FuncId::HasDatabasePrivilege
-      | FuncId::HasSchemaPrivilege
-      | FuncId::HasFunctionPrivilege
-      | FuncId::HasSequencePrivilege
-      | FuncId::PgHasRole,
-      idx,
-    ) => {
-      if idx + 1 == arg_cnt {
-        Some(SqlType::Text)
-      } else {
-        Some(SqlType::AnyElement)
-      }
-    }
-    (
-      FuncId::PgAdvisoryLock
-      | FuncId::PgTryAdvisoryLock
-      | FuncId::PgAdvisoryUnlock
-      | FuncId::PgAdvisoryXactLock
-      | FuncId::PgTryAdvisoryXactLock,
-      _,
-    ) => Some(if arg_cnt == 2 {
-      SqlType::Int4
-    } else {
-      SqlType::Int8
-    }),
-    _ => func_id.signature().arg_li.get(index).copied(),
   }
 }

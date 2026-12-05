@@ -169,7 +169,7 @@ func_table! {
   Pow => "pow", [SqlType::Float8, SqlType::Float8], SqlType::Float8, false;
   Exp => "exp", [SqlType::Float8], SqlType::Float8, false;
   Ln => "ln", [SqlType::Float8], SqlType::Float8, false;
-  Log => "log", [SqlType::Float8], SqlType::Float8, false;
+  Log => "log", [SqlType::Float8], SqlType::Float8, true;
   Log10 => "log10", [SqlType::Float8], SqlType::Float8, false;
   Sign => "sign", [SqlType::Float8], SqlType::Float8, false;
   Mod => "mod", [SqlType::AnyElement, SqlType::AnyElement], SqlType::AnyElement, false;
@@ -192,66 +192,10 @@ func_table! {
   TsvectorConcat => "tsvector_concat", [SqlType::Text, SqlType::Text], SqlType::Text, false;
   Crc32 => "crc32", [SqlType::Text], SqlType::Int4, false;
   Random => "random", [], SqlType::Float8, false;
-  Version => "version", [], SqlType::Text, false;
-  CurrentDatabase => "current_database", [], SqlType::Name, false;
-  CurrentCatalog => "current_catalog", [], SqlType::Name, false;
-  CurrentSchema => "current_schema", [], SqlType::Name, false;
-  CurrentSchemas => "current_schemas", [SqlType::Bool], SqlType::Text, false;
-  CurrentUser => "current_user", [], SqlType::Name, false;
-  SessionUser => "session_user", [], SqlType::Name, false;
-  CurrentRole => "current_role", [], SqlType::Name, false;
-  CurrentTenant => "current_tenant", [], SqlType::Text, false;
-  CurrentSetting => "current_setting", [SqlType::Text], SqlType::Text, true;
-  SetConfig => "set_config", [SqlType::Text, SqlType::Text, SqlType::Bool], SqlType::Text, false;
-  PgBackendPid => "pg_backend_pid", [], SqlType::Int4, false;
-  PgIsInRecovery => "pg_is_in_recovery", [], SqlType::Bool, false;
-  PgIsOtherTempSchema => "pg_is_other_temp_schema", [], SqlType::Bool, true;
-  PgEncodingToChar => "pg_encoding_to_char", [SqlType::Int4], SqlType::Text, false;
   ToChar => "to_char", [SqlType::AnyElement, SqlType::Text], SqlType::Text, true;
   ToHex => "to_hex", [SqlType::Int8], SqlType::Text, false;
   Decode => "decode", [SqlType::Text, SqlType::Text], SqlType::Bytea, false;
   ToTimestamp => "to_timestamp", [SqlType::Float8], SqlType::TimestampTz, false;
-  PgTablespaceLocation => "pg_tablespace_location", [SqlType::Oid], SqlType::Text, false;
-  FormatType => "format_type", [SqlType::Oid, SqlType::Int4], SqlType::Text, false;
-  PgTypeof => "pg_typeof", [SqlType::AnyElement], SqlType::Text, false;
-  ToRegclass => "to_regclass", [SqlType::Text], SqlType::Regclass, false;
-  PgGetExpr => "pg_get_expr", [SqlType::AnyElement, SqlType::Oid], SqlType::Text, true;
-  PgGetIndexdef => "pg_get_indexdef", [SqlType::Oid], SqlType::Text, true;
-  PgGetConstraintdef => "pg_get_constraintdef", [SqlType::Oid], SqlType::Text, true;
-  PgGetTriggerdef => "pg_get_triggerdef", [SqlType::Oid], SqlType::Text, true;
-  PgGetRuledef => "pg_get_ruledef", [SqlType::Oid], SqlType::Text, true;
-  PgGetPartkeydef => "pg_get_partkeydef", [SqlType::Oid], SqlType::Text, false;
-  PgGetPartbounddef => "pg_get_partbounddef", [SqlType::Oid], SqlType::Text, false;
-  PgGetFunctiondef => "pg_get_functiondef", [SqlType::Oid], SqlType::Text, false;
-  PgGetFunctionArguments => "pg_get_function_arguments", [SqlType::Oid], SqlType::Text, false;
-  PgGetFunctionIdentityArguments => "pg_get_function_identity_arguments", [SqlType::Oid], SqlType::Text, false;
-  PgGetFunctionResult => "pg_get_function_result", [SqlType::Oid], SqlType::Text, false;
-  PgGetViewdef => "pg_get_viewdef", [SqlType::AnyElement], SqlType::Text, true;
-  PgGetUserbyid => "pg_get_userbyid", [SqlType::Oid], SqlType::Name, false;
-  QuoteIdent => "quote_ident", [SqlType::Text], SqlType::Text, false;
-  QuoteLiteral => "quote_literal", [SqlType::Text], SqlType::Text, false;
-  ObjDescription => "obj_description", [SqlType::Oid], SqlType::Text, true;
-  ShobjDescription => "shobj_description", [SqlType::Oid, SqlType::Text], SqlType::Text, false;
-  ColDescription => "col_description", [SqlType::Oid, SqlType::Int4], SqlType::Text, false;
-  PgRelationSize => "pg_relation_size", [SqlType::Regclass], SqlType::Int8, true;
-  PgTableSize => "pg_table_size", [SqlType::Regclass], SqlType::Int8, false;
-  PgTotalRelationSize => "pg_total_relation_size", [SqlType::Regclass], SqlType::Int8, false;
-  PgDatabaseSize => "pg_database_size", [SqlType::AnyElement], SqlType::Int8, false;
-  PgTablespaceSize => "pg_tablespace_size", [SqlType::AnyElement], SqlType::Int8, false;
-  PgSizePretty => "pg_size_pretty", [SqlType::Int8], SqlType::Text, false;
-  HasTablePrivilege => "has_table_privilege", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
-  HasDatabasePrivilege => "has_database_privilege", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
-  HasSchemaPrivilege => "has_schema_privilege", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
-  HasFunctionPrivilege => "has_function_privilege", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
-  HasSequencePrivilege => "has_sequence_privilege", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
-  PgHasRole => "pg_has_role", [SqlType::AnyElement, SqlType::Text], SqlType::Bool, true;
-  PgRelationIsPublishable => "pg_relation_is_publishable", [SqlType::Oid], SqlType::Bool, false;
-  PgAdvisoryLock => "pg_advisory_lock", [SqlType::Int8], SqlType::Void, true;
-  PgTryAdvisoryLock => "pg_try_advisory_lock", [SqlType::Int8], SqlType::Bool, true;
-  PgAdvisoryUnlock => "pg_advisory_unlock", [SqlType::Int8], SqlType::Bool, true;
-  PgAdvisoryUnlockAll => "pg_advisory_unlock_all", [], SqlType::Bool, false;
-  PgAdvisoryXactLock => "pg_advisory_xact_lock", [SqlType::Int8], SqlType::Void, true;
-  PgTryAdvisoryXactLock => "pg_try_advisory_xact_lock", [SqlType::Int8], SqlType::Bool, true;
   PgSleep => "pg_sleep", [SqlType::Float8], SqlType::Void, false;
   PgNotify => "pg_notify", [SqlType::Text, SqlType::Text], SqlType::Void, false;
   ExtFunc => "__ext_func", [], SqlType::AnyElement, true;
@@ -260,65 +204,6 @@ func_table! {
 impl FuncId {
   /// Whether evaluation requires the PostgreSQL session and virtual catalog context.
   pub const fn is_sys_func(self) -> bool {
-    matches!(
-      self,
-      Self::Version
-        | Self::CurrentDatabase
-        | Self::CurrentCatalog
-        | Self::CurrentSchema
-        | Self::CurrentSchemas
-        | Self::CurrentUser
-        | Self::SessionUser
-        | Self::CurrentRole
-        | Self::CurrentTenant
-        | Self::CurrentSetting
-        | Self::SetConfig
-        | Self::PgBackendPid
-        | Self::PgIsInRecovery
-        | Self::PgIsOtherTempSchema
-        | Self::PgEncodingToChar
-        | Self::PgTablespaceLocation
-        | Self::FormatType
-        | Self::PgTypeof
-        | Self::ToRegclass
-        | Self::PgGetExpr
-        | Self::PgGetIndexdef
-        | Self::PgGetConstraintdef
-        | Self::PgGetTriggerdef
-        | Self::PgGetRuledef
-        | Self::PgGetPartkeydef
-        | Self::PgGetPartbounddef
-        | Self::PgGetFunctiondef
-        | Self::PgGetFunctionArguments
-        | Self::PgGetFunctionIdentityArguments
-        | Self::PgGetFunctionResult
-        | Self::PgGetViewdef
-        | Self::PgGetUserbyid
-        | Self::QuoteIdent
-        | Self::QuoteLiteral
-        | Self::ObjDescription
-        | Self::ShobjDescription
-        | Self::ColDescription
-        | Self::PgRelationSize
-        | Self::PgTableSize
-        | Self::PgTotalRelationSize
-        | Self::PgDatabaseSize
-        | Self::PgTablespaceSize
-        | Self::PgSizePretty
-        | Self::HasTablePrivilege
-        | Self::HasDatabasePrivilege
-        | Self::HasSchemaPrivilege
-        | Self::HasFunctionPrivilege
-        | Self::HasSequencePrivilege
-        | Self::PgHasRole
-        | Self::PgRelationIsPublishable
-        | Self::PgAdvisoryLock
-        | Self::PgTryAdvisoryLock
-        | Self::PgAdvisoryUnlock
-        | Self::PgAdvisoryUnlockAll
-        | Self::PgAdvisoryXactLock
-        | Self::PgTryAdvisoryXactLock
-        | Self::ExtFunc
-    )
+    matches!(self, Self::ExtFunc)
   }
 }

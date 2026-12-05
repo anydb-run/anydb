@@ -45,13 +45,26 @@ pub(crate) fn call<'a>(
       Ok(Datum::Float8(value.ln()))
     }
     FuncId::Log => {
-      let value = as_f64(one(arg_li)?)?;
+      let (base, value) = match arg_li.len() {
+        1 => (10.0, as_f64(one(arg_li)?)?),
+        2 => (as_f64(one(arg_li)?)?, as_f64(two(arg_li)?)?),
+        _ => {
+          return Err(Error::ArgLen {
+            name: id.sql_name(),
+            expected: 1,
+            actual: arg_li.len(),
+          });
+        }
+      };
       if value <= 0.0 {
         return Err(Error::NumericInvalid(
           "cannot take logarithm of a non-positive number",
         ));
       }
-      Ok(Datum::Float8(value.log10()))
+      if base <= 0.0 || base == 1.0 {
+        return Err(Error::NumericInvalid("invalid logarithm base"));
+      }
+      Ok(Datum::Float8(value.ln() / base.ln()))
     }
     FuncId::Log10 => {
       let value = as_f64(one(arg_li)?)?;
@@ -69,7 +82,12 @@ pub(crate) fn call<'a>(
     }
     FuncId::Sign => {
       let value = as_f64(one(arg_li)?)?;
-      Ok(Datum::Float8(value.signum()))
+      // SQL `sign(0)` is zero, including `-0.0`; only a NaN propagates.
+      Ok(Datum::Float8(if value == 0.0 {
+        0.0
+      } else {
+        value.signum()
+      }))
     }
     FuncId::Random => Ok(Datum::Float8(fastrand::f64())),
     FuncId::WidthBucket => width_bucket(arg_li),
