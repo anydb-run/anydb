@@ -8,10 +8,9 @@
 
 use core::{fmt::Write, ops::Range};
 
-use anydb_base::{IndexId, ScopeId, TableId};
+use anydb_base::{IndexId, LockStrength, ScopeId, TableId};
 use anydb_plan::{ConflictAction, PlanId, PlanNode, PlanRef, SetOpKind, StmtKind};
 use anydb_sql_dialect::PgDialect;
-use anydb_base::LockStrength;
 use anydb_sql_ir::JoinKind;
 
 use crate::{

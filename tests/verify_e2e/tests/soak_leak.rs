@@ -17,12 +17,11 @@ use std::{
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, tier2::Tier2State};
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, MemAutoIdStore};
 use anydb_base::{
-  SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_TRANSACTION_TIMEOUT, TimeoutBudget, TimeoutCeiling,
+  LockStrength, LockWait, SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_kv::{KeyspaceCodec, MockCluster};
 use anydb_pg_spi::{AuthLookup, SessionAuth};
-use anydb_base::{LockStrength, LockWait};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{DeterministicRng, TestResult, exec_sql, loopback_pair};
 use hio::{MockRuntime, idle::idle_set_with, slab::SLOT_PER_PAGE};
@@ -249,8 +248,8 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
         .with_budget(TimeoutBudget::new(None, None, Some(deadline))),
     )
     .await?;
-    // The waiter first holds its own lock, so the timeout path below proves a
-    // genuine release instead of the absence of an acquisition.
+    // The waiter first holds its own lock, so the timeout path below proves the
+    // failed call neither leaks a probe lock nor releases earlier locks.
     waiter
       .lock_key_li(
         slice::from_ref(&waiter_key),
@@ -271,10 +270,20 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       .err()
       .ok_or("missing lock timeout")?;
     assert_eq!(err.sqlstate(), SQLSTATE_LOCK_NOT_AVAILABLE);
+    // A failed lock attempt keeps the pessimistic locks acquired by earlier
+    // statements; they are released only when the transaction rolls back. The
+    // probe key of the failed call must not be left behind.
+    let waiter_lock_li = cluster.txn_lock_li(waiter.start_ts());
+    assert_eq!(
+      waiter_lock_li.len(),
+      1,
+      "a timed-out wait must keep earlier statement locks"
+    );
+    assert_eq!(waiter_lock_li[0].key, codec.pack_key(&waiter_key));
     assert_eq!(
       cluster.lock_cnt(),
-      1,
-      "the timed-out waiter must release only its own lock"
+      2,
+      "the timed-out waiter must keep its own earlier lock and the owner's lock"
     );
     waiter.rollback().await?;
     assert_eq!(cluster.lock_cnt(), 1);

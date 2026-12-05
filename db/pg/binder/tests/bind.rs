@@ -1,10 +1,10 @@
 //! Four-level namespace, Mode A injection, system columns and DDL binding.
 
 use anydb_base::{
-  ColId, DatabaseId, PrivFlag, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  ColId, DatabaseId, LockStrength, LockWait, PrivFlag, RoleId, SchemaId, ScopeId, SqlType, TableId,
+  TenantId,
 };
 use anydb_catalog::ConstraintKind;
-use anydb_base::{LockStrength, LockWait};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, CatalogView, ConflictAction, Error, ForeignKey, MergeActionPlan, OFFLINE_DB_NAME,
