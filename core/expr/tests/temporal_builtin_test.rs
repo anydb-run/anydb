@@ -182,6 +182,36 @@ fn string_overload_evaluate_optional_argument() -> Result<(), Error> {
   let arg_li = [ExprId(0), ExprId(1), ExprId(2)];
   assert_eq!(text_of(&eval(&substr, &arg_li, ExprId(3))?), "bcd");
 
+  // A two-argument `substr` with a start at or below the first character
+  // returns the whole string, including the `i64` lower bound.
+  let two_arg = [ExprId(0), ExprId(1)];
+  for start in [i64::MIN, i64::MIN + 1, -3, 0] {
+    let node_li = [
+      ExprNode::Text("abcdef"),
+      ExprNode::Int8(start),
+      ExprNode::FuncCall {
+        id: FuncId::Substr,
+        arg_li: 0..2,
+      },
+    ];
+    assert_eq!(
+      text_of(&eval(&node_li, &two_arg, ExprId(2))?),
+      "abcdef",
+      "{start}"
+    );
+  }
+  // A start below the first character consumes the three-argument length.
+  let underflow = [
+    ExprNode::Text("abcdef"),
+    ExprNode::Int8(i64::MIN),
+    ExprNode::Int8(3),
+    ExprNode::FuncCall {
+      id: FuncId::Substr,
+      arg_li: 0..3,
+    },
+  ];
+  assert_eq!(text_of(&eval(&underflow, &arg_li, ExprId(3))?), "");
+
   let lpad = [
     ExprNode::Text("7"),
     ExprNode::Int4(3),

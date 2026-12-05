@@ -397,6 +397,24 @@ fn timezone_both_directions_dst_and_interval_clock() {
   );
   assert!(cast_text_to_interval("abc:00:00").is_err());
   assert!(cast_text_to_interval("-01:-30:00").is_err());
+
+  // A comma may separate the unit from the following field.
+  assert_eq!(
+    cast_text_to_interval("1 year, 2 months").expect("comma units"),
+    OwnedDatum::Interval(SqlInterval {
+      month: 14,
+      day: 0,
+      micro: 0,
+    })
+  );
+  assert_eq!(
+    cast_text_to_interval("1 day, 02:00:00").expect("comma day"),
+    OwnedDatum::Interval(SqlInterval {
+      month: 0,
+      day: 1,
+      micro: 7_200_000_000,
+    })
+  );
 }
 
 #[test]

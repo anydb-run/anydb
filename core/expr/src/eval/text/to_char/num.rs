@@ -340,7 +340,13 @@ pub(crate) fn render_numeric_value(value: &SqlDecimal, fmt: &str) -> String {
           out.push_str(ordinal_suffix(int_value(int_norm), upper));
         }
       }
-      NumToken::Roman(upper) => out.push_str(&roman_numeral(int_norm, upper)),
+      NumToken::Roman(upper) => {
+        if negative {
+          out.push_str(ROMAN_OVERFLOW);
+        } else {
+          out.push_str(&roman_numeral(int_norm, upper));
+        }
+      }
     }
   }
   out

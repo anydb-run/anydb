@@ -123,6 +123,10 @@ fn roman_template_renders_without_digit_slots() {
     (ExprNode::Int4(4), "rn", "iv"),
     (ExprNode::Int4(4), "FMRN", "IV"),
     (ExprNode::Int4(1994), "RN", "MCMXCIV"),
+    // PostgreSQL renders a negative, zero or above-3999 value as overflow.
+    (ExprNode::Int4(-4), "RN", "###############"),
+    (ExprNode::Int4(0), "RN", "###############"),
+    (ExprNode::Int4(4000), "RN", "###############"),
   ];
   for (value, format, want) in case_li {
     let node_li = numeric(value, format);

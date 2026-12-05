@@ -704,3 +704,59 @@ fn numeric_division_is_local_without_null_on_zero() {
   let ir = ExprIr::new(&modulo, &arg_li);
   assert!(is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
 }
+
+#[test]
+fn real_arithmetic_and_narrowing_cast_stay_local() {
+  let real_hint = [ColumnHint::new(SqlType::Float4)];
+  let hint = SchemaHint::new(&real_hint, &[]);
+  // TiKV evaluates both `Real` operands as `f64` and never rounds the result
+  // back to `f32`, so `float4` arithmetic disagrees with PostgreSQL.
+  for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul, BinaryOp::Div] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Float4(1.5),
+      ExprNode::Binary {
+        op,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    assert!(policy_of(&node_li, ExprId(2), &hint).is_local(), "{op:?}");
+  }
+
+  // The `float4` comparator itself remains exact.
+  let compare = [
+    ExprNode::Column(0),
+    ExprNode::Float4(0.0),
+    ExprNode::Binary {
+      op: BinaryOp::Lt,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert!(matches!(
+    policy_of(&compare, ExprId(2), &hint),
+    TiKvPushdownPolicy::GuardPushable(guard)
+      if guard.contains(PushdownGuard::NON_NAN_FLOAT)
+  ));
+
+  // Widening `float4` to `float8` is exact; narrowing back is not.
+  let widen = [
+    ExprNode::Column(0),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Float8,
+    },
+  ];
+  assert!(!policy_of(&widen, ExprId(1), &hint).is_local());
+  let double_hint = [ColumnHint::new(SqlType::Float8)];
+  let double = SchemaHint::new(&double_hint, &[]);
+  let narrow = [
+    ExprNode::Column(0),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Float4,
+    },
+  ];
+  assert!(policy_of(&narrow, ExprId(1), &double).is_local());
+}

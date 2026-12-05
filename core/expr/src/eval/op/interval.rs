@@ -79,7 +79,7 @@ pub(crate) fn parse_interval_text(raw: &str) -> Result<SqlInterval> {
     day: 0,
     micro: 0,
   };
-  let mut token_li = text.split_whitespace().peekable();
+  let mut token_li = text.split_whitespace();
   while let Some(token) = token_li.next() {
     let token = token.trim_end_matches(',');
     if token.is_empty() {
@@ -95,7 +95,9 @@ pub(crate) fn parse_interval_text(raw: &str) -> Result<SqlInterval> {
     let value: f64 = token
       .parse()
       .map_err(|_| Error::InvalidArgument("invalid interval literal"))?;
-    let unit = token_li.next().unwrap_or("second");
+    // The unit token may carry the separator of a multi-field literal such as
+    // `1 year, 2 months`.
+    let unit = token_li.next().unwrap_or("second").trim_end_matches(',');
     accumulate_interval(&mut out, value, unit)?;
   }
   Ok(out)
