@@ -451,18 +451,3 @@ impl TypeCatalog {
     self.id_map.get(&type_id)
   }
 }
-
-#[cfg(test)]
-mod test {
-  use super::*;
-
-  #[test]
-  fn numeric_type_id_rejects_the_reserved_value() {
-    let body = [STRUCT_FLAG | COMPATIBLE_FLAG, 0xff, 0xff, 0xff, 0xff, 0x0f];
-    let mut reader = Reader::new(&body);
-    assert!(matches!(
-      read_body(&mut reader, 0, true),
-      Err(Error::Corrupt("numeric type id is reserved"))
-    ));
-  }
-}

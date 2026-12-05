@@ -552,3 +552,32 @@ fn duplicate_snake_name_is_rejected() {
   );
   assert!(result.is_err());
 }
+
+#[test]
+fn numeric_type_id_rejects_the_reserved_value() {
+  // COMPATIBLE_STRUCT marker (0), 8-byte TypeDef header, then numeric type_id == u32::MAX.
+  let wire = [
+    type_id::COMPATIBLE_STRUCT as u8,
+    0,
+    6,
+    208,
+    175,
+    138,
+    106,
+    50,
+    144,
+    107,
+    0xc0,
+    0xff,
+    0xff,
+    0xff,
+    0xff,
+    0x0f,
+  ];
+  let mut reader = Reader::new(&wire);
+  let mut meta = MetaRead::default();
+  assert!(matches!(
+    meta.read_wire_info(&mut reader, 0),
+    Err(Error::Corrupt("numeric type id is reserved"))
+  ));
+}
