@@ -63,12 +63,12 @@ fn keyspace_upper_bound_matches_tikv_api_v2() {
   let upper = normal.api_v2_upper_bound();
   assert_eq!(upper.as_slice(), &[b'x', 0x12, 0x34, 0x57]);
   assert_eq!(upper.len(), KEYSPACE_PREFIX_LEN);
-  assert_eq!(normal.api_v2_end_key(), vec![b'x', 0x12, 0x34, 0x57]);
+  assert_eq!(upper.to_vec(), vec![b'x', 0x12, 0x34, 0x57]);
 
   let last = KeyspaceId::new(MAX_KEYSPACE_ID).unwrap();
   let upper = last.api_v2_upper_bound();
   assert_eq!(upper.as_slice(), b"y");
-  assert_eq!(last.api_v2_end_key(), vec![b'y']);
+  assert_eq!(upper.to_vec(), vec![b'y']);
 
   // The existing prefix range already ends at the same non-empty bound.
   let range = KeyPrefix::from_keyspace(last).range();

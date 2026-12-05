@@ -557,9 +557,6 @@ pub struct PessimisticLockRequest {
   /// Milliseconds to wait for a conflicting lock.
   #[prost(int64, tag = "8")]
   pub wait_timeout: i64,
-  /// Deprecated force flag.
-  #[prost(bool, tag = "9")]
-  pub force: bool,
   /// Return the current values.
   #[prost(bool, tag = "10")]
   pub return_values: bool,
@@ -606,12 +603,6 @@ pub struct PessimisticLockResponse {
   /// Per-key errors.
   #[prost(message, repeated, tag = "2")]
   pub error_li: Vec<KeyError>,
-  /// Deprecated commit timestamp.
-  #[prost(uint64, tag = "3")]
-  pub commit_ts: u64,
-  /// Deprecated value.
-  #[prost(bytes = "vec", tag = "4")]
-  pub value: Vec<u8>,
   /// Returned values.
   #[prost(bytes = "vec", repeated, tag = "5")]
   pub value_li: Vec<Vec<u8>>,
@@ -1323,12 +1314,6 @@ pub struct KeyError {
   /// Conflicting lock.
   #[prost(message, optional, boxed, tag = "1")]
   pub locked: Option<Box<LockInfo>>,
-  /// Retryable message kept for older clients.
-  #[prost(string, tag = "2")]
-  pub retryable: String,
-  /// Abort message kept for older clients.
-  #[prost(string, tag = "3")]
-  pub abort: String,
   /// Structured write conflict.
   #[prost(message, optional, boxed, tag = "4")]
   pub conflict: Option<Box<WriteConflict>>,
@@ -1656,23 +1641,6 @@ pub struct KvPair {
   pub value: Vec<u8>,
 }
 
-/// Wall clock breakdown of a request.
-#[derive(Clone, Copy, PartialEq, Message)]
-pub struct TimeDetail {
-  /// Off-CPU wait time in milliseconds.
-  #[prost(uint64, tag = "1")]
-  pub wait_wall_time_ms: u64,
-  /// Processing time in milliseconds.
-  #[prost(uint64, tag = "2")]
-  pub process_wall_time_ms: u64,
-  /// KV read time in milliseconds.
-  #[prost(uint64, tag = "3")]
-  pub kv_read_wall_time_ms: u64,
-  /// Total RPC time in nanoseconds.
-  #[prost(uint64, tag = "4")]
-  pub total_rpc_wall_time_ns: u64,
-}
-
 /// Nanosecond wall clock breakdown of a request.
 #[derive(Clone, Copy, PartialEq, Message)]
 pub struct TimeDetailV2 {
@@ -1829,9 +1797,6 @@ pub struct StoreSafeTsResponse {
 /// Execution details shared by write responses.
 #[derive(Clone, PartialEq, Message)]
 pub struct ExecDetailsV2 {
-  /// Legacy time detail.
-  #[prost(message, optional, tag = "1")]
-  pub time_detail: Option<TimeDetail>,
   /// Scan detail.
   #[prost(message, optional, tag = "2")]
   pub scan_detail_v2: Option<ScanDetailV2>,

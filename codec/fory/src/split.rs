@@ -1,5 +1,4 @@
 //! Record splitting compatible with the KV single-value size limit.
-//! limit.
 //!
 //! A record at `key` is stored at `key + tuple_int(0)` when it fits in
 //! [`SPLIT_RECORD_SIZE`]. Longer records are cut into consecutive chunks at
@@ -28,8 +27,6 @@ const CODE_INT_ZERO: u8 = 0x14;
 pub struct SplitConfig {
   /// Whether oversized values may occupy several keys.
   pub split_long: bool,
-  /// Whether an unsplit record omits the zero suffix for legacy layouts.
-  pub omit_unsplit_suffix: bool,
   /// Chunk size in bytes.
   pub chunk_size: usize,
 }
@@ -38,7 +35,6 @@ impl Default for SplitConfig {
   fn default() -> Self {
     Self {
       split_long: true,
-      omit_unsplit_suffix: false,
       chunk_size: SPLIT_RECORD_SIZE,
     }
   }
@@ -111,13 +107,8 @@ impl SplitHelper {
   pub fn split_with(key: &[u8], value: &[u8], config: &SplitConfig) -> Result<Vec<SplitPart>> {
     config.check()?;
     if value.len() <= config.chunk_size {
-      let part_key = if config.omit_unsplit_suffix {
-        key.to_vec()
-      } else {
-        Self::unsplit_key(key)
-      };
       return Ok(vec![SplitPart {
-        key: part_key,
+        key: Self::unsplit_key(key),
         value: value.to_vec(),
         suffix: UNSPLIT_SUFFIX,
       }]);

@@ -84,12 +84,6 @@ impl KeyspaceId {
     }
     SmallVec::from_buf(Self(self.0 + 1).api_v2_prefix())
   }
-
-  /// Exclusive upper bound as a plain vector, for callers that need `Vec`.
-  #[inline]
-  pub fn api_v2_end_key(self) -> Vec<u8> {
-    self.api_v2_upper_bound().into_vec()
-  }
 }
 
 /// Physical key prefix applied at the root of a `anydb` instance.
@@ -115,22 +109,6 @@ impl KeyPrefix {
   pub fn from_keyspace(keyspace_id: KeyspaceId) -> Self {
     Self {
       raw: SmallVec::from_buf(keyspace_id.api_v2_prefix()),
-    }
-  }
-
-  /// Copies a physical prefix slice.
-  #[inline]
-  pub fn from_slice(raw: &[u8]) -> Self {
-    Self {
-      raw: SmallVec::from_slice(raw),
-    }
-  }
-
-  /// Adopts an owned prefix byte vector.
-  #[inline]
-  pub fn from_vec(raw: Vec<u8>) -> Self {
-    Self {
-      raw: SmallVec::from_vec(raw),
     }
   }
 

@@ -542,12 +542,11 @@ impl DagPlan {
   /// TiKV's `BatchExecutorsRunner` only reads `executors` (the `executor_li`
   /// field) in bottom-up order and ignores `root_executor`, which is reserved
   /// for TiFlash. The linear chain is therefore flattened scan-first.
-  pub fn to_dag_request(&self, start_ts: u64) -> tipb::DagRequest {
+  pub fn to_dag_request(&self) -> tipb::DagRequest {
     let mut executor_li = Vec::new();
     flatten_node(&self.root, &mut executor_li);
     let out_col_cnt = u32::try_from(self.out_col_cnt()).unwrap_or(u32::MAX);
     tipb::DagRequest {
-      start_ts_fallback: start_ts,
       executor_li,
       root_executor: None,
       time_zone_offset: Some(self.time_zone_offset),
@@ -1970,7 +1969,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
     // The simulator executes the Rust-level plan directly and never reads the
     // encoded bytes, so only a real backend pays for the protobuf encoding.
     let dag_data = if self.backend.uses_encoded_plan() {
-      plan.to_dag_request(start_ts).encode_to_vec()
+      plan.to_dag_request().encode_to_vec()
     } else {
       Vec::new()
     };
@@ -2188,8 +2187,7 @@ pub fn pushdown_policy(
 ///
 /// Both response encodings are supported. `TypeChunk` reads the columnar
 /// `Chunk.row_data` layout (null bitmap, fixed-width values or an offset table
-/// plus variable-width bytes). `TypeDefault` reads sequential datum rows,
-/// which TiKV may place either in `SelectResponse.row_li` or inside
+/// plus variable-width bytes). `TypeDefault` reads sequential datum rows from
 /// `Chunk.row_data`.
 pub fn decode_select(out: &mut Vec<CoprRow>, data: &[u8], field_li: &[FieldType]) -> KvResult<()> {
   let resp = tipb::SelectResponse::decode(data)
@@ -2197,12 +2195,6 @@ pub fn decode_select(out: &mut Vec<CoprRow>, data: &[u8], field_li: &[FieldType]
   if resp.error.is_some() {
     return Err(KvError::Coprocessor(
       "tikv select response reported an error",
-    ));
-  }
-  for row in resp.row_li {
-    out.push(CoprRow::new(
-      row.handle,
-      decode_row_datum(&row.data, field_li)?,
     ));
   }
   let encode_type =
@@ -2220,17 +2212,6 @@ pub fn decode_select(out: &mut Vec<CoprRow>, data: &[u8], field_li: &[FieldType]
     }
   }
   Ok(())
-}
-
-/// Decodes one row-oriented datum payload against its output schema.
-fn decode_row_datum(data: &[u8], field_li: &[FieldType]) -> KvResult<Vec<CoprValue>> {
-  let mut cursor = data;
-  let mut col_li = Vec::new();
-  while !cursor.is_empty() {
-    let datum = anydb_tuple::decode(&mut cursor).map_err(KvError::Tuple)?;
-    col_li.push(datum_value(&datum, field_li.get(col_li.len())));
-  }
-  Ok(col_li)
 }
 
 /// Decodes one `TypeDefault` chunk whose `row_data` holds datum rows.

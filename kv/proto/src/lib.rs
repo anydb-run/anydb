@@ -1,9 +1,10 @@
 //! Checked-in pure Rust protobuf messages for the TiKV 9 protocol stack.
 //!
-//! The structs mirror `kvproto` revision `08fddd37` and `tipb` revision
-//! `cf70966b` field for field, so they encode and decode the exact wire format
-//! TiKV, PD and TiCDC speak. No `build.rs`, `protoc` or code generator runs at
-//! build time.
+//! The structs mirror the live `kvproto` revision `08fddd37` and `tipb`
+//! revision `cf70966b` wire fields, so they encode and decode the exact format
+//! TiKV, PD and TiCDC speak. Legacy helper fields that no live TiKV 9 path
+//! uses are omitted. No `build.rs`, `protoc` or code generator runs at build
+//! time.
 //!
 //! Every field name follows the workspace convention: singular names for a
 //! single value and a `_li` suffix for repeated values. The `#[prost]` tag

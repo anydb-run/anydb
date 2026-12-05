@@ -27,7 +27,6 @@ mod version;
 
 pub use array::{
   ParsedArrayText, PgArray, PgArrayBuilder, PgArrayRef, fixed_elem_width, parse_array_text,
-  parse_array_text_tokens,
 };
 pub use batch::{BatchChunk, ColumnChunk, SelVec};
 pub use checksum::crc32;

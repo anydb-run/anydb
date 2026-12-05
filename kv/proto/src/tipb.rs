@@ -1784,9 +1784,6 @@ pub struct UserIdentity {
 /// DAG request executed by TiKV.
 #[derive(Clone, PartialEq, Message)]
 pub struct DagRequest {
-  /// Deprecated start timestamp, now carried by the coprocessor request.
-  #[prost(uint64, tag = "1")]
-  pub start_ts_fallback: u64,
   /// Executors of the DAG.
   #[prost(message, repeated, tag = "2")]
   pub executor_li: Vec<Executor>,
@@ -1851,17 +1848,6 @@ pub struct Error {
   pub msg: String,
 }
 
-/// One row in the legacy row format.
-#[derive(Clone, PartialEq, Message)]
-pub struct Row {
-  /// Encoded handle.
-  #[prost(bytes = "vec", tag = "1")]
-  pub handle: Vec<u8>,
-  /// Encoded row data.
-  #[prost(bytes = "vec", tag = "2")]
-  pub data: Vec<u8>,
-}
-
 /// One row inside a chunk.
 #[derive(Clone, Copy, PartialEq, Message)]
 pub struct RowMeta {
@@ -1910,9 +1896,6 @@ pub struct SelectResponse {
   /// Request level error.
   #[prost(message, optional, tag = "1")]
   pub error: Option<Error>,
-  /// Legacy row format results.
-  #[prost(message, repeated, tag = "2")]
-  pub row_li: Vec<Row>,
   /// Chunk format results.
   #[prost(message, repeated, tag = "3")]
   pub chunk_li: Vec<Chunk>,
