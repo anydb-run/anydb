@@ -171,7 +171,7 @@ impl ForyType {
 
 /// One wire field or collection element type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FieldType {
+pub(crate) struct FieldType {
   /// Wire type id.
   pub id: u32,
   /// Whether a null reference flag precedes the value.
@@ -369,7 +369,7 @@ impl FieldDef {
   }
 
   /// Field metadata for this field.
-  pub fn field_type(&self) -> FieldType {
+  pub(crate) fn field_type(&self) -> FieldType {
     self.ty.field_type(self.nullable)
   }
 

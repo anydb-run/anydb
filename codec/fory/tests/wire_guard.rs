@@ -16,6 +16,18 @@ fn field(tag: u32, name: &str, ty: ForyType, nullable: bool) -> FieldDef {
   FieldDef::new(ColId::new(tag), name, ty, nullable).unwrap()
 }
 
+/// Encodes a TypeDef frame and reads it back through the streaming reader.
+fn type_def_round_trip(type_def: &TypeDef) -> TypeDef {
+  let mut out = Vec::new();
+  MetaWrite::default()
+    .write_type_info(&mut out, type_def)
+    .unwrap();
+  let mut reader = Reader::new(&out);
+  let mut meta = MetaRead::default();
+  let info = meta.read_wire_info(&mut reader, 0).unwrap();
+  meta.type_def(info.type_def.unwrap()).unwrap().clone()
+}
+
 #[test]
 fn latin1_string_rejects_non_ascii() {
   let mut reader = Reader::new(&[0x04, 0xff]);
@@ -258,11 +270,18 @@ fn top_level_optional_is_normalized_to_nullable() {
   .unwrap();
   assert!(field.nullable);
   assert_eq!(field.ty, ForyType::I32);
-  assert_eq!(field.field_type().nullable, field.nullable);
+  let schema = TypeDef::new(902, "OptionalTag", vec![field]).unwrap();
+  let back = type_def_round_trip(&schema);
+  assert_eq!(back.field_li[0].nullable, schema.field_li[0].nullable);
+  assert_eq!(back.field_li[0].ty, schema.field_li[0].ty);
 
   let named = FieldDef::by_name("y", ForyType::Optional(Box::new(ForyType::Text)), false);
   assert!(named.nullable);
   assert_eq!(named.ty, ForyType::Text);
+  let schema = TypeDef::new(u32::MAX, "OptionalNamed", vec![named]).unwrap();
+  let back = type_def_round_trip(&schema);
+  assert_eq!(back.field_li[0].nullable, schema.field_li[0].nullable);
+  assert_eq!(back.field_li[0].ty, schema.field_li[0].ty);
 }
 
 #[test]
@@ -330,7 +349,9 @@ fn typedef_new_normalizes_optional_literal() {
   let field = &schema.field_li[0];
   assert!(field.nullable);
   assert_eq!(field.ty, ForyType::I32);
-  assert_eq!(field.field_type().nullable, field.nullable);
+  let back = type_def_round_trip(&schema);
+  assert_eq!(back.field_li[0].nullable, field.nullable);
+  assert_eq!(back.field_li[0].ty, field.ty);
 }
 
 #[test]

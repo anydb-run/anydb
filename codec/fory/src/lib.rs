@@ -34,7 +34,7 @@ pub use meta::{MetaRead, MetaWrite, TypeCatalog, WireInfo};
 pub use row::{
   DecodeSpec, Projection, TableCodec, decode_payload, decode_shared, encode_payload, encode_shared,
 };
-pub use schema::{FieldDef, FieldSortKey, FieldType, ForyType, TypeDef};
+pub use schema::{FieldDef, FieldSortKey, ForyType, TypeDef};
 pub use split::{
   SPLIT_RECORD_SIZE, SPLIT_VALUE_MAX, SplitHelper, SplitJoiner, SplitPart, SplitRecord,
 };

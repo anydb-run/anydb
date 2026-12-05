@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+
 use anydb_base::ColId;
 use anydb_fory::{
-  DecodeContext, FieldDef, ForyDecode, ForyType, ForyTypeDef, MetaRead, MetaWrite, Result, TypeDef,
-  type_id,
+  DecodeContext, EncodeContext, Error, FieldDef, ForyDecode, ForyEncode, ForyType, ForyTypeDef,
+  MetaRead, MetaWrite, Result, TypeDef, type_id,
 };
 
 #[ctor::ctor(unsafe)]
@@ -24,6 +26,39 @@ fn wire(type_def: &TypeDef) -> Vec<u8> {
 
 fn decode<T: for<'a> ForyDecode<'a> + ForyTypeDef>(raw: &[u8]) -> Result<T> {
   DecodeContext::new(raw).read_root::<T>()
+}
+
+/// Builds a root payload whose TypeDef and body come from the remote schema.
+fn wire_value(type_def: &TypeDef, value: &impl ForyEncode) -> Vec<u8> {
+  let mut out = vec![type_id::HEAD_XLANG, type_id::REF_NOT_NULL as u8];
+  MetaWrite::default()
+    .write_type_info(&mut out, type_def)
+    .unwrap();
+  value.encode(&mut EncodeContext::new(&mut out)).unwrap();
+  out
+}
+
+fn list_schema(type_id: u32, name: &str, elem: ForyType) -> TypeDef {
+  TypeDef::new(
+    type_id,
+    name,
+    vec![field(0, "v", ForyType::List(Box::new(elem)), false)],
+  )
+  .unwrap()
+}
+
+fn map_schema(type_id: u32, name: &str, key: ForyType, value: ForyType) -> TypeDef {
+  TypeDef::new(
+    type_id,
+    name,
+    vec![field(
+      0,
+      "v",
+      ForyType::Map(Box::new(key), Box::new(value)),
+      false,
+    )],
+  )
+  .unwrap()
 }
 
 struct NonNullInt;
@@ -144,6 +179,60 @@ impl<'a> ForyDecode<'a> for MixedNamed {
   }
 }
 
+const LIST_ID: u32 = 710;
+const MAP_ID: u32 = 711;
+
+struct VecI8;
+
+impl ForyTypeDef for VecI8 {
+  const TYPE_ID: u32 = LIST_ID;
+
+  fn type_def() -> Result<TypeDef> {
+    Ok(list_schema(LIST_ID, "VecI8", ForyType::I8))
+  }
+}
+
+impl<'a> ForyDecode<'a> for VecI8 {
+  fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
+    let _ = Vec::<i8>::decode(ctx)?;
+    Ok(Self)
+  }
+}
+
+struct VecI32;
+
+impl ForyTypeDef for VecI32 {
+  const TYPE_ID: u32 = LIST_ID;
+
+  fn type_def() -> Result<TypeDef> {
+    Ok(list_schema(LIST_ID, "VecI32", ForyType::I32))
+  }
+}
+
+impl<'a> ForyDecode<'a> for VecI32 {
+  fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
+    let _ = Vec::<i32>::decode(ctx)?;
+    Ok(Self)
+  }
+}
+
+struct MapI32;
+
+impl ForyTypeDef for MapI32 {
+  const TYPE_ID: u32 = MAP_ID;
+
+  fn type_def() -> Result<TypeDef> {
+    Ok(map_schema(MAP_ID, "MapI32", ForyType::I32, ForyType::I32))
+  }
+}
+
+impl<'a> ForyDecode<'a> for MapI32 {
+  fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
+    let _ = BTreeMap::<i32, i32>::decode(ctx)?;
+    Ok(Self)
+  }
+}
+
 #[test]
 fn nullable_mismatch_is_rejected() {
   let remote = TypeDef::new(
@@ -219,4 +308,48 @@ fn numeric_definition_with_named_field_decodes() {
   // name-identified field, even though its local id is numeric.
   let raw = wire(&MixedNamed::type_def().unwrap());
   assert!(decode::<MixedNamed>(&raw).is_ok());
+}
+
+#[test]
+fn list_element_signedness_mismatch_is_rejected() {
+  let remote = list_schema(LIST_ID, "RemoteU8", ForyType::U8);
+  let raw = wire_value(&remote, &vec![1u8]);
+  assert!(matches!(
+    decode::<VecI8>(&raw),
+    Err(Error::Corrupt("wire field type does not match"))
+  ));
+}
+
+#[test]
+fn list_optional_element_mismatch_is_rejected() {
+  let remote = list_schema(
+    LIST_ID,
+    "RemoteOptional",
+    ForyType::Optional(Box::new(ForyType::I32)),
+  );
+  let raw = wire_value(&remote, &vec![Some(7i32)]);
+  assert!(matches!(
+    decode::<VecI32>(&raw),
+    Err(Error::Corrupt("wire field nullability does not match"))
+  ));
+}
+
+#[test]
+fn map_key_type_mismatch_is_rejected() {
+  let remote = map_schema(MAP_ID, "RemoteMap", ForyType::U32, ForyType::U32);
+  let raw = wire_value(&remote, &BTreeMap::from([(1u32, 2u32)]));
+  assert!(matches!(
+    decode::<MapI32>(&raw),
+    Err(Error::Corrupt("wire field type does not match"))
+  ));
+}
+
+#[test]
+fn empty_list_element_mismatch_is_rejected() {
+  let remote = list_schema(LIST_ID, "RemoteText", ForyType::Text);
+  let raw = wire_value(&remote, &Vec::<String>::new());
+  assert!(matches!(
+    decode::<VecI32>(&raw),
+    Err(Error::Corrupt("wire field type does not match"))
+  ));
 }
