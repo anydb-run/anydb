@@ -70,6 +70,18 @@ impl ForyEncode for TypedPoint {
 }
 
 impl<'a> ForyDecode<'a> for TypedPoint {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    Ok(Some(point_schema()))
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let y = i64::decode(ctx)?;
     let x = i32::decode(ctx)?;
@@ -155,6 +167,18 @@ impl ForyEncode for TypedContainer {
 }
 
 impl<'a> ForyDecode<'a> for TypedContainer {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let opt = Option::<i32>::decode(ctx)?;
     let tag_li = Vec::<String>::decode(ctx)?;
@@ -244,6 +268,18 @@ impl ForyEncode for TypedInner {
 }
 
 impl<'a> ForyDecode<'a> for TypedInner {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     Ok(Self {
       x: i32::decode(ctx)?,
@@ -311,6 +347,18 @@ impl ForyEncode for TypedCollection {
 }
 
 impl<'a> ForyDecode<'a> for TypedCollection {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    <Self as ForyTypeDef>::type_def().map(Some)
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let item_li = Vec::<TypedInner>::decode(ctx)?;
     let opt_li = Vec::<Option<i32>>::decode(ctx)?;

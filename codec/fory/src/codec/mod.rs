@@ -24,12 +24,6 @@ pub trait ForyEncode {
   /// Wire type id written into field metadata.
   fn fory_type_id() -> u32;
 
-  /// User type id when this value carries struct metadata.
-  #[inline]
-  fn type_id_opt() -> Option<u32> {
-    None
-  }
-
   /// Whether a collection owner must write this value's type metadata once.
   #[inline]
   fn needs_type_info() -> bool {
@@ -67,6 +61,21 @@ pub trait ForyEncode {
 
 /// A value that reads its own Fory body.
 pub trait ForyDecode<'a>: Sized {
+  /// Wire type id this decoder accepts in inline collection metadata.
+  fn fory_type_id() -> u32;
+
+  /// Whether a collection owner must carry this value's type metadata.
+  #[inline]
+  fn needs_type_info() -> bool {
+    false
+  }
+
+  /// Static TypeDef used to validate inline collection metadata.
+  #[inline]
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    Ok(None)
+  }
+
   /// Whether this value is an optional wrapper.
   #[inline]
   fn is_option() -> bool {

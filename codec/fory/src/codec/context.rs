@@ -189,12 +189,37 @@ impl<'a> DecodeContext<'a> {
     }
   }
 
-  /// Consumes one inline collection element type header.
-  pub(crate) fn skip_type_info(&mut self) -> Result<()> {
-    self
-      .meta
-      .read_wire_info(&mut self.reader, self.depth)
-      .map(|_| ())
+  /// Validates one inline collection element, key or value type header.
+  ///
+  /// A declared type must not carry metadata; an inline header must name the
+  /// decoder's own wire kind, and a kind that describes a TypeDef must match
+  /// the statically declared definition.
+  pub(crate) fn validate_collection_type<T: ForyDecode<'a>>(
+    &mut self,
+    declared: bool,
+  ) -> Result<()> {
+    if declared {
+      return if T::needs_type_info() {
+        Err(Error::Corrupt(
+          "collection element type metadata is required",
+        ))
+      } else {
+        Ok(())
+      };
+    }
+    let info = self.meta.read_wire_info(&mut self.reader, self.depth)?;
+    if !tid::compatible_wire_id(T::fory_type_id(), info.id) {
+      return Err(Error::Corrupt(
+        "wire collection element type does not match",
+      ));
+    }
+    if let Some(expected) = T::type_def_opt()? {
+      let index = info.type_def.ok_or(Error::Corrupt(
+        "collection element type metadata is missing",
+      ))?;
+      self.validate_wire(index, &expected)?;
+    }
+    Ok(())
   }
 
   fn validate_wire(&self, index: usize, expected: &TypeDef) -> Result<()> {

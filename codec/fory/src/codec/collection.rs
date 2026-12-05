@@ -21,11 +21,6 @@ impl<T: ForyEncode> ForyEncode for Vec<T> {
     tid::LIST
   }
 
-  #[inline]
-  fn type_id_opt() -> Option<u32> {
-    T::type_id_opt()
-  }
-
   fn encode(&self, ctx: &mut EncodeContext<'_>) -> Result<()> {
     let len = u32::try_from(self.len()).map_err(|_| Error::Value("list is too long"))?;
     put_var_u32(ctx.out(), len);
@@ -53,6 +48,11 @@ impl<T: ForyEncode> ForyEncode for Vec<T> {
 }
 
 impl<'a, T: ForyDecode<'a>> ForyDecode<'a> for Vec<T> {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::LIST
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let len = ctx.reader().read_var_u32()? as usize;
     if len > MAX_CONTAINER_ITEM {
@@ -70,11 +70,7 @@ impl<'a, T: ForyDecode<'a>> ForyDecode<'a> for Vec<T> {
     if has_null && !T::is_option() {
       return Err(Error::Value("nullable elements require Option"));
     }
-    if !declared {
-      // The inline element type is validated by the depth-limited metadata
-      // reader even when the element decoder ignores it.
-      ctx.skip_type_info()?;
-    }
+    ctx.validate_collection_type::<T>(declared)?;
     ctx.with_depth(|ctx| {
       let capacity = len
         .min(ctx.peek_reader().remaining())
@@ -110,6 +106,11 @@ impl<K: ForyEncode, V: ForyEncode> ForyEncode for BTreeMap<K, V> {
 }
 
 impl<'a, K: ForyDecode<'a> + Ord, V: ForyDecode<'a>> ForyDecode<'a> for BTreeMap<K, V> {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::MAP
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let len = ctx.reader().read_var_u32()? as usize;
     let mut map = BTreeMap::new();
@@ -138,6 +139,11 @@ where
   K: ForyDecode<'a> + Hash + Eq,
   V: ForyDecode<'a>,
 {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::MAP
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let len = ctx.reader().read_var_u32()? as usize;
     let mut map = HashMap::default();
@@ -258,9 +264,7 @@ where
     let key_declared = header & tid::DECL_KEY_TYPE != 0;
     let value_declared = header & tid::DECL_VALUE_TYPE != 0;
     if header & tid::VALUE_NULL != 0 {
-      if !key_declared {
-        ctx.skip_type_info()?;
-      }
+      ctx.validate_collection_type::<K>(key_declared)?;
       let key = K::decode(ctx)?;
       let value = V::null_value()?;
       insert(key, value);
@@ -271,12 +275,8 @@ where
     if chunk == 0 || chunk > len - read {
       return Err(Error::Corrupt("map chunk exceeds the entry count"));
     }
-    if !key_declared {
-      ctx.skip_type_info()?;
-    }
-    if !value_declared {
-      ctx.skip_type_info()?;
-    }
+    ctx.validate_collection_type::<K>(key_declared)?;
+    ctx.validate_collection_type::<V>(value_declared)?;
     for _ in 0..chunk {
       let before = ctx.peek_reader().position();
       let key = K::decode(ctx)?;

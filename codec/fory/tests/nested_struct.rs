@@ -82,6 +82,18 @@ impl ForyEncode for Leaf {
 }
 
 impl<'a> ForyDecode<'a> for Leaf {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    Ok(Some(leaf_schema()))
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     Ok(Self {
       x: i32::decode(ctx)?,
@@ -119,6 +131,18 @@ impl ForyEncode for Mid {
 }
 
 impl<'a> ForyDecode<'a> for Mid {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    Ok(Some(mid_schema()))
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let tail = i64::decode(ctx)?;
     let leaf = ctx.read_struct_field::<Leaf>()?;
@@ -155,6 +179,18 @@ impl ForyEncode for Root {
 }
 
 impl<'a> ForyDecode<'a> for Root {
+  fn fory_type_id() -> u32 {
+    type_id::COMPATIBLE_STRUCT
+  }
+
+  fn needs_type_info() -> bool {
+    true
+  }
+
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    Ok(Some(root_schema()))
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let mid = ctx.read_struct_field::<Mid>()?;
     let opt = ctx.read_opt_struct_field::<Mid>()?;

@@ -253,17 +253,33 @@ pub(crate) fn canonical_order(
   field_li: &[Field<'_>],
   scope: &[&str],
 ) -> Vec<usize> {
+  // Name-identified fields compare by their canonical snake_case name, as
+  // Apache Fory does; precompute it once instead of per comparison.
+  let snake_li: Vec<String> = field_li
+    .iter()
+    .map(|field| to_snake_case(field.name))
+    .collect();
+  let key_li: Vec<FieldSortKey<'_>> = field_li
+    .iter()
+    .zip(&snake_li)
+    .map(|(field, name)| sort_key(ctx, field, name, scope))
+    .collect();
   let mut order_li: Vec<usize> = (0..field_li.len()).collect();
   order_li.sort_by(|&left, &right| {
-    let (Some(left_field), Some(right_field)) = (field_li.get(left), field_li.get(right)) else {
+    let (Some(left_key), Some(right_key)) = (key_li.get(left), key_li.get(right)) else {
       return Ordering::Equal;
     };
-    sort_key(ctx, left_field, scope).compare(&sort_key(ctx, right_field, scope))
+    left_key.compare(right_key)
   });
   order_li
 }
 
-fn sort_key<'a>(ctx: &RenderCtx<'_>, field: &Field<'a>, scope: &[&str]) -> FieldSortKey<'a> {
+fn sort_key<'n>(
+  ctx: &RenderCtx<'_>,
+  field: &Field<'_>,
+  name: &'n str,
+  scope: &[&str],
+) -> FieldSortKey<'n> {
   let (primitive, compressed, sort_size, wire_id) = match &field.ty {
     TypeExpr::Scalar(kind) => {
       let ty = scalar_fory_type(*kind);
@@ -280,7 +296,7 @@ fn sort_key<'a>(ctx: &RenderCtx<'_>, field: &Field<'a>, scope: &[&str]) -> Field
   };
   FieldSortKey {
     tag: field.tag,
-    name: field.name,
+    name,
     nullable: field.optional,
     primitive,
     compressed,

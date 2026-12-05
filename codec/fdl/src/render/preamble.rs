@@ -75,6 +75,10 @@ pub(crate) fn render_fdl_bin(out: &mut String, level: usize) {
   line(out, level, "}");
   out.push('\n');
   line(out, level, "impl<'a> ForyDecode<'a> for FdlBytes {");
+  line(out, level + 1, "fn fory_type_id() -> u32 {");
+  line(out, level + 2, "type_id::BINARY");
+  line(out, level + 1, "}");
+  out.push('\n');
   line(
     out,
     level + 1,

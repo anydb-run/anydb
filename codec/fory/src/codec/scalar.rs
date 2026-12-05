@@ -40,8 +40,13 @@ macro_rules! encode_fixed {
 }
 
 macro_rules! decode_fixed {
-  ($ty:ty, $method:ident) => {
+  ($ty:ty, $id:expr, $method:ident) => {
     impl<'a> ForyDecode<'a> for $ty {
+      #[inline]
+      fn fory_type_id() -> u32 {
+        $id
+      }
+
       #[inline]
       fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
         ctx.reader().$method()
@@ -60,16 +65,21 @@ encode_fixed!(f64, tid::FLOAT64, push_f64);
 encode_fixed!(i128, tid::INT128, push_i128);
 encode_fixed!(u128, tid::U128, push_u128);
 
-decode_fixed!(i8, read_i8);
-decode_fixed!(u8, read_u8);
-decode_fixed!(i16, read_i16);
-decode_fixed!(u16, read_u16);
-decode_fixed!(f32, read_f32);
-decode_fixed!(f64, read_f64);
-decode_fixed!(i128, read_i128);
-decode_fixed!(u128, read_u128);
+decode_fixed!(i8, tid::INT8, read_i8);
+decode_fixed!(u8, tid::UINT8, read_u8);
+decode_fixed!(i16, tid::INT16, read_i16);
+decode_fixed!(u16, tid::UINT16, read_u16);
+decode_fixed!(f32, tid::FLOAT32, read_f32);
+decode_fixed!(f64, tid::FLOAT64, read_f64);
+decode_fixed!(i128, tid::INT128, read_i128);
+decode_fixed!(u128, tid::U128, read_u128);
 
 impl<'a> ForyDecode<'a> for bool {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::BOOL
+  }
+
   #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     Ok(ctx.reader().read_u8()? != 0)
@@ -91,6 +101,11 @@ impl ForyEncode for i32 {
 
 impl<'a> ForyDecode<'a> for i32 {
   #[inline]
+  fn fory_type_id() -> u32 {
+    tid::VARINT32
+  }
+
+  #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     ctx.reader().read_var_i32()
   }
@@ -110,6 +125,11 @@ impl ForyEncode for u32 {
 }
 
 impl<'a> ForyDecode<'a> for u32 {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::VAR_UINT32
+  }
+
   #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     ctx.reader().read_var_u32()
@@ -131,6 +151,11 @@ impl ForyEncode for i64 {
 
 impl<'a> ForyDecode<'a> for i64 {
   #[inline]
+  fn fory_type_id() -> u32 {
+    tid::VARINT64
+  }
+
+  #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     ctx.reader().read_var_i64()
   }
@@ -150,6 +175,11 @@ impl ForyEncode for u64 {
 }
 
 impl<'a> ForyDecode<'a> for u64 {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::VAR_UINT64
+  }
+
   #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     ctx.reader().read_var_u64()
@@ -197,12 +227,22 @@ impl ForyEncode for String {
 
 impl<'a> ForyDecode<'a> for &'a str {
   #[inline]
+  fn fory_type_id() -> u32 {
+    tid::STRING
+  }
+
+  #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     ctx.reader().read_str()
   }
 }
 
 impl<'a> ForyDecode<'a> for String {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::STRING
+  }
+
   #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     ctx.reader().read_str().map(str::to_owned)
@@ -235,6 +275,11 @@ impl ForyEncode for &[u8] {
 
 impl<'a> ForyDecode<'a> for &'a [u8] {
   #[inline]
+  fn fory_type_id() -> u32 {
+    tid::BINARY
+  }
+
+  #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     ctx.reader().read_bin()
   }
@@ -253,6 +298,11 @@ impl ForyEncode for Uuid {
 }
 
 impl<'a> ForyDecode<'a> for Uuid {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::BINARY
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let raw = ctx.reader().read_bin()?;
     let raw: [u8; 16] = raw
@@ -276,6 +326,11 @@ impl ForyEncode for Timestamp {
 }
 
 impl<'a> ForyDecode<'a> for Timestamp {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::TIMESTAMP
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let (sec, nano) = ctx.reader().read_timestamp()?;
     Timestamp::new(sec, nano as i32).map_err(|_| Error::Corrupt("timestamp is out of range"))
@@ -295,6 +350,11 @@ impl ForyEncode for SqlDecimal {
 }
 
 impl<'a> ForyDecode<'a> for SqlDecimal {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::DECIMAL
+  }
+
   #[inline]
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     decimal::read_numeric(ctx.reader())
@@ -332,6 +392,11 @@ impl ForyEncode for Value {
 }
 
 impl<'a> ForyDecode<'a> for Value {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    tid::STRING
+  }
+
   fn decode(ctx: &mut DecodeContext<'a>) -> Result<Self> {
     let text = ctx.reader().read_str()?;
     sonic_rs::from_str(text).map_err(|_| Error::Corrupt("json text is invalid"))
@@ -342,11 +407,6 @@ impl<T: ForyEncode> ForyEncode for Option<T> {
   #[inline]
   fn fory_type_id() -> u32 {
     T::fory_type_id()
-  }
-
-  #[inline]
-  fn type_id_opt() -> Option<u32> {
-    T::type_id_opt()
   }
 
   #[inline]
@@ -392,6 +452,21 @@ impl<T: ForyEncode> ForyEncode for Option<T> {
 }
 
 impl<'a, T: ForyDecode<'a>> ForyDecode<'a> for Option<T> {
+  #[inline]
+  fn fory_type_id() -> u32 {
+    T::fory_type_id()
+  }
+
+  #[inline]
+  fn needs_type_info() -> bool {
+    T::needs_type_info()
+  }
+
+  #[inline]
+  fn type_def_opt() -> Result<Option<TypeDef>> {
+    T::type_def_opt()
+  }
+
   #[inline]
   fn is_option() -> bool {
     true
