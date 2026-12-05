@@ -198,7 +198,7 @@ fn concat_builtin_follows_the_null_policy() -> Result<(), Error> {
 }
 
 #[test]
-fn float_text_output_uses_postgresql_special_spellings() -> Result<(), Error> {
+fn float_text_output_uses_postgresql_special_spelling() -> Result<(), Error> {
   let value_li = [
     (Datum::Float4(f32::INFINITY), "Infinity"),
     (Datum::Float4(f32::NEG_INFINITY), "-Infinity"),
