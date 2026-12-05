@@ -151,11 +151,6 @@ where
 }
 
 fn put_collection_type<T: ForyEncode>(ctx: &mut EncodeContext<'_>) -> Result<()> {
-  if let Some(type_id) = T::type_id_opt()
-    && ctx.has_type(type_id)
-  {
-    return ctx.write_type_ref(type_id);
-  }
   let type_def =
     T::type_def_opt()?.ok_or(Error::Value("collection element type metadata is missing"))?;
   ctx.write_type_def(&type_def)

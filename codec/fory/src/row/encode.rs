@@ -8,7 +8,11 @@ use crate::{
   decimal,
   error::{Error, Result},
   meta::{MetaWrite, TypeCatalog},
-  row::coerce::{datum_to_bool, datum_to_f64, datum_to_i128, datum_to_u128},
+  row::{
+    DecodeSpec, Projection,
+    coerce::{datum_to_bool, datum_to_f64, datum_to_i128, datum_to_u128},
+    decode_shared,
+  },
   schema::{ForyType, TypeDef},
   type_id as tid,
   wire::{
@@ -164,11 +168,13 @@ pub(crate) fn encode_value(
       let type_def = catalog
         .get_type(*type_id)
         .ok_or(Error::Schema("nested struct type is not defined"))?;
-      validate_raw(raw, ty.base(), Some(catalog))?;
-      if let Some(meta) = meta {
-        meta.write_type_info(out, type_def)?;
+      match meta {
+        Some(meta) => encode_nested(out, type_def, raw, catalog, meta)?,
+        None => {
+          validate_raw(raw, ty.base(), Some(catalog))?;
+          out.extend_from_slice(raw);
+        }
       }
-      out.extend_from_slice(raw);
     }
     ForyType::List(_) | ForyType::Map(..) => {
       let raw = datum
@@ -181,6 +187,33 @@ pub(crate) fn encode_value(
     ForyType::Opaque => return Err(Error::Value("value type has no local representation")),
   }
   Ok(())
+}
+
+/// Re-encodes one shared-form struct body with inline TypeDef headers.
+///
+/// A self-describing payload must carry a type header for every nested struct,
+/// at every depth, because the reader resolves each level from the stream
+/// table. The raw body supplied by the row is shared-form, so it is decoded
+/// once with the catalog definition and re-encoded under the stream metadata
+/// table, which also assigns stream-global type indices.
+fn encode_nested(
+  out: &mut Vec<u8>,
+  type_def: &TypeDef,
+  raw: &[u8],
+  catalog: &TypeCatalog,
+  meta: &mut MetaWrite,
+) -> Result<()> {
+  let mut numeric_li = Vec::new();
+  let spec = DecodeSpec {
+    remote: type_def,
+    local: type_def,
+    catalog: Some(catalog),
+    projection: Projection::All,
+    missing: Datum::Null,
+  };
+  let row = decode_shared(raw, spec, &mut numeric_li)?;
+  meta.write_type_info(out, type_def)?;
+  encode_body(out, type_def, &row, Some(catalog), Some(meta))
 }
 
 /// Checks that a raw nested body is exactly one well-formed Fory value.

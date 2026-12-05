@@ -14,7 +14,7 @@ use crate::{
   meta::{MetaRead, MetaWrite, TypeCatalog},
   schema::TypeDef,
   type_id as tid,
-  wire::Reader,
+  wire::{Reader, read_root_header},
 };
 
 /// Requested Tag-ID projection.
@@ -71,7 +71,7 @@ impl<'a> TableCodec<'a> {
   }
 
   /// Builds a table codec from one shared catalog version.
-  pub fn from_catalog(catalog: &'a TypeCatalog, table_id: u64, schema_ver: u32) -> Result<Self> {
+  fn from_catalog(catalog: &'a TypeCatalog, table_id: u64, schema_ver: u32) -> Result<Self> {
     let schema = catalog
       .get(table_id, schema_ver)
       .ok_or(Error::Schema("table schema version is not defined"))?;
@@ -110,6 +110,10 @@ impl TypeCatalog {
 }
 
 /// Encodes a self-describing payload whose first value inlines the TypeDef.
+///
+/// Nested struct fields take shared-schema bodies as produced by
+/// [`encode_shared`]; they are re-encoded with an inline TypeDef header at every
+/// depth so the payload stays readable without the catalog.
 pub fn encode_payload(
   row: &RowSlice<'_>,
   schema: &TypeDef,
@@ -125,6 +129,9 @@ pub fn encode_payload(
 }
 
 /// Decodes a self-describing payload, mapping remote fields onto `local`.
+///
+/// Nested struct fields are returned as the in-payload body, which keeps the
+/// inline TypeDef headers of deeper levels.
 pub fn decode_payload<'r>(
   raw: &'r [u8],
   local: &TypeDef,
@@ -133,20 +140,7 @@ pub fn decode_payload<'r>(
   numeric_li: &'r mut Vec<SqlDecimal>,
 ) -> Result<RowSlice<'r>> {
   let mut reader = Reader::new(raw);
-  let head = reader.read_u8()?;
-  if head & !(tid::HEAD_XLANG | tid::HEAD_OUT_OF_BAND) != 0 {
-    return Err(Error::Corrupt("root header bitmap is invalid"));
-  }
-  if head & tid::HEAD_OUT_OF_BAND != 0 {
-    return Err(Error::Corrupt("out-of-band payloads are unsupported"));
-  }
-  let flag = reader.read_i8()?;
-  if flag == tid::REF_NULL {
-    return Err(Error::Corrupt("root value is null"));
-  }
-  if flag != tid::REF_NOT_NULL && flag != tid::REF_VALUE {
-    return Err(Error::Corrupt("root reference flag is invalid"));
-  }
+  read_root_header(&mut reader)?;
   let mut meta = MetaRead::default();
   let index = meta.read_type_info(&mut reader, 0)?;
   let remote = meta.type_def_rc(index)?;

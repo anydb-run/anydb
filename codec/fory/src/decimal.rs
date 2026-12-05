@@ -8,7 +8,7 @@ use bigdecimal::{
 
 use crate::{
   error::{Error, Result},
-  wire::{Reader, put_var_i32, put_var_u64},
+  wire::{Reader, put_var_i32, put_var_u64, zigzag_i64},
 };
 
 /// Scale value marking a PostgreSQL numeric special value.
@@ -54,52 +54,52 @@ fn put_special(out: &mut Vec<u8>, code: i32) -> Result<()> {
   Ok(())
 }
 
+/// Writes the inline small form, returning whether the coefficient fits it.
+fn put_small_unscaled(out: &mut Vec<u8>, value: i64) -> bool {
+  let zigzag = zigzag_i64(value);
+  if zigzag & (1u64 << 63) != 0 {
+    return false;
+  }
+  put_var_u64(out, zigzag << 1);
+  true
+}
+
+/// Writes a sign and little-endian magnitude in the explicit-length form.
+fn put_large_unscaled(out: &mut Vec<u8>, negative: bool, magnitude: &[u8]) -> Result<()> {
+  if magnitude.len() > MAGNITUDE_MAX {
+    return Err(Error::Value("decimal magnitude is too large"));
+  }
+  let meta = ((magnitude.len() as u64) << 1) | u64::from(negative);
+  put_var_u64(out, (meta << 1) | 1);
+  out.extend_from_slice(magnitude);
+  Ok(())
+}
+
 fn put_i128_unscaled(out: &mut Vec<u8>, coef: i128) -> Result<()> {
-  if let Ok(small) = i64::try_from(coef) {
-    let zigzag = ((small << 1) ^ (small >> 63)) as u64;
-    if zigzag & (1u64 << 63) == 0 {
-      put_var_u64(out, zigzag << 1);
-      return Ok(());
-    }
+  if let Ok(small) = i64::try_from(coef)
+    && put_small_unscaled(out, small)
+  {
+    return Ok(());
   }
   // Encode the magnitude directly from the i128 bit pattern on the stack;
   // only the `Big` variant with a real arbitrary-precision coefficient needs
-  // a heap allocation.
-  let negative = coef < 0;
-  let magnitude = coef.unsigned_abs();
-  let raw = magnitude.to_le_bytes();
+  // a heap allocation. A zero coefficient always fits the small form.
+  let raw = coef.unsigned_abs().to_le_bytes();
   let len = raw
     .iter()
     .rposition(|&byte| byte != 0)
     .map_or(0, |index| index + 1);
-  if len == 0 {
-    return Err(Error::Value("decimal magnitude is empty"));
-  }
-  let meta = ((len as u64) << 1) | u64::from(negative);
-  put_var_u64(out, (meta << 1) | 1);
-  out.extend_from_slice(&raw[..len]);
-  Ok(())
+  put_large_unscaled(out, coef < 0, &raw[..len])
 }
 
 fn put_unscaled(out: &mut Vec<u8>, value: &BigInt) -> Result<()> {
-  if let Ok(small) = i64::try_from(value) {
-    let zigzag = ((small << 1) ^ (small >> 63)) as u64;
-    if zigzag & (1u64 << 63) == 0 {
-      put_var_u64(out, zigzag << 1);
-      return Ok(());
-    }
+  if let Ok(small) = i64::try_from(value)
+    && put_small_unscaled(out, small)
+  {
+    return Ok(());
   }
   let (sign, magnitude) = value.to_bytes_le();
-  if magnitude.is_empty() {
-    return Err(Error::Value("decimal magnitude is empty"));
-  }
-  if magnitude.len() > MAGNITUDE_MAX {
-    return Err(Error::Value("decimal magnitude is too large"));
-  }
-  let meta = ((magnitude.len() as u64) << 1) | u64::from(matches!(sign, Sign::Minus));
-  put_var_u64(out, (meta << 1) | 1);
-  out.extend_from_slice(&magnitude);
-  Ok(())
+  put_large_unscaled(out, matches!(sign, Sign::Minus), &magnitude)
 }
 
 /// Decodes a PostgreSQL numeric.
