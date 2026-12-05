@@ -8,7 +8,7 @@
 use coarsetime::Clock;
 use fancy_regex::{Regex as FancyRegexRegex, RegexBuilder as FancyRegexBuilder};
 use ihash::HashMap;
-use regex::Regex as RegexRegex;
+use regex::{Error as RegexError, Regex as RegexRegex};
 use uuid::Uuid;
 mod array;
 mod fts;
@@ -181,7 +181,7 @@ fn with_regex_cache<R>(
     Ok(fast) => CompiledRegex::Fast(fast),
     // Only a syntax error may fall back to the backtracking engine; a pattern
     // rejected for size must stay rejected instead of becoming a ReDoS vector.
-    Err(regex::Error::Syntax(_)) => CompiledRegex::Fancy(
+    Err(RegexError::Syntax(_)) => CompiledRegex::Fancy(
       FancyRegexBuilder::new(&source)
         .backtrack_limit(FANCY_BACKTRACK_LIMIT)
         .build()?,

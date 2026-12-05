@@ -16,7 +16,7 @@ use anydb_engine_spi::{
   CdcOrigin, ChangeOp, ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq,
   EngineModuleSpi, EngineSessionSpi, IdleSessionSpi, IdleTls, IdleTlsMode, InlineOutcome,
   LogicalBatch, LogicalMutation, LoginRoute, ProtocolServerSpi, ReplSinkSpi, ReplSourceSpi,
-  ReplicaTag, SessionIdentity, UsageSinkSpi,
+  ReplicaTag, RunOutcome, SessionIdentity, UsageSinkSpi,
 };
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
@@ -193,7 +193,7 @@ impl ProtocolServerSpi for MockServer {
     _abort: hio_sync::AbortToken,
     _idle_park_delay: Duration,
   ) -> anydb_engine_spi::RunOutcome<Self::Idle> {
-    anydb_engine_spi::RunOutcome::Closed
+    RunOutcome::Closed
   }
 
   async fn resume(

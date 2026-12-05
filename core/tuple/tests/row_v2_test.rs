@@ -1,7 +1,8 @@
 //! Byte-exact row v2 vectors cross-checked against TiKV 9 golden fixtures.
 
 use anydb_tuple::{
-  Error, RowCell, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum,
+  Error, RowCell, RowChecksumSpec, RowColumn, RowV2, VectorFloat32Ref, encode_row,
+  encode_row_with_checksum,
 };
 use crc32fast::Hasher;
 
@@ -283,6 +284,6 @@ fn vector_decode_keeps_the_cursor_on_failure() {
   raw.extend_from_slice(&1_u32.to_le_bytes());
   raw.extend_from_slice(&f32::NAN.to_le_bytes());
   let mut cursor = raw.as_slice();
-  assert!(anydb_tuple::VectorFloat32Ref::decode(&mut cursor).is_err());
+  assert!(VectorFloat32Ref::decode(&mut cursor).is_err());
   assert_eq!(cursor, raw.as_slice());
 }

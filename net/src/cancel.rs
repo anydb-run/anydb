@@ -16,6 +16,7 @@ use hio::{
   select,
   sync::{AbortSource, AbortToken},
 };
+use hmac::{Context, Key};
 use ihash::HashMap;
 use ring::{
   hmac,
@@ -78,8 +79,8 @@ pub fn derive_cancel_secret(
   conn_epoch: u64,
   proto_ver: u32,
 ) -> CancelKey {
-  let key = hmac::Key::new(hmac::HMAC_SHA256, core_key);
-  let mut ctx = hmac::Context::with_key(&key);
+  let key = Key::new(hmac::HMAC_SHA256, core_key);
+  let mut ctx = Context::with_key(&key);
   ctx.update(&pid.to_be_bytes());
   ctx.update(&conn_epoch.to_be_bytes());
   ctx.update(&proto_ver.to_be_bytes());
@@ -88,8 +89,8 @@ pub fn derive_cancel_secret(
 
 /// HMAC-SHA-256 of one protocol secret, truncated to [`CANCEL_KEY_LEN`].
 fn secret_mac(core_key: &[u8; CANCEL_KEY_LEN], pid: u32, secret: &[u8]) -> CancelKey {
-  let key = hmac::Key::new(hmac::HMAC_SHA256, core_key);
-  let mut ctx = hmac::Context::with_key(&key);
+  let key = Key::new(hmac::HMAC_SHA256, core_key);
+  let mut ctx = Context::with_key(&key);
   ctx.update(&pid.to_be_bytes());
   ctx.update(secret);
   truncate_mac(ctx.sign())
