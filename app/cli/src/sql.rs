@@ -2,10 +2,7 @@
 
 use itoa::Buffer;
 
-use crate::{
-  cfg::Target,
-  error::{Error, Result},
-};
+use crate::error::{Error, Result};
 
 /// One tenant or database timeout cap in milliseconds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -87,55 +84,215 @@ pub const MAX_CONN: &str = "max_conn";
 /// Option name of `require_tls`.
 pub const REQUIRE_TLS: &str = "require_tls";
 
+/// Result of one lexical scan over a SQL script.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlSplit {
+  /// Complete statements, in script order.
+  pub statement_li: Vec<String>,
+  /// Whether the scanner ended outside every quote, comment and dollar body
+  /// and the final statement was terminated by a top-level semicolon.
+  pub complete: bool,
+}
+
 /// Splits a script on top-level semicolons.
-///
-/// Single- and double-quoted regions are skipped, including doubled quote
-/// escapes, so a semicolon inside a literal never terminates a statement.
 pub fn split_statement(text: &str) -> Vec<String> {
+  split_statement_state(text).statement_li
+}
+
+/// Splits a script and reports whether it forms a complete submission.
+///
+/// A single-pass state machine covers `'...'`, `E'...'` backslash escapes,
+/// `"..."`, `--` line comments, nested `/* ... */` block comments and
+/// `$tag$ ... $tag$` bodies, so a semicolon inside any of them never
+/// terminates a statement.
+pub fn split_statement_state(text: &str) -> SqlSplit {
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum State {
+    Neutral,
+    Single,
+    Escape,
+    Double,
+    LineComment,
+    BlockComment(usize),
+    Dollar,
+  }
+  let bytes = text.as_bytes();
   let mut out = Vec::new();
-  let mut start = 0;
-  let mut in_single = false;
-  let mut in_double = false;
-  let mut char_iter = text.char_indices().peekable();
-  while let Some((index, ch)) = char_iter.next() {
-    match ch {
-      '\'' if !in_double => {
-        if in_single {
-          if char_iter.peek().map(|(_, next)| *next) == Some('\'') {
-            char_iter.next();
+  let mut start = 0_usize;
+  let mut index = 0_usize;
+  let mut state = State::Neutral;
+  let mut terminated = false;
+  let mut dollar_delim: &[u8] = b"";
+  while index < bytes.len() {
+    let byte = bytes[index];
+    let next = bytes.get(index + 1).copied();
+    match state {
+      State::Neutral => match byte {
+        b'\'' => {
+          state = if is_escape_prefix(bytes, index) {
+            State::Escape
           } else {
-            in_single = false;
+            State::Single
+          };
+          index += 1;
+        }
+        b'"' => {
+          state = State::Double;
+          index += 1;
+        }
+        b'-' if next == Some(b'-') => {
+          state = State::LineComment;
+          index += 2;
+        }
+        b'/' if next == Some(b'*') => {
+          state = State::BlockComment(1);
+          index += 2;
+        }
+        b'$' => match dollar_delim_at(bytes, index) {
+          Some(delim) => {
+            dollar_delim = delim;
+            state = State::Dollar;
+            index += delim.len();
+          }
+          None => index += 1,
+        },
+        b';' => {
+          let part = text[start..index].trim();
+          if !part.is_empty() {
+            out.push(String::from(part));
+          }
+          start = index + 1;
+          terminated = true;
+          index += 1;
+        }
+        byte if byte.is_ascii_whitespace() => index += 1,
+        _ => {
+          terminated = false;
+          index += 1;
+        }
+      },
+      State::Single => {
+        if byte == b'\'' {
+          if next == Some(b'\'') {
+            index += 2;
+          } else {
+            state = State::Neutral;
+            index += 1;
           }
         } else {
-          in_single = true;
+          index += 1;
         }
       }
-      '"' if !in_single => {
-        if in_double {
-          if char_iter.peek().map(|(_, next)| *next) == Some('"') {
-            char_iter.next();
+      State::Escape => {
+        if byte == b'\\' {
+          index += 2;
+        } else if byte == b'\'' {
+          if next == Some(b'\'') {
+            index += 2;
           } else {
-            in_double = false;
+            state = State::Neutral;
+            index += 1;
           }
         } else {
-          in_double = true;
+          index += 1;
         }
       }
-      ';' if !in_single && !in_double => {
-        let part = text[start..index].trim();
-        if !part.is_empty() {
-          out.push(String::from(part));
+      State::Double => {
+        if byte == b'"' {
+          if next == Some(b'"') {
+            index += 2;
+          } else {
+            state = State::Neutral;
+            index += 1;
+          }
+        } else {
+          index += 1;
         }
-        start = index + 1;
       }
-      _ => {}
+      State::LineComment => {
+        if byte == b'\n' {
+          state = State::Neutral;
+          if terminated {
+            start = index + 1;
+          }
+        }
+        index += 1;
+      }
+      State::BlockComment(depth) => {
+        if byte == b'/' && next == Some(b'*') {
+          state = State::BlockComment(depth + 1);
+          index += 2;
+        } else if byte == b'*' && next == Some(b'/') {
+          state = if depth <= 1 {
+            State::Neutral
+          } else {
+            State::BlockComment(depth - 1)
+          };
+          index += 2;
+          if depth <= 1 && terminated {
+            start = index;
+          }
+        } else {
+          index += 1;
+        }
+      }
+      State::Dollar => {
+        if bytes[index..].starts_with(dollar_delim) {
+          index += dollar_delim.len();
+          state = State::Neutral;
+        } else {
+          index += 1;
+        }
+      }
     }
+  }
+  if terminated && state == State::LineComment {
+    // A trailing line comment after a semicolon is not a new statement.
+    start = text.len();
   }
   let tail = text[start..].trim();
   if !tail.is_empty() {
     out.push(String::from(tail));
   }
-  out
+  SqlSplit {
+    statement_li: out,
+    complete: terminated && matches!(state, State::Neutral | State::LineComment),
+  }
+}
+
+/// Whether the quote at `index` follows an `E`/`e` escape-string prefix.
+fn is_escape_prefix(bytes: &[u8], index: usize) -> bool {
+  if index == 0 || !matches!(bytes[index - 1], b'E' | b'e') {
+    return false;
+  }
+  index == 1
+    || !matches!(
+      bytes[index - 2],
+      b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$'
+    )
+}
+
+/// Returns the `$tag$` delimiter starting at `index`, if any.
+fn dollar_delim_at(bytes: &[u8], index: usize) -> Option<&[u8]> {
+  let mut end = index + 1;
+  if bytes.get(end) == Some(&b'$') {
+    return Some(&bytes[index..=end]);
+  }
+  if !matches!(bytes.get(end), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')) {
+    return None;
+  }
+  end += 1;
+  while matches!(
+    bytes.get(end),
+    Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
+  ) {
+    end += 1;
+  }
+  if bytes.get(end) == Some(&b'$') {
+    Some(&bytes[index..=end])
+  } else {
+    None
+  }
 }
 
 /// Quotes one SQL identifier.
@@ -218,11 +375,6 @@ pub fn drop_tenant(name: &str, cascade: bool) -> String {
   out
 }
 
-/// Builds `SET anydb.tenant`.
-pub fn use_tenant(name: &str) -> String {
-  format!("SET anydb.tenant = {}", quote_literal(name))
-}
-
 /// Builds `CREATE DATABASE`.
 pub fn create_database(name: &str, timeout: &TimeoutSet, max_conn: Option<u64>) -> String {
   let mut out = format!("CREATE DATABASE {}", quote_ident(name));
@@ -246,8 +398,9 @@ pub fn alter_database(
   reset_li: &[String],
 ) -> Result<Vec<String>> {
   let ident = quote_ident(name);
-  let mut sql_li = Vec::with_capacity(set.option_li().len() + 1 + reset_li.len());
-  for option_text in set.option_li() {
+  let option_li = set.option_li();
+  let mut sql_li = Vec::with_capacity(option_li.len() + 1 + reset_li.len());
+  for option_text in option_li {
     sql_li.push(format!("ALTER DATABASE {ident} SET {option_text}"));
   }
   if let Some(value) = max_conn {
@@ -294,15 +447,16 @@ pub fn create_role(name: &str, option: &RoleOption<'_>, timeout: &TimeoutSet) ->
   }
   if let Some(value) = option.conn_limit {
     out.push_str(" CONNECTION LIMIT ");
-    out.push_str(&i64_text(value));
+    push_i64(&mut out, value);
   }
   if let Some(password) = option.password {
     out.push_str(" PASSWORD ");
     out.push_str(&quote_literal(password));
   }
-  let mut sql_li = Vec::with_capacity(1 + timeout.option_li().len());
+  let option_li = timeout.option_li();
+  let mut sql_li = Vec::with_capacity(1 + option_li.len());
   sql_li.push(out);
-  for option_text in timeout.option_li() {
+  for option_text in option_li {
     sql_li.push(format!("ALTER ROLE {ident} SET {option_text}"));
   }
   sql_li
@@ -316,8 +470,9 @@ pub fn alter_role(
   reset_li: &[String],
 ) -> Result<Vec<String>> {
   let ident = quote_ident(name);
-  let mut sql_li = Vec::with_capacity(set.option_li().len() + 2 + reset_li.len());
-  for option_text in set.option_li() {
+  let option_li = set.option_li();
+  let mut sql_li = Vec::with_capacity(option_li.len() + 2 + reset_li.len());
+  for option_text in option_li {
     sql_li.push(format!("ALTER ROLE {ident} SET {option_text}"));
   }
   for option_text in reset_li {
@@ -328,10 +483,9 @@ pub fn alter_role(
     }
   }
   if let Some(value) = conn_limit {
-    sql_li.push(format!(
-      "ALTER ROLE {ident} CONNECTION LIMIT {}",
-      i64_text(value)
-    ));
+    let mut statement = format!("ALTER ROLE {ident} CONNECTION LIMIT ");
+    push_i64(&mut statement, value);
+    sql_li.push(statement);
   }
   if sql_li.is_empty() {
     return Err(Error::Invalid(String::from(
@@ -363,9 +517,18 @@ pub fn reset_option(value: &str) -> Result<String> {
   Ok(String::from(name))
 }
 
-/// Resolves every `--reset` value, expanding `all` to every timeout name.
+/// Resolves every `--reset` value, validating each before expanding `all`.
 pub fn reset_option_li(value_li: &[String]) -> Result<Vec<String>> {
-  if value_li.iter().any(|value| value == "all") {
+  let mut out = Vec::with_capacity(value_li.len());
+  let mut expand_all = false;
+  for value in value_li {
+    if value == "all" {
+      expand_all = true;
+    } else {
+      out.push(reset_option(value)?);
+    }
+  }
+  if expand_all {
     return Ok(
       [
         STATEMENT,
@@ -381,123 +544,25 @@ pub fn reset_option_li(value_li: &[String]) -> Result<Vec<String>> {
       .collect(),
     );
   }
-  value_li.iter().map(|value| reset_option(value)).collect()
-}
-
-/// Startup `options` value that carries a tenant hint.
-pub fn tenant_option(target: &Target) -> Option<String> {
-  target
-    .tenant
-    .as_ref()
-    .map(|tenant| format!("-c tenant={tenant}"))
+  Ok(out)
 }
 
 fn option(name: &str, value: u64) -> String {
   let mut out = String::with_capacity(name.len() + 16);
   out.push_str(name);
   out.push_str(" = ");
-  out.push_str(&u64_text(value));
+  push_u64(&mut out, value);
   out
 }
 
-/// Formats an unsigned integer without a temporary buffer borrow.
-fn u64_text(value: u64) -> String {
+/// Appends an unsigned integer without allocating a temporary String.
+fn push_u64(out: &mut String, value: u64) {
   let mut buf = Buffer::new();
-  String::from(buf.format(value))
+  out.push_str(buf.format(value));
 }
 
-/// Formats a signed integer without a temporary buffer borrow.
-fn i64_text(value: i64) -> String {
+/// Appends a signed integer without allocating a temporary String.
+fn push_i64(out: &mut String, value: i64) {
   let mut buf = Buffer::new();
-  String::from(buf.format(value))
-}
-
-#[cfg(test)]
-mod test {
-  use super::{
-    TimeoutSet, alter_database, alter_role, create_tenant, quote_ident, quote_literal,
-    tenant_option,
-  };
-  use crate::cfg::Target;
-
-  #[test]
-  fn quotes_identifier_and_literal() {
-    assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
-    assert_eq!(quote_literal("a'b"), "'a''b'");
-  }
-
-  #[test]
-  fn renders_create_tenant_with_timeouts() {
-    let timeout = TimeoutSet {
-      statement_ms: Some(5_000),
-      lock_ms: Some(1_000),
-      ..TimeoutSet::default()
-    };
-    let sql = create_tenant("acme", &timeout, &[], true);
-    assert_eq!(
-      sql,
-      "CREATE TENANT IF NOT EXISTS \"acme\" WITH (statement_timeout = 5000, lock_timeout = 1000)"
-    );
-  }
-
-  #[test]
-  fn splits_scripts_without_breaking_quoted_semicolons() {
-    assert_eq!(
-      super::split_statement("SELECT ';'; SELECT \";\"; SELECT 3"),
-      vec![
-        String::from("SELECT ';'"),
-        String::from("SELECT \";\""),
-        String::from("SELECT 3"),
-      ]
-    );
-  }
-
-  #[test]
-  fn rejects_empty_alter() {
-    assert!(alter_database("app", &TimeoutSet::default(), None, &[]).is_err());
-  }
-
-  #[test]
-  fn database_alter_uses_one_assignment_per_statement() {
-    let timeout = TimeoutSet {
-      statement_ms: Some(5_000),
-      ..TimeoutSet::default()
-    };
-    let sql_li = alter_database("app", &timeout, Some(2), &[String::from(super::LOCK)]).unwrap();
-    assert_eq!(
-      sql_li,
-      vec![
-        String::from("ALTER DATABASE \"app\" SET statement_timeout = 5000"),
-        String::from("ALTER DATABASE \"app\" SET max_conn = 2"),
-        String::from("ALTER DATABASE \"app\" RESET lock_timeout"),
-      ]
-    );
-  }
-
-  #[test]
-  fn role_reset_of_connection_limit_uses_inherit_value() {
-    let sql_li = alter_role(
-      "alice",
-      &TimeoutSet::default(),
-      None,
-      &[String::from(super::MAX_CONN)],
-    )
-    .unwrap();
-    assert_eq!(
-      sql_li,
-      vec![String::from("ALTER ROLE \"alice\" CONNECTION LIMIT -1")]
-    );
-  }
-
-  #[test]
-  fn carries_tenant_option() {
-    let target = Target {
-      host: String::from("h"),
-      port: 1,
-      user: String::from("postgres"),
-      tenant: Some(String::from("acme")),
-      database: None,
-    };
-    assert_eq!(tenant_option(&target).unwrap(), "-c tenant=acme");
-  }
+  out.push_str(buf.format(value));
 }

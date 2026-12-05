@@ -3,7 +3,6 @@
 use core::{fmt, result};
 use std::io;
 
-use anydb_kv::KvError;
 use anydb_pg_net::Error as NetError;
 use anydb_pg_proto::{ProtoError, ScramError};
 use hio::tls::TlsError;
@@ -22,6 +21,9 @@ pub enum Error {
   /// Transport, framing or TLS failure.
   #[error(transparent)]
   Net(#[from] NetError),
+  /// The initial TCP or DNS connection could not be established.
+  #[error("connect failed: {0}")]
+  Connect(String),
   /// TLS handshake or record failure from the client connector.
   #[error(transparent)]
   Tls(#[from] TlsError),
@@ -31,9 +33,6 @@ pub enum Error {
   /// SCRAM-SHA-256 authentication failure.
   #[error(transparent)]
   Scram(#[from] ScramError),
-  /// TiKV or PD client failure.
-  #[error(transparent)]
-  Kv(#[from] KvError),
   /// NestedText configuration failure.
   #[error(transparent)]
   Config(#[from] NtError),
@@ -43,6 +42,24 @@ pub enum Error {
   /// Invalid command-line or configuration combination.
   #[error("invalid configuration: {0}")]
   Invalid(String),
+  /// Malformed PostgreSQL wire-protocol data.
+  #[error("wire protocol: {0}")]
+  Wire(String),
+  /// Malformed PD HTTP response.
+  #[error("HTTP protocol: {0}")]
+  HttpProtocol(String),
+  /// A keyspace is missing or in an unexpected lifecycle state.
+  #[error("keyspace state: {0}")]
+  KeyspaceState(String),
+  /// The cluster contains an unhealthy store or keyspace.
+  #[error("unhealthy cluster: {0}")]
+  UnhealthyCluster(String),
+  /// Source and target replicas diverged.
+  #[error("replication mismatch: {0}")]
+  SyncMismatch(String),
+  /// A PostgreSQL probe did not answer before its deadline.
+  #[error("probe timed out: {0}")]
+  ProbeTimeout(String),
   /// The peer closed the stream before `ReadyForQuery`.
   #[error("connection closed before ReadyForQuery")]
   Closed,

@@ -1,44 +1,27 @@
 //! Client side of the PostgreSQL v3 protocol.
 
 use core::{fmt, str::from_utf8};
-use std::{env, fs, io, path::Path, result::Result as StdResult, sync};
 
 use anydb_net::IoStream;
 use anydb_pg_net::{Endpoint, Error as NetError, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
-  ClientExchange, FeStartupPacket, FormatCode, MAX_FIELD_COUNT, ProtoError, ProtocolVersion,
-  SCRAM_SHA_256, StartupParamBuilder, md5_password,
+  BeMessage, ClientExchange, ErrorResponse, FeMessage, FeStartupPacket, FieldDescription,
+  PasswordMessage, ProtocolVersion, SCRAM_SHA_256, SaslInitialResponse, SaslResponse,
+  StartupParamBuilder, md5_password,
 };
-use hio::{buf::WriteRentExt, net::current_net_core, tls::TlsConnector};
-use rustls::{
-  ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
-  client::{
-    danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    verify_server_cert_signed_by_trust_anchor,
-  },
-  crypto::{
-    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
-  },
-  pki_types::{CertificateDer, ServerName, UnixTime},
-  server::ParsedCertificate,
-};
+use hio::{buf::WriteRentExt, net::current_net_core};
 
 use crate::{
   cfg::{GlobalCfg, SslMode, Target},
   error::{Error, Result, ServerError},
   format::{Column, ResultSet, Row},
-  wire::reader::Reader,
+  wire::tls::tls_connector,
 };
 
-/// Default TLS certificate bundles probed by the verifying modes.
-const DEFAULT_CA_FILE_LI: &[&str] = &[
-  "/etc/ssl/certs/ca-certificates.crt",
-  "/etc/pki/tls/certs/ca-bundle.crt",
-  "/etc/ssl/cert.pem",
-  "/etc/ssl/ca-bundle.pem",
-];
 /// Application name reported in the startup packet.
 const APPLICATION_NAME: &str = "anydb";
+/// Message sent when the server starts an unsupported COPY FROM STDIN stream.
+const COPY_UNSUPPORTED: &str = "COPY FROM STDIN is not supported by anydb shell";
 
 /// Settings of one client connection.
 #[derive(Debug, Clone)]
@@ -81,9 +64,6 @@ impl ClientCfg {
     }
   }
 }
-
-/// Borrowed cells of one result row.
-type RowRef<'a> = Vec<Option<&'a [u8]>>;
 
 /// Streaming digest of one page returned by [`PgClient::hash_page`].
 #[derive(Debug, Clone)]
@@ -129,23 +109,27 @@ enum TlsAttempt {
 impl PgClient {
   /// Dials and authenticates, applying the `sslmode` negotiation order.
   ///
-  /// `allow` opens a plaintext session first and retries over TLS when that
-  /// attempt fails; `prefer` does the reverse; the verifying modes never
-  /// downgrade.
+  /// `allow` retries over TLS only when the plaintext session is rejected for
+  /// requiring TLS; `prefer` falls back only when the TLS handshake itself
+  /// fails before startup. Authentication failures never trigger a plaintext
+  /// downgrade, and TCP/DNS failures are never retried.
   pub async fn connect(cfg: &ClientCfg) -> Result<Self> {
     match cfg.ssl {
       SslMode::Disable => Self::establish(cfg, TlsAttempt::No).await,
       SslMode::Allow => match Self::establish(cfg, TlsAttempt::No).await {
         Ok(client) => Ok(client),
-        Err(plain_error) => match Self::establish(cfg, TlsAttempt::Required).await {
+        Err(error) if retry_allow(&error) => match Self::establish(cfg, TlsAttempt::Required).await
+        {
           Ok(client) => Ok(client),
-          Err(Error::TlsDeclined) => Err(plain_error),
+          Err(Error::TlsDeclined) => Err(error),
           Err(error) => Err(error),
         },
+        Err(error) => Err(error),
       },
       SslMode::Prefer => match Self::establish(cfg, TlsAttempt::Optional).await {
         Ok(client) => Ok(client),
-        Err(_) => Self::establish(cfg, TlsAttempt::No).await,
+        Err(Error::Tls(_) | Error::TlsDeclined) => Self::establish(cfg, TlsAttempt::No).await,
+        Err(error) => Err(error),
       },
       _ => Self::establish(cfg, TlsAttempt::Required).await,
     }
@@ -153,42 +137,13 @@ impl PgClient {
 
   /// Runs one dial, optional TLS upgrade, startup and authentication.
   async fn establish(cfg: &ClientCfg, tls_attempt: TlsAttempt) -> Result<Self> {
-    let mut stream = dial(
-      Endpoint::Tcp {
-        host: &cfg.host,
-        port: cfg.port,
-      },
-      StreamCfg::default(),
-    )
-    .await?;
-
-    if !matches!(tls_attempt, TlsAttempt::No) {
-      let accepted = stream.request_ssl().await?;
-      if accepted {
-        let IoStream::Tcp(tcp) = stream.into_inner() else {
-          return Err(Error::Invalid(String::from(
-            "TLS upgrade requires a TCP transport",
-          )));
-        };
-        let connector = tls_connector(cfg.ssl)?;
-        let tls = connector.connect(cfg.host.as_str(), tcp).await?;
-        let pool = current_net_core().shared_pool();
-        stream = PgStream::with_pool(IoStream::Tls(tls), StreamCfg::default(), pool);
-      } else if matches!(tls_attempt, TlsAttempt::Required) {
-        return Err(Error::TlsDeclined);
-      }
-    }
-
-    let startup = startup_packet(cfg)?;
-    let (written, _) = stream.io_mut().write_all(startup).await;
-    written.map_err(NetError::from)?;
-
+    let stream = dial_stream(cfg, tls_attempt).await?;
     let mut client = Self {
       stream,
       process_id: 0,
       secret: Vec::new(),
     };
-    client.authenticate(cfg).await?;
+    client.start(cfg).await?;
     Ok(client)
   }
 
@@ -200,37 +155,53 @@ impl PgClient {
 
   /// Runs one simple-query statement and collects every row.
   pub async fn query(&mut self, sql: &str) -> Result<ResultSet> {
-    let mut body = Vec::with_capacity(sql.len() + 1);
-    body.extend_from_slice(sql.as_bytes());
-    body.push(0);
-    self.stream.write_frame(b'Q', &body).await?;
-    self.stream.flush().await?;
-
+    self.send_query(sql).await?;
     let mut set = ResultSet::default();
     let mut notice_li = Vec::new();
     let mut error: Option<Error> = None;
     loop {
-      let Some(frame) = self.stream.read_frame().await? else {
-        return Err(error.unwrap_or(Error::Closed));
-      };
-      match frame.tag {
-        b'T' => set.column_li = row_description(frame.body)?,
-        b'D' if error.is_none() => set.row_li.push(data_row(frame.body)?),
-        b'D' => {}
-        b'C' => set.tag = Some(String::from(cstr_body(frame.body)?)),
-        b'I' => {}
-        b'E' => {
-          if error.is_none() {
-            error = Some(server_error(frame.body));
+      let mut copy_fail = false;
+      {
+        let Some(frame) = self.stream.read_frame().await? else {
+          return Err(error.unwrap_or(Error::Closed));
+        };
+        if frame.tag == b'Z' {
+          break;
+        }
+        if error.is_some() {
+          copy_fail = frame.tag == b'G';
+        } else {
+          match decode_frame(frame.tag, frame.body) {
+            Ok(BeMessage::RowDescription(field_li)) => {
+              if !set.column_li.is_empty() {
+                // A second result set replaces the first schema instead of
+                // mixing rows from two incompatible descriptions.
+                set.row_li.clear();
+              }
+              set.column_li = column_li_of(&field_li);
+            }
+            Ok(BeMessage::DataRow(field_li)) => set.row_li.push(owned_row(&field_li)),
+            Ok(BeMessage::CommandComplete { tag }) => set.tag = Some(String::from(tag)),
+            Ok(BeMessage::ErrorResponse(err)) => error = Some(server_error(&err)),
+            Ok(BeMessage::NoticeResponse(notice)) => {
+              notice_li.push(String::from(notice.message));
+            }
+            Ok(BeMessage::CopyInResponse(_)) => {
+              copy_fail = true;
+              error = Some(Error::Wire(String::from(COPY_UNSUPPORTED)));
+            }
+            Ok(BeMessage::CopyOutResponse(_) | BeMessage::CopyBothResponse(_)) => {
+              error = Some(Error::Wire(String::from(
+                "COPY TO STDOUT is not supported by anydb shell",
+              )));
+            }
+            Ok(_) => {}
+            Err(found) => error = Some(found),
           }
         }
-        b'N' => {
-          if let Ok(notice) = parse_error_body(frame.body) {
-            notice_li.push(notice.message);
-          }
-        }
-        b'Z' => break,
-        _ => {}
+      }
+      if copy_fail {
+        let _ = self.send_copy_fail(COPY_UNSUPPORTED).await;
       }
     }
     if let Some(error) = error {
@@ -251,44 +222,61 @@ impl PgClient {
         "hash_page needs at least one primary key column",
       )));
     }
-    let mut body = Vec::with_capacity(sql.len() + 1);
-    body.extend_from_slice(sql.as_bytes());
-    body.push(0);
-    self.stream.write_frame(b'Q', &body).await?;
-    self.stream.flush().await?;
-
+    self.send_query(sql).await?;
     let mut pk_index_li: Option<Vec<usize>> = None;
     let mut row_cnt = 0_u64;
     let mut hash = [0_u8; 32];
     let mut last_pk_li = None;
+    let mut hash_buf = Vec::new();
     let mut error: Option<Error> = None;
-    // A decode failure must not desynchronize the stream: remember the first
-    // error, drain the remaining frames up to ReadyForQuery, then report it.
     loop {
-      let Some(frame) = self.stream.read_frame().await? else {
-        return Err(error.unwrap_or(Error::Closed));
-      };
-      match frame.tag {
-        b'T' if error.is_none() => {
-          if let Err(found) = read_pk_index(frame.body, pk_name_li, &mut pk_index_li) {
-            error = Some(found);
+      let mut copy_fail = false;
+      {
+        let Some(frame) = self.stream.read_frame().await? else {
+          return Err(error.unwrap_or(Error::Closed));
+        };
+        if frame.tag == b'Z' {
+          break;
+        }
+        if error.is_some() {
+          copy_fail = frame.tag == b'G';
+        } else {
+          match decode_frame(frame.tag, frame.body) {
+            Ok(BeMessage::RowDescription(field_li)) => match read_pk_index(&field_li, pk_name_li) {
+              Ok(index_li) => pk_index_li = Some(index_li),
+              Err(found) => error = Some(found),
+            },
+            Ok(BeMessage::DataRow(field_li)) => {
+              if let Some(index_li) = pk_index_li.as_deref() {
+                if let Err(found) = set_last_pk(&mut last_pk_li, &field_li, index_li) {
+                  error = Some(found);
+                } else {
+                  row_cnt += 1;
+                  hash = combine(hash, row_hash_into(&field_li, &mut hash_buf));
+                }
+              } else {
+                error = Some(Error::Wire(String::from(
+                  "DataRow arrived before RowDescription",
+                )));
+              }
+            }
+            Ok(BeMessage::ErrorResponse(err)) => error = Some(server_error(&err)),
+            Ok(BeMessage::CopyInResponse(_)) => {
+              copy_fail = true;
+              error = Some(Error::Wire(String::from(COPY_UNSUPPORTED)));
+            }
+            Ok(BeMessage::CopyOutResponse(_) | BeMessage::CopyBothResponse(_)) => {
+              error = Some(Error::Wire(String::from(
+                "COPY TO STDOUT is not supported by anydb shell",
+              )));
+            }
+            Ok(_) => {}
+            Err(found) => error = Some(found),
           }
         }
-        b'D' if error.is_none() => match hash_row(frame.body, pk_index_li.as_deref()) {
-          Ok((row_hash, key_li)) => {
-            row_cnt += 1;
-            hash = combine(hash, row_hash);
-            last_pk_li = Some(key_li);
-          }
-          Err(found) => error = Some(found),
-        },
-        b'E' => {
-          if error.is_none() {
-            error = Some(server_error(frame.body));
-          }
-        }
-        b'Z' => break,
-        _ => {}
+      }
+      if copy_fail {
+        let _ = self.send_copy_fail(COPY_UNSUPPORTED).await;
       }
     }
     if let Some(error) = error {
@@ -318,119 +306,287 @@ impl PgClient {
 
   /// Sends `Terminate` and best-effort closes the transport.
   pub async fn close(&mut self) {
-    let _ = self.stream.write_frame(b'X', &[]).await;
+    let _ = self.send_frame(FeMessage::Terminate).await;
     let _ = self.stream.flush().await;
+  }
+
+  /// Sends one simple query through the shared frame encoder.
+  async fn send_query(&mut self, sql: &str) -> Result<()> {
+    let mut body = Vec::with_capacity(sql.len() + 5);
+    FeMessage::Query { query: sql }.encode(&mut body)?;
+    self.stream.write_frame(body[0], &body[5..]).await?;
+    self.stream.flush().await?;
+    Ok(())
+  }
+
+  /// Encodes and writes one frontend frame, rejecting embedded NULs.
+  async fn send_frame(&mut self, message: FeMessage<'_>) -> Result<()> {
+    let mut body = Vec::new();
+    message.encode(&mut body)?;
+    self.stream.write_frame(body[0], &body[5..]).await?;
+    self.stream.flush().await?;
+    Ok(())
+  }
+
+  /// Sends `CopyFail` so a `COPY FROM STDIN` server never blocks.
+  async fn send_copy_fail(&mut self, message: &str) -> Result<()> {
+    self.send_frame(FeMessage::CopyFail { message }).await
+  }
+
+  /// Sends the startup packet and runs the authentication exchange.
+  async fn start(&mut self, cfg: &ClientCfg) -> Result<()> {
+    let startup = startup_packet(cfg)?;
+    let (written, _) = self.stream.io_mut().write_all(startup).await;
+    written.map_err(NetError::from)?;
+    self.authenticate(cfg).await
   }
 
   async fn authenticate(&mut self, cfg: &ClientCfg) -> Result<()> {
     let mut exchange: Option<ClientExchange> = None;
     let mut authenticated = false;
+    let mut sasl_verified = false;
     loop {
-      let Some(frame) = self.stream.read_frame().await? else {
-        return Err(Error::Closed);
-      };
-      match frame.tag {
-        b'R' => {
-          let body = frame.body.to_vec();
-          let mut reader = Reader::new(&body);
-          let code = reader.i32()?;
-          match code {
-            0 => authenticated = true,
-            3 => self.send_password(&cfg.password).await?,
-            5 => {
-              let raw = reader.take(4)?;
-              let salt: [u8; 4] = raw
-                .try_into()
-                .map_err(|_| ProtoError::BadValue("md5 salt"))?;
-              let hashed = md5_password(cfg.password.as_bytes(), &cfg.user, salt);
-              self.send_password(hashed.as_str()).await?;
+      let mut outgoing: Option<Vec<u8>> = None;
+      {
+        let Some(frame) = self.stream.read_frame().await? else {
+          return Err(Error::Closed);
+        };
+        if frame.tag == b'Z' {
+          break;
+        }
+        if frame.tag == b'R' && authenticated {
+          return Err(Error::Wire(String::from(
+            "authentication frame received after AuthenticationOk",
+          )));
+        }
+        match decode_frame(frame.tag, frame.body)? {
+          BeMessage::AuthenticationOk => {
+            if exchange.is_some() && !sasl_verified {
+              return Err(Error::Wire(String::from(
+                "server skipped AuthenticationSASLFinal",
+              )));
             }
-            10 => {
-              let mut method_li = Vec::new();
-              loop {
-                let method = reader.cstr()?;
-                if method.is_empty() {
-                  break;
-                }
-                method_li.push(String::from(method));
-              }
-              if !method_li.iter().any(|method| method == SCRAM_SHA_256) {
-                return Err(Error::Invalid(String::from(
-                  "server offered no SCRAM-SHA-256 mechanism",
-                )));
-              }
-              let client = ClientExchange::new(&cfg.user, &cfg.password)?;
-              let first = client.first();
-              self.send_sasl_initial(first.as_bytes()).await?;
-              exchange = Some(client);
-            }
-            11 => {
-              let data = reader.take(reader.remaining())?;
-              let text = from_utf8(data).map_err(ProtoError::from)?;
-              let client = exchange
-                .as_mut()
-                .ok_or_else(|| Error::Invalid(String::from("unexpected SASL continuation")))?;
-              let final_message = client.final_message(text)?;
-              self.send_sasl_response(final_message.as_bytes()).await?;
-            }
-            12 => {
-              let data = reader.take(reader.remaining())?;
-              let text = from_utf8(data).map_err(ProtoError::from)?;
-              let client = exchange
-                .as_mut()
-                .ok_or_else(|| Error::Invalid(String::from("unexpected SASL completion")))?;
-              client.verify_server_final(text)?;
-            }
-            other => return Err(Error::Proto(ProtoError::AuthCode(other))),
+            authenticated = true;
           }
+          BeMessage::AuthenticationCleartextPassword => {
+            outgoing = Some(encode_frame(FeMessage::PasswordMessage(PasswordMessage {
+              password: cfg.password.as_bytes(),
+            }))?);
+          }
+          BeMessage::AuthenticationMd5Password { salt } => {
+            let hashed = md5_password(cfg.password.as_bytes(), &cfg.user, salt);
+            outgoing = Some(encode_frame(FeMessage::PasswordMessage(PasswordMessage {
+              password: hashed.as_bytes(),
+            }))?);
+          }
+          BeMessage::AuthenticationSasl { method_li } => {
+            if exchange.is_some() {
+              return Err(Error::Wire(String::from(
+                "duplicate AuthenticationSASL request",
+              )));
+            }
+            if !method_li.contains(&SCRAM_SHA_256) {
+              return Err(Error::Wire(String::from(
+                "server offered no SCRAM-SHA-256 mechanism",
+              )));
+            }
+            let client = ClientExchange::new(&cfg.user, &cfg.password)?;
+            let first = client.first();
+            outgoing = Some(encode_frame(FeMessage::SaslInitialResponse(
+              SaslInitialResponse {
+                mechanism: SCRAM_SHA_256,
+                data: Some(first.as_bytes()),
+              },
+            ))?);
+            exchange = Some(client);
+          }
+          BeMessage::AuthenticationSaslContinue { data } => {
+            let text = from_utf8(data).map_err(anydb_pg_proto::ProtoError::from)?;
+            let Some(client) = exchange.as_mut() else {
+              return Err(Error::Wire(String::from("unexpected SASL continuation")));
+            };
+            let final_message = client.final_message(text)?;
+            outgoing = Some(encode_frame(FeMessage::SaslResponse(SaslResponse {
+              data: final_message.as_bytes(),
+            }))?);
+          }
+          BeMessage::AuthenticationSaslFinal { data } => {
+            let text = from_utf8(data).map_err(anydb_pg_proto::ProtoError::from)?;
+            let Some(client) = exchange.as_mut() else {
+              return Err(Error::Wire(String::from("unexpected SASL completion")));
+            };
+            client.verify_server_final(text)?;
+            sasl_verified = true;
+          }
+          BeMessage::BackendKeyData { process_id, secret } => {
+            self.process_id = process_id;
+            self.secret = secret.to_vec();
+          }
+          BeMessage::ErrorResponse(err) => return Err(server_error(&err)),
+          BeMessage::ParameterStatus { .. }
+          | BeMessage::NoticeResponse(_)
+          | BeMessage::NegotiateProtocolVersion { .. } => {}
+          _ => {}
         }
-        b'E' => {
-          let body = frame.body.to_vec();
-          return Err(server_error(&body));
-        }
-        b'K' => {
-          let mut reader = Reader::new(frame.body);
-          self.process_id = reader.i32()?;
-          self.secret = reader.take(reader.remaining())?.to_vec();
-        }
-        b'Z' => break,
-        _ => {}
+      }
+      if let Some(body) = outgoing {
+        self.stream.write_frame(body[0], &body[5..]).await?;
+        self.stream.flush().await?;
       }
     }
     if !authenticated {
-      return Err(Error::Invalid(String::from(
+      return Err(Error::Wire(String::from(
         "server completed startup without AuthenticationOk",
       )));
     }
     Ok(())
   }
+}
 
-  async fn send_password(&mut self, password: &str) -> Result<()> {
-    let mut body = Vec::with_capacity(password.len() + 1);
-    body.extend_from_slice(password.as_bytes());
-    body.push(0);
-    self.stream.write_frame(b'p', &body).await?;
-    self.stream.flush().await?;
-    Ok(())
+/// Whether `allow` should retry the same address over TLS.
+fn retry_allow(error: &Error) -> bool {
+  match error {
+    // Dial failures are already reported as `Connect`, so any remaining
+    // transport failure happened after the plaintext startup reached the peer.
+    Error::Net(_) | Error::Closed => true,
+    Error::Server(server) => server.sqlstate == "28000",
+    _ => false,
   }
+}
 
-  async fn send_sasl_initial(&mut self, data: &[u8]) -> Result<()> {
-    let mut body = Vec::with_capacity(SCRAM_SHA_256.len() + data.len() + 6);
-    body.extend_from_slice(SCRAM_SHA_256.as_bytes());
-    body.push(0);
-    let len = i32::try_from(data.len()).map_err(|_| ProtoError::TooLarge)?;
-    body.extend_from_slice(&len.to_be_bytes());
-    body.extend_from_slice(data);
-    self.stream.write_frame(b'p', &body).await?;
-    self.stream.flush().await?;
-    Ok(())
+/// Dials the server and negotiates TLS when the attempt allows it.
+async fn dial_stream(cfg: &ClientCfg, tls_attempt: TlsAttempt) -> Result<PgStream<IoStream>> {
+  let mut stream = dial(
+    Endpoint::Tcp {
+      host: &cfg.host,
+      port: cfg.port,
+    },
+    StreamCfg::default(),
+  )
+  .await
+  .map_err(|err| Error::Connect(err.to_string()))?;
+  if matches!(tls_attempt, TlsAttempt::No) {
+    return Ok(stream);
   }
+  let accepted = stream.request_ssl().await?;
+  if !accepted {
+    if matches!(tls_attempt, TlsAttempt::Required) {
+      return Err(Error::TlsDeclined);
+    }
+    return Ok(stream);
+  }
+  let IoStream::Tcp(tcp) = stream.into_inner() else {
+    return Err(Error::Wire(String::from(
+      "TLS upgrade requires a TCP transport",
+    )));
+  };
+  let connector = tls_connector(cfg.ssl)?;
+  let tls = connector.connect(cfg.host.as_str(), tcp).await?;
+  let pool = current_net_core().shared_pool();
+  Ok(PgStream::with_pool(
+    IoStream::Tls(tls),
+    StreamCfg::default(),
+    pool,
+  ))
+}
 
-  async fn send_sasl_response(&mut self, data: &[u8]) -> Result<()> {
-    self.stream.write_frame(b'p', data).await?;
-    self.stream.flush().await?;
-    Ok(())
+/// Decodes one backend frame through the shared protocol codec.
+fn decode_frame<'a>(tag: u8, body: &'a [u8]) -> Result<BeMessage<'a>> {
+  BeMessage::parse_body(tag, body).map_err(Error::Proto)
+}
+
+/// Encodes one frontend frame into a complete tag/length/body buffer.
+fn encode_frame(message: FeMessage<'_>) -> Result<Vec<u8>> {
+  let mut out = Vec::new();
+  message.encode(&mut out)?;
+  Ok(out)
+}
+
+fn column_li_of(field_li: &[FieldDescription<'_>]) -> Vec<Column> {
+  field_li
+    .iter()
+    .map(|field| Column {
+      name: String::from(field.name),
+      type_oid: field.type_oid.get(),
+      format: field.format,
+    })
+    .collect()
+}
+
+fn owned_row(field_li: &[Option<&[u8]>]) -> Row {
+  field_li
+    .iter()
+    .map(|cell| cell.map(<[u8]>::to_vec))
+    .collect()
+}
+
+fn read_pk_index(field_li: &[FieldDescription<'_>], pk_name_li: &[String]) -> Result<Vec<usize>> {
+  let mut index_li = Vec::with_capacity(pk_name_li.len());
+  for name in pk_name_li {
+    let index = field_li
+      .iter()
+      .position(|field| field.name.eq_ignore_ascii_case(name))
+      .ok_or_else(|| Error::Wire(format!("primary key column `{name}` is not selected")))?;
+    index_li.push(index);
   }
+  Ok(index_li)
+}
+
+/// Replaces the last-row key values in place, reusing their String buffers.
+fn set_last_pk(
+  last_pk_li: &mut Option<Vec<Option<String>>>,
+  field_li: &[Option<&[u8]>],
+  index_li: &[usize],
+) -> Result<()> {
+  let dst = last_pk_li.get_or_insert_with(|| vec![None; index_li.len()]);
+  for (slot, index) in dst.iter_mut().zip(index_li) {
+    let cell = field_li
+      .get(*index)
+      .copied()
+      .flatten()
+      .ok_or_else(|| Error::Wire(String::from("primary key column is NULL")))?;
+    let text = String::from_utf8_lossy(cell);
+    match slot {
+      Some(value) => {
+        value.clear();
+        value.push_str(&text);
+      }
+      None => *slot = Some(text.into_owned()),
+    }
+  }
+  Ok(())
+}
+
+fn row_hash_into(field_li: &[Option<&[u8]>], buffer: &mut Vec<u8>) -> [u8; 32] {
+  buffer.clear();
+  for cell in field_li {
+    match cell {
+      Some(raw) => {
+        buffer.push(1);
+        buffer.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        buffer.extend_from_slice(raw);
+      }
+      None => buffer.push(0),
+    }
+  }
+  ihash::hash256(buffer)
+}
+
+fn combine(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+  let mut buffer = [0_u8; 64];
+  buffer[..32].copy_from_slice(&left);
+  buffer[32..].copy_from_slice(&right);
+  ihash::hash256(&buffer)
+}
+
+fn server_error(error: &ErrorResponse<'_>) -> Error {
+  Error::Server(Box::new(ServerError {
+    sqlstate: String::from(error.sqlstate.as_str()),
+    severity: String::from(error.severity.as_str()),
+    message: String::from(error.message),
+    detail: error.detail.map(String::from),
+    hint: error.hint.map(String::from),
+  }))
 }
 
 fn startup_packet(cfg: &ClientCfg) -> Result<Vec<u8>> {
@@ -461,398 +617,4 @@ fn startup_packet(cfg: &ClientCfg) -> Result<Vec<u8>> {
   let mut out = Vec::with_capacity(64 + cfg.user.len());
   packet.encode(&mut out)?;
   Ok(out)
-}
-
-fn field_count(value: i16) -> Result<usize> {
-  if value < 0 {
-    return Err(Error::Proto(ProtoError::BadNumber(
-      "field count",
-      i64::from(value),
-    )));
-  }
-  let count = value as usize;
-  if count > MAX_FIELD_COUNT {
-    return Err(Error::Proto(ProtoError::LengthLimit {
-      what: "field count",
-      len: count,
-    }));
-  }
-  Ok(count)
-}
-
-fn row_description(body: &[u8]) -> Result<Vec<Column>> {
-  let mut reader = Reader::new(body);
-  let count = field_count(reader.i16()?)?;
-  let mut column_li = Vec::with_capacity(count);
-  for _ in 0..count {
-    let name = String::from(reader.cstr()?);
-    let _table_oid = reader.u32()?;
-    let _attnum = reader.i16()?;
-    let type_oid = reader.u32()?;
-    let _type_len = reader.i16()?;
-    let _type_mod = reader.i32()?;
-    let format = FormatCode::from_i16(reader.i16()?).ok_or(ProtoError::BadValue("format code"))?;
-    column_li.push(Column {
-      name,
-      type_oid,
-      format,
-    });
-  }
-  reader.finish()?;
-  Ok(column_li)
-}
-
-fn read_pk_index(
-  body: &[u8],
-  pk_name_li: &[String],
-  pk_index_li: &mut Option<Vec<usize>>,
-) -> Result<()> {
-  let column_li = row_description(body)?;
-  let mut index_li = Vec::with_capacity(pk_name_li.len());
-  for name in pk_name_li {
-    let index = column_li
-      .iter()
-      .position(|column| column.name.eq_ignore_ascii_case(name))
-      .ok_or_else(|| Error::Invalid(format!("primary key column `{name}` is not selected")))?;
-    index_li.push(index);
-  }
-  *pk_index_li = Some(index_li);
-  Ok(())
-}
-
-/// Digest of one row and the key values that form the next cursor.
-type RowDigest = ([u8; 32], Vec<Option<String>>);
-
-fn hash_row(body: &[u8], pk_index_li: Option<&[usize]>) -> Result<RowDigest> {
-  let row = data_row_ref(body)?;
-  let index_li =
-    pk_index_li.ok_or_else(|| Error::Invalid(String::from("DataRow before RowDescription")))?;
-  let mut key_li = Vec::with_capacity(index_li.len());
-  for index in index_li {
-    let cell = row
-      .get(*index)
-      .copied()
-      .flatten()
-      .ok_or_else(|| Error::Invalid(String::from("primary key column is NULL")))?;
-    key_li.push(Some(String::from_utf8_lossy(cell).into_owned()));
-  }
-  Ok((row_hash(&row), key_li))
-}
-
-fn data_row(body: &[u8]) -> Result<Row> {
-  Ok(
-    data_row_ref(body)?
-      .into_iter()
-      .map(|cell| cell.map(<[u8]>::to_vec))
-      .collect(),
-  )
-}
-
-fn data_row_ref(body: &[u8]) -> Result<RowRef<'_>> {
-  let mut reader = Reader::new(body);
-  let count = field_count(reader.i16()?)?;
-  let mut row = Vec::with_capacity(count);
-  for _ in 0..count {
-    let len = reader.i32()?;
-    if len == -1 {
-      row.push(None);
-    } else {
-      let len =
-        usize::try_from(len).map_err(|_| ProtoError::BadNumber("column length", i64::from(len)))?;
-      row.push(Some(reader.take(len)?));
-    }
-  }
-  reader.finish()?;
-  Ok(row)
-}
-
-fn row_hash(row: &[Option<&[u8]>]) -> [u8; 32] {
-  let mut buffer = Vec::new();
-  for cell in row {
-    match cell {
-      Some(raw) => {
-        buffer.push(1);
-        buffer.extend_from_slice(&(raw.len() as u64).to_le_bytes());
-        buffer.extend_from_slice(raw);
-      }
-      None => buffer.push(0),
-    }
-  }
-  ihash::hash256(&buffer)
-}
-
-fn combine(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
-  let mut buffer = [0_u8; 64];
-  buffer[..32].copy_from_slice(&left);
-  buffer[32..].copy_from_slice(&right);
-  ihash::hash256(&buffer)
-}
-
-fn cstr_body(body: &[u8]) -> Result<&str> {
-  let mut reader = Reader::new(body);
-  let text = reader.cstr()?;
-  reader.finish()?;
-  Ok(text)
-}
-
-fn server_error(body: &[u8]) -> Error {
-  match parse_error_body(body) {
-    Ok(error) => Error::Server(Box::new(error)),
-    Err(error) => error,
-  }
-}
-
-fn parse_error_body(body: &[u8]) -> Result<ServerError> {
-  let mut reader = Reader::new(body);
-  let mut error = ServerError {
-    sqlstate: String::from("XX000"),
-    severity: String::from("ERROR"),
-    message: String::new(),
-    detail: None,
-    hint: None,
-  };
-  loop {
-    let field = reader.u8()?;
-    if field == 0 {
-      break;
-    }
-    let value = reader.cstr()?;
-    match field {
-      b'S' | b'V' => error.severity = String::from(value),
-      b'C' => error.sqlstate = String::from(value),
-      b'M' => error.message = String::from(value),
-      b'D' => error.detail = Some(String::from(value)),
-      b'H' => error.hint = Some(String::from(value)),
-      _ => {}
-    }
-  }
-  reader.finish()?;
-  if error.message.is_empty() {
-    error.message = String::from("server reported an error without a message");
-  }
-  Ok(error)
-}
-
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
-fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
-  // Resolve the process-default provider once. `ClientConfig::builder()`
-  // installs the provider selected by the enabled rustls crate features, which
-  // replaces the deprecated ring-specific constructor.
-  let alg = CryptoProvider::get_default().map_or_else(
-    || {
-      ClientConfig::builder()
-        .crypto_provider()
-        .signature_verification_algorithms
-    },
-    |provider| provider.signature_verification_algorithms,
-  );
-  let config = match mode {
-    SslMode::VerifyFull => ClientConfig::builder()
-      .with_root_certificates(load_root_store()?)
-      .with_no_client_auth(),
-    SslMode::VerifyCa => {
-      let verifier = VerifyChain {
-        root: load_root_store()?,
-        alg,
-      };
-      ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(sync::Arc::new(verifier))
-        .with_no_client_auth()
-    }
-    _ => ClientConfig::builder()
-      .dangerous()
-      .with_custom_certificate_verifier(sync::Arc::new(NoVerify { alg }))
-      .with_no_client_auth(),
-  };
-  Ok(TlsConnector::new(sync::Arc::new(config)))
-}
-
-fn load_root_store() -> Result<RootCertStore> {
-  if let Some(path) = env::var_os("SSL_CERT_FILE") {
-    return load_pem_file(Path::new(&path));
-  }
-  for path in DEFAULT_CA_FILE_LI {
-    if let Ok(store) = load_pem_file(Path::new(path)) {
-      return Ok(store);
-    }
-  }
-  if let Some(dir) = env::var_os("SSL_CERT_DIR") {
-    return load_pem_dir(Path::new(&dir));
-  }
-  Err(Error::TlsTrust(format!(
-    "no CA bundle found in {DEFAULT_CA_FILE_LI:?}"
-  )))
-}
-
-fn load_pem_file(path: &Path) -> Result<RootCertStore> {
-  let file = fs::File::open(path)
-    .map_err(|error| Error::TlsTrust(format!("{}: {error}", path.display())))?;
-  let mut reader = io::BufReader::new(file);
-  let cert_li = rustls_pemfile::certs(&mut reader)
-    .collect::<StdResult<Vec<_>, _>>()
-    .map_err(|error| Error::TlsTrust(format!("{}: {error}", path.display())))?;
-  if cert_li.is_empty() {
-    return Err(Error::TlsTrust(format!(
-      "{} contains no certificate",
-      path.display()
-    )));
-  }
-  add_cert_li(cert_li)
-}
-
-fn load_pem_dir(dir: &Path) -> Result<RootCertStore> {
-  let entry_li =
-    fs::read_dir(dir).map_err(|error| Error::TlsTrust(format!("{}: {error}", dir.display())))?;
-  let mut store = RootCertStore::empty();
-  let mut loaded = false;
-  for entry in entry_li.flatten() {
-    let path = entry.path();
-    if !path.is_file() {
-      continue;
-    }
-    let Ok(file) = fs::File::open(&path) else {
-      continue;
-    };
-    let mut reader = io::BufReader::new(file);
-    let Ok(cert_li) = rustls_pemfile::certs(&mut reader).collect::<StdResult<Vec<_>, _>>() else {
-      continue;
-    };
-    if cert_li.is_empty() {
-      continue;
-    }
-    store = add_cert_li_into(store, cert_li)?;
-    loaded = true;
-  }
-  if loaded {
-    Ok(store)
-  } else {
-    Err(Error::TlsTrust(format!(
-      "{} contains no certificate",
-      dir.display()
-    )))
-  }
-}
-
-fn add_cert_li(cert_li: Vec<CertificateDer<'static>>) -> Result<RootCertStore> {
-  add_cert_li_into(RootCertStore::empty(), cert_li)
-}
-
-fn add_cert_li_into(
-  mut store: RootCertStore,
-  cert_li: Vec<CertificateDer<'static>>,
-) -> Result<RootCertStore> {
-  for cert in cert_li {
-    store
-      .add(cert)
-      .map_err(|_| Error::TlsTrust(String::from("invalid trust anchor")))?;
-  }
-  Ok(store)
-}
-
-/// Certificate verifier used by the non-verifying TLS modes.
-struct NoVerify {
-  /// Signature algorithms accepted by the process crypto provider.
-  alg: WebPkiSupportedAlgorithms,
-}
-
-impl fmt::Debug for NoVerify {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("NoVerify").finish_non_exhaustive()
-  }
-}
-
-impl ServerCertVerifier for NoVerify {
-  fn verify_server_cert(
-    &self,
-    _end_entity: &CertificateDer<'_>,
-    _intermediate_li: &[CertificateDer<'_>],
-    _server_name: &ServerName<'_>,
-    _ocsp_response: &[u8],
-    _now: UnixTime,
-  ) -> StdResult<ServerCertVerified, rustls::Error> {
-    Ok(ServerCertVerified::assertion())
-  }
-
-  fn verify_tls12_signature(
-    &self,
-    message: &[u8],
-    cert: &CertificateDer<'_>,
-    dss: &DigitallySignedStruct,
-  ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
-    verify_tls12_signature(message, cert, dss, &self.alg)
-  }
-
-  fn verify_tls13_signature(
-    &self,
-    message: &[u8],
-    cert: &CertificateDer<'_>,
-    dss: &DigitallySignedStruct,
-  ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
-    verify_tls13_signature(message, cert, dss, &self.alg)
-  }
-
-  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-    self.alg.supported_schemes()
-  }
-}
-
-/// Chain-only verifier used by `sslmode=verify-ca`.
-struct VerifyChain {
-  /// Trust anchors loaded from the configured bundle.
-  root: RootCertStore,
-  /// Signature algorithms accepted by the crypto provider.
-  alg: WebPkiSupportedAlgorithms,
-}
-
-impl fmt::Debug for VerifyChain {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("VerifyChain").finish_non_exhaustive()
-  }
-}
-
-impl ServerCertVerifier for VerifyChain {
-  fn verify_server_cert(
-    &self,
-    end_entity: &CertificateDer<'_>,
-    intermediate_li: &[CertificateDer<'_>],
-    _server_name: &ServerName<'_>,
-    _ocsp_response: &[u8],
-    now: UnixTime,
-  ) -> StdResult<ServerCertVerified, rustls::Error> {
-    let cert = ParsedCertificate::try_from(end_entity)?;
-    verify_server_cert_signed_by_trust_anchor(
-      &cert,
-      &self.root,
-      intermediate_li,
-      now,
-      self.alg.all,
-    )?;
-    Ok(ServerCertVerified::assertion())
-  }
-
-  fn verify_tls12_signature(
-    &self,
-    message: &[u8],
-    cert: &CertificateDer<'_>,
-    dss: &DigitallySignedStruct,
-  ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
-    verify_tls12_signature(message, cert, dss, &self.alg)
-  }
-
-  fn verify_tls13_signature(
-    &self,
-    message: &[u8],
-    cert: &CertificateDer<'_>,
-    dss: &DigitallySignedStruct,
-  ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
-    verify_tls13_signature(message, cert, dss, &self.alg)
-  }
-
-  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-    self.alg.supported_schemes()
-  }
 }

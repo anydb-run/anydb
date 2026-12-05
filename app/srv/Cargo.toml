@@ -18,7 +18,8 @@ default = ["all"]
 all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
 pg = [
   "anydb/pg",
-  "dep:anydb_cli",
+  "dep:anydb_catalog",
+  "dep:anydb_engine_spi",
   "dep:anydb_pg_net",
   "dep:anydb_pg_proto",
   "dep:anydb_pg_repl",
@@ -56,24 +57,18 @@ path = "src/main.rs"
 # as `hio::time`.
 hio = { workspace = true, features = [
   "net",
-  "tcp",
-  "uds",
   "signal",
   "sync",
   "chan",
-  "mesh",
   "ext"
 ] }
 hio_req.workspace = true
 clap_args = "0.1.9"
 log = "0.4.35"
 anydb = { workspace = true, default-features = false }
-# Integration tests drive the CLI wire client, so it is a feature-gated normal
-# dependency: `--no-default-features --features valkey` stays free of `pg/*`.
-anydb_cli = { workspace = true, optional = true }
 anydb_base.workspace = true
-anydb_catalog.workspace = true
-anydb_engine_spi.workspace = true
+anydb_catalog = { workspace = true, optional = true }
+anydb_engine_spi = { workspace = true, optional = true }
 anydb_net.workspace = true
 anydb_usage.workspace = true
 anydb_pg_net = { workspace = true, optional = true }
@@ -88,9 +83,8 @@ serde_nt = "0.2.2"
 thiserror = "2.0.21"
 
 [dev-dependencies]
-ctor = "1.0.14"
+anydb_cli.workspace = true
 hio = { workspace = true, features = ["mock"] }
-hio_mock.workspace = true
 
 # These suites drive the PostgreSQL wire stack, the embedded engine and the
 # admin endpoint, which only exist behind the `pg` feature.

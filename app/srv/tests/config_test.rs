@@ -133,6 +133,9 @@ fn auto_create_keyspace_accepts_an_explicit_false() {
 fn multi_engine_sections_resolve_every_listener() {
   let file: FileCfg = serde_nt::from_str(
     "keyspace_prefix: prod\n\
+     tls_mode: allow\n\
+     tls_cert: server.crt\n\
+     tls_key: server.key\n\
      pg:\n  enabled: true\n  plain_listen: 127.0.0.1:15432\n\
      mariadb:\n  enabled: false\n  plain_listen: 127.0.0.1:13306\n\
      oracle:\n  enabled: true\n  plain_listen: 127.0.0.1:11521\n  tls_listen: 127.0.0.1:11522\n\
@@ -212,6 +215,103 @@ fn keyspace_prefix_replaces_the_legacy_keyspace_key() {
 
   let cfg = config::build_cfg(&matches(&["anydbd"]), FileCfg::default()).expect("default prefix");
   assert_eq!(cfg.engine.keyspace, "anydb");
+}
+
+#[test]
+fn engine_listener_precedence_is_cli_then_file() {
+  let file: FileCfg =
+    serde_nt::from_str("pg:\n  plain_listen: 127.0.0.1:15432\n").expect("pg section");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("file listener");
+  assert_eq!(cfg.plain_listen.to_string(), "127.0.0.1:15432");
+
+  let file: FileCfg =
+    serde_nt::from_str("pg:\n  plain_listen: 127.0.0.1:15432\n").expect("pg section");
+  let cfg = config::build_cfg(
+    &matches(&["anydbd", "--plain-listen", "127.0.0.1:25432"]),
+    file,
+  )
+  .expect("generic cli listener");
+  assert_eq!(cfg.plain_listen.to_string(), "127.0.0.1:25432");
+
+  let file: FileCfg =
+    serde_nt::from_str("pg:\n  plain_listen: 127.0.0.1:15432\n").expect("pg section");
+  let cfg = config::build_cfg(
+    &matches(&[
+      "anydbd",
+      "--plain-listen",
+      "127.0.0.1:25432",
+      "--pg-plain-listen",
+      "127.0.0.1:35432",
+    ]),
+    file,
+  )
+  .expect("engine cli listener");
+  assert_eq!(cfg.plain_listen.to_string(), "127.0.0.1:35432");
+}
+
+#[test]
+fn duplicate_listener_port_is_rejected() {
+  let file: FileCfg = serde_nt::from_str(
+    "pg:\n  plain_listen: 127.0.0.1:15432\n\
+     valkey:\n  plain_listen: 127.0.0.1:15432\n",
+  )
+  .expect("duplicate listener");
+  assert!(config::build_cfg(&matches(&["anydbd"]), file).is_err());
+}
+
+#[test]
+fn tls_listener_requires_material_and_a_tls_mode() {
+  assert!(
+    config::build_cfg(
+      &matches(&["anydbd", "--pg-tls-listen", "127.0.0.1:15433"]),
+      FileCfg::default(),
+    )
+    .is_err()
+  );
+  assert!(
+    config::build_cfg(
+      &matches(&[
+        "anydbd",
+        "--tls-mode",
+        "disabled",
+        "--tls-cert",
+        "server.crt",
+        "--tls-key",
+        "server.key",
+        "--pg-tls-listen",
+        "127.0.0.1:15433",
+      ]),
+      FileCfg::default(),
+    )
+    .is_err()
+  );
+  let cfg = config::build_cfg(
+    &matches(&[
+      "anydbd",
+      "--tls-mode",
+      "allow",
+      "--tls-cert",
+      "server.crt",
+      "--tls-key",
+      "server.key",
+      "--pg-tls-listen",
+      "127.0.0.1:15433",
+    ]),
+    FileCfg::default(),
+  )
+  .expect("tls listener");
+  assert_eq!(cfg.tls_listen.expect("tls").to_string(), "127.0.0.1:15433");
+}
+
+#[test]
+fn node_id_and_singular_autoid_flag_are_resolved() {
+  let cfg = config::build_cfg(
+    &matches(&["anydbd", "--node-id", "7", "--autoid-max-entry", "64"]),
+    FileCfg::default(),
+  )
+  .expect("node configuration");
+  assert_eq!(cfg.engine.node_id, Some(7));
+  assert_eq!(cfg.engine.autoid.max_entry, 64);
 }
 
 #[test]

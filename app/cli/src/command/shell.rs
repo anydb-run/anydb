@@ -8,7 +8,7 @@ use super::{connect, query_and_write, text_li};
 use crate::{
   cfg::{GlobalCfg, Target},
   error::Result,
-  sql::split_statement,
+  sql::{split_statement, split_statement_state},
   wire::PgClient,
 };
 
@@ -57,6 +57,8 @@ async fn interactive(client: &mut PgClient, cfg: &GlobalCfg, out: &mut dyn Write
     out.flush()?;
     line.clear();
     if stdin.read_line(&mut line)? == 0 {
+      // Execute whatever the caller already typed instead of discarding it.
+      run_pending(client, cfg, out, &pending).await?;
       break;
     }
     let trimmed = line.trim();
@@ -67,16 +69,35 @@ async fn interactive(client: &mut PgClient, cfg: &GlobalCfg, out: &mut dyn Write
       break;
     }
     pending.push_str(&line);
-    if !pending.trim_end().ends_with(';') {
+    let split = split_statement_state(&pending);
+    if !split.complete {
       continue;
     }
-    let statement_li = split_statement(&pending);
     pending.clear();
-    for statement in statement_li {
+    for statement in split.statement_li {
       if let Err(error) = query_and_write(client, cfg, &statement, out).await {
         writeln!(out, "error: {error}")?;
         break;
       }
+    }
+  }
+  Ok(())
+}
+
+/// Runs every statement left in `pending`, used when stdin reaches EOF.
+async fn run_pending(
+  client: &mut PgClient,
+  cfg: &GlobalCfg,
+  out: &mut dyn Write,
+  pending: &str,
+) -> Result<()> {
+  if pending.trim().is_empty() {
+    return Ok(());
+  }
+  for statement in split_statement(pending) {
+    if let Err(error) = query_and_write(client, cfg, &statement, out).await {
+      writeln!(out, "error: {error}")?;
+      break;
     }
   }
   Ok(())

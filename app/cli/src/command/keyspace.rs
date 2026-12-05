@@ -42,12 +42,12 @@ pub async fn run(sub: &ArgMatches, cfg: &GlobalCfg, out: &mut dyn Write) -> Resu
       let name = required_text(matches, "name")?;
       let info = ks::load(&cfg.pd, name)
         .await?
-        .ok_or_else(|| Error::Invalid(format!("keyspace `{name}` does not exist")))?;
+        .ok_or_else(|| Error::KeyspaceState(format!("keyspace `{name}` does not exist")))?;
       write_set(out, cfg.format, &ks::info_result(&info))?;
       if info.is_enabled() {
         Ok(())
       } else {
-        Err(Error::Invalid(format!(
+        Err(Error::KeyspaceState(format!(
           "keyspace `{name}` is {}, not ENABLED",
           info.state
         )))
@@ -75,5 +75,5 @@ async fn load_or_create(
   ks::create(&cfg.pd, name).await?;
   ks::load(&cfg.pd, name)
     .await?
-    .ok_or_else(|| Error::Invalid(format!("keyspace `{name}` missing after creation")))
+    .ok_or_else(|| Error::KeyspaceState(format!("keyspace `{name}` missing after creation")))
 }

@@ -6,9 +6,10 @@
 use std::{cell::Cell, process::ExitCode, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_srv::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginResult, PluginVolatility, ServerApp,
+use anydb_plugin_spi::{
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginVolatility, Result as PluginResult,
 };
+use anydb_srv::ServerApp;
 
 /// Stateless extension auto-installed on every worker core.
 #[derive(Clone, Default)]

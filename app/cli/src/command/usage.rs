@@ -4,7 +4,7 @@ use std::io::Write;
 
 use clap_args::clap::ArgMatches;
 
-use super::{connect, number, query_and_write, subcommand};
+use super::{connect, query_and_write, subcommand, tenant_filter};
 use crate::{
   cfg::{GlobalCfg, Target},
   error::{Error, Result},
@@ -47,11 +47,4 @@ async fn usage_cmd(
     }
   };
   query_and_write(client, cfg, &sql, out).await
-}
-
-fn tenant_filter(matches: &ArgMatches) -> Result<String> {
-  match number(matches, "tenant-id")? {
-    Some(value) => Ok(format!(" WHERE tenant_id = {value}")),
-    None => Ok(String::new()),
-  }
 }

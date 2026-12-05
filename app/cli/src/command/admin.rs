@@ -15,6 +15,26 @@ use crate::{
   wire::PgClient,
 };
 
+/// One validated statement plan, built before the connection is opened.
+enum Plan {
+  /// One statement.
+  One(String),
+  /// Several statements executed in order.
+  Many(Vec<String>),
+  /// A fixed query.
+  Query(&'static str),
+}
+
+impl Plan {
+  async fn run(self, client: &mut PgClient, cfg: &GlobalCfg, out: &mut dyn Write) -> Result<()> {
+    match self {
+      Self::One(sql) => execute_and_write(client, cfg, &sql, out).await,
+      Self::Many(sql_li) => execute_many_and_write(client, cfg, &sql_li, out).await,
+      Self::Query(sql) => query_and_write(client, cfg, sql, out).await,
+    }
+  }
+}
+
 /// Runs one tenant subcommand.
 pub async fn run_tenant(
   sub: &ArgMatches,
@@ -23,62 +43,50 @@ pub async fn run_tenant(
   out: &mut dyn Write,
 ) -> Result<()> {
   let (name, matches) = subcommand(sub)?;
+  let plan = tenant_plan(name, matches, cfg)?;
   let mut client = connect(cfg, target).await?;
-  let result = tenant_cmd(name, matches, cfg, &mut client, out).await;
+  let result = plan.run(&mut client, cfg, out).await;
   client.close().await;
   result
 }
 
-async fn tenant_cmd(
-  name: &str,
-  matches: &ArgMatches,
-  cfg: &GlobalCfg,
-  client: &mut PgClient,
-  out: &mut dyn Write,
-) -> Result<()> {
+fn tenant_plan(name: &str, matches: &ArgMatches, cfg: &GlobalCfg) -> Result<Plan> {
   match name {
     "create" => {
       let mut timeout = timeout_set(matches)?;
       timeout.with_default(cfg.default_tenant_timeout);
       let extra_li = tenant_option_li(matches)?;
-      let sql = sql::create_tenant(
+      Ok(Plan::One(sql::create_tenant(
         required_text(matches, "name")?,
         &timeout,
         &extra_li,
         flag(matches, "if-not-exists"),
-      );
-      execute_and_write(client, cfg, &sql, out).await
+      )))
     }
-    "list" => {
-      query_and_write(
-        client,
-        cfg,
-        "SELECT DISTINCT tenant_id, tenant_name \
-         FROM pg_stat_tenant_usage ORDER BY tenant_name",
-        out,
-      )
-      .await
-    }
-    "drop" => {
-      let sql = sql::drop_tenant(required_text(matches, "name")?, flag(matches, "cascade"));
-      execute_and_write(client, cfg, &sql, out).await
-    }
-    "use" => {
-      let sql = sql::use_tenant(required_text(matches, "name")?);
-      execute_and_write(client, cfg, &sql, out).await
-    }
+    "list" => Ok(Plan::Query(
+      "SELECT DISTINCT tenant_id, tenant_name \
+       FROM pg_stat_tenant_usage ORDER BY tenant_name",
+    )),
+    "drop" => Ok(Plan::One(sql::drop_tenant(
+      required_text(matches, "name")?,
+      flag(matches, "cascade"),
+    ))),
     "set-timeout" => {
       let mut timeout = timeout_set(matches)?;
       timeout.with_default(cfg.default_tenant_timeout);
       let option_li = timeout.option_li();
-      let sql = sql::alter_tenant_set(required_text(matches, "name")?, &option_li)?;
-      execute_and_write(client, cfg, &sql, out).await
+      Ok(Plan::One(sql::alter_tenant_set(
+        required_text(matches, "name")?,
+        &option_li,
+      )?))
     }
     "set-tls" => {
       let require = required_text(matches, "tls")? == "require";
       let option_li = [format!("{REQUIRE_TLS} = {require}")];
-      let sql = sql::alter_tenant_set(required_text(matches, "name")?, &option_li)?;
-      execute_and_write(client, cfg, &sql, out).await
+      Ok(Plan::One(sql::alter_tenant_set(
+        required_text(matches, "name")?,
+        &option_li,
+      )?))
     }
     other => Err(Error::Invalid(format!(
       "unknown tenant subcommand `{other}`"
@@ -94,50 +102,37 @@ pub async fn run_database(
   out: &mut dyn Write,
 ) -> Result<()> {
   let (name, matches) = subcommand(sub)?;
+  let plan = database_plan(name, matches)?;
   let mut client = connect(cfg, target).await?;
-  let result = database_cmd(name, matches, cfg, &mut client, out).await;
+  let result = plan.run(&mut client, cfg, out).await;
   client.close().await;
   result
 }
 
-async fn database_cmd(
-  name: &str,
-  matches: &ArgMatches,
-  cfg: &GlobalCfg,
-  client: &mut PgClient,
-  out: &mut dyn Write,
-) -> Result<()> {
+fn database_plan(name: &str, matches: &ArgMatches) -> Result<Plan> {
   match name {
     "create" => {
       let timeout = timeout_set(matches)?;
-      let sql = sql::create_database(
+      Ok(Plan::One(sql::create_database(
         required_text(matches, "name")?,
         &timeout,
         u32_number(matches, "max-conn")?,
-      );
-      execute_and_write(client, cfg, &sql, out).await
+      )))
     }
     "alter" => {
       let timeout = timeout_set(matches)?;
       let reset_li = sql::reset_option_li(&text_li(matches, "reset"))?;
-      let sql_li = sql::alter_database(
+      Ok(Plan::Many(sql::alter_database(
         required_text(matches, "name")?,
         &timeout,
         u32_number(matches, "max-conn")?,
         &reset_li,
-      )?;
-      execute_many_and_write(client, cfg, &sql_li, out).await
+      )?))
     }
-    "list" => {
-      query_and_write(
-        client,
-        cfg,
-        "SELECT oid, datname, datallowconn, datconnlimit \
-         FROM pg_database ORDER BY datname",
-        out,
-      )
-      .await
-    }
+    "list" => Ok(Plan::Query(
+      "SELECT oid, datname, datallowconn, datconnlimit \
+       FROM pg_database ORDER BY datname",
+    )),
     other => Err(Error::Invalid(format!(
       "unknown database subcommand `{other}`"
     ))),
@@ -152,19 +147,14 @@ pub async fn run_role(
   out: &mut dyn Write,
 ) -> Result<()> {
   let (name, matches) = subcommand(sub)?;
+  let plan = role_plan(name, matches)?;
   let mut client = connect(cfg, target).await?;
-  let result = role_cmd(name, matches, cfg, &mut client, out).await;
+  let result = plan.run(&mut client, cfg, out).await;
   client.close().await;
   result
 }
 
-async fn role_cmd(
-  name: &str,
-  matches: &ArgMatches,
-  cfg: &GlobalCfg,
-  client: &mut PgClient,
-  out: &mut dyn Write,
-) -> Result<()> {
+fn role_plan(name: &str, matches: &ArgMatches) -> Result<Plan> {
   match name {
     "create" => {
       let timeout = timeout_set(matches)?;
@@ -175,36 +165,29 @@ async fn role_cmd(
         password: matches
           .get_one::<String>("role-password")
           .map(String::as_str),
-        conn_limit: signed_number(matches, "conn-limit")?,
+        conn_limit: conn_limit(matches, "conn-limit")?,
       };
-      let sql_li = sql::create_role(required_text(matches, "name")?, &option, &timeout);
-      execute_many_and_write(client, cfg, &sql_li, out).await
+      Ok(Plan::Many(sql::create_role(
+        required_text(matches, "name")?,
+        &option,
+        &timeout,
+      )))
     }
     "alter" => {
       let timeout = timeout_set(matches)?;
       let reset_li = sql::reset_option_li(&text_li(matches, "reset"))?;
-      let sql_li = sql::alter_role(
+      Ok(Plan::Many(sql::alter_role(
         required_text(matches, "name")?,
         &timeout,
-        signed_number(matches, "conn-limit")?,
+        conn_limit(matches, "conn-limit")?,
         &reset_li,
-      )?;
-      execute_many_and_write(client, cfg, &sql_li, out).await
+      )?))
     }
-    "list" => {
-      query_and_write(
-        client,
-        cfg,
-        "SELECT oid, rolname, rolsuper, rolcanlogin, rolreplication, rolconnlimit \
-         FROM pg_roles ORDER BY rolname",
-        out,
-      )
-      .await
-    }
-    "drop" => {
-      let sql = sql::drop_role(required_text(matches, "name")?);
-      execute_and_write(client, cfg, &sql, out).await
-    }
+    "list" => Ok(Plan::Query(
+      "SELECT oid, rolname, rolsuper, rolcanlogin, rolreplication, rolconnlimit \
+       FROM pg_roles ORDER BY rolname",
+    )),
+    "drop" => Ok(Plan::One(sql::drop_role(required_text(matches, "name")?))),
     other => Err(Error::Invalid(format!("unknown role subcommand `{other}`"))),
   }
 }
@@ -218,6 +201,20 @@ fn tenant_option_li(matches: &ArgMatches) -> Result<Vec<String>> {
     option_li.push(format!("{REQUIRE_TLS} = true"));
   }
   Ok(option_li)
+}
+
+/// Reads a role connection limit, which the catalog stores as `i32`.
+fn conn_limit(matches: &ArgMatches, id: &str) -> Result<Option<i64>> {
+  let Some(value) = signed_number(matches, id)? else {
+    return Ok(None);
+  };
+  if !(-1..=i64::from(i32::MAX)).contains(&value) {
+    return Err(Error::Invalid(format!(
+      "`{id}` value `{value}` must be between -1 and {}",
+      i32::MAX
+    )));
+  }
+  Ok(Some(value))
 }
 
 fn timeout_set(matches: &ArgMatches) -> Result<TimeoutSet> {

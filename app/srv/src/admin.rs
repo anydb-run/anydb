@@ -1,7 +1,18 @@
 //! Admin HTTP endpoint: Prometheus metrics, liveness and readiness.
+//!
+//! `/v1/usage` reports the node-local in-memory mirror of the worker that owns
+//! the admin listener; the cluster-wide durable bills are persisted per node
+//! under `<prefix>_sys` in the `SYS_USAGE_*` tables, so a restarted node loses
+//! only its own in-memory snapshot, never the accounting data.
 
-use core::{cell::RefCell, fmt::Write as _, net::SocketAddr, str::from_utf8, time::Duration};
-use std::{collections::BTreeMap, rc::Rc};
+use core::{
+  cell::{Cell, RefCell},
+  fmt::Write as _,
+  net::SocketAddr,
+  str::from_utf8,
+  time::Duration,
+};
+use std::{io::Write as _, rc::Rc};
 
 use anydb::RuntimeMetric;
 use anydb_net::{CoreStat as ServerStat, ListenerCfg, NetConn, NetListener, Shutdown};
@@ -12,7 +23,7 @@ use hio::{
   chan::{MAsyncRx, mpmc},
   net::current_net_core,
   select, spawn_local,
-  sync::Semaphore,
+  sync::Gate,
   time::timeout,
 };
 use hio_req::{find_colon, find_lf};
@@ -32,6 +43,10 @@ const MAX_ADMIN_CONN: usize = 64;
 const EMPTY_USAGE_JSON: &str = "{\"hourly\":[],\"daily\":[]}";
 /// Deadline for one request head, so a slowloris cannot hold a task forever.
 const READ_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for writing one rendered response.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for a best-effort response shutdown.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Periodic metrics and readiness sample published by one SQL worker core.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -163,9 +178,6 @@ impl MetricsSnapshot {
   }
 
   /// Replaces the connection gauges with live per-core server counters.
-  ///
-  /// The statement-level counters of [`RuntimeMetric`] count executions, while
-  /// these are the number of sessions that currently exist on the core.
   pub fn apply_stat(&mut self, stat_li: &[ServerStat]) {
     if stat_li.is_empty() {
       return;
@@ -176,9 +188,13 @@ impl MetricsSnapshot {
 
   /// Aggregates counters and gauges reported by all active SQL worker cores.
   pub fn apply_core_report_li(&mut self, report_li: &[CoreStatReport]) {
-    if report_li.is_empty() {
-      return;
-    }
+    let slot_li: Vec<Option<CoreStatReport>> = report_li.iter().copied().map(Some).collect();
+    self.apply_report_slot_li(&slot_li);
+  }
+
+  /// Aggregates the latest per-core report slots and returns whether every
+  /// reporting core is still ready.
+  pub fn apply_report_slot_li(&mut self, slot_li: &[Option<CoreStatReport>]) -> bool {
     let mut active_conn = 0_u64;
     let mut idle_conn = 0_u64;
     let mut billing_request_cnt = 0_u64;
@@ -192,7 +208,11 @@ impl MetricsSnapshot {
     let mut cdc_lag_ms = 0_u64;
     let mut replication_lag_ms = 0_u64;
     let mut uptime_s = 0_u64;
-    for report in report_li {
+    let mut ready = true;
+    let mut reporting = false;
+    for report in slot_li.iter().flatten() {
+      reporting = true;
+      ready &= report.ready;
       active_conn = active_conn.saturating_add(report.active_conn);
       idle_conn = idle_conn.saturating_add(report.idle_conn);
       billing_request_cnt = billing_request_cnt.saturating_add(report.billing_request_cnt);
@@ -220,6 +240,7 @@ impl MetricsSnapshot {
     self.cdc_lag_ms = cdc_lag_ms;
     self.replication_lag_ms = replication_lag_ms;
     self.uptime_s = uptime_s;
+    !reporting || ready
   }
 
   /// Renders the Prometheus text exposition.
@@ -294,20 +315,23 @@ impl AdminResponse {
   /// Encodes the response with `Content-Length` and `Connection: close`.
   #[must_use]
   pub fn encode(&self) -> Vec<u8> {
-    // One pre-sized byte buffer; the head is formatted into a small stack
-    // string so the body is copied exactly once.
-    let mut out = Vec::with_capacity(self.body.len() + 128);
-    let mut head = String::with_capacity(128);
+    let mut out = self.encode_head();
+    out.extend_from_slice(self.body.as_bytes());
+    out
+  }
+
+  /// Encodes the response head only, for a `HEAD` request.
+  #[must_use]
+  pub fn encode_head(&self) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
     let _ = write!(
-      head,
+      out,
       "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
       self.status,
       reason(self.status),
       self.content_type,
       self.body.len()
     );
-    out.extend_from_slice(head.as_bytes());
-    out.extend_from_slice(self.body.as_bytes());
     out
   }
 }
@@ -357,7 +381,7 @@ pub fn route_with_usage(
       Err(err) => AdminResponse {
         status: 400,
         content_type: "application/json; charset=utf-8",
-        body: format!("{{\"error\":\"{err}\"}}"),
+        body: json_error(&err.to_string()),
       },
     },
     "/healthz" if ready => AdminResponse {
@@ -381,6 +405,27 @@ pub fn route_with_usage(
       body: String::from("not found\n"),
     },
   }
+}
+
+/// Builds a JSON error object with a correctly escaped message.
+fn json_error(message: &str) -> String {
+  let mut out = String::with_capacity(message.len() + 16);
+  out.push_str("{\"error\":\"");
+  for ch in message.chars() {
+    match ch {
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      ch if (ch as u32) < 0x20 => {
+        let _ = write!(out, "\\u{:04x}", ch as u32);
+      }
+      ch => out.push(ch),
+    }
+  }
+  out.push_str("\"}");
+  out
 }
 
 fn split_target(target: &str) -> (&str, &str) {
@@ -431,35 +476,15 @@ pub async fn serve_with_usage(
   .await
 }
 
-/// Serves the admin endpoint until shutdown, optionally folding [`CoreStatReport`] samples.
-///
-/// # Errors
-///
-/// Returns a bind, accept, read or write failure.
-pub async fn serve_with_report(
-  addr: SocketAddr,
-  snapshot: Rc<RefCell<MetricsSnapshot>>,
-  metrics: Rc<RuntimeMetric>,
-  stat_li: Rc<RefCell<Vec<ServerStat>>>,
-  report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
-  stop: Shutdown,
-) -> Result<()> {
-  serve_with_report_and_usage(
-    addr,
-    AdminState::new(snapshot, metrics, stat_li, report_rx, None),
-    stop,
-  )
-  .await
-}
-
 /// Shared state of one admin listener task set.
 pub struct AdminState {
   snapshot: Rc<RefCell<MetricsSnapshot>>,
   metrics: Rc<RuntimeMetric>,
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
   report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
-  report_map: Rc<RefCell<BTreeMap<usize, CoreStatReport>>>,
+  report_li: Rc<RefCell<Vec<Option<CoreStatReport>>>>,
   usage: Option<Rc<RefCell<UsageRollup>>>,
+  stop: Shutdown,
 }
 
 impl AdminState {
@@ -472,13 +497,15 @@ impl AdminState {
     report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
     usage: Option<Rc<RefCell<UsageRollup>>>,
   ) -> Self {
+    let worker_core_cnt = snapshot.borrow().worker_core_cnt.max(1);
     Self {
       snapshot,
       metrics,
       stat_li,
       report_rx,
-      report_map: Rc::new(RefCell::new(BTreeMap::new())),
+      report_li: Rc::new(RefCell::new(vec![None; worker_core_cnt])),
       usage,
+      stop: Shutdown::new(),
     }
   }
 
@@ -487,10 +514,23 @@ impl AdminState {
       snapshot: Rc::clone(&self.snapshot),
       metrics: Rc::clone(&self.metrics),
       stat_li: Rc::clone(&self.stat_li),
-      report_rx: self.report_rx.clone(),
-      report_map: Rc::clone(&self.report_map),
+      report_rx: None,
+      report_li: Rc::clone(&self.report_li),
       usage: self.usage.clone(),
+      stop: self.stop.clone(),
     }
+  }
+}
+
+/// Tracks one in-flight admin connection and releases its slot on drop.
+struct ActiveGuard {
+  /// Number of requests currently running.
+  cnt: Rc<Cell<usize>>,
+}
+
+impl Drop for ActiveGuard {
+  fn drop(&mut self) {
+    self.cnt.set(self.cnt.get().saturating_sub(1));
   }
 }
 
@@ -504,6 +544,8 @@ pub async fn serve_with_report_and_usage(
   state: AdminState,
   stop: Shutdown,
 ) -> Result<()> {
+  let mut state = state;
+  state.stop = stop.clone();
   let core = current_net_core();
   let cfg = ListenerCfg {
     nodelay: true,
@@ -511,37 +553,71 @@ pub async fn serve_with_report_and_usage(
     keep_alive: Some(keep_alive()),
     tcp_user_timeout: Some(TCP_USER_TIMEOUT),
   };
-  let listener = NetListener::bind_tcp(core, addr, cfg)
-    .map_err(|err| Error::Server(format!("admin bind failed: {err}")))?;
+  let listener = NetListener::bind_tcp(core, addr, cfg).map_err(Error::Net)?;
   // A slow or stalled peer may only occupy its own task, never the accept
   // loop, so `/metrics`, `/healthz`, `/livez` and `/v1/usage` stay answerable.
-  let active = Rc::new(Semaphore::new(MAX_ADMIN_CONN));
-  let zero = Rc::new(Semaphore::new(0));
+  let active = Rc::new(Cell::new(0_usize));
+  let gate = Rc::new(Gate::new());
+  // A background consumer keeps the latest per-core sample: the producer uses
+  // a lossy bounded queue, so draining only on request would let a stop sample
+  // be dropped and `/healthz` would keep reporting the stale ready state.
+  if let Some(rx) = state.report_rx.take() {
+    let report_li = Rc::clone(&state.report_li);
+    let snapshot = Rc::clone(&state.snapshot);
+    let report_stop = stop.clone();
+    spawn_local(async move {
+      loop {
+        match select(rx.recv(), report_stop.wait()).await {
+          Either::Left(Ok(report)) => {
+            // The report index is one-based, so it also publishes the actual
+            // number of worker cores the pinned topology selected.
+            if report.core_idx > snapshot.borrow().worker_core_cnt {
+              snapshot.borrow_mut().worker_core_cnt = report.core_idx;
+            }
+            let index = report.core_idx.saturating_sub(1);
+            let mut slot_li = report_li.borrow_mut();
+            if index >= slot_li.len() {
+              slot_li.resize(index + 1, None);
+            }
+            slot_li[index] = Some(report);
+          }
+          Either::Left(Err(_)) | Either::Right(()) => break,
+        }
+      }
+    });
+  }
   loop {
     let accepted = select(listener.accept_plain(), stop.wait()).await;
     let conn = match accepted {
       Either::Right(()) => break,
       Either::Left(Ok(conn)) => conn,
       Either::Left(Err(err)) => {
-        return Err(Error::Server(format!("admin accept failed: {err}")));
+        return Err(Error::Net(err));
       }
     };
-    let permit = match active.try_acquire_pair_owned(&zero, 1, 0) {
-      Ok((permit, _zero)) => permit,
-      Err(_) => {
-        // Shed the excess connection; the kernel backlog remains bounded too.
-        drop(conn);
-        continue;
-      }
+    let Ok(gate_guard) = gate.enter_owned() else {
+      drop(conn);
+      break;
+    };
+    if active.get() >= MAX_ADMIN_CONN {
+      // Shed the excess connection; the kernel backlog remains bounded too.
+      drop(conn);
+      continue;
+    }
+    active.set(active.get() + 1);
+    let permit = ActiveGuard {
+      cnt: Rc::clone(&active),
     };
     let state = state.clone_handle();
     spawn_local(async move {
+      let _gate = gate_guard;
       let _permit = permit;
       if let Err(err) = handle(conn, &state).await {
         log::debug!("anydbd: admin request failed: {err}");
       }
     });
   }
+  gate.close().await;
   Ok(())
 }
 
@@ -555,36 +631,38 @@ async fn handle(mut conn: NetConn, state: &AdminState) -> Result<()> {
       )));
     }
   };
+  if head.is_empty() {
+    return Ok(());
+  }
+  let (method, target) = request_line(&head);
   let mut current = state.snapshot.borrow().clone();
-  let mut ready = true;
-  if let Some(rx) = state.report_rx.as_ref() {
-    let mut map = state.report_map.borrow_mut();
-    while let Ok(report) = rx.try_recv() {
-      map.insert(report.core_idx, report);
-    }
-    if !map.is_empty() {
-      let report_li: Vec<CoreStatReport> = map.values().copied().collect();
-      current.apply_core_report_li(&report_li);
-      ready = report_li.iter().any(|report| report.ready);
-    } else {
-      current.apply_runtime(&state.metrics);
-      current.apply_stat(&state.stat_li.borrow());
-    }
+  let mut ready = !state.stop.hit();
+  if state.report_li.borrow().iter().any(Option::is_some) {
+    ready &= current.apply_report_slot_li(&state.report_li.borrow());
   } else {
     current.apply_runtime(&state.metrics);
     current.apply_stat(&state.stat_li.borrow());
   }
   let response = {
     let usage_guard = state.usage.as_ref().map(|rollup| rollup.borrow());
-    route_with_usage(request_path(&head), &current, ready, usage_guard.as_deref())
+    route_with_usage(target, &current, ready, usage_guard.as_deref())
   };
-  let (res, _buf) = conn.io.write_all(response.encode()).await;
-  res.map_err(|err| Error::Server(format!("admin write failed: {err}")))?;
-  conn
-    .io
-    .shutdown()
-    .await
-    .map_err(|err| Error::Server(format!("admin shutdown failed: {err}")))?;
+  let bytes = if method.eq_ignore_ascii_case("HEAD") {
+    response.encode_head()
+  } else {
+    response.encode()
+  };
+  match timeout(WRITE_TIMEOUT, conn.io.write_all(bytes)).await {
+    Ok((res, _buf)) => {
+      res.map_err(Error::Hio)?;
+    }
+    Err(_) => {
+      return Err(Error::Server(String::from("admin write timed out")));
+    }
+  }
+  if timeout(SHUTDOWN_TIMEOUT, conn.io.shutdown()).await.is_err() {
+    return Err(Error::Server(String::from("admin shutdown timed out")));
+  }
   Ok(())
 }
 
@@ -599,12 +677,16 @@ async fn read_head(conn: &mut NetConn) -> Result<Vec<u8>> {
       ))
     })?;
     let (res, chunk) = conn.io.read(buf).await;
-    let cnt = res.map_err(|err| Error::Server(format!("admin read failed: {err}")))?;
+    let cnt = res.map_err(Error::Hio)?;
     if cnt == 0 {
       break;
     }
     acc.extend_from_slice(&chunk.as_slice()[..cnt]);
-    if head_end(&acc, &mut scanned).is_some() || acc.len() >= MAX_HEAD {
+    if acc.len() > MAX_HEAD {
+      acc.truncate(MAX_HEAD);
+      break;
+    }
+    if head_end(&acc, &mut scanned).is_some() {
       break;
     }
   }
@@ -626,34 +708,43 @@ fn head_end(raw: &[u8], scanned: &mut usize) -> Option<usize> {
   None
 }
 
-/// Extracts the request target path from a request head.
-fn request_path(head: &[u8]) -> &str {
+/// Extracts the request method and target path from a request head.
+fn request_line(head: &[u8]) -> (&str, &str) {
   let line_end = find_lf(head).unwrap_or(head.len());
   let text = from_utf8(&head[..line_end]).unwrap_or("");
   let mut part_iter = text.split_ascii_whitespace();
-  let _method = part_iter.next();
+  let method = part_iter.next().unwrap_or("");
   let target = part_iter.next().unwrap_or("");
-  absolute_path(target)
+  (method, absolute_path(target))
 }
 
 /// Strips an absolute-form scheme and authority, keeping the origin-form path.
 fn absolute_path(target: &str) -> &str {
-  if let Some(colon) = find_colon(target.as_bytes()) {
-    let rest = &target[colon + 1..];
-    let rest = rest.strip_prefix("//").unwrap_or(rest);
-    return match rest.find('/') {
-      Some(slash) => &rest[slash..],
-      None => "/",
-    };
+  if target.starts_with('/') {
+    return target;
   }
-  target
+  let Some(colon) = find_colon(target.as_bytes()) else {
+    return target;
+  };
+  let boundary = target.find(['/', '?']).unwrap_or(target.len());
+  if colon > boundary {
+    return target;
+  }
+  let rest = &target[colon + 1..];
+  let rest = rest.strip_prefix("//").unwrap_or(rest);
+  match rest.find('/') {
+    Some(slash) => &rest[slash..],
+    None => "/",
+  }
 }
 
 /// Canonical reason phrase of one status code.
 const fn reason(status: u16) -> &'static str {
   match status {
     200 => "OK",
+    400 => "Bad Request",
     404 => "Not Found",
+    405 => "Method Not Allowed",
     503 => "Service Unavailable",
     _ => "Error",
   }

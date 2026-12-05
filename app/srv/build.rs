@@ -1,9 +1,17 @@
-//! Export dynamic symbols on Linux so runtime-loaded PostgreSQL C-ABI `.so` plugins can resolve host symbols.
+//! Export dynamic symbols on Linux when the PostgreSQL C-ABI plugin feature is enabled.
 
-use std::io::{Write, stdout};
+use std::{
+  env,
+  ffi::OsStr,
+  io::{Write, stdout},
+};
 
 fn main() {
-  if cfg!(target_os = "linux") {
+  let mut out = stdout().lock();
+  let _ = writeln!(out, "cargo:rerun-if-changed=build.rs");
+  drop(out);
+  let target_linux = env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some(OsStr::new("linux"));
+  if target_linux && env::var_os("CARGO_FEATURE_PG_ABI").is_some() {
     let mut out = stdout().lock();
     let _ = writeln!(out, "cargo:rustc-link-arg-bins=-Wl,--export-dynamic");
     let _ = writeln!(out, "cargo:rustc-link-arg-examples=-Wl,--export-dynamic");

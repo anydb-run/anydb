@@ -6,13 +6,9 @@
 
 use std::{io::Write, path::PathBuf};
 
-// The manifest is shared with the other Wave workers, so keep every
-// pre-registered dependency pinned even when the CLI does not name it.
-use anydb_catalog as _;
-use anydb_kv_proto as _;
 use clap_args::clap::ArgMatches;
 
-use crate::{cfg::GlobalCfg, error::Result};
+use crate::error::Result;
 
 pub mod cfg;
 pub mod cli;
@@ -30,11 +26,4 @@ pub async fn run(matches: &ArgMatches, out: &mut dyn Write) -> Result<()> {
   let file = cli::load_file_cfg(path.as_deref())?;
   let cfg = cli::build_cfg(matches, file)?;
   command::dispatch(matches, &cfg, out).await
-}
-
-/// Resolves the global configuration without running a command.
-pub fn resolve_cfg(matches: &ArgMatches) -> Result<GlobalCfg> {
-  let path = matches.get_one::<String>("config").map(PathBuf::from);
-  let file = cli::load_file_cfg(path.as_deref())?;
-  cli::build_cfg(matches, file)
 }

@@ -1,10 +1,13 @@
 //! `anydb billing` subcommand.
 
-use std::{fs, io::Write};
+use std::{
+  fs,
+  io::{BufWriter, Write},
+};
 
 use clap_args::clap::ArgMatches;
 
-use super::{connect, number, query_and_write, subcommand, text};
+use super::{connect, number, query_and_write, subcommand, tenant_filter, text};
 use crate::{
   cfg::{GlobalCfg, OutputFormat, Target},
   error::{Error, Result},
@@ -97,9 +100,9 @@ async fn export(
   };
   match text(matches, "out") {
     Some(path) => {
-      let mut buffer = Vec::new();
-      write_result(&mut buffer, &set, format)?;
-      fs::write(&path, buffer)?;
+      let mut writer = BufWriter::new(fs::File::create(&path)?);
+      write_result(&mut writer, &set, format)?;
+      writer.flush()?;
       writeln!(out, "exported {kind} to {path}")?;
     }
     None => write_result(out, &set, format)?,
@@ -121,11 +124,4 @@ fn order_current() -> &'static str {
 
 fn order_bucket(column: &str) -> String {
   format!("{column} DESC")
-}
-
-fn tenant_filter(matches: &ArgMatches) -> Result<String> {
-  match number(matches, "tenant-id")? {
-    Some(value) => Ok(format!(" WHERE tenant_id = {value}")),
-    None => Ok(String::new()),
-  }
 }

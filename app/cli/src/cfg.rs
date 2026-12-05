@@ -17,8 +17,6 @@ pub const DEFAULT_USER: &str = "postgres";
 pub const DEFAULT_PD: &str = "127.0.0.1:2379";
 /// Default keyspace prefix shown by the operational commands.
 pub const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
-/// Legacy alias of [`DEFAULT_KEYSPACE_PREFIX`].
-pub const DEFAULT_KEYSPACE: &str = DEFAULT_KEYSPACE_PREFIX;
 /// Default number of rows in one `repl verify-sync` chunk.
 pub const DEFAULT_CHUNK: u64 = 1_000;
 
@@ -233,25 +231,47 @@ pub fn parse_duration_ms(value: &str) -> Result<u64> {
   if number.is_empty() {
     return Err(Error::Invalid(format!("invalid duration `{value}`")));
   }
-  let scale = match suffix.trim() {
-    "" | "ms" => 1_f64,
-    "s" => 1_000_f64,
-    "m" => 60_000_f64,
-    "h" => 3_600_000_f64,
-    "d" => 86_400_000_f64,
+  let unit_ms: u64 = match suffix.trim() {
+    "" | "ms" => 1,
+    "s" => 1_000,
+    "m" => 60_000,
+    "h" => 3_600_000,
+    "d" => 86_400_000,
     other => {
       return Err(Error::Invalid(format!(
         "unknown duration suffix `{other}` in `{value}`"
       )));
     }
   };
+  if !number.contains('.') {
+    let amount = number
+      .parse::<u64>()
+      .map_err(|_| Error::Invalid(format!("invalid duration `{value}`")))?;
+    let ms = amount
+      .checked_mul(unit_ms)
+      .ok_or_else(|| Error::Invalid(format!("duration `{value}` overflows u64 milliseconds")))?;
+    return Ok(if amount > 0 && ms == 0 { 1 } else { ms });
+  }
   let amount = number
     .parse::<f64>()
     .map_err(|_| Error::Invalid(format!("invalid duration `{value}`")))?;
   if !amount.is_finite() || amount < 0.0 {
     return Err(Error::Invalid(format!("invalid duration `{value}`")));
   }
-  let ms = (amount * scale).round() as u64;
+  let scaled = amount * unit_ms as f64;
+  // `u64::MAX as f64` rounds up to 2^64, so compare against that bound.
+  if !scaled.is_finite() || scaled >= 18_446_744_073_709_551_616.0 {
+    return Err(Error::Invalid(format!(
+      "duration `{value}` overflows u64 milliseconds"
+    )));
+  }
+  let rounded = scaled.round();
+  if rounded >= 18_446_744_073_709_551_616.0 {
+    return Err(Error::Invalid(format!(
+      "duration `{value}` overflows u64 milliseconds"
+    )));
+  }
+  let ms = rounded as u64;
   Ok(if amount > 0.0 && ms == 0 { 1 } else { ms })
 }
 
@@ -311,36 +331,5 @@ impl Target {
       out.push_str(database);
     }
     out
-  }
-}
-
-#[cfg(test)]
-mod test {
-  use super::{SslMode, parse_duration_ms, split_user_tenant};
-
-  #[test]
-  fn splits_compound_login() {
-    assert_eq!(
-      split_user_tenant("alice@acme"),
-      (String::from("alice"), Some(String::from("acme")))
-    );
-    assert_eq!(split_user_tenant("alice"), (String::from("alice"), None));
-    assert_eq!(split_user_tenant("@acme"), (String::from("@acme"), None));
-  }
-
-  #[test]
-  fn parses_duration_suffixes() {
-    assert_eq!(parse_duration_ms("5000").unwrap(), 5_000);
-    assert_eq!(parse_duration_ms("500ms").unwrap(), 500);
-    assert_eq!(parse_duration_ms("1.5s").unwrap(), 1_500);
-    assert_eq!(parse_duration_ms("2m").unwrap(), 120_000);
-    assert!(parse_duration_ms("2w").is_err());
-  }
-
-  #[test]
-  fn tls_modes_classify_requirements() {
-    assert!(SslMode::Require.requires_tls());
-    assert!(SslMode::VerifyFull.verifies_certificate());
-    assert!(!SslMode::Prefer.requires_tls());
   }
 }

@@ -1,7 +1,7 @@
 //! `anydb` entry point.
 
 use std::{
-  io::{self, Write},
+  io::{self, BufWriter, Write},
   process::ExitCode,
 };
 
@@ -13,7 +13,8 @@ async fn main() -> ExitCode {
   let Some(matches) = parse_arg() else {
     return ExitCode::SUCCESS;
   };
-  let mut out = io::stdout();
+  let stdout = io::stdout();
+  let mut out = BufWriter::new(stdout.lock());
   let result = anydb_cli::run(&matches, &mut out).await;
   let _ = out.flush();
   match result {
