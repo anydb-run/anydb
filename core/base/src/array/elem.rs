@@ -25,12 +25,19 @@ use crate::{
 pub(super) const fn fixed_elem_width(ty: SqlType) -> Option<usize> {
   match ty {
     SqlType::Bool | SqlType::Int1 | SqlType::Uint1 => Some(1),
-    SqlType::Int2 | SqlType::Uint2 => Some(2),
-    SqlType::Int4 | SqlType::Uint4 | SqlType::Float4 | SqlType::Date | SqlType::Oid => Some(4),
+    SqlType::Int2 | SqlType::Uint2 | SqlType::Year => Some(2),
+    SqlType::Int4
+    | SqlType::Uint4
+    | SqlType::Float4
+    | SqlType::BinaryFloat
+    | SqlType::Date
+    | SqlType::Oid => Some(4),
     SqlType::Int8
     | SqlType::Uint8
     | SqlType::PgLsn
     | SqlType::Float8
+    | SqlType::Set64
+    | SqlType::BinaryDouble
     | SqlType::Timestamp
     | SqlType::TimestampTz
     | SqlType::Time => Some(8),
@@ -53,7 +60,29 @@ pub(super) const fn is_text_like_elem(ty: SqlType) -> bool {
       | SqlType::Unknown
       | SqlType::VarBit
       | SqlType::Bit
+      | SqlType::Clob
+      | SqlType::Json
   )
+}
+
+/// Whether `ty` stores an opaque byte string in the varlen payload.
+#[inline]
+pub(super) const fn is_bytea_like_elem(ty: SqlType) -> bool {
+  matches!(ty, SqlType::Bytea | SqlType::Raw | SqlType::Blob)
+}
+
+/// Whether `ty` may occupy the varlen element layout.
+///
+/// The whitelist is explicit so pseudo types (`void`, `trigger`, `any*`) and
+/// array type ids cannot silently degrade into an opaque byte string.
+#[inline]
+pub(super) const fn is_valid_varlen_elem(ty: SqlType) -> bool {
+  is_text_like_elem(ty)
+    || is_bytea_like_elem(ty)
+    || matches!(
+      ty,
+      SqlType::Numeric | SqlType::Inet | SqlType::Cidr | SqlType::Jsonb | SqlType::Vector
+    )
 }
 
 #[inline]
@@ -73,6 +102,8 @@ pub(super) const fn is_byte_comparable(ty: SqlType) -> bool {
       | SqlType::Uint128
       | SqlType::Oid
       | SqlType::PgLsn
+      | SqlType::Year
+      | SqlType::Set64
       | SqlType::Date
       | SqlType::Time
       | SqlType::Timestamp
@@ -81,7 +112,11 @@ pub(super) const fn is_byte_comparable(ty: SqlType) -> bool {
       | SqlType::Text
       | SqlType::Varchar
       | SqlType::Bpchar
+      | SqlType::Clob
+      | SqlType::Json
       | SqlType::Bytea
+      | SqlType::Raw
+      | SqlType::Blob
       | SqlType::Name
       | SqlType::Char
       | SqlType::Cstring
@@ -100,16 +135,22 @@ pub(super) fn encode_fixed_datum(
     (SqlType::Bool, Datum::Bool(v)) => dst[0] = u8::from(v),
     (SqlType::Int1, Datum::Int1(v)) => dst.copy_from_slice(&v.to_le_bytes()),
     (SqlType::Uint1, Datum::Uint1(v)) => dst.copy_from_slice(&v.to_le_bytes()),
-    (SqlType::Int2, Datum::Int2(v)) => dst.copy_from_slice(&v.to_le_bytes()),
+    (SqlType::Int2 | SqlType::Year, Datum::Int2(v)) => dst.copy_from_slice(&v.to_le_bytes()),
     (SqlType::Uint2, Datum::Uint2(v)) => dst.copy_from_slice(&v.to_le_bytes()),
     (SqlType::Int4, Datum::Int4(v)) => dst.copy_from_slice(&v.to_le_bytes()),
     (SqlType::Uint4, Datum::Uint4(v)) => dst.copy_from_slice(&v.to_le_bytes()),
     (SqlType::Oid, Datum::Oid(v) | Datum::Uint4(v)) => dst.copy_from_slice(&v.to_le_bytes()),
-    (SqlType::Float4, Datum::Float4(v)) => dst.copy_from_slice(&v.to_le_bytes()),
+    (SqlType::Float4 | SqlType::BinaryFloat, Datum::Float4(v)) => {
+      dst.copy_from_slice(&v.to_le_bytes());
+    }
     (SqlType::Date, Datum::Date(v)) => dst.copy_from_slice(&v.to_le_bytes()),
     (SqlType::Int8, Datum::Int8(v)) => dst.copy_from_slice(&v.to_le_bytes()),
-    (SqlType::Uint8 | SqlType::PgLsn, Datum::Uint8(v)) => dst.copy_from_slice(&v.to_le_bytes()),
-    (SqlType::Float8, Datum::Float8(v)) => dst.copy_from_slice(&v.to_le_bytes()),
+    (SqlType::Uint8 | SqlType::PgLsn | SqlType::Set64, Datum::Uint8(v)) => {
+      dst.copy_from_slice(&v.to_le_bytes());
+    }
+    (SqlType::Float8 | SqlType::BinaryDouble, Datum::Float8(v)) => {
+      dst.copy_from_slice(&v.to_le_bytes());
+    }
     (SqlType::Time, Datum::Time(v)) => dst.copy_from_slice(&v.to_le_bytes()),
     (SqlType::Timestamp | SqlType::TimestampTz, Datum::Timestamp(v)) => {
       dst.copy_from_slice(&v.as_microsecond().to_le_bytes());
@@ -136,18 +177,22 @@ pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<
     SqlType::Bool => slice.first().map(|&b| Datum::Bool(b != 0)),
     SqlType::Int1 => slice.first().map(|&b| Datum::Int1(b as i8)),
     SqlType::Uint1 => slice.first().map(|&b| Datum::Uint1(b)),
-    SqlType::Int2 => Some(Datum::Int2(i16::from_le_bytes(slice.try_into().ok()?))),
+    SqlType::Int2 | SqlType::Year => Some(Datum::Int2(i16::from_le_bytes(slice.try_into().ok()?))),
     SqlType::Uint2 => Some(Datum::Uint2(u16::from_le_bytes(slice.try_into().ok()?))),
     SqlType::Int4 => Some(Datum::Int4(i32::from_le_bytes(slice.try_into().ok()?))),
     SqlType::Uint4 => Some(Datum::Uint4(u32::from_le_bytes(slice.try_into().ok()?))),
     SqlType::Oid => Some(Datum::Oid(u32::from_le_bytes(slice.try_into().ok()?))),
-    SqlType::Float4 => Some(Datum::Float4(f32::from_le_bytes(slice.try_into().ok()?))),
+    SqlType::Float4 | SqlType::BinaryFloat => {
+      Some(Datum::Float4(f32::from_le_bytes(slice.try_into().ok()?)))
+    }
     SqlType::Date => Some(Datum::Date(i32::from_le_bytes(slice.try_into().ok()?))),
     SqlType::Int8 => Some(Datum::Int8(i64::from_le_bytes(slice.try_into().ok()?))),
-    SqlType::Uint8 | SqlType::PgLsn => {
+    SqlType::Uint8 | SqlType::PgLsn | SqlType::Set64 => {
       Some(Datum::Uint8(u64::from_le_bytes(slice.try_into().ok()?)))
     }
-    SqlType::Float8 => Some(Datum::Float8(f64::from_le_bytes(slice.try_into().ok()?))),
+    SqlType::Float8 | SqlType::BinaryDouble => {
+      Some(Datum::Float8(f64::from_le_bytes(slice.try_into().ok()?)))
+    }
     SqlType::Time => Some(Datum::Time(i64::from_le_bytes(slice.try_into().ok()?))),
     SqlType::Timestamp | SqlType::TimestampTz => {
       let micro = i64::from_le_bytes(slice.try_into().ok()?);
@@ -169,8 +214,8 @@ pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<
       let micro = i64::from_le_bytes(slice.get(8..16)?.try_into().ok()?);
       Some(Datum::Interval(SqlInterval { month, day, micro }))
     }
-    SqlType::Bytea => Some(Datum::Bytea(slice)),
     SqlType::Jsonb => JsonbRef::from_bytes(slice).map(|_| Datum::Jsonb(slice)),
+    _ if is_bytea_like_elem(ty) => Some(Datum::Bytea(slice)),
     _ if is_text_like_elem(ty) => from_utf8(slice).ok().map(Datum::Text),
     _ => None,
   }
@@ -196,7 +241,9 @@ pub(super) fn decode_owned_varlen_elem(ty: SqlType, slice: &[u8]) -> Option<Owne
     SqlType::Jsonb => {
       JsonbRef::from_bytes(slice).map(|_| OwnedDatum::Jsonb(LocalHipByt::from(slice)))
     }
-    _ => Some(OwnedDatum::Bytea(LocalHipByt::from(slice))),
+    // Fixed, text-like and byte-like elements are decoded zero-copy; anything
+    // else is an invalid element type rather than an opaque byte string.
+    _ => None,
   }
 }
 
@@ -254,10 +301,12 @@ pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>>
       reader.write_canonical_json(&mut key);
       Some(key)
     }
-    (SqlType::Float4, OwnedDatum::Float4(value)) => {
+    (SqlType::Year, OwnedDatum::Int2(value)) => Some(value.to_le_bytes().to_vec()),
+    (SqlType::Set64, OwnedDatum::Uint8(value)) => Some(value.to_le_bytes().to_vec()),
+    (SqlType::Float4 | SqlType::BinaryFloat, OwnedDatum::Float4(value)) => {
       Some(normalize_f32(*value).to_le_bytes().to_vec())
     }
-    (SqlType::Float8, OwnedDatum::Float8(value)) => {
+    (SqlType::Float8 | SqlType::BinaryDouble, OwnedDatum::Float8(value)) => {
       Some(normalize_f64(*value).to_le_bytes().to_vec())
     }
     (SqlType::TimeTz, OwnedDatum::TimeTz(micro, offset)) => {
@@ -307,13 +356,18 @@ pub(super) fn raw_matches_datum(ty: SqlType, raw: &[u8], needle: Datum<'_>) -> O
     (SqlType::Bool, Datum::Bool(value)) => raw.first().is_some_and(|byte| (*byte != 0) == value),
     (SqlType::Int1, Datum::Int1(value)) => raw.first().is_some_and(|byte| *byte as i8 == value),
     (SqlType::Uint1, Datum::Uint1(value)) => raw.first().is_some_and(|byte| *byte == value),
-    (SqlType::Int2, Datum::Int2(value)) => read_le(raw)
+    (SqlType::Int2 | SqlType::Year, Datum::Int2(value)) => read_le(raw)
       .map(i16::from_le_bytes)
       .is_some_and(|actual| actual == value),
     (SqlType::Uint2, Datum::Uint2(value)) => read_le(raw)
       .map(u16::from_le_bytes)
       .is_some_and(|actual| actual == value),
-    (SqlType::Int4 | SqlType::Date, Datum::Int4(value) | Datum::Date(value)) => read_le(raw)
+    (SqlType::Int4, Datum::Int4(value)) => read_le(raw)
+      .map(i32::from_le_bytes)
+      .is_some_and(|actual| actual == value),
+    // A `date` shares the `int4` storage width but never the `int4` value
+    // domain, so matching them requires the same datum kind.
+    (SqlType::Date, Datum::Date(value)) => read_le(raw)
       .map(i32::from_le_bytes)
       .is_some_and(|actual| actual == value),
     (SqlType::Uint4, Datum::Uint4(value)) => read_le(raw)
@@ -325,7 +379,7 @@ pub(super) fn raw_matches_datum(ty: SqlType, raw: &[u8], needle: Datum<'_>) -> O
     (SqlType::Int8, Datum::Int8(value)) => read_le(raw)
       .map(i64::from_le_bytes)
       .is_some_and(|actual| actual == value),
-    (SqlType::Uint8 | SqlType::PgLsn, Datum::Uint8(value)) => read_le(raw)
+    (SqlType::Uint8 | SqlType::PgLsn | SqlType::Set64, Datum::Uint8(value)) => read_le(raw)
       .map(u64::from_le_bytes)
       .is_some_and(|actual| actual == value),
     (SqlType::Int128, Datum::Int128(value)) => read_le(raw)
@@ -334,10 +388,10 @@ pub(super) fn raw_matches_datum(ty: SqlType, raw: &[u8], needle: Datum<'_>) -> O
     (SqlType::Uint128, Datum::Uint128(value)) => read_le(raw)
       .map(u128::from_le_bytes)
       .is_some_and(|actual| actual == value),
-    (SqlType::Float4, Datum::Float4(value)) => read_le(raw)
+    (SqlType::Float4 | SqlType::BinaryFloat, Datum::Float4(value)) => read_le(raw)
       .map(f32::from_le_bytes)
       .is_some_and(|actual| float_eq_pg(f64::from(actual), f64::from(value))),
-    (SqlType::Float8, Datum::Float8(value)) => read_le(raw)
+    (SqlType::Float8 | SqlType::BinaryDouble, Datum::Float8(value)) => read_le(raw)
       .map(f64::from_le_bytes)
       .is_some_and(|actual| float_eq_pg(actual, value)),
     (SqlType::Time, Datum::Time(value)) => read_le(raw)
@@ -347,6 +401,10 @@ pub(super) fn raw_matches_datum(ty: SqlType, raw: &[u8], needle: Datum<'_>) -> O
       .map(i64::from_le_bytes)
       .is_some_and(|actual| actual == value.as_microsecond()),
     (SqlType::Uuid, Datum::Uuid(value)) => raw == value.as_bytes(),
+    _ if is_bytea_like_elem(ty) => match needle {
+      Datum::Bytea(bytes) => raw == bytes,
+      _ => return None,
+    },
     _ if is_text_like_elem(ty) => match needle {
       Datum::Text(text) => raw == text.as_bytes(),
       _ => return None,
@@ -441,7 +499,7 @@ pub(super) fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
       (l.first().copied().map(|b| b as i8)).cmp(&r.first().copied().map(|b| b as i8))
     }
     SqlType::Uint1 => l.first().cmp(&r.first()),
-    SqlType::Int2 => {
+    SqlType::Int2 | SqlType::Year => {
       let lv = l.try_into().ok().map(i16::from_le_bytes);
       let rv = r.try_into().ok().map(i16::from_le_bytes);
       lv.cmp(&rv)
@@ -466,7 +524,7 @@ pub(super) fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
       let rv = r.try_into().ok().map(i64::from_le_bytes);
       lv.cmp(&rv)
     }
-    SqlType::Uint8 | SqlType::PgLsn => {
+    SqlType::Uint8 | SqlType::PgLsn | SqlType::Set64 => {
       let lv = l.try_into().ok().map(u64::from_le_bytes);
       let rv = r.try_into().ok().map(u64::from_le_bytes);
       lv.cmp(&rv)
@@ -481,12 +539,12 @@ pub(super) fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
       let rv = r.try_into().ok().map(u128::from_le_bytes);
       lv.cmp(&rv)
     }
-    SqlType::Float4 => {
+    SqlType::Float4 | SqlType::BinaryFloat => {
       let lv = l.try_into().ok().map(f32::from_le_bytes).unwrap_or(0.0);
       let rv = r.try_into().ok().map(f32::from_le_bytes).unwrap_or(0.0);
       cmp_float_pg(lv.into(), rv.into())
     }
-    SqlType::Float8 => {
+    SqlType::Float8 | SqlType::BinaryDouble => {
       let lv = l.try_into().ok().map(f64::from_le_bytes).unwrap_or(0.0);
       let rv = r.try_into().ok().map(f64::from_le_bytes).unwrap_or(0.0);
       cmp_float_pg(lv, rv)
@@ -562,7 +620,7 @@ pub(super) fn write_fixed_elem_text(ty: SqlType, raw: &[u8], out: &mut Vec<u8>) 
       Some(value) => push_int!(value),
       None => return false,
     },
-    SqlType::Int2 => match read_le!(2, i16::from_le_bytes) {
+    SqlType::Int2 | SqlType::Year => match read_le!(2, i16::from_le_bytes) {
       Some(value) => push_int!(value),
       None => return false,
     },
@@ -582,7 +640,7 @@ pub(super) fn write_fixed_elem_text(ty: SqlType, raw: &[u8], out: &mut Vec<u8>) 
       Some(value) => push_int!(value),
       None => return false,
     },
-    SqlType::Uint8 | SqlType::PgLsn => match read_le!(8, u64::from_le_bytes) {
+    SqlType::Uint8 | SqlType::PgLsn | SqlType::Set64 => match read_le!(8, u64::from_le_bytes) {
       Some(value) => push_int!(value),
       None => return false,
     },
@@ -594,11 +652,11 @@ pub(super) fn write_fixed_elem_text(ty: SqlType, raw: &[u8], out: &mut Vec<u8>) 
       Some(value) => push_int!(value),
       None => return false,
     },
-    SqlType::Float4 => match read_le!(4, f32::from_le_bytes) {
+    SqlType::Float4 | SqlType::BinaryFloat => match read_le!(4, f32::from_le_bytes) {
       Some(value) => super::text::write_float_text(f64::from(value), out),
       None => return false,
     },
-    SqlType::Float8 => match read_le!(8, f64::from_le_bytes) {
+    SqlType::Float8 | SqlType::BinaryDouble => match read_le!(8, f64::from_le_bytes) {
       Some(value) => super::text::write_float_text(value, out),
       None => return false,
     },

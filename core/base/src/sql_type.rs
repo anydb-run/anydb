@@ -335,7 +335,7 @@ impl SqlType {
   ///
   /// Variable-width and calendar types return `None` and travel through
   /// [`Datum`](crate::datum::Datum) rows instead.
-  pub const fn fixed_width(self) -> Option<usize> {
+  pub(crate) const fn fixed_width(self) -> Option<usize> {
     match self {
       Self::Bool | Self::Int1 | Self::Uint1 => Some(1),
       Self::Int2 | Self::Uint2 | Self::Year => Some(2),

@@ -115,6 +115,13 @@ pub const fn civil_from_day(epoch_day: i32) -> (i64, u32, u32) {
 
 /// Writes a Unix-epoch `epoch_day` as PostgreSQL `date` text.
 pub fn write_date(out: &mut impl fmt::Write, epoch_day: i32) -> fmt::Result {
+  // PostgreSQL stores the infinities in the extreme day-count sentinels.
+  if epoch_day == i32::MAX {
+    return out.write_str("infinity");
+  }
+  if epoch_day == i32::MIN {
+    return out.write_str("-infinity");
+  }
   let (year, month, day_of_month) = civil_from_day(epoch_day);
   if year > 0 {
     write!(out, "{year:04}-{month:02}-{day_of_month:02}")

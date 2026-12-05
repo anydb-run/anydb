@@ -39,7 +39,7 @@ pub use datum::{
   civil_from_day, write_date, write_hex_bytea, write_time, write_time_tz,
 };
 pub use diag::SqlDiag;
-pub use engine::{DEFAULT_KEYSPACE_PREFIX, EngineKind, KeyspaceLayout, KeyspaceSlot};
+pub use engine::{EngineKind, KeyspaceLayout, KeyspaceSlot};
 pub use error::{Error, Result};
 pub use id::{
   ColId, DatabaseId, IndexId, Oid, PrivFlag, RoleId, RoleScope, SchemaId, ScopeId, StorageEpoch,
@@ -47,14 +47,13 @@ pub use id::{
 };
 pub use identity::{LeaseOwnerId, NodeId};
 pub use json::{
-  JSONB_BIN_MAGIC, JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, is_valid, jsonb_build_array,
-  jsonb_build_object, jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
-  write_datum_json,
+  JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, is_valid, jsonb_build_array, jsonb_build_object,
+  jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls, write_datum_json,
 };
 pub use key::{KeyBound, KeyRange, strinc};
 pub use lock::{LockStrength, LockWait};
 pub use numeric::{CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal, SqlDecimal};
-pub use scope::{KEYSPACE_PREFIX_LEN, KeyPrefix, KeyspaceId, MAX_KEYSPACE_ID, RootScope};
+pub use scope::{KeyPrefix, KeyspaceId, RootScope};
 pub use sql_type::SqlType;
 pub use sqlstate::{
   SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DATA_EXCEPTION,
@@ -77,4 +76,4 @@ pub use timeout::{
   EffectiveTimeout, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, resolve_conn_limit,
 };
 pub use usage::UsageSlice;
-pub use version::{TSO_LOGICAL_BITS, TSO_LOGICAL_MASK, Tso};
+pub use version::{TSO_LOGICAL_BITS, Tso};

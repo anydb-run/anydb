@@ -95,7 +95,7 @@ fn roaring_selection_handles_sparse_row() {
   let mut bitmap = RoaringBitmap::new();
   bitmap.insert(0);
   bitmap.insert(7);
-  chunk.select(SelVec::from_bitmap(bitmap));
+  chunk.select(SelVec::Bitmap(bitmap));
   assert_eq!(chunk.selected().collect::<Vec<_>>(), vec![0, 7]);
 
   chunk.select(SelVec::All);
@@ -126,7 +126,7 @@ fn selection_count_and_iter_ignore_row_past_row_len() {
   let mut bitmap = RoaringBitmap::new();
   bitmap.insert(1);
   bitmap.insert(70);
-  let sparse = SelVec::from_bitmap(bitmap);
+  let sparse = SelVec::Bitmap(bitmap);
   assert_eq!(sparse.count(64), 1);
   assert_eq!(sparse.iter(64).collect::<Vec<_>>(), vec![1]);
   assert_eq!(sparse.count(71), 2);

@@ -18,7 +18,7 @@ use crate::{
 const API_V2_KEYSPACE_MARKER: u8 = b'x';
 
 /// Byte length of the encoded TiKV API v2 keyspace prefix (`'x'` + 24-bit ID).
-pub const KEYSPACE_PREFIX_LEN: usize = 4;
+pub(crate) const KEYSPACE_PREFIX_LEN: usize = 4;
 
 /// Exclusive end marker for the last possible API v2 keyspace.
 ///
@@ -28,7 +28,7 @@ pub const KEYSPACE_PREFIX_LEN: usize = 4;
 const API_V2_KEYSPACE_END: u8 = b'y';
 
 /// Inclusive upper bound for TiKV API v2 24-bit keyspace identifiers.
-pub const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
+pub(crate) const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
 
 /// Validated 24-bit TiKV API v2 keyspace identifier (`0..=0x00FF_FFFF`).
 ///
@@ -60,20 +60,20 @@ impl KeyspaceId {
 
   /// Encodes the 4-byte TiKV API v2 prefix: `[b'x', id[2], id[1], id[0]]`.
   #[inline]
-  pub const fn api_v2_prefix(self) -> [u8; KEYSPACE_PREFIX_LEN] {
+  pub const fn api_v2_prefix(self) -> [u8; 4] {
     let be = self.0.to_be_bytes();
     [API_V2_KEYSPACE_MARKER, be[1], be[2], be[3]]
   }
 
   /// Exclusive upper bound of this keyspace under TiKV API v2.
   ///
-  /// Every keyspace below [`MAX_KEYSPACE_ID`] ends at the prefix of the next
+  /// Every keyspace below the 24-bit maximum ends at the prefix of the next
   /// identifier. The final keyspace ends at `b'y'`, matching TiKV's
   /// `TXN_KEY_PREFIX_END`; API v2 never accepts an empty `end_key`.
   ///
   /// The comparison is `>=` so the final ID cannot overflow `self.0 + 1`.
   #[inline]
-  pub fn api_v2_upper_bound(self) -> SmallVec<[u8; KEYSPACE_PREFIX_LEN]> {
+  pub fn api_v2_upper_bound(self) -> SmallVec<[u8; 4]> {
     if self.0 >= MAX_KEYSPACE_ID {
       let mut upper = SmallVec::new();
       upper.push(API_V2_KEYSPACE_END);
@@ -85,8 +85,8 @@ impl KeyspaceId {
 
 /// Physical key prefix applied at the root of a `anydb` instance.
 ///
-/// Inline capacity matches [`KEYSPACE_PREFIX_LEN`], so TiKV API v2 prefixes do
-/// not heap-allocate.
+/// Inline capacity matches the four-byte TiKV API v2 prefix, so those prefixes
+/// never heap-allocate.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct KeyPrefix {
   raw: SmallVec<[u8; KEYSPACE_PREFIX_LEN]>,
@@ -98,14 +98,6 @@ impl KeyPrefix {
   pub fn empty() -> Self {
     Self {
       raw: SmallVec::new(),
-    }
-  }
-
-  /// Builds the exact 4-byte TiKV API v2 prefix for `keyspace_id` inline on the stack.
-  #[inline]
-  pub fn from_keyspace(keyspace_id: KeyspaceId) -> Self {
-    Self {
-      raw: SmallVec::from_buf(keyspace_id.api_v2_prefix()),
     }
   }
 

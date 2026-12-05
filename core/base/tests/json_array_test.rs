@@ -51,15 +51,16 @@ fn packed_array_int4_and_text_with_null() {
   )
   .unwrap();
   let iref = i_arr.as_ref();
-  assert!(iref.is_fixed());
+  // Fixed-width arrays carry the `FLAG_FIXED` bit in the header.
+  assert_eq!(iref.as_bytes()[0] & 2, 2);
   assert!(iref.has_null());
   assert_eq!(iref.len(), 4);
   assert_eq!(iref.get_i32(0), Some(10));
   assert_eq!(iref.get_i32(1), None);
   assert_eq!(iref.get_i32(2), Some(30));
-  assert_eq!(iref.get_1based_owned(1), OwnedDatum::Int4(10));
-  assert_eq!(iref.get_1based_owned(2), OwnedDatum::Null);
-  assert_eq!(iref.get_1based_owned(99), OwnedDatum::Null);
+  assert_eq!(iref.get_owned(0), Some(OwnedDatum::Int4(10)));
+  assert_eq!(iref.get_owned(1), Some(OwnedDatum::Null));
+  assert_eq!(iref.get_owned(99), None);
 
   assert_eq!(iref.any_eq(Datum::Int4(30)), Some(true));
   assert_eq!(iref.any_eq(Datum::Int4(99)), None); // NULL present -> SQL unknown

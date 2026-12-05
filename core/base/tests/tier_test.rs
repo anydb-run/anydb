@@ -5,13 +5,12 @@ use anydb_base::{StorageEpoch, StorageTier, TierPolicy, TierWritePolicy, Tso};
 #[test]
 fn hot_only_is_the_zero_cost_default() {
   let policy = TierPolicy::HOT_ONLY;
-  assert!(policy.is_hot_only());
   assert_eq!(policy.tier, StorageTier::Hot);
   assert_eq!(policy.write_policy, TierWritePolicy::ReadWrite);
   assert_eq!(policy.cold_after_sec, 0);
   assert_eq!(policy.cold_watermark_ts, Tso::ZERO);
   // The default derives the same hot placement.
-  assert!(TierPolicy::default().is_hot_only());
+  assert_eq!(TierPolicy::default().tier, StorageTier::Hot);
 }
 
 #[test]
@@ -23,7 +22,7 @@ fn write_admission_rejects_cold_and_read_only() {
     tier: StorageTier::Cold,
     ..hot
   };
-  assert!(!cold.is_hot_only());
+  assert_ne!(cold.tier, StorageTier::Hot);
   assert!(!cold.allows_write());
 
   let read_only = TierPolicy {
@@ -39,7 +38,7 @@ fn write_admission_rejects_cold_and_read_only() {
     cold_watermark_ts: Tso::new(42),
     cold_epoch: StorageEpoch::new(7),
   };
-  assert!(!append.is_hot_only());
+  assert_ne!(append.tier, StorageTier::Hot);
   assert!(append.allows_write());
 }
 

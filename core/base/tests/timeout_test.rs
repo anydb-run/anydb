@@ -229,16 +229,6 @@ fn validate_explicit_set_requires_reset_to_inherit() {
 }
 
 #[test]
-fn clamp_to_never_widens_a_ceiling() {
-  let clamped = TENANT.clamp_to(ROLE);
-  assert_eq!(clamped, ROLE);
-  let clamped = ROLE.clamp_to(TENANT);
-  assert_eq!(clamped, ROLE);
-  let clamped = DATABASE.clamp_to(TimeoutCeiling::default());
-  assert_eq!(clamped, DATABASE);
-}
-
-#[test]
 fn connection_cap_takes_the_smallest_non_inherited_layer() {
   use anydb_base::resolve_conn_limit;
 

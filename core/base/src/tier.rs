@@ -104,12 +104,6 @@ impl TierPolicy {
     cold_epoch: StorageEpoch::FIRST,
   };
 
-  /// Whether the table lives entirely in TiKV.
-  #[inline]
-  pub const fn is_hot_only(self) -> bool {
-    matches!(self.tier, StorageTier::Hot)
-  }
-
   /// Whether the table store admits a write.
   ///
   /// A cold table is read-only regardless of its nominal policy, and an

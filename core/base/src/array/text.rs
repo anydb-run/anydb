@@ -52,7 +52,10 @@ pub(super) fn write_pg_text(array: &SqlArrayRef<'_>, out: &mut Vec<u8>) {
     *slot = usize::try_from(dim_val).unwrap_or(0);
   }
   let mut flat_idx = 0_usize;
-  write_dim_text(array, &dim_li[..ndim], &mut flat_idx, out);
+  // One scratch buffer renders every element that needs the owned fallback,
+  // instead of allocating per element.
+  let mut scratch = Vec::with_capacity(32);
+  write_dim_text(array, &dim_li[..ndim], &mut flat_idx, out, &mut scratch);
 }
 
 fn write_dim_text(
@@ -60,6 +63,7 @@ fn write_dim_text(
   dim_li: &[usize],
   flat_idx: &mut usize,
   out: &mut Vec<u8>,
+  scratch: &mut Vec<u8>,
 ) {
   out.push(b'{');
   let count = dim_li[0];
@@ -68,7 +72,7 @@ fn write_dim_text(
       if idx != 0 {
         out.push(b',');
       }
-      write_pg_array_elem(array, *flat_idx, out);
+      write_pg_array_elem_with(array, *flat_idx, out, scratch);
       *flat_idx += 1;
     }
   } else {
@@ -76,7 +80,7 @@ fn write_dim_text(
       if idx != 0 {
         out.push(b',');
       }
-      write_dim_text(array, &dim_li[1..], flat_idx, out);
+      write_dim_text(array, &dim_li[1..], flat_idx, out, scratch);
     }
   }
   out.push(b'}');
@@ -84,6 +88,17 @@ fn write_dim_text(
 
 /// Writes one element as PostgreSQL array literal text.
 pub fn write_pg_array_elem(array: &SqlArrayRef<'_>, idx: usize, out: &mut Vec<u8>) {
+  let mut scratch = Vec::with_capacity(32);
+  write_pg_array_elem_with(array, idx, out, &mut scratch);
+}
+
+/// Writes one element, reusing `scratch` for the owned fallback render.
+fn write_pg_array_elem_with(
+  array: &SqlArrayRef<'_>,
+  idx: usize,
+  out: &mut Vec<u8>,
+  scratch: &mut Vec<u8>,
+) {
   if array.is_null(idx) {
     out.extend_from_slice(b"NULL");
     return;
@@ -104,9 +119,9 @@ pub fn write_pg_array_elem(array: &SqlArrayRef<'_>, idx: usize, out: &mut Vec<u8
     out.extend_from_slice(b"NULL");
     return;
   };
-  let mut rendered = Vec::with_capacity(32);
-  write_owned_elem_text(&owned, &mut rendered);
-  write_pg_quoted_raw(&rendered, out);
+  scratch.clear();
+  write_owned_elem_text(&owned, scratch);
+  write_pg_quoted_raw(scratch, out);
 }
 
 /// Writes one owned scalar in PostgreSQL text form directly into `out`.

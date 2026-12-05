@@ -75,12 +75,6 @@ impl SelVec {
     Self::Mask(mask)
   }
 
-  /// Builds a selection from a roaring bitmap.
-  #[inline]
-  pub fn from_bitmap(bitmap: RoaringBitmap) -> Self {
-    Self::Bitmap(bitmap)
-  }
-
   /// Whether every row is selected.
   #[inline]
   pub const fn is_all(&self) -> bool {

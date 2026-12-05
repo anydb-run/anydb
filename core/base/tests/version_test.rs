@@ -1,4 +1,7 @@
-use anydb_base::{TSO_LOGICAL_MASK, Tso};
+use anydb_base::Tso;
+
+/// Bitmask extracting the 18-bit logical counter.
+const TSO_LOGICAL_MASK: u64 = (1_u64 << 18) - 1;
 
 #[test]
 fn tso_composes_and_extracts_component() {

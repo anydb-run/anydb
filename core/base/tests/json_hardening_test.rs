@@ -1,9 +1,12 @@
 //! JSONB validation, semantic equality and SQL-datum conversion boundaries.
 
 use anydb_base::{
-  Datum, JSONB_BIN_MAGIC, JsonbDoc, JsonbRef, SqlArray, SqlArrayBuilder, SqlType,
-  jsonb_build_array, jsonb_build_object, jsonb_from_datum, write_datum_json,
+  Datum, JsonbDoc, JsonbRef, SqlArray, SqlArrayBuilder, SqlType, jsonb_build_array,
+  jsonb_build_object, jsonb_from_datum, write_datum_json,
 };
+
+/// Leading byte of an indexed binary JSONB document.
+const JSONB_BIN_MAGIC: u8 = 0x01;
 
 /// Builds a single-scalar binary document carrying `payload` as a number tag.
 fn number_scalar_doc(payload: &[u8]) -> Vec<u8> {
@@ -53,9 +56,9 @@ fn binary_container_rejects_truncation_and_trailing_byte() {
   assert!(JsonbRef::from_bytes(&trailing).is_none());
 
   // Empty array header only; one extra byte is invalid.
-  let empty = [0_u8, 0, 0, 0x40];
-  assert!(JsonbRef::from_container(&empty).is_some());
-  assert!(JsonbRef::from_container(&[0_u8, 0, 0, 0x40, 0]).is_none());
+  let empty = [JSONB_BIN_MAGIC, 0, 0, 0, 0x40];
+  assert!(JsonbRef::from_bytes(&empty).is_some());
+  assert!(JsonbRef::from_bytes(&[JSONB_BIN_MAGIC, 0, 0, 0x40, 0]).is_none());
 }
 
 #[test]
