@@ -6,7 +6,6 @@
 //! another tenant's scope.
 
 use anydb_base::{KeyRange, ScopeId};
-use anydb_catalog::SYS_META_OBJ;
 use anydb_tuple::{TABLE_PREFIX, encode_i64, encode_scope_datum, scope_index_range, scope_range};
 
 /// Reserved system table holding the per-`(table, scope)` SSI epoch rows.
@@ -14,7 +13,7 @@ use anydb_tuple::{TABLE_PREFIX, encode_i64, encode_scope_datum, scope_index_rang
 /// The epoch is a version counter: every `SERIALIZABLE` predicate writer bumps
 /// it in the same transaction as its data, so a reader can assert at commit
 /// that no unseen predicate write advanced it.
-pub const SYS_SSI_EPOCH: i64 = SYS_META_OBJ + 4;
+pub const SYS_SSI_EPOCH: i64 = 72;
 
 /// Record marker shared with the catalog and index layers.
 const RECORD_MARKER: [u8; 2] = *b"_r";

@@ -1,0 +1,297 @@
+//! Single-snapshot database deletion, coordination leases and cache fencing.
+
+use std::error;
+
+use anydb_base::{
+  ColId, DatabaseId, LeaseOwnerId, NodeId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  TierPolicy, TimeoutCeiling,
+};
+use anydb_catalog::{
+  AdvisoryLock, CancelReason, CancelSignal, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta,
+  ConnLease, DatabaseMeta, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaDiff, SchemaDiffKind,
+  SchemaVer, SubLease, TableExtList, TableKey, TableMeta, TenantMeta, ddl_lease_key, obj_key,
+  oid_key, schema_diff_key, schema_key, schema_ver_key,
+};
+use anydb_kv::{MockCluster, MockTiKvClient};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn catalog(cluster: &MockCluster) -> TestResult2<Catalog<MockTiKvClient>> {
+  Ok(Catalog::new(MockTiKvClient::new(
+    cluster.clone(),
+    cluster.codec("anydb")?,
+  ))?)
+}
+
+type TestResult2<T> = Result<T, Box<dyn error::Error>>;
+
+fn tenant_meta() -> TenantMeta {
+  TenantMeta {
+    tenant_id: TenantId::new(1),
+    name: "acme".into(),
+    catalog_epoch: 1,
+    timeout_ceiling: TimeoutCeiling::default(),
+    max_conn: 0,
+    require_tls: false,
+  }
+}
+
+fn database_meta() -> DatabaseMeta {
+  DatabaseMeta {
+    pg_oid: FIRST_USER_OID,
+    db_id: DatabaseId::new(2),
+    owner_role_id: RoleId::new(1),
+    name: "app".into(),
+    datlocale: "C".into(),
+    datlocprovider: 'c',
+    encoding: 6,
+    collate: "C".into(),
+    ctype: "C".into(),
+    timeout_ceiling: TimeoutCeiling::default(),
+    max_conn: 0,
+  }
+}
+
+fn table_meta(pg_oid: u32) -> TableMeta {
+  TableMeta {
+    tenant_id: TenantId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
+    name: "t".into(),
+    pg_oid,
+    phys_table_id: 2048,
+    scope_id: Some(ScopeId::new(9)),
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+    constraint_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+#[test]
+fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = catalog(&cluster)?;
+    catalog.register_tenant(&tenant_meta()).await?;
+    catalog
+      .register_database(TenantId::new(1), &database_meta())
+      .await?;
+    catalog
+      .register_table(&table_meta(FIRST_USER_OID + 1), 1)
+      .await?;
+    let schema_row = schema_key(1, 2, 3);
+    let extra_obj = obj_key(1, 2, 3, 5);
+    let extra_oid = oid_key(1, 2, FIRST_USER_OID + 2);
+    let ver_row = schema_ver_key(1, 2);
+    let diff_row = schema_diff_key(1, 2, 9);
+    catalog.put_raw(&schema_row, b"schema").await?;
+    catalog.put_raw(&extra_obj, b"obj").await?;
+    catalog.put_raw(&extra_oid, b"oid").await?;
+    catalog.put_raw(&ver_row, b"ver").await?;
+    catalog.put_raw(&diff_row, b"diff").await?;
+
+    catalog
+      .delete_database(TenantId::new(1), DatabaseId::new(2))
+      .await?;
+
+    assert!(
+      catalog
+        .get_database(TenantId::new(1), DatabaseId::new(2))
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .list_table_li(TenantId::new(1), DatabaseId::new(2))
+        .await?
+        .is_empty()
+    );
+    for key in [schema_row, extra_obj, extra_oid, ver_row, diff_row] {
+      assert!(catalog.get_raw(&key).await?.is_none());
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn reserved_database_zero_is_rejected() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = catalog(&cluster)?;
+    let mut meta = database_meta();
+    meta.db_id = DatabaseId::new(0);
+    assert!(
+      catalog
+        .register_database(TenantId::new(1), &meta)
+        .await
+        .is_err()
+    );
+    assert!(
+      catalog
+        .get_database(TenantId::new(1), DatabaseId::new(0))
+        .await
+        .is_err()
+    );
+    assert!(
+      catalog
+        .delete_database(TenantId::new(1), DatabaseId::new(0))
+        .await
+        .is_err()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = catalog(&cluster)?;
+    let meta = table_meta(0);
+    catalog
+      .register_table_with_ext(&meta, 1, &TableExtList::default())
+      .await?;
+    assert!(
+      catalog
+        .get_table(
+          TenantId::new(1),
+          DatabaseId::new(2),
+          SchemaId::new(3),
+          TableId::new(4)
+        )
+        .await?
+        .is_some()
+    );
+    // No OID is defined, so no reverse row may exist.
+    assert!(catalog.lookup_oid(1, 2, 0).await?.is_none());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn node_leases_and_schema_diffs_round_trip() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = catalog(&cluster)?;
+    let lease = NodeLease {
+      node_id: NodeId::new(7).ok_or("node id")?,
+      owner_id: LeaseOwnerId::new([7; 16]),
+      expire_ts_ms: 1_000,
+      applied_schema_ver: 42,
+      oldest_active_start_ts: 99,
+    };
+    catalog.put_node_lease(&lease).await?;
+    assert_eq!(catalog.get_node_lease(7).await?, Some(lease));
+    assert_eq!(catalog.list_node_lease_li().await?, vec![lease]);
+    catalog.remove_node_lease(7).await?;
+    assert!(catalog.get_node_lease(7).await?.is_none());
+
+    let ver = SchemaVer {
+      version: 5,
+      updated_ts_ms: 123,
+    };
+    catalog.put_schema_ver(1, 2, ver).await?;
+    assert_eq!(catalog.get_schema_ver(1, 2).await?, Some(ver));
+
+    let diff = SchemaDiff {
+      version: 5,
+      kind: SchemaDiffKind::Create,
+      table_id: TableId::new(4),
+      payload: vec![1, 2, 3],
+    };
+    catalog.put_schema_diff(1, 2, &diff).await?;
+    assert_eq!(catalog.list_schema_diff_li(1, 2).await?, vec![diff]);
+
+    let ddl = anydb_catalog::DdlLease {
+      owner_id: LeaseOwnerId::new([8; 16]),
+      expire_ts_ms: 2_000,
+      job_id: 11,
+    };
+    catalog.put_ddl_lease(1, 2, &ddl).await?;
+    assert_eq!(catalog.get_ddl_lease(1, 2).await?, Some(ddl));
+    assert!(ddl_lease_key(1, 2).starts_with(b"t"));
+
+    let advisory = AdvisoryLock {
+      owner_id: LeaseOwnerId::new([9; 16]),
+      expire_ts_ms: 3_000,
+      lock_id: 77,
+    };
+    catalog.put_advisory_lock(1, 2, &advisory).await?;
+    assert_eq!(catalog.get_advisory_lock(1, 2, 77).await?, Some(advisory));
+
+    let sub = SubLease {
+      owner_id: LeaseOwnerId::new([10; 16]),
+      expire_ts_ms: 4_000,
+      slot_id: 5,
+    };
+    catalog.put_sub_lease(1, 2, &sub).await?;
+    assert_eq!(catalog.get_sub_lease(1, 2, 5).await?, Some(sub));
+
+    let signal = CancelSignal {
+      origin_id: LeaseOwnerId::new([11; 16]),
+      expire_ts_ms: 5_000,
+      pid: 88,
+      reason: CancelReason::Cancel,
+    };
+    catalog.put_cancel_signal(1, 2, 88, &signal).await?;
+    assert_eq!(catalog.get_cancel_signal(1, 2, 88).await?, Some(signal));
+
+    let conn = ConnLease {
+      owner_id: LeaseOwnerId::new([12; 16]),
+      expire_ts_ms: 6_000,
+      node_id: NodeId::new(7).ok_or("node id")?,
+      role_id: RoleId::new(3),
+      conn_seq: 9,
+    };
+    catalog.put_conn_lease(1, 2, 7, 9, &conn).await?;
+    assert_eq!(catalog.get_conn_lease(1, 2, 3, 7, 9).await?, Some(conn));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn clear_all_invalidation_empties_the_whole_cache() -> TestResult {
+  let cache = CatalogCache::new(8)?;
+  cache.put(table_meta(FIRST_USER_OID));
+  let mut other = table_meta(FIRST_USER_OID + 1);
+  other.table_id = TableId::new(5);
+  cache.put(other);
+  assert_eq!(cache.len(), 2);
+  let key = TableKey::new(
+    TenantId::new(1),
+    DatabaseId::new(2),
+    SchemaId::new(3),
+    TableId::new(4),
+  );
+  assert!(cache.get(key).is_some());
+  let msg = CatalogInvalidation {
+    tenant_id: 0,
+    db_id: 0,
+    schema_id: 0,
+    table_id: 0,
+    new_epoch: u64::MAX,
+  };
+  assert!(msg.is_clear_all());
+  assert!(cache.apply_invalidation(msg).is_none());
+  assert!(cache.is_empty());
+  Ok(())
+}

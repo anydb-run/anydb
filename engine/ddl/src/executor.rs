@@ -6,14 +6,15 @@
 //! transactional diff and reserves the Region-level hook for isolated tables.
 
 use core::cmp::Ordering;
-use std::{mem::take, time::Instant};
+use std::{mem::take, rc::Rc, time::Instant};
 
+use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{
   ColId, DatabaseId, IndexId, KeyRange, OwnedDatum, ScopeId, TableId, TenantId, TimeoutBudget,
 };
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, ShardedIdAllocator,
-  TableMeta, gc_task_key, obj_key, oid_key, oid_value,
+  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, TableMeta,
+  gc_task_key, obj_key, oid_key, oid_value,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -148,18 +149,22 @@ pub trait RegionFlashbackHook {
 
 /// DDL executor bound to one TiKV backend and one identity shard.
 pub struct DdlExecutor<B: KvClient> {
-  backend: B,
-  alloc: ShardedIdAllocator,
+  backend: Rc<B>,
+  alloc: SysIdAllocator<TiKvAutoIdStore<B>>,
   catalog_epoch: u64,
   gc: GcQueue,
 }
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Creates an executor.
-  pub fn new(backend: B, shard_id: u16, catalog_epoch: u64) -> Result<Self> {
+  pub fn new(backend: B, _shard_id: u16, catalog_epoch: u64) -> Result<Self> {
+    let backend = Rc::new(backend);
     Ok(Self {
+      alloc: SysIdAllocator::new(
+        TiKvAutoIdStore::new(Rc::clone(&backend)),
+        AutoIdCfg::default(),
+      )?,
       backend,
-      alloc: ShardedIdAllocator::new(shard_id)?,
       catalog_epoch,
       gc: GcQueue::new(),
     })
@@ -168,7 +173,7 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Borrows the storage backend.
   #[inline]
   pub fn backend(&self) -> &B {
-    &self.backend
+    self.backend.as_ref()
   }
 
   /// Borrows the GC queue.
@@ -187,7 +192,8 @@ impl<B: KvClient> DdlExecutor<B> {
   pub async fn create_table(&self, meta: &TableMeta) -> Result<DdlOutcome> {
     validate_table(meta)?;
     let pair_li = table_pair_li(meta, self.catalog_epoch)?;
-    let commit_ts = commit_mutation_li(&self.backend, pair_li, TimeoutBudget::empty()).await?;
+    let commit_ts =
+      commit_mutation_li(self.backend.as_ref(), pair_li, TimeoutBudget::empty()).await?;
     Ok(DdlOutcome {
       commit_ts,
       table_version: meta.table_version,
@@ -210,7 +216,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let index_id_li = index_id_li(meta)?;
     let start_ts = self.backend.tso().await?;
     let current = read_table_at(
-      &self.backend,
+      self.backend.as_ref(),
       (
         meta.tenant_id.get(),
         meta.db_id.get(),
@@ -239,7 +245,7 @@ impl<B: KvClient> DdlExecutor<B> {
     next.table_version = next.table_version.saturating_add(1);
     let (old_phys, new_phys, old_scope, new_scope, range_li) = match meta.scope_id {
       Some(scope) => {
-        let new_scope_id = self.alloc.next_scope_id(&self.backend).await?;
+        let new_scope_id = self.alloc.next_scope_id(0).await?;
         next.scope_id = Some(new_scope_id);
         (
           meta.phys_table_id,
@@ -250,7 +256,7 @@ impl<B: KvClient> DdlExecutor<B> {
         )
       }
       None => {
-        let new_phys_id = self.alloc.next_phys_table_id(&self.backend).await?;
+        let new_phys_id = self.alloc.next_phys_table_id(0).await?;
         next.phys_table_id = new_phys_id;
         (
           meta.phys_table_id,
@@ -279,7 +285,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let gc_key = gc_task_key(meta.tenant_id.get(), task_id);
     let gc_val = task.encode()?;
     let commit_ts = commit_mutation_li_at(
-      &self.backend,
+      self.backend.as_ref(),
       vec![
         MutationEntry::put(&obj, &obj_val).with_assertion(assertion),
         MutationEntry::put(&gc_key, &gc_val).with_assertion(Assertion::NotExist),
@@ -308,7 +314,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let index_id_li = index_id_li(meta)?;
     let start_ts = self.backend.tso().await?;
     let current = read_table_at(
-      &self.backend,
+      self.backend.as_ref(),
       (
         meta.tenant_id.get(),
         meta.db_id.get(),
@@ -359,8 +365,13 @@ impl<B: KvClient> DdlExecutor<B> {
       MutationEntry::delete(&oid),
       MutationEntry::put(&gc_key, &gc_val).with_assertion(Assertion::NotExist),
     ];
-    let commit_ts =
-      commit_mutation_li_at(&self.backend, mutation_li, start_ts, TimeoutBudget::empty()).await?;
+    let commit_ts = commit_mutation_li_at(
+      self.backend.as_ref(),
+      mutation_li,
+      start_ts,
+      TimeoutBudget::empty(),
+    )
+    .await?;
     task.drop_ts = commit_ts;
     self.gc.record_persisted(task);
     Ok(DdlOutcome {
@@ -389,7 +400,7 @@ impl<B: KvClient> DdlExecutor<B> {
     // silently overwritten by this stale descriptor.
     let start_ts = self.backend.tso().await?;
     let current = read_table_at(
-      &self.backend,
+      self.backend.as_ref(),
       (
         meta.tenant_id.get(),
         meta.db_id.get(),
@@ -411,8 +422,13 @@ impl<B: KvClient> DdlExecutor<B> {
       next.table_version = current.table_version.saturating_add(1);
     }
     let pair_li = table_pair_li(&next, self.catalog_epoch)?;
-    let commit_ts =
-      commit_mutation_li_at(&self.backend, pair_li, start_ts, TimeoutBudget::empty()).await?;
+    let commit_ts = commit_mutation_li_at(
+      self.backend.as_ref(),
+      pair_li,
+      start_ts,
+      TimeoutBudget::empty(),
+    )
+    .await?;
     Ok(DdlOutcome {
       commit_ts,
       table_version: next.table_version,
@@ -473,21 +489,21 @@ impl<B: KvClient> DdlExecutor<B> {
     );
     job.payload = index.index_id.get().to_be_bytes().to_vec();
     job.state = DdlJobState::Running;
-    put_job(&self.backend, &job, budget).await?;
+    put_job(self.backend.as_ref(), &job, budget).await?;
     match self
       .create_index_phase(meta, index, handle_col, batch, budget)
       .await
     {
       Ok(mut report) => {
         job.state = DdlJobState::Done;
-        put_job(&self.backend, &job, budget).await?;
+        put_job(self.backend.as_ref(), &job, budget).await?;
         report.job_id = job.job_id;
         report.shard = shard;
         Ok(report)
       }
       Err(err) => {
         job.state = DdlJobState::Failed;
-        put_job(&self.backend, &job, budget).await.ok();
+        put_job(self.backend.as_ref(), &job, budget).await.ok();
         Err(err)
       }
     }
@@ -632,7 +648,7 @@ impl<B: KvClient> DdlExecutor<B> {
           }
           last_key = Some(key.clone());
         }
-        match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
+        match commit_mutation_li_at(self.backend.as_ref(), mutation_li, ts, budget).await {
           Ok(_) => {
             scanned = scanned.saturating_add(pair_li.len());
             effective = used.saturating_mul(2).min(batch);
@@ -765,7 +781,7 @@ impl<B: KvClient> DdlExecutor<B> {
           mutation_li.push(MutationEntry::put(key, &new_raw));
           last_key = Some(key.clone());
         }
-        match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
+        match commit_mutation_li_at(self.backend.as_ref(), mutation_li, ts, budget).await {
           Ok(_) => {
             scanned = scanned.saturating_add(pair_li.len());
             effective = used.saturating_mul(2).min(batch);
@@ -895,7 +911,7 @@ impl<B: KvClient> DdlExecutor<B> {
       deleted_n += range_deleted;
     }
     if !batch_state.batch.is_empty() {
-      batch_state.flush(&self.backend).await?;
+      batch_state.flush(self.backend.as_ref()).await?;
     }
     Ok(FlashbackOutcome {
       applied_n,
@@ -982,7 +998,7 @@ impl<B: KvClient> DdlExecutor<B> {
           (None, None) => break,
         }
         if state.batch.len() >= FLASHBACK_WRITE_BATCH {
-          state.flush(&self.backend).await?;
+          state.flush(self.backend.as_ref()).await?;
         }
       }
       let Some(mut next) = page_cap else {
@@ -1074,7 +1090,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<u64> {
     let start_ts = self.backend.tso().await?;
     let current = read_table_at(
-      &self.backend,
+      self.backend.as_ref(),
       (
         meta.tenant_id.get(),
         meta.db_id.get(),
@@ -1112,7 +1128,7 @@ impl<B: KvClient> DdlExecutor<B> {
     );
     let value = meta.encode(self.catalog_epoch)?;
     commit_mutation_li_at(
-      &self.backend,
+      self.backend.as_ref(),
       vec![MutationEntry::put(&obj, &value).with_assertion(assertion)],
       start_ts,
       budget,
@@ -1135,7 +1151,7 @@ impl<B: KvClient> DdlExecutor<B> {
     );
     let value = meta.encode(self.catalog_epoch)?;
     commit_mutation_li(
-      &self.backend,
+      self.backend.as_ref(),
       vec![MutationEntry::put(&obj, &value)],
       budget,
     )

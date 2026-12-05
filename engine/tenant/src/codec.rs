@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Only value layout written by this crate.
-const FORMAT_V1: u8 = 1;
+const FORMAT: u8 = 1;
 
 /// Tag of one encoded [`AuthCredential`].
 mod credential_tag {
@@ -131,7 +131,7 @@ impl<'a> Reader<'a> {
 /// Encodes one tenant row.
 pub(crate) fn encode_tenant(meta: &TenantMeta) -> Result<Vec<u8>> {
   let mut w = Writer::new();
-  w.u8(FORMAT_V1);
+  w.u8(FORMAT);
   w.u64(meta.tenant_id.get());
   w.text(meta.name.as_str())?;
   encode_ceiling(&mut w, meta.timeout_ceiling);
@@ -144,7 +144,7 @@ pub(crate) fn encode_tenant(meta: &TenantMeta) -> Result<Vec<u8>> {
 /// Decodes one tenant row.
 pub(crate) fn decode_tenant(raw: &[u8]) -> Result<TenantMeta> {
   let mut r = Reader::new(raw);
-  if r.u8()? != FORMAT_V1 {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);
@@ -167,7 +167,7 @@ pub(crate) fn decode_tenant(raw: &[u8]) -> Result<TenantMeta> {
 /// Encodes one engine allocation row.
 pub(crate) fn encode_allocation(allocation: &EngineAllocation) -> Result<Vec<u8>> {
   let mut w = Writer::new();
-  w.u8(FORMAT_V1);
+  w.u8(FORMAT);
   w.u64(allocation.tenant_id.get());
   w.u8(allocation.engine as u8);
   w.u32(allocation.keyspace_id);
@@ -178,7 +178,7 @@ pub(crate) fn encode_allocation(allocation: &EngineAllocation) -> Result<Vec<u8>
 /// Decodes one engine allocation row.
 pub(crate) fn decode_allocation(raw: &[u8]) -> Result<EngineAllocation> {
   let mut r = Reader::new(raw);
-  if r.u8()? != FORMAT_V1 {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);
@@ -197,7 +197,7 @@ pub(crate) fn decode_allocation(raw: &[u8]) -> Result<EngineAllocation> {
 /// Encodes one platform role binding row.
 pub(crate) fn encode_binding(binding: &PlatformRoleBinding) -> Result<Vec<u8>> {
   let mut w = Writer::new();
-  w.u8(FORMAT_V1);
+  w.u8(FORMAT);
   w.u64(binding.tenant_id.get());
   w.u64(binding.role_id.get());
   w.u8(binding.scope.to_u8());
@@ -208,7 +208,7 @@ pub(crate) fn encode_binding(binding: &PlatformRoleBinding) -> Result<Vec<u8>> {
 /// Decodes one platform role binding row.
 pub(crate) fn decode_binding(raw: &[u8]) -> Result<PlatformRoleBinding> {
   let mut r = Reader::new(raw);
-  if r.u8()? != FORMAT_V1 {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);
@@ -227,7 +227,7 @@ pub(crate) fn decode_binding(raw: &[u8]) -> Result<PlatformRoleBinding> {
 /// Encodes one tenant role row, including its protocol verifier.
 pub(crate) fn encode_role(role: &TenantRole) -> Result<Vec<u8>> {
   let mut w = Writer::new();
-  w.u8(FORMAT_V1);
+  w.u8(FORMAT);
   w.u64(role.tenant_id.get());
   w.u64(role.role_id.get());
   w.u8(role.engine as u8);
@@ -245,7 +245,7 @@ pub(crate) fn encode_role(role: &TenantRole) -> Result<Vec<u8>> {
 /// Decodes one tenant role row.
 pub(crate) fn decode_role(raw: &[u8]) -> Result<TenantRole> {
   let mut r = Reader::new(raw);
-  if r.u8()? != FORMAT_V1 {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);
@@ -278,7 +278,7 @@ pub(crate) fn decode_role(raw: &[u8]) -> Result<TenantRole> {
 /// Encodes one ACL row, including its protocol verifier.
 pub(crate) fn encode_acl(record: &AclRecord) -> Result<Vec<u8>> {
   let mut w = Writer::new();
-  w.u8(FORMAT_V1);
+  w.u8(FORMAT);
   w.u64(record.tenant_id.get());
   w.u64(record.role_id.get());
   w.u8(record.engine as u8);
@@ -291,7 +291,7 @@ pub(crate) fn encode_acl(record: &AclRecord) -> Result<Vec<u8>> {
 /// Decodes one ACL row.
 pub(crate) fn decode_acl(raw: &[u8]) -> Result<AclRecord> {
   let mut r = Reader::new(raw);
-  if r.u8()? != FORMAT_V1 {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
   let tenant_id = TenantId::new(r.u64()?);

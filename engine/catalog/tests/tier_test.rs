@@ -1,4 +1,4 @@
-//! Reserved system ranges and the `FORMAT_V1` to `FORMAT_V2` metadata upgrade.
+//! Reserved system ranges and the canonical single-format metadata round-trip.
 
 use std::error::Error;
 
@@ -11,9 +11,6 @@ use anydb_catalog::{
   ReplicaIdentity, TableMeta, TenantMeta, is_meta_key, is_system_key, repl_slot_key,
   repl_snapshot_key, usage_bucket_key, usage_current_key, usage_lease_key, usage_table_key,
 };
-
-const FORMAT_V1: u8 = 1;
-const FORMAT_V2: u8 = 2;
 
 fn table_meta(policy: TierPolicy) -> TableMeta {
   TableMeta {
@@ -77,10 +74,10 @@ fn usage_counters_are_system_but_not_metadata() {
 }
 
 #[test]
-fn table_meta_format_v2_round_trips_tier_policy() -> Result<(), Box<dyn Error>> {
+fn table_meta_canonical_format_round_trips_tier_policy() -> Result<(), Box<dyn Error>> {
   let meta = table_meta(COLD);
   let raw = meta.encode(11)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 5);
+  assert_eq!(raw[OBJ_HEADER_LEN], 1);
   assert_eq!(TableMeta::decode(&raw)?, meta);
 
   let mut with_attr = meta.clone();
@@ -89,31 +86,28 @@ fn table_meta_format_v2_round_trips_tier_policy() -> Result<(), Box<dyn Error>> 
   with_attr.index_li.push(idx);
   let raw_attr = with_attr.encode(12)?;
   assert_eq!(TableMeta::decode(&raw_attr)?, with_attr);
-
-  // FORMAT_V4 accepts indexes without per-key collation/opclass attributes.
-  let mut v4_no_idx = raw.clone();
-  v4_no_idx[OBJ_HEADER_LEN] = 4;
-  assert_eq!(TableMeta::decode(&v4_no_idx)?, meta);
-
-  // FORMAT_V3 carries the 26-byte tier trailer without the V4 RLS/owner tail (10 bytes).
-  let mut legacy_v3 = raw[..raw.len() - 10].to_vec();
-  legacy_v3[OBJ_HEADER_LEN] = 3;
-  let decoded_v3 = TableMeta::decode(&legacy_v3)?;
-  assert_eq!(decoded_v3.tier_policy, COLD);
-  assert!(!decoded_v3.rls);
-  assert!(!decoded_v3.force_rls);
-
-  // FORMAT_V1 omits both the 26-byte tier trailer and the 10-byte V4 tail.
-  let mut legacy = raw[..raw.len() - 36].to_vec();
-  legacy[OBJ_HEADER_LEN] = 1;
-  let decoded = TableMeta::decode(&legacy)?;
-  assert_eq!(decoded.tier_policy, TierPolicy::HOT_ONLY);
-  assert_eq!(decoded.table_version, meta.table_version);
   Ok(())
 }
 
 #[test]
-fn tenant_and_database_legacy_values_fill_new_defaults() -> Result<(), Box<dyn Error>> {
+fn concrete_and_any_array_columns_round_trip_losslessly() -> Result<(), Box<dyn Error>> {
+  let mut meta = table_meta(TierPolicy::HOT_ONLY);
+  meta.column_li = vec![
+    ColumnMeta::new(ColId::new(1), "tags", SqlType::TextArray),
+    ColumnMeta::new(ColId::new(2), "scores", SqlType::Int4Array),
+    ColumnMeta::new(ColId::new(3), "any_arr", SqlType::AnyArray).with_elem_type(SqlType::TimeTz),
+  ];
+  let raw = meta.encode(13)?;
+  let decoded = TableMeta::decode(&raw)?;
+  assert_eq!(decoded, meta);
+  assert_eq!(decoded.column_li[0].pg_type, SqlType::TextArray);
+  assert_eq!(decoded.column_li[1].pg_type, SqlType::Int4Array);
+  assert_eq!(decoded.column_li[2].elem_type, Some(SqlType::TimeTz));
+  Ok(())
+}
+
+#[test]
+fn tenant_and_database_round_trip_canonical_values() -> Result<(), Box<dyn Error>> {
   let tenant = TenantMeta {
     tenant_id: TenantId::new(5),
     name: "acme".into(),
@@ -122,22 +116,7 @@ fn tenant_and_database_legacy_values_fill_new_defaults() -> Result<(), Box<dyn E
     max_conn: 100,
     require_tls: true,
   };
-  let raw = tenant.encode()?;
-  assert_eq!(TenantMeta::decode(&raw)?, tenant);
-
-  // FORMAT_V2 predates `max_conn`: it keeps the TLS flag and defaults the cap.
-  let mut legacy = raw[..raw.len() - 4].to_vec();
-  legacy[0] = FORMAT_V2;
-  let decoded = TenantMeta::decode(&legacy)?;
-  assert!(decoded.require_tls);
-  assert_eq!(decoded.max_conn, 0);
-
-  // FORMAT_V1 predates both the TLS flag and the connection cap.
-  let mut legacy = raw[..raw.len() - 5].to_vec();
-  legacy[0] = FORMAT_V1;
-  let decoded = TenantMeta::decode(&legacy)?;
-  assert!(!decoded.require_tls);
-  assert_eq!(decoded.max_conn, 0);
+  assert_eq!(TenantMeta::decode(&tenant.encode()?)?, tenant);
 
   let db = DatabaseMeta {
     pg_oid: 20_000,
@@ -152,25 +131,14 @@ fn tenant_and_database_legacy_values_fill_new_defaults() -> Result<(), Box<dyn E
     timeout_ceiling: TimeoutCeiling::strict_multi_tenant(),
     max_conn: 40,
   };
-  let raw = db.encode()?;
-  assert_eq!(DatabaseMeta::decode(&raw)?, db);
+  assert_eq!(DatabaseMeta::decode(&db.encode()?)?, db);
+  Ok(())
+}
 
-  // FORMAT_V2 keeps the identity fields but has no ceiling or connection cap.
-  let mut legacy = raw[..raw.len() - 52].to_vec();
-  legacy[0] = FORMAT_V2;
-  let decoded = DatabaseMeta::decode(&legacy)?;
-  assert_eq!(decoded.db_id, db.db_id);
-  assert_eq!(decoded.owner_role_id, db.owner_role_id);
-  assert_eq!(decoded.timeout_ceiling, TimeoutCeiling::default());
-  assert_eq!(decoded.max_conn, 0);
-
-  // FORMAT_V1 predates the identity fields as well.
-  let mut legacy = raw[..raw.len() - 68].to_vec();
-  legacy[0] = FORMAT_V1;
-  let decoded = DatabaseMeta::decode(&legacy)?;
-  assert_eq!(decoded.db_id, DatabaseId::new(0));
-  assert_eq!(decoded.owner_role_id, RoleId::new(0));
-  assert_eq!(decoded.timeout_ceiling, TimeoutCeiling::default());
-  assert_eq!(decoded.max_conn, 0);
+#[test]
+fn truncated_table_value_is_rejected_before_allocation() -> Result<(), Box<dyn Error>> {
+  let meta = table_meta(COLD);
+  let raw = meta.encode(11)?;
+  assert!(TableMeta::decode(&raw[..raw.len() - 1]).is_err());
   Ok(())
 }

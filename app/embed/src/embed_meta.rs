@@ -1,4 +1,4 @@
-//! Binary codec persisting [`CatalogDirectory`] and [`Tier2State`] metadata in `SYS_META_EMBED`.
+//! Binary codec persisting [`CatalogDirectory`] and [`Tier2State`] metadata in the embedded snapshot row.
 
 use core::str::from_utf8;
 
@@ -17,6 +17,7 @@ use anydb_partition::{
 };
 use anydb_plan::{ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta};
 use anydb_trigger::{Enable, Event, EventSet, Level, Timing, TransitionName, TriggerMeta};
+use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use hipstr::LocalHipStr;
 
 use crate::{
@@ -30,13 +31,27 @@ use crate::{
 };
 
 const MAGIC: [u8; 4] = *b"PGEM";
+/// Transitional snapshot row kept until the object-granular catalog lands in
+/// wave `04h1`. It is private to the embedded app and never part of the shared
+/// catalog surface.
+const EMBED_SNAPSHOT_TABLE: i64 = 23;
+
+/// Key of the transitional embedded snapshot row.
+pub(crate) fn embed_snapshot_key() -> Vec<u8> {
+  let mut out = Vec::with_capacity(14);
+  out.push(TABLE_PREFIX);
+  out.extend_from_slice(&encode_i64(EMBED_SNAPSHOT_TABLE));
+  out.extend_from_slice(b"_r");
+  out.extend_from_slice(b"dir");
+  out
+}
 const VERSION_V1: u8 = 1;
 /// Version adding the extension and C-function tables.
 const VERSION_V2: u8 = 2;
 /// Version adding schemas and user-defined enum types.
 const VERSION: u8 = 3;
 
-/// Full persistent metadata image stored under `SYS_META_EMBED`.
+/// Full persistent metadata image stored under the embedded snapshot row.
 pub(crate) struct EmbedMetaImage {
   pub next_table_seq: u64,
   pub next_schema_id: u64,

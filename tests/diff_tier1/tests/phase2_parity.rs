@@ -1,13 +1,14 @@
 //! Phase II PG 19 differential, catalog, isolation and transaction parity checks.
 //!
 //! Covers every Issue 45 Phase II verification item end to end through [`EmbedSqlSession`],
-//! [`SecurityBarrier`] and [`ShardedIdAllocator`].
+//! [`SecurityBarrier`] and the stateless global id allocator.
 
 use std::{error, rc::Rc};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{RoleScope, SqlType, TimeoutCeiling};
-use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, SHARD_BITS, ShardedIdAllocator};
+use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_fts::rls::{RlsExpr, SecurityBarrier};
 use anydb_kv::{MockCluster, MockTiKvClient};
@@ -257,28 +258,31 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
 }
 
 #[test]
-fn sharded_id_allocator_allocates_disjoint_1pc_id() -> TestResult {
+fn stateless_id_allocator_allocates_disjoint_ids() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let backend_a = MockTiKvClient::new(cluster.clone(), codec.clone());
     let backend_b = MockTiKvClient::new(cluster, codec);
-    let alloc_a = ShardedIdAllocator::new(1)?;
-    let alloc_b = ShardedIdAllocator::new(2)?;
-    let mask = (1_i64 << SHARD_BITS) - 1;
+    let alloc_a = SysIdAllocator::new(
+      TiKvAutoIdStore::new(Rc::new(backend_a)),
+      AutoIdCfg::default(),
+    )?;
+    let alloc_b = SysIdAllocator::new(
+      TiKvAutoIdStore::new(Rc::new(backend_b)),
+      AutoIdCfg::default(),
+    )?;
 
     let mut seen_a = Vec::new();
     for _ in 0..32 {
-      let next_id = alloc_a.next_phys_table_id(&backend_a).await?;
+      let next_id = alloc_a.next_phys_table_id(0).await?;
       assert!(next_id >= FIRST_USER_PHYS_TABLE_ID);
-      assert_eq!(next_id & mask, 1);
       seen_a.push(next_id);
     }
     for _ in 0..32 {
-      let next_id = alloc_b.next_phys_table_id(&backend_b).await?;
+      let next_id = alloc_b.next_phys_table_id(0).await?;
       assert!(next_id >= FIRST_USER_PHYS_TABLE_ID);
-      assert_eq!(next_id & mask, 2);
       assert!(!seen_a.contains(&next_id));
     }
     Ok::<(), Box<dyn error::Error>>(())

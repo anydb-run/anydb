@@ -356,16 +356,15 @@ const fn catalog_sqlstate(error: &anydb_catalog::Error) -> &'static str {
     CatalogError::ReservedOid { .. } => SQLSTATE_UNDEFINED_OBJECT,
     CatalogError::InvalidTable { .. } => SQLSTATE_UNDEFINED_TABLE,
     CatalogError::Capacity { .. }
-    | CatalogError::BadShard { .. }
-    | CatalogError::Exhausted { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
+    | CatalogError::ReservedDatabaseId
+    | CatalogError::InvalidRole { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
     CatalogError::LimitExceedsTenant { .. } | CatalogError::ConnLimitExceedsTenant { .. } => {
       SQLSTATE_INSUFFICIENT_PRIVILEGE
     }
     CatalogError::RoleExists { .. } => SQLSTATE_DUPLICATE_OBJECT,
     CatalogError::RoleNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
-    CatalogError::CorruptKey
-    | CatalogError::CorruptValue
-    | CatalogError::CorruptWatermark
-    | CatalogError::Kv(_) => SQLSTATE_INTERNAL_ERROR,
+    CatalogError::CorruptKey | CatalogError::CorruptValue | CatalogError::Kv(_) => {
+      SQLSTATE_INTERNAL_ERROR
+    }
   }
 }
