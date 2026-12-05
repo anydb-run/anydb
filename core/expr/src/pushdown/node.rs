@@ -161,7 +161,7 @@ pub(super) fn evaluate(
       NodeInfo {
         policy,
         kind: Some(*to),
-        collation: if *to == SqlType::Text {
+        collation: if is_text(Some(*to)) {
           child.collation
         } else {
           CollationHint::C

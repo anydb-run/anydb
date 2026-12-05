@@ -528,22 +528,27 @@ pub(crate) fn wider_unsigned(left: Datum<'_>, right: Datum<'_>) -> SqlType {
 /// `1::int4 << 31` is `-2147483648` rather than an overflow error. A negative
 /// count reverses the direction.
 pub(crate) fn int_shift<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> Result<Datum<'a>> {
-  let mut count = integer_value(right).ok_or(Error::TypeMismatch {
-    expected: "integer",
-    actual: type_name(right),
-  })?;
   let mut op = op;
-  if count < 0 {
-    count = count.checked_neg().unwrap_or(i128::MAX);
-    op = match op {
-      BinaryOp::Shl => BinaryOp::Shr,
-      BinaryOp::Shr => BinaryOp::Shl,
-      _ => return Err(Error::InvalidArgument("unsupported shift")),
-    };
-  }
-  // Any count at or above the operand width clears a left shift and saturates
-  // an arithmetic right shift, so clamping to `u32::MAX` is safe.
-  let shift = u32::try_from(count).unwrap_or(u32::MAX);
+  // An unsigned count may exceed `i128::MAX`; it needs no negation and any
+  // count at or above the operand width clears a left shift and saturates an
+  // arithmetic right shift, so clamping to `u32::MAX` is safe.
+  let shift = if let Some(value) = unsigned_value(right) {
+    u32::try_from(value).unwrap_or(u32::MAX)
+  } else {
+    let mut count = signed_value(right).ok_or(Error::TypeMismatch {
+      expected: "integer",
+      actual: type_name(right),
+    })?;
+    if count < 0 {
+      count = count.checked_neg().unwrap_or(i128::MAX);
+      op = match op {
+        BinaryOp::Shl => BinaryOp::Shr,
+        BinaryOp::Shr => BinaryOp::Shl,
+        _ => return Err(Error::InvalidArgument("unsupported shift")),
+      };
+    }
+    u32::try_from(count).unwrap_or(u32::MAX)
+  };
   macro_rules! shift_signed {
     ($value:expr, $variant:ident, $unsigned:ty, $width:expr) => {{
       let value = $value;

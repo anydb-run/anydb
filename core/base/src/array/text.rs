@@ -54,7 +54,7 @@ pub(super) fn write_pg_text(array: &SqlArrayRef<'_>, out: &mut Vec<u8>) {
   let mut flat_idx = 0_usize;
   // One scratch buffer renders every element that needs the owned fallback,
   // instead of allocating per element.
-  let mut scratch = Vec::with_capacity(32);
+  let mut scratch = Vec::new();
   write_dim_text(array, &dim_li[..ndim], &mut flat_idx, out, &mut scratch);
 }
 
@@ -84,12 +84,6 @@ fn write_dim_text(
     }
   }
   out.push(b'}');
-}
-
-/// Writes one element as PostgreSQL array literal text.
-pub fn write_pg_array_elem(array: &SqlArrayRef<'_>, idx: usize, out: &mut Vec<u8>) {
-  let mut scratch = Vec::with_capacity(32);
-  write_pg_array_elem_with(array, idx, out, &mut scratch);
 }
 
 /// Writes one element, reusing `scratch` for the owned fallback render.

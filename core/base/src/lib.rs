@@ -27,9 +27,7 @@ mod timeout;
 mod usage;
 mod version;
 
-pub use array::{
-  ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text, write_pg_array_elem,
-};
+pub use array::{ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text};
 pub use batch::{BatchChunk, ColumnChunk, SelVec};
 pub use checksum::{Crc32, crc32};
 pub use clock::{now_us, update_wall_clock};

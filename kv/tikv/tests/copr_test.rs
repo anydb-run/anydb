@@ -339,6 +339,42 @@ fn mixed_numeric_operand_uses_wider_signature() -> TestResult {
 }
 
 #[test]
+fn incompatible_operand_family_stays_uncompilable() {
+  let numeric_date_hint = [ColumnHint::numeric(10), ColumnHint::new(SqlType::Date)];
+  let add = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let hint = SchemaHint::new(&numeric_date_hint, &[]);
+  let ir = ExprIr::from_node_li(&add);
+  assert!(is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
+  assert!(compile_expr_ir(&ir, ExprId(2), &hint, EvalPolicy::PG).is_err());
+
+  let real_date_hint = [
+    ColumnHint::new(SqlType::Float8),
+    ColumnHint::new(SqlType::Date),
+  ];
+  let equal = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let hint = SchemaHint::new(&real_date_hint, &[]);
+  let ir = ExprIr::from_node_li(&equal);
+  assert!(is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
+  assert!(compile_expr_ir(&ir, ExprId(2), &hint, EvalPolicy::PG).is_err());
+}
+
+#[test]
 fn is_distinct_negation_wraps_null_safe_equality() -> TestResult {
   let int_hint = [
     ColumnHint::new(SqlType::Int4),

@@ -111,3 +111,57 @@ fn unsigned_shift_fold_truncation_matches_eval() {
     Datum::Uint128(1)
   );
 }
+
+#[test]
+fn cross_width_shift_fold_keeps_left_width() {
+  // Folding and evaluation must agree on the left operand width, not the
+  // wider operand width.
+  let case_li = [
+    (
+      ExprNode::Int2(1),
+      ExprNode::Int4(15),
+      Datum::Int2(-32_768),
+      -32_768,
+    ),
+    (ExprNode::Uint1(1), ExprNode::Uint4(8), Datum::Uint1(0), 0),
+    (ExprNode::Int2(-1), ExprNode::Int4(1), Datum::Int2(-2), -2),
+  ];
+  for (left, right, expected, folded) in case_li {
+    let node_li = [left, right, binary(BinaryOp::Shl, ExprId(0), ExprId(1))];
+    let ir = ExprIr::from_node_li(&node_li);
+    assert_eq!(ir.fold_i64(ExprId(2)), Some(folded));
+    assert_eq!(
+      eval(&node_li, ExprId(2), &[])
+        .expect("shift evaluates")
+        .as_datum(),
+      expected
+    );
+  }
+}
+
+#[test]
+fn uint128_shift_count_above_i128_max_clamps() {
+  let node_li = [
+    ExprNode::Uint1(1),
+    ExprNode::Uint128(u128::MAX.into()),
+    binary(BinaryOp::Shl, ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(
+    eval(&node_li, ExprId(2), &[])
+      .expect("uint1 shl uint128::MAX")
+      .as_datum(),
+    Datum::Uint1(0)
+  );
+
+  let node_li = [
+    ExprNode::Int4(-1),
+    ExprNode::Uint128(u128::MAX.into()),
+    binary(BinaryOp::Shr, ExprId(0), ExprId(1)),
+  ];
+  assert_eq!(
+    eval(&node_li, ExprId(2), &[])
+      .expect("int4 shr uint128::MAX")
+      .as_datum(),
+    Datum::Int4(-1)
+  );
+}

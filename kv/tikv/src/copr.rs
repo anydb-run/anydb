@@ -845,10 +845,12 @@ fn wider_sql_type(left: SqlType, right: SqlType) -> Option<SqlType> {
     return Some(left);
   }
   if is_float_type(left) || is_float_type(right) {
-    return Some(SqlType::Float8);
+    let peers =
+      (is_float_type(left) || numeric_peer(left)) && (is_float_type(right) || numeric_peer(right));
+    return peers.then_some(SqlType::Float8);
   }
   if left == SqlType::Numeric || right == SqlType::Numeric {
-    return Some(SqlType::Numeric);
+    return (numeric_peer(left) && numeric_peer(right)).then_some(SqlType::Numeric);
   }
   if is_integer_type(left) && is_integer_type(right) {
     if is_unsigned_type(left) != is_unsigned_type(right) {
@@ -888,6 +890,12 @@ fn is_text_type(kind: SqlType) -> bool {
 #[inline]
 fn is_float_type(kind: SqlType) -> bool {
   matches!(kind, SqlType::Float4 | SqlType::Float8)
+}
+
+/// Whether a type widens exactly into `numeric`.
+#[inline]
+fn numeric_peer(kind: SqlType) -> bool {
+  kind == SqlType::Numeric || is_integer_type(kind)
 }
 
 /// Whether a type is an integer.
