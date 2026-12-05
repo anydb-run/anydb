@@ -170,7 +170,7 @@ fn float_and_temporal_key_match_comparison() {
 #[test]
 fn builder_upgrades_to_a_null_bitmap_on_demand() {
   let mut builder = SqlArrayBuilder::with_capacity(SqlType::Int4, 2, false, 0).unwrap();
-  builder.push_fixed_bytes(&7_i32.to_le_bytes());
+  builder.push_fixed_bytes(&7_i32.to_le_bytes()).unwrap();
   builder.push_null().unwrap();
   let array = builder.finish().unwrap();
   let reader = array.as_ref();
@@ -178,4 +178,71 @@ fn builder_upgrades_to_a_null_bitmap_on_demand() {
   assert_eq!(reader.get_owned(0), Some(OwnedDatum::Int4(7)));
   assert!(reader.is_null(1));
   assert_eq!(reader.get_owned(1), Some(OwnedDatum::Null));
+}
+
+#[test]
+fn builder_rejects_width_mismatch_and_overflow() {
+  let mut fixed = SqlArrayBuilder::with_capacity(SqlType::Int4, 1, false, 0).unwrap();
+  assert!(fixed.push_fixed_bytes(&[0_u8; 3]).is_err());
+  assert!(fixed.push_fixed_bytes(&[0_u8; 5]).is_err());
+  assert!(fixed.push_varlen_bytes(b"x").is_err());
+  fixed.push_fixed_bytes(&[0_u8; 4]).unwrap();
+  assert!(fixed.push_fixed_bytes(&[0_u8; 4]).is_err());
+  assert!(fixed.push_null().is_err());
+
+  let mut varlen = SqlArrayBuilder::with_capacity(SqlType::Text, 1, false, 0).unwrap();
+  varlen.push_varlen_bytes(b"x").unwrap();
+  assert!(varlen.push_varlen_bytes(b"y").is_err());
+  assert!(varlen.push_fixed_bytes(b"x").is_err());
+}
+
+#[test]
+fn text_backed_array_types_are_byte_comparable() {
+  const VALUE_LI: [&str; 17] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+  ];
+  let item_li: Vec<Datum<'_>> = VALUE_LI.iter().map(|value| Datum::Text(value)).collect();
+  for ty in [
+    SqlType::Cstring,
+    SqlType::Unknown,
+    SqlType::VarBit,
+    SqlType::Bit,
+  ] {
+    let full = SqlArray::from_datum_slice(ty, &item_li).unwrap();
+    let sub = SqlArray::from_datum_slice(ty, &[Datum::Text("3"), Datum::Text("11")]).unwrap();
+    assert!(full.as_ref().contains(sub.as_ref()), "{ty:?}");
+    assert!(sub.as_ref().contained_by(full.as_ref()), "{ty:?}");
+    // 17 * 17 > 256 takes the hash-set path for both operators.
+    assert!(full.as_ref().contains(full.as_ref()), "{ty:?}");
+    assert!(full.as_ref().overlaps(full.as_ref()), "{ty:?}");
+  }
+}
+
+#[test]
+fn timestamp_accepts_bc_and_utc_suffix_and_clock_omits_seconds() {
+  let bc = parse(SqlType::Timestamp, r#"{"0001-01-01 00:00:00 BC"}"#);
+  let ad = parse(SqlType::Timestamp, r#"{"0001-01-01 00:00:00"}"#);
+  match (bc.as_ref().get_owned(0), ad.as_ref().get_owned(0)) {
+    (Some(OwnedDatum::Timestamp(bc)), Some(OwnedDatum::Timestamp(ad))) => {
+      // Year zero is a leap year, so 1 BC starts 366 days before 1 AD.
+      assert_eq!(
+        ad.as_microsecond() - bc.as_microsecond(),
+        366 * 86_400_000_000
+      );
+    }
+    other => panic!("unexpected {other:?}"),
+  }
+
+  let utc = parse(SqlType::Timestamp, r#"{"2018-01-01T12:00:00Z"}"#);
+  let utc_lower = parse(SqlType::Timestamp, r#"{"2018-01-01T12:00:00z"}"#);
+  let plain = parse(SqlType::Timestamp, r#"{"2018-01-01 12:00:00"}"#);
+  assert_eq!(utc, plain);
+  assert_eq!(utc_lower, plain);
+
+  let short = parse(SqlType::Time, r#"{"12:34"}"#);
+  assert_eq!(
+    short.as_ref().get_owned(0),
+    Some(OwnedDatum::Time(45_240_000_000))
+  );
+  assert_eq!(short, parse(SqlType::Time, r#"{"12:34:00"}"#));
 }

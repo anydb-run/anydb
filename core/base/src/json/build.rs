@@ -1,15 +1,15 @@
 //! Direct SQL-datum to indexed binary JSONB builders.
 
-use core::{fmt::Write as _, str::from_utf8};
+use core::{fmt, fmt::Write as _, str::from_utf8};
 
 use hipstr::LocalHipByt;
 use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
 
 use super::{
-  JSONB_BIN_MAGIC, JsonbDoc, JsonbRef, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT,
-  MAX_JSON_DEPTH, OFF_MASK, TAG_CONTAINER, TAG_SHIFT, cmp_key_bytes, encode::write_datum_payload,
-  escape::write_escaped_json_str,
+  JSONB_BIN_MAGIC, JsonbDoc, JsonbRef, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, OFF_MASK,
+  TAG_SHIFT, cmp_key_bytes, encode::write_datum_payload, escape::write_escaped_json_str,
+  validate::MAX_JSON_DEPTH,
 };
 use crate::{
   array::SqlArrayRef,
@@ -96,21 +96,27 @@ pub fn jsonb_from_datum(datum: Datum<'_>) -> Result<JsonbDoc, Error> {
     return JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
       .ok_or(Error::InvalidText("invalid jsonb datum"));
   }
-  let mut payload = Vec::with_capacity(16);
-  let tag = write_datum_payload(datum, &mut payload, 0)?;
-  let mut out = Vec::with_capacity(payload.len() + 9);
+  let mut out = Vec::with_capacity(16);
   out.push(JSONB_BIN_MAGIC);
-  if tag == TAG_CONTAINER {
-    out.extend_from_slice(&payload);
+  // A vector or packed array payload is already a complete container block;
+  // every other datum is a scalar that needs a header and one `JEntry`.
+  let entry_pos = if matches!(datum, Datum::Vector(_) | Datum::Array(_)) {
+    None
   } else {
-    if payload.len() > OFF_MASK as usize {
+    out.extend_from_slice(&((KIND_SCALAR << KIND_SHIFT) | 1).to_le_bytes());
+    let pos = out.len();
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    Some(pos)
+  };
+  let payload_start = out.len();
+  let tag = write_datum_payload(datum, &mut out, 0)?;
+  if let Some(pos) = entry_pos {
+    let payload_len = out.len() - payload_start;
+    if payload_len > OFF_MASK as usize {
       return Err(Error::LimitExceeded("jsonb scalar exceeds 512 MiB"));
     }
-    let header = (KIND_SCALAR << KIND_SHIFT) | 1;
-    out.extend_from_slice(&header.to_le_bytes());
-    let entry = (tag << TAG_SHIFT) | (payload.len() as u32);
-    out.extend_from_slice(&entry.to_le_bytes());
-    out.extend_from_slice(&payload);
+    let entry = (tag << TAG_SHIFT) | (payload_len as u32);
+    out[pos..pos + 4].copy_from_slice(&entry.to_le_bytes());
   }
   Ok(JsonbDoc::from_validated(LocalHipByt::from(out)))
 }
@@ -190,7 +196,7 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
 }
 
 /// Writes the unquoted text form of a string-like scalar.
-pub(crate) fn write_scalar_text(datum: Datum<'_>, out: &mut String) -> Result<(), Error> {
+pub(crate) fn write_scalar_text(datum: Datum<'_>, out: &mut impl fmt::Write) -> Result<(), Error> {
   match datum {
     Datum::Uuid(value) => {
       let _ = write!(out, "{value}");

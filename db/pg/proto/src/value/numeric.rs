@@ -175,10 +175,10 @@ pub(crate) fn write_numeric_binary(out: &mut Vec<u8>, value: &SqlDecimal) -> Res
     SqlDecimal::NaN => return write_numeric_special(out, NUMERIC_NAN),
     SqlDecimal::Infinity => return write_numeric_special(out, NUMERIC_PINF),
     SqlDecimal::NegInfinity => return write_numeric_special(out, NUMERIC_NINF),
-    SqlDecimal::Small { coef, scale } if (0..=MAX_SMALL_SCALE).contains(scale) => {
-      return write_small_numeric_binary(out, coef.get(), *scale);
+    SqlDecimal::Small(small) if (0..=MAX_SMALL_SCALE).contains(&small.scale()) => {
+      return write_small_numeric_binary(out, small.coef(), small.scale());
     }
-    SqlDecimal::Small { .. } | SqlDecimal::Big(_) => {}
+    SqlDecimal::Small(_) | SqlDecimal::Big(_) => {}
   }
   let split = finite_numeric_split(value)?;
   let mut int_group_li = group_integer(&split.integer);

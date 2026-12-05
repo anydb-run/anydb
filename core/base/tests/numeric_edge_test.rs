@@ -3,7 +3,7 @@
 
 use std::str::FromStr;
 
-use anydb_base::SqlDecimal;
+use anydb_base::{SmallDecimal, SqlDecimal};
 
 #[test]
 fn every_zero_scale_shares_one_canonical_key() {
@@ -64,6 +64,21 @@ fn from_str_rejects_underscore_and_unbounded_exponent() {
   assert!(SqlDecimal::from_str("1e999999999999999999999").is_err());
   assert!(SqlDecimal::from_str("1e50").is_ok());
   assert!(SqlDecimal::from_str("1e-40").is_ok());
+}
+
+#[test]
+fn inline_decimal_scale_is_constructor_validated() {
+  assert!(SmallDecimal::new(1, -1).is_none());
+  assert!(SmallDecimal::new(1, 39).is_none());
+  let inline = SmallDecimal::new(12, 3).unwrap();
+  assert_eq!(inline.coef(), 12);
+  assert_eq!(inline.scale(), 3);
+
+  // An out-of-range scale spills to the arbitrary-precision form instead of
+  // producing an invalid inline value.
+  assert!(!SqlDecimal::small(1, 39).is_small());
+  assert!(!SqlDecimal::small(1, i16::MIN).is_small());
+  assert!(SqlDecimal::small(1, -1).is_small());
 }
 
 #[test]

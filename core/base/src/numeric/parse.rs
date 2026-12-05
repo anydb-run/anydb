@@ -7,7 +7,7 @@ use bigdecimal::BigDecimal;
 
 use super::{
   MAX_SMALL_SCALE, SqlDecimal,
-  small::{CompactI128, POW10},
+  small::{POW10, SmallDecimal},
 };
 use crate::error::Error;
 
@@ -116,10 +116,10 @@ fn parse_small_ascii(raw: &[u8]) -> Option<SqlDecimal> {
   } else {
     i128::try_from(coef).ok()?
   };
-  Some(SqlDecimal::Small {
-    coef: CompactI128::new(signed),
-    scale: scale as i16,
-  })
+  Some(SqlDecimal::Small(SmallDecimal::from_validated(
+    signed,
+    scale as i16,
+  )))
 }
 
 /// Validates a literal that fell back to arbitrary precision.
@@ -217,7 +217,7 @@ impl FromStr for SqlDecimal {
     if let Some(small) = parse_small_ascii(trimmed.as_bytes()) {
       return Ok(small);
     }
-    if trimmed.contains('_') || !validate_wide_literal(trimmed) {
+    if !validate_wide_literal(trimmed) {
       return Err(Error::NumericInvalid("invalid numeric literal"));
     }
     BigDecimal::from_str(trimmed)
@@ -239,10 +239,7 @@ macro_rules! from_integer {
       impl From<$ty> for SqlDecimal {
         #[inline]
         fn from(value: $ty) -> Self {
-          Self::Small {
-            coef: CompactI128::new(i128::from(value)),
-            scale: 0,
-          }
+          Self::Small(SmallDecimal::from_validated(i128::from(value), 0))
         }
       }
     )*
@@ -254,10 +251,7 @@ from_integer!(i8, i16, i32, i64, u8, u16, u32, u64);
 impl From<i128> for SqlDecimal {
   #[inline]
   fn from(value: i128) -> Self {
-    Self::Small {
-      coef: CompactI128::new(value),
-      scale: 0,
-    }
+    Self::Small(SmallDecimal::from_validated(value, 0))
   }
 }
 
@@ -265,10 +259,7 @@ impl From<u128> for SqlDecimal {
   #[inline]
   fn from(value: u128) -> Self {
     match i128::try_from(value) {
-      Ok(signed) => Self::Small {
-        coef: CompactI128::new(signed),
-        scale: 0,
-      },
+      Ok(signed) => Self::Small(SmallDecimal::from_validated(signed, 0)),
       Err(_) => Self::Big(Box::new(BigDecimal::from(value))),
     }
   }
@@ -277,10 +268,7 @@ impl From<u128> for SqlDecimal {
 impl From<Int128> for SqlDecimal {
   #[inline]
   fn from(value: Int128) -> Self {
-    Self::Small {
-      coef: CompactI128::new(value.get()),
-      scale: 0,
-    }
+    Self::Small(SmallDecimal::from_validated(value.get(), 0))
   }
 }
 

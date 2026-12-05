@@ -23,7 +23,6 @@ pub use mutate::{jsonb_insert, jsonb_set, jsonb_strip_nulls};
 pub use reader::{JsonbRef, JsonbValRef};
 use serde::de::IgnoredAny;
 use sonic_rs::{Value, from_slice};
-pub use validate::MAX_JSON_DEPTH;
 
 use crate::error::Error;
 

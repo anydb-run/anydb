@@ -12,6 +12,58 @@ pub const MAX_SMALL_SCALE: i16 = 38;
 /// Powers of ten `10^0..=10^38` that fit in `i128`.
 pub(super) const POW10: [i128; 39] = build_pow10();
 
+/// Validated inline finite decimal representing `coef * 10^(-scale)`.
+///
+/// The private fields keep every `scale` inside `0..=MAX_SMALL_SCALE`, so
+/// downstream crates cannot construct an out-of-range inline value.
+#[derive(Debug, Clone, Copy)]
+pub struct SmallDecimal {
+  coef: CompactI128,
+  scale: i16,
+}
+
+impl SmallDecimal {
+  /// Zero with scale `0`.
+  pub(super) const ZERO: Self = Self {
+    coef: CompactI128::ZERO,
+    scale: 0,
+  };
+
+  /// Builds an inline decimal, or `None` when `scale` is outside `0..=38`.
+  #[inline]
+  pub const fn new(coef: i128, scale: i16) -> Option<Self> {
+    if scale >= 0 && scale <= MAX_SMALL_SCALE {
+      Some(Self {
+        coef: CompactI128::new(coef),
+        scale,
+      })
+    } else {
+      None
+    }
+  }
+
+  /// Builds a value whose scale the caller already validated.
+  #[inline]
+  pub(super) const fn from_validated(coef: i128, scale: i16) -> Self {
+    Self {
+      coef: CompactI128::new(coef),
+      scale,
+    }
+  }
+
+  /// Signed unscaled coefficient.
+  #[inline]
+  pub const fn coef(&self) -> i128 {
+    self.coef.get()
+  }
+
+  /// Non-negative fractional scale in `0..=MAX_SMALL_SCALE`.
+  #[inline]
+  pub const fn scale(&self) -> i16 {
+    self.scale
+  }
+}
+
 const fn build_pow10() -> [i128; 39] {
   let mut table = [1_i128; 39];
   let mut idx = 1;
@@ -100,13 +152,19 @@ pub(super) fn cmp_small(lc: i128, ls: i16, rc: i128, rs: i16) -> Ordering {
     return lc.cmp(&rc);
   }
   if ls > rs {
-    let divisor = POW10[(ls - rs) as usize];
+    let Some(&divisor) = POW10.get((ls - rs) as usize) else {
+      // A wider gap cannot come from a validated inline value; compare the
+      // mathematical quotient zero and the remainder without multiplying.
+      return 0_i128.cmp(&rc).then_with(|| lc.cmp(&0));
+    };
     match (lc / divisor).cmp(&rc) {
       Ordering::Equal => (lc % divisor).cmp(&0),
       ordering => ordering,
     }
   } else {
-    let divisor = POW10[(rs - ls) as usize];
+    let Some(&divisor) = POW10.get((rs - ls) as usize) else {
+      return lc.cmp(&0).then_with(|| 0_i128.cmp(&rc));
+    };
     match lc.cmp(&(rc / divisor)) {
       Ordering::Equal => 0.cmp(&(rc % divisor)),
       ordering => ordering,
@@ -125,10 +183,18 @@ pub(super) fn align_small(
     (ls, Some(lc), Some(rc))
   } else if ls > rs {
     let diff = (ls - rs) as usize;
-    (ls, Some(lc), rc.checked_mul(POW10[diff]))
+    (
+      ls,
+      Some(lc),
+      POW10.get(diff).and_then(|&divisor| rc.checked_mul(divisor)),
+    )
   } else {
     let diff = (rs - ls) as usize;
-    (rs, lc.checked_mul(POW10[diff]), Some(rc))
+    (
+      rs,
+      POW10.get(diff).and_then(|&divisor| lc.checked_mul(divisor)),
+      Some(rc),
+    )
   }
 }
 
@@ -155,7 +221,10 @@ pub(super) fn try_small_exact_div(lc: i128, ls: i16, rc: i128, rs: i16) -> Optio
     if res_scale > i32::from(MAX_SMALL_SCALE) {
       break;
     }
-    let Some(num) = lc.checked_mul(POW10[extra as usize]) else {
+    let Some(&multiplier) = POW10.get(extra as usize) else {
+      break;
+    };
+    let Some(num) = lc.checked_mul(multiplier) else {
       break;
     };
     // `checked_rem` keeps `i128::MIN % -1` from trapping; an overflow falls
@@ -163,10 +232,10 @@ pub(super) fn try_small_exact_div(lc: i128, ls: i16, rc: i128, rs: i16) -> Optio
     if num.checked_rem(rc) == Some(0)
       && let Some(coef) = num.checked_div(rc)
     {
-      return Some(SqlDecimal::Small {
-        coef: CompactI128::new(coef),
-        scale: res_scale as i16,
-      });
+      return Some(SqlDecimal::Small(SmallDecimal::from_validated(
+        coef,
+        res_scale as i16,
+      )));
     }
   }
   None

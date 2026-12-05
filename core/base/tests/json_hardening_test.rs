@@ -2,7 +2,7 @@
 
 use anydb_base::{
   Datum, JSONB_BIN_MAGIC, JsonbDoc, JsonbRef, SqlArray, SqlArrayBuilder, SqlType,
-  jsonb_build_array, jsonb_from_datum, write_datum_json,
+  jsonb_build_array, jsonb_build_object, jsonb_from_datum, write_datum_json,
 };
 
 /// Builds a single-scalar binary document carrying `payload` as a number tag.
@@ -81,7 +81,7 @@ fn datum_array_keep_nested_dimension() {
   let mut builder =
     SqlArrayBuilder::with_dim_li(SqlType::Int4, &[2, 2], &[1, 1], false, 0).unwrap();
   for value in 1_i32..=4 {
-    builder.push_fixed_bytes(&value.to_le_bytes());
+    builder.push_fixed_bytes(&value.to_le_bytes()).unwrap();
   }
   let array = builder.finish().unwrap();
   let mut out = String::new();
@@ -90,7 +90,7 @@ fn datum_array_keep_nested_dimension() {
 }
 
 #[test]
-fn wide_integers_keep_full_precision() {
+fn wide_integer_keeps_full_precision() {
   assert_eq!(
     jsonb_from_datum(Datum::Int128(i128::MAX))
       .unwrap()
@@ -109,6 +109,43 @@ fn wide_integers_keep_full_precision() {
       .to_json_string(),
     i128::MIN.to_string()
   );
+}
+
+#[test]
+fn embedded_scalar_jsonb_keeps_scalar_semantics() {
+  let scalar = JsonbDoc::from_json_str("7").unwrap();
+  let obj = jsonb_build_object(&[("n", Datum::Jsonb(scalar.as_bytes()))]).unwrap();
+  assert_eq!(obj.to_json_string(), r#"{"n":7}"#);
+
+  // `?` and `->>` see a plain scalar, not a nested scalar container.
+  assert!(obj.as_ref().exists_key("n"));
+  let mut text = Vec::new();
+  assert!(obj.as_ref().get_key("n").unwrap().write_text(&mut text));
+  assert_eq!(text, b"7");
+  assert!(
+    obj
+      .as_ref()
+      .contains(JsonbDoc::from_json_str(r#"{"n":7}"#).unwrap().as_ref())
+  );
+
+  let array = jsonb_build_array(&[
+    Datum::Jsonb(obj.as_bytes()),
+    Datum::Jsonb(scalar.as_bytes()),
+  ])
+  .unwrap();
+  assert_eq!(array.to_json_string(), r#"[{"n":7},7]"#);
+  assert_eq!(array.as_ref().get_index(1).unwrap().as_i64(), Some(7));
+  assert!(
+    array
+      .as_ref()
+      .contains(JsonbDoc::from_json_str("[7]").unwrap().as_ref())
+  );
+  assert!(
+    array
+      .as_ref()
+      .contains(JsonbDoc::from_json_str(r#"[{"n":7}]"#).unwrap().as_ref())
+  );
+  assert!(array.as_ref() > JsonbDoc::from_json_str(r#"[{"n":6},7]"#).unwrap().as_ref());
 }
 
 #[test]

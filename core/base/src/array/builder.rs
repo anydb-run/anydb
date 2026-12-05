@@ -225,7 +225,9 @@ impl SqlArrayBuilder {
   /// non-NULL zero value.
   pub fn push_null(&mut self) -> Result<(), Error> {
     if self.count >= self.len {
-      return Ok(());
+      return Err(Error::InvalidParameter(
+        "array builder element count overflow",
+      ));
     }
     self.enable_null_map();
     if !self.is_fixed {
@@ -256,15 +258,33 @@ impl SqlArrayBuilder {
   }
 
   /// Appends exact pre-encoded fixed-width little-endian element bytes.
-  pub fn push_fixed_bytes(&mut self, raw: &[u8]) {
-    if self.count >= self.len || !self.is_fixed {
-      return;
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::InvalidParameter`] when the builder already holds
+  /// `len` elements, uses varlen storage, or `raw` is not exactly one element
+  /// wide. Truncating or zero-padding here would silently corrupt the array.
+  pub fn push_fixed_bytes(&mut self, raw: &[u8]) -> Result<(), Error> {
+    if self.count >= self.len {
+      return Err(Error::InvalidParameter(
+        "array builder element count overflow",
+      ));
+    }
+    if !self.is_fixed {
+      return Err(Error::InvalidParameter(
+        "fixed element pushed to varlen array",
+      ));
+    }
+    if raw.len() != self.elem_width {
+      return Err(Error::InvalidParameter(
+        "fixed array element width mismatch",
+      ));
     }
     self.mark_present(self.count);
     let base = self.payload_start() + self.count * self.elem_width;
-    let copy_len = raw.len().min(self.elem_width);
-    self.buf[base..base + copy_len].copy_from_slice(&raw[..copy_len]);
+    self.buf[base..base + self.elem_width].copy_from_slice(raw);
     self.count += 1;
+    Ok(())
   }
 
   /// Appends raw varlen element bytes.
@@ -274,8 +294,15 @@ impl SqlArrayBuilder {
 
   /// Appends one varlen element written directly into the payload blob.
   fn push_varlen_with(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> Result<(), Error> {
-    if self.count >= self.len || self.is_fixed {
-      return Ok(());
+    if self.count >= self.len {
+      return Err(Error::InvalidParameter(
+        "array builder element count overflow",
+      ));
+    }
+    if self.is_fixed {
+      return Err(Error::InvalidParameter(
+        "varlen element pushed to fixed array",
+      ));
     }
     self.mark_present(self.count);
     write(&mut self.blob);
@@ -292,7 +319,7 @@ impl SqlArrayBuilder {
     if self.is_fixed {
       let mut stack = [0_u8; 16];
       encode_fixed_datum(self.elem_ty, datum, &mut stack[..self.elem_width])?;
-      self.push_fixed_bytes(&stack[..self.elem_width]);
+      self.push_fixed_bytes(&stack[..self.elem_width])?;
       return Ok(());
     }
     match datum {
@@ -303,8 +330,12 @@ impl SqlArrayBuilder {
         self.push_varlen_bytes(raw)?;
       }
       Datum::Jsonb(raw) if self.elem_ty == SqlType::Jsonb => {
-        let normalized = normalize_jsonb(raw)?;
-        self.push_varlen_bytes(&normalized)?;
+        if JsonbRef::from_bytes(raw).is_some() {
+          self.push_varlen_bytes(raw)?;
+        } else {
+          let doc = JsonbDoc::from_json_bytes(raw)?;
+          self.push_varlen_bytes(doc.as_bytes())?;
+        }
       }
       Datum::Numeric(num) if self.elem_ty == SqlType::Numeric => {
         self.push_varlen_with(|blob| num.write_text_bytes(blob))?;
@@ -342,105 +373,105 @@ impl SqlArrayBuilder {
         } else {
           return Err(Error::InvalidText("invalid bool array element"));
         };
-        self.push_fixed_bytes(&[u8::from(val)]);
+        self.push_fixed_bytes(&[u8::from(val)])?;
       }
       SqlType::Int1 => {
         let val: i8 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid int1"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Uint1 => {
         let val: u8 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid uint1"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Int2 => {
         let val: i16 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid int2"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Uint2 => {
         let val: u16 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid uint2"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Int4 => {
         let val: i32 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid int4"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Uint4 | SqlType::Oid => {
         let val: u32 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid uint4"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Int8 => {
         let val: i64 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid int8"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Uint8 | SqlType::PgLsn => {
         let val: u64 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid uint8"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Int128 => {
         let val: i128 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid int128"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Uint128 => {
         let val: u128 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid uint128"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Float4 => {
         let val: f32 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid float4"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Float8 => {
         let val: f64 = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid float8"))?;
-        self.push_fixed_bytes(&val.to_le_bytes());
+        self.push_fixed_bytes(&val.to_le_bytes())?;
       }
       SqlType::Uuid => {
         let val = Uuid::parse_str(raw.trim()).map_err(|_| Error::InvalidText("invalid uuid"))?;
-        self.push_fixed_bytes(val.as_bytes());
+        self.push_fixed_bytes(val.as_bytes())?;
       }
       SqlType::Date => {
         let day =
           parse_date_day(raw.trim()).ok_or(Error::InvalidText("invalid date array element"))?;
-        self.push_fixed_bytes(&day.to_le_bytes());
+        self.push_fixed_bytes(&day.to_le_bytes())?;
       }
       SqlType::Time => {
         let micro =
           parse_time_micro(raw.trim()).ok_or(Error::InvalidText("invalid time array element"))?;
-        self.push_fixed_bytes(&micro.to_le_bytes());
+        self.push_fixed_bytes(&micro.to_le_bytes())?;
       }
       SqlType::TimeTz => {
         let (micro, offset) =
@@ -448,13 +479,13 @@ impl SqlArrayBuilder {
         let mut tmp = [0_u8; 12];
         tmp[..8].copy_from_slice(&micro.to_le_bytes());
         tmp[8..].copy_from_slice(&offset.to_le_bytes());
-        self.push_fixed_bytes(&tmp);
+        self.push_fixed_bytes(&tmp)?;
       }
       SqlType::Timestamp | SqlType::TimestampTz => {
         let micro = parse_timestamp_micro(raw.trim())
           .and_then(|value| Timestamp::from_microsecond(value).ok())
           .ok_or(Error::InvalidText("invalid timestamp array element"))?;
-        self.push_fixed_bytes(&micro.as_microsecond().to_le_bytes());
+        self.push_fixed_bytes(&micro.as_microsecond().to_le_bytes())?;
       }
       SqlType::Interval => {
         let interval =
@@ -463,7 +494,7 @@ impl SqlArrayBuilder {
         tmp[..4].copy_from_slice(&interval.month.to_le_bytes());
         tmp[4..8].copy_from_slice(&interval.day.to_le_bytes());
         tmp[8..].copy_from_slice(&interval.micro.to_le_bytes());
-        self.push_fixed_bytes(&tmp);
+        self.push_fixed_bytes(&tmp)?;
       }
       SqlType::Vector => {
         let val_li = super::temporal::parse_vector(raw.trim())
@@ -564,12 +595,4 @@ impl SqlArrayBuilder {
 #[inline]
 const fn is_text_like(ty: SqlType) -> bool {
   super::elem::is_text_like_elem(ty)
-}
-
-/// Validates a binary JSONB element and falls back to encoding valid JSON text.
-fn normalize_jsonb(raw: &[u8]) -> Result<Vec<u8>, Error> {
-  if JsonbRef::from_bytes(raw).is_some() {
-    return Ok(raw.to_vec());
-  }
-  Ok(JsonbDoc::from_json_bytes(raw)?.into_bytes().to_vec())
 }

@@ -27,13 +27,13 @@ pub(crate) fn put_numeric(out: &mut Vec<u8>, value: &SqlDecimal) -> Result<()> {
     SqlDecimal::NaN => put_special(out, 1)?,
     SqlDecimal::Infinity => put_special(out, 2)?,
     SqlDecimal::NegInfinity => put_special(out, 3)?,
-    SqlDecimal::Small { coef, scale } => {
-      let scale = i32::from(*scale);
+    SqlDecimal::Small(small) => {
+      let scale = i32::from(small.scale());
       if !(-SCALE_MAX..=SCALE_MAX).contains(&scale) {
         return Err(Error::Value("decimal scale exceeds the Fory range"));
       }
       put_var_i32(out, scale);
-      put_i128_unscaled(out, coef.get())?;
+      put_i128_unscaled(out, small.coef())?;
     }
     SqlDecimal::Big(decimal) => {
       let (unscaled, scale) = decimal.as_bigint_and_exponent();

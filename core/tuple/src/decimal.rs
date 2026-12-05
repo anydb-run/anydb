@@ -356,7 +356,7 @@ pub fn encode_numeric_key(value: &SqlDecimal) -> Vec<u8> {
     return out;
   }
   let (coef, scale) = match value {
-    SqlDecimal::Small { coef, scale } => (coef.get(), *scale),
+    SqlDecimal::Small(small) => (small.coef(), small.scale()),
     SqlDecimal::Big(decimal) => {
       let (coef, exp) = decimal.normalized().as_bigint_and_exponent();
       let coef_text = coef.to_string();
