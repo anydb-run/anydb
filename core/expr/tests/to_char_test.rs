@@ -117,7 +117,7 @@ fn null_argument_stays_null() {
 }
 
 #[test]
-fn roman_template_renders_without_digit_slots() {
+fn roman_template_renders_without_digit_slot() {
   let case_li = [
     (ExprNode::Int4(4), "RN", "IV"),
     (ExprNode::Int4(4), "rn", "iv"),

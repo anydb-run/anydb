@@ -50,27 +50,33 @@ struct RegexSlot {
 pub struct RegexStore {
   entry_li: HashMap<String, SmallVec<[RegexSlot; 2]>>,
   cap: usize,
+  /// Total compiled `(pattern, mask)` slots across every pattern.
+  slot_cnt: usize,
   clock: u64,
 }
 
 impl Default for RegexStore {
   fn default() -> Self {
-    Self {
-      entry_li: HashMap::default(),
-      cap: DEFAULT_REGEX_CAP,
-      clock: 0,
-    }
+    Self::with_capacity(DEFAULT_REGEX_CAP)
   }
 }
 
 impl RegexStore {
-  /// Builds a cache bounded to `cap` entries.
-  pub(crate) fn with_capacity(cap: usize) -> Self {
+  /// Builds a cache bounded to `cap` compiled slots.
+  pub fn with_capacity(cap: usize) -> Self {
     Self {
       entry_li: HashMap::default(),
       cap: cap.max(1),
+      slot_cnt: 0,
       clock: 0,
     }
+  }
+
+  /// Current number of compiled `(pattern, mask)` slots; never above the
+  /// configured capacity.
+  #[inline]
+  pub fn slot_cnt(&self) -> usize {
+    self.slot_cnt
   }
 
   /// Touches one entry, returning it with a fresh use stamp.
@@ -86,8 +92,8 @@ impl RegexStore {
     Some(&slot.entry.compiled)
   }
 
-  /// Inserts one compiled expression, evicting a sampled oldest entry when the
-  /// cache is full, and returns the stored reference.
+  /// Inserts one compiled expression, evicting sampled oldest slots until the
+  /// new `(pattern, mask)` pair fits, and returns the stored reference.
   fn insert(
     &mut self,
     pattern: &str,
@@ -100,11 +106,21 @@ impl RegexStore {
     }
     self.clock += 1;
     let now = self.clock;
-    if self.entry_li.len() >= self.cap && !self.entry_li.contains_key(pattern) {
-      self.evict_one();
+    // A repeat of an existing mask only refreshes its stamp; it must not count
+    // as a new slot or trigger eviction.
+    let existing = self
+      .entry_li
+      .get(pattern)
+      .and_then(|slot_li| slot_li.iter().position(|slot| slot.mask == mask));
+    if existing.is_none() {
+      while self.slot_cnt >= self.cap {
+        if !self.evict_one() {
+          break;
+        }
+      }
     }
     let slot_li = self.entry_li.entry(pattern.to_owned()).or_default();
-    let index = match slot_li.iter().position(|slot| slot.mask == mask) {
+    let index = match existing {
       Some(index) => index,
       None => {
         slot_li.push(RegexSlot {
@@ -114,6 +130,7 @@ impl RegexStore {
             last: now,
           },
         });
+        self.slot_cnt += 1;
         slot_li.len() - 1
       }
     };
@@ -122,27 +139,33 @@ impl RegexStore {
     &slot.entry.compiled
   }
 
-  /// Evicts one of the least recently used sampled entries.
-  fn evict_one(&mut self) {
-    let mut victim: Option<(String, usize, u64)> = None;
+  /// Evicts one of the least recently used sampled slots, reporting whether a
+  /// slot was removed.
+  fn evict_one(&mut self) -> bool {
+    let mut victim: Option<(&str, usize, u64)> = None;
     for (key, slot_li) in self.entry_li.iter().take(REGEX_EVICT_SAMPLE) {
       for (index, slot) in slot_li.iter().enumerate() {
         if victim
           .as_ref()
           .is_none_or(|(_, _, last)| slot.entry.last < *last)
         {
-          victim = Some((key.clone(), index, slot.entry.last));
+          victim = Some((key, index, slot.entry.last));
         }
       }
     }
-    if let Some((key, index, _)) = victim
-      && let Some(slot_li) = self.entry_li.get_mut(&key)
-    {
-      slot_li.remove(index);
-      if slot_li.is_empty() {
-        self.entry_li.remove(&key);
-      }
+    let Some((key, index, _)) = victim else {
+      return false;
+    };
+    let key = key.to_owned();
+    let Some(slot_li) = self.entry_li.get_mut(&key) else {
+      return false;
+    };
+    slot_li.remove(index);
+    if slot_li.is_empty() {
+      self.entry_li.remove(&key);
     }
+    self.slot_cnt -= 1;
+    true
   }
 }
 

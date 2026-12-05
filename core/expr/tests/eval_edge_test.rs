@@ -107,7 +107,7 @@ fn array_append_adopts_packed_element_value() -> Result<(), Error> {
 }
 
 #[test]
-fn division_checks_operand_types_before_zero_policy() {
+fn division_checks_operand_type_before_zero_policy() {
   let text_zero = [
     ExprNode::Text("abc"),
     ExprNode::Int4(0),

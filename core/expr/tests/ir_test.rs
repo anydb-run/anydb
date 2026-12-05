@@ -40,12 +40,12 @@ fn const_ir_lives_in_read_only_memory_and_folds() {
 const ARG_LI: &[ExprId] = &[ExprId(0), ExprId(2)];
 
 #[test]
-fn argument_slice_is_indirected_by_id() {
+fn argument_slice_is_indirected_by_range() {
   let ir = ExprIr::new(NODE_LI, ARG_LI);
-  assert_eq!(ir.arg(0), Some(ExprId(0)));
-  assert_eq!(ir.arg(1), Some(ExprId(2)));
-  assert_eq!(ir.arg(2), None);
+  assert_eq!(ir.arg_slice(0..1), Some(&ARG_LI[..1]));
+  assert_eq!(ir.arg_slice(1..2), Some(&ARG_LI[1..]));
   assert_eq!(ir.arg_slice(0..2), Some(ARG_LI));
+  assert_eq!(ir.arg_slice(2..3), None);
 }
 
 #[test]
