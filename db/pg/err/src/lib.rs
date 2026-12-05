@@ -5,8 +5,8 @@
 //!
 //! - [`PgDiag`] is the PostgreSQL wire diagnostic, aliased onto the shared
 //!   [`anydb_base::SqlDiag`] carrier.
-//! - [`OidMap`] holds the `pg_type` OID table and forwards array-element
-//!   lookups to [`anydb_base::SqlType`].
+//! - [`OidMap`] owns the `pg_type` OID table, so no shared crate carries a
+//!   PostgreSQL wire number.
 //! - [`PgErr`] builds PostgreSQL's canonical error messages.
 //! - The generated SQLSTATE catalogue exposes `SQLSTATE_*` constants plus
 //!   [`lookup_sqlstate`], [`lookup_condition`] and [`lookup_errmsg_sqlstate`].

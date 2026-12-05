@@ -1,6 +1,6 @@
 //! Numeric `to_char` templates.
 
-use anydb_base::{Datum, PgNumeric};
+use anydb_base::{Datum, SqlDecimal};
 use itoa::Buffer as ItoaBuffer;
 
 use super::time::ordinal_suffix;
@@ -144,7 +144,7 @@ pub(crate) fn num_token_li(fmt: &str) -> Vec<NumToken> {
 }
 
 /// Renders one PostgreSQL numeric template.
-pub(crate) fn render_numeric_value(value: &PgNumeric, fmt: &str) -> String {
+pub(crate) fn render_numeric_value(value: &SqlDecimal, fmt: &str) -> String {
   if value.is_nan() {
     return String::from("NaN");
   }
@@ -186,7 +186,7 @@ pub(crate) fn render_numeric_value(value: &PgNumeric, fmt: &str) -> String {
   });
   // An inline integer needs no `BigDecimal` conversion: format its magnitude
   // straight from the compact coefficient.
-  let (negative, plain) = if let PgNumeric::Small { coef, scale: 0 } = value {
+  let (negative, plain) = if let SqlDecimal::Small { coef, scale: 0 } = value {
     let raw = coef.get();
     let mut buf = ItoaBuffer::new();
     (raw < 0, buf.format(raw.unsigned_abs()).to_owned())

@@ -1,4 +1,4 @@
-fn parse_copy_interval(text: &str) -> Result<anydb_base::PgInterval> {
+fn parse_copy_interval(text: &str) -> Result<anydb_base::SqlInterval> {
   let mut token_iter = text.split_ascii_whitespace();
   let mut month = 0_i32;
   let mut day = 0_i32;
@@ -40,7 +40,7 @@ fn parse_copy_interval(text: &str) -> Result<anydb_base::PgInterval> {
   if !saw_token {
     return Err(Error::Invalid("COPY interval value is empty"));
   }
-  Ok(anydb_base::PgInterval { month, day, micro })
+  Ok(anydb_base::SqlInterval { month, day, micro })
 }
 
 /// Parses a PostgreSQL `date` literal into days from the Unix epoch.

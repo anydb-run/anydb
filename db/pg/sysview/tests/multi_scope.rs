@@ -29,8 +29,8 @@ impl DatumExt for OwnedDatum {
 }
 
 fn __numeric(value: &str) -> OwnedDatum {
-  use anydb_base::PgNumeric;
-  OwnedDatum::Numeric(PgNumeric::finite(value.parse().expect("numeric")))
+  use anydb_base::SqlDecimal;
+  OwnedDatum::Numeric(SqlDecimal::finite(value.parse().expect("numeric")))
 }
 
 fn hip(text: &str) -> LocalHipStr<'static> {

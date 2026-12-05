@@ -3,7 +3,7 @@
 use core::str::FromStr;
 use std::borrow::Cow;
 
-use anydb_base::{Datum, PgInterval};
+use anydb_base::{Datum, SqlInterval};
 use jiff::{
   Span, Timestamp,
   civil::{Date as CivilDate, DateTime as CivilDateTime, Time as CivilTime},
@@ -35,7 +35,7 @@ pub(crate) fn temporal_arithmetic(
         .ok_or_else(|| Error::NumericOutOfRange("date"))?;
       Datum::Int4(day_cnt)
     }
-    (Datum::Time(left), Datum::Time(right)) if sub => Datum::Interval(PgInterval {
+    (Datum::Time(left), Datum::Time(right)) if sub => Datum::Interval(SqlInterval {
       month: 0,
       day: 0,
       micro: left
@@ -86,7 +86,7 @@ pub(crate) fn temporal_arithmetic(
 }
 
 /// Shifts a `time` value by an interval, wrapping inside one day.
-pub(crate) fn time_shift(micro_us: i64, interval: &PgInterval, sign: i128) -> Result<i64> {
+pub(crate) fn time_shift(micro_us: i64, interval: &SqlInterval, sign: i128) -> Result<i64> {
   let delta = i128::from(interval.micro) + i128::from(interval.day) * i128::from(MICROS_PER_DAY);
   let total = i128::from(micro_us) + sign * delta;
   i64::try_from(total.rem_euclid(i128::from(MICROS_PER_DAY)))
@@ -101,7 +101,7 @@ pub(crate) fn narrow_day(value: i128) -> Result<i32> {
 /// Adds or subtracts a calendar interval in UTC.
 pub(crate) fn interval_shift(
   stamp: Timestamp,
-  interval: &PgInterval,
+  interval: &SqlInterval,
   sign: i128,
 ) -> Result<Timestamp> {
   let span = Span::new()

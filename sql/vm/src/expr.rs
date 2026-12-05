@@ -1,6 +1,6 @@
 use core::cmp::Ordering;
 
-use anydb_base::{OwnedDatum, PgNumeric};
+use anydb_base::{OwnedDatum, SqlDecimal};
 use anydb_sql_dialect::{DivByZeroMode, OverflowMode, SqlDialect};
 use hipstr::LocalHipStr;
 
@@ -368,18 +368,18 @@ fn unsigned_datum(width: u8, value: u128, saturate: bool) -> Result<OwnedDatum> 
   })
 }
 
-fn numeric_of(value: &OwnedDatum) -> Option<PgNumeric> {
+fn numeric_of(value: &OwnedDatum) -> Option<SqlDecimal> {
   match value {
-    OwnedDatum::Int1(v) => Some(PgNumeric::from(i128::from(*v))),
-    OwnedDatum::Int2(v) => Some(PgNumeric::from(i128::from(*v))),
-    OwnedDatum::Int4(v) => Some(PgNumeric::from(i128::from(*v))),
-    OwnedDatum::Int8(v) => Some(PgNumeric::from(i128::from(*v))),
-    OwnedDatum::Int128(v) => Some(PgNumeric::from(*v)),
-    OwnedDatum::Uint1(v) => Some(PgNumeric::from(u128::from(*v))),
-    OwnedDatum::Uint2(v) => Some(PgNumeric::from(u128::from(*v))),
-    OwnedDatum::Uint4(v) => Some(PgNumeric::from(u128::from(*v))),
-    OwnedDatum::Uint8(v) => Some(PgNumeric::from(u128::from(*v))),
-    OwnedDatum::Uint128(v) => Some(PgNumeric::from(*v)),
+    OwnedDatum::Int1(v) => Some(SqlDecimal::from(i128::from(*v))),
+    OwnedDatum::Int2(v) => Some(SqlDecimal::from(i128::from(*v))),
+    OwnedDatum::Int4(v) => Some(SqlDecimal::from(i128::from(*v))),
+    OwnedDatum::Int8(v) => Some(SqlDecimal::from(i128::from(*v))),
+    OwnedDatum::Int128(v) => Some(SqlDecimal::from(*v)),
+    OwnedDatum::Uint1(v) => Some(SqlDecimal::from(u128::from(*v))),
+    OwnedDatum::Uint2(v) => Some(SqlDecimal::from(u128::from(*v))),
+    OwnedDatum::Uint4(v) => Some(SqlDecimal::from(u128::from(*v))),
+    OwnedDatum::Uint8(v) => Some(SqlDecimal::from(u128::from(*v))),
+    OwnedDatum::Uint128(v) => Some(SqlDecimal::from(*v)),
     OwnedDatum::Numeric(v) => Some(v.clone()),
     _ => None,
   }

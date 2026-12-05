@@ -15,7 +15,10 @@ pub const MAX_JSON_DEPTH: usize = 64;
 /// Rejects truncated payloads, trailing bytes, non-monotonic offsets, unknown
 /// tags, malformed scalar payloads, unsorted or duplicate object keys and
 /// nesting deeper than [`MAX_JSON_DEPTH`].
-pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<()> {
+///
+/// Returns the subtree nesting depth: `1` for a container without nested
+/// containers, plus one per nested level.
+pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<usize> {
   if depth > MAX_JSON_DEPTH {
     return None;
   }
@@ -34,7 +37,7 @@ pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<()> {
   }
   if jentry_cnt == 0 {
     // An empty array or object is exactly the four-byte header.
-    return (container.len() == 4).then_some(());
+    return (container.len() == 4).then_some(1);
   }
   let payload = container.get(table_end..)?;
   let mut prev_end = 0_usize;
@@ -80,11 +83,14 @@ pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<()> {
         }
       }
       TAG_CONTAINER => {}
-      _ => {
-        if data.is_empty() || from_utf8(data).is_err() {
+      super::TAG_NUMBER => {
+        // A number payload must be a complete RFC 8259 number token; clients
+        // can otherwise smuggle `1 2`, `+1` or `01` past validation.
+        if !is_json_number(data) {
           return None;
         }
       }
+      _ => return None,
     }
     prev_end = end;
   }
@@ -92,6 +98,7 @@ pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<()> {
   if table_end.checked_add(prev_end)? != container.len() {
     return None;
   }
+  let mut child_depth = 0_usize;
   for idx in 0..jentry_cnt {
     let entry = read_jentry(container, idx)?;
     if entry >> super::TAG_SHIFT != TAG_CONTAINER {
@@ -104,7 +111,51 @@ pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<()> {
       (read_jentry(container, idx - 1)? & OFF_MASK) as usize
     };
     let nested = payload.get(start..end)?;
-    validate_container(nested, depth + 1)?;
+    child_depth = child_depth.max(validate_container(nested, depth + 1)?);
   }
-  Some(())
+  // One level for this container plus the deepest nested subtree. A scalar
+  // wrapper has no nested level and therefore reports `1`.
+  Some(child_depth + 1)
+}
+
+/// Whether `raw` is one complete JSON number token.
+fn is_json_number(raw: &[u8]) -> bool {
+  let mut idx = 0_usize;
+  if raw.first() == Some(&b'-') {
+    idx = 1;
+  }
+  match raw.get(idx) {
+    Some(b'0') => idx += 1,
+    Some(b'1'..=b'9') => {
+      idx += 1;
+      while raw.get(idx).is_some_and(u8::is_ascii_digit) {
+        idx += 1;
+      }
+    }
+    _ => return false,
+  }
+  if raw.get(idx) == Some(&b'.') {
+    idx += 1;
+    let frac_start = idx;
+    while raw.get(idx).is_some_and(u8::is_ascii_digit) {
+      idx += 1;
+    }
+    if idx == frac_start {
+      return false;
+    }
+  }
+  if matches!(raw.get(idx), Some(b'e' | b'E')) {
+    idx += 1;
+    if matches!(raw.get(idx), Some(b'+' | b'-')) {
+      idx += 1;
+    }
+    let exp_start = idx;
+    while raw.get(idx).is_some_and(u8::is_ascii_digit) {
+      idx += 1;
+    }
+    if idx == exp_start {
+      return false;
+    }
+  }
+  idx == raw.len()
 }

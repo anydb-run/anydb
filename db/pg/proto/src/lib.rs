@@ -52,7 +52,7 @@ pub use limit::{
 };
 pub use oid::{
   DynamicOidMap, FormatCode, array_oid, element_oid, extension_array_element, extension_type,
-  is_array_oid, type_len,
+  is_array_oid, type_from_oid, type_len, type_oid,
 };
 pub use repl::{
   COLUMN_FLAG_PART_OF_KEY, OldTuple, PG_EPOCH_UNIX_MICRO, PgLsn, PgOutputColumn, PgOutputMsg,

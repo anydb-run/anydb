@@ -1,9 +1,9 @@
-//! Decimal comparison fallback for numbers outside the `PgNumeric` range.
+//! Decimal comparison fallback for numbers outside the `SqlDecimal` range.
 
 use core::cmp::Ordering;
 
 /// Canonical decimal comparison used when a number exponent is too large for
-/// [`PgNumeric`].
+/// [`SqlDecimal`].
 pub(super) fn cmp_decimal_text(left: &[u8], right: &[u8]) -> Ordering {
   match (DecKey::parse(left), DecKey::parse(right)) {
     (Some(left), Some(right)) => left.cmp(&right),
@@ -75,7 +75,8 @@ impl DecKey {
         exp = -exp;
       }
     }
-    if digit.is_empty() {
+    // A trailing sign, unit or fraction means the token is not one number.
+    if digit.is_empty() || idx != raw.len() {
       return None;
     }
     let leading = digit.iter().position(|&d| d != 0).unwrap_or(digit.len());
@@ -119,9 +120,11 @@ impl Ord for DecKey {
           Ordering::Equal
         }
       };
+      // The longer mantissa has extra digits past the common prefix; a zero
+      // tail keeps both magnitudes equal.
       match self.digit.len().cmp(&other.digit.len()) {
-        Ordering::Less => tail(&self.digit[common..]).reverse(),
-        Ordering::Greater => tail(&other.digit[common..]),
+        Ordering::Less => tail(&other.digit[common..]).reverse(),
+        Ordering::Greater => tail(&self.digit[common..]),
         Ordering::Equal => Ordering::Equal,
       }
     });

@@ -39,6 +39,7 @@ use anydb_partition::{
   PartitionStrategy, SchemeCfg,
 };
 use anydb_pg_binder::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest, RlsRow};
+use anydb_pg_err::OidMap;
 use anydb_pg_server::notify::Notification;
 use anydb_plpgsql::{
   CallCfg, CallResult, CompiledFunction, NoticeLevel, Record, RetKind, compile_do_block, invoke,
@@ -209,11 +210,11 @@ impl FuncSigKey {
 pub(crate) fn type_pg_oid(ty: SqlType, elem: Option<SqlType>) -> u32 {
   if ty == SqlType::AnyArray {
     elem
-      .and_then(|e| e.array_oid())
-      .unwrap_or_else(|| ty.oid())
+      .and_then(OidMap::array_oid)
+      .unwrap_or_else(|| OidMap::oid(ty))
       .0
   } else {
-    ty.oid().0
+    OidMap::oid(ty).0
   }
 }
 

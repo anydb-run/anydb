@@ -36,6 +36,43 @@ fn variable_width_column_is_rejected() {
 }
 
 #[test]
+fn fixed_width_without_codec_is_rejected() {
+  for kind in [
+    SqlType::Year,
+    SqlType::Set64,
+    SqlType::BinaryFloat,
+    SqlType::BinaryDouble,
+  ] {
+    assert!(BatchChunk::new(&[kind]).is_err(), "{kind:?}");
+  }
+}
+
+#[test]
+fn rejected_row_leaves_every_column_unchanged() {
+  let mut chunk = BatchChunk::new(&[SqlType::Int4, SqlType::Int8]).unwrap();
+  assert!(chunk.push_row(&[Datum::Int4(1), Datum::Text("x")]).is_err());
+  assert_eq!(chunk.row_len(), 0);
+  assert_eq!(chunk.column(0).unwrap().row_len(), 0);
+  assert_eq!(chunk.column(1).unwrap().row_len(), 0);
+}
+
+#[test]
+fn date_and_time_round_trip() {
+  let date = Datum::Date(-12_345);
+  let time = Datum::Time(45_296_123_456);
+  let mut chunk = BatchChunk::new(&[SqlType::Date, SqlType::Time]).unwrap();
+  chunk.push_row(&[date, time]).unwrap();
+  chunk.push_row(&[Datum::Null, Datum::Time(0)]).unwrap();
+
+  assert_eq!(chunk.column(0).unwrap().width(), 4);
+  assert_eq!(chunk.column(1).unwrap().width(), 8);
+  assert_eq!(chunk.get(0, 0).unwrap(), date);
+  assert_eq!(chunk.get(0, 1).unwrap(), time);
+  assert_eq!(chunk.get(1, 0).unwrap(), Datum::Null);
+  assert_eq!(chunk.get(1, 1).unwrap(), Datum::Time(0));
+}
+
+#[test]
 fn mask_selection_skips_inactive_row() {
   let mut chunk = BatchChunk::new(&[SqlType::Int4]).unwrap();
   for value in 0..4 {
@@ -66,7 +103,7 @@ fn roaring_selection_handles_sparse_row() {
 }
 
 #[test]
-fn selection_count_and_iter_ignore_rows_past_row_len() {
+fn selection_count_and_iter_ignore_row_past_row_len() {
   let mask = SelVec::from_mask(vec![0b1011]);
   assert_eq!(mask.count(0), 0);
   assert_eq!(mask.count(2), 2);

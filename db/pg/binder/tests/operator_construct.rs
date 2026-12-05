@@ -73,7 +73,6 @@ fn array_constructor_reports_concrete_element_type() -> Result<(), Error> {
     let plan = bind(sql)?;
     let out = plan.output_li().first().expect("one output column");
     assert_eq!(out.sql_type, want, "{sql}");
-    assert_eq!(out.sql_type.oid(), want.oid(), "{sql}");
   }
   Ok(())
 }

@@ -3,7 +3,7 @@
 //! Integer text is written with [`itoa`], float text with [`zmij`], and every
 //! scalar writes straight into the caller's buffer. Scalars are split into
 //! `temporal`, `numeric` and `net` submodules, while `array` owns the flat
-//! `PgArray` text and binary codecs.
+//! `SqlArray` text and binary codecs.
 
 mod array;
 mod net;
@@ -19,8 +19,8 @@ use core::{
 use std::net::IpAddr;
 
 use anydb_base::{
-  Datum, JsonbDoc, JsonbRef, MAX_SMALL_SCALE, OwnedDatum, PG_EPOCH_UNIX_DAY, PgArray,
-  PgArrayBuilder, PgArrayRef, PgInterval, PgNumeric, SqlType, write_date, write_time,
+  Datum, JsonbDoc, JsonbRef, MAX_SMALL_SCALE, OwnedDatum, PG_EPOCH_UNIX_DAY, SqlArray,
+  SqlArrayBuilder, SqlArrayRef, SqlDecimal, SqlInterval, SqlType, write_date, write_time,
   write_time_tz,
 };
 use anydb_int::{
@@ -331,11 +331,11 @@ pub fn datum_matches(sql_type: SqlType, actual: SqlType) -> bool {
 /// `bit`/`varbit` uses the text buffer.
 #[derive(Debug, Default)]
 pub struct DecodeBuf {
-  numeric: Option<PgNumeric>,
+  numeric: Option<SqlDecimal>,
   bytea: Vec<u8>,
   vector: Vec<f32>,
   text: String,
-  array: Option<PgArray>,
+  array: Option<SqlArray>,
   jsonb: Option<JsonbDoc>,
 }
 
@@ -427,7 +427,7 @@ impl DecodeBuf {
       SqlType::Numeric => {
         let value = raw_str(raw)?
           .trim_ascii()
-          .parse::<PgNumeric>()
+          .parse::<SqlDecimal>()
           .map_err(|_| ProtoError::BadValue("numeric"))?;
         self.numeric = Some(value);
         match self.numeric.as_ref() {
@@ -516,7 +516,7 @@ impl DecodeBuf {
         let day = r.i32()?;
         let month = r.i32()?;
         r.finish()?;
-        Ok(Datum::Interval(PgInterval { month, day, micro }))
+        Ok(Datum::Interval(SqlInterval { month, day, micro }))
       }
       SqlType::Vector => {
         let value_li = decode_vector(raw, &mut self.vector)?;

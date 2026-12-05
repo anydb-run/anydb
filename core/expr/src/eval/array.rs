@@ -1,6 +1,6 @@
-//! Built-in array operators backed by zero-copy [`PgArrayRef`].
+//! Built-in array operators backed by zero-copy [`SqlArrayRef`].
 
-use anydb_base::{Datum, OwnedDatum, PgArray, PgArrayBuilder, PgArrayRef, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlArray, SqlArrayBuilder, SqlArrayRef, SqlType};
 
 use super::{
   EvalCtx,
@@ -80,11 +80,11 @@ pub(crate) fn call<'a>(
       );
       let old_len = arr.map_or(0, |arr| arr.len());
       let has_null = arr.is_some_and(|arr| arr.has_null()) || value.is_null();
-      let mut builder = PgArrayBuilder::with_capacity(elem_ty, old_len + 1, has_null, 0)?;
+      let mut builder = SqlArrayBuilder::with_capacity(elem_ty, old_len + 1, has_null, 0)?;
       if let Some(arr) = arr {
         for idx in 0..arr.len() {
           if arr.is_null(idx) {
-            builder.push_null();
+            builder.push_null()?;
             continue;
           }
           let item = arr
@@ -94,7 +94,7 @@ pub(crate) fn call<'a>(
         }
       }
       if value.is_null() {
-        builder.push_null();
+        builder.push_null()?;
       } else {
         builder.push_datum(value)?;
       }
@@ -163,7 +163,7 @@ pub(crate) fn call<'a>(
         .iter()
         .find_map(|datum| datum.sql_type())
         .unwrap_or(SqlType::Text);
-      let built = PgArray::from_datum_slice(elem_ty, arg_li)
+      let built = SqlArray::from_datum_slice(elem_ty, arg_li)
         .map_err(|_| Error::InvalidArgument("unsupported array element value"))?;
       let stored = ctx
         .alloc_array(built.as_bytes())
@@ -345,7 +345,7 @@ fn build_array<'a>(
   elem_ty: SqlType,
   item_li: &[OwnedDatum],
 ) -> Result<Datum<'a>> {
-  let built = PgArray::from_owned_slice(elem_ty, item_li)
+  let built = SqlArray::from_owned_slice(elem_ty, item_li)
     .map_err(|_| Error::InvalidArgument("unsupported array element value"))?;
   let stored = ctx
     .alloc_array(built.as_bytes())
@@ -354,7 +354,7 @@ fn build_array<'a>(
 }
 
 /// Rejects a multidimensional array where only a flat sequence is defined.
-fn ensure_1d(arr: PgArrayRef<'_>) -> Result<()> {
+fn ensure_1d(arr: SqlArrayRef<'_>) -> Result<()> {
   if arr.ndim() > 1 {
     return Err(Error::InvalidArgument(
       "multidimensional arrays are not supported",
@@ -363,7 +363,7 @@ fn ensure_1d(arr: PgArrayRef<'_>) -> Result<()> {
   Ok(())
 }
 
-fn as_array(datum: Datum<'_>) -> Result<PgArrayRef<'_>> {
+fn as_array(datum: Datum<'_>) -> Result<SqlArrayRef<'_>> {
   match datum {
     Datum::Array(arr) => Ok(arr),
     other => Err(Error::TypeMismatch {

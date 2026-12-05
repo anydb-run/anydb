@@ -1,6 +1,6 @@
 //! TiKV `MyDecimal` wire vectors and PostgreSQL `numeric` key ordering.
 
-use anydb_base::PgNumeric;
+use anydb_base::SqlDecimal;
 use anydb_tuple::{DecimalRef, decode_decimal, decode_numeric, encode_decimal, encode_numeric_key};
 
 type TestResult = Result<(), anydb_tuple::Error>;
@@ -37,12 +37,12 @@ fn my_decimal_negative_word_sign_extend() -> TestResult {
   ] {
     let mut raw = Vec::new();
     encode_decimal(text.as_bytes(), &mut raw)?;
-    let expected: PgNumeric = text.parse().unwrap();
+    let expected: SqlDecimal = text.parse().unwrap();
     assert_eq!(decode_numeric(&raw)?, expected, "{text}");
     let decimal = DecimalRef::new(&raw)?;
     assert!(decimal.is_negative());
     let (coef, scale) = decimal.small_coefficient().unwrap();
-    assert_eq!(PgNumeric::small(coef, scale), expected, "{text}");
+    assert_eq!(SqlDecimal::small(coef, scale), expected, "{text}");
   }
   Ok(())
 }
@@ -70,7 +70,7 @@ fn decimal_ref_requires_the_exact_payload() -> TestResult {
 
 #[test]
 fn numeric_key_orders_and_normalizes() {
-  let key = |text: &str| encode_numeric_key(&text.parse::<PgNumeric>().unwrap());
+  let key = |text: &str| encode_numeric_key(&text.parse::<SqlDecimal>().unwrap());
   assert_eq!(key("1.5"), key("1.50"));
   assert_eq!(key("0"), key("-0"));
   assert!(key("-2") < key("-1"));

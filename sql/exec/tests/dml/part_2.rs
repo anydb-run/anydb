@@ -260,12 +260,12 @@ fn copy_csv_handles_multiline_and_doubled_quote() -> TestResult {
 
 #[test]
 fn copy_to_text_escapes_and_formats_datums() {
-  use anydb_base::PgNumeric;
+  use anydb_base::SqlDecimal;
   let row_li = vec![vec![
     int(1),
     OwnedDatum::Null,
     text("a\tb\\c"),
-    OwnedDatum::Numeric(PgNumeric::finite("1.5".parse().expect("decimal"))),
+    OwnedDatum::Numeric(SqlDecimal::finite("1.5".parse().expect("decimal"))),
     OwnedDatum::Bool(true),
   ]];
   let text = copy_to_text(&row_li, '\t');

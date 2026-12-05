@@ -3,6 +3,7 @@
 use std::error;
 
 use anydb::{AnyDbConfig, AnyDbInstance, QueryOutcome};
+use anydb_pg_err::OidMap;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -531,7 +532,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
 
     // Verify pg_advisory_lock reports Void OID on wire metadata.
     let void_out = exec_simple_one(&mut session, "SELECT pg_advisory_lock(555)").await?;
-    assert_eq!(void_out.oid_li, vec![SqlType::Void.oid()]);
+    assert_eq!(void_out.oid_li, vec![OidMap::oid(SqlType::Void)]);
     assert_eq!(void_out.row_li[0][0], None);
     exec_simple_one(&mut session, "SELECT pg_advisory_unlock_all()").await?;
 

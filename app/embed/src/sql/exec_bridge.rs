@@ -36,8 +36,8 @@ use anydb_kv_proto::tipb::{ColumnInfo, Expr};
 use anydb_parser::{CreateObject, Node, Stmt, parse as parse_pg};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
+  OidMap, PgDiag, PgErr, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
@@ -293,7 +293,7 @@ fn sql_outcome_to_plugin(outcome: SqlOutcome, max_rows: u64) -> PluginSqlResult 
   let col_ty_li = outcome
     .column_li
     .iter()
-    .map(|col| SqlType::from_oid(Oid::new(col.type_oid)).unwrap_or(SqlType::Unknown))
+    .map(|col| OidMap::from_oid(Oid::new(col.type_oid)).unwrap_or(SqlType::Unknown))
     .collect();
   let total = u64::try_from(outcome.row_li.len()).unwrap_or(u64::MAX);
   let row_li = outcome
@@ -589,7 +589,7 @@ fn schema_oid_by_name(catalog: &EmbedCatalog, name: &str) -> u32 {
 
 fn pl_return_oid(src: &str, ret: RetKind) -> u32 {
   match ret {
-    RetKind::Void => SqlType::Void.oid().0,
+    RetKind::Void => OidMap::oid(SqlType::Void).0,
     RetKind::Trigger => 2_279,
     RetKind::Record | RetKind::Table => 2_249,
     RetKind::Scalar | RetKind::SetOfScalar => {
@@ -611,7 +611,7 @@ fn pl_return_oid(src: &str, ret: RetKind) -> u32 {
         };
         return type_pg_oid(ty, elem);
       }
-      SqlType::Text.oid().0
+      OidMap::oid(SqlType::Text).0
     }
   }
 }
@@ -733,7 +733,7 @@ fn build_snapshot_source(
       .find(|ext| ext.func_name_li.iter().any(|f| f == &func.name))
       .map_or("public", |ext| ext.schema.as_str());
     let namespace_oid = schema_oid_by_name(catalog, schema_name);
-    let arg_ty_li: Vec<u32> = func.arg_ty_li.iter().map(|t| t.oid().0).collect();
+    let arg_ty_li: Vec<u32> = func.arg_ty_li.iter().map(|t| OidMap::oid(*t).0).collect();
     let volatile = match func.volatility {
       PluginVolatility::Immutable => 'i',
       PluginVolatility::Stable => 's',
@@ -753,7 +753,7 @@ fn build_snapshot_source(
       namespace_oid,
       arg_ty_li,
       arg_name_li: Vec::new(),
-      rettype: func.ret_ty.oid().0,
+      rettype: OidMap::oid(func.ret_ty).0,
       kind: 'f',
       retset: func.returns_set(),
       volatile,
@@ -4515,6 +4515,17 @@ fn collect_expr_col(plan: &PlanRef<'_>, root: ExprId, scan_width: usize, out: &m
 
 pub(crate) fn exec_diag(err: ExecError) -> Box<PgDiag> {
   if let ExecError::Base(base) = &err {
+    // The shared error carries neutral `table` wording; PostgreSQL reports
+    // the relation form with the exact object name.
+    match base {
+      anydb_base::Error::UndefinedTable(name) => {
+        return Box::new(PgErr::relation_does_not_exist(name));
+      }
+      anydb_base::Error::DuplicateTable(name) => {
+        return Box::new(PgErr::relation_already_exists(name));
+      }
+      _ => {}
+    }
     let diag = PgDialect::map_error(base);
     return pg_error(diag.code, diag.message);
   }

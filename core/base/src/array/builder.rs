@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use super::{
-  FLAG_FIXED, FLAG_HAS_DIM, FLAG_HAS_NULL, HEADER_LEN, MAX_ARRAY_DIM, PgArray,
+  FLAG_FIXED, FLAG_HAS_DIM, FLAG_HAS_NULL, HEADER_LEN, MAX_ARRAY_DIM, SqlArray,
   elem::{encode_fixed_datum, encode_inet_bytes, fixed_elem_width},
   temporal::{
     parse_date_day, parse_interval, parse_time_micro, parse_time_tz, parse_timestamp_micro,
@@ -19,12 +19,12 @@ use crate::{
   datum::Datum,
   error::Error,
   json::{JsonbDoc, JsonbRef},
-  numeric::PgNumeric,
+  numeric::SqlDecimal,
   sql_type::SqlType,
 };
 
-/// Builder constructing a single-allocation flat [`PgArray`].
-pub struct PgArrayBuilder {
+/// Builder constructing a single-allocation flat [`SqlArray`].
+pub struct SqlArrayBuilder {
   elem_ty: SqlType,
   elem_width: usize,
   is_fixed: bool,
@@ -37,7 +37,7 @@ pub struct PgArrayBuilder {
   blob: Vec<u8>,
 }
 
-impl PgArrayBuilder {
+impl SqlArrayBuilder {
   /// Builds an empty zero-dimensional array buffer for `elem_ty`.
   pub(super) fn empty(elem_ty: SqlType) -> Self {
     let elem_width = fixed_elem_width(elem_ty).unwrap_or(0);
@@ -46,7 +46,7 @@ impl PgArrayBuilder {
     buf.push(u8::from(is_fixed) * FLAG_FIXED);
     buf.push(0);
     buf.extend_from_slice(&u16::try_from(elem_width).unwrap_or(0).to_le_bytes());
-    buf.extend_from_slice(&elem_ty.oid().0.to_le_bytes());
+    buf.extend_from_slice(&elem_ty.type_id().to_le_bytes());
     buf.extend_from_slice(&0_u32.to_le_bytes());
     if !is_fixed {
       buf.resize(HEADER_LEN + 4, 0);
@@ -104,7 +104,7 @@ impl PgArrayBuilder {
     let len_u32 =
       u32::try_from(len).map_err(|_| Error::LimitExceeded("array element count overflow"))?;
     buf.extend_from_slice(&width_u16.to_le_bytes());
-    buf.extend_from_slice(&elem_ty.oid().0.to_le_bytes());
+    buf.extend_from_slice(&elem_ty.type_id().to_le_bytes());
     buf.extend_from_slice(&len_u32.to_le_bytes());
     buf.resize(capacity, 0);
     Ok(Self {
@@ -192,7 +192,7 @@ impl PgArrayBuilder {
     let width_u16 = u16::try_from(elem_width)
       .map_err(|_| Error::LimitExceeded("array element width overflow"))?;
     buf.extend_from_slice(&width_u16.to_le_bytes());
-    buf.extend_from_slice(&elem_ty.oid().0.to_le_bytes());
+    buf.extend_from_slice(&elem_ty.type_id().to_le_bytes());
     buf.extend_from_slice(&total_len_u32.to_le_bytes());
     for (&dim_len, &lbound) in dim_li.iter().zip(lbound_li.iter()) {
       buf.extend_from_slice(&dim_len.to_le_bytes());
@@ -223,16 +223,17 @@ impl PgArrayBuilder {
   /// inserting the bitmap region ahead of the payload. That preserves the
   /// existing fixed slots and varlen offset table instead of silently writing a
   /// non-NULL zero value.
-  pub fn push_null(&mut self) {
+  pub fn push_null(&mut self) -> Result<(), Error> {
     if self.count >= self.len {
-      return;
+      return Ok(());
     }
     self.enable_null_map();
     if !self.is_fixed {
-      self.write_next_varlen_offset();
+      self.write_next_varlen_offset()?;
     }
     // Present bits are set only for non-NULL elements, so `NULL` stays zero.
     self.count += 1;
+    Ok(())
   }
 
   /// Inserts a zeroed null bitmap when the builder had none.
@@ -267,26 +268,26 @@ impl PgArrayBuilder {
   }
 
   /// Appends raw varlen element bytes.
-  pub fn push_varlen_bytes(&mut self, raw: &[u8]) {
-    self.push_varlen_with(|blob| blob.extend_from_slice(raw));
+  pub fn push_varlen_bytes(&mut self, raw: &[u8]) -> Result<(), Error> {
+    self.push_varlen_with(|blob| blob.extend_from_slice(raw))
   }
 
   /// Appends one varlen element written directly into the payload blob.
-  fn push_varlen_with(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+  fn push_varlen_with(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> Result<(), Error> {
     if self.count >= self.len || self.is_fixed {
-      return;
+      return Ok(());
     }
     self.mark_present(self.count);
     write(&mut self.blob);
-    self.write_next_varlen_offset();
+    self.write_next_varlen_offset()?;
     self.count += 1;
+    Ok(())
   }
 
   /// Encodes and appends one [`Datum`].
   pub fn push_datum(&mut self, datum: Datum<'_>) -> Result<(), Error> {
     if datum.is_null() {
-      self.push_null();
-      return Ok(());
+      return self.push_null();
     }
     if self.is_fixed {
       let mut stack = [0_u8; 16];
@@ -296,27 +297,27 @@ impl PgArrayBuilder {
     }
     match datum {
       Datum::Text(text) if is_text_like(self.elem_ty) => {
-        self.push_varlen_bytes(text.as_bytes());
+        self.push_varlen_bytes(text.as_bytes())?;
       }
       Datum::Bytea(raw) if self.elem_ty == SqlType::Bytea => {
-        self.push_varlen_bytes(raw);
+        self.push_varlen_bytes(raw)?;
       }
       Datum::Jsonb(raw) if self.elem_ty == SqlType::Jsonb => {
         let normalized = normalize_jsonb(raw)?;
-        self.push_varlen_bytes(&normalized);
+        self.push_varlen_bytes(&normalized)?;
       }
       Datum::Numeric(num) if self.elem_ty == SqlType::Numeric => {
-        self.push_varlen_with(|blob| num.write_text_bytes(blob));
+        self.push_varlen_with(|blob| num.write_text_bytes(blob))?;
       }
       Datum::Inet(net) if matches!(self.elem_ty, SqlType::Inet | SqlType::Cidr) => {
-        self.push_varlen_with(|blob| encode_inet_bytes(net, blob));
+        self.push_varlen_with(|blob| encode_inet_bytes(net, blob))?;
       }
       Datum::Vector(vec) if self.elem_ty == SqlType::Vector => {
         self.push_varlen_with(|blob| {
           for &val in vec {
             blob.extend_from_slice(&val.to_le_bytes());
           }
-        });
+        })?;
       }
       _ => return Err(Error::DatumType),
     }
@@ -324,7 +325,7 @@ impl PgArrayBuilder {
   }
 
   /// Parses and appends one element from its text form.
-  pub fn push_elem_text(&mut self, raw: &str) -> Result<(), Error> {
+  pub(super) fn push_elem_text(&mut self, raw: &str) -> Result<(), Error> {
     match self.elem_ty {
       SqlType::Bool => {
         let trimmed = raw.trim();
@@ -471,41 +472,41 @@ impl PgArrayBuilder {
           for value in val_li {
             blob.extend_from_slice(&value.to_le_bytes());
           }
-        });
+        })?;
       }
       SqlType::Numeric => {
-        let num = raw.trim().parse::<PgNumeric>()?;
-        self.push_varlen_with(|blob| num.write_text_bytes(blob));
+        let num = raw.trim().parse::<SqlDecimal>()?;
+        self.push_varlen_with(|blob| num.write_text_bytes(blob))?;
       }
       SqlType::Inet | SqlType::Cidr => {
         let net: IpNet = raw
           .trim()
           .parse()
           .map_err(|_| Error::InvalidText("invalid inet"))?;
-        self.push_varlen_with(|blob| encode_inet_bytes(net, blob));
+        self.push_varlen_with(|blob| encode_inet_bytes(net, blob))?;
       }
       SqlType::Jsonb => {
         let doc = JsonbDoc::from_json_str(raw)?;
-        self.push_varlen_bytes(doc.as_bytes());
+        self.push_varlen_bytes(doc.as_bytes())?;
       }
       SqlType::Bytea => {
         let trimmed = raw.trim();
         let raw_byte = parse_hex_bytea(trimmed)?;
-        self.push_varlen_bytes(&raw_byte);
+        self.push_varlen_bytes(&raw_byte)?;
       }
-      _ if is_text_like(self.elem_ty) => self.push_varlen_bytes(raw.as_bytes()),
+      _ if is_text_like(self.elem_ty) => self.push_varlen_bytes(raw.as_bytes())?,
       _ => return Err(Error::DatumType),
     }
     Ok(())
   }
 
-  /// Finalizes into an owned [`PgArray`].
+  /// Finalizes into an owned [`SqlArray`].
   ///
   /// # Errors
   ///
   /// Returns [`Error::InvalidParameter`] unless every declared element slot was
   /// written exactly once.
-  pub fn finish(mut self) -> Result<PgArray, Error> {
+  pub fn finish(mut self) -> Result<SqlArray, Error> {
     if self.count != self.len {
       return Err(Error::InvalidParameter("array element count mismatch"));
     }
@@ -515,11 +516,11 @@ impl PgArrayBuilder {
     if !self.is_fixed {
       self.buf.extend_from_slice(&self.blob);
     }
-    PgArray::from_raw_bytes(LocalHipByt::from(self.buf))
+    SqlArray::from_raw_bytes(LocalHipByt::from(self.buf))
       .ok_or(Error::Internal("array builder produced an invalid buffer"))
   }
 
-  pub(super) fn finish_empty(mut self) -> PgArray {
+  pub(super) fn finish_empty(mut self) -> SqlArray {
     self.buf.truncate(HEADER_LEN);
     self.buf[0] &= !FLAG_HAS_NULL & !FLAG_HAS_DIM;
     self.buf[1] = 0;
@@ -527,8 +528,8 @@ impl PgArrayBuilder {
     if !self.is_fixed {
       self.buf.extend_from_slice(&0_u32.to_le_bytes());
     }
-    PgArray::from_raw_bytes(LocalHipByt::from(self.buf))
-      .unwrap_or_else(|| PgArray::empty(self.elem_ty))
+    SqlArray::from_raw_bytes(LocalHipByt::from(self.buf))
+      .unwrap_or_else(|| SqlArray::empty(self.elem_ty))
   }
 
   #[inline]
@@ -550,11 +551,13 @@ impl PgArrayBuilder {
   }
 
   #[inline]
-  fn write_next_varlen_offset(&mut self) {
+  fn write_next_varlen_offset(&mut self) -> Result<(), Error> {
     self.offset_pos += 1;
-    let off = u32::try_from(self.blob.len()).unwrap_or(u32::MAX);
+    let off = u32::try_from(self.blob.len())
+      .map_err(|_| Error::LimitExceeded("array payload exceeds 4 GiB"))?;
     let pos = self.payload_start() + self.offset_pos * 4;
     self.buf[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+    Ok(())
   }
 }
 

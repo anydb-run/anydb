@@ -8,8 +8,9 @@
 use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
-use anydb_base::{Oid, OwnedDatum, PgArray, RoleScope, SchemaId, SqlType, TenantId};
+use anydb_base::{Oid, OwnedDatum, RoleScope, SchemaId, SqlArray, SqlType, TenantId};
 use anydb_catalog::{ConstraintMeta, IndexMeta, TableMeta};
+use anydb_pg_err::OidMap;
 use anydb_pg_gen::{
   ArgMode, FunctionArgMeta, FunctionMeta, format_type, pg_get_constraintdef, pg_get_expr,
   pg_get_function_arguments, pg_get_function_identity_arguments, pg_get_function_result,
@@ -377,7 +378,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         let raw = self.int_arg(arg_li, 0, "pg_size_pretty")?;
         Ok(datum::text(usage::pg_size_pretty(raw)))
       }
-      "pg_blocking_pids" => Ok(OwnedDatum::Array(PgArray::empty(SqlType::Int4))),
+      "pg_blocking_pids" => Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Int4))),
       "pg_cancel_backend" | "pg_terminate_backend" => {
         if nullable(arg_li, 0) {
           return Ok(OwnedDatum::Null);
@@ -400,7 +401,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           );
         Ok(datum::text(name))
       }
-      "aclexplode" => Ok(OwnedDatum::Array(PgArray::empty(SqlType::Text))),
+      "aclexplode" => Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text))),
       "pg_advisory_lock" => self.advisory(arg_li, false, true),
       "pg_try_advisory_lock" => self.advisory(arg_li, false, false),
       "pg_advisory_xact_lock" => self.advisory(arg_li, true, true),
@@ -478,7 +479,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if let Some(item) = self.source.enum_by_oid(self.tenant(), self.db(), oid) {
       return item.name.to_string();
     }
-    match SqlType::from_oid(Oid(oid)) {
+    match OidMap::from_oid(Oid(oid)) {
       Some(sql_type) => format_type(sql_type, typmod),
       None => String::from("???"),
     }
@@ -556,7 +557,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         .map(|arg_oid| FunctionArgMeta {
           mode: ArgMode::In,
           name: None,
-          sql_type: SqlType::from_oid(Oid(*arg_oid)).unwrap_or(SqlType::Unknown),
+          sql_type: OidMap::from_oid(Oid(*arg_oid)).unwrap_or(SqlType::Unknown),
           typmod: -1,
           default_expr: None,
         })
@@ -565,7 +566,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         schema: String::from("pg_catalog"),
         name: String::from(row.name),
         arg_li,
-        return_type: SqlType::from_oid(Oid(row.rettype)).unwrap_or(SqlType::Unknown),
+        return_type: OidMap::from_oid(Oid(row.rettype)).unwrap_or(SqlType::Unknown),
         language: if row.lang == 13 {
           String::from("c")
         } else {
@@ -673,7 +674,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 
   /// Builds the `current_schemas` array of existing schema names.
-  fn current_schema_array(&self, include_implicit: bool) -> Result<PgArray> {
+  fn current_schema_array(&self, include_implicit: bool) -> Result<SqlArray> {
     let mut item_li: Vec<OwnedDatum> = Vec::new();
     let mut push = |name: &str| {
       if item_li
@@ -692,7 +693,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         push(&schema);
       }
     }
-    PgArray::from_owned_slice(SqlType::Name, &item_li).map_err(|_| Error::InvalidArgument {
+    SqlArray::from_owned_slice(SqlType::Name, &item_li).map_err(|_| Error::InvalidArgument {
       function: String::from("current_schemas"),
       reason: "cannot encode schema array",
     })
@@ -1127,8 +1128,8 @@ fn split_qualified(text: &str) -> Option<(Option<String>, String)> {
 }
 
 fn oid_to_sql_type(oid: u32) -> SqlType {
-  SqlType::from_oid(Oid(oid))
-    .or_else(|| SqlType::element_type(Oid(oid)).map(|_| SqlType::AnyArray))
+  OidMap::from_oid(Oid(oid))
+    .or_else(|| OidMap::element_type(Oid(oid)).map(|_| SqlType::AnyArray))
     .unwrap_or(SqlType::Unknown)
 }
 

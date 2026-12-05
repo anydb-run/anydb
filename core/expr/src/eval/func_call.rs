@@ -3,7 +3,7 @@
 //! The match routes by category; each category module owns its semantics.
 //! Strict functions collapse to `NULL` as soon as one argument is `NULL`.
 
-use anydb_base::{Datum, PgInterval};
+use anydb_base::{Datum, SqlInterval};
 use uuid::Uuid;
 
 use super::{
@@ -284,7 +284,7 @@ fn make_interval(arg_li: &[Datum<'_>]) -> Result<Datum<'static>> {
   if !micro.is_finite() || micro < i64::MIN as f64 || micro > i64::MAX as f64 {
     return Err(Error::NumericOutOfRange("interval microsecond"));
   }
-  Ok(Datum::Interval(PgInterval {
+  Ok(Datum::Interval(SqlInterval {
     month,
     day,
     micro: micro as i64,

@@ -3,6 +3,7 @@
 use anydb_base::{ColId, SqlType};
 use anydb_catalog::{ConstraintKind, GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_engine_spi::SessionIdentity;
+use anydb_pg_err::OidMap;
 use anydb_pg_proto::FormatCode;
 use ihash::{HashSet, HashSetExt};
 
@@ -237,7 +238,12 @@ pub(crate) fn try_exec_repl_pub_query(
           Some(oid_raw.clone()),
           Some(replident_raw.clone()),
           Some(col.name.as_str().as_bytes().to_vec()),
-          Some(col.wire_oid().0.to_string().into_bytes()),
+          Some(
+            OidMap::wire_oid(col.pg_type, col.elem_type)
+              .0
+              .to_string()
+              .into_bytes(),
+          ),
           Some(if is_key { b"t".to_vec() } else { b"f".to_vec() }),
         ]);
       }
@@ -287,7 +293,12 @@ pub(crate) fn try_exec_repl_pub_query(
         let mut row = vec![
           Some(col.col_id.get().to_string().into_bytes()),
           Some(col.name.as_str().as_bytes().to_vec()),
-          Some(col.wire_oid().0.to_string().into_bytes()),
+          Some(
+            OidMap::wire_oid(col.pg_type, col.elem_type)
+              .0
+              .to_string()
+              .into_bytes(),
+          ),
           Some(if is_key { b"t".to_vec() } else { b"f".to_vec() }),
         ];
         if include_gen {

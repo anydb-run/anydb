@@ -19,6 +19,16 @@ use crate::{
 pub struct PgErr;
 
 impl PgErr {
+  /// `42P01 relation "<name>" does not exist`.
+  #[must_use]
+  pub fn relation_does_not_exist(name: &str) -> PgDiag {
+    PgDiag::new(
+      SQLSTATE_UNDEFINED_TABLE,
+      format!("relation \"{name}\" does not exist"),
+    )
+    .with_table(name)
+  }
+
   /// `42P07 relation "<name>" already exists`.
   #[must_use]
   pub fn relation_already_exists(name: &str) -> PgDiag {

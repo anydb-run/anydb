@@ -68,12 +68,12 @@ pub enum Error {
   #[error("limit exceeded: {0}")]
   LimitExceeded(&'static str),
 
-  /// Catalog lookup found no such relation.
-  #[error("relation \"{0}\" does not exist")]
+  /// Catalog lookup found no such table.
+  #[error("table \"{0}\" does not exist")]
   UndefinedTable(&'static str),
 
-  /// Catalog creation found an existing relation with the same name.
-  #[error("relation \"{0}\" already exists")]
+  /// Catalog creation found an existing table with the same name.
+  #[error("table \"{0}\" already exists")]
   DuplicateTable(&'static str),
 
   /// Key range bounds do not describe a `[begin, end)` interval.
@@ -186,26 +186,53 @@ impl Error {
   }
 
   /// Protocol-neutral diagnostic carrying the exact wire fields.
+  ///
+  /// Wording avoids any engine-specific noun: PostgreSQL callers that need
+  /// `relation ...` re-render through `db/pg/err::PgErr`.
   pub fn to_diag(&self) -> SqlDiag {
+    let sqlstate = self.sqlstate();
     match self {
-      Self::UndefinedTable(name) => SqlDiag::new(
-        self.sqlstate(),
-        format!("relation \"{name}\" does not exist"),
-      )
-      .with_table(*name),
-      Self::DuplicateTable(name) => SqlDiag::new(
-        self.sqlstate(),
-        format!("relation \"{name}\" already exists"),
-      )
-      .with_table(*name),
-      Self::DivisionByZero => SqlDiag::new(self.sqlstate(), "division by zero"),
-      Self::NumericOutOfRange(ty) => {
-        SqlDiag::new(self.sqlstate(), format!("value out of range for type {ty}"))
-          .with_datatype(*ty)
+      Self::UndefinedTable(name) => {
+        SqlDiag::new(sqlstate, format!("table \"{name}\" does not exist")).with_table(*name)
       }
-      Self::DatumType => SqlDiag::new(self.sqlstate(), "datatype mismatch"),
-      Self::Permission => SqlDiag::new(self.sqlstate(), "permission denied"),
-      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
+      Self::DuplicateTable(name) => {
+        SqlDiag::new(sqlstate, format!("table \"{name}\" already exists")).with_table(*name)
+      }
+      Self::NumericOutOfRange(ty) => {
+        SqlDiag::new(sqlstate, format!("numeric value out of range: {ty}")).with_datatype(*ty)
+      }
+      Self::NumericInvalid(msg) => SqlDiag::new(sqlstate, format!("invalid numeric value: {msg}")),
+      Self::InvalidText(msg) => SqlDiag::new(sqlstate, format!("invalid input syntax: {msg}")),
+      Self::InvalidParameter(msg) => {
+        SqlDiag::new(sqlstate, format!("invalid parameter value: {msg}"))
+      }
+      Self::LimitExceeded(what) => SqlDiag::new(sqlstate, format!("limit exceeded: {what}")),
+      Self::KeyRange(msg) => SqlDiag::new(sqlstate, format!("invalid key range: {msg}")),
+      Self::Scope(msg) => SqlDiag::new(sqlstate, format!("invalid scope: {msg}")),
+      Self::Tso(msg) => SqlDiag::new(sqlstate, format!("invalid tso: {msg}")),
+      Self::Batch(msg) => SqlDiag::new(sqlstate, format!("batch: {msg}")),
+      Self::Protocol(msg) => SqlDiag::new(sqlstate, format!("protocol: {msg}")),
+      Self::Codec(msg) => SqlDiag::new(sqlstate, format!("codec: {msg}")),
+      Self::Catalog(msg) => SqlDiag::new(sqlstate, format!("catalog: {msg}")),
+      Self::Sql(msg) => SqlDiag::new(sqlstate, format!("sql: {msg}")),
+      Self::Internal(msg) => SqlDiag::new(sqlstate, format!("internal error: {msg}")),
+      Self::Unsupported(msg) => SqlDiag::new(sqlstate, format!("feature not supported: {msg}")),
+      Self::Timeout(kind) => SqlDiag::new(sqlstate, kind.message()),
+      Self::Io(err) => SqlDiag::new(sqlstate, err.to_string()),
+      Self::DivisionByZero => SqlDiag::new(sqlstate, "division by zero"),
+      Self::NumericNotFinite => SqlDiag::new(sqlstate, "numeric value is not finite"),
+      Self::Permission => SqlDiag::new(sqlstate, "permission denied"),
+      Self::SysTenant => SqlDiag::new(sqlstate, "system tenant is reserved"),
+      Self::Conflict => SqlDiag::new(sqlstate, "transaction conflict"),
+      Self::DatumType => SqlDiag::new(sqlstate, "datatype mismatch"),
+      Self::Auth => SqlDiag::new(sqlstate, "authentication failed"),
+      Self::Canceled => SqlDiag::new(sqlstate, "operation canceled"),
+      Self::FailedTxn => SqlDiag::new(
+        sqlstate,
+        "current transaction is aborted, commands ignored until end of transaction block",
+      ),
+      Self::Deadlock => SqlDiag::new(sqlstate, "deadlock detected"),
+      Self::ActiveTxn => SqlDiag::new(sqlstate, "cannot run inside a transaction block"),
     }
   }
 }

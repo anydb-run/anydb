@@ -1,6 +1,6 @@
 //! Single-row evaluation: arithmetic, three-valued logic, casts and built-ins.
 
-use anydb_base::{Datum, JsonbDoc, OwnedDatum, PgArray, SqlType};
+use anydb_base::{Datum, JsonbDoc, OwnedDatum, SqlArray, SqlType};
 use anydb_expr::{BinaryOp, Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, eval_row};
 
 #[ctor::ctor(unsafe)]
@@ -720,7 +720,7 @@ fn like_matches_the_whole_text_and_backtracks() {
 
 #[test]
 fn indexed_jsonb_and_packed_array_builtins() {
-  use anydb_base::{JsonbDoc, OwnedDatum, PgArray, PgNumeric, SqlType};
+  use anydb_base::{JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 
   let doc =
     JsonbDoc::from_json_str(r#"{"a": {"b": [10, 20, "ok"]}, "k": "v", "num": 42}"#).unwrap();
@@ -766,12 +766,12 @@ fn indexed_jsonb_and_packed_array_builtins() {
     Datum::Bool(true)
   );
 
-  let arr_a = PgArray::from_owned_slice(
+  let arr_a = SqlArray::from_owned_slice(
     SqlType::Int4,
     &[OwnedDatum::Int4(10), OwnedDatum::Null, OwnedDatum::Int4(30)],
   )
   .unwrap();
-  let arr_b = PgArray::from_i32_slice(&[30, 40]);
+  let arr_b = SqlArray::from_i32_slice(&[30, 40]).unwrap();
   let arr_cols = [Datum::Array(arr_a.as_ref()), Datum::Array(arr_b.as_ref())];
 
   let get_1 = [
@@ -803,7 +803,7 @@ fn indexed_jsonb_and_packed_array_builtins() {
     ExprNode::Column(1),
     call(FuncId::ArrayConcat, &[ExprId(0), ExprId(1)]),
   ];
-  let expected_concat = PgArray::from_owned_slice(
+  let expected_concat = SqlArray::from_owned_slice(
     SqlType::Int4,
     &[
       OwnedDatum::Int4(10),
@@ -845,8 +845,8 @@ fn indexed_jsonb_and_packed_array_builtins() {
     Datum::Int4(2)
   );
 
-  let small_a = PgNumeric::small(12345, 2);
-  let small_b = PgNumeric::small(55, 2);
+  let small_a = SqlDecimal::small(12345, 2);
+  let small_b = SqlDecimal::small(55, 2);
   let num_cols = [Datum::Numeric(&small_a), Datum::Numeric(&small_b)];
   let num_add = [
     ExprNode::Column(0),
@@ -924,7 +924,7 @@ fn issue47_regression_jsonb_vector_and_array_edges() {
   // 2. `vector[]` construction, subscript, and structural equality.
   let v1 = [1.5_f32, 2.5_f32];
   let v2 = [3.5_f32, 4.5_f32];
-  let varr = PgArray::from_owned_slice(
+  let varr = SqlArray::from_owned_slice(
     SqlType::Vector,
     &[
       OwnedDatum::Vector(v1.to_vec()),
@@ -951,7 +951,7 @@ fn issue47_regression_jsonb_vector_and_array_edges() {
 
   // 3. Cross-width integer `int4 = ANY(int8[])` and PG `NaN = ANY(float8[])`.
   let i8_arr =
-    PgArray::from_owned_slice(SqlType::Int8, &[OwnedDatum::Int8(10), OwnedDatum::Int8(42)])
+    SqlArray::from_owned_slice(SqlType::Int8, &[OwnedDatum::Int8(10), OwnedDatum::Int8(42)])
       .unwrap();
   let any_node = [
     ExprNode::Int4(42),
@@ -970,7 +970,7 @@ fn issue47_regression_jsonb_vector_and_array_edges() {
     Datum::Bool(true)
   );
 
-  let nan_arr = PgArray::from_owned_slice(
+  let nan_arr = SqlArray::from_owned_slice(
     SqlType::Float8,
     &[OwnedDatum::Float8(1.0), OwnedDatum::Float8(f64::NAN)],
   )
@@ -1018,7 +1018,7 @@ fn issue47_regression_jsonb_vector_and_array_edges() {
     Datum::Text("[1.5,-2.5]")
   );
   let big_u128_val = (i128::MAX as u128) + 12345;
-  let big_num: anydb_base::PgNumeric = big_u128_val.to_string().parse().unwrap();
+  let big_num: anydb_base::SqlDecimal = big_u128_val.to_string().parse().unwrap();
   let cast_u128 = [
     ExprNode::Column(0),
     ExprNode::Cast {

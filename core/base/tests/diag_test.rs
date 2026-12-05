@@ -5,7 +5,7 @@ use anydb_base::SqlDiag;
 const SQLSTATE_INTERNAL: &str = "XX000";
 
 #[test]
-fn builders_attach_optional_fields() {
+fn builder_attach_optional_field() {
   let diag = SqlDiag::new(SQLSTATE_INTERNAL, "boom")
     .with_detail("detail")
     .with_hint("hint")
@@ -26,7 +26,7 @@ fn builders_attach_optional_fields() {
 }
 
 #[test]
-fn individual_setters_fill_single_fields() {
+fn individual_setter_fill_single_field() {
   let diag = SqlDiag::new(SQLSTATE_INTERNAL, "boom")
     .with_schema("s")
     .with_table("t")

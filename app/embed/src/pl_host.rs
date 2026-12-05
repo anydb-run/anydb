@@ -16,6 +16,7 @@ use anydb_exec::{
 };
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
+use anydb_pg_err::OidMap;
 use anydb_plan::{
   AggFunc, BindContext, CatalogView, ConflictAction, ExprTy, PlanId, PlanIr, PlanNode, PlanRef,
   RoleContext, Slot, StmtKind, SubqueryKind, SubqueryRef, TableFunc, TableSnapshot,
@@ -1231,7 +1232,7 @@ impl PlSqlHost for PlSessionHost {
           .name_li()
           .get(out.name_id as usize)
           .map_or_else(String::new, |n| n.as_str().to_owned()),
-        type_oid: out.sql_type.oid().get(),
+        type_oid: OidMap::oid(out.sql_type).get(),
       })
       .collect();
     let (tag, row_li) = self.eval_node(&plan_ref, plan.root(), &slot)?;

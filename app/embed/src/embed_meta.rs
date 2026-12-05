@@ -13,6 +13,7 @@ use anydb_partition::{
   BoundValue, DecimalKey, FloatKey, PartBound, PartValue, PartitionMeta, PartitionStrategy,
 };
 use anydb_pg_binder::rls::{PolicyCmd, RlsExpr, RlsPolicy, RlsPred};
+use anydb_pg_err::OidMap;
 use anydb_plan::{ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta};
 use anydb_trigger::{Enable, Event, EventSet, Level, Timing, TransitionName, TriggerMeta};
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
@@ -212,9 +213,9 @@ impl EmbedMetaImage {
       put_str(&mut w, &cf.symbol);
       put_len(&mut w, cf.arg_ty_li.len());
       for ty in &cf.arg_ty_li {
-        put_u32(&mut w, ty.oid().get());
+        put_u32(&mut w, OidMap::oid(*ty).get());
       }
-      put_u32(&mut w, cf.ret_ty.oid().get());
+      put_u32(&mut w, OidMap::oid(cf.ret_ty).get());
       put_bool(&mut w, cf.returns_set);
       put_bool(&mut w, cf.strict);
       w.push(cf.volatility);
@@ -396,9 +397,9 @@ impl EmbedMetaImage {
         let arg_cnt = r.len()?;
         let mut arg_ty_li = Vec::with_capacity(arg_cnt);
         for _ in 0..arg_cnt {
-          arg_ty_li.push(SqlType::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown));
+          arg_ty_li.push(OidMap::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown));
         }
-        let ret_ty = SqlType::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown);
+        let ret_ty = OidMap::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown);
         let returns_set = r.bool()?;
         let strict = r.bool()?;
         let volatility = r.u8()?;
@@ -554,7 +555,7 @@ fn encode_view_entry(w: &mut Vec<u8>, entry: &ViewEntry) {
   put_len(w, entry.meta.col_li.len());
   for col in &entry.meta.col_li {
     put_str(w, col.name.as_str());
-    put_u32(w, col.sql_type.oid().get());
+    put_u32(w, OidMap::oid(col.sql_type).get());
     put_bool(w, col.nullable);
   }
   put_str(w, &entry.query_sql);
@@ -571,7 +572,7 @@ fn decode_view_entry(r: &mut Reader<'_>) -> Result<ViewEntry> {
   for _ in 0..col_cnt {
     let cname = r.hip()?;
     let oid = r.u32()?;
-    let sql_type = SqlType::from_oid(Oid::new(oid)).unwrap_or(SqlType::Unknown);
+    let sql_type = OidMap::from_oid(Oid::new(oid)).unwrap_or(SqlType::Unknown);
     let nullable = r.bool()?;
     col_li.push(ViewColumn {
       name: cname,

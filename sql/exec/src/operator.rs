@@ -19,7 +19,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{ColId, OwnedDatum, PgArray, PgNumeric, SqlType};
+use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 use anydb_index::Handle;
 use anydb_plan::SubqueryKind;
 use anydb_sql_dialect::{NullsOrder, SqlDialect};

@@ -2304,9 +2304,9 @@ impl EmbedSqlSession {
       .iter()
       .map(|info| {
         if info.sql_type == SqlType::Unknown {
-          SqlType::Text.oid().0
+          OidMap::oid(SqlType::Text).0
         } else {
-          info.sql_type.oid().0
+          OidMap::oid(info.sql_type).0
         }
       })
       .collect();
@@ -2812,7 +2812,7 @@ impl EmbedSqlSession {
       let raw_ty = if array_elem.is_some() {
         SqlType::AnyArray
       } else {
-        SqlType::from_oid(Oid::new(raw_oid))
+        OidMap::from_oid(Oid::new(raw_oid))
           .or(plan_ty)
           .unwrap_or(SqlType::Text)
       };
@@ -2820,7 +2820,7 @@ impl EmbedSqlSession {
       let decoded = if let Some(elem_ty) = array_elem {
         let arr = match fmt {
           FormatCode::Binary => decode_pg_array_binary_with(raw, |oid| {
-            SqlType::from_oid(Oid::new(oid)).or(Some(elem_ty))
+            OidMap::from_oid(Oid::new(oid)).or(Some(elem_ty))
           }),
           FormatCode::Text => decode_pg_array_text(elem_ty, raw),
         }
@@ -3107,13 +3107,13 @@ impl EmbedSqlSession {
       let raw_ty = if array_elem.is_some() {
         SqlType::AnyArray
       } else {
-        SqlType::from_oid(Oid::new(raw_oid)).unwrap_or(SqlType::Text)
+        OidMap::from_oid(Oid::new(raw_oid)).unwrap_or(SqlType::Text)
       };
       let fmt = param_fmt_li.get(index).copied().unwrap_or(FormatCode::Text);
       let decoded = if let Some(elem_ty) = array_elem {
         let arr = match fmt {
           FormatCode::Binary => decode_pg_array_binary_with(raw, |oid| {
-            SqlType::from_oid(Oid::new(oid)).or(Some(elem_ty))
+            OidMap::from_oid(Oid::new(oid)).or(Some(elem_ty))
           }),
           FormatCode::Text => decode_pg_array_text(elem_ty, raw),
         }
@@ -4489,7 +4489,10 @@ fn merge_param_oid_li(client_oid_li: &[u32], inferred: &Rc<Vec<u32>>) -> Rc<Vec<
     let resolved = if client_oid != 0 {
       client_oid
     } else {
-      inferred.get(idx).copied().unwrap_or(SqlType::Text.oid().0)
+      inferred
+        .get(idx)
+        .copied()
+        .unwrap_or(OidMap::oid(SqlType::Text).0)
     };
     merged.push(resolved);
   }

@@ -7,7 +7,7 @@
 
 use core::str::{FromStr, from_utf8};
 
-use anydb_base::{OwnedDatum, PgArray, PgInterval, PgNumeric};
+use anydb_base::{OwnedDatum, SqlArray, SqlDecimal, SqlInterval};
 use anydb_fory::Frame;
 use hipstr::{LocalHipByt, LocalHipStr};
 
@@ -262,7 +262,7 @@ fn decode_value(cursor: &mut Cursor<'_>) -> Result<OwnedDatum, EngineError> {
       i64::from_le_bytes(cursor.array()?),
       i32::from_le_bytes(cursor.array()?),
     ),
-    TAG_INTERVAL => OwnedDatum::Interval(PgInterval {
+    TAG_INTERVAL => OwnedDatum::Interval(SqlInterval {
       month: i32::from_le_bytes(cursor.array()?),
       day: i32::from_le_bytes(cursor.array()?),
       micro: i64::from_le_bytes(cursor.array()?),
@@ -285,11 +285,11 @@ fn decode_value(cursor: &mut Cursor<'_>) -> Result<OwnedDatum, EngineError> {
       OwnedDatum::Inet(inet)
     }
     TAG_NUMERIC => OwnedDatum::Numeric(
-      PgNumeric::from_str(cursor.text()?)
+      SqlDecimal::from_str(cursor.text()?)
         .map_err(|_| EngineError::SpillCodec("transition numeric is invalid"))?,
     ),
     TAG_ARRAY => OwnedDatum::Array(
-      PgArray::from_raw_bytes(LocalHipByt::from(cursor.raw_slice()?)).ok_or_else(corrupt)?,
+      SqlArray::from_raw_bytes(LocalHipByt::from(cursor.raw_slice()?)).ok_or_else(corrupt)?,
     ),
     _ => return Err(corrupt()),
   })

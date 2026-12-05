@@ -7,7 +7,7 @@
 use core::fmt;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, Oid, OwnedDatum, RoleId, RoleScope, SchemaId,
+  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, OwnedDatum, RoleId, RoleScope, SchemaId,
   ScopeId, SqlType, TableId, TenantId, TierPolicy, TimeoutCeiling,
 };
 use hipstr::LocalHipStr;
@@ -329,32 +329,6 @@ impl ColumnMeta {
   pub const fn with_elem_type(mut self, elem: SqlType) -> Self {
     self.elem_type = Some(elem);
     self
-  }
-
-  /// Wire type OID reported in `pg_attribute.atttypid`, `RowDescription`, and `Relation`.
-  #[inline]
-  pub const fn wire_oid(&self) -> Oid {
-    if matches!(self.pg_type, SqlType::AnyArray)
-      && let Some(elem) = self.elem_type
-      && let Some(arr_oid) = elem.array_oid()
-    {
-      return arr_oid;
-    }
-    self.pg_type.oid()
-  }
-
-  /// `pg_attribute.atttypid` including a user-defined enum type.
-  ///
-  /// The wire protocol keeps using [`Self::wire_oid`] so any PG client decodes
-  /// the value as `text`; only catalog introspection exposes the enum OID.
-  #[inline]
-  pub const fn catalog_type_oid(&self, array_oid: Option<u32>) -> Oid {
-    let array = self.pg_type.is_array() || matches!(self.pg_type, SqlType::AnyArray);
-    match (self.enum_type_oid, array_oid) {
-      (Some(_), Some(arr)) if array => Oid::new(arr),
-      (Some(oid), _) => Oid::new(oid),
-      (None, _) => self.wire_oid(),
-    }
   }
 }
 

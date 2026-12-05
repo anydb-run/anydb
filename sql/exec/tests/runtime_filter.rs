@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use anydb_base::{OwnedDatum, PgNumeric, SqlType};
+use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
 use anydb_exec::{MAX_BLOOM_KEY_CNT, RuntimeFilter};
 use bigdecimal::BigDecimal;
 
@@ -11,7 +11,7 @@ fn int(value: i64) -> OwnedDatum {
 }
 
 fn numeric(text: &str) -> OwnedDatum {
-  OwnedDatum::Numeric(PgNumeric::finite(
+  OwnedDatum::Numeric(SqlDecimal::finite(
     BigDecimal::from_str(text).expect("decimal"),
   ))
 }

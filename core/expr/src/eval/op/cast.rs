@@ -3,7 +3,9 @@
 use core::str::{FromStr, from_utf8};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use anydb_base::{Datum, JsonbDoc, JsonbRef, PgArrayBuilder, PgNumeric, SqlType, parse_array_text};
+use anydb_base::{
+  Datum, JsonbDoc, JsonbRef, SqlArrayBuilder, SqlDecimal, SqlType, parse_array_text,
+};
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
@@ -144,10 +146,10 @@ pub(crate) fn cast_to_array<'a>(
         lbound_li.push(arr.lbound(index).unwrap_or(1));
       }
       let mut builder =
-        PgArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, arr.has_null(), 0)?;
+        SqlArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, arr.has_null(), 0)?;
       for index in 0..arr.len() {
         if arr.is_null(index) {
-          builder.push_null();
+          builder.push_null()?;
           continue;
         }
         let owned = arr.get_owned(index).ok_or(Error::InvalidCast {
@@ -163,10 +165,10 @@ pub(crate) fn cast_to_array<'a>(
       let parsed = parse_array_text(raw)?;
       let has_null = parsed.item_li.iter().any(Option::is_none);
       let mut builder =
-        PgArrayBuilder::with_dim_li(elem_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;
+        SqlArrayBuilder::with_dim_li(elem_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;
       for item in parsed.item_li {
         match item {
-          None => builder.push_null(),
+          None => builder.push_null()?,
           Some(raw_elem) => {
             let cast = cast_value(Datum::Text(raw_elem.as_str()), elem_ty, ctx)?;
             builder.push_datum(cast)?;
@@ -183,7 +185,7 @@ pub(crate) fn cast_to_array<'a>(
 }
 
 /// Copies a finished array builder into the expression arena.
-pub(crate) fn store_array<'a>(builder: PgArrayBuilder, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+pub(crate) fn store_array<'a>(builder: SqlArrayBuilder, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let built = builder.finish()?;
   let stored = ctx
     .alloc_array(built.as_bytes())
@@ -363,7 +365,7 @@ pub(crate) fn float_to_u128(value: f64) -> Result<u128> {
 }
 
 /// Truncates a `numeric` to `i128`.
-pub(crate) fn numeric_to_i128(value: &PgNumeric) -> Result<i128> {
+pub(crate) fn numeric_to_i128(value: &SqlDecimal) -> Result<i128> {
   if !value.is_finite() {
     return Err(Error::NumericOutOfRange("numeric is not finite"));
   }
@@ -373,7 +375,7 @@ pub(crate) fn numeric_to_i128(value: &PgNumeric) -> Result<i128> {
 }
 
 /// Truncates a `numeric` to `u128`, preserving values above `i128::MAX`.
-pub(crate) fn numeric_to_u128(value: &PgNumeric) -> Result<u128> {
+pub(crate) fn numeric_to_u128(value: &SqlDecimal) -> Result<u128> {
   if !value.is_finite() {
     return Err(Error::NumericOutOfRange("numeric is not finite"));
   }
@@ -606,7 +608,7 @@ pub(crate) fn cast_to_inet(value: Datum<'_>) -> Result<Datum<'static>> {
 /// Money values are modelled as fixed-precision numerics, so integer, float
 /// and numeric inputs convert exactly like `numeric`, while text accepts the
 /// PostgreSQL money spellings (`$1,234.56`, `(1,234.56)`, `-$1.00`).
-pub(crate) fn to_money(datum: Datum<'_>) -> Result<PgNumeric> {
+pub(crate) fn to_money(datum: Datum<'_>) -> Result<SqlDecimal> {
   match datum {
     Datum::Text(raw) => parse_money_text(raw),
     other => to_numeric(other),
@@ -614,7 +616,7 @@ pub(crate) fn to_money(datum: Datum<'_>) -> Result<PgNumeric> {
 }
 
 /// Parses one PostgreSQL `money` input literal.
-pub(crate) fn parse_money_text(raw: &str) -> Result<PgNumeric> {
+pub(crate) fn parse_money_text(raw: &str) -> Result<SqlDecimal> {
   let mut text = raw.trim_ascii();
   let mut negative = false;
   if let Some(inner) = text
@@ -636,7 +638,7 @@ pub(crate) fn parse_money_text(raw: &str) -> Result<PgNumeric> {
   if negative {
     digit_text.insert(0, '-');
   }
-  PgNumeric::from_str(&digit_text).map_err(|_| Error::InvalidText {
+  SqlDecimal::from_str(&digit_text).map_err(|_| Error::InvalidText {
     ty: "money",
     value: String::from(raw.trim()),
   })

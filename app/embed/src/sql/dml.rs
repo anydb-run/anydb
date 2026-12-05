@@ -14,7 +14,7 @@ use std::rc::Rc;
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{
   ColId, LockStrength as ParserLockStrength, LockStrength as StoreLockStrength, LockWait,
-  OwnedDatum, PgArray, PgArrayBuilder, PgNumeric, SqlType, TableId,
+  OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
@@ -2948,7 +2948,7 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
           return Ok(OwnedDatum::Array(arr));
         }
         if arr_ref.is_empty() {
-          return Ok(OwnedDatum::Array(PgArray::empty(target_elem)));
+          return Ok(OwnedDatum::Array(SqlArray::empty(target_elem)));
         }
         let ndim = arr_ref.ndim();
         let mut dim_li = Vec::with_capacity(ndim);
@@ -2978,7 +2978,7 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
         }
         let has_null = coerced_li.iter().any(OwnedDatum::is_null);
         let mut builder =
-          PgArrayBuilder::with_dim_li(target_elem, &dim_li, &lbound_li, has_null, 0)
+          SqlArrayBuilder::with_dim_li(target_elem, &dim_li, &lbound_li, has_null, 0)
             .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         for item in coerced_li {
           builder
@@ -3033,22 +3033,22 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
       return Ok(value);
     }
     let numeric = match &value {
-      OwnedDatum::Int1(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
-      OwnedDatum::Int2(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
-      OwnedDatum::Int4(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
-      OwnedDatum::Int8(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
-      OwnedDatum::Int128(v) => Some(OwnedDatum::Numeric(PgNumeric::small(*v, 0))),
-      OwnedDatum::Uint1(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
-      OwnedDatum::Uint2(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
-      OwnedDatum::Uint4(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
-      OwnedDatum::Uint8(v) => Some(OwnedDatum::Numeric(PgNumeric::small(i128::from(*v), 0))),
+      OwnedDatum::Int1(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Int2(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Int4(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Int8(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Int128(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(*v, 0))),
+      OwnedDatum::Uint1(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Uint2(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Uint4(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Uint8(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
       OwnedDatum::Uint128(v) => i128::try_from(*v)
         .ok()
-        .map(|coef| OwnedDatum::Numeric(PgNumeric::small(coef, 0))),
-      OwnedDatum::Float4(v) => PgNumeric::from_str(&v.to_string())
+        .map(|coef| OwnedDatum::Numeric(SqlDecimal::small(coef, 0))),
+      OwnedDatum::Float4(v) => SqlDecimal::from_str(&v.to_string())
         .ok()
         .map(OwnedDatum::Numeric),
-      OwnedDatum::Float8(v) => PgNumeric::from_str(&v.to_string())
+      OwnedDatum::Float8(v) => SqlDecimal::from_str(&v.to_string())
         .ok()
         .map(OwnedDatum::Numeric),
       _ => None,

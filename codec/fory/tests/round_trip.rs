@@ -1,4 +1,4 @@
-use anydb_base::{ColId, Datum, PgNumeric, RowSlice};
+use anydb_base::{ColId, Datum, RowSlice, SqlDecimal};
 use anydb_fory::{
   DecodeSpec, FieldDef, ForyType, Projection, TableCodec, TypeCatalog, TypeDef, decode_payload,
   decode_shared, encode_payload, encode_shared,
@@ -16,7 +16,7 @@ fn decode_row<'a>(
   table: TableCodec<'a>,
   projection: Projection<'a>,
   missing: Datum<'a>,
-  numeric_li: &'a mut Vec<PgNumeric>,
+  numeric_li: &'a mut Vec<SqlDecimal>,
 ) -> anydb_fory::Result<RowSlice<'a>> {
   table.decode(raw, projection, missing, numeric_li)
 }
@@ -102,7 +102,7 @@ fn all_scalar_round_trip() {
   let schema = scalar_schema();
   let uuid = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
   let ts = Timestamp::new(1_700_000_000, 123_456_789).unwrap();
-  let num = PgNumeric::from(987_654_321i128);
+  let num = SqlDecimal::from(987_654_321i128);
   let row = row_by_tag(
     &schema,
     &[
@@ -159,7 +159,11 @@ fn decimal_special_round_trip() {
     vec![field(0, "num", ForyType::Decimal, false)],
   )
   .unwrap();
-  for value in [PgNumeric::NaN, PgNumeric::Infinity, PgNumeric::NegInfinity] {
+  for value in [
+    SqlDecimal::NaN,
+    SqlDecimal::Infinity,
+    SqlDecimal::NegInfinity,
+  ] {
     let mut row = RowSlice::new();
     row.push(Datum::Numeric(&value));
     let catalog = TypeCatalog::new();

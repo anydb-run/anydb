@@ -90,7 +90,7 @@ message M [id = 7] {
   assert!(rust.contains("pub o: FdlBytes,"));
   assert!(rust.contains("pub p: Uuid,"));
   assert!(rust.contains("pub q: Timestamp,"));
-  assert!(rust.contains("pub r: PgNumeric,"));
+  assert!(rust.contains("pub r: SqlDecimal,"));
   assert!(rust.contains("pub s: Value,"));
   assert!(rust.contains("pub struct FdlBytes(pub Vec<u8>);"));
 }

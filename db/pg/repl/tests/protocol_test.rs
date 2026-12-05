@@ -594,7 +594,7 @@ fn begin_prepare_and_logical_message_are_consumed() {
 #[test]
 fn extension_types_and_arrays_round_trip_with_oid_collision() {
   use anydb_base::{
-    ColId, DatabaseId, OwnedDatum, PgArray, SchemaId, TableId, TenantId, TierPolicy,
+    ColId, DatabaseId, OwnedDatum, SchemaId, SqlArray, TableId, TenantId, TierPolicy,
   };
   use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
   use anydb_pg_err::OidMap;
@@ -651,7 +651,7 @@ fn extension_types_and_arrays_round_trip_with_oid_collision() {
 
   // Mixed binary mode: scalars encoded binary `'b'`, extension array encoded text `'t'`.
   let vec_arr =
-    PgArray::from_owned_slice(SqlType::Vector, &[OwnedDatum::Vector(vec![1.25, -2.5])]).unwrap();
+    SqlArray::from_owned_slice(SqlType::Vector, &[OwnedDatum::Vector(vec![1.25, -2.5])]).unwrap();
   let vals = vec![
     (ColId::new(1), OwnedDatum::Int8(7)),
     (ColId::new(2), OwnedDatum::Int1(-9)),

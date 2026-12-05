@@ -487,7 +487,7 @@ fn parse_field(field: CopyField, ty: SqlType) -> Result<OwnedDatum> {
   };
   if let Some(elem_ty) = ty.array_element() {
     return Ok(OwnedDatum::Array(
-      PgArray::parse_pg_text(elem_ty, field.as_bytes())
+      SqlArray::parse_pg_text(elem_ty, field.as_bytes())
         .map_err(|_| Error::Invalid("COPY array value is invalid"))?,
     ));
   }
@@ -507,7 +507,7 @@ fn parse_field(field: CopyField, ty: SqlType) -> Result<OwnedDatum> {
     SqlType::Float4 => OwnedDatum::Float4(parse_copy_float(&field, "float4")?),
     SqlType::Float8 => OwnedDatum::Float8(parse_copy_float(&field, "float8")?),
     SqlType::Numeric | SqlType::Money => match field.parse::<bigdecimal::BigDecimal>() {
-      Ok(decimal) => OwnedDatum::Numeric(PgNumeric::finite(decimal)),
+      Ok(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
       Err(_) => return Err(Error::Invalid("COPY numeric value is invalid")),
     },
     SqlType::Vector => parse_copy_vector(&field)?,

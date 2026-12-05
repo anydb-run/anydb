@@ -1,5 +1,5 @@
 use anydb_base::{
-  Datum, JsonbDoc, JsonbKind, JsonbRef, OwnedDatum, PgArray, PgArrayRef, SqlType, is_valid,
+  Datum, JsonbDoc, JsonbKind, JsonbRef, OwnedDatum, SqlArray, SqlArrayRef, SqlType, is_valid,
 };
 
 #[test]
@@ -39,8 +39,8 @@ fn indexed_jsonb_round_trip_lookup_and_contains() {
 }
 
 #[test]
-fn packed_array_int4_and_text_with_nulls() {
-  let i_arr = PgArray::from_owned_slice(
+fn packed_array_int4_and_text_with_null() {
+  let i_arr = SqlArray::from_owned_slice(
     SqlType::Int4,
     &[
       OwnedDatum::Int4(10),
@@ -66,13 +66,13 @@ fn packed_array_int4_and_text_with_nulls() {
   assert_eq!(iref.position(Datum::Null, 1), Some(2));
   assert_eq!(iref.position(Datum::Int4(20), 1), Some(4));
 
-  let sub_present = PgArray::from_i32_slice(&[30, 10]);
-  let sub_null = PgArray::from_owned_slice(SqlType::Int4, &[OwnedDatum::Null]).unwrap();
+  let sub_present = SqlArray::from_i32_slice(&[30, 10]).unwrap();
+  let sub_null = SqlArray::from_owned_slice(SqlType::Int4, &[OwnedDatum::Null]).unwrap();
   assert!(iref.contains(sub_present.as_ref()));
   assert!(!iref.contains(sub_null.as_ref()));
-  assert!(iref.overlaps(PgArray::from_i32_slice(&[99, 20]).as_ref()));
+  assert!(iref.overlaps(SqlArray::from_i32_slice(&[99, 20]).unwrap().as_ref()));
 
-  let t_arr = PgArray::from_owned_slice(
+  let t_arr = SqlArray::from_owned_slice(
     SqlType::Text,
     &[
       OwnedDatum::Text("".into()),
@@ -84,7 +84,7 @@ fn packed_array_int4_and_text_with_nulls() {
   .unwrap();
   let lit = t_arr.to_string();
   assert_eq!(lit, r#"{"","NULL",NULL,"a,b\"c\\d"}"#);
-  let reparsed = PgArray::parse_pg_text(SqlType::Text, lit.as_bytes()).unwrap();
+  let reparsed = SqlArray::parse_pg_text(SqlType::Text, lit.as_bytes()).unwrap();
   assert_eq!(t_arr, reparsed);
   assert_eq!(reparsed.as_ref().get_str(0), Some(""));
   assert_eq!(reparsed.as_ref().get_str(1), Some("NULL"));
@@ -92,7 +92,7 @@ fn packed_array_int4_and_text_with_nulls() {
   assert_eq!(reparsed.as_ref().get_str(3), Some(r#"a,b"c\d"#));
 
   // Verify copy validation.
-  let checked = PgArrayRef::from_bytes(reparsed.as_bytes()).unwrap();
+  let checked = SqlArrayRef::from_bytes(reparsed.as_bytes()).unwrap();
   assert_eq!(checked.len(), 4);
 }
 
@@ -118,8 +118,8 @@ fn jsonb_nested_array_containment_and_ordering() {
 }
 
 #[test]
-fn jsonb_datum_and_mutation_edge_cases() {
-  use anydb_base::{PgNumeric, jsonb_from_datum, jsonb_insert, jsonb_set};
+fn jsonb_datum_and_mutation_edge_case() {
+  use anydb_base::{SqlDecimal, jsonb_from_datum, jsonb_insert, jsonb_set};
 
   // Bytea must encode as single-backslash \x<hex> inside JSON string.
   let bytea_doc = jsonb_from_datum(Datum::Bytea(b"\xde\xad\xbe\xef")).unwrap();
@@ -154,7 +154,7 @@ fn jsonb_datum_and_mutation_edge_cases() {
     r#""-Infinity""#
   );
   assert_eq!(
-    jsonb_from_datum(Datum::Numeric(&PgNumeric::NaN))
+    jsonb_from_datum(Datum::Numeric(&SqlDecimal::NaN))
       .unwrap()
       .to_json_string(),
     r#""NaN""#

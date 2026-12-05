@@ -793,7 +793,7 @@ fn scan_index_serializable_rejects_predicate_write_skew() -> TestResult {
 
 #[test]
 fn row_v2_round_trip_extension_types_and_arrays() {
-  use anydb_base::PgArray;
+  use anydb_base::SqlArray;
 
   let spec_li = [
     (1, "pk", SqlType::Int8, None),
@@ -823,18 +823,18 @@ fn row_v2_round_trip_extension_types_and_arrays() {
   meta.name = "ext_all".into();
   meta.column_li = col_li;
 
-  let i8_arr = PgArray::from_owned_slice(
+  let i8_arr = SqlArray::from_owned_slice(
     SqlType::Int1,
     &[OwnedDatum::Int1(i8::MIN), OwnedDatum::Null],
   )
   .unwrap();
-  let u64_arr = PgArray::from_owned_slice(SqlType::Uint8, &[OwnedDatum::Uint8(u64::MAX)]).unwrap();
+  let u64_arr = SqlArray::from_owned_slice(SqlType::Uint8, &[OwnedDatum::Uint8(u64::MAX)]).unwrap();
   let i128_arr =
-    PgArray::from_owned_slice(SqlType::Int128, &[OwnedDatum::Int128(i128::MIN)]).unwrap();
+    SqlArray::from_owned_slice(SqlType::Int128, &[OwnedDatum::Int128(i128::MIN)]).unwrap();
   let u128_arr =
-    PgArray::from_owned_slice(SqlType::Uint128, &[OwnedDatum::Uint128(u128::MAX)]).unwrap();
+    SqlArray::from_owned_slice(SqlType::Uint128, &[OwnedDatum::Uint128(u128::MAX)]).unwrap();
   let vec_arr =
-    PgArray::from_owned_slice(SqlType::Vector, &[OwnedDatum::Vector(vec![1.5, -2.5])]).unwrap();
+    SqlArray::from_owned_slice(SqlType::Vector, &[OwnedDatum::Vector(vec![1.5, -2.5])]).unwrap();
 
   let row_val_li = vec![
     (ColId::new(1), OwnedDatum::Int8(1)),
@@ -969,7 +969,7 @@ fn table_store_checksum_toggle_empty_proj_and_two_phase_prepared_decode() -> Tes
 
 #[test]
 fn row_v2_native_temporal_and_decimal_roundtrip() -> TestResult {
-  use anydb_base::PgNumeric;
+  use anydb_base::SqlDecimal;
   use jiff::Timestamp as JiffTimestamp;
 
   let mut meta = table_meta(None);
@@ -981,7 +981,7 @@ fn row_v2_native_temporal_and_decimal_roundtrip() -> TestResult {
     ColumnMeta::new(ColId::new(5), "n", SqlType::Numeric),
   ];
   let stamp = JiffTimestamp::from_microsecond(1_700_000_000_123_456)?;
-  let numeric: PgNumeric = "123.4500".parse()?;
+  let numeric: SqlDecimal = "123.4500".parse()?;
   let value_li = vec![
     (ColId::new(1), OwnedDatum::Int8(1)),
     (ColId::new(2), OwnedDatum::Date(19_000)),
@@ -999,7 +999,7 @@ fn row_v2_native_temporal_and_decimal_roundtrip() -> TestResult {
 
 #[test]
 fn row_v2_extension_types_and_concrete_arrays_roundtrip() -> TestResult {
-  use anydb_base::PgArray;
+  use anydb_base::SqlArray;
 
   let mut meta = table_meta(None);
   meta.column_li = vec![
@@ -1013,7 +1013,7 @@ fn row_v2_extension_types_and_concrete_arrays_roundtrip() -> TestResult {
     ColumnMeta::new(ColId::new(8), "arr", SqlType::Int4Array),
   ];
   let array =
-    PgArray::from_owned_slice(SqlType::Int4, &[OwnedDatum::Int4(1), OwnedDatum::Int4(-2)])?;
+    SqlArray::from_owned_slice(SqlType::Int4, &[OwnedDatum::Int4(1), OwnedDatum::Int4(-2)])?;
   let value_li = vec![
     (ColId::new(1), OwnedDatum::Int2(2024)),
     (ColId::new(2), OwnedDatum::Uint8(7)),
@@ -1212,13 +1212,13 @@ fn implicit_ddl_commit_restarts_and_returns_the_outcome() -> TestResult {
 
 #[test]
 fn numeric_non_finite_and_wide_values_stay_lossless_locally() -> TestResult {
-  use anydb_base::PgNumeric;
+  use anydb_base::SqlDecimal;
 
   let mut meta = table_meta(None);
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "n", SqlType::Numeric)];
-  let nan: PgNumeric = "NaN".parse()?;
-  let wide: PgNumeric = format!("1{}", "0".repeat(80)).parse()?;
-  let tiny: PgNumeric = "0.0000000000000000000000000000001".parse()?;
+  let nan: SqlDecimal = "NaN".parse()?;
+  let wide: SqlDecimal = format!("1{}", "0".repeat(80)).parse()?;
+  let tiny: SqlDecimal = "0.0000000000000000000000000000001".parse()?;
   for value in [nan, wide, tiny] {
     let row = vec![(ColId::new(1), OwnedDatum::Numeric(value))];
     let raw = encode_row(&row)?;

@@ -18,7 +18,7 @@ use core::{
 };
 use std::{borrow::Cow, fs, path::PathBuf, rc::Rc};
 
-use anydb_base::{OwnedDatum, PgArray, PgNumeric, SqlType, crc32};
+use anydb_base::{OwnedDatum, SqlArray, SqlDecimal, SqlType, crc32};
 use anydb_fory::Frame;
 use anydb_sql_dialect::SqlDialect;
 use anydb_tuple::{KeyDatum, encode_key_li};

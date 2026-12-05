@@ -5,7 +5,9 @@ mod common;
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use anydb_base::{Datum, JsonbDoc, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, PgNumeric, SqlType};
+use anydb_base::{
+  Datum, JsonbDoc, OwnedDatum, PG_EPOCH_UNIX_DAY, SqlDecimal, SqlInterval, SqlType,
+};
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, MAX_ARRAY_LEN, PG_EPOCH_UNIX_MICRO, ProtoError, array_oid,
@@ -33,7 +35,7 @@ fn binary_round_trip(datum: Datum<'_>, sql_type: SqlType) {
   assert_eq!(decoded, datum);
 }
 
-fn numeric(text: &str) -> PgNumeric {
+fn numeric(text: &str) -> SqlDecimal {
   text.parse().unwrap()
 }
 
@@ -173,7 +175,7 @@ fn multidimensional_array_is_reported_as_unsupported() {
   let mut raw = Vec::new();
   raw.extend_from_slice(&2_i32.to_be_bytes());
   raw.extend_from_slice(&0_i32.to_be_bytes());
-  raw.extend_from_slice(&SqlType::Int4.oid().get().to_be_bytes());
+  raw.extend_from_slice(&OidMap::oid(SqlType::Int4).get().to_be_bytes());
   assert!(matches!(
     decode_array_binary(SqlType::Int4, &raw),
     Err(ProtoError::Unsupported(..))
@@ -303,14 +305,23 @@ fn bytea_text_form() {
 
 #[test]
 fn array_oid_is_distinct() {
-  assert_eq!(array_oid(SqlType::Int1), Some(SqlType::Int1Array.oid()));
-  assert_eq!(element_oid(SqlType::Int1Array.oid()), Some(SqlType::Int1));
+  assert_eq!(
+    array_oid(SqlType::Int1),
+    Some(OidMap::oid(SqlType::Int1Array))
+  );
+  assert_eq!(
+    element_oid(OidMap::oid(SqlType::Int1Array)),
+    Some(SqlType::Int1)
+  );
   assert_eq!(
     array_oid(SqlType::Uint128),
-    Some(SqlType::Uint128Array.oid())
+    Some(OidMap::oid(SqlType::Uint128Array))
   );
-  assert_ne!(SqlType::Int1Array.oid(), SqlType::Uint1Array.oid());
-  assert_ne!(SqlType::Int1Array.oid().get(), OidMap::EXT_BASE);
+  assert_ne!(
+    OidMap::oid(SqlType::Int1Array),
+    OidMap::oid(SqlType::Uint1Array)
+  );
+  assert_ne!(OidMap::oid(SqlType::Int1Array).get(), OidMap::EXT_BASE);
   assert_eq!(type_len(SqlType::Int128), 16);
   assert_eq!(type_len(SqlType::Date), 4);
   assert_eq!(type_len(SqlType::Interval), 16);
@@ -320,7 +331,7 @@ fn array_oid_is_distinct() {
 
 #[test]
 fn concrete_array_types_expose_pg_array_oids() {
-  use anydb_base::PgArray;
+  use anydb_base::SqlArray;
 
   for (scalar, array) in [
     (SqlType::Bool, SqlType::BoolArray),
@@ -332,12 +343,15 @@ fn concrete_array_types_expose_pg_array_oids() {
   ] {
     assert_eq!(scalar.array_of(), array);
     assert_eq!(array.array_element(), Some(scalar));
-    assert_eq!(array.oid(), scalar.array_oid().expect("array OID"));
+    assert_eq!(
+      OidMap::oid(array),
+      OidMap::array_oid(scalar).expect("array OID")
+    );
     assert!(array.is_array());
     assert!(!scalar.is_array());
   }
 
-  let arr = PgArray::from_owned_slice(
+  let arr = SqlArray::from_owned_slice(
     SqlType::Int4,
     &[
       OwnedDatum::Int4(1),
@@ -434,7 +448,7 @@ fn array_binary_round_trip() {
   let mut raw = Vec::new();
   raw.extend_from_slice(&0_i32.to_be_bytes());
   raw.extend_from_slice(&0_i32.to_be_bytes());
-  raw.extend_from_slice(&SqlType::Uint4.oid().get().to_be_bytes());
+  raw.extend_from_slice(&OidMap::oid(SqlType::Uint4).get().to_be_bytes());
   assert!(
     decode_array_binary(SqlType::Uint4, &raw)
       .unwrap()
@@ -579,7 +593,7 @@ fn timetz_codec_negates_the_zone_on_the_wire() {
 
 #[test]
 fn interval_codec_writes_three_field_li_in_pg_order() {
-  let interval = PgInterval {
+  let interval = SqlInterval {
     month: 1,
     day: 2,
     micro: 3_723_000_000,
@@ -588,7 +602,7 @@ fn interval_codec_writes_three_field_li_in_pg_order() {
   encode_datum_text(Datum::Interval(interval), &mut out).unwrap();
   assert_eq!(out, b"1 mon 2 days 01:02:03");
   out.clear();
-  encode_datum_text(Datum::Interval(PgInterval::default()), &mut out).unwrap();
+  encode_datum_text(Datum::Interval(SqlInterval::default()), &mut out).unwrap();
   assert_eq!(out, b"00:00:00");
 
   out.clear();
@@ -767,7 +781,7 @@ fn temporal_and_extension_text_decode() {
       .unwrap(),
     Datum::TimeTz(3_723_000_000, 3_630)
   );
-  let interval = PgInterval {
+  let interval = SqlInterval {
     month: 1,
     day: 2,
     micro: 3_723_000_000,
@@ -808,7 +822,7 @@ fn temporal_and_extension_binary_decode() {
   binary_round_trip(Datum::Time(1_234_567), SqlType::Time);
   binary_round_trip(Datum::TimeTz(5, 28_800), SqlType::TimeTz);
   binary_round_trip(
-    Datum::Interval(PgInterval {
+    Datum::Interval(SqlInterval {
       month: 1,
       day: 2,
       micro: 3,
@@ -868,7 +882,7 @@ fn array_decoding_covers_temporal_elements() {
 
 #[test]
 fn packed_array_jsonb_and_small_numeric_round_trip() {
-  use anydb_base::{PgArray, PgArrayRef};
+  use anydb_base::{SqlArray, SqlArrayRef};
   use anydb_pg_proto::{
     decode_jsonb_binary, decode_jsonb_text, decode_pg_array_binary, decode_pg_array_text,
   };
@@ -887,7 +901,7 @@ fn packed_array_jsonb_and_small_numeric_round_trip() {
   let jb2 = decode_jsonb_binary(&wire_bin).unwrap();
   assert_eq!(jb, jb2);
 
-  let arr = PgArray::from_owned_slice(
+  let arr = SqlArray::from_owned_slice(
     SqlType::Int4,
     &[
       OwnedDatum::Int4(10),
@@ -903,7 +917,7 @@ fn packed_array_jsonb_and_small_numeric_round_trip() {
   let buf_dec = buf.decode_binary(SqlType::AnyArray, &arr_bin).unwrap();
   assert_eq!(buf_dec, Datum::Array(arr.as_ref()));
 
-  let t_arr = PgArray::from_owned_slice(
+  let t_arr = SqlArray::from_owned_slice(
     SqlType::Text,
     &[
       OwnedDatum::Text("hello, world".into()),
@@ -916,12 +930,12 @@ fn packed_array_jsonb_and_small_numeric_round_trip() {
   encode_datum_text(Datum::Array(t_arr.as_ref()), &mut t_txt).unwrap();
   let t_dec = decode_pg_array_text(SqlType::Text, &t_txt).unwrap();
   assert_eq!(t_arr, t_dec);
-  assert_eq!(PgArrayRef::from_bytes(t_dec.as_bytes()).unwrap().len(), 3);
+  assert_eq!(SqlArrayRef::from_bytes(t_dec.as_bytes()).unwrap().len(), 3);
 }
 
 #[test]
 fn postgres19_wire_binary_golden_parity() {
-  use anydb_base::{PgArray, PgArrayBuilder};
+  use anydb_base::{SqlArray, SqlArrayBuilder};
   use anydb_pg_proto::decode_pg_array_binary;
 
   fn hex_encode(raw: &[u8]) -> String {
@@ -955,7 +969,7 @@ fn postgres19_wire_binary_golden_parity() {
   }
 
   // `int4[]` wire binary golden vector from PostgreSQL 19.0
-  let i_arr = PgArray::from_owned_slice(
+  let i_arr = SqlArray::from_owned_slice(
     SqlType::Int4,
     &[
       OwnedDatum::Int4(10),
@@ -973,13 +987,13 @@ fn postgres19_wire_binary_golden_parity() {
   );
 
   // empty `int4[]`
-  let empty_i = PgArray::empty(SqlType::Int4);
+  let empty_i = SqlArray::empty(SqlType::Int4);
   bin.clear();
   encode_datum_binary(Datum::Array(empty_i.as_ref()), &mut bin).unwrap();
   assert_eq!(hex_encode(&bin), "000000000000000000000017");
 
   // `text[]` wire binary + text golden vector from PostgreSQL 19.0
-  let t_arr = PgArray::from_owned_slice(
+  let t_arr = SqlArray::from_owned_slice(
     SqlType::Text,
     &[
       OwnedDatum::Text("".into()),
@@ -1003,7 +1017,7 @@ fn postgres19_wire_binary_golden_parity() {
   );
 
   // 2D `int4[][]` golden vector from PostgreSQL 19.0
-  let mut b2d = PgArrayBuilder::with_dim_li(SqlType::Int4, &[2, 2], &[1, 1], false, 0).unwrap();
+  let mut b2d = SqlArrayBuilder::with_dim_li(SqlType::Int4, &[2, 2], &[1, 1], false, 0).unwrap();
   for n in 1_i32..=4 {
     b2d.push_fixed_bytes(&n.to_le_bytes());
   }
@@ -1109,7 +1123,7 @@ fn binary_array_rejects_small_packet_with_huge_dimension() {
   let mut raw = Vec::new();
   raw.extend_from_slice(&1_i32.to_be_bytes());
   raw.extend_from_slice(&0_i32.to_be_bytes());
-  raw.extend_from_slice(&SqlType::Int4.oid().get().to_be_bytes());
+  raw.extend_from_slice(&OidMap::oid(SqlType::Int4).get().to_be_bytes());
   raw.extend_from_slice(&(MAX_ARRAY_LEN as i32).to_be_bytes());
   raw.extend_from_slice(&1_i32.to_be_bytes());
   // No element length words: the decoder must fail before allocating.
@@ -1124,7 +1138,7 @@ fn binary_array_rejects_zero_dimension_cap_bypass() {
   let mut raw = Vec::new();
   raw.extend_from_slice(&2_i32.to_be_bytes());
   raw.extend_from_slice(&0_i32.to_be_bytes());
-  raw.extend_from_slice(&SqlType::Int4.oid().get().to_be_bytes());
+  raw.extend_from_slice(&OidMap::oid(SqlType::Int4).get().to_be_bytes());
   raw.extend_from_slice(&0_i32.to_be_bytes());
   raw.extend_from_slice(&1_i32.to_be_bytes());
   raw.extend_from_slice(&2_000_000_000_i32.to_be_bytes());
@@ -1137,8 +1151,8 @@ fn binary_array_rejects_zero_dimension_cap_bypass() {
 
 #[test]
 fn empty_array_is_written_with_zero_dimensions() {
-  use anydb_base::PgArrayBuilder;
-  let builder = PgArrayBuilder::with_dim_li(SqlType::Int4, &[0], &[1], false, 0).unwrap();
+  use anydb_base::SqlArrayBuilder;
+  let builder = SqlArrayBuilder::with_dim_li(SqlType::Int4, &[0], &[1], false, 0).unwrap();
   let arr = builder.finish().unwrap();
   let mut out = Vec::new();
   write_pg_array_binary(arr.as_ref(), &mut out).unwrap();
@@ -1147,8 +1161,8 @@ fn empty_array_is_written_with_zero_dimensions() {
 
 #[test]
 fn typed_array_encoding_checks_element_type() {
-  use anydb_base::PgArray;
-  let text_arr = PgArray::from_text_slice(&["a", "b"]);
+  use anydb_base::SqlArray;
+  let text_arr = SqlArray::from_text_slice(&["a", "b"]).unwrap();
   let mut out = Vec::new();
   assert!(
     encode_datum_typed(

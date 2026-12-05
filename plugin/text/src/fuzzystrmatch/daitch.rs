@@ -7,8 +7,8 @@
 #[path = "daitch_table.rs"]
 mod table;
 
-use anydb_base::{OwnedDatum, PgArray};
-use anydb_plugin_spi::{PluginHost, Result};
+use anydb_base::{OwnedDatum, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlArray};
+use anydb_plugin_spi::{PluginHost, Result, plugin_err};
 
 use self::table::{DmCodeSet, END_CODE_SET, ISO_8859_1_TO_UPPER, RULE_LI};
 use crate::datum::{arity_err, datum_str};
@@ -322,5 +322,12 @@ pub fn fn_daitch_mokotoff(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> 
     return Ok(OwnedDatum::Null);
   };
   let slice: Vec<&str> = code_li.iter().map(String::as_str).collect();
-  Ok(OwnedDatum::Array(PgArray::from_text_slice(&slice)))
+  SqlArray::from_text_slice(&slice)
+    .map(OwnedDatum::Array)
+    .map_err(|_| {
+      plugin_err(
+        SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+        "daitch_mokotoff code array exceeds the array layout",
+      )
+    })
 }

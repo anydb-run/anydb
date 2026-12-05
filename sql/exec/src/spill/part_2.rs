@@ -111,10 +111,10 @@ fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) {
     OwnedDatum::Numeric(v) => {
       out.push(TAG_NUMERIC);
       match v {
-        PgNumeric::NaN => put_byte(out, b"NaN"),
-        PgNumeric::Infinity => put_byte(out, b"Infinity"),
-        PgNumeric::NegInfinity => put_byte(out, b"-Infinity"),
-        PgNumeric::Small { .. } | PgNumeric::Big(_) => {
+        SqlDecimal::NaN => put_byte(out, b"NaN"),
+        SqlDecimal::Infinity => put_byte(out, b"Infinity"),
+        SqlDecimal::NegInfinity => put_byte(out, b"-Infinity"),
+        SqlDecimal::Small { .. } | SqlDecimal::Big(_) => {
           let mut text = Vec::with_capacity(32);
           v.write_text_bytes(&mut text);
           put_byte(out, &text);
@@ -183,7 +183,7 @@ fn decode_value(raw: &[u8], offset: usize) -> Result<(OwnedDatum, usize)> {
       let day = read_i32(raw, body + 4)?;
       let micro = read_i64(raw, body + 8)?;
       (
-        OwnedDatum::Interval(anydb_base::PgInterval { month, day, micro }),
+        OwnedDatum::Interval(anydb_base::SqlInterval { month, day, micro }),
         16,
       )
     }
@@ -215,20 +215,20 @@ fn decode_value(raw: &[u8], offset: usize) -> Result<(OwnedDatum, usize)> {
       let (payload, used) = read_byte(raw, body)?;
       let text = from_utf8(payload).map_err(|_| Error::CorruptSpill("numeric is not UTF-8"))?;
       let num = match text {
-        "NaN" => PgNumeric::NaN,
-        "Infinity" => PgNumeric::Infinity,
-        "-Infinity" => PgNumeric::NegInfinity,
+        "NaN" => SqlDecimal::NaN,
+        "Infinity" => SqlDecimal::Infinity,
+        "-Infinity" => SqlDecimal::NegInfinity,
         _ => {
           let decimal: bigdecimal::BigDecimal =
             FromStr::from_str(text).map_err(|_| Error::CorruptSpill("numeric is invalid"))?;
-          PgNumeric::finite(decimal)
+          SqlDecimal::finite(decimal)
         }
       };
       (OwnedDatum::Numeric(num), used)
     }
     TAG_ARRAY => {
       let (payload, used) = read_byte(raw, body)?;
-      let arr = PgArray::from_raw_bytes(payload.to_vec().into())
+      let arr = SqlArray::from_raw_bytes(payload.to_vec().into())
         .ok_or(Error::CorruptSpill("array is invalid"))?;
       (OwnedDatum::Array(arr), used)
     }

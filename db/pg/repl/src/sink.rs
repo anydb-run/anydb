@@ -8,11 +8,12 @@
 
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::{ColId, EngineKind, SqlType, Tso, now_us};
+use anydb_base::{ColId, EngineKind, Tso, now_us};
 use anydb_catalog::{GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_cdc::{origin_of, service_id_wide};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_kv::{CdcEvent, CdcOp};
+use anydb_pg_err::OidMap;
 use anydb_pg_proto::{OldTuple, PgOutputMsg, PgOutputVersion, ReplMsg};
 use anydb_store::decode_row;
 use hio_sync::AbortToken;
@@ -540,7 +541,7 @@ impl<B: ReplBackend> PgReplSink<B> {
     let projection_li: Vec<ColId> = projected.iter().map(|column| column.col_id).collect();
     let ext_array_li: Vec<bool> = projected
       .iter()
-      .map(|column| column.elem_type.is_some_and(SqlType::is_extension))
+      .map(|column| column.elem_type.is_some_and(OidMap::is_extension))
       .collect();
     let key_li = pgoutput::key_col_li(&meta);
     let key_index_li = projection_li

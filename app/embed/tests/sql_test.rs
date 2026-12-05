@@ -9,6 +9,7 @@ use std::{
 
 use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{Oid, RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
   BindReq, ExecOutput, SqlSessionSpi, TransactionStatus, borrowed_param_li, format_code_li,
 };
@@ -1077,7 +1078,7 @@ fn extended_param_inference_and_dml_text_literal_coercion_work() -> TestResult {
     let (ins_oid_li, ins_col_li) = (desc.param_oid_li, desc.field_li);
     assert_eq!(
       ins_oid_li,
-      vec![SqlType::Varchar.oid(), SqlType::Timestamp.oid()]
+      vec![OidMap::oid(SqlType::Varchar), OidMap::oid(SqlType::Timestamp)]
     );
     assert!(ins_col_li.is_empty());
 
@@ -1090,7 +1091,7 @@ fn extended_param_inference_and_dml_text_literal_coercion_work() -> TestResult {
     let (sel_oid_li, sel_col_li) = (desc.param_oid_li, desc.field_li);
     assert_eq!(
       sel_oid_li,
-      vec![SqlType::Varchar.oid(), SqlType::Int8.oid()]
+      vec![OidMap::oid(SqlType::Varchar), OidMap::oid(SqlType::Int8)]
     );
     assert_eq!(sel_col_li.len(), 2);
 
@@ -1157,7 +1158,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse("pk_sel", "SELECT k, v FROM kv_users WHERE k = $1", &[SqlType::Varchar.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
+        .parse("pk_sel", "SELECT k, v FROM kv_users WHERE k = $1", &[OidMap::oid(SqlType::Varchar)], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(
@@ -1175,7 +1176,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse("pk_sys_sel", "SELECT tableoid, xmin, k, v FROM kv_users WHERE k = $1", &[SqlType::Varchar.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
+        .parse("pk_sys_sel", "SELECT tableoid, xmin, k, v FROM kv_users WHERE k = $1", &[OidMap::oid(SqlType::Varchar)], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(
@@ -1202,7 +1203,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse("pk_upd", "UPDATE kv_users SET v = $1 WHERE k = $2", &[SqlType::Varchar.oid(), SqlType::Varchar.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
+        .parse("pk_upd", "UPDATE kv_users SET v = $1 WHERE k = $2", &[OidMap::oid(SqlType::Varchar), OidMap::oid(SqlType::Varchar)], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(
@@ -1218,7 +1219,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse("pk_rng", "SELECT k, v FROM kv_users WHERE k >= $1 LIMIT $2", &[SqlType::Varchar.oid(), SqlType::Int8.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
+        .parse("pk_rng", "SELECT k, v FROM kv_users WHERE k >= $1 LIMIT $2", &[OidMap::oid(SqlType::Varchar), OidMap::oid(SqlType::Int8)], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(
@@ -1239,7 +1240,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse("pk_del", "DELETE FROM kv_users WHERE k = $1", &[SqlType::Varchar.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
+        .parse("pk_del", "DELETE FROM kv_users WHERE k = $1", &[OidMap::oid(SqlType::Varchar)], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(

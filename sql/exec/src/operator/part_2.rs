@@ -509,7 +509,7 @@ fn estimate_row_byte(row: &[OwnedDatum]) -> usize {
       OwnedDatum::Jsonb(v) => v.len(),
       OwnedDatum::Array(v) => v.as_bytes().len(),
       OwnedDatum::Vector(v) => v.len().saturating_mul(4),
-      OwnedDatum::Numeric(PgNumeric::Big(_)) => 64,
+      OwnedDatum::Numeric(SqlDecimal::Big(_)) => 64,
       _ => 0,
     })
     .sum();

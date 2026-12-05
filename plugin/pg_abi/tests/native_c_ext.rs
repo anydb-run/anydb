@@ -10,7 +10,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{OwnedDatum, PgArray, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
+use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArray, SqlType};
 use anydb_pg_abi::{
   CFuncSpec, ControlInstallReq, FunctionCallInfoBaseData, NullableDatum, PgAbiHost, error::AbiError,
 };
@@ -295,7 +295,7 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
       .map_err(AbiError::from)?;
     assert_eq!(
       made,
-      OwnedDatum::Array(PgArray::from_i32_slice(&[10, 20, 30, 40]))
+      OwnedDatum::Array(SqlArray::from_i32_slice(&[10, 20, 30, 40]).unwrap())
     );
     let sum = sum_arr_fn
       .eval_scalar(&[made], &mut host)

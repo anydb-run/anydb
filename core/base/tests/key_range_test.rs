@@ -68,7 +68,7 @@ fn fingerprint_is_stable_and_distinguishes_bound() {
 }
 
 #[test]
-fn adjacent_excluded_bounds_enclosing_no_key_are_empty() {
+fn adjacent_excluded_bound_enclosing_no_key_are_empty() {
   let empty = KeyRange::with_bound(
     KeyBound::Excluded(b"a".to_vec()),
     KeyBound::Excluded(b"a\0".to_vec()),

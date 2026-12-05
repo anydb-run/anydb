@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::{Datum, JsonbDoc, JsonbRef, PgInterval};
+use anydb_base::{Datum, JsonbDoc, JsonbRef, SqlInterval};
 
 use super::{
   super::{CompiledRegex, EvalCtx, normalize},
@@ -81,7 +81,7 @@ pub(crate) fn compare_datum(left: Datum<'_>, right: Datum<'_>) -> Result<Orderin
 
 /// Total order of one interval, using PostgreSQL's 30-day month and 24-hour
 /// day convention.
-pub(crate) fn interval_key(interval: &PgInterval) -> i128 {
+pub(crate) fn interval_key(interval: &SqlInterval) -> i128 {
   i128::from(interval.month) * 30 * i128::from(MICROS_PER_DAY)
     + i128::from(interval.day) * i128::from(MICROS_PER_DAY)
     + i128::from(interval.micro)
@@ -125,7 +125,7 @@ pub(crate) fn compare_integer(left: Datum<'_>, right: Datum<'_>) -> Option<Order
 /// Compares two numeric values, including special floats and `numeric`.
 pub(crate) fn compare_numeric(left: Datum<'_>, right: Datum<'_>) -> Result<Ordering> {
   // Only a binary float needs the `f64` path; `numeric` special values compare
-  // exactly through `PgNumeric::cmp`, so a huge finite value never collapses
+  // exactly through `SqlDecimal::cmp`, so a huge finite value never collapses
   // into an infinity.
   if matches!(left, Datum::Float4(_) | Datum::Float8(_))
     || matches!(right, Datum::Float4(_) | Datum::Float8(_))

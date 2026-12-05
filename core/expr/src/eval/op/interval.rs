@@ -1,6 +1,6 @@
 //! One slice of the scalar operator kernel.
 
-use anydb_base::{Datum, PgInterval};
+use anydb_base::{Datum, SqlInterval};
 use jiff::Timestamp;
 
 use super::*;
@@ -17,7 +17,7 @@ pub(crate) fn interval_diff(left: &Timestamp, right: &Timestamp) -> Result<Datum
     .ok_or_else(|| Error::NumericOutOfRange("interval"))?;
   let day =
     i32::try_from(micro / MICROS_PER_DAY).map_err(|_| Error::NumericOutOfRange("interval"))?;
-  Ok(Datum::Interval(PgInterval {
+  Ok(Datum::Interval(SqlInterval {
     month: 0,
     day,
     micro: micro % MICROS_PER_DAY,
@@ -26,10 +26,10 @@ pub(crate) fn interval_diff(left: &Timestamp, right: &Timestamp) -> Result<Datum
 
 /// Adds two intervals and moves whole days out of the time part.
 pub(crate) fn interval_combine(
-  left: &PgInterval,
-  right: &PgInterval,
+  left: &SqlInterval,
+  right: &SqlInterval,
   sign: i128,
-) -> Result<PgInterval> {
+) -> Result<SqlInterval> {
   let day = left
     .day
     .checked_add(scaled_i32(right.day, sign)?)
@@ -46,7 +46,7 @@ pub(crate) fn interval_combine(
     .map_err(|_| Error::NumericOutOfRange("interval"))?;
   let micro = i64::try_from(total % i128::from(MICROS_PER_DAY))
     .map_err(|_| Error::NumericOutOfRange("interval"))?;
-  Ok(PgInterval {
+  Ok(SqlInterval {
     month: left
       .month
       .checked_add(scaled_i32(right.month, sign)?)
@@ -66,16 +66,16 @@ pub(crate) fn scaled_i64(value: i64, sign: i128) -> Result<i64> {
   i64::try_from(sign * i128::from(value)).map_err(|_| Error::NumericOutOfRange("interval"))
 }
 
-pub(crate) fn parse_interval_text(raw: &str) -> Result<PgInterval> {
+pub(crate) fn parse_interval_text(raw: &str) -> Result<SqlInterval> {
   let text = raw.trim().trim_start_matches('@').trim();
   if text.is_empty() {
-    return Ok(PgInterval {
+    return Ok(SqlInterval {
       month: 0,
       day: 0,
       micro: 0,
     });
   }
-  let mut out = PgInterval {
+  let mut out = SqlInterval {
     month: 0,
     day: 0,
     micro: 0,
@@ -180,7 +180,7 @@ pub(crate) fn round_i64(value: f64) -> Result<i64> {
   Ok(value.round() as i64)
 }
 
-pub(crate) fn accumulate_interval(out: &mut PgInterval, value: f64, unit: &str) -> Result<()> {
+pub(crate) fn accumulate_interval(out: &mut SqlInterval, value: f64, unit: &str) -> Result<()> {
   if !value.is_finite() {
     return Err(Error::InvalidArgument("invalid interval literal"));
   }

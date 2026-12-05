@@ -9,8 +9,8 @@ use smallvec::SmallVec;
 use uuid::Uuid;
 
 use crate::{
-  array::{PgArray, PgArrayRef},
-  numeric::PgNumeric,
+  array::{SqlArray, SqlArrayRef},
+  numeric::SqlDecimal,
   sql_type::SqlType,
 };
 
@@ -23,7 +23,7 @@ pub const ROW_INLINE_LEN: usize = 16;
 /// be 28 or 31 days and a day may be 23 or 25 hours across a DST change. Only
 /// `micro` is an absolute duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PgInterval {
+pub struct SqlInterval {
   /// Months, signed.
   pub month: i32,
   /// Days, signed.
@@ -38,7 +38,7 @@ pub const PG_EPOCH_UNIX_DAY: i32 = 10_957;
 /// Microseconds in one second.
 const MICRO_PER_SEC: i64 = 1_000_000;
 
-impl fmt::Display for PgInterval {
+impl fmt::Display for SqlInterval {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     // PostgreSQL `EncodeInterval` under `INTSTYLE_POSTGRES` splits months into
     // years and months, prints singular units for a magnitude of one, and
@@ -217,7 +217,7 @@ pub enum Datum<'a> {
   /// seconds (`UTC+08:00` is `28_800`).
   TimeTz(i64, i32),
   /// `interval`.
-  Interval(PgInterval),
+  Interval(SqlInterval),
   /// `vector`: a dense `float4` vector.
   Vector(&'a [f32]),
   /// `oid`.
@@ -227,9 +227,9 @@ pub enum Datum<'a> {
   /// `inet` or `cidr`.
   Inet(IpNet),
   /// `numeric`.
-  Numeric(&'a PgNumeric),
+  Numeric(&'a SqlDecimal),
   /// Flat packed array (`anyarray` family).
-  Array(PgArrayRef<'a>),
+  Array(SqlArrayRef<'a>),
 }
 
 impl<'a> Datum<'a> {
@@ -322,10 +322,9 @@ impl<'a> Datum<'a> {
       Self::Jsonb(value) => OwnedDatum::Jsonb(LocalHipByt::from(value)),
       Self::Inet(value) => OwnedDatum::Inet(value),
       Self::Numeric(value) => OwnedDatum::Numeric(value.clone()),
-      Self::Array(value) => OwnedDatum::Array(
-        PgArray::from_raw_bytes(LocalHipByt::from(value.as_bytes()))
-          .unwrap_or_else(|| PgArray::empty(value.elem_type())),
-      ),
+      Self::Array(value) => OwnedDatum::Array(SqlArray::from_validated(LocalHipByt::from(
+        value.as_bytes(),
+      ))),
     }
   }
 }
@@ -376,7 +375,7 @@ pub enum OwnedDatum {
   /// `timetz` as microseconds since midnight plus the offset east of UTC.
   TimeTz(i64, i32),
   /// `interval`.
-  Interval(PgInterval),
+  Interval(SqlInterval),
   /// `vector`.
   Vector(Vec<f32>),
   /// `oid`.
@@ -386,9 +385,9 @@ pub enum OwnedDatum {
   /// `inet` or `cidr`.
   Inet(IpNet),
   /// `numeric`.
-  Numeric(PgNumeric),
+  Numeric(SqlDecimal),
   /// Flat packed array (`anyarray` family).
-  Array(PgArray),
+  Array(SqlArray),
 }
 
 impl OwnedDatum {

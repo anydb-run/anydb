@@ -44,7 +44,7 @@ fn write_admission_rejects_cold_and_read_only() {
 }
 
 #[test]
-fn discriminants_round_trip() {
+fn discriminant_round_trip() {
   for tier in [StorageTier::Hot, StorageTier::Hybrid, StorageTier::Cold] {
     assert_eq!(StorageTier::from_u8(tier.as_u8()), Some(tier));
   }

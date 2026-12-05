@@ -4,7 +4,7 @@ use core::{mem::take as mem_take, slice::from_ref, str::FromStr};
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, JsonbDoc, LockStrength, LockWait, OwnedDatum, PgArray, PgNumeric, SqlType,
+  ColId, JsonbDoc, LockStrength, LockWait, OwnedDatum, SqlArray, SqlDecimal, SqlType,
 };
 use anydb_index::Handle;
 use anydb_sql_dialect::SqlDialect;

@@ -2,7 +2,7 @@
 
 use core::str::FromStr;
 
-use anydb_base::{Datum, PgNumeric, SqlType};
+use anydb_base::{Datum, SqlDecimal, SqlType};
 use zmij::Buffer;
 
 use crate::error::{Error, Result};
@@ -155,47 +155,47 @@ pub(crate) fn numeric_as_f64(datum: Datum<'_>) -> Result<f64> {
   Ok(value)
 }
 
-/// Widens a numeric datum to `PgNumeric`.
-pub(crate) fn to_numeric(datum: Datum<'_>) -> Result<PgNumeric> {
+/// Widens a numeric datum to `SqlDecimal`.
+pub(crate) fn to_numeric(datum: Datum<'_>) -> Result<SqlDecimal> {
   let value = match datum {
     Datum::Numeric(value) => value.clone(),
-    Datum::Text(raw) => PgNumeric::from_str(raw.trim()).map_err(|_| Error::InvalidText {
+    Datum::Text(raw) => SqlDecimal::from_str(raw.trim()).map_err(|_| Error::InvalidText {
       ty: "numeric",
       value: String::from(raw.trim()),
     })?,
     Datum::Float4(value) => float4_to_numeric(value)?,
     Datum::Float8(value) => float8_to_numeric(value)?,
-    Datum::Uint128(value) => PgNumeric::from(value),
-    Datum::Bool(flag) => PgNumeric::from(i128::from(flag)),
+    Datum::Uint128(value) => SqlDecimal::from(value),
+    Datum::Bool(flag) => SqlDecimal::from(i128::from(flag)),
     other => {
       let integer = integer_value(other).ok_or(Error::TypeMismatch {
         expected: "numeric",
         actual: type_name(other),
       })?;
-      PgNumeric::from(integer)
+      SqlDecimal::from(integer)
     }
   };
   Ok(value)
 }
 
 /// Converts a finite float text into a `numeric` value.
-pub(crate) fn parse_float_numeric(text: &str) -> Result<PgNumeric> {
-  PgNumeric::from_str(text).map_err(|_| Error::NumericInvalid("float conversion"))
+pub(crate) fn parse_float_numeric(text: &str) -> Result<SqlDecimal> {
+  SqlDecimal::from_str(text).map_err(|_| Error::NumericInvalid("float conversion"))
 }
 
 /// Maps a float infinity to its `numeric` counterpart.
-pub(crate) fn float_infinity(negative: bool) -> PgNumeric {
+pub(crate) fn float_infinity(negative: bool) -> SqlDecimal {
   if negative {
-    PgNumeric::NegInfinity
+    SqlDecimal::NegInfinity
   } else {
-    PgNumeric::Infinity
+    SqlDecimal::Infinity
   }
 }
 
 /// Converts `float4` to `numeric`, keeping PostgreSQL's special values.
-pub(crate) fn float4_to_numeric(value: f32) -> Result<PgNumeric> {
+pub(crate) fn float4_to_numeric(value: f32) -> Result<SqlDecimal> {
   if value.is_nan() {
-    return Ok(PgNumeric::NaN);
+    return Ok(SqlDecimal::NaN);
   }
   if value.is_infinite() {
     return Ok(float_infinity(value.is_sign_negative()));
@@ -204,9 +204,9 @@ pub(crate) fn float4_to_numeric(value: f32) -> Result<PgNumeric> {
 }
 
 /// Converts `float8` to `numeric`, keeping PostgreSQL's special values.
-pub(crate) fn float8_to_numeric(value: f64) -> Result<PgNumeric> {
+pub(crate) fn float8_to_numeric(value: f64) -> Result<SqlDecimal> {
   if value.is_nan() {
-    return Ok(PgNumeric::NaN);
+    return Ok(SqlDecimal::NaN);
   }
   if value.is_infinite() {
     return Ok(float_infinity(value.is_sign_negative()));

@@ -1,7 +1,7 @@
 use core::mem::size_of;
 
 use anydb_base::{
-  Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, RowSlice, SqlType, civil_from_day, write_date,
+  Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, RowSlice, SqlInterval, SqlType, civil_from_day, write_date,
   write_time, write_time_tz,
 };
 use jiff::Timestamp;
@@ -78,7 +78,7 @@ fn assert_copy<T: Copy>() {}
 #[test]
 fn new_datum_variant_stays_copy() {
   assert_copy::<Datum<'static>>();
-  let interval = PgInterval {
+  let interval = SqlInterval {
     month: 1,
     day: 2,
     micro: 3,
@@ -98,26 +98,23 @@ fn new_datum_variant_maps_to_sql_type() {
   assert_eq!(Datum::Time(0).sql_type(), Some(SqlType::Time));
   assert_eq!(Datum::TimeTz(0, 0).sql_type(), Some(SqlType::TimeTz));
   assert_eq!(
-    Datum::Interval(PgInterval::default()).sql_type(),
+    Datum::Interval(SqlInterval::default()).sql_type(),
     Some(SqlType::Interval)
   );
   assert_eq!(Datum::Vector(&[1.0]).sql_type(), Some(SqlType::Vector));
   assert_eq!(Datum::Oid(26).sql_type(), Some(SqlType::Oid));
   assert_eq!(Datum::Jsonb(b"{}").sql_type(), Some(SqlType::Jsonb));
 
-  assert_eq!(SqlType::VECTOR, SqlType::EXT_BASE + 8);
-  assert_eq!(SqlType::Vector.oid().get(), SqlType::VECTOR);
   assert_eq!(
-    SqlType::from_oid(SqlType::Vector.oid()),
+    SqlType::from_type_id(SqlType::Vector.type_id()),
     Some(SqlType::Vector)
   );
   assert_eq!(SqlType::Vector.name(), "vector");
-  assert!(SqlType::Vector.is_extension());
 }
 
 #[test]
 fn new_datum_variant_round_trips_through_owned() {
-  let interval = PgInterval {
+  let interval = SqlInterval {
     month: -1,
     day: 2,
     micro: -3_000_001,
@@ -221,9 +218,9 @@ fn timetz_formatting_includes_sub_minute_offset() {
 #[test]
 fn interval_display_covers_each_field_and_sign() {
   let case_li = [
-    (PgInterval::default(), "00:00:00"),
+    (SqlInterval::default(), "00:00:00"),
     (
-      PgInterval {
+      SqlInterval {
         month: 1,
         day: 2,
         micro: 3_723_000_000,
@@ -231,7 +228,7 @@ fn interval_display_covers_each_field_and_sign() {
       "1 mon 2 days 01:02:03",
     ),
     (
-      PgInterval {
+      SqlInterval {
         month: -2,
         day: -1,
         micro: -1_500_000,
@@ -239,7 +236,7 @@ fn interval_display_covers_each_field_and_sign() {
       "-2 mons -1 day -00:00:01.5",
     ),
     (
-      PgInterval {
+      SqlInterval {
         month: 1,
         day: 0,
         micro: 0,
@@ -247,7 +244,7 @@ fn interval_display_covers_each_field_and_sign() {
       "1 mon",
     ),
     (
-      PgInterval {
+      SqlInterval {
         month: 0,
         day: 1,
         micro: 0,
@@ -255,7 +252,7 @@ fn interval_display_covers_each_field_and_sign() {
       "1 day",
     ),
     (
-      PgInterval {
+      SqlInterval {
         month: 0,
         day: 0,
         micro: -3_600_000_000,
@@ -269,10 +266,10 @@ fn interval_display_covers_each_field_and_sign() {
 }
 
 #[test]
-fn interval_display_splits_years_and_marks_later_positive_components() {
+fn interval_display_splits_year_and_marks_later_positive_component() {
   let case_li = [
     (
-      PgInterval {
+      SqlInterval {
         month: 12,
         day: 0,
         micro: 0,
@@ -280,7 +277,7 @@ fn interval_display_splits_years_and_marks_later_positive_components() {
       "1 year",
     ),
     (
-      PgInterval {
+      SqlInterval {
         month: 14,
         day: 0,
         micro: 0,
@@ -288,7 +285,7 @@ fn interval_display_splits_years_and_marks_later_positive_components() {
       "1 year 2 mons",
     ),
     (
-      PgInterval {
+      SqlInterval {
         month: -12,
         day: 1,
         micro: 3_600_000_000,

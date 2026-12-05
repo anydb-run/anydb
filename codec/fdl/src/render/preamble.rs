@@ -31,7 +31,7 @@ pub(crate) fn render_import_li(out: &mut String, feature: &Feature, level: usize
   wline!(out, level, "use anydb_fory::{{{}}};", fory_li.join(", "));
   line(out, level, "use anydb_fory::type_id;");
   if feature.numeric {
-    line(out, level, "use anydb_base::PgNumeric;");
+    line(out, level, "use anydb_base::SqlDecimal;");
   }
   if feature.uuid {
     line(out, level, "use uuid::Uuid;");

@@ -8,7 +8,7 @@
 
 use core::{hash::Hasher, iter::repeat_n, str::from_utf8};
 
-use anydb_base::{JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, OwnedDatum, PgNumeric, SqlType};
+use anydb_base::{JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, OwnedDatum, SqlDecimal, SqlType};
 use ihash::IHasher;
 use xor_filter::{
   Bf8, Bf8Ref, Error as XorError, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch,
@@ -156,10 +156,10 @@ fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option
     }
     OwnedDatum::Inet(value) => out.push_slice(value.to_string().as_bytes()),
     OwnedDatum::Numeric(value) => match value {
-      PgNumeric::NaN => encode_number(out, f64::NAN),
-      PgNumeric::Infinity => encode_number(out, f64::INFINITY),
-      PgNumeric::NegInfinity => encode_number(out, f64::NEG_INFINITY),
-      PgNumeric::Small { .. } | PgNumeric::Big(_) => {
+      SqlDecimal::NaN => encode_number(out, f64::NAN),
+      SqlDecimal::Infinity => encode_number(out, f64::INFINITY),
+      SqlDecimal::NegInfinity => encode_number(out, f64::NEG_INFINITY),
+      SqlDecimal::Small { .. } | SqlDecimal::Big(_) => {
         if let Some(number) = value.to_f64_lossy() {
           encode_number(out, number);
         } else {
@@ -237,7 +237,7 @@ fn encode_canonical_jsonb_val(val: JsonbValRef<'_>, out: &mut impl ByteSink) {
     JsonbKind::Number => {
       out.push_byte(0x03);
       if let Some(i) = val.as_i64() {
-        let dec = PgNumeric::from(i).to_big_decimal();
+        let dec = SqlDecimal::from(i).to_big_decimal();
         if let Some(d) = dec {
           out.push_slice(d.normalized().to_string().as_bytes());
         }
@@ -245,7 +245,7 @@ fn encode_canonical_jsonb_val(val: JsonbValRef<'_>, out: &mut impl ByteSink) {
         let mut tmp = Vec::new();
         val.write_json(&mut tmp);
         if let Ok(text) = from_utf8(&tmp)
-          && let Ok(num) = text.parse::<PgNumeric>()
+          && let Ok(num) = text.parse::<SqlDecimal>()
           && let Some(d) = num.to_big_decimal()
         {
           out.push_slice(d.normalized().to_string().as_bytes());

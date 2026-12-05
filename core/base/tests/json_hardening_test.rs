@@ -1,11 +1,48 @@
 //! JSONB validation, semantic equality and SQL-datum conversion boundaries.
 
 use anydb_base::{
-  Datum, JsonbDoc, JsonbRef, PgArray, PgArrayBuilder, SqlType, jsonb_from_datum, write_datum_json,
+  Datum, JSONB_BIN_MAGIC, JsonbDoc, JsonbRef, SqlArray, SqlArrayBuilder, SqlType,
+  jsonb_build_array, jsonb_from_datum, write_datum_json,
 };
 
+/// Builds a single-scalar binary document carrying `payload` as a number tag.
+fn number_scalar_doc(payload: &[u8]) -> Vec<u8> {
+  let mut raw = vec![JSONB_BIN_MAGIC];
+  raw.extend_from_slice(&((3_u32 << 30) | 1).to_le_bytes());
+  raw.extend_from_slice(&((4_u32 << 29) | payload.len() as u32).to_le_bytes());
+  raw.extend_from_slice(payload);
+  raw
+}
+
 #[test]
-fn binary_container_rejects_truncation_and_trailing_bytes() {
+fn number_scalar_requires_a_complete_json_token() {
+  for valid in [b"0".as_slice(), b"-0", b"1.5e+10", b"12.25E-3"] {
+    assert!(
+      JsonbRef::from_bytes(&number_scalar_doc(valid)).is_some(),
+      "{valid:?}"
+    );
+  }
+  for invalid in [b"01".as_slice(), b"+1", b"1 2", b"1.", b".5", b"1e", b"1e+"] {
+    assert!(
+      JsonbRef::from_bytes(&number_scalar_doc(invalid)).is_none(),
+      "{invalid:?}"
+    );
+  }
+}
+
+#[test]
+fn embedded_jsonb_respects_remaining_depth() {
+  let deep = format!("{}{}", "[".repeat(64), "]".repeat(64));
+  let deep_doc = JsonbDoc::from_json_str(&deep).unwrap();
+  assert!(jsonb_build_array(&[Datum::Jsonb(deep_doc.as_bytes())]).is_err());
+
+  let shallow = JsonbDoc::from_json_str("[[1]]").unwrap();
+  let array = jsonb_build_array(&[Datum::Jsonb(shallow.as_bytes())]).unwrap();
+  assert_eq!(array.to_json_string(), "[[[1]]]");
+}
+
+#[test]
+fn binary_container_rejects_truncation_and_trailing_byte() {
   let doc = JsonbDoc::from_json_str(r#"{"a":[1,2,3]}"#).unwrap();
   let raw = doc.as_bytes();
   assert!(JsonbRef::from_bytes(raw).is_some());
@@ -22,7 +59,7 @@ fn binary_container_rejects_truncation_and_trailing_bytes() {
 }
 
 #[test]
-fn untrusted_bytes_are_parsed_as_text_not_internal_binary() {
+fn untrusted_byte_is_parsed_as_text_not_internal_binary() {
   assert!(JsonbDoc::from_json_bytes(b"\x01\x00\x00\x00\x40GARBAGE").is_err());
   // Valid UTF-8 JSON text still loads.
   assert!(JsonbDoc::from_json_bytes(br#"{"a":1}"#).is_ok());
@@ -40,8 +77,9 @@ fn document_equality_delegates_to_jsonb_semantics() {
 }
 
 #[test]
-fn datum_arrays_keep_nested_dimensions() {
-  let mut builder = PgArrayBuilder::with_dim_li(SqlType::Int4, &[2, 2], &[1, 1], false, 0).unwrap();
+fn datum_array_keep_nested_dimension() {
+  let mut builder =
+    SqlArrayBuilder::with_dim_li(SqlType::Int4, &[2, 2], &[1, 1], false, 0).unwrap();
   for value in 1_i32..=4 {
     builder.push_fixed_bytes(&value.to_le_bytes());
   }
@@ -75,8 +113,8 @@ fn wide_integers_keep_full_precision() {
 
 #[test]
 fn scalar_array_round_trip_stays_indexed() {
-  let array = PgArray::from_i32_slice(&[1, 2, 3]);
+  let array = SqlArray::from_i32_slice(&[1, 2, 3]).unwrap();
   let text = array.to_string();
-  let parsed = PgArray::parse_pg_text(SqlType::Int4, text.as_bytes()).unwrap();
+  let parsed = SqlArray::parse_pg_text(SqlType::Int4, text.as_bytes()).unwrap();
   assert_eq!(parsed, array);
 }

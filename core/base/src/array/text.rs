@@ -10,7 +10,7 @@ use jiff::{
 use zmij::Buffer as ZmijBuffer;
 
 use super::{
-  MAX_ARRAY_DIM, PgArrayRef,
+  MAX_ARRAY_DIM, SqlArrayRef,
   elem::{is_text_like_elem, write_fixed_elem_text},
 };
 use crate::{
@@ -39,7 +39,7 @@ impl JiffWrite for VecWriter<'_> {
 }
 
 /// Renders `array` as PostgreSQL array literal text into `out`.
-pub(super) fn write_pg_text(array: &PgArrayRef<'_>, out: &mut Vec<u8>) {
+pub(super) fn write_pg_text(array: &SqlArrayRef<'_>, out: &mut Vec<u8>) {
   let ndim = array.ndim();
   let total = array.len();
   if ndim == 0 || total == 0 {
@@ -56,7 +56,7 @@ pub(super) fn write_pg_text(array: &PgArrayRef<'_>, out: &mut Vec<u8>) {
 }
 
 fn write_dim_text(
-  array: &PgArrayRef<'_>,
+  array: &SqlArrayRef<'_>,
   dim_li: &[usize],
   flat_idx: &mut usize,
   out: &mut Vec<u8>,
@@ -82,7 +82,7 @@ fn write_dim_text(
   out.push(b'}');
 }
 
-pub(super) fn write_elem_text(array: &PgArrayRef<'_>, idx: usize, out: &mut Vec<u8>) {
+pub(super) fn write_elem_text(array: &SqlArrayRef<'_>, idx: usize, out: &mut Vec<u8>) {
   if array.is_null(idx) {
     out.extend_from_slice(b"NULL");
     return;

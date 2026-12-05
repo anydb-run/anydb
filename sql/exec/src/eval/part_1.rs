@@ -362,7 +362,7 @@ pub fn literal_datum(value: &BoundValue, ty: SqlType) -> OwnedDatum {
     BoundValue::Text(text) => OwnedDatum::Text(text.clone().into()),
     BoundValue::Bytea(raw) => OwnedDatum::Bytea(raw.clone().into()),
     BoundValue::Numeric(text) => match BigDecimal::from_str(text) {
-      Ok(decimal) => OwnedDatum::Numeric(PgNumeric::finite(decimal)),
+      Ok(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
       Err(_) => OwnedDatum::Text(text.clone().into()),
     },
     BoundValue::Temporal(text) => match ty {

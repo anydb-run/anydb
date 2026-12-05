@@ -1,6 +1,6 @@
-//! Fory `DECIMAL` encoding bridged to [`PgNumeric`].
+//! Fory `DECIMAL` encoding bridged to [`SqlDecimal`].
 
-use anydb_base::PgNumeric;
+use anydb_base::SqlDecimal;
 use bigdecimal::{
   BigDecimal,
   num_bigint::{BigInt, Sign},
@@ -22,12 +22,12 @@ const MAGNITUDE_MAX: usize = 10_000;
 ///
 /// `NaN` and both infinities use a scale outside the official range so the
 /// finite path stays byte-identical to Apache Fory.
-pub(crate) fn put_numeric(out: &mut Vec<u8>, value: &PgNumeric) -> Result<()> {
+pub(crate) fn put_numeric(out: &mut Vec<u8>, value: &SqlDecimal) -> Result<()> {
   match value {
-    PgNumeric::NaN => put_special(out, 1)?,
-    PgNumeric::Infinity => put_special(out, 2)?,
-    PgNumeric::NegInfinity => put_special(out, 3)?,
-    PgNumeric::Small { coef, scale } => {
+    SqlDecimal::NaN => put_special(out, 1)?,
+    SqlDecimal::Infinity => put_special(out, 2)?,
+    SqlDecimal::NegInfinity => put_special(out, 3)?,
+    SqlDecimal::Small { coef, scale } => {
       let scale = i32::from(*scale);
       if !(-SCALE_MAX..=SCALE_MAX).contains(&scale) {
         return Err(Error::Value("decimal scale exceeds the Fory range"));
@@ -35,7 +35,7 @@ pub(crate) fn put_numeric(out: &mut Vec<u8>, value: &PgNumeric) -> Result<()> {
       put_var_i32(out, scale);
       put_i128_unscaled(out, coef.get())?;
     }
-    PgNumeric::Big(decimal) => {
+    SqlDecimal::Big(decimal) => {
       let (unscaled, scale) = decimal.as_bigint_and_exponent();
       let scale =
         i32::try_from(scale).map_err(|_| Error::Value("decimal scale is out of range"))?;
@@ -103,13 +103,13 @@ fn put_unscaled(out: &mut Vec<u8>, value: &BigInt) -> Result<()> {
 }
 
 /// Decodes a PostgreSQL numeric.
-pub(crate) fn read_numeric(reader: &mut Reader<'_>) -> Result<PgNumeric> {
+pub(crate) fn read_numeric(reader: &mut Reader<'_>) -> Result<SqlDecimal> {
   let scale = reader.read_var_i32()?;
   if scale > SPECIAL_SCALE {
     return match scale - SPECIAL_SCALE {
-      1 => Ok(PgNumeric::NaN),
-      2 => Ok(PgNumeric::Infinity),
-      3 => Ok(PgNumeric::NegInfinity),
+      1 => Ok(SqlDecimal::NaN),
+      2 => Ok(SqlDecimal::Infinity),
+      3 => Ok(SqlDecimal::NegInfinity),
       _ => Err(Error::Corrupt("decimal special scale is unknown")),
     };
   }
@@ -118,8 +118,8 @@ pub(crate) fn read_numeric(reader: &mut Reader<'_>) -> Result<PgNumeric> {
   }
   match read_unscaled(reader)? {
     // The scale was range-checked above, so it always fits the small form.
-    Unscaled::Inline(coef) => Ok(PgNumeric::small(coef, scale as i16)),
-    Unscaled::Big(unscaled) => Ok(PgNumeric::finite(BigDecimal::new(
+    Unscaled::Inline(coef) => Ok(SqlDecimal::small(coef, scale as i16)),
+    Unscaled::Big(unscaled) => Ok(SqlDecimal::finite(BigDecimal::new(
       unscaled,
       i64::from(scale),
     ))),

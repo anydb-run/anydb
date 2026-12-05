@@ -7,7 +7,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use anydb_base::{Datum, PgArrayRef, PgNumeric, SqlType};
+use anydb_base::{Datum, SqlArrayRef, SqlDecimal, SqlType};
 use coarsetime::Clock;
 
 use crate::{
@@ -324,14 +324,14 @@ impl<'a> EvalCtx<'a> {
 
   /// Allocates a value owned by the arena.
   #[inline]
-  pub(crate) fn alloc_numeric(&self, value: PgNumeric) -> &PgNumeric {
+  pub(crate) fn alloc_numeric(&self, value: SqlDecimal) -> &SqlDecimal {
     self.scratch.get().alloc_numeric(value)
   }
 
-  /// Copies packed array bytes into the result arena and returns a borrowed [`PgArrayRef`].
+  /// Copies packed array bytes into the result arena and returns a borrowed [`SqlArrayRef`].
   #[inline]
-  pub(crate) fn alloc_array(&self, raw: &[u8]) -> Option<PgArrayRef<'_>> {
-    PgArrayRef::from_bytes(self.scratch.get().alloc_raw(raw))
+  pub(crate) fn alloc_array(&self, raw: &[u8]) -> Option<SqlArrayRef<'_>> {
+    SqlArrayRef::from_bytes(self.scratch.get().alloc_raw(raw))
   }
 
   /// Copies vector elements into the result arena and returns a borrowed slice.

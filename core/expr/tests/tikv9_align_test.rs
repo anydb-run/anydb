@@ -1,7 +1,7 @@
 //! TiKV 9 alignment regressions: numeric special values, shift widths, Oracle
 //! empty strings, text formatting and the pushdown safety matrix.
 
-use anydb_base::{Datum, OwnedDatum, PgNumeric, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlType};
 use anydb_expr::{
   BinaryOp, ColumnHint, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId,
   PushdownGuard, SchemaHint, TiKvPushdownPolicy, UnaryOp, eval_row, is_tikv_pushable,
@@ -34,7 +34,7 @@ fn eval_cols(
   eval_row(&ir, root, &ctx).map(Datum::into_owned)
 }
 
-fn numeric_pair(left: PgNumeric, right: PgNumeric, op: BinaryOp) -> Result<OwnedDatum, Error> {
+fn numeric_pair(left: SqlDecimal, right: SqlDecimal, op: BinaryOp) -> Result<OwnedDatum, Error> {
   let node_li = [
     ExprNode::Column(0),
     ExprNode::Column(1),
@@ -44,48 +44,48 @@ fn numeric_pair(left: PgNumeric, right: PgNumeric, op: BinaryOp) -> Result<Owned
   eval_cols(&node_li, &[], ExprId(2), &col_li, EvalPolicy::PG)
 }
 
-fn is_numeric(datum: &OwnedDatum, expected: &PgNumeric) -> bool {
+fn is_numeric(datum: &OwnedDatum, expected: &SqlDecimal) -> bool {
   matches!(datum.as_datum(), Datum::Numeric(value) if value == expected)
 }
 
 #[test]
 fn numeric_infinity_arithmetic_follows_postgres() -> Result<(), Error> {
-  use PgNumeric::{Infinity, NaN, NegInfinity};
+  use SqlDecimal::{Infinity, NaN, NegInfinity};
   assert!(is_numeric(
     &numeric_pair(Infinity, NegInfinity, BinaryOp::Add)?,
     &NaN
   ));
   assert!(is_numeric(
-    &numeric_pair(PgNumeric::from(1_i32), Infinity, BinaryOp::Sub)?,
+    &numeric_pair(SqlDecimal::from(1_i32), Infinity, BinaryOp::Sub)?,
     &NegInfinity
   ));
   assert!(is_numeric(
-    &numeric_pair(Infinity, PgNumeric::from(-5_i32), BinaryOp::Mul)?,
+    &numeric_pair(Infinity, SqlDecimal::from(-5_i32), BinaryOp::Mul)?,
     &NegInfinity
   ));
   assert!(is_numeric(
-    &numeric_pair(Infinity, PgNumeric::from(-2_i32), BinaryOp::Div)?,
+    &numeric_pair(Infinity, SqlDecimal::from(-2_i32), BinaryOp::Div)?,
     &NegInfinity
   ));
   assert!(matches!(
-    numeric_pair(Infinity, PgNumeric::from(0_i32), BinaryOp::Div),
+    numeric_pair(Infinity, SqlDecimal::from(0_i32), BinaryOp::Div),
     Err(Error::DivisionByZero)
   ));
   assert!(is_numeric(
-    &numeric_pair(Infinity, PgNumeric::from(5_i32), BinaryOp::Mod)?,
+    &numeric_pair(Infinity, SqlDecimal::from(5_i32), BinaryOp::Mod)?,
     &NaN
   ));
   assert!(is_numeric(
-    &numeric_pair(PgNumeric::from(5_i32), Infinity, BinaryOp::Mod)?,
-    &PgNumeric::from(5_i32)
+    &numeric_pair(SqlDecimal::from(5_i32), Infinity, BinaryOp::Mod)?,
+    &SqlDecimal::from(5_i32)
   ));
   assert!(is_numeric(
     &numeric_pair(Infinity, Infinity, BinaryOp::Div)?,
     &NaN
   ));
   assert!(is_numeric(
-    &numeric_pair(PgNumeric::from(5_i32), Infinity, BinaryOp::Div)?,
-    &PgNumeric::from(0_i32)
+    &numeric_pair(SqlDecimal::from(5_i32), Infinity, BinaryOp::Div)?,
+    &SqlDecimal::from(0_i32)
   ));
   Ok(())
 }

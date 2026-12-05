@@ -31,13 +31,27 @@ fn sqlstate_maps_every_category() {
 }
 
 #[test]
+fn diag_uses_neutral_table_wording() {
+  let diag = Error::UndefinedTable("orders").to_diag();
+  assert_eq!(diag.message.as_str(), "table \"orders\" does not exist");
+  assert_eq!(diag.table.as_deref(), Some("orders"));
+
+  let duplicate = Error::DuplicateTable("orders").to_diag();
+  assert_eq!(
+    duplicate.message.as_str(),
+    "table \"orders\" already exists"
+  );
+  assert_eq!(duplicate.table.as_deref(), Some("orders"));
+}
+
+#[test]
 fn conflict_is_retryable() {
   assert!(Error::Conflict.is_retryable());
   assert!(!Error::Permission.is_retryable());
 }
 
 #[test]
-fn text_and_parameter_errors_use_standard_sqlstates() {
+fn text_and_parameter_error_use_standard_sqlstate() {
   assert_eq!(Error::InvalidText("array").sqlstate(), "22P02");
   assert_eq!(Error::InvalidParameter("jsonb").sqlstate(), "22023");
   assert_eq!(

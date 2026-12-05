@@ -9,8 +9,8 @@
 use core::str;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, JsonbDoc, Oid, OwnedDatum, PgArray, PgInterval, PgNumeric, RoleId,
-  RoleScope, SchemaId, ScopeId, SqlType, StorageEpoch, StorageTier, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, JsonbDoc, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId, SqlArray,
+  SqlDecimal, SqlInterval, SqlType, StorageEpoch, StorageTier, TableId, TenantId, TierPolicy,
   TierWritePolicy, TimeoutCeiling, Tso,
 };
 use hipstr::{LocalHipByt, LocalHipStr};
@@ -562,11 +562,11 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
 fn encode_column(w: &mut Writer, column: &ColumnMeta) -> Result<()> {
   w.u32(column.col_id.get());
   w.text(column.name.as_str())?;
-  w.u32(column.pg_type.oid().0);
+  w.u32(column.pg_type.type_id());
   match column.elem_type {
     Some(elem) => {
       w.u8(1);
-      w.u32(elem.oid().0);
+      w.u32(elem.type_id());
     }
     None => w.u8(0),
   }
@@ -587,10 +587,10 @@ fn encode_column(w: &mut Writer, column: &ColumnMeta) -> Result<()> {
 fn decode_column(r: &mut Reader<'_>) -> Result<ColumnMeta> {
   let col_id = ColId::new(r.u32()?);
   let name = r.text()?;
-  let pg_type = SqlType::from_oid(Oid::new(r.u32()?)).ok_or(Error::CorruptValue)?;
+  let pg_type = SqlType::from_type_id(r.u32()?).ok_or(Error::CorruptValue)?;
   let elem_type = match r.u8()? {
     0 => None,
-    1 => Some(SqlType::from_oid(Oid::new(r.u32()?)).ok_or(Error::CorruptValue)?),
+    1 => Some(SqlType::from_type_id(r.u32()?).ok_or(Error::CorruptValue)?),
     _ => return Err(Error::CorruptValue),
   };
   let typmod = r.i32()?;
@@ -874,7 +874,7 @@ fn decode_datum(r: &mut Reader<'_>) -> Result<OwnedDatum> {
     datum_tag::DATE => OwnedDatum::Date(r.i32()?),
     datum_tag::TIME => OwnedDatum::Time(r.i64()?),
     datum_tag::TIME_TZ => OwnedDatum::TimeTz(r.i64()?, r.i32()?),
-    datum_tag::INTERVAL => OwnedDatum::Interval(PgInterval {
+    datum_tag::INTERVAL => OwnedDatum::Interval(SqlInterval {
       month: r.i32()?,
       day: r.i32()?,
       micro: r.i64()?,
@@ -905,11 +905,11 @@ fn decode_datum(r: &mut Reader<'_>) -> Result<OwnedDatum> {
     ),
     datum_tag::NUMERIC => OwnedDatum::Numeric(
       r.str_ref()?
-        .parse::<PgNumeric>()
+        .parse::<SqlDecimal>()
         .map_err(|_| Error::CorruptValue)?,
     ),
     datum_tag::ARRAY => OwnedDatum::Array(
-      PgArray::from_raw_bytes(LocalHipByt::from(r.raw()?)).ok_or(Error::CorruptValue)?,
+      SqlArray::from_raw_bytes(LocalHipByt::from(r.raw()?)).ok_or(Error::CorruptValue)?,
     ),
     _ => return Err(Error::CorruptValue),
   })

@@ -12,7 +12,7 @@
 
 use core::str::from_utf8;
 
-use anydb_base::PgNumeric;
+use anydb_base::SqlDecimal;
 
 use crate::{
   error::{Error, Result},
@@ -313,12 +313,12 @@ pub fn decode_decimal(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
   DecimalRef::new(raw)?.write_text(out)
 }
 
-/// Decodes a `MyDecimal` payload into a [`PgNumeric`] without re-parsing text
+/// Decodes a `MyDecimal` payload into a [`SqlDecimal`] without re-parsing text
 /// for values whose unscaled coefficient fits `i128`.
-pub fn decode_numeric(raw: &[u8]) -> Result<PgNumeric> {
+pub fn decode_numeric(raw: &[u8]) -> Result<SqlDecimal> {
   let decimal = DecimalRef::new(raw)?;
   if let Some((coef, scale)) = decimal.small_coefficient() {
-    return Ok(PgNumeric::small(coef, scale));
+    return Ok(SqlDecimal::small(coef, scale));
   }
   let mut text = Vec::with_capacity(decimal.precision as usize + 2);
   decimal.write_text(&mut text)?;
@@ -334,7 +334,7 @@ pub fn decode_numeric(raw: &[u8]) -> Result<PgNumeric> {
 /// Infinity < NaN`), then an adjusted exponent and the normalized significant
 /// digits. Negative bodies are bitwise complemented so larger magnitudes sort
 /// first while equal values (`1.5` and `1.50`) share one key.
-pub fn encode_numeric_key(value: &PgNumeric) -> Vec<u8> {
+pub fn encode_numeric_key(value: &SqlDecimal) -> Vec<u8> {
   const NEG_INFINITY: u8 = 0x00;
   const NEGATIVE: u8 = 0x01;
   const ZERO: u8 = 0x02;

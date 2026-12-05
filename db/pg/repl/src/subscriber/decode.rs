@@ -335,7 +335,7 @@ pub(crate) fn resolve_wire_type(
   } else if let Some(elem) = OidMap::element_type(Oid(remote_oid)) {
     (Some(SqlType::AnyArray), Some(elem))
   } else {
-    (SqlType::from_oid(Oid(remote_oid)), None)
+    (OidMap::from_oid(Oid(remote_oid)), None)
   }
 }
 
@@ -359,7 +359,7 @@ pub fn decode_inbound_row(
           oid_map
             .resolve(elem_oid)
             .or(col.elem_type)
-            .or_else(|| SqlType::from_oid(Oid(elem_oid)))
+            .or_else(|| OidMap::from_oid(Oid(elem_oid)))
         })
       } else {
         decode_pg_array_text(col.elem_type.unwrap_or(SqlType::Text), raw)

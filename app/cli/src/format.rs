@@ -4,7 +4,7 @@ use core::{fmt::Write as _, result::Result as CoreResult};
 use std::io::Write;
 
 use anydb_base::{Oid, SqlType};
-use anydb_pg_proto::FormatCode;
+use anydb_pg_proto::{FormatCode, type_from_oid, type_oid};
 
 use crate::{cfg::OutputFormat, error::Result};
 
@@ -46,7 +46,7 @@ impl ResultSet {
   pub fn text(name: &str, value_li: Vec<String>) -> Self {
     let column = Column {
       name: String::from(name),
-      type_oid: SqlType::Text.oid().get(),
+      type_oid: type_oid(SqlType::Text).get(),
       format: FormatCode::Text,
     };
     let row_li = value_li
@@ -76,7 +76,7 @@ impl ResultSet {
       .iter()
       .map(|(name, sql_type)| Column {
         name: String::from(*name),
-        type_oid: sql_type.oid().get(),
+        type_oid: type_oid(*sql_type).get(),
         format: FormatCode::Text,
       })
       .collect();
@@ -322,7 +322,7 @@ fn write_json<W: Write + ?Sized>(out: &mut W, set: &ResultSet) -> Result<()> {
   let type_li: Vec<Option<SqlType>> = set
     .column_li
     .iter()
-    .map(|column| SqlType::from_oid(Oid::new(column.type_oid)))
+    .map(|column| type_from_oid(Oid::new(column.type_oid)))
     .collect();
   out.write_all(b"[\n")?;
   for (row_index, row) in set.row_li.iter().enumerate() {

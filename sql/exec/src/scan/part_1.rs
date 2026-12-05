@@ -418,7 +418,7 @@ fn copr_value(value: &CoprValue, ty: SqlType) -> OwnedDatum {
     CoprValue::Text(raw) => copr_text(raw, ty),
     CoprValue::Vector(raw) => OwnedDatum::Vector(raw.clone()),
     CoprValue::Decimal(raw) => match copr_decimal(raw) {
-      Some(decimal) => OwnedDatum::Numeric(PgNumeric::finite(decimal)),
+      Some(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
       None => OwnedDatum::Null,
     },
   }
@@ -461,7 +461,7 @@ fn copr_int(raw: i64, ty: SqlType) -> OwnedDatum {
     SqlType::Timestamp | SqlType::TimestampTz => {
       Timestamp::from_microsecond(raw).map_or(OwnedDatum::Null, OwnedDatum::Timestamp)
     }
-    SqlType::Interval => OwnedDatum::Interval(anydb_base::PgInterval {
+    SqlType::Interval => OwnedDatum::Interval(anydb_base::SqlInterval {
       month: 0,
       day: 0,
       micro: raw,
@@ -534,7 +534,7 @@ fn copr_text(raw: &str, ty: SqlType) -> OwnedDatum {
 
 fn numeric_from_text(raw: &str) -> OwnedDatum {
   match raw.parse::<bigdecimal::BigDecimal>() {
-    Ok(decimal) => OwnedDatum::Numeric(PgNumeric::finite(decimal)),
+    Ok(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
     Err(_) => OwnedDatum::Null,
   }
 }

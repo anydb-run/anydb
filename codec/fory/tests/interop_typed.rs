@@ -5,7 +5,7 @@
 )]
 use std::collections::{BTreeMap, HashMap};
 
-use anydb_base::{ColId, Datum, PgNumeric, RowSlice};
+use anydb_base::{ColId, Datum, RowSlice, SqlDecimal};
 use anydb_fory::{
   DecodeContext, EncodeContext, FieldDef, ForyDecode, ForyEncode, ForyType, ForyTypeDef,
   Projection, Result, TableCodec, TypeCatalog, TypeDef, encode_payload, encode_shared, type_id,
@@ -355,7 +355,7 @@ fn typed_struct_collection_match_official_wire() {
 
 #[test]
 fn decimal_round_trip_and_official_interop() {
-  let value = PgNumeric::from(123_456i128);
+  let value = SqlDecimal::from(123_456i128);
   let schema = TypeDef::new(90, "Num", vec![field(0, "v", ForyType::Decimal, false)]).unwrap();
   let mut row = RowSlice::new();
   row.push(Datum::Numeric(&value));

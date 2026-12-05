@@ -9,7 +9,7 @@ use core::{fmt, mem::size_of};
 use crate::error::{Error, Result};
 
 /// Byte length of an encoded TiKV [`Tso`].
-pub const TSO_LEN: usize = size_of::<u64>();
+pub(crate) const TSO_LEN: usize = size_of::<u64>();
 
 /// Number of low-order bits allocated to the logical counter inside a [`Tso`].
 pub const TSO_LOGICAL_BITS: u32 = 18;

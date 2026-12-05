@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::{Datum, PgNumeric, SqlType};
+use anydb_base::{Datum, SqlDecimal, SqlType};
 use anydb_int::{ExtInt, Int128 as Ext128, Uint128 as ExtU128};
 
 use super::{super::EvalCtx, *};
@@ -668,9 +668,13 @@ pub(crate) fn numeric_binary<'a>(
 }
 
 /// Applies `numeric` arithmetic with PostgreSQL special-value rules.
-pub(crate) fn numeric_apply(op: BinaryOp, left: PgNumeric, right: PgNumeric) -> Result<PgNumeric> {
+pub(crate) fn numeric_apply(
+  op: BinaryOp,
+  left: SqlDecimal,
+  right: SqlDecimal,
+) -> Result<SqlDecimal> {
   if left.is_nan() || right.is_nan() {
-    return Ok(PgNumeric::NaN);
+    return Ok(SqlDecimal::NaN);
   }
   if !left.is_finite() || !right.is_finite() {
     return numeric_special(op, &left, &right);
@@ -686,19 +690,19 @@ pub(crate) fn numeric_apply(op: BinaryOp, left: PgNumeric, right: PgNumeric) -> 
 }
 
 /// Infinity of the requested sign.
-pub(crate) fn infinity(negative: bool) -> PgNumeric {
+pub(crate) fn infinity(negative: bool) -> SqlDecimal {
   if negative {
-    PgNumeric::NegInfinity
+    SqlDecimal::NegInfinity
   } else {
-    PgNumeric::Infinity
+    SqlDecimal::Infinity
   }
 }
 
 /// Sign of one infinite operand, or `None` for a finite value.
-pub(crate) fn infinity_sign(value: &PgNumeric) -> Option<bool> {
+pub(crate) fn infinity_sign(value: &SqlDecimal) -> Option<bool> {
   match value {
-    PgNumeric::Infinity => Some(false),
-    PgNumeric::NegInfinity => Some(true),
+    SqlDecimal::Infinity => Some(false),
+    SqlDecimal::NegInfinity => Some(true),
     _ => None,
   }
 }
@@ -706,20 +710,20 @@ pub(crate) fn infinity_sign(value: &PgNumeric) -> Option<bool> {
 /// Applies an operator when at least one `numeric` operand is infinite.
 pub(crate) fn numeric_special(
   op: BinaryOp,
-  left: &PgNumeric,
-  right: &PgNumeric,
-) -> Result<PgNumeric> {
+  left: &SqlDecimal,
+  right: &SqlDecimal,
+) -> Result<SqlDecimal> {
   let left_inf = infinity_sign(left);
   let right_inf = infinity_sign(right);
   match op {
     BinaryOp::Add => match (left_inf, right_inf) {
-      (Some(left), Some(right)) if left != right => Ok(PgNumeric::NaN),
+      (Some(left), Some(right)) if left != right => Ok(SqlDecimal::NaN),
       (Some(left), _) => Ok(infinity(left)),
       (_, Some(right)) => Ok(infinity(right)),
       _ => Err(Error::InvalidArgument("numeric special add")),
     },
     BinaryOp::Sub => match (left_inf, right_inf) {
-      (Some(left), Some(right)) if left == right => Ok(PgNumeric::NaN),
+      (Some(left), Some(right)) if left == right => Ok(SqlDecimal::NaN),
       (Some(left), _) => Ok(infinity(left)),
       // `finite - Infinity` flips the right sign.
       (_, Some(right)) => Ok(infinity(!right)),
@@ -727,7 +731,7 @@ pub(crate) fn numeric_special(
     },
     BinaryOp::Mul => {
       if left.is_zero() || right.is_zero() {
-        return Ok(PgNumeric::NaN);
+        return Ok(SqlDecimal::NaN);
       }
       Ok(infinity(left.is_negative() ^ right.is_negative()))
     }
@@ -737,9 +741,9 @@ pub(crate) fn numeric_special(
       }
       if right_inf.is_some() {
         return if left_inf.is_some() {
-          Ok(PgNumeric::NaN)
+          Ok(SqlDecimal::NaN)
         } else {
-          Ok(PgNumeric::from(0_i32))
+          Ok(SqlDecimal::from(0_i32))
         };
       }
       Ok(infinity(left.is_negative() ^ right.is_negative()))
@@ -749,7 +753,7 @@ pub(crate) fn numeric_special(
         return Err(Error::DivisionByZero);
       }
       if left_inf.is_some() {
-        Ok(PgNumeric::NaN)
+        Ok(SqlDecimal::NaN)
       } else {
         Ok(left.clone())
       }
