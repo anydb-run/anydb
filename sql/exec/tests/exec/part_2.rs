@@ -214,6 +214,22 @@ fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
 }
 
 #[test]
+fn datum_text_formats_float_and_scalar() {
+  let case_li = [
+    (OwnedDatum::Float4(0.1_f32), "0.1"),
+    (OwnedDatum::Float8(f64::INFINITY), "Infinity"),
+    (OwnedDatum::Float8(f64::NEG_INFINITY), "-Infinity"),
+    (OwnedDatum::Float8(f64::NAN), "NaN"),
+    (OwnedDatum::Bool(true), "t"),
+    (OwnedDatum::Bool(false), "f"),
+    (OwnedDatum::Null, "NULL"),
+  ];
+  for (value, expected) in case_li {
+    assert_eq!(datum_text(&value), expected, "{value:?}");
+  }
+}
+
+#[test]
 fn cmp_datum_orders_oid_and_non_finite_numeric_against_int8() {
   let int8 = OwnedDatum::Int8(7);
   let oid = OwnedDatum::Oid(7);

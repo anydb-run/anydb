@@ -23,7 +23,7 @@ use anydb_tuple::{
 };
 use hipstr::{LocalHipByt, LocalHipStr};
 use ipnet::IpNet;
-use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use jiff::{Timestamp, tz::TimeZone};
 use smallvec::SmallVec;
 use uuid::Uuid;
 
@@ -290,41 +290,21 @@ fn pack_micros(micros: i64) -> Result<MyTime> {
   })
 }
 
-/// Rebuilds the UTC midnight microseconds of one packed time.
-fn unpack_midnight(time: MyTime) -> Result<i64> {
-  let year = i16::try_from(time.year).map_err(|_| Error::CorruptRow("packed year"))?;
-  let month = i8::try_from(time.month).map_err(|_| Error::CorruptRow("packed month"))?;
-  let day = i8::try_from(time.day).map_err(|_| Error::CorruptRow("packed day"))?;
-  Ok(
-    Date::new(year, month, day)
-      .map_err(|_| Error::CorruptRow("packed date"))?
-      .to_zoned_datetime(TimeZone::UTC)
-      .map_err(|_| Error::CorruptRow("packed date"))?
-      .timestamp()
-      .as_microsecond(),
-  )
-}
-
 /// Unpacks one packed `date` into Unix days.
 fn unpack_date(time: MyTime) -> Result<i32> {
-  let midnight = unpack_midnight(time)?;
-  i32::try_from(midnight.div_euclid(MICRO_PER_DAY))
-    .map_err(|_| Error::CorruptRow("date out of range"))
+  time
+    .to_unix_day()
+    .map_err(|_| Error::CorruptRow("packed date"))
 }
 
 /// Unpacks one packed `timestamp` into Unix microseconds.
 fn unpack_timestamp(time: MyTime) -> Result<Timestamp> {
-  let midnight = unpack_midnight(time)?;
-  let offset = i64::from(time.hour)
-    .checked_mul(3_600_000_000)
-    .and_then(|value| value.checked_add(i64::from(time.minute) * 60_000_000))
-    .and_then(|value| value.checked_add(i64::from(time.second) * 1_000_000))
-    .and_then(|value| value.checked_add(i64::from(time.micro)))
-    .ok_or(Error::CorruptRow("timestamp out of range"))?;
-  let micros = midnight
-    .checked_add(offset)
-    .ok_or(Error::CorruptRow("timestamp out of range"))?;
-  Timestamp::from_microsecond(micros).map_err(|_| Error::CorruptRow("timestamp value"))
+  time
+    .to_unix_micro()
+    .map_err(|_| Error::CorruptRow("packed timestamp"))
+    .and_then(|micros| {
+      Timestamp::from_microsecond(micros).map_err(|_| Error::CorruptRow("timestamp value"))
+    })
 }
 
 /// Splits the sixteen-byte interval payload.

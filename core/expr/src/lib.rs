@@ -27,3 +27,4 @@ pub use ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp};
 pub use pushdown::{
   CollationHint, ColumnHint, PushdownGuard, SchemaHint, TiKvPushdownPolicy, is_tikv_pushable,
 };
+pub use text::datum_to_text;

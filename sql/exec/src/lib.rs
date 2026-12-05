@@ -63,7 +63,7 @@ pub use eval::{
   eval_expr_with_col_li_env, eval_expr_with_env, eval_expr_with_offset, eval_expr_with_offset_env,
   eval_plugin_srf, eval_row_async, predicate_holds, predicate_holds_env,
 };
-pub use expr::{Predicate, ScalarExpr, cmp_datum};
+pub use expr::{Predicate, ScalarExpr, cmp_datum, datum_text};
 pub use operator::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, ExecutorMeta,
