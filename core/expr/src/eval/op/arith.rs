@@ -698,97 +698,18 @@ pub(crate) fn numeric_binary<'a>(
   Ok(Datum::Numeric(ctx.alloc_numeric(value)))
 }
 
-/// Applies `numeric` arithmetic with PostgreSQL special-value rules.
+/// Applies `numeric` arithmetic; `SqlDecimal` owns the special-value rules.
 pub(crate) fn numeric_apply(
   op: BinaryOp,
   left: SqlDecimal,
   right: SqlDecimal,
 ) -> Result<SqlDecimal> {
-  if left.is_nan() || right.is_nan() {
-    return Ok(SqlDecimal::NaN);
-  }
-  if !left.is_finite() || !right.is_finite() {
-    return numeric_special(op, &left, &right);
-  }
   match op {
     BinaryOp::Add => Ok(left.add_ref(&right)),
     BinaryOp::Sub => Ok(left.sub_ref(&right)),
     BinaryOp::Mul => Ok(left.mul_ref(&right)),
     BinaryOp::Div => left.div_ref(&right).ok_or(Error::DivisionByZero),
     BinaryOp::Mod => left.rem_ref(&right).ok_or(Error::DivisionByZero),
-    _ => Err(Error::InvalidArgument("unsupported numeric operator")),
-  }
-}
-
-/// Infinity of the requested sign.
-pub(crate) fn infinity(negative: bool) -> SqlDecimal {
-  if negative {
-    SqlDecimal::NegInfinity
-  } else {
-    SqlDecimal::Infinity
-  }
-}
-
-/// Sign of one infinite operand, or `None` for a finite value.
-pub(crate) fn infinity_sign(value: &SqlDecimal) -> Option<bool> {
-  match value {
-    SqlDecimal::Infinity => Some(false),
-    SqlDecimal::NegInfinity => Some(true),
-    _ => None,
-  }
-}
-
-/// Applies an operator when at least one `numeric` operand is infinite.
-pub(crate) fn numeric_special(
-  op: BinaryOp,
-  left: &SqlDecimal,
-  right: &SqlDecimal,
-) -> Result<SqlDecimal> {
-  let left_inf = infinity_sign(left);
-  let right_inf = infinity_sign(right);
-  match op {
-    BinaryOp::Add => match (left_inf, right_inf) {
-      (Some(left), Some(right)) if left != right => Ok(SqlDecimal::NaN),
-      (Some(left), _) => Ok(infinity(left)),
-      (_, Some(right)) => Ok(infinity(right)),
-      _ => Err(Error::InvalidArgument("numeric special add")),
-    },
-    BinaryOp::Sub => match (left_inf, right_inf) {
-      (Some(left), Some(right)) if left == right => Ok(SqlDecimal::NaN),
-      (Some(left), _) => Ok(infinity(left)),
-      // `finite - Infinity` flips the right sign.
-      (_, Some(right)) => Ok(infinity(!right)),
-      _ => Err(Error::InvalidArgument("numeric special sub")),
-    },
-    BinaryOp::Mul => {
-      if left.is_zero() || right.is_zero() {
-        return Ok(SqlDecimal::NaN);
-      }
-      Ok(infinity(left.is_negative() ^ right.is_negative()))
-    }
-    BinaryOp::Div => {
-      if right.is_zero() {
-        return Err(Error::DivisionByZero);
-      }
-      if right_inf.is_some() {
-        return if left_inf.is_some() {
-          Ok(SqlDecimal::NaN)
-        } else {
-          Ok(SqlDecimal::from(0_i32))
-        };
-      }
-      Ok(infinity(left.is_negative() ^ right.is_negative()))
-    }
-    BinaryOp::Mod => {
-      if right.is_zero() {
-        return Err(Error::DivisionByZero);
-      }
-      if left_inf.is_some() {
-        Ok(SqlDecimal::NaN)
-      } else {
-        Ok(left.clone())
-      }
-    }
     _ => Err(Error::InvalidArgument("unsupported numeric operator")),
   }
 }
