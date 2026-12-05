@@ -275,7 +275,10 @@ pub fn encode_pk_col_bytes(val: &OwnedDatum, col_ty: SqlType, out: &mut IndexKey
       Some(v) => Datum::Bool(v != 0),
       None => raw_datum,
     },
-    SqlType::Float4 | SqlType::Float8 => match raw_datum {
+    SqlType::Float4
+    | SqlType::Float8
+    | SqlType::BinaryFloat
+    | SqlType::BinaryDouble => match raw_datum {
       Datum::Float4(v) => Datum::Float8(f64::from(v)),
       Datum::Int1(v) => Datum::Float8(f64::from(v)),
       Datum::Int2(v) => Datum::Float8(f64::from(v)),
@@ -283,12 +286,17 @@ pub fn encode_pk_col_bytes(val: &OwnedDatum, col_ty: SqlType, out: &mut IndexKey
       Datum::Int8(v) => Datum::Float8(v as f64),
       _ => raw_datum,
     },
-    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Oid => {
-      match datum_to_i64(val) {
-        Some(v) if v >= 0 => Datum::Uint8(v as u64),
-        _ => raw_datum,
-      }
-    }
+    SqlType::Uint1
+    | SqlType::Uint2
+    | SqlType::Uint4
+    | SqlType::Uint8
+    | SqlType::Oid
+    | SqlType::Set64
+    | SqlType::Xid
+    | SqlType::Cid => match datum_to_i64(val) {
+      Some(v) if v >= 0 => Datum::Uint8(v as u64),
+      _ => raw_datum,
+    },
     SqlType::Date => match raw_datum {
       Datum::Int4(v) => Datum::Date(v),
       _ => raw_datum,

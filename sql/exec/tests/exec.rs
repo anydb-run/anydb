@@ -8,8 +8,8 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, JsonbDoc, LockStrength, LockWait, OwnedDatum, RoleId, SchemaId,
-  SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, Datum, IndexId, JsonbDoc, LockStrength, LockWait, OwnedDatum, RoleId,
+  SchemaId, SqlDecimal, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
@@ -19,9 +19,9 @@ use anydb_exec::{
   IndexLookUpExec, JoinKind, LimitExec, MergeJoinExec, PhysExec, PkKeySource, PkLookupJoinCfg,
   PkLookupJoinExec, PointGetExec, Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec,
   SortKeySpec, SortedExec, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec, cmp_datum,
-  cmp_row, decode_response, decode_response_with_default,
+  cmp_row, decode_response, decode_response_with_default, encode_pk_col_bytes,
 };
-use anydb_index::Handle;
+use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
 use anydb_kv::{
   CoprRow, CoprValue, DagPlan, KvBackend, LocalRegionCache, MockCluster, MockTiKvClient,
 };

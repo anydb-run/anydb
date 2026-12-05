@@ -834,7 +834,7 @@ enum Kind {
 /// Widens two operand types like the pushdown classifier, so mixed operands
 /// pick the same typed signature the optimizer assumed. Incompatible families
 /// yield `None` instead of silently keeping the left operand.
-fn wider_sql_type(left: SqlType, right: SqlType) -> Option<SqlType> {
+pub fn wider_sql_type(left: SqlType, right: SqlType) -> Option<SqlType> {
   if left == right {
     return Some(left);
   }
@@ -873,7 +873,15 @@ fn wider_sql_type(left: SqlType, right: SqlType) -> Option<SqlType> {
 fn is_unsigned_type(kind: SqlType) -> bool {
   matches!(
     kind,
-    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
+    SqlType::Uint1
+      | SqlType::Uint2
+      | SqlType::Uint4
+      | SqlType::Uint8
+      | SqlType::Uint128
+      | SqlType::Oid
+      | SqlType::Set64
+      | SqlType::Xid
+      | SqlType::Cid
   )
 }
 
@@ -882,14 +890,22 @@ fn is_unsigned_type(kind: SqlType) -> bool {
 fn is_text_type(kind: SqlType) -> bool {
   matches!(
     kind,
-    SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Char | SqlType::Name
+    SqlType::Text
+      | SqlType::Varchar
+      | SqlType::Bpchar
+      | SqlType::Char
+      | SqlType::Name
+      | SqlType::Clob
   )
 }
 
 /// Whether a type is binary floating point.
 #[inline]
 fn is_float_type(kind: SqlType) -> bool {
-  matches!(kind, SqlType::Float4 | SqlType::Float8)
+  matches!(
+    kind,
+    SqlType::Float4 | SqlType::Float8 | SqlType::BinaryFloat | SqlType::BinaryDouble
+  )
 }
 
 /// Whether a type widens exactly into `numeric`.
@@ -914,6 +930,10 @@ fn is_integer_type(kind: SqlType) -> bool {
       | SqlType::Int128
       | SqlType::Uint128
       | SqlType::Year
+      | SqlType::Oid
+      | SqlType::Set64
+      | SqlType::Xid
+      | SqlType::Cid
   )
 }
 
@@ -923,8 +943,8 @@ fn integer_rank(kind: SqlType) -> u8 {
   match kind {
     SqlType::Int1 | SqlType::Uint1 => 1,
     SqlType::Int2 | SqlType::Uint2 | SqlType::Year => 2,
-    SqlType::Int4 | SqlType::Uint4 => 4,
-    SqlType::Int8 | SqlType::Uint8 => 8,
+    SqlType::Int4 | SqlType::Uint4 | SqlType::Oid | SqlType::Xid | SqlType::Cid => 4,
+    SqlType::Int8 | SqlType::Uint8 | SqlType::Set64 => 8,
     _ => 16,
   }
 }

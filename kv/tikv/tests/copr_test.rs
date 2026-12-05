@@ -9,7 +9,7 @@ use anydb_expr::{
 use anydb_kv::{
   CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, KvClient, MockCluster, MockTiKvClient,
   aggregate, column_ref, compare, compile_expr_ir, int_literal, order_by, vector_distance,
-  vector_literal,
+  vector_literal, wider_sql_type,
 };
 use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
 use hio::MockRuntime;
@@ -336,6 +336,21 @@ fn mixed_numeric_operand_uses_wider_signature() -> TestResult {
     &bool_hint,
     ScalarFuncSig::CaseWhenReal,
   )
+}
+
+#[test]
+fn extended_types_widen_mixed_pushdown_signatures() {
+  let case_li = [
+    (SqlType::BinaryFloat, SqlType::Float8, SqlType::Float8),
+    (SqlType::BinaryFloat, SqlType::Int4, SqlType::Float8),
+    (SqlType::Clob, SqlType::Text, SqlType::Text),
+    (SqlType::Oid, SqlType::Uint4, SqlType::Oid),
+    (SqlType::Xid, SqlType::Uint8, SqlType::Uint8),
+    (SqlType::Set64, SqlType::Uint4, SqlType::Set64),
+  ];
+  for (left, right, expected) in case_li {
+    assert_eq!(wider_sql_type(left, right), Some(expected));
+  }
 }
 
 #[test]

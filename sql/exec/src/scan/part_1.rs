@@ -442,12 +442,10 @@ fn copr_int(raw: i64, ty: SqlType) -> OwnedDatum {
     SqlType::Uint2 => {
       OwnedDatum::Uint2(u16::try_from(raw).unwrap_or(if raw < 0 { u16::MIN } else { u16::MAX }))
     }
-    SqlType::Uint4 => {
+    SqlType::Uint4 | SqlType::Xid | SqlType::Cid => {
       OwnedDatum::Uint4(u32::try_from(raw).unwrap_or(if raw < 0 { u32::MIN } else { u32::MAX }))
     }
-    SqlType::Uint8 | SqlType::Xid | SqlType::Cid | SqlType::Set64 => {
-      OwnedDatum::Uint8(u64::try_from(raw).unwrap_or_default())
-    }
+    SqlType::Uint8 | SqlType::Set64 => OwnedDatum::Uint8(u64::try_from(raw).unwrap_or_default()),
     SqlType::Int128 => OwnedDatum::Int128(i128::from(raw)),
     SqlType::Uint128 => OwnedDatum::Uint128(u128::try_from(raw).unwrap_or_default()),
     SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).unwrap_or_default()),
@@ -481,7 +479,9 @@ fn copr_uint(raw: u64, ty: SqlType) -> OwnedDatum {
     SqlType::Int8 => OwnedDatum::Int8(i64::try_from(raw).unwrap_or(i64::MAX)),
     SqlType::Uint1 => OwnedDatum::Uint1(u8::try_from(raw).unwrap_or(u8::MAX)),
     SqlType::Uint2 => OwnedDatum::Uint2(u16::try_from(raw).unwrap_or(u16::MAX)),
-    SqlType::Uint4 => OwnedDatum::Uint4(u32::try_from(raw).unwrap_or(u32::MAX)),
+    SqlType::Uint4 | SqlType::Xid | SqlType::Cid => {
+      OwnedDatum::Uint4(u32::try_from(raw).unwrap_or(u32::MAX))
+    }
     SqlType::Uint128 => OwnedDatum::Uint128(u128::from(raw)),
     SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).unwrap_or(u32::MAX)),
     SqlType::Bool => OwnedDatum::Bool(raw != 0),
