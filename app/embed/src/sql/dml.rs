@@ -224,6 +224,9 @@ pub(crate) async fn run_dml(
     }
     _ => Err(internal("unexpected DML node")),
   }?;
+  // Release the system host (which keeps a clone of the PL host cell) before
+  // flushing, otherwise the staged SPI write set is dropped silently.
+  drop(sys_host);
   pinned(|| flush_exec_host(bridge, ext_pl_host)).await?;
   Ok(out)
 }
@@ -2493,11 +2496,11 @@ fn collect_target_stores(
 ) -> PgResult<Vec<TargetStoreSpec>> {
   if bridge.engine.tier2.is_partitioned(table.name.as_str()) {
     let mut out = Vec::new();
-    let mut stack = bridge.engine.tier2.partition_children(table.name.as_str());
+    let mut stack = bridge.engine.tier2.partition_child_li(table.name.as_str());
     let dir = bridge.engine.dir.borrow();
     while let Some(route) = stack.pop() {
       if bridge.engine.tier2.is_partitioned(&route.child_name) {
-        stack.extend(bridge.engine.tier2.partition_children(&route.child_name));
+        stack.extend(bridge.engine.tier2.partition_child_li(&route.child_name));
         continue;
       }
       if let Some(child_embed) =

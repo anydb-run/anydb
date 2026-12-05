@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
-use anydb::plugin::builtin_plugin_set;
+use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PgPlugin, PluginSet};
 use hio::Runtime;
 

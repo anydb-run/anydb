@@ -4,11 +4,8 @@
 //! recursive CTE, `TableFunc`, `ViewScan`, `SysViewScan`, and `EXPLAIN [ANALYZE | TIKV]`
 //! plan compiles through [`Compiler`] into a vectorized [`PhysExec`] pipeline.
 
-use core::{cell::RefCell, cmp::Ordering, fmt, future::Future, ops::Range, pin::Pin};
-use std::{
-  rc::Rc,
-  time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use core::{cell::RefCell, cmp::Ordering, fmt, future::Future, mem::size_of, ops::Range, pin::Pin};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
   ColId, DatabaseId, Datum, JsonbDoc, JsonbRef, JsonbValRef, KeyBound,
@@ -79,6 +76,9 @@ use crate::{
 /// System-view host used by the embedded PostgreSQL engine.
 pub(crate) type PgHost = SysEvalHost<PgSysViewProvider>;
 
+/// Session GUC assignments staged by plugin calls during one statement.
+pub(crate) type GucUpdateLi = Rc<RefCell<Vec<(String, String)>>>;
+
 /// Shared execution inputs passed from the session into query compilation.
 pub(crate) struct BridgeCtx<'a> {
   pub engine: &'a EngineCtx,
@@ -92,6 +92,8 @@ pub(crate) struct BridgeCtx<'a> {
   pub gin_pushdown_ok: bool,
   pub catalog: Option<&'a EmbedCatalog>,
   pub guc: &'a HashMap<String, String>,
+  /// Session GUC writes staged by plugins during this statement.
+  pub guc_update_li: GucUpdateLi,
   pub budget: TimeoutBudget,
   pub abort: &'a hio_sync::AbortToken,
   pub backend_pid: i32,
@@ -191,13 +193,16 @@ pub(crate) async fn flush_exec_host(
   ctx: &BridgeCtx<'_>,
   pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
 ) -> PgResult<()> {
-  if let Some(cell) = pl_host_cell
-    && let Ok(inner) = Rc::try_unwrap(cell)
-  {
-    let mut host = inner.into_inner();
-    let mut guard = ctx.txn.lock().await;
-    flush_pl_host(ctx.engine, &mut host, &mut guard, &ctx.gin_pending).await?;
-  }
+  let Some(cell) = pl_host_cell else {
+    return Ok(());
+  };
+  // A surviving clone means a caller still holds the host, so its staged
+  // writes would be silently lost. Fail loudly instead of returning Ok.
+  let inner = Rc::try_unwrap(cell)
+    .map_err(|_| internal("PL execution host is still borrowed during flush"))?;
+  let mut host = inner.into_inner();
+  let mut guard = ctx.txn.lock().await;
+  flush_pl_host(ctx.engine, &mut host, &mut guard, &ctx.gin_pending).await?;
   Ok(())
 }
 
@@ -263,6 +268,10 @@ pub(crate) async fn execute_query_plan_rc(
       row_li.extend(chunk.into_row_li());
     }
     drop(exec);
+    // `ExecContext` owns a clone of the system host, which in turn keeps a
+    // clone of the PL host cell. Drop it before flushing so the caller holds
+    // the last strong reference and `Rc::try_unwrap` can move the write set.
+    drop(exec_ctx);
     pinned(|| flush_exec_host(ctx, pl_host_cell)).await?;
     Ok(row_li)
   })
@@ -767,9 +776,10 @@ fn build_snapshot_source(
 fn build_plugin_reg_for_query(
   engine: &EngineCtx,
   pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
+  guc: &HashMap<String, String>,
 ) -> Rc<RefCell<PluginRegistry>> {
   let sql_li = engine.tier2.sql_function_li();
-  if sql_li.is_empty() {
+  if sql_li.is_empty() && guc.is_empty() {
     return Rc::clone(&engine.plugin_reg);
   }
   let mut merged = PluginRegistry::new();
@@ -781,6 +791,12 @@ fn build_plugin_reg_for_query(
   }
   for routine in sql_li {
     merged.register_func(build_sql_udf_plugin_def(&routine, pl_host_cell.clone()));
+  }
+  // Overlay this session's GUC values on the per-query copy. Plugins resolve
+  // GUCs through the registry, so a per-query copy keeps one tenant's values
+  // from escaping into the core-shared registry.
+  for (key, value) in guc {
+    merged.set_guc(key, value.clone());
   }
   Rc::new(RefCell::new(merged))
 }
@@ -841,7 +857,7 @@ fn run_sql_udf_body(
   if let Some(cell) = pl_host_cell {
     let mut host = cell.borrow_mut();
     let mut last_rows = Vec::new();
-    for stmt in util::split_sql_statements(body) {
+    for stmt in util::split_sql_stmt_li(body) {
       let trimmed = stmt.trim();
       if trimmed.is_empty() {
         continue;
@@ -854,7 +870,7 @@ fn run_sql_udf_body(
     return Ok(last_rows);
   }
   let mut last_rows = Vec::new();
-  for stmt in util::split_sql_statements(body) {
+  for stmt in util::split_sql_stmt_li(body) {
     let trimmed = stmt.trim();
     if trimmed.is_empty() {
       continue;
@@ -925,10 +941,9 @@ pub(crate) fn build_sys_host_for_parts(
   let host_guc = Rc::clone(&engine.plugin_host);
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
     let mut reg = reg_guc.borrow_mut();
-    reg.set_guc(name, value);
     host_guc.sync_guc_to_abi(name, value, &mut reg);
   });
-  let plugin_reg = build_plugin_reg_for_query(engine, None);
+  let plugin_reg = build_plugin_reg_for_query(engine, None, guc);
   let host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
     .with_plugin_reg(plugin_reg)
     .with_guc_cb(guc_cb);
@@ -942,14 +957,19 @@ fn build_sys_host_with_pl(
 ) -> Option<Rc<PgHost>> {
   let catalog = ctx.catalog?;
   let source = build_snapshot_source(ctx.engine, ctx.auth, catalog);
-  let reg_guc = Rc::clone(&ctx.engine.plugin_reg);
   let host_guc = Rc::clone(&ctx.engine.plugin_host);
+  let reg_for_abi = Rc::clone(&ctx.engine.plugin_reg);
+  let staged_guc = Rc::clone(&ctx.guc_update_li);
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
-    let mut reg = reg_guc.borrow_mut();
-    reg.set_guc(name, value);
+    // Never write the core-shared registry: stage the assignment so the
+    // owning session can apply it to its private GUC map after the statement.
+    staged_guc
+      .borrow_mut()
+      .push((name.to_owned(), value.to_owned()));
+    let mut reg = reg_for_abi.borrow_mut();
     host_guc.sync_guc_to_abi(name, value, &mut reg);
   });
-  let plugin_reg = build_plugin_reg_for_query(ctx.engine, pl_host_cell);
+  let plugin_reg = build_plugin_reg_for_query(ctx.engine, pl_host_cell, ctx.guc);
   let mut host = SysEvalHost::new(PgSysViewProvider::new(ctx.sys_context(now_sec()), source))
     .with_plugin_reg(plugin_reg)
     .with_guc_cb(guc_cb)
@@ -1054,11 +1074,11 @@ fn make_leaf_fn(
       && tier2_snapshot.is_partitioned(meta.name.as_str())
     {
       let dir_borrow = dir.borrow();
-      let mut stack = tier2_snapshot.partition_children(meta.name.as_str());
+      let mut stack = tier2_snapshot.partition_child_li(meta.name.as_str());
       let mut child_li = Vec::new();
       while let Some(route) = stack.pop() {
         if tier2_snapshot.is_partitioned(&route.child_name) {
-          stack.extend(tier2_snapshot.partition_children(&route.child_name));
+          stack.extend(tier2_snapshot.partition_child_li(&route.child_name));
           continue;
         }
         if let Some(child) = dir_borrow.table(auth.tenant_id, auth.db_id, &route.child_name) {
@@ -1138,7 +1158,7 @@ fn make_leaf_fn(
         }
 
         // 2. Collect local + equivalence-propagated predicates across enclosing filters and inner joins.
-        let pred_ctx = collect_scan_context_preds(
+        let pred_ctx = collect_scan_context_pred(
           plan,
           id,
           scan.filter,
@@ -1283,7 +1303,7 @@ fn make_leaf_fn(
         if let Some((strength, policy)) = scan_lock {
           table_scan = table_scan.with_lock(strength, policy);
         }
-        if let Some(used_slot_li) = compute_scan_used_slots(
+        if let Some(used_slot_li) = compute_scan_used_slot_li(
           plan,
           id,
           projection.len().saturating_add(scan.sys_col_li.len()),
@@ -1322,7 +1342,7 @@ fn make_leaf_fn(
           table_scan = table_scan.with_residual(pred);
           if let Some(filter_expr) = scan.filter {
             let mut filter_slot_li = Vec::new();
-            collect_expr_cols(plan, filter_expr, projection.len(), &mut filter_slot_li);
+            collect_expr_col(plan, filter_expr, projection.len(), &mut filter_slot_li);
             filter_slot_li.sort_unstable();
             filter_slot_li.dedup();
             if !filter_slot_li.is_empty() {
@@ -1367,7 +1387,7 @@ fn make_leaf_fn(
         {
           let eval_slot = eval_slot_val(&param_owned);
           let pred_ctx =
-            collect_scan_context_preds(plan, id, scan.filter, &meta, &projection, &eval_slot);
+            collect_scan_context_pred(plan, id, scan.filter, &meta, &projection, &eval_slot);
           let mut lookup = IndexLookUpExec::from_index(
             store,
             Rc::clone(&txn),
@@ -1410,7 +1430,7 @@ fn make_leaf_fn(
           table_scan = table_scan.with_residual(pred);
           if let Some(filter_expr) = scan.filter {
             let mut filter_slot_li = Vec::new();
-            collect_expr_cols(plan, filter_expr, proj_len, &mut filter_slot_li);
+            collect_expr_col(plan, filter_expr, proj_len, &mut filter_slot_li);
             filter_slot_li.sort_unstable();
             filter_slot_li.dedup();
             if !filter_slot_li.is_empty() {
@@ -1690,7 +1710,7 @@ fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<LeafFn>> {
         }
         let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
           .with_sys_col_li(scan.sys_col_li.clone());
-        if let Some(used_slot_li) = compute_scan_used_slots(
+        if let Some(used_slot_li) = compute_scan_used_slot_li(
           plan,
           id,
           projection.len().saturating_add(scan.sys_col_li.len()),
@@ -2358,7 +2378,7 @@ fn collect_single_col_or_eq(
   target_slot.map(|s| (s, val_li))
 }
 
-fn collect_scan_context_preds(
+fn collect_scan_context_pred(
   plan: &PlanRef<'_>,
   scan_id: PlanId,
   scan_filter: Option<ExprId>,
@@ -3482,7 +3502,7 @@ struct OrRangeCtx<'a> {
   base_ctx: &'a ScanPredContext,
 }
 
-fn merge_key_ranges(mut range_li: TableRangeLi) -> TableRangeLi {
+fn merge_key_range_li(mut range_li: TableRangeLi) -> TableRangeLi {
   range_li.retain(|(start, stop)| match (start, stop) {
     (Some(s), Some(e)) => s < e,
     _ => true,
@@ -3607,7 +3627,7 @@ fn extract_or_pk_range_li(ctx: &OrRangeCtx<'_>, pred_li: &[ExprId]) -> Option<Ta
       }
     }
     if bounded && !raw_ranges.is_empty() {
-      let merged = merge_key_ranges(raw_ranges);
+      let merged = merge_key_range_li(raw_ranges);
       if !merged.is_empty() {
         return Some(merged);
       }
@@ -3654,7 +3674,7 @@ pub(crate) fn extract_dml_pk_range_li(
     build_composite_key_bounds(&[], pk_cols, meta, &pred_ctx, true)
   };
   if !bounds.range_li.is_empty() {
-    let merged = merge_key_ranges(bounds.range_li);
+    let merged = merge_key_range_li(bounds.range_li);
     return (!merged.is_empty()).then_some(merged);
   }
   if bounds.start.is_some() || bounds.stop.is_some() {
@@ -3838,7 +3858,10 @@ pub(crate) fn build_usage_snapshot(
       tenant_id,
       db_id,
       node_id: engine.node_id,
-      storage_byte: committed.processed_byte_cnt,
+      // Storage growth and row counts are not measured at the RPC boundary;
+      // leaving them zero avoids billing read traffic as stored bytes or
+      // write traffic as row writes.
+      storage_byte: 0,
       index_byte: 0,
       storage_byte_sec: 0,
       cpu_ms: (committed.sql_cpu_us + committed.tikv_cpu_us + pending_cpu_us) as f64 / 1000.0,
@@ -3847,7 +3870,7 @@ pub(crate) fn build_usage_snapshot(
       txn_commit_cnt: 0,
       txn_rollback_cnt: 0,
       row_read_cnt: committed.processed_key_cnt,
-      row_write_cnt: committed.write_byte_cnt,
+      row_write_cnt: 0,
       kv_read_byte: committed.processed_byte_cnt,
       kv_write_byte: committed.write_byte_cnt,
       last_rollup_ts: now_sec(),
@@ -3972,19 +3995,8 @@ pub(crate) fn encode_pk_col_bytes(
 /// Encodes the declared primary-key tuple into a storage [`Handle`], or `None` when PK-less.
 pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) -> Option<Handle> {
   let pk_li = pk_col_li(meta)?;
-  if let [single] = pk_li {
-    let val = row
-      .iter()
-      .find(|(cid, _)| *cid == *single)
-      .map_or(&OwnedDatum::Null, |(_, v)| v);
-    if val.is_null() {
-      return None;
-    }
-    return Some(handle_of(val));
-  }
-  let mut buf = IndexKeyBuf::with_capacity(pk_li.len() * 12);
+  let mut val_li: Vec<&OwnedDatum> = Vec::with_capacity(pk_li.len());
   for &cid in pk_li {
-    let col_ty = meta.column(cid).map_or(SqlType::Unknown, |col| col.pg_type);
     let val = row
       .iter()
       .find(|(id, _)| *id == cid)
@@ -3994,9 +4006,17 @@ pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) ->
       // synthetic handle so NOT NULL validation reports the real error.
       return None;
     }
+    val_li.push(val);
+  }
+  if let [single] = val_li.as_slice() {
+    return Some(handle_of(single));
+  }
+  let mut buf = IndexKeyBuf::with_capacity(pk_li.len() * 12);
+  for (&cid, &val) in pk_li.iter().zip(&val_li) {
+    let col_ty = meta.column(cid).map_or(SqlType::Unknown, |col| col.pg_type);
     encode_pk_col_bytes(val, col_ty, &mut buf)?;
   }
-  if buf.len() == 8 {
+  if buf.len() == size_of::<i64>() {
     buf.push(0xff);
   }
   Some(Handle::Common(buf.into_vec()))
@@ -4012,21 +4032,25 @@ pub(crate) fn row_handle_for_insert(
 }
 
 /// Converts a handle datum into its storage [`Handle`].
+///
+/// Integers keep TiKV's native `IntHandle`; every other type uses the
+/// canonical order-preserving encoding from `sql/exec`, so short text and
+/// non-`i64` integers sort identically to the rest of the engine.
 pub(crate) fn handle_of(value: &OwnedDatum) -> Handle {
-  match value {
-    OwnedDatum::Int8(value) => Handle::Int(*value),
-    OwnedDatum::Int4(value) => Handle::Int(i64::from(*value)),
-    OwnedDatum::Int2(value) => Handle::Int(i64::from(*value)),
-    other => {
-      let mut bytes = datum_text(other).unwrap_or_default();
-      if bytes.len() < 4 {
-        let orig_len = u8::try_from(bytes.len()).unwrap_or(0);
-        bytes.resize(8, 0);
-        bytes.push(orig_len);
-      }
-      Handle::Common(bytes)
-    }
+  if let Some(num) = datum_to_i64(value) {
+    return Handle::Int(num);
   }
+  let col_ty = value.sql_type().unwrap_or(SqlType::Unknown);
+  let mut buf = IndexKeyBuf::with_capacity(16);
+  if encode_pk_col_bytes(value, col_ty, &mut buf).is_some() {
+    if buf.len() == size_of::<i64>() {
+      buf.push(0xff);
+    }
+    return Handle::Common(buf.into_vec());
+  }
+  let mut lossy = IndexKeyBuf::with_capacity(16);
+  let _ = encode_key_col_into(Datum::Null, &mut lossy);
+  Handle::Common(lossy.into_vec())
 }
 
 /// Converts a row into a full [`RowImage`] ordered by `meta.column_li`.
@@ -4274,7 +4298,12 @@ fn build_explain_name_src(engine: &EngineCtx, auth: &SessionIdentity) -> Explain
   let dir = engine.dir.borrow();
   let relation_li = dir
     .table_li(auth.tenant_id, auth.db_id)
-    .map(|(name, table)| (table.meta.table_id, RelationName::new("public", name)))
+    .map(|(name, table)| {
+      let schema = dir
+        .schema_by_id(auth.tenant_id, auth.db_id, table.meta.schema_id)
+        .map_or("public", |schema| schema.name.as_str());
+      (table.meta.table_id, RelationName::new(schema, name))
+    })
     .collect();
   let view_li = RELATION_LI
     .iter()
@@ -4323,7 +4352,7 @@ impl ExplainStat for AnalyzeStatSrc {
 /// Computes which output slots of `scan_id` are actually referenced by its
 /// enclosing filter/project/aggregate chain so unreferenced columns can be skipped
 /// during `decode_row`.
-fn compute_scan_used_slots(
+fn compute_scan_used_slot_li(
   plan: &PlanRef<'_>,
   scan_id: PlanId,
   scan_width: usize,
@@ -4339,14 +4368,14 @@ fn compute_scan_used_slots(
   if let Some(PlanNode::Scan(scan)) = plan.node(scan_id)
     && let Some(filter) = scan.filter
   {
-    collect_expr_cols(plan, filter, scan_width, &mut used);
+    collect_expr_col(plan, filter, scan_width, &mut used);
   }
   let mut cur = scan_id;
   loop {
     let parent_id = unique_plan_parent(plan, cur)?;
     match plan.node(parent_id)? {
       PlanNode::Filter { pred, .. } => {
-        collect_expr_cols(plan, *pred, scan_width, &mut used);
+        collect_expr_col(plan, *pred, scan_width, &mut used);
         cur = parent_id;
       }
       PlanNode::Project { item_li, .. } => {
@@ -4354,7 +4383,7 @@ fn compute_scan_used_slots(
           .project_item_li
           .get(item_li.start as usize..item_li.end as usize)?;
         for item in slice {
-          collect_expr_cols(plan, item.expr, scan_width, &mut used);
+          collect_expr_col(plan, item.expr, scan_width, &mut used);
         }
         break;
       }
@@ -4363,7 +4392,7 @@ fn compute_scan_used_slots(
           .expr_ref_li
           .get(agg.group_li.start as usize..agg.group_li.end as usize)?;
         for &expr in group_slice {
-          collect_expr_cols(plan, expr, scan_width, &mut used);
+          collect_expr_col(plan, expr, scan_width, &mut used);
         }
         let agg_ref_slice = plan
           .agg_ref_li
@@ -4371,13 +4400,13 @@ fn compute_scan_used_slots(
         for &idx in agg_ref_slice {
           let item = plan.agg_item_li.get(idx as usize)?;
           if let Some(arg) = item.arg {
-            collect_expr_cols(plan, arg, scan_width, &mut used);
+            collect_expr_col(plan, arg, scan_width, &mut used);
           }
           if let Some(delim) = item.delim {
-            collect_expr_cols(plan, delim, scan_width, &mut used);
+            collect_expr_col(plan, delim, scan_width, &mut used);
           }
           if let Some(filter) = item.filter {
-            collect_expr_cols(plan, filter, scan_width, &mut used);
+            collect_expr_col(plan, filter, scan_width, &mut used);
           }
         }
         break;
@@ -4436,7 +4465,7 @@ fn unique_plan_parent(plan: &PlanRef<'_>, child: PlanId) -> Option<PlanId> {
   found
 }
 
-fn collect_expr_cols(plan: &PlanRef<'_>, root: ExprId, scan_width: usize, out: &mut Vec<usize>) {
+fn collect_expr_col(plan: &PlanRef<'_>, root: ExprId, scan_width: usize, out: &mut Vec<usize>) {
   let mut stack = vec![root];
   while let Some(id) = stack.pop() {
     let Some(node) = plan.expr.node(id) else {
@@ -4505,7 +4534,5 @@ fn plan_diag_err(err: anydb_plan::Error) -> Box<PgDiag> {
 }
 
 pub(crate) fn now_sec() -> i64 {
-  SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |span| i64::try_from(span.as_secs()).unwrap_or(i64::MAX))
+  anydb_base::now_us() / 1_000_000
 }

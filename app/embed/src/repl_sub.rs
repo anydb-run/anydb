@@ -360,13 +360,13 @@ impl EmbedInboundSink {
   }
 
   fn leaf_table_li(&self, parent_name: &str) -> ReplResult<Vec<(TableMeta, TableStore)>> {
-    let mut stack = self.tier2.partition_children(parent_name);
+    let mut stack = self.tier2.partition_child_li(parent_name);
     let mut meta_li = Vec::new();
     {
       let dir = self.dir.borrow();
       while let Some(route) = stack.pop() {
         if self.tier2.is_partitioned(&route.child_name) {
-          stack.extend(self.tier2.partition_children(&route.child_name));
+          stack.extend(self.tier2.partition_child_li(&route.child_name));
           continue;
         }
         if let Some(embed) = dir.table(self.tenant_id, self.db_id, &route.child_name) {
@@ -635,33 +635,13 @@ impl EmbedInboundSink {
     row: &InboundRow,
     meta: &TableMeta,
   ) -> ReplResult<Handle> {
-    let hcol = handle_col(meta);
-    let target_name = meta
-      .column(hcol)
-      .map(|c| c.name.as_str().to_owned())
-      .unwrap_or_default();
+    // A full old row follows the same path as an insert, so composite primary
+    // keys produce the same encoded handle on both sides of an UPDATE.
     if row.value_li.len() == relation.col_li.len() {
-      let decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
-      let idx = relation
-        .col_li
-        .iter()
-        .position(|c| c.name == target_name)
-        .or_else(|| {
-          relation
-            .col_li
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(&target_name))
-        })
-        .unwrap_or(0);
-      let datum = decoded_li.get(idx).cloned().unwrap_or(OwnedDatum::Null);
-      let coerced = match meta.column(hcol) {
-        Some(col_meta) => coerce_for_column(col_meta, datum)
-          .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
-        None => datum,
-      };
-      return Ok(handle_of(&coerced));
+      return self
+        .map_full_row(relation, row, meta)
+        .map(|(handle, _)| handle);
     }
-
     let key_idx_li = relation.key_index_li();
     if key_idx_li.len() != row.value_li.len() {
       return Err(ReplError::Protocol(format!(
@@ -670,39 +650,45 @@ impl EmbedInboundSink {
         key_idx_li.len()
       )));
     }
-    let matched_pos = key_idx_li
-      .iter()
-      .position(|&col_idx| {
-        relation
-          .col_li
-          .get(col_idx)
-          .is_some_and(|c| c.name.eq_ignore_ascii_case(&target_name))
-      })
-      .unwrap_or(0);
-    let rel_col_idx = key_idx_li.get(matched_pos).copied().unwrap_or(0);
-    let col = relation
-      .col_li
-      .get(rel_col_idx)
-      .ok_or_else(|| ReplError::Protocol(String::from("missing key column descriptor")))?;
-    let single_rel = InboundRelation {
+    let mut key_col_li = Vec::with_capacity(key_idx_li.len());
+    for idx in &key_idx_li {
+      let col = relation
+        .col_li
+        .get(*idx)
+        .ok_or_else(|| ReplError::Protocol(String::from("missing key column descriptor")))?;
+      key_col_li.push(col.clone());
+    }
+    let key_rel = InboundRelation {
       rel_id: relation.rel_id,
       nspname: relation.nspname.clone(),
       relname: relation.relname.clone(),
       replica_identity: relation.replica_identity,
-      col_li: vec![col.clone()],
+      col_li: key_col_li,
     };
-    let single_row = InboundRow {
-      value_li: vec![row.value_li.get(matched_pos).cloned().flatten()],
-      binary_li: vec![row.is_binary(matched_pos)],
-    };
-    let decoded = decode_inbound_row(&single_rel, &single_row, &self.oid_map)?;
-    let datum = decoded.into_iter().next().unwrap_or(OwnedDatum::Null);
-    let coerced = match meta.column(hcol) {
-      Some(col_meta) => coerce_for_column(col_meta, datum)
-        .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
-      None => datum,
-    };
-    Ok(handle_of(&coerced))
+    let decoded_li = decode_inbound_row(&key_rel, row, &self.oid_map)?;
+    let mut val_li: Vec<(ColId, OwnedDatum)> = Vec::with_capacity(decoded_li.len());
+    for (key_col, datum) in key_rel.col_li.iter().zip(decoded_li) {
+      let Some(target) = meta
+        .column_li
+        .iter()
+        .find(|col| !col.dropped && col.name.eq_ignore_ascii_case(&key_col.name))
+      else {
+        continue;
+      };
+      let coerced = coerce_for_column(target, datum)
+        .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
+      val_li.push((target.col_id, coerced));
+    }
+    if let Some(handle) = encode_pk_handle(meta, &val_li) {
+      return Ok(handle);
+    }
+    // Tables without a primary key fall back to the synthetic handle column.
+    let hcol = handle_col(meta);
+    let hval = val_li
+      .iter()
+      .find(|(cid, _)| *cid == hcol)
+      .map_or(&OwnedDatum::Null, |(_, datum)| datum);
+    Ok(handle_of(hval))
   }
 }
 

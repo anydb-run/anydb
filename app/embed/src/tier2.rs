@@ -1438,7 +1438,7 @@ impl Tier2State {
   }
 
   /// Lists every attached child partition of `parent`.
-  pub fn partition_children(&self, parent: &str) -> Vec<PartitionRoute> {
+  pub fn partition_child_li(&self, parent: &str) -> Vec<PartitionRoute> {
     let map = self.part_map.borrow();
     let Some(entry) = map.get(&parent.to_ascii_lowercase()) else {
       return Vec::new();
@@ -2426,9 +2426,6 @@ pub fn build_trigger(
 
 /// Type alias kept for call sites that map a trigger failure to a string.
 pub type TriggerResult<T> = Result<T, TriggerError<Tier2Error>>;
-
-/// Re-export so the session layer does not name the trigger crate directly.
-pub use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming};
 
 /// Parses one `CREATE FUNCTION ... LANGUAGE sql` statement.
 ///

@@ -16,7 +16,7 @@
 //! ```
 pub mod config;
 pub mod error;
-pub mod metrics;
+pub mod metric;
 pub mod module;
 pub mod usage;
 
@@ -41,20 +41,12 @@ pub mod sql;
 #[cfg(feature = "pg")]
 pub mod tier2;
 
-pub use anydb_plugin as plugin;
-pub use anydb_plugin_spi::{
-  AvailableExtension, InstalledExtension, PgPlugin, PluginFuncDef, PluginGucDef, PluginHost,
-  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginRegistry, PluginSet, PluginSqlResult,
-  PluginSqlRow, PluginTypeDef, PluginVolatility,
-};
 #[cfg(feature = "pg")]
 pub use auth::{
   EmbedAuthLookup, SlotCmd, SlotCoordinatorRx, SlotCoordinatorTx, run_slot_coordinator,
   run_slot_coordinator_until, slot_coordinator_channel,
 };
-pub use config::{
-  AnyDbConfig, AutoIdCfg, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg, TlsMode,
-};
+pub use config::{AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg};
 #[cfg(feature = "pg")]
 pub use engine::{CatalogDirectory, EngineCtx};
 pub use error::{Error, Result};
@@ -64,7 +56,7 @@ pub use instance::{
   WorkerReq, own_output, run_topology, run_topology_with_plugins,
   run_topology_with_plugins_and_usage,
 };
-pub use metrics::RuntimeMetrics;
+pub use metric::RuntimeMetric;
 #[cfg(feature = "mariadb")]
 pub use module::MariaDbModule;
 #[cfg(feature = "oracle")]

@@ -6,9 +6,9 @@
 use core::time::Duration;
 use std::{net::SocketAddr, path::PathBuf};
 
-pub use anydb_autoid::AutoIdCfg;
+use anydb_autoid::AutoIdCfg;
 use anydb_base::{KeyspaceId, TimeoutCeiling};
-pub use anydb_net::TlsMode;
+use anydb_net::TlsMode;
 
 use crate::error::{Error, Result};
 
@@ -125,6 +125,8 @@ pub struct AnyDbConfig {
   pub keyspace_id: Option<KeyspaceId>,
   /// Create the keyspace through the PD HTTP API when it is missing.
   pub auto_create_keyspace: bool,
+  /// Globally unique compute-node identifier, or `None` to derive one at boot.
+  pub node_id: Option<u32>,
   /// SQL worker core count; the instance also pins one Infra core.
   pub worker_core_cnt: usize,
   /// Explicit CPU ids; empty selects performance cores first.
@@ -140,7 +142,7 @@ pub struct AnyDbConfig {
   /// Maximum coprocessor paging size.
   pub paging_max: usize,
   /// Whether region buckets may split a scan.
-  pub enable_region_buckets: bool,
+  pub enable_region_bucket: bool,
   /// Busy threshold above which a replica read falls back to the leader.
   pub replica_read_busy_threshold_ms: u64,
   /// Whether the client sends a fresh read check timestamp.
@@ -195,6 +197,7 @@ impl Default for AnyDbConfig {
       keyspace: DEFAULT_KEYSPACE.to_owned(),
       keyspace_id: None,
       auto_create_keyspace: true,
+      node_id: None,
       worker_core_cnt: 1,
       pin_cpu_li: Vec::new(),
       work_mem: DEFAULT_WORK_MEM,
@@ -202,7 +205,7 @@ impl Default for AnyDbConfig {
       ime_preferred: false,
       paging_min: DEFAULT_PAGING_MIN,
       paging_max: DEFAULT_PAGING_MAX,
-      enable_region_buckets: true,
+      enable_region_bucket: true,
       replica_read_busy_threshold_ms: 100,
       enable_rc_check_ts: true,
       resource_group_external: String::from("anydb_external"),

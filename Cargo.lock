@@ -99,7 +99,6 @@ dependencies = [
  "anydb_partition",
  "anydb_pg_binder",
  "anydb_pg_err",
- "anydb_pg_net",
  "anydb_pg_proto",
  "anydb_pg_repl",
  "anydb_pg_server",

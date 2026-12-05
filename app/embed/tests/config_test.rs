@@ -1,9 +1,11 @@
 //! Configuration defaults and validation.
 
 use anydb::{
-  AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg, TlsMode,
-  config::{AutoIdCfg, DEFAULT_PAGING_MAX, DEFAULT_PAGING_MIN, DEFAULT_WORK_MEM},
+  AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg,
+  config::{DEFAULT_PAGING_MAX, DEFAULT_PAGING_MIN, DEFAULT_WORK_MEM},
 };
+use anydb_autoid::AutoIdCfg;
+use anydb_net::TlsMode;
 
 #[test]
 fn defaults_match_the_documented_contract() {

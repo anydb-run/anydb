@@ -36,7 +36,7 @@ use crate::{
       PgHost, datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
       jsonb_object_key_li,
     },
-    util::split_sql_statements,
+    util::split_sql_stmt_li,
   },
 };
 
@@ -1059,7 +1059,7 @@ impl PlSessionHost {
     self.sql_call_depth = self.sql_call_depth.saturating_add(1);
     let res = (|| {
       let mut last_rows = Vec::new();
-      for stmt in split_sql_statements(body) {
+      for stmt in split_sql_stmt_li(body) {
         let trimmed = stmt.trim();
         if trimmed.is_empty() {
           continue;

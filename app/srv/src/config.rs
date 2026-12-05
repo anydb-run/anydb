@@ -7,11 +7,9 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use anydb::{
-  AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg, TlsMode,
-  config::AutoIdCfg,
-};
+use anydb::{AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg};
 use anydb_base::{EngineKind, KeyspaceId, TimeoutCeiling};
+use anydb_net::TlsMode;
 use clap_args::clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::Deserialize;
 
@@ -411,18 +409,18 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   };
 
   let autoid_file = file.autoid.unwrap_or_default();
-  let autoid = AutoIdCfg {
-    max_entry: parse_or(matches, "autoid-max-entries", autoid_file.max_entry)?
-      .unwrap_or(AutoIdCfg::default().max_entry),
-    min_step: parse_or(matches, "autoid-min-step", autoid_file.min_step)?
-      .unwrap_or(AutoIdCfg::default().min_step),
-    max_step: parse_or(matches, "autoid-max-step", autoid_file.max_step)?
-      .unwrap_or(AutoIdCfg::default().max_step),
-    max_step_i32: parse_or(matches, "autoid-max-step-i32", autoid_file.max_step_i32)?
-      .unwrap_or(AutoIdCfg::default().max_step_i32),
-    ttl_ms: parse_or(matches, "autoid-ttl-ms", autoid_file.ttl_ms)?
-      .unwrap_or(AutoIdCfg::default().ttl_ms),
-  };
+  let defaults = AnyDbConfig::default().autoid;
+  let mut autoid = defaults;
+  autoid.max_entry =
+    parse_or(matches, "autoid-max-entries", autoid_file.max_entry)?.unwrap_or(defaults.max_entry);
+  autoid.min_step =
+    parse_or(matches, "autoid-min-step", autoid_file.min_step)?.unwrap_or(defaults.min_step);
+  autoid.max_step =
+    parse_or(matches, "autoid-max-step", autoid_file.max_step)?.unwrap_or(defaults.max_step);
+  autoid.max_step_i32 = parse_or(matches, "autoid-max-step-i32", autoid_file.max_step_i32)?
+    .unwrap_or(defaults.max_step_i32);
+  autoid.ttl_ms =
+    parse_or(matches, "autoid-ttl-ms", autoid_file.ttl_ms)?.unwrap_or(defaults.ttl_ms);
 
   let usage = file.usage.unwrap_or_default();
   if matches.get_flag("mock") {
@@ -437,6 +435,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
       Some(raw) => parse_bool(&raw, "auto-create-keyspace")?,
       None => file.auto_create_keyspace.unwrap_or(true),
     },
+    node_id: None,
     worker_core_cnt,
     pin_cpu_li,
     default_tenant_timeout,
@@ -446,7 +445,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     tls_key,
     grpc_compression,
     autoid,
-    enable_region_buckets: tikv.enable_region_buckets.unwrap_or(true),
+    enable_region_bucket: tikv.enable_region_buckets.unwrap_or(true),
     replica_read_busy_threshold_ms: tikv.replica_read_busy_threshold_ms.unwrap_or(100),
     enable_rc_check_ts: tikv.enable_rc_check_ts.unwrap_or(true),
     resource_group_external: tikv

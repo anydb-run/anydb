@@ -1,7 +1,5 @@
 //! Shared SQL helper utilities reused across embedded execution, DDL, DML, and Tier-2 modules.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use anydb_parser::parse;
 use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
 use anydb_pg_proto::{PgResult, pg_error};
@@ -279,7 +277,7 @@ fn skip_double_quoted(byte_li: &[u8], mut idx: usize) -> usize {
 }
 
 /// Splits a multi-statement SQL string into trimmed non-empty statements.
-pub(crate) fn split_sql_statements(sql: &str) -> Vec<&str> {
+pub(crate) fn split_sql_stmt_li(sql: &str) -> Vec<&str> {
   if let Ok(parsed) = parse(sql)
     && !parsed.stmt_li.is_empty()
   {
@@ -307,11 +305,7 @@ pub(crate) fn split_sql_statements(sql: &str) -> Vec<&str> {
 
 /// Current wall-clock timestamp in milliseconds since the Unix epoch.
 pub(crate) fn unix_now_ms() -> u64 {
-  SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |span| {
-      u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
-    })
+  u64::try_from(anydb_base::now_us().max(0)).unwrap_or(0) / 1_000
 }
 
 /// Parses a PostgreSQL duration literal such as `'500ms'`, `'5s'`, `'2min'`, or plain milliseconds.

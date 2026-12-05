@@ -77,7 +77,7 @@ fn live_query_increments_the_exported_counter() -> Result<(), Box<dyn error::Err
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
-    let metrics = instance.engine().metrics.clone();
+    let metrics = instance.engine().metric.clone();
     let mut session = instance.session()?;
     session
       .execute("SELECT 1 AS one")

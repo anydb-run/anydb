@@ -1,6 +1,6 @@
 //! Per-core runtime counters exported through the daemon `/metrics` endpoint.
 //!
-//! Every SQL worker owns one [`RuntimeMetrics`]; the counters are plain `Cell`
+//! Every SQL worker owns one [`RuntimeMetric`]; the counters are plain `Cell`
 //! words mutated on the owning thread, so no atomic or lock reaches the session
 //! hot path.
 
@@ -9,7 +9,7 @@ use std::time::Instant;
 
 /// Counters of one SQL worker core.
 #[derive(Debug)]
-pub struct RuntimeMetrics {
+pub struct RuntimeMetric {
   /// Connections currently executing a statement.
   active_conn: Cell<u64>,
   /// Connections parked in the idle set.
@@ -40,13 +40,13 @@ pub struct RuntimeMetrics {
   started: Instant,
 }
 
-impl Default for RuntimeMetrics {
+impl Default for RuntimeMetric {
   fn default() -> Self {
     Self::new()
   }
 }
 
-impl RuntimeMetrics {
+impl RuntimeMetric {
   /// Creates a zeroed counter set.
   #[must_use]
   pub fn new() -> Self {
@@ -265,7 +265,7 @@ impl RuntimeMetrics {
 }
 
 /// Marks one connection idle again when the statement guard is dropped.
-pub struct ActiveGuard<'a>(&'a RuntimeMetrics);
+pub struct ActiveGuard<'a>(&'a RuntimeMetric);
 
 impl Drop for ActiveGuard<'_> {
   fn drop(&mut self) {
