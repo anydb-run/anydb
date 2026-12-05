@@ -21,7 +21,6 @@ pub use build::{jsonb_build_array, jsonb_build_object, jsonb_from_datum, write_d
 use hipstr::LocalHipByt;
 pub use mutate::{jsonb_insert, jsonb_set, jsonb_strip_nulls};
 pub use reader::{JsonbRef, JsonbValRef};
-use serde::de::IgnoredAny;
 use sonic_rs::{Value, from_slice};
 
 use crate::error::Error;
@@ -77,15 +76,6 @@ impl JsonbKind {
       Self::Null => "null",
     }
   }
-}
-
-/// Whether `raw` is either an indexed binary JSONB container or well-formed JSON text.
-#[inline]
-pub fn is_valid(raw: &[u8]) -> bool {
-  if JsonbRef::from_bytes(raw).is_some() {
-    return true;
-  }
-  from_slice::<IgnoredAny>(raw).is_ok()
 }
 
 /// Owned indexed binary JSONB document stored in one contiguous byte buffer.

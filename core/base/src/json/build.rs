@@ -136,7 +136,7 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
     Datum::Uint8(value) => out.push_str(ItoaBuffer::new().format(value)),
     Datum::Int128(value) => out.push_str(ItoaBuffer::new().format(value)),
     Datum::Uint128(value) => out.push_str(ItoaBuffer::new().format(value)),
-    Datum::Float4(value) => write_float_json(f64::from(value), out),
+    Datum::Float4(value) => write_f32_json(value, out),
     Datum::Float8(value) => write_float_json(value, out),
     Datum::Text(value) => write_escaped_json_str(value, out),
     Datum::Bytea(raw) => {
@@ -166,7 +166,7 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
         if index != 0 {
           out.push(',');
         }
-        write_float_json(f64::from(*value), out);
+        write_f32_json(*value, out);
       }
       out.push(']');
     }
@@ -231,6 +231,22 @@ fn normalize_time_micro(micro: i64) -> i64 {
     micro
   } else {
     micro.rem_euclid(MICRO_PER_DAY)
+  }
+}
+
+/// Writes one `float4` as JSON, keeping the shortest spelling for its own
+/// precision so `0.1_f32` renders as `0.1`.
+fn write_f32_json(value: f32, out: &mut String) {
+  if value.is_nan() {
+    out.push_str("\"NaN\"");
+  } else if value.is_infinite() {
+    out.push_str(if value.is_sign_negative() {
+      "\"-Infinity\""
+    } else {
+      "\"Infinity\""
+    });
+  } else {
+    out.push_str(ZmijBuffer::new().format_finite(value));
   }
 }
 

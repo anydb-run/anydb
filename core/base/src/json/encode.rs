@@ -235,7 +235,7 @@ pub(crate) fn write_datum_payload(
       out.extend_from_slice(payload);
       Ok(entry >> TAG_SHIFT)
     }
-    Datum::Float4(value) => push_f64(f64::from(value), out),
+    Datum::Float4(value) => push_f32(value, out),
     Datum::Float8(value) => push_f64(value, out),
     Datum::Numeric(value) => push_numeric(value, out),
     Datum::Vector(value_li) => {
@@ -252,7 +252,7 @@ pub(crate) fn write_datum_payload(
       out.resize(table_start + table_len, 0);
       let payload_start = out.len();
       for (idx, value) in value_li.iter().enumerate() {
-        let tag = push_f64(f64::from(*value), out)?;
+        let tag = push_f32(*value, out)?;
         let cumulative_end = out.len() - payload_start;
         if cumulative_end > OFF_MASK as usize {
           return Err(Error::LimitExceeded("jsonb container exceeds 512 MiB"));
@@ -384,6 +384,24 @@ fn push_u128(value: u128, out: &mut Vec<u8>) -> Result<u32, Error> {
       out.extend_from_slice(ItoaBuffer::new().format(value).as_bytes());
       Ok(TAG_NUMBER)
     }
+  }
+}
+
+/// Encodes one `float4` at its own precision so `0.1_f32` stays `0.1`.
+fn push_f32(value: f32, out: &mut Vec<u8>) -> Result<u32, Error> {
+  if value.is_nan() || value.is_infinite() {
+    let text = if value.is_nan() {
+      "NaN"
+    } else if value.is_sign_negative() {
+      "-Infinity"
+    } else {
+      "Infinity"
+    };
+    out.extend_from_slice(text.as_bytes());
+    Ok(TAG_STRING)
+  } else {
+    out.extend_from_slice(ZmijBuffer::new().format_finite(value).as_bytes());
+    Ok(TAG_NUMBER)
   }
 }
 

@@ -157,8 +157,6 @@ dependencies = [
  "ipnet",
  "itoa",
  "jiff 1.1.0",
- "roaring",
- "serde",
  "smallvec",
  "sonic-rs",
  "thiserror 2.0.21",

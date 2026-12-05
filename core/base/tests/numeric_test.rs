@@ -51,12 +51,9 @@ fn finite_arithmetic_keeps_scale() {
   let value = SqlDecimal::from_str("12.34").unwrap();
   assert_eq!(value.to_string(), "12.34");
   assert_eq!(value.unscaled(), Some((BigInt::from(1234), 2)));
-  assert_eq!(value.with_scale(4).to_string(), "12.3400");
+  assert_eq!(value.round(4).to_string(), "12.3400");
   assert_eq!(
-    SqlDecimal::from_str("12.9")
-      .unwrap()
-      .with_scale(0)
-      .to_string(),
+    SqlDecimal::from_str("12.9").unwrap().round(0).to_string(),
     "13"
   );
 }

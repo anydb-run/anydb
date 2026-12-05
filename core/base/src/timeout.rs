@@ -328,16 +328,6 @@ impl EffectiveTimeout {
       ),
     }
   }
-
-  /// Whether any deadline is configured.
-  #[inline]
-  pub const fn is_empty(self) -> bool {
-    self.statement_ms == 0
-      && self.transaction_ms == 0
-      && self.idle_in_txn_ms == 0
-      && self.lock_ms == 0
-      && self.idle_session_ms == 0
-  }
 }
 
 /// Absolute deadlines for one running statement.

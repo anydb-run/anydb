@@ -474,6 +474,26 @@ fn year_zero_calendar_literal_is_rejected() {
 }
 
 #[test]
+fn float4_array_prints_the_shortest_single_precision_form() {
+  for ty in [SqlType::Float4, SqlType::BinaryFloat] {
+    let arr = SqlArray::from_datum_slice(ty, &[Datum::Float4(0.1)]).unwrap();
+    assert_eq!(arr.to_string(), "{0.1}", "{ty:?}");
+    assert_eq!(arr.as_ref().get_owned(0), Some(OwnedDatum::Float4(0.1)));
+  }
+
+  let special = SqlArray::from_datum_slice(
+    SqlType::Float4,
+    &[
+      Datum::Float4(f32::NAN),
+      Datum::Float4(f32::INFINITY),
+      Datum::Float4(f32::NEG_INFINITY),
+    ],
+  )
+  .unwrap();
+  assert_eq!(special.to_string(), "{NaN,Infinity,-Infinity}");
+}
+
+#[test]
 fn xid_and_cid_array_share_uint4_storage() {
   for ty in [SqlType::Xid, SqlType::Cid] {
     let arr =

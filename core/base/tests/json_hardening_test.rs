@@ -118,9 +118,41 @@ fn document_equality_delegates_to_jsonb_semantics() {
   let decimal = JsonbDoc::from_json_str(r#"{"a":1.0}"#).unwrap();
   assert_eq!(int, decimal);
 
-  let short_key = JsonbDoc::from_json_str(r#"{"aa":1}"#).unwrap();
-  let long_key = JsonbDoc::from_json_str(r#"{"b":1}"#).unwrap();
+  let short_key = JsonbDoc::from_json_str(r#"{"b":1}"#).unwrap();
+  let long_key = JsonbDoc::from_json_str(r#"{"aa":1}"#).unwrap();
   assert!(short_key < long_key);
+}
+
+#[test]
+fn float4_datum_keeps_shortest_single_precision_json() {
+  let mut out = String::new();
+  write_datum_json(Datum::Float4(0.1), &mut out).unwrap();
+  assert_eq!(out, "0.1");
+
+  let mut vector_out = String::new();
+  write_datum_json(Datum::Vector(&[0.1]), &mut vector_out).unwrap();
+  assert_eq!(vector_out, "[0.1]");
+
+  assert_eq!(
+    jsonb_from_datum(Datum::Float4(0.1))
+      .unwrap()
+      .to_json_string(),
+    "0.1"
+  );
+  assert_eq!(
+    jsonb_from_datum(Datum::Vector(&[0.1]))
+      .unwrap()
+      .to_json_string(),
+    "[0.1]"
+  );
+}
+
+#[test]
+fn object_comparison_orders_the_short_key_first() {
+  let short_key = JsonbDoc::from_json_str(r#"{"b":1}"#).unwrap();
+  let long_key = JsonbDoc::from_json_str(r#"{"aa":1}"#).unwrap();
+  assert!(short_key < long_key);
+  assert!(long_key > short_key);
 }
 
 #[test]

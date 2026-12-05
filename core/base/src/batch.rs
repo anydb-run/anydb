@@ -7,7 +7,6 @@
 use core::ops::Range;
 
 use jiff::Timestamp;
-use roaring::{RoaringBitmap, bitmap::Iter as BitmapIter};
 use uuid::Uuid;
 
 use crate::{
@@ -64,8 +63,6 @@ pub enum SelVec {
   All,
   /// Word bitmap; bit `i` selects row `i`.
   Mask(Vec<u64>),
-  /// Sparse selection.
-  Bitmap(RoaringBitmap),
 }
 
 impl SelVec {
@@ -83,19 +80,14 @@ impl SelVec {
 
   /// Iterates over selected rows below `row_len` in ascending order.
   ///
-  /// `All` walks the index range, `Mask` jumps over zero words and `Bitmap`
-  /// walks only its stored values, so sparse selections cost `O(selected)`
-  /// instead of `O(row_len)`.
+  /// `All` walks the index range and `Mask` jumps over zero words, so a sparse
+  /// selection costs `O(selected)` instead of `O(row_len)`.
   pub fn iter(&self, row_len: usize) -> impl Iterator<Item = usize> + '_ {
     match self {
       Self::All => SelIter::All(0..row_len),
       Self::Mask(mask) => SelIter::Mask {
         mask,
         next: 0,
-        row_len,
-      },
-      Self::Bitmap(bitmap) => SelIter::Bitmap {
-        iter: bitmap.iter(),
         row_len,
       },
     }
@@ -105,17 +97,6 @@ impl SelVec {
   pub fn count(&self, row_len: usize) -> usize {
     match self {
       Self::All => row_len,
-      // `rank` sums container popcounts, so a sparse selection costs
-      // O(containers) instead of O(selected rows).
-      Self::Bitmap(bitmap) => {
-        if row_len == 0 {
-          0
-        } else if row_len > u32::MAX as usize {
-          bitmap.len() as usize
-        } else {
-          bitmap.rank((row_len - 1) as u32) as usize
-        }
-      }
       Self::Mask(mask) => {
         let word_len = row_len / WORD_BIT;
         let tail = row_len % WORD_BIT;
@@ -141,10 +122,6 @@ enum SelIter<'a> {
   Mask {
     mask: &'a [u64],
     next: usize,
-    row_len: usize,
-  },
-  Bitmap {
-    iter: BitmapIter<'a>,
     row_len: usize,
   },
 }
@@ -175,10 +152,6 @@ impl Iterator for SelIter<'_> {
           *next = (word_index + 1) * WORD_BIT;
         }
         None
-      }
-      Self::Bitmap { iter, row_len } => {
-        let row = iter.next()?;
-        ((row as usize) < *row_len).then_some(row as usize)
       }
     }
   }
