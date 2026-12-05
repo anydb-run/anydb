@@ -10,7 +10,7 @@ use core::{cmp::Ordering, fmt};
 
 use arith::{special_add, special_mul, special_sub};
 use bigdecimal::{BigDecimal, RoundingMode, Signed, ToPrimitive, Zero, num_bigint::BigInt};
-pub use small::{CompactI128, CompactU128, MAX_SMALL_SCALE};
+pub use small::{CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal};
 use small::{
   POW10, VecTextSink, align_small, cmp_small, fmt_small_text, round_half_away, try_small_exact_div,
   write_small_text,
@@ -38,12 +38,7 @@ pub enum SqlDecimal {
   /// Negative infinity.
   NegInfinity,
   /// Inline finite decimal representing `coef * 10^(-scale)` with `0 <= scale <= 38`.
-  Small {
-    /// Signed unscaled coefficient stored 8-byte aligned.
-    coef: CompactI128,
-    /// Non-negative fractional scale in `0..=38`.
-    scale: i16,
-  },
+  Small(SmallDecimal),
   /// Heap-backed arbitrary-precision decimal outside the [`Self::Small`] range.
   Big(Box<BigDecimal>),
 }
@@ -52,19 +47,13 @@ impl SqlDecimal {
   /// Builds an inline finite decimal when `(coef, scale)` fits `Small`, or spills to `Big`.
   #[inline]
   pub fn small(coef: i128, scale: i16) -> Self {
-    if (0..=MAX_SMALL_SCALE).contains(&scale) {
-      Self::Small {
-        coef: CompactI128::new(coef),
-        scale,
-      }
+    if let Some(small) = SmallDecimal::new(coef, scale) {
+      Self::Small(small)
     } else if scale < 0
       && (-MAX_SMALL_SCALE..0).contains(&scale)
       && let Some(scaled) = coef.checked_mul(POW10[(-scale) as usize])
     {
-      Self::Small {
-        coef: CompactI128::new(scaled),
-        scale: 0,
-      }
+      Self::Small(SmallDecimal::from_validated(scaled, 0))
     } else {
       Self::Big(Box::new(BigDecimal::new(
         BigInt::from(coef),
@@ -79,18 +68,12 @@ impl SqlDecimal {
     let (bigint, exp) = value.as_bigint_and_exponent();
     if let Ok(coef) = i128::try_from(&bigint) {
       if (0..=i64::from(MAX_SMALL_SCALE)).contains(&exp) {
-        return Self::Small {
-          coef: CompactI128::new(coef),
-          scale: exp as i16,
-        };
+        return Self::Small(SmallDecimal::from_validated(coef, exp as i16));
       }
       if (-i64::from(MAX_SMALL_SCALE)..0).contains(&exp)
         && let Some(scaled) = coef.checked_mul(POW10[(-exp) as usize])
       {
-        return Self::Small {
-          coef: CompactI128::new(scaled),
-          scale: 0,
-        };
+        return Self::Small(SmallDecimal::from_validated(scaled, 0));
       }
     }
     Self::Big(Box::new(value))
@@ -99,7 +82,7 @@ impl SqlDecimal {
   /// Whether the value is finite.
   #[inline]
   pub const fn is_finite(&self) -> bool {
-    matches!(self, Self::Small { .. } | Self::Big(_))
+    matches!(self, Self::Small(_) | Self::Big(_))
   }
 
   /// Whether the value is `NaN`.
@@ -117,14 +100,14 @@ impl SqlDecimal {
   /// Whether the value uses the inline zero-allocation representation.
   #[inline]
   pub const fn is_small(&self) -> bool {
-    matches!(self, Self::Small { .. })
+    matches!(self, Self::Small(_))
   }
 
   /// Whether the finite value is numerically zero.
   #[inline]
   pub fn is_zero(&self) -> bool {
     match self {
-      Self::Small { coef, .. } => coef.get() == 0,
+      Self::Small(small) => small.coef() == 0,
       Self::Big(value) => value.is_zero(),
       _ => false,
     }
@@ -134,7 +117,7 @@ impl SqlDecimal {
   #[inline]
   pub fn is_negative(&self) -> bool {
     match self {
-      Self::Small { coef, .. } => coef.get() < 0,
+      Self::Small(small) => small.coef() < 0,
       Self::Big(value) => value.is_negative(),
       Self::NegInfinity => true,
       Self::Infinity | Self::NaN => false,
@@ -146,9 +129,10 @@ impl SqlDecimal {
   /// Returns `None` for `NaN` and infinities.
   pub fn to_big_decimal(&self) -> Option<BigDecimal> {
     match self {
-      Self::Small { coef, scale } => {
-        Some(BigDecimal::new(BigInt::from(coef.get()), i64::from(*scale)))
-      }
+      Self::Small(small) => Some(BigDecimal::new(
+        BigInt::from(small.coef()),
+        i64::from(small.scale()),
+      )),
       Self::Big(value) => Some((**value).clone()),
       _ => None,
     }
@@ -159,7 +143,7 @@ impl SqlDecimal {
   /// The represented value is `unscaled * 10^(-exponent)`.
   pub fn unscaled(&self) -> Option<(BigInt, i64)> {
     match self {
-      Self::Small { coef, scale } => Some((BigInt::from(coef.get()), i64::from(*scale))),
+      Self::Small(small) => Some((BigInt::from(small.coef()), i64::from(small.scale()))),
       Self::Big(value) => Some(value.as_bigint_and_exponent()),
       _ => None,
     }
@@ -168,11 +152,12 @@ impl SqlDecimal {
   /// Converts to `i128`, truncating fractional digits toward zero.
   pub fn to_i128_trunc(&self) -> Option<i128> {
     match self {
-      Self::Small { coef, scale } => {
-        let coef = coef.get();
-        if *scale == 0 {
+      Self::Small(small) => {
+        let coef = small.coef();
+        let scale = small.scale();
+        if scale == 0 {
           Some(coef)
-        } else if let Ok(s) = usize::try_from(*scale)
+        } else if let Ok(s) = usize::try_from(scale)
           && let Some(&div) = POW10.get(s)
         {
           Some(coef / div)
@@ -192,11 +177,12 @@ impl SqlDecimal {
   /// followed by a checked cast.
   pub fn to_u128_trunc(&self) -> Option<u128> {
     match self {
-      Self::Small { coef, scale } => {
-        let coef = coef.get();
-        let trunc = if *scale == 0 {
+      Self::Small(small) => {
+        let coef = small.coef();
+        let scale = small.scale();
+        let trunc = if scale == 0 {
           coef
-        } else if let Ok(s) = usize::try_from(*scale)
+        } else if let Ok(s) = usize::try_from(scale)
           && let Some(&div) = POW10.get(s)
         {
           coef / div
@@ -223,11 +209,12 @@ impl SqlDecimal {
   /// Converts a finite value to `f64`, or maps special values to float equivalents.
   pub fn to_f64_lossy(&self) -> Option<f64> {
     match self {
-      Self::Small { coef, scale } => {
-        let coef = coef.get();
-        if *scale == 0 {
+      Self::Small(small) => {
+        let coef = small.coef();
+        let scale = small.scale();
+        if scale == 0 {
           Some(coef as f64)
-        } else if let Ok(s) = usize::try_from(*scale)
+        } else if let Ok(s) = usize::try_from(scale)
           && let Some(&div) = POW10.get(s)
         {
           Some((coef as f64) / (div as f64))
@@ -259,39 +246,31 @@ impl SqlDecimal {
   pub fn with_scale(&self, scale: i64) -> Self {
     let scale = scale.clamp(MIN_NUMERIC_SCALE, MAX_FRACTION_DIGIT_LEN as i64);
     match self {
-      Self::Small {
-        coef,
-        scale: cur_scale,
-      } => {
-        let coef = coef.get();
+      Self::Small(small) => {
+        let coef = small.coef();
+        let cur_scale = small.scale();
         if let Ok(target) = i16::try_from(scale)
           && (0..=MAX_SMALL_SCALE).contains(&target)
         {
-          if target == *cur_scale {
-            return Self::Small {
-              coef: CompactI128::new(coef),
-              scale: target,
-            };
+          if target == cur_scale {
+            return Self::Small(SmallDecimal::from_validated(coef, target));
           }
-          if target > *cur_scale {
-            let diff = (target - *cur_scale) as usize;
-            if let Some(scaled) = coef.checked_mul(POW10[diff]) {
-              return Self::Small {
-                coef: CompactI128::new(scaled),
-                scale: target,
-              };
+          if target > cur_scale {
+            let diff = (target - cur_scale) as usize;
+            if let Some(&multiplier) = POW10.get(diff)
+              && let Some(scaled) = coef.checked_mul(multiplier)
+            {
+              return Self::Small(SmallDecimal::from_validated(scaled, target));
             }
           } else {
-            let diff = (*cur_scale - target) as usize;
-            let divisor = POW10[diff];
-            let rounded = round_half_away(coef, divisor);
-            return Self::Small {
-              coef: CompactI128::new(rounded),
-              scale: target,
-            };
+            let diff = (cur_scale - target) as usize;
+            if let Some(&divisor) = POW10.get(diff) {
+              let rounded = round_half_away(coef, divisor);
+              return Self::Small(SmallDecimal::from_validated(rounded, target));
+            }
           }
         }
-        let big = BigDecimal::new(BigInt::from(coef), i64::from(*cur_scale));
+        let big = BigDecimal::new(BigInt::from(coef), i64::from(cur_scale));
         Self::finite(big.with_scale_round(scale, RoundingMode::HalfUp))
       }
       Self::Big(value) => Self::finite(value.with_scale_round(scale, RoundingMode::HalfUp)),
@@ -306,16 +285,13 @@ impl SqlDecimal {
       Self::NaN => Self::NaN,
       Self::Infinity => Self::NegInfinity,
       Self::NegInfinity => Self::Infinity,
-      Self::Small { coef, scale } => {
-        let coef = coef.get();
+      Self::Small(small) => {
+        let coef = small.coef();
         match coef.checked_neg() {
-          Some(neg) => Self::Small {
-            coef: CompactI128::new(neg),
-            scale: *scale,
-          },
+          Some(neg) => Self::Small(SmallDecimal::from_validated(neg, small.scale())),
           None => Self::Big(Box::new(-BigDecimal::new(
             BigInt::from(coef),
-            i64::from(*scale),
+            i64::from(small.scale()),
           ))),
         }
       }
@@ -329,22 +305,16 @@ impl SqlDecimal {
     match self {
       Self::NaN => Self::NaN,
       Self::Infinity | Self::NegInfinity => Self::Infinity,
-      Self::Small { coef, scale } => {
-        let coef_val = coef.get();
+      Self::Small(small) => {
+        let coef_val = small.coef();
         if coef_val >= 0 {
-          Self::Small {
-            coef: *coef,
-            scale: *scale,
-          }
+          Self::Small(*small)
         } else {
           match coef_val.checked_neg() {
-            Some(pos) => Self::Small {
-              coef: CompactI128::new(pos),
-              scale: *scale,
-            },
+            Some(pos) => Self::Small(SmallDecimal::from_validated(pos, small.scale())),
             None => Self::Big(Box::new(-BigDecimal::new(
               BigInt::from(coef_val),
-              i64::from(*scale),
+              i64::from(small.scale()),
             ))),
           }
         }
@@ -362,29 +332,17 @@ impl SqlDecimal {
   /// Exact finite addition with zero allocation on `Small`.
   pub fn add_ref(&self, rhs: &Self) -> Self {
     match (self, rhs) {
-      (
-        Self::Small {
-          coef: lc,
-          scale: ls,
-        },
-        Self::Small {
-          coef: rc,
-          scale: rs,
-        },
-      ) => {
-        let (lc, rc) = (lc.get(), rc.get());
-        let (target_scale, scaled_l, scaled_r) = align_small(lc, *ls, rc, *rs);
+      (Self::Small(l), Self::Small(r)) => {
+        let (lc, rc) = (l.coef(), r.coef());
+        let (target_scale, scaled_l, scaled_r) = align_small(lc, l.scale(), rc, r.scale());
         if let (Some(l), Some(r)) = (scaled_l, scaled_r)
           && let Some(sum) = l.checked_add(r)
         {
-          return Self::Small {
-            coef: CompactI128::new(sum),
-            scale: target_scale,
-          };
+          return Self::Small(SmallDecimal::from_validated(sum, target_scale));
         }
         Self::finite(
-          BigDecimal::new(BigInt::from(lc), i64::from(*ls))
-            + BigDecimal::new(BigInt::from(rc), i64::from(*rs)),
+          BigDecimal::new(BigInt::from(lc), i64::from(l.scale()))
+            + BigDecimal::new(BigInt::from(rc), i64::from(r.scale())),
         )
       }
       (Self::Big(l), Self::Big(r)) => Self::finite(l.as_ref() + r.as_ref().clone()),
@@ -401,29 +359,17 @@ impl SqlDecimal {
   /// Exact finite subtraction with zero allocation on `Small`.
   pub fn sub_ref(&self, rhs: &Self) -> Self {
     match (self, rhs) {
-      (
-        Self::Small {
-          coef: lc,
-          scale: ls,
-        },
-        Self::Small {
-          coef: rc,
-          scale: rs,
-        },
-      ) => {
-        let (lc, rc) = (lc.get(), rc.get());
-        let (target_scale, scaled_l, scaled_r) = align_small(lc, *ls, rc, *rs);
+      (Self::Small(l), Self::Small(r)) => {
+        let (lc, rc) = (l.coef(), r.coef());
+        let (target_scale, scaled_l, scaled_r) = align_small(lc, l.scale(), rc, r.scale());
         if let (Some(l), Some(r)) = (scaled_l, scaled_r)
           && let Some(diff) = l.checked_sub(r)
         {
-          return Self::Small {
-            coef: CompactI128::new(diff),
-            scale: target_scale,
-          };
+          return Self::Small(SmallDecimal::from_validated(diff, target_scale));
         }
         Self::finite(
-          BigDecimal::new(BigInt::from(lc), i64::from(*ls))
-            - BigDecimal::new(BigInt::from(rc), i64::from(*rs)),
+          BigDecimal::new(BigInt::from(lc), i64::from(l.scale()))
+            - BigDecimal::new(BigInt::from(rc), i64::from(r.scale())),
         )
       }
       (Self::Big(l), Self::Big(r)) => Self::finite(l.as_ref() - r.as_ref().clone()),
@@ -440,29 +386,17 @@ impl SqlDecimal {
   /// Exact finite multiplication with zero allocation on `Small`.
   pub fn mul_ref(&self, rhs: &Self) -> Self {
     match (self, rhs) {
-      (
-        Self::Small {
-          coef: lc,
-          scale: ls,
-        },
-        Self::Small {
-          coef: rc,
-          scale: rs,
-        },
-      ) => {
-        let (lc, rc) = (lc.get(), rc.get());
-        let target_scale = ls + rs;
-        if target_scale <= MAX_SMALL_SCALE
+      (Self::Small(l), Self::Small(r)) => {
+        let (lc, rc) = (l.coef(), r.coef());
+        if let Some(target_scale) = l.scale().checked_add(r.scale())
+          && target_scale <= MAX_SMALL_SCALE
           && let Some(prod) = lc.checked_mul(rc)
         {
-          return Self::Small {
-            coef: CompactI128::new(prod),
-            scale: target_scale,
-          };
+          return Self::Small(SmallDecimal::from_validated(prod, target_scale));
         }
         Self::finite(
-          BigDecimal::new(BigInt::from(lc), i64::from(*ls))
-            * BigDecimal::new(BigInt::from(rc), i64::from(*rs)),
+          BigDecimal::new(BigInt::from(lc), i64::from(l.scale()))
+            * BigDecimal::new(BigInt::from(rc), i64::from(r.scale())),
         )
       }
       (Self::Big(l), Self::Big(r)) => Self::finite(l.as_ref() * r.as_ref()),
@@ -486,10 +420,7 @@ impl SqlDecimal {
         if !self.is_finite() {
           return Some(Self::NaN);
         }
-        return Some(Self::Small {
-          coef: CompactI128::ZERO,
-          scale: 0,
-        });
+        return Some(Self::Small(SmallDecimal::ZERO));
       }
       if rhs.is_zero() {
         return None;
@@ -502,25 +433,12 @@ impl SqlDecimal {
     if let (Self::Big(l), Self::Big(r)) = (self, rhs) {
       return Some(Self::finite(l.as_ref() / r.as_ref()));
     }
-    if let (
-      Self::Small {
-        coef: lc,
-        scale: ls,
-      },
-      Self::Small {
-        coef: rc,
-        scale: rs,
-      },
-    ) = (self, rhs)
-    {
-      let (lc, rc) = (lc.get(), rc.get());
+    if let (Self::Small(l), Self::Small(r)) = (self, rhs) {
+      let (lc, rc) = (l.coef(), r.coef());
       if lc == 0 {
-        return Some(Self::Small {
-          coef: CompactI128::ZERO,
-          scale: 0,
-        });
+        return Some(Self::Small(SmallDecimal::ZERO));
       }
-      if let Some(fast) = try_small_exact_div(lc, *ls, rc, *rs) {
+      if let Some(fast) = try_small_exact_div(lc, l.scale(), rc, r.scale()) {
         return Some(fast);
       }
     }
@@ -547,26 +465,13 @@ impl SqlDecimal {
     if rhs.is_zero() {
       return None;
     }
-    if let (
-      Self::Small {
-        coef: lc,
-        scale: ls,
-      },
-      Self::Small {
-        coef: rc,
-        scale: rs,
-      },
-    ) = (self, rhs)
-    {
-      let (lc, rc) = (lc.get(), rc.get());
-      let (target_scale, scaled_l, scaled_r) = align_small(lc, *ls, rc, *rs);
+    if let (Self::Small(l), Self::Small(r)) = (self, rhs) {
+      let (lc, rc) = (l.coef(), r.coef());
+      let (target_scale, scaled_l, scaled_r) = align_small(lc, l.scale(), rc, r.scale());
       if let (Some(l), Some(r)) = (scaled_l, scaled_r)
         && let Some(rem) = l.checked_rem(r)
       {
-        return Some(Self::Small {
-          coef: CompactI128::new(rem),
-          scale: target_scale,
-        });
+        return Some(Self::Small(SmallDecimal::from_validated(rem, target_scale)));
       }
     }
     let lb = self.to_big_decimal()?;
@@ -580,7 +485,7 @@ impl SqlDecimal {
       Self::NaN => out.extend_from_slice(b"NaN"),
       Self::Infinity => out.extend_from_slice(b"Infinity"),
       Self::NegInfinity => out.extend_from_slice(b"-Infinity"),
-      Self::Small { coef, scale } => write_small_text(out, coef.get(), *scale),
+      Self::Small(small) => write_small_text(out, small.coef(), small.scale()),
       Self::Big(value) => {
         let mut sink = VecTextSink(out);
         let _ = value.write_plain_string(&mut sink);
@@ -604,14 +509,14 @@ impl SqlDecimal {
       Self::NaN => out.extend_from_slice(b"NaN"),
       Self::Infinity => out.extend_from_slice(b"Inf"),
       Self::NegInfinity => out.extend_from_slice(b"-Inf"),
-      Self::Small { coef, scale } => {
-        let mut coef = coef.get();
+      Self::Small(small) => {
+        let mut coef = small.coef();
         // Every zero representation collapses to one key regardless of scale.
         if coef == 0 {
           out.extend_from_slice(b"0e0");
           return;
         }
-        let mut exp = -i64::from(*scale);
+        let mut exp = -i64::from(small.scale());
         while coef % 10 == 0 {
           coef /= 10;
           exp += 1;
@@ -644,7 +549,7 @@ impl SqlDecimal {
   const fn rank(&self) -> u8 {
     match self {
       Self::NegInfinity => 0,
-      Self::Small { .. } | Self::Big(_) => 1,
+      Self::Small(_) | Self::Big(_) => 1,
       Self::Infinity => 2,
       Self::NaN => 3,
     }
@@ -657,7 +562,7 @@ impl fmt::Display for SqlDecimal {
       Self::NaN => f.write_str("NaN"),
       Self::Infinity => f.write_str("Infinity"),
       Self::NegInfinity => f.write_str("-Infinity"),
-      Self::Small { coef, scale } => fmt_small_text(f, coef.get(), *scale),
+      Self::Small(small) => fmt_small_text(f, small.coef(), small.scale()),
       Self::Big(value) => value.write_plain_string(f),
     }
   }
@@ -674,16 +579,7 @@ impl Eq for SqlDecimal {}
 impl Ord for SqlDecimal {
   fn cmp(&self, other: &Self) -> Ordering {
     match (self, other) {
-      (
-        Self::Small {
-          coef: lc,
-          scale: ls,
-        },
-        Self::Small {
-          coef: rc,
-          scale: rs,
-        },
-      ) => cmp_small(lc.get(), *ls, rc.get(), *rs),
+      (Self::Small(l), Self::Small(r)) => cmp_small(l.coef(), l.scale(), r.coef(), r.scale()),
       (Self::Big(l), Self::Big(r)) => l.cmp(r),
       (Self::Big(l), r) if r.is_finite() => match r.to_big_decimal() {
         Some(r) => l.as_ref().cmp(&r),

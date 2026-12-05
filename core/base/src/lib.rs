@@ -54,7 +54,7 @@ pub use json::{
 };
 pub use key::{KeyBound, KeyRange, strinc};
 pub use lock::{LockStrength, LockWait};
-pub use numeric::{CompactI128, CompactU128, MAX_SMALL_SCALE, SqlDecimal};
+pub use numeric::{CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal, SqlDecimal};
 pub use scope::{KEYSPACE_PREFIX_LEN, KeyPrefix, KeyspaceId, MAX_KEYSPACE_ID, RootScope};
 pub use sql_type::SqlType;
 pub use sqlstate::{

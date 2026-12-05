@@ -87,10 +87,8 @@ fn keyspace_upper_bound_matches_tikv_api_v2() {
 
 #[test]
 fn keyspace_prefix_and_pd_name_stay_within_pd_9_limit() {
-  use anydb_base::{KeyspaceLayout, MAX_KEYSPACE_NAME_LEN, MAX_KEYSPACE_PREFIX_LEN};
+  use anydb_base::KeyspaceLayout;
 
-  assert_eq!(MAX_KEYSPACE_PREFIX_LEN, 12);
-  assert_eq!(MAX_KEYSPACE_NAME_LEN, 20);
   assert!(KeyspaceLayout::new("abcdefghijkl").is_ok());
   assert!(KeyspaceLayout::new("abcdefghijklm").is_err());
   assert!(KeyspaceLayout::new("bad.name").is_err());

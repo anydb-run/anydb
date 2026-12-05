@@ -188,7 +188,9 @@ pub fn decode_pg_array_binary_with(
             .map_err(|_| ProtoError::BadValue("array element"))?,
           Some(4) => {
             let val = i32::from_be_bytes(fixed(r.take(4)?)?);
-            builder.push_fixed_bytes(&val.to_le_bytes());
+            builder
+              .push_fixed_bytes(&val.to_le_bytes())
+              .map_err(|_| ProtoError::BadValue("array element"))?;
           }
           Some(_) => return Err(ProtoError::BadValue("int4 array element")),
         }
@@ -202,7 +204,9 @@ pub fn decode_pg_array_binary_with(
             .map_err(|_| ProtoError::BadValue("array element"))?,
           Some(8) => {
             let val = i64::from_be_bytes(fixed(r.take(8)?)?);
-            builder.push_fixed_bytes(&val.to_le_bytes());
+            builder
+              .push_fixed_bytes(&val.to_le_bytes())
+              .map_err(|_| ProtoError::BadValue("array element"))?;
           }
           Some(_) => return Err(ProtoError::BadValue("int8 array element")),
         }
@@ -216,7 +220,9 @@ pub fn decode_pg_array_binary_with(
             .map_err(|_| ProtoError::BadValue("array element"))?,
           Some(8) => {
             let val = f64::from_bits(u64::from_be_bytes(fixed(r.take(8)?)?));
-            builder.push_fixed_bytes(&val.to_le_bytes());
+            builder
+              .push_fixed_bytes(&val.to_le_bytes())
+              .map_err(|_| ProtoError::BadValue("array element"))?;
           }
           Some(_) => return Err(ProtoError::BadValue("float8 array element")),
         }

@@ -183,7 +183,7 @@ impl<'a> SqlArrayRef<'a> {
 
   /// Fixed element byte width, or `0` for varlen elements.
   #[inline]
-  pub fn elem_width(&self) -> usize {
+  pub(crate) fn elem_width(&self) -> usize {
     u16::from_le_bytes([self.0[2], self.0[3]]) as usize
   }
 
@@ -469,15 +469,21 @@ impl<'a> SqlArrayRef<'a> {
     let left_len = self.len();
     let right_len = other.len();
     if is_byte_comparable(self.elem_type()) && left_len.saturating_mul(right_len) > 256 {
-      let mut set: HashSet<&'a [u8]> = HashSet::with_capacity(left_len);
-      for l_idx in 0..left_len {
-        if let Some(l_raw) = self.raw_elem_slice(l_idx) {
-          set.insert(l_raw);
+      // Build the set from the shorter side so the probe loop stays smaller.
+      let (build, probe) = if left_len <= right_len {
+        (*self, other)
+      } else {
+        (other, *self)
+      };
+      let mut set: HashSet<&'a [u8]> = HashSet::with_capacity(build.len());
+      for idx in 0..build.len() {
+        if let Some(raw) = build.raw_elem_slice(idx) {
+          set.insert(raw);
         }
       }
-      for r_idx in 0..right_len {
-        if let Some(r_raw) = other.raw_elem_slice(r_idx)
-          && set.contains(r_raw)
+      for idx in 0..probe.len() {
+        if let Some(raw) = probe.raw_elem_slice(idx)
+          && set.contains(raw)
         {
           return true;
         }
@@ -644,18 +650,30 @@ impl<'a> SqlArrayRef<'a> {
       if self.is_null(idx) {
         builder.push_null()?;
       } else if self.is_fixed() {
-        builder.push_fixed_bytes(self.raw_elem_slice(idx).unwrap_or(&[]));
+        let raw = self
+          .raw_elem_slice(idx)
+          .ok_or(Error::Internal("validated array element missing"))?;
+        builder.push_fixed_bytes(raw)?;
       } else {
-        builder.push_varlen_bytes(self.raw_elem_slice(idx).unwrap_or(&[]))?;
+        let raw = self
+          .raw_elem_slice(idx)
+          .ok_or(Error::Internal("validated array element missing"))?;
+        builder.push_varlen_bytes(raw)?;
       }
     }
     for idx in 0..other.len() {
       if other.is_null(idx) {
         builder.push_null()?;
       } else if other.is_fixed() {
-        builder.push_fixed_bytes(other.raw_elem_slice(idx).unwrap_or(&[]));
+        let raw = other
+          .raw_elem_slice(idx)
+          .ok_or(Error::Internal("validated array element missing"))?;
+        builder.push_fixed_bytes(raw)?;
       } else {
-        builder.push_varlen_bytes(other.raw_elem_slice(idx).unwrap_or(&[]))?;
+        let raw = other
+          .raw_elem_slice(idx)
+          .ok_or(Error::Internal("validated array element missing"))?;
+        builder.push_varlen_bytes(raw)?;
       }
     }
     builder.finish()

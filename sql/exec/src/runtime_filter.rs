@@ -159,7 +159,7 @@ fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option
       SqlDecimal::NaN => encode_number(out, f64::NAN),
       SqlDecimal::Infinity => encode_number(out, f64::INFINITY),
       SqlDecimal::NegInfinity => encode_number(out, f64::NEG_INFINITY),
-      SqlDecimal::Small { .. } | SqlDecimal::Big(_) => {
+      SqlDecimal::Small(_) | SqlDecimal::Big(_) => {
         if let Some(number) = value.to_f64_lossy() {
           encode_number(out, number);
         } else {

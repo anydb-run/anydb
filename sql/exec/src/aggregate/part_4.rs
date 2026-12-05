@@ -240,7 +240,7 @@ fn to_f64(value: &OwnedDatum) -> Result<f64> {
       SqlDecimal::NaN => f64::NAN,
       SqlDecimal::Infinity => f64::INFINITY,
       SqlDecimal::NegInfinity => f64::NEG_INFINITY,
-      SqlDecimal::Small { .. } | SqlDecimal::Big(_) => value.to_f64_lossy().unwrap_or(0.0),
+      SqlDecimal::Small(_) | SqlDecimal::Big(_) => value.to_f64_lossy().unwrap_or(0.0),
     },
     _ => return Err(Error::Invalid("aggregate argument is not numeric")),
   })

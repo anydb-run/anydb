@@ -186,8 +186,10 @@ pub(crate) fn render_numeric_value(value: &SqlDecimal, fmt: &str) -> String {
   });
   // An inline integer needs no `BigDecimal` conversion: format its magnitude
   // straight from the compact coefficient.
-  let (negative, plain) = if let SqlDecimal::Small { coef, scale: 0 } = value {
-    let raw = coef.get();
+  let (negative, plain) = if let SqlDecimal::Small(small) = value
+    && small.scale() == 0
+  {
+    let raw = small.coef();
     let mut buf = ItoaBuffer::new();
     (raw < 0, buf.format(raw.unsigned_abs()).to_owned())
   } else {

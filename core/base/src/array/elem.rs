@@ -84,6 +84,10 @@ pub(super) const fn is_byte_comparable(ty: SqlType) -> bool {
       | SqlType::Bytea
       | SqlType::Name
       | SqlType::Char
+      | SqlType::Cstring
+      | SqlType::Unknown
+      | SqlType::VarBit
+      | SqlType::Bit
   )
 }
 
@@ -266,6 +270,7 @@ pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>>
     ),
     // Types without a dedicated canonical form (for example `json`, `raw` or
     // `clob`) compare by their stored bytes, so the raw payload is the key.
+    (_, OwnedDatum::Text(value)) => Some(value.as_bytes().to_vec()),
     (_, OwnedDatum::Bytea(value)) => Some(value.to_vec()),
     _ => None,
   }

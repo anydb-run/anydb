@@ -1019,7 +1019,7 @@ fn postgres19_wire_binary_golden_parity() {
   // 2D `int4[][]` golden vector from PostgreSQL 19.0
   let mut b2d = SqlArrayBuilder::with_dim_li(SqlType::Int4, &[2, 2], &[1, 1], false, 0).unwrap();
   for n in 1_i32..=4 {
-    b2d.push_fixed_bytes(&n.to_le_bytes());
+    b2d.push_fixed_bytes(&n.to_le_bytes()).unwrap();
   }
   let arr2d = b2d.finish().unwrap();
   bin.clear();

@@ -6,9 +6,11 @@ use itoa::Buffer;
 
 use super::{
   COUNT_MASK, JSONB_BIN_MAGIC, JsonbKind, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT,
-  MAX_JSON_DEPTH, OFF_MASK, TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT,
-  TAG_STRING, TAG_TRUE, cmp_key_bytes, num_cmp::cmp_decimal_text, read_jentry,
-  validate::validate_container,
+  OFF_MASK, TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING,
+  TAG_TRUE, cmp_key_bytes,
+  num_cmp::cmp_decimal_text,
+  read_jentry,
+  validate::{MAX_JSON_DEPTH, validate_container},
 };
 use crate::numeric::SqlDecimal;
 

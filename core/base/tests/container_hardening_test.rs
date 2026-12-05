@@ -62,7 +62,7 @@ fn direct_jsonb_encoding_preserves_array_dimension() {
   let mut builder =
     SqlArrayBuilder::with_dim_li(SqlType::Int4, &[2, 2], &[1, 1], false, 0).unwrap();
   for value in 1_i32..=4 {
-    builder.push_fixed_bytes(&value.to_le_bytes());
+    builder.push_fixed_bytes(&value.to_le_bytes()).unwrap();
   }
   let array = builder.finish().unwrap();
   let doc = anydb_base::jsonb_from_datum(Datum::Array(array.as_ref())).unwrap();
@@ -72,7 +72,7 @@ fn direct_jsonb_encoding_preserves_array_dimension() {
 #[test]
 fn builder_finish_detects_unwritten_slot() {
   let mut builder = SqlArrayBuilder::with_capacity(SqlType::Int4, 2, false, 0).unwrap();
-  builder.push_fixed_bytes(&1_i32.to_le_bytes());
+  builder.push_fixed_bytes(&1_i32.to_le_bytes()).unwrap();
   assert!(builder.finish().is_err());
 }
 

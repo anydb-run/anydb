@@ -1,13 +1,15 @@
 //! Indexed binary JSONB encoding from a parsed JSON value.
 
+use core::fmt;
+
 use itoa::Buffer as ItoaBuffer;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 use zmij::Buffer as ZmijBuffer;
 
 use super::{
-  COUNT_MASK, JSONB_BIN_MAGIC, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, MAX_JSON_DEPTH,
-  OFF_MASK, TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING,
-  TAG_TRUE, cmp_key_bytes,
+  COUNT_MASK, JSONB_BIN_MAGIC, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, OFF_MASK,
+  TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING, TAG_TRUE,
+  cmp_key_bytes, read_jentry, validate::MAX_JSON_DEPTH,
 };
 use crate::{array::SqlArrayRef, error::Error, numeric::SqlDecimal};
 
@@ -211,13 +213,32 @@ pub(crate) fn write_datum_payload(
       if raw.first().copied() != Some(JSONB_BIN_MAGIC) {
         return Err(Error::InvalidText("invalid jsonb datum"));
       }
-      let doc_depth = super::validate::validate_container(&raw[1..], 0)
+      let container = &raw[1..];
+      let doc_depth = super::validate::validate_container(container, 0)
         .ok_or(Error::InvalidText("invalid jsonb datum"))?;
       if depth + doc_depth > MAX_JSON_DEPTH {
         return Err(Error::LimitExceeded("jsonb nesting exceeds 64 levels"));
       }
-      out.extend_from_slice(&raw[1..]);
-      Ok(TAG_CONTAINER)
+      let header = u32::from_le_bytes(
+        container
+          .get(..4)
+          .and_then(|raw| raw.try_into().ok())
+          .ok_or(Error::InvalidText("invalid jsonb datum"))?,
+      );
+      if header >> KIND_SHIFT != KIND_SCALAR {
+        // Arrays and objects embed their container block unchanged.
+        out.extend_from_slice(container);
+        return Ok(TAG_CONTAINER);
+      }
+      // A scalar document contributes its single scalar payload directly so
+      // the enclosing container stores a scalar element, not a nested wrapper.
+      let entry = read_jentry(container, 0).ok_or(Error::InvalidText("invalid jsonb datum"))?;
+      let payload_len = (entry & OFF_MASK) as usize;
+      let payload = container
+        .get(8..8 + payload_len)
+        .ok_or(Error::InvalidText("invalid jsonb datum"))?;
+      out.extend_from_slice(payload);
+      Ok(entry >> TAG_SHIFT)
     }
     Datum::Float4(value) => push_f64(f64::from(value), out),
     Datum::Float8(value) => push_f64(value, out),
@@ -266,9 +287,7 @@ pub(crate) fn write_datum_payload(
     | Datum::TimeTz(..)
     | Datum::Interval(_)
     | Datum::Inet(_) => {
-      let mut text = String::new();
-      super::build::write_scalar_text(datum, &mut text)?;
-      out.extend_from_slice(text.as_bytes());
+      super::build::write_scalar_text(datum, &mut ByteSink(out))?;
       Ok(TAG_STRING)
     }
   }
@@ -325,6 +344,17 @@ fn write_array_payload(
     out[pos..pos + 4].copy_from_slice(&entry.to_le_bytes());
   }
   Ok(TAG_CONTAINER)
+}
+
+/// Lightweight `fmt::Write` adapter appending formatted text straight to bytes.
+struct ByteSink<'a>(&'a mut Vec<u8>);
+
+impl fmt::Write for ByteSink<'_> {
+  #[inline]
+  fn write_str(&mut self, text: &str) -> fmt::Result {
+    self.0.extend_from_slice(text.as_bytes());
+    Ok(())
+  }
 }
 
 fn push_i64(value: i64, out: &mut Vec<u8>) -> Result<u32, Error> {

@@ -8,7 +8,7 @@ use super::{
 };
 
 /// Maximum nesting accepted while validating an untrusted binary document.
-pub const MAX_JSON_DEPTH: usize = 64;
+pub(super) const MAX_JSON_DEPTH: usize = 64;
 
 /// Validates one container block and every nested container it carries.
 ///

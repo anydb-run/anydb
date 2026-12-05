@@ -2,7 +2,7 @@
 
 use sonic_rs::{JsonType, JsonValueMutTrait, JsonValueTrait, Value};
 
-use super::{JsonbDoc, MAX_JSON_DEPTH};
+use super::{JsonbDoc, validate::MAX_JSON_DEPTH};
 use crate::error::Error;
 
 /// Removes object members whose value is JSON `null`, recursively.

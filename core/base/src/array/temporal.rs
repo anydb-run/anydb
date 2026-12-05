@@ -31,18 +31,16 @@ fn month_day_len(year: i64, month: u32) -> u32 {
   }
 }
 
-/// Parses a PostgreSQL `date` literal into days from the Unix epoch.
-pub(super) fn parse_date_day(text: &str) -> Option<i32> {
-  if text.eq_ignore_ascii_case("infinity") {
-    return Some(i32::MAX);
-  }
-  if text.eq_ignore_ascii_case("-infinity") {
-    return Some(i32::MIN);
-  }
-  let (body, bc) = match text.rsplit_once(' ') {
+/// Splits a trailing `BC` era suffix from a date or timestamp literal.
+fn split_bc(text: &str) -> (&str, bool) {
+  match text.rsplit_once(' ') {
     Some((body, suffix)) if suffix.eq_ignore_ascii_case("BC") => (body, true),
     _ => (text, false),
-  };
+  }
+}
+
+/// Parses `YYYY-MM-DD` into days from the Unix epoch, honouring the era flag.
+fn parse_civil_day(body: &str, bc: bool) -> Option<i64> {
   let mut part_iter = body.split('-');
   let year: i64 = part_iter.next()?.parse().ok()?;
   let month: u32 = part_iter.next()?.parse().ok()?;
@@ -51,7 +49,19 @@ pub(super) fn parse_date_day(text: &str) -> Option<i32> {
     return None;
   }
   let year = if bc { 1 - year } else { year };
-  i32::try_from(unix_day_from_civil(year, month, day)?).ok()
+  unix_day_from_civil(year, month, day)
+}
+
+/// Parses a PostgreSQL `date` literal into days from the Unix epoch.
+pub(super) fn parse_date_day(text: &str) -> Option<i32> {
+  if text.eq_ignore_ascii_case("infinity") {
+    return Some(i32::MAX);
+  }
+  if text.eq_ignore_ascii_case("-infinity") {
+    return Some(i32::MIN);
+  }
+  let (body, bc) = split_bc(text);
+  i32::try_from(parse_civil_day(body, bc)?).ok()
 }
 
 /// Parses `HH:MM[:SS[.ffffff]]` into microseconds since midnight.
@@ -72,7 +82,8 @@ fn parse_clock_micro(text: &str, wide_hour: bool) -> Option<i64> {
   let mut part_iter = body.split(':');
   let hour: i64 = part_iter.next()?.parse().ok()?;
   let minute: i64 = part_iter.next()?.parse().ok()?;
-  let second_part = part_iter.next()?;
+  // PostgreSQL accepts `HH:MM` and treats the omitted seconds as zero.
+  let second_part = part_iter.next().unwrap_or("0");
   if part_iter.next().is_some() {
     return None;
   }
@@ -111,7 +122,12 @@ fn parse_clock_micro(text: &str, wide_hour: bool) -> Option<i64> {
 }
 
 /// Splits a trailing numeric timezone offset in seconds east of UTC.
+///
+/// A trailing `Z` or `z` is the ISO-8601 spelling of the zero UTC offset.
 pub(super) fn split_offset(text: &str) -> Option<(&str, i32)> {
+  if let Some(body) = text.strip_suffix(['Z', 'z']) {
+    return Some((body, 0));
+  }
   let raw = text.as_bytes();
   let offset_pos = raw
     .iter()
@@ -153,15 +169,18 @@ pub(super) fn parse_time_tz(text: &str) -> Option<(i64, i32)> {
 }
 
 /// Parses a PostgreSQL `timestamp` literal into Unix-epoch microseconds.
+///
+/// Supports a trailing `BC` era marker and a `Z`/`z` UTC suffix.
 pub(super) fn parse_timestamp_micro(text: &str) -> Option<i64> {
-  let split = text.find(['T', ' '])?;
-  let day = i64::from(parse_date_day(&text[..split])?);
+  let (body, bc) = split_bc(text);
+  let split = body.find(['T', ' '])?;
+  let day = parse_civil_day(&body[..split], bc)?;
   if day == i64::from(i32::MAX) || day == i64::from(i32::MIN) {
     return None;
   }
-  let rest = text[split + 1..].trim();
-  let (body, offset) = split_offset(rest).unwrap_or((rest, 0));
-  let time = parse_time_micro(body)?;
+  let rest = body[split + 1..].trim();
+  let (clock, offset) = split_offset(rest).unwrap_or((rest, 0));
+  let time = parse_time_micro(clock)?;
   day
     .checked_mul(86_400_000_000)?
     .checked_add(time)?

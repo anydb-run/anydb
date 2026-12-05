@@ -54,7 +54,7 @@ impl SqlArray {
   pub fn from_i32_slice(val_li: &[i32]) -> Result<Self, Error> {
     let mut builder = SqlArrayBuilder::with_capacity(SqlType::Int4, val_li.len(), false, 0)?;
     for &val in val_li {
-      builder.push_fixed_bytes(&val.to_le_bytes());
+      builder.push_fixed_bytes(&val.to_le_bytes())?;
     }
     builder.finish()
   }
@@ -63,7 +63,7 @@ impl SqlArray {
   pub fn from_f64_slice(val_li: &[f64]) -> Result<Self, Error> {
     let mut builder = SqlArrayBuilder::with_capacity(SqlType::Float8, val_li.len(), false, 0)?;
     for &val in val_li {
-      builder.push_fixed_bytes(&val.to_le_bytes());
+      builder.push_fixed_bytes(&val.to_le_bytes())?;
     }
     builder.finish()
   }

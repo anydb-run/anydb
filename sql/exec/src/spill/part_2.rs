@@ -114,7 +114,7 @@ fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) {
         SqlDecimal::NaN => put_byte(out, b"NaN"),
         SqlDecimal::Infinity => put_byte(out, b"Infinity"),
         SqlDecimal::NegInfinity => put_byte(out, b"-Infinity"),
-        SqlDecimal::Small { .. } | SqlDecimal::Big(_) => {
+        SqlDecimal::Small(_) | SqlDecimal::Big(_) => {
           let mut text = Vec::with_capacity(32);
           v.write_text_bytes(&mut text);
           put_byte(out, &text);
