@@ -281,7 +281,10 @@ fn make_interval(arg_li: &[Datum<'_>]) -> Result<Datum<'static>> {
     .ok_or(Error::NumericOutOfRange("interval day"))?;
   let sec_total = value_li[4] as f64 * 3600.0 + value_li[5] as f64 * 60.0 + sec;
   let micro = (sec_total * 1_000_000.0).round();
-  if !micro.is_finite() || micro < i64::MIN as f64 || micro > i64::MAX as f64 {
+  // `i64::MAX as f64` rounds up to `2^63`, one past the last `i64`; the exact
+  // exclusive upper bound is the negated `i64::MIN` cast, while the lower
+  // bound itself is representable.
+  if !micro.is_finite() || micro < i64::MIN as f64 || micro >= -(i64::MIN as f64) {
     return Err(Error::NumericOutOfRange("interval microsecond"));
   }
   Ok(Datum::Interval(SqlInterval {

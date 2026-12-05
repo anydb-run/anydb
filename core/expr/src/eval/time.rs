@@ -63,7 +63,9 @@ fn to_timestamp(value: Datum<'_>) -> Result<Datum<'static>> {
     return Err(Error::InvalidArgument("timestamp out of range"));
   }
   let micro = (sec * 1_000_000.0).round();
-  if !(i64::MIN as f64..=i64::MAX as f64).contains(&micro) {
+  // `i64::MAX as f64` rounds up to `2^63`, so the half-open upper bound is the
+  // negated `i64::MIN` cast; `i64::MIN as f64` itself is exact and accepted.
+  if micro < i64::MIN as f64 || micro >= -(i64::MIN as f64) {
     return Err(Error::NumericOutOfRange("timestamp"));
   }
   Ok(Datum::Timestamp(Timestamp::from_microsecond(micro as i64)?))

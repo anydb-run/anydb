@@ -606,8 +606,8 @@ pub(crate) fn convert_to<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   let text = as_text(value)?;
-  let raw = match encoding_name(as_text(encoding)?) {
-    Encoding::Utf8 | Encoding::SqlAscii => text.as_bytes().to_vec(),
+  match encoding_name(as_text(encoding)?) {
+    Encoding::Utf8 | Encoding::SqlAscii => Ok(Datum::Bytea(text.as_bytes())),
     Encoding::Latin1 => {
       let mut out = Vec::with_capacity(text.len());
       for ch in text.chars() {
@@ -615,11 +615,10 @@ pub(crate) fn convert_to<'a>(
           .map_err(|_| Error::InvalidArgument("character cannot be converted to LATIN1"))?;
         out.push(byte);
       }
-      out
+      Ok(Datum::Bytea(ctx.alloc_raw_owned(out)))
     }
-    Encoding::Unknown => return Err(Error::InvalidArgument("unsupported conversion encoding")),
-  };
-  Ok(Datum::Bytea(ctx.alloc_raw_owned(raw)))
+    Encoding::Unknown => Err(Error::InvalidArgument("unsupported conversion encoding")),
+  }
 }
 
 /// `convert_from(bytea, src_encoding)`.

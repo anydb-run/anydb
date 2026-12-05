@@ -1,7 +1,5 @@
 //! One slice of the text, regular-expression and formatting built-ins.
 
-use std::borrow::Cow;
-
 use anydb_base::{Datum, SqlArrayBuilder, SqlType};
 
 use super::super::{CompiledRegex, EvalCtx, op::as_text};
@@ -9,15 +7,6 @@ use crate::{
   error::{Error, Result},
   text,
 };
-
-/// Strips the replacement-only `'g'` flag without allocating unless present.
-pub(crate) fn compile_regex_flag(flag: &str) -> Cow<'_, str> {
-  if flag.contains('g') {
-    Cow::Owned(flag.replace('g', ""))
-  } else {
-    Cow::Borrowed(flag)
-  }
-}
 
 /// `regexp_like`.
 pub(crate) fn regexp_like<'a>(
@@ -28,9 +17,8 @@ pub(crate) fn regexp_like<'a>(
 ) -> Result<Datum<'a>> {
   let source = as_text(value)?;
   let pattern = as_text(pattern)?;
-  let flag = regex_flag(flag)?;
-  let compile = compile_regex_flag(&flag);
-  let matched = ctx.with_compiled_regex(pattern, compile.as_ref(), |compiled| match compiled {
+  let (flag, _) = regex_flag(flag)?;
+  let matched = ctx.with_compiled_regex(pattern, flag, |compiled| match compiled {
     CompiledRegex::Fast(regex) => Ok(regex.is_match(source)),
     CompiledRegex::Fancy(regex) => Ok(regex.is_match(source)?),
   })?;
@@ -46,9 +34,8 @@ pub(crate) fn regexp_match<'a>(
 ) -> Result<Datum<'a>> {
   let source = as_text(value)?;
   let pattern = as_text(pattern)?;
-  let flag = regex_flag(flag)?;
-  let compile = compile_regex_flag(&flag);
-  ctx.with_compiled_regex(pattern, compile.as_ref(), |compiled| {
+  let (flag, _) = regex_flag(flag)?;
+  ctx.with_compiled_regex(pattern, flag, |compiled| {
     let matched = match compiled {
       CompiledRegex::Fast(regex) => regex.captures(source).map(|capture| {
         capture
@@ -81,11 +68,9 @@ pub(crate) fn regexp_replace<'a>(
   let source = as_text(value)?;
   let pattern = as_text(pattern)?;
   let replacement = as_text(replacement)?;
-  let flag = regex_flag(flag)?;
-  let compile = compile_regex_flag(&flag);
+  let (flag, global) = regex_flag(flag)?;
   let template = pg_replace_template(replacement);
-  let global = flag.contains('g');
-  ctx.with_compiled_regex(pattern, compile.as_ref(), |compiled| {
+  ctx.with_compiled_regex(pattern, flag, |compiled| {
     let replaced = match compiled {
       CompiledRegex::Fast(regex) => replace_fast(regex, source, &template, global)?,
       CompiledRegex::Fancy(regex) => replace_fancy(regex, source, &template, global)?,
@@ -158,9 +143,8 @@ pub(crate) fn regexp_split_to_array<'a>(
 ) -> Result<Datum<'a>> {
   let source = as_text(value)?;
   let pattern = as_text(pattern)?;
-  let flag = regex_flag(flag)?;
-  let compile = compile_regex_flag(&flag);
-  let piece_li = ctx.with_compiled_regex(pattern, compile.as_ref(), |compiled| match compiled {
+  let (flag, _) = regex_flag(flag)?;
+  let piece_li = ctx.with_compiled_regex(pattern, flag, |compiled| match compiled {
     CompiledRegex::Fast(regex) => Ok(regex.split(source).collect::<Vec<_>>()),
     CompiledRegex::Fancy(regex) => {
       let mut out = Vec::new();
@@ -293,16 +277,18 @@ pub(crate) fn pg_replace_template(replacement: &str) -> String {
   out
 }
 
-/// Validates and normalises regular expression flags.
-pub(crate) fn regex_flag(flag: Option<Datum<'_>>) -> Result<String> {
+/// Validates regular expression flags in place, returning the borrowed text and
+/// whether the replacement-only `'g'` flag is present.
+pub(crate) fn regex_flag<'a>(flag: Option<Datum<'a>>) -> Result<(&'a str, bool)> {
   let Some(flag) = flag else {
-    return Ok(String::new());
+    return Ok(("", false));
   };
   let raw = as_text(flag)?;
-  let mut out = String::with_capacity(raw.len());
-  for ch in raw.chars() {
-    match ch {
-      'i' | 'm' | 's' | 'x' | 'g' => out.push(ch),
+  let mut global = false;
+  for byte in raw.bytes() {
+    match byte {
+      b'i' | b'm' | b's' | b'x' => {}
+      b'g' => global = true,
       _ => {
         return Err(Error::InvalidArgument(
           "unsupported regular expression flag",
@@ -310,5 +296,5 @@ pub(crate) fn regex_flag(flag: Option<Datum<'_>>) -> Result<String> {
       }
     }
   }
-  Ok(out)
+  Ok((raw, global))
 }
