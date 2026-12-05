@@ -6,14 +6,14 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableKey, TableMeta,
 };
+use anydb_cdc::ResolvedHeap;
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, OldTuple, PgOutputColumn, PgOutputMsg, PgOutputVersion, TupleData,
   TupleValue,
 };
 use anydb_pg_repl::{
-  InboundRelation, InboundRow, InboundSink, InboundState, InboundValue, ResolvedHeap, Result,
-  TypeAnnouncer, encode_value_li, key_col_li, parse_text_copy_line, relation, stream_abort,
-  tuple_data,
+  InboundRelation, InboundRow, InboundSink, InboundState, InboundValue, Result, TypeAnnouncer,
+  encode_value_li, key_col_li, parse_text_copy_line, relation, stream_abort, tuple_data,
 };
 use hio::MockRuntime;
 

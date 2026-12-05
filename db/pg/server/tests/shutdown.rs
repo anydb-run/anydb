@@ -10,7 +10,7 @@ use anydb_pg_server::Server;
 use hio::time::sleep;
 use support::{
   Client, MockAuth, MockOpen, PASSWORD, Probe, ProbeOpen, USER, assert_sqlstate, bind, cfg,
-  expect_ready, frame_timeout,
+  frame_timeout,
 };
 
 #[hio::test]
@@ -88,13 +88,14 @@ async fn shutdown_aborts_an_active_session_after_the_grace() {
     sleep(Duration::from_millis(30)).await;
     client_stop.trigger();
 
+    // A session that outlived the shutdown grace is terminated with the same
+    // administrator diagnostic a parked connection receives.
     let error = frame_timeout(&mut client, Duration::from_secs(2))
       .await
       .expect("abort error");
-    assert_sqlstate(&error, "57014");
-    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_sqlstate(&error, "57P01");
 
-    // After the abort window the task is cancelled and the socket closes.
+    // After the FATAL the socket closes without a trailing ReadyForQuery.
     assert!(
       frame_timeout(&mut client, Duration::from_secs(4))
         .await

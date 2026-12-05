@@ -1076,7 +1076,7 @@ async fn run_subscription_loop(
       continue;
     }
 
-    if let Err(err) = sub.load_remote_extension_types().await {
+    if let Err(err) = sub.load_remote_extension_type().await {
       warn!(
         "subscription `{}` extension type discovery failed: {err}",
         entry.name
@@ -1089,7 +1089,7 @@ async fn run_subscription_loop(
     sink.set_oid_map(sub.oid_map().clone());
 
     let discovered_table_li = if copy_pending {
-      match sub.discover_publication_tables().await {
+      match sub.discover_publication_table_li().await {
         Ok(table_li) => Some(table_li),
         Err(err) => {
           warn!(
@@ -1131,7 +1131,7 @@ async fn run_subscription_loop(
     if copy_pending {
       let table_li = match discovered_table_li {
         Some(list) => Ok(list),
-        None => sub.discover_publication_tables().await,
+        None => sub.discover_publication_table_li().await,
       };
       match table_li {
         Ok(tbl_li) => {

@@ -17,7 +17,8 @@ use anydb_pg_proto::{
 };
 use anydb_pg_repl::{
   InboundColumn, InboundRelation, InboundRow, InboundSink, InboundState, Origin, PgReplStream,
-  ReplBackend, ReplConfig, SlotState, SnapshotRecord, SslMode, StreamSetup, slot_key, snapshot_key,
+  ReplBackend, ReplConfig, SlotState, SnapshotRecord, SslMode, StreamSetup, StreamingMode,
+  slot_key, snapshot_key,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -516,9 +517,10 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
       origin: Origin::None,
       publication_oid_li: None,
       binary: false,
-      streaming: false,
+      streaming: StreamingMode::Off,
       two_phase: false,
       logical_message: false,
+      start_lsn: 0,
     };
     let mut stream = PgReplStream::new(
       repl_backend,

@@ -2955,6 +2955,51 @@ impl SqlSessionSpi for EmbedSqlSession {
     .await
   }
 
+  async fn begin_simple_batch(
+    &mut self,
+    timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> PgResult<()> {
+    if self.txn.is_none() {
+      let txn = self
+        .begin_txn_with(timeout, IsolationLevel::ReadCommitted)
+        .await?;
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+      self.txn_start = Some(Instant::now());
+    }
+    self.txn_state = TransactionStatus::InTransaction;
+    Ok(())
+  }
+
+  async fn end_simple_batch(&mut self, commit: bool) -> PgResult<()> {
+    if commit {
+      if let Some(txn_rc) = self.txn.take() {
+        if let Err(err) = self.commit_txn(txn_rc).await {
+          self.gin_discard();
+          self.notify_buf.rollback();
+          self.txn_start = None;
+          self.txn_state = TransactionStatus::Idle;
+          return Err(store_diag(err));
+        }
+        let committed = self.notify_buf.commit();
+        self
+          .engine
+          .tier2
+          .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
+      }
+    } else {
+      if let Some(txn_rc) = self.txn.take() {
+        let _ = txn_rc.lock().await.rollback().await;
+      }
+      self.gin_discard();
+      self.notify_buf.rollback();
+    }
+    self.release_xact_advisory();
+    self.txn_start = None;
+    self.txn_state = TransactionStatus::Idle;
+    Ok(())
+  }
+
   async fn parse(
     &mut self,
     name: &str,

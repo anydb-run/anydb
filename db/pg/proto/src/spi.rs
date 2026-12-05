@@ -254,6 +254,24 @@ pub trait SqlSessionSpi {
     abort: &AbortToken,
   ) -> impl Future<Output = PgResult<Vec<ExecOutput<'s>>>>;
 
+  /// Opens an implicit transaction that spans several simple-query fragments.
+  ///
+  /// The server calls this before executing a multi-statement `SimpleQuery`
+  /// and closes it once every fragment has run, so a later failure rolls back
+  /// the earlier writes instead of auto-committing them separately.
+  fn begin_simple_batch(
+    &mut self,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> impl Future<Output = PgResult<()>> {
+    async { Ok(()) }
+  }
+
+  /// Commits or rolls back the implicit batch opened by [`Self::begin_simple_batch`].
+  fn end_simple_batch(&mut self, _commit: bool) -> impl Future<Output = PgResult<()>> {
+    async { Ok(()) }
+  }
+
   /// Parses a named prepared statement.
   ///
   /// `param_oid_li` carries the zero-copy OIDs decoded by `ParseMessage`.

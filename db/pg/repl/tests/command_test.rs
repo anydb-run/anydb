@@ -25,9 +25,9 @@ fn parses_create_slot_with_every_option() {
   let ReplCommand::CreateSlot(req) = command else {
     panic!("expected CREATE_REPLICATION_SLOT");
   };
-  assert_eq!(req.name, "slot one");
+  assert_eq!(req.name.as_ref(), "slot one");
   assert!(req.temporary);
-  assert_eq!(req.plugin, "pgoutput");
+  assert_eq!(req.plugin.as_ref(), "pgoutput");
   assert_eq!(req.option.snapshot, SnapshotAction::Export);
   assert!(req.option.two_phase);
   assert!(req.option.failover);
@@ -57,7 +57,7 @@ fn parses_start_replication_option() {
   let ReplCommand::StartReplication(req) = command else {
     panic!("expected START_REPLICATION");
   };
-  assert_eq!(req.slot_name, Some("s"));
+  assert_eq!(req.slot_name.as_deref(), Some("s"));
   assert_eq!(req.start_lsn, 0x16B6C50);
   assert_eq!(req.option.proto_version, PgOutputVersion::V4);
   let name_li: Vec<&str> = req
@@ -128,12 +128,12 @@ fn parses_drop_and_read_slot() {
   assert_eq!(
     parse("DROP_REPLICATION_SLOT s WAIT").expect("drop"),
     ReplCommand::DropSlot {
-      name: "s",
+      name: "s".into(),
       wait: true
     }
   );
   assert_eq!(
     parse("READ_REPLICATION_SLOT s").expect("read"),
-    ReplCommand::ReadSlot { name: "s" }
+    ReplCommand::ReadSlot { name: "s".into() }
   );
 }

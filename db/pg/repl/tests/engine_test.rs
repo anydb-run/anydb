@@ -16,8 +16,8 @@ use anydb_pg_proto::{
 };
 use anydb_pg_repl::{
   ChangeBatch, LsnTsoCodec, MetaEvent, Origin, PgReplService, PgReplStream, ReplBackend,
-  ReplConfig, Result, SlotState, SnapshotRecord, StreamSetup, encode_value_li, parse_event_key,
-  service_id, slot_id, slot_key, snapshot_key, system_id,
+  ReplConfig, ReplWrite, Result, SlotState, SnapshotRecord, StreamSetup, StreamingMode,
+  encode_value_li, parse_event_key, service_id, slot_id, slot_key, snapshot_key, system_id,
 };
 use anydb_store::encode_row;
 use anydb_tuple::{TABLE_PREFIX, encode_i64, encode_scope_datum};
@@ -36,7 +36,6 @@ struct MockState {
   checkpoint_li: Vec<u64>,
   safe_li: Vec<SafePointRecord>,
   tso: u64,
-  lsn: u64,
   publication: Option<Vec<u32>>,
 }
 
@@ -61,10 +60,6 @@ impl MockBackend {
 
   fn set_tso(&self, ts: u64) {
     self.inner.borrow_mut().tso = ts;
-  }
-
-  fn set_lsn(&self, lsn: u64) {
-    self.inner.borrow_mut().lsn = lsn;
   }
 
   fn set_publication(&self, oid_li: Option<Vec<u32>>) {
@@ -98,12 +93,8 @@ impl ReplBackend for MockBackend {
     9
   }
 
-  fn current_tso(&self) -> u64 {
-    self.inner.borrow().tso
-  }
-
-  fn current_lsn(&self) -> u64 {
-    self.inner.borrow().lsn
+  async fn current_tso(&self) -> Result<u64> {
+    Ok(self.inner.borrow().tso)
   }
 
   async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -136,14 +127,34 @@ impl ReplBackend for MockBackend {
     Ok(())
   }
 
+  async fn write_atomic(
+    &self,
+    guard_li: &[(Vec<u8>, Option<Vec<u8>>)],
+    write_li: &[ReplWrite],
+  ) -> Result<bool> {
+    let mut state = self.inner.borrow_mut();
+    for (key, expected) in guard_li {
+      if state.row_map.get(key) != expected.as_ref() {
+        return Ok(false);
+      }
+    }
+    for write in write_li {
+      match write {
+        ReplWrite::Put { key, value } => {
+          state.row_map.insert(key.clone(), value.clone());
+        }
+        ReplWrite::Delete { key } => {
+          state.row_map.remove(key);
+        }
+      }
+    }
+    Ok(true)
+  }
+
   async fn poll(&mut self, checkpoint_ts: u64) -> Result<Option<ChangeBatch>> {
     let mut state = self.inner.borrow_mut();
     state.checkpoint_li.push(checkpoint_ts);
     Ok(state.batch_li.pop_front())
-  }
-
-  async fn read_at(&self, _key: &[u8], _ts: u64) -> Result<Option<Vec<u8>>> {
-    Ok(None)
   }
 
   async fn table(&self, phys_table_id: i64, scope_id: Option<u64>) -> Result<Option<TableMeta>> {
@@ -328,9 +339,10 @@ fn publisher_emits_type_relation_and_old_tuple() {
     origin: Origin::None,
     publication_oid_li: None,
     binary: false,
-    streaming: false,
+    streaming: StreamingMode::Off,
     two_phase: false,
     logical_message: false,
+    start_lsn: 0,
   };
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, setup);
@@ -423,9 +435,10 @@ fn truncate_retires_the_old_scope_and_suppresses_delayed_delete() {
     origin: Origin::None,
     publication_oid_li: None,
     binary: false,
-    streaming: false,
+    streaming: StreamingMode::Off,
     two_phase: false,
     logical_message: false,
+    start_lsn: 0,
   };
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, setup);
@@ -481,9 +494,10 @@ fn standby_status_persists_the_slot_and_safe_point() {
     origin: Origin::None,
     publication_oid_li: None,
     binary: false,
-    streaming: false,
+    streaming: StreamingMode::Off,
     two_phase: false,
     logical_message: false,
+    start_lsn: 0,
   };
   let mut stream = PgReplStream::new(backend.clone(), cfg, slot, setup);
   let mut body = Vec::new();
@@ -518,13 +532,12 @@ fn handler_serves_identify_create_read_start_and_drop() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   backend.set_tso(1_000);
-  backend.set_lsn(1_500);
   let mut service = PgReplService::new(backend.clone(), config());
   let session = session(true);
   let abort = AbortSource::new().token();
 
   runtime.block_on(async {
-    service.assert_startup().expect("startup assert");
+    service.assert_startup().await.expect("startup assert");
     let outcome = service
       .handle_command(&session, "IDENTIFY_SYSTEM", TimeoutBudget::empty(), &abort)
       .await
@@ -686,9 +699,10 @@ fn missing_old_value_fails_instead_of_inserting() {
     origin: Origin::None,
     publication_oid_li: None,
     binary: false,
-    streaming: false,
+    streaming: StreamingMode::Off,
     two_phase: false,
     logical_message: false,
+    start_lsn: 0,
   };
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, setup);
@@ -728,9 +742,10 @@ fn stream_buffer_bound_is_enforced() {
     origin: Origin::None,
     publication_oid_li: None,
     binary: false,
-    streaming: false,
+    streaming: StreamingMode::Off,
     two_phase: false,
     logical_message: false,
+    start_lsn: 0,
   };
   let mut cfg = config();
   cfg.max_buffer_len = 8;
@@ -793,9 +808,10 @@ fn stream_setup() -> StreamSetup {
     origin: Origin::None,
     publication_oid_li: None,
     binary: false,
-    streaming: false,
+    streaming: StreamingMode::Off,
     two_phase: false,
     logical_message: false,
+    start_lsn: 0,
   }
 }
 
@@ -803,7 +819,7 @@ fn stream_setup() -> StreamSetup {
 fn stream_keeps_the_negotiated_options() {
   let slot = SlotState::new("slot_a", "pgoutput", 0);
   let setup = StreamSetup {
-    streaming: true,
+    streaming: StreamingMode::On,
     two_phase: true,
     logical_message: true,
     ..stream_setup()
@@ -965,7 +981,6 @@ fn slot_created_on_one_core_starts_on_another() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   backend.set_tso(1_000);
-  backend.set_lsn(1_500);
   let mut first_cfg = config();
   first_cfg.owner_id = 11;
   let mut second_cfg = config();
@@ -1035,9 +1050,10 @@ fn publisher_skips_foreign_scope_and_unpublished_table() {
     origin: Origin::None,
     publication_oid_li: Some(vec![1]),
     binary: false,
-    streaming: false,
+    streaming: StreamingMode::Off,
     two_phase: false,
     logical_message: false,
+    start_lsn: 0,
   };
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, setup);

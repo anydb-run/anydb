@@ -276,7 +276,9 @@ fn allow_mode_retries_a_rejected_plaintext_dial_with_tls() {
     None
   );
   cfg.ssl_mode = SslMode::Prefer;
-  assert_eq!(cfg.tls_retry_use_tls(&NetError::TlsRequired), Some(false));
+  // Without a connector the first dial was already plaintext, so a plaintext
+  // retry would only repeat the same rejection.
+  assert_eq!(cfg.tls_retry_use_tls(&NetError::TlsRequired), None);
   cfg.ssl_mode = SslMode::Disable;
   assert_eq!(cfg.tls_retry_use_tls(&NetError::TlsRequired), None);
   cfg.ssl_mode = SslMode::Allow;

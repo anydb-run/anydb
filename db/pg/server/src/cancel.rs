@@ -110,16 +110,46 @@ impl PidAlloc {
     }
   }
 
-  /// Selects the next backend process id.
-  #[inline]
-  pub fn next(&mut self, hub: Option<&CancelHub>) -> u32 {
-    let seq = self.seq;
-    self.seq = self.seq.wrapping_add(1);
-    match hub {
-      Some(hub) if self.core < hub.core_cnt() => hub.pid_for(self.core, seq).max(1),
-      _ => (seq & 0x7fff_ffff).max(1),
+  /// Selects the next backend process id that is not still in use.
+  ///
+  /// The sequence wraps, so a candidate may collide with a live or parked
+  /// connection. Skipping those preserves the previous owner's guard entry and
+  /// cancel registration instead of silently overwriting them.
+  pub fn next(&mut self, hub: Option<&CancelHub>, is_used: impl Fn(u32) -> bool) -> u32 {
+    let mut last = 1_u32;
+    for _ in 0..1024 {
+      let seq = self.seq;
+      self.seq = self.seq.wrapping_add(1);
+      let pid = match hub {
+        Some(hub) if self.core < hub.core_cnt() => hub.pid_for(self.core, seq).max(1),
+        _ => (seq & 0x7fff_ffff).max(1),
+      };
+      if !is_used(pid) {
+        return pid;
+      }
+      last = pid;
     }
+    last
   }
+}
+
+/// Draws a non-zero 64-bit value from the operating system CSPRNG.
+#[must_use]
+pub fn random_u64() -> u64 {
+  anydb_pg_proto::random_nonce().map_or_else(
+    |_| fastrand::u64(..).max(1),
+    |nonce| u64::from_be_bytes(nonce[..8].try_into().expect("nonce is 32 bytes")).max(1),
+  )
+}
+
+/// Draws the four-byte protocol 3.0 cancel secret from the CSPRNG.
+fn random_secret() -> [u8; 4] {
+  let mut secret = [0_u8; 4];
+  match anydb_pg_proto::random_nonce() {
+    Ok(nonce) => secret.copy_from_slice(&nonce[..4]),
+    Err(_) => secret.copy_from_slice(&fastrand::u32(..).to_be_bytes()),
+  }
+  secret
 }
 
 /// Registers an active session and returns its secret and abort token.
@@ -134,7 +164,7 @@ pub fn register_active(
     let (key, token) = registry.register_derived(pid, conn_epoch, proto_ver);
     (CancelSecret::Derived(key), token)
   } else {
-    let secret = fastrand::u32(..).to_be_bytes();
+    let secret = random_secret();
     let token = registry.register(pid, &secret);
     (CancelSecret::Mac(secret), token)
   }

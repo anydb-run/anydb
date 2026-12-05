@@ -14,8 +14,8 @@ use anydb_engine_spi::{
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg};
 use anydb_pg_repl::{
   ChangeBatch, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec, Origin,
-  PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend, ReplConfig, Result,
-  SlotState, StreamSetup, slot_key,
+  PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend, ReplConfig, ReplWrite,
+  Result, SlotState, StreamSetup, StreamingMode, slot_key,
 };
 use anydb_store::encode_row;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
@@ -29,7 +29,6 @@ type SafePointRecord = (Vec<u8>, u64, i64);
 #[derive(Default)]
 struct MockState {
   row_map: HashMap<Vec<u8>, Vec<u8>>,
-  read_map: HashMap<Vec<u8>, Vec<u8>>,
   safe_li: Vec<SafePointRecord>,
 }
 
@@ -74,12 +73,8 @@ impl ReplBackend for MockBackend {
     9
   }
 
-  fn current_tso(&self) -> u64 {
-    0
-  }
-
-  fn current_lsn(&self) -> u64 {
-    0
+  async fn current_tso(&self) -> Result<u64> {
+    Ok(0)
   }
 
   async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -109,12 +104,32 @@ impl ReplBackend for MockBackend {
     Ok(())
   }
 
-  async fn poll(&mut self, _checkpoint_ts: u64) -> Result<Option<ChangeBatch>> {
-    Ok(None)
+  async fn write_atomic(
+    &self,
+    guard_li: &[(Vec<u8>, Option<Vec<u8>>)],
+    write_li: &[ReplWrite],
+  ) -> Result<bool> {
+    let mut state = self.inner.borrow_mut();
+    for (key, expected) in guard_li {
+      if state.row_map.get(key) != expected.as_ref() {
+        return Ok(false);
+      }
+    }
+    for write in write_li {
+      match write {
+        ReplWrite::Put { key, value } => {
+          state.row_map.insert(key.clone(), value.clone());
+        }
+        ReplWrite::Delete { key } => {
+          state.row_map.remove(key);
+        }
+      }
+    }
+    Ok(true)
   }
 
-  async fn read_at(&self, key: &[u8], _ts: u64) -> Result<Option<Vec<u8>>> {
-    Ok(self.inner.borrow().read_map.get(key).cloned())
+  async fn poll(&mut self, _checkpoint_ts: u64) -> Result<Option<ChangeBatch>> {
+    Ok(None)
   }
 
   async fn table(&self, _phys_table_id: i64, _scope_id: Option<u64>) -> Result<Option<TableMeta>> {
@@ -196,9 +211,10 @@ fn setup() -> StreamSetup {
     origin: Origin::None,
     publication_oid_li: None,
     binary: false,
-    streaming: false,
+    streaming: StreamingMode::Off,
     two_phase: false,
     logical_message: false,
+    start_lsn: 0,
   }
 }
 
@@ -339,7 +355,16 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
   }
   .encode(PgOutputVersion::V4, &mut frame)
   .expect("encode begin");
-  let record_li = [frame.as_slice()];
+  let mut commit = Vec::new();
+  PgOutputMsg::Commit {
+    flag: 0,
+    commit_lsn: 100,
+    end_lsn: 101,
+    commit_time: 1,
+  }
+  .encode(PgOutputVersion::V4, &mut commit)
+  .expect("encode commit");
+  let record_li = [frame.as_slice(), commit.as_slice()];
   let batch = PgReplBatch {
     source_tag: ReplicaTag::new(REPL_SOURCE_TAG).expect("valid tag"),
     record_li: &record_li,
@@ -350,8 +375,11 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
     let mut source = PgReplSource::new(&mut state, &mut sink);
     source.apply_batch(&batch, &abort).await
   });
-  assert_eq!(checkpoint.expect("apply"), 100);
+  // Only the durable commit advances the checkpoint; the publisher WAL hint is
+  // not trusted on its own.
+  assert_eq!(checkpoint.expect("apply"), 101);
   assert_eq!(sink.begin_li, vec![u64::from(REPL_SOURCE_TAG)]);
+  assert_eq!(sink.commit_cnt, 1);
 
   let local_batch = PgReplBatch {
     source_tag: ReplicaTag::new(2).expect("valid tag"),

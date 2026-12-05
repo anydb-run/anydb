@@ -6,8 +6,6 @@
 //! local `engine/cdc` feed filters the applied writes and bidirectional
 //! replication can never echo.
 
-use std::io::Error as IoError;
-
 use anydb_base::{EngineKind, Error as BaseError, Result as BaseResult};
 use anydb_engine_spi::{ReplSourceSpi, ReplicaTag};
 use hio_sync::AbortToken;
@@ -84,13 +82,13 @@ impl<S: InboundSink> ReplSourceSpi for PgReplSource<'_, S> {
     abort: &'a AbortToken,
   ) -> BaseResult<u64> {
     if batch.source_tag != self.txn_source_tag() {
-      return Err(base_error(Error::Protocol(
+      return Err(BaseError::from(Error::Protocol(
         "inbound batch is not tagged as a replica write".into(),
       )));
     }
     for record in batch.record_li {
       if abort.is_aborted() {
-        return Err(base_error(Error::Protocol(
+        return Err(BaseError::from(Error::Protocol(
           "inbound apply aborted before the batch completed".into(),
         )));
       }
@@ -98,9 +96,11 @@ impl<S: InboundSink> ReplSourceSpi for PgReplSource<'_, S> {
         .state
         .apply_with_tag(record, self.sink, REPL_SOURCE_TAG)
         .await
-        .map_err(base_error)?;
+        .map_err(BaseError::from)?;
     }
-    self.checkpoint = batch.checkpoint_lsn;
+    // Only a durable commit advances the decoder position; a batch that ends in
+    // an open `Begin` must not checkpoint past it.
+    self.checkpoint = self.state.applied_lsn().max(self.checkpoint);
     Ok(self.checkpoint)
   }
 
@@ -108,9 +108,4 @@ impl<S: InboundSink> ReplSourceSpi for PgReplSource<'_, S> {
   fn checkpoint(&self) -> u64 {
     self.checkpoint
   }
-}
-
-/// Maps a replication failure onto the engine SPI error surface.
-fn base_error(err: Error) -> BaseError {
-  BaseError::Io(IoError::other(err.to_string()))
 }

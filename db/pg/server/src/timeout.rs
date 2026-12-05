@@ -152,8 +152,9 @@ where
   if abort.is_aborted() {
     return Race::Abort;
   }
+  let deadline = budget.effective_deadline();
   let stop = async {
-    match budget.effective_deadline() {
+    match deadline {
       Some(deadline) => match select(abort.aborted(), sleep_until(deadline)).await {
         Either::Left(()) => Stop::Abort,
         Either::Right(()) => Stop::Deadline,
@@ -168,8 +169,12 @@ where
     Either::Left(out) => Race::Done(out),
     Either::Right(Stop::Abort) => Race::Abort,
     Either::Right(Stop::Deadline) => Race::Timeout(
+      // A sleep can fire marginally early; fall back to the deadline that
+      // actually triggered so a fatal transaction timeout is never reported as
+      // a recoverable statement timeout.
       budget
         .expired_kind(Instant::now())
+        .or_else(|| deadline.and_then(|deadline| budget.expired_kind(deadline)))
         .unwrap_or(TimeoutKind::Statement),
     ),
   }

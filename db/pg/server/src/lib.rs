@@ -42,16 +42,20 @@ mod session;
 mod startup;
 mod timeout;
 
+/// `FATAL` message sent to every backend during administrator shutdown.
+pub(crate) const ADMIN_SHUTDOWN_MSG: &str = "terminating connection due to administrator command";
+
 pub use cancel::CancelCfg;
 #[doc(hidden)]
 pub use cancel::CancelSecret;
 pub use error::{Error, Result};
-pub use idle::{IdleConn, OVERLAY_INITIAL_CAPACITY, PgIdleSession};
+pub use idle::{OVERLAY_INITIAL_CAPACITY, PgIdleSession};
 #[doc(hidden)]
 pub use query::{PrepEntry, PrepTable};
-pub use server::{Server, ServerStat, SessionOpenSpi};
+pub use server::{Server, SessionOpenSpi};
 #[doc(hidden)]
 pub use session::ActiveSession;
 #[doc(hidden)]
 pub use session::prep_upsert;
+pub use session::show_setting_key;
 pub use startup::ServerCfg;

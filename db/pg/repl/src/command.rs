@@ -31,14 +31,14 @@ pub enum ReplCommand<'a> {
   /// `DROP_REPLICATION_SLOT <slot> [WAIT]`.
   DropSlot {
     /// Slot name.
-    name: &'a str,
+    name: Cow<'a, str>,
     /// Whether to wait for the slot to become inactive.
     wait: bool,
   },
   /// `READ_REPLICATION_SLOT <slot>`.
   ReadSlot {
     /// Slot name.
-    name: &'a str,
+    name: Cow<'a, str>,
   },
   /// `START_REPLICATION [SLOT <slot>] LOGICAL <lsn> [(...)]`.
   StartReplication(StartReplReq<'a>),
@@ -69,11 +69,11 @@ impl Default for SlotOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateSlotReq<'a> {
   /// Slot name.
-  pub name: &'a str,
+  pub name: Cow<'a, str>,
   /// Whether the caller asked for a temporary slot.
   pub temporary: bool,
   /// Output plugin; only `pgoutput` is supported.
-  pub plugin: &'a str,
+  pub plugin: Cow<'a, str>,
   /// Snapshot and protocol options.
   pub option: SlotOption,
 }
@@ -82,10 +82,41 @@ pub struct CreateSlotReq<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Origin {
   /// Skip changes that originated on this node.
-  #[default]
   None,
-  /// Replicate every change.
+  /// Replicate every change, the PostgreSQL default.
+  #[default]
   Any,
+}
+
+/// Streaming mode requested by the subscriber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamingMode {
+  /// Do not stream in-progress transactions.
+  #[default]
+  Off,
+  /// Stream in-progress transactions sequentially.
+  On,
+  /// Stream in-progress transactions in parallel; requires protocol v4.
+  Parallel,
+}
+
+impl StreamingMode {
+  /// Parses the `streaming` option value; a bare option means `on`.
+  pub fn parse(value: Option<&str>) -> Result<Self> {
+    match value {
+      None => Ok(Self::On),
+      Some(value) if value.eq_ignore_ascii_case("on") => Ok(Self::On),
+      Some(value) if value.eq_ignore_ascii_case("parallel") => Ok(Self::Parallel),
+      Some(value) if value.eq_ignore_ascii_case("off") => Ok(Self::Off),
+      Some(_) => Err(Error::Syntax("invalid streaming option".into())),
+    }
+  }
+
+  /// Whether in-progress transactions are streamed at all.
+  #[inline]
+  pub const fn is_streaming(self) -> bool {
+    !matches!(self, Self::Off)
+  }
 }
 
 /// Options accepted by `START_REPLICATION ... LOGICAL`.
@@ -103,7 +134,7 @@ pub struct StartOption<'a> {
   /// Whether logical decoding messages are requested.
   pub logical_message: bool,
   /// Streaming mode requested by the subscriber.
-  pub streaming: bool,
+  pub streaming: StreamingMode,
   /// Whether two-phase messages were negotiated.
   pub two_phase: bool,
 }
@@ -116,7 +147,7 @@ impl Default for StartOption<'_> {
       origin: Origin::Any,
       binary: false,
       logical_message: false,
-      streaming: false,
+      streaming: StreamingMode::Off,
       two_phase: false,
     }
   }
@@ -126,7 +157,7 @@ impl Default for StartOption<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartReplReq<'a> {
   /// Slot the stream continues.
-  pub slot_name: Option<&'a str>,
+  pub slot_name: Option<Cow<'a, str>>,
   /// Requested start position.
   pub start_lsn: u64,
   /// Decoding options.
@@ -143,14 +174,7 @@ enum Token<'a> {
 }
 
 impl<'a> Token<'a> {
-  fn word_borrowed(&self) -> Option<&'a str> {
-    match self {
-      Self::Word(word) => Some(*word),
-      Self::Quoted(Cow::Borrowed(word)) | Self::Text(Cow::Borrowed(word)) => Some(*word),
-      Self::Quoted(Cow::Owned(_)) | Self::Text(Cow::Owned(_)) | Self::Symbol(_) => None,
-    }
-  }
-
+  /// Value of a word or string token.
   fn value(&self) -> Option<Cow<'a, str>> {
     match self {
       Self::Word(word) => Some(Cow::Borrowed(*word)),
@@ -164,7 +188,7 @@ impl<'a> Token<'a> {
 pub fn parse(sql: &str) -> Result<ReplCommand<'_>> {
   let token_li = lex(sql)?;
   let mut parser = Parser::new(token_li);
-  let head = parser.expect_word("command name")?;
+  let head = parser.expect_value("command name")?;
   let command = if head.eq_ignore_ascii_case("IDENTIFY_SYSTEM") {
     ReplCommand::IdentifySystem
   } else if head.eq_ignore_ascii_case("TIMELINE_HISTORY") {
@@ -174,18 +198,20 @@ pub fn parse(sql: &str) -> Result<ReplCommand<'_>> {
     ReplCommand::CreateSlot(parser.create_slot()?)
   } else if head.eq_ignore_ascii_case("DROP_REPLICATION_SLOT") {
     ReplCommand::DropSlot {
-      name: parser.expect_name("slot name")?,
+      name: parser.expect_value("slot name")?,
       wait: parser.eat_keyword("WAIT"),
     }
   } else if head.eq_ignore_ascii_case("READ_REPLICATION_SLOT") {
     ReplCommand::ReadSlot {
-      name: parser.expect_name("slot name")?,
+      name: parser.expect_value("slot name")?,
     }
   } else if head.eq_ignore_ascii_case("START_REPLICATION") {
     ReplCommand::StartReplication(parser.start_replication()?)
   } else {
     return Err(Error::Unsupported("replication command"));
   };
+  // psql and pg_recvlogical append one statement terminator.
+  parser.eat_symbol(b';');
   if !parser.finished() {
     return Err(Error::Syntax(
       "trailing tokens after replication command".into(),
@@ -273,7 +299,7 @@ fn lex(sql: &str) -> Result<Vec<Token<'_>>> {
       continue;
     }
     match byte {
-      b'(' | b')' | b',' | b'=' => {
+      b'(' | b')' | b',' | b'=' | b';' => {
         token_li.push(Token::Symbol(byte));
         pos += 1;
       }
@@ -291,7 +317,8 @@ fn lex(sql: &str) -> Result<Vec<Token<'_>>> {
         let start = pos;
         while pos < raw.len() {
           let byte = raw[pos];
-          if byte.is_ascii_whitespace() || matches!(byte, b'(' | b')' | b',' | b'=' | b'\'' | b'"')
+          if byte.is_ascii_whitespace()
+            || matches!(byte, b'(' | b')' | b',' | b'=' | b';' | b'\'' | b'"')
           {
             break;
           }
@@ -339,7 +366,7 @@ fn quoted(sql: &str, mut pos: usize, quote: u8) -> Result<(Cow<'_, str>, usize)>
 }
 
 /// One `key [=] value` pair of an option list.
-type OptionPair<'a> = (&'a str, Option<Cow<'a, str>>);
+type OptionPair<'a> = (Cow<'a, str>, Option<Cow<'a, str>>);
 
 /// Cursor over the token list.
 struct Parser<'a> {
@@ -356,8 +383,8 @@ impl<'a> Parser<'a> {
     self.token_li.get(self.pos)
   }
 
-  fn next(&mut self) -> Option<Token<'a>> {
-    let token = self.token_li.get(self.pos).cloned()?;
+  fn next_ref(&mut self) -> Option<&Token<'a>> {
+    let token = self.token_li.get(self.pos)?;
     self.pos += 1;
     Some(token)
   }
@@ -366,32 +393,30 @@ impl<'a> Parser<'a> {
     self.pos >= self.token_li.len()
   }
 
-  fn expect_word(&mut self, what: &'static str) -> Result<&'a str> {
-    match self.next().and_then(|token| token.word_borrowed()) {
-      Some(word) => Ok(word),
+  fn expect_value(&mut self, what: &'static str) -> Result<Cow<'a, str>> {
+    match self.next_ref().and_then(Token::value) {
+      Some(value) => Ok(value),
       None => Err(Error::Syntax(format!("expected {what}"))),
     }
   }
 
-  fn expect_name(&mut self, what: &'static str) -> Result<&'a str> {
-    self.expect_word(what)
-  }
-
   fn expect_u32(&mut self, what: &'static str) -> Result<u32> {
-    let word = self.expect_word(what)?;
-    word
+    let value = self.expect_value(what)?;
+    value
       .parse()
-      .map_err(|_| Error::Syntax(format!("invalid {what}: {word}")))
+      .map_err(|_| Error::Syntax(format!("invalid {what}: {value}")))
   }
 
   fn eat_keyword(&mut self, keyword: &str) -> bool {
-    match self.peek().and_then(Token::word_borrowed) {
-      Some(word) if word.eq_ignore_ascii_case(keyword) => {
-        self.pos += 1;
-        true
-      }
+    let matches = match self.peek() {
+      Some(Token::Word(word)) => word.eq_ignore_ascii_case(keyword),
+      Some(Token::Quoted(text) | Token::Text(text)) => text.eq_ignore_ascii_case(keyword),
       _ => false,
+    };
+    if matches {
+      self.pos += 1;
     }
+    matches
   }
 
   fn eat_symbol(&mut self, symbol: u8) -> bool {
@@ -404,12 +429,12 @@ impl<'a> Parser<'a> {
   }
 
   fn create_slot(&mut self) -> Result<CreateSlotReq<'a>> {
-    let name = self.expect_name("slot name")?;
+    let name = self.expect_value("slot name")?;
     let temporary = self.eat_keyword("TEMPORARY");
     if !self.eat_keyword("LOGICAL") {
       return Err(Error::Unsupported("physical replication slot"));
     }
-    let plugin = self.expect_word("output plugin")?;
+    let plugin = self.expect_value("output plugin")?;
     let mut option = SlotOption::default();
     if self.eat_symbol(b'(') {
       for (key, value) in self.option_li()? {
@@ -436,15 +461,15 @@ impl<'a> Parser<'a> {
 
   fn start_replication(&mut self) -> Result<StartReplReq<'a>> {
     let slot_name = if self.eat_keyword("SLOT") {
-      Some(self.expect_name("slot name")?)
+      Some(self.expect_value("slot name")?)
     } else {
       None
     };
     if !self.eat_keyword("LOGICAL") {
       return Err(Error::Unsupported("physical replication stream"));
     }
-    let lsn_text = self.expect_word("start LSN")?;
-    let start_lsn = PgLsn::from_str(lsn_text)
+    let lsn_text = self.expect_value("start LSN")?;
+    let start_lsn = PgLsn::from_str(&lsn_text)
       .map_err(|_| Error::Syntax(format!("invalid start LSN {lsn_text}")))?
       .as_u64();
     let mut option = StartOption::default();
@@ -471,13 +496,7 @@ impl<'a> Parser<'a> {
         } else if key.eq_ignore_ascii_case("messages") {
           option.logical_message = parse_flag(value.as_deref())?;
         } else if key.eq_ignore_ascii_case("streaming") {
-          option.streaming = match value.as_deref() {
-            Some(value) if value.eq_ignore_ascii_case("on") => true,
-            Some(value) if value.eq_ignore_ascii_case("parallel") => true,
-            Some(value) if value.eq_ignore_ascii_case("off") => false,
-            None => true,
-            _ => return Err(Error::Syntax("invalid streaming option".into())),
-          };
+          option.streaming = StreamingMode::parse(value.as_deref())?;
         } else if key.eq_ignore_ascii_case("two_phase") {
           option.two_phase = parse_flag(value.as_deref())?;
         } else {
@@ -499,14 +518,20 @@ impl<'a> Parser<'a> {
       if self.eat_symbol(b')') {
         return Ok(out);
       }
-      let key = self.expect_word("option name")?;
-      self.eat_symbol(b'=');
+      let key = self.expect_value("option name")?;
+      let has_value = self.eat_symbol(b'=');
       let value = match self.peek() {
         Some(Token::Symbol(b',')) | Some(Token::Symbol(b')')) | None => None,
-        Some(_) => self.next().and_then(|token| token.value()),
+        Some(_) => self.next_ref().and_then(Token::value),
       };
+      if has_value && value.is_none() {
+        return Err(Error::Syntax(format!("missing value for option {key}")));
+      }
       out.push((key, value));
       if self.eat_symbol(b',') {
+        if matches!(self.peek(), Some(Token::Symbol(b')'))) {
+          return Err(Error::Syntax("trailing comma in option list".into()));
+        }
         continue;
       }
       if self.eat_symbol(b')') {

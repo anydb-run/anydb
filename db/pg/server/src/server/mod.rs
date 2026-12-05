@@ -9,50 +9,44 @@ use core::{
   cell::{Cell, RefCell},
   future::Future,
   marker::PhantomData,
-  ops::{Deref, DerefMut},
-  result::Result as StdResult,
   time::Duration,
 };
 use std::{borrow::Cow, io::Error as IoError, rc::Rc, time::Instant};
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind, now_us};
-use anydb_engine_spi::{
-  ConnLease, HandshakeOutcome, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn,
-  ResumedConn as NetResumedConn, RunOutcome, SessionIdentity,
-};
-use anydb_net::{
-  CancelRegistry, CancelReq, CoreCfg, CoreHook, CoreServer, CoreStat, IoStream, Shutdown,
-};
+use anydb_engine_spi::{ConnLease, ResumedConn as NetResumedConn, SessionIdentity};
+use anydb_net::{CancelRegistry, CancelReq, CoreCfg, CoreServer, CoreStat, IoStream, Shutdown};
 use anydb_pg_err::{PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION};
-use anydb_pg_net::{
-  Conn, Error as AnydbPgNetError, IdleState, Incoming, Listener, NetCfg, negotiate,
-};
+use anydb_pg_net::{Conn, Error as AnydbPgNetError, IdleState, Listener};
 use anydb_pg_proto::{
   AuthLookupSpi, BeMessage, CLIENT_ENCODING, DATE_STYLE, INTEGER_DATETIMES, PgResult,
   ReplHandlerSpi, SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS,
   Severity, SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
 use hio::{
-  sync::{AbortSource, AbortToken, Notify},
+  sync::{AbortSource, Mutex},
   time::timeout,
 };
 use ihash::HashMap;
 
 use crate::{
-  auth,
+  ADMIN_SHUTDOWN_MSG, auth,
   cancel::{
     self, CancelCfg, CancelMatch, IdleCancelMap, PidAlloc, idle_cancel_map, register_active,
-    reregister,
   },
   encode,
   error::{Error, Result},
-  guc::{GUC_OFF, GucState, ON_CONFLICT_DEFER_AUTOID, SESSION_REPLICATION_ROLE},
+  guc::{GUC_OFF, GucState, ON_CONFLICT_DEFER_AUTOID},
   idle::PgIdleSession,
   query::PrepTable,
-  session::{ActiveCancel, ActiveSession, RunEnd, SessionSeed, pinned},
+  session::{ActiveCancel, ActiveSession, RunEnd, SessionSeed},
   startup::{ServerCfg, StartupReq},
   timeout::{cancel_diag, timeout_diag},
 };
+
+mod handler;
+
+use handler::{PgHandler, PgHook};
 
 /// Creates the engine-side handles of one authenticated session.
 pub trait SessionOpenSpi {
@@ -103,99 +97,29 @@ const PARAM_BURST: [(&str, &str); 11] = [
 ];
 
 /// SCRAM iteration count reported in `ParameterStatus`.
-const SCRAM_ITERATIONS: &str = "4096";
+const SCRAM_ITERATION_CNT: &str = "4096";
+
+/// Startup parameters forwarded to the executor as session GUCs.
+const STARTUP_GUC_LI: [&str; 8] = [
+  "application_name",
+  "client_encoding",
+  "DateStyle",
+  "TimeZone",
+  "search_path",
+  "standard_conforming_strings",
+  "extra_float_digits",
+  "session_replication_role",
+];
 
 /// `ReadyForQuery('I')` frame emitted by an in-place `Sync`.
 const READY_IDLE: [u8; 6] = *b"Z\0\0\0\x05I";
 /// Smallest valid frame length field, which covers only itself.
 const MIN_FRAME_LEN: usize = 4;
+/// Bounded time allowed to write a rejection diagnostic to a slow peer.
+const REJECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Phantom marker binding the session and replication types.
 type PairMark<S, R> = PhantomData<fn() -> (S, R)>;
-
-/// `FATAL` message sent to every backend during administrator shutdown.
-const ADMIN_SHUTDOWN_MSG: &str = "terminating connection due to administrator command";
-
-/// Live connection counts of one server core.
-pub type ServerStat = CoreStat;
-
-/// Single-core handoff of one non-`Clone` login service between handshake
-/// tasks.
-///
-/// A task takes the value for one catalog or executor call and puts it back
-/// when its guard drops, so a cancelled task can never lose the service. The
-/// `RefCell` borrow itself is confined to the take and restore statements and
-/// never spans an await point. Waiting resumes through [`Notify`], whose
-/// stored permit closes the race between a failed take and the next wait.
-struct CoreSlot<T> {
-  /// Value while no task holds it.
-  value: RefCell<Option<T>>,
-  /// Wakes one waiter when the value returns.
-  ready: Notify,
-}
-
-impl<T> CoreSlot<T> {
-  /// Wraps one service for shared use by the handshake tasks of this core.
-  #[inline]
-  const fn new(value: T) -> Self {
-    Self {
-      value: RefCell::new(Some(value)),
-      ready: Notify::new(),
-    }
-  }
-
-  /// Takes the service, waiting until the current holder returns it.
-  async fn hold(&self) -> SlotGuard<'_, T> {
-    loop {
-      let taken = { self.value.borrow_mut().take() };
-      if let Some(value) = taken {
-        return SlotGuard {
-          slot: self,
-          value: Some(value),
-        };
-      }
-      self.ready.notified().await;
-    }
-  }
-}
-
-/// Exclusive borrow of one [`CoreSlot`] value.
-struct SlotGuard<'a, T> {
-  /// Slot that owns the value while this guard is alive.
-  slot: &'a CoreSlot<T>,
-  /// Value taken from the slot.
-  value: Option<T>,
-}
-
-impl<T> Deref for SlotGuard<'_, T> {
-  type Target = T;
-
-  #[inline]
-  fn deref(&self) -> &Self::Target {
-    self
-      .value
-      .as_ref()
-      .expect("slot guard always holds its value")
-  }
-}
-
-impl<T> DerefMut for SlotGuard<'_, T> {
-  #[inline]
-  fn deref_mut(&mut self) -> &mut Self::Target {
-    self
-      .value
-      .as_mut()
-      .expect("slot guard always holds its value")
-  }
-}
-
-impl<T> Drop for SlotGuard<'_, T> {
-  #[inline]
-  fn drop(&mut self) {
-    *self.slot.value.borrow_mut() = self.value.take();
-    self.slot.ready.notify_one();
-  }
-}
 
 /// One server core.
 pub struct Server<S, R, A> {
@@ -230,14 +154,6 @@ where
   A: AuthLookupSpi + 'static,
 {
   /// Creates a server on the calling core.
-  ///
-  /// The idle pool is built by [`anydb_net::CoreServer`] inside [`Self::run`],
-  /// so construction cannot fail today; the fallible signature keeps the
-  /// launcher stable.
-  ///
-  /// # Errors
-  ///
-  /// Reserved for listener or policy validation.
   pub fn new(cfg: ServerCfg, auth: A, cancel: Option<CancelCfg>) -> Result<Self> {
     let core = cancel.as_ref().map_or(0, |cancel| cancel.core);
     Ok(Self {
@@ -263,19 +179,11 @@ where
 
   /// Live connection counters of this core.
   #[inline]
-  pub fn stat(&self) -> ServerStat {
+  pub fn stat(&self) -> CoreStat {
     self.stat.clone()
   }
 
   /// Serves accepted connections until shutdown.
-  ///
-  /// The generic driver owns acceptance, idle dehydration and graceful drain;
-  /// this method only assembles the protocol handler and its lifecycle hook.
-  ///
-  /// # Errors
-  ///
-  /// Returns only an accept failure; per-connection failures close that
-  /// connection and leave the listener running.
   pub async fn run<O>(self, listener: Listener, stop: Shutdown, open: O) -> Result<()>
   where
     O: SessionOpenSpi<Session = S, Repl = R> + 'static,
@@ -293,7 +201,7 @@ where
     let server = Rc::new(self);
     let handler = PgHandler {
       server: Rc::clone(&server),
-      open: CoreSlot::new(open),
+      open: Mutex::new(open),
       net: net_cfg,
     };
     let hook = PgHook {
@@ -309,15 +217,6 @@ where
   }
 
   /// Negotiates and runs one accepted connection.
-  ///
-  /// `sni_host` is the TLS server name reported by the transport integration.
-  /// A caller that cannot observe SNI passes `None`; tenant routing then falls
-  /// back to the startup parameters.
-  ///
-  /// # Errors
-  ///
-  /// Returns a transport failure. Protocol and authentication failures are
-  /// reported to the client and close only this connection.
   pub async fn serve_conn<O>(
     &mut self,
     conn: Conn,
@@ -327,21 +226,31 @@ where
   where
     O: SessionOpenSpi<Session = S, Repl = R>,
   {
-    let open_slot = CoreSlot::new(open);
+    let open_slot = Mutex::new(open);
     let Some(seed) = self.login_session(conn, sni_host, &open_slot).await? else {
       return Ok(());
     };
-    let end = ActiveSession::new(seed).run().await?;
-    self.finish_session(end).await;
-    Ok(())
+    let pid = seed.pid;
+    match ActiveSession::new(seed).run().await {
+      Ok(end) => {
+        self.finish_session(end).await;
+        Ok(())
+      }
+      Err(err) => {
+        // A session that fails outside its own cleanup path must still release
+        // its connection quota and cancel entry.
+        self.release_pid(pid).await;
+        Err(err)
+      }
+    }
   }
 
   /// Authenticates one negotiated connection and builds its active session.
-  async fn login_session<O>(
+  pub(super) async fn login_session<O>(
     &self,
     mut conn: Conn,
     sni_host: Option<&str>,
-    open: &CoreSlot<O>,
+    open: &Mutex<O>,
   ) -> Result<Option<SessionSeed<S, R>>>
   where
     O: SessionOpenSpi<Session = S, Repl = R>,
@@ -367,14 +276,12 @@ where
         return Ok(None);
       }
     };
-    // A newer minor version or an unknown `_pq_.*` parameter is answered
-    // before authentication, exactly as `ProcessStartupPacket` does.
     if let Some(version) = req.negotiate_version() {
       encode::send_be(
         &mut conn,
         &BeMessage::NegotiateProtocolVersion {
           version,
-          unrecognized_option_li: Cow::Owned(req.unrecognized_option_li.clone()),
+          unrecognized_option_li: Cow::Borrowed(req.unrecognized_option_li.as_slice()),
         },
       )?;
       conn.flush().await?;
@@ -389,8 +296,6 @@ where
       return Ok(None);
     }
 
-    // A missing user name is a startup-level rejection: resolve it before the
-    // catalog lookup and the admission slot so neither is touched.
     let user = match req.user() {
       Ok(user) => user,
       Err(err) => {
@@ -401,9 +306,6 @@ where
 
     let default_tenant = self.cfg.default_tenant.as_deref();
     let login_req = req.login_req(default_tenant);
-    // The catalog lookup borrows the resolver only for its own future; the
-    // SCRAM exchange below runs outside every shared slot so a slow client
-    // never serializes another handshake.
     let rem = deadline.saturating_duration_since(Instant::now());
     let startup_budget = TimeoutBudget::new(Some(deadline), None, None);
     let startup_abort = AbortSource::new();
@@ -432,14 +334,28 @@ where
       reject(&mut conn, &diag).await?;
       return Ok(None);
     }
-    // An expired `VALID UNTIL` is reported as an authentication failure, so a
-    // client cannot distinguish it from a wrong password.
-    if lookup
+    // An expired `VALID UNTIL` or a missing verifier is reported exactly like
+    // a wrong password, so a client cannot enumerate roles.
+    let expired = lookup
       .valid_until_us
-      .is_some_and(|valid_until| valid_until <= u64::try_from(now_us()).unwrap_or(0))
-    {
+      .is_some_and(|valid_until| valid_until <= u64::try_from(now_us()).unwrap_or(0));
+    let Some(verifier) = lookup.scram_verifier().filter(|_| !expired) else {
       reject(&mut conn, &auth::auth_failure(user)).await?;
       return Ok(None);
+    };
+    // Authentication finishes before the admission slot is taken, so an
+    // unauthenticated peer can never exhaust the tenant connection quota.
+    let rem = deadline.saturating_duration_since(Instant::now());
+    match timeout(rem, auth::scram_handshake(&mut conn, verifier)).await {
+      Ok(Ok(())) => {}
+      Ok(Err(_)) => {
+        reject(&mut conn, &auth::auth_failure(user)).await?;
+        return Ok(None);
+      }
+      Err(_) => {
+        reject(&mut conn, &startup_timeout_diag()).await?;
+        return Ok(None);
+      }
     }
 
     let rem = deadline.saturating_duration_since(Instant::now());
@@ -462,33 +378,105 @@ where
       }
     };
 
-    let Some(verifier) = lookup.scram_verifier() else {
-      self.release_guard(guard).await;
-      reject(&mut conn, &auth::auth_failure(user)).await?;
-      return Ok(None);
-    };
+    let session_auth = lookup.identity.clone();
+    let guard_map = Rc::clone(&self.guard_map);
+    let idle_cancel = Rc::clone(&self.idle_cancel);
+    let pid = self.pid.borrow_mut().next(
+      self.cancel.as_ref().map(|cancel| &cancel.hub),
+      |candidate| {
+        guard_map.borrow().contains_key(&candidate) || idle_cancel.borrow().contains_key(&candidate)
+      },
+    );
+    let conn_epoch = cancel::random_u64();
+    let (secret, token) = register_active(&self.registry, pid, conn_epoch, req.proto_ver);
+
     let rem = deadline.saturating_duration_since(Instant::now());
-    match timeout(rem, auth::scram_handshake(&mut conn, verifier)).await {
-      Ok(Ok(())) => {}
-      Ok(Err(err)) => {
+    let mut session = match timeout(rem, async {
+      let mut open = open.lock().await;
+      open.open_session(&session_auth).await
+    })
+    .await
+    {
+      Ok(Ok(session)) => session,
+      Ok(Err(diag)) => {
+        self.registry.remove(pid);
         self.release_guard(guard).await;
-        reject(&mut conn, &err.diag()).await?;
+        reject(&mut conn, &diag).await?;
         return Ok(None);
       }
       Err(_) => {
+        self.registry.remove(pid);
+        self.release_guard(guard).await;
+        reject(&mut conn, &startup_timeout_diag()).await?;
+        return Ok(None);
+      }
+    };
+
+    // Forward every startup GUC the executor understands before the first
+    // statement runs, including `options -c` assignments.
+    let rem = deadline.saturating_duration_since(Instant::now());
+    let forwarded = timeout(rem, async {
+      for (name, value) in req.param.iter() {
+        if STARTUP_GUC_LI
+          .iter()
+          .any(|known| known.eq_ignore_ascii_case(name))
+        {
+          session.set_guc(name, value).await?;
+        }
+      }
+      if let Some(role) = req.opt.session_replication_role {
+        session.set_guc("session_replication_role", role).await?;
+      }
+      for (name, value) in &req.opt.guc_li {
+        session.set_guc(name, value).await?;
+      }
+      Ok::<(), Box<PgDiag>>(())
+    })
+    .await;
+    match forwarded {
+      Ok(Ok(())) => {}
+      Ok(Err(diag)) => {
+        self.registry.remove(pid);
+        self.release_guard(guard).await;
+        reject(&mut conn, &diag).await?;
+        return Ok(None);
+      }
+      Err(_) => {
+        self.registry.remove(pid);
         self.release_guard(guard).await;
         reject(&mut conn, &startup_timeout_diag()).await?;
         return Ok(None);
       }
     }
 
-    let session_auth = lookup.identity.clone();
-    let pid = self
-      .pid
-      .borrow_mut()
-      .next(self.cancel.as_ref().map(|cancel| &cancel.hub));
-    let conn_epoch = fastrand::u64(..);
-    let (secret, token) = register_active(&self.registry, pid, conn_epoch, req.proto_ver);
+    let repl = if req.replication() {
+      let rem = deadline.saturating_duration_since(Instant::now());
+      match timeout(rem, async {
+        let mut open = open.lock().await;
+        open.open_repl(&session_auth).await
+      })
+      .await
+      {
+        Ok(Ok(repl)) => Some(repl),
+        Ok(Err(diag)) => {
+          self.registry.remove(pid);
+          self.release_guard(guard).await;
+          reject(&mut conn, &diag).await?;
+          return Ok(None);
+        }
+        Err(_) => {
+          self.registry.remove(pid);
+          self.release_guard(guard).await;
+          reject(&mut conn, &startup_timeout_diag()).await?;
+          return Ok(None);
+        }
+      }
+    } else {
+      None
+    };
+
+    // The client is only told the login succeeded after the session, its GUCs
+    // and the replication handler are all live.
     let rem = deadline.saturating_duration_since(Instant::now());
     match timeout(
       rem,
@@ -515,66 +503,8 @@ where
       }
     }
 
-    let rem = deadline.saturating_duration_since(Instant::now());
-    let mut session = match timeout(rem, async {
-      let mut open = open.hold().await;
-      open.open_session(&session_auth).await
-    })
-    .await
-    {
-      Ok(Ok(session)) => session,
-      Ok(Err(diag)) => {
-        self.registry.remove(pid);
-        self.release_guard(guard).await;
-        reject(&mut conn, &diag).await?;
-        return Ok(None);
-      }
-      Err(_) => {
-        self.registry.remove(pid);
-        self.release_guard(guard).await;
-        reject(&mut conn, &startup_timeout_diag()).await?;
-        return Ok(None);
-      }
-    };
-    // `session_replication_role` is a libpq `options -c` setting, so it must
-    // reach the executor before the first statement runs.
-    if let Some(role) = req.opt.session_replication_role
-      && let Err(diag) = session.set_guc(SESSION_REPLICATION_ROLE, role).await
-    {
-      self.registry.remove(pid);
-      self.release_guard(guard).await;
-      reject(&mut conn, &diag).await?;
-      return Ok(None);
-    }
-    let repl = if req.replication() {
-      let rem = deadline.saturating_duration_since(Instant::now());
-      match timeout(rem, async {
-        let mut open = open.hold().await;
-        open.open_repl(&session_auth).await
-      })
-      .await
-      {
-        Ok(Ok(repl)) => Some(repl),
-        Ok(Err(diag)) => {
-          self.registry.remove(pid);
-          self.release_guard(guard).await;
-          reject(&mut conn, &diag).await?;
-          return Ok(None);
-        }
-        Err(_) => {
-          self.registry.remove(pid);
-          self.release_guard(guard).await;
-          reject(&mut conn, &startup_timeout_diag()).await?;
-          return Ok(None);
-        }
-      }
-    } else {
-      None
-    };
-
     self.guard_map.borrow_mut().insert(pid, guard);
     session.set_backend_pid(pid);
-    // A local socket has no idle parking path in `pg/net`, so it stays active.
     let can_park = self.cfg.idle_park && !matches!(conn.stream.io(), IoStream::Uds(_));
     Ok(Some(SessionSeed {
       conn,
@@ -596,14 +526,15 @@ where
       prep: PrepTable::default(),
       managed_read: !can_park,
       idle_cancel: Rc::clone(&self.idle_cancel),
+      driver_abort: AbortSource::new().token(),
     }))
   }
 
   /// Reopens the executor of one rehydrated idle connection.
-  async fn resume_session<O>(
+  pub(super) async fn resume_session<O>(
     &self,
     resumed: NetResumedConn<PgIdleSession>,
-    open: &CoreSlot<O>,
+    open: &Mutex<O>,
   ) -> Result<SessionSeed<S, R>>
   where
     O: SessionOpenSpi<Session = S, Repl = R>,
@@ -629,8 +560,12 @@ where
       cfg,
       pool,
       idle_deadline_ms,
+      idle_timeout_ms: _,
     } = session;
     self.idle_cancel.borrow_mut().remove(&pid);
+    // The parked transport keeps its exact TLS identity: a kTLS socket stays
+    // kTLS, and a userspace-TLS connection keeps its handshake state, so no
+    // ciphertext ever reaches the plaintext frame buffer.
     let mut conn = Conn::from_idle_prefixed(peer, IdleState { io, tls, cfg, pool }, &rx_prefix);
     if abort.is_aborted() {
       self.release_pid(pid).await;
@@ -649,7 +584,7 @@ where
     }
 
     let opened = {
-      let mut open = open.hold().await;
+      let mut open = open.lock().await;
       open.open_session(&session_auth).await
     };
     let mut exec = match opened {
@@ -668,26 +603,29 @@ where
       return Err(Error::Login("idle session could not restore GUCs"));
     }
     exec.set_backend_pid(pid);
-    if let Some(table) = prep.as_deref() {
-      for (name, entry) in table {
-        if let Err(diag) = exec
-          .parse(
-            name.as_str(),
-            &entry.sql,
-            &entry.param_oid_li,
-            TimeoutBudget::empty(),
-            &abort,
-          )
-          .await
-        {
-          log::debug!("anydb_pg_server: could not reparse {name}: {diag:?}");
-        }
+    let mut prep = prep.map(|table| *table).unwrap_or_default();
+    let mut failed_li = Vec::new();
+    for (name, entry) in &prep {
+      if let Err(diag) = exec
+        .parse(
+          name.as_str(),
+          &entry.sql,
+          &entry.param_oid_li,
+          TimeoutBudget::empty(),
+          &abort,
+        )
+        .await
+      {
+        log::debug!("anydb_pg_server: could not reparse {name}: {diag:?}");
+        failed_li.push(name.clone());
       }
     }
-    let prep = prep.map(|table| *table).unwrap_or_default();
+    for name in failed_li {
+      prep.remove(&name);
+    }
     let repl = if replication {
       let opened = {
-        let mut open = open.hold().await;
+        let mut open = open.lock().await;
         open.open_repl(&session_auth).await
       };
       match opened {
@@ -705,10 +643,10 @@ where
     if exec.get_guc(ON_CONFLICT_DEFER_AUTOID).as_deref() == Some(GUC_OFF) {
       server_guc.on_conflict_defer_autoid = false;
     }
-    let token = reregister(&self.registry, pid, conn_epoch, proto_ver, secret);
+    let token = cancel::reregister(&self.registry, pid, conn_epoch, proto_ver, secret);
     Ok(SessionSeed {
       conn,
-      auth: *session_auth,
+      auth: (*session_auth).clone(),
       session: exec,
       repl,
       pid,
@@ -726,11 +664,12 @@ where
       prep,
       managed_read: !self.cfg.idle_park,
       idle_cancel: Rc::clone(&self.idle_cancel),
+      driver_abort: AbortSource::new().token(),
     })
   }
 
   /// Sends `FATAL 57P01` to one parked connection and closes it.
-  async fn terminate_idle(&self, resumed: NetResumedConn<PgIdleSession>) {
+  pub(super) async fn terminate_idle(&self, resumed: NetResumedConn<PgIdleSession>) {
     let NetResumedConn {
       id,
       io,
@@ -759,7 +698,7 @@ where
   }
 
   /// Dispatches one cancel request against this core's tables.
-  fn dispatch_cancel(&self, req: &CancelReq) -> bool {
+  pub(super) fn dispatch_cancel(&self, req: &CancelReq) -> bool {
     match cancel::dispatch(req, &self.registry, &self.idle_cancel) {
       CancelMatch::Active | CancelMatch::Idle => true,
       CancelMatch::Miss => {
@@ -774,15 +713,15 @@ where
 
   /// Routes one protocol-level cancel frame that arrived on this core.
   ///
-  /// The listener hands the frame to whichever core accepted it, so a miss is
-  /// forwarded through the hub to the core that owns the pid.
-  fn route_cancel(&self, req: &CancelReq) -> bool {
+  /// A request already owned by this core is never forwarded through the hub,
+  /// which would only loop back into the same mailbox.
+  pub(super) fn route_cancel(&self, req: &CancelReq) -> bool {
     if self.dispatch_cancel(req) {
       return true;
     }
     match &self.cancel {
-      Some(cancel) => cancel.hub.route(req),
-      None => false,
+      Some(cancel) if cancel.hub.owner_of(req.pid) != cancel.core => cancel.hub.route(req),
+      _ => false,
     }
   }
 
@@ -792,7 +731,7 @@ where
   }
 
   /// Releases one connection slot and its idle cancel entry.
-  async fn release_pid(&self, pid: u32) {
+  pub(super) async fn release_pid(&self, pid: u32) {
     let guard = self.guard_map.borrow_mut().remove(&pid);
     self.idle_cancel.borrow_mut().remove(&pid);
     if let Some(guard) = guard {
@@ -813,181 +752,6 @@ where
   }
 }
 
-/// Negotiated connection of one active PostgreSQL session.
-type PgConn<S, R> = SessionSeed<S, R>;
-
-/// Protocol handler the generic driver drives.
-struct PgHandler<S, R, A, O> {
-  /// Shared server state.
-  server: Rc<Server<S, R, A>>,
-  /// Engine-side session opener.
-  open: CoreSlot<O>,
-  /// Startup negotiation tuning of the listener.
-  net: NetCfg,
-}
-
-impl<S, R, A, O> ProtocolServerSpi for PgHandler<S, R, A, O>
-where
-  S: SqlSessionSpi + 'static,
-  R: ReplHandlerSpi + 'static,
-  A: AuthLookupSpi + 'static,
-  O: SessionOpenSpi<Session = S, Repl = R> + 'static,
-{
-  type Conn = PgConn<S, R>;
-  type Idle = PgIdleSession;
-
-  async fn handshake(&self, raw: RawConn) -> StdResult<HandshakeOutcome<Self::Conn>, BaseError> {
-    let incoming = negotiate(raw, &self.net).await.map_err(net_to_base)?;
-    match incoming {
-      Incoming::Cancel(req) => {
-        let _ = self.server.route_cancel(&req);
-        Ok(HandshakeOutcome::Cancel)
-      }
-      Incoming::Conn(mut conn) => {
-        let sni = conn.take_sni();
-        match self
-          .server
-          .login_session(*conn, sni.as_deref(), &self.open)
-          .await
-        {
-          Ok(Some(seed)) => Ok(HandshakeOutcome::Conn(seed)),
-          Ok(None) => Err(BaseError::Protocol("startup rejected")),
-          Err(err) => {
-            log::debug!("anydb_pg_server: login failed: {err:?}");
-            Err(to_base(err))
-          }
-        }
-      }
-    }
-  }
-
-  async fn run_active(
-    &self,
-    conn: Self::Conn,
-    _abort: AbortToken,
-    _idle_park_delay: Duration,
-  ) -> RunOutcome<Self::Idle> {
-    let pid = conn.pid;
-    match pinned(|| ActiveSession::new(conn).run()).await {
-      Ok(RunEnd::Idle(park)) => RunOutcome::Idle(park),
-      Ok(RunEnd::Closed { .. }) => RunOutcome::Closed,
-      Err(err) => {
-        log::debug!("anydb_pg_server: session ended: {err:?}");
-        self.server.registry.remove(pid);
-        RunOutcome::Closed
-      }
-    }
-  }
-
-  async fn resume(&self, idle: NetResumedConn<Self::Idle>) -> StdResult<Self::Conn, BaseError> {
-    self
-      .server
-      .resume_session(idle, &self.open)
-      .await
-      .map_err(to_base)
-  }
-
-  fn try_inline_idle(
-    &self,
-    _slot: &mut Self::Idle,
-    _tls: IdleTlsMode,
-    rx_buf: &[u8],
-    tx_buf: &mut Vec<u8>,
-  ) -> InlineOutcome {
-    let mut off = 0usize;
-    while off < rx_buf.len() {
-      let Some(&tag) = rx_buf.get(off) else {
-        break;
-      };
-      let Some(head) = rx_buf.get(off + 1..off + 5) else {
-        break;
-      };
-      let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
-      if len < MIN_FRAME_LEN {
-        break;
-      }
-      let Some(end) = off.checked_add(len + 1) else {
-        break;
-      };
-      if end > rx_buf.len() {
-        break;
-      }
-      match tag {
-        // A `Sync` batch boundary is answerable without the executor: the
-        // parked session is always at `ReadyForQuery('I')`. A malformed length
-        // takes the unpark path so the session reports the protocol error.
-        b'S' if len == MIN_FRAME_LEN => tx_buf.extend_from_slice(&READY_IDLE),
-        b'H' if len == MIN_FRAME_LEN => {}
-        b'X' if len == MIN_FRAME_LEN => {
-          if off == 0 {
-            return InlineOutcome::Close;
-          }
-          return InlineOutcome::Handled { consumed: off };
-        }
-        _ => {
-          if off == 0 {
-            return InlineOutcome::Unpark;
-          }
-          return InlineOutcome::Handled { consumed: off };
-        }
-      }
-      off = end;
-    }
-    if off == 0 {
-      InlineOutcome::Unpark
-    } else {
-      InlineOutcome::Handled { consumed: off }
-    }
-  }
-
-  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
-    let Ok(pid) = u32::try_from(id) else {
-      return false;
-    };
-    CancelReq::new(pid, secret).is_some_and(|req| self.server.dispatch_cancel(&req))
-  }
-}
-
-/// Lifecycle hook that releases slots and terminates parked connections.
-struct PgHook<S, R, A> {
-  /// Shared server state.
-  server: Rc<Server<S, R, A>>,
-}
-
-impl<S, R, A, O> CoreHook<PgHandler<S, R, A, O>> for PgHook<S, R, A>
-where
-  S: SqlSessionSpi + 'static,
-  R: ReplHandlerSpi + 'static,
-  A: AuthLookupSpi + 'static,
-  O: SessionOpenSpi<Session = S, Repl = R> + 'static,
-{
-  fn conn_started(&self, id: u64, conn: &mut PgConn<S, R>) {
-    self.server.id_pid.borrow_mut().insert(id, conn.pid);
-  }
-
-  async fn conn_closed(&self, id: u64) {
-    let pid = self.server.id_pid.borrow_mut().remove(&id);
-    if let Some(pid) = pid {
-      self.server.release_pid(pid).await;
-    }
-  }
-
-  fn shutdown_started(&self) {
-    self.server.shutting_down.set(true);
-  }
-
-  async fn shutdown_idle(&self, conn: NetResumedConn<PgIdleSession>) {
-    self.server.terminate_idle(conn).await;
-  }
-
-  fn shutdown_abort(&self) {
-    self.server.registry.abort_all();
-    for entry in self.server.idle_cancel.borrow().values() {
-      entry.source.abort();
-    }
-  }
-}
-
 /// Converts a network-layer failure into the shared engine error.
 fn from_net_err(err: anydb_net::Error) -> Error {
   Error::Net(AnydbPgNetError::Io(IoError::other(err.to_string())))
@@ -998,9 +762,30 @@ fn net_to_base(err: anydb_pg_net::Error) -> BaseError {
   BaseError::Io(IoError::other(err.to_string()))
 }
 
-/// Converts a PostgreSQL server failure into the shared engine error.
-fn to_base(_err: Error) -> BaseError {
-  BaseError::Protocol("postgres session failed")
+/// Converts a PostgreSQL server failure into the shared engine error without
+/// flattening every category into an opaque string.
+fn to_base(err: Error) -> BaseError {
+  match err {
+    Error::Net(err) => BaseError::Io(IoError::other(err.to_string())),
+    Error::Proto(_) => BaseError::Protocol("wire protocol failure"),
+    Error::Scram(_) => BaseError::Auth,
+    Error::Buf(_) => BaseError::Codec("buffer"),
+    Error::Io(err) => BaseError::Io(IoError::other(err.to_string())),
+    Error::Startup(_) => BaseError::Protocol("startup failed"),
+    Error::Login(_) => BaseError::Auth,
+    Error::State(_) => BaseError::Internal("session state"),
+    Error::CorruptRow(_) => BaseError::Codec("corrupt row"),
+    Error::PayloadTooLong { .. } | Error::SavepointDepth => {
+      BaseError::LimitExceeded("notification limit")
+    }
+    Error::InvalidChannel { .. } | Error::EmbeddedNul { .. } => {
+      BaseError::InvalidParameter("notification field")
+    }
+    Error::MissingSavepoint => BaseError::Protocol("notification savepoint"),
+    Error::Mesh(_) | Error::Wake => BaseError::Internal("worker wake"),
+    Error::Store(err) => BaseError::Io(IoError::other(err.to_string())),
+    Error::Cdc(err) => BaseError::Io(IoError::other(err.to_string())),
+  }
 }
 
 /// Sends the parameter burst, cancel key and first `ReadyForQuery`.
@@ -1020,7 +805,7 @@ async fn write_startup_done(
     "is_superuser",
     if auth.is_superuser { "on" } else { "off" },
   )?;
-  encode::send_parameter(conn, "scram_iterations", SCRAM_ITERATIONS)?;
+  encode::send_parameter(conn, "scram_iterations", SCRAM_ITERATION_CNT)?;
   encode::send_parameter(conn, "session_authorization", auth.role_name.as_str())?;
   encode::send_be(
     conn,
@@ -1041,9 +826,15 @@ fn startup_timeout_diag() -> PgDiag {
   )
 }
 
-/// Sends one diagnostic and closes the connection.
+/// Sends one diagnostic and closes the connection, bounded by a write timeout.
 async fn reject(conn: &mut Conn, diag: &PgDiag) -> Result<()> {
-  encode::send_error(conn, diag)?;
-  conn.flush().await?;
-  Ok(())
+  let write = async {
+    encode::send_error(conn, diag)?;
+    conn.flush().await?;
+    Ok::<(), Error>(())
+  };
+  match timeout(REJECT_TIMEOUT, write).await {
+    Ok(res) => res,
+    Err(_) => Err(Error::State("rejection write timed out")),
+  }
 }

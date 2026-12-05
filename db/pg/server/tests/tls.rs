@@ -2,13 +2,13 @@
 
 mod support;
 
-use std::{net::Ipv4Addr, sync::Arc};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::FeMessage;
 use anydb_pg_server::{Server, ServerCfg};
-use hio::{net::current_net_core, tcp::TcpStream};
+use hio::{net::current_net_core, tcp::TcpStream, time::sleep};
 use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
@@ -214,6 +214,65 @@ async fn listener_loop_routes_tls_sni_over_options_tenant() {
       .expect("sni wins over options");
     assert_eq!(info.param("server_version"), Some("19.0"));
     client.send(&FeMessage::Terminate).await.expect("terminate");
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn userspace_tls_idle_wake_preserves_the_frame_stream() {
+  let material = Material::new();
+  let mut config = ServerCfg {
+    default_tenant: None,
+    idle_park: true,
+    idle_sweep: Duration::from_millis(10),
+    idle_park_delay: Duration::ZERO,
+    ..cfg(false)
+  };
+  config.deep_idle = Duration::from_secs(30);
+  let listener = bind_tls(&config, &material);
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server_task = async move {
+    server
+      .run(listener, server_stop, MockOpen)
+      .await
+      .expect("server run");
+  };
+  let root = client_cfg(&material);
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut raw = Client::dial(addr).await.expect("dial");
+    assert!(raw.request_ssl().await.expect("ssl request"));
+    let tcp = raw.into_inner();
+    let tls = TlsConnector::new(root)
+      .connect(HOST, tcp)
+      .await
+      .expect("tls handshake");
+    let mut client = Client::new(tls);
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client
+      .query("SET anydb.on_conflict_defer_autoid = off")
+      .await
+      .expect("set");
+    assert_eq!(client.frame().await.expect("set tag").tag(), b'C');
+    assert_eq!(client.frame().await.expect("set ready").tag(), b'Z');
+
+    // Park a userspace-TLS socket, then wake it: ciphertext must never reach
+    // the plaintext frame buffer.
+    sleep(Duration::from_millis(40)).await;
+    client.query("SELECT 1").await.expect("select after park");
+    assert_eq!(client.frame().await.expect("row desc").tag(), b'T');
+    let row = client.frame().await.expect("row");
+    assert_eq!(row.tag(), b'D');
+    assert!(row.body().ends_with(b"1"));
+    assert_eq!(client.frame().await.expect("select tag").tag(), b'C');
+    assert_eq!(client.frame().await.expect("select ready").tag(), b'Z');
     client_stop.trigger();
   };
   hio::join(server_task, client).await;

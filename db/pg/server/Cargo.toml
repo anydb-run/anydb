@@ -16,16 +16,7 @@ workspace = true
 [dependencies]
 # `hio_time` has no standalone crate: the facade exposes the clock and timers
 # as `hio::time`, so the feature-complete `hio` dependency below covers it.
-hio = { workspace = true, default-features = false, features = [
-  "tcp",
-  "uds",
-  "tls",
-  "chan",
-  "sync",
-  "mesh",
-  "signal",
-  "idle-poll"
-] }
+hio = { workspace = true, default-features = false, features = ["tcp", "sync"] }
 hio_buf.workspace = true
 fastrand = "2.5.0"
 hipstr = "0.8.2"
@@ -47,11 +38,8 @@ anydb_pg_proto.workspace = true
 thiserror = "2.0.21"
 
 [dev-dependencies]
-ctor = "1.0.14"
 hio = { workspace = true, features = ["mock"] }
-hio_mock.workspace = true
 hio_tls.workspace = true
-log_init = "0.1.40"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.48", default-features = false, features = [
   "ring",

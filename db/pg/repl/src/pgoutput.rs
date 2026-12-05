@@ -10,7 +10,7 @@
 //! - `TRUNCATE` option bits follow `CASCADE = 1`, `RESTART IDENTITY = 2`.
 
 use anydb_base::{ColId, OwnedDatum, SqlType};
-use anydb_catalog::{ConstraintKind, ReplicaIdentity, TableMeta};
+use anydb_catalog::{ConstraintKind, GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, PgOutputColumn, PgOutputMsg, TupleData, TupleValue, encode_datum_binary,
@@ -40,7 +40,7 @@ pub fn relation<'a>(meta: &'a TableMeta, nspname: &'a str) -> PgOutputMsg<'a> {
   let col_li = meta
     .column_li
     .iter()
-    .filter(|column| !column.dropped)
+    .filter(|column| !column.dropped && column.attgenerated == GeneratedKind::None)
     .map(|column| PgOutputColumn {
       flag: if key_li.contains(&column.col_id) {
         COLUMN_FLAG_PART_OF_KEY
@@ -64,51 +64,32 @@ pub fn relation<'a>(meta: &'a TableMeta, nspname: &'a str) -> PgOutputMsg<'a> {
 
 /// Replica-identity key columns of one table.
 ///
-/// `REPLICA IDENTITY FULL` and `NOTHING` mark no column as a key. Otherwise the
-/// primary-key constraint wins, falling back to the first unique index.
+/// PostgreSQL `REPLICA IDENTITY DEFAULT` uses the primary key only; a plain
+/// unique index is never an implicit replica identity. `REPLICA IDENTITY USING
+/// INDEX` resolves the designated unique index, skipping partial, expression
+/// and non-public online-DDL indexes. `FULL` and `NOTHING` mark no column.
 #[must_use]
 pub fn key_col_li(meta: &TableMeta) -> Vec<ColId> {
   match meta.replica_identity {
     ReplicaIdentity::Full | ReplicaIdentity::Nothing => Vec::new(),
-    ReplicaIdentity::Default | ReplicaIdentity::Index => meta
+    ReplicaIdentity::Default => meta
       .constraint_li
       .iter()
       .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
       .map(|constraint| constraint.col_li.clone())
-      .or_else(|| {
-        meta
-          .index_li
-          .iter()
-          .find(|index| index.unique && index.expr_raw.is_none())
-          .map(|index| index.key_col_li.clone())
+      .unwrap_or_default(),
+    ReplicaIdentity::Index => meta
+      .index_li
+      .iter()
+      .find(|index| {
+        index.unique
+          && index.expr_raw.is_none()
+          && index.pred_raw.is_none()
+          && index.state.is_public()
       })
+      .map(|index| index.key_col_li.clone())
       .unwrap_or_default(),
   }
-}
-
-/// Extension types used by one table, in first-appearance order.
-#[must_use]
-pub fn extension_type_li(meta: &TableMeta) -> Vec<SqlType> {
-  let mut seen = HashSet::new();
-  let mut out = Vec::new();
-  for column in &meta.column_li {
-    if column.dropped {
-      continue;
-    }
-    let ext_ty = if column.pg_type.is_extension() {
-      Some(column.pg_type)
-    } else if column.pg_type == SqlType::AnyArray {
-      column.elem_type.filter(|elem| elem.is_extension())
-    } else {
-      None
-    };
-    if let Some(ty) = ext_ty
-      && seen.insert(ty.oid().0)
-    {
-      out.push(ty);
-    }
-  }
-  out
 }
 
 fn extension_array_name(elem_ty: SqlType) -> Option<&'static str> {
@@ -260,16 +241,33 @@ pub fn encode_row_cell_li(
   value_li: &[(ColId, OwnedDatum)],
   binary: bool,
 ) -> Result<Vec<EncodedCell>> {
-  let mut out = Vec::with_capacity(value_li.len());
+  // Derive the extension-array flags in one pass over the projection so the
+  // per-column catalog scan does not make the hot path O(C^2).
+  let mut ext_array_li = Vec::with_capacity(value_li.len());
   for (col_id, value) in value_li {
+    ext_array_li.push(
+      matches!(value, OwnedDatum::Array(arr) if arr.as_ref().elem_type().is_extension())
+        || meta
+          .column(*col_id)
+          .and_then(|col| col.elem_type)
+          .is_some_and(SqlType::is_extension),
+    );
+  }
+  encode_row_cell_with(value_li, binary, &ext_array_li)
+}
+
+/// Encodes one row when the caller already cached its extension-array flags.
+pub fn encode_row_cell_with(
+  value_li: &[(ColId, OwnedDatum)],
+  binary: bool,
+  ext_array_li: &[bool],
+) -> Result<Vec<EncodedCell>> {
+  let mut out = Vec::with_capacity(value_li.len());
+  for (index, (_, value)) in value_li.iter().enumerate() {
     match value {
       OwnedDatum::Null => out.push(None),
       _ => {
-        let is_ext_array = matches!(value, OwnedDatum::Array(arr) if arr.as_ref().elem_type().is_extension())
-          || meta
-            .column(*col_id)
-            .and_then(|col| col.elem_type)
-            .is_some_and(SqlType::is_extension);
+        let is_ext_array = ext_array_li.get(index).copied().unwrap_or(false);
         let use_binary = binary && !is_ext_array;
         let mut raw = Vec::new();
         let encoded = if use_binary {

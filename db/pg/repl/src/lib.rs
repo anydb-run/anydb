@@ -20,16 +20,13 @@
 //! PostgreSQL 19 subscriber ◄── pgoutput v1-v4 ◄────┘
 //! ```
 
-// The issue pre-registers these dependencies for the storage/DDL adapters.
-use anydb_ddl as _;
-use anydb_fdl as _;
-
 mod backend;
 mod command;
 mod error;
 mod lsn;
 mod pgoutput;
 mod publisher;
+mod reader;
 mod service;
 mod sink;
 mod slot;
@@ -37,25 +34,28 @@ mod snapshot;
 mod source;
 mod subscriber;
 
-pub use anydb_cdc::{HeapEntry, ResolvedHeap};
 pub use backend::{
-  ChangeBatch, EventKey, MAX_SLOT_BUFFER_LEN, MetaEvent, ReplBackend, ReplConfig, ReplIdentity,
-  in_scope, parse_event_key,
+  ChangeBatch, EventKey, MAX_SLOT_BUFFER_LEN, MetaEvent, ReplBackend, ReplConfig, ReplGuard,
+  ReplWrite, SCOPE_LEN, SCOPE_TAG, fresh_owner_id, in_scope, parse_event_key,
 };
 pub use command::{
-  CreateSlotReq, Origin, ReplCommand, SlotOption, StartOption, StartReplReq, parse,
+  CreateSlotReq, Origin, ReplCommand, SlotOption, StartOption, StartReplReq, StreamingMode, parse,
 };
 pub use error::{Error, Result};
-pub use lsn::{LsnTsoCodec, TSO_ORDER_BIT_CNT, TSO_ORDER_MASK, lsn_split, lsn_text, system_id};
+pub use lsn::{
+  LsnTsoCodec, TSO_ORDER_BIT_CNT, TSO_ORDER_MASK, lsn_split, lsn_text, system_id, tso_physical_ms,
+};
 pub use pgoutput::{
-  EXTENSION_NAMESPACE, TRUNCATE_CASCADE, TRUNCATE_RESTART_IDENTITY, TypeAnnouncer,
-  encode_row_cell_li, encode_value_li, extension_type_li, key_col_li, relation, stream_abort,
+  EXTENSION_NAMESPACE, EncodedCell, TRUNCATE_CASCADE, TRUNCATE_RESTART_IDENTITY, TypeAnnouncer,
+  encode_row_cell_li, encode_row_cell_with, encode_value_li, key_col_li, relation, stream_abort,
   truncate, tuple_data, tuple_data_mixed,
 };
-pub use publisher::{PgReplStream, StreamSetup, resume_text};
+pub use publisher::{PgReplStream, StreamSetup};
 pub use service::PgReplService;
 pub use sink::{PgReplSink, RowChange, RowOp};
-pub use slot::{SlotState, safe_point, service_id, slot_id, slot_key};
+pub use slot::{
+  MAX_IDENT_LEN, SlotState, safe_point, service_id, slot_id, slot_key, validate_ident,
+};
 pub use snapshot::{SnapshotAction, SnapshotRecord, snapshot_key};
 pub use source::{PgReplBatch, PgReplSource, REPL_INBOUND_SOURCE, REPL_SOURCE_TAG};
 pub use subscriber::{
