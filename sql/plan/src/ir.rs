@@ -7,10 +7,11 @@
 use core::ops::Range;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, PrivFlag, RoleScope, ScopeId, SqlType, TableId, TierPolicy, Tso,
+  ColId, DatabaseId, IndexId, LockStrength, LockWait, PrivFlag, RoleScope, ScopeId, SqlType,
+  TableId, TierPolicy, Tso,
 };
 use anydb_expr::{ExprId, ExprIr, ExprNode};
-use anydb_sql_ir::{JoinKind, LockStrength, LockWait, NullOrder, SortDir};
+use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
 use hipstr::LocalHipStr;
 
 use crate::{Error, Result};

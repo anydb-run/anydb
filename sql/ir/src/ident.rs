@@ -1,4 +1,6 @@
-use std::fmt;
+use core::fmt;
+
+use hipstr::LocalHipStr;
 
 /// One identifier as written by a client.
 ///
@@ -7,14 +9,14 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Ident {
   /// Identifier text after the dialect decoded escape sequences.
-  pub text: String,
+  pub text: LocalHipStr<'static>,
   /// Whether the client quoted the identifier.
   pub quoted: bool,
 }
 
 impl Ident {
   /// Creates an unquoted identifier.
-  pub fn new(text: impl Into<String>) -> Self {
+  pub fn new(text: impl Into<LocalHipStr<'static>>) -> Self {
     Self {
       text: text.into(),
       quoted: false,
@@ -22,7 +24,7 @@ impl Ident {
   }
 
   /// Creates a quoted identifier whose case must be preserved.
-  pub fn quoted(text: impl Into<String>) -> Self {
+  pub fn quoted(text: impl Into<LocalHipStr<'static>>) -> Self {
     Self {
       text: text.into(),
       quoted: true,
@@ -31,13 +33,13 @@ impl Ident {
 
   /// Borrows the identifier text.
   pub fn as_str(&self) -> &str {
-    &self.text
+    self.text.as_str()
   }
 }
 
 impl From<&str> for Ident {
   fn from(text: &str) -> Self {
-    Self::new(text)
+    Self::new(text.to_owned())
   }
 }
 
@@ -49,11 +51,20 @@ impl From<String> for Ident {
 
 impl fmt::Display for Ident {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    if self.quoted {
-      write!(formatter, "\"{}\"", self.text)
-    } else {
-      formatter.write_str(&self.text)
+    if !self.quoted {
+      return formatter.write_str(self.text.as_str());
     }
+    // Double every embedded quote so a decoded `a"b` renders as `"a""b"`.
+    formatter.write_str("\"")?;
+    let mut first = true;
+    for part in self.text.as_str().split('"') {
+      if !first {
+        formatter.write_str("\"\"")?;
+      }
+      first = false;
+      formatter.write_str(part)?;
+    }
+    formatter.write_str("\"")
   }
 }
 
@@ -71,7 +82,7 @@ impl ObjectName {
   }
 
   /// Creates a single-part object name.
-  pub fn simple(text: impl Into<String>) -> Self {
+  pub fn simple(text: impl Into<LocalHipStr<'static>>) -> Self {
     Self {
       part_li: vec![Ident::new(text)],
     }
@@ -84,7 +95,13 @@ impl ObjectName {
 
   /// Returns the dotted text used by catalogs and diagnostics.
   pub fn to_dotted(&self) -> String {
-    let mut out = String::new();
+    let capacity = self
+      .part_li
+      .iter()
+      .map(|part| part.text.len())
+      .sum::<usize>()
+      .saturating_add(self.part_li.len().saturating_sub(1));
+    let mut out = String::with_capacity(capacity);
     for (index, part) in self.part_li.iter().enumerate() {
       if index > 0 {
         out.push('.');
@@ -92,5 +109,17 @@ impl ObjectName {
       out.push_str(part.as_str());
     }
     out
+  }
+}
+
+impl fmt::Display for ObjectName {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    for (index, part) in self.part_li.iter().enumerate() {
+      if index > 0 {
+        formatter.write_str(".")?;
+      }
+      write!(formatter, "{part}")?;
+    }
+    Ok(())
   }
 }

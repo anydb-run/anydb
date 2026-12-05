@@ -1,4 +1,4 @@
-use std::result;
+use std::{borrow::Cow, result};
 
 use thiserror::Error;
 
@@ -11,7 +11,7 @@ pub enum Error {
   EmptyInput,
   /// The statement uses a syntax no shared parser models.
   #[error("unsupported SQL feature: {0}")]
-  Unsupported(String),
+  Unsupported(Cow<'static, str>),
   /// A lexical or grammatical error at a byte offset.
   #[error("syntax error at byte {offset}: {message}")]
   Syntax {
@@ -23,9 +23,12 @@ pub enum Error {
   /// An identifier violated the dialect rules.
   #[error("invalid identifier: {0}")]
   InvalidIdent(String),
-  /// An operation mixed incompatible operand types.
-  #[error("type mismatch: {0}")]
-  TypeMismatch(String),
+  /// A literal cannot be decoded into its declared type.
+  #[error("invalid literal: {0}")]
+  InvalidLiteral(String),
+  /// The statement nests deeper than the configured parser budget.
+  #[error("statement nesting depth exceeded")]
+  DepthLimitExceeded,
 }
 
 pub type Result<T> = result::Result<T, Error>;

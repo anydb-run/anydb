@@ -8,8 +8,8 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
-  TimeoutBudget,
+  ColId, DatabaseId, IndexId, LockStrength, LockWait, OwnedDatum, RoleId, SchemaId, SqlType,
+  TableId, TenantId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
@@ -28,7 +28,7 @@ use anydb_kv::{
 use anydb_kv_proto::tipb;
 use anydb_plan::AggFunc;
 use anydb_sql_ir::{NullOrder, SortDir};
-use anydb_store::{LockStrength, LockWaitPolicy, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
 use anydb_tuple::KeyDatum;
 use hio::{
   MockRuntime,
@@ -195,7 +195,7 @@ fn point_get_reads_rows_and_applies_residual_selection() -> TestResult {
       vec![SqlType::Int8, SqlType::Text],
     )
     .with_residual(Predicate::eq_col(1, OwnedDatum::Text("alpha".into())))
-    .with_lock(LockStrength::Update, LockWaitPolicy::Wait);
+    .with_lock(LockStrength::Update, LockWait::Block);
     let mut exec = PhysExec::Scan(Box::new(ScanExec::Point(exec)));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li.len(), 1);

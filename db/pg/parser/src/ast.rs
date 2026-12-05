@@ -6,10 +6,9 @@
 //! so the whole statement is a handful of allocations and identifiers and
 //! numbers borrow the source text directly.
 
-use anydb_base::SqlType;
+use anydb_base::{LockStrength, LockWait, SqlType};
 pub use anydb_sql_ir::{
-  FrameExclusion, FrameUnit, JoinKind, LockStrength, LockWait, MergeMatch, NullOrder,
-  PolicyCommand, SortDir,
+  FrameExclusion, FrameUnit, JoinKind, MergeMatch, NullOrder, PolicyCommand, SortDir,
 };
 use hipstr::LocalHipStr;
 

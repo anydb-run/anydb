@@ -249,11 +249,12 @@ impl Error {
     match self {
       Self::Parse(diag) => diag.sqlstate,
       Self::Ir(error) => match error {
-        AnydbSqlIrError::TypeMismatch(_) => SQLSTATE_DATATYPE_MISMATCH,
         AnydbSqlIrError::EmptyInput
         | AnydbSqlIrError::Unsupported(_)
         | AnydbSqlIrError::Syntax { .. }
-        | AnydbSqlIrError::InvalidIdent(_) => SQLSTATE_SYNTAX_ERROR,
+        | AnydbSqlIrError::InvalidIdent(_)
+        | AnydbSqlIrError::InvalidLiteral(_)
+        | AnydbSqlIrError::DepthLimitExceeded => SQLSTATE_SYNTAX_ERROR,
       },
       Self::Catalog(error) => catalog_sqlstate(error),
       Self::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,

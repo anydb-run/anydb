@@ -1,3 +1,5 @@
+use anydb_base::{LockStrength, LockWait};
+
 use crate::{
   ddl::DdlStmt,
   expr::IrExpr,
@@ -12,10 +14,19 @@ pub struct Cte {
   pub name: Ident,
   /// Optional column name list.
   pub column_li: Vec<Ident>,
-  /// Query that produces the rows.
-  pub query: Box<SelectStmt>,
+  /// Query that produces the rows; PostgreSQL also allows DML with `RETURNING`.
+  pub query: Box<IrStmt>,
   /// `None` leaves the materialization decision to the planner.
   pub materialized: Option<bool>,
+}
+
+/// `WITH [RECURSIVE] ...` clause shared by query and DML statements.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithClause {
+  /// Whether `RECURSIVE` was present.
+  pub recursive: bool,
+  /// Common table expressions in declaration order.
+  pub cte_li: Vec<Cte>,
 }
 
 /// One item of a `SELECT` target list.
@@ -25,6 +36,19 @@ pub struct SelectItem {
   pub expr: IrExpr,
   /// Optional output alias.
   pub alias: Option<Ident>,
+}
+
+/// Join condition, encoded so mutually exclusive clauses cannot coexist.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinCondition {
+  /// No condition (`CROSS JOIN`).
+  None,
+  /// `ON <predicate>`.
+  On(Box<IrExpr>),
+  /// `USING (column, ...)`.
+  Using(Vec<Ident>),
+  /// `NATURAL JOIN`.
+  Natural,
 }
 
 /// One item of a `FROM` clause.
@@ -40,7 +64,7 @@ pub enum FromItem {
   /// Derived table.
   Subquery {
     /// Subquery body.
-    query: Box<SelectStmt>,
+    query: Box<QueryStmt>,
     /// Required alias for the derived table.
     alias: Option<Ident>,
   },
@@ -61,10 +85,8 @@ pub enum FromItem {
     left: Box<FromItem>,
     /// Right input.
     right: Box<FromItem>,
-    /// Optional `ON` predicate.
-    on: Option<IrExpr>,
-    /// Optional `USING` column list.
-    using_li: Vec<Ident>,
+    /// Join condition.
+    condition: JoinCondition,
   },
 }
 
@@ -75,8 +97,8 @@ pub struct OrderByItem {
   pub expr: IrExpr,
   /// Sort direction.
   pub direction: SortDir,
-  /// Optional explicit null placement.
-  pub nulls: Option<NullOrder>,
+  /// Explicit or engine-default null placement.
+  pub null_order: NullOrder,
 }
 
 /// Set operator that combines two queries.
@@ -90,22 +112,9 @@ pub enum SetOperator {
   Except,
 }
 
-/// Set operation appended to a query body.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SetOpClause {
-  /// Operator.
-  pub op: SetOperator,
-  /// Whether duplicates are preserved.
-  pub all: bool,
-  /// Right-hand query.
-  pub query: Box<SelectStmt>,
-}
-
-/// Dialect-neutral `SELECT` statement.
+/// One `SELECT` body without its outer clauses.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct SelectStmt {
-  /// Common table expressions, in declaration order.
-  pub with_li: Vec<Cte>,
+pub struct SelectCore {
   /// Whether the target list is `DISTINCT`.
   pub distinct: bool,
   /// Target expressions.
@@ -114,19 +123,104 @@ pub struct SelectStmt {
   /// Oracle `DUAL`.
   pub from_li: Vec<FromItem>,
   /// Optional `WHERE` predicate.
-  pub where_clause: Option<IrExpr>,
+  pub where_clause: Option<Box<IrExpr>>,
   /// `GROUP BY` expressions.
   pub group_by_li: Vec<IrExpr>,
   /// Optional `HAVING` predicate.
-  pub having: Option<IrExpr>,
+  pub having: Option<Box<IrExpr>>,
+}
+
+/// Recursive query body, matching PostgreSQL's `SetExpr`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetExpr {
+  /// A plain `SELECT` core.
+  Select(Box<SelectCore>),
+  /// A left-associative set operation.
+  SetOp {
+    /// Operator.
+    op: SetOperator,
+    /// Whether duplicates are preserved.
+    all: bool,
+    /// Left input.
+    left: Box<SetExpr>,
+    /// Right input.
+    right: Box<SetExpr>,
+  },
+  /// A `VALUES (...), (...)` body.
+  Values(Vec<Vec<IrExpr>>),
+}
+
+impl Default for SetExpr {
+  fn default() -> Self {
+    Self::Select(Box::default())
+  }
+}
+
+/// Row-locking clause of a query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockingClause {
+  /// Lock strength.
+  pub strength: LockStrength,
+  /// `OF table, ...` restrictions.
+  pub of_li: Vec<ObjectName>,
+  /// Wait policy.
+  pub wait: LockWait,
+}
+
+/// Outer query: `WITH`, a recursive body and the clauses that apply after the
+/// body, matching PostgreSQL's `Query` node.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QueryStmt {
+  /// Common table expressions.
+  pub with: Option<Box<WithClause>>,
+  /// Query body.
+  pub body: SetExpr,
   /// `ORDER BY` items.
   pub order_by_li: Vec<OrderByItem>,
   /// Optional `LIMIT` expression.
-  pub limit: Option<IrExpr>,
+  pub limit: Option<Box<IrExpr>>,
   /// Optional `OFFSET` expression.
-  pub offset: Option<IrExpr>,
-  /// Optional set operation applied to the main query.
-  pub set_op: Option<SetOpClause>,
+  pub offset: Option<Box<IrExpr>>,
+  /// Row-locking clauses.
+  pub locking_li: Vec<LockingClause>,
+}
+
+/// Transaction isolation level requested by `BEGIN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum IsolationLevel {
+  /// Server default.
+  #[default]
+  Default,
+  /// `READ UNCOMMITTED`.
+  ReadUncommitted,
+  /// `READ COMMITTED`.
+  ReadCommitted,
+  /// `REPEATABLE READ`.
+  RepeatableRead,
+  /// `SERIALIZABLE`.
+  Serializable,
+}
+
+/// Transaction-control statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TxnStmt {
+  /// `BEGIN` / `START TRANSACTION`.
+  Begin {
+    /// Requested isolation level.
+    isolation: IsolationLevel,
+    /// Whether the transaction is read-only.
+    read_only: bool,
+  },
+  /// `COMMIT`.
+  Commit,
+  /// `ROLLBACK`.
+  Rollback,
+  /// `SAVEPOINT name`.
+  Savepoint(Ident),
+  /// `RELEASE SAVEPOINT name`.
+  ReleaseSavepoint(Ident),
+  /// `ROLLBACK TO SAVEPOINT name`.
+  RollbackToSavepoint(Ident),
 }
 
 /// One `SET column = value` assignment.
@@ -148,17 +242,31 @@ pub enum ConflictAction {
     /// Assignments in source order.
     set_li: Vec<Assignment>,
     /// Optional predicate guarding the update.
-    where_clause: Option<IrExpr>,
+    where_clause: Option<Box<IrExpr>>,
   },
 }
 
 /// Conflict target of `INSERT ... ON CONFLICT`.
 #[derive(Debug, Clone, PartialEq)]
+pub enum ConflictTarget {
+  /// No explicit target.
+  Any,
+  /// Infer the arbiter from these columns and an optional partial predicate.
+  ColumnList {
+    /// Arbiter columns.
+    column_li: Vec<Ident>,
+    /// Optional partial-index predicate.
+    where_clause: Option<Box<IrExpr>>,
+  },
+  /// Name an explicit constraint.
+  Constraint(Ident),
+}
+
+/// Conflict clause of `INSERT ... ON CONFLICT`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConflictClause {
-  /// Infer the arbiter from these columns.
-  pub column_li: Vec<Ident>,
-  /// Or name an explicit constraint.
-  pub constraint: Option<Ident>,
+  /// Conflict target.
+  pub target: ConflictTarget,
   /// Action taken when a conflict occurs.
   pub action: ConflictAction,
 }
@@ -169,7 +277,7 @@ pub enum InsertSource {
   /// `VALUES (...), (...)`; each inner vector is one row.
   RowList(Vec<Vec<IrExpr>>),
   /// `INSERT ... SELECT`.
-  Query(Box<SelectStmt>),
+  Query(Box<QueryStmt>),
   /// `DEFAULT VALUES`.
   DefaultRow,
 }
@@ -178,7 +286,7 @@ pub enum InsertSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
   /// Common table expressions.
-  pub with_li: Vec<Cte>,
+  pub with: Option<Box<WithClause>>,
   /// Target table.
   pub table: ObjectName,
   /// Optional target alias.
@@ -197,7 +305,7 @@ pub struct InsertStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateStmt {
   /// Common table expressions.
-  pub with_li: Vec<Cte>,
+  pub with: Option<Box<WithClause>>,
   /// Target table.
   pub table: ObjectName,
   /// Optional target alias.
@@ -207,7 +315,7 @@ pub struct UpdateStmt {
   /// Additional `FROM` items.
   pub from_li: Vec<FromItem>,
   /// Optional `WHERE` predicate.
-  pub where_clause: Option<IrExpr>,
+  pub where_clause: Option<Box<IrExpr>>,
   /// `RETURNING` items.
   pub returning_li: Vec<SelectItem>,
 }
@@ -216,7 +324,7 @@ pub struct UpdateStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteStmt {
   /// Common table expressions.
-  pub with_li: Vec<Cte>,
+  pub with: Option<Box<WithClause>>,
   /// Target table.
   pub table: ObjectName,
   /// Optional target alias.
@@ -224,7 +332,7 @@ pub struct DeleteStmt {
   /// `USING` items.
   pub using_li: Vec<FromItem>,
   /// Optional `WHERE` predicate.
-  pub where_clause: Option<IrExpr>,
+  pub where_clause: Option<Box<IrExpr>>,
   /// `RETURNING` items.
   pub returning_li: Vec<SelectItem>,
 }
@@ -246,7 +354,7 @@ pub enum MergeSource {
   /// Derived table.
   Subquery {
     /// Subquery body.
-    query: Box<SelectStmt>,
+    query: Box<QueryStmt>,
     /// Alias required by the merge clauses.
     alias: Ident,
   },
@@ -279,7 +387,7 @@ pub struct MergeWhen {
   /// Match class.
   pub match_kind: MergeMatch,
   /// Optional additional predicate.
-  pub condition: Option<IrExpr>,
+  pub condition: Option<Box<IrExpr>>,
   /// Action performed by the arm.
   pub action: MergeAction,
 }
@@ -288,7 +396,7 @@ pub struct MergeWhen {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeStmt {
   /// Common table expressions.
-  pub with_li: Vec<Cte>,
+  pub with: Option<Box<WithClause>>,
   /// Target table.
   pub target: TableRef,
   /// Row source.
@@ -339,7 +447,7 @@ pub struct ShowStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrStmt {
   /// Query statement.
-  Select(Box<SelectStmt>),
+  Select(Box<QueryStmt>),
   /// Insert statement.
   Insert(Box<InsertStmt>),
   /// Update statement.
@@ -351,5 +459,7 @@ pub enum IrStmt {
   /// DDL statement.
   Ddl(Box<DdlStmt>),
   /// Show statement.
-  Show(ShowStmt),
+  Show(Box<ShowStmt>),
+  /// Transaction-control statement.
+  Transaction(TxnStmt),
 }

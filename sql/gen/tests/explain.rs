@@ -7,7 +7,7 @@ use anydb_gen::{
   ReplicaReadMode, RpcStat, RuntimeExplain, ScanDetail, TiKvDag, TiKvOperator, explain,
 };
 use anydb_plan::{ConflictAction, PlanId, PlanIr, PlanNode, ScanNode};
-use anydb_sql_ir::LockStrength;
+use anydb_base::LockStrength;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 fn options(pair_li: &[(&str, &str)]) -> ExplainOption {

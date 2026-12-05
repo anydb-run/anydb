@@ -22,7 +22,8 @@ use anydb_base::{
 };
 use anydb_kv::{KeyspaceCodec, MockCluster};
 use anydb_pg_spi::{AuthLookup, SessionAuth};
-use anydb_store::{LockStrength, LockWaitPolicy, SqlTxn, SqlTxnCfg};
+use anydb_base::{LockStrength, LockWait};
+use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{DeterministicRng, TestResult, exec_sql, loopback_pair};
 use hio::{MockRuntime, idle::idle_set_with, slab::SLOT_PER_PAGE};
 
@@ -232,7 +233,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       .lock_key_li(
         slice::from_ref(&owner_key),
         LockStrength::Update,
-        LockWaitPolicy::Wait,
+        LockWait::Block,
       )
       .await?;
     assert_eq!(cluster.lock_cnt(), 1);
@@ -254,7 +255,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       .lock_key_li(
         slice::from_ref(&waiter_key),
         LockStrength::Update,
-        LockWaitPolicy::Wait,
+        LockWait::Block,
       )
       .await?;
     assert_eq!(cluster.lock_cnt(), 2, "waiter lock was not acquired");
@@ -264,7 +265,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       .lock_key_li(
         &[b"soak/lock/other".to_vec(), owner_key],
         LockStrength::Update,
-        LockWaitPolicy::Wait,
+        LockWait::Block,
       )
       .await
       .err()

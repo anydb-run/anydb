@@ -859,6 +859,7 @@ name = "anydb_sql_ir"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "hipstr",
  "thiserror 2.0.21",
 ]
 
@@ -867,6 +868,9 @@ name = "anydb_sql_vm"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "anydb_sql_dialect",
+ "hio",
+ "hipstr",
  "thiserror 2.0.21",
 ]
 
@@ -968,12 +972,8 @@ dependencies = [
  "anydb_catalog",
  "anydb_fory",
  "anydb_sql_dialect",
- "ctor",
- "hio",
- "hio_mock",
  "hipstr",
  "log",
- "log_init",
  "thiserror 2.0.21",
 ]
 

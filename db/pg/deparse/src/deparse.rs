@@ -8,12 +8,13 @@
 
 use core::fmt::Write;
 
+use anydb_base::{LockStrength, LockWait};
 use anydb_gen::{Error, Result};
 use anydb_parser::{
   Alias, AlterActionKind, AlterObject, AlterStmt, AlterTable, CommentStmt, ConflictAction,
   ConflictTarget, CreateObject, Distinct, DropBehavior, DropKind, DropStmt, Expr, ExprAstId,
   FrameBound, FrameClause, FrameExclusion, FrameUnit, FromItem, FromKind, FunctionArg, GroupingSet,
-  IndexElem, InsertSource, Join, JoinKind, Limit, Literal, LockStrength, LockWait, MergeAction,
+  IndexElem, InsertSource, Join, JoinKind, Limit, Literal, MergeAction,
   MergeMatch, MergeSource, MergeStmt, Node, NodeId, NodeList, NullOrder, OrderByItem, SelectCore,
   SelectStmt, SetExpr, SetOp, SortDir, Stmt, StmtId, TableConstraint, TenantAction, TriggerTiming,
   TruncateStmt, TypeName, UnaryOp, WindowDef, parse,

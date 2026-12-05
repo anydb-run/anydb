@@ -38,8 +38,9 @@ impl SqlDialect for PgDialect {
   #[inline]
   fn tikv_pushdown_safe(feature: PushdownFeature) -> bool {
     match feature {
-      // Division, empty string, unsigned widths, or case-insensitive LIKE stay host-evaluated
-      // unless strictness and collation align 100% with PostgreSQL semantics.
+      // Concatenation and empty-string semantics match TiKV: `''` is not NULL
+      // and `||` propagates NULL. Division, case-insensitive LIKE and unsigned
+      // widths stay host-evaluated until they align exactly.
       PushdownFeature::ConcatExpr | PushdownFeature::EmptyStringNull => true,
       PushdownFeature::DivExpr
       | PushdownFeature::CaseInsensitiveLike

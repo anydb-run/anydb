@@ -5,7 +5,7 @@
 //! `(timing, level, event)` phase. [`TriggerMask`] compresses those 24 phases
 //! into a `u32`: a relation with no triggers is rejected by one bitwise AND.
 
-use core::{array::from_fn, fmt};
+use core::fmt;
 
 use anydb_base::ColId;
 use hipstr::LocalHipStr;
@@ -400,9 +400,12 @@ impl TriggerMeta {
   /// An empty column list means every column can fire it.
   pub fn watches_col(&self, changed_col_li: &[ColId]) -> bool {
     self.update_col_li.is_empty()
-      || changed_col_li
-        .iter()
-        .any(|col_id| self.update_col_li.contains(col_id))
+      || changed_col_li.iter().any(|col_id| {
+        self
+          .update_col_li
+          .binary_search_by_key(&col_id.get(), |col| col.get())
+          .is_ok()
+      })
   }
 
   /// Validates the descriptor before it enters a dispatch table.
@@ -432,10 +435,12 @@ impl TriggerMeta {
       if self.timing == Timing::InsteadOf {
         return Err(EngineError::UpdateOfInsteadOf);
       }
-      for (idx, col_id) in self.update_col_li.iter().enumerate() {
-        if self.update_col_li[..idx].contains(col_id) {
-          return Err(EngineError::DuplicateColumn(*col_id));
-        }
+      if let Some(pair) = self
+        .update_col_li
+        .windows(2)
+        .find(|pair| pair[0] == pair[1])
+      {
+        return Err(EngineError::DuplicateColumn(pair[0]));
       }
     }
     self
@@ -492,43 +497,93 @@ const fn phase_index(timing: Timing, level: Level, event: Event) -> usize {
   (timing as usize * 2 + level as usize) * 4 + event as usize
 }
 
-/// Name-ordered triggers of one relation plus per-phase dispatch lists.
-#[derive(Debug)]
+/// Firing order of triggers that share a phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TriggerOrder {
+  /// `tgname` byte order (PostgreSQL).
+  #[default]
+  Name,
+  /// Catalog creation order (MariaDB and Oracle `FOLLOWS`/`PRECEDES`).
+  Creation,
+}
+
+/// One relation's triggers plus a CSR dispatch table.
+///
+/// `dispatch_li` holds `u16` trigger indices grouped by phase; `phase_off[i]`
+/// is the start of phase `i` and `phase_off[i + 1]` its end. The whole set is
+/// three allocations instead of 24 nested vectors.
+#[derive(Debug, Clone)]
 pub struct TriggerSet {
   trigger_li: Vec<TriggerMeta>,
-  phase_li: [Vec<usize>; PHASE_CNT],
+  dispatch_li: Vec<u16>,
+  phase_off: [u32; PHASE_CNT + 1],
   mask: TriggerMask,
 }
 
 impl TriggerSet {
   /// Sorts `trigger_li` by `tgname` and builds the dispatch lists.
-  pub fn new(mut trigger_li: Vec<TriggerMeta>) -> Result<Self, EngineError> {
-    for trigger in &trigger_li {
+  pub fn new(trigger_li: Vec<TriggerMeta>) -> Result<Self, EngineError> {
+    Self::with_order(trigger_li, TriggerOrder::Name)
+  }
+
+  /// Builds the dispatch lists with an explicit firing order.
+  pub fn with_order(
+    mut trigger_li: Vec<TriggerMeta>,
+    order: TriggerOrder,
+  ) -> Result<Self, EngineError> {
+    for trigger in &mut trigger_li {
+      trigger.update_col_li.sort_unstable_by_key(|col| col.get());
       trigger.validate()?;
     }
-    trigger_li.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    if order == TriggerOrder::Name {
+      trigger_li.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    }
     if let Some(pair) = trigger_li
       .windows(2)
       .find(|pair| pair[0].name == pair[1].name)
     {
       return Err(EngineError::DuplicateTrigger(pair[0].name.clone()));
     }
-    let mut phase_li: [Vec<usize>; PHASE_CNT] = from_fn(|_| Vec::new());
+    let mut phase_off = [0u32; PHASE_CNT + 1];
     let mut mask = TriggerMask::EMPTY;
-    for (idx, trigger) in trigger_li.iter().enumerate() {
+    for trigger in &trigger_li {
+      if trigger.enable == Enable::Disabled {
+        continue;
+      }
       for event in trigger.event_set.iter() {
-        phase_li[phase_index(trigger.timing, trigger.level, event)].push(idx);
+        phase_off[phase_index(trigger.timing, trigger.level, event) + 1] += 1;
         mask = mask.union(TriggerMask::of(trigger.timing, trigger.level, event));
+      }
+    }
+    for index in 0..PHASE_CNT {
+      phase_off[index + 1] += phase_off[index];
+    }
+    let total = usize::try_from(phase_off[PHASE_CNT]).unwrap_or(0);
+    let mut dispatch_li = vec![0u16; total];
+    let mut cursor = phase_off;
+    for (idx, trigger) in trigger_li.iter().enumerate() {
+      if trigger.enable == Enable::Disabled {
+        continue;
+      }
+      let idx = u16::try_from(idx).map_err(|_| EngineError::TriggerLimitExceeded)?;
+      for event in trigger.event_set.iter() {
+        let phase = phase_index(trigger.timing, trigger.level, event);
+        let slot = usize::try_from(cursor[phase]).unwrap_or(0);
+        if let Some(entry) = dispatch_li.get_mut(slot) {
+          *entry = idx;
+        }
+        cursor[phase] += 1;
       }
     }
     Ok(Self {
       trigger_li,
-      phase_li,
+      dispatch_li,
+      phase_off,
       mask,
     })
   }
 
-  /// Triggers in `tgname` order.
+  /// Triggers in catalog order.
   pub fn trigger_li(&self) -> &[TriggerMeta] {
     &self.trigger_li
   }
@@ -538,35 +593,36 @@ impl TriggerSet {
     self.mask
   }
 
-  /// Whether the relation has no triggers.
+  /// Whether the relation has no firing trigger.
   pub const fn is_empty(&self) -> bool {
     self.mask.is_empty()
   }
 
-  /// Name-ordered trigger indices of one phase.
-  pub fn phase(&self, timing: Timing, level: Level, event: Event) -> &[usize] {
-    &self.phase_li[phase_index(timing, level, event)]
+  /// Trigger indices of one phase in firing order.
+  pub fn phase(&self, timing: Timing, level: Level, event: Event) -> &[u16] {
+    let index = phase_index(timing, level, event);
+    let start = usize::try_from(self.phase_off[index]).unwrap_or(0);
+    let end = usize::try_from(self.phase_off[index + 1]).unwrap_or(start);
+    self.dispatch_li.get(start..end).unwrap_or(&[])
   }
 
   /// Trigger at a dispatch index.
   ///
   /// Indices come from [`TriggerSet::phase`]; an out-of-range index yields
   /// `None` instead of panicking.
-  pub fn trigger(&self, idx: usize) -> Option<&TriggerMeta> {
-    self.trigger_li.get(idx)
+  pub fn trigger(&self, idx: u16) -> Option<&TriggerMeta> {
+    self.trigger_li.get(usize::from(idx))
   }
 
   /// Transition relations the executor must capture for this event and role.
-  ///
-  /// Both statement- and row-level `AFTER` triggers are considered; the
-  /// executor must have the complete capture in hand before it fires queued
-  /// `AFTER ROW` events at statement end.
   pub fn capture_needed(&self, event: Event, role: ReplRole) -> (bool, bool) {
     let mut old = false;
     let mut new = false;
     for level in [Level::Row, Level::Statement] {
       for &idx in self.phase(Timing::After, level, event) {
-        let trigger = &self.trigger_li[idx];
+        let Some(trigger) = self.trigger(idx) else {
+          continue;
+        };
         if !trigger.enable.fires(role) {
           continue;
         }
@@ -579,13 +635,15 @@ impl TriggerSet {
 
   /// Issue 37 policy: refuse transition capture on `ON CONFLICT DO UPDATE`.
   ///
-  /// The planner calls this before building such a statement, so a trigger
-  /// whose `NEW TABLE` cannot be represented is rejected up front.
-  pub fn check_on_conflict_update(&self) -> Result<(), EngineError> {
+  /// Disabled triggers and triggers inactive under `role` are skipped.
+  pub fn check_on_conflict_update(&self, role: ReplRole) -> Result<(), EngineError> {
     for event in [Event::Insert, Event::Update] {
       for level in [Level::Row, Level::Statement] {
         for &idx in self.phase(Timing::After, level, event) {
-          if self.trigger_li[idx].transition.has_any() {
+          let Some(trigger) = self.trigger(idx) else {
+            continue;
+          };
+          if trigger.enable.fires(role) && trigger.transition.has_any() {
             return Err(EngineError::TransitionOnConflict);
           }
         }

@@ -7,7 +7,7 @@
 
 use anydb_base::{OwnedDatum, PgNumeric};
 use anydb_exec::{DataRow, Error as ExecError, Result as ExecResult, SysViewHostSpi};
-use anydb_sql_dialect::{SysViewLookup, SysViewProviderSpi};
+use anydb_sql_dialect::SysViewProviderSpi;
 
 use crate::{
   Error, FuncValue, Lookup, SnapshotSource, SysContext, SysFuncEval, Value, VirtualSysTableScan,
@@ -31,35 +31,12 @@ impl PgSysViewProvider {
 }
 
 impl SysViewProviderSpi for PgSysViewProvider {
-  type Value = FuncValue;
-  type Scan = ();
-  type Row = Vec<Value>;
-
   fn is_billing_view(oid: u32) -> bool {
     is_billing_view(oid)
   }
 
   fn is_system_relation(schema: &str, name: &str) -> bool {
     relation_in(schema, name).is_some()
-  }
-
-  fn scan_relation(_lookup: &SysViewLookup) -> Option<Self::Scan> {
-    // A scan needs the session snapshot, which only the provider value owns.
-    None
-  }
-
-  fn eval_builtin(_name: &str, _arg_li: &[Self::Value]) -> Option<Self::Value> {
-    // Builtins may read GUCs and metering counters, so they run through the
-    // instance method below.
-    None
-  }
-
-  fn resolve_regclass(_text: &str) -> Option<u32> {
-    None
-  }
-
-  fn get_setting(_name: &str) -> Option<String> {
-    None
   }
 }
 

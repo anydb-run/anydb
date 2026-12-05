@@ -18,19 +18,22 @@ mod shared;
 mod stmt;
 
 pub use ddl::{
-  AlterTableAction, ColumnDef, DdlAction, DdlStmt, IndexColumn, IndexDef, ReferentialAction,
-  SequenceDef, TableConstraint, TableDef, ViewDef,
+  AlterTableAction, ColumnDef, ConstraintKind, DdlAction, DdlStmt, IndexColumn, IndexDef,
+  ReferentialAction, SequenceDef, TableConstraint, TableDef, ViewDef,
 };
 pub use error::{Error, Result};
-pub use expr::{BinaryOp, IrExpr, TypeName, UnaryOp, WhenClause};
+pub use expr::{
+  BinaryOp, FuncCall, IrExpr, ParamRef, TypeMod, TypeName, UnaryOp, WhenClause, WindowFrameBound,
+  WindowSpec,
+};
 pub use ident::{Ident, ObjectName};
-pub use parser::{SqlParserSpi, parse_sql};
+pub use parser::{SqlParserSpi, parse_sql, parse_sql_with};
 pub use shared::{
-  FrameExclusion, FrameUnit, JoinKind, LockStrength, LockWait, MergeMatch, NullOrder,
-  PolicyCommand, SortDir,
+  FrameExclusion, FrameUnit, JoinKind, MergeMatch, NullOrder, PolicyCommand, SortDir,
 };
 pub use stmt::{
-  Assignment, ConflictAction, ConflictClause, Cte, DeleteStmt, FromItem, InsertSource, InsertStmt,
-  IrStmt, MergeAction, MergeSource, MergeStmt, MergeWhen, OrderByItem, SelectItem, SelectStmt,
-  SetOpClause, SetOperator, ShowStmt, ShowTarget, TableRef, UpdateStmt,
+  Assignment, ConflictAction, ConflictClause, ConflictTarget, Cte, DeleteStmt, FromItem,
+  InsertSource, InsertStmt, IrStmt, IsolationLevel, JoinCondition, LockingClause, MergeAction,
+  MergeSource, MergeStmt, MergeWhen, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr,
+  SetOperator, ShowStmt, ShowTarget, TableRef, TxnStmt, UpdateStmt, WithClause,
 };

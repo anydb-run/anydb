@@ -1,11 +1,11 @@
-//! MariaDB 11.8 LTS compile-time SQL dialect policy.
+//! MariaDB 13 compile-time SQL dialect policy.
 
 use anydb_base::{EngineKind, Error, TimeoutKind};
 
 use crate::{
   keyword::is_mariadb_reserved,
   policy::{
-    CaseFold, DialectDiag, DivByZeroMode, NamespaceModel, NullsOrder, OverflowMode,
+    CaseFold, DialectDiag, DivByZeroMode, DmlCoercion, NamespaceModel, NullsOrder, OverflowMode,
     PushdownFeature, QuoteStyle, TxnDdlMode,
   },
   trait_def::SqlDialect,
@@ -28,7 +28,8 @@ impl SqlDialect for MariaDbDialect {
   const NAMESPACE_MODEL: NamespaceModel = NamespaceModel::TwoLevel;
   const TXN_DDL_MODE: TxnDdlMode = TxnDdlMode::ImplicitCommitBeforeAfter;
   const DIV_BY_ZERO: DivByZeroMode = DivByZeroMode::NullWarning;
-  const OVERFLOW_MODE: OverflowMode = OverflowMode::SaturateWarning;
+  const OVERFLOW_MODE: OverflowMode = OverflowMode::Error;
+  const DML_OVERFLOW_MODE: DmlCoercion = DmlCoercion::SaturateWarning;
 
   #[inline]
   fn is_reserved_keyword(word: &str) -> bool {
@@ -38,19 +39,23 @@ impl SqlDialect for MariaDbDialect {
   #[inline]
   fn tikv_pushdown_safe(feature: PushdownFeature) -> bool {
     match feature {
-      PushdownFeature::DivExpr
-      | PushdownFeature::ConcatExpr
+      // MariaDB `/` performs DECIMAL division on integers, but the TiKV
+      // Coprocessor lowers integer `/` to `IntDivideInt`; keep division on the
+      // host until the lowering matches MariaDB.
+      PushdownFeature::ConcatExpr
       | PushdownFeature::EmptyStringNull
       | PushdownFeature::UnsignedInt => true,
-      PushdownFeature::CaseInsensitiveLike => false,
+      PushdownFeature::DivExpr | PushdownFeature::CaseInsensitiveLike => false,
     }
   }
 
   fn map_error(err: &Error) -> DialectDiag {
     match err {
       Error::NumericOutOfRange(_) | Error::NumericNotFinite => DialectDiag {
+        // ER_DATA_OUT_OF_RANGE: expression overflow always errors, while
+        // non-strict column-store clamping is a separate DML coercion policy.
         code: "22003",
-        vendor_errno: 1264,
+        vendor_errno: 1690,
         message: "Out of range value",
       },
       Error::DivisionByZero => DialectDiag {
@@ -59,7 +64,7 @@ impl SqlDialect for MariaDbDialect {
         message: "Division by 0",
       },
       Error::NumericInvalid(_) => DialectDiag {
-        code: "HY000",
+        code: "22007",
         vendor_errno: 1366,
         message: "Incorrect decimal or numeric value",
       },
@@ -79,7 +84,7 @@ impl SqlDialect for MariaDbDialect {
         message: "Deadlock or lock conflict found when trying to get lock; try restarting transaction",
       },
       Error::LimitExceeded(_) => DialectDiag {
-        code: "HY000",
+        code: "42000",
         vendor_errno: 1104,
         message: "Resource or limit exceeded",
       },
@@ -104,7 +109,7 @@ impl SqlDialect for MariaDbDialect {
         message: "Got error from storage engine",
       },
       Error::DatumType => DialectDiag {
-        code: "HY000",
+        code: "22007",
         vendor_errno: 1366,
         message: "Incorrect value for column",
       },
@@ -133,17 +138,22 @@ impl SqlDialect for MariaDbDialect {
         vendor_errno: 1205,
         message: "Lock wait timeout exceeded; try restarting transaction",
       },
-      Error::Timeout(
-        TimeoutKind::Transaction | TimeoutKind::IdleInTransaction | TimeoutKind::IdleSession,
-      ) => DialectDiag {
-        code: "HY000",
-        vendor_errno: 4031,
-        message: "The client was disconnected by the server because of inactivity or timeout",
+      Error::Timeout(TimeoutKind::Transaction) => DialectDiag {
+        code: "70100",
+        vendor_errno: 1969,
+        message: "Query execution was interrupted, maximum statement execution time exceeded",
+      },
+      Error::Timeout(TimeoutKind::IdleInTransaction | TimeoutKind::IdleSession) => DialectDiag {
+        // ER_NEW_ABORTING_CONNECTION; 4031 is a MySQL 8.0 code that collides
+        // with MariaDB's ER_REFERENCED_TRG_DOES_NOT_EXIST.
+        code: "08S01",
+        vendor_errno: 1184,
+        message: "Aborted connection because of inactivity or timeout",
       },
       Error::FailedTxn => DialectDiag {
-        code: "25000",
-        vendor_errno: 1196,
-        message: "Transaction already aborted",
+        code: "HY000",
+        vendor_errno: 1192,
+        message: "Current transaction is aborted",
       },
       Error::Deadlock => DialectDiag {
         code: "40001",
@@ -156,8 +166,8 @@ impl SqlDialect for MariaDbDialect {
         message: "This version of MariaDB doesn't yet support requested feature",
       },
       Error::ActiveTxn => DialectDiag {
-        code: "25001",
-        vendor_errno: 1399,
+        code: "HY000",
+        vendor_errno: 1192,
         message: "Operation cannot execute inside an active transaction",
       },
       Error::Canceled => DialectDiag {
@@ -172,8 +182,8 @@ impl SqlDialect for MariaDbDialect {
       },
       Error::Io(_) => DialectDiag {
         code: "08S01",
-        vendor_errno: 1081,
-        message: "Input/output error",
+        vendor_errno: 1158,
+        message: "Error reading from the server",
       },
     }
   }

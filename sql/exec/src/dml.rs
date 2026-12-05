@@ -6,12 +6,12 @@ use std::rc::Rc;
 use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, MemAutoIdStore,
 };
-use anydb_base::{ColId, OwnedDatum, SqlType};
+use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum, SqlType};
 use anydb_index::{ExprPlan, Handle, IndexEntry, IndexSpec, Row as IndexRow, compile_expr};
 use anydb_kv::KvBackend;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::MergeMatch;
-use anydb_store::{LockStrength, LockWaitPolicy, SqlTxn, TableStore};
+use anydb_store::{SqlTxn, TableStore};
 use hio::sync::Mutex;
 use ihash::{HashMap, HashSet};
 
@@ -694,7 +694,7 @@ impl InsertExec {
           let key_li = from_ref(&key);
           let mut txn = ctx.race(self.txn.lock()).await?;
           ctx
-            .race(txn.lock_key_li(key_li, *strength, LockWaitPolicy::Wait))
+            .race(txn.lock_key_li(key_li, *strength, LockWait::Block))
             .await?
             .map_err(Error::Store)?;
         }

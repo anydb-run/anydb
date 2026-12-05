@@ -4,8 +4,8 @@ use std::{error, rc::Rc};
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind};
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
-  TenantId, TierPolicy, TimeoutBudget, TimeoutKind,
+  ColId, DatabaseId, IndexId, LockStrength, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier,
+  TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta, TenantMeta,
@@ -13,16 +13,15 @@ use anydb_catalog::{
 use anydb_exec::{
   AnalyzeExec, AutoIdCache, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat, CopyFromExec,
   DataRow, DeleteCfg, DeleteExec, Error, ExecContext, InsertCfg, InsertExec, MergeActionSpec,
-  MergeCfg, MergeExec, MergeWhen, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateCfg,
-  UpdateExec, ValuesExec, copy_to_text, decode_analyze_resp, deferred_auto_id, parse_copy,
-  reject_copy_from_system, stats_key, validate_timeout_set,
+  MergeCfg, MergeExec, MergeWhen, NoSysViewProvider, PhysExec, Predicate, ReturningSpec,
+  ScalarExpr, UpdateCfg, UpdateExec, ValuesExec, copy_to_text, decode_analyze_resp,
+  deferred_auto_id, parse_copy, reject_copy_from_system, stats_key, validate_timeout_set,
 };
 use anydb_index::Handle;
 use anydb_kv::{MockCluster, TxnCfg, TxnMode};
 use anydb_plan::opt::AnalyzePlan;
-use anydb_sql_dialect::NoopSysViewProvider;
 use anydb_sql_ir::MergeMatch;
-use anydb_store::{LockStrength, SqlTxn, SqlTxnCfg, TableStore};
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -271,7 +270,7 @@ fn tenant_ceiling_rejects_child_set() {
   let zero = validate_timeout_set(TimeoutKind::Statement, 0, &tenant).expect_err("zero");
   assert_eq!(zero.sqlstate(), "42501");
 
-  let error = reject_copy_from_system::<NoopSysViewProvider>(9005, "pg_billing_current", |_| {
+  let error = reject_copy_from_system::<NoSysViewProvider>(9005, "pg_billing_current", |_| {
     Err(Error::SysView {
       sqlstate: "42501",
       message: String::from("virtual system relations are read-only"),

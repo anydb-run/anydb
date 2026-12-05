@@ -7,16 +7,14 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::RpcUsage;
-use anydb_sql_dialect::{
-  DialectDiag, DivByZeroMode, NoopSysViewProvider, OverflowMode, PgDialect, SqlDialect,
-};
+use anydb_sql_dialect::{DialectDiag, DivByZeroMode, OverflowMode, PgDialect, SqlDialect};
 use hio::{Either, rt::tuning::SchedGroup, sync::AbortToken, time::timeout_at};
 use ihash::HashMap;
 
 use crate::{
   chunk::{DataChunk, DataRow},
   error::{Error, Result},
-  eval::{SysEvalHost, SysViewHostSpi},
+  eval::{NoSysViewProvider, SysEvalHost, SysViewHostSpi},
 };
 
 /// One tenant-database usage bucket.
@@ -134,7 +132,7 @@ pub const fn dialect_policy<D: SqlDialect>() -> EvalPolicy {
 }
 
 /// Pull-time state shared by every executor of one statement.
-pub struct ExecContext<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoopSysViewProvider> {
+pub struct ExecContext<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoSysViewProvider> {
   /// Deadlines of the running statement, transaction and lock wait.
   pub budget: TimeoutBudget,
   /// Cooperative cancellation source of the session.
@@ -169,7 +167,7 @@ pub struct ExecContext<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoopSysVie
   _dialect: PhantomData<D>,
 }
 
-impl ExecContext<PgDialect, NoopSysViewProvider> {
+impl ExecContext<PgDialect, NoSysViewProvider> {
   /// Builds a PostgreSQL context with no deadline and OLTP scheduling.
   pub fn new(budget: TimeoutBudget) -> Self {
     Self::new_in(budget)
