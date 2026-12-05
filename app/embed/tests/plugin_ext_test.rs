@@ -5,7 +5,7 @@ use std::error;
 use std::{
   env::temp_dir,
   fs::{create_dir_all, remove_dir_all, write},
-  path::PathBuf,
+  path::{Path, PathBuf},
   process::id as process_id,
   time::{SystemTime, UNIX_EPOCH},
 };
@@ -432,7 +432,7 @@ CREATE FUNCTION spi_eval_int(text) RETURNS int4 AS 'MODULE_PATHNAME', 'spi_eval_
   } else {
     None
   };
-  let fixture_dir = std::path::Path::new(so_path)
+  let fixture_dir = Path::new(so_path)
     .parent()
     .ok_or("fixture path has no parent directory")?;
   let rt = MockRuntime::new()?;

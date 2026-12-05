@@ -11,6 +11,7 @@ use core::{
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
 use hipstr::{LocalHipByt, LocalHipStr};
+use uuid::Uuid;
 
 use crate::{
   abi_type::{FunctionCallInfoBaseData, NullableDatum, PgDatum},
@@ -540,7 +541,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         let mut bytes = [0u8; 16];
         // SAFETY: PostgreSQL `uuid` datum points to 16 readable bytes.
         unsafe { copy_nonoverlapping(ptr, bytes.as_mut_ptr(), 16) };
-        OwnedDatum::Uuid(uuid::Uuid::from_bytes(bytes))
+        OwnedDatum::Uuid(Uuid::from_bytes(bytes))
       }
     }
     SqlType::Point => {

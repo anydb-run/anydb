@@ -148,7 +148,11 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
     Some(&rollup),
   );
   assert_eq!(invalid.status, 400);
-  assert!(invalid.body.contains("invalid usage query"));
+  assert_eq!(
+    invalid.body,
+    "{\"error\":\"usage query parameter `tenant_id` is not a valid integer\"}"
+  );
+  assert!(!invalid.body.contains("not-a-number"));
 }
 
 #[test]

@@ -18,7 +18,7 @@ use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
   PluginTypeDef, Result, plugin_err,
 };
-use anydb_tuple::VectorFloat32Ref;
+use anydb_tuple::{Error, VectorFloat32Ref};
 
 /// Minimum accepted element count; pgvector rejects empty vectors.
 const MIN_DIM: usize = 1;
@@ -269,7 +269,7 @@ fn not_finite_err(value: f32) -> anydb_plugin_spi::PluginErr {
 
 fn tuple_err(error: anydb_tuple::Error) -> anydb_plugin_spi::PluginErr {
   let sqlstate = match error {
-    anydb_tuple::Error::LittleEndianOnly => SQLSTATE_FEATURE_NOT_SUPPORTED,
+    Error::LittleEndianOnly => SQLSTATE_FEATURE_NOT_SUPPORTED,
     _ => SQLSTATE_DATA_EXCEPTION,
   };
   plugin_err(sqlstate, error.to_string())

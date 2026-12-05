@@ -1,7 +1,8 @@
 //! `/v1/usage` filter parsing plus JSON and Prometheus rendering.
 
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
-use anydb_usage::{BucketKind, UsageFilter, UsageRollup};
+use anydb_usage::{BucketKind, MemoryUsageStore, UsageFilter, UsageRollup};
+use hio::MockRuntime;
 
 fn slice(
   engine: EngineKind,
@@ -114,12 +115,12 @@ fn prometheus_aggregates_per_key_and_includes_the_node_label() {
 
 #[test]
 fn prometheus_counter_survives_a_flush() {
-  let runtime = hio::MockRuntime::new().expect("runtime");
+  let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let (sink, mut collector) = anydb_usage::channel(4);
     use anydb_engine_spi::UsageSinkSpi;
     sink.record_slice(slice(EngineKind::Pg, 1, 10, 1, 100, 1_000));
-    let store = anydb_usage::MemoryUsageStore::new();
+    let store = MemoryUsageStore::new();
     assert_eq!(collector.flush(&store).await.expect("flush"), 4);
     let text = collector.rollup().render_prometheus();
     assert!(

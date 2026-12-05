@@ -3,8 +3,9 @@
 use core::result;
 
 use anydb_base::{
-  SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_IO_ERROR, SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
+  Error as AnydbBaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_NUMERIC_OUT_OF_RANGE,
+  SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
 };
 use anydb_kv::KvError;
 use thiserror::Error;
@@ -70,7 +71,7 @@ impl AutoIdErr {
       Self::Overflow { .. } => SQLSTATE_NUMERIC_OUT_OF_RANGE,
       Self::Conflict { .. }
       | Self::Kv(KvError::Conflict | KvError::KeyLocked(_))
-      | Self::Kv(KvError::Base(anydb_base::Error::Conflict)) => SQLSTATE_SERIALIZATION_FAILURE,
+      | Self::Kv(KvError::Base(AnydbBaseError::Conflict)) => SQLSTATE_SERIALIZATION_FAILURE,
       Self::BadCount { .. } | Self::EmptyBatch => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::Kv(KvError::Timeout(kind)) => kind.sqlstate(),
       Self::Kv(KvError::Base(inner)) => inner.sqlstate(),

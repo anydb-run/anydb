@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, error, rc::Rc};
 
-use anydb_base::{EngineKind, TimeoutBudget, Tso};
+use anydb_base::{EngineKind, Error as AnydbBaseError, TimeoutBudget, Tso};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg, origin_of};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, ReplSinkSpi, ReplicaTag};
 use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KvError, MockCluster, MockTxn, TxnCfg};
@@ -315,7 +315,7 @@ impl ReplSinkSpi for FailOnceSink {
   ) -> Result<Option<Self::Frame<'a>>, anydb_base::Error> {
     if !self.failed.get() {
       self.failed.set(true);
-      return Err(anydb_base::Error::Protocol("sink rejected the batch"));
+      return Err(AnydbBaseError::Protocol("sink rejected the batch"));
     }
     self.key_li.extend(
       batch

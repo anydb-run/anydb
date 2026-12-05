@@ -6,7 +6,7 @@ use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache, DEFAULT_TTL_MS,
   MemAutoIdStore,
 };
-use anydb_base::SQLSTATE_NUMERIC_OUT_OF_RANGE;
+use anydb_base::{SQLSTATE_NUMERIC_OUT_OF_RANGE, TimeoutBudget};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -388,7 +388,7 @@ fn rebase_never_reuses_an_explicit_id() -> TestResult {
     cache.alloc_one(other, AutoIdKind::Int8, 0).await?;
     let moved = cache
       .store()
-      .rebase(other, 500, i64::MAX, anydb_base::TimeoutBudget::empty())
+      .rebase(other, 500, i64::MAX, TimeoutBudget::empty())
       .await?;
     assert_eq!(moved, 500);
     cache.rebase(other, AutoIdKind::Int8, 100, 0).await?;
@@ -498,10 +498,7 @@ fn rebase_after_a_durable_reset_does_not_spin_refills() -> TestResult {
     assert_eq!(cache.store().fetch_cnt(), 1);
     // Another node resets the durable watermark; the cached cursor must follow
     // the durable value instead of issuing one refill per cached step.
-    cache
-      .store()
-      .remove(hot, anydb_base::TimeoutBudget::empty())
-      .await?;
+    cache.store().remove(hot, TimeoutBudget::empty()).await?;
     cache.rebase(hot, AutoIdKind::Int8, 0, 0).await?;
     assert_eq!(cache.alloc_one(hot, AutoIdKind::Int8, 0).await?, 1);
     assert_eq!(cache.store().fetch_cnt(), 2);
