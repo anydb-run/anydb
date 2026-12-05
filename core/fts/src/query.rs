@@ -22,17 +22,17 @@ pub struct WeightMask(u8);
 
 impl WeightMask {
   /// Matches no weight.
-  pub const NONE: Self = Self(0);
+  pub(crate) const NONE: Self = Self(0);
   /// Matches weight `'A'`.
   pub const A: Self = Self(0b1000);
   /// Matches weight `'B'`.
-  pub const B: Self = Self(0b0100);
+  pub(crate) const B: Self = Self(0b0100);
   /// Matches weight `'C'`.
-  pub const C: Self = Self(0b0010);
+  pub(crate) const C: Self = Self(0b0010);
   /// Matches weight `'D'`.
-  pub const D: Self = Self(0b0001);
+  pub(crate) const D: Self = Self(0b0001);
   /// Matches every weight.
-  pub const ALL: Self = Self(0b1111);
+  pub(crate) const ALL: Self = Self(0b1111);
 
   /// Builds a one-letter mask, normalizing case and falling back to `'D'`.
   #[inline]
@@ -139,7 +139,7 @@ impl TsQuery {
   }
 
   /// Combines operands with `OR`, flattening and collapsing trivial shapes.
-  pub fn or_li(mut item_li: Vec<Self>) -> Self {
+  pub(crate) fn or_li(mut item_li: Vec<Self>) -> Self {
     let mut out = Vec::with_capacity(item_li.len());
     for item in item_li.drain(..) {
       match item {
