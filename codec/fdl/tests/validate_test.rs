@@ -317,6 +317,23 @@ fn reserved_type_id_and_declaration_name_are_rejected() {
 }
 
 #[test]
+fn result_variant_declaration_names_are_rejected() {
+  for (src, expected) in [
+    ("message Ok {\n  int32 x = 1;\n}\n", "Ok"),
+    ("message Err {\n  int32 x = 1;\n}\n", "Err"),
+    ("enum Ok {\n  A = 0;\n}\n", "Ok"),
+    ("enum Err {\n  A = 0;\n}\n", "Err"),
+    ("union Ok {\n  int32 x = 1;\n}\n", "Ok"),
+    ("union Err {\n  int32 x = 1;\n}\n", "Err"),
+  ] {
+    assert!(matches!(
+      error(src).kind(),
+      ErrorKind::ReservedRustName { name } if name == expected
+    ));
+  }
+}
+
+#[test]
 fn primitive_type_name_cannot_shadow_a_module() {
   for (src, expected) in [
     (

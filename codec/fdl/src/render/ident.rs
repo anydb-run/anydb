@@ -13,11 +13,12 @@ static KEYWORD_SET: Set<&'static str> = phf_set! {
 };
 
 /// Declaration names reserved by the generated module preamble: user types
-/// would shadow the imports and prelude types the generated code relies on.
+/// would shadow the imports, prelude types, and `Result` variants the
+/// generated code relies on.
 static RESERVED_DECL_SET: Set<&'static str> = phf_set! {
   "FdlBytes", "ForyDeclKind", "ForyFieldMeta", "ForySchemaMeta", "DecodeContext",
-  "EncodeContext", "ForyDecode", "ForyEncode", "ForyTypeDef", "Result", "TypeDef",
-  "FieldDef", "ForyType", "Error", "Uuid", "Timestamp", "SqlDecimal", "Value",
+  "EncodeContext", "ForyDecode", "ForyEncode", "ForyTypeDef", "Result", "Ok", "Err",
+  "TypeDef", "FieldDef", "ForyType", "Error", "Uuid", "Timestamp", "SqlDecimal", "Value",
   "BTreeMap", "Option", "Vec", "Box", "String",
 };
 
