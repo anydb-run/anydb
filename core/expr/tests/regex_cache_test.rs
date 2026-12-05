@@ -33,7 +33,7 @@ fn regex_flag_mask_stays_within_cache_cap() -> Result<()> {
 }
 
 #[test]
-fn combined_flags_replace_globally_and_reject_unknown_flag() -> Result<()> {
+fn combined_flag_replace_globally_and_reject_unknown_flag() -> Result<()> {
   let node_li = [
     ExprNode::Text("aAaA"),
     ExprNode::Text("a"),
