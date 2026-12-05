@@ -50,10 +50,10 @@ pub mod sql;
 pub mod tier2;
 
 pub use anydb_plugin as plugin;
-pub use anydb_plugin::{
-  AvailableExtension, InstalledExtension, PgPlugin, PluginCallCtx, PluginFuncDef, PluginGucDef,
-  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginRegistry, PluginSet, PluginSqlHost,
-  PluginSqlResult, PluginSqlRow, PluginTypeDef, PluginVolatility,
+pub use anydb_plugin_spi::{
+  AvailableExtension, InstalledExtension, PgPlugin, PluginFuncDef, PluginGucDef, PluginHost,
+  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginRegistry, PluginSet, PluginSqlResult,
+  PluginSqlRow, PluginTypeDef, PluginVolatility,
 };
 #[cfg(feature = "pg")]
 pub use auth::{

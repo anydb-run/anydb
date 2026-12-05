@@ -7,7 +7,7 @@ use std::{cell::Cell, process::ExitCode, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_srv::{
-  PgPlugin, PluginCallCtx, PluginFuncDef, PluginManifest, PluginResult, PluginVolatility, ServerApp,
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginResult, PluginVolatility, ServerApp,
 };
 
 /// Stateless extension auto-installed on every worker core.
@@ -29,9 +29,9 @@ impl PgPlugin for HelloPlugin {
   }
 }
 
-fn greet(args: &[OwnedDatum], _ctx: &mut dyn PluginCallCtx) -> PluginResult<OwnedDatum> {
-  let who = match args.first() {
-    Some(OwnedDatum::Text(s)) => s.as_str(),
+fn greet(arg_li: &[OwnedDatum], _ctx: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+  let who = match arg_li.first() {
+    Some(OwnedDatum::Text(text)) => text.as_str(),
     _ => "world",
   };
   Ok(OwnedDatum::Text(format!("hello, {who}!").into()))

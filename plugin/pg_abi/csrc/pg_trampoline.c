@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uintptr_t (*pg_v1_fn)(void *fcinfo);
@@ -56,11 +57,38 @@ uintptr_t anydb_abi_call_v1(pg_v1_fn fn, void *fcinfo, int *jumped) {
   return 0;
 }
 
+/*
+ * Runs an optional extension initializer/destructor inside a sigsetjmp frame.  Returning the
+ * error to Rust lets the loader reclaim the library instead of falling through errfinish() into
+ * pg_unreachable() when no jump target exists.
+ */
+int anydb_abi_call_init(void (*fn)(void)) {
+  sigjmp_buf local_jmp;
+  sigjmp_buf *prev_tls = anydb_tls_jmp_stack;
+  sigjmp_buf *prev_global = PG_exception_stack;
+  anydb_tls_jmp_stack = &local_jmp;
+  PG_exception_stack = &local_jmp;
+  if (sigsetjmp(local_jmp, 0) == 0) {
+    fn();
+    anydb_tls_jmp_stack = prev_tls;
+    PG_exception_stack = prev_global;
+    return 0;
+  }
+  anydb_tls_jmp_stack = prev_tls;
+  PG_exception_stack = prev_global;
+  return 1;
+}
+
 void anydb_abi_longjmp(void) {
   sigjmp_buf *target = anydb_tls_jmp_stack != NULL ? anydb_tls_jmp_stack : PG_exception_stack;
   if (target != NULL) {
     siglongjmp(*target, 1);
   }
+  /*
+   * PostgreSQL's errfinish() is declared noreturn, so returning would run off the end of the
+   * caller.  Abort loudly instead of corrupting the process with undefined control flow.
+   */
+  abort();
 }
 
 void *anydb_abi_get_current_mcxt(void) { return CurrentMemoryContext; }
@@ -73,16 +101,49 @@ void anydb_abi_set_spi_state(uint64_t processed, void *tuptable, int result) {
   SPI_result = result;
 }
 
+/* Formats into `buf` and returns vsnprintf's untruncated length (C99 semantics). */
 static int format_va(char *buf, size_t cap, const char *fmt, va_list ap) {
-  int n = vsnprintf(buf, cap, fmt, ap);
+  va_list copy;
+  va_copy(copy, ap);
+  int n = vsnprintf(buf, cap, fmt, copy);
+  va_end(copy);
   if (n < 0) {
-    buf[0] = '\0';
+    if (cap > 0 && buf != NULL) {
+      buf[0] = '\0';
+    }
     return 0;
   }
-  if ((size_t)n >= cap) {
-    return (int)(cap - 1);
-  }
   return n;
+}
+
+/* Formats into a freshly palloc'd buffer large enough for the untruncated result. */
+static char *format_alloc(const char *fmt, va_list ap) {
+  char stack_buf[4096];
+  va_list copy;
+  va_copy(copy, ap);
+  int n = vsnprintf(stack_buf, sizeof(stack_buf), fmt, copy);
+  va_end(copy);
+  if (n < 0) {
+    return NULL;
+  }
+  if ((size_t)n < sizeof(stack_buf)) {
+    return (char *)anydb_abi_palloc_fmt(stack_buf, n);
+  }
+  char *heap_buf = (char *)malloc((size_t)n + 1);
+  if (heap_buf == NULL) {
+    return NULL;
+  }
+  va_list copy2;
+  va_copy(copy2, ap);
+  int m = vsnprintf(heap_buf, (size_t)n + 1, fmt, copy2);
+  va_end(copy2);
+  if (m < 0) {
+    free(heap_buf);
+    return NULL;
+  }
+  char *out = (char *)anydb_abi_palloc_fmt(heap_buf, m);
+  free(heap_buf);
+  return out;
 }
 
 int errmsg(const char *fmt, ...) {
@@ -131,21 +192,21 @@ void elog_finish(int elevel, const char *fmt, ...) {
 }
 
 void appendStringInfo(void *str, const char *fmt, ...) {
-  char buf[4096];
   va_list ap;
   va_start(ap, fmt);
-  int n = format_va(buf, sizeof(buf), fmt, ap);
+  char *buf = format_alloc(fmt, ap);
   va_end(ap);
-  anydb_abi_strinfo_append(str, buf, n);
+  if (buf != NULL) {
+    anydb_abi_strinfo_append(str, buf, (int)strlen(buf));
+  }
 }
 
 char *psprintf(const char *fmt, ...) {
-  char buf[4096];
   va_list ap;
   va_start(ap, fmt);
-  int n = format_va(buf, sizeof(buf), fmt, ap);
+  char *buf = format_alloc(fmt, ap);
   va_end(ap);
-  return (char *)anydb_abi_palloc_fmt(buf, n);
+  return buf;
 }
 
 int pg_sprintf(char *buf, const char *fmt, ...) {
@@ -166,13 +227,24 @@ int pg_snprintf(char *buf, size_t size, const char *fmt, ...) {
 
 typedef struct {
   uintptr_t *elems;
-  bool *nulls;
   int nelems;
   uint32_t elmtype;
   int16_t elmlen;
   bool elmbyval;
   uint8_t elmalign;
 } ConstructArrayReq;
+
+typedef struct {
+  uintptr_t *elems;
+  bool *nulls;
+  int ndims;
+  int *dims;
+  int *lbs;
+  uint32_t elmtype;
+  int16_t elmlen;
+  bool elmbyval;
+  uint8_t elmalign;
+} ConstructMdArrayReq;
 
 typedef struct {
   void *array;
@@ -194,20 +266,33 @@ typedef struct {
   double real_boot;
   const char *str_boot;
   bool bool_boot;
+  int64_t int_min;
+  int64_t int_max;
+  double real_min;
+  double real_max;
 } DefineCustomGucReq;
 
 extern void *anydb_abi_construct_array(const ConstructArrayReq *req);
+extern void *anydb_abi_construct_md_array(const ConstructMdArrayReq *req);
 extern void anydb_abi_deconstruct_array(const DeconstructArrayReq *req);
 extern uintptr_t anydb_abi_direct_call_n(pg_v1_fn fn, uint32_t collation, const uintptr_t *args, size_t nargs);
 extern uintptr_t anydb_abi_flinfo_call_n(void *flinfo, uint32_t collation, const uintptr_t *args, size_t nargs);
 extern void anydb_abi_define_custom_guc(const DefineCustomGucReq *req);
 
 void *construct_array(
-  uintptr_t *elems, bool *nulls, int nelems, uint32_t elmtype,
+  uintptr_t *elems, int nelems, uint32_t elmtype,
   int16_t elmlen, bool elmbyval, uint8_t elmalign
 ) {
-  ConstructArrayReq req = { elems, nulls, nelems, elmtype, elmlen, elmbyval, elmalign };
+  ConstructArrayReq req = { elems, nelems, elmtype, elmlen, elmbyval, elmalign };
   return anydb_abi_construct_array(&req);
+}
+
+void *construct_md_array(
+  uintptr_t *elems, bool *nulls, int ndims, int *dims, int *lbs,
+  uint32_t elmtype, int16_t elmlen, bool elmbyval, uint8_t elmalign
+) {
+  ConstructMdArrayReq req = { elems, nulls, ndims, dims, lbs, elmtype, elmlen, elmbyval, elmalign };
+  return anydb_abi_construct_md_array(&req);
 }
 
 void deconstruct_array(
@@ -255,9 +340,12 @@ void DefineCustomIntVariable(
   int *valueAddr, int bootValue, int minValue, int maxValue,
   int context, int flags, void *check_hook, void *assign_hook, void *show_hook
 ) {
-  (void)long_desc; (void)minValue; (void)maxValue; (void)context; (void)flags;
+  (void)long_desc; (void)context; (void)flags;
   (void)check_hook; (void)assign_hook; (void)show_hook;
-  DefineCustomGucReq req = { 0, name, short_desc, valueAddr, (int64_t)bootValue, 0.0, NULL, false };
+  DefineCustomGucReq req = {
+    0, name, short_desc, valueAddr, (int64_t)bootValue, 0.0, NULL, false,
+    (int64_t)minValue, (int64_t)maxValue, 0.0, 0.0
+  };
   anydb_abi_define_custom_guc(&req);
 }
 
@@ -266,9 +354,12 @@ void DefineCustomRealVariable(
   double *valueAddr, double bootValue, double minValue, double maxValue,
   int context, int flags, void *check_hook, void *assign_hook, void *show_hook
 ) {
-  (void)long_desc; (void)minValue; (void)maxValue; (void)context; (void)flags;
+  (void)long_desc; (void)context; (void)flags;
   (void)check_hook; (void)assign_hook; (void)show_hook;
-  DefineCustomGucReq req = { 1, name, short_desc, valueAddr, 0, bootValue, NULL, false };
+  DefineCustomGucReq req = {
+    1, name, short_desc, valueAddr, 0, bootValue, NULL, false,
+    0, 0, minValue, maxValue
+  };
   anydb_abi_define_custom_guc(&req);
 }
 
@@ -279,7 +370,10 @@ void DefineCustomBoolVariable(
 ) {
   (void)long_desc; (void)context; (void)flags;
   (void)check_hook; (void)assign_hook; (void)show_hook;
-  DefineCustomGucReq req = { 2, name, short_desc, valueAddr, 0, 0.0, NULL, bootValue };
+  DefineCustomGucReq req = {
+    2, name, short_desc, valueAddr, 0, 0.0, NULL, bootValue,
+    0, 0, 0.0, 0.0
+  };
   anydb_abi_define_custom_guc(&req);
 }
 
@@ -290,7 +384,10 @@ void DefineCustomStringVariable(
 ) {
   (void)long_desc; (void)context; (void)flags;
   (void)check_hook; (void)assign_hook; (void)show_hook;
-  DefineCustomGucReq req = { 3, name, short_desc, valueAddr, 0, 0.0, bootValue, false };
+  DefineCustomGucReq req = {
+    3, name, short_desc, valueAddr, 0, 0.0, bootValue, false,
+    0, 0, 0.0, 0.0
+  };
   anydb_abi_define_custom_guc(&req);
 }
 
@@ -301,7 +398,10 @@ void DefineCustomEnumVariable(
 ) {
   (void)long_desc; (void)options; (void)context; (void)flags;
   (void)check_hook; (void)assign_hook; (void)show_hook;
-  DefineCustomGucReq req = { 4, name, short_desc, valueAddr, (int64_t)bootValue, 0.0, NULL, false };
+  DefineCustomGucReq req = {
+    4, name, short_desc, valueAddr, (int64_t)bootValue, 0.0, NULL, false,
+    0, 0, 0.0, 0.0
+  };
   anydb_abi_define_custom_guc(&req);
 }
 
@@ -330,12 +430,18 @@ bool process_shared_preload_libraries_in_progress = false;
 bool timing_tsc_enabled = false;
 double ticks_per_ns_scaled = 1.0;
 uint64_t max_ticks_no_overflow = 0x7fffffffffffffffULL;
-unsigned char pgBufferUsage[1024];
-unsigned char pgWalUsage[512];
+_Alignas(8) unsigned char pgBufferUsage[1024];
+_Alignas(8) unsigned char pgWalUsage[512];
 
 FILE *AllocateFile(const char *name, const char *mode) { return fopen(name, mode); }
 int FreeFile(FILE *file) { return file != NULL ? fclose(file) : 0; }
-int OpenTransientFile(const char *name, int flags) { return open(name, flags); }
+int OpenTransientFile(const char *name, int flags) {
+  /* PostgreSQL passes an open(2) mode only when O_CREAT is set. */
+  if ((flags & O_CREAT) != 0) {
+    return open(name, flags, 0600);
+  }
+  return open(name, flags);
+}
 int CloseTransientFile(int fd) { return close(fd); }
 int durable_rename(const char *oldfile, const char *newfile, int elevel) {
   (void) elevel;
@@ -350,14 +456,21 @@ const char *CleanQuerytext(const char *query, int *location, int *len) {
   return query;
 }
 
-void *ComputeConstantLengths(const void *jstate, const void *query) {
+/* LocationLen *ComputeConstantLengths(const JumbleState *, const char *, int query_loc) */
+void *ComputeConstantLengths(const void *jstate, const char *query, int query_loc) {
   (void) jstate;
   (void) query;
+  (void) query_loc;
   return NULL;
 }
 
 void EnableQueryId(void) {}
-int errcode_for_file_access(void) { return 0; }
+int errcode_for_file_access(void) {
+  /* ERRCODE_DISK_FULL-adjacent generic I/O failure: SQLSTATE 58030. */
+  return (('5' - '0') & 0x3F) | (((('8' - '0') & 0x3F)) << 6) |
+         (((('0' - '0') & 0x3F)) << 12) | (((('3' - '0') & 0x3F)) << 18) |
+         (((('0' - '0') & 0x3F)) << 24);
+}
 
 int64_t GetCurrentTimestamp(void) {
   struct timespec ts;
@@ -448,29 +561,39 @@ int s_lock(volatile char *lock, const char *file, int line, const char *func) {
   return 0;
 }
 
-uintptr_t standard_ExecutorStart(void *fcinfo) { (void) fcinfo; return 0; }
-uintptr_t standard_ExecutorRun(void *fcinfo) { (void) fcinfo; return 0; }
-uintptr_t standard_ExecutorFinish(void *fcinfo) { (void) fcinfo; return 0; }
-uintptr_t standard_ExecutorEnd(void *fcinfo) { (void) fcinfo; return 0; }
+/* PG 19 executor entry points take (QueryDesc *, ...) rather than a FunctionCallInfo. */
+void standard_ExecutorStart(void *query_desc, int eflags) {
+  (void) query_desc;
+  (void) eflags;
+}
+void standard_ExecutorRun(void *query_desc, int direction, uint64_t count) {
+  (void) query_desc;
+  (void) direction;
+  (void) count;
+}
+void standard_ExecutorFinish(void *query_desc) { (void) query_desc; }
+void standard_ExecutorEnd(void *query_desc) { (void) query_desc; }
 
 void *standard_planner(void *parse, const char *query_string, int cursor_options,
-                       void *bound_params) {
+                       void *bound_params, void *es) {
   (void) parse;
   (void) query_string;
   (void) cursor_options;
   (void) bound_params;
+  (void) es;
   return NULL;
 }
 
-void standard_ProcessUtility(void *pstmt, const char *query_string, bool read_only,
-                             int stmt_location, const char *query_env,
-                             void *params, void *qc) {
+void standard_ProcessUtility(void *pstmt, const char *query_string, bool read_only_tree,
+                             int context, void *params, void *query_env,
+                             void *dest, void *qc) {
   (void) pstmt;
   (void) query_string;
-  (void) read_only;
-  (void) stmt_location;
-  (void) query_env;
+  (void) read_only_tree;
+  (void) context;
   (void) params;
+  (void) query_env;
+  (void) dest;
   (void) qc;
 }
 

@@ -14,3 +14,4 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_plugin_spi.workspace = true
+anydb_tuple.workspace = true

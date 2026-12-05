@@ -24,6 +24,15 @@ pub const INDEX_MAX_KEYS: c_int = 32;
 /// PostgreSQL `NAMEDATALEN`.
 pub const NAMEDATALEN: c_int = 64;
 
+/// PostgreSQL `MAXIMUM_ALIGNOF` on 64-bit platforms.
+pub const MAXIMUM_ALIGNOF: usize = 8;
+
+/// PostgreSQL `MAXALIGN` rounding.
+#[inline]
+pub const fn maxalign(len: usize) -> usize {
+  (len + MAXIMUM_ALIGNOF - 1) & !(MAXIMUM_ALIGNOF - 1)
+}
+
 /// PostgreSQL C V1 function entry point signature (`PGFunction`).
 pub type PgV1Fn = unsafe extern "C" fn(*mut FunctionCallInfoBaseData) -> PgDatum;
 
@@ -35,6 +44,16 @@ pub type PgFinfoFn = unsafe extern "C" fn() -> *const PgFinfoRecord;
 
 /// PostgreSQL module initializer / destructor signature (`_PG_init`, `_PG_fini`).
 pub type PgInitFn = unsafe extern "C" fn();
+
+/// Mirrors PostgreSQL `ItemPointerData` (`storage/itemptr.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ItemPointerData {
+  /// Block identifier (`BlockIdData`, four bytes).
+  pub ip_blkid: [u8; 4],
+  /// Offset within the block.
+  pub ip_posid: u16,
+}
 
 /// Mirrors PostgreSQL `NullableDatum` (`fmgr.h`).
 #[repr(C)]
@@ -104,7 +123,10 @@ pub struct FunctionCallInfoBaseData {
   pub nargs: i16,
 }
 
-/// Full stack/heap frame containing `FunctionCallInfoBaseData` followed seamlessly by `args[FUNC_MAX_ARGS]`.
+/// Full stack frame containing `FunctionCallInfoBaseData` followed seamlessly by `args[FUNC_MAX_ARGS]`.
+///
+/// The frame is intentionally a plain `Copy`-like POD aggregate with no `Drop` implementation, so a
+/// C `siglongjmp` cannot skip Rust destructors while the callee unwinds.
 #[repr(C)]
 pub struct CallInfoFrame {
   /// PostgreSQL `FunctionCallInfoBaseData` header.
@@ -115,14 +137,20 @@ pub struct CallInfoFrame {
 
 impl CallInfoFrame {
   /// Initializes a zeroed call frame bound to `flinfo` with `nargs` arguments.
-  pub fn new(flinfo: &mut FmgrInfo, nargs: usize, collation: PgOid) -> Box<Self> {
+  ///
+  /// Returns `None` when `nargs` exceeds `FUNC_MAX_ARGS`, so callers never hand a C callee an
+  /// argument count larger than the embedded array.
+  pub fn new(flinfo: &mut FmgrInfo, nargs: usize, collation: PgOid) -> Option<Self> {
+    if nargs > FUNC_MAX_ARGS {
+      return None;
+    }
     // SAFETY: All-zero representation is valid for FunctionCallInfoBaseData + NullableDatum array.
-    let mut frame: Box<Self> = Box::new(unsafe { zeroed() });
+    let mut frame: Self = unsafe { zeroed() };
     frame.base.flinfo = from_mut(flinfo);
     frame.base.fncollation = collation;
     frame.base.isnull = false;
     frame.base.nargs = i16::try_from(nargs).unwrap_or(i16::MAX);
-    frame
+    Some(frame)
   }
 
   /// Pointer handed as `FunctionCallInfo` to V1 C functions.

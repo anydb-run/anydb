@@ -14,10 +14,10 @@ workspace = true
 [features]
 default = ["citext", "unaccent", "fuzzystrmatch"]
 citext = []
-unaccent = ["dep:unicode-normalization"]
+unaccent = []
 fuzzystrmatch = []
 
 [dependencies]
 anydb_base.workspace = true
 anydb_plugin_spi.workspace = true
-unicode-normalization = { version = "0.1.26", optional = true }
+ihash = "0.2.5"

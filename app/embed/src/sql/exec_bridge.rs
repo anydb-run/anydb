@@ -281,7 +281,7 @@ fn sql_outcome_to_plugin(outcome: SqlOutcome, max_rows: u64) -> PluginSqlResult 
     .take(limit)
     .map(|value_li| PluginSqlRow { value_li })
     .collect();
-  let affected_rows = outcome
+  let affected_row_cnt = outcome
     .tag
     .split_whitespace()
     .last()
@@ -291,7 +291,7 @@ fn sql_outcome_to_plugin(outcome: SqlOutcome, max_rows: u64) -> PluginSqlResult 
     col_name_li,
     col_ty_li,
     row_li,
-    affected_rows,
+    affected_row_cnt,
   }
 }
 
@@ -732,7 +732,7 @@ fn build_snapshot_source(
       arg_name_li: Vec::new(),
       rettype: func.ret_ty.oid().0,
       kind: 'f',
-      retset: func.returns_set,
+      retset: func.returns_set(),
       volatile,
       strict: func.strict,
       lang: 13,
@@ -823,7 +823,7 @@ fn run_sql_udf_body(
   body: &str,
   arg_li: &[OwnedDatum],
   pl_host_cell: Option<&Rc<RefCell<PlSessionHost>>>,
-  ctx: &mut dyn anydb_plugin_spi::PluginCallCtx,
+  ctx: &mut dyn anydb_plugin_spi::PluginHost,
 ) -> anydb_plugin_spi::Result<Vec<Vec<OwnedDatum>>> {
   if let Some(cell) = pl_host_cell {
     let mut host = cell.borrow_mut();

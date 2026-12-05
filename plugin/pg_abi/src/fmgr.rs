@@ -1,19 +1,23 @@
 //! PostgreSQL `fmgr` call trampoline (`sigsetjmp` protected V1 execution + `DirectFunctionCall*Coll`).
 
 use core::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   ffi::{c_int, c_void},
-  ptr::{from_mut, null_mut},
+  ptr::null_mut,
   slice,
 };
+use std::path::{Path, PathBuf};
 
 use anydb_base::{OwnedDatum, SqlType};
+use anydb_pg_err::SQLSTATE_UNDEFINED_FUNCTION;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  abi_types::{CallInfoFrame, FmgrInfo, FunctionCallInfoBaseData, PgDatum, PgOid, PgV1Fn},
+  abi_type::{
+    CallInfoFrame, FUNC_MAX_ARGS, FmgrInfo, FunctionCallInfoBaseData, PgDatum, PgOid, PgV1Fn,
+  },
   error::{AbiError, Result},
-  error_shim::{reset_pending_error, take_pending_error},
+  error_shim::{raise_pg_error, reset_pending_error, take_pending_error},
   memctx::CallArenaGuard,
   varlena::{owned_to_pg_datum, pg_datum_to_owned},
 };
@@ -31,11 +35,52 @@ pub const DEFAULT_COLLATION_OID: PgOid = 100;
 
 thread_local! {
   static OID_FN_MAP: RefCell<HashMap<PgOid, PgV1Fn>> = RefCell::new(HashMap::new());
+
+  /// OID -> owning library path, so entries can be evicted before the module is pinned away.
+  static OID_LIB_MAP: RefCell<HashMap<PgOid, PathBuf>> = RefCell::new(HashMap::new());
+  /// Process-thread-wide synthetic OID counter shared by every `PgAbiHost` on this core.
+  static NEXT_FN_OID: Cell<PgOid> = const { Cell::new(50_000) };
 }
 
-/// Registers a resolved V1 C function by synthetic OID so `OidFunctionCall*Coll` can invoke it.
-pub fn register_oid_v1_fn(oid: PgOid, func: PgV1Fn) {
+/// Allocates the next synthetic function OID from the thread-local counter.
+///
+/// Keeping it here instead of per-`PgAbiHost` prevents two hosts on the same core from handing
+/// out colliding OIDs that overwrite each other's `OID_FN_MAP` entry.
+pub fn alloc_fn_oid() -> PgOid {
+  NEXT_FN_OID.with(|cell| {
+    let oid = cell.get();
+    cell.set(oid.saturating_add(1));
+    oid
+  })
+}
+
+/// Registers a resolved V1 function together with its owning library path.
+pub fn register_oid_v1_fn_for_lib(oid: PgOid, func: PgV1Fn, lib_path: &Path) {
   OID_FN_MAP.with(|m| m.borrow_mut().insert(oid, func));
+  OID_LIB_MAP.with(|m| m.borrow_mut().insert(oid, lib_path.to_path_buf()));
+}
+
+/// Evicts every synthetic OID registered by `lib_path` before its code pages can disappear.
+pub fn deregister_library_fns(lib_path: &Path) {
+  let keys: Vec<PgOid> = OID_LIB_MAP.with(|m| {
+    m.borrow()
+      .iter()
+      .filter(|(_, path)| path.as_path() == lib_path)
+      .map(|(oid, _)| *oid)
+      .collect()
+  });
+  OID_LIB_MAP.with(|m| {
+    let mut map = m.borrow_mut();
+    for oid in &keys {
+      map.remove(oid);
+    }
+  });
+  OID_FN_MAP.with(|m| {
+    let mut map = m.borrow_mut();
+    for oid in keys {
+      map.remove(&oid);
+    }
+  });
 }
 
 /// Invokes a PostgreSQL V1 scalar C function inside a protected `sigsetjmp` frame and call `MemoryContext`.
@@ -60,7 +105,11 @@ pub fn invoke_v1_scalar(
     fn_retset: false,
     ..FmgrInfo::default()
   };
-  let mut frame = CallInfoFrame::new(&mut flinfo, arg_li.len(), DEFAULT_COLLATION_OID);
+  let Some(mut frame) = CallInfoFrame::new(&mut flinfo, arg_li.len(), DEFAULT_COLLATION_OID) else {
+    return Err(AbiError::UnsupportedType(format!(
+      "function call exceeds FUNC_MAX_ARGS ({FUNC_MAX_ARGS})"
+    )));
+  };
   for (idx, val) in arg_li.iter().enumerate() {
     let expected = arg_ty_li.get(idx).copied().unwrap_or(SqlType::Text);
     let (raw, isnull) = owned_to_pg_datum(val, expected)?;
@@ -77,20 +126,6 @@ pub fn invoke_v1_scalar(
   unsafe { pg_datum_to_owned(raw_res, frame.base.isnull, ret_ty) }
 }
 
-/// Lowers an ABI call directly through `fcinfo` using `sigsetjmp` protection for internal shims.
-///
-/// # Safety
-/// `func` and `fcinfo` must point to valid V1 C function state.
-pub unsafe fn call_v1_raw(func: PgV1Fn, fcinfo: *mut FunctionCallInfoBaseData) -> Result<PgDatum> {
-  let mut jumped: c_int = 0;
-  // SAFETY: Protected C trampoline call.
-  let res = unsafe { anydb_abi_call_v1(func, fcinfo, &raw mut jumped) };
-  if jumped != 0 {
-    return Err(take_pending_error());
-  }
-  Ok(res)
-}
-
 /// Helper invoked by `DirectFunctionCall*Coll`.
 ///
 /// # Safety
@@ -102,13 +137,21 @@ unsafe fn direct_call_coll(func: PgV1Fn, collation: PgOid, arg_li: &[PgDatum]) -
     fn_strict: true,
     ..FmgrInfo::default()
   };
-  let mut frame = CallInfoFrame::new(&mut flinfo, arg_li.len(), collation);
+  // The frame is a plain POD stack value: no `Drop` runs if the callee `siglongjmp`s.
+  let Some(mut frame) = CallInfoFrame::new(&mut flinfo, arg_li.len(), collation) else {
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_pg_error("XX000", "DirectFunctionCall argument overflow") };
+  };
   for (i, &val) in arg_li.iter().enumerate() {
     frame.set_arg(i, val, false);
   }
   // SAFETY: Calls target PG C function inside existing `sigsetjmp` exception frame.
   let res = unsafe { func(frame.as_fcinfo_ptr()) };
-  if frame.base.isnull { 0 } else { res }
+  if frame.base.isnull {
+    // SAFETY: PostgreSQL callers dereference the result; surface NULL as an ERROR.
+    unsafe { raise_pg_error("XX000", "function returned NULL result") };
+  }
+  res
 }
 
 /// Exported PostgreSQL `FunctionCallInvoke`.
@@ -124,12 +167,17 @@ pub unsafe extern "C" fn function_call_invoke(fcinfo: *mut FunctionCallInfoBaseD
   unsafe {
     let flinfo = (*fcinfo).flinfo;
     if flinfo.is_null() {
-      return 0;
+      raise_pg_error(
+        SQLSTATE_UNDEFINED_FUNCTION,
+        "FunctionCallInvoke without FmgrInfo",
+      );
     }
-    if let Some(func) = (*flinfo).fn_addr {
-      func(fcinfo)
-    } else {
-      0
+    match (*flinfo).fn_addr {
+      Some(func) => func(fcinfo),
+      None => raise_pg_error(
+        SQLSTATE_UNDEFINED_FUNCTION,
+        "FmgrInfo has no function address",
+      ),
     }
   }
 }
@@ -143,10 +191,13 @@ pub unsafe extern "C" fn fmgr_info(function_id: PgOid, finfo: *mut FmgrInfo) {
   if finfo.is_null() {
     return;
   }
-  let addr = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied());
+  let Some(addr) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
+  };
   // SAFETY: Initializes fields of caller-provided `FmgrInfo`.
   unsafe {
-    (*finfo).fn_addr = addr;
+    (*finfo).fn_addr = Some(addr);
     (*finfo).fn_oid = function_id;
     (*finfo).fn_nargs = 0;
     (*finfo).fn_strict = true;
@@ -295,21 +346,30 @@ pub(crate) unsafe fn call_flinfo_coll(
   arg_li: &[PgDatum],
 ) -> PgDatum {
   if flinfo.is_null() {
-    return 0;
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "null FmgrInfo") };
   }
-  // SAFETY: Copies caller's `FmgrInfo` handle or calls directly with updated frame.
+  // SAFETY: Copies caller's `FmgrInfo` handle or calls directly with a POD stack frame.
   unsafe {
     let Some(func) = (*flinfo).fn_addr else {
-      return 0;
+      raise_pg_error(
+        SQLSTATE_UNDEFINED_FUNCTION,
+        "FmgrInfo has no function address",
+      );
     };
     let mut local_finfo = *flinfo;
-    let mut frame = CallInfoFrame::new(&mut local_finfo, arg_li.len(), collation);
-    let _ = from_mut(&mut local_finfo);
+    let Some(mut frame) = CallInfoFrame::new(&mut local_finfo, arg_li.len(), collation) else {
+      raise_pg_error("XX000", "FunctionCall argument overflow");
+    };
     frame.base.flinfo = flinfo;
     for (i, &val) in arg_li.iter().enumerate() {
       frame.set_arg(i, val, false);
     }
-    func(frame.as_fcinfo_ptr())
+    let res = func(frame.as_fcinfo_ptr());
+    if frame.base.isnull {
+      raise_pg_error("XX000", "function returned NULL result");
+    }
+    res
   }
 }
 
@@ -375,10 +435,6 @@ pub unsafe extern "C" fn function_call_4_coll(
   unsafe { call_flinfo_coll(flinfo, collation, &[arg1, arg2, arg3, arg4]) }
 }
 
-/// Placeholder removed — `FunctionCall5Coll` and `FunctionCall6Coll` route via C trampoline.
-#[doc(hidden)]
-pub const FN_CALL_TRAMPOLINE: bool = true;
-
 /// Exported PostgreSQL `OidFunctionCall1Coll`.
 ///
 /// # Safety
@@ -389,12 +445,12 @@ pub unsafe extern "C" fn oid_function_call_1_coll(
   collation: PgOid,
   arg1: PgDatum,
 ) -> PgDatum {
-  if let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) {
-    // SAFETY: Registered V1 function takes 1 datum.
-    unsafe { direct_call_coll(func, collation, &[arg1]) }
-  } else {
-    0
-  }
+  let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
+  };
+  // SAFETY: Registered V1 function takes 1 datum.
+  unsafe { direct_call_coll(func, collation, &[arg1]) }
 }
 
 /// Exported PostgreSQL `OidFunctionCall2Coll`.
@@ -408,12 +464,12 @@ pub unsafe extern "C" fn oid_function_call_2_coll(
   arg1: PgDatum,
   arg2: PgDatum,
 ) -> PgDatum {
-  if let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) {
-    // SAFETY: Registered V1 function takes 2 datums.
-    unsafe { direct_call_coll(func, collation, &[arg1, arg2]) }
-  } else {
-    0
-  }
+  let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
+  };
+  // SAFETY: Registered V1 function takes 2 datums.
+  unsafe { direct_call_coll(func, collation, &[arg1, arg2]) }
 }
 
 /// Exported PostgreSQL `get_fn_expr_argtype`.
@@ -432,9 +488,4 @@ pub unsafe extern "C" fn get_fn_expr_argtype(_flinfo: *mut FmgrInfo, _argnum: c_
 #[unsafe(export_name = "get_fn_expr_rettype")]
 pub unsafe extern "C" fn get_fn_expr_rettype(_flinfo: *mut FmgrInfo) -> PgOid {
   0
-}
-
-/// Helper converting ABI `PgError` back when needed without unused import warning.
-pub const fn abi_err_helper_present() -> Option<AbiError> {
-  None
 }

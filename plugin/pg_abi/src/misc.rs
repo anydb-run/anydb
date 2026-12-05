@@ -9,19 +9,14 @@ use core::{
   slice,
 };
 
+use anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
+
 use crate::{
+  array::PgArrayHeader,
+  error_shim::{raise_error, raise_now},
   memctx::{palloc, palloc0, repalloc},
   stringinfo::{StringInfoData, append_binary_string_info, init_string_info},
 };
-
-/// Mirrors PostgreSQL `ArrayType` fixed header (`utils/array.h`).
-#[repr(C)]
-struct ArrayHeader {
-  vl_len_: i32,
-  ndim: i32,
-  dataoffset: i32,
-  elemtype: u32,
-}
 
 /// Mirrors the head of PostgreSQL `local_relopts` (`access/reloptions.h`).
 #[repr(C)]
@@ -76,7 +71,7 @@ pub static PG_NUMBER_OF_ONES: [u8; 256] = ones_table();
 #[unsafe(export_name = "palloc_mul")]
 pub unsafe extern "C" fn palloc_mul(s1: usize, s2: usize) -> *mut c_void {
   let Some(total) = s1.checked_mul(s2) else {
-    return null_mut();
+    raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, "palloc size overflow");
   };
   // SAFETY: Delegates to the thread-local `MemoryContext` arena.
   unsafe { palloc(total) }
@@ -89,7 +84,7 @@ pub unsafe extern "C" fn palloc_mul(s1: usize, s2: usize) -> *mut c_void {
 #[unsafe(export_name = "palloc0_mul")]
 pub unsafe extern "C" fn palloc0_mul(s1: usize, s2: usize) -> *mut c_void {
   let Some(total) = s1.checked_mul(s2) else {
-    return null_mut();
+    raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, "palloc0 size overflow");
   };
   // SAFETY: Delegates to the thread-local `MemoryContext` arena.
   unsafe { palloc0(total) }
@@ -102,7 +97,7 @@ pub unsafe extern "C" fn palloc0_mul(s1: usize, s2: usize) -> *mut c_void {
 #[unsafe(export_name = "repalloc_mul")]
 pub unsafe extern "C" fn repalloc_mul(ptr: *mut c_void, s1: usize, s2: usize) -> *mut c_void {
   let Some(total) = s1.checked_mul(s2) else {
-    return null_mut();
+    raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, "repalloc size overflow");
   };
   // SAFETY: Caller guarantees `ptr` is a live allocation from this arena.
   unsafe { repalloc(ptr, total) }
@@ -140,26 +135,25 @@ pub unsafe extern "C" fn array_contains_nulls(array: *const c_void) -> bool {
     return false;
   }
   // SAFETY: Caller guarantees a valid `ArrayType` header.
-  let header = unsafe { read_unaligned(array.cast::<ArrayHeader>()) };
+  let header = unsafe { read_unaligned(array.cast::<PgArrayHeader>()) };
   if header.ndim <= 0 || header.dataoffset == 0 {
     return false;
   }
   // SAFETY: Dimension vector follows the fixed header inside the same allocation.
-  let dims = unsafe { array.cast::<u8>().add(size_of::<ArrayHeader>()) };
+  let dims = unsafe { array.cast::<u8>().add(size_of::<PgArrayHeader>()) };
   // SAFETY: `dims` points at `ndim` readable dimension values.
   let count = unsafe { array_get_n_items(header.ndim, dims) };
   if count <= 0 {
     return false;
   }
+  // The null bitmap starts after `sizeof(ArrayType) + 2 * sizeof(int) * ndim`, not at
+  // `dataoffset` (which points at the payload after the bitmap).  Bit 1 means NOT NULL and
+  // bit 0 means NULL, matching PostgreSQL's tuple bitmap convention.
+  let bitmap_offset = size_of::<PgArrayHeader>() + 2 * size_of::<c_int>() * (header.ndim as usize);
   let bitmap_len = (count as usize).div_ceil(8);
-  // SAFETY: `dataoffset` is the byte offset to the null bitmap inside the allocation.
-  let bitmap = unsafe {
-    slice::from_raw_parts(
-      array.cast::<u8>().add(header.dataoffset as usize),
-      bitmap_len,
-    )
-  };
-  bitmap.iter().any(|byte| *byte != 0)
+  // SAFETY: `bitmap_offset` and `bitmap_len` stay inside a valid `ArrayType` allocation.
+  let bitmap = unsafe { slice::from_raw_parts(array.cast::<u8>().add(bitmap_offset), bitmap_len) };
+  (0..count as usize).any(|idx| (bitmap[idx >> 3] & (1 << (idx & 7))) == 0)
 }
 
 /// PostgreSQL `pg_popcount_optimized` signature.
@@ -389,14 +383,16 @@ pub unsafe extern "C" fn pq_sendtext(buf: *mut StringInfoData, text: *const c_ch
 #[unsafe(export_name = "pq_getmsgint")]
 pub unsafe extern "C" fn pq_getmsgint(msg: *mut StringInfoData, b: c_int) -> c_uint {
   if msg.is_null() || !(1..=4).contains(&b) {
-    return 0;
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_error(b"08P01", "invalid pq_getmsgint width") };
   }
   // SAFETY: Caller provides a valid `StringInfoData`.
   let info = unsafe { &mut *msg };
   let width = b as usize;
   let cursor = usize::try_from(info.cursor.max(0)).unwrap_or(0);
   if info.data.is_null() || cursor.saturating_add(width) > info.len.max(0) as usize {
-    return 0;
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_error(b"08P01", "insufficient data left in message") };
   }
   let mut value = 0u32;
   for offset in 0..width {
@@ -419,14 +415,16 @@ pub unsafe extern "C" fn pq_getmsgtext(
   nbytes: *mut c_int,
 ) -> *mut c_char {
   if msg.is_null() || rawbytes < 0 {
-    return null_mut();
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_error(b"08P01", "invalid pq_getmsgtext length") };
   }
   // SAFETY: Caller provides a valid `StringInfoData`.
   let info = unsafe { &mut *msg };
   let cursor = usize::try_from(info.cursor.max(0)).unwrap_or(0);
   let count = rawbytes as usize;
   if info.data.is_null() || cursor.saturating_add(count) > info.len.max(0) as usize {
-    return null_mut();
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    unsafe { raise_error(b"08P01", "insufficient data left in message") };
   }
   // SAFETY: Allocates `count + 1` bytes in the active `MemoryContext`.
   let out = unsafe { palloc(count.saturating_add(1)).cast::<u8>() };

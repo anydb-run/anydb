@@ -8,20 +8,12 @@ use core::{
   str::from_utf8,
 };
 
-use anydb_pg_err::{
-  PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_DUPLICATE_OBJECT,
-  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_SYNTAX_ERROR,
-  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
-  SQLSTATE_UNDEFINED_TABLE,
-};
+use anydb_pg_err::{PG_ERR_TABLE, PgDiag, SQLSTATE_INTERNAL_ERROR};
 
 use crate::error::AbiError;
 
 /// PostgreSQL `ERROR` severity level (`elog.h`).
 pub const PG_ERROR_LEVEL: c_int = 21;
-/// PostgreSQL `WARNING` severity level (`elog.h`).
-pub const PG_WARNING_LEVEL: c_int = 19;
 
 unsafe extern "C" {
   fn anydb_abi_longjmp();
@@ -83,28 +75,30 @@ fn build_diag(st: &mut PendingError) -> PgDiag {
   diag
 }
 
-fn leak_or_known_sqlstate(raw: &[u8; 5]) -> &'static str {
+/// Interns a raw SQLSTATE against PostgreSQL's canonical catalogue without leaking memory.
+fn known_sqlstate(raw: &[u8; 5]) -> &'static str {
   let s = from_utf8(raw).unwrap_or("XX000");
-  match s {
-    "22023" => SQLSTATE_INVALID_PARAMETER_VALUE,
-    "22000" => SQLSTATE_DATA_EXCEPTION,
-    "22P02" => SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    "22003" => SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-    "22012" => SQLSTATE_DIVISION_BY_ZERO,
-    "42601" => SQLSTATE_SYNTAX_ERROR,
-    "42703" => SQLSTATE_UNDEFINED_COLUMN,
-    "42883" => SQLSTATE_UNDEFINED_FUNCTION,
-    "42P01" => SQLSTATE_UNDEFINED_TABLE,
-    "42704" => SQLSTATE_UNDEFINED_OBJECT,
-    "42710" => SQLSTATE_DUPLICATE_OBJECT,
-    "0A000" => SQLSTATE_FEATURE_NOT_SUPPORTED,
-    _ => Box::leak(String::from(s).into_boxed_str()),
-  }
+  // `00000` means "success"; a failed C call must not surface it, and unknown custom codes
+  // collapse to `internal_error` instead of leaking a fresh string per error.
+  PG_ERR_TABLE
+    .iter()
+    .find(|entry| entry.sqlstate == s && s != "00000")
+    .map_or(SQLSTATE_INTERNAL_ERROR, |entry| entry.sqlstate)
+}
+
+fn leak_or_known_sqlstate(raw: &[u8; 5]) -> &'static str {
+  known_sqlstate(raw)
 }
 
 /// Unpacks PostgreSQL `MAKE_SQLSTATE(c1,c2,c3,c4,c5)` integer back to 5 ASCII bytes.
+///
+/// Returns `XX000` for a zero/out-of-range code so `errcode_for_file_access()` returning 0 no
+/// longer shows up as `00000` (successful completion).
 #[must_use]
 pub fn unpack_sqlstate(code: c_int) -> [u8; 5] {
+  if code == 0 {
+    return *b"XX000";
+  }
   let mut out = [b'0'; 5];
   let mut val = code.cast_unsigned();
   for slot in &mut out {
@@ -113,6 +107,49 @@ pub fn unpack_sqlstate(code: c_int) -> [u8; 5] {
     val >>= 6;
   }
   out
+}
+
+/// Raises a hard PostgreSQL `ERROR` from Rust with a canonical SQLSTATE name.
+///
+/// # Safety
+/// Must be called while a C `sigsetjmp` trampoline frame is active; it never returns normally.
+pub unsafe fn raise_pg_error(sqlstate: &'static str, message: &str) -> ! {
+  // SAFETY: Forwarded caller contract.
+  unsafe { raise_error_known(sqlstate, message) }
+}
+
+/// Convenience wrapper for internal call sites that already run inside a C trampoline frame.
+pub(crate) fn raise_now(sqlstate: &'static str, message: &str) -> ! {
+  // SAFETY: All internal callers run inside `anydb_abi_call_v1`.
+  unsafe { raise_pg_error(sqlstate, message) }
+}
+
+unsafe fn raise_error_known(sqlstate: &'static str, message: &str) -> ! {
+  // SAFETY: Forwarded caller contract.
+  unsafe { raise_pg_error_owned(sqlstate, message.to_owned()) }
+}
+
+/// Raises a hard PostgreSQL `ERROR`, taking ownership of the message so no `Drop` local stays
+/// live across the `siglongjmp`.
+///
+/// # Safety
+/// Must be called while a C `sigsetjmp` trampoline frame is active; it never returns normally.
+pub unsafe fn raise_pg_error_owned(sqlstate: &'static str, message: String) -> ! {
+  let code = PG_ERR_TABLE
+    .iter()
+    .find(|entry| entry.sqlstate == sqlstate)
+    .map_or(SQLSTATE_INTERNAL_ERROR, |entry| entry.sqlstate);
+  let diag = PgDiag::new(code, message);
+  ERR_STATE.with(|st| {
+    *st.borrow_mut() = PendingError {
+      elevel: PG_ERROR_LEVEL,
+      committed: Some(diag),
+      ..PendingError::default()
+    };
+  });
+  // SAFETY: Unwinds to the enclosing `anydb_abi_call_v1` trampoline.
+  unsafe { anydb_abi_longjmp() };
+  unreachable!("PostgreSQL error trampoline returned control to the shim")
 }
 
 unsafe fn cstr_to_string(msg: *const c_char) -> String {
@@ -130,17 +167,8 @@ unsafe fn cstr_to_string(msg: *const c_char) -> String {
 /// # Safety
 /// Must be called while a C `sigsetjmp` trampoline frame is active; it never returns normally.
 pub unsafe fn raise_error(sqlstate: &[u8; 5], message: &str) -> ! {
-  let diag = PgDiag::new(leak_or_known_sqlstate(sqlstate), message.to_owned());
-  ERR_STATE.with(|st| {
-    *st.borrow_mut() = PendingError {
-      elevel: PG_ERROR_LEVEL,
-      committed: Some(diag),
-      ..PendingError::default()
-    };
-  });
-  // SAFETY: Unwinds to the enclosing `anydb_abi_call_v1` trampoline.
-  unsafe { anydb_abi_longjmp() };
-  unreachable!("PostgreSQL error trampoline returned control to the shim")
+  // SAFETY: Forwarded caller contract.
+  unsafe { raise_error_known(known_sqlstate(sqlstate), message) }
 }
 
 /// Exported PostgreSQL `errstart`.
@@ -158,7 +186,9 @@ pub unsafe extern "C" fn errstart(elevel: c_int, _domain: *const c_char) -> bool
     });
     return true;
   }
-  elevel >= 15
+  // Non-ERROR levels are dropped: they must neither clobber an outer pending ERROR nor
+  // trigger the `siglongjmp` path in `errfinish`.
+  false
 }
 
 /// Exported PostgreSQL `errstart_cold`.
