@@ -262,6 +262,30 @@ fn payload_round_trip_with_collection() {
 }
 
 #[test]
+fn payload_rejects_collections_with_nested_structs() {
+  let mut catalog = TypeCatalog::new();
+  catalog
+    .insert_type(TypeDef::new(801, "Inner", vec![field(0, "x", ForyType::I32, false)]).unwrap());
+  let type_li = [
+    (181u32, ForyType::List(Box::new(ForyType::Struct(801)))),
+    (
+      182u32,
+      ForyType::Map(Box::new(ForyType::Text), Box::new(ForyType::Struct(801))),
+    ),
+  ];
+  for (type_id, ty) in type_li {
+    let schema = TypeDef::new(type_id, "Holder", vec![field(0, "v", ty, false)]).unwrap();
+    let raw = [0u8];
+    let mut row = RowSlice::new();
+    row.push(Datum::Bytea(&raw));
+    assert!(
+      encode_payload(&row, &schema, &catalog).is_err(),
+      "type {type_id}"
+    );
+  }
+}
+
+#[test]
 fn metadata_hash_rejects_corruption() {
   let schema = TypeDef::new(130, "Corrupt", vec![field(0, "v", ForyType::I64, false)]).unwrap();
   let mut row = RowSlice::new();

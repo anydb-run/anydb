@@ -35,6 +35,69 @@ fn utf8_string_accepts_multibyte() {
 }
 
 #[test]
+fn projection_skips_non_ascii_latin1_and_utf16_string() {
+  let schema = TypeDef::new(
+    310,
+    "StrSkip",
+    vec![
+      field(0, "text", ForyType::Text, false),
+      field(1, "num", ForyType::I32, false),
+    ],
+  )
+  .unwrap();
+  let catalog = TypeCatalog::new();
+  // The primitive field sorts first; the skipped string follows it.
+  let latin1 = [0x12u8, 0x04, 0xe9];
+  let utf16 = [0x12u8, 0x11, 0xe9, 0x00, 0x41, 0x00];
+  for wire in [latin1.as_slice(), utf16.as_slice()] {
+    let mut numeric_li = Vec::new();
+    let decoded = decode_shared(
+      wire,
+      DecodeSpec {
+        remote: &schema,
+        local: &schema,
+        catalog: Some(&catalog),
+        projection: Projection::TagList(&[ColId::new(1)]),
+        missing: Datum::Null,
+      },
+      &mut numeric_li,
+    )
+    .unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded.get(0), Some(Datum::Int4(9)));
+  }
+}
+
+#[test]
+fn skipped_string_rejects_unknown_encoding() {
+  let schema = TypeDef::new(
+    311,
+    "BadStrSkip",
+    vec![
+      field(0, "text", ForyType::Text, false),
+      field(1, "num", ForyType::I32, false),
+    ],
+  )
+  .unwrap();
+  let catalog = TypeCatalog::new();
+  let mut numeric_li = Vec::new();
+  assert!(
+    decode_shared(
+      &[0x12, 0x03],
+      DecodeSpec {
+        remote: &schema,
+        local: &schema,
+        catalog: Some(&catalog),
+        projection: Projection::TagList(&[ColId::new(1)]),
+        missing: Datum::Null,
+      },
+      &mut numeric_li,
+    )
+    .is_err()
+  );
+}
+
+#[test]
 fn oversized_varuint32_is_rejected() {
   let mut reader = Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x10]);
   assert!(reader.read_var_u32().is_err());

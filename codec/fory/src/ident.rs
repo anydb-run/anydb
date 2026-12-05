@@ -2,8 +2,9 @@
 
 /// Converts an upper-case acronym aware field name to snake_case.
 ///
-/// Runs of capitals stay together (`HTTPServer` becomes `http_server`) and a
-/// name that already contains underscores is left untouched.
+/// Runs of capitals stay together (`HTTPServer` becomes `http_server`), and an
+/// underscore already before a capital is kept without adding another one
+/// (`user_ID` becomes `user_id`).
 pub fn to_snake_case(name: &str) -> String {
   let byte_li = name.as_bytes();
   let mut out = String::with_capacity(name.len() + 4);

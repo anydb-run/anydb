@@ -139,7 +139,7 @@ impl<'a> Reader<'a> {
 
   /// Borrows bytes between two absolute offsets.
   #[inline]
-  pub fn range(&self, start: usize, end: usize) -> Result<&'a [u8]> {
+  pub(crate) fn range(&self, start: usize, end: usize) -> Result<&'a [u8]> {
     self
       .buf
       .get(start..end)

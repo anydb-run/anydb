@@ -30,12 +30,12 @@ pub use frame::{
   COMPRESS_MIN, FRAME_MAGIC, FRAME_RAW_MAX, FRAME_VERSION, Frame, FrameBody, FrameCodec,
 };
 pub use ident::to_snake_case;
-pub use meta::{MetaRead, MetaWrite, TypeCatalog};
+pub use meta::{MetaRead, MetaWrite, TypeCatalog, WireInfo};
 pub use row::{
   DecodeSpec, Projection, TableCodec, decode_payload, decode_shared, encode_payload, encode_shared,
 };
 pub use schema::{FieldDef, FieldSortKey, FieldType, ForyType, TypeDef};
 pub use split::{
-  SPLIT_RECORD_SIZE, SPLIT_VALUE_MAX, SplitConfig, SplitHelper, SplitJoiner, SplitPart,
+  SPLIT_RECORD_SIZE, SPLIT_VALUE_MAX, SplitConfig, SplitHelper, SplitJoiner, SplitPart, SplitRecord,
 };
 pub use wire::Reader;

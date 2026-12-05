@@ -11,14 +11,14 @@ use crate::{
   wire::{Reader, put_var_i32, put_var_u64, zigzag_i64},
 };
 
-/// Scale value marking a PostgreSQL numeric special value.
+/// Scale value marking a [`SqlDecimal`] special value.
 const SPECIAL_SCALE: i32 = 20_000;
 /// Largest accepted finite decimal scale.
 const SCALE_MAX: i32 = 10_000;
 /// Largest accepted decimal magnitude in bytes.
 const MAGNITUDE_MAX: usize = 10_000;
 
-/// Encodes a PostgreSQL numeric as a Fory decimal.
+/// Encodes a [`SqlDecimal`] as a Fory decimal.
 ///
 /// `NaN` and both infinities use a scale outside the official range so the
 /// finite path stays byte-identical to Apache Fory.
@@ -102,7 +102,7 @@ fn put_unscaled(out: &mut Vec<u8>, value: &BigInt) -> Result<()> {
   put_large_unscaled(out, matches!(sign, Sign::Minus), &magnitude)
 }
 
-/// Decodes a PostgreSQL numeric.
+/// Decodes a [`SqlDecimal`].
 pub(crate) fn read_numeric(reader: &mut Reader<'_>) -> Result<SqlDecimal> {
   let scale = reader.read_var_i32()?;
   if scale > SPECIAL_SCALE {
@@ -126,7 +126,7 @@ pub(crate) fn read_numeric(reader: &mut Reader<'_>) -> Result<SqlDecimal> {
   }
 }
 
-/// Skips a PostgreSQL numeric without allocating its magnitude.
+/// Skips a [`SqlDecimal`] without allocating its magnitude.
 pub(crate) fn skip_numeric(reader: &mut Reader<'_>) -> Result<()> {
   let scale = reader.read_var_i32()?;
   if scale > SPECIAL_SCALE {

@@ -177,6 +177,14 @@ pub(crate) fn encode_value(
       }
     }
     ForyType::List(_) | ForyType::Map(..) => {
+      if meta.is_some() && carries_type_info(ty) {
+        // A shared-schema body stores nested struct bodies without the inline
+        // TypeDef headers a self-describing stream needs, so a blind copy
+        // would produce an unreadable payload.
+        return Err(Error::Value(
+          "self-describing collections with nested structs are unsupported",
+        ));
+      }
       let raw = datum
         .as_bytea()
         .ok_or(Error::Value("collection value is not a raw body"))?;
@@ -214,6 +222,16 @@ fn encode_nested(
   let row = decode_shared(raw, spec, &mut numeric_li)?;
   meta.write_type_info(out, type_def)?;
   encode_body(out, type_def, &row, Some(catalog), Some(meta))
+}
+
+/// Whether a value or any collection element inside it carries struct metadata.
+fn carries_type_info(ty: &ForyType) -> bool {
+  match ty.base() {
+    ForyType::Struct(_) => true,
+    ForyType::List(elem) => carries_type_info(elem),
+    ForyType::Map(key, value) => carries_type_info(key) || carries_type_info(value),
+    _ => false,
+  }
 }
 
 /// Checks that a raw nested body is exactly one well-formed Fory value.

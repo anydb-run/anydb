@@ -1,7 +1,8 @@
 use anydb_base::{ColId, Datum, RowSlice};
 use anydb_fory::{
-  DecodeContext, EncodeContext, FieldDef, ForyDecode, ForyEncode, ForyType, ForyTypeDef,
-  Projection, Result, TypeCatalog, TypeDef, decode_payload, encode_payload, encode_shared, type_id,
+  DecodeContext, DecodeSpec, EncodeContext, FieldDef, ForyDecode, ForyEncode, ForyType,
+  ForyTypeDef, Projection, Result, TypeCatalog, TypeDef, decode_payload, decode_shared,
+  encode_payload, encode_shared, type_id,
 };
 
 #[ctor::ctor(unsafe)]
@@ -183,6 +184,57 @@ fn nested_payload(catalog: &TypeCatalog) -> Vec<u8> {
     &[(0, Datum::Bytea(&mid_wire)), (1, Datum::Bytea(&mid_wire))],
   );
   encode_payload(&root_row, &root, catalog).unwrap()
+}
+
+#[test]
+fn shared_struct_body_uses_remote_type_id() {
+  let mut catalog = TypeCatalog::new();
+  let remote_leaf =
+    TypeDef::new(700, "RemoteLeaf", vec![field(0, "x", ForyType::I32, false)]).unwrap();
+  let local_leaf = TypeDef::new(
+    701,
+    "LocalLeaf",
+    vec![
+      field(0, "x", ForyType::I32, false),
+      field(1, "y", ForyType::I32, false),
+    ],
+  )
+  .unwrap();
+  catalog.insert_type(remote_leaf.clone());
+  catalog.insert_type(local_leaf);
+  let remote = TypeDef::new(
+    702,
+    "RemoteRoot",
+    vec![field(0, "leaf", ForyType::Struct(700), false)],
+  )
+  .unwrap();
+  let local = TypeDef::new(
+    703,
+    "LocalRoot",
+    vec![field(0, "leaf", ForyType::Struct(701), false)],
+  )
+  .unwrap();
+  let mut leaf_row = RowSlice::new();
+  leaf_row.push(Datum::Int4(5));
+  let body = encode_shared(&leaf_row, &remote_leaf, &catalog).unwrap();
+  let mut root_row = RowSlice::new();
+  root_row.push(Datum::Bytea(&body));
+  let wire = encode_shared(&root_row, &remote, &catalog).unwrap();
+
+  let mut numeric_li = Vec::new();
+  let decoded = decode_shared(
+    &wire,
+    DecodeSpec {
+      remote: &remote,
+      local: &local,
+      catalog: Some(&catalog),
+      projection: Projection::All,
+      missing: Datum::Null,
+    },
+    &mut numeric_li,
+  )
+  .unwrap();
+  assert_eq!(decoded.get(0), Some(Datum::Bytea(&body)));
 }
 
 #[test]

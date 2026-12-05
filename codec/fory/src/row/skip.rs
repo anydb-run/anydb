@@ -20,6 +20,19 @@ pub(crate) fn read_ref_flag(reader: &mut Reader<'_>) -> Result<bool> {
   }
 }
 
+/// Skips one Fory string without decoding or validating its payload.
+///
+/// The length header is byte-sized for every encoding, so a skipped column may
+/// hold non-ASCII Latin-1 or UTF-16 data without a UTF-8 conversion.
+fn skip_str(reader: &mut Reader<'_>) -> Result<()> {
+  let header = reader.read_var_u36()?;
+  if header & 0b11 > 2 {
+    return Err(Error::Corrupt("string encoding is unknown"));
+  }
+  let len = usize::try_from(header >> 2).map_err(|_| Error::Corrupt("string is too long"))?;
+  reader.skip(len)
+}
+
 pub(crate) fn skip_field(
   reader: &mut Reader<'_>,
   wire: &FieldType,
@@ -43,7 +56,7 @@ pub(crate) fn skip_value(
   depth: usize,
 ) -> Result<()> {
   match wire.id {
-    tid::BOOL | tid::INT8 | tid::UINT8 => reader.skip(1),
+    tid::BOOL | tid::INT8 | tid::UINT8 | tid::FLOAT8 => reader.skip(1),
     tid::INT16 | tid::UINT16 | tid::FLOAT16 | tid::BFLOAT16 => reader.skip(2),
     tid::INT32 | tid::UINT32 | tid::FLOAT32 => reader.skip(4),
     tid::INT64 | tid::UINT64 | tid::FLOAT64 => reader.skip(8),
@@ -52,7 +65,7 @@ pub(crate) fn skip_value(
     tid::VARINT64 | tid::VAR_UINT64 => reader.read_var_u64().map(|_| ()),
     tid::TAGGED_INT64 => reader.read_tagged_i64().map(|_| ()),
     tid::TAGGED_UINT64 => reader.read_tagged_u64().map(|_| ()),
-    tid::STRING => reader.read_str().map(|_| ()),
+    tid::STRING => skip_str(reader),
     tid::BINARY | tid::UINT8_ARRAY => reader.read_bin().map(|_| ()),
     tid::TIMESTAMP => reader.read_timestamp().map(|_| ()),
     tid::DATE => reader.read_var_i64().map(|_| ()),
@@ -65,7 +78,7 @@ pub(crate) fn skip_value(
     tid::LIST | tid::SET => skip_list(reader, wire, local, catalog, meta, depth),
     tid::MAP => skip_map(reader, wire, local, catalog, meta, depth),
     tid::ENUM | tid::NAMED_ENUM => reader.read_var_u32().map(|_| ()),
-    tid::UNION | tid::TYPED_UNION | tid::NAMED_UNION => skip_union(reader, meta, depth),
+    tid::UNION | tid::TYPED_UNION | tid::NAMED_UNION => skip_union(reader, catalog, meta, depth),
     id if tid::is_struct(id) => {
       let type_id = match local.map(ForyType::base) {
         Some(ForyType::Struct(type_id)) => *type_id,
@@ -479,17 +492,25 @@ fn skip_entry(
   skip_value(reader, &entry.wire, local, catalog, meta, depth)
 }
 
-fn skip_union(reader: &mut Reader<'_>, meta: Option<&mut MetaRead>, depth: usize) -> Result<()> {
+fn skip_union(
+  reader: &mut Reader<'_>,
+  catalog: Option<&TypeCatalog>,
+  meta: Option<&mut MetaRead>,
+  depth: usize,
+) -> Result<()> {
   let _case = reader.read_var_u32()?;
   if read_ref_flag(reader)? {
     return Ok(());
   }
-  let mut meta = meta;
+  // A shared-schema body has no outer metadata table; the union case metadata
+  // is self-contained, so a local table suffices to skip it.
+  let mut local_meta = MetaRead::default();
+  let mut meta = meta.or(Some(&mut local_meta));
   let info = meta
     .as_deref_mut()
     .ok_or(Error::UnsupportedType(tid::UNION))?
     .read_wire_info(reader, depth + 1)?;
-  skip_info(reader, info, None, None, meta, depth + 1)
+  skip_info(reader, info, None, catalog, meta, depth + 1)
 }
 
 fn track_unbacked(reader: &Reader<'_>, before: usize, unbacked: usize) -> Result<usize> {
