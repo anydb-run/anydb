@@ -17,11 +17,11 @@ use anydb_plan::{
   WindowFunc, WindowItem, WindowNode,
 };
 use anydb_sql_dialect::{PgDialect, SqlDialect};
-use anydb_sql_ir::JoinKind as AstJoinKind;
+use anydb_sql_ir::{JoinKind as AstJoinKind, NullOrder};
 use ihash::{HashMap, HashSet};
 
 use crate::{
-  aggregate::{AggSpec, AggregateExec},
+  aggregate::{AggOrderKey, AggSpec, AggregateExec},
   chunk::DataRow,
   context::dialect_policy,
   error::{Error, Result},
@@ -36,7 +36,7 @@ use crate::{
     DistinctExec, FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec,
     OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec,
     RecursiveCteExec, RecursiveFactory, SetOpExec, SetOpKind, SingleRowExec, SortKeySpec,
-    SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec,
+    SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec, default_null_order,
   },
   scan::{ScanExec, TableScanExec, pk_col_li},
   window::{FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, validate_frame},

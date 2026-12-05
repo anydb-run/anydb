@@ -604,8 +604,8 @@ fn finalize_window_agg(
   out_ty: Option<SqlType>,
 ) -> Result<OwnedDatum> {
   match out_ty {
-    Some(ty) => state.finalize_typed(func, ty),
-    None => state.finalize(func),
+    Some(ty) => state.finalize_typed(func, ty, &[]),
+    None => state.finalize(func, &[]),
   }
 }
 

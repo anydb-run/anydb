@@ -2503,13 +2503,22 @@ impl<C: CatalogView> Binder<'_, C> {
       AggFunc::StringAgg => SqlType::Text,
       AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
     };
+    let order_start = self.plan.mark_sort_key();
+    for &item_id in arena.list_slice(modifier.order_li) {
+      let Node::OrderBy(item) = arena.node(item_id) else {
+        continue;
+      };
+      let key = self.bind_order_item(arena, item)?;
+      self.plan.push_sort_key(key)?;
+    }
+    let order_li = self.plan.sort_range_tail(order_start)?;
     let item = AggItem {
       func,
       arg,
       delim,
       distinct: modifier.distinct,
       filter,
-      order_by: !modifier.order_li.is_empty(),
+      order_li,
     };
     let index = self.plan.push_agg_item(item)?;
     self.record_agg(index)?;

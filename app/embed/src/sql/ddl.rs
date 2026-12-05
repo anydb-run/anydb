@@ -950,39 +950,48 @@ async fn drop_schema(
       format!("cannot drop schema {name} because it is required by the database system"),
     ));
   }
-  let dir = engine.dir.borrow();
-  let Some(schema_id) = dir
-    .schema(auth.tenant_id, auth.db_id, name)
-    .map(|schema| schema.schema_id)
-  else {
-    if stmt.if_exists {
-      return Ok(());
-    }
-    return Err(PgDiag::new(
-      "3F000",
-      format!("schema \"{name}\" does not exist"),
-    ));
+  let (schema_id, table_name_li, view_name_li, sequence_name_li, enum_name_li) = {
+    let dir = engine.dir.borrow();
+    let Some(schema_id) = dir
+      .schema(auth.tenant_id, auth.db_id, name)
+      .map(|schema| schema.schema_id)
+    else {
+      if stmt.if_exists {
+        return Ok(());
+      }
+      return Err(PgDiag::new(
+        "3F000",
+        format!("schema \"{name}\" does not exist"),
+      ));
+    };
+    let table_name_li: Vec<String> = dir
+      .table_li(auth.tenant_id, auth.db_id)
+      .filter(|(_, table)| table.meta.schema_id == schema_id)
+      .map(|(table_name, _)| table_name.to_owned())
+      .collect();
+    let view_name_li: Vec<String> = dir
+      .view_li(auth.tenant_id, auth.db_id)
+      .filter(|entry| entry.meta.schema_id == schema_id)
+      .map(|entry| entry.meta.name.as_str().to_owned())
+      .collect();
+    let sequence_name_li: Vec<String> = dir
+      .sequence_li(auth.tenant_id, auth.db_id)
+      .filter(|entry| entry.meta.schema_id == schema_id)
+      .map(|entry| entry.meta.name.as_str().to_owned())
+      .collect();
+    let enum_name_li: Vec<String> = dir
+      .enum_li(auth.tenant_id, auth.db_id)
+      .filter(|item| item.schema_id == schema_id)
+      .map(|item| item.name.as_str().to_owned())
+      .collect();
+    (
+      schema_id,
+      table_name_li,
+      view_name_li,
+      sequence_name_li,
+      enum_name_li,
+    )
   };
-  let table_name_li: Vec<String> = dir
-    .table_li(auth.tenant_id, auth.db_id)
-    .filter(|(_, table)| table.meta.schema_id == schema_id)
-    .map(|(table_name, _)| table_name.to_owned())
-    .collect();
-  let view_name_li: Vec<String> = dir
-    .view_li(auth.tenant_id, auth.db_id)
-    .filter(|entry| entry.meta.schema_id == schema_id)
-    .map(|entry| entry.meta.name.as_str().to_owned())
-    .collect();
-  let sequence_name_li: Vec<String> = dir
-    .sequence_li(auth.tenant_id, auth.db_id)
-    .filter(|entry| entry.meta.schema_id == schema_id)
-    .map(|entry| entry.meta.name.as_str().to_owned())
-    .collect();
-  let enum_name_li: Vec<String> = dir
-    .enum_li(auth.tenant_id, auth.db_id)
-    .filter(|item| item.schema_id == schema_id)
-    .map(|item| item.name.as_str().to_owned())
-    .collect();
   let non_empty = !table_name_li.is_empty()
     || !view_name_li.is_empty()
     || !sequence_name_li.is_empty()
@@ -993,7 +1002,6 @@ async fn drop_schema(
       format!("cannot drop schema {name} because other objects depend on it"),
     ));
   }
-  drop(dir);
   for table_name in &table_name_li {
     let _ = drop_one_table_in(engine, auth, schema_id, table_name).await;
     engine.tier2.detach_partition_child(table_name);

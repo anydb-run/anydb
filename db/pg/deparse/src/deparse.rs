@@ -11,11 +11,11 @@ use core::fmt::Write;
 use anydb_base::{LockStrength, LockWait};
 use anydb_parser::{
   Alias, AlterActionKind, AlterObject, AlterStmt, AlterTable, CommentStmt, ConflictAction,
-  ConflictTarget, CreateObject, Distinct, DropBehavior, DropKind, DropStmt, Expr, ExprAstId,
-  FrameBound, FrameClause, FrameExclusion, FrameUnit, FromItem, FromKind, FunctionArg, GroupingSet,
-  IndexElem, InsertSource, Join, JoinKind, Limit, Literal, MergeAction, MergeMatch, MergeSource,
-  MergeStmt, Node, NodeId, NodeList, NullOrder, OrderByItem, SelectCore, SelectStmt, SetExpr,
-  SetOp, SortDir, Stmt, StmtId, StrKind, TableConstraint, TenantAction, TriggerTiming,
+  ConflictTarget, Constraint, CreateObject, Distinct, DropBehavior, DropKind, DropStmt, Expr,
+  ExprAstId, FrameBound, FrameClause, FrameExclusion, FrameUnit, FromItem, FromKind, FunctionArg,
+  GroupingSet, IndexElem, InsertSource, Join, JoinKind, Limit, Literal, MergeAction, MergeMatch,
+  MergeSource, MergeStmt, Node, NodeId, NodeList, NullOrder, OrderByItem, SelectCore, SelectStmt,
+  SetExpr, SetOp, SortDir, Stmt, StmtId, StrKind, TableConstraint, TenantAction, TriggerTiming,
   TruncateStmt, TypeName, UnaryOp, WindowDef, parse,
 };
 
@@ -2050,13 +2050,13 @@ fn write_table_constraint(
     out.push_char(' ');
   }
   match &constraint.constraint {
-    anydb_parser::Constraint::References { .. } => {
+    Constraint::References { .. } => {
       out.push_str("FOREIGN KEY (");
       write_comma_name_li(arena, constraint.column_li, out);
       out.push_str(")");
       write_constraint_body(arena, &constraint.constraint, out);
     }
-    anydb_parser::Constraint::NotNull => {
+    Constraint::NotNull => {
       out.push_str("NOT NULL ");
       write_comma_name_li(arena, constraint.column_li, out);
     }

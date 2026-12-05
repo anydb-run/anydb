@@ -12,6 +12,7 @@ use anydb_base::{
 };
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::SqlDialect;
+use anydb_sql_ir::{NullOrder, SortDir};
 use bigdecimal::{BigDecimal, RoundingMode};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet};

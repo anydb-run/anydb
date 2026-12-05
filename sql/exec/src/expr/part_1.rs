@@ -1,3 +1,5 @@
+use anydb_base::JsonbKind;
+
 /// Result lane an expression reads from a materialized operator row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotLane {
@@ -597,18 +599,18 @@ fn cmp_jsonb_bytes(left: &[u8], right: &[u8]) -> Ordering {
 
 const fn jsonb_rank(kind: anydb_base::JsonbKind) -> u8 {
   match kind {
-    anydb_base::JsonbKind::Null => 0,
-    anydb_base::JsonbKind::String => 1,
-    anydb_base::JsonbKind::Number => 2,
-    anydb_base::JsonbKind::Bool => 3,
-    anydb_base::JsonbKind::Array => 4,
-    anydb_base::JsonbKind::Object => 5,
+    JsonbKind::Null => 0,
+    JsonbKind::String => 1,
+    JsonbKind::Number => 2,
+    JsonbKind::Bool => 3,
+    JsonbKind::Array => 4,
+    JsonbKind::Object => 5,
   }
 }
 
 fn cmp_jsonb_ref(left: &JsonbRef<'_>, right: &JsonbRef<'_>) -> Ordering {
   match (left.kind(), right.kind()) {
-    (anydb_base::JsonbKind::Object, anydb_base::JsonbKind::Object) => {
+    (JsonbKind::Object, JsonbKind::Object) => {
       let left_cnt = left.object_len().unwrap_or(0);
       let right_cnt = right.object_len().unwrap_or(0);
       match left_cnt.cmp(&right_cnt) {
@@ -632,7 +634,7 @@ fn cmp_jsonb_ref(left: &JsonbRef<'_>, right: &JsonbRef<'_>) -> Ordering {
       }
       Ordering::Equal
     }
-    (anydb_base::JsonbKind::Array, anydb_base::JsonbKind::Array) => {
+    (JsonbKind::Array, JsonbKind::Array) => {
       let left_cnt = left.array_len().unwrap_or(0);
       let right_cnt = right.array_len().unwrap_or(0);
       match left_cnt.cmp(&right_cnt) {
@@ -661,8 +663,7 @@ fn cmp_jsonb_val(
   right: &anydb_base::JsonbValRef<'_>,
 ) -> Ordering {
   match (left.kind(), right.kind()) {
-    (anydb_base::JsonbKind::Object, anydb_base::JsonbKind::Object)
-    | (anydb_base::JsonbKind::Array, anydb_base::JsonbKind::Array) => {
+    (JsonbKind::Object, JsonbKind::Object) | (JsonbKind::Array, JsonbKind::Array) => {
       match (left.as_container(), right.as_container()) {
         (Some(left), Some(right)) => cmp_jsonb_ref(&left, &right),
         (Some(_), None) => Ordering::Greater,
@@ -670,14 +671,12 @@ fn cmp_jsonb_val(
         (None, None) => Ordering::Equal,
       }
     }
-    (anydb_base::JsonbKind::Number, anydb_base::JsonbKind::Number) => {
-      cmp_f64(jsonb_number(left), jsonb_number(right))
-    }
-    (anydb_base::JsonbKind::String, anydb_base::JsonbKind::String) => left
+    (JsonbKind::Number, JsonbKind::Number) => cmp_f64(jsonb_number(left), jsonb_number(right)),
+    (JsonbKind::String, JsonbKind::String) => left
       .as_str()
       .unwrap_or_default()
       .cmp(right.as_str().unwrap_or_default()),
-    (anydb_base::JsonbKind::Bool, anydb_base::JsonbKind::Bool) => left
+    (JsonbKind::Bool, JsonbKind::Bool) => left
       .as_bool()
       .unwrap_or(false)
       .cmp(&right.as_bool().unwrap_or(false)),

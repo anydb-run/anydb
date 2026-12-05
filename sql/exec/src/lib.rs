@@ -31,7 +31,8 @@ pub(crate) mod spill;
 pub(crate) mod window;
 
 pub use aggregate::{
-  AggSpec, AggregateExec, PartialAvg, PartialStateCol, PartialVar, cube_set_li, rollup_set_li,
+  AggOrderKey, AggSpec, AggregateExec, PartialAvg, PartialStateCol, PartialVar, cube_set_li,
+  rollup_set_li,
 };
 pub use analyze::{
   AnalyzeColumnResp, AnalyzeExec, AnalyzeResp, FmSketch, REQUEST_SOURCE, TABLE_STAT_COL,
