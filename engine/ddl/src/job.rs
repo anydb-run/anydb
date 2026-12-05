@@ -1,33 +1,40 @@
-//! Sharded per-tenant DDL queue.
+//! Sharded per-tenant DDL queue with a distributed shard lease.
 //!
-//! `DdlJob` rows live in `SYS_DDL_JOB`, partitioned by `hash64(tenant_id)` into
-//! independent shards. Two tenants on different shards drain their queues with
-//! separate keys, so no global lock or hot row exists.
+//! One `SYS_DDL_JOB` shard keeps only active jobs under `b'j'`; a finished or
+//! failed job moves to the `b'a'` archive prefix, so a terminal row can never
+//! block the head of the active queue. A worker claims a shard through a
+//! process-unique owner identifier and a PD TSO expiry, and a job is claimed by
+//! a transactional `Pending -> Running` compare-and-set.
 
 use std::{cell::RefCell, time::Instant};
 
-use anydb_base::{KeyRange, TimeoutBudget, strinc};
-use anydb_kv::{
-  CommitReq, DEFAULT_LOCK_TTL_MS, KvClient, MutationEntry, PrewriteReq, ReadMode, RollbackReq,
-  ScanReq,
-};
+use anydb_base::{KeyRange, LeaseOwnerId, TimeoutBudget, strinc};
+use anydb_catalog::{DdlLease, SYS_DDL_JOB, is_cas_conflict, tso_physical_ms};
+use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
-use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt, hash64};
+use log::warn;
 
 use crate::error::{Error, Result};
 
-/// System table holding the sharded DDL queue.
-pub const SYS_DDL_JOB: i64 = 8;
 /// Default number of independent tenant shards.
 pub const DEFAULT_DDL_SHARD_CNT: u16 = 64;
 /// Largest supported shard count.
 pub const MAX_DDL_SHARD_CNT: u16 = 1_024;
+/// Default distributed shard lease in milliseconds.
+pub const DEFAULT_DDL_LEASE_MS: u64 = 5_000;
 
-/// Row marker of one DDL job.
-const JOB_ROW_TAG: u8 = b'j';
+/// Row marker of one active DDL job.
+const ACTIVE_TAG: u8 = b'j';
+/// Row marker of one archived DDL job.
+const ARCHIVE_TAG: u8 = b'a';
+/// Row marker of one shard lease.
+const LEASE_TAG: u8 = b'l';
 /// Record marker shared with the catalog layout.
 const RECORD_MARKER: [u8; 2] = *b"_r";
+/// Fixed number of jobs read per page.
+const JOB_PAGE: u32 = 256;
 
 /// Operation requested by one DDL job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,7 +84,7 @@ pub enum DdlJobState {
   Running = 1,
   /// Finished successfully.
   Done = 2,
-  /// Finished with an error and left for inspection.
+  /// Finished with an error and kept in the archive.
   Failed = 3,
 }
 
@@ -92,12 +99,18 @@ impl DdlJobState {
       _ => return Err(Error::InvalidJob("unknown DDL state")),
     })
   }
+
+  /// Whether the job no longer occupies the active queue.
+  #[inline]
+  pub const fn is_terminal(self) -> bool {
+    matches!(self, Self::Done | Self::Failed)
+  }
 }
 
 /// One queued DDL operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DdlJob {
-  /// Monotonic job identifier.
+  /// Monotonic job identifier allocated from `SYS_AUTOID`.
   pub job_id: u64,
   /// Tenant owning the object.
   pub tenant_id: u64,
@@ -141,7 +154,8 @@ impl DdlJob {
   pub fn encode(&self) -> Result<Vec<u8>> {
     let payload_len =
       u32::try_from(self.payload.len()).map_err(|_| Error::InvalidJob("payload too large"))?;
-    let mut out = Vec::with_capacity(41 + self.payload.len());
+    // Five fixed u64 fields (40), two tags (2), one length (4).
+    let mut out = Vec::with_capacity(46 + self.payload.len());
     out.extend_from_slice(&self.job_id.to_be_bytes());
     out.extend_from_slice(&self.tenant_id.to_be_bytes());
     out.extend_from_slice(&self.db_id.to_be_bytes());
@@ -188,28 +202,58 @@ pub fn shard_of(tenant_id: u64, shard_cnt: u16) -> u16 {
   (hash64(&tenant_id.to_be_bytes()) % shard_cnt) as u16
 }
 
-/// Key of one DDL job row.
-pub fn job_key(shard: u16, tenant_id: u64, job_id: u64) -> Vec<u8> {
-  let mut out = shard_prefix(shard);
-  out.extend_from_slice(&tenant_id.to_be_bytes());
+/// Key of one active job row ordered by `(shard, job_id, tenant_id)`.
+pub(crate) fn active_key(shard: u16, job_id: u64, tenant_id: u64) -> Vec<u8> {
+  let mut out = shard_prefix(ACTIVE_TAG, shard);
+  out.reserve(16);
   out.extend_from_slice(&job_id.to_be_bytes());
+  out.extend_from_slice(&tenant_id.to_be_bytes());
   out
 }
 
-/// Prefix covering every job of one shard.
-pub fn shard_prefix(shard: u16) -> Vec<u8> {
-  let mut out = Vec::with_capacity(11 + 1 + 2);
+/// Key of one archived job row.
+pub(crate) fn archive_key(shard: u16, job_id: u64, tenant_id: u64) -> Vec<u8> {
+  let mut out = shard_prefix(ARCHIVE_TAG, shard);
+  out.reserve(16);
+  out.extend_from_slice(&job_id.to_be_bytes());
+  out.extend_from_slice(&tenant_id.to_be_bytes());
+  out
+}
+
+/// Prefix of one shard under the supplied row marker.
+fn shard_prefix(tag: u8, shard: u16) -> Vec<u8> {
+  let mut out = Vec::with_capacity(14);
   out.push(TABLE_PREFIX);
   out.extend_from_slice(&encode_i64(SYS_DDL_JOB));
   out.extend_from_slice(&RECORD_MARKER);
-  out.push(JOB_ROW_TAG);
+  out.push(tag);
   out.extend_from_slice(&shard.to_be_bytes());
   out
 }
 
-/// Range covering every job of one shard.
-pub fn shard_range(shard: u16) -> KeyRange {
-  let prefix = shard_prefix(shard);
+/// Range covering every active job of one shard.
+pub(crate) fn active_range(shard: u16) -> KeyRange {
+  prefix_range(shard_prefix(ACTIVE_TAG, shard))
+}
+
+/// Range covering every archived job of one shard.
+pub(crate) fn archive_range(shard: u16) -> KeyRange {
+  prefix_range(shard_prefix(ARCHIVE_TAG, shard))
+}
+
+/// Key of one shard lease row.
+fn shard_lease_key(shard: u16) -> Vec<u8> {
+  let mut out = Vec::with_capacity(14);
+  out.push(TABLE_PREFIX);
+  out.extend_from_slice(&encode_i64(anydb_catalog::SYS_DDL_LEASE));
+  out.extend_from_slice(&RECORD_MARKER);
+  out.push(LEASE_TAG);
+  out.extend_from_slice(&shard.to_be_bytes());
+  out
+}
+
+/// Builds the half-open range of one key prefix.
+fn prefix_range(prefix: Vec<u8>) -> KeyRange {
   match strinc(&prefix) {
     Some(end) => KeyRange::new(&prefix, end),
     None => KeyRange::prefix_range(&prefix),
@@ -240,18 +284,30 @@ impl<B: KvClient> Drop for ShardLease<'_, B> {
 pub struct DdlQueue<B: KvClient> {
   backend: B,
   shard_cnt: u16,
+  owner_id: LeaseOwnerId,
+  lease_ttl_ms: u64,
   busy: RefCell<HashSet<u16>>,
 }
 
 impl<B: KvClient> DdlQueue<B> {
-  /// Creates a queue with an explicit shard count.
-  pub fn new(backend: B, shard_cnt: u16) -> Result<Self> {
+  /// Creates a queue with an explicit shard count and global lease identity.
+  pub fn new(
+    backend: B,
+    shard_cnt: u16,
+    owner_id: LeaseOwnerId,
+    lease_ttl_ms: u64,
+  ) -> Result<Self> {
     if shard_cnt == 0 || shard_cnt > MAX_DDL_SHARD_CNT {
       return Err(Error::BadShardCount);
+    }
+    if lease_ttl_ms == 0 {
+      return Err(Error::InvalidTable("DDL lease ttl must be positive"));
     }
     Ok(Self {
       backend,
       shard_cnt,
+      owner_id,
+      lease_ttl_ms,
       busy: RefCell::new(HashSet::new()),
     })
   }
@@ -269,113 +325,250 @@ impl<B: KvClient> DdlQueue<B> {
   }
 
   /// Persists one job in its tenant shard.
-  pub async fn submit(&self, job: &DdlJob) -> Result<u16> {
+  pub async fn submit(&self, job: &DdlJob, budget: TimeoutBudget) -> Result<u16> {
     let shard = self.shard_of(job.tenant_id);
-    let key = job_key(shard, job.tenant_id, job.job_id);
+    let key = active_key(shard, job.job_id, job.tenant_id);
     commit_mutation_li(
       &self.backend,
       vec![MutationEntry::put(&key, &job.encode()?)],
-      TimeoutBudget::empty(),
+      budget,
     )
     .await?;
     Ok(shard)
   }
 
-  /// Loads the first pending job of one shard.
-  pub async fn next(&self, shard: u16) -> Result<Option<DdlJob>> {
-    Ok(self.scan_shard(shard, 1).await?.into_iter().next())
+  /// Claims the first active job of one shard as `Running`.
+  ///
+  /// The claim reads and prewrites at the same timestamp, so two workers that
+  /// raced on the same head row cannot both observe `Pending`.
+  pub async fn next(&self, shard: u16, budget: TimeoutBudget) -> Result<Option<DdlJob>> {
+    let ts = self.backend.tso().await?;
+    let pair_li = self
+      .scan_range_at(active_range(shard), 1, ts, budget)
+      .await?;
+    let Some((key, raw)) = pair_li.into_iter().next() else {
+      return Ok(None);
+    };
+    let mut job = DdlJob::decode(&raw)?;
+    if job.state == DdlJobState::Pending {
+      job.state = DdlJobState::Running;
+      match commit_mutation_li_at(
+        &self.backend,
+        vec![MutationEntry::put(&key, &job.encode()?)],
+        ts,
+        budget,
+      )
+      .await
+      {
+        Ok(_) => {}
+        Err(Error::Kv(err)) if is_cas_conflict(&err) => return Ok(None),
+        Err(err) => return Err(err),
+      }
+    }
+    Ok(Some(job))
   }
 
-  /// Loads every job of one shard in key order.
-  pub async fn pending(&self, shard: u16) -> Result<Vec<DdlJob>> {
-    self.scan_shard(shard, u32::MAX).await
+  /// Loads every active job of one shard in queue order.
+  pub async fn pending(&self, shard: u16, budget: TimeoutBudget) -> Result<Vec<DdlJob>> {
+    self.scan_job_li(active_range(shard), budget).await
   }
 
-  /// Removes one finished job.
-  pub async fn complete(&self, job: &DdlJob) -> Result<()> {
+  /// Loads every archived job of one shard in queue order.
+  pub async fn history(&self, shard: u16, budget: TimeoutBudget) -> Result<Vec<DdlJob>> {
+    self.scan_job_li(archive_range(shard), budget).await
+  }
+
+  /// Moves one job from the active prefix to the archive prefix.
+  pub async fn complete(&self, job: &DdlJob, budget: TimeoutBudget) -> Result<()> {
+    self.archive(job, budget).await
+  }
+
+  /// Archives one job after its terminal state was published.
+  pub async fn archive(&self, job: &DdlJob, budget: TimeoutBudget) -> Result<()> {
     let shard = self.shard_of(job.tenant_id);
-    let key = job_key(shard, job.tenant_id, job.job_id);
+    let active = active_key(shard, job.job_id, job.tenant_id);
+    let archive = archive_key(shard, job.job_id, job.tenant_id);
+    let mut terminal = job.clone();
+    if !terminal.state.is_terminal() {
+      terminal.state = DdlJobState::Done;
+    }
     commit_mutation_li(
       &self.backend,
-      vec![MutationEntry::delete(&key)],
-      TimeoutBudget::empty(),
+      vec![
+        MutationEntry::delete(&active),
+        MutationEntry::put(&archive, &terminal.encode()?),
+      ],
+      budget,
     )
     .await?;
     Ok(())
   }
 
-  /// Leases one shard for a worker without blocking another shard.
-  pub fn try_lease(&self, shard: u16) -> Option<ShardLease<'_, B>> {
-    if shard >= self.shard_cnt {
+  /// Leases one shard through its durable `SYS_DDL_LEASE` row.
+  ///
+  /// A live lease owned by another process-unique owner is never stolen; an
+  /// expired lease is fenced with the current PD TSO physical millisecond.
+  pub async fn try_lease(&self, shard: u16, budget: TimeoutBudget) -> Option<ShardLease<'_, B>> {
+    if shard >= self.shard_cnt || !self.busy.borrow_mut().insert(shard) {
       return None;
     }
-    if self.busy.borrow_mut().insert(shard) {
-      Some(ShardLease { queue: self, shard })
-    } else {
-      None
+    match self.acquire_shard_lease(shard, budget).await {
+      Ok(true) => Some(ShardLease { queue: self, shard }),
+      Ok(false) => {
+        self.busy.borrow_mut().remove(&shard);
+        None
+      }
+      Err(err) => {
+        self.busy.borrow_mut().remove(&shard);
+        warn!("DDL shard {shard} lease failed: {err}");
+        None
+      }
     }
   }
 
-  /// Whether a shard is currently leased.
+  /// Whether a shard is locally leased by this core.
   pub fn is_busy(&self, shard: u16) -> bool {
     self.busy.borrow().contains(&shard)
   }
 
-  /// Scans one shard prefix.
-  async fn scan_shard(&self, shard: u16, limit: u32) -> Result<Vec<DdlJob>> {
-    if shard >= self.shard_cnt {
-      return Err(Error::BadShardCount);
-    }
-    let range = shard_range(shard);
-    let begin = range.begin.as_key().map(<[u8]>::to_vec).unwrap_or_default();
-    let end = range.end.as_key().map(<[u8]>::to_vec).unwrap_or_default();
-    let now = Instant::now();
+  /// Installs or renews the durable shard lease.
+  async fn acquire_shard_lease(&self, shard: u16, budget: TimeoutBudget) -> Result<bool> {
+    let key = shard_lease_key(shard);
     let ts = self.backend.tso().await?;
-    let pair_li = self
+    let now_ms = tso_physical_ms(ts);
+    let current = self
       .backend
-      .scan(ScanReq {
-        begin,
-        end,
-        limit,
+      .get(GetReq {
+        key_li: vec![key.clone()],
         ts,
         mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: LocalHipStr::from("internal_ddl"),
-        budget: TimeoutBudget::empty(),
-        now,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
       })
-      .await?;
-    let mut out = Vec::with_capacity(pair_li.len());
-    for (_, value) in pair_li {
-      out.push(DdlJob::decode(&value)?);
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    let observed = current.as_deref().map(DdlLease::decode).transpose()?;
+    if let Some(lease) = observed
+      && lease.is_live(now_ms)
+      && lease.owner_id != self.owner_id
+    {
+      return Ok(false);
+    }
+    let next = DdlLease {
+      owner_id: self.owner_id,
+      expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
+      job_id: 0,
+    };
+    let assertion = if current.is_some() {
+      Assertion::Exist
+    } else {
+      Assertion::NotExist
+    };
+    match commit_mutation_li_at(
+      &self.backend,
+      vec![MutationEntry::put(&key, &next.encode()).with_assertion(assertion)],
+      ts,
+      budget,
+    )
+    .await
+    {
+      Ok(_) => Ok(true),
+      Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(false),
+      Err(err) => Err(err),
+    }
+  }
+
+  /// Scans one range at an explicit snapshot timestamp.
+  async fn scan_range_at(
+    &self,
+    range: KeyRange,
+    limit: u32,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let begin = range.begin.as_key().map(<[u8]>::to_vec).unwrap_or_default();
+    let end = range.end.as_key().map(<[u8]>::to_vec).unwrap_or_default();
+    Ok(
+      self
+        .backend
+        .scan(ScanReq {
+          begin,
+          end,
+          limit,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: crate::INTERNAL_DDL_SOURCE,
+          budget,
+          now: Instant::now(),
+        })
+        .await?,
+    )
+  }
+
+  /// Pages through every job of one range.
+  async fn scan_job_li(&self, range: KeyRange, budget: TimeoutBudget) -> Result<Vec<DdlJob>> {
+    let begin = range.begin.as_key().map(<[u8]>::to_vec).unwrap_or_default();
+    let end = range.end.as_key().map(<[u8]>::to_vec).unwrap_or_default();
+    let mut cursor = begin;
+    let mut out = Vec::new();
+    loop {
+      let ts = self.backend.tso().await?;
+      let pair_li = self
+        .backend
+        .scan(ScanReq {
+          begin: cursor.clone(),
+          end: end.clone(),
+          limit: JOB_PAGE,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: crate::INTERNAL_DDL_SOURCE,
+          budget,
+          now: Instant::now(),
+        })
+        .await?;
+      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+        break;
+      };
+      let full_page = pair_li.len() == JOB_PAGE as usize;
+      for (_, raw) in pair_li {
+        out.push(DdlJob::decode(&raw)?);
+      }
+      if !full_page {
+        break;
+      }
+      let mut next = last;
+      next.push(0);
+      if !end.is_empty() && next >= end {
+        break;
+      }
+      cursor = next;
     }
     Ok(out)
   }
 }
 
 /// Commits one batch of logical mutations and returns the commit timestamp.
-///
-/// Every catalog DDL mutation goes through this helper, so the metadata row and
-/// the catalog epoch share one TiKV commit timestamp with any data mutations of
-/// the same transaction.
 pub(crate) async fn commit_mutation_li<B: KvClient>(
   backend: &B,
   mutation_li: Vec<MutationEntry>,
   budget: TimeoutBudget,
 ) -> Result<u64> {
-  if mutation_li.is_empty() {
+  let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
     return Ok(backend.tso().await?);
-  }
-  let start_ts = backend.tso().await?;
-  commit_mutation_li_at(backend, mutation_li, start_ts, budget).await
+  };
+  anydb_catalog::commit_mutation_li(backend, mutation_li, &primary, budget)
+    .await
+    .map_err(into_error)
 }
 
-/// Commits mutations that were computed from the snapshot at `start_ts`.
-///
-/// Reusing the scan timestamp makes concurrent DML between the scan and the
-/// prewrite surface as `KvError::Conflict` instead of being silently
-/// overwritten.
+/// Commits mutations computed from the snapshot at `start_ts`.
 pub(crate) async fn commit_mutation_li_at<B: KvClient>(
   backend: &B,
   mutation_li: Vec<MutationEntry>,
@@ -385,98 +578,14 @@ pub(crate) async fn commit_mutation_li_at<B: KvClient>(
   let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
     return Ok(backend.tso().await?);
   };
-  let key_li: Vec<Vec<u8>> = mutation_li.iter().map(|entry| entry.key.clone()).collect();
-  let txn_size = key_li.len() as u64;
-  let now = Instant::now();
-  let prewrite = match backend
-    .prewrite(PrewriteReq {
-      mutation_li,
-      primary: primary.clone(),
-      secondary_li: Vec::new(),
-      start_ts,
-      lock_ttl: DEFAULT_LOCK_TTL_MS,
-      txn_size,
-      min_commit_ts: 0,
-      try_one_pc: true,
-      use_async_commit: false,
-      max_commit_ts: 0,
-      for_update_ts: 0,
-      txn_source: 0,
-      budget,
-      now,
-      request_source: Some("internal_ddl".into()),
-    })
+  anydb_catalog::commit_mutation_li_at(backend, start_ts, mutation_li, &primary, budget)
     .await
-  {
-    Ok(prewrite) => prewrite,
-    Err(err) => {
-      rollback_key_li(backend, &key_li, start_ts, budget, now).await;
-      return Err(err.into());
-    }
-  };
-  // One-phase commit already applied the batch at `one_pc_commit_ts`.
-  if prewrite.one_pc_commit_ts != 0 {
-    return Ok(prewrite.one_pc_commit_ts);
-  }
-  let commit_ts = match backend.tso().await {
-    Ok(ts) => ts.max(prewrite.min_commit_ts),
-    Err(err) => {
-      rollback_key_li(backend, &key_li, start_ts, budget, now).await;
-      return Err(err.into());
-    }
-  };
-  let commit = backend
-    .commit(CommitReq {
-      key_li: key_li.clone(),
-      start_ts,
-      commit_ts,
-      primary,
-      budget,
-      now: Instant::now(),
-      request_source: Some("internal_ddl".into()),
-    })
-    .await;
-  if commit.is_err() {
-    rollback_key_li(backend, &key_li, start_ts, budget, now).await;
-  }
-  commit?;
-  Ok(commit_ts)
+    .map_err(into_error)
 }
 
-/// Persists one DDL job row in the default tenant shard.
-pub(crate) async fn put_job<B: KvClient>(
-  backend: &B,
-  job: &DdlJob,
-  budget: TimeoutBudget,
-) -> Result<()> {
-  let shard = shard_of(job.tenant_id, DEFAULT_DDL_SHARD_CNT);
-  let key = job_key(shard, job.tenant_id, job.job_id);
-  commit_mutation_li(
-    backend,
-    vec![MutationEntry::put(&key, &job.encode()?)],
-    budget,
-  )
-  .await?;
-  Ok(())
-}
-
-/// Best-effort release of the locks of one failed metadata transaction.
-async fn rollback_key_li<B: KvClient>(
-  backend: &B,
-  key_li: &[Vec<u8>],
-  start_ts: u64,
-  budget: TimeoutBudget,
-  now: Instant,
-) {
-  let _ = backend
-    .rollback(RollbackReq {
-      key_li: key_li.to_vec(),
-      start_ts,
-      for_update_ts: 0,
-      budget,
-      now,
-    })
-    .await;
+/// Maps a storage-client failure into the DDL error surface.
+fn into_error(err: KvError) -> Error {
+  Error::Kv(err)
 }
 
 /// Bounds-checked reader over a job value.

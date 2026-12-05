@@ -239,6 +239,8 @@ dependencies = [
  "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
+ "anydb_flow",
+ "anydb_grpc",
  "anydb_index",
  "anydb_kv",
  "anydb_kv_proto",
@@ -247,6 +249,7 @@ dependencies = [
  "hio",
  "hipstr",
  "ihash",
+ "log",
  "thiserror 2.0.21",
 ]
 
@@ -566,6 +569,7 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_flow",
+ "anydb_grpc",
  "anydb_kv",
  "anydb_tuple",
  "ctor",

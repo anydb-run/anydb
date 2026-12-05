@@ -45,14 +45,15 @@ pub use fanout::{
   AppendOutcome, AppendPlan, FanoutBudget, OrderedAppendOutcome, OrderedAppendPlan,
 };
 pub use host::{
-  CommitReq, CommitShape, DestroyHost, DiffOutcome, DiffReq, IndexKey, IvmHost, MatViewHost,
-  MoveHost, MoveTxnReq, PartitionHost, RowImage, ScanOrder, ScanPartOutcome, ScanReq, ScanRow,
-  SnapshotReq, SnapshotRow, SwapPhysReq, TriggerEvent, TriggerKind, UniqueIndexSpec, UniqueProbe,
+  DestroyHost, DiffOutcome, DiffReq, IndexKey, IvmApplyReq, IvmHost, IvmMutation, MatViewHost,
+  MoveHost, OrderCol, PartitionCatalogReq, PartitionHost, RowImage, ScanOrder, ScanPartOutcome,
+  ScanReq, ScanRow, SnapshotReq, SnapshotRow, SwapPhysReq, TriggerEvent, TriggerKind,
+  UniqueIndexSpec, UniqueProbe,
 };
 pub use ivm::{
-  AggKind, BaseEvent, IVM_LEASE_FORMAT, IVM_LEASE_LEN, IvmAction, IvmFeature, IvmLease,
-  IvmLeaseGuard, IvmVerdict, JoinShape, LEASE_NO_OWNER, LeaseId, LeaseWindow, ViewShape, acquire,
-  action_for, ivm_lease_key, mark_applied, release, renew,
+  AggKind, BaseEvent, IVM_LEASE_FORMAT, IVM_LEASE_KEY_LEN, IVM_LEASE_LEN, IvmAction, IvmFeature,
+  IvmLease, IvmLeaseGuard, IvmVerdict, JoinShape, LEASE_NO_OWNER, LeaseId, LeaseWindow, ViewShape,
+  acquire, action_for, ivm_lease_key, mark_applied, release, renew,
 };
 pub use matview::{
   ConcurrentRefreshOutcome, FullRefreshOutcome, MatView, UniqueIndex, refresh_concurrently,
@@ -63,4 +64,4 @@ pub use scheme::{
   PartBound, PartPred, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
   PartitionState, PartitionStrategy, PrunedPart, PublicationIdentity, SchemeCfg, TierPlacement,
 };
-pub use value::{BoundValue, FloatKey, PartValue, ValueKind, hash_remainder};
+pub use value::{BoundValue, DecimalKey, FloatKey, PartValue, ValueKind, hash_remainder};

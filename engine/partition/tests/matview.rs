@@ -32,6 +32,8 @@ fn index() -> UniqueIndex {
     partial: false,
     expression: false,
     nulls_not_distinct: false,
+    valid: true,
+    deferrable: false,
   }
 }
 
@@ -77,8 +79,8 @@ fn concurrent_refresh_applies_minimal_symmetric_difference() -> TestResult {
     501,
     vec![row(b"a", b"1"), row(b"b", b"22"), row(b"d", b"4")],
   );
-  let view = build_view(500);
-  let outcome = block_on(refresh_concurrently(&mut host, &view, 501))?;
+  let mut view = build_view(500);
+  let outcome = block_on(refresh_concurrently(&mut host, &mut view, 501))?;
   assert_eq!(outcome.unchanged, 1);
   assert_eq!(outcome.deleted, 1);
   assert_eq!(outcome.updated, 1);
@@ -101,7 +103,7 @@ fn unpopulated_or_unsuitably_indexed_view_is_rejected() -> TestResult {
   let mut host = MemHost::new();
   let mut view = build_view(500);
   view.populated = false;
-  let err = block_on(refresh_concurrently(&mut host, &view, 501)).expect_err("unpopulated");
+  let err = block_on(refresh_concurrently(&mut host, &mut view, 501)).expect_err("unpopulated");
   assert_eq!(err.sqlstate(), "55000");
 
   let mut view = build_view(500);
@@ -111,6 +113,8 @@ fn unpopulated_or_unsuitably_indexed_view_is_rejected() -> TestResult {
     partial: true,
     expression: false,
     nulls_not_distinct: false,
+    valid: true,
+    deferrable: false,
   }];
   let err = validate_concurrent(&view).expect_err("partial index");
   assert_eq!(err.sqlstate(), "55000");
@@ -129,15 +133,15 @@ fn duplicate_snapshot_keys_are_rejected() -> TestResult {
     .snapshot_li
     .insert(500, vec![row(b"a", b"1"), row(b"a", b"1")]);
   host.snapshot_li.insert(501, vec![row(b"a", b"1")]);
-  let view = build_view(500);
-  let err = block_on(refresh_concurrently(&mut host, &view, 501)).expect_err("duplicate old");
+  let mut view = build_view(500);
+  let err = block_on(refresh_concurrently(&mut host, &mut view, 501)).expect_err("duplicate old");
   assert_eq!(err.sqlstate(), "21000");
 
   host.snapshot_li.insert(500, vec![row(b"a", b"1")]);
   host
     .snapshot_li
     .insert(501, vec![row(b"a", b"1"), row(b"a", b"2")]);
-  let err = block_on(refresh_concurrently(&mut host, &view, 501)).expect_err("duplicate new");
+  let err = block_on(refresh_concurrently(&mut host, &mut view, 501)).expect_err("duplicate new");
   assert_eq!(err.sqlstate(), "21000");
   Ok(())
 }
@@ -146,8 +150,8 @@ fn duplicate_snapshot_keys_are_rejected() -> TestResult {
 fn concurrent_refresh_rejects_the_visible_table_as_snapshot() -> TestResult {
   let mut host = MemHost::new();
   host.snapshot_li.insert(500, vec![row(b"a", b"1")]);
-  let view = build_view(500);
-  let err = block_on(refresh_concurrently(&mut host, &view, 500)).expect_err("same table");
+  let mut view = build_view(500);
+  let err = block_on(refresh_concurrently(&mut host, &mut view, 500)).expect_err("same table");
   assert_eq!(err.sqlstate(), "42809");
   assert!(host.diff_log.is_empty());
   Ok(())
@@ -168,8 +172,8 @@ fn concurrent_refresh_handles_interleaved_keys() -> TestResult {
       row(b"e", b"5"),
     ],
   );
-  let view = build_view(500);
-  let outcome = block_on(refresh_concurrently(&mut host, &view, 501))?;
+  let mut view = build_view(500);
+  let outcome = block_on(refresh_concurrently(&mut host, &mut view, 501))?;
   assert_eq!(outcome.unchanged, 1);
   assert_eq!(outcome.deleted, 1);
   assert_eq!(outcome.updated, 1);

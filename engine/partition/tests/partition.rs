@@ -46,6 +46,8 @@ fn range_pred(lower: i64, upper: i64) -> PartPred {
   PartPred::Range {
     lower: vec![bound(lower)],
     upper: vec![bound(upper)],
+    lower_inclusive: true,
+    upper_inclusive: false,
   }
 }
 
@@ -212,11 +214,11 @@ fn attach_and_default_scan_detect_overlap() -> TestResult {
   let mut host = MemHost::new();
   set_matching(&mut host, 9_999, vec![vec![val(50)]]);
   let candidate = range_part("p2", 12, 102, 50, 60);
-  let err = block_on(dir.attach(&host, &[], candidate.clone())).expect_err("default holds row");
+  let err = block_on(dir.attach(&mut host, &[], candidate.clone())).expect_err("default holds row");
   assert_eq!(err.sqlstate(), "42P17");
 
   set_matching(&mut host, 9_999, Vec::new());
-  block_on(dir.attach(&host, &[], candidate))?;
+  block_on(dir.attach(&mut host, &[], candidate))?;
   assert_eq!(dir.route(&[vec![val(55)]])?.phys_table_id, 102);
 
   let mut dir =
@@ -224,13 +226,13 @@ fn attach_and_default_scan_detect_overlap() -> TestResult {
   let mut host = MemHost::new();
   set_matching(&mut host, 7_777, vec![vec![val(5)]]);
   let default = default_part("new_default", 99, 7_777);
-  let err = block_on(dir.create_default(&host, &[], default.clone()))
+  let err = block_on(dir.create_default(&mut host, &[], default.clone()))
     .expect_err("default row belongs to an explicit partition");
   assert_eq!(err.sqlstate(), "42P17");
   set_matching(&mut host, 7_777, Vec::new());
-  block_on(dir.create_default(&host, &[], default))?;
+  block_on(dir.create_default(&mut host, &[], default))?;
   let second = default_part("second", 100, 7_778);
-  assert!(block_on(dir.create_default(&host, &[], second)).is_err());
+  assert!(block_on(dir.create_default(&mut host, &[], second)).is_err());
   Ok(())
 }
 
@@ -276,17 +278,22 @@ fn detach_drains_and_drop_destroys_one_range() -> TestResult {
     false,
   )?);
   let mut host = MemHost::new();
-  let mut fsm = begin_detach(&mut dir, &[0], 77)?;
+  let mut fsm = block_on(begin_detach(&mut host, &mut dir, &[0], 77))?;
   assert_eq!(fsm.phase(), DetachPhase::PendingDetach);
   assert!(matches!(
     partition_state(&dir, &[0])?,
     PartitionState::PendingDetach { fence_ts: 77 }
   ));
   host.drain_cnt.set(2);
-  let poll = block_on(poll_detach(&host, &mut dir, &mut fsm))?;
-  assert!(matches!(poll, DetachPoll::Draining { active_txn_cnt: 2 }));
+  let poll = block_on(poll_detach(&mut host, &mut dir, &mut fsm))?;
+  assert!(matches!(
+    poll,
+    DetachPoll::Draining {
+      pending_node_cnt: 2
+    }
+  ));
   host.drain_cnt.set(0);
-  let poll = block_on(poll_detach(&host, &mut dir, &mut fsm))?;
+  let poll = block_on(poll_detach(&mut host, &mut dir, &mut fsm))?;
   assert!(matches!(poll, DetachPoll::Detached));
   assert_eq!(fsm.phase(), DetachPhase::Detached);
   assert_eq!(partition_state(&dir, &[0])?, PartitionState::Detached);
@@ -302,7 +309,11 @@ fn detach_drains_and_drop_destroys_one_range() -> TestResult {
   host.fail_next_destroy.set(true);
   let err = block_on(drop_partition(&mut host, &mut dir, &[1])).expect_err("destroy failed");
   assert_eq!(err.sqlstate(), "XX000");
-  assert_eq!(partition_state(&dir, &[1])?, PartitionState::Detached);
+  assert_eq!(
+    partition_state(&dir, &[1])?,
+    PartitionState::Attached,
+    "a failed enqueue leaves the directory untouched"
+  );
   let phys = block_on(drop_partition(&mut host, &mut dir, &[1]))?;
   assert_eq!(phys, 102);
   assert_eq!(*host.destroyed_li.borrow(), vec![102]);
@@ -393,23 +404,48 @@ fn ordered_plan_stops_after_limit_rows() -> TestResult {
     );
   }
   let pruned = dir.prune(&[PartPred::All])?;
-  let plan = OrderedAppendPlan::try_new(&scheme, pruned, &[ColId::new(1)], ScanOrder::Asc, 7)
-    .expect("range-aligned plan");
-  let outcome = block_on(plan.execute(&host))?;
+  let plan = OrderedAppendPlan::try_new(
+    &scheme,
+    pruned,
+    &[anydb_partition::OrderCol {
+      col_id: ColId::new(1),
+      order: ScanOrder::Asc,
+    }],
+    7,
+  )
+  .expect("range-aligned plan");
+  let outcome = block_on(plan.execute(&host, &anydb_base::KeyRange::all()))?;
   assert_eq!(outcome.row_li.len(), 7);
   assert_eq!(outcome.part_scanned, 2);
   assert!(outcome.stopped_early);
 
   let pruned = dir.prune(&[PartPred::All])?;
-  let plan = OrderedAppendPlan::try_new(&scheme, pruned, &[ColId::new(1)], ScanOrder::Desc, 7)
-    .expect("descending plan");
-  let outcome = block_on(plan.execute(&host))?;
+  let plan = OrderedAppendPlan::try_new(
+    &scheme,
+    pruned,
+    &[anydb_partition::OrderCol {
+      col_id: ColId::new(1),
+      order: ScanOrder::Desc,
+    }],
+    7,
+  )
+  .expect("descending plan");
+  let outcome = block_on(plan.execute(&host, &anydb_base::KeyRange::all()))?;
   assert_eq!(outcome.part_scanned, 2);
   assert!(outcome.stopped_early);
 
   let pruned = dir.prune(&[PartPred::All])?;
   assert!(
-    OrderedAppendPlan::try_new(&scheme, pruned, &[ColId::new(2)], ScanOrder::Asc, 7).is_none(),
+    OrderedAppendPlan::try_new(
+      &scheme,
+      pruned,
+      &[anydb_partition::OrderCol {
+        col_id: ColId::new(2),
+        order: ScanOrder::Asc,
+      }],
+      7,
+    )
+    .is_none(),
     "non-aligned ordering cannot early-stop"
   );
   Ok(())
@@ -438,10 +474,22 @@ fn ordered_plan_rejects_a_short_non_exhausted_page() -> TestResult {
   );
   host.short_page.set(true);
   let pruned = dir.prune(&[PartPred::All])?;
-  let plan = OrderedAppendPlan::try_new(&scheme, pruned, &[ColId::new(1)], ScanOrder::Asc, 7)
-    .expect("range-aligned plan");
-  let err = block_on(plan.execute(&host)).expect_err("host contract violation");
-  assert_eq!(err.sqlstate(), "XX000");
+  let plan = OrderedAppendPlan::try_new(
+    &scheme,
+    pruned,
+    &[anydb_partition::OrderCol {
+      col_id: ColId::new(1),
+      order: ScanOrder::Asc,
+    }],
+    7,
+  )
+  .expect("range-aligned plan");
+  let outcome = block_on(plan.execute(&host, &anydb_base::KeyRange::all()))?;
+  assert_eq!(
+    outcome.row_li.len(),
+    3,
+    "a short non-exhausted page is paged through instead of rejected"
+  );
   Ok(())
 }
 
@@ -520,8 +568,8 @@ fn drop_subtree_destroys_every_leaf_range() -> TestResult {
   destroyed.sort_unstable();
   assert_eq!(
     destroyed,
-    vec![101, 201, 202],
-    "the partitioned parent and every leaf below it are destroyed"
+    vec![201, 202],
+    "only leaf physical tables of the dropped sub-tree are queued"
   );
   assert!(
     dir.route(&[vec![val(50)], vec![val(1)]]).is_err(),
@@ -531,7 +579,7 @@ fn drop_subtree_destroys_every_leaf_range() -> TestResult {
   block_on(drop_partition(&mut host, &mut dir, &[1]))?;
   let mut destroyed = host.destroyed_li.borrow().clone();
   destroyed.sort_unstable();
-  assert_eq!(destroyed, vec![101, 102, 201, 202, 301, 302]);
+  assert_eq!(destroyed, vec![201, 202, 301, 302]);
   Ok(())
 }
 
@@ -574,8 +622,8 @@ fn drop_depth_three_subtree_skips_intermediate_tables() -> TestResult {
   block_on(drop_partition(&mut host, &mut dir, &[0]))?;
   assert_eq!(
     *host.destroyed_li.borrow(),
-    vec![101, 401],
-    "intermediate non-leaf table 201 owns no storage and is not destroyed"
+    vec![401],
+    "intermediate non-leaf tables own no storage and are not queued"
   );
   Ok(())
 }
@@ -601,12 +649,17 @@ fn detaching_a_subtree_drains_every_leaf_table() -> TestResult {
     ],
   )?;
   let mut dir = PartitionDirectory::new(root);
-  let host = MemHost::new();
-  let mut fsm = begin_detach(&mut dir, &[0], 77)?;
-  host.drain_cnt.set(1);
-  let poll = block_on(poll_detach(&host, &mut dir, &mut fsm))?;
+  let mut host = MemHost::new();
+  let mut fsm = block_on(begin_detach(&mut host, &mut dir, &[0], 77))?;
+  host.drain_cnt.set(3);
+  let poll = block_on(poll_detach(&mut host, &mut dir, &mut fsm))?;
   assert!(
-    matches!(poll, DetachPoll::Draining { active_txn_cnt: 3 }),
+    matches!(
+      poll,
+      DetachPoll::Draining {
+        pending_node_cnt: 3
+      }
+    ),
     "the parent and both leaves each report an active transaction"
   );
   assert!(
@@ -615,7 +668,7 @@ fn detaching_a_subtree_drains_every_leaf_table() -> TestResult {
   );
   host.drain_cnt.set(0);
   assert!(matches!(
-    block_on(poll_detach(&host, &mut dir, &mut fsm))?,
+    block_on(poll_detach(&mut host, &mut dir, &mut fsm))?,
     DetachPoll::Detached
   ));
   Ok(())
