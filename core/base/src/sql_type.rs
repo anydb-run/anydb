@@ -223,7 +223,7 @@ sql_type_table! {
 }
 
 /// Declares the one-dimensional array type of every arrayable scalar type.
-macro_rules! array_type_pairs {
+macro_rules! array_type_pair {
   ($( $scalar:ident => $array:ident ),* $(,)?) => {
     /// Whether this is a one-dimensional array type.
     #[inline]
@@ -257,7 +257,7 @@ macro_rules! array_type_pairs {
 }
 
 impl SqlType {
-  array_type_pairs! {
+  array_type_pair! {
     Bool => BoolArray,
     Bytea => ByteaArray,
     Char => CharArray,

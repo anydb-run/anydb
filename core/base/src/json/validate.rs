@@ -7,19 +7,20 @@ use super::{
   TAG_NULL, TAG_STRING, cmp_key_bytes, read_jentry,
 };
 
-/// Maximum nesting accepted while validating an untrusted binary document.
+/// Maximum JSONB nesting: containers occupy depths `0..MAX_JSON_DEPTH` and
+/// every leaf scalar sits at depth `MAX_JSON_DEPTH` or less.
 pub(super) const MAX_JSON_DEPTH: usize = 64;
 
 /// Validates one container block and every nested container it carries.
 ///
 /// Rejects truncated payloads, trailing bytes, non-monotonic offsets, unknown
 /// tags, malformed scalar payloads, unsorted or duplicate object keys and
-/// nesting deeper than [`MAX_JSON_DEPTH`].
+/// nesting at or deeper than [`MAX_JSON_DEPTH`].
 ///
 /// Returns the subtree nesting depth: `1` for a container without nested
 /// containers, plus one per nested level.
 pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<usize> {
-  if depth > MAX_JSON_DEPTH {
+  if depth >= MAX_JSON_DEPTH {
     return None;
   }
   let header = u32::from_le_bytes(container.get(..4)?.try_into().ok()?);
