@@ -4,7 +4,7 @@ use super::{ForyDecode, ForyEncode, ForyTypeDef};
 use crate::{
   error::{Error, Result},
   meta::{MAX_DEPTH, MetaRead, MetaWrite},
-  schema::TypeDef,
+  schema::{FieldType, TypeDef},
   type_id as tid,
   wire::{Reader, read_root_header},
 };
@@ -244,12 +244,41 @@ fn validate_typedef(wire: &TypeDef, expected: &TypeDef) -> Result<()> {
     if local.tag < 0 && wire.snake_name(index) != expected.snake_name(index) {
       return Err(Error::Corrupt("wire field name does not match"));
     }
+    let local_wire = expected
+      .wire_type(index)
+      .ok_or(Error::Corrupt("wire field type is missing"))?;
     let remote_wire = wire
       .wire_type(index)
       .ok_or(Error::Corrupt("wire field type is missing"))?;
-    if local.ty.wire_id() != remote_wire.id {
-      return Err(Error::Corrupt("wire field type does not match"));
-    }
+    validate_field_type(local_wire, remote_wire)?;
+  }
+  Ok(())
+}
+
+/// Checks one field or collection element type against the wire declaration.
+///
+/// Generic element, key and value types are compared recursively so a decoded
+/// collection cannot borrow a body of a different element type, even when the
+/// collection is empty.
+fn validate_field_type(local: &FieldType, remote: &FieldType) -> Result<()> {
+  if !tid::compatible_wire_id(local.id, remote.id) {
+    return Err(Error::Corrupt("wire field type does not match"));
+  }
+  if local.nullable != remote.nullable {
+    return Err(Error::Corrupt("wire field nullability does not match"));
+  }
+  if local.track_ref != remote.track_ref {
+    return Err(Error::Corrupt(
+      "wire field reference tracking does not match",
+    ));
+  }
+  if local.generic_li.len() != remote.generic_li.len() {
+    return Err(Error::Corrupt(
+      "wire field generic type count does not match",
+    ));
+  }
+  for (local, remote) in local.generic_li.iter().zip(&remote.generic_li) {
+    validate_field_type(local, remote)?;
   }
   Ok(())
 }

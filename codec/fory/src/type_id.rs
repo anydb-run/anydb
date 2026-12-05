@@ -150,7 +150,7 @@ pub const VALUE_NULL: u8 = 0b1_0000;
 /// Map value type is declared by the schema.
 pub const DECL_VALUE_TYPE: u8 = 0b100_000;
 /// Largest chunk emitted in one map header.
-pub const MAP_CHUNK_MAX: usize = 255;
+pub(crate) const MAP_CHUNK_MAX: usize = 255;
 
 /// Whether a wire id names a struct kind.
 pub(crate) const fn is_struct(id: u32) -> bool {
@@ -163,6 +163,12 @@ pub(crate) const fn is_struct(id: u32) -> bool {
 /// Whether a wire id names an enum kind.
 pub(crate) const fn is_enum(id: u32) -> bool {
   matches!(id, ENUM | NAMED_ENUM)
+}
+
+/// Whether two wire ids name the same kind, treating the struct and enum
+/// families as interchangeable members of their own kind.
+pub(crate) const fn compatible_wire_id(local: u32, remote: u32) -> bool {
+  local == remote || (is_struct(local) && is_struct(remote)) || (is_enum(local) && is_enum(remote))
 }
 
 /// Whether a wire id names a dense primitive array.
