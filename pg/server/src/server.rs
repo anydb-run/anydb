@@ -16,8 +16,11 @@ use core::{
 use std::{borrow::Cow, io::Error as IoError, rc::Rc, time::Instant};
 
 use anydb_base::{Error as BaseError, TimeoutKind, now_us};
-use anydb_engine_spi::{HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RawConn, RunOutcome};
-use anydb_net::{CoreCfg, CoreHook, CoreServer, CoreStat, ResumedConn as NetResumedConn};
+use anydb_engine_spi::{
+  HandshakeOutcome, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn,
+  ResumedConn as NetResumedConn, RunOutcome,
+};
+use anydb_net::{CoreCfg, CoreHook, CoreServer, CoreStat};
 use anydb_pg_err::{PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION};
 use anydb_pg_net::{
   CancelRegistry, CancelReq, Conn, Error as AnydbPgNetError, IdleState, Incoming, IoStream,
@@ -628,16 +631,7 @@ where
       idle_deadline_ms,
     } = session;
     self.idle_cancel.borrow_mut().remove(&pid);
-    let mut conn = Conn::from_idle_prefixed(
-      peer,
-      IdleState {
-        io,
-        tls: tls.into_state(),
-        cfg,
-        pool,
-      },
-      &rx_prefix,
-    );
+    let mut conn = Conn::from_idle_prefixed(peer, IdleState { io, tls, cfg, pool }, &rx_prefix);
     if abort.is_aborted() {
       self.release_pid(pid).await;
       let _ = encode::send_error(&mut conn, &cancel_diag());
@@ -746,7 +740,7 @@ where
       session.peer,
       IdleState {
         io,
-        tls: tls.into_state(),
+        tls,
         cfg: session.cfg,
         pool: session.pool,
       },
@@ -835,7 +829,6 @@ where
 {
   type Conn = PgConn<S, R>;
   type Idle = PgIdleSession;
-  type CancelKeyMeta = ();
 
   async fn handshake(&self, raw: RawConn) -> StdResult<HandshakeOutcome<Self::Conn>, BaseError> {
     let incoming = negotiate(raw, &self.net).await.map_err(net_to_base)?;
@@ -870,12 +863,12 @@ where
   ) -> RunOutcome<Self::Idle> {
     let pid = conn.pid;
     match pinned(|| ActiveSession::new(conn).run()).await {
-      Ok(RunEnd::Idle(park)) => RunOutcome::Idle(*park),
-      Ok(RunEnd::Closed { pid }) => RunOutcome::Closed(u64::from(pid)),
+      Ok(RunEnd::Idle(park)) => RunOutcome::Idle(park),
+      Ok(RunEnd::Closed { .. }) => RunOutcome::Closed,
       Err(err) => {
         log::debug!("anydb_pg_server: session ended: {err:?}");
         self.server.registry.remove(pid);
-        RunOutcome::Closed(u64::from(pid))
+        RunOutcome::Closed
       }
     }
   }
@@ -891,6 +884,7 @@ where
   fn try_inline_idle(
     &self,
     _slot: &mut Self::Idle,
+    _tls: IdleTlsMode,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
@@ -940,7 +934,10 @@ where
     }
   }
 
-  fn handle_cancel(&self, pid: u32, secret: &[u8]) -> bool {
+  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
+    let Ok(pid) = u32::try_from(id) else {
+      return false;
+    };
     CancelReq::new(pid, secret).is_some_and(|req| self.server.dispatch_cancel(&req))
   }
 }

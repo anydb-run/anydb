@@ -9,8 +9,8 @@
 
 use core::{future::Future, str::FromStr};
 
-use anydb_base::{EngineKind, Oid, OwnedDatum, SqlType, Tso};
-use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSourceSpi};
+use anydb_base::{Oid, OwnedDatum, SqlType};
+use anydb_engine_spi::{ReplSourceSpi, ReplicaTag};
 use anydb_pg_err::OidMap;
 use anydb_pg_net::{Error as NetError, OwnedReplMsg, PgReplClient, ReplCfg};
 use anydb_pg_proto::{
@@ -25,7 +25,7 @@ use ihash::{HashMap, HashMapExt};
 use crate::{
   error::{Error, Result},
   lsn::{LsnTsoCodec, lsn_text},
-  source::{PgReplSource, REPL_INBOUND_SOURCE, REPL_SOURCE_TAG},
+  source::{PgReplBatch, PgReplSource, REPL_INBOUND_SOURCE, REPL_SOURCE_TAG},
 };
 
 /// Whether a publisher rejection reports that it requires TLS.
@@ -1097,28 +1097,13 @@ impl PgReplSubscriber {
         Either::Right(Err(err)) => return Err(Error::Backend(err.to_string())),
       };
       match message {
-        OwnedReplMsg::XLogData {
-          data,
-          wal_start,
-          wal_end,
-          ..
-        } => {
-          let start_ts = LsnTsoCodec::lsn_to_commit_ts(wal_start)?;
-          let commit_ts = LsnTsoCodec::lsn_to_commit_ts(wal_end)?;
-          let record = LogicalMutation {
-            op: ChangeOp::Put,
-            key: &[],
-            value: Some(&data),
-            old_value: None,
-            start_ts: Tso::new(start_ts),
-            commit_ts: Tso::new(commit_ts),
-            origin: CdcOrigin::Replica(REPL_SOURCE_TAG),
-          };
-          let mutation_li = [record];
-          let batch = LogicalBatch {
-            engine: EngineKind::Pg,
-            resolved_ts: Tso::new(commit_ts),
-            mutation_li: &mutation_li,
+        OwnedReplMsg::XLogData { data, wal_end, .. } => {
+          let record_li = [data.as_slice()];
+          let batch = PgReplBatch {
+            source_tag: ReplicaTag::new(REPL_SOURCE_TAG)
+              .expect("the PostgreSQL replica tag is in 1..=15"),
+            record_li: &record_li,
+            checkpoint_lsn: wal_end,
           };
           let mut source = PgReplSource::new(&mut self.state, &mut *sink);
           source

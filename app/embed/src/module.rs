@@ -5,6 +5,7 @@
 //! port and the isolated keyspace suffix without any `dyn` dispatch, so the
 //! worker-core listener assembly stays fully monomorphized.
 
+use core::time::Duration;
 use std::net::SocketAddr;
 
 use anydb_base::{
@@ -12,7 +13,8 @@ use anydb_base::{
 };
 use anydb_engine_spi::{
   ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, EngineModuleSpi, EngineSessionSpi,
-  IdleSessionSpi, LogicalBatch, ReplSinkSpi, ReplSourceSpi, SessionIdentity,
+  HandshakeOutcome, IdleSessionSpi, LogicalBatch, ProtocolServerSpi, RawConn, ReplSinkSpi,
+  ReplSourceSpi, ReplicaTag, ResumedConn, RunOutcome, SessionIdentity,
 };
 use hio_sync::AbortToken;
 
@@ -36,21 +38,23 @@ pub struct ModuleAuth<const TAG: u8>;
 impl<const TAG: u8> EngineAuthSpi for ModuleAuth<TAG> {
   type Lookup = EngineKind;
 
-  async fn resolve_auth(&mut self, _req: &EngineLoginReq<'_>) -> Result<Self::Lookup, Error> {
+  async fn resolve_auth(&self, _req: &EngineLoginReq<'_>) -> Result<Self::Lookup, Error> {
     Ok(kind_of(TAG))
   }
 
   async fn acquire_conn_lease(
-    &mut self,
+    &self,
     engine: EngineKind,
     tenant_id: TenantId,
     db_id: DatabaseId,
     role_id: RoleId,
   ) -> Result<ConnLease, Error> {
-    Ok(ConnLease::new(engine, tenant_id, db_id, role_id))
+    Ok(ConnLease::new(engine, tenant_id, db_id, role_id, 1, 0))
   }
 
-  fn release_conn_lease(&mut self, _lease: ConnLease) {}
+  async fn release_conn_lease(&self, _lease: ConnLease) -> Result<(), Error> {
+    Ok(())
+  }
 }
 
 /// Session placeholder bound to one protocol module.
@@ -74,13 +78,14 @@ impl<const TAG: u8> IdleSessionSpi for ModuleSession<TAG> {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _overlay: DehydratedOverlay) -> Result<(), Error> {
+  fn rehydrate_overlay(&mut self, _epoch: u64, _payload: &[u8]) -> Result<(), Error> {
     Ok(())
   }
 }
 
 impl<const TAG: u8> EngineSessionSpi for ModuleSession<TAG> {
   const ENGINE: EngineKind = kind_of(TAG);
+  type Idle = Self;
 
   #[inline]
   fn identity(&self) -> &SessionIdentity {
@@ -92,10 +97,16 @@ impl<const TAG: u8> EngineSessionSpi for ModuleSession<TAG> {
     self.budget
   }
 
-  async fn abort_on_timeout(&mut self, _kind: TimeoutKind) {}
+  async fn rollback_on_timeout(&mut self, _kind: TimeoutKind) -> Result<(), Error> {
+    Ok(())
+  }
 
   fn take_usage_slice(&mut self, _window_start_ms: u64) -> Option<UsageSlice> {
     None
+  }
+
+  fn into_idle(self) -> Option<Self::Idle> {
+    Some(self)
   }
 }
 
@@ -106,23 +117,28 @@ pub struct ModuleRepl<const TAG: u8> {
 
 impl<const TAG: u8> ReplSourceSpi for ModuleRepl<TAG> {
   const ENGINE: EngineKind = kind_of(TAG);
+  type Batch<'a>
+    = LogicalBatch<'a>
+  where
+    Self: 'a;
+  type Checkpoint = Tso;
 
   #[inline]
-  fn txn_source_tag(&self) -> u8 {
-    TAG.saturating_add(1)
+  fn txn_source_tag(&self) -> ReplicaTag {
+    ReplicaTag::new(TAG.saturating_add(1)).unwrap_or(ReplicaTag::MIN)
   }
 
-  async fn apply_batch(
-    &mut self,
-    batch: &LogicalBatch<'_>,
-    _abort: &AbortToken,
+  async fn apply_batch<'a>(
+    &'a mut self,
+    batch: &'a Self::Batch<'a>,
+    _abort: &'a AbortToken,
   ) -> Result<Tso, Error> {
     self.checkpoint = batch.resolved_ts;
     Ok(self.checkpoint)
   }
 
   #[inline]
-  fn checkpoint_ts(&self) -> Tso {
+  fn checkpoint(&self) -> Tso {
     self.checkpoint
   }
 }
@@ -145,6 +161,35 @@ impl<const TAG: u8> ReplSinkSpi for ModuleRepl<TAG> {
   }
 }
 
+/// Protocol-server placeholder bound to one protocol module.
+///
+/// The concrete wire server is assembled by the engine's own server crate in a
+/// later wave. Until then this descriptor keeps the static `Server` association
+/// monomorphized and rejects every connection at handshake.
+pub struct ModuleServer<const TAG: u8>;
+
+impl<const TAG: u8> ProtocolServerSpi for ModuleServer<TAG> {
+  type Conn = ();
+  type Idle = ModuleSession<TAG>;
+
+  async fn handshake(&self, _raw: RawConn) -> Result<HandshakeOutcome<Self::Conn>, Error> {
+    Err(Error::Protocol("engine protocol server is not wired yet"))
+  }
+
+  async fn run_active(
+    &self,
+    _conn: Self::Conn,
+    _abort: AbortToken,
+    _idle_park_delay: Duration,
+  ) -> RunOutcome<Self::Idle> {
+    RunOutcome::Closed
+  }
+
+  async fn resume(&self, _idle: ResumedConn<Self::Idle>) -> Result<Self::Conn, Error> {
+    Err(Error::Protocol("engine protocol server is not wired yet"))
+  }
+}
+
 /// Statically registered PostgreSQL module.
 #[cfg(feature = "pg")]
 pub struct PgModule;
@@ -156,6 +201,7 @@ impl EngineModuleSpi for PgModule {
   type Session = ModuleSession<0>;
   type ReplSource = ModuleRepl<0>;
   type ReplSink = ModuleRepl<0>;
+  type Server = ModuleServer<0>;
 }
 
 /// Statically registered MariaDB module.
@@ -169,6 +215,7 @@ impl EngineModuleSpi for MariaDbModule {
   type Session = ModuleSession<1>;
   type ReplSource = ModuleRepl<1>;
   type ReplSink = ModuleRepl<1>;
+  type Server = ModuleServer<1>;
 }
 
 /// Statically registered Oracle module.
@@ -182,6 +229,7 @@ impl EngineModuleSpi for OracleModule {
   type Session = ModuleSession<2>;
   type ReplSource = ModuleRepl<2>;
   type ReplSink = ModuleRepl<2>;
+  type Server = ModuleServer<2>;
 }
 
 /// Statically registered Valkey module.
@@ -195,6 +243,7 @@ impl EngineModuleSpi for ValkeyModule {
   type Session = ModuleSession<3>;
   type ReplSource = ModuleRepl<3>;
   type ReplSink = ModuleRepl<3>;
+  type Server = ModuleServer<3>;
 }
 
 /// Runtime-readable view of one statically registered engine module.

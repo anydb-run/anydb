@@ -3,7 +3,7 @@
 use std::{io, time::Duration};
 
 use anydb_net::{
-  CANCEL_KEY_LEN, CancelRegistry, CancelReq, CancelRouter, Shutdown, derive_cancel_secret,
+  CANCEL_KEY_LEN, CancelHub, CancelRegistry, CancelReq, Shutdown, derive_cancel_secret,
   serve_cancel,
 };
 use hio::{spawn_local, time::timeout, yield_now};
@@ -27,7 +27,7 @@ fn derived_secret_verifies_without_stored_secret() -> io::Result<()> {
   assert!(key.verify(&expected));
 
   let valid = req(11, key.as_bytes())?;
-  assert!(registry.verify_key(&key, &valid));
+  assert!(key.matches_secret(valid.secret_slice()));
   assert!(registry.cancel(&valid));
   assert!(token.is_aborted());
 
@@ -39,7 +39,7 @@ fn derived_secret_verifies_without_stored_secret() -> io::Result<()> {
 
 #[hio::test]
 async fn cancel_router_delivers_and_shutdown_stops_service() -> io::Result<()> {
-  let (router, port_li) = CancelRouter::new(4);
+  let (router, port_li) = CancelHub::new(4);
   assert_eq!(router.core_cnt(), 4);
   // Backend process ids travel as signed 32-bit values and must keep routing.
   for core in 0..router.core_cnt() {

@@ -83,20 +83,19 @@ impl IdleSessionSpi for PgIdleSession {
     let mut payload = Vec::with_capacity(OVERLAY_INITIAL_CAPACITY);
     encode_guc(&mut payload, self.guc.as_deref());
     encode_prep(&mut payload, self.prep.as_deref());
-    // A typical session overlay encodes to a few dozen bytes. Drop the
-    // scratch capacity so a million parked connections retain only the bytes
-    // they actually use instead of one page each.
-    payload.shrink_to_fit();
+    // A typical session overlay encodes to a few dozen bytes. The boxed slice
+    // drops the scratch capacity so a million parked connections retain only
+    // the bytes they actually use.
     self.guc = None;
     self.prep = None;
     Some(DehydratedOverlay {
       epoch: self.conn_epoch,
-      payload,
+      payload: payload.into_boxed_slice(),
     })
   }
 
-  fn rehydrate_overlay(&mut self, overlay: DehydratedOverlay) -> Result<(), anydb_base::Error> {
-    let (guc, prep) = decode_overlay(&overlay.payload);
+  fn rehydrate_overlay(&mut self, _epoch: u64, payload: &[u8]) -> Result<(), anydb_base::Error> {
+    let (guc, prep) = decode_overlay(payload);
     self.guc = guc;
     self.prep = prep;
     Ok(())

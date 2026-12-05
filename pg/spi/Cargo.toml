@@ -19,7 +19,7 @@ hipstr = "0.8.2"
 ihash = "0.2.5"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_engine_spi.workspace = true
+anydb_engine_spi = { workspace = true, default-features = false }
 anydb_pg_err.workspace = true
 # The PostgreSQL wire types (`FieldDescription`, `DataRowFieldList`) live in
 # `pg/proto`, published as `anydb_pg_proto`.

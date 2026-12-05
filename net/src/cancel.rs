@@ -8,11 +8,7 @@
 //! never touches a lock on the hot path.
 
 use core::cell::RefCell;
-use std::{
-  process::id,
-  rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::rc::Rc;
 
 use hio::{
   Either,
@@ -21,6 +17,11 @@ use hio::{
   sync::{AbortSource, AbortToken},
 };
 use ihash::HashMap;
+use ring::{
+  hmac,
+  rand::{SecureRandom, SystemRandom},
+};
+use subtle::ConstantTimeEq;
 
 use crate::Shutdown;
 
@@ -30,6 +31,16 @@ pub const MAX_CANCEL_SECRET_LEN: usize = 256;
 pub const MIN_CANCEL_SECRET_LEN: usize = 4;
 /// Width of the compact keyed MAC that replaces a stored clear-text secret.
 pub const CANCEL_KEY_LEN: usize = 16;
+/// Capacity of one core's cancel inbox.
+///
+/// `CancelRequest` frames are unauthenticated, so an unbounded inbox would let
+/// a flood exhaust a compute node. Cancellation is best effort; a full inbox
+/// drops the request exactly like a lost network packet.
+pub const CANCEL_INBOX_CAP: usize = 1024;
+/// Length of the CSPRNG seed used for the per-process cancel key.
+const CORE_KEY_ENTROPY_LEN: usize = 32;
+/// Attempts made to read the operating-system CSPRNG.
+const CORE_KEY_RNG_ATTEMPT: usize = 8;
 
 /// Compact keyed MAC of one session cancel secret.
 ///
@@ -67,45 +78,51 @@ pub fn derive_cancel_secret(
   conn_epoch: u64,
   proto_ver: u32,
 ) -> CancelKey {
-  let mut buf = [0_u8; CANCEL_KEY_LEN + 4 + 8 + 4];
-  buf[..CANCEL_KEY_LEN].copy_from_slice(core_key);
-  buf[CANCEL_KEY_LEN..CANCEL_KEY_LEN + 4].copy_from_slice(&pid.to_be_bytes());
-  buf[CANCEL_KEY_LEN + 4..CANCEL_KEY_LEN + 12].copy_from_slice(&conn_epoch.to_be_bytes());
-  buf[CANCEL_KEY_LEN + 12..].copy_from_slice(&proto_ver.to_be_bytes());
-  CancelKey(ihash::hash128(&buf).to_be_bytes())
+  let key = hmac::Key::new(hmac::HMAC_SHA256, core_key);
+  let mut ctx = hmac::Context::with_key(&key);
+  ctx.update(&pid.to_be_bytes());
+  ctx.update(&conn_epoch.to_be_bytes());
+  ctx.update(&proto_ver.to_be_bytes());
+  truncate_mac(ctx.sign())
 }
 
-/// Keyed MAC of one protocol secret.
+/// HMAC-SHA-256 of one protocol secret, truncated to [`CANCEL_KEY_LEN`].
 fn secret_mac(core_key: &[u8; CANCEL_KEY_LEN], pid: u32, secret: &[u8]) -> CancelKey {
-  let mut buf = [0_u8; CANCEL_KEY_LEN + 4 + MAX_CANCEL_SECRET_LEN];
-  buf[..CANCEL_KEY_LEN].copy_from_slice(core_key);
-  buf[CANCEL_KEY_LEN..CANCEL_KEY_LEN + 4].copy_from_slice(&pid.to_be_bytes());
-  let end = CANCEL_KEY_LEN + 4 + secret.len();
-  buf[CANCEL_KEY_LEN + 4..end].copy_from_slice(secret);
-  CancelKey(ihash::hash128(&buf[..end]).to_be_bytes())
+  let key = hmac::Key::new(hmac::HMAC_SHA256, core_key);
+  let mut ctx = hmac::Context::with_key(&key);
+  ctx.update(&pid.to_be_bytes());
+  ctx.update(secret);
+  truncate_mac(ctx.sign())
+}
+
+/// Truncates an HMAC tag to the compact cancel key width.
+fn truncate_mac(tag: hmac::Tag) -> CancelKey {
+  let mut out = [0_u8; CANCEL_KEY_LEN];
+  out.copy_from_slice(&tag.as_ref()[..CANCEL_KEY_LEN]);
+  CancelKey(out)
 }
 
 /// Constant-time byte comparison.
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-  if left.len() != right.len() {
-    return false;
-  }
-  let mut diff = 0_u8;
-  for (a, b) in left.iter().zip(right.iter()) {
-    diff |= a ^ b;
-  }
-  diff == 0
+  left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
 /// Process-local key every default registry uses.
+///
+/// The key comes from the operating-system CSPRNG: a clock- or pid-derived
+/// seed is predictable across concurrently started cores and would let one
+/// tenant forge another tenant's cancel secret.
 fn default_core_key() -> [u8; CANCEL_KEY_LEN] {
-  let now = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |dur| dur.as_nanos() as u64);
-  let mut seed = [0_u8; CANCEL_KEY_LEN];
-  seed[..8].copy_from_slice(&now.to_be_bytes());
-  seed[8..12].copy_from_slice(&id().to_be_bytes());
-  ihash::hash128(&seed).to_be_bytes()
+  let rng = SystemRandom::new();
+  let mut seed = [0_u8; CORE_KEY_ENTROPY_LEN];
+  for _ in 0..CORE_KEY_RNG_ATTEMPT {
+    if rng.fill(&mut seed).is_ok() {
+      break;
+    }
+  }
+  let mut key = [0_u8; CANCEL_KEY_LEN];
+  key.copy_from_slice(&seed[..CANCEL_KEY_LEN]);
+  key
 }
 
 /// A cancel request payload carried across cores.
@@ -143,12 +160,9 @@ impl CancelReq {
 }
 
 /// Receiver half of one core's cancel inbox.
-pub type CancelRx = MAsyncRx<mpmc::Seg<CancelReq>>;
+pub type CancelRx = MAsyncRx<mpmc::Ring<CancelReq>>;
 /// Sender half of one core's cancel inbox.
-pub type CancelTx = MAsyncTx<mpmc::Seg<CancelReq>>;
-
-/// Protocol-agnostic alias for the cross-core cancel router.
-pub type CancelRouter = CancelHub;
+pub type CancelTx = MAsyncTx<mpmc::Ring<CancelReq>>;
 
 /// Routes cancel requests from any core to the core that owns the pid.
 #[derive(Clone)]
@@ -178,7 +192,7 @@ impl CancelHub {
     let mut tx_li = Vec::with_capacity(core_cnt);
     let mut port_li = Vec::with_capacity(core_cnt);
     for core in 0..core_cnt {
-      let (tx, rx) = mpmc::unbounded_async::<CancelReq>();
+      let (tx, rx) = mpmc::bounded_async::<CancelReq>(CANCEL_INBOX_CAP);
       tx_li.push(tx);
       port_li.push(CancelPort { core, rx });
     }
@@ -262,6 +276,8 @@ enum VerifyMode {
   Mac(CancelKey),
   /// Server-derived key sent verbatim to the client.
   Derived(CancelKey),
+  /// No usable key was supplied; every request is rejected.
+  Invalid,
 }
 
 /// One registered session: its abort source and verification value.
@@ -309,7 +325,9 @@ impl CancelRegistry {
     let verify = if (MIN_CANCEL_SECRET_LEN..=MAX_CANCEL_SECRET_LEN).contains(&secret.len()) {
       VerifyMode::Mac(secret_mac(&self.core_key, pid, secret))
     } else {
-      VerifyMode::Mac(CancelKey::default())
+      // An out-of-range secret has no valid MAC; mark the entry so no request
+      // can ever match it instead of installing an all-zero key.
+      VerifyMode::Invalid
     };
     self
       .map
@@ -356,18 +374,13 @@ impl CancelRegistry {
           && key.verify(&secret_mac(&self.core_key, req.pid, secret))
       }
       VerifyMode::Derived(key) => key.matches_secret(secret),
+      VerifyMode::Invalid => false,
     };
     if !matched {
       return false;
     }
     entry.source.abort();
     true
-  }
-
-  /// Verifies a request against a derived key without a registry entry.
-  #[inline]
-  pub fn verify_key(&self, key: &CancelKey, req: &CancelReq) -> bool {
-    key.matches_secret(req.secret_slice())
   }
 
   /// Aborts the session registered under `pid` without checking a secret.

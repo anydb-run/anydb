@@ -3,26 +3,35 @@
 //! Tier 0 (active) sessions dehydrate at clean protocol boundaries into Tier 1
 //! (`IdleSlot<S>` stored inline inside [`IdleTcpSet`]). A 1 Hz coarse sweep
 //! enforces `idle_session_timeout` and `AbortToken` cancellations, and promotes
-//! long-idle overlays into Tier 2A (`DeepOverlay` backed by [`PageArena`] with
-//! unused trailing pages discarded).
+//! long-idle overlays into Tier 2A. Cold overlays are packed into a few shared
+//! multi-mebibyte [`PageArena`] blocks: one VMAs per block instead of one per
+//! connection, so a million parked connections stay far below
+//! `vm.max_map_count`.
 
-use core::{cell::Cell, mem::size_of, time::Duration};
+use core::{
+  cell::Cell,
+  mem::{replace, size_of},
+  time::Duration,
+};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::now_us;
 use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTls, ResumedConn};
 use hio::{
-  Either, ReclaimId,
+  ReclaimId,
+  buf::{PageArena, page_byte},
   idle::{IdleEvent, IdleKey, IdleTcpSet, idle_set_with},
-  select,
-  sync::AbortToken,
-  time::sleep_until,
+  sync::{AbortToken, Notify},
   try_register_reclaim, unregister_reclaim,
 };
-use hio_buf::{PageArena, page_byte};
 use hio_trait::ReclaimHook;
 
 use crate::error::{Error, Result};
+
+/// Size of one shared Tier 2A arena block.
+const DEEP_BLOCK_BYTE: usize = 4 * 1024 * 1024;
+/// Parked connections one coarse sweep inspects before yielding the core.
+const SWEEP_BUDGET: usize = 4096;
 
 /// Current coarse Unix wall-clock timestamp in milliseconds.
 #[inline]
@@ -33,18 +42,22 @@ pub fn unix_now_ms() -> u64 {
 /// Shared flag set by the 1 Hz executor reclaim tick.
 ///
 /// The hook cannot borrow the idle set (it may run between polls of the owning
-/// task), so it only records that a reclaim pass is due. The pool consumes the
-/// flag from its own loop and then releases slab pages.
+/// task), so it only records that a reclaim pass is due and wakes the driver
+/// loop. The pool consumes the flag from its own loop and then releases slab
+/// pages, including after the last parked connection disappeared.
 struct ReclaimTick {
   /// Whether a reclaim pass is due.
   due: Cell<bool>,
+  /// Driver wake-up so an empty pool still runs the 1 Hz reclaim pass.
+  wake: Rc<Notify>,
 }
 
 impl ReclaimTick {
-  /// Creates a flag that is not yet due.
-  fn new() -> Self {
+  /// Creates a flag that is not yet due and wakes `wake` when it fires.
+  fn new(wake: Rc<Notify>) -> Self {
     Self {
       due: Cell::new(false),
+      wake,
     }
   }
 }
@@ -53,47 +66,143 @@ impl ReclaimHook for ReclaimTick {
   #[inline]
   fn on_reclaim(&self, _now_ns: u64) {
     self.due.set(true);
+    self.wake.notify_one();
   }
 }
 
-/// Tier 2A cold page arena holding a dehydrated session overlay.
+/// Tier 2A cold overlay handle inside a shared arena block.
 pub struct DeepOverlay {
-  /// Page arena holding the serialized payload.
-  pub page: PageArena,
   /// Session epoch captured at dehydration time.
   pub epoch: u64,
-  /// Valid byte count at the front of `page`.
-  pub len: usize,
+  /// Index of the shared arena block holding the payload.
+  block_idx: usize,
+  /// Byte offset inside the block.
+  offset: usize,
+  /// Valid byte count at `offset`.
+  len: usize,
 }
 
 impl DeepOverlay {
-  /// Moves a hot [`DehydratedOverlay`] into a cold [`PageArena`], discarding
-  /// unused trailing pages.
-  fn from_overlay(overlay: &DehydratedOverlay) -> Result<Self> {
-    let len = overlay.payload.len();
-    let Some(used) = len.checked_add(page_byte()) else {
-      return Err(Error::State("idle overlay exceeds the address space"));
-    };
-    let mut page = PageArena::try_new(used)?;
-    if len > 0 {
-      page.as_mut_slice()[..len].copy_from_slice(&overlay.payload);
+  /// Resident bytes attributed to this overlay for the retention report.
+  #[inline]
+  fn overlay_byte(&self) -> usize {
+    if self.len == 0 {
+      return 0;
     }
-    let tail = len.next_multiple_of(page_byte());
-    let _ = page.discard_range(tail, page.len().saturating_sub(tail));
-    Ok(Self {
-      page,
+    self.len.next_multiple_of(page_byte())
+  }
+}
+
+/// One shared anonymous mapping holding packed cold overlays.
+struct ArenaBlock {
+  /// Mapping all overlays of this block are packed into.
+  arena: PageArena,
+  /// Bytes allocated from the front of the mapping.
+  used: usize,
+  /// Number of live overlays in this block.
+  live_cnt: usize,
+}
+
+/// Shared compact arena used by every Tier 2A overlay of one core.
+///
+/// Overlays are packed back to back in a few multi-MiB mappings. A block that
+/// loses its last overlay returns its physical pages to the kernel while the
+/// address space stays reusable; a dedicated block is only created for an
+/// overlay larger than one shared block.
+struct DeepArena {
+  /// Shared blocks in allocation order.
+  block_li: Vec<ArenaBlock>,
+}
+
+impl DeepArena {
+  /// Creates an arena with no mapping yet.
+  const fn new() -> Self {
+    Self {
+      block_li: Vec::new(),
+    }
+  }
+
+  /// Packs `overlay` into the first block with room, or a fresh block.
+  fn store(&mut self, overlay: &DehydratedOverlay) -> Result<DeepOverlay> {
+    let len = overlay.payload.len();
+    if len == 0 {
+      return Ok(DeepOverlay {
+        epoch: overlay.epoch,
+        block_idx: usize::MAX,
+        offset: 0,
+        len: 0,
+      });
+    }
+    for (block_idx, block) in self.block_li.iter_mut().enumerate() {
+      if block.arena.len() - block.used >= len {
+        let offset = block.used;
+        block.arena.as_mut_slice()[offset..offset + len].copy_from_slice(&overlay.payload);
+        block.used += len;
+        block.live_cnt += 1;
+        return Ok(DeepOverlay {
+          epoch: overlay.epoch,
+          block_idx,
+          offset,
+          len,
+        });
+      }
+    }
+    let cap = if len > DEEP_BLOCK_BYTE {
+      len
+    } else {
+      DEEP_BLOCK_BYTE
+    };
+    let mut arena = PageArena::try_new(cap)?;
+    arena.as_mut_slice()[..len].copy_from_slice(&overlay.payload);
+    let block_idx = self.block_li.len();
+    self.block_li.push(ArenaBlock {
+      arena,
+      used: len,
+      live_cnt: 1,
+    });
+    Ok(DeepOverlay {
       epoch: overlay.epoch,
+      block_idx,
+      offset: 0,
       len,
     })
   }
 
-  /// Restores the [`DehydratedOverlay`] from the cold arena.
-  fn into_overlay(self) -> DehydratedOverlay {
-    let used = self.len.min(self.page.len());
-    let payload = self.page.as_slice()[..used].to_vec();
-    DehydratedOverlay {
-      epoch: self.epoch,
-      payload,
+  /// Borrows the packed payload of `deep`.
+  fn slice(&self, deep: &DeepOverlay) -> &[u8] {
+    let block = &self.block_li[deep.block_idx];
+    &block.arena.as_slice()[deep.offset..deep.offset + deep.len]
+  }
+
+  /// Releases one packed overlay and discards its block once it is empty.
+  fn release(&mut self, deep: &DeepOverlay) {
+    if deep.block_idx == usize::MAX {
+      return;
+    }
+    let block = &mut self.block_li[deep.block_idx];
+    block.live_cnt = block.live_cnt.saturating_sub(1);
+    if block.live_cnt == 0 {
+      let used = block.used;
+      let _ = block.arena.discard_range(0, used);
+      block.used = 0;
+    }
+  }
+
+  /// Drops trailing dedicated blocks and returns empty shared blocks to the kernel.
+  fn reclaim(&mut self) {
+    for block in &mut self.block_li {
+      if block.live_cnt == 0 && block.used != 0 {
+        let used = block.used;
+        let _ = block.arena.discard_range(0, used);
+        block.used = 0;
+      }
+    }
+    while self
+      .block_li
+      .last()
+      .is_some_and(|block| block.live_cnt == 0 && block.arena.len() > DEEP_BLOCK_BYTE)
+    {
+      self.block_li.pop();
     }
   }
 }
@@ -104,7 +213,7 @@ enum IdleOverlayState {
   None,
   /// Tier 1 hot serialized overlay.
   Hot(Box<DehydratedOverlay>),
-  /// Tier 2A cold page-arena overlay after `deep_at_ms`.
+  /// Tier 2A cold overlay packed into the shared arena.
   Deep(Box<DeepOverlay>),
 }
 
@@ -150,26 +259,15 @@ impl<S> IdleSlot<S> {
   /// Resident bytes retained by the Tier 1 hot payload or the Tier 2A arena.
   ///
   /// Tier 1 reports the exact payload capacity. Tier 2A reports the page
-  /// granule that still holds encoded bytes; the deep-sleep transition returns
-  /// the arena's unused trailing pages to the kernel, so they do not count here
-  /// even though the virtual mapping stays addressable.
+  /// granule that still holds encoded bytes; the deep-sleep transition shares
+  /// one mapping across many overlays and returns an empty block to the kernel.
   #[inline]
   pub fn overlay_byte(&self) -> usize {
     match &self.overlay {
       IdleOverlayState::None => 0,
-      IdleOverlayState::Hot(overlay) => overlay.payload.capacity(),
-      IdleOverlayState::Deep(deep) => deep.len.max(1).next_multiple_of(page_byte()),
+      IdleOverlayState::Hot(overlay) => overlay.payload.len(),
+      IdleOverlayState::Deep(deep) => deep.overlay_byte(),
     }
-  }
-
-  /// Archives Tier 1 overlay into Tier 2A cold [`PageArena`] and frees hot `Vec<u8>`.
-  fn deep_sleep(&mut self) -> Result<()> {
-    let IdleOverlayState::Hot(overlay) = &self.overlay else {
-      return Ok(());
-    };
-    let deep = DeepOverlay::from_overlay(overlay)?;
-    self.overlay = IdleOverlayState::Deep(Box::new(deep));
-    Ok(())
   }
 }
 
@@ -267,10 +365,10 @@ impl<S> IdleSweep<S> {
   }
 }
 
-/// Result of awaiting [`IdleConnPool::next_event`].
+/// Result of awaiting [`IdleConnPool::next_event_into`] or [`IdleConnPool::next_event`].
 pub enum IdleWake {
-  /// One or more parked sockets became readable or reported a hangup.
-  Ready(Vec<IdleEvent>),
+  /// `n` ready events were written into the caller buffer.
+  Ready(usize),
   /// The coarse sweep interval elapsed.
   Sweep,
 }
@@ -301,6 +399,10 @@ pub struct IdleConnPool<S: IdleSessionSpi> {
   key_li: Vec<IdleKey>,
   /// Reusable scratch event buffer for [`IdleTcpSet::wait_ready`].
   event_li: Vec<IdleEvent>,
+  /// Shared Tier 2A overlay arena.
+  arena: DeepArena,
+  /// Next key inspected by the budgeted coarse sweep.
+  sweep_cursor: usize,
   /// Coarse sweep interval (typically 1 Hz).
   sweep: Duration,
   /// Monotonic instant of the next coarse sweep.
@@ -318,8 +420,20 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// Returns the driver failure of the underlying idle set.
   pub fn new(sweep: Duration, batch: usize) -> Result<Self> {
+    Self::new_with_notify(sweep, batch, Rc::new(Notify::new()))
+  }
+
+  /// Creates an empty idle pool whose reclaim tick also wakes `wake`.
+  ///
+  /// A driver loop that parks on the same [`Notify`] keeps reaping slab pages
+  /// even after the last parked connection disappeared.
+  ///
+  /// # Errors
+  ///
+  /// Returns the driver failure of the underlying idle set.
+  pub fn new_with_notify(sweep: Duration, batch: usize, wake: Rc<Notify>) -> Result<Self> {
     let set = idle_set_with()?;
-    let reclaim = Rc::new(ReclaimTick::new());
+    let reclaim = Rc::new(ReclaimTick::new(wake));
     // Without a current executor the hook cannot be armed; the pool still
     // reclaims on its own sweep, so this is not an error.
     let reclaim_id = try_register_reclaim(reclaim.clone()).ok();
@@ -333,6 +447,8 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
         };
         batch.max(1)
       ],
+      arena: DeepArena::new(),
+      sweep_cursor: 0,
       sweep,
       next_sweep: Instant::now() + sweep,
       reclaim,
@@ -369,11 +485,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     let overlay = req
       .session
       .dehydrate_overlay()
-      .map_or(IdleOverlayState::None, |mut overlay| {
-        // Protocol encoders reserve a fixed scratch capacity. A parked
-        // connection must retain only the bytes it actually uses, otherwise a
-        // million tiny overlays each pin an oversized heap block.
-        overlay.payload.shrink_to_fit();
+      .map_or(IdleOverlayState::None, |overlay| {
         IdleOverlayState::Hot(Box::new(overlay))
       });
     let slot = IdleSlot {
@@ -460,25 +572,46 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     self.reclaim_idle()
   }
 
+  /// Waits for socket readiness or the coarse sweep timer without allocating.
+  ///
+  /// The sweep deadline is checked before parking, so a busy readiness source
+  /// can never starve the 1 Hz timeout scan in the left-biased `select`.
+  ///
+  /// # Errors
+  ///
+  /// Returns the driver failure of the readiness wait.
+  pub async fn next_event_into(&mut self, out: &mut Vec<IdleEvent>) -> Result<IdleWake> {
+    let now = Instant::now();
+    if now >= self.next_sweep {
+      self.next_sweep = now + self.sweep;
+      return Ok(IdleWake::Sweep);
+    }
+    let cnt = self.set.wait_ready(out.as_mut_slice()).await?;
+    Ok(IdleWake::Ready(cnt))
+  }
+
   /// Waits for socket readiness or the coarse sweep timer.
+  ///
+  /// Convenience wrapper over [`Self::next_event_into`] that keeps the events
+  /// in the pool buffer; call [`Self::event_slice`] to observe them.
   ///
   /// # Errors
   ///
   /// Returns the driver failure of the readiness wait.
   pub async fn next_event(&mut self) -> Result<IdleWake> {
-    let set = &mut self.set;
-    let event_li = &mut self.event_li;
-    let sweep_at = self.next_sweep;
-    match select(set.wait_ready(event_li), sleep_until(sweep_at)).await {
-      Either::Left(res) => {
-        let cnt = res?;
-        Ok(IdleWake::Ready(event_li[..cnt].to_vec()))
-      }
-      Either::Right(()) => {
-        self.next_sweep = Instant::now() + self.sweep;
-        Ok(IdleWake::Sweep)
-      }
+    let now = Instant::now();
+    if now >= self.next_sweep {
+      self.next_sweep = now + self.sweep;
+      return Ok(IdleWake::Sweep);
     }
+    let cnt = self.set.wait_ready(self.event_li.as_mut_slice()).await?;
+    Ok(IdleWake::Ready(cnt))
+  }
+
+  /// Ready events written by the last [`Self::next_event`] call.
+  #[inline]
+  pub fn event_slice(&self, cnt: usize) -> &[IdleEvent] {
+    &self.event_li[..cnt.min(self.event_li.len())]
   }
 
   /// Unparks and rehydrates one connection from a readiness event.
@@ -486,11 +619,50 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     self.resume_key(event.key, event.hup)
   }
 
-  /// Scans parked connections for abort/expiry and promotes cold overlays to Tier 2A.
+  /// Packs one Tier 1 overlay into the shared cold arena in place.
+  fn deep_sleep_key(&mut self, key: IdleKey) -> Result<()> {
+    let overlay = {
+      let Some(slot) = self.set.get_mut(key) else {
+        return Ok(());
+      };
+      match &slot.overlay {
+        IdleOverlayState::Hot(_) => match replace(&mut slot.overlay, IdleOverlayState::None) {
+          IdleOverlayState::Hot(overlay) => *overlay,
+          _ => unreachable!("the overlay was just observed as hot"),
+        },
+        IdleOverlayState::None | IdleOverlayState::Deep(_) => return Ok(()),
+      }
+    };
+    match self.arena.store(&overlay) {
+      Ok(deep) => {
+        if let Some(slot) = self.set.get_mut(key) {
+          slot.overlay = IdleOverlayState::Deep(Box::new(deep));
+        }
+        Ok(())
+      }
+      Err(err) => {
+        if let Some(slot) = self.set.get_mut(key) {
+          slot.overlay = IdleOverlayState::Hot(Box::new(overlay));
+        }
+        Err(err)
+      }
+    }
+  }
+
+  /// Scans a bounded slice of parked connections for abort/expiry and coldens
+  /// overlays whose deep deadline elapsed.
   pub fn sweep(&mut self, now_ms: u64) -> IdleSweep<S> {
+    let mut out = IdleSweep::default();
+    let total = self.key_li.len();
+    if total == 0 {
+      self.sweep_cursor = 0;
+      return out;
+    }
+    let budget = SWEEP_BUDGET.min(total);
+    let start = self.sweep_cursor.min(total - 1);
     let mut expired_li = Vec::new();
-    let mut deep_li = Vec::new();
-    for &key in &self.key_li {
+    for step in 0..budget {
+      let key = self.key_li[(start + step) % total];
       let Some(slot) = self.set.get(key) else {
         continue;
       };
@@ -500,22 +672,14 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       } else if matches!(&slot.overlay, IdleOverlayState::Hot(_))
         && slot.deep_at_ms != 0
         && slot.deep_at_ms <= now_ms
-      {
-        deep_li.push(key);
-      }
-    }
-    let mut out = IdleSweep {
-      resumed_li: Vec::with_capacity(expired_li.len()),
-      ..IdleSweep::default()
-    };
-    for key in deep_li {
-      if let Some(slot) = self.set.get_mut(key)
-        && let Err(err) = slot.deep_sleep()
+        && let Err(err) = self.deep_sleep_key(key)
         && out.first_err.is_none()
       {
         out.first_err = Some(err);
       }
     }
+    self.sweep_cursor = (start + budget) % self.key_li.len().max(1);
+    out.resumed_li.reserve(expired_li.len());
     for key in expired_li {
       out.absorb(self.resume_key(key, false));
     }
@@ -529,7 +693,12 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       ..IdleSweep::default()
     };
     while let Some(&key) = self.key_li.last() {
+      let before = self.key_li.len();
       out.absorb(self.resume_key(key, false));
+      if self.key_li.len() == before {
+        // A stale key has no slot left; drop it so the loop always advances.
+        self.key_li.pop();
+      }
     }
     out
   }
@@ -548,9 +717,9 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
 
   /// Resident bytes retained by every parked overlay.
   ///
-  /// Tier 1 reports the hot payload capacity, which is shrunk to the encoded
-  /// length at park time; Tier 2A reports the cold payload page granule. This
-  /// is the retention figure the high-scale dehydration test asserts.
+  /// Tier 1 reports the exact encoded length; Tier 2A reports the cold payload
+  /// page granule. Shared Tier 2A blocks are reused across many connections,
+  /// so the real mapping count stays far below one VMA per connection.
   pub fn overlay_byte(&self) -> usize {
     self
       .key_li
@@ -564,6 +733,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   #[inline]
   pub fn reclaim_idle(&mut self) -> usize {
     let freed = self.set.reclaim_idle();
+    self.arena.reclaim();
     let live = self.key_li.len();
     if live == 0 {
       self.key_li = Vec::new();
@@ -579,7 +749,10 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   pub fn close_key(&mut self, key: IdleKey) -> Option<u64> {
     let (id, slot_idx) = self.set.get(key).map(|slot| (slot.id, slot.slot_idx))?;
     self.remove_slot(slot_idx);
-    let _ = self.set.close(key);
+    let slot = self.set.close(key)?;
+    if let IdleOverlayState::Deep(deep) = &slot.overlay {
+      self.arena.release(deep);
+    }
     Some(id)
   }
 
@@ -599,7 +772,11 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     };
     self.remove_slot(slot_idx);
     if hup {
-      let _ = self.set.close(key);
+      if let Some(slot) = self.set.close(key)
+        && let IdleOverlayState::Deep(deep) = &slot.overlay
+      {
+        self.arena.release(deep);
+      }
       return IdleResume::closed(id);
     }
     let (io, slot) = match self.set.unpark_with(key) {
@@ -613,15 +790,25 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       overlay,
       ..
     } = slot;
-    let overlay = match overlay {
-      IdleOverlayState::None => None,
-      IdleOverlayState::Hot(overlay) => Some(*overlay),
-      IdleOverlayState::Deep(deep) => Some(deep.into_overlay()),
-    };
-    if let Some(overlay) = overlay
-      && let Err(err) = session.rehydrate_overlay(overlay)
-    {
-      return IdleResume::failed(id, Error::from_base(err));
+    match overlay {
+      IdleOverlayState::None => {}
+      IdleOverlayState::Hot(overlay) => {
+        if let Err(err) = session.rehydrate_overlay(overlay.epoch, &overlay.payload) {
+          return IdleResume::failed(id, Error::from_base(err));
+        }
+      }
+      IdleOverlayState::Deep(deep) => {
+        let outcome = if deep.block_idx == usize::MAX {
+          session.rehydrate_overlay(deep.epoch, &[])
+        } else {
+          let payload = self.arena.slice(&deep);
+          session.rehydrate_overlay(deep.epoch, payload)
+        };
+        self.arena.release(&deep);
+        if let Err(err) = outcome {
+          return IdleResume::failed(id, Error::from_base(err));
+        }
+      }
     }
     IdleResume::resumed(ResumedConn {
       id,

@@ -4,7 +4,7 @@ use std::{cell::Cell, error, rc::Rc};
 
 use anydb_base::{EngineKind, TimeoutBudget, Tso};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg, origin_of};
-use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, ReplSinkSpi};
+use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, ReplSinkSpi, ReplicaTag};
 use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KvError, MockCluster, MockTxn, TxnCfg};
 use anydb_kv_proto::cdcpb;
 use anydb_tuple::encode_i64;
@@ -187,9 +187,9 @@ fn anti_loop_suppresses_every_replica_tag() -> TestResult {
     assert_eq!(change_li.len(), 15);
     for tag in 1..=15 {
       assert!(
-        change_li
-          .iter()
-          .any(|change| change.origin == CdcOrigin::Replica(tag)),
+        change_li.iter().any(
+          |change| change.origin == CdcOrigin::Replica(ReplicaTag::new(tag).expect("valid tag"))
+        ),
         "missing replica tag {tag}"
       );
     }

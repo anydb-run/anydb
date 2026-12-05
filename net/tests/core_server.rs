@@ -10,12 +10,10 @@ use std::{
 
 use anydb_base::Error as BaseError;
 use anydb_engine_spi::{
-  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, ProtocolServerSpi, RunOutcome,
+  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, IdleTlsMode,
+  InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
-use anydb_net::{
-  CancelHub, CancelReq, CoreCfg, CoreServer, IdleParkReq, IdleTls, ListenerCfg, NetListener,
-  RawConn, ResumedConn, Shutdown,
-};
+use anydb_net::{CancelHub, CancelReq, CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
@@ -54,7 +52,7 @@ impl IdleSessionSpi for MockIdle {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _overlay: DehydratedOverlay) -> Result<(), BaseError> {
+  fn rehydrate_overlay(&mut self, _epoch: u64, _payload: &[u8]) -> Result<(), BaseError> {
     Ok(())
   }
 }
@@ -78,7 +76,6 @@ struct MockHandler {
 impl ProtocolServerSpi for MockHandler {
   type Conn = MockConn;
   type Idle = MockIdle;
-  type CancelKeyMeta = ();
 
   async fn handshake(&self, raw: RawConn) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
     match raw {
@@ -101,15 +98,15 @@ impl ProtocolServerSpi for MockHandler {
       let need = 4 - got.len();
       let (res, buf) = conn.io.read(vec![0_u8; need]).await;
       let Ok(cnt) = res else {
-        return RunOutcome::Closed(0);
+        return RunOutcome::Closed;
       };
       if cnt == 0 {
-        return RunOutcome::Closed(0);
+        return RunOutcome::Closed;
       }
       got.extend_from_slice(&buf[..cnt]);
     }
     if conn.io.write_all(got[..4].to_vec()).await.0.is_err() || conn.io.flush().await.is_err() {
-      return RunOutcome::Closed(0);
+      return RunOutcome::Closed;
     }
     // Hold the hot grace period so a concurrent connection proves the driver
     // does not await one session at a time.
@@ -117,16 +114,16 @@ impl ProtocolServerSpi for MockHandler {
       let _ = select(sleep(idle_park_delay), abort.aborted()).await;
     }
     if abort.is_aborted() {
-      return RunOutcome::Closed(0);
+      return RunOutcome::Closed;
     }
-    RunOutcome::Idle(IdleParkReq {
+    RunOutcome::Idle(Box::new(IdleParkReq {
       id: 0,
       io: conn.io,
       tls: IdleTls::Plain,
       abort,
       session: MockIdle { served: 1 },
       deep_at_ms: 0,
-    })
+    }))
   }
 
   async fn resume(&self, idle: ResumedConn<Self::Idle>) -> Result<Self::Conn, BaseError> {
@@ -140,6 +137,7 @@ impl ProtocolServerSpi for MockHandler {
   fn try_inline_idle(
     &self,
     slot: &mut Self::Idle,
+    _tls: IdleTlsMode,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
@@ -152,7 +150,7 @@ impl ProtocolServerSpi for MockHandler {
     }
   }
 
-  fn handle_cancel(&self, _pid: u32, _secret: &[u8]) -> bool {
+  fn handle_cancel(&self, _pid: u64, _secret: &[u8]) -> bool {
     self.cancel_cnt.set(self.cancel_cnt.get() + 1);
     true
   }

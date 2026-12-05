@@ -284,7 +284,7 @@ fn double_release_is_reported_as_underflow() -> TestResult {
   let role_id = RoleId::new(11);
   let lease = plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, role_id)?;
   plane.release_conn(lease)?;
-  let stale = ConnLease::new(EngineKind::Pg, tenant_id, db_id, role_id);
+  let stale = ConnLease::new(EngineKind::Pg, tenant_id, db_id, role_id, 1, 0);
   assert!(matches!(
     plane.release_conn(stale),
     Err(Error::LeaseUnderflow)
@@ -419,7 +419,7 @@ fn engine_auth_spi_drives_the_async_contract() -> TestResult {
       )
       .await?;
     assert_eq!(lease.tenant_id(), TenantId::new(7));
-    plane.release_conn_lease(lease);
+    plane.release_conn_lease(lease).await?;
     Ok::<(), BaseError>(())
   })?;
   Ok(())

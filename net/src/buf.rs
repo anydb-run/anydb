@@ -1,10 +1,11 @@
 //! Pool-backed receive and write buffer shared across protocol transports.
 
+use std::io::ErrorKind;
+
 use hio::{
   IoError, IoResult,
-  buf::{AsyncReadRent, AsyncWriteRent, BufPool, PooledBuf, Slice, WriteRentExt},
+  buf::{AsyncReadRent, AsyncWriteRent, BufPool, IoBuf, IoPair, PooledBuf, Slice, WriteRentExt},
 };
-use hio_buf::IoPair;
 
 /// Buffer that leases blocks from the core buffer pool with heap fallback.
 ///
@@ -16,6 +17,33 @@ pub enum RecvBuf {
   Pooled(PooledBuf),
   /// Heap fallback for payloads larger than every pool class.
   Heap(Vec<u8>),
+}
+
+/// Writes two buffers as one vectored submission, falling back to two ordered
+/// writes when the transport rejects scatter/gather.
+///
+/// A Unix domain socket rejects `writev` with [`ErrorKind::Unsupported`]; the
+/// fallback keeps such a connection usable instead of poisoning it for the
+/// whole response batch. The two buffers are returned untouched in that case.
+async fn write_pair_vec<A, B, S>(first: A, second: B, io: &mut S) -> (IoResult<()>, A, B)
+where
+  A: IoBuf,
+  B: IoBuf,
+  S: AsyncWriteRent,
+{
+  let (res, _cnt, pair) = io.write_vec_all(IoPair::new(first, second)).await;
+  let (first, second) = pair.into_inner();
+  match res {
+    Err(err) if err.kind() == ErrorKind::Unsupported => {
+      let (res, first) = io.write_all(first).await;
+      if res.is_err() {
+        return (res, first, second);
+      }
+      let (res, second) = io.write_all(second).await;
+      (res, first, second)
+    }
+    res => (res, first, second),
+  }
 }
 
 impl RecvBuf {
@@ -69,11 +97,21 @@ impl RecvBuf {
     }
   }
 
-  /// Appends `src`; the caller guarantees the remaining capacity.
+  /// Appends `src`, growing the block when the remaining capacity is too small.
+  ///
+  /// A full pooled block becomes a heap block instead of aborting the process,
+  /// so both variants keep the same append contract.
   pub fn push(&mut self, src: &[u8]) {
     match self {
       Self::Pooled(buf) => {
         let at = buf.len();
+        if buf.cap() - at < src.len() {
+          let mut grown = Vec::with_capacity(at + src.len());
+          grown.extend_from_slice(buf.as_slice());
+          grown.extend_from_slice(src);
+          *self = Self::Heap(grown);
+          return;
+        }
         buf.open_mut(at, src.len()).copy_from_slice(src);
       }
       Self::Heap(vec) => vec.extend_from_slice(src),
@@ -81,13 +119,18 @@ impl RecvBuf {
   }
 
   /// Moves the live bytes starting at `from` to the front and drops the rest.
-  ///
-  /// The caller guarantees `from <= len`.
   pub fn compact(&mut self, from: usize) {
-    let live = self.len() - from;
+    if from == 0 {
+      return;
+    }
+    let len = self.len();
+    if from >= len {
+      self.clear();
+      return;
+    }
+    let live = len - from;
     match self {
       Self::Pooled(buf) => {
-        let len = buf.len();
         buf.as_mut_slice().copy_within(from..len, 0);
         buf.truncate(live);
       }
@@ -118,7 +161,8 @@ impl RecvBuf {
   /// A pooled block pairs with a heap fallback, because [`IoPair`] accepts any
   /// two buffer values. The pair reaches the kernel as one `writev` whenever
   /// the sink accepts it whole, so a frame batch split over two segments
-  /// normally costs one syscall.
+  /// normally costs one syscall. A sink without scatter/gather support, such as
+  /// a Unix domain socket, falls back to two ordered writes.
   pub async fn write_pair_all<S: AsyncWriteRent>(
     first: Self,
     second: Self,
@@ -126,23 +170,19 @@ impl RecvBuf {
   ) -> (IoResult<()>, Self, Self) {
     match (first, second) {
       (Self::Pooled(a), Self::Pooled(b)) => {
-        let (res, _cnt, pair) = io.write_vec_all(IoPair::new(a, b)).await;
-        let (a, b) = pair.into_inner();
+        let (res, a, b) = write_pair_vec(a, b, io).await;
         (res, Self::Pooled(a), Self::Pooled(b))
       }
       (Self::Heap(a), Self::Heap(b)) => {
-        let (res, _cnt, pair) = io.write_vec_all(IoPair::new(a, b)).await;
-        let (a, b) = pair.into_inner();
+        let (res, a, b) = write_pair_vec(a, b, io).await;
         (res, Self::Heap(a), Self::Heap(b))
       }
       (Self::Pooled(a), Self::Heap(b)) => {
-        let (res, _cnt, pair) = io.write_vec_all(IoPair::new(a, b)).await;
-        let (a, b) = pair.into_inner();
+        let (res, a, b) = write_pair_vec(a, b, io).await;
         (res, Self::Pooled(a), Self::Heap(b))
       }
       (Self::Heap(a), Self::Pooled(b)) => {
-        let (res, _cnt, pair) = io.write_vec_all(IoPair::new(a, b)).await;
-        let (a, b) = pair.into_inner();
+        let (res, a, b) = write_pair_vec(a, b, io).await;
         (res, Self::Heap(a), Self::Pooled(b))
       }
     }
@@ -150,35 +190,36 @@ impl RecvBuf {
 
   /// Reads into `start..end` of this buffer and hands ownership back.
   ///
-  /// The caller proves the span lies within capacity; an out-of-bounds span
-  /// replaces the buffer with an empty one instead of panicking.
+  /// The caller proves the span lies within `start <= len`, `start <= end`,
+  /// `end <= cap` and the driver's `u32` offset limit. An out-of-bounds span
+  /// returns the original buffer unchanged instead of losing cached bytes.
   pub async fn read_into<S: AsyncReadRent>(
     self,
     io: &mut S,
     start: usize,
     end: usize,
   ) -> (IoResult<usize>, Self) {
+    let len = self.len();
+    let cap = self.cap();
+    if start > len || start > end || end > cap || end > u32::MAX as usize {
+      return (
+        Err(IoError::invalid_input("receive window out of bounds")),
+        self,
+      );
+    }
     match self {
-      Self::Pooled(inner) => match Slice::new_mut(inner, start, end) {
-        Ok(view) => {
-          let (res, view) = io.read(view).await;
-          (res, Self::Pooled(view.into_inner()))
-        }
-        Err(_) => (
-          Err(IoError::invalid_input("receive window out of bounds")),
-          Self::Heap(Vec::new()),
-        ),
-      },
-      Self::Heap(vec) => match Slice::new_mut(vec, start, end) {
-        Ok(view) => {
-          let (res, view) = io.read(view).await;
-          (res, Self::Heap(view.into_inner()))
-        }
-        Err(_) => (
-          Err(IoError::invalid_input("receive window out of bounds")),
-          Self::Heap(Vec::new()),
-        ),
-      },
+      Self::Pooled(inner) => {
+        let view = Slice::new_mut(inner, start, end)
+          .unwrap_or_else(|_| unreachable!("the receive window was validated above"));
+        let (res, view) = io.read(view).await;
+        (res, Self::Pooled(view.into_inner()))
+      }
+      Self::Heap(vec) => {
+        let view = Slice::new_mut(vec, start, end)
+          .unwrap_or_else(|_| unreachable!("the receive window was validated above"));
+        let (res, view) = io.read(view).await;
+        (res, Self::Heap(view.into_inner()))
+      }
     }
   }
 }

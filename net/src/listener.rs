@@ -154,8 +154,13 @@ impl NetListener {
         {
           log::debug!("anydb_net: TCP_USER_TIMEOUT unavailable: {err:?}");
         }
-        if self.cfg.nodelay {
-          stream.set_nodelay(true)?;
+        if self.cfg.nodelay
+          && let Err(err) = stream.set_nodelay(true)
+        {
+          // A peer that already reset the connection must not turn into an
+          // accept-loop stall; the listening socket already requested nodelay,
+          // so the accepted stream normally inherits it.
+          log::debug!("anydb_net: TCP_NODELAY unavailable: {err:?}");
         }
         Ok(RawConn::Tcp(stream, peer))
       }
@@ -189,6 +194,9 @@ impl NetListener {
   ///
   /// Returns [`Error::NotTcp`] on a UDS listener or forwards accept/TLS errors.
   pub async fn accept_tls(&self, slot: &TlsAcceptorSlot) -> Result<NetConn> {
+    if matches!(&self.kind, ListenerKind::Uds { .. }) {
+      return Err(Error::NotTcp);
+    }
     self.accept_plain().await?.upgrade_tls(slot).await
   }
 

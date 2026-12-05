@@ -274,7 +274,6 @@ dependencies = [
  "anydb_base",
  "hio",
  "hio_sync",
- "hio_tls",
  "hipstr",
 ]
 
@@ -517,16 +516,16 @@ dependencies = [
  "anydb_engine_spi",
  "ctor",
  "hio",
- "hio_buf",
- "hio_tls",
  "hio_trait",
  "hipstr",
  "ihash",
  "log",
  "log_init",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pemfile",
+ "subtle",
  "thiserror 2.0.21",
 ]
 
@@ -624,6 +623,7 @@ name = "anydb_pg_net"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "anydb_engine_spi",
  "anydb_net",
  "anydb_pg_proto",
  "ctor",

@@ -2,14 +2,15 @@
 
 use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
 
-use anydb_net::{IdleTlsMode, ListenerCfg, NetConn, NetListener, TlsAcceptorSlot, TlsSource};
+use anydb_engine_spi::{IdleTls, IdleTlsMode};
+use anydb_net::{ListenerCfg, NetConn, NetListener, TlsAcceptorSlot, TlsSource};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
   tcp::TcpStream,
   time::timeout,
+  tls::TlsConnector,
 };
-use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
@@ -60,12 +61,9 @@ fn client_cfg(material: &CertMaterial, alpn_li: Vec<Vec<u8>>) -> Arc<ClientConfi
 #[hio::test]
 async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
   let mat = CertMaterial::new("db.tenant.local")?;
-  let alpn_li = vec![b"postgresql".to_vec(), b"valkey".to_vec()];
+  let alpn_li = vec![b"valkey".to_vec()];
   let slot = TlsAcceptorSlot::with_alpn(mat.source(), alpn_li).map_err(io::Error::other)?;
-  assert_eq!(
-    slot.alpn_li(),
-    &[b"postgresql".to_vec(), b"valkey".to_vec()]
-  );
+  assert_eq!(slot.alpn_li(), &[b"valkey".to_vec()]);
 
   let listener = NetListener::bind_tcp(
     current_net_core(),
@@ -86,16 +84,16 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
       .map_err(io::Error::other)?;
     assert!(conn.is_tls());
     assert_eq!(conn.sni_host(), Some("db.tenant.local"));
-    if !conn.is_ktls_offloaded() {
-      assert_eq!(conn.alpn(), Some(b"valkey".as_slice()));
-    }
+    // kTLS offload drops the rustls machine, so the negotiated database ALPN
+    // must still survive through the configured protocol list.
+    assert_eq!(conn.alpn(), Some(b"valkey".as_slice()));
     assert_eq!(conn.take_sni().as_deref(), Some("db.tenant.local"));
     assert_eq!(conn.sni_host(), None);
 
     let peer = conn.peer;
-    let (transport, mode) = conn.into_idle_transport().map_err(io::Error::other)?;
-    if mode == IdleTlsMode::UserTls {
-      assert!(transport.tls.is_some());
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
+    if transport.tls.mode() == IdleTlsMode::UserTls {
+      assert!(matches!(transport.tls, IdleTls::UserTls(_)));
     }
     let mut restored = NetConn::from_idle_transport(peer, transport);
     let (res, buf) = restored.io.read(vec![0u8; 4]).await;
@@ -154,9 +152,7 @@ async fn slot_reload_and_install_preserve_alpn() -> io::Result<()> {
       .await
       .map_err(io::Error::other)?;
     assert_eq!(conn.sni_host(), Some("new.tenant.local"));
-    if !conn.is_ktls_offloaded() {
-      assert_eq!(conn.alpn(), Some(b"postgresql".as_slice()));
-    }
+    assert_eq!(conn.alpn(), Some(b"postgresql".as_slice()));
     let (res, buf) = conn.io.read(vec![0u8; 2]).await;
     let n = res?;
     conn.io.write_all(buf[..n].to_vec()).await.0?;

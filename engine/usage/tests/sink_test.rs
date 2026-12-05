@@ -20,7 +20,7 @@ fn slice(cpu_us: u64, window_start_ms: u64) -> UsageSlice {
 
 #[test]
 fn sink_forwards_slices_and_collector_rolls_them_up() {
-  let (mut sink, mut collector) = channel(8);
+  let (sink, mut collector) = channel(8);
   sink.record_slice(slice(10, 1_000));
   sink.record_slice(slice(20, 2_000));
   sink.record_slice(UsageSlice::default());
@@ -48,7 +48,7 @@ fn sink_forwards_slices_and_collector_rolls_them_up() {
 fn flush_persists_every_pending_row() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
-    let (mut sink, mut collector) = channel(4);
+    let (sink, mut collector) = channel(4);
     sink.record_slice(slice(10, 1_000));
     sink.record_slice(slice(20, 3_600_000));
     let store = MemoryUsageStore::new();
@@ -61,7 +61,7 @@ fn flush_persists_every_pending_row() {
 
 #[test]
 fn full_ring_drops_without_blocking_a_worker() {
-  let (mut sink, collector) = channel(1);
+  let (sink, collector) = channel(1);
   sink.record_slice(slice(1, 1_000));
   sink.record_slice(slice(2, 1_000));
   assert_eq!(sink.dropped_cnt(), 1);

@@ -8,17 +8,22 @@ mod auth;
 mod cdc;
 mod metering;
 mod module;
+#[cfg(feature = "server")]
 mod server;
 mod session;
 
 pub use auth::{
   ConnLease, EngineAuthSpi, EngineLoginReq, LoginRoute, ResolvedLogin, SessionIdentity,
 };
-pub use cdc::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi};
+pub use cdc::{
+  CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, MAX_REPLICA_SOURCE_TAG, ReplSinkSpi,
+  ReplSourceSpi, ReplicaTag,
+};
 pub use metering::UsageSinkSpi;
 pub use module::EngineModuleSpi;
+#[cfg(feature = "server")]
 pub use server::{
   HandshakeOutcome, IdleParkReq, IdleTls, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn,
   ResumedConn, RunOutcome,
 };
-pub use session::{DehydratedOverlay, EngineSessionSpi, IdleSessionSpi, SessionAction};
+pub use session::{DehydratedOverlay, EngineSessionSpi, IdleSessionSpi};

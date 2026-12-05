@@ -99,7 +99,7 @@ fn derived_keys_verify_without_a_stored_secret() -> io::Result<()> {
   assert!(key.verify(&expected));
 
   let request = req(5, key.as_bytes())?;
-  assert!(registry.verify_key(&key, &request));
+  assert!(key.matches_secret(request.secret_slice()));
   assert!(registry.cancel(&request));
   assert!(token.is_aborted());
 

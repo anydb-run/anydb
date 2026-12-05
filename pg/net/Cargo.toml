@@ -35,6 +35,7 @@ hio_trait.workspace = true
 hipstr = "0.8.2"
 log = "0.4.35"
 anydb_base.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_net.workspace = true
 anydb_pg_proto.workspace = true
 thiserror = "2.0.21"

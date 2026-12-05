@@ -57,7 +57,7 @@ pub use service::PgReplService;
 pub use sink::{PgReplSink, RowChange, RowOp};
 pub use slot::{SlotState, safe_point, service_id, slot_id, slot_key};
 pub use snapshot::{SnapshotAction, SnapshotRecord, snapshot_key};
-pub use source::{PgReplSource, REPL_INBOUND_SOURCE, REPL_SOURCE_TAG};
+pub use source::{PgReplBatch, PgReplSource, REPL_INBOUND_SOURCE, REPL_SOURCE_TAG};
 pub use subscriber::{
   InboundColumn, InboundRelation, InboundRow, InboundSink, InboundState, InboundValue,
   PgReplSubscriber, SlotCreated, SslMode, SubscriberCfg, SystemIdentity, decode_inbound_row,

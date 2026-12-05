@@ -3,9 +3,9 @@
 use core::time::Duration;
 use std::{net::SocketAddr, path::Path, rc::Rc};
 
+use anydb_engine_spi::RawConn;
 use anydb_net::{
-  CancelReq, IoStream, ListenerCfg, NetConn, NetListener, RawConn, Shutdown, TlsAcceptorSlot,
-  TlsMode,
+  CancelReq, IoStream, ListenerCfg, NetConn, NetListener, Shutdown, TlsAcceptorSlot, TlsMode,
 };
 use hio::{
   Either, JoinHandle,

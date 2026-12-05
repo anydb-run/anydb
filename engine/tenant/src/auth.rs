@@ -5,11 +5,15 @@
 //! lease is accounted in local `ihash` counters, so neither path performs a
 //! cross-keyspace read.
 
-use core::{hash::Hash, result::Result as CoreResult};
+use core::{
+  cell::{Cell, RefCell},
+  hash::Hash,
+  result::Result as CoreResult,
+};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
-  TimeoutCeiling,
+  TimeoutCeiling, now_us,
 };
 use anydb_catalog::BoundedLru;
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
@@ -58,23 +62,45 @@ impl LoginKey {
   }
 }
 
+/// Default lease TTL when no durable `SYS_CONN_LEASE` sweeper is configured.
+pub const DEFAULT_CONN_LEASE_TTL_MS: u64 = 30_000;
+
+/// Shared per-tenant connection counters.
+type TenantConnMap = RefCell<HashMap<(EngineKind, TenantId), u32>>;
+/// Shared per-role connection counters.
+type RoleConnMap = RefCell<HashMap<(EngineKind, TenantId, RoleId), u32>>;
+
 /// Per-core tenant auth plane backed by a `<prefix>_sys` snapshot cache.
+///
+/// The plane is shared by every handshake task of one core, so all mutable
+/// state sits behind `RefCell`/`Cell` and no borrow crosses an await point.
 pub struct TenantPlane {
-  cache: TenantCache,
-  login: BoundedLru<LoginKey, AuthLookup>,
-  tenant_conn: HashMap<(EngineKind, TenantId), u32>,
-  role_conn: HashMap<(EngineKind, TenantId, RoleId), u32>,
+  cache: RefCell<TenantCache>,
+  login: RefCell<BoundedLru<LoginKey, AuthLookup>>,
+  tenant_conn: TenantConnMap,
+  role_conn: RoleConnMap,
+  lease_seq: Cell<u64>,
+  lease_ttl_ms: u64,
 }
 
 impl TenantPlane {
   /// Creates a plane whose per-core caches hold at most `cap` tenants.
   pub fn new(cap: usize) -> Result<Self> {
     Ok(Self {
-      cache: TenantCache::new(cap)?,
-      login: BoundedLru::new(cap).map_err(|_| Error::Capacity { cap })?,
-      tenant_conn: HashMap::with_capacity(cap),
-      role_conn: HashMap::with_capacity(cap),
+      cache: RefCell::new(TenantCache::new(cap)?),
+      login: RefCell::new(BoundedLru::new(cap).map_err(|_| Error::Capacity { cap })?),
+      tenant_conn: RefCell::new(HashMap::with_capacity(cap)),
+      role_conn: RefCell::new(HashMap::with_capacity(cap)),
+      lease_seq: Cell::new(0),
+      lease_ttl_ms: DEFAULT_CONN_LEASE_TTL_MS,
     })
+  }
+
+  /// Overrides the lease TTL written into [`ConnLease::expires_at_ms`].
+  #[must_use]
+  pub const fn with_lease_ttl_ms(mut self, lease_ttl_ms: u64) -> Self {
+    self.lease_ttl_ms = lease_ttl_ms;
+    self
   }
 
   /// Installs one tenant snapshot loaded from `<prefix>_sys`.
@@ -82,8 +108,8 @@ impl TenantPlane {
   /// Cached logins are dropped so no lookup can outlive the metadata revision
   /// that produced it.
   pub fn install_snapshot(&mut self, snapshot: TenantSnapshot) {
-    self.cache.install(snapshot);
-    self.login.clear();
+    self.cache.borrow_mut().install(snapshot);
+    self.login.borrow_mut().clear();
   }
 
   /// Applies one `engine/cdc` invalidation message.
@@ -91,42 +117,44 @@ impl TenantPlane {
   /// The snapshot is evicted and every cached login is dropped; the next login
   /// waits for the reload instead of serving stale credentials or caps.
   pub fn apply_invalidation(&mut self, msg: TenantInvalidation) {
-    self.cache.invalidate(msg.tenant_id);
-    self.login.clear();
+    self.cache.borrow_mut().invalidate(msg.tenant_id);
+    self.login.borrow_mut().clear();
   }
 
   /// Number of resident tenant snapshots.
   #[inline]
   pub fn cached_tenant_cnt(&self) -> usize {
-    self.cache.len()
+    self.cache.borrow().len()
   }
 
   /// Number of cached login lookups.
   #[inline]
   pub fn cached_login_cnt(&self) -> usize {
-    self.login.len()
+    self.login.borrow().len()
   }
 
   /// Resolves one login against the local snapshot cache.
   ///
   /// A `TenantNotResident` miss tells the owner to reload that tenant from
   /// `<prefix>_sys`; the hot path never performs the read itself.
-  pub fn resolve_login(&mut self, req: &EngineLoginReq<'_>) -> Result<AuthLookup> {
+  pub fn resolve_login(&self, req: &EngineLoginReq<'_>) -> Result<AuthLookup> {
     let resolved = req.resolve();
     let tenant_name = resolved.tenant_name.ok_or(Error::UnknownTenant)?;
     let key = LoginKey::new(req, tenant_name, resolved.role_name);
-    if let Some(lookup) = self.login.get(&key) {
+    if let Some(lookup) = self.login.borrow().get(&key) {
       return Ok(lookup);
     }
-    let snapshot = self.cache.tenant_by_name(tenant_name)?;
+    let mut cache = self.cache.borrow_mut();
+    let snapshot = cache.tenant_by_name(tenant_name)?;
     let lookup = build_lookup(&snapshot, req, resolved.role_name)?;
-    self.login.insert(key, lookup.clone());
+    drop(cache);
+    self.login.borrow_mut().insert(key, lookup.clone());
     Ok(lookup)
   }
 
   /// Reserves one connection slot across the tenant, engine and role caps.
   pub fn acquire_conn(
-    &mut self,
+    &self,
     engine: EngineKind,
     tenant_id: TenantId,
     db_id: DatabaseId,
@@ -134,15 +162,13 @@ impl TenantPlane {
   ) -> Result<ConnLease> {
     let snapshot = self
       .cache
+      .borrow()
       .snapshot(tenant_id)
       .ok_or(Error::TenantNotResident { tenant_id })?;
     // Tenant and engine caps aggregate across roles and databases.
     let tenant_cap = snapshot.conn_cap(engine, None);
-    let tenant_used = self
-      .tenant_conn
-      .get(&(engine, tenant_id))
-      .copied()
-      .unwrap_or(0);
+    let mut tenant_conn = self.tenant_conn.borrow_mut();
+    let tenant_used = tenant_conn.get(&(engine, tenant_id)).copied().unwrap_or(0);
     if let Some(cap) = tenant_cap.filter(|cap| tenant_used >= *cap) {
       return Err(Error::ConnLimitExceeded {
         tenant_id,
@@ -158,8 +184,8 @@ impl TenantPlane {
         cap if cap > 0 => Some(cap as u32),
         _ => None,
       });
-    let role_used = self
-      .role_conn
+    let mut role_conn = self.role_conn.borrow_mut();
+    let role_used = role_conn
       .get(&(engine, tenant_id, role_id))
       .copied()
       .unwrap_or(0);
@@ -170,12 +196,20 @@ impl TenantPlane {
         used: role_used,
       });
     }
-    *self.tenant_conn.entry((engine, tenant_id)).or_insert(0) += 1;
-    *self
-      .role_conn
-      .entry((engine, tenant_id, role_id))
-      .or_insert(0) += 1;
-    Ok(ConnLease::new(engine, tenant_id, db_id, role_id))
+    *tenant_conn.entry((engine, tenant_id)).or_insert(0) += 1;
+    *role_conn.entry((engine, tenant_id, role_id)).or_insert(0) += 1;
+    drop(role_conn);
+    drop(tenant_conn);
+    let lease_id = self.lease_seq.get().wrapping_add(1).max(1);
+    self.lease_seq.set(lease_id);
+    Ok(ConnLease::new(
+      engine,
+      tenant_id,
+      db_id,
+      role_id,
+      lease_id,
+      now_ms().saturating_add(self.lease_ttl_ms),
+    ))
   }
 
   /// Releases one previously acquired connection slot.
@@ -183,14 +217,16 @@ impl TenantPlane {
   /// The lease is consumed so a slot is released at most once. A lease whose
   /// counters are already absent reports [`Error::LeaseUnderflow`] instead of
   /// stealing a slot that another connection still holds.
-  pub fn release_conn(&mut self, lease: ConnLease) -> Result<()> {
+  pub fn release_conn(&self, lease: ConnLease) -> Result<()> {
     let tenant_key = (lease.engine(), lease.tenant_id());
     let role_key = (lease.engine(), lease.tenant_id(), lease.role_id());
-    if !self.tenant_conn.contains_key(&tenant_key) || !self.role_conn.contains_key(&role_key) {
+    let mut tenant_conn = self.tenant_conn.borrow_mut();
+    let mut role_conn = self.role_conn.borrow_mut();
+    if !tenant_conn.contains_key(&tenant_key) || !role_conn.contains_key(&role_key) {
       return Err(Error::LeaseUnderflow);
     }
-    decrement(&mut self.tenant_conn, tenant_key);
-    decrement(&mut self.role_conn, role_key);
+    decrement(&mut tenant_conn, tenant_key);
+    decrement(&mut role_conn, role_key);
     Ok(())
   }
 }
@@ -198,15 +234,12 @@ impl TenantPlane {
 impl EngineAuthSpi for TenantPlane {
   type Lookup = AuthLookup;
 
-  async fn resolve_auth(
-    &mut self,
-    req: &EngineLoginReq<'_>,
-  ) -> CoreResult<Self::Lookup, BaseError> {
+  async fn resolve_auth(&self, req: &EngineLoginReq<'_>) -> CoreResult<Self::Lookup, BaseError> {
     self.resolve_login(req).map_err(BaseError::from)
   }
 
   async fn acquire_conn_lease(
-    &mut self,
+    &self,
     engine: EngineKind,
     tenant_id: TenantId,
     db_id: DatabaseId,
@@ -217,11 +250,30 @@ impl EngineAuthSpi for TenantPlane {
       .map_err(BaseError::from)
   }
 
-  fn release_conn_lease(&mut self, lease: ConnLease) {
-    // The SPI consumes the lease; an already-released token has no live
-    // counters and is ignored because the trait cannot report an error here.
-    let _ = self.release_conn(lease);
+  async fn release_conn_lease(&self, lease: ConnLease) -> CoreResult<(), BaseError> {
+    self.release_conn(lease).map_err(BaseError::from)
   }
+
+  async fn renew_conn_lease(
+    &self,
+    lease: &ConnLease,
+    ttl_ms: u64,
+  ) -> CoreResult<ConnLease, BaseError> {
+    Ok(ConnLease::new(
+      lease.engine(),
+      lease.tenant_id(),
+      lease.db_id(),
+      lease.role_id(),
+      lease.lease_id(),
+      now_ms().saturating_add(ttl_ms),
+    ))
+  }
+}
+
+/// Current coarse Unix millisecond timestamp.
+#[inline]
+fn now_ms() -> u64 {
+  u64::try_from(now_us()).unwrap_or(0) / 1000
 }
 
 /// Builds the authenticated identity from one resident snapshot.

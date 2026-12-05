@@ -4,9 +4,7 @@ use core::{mem::size_of, result};
 use std::io;
 
 use anydb_base::Error as AnydbBaseError;
-use hio::{IoError, signal::SignalError};
-use hio_buf::BufError;
-use hio_tls::TlsError;
+use hio::{IoError, buf::BufError, signal::SignalError, tls::TlsError};
 use thiserror::Error;
 
 /// Result alias shared by the network layer.
@@ -40,26 +38,6 @@ pub enum Error {
   #[error("transport is not TCP")]
   NotTcp,
 
-  /// TLS handshake requested while TLS is not configured.
-  #[error("TLS requested but TLS is not configured")]
-  TlsUnavailable,
-
-  /// Plaintext connection rejected because TLS is required.
-  #[error("TLS is required")]
-  TlsRequired,
-
-  /// Startup or handshake timed out.
-  #[error("startup negotiation timed out")]
-  StartupTimeout,
-
-  /// Idle wait timed out.
-  #[error("idle timeout elapsed")]
-  IdleTimeout,
-
-  /// Operation cancelled or transport desynchronized.
-  #[error("transport cancelled or desynchronized")]
-  Cancelled,
-
   /// Transport or pool reached an inconsistent state.
   #[error("{0}")]
   State(&'static str),
@@ -80,15 +58,9 @@ impl Error {
   fn io_kind(&self) -> io::ErrorKind {
     match self {
       Self::Io(err) => err.kind(),
-      Self::Tls(_)
-      | Self::TlsMaterial
-      | Self::TlsUnavailable
-      | Self::TlsRequired
-      | Self::State(_) => io::ErrorKind::InvalidData,
+      Self::Tls(_) | Self::TlsMaterial | Self::State(_) => io::ErrorKind::InvalidData,
       Self::Signal(_) => io::ErrorKind::Other,
       Self::NotTcp => io::ErrorKind::InvalidInput,
-      Self::IdleTimeout | Self::StartupTimeout => io::ErrorKind::TimedOut,
-      Self::Cancelled => io::ErrorKind::Interrupted,
       Self::IdleWouldBlock => io::ErrorKind::WouldBlock,
     }
   }
@@ -102,11 +74,6 @@ impl Error {
       Self::IdleWouldBlock => "idle buffer",
       Self::TlsMaterial => "tls material",
       Self::NotTcp => "not tcp",
-      Self::TlsUnavailable => "tls unavailable",
-      Self::TlsRequired => "tls required",
-      Self::StartupTimeout => "startup timeout",
-      Self::IdleTimeout => "idle timeout",
-      Self::Cancelled => "cancelled",
       Self::State(label) => label,
     }
   }
