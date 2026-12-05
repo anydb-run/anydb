@@ -11,7 +11,7 @@ use ipnet::IpNet;
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use super::temporal::{interval_cmp_micro, interval_span_micro, time_tz_utc, time_tz_utc_micro};
+use super::temporal::{interval_cmp_micro, time_tz_utc, time_tz_utc_micro};
 use crate::{
   datum::{Datum, OwnedDatum, SqlInterval},
   error::Error,
@@ -263,11 +263,9 @@ pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>>
     (SqlType::TimeTz, OwnedDatum::TimeTz(micro, offset)) => {
       Some(time_tz_utc(*micro, *offset).to_le_bytes().to_vec())
     }
-    (SqlType::Interval, OwnedDatum::Interval(value)) => Some(
-      interval_span_micro(value.month, value.day, value.micro)
-        .to_le_bytes()
-        .to_vec(),
-    ),
+    (SqlType::Interval, OwnedDatum::Interval(value)) => {
+      Some(value.cmp_micro().to_le_bytes().to_vec())
+    }
     // Types without a dedicated canonical form (for example `json`, `raw` or
     // `clob`) compare by their stored bytes, so the raw payload is the key.
     (_, OwnedDatum::Text(value)) => Some(value.as_bytes().to_vec()),
@@ -383,8 +381,13 @@ pub(super) fn owned_array_elem_eq(left: &OwnedDatum, right: &OwnedDatum) -> bool
     (OwnedDatum::TimeTz(a_micro, a_offset), OwnedDatum::TimeTz(b_micro, b_offset)) => {
       time_tz_utc(*a_micro, *a_offset) == time_tz_utc(*b_micro, *b_offset)
     }
-    (OwnedDatum::Interval(a), OwnedDatum::Interval(b)) => {
-      interval_span_micro(a.month, a.day, a.micro) == interval_span_micro(b.month, b.day, b.micro)
+    (OwnedDatum::Interval(a), OwnedDatum::Interval(b)) => a.cmp_micro() == b.cmp_micro(),
+    (OwnedDatum::Vector(a), OwnedDatum::Vector(b)) => {
+      a.len() == b.len()
+        && a
+          .iter()
+          .zip(b)
+          .all(|(x, y)| float_eq_pg(f64::from(*x), f64::from(*y)))
     }
     (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => match (
       JsonbRef::from_bytes(a.as_slice()),

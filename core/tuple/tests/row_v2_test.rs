@@ -1,7 +1,7 @@
 //! Byte-exact row v2 vectors cross-checked against TiKV 9 golden fixtures.
 
+use anydb_base::Crc32;
 use anydb_tuple::{Error, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum};
-use crc32fast::Hasher;
 
 type TestResult = Result<(), Error>;
 
@@ -143,7 +143,7 @@ fn checksum_trailer_and_verification() -> TestResult {
   )?;
   let trailer = &encoded[encoded.len() - 9..];
   assert_eq!(trailer[0], 0b1001);
-  let mut hasher = Hasher::new();
+  let mut hasher = Crc32::new();
   hasher.update(&first);
   hasher.update(&second);
   let expected = hasher.finalize();
@@ -194,7 +194,7 @@ fn checksum_uses_ascending_canonical_value() -> TestResult {
       Ok(())
     })?;
 
-  let mut hasher = Hasher::new();
+  let mut hasher = Crc32::new();
   hasher.update(&1000_u64.to_le_bytes());
   hasher.update(&2_u64.to_le_bytes());
   let expected = hasher.finalize();

@@ -14,7 +14,7 @@ use super::{
   elem::{is_text_like_elem, write_fixed_elem_text},
 };
 use crate::{
-  datum::{OwnedDatum, write_date, write_time, write_time_tz},
+  datum::{OwnedDatum, write_date, write_hex_bytea, write_time, write_time_tz},
   error::Error,
   json::JsonbRef,
 };
@@ -68,7 +68,7 @@ fn write_dim_text(
       if idx != 0 {
         out.push(b',');
       }
-      write_elem_text(array, *flat_idx, out);
+      write_pg_array_elem(array, *flat_idx, out);
       *flat_idx += 1;
     }
   } else {
@@ -82,7 +82,8 @@ fn write_dim_text(
   out.push(b'}');
 }
 
-pub(super) fn write_elem_text(array: &SqlArrayRef<'_>, idx: usize, out: &mut Vec<u8>) {
+/// Writes one element as PostgreSQL array literal text.
+pub fn write_pg_array_elem(array: &SqlArrayRef<'_>, idx: usize, out: &mut Vec<u8>) {
   if array.is_null(idx) {
     out.extend_from_slice(b"NULL");
     return;
@@ -127,7 +128,7 @@ fn write_owned_elem_text(datum: &OwnedDatum, out: &mut Vec<u8>) {
     OwnedDatum::Float4(v) => write_float_text(f64::from(*v), out),
     OwnedDatum::Float8(v) => write_float_text(*v, out),
     OwnedDatum::Text(v) => out.extend_from_slice(v.as_bytes()),
-    OwnedDatum::Bytea(raw) => write_bytea_hex(raw.as_slice(), out),
+    OwnedDatum::Bytea(raw) => write_hex_bytea(raw.as_slice(), out),
     OwnedDatum::Uuid(v) => {
       let _ = write!(VecWriter(out), "{v}");
     }
@@ -211,15 +212,6 @@ fn write_timestamp(stamp: Timestamp, out: &mut Vec<u8>) {
   }
   if out.len() == dot + 1 {
     out.truncate(dot);
-  }
-}
-
-fn write_bytea_hex(raw: &[u8], out: &mut Vec<u8>) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  out.extend_from_slice(b"\\x");
-  for &byte in raw {
-    out.push(HEX[usize::from(byte >> 4)]);
-    out.push(HEX[usize::from(byte & 0x0f)]);
   }
 }
 

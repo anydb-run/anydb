@@ -65,9 +65,9 @@ pub enum JsonbKind {
 }
 
 impl JsonbKind {
-  /// PostgreSQL `jsonb_typeof` name.
+  /// Engine-neutral JSON type name, matching `jsonb_typeof` in SQL engines.
   #[inline]
-  pub const fn pg_typeof(self) -> &'static str {
+  pub const fn type_name(self) -> &'static str {
     match self {
       Self::Object => "object",
       Self::Array => "array",

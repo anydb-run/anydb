@@ -26,6 +26,7 @@ pub use builder::SqlArrayBuilder;
 use hipstr::LocalHipByt;
 pub use parse::{ParsedArrayText, parse_array_text};
 pub use reader::SqlArrayRef;
+pub use text::write_pg_array_elem;
 
 use crate::{
   datum::{Datum, OwnedDatum},

@@ -27,14 +27,16 @@ mod timeout;
 mod usage;
 mod version;
 
-pub use array::{ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text};
+pub use array::{
+  ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text, write_pg_array_elem,
+};
 pub use batch::{BatchChunk, ColumnChunk, SelVec};
-pub use checksum::crc32;
+pub use checksum::{Crc32, crc32};
 pub use clock::{now_us, update_wall_clock};
 pub use credential::{AuthCredential, CredentialKind};
 pub use datum::{
-  Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, ROW_INLINE_LEN, RowSlice, SqlInterval, civil_from_day,
-  write_date, write_time, write_time_tz,
+  Datum, MICRO_PER_DAY, OwnedDatum, ROW_INLINE_LEN, RowSlice, SEC_PER_DAY, SqlInterval,
+  civil_from_day, write_date, write_hex_bytea, write_time, write_time_tz,
 };
 pub use diag::SqlDiag;
 pub use engine::{

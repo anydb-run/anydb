@@ -120,7 +120,7 @@ fn call_binary<'a>(
       let key = as_text(second(arg_li)?)?;
       Ok(Datum::Bool(jb.exists_key(key)))
     }
-    FuncId::JsonbTypeof => Ok(Datum::Text(jb.kind().pg_typeof())),
+    FuncId::JsonbTypeof => Ok(Datum::Text(jb.kind().type_name())),
     FuncId::JsonbArrayLength => {
       let Some(len) = jb.array_len() else {
         return Err(Error::InvalidArgument(

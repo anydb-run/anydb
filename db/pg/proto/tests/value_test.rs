@@ -5,15 +5,13 @@ mod common;
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use anydb_base::{
-  Datum, JsonbDoc, OwnedDatum, PG_EPOCH_UNIX_DAY, SqlDecimal, SqlInterval, SqlType,
-};
+use anydb_base::{Datum, JsonbDoc, MICRO_PER_DAY, OwnedDatum, SqlDecimal, SqlInterval, SqlType};
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
-  DecodeBuf, FormatCode, MAX_ARRAY_LEN, PG_EPOCH_UNIX_MICRO, ProtoError, array_oid,
-  decode_array_binary, decode_array_text, decode_pg_array_binary, element_oid, encode_array_binary,
-  encode_array_text, encode_datum_binary, encode_datum_text, encode_datum_typed, type_len,
-  write_pg_array_binary,
+  DecodeBuf, FormatCode, MAX_ARRAY_LEN, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, ProtoError,
+  array_oid, decode_array_binary, decode_array_text, decode_pg_array_binary, element_oid,
+  encode_array_binary, encode_array_text, encode_datum_binary, encode_datum_text,
+  encode_datum_typed, type_len, write_pg_array_binary,
 };
 use ipnet::IpNet;
 use jiff::Timestamp;
@@ -773,7 +771,7 @@ fn temporal_and_extension_text_decode() {
   assert!(buf.decode_text(SqlType::Time, b"-00:00:01.5").is_err());
   assert_eq!(
     buf.decode_text(SqlType::Time, b"24:00:00").unwrap(),
-    Datum::Time(86_400_000_000)
+    Datum::Time(MICRO_PER_DAY)
   );
   assert_eq!(
     buf

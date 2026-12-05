@@ -13,7 +13,9 @@ use super::{
 };
 use crate::{
   array::SqlArrayRef,
-  datum::{Datum, OwnedDatum, write_date, write_time, write_time_tz},
+  datum::{
+    Datum, MICRO_PER_DAY, OwnedDatum, write_date, write_hex_bytea, write_time, write_time_tz,
+  },
   error::Error,
   numeric::SqlDecimal,
 };
@@ -140,13 +142,12 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
     Datum::Float8(value) => write_float_json(value, out),
     Datum::Text(value) => write_escaped_json_str(value, out),
     Datum::Bytea(raw) => {
-      const HEX: &[u8; 16] = b"0123456789abcdef";
-      out.reserve(5 + raw.len().saturating_mul(2));
-      out.push_str("\"\\\\x");
-      for byte in raw {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-      }
+      let mut hex = Vec::with_capacity(2 + raw.len().saturating_mul(2));
+      write_hex_bytea(raw, &mut hex);
+      out.push('"');
+      // The JSON string escapes the leading backslash of `\x<hex>`.
+      out.push('\\');
+      out.push_str(from_utf8(&hex).map_err(|_| Error::InvalidText("bytea hex is not ASCII"))?);
       out.push('"');
     }
     Datum::Uuid(_)
@@ -208,10 +209,10 @@ pub(crate) fn write_scalar_text(datum: Datum<'_>, out: &mut impl fmt::Write) -> 
       let _ = write_date(out, day);
     }
     Datum::Time(micro) => {
-      let _ = write_time(out, micro.rem_euclid(86_400_000_000));
+      let _ = write_time(out, micro.rem_euclid(MICRO_PER_DAY));
     }
     Datum::TimeTz(micro, offset) => {
-      let _ = write_time_tz(out, micro.rem_euclid(86_400_000_000), offset);
+      let _ = write_time_tz(out, micro.rem_euclid(MICRO_PER_DAY), offset);
     }
     Datum::Interval(value) => {
       let _ = write!(out, "{value}");

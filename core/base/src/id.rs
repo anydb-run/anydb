@@ -1,4 +1,7 @@
 //! Tenant and object identifiers plus the shared SQL privilege bits.
+//!
+//! [`Oid`] is an engine-neutral 32-bit catalog object identifier; the
+//! PostgreSQL wire OID mapping lives solely in `db/pg/err::OidMap`.
 
 use core::{
   fmt,
@@ -139,18 +142,13 @@ impl RoleScope {
 define_id!(
   Oid,
   u32,
-  "PostgreSQL object identifier exposed on the wire."
+  "Engine-neutral 32-bit catalog object identifier shared by every SQL engine."
 );
 define_id!(
   StorageEpoch,
   u64,
   "Storage generation used for an O(1) truncate and stale-task isolation."
 );
-
-impl Oid {
-  /// The invalid object identifier.
-  pub const INVALID: Self = Self(0);
-}
 
 impl StorageEpoch {
   /// First generation of a newly created table.

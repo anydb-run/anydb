@@ -79,8 +79,8 @@ pub use startup::{
   StartupParamBuilder, TIME_ZONE,
 };
 pub use value::{
-  DecodeBuf, datum_matches, decode_array_binary, decode_array_text, decode_jsonb_binary,
-  decode_jsonb_text, decode_pg_array_binary, decode_pg_array_binary_with, decode_pg_array_text,
-  encode_array_binary, encode_array_text, encode_datum, encode_datum_binary, encode_datum_text,
-  encode_datum_typed, write_pg_array_binary,
+  DecodeBuf, PG_EPOCH_UNIX_DAY, datum_matches, decode_array_binary, decode_array_text,
+  decode_jsonb_binary, decode_jsonb_text, decode_pg_array_binary, decode_pg_array_binary_with,
+  decode_pg_array_text, encode_array_binary, encode_array_text, encode_datum, encode_datum_binary,
+  encode_datum_text, encode_datum_typed, write_pg_array_binary,
 };

@@ -1,24 +1,47 @@
 //! Calendar, time and interval parsing primitives shared by array element
 //! parsing and text rendering.
 
-use crate::datum::SqlInterval;
+use crate::datum::{MICRO_PER_DAY, SqlInterval};
+
+/// Largest year magnitude accepted from untrusted date text.
+///
+/// The limit keeps the civil-day arithmetic far inside `i64` while covering
+/// every year that a PostgreSQL `date` or `timestamp` can represent.
+const YEAR_LIMIT: i64 = 6_000_000;
 
 /// Days from the Unix epoch for a proleptic Gregorian date.
 fn unix_day_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
   if !(1..=12).contains(&month) || day == 0 || day > month_day_len(year, month) {
     return None;
   }
-  let year = if month <= 2 { year - 1 } else { year };
-  let era = if year >= 0 { year } else { year - 399 } / 400;
-  let year_of_era = year - era * 400;
+  let year = if month <= 2 {
+    year.checked_sub(1)?
+  } else {
+    year
+  };
+  let era = if year >= 0 {
+    year
+  } else {
+    year.checked_sub(399)?
+  } / 400;
+  let year_of_era = year.checked_sub(era.checked_mul(400)?)?;
   let month_prime = if month > 2 {
     i64::from(month - 3)
   } else {
     i64::from(month) + 9
   };
-  let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
-  let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-  Some(era * 146_097 + day_of_era - 719_468)
+  let day_of_year = (153_i64.checked_mul(month_prime)?.checked_add(2)? / 5)
+    .checked_add(i64::from(day))?
+    .checked_sub(1)?;
+  let day_of_era = year_of_era
+    .checked_mul(365)?
+    .checked_add(year_of_era / 4)?
+    .checked_sub(year_of_era / 100)?
+    .checked_add(day_of_year)?;
+  era
+    .checked_mul(146_097)?
+    .checked_add(day_of_era)?
+    .checked_sub(719_468)
 }
 
 fn month_day_len(year: i64, month: u32) -> u32 {
@@ -45,10 +68,10 @@ fn parse_civil_day(body: &str, bc: bool) -> Option<i64> {
   let year: i64 = part_iter.next()?.parse().ok()?;
   let month: u32 = part_iter.next()?.parse().ok()?;
   let day: u32 = part_iter.next()?.parse().ok()?;
-  if part_iter.next().is_some() {
+  if part_iter.next().is_some() || !(-YEAR_LIMIT..=YEAR_LIMIT).contains(&year) {
     return None;
   }
-  let year = if bc { 1 - year } else { year };
+  let year = if bc { 1_i64.checked_sub(year)? } else { year };
   unix_day_from_civil(year, month, day)
 }
 
@@ -182,7 +205,7 @@ pub(super) fn parse_timestamp_micro(text: &str) -> Option<i64> {
   let (clock, offset) = split_offset(rest).unwrap_or((rest, 0));
   let time = parse_time_micro(clock)?;
   day
-    .checked_mul(86_400_000_000)?
+    .checked_mul(MICRO_PER_DAY)?
     .checked_add(time)?
     .checked_sub(i64::from(offset).checked_mul(1_000_000)?)
 }
@@ -246,18 +269,10 @@ pub(super) fn time_tz_utc_micro(raw: &[u8]) -> Option<i128> {
   Some(time_tz_utc(micro, offset))
 }
 
-/// PostgreSQL's comparable microsecond span for interval components.
-///
-/// A month counts as 30 days and a day as 24 hours, matching `interval_cmp`.
-#[inline]
-pub(super) fn interval_span_micro(month: i32, day: i32, micro: i64) -> i128 {
-  i128::from(month) * 2_592_000_000_000 + i128::from(day) * 86_400_000_000 + i128::from(micro)
-}
-
 /// Decodes `interval` bytes into PostgreSQL's comparable microsecond span.
 pub(super) fn interval_cmp_micro(raw: &[u8]) -> Option<i128> {
   let month = i32::from_le_bytes(raw.get(..4)?.try_into().ok()?);
   let day = i32::from_le_bytes(raw.get(4..8)?.try_into().ok()?);
   let micro = i64::from_le_bytes(raw.get(8..16)?.try_into().ok()?);
-  Some(interval_span_micro(month, day, micro))
+  Some(SqlInterval { month, day, micro }.cmp_micro())
 }

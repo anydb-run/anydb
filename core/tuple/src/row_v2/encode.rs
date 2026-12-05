@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use crc32fast::Hasher;
+use anydb_base::Crc32;
 use smallvec::SmallVec;
 
 use super::{
@@ -197,7 +197,7 @@ where
   }
 
   if let Some(spec) = checksum {
-    let mut hasher = Hasher::new();
+    let mut hasher = Crc32::new();
     let mut sink = ChecksumSink(&mut hasher);
     for (id, value) in &non_null {
       canonical(*id, value, &mut sink)?;

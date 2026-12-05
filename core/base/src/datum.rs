@@ -32,11 +32,25 @@ pub struct SqlInterval {
   pub micro: i64,
 }
 
-/// Days from the Unix epoch (1970-01-01) to the PostgreSQL epoch (2000-01-01).
-pub const PG_EPOCH_UNIX_DAY: i32 = 10_957;
-
 /// Microseconds in one second.
 const MICRO_PER_SEC: i64 = 1_000_000;
+
+/// Seconds in one day.
+pub const SEC_PER_DAY: i64 = 86_400;
+
+/// Microseconds in one day.
+pub const MICRO_PER_DAY: i64 = SEC_PER_DAY * MICRO_PER_SEC;
+
+impl SqlInterval {
+  /// Comparable microsecond span using PostgreSQL's `interval_cmp` rule:
+  /// one month counts as 30 days and one day as 24 hours.
+  #[inline]
+  pub fn cmp_micro(self) -> i128 {
+    i128::from(self.month) * 30 * i128::from(MICRO_PER_DAY)
+      + i128::from(self.day) * i128::from(MICRO_PER_DAY)
+      + i128::from(self.micro)
+  }
+}
 
 impl fmt::Display for SqlInterval {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -162,6 +176,17 @@ pub fn write_time_tz(out: &mut impl fmt::Write, micro: i64, offset_sec: i32) -> 
   Ok(())
 }
 
+/// Writes `raw` as lowercase PostgreSQL hex `bytea` text (`\x<hex>`).
+pub fn write_hex_bytea(raw: &[u8], out: &mut Vec<u8>) {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  out.reserve(2 + raw.len().saturating_mul(2));
+  out.extend_from_slice(b"\\x");
+  for &byte in raw {
+    out.push(HEX[usize::from(byte >> 4)]);
+    out.push(HEX[usize::from(byte & 0x0f)]);
+  }
+}
+
 /// A borrowed scalar value.
 ///
 /// Text and byte strings borrow from the record buffer, so decoding a row
@@ -208,8 +233,7 @@ pub enum Datum<'a> {
   /// `date` as days since the Unix epoch (1970-01-01).
   ///
   /// This differs from PostgreSQL's internal representation, which counts
-  /// days from 2000-01-01; the server layer subtracts
-  /// [`PG_EPOCH_UNIX_DAY`] when encoding the binary format.
+  /// days from 2000-01-01; a wire encoder applies the epoch offset.
   Date(i32),
   /// `time` as microseconds since midnight.
   Time(i64),
@@ -220,7 +244,7 @@ pub enum Datum<'a> {
   Interval(SqlInterval),
   /// `vector`: a dense `float4` vector.
   Vector(&'a [f32]),
-  /// `oid`.
+  /// Engine-neutral 32-bit catalog object identifier.
   Oid(u32),
   /// `jsonb`, stored as a validated indexed binary [`JsonbDoc`](crate::JsonbDoc).
   Jsonb(&'a [u8]),
@@ -378,7 +402,7 @@ pub enum OwnedDatum {
   Interval(SqlInterval),
   /// `vector`.
   Vector(Vec<f32>),
-  /// `oid`.
+  /// Engine-neutral 32-bit catalog object identifier.
   Oid(u32),
   /// `jsonb`, stored as a validated indexed binary [`JsonbDoc`](crate::JsonbDoc).
   Jsonb(LocalHipByt<'static>),
