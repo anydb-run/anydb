@@ -162,7 +162,7 @@ impl<'a> DecodeContext<'a> {
   }
 
   /// Reads a nested struct with its inline type metadata.
-  pub fn read_struct<T: ForyDecode<'a> + ForyTypeDef>(&mut self) -> Result<T> {
+  pub(crate) fn read_struct<T: ForyDecode<'a> + ForyTypeDef>(&mut self) -> Result<T> {
     if self.depth >= MAX_DEPTH {
       return Err(Error::Corrupt("struct nesting exceeds the depth limit"));
     }

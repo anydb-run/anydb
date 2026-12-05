@@ -120,35 +120,35 @@ pub const INT128: u32 = 65;
 /// Cross-language flag in the root header bitmap.
 pub const HEAD_XLANG: u8 = 0x01;
 /// Out-of-band payload flag in the root header bitmap.
-pub const HEAD_OUT_OF_BAND: u8 = 0x02;
+pub(crate) const HEAD_OUT_OF_BAND: u8 = 0x02;
 
 /// Null reference flag.
 pub const REF_NULL: i8 = -3;
 /// Shared reference flag.
-pub const REF: i8 = -2;
+pub(crate) const REF: i8 = -2;
 /// Non-null value reference flag.
 pub const REF_NOT_NULL: i8 = -1;
 /// First-time referencable value flag.
-pub const REF_VALUE: i8 = 0;
+pub(crate) const REF_VALUE: i8 = 0;
 
 /// Shared-reference tracking marker in collection and map headers.
-pub const TRACKING_REF: u8 = 0b1;
+pub(crate) const TRACKING_REF: u8 = 0b1;
 /// Shared-reference tracking marker for map values.
-pub const TRACKING_VALUE_REF: u8 = 0b1000;
+pub(crate) const TRACKING_VALUE_REF: u8 = 0b1000;
 /// Null-element marker in collection headers.
-pub const HAS_NULL: u8 = 0b10;
+pub(crate) const HAS_NULL: u8 = 0b10;
 /// Element type is declared by the schema.
 pub const DECL_ELEMENT_TYPE: u8 = 0b100;
 /// Every element has the same type.
 pub const IS_SAME_TYPE: u8 = 0b1000;
 /// Map key is null.
-pub const KEY_NULL: u8 = 0b10;
+pub(crate) const KEY_NULL: u8 = 0b10;
 /// Map key type is declared by the schema.
-pub const DECL_KEY_TYPE: u8 = 0b100;
+pub(crate) const DECL_KEY_TYPE: u8 = 0b100;
 /// Map value is null.
-pub const VALUE_NULL: u8 = 0b1_0000;
+pub(crate) const VALUE_NULL: u8 = 0b1_0000;
 /// Map value type is declared by the schema.
-pub const DECL_VALUE_TYPE: u8 = 0b100_000;
+pub(crate) const DECL_VALUE_TYPE: u8 = 0b100_000;
 /// Largest chunk emitted in one map header.
 pub(crate) const MAP_CHUNK_MAX: usize = 255;
 

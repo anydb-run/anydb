@@ -204,7 +204,11 @@ pub(crate) fn read_body(reader: &mut Reader<'_>, depth: usize, is_struct: bool) 
   let type_id = if register_by_name {
     u32::MAX
   } else {
-    reader.read_var_u32()?
+    let type_id = reader.read_var_u32()?;
+    if type_id == u32::MAX {
+      return Err(Error::Corrupt("numeric type id is reserved"));
+    }
+    type_id
   };
   let mut field_li = Vec::with_capacity(field_count);
   let mut wire_li = Vec::with_capacity(field_count);
@@ -289,10 +293,17 @@ impl MetaWrite {
   }
 }
 
+/// One metadata table slot retaining its TypeDef and struct kind.
+#[derive(Debug, Clone)]
+struct TypeSlot {
+  type_def: Rc<TypeDef>,
+  is_struct: bool,
+}
+
 /// Streaming reader-side metadata table.
 #[derive(Debug, Default)]
 pub struct MetaRead {
-  type_def_li: Vec<Rc<TypeDef>>,
+  type_def_li: Vec<TypeSlot>,
 }
 
 /// One inline value type header.
@@ -348,9 +359,16 @@ impl MetaRead {
     }
     let marker = reader.read_var_u32()?;
     let index = (marker >> 1) as usize;
+    let is_struct = tid::is_struct(id);
     if marker & 1 == 1 {
-      if index >= self.type_def_li.len() {
-        return Err(Error::Corrupt("metadata index is not defined"));
+      let slot = self
+        .type_def_li
+        .get(index)
+        .ok_or(Error::Corrupt("metadata index is not defined"))?;
+      if slot.is_struct != is_struct {
+        return Err(Error::Corrupt(
+          "metadata back-reference kind does not match",
+        ));
       }
       return Ok(WireInfo {
         id,
@@ -361,8 +379,11 @@ impl MetaRead {
     if index != self.type_def_li.len() {
       return Err(Error::Corrupt("metadata index is out of order"));
     }
-    let type_def = TypeDef::from_reader(reader, depth + 1, tid::is_struct(id))?;
-    self.type_def_li.push(Rc::new(type_def));
+    let type_def = TypeDef::from_reader(reader, depth + 1, is_struct)?;
+    self.type_def_li.push(TypeSlot {
+      type_def: Rc::new(type_def),
+      is_struct,
+    });
     Ok(WireInfo {
       id,
       type_def: Some(index),
@@ -375,7 +396,7 @@ impl MetaRead {
     self
       .type_def_li
       .get(index)
-      .map(Rc::as_ref)
+      .map(|slot| slot.type_def.as_ref())
       .ok_or(Error::Corrupt("metadata index is not defined"))
   }
 
@@ -384,7 +405,7 @@ impl MetaRead {
     self
       .type_def_li
       .get(index)
-      .cloned()
+      .map(|slot| slot.type_def.clone())
       .ok_or(Error::Corrupt("metadata index is not defined"))
   }
 }
@@ -428,5 +449,20 @@ impl TypeCatalog {
   /// Looks up one nested struct type.
   pub fn get_type(&self, type_id: u32) -> Option<&TypeDef> {
     self.id_map.get(&type_id)
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn numeric_type_id_rejects_the_reserved_value() {
+    let body = [STRUCT_FLAG | COMPATIBLE_FLAG, 0xff, 0xff, 0xff, 0xff, 0x0f];
+    let mut reader = Reader::new(&body);
+    assert!(matches!(
+      read_body(&mut reader, 0, true),
+      Err(Error::Corrupt("numeric type id is reserved"))
+    ));
   }
 }

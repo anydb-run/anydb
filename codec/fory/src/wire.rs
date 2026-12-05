@@ -121,19 +121,19 @@ impl<'a> Reader<'a> {
 
   /// Current byte offset.
   #[inline]
-  pub const fn position(&self) -> usize {
+  pub(crate) const fn position(&self) -> usize {
     self.pos
   }
 
   /// Number of unread bytes.
   #[inline]
-  pub const fn remaining(&self) -> usize {
+  pub(crate) const fn remaining(&self) -> usize {
     self.buf.len() - self.pos
   }
 
   /// Whether the cursor reached the end.
   #[inline]
-  pub const fn is_empty(&self) -> bool {
+  pub(crate) const fn is_empty(&self) -> bool {
     self.pos == self.buf.len()
   }
 
@@ -148,7 +148,7 @@ impl<'a> Reader<'a> {
 
   /// Advances by `len` bytes and borrows them.
   #[inline]
-  pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+  pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
     let end = self
       .pos
       .checked_add(len)
@@ -163,13 +163,13 @@ impl<'a> Reader<'a> {
 
   /// Skips `len` bytes.
   #[inline]
-  pub fn skip(&mut self, len: usize) -> Result<()> {
+  pub(crate) fn skip(&mut self, len: usize) -> Result<()> {
     self.take(len).map(|_| ())
   }
 
   /// Reads one byte.
   #[inline]
-  pub fn read_u8(&mut self) -> Result<u8> {
+  pub(crate) fn read_u8(&mut self) -> Result<u8> {
     let byte = *self
       .buf
       .get(self.pos)
@@ -180,67 +180,67 @@ impl<'a> Reader<'a> {
 
   /// Reads one signed byte.
   #[inline]
-  pub fn read_i8(&mut self) -> Result<i8> {
+  pub(crate) fn read_i8(&mut self) -> Result<i8> {
     Ok(self.read_u8()? as i8)
   }
 
   /// Reads a little-endian `u16`.
   #[inline]
-  pub fn read_u16(&mut self) -> Result<u16> {
+  pub(crate) fn read_u16(&mut self) -> Result<u16> {
     Ok(u16::from_le_bytes(self.fixed::<2>()?))
   }
 
   /// Reads a little-endian `i16`.
   #[inline]
-  pub fn read_i16(&mut self) -> Result<i16> {
+  pub(crate) fn read_i16(&mut self) -> Result<i16> {
     Ok(i16::from_le_bytes(self.fixed::<2>()?))
   }
 
   /// Reads a little-endian `u32`.
   #[inline]
-  pub fn read_u32(&mut self) -> Result<u32> {
+  pub(crate) fn read_u32(&mut self) -> Result<u32> {
     Ok(u32::from_le_bytes(self.fixed::<4>()?))
   }
 
   /// Reads a little-endian `i32`.
   #[inline]
-  pub fn read_i32(&mut self) -> Result<i32> {
+  pub(crate) fn read_i32(&mut self) -> Result<i32> {
     Ok(i32::from_le_bytes(self.fixed::<4>()?))
   }
 
   /// Reads a little-endian `u64`.
   #[inline]
-  pub fn read_u64(&mut self) -> Result<u64> {
+  pub(crate) fn read_u64(&mut self) -> Result<u64> {
     Ok(u64::from_le_bytes(self.fixed::<8>()?))
   }
 
   /// Reads a little-endian `i64`.
   #[inline]
-  pub fn read_i64(&mut self) -> Result<i64> {
+  pub(crate) fn read_i64(&mut self) -> Result<i64> {
     Ok(i64::from_le_bytes(self.fixed::<8>()?))
   }
 
   /// Reads a little-endian `u128`.
   #[inline]
-  pub fn read_u128(&mut self) -> Result<u128> {
+  pub(crate) fn read_u128(&mut self) -> Result<u128> {
     Ok(u128::from_le_bytes(self.fixed::<16>()?))
   }
 
   /// Reads a little-endian `i128`.
   #[inline]
-  pub fn read_i128(&mut self) -> Result<i128> {
+  pub(crate) fn read_i128(&mut self) -> Result<i128> {
     Ok(i128::from_le_bytes(self.fixed::<16>()?))
   }
 
   /// Reads a little-endian `f32`.
   #[inline]
-  pub fn read_f32(&mut self) -> Result<f32> {
+  pub(crate) fn read_f32(&mut self) -> Result<f32> {
     Ok(f32::from_le_bytes(self.fixed::<4>()?))
   }
 
   /// Reads a little-endian `f64`.
   #[inline]
-  pub fn read_f64(&mut self) -> Result<f64> {
+  pub(crate) fn read_f64(&mut self) -> Result<f64> {
     Ok(f64::from_le_bytes(self.fixed::<8>()?))
   }
 
@@ -268,7 +268,7 @@ impl<'a> Reader<'a> {
   }
 
   /// Reads an unsigned 64-bit LEB128 value.
-  pub fn read_var_u64(&mut self) -> Result<u64> {
+  pub(crate) fn read_var_u64(&mut self) -> Result<u64> {
     let mut value = 0u64;
     for index in 0..9 {
       let byte = self.read_u8()?;
@@ -286,14 +286,14 @@ impl<'a> Reader<'a> {
 
   /// Reads a ZigZag-encoded 32-bit value.
   #[inline]
-  pub fn read_var_i32(&mut self) -> Result<i32> {
+  pub(crate) fn read_var_i32(&mut self) -> Result<i32> {
     let encoded = self.read_var_u32()?;
     Ok(((encoded >> 1) as i32) ^ -((encoded & 1) as i32))
   }
 
   /// Reads a ZigZag-encoded 64-bit value.
   #[inline]
-  pub fn read_var_i64(&mut self) -> Result<i64> {
+  pub(crate) fn read_var_i64(&mut self) -> Result<i64> {
     let encoded = self.read_var_u64()?;
     Ok(((encoded >> 1) as i64) ^ -((encoded & 1) as i64))
   }
@@ -342,13 +342,13 @@ impl<'a> Reader<'a> {
   }
 
   /// Reads a Fory binary sequence and borrows it.
-  pub fn read_bin(&mut self) -> Result<&'a [u8]> {
+  pub(crate) fn read_bin(&mut self) -> Result<&'a [u8]> {
     let len = self.read_var_u32()? as usize;
     self.take(len)
   }
 
   /// Reads a Fory timestamp as `(seconds, nanoseconds)`.
-  pub fn read_timestamp(&mut self) -> Result<(i64, u32)> {
+  pub(crate) fn read_timestamp(&mut self) -> Result<(i64, u32)> {
     let sec = self.read_i64()?;
     let nano = self.read_u32()?;
     if nano >= NANO_PER_SEC {
@@ -358,7 +358,7 @@ impl<'a> Reader<'a> {
   }
 
   /// Reads Fory's tagged signed 64-bit integer.
-  pub fn read_tagged_i64(&mut self) -> Result<i64> {
+  pub(crate) fn read_tagged_i64(&mut self) -> Result<i64> {
     let start = self.pos;
     let low = self.read_u32()?;
     if low & 1 == 0 {
@@ -370,7 +370,7 @@ impl<'a> Reader<'a> {
   }
 
   /// Reads Fory's tagged unsigned 64-bit integer.
-  pub fn read_tagged_u64(&mut self) -> Result<u64> {
+  pub(crate) fn read_tagged_u64(&mut self) -> Result<u64> {
     let start = self.pos;
     let low = self.read_u32()?;
     if low & 1 == 0 {
@@ -390,6 +390,9 @@ pub(crate) fn read_root_header(reader: &mut Reader<'_>) -> Result<()> {
   let head = reader.read_u8()?;
   if head & !(tid::HEAD_XLANG | tid::HEAD_OUT_OF_BAND) != 0 {
     return Err(Error::Corrupt("root header bitmap is invalid"));
+  }
+  if head & tid::HEAD_XLANG == 0 {
+    return Err(Error::Corrupt("non-xlang payloads are unsupported"));
   }
   if head & tid::HEAD_OUT_OF_BAND != 0 {
     return Err(Error::Corrupt("out-of-band payloads are unsupported"));

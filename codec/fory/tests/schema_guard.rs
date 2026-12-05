@@ -599,7 +599,16 @@ fn scalar_element_with_inline_string_metadata_is_rejected() {
 }
 
 #[test]
-fn name_identified_fields_are_ordered_by_snake_case() {
+fn name_registered_type_rejects_empty_name() {
+  let result = TypeDef::new(u32::MAX, "", Vec::new());
+  assert!(matches!(
+    result,
+    Err(Error::Schema("name-registered type must have a name"))
+  ));
+}
+
+#[test]
+fn name_identified_field_is_ordered_by_snake_case() {
   let type_def = TypeDef::new(
     730,
     "MixedCase",
