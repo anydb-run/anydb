@@ -17,6 +17,7 @@ pub(crate) use self::ident::{
 };
 use crate::{
   ast::{Decl, FdlFile, Field, Scalar, TypeExpr},
+  check::validate,
   error::Result,
 };
 
@@ -58,7 +59,7 @@ pub(crate) use wline;
 /// The AST is validated first, so a direct call cannot emit code that fails
 /// because of an unchecked declaration.
 pub fn render_rust(file: &FdlFile<'_>) -> Result<String> {
-  file.validate()?;
+  validate(file)?;
   let ctx = RenderCtx::new(&file.decl_li);
   let full = Feature::new(&file.decl_li);
   let scope = Feature::scope(&file.decl_li);

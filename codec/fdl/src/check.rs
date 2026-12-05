@@ -14,7 +14,7 @@ use crate::{
 const TAG_LIMIT: i64 = 1 << 29;
 
 pub(crate) fn validate(file: &FdlFile<'_>) -> Result<()> {
-  let mut checker = Checker::new(file.source());
+  let mut checker = Checker::new(file.source);
   checker.collect(&file.decl_li, &mut Vec::new())?;
   checker.check(&file.decl_li, &mut Vec::new())?;
   checker.detect_cycle()?;

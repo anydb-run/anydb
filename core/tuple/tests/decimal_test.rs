@@ -222,7 +222,7 @@ fn chunk_decimal_decodes_multi_word_fraction() -> TestResult {
 }
 
 #[test]
-fn chunk_decimal_rejects_malformed_structs() {
+fn chunk_decimal_rejects_malformed_struct() {
   assert!(decode_chunk_decimal(&[0_u8; 39]).is_err());
   assert!(decode_chunk_decimal(&[0_u8; 41]).is_err());
 
