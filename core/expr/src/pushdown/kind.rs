@@ -55,7 +55,7 @@ pub(super) fn comparison_class(kind: Option<SqlType>) -> Option<u8> {
 }
 
 /// Whether two classes compare exactly without losing precision or sign.
-pub(super) fn classes_compatible(left: Option<u8>, right: Option<u8>) -> bool {
+pub(super) fn class_compatible(left: Option<u8>, right: Option<u8>) -> bool {
   match (left, right) {
     (Some(left), Some(right)) if left == right => true,
     // A bounded decimal holds every 64-bit integer exactly.
@@ -243,26 +243,5 @@ pub(super) fn merge_prec(
   match (acc, value) {
     (Some(left), Some(right)) => Some(left.max(right)),
     _ => None,
-  }
-}
-
-/// Precision of a binary result, treating non-numeric operands as neutral.
-pub(super) fn binary_prec(
-  left: Option<SqlType>,
-  left_prec: Option<u16>,
-  right: Option<SqlType>,
-  right_prec: Option<u16>,
-) -> Option<u16> {
-  match (
-    left == Some(SqlType::Numeric),
-    right == Some(SqlType::Numeric),
-  ) {
-    (true, true) => match (left_prec, right_prec) {
-      (Some(left), Some(right)) => Some(left.max(right)),
-      _ => None,
-    },
-    (true, false) => left_prec,
-    (false, true) => right_prec,
-    (false, false) => None,
   }
 }

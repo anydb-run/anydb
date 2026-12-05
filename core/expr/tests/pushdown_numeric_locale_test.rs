@@ -19,7 +19,10 @@ fn policy_of(
 
 #[test]
 fn cast_to_text_family_keeps_locale_collation() {
-  let locale_hint = [ColumnHint::new(SqlType::Text).with_collation(CollationHint::Locale)];
+  let locale_hint = [ColumnHint {
+    collation: CollationHint::Locale,
+    ..ColumnHint::new(SqlType::Text)
+  }];
   let hint = SchemaHint::new(&locale_hint, &[]);
   for to in [
     SqlType::Varchar,

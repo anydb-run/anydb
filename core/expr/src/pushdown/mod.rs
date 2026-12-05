@@ -62,13 +62,6 @@ impl ColumnHint {
       collation: CollationHint::C,
     }
   }
-
-  /// Sets the collation class.
-  #[inline]
-  pub const fn with_collation(mut self, collation: CollationHint) -> Self {
-    self.collation = collation;
-    self
-  }
 }
 
 /// Schema facts for the expression's column and parameter slots.
@@ -173,7 +166,7 @@ impl TiKvPushdownPolicy {
 
   /// Combines two child policies, keeping the stronger restriction.
   #[inline]
-  pub const fn merge(self, other: Self) -> Self {
+  pub(super) const fn merge(self, other: Self) -> Self {
     match (self, other) {
       (Self::LocalOnly, _) | (_, Self::LocalOnly) => Self::LocalOnly,
       (Self::GuardPushable(left), Self::GuardPushable(right)) => {

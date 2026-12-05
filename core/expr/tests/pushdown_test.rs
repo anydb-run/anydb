@@ -261,7 +261,10 @@ fn regex_and_locale_text_are_local_only() {
   ];
   assert!(policy_of(&regex, ExprId(2), &hint).is_local());
 
-  let locale_hint = [ColumnHint::new(SqlType::Text).with_collation(CollationHint::Locale)];
+  let locale_hint = [ColumnHint {
+    collation: CollationHint::Locale,
+    ..ColumnHint::new(SqlType::Text)
+  }];
   let locale = SchemaHint::new(&locale_hint, &[]);
   let compare = [
     ExprNode::Column(0),
@@ -416,7 +419,10 @@ fn case_result_type_ignores_when_condition() {
 
   let locale_hint = [
     ColumnHint::new(SqlType::Bool),
-    ColumnHint::new(SqlType::Text).with_collation(CollationHint::Locale),
+    ColumnHint {
+      collation: CollationHint::Locale,
+      ..ColumnHint::new(SqlType::Text)
+    },
   ];
   let locale = SchemaHint::new(&locale_hint, &[]);
   let node_li = [
@@ -480,8 +486,14 @@ fn is_distinct_and_null_if_mirror_equality_guard() {
   assert!(policy_of(&null_if, ExprId(2), &numeric).is_local());
 
   let locale_hint = [
-    ColumnHint::new(SqlType::Text).with_collation(CollationHint::Locale),
-    ColumnHint::new(SqlType::Text).with_collation(CollationHint::Locale),
+    ColumnHint {
+      collation: CollationHint::Locale,
+      ..ColumnHint::new(SqlType::Text)
+    },
+    ColumnHint {
+      collation: CollationHint::Locale,
+      ..ColumnHint::new(SqlType::Text)
+    },
   ];
   let locale = SchemaHint::new(&locale_hint, &[]);
   assert!(policy_of(&is_distinct, ExprId(2), &locale).is_local());
@@ -539,7 +551,10 @@ fn null_against_non_comparable_type_stays_local() {
 
 #[test]
 fn null_against_locale_text_stays_local() {
-  let locale_hint = [ColumnHint::new(SqlType::Text).with_collation(CollationHint::Locale)];
+  let locale_hint = [ColumnHint {
+    collation: CollationHint::Locale,
+    ..ColumnHint::new(SqlType::Text)
+  }];
   let equal = [
     ExprNode::Null,
     ExprNode::Column(0),

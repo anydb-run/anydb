@@ -269,7 +269,7 @@ impl<'a> ExprIr<'a> {
 
   /// Argument at `index`, or `None` when the index is out of range.
   #[inline]
-  pub const fn arg(&self, index: u32) -> Option<ExprId> {
+  pub(crate) const fn arg(&self, index: u32) -> Option<ExprId> {
     if (index as usize) < self.arg_li.len() {
       Some(self.arg_li[index as usize])
     } else {

@@ -6,8 +6,8 @@ use super::{
   super::{
     CollationHint, PushdownGuard, TiKvPushdownPolicy,
     kind::{
-      COMPARE_TEXT, binary_prec, classes_compatible, comparison_class, integer_fits_f64, is_float,
-      is_integer, is_text, is_unsigned_integer, merge_collation, merge_kind, same_integer_sign,
+      COMPARE_TEXT, class_compatible, comparison_class, integer_fits_f64, is_float, is_integer,
+      is_text, is_unsigned_integer, merge_collation, merge_kind, same_integer_sign,
     },
   },
   NodeInfo,
@@ -26,7 +26,7 @@ pub(super) fn binary_info(
     policy: base,
     kind: Some(op.result_kind(left.kind, right.kind)),
     collation: merge_collation(left.collation, right.collation),
-    numeric_prec: binary_prec(left.kind, left.numeric_prec, right.kind, right.numeric_prec),
+    numeric_prec: None,
     // A `||` result can end in an unescaped LIKE escape character even when
     // both operands are literals, so it is never assumed escape-free.
     tail_escape: matches!(op, BinaryOp::Concat),
@@ -34,11 +34,10 @@ pub(super) fn binary_info(
   if base == TiKvPushdownPolicy::LocalOnly {
     return info;
   }
-  let (policy, kind, numeric_prec) = match op {
+  let (policy, kind) = match op {
     BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => (
       equality_policy(left, right, base, eval_policy),
       Some(SqlType::Bool),
-      None,
     ),
     BinaryOp::Like => {
       let safe = is_text(left.kind)
@@ -51,12 +50,12 @@ pub(super) fn binary_info(
       } else {
         TiKvPushdownPolicy::LocalOnly
       };
-      (policy, Some(SqlType::Bool), None)
+      (policy, Some(SqlType::Bool))
     }
     BinaryOp::LikeInsensitive
     | BinaryOp::SimilarTo
     | BinaryOp::RegexMatch
-    | BinaryOp::RegexMatchInsensitive => (TiKvPushdownPolicy::LocalOnly, Some(SqlType::Bool), None),
+    | BinaryOp::RegexMatchInsensitive => (TiKvPushdownPolicy::LocalOnly, Some(SqlType::Bool)),
     BinaryOp::Concat => {
       let safe = is_text(left.kind)
         && is_text(right.kind)
@@ -67,7 +66,7 @@ pub(super) fn binary_info(
       } else {
         TiKvPushdownPolicy::LocalOnly
       };
-      (policy, Some(SqlType::Text), None)
+      (policy, Some(SqlType::Text))
     }
     BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
       // TiKV converts both sides to `u64`; signed operands therefore disagree.
@@ -76,14 +75,13 @@ pub(super) fn binary_info(
       } else {
         TiKvPushdownPolicy::LocalOnly
       };
-      (policy, Some(op.result_kind(left.kind, right.kind)), None)
+      (policy, Some(op.result_kind(left.kind, right.kind)))
     }
     // MySQL shifts truncate and shift unsigned, unlike PostgreSQL's
     // width-preserving, sign-extending shifts.
     BinaryOp::Shl | BinaryOp::Shr => (
       TiKvPushdownPolicy::LocalOnly,
       Some(op.result_kind(left.kind, right.kind)),
-      None,
     ),
     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
       arithmetic_info(op, base, left, right, eval_policy)
@@ -91,16 +89,14 @@ pub(super) fn binary_info(
     BinaryOp::Mod if is_float(left.kind) || is_float(right.kind) => (
       TiKvPushdownPolicy::LocalOnly,
       Some(op.result_kind(left.kind, right.kind)),
-      None,
     ),
     BinaryOp::Div | BinaryOp::Mod => {
       let policy = div_mod_policy(left, right, base, eval_policy);
-      (policy, Some(op.result_kind(left.kind, right.kind)), None)
+      (policy, Some(op.result_kind(left.kind, right.kind)))
     }
   };
   info.policy = policy;
   info.kind = Some(kind.unwrap_or_else(|| op.result_kind(left.kind, right.kind)));
-  info.numeric_prec = numeric_prec;
   info
 }
 
@@ -137,28 +133,27 @@ fn arithmetic_info(
   left: NodeInfo,
   right: NodeInfo,
   eval_policy: EvalPolicy,
-) -> (TiKvPushdownPolicy, Option<SqlType>, Option<u16>) {
+) -> (TiKvPushdownPolicy, Option<SqlType>) {
   // A saturating overflow policy disagrees with TiKV's wrap/error behaviour,
   // so arithmetic must stay local.
   if eval_policy.overflow_saturate {
-    return (TiKvPushdownPolicy::LocalOnly, None, None);
+    return (TiKvPushdownPolicy::LocalOnly, None);
   }
   if is_float(left.kind) || is_float(right.kind) {
     // TiKV evaluates every `Real` operation as `f64`; PostgreSQL rounds a
     // `float4 op float4` result back to `float4` and reports overflow, so that
     // pair cannot be pushed. Any `float8` operand keeps the wider result.
     if left.kind == Some(SqlType::Float4) && right.kind == Some(SqlType::Float4) {
-      return (TiKvPushdownPolicy::LocalOnly, None, None);
+      return (TiKvPushdownPolicy::LocalOnly, None);
     }
     if !(widens_f64(left.kind) && widens_f64(right.kind)) {
-      return (TiKvPushdownPolicy::LocalOnly, None, None);
+      return (TiKvPushdownPolicy::LocalOnly, None);
     }
     return (
       base.merge(TiKvPushdownPolicy::GuardPushable(
         PushdownGuard::NON_NAN_FLOAT | PushdownGuard::SAFE_FLOAT_ARITH,
       )),
       Some(SqlType::Float8),
-      None,
     );
   }
   if left.kind == Some(SqlType::Numeric) || right.kind == Some(SqlType::Numeric) {
@@ -173,7 +168,7 @@ fn arithmetic_info(
     } else {
       TiKvPushdownPolicy::LocalOnly
     };
-    return (policy, Some(SqlType::Numeric), None);
+    return (policy, Some(SqlType::Numeric));
   }
   if is_integer(left.kind) && is_integer(right.kind) && same_integer_sign(left.kind, right.kind) {
     return (
@@ -181,10 +176,9 @@ fn arithmetic_info(
         PushdownGuard::SAFE_INTEGER_ARITH,
       )),
       Some(op.result_kind(left.kind, right.kind)),
-      None,
     );
   }
-  (TiKvPushdownPolicy::LocalOnly, None, None)
+  (TiKvPushdownPolicy::LocalOnly, None)
 }
 
 /// Policy for `/` and `%`.
@@ -363,7 +357,7 @@ pub(super) fn equality_policy(
     (true, false) => right_class.is_some(),
     (false, true) => left_class.is_some(),
     (false, false) => {
-      classes_compatible(left_class, right_class) || mixed_numeric_compatible(left, right)
+      class_compatible(left_class, right_class) || mixed_numeric_compatible(left, right)
     }
   };
   if !same_class || !left.numeric_safe() || !right.numeric_safe() {
