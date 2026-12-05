@@ -21,12 +21,13 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
-anydb_catalog.workspace = true
 anydb_engine_spi = { workspace = true, default-features = false }
 anydb_tuple.workspace = true
+hio.workspace = true
 hipstr = "0.8.2"
 ihash = "0.2.5"
 thiserror = "2.0.21"
 
 [dev-dependencies]
+anydb_catalog.workspace = true
 hio = { workspace = true, features = ["mock"] }

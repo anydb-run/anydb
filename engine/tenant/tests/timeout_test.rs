@@ -29,7 +29,7 @@ fn snapshot() -> TenantSnapshot {
       timeout_ceiling: ceiling(30_000, 300_000, 60_000, 5_000, 1_800_000, 60_000),
       max_conn: 0,
       require_tls: false,
-      enabled_engines: EnabledEngineSet::ALL,
+      enabled_engine_set: EnabledEngineSet::ALL,
     },
     ..TenantSnapshot::default()
   }
@@ -115,8 +115,8 @@ fn unlimited_tenant_leaves_the_smallest_requested_value() {
 #[test]
 fn disabled_engine_never_receives_a_budget() {
   let mut snapshot = snapshot();
-  snapshot.meta.enabled_engines = EnabledEngineSet::NONE;
-  snapshot.meta.enabled_engines.insert(EngineKind::Valkey);
+  snapshot.meta.enabled_engine_set = EnabledEngineSet::NONE;
+  snapshot.meta.enabled_engine_set.insert(EngineKind::Valkey);
   for engine in EngineKind::ALL {
     let result = snapshot.resolve_timeout(
       engine,

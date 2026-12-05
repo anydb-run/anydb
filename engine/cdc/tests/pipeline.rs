@@ -202,7 +202,7 @@ fn anti_loop_suppresses_every_replica_tag() -> TestResult {
 }
 
 #[test]
-fn spill_buffer_is_bounded_and_drains_without_loss() -> TestResult {
+fn large_source_batch_is_streamed_without_spill_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -214,9 +214,6 @@ fn spill_buffer_is_bounded_and_drains_without_loss() -> TestResult {
     cfg.batch_max = 1;
     cfg.spill_cap = 2;
     let mut pipeline = CdcPipeline::new(cluster.clone(), codec, cfg);
-    let overflow = pipeline.poll().await;
-    assert!(matches!(overflow, Err(Error::SpillOverflow { cap: 2 })));
-    assert_eq!(pipeline.spill_cnt(), 4);
 
     let mut emitted = Vec::new();
     loop {
@@ -231,6 +228,149 @@ fn spill_buffer_is_bounded_and_drains_without_loss() -> TestResult {
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
+}
+
+#[test]
+fn batch_never_splits_a_transaction_that_fits() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut txn = MockTxn::begin(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.put(&row_key(b"a"), b"1")?;
+    txn.put(&row_key(b"b"), b"2")?;
+    let first_ts = txn.commit().await?.commit_ts;
+    commit_put(&cluster, &row_key(b"c"), b"3", 0).await?;
+
+    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
+    cfg.batch_max = 1;
+    let mut pipeline = CdcPipeline::new(cluster.clone(), codec, cfg);
+    let batch = pipeline.poll().await?;
+    // The two-row transaction cannot fit in batch_max=1, so the first slice
+    // keeps the emitted watermark at the previous value.
+    assert_eq!(batch.change_li.len(), 1);
+    assert_eq!(batch.resolved_ts, Tso::ZERO);
+    assert_eq!(batch.change_li[0].commit_ts, Tso::new(first_ts));
+
+    let second = pipeline.poll().await?;
+    assert_eq!(second.change_li.len(), 1);
+    assert_eq!(second.change_li[0].commit_ts, Tso::new(first_ts));
+    assert!(second.resolved_ts >= Tso::new(first_ts));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+/// Source that always reports a zero resolved watermark and no rows.
+struct EmptySource;
+
+impl CdcSource for EmptySource {
+  async fn poll_commit(&self, _req: CdcPollReq) -> Result<CdcPollResp, KvError> {
+    Ok(CdcPollResp::default())
+  }
+
+  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> Option<Vec<u8>> {
+    None
+  }
+}
+
+#[test]
+fn a_zero_first_frame_is_not_a_resolved_ts_regression() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(100));
+    cfg.batch_max = 2;
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut pipeline = CdcPipeline::new(EmptySource, codec, cfg);
+    let batch = pipeline.poll().await?;
+    assert!(batch.is_empty());
+    assert_eq!(pipeline.resolved_ts(), Tso::new(100));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+/// Sink that rejects its first batch so the retry path is exercised.
+struct FailOnceSink {
+  failed: Cell<bool>,
+  key_li: Vec<Vec<u8>>,
+}
+
+impl ReplSinkSpi for FailOnceSink {
+  const ENGINE: EngineKind = EngineKind::Pg;
+
+  type Frame<'a> = ();
+
+  async fn encode_batch<'a>(
+    &'a mut self,
+    batch: &LogicalBatch<'_>,
+    _abort: &AbortToken,
+  ) -> Result<Option<Self::Frame<'a>>, anydb_base::Error> {
+    if !self.failed.get() {
+      self.failed.set(true);
+      return Err(anydb_base::Error::Protocol("sink rejected the batch"));
+    }
+    self.key_li.extend(
+      batch
+        .mutation_li
+        .iter()
+        .map(|mutation| mutation.key.to_vec()),
+    );
+    Ok(None)
+  }
+
+  async fn ack_watermark(&mut self, _confirmed_ts: Tso) -> Result<(), anydb_base::Error> {
+    Ok(())
+  }
+}
+
+#[test]
+fn a_failed_sink_keeps_the_batch_for_retry() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let key = row_key(b"retry");
+    commit_put(&cluster, &key, b"v", 0).await?;
+    let mut pipeline = CdcPipeline::new(
+      cluster.clone(),
+      codec,
+      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+    );
+    let mut sink = FailOnceSink {
+      failed: Cell::new(false),
+      key_li: Vec::new(),
+    };
+    assert!(pipeline.emit(&mut sink).await.is_err());
+    assert_eq!(pipeline.spill_cnt(), 1);
+    assert!(pipeline.emit(&mut sink).await?.is_some());
+    assert_eq!(pipeline.spill_cnt(), 0);
+    assert_eq!(sink.key_li, vec![key]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn origin_of_reads_only_the_low_txn_source_byte() {
+  assert_eq!(origin_of(0), CdcOrigin::Local);
+  assert_eq!(origin_of(16), CdcOrigin::Local);
+  assert_eq!(origin_of(u64::MAX), CdcOrigin::Local);
+  assert_eq!(
+    origin_of(0x0101),
+    CdcOrigin::Replica(ReplicaTag::new(1).expect("valid tag"))
+  );
+  assert_eq!(
+    origin_of(0xff00_0000_0000_0007),
+    CdcOrigin::Replica(ReplicaTag::new(7).expect("valid tag"))
+  );
 }
 
 /// Source that omits the wire `OldValue`, forcing the point-lookup fallback.
@@ -255,8 +395,8 @@ impl CdcSource for ColdSource {
     };
     Ok(CdcPollResp {
       row_li: vec![row],
-      resolved_ts: 50,
-      region_resolved_li: vec![(1, 50)],
+      resolved_ts: 10,
+      region_resolved_li: vec![(1, 10)],
       active_region_li: vec![1],
     })
   }
@@ -289,7 +429,7 @@ fn old_value_cache_serves_repeated_cold_miss() -> TestResult {
       Some(b"v1".as_slice())
     );
     assert_eq!(read_cnt.get(), 1);
-    assert_eq!(pipeline.old_value_cache().len(), 1);
+    assert_eq!(pipeline.old_value_cache_len(), 1);
 
     let second = pipeline.poll().await?;
     assert_eq!(second.change_li.len(), 1);

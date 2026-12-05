@@ -6,18 +6,25 @@
 //! `(commit_ts, start_ts)` and turned into an `anydb_engine_spi::LogicalBatch`
 //! whose mutations borrow the pipeline's owned spill buffer.
 //!
-//! Replica-originated writes (`txn_source` in `1..=15`) are dropped before they
-//! can reach a `ReplSinkSpi`, so an inbound `ReplSourceSpi` apply can never Echo
-//! back through the outbound replication stream.
+//! Batches are cut on whole transaction boundaries. When one transaction alone
+//! exceeds `batch_max` it is streamed in ordered slices, but the emitted
+//! watermark then stays at the previous value until the last row of that
+//! transaction leaves the buffer, so a subscriber can never persist a
+//! watermark that skips a still-buffered row.
+//!
+//! Replica-originated writes (`txn_source` low byte in `1..=15`) are dropped
+//! before they can reach a `ReplSinkSpi`, so an inbound `ReplSourceSpi` apply
+//! can never echo back through the outbound replication stream.
 
 use std::collections::VecDeque;
 
-use anydb_base::{EngineKind, Tso};
+use anydb_base::{EngineKind, KeyspaceSlot, Tso};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_kv::{
   CdcClient, CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KeyspaceHandle,
-  KvIdentity, OldValueCache,
+  KvIdentity,
 };
+use hio::{Either, select};
 use hio_sync::{AbortSource, AbortToken};
 
 use crate::{Error, Result, SafePointRegistration};
@@ -25,13 +32,19 @@ use crate::{Error, Result, SafePointRegistration};
 /// Default maximum number of changes emitted by one [`CdcPipeline::poll`].
 pub const DEFAULT_BATCH_MAX: usize = 1024;
 
-/// Default capacity of the ordered spill buffer.
+/// Default soft capacity hint of the ordered spill buffer.
 pub const DEFAULT_SPILL_CAP: usize = 8192;
 
 /// Immutable configuration of one keyspace CDC subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipelineCfg {
+  /// Logical keyspace slot; `Sys` is the control plane, `Engine` a data plane.
+  pub slot: KeyspaceSlot,
   /// Engine owning the subscribed keyspace.
+  ///
+  /// A `Sys` subscription carries a nominal engine because the shared
+  /// `LogicalBatch` view has no control-plane variant; [`CdcPipeline::slot`]
+  /// remains the authoritative identity.
   pub engine: EngineKind,
   /// First commit timestamp to deliver.
   pub start_ts: Tso,
@@ -41,15 +54,26 @@ pub struct PipelineCfg {
   pub old_value: bool,
   /// Maximum changes per emitted batch.
   pub batch_max: usize,
-  /// Maximum changes retained in the spill buffer.
+  /// Soft capacity hint of the ordered spill buffer.
   pub spill_cap: usize,
 }
 
 impl PipelineCfg {
-  /// Builds anti-loop, old-value-enabled defaults for `engine`.
+  /// Builds anti-loop, old-value-enabled defaults for one engine keyspace.
   #[must_use]
   pub const fn new(engine: EngineKind, start_ts: Tso) -> Self {
+    Self::for_slot(KeyspaceSlot::Engine(engine), start_ts)
+  }
+
+  /// Builds defaults for an explicit keyspace slot.
+  #[must_use]
+  pub const fn for_slot(slot: KeyspaceSlot, start_ts: Tso) -> Self {
+    let engine = match slot {
+      KeyspaceSlot::Engine(engine) => engine,
+      KeyspaceSlot::Sys => EngineKind::Pg,
+    };
     Self {
+      slot,
       engine,
       start_ts,
       filter_loop: true,
@@ -122,9 +146,6 @@ impl CdcChangeBatch {
   }
 
   /// Runs `emit` with the SPI view of this batch.
-  ///
-  /// The slice lives for the duration of the callback only, matching the
-  /// borrowed `LogicalBatch` contract without a self-referential struct.
   pub fn logical<R>(&self, emit: impl FnOnce(LogicalBatch<'_>) -> R) -> R {
     let mutation_li = self.mutation_li();
     emit(LogicalBatch {
@@ -138,11 +159,13 @@ impl CdcChangeBatch {
 /// Ordered change pipeline for one API v2 keyspace.
 pub struct CdcPipeline<S> {
   client: CdcClient<S>,
+  keyspace: KeyspaceCodec,
+  slot: KeyspaceSlot,
   engine: EngineKind,
   filter_loop: bool,
   batch_max: usize,
   spill_cap: usize,
-  spill_li: VecDeque<(Tso, CdcChange)>,
+  spill_li: VecDeque<CdcChange>,
   source_resolved_ts: Tso,
   emitted_ts: Tso,
   abort: AbortSource,
@@ -152,18 +175,25 @@ impl<S: CdcSource> CdcPipeline<S> {
   /// Subscribes `source` to `keyspace`.
   pub fn new(source: S, keyspace: KeyspaceCodec, cfg: PipelineCfg) -> Self {
     let batch_max = cfg.batch_max.max(1);
+    let slot = cfg.slot;
+    let engine = match slot {
+      KeyspaceSlot::Engine(engine) => engine,
+      KeyspaceSlot::Sys => cfg.engine,
+    };
     Self {
       client: CdcClient::subscribe(
         source,
-        keyspace,
+        keyspace.clone(),
         cfg.start_ts.get(),
         cfg.filter_loop,
         cfg.old_value,
       ),
-      engine: cfg.engine,
+      keyspace,
+      slot,
+      engine,
       filter_loop: cfg.filter_loop,
       batch_max,
-      spill_cap: cfg.spill_cap.max(batch_max),
+      spill_cap: cfg.spill_cap,
       spill_li: VecDeque::new(),
       source_resolved_ts: cfg.start_ts,
       emitted_ts: cfg.start_ts,
@@ -175,6 +205,18 @@ impl<S: CdcSource> CdcPipeline<S> {
   #[inline]
   pub const fn engine(&self) -> EngineKind {
     self.engine
+  }
+
+  /// Logical keyspace slot of the subscription.
+  #[inline]
+  pub const fn slot(&self) -> KeyspaceSlot {
+    self.slot
+  }
+
+  /// Subscribed keyspace codec.
+  #[inline]
+  pub const fn keyspace(&self) -> &KeyspaceCodec {
+    &self.keyspace
   }
 
   /// Latest safe watermark emitted by the pipeline.
@@ -189,10 +231,16 @@ impl<S: CdcSource> CdcPipeline<S> {
     Tso::new(self.client.checkpoint_ts())
   }
 
-  /// Number of changes waiting in the bounded spill buffer.
+  /// Number of changes waiting in the ordered spill buffer.
   #[inline]
   pub fn spill_cnt(&self) -> usize {
     self.spill_li.len()
+  }
+
+  /// Soft capacity hint of the spill buffer.
+  #[inline]
+  pub const fn spill_cap(&self) -> usize {
+    self.spill_cap
   }
 
   /// Whether a change is buffered above the emitted watermark.
@@ -201,10 +249,10 @@ impl<S: CdcSource> CdcPipeline<S> {
     !self.spill_li.is_empty()
   }
 
-  /// Bounded old-value cache serving cold point-lookup fallbacks.
+  /// Number of cached old-value fallback entries.
   #[inline]
-  pub const fn old_value_cache(&self) -> &OldValueCache {
-    self.client.old_value_cache()
+  pub fn old_value_cache_len(&self) -> usize {
+    self.client.old_value_cache().len()
   }
 
   /// Cancellation token handed to a replication sink.
@@ -219,74 +267,142 @@ impl<S: CdcSource> CdcPipeline<S> {
     self.abort.abort();
   }
 
-  /// Renews `registration` at the last emitted watermark.
+  /// Renews `registration` at the last emitted watermark minus one.
+  ///
+  /// Registering `emitted_ts - 1` keeps the previous MVCC version readable for
+  /// old-value lookups, matching the TiKV client and PG slot paths.
   ///
   /// # Errors
   ///
-  /// Forwards the PD GC barrier failure.
+  /// Rejects a zero watermark and a registration for another keyspace or slot,
+  /// then forwards the PD GC barrier failure.
   pub async fn arm_safe_point<P: GcPd>(
     &self,
     pd: &P,
     registration: &SafePointRegistration,
   ) -> Result<Tso> {
-    registration.arm_default(pd, self.emitted_ts).await
+    if !registration.matches(&self.keyspace, self.slot) {
+      return Err(Error::SafePointMismatch);
+    }
+    if self.emitted_ts == Tso::ZERO {
+      return Err(Error::ZeroSafePoint);
+    }
+    registration
+      .arm_default(pd, Tso::new(self.emitted_ts.get().saturating_sub(1)))
+      .await
   }
 
-  /// Fetches committed rows and emits at most `batch_max` ordered changes.
+  /// Fetches committed rows into the spill buffer.
+  ///
+  /// The pending gRPC poll races both the pipeline's own abort signal and the
+  /// caller's external token, so an idle `EventFeedV2` stream never blocks a
+  /// graceful shutdown.
+  async fn fetch(&mut self, external: Option<&AbortToken>) -> Result<()> {
+    if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
+      return Err(Error::Aborted);
+    }
+    let abort = self.abort.token();
+    let inner = select(self.client.poll(), abort.aborted());
+    let raw = match external {
+      Some(external) => match select(inner, external.aborted()).await {
+        Either::Left(Either::Left(result)) => result?,
+        Either::Left(Either::Right(())) | Either::Right(()) => {
+          return Err(Error::Aborted);
+        }
+      },
+      None => match inner.await {
+        Either::Left(result) => result?,
+        Either::Right(()) => return Err(Error::Aborted),
+      },
+    };
+    // Zero means the frame carried no watermark hint, not a regression.
+    if raw.resolved_ts != 0 {
+      self.source_resolved_ts = self.source_resolved_ts.max(Tso::new(raw.resolved_ts));
+    }
+    for event in raw.event_li {
+      let change = change_of(event);
+      if change.commit_ts < self.emitted_ts {
+        return Err(Error::ResolvedTsRegressed {
+          prev: self.emitted_ts.get(),
+          next: change.commit_ts.get(),
+        });
+      }
+      if self.filter_loop && change.origin.is_replica() {
+        continue;
+      }
+      self.spill_li.push_back(change);
+    }
+    Ok(())
+  }
+
+  /// Plans the next slice without mutating the buffer.
+  ///
+  /// The slice always ends on a whole transaction boundary unless one
+  /// transaction alone exceeds `batch_max`. The returned watermark only
+  /// advances past commits whose every row leaves in this slice.
+  fn plan_batch(&self) -> (usize, Tso) {
+    let len = self.spill_li.len();
+    if len == 0 {
+      return (0, self.source_resolved_ts.max(self.emitted_ts));
+    }
+    let mut take = 0_usize;
+    while take < len {
+      let key = txn_key(&self.spill_li[take]);
+      let mut end = take;
+      while end < len && txn_key(&self.spill_li[end]) == key {
+        end += 1;
+      }
+      let txn_len = end - take;
+      if take == 0 {
+        take = if txn_len <= self.batch_max {
+          end
+        } else {
+          self.batch_max
+        };
+      } else if take + txn_len <= self.batch_max {
+        take = end;
+      } else {
+        break;
+      }
+      if take >= self.batch_max {
+        break;
+      }
+    }
+    let last = self.spill_li[take - 1].commit_ts;
+    let batch_ts = if take == len {
+      self.source_resolved_ts.max(last)
+    } else if self.spill_li[take].commit_ts > last {
+      last
+    } else {
+      // A same-transaction remainder is still buffered: never advance to its
+      // commit timestamp yet.
+      self.emitted_ts
+    };
+    (take, batch_ts)
+  }
+
+  /// Fetches committed rows and emits at most one transaction-aligned batch.
   ///
   /// # Errors
   ///
-  /// Returns [`Error::SpillOverflow`] when one source poll produces more
-  /// changes than the configured spill capacity. Buffered changes are retained,
-  /// so a subsequent poll drains them instead of losing data. A regressed
-  /// source watermark returns [`Error::ResolvedTsRegressed`].
+  /// Returns [`Error::Aborted`] when the pipeline was cancelled and
+  /// [`Error::ResolvedTsRegressed`] when the source delivered a change below
+  /// the emitted watermark.
   pub async fn poll(&mut self) -> Result<CdcChangeBatch> {
+    if self.abort.is_aborted() {
+      return Err(Error::Aborted);
+    }
     if self.spill_li.is_empty() {
-      let raw = self.client.poll().await?;
-      let source_ts = Tso::new(raw.resolved_ts);
-      if source_ts < self.source_resolved_ts {
-        return Err(Error::ResolvedTsRegressed {
-          prev: self.source_resolved_ts.get(),
-          next: source_ts.get(),
-        });
-      }
-      self.source_resolved_ts = source_ts;
-      for event in raw.event_li {
-        let change = change_of(event);
-        if self.filter_loop && change.origin.is_replica() {
-          continue;
-        }
-        self.spill_li.push_back((source_ts, change));
-      }
-      if self.spill_li.len() > self.spill_cap {
-        return Err(Error::SpillOverflow {
-          cap: self.spill_cap,
-        });
-      }
+      self.fetch(None).await?;
     }
-    let take = self.batch_max.min(self.spill_li.len());
-    let mut change_li = Vec::with_capacity(take);
-    for _ in 0..take {
-      if let Some((_, change)) = self.spill_li.pop_front() {
-        change_li.push(change);
-      }
-    }
-    change_li.sort_by_key(|change| (change.commit_ts, change.start_ts));
-    // A partially drained source batch must not expose the full source
-    // watermark: a subscriber persisting it could skip the still-buffered tail.
-    let batch_ts = if change_li.is_empty() || self.spill_li.is_empty() {
-      self.source_resolved_ts
-    } else {
-      change_li
-        .last()
-        .map_or(self.source_resolved_ts, |change| change.commit_ts)
-    };
+    let (take, batch_ts) = self.plan_batch();
     if batch_ts < self.emitted_ts {
       return Err(Error::ResolvedTsRegressed {
         prev: self.emitted_ts.get(),
         next: batch_ts.get(),
       });
     }
+    let change_li: Vec<CdcChange> = self.spill_li.drain(..take).collect();
     self.emitted_ts = batch_ts;
     Ok(CdcChangeBatch {
       engine: self.engine,
@@ -297,62 +413,95 @@ impl<S: CdcSource> CdcPipeline<S> {
 
   /// Polls one batch and forwards its `LogicalBatch` view to `sink`.
   ///
-  /// An empty poll returns `None` without invoking the sink.
+  /// An empty poll returns `None` without invoking the sink. The encoded frame
+  /// is returned to the caller instead of being dropped.
   ///
   /// # Errors
   ///
   /// Forwards every [`Self::poll`] failure and the sink encoding failure.
-  pub async fn emit<Sink: ReplSinkSpi>(
-    &mut self,
-    sink: &mut Sink,
-  ) -> Result<Option<CdcChangeBatch>> {
+  pub async fn emit<'a, Sink: ReplSinkSpi>(
+    &'a mut self,
+    sink: &'a mut Sink,
+  ) -> Result<Option<(Tso, Option<Sink::Frame<'a>>)>> {
     let abort = self.abort.token();
     self.emit_with(sink, &abort).await
   }
 
   /// Polls one batch and forwards it to `sink` under an external abort token.
   ///
+  /// The spill buffer and emitted watermark are committed only after
+  /// `encode_batch` succeeds, so a failed or cancelled sink call can be retried
+  /// without losing a batch.
+  ///
   /// # Errors
   ///
   /// Forwards every [`Self::poll`] failure and the sink encoding failure.
-  pub async fn emit_with<Sink: ReplSinkSpi>(
-    &mut self,
-    sink: &mut Sink,
+  pub async fn emit_with<'a, Sink: ReplSinkSpi>(
+    &'a mut self,
+    sink: &'a mut Sink,
     abort: &AbortToken,
-  ) -> Result<Option<CdcChangeBatch>> {
-    let batch = self.poll().await?;
-    if batch.is_empty() {
+  ) -> Result<Option<(Tso, Option<Sink::Frame<'a>>)>> {
+    if abort.is_aborted() || self.abort.is_aborted() {
+      return Err(Error::Aborted);
+    }
+    if self.spill_li.is_empty() {
+      self.fetch(Some(abort)).await?;
+    }
+    let (take, batch_ts) = self.plan_batch();
+    if batch_ts < self.emitted_ts {
+      return Err(Error::ResolvedTsRegressed {
+        prev: self.emitted_ts.get(),
+        next: batch_ts.get(),
+      });
+    }
+    if take == 0 {
       return Ok(None);
     }
+    let change_li: Vec<CdcChange> = self.spill_li.iter().take(take).cloned().collect();
+    let batch = CdcChangeBatch {
+      engine: self.engine,
+      resolved_ts: batch_ts,
+      change_li,
+    };
     let mutation_li = batch.mutation_li();
     let logical = LogicalBatch {
       engine: batch.engine,
       resolved_ts: batch.resolved_ts,
       mutation_li: &mutation_li,
     };
-    sink.encode_batch(&logical, abort).await?;
-    Ok(Some(batch))
+    let frame = sink.encode_batch(&logical, abort).await?;
+    self.spill_li.drain(..take);
+    self.emitted_ts = batch_ts;
+    Ok(Some((batch_ts, frame)))
   }
 }
 
 impl CdcPipeline<GrpcCdcSource> {
   /// Subscribes a [`KeyspaceHandle`] and multiplexes over its shared transport.
   ///
-  /// The handle already carries the keyspace codec, so the same function serves
-  /// `_sys`, `_pg`, `_mariadb`, `_oracle` and `_valkey`.
+  /// The slot is taken from the handle so a pipeline can never be silently
+  /// bound to another engine's keyspace.
   pub fn from_handle(handle: &KeyspaceHandle, cfg: PipelineCfg) -> Self {
     let keyspace = handle.keyspace().clone();
+    let mut cfg = cfg;
+    cfg.slot = handle.slot();
     Self::new(handle.cdc_source(), keyspace, cfg)
   }
 }
 
 /// Maps a raw TiKV `txn_source` to its anti-loop origin.
 ///
-/// Only `1..=15` is reserved for inbound replicas; zero and any out-of-range
-/// value are local writes.
+/// Only the low byte carries the tag; TiKV reserves the high bits for flags
+/// such as `LOSSY_DDL_REORG_SOURCE`.
 #[must_use]
 pub fn origin_of(txn_source: u64) -> CdcOrigin {
   CdcOrigin::from_txn_source(txn_source)
+}
+
+/// Transaction identity used to keep a batch on whole-transaction boundaries.
+#[inline]
+fn txn_key(change: &CdcChange) -> (u64, u64) {
+  (change.commit_ts.get(), change.start_ts.get())
 }
 
 /// Converts one client event into the owned pipeline view.

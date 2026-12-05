@@ -23,9 +23,21 @@ pub enum Error {
   #[error("malformed usage value")]
   CorruptValue,
 
-  /// A `/v1/usage` query parameter is invalid.
-  #[error("invalid usage query: {0}")]
-  Query(String),
+  /// A `/v1/usage` query parameter is present without a value.
+  #[error("usage query parameter `{0}` requires a value")]
+  MissingQueryValue(&'static str),
+
+  /// A `/v1/usage` integer parameter is malformed.
+  #[error("usage query parameter `{0}` is not a valid integer")]
+  InvalidQueryInt(&'static str),
+
+  /// A `/v1/usage` engine parameter names no supported engine.
+  #[error("unknown usage engine")]
+  UnknownEngine,
+
+  /// A `/v1/usage` bucket parameter names no supported resolution.
+  #[error("unknown usage bucket")]
+  UnknownBucket,
 }
 
 impl From<Error> for BaseError {
@@ -35,7 +47,10 @@ impl From<Error> for BaseError {
       Error::Base(error) => error,
       Error::ChannelClosed => Self::Protocol("usage channel is closed"),
       Error::CorruptValue => Self::Codec("malformed usage value"),
-      Error::Query(_) => Self::Protocol("invalid usage query"),
+      Error::MissingQueryValue(_)
+      | Error::InvalidQueryInt(_)
+      | Error::UnknownEngine
+      | Error::UnknownBucket => Self::Protocol("invalid usage query"),
     }
   }
 }

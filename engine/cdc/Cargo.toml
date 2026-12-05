@@ -20,6 +20,7 @@ anydb_kv.workspace = true
 hio.workspace = true
 hio_mesh.workspace = true
 hio_sync.workspace = true
+hio_trait.workspace = true
 ihash = "0.2.5"
 thiserror = "2.0.21"
 

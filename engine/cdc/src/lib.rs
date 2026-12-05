@@ -8,10 +8,10 @@
 //! PD client.
 //!
 //! Three concerns stay in this crate:
-//! - strict `ResolvedTs` ordering with a bounded spill buffer and the
-//!   `OldValueCache` point-lookup fallback owned by the TiKV client;
-//! - PD 9 GC barrier registration under the stable
-//!   `anydb_ks{id}_{engine}_slot_{slot}` identifier;
+//! - strict `ResolvedTs` ordering with a transaction-aligned spill buffer and
+//!   the `OldValueCache` point-lookup fallback owned by the TiKV client;
+//! - PD 9 GC barrier registration under a keyspace, slot and node-namespaced
+//!   `anydb_ks{id}_{slot}_node_{nonce}_slot_{slot}` identifier;
 //! - `txn_source` anti-loop filtering (`1..=15`) plus cross-core key/prefix
 //!   change hooks built from `hio_mesh` primitives.
 //!
@@ -35,10 +35,6 @@ mod pipeline;
 mod safepoint;
 mod watch;
 
-/// TiCDC protocol version negotiated by the shared `EventFeedV2` stream.
-pub const TICDC_VERSION: &str = anydb_kv::TICDC_VERSION;
-
-pub use anydb_kv::OldValueCache;
 pub use error::{Error, Result};
 pub use heap::{HeapEntry, ResolvedHeap};
 pub use pipeline::{
@@ -47,5 +43,6 @@ pub use pipeline::{
 };
 pub use safepoint::{SAFE_POINT_TTL_S, SafePointRegistration, service_id, service_id_wide};
 pub use watch::{
-  ChangeWatcher, WatchEvent, WatchId, WatchKind, WatchReport, WatchScope, WatchSourceEvent,
+  ChangeWatcher, WatchEvent, WatchId, WatchKind, WatchReport, WatchRouter, WatchScope,
+  WatchSourceEvent, WatchWorker,
 };
