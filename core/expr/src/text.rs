@@ -404,6 +404,41 @@ fn hex_digit(byte: u8) -> Option<u8> {
   }
 }
 
+/// PostgreSQL's spelling for a non-finite float, or `None` for a finite one.
+fn float_special(is_nan: bool, is_infinite: bool, is_negative: bool) -> Option<&'static str> {
+  if is_nan {
+    Some("NaN")
+  } else if is_infinite {
+    Some(if is_negative { "-Infinity" } else { "Infinity" })
+  } else {
+    None
+  }
+}
+
+/// Formats a `float4` with PostgreSQL's special-value spellings.
+fn format_f32(value: f32) -> String {
+  match float_special(
+    value.is_nan(),
+    value.is_infinite(),
+    value.is_sign_negative(),
+  ) {
+    Some(special) => special.to_owned(),
+    None => ZmijBuffer::new().format_finite(value).to_owned(),
+  }
+}
+
+/// Formats a `float8` with PostgreSQL's special-value spellings.
+fn format_f64(value: f64) -> String {
+  match float_special(
+    value.is_nan(),
+    value.is_infinite(),
+    value.is_sign_negative(),
+  ) {
+    Some(special) => special.to_owned(),
+    None => ZmijBuffer::new().format_finite(value).to_owned(),
+  }
+}
+
 /// Formats a datum as PostgreSQL text output, or `None` for `NULL`.
 pub(crate) fn datum_to_text(datum: Datum<'_>) -> Option<String> {
   let text = match datum {
@@ -425,8 +460,8 @@ pub(crate) fn datum_to_text(datum: Datum<'_>) -> Option<String> {
     Datum::Uint8(value) => ItoaBuffer::new().format(value).to_owned(),
     Datum::Int128(value) => ItoaBuffer::new().format(value).to_owned(),
     Datum::Uint128(value) => ItoaBuffer::new().format(value).to_owned(),
-    Datum::Float4(value) => ZmijBuffer::new().format(value).to_owned(),
-    Datum::Float8(value) => ZmijBuffer::new().format(value).to_owned(),
+    Datum::Float4(value) => format_f32(value),
+    Datum::Float8(value) => format_f64(value),
     Datum::Text(value) => value.to_owned(),
     Datum::Bytea(value) => bytea_text(value),
     Datum::Uuid(value) => value.to_string(),
