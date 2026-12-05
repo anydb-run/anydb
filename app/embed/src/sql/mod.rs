@@ -25,12 +25,9 @@ use anydb_base::{
 use anydb_catalog::{BoundedLru, DatabaseMeta, TableMeta};
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
-use anydb_fts::{
-  notify::{Notification, NotifyBuffer},
-  rls::Cmd as RlsCmd,
-};
+use anydb_fts::TiKvGinStore;
 use anydb_parser::{Expr, Parsed, Stmt, StmtId, WithClause, parse};
-use anydb_pg_binder::bind_sql;
+use anydb_pg_binder::{bind_sql, rls::Cmd as RlsCmd};
 use anydb_pg_err::{
   OidMap, PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
@@ -42,6 +39,7 @@ use anydb_pg_proto::{
   decode_pg_array_binary_with, decode_pg_array_text, encode_datum_text, encode_datum_typed,
 };
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
+use anydb_pg_server::notify::{Notification, NotifyBuffer};
 use anydb_pg_spi::{
   ExecOutput, GucDelta, GucSetting, NotificationItem, PgResult, RowBatch, SessionAuth,
   SqlSessionSpi, StmtDescription, TxnState,
@@ -79,7 +77,7 @@ use self::{
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
   metrics::RuntimeMetrics,
-  tier2::{GinInflightGuard, GinPending},
+  tier2::{GinDocAllocator, GinInflightGuard, GinOp, GinPending, GinWriteCtx},
   usage::UsageFlushMsg,
 };
 
@@ -626,7 +624,7 @@ impl EmbedSqlSession {
       // Hand the core to concurrent readers before the index catches up.
       yield_now().await;
     }
-    self.gin_commit(guard, outcome.commit_ts);
+    Box::pin(self.gin_commit(guard, outcome.commit_ts)).await;
     Ok(outcome)
   }
 
@@ -636,21 +634,49 @@ impl EmbedSqlSession {
       .then(|| self.engine.tier2.gin_inflight_begin(txn.start_ts()))
   }
 
-  /// Applies staged GIN mutations and releases their in-flight registration.
+  /// Applies staged GIN mutations in an independent system transaction and
+  /// releases their in-flight registration.
   ///
-  /// The staged buffer is drained on every successful commit so savepoint
+  /// The staged buffer is drained on every successful data commit so savepoint
   /// records never leak into the next transaction, even without GIN mutations.
-  fn gin_commit(&self, guard: Option<GinInflightGuard>, commit_ts: u64) {
+  /// Until the auxiliary transaction commits, the in-flight guard keeps
+  /// residual elision disabled.
+  async fn gin_commit(&self, guard: Option<GinInflightGuard>, commit_ts: u64) {
     let op_li = self.gin_pending.borrow_mut().take();
     let Some(guard) = guard else {
       return;
     };
-    if !op_li.is_empty() && self.engine.tier2.gin_apply_op_li(op_li).is_err() {
+    if !op_li.is_empty() && Box::pin(self.apply_gin_op_li(op_li)).await.is_err() {
       // A partial apply leaves the index inconsistent; dropping the unresolved
       // guard marks the core stale and keeps residual elision disabled.
       return;
     }
     guard.finish(commit_ts);
+  }
+
+  /// Writes one batch of GIN mutations through a dedicated transaction.
+  async fn apply_gin_op_li(&self, op_li: Vec<GinOp>) -> Result<(), String> {
+    let mut txn = self
+      .engine
+      .begin_aux_txn()
+      .await
+      .map_err(|err| err.to_string())?;
+    let ctx = GinWriteCtx {
+      tenant_id: self.auth.tenant_id,
+      db_id: self.auth.db_id,
+      now_ms: util::unix_now_ms(),
+    };
+    {
+      let mut store = TiKvGinStore::new(&mut txn);
+      let alloc = GinDocAllocator::new(&self.engine.auto_id);
+      self
+        .engine
+        .tier2
+        .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
+        .await?;
+    }
+    txn.commit().await.map_err(|err| err.to_string())?;
+    Ok(())
   }
 
   /// Drops staged GIN mutations after a rollback or statement failure.

@@ -6,10 +6,8 @@ use anydb::{
   AnyDbConfig, AnyDbInstance, QueryOutcome,
   tier2::{Tier2State, TriggerEvent, TriggerTiming},
 };
-use anydb_fts::{
-  notify::Notification,
-  rls::{Cmd as RlsCmd, PolicyCmd, RlsExpr, RlsPolicy},
-};
+use anydb_pg_binder::rls::{Cmd as RlsCmd, PolicyCmd, RlsExpr, RlsPolicy};
+use anydb_pg_server::notify::Notification;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

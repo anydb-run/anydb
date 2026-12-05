@@ -14,17 +14,20 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::{ColId, IndexId, OwnedDatum, RoleId, SqlType, TableId, TierPolicy};
+use anydb_autoid::{AutoIdKey, AutoIdKind};
+use anydb_base::{
+  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SqlType, TableId, TenantId, TierPolicy,
+};
 use anydb_catalog::{GeneratedKind, IndexMeta, TableMeta};
+use anydb_exec::AutoIdCache;
 use anydb_expr::FuncId;
 use anydb_fts::{
-  fts::{
-    TsConfig, TsQuery, TsVector, parse_or_tokenize_vector, phraseto_tsquery, plainto_tsquery,
-    to_tsquery, websearch_to_tsquery,
-  },
-  gin::{GinConfig, MemGinStore, ShardedGin},
-  notify::Notification,
-  rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest, RlsRow},
+  Error as GinError, Result as GinResult,
+  gin::{GinConfig, GinDocAlloc, GinDocKey, GinStore, GinWriteKey, ShardedGin},
+};
+use anydb_fts_core::{
+  TsConfig, TsQuery, TsVector, parse_or_tokenize_vector, phraseto_tsquery, plainto_tsquery,
+  to_tsquery, websearch_to_tsquery,
 };
 use anydb_index::{Handle, KvHnswIndex};
 use anydb_kv::KvBackend;
@@ -35,6 +38,8 @@ use anydb_partition::{
   PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
   PartitionStrategy, SchemeCfg,
 };
+use anydb_pg_binder::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest, RlsRow};
+use anydb_pg_server::notify::Notification;
 use anydb_plpgsql::{
   CallCfg, CallResult, CompiledFunction, NoticeLevel, Record, RetKind, compile_do_block, invoke,
   invoke_trigger,
@@ -104,8 +109,7 @@ struct PartitionEntry {
 
 /// Inverted `ShardedGin` index state for one indexed text column.
 struct GinEntry {
-  gin: ShardedGin,
-  store: MemGinStore,
+  gin: Rc<ShardedGin>,
   col_id: ColId,
   phys_table_id: i64,
   tokenizer: TsConfig,
@@ -115,6 +119,18 @@ struct GinEntry {
   /// stored `tsvector` column already holds a serialized vector to parse.
   expression: bool,
   index_name: String,
+}
+
+/// One GIN index selected for an upsert and the text it indexes.
+struct GinTextEntry {
+  /// Index operator.
+  gin: Rc<ShardedGin>,
+  /// Tokenizer of the indexed column.
+  tokenizer: TsConfig,
+  /// Whether the column value is raw text.
+  expression: bool,
+  /// Captured column value.
+  text: String,
 }
 
 /// Snapshot of one declarative partition scheme.
@@ -560,6 +576,44 @@ impl GinPending {
   pub(crate) fn take(&mut self) -> Vec<GinOp> {
     self.savepoint_li.clear();
     take(&mut self.op_li)
+  }
+}
+
+/// Document-number context of one GIN write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GinWriteCtx {
+  /// Tenant owning the document sequence.
+  pub tenant_id: TenantId,
+  /// Database owning the document sequence.
+  pub db_id: DatabaseId,
+  /// Wall-clock millisecond passed to the adaptive allocator.
+  pub now_ms: u64,
+}
+
+/// Adapts the core auto-increment cache to the GIN document sequence.
+pub(crate) struct GinDocAllocator<'a>(&'a AutoIdCache);
+
+impl<'a> GinDocAllocator<'a> {
+  /// Binds the adapter to one per-core cache.
+  #[inline]
+  pub(crate) fn new(cache: &'a AutoIdCache) -> Self {
+    Self(cache)
+  }
+}
+
+impl GinDocAlloc for GinDocAllocator<'_> {
+  async fn next_doc_id(&self, key: GinDocKey, now_ms: u64) -> GinResult<u64> {
+    let auto_key = AutoIdKey::new(
+      key.tenant_id.get(),
+      key.db_id.get(),
+      u64::from(AutoIdKind::GinDoc.tag()),
+    );
+    let raw = match self.0 {
+      AutoIdCache::Mem(cache) => cache.alloc_one(auto_key, AutoIdKind::GinDoc, now_ms).await,
+      AutoIdCache::TiKv(cache) => cache.alloc_one(auto_key, AutoIdKind::GinDoc, now_ms).await,
+    }
+    .map_err(|err| GinError::Alloc(err.to_string().into()))?;
+    u64::try_from(raw).map_err(|_| GinError::GinDocId(raw))
   }
 }
 
@@ -1431,12 +1485,11 @@ impl Tier2State {
   pub(crate) fn register_gin_named(&self, spec: GinSpec) -> Result<(), String> {
     let cfg = GinConfig::new(spec.phys_table_id, IndexId::new(spec.index_id), None)
       .with_tokenizer(spec.tokenizer);
-    let gin = ShardedGin::new(cfg).map_err(|err| err.to_string())?;
+    let gin = Rc::new(ShardedGin::new(cfg).map_err(|err| err.to_string())?);
     self.gin_map.borrow_mut().insert(
       (spec.table_id, spec.index_id),
       GinEntry {
         gin,
-        store: MemGinStore::default(),
         col_id: spec.col_id,
         phys_table_id: spec.phys_table_id,
         tokenizer: spec.tokenizer,
@@ -1693,30 +1746,18 @@ impl Tier2State {
       && !self.gin_inflight_conflict(txn_start_ts)
   }
 
-  /// Applies transaction-local GIN mutations in statement order.
-  pub(crate) fn gin_apply_op_li(&self, op_li: Vec<GinOp>) -> Result<(), String> {
-    for op in op_li {
-      match op {
-        GinOp::Upsert {
-          table_id,
-          handle,
-          text_li,
-        } => self.gin_upsert_text(table_id, &handle, &text_li)?,
-        GinOp::Delete { table_id, handle } => self.gin_delete(table_id, &handle)?,
-      }
-    }
-    Ok(())
-  }
-
-  /// Indexes or replaces one document row across every GIN index on `table_id`.
-  pub fn gin_upsert(
+  /// Builds the upsert operation of one captured row.
+  pub(crate) fn gin_op_upsert(
     &self,
     table_id: u64,
     handle: &Handle,
     row: &[OwnedDatum],
     col_pos_li: &[(ColId, usize)],
-  ) -> Result<(), String> {
+  ) -> Option<GinOp> {
     let col_li = self.gin_col_id_li(table_id);
+    if col_li.is_empty() {
+      return None;
+    }
     let mut text_li = Vec::with_capacity(col_li.len());
     for (col_id, ord) in col_pos_li {
       if !col_li.contains(col_id) {
@@ -1726,87 +1767,131 @@ impl Tier2State {
         text_li.push((*col_id, text.to_string()));
       }
     }
-    self.gin_upsert_text(table_id, handle, &text_li)
+    (!text_li.is_empty()).then(|| GinOp::Upsert {
+      table_id,
+      handle: handle.clone(),
+      text_li,
+    })
   }
 
-  /// Indexes captured column text into every matching GIN index on `table_id`.
-  fn gin_upsert_text(
+  /// Builds the delete operation of one handle.
+  pub(crate) fn gin_op_delete(&self, table_id: u64, handle: &Handle) -> Option<GinOp> {
+    self.has_gin(table_id).then(|| GinOp::Delete {
+      table_id,
+      handle: handle.clone(),
+    })
+  }
+
+  /// Applies transaction-local GIN mutations in statement order.
+  pub(crate) async fn gin_apply_op_li(
     &self,
-    table_id: u64,
-    handle: &Handle,
-    text_li: &[(ColId, String)],
+    store: &mut impl GinStore,
+    alloc: &impl GinDocAlloc,
+    ctx: GinWriteCtx,
+    op_li: Vec<GinOp>,
   ) -> Result<(), String> {
-    let mut map = self.gin_map.borrow_mut();
-    for ((t, _), entry) in map.iter_mut() {
-      if *t != table_id {
-        continue;
+    let write = GinWriteKey::new(GinDocKey::new(ctx.tenant_id, ctx.db_id), ctx.now_ms);
+    for op in op_li {
+      match op {
+        GinOp::Upsert {
+          table_id,
+          handle,
+          text_li,
+        } => {
+          // Clone the cheap index handles before awaiting so no `RefCell`
+          // borrow is held across a store round trip.
+          let entry_li: Vec<GinTextEntry> = {
+            let map = self.gin_map.borrow();
+            map
+              .iter()
+              .filter(|((table, _), _)| *table == table_id)
+              .filter_map(|(_, entry)| {
+                let (_, text) = text_li.iter().find(|(cid, _)| *cid == entry.col_id)?;
+                Some(GinTextEntry {
+                  gin: Rc::clone(&entry.gin),
+                  tokenizer: entry.tokenizer,
+                  expression: entry.expression,
+                  text: text.clone(),
+                })
+              })
+              .collect()
+          };
+          for entry in entry_li {
+            // Expression indexes always tokenize raw text: a leading quote is
+            // part of the document, not a serialized vector marker.
+            let vector = if entry.expression {
+              TsVector::from_text(&entry.text, entry.tokenizer)
+            } else {
+              parse_or_tokenize_vector(&entry.text, entry.tokenizer)
+            };
+            entry
+              .gin
+              .insert(store, alloc, write, &handle, &vector)
+              .await
+              .map_err(|err| err.to_string())?;
+          }
+        }
+        GinOp::Delete { table_id, handle } => {
+          let gin_li: Vec<Rc<ShardedGin>> = {
+            let map = self.gin_map.borrow();
+            map
+              .iter()
+              .filter(|((table, _), _)| *table == table_id)
+              .map(|(_, entry)| Rc::clone(&entry.gin))
+              .collect()
+          };
+          for gin in gin_li {
+            gin
+              .delete(store, &handle)
+              .await
+              .map_err(|err| err.to_string())?;
+          }
+        }
       }
-      let Some((_, text)) = text_li.iter().find(|(cid, _)| *cid == entry.col_id) else {
-        continue;
-      };
-      // Expression indexes always tokenize raw text: a leading quote is part
-      // of the document, not a serialized vector marker.
-      let vector = if entry.expression {
-        TsVector::from_text(text, entry.tokenizer)
-      } else {
-        parse_or_tokenize_vector(text, entry.tokenizer)
-      };
-      entry
-        .gin
-        .insert_vector(&mut entry.store, handle, &vector)
-        .map_err(|err| err.to_string())?;
-    }
-    Ok(())
-  }
-
-  /// Removes a deleted document handle from every GIN index on `table_id`.
-  pub fn gin_delete(&self, table_id: u64, handle: &Handle) -> Result<(), String> {
-    let mut map = self.gin_map.borrow_mut();
-    for ((t, _), entry) in map.iter_mut() {
-      if *t != table_id {
-        continue;
-      }
-      entry
-        .gin
-        .delete(&mut entry.store, handle)
-        .map_err(|err| err.to_string())?;
     }
     Ok(())
   }
 
   /// Searches the GIN index attached to `(table_id, col_id)`.
-  pub fn gin_search(
+  pub async fn gin_search(
     &self,
+    store: &mut impl GinStore,
     table_id: u64,
     col_id: ColId,
     query: &TsQuery,
   ) -> Option<Result<Vec<Handle>, String>> {
-    self.gin_search_cfg(table_id, col_id, None, query)
+    self
+      .gin_search_cfg(store, table_id, col_id, None, query)
+      .await
   }
 
   /// Searches the GIN index attached to `(table_id, col_id)` matching optional `req_cfg`.
-  pub fn gin_search_cfg(
+  pub async fn gin_search_cfg(
     &self,
+    store: &mut impl GinStore,
     table_id: u64,
     col_id: ColId,
     req_cfg: Option<TsConfig>,
     query: &TsQuery,
   ) -> Option<Result<Vec<Handle>, String>> {
-    let mut map = self.gin_map.borrow_mut();
-    for ((t, _), entry) in map.iter_mut() {
-      if *t == table_id
-        && entry.col_id == col_id
-        && req_cfg.is_none_or(|cfg| entry.gin.config().covers_vector_cfg(cfg))
-      {
-        return Some(
-          entry
-            .gin
-            .search_handles(&mut entry.store, query)
-            .map_err(|err| err.to_string()),
-        );
-      }
-    }
-    None
+    let gin = {
+      let map = self.gin_map.borrow();
+      map
+        .iter()
+        .find(|((table, _), entry)| {
+          *table == table_id
+            && entry.col_id == col_id
+            && req_cfg.is_none_or(|cfg| entry.gin.config().covers_vector_cfg(cfg))
+        })
+        .map(|(_, entry)| Rc::clone(&entry.gin))
+    };
+    let gin = gin?;
+    Some(
+      gin
+        .search_handle_li(store, query)
+        .await
+        .map_err(|err| err.to_string()),
+    )
   }
 
   /// Number of triggers registered on one table.

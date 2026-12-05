@@ -35,6 +35,7 @@ mod encode;
 mod error;
 mod guc;
 mod idle;
+pub mod notify;
 mod query;
 mod scratch;
 mod server;

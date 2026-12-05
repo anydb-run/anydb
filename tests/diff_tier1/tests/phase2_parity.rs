@@ -10,8 +10,8 @@ use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{RoleScope, SqlType, TimeoutCeiling};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
-use anydb_fts::rls::{RlsExpr, SecurityBarrier};
 use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_pg_binder::rls::{RlsExpr, SecurityBarrier};
 use anydb_pg_proto::{DecodeBuf, FormatCode, encode_datum_typed};
 use anydb_pg_spi::{AuthLookup, SessionAuth};
 use hio::MockRuntime;
@@ -200,11 +200,13 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
 
   let non_leakproof_plan = barrier.plan_user(RlsExpr::pred("1 / id > 0", false));
   assert!(non_leakproof_plan.barrier);
-  assert_ne!(non_leakproof_plan.local, RlsExpr::True);
+  assert_eq!(non_leakproof_plan.policy_local, RlsExpr::True);
+  assert_ne!(non_leakproof_plan.user_local, RlsExpr::True);
 
   let leakproof_plan = barrier.plan_user(RlsExpr::pred("id > 0", true));
   assert!(!leakproof_plan.barrier);
-  assert_eq!(leakproof_plan.local, RlsExpr::True);
+  assert_eq!(leakproof_plan.policy_local, RlsExpr::True);
+  assert_eq!(leakproof_plan.user_local, RlsExpr::True);
 
   // SQL-level RLS permissive + RESTRICTIVE policy evaluation.
   let rt = MockRuntime::new()?;

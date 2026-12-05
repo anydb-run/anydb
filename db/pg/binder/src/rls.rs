@@ -1,10 +1,10 @@
 //! Row-level security policy composition and the `LEAKPROOF` pushdown barrier.
 //!
 //! PostgreSQL evaluates permissive policies with `OR`, restrictive policies
-//! with `AND`, and then `AND`s the two groups. A command without any permissive
-//! policy is default-deny. `UPDATE` and `INSERT ... ON CONFLICT DO UPDATE` also
-//! require every affected sub-command's `WITH CHECK`, and a failed check raises
-//! SQLSTATE `42501`.
+//! with `AND`, and then `AND`s the two groups. A command without any
+//! contributing permissive policy is default-deny. `UPDATE` and
+//! `INSERT ... ON CONFLICT DO UPDATE` also require every affected sub-command's
+//! `WITH CHECK`, and a failed check raises SQLSTATE `42501`.
 //!
 //! Non-`LEAKPROOF` predicates must never run before the policy predicates:
 //! [`RlsExpr::split_pushdown`] keeps them above the security barrier, so a
@@ -12,10 +12,44 @@
 //! The Mode A `_scope_id` predicate is leakproof and stays below `BYPASSRLS`,
 //! because bypassing row policies never crosses a tenant boundary.
 
+use core::result::Result as CoreResult;
+
 use anydb_base::{RoleId, SQLSTATE_INSUFFICIENT_PRIVILEGE, ScopeId};
 use ihash::HashMap;
 
-use crate::error::{Error, Result};
+/// Result alias carrying [`RlsError`].
+pub type RlsResult<T> = CoreResult<T, RlsError>;
+
+/// Failure raised while compiling or enforcing a row-security policy.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RlsError {
+  /// A policy rejected the new row during `WITH CHECK`.
+  #[error("row-level security policy {policy_id} rejected the row")]
+  PolicyViolation {
+    /// Identifier of the policy that failed its check expression.
+    policy_id: u64,
+  },
+
+  /// No permissive policy authorizes the command.
+  #[error("row-level security denies every row for this command")]
+  DefaultDeny,
+
+  /// The Mode A `_scope_id` predicate rejected the row.
+  #[error("row-level security scope check rejected the row")]
+  ScopeViolation,
+
+  /// A policy expression refers to a predicate the caller did not evaluate.
+  #[error("row-level security predicate {0:?} has no value")]
+  MissingPredicate(Box<str>),
+}
+
+impl RlsError {
+  /// PostgreSQL SQLSTATE exposed by the server layer.
+  #[inline]
+  pub const fn sqlstate(&self) -> &'static str {
+    SQLSTATE_INSUFFICIENT_PRIVILEGE
+  }
+}
 
 /// Command a policy is declared for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,7 +87,7 @@ impl PolicyCmd {
 }
 
 /// SQL statement shape that drives which policy lists apply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Cmd {
   /// `SELECT`.
   Select,
@@ -72,15 +106,6 @@ pub enum Cmd {
 }
 
 impl Cmd {
-  /// Whether rows are read through a `USING` expression.
-  #[inline]
-  pub const fn needs_using(self) -> bool {
-    matches!(
-      self,
-      Self::Select | Self::Update | Self::Delete | Self::Merge | Self::InsertOnConflictUpdate
-    )
-  }
-
   /// Whether new rows are validated through `WITH CHECK`.
   #[inline]
   pub const fn needs_check(self) -> bool {
@@ -91,14 +116,35 @@ impl Cmd {
   }
 
   /// Actions whose `USING` predicate filters existing rows.
+  ///
+  /// An `UPDATE`, `DELETE` or `ON CONFLICT` that reads table columns also runs
+  /// the matching `FOR SELECT` policies, exactly as PostgreSQL 19 does.
   #[inline]
-  pub const fn using_cmd_li(self) -> &'static [PolicyCmd] {
+  pub const fn using_cmd_li(self, reads_column: bool) -> &'static [PolicyCmd] {
     match self {
       Self::Select => &[PolicyCmd::Select],
-      Self::Update => &[PolicyCmd::Update],
-      Self::Delete => &[PolicyCmd::Delete],
+      Self::Update => {
+        if reads_column {
+          &[PolicyCmd::Select, PolicyCmd::Update]
+        } else {
+          &[PolicyCmd::Update]
+        }
+      }
+      Self::Delete => {
+        if reads_column {
+          &[PolicyCmd::Select, PolicyCmd::Delete]
+        } else {
+          &[PolicyCmd::Delete]
+        }
+      }
       Self::Merge => &[PolicyCmd::Select, PolicyCmd::Update, PolicyCmd::Delete],
-      Self::InsertOnConflictUpdate => &[PolicyCmd::Select, PolicyCmd::Update],
+      Self::InsertOnConflictUpdate => {
+        if reads_column {
+          &[PolicyCmd::Select, PolicyCmd::Update]
+        } else {
+          &[PolicyCmd::Update]
+        }
+      }
       Self::Insert | Self::CopyFrom => &[],
     }
   }
@@ -162,9 +208,9 @@ impl RlsExpr {
   }
 
   /// Combines operands with `AND`, removing `TRUE` and short-circuiting `FALSE`.
-  pub fn and_li(mut item_li: Vec<Self>) -> Self {
+  pub fn and_li(item_li: Vec<Self>) -> Self {
     let mut out = Vec::with_capacity(item_li.len());
-    for item in item_li.drain(..) {
+    for item in item_li {
       match item {
         Self::True => {}
         Self::False => return Self::False,
@@ -180,9 +226,9 @@ impl RlsExpr {
   }
 
   /// Combines operands with `OR`, removing `FALSE` and short-circuiting `TRUE`.
-  pub fn or_li(mut item_li: Vec<Self>) -> Self {
+  pub fn or_li(item_li: Vec<Self>) -> Self {
     let mut out = Vec::with_capacity(item_li.len());
-    for item in item_li.drain(..) {
+    for item in item_li {
       match item {
         Self::False => {}
         Self::True => return Self::True,
@@ -270,7 +316,7 @@ impl RlsExpr {
   }
 
   /// Evaluates the expression against one partially evaluated row.
-  pub fn eval(&self, row: &RlsRow) -> Result<bool> {
+  pub fn eval(&self, row: &RlsRow) -> RlsResult<bool> {
     match self {
       Self::True => Ok(true),
       Self::False => Ok(false),
@@ -278,7 +324,7 @@ impl RlsExpr {
         .pred_li
         .get(pred.name.as_ref())
         .copied()
-        .ok_or_else(|| Error::MissingPredicate(pred.name.clone())),
+        .ok_or_else(|| RlsError::MissingPredicate(pred.name.clone())),
       Self::Scope(scope) => Ok(row.scope_id == Some(*scope)),
       Self::And(item_li) => {
         for item in item_li {
@@ -323,7 +369,7 @@ pub struct RlsPolicy {
 }
 
 impl RlsPolicy {
-  /// Builds a permissive policy with no expressions (which act as `TRUE`).
+  /// Builds a permissive policy with no expressions.
   pub fn permissive(id: u64, table_id: u64, cmd: PolicyCmd) -> Self {
     Self {
       id,
@@ -372,10 +418,12 @@ impl RlsPolicy {
     self
   }
 
-  /// Whether the policy applies to `role`.
+  /// Whether the policy applies to `role` or one of its inherited roles.
   #[inline]
-  pub fn applies_to_role(&self, role: RoleId) -> bool {
-    self.role_li.is_empty() || self.role_li.contains(&role)
+  pub fn applies_to_role(&self, role: RoleId, member_li: &[RoleId]) -> bool {
+    self.role_li.is_empty()
+      || self.role_li.contains(&role)
+      || member_li.iter().any(|member| self.role_li.contains(member))
   }
 
   /// `USING` expression when declared; policies without `USING` grant no read access.
@@ -388,32 +436,31 @@ impl RlsPolicy {
     })
   }
 
-  /// `WITH CHECK` expression under [`Cmd::Update`] fallback semantics.
-  fn check_of(&self, sub_cmd: PolicyCmd) -> RlsExpr {
-    let expr = self
-      .with_check_expr
-      .clone()
-      .or_else(|| {
-        (self.cmd == PolicyCmd::All || sub_cmd == PolicyCmd::Update)
-          .then(|| self.using_expr.clone())
-          .flatten()
-      })
-      .unwrap_or(RlsExpr::True);
-    if self.is_leakproof {
+  /// Effective `WITH CHECK` expression, or `None` when the policy has no qual.
+  ///
+  /// A NULL check qual is skipped, matching PostgreSQL 19
+  /// `add_with_check_options`; the `USING` fallback only applies to an
+  /// `ALL` policy or an `UPDATE` sub-command, never to `INSERT`.
+  fn check_of(&self, sub_cmd: PolicyCmd) -> Option<RlsExpr> {
+    let expr = match &self.with_check_expr {
+      Some(expr) => expr.clone(),
+      None => {
+        if self.cmd != PolicyCmd::All && sub_cmd != PolicyCmd::Update {
+          return None;
+        }
+        self.using_expr.clone()?
+      }
+    };
+    Some(if self.is_leakproof {
       expr.into_leakproof()
     } else {
       expr
-    }
+    })
   }
 }
 
 /// View security context: `SECURITY INVOKER` runs as the caller, while
 /// `SECURITY DEFINER` runs as the view owner.
-///
-/// A definer view carries the owner's privilege flags explicitly. Its
-/// `bypass_rls`/`is_owner` decisions therefore never inherit the invoker's
-/// flags, and an invoker with `BYPASSRLS` or table ownership cannot elevate a
-/// definer function past its owner's policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SecurityMode {
   /// `SECURITY INVOKER`.
@@ -490,6 +537,15 @@ pub struct RlsRequest<'a> {
   pub security: SecurityMode,
   /// Catalog version of the policy set.
   pub policy_version: u64,
+  /// Version of the effective role's membership set.
+  pub role_member_version: u64,
+  /// Roles inherited by the invoker.
+  pub invoker_role_member_li: &'a [RoleId],
+  /// Roles inherited by a definer view owner.
+  pub owner_role_member_li: &'a [RoleId],
+  /// Whether the command reads table columns and therefore needs `SELECT`
+  /// policies.
+  pub reads_column: bool,
   /// Policies of the table.
   pub policy_li: &'a [RlsPolicy],
 }
@@ -508,6 +564,10 @@ impl<'a> RlsRequest<'a> {
       cmd,
       security: SecurityMode::Invoker,
       policy_version: 0,
+      role_member_version: 0,
+      invoker_role_member_li: &[],
+      owner_role_member_li: &[],
+      reads_column: false,
       policy_li,
     }
   }
@@ -560,12 +620,49 @@ impl<'a> RlsRequest<'a> {
     self.policy_version = policy_version;
     self
   }
+
+  /// Sets the effective role's membership version.
+  #[inline]
+  pub const fn with_member_version(mut self, role_member_version: u64) -> Self {
+    self.role_member_version = role_member_version;
+    self
+  }
+
+  /// Supplies the invoker's inherited role list.
+  #[inline]
+  pub const fn with_role_member_li(mut self, role_member_li: &'a [RoleId]) -> Self {
+    self.invoker_role_member_li = role_member_li;
+    self
+  }
+
+  /// Supplies a definer view owner's inherited role list.
+  #[inline]
+  pub const fn with_owner_role_member_li(mut self, role_member_li: &'a [RoleId]) -> Self {
+    self.owner_role_member_li = role_member_li;
+    self
+  }
+
+  /// Marks the command as reading table columns.
+  #[inline]
+  pub const fn with_reads_column(mut self, reads_column: bool) -> Self {
+    self.reads_column = reads_column;
+    self
+  }
+
+  /// Roles inherited by the effective (invoker or definer owner) role.
+  #[inline]
+  fn effective_member_li(&self) -> &[RoleId] {
+    match self.security {
+      SecurityMode::Invoker => self.invoker_role_member_li,
+      SecurityMode::Definer { .. } => self.owner_role_member_li,
+    }
+  }
 }
 
 /// Prepared-plan cache key.
 ///
-/// A cached plan is reusable only for the same effective role, the same
-/// `BYPASSRLS` decision and the same catalog policy version.
+/// A cached plan is reusable only for the same effective role, membership set,
+/// `BYPASSRLS`/RLS decision, table, command and catalog policy version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PlanCacheKey {
   /// Effective role after view security handling.
@@ -576,6 +673,14 @@ pub struct PlanCacheKey {
   pub policy_version: u64,
   /// Mode A scope baked into the compiled predicates.
   pub mode_a_scope: Option<ScopeId>,
+  /// Logical table of the plan.
+  pub table_id: u64,
+  /// Statement shape.
+  pub cmd: Cmd,
+  /// Whether row security is enabled on the table.
+  pub rls_enabled: bool,
+  /// Version of the effective role's membership set.
+  pub role_member_version: u64,
 }
 
 /// Security barrier placed between pushdown-safe and local policy predicates.
@@ -613,15 +718,18 @@ impl SecurityBarrier {
 
   /// Plans one user qualifier against the barrier.
   ///
-  /// A leakproof user qualifier may join the pushdown side; any other stays
-  /// local, so it cannot observe a row the policy predicates still hide.
+  /// The result keeps policy-local and user-local predicates in separate
+  /// stages, so a non-leakproof user qualifier can never be evaluated on a row
+  /// the policy-local stage still hides.
   pub fn plan_user(&self, user: RlsExpr) -> FilterPlan {
     let (user_push, user_local) = user.split_pushdown();
-    let local = RlsExpr::and_li(vec![self.local.clone(), user_local]);
+    let policy_local = self.local.clone();
+    let barrier = !policy_local.is_true() || !user_local.is_true();
     FilterPlan {
       pushdown: RlsExpr::and_li(vec![self.pushdown.clone(), user_push]),
-      barrier: !local.is_true(),
-      local,
+      policy_local,
+      user_local,
+      barrier,
     }
   }
 }
@@ -629,16 +737,48 @@ impl SecurityBarrier {
 /// One split of user and policy predicates by pushdown eligibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterPlan {
-  /// Predicates safe to evaluate in storage and indexes.
+  /// Leakproof policy and user predicates safe to evaluate in storage.
   pub pushdown: RlsExpr,
-  /// Predicates that must run after the security barrier.
-  pub local: RlsExpr,
+  /// Non-leakproof policy predicates strictly below the security barrier.
+  pub policy_local: RlsExpr,
+  /// Non-leakproof user predicates strictly above the security barrier.
+  pub user_local: RlsExpr,
   /// Whether the merged plan needs a barrier node.
-  ///
-  /// A fully leakproof policy can still combine with a non-leakproof user
-  /// qualifier, so callers must consult this flag rather than the policy-only
-  /// [`SecurityBarrier::barrier`].
   pub barrier: bool,
+}
+
+/// One per-action `WITH CHECK` branch with accurate policy attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckBranch {
+  /// Action this branch validates.
+  pub cmd: PolicyCmd,
+  /// Combined check expression, including any Mode A scope.
+  pub expr: RlsExpr,
+  /// First permissive policy that contributed a check qualifier.
+  pub permissive_policy_id: Option<u64>,
+  /// First restrictive policy that contributed a check qualifier.
+  pub restrictive_policy_id: Option<u64>,
+  /// First policy whose effective check expression is explicitly `FALSE`.
+  pub explicit_false_policy_id: Option<u64>,
+}
+
+impl CheckBranch {
+  /// Error reported when this branch rejects a row.
+  fn error(&self) -> RlsError {
+    if self.permissive_policy_id.is_none() {
+      return RlsError::DefaultDeny;
+    }
+    if let Some(policy_id) = self.explicit_false_policy_id {
+      return RlsError::PolicyViolation { policy_id };
+    }
+    if let Some(policy_id) = self.restrictive_policy_id {
+      return RlsError::PolicyViolation { policy_id };
+    }
+    match self.permissive_policy_id {
+      Some(policy_id) => RlsError::PolicyViolation { policy_id },
+      None => RlsError::DefaultDeny,
+    }
+  }
 }
 
 /// Compiled row-level security plan for one statement.
@@ -650,8 +790,8 @@ pub struct RlsPlan {
   pub check: Option<RlsExpr>,
   /// Per-action `USING` predicates, including the Mode A scope.
   pub branch_using_li: Vec<(PolicyCmd, RlsExpr)>,
-  /// Per-action `WITH CHECK` predicates, including the Mode A scope.
-  pub branch_check_li: Vec<(PolicyCmd, RlsExpr)>,
+  /// Per-action `WITH CHECK` branches, including the Mode A scope.
+  pub branch_check_li: Vec<CheckBranch>,
   /// Mode A scope predicate, kept even when `BYPASSRLS` skips policies.
   pub scope: Option<RlsExpr>,
   /// Pushdown split of [`Self::using`].
@@ -660,19 +800,19 @@ pub struct RlsPlan {
   pub cache_key: PlanCacheKey,
   /// Role whose policies were selected.
   pub effective_role: RoleId,
-  /// Policies that participated in the plan.
+  /// Policies that contributed an expression.
   pub applied_policy_li: Vec<u64>,
-  /// Whether row policies were bypassed by privilege or ownership.
+  /// Whether row policies were bypassed by privilege, ownership or `rls_enabled=false`.
   pub bypassed: bool,
   /// View security context.
   pub security: SecurityMode,
-  /// Policy reported when a `WITH CHECK` fails.
-  check_policy_id: u64,
+  /// Error reported when the combined check rejects a row.
+  check_err: Option<RlsError>,
 }
 
 impl RlsPlan {
   /// Evaluates the `USING` filter for one existing row.
-  pub fn visible(&self, row: &RlsRow) -> Result<bool> {
+  pub fn visible(&self, row: &RlsRow) -> RlsResult<bool> {
     match &self.using {
       Some(expr) => expr.eval(row),
       None => Ok(true),
@@ -680,28 +820,19 @@ impl RlsPlan {
   }
 
   /// Enforces the `WITH CHECK` filter for one new row.
-  ///
-  /// # Errors
-  ///
-  /// Returns SQLSTATE `42501` when a policy rejects the row, or when RLS is
-  /// enabled but no permissive policy authorizes the command.
-  pub fn enforce_check(&self, row: &RlsRow) -> Result<()> {
+  pub fn enforce_check(&self, row: &RlsRow) -> RlsResult<()> {
+    self.check_scope(row)?;
     let Some(expr) = &self.check else {
       return Ok(());
     };
     if expr.eval(row)? {
       return Ok(());
     }
-    if expr.is_false() {
-      return Err(Error::RlsDefaultDeny);
-    }
-    Err(Error::RlsViolation {
-      policy_id: self.check_policy_id,
-    })
+    Err(self.check_err.clone().unwrap_or(RlsError::DefaultDeny))
   }
 
   /// Evaluates one action's `USING` predicate for an existing row.
-  pub fn visible_branch(&self, branch: PolicyCmd, row: &RlsRow) -> Result<bool> {
+  pub fn visible_branch(&self, branch: PolicyCmd, row: &RlsRow) -> RlsResult<bool> {
     match self.branch_using_li.iter().find(|(cmd, _)| *cmd == branch) {
       Some((_, expr)) => expr.eval(row),
       None => Ok(true),
@@ -709,27 +840,19 @@ impl RlsPlan {
   }
 
   /// Enforces one action's `WITH CHECK` predicate for a new row.
-  ///
-  /// `INSERT ... ON CONFLICT DO UPDATE` and `MERGE` take different checks on
-  /// different branches; evaluating only the branch that actually runs avoids
-  /// requiring predicates the executor never provided.
-  pub fn enforce_branch(&self, branch: PolicyCmd, row: &RlsRow) -> Result<()> {
-    let Some((_, expr)) = self.branch_check_li.iter().find(|(cmd, _)| *cmd == branch) else {
+  pub fn enforce_branch(&self, branch: PolicyCmd, row: &RlsRow) -> RlsResult<()> {
+    let Some(descriptor) = self.branch_check_li.iter().find(|item| item.cmd == branch) else {
       return Ok(());
     };
-    if expr.eval(row)? {
+    self.check_scope(row)?;
+    if descriptor.expr.eval(row)? {
       return Ok(());
     }
-    if expr.is_false() {
-      return Err(Error::RlsDefaultDeny);
-    }
-    Err(Error::RlsViolation {
-      policy_id: self.check_policy_id,
-    })
+    Err(descriptor.error())
   }
 
   /// Full statement boundary: enforce `WITH CHECK` whenever the command writes.
-  pub fn enforce(&self, cmd: Cmd, row: &RlsRow) -> Result<()> {
+  pub fn enforce(&self, cmd: Cmd, row: &RlsRow) -> RlsResult<()> {
     if cmd.needs_check() {
       self.enforce_check(row)
     } else {
@@ -741,6 +864,14 @@ impl RlsPlan {
   #[inline]
   pub const fn sqlstate(&self) -> &'static str {
     SQLSTATE_INSUFFICIENT_PRIVILEGE
+  }
+
+  /// Rejects a row outside the Mode A scope before any policy predicate runs.
+  fn check_scope(&self, row: &RlsRow) -> RlsResult<()> {
+    match &self.scope {
+      Some(scope) if !scope.eval(row)? => Err(RlsError::ScopeViolation),
+      _ => Ok(()),
+    }
   }
 }
 
@@ -787,37 +918,49 @@ pub struct RlsPlanner;
 
 impl RlsPlanner {
   /// Compiles the plan of one statement.
-  pub fn compile(req: &RlsRequest<'_>) -> Result<RlsPlan> {
+  pub fn compile(req: &RlsRequest<'_>) -> RlsResult<RlsPlan> {
     let effective_role = req.security.effective_role(req.role_id);
     // A definer view runs with the owner's privilege flags, never the caller's.
     let (bypass_rls, is_owner) = req
       .security
       .effective_privilege(req.bypass_rls, req.is_owner);
     let bypass = bypass_rls || (is_owner && !req.force_rls);
+    let effective_bypass = bypass || !req.rls_enabled;
+    let member_li = req.effective_member_li();
     let cache_key = PlanCacheKey {
       role_id: effective_role,
-      bypass_rls: bypass,
+      bypass_rls: effective_bypass,
       policy_version: req.policy_version,
       mode_a_scope: req.mode_a_scope,
+      table_id: req.table_id,
+      cmd: req.cmd,
+      rls_enabled: req.rls_enabled,
+      role_member_version: req.role_member_version,
     };
     let scope = req.mode_a_scope.map(RlsExpr::Scope);
-    if bypass || !req.rls_enabled {
+    if effective_bypass {
       let branch_using_li = req
         .cmd
-        .using_cmd_li()
+        .using_cmd_li(req.reads_column)
         .iter()
-        .filter_map(|sub| scope_with(scope.clone(), None, true).map(|expr| (*sub, expr)))
+        .filter_map(|sub| scope_with(scope.clone(), None).map(|expr| (*sub, expr)))
         .collect::<Vec<_>>();
       let branch_check_li = req
         .cmd
         .check_cmd_li()
         .iter()
-        .filter_map(|sub| scope_with(scope.clone(), None, true).map(|expr| (*sub, expr)))
+        .filter_map(|sub| {
+          scope_with(scope.clone(), None).map(|expr| CheckBranch {
+            cmd: *sub,
+            expr,
+            permissive_policy_id: None,
+            restrictive_policy_id: None,
+            explicit_false_policy_id: None,
+          })
+        })
         .collect::<Vec<_>>();
       // For `MERGE`, the overall target scan filter only applies `SELECT`
-      // policies; `UPDATE` and `DELETE` `USING` branches stay separated in
-      // `branch_using_li` so a row missing a `DELETE` policy never hides
-      // `UPDATE` or `INSERT` branches.
+      // policies; the other actions stay separated in `branch_using_li`.
       let using = if req.cmd == Cmd::Merge {
         branch_using_li
           .iter()
@@ -826,7 +969,7 @@ impl RlsPlanner {
       } else {
         combine_branch(&branch_using_li)
       };
-      let check = combine_branch(&branch_check_li);
+      let check = combine_check(&branch_check_li);
       let barrier = SecurityBarrier::new(using.as_ref().unwrap_or(&RlsExpr::True));
       return Ok(RlsPlan {
         using,
@@ -840,33 +983,37 @@ impl RlsPlanner {
         applied_policy_li: Vec::new(),
         bypassed: true,
         security: req.security,
-        check_policy_id: 0,
+        check_err: None,
       });
     }
     let mut applied_policy_li = Vec::new();
     let mut branch_using_li = Vec::new();
-    for sub_cmd in req.cmd.using_cmd_li() {
-      let expr = Self::compile_using_for(req, *sub_cmd, effective_role, &mut applied_policy_li);
-      if let Some(combined) = scope_with(scope.clone(), Some(expr), true) {
+    for sub_cmd in req.cmd.using_cmd_li(req.reads_column) {
+      let expr = Self::compile_using_for(
+        req,
+        *sub_cmd,
+        effective_role,
+        member_li,
+        &mut applied_policy_li,
+      );
+      if let Some(combined) = scope_with(scope.clone(), Some(expr)) {
         branch_using_li.push((*sub_cmd, combined));
       }
     }
     let mut branch_check_li = Vec::new();
-    let mut check_policy_id = None;
     for sub_cmd in req.cmd.check_cmd_li() {
-      let (expr, contributed) =
-        Self::compile_check_for(req, *sub_cmd, effective_role, &mut applied_policy_li);
-      if check_policy_id.is_none() {
-        check_policy_id = contributed;
-      }
-      if let Some(combined) = scope_with(scope.clone(), Some(expr), true) {
-        branch_check_li.push((*sub_cmd, combined));
-      }
+      let Some(mut branch) = Self::compile_check_for(
+        req,
+        *sub_cmd,
+        effective_role,
+        member_li,
+        &mut applied_policy_li,
+      ) else {
+        continue;
+      };
+      branch.expr = scope_with(scope.clone(), Some(branch.expr)).unwrap_or(RlsExpr::True);
+      branch_check_li.push(branch);
     }
-    // For `MERGE`, the overall target scan filter only applies `SELECT`
-    // policies; `UPDATE` and `DELETE` `USING` branches stay separated in
-    // `branch_using_li` so a row missing a `DELETE` policy never hides
-    // `UPDATE` or `INSERT` branches.
     let using = if req.cmd == Cmd::Merge {
       branch_using_li
         .iter()
@@ -875,9 +1022,9 @@ impl RlsPlanner {
     } else {
       combine_branch(&branch_using_li)
     };
-    let check = combine_branch(&branch_check_li);
+    let check = combine_check(&branch_check_li);
+    let check_err = combined_check_err(&branch_check_li);
     let barrier = SecurityBarrier::new(using.as_ref().unwrap_or(&RlsExpr::True));
-    let check_policy_id = check_policy_id.unwrap_or(0);
     applied_policy_li.sort_unstable();
     applied_policy_li.dedup();
     Ok(RlsPlan {
@@ -892,7 +1039,7 @@ impl RlsPlanner {
       applied_policy_li,
       bypassed: false,
       security: req.security,
-      check_policy_id,
+      check_err,
     })
   }
 
@@ -901,13 +1048,14 @@ impl RlsPlanner {
     req: &RlsRequest<'_>,
     sub_cmd: PolicyCmd,
     role: RoleId,
+    member_li: &[RoleId],
     applied: &mut Vec<u64>,
   ) -> RlsExpr {
     let mut permissive_li = Vec::new();
     let mut restrictive_li = Vec::new();
     for policy in req.policy_li {
       if policy.table_id != req.table_id
-        || !policy.applies_to_role(role)
+        || !policy.applies_to_role(role, member_li)
         || !Self::matches_cmd(policy.cmd, sub_cmd)
       {
         continue;
@@ -932,36 +1080,40 @@ impl RlsPlanner {
 
   /// Compiles one sub-command's `WITH CHECK` list.
   ///
-  /// Returns the expression and the first policy that actually contributed a
-  /// `WITH CHECK` predicate, so a violation names a check policy rather than a
-  /// `SELECT`-only or `USING`-only row that merely appears first.
+  /// A policy whose effective check qual is `None` is skipped, exactly like
+  /// `compile_using_for` skips a policy without `USING`; zero contributing
+  /// permissive policies therefore yield default-deny.
   fn compile_check_for(
     req: &RlsRequest<'_>,
     sub_cmd: PolicyCmd,
     role: RoleId,
+    member_li: &[RoleId],
     applied: &mut Vec<u64>,
-  ) -> (RlsExpr, Option<u64>) {
+  ) -> Option<CheckBranch> {
     let mut permissive_li = Vec::new();
     let mut restrictive_li = Vec::new();
-    let mut check_policy_id = None;
+    let mut permissive_policy_id = None;
+    let mut restrictive_policy_id = None;
+    let mut explicit_false_policy_id = None;
     for policy in req.policy_li {
       if policy.table_id != req.table_id
-        || !policy.applies_to_role(role)
+        || !policy.applies_to_role(role, member_li)
         || !Self::matches_cmd(policy.cmd, sub_cmd)
       {
         continue;
       }
+      let Some(expr) = policy.check_of(sub_cmd) else {
+        continue;
+      };
       applied.push(policy.id);
-      let contributed = policy.with_check_expr.is_some()
-        || ((policy.cmd == PolicyCmd::All || sub_cmd == PolicyCmd::Update)
-          && policy.using_expr.is_some());
-      if contributed && check_policy_id.is_none() {
-        check_policy_id = Some(policy.id);
+      if expr.is_false() && explicit_false_policy_id.is_none() {
+        explicit_false_policy_id = Some(policy.id);
       }
-      let expr = policy.check_of(sub_cmd);
       if policy.is_permissive {
+        permissive_policy_id.get_or_insert(policy.id);
         permissive_li.push(expr);
       } else {
+        restrictive_policy_id.get_or_insert(policy.id);
         restrictive_li.push(expr);
       }
     }
@@ -970,10 +1122,13 @@ impl RlsPlanner {
     } else {
       RlsExpr::or_li(permissive_li)
     };
-    (
-      RlsExpr::and_li(vec![permissive, RlsExpr::and_li(restrictive_li)]),
-      check_policy_id,
-    )
+    Some(CheckBranch {
+      cmd: sub_cmd,
+      expr: RlsExpr::and_li(vec![permissive, RlsExpr::and_li(restrictive_li)]),
+      permissive_policy_id,
+      restrictive_policy_id,
+      explicit_false_policy_id,
+    })
   }
 
   /// Whether a policy declared for `declared` participates in `sub_cmd`.
@@ -983,7 +1138,7 @@ impl RlsPlanner {
   }
 }
 
-/// Combines per-action predicates into the single conservative filter.
+/// Combines per-action `USING` predicates into the single conservative filter.
 fn combine_branch(branch_li: &[(PolicyCmd, RlsExpr)]) -> Option<RlsExpr> {
   if branch_li.is_empty() {
     return None;
@@ -993,11 +1148,52 @@ fn combine_branch(branch_li: &[(PolicyCmd, RlsExpr)]) -> Option<RlsExpr> {
   ))
 }
 
-/// Adds the scope conjunct to a policy predicate when the command reads.
-fn scope_with(scope: Option<RlsExpr>, policy: Option<RlsExpr>, needed: bool) -> Option<RlsExpr> {
-  if !needed {
+/// Combines per-action `WITH CHECK` branches into one conservative filter.
+fn combine_check(branch_li: &[CheckBranch]) -> Option<RlsExpr> {
+  if branch_li.is_empty() {
     return None;
   }
+  Some(RlsExpr::and_li(
+    branch_li.iter().map(|branch| branch.expr.clone()).collect(),
+  ))
+}
+
+/// Error reported when the combined check rejects a row.
+fn combined_check_err(branch_li: &[CheckBranch]) -> Option<RlsError> {
+  if branch_li.is_empty() {
+    return None;
+  }
+  Some(
+    branch_li
+      .iter()
+      .find(|branch| branch.permissive_policy_id.is_none())
+      .map_or_else(
+        || {
+          branch_li
+            .iter()
+            .find_map(|branch| branch.explicit_false_policy_id)
+            .map(|policy_id| RlsError::PolicyViolation { policy_id })
+            .or_else(|| {
+              branch_li
+                .iter()
+                .find_map(|branch| branch.restrictive_policy_id)
+                .map(|policy_id| RlsError::PolicyViolation { policy_id })
+            })
+            .or_else(|| {
+              branch_li
+                .iter()
+                .find_map(|branch| branch.permissive_policy_id)
+                .map(|policy_id| RlsError::PolicyViolation { policy_id })
+            })
+            .unwrap_or(RlsError::DefaultDeny)
+        },
+        |branch| branch.error(),
+      ),
+  )
+}
+
+/// Adds the scope conjunct to a policy predicate when one exists.
+fn scope_with(scope: Option<RlsExpr>, policy: Option<RlsExpr>) -> Option<RlsExpr> {
   match (scope, policy) {
     (None, None) => None,
     (Some(scope), None) => Some(scope),

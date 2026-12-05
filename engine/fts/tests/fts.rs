@@ -1,16 +1,91 @@
-//! Tokenizer, `tsvector`/`tsquery`, sharded GIN merge and phrase tests.
+//! Tokenizer, `tsvector`/`tsquery`, stateless sharded GIN merge and phrase tests.
 
 use core::ops::{BitAnd, BitOr, Not};
-use std::error::Error as StdError;
+use std::{collections::BTreeMap, error::Error as StdError, ops::Bound};
 
-use anydb_base::IndexId;
+use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, MemAutoIdStore};
+use anydb_base::{DatabaseId, IndexId, TenantId};
 use anydb_fts::{
-  fts::{TsConfig, TsQuery, TsVector, ts_rank},
-  gin::{CHUNK_DOC_CNT, CompactReport, DocSet, GinConfig, MemGinStore, ShardedGin},
+  KvPair,
+  gin::{
+    CHUNK_DOC_CNT, CompactReport, DocSet, GinConfig, GinDocKey, GinStore, GinWriteKey, ShardedGin,
+  },
 };
+use anydb_fts_core::{TsConfig, TsQuery, TsVector, ts_rank};
 use anydb_index::Handle;
+use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn StdError>>;
+
+/// Ordered in-memory [`GinStore`] used only by these integration tests.
+#[derive(Default)]
+struct MemGinStore {
+  map: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl MemGinStore {
+  fn new() -> Self {
+    Self::default()
+  }
+}
+
+impl GinStore for MemGinStore {
+  async fn get(&mut self, key: &[u8]) -> anydb_fts::Result<Option<Vec<u8>>> {
+    Ok(self.map.get(key).cloned())
+  }
+
+  async fn batch_get(&mut self, key_li: &[Vec<u8>]) -> anydb_fts::Result<Vec<Option<Vec<u8>>>> {
+    Ok(
+      key_li
+        .iter()
+        .map(|key| self.map.get(key).cloned())
+        .collect(),
+    )
+  }
+
+  async fn put(&mut self, key: &[u8], value: &[u8]) -> anydb_fts::Result<()> {
+    self.map.insert(key.to_vec(), value.to_vec());
+    Ok(())
+  }
+
+  async fn delete(&mut self, key: &[u8]) -> anydb_fts::Result<()> {
+    self.map.remove(key);
+    Ok(())
+  }
+
+  async fn scan(&mut self, begin: &[u8], end: &[u8], limit: u32) -> anydb_fts::Result<Vec<KvPair>> {
+    if !end.is_empty() && begin >= end {
+      return Ok(Vec::new());
+    }
+    let take = limit as usize;
+    let row_li = if end.is_empty() {
+      self
+        .map
+        .range::<[u8], _>((Bound::Included(begin), Bound::Unbounded))
+        .take(take)
+    } else {
+      self
+        .map
+        .range::<[u8], _>((Bound::Included(begin), Bound::Excluded(end)))
+        .take(take)
+    };
+    Ok(
+      row_li
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect(),
+    )
+  }
+}
+
+/// Builds one shared document-number sequence.
+fn allocator() -> BoundedAutoIdCache<MemAutoIdStore> {
+  BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default()).expect("allocator")
+}
+
+/// Document-number context shared by every test write.
+fn write() -> GinWriteKey {
+  GinWriteKey::new(GinDocKey::new(TenantId(1), DatabaseId(1)), 0)
+}
 
 fn handle(index: usize) -> Handle {
   Handle::Int(index as i64)
@@ -117,173 +192,306 @@ fn merged_lexeme_weights_keep_the_highest_priority() {
 }
 
 #[test]
-fn unrepresentable_lexeme_is_rejected_before_any_write() -> TestResult {
-  let cfg = GinConfig::new(1024, IndexId::new(11), None);
-  let mut store = MemGinStore::new();
-  let mut gin = ShardedGin::open(&mut store, cfg)?;
-  let vector = TsVector::parse("'a b':1").expect("parse lexeme with space");
-  assert!(gin.insert_vector(&mut store, &handle(1), &vector).is_err());
-  assert!(
-    store.is_empty(),
-    "validation must happen before the first put"
-  );
+fn every_utf8_lexeme_is_indexable() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = GinConfig::new(1024, IndexId::new(11), None);
+    let mut store = MemGinStore::new();
+    let gin = ShardedGin::new(cfg)?;
+    let alloc = allocator();
+    for (offset, lexeme) in ["a b", "_lead", "x@y", "#tag", "100%"].iter().enumerate() {
+      let vector = TsVector::parse(&format!("'{lexeme}':1")).expect("parse lexeme");
+      gin
+        .insert(&mut store, &alloc, write(), &handle(offset), &vector)
+        .await?;
+      assert_eq!(
+        gin.search(&mut store, &TsQuery::lexeme(lexeme)).await?,
+        [offset as u64 + 1],
+        "memcomparable escaping must keep {lexeme:?} searchable"
+      );
+    }
+    Ok::<(), anydb_fts::Error>(())
+  })?;
   Ok(())
 }
 
 #[test]
 fn hundred_thousand_documents_merge_into_shards() -> TestResult {
   const DOC_CNT: usize = 100_000;
-  let cfg = GinConfig::new(1024, IndexId::new(7), None);
-  let mut store = MemGinStore::new();
-  let mut gin = ShardedGin::open(&mut store, cfg)?;
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = GinConfig::new(1024, IndexId::new(7), None);
+    let mut store = MemGinStore::new();
+    let gin = ShardedGin::new(cfg)?;
+    let alloc = allocator();
 
-  for doc in 0..DOC_CNT {
-    let text = if doc.is_multiple_of(2) {
-      "common even word".to_owned()
-    } else {
-      "common odd word".to_owned()
-    };
-    let doc_id = gin.insert(&mut store, &handle(doc), &text)?;
-    assert_eq!(doc_id as usize, doc);
-  }
-  assert_eq!(gin.next_doc_id(), DOC_CNT as u64);
+    for doc in 0..DOC_CNT {
+      let text = if doc.is_multiple_of(2) {
+        "common even word"
+      } else {
+        "common odd word"
+      };
+      let doc_id = gin
+        .insert_text(&mut store, &alloc, write(), &handle(doc), text)
+        .await?;
+      assert_eq!(doc_id, doc as u64 + 1);
+    }
 
-  let even_li = gin.search(
-    &mut store,
-    &(TsQuery::lexeme("common") & TsQuery::lexeme("even")),
-  )?;
-  assert_eq!(even_li.len(), DOC_CNT / 2);
-  assert!(even_li.iter().all(|doc| doc.is_multiple_of(2)));
+    let even_li = gin
+      .search(
+        &mut store,
+        &(TsQuery::lexeme("common") & TsQuery::lexeme("even")),
+      )
+      .await?;
+    assert_eq!(even_li.len(), DOC_CNT / 2);
+    assert!(
+      even_li.iter().all(|doc| (doc - 1).is_multiple_of(2)),
+      "even source rows keep odd one-based document numbers"
+    );
 
-  let report: CompactReport = gin.compact(&mut store)?;
-  assert!(report.delta_cnt > DOC_CNT);
-  assert!(report.chunk_write_cnt > 0);
-  assert_eq!(report.chunk_write_cnt % 2, 0, "two lexemes per shard chunk");
+    let report: CompactReport = gin.compact(&mut store).await?;
+    assert!(report.delta_cnt > DOC_CNT);
+    assert!(report.chunk_write_cnt > 0);
+    assert_eq!(report.chunk_write_cnt % 2, 0, "two lexemes per shard chunk");
 
-  let after_li = gin.search(
-    &mut store,
-    &(TsQuery::lexeme("common") & TsQuery::lexeme("even")),
-  )?;
-  assert_eq!(after_li, even_li);
+    let after_li = gin
+      .search(
+        &mut store,
+        &(TsQuery::lexeme("common") & TsQuery::lexeme("even")),
+      )
+      .await?;
+    assert_eq!(after_li, even_li);
 
-  let odd_li = gin.search(&mut store, &TsQuery::lexeme("odd"))?;
-  assert_eq!(odd_li.len(), DOC_CNT / 2);
-  assert!(odd_li.iter().all(|doc| !doc.is_multiple_of(2)));
+    let odd_li = gin.search(&mut store, &TsQuery::lexeme("odd")).await?;
+    assert_eq!(odd_li.len(), DOC_CNT / 2);
+    assert!(odd_li.iter().all(|doc| !(doc - 1).is_multiple_of(2)));
 
-  // The default chunk covers 2^16 documents, so 100k documents occupy two
-  // shards and the intersection streams across both.
-  let common_set = gin.lexeme_doc_set(&mut store, "common")?;
-  assert_eq!(common_set.chunk_cnt(), 2);
-  assert_eq!(common_set.len(), DOC_CNT as u64);
+    // The default chunk covers 2^16 documents, so 100k documents occupy two
+    // shards and the intersection streams across both.
+    let common_set = gin.lexeme_doc_set(&mut store, "common").await?;
+    assert_eq!(common_set.chunk_cnt(), 2);
+    assert_eq!(common_set.len(), DOC_CNT as u64);
 
-  // A second pass has nothing left to merge.
-  let empty = gin.compact(&mut store)?;
-  assert_eq!(empty.delta_cnt, 0);
+    // A second pass has nothing left to merge.
+    let empty = gin.compact(&mut store).await?;
+    assert_eq!(empty.delta_cnt, 0);
+    Ok::<(), anydb_fts::Error>(())
+  })?;
   Ok(())
 }
 
 #[test]
 fn phrase_search_verifies_stored_vectors_after_compaction() -> TestResult {
-  let cfg = GinConfig::new(1024, IndexId::new(8), None);
-  let mut store = MemGinStore::new();
-  let mut gin = ShardedGin::open(&mut store, cfg)?;
-  gin.insert(&mut store, &handle(1), "quick brown fox")?;
-  gin.insert(&mut store, &handle(2), "quick red fox")?;
-  gin.insert(&mut store, &handle(3), "brown quick fox")?;
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = GinConfig::new(1024, IndexId::new(8), None);
+    let mut store = MemGinStore::new();
+    let gin = ShardedGin::new(cfg)?;
+    let alloc = allocator();
+    let first = gin
+      .insert_text(&mut store, &alloc, write(), &handle(1), "quick brown fox")
+      .await?;
+    let second = gin
+      .insert_text(&mut store, &alloc, write(), &handle(2), "quick red fox")
+      .await?;
+    gin
+      .insert_text(&mut store, &alloc, write(), &handle(3), "brown quick fox")
+      .await?;
 
-  let exact = TsQuery::parse("'quick' <-> 'brown'").expect("parse");
-  let mut hit_li = gin.search(&mut store, &exact)?;
-  hit_li.sort_unstable();
-  assert_eq!(hit_li, [0]);
+    let exact = TsQuery::parse("'quick' <-> 'brown'").expect("parse");
+    let mut hit_li = gin.search(&mut store, &exact).await?;
+    hit_li.sort_unstable();
+    assert_eq!(hit_li, [first]);
 
-  let distance = TsQuery::parse("'quick' <2> 'fox'").expect("parse distance");
-  let mut hit_li = gin.search(&mut store, &distance)?;
-  hit_li.sort_unstable();
-  assert_eq!(hit_li, [0, 1]);
+    let distance = TsQuery::parse("'quick' <2> 'fox'").expect("parse distance");
+    let mut hit_li = gin.search(&mut store, &distance).await?;
+    hit_li.sort_unstable();
+    assert_eq!(hit_li, [first, second]);
 
-  let _ = gin.compact(&mut store)?;
-  let mut hit_li = gin.search(&mut store, &exact)?;
-  hit_li.sort_unstable();
-  assert_eq!(hit_li, [0], "compaction must not change phrase semantics");
+    let _ = gin.compact(&mut store).await?;
+    let mut hit_li = gin.search(&mut store, &exact).await?;
+    hit_li.sort_unstable();
+    assert_eq!(
+      hit_li,
+      [first],
+      "compaction must not change phrase semantics"
+    );
+    Ok::<(), anydb_fts::Error>(())
+  })?;
   Ok(())
 }
 
 #[test]
 fn negated_phrase_rechecks_documents_with_reordered_terms() -> TestResult {
-  let cfg = GinConfig::new(1024, IndexId::new(12), None);
-  let mut store = MemGinStore::new();
-  let mut gin = ShardedGin::open(&mut store, cfg)?;
-  let reordered = gin.insert(&mut store, &handle(1), "brown quick")?;
-  let in_order = gin.insert(&mut store, &handle(2), "quick brown")?;
-  let unrelated = gin.insert(&mut store, &handle(3), "quick red")?;
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = GinConfig::new(1024, IndexId::new(12), None);
+    let mut store = MemGinStore::new();
+    let gin = ShardedGin::new(cfg)?;
+    let alloc = allocator();
+    let reordered = gin
+      .insert_text(&mut store, &alloc, write(), &handle(1), "brown quick")
+      .await?;
+    let in_order = gin
+      .insert_text(&mut store, &alloc, write(), &handle(2), "quick brown")
+      .await?;
+    let unrelated = gin
+      .insert_text(&mut store, &alloc, write(), &handle(3), "quick red")
+      .await?;
 
-  let query = TsQuery::parse("!('quick' <-> 'brown')").expect("parse negated phrase");
-  let mut hit_li = gin.search(&mut store, &query)?;
-  hit_li.sort_unstable();
-  assert_eq!(
-    hit_li,
-    [reordered, unrelated],
-    "a reordered phrase must not be subtracted as if it matched"
-  );
+    let query = TsQuery::parse("!('quick' <-> 'brown')").expect("parse negated phrase");
+    let mut hit_li = gin.search(&mut store, &query).await?;
+    hit_li.sort_unstable();
+    assert_eq!(
+      hit_li,
+      [reordered, unrelated],
+      "a reordered phrase must not be subtracted as if it matched"
+    );
 
-  let _ = gin.compact(&mut store)?;
-  let mut hit_li = gin.search(&mut store, &query)?;
-  hit_li.sort_unstable();
-  assert_eq!(
-    hit_li,
-    [reordered, unrelated],
-    "compaction must preserve negated phrase semantics"
-  );
-  assert!(!hit_li.contains(&in_order));
+    let _ = gin.compact(&mut store).await?;
+    let mut hit_li = gin.search(&mut store, &query).await?;
+    hit_li.sort_unstable();
+    assert_eq!(
+      hit_li,
+      [reordered, unrelated],
+      "compaction must preserve negated phrase semantics"
+    );
+    assert!(!hit_li.contains(&in_order));
+    Ok::<(), anydb_fts::Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn not_inside_phrase_keeps_position_level_candidates() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = GinConfig::new(1030, IndexId::new(13), None);
+    let mut store = MemGinStore::new();
+    let gin = ShardedGin::new(cfg)?;
+    let alloc = allocator();
+    let doc_li = [(handle(1), "a c b"), (handle(2), "a b"), (handle(3), "c b")];
+    let mut indexed_li = Vec::new();
+    for (handle, text) in doc_li {
+      let doc_id = gin
+        .insert_text(&mut store, &alloc, write(), &handle, text)
+        .await?;
+      indexed_li.push((doc_id, TsVector::from_text(text, TsConfig::Simple)));
+    }
+
+    let query_li = [
+      TsQuery::Phrase {
+        left: Box::new(TsQuery::Not(Box::new(TsQuery::lexeme("a")))),
+        right: Box::new(TsQuery::lexeme("b")),
+        distance: 1,
+      },
+      TsQuery::Phrase {
+        left: Box::new(TsQuery::lexeme("a")),
+        right: Box::new(TsQuery::Not(Box::new(TsQuery::lexeme("b")))),
+        distance: 1,
+      },
+      TsQuery::Weighted {
+        query: Box::new(TsQuery::Not(Box::new(TsQuery::lexeme("a")))),
+        weight_mask: anydb_fts_core::WEIGHT_A,
+      },
+    ];
+    for query in query_li {
+      let mut expected_li: Vec<u64> = indexed_li
+        .iter()
+        .filter(|(_, vector)| query.matches(vector))
+        .map(|(doc_id, _)| *doc_id)
+        .collect();
+      expected_li.sort_unstable();
+      let mut hit_li = gin.search(&mut store, &query).await?;
+      hit_li.sort_unstable();
+      assert_eq!(
+        hit_li, expected_li,
+        "candidate evaluation must never drop a document the exact recheck matches"
+      );
+    }
+    Ok::<(), anydb_fts::Error>(())
+  })?;
   Ok(())
 }
 
 #[test]
 fn delete_and_reinsert_apply_tombstones() -> TestResult {
-  let cfg = GinConfig::new(1024, IndexId::new(9), None);
-  let mut store = MemGinStore::new();
-  let mut gin = ShardedGin::open(&mut store, cfg)?;
-  let first = gin.insert(&mut store, &handle(7), "alpha beta")?;
-  assert_eq!(gin.search(&mut store, &TsQuery::lexeme("alpha"))?, [first]);
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = GinConfig::new(1024, IndexId::new(9), None);
+    let mut store = MemGinStore::new();
+    let gin = ShardedGin::new(cfg)?;
+    let alloc = allocator();
+    let first = gin
+      .insert_text(&mut store, &alloc, write(), &handle(7), "alpha beta")
+      .await?;
+    assert_eq!(
+      gin.search(&mut store, &TsQuery::lexeme("alpha")).await?,
+      [first]
+    );
 
-  assert_eq!(gin.delete(&mut store, &handle(7))?, Some(first));
-  assert!(
-    gin
-      .search(&mut store, &TsQuery::lexeme("alpha"))?
-      .is_empty()
-  );
-  let _ = gin.compact(&mut store)?;
-  assert!(
-    gin
-      .search(&mut store, &TsQuery::lexeme("alpha"))?
-      .is_empty()
-  );
+    assert_eq!(gin.delete(&mut store, &handle(7)).await?, Some(first));
+    assert!(
+      gin
+        .search(&mut store, &TsQuery::lexeme("alpha"))
+        .await?
+        .is_empty()
+    );
+    let _ = gin.compact(&mut store).await?;
+    assert!(
+      gin
+        .search(&mut store, &TsQuery::lexeme("alpha"))
+        .await?
+        .is_empty()
+    );
 
-  let second = gin.insert(&mut store, &handle(7), "alpha gamma")?;
-  assert_ne!(first, second);
-  assert_eq!(gin.search(&mut store, &TsQuery::lexeme("alpha"))?, [second]);
-  assert!(gin.search(&mut store, &TsQuery::lexeme("beta"))?.is_empty());
+    let second = gin
+      .insert_text(&mut store, &alloc, write(), &handle(7), "alpha gamma")
+      .await?;
+    assert_ne!(first, second);
+    assert_eq!(
+      gin.search(&mut store, &TsQuery::lexeme("alpha")).await?,
+      [second]
+    );
+    assert!(
+      gin
+        .search(&mut store, &TsQuery::lexeme("beta"))
+        .await?
+        .is_empty()
+    );
+    Ok::<(), anydb_fts::Error>(())
+  })?;
   Ok(())
 }
 
 #[test]
-fn opening_an_index_continues_the_monotonic_document_id() -> TestResult {
-  let cfg = GinConfig::new(1024, IndexId::new(10), None);
-  let mut store = MemGinStore::new();
-  {
-    let mut gin = ShardedGin::open(&mut store, cfg)?;
-    gin.insert(&mut store, &handle(1), "one")?;
-    gin.insert(&mut store, &handle(2), "two")?;
-  }
-  let mut reopened = ShardedGin::open(&mut store, cfg)?;
-  let next = reopened.next_doc_id();
-  assert!(next >= 2, "the watermark must never move backwards");
-  let doc_id = reopened.insert(&mut store, &handle(3), "three")?;
-  assert_eq!(doc_id, next);
-  assert_eq!(
-    reopened.search(&mut store, &TsQuery::lexeme("three"))?,
-    [doc_id]
-  );
+fn stateless_reopen_continues_the_shared_document_sequence() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = GinConfig::new(1024, IndexId::new(10), None);
+    let alloc = allocator();
+    let mut store = MemGinStore::new();
+    let first = {
+      let gin = ShardedGin::new(cfg).expect("open");
+      gin
+        .insert_text(&mut store, &alloc, write(), &handle(1), "one")
+        .await?
+    };
+    // A second operator over the same key space shares no in-memory watermark:
+    // the globally unique allocator keeps document numbers monotonic.
+    let gin = ShardedGin::new(cfg).expect("reopen");
+    let second = gin
+      .insert_text(&mut store, &alloc, write(), &handle(2), "two")
+      .await?;
+    assert!(second > first, "document numbers never move backwards");
+    let mut hit_li = gin.search(&mut store, &TsQuery::lexeme("two")).await?;
+    hit_li.sort_unstable();
+    assert_eq!(hit_li, [second]);
+    let mut all_li = gin.search(&mut store, &TsQuery::lexeme("one")).await?;
+    all_li.sort_unstable();
+    assert_eq!(all_li, [first]);
+    Ok::<(), anydb_fts::Error>(())
+  })?;
   Ok(())
 }
 
@@ -305,7 +513,6 @@ fn doc_set_streams_32_bit_chunks() {
 
 #[test]
 fn operators_are_exposed_by_the_query_type() {
-  // Exercise the operator traits directly so a signature change is caught.
   let and: TsQuery = TsQuery::lexeme("a").bitand(TsQuery::lexeme("b"));
   let or: TsQuery = TsQuery::lexeme("a").bitor(TsQuery::lexeme("b"));
   let not: TsQuery = TsQuery::lexeme("a").not();
@@ -315,176 +522,246 @@ fn operators_are_exposed_by_the_query_type() {
 }
 
 #[test]
-fn gin_supports_multilingual_prefix_compound_and_tombstone() -> anydb_fts::Result<()> {
-  let mut store = MemGinStore::default();
-  let cfg = GinConfig::new(4096, IndexId::new(9), None).with_tokenizer(TsConfig::Auto);
-  let mut gin = ShardedGin::new(cfg)?;
+fn gin_supports_multilingual_prefix_compound_and_tombstone() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut store = MemGinStore::default();
+    let cfg = GinConfig::new(4096, IndexId::new(9), None).with_tokenizer(TsConfig::Auto);
+    let gin = ShardedGin::new(cfg)?;
+    let alloc = allocator();
 
-  let h1 = Handle::Int(1);
-  let h2 = Handle::Int(2);
-  let h3 = Handle::Int(3);
+    let h1 = Handle::Int(1);
+    let h2 = Handle::Int(2);
+    let h3 = Handle::Int(3);
 
-  let d1 = gin.insert(
-    &mut store,
-    &h1,
-    "Cutting state-of-the-art 數據庫 architecture for 1,000.50 users",
-  )?;
-  let d2 = gin.insert(
-    &mut store,
-    &h2,
-    "Customized 数据库 benchmark with カタカナ support and серверов",
-  )?;
-  let d3 = gin.insert(&mut store, &h3, "Customer deleted record")?;
+    let d1 = gin
+      .insert_text(
+        &mut store,
+        &alloc,
+        write(),
+        &h1,
+        "Cutting state-of-the-art 數據庫 architecture for 1,000.50 users",
+      )
+      .await?;
+    let d2 = gin
+      .insert_text(
+        &mut store,
+        &alloc,
+        write(),
+        &h2,
+        "Customized 数据库 benchmark with カタカナ support and серверов",
+      )
+      .await?;
+    let d3 = gin
+      .insert_text(&mut store, &alloc, write(), &h3, "Customer deleted record")
+      .await?;
 
-  // Prefix scan across deltas before compaction.
-  assert_eq!(gin.search(&mut store, &TsQuery::prefix("cut"))?, [d1]);
-  assert_eq!(gin.search(&mut store, &TsQuery::prefix("cust"))?, [d2, d3]);
+    assert_eq!(gin.search(&mut store, &TsQuery::prefix("cut")).await?, [d1]);
+    assert_eq!(
+      gin.search(&mut store, &TsQuery::prefix("cust")).await?,
+      [d2, d3]
+    );
 
-  // Empty query and empty prefix return zero documents.
-  assert!(
-    gin
-      .search(&mut store, &TsQuery::And(Vec::new()))?
-      .is_empty()
-  );
-  assert!(gin.search(&mut store, &TsQuery::prefix(""))?.is_empty());
+    assert!(
+      gin
+        .search(&mut store, &TsQuery::And(Vec::new()))
+        .await?
+        .is_empty()
+    );
+    assert!(
+      gin
+        .search(&mut store, &TsQuery::prefix(""))
+        .await?
+        .is_empty()
+    );
 
-  // Compound + numeric + multilingual search before compaction.
-  assert_eq!(
-    gin.search(&mut store, &TsQuery::lexeme("state-of-the-art"))?,
-    [d1]
-  );
-  assert_eq!(gin.search(&mut store, &TsQuery::lexeme("1000.5"))?, [d1]);
-  assert_eq!(
-    gin.search(&mut store, &TsQuery::lexeme("数据库"))?,
-    [d1, d2]
-  );
-  assert_eq!(gin.search(&mut store, &TsQuery::lexeme("かたかな"))?, [d2]);
-  assert_eq!(gin.search(&mut store, &TsQuery::lexeme("сервер"))?, [d2]);
+    assert_eq!(
+      gin
+        .search(&mut store, &TsQuery::lexeme("state-of-the-art"))
+        .await?,
+      [d1]
+    );
+    assert_eq!(
+      gin.search(&mut store, &TsQuery::lexeme("1000.5")).await?,
+      [d1]
+    );
+    assert_eq!(
+      gin.search(&mut store, &TsQuery::lexeme("数据库")).await?,
+      [d1, d2]
+    );
+    assert_eq!(
+      gin.search(&mut store, &TsQuery::lexeme("かたかな")).await?,
+      [d2]
+    );
+    assert_eq!(
+      gin.search(&mut store, &TsQuery::lexeme("сервер")).await?,
+      [d2]
+    );
 
-  // Compact shards, tombstone h3, and re-verify prefix + multilingual search.
-  gin.compact(&mut store)?;
-  gin.delete(&mut store, &h3)?;
-  assert_eq!(gin.search(&mut store, &TsQuery::prefix("cust"))?, [d2]);
-  assert_eq!(gin.search(&mut store, &TsQuery::prefix("cut"))?, [d1]);
-  assert_eq!(
-    gin.search(&mut store, &TsQuery::lexeme("数据库"))?,
-    [d1, d2]
-  );
+    gin.compact(&mut store).await?;
+    gin.delete(&mut store, &h3).await?;
+    assert_eq!(
+      gin.search(&mut store, &TsQuery::prefix("cust")).await?,
+      [d2]
+    );
+    assert_eq!(gin.search(&mut store, &TsQuery::prefix("cut")).await?, [d1]);
+    assert_eq!(
+      gin.search(&mut store, &TsQuery::lexeme("数据库")).await?,
+      [d1, d2]
+    );
+    Ok::<(), anydb_fts::Error>(())
+  })?;
   Ok(())
 }
 
 #[test]
-fn policy_cmd_select_applies_to_merge_and_on_conflict_update() {
-  use anydb_fts::rls::{Cmd, PolicyCmd};
+fn gin_search_handle_li_sparse_negative_common_and_prefix_after_compact() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut store = MemGinStore::default();
+    let cfg = GinConfig::new(2042, IndexId::new(11), None).with_tokenizer(TsConfig::English);
+    let gin = ShardedGin::new(cfg)?;
+    let alloc = allocator();
 
-  assert!(PolicyCmd::Select.applies_to(Cmd::Merge));
-  assert!(PolicyCmd::Select.applies_to(Cmd::InsertOnConflictUpdate));
-  assert!(!PolicyCmd::Select.applies_to(Cmd::Insert));
-  assert!(!PolicyCmd::Select.applies_to(Cmd::Delete));
-}
+    let h_neg = Handle::Int(-42);
+    let h_sparse = Handle::Int(1_000_000);
+    let h_common_8 = Handle::Common(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    let h_text = Handle::Common(b"tenant-alpha:doc-99".to_vec());
 
-#[test]
-fn gin_search_handles_sparse_negative_common_and_prefix_after_compact() -> TestResult {
-  let mut store = MemGinStore::default();
-  let cfg = GinConfig::new(2042, IndexId::new(11), None).with_tokenizer(TsConfig::English);
-  let mut gin = ShardedGin::new(cfg)?;
+    let d_neg = gin
+      .insert_text(
+        &mut store,
+        &alloc,
+        write(),
+        &h_neg,
+        "rust database quick brown fox",
+      )
+      .await?;
+    gin
+      .insert_text(
+        &mut store,
+        &alloc,
+        write(),
+        &h_sparse,
+        "sparse database brown",
+      )
+      .await?;
+    gin
+      .insert_text(
+        &mut store,
+        &alloc,
+        write(),
+        &h_common_8,
+        "composite handle quick fox",
+      )
+      .await?;
+    let d_text = gin
+      .insert_text(
+        &mut store,
+        &alloc,
+        write(),
+        &h_text,
+        "text primary key rust search",
+      )
+      .await?;
 
-  let h_neg = Handle::Int(-42);
-  let h_sparse = Handle::Int(1_000_000);
-  let h_common_8 = Handle::Common(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-  let h_text = Handle::Common(b"tenant-alpha:doc-99".to_vec());
+    let q_phrase = TsQuery::Phrase {
+      left: Box::new(TsQuery::lexeme("quick")),
+      right: Box::new(TsQuery::lexeme("brown")),
+      distance: 1,
+    };
+    assert_eq!(
+      gin.search_handle_li(&mut store, &q_phrase).await?,
+      vec![h_neg.clone()]
+    );
 
-  let d_neg = gin.insert(&mut store, &h_neg, "rust database quick brown fox")?;
-  let _ = gin.insert(&mut store, &h_sparse, "sparse database brown")?;
-  let _ = gin.insert(&mut store, &h_common_8, "composite handle quick fox")?;
-  let d_text = gin.insert(&mut store, &h_text, "text primary key rust search")?;
+    let q_and_not = TsQuery::And(vec![
+      TsQuery::lexeme("rust"),
+      TsQuery::Not(Box::new(TsQuery::lexeme("search"))),
+    ]);
+    assert_eq!(
+      gin.search_handle_li(&mut store, &q_and_not).await?,
+      vec![h_neg.clone()]
+    );
+    assert_eq!(
+      gin.resolve_handle_li(&mut store, &[d_neg, d_text]).await?,
+      vec![h_neg.clone(), h_text.clone()]
+    );
 
-  let q_phrase = TsQuery::Phrase {
-    left: Box::new(TsQuery::lexeme("quick")),
-    right: Box::new(TsQuery::lexeme("brown")),
-    distance: 1,
-  };
-  assert_eq!(
-    gin.search_handles(&mut store, &q_phrase)?,
-    vec![h_neg.clone()]
-  );
+    let q_empty = TsQuery::And(vec![
+      TsQuery::lexeme("nonexistent_lexeme"),
+      TsQuery::Not(Box::new(TsQuery::lexeme("rust"))),
+    ]);
+    assert!(gin.search_handle_li(&mut store, &q_empty).await?.is_empty());
 
-  let q_and_not = TsQuery::And(vec![
-    TsQuery::lexeme("rust"),
-    TsQuery::Not(Box::new(TsQuery::lexeme("search"))),
-  ]);
-  assert_eq!(
-    gin.search_handles(&mut store, &q_and_not)?,
-    vec![h_neg.clone()]
-  );
-  assert_eq!(
-    gin.resolve_handle_li(&mut store, &[d_neg, d_text])?,
-    vec![h_neg.clone(), h_text.clone()]
-  );
+    gin.compact(&mut store).await?;
+    gin.delete(&mut store, &h_neg).await?;
 
-  // Impossible AND short-circuits even when NOT branch is present.
-  let q_empty = TsQuery::And(vec![
-    TsQuery::lexeme("nonexistent_lexeme"),
-    TsQuery::Not(Box::new(TsQuery::lexeme("rust"))),
-  ]);
-  assert!(gin.search_handles(&mut store, &q_empty)?.is_empty());
+    let fox_handle_li = gin
+      .search_handle_li(&mut store, &TsQuery::lexeme("fox"))
+      .await?;
+    assert_eq!(fox_handle_li, vec![h_common_8.clone()]);
 
-  gin.compact(&mut store)?;
-  gin.delete(&mut store, &h_neg)?;
+    let prefix_handle_li = gin
+      .search_handle_li(&mut store, &TsQuery::prefix("spars"))
+      .await?;
+    assert_eq!(prefix_handle_li, vec![h_sparse]);
 
-  let fox_handles = gin.search_handles(&mut store, &TsQuery::lexeme("fox"))?;
-  assert_eq!(fox_handles, vec![h_common_8.clone()]);
-
-  let prefix_handles = gin.search_handles(&mut store, &TsQuery::prefix("spars"))?;
-  assert_eq!(prefix_handles, vec![h_sparse]);
-
-  let key_handles = gin.search_handles(&mut store, &TsQuery::lexeme("search"))?;
-  assert_eq!(key_handles, vec![h_text]);
+    let key_handle_li = gin
+      .search_handle_li(&mut store, &TsQuery::lexeme("search"))
+      .await?;
+    assert_eq!(key_handle_li, vec![h_text]);
+    Ok::<(), anydb_fts::Error>(())
+  })?;
   Ok(())
 }
 
 #[test]
 fn gin_candidate_set_matches_expression_vector_exactly() -> TestResult {
-  // Residual elision drops `to_tsvector(cfg, col) @@ q` only when the index
-  // was built with the same config, so every candidate must match the
-  // expression vector exactly under both `simple` and `auto`.
-  let doc_li = [
-    "PostgreSQL full text search",
-    "数据库 查询 优化 引擎",
-    "Cutting sharp tools rapidly",
-    "数据库 benchmark with カタカナ support and серверов",
-    "quick brown fox jumps",
-  ];
-  let query_li = [
-    TsQuery::and_li(vec![
-      TsQuery::lexeme("postgresql"),
-      TsQuery::lexeme("search"),
-    ]),
-    TsQuery::lexeme("数据库"),
-    TsQuery::lexeme("quick").followed_by(TsQuery::lexeme("brown"), 1),
-    TsQuery::prefix("серв"),
-    TsQuery::parse("'数据库' <-> '查询'").expect("parse phrase"),
-  ];
-  for cfg in [TsConfig::Simple, TsConfig::Auto] {
-    let mut store = MemGinStore::default();
-    let mut gin = ShardedGin::new(GinConfig::new(2077, IndexId::new(3), None).with_tokenizer(cfg))?;
-    let mut vec_li = Vec::new();
-    for (idx, text) in doc_li.iter().enumerate() {
-      let handle = handle(idx);
-      gin.insert(&mut store, &handle, text)?;
-      vec_li.push((handle, TsVector::from_text(text, cfg)));
-    }
-    for query in &query_li {
-      let handle_li = gin.search_handles(&mut store, query)?;
-      for (handle, vector) in &vec_li {
-        let in_index = handle_li.contains(handle);
-        assert_eq!(
-          in_index,
-          query.matches(vector),
-          "config {cfg:?} must index {handle:?} exactly for {query:?}"
-        );
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let doc_li = [
+      "PostgreSQL full text search",
+      "数据库 查询 优化 引擎",
+      "Cutting sharp tools rapidly",
+      "数据库 benchmark with カタカナ support and серверов",
+      "quick brown fox jumps",
+    ];
+    let query_li = [
+      TsQuery::and_li(vec![
+        TsQuery::lexeme("postgresql"),
+        TsQuery::lexeme("search"),
+      ]),
+      TsQuery::lexeme("数据库"),
+      TsQuery::lexeme("quick").followed_by(TsQuery::lexeme("brown"), 1),
+      TsQuery::prefix("серв"),
+      TsQuery::parse("'数据库' <-> '查询'").expect("parse phrase"),
+    ];
+    for cfg in [TsConfig::Simple, TsConfig::Auto] {
+      let mut store = MemGinStore::default();
+      let gin = ShardedGin::new(GinConfig::new(2077, IndexId::new(3), None).with_tokenizer(cfg))?;
+      let alloc = allocator();
+      let mut vec_li = Vec::new();
+      for (idx, text) in doc_li.iter().enumerate() {
+        let handle = handle(idx);
+        gin
+          .insert_text(&mut store, &alloc, write(), &handle, text)
+          .await?;
+        vec_li.push((handle, TsVector::from_text(text, cfg)));
+      }
+      for query in &query_li {
+        let handle_li = gin.search_handle_li(&mut store, query).await?;
+        for (handle, vector) in &vec_li {
+          let in_index = handle_li.contains(handle);
+          assert_eq!(
+            in_index,
+            query.matches(vector),
+            "config {cfg:?} must index {handle:?} exactly for {query:?}"
+          );
+        }
       }
     }
-  }
+    Ok::<(), anydb_fts::Error>(())
+  })?;
   Ok(())
 }
