@@ -195,6 +195,22 @@ fn vector_parse_unescapes_bare_lexeme() {
 }
 
 #[test]
+fn quoted_lexeme_escape_forms_are_equivalent() {
+  // Backslash and doubled-quote escapes must decode identically in the vector
+  // and query parsers that share the quoted-lexeme reader.
+  let escaped_vec = TsVector::parse(r"'don\'t':1").expect(ERROR_VECTOR);
+  let doubled_vec = TsVector::parse("'don''t':1").expect(ERROR_VECTOR);
+  assert_eq!(escaped_vec, doubled_vec);
+
+  let escaped_query = to_tsquery(r"'don\'t'", TsConfig::Simple).expect(ERROR_QUERY);
+  let doubled_query = to_tsquery("'don''t'", TsConfig::Simple).expect(ERROR_QUERY);
+  assert_eq!(escaped_query, doubled_query);
+
+  assert!(TsVector::parse("'cat:1").is_err());
+  assert!(to_tsquery("'cat", TsConfig::Simple).is_err());
+}
+
+#[test]
 fn binary_codec_rejects_invalid_position() {
   let v2 = [2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', b'D', 0, 1, 0, 0];
   assert!(TsVector::decode(&v2).is_err());

@@ -1,7 +1,7 @@
 //! Search configuration, multilingual stop words and the shared `lexf` pipeline.
 
 use lexf::{DEFAULT_MAX_FORM, LangHint, LexConfig, Mode, Scratch, detect_lang, expand_each};
-use mcut::{Cut, CutMode, MCUT, TokenKind};
+use mcut::{Cut, CutMode, MCUT, Token, TokenKind};
 
 use crate::vector::POSITION_MAX;
 
@@ -367,19 +367,10 @@ pub(crate) fn lexf_each(text: &str, cfg: TsConfig, mut emit: impl FnMut(&str, u1
   let mut parent_end = 0_usize;
   let mut position = 0_u16;
   let mut parent_skipped = false;
-  let mut tok_li = MCUT.cut(text, cut_mode);
-  tok_li.retain(|token| token.kind != TokenKind::Punct);
-  if cut_mode == CutMode::Search {
-    // CJK/Thai dictionary segmentation emits subwords before their parent compound;
-    // sort by `(start, Reverse(end))` so parent spans always advance position first.
-    tok_li.sort_unstable_by(|left, right| {
-      left
-        .start
-        .cmp(&right.start)
-        .then_with(|| right.end.cmp(&left.end))
-    });
-  }
-  for tok in tok_li {
+  let mut handle = |tok: Token<'_>| {
+    if tok.kind == TokenKind::Punct {
+      return;
+    }
     let is_primary = tok.start >= parent_end;
     if is_primary {
       // Long documents saturate at PostgreSQL `MAXENTRYPOS` instead of
@@ -404,5 +395,22 @@ pub(crate) fn lexf_each(text: &str, cfg: TsConfig, mut emit: impl FnMut(&str, u1
         emit(form, position);
       }
     });
+  };
+  if cut_mode == CutMode::Search {
+    // Search mode needs the full token list: CJK/Thai dictionary segmentation
+    // emits subwords before their parent compound, so sort by
+    // `(start, Reverse(end))` to make parent spans advance position first.
+    let mut tok_li = MCUT.cut(text, cut_mode);
+    tok_li.sort_unstable_by(|left, right| {
+      left
+        .start
+        .cmp(&right.start)
+        .then_with(|| right.end.cmp(&left.end))
+    });
+    for tok in tok_li {
+      handle(tok);
+    }
+  } else {
+    MCUT.cut_each(text, cut_mode, handle);
   }
 }
