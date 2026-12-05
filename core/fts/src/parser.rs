@@ -7,7 +7,7 @@ use mcut::{Cut, CutMode, MCUT, TokenKind};
 
 use crate::{
   TsConfig,
-  config::{is_cfg_stopword, normalize_lexeme_with, normalize_surface_into},
+  config::{is_cfg_stopword, normalize_lexeme_with},
   error::TsError,
   query::{TsQuery, WeightMask},
   vector::{POSITION_MAX, TsVector},
@@ -69,7 +69,6 @@ fn plain_to_query_lang(
     max_form: DEFAULT_MAX_FORM,
     mode: Mode::NormAndStem,
   };
-  let mut surface = String::new();
   let mut part_li = Vec::new();
   let mut parent_end = 0_usize;
 
@@ -81,11 +80,7 @@ fn plain_to_query_lang(
       continue;
     }
     parent_end = tok.end;
-    normalize_surface_into(tok.text, scratch, &mut surface);
-    if is_cfg_stopword(cfg, lang, &surface) {
-      continue;
-    }
-    if let Some(node) = expand_query_term(tok.text, cfg, lex_cfg, false, scratch) {
+    if let TermExpand::Query(node) = expand_query_term(tok.text, cfg, lex_cfg, false, scratch) {
       part_li.push(node);
     }
   }
@@ -109,7 +104,6 @@ fn phrase_to_query_lang(
     max_form: DEFAULT_MAX_FORM,
     mode: Mode::NormAndStem,
   };
-  let mut surface = String::new();
   let mut chain: Option<TsQuery> = None;
   let mut parent_end = 0_usize;
   let mut gap = 1_u16;
@@ -123,25 +117,25 @@ fn phrase_to_query_lang(
       continue;
     }
     parent_end = tok.end;
-    normalize_surface_into(tok.text, scratch, &mut surface);
-    if is_cfg_stopword(cfg, lang, &surface) {
-      if chain.is_some() {
-        gap = gap.saturating_add(1);
+    match expand_query_term(tok.text, cfg, lex_cfg, false, scratch) {
+      TermExpand::Stopword => {
+        if chain.is_some() {
+          gap = gap.saturating_add(1);
+        }
       }
-      continue;
+      TermExpand::Query(term) => {
+        term_cnt += 1;
+        if term_cnt > MAX_QUERY_NODE {
+          return TsQuery::And(Vec::new());
+        }
+        chain = match chain {
+          None => Some(term),
+          Some(prev) => Some(prev.followed_by(term, gap)),
+        };
+        gap = 1;
+      }
+      TermExpand::Empty => {}
     }
-    let Some(term) = expand_query_term(tok.text, cfg, lex_cfg, false, scratch) else {
-      continue;
-    };
-    term_cnt += 1;
-    if term_cnt > MAX_QUERY_NODE {
-      return TsQuery::And(Vec::new());
-    }
-    chain = match chain {
-      None => Some(term),
-      Some(prev) => Some(prev.followed_by(term, gap)),
-    };
-    gap = 1;
   }
   chain.unwrap_or_else(|| TsQuery::And(Vec::new()))
 }
@@ -221,17 +215,41 @@ pub fn websearch_to_tsquery(text: &str, cfg: crate::TsConfig) -> TsQuery {
   }
 }
 
+/// Outcome of expanding one query term.
+enum TermExpand {
+  /// The normalized surface is a stop word and contributes no operand.
+  Stopword,
+  /// The term yielded no normalized form.
+  Empty,
+  /// The expanded query operand.
+  Query(TsQuery),
+}
+
+impl TermExpand {
+  /// Extracts the query operand, if any.
+  fn into_query(self) -> Option<TsQuery> {
+    match self {
+      Self::Query(query) => Some(query),
+      Self::Stopword | Self::Empty => None,
+    }
+  }
+}
+
 fn expand_query_term(
   term: &str,
   cfg: crate::TsConfig,
   lex_cfg: LexConfig,
   prefix_only: bool,
   scratch: &mut Scratch,
-) -> Option<TsQuery> {
+) -> TermExpand {
   if prefix_only {
     if cfg == TsConfig::Simple {
       let norm = normalize_lexeme_with(term, scratch);
-      return (!norm.is_empty()).then_some(TsQuery::Prefix(norm));
+      return if norm.is_empty() {
+        TermExpand::Empty
+      } else {
+        TermExpand::Query(TsQuery::Prefix(norm))
+      };
     }
     let mut form_li = Vec::new();
     expand_each(
@@ -247,18 +265,23 @@ fn expand_query_term(
         }
       },
     );
-    return (!form_li.is_empty()).then(|| TsQuery::or_li(form_li));
+    return if form_li.is_empty() {
+      TermExpand::Empty
+    } else {
+      TermExpand::Query(TsQuery::or_li(form_li))
+    };
   }
   if cfg == TsConfig::Simple {
     let norm = normalize_lexeme_with(term, scratch);
-    return (!norm.is_empty()).then_some(TsQuery::Lexeme(norm));
-  }
-  let mut surface = String::new();
-  normalize_surface_into(term, scratch, &mut surface);
-  if surface.is_empty() || is_cfg_stopword(cfg, lex_cfg.lang, &surface) {
-    return None;
+    return if norm.is_empty() {
+      TermExpand::Empty
+    } else {
+      TermExpand::Query(TsQuery::Lexeme(norm))
+    };
   }
   let mut alt_li = Vec::new();
+  let mut first = true;
+  let mut stopword = false;
   expand_each(
     term,
     LexConfig {
@@ -267,10 +290,22 @@ fn expand_query_term(
     },
     scratch,
     |form| {
-      alt_li.push(TsQuery::Lexeme(form.into()));
+      if first {
+        first = false;
+        stopword = is_cfg_stopword(cfg, lex_cfg.lang, form);
+      }
+      if !stopword {
+        alt_li.push(TsQuery::Lexeme(form.into()));
+      }
     },
   );
-  (!alt_li.is_empty()).then(|| TsQuery::or_li(alt_li))
+  if stopword {
+    TermExpand::Stopword
+  } else if alt_li.is_empty() {
+    TermExpand::Empty
+  } else {
+    TermExpand::Query(TsQuery::or_li(alt_li))
+  }
 }
 
 struct QueryParser<'a> {
@@ -445,7 +480,8 @@ impl QueryParser<'_> {
       Some(b'\'') => {
         let text = self.parse_quoted()?;
         let (is_prefix, weight_mask) = self.parse_term_modifier()?;
-        let query = expand_query_term(&text, self.cfg, self.lex_cfg, is_prefix, &mut self.scratch);
+        let query = expand_query_term(&text, self.cfg, self.lex_cfg, is_prefix, &mut self.scratch)
+          .into_query();
         if query.is_some() {
           self.bump(1)?;
         }
@@ -488,7 +524,8 @@ impl QueryParser<'_> {
         self.lex_cfg,
         prefix_only,
         &mut self.scratch,
-      ) else {
+      )
+      .into_query() else {
         continue;
       };
       self.bump(1)?;
@@ -507,7 +544,8 @@ impl QueryParser<'_> {
     // Dictionary segmentation can split kana or other single-script runs that
     // `lexf` folds as one word; keep the unsplit operand as an alternative so
     // whole-word normalization still matches.
-    let whole = expand_query_term(text, self.cfg, self.lex_cfg, prefix_only, &mut self.scratch);
+    let whole =
+      expand_query_term(text, self.cfg, self.lex_cfg, prefix_only, &mut self.scratch).into_query();
     let Some(whole) = whole else {
       return Ok(Some(chain));
     };
@@ -657,7 +695,7 @@ pub fn parse_or_tokenize_vector(raw: &str, cfg: crate::TsConfig) -> TsVector {
   let trimmed = raw.trim();
   if trimmed.starts_with('\'')
     && let Ok(parsed) = TsVector::parse(trimmed)
-    && (parsed.len() > 1
+    && (parsed.lexeme_li().len() > 1
       || parsed
         .lexeme_li()
         .iter()

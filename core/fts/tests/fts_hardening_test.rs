@@ -207,6 +207,23 @@ fn binary_codec_rejects_invalid_position() {
 }
 
 #[test]
+fn binary_codec_normalizes_unordered_position() {
+  // One lexeme `c` with positions 2 then 1, forcing the slow decode path.
+  let raw = [
+    2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', WEIGHT_D, 0, 2, 0, 2, 0, 1,
+  ];
+  let vector = TsVector::decode(&raw).expect(ERROR_VECTOR);
+  assert_eq!(
+    vector
+      .find("c")
+      .expect(ERROR_VECTOR)
+      .position_li()
+      .collect::<Vec<_>>(),
+    [1, 2]
+  );
+}
+
+#[test]
 fn binary_codec_rejects_empty_lexeme_and_invalid_weight() {
   let empty_lexeme = [2_u8, 0, 0, 0, 1, 0, 0, 0, 0, WEIGHT_D, 0, 0];
   assert!(TsVector::decode(&empty_lexeme).is_err());
@@ -275,6 +292,40 @@ fn rank_ignores_non_matching_and_negated_operand() {
   ]);
   let document = to_tsvector("cat dog", TsConfig::Simple);
   assert_eq!(ts_rank(&left, &document), ts_rank(&right, &document));
+}
+
+#[test]
+fn rank_cd_ignores_failed_disjunct_cover() {
+  let document = to_tsvector("cat dog", TsConfig::Simple);
+  let failed = to_tsquery("cat & zebra | dog", TsConfig::Simple).unwrap();
+  let dog = to_tsquery("dog", TsConfig::Simple).unwrap();
+  assert!(failed.matches(&document));
+  assert_eq!(ts_rank_cd(&failed, &document), ts_rank_cd(&dog, &document));
+}
+
+#[test]
+fn rank_cd_ignores_failed_phrase_cover() {
+  let document = to_tsvector("cat dog", TsConfig::Simple);
+  let polluted = to_tsquery("cat <-> zebra | dog", TsConfig::Simple).unwrap();
+  let baseline = to_tsquery("dog <-> zebra | dog", TsConfig::Simple).unwrap();
+  assert!(polluted.matches(&document));
+  assert_eq!(
+    ts_rank_cd(&polluted, &document),
+    ts_rank_cd(&baseline, &document)
+  );
+}
+
+#[test]
+fn prefix_span_unions_every_matching_position() {
+  let vector = to_tsvector("car cart cat", TsConfig::Simple);
+  let query = to_tsquery("'car':* <-> 'cat'", TsConfig::Simple).unwrap();
+  assert!(query.matches(&vector));
+  assert!(
+    !to_tsquery("'car':* <-> 'dog'", TsConfig::Simple)
+      .unwrap()
+      .matches(&vector)
+  );
+  assert!(ts_rank_cd(&to_tsquery("'car':*", TsConfig::Simple).unwrap(), &vector) > 0.0);
 }
 
 #[test]
