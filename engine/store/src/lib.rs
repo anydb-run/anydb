@@ -6,8 +6,9 @@
 //! transactions through [`SqlTxn`].
 //!
 //! `SAVEPOINT` state never touches TiKV until a subtransaction rolls back; a
-//! local [`MutationOverlay`] stacks writes by depth and only the locks acquired
-//! inside the rolled-back depth are released.
+//! local [`MutationOverlay`] stacks writes by depth together with a per-depth
+//! undo log, so only the locks acquired inside the rolled-back depth are
+//! released and the cost is proportional to the subtransaction's own writes.
 
 mod blob;
 mod datum;
@@ -16,15 +17,13 @@ mod scope;
 mod store;
 mod txn;
 
-pub use blob::{ArchiveWriter, BlobBackend, BlobStore, ColdManifestMeta, NoopBlobStore};
+pub use blob::{ArchiveWriter, BlobStore, ColdManifestMeta};
 pub use datum::{
   PreparedRow, decode_row, decode_row_projected, decode_row_sparse_opt, decode_row_with_lookup_opt,
   encode_row, parse_prepared_row,
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
-pub use scope::{
-  SYS_SSI_EPOCH, decode_epoch, index_scope_range, row_prefix, row_scope_range, ssi_epoch_key,
-};
+pub use scope::{decode_epoch, index_scope_range, row_prefix, row_scope_range, ssi_epoch_key};
 pub use store::{IndexWrite, TableStore};
 pub use txn::{
   IsolationLevel, MutationOverlay, Notice, OverlayEntry, RollbackReport, Savepoint, SqlTxn,

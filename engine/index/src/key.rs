@@ -6,14 +6,19 @@
 //! scope. Unique common-handle values always carry the versioned
 //! `IndexValueForClusteredIndexVersion1` header, even when the handle is short.
 //!
+//! TiKV 9 `IndexScanExecutor` reads a unique integer handle value as a raw
+//! big-endian `i64` and a non-unique integer handle key tail as
+//! `[INT_TAG, encode_i64(v)]`; both forms are reproduced exactly here.
+//!
 //! Hot key construction writes into a reusable `SmallVec<[u8; 96]>`, so the
 //! intermediate scope, column and handle bytes never allocate.
 
 use std::{borrow::Cow, net::IpAddr};
 
 use anydb_base::{Datum, IndexId, KeyRange, PgNumeric, ScopeId};
+use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_tuple::{
-  INT_HANDLE_LEN, KeyDatum, NON_UNIQUE_INDEX_VALUE, VectorFloat32Ref, decode, decode_i64,
+  INT_HANDLE_LEN, INT_TAG, KeyDatum, VectorFloat32Ref, decode, decode_i64,
   encode_common_handle_index_value, encode_i64, encode_key, encode_scope_datum, encode_value,
   scope_index_range,
 };
@@ -27,8 +32,10 @@ pub const LOCAL_INCLUDE_TAG: u8 = 0x02;
 pub const LOCAL_UNIQUE_INCLUDE_TAG: u8 = 0x03;
 /// Width of `tail_len | 125 | 1 | 127 | u16_be(len)`.
 pub const CLUSTERED_VALUE_HEAD_LEN: usize = 6;
-/// First physical table id available to a user table.
-pub const FIRST_USER_PHYS_TABLE_ID: i64 = 1024;
+/// Longest value TiKV still decodes as the legacy integer/clustered layout.
+pub const MAX_OLD_ENCODED_VALUE_LEN: usize = 9;
+/// Width of one tagged non-unique integer handle key tail.
+pub const INDEX_INT_HANDLE_LEN: usize = 1 + INT_HANDLE_LEN;
 
 /// Stack buffer for one logical index key.
 pub type IndexKeyBuf = SmallVec<[u8; 96]>;
@@ -58,11 +65,41 @@ impl Handle {
     }
   }
 
-  /// Bytes appended to a non-unique index key.
+  /// Bytes appended to a base-table row key.
+  ///
+  /// TiKV row keys use the bare comparable `i64` for an integer handle, so
+  /// this form must not carry the index key tail tag.
   pub fn encode_handle(&self) -> Vec<u8> {
     match self {
       Self::Int(value) => encode_i64(*value).to_vec(),
       Self::Common(raw) => raw.clone(),
+    }
+  }
+
+  /// Bytes appended to a non-unique or demoted-unique index key.
+  ///
+  /// TiKV 9 `IndexScanExecutor::decode_int_handle_from_key` requires the
+  /// leading `INT_TAG`; a common handle stays in its memcomparable form.
+  pub fn encode_index_tail(&self) -> Vec<u8> {
+    match self {
+      Self::Int(value) => {
+        let mut out = Vec::with_capacity(INDEX_INT_HANDLE_LEN);
+        out.push(INT_TAG);
+        out.extend_from_slice(&encode_i64(*value));
+        out
+      }
+      Self::Common(raw) => raw.clone(),
+    }
+  }
+
+  /// Writes the non-unique index key tail into a stack buffer.
+  pub fn write_index_tail(&self, out: &mut IndexKeyBuf) {
+    match self {
+      Self::Int(value) => {
+        out.push(INT_TAG);
+        out.extend_from_slice(&encode_i64(*value));
+      }
+      Self::Common(raw) => out.extend_from_slice(raw),
     }
   }
 
@@ -73,21 +110,39 @@ impl Handle {
   }
 }
 
+/// Decodes the handle tail of a non-unique index key.
+///
+/// A tagged nine-byte tail is an integer handle; every other tail is a common
+/// handle in its memcomparable form.
+pub fn decode_index_tail(tail: &[u8]) -> Handle {
+  if tail.len() == INDEX_INT_HANDLE_LEN
+    && tail.first() == Some(&INT_TAG)
+    && let Ok(value) = decode_i64(&tail[1..])
+  {
+    Handle::Int(value)
+  } else {
+    Handle::Common(tail.to_vec())
+  }
+}
+
 /// Encodes the value of a unique clustered index entry.
 ///
-/// An `IntHandle` stays at its native eight bytes; a `CommonHandle` always gets
-/// the versioned header so TiKV never mistakes a short handle for the legacy
-/// `IntHandle` layout.
+/// An `IntHandle` stays at its native eight-byte big-endian width; a
+/// `CommonHandle` always gets the versioned header so TiKV never mistakes a
+/// short handle for the legacy `IntHandle` layout.
 pub fn encode_unique_value(handle: &Handle) -> Result<Vec<u8>> {
   match handle {
-    Handle::Int(value) => Ok(encode_i64(*value).to_vec()),
+    Handle::Int(value) => Ok(value.to_be_bytes().to_vec()),
     Handle::Common(raw) => Ok(encode_common_handle_index_value(raw)?.into_vec()),
   }
 }
 
 /// Decodes a TiKV unique-index value back into its handle.
 pub fn decode_unique_value(value: &[u8]) -> Result<Handle> {
-  if value.len() >= CLUSTERED_VALUE_HEAD_LEN && value.starts_with(&[0, 125, 1, 127]) {
+  // TiKV only inspects the clustered v1 header above
+  // `MAX_OLD_ENCODED_VALUE_LEN`, so an eight-byte payload is always an
+  // `IntHandle` even when its bytes happen to start with the header prefix.
+  if value.len() > MAX_OLD_ENCODED_VALUE_LEN && value.starts_with(&[0, 125, 1, 127]) {
     let len_raw = value
       .get(4..CLUSTERED_VALUE_HEAD_LEN)
       .ok_or(Error::CorruptEntry("clustered value header"))?;
@@ -97,34 +152,17 @@ pub fn decode_unique_value(value: &[u8]) -> Result<Handle> {
     let raw = value
       .get(CLUSTERED_VALUE_HEAD_LEN..CLUSTERED_VALUE_HEAD_LEN + len)
       .ok_or(Error::CorruptEntry("clustered handle bytes"))?;
+    if value.len() != CLUSTERED_VALUE_HEAD_LEN + len {
+      return Err(Error::CorruptEntry("clustered value trailing bytes"));
+    }
     return Ok(Handle::Common(raw.to_vec()));
   }
   if value.len() == INT_HANDLE_LEN {
-    return Ok(Handle::Int(decode_i64(value)?));
+    let mut raw = [0_u8; INT_HANDLE_LEN];
+    raw.copy_from_slice(value);
+    return Ok(Handle::Int(i64::from_be_bytes(raw)));
   }
   Err(Error::CorruptEntry("unknown unique index value"))
-}
-
-/// Encodes the local layout of a unique value that also carries `INCLUDE`
-/// columns.
-pub fn encode_local_unique_with_include(handle: &Handle, include: &[u8]) -> Result<Vec<u8>> {
-  let handle_byte = handle.encode_handle();
-  let len = u16::try_from(handle_byte.len()).map_err(|_| Error::IdOverflow)?;
-  let mut out = Vec::with_capacity(4 + handle_byte.len() + include.len());
-  out.push(LOCAL_UNIQUE_INCLUDE_TAG);
-  out.push(u8::from(handle.is_common()));
-  out.extend_from_slice(&len.to_le_bytes());
-  out.extend_from_slice(&handle_byte);
-  out.extend_from_slice(include);
-  Ok(out)
-}
-
-/// Encodes the local layout of a non-unique value carrying `INCLUDE` columns.
-pub fn encode_local_include(include: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + include.len());
-  out.push(LOCAL_INCLUDE_TAG);
-  out.extend_from_slice(include);
-  out
 }
 
 /// Converts one SQL value into TiKV comparable key form.
@@ -179,7 +217,66 @@ pub fn key_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
     // Canonical JSONB text is injective for equal documents, so uniqueness and
     // equality lookups share one byte representation.
     Datum::Jsonb(value) => KeyDatum::Bytea(Cow::Borrowed(value)),
-    _ => return Err(Error::InvalidSpec("unsupported index key type")),
+    Datum::Array(_) | Datum::Interval(_) | Datum::TimeTz(..) => {
+      return Err(Error::InvalidSpec("unsupported index key type"));
+    }
+  })
+}
+
+/// Converts one SQL value into the lossless payload used by `INCLUDE`
+/// columns.
+///
+/// Unlike [`key_datum`] this form never normalizes or drops precision: values
+/// whose comparable encoding is deliberately lossy (numeric scale, wide
+/// integers, temporal and container types) become raw bytes and decode back as
+/// [`ScalarValue::Raw`].
+pub fn include_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
+  Ok(match value {
+    Datum::Null => KeyDatum::Null,
+    Datum::Bool(value) => KeyDatum::Int(i64::from(value)),
+    Datum::Int1(value) => KeyDatum::Int(i64::from(value)),
+    Datum::Int2(value) => KeyDatum::Int(i64::from(value)),
+    Datum::Int4(value) => KeyDatum::Int(i64::from(value)),
+    Datum::Int8(value) => KeyDatum::Int(value),
+    Datum::Uint1(value) => KeyDatum::Uint(u64::from(value)),
+    Datum::Uint2(value) => KeyDatum::Uint(u64::from(value)),
+    Datum::Uint4(value) => KeyDatum::Uint(u64::from(value)),
+    Datum::Uint8(value) => KeyDatum::Uint(value),
+    Datum::Int128(value) => KeyDatum::Bytea(Cow::Owned(value.to_be_bytes().to_vec())),
+    Datum::Uint128(value) => KeyDatum::Bytea(Cow::Owned(value.to_be_bytes().to_vec())),
+    Datum::Float4(value) => KeyDatum::Float(f64::from(value)),
+    Datum::Float8(value) => KeyDatum::Float(value),
+    Datum::Text(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),
+    Datum::Bytea(value) => KeyDatum::Bytea(Cow::Borrowed(value)),
+    Datum::Uuid(value) => KeyDatum::Bytea(Cow::Owned(value.as_bytes().to_vec())),
+    Datum::Date(value) => KeyDatum::Int(i64::from(value)),
+    Datum::Time(value) => KeyDatum::Int(value),
+    Datum::Timestamp(value) => KeyDatum::Int(value.as_microsecond()),
+    Datum::Oid(value) => KeyDatum::Uint(u64::from(value)),
+    Datum::Vector(value) => {
+      KeyDatum::Vector(VectorFloat32Ref::from_f32(value).map_err(|_| Error::InvalidVector)?)
+    }
+    Datum::Numeric(value) => {
+      let mut out = Vec::with_capacity(24);
+      value.write_text_bytes(&mut out);
+      KeyDatum::Bytea(Cow::Owned(out))
+    }
+    Datum::Inet(value) => KeyDatum::Bytea(Cow::Owned(value.to_string().into_bytes())),
+    Datum::Jsonb(value) => KeyDatum::Bytea(Cow::Borrowed(value)),
+    Datum::TimeTz(micro, offset) => {
+      let mut out = Vec::with_capacity(12);
+      out.extend_from_slice(&micro.to_be_bytes());
+      out.extend_from_slice(&offset.to_be_bytes());
+      KeyDatum::Bytea(Cow::Owned(out))
+    }
+    Datum::Interval(value) => {
+      let mut out = Vec::with_capacity(16);
+      out.extend_from_slice(&value.month.to_be_bytes());
+      out.extend_from_slice(&value.day.to_be_bytes());
+      out.extend_from_slice(&value.micro.to_be_bytes());
+      KeyDatum::Bytea(Cow::Owned(out))
+    }
+    Datum::Array(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),
   })
 }
 
@@ -216,21 +313,21 @@ fn numeric_key(value: &PgNumeric) -> Vec<u8> {
   };
   let (coef, exp) = decimal.normalized().as_bigint_and_exponent();
   let coef_text = coef.to_string();
-  let (negative, digits) = match coef_text.strip_prefix('-') {
+  let (negative, digit_str) = match coef_text.strip_prefix('-') {
     Some(rest) => (true, rest),
     None => (false, coef_text.as_str()),
   };
-  if digits == "0" {
+  if digit_str == "0" {
     out.push(ZERO);
     return out;
   }
   // Value = 0.<digits> * 10^exponent, where `exponent` is the decimal point
   // position after the first significant digit.
-  let exponent = i128::try_from(digits.len()).unwrap_or(i128::MAX) - i128::from(exp);
+  let exponent = i128::try_from(digit_str.len()).unwrap_or(i128::MAX) - i128::from(exp);
   let exponent = i64::try_from(exponent).unwrap_or(if exponent < 0 { i64::MIN } else { i64::MAX });
-  let mut body = Vec::with_capacity(9 + digits.len());
+  let mut body = Vec::with_capacity(9 + digit_str.len());
   body.extend_from_slice(&(exponent as u64 ^ (1_u64 << 63)).to_be_bytes());
-  body.extend_from_slice(digits.as_bytes());
+  body.extend_from_slice(digit_str.as_bytes());
   body.push(0);
   if negative {
     for byte in &mut body {
@@ -250,9 +347,9 @@ pub fn encode_key_col_into(value: Datum<'_>, out: &mut IndexKeyBuf) -> Result<()
   Ok(())
 }
 
-/// Encodes one non-comparable value payload (used by `INCLUDE` columns).
+/// Encodes one lossless `INCLUDE` value payload.
 pub fn encode_value_datum(value: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
-  encode_value(&key_datum(value)?, out)?;
+  encode_value(&include_datum(value)?, out)?;
   Ok(())
 }
 
@@ -274,16 +371,20 @@ pub enum ScalarValue {
 }
 
 /// Converts one decoded datum into its owned scalar form.
-pub fn scalar(value: KeyDatum<'_>) -> ScalarValue {
-  match value {
+pub fn scalar(value: KeyDatum<'_>) -> Result<ScalarValue> {
+  Ok(match value {
     KeyDatum::Null => ScalarValue::Null,
     KeyDatum::Int(value) => ScalarValue::Int(value),
     KeyDatum::Uint(value) => ScalarValue::Uint(value),
     KeyDatum::Float(value) => ScalarValue::Float(value),
+    KeyDatum::Duration(value) => ScalarValue::Int(value),
     KeyDatum::Bytea(raw) => ScalarValue::Raw(raw.into_owned()),
+    KeyDatum::Decimal(raw) | KeyDatum::Json(raw) => ScalarValue::Raw(raw.to_vec()),
     KeyDatum::Vector(vector) => ScalarValue::Vector(vector_of(vector.as_raw())),
-    _ => ScalarValue::Null,
-  }
+    KeyDatum::Min | KeyDatum::Max => {
+      return Err(Error::CorruptEntry("sentinel datum in an index entry"));
+    }
+  })
 }
 
 /// Decodes a little-endian `f32` payload.
@@ -305,7 +406,7 @@ pub fn decode_key_datum_li(raw: &[u8], count: usize) -> Result<DecodedKeyTail> {
   let mut out = Vec::with_capacity(count);
   for _ in 0..count {
     let value = decode(&mut data)?;
-    out.push(scalar(value));
+    out.push(scalar(value)?);
   }
   Ok((out, data.to_vec()))
 }
@@ -316,7 +417,7 @@ pub fn decode_value_datum_li(raw: &[u8]) -> Result<Vec<ScalarValue>> {
   let mut out = Vec::new();
   while !data.is_empty() {
     let value = decode(&mut data)?;
-    out.push(scalar(value));
+    out.push(scalar(value)?);
   }
   Ok(out)
 }
@@ -341,7 +442,7 @@ pub fn validate_layout(
 
 /// Index identifier as the signed width TiKV stores.
 #[inline]
-fn index_id_of(index_id: IndexId) -> Result<i64> {
+pub(crate) fn index_id_of(index_id: IndexId) -> Result<i64> {
   i64::try_from(index_id.get()).map_err(|_| Error::IdOverflow)
 }
 
@@ -422,12 +523,6 @@ pub fn index_range(
     Some(scope) => scope_index_range(phys_table_id, index_id_of(index_id)?, scope.get()),
     None => KeyRange::prefix_range(&index_prefix(phys_table_id, index_id, None)?),
   })
-}
-
-/// Non-unique marker shared by TiKV and the local writer.
-#[inline]
-pub fn non_unique_marker() -> Vec<u8> {
-  NON_UNIQUE_INDEX_VALUE.to_vec()
 }
 
 /// One encoded index mutation.

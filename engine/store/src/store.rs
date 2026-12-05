@@ -3,13 +3,20 @@
 //! Every key this type emits starts with the row prefix returned by
 //! [`TableStore::row_prefix`], which already carries the `_scope_id` datum for
 //! a Mode A table. A caller cannot address a row outside the table it opened.
+//!
+//! A single-row DML statement computes every fallible piece (the encoded row
+//! and all maintained index mutations) before touching the transaction, so a
+//! failure never leaves a half-written row or index entry in the overlay.
+
+use std::borrow::Cow;
 
 use anydb_base::{ColId, KeyBound, KeyRange, OwnedDatum, ScopeId, SqlType, strinc};
-use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexMeta, TableMeta};
+use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, TableMeta};
 use anydb_index::{
   EXPR_MAGIC, Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, compile_expr,
   diff_entry_mutation_li, index_range,
 };
+use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
 
 use crate::{
@@ -23,10 +30,12 @@ use crate::{
 };
 
 /// Inclusive start and exclusive end key bounds for table scans.
-pub type ScanBounds<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+pub type ScanBound<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
 /// Upper bound for O(1) dense column type lookup table on [`TableStore`].
 const DENSE_COL_TYPE_CAP: usize = 4096;
+/// Inline capacity of the index mutations one row produces.
+const MUTATION_INLINE: usize = 8;
 
 /// One encoded secondary-index write produced by a snapshot backfill.
 ///
@@ -46,6 +55,7 @@ pub struct TableStore {
   handle_col: ColId,
   index_spec_li: Vec<Option<IndexSpec>>,
   cached_row_prefix: SmallVec<[u8; 24]>,
+  cached_row_upper: SmallVec<[u8; 24]>,
   col_type_by_id: Vec<SqlType>,
   verify_checksum: bool,
 }
@@ -75,6 +85,7 @@ impl TableStore {
       index_spec_li.push(compile_index_spec(&meta, index, &slot_col_li)?);
     }
     let cached_row_prefix = SmallVec::from_vec(row_prefix(meta.phys_table_id, meta.scope_id));
+    let cached_row_upper = SmallVec::from_vec(row_upper(&meta, &cached_row_prefix));
     let max_col_id = meta
       .column_li
       .iter()
@@ -99,6 +110,7 @@ impl TableStore {
       handle_col,
       index_spec_li,
       cached_row_prefix,
+      cached_row_upper,
       col_type_by_id,
       verify_checksum: false,
     })
@@ -332,7 +344,7 @@ impl TableStore {
   pub async fn scan_raw_dir(
     &self,
     txn: &mut SqlTxn,
-    range: ScanBounds<'_>,
+    range: ScanBound<'_>,
     limit: u32,
     reverse: bool,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -356,7 +368,7 @@ impl TableStore {
   pub async fn scan_projected_rows(
     &self,
     txn: &mut SqlTxn,
-    range: ScanBounds<'_>,
+    range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
   ) -> Result<Vec<Vec<OwnedDatum>>> {
@@ -369,7 +381,7 @@ impl TableStore {
   pub async fn scan_projected_rows_reverse(
     &self,
     txn: &mut SqlTxn,
-    range: ScanBounds<'_>,
+    range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
   ) -> Result<Vec<Vec<OwnedDatum>>> {
@@ -381,7 +393,7 @@ impl TableStore {
   async fn scan_projected_rows_dir(
     &self,
     txn: &mut SqlTxn,
-    range: ScanBounds<'_>,
+    range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
     reverse: bool,
@@ -428,7 +440,7 @@ impl TableStore {
   async fn scan_dir(
     &self,
     txn: &mut SqlTxn,
-    range: ScanBounds<'_>,
+    range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
     reverse: bool,
@@ -445,7 +457,7 @@ impl TableStore {
   pub async fn scan_sparse(
     &self,
     txn: &mut SqlTxn,
-    range: ScanBounds<'_>,
+    range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
     decode_slot_li: &[usize],
@@ -459,7 +471,7 @@ impl TableStore {
   pub async fn scan_sparse_reverse(
     &self,
     txn: &mut SqlTxn,
-    range: ScanBounds<'_>,
+    range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
     decode_slot_li: &[usize],
@@ -472,12 +484,12 @@ impl TableStore {
   async fn scan_sparse_dir(
     &self,
     txn: &mut SqlTxn,
-    range: ScanBounds<'_>,
+    range: ScanBound<'_>,
     limit: u32,
-    cols: (&[ColId], &[usize]),
+    col_span: (&[ColId], &[usize]),
     reverse: bool,
   ) -> Result<Vec<(Vec<u8>, Vec<OwnedDatum>)>> {
-    let (projection, decode_slot_li) = cols;
+    let (projection, decode_slot_li) = col_span;
     let pair_li = self.scan_raw_dir(txn, range, limit, reverse).await?;
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
@@ -514,8 +526,8 @@ impl TableStore {
     value_li: &[(ColId, OwnedDatum)],
   ) -> Result<()> {
     self.check_writable()?;
-    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
     let raw = encode_row(value_li)?;
+    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
     txn.put(&self.row_key(handle), &raw)?;
     txn.record_usage(UsageDelta {
       logical_byte_delta: byte_len(raw.len()),
@@ -533,22 +545,25 @@ impl TableStore {
     value_li: &[(ColId, OwnedDatum)],
   ) -> Result<()> {
     self.check_writable()?;
-    let row = self.build_row(handle, value_li);
-    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
-    let raw = encode_row(&row.field_li)?;
-    txn.put(&self.row_key(handle), &raw)?;
+    let row = self.build_row(value_li);
+    let raw = encode_row(row.field_li())?;
+    let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     let mut index_byte_delta = 0_i64;
     for (index, cached) in self.meta.index_li.iter().zip(&self.index_spec_li) {
-      if !index.state.maintains_write() {
-        continue;
-      }
       let Some(spec) = cached else {
         continue;
       };
-      for mutation in Maintainer::new(spec).on_insert(&row, handle)? {
-        index_byte_delta = index_byte_delta.saturating_add(mutation_byte_delta(&mutation));
-        apply_mutation(txn, &mutation)?;
-      }
+      let Some(mutation) = Maintainer::with_state(spec, index.state).on_insert(&row, handle)?
+      else {
+        continue;
+      };
+      index_byte_delta = index_byte_delta.saturating_add(mutation_byte_delta(&mutation));
+      mutation_li.push(mutation);
+    }
+    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+    txn.put(&self.row_key(handle), &raw)?;
+    for mutation in &mutation_li {
+      apply_mutation(txn, mutation)?;
     }
     txn.record_usage(UsageDelta {
       logical_byte_delta: byte_len(raw.len()),
@@ -571,7 +586,6 @@ impl TableStore {
     old_raw_opt: Option<&[u8]>,
   ) -> Result<bool> {
     self.check_writable()?;
-    let projection = self.full_projection();
     let key = self.row_key(handle);
     let fetched;
     let raw = match old_raw_opt {
@@ -587,21 +601,25 @@ impl TableStore {
     // The stored payload already carries the exact old row width, so a delete
     // never re-encodes the row just to measure it.
     let old_raw_len = byte_len(raw.len());
-    let value_li = self.decode(raw, &projection)?;
-    let row = self.row_from_value_li(handle, &value_li);
-    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+    let maintain_li = self.maintain_li();
+    let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     let mut index_byte_delta = 0_i64;
-    for (index, cached) in self.meta.index_li.iter().zip(&self.index_spec_li) {
-      if !index.state.maintains_delete() {
-        continue;
+    if !maintain_li.is_empty() {
+      let projection = index_projection(&maintain_li);
+      let row = Row::from_field_li(self.decode(raw, &projection)?);
+      for (spec, state) in &maintain_li {
+        if !state.maintains_delete() {
+          continue;
+        }
+        if let Some(entry) = spec.entry(&row, handle)? {
+          index_byte_delta = index_byte_delta.saturating_sub(entry_len(Some(&entry)));
+          mutation_li.push(KvMutation::delete(entry.key));
+        }
       }
-      let Some(spec) = cached else {
-        continue;
-      };
-      if let Some(entry) = spec.entry(&row, handle)? {
-        index_byte_delta = index_byte_delta.saturating_sub(entry_len(Some(&entry)));
-        apply_mutation(txn, &KvMutation::delete(entry.key))?;
-      }
+    }
+    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+    for mutation in &mutation_li {
+      apply_mutation(txn, mutation)?;
     }
     txn.delete(&key)?;
     txn.record_usage(UsageDelta {
@@ -631,7 +649,6 @@ impl TableStore {
     old_raw_opt: Option<&[u8]>,
   ) -> Result<bool> {
     self.check_writable()?;
-    let projection = self.full_projection();
     let key = self.row_key(handle);
     let fetched;
     let old_raw = match old_raw_opt {
@@ -645,43 +662,49 @@ impl TableStore {
       }
     };
     let old_raw_len = byte_len(old_raw.len());
-    let old_value_li = self.decode(old_raw, &projection)?;
-    let old_row = self.row_from_value_li(handle, &old_value_li);
-    let new_row = self.build_row(handle, value_li);
-    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+    let maintain_li = self.maintain_li();
+    let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     let mut index_byte_delta = 0_i64;
-    for (index, cached) in self.meta.index_li.iter().zip(&self.index_spec_li) {
-      if !index.state.maintains_write() && !index.state.maintains_delete() {
-        continue;
+    if !maintain_li.is_empty() {
+      let projection = index_projection(&maintain_li);
+      let old_row = Row::from_field_li(self.decode(old_raw, &projection)?);
+      let new_row = self.build_row(value_li);
+      for (spec, state) in &maintain_li {
+        let old_entry = if state.maintains_delete() {
+          spec.entry(&old_row, handle)?
+        } else {
+          None
+        };
+        let new_entry = if state.maintains_write() {
+          spec.entry(&new_row, handle)?
+        } else {
+          None
+        };
+        index_byte_delta = index_byte_delta.saturating_add(
+          entry_len(new_entry.as_ref()).saturating_sub(entry_len(old_entry.as_ref())),
+        );
+        mutation_li.extend(diff_entry_mutation_li(old_entry, new_entry));
       }
-      let Some(spec) = cached else {
-        continue;
-      };
-      // Charge the exact entry difference. Deriving it from the mutations is
-      // not enough: a same-key value change (an `INCLUDE` column) emits only a
-      // put, whose value bytes must replace the old ones rather than add to
-      // them.
-      let old_entry = if index.state.maintains_delete() {
-        spec.entry(&old_row, handle)?
-      } else {
-        None
-      };
-      let new_entry = if index.state.maintains_write() {
-        spec.entry(&new_row, handle)?
-      } else {
-        None
-      };
-      let delta = entry_len(new_entry.as_ref()).saturating_sub(entry_len(old_entry.as_ref()));
-      for mutation in diff_entry_mutation_li(old_entry, new_entry) {
-        apply_mutation(txn, &mutation)?;
+      let new_raw = encode_row(new_row.field_li())?;
+      txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+      for mutation in &mutation_li {
+        apply_mutation(txn, mutation)?;
       }
-      index_byte_delta = index_byte_delta.saturating_add(delta);
+      txn.put(&key, &new_raw)?;
+      txn.record_usage(UsageDelta {
+        logical_byte_delta: byte_len(new_raw.len()).saturating_sub(old_raw_len),
+        index_byte_delta,
+        row_write_cnt: 1,
+      });
+      return Ok(true);
     }
-    let raw = encode_row(&new_row.field_li)?;
-    txn.put(&key, &raw)?;
+    let new_row = self.build_row(value_li);
+    let new_raw = encode_row(new_row.field_li())?;
+    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+    txn.put(&key, &new_raw)?;
     txn.record_usage(UsageDelta {
-      logical_byte_delta: byte_len(raw.len()).saturating_sub(old_raw_len),
-      index_byte_delta,
+      logical_byte_delta: byte_len(new_raw.len()).saturating_sub(old_raw_len),
+      index_byte_delta: 0,
       row_write_cnt: 1,
     });
     Ok(true)
@@ -701,12 +724,9 @@ impl TableStore {
   ) -> Result<Option<IndexWrite>> {
     let spec = self.index_spec(index)?;
     let handle = Handle::from_pk_tuple(pk_tuple);
-    let mut row = Row::new(pk_tuple.to_vec());
-    for (col_id, value) in value_li {
-      row = row.with_field(col_id, value);
-    }
+    let row = Row::from_field_li(value_li);
     Ok(
-      Maintainer::new(&spec)
+      Maintainer::with_state(spec.as_ref(), index.state)
         .backfill(&row, &handle)?
         .map(|mutation| IndexWrite {
           key: mutation.key,
@@ -715,8 +735,19 @@ impl TableStore {
     )
   }
 
-  /// Builds the index key and value specification of one index.
-  fn index_spec(&self, index: &IndexMeta) -> Result<IndexSpec> {
+  /// Builds the reusable backfill specification of one index.
+  ///
+  /// The DDL executor calls this once outside its row loop and uses
+  /// [`Maintainer`] directly, avoiding a per-row clone or `ExprPlan` rebuild.
+  pub fn prepare_backfill(&self, index: &IndexMeta) -> Result<IndexSpec> {
+    let mut spec = self.index_spec(index)?.into_owned();
+    spec.state = index.state;
+    spec.validate()?;
+    Ok(spec)
+  }
+
+  /// Borrowed or freshly compiled specification of one index.
+  fn index_spec<'a>(&'a self, index: &IndexMeta) -> Result<Cow<'a, IndexSpec>> {
     if let Some((_, Some(spec))) = self
       .meta
       .index_li
@@ -724,82 +755,110 @@ impl TableStore {
       .zip(&self.index_spec_li)
       .find(|(meta, _)| meta.index_id == index.index_id)
     {
-      return Ok(spec.clone());
+      return Ok(Cow::Borrowed(spec));
     }
     let slot_col_li = self.full_projection();
     if let Some(spec) = compile_index_spec(&self.meta, index, &slot_col_li)? {
-      return Ok(spec);
+      return Ok(Cow::Owned(spec));
     }
-    Ok(IndexSpec::from_meta(
+    Ok(Cow::Owned(IndexSpec::from_meta(
       self.meta.tenant_id,
       self.meta.phys_table_id,
       self.meta.scope_id,
       index,
       None,
       None,
-    )?)
+    )?))
+  }
+
+  /// Maintained index specifications paired with their lifecycle state.
+  fn maintain_li(&self) -> Vec<(&IndexSpec, IndexState)> {
+    self
+      .meta
+      .index_li
+      .iter()
+      .zip(&self.index_spec_li)
+      .filter_map(|(index, spec)| {
+        let spec = spec.as_ref()?;
+        (index.state.maintains_write() || index.state.maintains_delete())
+          .then_some((spec, index.state))
+      })
+      .collect()
   }
 
   /// Materializes a full row, filling omitted columns from their default.
-  fn build_row(&self, handle: &Handle, value_li: &[(ColId, OwnedDatum)]) -> Row {
-    let mut row = Row::new(handle.encode_handle());
+  fn build_row(&self, value_li: &[(ColId, OwnedDatum)]) -> Row {
+    let mut by_id: HashMap<u32, &OwnedDatum> = HashMap::with_capacity(value_li.len());
+    for (col_id, value) in value_li {
+      by_id.insert(col_id.get(), value);
+    }
+    let mut field_li = Vec::with_capacity(self.meta.column_li.len());
     for column in &self.meta.column_li {
       if column.dropped {
         continue;
       }
-      let value = value_li
-        .iter()
-        .rev()
-        .find(|(col_id, _)| *col_id == column.col_id)
-        .map(|(_, value)| value.clone())
+      let value = by_id
+        .get(&column.col_id.get())
+        .map(|value| (*value).clone())
         .or_else(|| column.default_val.clone())
         .unwrap_or(OwnedDatum::Null);
-      row = row.with_field(column.col_id, value);
+      field_li.push((column.col_id, value));
     }
-    row
-  }
-
-  /// Builds a row from values already decoded from storage.
-  fn row_from_value_li(&self, handle: &Handle, value_li: &[(ColId, OwnedDatum)]) -> Row {
-    let mut row = Row::new(handle.encode_handle());
-    for (col_id, value) in value_li {
-      row = row.with_field(*col_id, value.clone());
-    }
-    row
+    Row::from_field_li(field_li)
   }
 
   /// Builds the exact scan span for a handle range inside this table's scope.
   pub fn row_span(&self, begin: Option<&[u8]>, end: Option<&[u8]>) -> (Vec<u8>, Vec<u8>) {
-    let prefix = self.row_prefix();
-    let upper = match self.meta.scope_id {
-      Some(_) => {
-        let range = self.row_range();
-        range.end.as_key().map(<[u8]>::to_vec).unwrap_or_default()
-      }
-      None => strinc(&prefix).unwrap_or_default(),
-    };
+    let prefix = self.cached_row_prefix.as_slice();
+    let upper = self.cached_row_upper.as_slice();
     let start = match begin {
       Some(handle) => {
-        let mut key = prefix.clone();
+        let mut key = Vec::with_capacity(prefix.len() + handle.len());
+        key.extend_from_slice(prefix);
         key.extend_from_slice(handle);
         key
       }
-      None => prefix.clone(),
+      None => prefix.to_vec(),
     };
     let stop = match end {
       Some(handle) => {
-        let mut key = prefix;
+        let mut key = Vec::with_capacity(prefix.len() + handle.len());
+        key.extend_from_slice(prefix);
         key.extend_from_slice(handle);
-        if !upper.is_empty() && key > upper {
-          upper
+        if !upper.is_empty() && key.as_slice() > upper {
+          upper.to_vec()
         } else {
           key
         }
       }
-      None => upper,
+      None => upper.to_vec(),
     };
     (start, stop)
   }
+}
+
+/// Upper exclusive bound of one table or Mode A scope.
+fn row_upper(meta: &TableMeta, prefix: &[u8]) -> Vec<u8> {
+  match meta.scope_id {
+    Some(_) => {
+      let range = row_scope_range(meta.phys_table_id, meta.scope_id);
+      range.end.as_key().map(<[u8]>::to_vec).unwrap_or_default()
+    }
+    None => strinc(prefix).unwrap_or_default(),
+  }
+}
+
+/// Union of the columns the maintained indexes read from an old row.
+fn index_projection(maintain_li: &[(&IndexSpec, IndexState)]) -> Vec<ColId> {
+  let mut out: Vec<ColId> = Vec::new();
+  for (spec, _) in maintain_li {
+    for col_id in spec.referenced_col_li() {
+      if !out.contains(&col_id) {
+        out.push(col_id);
+      }
+    }
+  }
+  out
 }
 
 /// Applies one index mutation to the transaction overlay.
@@ -811,9 +870,6 @@ fn apply_mutation(txn: &mut SqlTxn, mutation: &KvMutation) -> Result<()> {
 }
 
 /// Signed encoded-byte change of one index mutation.
-///
-/// A delete only carries its key, so a call site that needs the removed value
-/// bytes measures the old entry with [`entry_byte_len`].
 fn mutation_byte_delta(mutation: &KvMutation) -> i64 {
   let key_len = byte_len(mutation.key.len());
   match &mutation.value {
@@ -871,7 +927,7 @@ fn compile_index_spec(
   slot_col_li: &[ColId],
 ) -> Result<Option<IndexSpec>> {
   let magic = EXPR_MAGIC.to_le_bytes();
-  let is_binary = |raw: Option<&[u8]>| raw.is_none_or(|bytes| bytes.starts_with(&magic));
+  let is_binary = |raw: Option<&[u8]>| raw.is_none_or(|byte_li| byte_li.starts_with(&magic));
   if !is_binary(index.pred_raw.as_deref()) || !is_binary(index.expr_raw.as_deref()) {
     return Ok(None);
   }

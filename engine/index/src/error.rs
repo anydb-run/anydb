@@ -3,10 +3,14 @@
 use core::result;
 
 use anydb_base::{
-  ColId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DEADLOCK_DETECTED,
-  SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR, SqlDiag,
+  ColId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_SYNTAX_ERROR, SqlDiag,
 };
 use anydb_catalog::IndexState;
+use anydb_flow::FlowError;
+use anydb_grpc::GrpcError;
 use anydb_kv::KvError;
 use thiserror::Error;
 
@@ -34,7 +38,7 @@ pub enum Error {
 
   /// Serialized expression bytes are malformed.
   #[error("malformed serialized expression")]
-  BadExprBytes,
+  BadExprRaw,
 
   /// A vector contains a non-finite element or mismatched dimensions.
   #[error("invalid vector payload")]
@@ -73,12 +77,15 @@ impl Error {
   pub fn sqlstate(&self) -> &'static str {
     match self {
       Self::InvalidSpec(_) => SQLSTATE_SYNTAX_ERROR,
-      Self::PredicateType => SQLSTATE_DATATYPE_MISMATCH,
+      Self::PredicateType => anydb_base::SQLSTATE_DATATYPE_MISMATCH,
       Self::Catalog(error) => error.sqlstate(),
-      Self::Kv(KvError::Timeout(kind)) => kind.sqlstate(),
-      Self::Kv(KvError::Deadlock) => SQLSTATE_DEADLOCK_DETECTED,
-      Self::Kv(_) | Self::Tuple(_) | Self::Expr(_) => SQLSTATE_DATA_EXCEPTION,
-      _ => SQLSTATE_INTERNAL_ERROR,
+      Self::Expr(error) => error.sqlstate(),
+      Self::Kv(error) => kv_sqlstate(error),
+      Self::InvalidVector => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::Tuple(_) | Self::CorruptEntry(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::InvalidState { .. } | Self::IdOverflow => SQLSTATE_INTERNAL_ERROR,
+      Self::MissingColumn(_) => anydb_base::SQLSTATE_UNDEFINED_COLUMN,
+      Self::BadExprRaw => SQLSTATE_DATA_EXCEPTION,
     }
   }
 
@@ -88,5 +95,34 @@ impl Error {
       Self::Catalog(error) => error.to_diag(),
       _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
+  }
+}
+
+/// Maps one storage failure onto its PostgreSQL SQLSTATE.
+fn kv_sqlstate(error: &KvError) -> &'static str {
+  match error {
+    KvError::Timeout(kind) => kind.sqlstate(),
+    KvError::Conflict | KvError::KeyLocked(_) => SQLSTATE_SERIALIZATION_FAILURE,
+    KvError::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
+    KvError::Base(error) => error.sqlstate(),
+    KvError::Grpc(GrpcError::Timeout(kind)) => kind.sqlstate(),
+    KvError::Grpc(_) => SQLSTATE_PROTOCOL_VIOLATION,
+    KvError::Flow(error) => flow_sqlstate(error),
+    KvError::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
+    KvError::UnsafeDestroyRejected(_) => anydb_base::SQLSTATE_FEATURE_NOT_SUPPORTED,
+    _ => SQLSTATE_DATA_EXCEPTION,
+  }
+}
+
+/// Maps one flow-control failure onto its PostgreSQL SQLSTATE.
+fn flow_sqlstate(error: &FlowError) -> &'static str {
+  match error {
+    FlowError::Timeout(kind) => kind.sqlstate(),
+    FlowError::Canceled => SQLSTATE_QUERY_CANCELED,
+    FlowError::Closed => SQLSTATE_PROTOCOL_VIOLATION,
+    FlowError::RetryExhausted => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+    FlowError::Fatal(_) => SQLSTATE_INTERNAL_ERROR,
+    FlowError::Base(error) => error.sqlstate(),
+    FlowError::Io(_) => SQLSTATE_IO_ERROR,
   }
 }

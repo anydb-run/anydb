@@ -13,7 +13,7 @@ use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, Tabl
 use anydb_index::Handle;
 use anydb_kv::{CdcPollReq, CdcSource, MockCluster, MockTxn, ReadMode, TxnCfg, TxnMode};
 use anydb_store::{
-  Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, decode_row,
+  Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag, decode_row,
   decode_row_projected, encode_row, parse_prepared_row,
 };
 use anydb_tuple::{
@@ -964,5 +964,266 @@ fn table_store_checksum_toggle_empty_proj_and_two_phase_prepared_decode() -> Tes
     txn.commit().await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
+  Ok(())
+}
+
+#[test]
+fn row_v2_native_temporal_and_decimal_roundtrip() -> TestResult {
+  use anydb_base::PgNumeric;
+  use jiff::Timestamp as JiffTimestamp;
+
+  let mut meta = table_meta(None);
+  meta.column_li = vec![
+    ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+    ColumnMeta::new(ColId::new(2), "d", SqlType::Date),
+    ColumnMeta::new(ColId::new(3), "t", SqlType::Time),
+    ColumnMeta::new(ColId::new(4), "ts", SqlType::Timestamp),
+    ColumnMeta::new(ColId::new(5), "n", SqlType::Numeric),
+  ];
+  let stamp = JiffTimestamp::from_microsecond(1_700_000_000_123_456)?;
+  let numeric: PgNumeric = "123.4500".parse()?;
+  let value_li = vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Date(19_000)),
+    (ColId::new(3), OwnedDatum::Time(12_345_678)),
+    (ColId::new(4), OwnedDatum::Timestamp(stamp)),
+    (ColId::new(5), OwnedDatum::Numeric(numeric)),
+  ];
+  let projection: Vec<ColId> = value_li.iter().map(|(id, _)| *id).collect();
+  let raw = encode_row(&value_li)?;
+  // `decode_row` verifies the CRC32 trailer by default.
+  let decoded = decode_row(&raw, &projection, &meta)?;
+  assert_eq!(decoded, value_li);
+  Ok(())
+}
+
+#[test]
+fn row_v2_extension_types_and_concrete_arrays_roundtrip() -> TestResult {
+  use anydb_base::PgArray;
+
+  let mut meta = table_meta(None);
+  meta.column_li = vec![
+    ColumnMeta::new(ColId::new(1), "year", SqlType::Year),
+    ColumnMeta::new(ColId::new(2), "set64", SqlType::Set64),
+    ColumnMeta::new(ColId::new(3), "bf", SqlType::BinaryFloat),
+    ColumnMeta::new(ColId::new(4), "bd", SqlType::BinaryDouble),
+    ColumnMeta::new(ColId::new(5), "clob", SqlType::Clob),
+    ColumnMeta::new(ColId::new(6), "raw", SqlType::Raw),
+    ColumnMeta::new(ColId::new(7), "blob", SqlType::Blob),
+    ColumnMeta::new(ColId::new(8), "arr", SqlType::Int4Array),
+  ];
+  let array =
+    PgArray::from_owned_slice(SqlType::Int4, &[OwnedDatum::Int4(1), OwnedDatum::Int4(-2)])?;
+  let value_li = vec![
+    (ColId::new(1), OwnedDatum::Int2(2024)),
+    (ColId::new(2), OwnedDatum::Uint8(7)),
+    (ColId::new(3), OwnedDatum::Float4(1.25)),
+    (ColId::new(4), OwnedDatum::Float8(-2.5)),
+    (ColId::new(5), OwnedDatum::Text("clob".into())),
+    (ColId::new(6), OwnedDatum::Bytea(vec![1, 2, 3].into())),
+    (ColId::new(7), OwnedDatum::Bytea(vec![4, 5].into())),
+    (ColId::new(8), OwnedDatum::Array(array)),
+  ];
+  let projection: Vec<ColId> = value_li.iter().map(|(id, _)| *id).collect();
+  let raw = encode_row(&value_li)?;
+  let decoded = decode_row(&raw, &projection, &meta)?;
+  assert_eq!(decoded, value_li);
+  Ok(())
+}
+
+#[test]
+fn corrupt_integer_width_is_rejected_instead_of_truncated() -> TestResult {
+  let mut meta = table_meta(None);
+  meta.column_li = vec![ColumnMeta::new(ColId::new(1), "x", SqlType::Int1)];
+  let raw = encode_row(&[(ColId::new(1), OwnedDatum::Int2(300))])?;
+  assert!(decode_row(&raw, &[ColId::new(1)], &meta).is_err());
+  Ok(())
+}
+
+#[test]
+fn decode_epoch_rejects_corrupt_width() -> TestResult {
+  assert_eq!(anydb_store::decode_epoch(None)?, 0);
+  assert_eq!(anydb_store::decode_epoch(Some(&7_u64.to_be_bytes()))?, 7);
+  assert!(anydb_store::decode_epoch(Some(&[1, 2, 3])).is_err());
+  Ok(())
+}
+
+#[test]
+fn read_committed_refreshes_each_statement_snapshot() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let projection = [ColId::new(1), ColId::new(2)];
+    let cfg = SqlTxnCfg::new().with_isolation(IsolationLevel::ReadCommitted);
+    let mut reader = begin(&cluster, cfg).await?;
+
+    let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+    store.insert(&mut writer, &Handle::Int(1), &row_a())?;
+    writer.commit().await?;
+    // The reader started before this commit and must still see it.
+    assert!(
+      store
+        .get(&mut reader, &Handle::Int(1), &projection)
+        .await?
+        .is_some()
+    );
+
+    reader.begin_stmt_snapshot().await?;
+    let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+    store
+      .update(
+        &mut writer,
+        &Handle::Int(1),
+        &[
+          (ColId::new(1), OwnedDatum::Int8(1)),
+          (ColId::new(2), OwnedDatum::Text("beta".into())),
+        ],
+      )
+      .await?;
+    writer.commit().await?;
+    let pinned = store
+      .get(&mut reader, &Handle::Int(1), &projection)
+      .await?
+      .ok_or("missing pinned row")?;
+    assert_eq!(pinned[1].1, OwnedDatum::Text("alpha".into()));
+    reader.end_stmt_snapshot();
+    let refreshed = store
+      .get(&mut reader, &Handle::Int(1), &projection)
+      .await?
+      .ok_or("missing refreshed row")?;
+    assert_eq!(refreshed[1].1, OwnedDatum::Text("beta".into()));
+    reader.rollback().await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn failed_index_evaluation_leaves_no_partial_row_or_usage() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut meta = table_meta(None);
+    meta.index_li.push(IndexMeta::new(
+      IndexId::new(7),
+      "ok",
+      FIRST_USER_OID + 20,
+      vec![ColId::new(2)],
+    ));
+    // The second index references a column the row does not carry, so its
+    // evaluation fails after the first index already produced a mutation.
+    meta.index_li.push(IndexMeta::new(
+      IndexId::new(8),
+      "bad",
+      FIRST_USER_OID + 21,
+      vec![ColId::new(99)],
+    ));
+    let store = TableStore::new(meta, ColId::new(1))?;
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    assert!(store.insert(&mut txn, &Handle::Int(1), &row_a()).is_err());
+    assert!(txn.overlay().is_empty());
+    assert!(txn.usage_pending().is_zero());
+    txn.rollback().await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn backfill_honors_the_ddl_state_and_reuses_one_spec() -> TestResult {
+  use anydb_catalog::IndexState;
+
+  let mut meta = table_meta(None);
+  meta.index_li.push(IndexMeta::new(
+    IndexId::new(7),
+    "idx",
+    FIRST_USER_OID + 20,
+    vec![ColId::new(2)],
+  ));
+  let store = TableStore::new(meta, ColId::new(1))?;
+  let mut index = store.meta().index_li[0].clone();
+  // The cached descriptor is still `Public`, which rejects backfill; the DDL
+  // job's newer `WriteReorg` state must win.
+  index.state = IndexState::WriteReorg;
+  let write = store.index_backfill_write(&index, &1_i64.to_be_bytes(), row_a())?;
+  assert!(write.is_some());
+  let prepared = store.prepare_backfill(&index)?;
+  assert_eq!(prepared.state, IndexState::WriteReorg);
+  Ok(())
+}
+
+#[test]
+fn read_only_serializable_point_and_range_commit_cleanly() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cfg = SqlTxnCfg::new()
+      .optimistic()
+      .with_isolation(IsolationLevel::Serializable);
+    let mut point = begin(&cluster, cfg).await?;
+    point.get(b"row-1").await?;
+    let outcome = point.commit().await?;
+    assert_eq!(outcome.commit_ts, point.start_ts());
+
+    let mut range = begin(&cluster, cfg).await?;
+    range.scan(b"row", b"row~", 10).await?;
+    let outcome = range.commit().await?;
+    assert_eq!(outcome.commit_ts, range.start_ts());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn implicit_ddl_commit_restarts_and_returns_the_outcome() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    txn.put(b"pending", b"value")?;
+    txn.notify(b"payload".to_vec())?;
+    let outcome = txn
+      .ddl_pre_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter)
+      .await?
+      .ok_or("missing pre-commit outcome")?;
+    assert_eq!(outcome.notice_li.len(), 1);
+    assert_eq!(txn.state_tag(), TxnStateTag::Active);
+    // The restarted transaction accepts the DDL write and commits it.
+    txn.put(b"ddl", b"x")?;
+    let outcome = txn
+      .ddl_post_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter)
+      .await?
+      .ok_or("missing post-commit outcome")?;
+    assert!(outcome.commit_ts > 0);
+    assert_eq!(txn.state_tag(), TxnStateTag::Idle);
+
+    let mut pg = begin(&cluster, SqlTxnCfg::new()).await?;
+    assert!(
+      pg.ddl_pre_commit(TxnDdlPolicy::Transactional)
+        .await?
+        .is_none()
+    );
+    pg.rollback().await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn numeric_non_finite_and_wide_values_stay_lossless_locally() -> TestResult {
+  use anydb_base::PgNumeric;
+
+  let mut meta = table_meta(None);
+  meta.column_li = vec![ColumnMeta::new(ColId::new(1), "n", SqlType::Numeric)];
+  let nan: PgNumeric = "NaN".parse()?;
+  let wide: PgNumeric = format!("1{}", "0".repeat(80)).parse()?;
+  let tiny: PgNumeric = "0.0000000000000000000000000000001".parse()?;
+  for value in [nan, wide, tiny] {
+    let row = vec![(ColId::new(1), OwnedDatum::Numeric(value))];
+    let raw = encode_row(&row)?;
+    let decoded = decode_row(&raw, &[ColId::new(1)], &meta)?;
+    assert_eq!(decoded, row);
+  }
   Ok(())
 }

@@ -4,10 +4,14 @@ use core::result;
 
 use anydb_base::{
   ColId, Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_IN_FAILED_TXN, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE, SqlDiag,
+  SQLSTATE_IN_FAILED_TXN, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_IO_ERROR,
+  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_PROTOCOL_VIOLATION,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag,
   TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
+use anydb_flow::FlowError;
+use anydb_grpc::GrpcError;
 use anydb_index::Error as IndexError;
 use anydb_kv::KvError;
 use anydb_tuple::Error as TupleError;
@@ -45,7 +49,7 @@ pub enum Error {
   Index(#[from] IndexError),
 
   /// A Row v2 payload does not match its layout or checksum.
-  #[error("tuple codec: {0}")]
+  #[error(transparent)]
   Tuple(#[from] TupleError),
 
   /// A row value cannot be interpreted under its declared column type.
@@ -60,7 +64,7 @@ pub enum Error {
   #[error("operation crosses the tenant scope boundary")]
   CrossTenant,
 
-  /// A read set or predicate predicate changed after the snapshot.
+  /// A read set or predicate changed after the snapshot.
   #[error("serialization failure: {0}")]
   Serialization(&'static str),
 
@@ -101,19 +105,15 @@ impl Error {
   /// PostgreSQL SQLSTATE exposed by the server layer.
   pub fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Kv(KvError::Timeout(kind)) | Self::Timeout(kind) => kind.sqlstate(),
-      Self::Kv(KvError::Deadlock) => SQLSTATE_DEADLOCK_DETECTED,
-      Self::Kv(KvError::Conflict | KvError::KeyLocked(_)) | Self::Serialization(_) => {
-        SQLSTATE_SERIALIZATION_FAILURE
-      }
-      Self::Kv(KvError::UnsafeDestroyRejected(_)) => SQLSTATE_FEATURE_NOT_SUPPORTED,
-      Self::Kv(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::Kv(error) => kv_sqlstate(error),
+      Self::Timeout(kind) => kind.sqlstate(),
       Self::Base(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
       Self::Index(err) => err.sqlstate(),
       Self::Tuple(_) | Self::CorruptRow(_) => SQLSTATE_DATA_EXCEPTION,
-      Self::MissingColumn(_) => "42703",
-      Self::CrossTenant => "42501",
+      Self::MissingColumn(_) => SQLSTATE_UNDEFINED_COLUMN,
+      Self::CrossTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::Serialization(_) => SQLSTATE_SERIALIZATION_FAILURE,
       Self::LockUnavailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,
       Self::NotActive => SQLSTATE_ACTIVE_SQL_TXN,
@@ -137,7 +137,46 @@ impl Error {
   pub fn is_retryable(&self) -> bool {
     matches!(
       self,
-      Self::Serialization(_) | Self::Kv(KvError::Conflict | KvError::Deadlock)
+      Self::Serialization(_)
+        | Self::Kv(KvError::Conflict | KvError::KeyLocked(_) | KvError::Deadlock)
+        | Self::Index(IndexError::Kv(
+          KvError::Conflict | KvError::KeyLocked(_) | KvError::Deadlock
+        ))
     )
+  }
+}
+
+/// Maps one storage failure onto its PostgreSQL SQLSTATE.
+fn kv_sqlstate(error: &KvError) -> &'static str {
+  match error {
+    KvError::Timeout(kind) => kind.sqlstate(),
+    KvError::Conflict | KvError::KeyLocked(_) => SQLSTATE_SERIALIZATION_FAILURE,
+    KvError::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
+    KvError::Base(error) => error.sqlstate(),
+    KvError::Grpc(GrpcError::Timeout(kind)) => kind.sqlstate(),
+    KvError::Grpc(_) => SQLSTATE_PROTOCOL_VIOLATION,
+    KvError::Flow(error) => flow_sqlstate(error),
+    KvError::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
+    KvError::UnsafeDestroyRejected(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+    KvError::RegionError(_) | KvError::DataNotReady => SQLSTATE_PROTOCOL_VIOLATION,
+    KvError::InvalidKeyspace(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    KvError::Coprocessor(_) | KvError::Cdc(_) => SQLSTATE_DATA_EXCEPTION,
+    KvError::CommitTsExpired
+    | KvError::TxnNotFound
+    | KvError::TxnLockNotFound
+    | KvError::PrimaryMismatch => SQLSTATE_SERIALIZATION_FAILURE,
+  }
+}
+
+/// Maps one flow-control failure onto its PostgreSQL SQLSTATE.
+fn flow_sqlstate(error: &FlowError) -> &'static str {
+  match error {
+    FlowError::Timeout(kind) => kind.sqlstate(),
+    FlowError::Canceled => SQLSTATE_QUERY_CANCELED,
+    FlowError::Closed => SQLSTATE_PROTOCOL_VIOLATION,
+    FlowError::RetryExhausted => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+    FlowError::Fatal(_) => anydb_base::SQLSTATE_INTERNAL_ERROR,
+    FlowError::Base(error) => error.sqlstate(),
+    FlowError::Io(_) => SQLSTATE_IO_ERROR,
   }
 }

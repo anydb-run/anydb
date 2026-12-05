@@ -1,10 +1,13 @@
-//! SQL transaction router: pessimistic locks, pipelined DML, `SAVEPOINT` and
-//! distributed serializable validation.
+//! SQL transaction router: pessimistic locks, pipelined DML, `SAVEPOINT`,
+//! statement-level `READ COMMITTED` snapshots and distributed serializable
+//! validation.
 //!
 //! The router owns the local mutation overlay, the savepoint stack and the
 //! read/predicate sets. TiKV only sees a lock or a prewrite when the SQL layer
 //! is actually ready for it, so an `EXCEPTION` block can roll back a
 //! subtransaction without issuing a single range-lock release for outer keys.
+//! Every savepoint depth keeps an undo log of the keys it touched, so a
+//! `ROLLBACK TO` or `RELEASE` costs O(K) in the subtransaction's own work.
 
 use core::{ops::Bound, slice::from_ref};
 use std::{
@@ -16,7 +19,7 @@ use std::{
 use anydb_base::{LockStrength, LockWait, ScopeId, TimeoutBudget, TimeoutKind};
 use anydb_kv::{
   GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvTxnHandle, MockCluster, MockTxn,
-  ReadMode, TiKvClient, TiKvTxn, TxnCfg, TxnMode, TxnView,
+  ReadMode, ScanReq, TiKvClient, TiKvTxn, TxnCfg, TxnMode, TxnView,
 };
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
@@ -33,6 +36,26 @@ use crate::{
 /// requested, so the scan keeps advancing until the caller's limit is met or
 /// storage is exhausted.
 const SCAN_PAGE_MAX: u32 = 1_024;
+
+/// One logical key/value pair returned by a snapshot scan.
+type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// One overlay entry and its optional new value.
+type OverlayPair = (Vec<u8>, Option<Vec<u8>>);
+
+/// Borrowed overlay range bounds.
+type OverlayBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
+/// One snapshot scan request issued by the transaction probe.
+struct ProbeScan<'a> {
+  keyspace: &'a KeyspaceCodec,
+  begin: &'a [u8],
+  end: &'a [u8],
+  limit: u32,
+  ts: u64,
+  mode: ReadMode,
+  budget: TimeoutBudget,
+}
 
 /// Snapshot isolation level requested by the SQL session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -207,10 +230,12 @@ struct UsageEntry {
 
 /// Savepoint-safe stack of logical storage changes.
 ///
-/// Writes record a delta at the current savepoint depth. `RELEASE` retags the
-/// subtransaction records to the parent depth and `ROLLBACK TO` drops them, so
-/// a rolled-back statement never reaches a tenant bill. Only [`Self::commit`]
-/// drains the stack into the committed delta.
+/// Writes record a delta at the current savepoint depth. Consecutive records at
+/// one depth fold into a single entry, so space stays O(depth) instead of
+/// growing with the number of rows. `RELEASE` retags the subtransaction
+/// records to the parent depth and `ROLLBACK TO` drops them, so a rolled-back
+/// statement never reaches a tenant bill. Only [`Self::commit`] drains the
+/// stack into the committed delta.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TxnUsageBuf {
   /// Records in statement order.
@@ -226,12 +251,20 @@ impl TxnUsageBuf {
     }
   }
 
-  /// Records one change at `depth`.
+  /// Records one change at `depth`, folding into the previous entry of the
+  /// same depth.
   #[inline]
   pub fn record(&mut self, depth: u16, delta: UsageDelta) {
-    if !delta.is_zero() {
-      self.entry_li.push(UsageEntry { depth, delta });
+    if delta.is_zero() {
+      return;
     }
+    if let Some(last) = self.entry_li.last_mut()
+      && last.depth == depth
+    {
+      last.delta.add(delta);
+      return;
+    }
+    self.entry_li.push(UsageEntry { depth, delta });
   }
 
   /// Sum of every uncommitted record.
@@ -306,7 +339,7 @@ pub struct SqlTxnCfg {
 }
 
 impl SqlTxnCfg {
-  /// Pessimistic, repeatable-read defaults for OLTP.
+  /// Optimistic, repeatable-read defaults for OLTP.
   #[inline]
   pub const fn new() -> Self {
     Self {
@@ -394,7 +427,7 @@ impl Default for SqlTxnCfg {
   }
 }
 
-/// Fresh-read probe used for cross-node serializable validation.
+/// Backend-facing read and restart capability shared by both transaction types.
 enum Probe {
   /// Deterministic in-memory cluster.
   Mock(MockCluster),
@@ -411,12 +444,31 @@ impl Probe {
     })
   }
 
-  /// Reads one logical key at a fresh timestamp under the statement budget.
+  /// Starts a fresh transaction on the same backend and keyspace.
+  async fn begin(
+    &self,
+    keyspace: &KeyspaceCodec,
+    cfg: TxnCfg,
+    budget: TimeoutBudget,
+    start_ts: u64,
+  ) -> Result<KvTxnHandle> {
+    Ok(match self {
+      Self::Mock(cluster) => KvTxnHandle::Mock(
+        MockTxn::begin_at(cluster.clone(), keyspace.clone(), cfg, budget, start_ts).await?,
+      ),
+      Self::TiKv(client) => {
+        KvTxnHandle::TiKv(TiKvTxn::begin_at(client.clone(), cfg, budget, start_ts).await?)
+      }
+    })
+  }
+
+  /// Reads one logical key at a snapshot.
   async fn get(
     &self,
     keyspace: &KeyspaceCodec,
     key: &[u8],
     ts: u64,
+    mode: ReadMode,
     budget: TimeoutBudget,
   ) -> Result<Option<Vec<u8>>> {
     match self {
@@ -431,7 +483,7 @@ impl Probe {
           .get(GetReq {
             key_li: vec![key.to_vec()],
             ts,
-            mode: ReadMode::Leader,
+            mode,
             budget,
             now: Instant::now(),
             request_source: None,
@@ -439,6 +491,108 @@ impl Probe {
           .await?;
         Ok(value_li.into_iter().next().flatten())
       }
+    }
+  }
+
+  /// Reads a batch of logical keys at a snapshot.
+  async fn batch_get(
+    &self,
+    keyspace: &KeyspaceCodec,
+    key_li: &[Vec<u8>],
+    ts: u64,
+    mode: ReadMode,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
+    match self {
+      Self::Mock(cluster) => {
+        if let Some(kind) = budget.expired_kind(Instant::now()) {
+          return Err(Error::Timeout(kind));
+        }
+        Ok(
+          key_li
+            .iter()
+            .map(|key| cluster.get_value(&keyspace.pack_key(key), ts))
+            .collect(),
+        )
+      }
+      Self::TiKv(client) => Ok(
+        client
+          .get(GetReq {
+            key_li: key_li.to_vec(),
+            ts,
+            mode,
+            budget,
+            now: Instant::now(),
+            request_source: None,
+          })
+          .await?,
+      ),
+    }
+  }
+
+  /// Scans one logical range at a snapshot.
+  async fn scan(&self, arg: ProbeScan<'_>) -> Result<PairLi> {
+    match self {
+      Self::Mock(cluster) => {
+        if let Some(kind) = arg.budget.expired_kind(Instant::now()) {
+          return Err(Error::Timeout(kind));
+        }
+        let packed = arg.keyspace.pack_range(arg.begin, arg.end);
+        cluster
+          .scan_range(&packed.start, &packed.end, arg.ts, arg.limit)
+          .into_iter()
+          .map(|(physical, value)| Ok((arg.keyspace.strip_key(&physical)?.to_vec(), value)))
+          .collect::<Result<_>>()
+      }
+      Self::TiKv(client) => Ok(
+        client
+          .scan(ScanReq {
+            begin: arg.begin.to_vec(),
+            end: arg.end.to_vec(),
+            limit: arg.limit,
+            ts: arg.ts,
+            mode: arg.mode,
+            busy_threshold_ms: 0,
+            not_fill_cache: false,
+            request_source: LocalHipStr::from("internal_sql"),
+            budget: arg.budget,
+            now: Instant::now(),
+          })
+          .await?,
+      ),
+    }
+  }
+
+  /// Scans one logical range in descending key order at a snapshot.
+  async fn scan_reverse(&self, arg: ProbeScan<'_>) -> Result<PairLi> {
+    match self {
+      Self::Mock(cluster) => {
+        if let Some(kind) = arg.budget.expired_kind(Instant::now()) {
+          return Err(Error::Timeout(kind));
+        }
+        let packed = arg.keyspace.pack_range(arg.begin, arg.end);
+        cluster
+          .scan_range_reverse(&packed.start, &packed.end, arg.ts, arg.limit)
+          .into_iter()
+          .map(|(physical, value)| Ok((arg.keyspace.strip_key(&physical)?.to_vec(), value)))
+          .collect::<Result<_>>()
+      }
+      Self::TiKv(client) => Ok(
+        client
+          .scan_reverse(ScanReq {
+            begin: arg.begin.to_vec(),
+            end: arg.end.to_vec(),
+            limit: arg.limit,
+            ts: arg.ts,
+            mode: arg.mode,
+            busy_threshold_ms: 0,
+            not_fill_cache: false,
+            request_source: LocalHipStr::from("internal_sql"),
+            budget: arg.budget,
+            now: Instant::now(),
+          })
+          .await?,
+      ),
     }
   }
 
@@ -460,22 +614,27 @@ pub struct SqlTxn {
   txn: KvTxnHandle,
   probe: Probe,
   keyspace: KeyspaceCodec,
+  kv_cfg: TxnCfg,
+  snapshot_ts: Option<u64>,
   isolation: IsolationLevel,
   state: TxnStateTag,
   budget: TimeoutBudget,
   idle_deadline: Option<Instant>,
   lock_wait_ms: u64,
+  enable_rc_check_ts: bool,
+  stmt_ts: Option<u64>,
   depth: u16,
   savepoint_li: Vec<Savepoint>,
   overlay: MutationOverlay,
-  write_order: Vec<KeyBuf>,
+  overlay_log: Vec<HashSet<KeyBuf>>,
+  lock_log: Vec<HashSet<KeyBuf>>,
   first_locked_depth: HashMap<KeyBuf, u16>,
   notice_li: Vec<Notice>,
   usage: TxnUsageBuf,
   read_key_li: HashSet<KeyBuf>,
   epoch_read_li: HashMap<KeyBuf, u64>,
   epoch_write_li: HashMap<KeyBuf, u16>,
-  flushed: bool,
+  outer_lock_lost: bool,
 }
 
 impl SqlTxn {
@@ -533,22 +692,27 @@ impl SqlTxn {
       txn,
       probe,
       keyspace,
+      kv_cfg: cfg.kv,
+      snapshot_ts: cfg.snapshot_ts,
       isolation: cfg.isolation,
       state: TxnStateTag::Active,
       budget: cfg.budget,
       idle_deadline: cfg.idle_deadline,
       lock_wait_ms: cfg.lock_wait_ms,
+      enable_rc_check_ts: cfg.enable_rc_check_ts,
+      stmt_ts: None,
       depth: 0,
       savepoint_li: Vec::new(),
       overlay: BTreeMap::new(),
-      write_order: Vec::new(),
+      overlay_log: vec![HashSet::new()],
+      lock_log: vec![HashSet::new()],
       first_locked_depth: HashMap::new(),
       notice_li: Vec::new(),
       usage: TxnUsageBuf::new(),
       read_key_li: HashSet::new(),
       epoch_read_li: HashMap::new(),
       epoch_write_li: HashMap::new(),
-      flushed: false,
+      outer_lock_lost: false,
     }
   }
 
@@ -628,16 +792,13 @@ impl SqlTxn {
   /// Shallowest depth at which `key` acquired a pessimistic lock.
   #[inline]
   pub fn first_locked_depth(&self, key: &[u8]) -> Option<u16> {
-    self
-      .first_locked_depth
-      .get(&KeyBuf::from_slice(key))
-      .copied()
+    self.first_locked_depth.get(key).copied()
   }
 
   /// Whether a pipelined chunk already reached TiKV.
   #[inline]
-  pub const fn is_flushed(&self) -> bool {
-    self.flushed
+  pub fn is_flushed(&self) -> bool {
+    self.txn.txn_state().flushed
   }
 
   /// Marks the transaction aborted after a statement failure.
@@ -648,20 +809,90 @@ impl SqlTxn {
     }
   }
 
+  /// Begins the snapshot of one statement.
+  ///
+  /// `READ COMMITTED` statements read the latest committed data: this pins one
+  /// timestamp for the whole statement, which subsequent [`Self::get`],
+  /// [`Self::batch_get`], [`Self::scan`] and [`Self::scan_reverse`] calls
+  /// reuse. Repeatable-read and serializable transactions keep the transaction
+  /// snapshot.
+  pub async fn begin_stmt_snapshot(&mut self) -> Result<()> {
+    if !self.isolation.is_read_committed() {
+      return Ok(());
+    }
+    self.guard()?;
+    self.stmt_ts = Some(self.probe.tso().await?.max(self.start_ts()));
+    Ok(())
+  }
+
+  /// Ends the snapshot pinned by [`Self::begin_stmt_snapshot`].
+  #[inline]
+  pub fn end_stmt_snapshot(&mut self) {
+    self.stmt_ts = None;
+  }
+
+  /// Snapshot timestamp the next read uses.
+  async fn read_ts(&self) -> Result<u64> {
+    if !self.isolation.is_read_committed() {
+      return Ok(self.start_ts());
+    }
+    match self.stmt_ts {
+      Some(ts) => Ok(ts),
+      None => Ok(self.probe.tso().await?.max(self.start_ts())),
+    }
+  }
+
+  /// Read routing mode of a statement-level snapshot.
+  #[inline]
+  const fn stmt_read_mode(&self) -> ReadMode {
+    if self.enable_rc_check_ts {
+      ReadMode::RcCheckTs
+    } else {
+      ReadMode::Leader
+    }
+  }
+
   /// Reads one key through the overlay and the transaction snapshot.
   pub async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
     self.guard()?;
-    if let Some(stack) = self.overlay.get(&KeyBuf::from_slice(key))
+    if let Some(stack) = self.overlay.get(key)
       && let Some(last) = stack.last()
     {
       return Ok(last.value.clone());
     }
-    let result = self.txn.get(key).await.map_err(Error::from);
-    let value = self.settle(result)?;
+    let flushed_key =
+      self.txn.txn_state().flushed && self.txn.txn_state().flushed_key_li.contains(key);
+    let value = if self.isolation.is_read_committed() && !flushed_key {
+      self.rc_get(key).await?
+    } else {
+      let result = self.txn.get(key).await.map_err(Error::from);
+      self.settle(result)?
+    };
     if self.isolation.is_serializable() {
       self.read_key_li.insert(KeyBuf::from_slice(key));
     }
     Ok(value)
+  }
+
+  /// Reads one key at a `READ COMMITTED` snapshot, refreshing the timestamp
+  /// once when `RcCheckTs` reports a newer commit.
+  async fn rc_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mode = self.stmt_read_mode();
+    let mut ts = self.read_ts().await?;
+    let mut retried = false;
+    loop {
+      match self
+        .probe
+        .get(&self.keyspace, key, ts, mode, self.budget)
+        .await
+      {
+        Err(Error::Kv(KvError::Conflict)) if self.enable_rc_check_ts && !retried => {
+          retried = true;
+          ts = self.probe.tso().await?.max(self.start_ts());
+        }
+        other => return other,
+      }
+    }
   }
 
   /// Reads a batch of keys through the overlay and the transaction snapshot.
@@ -671,25 +902,11 @@ impl SqlTxn {
   /// `BatchPointGet` and `IndexLookUp` handle probes stay concurrent.
   pub async fn batch_get(&mut self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
     self.guard()?;
-    // A single-key probe avoids the three bookkeeping lists of the batch path;
-    // ORM point reads reach this shape for every primary-key lookup.
-    if let [key] = key_li {
-      let buf = KeyBuf::from_slice(key);
-      if let Some(stack) = self.overlay.get(&buf) {
-        return Ok(vec![stack.last().and_then(|entry| entry.value.clone())]);
-      }
-      let result = self.txn.batch_get(from_ref(key)).await.map_err(Error::from);
-      let value_li = self.settle(result)?;
-      if self.isolation.is_serializable() {
-        self.read_key_li.insert(buf);
-      }
-      return Ok(value_li);
-    }
     let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(key_li.len());
     let mut missing_li = Vec::with_capacity(key_li.len());
     let mut missing_pos_li = Vec::with_capacity(key_li.len());
     for (position, key) in key_li.iter().enumerate() {
-      match self.overlay.get(&KeyBuf::from_slice(key)) {
+      match self.overlay.get(key.as_slice()) {
         Some(stack) => out.push(stack.last().and_then(|entry| entry.value.clone())),
         None => {
           out.push(None);
@@ -701,8 +918,12 @@ impl SqlTxn {
     if missing_li.is_empty() {
       return Ok(out);
     }
-    let result = self.txn.batch_get(&missing_li).await.map_err(Error::from);
-    let value_li = self.settle(result)?;
+    let value_li = if self.isolation.is_read_committed() && !self.txn.txn_state().flushed {
+      self.rc_batch_get(&missing_li).await?
+    } else {
+      let result = self.txn.batch_get(&missing_li).await.map_err(Error::from);
+      self.settle(result)?
+    };
     for (position, value) in missing_pos_li.into_iter().zip(value_li) {
       if let Some(slot) = out.get_mut(position) {
         *slot = value;
@@ -714,6 +935,26 @@ impl SqlTxn {
       }
     }
     Ok(out)
+  }
+
+  /// Reads a batch at a `READ COMMITTED` snapshot with one `RcCheckTs` retry.
+  async fn rc_batch_get(&self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+    let mode = self.stmt_read_mode();
+    let mut ts = self.read_ts().await?;
+    let mut retried = false;
+    loop {
+      match self
+        .probe
+        .batch_get(&self.keyspace, key_li, ts, mode, self.budget)
+        .await
+      {
+        Err(Error::Kv(KvError::Conflict)) if self.enable_rc_check_ts && !retried => {
+          retried = true;
+          ts = self.probe.tso().await?.max(self.start_ts());
+        }
+        other => return other,
+      }
+    }
   }
 
   /// Scans a logical range, merging the local overlay over the snapshot.
@@ -732,24 +973,51 @@ impl SqlTxn {
     if self.txn.txn_state().flushed {
       return Err(Error::Unsupported("range scan after a pipelined flush"));
     }
-    let cap = if limit == 0 {
-      u32::MAX as usize
+    let cap = scan_cap(limit);
+    let page = scan_page(cap);
+    let overlay_li = self.overlay_li(begin, end);
+    let base_ts = if self.isolation.is_read_committed() {
+      Some(self.read_ts().await?)
     } else {
-      limit as usize
+      None
     };
-    let page = cap.min(SCAN_PAGE_MAX as usize).max(1) as u32;
-    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut oi = 0_usize;
     let mut cursor = begin.to_vec();
     loop {
-      let base = self.txn.scan(&cursor, end, page).await.map_err(Error::from);
-      let base = self.settle(base)?;
+      let base = self.base_scan(&cursor, end, page, base_ts).await?;
       let exhausted = base.len() < page as usize;
       let last = base.last().map(|(key, _)| key.clone());
-      merged.extend(base);
-      if let Some(last) = last.as_deref() {
-        self.apply_overlay(&mut merged, begin, end, Some(last));
+      let mut full = false;
+      for (key, value) in base {
+        while oi < overlay_li.len() && overlay_li[oi].0.as_slice() < key.as_slice() {
+          if !push_pair(
+            &mut out,
+            cap,
+            &overlay_li[oi].0,
+            overlay_li[oi].1.as_deref(),
+          ) {
+            full = true;
+            break;
+          }
+          oi += 1;
+        }
+        if full {
+          break;
+        }
+        if oi < overlay_li.len() && overlay_li[oi].0 == key {
+          if !push_pair(&mut out, cap, &key, overlay_li[oi].1.as_deref()) {
+            full = true;
+          }
+          oi += 1;
+        } else if !push_pair(&mut out, cap, &key, Some(&value)) {
+          full = true;
+        }
+        if full {
+          break;
+        }
       }
-      if merged.len() >= cap || exhausted {
+      if full || exhausted {
         break;
       }
       let Some(last) = last else {
@@ -762,11 +1030,21 @@ impl SqlTxn {
       }
       cursor = next;
     }
-    self.apply_overlay(&mut merged, begin, end, None);
-    Ok(merged.into_iter().take(cap).collect())
+    while oi < overlay_li.len() && out.len() < cap {
+      push_pair(
+        &mut out,
+        cap,
+        &overlay_li[oi].0,
+        overlay_li[oi].1.as_deref(),
+      );
+      oi += 1;
+    }
+    out.truncate(cap);
+    Ok(out)
   }
 
-  /// Scans a logical range in descending key order, merging the local overlay over the snapshot.
+  /// Scans a logical range in descending key order, merging the local overlay
+  /// over the snapshot.
   pub async fn scan_reverse(
     &mut self,
     begin: &[u8],
@@ -783,31 +1061,55 @@ impl SqlTxn {
     if self.txn.txn_state().flushed {
       return Err(Error::Unsupported("range scan after a pipelined flush"));
     }
-    let cap = if limit == 0 {
-      u32::MAX as usize
+    let cap = scan_cap(limit);
+    let page = scan_page(cap);
+    let mut overlay_li = self.overlay_li(begin, end);
+    overlay_li.reverse();
+    let base_ts = if self.isolation.is_read_committed() {
+      Some(self.read_ts().await?)
     } else {
-      limit as usize
+      None
     };
-    let page = cap.min(SCAN_PAGE_MAX as usize).max(1) as u32;
-    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut oi = 0_usize;
     let mut cursor = end.to_vec();
     loop {
       let base = self
-        .txn
-        .scan_reverse(begin, &cursor, page)
-        .await
-        .map_err(Error::from);
-      let base = self.settle(base)?;
+        .base_scan_reverse(begin, &cursor, page, base_ts)
+        .await?;
       let exhausted = base.len() < page as usize;
-      let prev_cursor = cursor.clone();
       let last = base.last().map(|(key, _)| key.clone());
-      merged.extend(base);
-      if let Some(last) = last.as_deref() {
-        self.apply_overlay(&mut merged, last, &prev_cursor, None);
-      } else {
-        self.apply_overlay(&mut merged, begin, &prev_cursor, None);
+      let prev_cursor = cursor.clone();
+      let mut full = false;
+      for (key, value) in base {
+        while oi < overlay_li.len() && overlay_li[oi].0.as_slice() > key.as_slice() {
+          if !push_pair(
+            &mut out,
+            cap,
+            &overlay_li[oi].0,
+            overlay_li[oi].1.as_deref(),
+          ) {
+            full = true;
+            break;
+          }
+          oi += 1;
+        }
+        if full {
+          break;
+        }
+        if oi < overlay_li.len() && overlay_li[oi].0 == key {
+          if !push_pair(&mut out, cap, &key, overlay_li[oi].1.as_deref()) {
+            full = true;
+          }
+          oi += 1;
+        } else if !push_pair(&mut out, cap, &key, Some(&value)) {
+          full = true;
+        }
+        if full {
+          break;
+        }
       }
-      if merged.len() >= cap || exhausted {
+      if full || exhausted {
         break;
       }
       let Some(last) = last else {
@@ -818,43 +1120,116 @@ impl SqlTxn {
       }
       cursor = last;
     }
-    if merged.len() < cap {
-      self.apply_overlay(&mut merged, begin, &cursor, None);
+    while oi < overlay_li.len() && out.len() < cap {
+      push_pair(
+        &mut out,
+        cap,
+        &overlay_li[oi].0,
+        overlay_li[oi].1.as_deref(),
+      );
+      oi += 1;
     }
-    Ok(merged.into_iter().rev().take(cap).collect())
+    out.truncate(cap);
+    Ok(out)
   }
 
-  /// Overlays local writes and tombstones up to `upper` (inclusive).
-  fn apply_overlay(
-    &self,
-    merged: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+  /// Snapshot pairs of one forward page.
+  async fn base_scan(
+    &mut self,
     begin: &[u8],
     end: &[u8],
-    upper: Option<&[u8]>,
-  ) {
-    if self.overlay.is_empty() {
-      return;
-    }
-    let start_key = KeyBuf::from_slice(begin);
-    let end_bound = match upper {
-      Some(bound) if !end.is_empty() && bound >= end => Bound::Excluded(KeyBuf::from_slice(end)),
-      Some(bound) => Bound::Included(KeyBuf::from_slice(bound)),
-      None if !end.is_empty() => Bound::Excluded(KeyBuf::from_slice(end)),
-      None => Bound::Unbounded,
-    };
-    for (key, stack) in self.overlay.range((Bound::Included(start_key), end_bound)) {
-      let raw = key.as_slice();
-      if let Some(last) = stack.last() {
-        match &last.value {
-          Some(value) => {
-            merged.insert(raw.to_vec(), value.clone());
+    page: u32,
+    base_ts: Option<u64>,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    if let Some(base_ts) = base_ts {
+      let mode = self.stmt_read_mode();
+      let mut ts = base_ts;
+      let mut retried = false;
+      loop {
+        match self
+          .probe
+          .scan(ProbeScan {
+            keyspace: &self.keyspace,
+            begin,
+            end,
+            limit: page,
+            ts,
+            mode,
+            budget: self.budget,
+          })
+          .await
+        {
+          Err(Error::Kv(KvError::Conflict)) if self.enable_rc_check_ts && !retried => {
+            retried = true;
+            ts = self.probe.tso().await?.max(self.start_ts());
           }
-          None => {
-            merged.remove(raw);
-          }
+          other => return other,
         }
       }
+    } else {
+      let result = self.txn.scan(begin, end, page).await.map_err(Error::from);
+      self.settle(result)
     }
+  }
+
+  /// Snapshot pairs of one descending page.
+  async fn base_scan_reverse(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    page: u32,
+    base_ts: Option<u64>,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    if let Some(base_ts) = base_ts {
+      let mode = self.stmt_read_mode();
+      let mut ts = base_ts;
+      let mut retried = false;
+      loop {
+        match self
+          .probe
+          .scan_reverse(ProbeScan {
+            keyspace: &self.keyspace,
+            begin,
+            end,
+            limit: page,
+            ts,
+            mode,
+            budget: self.budget,
+          })
+          .await
+        {
+          Err(Error::Kv(KvError::Conflict)) if self.enable_rc_check_ts && !retried => {
+            retried = true;
+            ts = self.probe.tso().await?.max(self.start_ts());
+          }
+          other => return other,
+        }
+      }
+    } else {
+      let result = self
+        .txn
+        .scan_reverse(begin, end, page)
+        .await
+        .map_err(Error::from);
+      self.settle(result)
+    }
+  }
+
+  /// Overlay entries inside `[begin, end)` in ascending key order.
+  fn overlay_li(&self, begin: &[u8], end: &[u8]) -> Vec<OverlayPair> {
+    if self.overlay.is_empty() {
+      return Vec::new();
+    }
+    let bounds: OverlayBounds<'_> = if end.is_empty() {
+      (Bound::Included(begin), Bound::Unbounded)
+    } else {
+      (Bound::Included(begin), Bound::Excluded(end))
+    };
+    self
+      .overlay
+      .range::<[u8], _>(bounds)
+      .filter_map(|(key, stack)| stack.last().map(|last| (key.to_vec(), last.value.clone())))
+      .collect()
   }
 
   /// Buffers one put at the current savepoint depth.
@@ -887,7 +1262,7 @@ impl SqlTxn {
     let key = ssi_epoch_key(phys_table_id, scope_id);
     let raw = self.txn.get(&key).await.map_err(Error::from);
     let raw = self.settle(raw)?;
-    let epoch = decode_epoch(raw.as_deref());
+    let epoch = decode_epoch(raw.as_deref())?;
     self.epoch_read_li.insert(KeyBuf::from_slice(&key), epoch);
     Ok(epoch)
   }
@@ -922,31 +1297,32 @@ impl SqlTxn {
       return Ok(Vec::new());
     };
     self.txn.ensure_primary(first);
+    let before = self.txn.txn_state().for_update_ts;
     match policy {
       LockWait::Block => {
         let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
         let result = lock_guard.txn.lock(key_li, false).await.map_err(lock_error);
         drop(lock_guard);
         if let Err(err) = result {
-          // A failed wait may have released every lock it held; never leave
-          // `primary` pointing at a key this transaction no longer owns.
           self.txn.refresh_primary();
+          self.note_lock_failure();
           self.state = TxnStateTag::Failed;
           return Err(err);
         }
         self.mark_locked(key_li);
-        self.reject_force_conflict()?;
+        self.reject_force_conflict(before)?;
         Ok(key_li.to_vec())
       }
       LockWait::NoWait => {
         let result = self.txn.lock(key_li, true).await.map_err(lock_error);
         if let Err(err) = result {
           self.txn.refresh_primary();
+          self.note_lock_failure();
           self.state = TxnStateTag::Failed;
           return Err(err);
         }
         self.mark_locked(key_li);
-        self.reject_force_conflict()?;
+        self.reject_force_conflict(before)?;
         Ok(key_li.to_vec())
       }
       LockWait::SkipLocked => {
@@ -965,12 +1341,13 @@ impl SqlTxn {
             Err(KvError::KeyLocked(_)) => self.txn.refresh_primary(),
             Err(err) => {
               self.txn.refresh_primary();
+              self.note_lock_failure();
               self.state = TxnStateTag::Failed;
               return Err(lock_error(err));
             }
           }
         }
-        self.reject_force_conflict()?;
+        self.reject_force_conflict(before)?;
         Ok(acquired)
       }
     }
@@ -984,7 +1361,7 @@ impl SqlTxn {
     policy: LockWait,
   ) -> Result<Option<Vec<u8>>> {
     let key_buf = KeyBuf::from_slice(key);
-    if self.overlay.contains_key(&key_buf) {
+    if self.overlay.contains_key(key) {
       let key_li = [key.to_vec()];
       let acquired = self.lock_key_li(&key_li, strength, policy).await?;
       if acquired.is_empty() {
@@ -993,7 +1370,7 @@ impl SqlTxn {
       return Ok(
         self
           .overlay
-          .get(&key_buf)
+          .get(key)
           .and_then(|stack| stack.last())
           .and_then(|entry| entry.value.clone()),
       );
@@ -1003,6 +1380,7 @@ impl SqlTxn {
     let key_vec = key.to_vec();
     let single = from_ref(&key_vec);
     self.txn.ensure_primary(key);
+    let before = self.txn.txn_state().for_update_ts;
     let mut val_li = match policy {
       LockWait::Block => {
         let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
@@ -1016,6 +1394,7 @@ impl SqlTxn {
           Ok(val_li) => val_li,
           Err(err) => {
             self.txn.refresh_primary();
+            self.note_lock_failure();
             self.state = TxnStateTag::Failed;
             return Err(err);
           }
@@ -1025,6 +1404,7 @@ impl SqlTxn {
         Ok(val_li) => val_li,
         Err(err) => {
           self.txn.refresh_primary();
+          self.note_lock_failure();
           self.state = TxnStateTag::Failed;
           return Err(lock_error(err));
         }
@@ -1033,11 +1413,12 @@ impl SqlTxn {
         Ok(val_li) => val_li,
         Err(KvError::KeyLocked(_)) => {
           self.txn.refresh_primary();
-          self.reject_force_conflict()?;
+          self.reject_force_conflict(before)?;
           return Ok(None);
         }
         Err(err) => {
           self.txn.refresh_primary();
+          self.note_lock_failure();
           self.state = TxnStateTag::Failed;
           return Err(lock_error(err));
         }
@@ -1045,7 +1426,7 @@ impl SqlTxn {
     };
     self.mark_locked(single);
     self.txn.refresh_primary();
-    self.reject_force_conflict()?;
+    self.reject_force_conflict(before)?;
     if self.isolation.is_serializable() {
       self.read_key_li.insert(key_buf);
     }
@@ -1060,6 +1441,7 @@ impl SqlTxn {
       return Err(Error::Unsupported("savepoint depth limit"));
     }
     self.depth += 1;
+    self.ensure_depth_log(self.depth);
     self.savepoint_li.push(Savepoint {
       name: LocalHipStr::from(name),
       depth: self.depth,
@@ -1078,16 +1460,45 @@ impl SqlTxn {
       }
     };
     let parent = depth.saturating_sub(1);
-    for stack in self.overlay.values_mut() {
-      for entry in stack.iter_mut() {
-        if entry.depth >= depth {
-          entry.depth = parent;
+    let top = self.depth;
+    for current in depth..=top {
+      let overlay_keys: Vec<KeyBuf> = self
+        .overlay_log
+        .get(current as usize)
+        .map(|log| log.iter().cloned().collect())
+        .unwrap_or_default();
+      for key in overlay_keys {
+        if let Some(stack) = self.overlay.get_mut(&key) {
+          for entry in stack.iter_mut() {
+            if entry.depth >= depth {
+              entry.depth = parent;
+            }
+          }
+        }
+        if let Some(parent_log) = self.overlay_log.get_mut(parent as usize) {
+          parent_log.insert(key);
         }
       }
-    }
-    for locked in self.first_locked_depth.values_mut() {
-      if *locked >= depth {
-        *locked = parent;
+      if let Some(log) = self.overlay_log.get_mut(current as usize) {
+        log.clear();
+      }
+      let lock_keys: Vec<KeyBuf> = self
+        .lock_log
+        .get(current as usize)
+        .map(|log| log.iter().cloned().collect())
+        .unwrap_or_default();
+      for key in lock_keys {
+        if let Some(locked) = self.first_locked_depth.get_mut(&key)
+          && *locked >= depth
+        {
+          *locked = parent;
+        }
+        if let Some(parent_log) = self.lock_log.get_mut(parent as usize) {
+          parent_log.insert(key);
+        }
+      }
+      if let Some(log) = self.lock_log.get_mut(current as usize) {
+        log.clear();
       }
     }
     for written_depth in self.epoch_write_li.values_mut() {
@@ -1111,9 +1522,15 @@ impl SqlTxn {
   /// Rolls back to a savepoint, releasing only locks acquired at or below it.
   ///
   /// No RPC is issued when the subtransaction acquired no new pessimistic lock,
-  /// and outer locks always survive.
+  /// and outer locks always survive. A failed blocking lock can make TiKV drop
+  /// every lock of the transaction; in that case the savepoint refuses to
+  /// restore `Active` so the caller cannot keep writing without its outer
+  /// locks.
   pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<RollbackReport> {
-    if self.flushed {
+    if self.state == TxnStateTag::Idle {
+      return Err(Error::NotActive);
+    }
+    if self.txn.txn_state().flushed {
       self.state = TxnStateTag::Failed;
       return Err(Error::Unsupported(
         "ROLLBACK TO SAVEPOINT after a pipelined flush",
@@ -1126,22 +1543,76 @@ impl SqlTxn {
         return Err(err);
       }
     };
-    let mut removed_write_n = 0;
-    let order = take(&mut self.write_order);
-    let mut kept_order = Vec::with_capacity(order.len());
-    for key in order {
-      if let Some(stack) = self.overlay.get_mut(&key) {
-        let before = stack.len();
-        stack.retain(|entry| entry.depth < depth);
-        removed_write_n += before - stack.len();
-        if stack.is_empty() {
-          self.overlay.remove(&key);
-        } else {
-          kept_order.push(key);
+    if depth < self.depth && self.outer_lock_lost {
+      self.state = TxnStateTag::Failed;
+      return Err(Error::Serialization(
+        "outer pessimistic lock was released by a failed subtransaction",
+      ));
+    }
+    let top = self.depth;
+    let mut release_li: Vec<Vec<u8>> = Vec::new();
+    for current in depth..=top {
+      if let Some(log) = self.lock_log.get(current as usize) {
+        for key in log {
+          if self
+            .first_locked_depth
+            .get(key)
+            .is_some_and(|locked| *locked >= depth)
+            && !release_li
+              .iter()
+              .any(|existing| existing.as_slice() == key.as_slice())
+          {
+            release_li.push(key.to_vec());
+          }
         }
       }
     }
-    self.write_order = kept_order;
+    // Release the TiKV locks before touching local state; a failed RPC leaves
+    // the undo log intact so the caller can retry the release.
+    if !release_li.is_empty()
+      && let Err(err) = self.txn.pessimistic_rollback(&release_li).await
+    {
+      self.state = TxnStateTag::Failed;
+      return Err(err.into());
+    }
+    let mut removed_write_n = 0;
+    for current in depth..=top {
+      let overlay_keys: Vec<KeyBuf> = self
+        .overlay_log
+        .get(current as usize)
+        .map(|log| log.iter().cloned().collect())
+        .unwrap_or_default();
+      for key in overlay_keys {
+        if let Some(stack) = self.overlay.get_mut(&key) {
+          let before = stack.len();
+          stack.retain(|entry| entry.depth < depth);
+          removed_write_n += before - stack.len();
+          if stack.is_empty() {
+            self.overlay.remove(&key);
+          }
+        }
+      }
+      if let Some(log) = self.overlay_log.get_mut(current as usize) {
+        log.clear();
+      }
+      let lock_keys: Vec<KeyBuf> = self
+        .lock_log
+        .get(current as usize)
+        .map(|log| log.iter().cloned().collect())
+        .unwrap_or_default();
+      for key in lock_keys {
+        if self
+          .first_locked_depth
+          .get(&key)
+          .is_some_and(|locked| *locked >= depth)
+        {
+          self.first_locked_depth.remove(&key);
+        }
+      }
+      if let Some(log) = self.lock_log.get_mut(current as usize) {
+        log.clear();
+      }
+    }
     let before = self.notice_li.len();
     self.notice_li.retain(|notice| notice.depth < depth);
     let removed_notice_n = before - self.notice_li.len();
@@ -1149,21 +1620,6 @@ impl SqlTxn {
     self
       .epoch_write_li
       .retain(|_, written_depth| *written_depth < depth);
-    let release_li: Vec<Vec<u8>> = self
-      .first_locked_depth
-      .iter()
-      .filter(|(_, locked)| **locked >= depth)
-      .map(|(key, _)| key.to_vec())
-      .collect();
-    for key in &release_li {
-      self.first_locked_depth.remove(&KeyBuf::from_slice(key));
-    }
-    if !release_li.is_empty()
-      && let Err(err) = self.txn.pessimistic_rollback(&release_li).await
-    {
-      self.state = TxnStateTag::Failed;
-      return Err(err.into());
-    }
     self
       .savepoint_li
       .retain(|savepoint| savepoint.depth <= depth);
@@ -1202,15 +1658,15 @@ impl SqlTxn {
         "pipelined flush requires an optimistic transaction without locks or savepoints",
       ));
     }
-    let order = take(&mut self.write_order);
     let overlay = take(&mut self.overlay);
-    for key in &order {
-      let Some(last) = overlay.get(key).and_then(|stack| stack.last()) else {
+    self.clear_log();
+    for (key, stack) in &overlay {
+      let Some(last) = stack.last() else {
         continue;
       };
       let result = match &last.value {
-        Some(value) => self.txn.put(key, value),
-        None => self.txn.delete(key),
+        Some(value) => self.txn.put(key.as_slice(), value),
+        None => self.txn.delete(key.as_slice()),
       };
       if let Err(err) = result {
         self.state = TxnStateTag::Failed;
@@ -1218,10 +1674,7 @@ impl SqlTxn {
       }
     }
     match self.txn.flush_chunk().await {
-      Ok(cnt) => {
-        self.flushed = self.txn.txn_state().flushed;
-        Ok(cnt)
-      }
+      Ok(cnt) => Ok(cnt),
       Err(err) => {
         self.state = TxnStateTag::Failed;
         Err(err.into())
@@ -1231,24 +1684,43 @@ impl SqlTxn {
 
   /// Applies the pre-DDL half of an implicit-commit policy.
   ///
-  /// PostgreSQL keeps the transaction open; MariaDB and Oracle commit the
-  /// pending work before executing the DDL statement.
-  pub async fn ddl_pre_commit(&mut self, policy: TxnDdlPolicy) -> Result<()> {
-    if policy.implicit_commit() {
-      let _ = self.commit().await?;
+  /// PostgreSQL keeps the transaction open. MariaDB and Oracle commit the
+  /// pending work before executing the DDL statement, then start a fresh
+  /// transaction so the DDL write and [`Self::ddl_post_commit`] have a live
+  /// handle. The committed outcome is returned so the caller can publish the
+  /// buffered notifications and billing delta.
+  pub async fn ddl_pre_commit(&mut self, policy: TxnDdlPolicy) -> Result<Option<TxnOutcome>> {
+    if !policy.implicit_commit() {
+      return Ok(None);
     }
-    Ok(())
+    match self.state {
+      TxnStateTag::Failed => return Err(Error::InFailedTransaction),
+      TxnStateTag::Idle => {
+        self.restart().await?;
+        return Ok(None);
+      }
+      TxnStateTag::Active => {}
+    }
+    let outcome = self.commit().await?;
+    self.restart().await?;
+    Ok(Some(outcome))
   }
 
   /// Applies the post-DDL half of an implicit-commit policy.
   ///
   /// The DDL statement has already written its catalog changes, so a second
-  /// commit publishes them immediately instead of waiting for the session.
-  pub async fn ddl_post_commit(&mut self, policy: TxnDdlPolicy) -> Result<()> {
-    if policy.implicit_commit() {
-      let _ = self.commit().await?;
+  /// commit publishes them immediately instead of waiting for the session. An
+  /// idle transaction is a no-op. The committed outcome is returned so the
+  /// caller can publish its notifications and billing delta.
+  pub async fn ddl_post_commit(&mut self, policy: TxnDdlPolicy) -> Result<Option<TxnOutcome>> {
+    if !policy.implicit_commit() {
+      return Ok(None);
     }
-    Ok(())
+    match self.state {
+      TxnStateTag::Failed => Err(Error::InFailedTransaction),
+      TxnStateTag::Idle => Ok(None),
+      TxnStateTag::Active => self.commit().await.map(Some),
+    }
   }
 
   /// Commits the transaction, validating the serializable read set first.
@@ -1260,14 +1732,28 @@ impl SqlTxn {
     }
     self.guard()?;
     let start_ts = self.start_ts();
+    let has_read_set = !self.read_key_li.is_empty() || !self.epoch_read_li.is_empty();
     if self.isolation.is_serializable()
+      && has_read_set
       && let Err(err) = self.validate_ssi(start_ts).await
     {
       self.state = TxnStateTag::Failed;
       return Err(err);
     }
     let written_li: HashSet<KeyBuf> = if self.isolation.is_serializable() {
-      self.overlay.keys().cloned().collect()
+      self
+        .overlay
+        .keys()
+        .cloned()
+        .chain(
+          self
+            .txn
+            .txn_state()
+            .flushed_key_li
+            .iter()
+            .map(|key| KeyBuf::from_slice(key)),
+        )
+        .collect()
     } else {
       HashSet::new()
     };
@@ -1279,42 +1765,26 @@ impl SqlTxn {
       }
     };
     let has_flushed = self.txn.txn_state().flushed;
-    // Serializable transactions that read keys still need SSI read-lock
-    // prewrite/commit validation against concurrent writers on TiKV.
-    let ssi_read_only = self.isolation.is_serializable() && !self.read_key_li.is_empty();
+    let ssi_read_only = self.isolation.is_serializable()
+      && write_n == 0
+      && !has_flushed
+      && (!self.read_key_li.is_empty() || !self.epoch_read_li.is_empty());
     if write_n == 0 && !has_flushed && !ssi_read_only {
-      let notice_li = take(&mut self.notice_li);
-      let usage = self.usage.commit();
-      self.clear_local();
-      if let Err(err) = self.txn.rollback().await {
-        self.state = TxnStateTag::Failed;
-        return Err(err.into());
-      }
-      self.state = TxnStateTag::Idle;
-      return Ok(TxnOutcome {
-        commit_ts: start_ts,
-        notice_li,
-        usage,
-      });
+      return self.finish_read_only(start_ts).await;
+    }
+    // A read-only serializable transaction has no writes to protect; the
+    // validated read set is enough.
+    if ssi_read_only {
+      return self.finish_read_only(start_ts).await;
     }
     if self.isolation.is_serializable() {
       if let Err(err) = self.stage_ssi_write().await {
         self.state = TxnStateTag::Failed;
         return Err(err);
       }
-      // A key this transaction also writes already carries a `Put`; adding a
-      // `Lock` mutation for it would make the prewrite key list ambiguous.
-      let read_li: Vec<KeyBuf> = self
-        .read_key_li
-        .iter()
-        .filter(|key| !written_li.contains(*key))
-        .cloned()
-        .collect();
-      for key in read_li {
-        if let Err(err) = self.txn.lock_key(&key) {
-          self.state = TxnStateTag::Failed;
-          return Err(err.into());
-        }
+      if let Err(err) = self.lock_read_set(&written_li) {
+        self.state = TxnStateTag::Failed;
+        return Err(err);
       }
     }
     match self.txn.commit().await {
@@ -1336,6 +1806,23 @@ impl SqlTxn {
     }
   }
 
+  /// Finishes a transaction that wrote nothing.
+  async fn finish_read_only(&mut self, start_ts: u64) -> Result<TxnOutcome> {
+    if let Err(err) = self.txn.rollback().await {
+      self.state = TxnStateTag::Failed;
+      return Err(err.into());
+    }
+    let notice_li = take(&mut self.notice_li);
+    let usage = self.usage.commit();
+    self.clear_local();
+    self.state = TxnStateTag::Idle;
+    Ok(TxnOutcome {
+      commit_ts: start_ts,
+      notice_li,
+      usage,
+    })
+  }
+
   /// Rolls the transaction back and releases every held lock immediately.
   pub async fn rollback(&mut self) -> Result<()> {
     let result = self.txn.rollback().await;
@@ -1347,17 +1834,66 @@ impl SqlTxn {
   /// Pushes one write onto the current depth.
   fn push_overlay(&mut self, key: &[u8], value: Option<Vec<u8>>) {
     let buf = KeyBuf::from_slice(key);
-    let entry = OverlayEntry {
-      depth: self.depth,
-      value,
-    };
+    self.log_overlay(&buf);
+    let depth = self.depth;
     match self.overlay.get_mut(&buf) {
-      Some(stack) => stack.push(entry),
+      Some(stack) => {
+        if let Some(last) = stack.last_mut()
+          && last.depth == depth
+        {
+          last.value = value;
+        } else {
+          stack.push(OverlayEntry { depth, value });
+        }
+      }
       None => {
-        self.write_order.push(buf.clone());
-        self.overlay.insert(buf, vec![entry]);
+        self
+          .overlay
+          .insert(buf, vec![OverlayEntry { depth, value }]);
       }
     }
+  }
+
+  /// Records `key` in the undo log of the current depth.
+  fn log_overlay(&mut self, key: &KeyBuf) {
+    self.ensure_depth_log(self.depth);
+    if let Some(log) = self.overlay_log.get_mut(self.depth as usize) {
+      log.insert(key.clone());
+    }
+  }
+
+  /// Grows the per-depth undo logs so `depth` exists.
+  fn ensure_depth_log(&mut self, depth: u16) {
+    let need = usize::from(depth).saturating_add(1);
+    while self.overlay_log.len() < need {
+      self.overlay_log.push(HashSet::new());
+    }
+    while self.lock_log.len() < need {
+      self.lock_log.push(HashSet::new());
+    }
+  }
+
+  /// Drops every undo-log entry.
+  fn clear_log(&mut self) {
+    self.overlay_log.clear();
+    self.overlay_log.push(HashSet::new());
+    self.lock_log.clear();
+    self.lock_log.push(HashSet::new());
+  }
+
+  /// Restarts a fresh transaction after an implicit commit.
+  async fn restart(&mut self) -> Result<()> {
+    let start_ts = self.snapshot_ts.unwrap_or(0);
+    let handle = self
+      .probe
+      .begin(&self.keyspace, self.kv_cfg, self.budget, start_ts)
+      .await?;
+    self.txn = handle;
+    self.state = TxnStateTag::Active;
+    self.stmt_ts = None;
+    self.depth = 0;
+    self.clear_local();
+    Ok(())
   }
 
   /// Rejects statements once the transaction failed or a deadline expired.
@@ -1366,6 +1902,9 @@ impl SqlTxn {
       TxnStateTag::Failed => return Err(Error::InFailedTransaction),
       TxnStateTag::Idle => return Err(Error::NotActive),
       TxnStateTag::Active => {}
+    }
+    if self.idle_deadline.is_none() && self.budget.effective_deadline().is_none() {
+      return Ok(());
     }
     let now = Instant::now();
     if self.idle_deadline.is_some_and(|deadline| deadline <= now) {
@@ -1390,19 +1929,34 @@ impl SqlTxn {
   /// Records the shallowest depth of every newly acquired lock.
   fn mark_locked(&mut self, key_li: &[Vec<u8>]) {
     let depth = self.depth;
+    self.ensure_depth_log(depth);
     for key in key_li {
       self
         .first_locked_depth
         .entry(KeyBuf::from_slice(key))
         .or_insert(depth);
+      if let Some(log) = self.lock_log.get_mut(depth as usize) {
+        log.insert(KeyBuf::from_slice(key));
+      }
     }
   }
 
-  /// Aborts when a force-lock observed a commit newer than the snapshot.
-  fn reject_force_conflict(&mut self) -> Result<()> {
-    if self.isolation.rejects_write_conflict()
-      && self.txn.txn_state().for_update_ts > self.txn.start_ts()
-    {
+  /// Marks outer locks lost when a failed lock released the whole transaction.
+  fn note_lock_failure(&mut self) {
+    if self.depth == 0 {
+      return;
+    }
+    for (key, locked) in &self.first_locked_depth {
+      if *locked < self.depth && !self.txn.txn_state().has_lock(key.as_slice()) {
+        self.outer_lock_lost = true;
+        return;
+      }
+    }
+  }
+
+  /// Aborts when a force-lock observed a commit newer than the attempt start.
+  fn reject_force_conflict(&mut self, before: u64) -> Result<()> {
+    if self.isolation.rejects_write_conflict() && self.txn.txn_state().for_update_ts > before {
       self.state = TxnStateTag::Failed;
       return Err(Error::Serialization(
         "pessimistic lock observed a newer commit",
@@ -1424,36 +1978,62 @@ impl SqlTxn {
 
   /// Moves the overlay into the TiKV write buffer.
   fn stage_overlay(&mut self) -> Result<usize> {
-    let order = take(&mut self.write_order);
     let overlay = take(&mut self.overlay);
+    self.clear_log();
     let mut cnt = 0;
-    for key in order {
-      let Some(last) = overlay.get(&key).and_then(|stack| stack.last()) else {
+    for (key, stack) in &overlay {
+      let Some(last) = stack.last() else {
         continue;
       };
       match &last.value {
-        Some(value) => self.txn.put(&key, value)?,
-        None => self.txn.delete(&key)?,
+        Some(value) => self.txn.put(key.as_slice(), value)?,
+        None => self.txn.delete(key.as_slice())?,
       }
       cnt += 1;
     }
     Ok(cnt)
   }
 
+  /// Buffers `Op::Lock` for every read-set key the transaction did not write.
+  fn lock_read_set(&mut self, written_li: &HashSet<KeyBuf>) -> Result<()> {
+    let mut read_li: Vec<KeyBuf> = self
+      .read_key_li
+      .iter()
+      .chain(self.epoch_read_li.keys())
+      .filter(|key| !written_li.contains(*key) && !self.epoch_write_li.contains_key(*key))
+      .cloned()
+      .collect();
+    read_li.sort();
+    read_li.dedup();
+    for key in read_li {
+      self.txn.lock_key(key.as_slice())?;
+    }
+    Ok(())
+  }
+
   /// Validates the predicate epochs and the point-read set against fresh data.
   async fn validate_ssi(&self, start_ts: u64) -> Result<()> {
-    let now_ts = self.probe.tso().await?.max(start_ts.saturating_add(1));
+    let now_ts = self.probe.tso().await?.max(start_ts);
     for (key, epoch) in &self.epoch_read_li {
       let raw = self
         .probe
-        .get(&self.keyspace, key, now_ts, self.budget)
+        .get(
+          &self.keyspace,
+          key.as_slice(),
+          now_ts,
+          ReadMode::Leader,
+          self.budget,
+        )
         .await?;
-      if decode_epoch(raw.as_deref()) != *epoch {
+      if decode_epoch(raw.as_deref())? != *epoch {
         return Err(Error::Serialization("predicate epoch advanced"));
       }
     }
     for key in &self.read_key_li {
-      if self.probe.conflict(&self.keyspace, key, start_ts) {
+      if self
+        .probe
+        .conflict(&self.keyspace, key.as_slice(), start_ts)
+      {
         return Err(Error::Serialization("point read set changed"));
       }
     }
@@ -1461,16 +2041,28 @@ impl SqlTxn {
   }
 
   /// Bumps every epoch row a serializable writer touched.
+  ///
+  /// The PD timestamp is used as returned; the epoch write is an ordinary
+  /// transactional put, so the commit's own `start_ts` provides isolation.
   async fn stage_ssi_write(&mut self) -> Result<()> {
+    if self.epoch_write_li.is_empty() {
+      return Ok(());
+    }
     let key_li: Vec<KeyBuf> = self.epoch_write_li.keys().cloned().collect();
-    let now_ts = self.probe.tso().await?.saturating_add(1);
+    let now_ts = self.probe.tso().await?;
     for key in key_li {
       let raw = self
         .probe
-        .get(&self.keyspace, &key, now_ts, self.budget)
+        .get(
+          &self.keyspace,
+          key.as_slice(),
+          now_ts,
+          ReadMode::Leader,
+          self.budget,
+        )
         .await?;
-      let next = decode_epoch(raw.as_deref()).saturating_add(1);
-      self.txn.put(&key, &next.to_be_bytes())?;
+      let next = decode_epoch(raw.as_deref())?.saturating_add(1);
+      self.txn.put(key.as_slice(), &next.to_be_bytes())?;
     }
     Ok(())
   }
@@ -1478,7 +2070,6 @@ impl SqlTxn {
   /// Drops every local savepoint and read-set artefact.
   fn clear_local(&mut self) {
     self.overlay.clear();
-    self.write_order.clear();
     self.first_locked_depth.clear();
     self.notice_li.clear();
     self.read_key_li.clear();
@@ -1486,8 +2077,38 @@ impl SqlTxn {
     self.epoch_write_li.clear();
     self.savepoint_li.clear();
     self.usage.rollback();
+    self.clear_log();
     self.depth = 0;
+    self.outer_lock_lost = false;
+    self.stmt_ts = None;
   }
+}
+
+/// Inclusive/exclusive scan capacity.
+#[inline]
+fn scan_cap(limit: u32) -> usize {
+  if limit == 0 {
+    u32::MAX as usize
+  } else {
+    limit as usize
+  }
+}
+
+/// Forward/reverse page size.
+#[inline]
+fn scan_page(cap: usize) -> u32 {
+  cap.min(SCAN_PAGE_MAX as usize).max(1) as u32
+}
+
+/// Appends one visible pair while the result still has room.
+fn push_pair(out: &mut PairLi, cap: usize, key: &[u8], value: Option<&[u8]>) -> bool {
+  if out.len() >= cap {
+    return false;
+  }
+  if let Some(value) = value {
+    out.push((key.to_vec(), value.to_vec()));
+  }
+  true
 }
 
 /// Restores the base transaction budget even if an awaited lock wait is cancelled.
