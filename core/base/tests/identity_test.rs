@@ -11,7 +11,7 @@ fn node_id_rejects_zero_and_keeps_nonzero() {
 #[test]
 fn generated_owner_identifier_is_nonzero_and_well_sized() {
   let owner = LeaseOwnerId::generate();
-  assert_ne!(owner, LeaseOwnerId::ZERO);
+  assert_ne!(owner, LeaseOwnerId::new([0; 16]));
   assert_eq!(owner.as_bytes().len(), 16);
   assert_eq!(owner.get().len(), 16);
   // Hex formatting is 32 lowercase characters.

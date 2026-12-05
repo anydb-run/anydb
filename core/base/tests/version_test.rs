@@ -1,17 +1,16 @@
-use anydb_base::Tso;
+use anydb_base::{TSO_LOGICAL_BITS, Tso};
 
 /// Bitmask extracting the 18-bit logical counter.
-const TSO_LOGICAL_MASK: u64 = (1_u64 << 18) - 1;
+const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BITS) - 1;
 
 #[test]
-fn tso_composes_and_extracts_component() {
+fn tso_composes_and_orders() {
   assert_eq!(Tso::ZERO.get(), 0);
 
   let physical_ms = 1_760_000_000_123_u64;
   let logical = 42_u64;
   let tso = Tso::compose(physical_ms, logical).unwrap();
-  assert_eq!(tso.physical_ms(), physical_ms);
-  assert_eq!(tso.logical(), logical);
+  assert_eq!(tso.get(), (physical_ms << TSO_LOGICAL_BITS) | logical);
 
   let encoded = tso.to_be_bytes();
   let decoded = Tso::from_be_bytes(&encoded).unwrap();

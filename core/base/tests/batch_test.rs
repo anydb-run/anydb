@@ -51,8 +51,8 @@ fn rejected_row_leaves_every_column_unchanged() {
   let mut chunk = BatchChunk::new(&[SqlType::Int4, SqlType::Int8]).unwrap();
   assert!(chunk.push_row(&[Datum::Int4(1), Datum::Text("x")]).is_err());
   assert_eq!(chunk.row_len(), 0);
-  assert_eq!(chunk.column(0).unwrap().row_len(), 0);
-  assert_eq!(chunk.column(1).unwrap().row_len(), 0);
+  assert!(chunk.column(0).unwrap().as_slice().is_empty());
+  assert!(chunk.column(1).unwrap().as_slice().is_empty());
 }
 
 #[test]

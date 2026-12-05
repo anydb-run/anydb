@@ -91,7 +91,7 @@ impl fmt::Display for SqlInterval {
 /// Uses Howard Hinnant's civil-from-days algorithm, valid for every `i32` day
 /// count.
 #[inline]
-pub const fn civil_from_day(epoch_day: i32) -> (i64, u32, u32) {
+const fn civil_from_day(epoch_day: i32) -> (i64, u32, u32) {
   let shifted = epoch_day as i64 + 719_468;
   let era = if shifted >= 0 {
     shifted
