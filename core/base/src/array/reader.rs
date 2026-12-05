@@ -99,6 +99,12 @@ impl<'a> SqlArrayRef<'a> {
       if elem_width != 0 {
         return None;
       }
+      // The varlen layout is only valid for a known non-fixed element type;
+      // an arbitrary type id must not degrade into `Unknown` or `Bytea`.
+      let ty = SqlType::from_type_id(elem_type_id)?;
+      if fixed_elem_width(ty).is_some() {
+        return None;
+      }
       let offset_byte_len = elem_cnt.checked_add(1)?.checked_mul(4)?;
       let blob_start = cursor.checked_add(offset_byte_len)?;
       if raw.len() < blob_start {
@@ -141,7 +147,7 @@ impl<'a> SqlArrayRef<'a> {
 
   /// Engine-neutral element type tag.
   #[inline]
-  pub fn elem_type_id(&self) -> u32 {
+  fn elem_type_id(&self) -> u32 {
     u32::from_le_bytes([self.0[4], self.0[5], self.0[6], self.0[7]])
   }
 

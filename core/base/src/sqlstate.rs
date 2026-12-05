@@ -57,7 +57,7 @@ pub const SQLSTATE_IO_ERROR: &str = "58030";
 /// `data_exception`.
 pub const SQLSTATE_DATA_EXCEPTION: &str = "22000";
 /// `invalid_authorization_specification`.
-pub const SQLSTATE_INVALID_AUTHORIZATION: &str = "28000";
+pub(crate) const SQLSTATE_INVALID_AUTHORIZATION: &str = "28000";
 /// `internal_error`.
 pub const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
 /// `undefined_object`.
