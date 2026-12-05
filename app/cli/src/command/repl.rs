@@ -93,17 +93,15 @@ async fn verify(
     pk_li: &pk_li,
     chunk: number(matches, "chunk")?.unwrap_or(DEFAULT_CHUNK).max(1),
   };
-
+  // Validate the target flags before either connection is opened.
+  let target_cfg = target_cfg(matches, cfg, target)?;
   let mut source = connect(cfg, target).await?;
-  let result = match target_cfg(matches, cfg, target) {
-    Ok(target_cfg) => match PgClient::connect(&target_cfg).await {
-      Ok(mut replica) => {
-        let result = compare_pair(&mut source, &mut replica, &ctx, cfg, out).await;
-        replica.close().await;
-        result
-      }
-      Err(error) => Err(error),
-    },
+  let result = match PgClient::connect(&target_cfg).await {
+    Ok(mut replica) => {
+      let result = compare_pair(&mut source, &mut replica, &ctx, cfg, out).await;
+      replica.close().await;
+      result
+    }
     Err(error) => Err(error),
   };
   source.close().await;
@@ -130,7 +128,7 @@ async fn compare_pair(
   let mut row_li = Vec::with_capacity(ctx.table_li.len());
   let mut failed = false;
   for table in ctx.table_li {
-    let outcome = compare(source, replica, table, ctx.pk_li, ctx.chunk).await?;
+    let outcome = compare_table(source, replica, table, ctx.pk_li, ctx.chunk).await?;
     if !outcome.same {
       failed = true;
     }
@@ -159,12 +157,33 @@ async fn compare_pair(
   );
   write_set(out, cfg.format, &set)?;
   if failed {
-    Err(Error::Invalid(String::from(
+    Err(Error::SyncMismatch(String::from(
       "at least one table differs between source and target",
     )))
   } else {
     Ok(())
   }
+}
+
+/// Opens one read-only repeatable-read snapshot on both sides, compares the
+/// table and always rolls back so all pages share one TiKV MVCC snapshot.
+async fn compare_table(
+  source: &mut PgClient,
+  target: &mut PgClient,
+  table: &str,
+  pk_li: &[String],
+  chunk: u64,
+) -> Result<Outcome> {
+  const BEGIN: &str = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
+  source.execute(BEGIN).await?;
+  if let Err(error) = target.execute(BEGIN).await {
+    let _ = source.execute("ROLLBACK").await;
+    return Err(error);
+  }
+  let outcome = compare(source, target, table, pk_li, chunk).await;
+  let _ = source.execute("ROLLBACK").await;
+  let _ = target.execute("ROLLBACK").await;
+  outcome
 }
 
 fn target_cfg(matches: &ArgMatches, cfg: &GlobalCfg, target: &Target) -> Result<ClientCfg> {
@@ -255,7 +274,7 @@ async fn compare(
     source_cursor = source_page.last_pk_li;
     target_cursor = target_page.last_pk_li;
     if source_cursor.is_none() || target_cursor.is_none() {
-      return Err(Error::Invalid(String::from(
+      return Err(Error::SyncMismatch(String::from(
         "keyset cursor is missing despite a full page",
       )));
     }
@@ -268,7 +287,8 @@ async fn compare(
   })
 }
 
-fn page_sql(
+/// Builds one keyset page statement.
+pub fn page_sql(
   table: &str,
   pk_li: &[String],
   chunk: u64,
@@ -316,28 +336,4 @@ fn split_li(value_li: Vec<String>) -> Vec<String> {
     }
   }
   out
-}
-
-#[cfg(test)]
-mod test {
-  use super::page_sql;
-
-  #[test]
-  fn first_page_has_no_predicate() {
-    let pk_li = [String::from("id")];
-    assert_eq!(
-      page_sql("public.orders", &pk_li, 100, None),
-      "SELECT * FROM \"public\".\"orders\" ORDER BY \"id\" LIMIT 100"
-    );
-  }
-
-  #[test]
-  fn cursor_uses_a_keyset_tuple() {
-    let pk_li = [String::from("a"), String::from("b")];
-    let cursor = [Some(String::from("1")), Some(String::from("x'y"))];
-    assert_eq!(
-      page_sql("t", &pk_li, 10, Some(&cursor)),
-      "SELECT * FROM \"t\" WHERE (\"a\", \"b\") > ('1', 'x''y') ORDER BY \"a\", \"b\" LIMIT 10"
-    );
-  }
 }

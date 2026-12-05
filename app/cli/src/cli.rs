@@ -276,11 +276,6 @@ fn tenant_cmd() -> Command {
         .arg(cascade_arg()),
     )
     .subcommand(
-      Command::new("use")
-        .about("Select a tenant for the session")
-        .arg(name_arg()),
-    )
-    .subcommand(
       Command::new("set-timeout")
         .about("Update tenant timeout caps")
         .arg(name_arg())

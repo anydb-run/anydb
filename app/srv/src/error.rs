@@ -15,18 +15,24 @@ pub enum Error {
   /// Standard I/O failure.
   #[error(transparent)]
   Io(#[from] io::Error),
+  /// hio transport I/O failure.
+  #[error(transparent)]
+  Hio(#[from] hio::IoError),
   /// NestedText configuration failure.
   #[error(transparent)]
   Config(#[from] NtError),
   /// Embedded engine failure.
   #[error(transparent)]
   Engine(#[from] anydb::Error),
+  /// Protocol-independent network failure.
+  #[error(transparent)]
+  Net(#[from] anydb_net::Error),
   /// PostgreSQL network failure.
   #[cfg(feature = "pg")]
   #[error(transparent)]
-  Net(#[from] anydb_pg_net::Error),
+  PgNet(#[from] anydb_pg_net::Error),
   /// Session server failure.
-  #[error("postgres server: {0}")]
+  #[error("server: {0}")]
   Server(String),
   /// Invalid command-line or configuration combination.
   #[error("invalid configuration: {0}")]

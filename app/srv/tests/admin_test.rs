@@ -156,6 +156,16 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
 }
 
 #[test]
+fn query_colons_and_absolute_targets_do_not_reroute() {
+  let usage = route_with_usage("/v1/usage?cb=http://x/metrics", &snapshot(), true, None);
+  assert_eq!(usage.status, 200);
+  assert_eq!(usage.body, "{\"hourly\":[],\"daily\":[]}");
+  let metrics = route("/metrics?host=127.0.0.1:9187", &snapshot());
+  assert_eq!(metrics.status, 200);
+  assert!(metrics.body.contains("anydb_up 1"));
+}
+
+#[test]
 fn response_encoding_sets_length_and_closes() {
   let encoded = route("/healthz", &snapshot()).encode();
   let text = String::from_utf8(encoded).expect("utf-8 response");

@@ -149,6 +149,14 @@ pub(crate) fn flag(matches: &ArgMatches, id: &str) -> bool {
   matches.get_flag(id)
 }
 
+/// Builds the shared `WHERE tenant_id = ...` filter used by billing and usage.
+pub(crate) fn tenant_filter(matches: &ArgMatches) -> Result<String> {
+  match number(matches, "tenant-id")? {
+    Some(value) => Ok(format!(" WHERE tenant_id = {value}")),
+    None => Ok(String::new()),
+  }
+}
+
 /// Reads and validates one subcommand name.
 pub(crate) fn subcommand(matches: &ArgMatches) -> Result<(&str, &ArgMatches)> {
   matches

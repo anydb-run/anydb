@@ -3,7 +3,7 @@
 use std::{env, fs, path::PathBuf, process};
 
 use anydb_cli::{
-  cfg::{CliFileCfg, OutputFormat, SslMode, Target, split_user_tenant},
+  cfg::{CliFileCfg, OutputFormat, SslMode, Target, parse_duration_ms, split_user_tenant},
   cli::{build_cfg, configure_cmd, load_file_cfg},
 };
 use clap_args::clap::{ArgMatches, Command};
@@ -177,4 +177,37 @@ fn invalid_sslmode_is_rejected() {
     "shell",
   ]);
   assert!(result.is_err());
+}
+
+#[test]
+fn splits_compound_login_names_with_edge_cases() {
+  assert_eq!(
+    split_user_tenant("alice@acme"),
+    (String::from("alice"), Some(String::from("acme")))
+  );
+  assert_eq!(split_user_tenant("alice"), (String::from("alice"), None));
+  assert_eq!(split_user_tenant("@acme"), (String::from("@acme"), None));
+}
+
+#[test]
+fn parses_duration_suffixes() {
+  assert_eq!(parse_duration_ms("5000").unwrap(), 5_000);
+  assert_eq!(parse_duration_ms("500ms").unwrap(), 500);
+  assert_eq!(parse_duration_ms("1.5s").unwrap(), 1_500);
+  assert_eq!(parse_duration_ms("2m").unwrap(), 120_000);
+  assert!(parse_duration_ms("2w").is_err());
+}
+
+#[test]
+fn rejects_duration_overflow() {
+  assert!(parse_duration_ms("99999999999999999999ms").is_err());
+  assert!(parse_duration_ms("1e308").is_err());
+  assert!(parse_duration_ms(&format!("{}d", u64::MAX)).is_err());
+}
+
+#[test]
+fn tls_modes_classify_requirements() {
+  assert!(SslMode::Require.requires_tls());
+  assert!(SslMode::VerifyFull.verifies_certificate());
+  assert!(!SslMode::Prefer.requires_tls());
 }

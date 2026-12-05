@@ -5,12 +5,8 @@
 //! cancel inbox of its own and a per-worker session opener, so a connection
 //! stays on the core that accepted it.
 
-use core::{
-  cell::{Cell, RefCell},
-  pin::pin,
-  time::Duration,
-};
-use std::{env::var, path::PathBuf, rc::Rc};
+use core::{cell::RefCell, pin::pin, time::Duration};
+use std::{env::var, net::SocketAddr, path::PathBuf, rc::Rc};
 
 use anydb::{
   AnyDbInstance, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, EngineCtx,
@@ -19,10 +15,12 @@ use anydb::{
   },
   run_slot_coordinator_until, slot_coordinator_channel,
 };
-use anydb_base::UsageSlice;
+use anydb_base::{EngineKind, UsageSlice};
 use anydb_catalog::CatalogInvalidation;
 use anydb_engine_spi::SessionIdentity;
-use anydb_net::{CancelHub, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
+use anydb_net::{
+  CancelHub, CancelPort, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource,
+};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::{PgResult, ServerSecret};
 use anydb_pg_repl::{PgReplService, ReplConfig};
@@ -31,7 +29,7 @@ use anydb_plugin_spi::PluginSet;
 use anydb_usage::UsageRollup;
 use hio::{
   Either,
-  chan::{MAsyncRx, mpmc},
+  chan::{MAsyncRx, MAsyncTx, mpmc, oneshot},
   net::current_net_core,
   select, spawn_local,
   sync::Mutex as AsyncMutex,
@@ -47,9 +45,16 @@ use crate::{
 
 /// Period between per-core admin stat publications in topology mode.
 const CORE_STAT_INTERVAL: Duration = Duration::from_millis(50);
-
 /// Extra wait granted beyond `shutdown_grace_ms` for the inner drain to finish.
 const DRAIN_HEADROOM_MS: u64 = 2_000;
+/// Interval between in-memory usage bucket prunes.
+const USAGE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+/// Milliseconds in one hour.
+const HOUR_MS: u64 = 3_600_000;
+/// Milliseconds in one day.
+const DAY_MS: u64 = 86_400_000;
+/// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
+const POSTGRES_ALPN: &[u8] = b"postgresql";
 
 async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
   let Some(tenant_id) = engine.dir.borrow().tenant(DEFAULT_TENANT) else {
@@ -99,7 +104,6 @@ impl SessionOpenSpi for TikvOpener {
   type Repl = PgReplService<EmbedReplBackend>;
 
   async fn open_session(&mut self, auth: &SessionIdentity) -> PgResult<Self::Session> {
-    self.engine.metric.mark_busy();
     Ok(EmbedSqlSession::new(Rc::clone(&self.engine), auth.clone()))
   }
 
@@ -113,6 +117,106 @@ impl SessionOpenSpi for TikvOpener {
   }
 }
 
+/// Cancel port layout of one SQL worker core.
+#[derive(Clone)]
+struct WorkerCancel {
+  /// Plaintext listener inbox.
+  plain: Option<CancelCfg>,
+  /// Dedicated TLS listener inbox.
+  tls: Option<CancelCfg>,
+  /// Local socket inbox.
+  uds: Option<CancelCfg>,
+  /// Shared router installed on every listener of this core.
+  hub: Option<CancelHub>,
+}
+
+/// Number of dedicated cancel inboxes one worker core needs.
+fn worker_server_cnt(pg_enabled: bool, tls_enabled: bool, uds_enabled: bool) -> usize {
+  if pg_enabled {
+    1 + usize::from(tls_enabled) + usize::from(uds_enabled)
+  } else {
+    0
+  }
+}
+
+/// Cancel-inbox layout of the whole topology.
+#[derive(Clone)]
+struct CancelPlan {
+  /// Shared router installed on every PostgreSQL listener.
+  hub: CancelHub,
+  /// One inbox per listener instance.
+  port_li: Vec<CancelPort>,
+  /// Configured worker core count.
+  worker_cnt: usize,
+  /// Whether PostgreSQL listeners are enabled.
+  pg_enabled: bool,
+  /// Whether a dedicated TLS listener exists.
+  tls_enabled: bool,
+  /// Whether the first worker owns a local socket.
+  uds_enabled: bool,
+}
+
+impl CancelPlan {
+  /// Assigns non-overlapping cancel inboxes to one worker's listeners.
+  fn for_worker(&self, local: usize) -> WorkerCancel {
+    if !self.pg_enabled {
+      return WorkerCancel {
+        plain: None,
+        tls: None,
+        uds: None,
+        hub: None,
+      };
+    }
+    let plain = self.port_li.get(local).cloned().map(|port| CancelCfg {
+      hub: self.hub.clone(),
+      port,
+      core: local,
+    });
+    let tls = self
+      .tls_enabled
+      .then(|| self.port_li.get(self.worker_cnt + local).cloned())
+      .flatten()
+      .map(|port| CancelCfg {
+        hub: self.hub.clone(),
+        port,
+        core: self.worker_cnt + local,
+      });
+    let uds_index = self.worker_cnt * (1 + usize::from(self.tls_enabled));
+    let uds = self
+      .uds_enabled
+      .then(|| self.port_li.get(uds_index).cloned())
+      .flatten()
+      .map(|port| CancelCfg {
+        hub: self.hub.clone(),
+        port,
+        core: uds_index,
+      });
+    WorkerCancel {
+      plain,
+      tls,
+      uds,
+      hub: Some(self.hub.clone()),
+    }
+  }
+}
+
+/// Everything one SQL worker core needs to bind and serve.
+struct WorkerCtx {
+  cfg: DaemonCfg,
+  engine: Rc<EngineCtx>,
+  auth: EmbedAuthLookup,
+  net_cfg: Option<NetCfg>,
+  tls_cfg: Option<(NetCfg, ServerCfg)>,
+  cancel: WorkerCancel,
+  stop: Shutdown,
+  /// Per-core connection counters shared with the admin endpoint.
+  stat_li: Rc<RefCell<Vec<ServerStat>>>,
+  /// Cross-core invalidation feed of this worker.
+  inv: Option<InvalidationRx>,
+  /// First worker core owns the local socket and the admin endpoint.
+  is_first: bool,
+}
+
 /// Boots the `N + 1` topology applying `plugin_set` and shuts down when `stop_rx` closes or a signal hits.
 ///
 /// Core zero owns the Infra/CDC/GC loop through
@@ -122,16 +226,41 @@ impl SessionOpenSpi for TikvOpener {
 /// # Errors
 ///
 /// Returns a topology, listener, server or admin failure.
-pub(crate) fn topology_until_with_plugins(
+pub(crate) fn topology_until_with_plugin_set(
   cfg: DaemonCfg,
   plugin_set: &PluginSet,
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
-  // The cancel hub only addresses SQL worker cores; the Infra core zero owns no
-  // listener and must not consume a cancel port.
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
-  let admin_addr = cfg.admin_listen;
-  let (hub, port_li) = CancelHub::new(worker_cnt);
+  let pg_enabled = cfg
+    .engine_cfg(EngineKind::Pg)
+    .is_some_and(|cfg| cfg.enabled);
+  let tls_enabled = pg_enabled
+    && cfg
+      .engine_cfg(EngineKind::Pg)
+      .and_then(|cfg| cfg.tls_listen)
+      .is_some();
+  let uds_enabled = pg_enabled && cfg.uds_path().is_some();
+  let server_cnt = (worker_cnt * worker_server_cnt(pg_enabled, tls_enabled, uds_enabled)).max(1);
+  let (hub, port_li) = CancelHub::new(server_cnt);
+  let plan = CancelPlan {
+    hub,
+    port_li,
+    worker_cnt,
+    pg_enabled,
+    tls_enabled,
+    uds_enabled,
+  };
+  // One stop bus per worker: a failure on any core wakes every sibling without
+  // registering a signal watch on each of them.
+  let mut stop_tx_li = Vec::with_capacity(worker_cnt);
+  let mut stop_rx_li = Vec::with_capacity(worker_cnt);
+  for _ in 0..worker_cnt {
+    let (tx, rx) = mpmc::bounded_async::<()>(1);
+    stop_tx_li.push(tx);
+    stop_rx_li.push(rx);
+  }
+  let stop_tx_share = stop_tx_li.clone();
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(64);
   let (stat_tx, stat_rx) =
     mpmc::bounded_async::<CoreStatReport>(worker_cnt.saturating_mul(16).max(16));
@@ -147,150 +276,143 @@ pub(crate) fn topology_until_with_plugins(
     Some(usage_tx),
     move |idx, engine, inv| {
       let worker_cfg = cfg.clone();
-      let hub = hub.clone();
-      let port_opt = idx.checked_sub(1).and_then(|pos| port_li.get(pos)).cloned();
+      let plan = plan.clone();
       let src_tx = src_tx.clone();
       let stat_tx = stat_tx.clone();
       let stat_rx = stat_rx.clone();
       let slot_tx = slot_tx.clone();
       let slot_rx = slot_rx.clone();
       let usage_rx = usage_rx.clone();
-      let worker_stop_rx = stop_rx.clone();
+      let external_rx = stop_rx.clone();
+      let my_stop_rx = stop_rx_li.get(idx.saturating_sub(1)).cloned();
+      let stop_tx_li = stop_tx_share.clone();
       async move {
-        let usage_rollup = Rc::new(RefCell::new(UsageRollup::new()));
-        let Some(port) = port_opt else {
-          return Err(format!("invalid SQL worker core index {idx}"));
-        };
-        engine.set_invalidation_tx(src_tx);
-        if worker_cfg.engine.is_mock() {
-          let (tenant, _, role) = engine
-            .seed(
-              DEFAULT_TENANT,
-              DEFAULT_DATABASE,
-              DEFAULT_ROLE,
-              worker_cfg.engine.default_tenant_timeout,
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-          // SQLancer's Postgres provider always enters through `/test` before
-          // creating its per-run `databaseN`.
-          engine
-            .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
-            .await
-            .map_err(|err| err.to_string())?;
-          seed_mock_password(&engine)
-            .await
-            .map_err(|err| err.to_string())?;
-        }
-        // The listener configuration owns per-core TLS state, so it is built on
-        // the core that will drive the acceptor instead of being shared.
-        let net = net_cfg(&worker_cfg).map_err(|err| err.to_string())?;
-        let tls = tls_listener_cfg(&worker_cfg).map_err(|err| err.to_string())?;
         let stop = Shutdown::new();
-        if !super::install_control(stop.clone(), Rc::new(Cell::new(0_u64))) {
-          log::warn!("anydbd: core {idx} could not arm the shutdown signal");
-        }
-        let slot_stop_rx = worker_stop_rx.clone();
-        let external_stop = stop.clone();
-        spawn_local(async move {
-          let _ = worker_stop_rx.recv().await;
-          external_stop.trigger();
-        });
-        let stat_li: Rc<RefCell<Vec<ServerStat>>> = Rc::new(RefCell::new(Vec::new()));
-        let shared_auth = auth_of(&engine)
-          .with_slot_tx(slot_tx)
-          .with_slot_stop(slot_stop_rx);
-        let coord_done_close = if idx == 1 {
-          let (done_close, done_rx) = mpmc::null_async();
-          spawn_local(run_slot_coordinator_until(slot_rx, done_rx));
-          let forward_rollup = Rc::clone(&usage_rollup);
+        if idx == 1 {
+          let tx_li = stop_tx_li.clone();
           spawn_local(async move {
-            loop {
-              let Ok(slice) = usage_rx.recv().await else {
-                break;
-              };
-              forward_rollup.borrow_mut().ingest(slice);
+            let signal = Shutdown::new();
+            if !signal.arm() {
+              log::warn!("anydbd: core {idx} could not arm the shutdown signal");
+            }
+            signal.wait().await;
+            for tx in &tx_li {
+              let _ = tx.try_send(());
             }
           });
-          let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
-            node_id: 1,
-            infra_core_cnt: 1,
-            worker_core_cnt: worker_cnt,
-            default_tenant_timeout_ms: {
-              let ms = worker_cfg.engine.default_tenant_timeout.statement_ms;
-              (ms != 0).then_some(ms)
-            },
-            ..MetricsSnapshot::default()
-          }));
-          spawn_local(admin::serve_with_report_and_usage(
-            admin_addr,
-            admin::AdminState::new(
-              snapshot,
-              Rc::clone(&engine.metric),
-              Rc::clone(&stat_li),
-              Some(stat_rx),
-              Some(usage_rollup),
-            ),
-            stop.clone(),
-          ));
-          Some(done_close)
-        } else {
-          drop(stat_rx);
-          drop(slot_rx);
-          drop(usage_rx);
-          None
-        };
-        let report_engine = Rc::clone(&engine);
-        let report_stat = Rc::clone(&stat_li);
-        let report_stop = stop.clone();
+        }
+        let local_stop = stop.clone();
+        let mut internal = my_stop_rx;
+        let external = external_rx;
         spawn_local(async move {
-          loop {
-            let sample = CoreStatReport::from_worker(
-              idx,
-              !report_stop.hit(),
-              &report_engine.metric,
-              &report_stat.borrow(),
-            );
-            let _ = stat_tx.try_send(sample);
-            if report_stop.hit() {
-              break;
-            }
-            if matches!(
-              select(sleep(CORE_STAT_INTERVAL), report_stop.wait()).await,
-              Either::Right(())
-            ) {
-              let final_sample = CoreStatReport::from_worker(
-                idx,
-                false,
-                &report_engine.metric,
-                &report_stat.borrow(),
-              );
-              let _ = stat_tx.try_send(final_sample);
-              break;
-            }
-          }
+          select(
+            async {
+              if let Some(rx) = internal.as_mut() {
+                let _ = rx.recv().await;
+              }
+            },
+            async {
+              let _ = external.recv().await;
+            },
+          )
+          .await;
+          local_stop.trigger();
         });
-        let cancel = CancelCfg {
-          hub,
-          port,
-          core: idx - 1,
+        let result = match idx.checked_sub(1) {
+          Some(local) => {
+            async move {
+              engine.set_invalidation_tx(src_tx);
+              if worker_cfg.engine.is_mock() {
+                let (tenant, _, role) = engine
+                  .seed(
+                    DEFAULT_TENANT,
+                    DEFAULT_DATABASE,
+                    DEFAULT_ROLE,
+                    worker_cfg.engine.default_tenant_timeout,
+                  )
+                  .await
+                  .map_err(|err| Error::Server(err.to_string()))?;
+                // SQLancer's Postgres provider always enters through `/test`
+                // before creating its per-run `databaseN`.
+                engine
+                  .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
+                  .await
+                  .map_err(|err| Error::Server(err.to_string()))?;
+                seed_mock_password(&engine).await?;
+              }
+              let cancel = plan.for_worker(local);
+              let (net, tls) = if pg_enabled {
+                let net = net_cfg(&worker_cfg)?;
+                let tls = tls_listener_cfg(&worker_cfg, &net)?;
+                (Some(net), tls)
+              } else {
+                (None, None)
+              };
+              let (slot_close, slot_stop_rx) = mpmc::null_async();
+              let slot_watch_stop = stop.clone();
+              spawn_local(async move {
+                slot_watch_stop.wait().await;
+                drop(slot_close);
+              });
+              let auth = auth_of(&engine)
+                .with_slot_tx(slot_tx)
+                .with_slot_stop(slot_stop_rx);
+              let stat_li = Rc::new(RefCell::new(Vec::new()));
+              let mut admin_error = None;
+              let coord_done_close = if local == 0 {
+                let (done_close, done_rx) = mpmc::null_async();
+                spawn_local(run_slot_coordinator_until(slot_rx, done_rx));
+                spawn_usage_rollup_task(&worker_cfg, &usage_rx, &stop);
+                let error = Rc::new(RefCell::new(None));
+                spawn_admin(AdminCtx {
+                  admin_addr: worker_cfg.admin_listen,
+                  snapshot: admin_snapshot(&worker_cfg, &engine, 1, worker_cnt),
+                  engine: Rc::clone(&engine),
+                  stat_li: Rc::clone(&stat_li),
+                  report_rx: stat_rx,
+                  stop: stop.clone(),
+                  error: Rc::clone(&error),
+                });
+                admin_error = Some(error);
+                Some(done_close)
+              } else {
+                drop(slot_rx);
+                drop(usage_rx);
+                drop(stat_rx);
+                None
+              };
+              spawn_stat_reporter(local + 1, &engine, &stat_li, stat_tx, &stop);
+              let result = serve_worker(WorkerCtx {
+                cfg: worker_cfg,
+                engine,
+                auth,
+                net_cfg: net,
+                tls_cfg: tls,
+                cancel,
+                stop: stop.clone(),
+                stat_li,
+                inv: Some(inv),
+                is_first: local == 0,
+              })
+              .await;
+              drop(coord_done_close);
+              let admin_failure = admin_error.and_then(|slot| slot.borrow_mut().take());
+              match (result, admin_failure) {
+                (Err(err), _) => Err(err),
+                (Ok(()), Some(err)) => Err(err),
+                (Ok(()), None) => Ok(()),
+              }
+            }
+            .await
+          }
+          None => Err(Error::Server(String::from("invalid SQL worker core index"))),
         };
-        let res = serve_worker(WorkerCtx {
-          cfg: worker_cfg,
-          engine,
-          auth: shared_auth,
-          net_cfg: net,
-          tls_cfg: tls,
-          cancel,
-          stop,
-          stat_li,
-          inv: Some(inv),
-          is_first: idx == 1,
-        })
-        .await
-        .map_err(|err| err.to_string());
-        drop(coord_done_close);
-        res
+        if result.is_err() {
+          for tx in &stop_tx_li {
+            let _ = tx.try_send(());
+          }
+        }
+        result.map_err(|err| err.to_string())
       }
     },
   )
@@ -304,25 +426,67 @@ pub(crate) fn topology_until_with_plugins(
 /// # Errors
 ///
 /// Returns the first listener or server failure.
-pub(crate) async fn serve_with_plugins(
+pub(crate) async fn serve_with_plugin_set(
   cfg: DaemonCfg,
   plugin_set: PluginSet,
   stop: Shutdown,
 ) -> Result<()> {
+  // The instance builder and drain state form one large future; run it as a
+  // heap-allocated task so a default thread stack cannot overflow at boot.
+  let (tx, rx) = oneshot::channel();
+  spawn_local(async move {
+    let _ = tx.send(serve_inner(cfg, plugin_set, stop).await);
+  });
+  match rx.await {
+    Ok(result) => result,
+    Err(_) => Err(Error::Server(String::from(
+      "serve task exited unexpectedly",
+    ))),
+  }
+}
+
+/// Heap-boxed body of [`serve_with_plugin_set`].
+async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> Result<()> {
   let instance = AnyDbInstance::builder(cfg.engine.clone())
     .with_plugin_set(plugin_set)
     .build()
     .await?;
   let engine = instance.engine_handle();
   let usage_rollup = instance.usage_rollup();
-  seed_mock_password(&engine).await?;
-  let metrics = Rc::clone(&engine.metric);
-  let net_cfg = net_cfg(&cfg)?;
-  let tls_cfg = tls_listener_cfg(&cfg)?;
+  if cfg.engine.is_mock() {
+    seed_mock_password(&engine).await?;
+  }
   let worker_cnt = instance.worker_core_cnt().max(1);
-
+  let pg_enabled = cfg
+    .engine_cfg(EngineKind::Pg)
+    .is_some_and(|cfg| cfg.enabled);
+  let tls_enabled = pg_enabled
+    && cfg
+      .engine_cfg(EngineKind::Pg)
+      .and_then(|cfg| cfg.tls_listen)
+      .is_some();
+  let uds_enabled = pg_enabled && cfg.uds_path().is_some();
+  let server_cnt = (worker_cnt * worker_server_cnt(pg_enabled, tls_enabled, uds_enabled)).max(1);
+  let (hub, port_li) = CancelHub::new(server_cnt);
+  let plan = CancelPlan {
+    hub,
+    port_li,
+    worker_cnt,
+    pg_enabled,
+    tls_enabled,
+    uds_enabled,
+  };
+  let net = if pg_enabled {
+    Some(net_cfg(&cfg)?)
+  } else {
+    None
+  };
+  let tls_cfg = match &net {
+    Some(net) => tls_listener_cfg(&cfg, net)?,
+    None => None,
+  };
   let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
-    node_id: 1,
+    node_id: engine.node_id,
     infra_core_cnt: usize::from(instance.core_cnt() > instance.worker_core_cnt()),
     worker_core_cnt: instance.worker_core_cnt(),
     default_tenant_timeout_ms: {
@@ -332,22 +496,44 @@ pub(crate) async fn serve_with_plugins(
     ..MetricsSnapshot::default()
   }));
   let stat_li: Rc<RefCell<Vec<ServerStat>>> = Rc::new(RefCell::new(Vec::new()));
-  spawn_local(admin::serve_with_usage(
-    cfg.admin_listen,
-    Rc::clone(&snapshot),
-    Rc::clone(&metrics),
-    Rc::clone(&stat_li),
-    usage_rollup,
-    stop.clone(),
-  ));
+  let admin_error = Rc::new(RefCell::new(None));
+  let admin_stop = stop.clone();
+  let admin_err = Rc::clone(&admin_error);
+  let admin_engine = Rc::clone(&engine);
+  let admin_stat = Rc::clone(&stat_li);
+  spawn_local(async move {
+    if let Err(err) = admin::serve_with_usage(
+      cfg.admin_listen,
+      Rc::clone(&snapshot),
+      Rc::clone(&admin_engine.metric),
+      admin_stat,
+      usage_rollup,
+      admin_stop.clone(),
+    )
+    .await
+    {
+      {
+        let mut slot = admin_err.borrow_mut();
+        if slot.is_none() {
+          *slot = Some(err);
+        }
+      }
+      admin_stop.trigger();
+    }
+  });
+  let (slot_tx, slot_rx) = slot_coordinator_channel(4096);
+  let (coord_done_close, coord_done_rx) = mpmc::null_async();
+  spawn_local(run_slot_coordinator_until(slot_rx, coord_done_rx));
 
   let instance = Rc::new(AsyncMutex::new(Some(instance)));
   let tick_inst = Rc::clone(&instance);
   let tick_stop = stop.clone();
   let tick_handle = spawn_local(async move {
-    while !tick_stop.hit() {
-      sleep(Duration::from_millis(200)).await;
-      if tick_stop.hit() {
+    loop {
+      if matches!(
+        select(sleep(Duration::from_millis(200)), tick_stop.wait()).await,
+        Either::Right(())
+      ) {
         break;
       }
       let mut guard = tick_inst.lock().await;
@@ -359,36 +545,48 @@ pub(crate) async fn serve_with_plugins(
     }
   });
 
-  let shared_auth = auth_of(&engine);
-  let (hub, port_li) = CancelHub::new(worker_cnt);
+  let failure = Rc::new(RefCell::new(None));
   let mut handle_li = Vec::with_capacity(worker_cnt);
-  for (idx, port) in port_li.into_iter().enumerate() {
+  for local in 0..worker_cnt {
+    let cancel = plan.for_worker(local);
     let worker_cfg = cfg.clone();
     let worker_engine = Rc::clone(&engine);
-    let worker_auth = shared_auth.clone_shared();
-    let plain_cfg = net_cfg.clone();
-    let opt_tls = tls_cfg.clone();
     let worker_stop = stop.clone();
     let worker_stat = Rc::clone(&stat_li);
-    let cancel = CancelCfg {
-      hub: hub.clone(),
-      port,
-      core: idx,
-    };
+    let worker_failure = Rc::clone(&failure);
+    let worker_net = net.clone();
+    let worker_tls = tls_cfg.clone();
+    let worker_slot_tx = slot_tx.clone();
     handle_li.push(spawn_local(async move {
-      serve_worker(WorkerCtx {
+      let (slot_close, slot_stop_rx) = mpmc::null_async();
+      let slot_watch_stop = worker_stop.clone();
+      spawn_local(async move {
+        slot_watch_stop.wait().await;
+        drop(slot_close);
+      });
+      let auth = auth_of(&worker_engine)
+        .with_slot_tx(worker_slot_tx)
+        .with_slot_stop(slot_stop_rx);
+      let result = serve_worker(WorkerCtx {
         cfg: worker_cfg,
         engine: worker_engine,
-        auth: worker_auth,
-        net_cfg: plain_cfg,
-        tls_cfg: opt_tls,
+        auth,
+        net_cfg: worker_net,
+        tls_cfg: worker_tls,
         cancel,
-        stop: worker_stop,
+        stop: worker_stop.clone(),
         stat_li: worker_stat,
         inv: None,
-        is_first: idx == 0,
+        is_first: local == 0,
       })
-      .await
+      .await;
+      if let Err(err) = result {
+        worker_stop.trigger();
+        let mut slot = worker_failure.borrow_mut();
+        if slot.is_none() {
+          *slot = Some(err);
+        }
+      }
     }));
   }
 
@@ -398,7 +596,11 @@ pub(crate) async fn serve_with_plugins(
   let drain = async {
     for handle in handle_li {
       if let Err(err) = handle.await {
-        log::debug!("anydbd: worker core stopped with {err:?}");
+        stop.trigger();
+        let mut slot = failure.borrow_mut();
+        if slot.is_none() {
+          *slot = Some(Error::Server(err.to_string()));
+        }
       }
     }
   };
@@ -421,28 +623,163 @@ pub(crate) async fn serve_with_plugins(
       );
     }
   }
+  drop(coord_done_close);
   let _ = timeout(Duration::from_millis(500), tick_handle).await;
   engine.stop_all_subscription();
   let taken = instance.lock().await.take();
   if let Some(inst) = taken {
     inst.shutdown().await?;
   }
-  Ok(())
+  if let Some(err) = admin_error.borrow_mut().take() {
+    return Err(err);
+  }
+  match failure.borrow_mut().take() {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
 }
 
-/// Everything one SQL worker core needs to bind and serve.
-struct WorkerCtx {
-  cfg: DaemonCfg,
+/// Spawns the usage forwarding and retention tasks of the first worker core.
+fn spawn_usage_rollup_task(
+  cfg: &DaemonCfg,
+  usage_rx: &MAsyncRx<mpmc::Ring<UsageSlice>>,
+  stop: &Shutdown,
+) {
+  let usage_rollup = Rc::new(RefCell::new(UsageRollup::new()));
+  let forward_rollup = Rc::clone(&usage_rollup);
+  let forward_stop = stop.clone();
+  let usage_rx = usage_rx.clone();
+  spawn_local(async move {
+    loop {
+      match select(usage_rx.recv(), forward_stop.wait()).await {
+        Either::Left(Ok(slice)) => {
+          forward_rollup.borrow_mut().ingest(slice);
+        }
+        Either::Left(Err(_)) | Either::Right(()) => break,
+      }
+    }
+  });
+  let prune_rollup = Rc::clone(&usage_rollup);
+  let prune_stop = stop.clone();
+  let hourly_day = u64::from(cfg.engine.usage_hourly_retention_day);
+  let daily_month = u64::from(cfg.engine.usage_daily_retention_month);
+  spawn_local(async move {
+    loop {
+      match select(sleep(USAGE_PRUNE_INTERVAL), prune_stop.wait()).await {
+        Either::Right(()) => break,
+        Either::Left(()) => {
+          let now_ms = unix_now_ms();
+          let min_hour = (now_ms / HOUR_MS).saturating_sub(hourly_day.saturating_mul(24));
+          let min_day = (now_ms / DAY_MS).saturating_sub(daily_month.saturating_mul(30));
+          prune_rollup.borrow_mut().prune_before(min_hour, min_day);
+        }
+      }
+    }
+  });
+}
+
+/// Builds the admin metrics snapshot of one topology.
+fn admin_snapshot(
+  cfg: &DaemonCfg,
+  engine: &Rc<EngineCtx>,
+  infra_core_cnt: usize,
+  worker_core_cnt: usize,
+) -> Rc<RefCell<MetricsSnapshot>> {
+  Rc::new(RefCell::new(MetricsSnapshot {
+    node_id: engine.node_id,
+    infra_core_cnt,
+    worker_core_cnt,
+    default_tenant_timeout_ms: {
+      let ms = cfg.engine.default_tenant_timeout.statement_ms;
+      (ms != 0).then_some(ms)
+    },
+    ..MetricsSnapshot::default()
+  }))
+}
+
+/// Inputs of the per-topology admin task.
+struct AdminCtx {
+  /// Admin listener address.
+  admin_addr: SocketAddr,
+  /// Metrics snapshot of the topology.
+  snapshot: Rc<RefCell<MetricsSnapshot>>,
+  /// Engine of the first worker core.
   engine: Rc<EngineCtx>,
-  auth: EmbedAuthLookup,
-  net_cfg: NetCfg,
-  tls_cfg: Option<(NetCfg, ServerCfg)>,
-  cancel: CancelCfg,
-  stop: Shutdown,
-  /// Per-core connection counters shared with the admin endpoint.
+  /// Per-core connection counters.
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
-  inv: Option<InvalidationRx>,
-  is_first: bool,
+  /// Cross-core stat reports.
+  report_rx: MAsyncRx<mpmc::Ring<CoreStatReport>>,
+  /// Shutdown latch shared with the workers.
+  stop: Shutdown,
+  /// First fatal admin failure, observed by the owning worker.
+  error: Rc<RefCell<Option<Error>>>,
+}
+
+/// Spawns the admin endpoint and records its first fatal failure.
+fn spawn_admin(ctx: AdminCtx) {
+  spawn_local(async move {
+    if let Err(err) = admin::serve_with_report_and_usage(
+      ctx.admin_addr,
+      admin::AdminState::new(
+        ctx.snapshot,
+        Rc::clone(&ctx.engine.metric),
+        ctx.stat_li,
+        Some(ctx.report_rx),
+        None,
+      ),
+      ctx.stop.clone(),
+    )
+    .await
+    {
+      {
+        let mut slot = ctx.error.borrow_mut();
+        if slot.is_none() {
+          *slot = Some(err);
+        }
+      }
+      ctx.stop.trigger();
+    }
+  });
+}
+
+/// Spawns the periodic per-core stat reporter.
+fn spawn_stat_reporter(
+  worker_idx: usize,
+  engine: &Rc<EngineCtx>,
+  stat_li: &Rc<RefCell<Vec<ServerStat>>>,
+  stat_tx: MAsyncTx<mpmc::Ring<CoreStatReport>>,
+  stop: &Shutdown,
+) {
+  let report_engine = Rc::clone(engine);
+  let report_stat = Rc::clone(stat_li);
+  let report_stop = stop.clone();
+  spawn_local(async move {
+    loop {
+      let sample = CoreStatReport::from_worker(
+        worker_idx,
+        !report_stop.hit(),
+        &report_engine.metric,
+        &report_stat.borrow(),
+      );
+      let _ = stat_tx.try_send(sample);
+      if report_stop.hit() {
+        break;
+      }
+      if matches!(
+        select(sleep(CORE_STAT_INTERVAL), report_stop.wait()).await,
+        Either::Right(())
+      ) {
+        let final_sample = CoreStatReport::from_worker(
+          worker_idx,
+          false,
+          &report_engine.metric,
+          &report_stat.borrow(),
+        );
+        let _ = stat_tx.try_send(final_sample);
+        break;
+      }
+    }
+  });
 }
 
 /// Serves one SQL worker core's listeners.
@@ -477,85 +814,171 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     });
   }
 
-  let listener = Listener::bind_tcp(core.clone(), cfg.plain_listen, net_cfg)
-    .map_err(|err| Error::Server(format!("postgres listener bind failed: {err}")))?;
-  let server = TikvServer::new(server_cfg(&cfg), auth.clone_shared(), Some(cancel.clone()))
-    .map_err(|err| Error::Server(err.to_string()))?;
-  stat_li.borrow_mut().push(server.stat());
-  let opener = TikvOpener::new(Rc::clone(&engine));
-  let plain_stop = stop.clone();
-  handle_li.push(spawn_local(async move {
-    server
-      .run(listener, plain_stop, opener)
-      .await
-      .map_err(|err| Error::Server(err.to_string()))
-  }));
+  if let (Some(mut net_cfg), Some(plain_cancel)) = (net_cfg, cancel.plain) {
+    net_cfg.cancel = cancel.hub.clone();
+    let pg_cfg = cfg
+      .engine_cfg(EngineKind::Pg)
+      .ok_or_else(|| Error::Invalid(String::from("missing pg listener configuration")))?;
+    let listener = match Listener::bind_tcp(core.clone(), pg_cfg.plain_listen, net_cfg) {
+      Ok(listener) => listener,
+      Err(err) => {
+        stop.trigger();
+        return Err(Error::PgNet(err));
+      }
+    };
+    let server = TikvServer::new(server_cfg(&cfg), auth.clone_shared(), Some(plain_cancel))
+      .map_err(|err| Error::Server(err.to_string()))?;
+    stat_li.borrow_mut().push(server.stat());
+    let opener = TikvOpener::new(Rc::clone(&engine));
+    let plain_stop = stop.clone();
+    let task_stop = stop.clone();
+    handle_li.push(spawn_local(async move {
+      let result = server
+        .run(listener, plain_stop, opener)
+        .await
+        .map_err(|err| Error::Server(err.to_string()));
+      if result.is_err() {
+        task_stop.trigger();
+      }
+      result
+    }));
+  }
 
   // Every other enabled engine shares this worker core's event loop.
-  handle_li.extend(super::generic::spawn_module_listener_li(&cfg, &stop)?);
+  match super::generic::spawn_module_listener_li(&cfg, &stop) {
+    Ok(handle_li_extra) => handle_li.extend(handle_li_extra),
+    Err(err) => {
+      stop.trigger();
+      return Err(err);
+    }
+  }
 
-  if let Some((tls_net, tls_server_cfg)) = tls_cfg
-    && let Some(addr) = cfg.tls_listen
-  {
-    let tls_listener = Listener::bind_tcp(core, addr, tls_net)
-      .map_err(|err| Error::Server(format!("TLS listener bind failed: {err}")))?;
+  if let (Some((mut tls_net, tls_server_cfg)), Some(tls_cancel)) = (tls_cfg, cancel.tls) {
+    tls_net.cancel = cancel.hub.clone();
+    let addr = cfg
+      .engine_cfg(EngineKind::Pg)
+      .and_then(|cfg| cfg.tls_listen)
+      .ok_or_else(|| Error::Invalid(String::from("missing pg TLS listener configuration")))?;
+    let tls_listener = match Listener::bind_tcp(core, addr, tls_net) {
+      Ok(listener) => listener,
+      Err(err) => {
+        stop.trigger();
+        return Err(Error::PgNet(err));
+      }
+    };
     let tls_server = TikvServer::new(
       ServerCfg {
         tls_mode: TlsMode::Require,
         ..tls_server_cfg
       },
       auth.clone_shared(),
-      Some(cancel.clone()),
+      Some(tls_cancel),
     )
     .map_err(|err| Error::Server(err.to_string()))?;
     stat_li.borrow_mut().push(tls_server.stat());
     let tls_opener = TikvOpener::new(Rc::clone(&engine));
     let tls_stop = stop.clone();
+    let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {
-      tls_server
+      let result = tls_server
         .run(tls_listener, tls_stop, tls_opener)
         .await
-        .map_err(|err| Error::Server(err.to_string()))
+        .map_err(|err| Error::Server(err.to_string()));
+      if result.is_err() {
+        task_stop.trigger();
+      }
+      result
     }));
   }
 
-  if is_first && let Some(path) = cfg.uds_path() {
+  if is_first
+    && let Some(path) = cfg.uds_path()
+    && let Some(uds_cancel) = cancel.uds
+  {
     let uds_engine = Rc::clone(&engine);
     let uds_auth = auth.clone_shared();
     let uds_cfg = cfg.clone();
     let uds_stop = stop.clone();
     let uds_stat = Rc::clone(&stat_li);
+    let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {
-      serve_uds(uds_cfg, uds_engine, uds_auth, path, uds_stop, uds_stat)
-        .await
-        .map_err(|err| Error::Server(err.to_string()))
+      let result = serve_uds(UdsCtx {
+        cfg: uds_cfg,
+        engine: uds_engine,
+        auth: uds_auth,
+        path,
+        stop: uds_stop,
+        stat_li: uds_stat,
+        cancel: uds_cancel,
+      })
+      .await;
+      if result.is_err() {
+        task_stop.trigger();
+      }
+      result
     }));
   }
 
+  let mut failure = None;
   for handle in handle_li {
-    handle
-      .await
-      .map_err(|err| Error::Server(err.to_string()))??;
+    match handle.await {
+      Ok(Ok(())) => {}
+      Ok(Err(err)) => {
+        stop.trigger();
+        failure.get_or_insert(err);
+      }
+      Err(err) => {
+        stop.trigger();
+        failure.get_or_insert_with(|| Error::Server(err.to_string()));
+      }
+    }
   }
   engine.stop_all_subscription();
-  Ok(())
+  match failure {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
+}
+
+/// Inputs of the optional PostgreSQL Unix-socket server.
+struct UdsCtx {
+  /// Daemon configuration.
+  cfg: DaemonCfg,
+  /// Engine of the first worker core.
+  engine: Rc<EngineCtx>,
+  /// Login resolver of the first worker core.
+  auth: EmbedAuthLookup,
+  /// Local socket path.
+  path: PathBuf,
+  /// Shutdown latch.
+  stop: Shutdown,
+  /// Per-core connection counters.
+  stat_li: Rc<RefCell<Vec<ServerStat>>>,
+  /// Cancel inbox of the local socket.
+  cancel: CancelCfg,
 }
 
 /// Serves the optional PostgreSQL Unix socket on its own server instance.
-async fn serve_uds(
-  cfg: DaemonCfg,
-  engine: Rc<EngineCtx>,
-  auth: EmbedAuthLookup,
-  path: PathBuf,
-  stop: Shutdown,
-  stat_li: Rc<RefCell<Vec<ServerStat>>>,
-) -> Result<()> {
+async fn serve_uds(ctx: UdsCtx) -> Result<()> {
+  let UdsCtx {
+    cfg,
+    engine,
+    auth,
+    path,
+    stop,
+    stat_li,
+    cancel,
+  } = ctx;
   let core = current_net_core();
-  let net_cfg = server_cfg(&cfg).listener_cfg(NetCfg::default());
-  let listener = Listener::bind_uds(core, path, net_cfg)
-    .map_err(|err| Error::Server(format!("local socket bind failed: {err}")))?;
+  let mut local_cfg = server_cfg(&cfg);
+  // A Unix socket never upgrades to TLS, so a `require` policy must not reject
+  // every local connection.
+  local_cfg.tls_mode = TlsMode::Disabled;
+  let mut net_cfg = local_cfg.listener_cfg(NetCfg::default());
+  net_cfg.cancel = Some(cancel.hub.clone());
+  let listener = Listener::bind_uds(core, path, net_cfg).map_err(Error::PgNet)?;
   let server =
-    TikvServer::new(server_cfg(&cfg), auth, None).map_err(|err| Error::Server(err.to_string()))?;
+    TikvServer::new(local_cfg, auth, Some(cancel)).map_err(|err| Error::Server(err.to_string()))?;
   stat_li.borrow_mut().push(server.stat());
   let opener = TikvOpener::new(engine);
   server
@@ -596,29 +1019,44 @@ fn net_cfg(cfg: &DaemonCfg) -> Result<NetCfg> {
       cert.to_string_lossy().into_owned(),
       key.to_string_lossy().into_owned(),
     );
-    net.tls = Some(
-      TlsAcceptorSlot::new(source)
-        .map_err(|err| Error::Server(format!("TLS acceptor failed: {err}")))?,
-    );
+    let slot =
+      TlsAcceptorSlot::with_alpn(source, vec![POSTGRES_ALPN.to_vec()]).map_err(Error::Net)?;
+    if let Err(err) = slot.arm_reload() {
+      log::warn!("anydbd: TLS certificate hot reload is unavailable: {err}");
+    }
+    net.tls = Some(slot);
   }
   Ok(net)
 }
 
 /// Builds the dedicated TLS listener configuration when one is requested.
-fn tls_listener_cfg(cfg: &DaemonCfg) -> Result<Option<(NetCfg, ServerCfg)>> {
-  if cfg.tls_listen.is_none() {
+fn tls_listener_cfg(cfg: &DaemonCfg, net: &NetCfg) -> Result<Option<(NetCfg, ServerCfg)>> {
+  if cfg
+    .engine_cfg(EngineKind::Pg)
+    .and_then(|cfg| cfg.tls_listen)
+    .is_none()
+  {
     return Ok(None);
   }
-  let mut net = net_cfg(cfg)?;
-  net.tls_mode = TlsMode::Require;
-  if net.tls.is_none() {
+  let Some(slot) = net.tls.clone() else {
     return Err(Error::Server(String::from(
       "tls_listen requires tls_cert and tls_key",
     )));
-  }
+  };
+  let mut tls_net = net.clone();
+  tls_net.tls_mode = TlsMode::Require;
+  tls_net.tls = Some(slot);
   let server = ServerCfg {
     tls_mode: TlsMode::Require,
     ..server_cfg(cfg)
   };
-  Ok(Some((net, server)))
+  Ok(Some((tls_net, server)))
+}
+
+/// Milliseconds since the Unix epoch, used for usage retention pruning.
+fn unix_now_ms() -> u64 {
+  use std::time::{SystemTime, UNIX_EPOCH};
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

@@ -9,7 +9,7 @@ use hio::Runtime;
 use crate::{
   config::{self, DaemonCfg},
   error::{Error, Result},
-  server::{run_topology_with_plugins, run_with_plugins},
+  server::{run_topology_with_plugin_set, run_with_plugin_set},
 };
 
 /// Declarative daemon builder allowing custom [`PgPlugin`] registration in `main.rs`.
@@ -159,9 +159,9 @@ impl ServerApp {
       ))
     })?;
     if !cfg.engine.is_mock() {
-      return run_topology_with_plugins(cfg, &self.plugin_set);
+      return run_topology_with_plugin_set(cfg, &self.plugin_set);
     }
     let runtime = Runtime::new()?;
-    runtime.block_on(run_with_plugins(cfg, self.plugin_set))
+    runtime.block_on(run_with_plugin_set(cfg, self.plugin_set))
   }
 }

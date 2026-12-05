@@ -1,0 +1,244 @@
+//! Client-side TLS connector, trust-store loading and certificate verifiers.
+
+use core::{fmt, result::Result as StdResult};
+use std::{env, fs, io, path::Path, sync};
+
+use hio::tls::TlsConnector;
+use rustls::{
+  ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+  client::{
+    danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    verify_server_cert_signed_by_trust_anchor,
+  },
+  crypto::{
+    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+  },
+  pki_types::{CertificateDer, ServerName, UnixTime},
+  server::ParsedCertificate,
+};
+
+use crate::{
+  cfg::SslMode,
+  error::{Error, Result},
+};
+
+/// Default TLS certificate bundles probed by the verifying modes.
+const DEFAULT_CA_FILE_LI: &[&str] = &[
+  "/etc/ssl/certs/ca-certificates.crt",
+  "/etc/pki/tls/certs/ca-bundle.crt",
+  "/etc/ssl/cert.pem",
+  "/etc/ssl/ca-bundle.pem",
+];
+
+/// Builds the connector for one verifying or non-verifying mode.
+#[expect(
+  clippy::disallowed_types,
+  reason = "rustls requires Arc for shared TLS config"
+)]
+pub(crate) fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
+  // Resolve the process-default provider once. `ClientConfig::builder()`
+  // installs the provider selected by the enabled rustls crate features, which
+  // replaces the deprecated ring-specific constructor.
+  let alg = CryptoProvider::get_default().map_or_else(
+    || {
+      ClientConfig::builder()
+        .crypto_provider()
+        .signature_verification_algorithms
+    },
+    |provider| provider.signature_verification_algorithms,
+  );
+  let config = match mode {
+    SslMode::VerifyFull => ClientConfig::builder()
+      .with_root_certificates(load_root_store()?)
+      .with_no_client_auth(),
+    SslMode::VerifyCa => {
+      let verifier = VerifyChain {
+        root: load_root_store()?,
+        alg,
+      };
+      ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(sync::Arc::new(verifier))
+        .with_no_client_auth()
+    }
+    _ => ClientConfig::builder()
+      .dangerous()
+      .with_custom_certificate_verifier(sync::Arc::new(NoVerify { alg }))
+      .with_no_client_auth(),
+  };
+  Ok(TlsConnector::new(sync::Arc::new(config)))
+}
+
+/// Loads trust anchors from `SSL_CERT_FILE`, `SSL_CERT_DIR`, then the OS bundle.
+fn load_root_store() -> Result<RootCertStore> {
+  if let Some(path) = env::var_os("SSL_CERT_FILE") {
+    return load_pem_file(Path::new(&path));
+  }
+  if let Some(dir_li) = env::var_os("SSL_CERT_DIR") {
+    let text = dir_li.to_string_lossy();
+    for dir in text.split(':').filter(|item| !item.is_empty()) {
+      if let Ok(store) = load_pem_dir(Path::new(dir)) {
+        return Ok(store);
+      }
+    }
+    return Err(Error::TlsTrust(format!(
+      "SSL_CERT_DIR `{text}` contains no usable trust anchor"
+    )));
+  }
+  for path in DEFAULT_CA_FILE_LI {
+    if let Ok(store) = load_pem_file(Path::new(path)) {
+      return Ok(store);
+    }
+  }
+  Err(Error::TlsTrust(format!(
+    "no CA bundle found in {DEFAULT_CA_FILE_LI:?}"
+  )))
+}
+
+fn load_pem_file(path: &Path) -> Result<RootCertStore> {
+  let file = fs::File::open(path)
+    .map_err(|error| Error::TlsTrust(format!("{}: {error}", path.display())))?;
+  let mut reader = io::BufReader::new(file);
+  let cert_li = rustls_pemfile::certs(&mut reader)
+    .collect::<StdResult<Vec<_>, _>>()
+    .map_err(|error| Error::TlsTrust(format!("{}: {error}", path.display())))?;
+  add_parsable(cert_li, &path.display().to_string())
+}
+
+fn load_pem_dir(dir: &Path) -> Result<RootCertStore> {
+  let entry_li =
+    fs::read_dir(dir).map_err(|error| Error::TlsTrust(format!("{}: {error}", dir.display())))?;
+  let mut cert_li = Vec::new();
+  for entry in entry_li.flatten() {
+    let path = entry.path();
+    if !path.is_file() {
+      continue;
+    }
+    let Ok(file) = fs::File::open(&path) else {
+      continue;
+    };
+    let mut reader = io::BufReader::new(file);
+    let Ok(file_cert_li) = rustls_pemfile::certs(&mut reader).collect::<StdResult<Vec<_>, _>>()
+    else {
+      continue;
+    };
+    cert_li.extend(file_cert_li);
+  }
+  add_parsable(cert_li, &dir.display().to_string())
+}
+
+/// Adds every parseable certificate and fails only when none was usable.
+fn add_parsable(cert_li: Vec<CertificateDer<'static>>, label: &str) -> Result<RootCertStore> {
+  let mut store = RootCertStore::empty();
+  let (valid_cnt, _ignored) = store.add_parsable_certificates(cert_li);
+  if valid_cnt == 0 {
+    return Err(Error::TlsTrust(format!(
+      "{label} contains no usable certificate"
+    )));
+  }
+  Ok(store)
+}
+
+/// Certificate verifier used by the non-verifying TLS modes.
+struct NoVerify {
+  /// Signature algorithms accepted by the process crypto provider.
+  alg: WebPkiSupportedAlgorithms,
+}
+
+impl fmt::Debug for NoVerify {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("NoVerify").finish_non_exhaustive()
+  }
+}
+
+impl ServerCertVerifier for NoVerify {
+  fn verify_server_cert(
+    &self,
+    _end_entity: &CertificateDer<'_>,
+    _intermediate_li: &[CertificateDer<'_>],
+    _server_name: &ServerName<'_>,
+    _ocsp_response: &[u8],
+    _now: UnixTime,
+  ) -> StdResult<ServerCertVerified, rustls::Error> {
+    Ok(ServerCertVerified::assertion())
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
+    verify_tls12_signature(message, cert, dss, &self.alg)
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
+    verify_tls13_signature(message, cert, dss, &self.alg)
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    self.alg.supported_schemes()
+  }
+}
+
+/// Chain-only verifier used by `sslmode=verify-ca`.
+struct VerifyChain {
+  /// Trust anchors loaded from the configured bundle.
+  root: RootCertStore,
+  /// Signature algorithms accepted by the crypto provider.
+  alg: WebPkiSupportedAlgorithms,
+}
+
+impl fmt::Debug for VerifyChain {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("VerifyChain").finish_non_exhaustive()
+  }
+}
+
+impl ServerCertVerifier for VerifyChain {
+  fn verify_server_cert(
+    &self,
+    end_entity: &CertificateDer<'_>,
+    intermediate_li: &[CertificateDer<'_>],
+    _server_name: &ServerName<'_>,
+    _ocsp_response: &[u8],
+    now: UnixTime,
+  ) -> StdResult<ServerCertVerified, rustls::Error> {
+    let cert = ParsedCertificate::try_from(end_entity)?;
+    verify_server_cert_signed_by_trust_anchor(
+      &cert,
+      &self.root,
+      intermediate_li,
+      now,
+      self.alg.all,
+    )?;
+    Ok(ServerCertVerified::assertion())
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
+    verify_tls12_signature(message, cert, dss, &self.alg)
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
+    verify_tls13_signature(message, cert, dss, &self.alg)
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    self.alg.supported_schemes()
+  }
+}

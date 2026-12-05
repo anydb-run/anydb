@@ -11,6 +11,17 @@ use crate::{
   http,
 };
 
+/// Largest number of pages followed from one list request.
+const MAX_PAGE_CNT: usize = 1024;
+/// Error marker PD returns for a missing keyspace.
+const ERR_NOT_FOUND: &str = "ErrKeyspaceNotFound";
+/// Text PD returns for a missing keyspace.
+const MSG_NOT_FOUND: &str = "keyspace does not exist";
+/// Error marker PD returns for an existing keyspace.
+const ERR_EXISTS: &str = "ErrKeyspaceExists";
+/// Text PD returns for an existing keyspace.
+const MSG_EXISTS: &str = "keyspace already exists";
+
 /// One keyspace recorded by PD.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyspaceInfo {
@@ -34,17 +45,40 @@ impl KeyspaceInfo {
   }
 }
 
-/// Lists every keyspace registered with PD.
+/// Lists every keyspace registered with PD, following pagination.
 pub async fn list(base: &str) -> Result<Vec<KeyspaceInfo>> {
-  let response = http::get(base, "/pd/api/v2/keyspaces").await?;
-  let url = format!("{base}/pd/api/v2/keyspaces");
-  let response = response.ensure_success(&url)?;
-  let value: Value = sonic_rs::from_str(&response.body)?;
-  let array = value
-    .get("keyspaces")
-    .and_then(|item| item.as_array())
-    .ok_or_else(|| Error::Invalid(String::from("PD keyspace list has no array")))?;
-  Ok(array.iter().map(parse_meta).collect())
+  let mut out = Vec::new();
+  let mut token = String::new();
+  for _ in 0..MAX_PAGE_CNT {
+    let path = if token.is_empty() {
+      String::from("/pd/api/v2/keyspaces")
+    } else {
+      format!("/pd/api/v2/keyspaces?page_token={}", encode_segment(&token))
+    };
+    let url = format!("{base}{path}");
+    let response = http::get(base, &path).await?.ensure_success(&url)?;
+    let value: Value = sonic_rs::from_str(&response.body)?;
+    if let Some(keyspaces) = value.get("keyspaces")
+      && !keyspaces.is_null()
+    {
+      let array = keyspaces
+        .as_array()
+        .ok_or_else(|| Error::KeyspaceState(String::from("PD keyspace list has no array")))?;
+      out.extend(array.iter().map(parse_meta));
+    }
+    let next = value
+      .get("next_page_token")
+      .and_then(|item| item.as_str())
+      .unwrap_or("");
+    if next.is_empty() {
+      return Ok(out);
+    }
+    token.clear();
+    token.push_str(next);
+  }
+  Err(Error::KeyspaceState(format!(
+    "PD keyspace list exceeded {MAX_PAGE_CNT} pages"
+  )))
 }
 
 /// Loads one keyspace, or `None` when PD reports it missing.
@@ -52,7 +86,7 @@ pub async fn load(base: &str, name: &str) -> Result<Option<KeyspaceInfo>> {
   let path = format!("/pd/api/v2/keyspaces/{}", encode_segment(name));
   let url = format!("{base}{path}");
   let response = http::get(base, &path).await?;
-  if response.status == 404 {
+  if is_missing(&response) {
     return Ok(None);
   }
   let response = response.ensure_success(&url)?;
@@ -70,11 +104,25 @@ pub async fn create(base: &str, name: &str) -> Result<()> {
   let path = "/pd/api/v2/keyspaces";
   let url = format!("{base}{path}");
   let response = http::post(base, path, &body).await?;
-  if response.status == 409 {
+  if is_existing(&response) {
     return Ok(());
   }
   response.ensure_success(&url)?;
   Ok(())
+}
+
+/// PD 9 reports a missing keyspace as HTTP 404 or HTTP 500 with an error body.
+fn is_missing(response: &http::Response) -> bool {
+  response.status == 404
+    || (response.status == 500
+      && (response.body.contains(ERR_NOT_FOUND) || response.body.contains(MSG_NOT_FOUND)))
+}
+
+/// PD 9 reports a duplicate keyspace as HTTP 409 or HTTP 500 with an error body.
+fn is_existing(response: &http::Response) -> bool {
+  response.status == 409
+    || (response.status == 500
+      && (response.body.contains(ERR_EXISTS) || response.body.contains(MSG_EXISTS)))
 }
 
 /// Lists keyspaces as a printable result set.
@@ -138,7 +186,8 @@ fn i64_of(value: Option<&Value>) -> Option<i64> {
   value.as_str().and_then(|text| text.parse().ok())
 }
 
-fn state_of(value: Option<&Value>) -> String {
+/// Maps a wire state value to its upper-case name.
+pub fn state_of(value: Option<&Value>) -> String {
   let Some(value) = value else {
     return String::from("UNKNOWN");
   };
@@ -155,7 +204,7 @@ fn state_of(value: Option<&Value>) -> String {
 }
 
 /// Percent-encodes one path segment.
-fn encode_segment(value: &str) -> String {
+pub fn encode_segment(value: &str) -> String {
   let mut out = String::with_capacity(value.len());
   for byte in value.bytes() {
     if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -171,22 +220,4 @@ fn encode_segment(value: &str) -> String {
 
 fn hex_digit(value: u8) -> char {
   char::from(b"0123456789ABCDEF"[usize::from(value & 0x0f)])
-}
-
-#[cfg(test)]
-mod test {
-  use sonic_rs::json;
-
-  use super::{encode_segment, state_of};
-
-  #[test]
-  fn encodes_path_segment() {
-    assert_eq!(encode_segment("a b/c"), "a%20b%2Fc");
-  }
-
-  #[test]
-  fn maps_numeric_state() {
-    let value = json!(1);
-    assert_eq!(state_of(Some(&value)), "DISABLED");
-  }
 }

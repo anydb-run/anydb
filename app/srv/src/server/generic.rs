@@ -6,14 +6,16 @@
 //! a later wave; this assembly keeps the static module registration executable.
 
 #[cfg(not(feature = "pg"))]
-use core::cell::Cell;
+use core::cell::RefCell;
 use std::net::SocketAddr;
 #[cfg(not(feature = "pg"))]
 use std::rc::Rc;
 
-use anydb::{EngineModuleDesc, module_li};
+#[cfg(not(feature = "pg"))]
+use anydb::RuntimeMetric;
+use anydb::module_li;
 use anydb_base::EngineKind;
-use anydb_net::{ListenerCfg, NetListener, Shutdown};
+use anydb_net::{ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource};
 #[cfg(not(feature = "pg"))]
 use anydb_plugin_spi::PluginSet;
 use hio::{Either, JoinHandle, net::current_net_core, select, spawn_local};
@@ -23,32 +25,81 @@ use hio::{
   topo::Placement,
 };
 
+#[cfg(not(feature = "pg"))]
+use crate::admin::{self, MetricsSnapshot};
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
+  net_tune::listener_cfg,
 };
 
-/// Binds one placeholder listener for `desc` on its default protocol port.
-pub(crate) fn spawn_listener(
+/// One spawned listener task and the description it serves.
+type ListenerHandle = JoinHandle<Result<()>>;
+
+/// Binds one placeholder listener on its protocol port.
+pub(crate) fn spawn_listener(addr: SocketAddr, stop: &Shutdown) -> Result<ListenerHandle> {
+  spawn_plain_listener(addr, listener_cfg(), stop)
+}
+
+/// Binds one plaintext placeholder listener with explicit socket tuning.
+fn spawn_plain_listener(
   addr: SocketAddr,
-  desc: EngineModuleDesc,
+  cfg: ListenerCfg,
   stop: &Shutdown,
-) -> Result<JoinHandle<Result<()>>> {
+) -> Result<ListenerHandle> {
   let core = current_net_core();
-  let listener = NetListener::bind_tcp(core, addr, ListenerCfg::default())
-    .map_err(|err| Error::Server(format!("{} listener bind failed: {err}", desc.kind)))?;
+  let listener = NetListener::bind_tcp(core, addr, cfg).map_err(Error::Net)?;
   let worker_stop = stop.clone();
   Ok(spawn_local(async move {
-    loop {
+    let result = loop {
       match select(listener.accept_plain(), worker_stop.wait()).await {
         Either::Left(Ok(conn)) => drop(conn),
-        Either::Left(Err(err)) => {
-          return Err(Error::Server(format!("{} accept failed: {err}", desc.kind)));
-        }
-        Either::Right(()) => return Ok(()),
+        Either::Left(Err(err)) => break Err(Error::Net(err)),
+        Either::Right(()) => break Ok(()),
       }
+    };
+    if result.is_err() {
+      worker_stop.trigger();
     }
+    result
   }))
+}
+
+/// Binds one dedicated TLS placeholder listener.
+fn spawn_tls_listener(
+  addr: SocketAddr,
+  slot: TlsAcceptorSlot,
+  stop: &Shutdown,
+) -> Result<ListenerHandle> {
+  let core = current_net_core();
+  let listener = NetListener::bind_tcp(core, addr, listener_cfg()).map_err(Error::Net)?;
+  let worker_stop = stop.clone();
+  Ok(spawn_local(async move {
+    let result = loop {
+      match select(listener.accept_tls(&slot), worker_stop.wait()).await {
+        Either::Left(Ok(conn)) => drop(conn),
+        Either::Left(Err(err)) => break Err(Error::Net(err)),
+        Either::Right(()) => break Ok(()),
+      }
+    };
+    if result.is_err() {
+      worker_stop.trigger();
+    }
+    result
+  }))
+}
+
+/// Builds the certificate source shared by every enabled engine.
+fn tls_source(cfg: &DaemonCfg) -> Result<TlsSource> {
+  match (&cfg.engine.tls_cert, &cfg.engine.tls_key) {
+    (Some(cert), Some(key)) => Ok(TlsSource::pem(
+      cert.to_string_lossy().into_owned(),
+      key.to_string_lossy().into_owned(),
+    )),
+    _ => Err(Error::Invalid(String::from(
+      "a TLS listener requires tls_cert and tls_key",
+    ))),
+  }
 }
 
 /// Binds one listener per enabled engine module, skipping the PostgreSQL module
@@ -56,7 +107,7 @@ pub(crate) fn spawn_listener(
 pub(crate) fn spawn_module_listener_li(
   cfg: &DaemonCfg,
   stop: &Shutdown,
-) -> Result<Vec<JoinHandle<Result<()>>>> {
+) -> Result<Vec<ListenerHandle>> {
   let mut handle_li = Vec::new();
   for desc in module_li() {
     if desc.kind == EngineKind::Pg {
@@ -68,7 +119,14 @@ pub(crate) fn spawn_module_listener_li(
     if !engine_cfg.enabled {
       continue;
     }
-    handle_li.push(spawn_listener(engine_cfg.plain_listen, desc, stop)?);
+    handle_li.push(spawn_listener(engine_cfg.plain_listen, stop)?);
+    if let Some(addr) = engine_cfg.tls_listen {
+      let slot = TlsAcceptorSlot::new(tls_source(cfg)?).map_err(Error::Net)?;
+      if let Err(err) = slot.arm_reload() {
+        log::warn!("anydbd: {} TLS hot reload is unavailable: {err}", desc.kind);
+      }
+      handle_li.push(spawn_tls_listener(addr, slot, stop)?);
+    }
   }
   Ok(handle_li)
 }
@@ -109,7 +167,7 @@ async fn serve_core(cfg: &DaemonCfg, stop: &Shutdown) -> Result<()> {
 ///
 /// Each configured worker core gets its own `SO_REUSEPORT` listener per
 /// protocol, mirroring the PostgreSQL worker layout.
-pub(crate) async fn serve_with_plugins(
+pub(crate) async fn serve_with_plugin_set(
   cfg: DaemonCfg,
   plugin_set: &PluginSet,
   stop: Shutdown,
@@ -120,30 +178,69 @@ pub(crate) async fn serve_with_plugins(
       plugin_set.len()
     );
   }
+  let metrics = Rc::new(RuntimeMetric::new());
+  let stat_li = Rc::new(RefCell::new(Vec::new()));
+  let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
+    node_id: cfg.engine.node_id.unwrap_or(0),
+    worker_core_cnt: cfg.engine.worker_core_cnt.max(1),
+    default_tenant_timeout_ms: {
+      let ms = cfg.engine.default_tenant_timeout.statement_ms;
+      (ms != 0).then_some(ms)
+    },
+    ..MetricsSnapshot::default()
+  }));
+  let admin_error = Rc::new(RefCell::new(None));
+  let admin_stop = stop.clone();
+  let admin_err = Rc::clone(&admin_error);
+  spawn_local(async move {
+    if let Err(err) = admin::serve(
+      cfg.admin_listen,
+      snapshot,
+      metrics,
+      stat_li,
+      admin_stop.clone(),
+    )
+    .await
+    {
+      {
+        let mut slot = admin_err.borrow_mut();
+        if slot.is_none() {
+          *slot = Some(err);
+        }
+      }
+      admin_stop.trigger();
+    }
+  });
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
+  let failure = Rc::new(RefCell::new(None));
   let mut handle_li = Vec::with_capacity(worker_cnt);
   for _ in 0..worker_cnt {
     let worker_cfg = cfg.clone();
     let worker_stop = stop.clone();
+    let worker_failure = Rc::clone(&failure);
     handle_li.push(spawn_local(async move {
-      serve_core(&worker_cfg, &worker_stop).await
+      if let Err(err) = serve_core(&worker_cfg, &worker_stop).await {
+        worker_stop.trigger();
+        let mut slot = worker_failure.borrow_mut();
+        if slot.is_none() {
+          *slot = Some(err);
+        }
+      }
     }));
   }
-  let mut failure = None;
   for handle in handle_li {
-    match handle.await {
-      Ok(Ok(())) => {}
-      Ok(Err(err)) => {
-        stop.trigger();
-        failure.get_or_insert(err);
-      }
-      Err(err) => {
-        stop.trigger();
-        failure.get_or_insert_with(|| Error::Server(err.to_string()));
+    if let Err(err) = handle.await {
+      stop.trigger();
+      let mut slot = failure.borrow_mut();
+      if slot.is_none() {
+        *slot = Some(Error::Server(err.to_string()));
       }
     }
   }
-  match failure {
+  if let Some(err) = failure.borrow_mut().take() {
+    return Err(err);
+  }
+  match admin_error.borrow_mut().take() {
     Some(err) => Err(err),
     None => Ok(()),
   }
@@ -152,46 +249,120 @@ pub(crate) async fn serve_with_plugins(
 #[cfg(not(feature = "pg"))]
 /// Boots one pinned worker core per `worker_core_cnt` and serves the enabled
 /// engine listeners until `stop_rx` closes or a signal hits.
-pub(crate) fn topology_until_with_plugins(
+pub(crate) fn topology_until_with_plugin_set(
   cfg: DaemonCfg,
   plugin_set: &PluginSet,
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
+  if !plugin_set.is_empty() {
+    log::warn!(
+      "anydbd: {} Rust plugin entries require the pg feature and are not applied",
+      plugin_set.len()
+    );
+  }
+  let mut stop_tx_li = Vec::with_capacity(worker_cnt);
+  let mut stop_pair_li = Vec::with_capacity(worker_cnt);
+  for _ in 0..worker_cnt {
+    let (tx, rx) = mpmc::bounded_async::<()>(1);
+    stop_tx_li.push(tx);
+    stop_pair_li.push(rx);
+  }
+  let stop_tx_share = stop_tx_li.clone();
   let place = if cfg.engine.pin_cpu_li.is_empty() {
     Placement::Auto
   } else {
     Placement::PinList(cfg.engine.pin_cpu_li.clone())
   };
-  let outcome_li = hio::run_each(worker_cnt, place, move |_ctx| {
+  let outcome_li = hio::run_each(worker_cnt, place, move |ctx| {
     let worker_cfg = cfg.clone();
-    let worker_stop = stop_rx.clone();
+    let external_rx = stop_rx.clone();
+    let my_rx = stop_pair_li[ctx.core_idx].clone();
+    let signal_tx_li = stop_tx_share.clone();
     async move {
       let stop = Shutdown::new();
-      if !super::install_control(stop.clone(), Rc::new(Cell::new(0_u64))) {
-        log::warn!("anydbd: no signal driver; SIGTERM handling is unavailable");
+      if ctx.core_idx == 0 {
+        let tx_li = signal_tx_li.clone();
+        spawn_local(async move {
+          let signal = Shutdown::new();
+          if !signal.arm() {
+            log::warn!("anydbd: no signal driver; SIGTERM handling is unavailable");
+          }
+          signal.wait().await;
+          for tx in &tx_li {
+            let _ = tx.try_send(());
+          }
+        });
       }
-      let watch = stop.clone();
+      let local = stop.clone();
       spawn_local(async move {
-        let _ = worker_stop.recv().await;
-        watch.trigger();
+        let external = external_rx;
+        let internal = my_rx;
+        select(internal.recv(), async {
+          let _ = external.recv().await;
+        })
+        .await;
+        local.trigger();
       });
-      if !plugin_set.is_empty() {
-        log::warn!(
-          "anydbd: {} Rust plugin entries require the pg feature and are not applied",
-          plugin_set.len()
-        );
+      let mut admin_error = None;
+      if ctx.core_idx == 0 {
+        let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
+          node_id: worker_cfg.engine.node_id.unwrap_or(0),
+          worker_core_cnt: worker_cnt,
+          default_tenant_timeout_ms: {
+            let ms = worker_cfg.engine.default_tenant_timeout.statement_ms;
+            (ms != 0).then_some(ms)
+          },
+          ..MetricsSnapshot::default()
+        }));
+        let error = Rc::new(RefCell::new(None));
+        let admin_stop = stop.clone();
+        let admin_err = Rc::clone(&error);
+        let admin_addr = worker_cfg.admin_listen;
+        spawn_local(async move {
+          if let Err(err) = admin::serve(
+            admin_addr,
+            snapshot,
+            Rc::new(RuntimeMetric::new()),
+            Rc::new(RefCell::new(Vec::new())),
+            admin_stop.clone(),
+          )
+          .await
+          {
+            {
+              let mut slot = admin_err.borrow_mut();
+              if slot.is_none() {
+                *slot = Some(err);
+              }
+            }
+            admin_stop.trigger();
+          }
+        });
+        admin_error = Some(error);
       }
-      serve_core(&worker_cfg, &stop)
-        .await
-        .map_err(|err| err.to_string())
+      let result = serve_core(&worker_cfg, &stop).await;
+      if result.is_err() {
+        for tx in &signal_tx_li {
+          let _ = tx.try_send(());
+        }
+      }
+      let admin_failure = admin_error.and_then(|slot| slot.borrow_mut().take());
+      match (result, admin_failure) {
+        (Err(err), _) => Err(err.to_string()),
+        (Ok(()), Some(err)) => Err(err.to_string()),
+        (Ok(()), None) => Ok(()),
+      }
     }
   })
   .map_err(|err| Error::Server(format!("topology boot failed: {err}")))?;
+  let mut failure = None;
   for outcome in outcome_li {
     if let Err(err) = outcome {
-      return Err(Error::Server(err));
+      failure.get_or_insert_with(|| Error::Server(err));
     }
   }
-  Ok(())
+  match failure {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
 }

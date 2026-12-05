@@ -701,6 +701,120 @@ async fn allow_mode_retries_plaintext_rejection_over_tls() -> io::Result<()> {
 }
 
 #[hio::test]
+async fn scram_without_sasl_final_is_rejected() -> io::Result<()> {
+  let (listener, port) = listener()?;
+  let server = async move {
+    let Incoming::Conn(mut conn) = listener.accept().await? else {
+      return Err(io::Error::other("cancel request instead of a connection"));
+    };
+    let _ = conn.read_startup().await?;
+    let secret = ServerSecret::from_password(b"secret", b"0123456789abcdef", 4_096)
+      .map_err(|error| io::Error::other(error.to_string()))?;
+    send_be(
+      &mut conn,
+      BeMessage::AuthenticationSasl {
+        method_li: Cow::Borrowed(&[SCRAM_SHA_256][..]),
+      },
+    )
+    .await?;
+    let (tag, body) = next_frame(&mut conn).await?;
+    if tag != b'p' {
+      return Err(io::Error::other("expected SASL initial response"));
+    }
+    let data = sasl_initial(&body)?;
+    let client_first =
+      from_utf8(data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut exchange = ServerExchange::new(&secret, [9_u8; 18]);
+    let server_first = exchange
+      .client_first(client_first)
+      .map_err(|error| io::Error::other(error.to_string()))?;
+    send_be(
+      &mut conn,
+      BeMessage::AuthenticationSaslContinue {
+        data: server_first.as_bytes(),
+      },
+    )
+    .await?;
+    let (tag, body) = next_frame(&mut conn).await?;
+    if tag != b'p' {
+      return Err(io::Error::other("expected SASL response"));
+    }
+    let client_final =
+      from_utf8(&body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let _ = exchange
+      .client_final(client_final)
+      .map_err(|error| io::Error::other(error.to_string()))?;
+    // Skip AuthenticationSaslFinal to simulate a peer that never proved it
+    // knows the server key.
+    send_be(&mut conn, BeMessage::AuthenticationOk).await
+  };
+  let client = async move {
+    let cfg = ClientCfg {
+      host: String::from("127.0.0.1"),
+      port,
+      user: String::from("alice"),
+      password: String::from("secret"),
+      database: None,
+      tenant: None,
+      keyspace: None,
+      application_name: String::from("anydb_test"),
+      ssl: SslMode::Disable,
+    };
+    let error = PgClient::connect(&cfg)
+      .await
+      .expect_err("a skipped SASL final must be rejected");
+    assert!(error.to_string().contains("SASL"), "{error}");
+    Ok::<(), io::Error>(())
+  };
+  hio::try_join(server, client).await?;
+  Ok(())
+}
+
+#[hio::test]
+async fn short_backend_key_secret_is_rejected() -> io::Result<()> {
+  let (listener, port) = listener()?;
+  let server = async move {
+    let Incoming::Conn(mut conn) = listener.accept().await? else {
+      return Err(io::Error::other("cancel request instead of a connection"));
+    };
+    let _ = conn.read_startup().await?;
+    send_be(&mut conn, BeMessage::AuthenticationOk).await?;
+    // Encode the invalid one-byte secret by hand: the shared encoder rejects it.
+    let mut body = Vec::with_capacity(5);
+    body.extend_from_slice(&7_i32.to_be_bytes());
+    body.push(1);
+    conn.write_frame(b'K', &body).await?;
+    send_be(
+      &mut conn,
+      BeMessage::ReadyForQuery {
+        status: TransactionStatus::Idle,
+      },
+    )
+    .await
+  };
+  let client = async move {
+    let cfg = ClientCfg {
+      host: String::from("127.0.0.1"),
+      port,
+      user: String::from("alice"),
+      password: String::from("secret"),
+      database: None,
+      tenant: None,
+      keyspace: None,
+      application_name: String::from("anydb_test"),
+      ssl: SslMode::Disable,
+    };
+    let error = PgClient::connect(&cfg)
+      .await
+      .expect_err("a one-byte cancel secret must be rejected");
+    assert!(error.to_string().contains("backend key secret"), "{error}");
+    Ok::<(), io::Error>(())
+  };
+  hio::try_join(server, client).await?;
+  Ok(())
+}
+
+#[hio::test]
 async fn target_compound_user_drops_the_inherited_tenant() -> io::Result<()> {
   let (listener, port) = listener()?;
   let server = async move {

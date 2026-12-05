@@ -74,7 +74,7 @@ async fn reply(stream: &mut TcpStream, body: &str) -> io::Result<()> {
 }
 
 async fn pd_server(listener: TcpListener, reply_body: PdReply) -> io::Result<()> {
-  for _ in 0..4 {
+  for _ in 0..5 {
     let (mut stream, _peer) = listener.accept().await?;
     let request = read_request(&mut stream).await?;
     let path = request.split(' ').nth(1).unwrap_or_default();

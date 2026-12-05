@@ -19,8 +19,6 @@ use crate::error::{Error, Result};
 pub const PROJECT: &str = "anydbd";
 /// Version reported by `-v`.
 pub const VERSION: [u64; 3] = [0, 1, 0];
-/// Default PostgreSQL listener.
-pub const DEFAULT_PLAIN_LISTEN: &str = "127.0.0.1:5432";
 /// Default keyspace prefix shared by every engine.
 pub const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
 /// Default admin listener.
@@ -127,6 +125,8 @@ pub struct FileCfg {
   pub keyspace_prefix: Option<String>,
   /// Explicit 24-bit keyspace identifier.
   pub keyspace_id: Option<u32>,
+  /// Globally unique compute-node identifier.
+  pub node_id: Option<u32>,
   /// Create the keyspace through PD when it is missing.
   pub auto_create_keyspace: Option<bool>,
   /// SQL worker cores.
@@ -226,6 +226,7 @@ pub fn configure_cmd(cmd: Command) -> Command {
         "auto-create-keyspace",
         "create the keyspace through PD when absent (true or false)",
       ),
+      text_arg("node-id", "globally unique compute-node identifier"),
       text_arg("worker-core-cnt", "number of SQL worker cores"),
       text_arg("pin-cpu-li", "comma separated CPU ids"),
       text_arg(
@@ -245,7 +246,7 @@ pub fn configure_cmd(cmd: Command) -> Command {
       text_arg("grpc-gzip-level", "gzip level"),
       text_arg("grpc-compress-min-byte", "minimum compressed body size"),
       text_arg("grpc-max-decode-byte", "largest decoded response body"),
-      text_arg("autoid-max-entries", "resident auto-increment windows"),
+      text_arg("autoid-max-entry", "resident auto-increment windows").alias("autoid-max-entries"),
       text_arg("autoid-min-step", "first auto-increment step"),
       text_arg("autoid-max-step", "largest 64-bit auto-increment step"),
       text_arg("autoid-max-step-i32", "largest 32-bit auto-increment step"),
@@ -335,9 +336,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   let keyspace = text(matches, "keyspace-prefix")
     .or(file.keyspace_prefix.clone())
     .unwrap_or_else(|| String::from(DEFAULT_KEYSPACE_PREFIX));
-  let legacy_plain = text(matches, "plain-listen").or(file.plain_listen.clone());
-  let legacy_tls = text(matches, "tls-listen").or(file.tls_listen.clone());
-  let engine_li = build_engine_li(matches, &file, legacy_plain, legacy_tls)?;
+  let engine_li = build_engine_li(matches, &file)?;
   let keyspace_id = match text(matches, "keyspace-id") {
     Some(raw) => Some(parse_keyspace_id(&raw)?),
     None => match file.keyspace_id {
@@ -345,6 +344,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
       None => None,
     },
   };
+  let node_id = parse_or(matches, "node-id", file.node_id)?;
   let worker_core_cnt = match text(matches, "worker-core-cnt") {
     Some(raw) => raw
       .parse()
@@ -408,34 +408,34 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     accept_encoding: true,
   };
 
+  let base = AnyDbConfig::default();
   let autoid_file = file.autoid.unwrap_or_default();
-  let defaults = AnyDbConfig::default().autoid;
-  let mut autoid = defaults;
+  let mut autoid = base.autoid;
   autoid.max_entry =
-    parse_or(matches, "autoid-max-entries", autoid_file.max_entry)?.unwrap_or(defaults.max_entry);
+    parse_or(matches, "autoid-max-entry", autoid_file.max_entry)?.unwrap_or(base.autoid.max_entry);
   autoid.min_step =
-    parse_or(matches, "autoid-min-step", autoid_file.min_step)?.unwrap_or(defaults.min_step);
+    parse_or(matches, "autoid-min-step", autoid_file.min_step)?.unwrap_or(base.autoid.min_step);
   autoid.max_step =
-    parse_or(matches, "autoid-max-step", autoid_file.max_step)?.unwrap_or(defaults.max_step);
+    parse_or(matches, "autoid-max-step", autoid_file.max_step)?.unwrap_or(base.autoid.max_step);
   autoid.max_step_i32 = parse_or(matches, "autoid-max-step-i32", autoid_file.max_step_i32)?
-    .unwrap_or(defaults.max_step_i32);
+    .unwrap_or(base.autoid.max_step_i32);
   autoid.ttl_ms =
-    parse_or(matches, "autoid-ttl-ms", autoid_file.ttl_ms)?.unwrap_or(defaults.ttl_ms);
+    parse_or(matches, "autoid-ttl-ms", autoid_file.ttl_ms)?.unwrap_or(base.autoid.ttl_ms);
 
   let usage = file.usage.unwrap_or_default();
   if matches.get_flag("mock") {
     pd_raw.clear();
   }
-  let pd_endpoint_li = split_csv(&pd_raw).into_iter().map(str::to_owned).collect();
+  let pd_endpoint_li = split_csv(&pd_raw).map(str::to_owned).collect();
   let engine = AnyDbConfig {
     pd_endpoint_li,
     keyspace,
     keyspace_id,
+    node_id,
     auto_create_keyspace: match text(matches, "auto-create-keyspace") {
       Some(raw) => parse_bool(&raw, "auto-create-keyspace")?,
       None => file.auto_create_keyspace.unwrap_or(true),
     },
-    node_id: None,
     worker_core_cnt,
     pin_cpu_li,
     default_tenant_timeout,
@@ -468,7 +468,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
       prefix: cold.prefix.unwrap_or_default(),
       cache_dir: cold.cache_dir.map(PathBuf::from),
     }),
-    ..AnyDbConfig::default()
+    ..base
   };
   let engine = engine.validate()?;
   let pg_cfg = engine_cfg_of(&engine_li, EngineKind::Pg)
@@ -492,6 +492,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     Some(raw) => parse_u64(&raw, "shutdown-grace-ms")?,
     None => file.shutdown_grace_ms.unwrap_or(DEFAULT_SHUTDOWN_GRACE_MS),
   };
+  validate_listener_li(&engine_li, admin_listen, &engine)?;
   Ok(DaemonCfg {
     engine,
     engine_li,
@@ -510,45 +511,33 @@ pub fn engine_cfg_of(engine_li: &[EngineCfg], kind: EngineKind) -> Option<&Engin
   engine_li.iter().find(|cfg| cfg.kind == kind)
 }
 
-/// Resolves every protocol engine listener with CLI > file section > legacy > default.
-fn build_engine_li(
-  matches: &ArgMatches,
-  file: &FileCfg,
-  legacy_plain: Option<String>,
-  legacy_tls: Option<String>,
-) -> Result<Vec<EngineCfg>> {
+/// Resolves every protocol engine listener with CLI > file section > default.
+///
+/// The PostgreSQL listeners additionally accept the legacy top-level
+/// `--plain-listen`/`plain_listen` spellings, but the engine-scoped flag and
+/// section always win so a `.nt` file can never override the command line.
+fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Vec<EngineCfg>> {
   let mut engine_li = Vec::with_capacity(EngineKind::ALL.len());
   for kind in EngineKind::ALL {
     let section = engine_section(file, kind);
-    let name = kind.as_str();
-    let enabled = match text(matches, &format!("{name}-enabled")) {
-      Some(raw) => parse_bool(&raw, &format!("{name}-enabled"))?,
+    let arg = engine_arg_name(kind);
+    let enabled = match text(matches, arg.enabled) {
+      Some(raw) => parse_bool(&raw, arg.enabled)?,
       None => section.and_then(|cfg| cfg.enabled).unwrap_or(true),
     };
-    let plain_arg = format!("{name}-plain-listen");
-    let plain_raw = text(matches, &plain_arg)
+    let pg_compat = kind == EngineKind::Pg;
+    let plain_raw = text(matches, arg.plain_listen)
+      .or_else(|| pg_compat.then(|| text(matches, "plain-listen")).flatten())
       .or_else(|| section.and_then(|cfg| cfg.plain_listen.clone()))
-      .or_else(|| {
-        if kind == EngineKind::Pg {
-          legacy_plain.clone()
-        } else {
-          None
-        }
-      })
+      .or_else(|| pg_compat.then(|| file.plain_listen.clone()).flatten())
       .unwrap_or_else(|| format!("127.0.0.1:{}", kind.default_port()));
-    let plain_listen = parse_addr(plain_raw, &plain_arg)?;
-    let tls_arg = format!("{name}-tls-listen");
-    let tls_raw = text(matches, &tls_arg)
+    let plain_listen = parse_addr(plain_raw, arg.plain_listen)?;
+    let tls_raw = text(matches, arg.tls_listen)
+      .or_else(|| pg_compat.then(|| text(matches, "tls-listen")).flatten())
       .or_else(|| section.and_then(|cfg| cfg.tls_listen.clone()))
-      .or_else(|| {
-        if kind == EngineKind::Pg {
-          legacy_tls.clone()
-        } else {
-          None
-        }
-      });
+      .or_else(|| pg_compat.then(|| file.tls_listen.clone()).flatten());
     let tls_listen = match tls_raw {
-      Some(raw) => Some(parse_addr(raw, &tls_arg)?),
+      Some(raw) => Some(parse_addr(raw, arg.tls_listen)?),
       None => None,
     };
     engine_li.push(EngineCfg {
@@ -559,6 +548,92 @@ fn build_engine_li(
     });
   }
   Ok(engine_li)
+}
+
+/// Engine-scoped command-line argument names of one protocol engine.
+struct EngineArg {
+  /// `--<engine>-enabled`.
+  enabled: &'static str,
+  /// `--<engine>-plain-listen`.
+  plain_listen: &'static str,
+  /// `--<engine>-tls-listen`.
+  tls_listen: &'static str,
+}
+
+/// Returns the engine-scoped argument names without building them at runtime.
+const fn engine_arg_name(kind: EngineKind) -> EngineArg {
+  match kind {
+    EngineKind::Pg => EngineArg {
+      enabled: "pg-enabled",
+      plain_listen: "pg-plain-listen",
+      tls_listen: "pg-tls-listen",
+    },
+    EngineKind::MariaDb => EngineArg {
+      enabled: "mariadb-enabled",
+      plain_listen: "mariadb-plain-listen",
+      tls_listen: "mariadb-tls-listen",
+    },
+    EngineKind::Oracle => EngineArg {
+      enabled: "oracle-enabled",
+      plain_listen: "oracle-plain-listen",
+      tls_listen: "oracle-tls-listen",
+    },
+    EngineKind::Valkey => EngineArg {
+      enabled: "valkey-enabled",
+      plain_listen: "valkey-plain-listen",
+      tls_listen: "valkey-tls-listen",
+    },
+  }
+}
+
+/// Rejects TLS listeners without material and duplicate listener ports.
+fn validate_listener_li(
+  engine_li: &[EngineCfg],
+  admin_listen: SocketAddr,
+  engine: &AnyDbConfig,
+) -> Result<()> {
+  let tls_listener = engine_li
+    .iter()
+    .any(|cfg| cfg.enabled && cfg.tls_listen.is_some());
+  if tls_listener {
+    if engine.tls_cert.is_none() || engine.tls_key.is_none() {
+      return Err(Error::Invalid(String::from(
+        "tls_listen requires tls_cert and tls_key",
+      )));
+    }
+    if engine.tls_mode == TlsMode::Disabled {
+      return Err(Error::Invalid(String::from(
+        "tls_listen requires tls_mode allow or require",
+      )));
+    }
+  }
+  let mut port_li: Vec<(u16, &'static str)> = Vec::with_capacity(engine_li.len() * 2 + 1);
+  for cfg in engine_li.iter().filter(|cfg| cfg.enabled) {
+    for (name, addr) in [("plain", Some(cfg.plain_listen)), ("tls", cfg.tls_listen)] {
+      let Some(addr) = addr else {
+        continue;
+      };
+      if addr.port() == 0 {
+        continue;
+      }
+      if port_li.iter().any(|(port, _)| *port == addr.port()) {
+        return Err(Error::Invalid(format!(
+          "{} {} listener port {} conflicts with another listener",
+          cfg.kind.as_str(),
+          name,
+          addr.port()
+        )));
+      }
+      port_li.push((addr.port(), name));
+    }
+  }
+  if admin_listen.port() != 0 && port_li.iter().any(|(port, _)| *port == admin_listen.port()) {
+    return Err(Error::Invalid(format!(
+      "admin listener port {} conflicts with an engine listener",
+      admin_listen.port()
+    )));
+  }
+  Ok(())
 }
 
 fn engine_section(file: &FileCfg, kind: EngineKind) -> Option<&EngineFileCfg> {
@@ -597,14 +672,25 @@ where
   }
 }
 
-/// Parses one textual boolean argument.
+/// Parses one textual boolean argument without allocating a folded copy.
 fn parse_bool(raw: &str, name: &str) -> Result<bool> {
-  match raw.trim().to_ascii_lowercase().as_str() {
-    "true" | "on" | "1" | "yes" => Ok(true),
-    "false" | "off" | "0" | "no" => Ok(false),
-    _ => Err(Error::Invalid(format!(
+  let value = raw.trim();
+  if value.eq_ignore_ascii_case("true")
+    || value.eq_ignore_ascii_case("on")
+    || value.eq_ignore_ascii_case("yes")
+    || value == "1"
+  {
+    Ok(true)
+  } else if value.eq_ignore_ascii_case("false")
+    || value.eq_ignore_ascii_case("off")
+    || value.eq_ignore_ascii_case("no")
+    || value == "0"
+  {
+    Ok(false)
+  } else {
+    Err(Error::Invalid(format!(
       "invalid boolean `{raw}` for {name}"
-    ))),
+    )))
   }
 }
 
@@ -618,7 +704,6 @@ fn parse_u64(raw: &str, name: &str) -> Result<u64> {
 /// Parses a comma separated CPU list.
 fn parse_cpu_li(raw: &str) -> Result<Vec<u16>> {
   split_csv(raw)
-    .into_iter()
     .map(|item| {
       item
         .parse()
@@ -652,11 +737,10 @@ fn parse_tls_mode(raw: &str) -> Result<TlsMode> {
   }
 }
 
-/// Splits a comma separated list, trimming empty entries.
-fn split_csv(raw: &str) -> Vec<&str> {
+/// Splits a comma separated list, trimming empty entries without collecting.
+fn split_csv(raw: &str) -> impl Iterator<Item = &str> {
   raw
     .split(',')
     .map(str::trim)
     .filter(|item| !item.is_empty())
-    .collect()
 }
