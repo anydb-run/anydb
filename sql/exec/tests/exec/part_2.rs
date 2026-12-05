@@ -212,3 +212,60 @@ fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn cmp_datum_orders_oid_and_non_finite_numeric_against_int8() {
+  let int8 = OwnedDatum::Int8(7);
+  let oid = OwnedDatum::Oid(7);
+  assert_eq!(cmp_datum(&oid, &int8), Ordering::Equal);
+  assert_eq!(cmp_datum(&int8, &oid), Ordering::Equal);
+  assert_eq!(cmp_datum(&oid, &OwnedDatum::Uint4(8)), Ordering::Less);
+  assert_eq!(cmp_datum(&oid, &OwnedDatum::Float8(7.5)), Ordering::Less);
+  let exact = OwnedDatum::Numeric(SqlDecimal::finite("7.00".parse().expect("decimal")));
+  assert_eq!(cmp_datum(&oid, &exact), Ordering::Equal);
+  assert_eq!(cmp_datum(&exact, &oid), Ordering::Equal);
+
+  for (special, order) in [
+    (SqlDecimal::NaN, Ordering::Greater),
+    (SqlDecimal::Infinity, Ordering::Greater),
+    (SqlDecimal::NegInfinity, Ordering::Less),
+  ] {
+    let numeric = OwnedDatum::Numeric(special);
+    assert_eq!(cmp_datum(&numeric, &int8), order);
+    assert_eq!(cmp_datum(&int8, &numeric), order.reverse());
+  }
+}
+
+fn pk_bytes(value: &OwnedDatum, col_ty: SqlType) -> Vec<u8> {
+  let mut buf = IndexKeyBuf::new();
+  encode_pk_col_bytes(value, col_ty, &mut buf).expect("pk column is encodable");
+  buf.into_vec()
+}
+
+fn key_bytes(datum: Datum<'_>) -> Vec<u8> {
+  let mut buf = IndexKeyBuf::new();
+  encode_key_col_into(datum, &mut buf).expect("key datum is encodable");
+  buf.into_vec()
+}
+
+#[test]
+fn encode_pk_col_bytes_widens_extended_types() {
+  assert_eq!(
+    pk_bytes(&OwnedDatum::Float4(1.5), SqlType::BinaryFloat),
+    key_bytes(Datum::Float8(f64::from(1.5_f32)))
+  );
+  assert_eq!(
+    pk_bytes(&OwnedDatum::Float8(2.5), SqlType::BinaryDouble),
+    key_bytes(Datum::Float8(2.5))
+  );
+  assert_eq!(
+    pk_bytes(&OwnedDatum::Uint8(7), SqlType::Set64),
+    key_bytes(Datum::Uint8(7))
+  );
+  for kind in [SqlType::Xid, SqlType::Cid] {
+    assert_eq!(
+      pk_bytes(&OwnedDatum::Uint4(7), kind),
+      key_bytes(Datum::Uint8(7))
+    );
+  }
+}

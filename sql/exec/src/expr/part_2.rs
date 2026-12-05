@@ -7,15 +7,15 @@ fn cmp_numeric_mixed(left: &OwnedDatum, right: &OwnedDatum) -> Option<Ordering> 
   match (left, right) {
     (OwnedDatum::Numeric(left), OwnedDatum::Numeric(right)) => Some(left.cmp(right)),
     (OwnedDatum::Numeric(numeric), datum) => {
-      if let Some(decimal) = decimal_of(datum) {
-        return numeric.to_big_decimal().map(|left| left.cmp(&decimal));
+      if let Some(other) = sql_decimal_of(datum) {
+        return Some(numeric.cmp(&other));
       }
       let float = float_of(datum)?;
       Some(cmp_f64(numeric.to_f64_lossy()?, float))
     }
     (datum, OwnedDatum::Numeric(numeric)) => {
-      if let Some(decimal) = decimal_of(datum) {
-        return numeric.to_big_decimal().map(|right| decimal.cmp(&right));
+      if let Some(other) = sql_decimal_of(datum) {
+        return Some(other.cmp(numeric));
       }
       let float = float_of(datum)?;
       Some(cmp_f64(float, numeric.to_f64_lossy()?))
@@ -28,22 +28,25 @@ fn cmp_numeric_mixed(left: &OwnedDatum, right: &OwnedDatum) -> Option<Ordering> 
   }
 }
 
-/// Exact decimal form of an integer datum.
-fn decimal_of(value: &OwnedDatum) -> Option<BigDecimal> {
-  let number = match value {
-    OwnedDatum::Int1(value) => i128::from(*value),
-    OwnedDatum::Int2(value) => i128::from(*value),
-    OwnedDatum::Int4(value) => i128::from(*value),
-    OwnedDatum::Int8(value) => i128::from(*value),
-    OwnedDatum::Int128(value) => *value,
-    OwnedDatum::Uint1(value) => i128::from(*value),
-    OwnedDatum::Uint2(value) => i128::from(*value),
-    OwnedDatum::Uint4(value) => i128::from(*value),
-    OwnedDatum::Uint8(value) => i128::from(*value),
-    OwnedDatum::Uint128(value) => i128::try_from(*value).ok()?,
+/// Exact decimal form of every integer datum, including `Oid`.
+fn sql_decimal_of(value: &OwnedDatum) -> Option<SqlDecimal> {
+  Some(match value {
+    OwnedDatum::Int1(value) => SqlDecimal::small(i128::from(*value), 0),
+    OwnedDatum::Int2(value) => SqlDecimal::small(i128::from(*value), 0),
+    OwnedDatum::Int4(value) => SqlDecimal::small(i128::from(*value), 0),
+    OwnedDatum::Int8(value) => SqlDecimal::small(i128::from(*value), 0),
+    OwnedDatum::Int128(value) => SqlDecimal::small(*value, 0),
+    OwnedDatum::Uint1(value) => SqlDecimal::small(i128::from(*value), 0),
+    OwnedDatum::Uint2(value) => SqlDecimal::small(i128::from(*value), 0),
+    OwnedDatum::Uint4(value) => SqlDecimal::small(i128::from(*value), 0),
+    OwnedDatum::Uint8(value) => SqlDecimal::small(i128::from(*value), 0),
+    OwnedDatum::Uint128(value) => i128::try_from(*value).map_or_else(
+      |_| SqlDecimal::finite(BigDecimal::from(*value)),
+      |value| SqlDecimal::small(value, 0),
+    ),
+    OwnedDatum::Oid(value) => SqlDecimal::small(i128::from(*value), 0),
     _ => return None,
-  };
-  Some(BigDecimal::from(number))
+  })
 }
 
 /// Floating value of a floating datum.
@@ -68,6 +71,7 @@ fn integer_as_f64(value: &OwnedDatum) -> Option<f64> {
     OwnedDatum::Uint4(value) => f64::from(*value),
     OwnedDatum::Uint8(value) => *value as f64,
     OwnedDatum::Uint128(value) => *value as f64,
+    OwnedDatum::Oid(value) => f64::from(*value),
     _ => return None,
   })
 }
@@ -91,6 +95,7 @@ fn int_key(value: &OwnedDatum) -> Option<IntKey> {
     OwnedDatum::Uint4(value) => IntKey::Unsigned(u128::from(*value)),
     OwnedDatum::Uint8(value) => IntKey::Unsigned(u128::from(*value)),
     OwnedDatum::Uint128(value) => IntKey::Unsigned(*value),
+    OwnedDatum::Oid(value) => IntKey::Unsigned(u128::from(*value)),
     _ => return None,
   })
 }

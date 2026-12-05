@@ -121,7 +121,9 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     | SqlType::Uint4
     | SqlType::Uint8
     | SqlType::Oid
-    | SqlType::Set64 => uint_datum(decode_v2_u64(raw)?, pg_type)?,
+    | SqlType::Set64
+    | SqlType::Xid
+    | SqlType::Cid => uint_datum(decode_v2_u64(raw)?, pg_type)?,
     SqlType::Float4 | SqlType::Float8 | SqlType::BinaryFloat | SqlType::BinaryDouble => {
       let chunk: [u8; 8] = raw
         .try_into()
@@ -198,7 +200,7 @@ fn uint_datum(value: u64, pg_type: SqlType) -> Result<OwnedDatum> {
     SqlType::Uint2 => {
       OwnedDatum::Uint2(u16::try_from(value).map_err(|_| Error::CorruptRow("uint2 out of range"))?)
     }
-    SqlType::Uint4 => {
+    SqlType::Uint4 | SqlType::Xid | SqlType::Cid => {
       OwnedDatum::Uint4(u32::try_from(value).map_err(|_| Error::CorruptRow("uint4 out of range"))?)
     }
     SqlType::Oid => {
@@ -660,7 +662,9 @@ fn push_checksum_stream_v2(
     | SqlType::Uint4
     | SqlType::Uint8
     | SqlType::Oid
-    | SqlType::Set64 => {
+    | SqlType::Set64
+    | SqlType::Xid
+    | SqlType::Cid => {
       let value = decode_v2_u64(raw).map_err(|_| AnyDbTupleError::InvalidLength {
         kind: "unsigned v2 integer",
         actual: raw.len(),

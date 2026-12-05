@@ -40,7 +40,7 @@ pub use copr::{
   FLAG_TRUNCATE_AS_WARNING, MAX_PAGING_SIZE, PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, aggregate,
   column_ref, compare, compile_expr_ir, decode_select, field_type, field_type_of_column,
   float_literal, int_literal, order_by, pushdown_policy, text_literal, uint_literal,
-  vector_distance, vector_literal,
+  vector_distance, vector_literal, wider_sql_type,
 };
 pub use error::{KvError, KvResult, LockedKey};
 pub use keyspace::{
