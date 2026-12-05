@@ -177,7 +177,7 @@ fn unix_day_tracks_the_civil_calendar() -> TestResult {
 }
 
 #[test]
-fn unix_day_rejects_invalid_calendar_fields() {
+fn unix_day_rejects_invalid_calendar_field() {
   let invalid_li = [
     civil(0, 1, 1),
     civil(2024, 0, 1),

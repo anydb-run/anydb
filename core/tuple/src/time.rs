@@ -216,7 +216,7 @@ impl MyTime {
   /// month, and out-of-range time fields with [`Error::Temporal`].
   pub fn to_unix_day(self) -> Result<i32> {
     self.check_calendar()?;
-    let day = days_from_civil(self.year, self.month, self.day);
+    let day = day_from_civil(self.year, self.month, self.day);
     i32::try_from(day).map_err(|_| Error::Temporal("year"))
   }
 
@@ -275,9 +275,9 @@ const fn day_in_month(year: u32, month: u32) -> u32 {
 
 /// Days from 1970-01-01 to a validated proleptic Gregorian date.
 ///
-/// Howard Hinnant's `days_from_civil`, kept in `i64` so the public `year`
-/// field cannot silently overflow the `i32` result.
-fn days_from_civil(year: u32, month: u32, day: u32) -> i64 {
+/// Howard Hinnant's civil-to-day algorithm, kept in `i64` so the public
+/// `year` field cannot silently overflow the `i32` result.
+fn day_from_civil(year: u32, month: u32, day: u32) -> i64 {
   let year = i64::from(year) - if month <= 2 { 1 } else { 0 };
   let era = year / 400;
   let yoe = year - era * 400;

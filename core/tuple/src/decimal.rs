@@ -330,8 +330,8 @@ pub fn decode_chunk_decimal(raw: &[u8]) -> Result<SqlDecimal> {
   let mut word_li = [0_u32; WORD_BUF_LEN];
   for (index, word) in word_li[..used].iter_mut().enumerate() {
     let start = CHUNK_WORD_OFF + index * WORD_SIZE;
-    let bytes = raw.get(start..start + WORD_SIZE).ok_or(Error::Decimal)?;
-    let value = u32::from_le_bytes(bytes.try_into().map_err(|_| Error::Decimal)?);
+    let raw_word = raw.get(start..start + WORD_SIZE).ok_or(Error::Decimal)?;
+    let value = u32::from_le_bytes(raw_word.try_into().map_err(|_| Error::Decimal)?);
     if value > WORD_MAX {
       return Err(Error::Decimal);
     }

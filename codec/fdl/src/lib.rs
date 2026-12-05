@@ -24,6 +24,8 @@ pub use error::{Error, ErrorKind, Result};
 pub use meta::{ForyDeclKind, ForyFieldMeta, ForySchemaMeta};
 pub use render::render_rust;
 
+use crate::check::validate;
+
 /// Parses a `.fdl` source string without semantic validation.
 pub fn parse(src: &str) -> Result<FdlFile<'_>> {
   parse::parse(src)
@@ -32,7 +34,7 @@ pub fn parse(src: &str) -> Result<FdlFile<'_>> {
 /// Parses and fully validates a `.fdl` source string.
 pub fn parse_checked(src: &str) -> Result<FdlFile<'_>> {
   let file = parse(src)?;
-  file.validate()?;
+  validate(&file)?;
   Ok(file)
 }
 

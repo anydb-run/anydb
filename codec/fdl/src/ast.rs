@@ -6,7 +6,7 @@
 
 use hipstr::LocalHipStr;
 
-use crate::{check::validate, error::Result, render::render_rust};
+use crate::{error::Result, render::render_rust};
 
 /// One-based source location of a token or declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,16 +32,6 @@ pub struct FdlFile<'a> {
 }
 
 impl<'a> FdlFile<'a> {
-  /// Original source text.
-  pub fn source(&self) -> &'a str {
-    self.source
-  }
-
-  /// Validates tags, enum values, type references and value cycles.
-  pub fn validate(&self) -> Result<()> {
-    validate(self)
-  }
-
   /// Renders this schema as a self-contained Rust model.
   pub fn render_rust(&self) -> Result<String> {
     render_rust(self)
