@@ -79,6 +79,8 @@ pub(crate) fn signed_datum(kind: SqlType, value: i128) -> Result<Datum<'static>>
     SqlType::Int4 => Datum::Int4(i32::try_from(value).map_err(|_| out_of_range())?),
     SqlType::Int8 => Datum::Int8(i64::try_from(value).map_err(|_| out_of_range())?),
     SqlType::Int128 => Datum::Int128(value),
+    // `year` shares the `int2` storage width.
+    SqlType::Year => Datum::Int2(i16::try_from(value).map_err(|_| out_of_range())?),
     _ => {
       return Err(Error::InvalidCast {
         from: SqlType::Int128.name(),
@@ -144,6 +146,9 @@ pub(crate) fn numeric_as_f64(datum: Datum<'_>) -> Result<f64> {
     Datum::Numeric(num) => num
       .to_f64_lossy()
       .ok_or_else(|| Error::NumericOutOfRange("float conversion"))?,
+    // `integer_value` cannot hold a value above `i128::MAX`, so widen the
+    // unsigned 128-bit type directly instead of reporting a type mismatch.
+    Datum::Uint128(value) => value as f64,
     other => {
       let integer = integer_value(other).ok_or(Error::TypeMismatch {
         expected: "numeric",

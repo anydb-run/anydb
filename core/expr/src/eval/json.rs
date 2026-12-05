@@ -297,9 +297,9 @@ fn parse(datum: Datum<'_>) -> Result<Value> {
 
 /// Implements PostgreSQL's `jsonb || jsonb` operator.
 ///
-/// Objects merge right-to-left, arrays concatenate, and mixed operands form a
-/// two-element array.
-fn concat_doc<'a>(mut left: Value, right: Value, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+/// Objects merge right-to-left, arrays concatenate, and a non-array operand is
+/// treated as a single-element array whose position follows the array side.
+fn concat_doc<'a>(mut left: Value, mut right: Value, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let merged = match (left.get_type(), right.get_type()) {
     (JsonType::Object, JsonType::Object) => {
       let Some(target) = left.as_object_mut() else {
@@ -322,6 +322,20 @@ fn concat_doc<'a>(mut left: Value, right: Value, ctx: &'a EvalCtx<'a>) -> Result
       };
       target.extend(source.iter());
       left
+    }
+    (JsonType::Array, _) => {
+      let Some(target) = left.as_array_mut() else {
+        return Err(Error::Json("malformed document"));
+      };
+      target.push(right);
+      left
+    }
+    (_, JsonType::Array) => {
+      let Some(target) = right.as_array_mut() else {
+        return Err(Error::Json("malformed document"));
+      };
+      target.insert(0, left);
+      right
     }
     _ => {
       let mut text = String::from("[");

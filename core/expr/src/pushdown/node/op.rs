@@ -144,6 +144,12 @@ fn arithmetic_info(
     return (TiKvPushdownPolicy::LocalOnly, None, None);
   }
   if is_float(left.kind) || is_float(right.kind) {
+    // TiKV evaluates every `Real` operation as `f64`; PostgreSQL rounds a
+    // `float4 op float4` result back to `float4` and reports overflow, so that
+    // pair cannot be pushed. Any `float8` operand keeps the wider result.
+    if left.kind == Some(SqlType::Float4) && right.kind == Some(SqlType::Float4) {
+      return (TiKvPushdownPolicy::LocalOnly, None, None);
+    }
     if !(widens_f64(left.kind) && widens_f64(right.kind)) {
       return (TiKvPushdownPolicy::LocalOnly, None, None);
     }
@@ -190,7 +196,11 @@ fn div_mod_policy(
     return TiKvPushdownPolicy::LocalOnly;
   }
   if is_float(left.kind) || is_float(right.kind) {
-    if eval_policy.div_by_zero_null || !(widens_f64(left.kind) && widens_f64(right.kind)) {
+    let narrow_real = left.kind == Some(SqlType::Float4) && right.kind == Some(SqlType::Float4);
+    if eval_policy.div_by_zero_null
+      || narrow_real
+      || !(widens_f64(left.kind) && widens_f64(right.kind))
+    {
       return TiKvPushdownPolicy::LocalOnly;
     }
     return base.merge(TiKvPushdownPolicy::GuardPushable(
@@ -283,6 +293,12 @@ pub(super) fn cast_policy(
     };
   }
   if is_float(Some(to)) {
+    // TiKV evaluates `Cast*AsReal` in `f64` and never rounds the result back
+    // to `f32`; the identity cast was handled above, so every remaining
+    // narrowing or widening cast into `float4` stays local.
+    if to == SqlType::Float4 {
+      return TiKvPushdownPolicy::LocalOnly;
+    }
     return match child.kind {
       // A 32-bit-or-narrower integer is exact in `f64`; a 64-bit integer can
       // lose precision, so it stays local.

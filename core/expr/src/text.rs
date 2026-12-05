@@ -239,18 +239,24 @@ pub(crate) fn char_offset(text: &str, index: usize) -> usize {
 /// SQL `substr`: one-based start, optional character length.
 pub(crate) fn substr(text: &str, start: i64, len: Option<i64>) -> &str {
   let zero_based = start.saturating_sub(1);
-  let mut take = len.unwrap_or(i64::MAX);
-  if zero_based < 0 {
-    take = take.saturating_add(zero_based);
-  }
+  let begin = usize::try_from(zero_based.max(0)).unwrap_or(usize::MAX);
+  // A two-argument `substr` consumes no length budget, so a start at or below
+  // the first character still yields the whole suffix.
+  let Some(len) = len else {
+    return &text[char_offset(text, begin)..];
+  };
+  // A start before the first character removes that many characters from the
+  // requested length.
+  let take = if zero_based < 0 {
+    len.saturating_add(zero_based)
+  } else {
+    len
+  };
   if take <= 0 {
     return "";
   }
-  let begin = zero_based.max(0) as usize;
   let end = begin.saturating_add(usize::try_from(take).unwrap_or(usize::MAX));
-  let start_byte = char_offset(text, begin);
-  let end_byte = char_offset(text, end);
-  &text[start_byte..end_byte]
+  &text[char_offset(text, begin)..char_offset(text, end)]
 }
 
 /// SQL `strpos`: one-based character position of `needle`, or zero.

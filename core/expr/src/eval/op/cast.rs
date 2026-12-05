@@ -68,8 +68,9 @@ pub(crate) fn cast_value<'a>(
     return cast_to_integer(value, SqlType::Int8);
   }
   match to {
-    SqlType::Float4 => Ok(Datum::Float4(cast_to_f32(value)?)),
-    SqlType::Float8 => Ok(Datum::Float8(cast_to_f64(value)?)),
+    // The multi-engine spellings share the PostgreSQL storage classes.
+    SqlType::Float4 | SqlType::BinaryFloat => Ok(Datum::Float4(cast_to_f32(value)?)),
+    SqlType::Float8 | SqlType::BinaryDouble => Ok(Datum::Float8(cast_to_f64(value)?)),
     SqlType::Numeric => Ok(Datum::Numeric(ctx.alloc_numeric(to_numeric(value)?))),
     SqlType::Bool => cast_to_bool(value),
     SqlType::Text
@@ -84,7 +85,7 @@ pub(crate) fn cast_value<'a>(
       })?;
       Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
-    SqlType::Bytea => cast_to_bytea(value, ctx),
+    SqlType::Bytea | SqlType::Raw | SqlType::Blob | SqlType::Clob => cast_to_bytea(value, ctx),
     SqlType::Uuid => cast_to_uuid(value),
     SqlType::Json | SqlType::Jsonb => cast_to_json(value, to, ctx),
     SqlType::Interval => cast_to_interval(value),
