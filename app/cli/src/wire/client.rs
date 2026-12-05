@@ -6,7 +6,7 @@ use anydb_net::IoStream;
 use anydb_pg_net::{Endpoint, Error as NetError, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
   BeMessage, ClientExchange, ErrorResponse, FeMessage, FeStartupPacket, FieldDescription,
-  PasswordMessage, ProtocolVersion, SCRAM_SHA_256, SaslInitialResponse, SaslResponse,
+  PasswordMessage, ProtoError, ProtocolVersion, SCRAM_SHA_256, SaslInitialResponse, SaslResponse,
   StartupParamBuilder, md5_password,
 };
 use hio::{buf::WriteRentExt, net::current_net_core};
@@ -401,7 +401,7 @@ impl PgClient {
             exchange = Some(client);
           }
           BeMessage::AuthenticationSaslContinue { data } => {
-            let text = from_utf8(data).map_err(anydb_pg_proto::ProtoError::from)?;
+            let text = from_utf8(data).map_err(ProtoError::from)?;
             let Some(client) = exchange.as_mut() else {
               return Err(Error::Wire(String::from("unexpected SASL continuation")));
             };
@@ -411,7 +411,7 @@ impl PgClient {
             }))?);
           }
           BeMessage::AuthenticationSaslFinal { data } => {
-            let text = from_utf8(data).map_err(anydb_pg_proto::ProtoError::from)?;
+            let text = from_utf8(data).map_err(ProtoError::from)?;
             let Some(client) = exchange.as_mut() else {
               return Err(Error::Wire(String::from("unexpected SASL completion")));
             };
