@@ -2,6 +2,8 @@
 
 use core::{cmp::Ordering, str::from_utf8};
 
+use itoa::Buffer;
+
 use super::{
   COUNT_MASK, JSONB_BIN_MAGIC, JsonbKind, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT,
   MAX_JSON_DEPTH, OFF_MASK, TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT,
@@ -554,7 +556,7 @@ impl<'a> JsonbValRef<'a> {
       TAG_TRUE => out.extend_from_slice(b"true"),
       TAG_INT64 => {
         if let Some(val) = self.as_i64() {
-          out.extend_from_slice(itoa::Buffer::new().format(val).as_bytes());
+          out.extend_from_slice(Buffer::new().format(val).as_bytes());
         }
       }
       TAG_NUMBER => out.extend_from_slice(self.data),

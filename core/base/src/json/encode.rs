@@ -1,6 +1,9 @@
 //! Indexed binary JSONB encoding from a parsed JSON value.
 
+use hipstr::LocalHipByt;
+use itoa::Buffer as ItoaBuffer;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
+use zmij::Buffer as ZmijBuffer;
 
 use super::{
   COUNT_MASK, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, MAX_JSON_DEPTH, OFF_MASK,
@@ -204,7 +207,7 @@ pub(crate) fn write_datum_payload(
       Ok(TAG_STRING)
     }
     Datum::Jsonb(raw) => {
-      let doc = super::super::JsonbDoc::from_raw_bytes(hipstr::LocalHipByt::from(raw))
+      let doc = super::super::JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
         .ok_or(Error::InvalidText("invalid jsonb datum"))?;
       out.extend_from_slice(&doc.as_bytes()[1..]);
       Ok(TAG_CONTAINER)
@@ -316,7 +319,7 @@ fn push_u64(value: u64, out: &mut Vec<u8>) -> Result<u32, Error> {
   match i64::try_from(value) {
     Ok(value) => push_i64(value, out),
     Err(_) => {
-      out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
+      out.extend_from_slice(ItoaBuffer::new().format(value).as_bytes());
       Ok(TAG_NUMBER)
     }
   }
@@ -326,7 +329,7 @@ fn push_i128(value: i128, out: &mut Vec<u8>) -> Result<u32, Error> {
   match i64::try_from(value) {
     Ok(value) => push_i64(value, out),
     Err(_) => {
-      out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
+      out.extend_from_slice(ItoaBuffer::new().format(value).as_bytes());
       Ok(TAG_NUMBER)
     }
   }
@@ -336,7 +339,7 @@ fn push_u128(value: u128, out: &mut Vec<u8>) -> Result<u32, Error> {
   match i64::try_from(value) {
     Ok(value) => push_i64(value, out),
     Err(_) => {
-      out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
+      out.extend_from_slice(ItoaBuffer::new().format(value).as_bytes());
       Ok(TAG_NUMBER)
     }
   }
@@ -354,7 +357,7 @@ fn push_f64(value: f64, out: &mut Vec<u8>) -> Result<u32, Error> {
     out.extend_from_slice(text.as_bytes());
     Ok(TAG_STRING)
   } else {
-    out.extend_from_slice(zmij::Buffer::new().format_finite(value).as_bytes());
+    out.extend_from_slice(ZmijBuffer::new().format_finite(value).as_bytes());
     Ok(TAG_NUMBER)
   }
 }

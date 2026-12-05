@@ -1,5 +1,6 @@
 //! Datum text and binary codecs, including extension integers and arrays.
 
+use anydb_base::JsonbRef;
 mod common;
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -788,10 +789,7 @@ fn temporal_and_extension_text_decode() {
       panic!("jsonb decoded to a non-jsonb datum");
     };
     let expected = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
-    assert_eq!(
-      anydb_base::JsonbRef::from_bytes(raw).unwrap(),
-      expected.as_ref()
-    );
+    assert_eq!(JsonbRef::from_bytes(raw).unwrap(), expected.as_ref());
   }
   assert_eq!(
     buf.decode_text(SqlType::PgLsn, b"1A2B3C4D/1").unwrap(),
@@ -846,10 +844,7 @@ fn temporal_and_extension_binary_decode() {
     panic!("jsonb decoded to a non-jsonb datum");
   };
   let expected = JsonbDoc::from_json_str("{}").unwrap();
-  assert_eq!(
-    anydb_base::JsonbRef::from_bytes(body).unwrap(),
-    expected.as_ref()
-  );
+  assert_eq!(JsonbRef::from_bytes(body).unwrap(), expected.as_ref());
 }
 
 #[test]

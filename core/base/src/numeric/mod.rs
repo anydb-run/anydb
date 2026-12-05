@@ -1,6 +1,7 @@
 //! PostgreSQL `numeric`: an arbitrary-precision decimal plus `NaN` and both
 //! infinities, with an inline 38-digit fast path for OLTP/OLAP hot paths.
 
+use itoa::Buffer;
 mod arith;
 mod parse;
 mod small;
@@ -610,9 +611,9 @@ impl PgNumeric {
           coef /= 10;
           exp += 1;
         }
-        out.extend_from_slice(itoa::Buffer::new().format(coef).as_bytes());
+        out.extend_from_slice(Buffer::new().format(coef).as_bytes());
         out.push(b'e');
-        out.extend_from_slice(itoa::Buffer::new().format(exp).as_bytes());
+        out.extend_from_slice(Buffer::new().format(exp).as_bytes());
       }
       Self::Big(value) => {
         if value.is_zero() {
@@ -629,7 +630,7 @@ impl PgNumeric {
         }
         out.extend_from_slice(digit_text.as_bytes());
         out.push(b'e');
-        out.extend_from_slice(itoa::Buffer::new().format(-exp).as_bytes());
+        out.extend_from_slice(Buffer::new().format(-exp).as_bytes());
       }
     }
   }

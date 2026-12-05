@@ -3,7 +3,8 @@
 use std::str::FromStr;
 
 use anydb_base::{
-  JSONB_BIN_MAGIC, JsonbDoc, JsonbRef, PgArray, PgArrayBuilder, PgArrayRef, PgNumeric, SqlType,
+  Datum, JSONB_BIN_MAGIC, JsonbDoc, JsonbRef, PgArray, PgArrayBuilder, PgArrayRef, PgNumeric,
+  SqlType,
 };
 
 fn array_buffer(flag: u8, ndim: u8, width: u16, oid: u32, len: u32) -> Vec<u8> {
@@ -63,7 +64,7 @@ fn direct_jsonb_encoding_preserves_array_dimensions() {
     builder.push_fixed_bytes(&value.to_le_bytes());
   }
   let array = builder.finish().unwrap();
-  let doc = anydb_base::jsonb_from_datum(anydb_base::Datum::Array(array.as_ref())).unwrap();
+  let doc = anydb_base::jsonb_from_datum(Datum::Array(array.as_ref())).unwrap();
   assert_eq!(doc.to_json_string(), "[[1,2],[3,4]]");
 }
 
@@ -154,9 +155,9 @@ fn numeric_scale_is_clamped_and_negative_fractions_truncate_to_zero() {
 fn jsonb_documents_reject_unvalidated_text_in_datum_json() {
   let doc = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
   let mut out = String::new();
-  anydb_base::write_datum_json(anydb_base::Datum::Jsonb(doc.as_bytes()), &mut out).unwrap();
+  anydb_base::write_datum_json(Datum::Jsonb(doc.as_bytes()), &mut out).unwrap();
   assert_eq!(out, r#"{"a":1}"#);
 
-  let err = anydb_base::write_datum_json(anydb_base::Datum::Jsonb(br#"{"a":1}"#), &mut out);
+  let err = anydb_base::write_datum_json(Datum::Jsonb(br#"{"a":1}"#), &mut out);
   assert!(err.is_err());
 }

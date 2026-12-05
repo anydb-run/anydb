@@ -2,6 +2,7 @@
 
 use core::{cmp::Ordering, fmt, str::from_utf8};
 
+use hipstr::LocalHipByt;
 use ihash::{HashSet, HashSetExt};
 
 use super::{
@@ -651,13 +652,13 @@ impl<'a> PgArrayRef<'a> {
     }
     if self.is_empty() {
       return Ok(
-        PgArray::from_raw_bytes(hipstr::LocalHipByt::from(other.0))
+        PgArray::from_raw_bytes(LocalHipByt::from(other.0))
           .unwrap_or_else(|| PgArray::empty(other.elem_type())),
       );
     }
     if other.is_empty() {
       return Ok(
-        PgArray::from_raw_bytes(hipstr::LocalHipByt::from(self.0))
+        PgArray::from_raw_bytes(LocalHipByt::from(self.0))
           .unwrap_or_else(|| PgArray::empty(self.elem_type())),
       );
     }
