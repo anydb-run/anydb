@@ -6,9 +6,8 @@
 //! are intentionally not mirrored here.
 //!
 //! Every arithmetic operation is checked: an overflow yields
-//! [`ExtIntError::OutOfRange`], a zero divisor yields
-//! [`ExtIntError::DivisionByZero`] and an out-of-range shift yields
-//! [`ExtIntError::InvalidShift`].
+//! [`ExtIntError::OutOfRange`] and a zero divisor yields
+//! [`ExtIntError::DivisionByZero`].
 //!
 //! Decimal parsing accepts an optional sign and ASCII whitespace, and unsigned
 //! widths reject a leading `-`. Binary I/O is fixed-width big-endian;
@@ -20,7 +19,7 @@
 mod error;
 mod text;
 
-use core::{fmt, hash::Hash};
+use core::{fmt, hash::Hash, mem::size_of};
 
 pub use error::ExtIntError;
 
@@ -44,8 +43,6 @@ pub trait ExtInt: Copy + Ord + Hash + fmt::Debug + fmt::Display + Default + 'sta
   fn checked_div(self, rhs: Self) -> Option<Self>;
   /// Checked remainder. A signed minimum modulo `-1` is `0`, as SQL requires.
   fn checked_rem(self, rhs: Self) -> Option<Self>;
-  /// Checked unary negation.
-  fn checked_neg(self) -> Option<Self>;
   /// Bitwise AND.
   fn bit_and(self, rhs: Self) -> Self;
   /// Bitwise OR.
@@ -72,8 +69,6 @@ pub trait ExtInt: Copy + Ord + Hash + fmt::Debug + fmt::Display + Default + 'sta
   /// memcomparable encoding shared by engine index keys and other
   /// multi-engine payloads.
   fn encode_memcmp(self, out: &mut [u8]) -> Result<(), ExtIntError>;
-  /// Reads the order-preserving big-endian representation.
-  fn decode_memcmp(raw: &[u8]) -> Result<Self, ExtIntError>;
 
   /// Widens to `i128`; returns `None` when the value exceeds `i128::MAX`.
   fn to_i128(self) -> Option<i128>;
@@ -138,11 +133,6 @@ macro_rules! ext_int_signed_body {
     }
 
     #[inline]
-    fn checked_neg(self) -> Option<Self> {
-      self.0.checked_neg().map(Self)
-    }
-
-    #[inline]
     fn parse_text(text: &str) -> Result<Self, ExtIntError> {
       crate::text::parse_signed(text, <$raw>::MIN as i128, <$raw>::MAX as i128)
         .map(|value| Self(value as $raw))
@@ -180,11 +170,6 @@ macro_rules! ext_int_unsigned_body {
     #[inline]
     fn checked_rem(self, rhs: Self) -> Option<Self> {
       self.0.checked_rem(rhs.0).map(Self)
-    }
-
-    #[inline]
-    fn checked_neg(self) -> Option<Self> {
-      if self.0 == 0 { Some(Self(0)) } else { None }
     }
 
     #[inline]
@@ -253,7 +238,7 @@ macro_rules! define_ext_int_impl {
     }
 
     impl ExtInt for $name {
-      const BYTE_LEN: usize = core::mem::size_of::<$raw>();
+      const BYTE_LEN: usize = size_of::<$raw>();
 
       #[inline]
       fn checked_add(self, rhs: Self) -> Option<Self> {
@@ -316,7 +301,7 @@ macro_rules! define_ext_int_impl {
 
       #[inline]
       fn decode_be(raw: &[u8]) -> Result<Self, ExtIntError> {
-        let field: [u8; core::mem::size_of::<$raw>()] =
+        let field: [u8; size_of::<$raw>()] =
           raw.try_into().map_err(|_| ExtIntError::InvalidInput)?;
         Ok(Self(<$raw>::from_be_bytes(field)))
       }
@@ -328,16 +313,6 @@ macro_rules! define_ext_int_impl {
           out[0] ^= 0x80;
         }
         Ok(())
-      }
-
-      #[inline]
-      fn decode_memcmp(raw: &[u8]) -> Result<Self, ExtIntError> {
-        let mut field: [u8; core::mem::size_of::<$raw>()] =
-          raw.try_into().map_err(|_| ExtIntError::InvalidInput)?;
-        if $signed {
-          field[0] ^= 0x80;
-        }
-        Ok(Self(<$raw>::from_be_bytes(field)))
       }
 
       $body!($raw);

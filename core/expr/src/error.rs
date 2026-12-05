@@ -155,7 +155,7 @@ impl From<anydb_int::ExtIntError> for Error {
     match error {
       ExtIntError::DivisionByZero => Self::DivisionByZero,
       ExtIntError::InvalidInput => Self::NumericInvalid("invalid integer text"),
-      ExtIntError::OutOfRange | ExtIntError::InvalidShift | ExtIntError::BufferTooSmall => {
+      ExtIntError::OutOfRange | ExtIntError::BufferTooSmall => {
         Self::NumericOutOfRange("integer operation")
       }
     }

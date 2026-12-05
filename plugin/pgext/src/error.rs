@@ -58,7 +58,6 @@ pub fn parse_input(type_name: &str, text: &str, err: ExtIntError) -> ! {
       format!("value \"{text}\" is out of range for type {type_name}"),
     ),
     ExtIntError::DivisionByZero => division_by_zero(),
-    ExtIntError::InvalidShift => invalid_shift(),
     ExtIntError::BufferTooSmall => invalid_binary(),
   }
 }

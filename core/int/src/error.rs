@@ -11,8 +11,6 @@ pub enum ExtIntError {
   OutOfRange,
   /// The divisor is zero.
   DivisionByZero,
-  /// The shift count is not smaller than the bit width.
-  InvalidShift,
   /// The destination buffer cannot hold the encoded value.
   BufferTooSmall,
 }
@@ -23,7 +21,6 @@ impl fmt::Display for ExtIntError {
       Self::InvalidInput => "invalid integer text",
       Self::OutOfRange => "integer out of range",
       Self::DivisionByZero => "division by zero",
-      Self::InvalidShift => "invalid shift count",
       Self::BufferTooSmall => "integer buffer too small",
     })
   }
