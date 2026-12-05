@@ -31,6 +31,26 @@ fn layout_matches_tikv() -> TestResult {
 }
 
 #[test]
+fn raw_payload_length_must_align_to_element_width() -> TestResult {
+  for len in [1_usize, 2, 3, 5, 6, 7] {
+    let raw = vec![0_u8; len];
+    assert!(matches!(
+      VectorFloat32Ref::new(&raw),
+      Err(Error::VectorLength(bad)) if bad == len
+    ));
+  }
+
+  let raw = [1.0_f32, 2.0]
+    .into_iter()
+    .flat_map(f32::to_le_bytes)
+    .collect::<Vec<_>>();
+  let vector = VectorFloat32Ref::new(&raw)?;
+  assert_eq!(vector.dim(), 2);
+  assert_eq!(vector.as_raw(), raw.as_slice());
+  Ok(())
+}
+
+#[test]
 fn rejects_non_finite_on_decode() {
   let mut raw = vec![1, 0, 0, 0];
   raw.extend_from_slice(&f32::NAN.to_le_bytes());
@@ -54,6 +74,7 @@ fn distance_kernel_matches_tikv() -> TestResult {
   let right = VectorFloat32Ref::from_f32(&[4.0, 6.0])?;
 
   assert_eq!(left.l1_distance(right)?, 7.0);
+  assert_eq!(left.l2_squared_distance(right)?, 25.0);
   assert_eq!(left.l2_distance(right)?, 5.0);
   assert_eq!(left.inner_product(right)?, 16.0);
   assert_eq!(left.negative_inner_product(right)?, -16.0);
@@ -71,6 +92,26 @@ fn cosine_distance_and_zero_vector() -> TestResult {
   let zero = VectorFloat32Ref::from_f32(&[0.0, 0.0])?;
   assert!(x.cosine_distance(zero)?.is_nan());
   assert!(zero.cosine_distance(zero)?.is_nan());
+  Ok(())
+}
+
+#[test]
+fn owned_decode_round_trips_the_wire_payload() -> TestResult {
+  let vector = VectorFloat32::from_f32(&[1.0, 2.0])?;
+  let mut encoded = Vec::new();
+  vector.encode(&mut encoded);
+
+  let mut cursor = encoded.as_slice();
+  let decoded = VectorFloat32::decode(&mut cursor)?;
+  assert!(cursor.is_empty());
+  assert_eq!(decoded.encoded_len(), encoded.len());
+  let mut reencoded = Vec::new();
+  decoded.encode(&mut reencoded);
+  assert_eq!(reencoded, encoded);
+
+  let empty_raw: &[u8] = &[];
+  let mut empty_cursor = empty_raw;
+  assert_eq!(VectorFloat32::decode(&mut empty_cursor)?.encoded_len(), 4);
   Ok(())
 }
 

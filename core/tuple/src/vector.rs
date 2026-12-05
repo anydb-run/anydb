@@ -37,7 +37,14 @@ impl<'a> VectorFloat32Ref<'a> {
   ///
   /// The element count must also fit the wire `u32` dimension header, so
   /// [`Self::encode`] never truncates it.
-  pub(crate) fn new(raw: &'a [u8]) -> Result<Self> {
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::VectorLength`] when the payload length is not a multiple
+  /// of four, [`Error::VectorDimTooLarge`] when the element count overflows the
+  /// wire header, and [`Error::VectorNotFinite`] for a `NaN` or infinite
+  /// element.
+  pub fn new(raw: &'a [u8]) -> Result<Self> {
     if !raw.len().is_multiple_of(F32_LEN) {
       return Err(Error::VectorLength(raw.len()));
     }
@@ -169,7 +176,11 @@ impl<'a> VectorFloat32Ref<'a> {
   }
 
   /// Squared Euclidean distance, accumulated in `f32` like TiKV.
-  pub(crate) fn l2_squared_distance(&self, other: Self) -> Result<f64> {
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::VectorDimMismatch`] when the dimensions differ.
+  pub fn l2_squared_distance(&self, other: Self) -> Result<f64> {
     self.check_dim(other)?;
     let mut distance = 0.0_f32;
     for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
@@ -260,6 +271,19 @@ impl VectorFloat32 {
     }
   }
 
+  /// Reads an owned vector from `data`, consuming its wire payload.
+  ///
+  /// An empty input maps to the canonical empty vector, matching
+  /// [`VectorFloat32Ref::decode`].
+  ///
+  /// # Errors
+  ///
+  /// Returns the same errors as [`VectorFloat32Ref::decode`], and the cursor
+  /// advances only after the payload has been fully validated.
+  pub fn decode(data: &mut &[u8]) -> Result<Self> {
+    Ok(VectorFloat32Ref::decode(data)?.to_owned())
+  }
+
   /// Borrows the payload.
   #[inline]
   pub(crate) fn as_ref(&self) -> VectorFloat32Ref<'_> {
@@ -275,23 +299,5 @@ impl VectorFloat32 {
   /// Writes the wire payload.
   pub fn encode<B: TupleBuf>(&self, out: &mut B) {
     self.as_ref().encode(out);
-  }
-}
-
-#[cfg(test)]
-mod unit {
-  use super::*;
-
-  #[test]
-  fn raw_payload_length_must_be_a_multiple_of_element_width() {
-    assert!(VectorFloat32Ref::new(&[1, 2, 3]).is_err());
-  }
-
-  #[test]
-  fn squared_distance_matches_the_kernel() -> Result<()> {
-    let left = VectorFloat32Ref::from_f32(&[1.0, 2.0])?;
-    let right = VectorFloat32Ref::from_f32(&[4.0, 6.0])?;
-    assert_eq!(left.l2_squared_distance(right)?, 25.0);
-    Ok(())
   }
 }
