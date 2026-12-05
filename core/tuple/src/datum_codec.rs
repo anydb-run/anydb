@@ -8,36 +8,36 @@ use std::borrow::Cow;
 use crate::{
   decimal,
   error::{Error, Result},
-  key_codec::{TupleBuf, checked_memcmp_len, decode_i64, decode_memcmp, encode_i64, encode_memcmp},
+  key_codec::{TupleBuf, decode_i64, decode_memcmp, encode_i64, encode_memcmp},
   vector::VectorFloat32Ref,
 };
 
 /// SQL `NULL`.
-pub const NIL_TAG: u8 = 0x00;
+const NIL_TAG: u8 = 0x00;
 /// Memcomparable byte string.
-pub const BYTES_TAG: u8 = 0x01;
+const BYTES_TAG: u8 = 0x01;
 /// Length-prefixed byte string.
-pub const COMPACT_BYTES_TAG: u8 = 0x02;
+const COMPACT_BYTES_TAG: u8 = 0x02;
 /// Comparable signed integer.
 pub const INT_TAG: u8 = 0x03;
 /// Comparable unsigned integer.
 pub const UINT_TAG: u8 = 0x04;
 /// Comparable float, normalized for PostgreSQL `NaN` ordering.
-pub const FLOAT_TAG: u8 = 0x05;
+const FLOAT_TAG: u8 = 0x05;
 /// TiKV `MyDecimal` payload.
-pub const DECIMAL_TAG: u8 = 0x06;
+const DECIMAL_TAG: u8 = 0x06;
 /// Duration in nanoseconds.
-pub const DURATION_TAG: u8 = 0x07;
+const DURATION_TAG: u8 = 0x07;
 /// Varint signed integer.
-pub const VAR_INT_TAG: u8 = 0x08;
+const VAR_INT_TAG: u8 = 0x08;
 /// Varint unsigned integer.
-pub const VAR_UINT_TAG: u8 = 0x09;
+const VAR_UINT_TAG: u8 = 0x09;
 /// Binary JSON payload.
-pub const JSON_TAG: u8 = 0x0A;
+const JSON_TAG: u8 = 0x0A;
 /// `VectorFloat32` payload.
-pub const VECTOR_FLOAT32_TAG: u8 = 0x14;
+const VECTOR_FLOAT32_TAG: u8 = 0x14;
 /// Upper sentinel above every value.
-pub const MAX_TAG: u8 = 0xFA;
+const MAX_TAG: u8 = 0xFA;
 
 /// A value in TiKV's comparable datum encoding.
 ///
@@ -187,7 +187,7 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
   let (value, consumed) = match tag {
     NIL_TAG => (KeyDatum::Null, 0),
     // A lone `KeyDatum::Min` carries the tag without a frame, mirroring
-    // `encode` and `split_datum`.
+    // `encode`.
     BYTES_TAG if rest.is_empty() => (KeyDatum::Min, 0),
     BYTES_TAG => {
       let (raw, used) = decode_memcmp(rest)?;
@@ -209,7 +209,10 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
       })?;
       (KeyDatum::Bytea(Cow::Borrowed(raw)), end)
     }
-    INT_TAG => (KeyDatum::Int(decode_i64(rest)?), 8),
+    INT_TAG => {
+      let chunk = rest.get(..8).ok_or(Error::UnexpectedEof("i64 datum"))?;
+      (KeyDatum::Int(decode_i64(chunk)?), 8)
+    }
     UINT_TAG => {
       let chunk = rest.get(..8).ok_or(Error::UnexpectedEof("u64 datum"))?;
       let mut buf = [0_u8; 8];
@@ -232,7 +235,12 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
         .ok_or(Error::UnexpectedEof("decimal datum"))?;
       (KeyDatum::Decimal(raw), len)
     }
-    DURATION_TAG => (KeyDatum::Duration(decode_i64(rest)?), 8),
+    DURATION_TAG => {
+      let chunk = rest
+        .get(..8)
+        .ok_or(Error::UnexpectedEof("duration datum"))?;
+      (KeyDatum::Duration(decode_i64(chunk)?), 8)
+    }
     VAR_INT_TAG => {
       let (value, used) = decode_var_i64(rest)?;
       (KeyDatum::Int(value), used)
@@ -261,76 +269,12 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
   Ok(value)
 }
 
-/// One datum slice and the remaining input.
-pub type DatumSplit<'a> = (&'a [u8], &'a [u8]);
-
-/// Splits the first datum from `data`, returning it and the remaining input.
-pub fn split_datum(data: &[u8]) -> Result<DatumSplit<'_>> {
-  let (&tag, rest) = data
-    .split_first()
-    .ok_or(Error::UnexpectedEof("datum tag"))?;
-  let len = match tag {
-    NIL_TAG | MAX_TAG => 0,
-    // A lone `KeyDatum::Min` carries the tag without a frame; every other byte
-    // string must be a complete, well-formed memcomparable frame.
-    BYTES_TAG if rest.is_empty() => 0,
-    BYTES_TAG => checked_memcmp_len(rest)?,
-    COMPACT_BYTES_TAG => {
-      let (len, prefix_len) = decode_var_i64(rest)?;
-      prefix_len
-        .checked_add(usize::try_from(len).map_err(|_| Error::InvalidLength {
-          kind: "compact bytes",
-          actual: rest.len(),
-        })?)
-        .ok_or(Error::InvalidLength {
-          kind: "compact bytes",
-          actual: rest.len(),
-        })?
-    }
-    INT_TAG | UINT_TAG | FLOAT_TAG | DURATION_TAG => 8,
-    DECIMAL_TAG => decimal::encoded_len(rest)?,
-    VAR_INT_TAG | VAR_UINT_TAG => {
-      let (_, used) = decode_var_u64(rest)?;
-      used
-    }
-    JSON_TAG => json_len(rest)?,
-    VECTOR_FLOAT32_TAG => {
-      if rest.is_empty() {
-        0
-      } else {
-        let dim_raw = rest
-          .get(..4)
-          .ok_or(Error::UnexpectedEof("vector dimension"))?;
-        let mut dim_buf = [0_u8; 4];
-        dim_buf.copy_from_slice(dim_raw);
-        let dim = u32::from_le_bytes(dim_buf) as usize;
-        dim
-          .checked_mul(4)
-          .and_then(|size| size.checked_add(4))
-          .ok_or(Error::InvalidLength {
-            kind: "vector",
-            actual: rest.len(),
-          })?
-      }
-    }
-    other => return Err(Error::InvalidTag(other)),
-  };
-  let total = len.checked_add(1).ok_or(Error::InvalidLength {
-    kind: "datum payload",
-    actual: data.len(),
-  })?;
-  if data.len() < total {
-    return Err(Error::UnexpectedEof("datum payload"));
-  }
-  Ok(data.split_at(total))
-}
-
 /// Encodes a float so that PostgreSQL ordering holds after byte comparison.
 ///
 /// `-0.0` collapses to `+0.0`, and every `NaN` (including negative payloads)
 /// becomes the canonical positive quiet `NaN` before the sign-bit flip. This
 /// makes `NaN` sort above `+Infinity` and compare equal to itself.
-pub fn encode_comparable_f64(value: f64) -> u64 {
+fn encode_comparable_f64(value: f64) -> u64 {
   const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
   const SIGN_MARK: u64 = 1 << 63;
   let bit = if value.is_nan() {
@@ -349,7 +293,7 @@ pub fn encode_comparable_f64(value: f64) -> u64 {
 
 /// Encodes a float value exactly as TiKV's `encode_f64_to_comparable_u64`.
 ///
-/// Unlike [`encode_comparable_f64`], this keeps the sign of `-0.0` and the raw
+/// Unlike `encode_comparable_f64`, this keeps the sign of `-0.0` and the raw
 /// `NaN` payload, so value encoding is byte-identical to TiKV.
 pub fn encode_value_f64(value: f64) -> u64 {
   const SIGN_MARK: u64 = 1 << 63;
@@ -361,7 +305,7 @@ pub fn encode_value_f64(value: f64) -> u64 {
   }
 }
 
-/// Reverses [`encode_comparable_f64`] and [`encode_value_f64`].
+/// Reverses `encode_comparable_f64` and [`encode_value_f64`].
 pub fn decode_comparable_f64(bit: u64) -> f64 {
   const SIGN_MARK: u64 = 1 << 63;
   let raw = if bit & SIGN_MARK != 0 {
@@ -439,7 +383,7 @@ fn encode_var_i64<B: TupleBuf>(value: i64, out: &mut B) {
 }
 
 /// Reads an unsigned varint, returning its value and encoded length.
-pub fn decode_var_u64(raw: &[u8]) -> Result<(u64, usize)> {
+fn decode_var_u64(raw: &[u8]) -> Result<(u64, usize)> {
   let mut value = 0_u64;
   let mut shift = 0_u32;
   for (index, byte) in raw.iter().copied().enumerate().take(10) {
@@ -462,7 +406,7 @@ pub fn decode_var_u64(raw: &[u8]) -> Result<(u64, usize)> {
 }
 
 /// Reads a signed varint, returning its value and encoded length.
-pub fn decode_var_i64(raw: &[u8]) -> Result<(i64, usize)> {
+fn decode_var_i64(raw: &[u8]) -> Result<(i64, usize)> {
   let (raw, used) = decode_var_u64(raw)?;
   let value = raw >> 1;
   if raw & 1 == 0 {

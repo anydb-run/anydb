@@ -1,6 +1,6 @@
-//! Encode a row, project selected columns, and compare two vectors.
+//! Encode and read a row, then compare two vectors.
 
-use anydb_tuple::{KeyDatum, RowCell, RowColumn, RowV2, VectorFloat32, encode_key, encode_row};
+use anydb_tuple::{KeyDatum, RowColumn, RowV2, VectorFloat32, encode_key, encode_row};
 
 fn main() -> Result<(), anydb_tuple::Error> {
   let id = 7_i64.to_le_bytes();
@@ -12,11 +12,9 @@ fn main() -> Result<(), anydb_tuple::Error> {
   ])?;
   let parsed = RowV2::parse(&row)?;
   assert_eq!(parsed.get(2)?, Some(text.as_slice()));
-
-  let mut projected = Vec::new();
-  parsed.project_into(&[1, 2, 3, 4], &mut projected)?;
-  assert_eq!(projected[2], RowCell::Null);
-  assert_eq!(projected[3], RowCell::Absent);
+  assert_eq!(parsed.get(3)?, None);
+  assert!(parsed.is_null(3));
+  assert!(!parsed.is_null(4));
 
   let left = VectorFloat32::from_f32(&[1.0, 2.0])?;
   let right = VectorFloat32::from_f32(&[4.0, 6.0])?;

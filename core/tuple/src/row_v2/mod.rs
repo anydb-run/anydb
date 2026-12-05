@@ -99,14 +99,3 @@ pub struct RowV2<'a> {
   /// Checksum trailer, when present.
   checksum: Option<RowChecksum>,
 }
-
-/// One projected column of [`RowV2::project_into`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowCell<'a> {
-  /// The row stores a value.
-  Value(&'a [u8]),
-  /// The row explicitly stores SQL `NULL`.
-  Null,
-  /// The column is absent from this row, so a schema default applies.
-  Absent,
-}

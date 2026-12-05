@@ -47,7 +47,7 @@ fn rejects_non_finite_on_decode() {
   raw.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
   assert!(VectorFloat32Ref::decode(&mut raw.as_slice()).is_err());
 
-  assert!(VectorFloat32::new(&[1, 2, 3]).is_err());
+  assert!(VectorFloat32Ref::new(&[1, 2, 3]).is_err());
 }
 
 #[test]

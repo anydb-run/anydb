@@ -31,7 +31,7 @@ pub struct VectorFloat32 {
 
 impl<'a> VectorFloat32Ref<'a> {
   /// The canonical empty vector payload.
-  pub const EMPTY: Self = Self { raw: &[] };
+  const EMPTY: Self = Self { raw: &[] };
 
   /// Validates a raw little-endian payload.
   ///
@@ -96,7 +96,7 @@ impl<'a> VectorFloat32Ref<'a> {
 
   /// Copies the payload into its owning form.
   #[inline]
-  pub fn to_owned(&self) -> VectorFloat32 {
+  fn to_owned(self) -> VectorFloat32 {
     VectorFloat32 {
       raw: self.raw.to_vec(),
     }
@@ -116,7 +116,7 @@ impl<'a> VectorFloat32Ref<'a> {
 
   /// Reads a vector from `data`, consuming its wire payload.
   ///
-  /// An empty input maps to [`Self::EMPTY`], matching TiKV's legacy empty
+  /// An empty input maps to `Self::EMPTY`, matching TiKV's legacy empty
   /// vector representation. The cursor advances only after the payload has
   /// been fully validated.
   pub fn decode(data: &mut &'a [u8]) -> Result<Self> {
@@ -234,13 +234,6 @@ impl<'a> VectorFloat32Ref<'a> {
 }
 
 impl VectorFloat32 {
-  /// Validates and copies a raw little-endian payload.
-  pub fn new(raw: &[u8]) -> Result<Self> {
-    Ok(Self {
-      raw: VectorFloat32Ref::new(raw)?.raw.to_vec(),
-    })
-  }
-
   /// Validates and encodes a native `f32` slice in little-endian order.
   pub fn from_f32(value: &[f32]) -> Result<Self> {
     #[cfg(target_endian = "little")]
@@ -270,21 +263,10 @@ impl VectorFloat32 {
     VectorFloat32Ref { raw: &self.raw }
   }
 
-  /// Number of elements.
-  #[inline]
-  pub fn dim(&self) -> usize {
-    self.as_ref().dim()
-  }
-
   /// Wire length including the dimension header.
   #[inline]
   pub fn encoded_len(&self) -> usize {
     self.as_ref().encoded_len()
-  }
-
-  /// Reads an owning vector from `data`, consuming its wire payload.
-  pub fn decode(data: &mut &[u8]) -> Result<Self> {
-    Ok(VectorFloat32Ref::decode(data)?.to_owned())
   }
 
   /// Writes the wire payload.

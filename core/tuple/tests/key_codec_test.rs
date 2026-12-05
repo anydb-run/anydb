@@ -2,9 +2,9 @@
 
 use anydb_base::KeyBound;
 use anydb_tuple::{
-  decode_i64, decode_memcmp, encode_common_handle_index_value, encode_common_handle_row_key,
-  encode_i64, encode_index_seek_key, encode_int_handle_row_key, encode_memcmp, encode_scope_datum,
-  scope_index_range, scope_range,
+  KeyBuf, decode_i64, decode_memcmp, encode_common_handle_index_value, encode_i64,
+  encode_index_key, encode_memcmp, encode_scope_datum, push_record_prefix, scope_index_range,
+  scope_range,
 };
 
 type TestResult = Result<(), anydb_tuple::Error>;
@@ -26,7 +26,9 @@ fn comparable_i64_round_trip() -> TestResult {
 
 #[test]
 fn row_and_index_key_match_tikv() {
-  let row = encode_int_handle_row_key(1, 1);
+  let mut row = KeyBuf::new();
+  push_record_prefix(&mut row, 1);
+  row.extend_from_slice(&encode_i64(1));
   assert_eq!(
     row.as_slice(),
     &[
@@ -34,12 +36,14 @@ fn row_and_index_key_match_tikv() {
     ]
   );
 
-  let common = encode_common_handle_row_key(1, b"abc");
+  let mut common = KeyBuf::new();
+  push_record_prefix(&mut common, 1);
+  common.extend_from_slice(b"abc");
   let mut expected = row.as_slice()[..11].to_vec();
   expected.extend_from_slice(b"abc");
   assert_eq!(common.as_slice(), expected.as_slice());
 
-  let index = encode_index_seek_key(1, 2, b"abc");
+  let index = encode_index_key(1, 2, b"abc", None);
   let mut expected = vec![0x74, 0x80, 0, 0, 0, 0, 0, 0, 1, 0x5F, 0x69];
   expected.extend_from_slice(&encode_i64(2));
   expected.extend_from_slice(b"abc");

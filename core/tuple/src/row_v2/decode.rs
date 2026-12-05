@@ -1,9 +1,7 @@
 //! Row v2 parser and column accessors.
 
-use core::cmp::Ordering;
-
 use super::{
-  FLAG_BIG, FLAG_CHECKSUM, FLAG_MASK, ID_MAX, ID_MIN, ROW_VERSION, RowCell, RowChecksum, RowV2,
+  FLAG_BIG, FLAG_CHECKSUM, FLAG_MASK, ID_MAX, ID_MIN, ROW_VERSION, RowChecksum, RowV2,
   SMALL_ID_MAX, checksum::parse_checksum,
 };
 use crate::error::{Error, Result};
@@ -12,8 +10,7 @@ impl<'a> RowV2<'a> {
   /// Splits the header in constant time.
   ///
   /// Structural order, offset monotonicity and identifier disjointness are not
-  /// checked here so point lookups stay `O(1)`; call [`Self::validate`] when a
-  /// row crosses a trust boundary.
+  /// checked here so point lookups stay `O(1)`.
   pub fn parse(origin: &'a [u8]) -> Result<Self> {
     let mut cursor = origin;
     let version = take(&mut cursor, 1, "row version")?[0];
@@ -122,22 +119,10 @@ impl<'a> RowV2<'a> {
     self.checksum
   }
 
-  /// Number of explicitly null columns.
-  #[inline]
-  fn null_cnt(&self) -> usize {
-    self.null_id.len() / if self.big { 4 } else { 1 }
-  }
-
   /// Reads one non-null identifier.
   #[inline]
   pub(super) fn id_at(&self, index: usize) -> i64 {
     id_from(self.non_null_id, self.big, index)
-  }
-
-  /// Reads one null identifier.
-  #[inline]
-  fn null_id_at(&self, index: usize) -> i64 {
-    id_from(self.null_id, self.big, index)
   }
 
   /// Reads one cumulative offset, or `None` when the list is truncated.
@@ -186,137 +171,12 @@ impl<'a> RowV2<'a> {
     }
   }
 
-  /// Returns `column_id`'s value, or `default` when the column is absent.
-  ///
-  /// An explicit SQL `NULL` always stays `None`; only a column missing from
-  /// both identifier lists (an added column) yields `default`.
-  pub fn get_or_default(
-    &self,
-    column_id: i64,
-    default: Option<&'a [u8]>,
-  ) -> Result<Option<&'a [u8]>> {
-    match self.get(column_id)? {
-      Some(value) => Ok(Some(value)),
-      None if self.is_null(column_id) => Ok(None),
-      None => Ok(default),
-    }
-  }
-
-  /// Projects sorted identifiers without decoding unrelated columns.
-  ///
-  /// `column_id_li` must be strictly ascending and start at one; both
-  /// identifier lists are walked by dual pointers, so the cost is `O(C + K)`.
-  /// The output distinguishes an explicit SQL `NULL` from a column absent from
-  /// the row, so the caller can fill per-column schema defaults.
-  pub fn project_into(&self, column_id_li: &[i64], out: &mut Vec<RowCell<'a>>) -> Result<()> {
-    out.clear();
-    out.reserve(column_id_li.len());
-    let null_cnt = self.null_cnt();
-    let big = self.big;
-    let mut next_non_null = 0_usize;
-    let mut next_null = 0_usize;
-    let mut previous = 0_i64;
-    for (position, &column_id) in column_id_li.iter().enumerate() {
-      if column_id < ID_MIN {
-        return Err(Error::InvalidColumnId(column_id));
-      }
-      if position > 0 && column_id <= previous {
-        return Err(Error::ColumnOrder(column_id));
-      }
-      previous = column_id;
-      while next_non_null < self.non_null_cnt
-        && id_from(self.non_null_id, big, next_non_null) < column_id
-      {
-        next_non_null += 1;
-      }
-      while next_null < null_cnt && id_from(self.null_id, big, next_null) < column_id {
-        next_null += 1;
-      }
-      if next_non_null < self.non_null_cnt
-        && id_from(self.non_null_id, big, next_non_null) == column_id
-      {
-        out.push(RowCell::Value(self.value_at(next_non_null)?));
-      } else if next_null < null_cnt && id_from(self.null_id, big, next_null) == column_id {
-        out.push(RowCell::Null);
-      } else {
-        out.push(RowCell::Absent);
-      }
-    }
-    Ok(())
-  }
-
   /// Whether `column_id` is explicitly null in this row.
   pub fn is_null(&self, column_id: i64) -> bool {
     if column_id < ID_MIN || column_id > self.id_upper() {
       return false;
     }
     index_of(self.null_id, self.big, column_id).is_some()
-  }
-
-  /// Fully validates identifier ordering, offset monotonicity and identifier
-  /// disjointness in one `O(C)` scan.
-  pub fn validate(&self) -> Result<()> {
-    self.validate_id_list(self.non_null_id)?;
-    self.validate_id_list(self.null_id)?;
-    let mut previous = 0_usize;
-    for index in 0..self.non_null_cnt {
-      let offset = self.offset_at(index).ok_or(Error::InvalidLength {
-        kind: "row offset",
-        actual: index,
-      })?;
-      if offset < previous || offset > self.value.len() {
-        return Err(Error::InvalidLength {
-          kind: "row offset",
-          actual: offset,
-        });
-      }
-      previous = offset;
-    }
-    if self.non_null_cnt != 0 && previous != self.value.len() {
-      return Err(Error::InvalidLength {
-        kind: "row payload",
-        actual: previous,
-      });
-    }
-    let null_cnt = self.null_cnt();
-    let mut non_null_pos = 0_usize;
-    let mut null_pos = 0_usize;
-    while non_null_pos < self.non_null_cnt && null_pos < null_cnt {
-      let left = self.id_at(non_null_pos);
-      let right = self.null_id_at(null_pos);
-      match left.cmp(&right) {
-        Ordering::Equal => return Err(Error::ColumnOrder(left)),
-        Ordering::Less => non_null_pos += 1,
-        Ordering::Greater => null_pos += 1,
-      }
-    }
-    Ok(())
-  }
-
-  /// Validates one raw identifier list as non-zero and strictly ascending.
-  fn validate_id_list(&self, raw: &[u8]) -> Result<()> {
-    let mut previous = 0_i64;
-    let mut check = |id: i64, first: bool| -> Result<()> {
-      if id < ID_MIN {
-        return Err(Error::InvalidColumnId(id));
-      }
-      if !first && id <= previous {
-        return Err(Error::ColumnOrder(id));
-      }
-      previous = id;
-      Ok(())
-    };
-    if self.big {
-      let (chunk_li, _) = raw.as_chunks::<4>();
-      for (index, chunk) in chunk_li.iter().enumerate() {
-        check(i64::from(u32::from_le_bytes(*chunk)), index == 0)?;
-      }
-    } else {
-      for (index, byte) in raw.iter().enumerate() {
-        check(i64::from(*byte), index == 0)?;
-      }
-    }
-    Ok(())
   }
 
   /// Largest identifier this layout can address.
