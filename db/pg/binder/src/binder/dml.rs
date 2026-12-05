@@ -671,7 +671,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       self.plan.push_col_ref(*col_id)?;
     }
     let target_col_range = self.plan.col_range_tail(col_start)?;
-    let plan = self.make_node(PlanNode::Insert(InsertNode {
+    let plan = self.make_node(PlanNode::Insert(Box::new(InsertNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
       scope_id: Self::node_scope(table),
@@ -685,7 +685,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       deferred_auto_id_li,
       on_conflict,
       fk_li,
-    }))?;
+    })))?;
     if pushed {
       self.cte_level_li.pop();
     }
@@ -801,8 +801,8 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let range = self.plan.range_tail(start)?;
     self.pop_scope()?;
     let old_new = (!empty).then(|| ReturningOldNew {
-      old_alias: String::from(old_alias),
-      new_alias: String::from(new_alias),
+      old_alias: old_alias.into(),
+      new_alias: new_alias.into(),
       explicit: with_old_new,
     });
     Ok(ReturningOut {
@@ -1361,7 +1361,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       update.returning.as_ref(),
       false,
     )?;
-    let plan = self.make_node(PlanNode::Update(UpdateNode {
+    let plan = self.make_node(PlanNode::Update(Box::new(UpdateNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
       scope_id: Self::node_scope(table),
@@ -1372,7 +1372,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       returning_li: returning.range,
       returning_old_new: returning.old_new,
       fk_li,
-    }))?;
+    })))?;
     if pushed {
       self.cte_level_li.pop();
     }
@@ -1435,7 +1435,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       delete.returning.as_ref(),
       false,
     )?;
-    let plan = self.make_node(PlanNode::Delete(DeleteNode {
+    let plan = self.make_node(PlanNode::Delete(Box::new(DeleteNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
       scope_id: Self::node_scope(table),
@@ -1444,7 +1444,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       returning_li: returning.range,
       returning_old_new: returning.old_new,
       fk_li,
-    }))?;
+    })))?;
     if pushed {
       self.cte_level_li.pop();
     }
@@ -1621,7 +1621,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       merge.returning.as_ref(),
       false,
     )?;
-    let plan = self.make_node(PlanNode::Merge(MergeNode {
+    let plan = self.make_node(PlanNode::Merge(Box::new(MergeNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
       scope_id: Self::node_scope(table),
@@ -1632,7 +1632,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       returning_li: returning.range,
       returning_old_new: returning.old_new,
       fk_li,
-    }))?;
+    })))?;
     if pushed {
       self.cte_level_li.pop();
     }

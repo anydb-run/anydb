@@ -3,9 +3,9 @@
 use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
-  OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, SharedTableSpec, TableSnapshot,
+  OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
   opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
-  shared_table,
+  test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};
 use anydb_sql_ir::{
@@ -282,4 +282,104 @@ fn join_using_resolves_both_sides_before_merging_scopes() {
     node,
     PlanNode::Join(join) if join.on.is_some()
   )));
+}
+
+#[test]
+fn function_arguments_land_in_the_argument_pool() {
+  use anydb_expr::ExprNode;
+  use anydb_sql_ir::FuncCall;
+
+  let fixture = Fixture::new();
+  let view = fixture.view();
+  let stmt = IrStmt::Select(Box::new(QueryStmt {
+    body: SetExpr::Select(Box::new(SelectCore {
+      item_li: vec![SelectItem {
+        expr: IrExpr::FuncCall(Box::new(FuncCall {
+          name: ObjectName::simple("lower"),
+          arg_li: vec![IrExpr::Column {
+            qualifier_li: Vec::new(),
+            name: Ident::new("name"),
+          }],
+          distinct: false,
+          filter: None,
+          order_by_li: Vec::new(),
+          over: None,
+        })),
+        alias: None,
+      }],
+      from_li: vec![FromItem::Table {
+        name: ObjectName::simple("t"),
+        alias: None,
+      }],
+      ..SelectCore::default()
+    })),
+    ..QueryStmt::default()
+  }));
+  let ctx = BindContext::<PgDialect>::new(
+    TenantId::new(1),
+    DatabaseId::new(1),
+    OFFLINE_DB_NAME,
+    "alice",
+  );
+  let plan = IrBinder::<_, PgDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1)))
+    .bind(&stmt)
+    .expect("bind function call");
+  assert!(!plan.expr_arg_li.is_empty());
+  let arg_range = plan
+    .expr_node_li
+    .iter()
+    .find_map(|node| match node {
+      ExprNode::FuncCall { arg_li, .. } => Some(arg_li.clone()),
+      _ => None,
+    })
+    .expect("function call node");
+  let arg = plan.expr_arg_li[arg_range.start as usize];
+  assert!(matches!(
+    plan.expr_node_li[arg.index()],
+    ExprNode::Column(_)
+  ));
+}
+
+#[test]
+fn order_by_a_non_output_column_adds_a_hidden_projection() {
+  let fixture = Fixture::new();
+  let view = fixture.view();
+  let stmt = IrStmt::Select(Box::new(QueryStmt {
+    body: SetExpr::Select(Box::new(SelectCore {
+      item_li: vec![SelectItem {
+        expr: IrExpr::Column {
+          qualifier_li: Vec::new(),
+          name: Ident::new("name"),
+        },
+        alias: None,
+      }],
+      from_li: vec![FromItem::Table {
+        name: ObjectName::simple("t"),
+        alias: None,
+      }],
+      ..SelectCore::default()
+    })),
+    order_by_li: vec![OrderByItem {
+      expr: IrExpr::Column {
+        qualifier_li: Vec::new(),
+        name: Ident::new("id"),
+      },
+      direction: SortDir::Asc,
+      null_order: NullOrder::Default,
+    }],
+    ..QueryStmt::default()
+  }));
+  let ctx = BindContext::<PgDialect>::new(
+    TenantId::new(1),
+    DatabaseId::new(1),
+    OFFLINE_DB_NAME,
+    "alice",
+  );
+  let plan = IrBinder::<_, PgDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1)))
+    .bind(&stmt)
+    .expect("bind order by");
+  assert_eq!(plan.output_li().len(), 1);
+  // The trim projection above the Sort keeps exactly the visible column.
+  let root = plan.node(plan.root()).expect("root");
+  assert!(matches!(root, PlanNode::Project { .. }));
 }

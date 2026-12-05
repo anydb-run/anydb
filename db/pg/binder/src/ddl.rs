@@ -519,7 +519,6 @@ impl Builder {
       policy_li: Vec::new(),
       fk_li,
       auto_id_col_li,
-      rls: false,
     });
     Ok(())
   }
@@ -798,7 +797,6 @@ impl Builder {
       && let Some(table) = self.table_mut(schema_id, &table_name)
     {
       if let Some(enabled) = rls {
-        table.rls = enabled;
         table.meta.rls = enabled;
       }
       if let Some(forced) = force_rls {

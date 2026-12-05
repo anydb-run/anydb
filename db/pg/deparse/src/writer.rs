@@ -1,13 +1,12 @@
-//! PostgreSQL-bound aliases of the dialect-aware shared writer.
+//! PostgreSQL-bound helpers over the dialect-aware shared writer.
 
 use core::fmt::Write;
 
 use anydb_base::SqlType;
-pub use anydb_gen::{SqlWriter as SharedSqlWriter, quote_literal, write_literal};
 use anydb_sql_dialect::PgDialect;
 
 /// SQL text buffer bound to [`PgDialect`].
-pub type SqlWriter = SharedSqlWriter<PgDialect>;
+pub type SqlWriter = anydb_gen::SqlWriter<PgDialect>;
 
 /// Writes `name` as a PostgreSQL identifier, quoting only when required.
 #[inline]
@@ -19,6 +18,25 @@ pub fn write_ident(out: &mut String, name: &str) {
 #[inline]
 pub fn quote_ident(name: &str) -> String {
   anydb_gen::quote_ident::<PgDialect>(name)
+}
+
+/// Writes `text` as a PostgreSQL string literal.
+#[inline]
+pub fn write_literal(out: &mut String, text: &str) {
+  anydb_gen::write_literal::<PgDialect>(out, text);
+}
+
+/// Quotes `text` as a PostgreSQL string literal.
+#[inline]
+pub fn quote_literal(text: &str) -> String {
+  anydb_gen::quote_literal::<PgDialect>(text)
+}
+
+/// Appends `pg_catalog.` plus a quoted builtin name.
+#[inline]
+pub fn write_catalog_name(out: &mut SqlWriter, name: &str) {
+  out.push_str("pg_catalog.");
+  write_ident(&mut out.out, name);
 }
 
 /// PostgreSQL `format_type(oid, typmod)` spelling of `sql_type`.

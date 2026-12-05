@@ -2,8 +2,7 @@
 //! virtual catalog.
 
 use anydb_catalog::ConstraintKind;
-use anydb_plan::virtual_relation;
-use anydb_sysview::RELATION_LI;
+use anydb_sysview::{RELATION_LI, virtual_relation};
 
 #[test]
 fn relation_registry_matches_plan_catalog() {
@@ -11,7 +10,7 @@ fn relation_registry_matches_plan_catalog() {
   for spec in RELATION_LI {
     let table = virtual_relation(spec.schema, spec.name).unwrap_or_else(|| {
       panic!(
-        "{} relation {} is missing from sql/plan virtual catalog",
+        "{} relation {} is missing from the sysview virtual catalog",
         spec.schema, spec.name
       )
     });

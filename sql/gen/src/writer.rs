@@ -2,15 +2,17 @@
 //!
 //! A single [`SqlWriter`] owns the output buffer so a recursive deparse reuses
 //! one allocation across the whole tree. Identifier quoting reads
-//! [`SqlDialect::QUOTE_STYLE`] and [`SqlDialect::is_reserved_keyword`] at
-//! compile time; the common all-bare path never allocates.
+//! [`SqlDialect::QUOTE_STYLE`], [`SqlDialect::UNQUOTED_FOLD`] and
+//! [`SqlDialect::is_reserved_keyword`] at compile time; the common all-bare
+//! path never allocates.
 
 use core::{
   fmt::{self, Write},
   marker::PhantomData,
 };
 
-use anydb_sql_dialect::{PgDialect, QuoteStyle, SqlDialect};
+use anydb_base::EngineKind;
+use anydb_sql_dialect::{CaseFold, PgDialect, QuoteStyle, SqlDialect};
 
 /// Growable SQL text buffer bound to one dialect.
 pub struct SqlWriter<D: SqlDialect = PgDialect> {
@@ -64,20 +66,8 @@ impl<D: SqlDialect> SqlWriter<D> {
 
   /// Appends raw SQL text.
   #[inline]
-  pub fn push(&mut self, text: &str) {
-    self.out.push_str(text);
-  }
-
-  /// Appends raw SQL text; alias of [`SqlWriter::push`].
-  #[inline]
   pub fn push_str(&mut self, text: &str) {
     self.out.push_str(text);
-  }
-
-  /// Appends one ASCII byte.
-  #[inline]
-  pub fn push_byte(&mut self, byte: u8) {
-    self.out.push(char::from(byte));
   }
 
   /// Appends one character.
@@ -95,14 +85,7 @@ impl<D: SqlDialect> SqlWriter<D> {
   /// Appends a quoted literal.
   #[inline]
   pub fn literal(&mut self, text: &str) {
-    write_literal(&mut self.out, text);
-  }
-
-  /// Appends `pg_catalog.` plus a quoted builtin name.
-  #[inline]
-  pub fn catalog_name(&mut self, name: &str) {
-    self.push("pg_catalog.");
-    self.ident(name);
+    write_literal::<D>(&mut self.out, text);
   }
 
   /// Consumes the writer and returns the SQL text.
@@ -136,26 +119,52 @@ const fn quote_char<D: SqlDialect>() -> char {
 
 /// Whether `name` may be written without quoting in dialect `D`.
 fn is_bare_ident<D: SqlDialect>(name: &str) -> bool {
-  let bare = match D::QUOTE_STYLE {
-    QuoteStyle::DoubleQuote => {
-      let mut iter = name.bytes();
-      let Some(first) = iter.next() else {
-        return false;
-      };
+  if name.is_empty() {
+    return false;
+  }
+  let bare = match (D::QUOTE_STYLE, D::UNQUOTED_FOLD) {
+    // PostgreSQL folds to lower case and accepts `_` as a leading character.
+    (QuoteStyle::DoubleQuote, CaseFold::Lower) => {
+      let bytes = name.as_bytes();
+      let first = bytes[0];
       (first.is_ascii_lowercase() || first == b'_')
-        && iter.all(|byte| {
-          byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'$'
-        })
+        && bytes[1..].iter().all(|byte| is_lower_ident_byte(*byte))
     }
-    QuoteStyle::Backtick => {
-      !name.is_empty()
-        && !name.bytes().all(|byte| byte.is_ascii_digit())
-        && name
-          .bytes()
-          .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$')
+    // Oracle folds to upper case; a lower-case spelling would change identity,
+    // and an unquoted identifier must start with a letter.
+    (QuoteStyle::DoubleQuote, CaseFold::Upper) => {
+      let bytes = name.as_bytes();
+      let first = bytes[0];
+      first.is_ascii_uppercase() && bytes[1..].iter().all(|byte| is_upper_ident_byte(*byte))
+    }
+    (QuoteStyle::DoubleQuote, CaseFold::Preserve) => {
+      let bytes = name.as_bytes();
+      let first = bytes[0];
+      (first.is_ascii_alphabetic() || first == b'_')
+        && bytes[1..].iter().all(|byte| is_mixed_ident_byte(*byte))
+    }
+    // MariaDB accepts mixed case, but a leading digit can be lexed as a
+    // numeric, hex or bit literal.
+    (QuoteStyle::Backtick, _) => {
+      let bytes = name.as_bytes();
+      let first = bytes[0];
+      (first.is_ascii_alphabetic() || first == b'_')
+        && bytes[1..].iter().all(|byte| is_mixed_ident_byte(*byte))
     }
   };
   bare && !D::is_reserved_keyword(name)
+}
+
+const fn is_lower_ident_byte(byte: u8) -> bool {
+  byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'$'
+}
+
+const fn is_upper_ident_byte(byte: u8) -> bool {
+  byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'$'
+}
+
+const fn is_mixed_ident_byte(byte: u8) -> bool {
+  byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
 /// Writes `name` as a dialect-quoted identifier, quoting only when required.
@@ -165,13 +174,19 @@ pub fn write_ident<D: SqlDialect>(out: &mut String, name: &str) {
     return;
   }
   let quote = quote_char::<D>();
+  let quote_byte = quote as u8;
   out.push(quote);
-  for ch in name.chars() {
-    if ch == quote {
+  let bytes = name.as_bytes();
+  let mut start = 0usize;
+  for (index, byte) in bytes.iter().enumerate() {
+    if *byte == quote_byte {
+      out.push_str(&name[start..index]);
       out.push(quote);
+      out.push(quote);
+      start = index + 1;
     }
-    out.push(ch);
   }
+  out.push_str(&name[start..]);
   out.push(quote);
 }
 
@@ -182,28 +197,39 @@ pub fn quote_ident<D: SqlDialect>(name: &str) -> String {
   out
 }
 
-/// Writes `text` as a standard SQL string literal.
-///
-/// A backslash forces the `E'...'` form so the value survives
-/// `standard_conforming_strings = on` unchanged.
-pub fn write_literal(out: &mut String, text: &str) {
-  if text.contains('\\') {
+/// Writes `text` as a string literal using the dialect's escaping rules.
+pub fn write_literal<D: SqlDialect>(out: &mut String, text: &str) {
+  // PostgreSQL uses `E'...'` when a backslash must survive; MariaDB treats a
+  // backslash as an escape character; Oracle treats it literally.
+  let escape_backslash = matches!(D::KIND, EngineKind::Pg | EngineKind::MariaDb);
+  if escape_backslash && text.contains('\\') && D::KIND == EngineKind::Pg {
     out.push('E');
   }
   out.push('\'');
-  for ch in text.chars() {
-    match ch {
-      '\'' => out.push_str("''"),
-      '\\' => out.push_str("\\\\"),
-      _ => out.push(ch),
+  let bytes = text.as_bytes();
+  let mut start = 0usize;
+  for (index, byte) in bytes.iter().enumerate() {
+    match *byte {
+      b'\'' => {
+        out.push_str(&text[start..index]);
+        out.push_str("''");
+        start = index + 1;
+      }
+      b'\\' if escape_backslash => {
+        out.push_str(&text[start..index]);
+        out.push_str("\\\\");
+        start = index + 1;
+      }
+      _ => {}
     }
   }
+  out.push_str(&text[start..]);
   out.push('\'');
 }
 
-/// Quotes `text` as a standard SQL string literal.
-pub fn quote_literal(text: &str) -> String {
+/// Quotes `text` as a string literal.
+pub fn quote_literal<D: SqlDialect>(text: &str) -> String {
   let mut out = String::with_capacity(text.len() + 2);
-  write_literal(&mut out, text);
+  write_literal::<D>(&mut out, text);
   out
 }

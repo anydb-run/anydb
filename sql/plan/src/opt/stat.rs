@@ -7,7 +7,7 @@
 use core::{cmp::Ordering, hash::Hasher};
 
 use anydb_base::SqlType;
-use ihash::{HashSet, HashSetExt, IHasher};
+use ihash::IHasher;
 
 /// One equi-height histogram over `f64` values.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +25,11 @@ impl Histogram {
   pub fn equi_height(mut sample_li: Vec<f64>, bucket_cnt: usize) -> Self {
     sample_li.retain(|value| !value.is_nan());
     sample_li.sort_by(|left, right| left.partial_cmp(right).unwrap_or(Ordering::Equal));
+    Self::from_sorted(&sample_li, bucket_cnt)
+  }
+
+  /// Builds a histogram from an already sorted, NaN-free sample.
+  pub fn from_sorted(sample_li: &[f64], bucket_cnt: usize) -> Self {
     let total = sample_li.len() as u64;
     if sample_li.is_empty() || bucket_cnt == 0 {
       return Self {
@@ -37,12 +42,13 @@ impl Histogram {
     let mut bound_li = Vec::with_capacity(bucket_cnt);
     let mut count_li = Vec::with_capacity(bucket_cnt);
     for bucket in 0..bucket_cnt {
+      let start = bucket * sample_li.len() / bucket_cnt;
       let end = ((bucket + 1) * sample_li.len()) / bucket_cnt;
-      let index = end.saturating_sub(1).min(sample_li.len() - 1);
-      if let Some(value) = sample_li.get(index) {
-        bound_li.push(*value);
-        count_li.push(end as u64 - (bucket * sample_li.len() / bucket_cnt) as u64);
-      }
+      let Some(high) = sample_li.get(end.saturating_sub(1).min(sample_li.len() - 1)) else {
+        continue;
+      };
+      bound_li.push(*high);
+      count_li.push(end.saturating_sub(start) as u64);
     }
     Self {
       bound_li,
@@ -52,19 +58,47 @@ impl Histogram {
   }
 
   /// Estimated fraction of rows equal to `value`.
+  ///
+  /// Bucket zero is covered by its stored lower bound, and a bucket whose
+  /// endpoints coincide contributes its full frequency.
   pub fn selectivity_eq(&self, value: f64) -> f64 {
     if self.total == 0 {
       return 0.0;
     }
-    let ndv = self.bound_li.len().max(1) as f64;
-    let in_range = value >= self.bound_li.first().copied().unwrap_or(value)
-      && value <= self.bound_li.last().copied().unwrap_or(value);
-    if in_range { 1.0 / ndv } else { 0.0 }
+    let Some(last) = self.bound_li.last().copied() else {
+      return 0.0;
+    };
+    if value > last {
+      return 0.0;
+    }
+    // Bucket 0 covers `(-inf, bound[0]]`, so its stored upper bound also
+    // covers values below the first sampled key.
+    let Some(index) = self.bound_li.iter().position(|high| value <= *high) else {
+      return 0.0;
+    };
+    let count = self.count_li.get(index).copied().unwrap_or(0) as f64;
+    let high = self.bound_li[index];
+    let low = if index == 0 {
+      f64::NEG_INFINITY
+    } else {
+      self.bound_li[index - 1]
+    };
+    let width = high - low;
+    let density = if width.is_finite() && width > 0.0 {
+      count / width
+    } else {
+      count
+    };
+    (density / self.total as f64).clamp(0.0, 1.0)
   }
 
   /// Estimated fraction of rows inside `[low, high]`.
+  ///
+  /// Buckets partially overlapping the interval contribute their overlapping
+  /// fraction instead of being skipped, so a range inside one bucket is not
+  /// underestimated to zero.
   pub fn selectivity_range(&self, low: Option<f64>, high: Option<f64>) -> f64 {
-    if self.total == 0 {
+    if self.total == 0 || self.bound_li.is_empty() {
       return 0.0;
     }
     let low = low.unwrap_or(f64::NEG_INFINITY);
@@ -72,14 +106,27 @@ impl Histogram {
     if low > high {
       return 0.0;
     }
-    let hit: u64 = self
-      .bound_li
-      .iter()
-      .zip(self.count_li.iter())
-      .filter(|(bound, _)| **bound >= low && **bound <= high)
-      .map(|(_, count)| *count)
-      .sum();
-    (hit as f64 / self.total as f64).min(1.0)
+    let mut hit = 0.0_f64;
+    for (index, (bucket_high, count)) in self.bound_li.iter().zip(self.count_li.iter()).enumerate()
+    {
+      let bucket_low = if index == 0 {
+        f64::NEG_INFINITY
+      } else {
+        self.bound_li[index - 1]
+      };
+      if high < bucket_low || low > *bucket_high {
+        continue;
+      }
+      let width = bucket_high - bucket_low;
+      let overlap = (high.min(*bucket_high) - low.max(bucket_low)).max(0.0);
+      let fraction = if width.is_finite() && width > 0.0 {
+        ((overlap + 1.0) / (width + 1.0)).clamp(0.0, 1.0)
+      } else {
+        1.0
+      };
+      hit += fraction * *count as f64;
+    }
+    (hit / self.total as f64).clamp(0.0, 1.0)
   }
 }
 
@@ -173,22 +220,36 @@ pub struct ColumnStat {
 
 impl ColumnStat {
   /// Builds statistics from samples.
-  pub fn from_sample(kind: SqlType, sample_li: &[f64], _row_cnt: u64, bucket_cnt: usize) -> Self {
-    let histogram = Histogram::equi_height(sample_li.to_vec(), bucket_cnt);
+  pub fn from_sample(kind: SqlType, sample_li: &[f64], row_cnt: u64, bucket_cnt: usize) -> Self {
+    let mut sample: Vec<f64> = sample_li
+      .iter()
+      .copied()
+      .filter(|value| !value.is_nan())
+      .collect();
+    sample.sort_by(|left, right| left.partial_cmp(right).unwrap_or(Ordering::Equal));
+    let histogram = Histogram::from_sorted(&sample, bucket_cnt);
     let mut sketch = CountMinSketch::new(2_048, 4);
-    for value in sample_li {
+    let mut ndv = 0u64;
+    let mut prev: Option<f64> = None;
+    for value in &sample {
       sketch.add(&value.to_be_bytes(), 1);
+      // `-0.0 == 0.0`, so a plain comparison folds both signed zeros.
+      if prev.is_none_or(|prev| prev != *value) {
+        ndv = ndv.saturating_add(1);
+        prev = Some(*value);
+      }
     }
-    let mut distinct = HashSet::new();
-    for value in sample_li {
-      distinct.insert(value.to_bits());
-    }
-    let ndv = u64::try_from(distinct.len()).unwrap_or(u64::MAX).max(1);
+    let sample_cnt = sample.len() as u64;
+    let null_frac = if row_cnt > sample_cnt {
+      1.0 - sample_cnt as f64 / row_cnt as f64
+    } else {
+      0.0
+    };
     Self {
       kind,
       numeric_prec: None,
-      ndv,
-      null_frac: 0.0,
+      ndv: ndv.max(1),
+      null_frac: null_frac.clamp(0.0, 1.0),
       histogram: Some(histogram),
       sketch: Some(sketch),
     }
@@ -196,20 +257,30 @@ impl ColumnStat {
 
   /// Estimated fraction of rows equal to `value`.
   pub fn selectivity_eq(&self, value: f64) -> f64 {
-    self
-      .histogram
-      .as_ref()
-      .map_or(1.0 / self.ndv.max(1) as f64, |histogram| {
-        histogram.selectivity_eq(value)
-      })
+    let non_null = 1.0 - self.null_frac;
+    let estimate = if let Some(sketch) = &self.sketch {
+      let sample_cnt = self
+        .histogram
+        .as_ref()
+        .map_or(self.ndv, |histogram| histogram.total.max(1));
+      let hits = sketch.estimate(&value.to_be_bytes()) as f64;
+      if hits > 0.0 {
+        hits / sample_cnt as f64
+      } else {
+        1.0 / self.ndv.max(1) as f64
+      }
+    } else {
+      1.0 / self.ndv.max(1) as f64
+    };
+    (estimate * non_null).clamp(0.0, 1.0)
   }
 
   /// Estimated fraction of rows inside `[low, high]`.
   pub fn selectivity_range(&self, low: Option<f64>, high: Option<f64>) -> f64 {
-    self
-      .histogram
-      .as_ref()
-      .map_or(0.33, |histogram| histogram.selectivity_range(low, high))
+    let non_null = 1.0 - self.null_frac;
+    self.histogram.as_ref().map_or(0.33, |histogram| {
+      histogram.selectivity_range(low, high) * non_null
+    })
   }
 
   /// Whether `numeric` values stay inside TiKV `MyDecimal` precision.

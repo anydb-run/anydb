@@ -41,9 +41,12 @@ pub enum Error {
   /// An advisory lock is already held by another session.
   #[error("advisory lock is not available: {0}")]
   LockNotAvailable(String),
-  /// A deparse or formatting failure.
+  /// A shared `EXPLAIN` or writer failure.
   #[error(transparent)]
   Gen(#[from] anydb_gen::Error),
+  /// A PostgreSQL deparser failure.
+  #[error(transparent)]
+  PgGen(#[from] anydb_pg_gen::Error),
   /// A catalog model failure.
   #[error(transparent)]
   Catalog(#[from] anydb_catalog::Error),
@@ -60,6 +63,7 @@ impl Error {
       Self::InvalidArgument { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::LockNotAvailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::Gen(err) => err.sqlstate(),
+      Self::PgGen(err) => err.sqlstate(),
       Self::Catalog(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
     }
   }

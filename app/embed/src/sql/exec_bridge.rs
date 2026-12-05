@@ -57,7 +57,7 @@ use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::{
-  AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, RoutineMeta,
+  AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, RELATION_LI, RoutineMeta,
   SessionAuth as AnyDbSysviewSessionAuth, SnapshotSource, SysContext, UsageCounter, UsageSnapshot,
   relation_by_oid, schema_pg_oid,
 };
@@ -310,7 +310,7 @@ pub(crate) async fn execute_explain(
       .iter()
       .map(|(name, value)| (name.to_string(), value.to_string()))
       .collect();
-    let option = ExplainOption::from_option_li(&mapped)
+    let option = ExplainOption::from_option_li(mapped)
       .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
 
     check_billing_privilege(plan, ctx.auth)?;
@@ -4261,28 +4261,32 @@ fn build_explain_name_src(engine: &EngineCtx, auth: &SessionAuth) -> ExplainName
     .table_li(auth.tenant_id, auth.db_id)
     .map(|(name, table)| (table.meta.table_id, RelationName::new("public", name)))
     .collect();
-  ExplainNameSrc { relation_li }
+  let view_li = RELATION_LI
+    .iter()
+    .map(|spec| (spec.oid, RelationName::new(spec.schema, spec.name)))
+    .collect();
+  ExplainNameSrc {
+    relation_li,
+    view_li,
+  }
 }
 
 struct ExplainNameSrc {
-  relation_li: Vec<(TableId, RelationName)>,
+  relation_li: HashMap<TableId, RelationName>,
+  view_li: HashMap<u32, RelationName>,
 }
 
 impl ExplainName for ExplainNameSrc {
-  fn relation(&self, table_id: TableId) -> Option<RelationName> {
-    self
-      .relation_li
-      .iter()
-      .find(|(id, _)| *id == table_id)
-      .map(|(_, name)| name.clone())
+  fn relation(&self, table_id: TableId) -> Option<&RelationName> {
+    self.relation_li.get(&table_id)
   }
 
-  fn index_name(&self, _index_id: anydb_base::IndexId) -> Option<String> {
+  fn index_name(&self, _index_id: anydb_base::IndexId) -> Option<&str> {
     None
   }
 
-  fn view(&self, view_oid: u32) -> Option<RelationName> {
-    relation_by_oid(view_oid).map(|spec| RelationName::new(spec.schema, spec.name))
+  fn view(&self, view_oid: u32) -> Option<&RelationName> {
+    self.view_li.get(&view_oid)
   }
 }
 

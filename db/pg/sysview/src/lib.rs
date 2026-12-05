@@ -12,6 +12,7 @@ pub mod dict;
 pub mod error;
 pub mod func;
 pub mod oid;
+pub mod plan_view;
 pub mod provider;
 pub mod relation;
 pub mod scan;
@@ -23,6 +24,7 @@ pub mod value;
 pub use advisory::{AdvisoryKey, AdvisoryLockState};
 pub use error::{Error, Result};
 pub use func::{FuncValue, SysFuncEval};
+pub use plan_view::{PgSysCatalog, virtual_relation};
 pub use provider::PgSysViewProvider;
 pub use relation::{
   BillingKind, CatalogKind, ColumnSpec, DictKind, INFORMATION_SCHEMA, InfoKind, PG_CATALOG,

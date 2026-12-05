@@ -13,6 +13,6 @@ fn bare_and_quoted_identifier() {
 
 #[test]
 fn literal_escapes() {
-  assert_eq!(quote_literal("it's"), "'it''s'");
-  assert_eq!(quote_literal("a\\b"), "E'a\\\\b'");
+  assert_eq!(quote_literal::<PgDialect>("it's"), "'it''s'");
+  assert_eq!(quote_literal::<PgDialect>("a\\b"), "E'a\\\\b'");
 }

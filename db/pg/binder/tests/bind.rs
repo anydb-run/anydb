@@ -9,9 +9,10 @@ use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, CatalogView, ConflictAction, Error, ForeignKey, MergeActionPlan, OFFLINE_DB_NAME,
   PlanId, PlanIr, PlanNode, RoleContext, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_UNDEFINED_DATABASE, SchemaSnapshot, SharedTableSpec, TableSnapshot, shared_table,
-  virtual_relation,
+  SQLSTATE_UNDEFINED_DATABASE, SchemaSnapshot, TableSnapshot,
+  test_support::{SharedTableSpec, shared_table},
 };
+use anydb_sysview::virtual_relation;
 use hipstr::LocalHipStr;
 
 fn ctx() -> BindContext {

@@ -29,7 +29,5 @@ thiserror = "2.0.21"
 xor_filter = "0.1.0"
 
 [dev-dependencies]
-ctor = "1.0.14"
-log_init = "0.1.40"
 anydb_kv.workspace = true
 anydb_kv_proto.workspace = true

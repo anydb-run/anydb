@@ -9,7 +9,6 @@ use anydb_expr::{ColumnHint, ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error, OFFLINE_DB_NAME, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
-  SharedTableSpec,
   ir::{IndexScanNode, ScanNode},
   opt::{
     AnalyzePlan, ColumnStat, CountMinSketch, Histogram, JoinEdge, JoinKindPlan, LocalExec,
@@ -18,7 +17,7 @@ use anydb_plan::{
     SplitterCtx, StaleRead, TiKvExec, analyze_aggregate, detect_partition_top_n, literal_key_bytes,
     normalize, prune_scan, register_scope_col, reorder, scope_range,
   },
-  shared_table,
+  test_support::{SharedTableSpec, shared_table},
 };
 use hipstr::LocalHipStr;
 
@@ -687,11 +686,13 @@ fn memcomparable_ranges_order_numerically() -> Result<(), Error> {
     .ok_or(Error::InvalidPlan("missing range"))?;
   let low = literal_key_bytes(
     &reference,
+    anydb_base::SqlType::Int8,
     find_literal(&plan, pred, 5).ok_or(Error::InvalidPlan("literal 5"))?,
   )
   .ok_or(Error::InvalidPlan("literal 5"))?;
   let high = literal_key_bytes(
     &reference,
+    anydb_base::SqlType::Int8,
     find_literal(&plan, pred, 10).ok_or(Error::InvalidPlan("literal 10"))?,
   )
   .ok_or(Error::InvalidPlan("literal 10"))?;

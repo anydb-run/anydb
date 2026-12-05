@@ -2652,7 +2652,7 @@ fn table_row_as<S: MetaSource>(
           Value::bool(!table.meta.index_li.is_empty()),
           Value::bool(false),
           Value::bool(false),
-          Value::bool(table.rls),
+          Value::bool(table.meta.rls),
         ],
         1,
       )
@@ -2791,7 +2791,7 @@ fn class_row(table: &TableSnapshot) -> Row {
     relkind: "r",
     relnatts: live_col_cnt,
     relchecks: check_cnt,
-    relrowsecurity: table.rls || table.meta.rls,
+    relrowsecurity: table.meta.rls,
     relforcerowsecurity: table.meta.force_rls,
     relreplident: meta.replica_identity.as_char(),
   })
