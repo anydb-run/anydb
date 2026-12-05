@@ -23,7 +23,7 @@ use anydb_kv::{
   PdClient, ReadMode, ScanReq, TiKvClient,
 };
 use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
-use anydb_store::{SqlTxn, SqlTxnCfg};
+use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
 
 use crate::engine::{CatalogDirectory, DEFAULT_SCHEMA_ID};
@@ -263,8 +263,8 @@ impl ReplBackend for EmbedReplBackend {
       Ok(_) => Ok(true),
       // A concurrent writer won the CAS: report the lost race instead of a
       // backend error so the slot lease can be retried elsewhere.
-      Err(anydb_store::Error::Kv(err)) if is_cas_conflict(&err) => Ok(false),
-      Err(anydb_store::Error::Serialization(_)) => Ok(false),
+      Err(AnydbStoreError::Kv(err)) if is_cas_conflict(&err) => Ok(false),
+      Err(AnydbStoreError::Serialization(_)) => Ok(false),
       Err(err) => Err(backend(err)),
     }
   }
