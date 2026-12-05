@@ -1,4 +1,8 @@
+use core::str::from_utf8;
+
 use anydb_base::JsonbDoc;
+use hipstr::LocalHipByt;
+use uuid::Uuid;
 
 /// One half-open logical key range.
 type KeyPair = (Vec<u8>, Vec<u8>);
@@ -414,11 +418,42 @@ fn copr_value(value: &CoprValue, ty: SqlType) -> OwnedDatum {
       ty if is_text_ty(ty) => OwnedDatum::Text(raw.to_string().into()),
       _ => OwnedDatum::Float8(*raw),
     },
-    CoprValue::Bytea(raw) => OwnedDatum::Bytea(raw.clone().into()),
+    CoprValue::Bytea(raw) => copr_bytea(raw, ty),
     CoprValue::Text(raw) => copr_text(raw, ty),
     CoprValue::Vector(raw) => OwnedDatum::Vector(raw.clone()),
     CoprValue::Decimal(dec) => OwnedDatum::Numeric(dec.clone()),
   }
+}
+
+/// Converts a binary coprocessor cell into the declared SQL type.
+///
+/// TiKV sends `uuid`, `json`/`jsonb` and binary columns through `TP_BLOB`, and
+/// a text target can also receive such a cell, so the declared type decides
+/// how the bytes are decoded. A payload that does not decode keeps its binary
+/// form; an invalid JSON document becomes `NULL`.
+fn copr_bytea(raw: &[u8], ty: SqlType) -> OwnedDatum {
+  let bytea = || OwnedDatum::Bytea(raw.to_vec().into());
+  match ty {
+    SqlType::Uuid => Uuid::from_slice(raw).map_or_else(|_| bytea(), OwnedDatum::Uuid),
+    SqlType::Jsonb => JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
+      .or_else(|| JsonbDoc::from_json_bytes(raw).ok())
+      .map_or(OwnedDatum::Null, |doc| OwnedDatum::Jsonb(doc.into_bytes())),
+    SqlType::Json => utf8_or_bytea(raw),
+    SqlType::Inet | SqlType::Cidr => from_utf8(raw).map_or_else(
+      |_| bytea(),
+      |text| text.parse().map_or_else(|_| bytea(), OwnedDatum::Inet),
+    ),
+    ty if is_text_ty(ty) => utf8_or_bytea(raw),
+    _ => bytea(),
+  }
+}
+
+/// Decodes UTF-8 text, keeping the raw bytes when the payload is not UTF-8.
+fn utf8_or_bytea(raw: &[u8]) -> OwnedDatum {
+  from_utf8(raw).map_or_else(
+    |_| OwnedDatum::Bytea(raw.to_vec().into()),
+    |text| OwnedDatum::Text(text.to_owned().into()),
+  )
 }
 
 fn copr_int(raw: i64, ty: SqlType) -> OwnedDatum {
