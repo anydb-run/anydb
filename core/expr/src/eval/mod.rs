@@ -8,6 +8,7 @@
 use core::cell::{Cell, RefCell};
 
 use anydb_base::{Datum, PgArrayRef, PgNumeric, SqlType};
+use coarsetime::Clock;
 
 use crate::{
   effect::EvalEffect,
@@ -382,5 +383,5 @@ pub(crate) fn normalize<'a>(ctx: &EvalCtx<'a>, value: Datum<'a>) -> Datum<'a> {
 
 /// Coarse wall-clock timestamp in microseconds.
 fn coarse_now_micro() -> i64 {
-  i64::try_from(coarsetime::Clock::now_since_epoch().as_micros()).unwrap_or(i64::MAX)
+  i64::try_from(Clock::now_since_epoch().as_micros()).unwrap_or(i64::MAX)
 }
