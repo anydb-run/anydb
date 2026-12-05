@@ -327,11 +327,33 @@ fn text_cast_to_xid_uses_uint4() {
 }
 
 #[test]
-fn text_cast_to_xid_array_uses_uint4() {
-  for to in [SqlType::XidArray, SqlType::CidArray] {
-    let got = cast_array("{1,2}", to).expect("identifier array cast");
-    assert_eq!(array_text(got, SqlType::Uint4), "{1,2}");
+fn text_cast_to_xid_array_preserves_elem_type() -> Result<(), Error> {
+  for (to, elem_ty) in [
+    (SqlType::XidArray, SqlType::Xid),
+    (SqlType::CidArray, SqlType::Cid),
+  ] {
+    assert_eq!(array_text(cast_array("{1,2}", to)?, elem_ty), "{1,2}");
   }
+  Ok(())
+}
+
+#[test]
+fn identifier_array_identity_cast_preserves_elem_type() -> Result<(), Error> {
+  for (to, elem_ty) in [
+    (SqlType::XidArray, SqlType::Xid),
+    (SqlType::CidArray, SqlType::Cid),
+  ] {
+    let node_li = [
+      ExprNode::Text("{1,2}"),
+      ExprNode::Cast { arg: ExprId(0), to },
+      ExprNode::Cast { arg: ExprId(1), to },
+    ];
+    let ir = ExprIr::new(&node_li, &[]);
+    let ctx = EvalCtx::new(&[], &[]);
+    let got = eval_row(&ir, ExprId(2), &ctx).map(Datum::into_owned)?;
+    assert_eq!(array_text(got, elem_ty), "{1,2}");
+  }
+  Ok(())
 }
 
 #[test]
