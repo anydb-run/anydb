@@ -221,7 +221,7 @@ fn text_backed_array_type_is_byte_comparable() {
 }
 
 #[test]
-fn timestamp_accepts_bc_and_utc_suffix_and_clock_omits_seconds() {
+fn timestamp_accepts_bc_and_utc_suffix_and_clock_omits_second() {
   let bc = parse(SqlType::Timestamp, r#"{"0001-01-01 00:00:00 BC"}"#);
   let ad = parse(SqlType::Timestamp, r#"{"0001-01-01 00:00:00"}"#);
   match (bc.as_ref().get_owned(0), ad.as_ref().get_owned(0)) {
@@ -247,6 +247,25 @@ fn timestamp_accepts_bc_and_utc_suffix_and_clock_omits_seconds() {
     Some(OwnedDatum::Time(45_240_000_000))
   );
   assert_eq!(short, parse(SqlType::Time, r#"{"12:34:00"}"#));
+}
+
+#[test]
+fn date_clock_and_offset_fields_reject_signed_segments() {
+  for (ty, text) in [
+    (SqlType::Date, r#"{"2024-+01-+01"}"#),
+    (SqlType::Time, r#"{"12:+30:00"}"#),
+    (SqlType::TimeTz, r#"{"12:00:00++1:+2"}"#),
+    (SqlType::Timestamp, r#"{"2018-01-01 12:00:00++1:+2"}"#),
+    (SqlType::Interval, r#"{"1 day 12:+00:00"}"#),
+  ] {
+    assert!(
+      SqlArray::parse_pg_text(ty, text.as_bytes()).is_err(),
+      "{text}"
+    );
+  }
+  // A sign is only legal once, on the whole offset or interval component.
+  assert!(SqlArray::parse_pg_text(SqlType::TimeTz, b"{12:00:00+05:30}").is_ok());
+  assert!(SqlArray::parse_pg_text(SqlType::Timestamp, b"{2018-01-01 12:00:00-05:30}").is_ok());
 }
 
 #[test]

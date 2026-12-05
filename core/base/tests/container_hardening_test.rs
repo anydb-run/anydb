@@ -58,6 +58,19 @@ fn array_reader_rejects_bad_offset_and_zero_dimension() {
 }
 
 #[test]
+fn array_reader_rejects_fixed_and_unknown_type_in_varlen_layout() {
+  // A fixed-width type must not pass through the varlen branch.
+  let mut fixed_as_varlen = array_buffer(0, 0, 0, SqlType::Int4.type_id(), 0);
+  fixed_as_varlen.extend_from_slice(&0_u32.to_le_bytes());
+  assert!(SqlArrayRef::from_bytes(&fixed_as_varlen).is_none());
+
+  // An id outside the SqlType table is unknown, not an implicit bytea.
+  let mut unknown_type = array_buffer(0, 0, 0, u32::MAX, 0);
+  unknown_type.extend_from_slice(&0_u32.to_le_bytes());
+  assert!(SqlArrayRef::from_bytes(&unknown_type).is_none());
+}
+
+#[test]
 fn direct_jsonb_encoding_preserves_array_dimension() {
   let mut builder =
     SqlArrayBuilder::with_dim_li(SqlType::Int4, &[2, 2], &[1, 1], false, 0).unwrap();

@@ -62,13 +62,31 @@ fn split_bc(text: &str) -> (&str, bool) {
   }
 }
 
+/// Whether `text` is a non-empty run of ASCII digits.
+///
+/// `str::parse` also accepts a leading `+`, which PostgreSQL rejects inside
+/// date and clock fields; validating the segment first keeps both in step.
+fn ascii_digit_run(text: &str) -> bool {
+  !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Parses `YYYY-MM-DD` into days from the Unix epoch, honouring the era flag.
 fn parse_civil_day(body: &str, bc: bool) -> Option<i64> {
   let mut part_iter = body.split('-');
-  let year: i64 = part_iter.next()?.parse().ok()?;
-  let month: u32 = part_iter.next()?.parse().ok()?;
-  let day: u32 = part_iter.next()?.parse().ok()?;
-  if part_iter.next().is_some() || !(-YEAR_LIMIT..=YEAR_LIMIT).contains(&year) {
+  let year_text = part_iter.next()?;
+  let month_text = part_iter.next()?;
+  let day_text = part_iter.next()?;
+  if part_iter.next().is_some()
+    || !ascii_digit_run(year_text)
+    || !ascii_digit_run(month_text)
+    || !ascii_digit_run(day_text)
+  {
+    return None;
+  }
+  let year: i64 = year_text.parse().ok()?;
+  let month: u32 = month_text.parse().ok()?;
+  let day: u32 = day_text.parse().ok()?;
+  if !(-YEAR_LIMIT..=YEAR_LIMIT).contains(&year) {
     return None;
   }
   let year = if bc { 1_i64.checked_sub(year)? } else { year };
@@ -103,16 +121,21 @@ fn parse_clock_micro(text: &str, wide_hour: bool) -> Option<i64> {
     None => (text.strip_prefix('+').unwrap_or(text), false),
   };
   let mut part_iter = body.split(':');
-  let hour: i64 = part_iter.next()?.parse().ok()?;
-  let minute: i64 = part_iter.next()?.parse().ok()?;
+  let hour_text = part_iter.next()?;
+  let minute_text = part_iter.next()?;
   // PostgreSQL accepts `HH:MM` and treats the omitted seconds as zero.
   let second_part = part_iter.next().unwrap_or("0");
-  if part_iter.next().is_some() {
+  if part_iter.next().is_some() || !ascii_digit_run(hour_text) || !ascii_digit_run(minute_text) {
     return None;
   }
+  let hour: i64 = hour_text.parse().ok()?;
+  let minute: i64 = minute_text.parse().ok()?;
   let (second_text, fraction) = second_part
     .split_once('.')
     .map_or((second_part, ""), |(second, fraction)| (second, fraction));
+  if !ascii_digit_run(second_text) {
+    return None;
+  }
   let second: i64 = second_text.parse().ok()?;
   if (!wide_hour && !(0..=24).contains(&hour))
     || hour < 0
@@ -161,18 +184,25 @@ pub(super) fn split_offset(text: &str) -> Option<(&str, i32)> {
   let (body, offset) = text.split_at(offset_pos);
   let negative = offset.starts_with('-');
   let mut part_iter = offset[1..].split(':');
-  let hour: i32 = part_iter.next()?.parse().ok()?;
-  let minute: i32 = match part_iter.next() {
-    Some(text) => text.parse().ok()?,
-    None => 0,
-  };
-  let second: i32 = match part_iter.next() {
-    Some(text) => text.parse().ok()?,
-    None => 0,
-  };
-  if part_iter.next().is_some() {
+  let hour_text = part_iter.next()?;
+  let minute_text = part_iter.next();
+  let second_text = part_iter.next();
+  if part_iter.next().is_some()
+    || !ascii_digit_run(hour_text)
+    || minute_text.is_some_and(|text| !ascii_digit_run(text))
+    || second_text.is_some_and(|text| !ascii_digit_run(text))
+  {
     return None;
   }
+  let hour: i32 = hour_text.parse().ok()?;
+  let minute: i32 = match minute_text {
+    Some(text) => text.parse().ok()?,
+    None => 0,
+  };
+  let second: i32 = match second_text {
+    Some(text) => text.parse().ok()?,
+    None => 0,
+  };
   if !(0..=15).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
     return None;
   }

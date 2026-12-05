@@ -202,7 +202,7 @@ pub struct ColumnChunk {
 
 impl ColumnChunk {
   /// Creates an empty column for a fixed-width type.
-  pub fn new(kind: SqlType) -> Result<Self> {
+  pub(crate) fn new(kind: SqlType) -> Result<Self> {
     let width = kind
       .fixed_width()
       .ok_or(Error::Batch("column type is not fixed width"))?;
@@ -239,22 +239,10 @@ impl ColumnChunk {
     self.row_len
   }
 
-  /// Whether no row is stored.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.row_len == 0
-  }
-
   /// Contiguous native-endian bytes of every stored row.
   #[inline]
   pub fn as_slice(&self) -> &[u8] {
     &self.buf
-  }
-
-  /// Whether any row is null.
-  #[inline]
-  pub fn has_null(&self) -> bool {
-    !self.null_map.is_empty()
   }
 
   /// Whether `row` is null.
@@ -266,24 +254,14 @@ impl ColumnChunk {
   }
 
   /// Raw bytes of one value.
-  pub fn raw(&self, row: usize) -> Option<&[u8]> {
+  fn raw(&self, row: usize) -> Option<&[u8]> {
     let start = row.checked_mul(self.width)?;
     let end = start.checked_add(self.width)?;
     self.buf.get(start..end)
   }
 
-  /// Appends one raw value.
-  pub fn push_raw(&mut self, raw: &[u8]) -> Result<()> {
-    if raw.len() != self.width {
-      return Err(Error::Batch("column width mismatch"));
-    }
-    self.buf.extend_from_slice(raw);
-    self.row_len += 1;
-    Ok(())
-  }
-
   /// Validates that `datum` fits this column without mutating it.
-  pub fn check(&self, datum: Datum<'_>) -> Result<()> {
+  fn check(&self, datum: Datum<'_>) -> Result<()> {
     if !has_fixed_codec(self.kind) {
       return Err(Error::Batch("column type has no fixed codec"));
     }
@@ -295,7 +273,7 @@ impl ColumnChunk {
   }
 
   /// Appends one value, encoding SQL `NULL` as a set null bit.
-  pub fn push_datum(&mut self, datum: Datum<'_>) -> Result<()> {
+  fn push_datum(&mut self, datum: Datum<'_>) -> Result<()> {
     if datum.is_null() {
       self.set_null(self.row_len);
       self
@@ -314,7 +292,7 @@ impl ColumnChunk {
   }
 
   /// Decodes one value; a null row yields [`Datum::Null`].
-  pub fn get(&self, row: usize) -> Result<Datum<'_>> {
+  fn get(&self, row: usize) -> Result<Datum<'_>> {
     if row >= self.row_len() {
       return Err(Error::Batch("row out of range"));
     }
@@ -326,7 +304,7 @@ impl ColumnChunk {
   }
 
   /// Drops every row while keeping the allocation.
-  pub fn clear(&mut self) {
+  fn clear(&mut self) {
     self.buf.clear();
     self.null_map.clear();
     self.row_len = 0;

@@ -90,6 +90,17 @@ fn datum_array_keep_nested_dimension() {
 }
 
 #[test]
+fn datum_bytea_json_text_escapes_the_hex_prefix_once() {
+  let mut out = String::new();
+  write_datum_json(
+    Datum::Bytea(&[0x00, 0xde, 0xad, 0xbe, 0xef, 0xff]),
+    &mut out,
+  )
+  .unwrap();
+  assert_eq!(out, r#""\\x00deadbeefff""#);
+}
+
+#[test]
 fn wide_integer_keeps_full_precision() {
   assert_eq!(
     jsonb_from_datum(Datum::Int128(i128::MAX))

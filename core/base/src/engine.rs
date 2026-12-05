@@ -12,10 +12,10 @@ use crate::error::{Error, Result};
 /// PD 9 enforces `^[-A-Za-z0-9_]{1,20}$` on a keyspace name. The longest
 /// engine suffix is `_mariadb` (8 bytes), so a 12-byte prefix keeps every
 /// generated `<prefix>_<suffix>` name within the 20-byte limit.
-pub const MAX_KEYSPACE_PREFIX_LEN: usize = 12;
+pub(crate) const MAX_KEYSPACE_PREFIX_LEN: usize = 12;
 
 /// Maximum byte length of a PD 9 keyspace name.
-pub const MAX_KEYSPACE_NAME_LEN: usize = 20;
+pub(crate) const MAX_KEYSPACE_NAME_LEN: usize = 20;
 
 /// Default instance keyspace prefix when unset in configuration.
 pub const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
