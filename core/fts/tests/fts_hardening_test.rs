@@ -435,3 +435,49 @@ fn quoted_prefix_folding_and_eval_parse_use_the_configured_language() {
   let direct = to_tsquery("'數據':*", TsConfig::Auto).unwrap();
   assert!(direct.matches(&to_tsvector("数据库系统", TsConfig::Auto)));
 }
+
+#[test]
+fn duplicate_lexeme_run_merges_in_one_linear_pass() {
+  const REPEAT_CNT: u16 = 2_000;
+  let mut input = String::with_capacity(usize::from(REPEAT_CNT) * 12);
+  for position in 1..=REPEAT_CNT {
+    if position != 1 {
+      input.push(' ');
+    }
+    input.push_str("'dup':");
+    input.push_str(&position.to_string());
+  }
+  let vector = TsVector::parse(&input).expect(ERROR_VECTOR);
+  assert_eq!(vector.lexeme_li().len(), 1);
+  let lexeme = vector.find("dup").expect(ERROR_VECTOR);
+  assert_eq!(lexeme.weight(), b'D');
+  assert_eq!(lexeme.position_cnt(), usize::from(REPEAT_CNT));
+  let position_li: Vec<u16> = vector.position_li("dup").collect();
+  assert_eq!(position_li, (1..=REPEAT_CNT).collect::<Vec<_>>());
+}
+
+#[test]
+fn duplicate_lexeme_keeps_highest_weight_per_position() {
+  let vector = TsVector::parse("'cat':1C,2B 'cat':1A,2D,3B").expect(ERROR_VECTOR);
+  assert_eq!(vector.lexeme_li().len(), 1);
+  let lexeme = vector.find("cat").expect(ERROR_VECTOR);
+  assert_eq!(lexeme.weight(), b'A');
+  assert_eq!(vector.to_string(), "'cat':1A,2B,3B");
+}
+
+#[test]
+fn stripped_duplicate_lexeme_keeps_best_weight() {
+  let left = TsVector::parse("'cat':1C")
+    .expect(ERROR_VECTOR)
+    .strip()
+    .setweight(b'C');
+  let right = TsVector::parse("'cat':2A")
+    .expect(ERROR_VECTOR)
+    .strip()
+    .setweight(b'A');
+  let merged = left.concat(right);
+  assert_eq!(merged.lexeme_li().len(), 1);
+  let lexeme = merged.find("cat").expect(ERROR_VECTOR);
+  assert_eq!(lexeme.weight(), b'A');
+  assert_eq!(lexeme.position_cnt(), 0);
+}

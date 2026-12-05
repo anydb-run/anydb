@@ -317,7 +317,7 @@ fn reserved_type_id_and_declaration_name_are_rejected() {
 }
 
 #[test]
-fn result_variant_declaration_names_are_rejected() {
+fn result_variant_declaration_name_is_rejected() {
   for (src, expected) in [
     ("message Ok {\n  int32 x = 1;\n}\n", "Ok"),
     ("message Err {\n  int32 x = 1;\n}\n", "Err"),
