@@ -1,6 +1,9 @@
 //! Fixed-size usage bucket keys and persisted row identity.
 
+use core::mem::size_of;
+
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
+use anydb_tuple::KeyBuf;
 
 use crate::codec::USAGE_VALUE_LEN;
 
@@ -54,7 +57,7 @@ impl BucketKind {
   }
 }
 
-/// Identity of one billable counter group.
+/// Identity of one billable counter group inside one engine keyspace.
 ///
 /// The engine and role identify the protocol owner, while the node keeps
 /// per-worker counters separable until the Infra core rolls them up.
@@ -107,12 +110,186 @@ impl UsageKey {
 }
 
 /// Keyspace a persisted usage row belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum UsageTarget {
-  /// Cross-engine tenant rollup in `<prefix>_sys`.
+  /// Cross-engine tenant total in `<prefix>_sys`.
   Sys,
   /// Engine-local bucket in `<prefix>_<engine>`.
   Engine(EngineKind),
+}
+
+/// Eight billing counters without any identity header.
+///
+/// Keys carry the identity, so a map value stays exactly 64 bytes instead of
+/// repeating the 48-byte `(engine, node, tenant, db, role)` tuple.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageCounter {
+  /// Worker core CPU time in microseconds.
+  pub sql_cpu_us: u64,
+  /// TiKV storage/coprocessor CPU time in microseconds.
+  pub tikv_cpu_us: u64,
+  /// Logical read RPC or KV lookup count.
+  pub read_op_cnt: u64,
+  /// Logical write/mutation count.
+  pub write_op_cnt: u64,
+  /// Bytes scanned or read from storage.
+  pub processed_byte_cnt: u64,
+  /// Bytes written to storage.
+  pub write_byte_cnt: u64,
+  /// Wire bytes exchanged with the client.
+  pub net_byte_cnt: u64,
+  /// Net change in logical user storage bytes.
+  pub logical_byte_delta: i64,
+}
+
+const _: () = assert!(size_of::<UsageCounter>() == 64);
+
+impl UsageCounter {
+  /// Copies the counters of one slice.
+  #[inline]
+  #[must_use]
+  pub const fn from_slice(slice: &UsageSlice) -> Self {
+    Self {
+      sql_cpu_us: slice.sql_cpu_us,
+      tikv_cpu_us: slice.tikv_cpu_us,
+      read_op_cnt: slice.read_op_cnt,
+      write_op_cnt: slice.write_op_cnt,
+      processed_byte_cnt: slice.processed_byte_cnt,
+      write_byte_cnt: slice.write_byte_cnt,
+      net_byte_cnt: slice.net_byte_cnt,
+      logical_byte_delta: slice.logical_byte_delta,
+    }
+  }
+
+  /// Folds another counter with saturating addition.
+  #[inline]
+  pub fn merge(&mut self, other: Self) {
+    self.sql_cpu_us = self.sql_cpu_us.saturating_add(other.sql_cpu_us);
+    self.tikv_cpu_us = self.tikv_cpu_us.saturating_add(other.tikv_cpu_us);
+    self.read_op_cnt = self.read_op_cnt.saturating_add(other.read_op_cnt);
+    self.write_op_cnt = self.write_op_cnt.saturating_add(other.write_op_cnt);
+    self.processed_byte_cnt = self
+      .processed_byte_cnt
+      .saturating_add(other.processed_byte_cnt);
+    self.write_byte_cnt = self.write_byte_cnt.saturating_add(other.write_byte_cnt);
+    self.net_byte_cnt = self.net_byte_cnt.saturating_add(other.net_byte_cnt);
+    self.logical_byte_delta = self
+      .logical_byte_delta
+      .saturating_add(other.logical_byte_delta);
+  }
+
+  /// Writes these counters into one usage slice.
+  #[inline]
+  pub fn apply(self, slice: &mut UsageSlice) {
+    slice.sql_cpu_us = self.sql_cpu_us;
+    slice.tikv_cpu_us = self.tikv_cpu_us;
+    slice.read_op_cnt = self.read_op_cnt;
+    slice.write_op_cnt = self.write_op_cnt;
+    slice.processed_byte_cnt = self.processed_byte_cnt;
+    slice.write_byte_cnt = self.write_byte_cnt;
+    slice.net_byte_cnt = self.net_byte_cnt;
+    slice.logical_byte_delta = self.logical_byte_delta;
+  }
+
+  /// Whether every billable counter is zero.
+  #[inline]
+  #[must_use]
+  pub const fn is_zero(&self) -> bool {
+    self.sql_cpu_us == 0
+      && self.tikv_cpu_us == 0
+      && self.read_op_cnt == 0
+      && self.write_op_cnt == 0
+      && self.processed_byte_cnt == 0
+      && self.write_byte_cnt == 0
+      && self.net_byte_cnt == 0
+      && self.logical_byte_delta == 0
+  }
+}
+
+/// Cross-engine tenant total row identity plus its counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageTotal {
+  /// Tenant identifier.
+  pub tenant_id: u64,
+  /// Cluster node identifier.
+  pub node_id: u32,
+  /// Canonical bucket start timestamp in Unix milliseconds.
+  pub window_start_ms: u64,
+  /// Worker core CPU time in microseconds.
+  pub sql_cpu_us: u64,
+  /// TiKV storage/coprocessor CPU time in microseconds.
+  pub tikv_cpu_us: u64,
+  /// Logical read RPC or KV lookup count.
+  pub read_op_cnt: u64,
+  /// Logical write/mutation count.
+  pub write_op_cnt: u64,
+  /// Bytes scanned or read from storage.
+  pub processed_byte_cnt: u64,
+  /// Bytes written to storage.
+  pub write_byte_cnt: u64,
+  /// Wire bytes exchanged with the client.
+  pub net_byte_cnt: u64,
+  /// Net change in logical user storage bytes.
+  pub logical_byte_delta: i64,
+}
+
+impl UsageTotal {
+  /// Builds one total from a counter and its identity.
+  #[inline]
+  #[must_use]
+  pub fn from_counter(
+    tenant_id: u64,
+    node_id: u32,
+    window_start_ms: u64,
+    counter: UsageCounter,
+  ) -> Self {
+    Self {
+      tenant_id,
+      node_id,
+      window_start_ms,
+      sql_cpu_us: counter.sql_cpu_us,
+      tikv_cpu_us: counter.tikv_cpu_us,
+      read_op_cnt: counter.read_op_cnt,
+      write_op_cnt: counter.write_op_cnt,
+      processed_byte_cnt: counter.processed_byte_cnt,
+      write_byte_cnt: counter.write_byte_cnt,
+      net_byte_cnt: counter.net_byte_cnt,
+      logical_byte_delta: counter.logical_byte_delta,
+    }
+  }
+
+  /// Borrows the counters of this total.
+  #[inline]
+  #[must_use]
+  pub fn counter(&self) -> UsageCounter {
+    UsageCounter {
+      sql_cpu_us: self.sql_cpu_us,
+      tikv_cpu_us: self.tikv_cpu_us,
+      read_op_cnt: self.read_op_cnt,
+      write_op_cnt: self.write_op_cnt,
+      processed_byte_cnt: self.processed_byte_cnt,
+      write_byte_cnt: self.write_byte_cnt,
+      net_byte_cnt: self.net_byte_cnt,
+      logical_byte_delta: self.logical_byte_delta,
+    }
+  }
+
+  /// Folds another total of the same tenant and node.
+  #[inline]
+  pub fn merge(&mut self, other: Self) {
+    self.sql_cpu_us = self.sql_cpu_us.saturating_add(other.sql_cpu_us);
+    self.tikv_cpu_us = self.tikv_cpu_us.saturating_add(other.tikv_cpu_us);
+    self.read_op_cnt = self.read_op_cnt.saturating_add(other.read_op_cnt);
+    self.write_op_cnt = self.write_op_cnt.saturating_add(other.write_op_cnt);
+    self.processed_byte_cnt = self
+      .processed_byte_cnt
+      .saturating_add(other.processed_byte_cnt);
+    self.write_byte_cnt = self.write_byte_cnt.saturating_add(other.write_byte_cnt);
+    self.net_byte_cnt = self.net_byte_cnt.saturating_add(other.net_byte_cnt);
+    self.logical_byte_delta = self
+      .logical_byte_delta
+      .saturating_add(other.logical_byte_delta);
+  }
 }
 
 /// One encoded usage row ready for a keyspace write.
@@ -120,8 +297,8 @@ pub enum UsageTarget {
 pub struct UsageRow {
   /// Keyspace the row is written to.
   pub target: UsageTarget,
-  /// Logical key inside that keyspace.
-  pub key: Vec<u8>,
-  /// Fixed-size value encoded from [`UsageSlice`].
+  /// Logical key inside that keyspace, inline up to 64 bytes.
+  pub key: KeyBuf,
+  /// Fixed-size value encoded from [`UsageSlice`] or [`UsageTotal`].
   pub value: [u8; USAGE_VALUE_LEN],
 }

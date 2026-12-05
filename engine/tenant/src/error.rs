@@ -30,14 +30,13 @@ pub enum Error {
   #[error("unknown tenant")]
   UnknownTenant,
 
-  /// The tenant is not resident in this core's snapshot cache.
-  #[error("tenant {tenant_id} is not resident in this core")]
-  TenantNotResident {
-    /// Tenant that needs a snapshot reload.
-    tenant_id: TenantId,
-  },
+  /// The tenant snapshot is not resident in this core and must be reloaded
+  /// from `<prefix>_sys`. This is a local-cache miss, not an authentication
+  /// failure.
+  #[error("tenant snapshot is not resident in this core")]
+  TenantNotResident,
 
-  /// The protocol engine is disabled for the tenant.
+  /// The protocol engine is disabled or not allocated for the tenant.
   #[error("engine {engine} is disabled for tenant {tenant_id}")]
   EngineDisabled {
     /// Disabled engine.
@@ -56,6 +55,10 @@ pub enum Error {
   /// The role is absent or not allowed to log in.
   #[error("role is not authorized to log in")]
   RoleNotAuthorized,
+
+  /// A Valkey login named a non-numeric database index.
+  #[error("invalid numeric database index")]
+  InvalidDatabaseId,
 
   /// The tenant, engine or role connection cap is exhausted.
   #[error("connection limit exceeded for tenant {tenant_id}")]
@@ -78,13 +81,16 @@ impl Error {
   ///
   /// Authentication failures intentionally collapse to [`BaseError::Auth`] so
   /// a wire protocol cannot distinguish an unknown tenant, a disabled engine
-  /// and a bad role name.
+  /// and a bad role name. A local cache miss stays a protocol error so the
+  /// async authentication seam can reload from `<prefix>_sys` instead of
+  /// rejecting the client.
   pub fn to_base(&self) -> BaseError {
     match self {
       Self::Capacity { .. } => BaseError::LimitExceeded("tenant cache capacity"),
       Self::CorruptValue | Self::CorruptKey => BaseError::Codec("malformed tenant metadata"),
+      Self::TenantNotResident => BaseError::Protocol("tenant snapshot is not resident"),
+      Self::InvalidDatabaseId => BaseError::Protocol("invalid numeric database index"),
       Self::UnknownTenant
-      | Self::TenantNotResident { .. }
       | Self::EngineDisabled { .. }
       | Self::TlsRequired { .. }
       | Self::RoleNotAuthorized => BaseError::Auth,

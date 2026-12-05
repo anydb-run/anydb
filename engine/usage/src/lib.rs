@@ -6,7 +6,7 @@
 //! hands it to the Infra core through an `hio::chan` ring with
 //! [`UsageSink`]. The Infra core folds every slice into a [`UsageRollup`],
 //! which keeps per-engine hourly and daily buckets plus cross-engine tenant
-//! totals. [`UsageRollup::row_li`] encodes rows for `<prefix>_<engine>` and
+//! totals. [`UsageRollup::row_li_for`] encodes rows for `<prefix>_<engine>` and
 //! `<prefix>_sys`, while [`UsageRollup::render_json`] and
 //! [`UsageRollup::render_prometheus`] back the admin `/v1/usage` and
 //! `/metrics` responses.
@@ -20,14 +20,21 @@ mod rollup;
 mod sink;
 mod store;
 
-pub use bucket::{BucketKind, DAY_MS, HOUR_MS, UsageKey, UsageRow, UsageTarget};
-pub use codec::{USAGE_VALUE_LEN, decode_total_value, decode_value, encode_value};
+pub use bucket::{
+  BucketKind, DAY_MS, HOUR_MS, UsageCounter, UsageKey, UsageRow, UsageTarget, UsageTotal,
+};
+pub use codec::{
+  ENGINE_TAG_TENANT, USAGE_VALUE_LEN, decode_total_value, decode_value, encode_total_value,
+  encode_value,
+};
 pub use error::{Error, Result};
 pub use key::{
   SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_DAILY, SYS_USAGE_TENANT_HOURLY,
-  engine_daily_key, engine_hourly_key, tenant_daily_key, tenant_hourly_key,
+  decode_engine_key, decode_tenant_key, engine_daily_key, engine_hourly_key,
+  engine_tenant_window_range, table_range, tenant_daily_key, tenant_hourly_key,
+  tenant_retention_range, tenant_window_range,
 };
-pub use query::{UsageFilter, render_json, render_prometheus};
+pub use query::UsageFilter;
 pub use rollup::UsageRollup;
 pub use sink::{UsageCollector, UsageSink, channel};
 pub use store::{MemoryUsageStore, UsageStore};

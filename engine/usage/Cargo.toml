@@ -19,6 +19,7 @@ anydb_engine_spi = { workspace = true, default-features = false }
 anydb_tuple.workspace = true
 hio = { workspace = true, features = ["chan"] }
 ihash = "0.2.5"
+itoa = "1.0.19"
 thiserror = "2.0.21"
 
 [dev-dependencies]

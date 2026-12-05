@@ -9,7 +9,7 @@ use core::fmt;
 
 use anydb_base::{
   AuthCredential, EffectiveTimeout, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling,
-  TimeoutCfg, resolve_conn_limit,
+  TimeoutCfg, Tso, resolve_conn_limit,
 };
 use hipstr::LocalHipStr;
 
@@ -29,15 +29,19 @@ impl EnabledEngineSet {
   /// Every protocol engine is enabled.
   pub const ALL: Self = Self((1 << EngineKind::ALL.len()) - 1);
 
-  /// Builds a set from raw bits, masking bits that do not name an engine.
+  /// Builds a set from raw bits, rejecting bits that do not name an engine.
   #[inline]
-  pub const fn from_bits(raw: u8) -> Self {
-    Self(raw & Self::ALL.0)
+  pub const fn try_from_raw(raw: u8) -> Option<Self> {
+    if raw & !Self::ALL.0 == 0 {
+      Some(Self(raw))
+    } else {
+      None
+    }
   }
 
   /// Raw bit representation stored in `<prefix>_sys`.
   #[inline]
-  pub const fn bits(self) -> u8 {
+  pub const fn raw(self) -> u8 {
     self.0
   }
 
@@ -85,7 +89,7 @@ pub struct TenantMeta {
   /// Whether every session of this tenant must negotiate TLS.
   pub require_tls: bool,
   /// Protocol engines this tenant may log in to.
-  pub enabled_engines: EnabledEngineSet,
+  pub enabled_engine_set: EnabledEngineSet,
 }
 
 /// One engine allocation of a tenant inside the shared TiKV cluster.
@@ -119,11 +123,17 @@ impl EngineAllocation {
   }
 }
 
-/// Binding of one platform-wide role into a tenant namespace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Binding of one platform-wide role into one engine namespace of a tenant.
+///
+/// Role identifiers are engine-scoped, so the binding must name the engine it
+/// grants. Without the engine dimension a binding for PostgreSQL `RoleId(11)`
+/// would silently widen MariaDB, Oracle and Valkey roles with the same id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformRoleBinding {
   /// Tenant receiving the binding.
   pub tenant_id: TenantId,
+  /// Engine whose role namespace receives the binding.
+  pub engine: EngineKind,
   /// Platform role identifier.
   pub role_id: RoleId,
   /// Administrative breadth granted inside the tenant.
@@ -141,6 +151,37 @@ impl PlatformRoleBinding {
   /// Decodes the binding row.
   pub fn decode(raw: &[u8]) -> Result<Self> {
     codec::decode_binding(raw)
+  }
+}
+
+/// One durable per-node connection quota slice.
+///
+/// The infra core reserves a slice with a TiKV TTL lease and pushes the granted
+/// count to its own [`crate::TenantPlane`]; a node therefore never exceeds its
+/// share even though compute nodes exchange no messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnLeaseSlice {
+  /// Tenant owning the quota.
+  pub tenant_id: TenantId,
+  /// Engine whose connections are counted.
+  pub engine: EngineKind,
+  /// Compute node holding the slice.
+  pub node_id: u32,
+  /// Connections this node may still hold.
+  pub granted: u32,
+  /// Unix millisecond expiry of the durable lease row.
+  pub expires_at_ms: u64,
+}
+
+impl ConnLeaseSlice {
+  /// Encodes the quota slice row.
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    codec::encode_conn_lease(self)
+  }
+
+  /// Decodes the quota slice row.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    codec::decode_conn_lease(raw)
   }
 }
 
@@ -165,7 +206,7 @@ pub struct TenantRole {
   pub bypass_rls: bool,
   /// `rolreplication` equivalent.
   pub can_replicate: bool,
-  /// `rolconnlimit`; `-1` inherits the tenant cap.
+  /// `rolconnlimit`; `-1` inherits the tenant cap and `0` forbids logins.
   pub conn_limit: i32,
   /// Hard upper bounds this role imposes on its own sessions.
   pub timeout_ceiling: TimeoutCeiling,
@@ -216,7 +257,7 @@ pub struct AclRecord {
   /// Command, key or resource pattern.
   pub pattern: LocalHipStr<'static>,
   /// Protocol-specific permission bits.
-  pub flags: u64,
+  pub flag: u64,
   /// Verifier attached to the ACL record.
   pub credential: AuthCredential,
 }
@@ -230,7 +271,7 @@ impl fmt::Debug for AclRecord {
       .field("engine", &self.engine)
       .field("role_id", &self.role_id)
       .field("pattern", &self.pattern)
-      .field("flags", &self.flags)
+      .field("flag", &self.flag)
       .field("credential_kind", &self.credential.kind())
       .field("credential_len", &self.credential.byte_len())
       .finish_non_exhaustive()
@@ -278,6 +319,9 @@ impl EngineAllocation {
 pub struct TenantSnapshot {
   /// Tenant metadata and policy.
   pub meta: TenantMeta,
+  /// Commit watermark of the `<prefix>_sys` transaction that produced this
+  /// snapshot. A cache install below the latest invalidation is rejected.
+  pub commit_ts: Tso,
   /// Allocations of every enabled engine.
   pub allocation_li: Vec<EngineAllocation>,
   /// Login roles.
@@ -307,13 +351,13 @@ impl TenantSnapshot {
       .find(|role| role.engine == engine && role.role_id == role_id)
   }
 
-  /// Finds the active platform binding of one role.
+  /// Finds the active platform binding of one engine-local role.
   #[inline]
-  pub fn binding(&self, role_id: RoleId) -> Option<&PlatformRoleBinding> {
+  pub fn binding(&self, engine: EngineKind, role_id: RoleId) -> Option<&PlatformRoleBinding> {
     self
       .binding_li
       .iter()
-      .find(|binding| binding.role_id == role_id && binding.enabled)
+      .find(|binding| binding.engine == engine && binding.role_id == role_id && binding.enabled)
   }
 
   /// Finds the allocation of one engine.
@@ -347,7 +391,7 @@ impl TenantSnapshot {
     database: TimeoutCeiling,
     role: TimeoutCeiling,
   ) -> Result<EffectiveTimeout> {
-    if !self.meta.enabled_engines.contains(engine) {
+    if !self.meta.enabled_engine_set.contains(engine) {
       return Err(Error::EngineDisabled {
         engine,
         tenant_id: self.meta.tenant_id,
