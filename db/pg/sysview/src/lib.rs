@@ -7,23 +7,29 @@
 //! `SYS_META_OID` point index. Every scan is clamped by the immutable
 //! [`SessionAuth`], so no SQL predicate can widen a tenant's view.
 
-pub mod advisory;
-pub mod dict;
-pub mod error;
-pub mod func;
-pub mod oid;
-pub mod plan_view;
-pub mod provider;
-pub mod relation;
-pub mod scan;
-pub mod sequence;
-pub mod source;
-pub mod usage;
-pub mod value;
+mod advisory;
+mod datum;
+mod dict;
+mod error;
+mod func;
+mod guc;
+mod oid;
+mod plan_view;
+mod provider;
+mod relation;
+mod scan;
+mod sequence;
+mod source;
+mod usage;
 
-pub use advisory::{AdvisoryKey, AdvisoryLockState};
+pub use advisory::{AdvisoryKey, AdvisoryLockState, AdvisoryScope};
+pub use dict::{
+  DictRowList, INT4_ARRAY, NAME_ARRAY, PROC_LI, PgProcRow, PgTypeRow, TYPE_LI, dict_row_li,
+  proc_by_name, proc_by_oid, type_by_name, type_by_oid,
+};
 pub use error::{Error, Result};
-pub use func::{FuncValue, SysFuncEval};
+pub use func::SysFuncEval;
+pub use oid::{DerivedOidMap, OID_START, snapshot_oid_map};
 pub use plan_view::{PgSysCatalog, virtual_relation};
 pub use provider::PgSysViewProvider;
 pub use relation::{
@@ -39,4 +45,4 @@ pub use source::{
   SubscriptionMeta, TableUsage, TriggerMeta, UsageBucket, UsageCounter, UsageSnapshot,
   schema_pg_oid,
 };
-pub use value::{Row, Value, row_text};
+pub use usage::{carried_byte_sec, pg_size_pretty};

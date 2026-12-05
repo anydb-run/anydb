@@ -6,7 +6,11 @@
 //! chunks, so memory stays constant while a schema with millions of tables is
 //! enumerated.
 
-use core::{cell::RefCell, fmt::Write as _, mem::replace};
+use core::{
+  cell::RefCell,
+  fmt::Write as _,
+  mem::{replace, take},
+};
 use std::rc::Rc;
 
 use anydb_base::{
@@ -16,26 +20,27 @@ use anydb_catalog::{
   ConstraintKind, ConstraintMeta, EnumTypeMeta, GeneratedKind, IndexMeta, RoleMeta, TableMeta,
   oid_key,
 };
-use anydb_parser::PolicyCommand;
 use anydb_pg_err::OidMap;
 use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
+use anydb_sql_ir::PolicyCommand;
 use hio::sync::Notify;
 
 use crate::{
   advisory::AdvisoryLockState,
+  datum::{self, Row},
   dict::{self, DictRowList, PROC_LI, type_by_oid},
   error::{Error, Result},
+  guc::GucState,
   oid::{DerivedOidMap, snapshot_oid_map},
   relation::{
-    BillingKind, CatalogKind, DictKind, InfoKind, PG_CATALOG, RELATION_LI, RelKind, RelSource,
-    RelationSpec, relation, relation_by_oid, relation_in,
+    BillingKind, CatalogKind, DictKind, INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI,
+    RelKind, RelSource, RelationSpec, relation, relation_by_oid, relation_in,
   },
   source::{
     ExtensionMeta, MetaSource, RoutineMeta, SessionAuth, TriggerMeta, UsageBucket, UsageCounter,
     UsageSnapshot, schema_pg_oid,
   },
   usage,
-  value::{Row, Value},
 };
 
 /// Session-local metadata the scanner needs beyond the catalog.
@@ -49,6 +54,8 @@ pub struct SysContext {
   pub backend_pid: i32,
   /// Current GUC values.
   pub setting_li: Vec<(String, String)>,
+  /// Shared session and transaction-local GUC overlay.
+  pub(crate) guc: Rc<RefCell<GucState>>,
   /// Metering counters.
   pub usage: UsageSnapshot,
   /// Advisory lock table of the owning engine core.
@@ -100,6 +107,7 @@ impl SysContext {
         (String::from("max_connections"), String::from("100")),
         (String::from("application_name"), String::new()),
       ],
+      guc: Rc::new(RefCell::new(GucState::default())),
       usage: UsageSnapshot::default(),
       advisory: None,
       sequence: None,
@@ -124,6 +132,7 @@ impl SysContext {
   /// Replaces the GUC list.
   pub fn with_setting_li(mut self, setting_li: Vec<(String, String)>) -> Self {
     self.setting_li = setting_li;
+    self.guc = Rc::new(RefCell::new(GucState::default()));
     self
   }
 
@@ -418,8 +427,12 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
     };
     let point = lookup.is_point();
     let state = resolve_state(spec, source, ctx, &scope_li, &lookup);
+    // A point lookup resolves its own derived OIDs on demand; building the
+    // whole snapshot map here would cost four full catalog sweeps per query.
     let oid_map = match spec.source {
-      RelSource::Catalog(kind) if needs_derived_oid(kind) => snapshot_oid_map(source, ctx),
+      RelSource::Catalog(kind) if needs_derived_oid(kind) && !point => {
+        snapshot_oid_map(source, ctx)
+      }
       _ => DerivedOidMap::default(),
     };
     Self {
@@ -475,8 +488,8 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       let state = replace(&mut self.state, State::Done);
       let (row, next_state) = match state {
         State::Done => (None, State::Done),
-        State::Buffer { row_li, next } => {
-          let row = row_li.get(next).cloned();
+        State::Buffer { mut row_li, next } => {
+          let row = row_li.get_mut(next).map(take);
           let next = next + 1;
           let state = if next < row_li.len() {
             State::Buffer { row_li, next }
@@ -643,13 +656,13 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           match self.source.schema_at(pos.tenant, pos.db, index) {
             Some(schema) => (
               Some(vec![
-                Value::text(self.ctx.session.db_name.clone()),
-                Value::text(schema.name.as_str()),
-                Value::text(self.ctx.session.user_name.clone()),
-                Value::NULL,
-                Value::NULL,
-                Value::NULL,
-                Value::NULL,
+                datum::text(self.ctx.session.db_name.clone()),
+                datum::text(schema.name.as_str()),
+                datum::text(self.ctx.session.user_name.clone()),
+                OwnedDatum::Null,
+                OwnedDatum::Null,
+                OwnedDatum::Null,
+                OwnedDatum::Null,
               ]),
               State::InfoSchema {
                 scope,
@@ -666,21 +679,21 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
               let schema = self.schema_name(pos, view.schema_id);
               (
                 Some(vec![
-                  Value::text(self.ctx.session.db_name.clone()),
-                  Value::text(schema),
-                  Value::text(view.name.as_str()),
-                  Value::text(
+                  datum::text(self.ctx.session.db_name.clone()),
+                  datum::text(schema),
+                  datum::text(view.name.as_str()),
+                  datum::text(
                     self
                       .source
                       .view_definition(pos.tenant, pos.db, view.view_id)
                       .unwrap_or_default(),
                   ),
-                  Value::text("NONE"),
-                  Value::text("YES"),
-                  Value::text("YES"),
-                  Value::text("NO"),
-                  Value::text("NO"),
-                  Value::text("NO"),
+                  datum::text("NONE"),
+                  datum::text("YES"),
+                  datum::text("YES"),
+                  datum::text("NO"),
+                  datum::text("NO"),
+                  datum::text("NO"),
                 ]),
                 State::InfoView {
                   scope,
@@ -693,10 +706,11 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         }
         State::StatDatabase { scope } => {
           let pos = self.scope_li.get(scope).copied()?;
-          let counter = self
-            .ctx
-            .usage
-            .current_for(&self.ctx.session, pos.tenant, pos.db);
+          let counter =
+            self
+              .ctx
+              .usage
+              .current_for(&self.ctx.session, pos.tenant, pos.db, self.ctx.now_ts);
           (
             Some(stat_database_row(self, pos, &counter)),
             State::StatDatabase { scope: scope + 1 },
@@ -710,7 +724,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       };
       self.state = if beyond { State::Done } else { next_state };
       if let Some(row) = row {
-        return Some(row);
+        return Some(datum::typed_row(self.spec, row));
       }
       if finished {
         return None;
@@ -913,12 +927,11 @@ fn billing_row_li<S: MetaSource>(
   match kind {
     BillingKind::TenantUsage => {
       let mut row_li = Vec::new();
-      let mut seen_tenant_li: Vec<TenantId> = Vec::new();
+      let mut seen = ihash::HashSet::default();
       for scope in scope_li {
-        if !ctx.session.admits(scope.tenant, scope.db) || seen_tenant_li.contains(&scope.tenant) {
+        if !ctx.session.admits(scope.tenant, scope.db) || !seen.insert(scope.tenant) {
           continue;
         }
-        seen_tenant_li.push(scope.tenant);
         row_li.push(tenant_usage_row(source, ctx, scope.tenant, scope_li));
       }
       row_li
@@ -934,7 +947,9 @@ fn billing_row_li<S: MetaSource>(
         if !ctx.session.admits(scope.tenant, scope.db) {
           continue;
         }
-        let counter = ctx.usage.current_for(&ctx.session, scope.tenant, scope.db);
+        let counter = ctx
+          .usage
+          .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
         let mut emitted = false;
         for bucket in ctx
           .usage
@@ -955,18 +970,22 @@ fn billing_row_li<S: MetaSource>(
         if !ctx.session.admits(scope.tenant, scope.db) {
           continue;
         }
-        let counter = ctx.usage.current_for(&ctx.session, scope.tenant, scope.db);
+        let counter = ctx
+          .usage
+          .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
         let mut day_bucket_li: Vec<UsageBucket> = Vec::new();
+        let mut day_index = ihash::HashMap::default();
         for bucket in ctx
           .usage
           .bucket_li_for(&ctx.session, scope.tenant, scope.db, None)
         {
           let day = bucket.bucket_start.div_euclid(86_400) * 86_400;
-          if let Some(acc) = day_bucket_li.iter_mut().find(|acc| acc.bucket_start == day) {
-            accumulate_bucket(acc, bucket);
+          if let Some(slot) = day_index.get(&day).copied() {
+            accumulate_bucket(&mut day_bucket_li[slot], bucket);
           } else {
             let mut acc = bucket.clone();
             acc.bucket_start = day;
+            day_index.insert(day, day_bucket_li.len());
             day_bucket_li.push(acc);
           }
         }
@@ -1015,7 +1034,9 @@ fn tenant_usage_row<S: MetaSource>(
     if scope.tenant != tenant || !ctx.session.admits(scope.tenant, scope.db) {
       continue;
     }
-    let counter = ctx.usage.current_for(&ctx.session, scope.tenant, scope.db);
+    let counter = ctx
+      .usage
+      .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
     db_cnt += 1;
     table_cnt = table_cnt.saturating_add(table_count(source, scope.tenant, scope.db));
     storage_byte = storage_byte.saturating_add(counter.storage_byte);
@@ -1032,107 +1053,111 @@ fn tenant_usage_row<S: MetaSource>(
     kv_write_byte = kv_write_byte.saturating_add(counter.kv_write_byte);
   }
   vec![
-    Value::int(tenant.get() as i64),
-    Value::text(tenant_name(source, &ctx.session, tenant)),
-    Value::int(db_cnt),
-    Value::int(table_cnt as i64),
-    Value::int(0),
-    Value::int(storage_byte as i64),
-    Value::int(index_byte as i64),
-    Value::numeric_u128(byte_sec),
-    Value::Float(cpu_ms),
-    Value::Float(usage::cpu_hour(cpu_ms)),
-    Value::int(active_ms as i64),
-    Value::int(query_cnt as i64),
-    Value::int(txn_commit_cnt as i64),
-    Value::int(txn_rollback_cnt as i64),
-    Value::int(row_read_cnt as i64),
-    Value::int(row_write_cnt as i64),
-    Value::int(kv_read_byte as i64),
-    Value::int(kv_write_byte as i64),
-    Value::int(period_start),
-    Value::int(now_ts),
+    datum::int(tenant.get() as i64),
+    datum::text(tenant_name(source, &ctx.session, tenant)),
+    datum::int(db_cnt),
+    datum::int(table_cnt as i64),
+    datum::int(0),
+    datum::int(storage_byte as i64),
+    datum::int(index_byte as i64),
+    datum::numeric_u128(byte_sec),
+    datum::float(cpu_ms),
+    datum::float(usage::cpu_hour(cpu_ms)),
+    datum::int(active_ms as i64),
+    datum::int(query_cnt as i64),
+    datum::int(txn_commit_cnt as i64),
+    datum::int(txn_rollback_cnt as i64),
+    datum::int(row_read_cnt as i64),
+    datum::int(row_write_cnt as i64),
+    datum::int(kv_read_byte as i64),
+    datum::int(kv_write_byte as i64),
+    datum::int(period_start),
+    datum::int(sec_micros(now_ts)),
   ]
 }
 
 /// Builds one per-database usage row with that database's own name.
 fn database_usage_row<S: MetaSource>(source: &S, ctx: &SysContext, scope: Scope) -> Row {
-  let counter = ctx.usage.current_for(&ctx.session, scope.tenant, scope.db);
+  let counter = ctx
+    .usage
+    .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
   let byte_sec = counter.carried_byte_sec(ctx.now_ts);
   vec![
-    Value::int(scope.tenant.get() as i64),
-    Value::int(scope.db.get() as i64),
-    Value::text(database_name(source, &ctx.session, scope)),
-    Value::int(table_count(source, scope.tenant, scope.db) as i64),
-    Value::int(0),
-    Value::int(counter.storage_byte as i64),
-    Value::int(counter.index_byte as i64),
-    Value::numeric_u128(byte_sec),
-    Value::Float(counter.cpu_ms),
-    Value::Float(usage::cpu_hour(counter.cpu_ms)),
-    Value::int(counter.active_ms as i64),
-    Value::int(counter.query_cnt as i64),
-    Value::int(counter.txn_commit_cnt as i64),
-    Value::int(counter.txn_rollback_cnt as i64),
-    Value::int(counter.kv_read_byte as i64),
-    Value::int(counter.kv_write_byte as i64),
-    Value::int(period_start_ts(ctx.now_ts)),
-    Value::int(ctx.now_ts),
+    datum::int(scope.tenant.get() as i64),
+    datum::int(scope.db.get() as i64),
+    datum::text(database_name(source, &ctx.session, scope)),
+    datum::int(table_count(source, scope.tenant, scope.db) as i64),
+    datum::int(0),
+    datum::int(counter.storage_byte as i64),
+    datum::int(counter.index_byte as i64),
+    datum::numeric_u128(byte_sec),
+    datum::float(counter.cpu_ms),
+    datum::float(usage::cpu_hour(counter.cpu_ms)),
+    datum::int(counter.active_ms as i64),
+    datum::int(counter.query_cnt as i64),
+    datum::int(counter.txn_commit_cnt as i64),
+    datum::int(counter.txn_rollback_cnt as i64),
+    datum::int(counter.kv_read_byte as i64),
+    datum::int(counter.kv_write_byte as i64),
+    datum::int(period_start_ts(ctx.now_ts)),
+    datum::int(sec_micros(ctx.now_ts)),
   ]
 }
 
 /// Builds one current-billing row using the lazy carry-forward byte-seconds.
 fn current_row(ctx: &SysContext, scope: Scope) -> Row {
-  let counter = ctx.usage.current_for(&ctx.session, scope.tenant, scope.db);
+  let counter = ctx
+    .usage
+    .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
   let byte_sec = counter.carried_byte_sec(ctx.now_ts);
   vec![
-    Value::int(scope.tenant.get() as i64),
-    Value::int(scope.db.get() as i64),
-    Value::int(period_start_ts(ctx.now_ts)),
-    Value::int(counter.storage_byte as i64),
-    Value::int(counter.index_byte as i64),
-    Value::Float(byte_sec as f64 / usage::BYTE_SEC_PER_GB_MONTH),
-    Value::Float(byte_sec as f64 / usage::BYTE_SEC_PER_GIB_MONTH),
-    Value::Float(counter.cpu_ms),
-    Value::Float(usage::cpu_hour(counter.cpu_ms)),
-    Value::int(counter.row_write_cnt as i64),
-    Value::int(counter.query_cnt as i64),
+    datum::int(scope.tenant.get() as i64),
+    datum::int(scope.db.get() as i64),
+    datum::int(period_start_day(ctx.now_ts)),
+    datum::int(counter.storage_byte as i64),
+    datum::int(counter.index_byte as i64),
+    datum::float(byte_sec as f64 / usage::BYTE_SEC_PER_GB_MONTH),
+    datum::float(byte_sec as f64 / usage::BYTE_SEC_PER_GIB_MONTH),
+    datum::float(counter.cpu_ms),
+    datum::float(usage::cpu_hour(counter.cpu_ms)),
+    datum::int(counter.row_write_cnt as i64),
+    datum::int(counter.query_cnt as i64),
   ]
 }
 
 fn hourly_row(bucket: &UsageBucket) -> Row {
   vec![
-    Value::int(bucket.tenant_id.get() as i64),
-    Value::int(bucket.db_id.get() as i64),
-    Value::int(bucket.bucket_start),
-    Value::numeric_u128(bucket.storage_byte_sec),
-    Value::Float(bucket.cpu_ms),
-    Value::Float(usage::cpu_hour(bucket.cpu_ms)),
-    Value::int(bucket.row_read_cnt as i64),
-    Value::int(bucket.row_write_cnt as i64),
-    Value::int(bucket.kv_read_byte as i64),
-    Value::int(bucket.kv_write_byte as i64),
-    Value::int(bucket.query_cnt as i64),
-    Value::int(bucket.txn_commit_cnt as i64),
-    Value::int(bucket.txn_rollback_cnt as i64),
+    datum::int(bucket.tenant_id.get() as i64),
+    datum::int(bucket.db_id.get() as i64),
+    datum::int(sec_micros(bucket.bucket_start)),
+    datum::numeric_u128(bucket.storage_byte_sec),
+    datum::float(bucket.cpu_ms),
+    datum::float(usage::cpu_hour(bucket.cpu_ms)),
+    datum::int(bucket.row_read_cnt as i64),
+    datum::int(bucket.row_write_cnt as i64),
+    datum::int(bucket.kv_read_byte as i64),
+    datum::int(bucket.kv_write_byte as i64),
+    datum::int(bucket.query_cnt as i64),
+    datum::int(bucket.txn_commit_cnt as i64),
+    datum::int(bucket.txn_rollback_cnt as i64),
   ]
 }
 
 fn daily_row(bucket: &UsageBucket) -> Row {
   vec![
-    Value::int(bucket.tenant_id.get() as i64),
-    Value::int(bucket.db_id.get() as i64),
-    Value::int(bucket.bucket_start),
-    Value::numeric_u128(bucket.storage_byte_sec),
-    Value::Float(bucket.cpu_ms),
-    Value::Float(usage::cpu_hour(bucket.cpu_ms)),
-    Value::int(bucket.row_read_cnt as i64),
-    Value::int(bucket.row_write_cnt as i64),
-    Value::int(bucket.kv_read_byte as i64),
-    Value::int(bucket.kv_write_byte as i64),
-    Value::int(bucket.query_cnt as i64),
-    Value::int(bucket.txn_commit_cnt as i64),
-    Value::int(bucket.txn_rollback_cnt as i64),
+    datum::int(bucket.tenant_id.get() as i64),
+    datum::int(bucket.db_id.get() as i64),
+    datum::int(sec_day(bucket.bucket_start)),
+    datum::numeric_u128(bucket.storage_byte_sec),
+    datum::float(bucket.cpu_ms),
+    datum::float(usage::cpu_hour(bucket.cpu_ms)),
+    datum::int(bucket.row_read_cnt as i64),
+    datum::int(bucket.row_write_cnt as i64),
+    datum::int(bucket.kv_read_byte as i64),
+    datum::int(bucket.kv_write_byte as i64),
+    datum::int(bucket.query_cnt as i64),
+    datum::int(bucket.txn_commit_cnt as i64),
+    datum::int(bucket.txn_rollback_cnt as i64),
   ]
 }
 
@@ -1144,23 +1169,23 @@ fn billing_fallback_row(
   hourly: bool,
 ) -> Row {
   vec![
-    Value::int(scope.tenant.get() as i64),
-    Value::int(scope.db.get() as i64),
-    Value::int(if hourly {
-      ctx.now_ts.div_euclid(3_600) * 3_600
+    datum::int(scope.tenant.get() as i64),
+    datum::int(scope.db.get() as i64),
+    datum::int(if hourly {
+      sec_micros(ctx.now_ts.div_euclid(3_600) * 3_600)
     } else {
-      ctx.now_ts.div_euclid(86_400) * 86_400
+      sec_day(ctx.now_ts)
     }),
-    Value::numeric_u128(counter.carried_byte_sec(ctx.now_ts)),
-    Value::Float(counter.cpu_ms),
-    Value::Float(usage::cpu_hour(counter.cpu_ms)),
-    Value::int(counter.row_read_cnt as i64),
-    Value::int(counter.row_write_cnt as i64),
-    Value::int(counter.kv_read_byte as i64),
-    Value::int(counter.kv_write_byte as i64),
-    Value::int(counter.query_cnt as i64),
-    Value::int(counter.txn_commit_cnt as i64),
-    Value::int(counter.txn_rollback_cnt as i64),
+    datum::numeric_u128(counter.carried_byte_sec(ctx.now_ts)),
+    datum::float(counter.cpu_ms),
+    datum::float(usage::cpu_hour(counter.cpu_ms)),
+    datum::int(counter.row_read_cnt as i64),
+    datum::int(counter.row_write_cnt as i64),
+    datum::int(counter.kv_read_byte as i64),
+    datum::int(counter.kv_write_byte as i64),
+    datum::int(counter.query_cnt as i64),
+    datum::int(counter.txn_commit_cnt as i64),
+    datum::int(counter.txn_rollback_cnt as i64),
   ]
 }
 
@@ -1216,23 +1241,61 @@ fn tenant_name<S: MetaSource>(source: &S, session: &SessionAuth, tenant: TenantI
   })
 }
 
-/// Returns the first month-to-date boundary in seconds.
+/// Calendar month start of `now_ts`, as Unix days.
+fn period_start_day(now_ts: i64) -> i64 {
+  month_start_day(now_ts.div_euclid(86_400))
+}
+
+/// Calendar month start of `now_ts`, as microseconds since the Unix epoch.
 fn period_start_ts(now_ts: i64) -> i64 {
-  let day = now_ts.div_euclid(86_400);
-  day
+  period_start_day(now_ts)
     .saturating_mul(86_400)
-    .saturating_sub(day.rem_euclid(30) * 86_400)
+    .saturating_mul(1_000_000)
+}
+
+/// Seconds since the Unix epoch to microseconds.
+const fn sec_micros(second: i64) -> i64 {
+  second.saturating_mul(1_000_000)
+}
+
+/// Seconds since the Unix epoch to Unix days.
+const fn sec_day(second: i64) -> i64 {
+  second.div_euclid(86_400)
+}
+
+/// Start of the Gregorian month containing `day` (Unix days).
+fn month_start_day(day: i64) -> i64 {
+  let (year, month, _) = civil_from_days(day);
+  days_from_civil(year, month, 1)
+}
+
+/// Civil date of a Unix day.
+fn civil_from_days(day: i64) -> (i64, i64, i64) {
+  let z = day.saturating_add(719_468);
+  let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+  let doe = z - era * 146_097;
+  let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+  let year = yoe + era * 400;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let day_of_month = doy - (153 * mp + 2) / 5 + 1;
+  let month = if mp < 10 { mp + 3 } else { mp - 9 };
+  (year + i64::from(month <= 2), month, day_of_month)
+}
+
+/// Unix day of a civil date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+  let year = year - i64::from(month <= 2);
+  let era = if year >= 0 { year } else { year - 399 } / 400;
+  let yoe = year - era * 400;
+  let mp = if month > 2 { month - 3 } else { month + 9 };
+  let doy = (153 * mp + 2) / 5 + day - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146_097 + doe - 719_468
 }
 
 fn table_count<S: MetaSource>(source: &S, tenant: TenantId, db: DatabaseId) -> u64 {
-  let mut count = 0_u64;
-  while source.table_at(tenant, db, count as usize).is_some() {
-    count = count.saturating_add(1);
-    if count > 1_000_000 {
-      break;
-    }
-  }
-  count
+  source.table_count(tenant, db)
 }
 
 fn resolve_state<S: MetaSource>(
@@ -1252,17 +1315,22 @@ fn resolve_state<S: MetaSource>(
         let mut row_li = static_type_row_li();
         row_li.extend(enum_type_row_li(source, scope_li));
         if let Some(oid) = lookup.oid {
-          row_li
-            .retain(|row| matches!(row.first(), Some(Value::Int(val)) if *val == i64::from(oid)));
+          row_li.retain(|row| matches!(row.first(), Some(OwnedDatum::Oid(val)) if *val == oid));
         }
         return State::Buffer { row_li, next: 0 };
       }
       if kind == DictKind::Proc {
         let mut row_li: Vec<Row> = PROC_LI.iter().map(proc_row).collect();
-        row_li.extend(source.routine_li().iter().map(routine_row));
+        for scope in scope_li {
+          row_li.extend(
+            source
+              .routine_li(scope.tenant, scope.db)
+              .iter()
+              .map(routine_row),
+          );
+        }
         if let Some(oid) = lookup.oid {
-          row_li
-            .retain(|row| matches!(row.first(), Some(Value::Int(val)) if *val == i64::from(oid)));
+          row_li.retain(|row| matches!(row.first(), Some(OwnedDatum::Oid(val)) if *val == oid));
         }
         return State::Buffer { row_li, next: 0 };
       }
@@ -1306,6 +1374,18 @@ fn resolve_state<S: MetaSource>(
       },
       InfoKind::Sequence => State::Buffer {
         row_li: info_sequence_row_li(source, ctx, scope_li),
+        next: 0,
+      },
+      InfoKind::Table => State::Buffer {
+        row_li: info_table_row_li(source, ctx, scope_li),
+        next: 0,
+      },
+      InfoKind::KeyColumnUsage => State::Buffer {
+        row_li: info_key_column_row_li(source, ctx, scope_li),
+        next: 0,
+      },
+      InfoKind::ReferentialConstraint => State::Buffer {
+        row_li: info_referential_row_li(source, ctx, scope_li),
         next: 0,
       },
       InfoKind::Routine | InfoKind::Parameter | InfoKind::RoleTableGrant => State::Buffer {
@@ -1355,7 +1435,9 @@ fn resolve_catalog_state<S: MetaSource>(
     return State::Done;
   }
   if let (Some(name), Some(namespace)) = (&lookup.relname, lookup.relnamespace) {
-    let schema_id = schema_id_from_pg_oid(namespace);
+    let Some(schema_id) = schema_id_from_pg_oid(namespace) else {
+      return State::Done;
+    };
     for scope in scope_li {
       if let Some(table) = source.table_by_name(scope.tenant, scope.db, schema_id, name) {
         return point_table_state(kind, table, source, ctx);
@@ -1375,16 +1457,16 @@ fn resolve_catalog_state<S: MetaSource>(
 }
 
 /// Dispatches one `WHERE oid = ...` lookup by the catalog it targets.
-fn extension_row(ext: ExtensionMeta) -> Vec<Value> {
+fn extension_row(ext: ExtensionMeta) -> Row {
   vec![
-    Value::oid(ext.oid),
-    Value::text(ext.name),
-    Value::oid(ext.owner),
-    Value::oid(ext.schema_oid),
-    Value::bool(ext.relocatable),
-    Value::text(ext.version),
-    Value::NULL,
-    Value::NULL,
+    datum::oid(ext.oid),
+    datum::text(ext.name),
+    datum::oid(ext.owner),
+    datum::oid(ext.schema_oid),
+    datum::boolean(ext.relocatable),
+    datum::text(ext.version),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
   ]
 }
 
@@ -1419,7 +1501,9 @@ fn catalog_oid_state<S: MetaSource>(
       State::Done
     }
     CatalogKind::Namespace => {
-      let schema_id = schema_id_from_pg_oid(oid);
+      let Some(schema_id) = schema_id_from_pg_oid(oid) else {
+        return State::Done;
+      };
       for scope in scope_li {
         if let Some(schema) = source.schema_by_id(scope.tenant, scope.db, schema_id) {
           return State::Buffer {
@@ -1472,7 +1556,12 @@ fn catalog_oid_state<S: MetaSource>(
       }
       State::Done
     }
-    kind if is_table_catalog(kind) => {
+    CatalogKind::Index => index_oid_state(source, ctx, scope_li, oid),
+    CatalogKind::Constraint => constraint_oid_state(source, ctx, scope_li, oid),
+    CatalogKind::AttrDef => attrdef_oid_state(source, ctx, scope_li, oid),
+    CatalogKind::Policy | CatalogKind::PolicyView => policy_oid_state(source, ctx, scope_li, oid),
+    CatalogKind::Trigger => trigger_oid_state(source, ctx, scope_li, oid),
+    kind if is_table_oid_catalog(kind) => {
       for scope in scope_li {
         if let Some(table) = source.table_by_oid(scope.tenant, scope.db, oid) {
           return point_table_state(kind, table, source, ctx);
@@ -1495,45 +1584,41 @@ fn catalog_oid_state<S: MetaSource>(
       }
       State::Done
     }
-    CatalogKind::Extension => State::Buffer {
-      row_li: source
-        .extension_li()
-        .into_iter()
-        .filter(|ext| ext.oid == oid)
-        .map(extension_row)
-        .collect(),
-      next: 0,
-    },
+    CatalogKind::Extension => {
+      let mut row_li = Vec::new();
+      for scope in &local_scope_li {
+        row_li.extend(
+          source
+            .extension_li(scope.tenant, scope.db)
+            .into_iter()
+            .filter(|ext| ext.oid == oid)
+            .map(extension_row),
+        );
+      }
+      State::Buffer { row_li, next: 0 }
+    }
     CatalogKind::Publication => State::Buffer {
       row_li: publication_row_li(source, &local_scope_li)
         .into_iter()
-        .filter(|row| matches!(row.first(), Some(Value::Int(value)) if *value == i64::from(oid)))
+        .filter(|row| matches!(row.first(), Some(OwnedDatum::Oid(value)) if *value == oid))
         .collect(),
       next: 0,
     },
-    CatalogKind::PublicationTable | CatalogKind::PublicationRel => State::Buffer {
+    CatalogKind::PublicationTable => State::Done,
+    CatalogKind::PublicationRel => State::Buffer {
       row_li: publication_rel_row_li(source, &local_scope_li)
         .into_iter()
-        .filter(|row| matches!(row.first(), Some(Value::Int(value)) if *value == i64::from(oid)))
+        .filter(|row| matches!(row.first(), Some(OwnedDatum::Oid(value)) if *value == oid))
         .collect(),
       next: 0,
     },
     CatalogKind::Subscription => State::Buffer {
       row_li: subscription_row_li(source, &local_scope_li)
         .into_iter()
-        .filter(|row| matches!(row.first(), Some(Value::Int(value)) if *value == i64::from(oid)))
+        .filter(|row| matches!(row.first(), Some(OwnedDatum::Oid(value)) if *value == oid))
         .collect(),
       next: 0,
     },
-    CatalogKind::Trigger => {
-      let row_li = scope_li
-        .iter()
-        .flat_map(|scope| source.trigger_li(scope.tenant, scope.db))
-        .find(|trigger| trigger.oid == oid)
-        .map(|trigger| vec![user_trigger_row(&trigger)])
-        .unwrap_or_default();
-      State::Buffer { row_li, next: 0 }
-    }
     _ => State::Done,
   }
 }
@@ -1632,32 +1717,42 @@ fn enumeration_state<S: MetaSource>(
       next: 0,
     },
     CatalogKind::StatReplication => State::Buffer {
-      row_li: vec![replication_row(ctx)],
+      row_li: Vec::new(),
       next: 0,
     },
-    CatalogKind::Extension => State::Buffer {
-      row_li: source
-        .extension_li()
-        .into_iter()
-        .map(extension_row)
-        .collect(),
-      next: 0,
-    },
-    CatalogKind::AvailableExtensionView => State::Buffer {
-      row_li: source
-        .available_extension_li()
-        .into_iter()
-        .map(|ext| {
-          vec![
-            Value::text(ext.name),
-            Value::text(ext.default_version),
-            ext.installed_version.map_or(Value::NULL, Value::text),
-            Value::text(ext.comment),
-          ]
-        })
-        .collect(),
-      next: 0,
-    },
+    CatalogKind::Extension => {
+      let mut row_li = Vec::new();
+      for scope in &local_scope_li {
+        row_li.extend(
+          source
+            .extension_li(scope.tenant, scope.db)
+            .into_iter()
+            .map(extension_row),
+        );
+      }
+      State::Buffer { row_li, next: 0 }
+    }
+    CatalogKind::AvailableExtensionView => {
+      let mut row_li = Vec::new();
+      for scope in &local_scope_li {
+        row_li.extend(
+          source
+            .available_extension_li(scope.tenant, scope.db)
+            .into_iter()
+            .map(|ext| {
+              vec![
+                datum::text(ext.name),
+                datum::text(ext.default_version),
+                ext
+                  .installed_version
+                  .map_or(OwnedDatum::Null, |value| datum::text(value.as_str())),
+                datum::text(ext.comment),
+              ]
+            }),
+        );
+      }
+      State::Buffer { row_li, next: 0 }
+    }
     kind if is_table_catalog(kind) => State::Table {
       kind,
       scope: 0,
@@ -1674,6 +1769,9 @@ const fn needs_derived_oid(kind: CatalogKind) -> bool {
   matches!(
     kind,
     CatalogKind::Index
+      | CatalogKind::IndexView
+      | CatalogKind::StatAllIndex
+      | CatalogKind::StatioAllIndex
       | CatalogKind::Constraint
       | CatalogKind::AttrDef
       | CatalogKind::Policy
@@ -1703,6 +1801,180 @@ fn is_table_catalog(kind: CatalogKind) -> bool {
       | CatalogKind::StatAllIndex
       | CatalogKind::StatioAllIndex
   )
+}
+
+/// Catalogs whose rows are addressed by their own table OID.
+fn is_table_oid_catalog(kind: CatalogKind) -> bool {
+  matches!(
+    kind,
+    CatalogKind::TableView
+      | CatalogKind::StatView
+      | CatalogKind::StatAllTable
+      | CatalogKind::StatUserTable
+      | CatalogKind::StatioAllTable
+      | CatalogKind::StatAllIndex
+      | CatalogKind::StatioAllIndex
+  )
+}
+
+/// Point lookup of one index by its own `pg_class` OID.
+fn index_oid_state<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+  oid: u32,
+) -> State {
+  let oid_map = snapshot_oid_map(source, ctx);
+  for scope in scope_li {
+    let mut table_index = 0;
+    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+      if let Some(slot) = effective_index_li(&table, &oid_map)
+        .iter()
+        .position(|(index, _)| index.pg_oid == oid)
+        && let Some((row, _)) = index_row(&table, slot, &oid_map)
+      {
+        return State::Buffer {
+          row_li: vec![row],
+          next: 0,
+        };
+      }
+      table_index += 1;
+    }
+  }
+  State::Done
+}
+
+/// Point lookup of one constraint by its own derived or stored OID.
+fn constraint_oid_state<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+  oid: u32,
+) -> State {
+  let oid_map = snapshot_oid_map(source, ctx);
+  for scope in scope_li {
+    let mut table_index = 0;
+    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+      for slot in 0..table.meta.constraint_li.len() {
+        if oid_map.constraint(scope.tenant, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
+          && let Some((row, _)) = constraint_row(source, *scope, &table, slot, &oid_map)
+        {
+          return State::Buffer {
+            row_li: vec![row],
+            next: 0,
+          };
+        }
+      }
+      table_index += 1;
+    }
+  }
+  State::Done
+}
+
+/// Point lookup of one column default by its own derived OID.
+fn attrdef_oid_state<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+  oid: u32,
+) -> State {
+  let oid_map = snapshot_oid_map(source, ctx);
+  for scope in scope_li {
+    let mut table_index = 0;
+    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+      for slot in 0..table.meta.column_li.len() {
+        let column = &table.meta.column_li[slot];
+        if !column.dropped
+          && column.default_val.is_some()
+          && oid_map.attr(
+            scope.tenant,
+            scope.db,
+            table.meta.pg_oid,
+            column.col_id.get(),
+          ) == Some(oid)
+          && let Some((row, _)) = attrdef_row(&table, slot, &oid_map)
+        {
+          return State::Buffer {
+            row_li: vec![row],
+            next: 0,
+          };
+        }
+      }
+      table_index += 1;
+    }
+  }
+  State::Done
+}
+
+/// Point lookup of one row-security policy by its own derived OID.
+fn policy_oid_state<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+  oid: u32,
+) -> State {
+  let oid_map = snapshot_oid_map(source, ctx);
+  for scope in scope_li {
+    let mut table_index = 0;
+    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+      for slot in 0..table.policy_li.len() {
+        if oid_map.policy(scope.tenant, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
+          && let Some((row, _)) = policy_row(source, &table, slot, scope, &oid_map)
+        {
+          return State::Buffer {
+            row_li: vec![row],
+            next: 0,
+          };
+        }
+      }
+      table_index += 1;
+    }
+  }
+  State::Done
+}
+
+/// Point lookup of one user or foreign-key trigger by its own OID.
+fn trigger_oid_state<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+  oid: u32,
+) -> State {
+  let oid_map = snapshot_oid_map(source, ctx);
+  for scope in scope_li {
+    if let Some(trigger) = source
+      .trigger_li(scope.tenant, scope.db)
+      .into_iter()
+      .find(|trigger| trigger.oid == oid)
+    {
+      return State::Buffer {
+        row_li: vec![user_trigger_row(&trigger)],
+        next: 0,
+      };
+    }
+    let mut table_index = 0;
+    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+      let row_ctx = TableRowCtx {
+        kind: CatalogKind::Trigger,
+        source,
+        scope: *scope,
+        ctx,
+        oid_map: &oid_map,
+      };
+      for slot in 0..table.fk_li.len() {
+        if oid_map.trigger(scope.tenant, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
+          && let Some((row, _)) = trigger_row(&row_ctx, &table, slot)
+        {
+          return State::Buffer {
+            row_li: vec![row],
+            next: 0,
+          };
+        }
+      }
+      table_index += 1;
+    }
+  }
+  State::Done
 }
 
 fn point_table_state<S: MetaSource>(
@@ -1739,12 +2011,13 @@ fn point_table_state<S: MetaSource>(
   State::Buffer { row_li, next: 0 }
 }
 
-fn schema_id_from_pg_oid(oid: u32) -> SchemaId {
+fn schema_id_from_pg_oid(oid: u32) -> Option<SchemaId> {
   match oid {
-    11 => SchemaId::new(0),
-    2_200 => SchemaId::new(1),
-    13_207 => SchemaId::new(u64::MAX),
-    other => SchemaId::new(u64::from(other.saturating_sub(16_384))),
+    11 => Some(SchemaId::new(0)),
+    2_200 => Some(SchemaId::new(1)),
+    13_207 => Some(SchemaId::new(u64::MAX)),
+    other if other >= 16_384 => Some(SchemaId::new(2 + u64::from(other.saturating_sub(16_384)))),
+    _ => None,
   }
 }
 
@@ -1776,19 +2049,19 @@ fn view_row_for<S: MetaSource>(
     .unwrap_or_default();
   match kind {
     CatalogKind::View => vec![
-      Value::text(schema),
-      Value::text(view.name.as_str()),
-      Value::text(ctx.session.user_name.clone()),
-      Value::text(definition),
+      datum::text(schema),
+      datum::text(view.name.as_str()),
+      datum::text(ctx.session.user_name.clone()),
+      datum::text(definition),
     ],
     CatalogKind::MatView => vec![
-      Value::text(schema),
-      Value::text(view.name.as_str()),
-      Value::text(ctx.session.user_name.clone()),
-      Value::NULL,
-      Value::bool(false),
-      Value::bool(true),
-      Value::text(definition),
+      datum::text(schema),
+      datum::text(view.name.as_str()),
+      datum::text(ctx.session.user_name.clone()),
+      OwnedDatum::Null,
+      datum::boolean(false),
+      datum::boolean(true),
+      datum::text(definition),
     ],
     _ => Vec::new(),
   }
@@ -1805,27 +2078,27 @@ fn sequence_row_for<S: MetaSource>(
   let schema = schema_name_for(source, scope, sequence.schema_id);
   match kind {
     CatalogKind::Sequence => vec![
-      Value::oid(oid),
-      Value::oid(OidMap::INT8),
-      Value::int(1),
-      Value::int(1),
-      Value::int(i64::MAX),
-      Value::int(1),
-      Value::int(1),
-      Value::bool(false),
+      datum::oid(oid),
+      datum::oid(OidMap::INT8),
+      datum::int(1),
+      datum::int(1),
+      datum::int(i64::MAX),
+      datum::int(1),
+      datum::int(1),
+      datum::boolean(false),
     ],
     CatalogKind::SequenceView => vec![
-      Value::text(schema),
-      Value::text(sequence.name.as_str()),
-      Value::text(ctx.session.user_name.clone()),
-      Value::text("bigint"),
-      Value::int(1),
-      Value::int(1),
-      Value::int(i64::MAX),
-      Value::int(1),
-      Value::bool(false),
-      Value::int(1),
-      Value::NULL,
+      datum::text(schema),
+      datum::text(sequence.name.as_str()),
+      datum::text(ctx.session.user_name.clone()),
+      datum::text("bigint"),
+      datum::int(1),
+      datum::int(1),
+      datum::int(i64::MAX),
+      datum::int(1),
+      datum::boolean(false),
+      datum::int(1),
+      OwnedDatum::Null,
     ],
     _ => Vec::new(),
   }
@@ -1912,46 +2185,48 @@ fn role_tenant_li<S: MetaSource>(
 fn role_row_for(kind: CatalogKind, rel_name: &str, role: &RoleMeta) -> Row {
   let is_super = matches!(role.scope, RoleScope::ClusterSuperuser);
   let conn_limit = i64::from(role.conn_limit);
-  let valid_until = role.valid_until_us.map_or(Value::NULL, Value::int);
+  let valid_until = role
+    .valid_until_us
+    .map_or(OwnedDatum::Null, OwnedDatum::Int8);
   match (kind, rel_name) {
     (CatalogKind::Role, "pg_user") => vec![
-      Value::text(role.name.as_str()),
-      Value::oid(role.pg_oid),
-      Value::bool(role.can_create_db),
-      Value::bool(is_super),
-      Value::bool(role.can_replicate),
-      Value::bool(role.bypass_rls),
-      Value::NULL,
+      datum::text(role.name.as_str()),
+      datum::oid(role.pg_oid),
+      datum::boolean(role.can_create_db),
+      datum::boolean(is_super),
+      datum::boolean(role.can_replicate),
+      datum::boolean(role.bypass_rls),
+      OwnedDatum::Null,
       valid_until,
-      Value::NULL,
+      OwnedDatum::Null,
     ],
     (CatalogKind::Role, _) => vec![
-      Value::oid(role.pg_oid),
-      Value::text(role.name.as_str()),
-      Value::bool(is_super),
-      Value::bool(true),
-      Value::bool(role.can_create_role),
-      Value::bool(role.can_create_db),
-      Value::bool(role.can_login),
-      Value::bool(role.can_replicate),
-      Value::int(conn_limit),
-      Value::NULL,
+      datum::oid(role.pg_oid),
+      datum::text(role.name.as_str()),
+      datum::boolean(is_super),
+      datum::boolean(true),
+      datum::boolean(role.can_create_role),
+      datum::boolean(role.can_create_db),
+      datum::boolean(role.can_login),
+      datum::boolean(role.can_replicate),
+      datum::int(conn_limit),
+      OwnedDatum::Null,
       valid_until,
-      Value::bool(role.bypass_rls),
-      Value::NULL,
+      datum::boolean(role.bypass_rls),
+      OwnedDatum::Null,
     ],
     (CatalogKind::AuthId, _) => vec![
-      Value::oid(role.pg_oid),
-      Value::text(role.name.as_str()),
-      Value::bool(is_super),
-      Value::bool(true),
-      Value::bool(role.can_create_role),
-      Value::bool(role.can_create_db),
-      Value::bool(role.can_login),
-      Value::bool(role.can_replicate),
-      Value::bool(role.bypass_rls),
-      Value::int(conn_limit),
-      Value::NULL,
+      datum::oid(role.pg_oid),
+      datum::text(role.name.as_str()),
+      datum::boolean(is_super),
+      datum::boolean(true),
+      datum::boolean(role.can_create_role),
+      datum::boolean(role.can_create_db),
+      datum::boolean(role.can_login),
+      datum::boolean(role.can_replicate),
+      datum::boolean(role.bypass_rls),
+      datum::int(conn_limit),
+      OwnedDatum::Null,
       valid_until,
     ],
     _ => Vec::new(),
@@ -1976,44 +2251,44 @@ fn session_role_row_li(
   let is_super = ctx.session.is_superuser;
   match (kind, rel_name) {
     (CatalogKind::Role, "pg_user") => vec![vec![
-      Value::text(user),
-      Value::oid(role_id),
-      Value::bool(false),
-      Value::bool(is_super),
-      Value::bool(false),
-      Value::bool(is_super || ctx.session.bypass_rls),
-      Value::NULL,
-      Value::NULL,
-      Value::NULL,
+      datum::text(user),
+      datum::oid(role_id),
+      datum::boolean(false),
+      datum::boolean(is_super),
+      datum::boolean(false),
+      datum::boolean(is_super || ctx.session.bypass_rls),
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+      OwnedDatum::Null,
     ]],
     (CatalogKind::Role, _) => vec![vec![
-      Value::oid(role_id),
-      Value::text(user),
-      Value::bool(is_super),
-      Value::bool(true),
-      Value::bool(false),
-      Value::bool(false),
-      Value::bool(true),
-      Value::bool(false),
-      Value::int(-1),
-      Value::NULL,
-      Value::NULL,
-      Value::bool(is_super || ctx.session.bypass_rls),
-      Value::NULL,
+      datum::oid(role_id),
+      datum::text(user),
+      datum::boolean(is_super),
+      datum::boolean(true),
+      datum::boolean(false),
+      datum::boolean(false),
+      datum::boolean(true),
+      datum::boolean(false),
+      datum::int(-1),
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+      datum::boolean(is_super || ctx.session.bypass_rls),
+      OwnedDatum::Null,
     ]],
     (CatalogKind::AuthId, _) => vec![vec![
-      Value::oid(role_id),
-      Value::text(user),
-      Value::bool(is_super),
-      Value::bool(true),
-      Value::bool(false),
-      Value::bool(false),
-      Value::bool(true),
-      Value::bool(false),
-      Value::bool(is_super || ctx.session.bypass_rls),
-      Value::int(-1),
-      Value::NULL,
-      Value::NULL,
+      datum::oid(role_id),
+      datum::text(user),
+      datum::boolean(is_super),
+      datum::boolean(true),
+      datum::boolean(false),
+      datum::boolean(false),
+      datum::boolean(true),
+      datum::boolean(false),
+      datum::boolean(is_super || ctx.session.bypass_rls),
+      datum::int(-1),
+      OwnedDatum::Null,
+      OwnedDatum::Null,
     ]],
     _ => Vec::new(),
   }
@@ -2043,9 +2318,9 @@ fn db_role_setting_row_li<S: MetaSource>(
         && let Some(config) = ceiling_config(&db.timeout_ceiling)
       {
         row_li.push(vec![
-          Value::oid(db.pg_oid),
-          Value::oid(0),
-          Value::text(config),
+          datum::oid(db.pg_oid),
+          datum::oid(0),
+          datum::text(config),
         ]);
       }
       db_index += 1;
@@ -2056,9 +2331,9 @@ fn db_role_setting_row_li<S: MetaSource>(
     while let Some(role) = source.role_at(tenant, role_index) {
       if let Some(config) = ceiling_config(&role.timeout_ceiling) {
         row_li.push(vec![
-          Value::oid(0),
-          Value::oid(role.pg_oid),
-          Value::text(config),
+          datum::oid(0),
+          datum::oid(role.pg_oid),
+          datum::text(config),
         ]);
       }
       role_index += 1;
@@ -2105,59 +2380,59 @@ fn role_pg_oid<S: MetaSource>(source: &S, tenant: TenantId, role_id: anydb_base:
 
 fn database_row<S: MetaSource>(source: &S, scope: Scope, db: &anydb_catalog::DatabaseMeta) -> Row {
   vec![
-    Value::oid(db.pg_oid),
-    Value::text(db.name.as_str()),
-    Value::oid(role_pg_oid(source, scope.tenant, db.owner_role_id)),
-    Value::int(i64::from(db.encoding)),
-    Value::text(String::from(db.datlocprovider)),
-    Value::bool(false),
-    Value::bool(true),
-    Value::bool(false),
-    Value::int(if db.max_conn == 0 {
+    datum::oid(db.pg_oid),
+    datum::text(db.name.as_str()),
+    datum::oid(role_pg_oid(source, scope.tenant, db.owner_role_id)),
+    datum::int(i64::from(db.encoding)),
+    datum::text(String::from(db.datlocprovider)),
+    datum::boolean(false),
+    datum::boolean(true),
+    datum::boolean(false),
+    datum::int(if db.max_conn == 0 {
       -1
     } else {
       i64::from(db.max_conn)
     }),
-    Value::int(0),
-    Value::int(0),
-    Value::oid(1_663),
-    Value::text(db.collate.as_str()),
-    Value::text(db.ctype.as_str()),
-    Value::text(db.datlocale.as_str()),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
+    datum::int(0),
+    datum::int(0),
+    datum::oid(1_663),
+    datum::text(db.collate.as_str()),
+    datum::text(db.ctype.as_str()),
+    datum::text(db.datlocale.as_str()),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
   ]
 }
 
 fn namespace_row<S: MetaSource>(source: &S, scope: Scope, schema: &SchemaMeta) -> Row {
   vec![
-    Value::oid(schema_pg_oid(schema.schema_id)),
-    Value::text(schema.name.as_str()),
-    Value::oid(role_pg_oid(source, scope.tenant, schema.owner_role_id)),
-    Value::NULL,
+    datum::oid(schema_pg_oid(schema.schema_id)),
+    datum::text(schema.name.as_str()),
+    datum::oid(role_pg_oid(source, scope.tenant, schema.owner_role_id)),
+    OwnedDatum::Null,
   ]
 }
 
 fn setting_row(name: &str, value: &str) -> Row {
   vec![
-    Value::text(name),
-    Value::text(value),
-    Value::NULL,
-    Value::text("Client Connection Defaults"),
-    Value::text(name),
-    Value::NULL,
-    Value::text("user"),
-    Value::text("string"),
-    Value::text("default"),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::text(value),
-    Value::text(value),
-    Value::NULL,
-    Value::NULL,
-    Value::bool(false),
+    datum::text(name),
+    datum::text(value),
+    OwnedDatum::Null,
+    datum::text("Client Connection Defaults"),
+    datum::text(name),
+    OwnedDatum::Null,
+    datum::text("user"),
+    datum::text("string"),
+    datum::text("default"),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::text(value),
+    datum::text(value),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::boolean(false),
   ]
 }
 
@@ -2168,131 +2443,130 @@ fn dict_row(row_li: DictRowList, index: usize) -> Option<Row> {
     DictRowList::Proc(row_li) => row_li.get(index).map(proc_row),
     DictRowList::Am(row_li) => row_li.get(index).map(|row| {
       vec![
-        Value::oid(row.oid),
-        Value::text(row.name),
-        Value::oid(row.handler),
-        Value::text(String::from(row.kind)),
+        datum::oid(row.oid),
+        datum::text(row.name),
+        datum::oid(row.handler),
+        datum::text(String::from(row.kind)),
       ]
     }),
     DictRowList::Cast(row_li) => row_li.get(index).map(|row| {
       vec![
-        Value::oid(row.oid),
-        Value::oid(row.source),
-        Value::oid(row.target),
-        Value::oid(row.func),
-        Value::text(String::from(row.context)),
-        Value::text(String::from(row.method)),
+        datum::oid(row.oid),
+        datum::oid(row.source),
+        datum::oid(row.target),
+        datum::oid(row.func),
+        datum::text(String::from(row.context)),
+        datum::text(String::from(row.method)),
       ]
     }),
     DictRowList::Language(row_li) => row_li.get(index).map(|row| {
       vec![
-        Value::oid(row.oid),
-        Value::text(row.name),
-        Value::int(10),
-        Value::bool(row.is_pl),
-        Value::bool(row.trusted),
-        Value::oid(row.call),
-        Value::oid(0),
-        Value::oid(0),
-        Value::NULL,
+        datum::oid(row.oid),
+        datum::text(row.name),
+        datum::int(10),
+        datum::boolean(row.is_pl),
+        datum::boolean(row.trusted),
+        datum::oid(row.call),
+        datum::oid(0),
+        datum::oid(0),
+        OwnedDatum::Null,
       ]
     }),
     DictRowList::Collation(row_li) => row_li.get(index).map(|row| {
       vec![
-        Value::oid(row.oid),
-        Value::text(row.name),
-        Value::oid(11),
-        Value::int(10),
-        Value::text(String::from(row.provider)),
-        Value::bool(true),
-        Value::int(i64::from(row.encoding)),
-        Value::text(row.collate),
-        Value::text(row.ctype),
-        Value::text(row.collate),
-        Value::NULL,
-        Value::NULL,
+        datum::oid(row.oid),
+        datum::text(row.name),
+        datum::oid(11),
+        datum::int(10),
+        datum::text(String::from(row.provider)),
+        datum::boolean(true),
+        datum::int(i64::from(row.encoding)),
+        datum::text(row.collate),
+        datum::text(row.ctype),
+        datum::text(row.collate),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
       ]
     }),
     DictRowList::TableSpace(row_li) => row_li.get(index).map(|row| {
       vec![
-        Value::oid(row.oid),
-        Value::text(row.name),
-        Value::int(10),
-        Value::NULL,
-        Value::NULL,
+        datum::oid(row.oid),
+        datum::text(row.name),
+        datum::int(10),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
       ]
     }),
     DictRowList::Aggregate(row_li) => row_li.get(index).map(|row| {
-      let mut out = vec![
-        Value::oid(row.func),
-        Value::text(String::from(row.kind)),
-        Value::int(i64::from(row.direct_arg_cnt)),
-        Value::oid(row.transfn),
-        Value::oid(row.finalfn),
-        Value::oid(0),
-        Value::oid(0),
-        Value::oid(0),
-        Value::oid(0),
-        Value::oid(0),
-        Value::oid(0),
-        Value::bool(false),
-        Value::bool(false),
-        Value::text("r"),
-        Value::text("r"),
-        Value::oid(0),
-        Value::oid(row.transtype),
-        Value::int(0),
-        Value::oid(0),
-        Value::int(0),
-        Value::NULL,
-        Value::NULL,
+      let out = vec![
+        datum::oid(row.func),
+        datum::text(String::from(row.kind)),
+        datum::int(i64::from(row.direct_arg_cnt)),
+        datum::oid(row.transfn),
+        datum::oid(row.finalfn),
+        datum::oid(0),
+        datum::oid(0),
+        datum::oid(0),
+        datum::oid(0),
+        datum::oid(0),
+        datum::oid(0),
+        datum::boolean(false),
+        datum::boolean(false),
+        datum::text("r"),
+        datum::text("r"),
+        datum::oid(0),
+        datum::oid(row.transtype),
+        datum::int(0),
+        datum::oid(0),
+        datum::int(0),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
       ];
-      out.truncate(22);
       out
     }),
     DictRowList::Opclass(row_li) => row_li.get(index).map(|row| {
       vec![
-        Value::oid(row.oid),
-        Value::oid(row.method),
-        Value::text(row.name),
-        Value::oid(11),
-        Value::int(10),
-        Value::oid(0),
-        Value::oid(row.intype),
-        Value::bool(row.is_default),
-        Value::oid(0),
+        datum::oid(row.oid),
+        datum::oid(row.method),
+        datum::text(row.name),
+        datum::oid(11),
+        datum::int(10),
+        datum::oid(0),
+        datum::oid(row.intype),
+        datum::boolean(row.is_default),
+        datum::oid(0),
       ]
     }),
     DictRowList::Opfamily(row_li) => row_li.get(index).map(|row| {
       vec![
-        Value::oid(row.oid),
-        Value::oid(row.method),
-        Value::text(row.name),
-        Value::oid(11),
-        Value::int(10),
+        datum::oid(row.oid),
+        datum::oid(row.method),
+        datum::text(row.name),
+        datum::oid(11),
+        datum::int(10),
       ]
     }),
     DictRowList::Amop(row_li) => row_li.get(index).map(|row| {
       vec![
-        Value::oid(row.oid),
-        Value::oid(row.family),
-        Value::oid(row.left),
-        Value::oid(row.right),
-        Value::int(i64::from(row.strategy)),
-        Value::text(String::from(row.purpose)),
-        Value::oid(row.operator),
-        Value::oid(row.method),
-        Value::oid(0),
+        datum::oid(row.oid),
+        datum::oid(row.family),
+        datum::oid(row.left),
+        datum::oid(row.right),
+        datum::int(i64::from(row.strategy)),
+        datum::text(String::from(row.purpose)),
+        datum::oid(row.operator),
+        datum::oid(row.method),
+        datum::oid(0),
       ]
     }),
     DictRowList::Amproc(row_li) => row_li.get(index).map(|row| {
       vec![
-        Value::oid(row.oid),
-        Value::oid(row.family),
-        Value::oid(row.left),
-        Value::oid(row.right),
-        Value::int(i64::from(row.num)),
-        Value::oid(row.func),
+        datum::oid(row.oid),
+        datum::oid(row.family),
+        datum::oid(row.left),
+        datum::oid(row.right),
+        datum::int(i64::from(row.num)),
+        datum::oid(row.func),
       ]
     }),
   }
@@ -2305,37 +2579,37 @@ fn type_row(row: &dict::PgTypeRow) -> Row {
     11
   };
   vec![
-    Value::oid(row.oid),
-    Value::text(row.name),
-    Value::oid(nsp_oid),
-    Value::int(10),
-    Value::int(i64::from(row.len)),
-    Value::bool(row.byval),
-    Value::text(String::from(row.typtype)),
-    Value::text(String::from(row.category)),
-    Value::bool(false),
-    Value::bool(true),
-    Value::text(","),
-    Value::oid(row.relid),
-    Value::oid(row.elem),
-    Value::oid(row.array),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::text(String::from(row.align)),
-    Value::text(if row.storage < 0 { "x" } else { "p" }),
-    Value::bool(row.notnull),
-    Value::oid(row.basetype),
-    Value::int(-1),
-    Value::int(0),
-    Value::oid(0),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
+    datum::oid(row.oid),
+    datum::text(row.name),
+    datum::oid(nsp_oid),
+    datum::int(10),
+    datum::int(i64::from(row.len)),
+    datum::boolean(row.byval),
+    datum::text(String::from(row.typtype)),
+    datum::text(String::from(row.category)),
+    datum::boolean(false),
+    datum::boolean(true),
+    datum::text(","),
+    datum::oid(row.relid),
+    datum::oid(row.elem),
+    datum::oid(row.array),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::text(String::from(row.align)),
+    datum::text(if row.storage < 0 { "x" } else { "p" }),
+    datum::boolean(row.notnull),
+    datum::oid(row.basetype),
+    datum::int(-1),
+    datum::int(0),
+    datum::oid(0),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
   ]
 }
 
@@ -2360,37 +2634,37 @@ fn enum_type_row(item: &EnumTypeMeta, array: bool) -> Row {
     item.name.as_str().to_owned()
   };
   vec![
-    Value::oid(oid),
-    Value::text(typname),
-    Value::oid(schema_pg_oid(item.schema_id)),
-    Value::int(10),
-    Value::int(-1),
-    Value::bool(false),
-    Value::text(if array { "b" } else { "e" }),
-    Value::text(if array { "A" } else { "E" }),
-    Value::bool(false),
-    Value::bool(true),
-    Value::text(","),
-    Value::oid(0),
-    Value::oid(if array { item.pg_oid } else { 0 }),
-    Value::oid(if array { 0 } else { item.array_oid }),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::text("i"),
-    Value::text("p"),
-    Value::bool(false),
-    Value::oid(0),
-    Value::int(-1),
-    Value::int(0),
-    Value::oid(0),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
+    datum::oid(oid),
+    datum::text(typname),
+    datum::oid(schema_pg_oid(item.schema_id)),
+    datum::int(10),
+    datum::int(-1),
+    datum::boolean(false),
+    datum::text(if array { "b" } else { "e" }),
+    datum::text(if array { "A" } else { "E" }),
+    datum::boolean(false),
+    datum::boolean(true),
+    datum::text(","),
+    datum::oid(0),
+    datum::oid(if array { item.pg_oid } else { 0 }),
+    datum::oid(if array { 0 } else { item.array_oid }),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::text("i"),
+    datum::text("p"),
+    datum::boolean(false),
+    datum::oid(0),
+    datum::int(-1),
+    datum::int(0),
+    datum::oid(0),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
   ]
 }
 
@@ -2411,10 +2685,10 @@ fn enum_type_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
 /// One `pg_enum` row.
 fn enum_label_row(label: &anydb_catalog::EnumLabelMeta, item: &EnumTypeMeta) -> Row {
   vec![
-    Value::oid(label.pg_oid),
-    Value::oid(item.pg_oid),
-    Value::Float(f64::from(label.sort_order)),
-    Value::text(label.name.as_str()),
+    datum::oid(label.pg_oid),
+    datum::oid(item.pg_oid),
+    datum::float(f64::from(label.sort_order)),
+    datum::text(label.name.as_str()),
   ]
 }
 
@@ -2438,21 +2712,21 @@ fn enum_label_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> 
 
 fn operator_row(row: &dict::PgOperatorRow) -> Row {
   vec![
-    Value::oid(row.oid),
-    Value::text(row.name),
-    Value::oid(11),
-    Value::int(10),
-    Value::text("b"),
-    Value::bool(row.can_merge),
-    Value::bool(row.can_hash),
-    Value::oid(row.left),
-    Value::oid(row.right),
-    Value::oid(row.result),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
+    datum::oid(row.oid),
+    datum::text(row.name),
+    datum::oid(11),
+    datum::int(10),
+    datum::text("b"),
+    datum::boolean(row.can_merge),
+    datum::boolean(row.can_hash),
+    datum::oid(row.left),
+    datum::oid(row.right),
+    datum::oid(row.result),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
   ]
 }
 
@@ -2465,42 +2739,42 @@ fn proc_row(row: &dict::PgProcRow) -> Row {
     let _ = write!(arg_text, "{oid}");
   }
   vec![
-    Value::oid(row.oid),
-    Value::text(row.name),
-    Value::oid(11),
-    Value::int(10),
-    Value::oid(row.lang),
-    Value::Float(1.0),
-    Value::Float(0.0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::text(String::from(row.kind)),
-    Value::bool(row.secdef),
-    Value::bool(false),
-    Value::bool(true),
-    Value::bool(row.retset()),
-    Value::text(String::from(row.volatile)),
-    Value::text("s"),
-    Value::int(row.arg_li.len() as i64),
-    Value::int(0),
-    Value::oid(row.rettype),
-    Value::text(arg_text),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::text(row.src),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
+    datum::oid(row.oid),
+    datum::text(row.name),
+    datum::oid(11),
+    datum::int(10),
+    datum::oid(row.lang),
+    datum::float(1.0),
+    datum::float(0.0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::text(String::from(row.kind)),
+    datum::boolean(row.secdef),
+    datum::boolean(false),
+    datum::boolean(true),
+    datum::boolean(row.retset()),
+    datum::text(String::from(row.volatile)),
+    datum::text("s"),
+    datum::int(row.arg_li.len() as i64),
+    datum::int(0),
+    datum::oid(row.rettype),
+    datum::text(arg_text),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::text(row.src),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
   ]
 }
 
-fn format_pg_text_array(item_li: &[String]) -> Value {
+fn format_pg_text_array(item_li: &[String]) -> OwnedDatum {
   if item_li.is_empty() || item_li.iter().all(String::is_empty) {
-    return Value::NULL;
+    return OwnedDatum::Null;
   }
   let mut out = String::from("{");
   for (slot, item) in item_li.iter().enumerate() {
@@ -2525,7 +2799,7 @@ fn format_pg_text_array(item_li: &[String]) -> Value {
     }
   }
   out.push('}');
-  Value::text(out)
+  datum::text(out)
 }
 
 fn routine_row(row: &RoutineMeta) -> Row {
@@ -2541,38 +2815,38 @@ fn routine_row(row: &RoutineMeta) -> Row {
   } else {
     row.namespace_oid
   };
-  let arg_names = format_pg_text_array(&row.arg_name_li);
+  let arg_name_text = format_pg_text_array(&row.arg_name_li);
   vec![
-    Value::oid(row.oid),
-    Value::text(row.name.as_str()),
-    Value::oid(namespace_oid),
-    Value::oid(10),
-    Value::oid(row.lang),
-    Value::Float(1.0),
-    Value::Float(0.0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::text(String::from(row.kind)),
-    Value::bool(false),
-    Value::bool(false),
-    Value::bool(row.strict),
-    Value::bool(row.retset),
-    Value::text(String::from(row.volatile)),
-    Value::text("s"),
-    Value::int(row.arg_ty_li.len() as i64),
-    Value::int(0),
-    Value::oid(row.rettype),
-    Value::text(arg_text),
-    Value::NULL,
-    Value::NULL,
-    arg_names,
-    Value::NULL,
-    Value::NULL,
-    Value::text(row.src.as_str()),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
+    datum::oid(row.oid),
+    datum::text(row.name.as_str()),
+    datum::oid(namespace_oid),
+    datum::oid(10),
+    datum::oid(row.lang),
+    datum::float(1.0),
+    datum::float(0.0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::text(String::from(row.kind)),
+    datum::boolean(false),
+    datum::boolean(false),
+    datum::boolean(row.strict),
+    datum::boolean(row.retset),
+    datum::text(String::from(row.volatile)),
+    datum::text("s"),
+    datum::int(row.arg_ty_li.len() as i64),
+    datum::int(0),
+    datum::oid(row.rettype),
+    datum::text(arg_text),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    arg_name_text,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::text(row.src.as_str()),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
   ]
 }
 
@@ -2616,23 +2890,15 @@ fn table_row_as<S: MetaSource>(
     CatalogKind::IndexView => {
       let idx_li = effective_index_li(table, row_ctx.oid_map);
       idx_li.get(inner).map(|(index, _)| {
-        let mut def = String::from(if index.unique {
-          "CREATE UNIQUE INDEX "
-        } else {
-          "CREATE INDEX "
-        });
-        def.push_str(index.name.as_str());
-        def.push_str(" ON ");
-        def.push_str(schema);
-        def.push('.');
-        def.push_str(table.meta.name.as_str());
+        let def =
+          anydb_pg_gen::pg_get_indexdef(schema, &table.meta, index, 0, false).unwrap_or_default();
         (
           vec![
-            Value::text(schema),
-            Value::text(table.meta.name.as_str()),
-            Value::text(index.name.as_str()),
-            Value::NULL,
-            Value::text(def),
+            datum::text(schema),
+            datum::text(table.meta.name.as_str()),
+            datum::text(index.name.as_str()),
+            OwnedDatum::Null,
+            datum::text(def),
           ],
           inner + 1,
         )
@@ -2645,19 +2911,32 @@ fn table_row_as<S: MetaSource>(
     CatalogKind::TableView => (inner == 0).then(|| {
       (
         vec![
-          Value::text(schema),
-          Value::text(table.meta.name.as_str()),
-          Value::text(row_ctx.ctx.session.user_name.clone()),
-          Value::NULL,
-          Value::bool(!table.meta.index_li.is_empty()),
-          Value::bool(false),
-          Value::bool(false),
-          Value::bool(table.meta.rls),
+          datum::text(schema),
+          datum::text(table.meta.name.as_str()),
+          datum::text(row_ctx.ctx.session.user_name.clone()),
+          OwnedDatum::Null,
+          datum::boolean(
+            !table.meta.index_li.is_empty()
+              || table
+                .meta
+                .constraint_li
+                .iter()
+                .any(|constraint| constraint.kind == ConstraintKind::PrimaryKey),
+          ),
+          datum::boolean(false),
+          datum::boolean(false),
+          datum::boolean(table.meta.rls),
         ],
         1,
       )
     }),
-    CatalogKind::Policy => policy_row(table, inner, row_ctx.oid_map),
+    CatalogKind::Policy => policy_row(
+      row_ctx.source,
+      table,
+      inner,
+      &row_ctx.scope,
+      row_ctx.oid_map,
+    ),
     CatalogKind::PolicyView => policy_view_row(table, inner, schema),
     CatalogKind::Trigger => trigger_row(row_ctx, table, inner),
     CatalogKind::StatAllTable | CatalogKind::StatUserTable => {
@@ -2670,15 +2949,15 @@ fn table_row_as<S: MetaSource>(
         .map(|(index, _)| {
           (
             vec![
-              Value::oid(table.meta.pg_oid),
-              Value::oid(index.pg_oid),
-              Value::text(schema),
-              Value::text(table.meta.name.as_str()),
-              Value::text(index.name.as_str()),
-              Value::int(0),
-              Value::NULL,
-              Value::int(0),
-              Value::int(0),
+              datum::oid(table.meta.pg_oid),
+              datum::oid(index.pg_oid),
+              datum::text(schema),
+              datum::text(table.meta.name.as_str()),
+              datum::text(index.name.as_str()),
+              datum::int(0),
+              OwnedDatum::Null,
+              datum::int(0),
+              datum::int(0),
             ],
             inner + 1,
           )
@@ -2690,13 +2969,13 @@ fn table_row_as<S: MetaSource>(
         .map(|(index, _)| {
           (
             vec![
-              Value::oid(table.meta.pg_oid),
-              Value::oid(index.pg_oid),
-              Value::text(schema),
-              Value::text(table.meta.name.as_str()),
-              Value::text(index.name.as_str()),
-              Value::int(0),
-              Value::int(0),
+              datum::oid(table.meta.pg_oid),
+              datum::oid(index.pg_oid),
+              datum::text(schema),
+              datum::text(table.meta.name.as_str()),
+              datum::text(index.name.as_str()),
+              datum::int(0),
+              datum::int(0),
             ],
             inner + 1,
           )
@@ -2726,42 +3005,42 @@ struct ClassEntry<'a> {
 
 fn build_class_row(entry: ClassEntry<'_>) -> Row {
   vec![
-    Value::oid(entry.oid),
-    Value::text(entry.name),
-    Value::oid(schema_pg_oid(entry.schema_id)),
-    Value::oid(0),
-    Value::oid(0),
-    Value::int(10),
-    Value::oid(entry.relam),
-    Value::int(entry.relfilenode),
-    Value::oid(0),
-    Value::int(0),
-    Value::Float(-1.0),
-    Value::int(0),
-    Value::int(entry.relallfrozen),
-    Value::oid(0),
-    Value::bool(entry.relhasindex),
-    Value::bool(false),
-    Value::text(entry.relpersistence),
-    Value::text(entry.relkind),
-    Value::int(entry.relnatts as i64),
-    Value::int(entry.relchecks as i64),
-    Value::bool(false),
-    Value::bool(false),
-    Value::bool(false),
-    Value::bool(entry.relrowsecurity),
-    Value::bool(entry.relforcerowsecurity),
-    Value::bool(true),
-    Value::text(String::from(entry.relreplident)),
-    Value::bool(false),
-    Value::oid(0),
-    Value::int(0),
-    Value::int(0),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::oid(1_259),
-    Value::int(0),
+    datum::oid(entry.oid),
+    datum::text(entry.name),
+    datum::oid(schema_pg_oid(entry.schema_id)),
+    datum::oid(0),
+    datum::oid(0),
+    datum::int(10),
+    datum::oid(entry.relam),
+    datum::int(entry.relfilenode),
+    datum::oid(0),
+    datum::int(0),
+    datum::float(-1.0),
+    datum::int(0),
+    datum::int(entry.relallfrozen),
+    datum::oid(0),
+    datum::boolean(entry.relhasindex),
+    datum::boolean(false),
+    datum::text(entry.relpersistence),
+    datum::text(entry.relkind),
+    datum::int(entry.relnatts as i64),
+    datum::int(entry.relchecks as i64),
+    datum::boolean(false),
+    datum::boolean(false),
+    datum::boolean(false),
+    datum::boolean(entry.relrowsecurity),
+    datum::boolean(entry.relforcerowsecurity),
+    datum::boolean(true),
+    datum::text(String::from(entry.relreplident)),
+    datum::boolean(false),
+    datum::oid(0),
+    datum::int(0),
+    datum::int(0),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::oid(1_259),
+    datum::int(0),
   ]
 }
 
@@ -2777,10 +3056,14 @@ fn class_row(table: &TableSnapshot) -> Row {
     oid: meta.pg_oid,
     name: meta.name.as_str(),
     schema_id: meta.schema_id,
-    relam: 0,
+    relam: 2,
     relfilenode: meta.phys_table_id,
     relallfrozen: meta.relallfrozen,
-    relhasindex: !meta.index_li.is_empty(),
+    relhasindex: !meta.index_li.is_empty()
+      || meta
+        .constraint_li
+        .iter()
+        .any(|constraint| constraint.kind == ConstraintKind::PrimaryKey),
     relpersistence: if meta.temporary {
       "t"
     } else if meta.unlogged {
@@ -2864,7 +3147,7 @@ fn sequence_oid(
     sequence.pg_oid
   } else {
     oid_map
-      .sequence(scope.db, sequence.schema_id, index as u32)
+      .sequence(scope.tenant, scope.db, sequence.schema_id, index as u32)
       .unwrap_or(0)
   }
 }
@@ -2983,7 +3266,11 @@ fn class_row_li<S: MetaSource>(source: &S, ctx: &SysContext, scope_li: &[Scope])
       oid: spec.oid,
       name: spec.name,
       schema_id: SchemaId::new(0),
-      relam: 0,
+      relam: if matches!(spec.kind, RelKind::Table) {
+        2
+      } else {
+        0
+      },
       relfilenode: 0,
       relallfrozen: 0,
       relhasindex: false,
@@ -3039,34 +3326,34 @@ fn attribute_row<S: MetaSource>(
   let attalign = type_row.map_or('i', |row| row.align);
   Some((
     vec![
-      Value::oid(table.meta.pg_oid),
-      Value::text(column.name.as_str()),
-      Value::oid(wire_oid),
-      Value::int(-1),
-      Value::int(i64::from(attlen)),
-      Value::int(i64::from(column.col_id.get())),
-      Value::int(0),
-      Value::int(-1),
-      Value::int(i64::from(column.typmod)),
-      Value::bool(attbyval),
-      Value::text(String::from(attalign)),
-      Value::text("p"),
-      Value::text(""),
-      Value::bool(column.not_null),
-      Value::bool(column.default_val.is_some()),
-      Value::bool(false),
-      Value::text(""),
-      Value::text(generated),
-      Value::bool(column.dropped),
-      Value::bool(true),
-      Value::int(0),
-      Value::oid(100),
-      Value::NULL,
-      Value::NULL,
-      Value::NULL,
-      Value::NULL,
-      Value::oid(1_249),
-      Value::int(0),
+      datum::oid(table.meta.pg_oid),
+      datum::text(column.name.as_str()),
+      datum::oid(wire_oid),
+      datum::int(-1),
+      datum::int(i64::from(attlen)),
+      datum::int(i64::from(column.col_id.get())),
+      datum::int(0),
+      datum::int(-1),
+      datum::int(i64::from(column.typmod)),
+      datum::boolean(attbyval),
+      datum::text(String::from(attalign)),
+      datum::text("p"),
+      datum::text(""),
+      datum::boolean(column.not_null),
+      datum::boolean(column.default_val.is_some()),
+      datum::boolean(false),
+      datum::text(""),
+      datum::text(generated),
+      datum::boolean(column.dropped),
+      datum::boolean(true),
+      datum::int(0),
+      datum::oid(collation_oid(column.pg_type)),
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+      datum::oid(1_249),
+      datum::int(0),
     ],
     next_inner,
   ))
@@ -3084,34 +3371,34 @@ fn spec_attribute_row_li(spec: &RelationSpec) -> Vec<Row> {
       let attbyval = type_row.is_some_and(|row| row.byval);
       let attalign = type_row.map_or('i', |row| row.align);
       vec![
-        Value::oid(spec.oid),
-        Value::text(column.name),
-        Value::oid(wire_oid),
-        Value::int(-1),
-        Value::int(i64::from(attlen)),
-        Value::int((idx + 1) as i64),
-        Value::int(0),
-        Value::int(-1),
-        Value::int(-1),
-        Value::bool(attbyval),
-        Value::text(String::from(attalign)),
-        Value::text("p"),
-        Value::text(""),
-        Value::bool(column.not_null),
-        Value::bool(false),
-        Value::bool(false),
-        Value::text(""),
-        Value::text(""),
-        Value::bool(false),
-        Value::bool(true),
-        Value::int(0),
-        Value::oid(100),
-        Value::NULL,
-        Value::NULL,
-        Value::NULL,
-        Value::NULL,
-        Value::oid(1_249),
-        Value::int(0),
+        datum::oid(spec.oid),
+        datum::text(column.name),
+        datum::oid(wire_oid),
+        datum::int(-1),
+        datum::int(i64::from(attlen)),
+        datum::int((idx + 1) as i64),
+        datum::int(0),
+        datum::int(-1),
+        datum::int(-1),
+        datum::boolean(attbyval),
+        datum::text(String::from(attalign)),
+        datum::text("p"),
+        datum::text(""),
+        datum::boolean(column.not_null),
+        datum::boolean(false),
+        datum::boolean(false),
+        datum::text(""),
+        datum::text(""),
+        datum::boolean(false),
+        datum::boolean(true),
+        datum::int(0),
+        datum::oid(collation_oid(column.sql_type)),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+        datum::oid(1_249),
+        datum::int(0),
       ]
     })
     .collect()
@@ -3142,7 +3429,9 @@ pub(crate) fn effective_index_li(
   if let Some(pk) = pk
     && !out.iter().any(|(_, is_pk)| *is_pk)
   {
-    let pk_oid = oid_map.pk_index(table.meta.pg_oid).unwrap_or(0);
+    let pk_oid = oid_map
+      .pk_index(table.meta.tenant_id, table.meta.db_id, table.meta.pg_oid)
+      .unwrap_or(0);
     let mut idx = IndexMeta::new(
       IndexId::new(u64::from(pk_oid)),
       pk.name.as_str(),
@@ -3159,7 +3448,12 @@ fn index_row(table: &TableSnapshot, inner: usize, oid_map: &DerivedOidMap) -> Op
   let idx_li = effective_index_li(table, oid_map);
   let (index, is_primary) = idx_li.get(inner)?;
   let mut key_text = String::new();
-  for (slot, col) in index.key_col_li.iter().enumerate() {
+  for (slot, col) in index
+    .key_col_li
+    .iter()
+    .chain(index.include_col_li.iter())
+    .enumerate()
+  {
     if slot != 0 {
       key_text.push(' ');
     }
@@ -3167,27 +3461,27 @@ fn index_row(table: &TableSnapshot, inner: usize, oid_map: &DerivedOidMap) -> Op
   }
   Some((
     vec![
-      Value::oid(index.pg_oid),
-      Value::oid(table.meta.pg_oid),
-      Value::int((index.key_col_li.len() + index.include_col_li.len()) as i64),
-      Value::int(index.key_col_li.len() as i64),
-      Value::bool(index.unique),
-      Value::bool(index.nulls_not_distinct),
-      Value::bool(*is_primary),
-      Value::bool(false),
-      Value::bool(true),
-      Value::bool(false),
-      Value::bool(index.state.is_public()),
-      Value::bool(false),
-      Value::bool(true),
-      Value::bool(true),
-      Value::bool(false),
-      Value::text(key_text),
-      Value::text("0"),
-      Value::text("0"),
-      Value::text("0"),
-      Value::NULL,
-      Value::NULL,
+      datum::oid(index.pg_oid),
+      datum::oid(table.meta.pg_oid),
+      datum::int((index.key_col_li.len() + index.include_col_li.len()) as i64),
+      datum::int(index.key_col_li.len() as i64),
+      datum::boolean(index.unique),
+      datum::boolean(index.nulls_not_distinct),
+      datum::boolean(*is_primary),
+      datum::boolean(false),
+      datum::boolean(true),
+      datum::boolean(false),
+      datum::boolean(index.state.is_public()),
+      datum::boolean(false),
+      datum::boolean(true),
+      datum::boolean(true),
+      datum::boolean(false),
+      datum::text(key_text),
+      datum::text("0"),
+      datum::text("0"),
+      datum::text("0"),
+      OwnedDatum::Null,
+      OwnedDatum::Null,
     ],
     inner + 1,
   ))
@@ -3223,7 +3517,7 @@ fn constraint_row<S: MetaSource>(
       .map(|idx| idx.pg_oid)
       .or_else(|| {
         (constraint.kind == ConstraintKind::PrimaryKey)
-          .then(|| oid_map.pk_index(table.meta.pg_oid))
+          .then(|| oid_map.pk_index(table.meta.tenant_id, table.meta.db_id, table.meta.pg_oid))
           .flatten()
       })
       .unwrap_or(0)
@@ -3241,40 +3535,40 @@ fn constraint_row<S: MetaSource>(
     .map(|raw| String::from_utf8_lossy(raw).into_owned());
   Some((
     vec![
-      Value::oid(
+      datum::oid(
         oid_map
-          .constraint(table.meta.pg_oid, inner as u32)
+          .constraint(scope.tenant, scope.db, table.meta.pg_oid, inner as u32)
           .unwrap_or(0),
       ),
-      Value::text(constraint.name.as_str()),
-      Value::oid(schema_pg_oid(table.meta.schema_id)),
-      Value::text(String::from(constraint.kind.as_char())),
-      Value::bool(false),
-      Value::bool(false),
-      Value::bool(true),
-      Value::oid(table.meta.pg_oid),
-      Value::oid(0),
-      Value::oid(conindid),
-      Value::oid(0),
-      Value::oid(confrelid),
-      Value::text(" "),
-      Value::text(" "),
-      Value::text(" "),
-      Value::bool(true),
-      Value::int(0),
-      Value::bool(false),
-      Value::text(col_text),
-      Value::text(confkey_text),
-      Value::text(""),
-      Value::text(""),
-      Value::text(""),
-      Value::text(""),
-      Value::text(""),
-      expr.map_or(Value::NULL, Value::Text),
-      Value::bool(constraint.conenforced),
-      Value::bool(constraint.conperiod),
-      Value::oid(2_606),
-      Value::int(0),
+      datum::text(constraint.name.as_str()),
+      datum::oid(schema_pg_oid(table.meta.schema_id)),
+      datum::text(String::from(constraint.kind.as_char())),
+      datum::boolean(false),
+      datum::boolean(false),
+      datum::boolean(true),
+      datum::oid(table.meta.pg_oid),
+      datum::oid(0),
+      datum::oid(conindid),
+      datum::oid(0),
+      datum::oid(confrelid),
+      datum::text(" "),
+      datum::text(" "),
+      datum::text(" "),
+      datum::boolean(true),
+      datum::int(0),
+      datum::boolean(false),
+      datum::text(col_text),
+      datum::text(confkey_text),
+      datum::text(""),
+      datum::text(""),
+      datum::text(""),
+      datum::text(""),
+      datum::text(""),
+      expr.map_or(OwnedDatum::Null, |value| datum::text(value.as_str())),
+      datum::boolean(constraint.conenforced),
+      datum::boolean(constraint.conperiod),
+      datum::oid(2_606),
+      datum::int(0),
     ],
     inner + 1,
   ))
@@ -3345,14 +3639,19 @@ fn attrdef_row(
     };
     return Some((
       vec![
-        Value::oid(
+        datum::oid(
           oid_map
-            .attr(table.meta.pg_oid, column.col_id.get())
+            .attr(
+              table.meta.tenant_id,
+              table.meta.db_id,
+              table.meta.pg_oid,
+              column.col_id.get(),
+            )
             .unwrap_or(0),
         ),
-        Value::oid(table.meta.pg_oid),
-        Value::int(i64::from(column.col_id.get())),
-        Value::text(attrdef_sql_text(default_val, column.attgenerated)),
+        datum::oid(table.meta.pg_oid),
+        datum::int(i64::from(column.col_id.get())),
+        datum::text(attrdef_sql_text(default_val, column.attgenerated)),
       ],
       slot,
     ));
@@ -3384,11 +3683,11 @@ fn attrdef_sql_text(value: &OwnedDatum, generated: GeneratedKind) -> String {
     (OwnedDatum::Float8(v), _) => v.to_string(),
     (OwnedDatum::Numeric(v), _) => v.to_string(),
     (OwnedDatum::Null, _) => String::from("NULL"),
-    _ => format!("{value:?}"),
+    _ => datum::to_text(value).unwrap_or_else(|| String::from("NULL")),
   }
 }
 
-fn policy_cmd_char(command: anydb_parser::PolicyCommand) -> &'static str {
+fn policy_cmd_char(command: PolicyCommand) -> &'static str {
   match command {
     PolicyCommand::All => "*",
     PolicyCommand::Select => "r",
@@ -3398,7 +3697,7 @@ fn policy_cmd_char(command: anydb_parser::PolicyCommand) -> &'static str {
   }
 }
 
-fn policy_cmd_name(command: anydb_parser::PolicyCommand) -> &'static str {
+fn policy_cmd_name(command: PolicyCommand) -> &'static str {
   match command {
     PolicyCommand::All => "ALL",
     PolicyCommand::Select => "SELECT",
@@ -3408,18 +3707,35 @@ fn policy_cmd_name(command: anydb_parser::PolicyCommand) -> &'static str {
   }
 }
 
-fn policy_role_text(policy: &anydb_plan::PolicyMeta) -> String {
+fn policy_role_text<S: MetaSource>(
+  source: &S,
+  scope: &Scope,
+  policy: &anydb_plan::PolicyMeta,
+) -> String {
   if policy.role_li.is_empty() {
     return String::from("0");
   }
   let mut out = String::new();
   for role in &policy.role_li {
+    let role_oid = role_pg_oid_by_name(source, *scope, role.as_str());
     if !out.is_empty() {
-      out.push(',');
+      out.push(' ');
     }
-    out.push_str(role.as_str());
+    let _ = write!(out, "{role_oid}");
   }
   out
+}
+
+/// OID of one tenant role by name, or `0` for `PUBLIC`.
+fn role_pg_oid_by_name<S: MetaSource>(source: &S, scope: Scope, name: &str) -> u32 {
+  let mut index = 0;
+  while let Some(role) = source.role_at(scope.tenant, index) {
+    if role.name.as_str().eq_ignore_ascii_case(name) {
+      return role.pg_oid;
+    }
+    index += 1;
+  }
+  0
 }
 
 /// PostgreSQL array notation used by `pg_policies.roles`.
@@ -3439,28 +3755,34 @@ fn policy_view_role_text(policy: &anydb_plan::PolicyMeta) -> String {
   out
 }
 
-fn policy_row(
+fn policy_row<S: MetaSource>(
+  source: &S,
   table: &TableSnapshot,
   inner: usize,
+  scope: &Scope,
   oid_map: &DerivedOidMap,
 ) -> Option<(Row, usize)> {
   let policy = table.policy_li.get(inner)?;
   Some((
     vec![
-      Value::oid(oid_map.policy(table.meta.pg_oid, inner as u32).unwrap_or(0)),
-      Value::text(policy.name.as_str()),
-      Value::oid(table.meta.pg_oid),
-      Value::text(policy_cmd_char(policy.command)),
-      Value::bool(policy.permissive),
-      Value::text(policy_role_text(policy)),
+      datum::oid(
+        oid_map
+          .policy(scope.tenant, scope.db, table.meta.pg_oid, inner as u32)
+          .unwrap_or(0),
+      ),
+      datum::text(policy.name.as_str()),
+      datum::oid(table.meta.pg_oid),
+      datum::text(policy_cmd_char(policy.command)),
+      datum::boolean(policy.permissive),
+      datum::text(policy_role_text(source, scope, policy)),
       policy
         .using_expr
         .as_ref()
-        .map_or(Value::NULL, |text| Value::text(text.as_str())),
+        .map_or(OwnedDatum::Null, |text| datum::text(text.as_str())),
       policy
         .check_expr
         .as_ref()
-        .map_or(Value::NULL, |text| Value::text(text.as_str())),
+        .map_or(OwnedDatum::Null, |text| datum::text(text.as_str())),
     ],
     inner + 1,
   ))
@@ -3470,24 +3792,24 @@ fn policy_view_row(table: &TableSnapshot, inner: usize, schema: &str) -> Option<
   let policy = table.policy_li.get(inner)?;
   Some((
     vec![
-      Value::text(schema),
-      Value::text(table.meta.name.as_str()),
-      Value::text(policy.name.as_str()),
-      Value::text(if policy.permissive {
+      datum::text(schema),
+      datum::text(table.meta.name.as_str()),
+      datum::text(policy.name.as_str()),
+      datum::text(if policy.permissive {
         "PERMISSIVE"
       } else {
         "RESTRICTIVE"
       }),
-      Value::text(policy_view_role_text(policy)),
-      Value::text(policy_cmd_name(policy.command)),
+      datum::text(policy_view_role_text(policy)),
+      datum::text(policy_cmd_name(policy.command)),
       policy
         .using_expr
         .as_ref()
-        .map_or(Value::NULL, |text| Value::text(text.as_str())),
+        .map_or(OwnedDatum::Null, |text| datum::text(text.as_str())),
       policy
         .check_expr
         .as_ref()
-        .map_or(Value::NULL, |text| Value::text(text.as_str())),
+        .map_or(OwnedDatum::Null, |text| datum::text(text.as_str())),
     ],
     inner + 1,
   ))
@@ -3505,30 +3827,35 @@ fn trigger_row<S: MetaSource>(
     let fk = &table.fk_li[inner];
     return Some((
       vec![
-        Value::oid(
+        datum::oid(
           row_ctx
             .oid_map
-            .trigger(table.meta.pg_oid, inner as u32)
+            .trigger(
+              row_ctx.scope.tenant,
+              row_ctx.scope.db,
+              table.meta.pg_oid,
+              inner as u32,
+            )
             .unwrap_or(0),
         ),
-        Value::oid(table.meta.pg_oid),
-        Value::oid(0),
-        Value::text(format!("RI_ConstraintTrigger_{}", fk.name.as_str())),
-        Value::oid(0),
-        Value::int(29),
-        Value::text("O"),
-        Value::bool(true),
-        Value::oid(0),
-        Value::oid(0),
-        Value::oid(0),
-        Value::bool(false),
-        Value::bool(false),
-        Value::int(0),
-        Value::text("0"),
-        Value::text(String::new()),
-        Value::NULL,
-        Value::NULL,
-        Value::NULL,
+        datum::oid(table.meta.pg_oid),
+        datum::oid(0),
+        datum::text(format!("RI_ConstraintTrigger_{}", fk.name.as_str())),
+        datum::oid(0),
+        datum::int(29),
+        datum::text("O"),
+        datum::boolean(true),
+        datum::oid(0),
+        datum::oid(0),
+        datum::oid(0),
+        datum::boolean(false),
+        datum::boolean(false),
+        datum::int(0),
+        datum::text("0"),
+        datum::text(String::new()),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+        OwnedDatum::Null,
       ],
       inner + 1,
     ));
@@ -3536,9 +3863,8 @@ fn trigger_row<S: MetaSource>(
   let slot = inner - fk_cnt;
   let trigger = row_ctx
     .source
-    .trigger_li(row_ctx.scope.tenant, row_ctx.scope.db)
+    .trigger_li_for_table(row_ctx.scope.tenant, row_ctx.scope.db, table.meta.pg_oid)
     .into_iter()
-    .filter(|trigger| trigger.table_oid == table.meta.pg_oid)
     .nth(slot)?;
   Some((user_trigger_row(&trigger), inner + 1))
 }
@@ -3546,75 +3872,75 @@ fn trigger_row<S: MetaSource>(
 /// One user-defined `pg_trigger` row.
 fn user_trigger_row(trigger: &TriggerMeta) -> Row {
   vec![
-    Value::oid(trigger.oid),
-    Value::oid(trigger.table_oid),
-    Value::oid(0),
-    Value::text(trigger.name.as_str()),
-    Value::oid(trigger.function_oid),
-    Value::int(i64::from(trigger.tgtype())),
-    Value::text(String::from(trigger.enabled)),
-    Value::bool(false),
-    Value::oid(0),
-    Value::oid(0),
-    Value::oid(0),
-    Value::bool(false),
-    Value::bool(false),
-    Value::int(trigger.arg_li.len() as i64),
-    Value::text("0"),
-    Value::text(trigger.arg_li.join(" ")),
+    datum::oid(trigger.oid),
+    datum::oid(trigger.table_oid),
+    datum::oid(0),
+    datum::text(trigger.name.as_str()),
+    datum::oid(trigger.function_oid),
+    datum::int(i64::from(trigger.tgtype())),
+    datum::text(String::from(trigger.enabled)),
+    datum::boolean(false),
+    datum::oid(0),
+    datum::oid(0),
+    datum::oid(0),
+    datum::boolean(false),
+    datum::boolean(false),
+    datum::int(trigger.arg_li.len() as i64),
+    datum::text("0"),
+    datum::text(trigger.arg_li.join(" ")),
     trigger
       .when_expr
       .as_ref()
-      .map_or(Value::NULL, |text| Value::text(text.as_str())),
-    Value::NULL,
-    Value::NULL,
+      .map_or(OwnedDatum::Null, |text| datum::text(text.as_str())),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
   ]
 }
 
 fn stat_table_row(schema: &str, meta: &TableMeta) -> Row {
   vec![
-    Value::oid(meta.pg_oid),
-    Value::text(schema),
-    Value::text(meta.name.as_str()),
-    Value::int(0),
-    Value::NULL,
-    Value::int(0),
-    Value::int(0),
-    Value::NULL,
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
+    datum::oid(meta.pg_oid),
+    datum::text(schema),
+    datum::text(meta.name.as_str()),
+    datum::int(0),
+    OwnedDatum::Null,
+    datum::int(0),
+    datum::int(0),
+    OwnedDatum::Null,
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
   ]
 }
 
 fn statio_table_row(schema: &str, meta: &TableMeta) -> Row {
   vec![
-    Value::oid(meta.pg_oid),
-    Value::text(schema),
-    Value::text(meta.name.as_str()),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
+    datum::oid(meta.pg_oid),
+    datum::text(schema),
+    datum::text(meta.name.as_str()),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
   ]
 }
 
@@ -3630,18 +3956,18 @@ fn info_table_row<S: MetaSource>(
     InfoKind::Table => (inner == 0).then(|| {
       (
         vec![
-          Value::text(scan.ctx.session.db_name.clone()),
-          Value::text(schema),
-          Value::text(table.meta.name.as_str()),
-          Value::text("BASE TABLE"),
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::text("YES"),
-          Value::text("NO"),
-          Value::NULL,
+          datum::text(scan.ctx.session.db_name.clone()),
+          datum::text(schema),
+          datum::text(table.meta.name.as_str()),
+          datum::text("BASE TABLE"),
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          datum::text("YES"),
+          datum::text("NO"),
+          OwnedDatum::Null,
         ],
         1,
       )
@@ -3651,54 +3977,54 @@ fn info_table_row<S: MetaSource>(
       let ordinal = i64::from(column.col_id.get());
       Some((
         vec![
-          Value::text(scan.ctx.session.db_name.clone()),
-          Value::text(schema),
-          Value::text(table.meta.name.as_str()),
-          Value::text(column.name.as_str()),
-          Value::int(ordinal),
-          Value::NULL,
-          Value::text(if column.not_null { "NO" } else { "YES" }),
-          Value::text(info_schema_data_type(column.pg_type)),
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::text(scan.ctx.session.db_name.clone()),
-          Value::text("pg_catalog"),
-          Value::text(column.pg_type.name()),
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::text(ordinal.to_string()),
-          Value::text("NO"),
-          Value::text("NO"),
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::text(if matches!(column.attgenerated, GeneratedKind::None) {
+          datum::text(scan.ctx.session.db_name.clone()),
+          datum::text(schema),
+          datum::text(table.meta.name.as_str()),
+          datum::text(column.name.as_str()),
+          datum::int(ordinal),
+          OwnedDatum::Null,
+          datum::text(if column.not_null { "NO" } else { "YES" }),
+          datum::text(info_schema_data_type(column.pg_type)),
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          datum::text(scan.ctx.session.db_name.clone()),
+          datum::text("pg_catalog"),
+          datum::text(column.pg_type.name()),
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          datum::text(ordinal.to_string()),
+          datum::text("NO"),
+          datum::text("NO"),
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          datum::text(if matches!(column.attgenerated, GeneratedKind::None) {
             "NEVER"
           } else {
             "ALWAYS"
           }),
-          Value::NULL,
-          Value::text("YES"),
+          OwnedDatum::Null,
+          datum::text("YES"),
         ],
         next_inner,
       ))
@@ -3707,16 +4033,16 @@ fn info_table_row<S: MetaSource>(
       let constraint = table.meta.constraint_li.get(inner)?;
       Some((
         vec![
-          Value::text(scan.ctx.session.db_name.clone()),
-          Value::text(schema.clone()),
-          Value::text(constraint.name.as_str()),
-          Value::text(scan.ctx.session.db_name.clone()),
-          Value::text(schema),
-          Value::text(table.meta.name.as_str()),
-          Value::text(constraint_kind_name(constraint.kind)),
-          Value::text("NO"),
-          Value::text("NO"),
-          Value::text(if constraint.conenforced { "YES" } else { "NO" }),
+          datum::text(scan.ctx.session.db_name.clone()),
+          datum::text(schema.clone()),
+          datum::text(constraint.name.as_str()),
+          datum::text(scan.ctx.session.db_name.clone()),
+          datum::text(schema),
+          datum::text(table.meta.name.as_str()),
+          datum::text(constraint_kind_name(constraint.kind)),
+          datum::text("NO"),
+          datum::text("NO"),
+          datum::text(if constraint.conenforced { "YES" } else { "NO" }),
         ],
         inner + 1,
       ))
@@ -3736,20 +4062,20 @@ fn info_table_row<S: MetaSource>(
           continue;
         };
         let row = vec![
-          Value::text(scan.ctx.session.db_name.clone()),
-          Value::text(schema.clone()),
-          Value::text(constraint.name.as_str()),
-          Value::text(scan.ctx.session.db_name.clone()),
-          Value::text(schema),
-          Value::text(table.meta.name.as_str()),
-          Value::text(
+          datum::text(scan.ctx.session.db_name.clone()),
+          datum::text(schema.clone()),
+          datum::text(constraint.name.as_str()),
+          datum::text(scan.ctx.session.db_name.clone()),
+          datum::text(schema),
+          datum::text(table.meta.name.as_str()),
+          datum::text(
             table
               .meta
               .column(col_id)
               .map_or_else(String::new, |col| col.name.to_string()),
           ),
-          Value::int(1),
-          Value::NULL,
+          datum::int(1),
+          OwnedDatum::Null,
         ];
         return Some((row, slot + 1));
       }
@@ -3766,10 +4092,10 @@ fn info_table_row<S: MetaSource>(
           .map(|raw| String::from_utf8_lossy(raw).into_owned())
           .unwrap_or_default();
         let row = vec![
-          Value::text(scan.ctx.session.db_name.clone()),
-          Value::text(schema),
-          Value::text(constraint.name.as_str()),
-          Value::text(clause),
+          datum::text(scan.ctx.session.db_name.clone()),
+          datum::text(schema),
+          datum::text(constraint.name.as_str()),
+          datum::text(clause),
         ];
         return Some((row, slot + 1));
       }
@@ -3780,6 +4106,284 @@ fn info_table_row<S: MetaSource>(
   }
 }
 
+/// Builds one information-schema row by column name, filling unspecified
+/// non-null columns with their type default.
+fn named_row(schema: &str, name: &str, item_li: &[(&str, OwnedDatum)]) -> Row {
+  let Some(spec) = relation_in(schema, name) else {
+    return Vec::new();
+  };
+  spec
+    .col_li
+    .iter()
+    .map(|column| {
+      if let Some((_, value)) = item_li.iter().find(|(key, _)| *key == column.name) {
+        return value.clone();
+      }
+      if column.not_null {
+        default_datum(column.sql_type)
+      } else {
+        OwnedDatum::Null
+      }
+    })
+    .collect()
+}
+
+fn default_datum(sql_type: SqlType) -> OwnedDatum {
+  match sql_type {
+    SqlType::Bool => OwnedDatum::Bool(false),
+    SqlType::Float4 | SqlType::Float8 => datum::float(0.0),
+    SqlType::Numeric => datum::numeric_u128(0),
+    SqlType::Oid
+    | SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Regproc
+    | SqlType::Xid
+    | SqlType::Cid => datum::oid(0),
+    SqlType::Int2 | SqlType::Int4 | SqlType::Int8 => datum::int(0),
+    _ => datum::text(""),
+  }
+}
+
+/// Every base table and view in `information_schema.tables`.
+fn info_table_row_li<S: MetaSource>(source: &S, ctx: &SysContext, scope_li: &[Scope]) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for scope in scope_li {
+    let mut table_index = 0;
+    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+      let schema = schema_name_for(source, *scope, table.meta.schema_id);
+      row_li.push(named_row(
+        INFORMATION_SCHEMA,
+        "tables",
+        &[
+          ("table_catalog", datum::text(&ctx.session.db_name)),
+          ("table_schema", datum::text(schema)),
+          ("table_name", datum::text(table.meta.name.as_str())),
+          ("table_type", datum::text("BASE TABLE")),
+          ("is_insertable_into", datum::text("YES")),
+        ],
+      ));
+      table_index += 1;
+    }
+    let mut view_index = 0;
+    while let Some(view) = source.view_at(scope.tenant, scope.db, view_index) {
+      let schema = schema_name_for(source, *scope, view.schema_id);
+      row_li.push(named_row(
+        INFORMATION_SCHEMA,
+        "tables",
+        &[
+          ("table_catalog", datum::text(&ctx.session.db_name)),
+          ("table_schema", datum::text(schema)),
+          ("table_name", datum::text(view.name.as_str())),
+          ("table_type", datum::text("VIEW")),
+          ("is_insertable_into", datum::text("NO")),
+        ],
+      ));
+      view_index += 1;
+    }
+  }
+  row_li
+}
+
+/// Every column of every primary-key, unique and foreign-key constraint.
+fn info_key_column_row_li<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for scope in scope_li {
+    let mut table_index = 0;
+    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+      let schema = schema_name_for(source, *scope, table.meta.schema_id);
+      for constraint in &table.meta.constraint_li {
+        if !matches!(
+          constraint.kind,
+          ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::ForeignKey
+        ) {
+          continue;
+        }
+        for (ordinal, col_id) in constraint.col_li.iter().enumerate() {
+          let Some(column) = table.meta.column(*col_id) else {
+            continue;
+          };
+          row_li.push(named_row(
+            INFORMATION_SCHEMA,
+            "key_column_usage",
+            &[
+              ("constraint_catalog", datum::text(&ctx.session.db_name)),
+              ("constraint_schema", datum::text(schema.as_str())),
+              ("constraint_name", datum::text(constraint.name.as_str())),
+              ("table_catalog", datum::text(&ctx.session.db_name)),
+              ("table_schema", datum::text(schema.as_str())),
+              ("table_name", datum::text(table.meta.name.as_str())),
+              ("column_name", datum::text(column.name.as_str())),
+              ("ordinal_position", datum::int((ordinal + 1) as i64)),
+            ],
+          ));
+        }
+      }
+      table_index += 1;
+    }
+  }
+  row_li
+}
+
+/// Every foreign-key constraint with its referenced unique constraint.
+fn info_referential_row_li<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+) -> Vec<Row> {
+  let mut row_li = Vec::new();
+  for scope in scope_li {
+    let mut table_index = 0;
+    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+      let schema = schema_name_for(source, *scope, table.meta.schema_id);
+      for fk in &table.fk_li {
+        let ref_schema_id = fk
+          .ref_schema
+          .as_ref()
+          .and_then(|name| {
+            let mut index = 0;
+            while let Some(candidate) = source.schema_at(scope.tenant, scope.db, index) {
+              if candidate.name.as_str().eq_ignore_ascii_case(name.as_str()) {
+                return Some(candidate.schema_id);
+              }
+              index += 1;
+            }
+            None
+          })
+          .unwrap_or(table.meta.schema_id);
+        let Some(ref_table) =
+          source.table_by_name(scope.tenant, scope.db, ref_schema_id, fk.ref_table.as_str())
+        else {
+          continue;
+        };
+        let ref_schema = schema_name_for(source, *scope, ref_schema_id);
+        let unique = ref_table
+          .meta
+          .constraint_li
+          .iter()
+          .find(|constraint| {
+            matches!(
+              constraint.kind,
+              ConstraintKind::PrimaryKey | ConstraintKind::Unique
+            )
+          })
+          .map_or_else(String::new, |constraint| constraint.name.to_string());
+        row_li.push(named_row(
+          INFORMATION_SCHEMA,
+          "referential_constraints",
+          &[
+            ("constraint_catalog", datum::text(&ctx.session.db_name)),
+            ("constraint_schema", datum::text(schema.as_str())),
+            ("constraint_name", datum::text(fk.name.as_str())),
+            (
+              "unique_constraint_catalog",
+              datum::text(&ctx.session.db_name),
+            ),
+            ("unique_constraint_schema", datum::text(ref_schema)),
+            ("unique_constraint_name", datum::text(unique)),
+            ("match_option", datum::text("NONE")),
+            ("update_rule", datum::text("NO ACTION")),
+            ("delete_rule", datum::text("NO ACTION")),
+          ],
+        ));
+      }
+      table_index += 1;
+    }
+  }
+  row_li
+}
+
+fn schema_name_by_pg_oid<S: MetaSource>(source: &S, scope: Scope, oid: u32) -> String {
+  let mut index = 0;
+  while let Some(schema) = source.schema_at(scope.tenant, scope.db, index) {
+    if schema_pg_oid(schema.schema_id) == oid {
+      return schema.name.to_string();
+    }
+    index += 1;
+  }
+  String::from(PG_CATALOG)
+}
+
+struct RoutineInfo<'a> {
+  db_name: &'a str,
+  schema: &'a str,
+  oid: u32,
+  name: &'a str,
+  kind: char,
+  data_type: &'a str,
+  src: &'a str,
+  language: &'a str,
+  volatile: char,
+  is_null_call: bool,
+}
+
+fn routine_info_row(info: RoutineInfo<'_>) -> Row {
+  let oid_text = info.oid.to_string();
+  named_row(
+    INFORMATION_SCHEMA,
+    "routines",
+    &[
+      ("specific_catalog", datum::text(info.db_name)),
+      ("specific_schema", datum::text(info.schema)),
+      ("specific_name", datum::text(oid_text.as_str())),
+      ("routine_catalog", datum::text(info.db_name)),
+      ("routine_schema", datum::text(info.schema)),
+      ("routine_name", datum::text(info.name)),
+      (
+        "routine_type",
+        datum::text(if info.kind == 'p' {
+          "PROCEDURE"
+        } else {
+          "FUNCTION"
+        }),
+      ),
+      ("data_type", datum::text(info.data_type)),
+      ("routine_body", datum::text("EXTERNAL")),
+      ("routine_definition", datum::text(info.src)),
+      ("external_language", datum::text(info.language)),
+      (
+        "is_deterministic",
+        datum::text(if info.volatile == 'i' { "YES" } else { "NO" }),
+      ),
+      ("sql_data_access", datum::text("READS")),
+      (
+        "is_null_call",
+        datum::text(if info.is_null_call { "YES" } else { "NO" }),
+      ),
+      ("schema_level_routine", datum::text("YES")),
+      ("security_type", datum::text("INVOKER")),
+    ],
+  )
+}
+
+fn parameter_info_row(
+  db_name: &str,
+  schema: &str,
+  oid: u32,
+  ordinal: usize,
+  name: Option<&str>,
+  data_type: &str,
+) -> Row {
+  let oid_text = oid.to_string();
+  let mut item_li = vec![
+    ("specific_catalog", datum::text(db_name)),
+    ("specific_schema", datum::text(schema)),
+    ("specific_name", datum::text(oid_text.as_str())),
+    ("ordinal_position", datum::int(ordinal as i64)),
+    ("parameter_mode", datum::text("IN")),
+    ("is_result", datum::text("NO")),
+    ("as_locator", datum::text("NO")),
+    ("data_type", datum::text(data_type)),
+  ];
+  if let Some(name) = name {
+    item_li.push(("parameter_name", datum::text(name)));
+  }
+  named_row(INFORMATION_SCHEMA, "parameters", &item_li)
+}
+
 fn info_static_row_li<S: MetaSource>(
   kind: InfoKind,
   source: &S,
@@ -3787,95 +4391,85 @@ fn info_static_row_li<S: MetaSource>(
   scope: Scope,
 ) -> Vec<Row> {
   match kind {
-    InfoKind::Routine => PROC_LI
-      .iter()
-      .filter(|row| row.kind != 'a')
-      .map(|row| {
-        vec![
-          Value::text(ctx.session.db_name.clone()),
-          Value::text(PG_CATALOG),
-          Value::text(format!("{}", row.oid)),
-          Value::text(ctx.session.db_name.clone()),
-          Value::text(PG_CATALOG),
-          Value::text(row.name),
-          Value::text(if row.kind == 'p' {
-            "PROCEDURE"
-          } else {
-            "FUNCTION"
-          }),
-          Value::text("text"),
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::text("EXTERNAL"),
-          Value::text(row.src),
-          Value::NULL,
-          Value::text("internal"),
-          Value::NULL,
-          Value::text("YES"),
-          Value::text("READS"),
-          Value::text("YES"),
-          Value::NULL,
-          Value::text("YES"),
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::text("INVOKER"),
-          Value::NULL,
-        ]
-      })
-      .collect(),
-    InfoKind::Parameter => PROC_LI
-      .iter()
-      .filter(|row| row.kind != 'a')
-      .flat_map(|row| {
-        row.arg_li.iter().enumerate().map(move |(index, oid)| {
-          vec![
-            Value::text(ctx.session.db_name.clone()),
-            Value::text(PG_CATALOG),
-            Value::text(format!("{}", row.oid)),
-            Value::int(index as i64 + 1),
-            Value::text("IN"),
-            Value::text("NO"),
-            Value::text("NO"),
-            Value::NULL,
-            Value::text(
-              type_by_oid(*oid).map_or_else(|| String::from("text"), |ty| String::from(ty.name)),
-            ),
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-          ]
-        })
-      })
-      .collect(),
+    InfoKind::Routine => {
+      let mut row_li = Vec::new();
+      for row in PROC_LI.iter().filter(|row| row.kind != 'a') {
+        row_li.push(routine_info_row(RoutineInfo {
+          db_name: &ctx.session.db_name,
+          schema: PG_CATALOG,
+          oid: row.oid,
+          name: row.name,
+          kind: row.kind,
+          data_type: "text",
+          src: row.src,
+          language: "internal",
+          volatile: row.volatile,
+          is_null_call: true,
+        }));
+      }
+      for (tenant, db) in ctx.scope_li(source) {
+        let scope = Scope { tenant, db };
+        for routine in source.routine_li(tenant, db) {
+          let schema = schema_name_by_pg_oid(source, scope, routine.namespace_oid);
+          let data_type = type_by_oid(routine.rettype)
+            .map_or_else(|| String::from("text"), |ty| String::from(ty.name));
+          let language = dict::LANGUAGE_LI
+            .iter()
+            .find(|lang| lang.oid == routine.lang)
+            .map_or("sql", |lang| lang.name);
+          row_li.push(routine_info_row(RoutineInfo {
+            db_name: &ctx.session.db_name,
+            schema: &schema,
+            oid: routine.oid,
+            name: routine.name.as_str(),
+            kind: routine.kind,
+            data_type: &data_type,
+            src: routine.src.as_str(),
+            language,
+            volatile: routine.volatile,
+            is_null_call: routine.strict,
+          }));
+        }
+      }
+      row_li
+    }
+    InfoKind::Parameter => {
+      let mut row_li = Vec::new();
+      for row in PROC_LI.iter().filter(|row| row.kind != 'a') {
+        for (index, oid) in row.arg_li.iter().enumerate() {
+          let data_type =
+            type_by_oid(*oid).map_or_else(|| String::from("text"), |ty| String::from(ty.name));
+          row_li.push(parameter_info_row(
+            &ctx.session.db_name,
+            PG_CATALOG,
+            row.oid,
+            index + 1,
+            None,
+            &data_type,
+          ));
+        }
+      }
+      for (tenant, db) in ctx.scope_li(source) {
+        let scope = Scope { tenant, db };
+        for routine in source.routine_li(tenant, db) {
+          let schema = schema_name_by_pg_oid(source, scope, routine.namespace_oid);
+          for (index, oid) in routine.arg_ty_li.iter().enumerate() {
+            let data_type =
+              type_by_oid(*oid).map_or_else(|| String::from("text"), |ty| String::from(ty.name));
+            let name = routine.arg_name_li.get(index).map(String::as_str);
+            row_li.push(parameter_info_row(
+              &ctx.session.db_name,
+              &schema,
+              routine.oid,
+              index + 1,
+              name,
+              &data_type,
+            ));
+          }
+        }
+      }
+      row_li
+    }
     InfoKind::RoleTableGrant => {
       let mut row_li = Vec::new();
       let mut index = 0;
@@ -3885,14 +4479,14 @@ fn info_static_row_li<S: MetaSource>(
           .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
         for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
           row_li.push(vec![
-            Value::text("pg_database_owner"),
-            Value::text(ctx.session.user_name.clone()),
-            Value::text(ctx.session.db_name.clone()),
-            Value::text(schema.clone()),
-            Value::text(table.meta.name.as_str()),
-            Value::text(privilege),
-            Value::text("NO"),
-            Value::text(if privilege == "SELECT" { "YES" } else { "NO" }),
+            datum::text("pg_database_owner"),
+            datum::text(ctx.session.user_name.clone()),
+            datum::text(ctx.session.db_name.clone()),
+            datum::text(schema.clone()),
+            datum::text(table.meta.name.as_str()),
+            datum::text(privilege),
+            datum::text("NO"),
+            datum::text(if privilege == "SELECT" { "YES" } else { "NO" }),
           ]);
         }
         index += 1;
@@ -3942,92 +4536,58 @@ fn activity_row<S: MetaSource>(source: &S, ctx: &SysContext) -> Row {
     db: ctx.session.db_id,
   };
   vec![
-    Value::oid(database_oid(source, scope)),
-    Value::text(ctx.session.db_name.clone()),
-    Value::int(i64::from(ctx.backend_pid)),
-    Value::NULL,
-    Value::oid(ctx.session.role_id.get() as u32),
-    Value::text(ctx.session.user_name.clone()),
-    Value::text(
+    datum::oid(database_oid(source, scope)),
+    datum::text(ctx.session.db_name.clone()),
+    datum::int(i64::from(ctx.backend_pid)),
+    OwnedDatum::Null,
+    datum::oid(ctx.session.role_id.get() as u32),
+    datum::text(ctx.session.user_name.clone()),
+    datum::text(
       ctx
         .setting_li
         .iter()
         .find(|(name, _)| name == "application_name")
         .map_or("", |(_, value)| value.as_str()),
     ),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::int(ctx.now_ts),
-    Value::NULL,
-    Value::int(ctx.now_ts),
-    Value::int(ctx.now_ts),
-    Value::NULL,
-    Value::NULL,
-    Value::text("active"),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::text(""),
-    Value::text("client backend"),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::int(sec_micros(ctx.now_ts)),
+    OwnedDatum::Null,
+    datum::int(sec_micros(ctx.now_ts)),
+    datum::int(sec_micros(ctx.now_ts)),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::text("active"),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::text(""),
+    datum::text("client backend"),
   ]
 }
 
 fn gssapi_row(ctx: &SysContext) -> Row {
   vec![
-    Value::int(i64::from(ctx.backend_pid)),
-    Value::bool(false),
-    Value::NULL,
-    Value::bool(false),
-    Value::bool(false),
+    datum::int(i64::from(ctx.backend_pid)),
+    datum::boolean(false),
+    OwnedDatum::Null,
+    datum::boolean(false),
+    datum::boolean(false),
   ]
 }
 
 fn ssl_row(ctx: &SysContext) -> Row {
   vec![
-    Value::int(i64::from(ctx.backend_pid)),
-    Value::bool(false),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
+    datum::int(i64::from(ctx.backend_pid)),
+    datum::boolean(false),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    OwnedDatum::Null,
   ]
-}
-
-/// Builds one `pg_stat_replication` row for the calling walsender.
-fn replication_row(ctx: &SysContext) -> Row {
-  vec![
-    Value::int(i64::from(ctx.backend_pid)),
-    Value::oid(ctx.session.role_id.get() as u32),
-    Value::text(ctx.session.user_name.clone()),
-    Value::text(setting_value(ctx, "application_name")),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::int(ctx.now_ts),
-    Value::NULL,
-    Value::text("streaming"),
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::NULL,
-    Value::int(0),
-    Value::text("async"),
-    Value::int(ctx.now_ts),
-  ]
-}
-
-fn setting_value(ctx: &SysContext, name: &str) -> String {
-  ctx
-    .setting_li
-    .iter()
-    .find(|(key, _)| key == name)
-    .map_or_else(String::new, |(_, value)| value.clone())
 }
 
 /// `pg_stat_subscription_stats` is empty until a subscription records errors.
@@ -4070,16 +4630,16 @@ fn publication_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row>
   for &scope in scope_li {
     for publication in source.publication_li(scope.tenant, scope.db) {
       row_li.push(vec![
-        Value::oid(publication.oid),
-        Value::text(publication.name),
-        Value::oid(publication.owner_oid),
-        Value::bool(publication.all_tables),
-        Value::bool(true),
-        Value::bool(true),
-        Value::bool(true),
-        Value::bool(true),
-        Value::bool(false),
-        Value::text("n"),
+        datum::oid(publication.oid),
+        datum::text(publication.name),
+        datum::oid(publication.owner_oid),
+        datum::boolean(publication.all_tables),
+        datum::boolean(true),
+        datum::boolean(true),
+        datum::boolean(true),
+        datum::boolean(true),
+        datum::boolean(false),
+        datum::text("n"),
       ]);
     }
   }
@@ -4095,12 +4655,12 @@ fn publication_table_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Ve
         let mut table_index = 0;
         while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
           row_li.push(vec![
-            Value::text(publication.name.as_str()),
-            Value::text(schema_name_for(source, scope, table.meta.schema_id)),
-            Value::text(table.meta.name.as_str()),
-            Value::NULL,
-            Value::NULL,
-            Value::text("n"),
+            datum::text(publication.name.as_str()),
+            datum::text(schema_name_for(source, scope, table.meta.schema_id)),
+            datum::text(table.meta.name.as_str()),
+            OwnedDatum::Null,
+            OwnedDatum::Null,
+            datum::text("n"),
           ]);
           table_index += 1;
         }
@@ -4108,18 +4668,18 @@ fn publication_table_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Ve
       }
       for table in &publication.table_li {
         row_li.push(vec![
-          Value::text(publication.name.as_str()),
-          Value::text(table.schema.as_str()),
-          Value::text(table.name.as_str()),
+          datum::text(publication.name.as_str()),
+          datum::text(table.schema.as_str()),
+          datum::text(table.name.as_str()),
           table
             .attnames
             .as_ref()
-            .map_or(Value::NULL, |value| Value::text(value.as_str())),
+            .map_or(OwnedDatum::Null, |value| datum::text(value.as_str())),
           table
             .rowfilter
             .as_ref()
-            .map_or(Value::NULL, |value| Value::text(value.as_str())),
-          Value::text("n"),
+            .map_or(OwnedDatum::Null, |value| datum::text(value.as_str())),
+          datum::text("n"),
         ]);
       }
     }
@@ -4134,16 +4694,16 @@ fn publication_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<
     for publication in source.publication_li(scope.tenant, scope.db) {
       for (slot, table) in publication.table_li.iter().enumerate() {
         row_li.push(vec![
-          Value::oid(
+          datum::oid(
             publication
               .oid
               .saturating_add(slot as u32)
               .saturating_add(1),
           ),
-          Value::oid(publication.oid),
-          Value::oid(table_oid_by_name(source, scope, &table.schema, &table.name)),
-          Value::NULL,
-          Value::NULL,
+          datum::oid(publication.oid),
+          datum::oid(table_oid_by_name(source, scope, &table.schema, &table.name)),
+          OwnedDatum::Null,
+          datum::text(""),
         ]);
       }
     }
@@ -4158,27 +4718,27 @@ fn subscription_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row
     let datoid = database_oid(source, scope);
     for subscription in source.subscription_li(scope.tenant, scope.db) {
       row_li.push(vec![
-        Value::oid(subscription.oid),
-        Value::oid(datoid),
-        Value::text("0/0"),
-        Value::text(subscription.name.as_str()),
-        Value::oid(subscription.owner_oid),
-        Value::bool(subscription.enabled),
-        Value::bool(subscription.binary),
-        Value::text("f"),
-        Value::text("d"),
-        Value::bool(false),
-        Value::bool(true),
-        Value::bool(false),
-        Value::bool(false),
-        Value::text(subscription.conninfo.as_str()),
+        datum::oid(subscription.oid),
+        datum::oid(datoid),
+        datum::text("0/0"),
+        datum::text(subscription.name.as_str()),
+        datum::oid(subscription.owner_oid),
+        datum::boolean(subscription.enabled),
+        datum::boolean(subscription.binary),
+        datum::text("f"),
+        datum::text("d"),
+        datum::boolean(false),
+        datum::boolean(true),
+        datum::boolean(false),
+        datum::boolean(false),
+        datum::text(subscription.conninfo.as_str()),
         subscription
           .slot_name
           .as_ref()
-          .map_or(Value::NULL, |name| Value::text(name.as_str())),
-        Value::text("off"),
-        Value::text(text_array_literal(&subscription.pub_li)),
-        Value::text("any"),
+          .map_or(OwnedDatum::Null, |name| datum::text(name.as_str())),
+        datum::text("off"),
+        datum::text(text_array_literal(&subscription.pub_li)),
+        datum::text("any"),
       ]);
     }
   }
@@ -4202,10 +4762,10 @@ fn subscription_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec
           let mut table_index = 0;
           while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
             row_li.push(vec![
-              Value::oid(subscription.oid),
-              Value::oid(table.meta.pg_oid),
-              Value::text("r"),
-              Value::text("0/0"),
+              datum::oid(subscription.oid),
+              datum::oid(table.meta.pg_oid),
+              datum::text("r"),
+              datum::text("0/0"),
             ]);
             table_index += 1;
           }
@@ -4217,10 +4777,10 @@ fn subscription_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec
             continue;
           }
           row_li.push(vec![
-            Value::oid(subscription.oid),
-            Value::oid(relid),
-            Value::text("r"),
-            Value::text("0/0"),
+            datum::oid(subscription.oid),
+            datum::oid(relid),
+            datum::text("r"),
+            datum::text("0/0"),
           ]);
         }
       }
@@ -4240,10 +4800,10 @@ fn replication_slot_row_li<S: MetaSource>(
     let datoid = database_oid(source, scope);
     for slot in source.replication_slot_li(scope.tenant, scope.db) {
       row_li.push(vec![
-        Value::text(slot.name.as_str()),
-        Value::text(slot.plugin.as_str()),
-        Value::text(slot.slot_type.as_str()),
-        Value::oid(if slot.datoid == 0 {
+        datum::text(slot.name.as_str()),
+        datum::text(slot.plugin.as_str()),
+        datum::text(slot.slot_type.as_str()),
+        datum::oid(if slot.datoid == 0 {
           datoid
         } else {
           slot.datoid
@@ -4251,26 +4811,28 @@ fn replication_slot_row_li<S: MetaSource>(
         slot
           .database
           .as_ref()
-          .map_or(Value::NULL, |name| Value::text(name.as_str())),
-        Value::bool(slot.temporary),
-        Value::bool(slot.active),
+          .map_or(OwnedDatum::Null, |name| datum::text(name.as_str())),
+        datum::boolean(slot.temporary),
+        datum::boolean(slot.active),
         slot
           .active_pid
-          .map_or(Value::NULL, |pid| Value::int(i64::from(pid))),
-        Value::NULL,
-        Value::NULL,
-        Value::text(pg_lsn_text(slot.restart_lsn)),
-        Value::text(pg_lsn_text(slot.confirmed_flush_lsn)),
-        Value::NULL,
-        Value::NULL,
-        Value::bool(slot.two_phase),
-        Value::NULL,
-        slot.inactive_since.map_or(Value::NULL, Value::int),
-        Value::bool(false),
-        Value::NULL,
-        Value::bool(slot.failover),
-        Value::bool(false),
-        Value::NULL,
+          .map_or(OwnedDatum::Null, |pid| datum::int(i64::from(pid))),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+        datum::text(pg_lsn_text(slot.restart_lsn)),
+        datum::text(pg_lsn_text(slot.confirmed_flush_lsn)),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+        datum::boolean(slot.two_phase),
+        OwnedDatum::Null,
+        slot
+          .inactive_since
+          .map_or(OwnedDatum::Null, |second| datum::int(sec_micros(second))),
+        datum::boolean(false),
+        OwnedDatum::Null,
+        datum::boolean(slot.failover),
+        datum::boolean(false),
+        OwnedDatum::Null,
       ]);
     }
   }
@@ -4290,17 +4852,17 @@ fn stat_subscription_row_li<S: MetaSource>(
         continue;
       }
       row_li.push(vec![
-        Value::oid(subscription.oid),
-        Value::text(subscription.name.as_str()),
-        Value::text("apply"),
-        Value::int(i64::from(subscription.worker_pid)),
-        Value::NULL,
-        Value::NULL,
-        Value::text(pg_lsn_text(subscription.received_lsn)),
-        Value::int(ctx.now_ts),
-        Value::int(ctx.now_ts),
-        Value::text(pg_lsn_text(subscription.latest_end_lsn)),
-        Value::int(ctx.now_ts),
+        datum::oid(subscription.oid),
+        datum::text(subscription.name.as_str()),
+        datum::text("apply"),
+        datum::int(i64::from(subscription.worker_pid)),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+        datum::text(pg_lsn_text(subscription.received_lsn)),
+        datum::int(sec_micros(ctx.now_ts)),
+        datum::int(sec_micros(ctx.now_ts)),
+        datum::text(pg_lsn_text(subscription.latest_end_lsn)),
+        datum::int(sec_micros(ctx.now_ts)),
       ]);
     }
   }
@@ -4327,7 +4889,9 @@ fn depend_row_li<S: MetaSource>(source: &S, ctx: &SysContext, scope_li: &[Scope]
         ) {
           continue;
         }
-        let Some(con_oid) = oid_map.constraint(table.meta.pg_oid, slot as u32) else {
+        let Some(con_oid) =
+          oid_map.constraint(scope.tenant, scope.db, table.meta.pg_oid, slot as u32)
+        else {
           continue;
         };
         let index_oid = index_li
@@ -4343,13 +4907,13 @@ fn depend_row_li<S: MetaSource>(source: &S, ctx: &SysContext, scope_li: &[Scope]
           continue;
         };
         row_li.push(vec![
-          Value::oid(1_259),
-          Value::oid(index_oid),
-          Value::int(0),
-          Value::oid(2_606),
-          Value::oid(con_oid),
-          Value::int(0),
-          Value::text("i"),
+          datum::oid(1_259),
+          datum::oid(index_oid),
+          datum::int(0),
+          datum::oid(2_606),
+          datum::oid(con_oid),
+          datum::int(0),
+          datum::text("i"),
         ]);
       }
       table_index += 1;
@@ -4367,11 +4931,11 @@ fn statio_sequence_row_li<S: MetaSource>(source: &S, ctx: &SysContext) -> Vec<Ro
     let mut index = 0;
     while let Some(sequence) = source.sequence_at(tenant, db, index) {
       row_li.push(vec![
-        Value::oid(sequence_oid(&sequence, scope, index, &oid_map)),
-        Value::text(schema_name_for(source, scope, sequence.schema_id)),
-        Value::text(sequence.name.as_str()),
-        Value::int(0),
-        Value::int(0),
+        datum::oid(sequence_oid(&sequence, scope, index, &oid_map)),
+        datum::text(schema_name_for(source, scope, sequence.schema_id)),
+        datum::text(sequence.name.as_str()),
+        datum::int(0),
+        datum::int(0),
       ]);
       index += 1;
     }
@@ -4390,18 +4954,18 @@ fn info_sequence_row_li<S: MetaSource>(
     let mut index = 0;
     while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, index) {
       row_li.push(vec![
-        Value::text(ctx.session.db_name.clone()),
-        Value::text(schema_name_for(source, scope, sequence.schema_id)),
-        Value::text(sequence.name.as_str()),
-        Value::text("bigint"),
-        Value::int(64),
-        Value::int(2),
-        Value::int(0),
-        Value::text("1"),
-        Value::text("1"),
-        Value::text(i64::MAX.to_string()),
-        Value::text("1"),
-        Value::text("NO"),
+        datum::text(ctx.session.db_name.clone()),
+        datum::text(schema_name_for(source, scope, sequence.schema_id)),
+        datum::text(sequence.name.as_str()),
+        datum::text("bigint"),
+        datum::int(64),
+        datum::int(2),
+        datum::int(0),
+        datum::text("1"),
+        datum::text("1"),
+        datum::text(i64::MAX.to_string()),
+        datum::text("1"),
+        datum::text("NO"),
       ]);
       index += 1;
     }
@@ -4423,23 +4987,23 @@ fn info_trigger_row_li<S: MetaSource>(
       for fk in &table.fk_li {
         for (event, order) in [("INSERT", 1), ("UPDATE", 2), ("DELETE", 3)] {
           row_li.push(vec![
-            Value::text(ctx.session.db_name.clone()),
-            Value::text(schema.clone()),
-            Value::text(format!("RI_ConstraintTrigger_{}_{order}", fk.name.as_str())),
-            Value::text(event),
-            Value::text(ctx.session.db_name.clone()),
-            Value::text(schema.clone()),
-            Value::text(table.meta.name.as_str()),
-            Value::int(order),
-            Value::NULL,
-            Value::text("RI_FKey_check()"),
-            Value::text("ROW"),
-            Value::text("AFTER"),
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
-            Value::int(ctx.now_ts),
+            datum::text(ctx.session.db_name.clone()),
+            datum::text(schema.clone()),
+            datum::text(format!("RI_ConstraintTrigger_{}_{order}", fk.name.as_str())),
+            datum::text(event),
+            datum::text(ctx.session.db_name.clone()),
+            datum::text(schema.clone()),
+            datum::text(table.meta.name.as_str()),
+            datum::int(order),
+            OwnedDatum::Null,
+            datum::text("RI_FKey_check()"),
+            datum::text("ROW"),
+            datum::text("AFTER"),
+            OwnedDatum::Null,
+            OwnedDatum::Null,
+            OwnedDatum::Null,
+            OwnedDatum::Null,
+            datum::int(sec_micros(ctx.now_ts)),
           ]);
         }
       }
@@ -4464,30 +5028,30 @@ fn info_trigger_row_li<S: MetaSource>(
           _ => continue,
         };
         row_li.push(vec![
-          Value::text(ctx.session.db_name.clone()),
-          Value::text(schema.as_str()),
-          Value::text(trigger.name.as_str()),
-          Value::text(event_name),
-          Value::text(ctx.session.db_name.clone()),
-          Value::text(schema.as_str()),
-          Value::text(table.meta.name.as_str()),
-          Value::int(1),
+          datum::text(ctx.session.db_name.clone()),
+          datum::text(schema.as_str()),
+          datum::text(trigger.name.as_str()),
+          datum::text(event_name),
+          datum::text(ctx.session.db_name.clone()),
+          datum::text(schema.as_str()),
+          datum::text(table.meta.name.as_str()),
+          datum::int(1),
           trigger
             .when_expr
             .as_ref()
-            .map_or(Value::NULL, |text| Value::text(text.as_str())),
-          Value::text(format!("EXECUTE FUNCTION {}()", trigger.function)),
-          Value::text(if trigger.for_each_row {
+            .map_or(OwnedDatum::Null, |text| datum::text(text.as_str())),
+          datum::text(trigger_action_statement(&trigger.function)),
+          datum::text(if trigger.for_each_row {
             "ROW"
           } else {
             "STATEMENT"
           }),
-          Value::text(timing),
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::NULL,
-          Value::int(ctx.now_ts),
+          datum::text(timing),
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          datum::int(sec_micros(ctx.now_ts)),
         ]);
       }
     }
@@ -4501,34 +5065,34 @@ fn stat_database_row<S: MetaSource>(
   counter: &UsageCounter,
 ) -> Row {
   vec![
-    Value::oid(database_oid(scan.source, scope)),
-    Value::text(database_name(scan.source, &scan.ctx.session, scope)),
-    Value::int(1),
-    Value::int(counter.txn_commit_cnt as i64),
-    Value::int(counter.txn_rollback_cnt as i64),
-    Value::int(counter.kv_read_byte as i64),
-    Value::int(counter.kv_read_byte as i64),
-    Value::int(counter.row_read_cnt as i64),
-    Value::int(counter.row_read_cnt as i64),
-    Value::int(counter.row_write_cnt as i64),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::NULL,
-    Value::NULL,
-    Value::Float(0.0),
-    Value::Float(0.0),
-    Value::Float(counter.active_ms as f64),
-    Value::Float(counter.active_ms as f64),
-    Value::Float(0.0),
-    Value::int(1),
-    Value::int(0),
-    Value::int(0),
-    Value::int(0),
-    Value::NULL,
+    datum::oid(database_oid(scan.source, scope)),
+    datum::text(database_name(scan.source, &scan.ctx.session, scope)),
+    datum::int(1),
+    datum::int(counter.txn_commit_cnt as i64),
+    datum::int(counter.txn_rollback_cnt as i64),
+    datum::int(counter.kv_read_byte as i64),
+    datum::int(counter.kv_read_byte as i64),
+    datum::int(counter.row_read_cnt as i64),
+    datum::int(counter.row_read_cnt as i64),
+    datum::int(counter.row_write_cnt as i64),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    OwnedDatum::Null,
+    OwnedDatum::Null,
+    datum::float(0.0),
+    datum::float(0.0),
+    datum::float(counter.active_ms as f64),
+    datum::float(counter.active_ms as f64),
+    datum::float(0.0),
+    datum::int(1),
+    datum::int(0),
+    datum::int(0),
+    datum::int(0),
+    OwnedDatum::Null,
   ]
 }
 
@@ -4548,5 +5112,22 @@ fn info_schema_data_type(sql_type: SqlType) -> &'static str {
     SqlType::TimeTz => "time with time zone",
     SqlType::AnyArray => "ARRAY",
     other => other.name(),
+  }
+}
+
+/// Collation OID of a column type; non-collatable types expose `0`.
+fn collation_oid(sql_type: SqlType) -> u32 {
+  match sql_type {
+    SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Name => 100,
+    _ => 0,
+  }
+}
+
+/// `information_schema.triggers.action_statement` without doubled parentheses.
+fn trigger_action_statement(function: &str) -> String {
+  if function.ends_with(')') {
+    format!("EXECUTE FUNCTION {function}")
+  } else {
+    format!("EXECUTE FUNCTION {function}()")
   }
 }

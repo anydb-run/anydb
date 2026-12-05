@@ -2,18 +2,13 @@
 
 use core::result::Result as CoreResult;
 
-/// SQLSTATE for an unknown object.
-pub const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
-/// SQLSTATE for an unknown table.
-pub const SQLSTATE_UNDEFINED_TABLE: &str = "42P01";
-/// SQLSTATE for an unknown database.
+use anydb_base::{
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_LOCK_NOT_AVAILABLE,
+  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
+};
+
+/// SQLSTATE for an unknown database (`3D000`), not shared by other layers.
 pub const SQLSTATE_UNDEFINED_DATABASE: &str = "3D000";
-/// SQLSTATE for a privilege violation.
-pub const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
-/// SQLSTATE for a malformed function call.
-pub const SQLSTATE_INVALID_PARAMETER_VALUE: &str = "22023";
-/// SQLSTATE for an advisory lock held by another session.
-pub const SQLSTATE_LOCK_NOT_AVAILABLE: &str = "55P03";
 
 /// Virtual catalog failure.
 #[derive(Debug, thiserror::Error)]
@@ -64,7 +59,7 @@ impl Error {
       Self::LockNotAvailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::Gen(err) => err.sqlstate(),
       Self::PgGen(err) => err.sqlstate(),
-      Self::Catalog(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::Catalog(err) => err.sqlstate(),
     }
   }
 }

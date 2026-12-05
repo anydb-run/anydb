@@ -4,14 +4,17 @@
 //! [`SessionAuth`] whose [`RoleScope`] produces a physical clamp, and a
 //! [`MetaSource`] whose OID lookup is backed by `SYS_META_OID`. A database
 //! scoped session therefore cannot widen its scan by crafting a predicate.
+//!
+//! Every metadata accessor is keyed by `(tenant, database)` so a session never
+//! sees sibling databases and a multi-database scan emits each object once.
 
 use core::ops::Range;
 
 use anydb_base::{DatabaseId, RoleId, RoleScope, SchemaId, TableId, TenantId};
-use anydb_catalog::{DatabaseMeta, EnumTypeMeta, RoleMeta, TableMeta};
+use anydb_catalog::{DatabaseMeta, EnumTypeMeta, RoleMeta};
 use anydb_pg_gen::{TriggerEvent, TriggerTiming};
 use anydb_plan::{SchemaMeta, SchemaSnapshot, SequenceMeta, TableSnapshot, ViewMeta};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::error::{Error, Result};
 
@@ -87,12 +90,14 @@ impl SessionAuth {
   }
 
   /// Replaces the administrative breadth.
+  #[must_use]
   pub const fn with_scope(mut self, scope: RoleScope) -> Self {
     self.scope = scope;
     self
   }
 
   /// Marks the role as a superuser.
+  #[must_use]
   pub const fn with_superuser(mut self, is_superuser: bool) -> Self {
     self.is_superuser = is_superuser;
     self
@@ -168,8 +173,13 @@ impl UsageCounter {
   /// Byte-seconds with lazy carry-forward applied at `now_ts`.
   ///
   /// No empty bucket is ever written for an idle database: the current logical
-  /// size is multiplied by the elapsed seconds on demand.
+  /// size is multiplied by the elapsed seconds on demand. A counter that has
+  /// never rolled up (`last_rollup_ts == 0`) contributes only what it recorded,
+  /// because its storage size has not been observed for any interval yet.
   pub fn carried_byte_sec(&self, now_ts: i64) -> u128 {
+    if self.last_rollup_ts == 0 {
+      return self.storage_byte_sec;
+    }
     let elapsed = now_ts.saturating_sub(self.last_rollup_ts).max(0) as u128;
     self
       .storage_byte_sec
@@ -241,37 +251,46 @@ pub struct UsageSnapshot {
 
 impl UsageSnapshot {
   /// Sums the current counters visible under `session`.
+  ///
+  /// Each node counter carries its own idle byte-seconds forward from its own
+  /// last rollup timestamp before the totals are summed. Collapsing timestamps
+  /// first would drop the idle interval of a lagging node or bill a node that
+  /// has never rolled up for its whole lifetime.
   pub fn current_for(
     &self,
     session: &SessionAuth,
     tenant: TenantId,
     db: DatabaseId,
+    now_ts: i64,
   ) -> UsageCounter {
     let mut total = UsageCounter {
       tenant_id: tenant,
       db_id: db,
       ..UsageCounter::default()
     };
+    if !session.admits(tenant, db) {
+      return total;
+    }
     for counter in &self.current_li {
-      if counter.tenant_id == tenant && counter.db_id == db && session.admits(tenant, db) {
-        total.storage_byte = total.storage_byte.saturating_add(counter.storage_byte);
-        total.index_byte = total.index_byte.saturating_add(counter.index_byte);
-        total.storage_byte_sec = total
-          .storage_byte_sec
-          .saturating_add(counter.storage_byte_sec);
-        total.cpu_ms += counter.cpu_ms;
-        total.active_ms = total.active_ms.saturating_add(counter.active_ms);
-        total.query_cnt = total.query_cnt.saturating_add(counter.query_cnt);
-        total.txn_commit_cnt = total.txn_commit_cnt.saturating_add(counter.txn_commit_cnt);
-        total.txn_rollback_cnt = total
-          .txn_rollback_cnt
-          .saturating_add(counter.txn_rollback_cnt);
-        total.row_read_cnt = total.row_read_cnt.saturating_add(counter.row_read_cnt);
-        total.row_write_cnt = total.row_write_cnt.saturating_add(counter.row_write_cnt);
-        total.kv_read_byte = total.kv_read_byte.saturating_add(counter.kv_read_byte);
-        total.kv_write_byte = total.kv_write_byte.saturating_add(counter.kv_write_byte);
-        total.last_rollup_ts = total.last_rollup_ts.max(counter.last_rollup_ts);
+      if counter.tenant_id != tenant || counter.db_id != db {
+        continue;
       }
+      total.storage_byte = total.storage_byte.saturating_add(counter.storage_byte);
+      total.index_byte = total.index_byte.saturating_add(counter.index_byte);
+      total.storage_byte_sec = total
+        .storage_byte_sec
+        .saturating_add(counter.carried_byte_sec(now_ts));
+      total.cpu_ms += counter.cpu_ms;
+      total.active_ms = total.active_ms.saturating_add(counter.active_ms);
+      total.query_cnt = total.query_cnt.saturating_add(counter.query_cnt);
+      total.txn_commit_cnt = total.txn_commit_cnt.saturating_add(counter.txn_commit_cnt);
+      total.txn_rollback_cnt = total
+        .txn_rollback_cnt
+        .saturating_add(counter.txn_rollback_cnt);
+      total.row_read_cnt = total.row_read_cnt.saturating_add(counter.row_read_cnt);
+      total.row_write_cnt = total.row_write_cnt.saturating_add(counter.row_write_cnt);
+      total.kv_read_byte = total.kv_read_byte.saturating_add(counter.kv_read_byte);
+      total.kv_write_byte = total.kv_write_byte.saturating_add(counter.kv_write_byte);
     }
     total
   }
@@ -285,8 +304,8 @@ impl UsageSnapshot {
     now_ts: i64,
   ) -> u128 {
     self
-      .current_for(session, tenant, db)
-      .carried_byte_sec(now_ts)
+      .current_for(session, tenant, db, now_ts)
+      .storage_byte_sec
   }
 
   /// Storage bytes of one table.
@@ -300,8 +319,14 @@ impl UsageSnapshot {
   }
 
   /// Heap plus index bytes of one database.
-  pub fn database_byte(&self, session: &SessionAuth, tenant: TenantId, db: DatabaseId) -> u64 {
-    let counter = self.current_for(session, tenant, db);
+  pub fn database_byte(
+    &self,
+    session: &SessionAuth,
+    tenant: TenantId,
+    db: DatabaseId,
+    now_ts: i64,
+  ) -> u64 {
+    let counter = self.current_for(session, tenant, db, now_ts);
     counter.storage_byte.saturating_add(counter.index_byte)
   }
 
@@ -562,6 +587,8 @@ pub(crate) fn trigger_deparse_meta(trigger: &TriggerMeta) -> anydb_pg_gen::Trigg
 ///
 /// `table_by_oid` is the `SYS_META_OID` point lookup: it must resolve
 /// `(tenant_id, db_id, oid)` to one object without enumerating the namespace.
+/// Every collection accessor takes `(tenant, database)` so a database-scoped
+/// session never sees a sibling database.
 pub trait MetaSource {
   /// Tenant at `index` in the cluster-wide list; only cluster superusers use it.
   fn tenant_at(&self, _index: usize) -> Option<TenantId> {
@@ -573,6 +600,17 @@ pub trait MetaSource {
   }
   /// Database at `index` in the caller's visible list.
   fn database_at(&self, tenant: TenantId, index: usize) -> Option<DatabaseMeta>;
+  /// Database by identifier.
+  fn database_by_id(&self, tenant: TenantId, db: DatabaseId) -> Option<DatabaseMeta> {
+    let mut index = 0;
+    while let Some(meta) = self.database_at(tenant, index) {
+      if meta.db_id == db {
+        return Some(meta);
+      }
+      index += 1;
+    }
+    None
+  }
   /// Schema at `index` inside `db`.
   fn schema_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<SchemaMeta>;
   /// Schema by identifier.
@@ -584,6 +622,14 @@ pub trait MetaSource {
   ) -> Option<SchemaMeta>;
   /// Table at `index` inside `db`.
   fn table_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<TableSnapshot>;
+  /// Number of tables in one database, without enumerating them.
+  fn table_count(&self, tenant: TenantId, db: DatabaseId) -> u64 {
+    let mut count = 0_u64;
+    while self.table_at(tenant, db, count as usize).is_some() {
+      count = count.saturating_add(1);
+    }
+    count
+  }
   /// Table by PostgreSQL OID; this is the `SYS_META_OID` point lookup.
   fn table_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<TableSnapshot>;
   /// Table by schema and unqualified name.
@@ -627,6 +673,17 @@ pub trait MetaSource {
   }
   /// Role by PostgreSQL OID inside one tenant.
   fn role_by_oid(&self, _tenant: TenantId, _oid: u32) -> Option<RoleMeta> {
+    None
+  }
+  /// Role by catalog role identifier.
+  fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<RoleMeta> {
+    let mut index = 0;
+    while let Some(role) = self.role_at(tenant, index) {
+      if role.role_id == role_id {
+        return Some(role);
+      }
+      index += 1;
+    }
     None
   }
   /// Defining SQL recorded for a view, if the catalog stores it.
@@ -673,42 +730,72 @@ pub trait MetaSource {
   fn trigger_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<TriggerMeta> {
     Vec::new()
   }
-  /// Publications visible in `pg_publication`.
+  /// User-defined triggers of one table, resolved without cloning the whole list.
+  fn trigger_li_for_table(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    table_oid: u32,
+  ) -> Vec<TriggerMeta> {
+    self
+      .trigger_li(tenant, db)
+      .into_iter()
+      .filter(|trigger| trigger.table_oid == table_oid)
+      .collect()
+  }
+  /// Publications visible in `pg_publication` for one database.
   fn publication_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<PublicationMeta> {
     Vec::new()
   }
-  /// Subscriptions visible in `pg_subscription`.
+  /// Subscriptions visible in `pg_subscription` for one database.
   fn subscription_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<SubscriptionMeta> {
     Vec::new()
   }
-  /// Logical replication slots visible in `pg_replication_slots`.
+  /// Logical replication slots visible in `pg_replication_slots` for one database.
   fn replication_slot_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<ReplicationSlotMeta> {
     Vec::new()
   }
-  /// User-defined routines visible in `pg_proc`.
-  fn routine_li(&self) -> Vec<RoutineMeta> {
+  /// User-defined routines visible in `pg_proc` for one database.
+  fn routine_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<RoutineMeta> {
     Vec::new()
   }
-  /// Installed extensions visible in `pg_extension`.
-  fn extension_li(&self) -> Vec<ExtensionMeta> {
+  /// Installed extensions visible in `pg_extension` for one database.
+  fn extension_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<ExtensionMeta> {
     Vec::new()
   }
-  /// Available extensions visible in `pg_available_extensions`.
-  fn available_extension_li(&self) -> Vec<AvailableExtensionMeta> {
+  /// Available extensions visible in `pg_available_extensions` for one database.
+  fn available_extension_li(
+    &self,
+    _tenant: TenantId,
+    _db: DatabaseId,
+  ) -> Vec<AvailableExtensionMeta> {
     Vec::new()
   }
 }
 
 /// `(tenant, database, oid) -> table index`.
 type OidIndex = HashMap<(u64, u64, u32), usize>;
-/// `(tenant, database, schema, relation name) -> table index`.
-type NameIndex = HashMap<(u64, u64, u64, String), usize>;
+/// `hash(relation name) -> (tenant, database, schema, name, table index)` list.
+type NameIndex = HashMap<u64, Vec<(u64, u64, u64, String, usize)>>;
 /// `(tenant, database) -> table indices` in declaration order.
 type TableIndex = HashMap<(u64, u64), Vec<usize>>;
+/// `(tenant, database) -> schema indices` in declaration order.
+type ScopeIndex = HashMap<(u64, u64), Vec<usize>>;
 /// `(tenant, role oid) -> role index`.
 type RoleOidIndex = HashMap<(u64, u32), usize>;
+/// `(tenant, role id) -> role index`.
+type RoleIdIndex = HashMap<(u64, u64), usize>;
 /// `tenant -> role indices` in declaration order.
 type RoleIndex = HashMap<u64, Vec<usize>>;
+/// One `(tenant, database)` pair.
+type ScopeKey = (u64, u64);
+/// `(tenant, database, table OID)`.
+type TriggerTableKey = (u64, u64, u32);
+
+/// Hash of a relation name used by the name index.
+fn name_hash(name: &str) -> u64 {
+  ihash::hash64(name.as_bytes())
+}
 
 /// In-memory [`MetaSource`] used by the executor's offline snapshot and tests.
 #[derive(Debug, Clone, Default)]
@@ -723,47 +810,41 @@ pub struct SnapshotSource {
   oid_index: OidIndex,
   name_index: NameIndex,
   table_index: TableIndex,
+  schema_index: ScopeIndex,
+  view_index: ScopeIndex,
+  sequence_index: ScopeIndex,
+  enum_index: ScopeIndex,
+  db_index: HashMap<u64, usize>,
+  schema_key_set: HashSet<(u64, u64, u64)>,
+  schema_db_map: HashMap<u64, DatabaseId>,
   role_li: Vec<RoleMeta>,
   role_oid_index: RoleOidIndex,
+  role_id_index: RoleIdIndex,
   role_index: RoleIndex,
-  view_def: HashMap<u32, String>,
-  routine_li: Vec<RoutineMeta>,
-  extension_li: Vec<ExtensionMeta>,
-  available_extension_li: Vec<AvailableExtensionMeta>,
-  trigger_li: Vec<TriggerMeta>,
-  publication_li: Vec<PublicationMeta>,
-  subscription_li: Vec<SubscriptionMeta>,
-  replication_slot_li: Vec<ReplicationSlotMeta>,
+  view_def: HashMap<(u64, u32), String>,
+  routine_map: HashMap<ScopeKey, Vec<RoutineMeta>>,
+  extension_map: HashMap<ScopeKey, Vec<ExtensionMeta>>,
+  available_extension_map: HashMap<ScopeKey, Vec<AvailableExtensionMeta>>,
+  trigger_map: HashMap<ScopeKey, Vec<TriggerMeta>>,
+  trigger_table_map: HashMap<TriggerTableKey, Vec<TriggerMeta>>,
+  publication_map: HashMap<ScopeKey, Vec<PublicationMeta>>,
+  subscription_map: HashMap<ScopeKey, Vec<SubscriptionMeta>>,
+  replication_slot_map: HashMap<ScopeKey, Vec<ReplicationSlotMeta>>,
 }
 
 impl SnapshotSource {
   /// Builds a source from one materialized snapshot.
   pub fn from_snapshot(snapshot: &SchemaSnapshot) -> Self {
-    let tenant_id = snapshot.tenant_id();
-    let mut source = Self {
-      tenant_id,
-      db_li: snapshot.db_li().to_vec(),
-      schema_li: snapshot.schema_li().to_vec(),
-      table_li: snapshot.table_li().to_vec(),
-      view_li: snapshot.view_li().to_vec(),
-      sequence_li: snapshot.sequence_li().to_vec(),
-      enum_li: snapshot.enum_li().to_vec(),
-      oid_index: HashMap::new(),
-      name_index: HashMap::new(),
-      table_index: HashMap::new(),
-      role_li: Vec::new(),
-      role_oid_index: HashMap::new(),
-      role_index: HashMap::new(),
-      view_def: HashMap::new(),
-      routine_li: Vec::new(),
-      extension_li: Vec::new(),
-      available_extension_li: Vec::new(),
-      trigger_li: Vec::new(),
-      publication_li: Vec::new(),
-      subscription_li: Vec::new(),
-      replication_slot_li: Vec::new(),
-    };
-    source.rebuild_index();
+    let mut source = Self::new(
+      snapshot.tenant_id(),
+      snapshot.db_li().to_vec(),
+      snapshot.schema_li().to_vec(),
+      snapshot.table_li().to_vec(),
+      snapshot.view_li().to_vec(),
+      snapshot.sequence_li().to_vec(),
+    );
+    source.enum_li = snapshot.enum_li().to_vec();
+    source.rebuild_scope_index();
     source
   }
 
@@ -787,17 +868,26 @@ impl SnapshotSource {
       oid_index: HashMap::new(),
       name_index: HashMap::new(),
       table_index: HashMap::new(),
+      schema_index: HashMap::new(),
+      view_index: HashMap::new(),
+      sequence_index: HashMap::new(),
+      enum_index: HashMap::new(),
+      db_index: HashMap::new(),
+      schema_key_set: HashSet::new(),
+      schema_db_map: HashMap::new(),
       role_li: Vec::new(),
       role_oid_index: HashMap::new(),
+      role_id_index: HashMap::new(),
       role_index: HashMap::new(),
       view_def: HashMap::new(),
-      routine_li: Vec::new(),
-      extension_li: Vec::new(),
-      available_extension_li: Vec::new(),
-      trigger_li: Vec::new(),
-      publication_li: Vec::new(),
-      subscription_li: Vec::new(),
-      replication_slot_li: Vec::new(),
+      routine_map: HashMap::new(),
+      extension_map: HashMap::new(),
+      available_extension_map: HashMap::new(),
+      trigger_map: HashMap::new(),
+      trigger_table_map: HashMap::new(),
+      publication_map: HashMap::new(),
+      subscription_map: HashMap::new(),
+      replication_slot_map: HashMap::new(),
     };
     source.rebuild_index();
     source
@@ -807,54 +897,152 @@ impl SnapshotSource {
   #[must_use]
   pub fn with_enum_li(mut self, enum_li: Vec<EnumTypeMeta>) -> Self {
     self.enum_li = enum_li;
+    self.rebuild_scope_index();
     self
   }
 
   /// Registers one more enum type descriptor.
   pub fn push_enum(&mut self, item: EnumTypeMeta) {
+    let slot = self.enum_li.len();
     self.enum_li.push(item);
+    self.index_scope_item(slot, ScopeCollection::Enum);
   }
 
-  /// Attaches user-defined routine rows for `pg_proc`.
+  /// Attaches user-defined routine rows for `pg_proc` to the first database.
   #[must_use]
-  pub fn with_routine_li(mut self, routine_li: Vec<RoutineMeta>) -> Self {
-    self.routine_li = routine_li;
+  pub fn with_routine_li(self, routine_li: Vec<RoutineMeta>) -> Self {
+    let db_id = self.default_db();
+    self.with_routine_li_for(db_id, routine_li)
+  }
+
+  /// Attaches user-defined routine rows to one database.
+  #[must_use]
+  pub fn with_routine_li_for(mut self, db_id: DatabaseId, routine_li: Vec<RoutineMeta>) -> Self {
+    self
+      .routine_map
+      .insert((self.tenant_id.get(), db_id.get()), routine_li);
     self
   }
 
-  /// Attaches installed extension rows for `pg_extension`.
-  pub fn with_extension_li(mut self, extension_li: Vec<ExtensionMeta>) -> Self {
-    self.extension_li = extension_li;
+  /// Attaches installed extension rows for `pg_extension` to the first database.
+  #[must_use]
+  pub fn with_extension_li(self, extension_li: Vec<ExtensionMeta>) -> Self {
+    let db_id = self.default_db();
+    self.with_extension_li_for(db_id, extension_li)
+  }
+
+  /// Attaches installed extension rows to one database.
+  #[must_use]
+  pub fn with_extension_li_for(
+    mut self,
+    db_id: DatabaseId,
+    extension_li: Vec<ExtensionMeta>,
+  ) -> Self {
+    self
+      .extension_map
+      .insert((self.tenant_id.get(), db_id.get()), extension_li);
     self
   }
 
-  /// Attaches available extension rows for `pg_available_extensions`.
-  pub fn with_available_extension_li(mut self, available_li: Vec<AvailableExtensionMeta>) -> Self {
-    self.available_extension_li = available_li;
+  /// Attaches available extension rows to the first database.
+  #[must_use]
+  pub fn with_available_extension_li(self, available_li: Vec<AvailableExtensionMeta>) -> Self {
+    let db_id = self.default_db();
+    self.with_available_extension_li_for(db_id, available_li)
+  }
+
+  /// Attaches available extension rows to one database.
+  #[must_use]
+  pub fn with_available_extension_li_for(
+    mut self,
+    db_id: DatabaseId,
+    available_li: Vec<AvailableExtensionMeta>,
+  ) -> Self {
+    self
+      .available_extension_map
+      .insert((self.tenant_id.get(), db_id.get()), available_li);
     self
   }
 
-  /// Attaches user-defined trigger rows for `pg_trigger`.
-  pub fn with_trigger_li(mut self, trigger_li: Vec<TriggerMeta>) -> Self {
-    self.trigger_li = trigger_li;
+  /// Attaches user-defined trigger rows for `pg_trigger` to the first database.
+  #[must_use]
+  pub fn with_trigger_li(self, trigger_li: Vec<TriggerMeta>) -> Self {
+    let db_id = self.default_db();
+    self.with_trigger_li_for(db_id, trigger_li)
+  }
+
+  /// Attaches user-defined trigger rows to one database.
+  #[must_use]
+  pub fn with_trigger_li_for(mut self, db_id: DatabaseId, trigger_li: Vec<TriggerMeta>) -> Self {
+    let scope = (self.tenant_id.get(), db_id.get());
+    for trigger in &trigger_li {
+      self
+        .trigger_table_map
+        .entry((scope.0, scope.1, trigger.table_oid))
+        .or_default()
+        .push(trigger.clone());
+    }
+    self.trigger_map.insert(scope, trigger_li);
     self
   }
 
-  /// Attaches publication rows for `pg_publication`.
-  pub fn with_publication_li(mut self, publication_li: Vec<PublicationMeta>) -> Self {
-    self.publication_li = publication_li;
+  /// Attaches publication rows to the first database.
+  #[must_use]
+  pub fn with_publication_li(self, publication_li: Vec<PublicationMeta>) -> Self {
+    let db_id = self.default_db();
+    self.with_publication_li_for(db_id, publication_li)
+  }
+
+  /// Attaches publication rows to one database.
+  #[must_use]
+  pub fn with_publication_li_for(
+    mut self,
+    db_id: DatabaseId,
+    publication_li: Vec<PublicationMeta>,
+  ) -> Self {
+    self
+      .publication_map
+      .insert((self.tenant_id.get(), db_id.get()), publication_li);
     self
   }
 
-  /// Attaches subscription rows for `pg_subscription`.
-  pub fn with_subscription_li(mut self, subscription_li: Vec<SubscriptionMeta>) -> Self {
-    self.subscription_li = subscription_li;
+  /// Attaches subscription rows to the first database.
+  #[must_use]
+  pub fn with_subscription_li(self, subscription_li: Vec<SubscriptionMeta>) -> Self {
+    let db_id = self.default_db();
+    self.with_subscription_li_for(db_id, subscription_li)
+  }
+
+  /// Attaches subscription rows to one database.
+  #[must_use]
+  pub fn with_subscription_li_for(
+    mut self,
+    db_id: DatabaseId,
+    subscription_li: Vec<SubscriptionMeta>,
+  ) -> Self {
+    self
+      .subscription_map
+      .insert((self.tenant_id.get(), db_id.get()), subscription_li);
     self
   }
 
-  /// Attaches logical replication slot rows for `pg_replication_slots`.
-  pub fn with_replication_slot_li(mut self, slot_li: Vec<ReplicationSlotMeta>) -> Self {
-    self.replication_slot_li = slot_li;
+  /// Attaches logical replication slot rows to the first database.
+  #[must_use]
+  pub fn with_replication_slot_li(self, slot_li: Vec<ReplicationSlotMeta>) -> Self {
+    let db_id = self.default_db();
+    self.with_replication_slot_li_for(db_id, slot_li)
+  }
+
+  /// Attaches logical replication slot rows to one database.
+  #[must_use]
+  pub fn with_replication_slot_li_for(
+    mut self,
+    db_id: DatabaseId,
+    slot_li: Vec<ReplicationSlotMeta>,
+  ) -> Self {
+    self
+      .replication_slot_map
+      .insert((self.tenant_id.get(), db_id.get()), slot_li);
     self
   }
 
@@ -865,60 +1053,178 @@ impl SnapshotSource {
     self
   }
 
-  /// Registers one more role and refreshes the role indexes.
+  /// Registers one more role and refreshes the role indexes incrementally.
   pub fn push_role(&mut self, role: RoleMeta) {
+    let slot = self.role_li.len();
     self.role_li.push(role);
-    self.rebuild_role_index();
+    self.index_role(slot);
   }
 
-  /// Registers one more table and refreshes the point indexes.
+  /// Registers one more table and refreshes the point indexes incrementally.
   pub fn push_table(&mut self, table: TableSnapshot) {
+    let slot = self.table_li.len();
     self.table_li.push(table);
-    self.rebuild_index();
+    self.index_table(slot);
   }
 
-  /// Records the defining SQL of one view.
-  pub fn with_view_definition(mut self, view_id: u32, definition: impl Into<String>) -> Self {
-    self.view_def.insert(view_id, definition.into());
+  /// Records the defining SQL of one view in the first database.
+  pub fn with_view_definition(self, view_id: u32, definition: impl Into<String>) -> Self {
+    let db_id = self.default_db();
+    self.with_view_definition_for(db_id, view_id, definition)
+  }
+
+  /// Records the defining SQL of one view in one database.
+  pub fn with_view_definition_for(
+    mut self,
+    db_id: DatabaseId,
+    view_id: u32,
+    definition: impl Into<String>,
+  ) -> Self {
+    self
+      .view_def
+      .insert((db_id.get(), view_id), definition.into());
     self
   }
 
-  /// Rebuilds the `SYS_META_OID`, name and per-database indexes.
+  /// Default database used by the unscoped builders.
+  fn default_db(&self) -> DatabaseId {
+    self
+      .db_li
+      .first()
+      .map_or(DatabaseId::new(0), |meta| meta.db_id)
+  }
+
+  /// Rebuilds every index.
   pub fn rebuild_index(&mut self) {
     self.oid_index.clear();
     self.name_index.clear();
     self.table_index.clear();
-    for (index, table) in self.table_li.iter().enumerate() {
-      let meta = &table.meta;
-      self
-        .oid_index
-        .insert((meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid), index);
-      self.name_index.insert(
-        (
-          meta.tenant_id.get(),
-          meta.db_id.get(),
-          meta.schema_id.get(),
-          meta.name.to_string(),
-        ),
-        index,
-      );
-      self
-        .table_index
-        .entry((meta.tenant_id.get(), meta.db_id.get()))
-        .or_default()
-        .push(index);
+    self.db_index.clear();
+    for (index, database) in self.db_li.iter().enumerate() {
+      self.db_index.insert(database.db_id.get(), index);
     }
+    for index in 0..self.table_li.len() {
+      self.index_table(index);
+    }
+    self.rebuild_scope_index();
+  }
+
+  fn index_table(&mut self, index: usize) {
+    let meta = &self.table_li[index].meta;
+    let scope = (self.tenant_id.get(), meta.db_id.get());
+    self
+      .oid_index
+      .insert((meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid), index);
+    self
+      .name_index
+      .entry(name_hash(meta.name.as_str()))
+      .or_default()
+      .push((
+        meta.tenant_id.get(),
+        meta.db_id.get(),
+        meta.schema_id.get(),
+        meta.name.to_string(),
+        index,
+      ));
+    self.table_index.entry(scope).or_default().push(index);
+  }
+
+  fn rebuild_scope_index(&mut self) {
+    self.schema_index.clear();
+    self.view_index.clear();
+    self.sequence_index.clear();
+    self.enum_index.clear();
+    self.schema_key_set.clear();
+    self.schema_db_map.clear();
+    for index in 0..self.schema_li.len() {
+      self.index_scope_item(index, ScopeCollection::Schema);
+    }
+    for index in 0..self.view_li.len() {
+      self.index_scope_item(index, ScopeCollection::View);
+    }
+    for index in 0..self.sequence_li.len() {
+      self.index_scope_item(index, ScopeCollection::Sequence);
+    }
+    for index in 0..self.enum_li.len() {
+      self.index_scope_item(index, ScopeCollection::Enum);
+    }
+  }
+
+  fn index_scope_item(&mut self, index: usize, collection: ScopeCollection) {
+    match collection {
+      ScopeCollection::Schema => {
+        let Some(schema) = self.schema_li.get(index) else {
+          return;
+        };
+        let key = (self.tenant_id.get(), schema.db_id.get());
+        self.schema_index.entry(key).or_default().push(index);
+        self.schema_key_set.insert((
+          self.tenant_id.get(),
+          schema.db_id.get(),
+          schema.schema_id.get(),
+        ));
+        self
+          .schema_db_map
+          .insert(schema.schema_id.get(), schema.db_id);
+      }
+      ScopeCollection::View => {
+        if let Some(view) = self.view_li.get(index)
+          && let Some(db_id) = self.db_for_schema(view.schema_id)
+        {
+          self
+            .view_index
+            .entry((self.tenant_id.get(), db_id.get()))
+            .or_default()
+            .push(index);
+        }
+      }
+      ScopeCollection::Sequence => {
+        if let Some(sequence) = self.sequence_li.get(index)
+          && let Some(db_id) = self.db_for_schema(sequence.schema_id)
+        {
+          self
+            .sequence_index
+            .entry((self.tenant_id.get(), db_id.get()))
+            .or_default()
+            .push(index);
+        }
+      }
+      ScopeCollection::Enum => {
+        if let Some(item) = self.enum_li.get(index)
+          && let Some(db_id) = self.db_for_schema(item.schema_id)
+        {
+          self
+            .enum_index
+            .entry((self.tenant_id.get(), db_id.get()))
+            .or_default()
+            .push(index);
+        }
+      }
+    }
+  }
+
+  fn db_for_schema(&self, schema_id: SchemaId) -> Option<DatabaseId> {
+    self.schema_db_map.get(&schema_id.get()).copied()
   }
 
   /// Rebuilds the role OID, name and per-tenant indexes.
   pub fn rebuild_role_index(&mut self) {
     self.role_oid_index.clear();
+    self.role_id_index.clear();
     self.role_index.clear();
-    for (index, role) in self.role_li.iter().enumerate() {
-      let tenant = role.tenant_id.get();
-      self.role_oid_index.insert((tenant, role.pg_oid), index);
-      self.role_index.entry(tenant).or_default().push(index);
+    for index in 0..self.role_li.len() {
+      self.index_role(index);
     }
+  }
+
+  fn index_role(&mut self, index: usize) {
+    let role = &self.role_li[index];
+    let tenant = role.tenant_id.get();
+    self.role_oid_index.insert((tenant, role.pg_oid), index);
+    self
+      .role_id_index
+      .insert((tenant, role.role_id.get()), index);
+    self.role_index.entry(tenant).or_default().push(index);
   }
 
   /// Tenant this source models.
@@ -930,13 +1236,14 @@ impl SnapshotSource {
   pub fn table_count(&self) -> usize {
     self.table_li.len()
   }
+}
 
-  fn schema_in_db(&self, db: DatabaseId, schema_id: SchemaId) -> bool {
-    self
-      .schema_li
-      .iter()
-      .any(|schema| schema.db_id == db && schema.schema_id == schema_id)
-  }
+#[derive(Clone, Copy)]
+enum ScopeCollection {
+  Schema,
+  View,
+  Sequence,
+  Enum,
 }
 
 impl MetaSource for SnapshotSource {
@@ -951,13 +1258,21 @@ impl MetaSource for SnapshotSource {
     self.db_li.get(index).cloned()
   }
 
+  fn database_by_id(&self, tenant: TenantId, db: DatabaseId) -> Option<DatabaseMeta> {
+    let _ = tenant;
+    let index = self.db_index.get(&db.get()).copied()?;
+    self.db_li.get(index).cloned()
+  }
+
   fn schema_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<SchemaMeta> {
-    self
-      .schema_li
-      .iter()
-      .filter(|schema| tenant == self.tenant_id && schema.db_id == db)
-      .nth(index)
-      .cloned()
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot = *self
+      .schema_index
+      .get(&(tenant.get(), db.get()))?
+      .get(index)?;
+    self.schema_li.get(slot).cloned()
   }
 
   fn schema_by_id(
@@ -966,12 +1281,14 @@ impl MetaSource for SnapshotSource {
     db: DatabaseId,
     schema_id: SchemaId,
   ) -> Option<SchemaMeta> {
-    self
-      .schema_li
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot_li = self.schema_index.get(&(tenant.get(), db.get()))?;
+    slot_li
       .iter()
-      .find(|schema| {
-        tenant == self.tenant_id && schema.db_id == db && schema.schema_id == schema_id
-      })
+      .map(|slot| &self.schema_li[*slot])
+      .find(|schema| schema.schema_id == schema_id)
       .cloned()
   }
 
@@ -986,6 +1303,16 @@ impl MetaSource for SnapshotSource {
     self.table_li.get(slot).cloned()
   }
 
+  fn table_count(&self, tenant: TenantId, db: DatabaseId) -> u64 {
+    if tenant != self.tenant_id {
+      return 0;
+    }
+    self
+      .table_index
+      .get(&(tenant.get(), db.get()))
+      .map_or(0, |table_li| table_li.len() as u64)
+  }
+
   fn table_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<TableSnapshot> {
     let index = self.oid_index.get(&(tenant.get(), db.get(), oid))?;
     self.table_li.get(*index).cloned()
@@ -998,35 +1325,43 @@ impl MetaSource for SnapshotSource {
     schema_id: SchemaId,
     name: &str,
   ) -> Option<TableSnapshot> {
-    let key = (tenant.get(), db.get(), schema_id.get(), String::from(name));
-    let index = self.name_index.get(&key)?;
-    self.table_li.get(*index).cloned()
+    let item_li = self.name_index.get(&name_hash(name))?;
+    let slot = item_li
+      .iter()
+      .find(|(tenant_id, db_id, schema, table_name, _)| {
+        *tenant_id == tenant.get()
+          && *db_id == db.get()
+          && *schema == schema_id.get()
+          && table_name == name
+      })
+      .map(|(_, _, _, _, slot)| *slot)?;
+    self.table_li.get(slot).cloned()
   }
 
-  fn view_definition(&self, _tenant: TenantId, _db: DatabaseId, view_id: u32) -> Option<String> {
-    self.view_def.get(&view_id).cloned()
+  fn view_definition(&self, tenant: TenantId, db: DatabaseId, view_id: u32) -> Option<String> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    self.view_def.get(&(db.get(), view_id)).cloned()
   }
 
   fn view_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<ViewMeta> {
     if tenant != self.tenant_id {
       return None;
     }
-    self
-      .view_li
-      .iter()
-      .filter(|view| self.schema_in_db(db, view.schema_id))
-      .nth(index)
-      .cloned()
+    let slot = *self.view_index.get(&(tenant.get(), db.get()))?.get(index)?;
+    self.view_li.get(slot).cloned()
   }
 
   fn view_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<ViewMeta> {
     if tenant != self.tenant_id {
       return None;
     }
-    self
-      .view_li
+    let slot_li = self.view_index.get(&(tenant.get(), db.get()))?;
+    slot_li
       .iter()
-      .find(|view| view.view_id == oid && self.schema_in_db(db, view.schema_id))
+      .map(|slot| &self.view_li[*slot])
+      .find(|view| view.view_id == oid)
       .cloned()
   }
 
@@ -1034,36 +1369,30 @@ impl MetaSource for SnapshotSource {
     if tenant != self.tenant_id {
       return None;
     }
-    self
-      .sequence_li
-      .iter()
-      .filter(|sequence| self.schema_in_db(db, sequence.schema_id))
-      .nth(index)
-      .cloned()
+    let slot = *self
+      .sequence_index
+      .get(&(tenant.get(), db.get()))?
+      .get(index)?;
+    self.sequence_li.get(slot).cloned()
   }
 
   fn enum_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<EnumTypeMeta> {
     if tenant != self.tenant_id {
       return None;
     }
-    self
-      .enum_li
-      .iter()
-      .filter(|item| self.schema_in_db(db, item.schema_id))
-      .nth(index)
-      .cloned()
+    let slot = *self.enum_index.get(&(tenant.get(), db.get()))?.get(index)?;
+    self.enum_li.get(slot).cloned()
   }
 
   fn enum_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<EnumTypeMeta> {
     if tenant != self.tenant_id {
       return None;
     }
-    self
-      .enum_li
+    let slot_li = self.enum_index.get(&(tenant.get(), db.get()))?;
+    slot_li
       .iter()
-      .find(|item| {
-        (item.pg_oid == oid || item.array_oid == oid) && self.schema_in_db(db, item.schema_id)
-      })
+      .map(|slot| &self.enum_li[*slot])
+      .find(|item| item.pg_oid == oid || item.array_oid == oid)
       .cloned()
   }
 
@@ -1077,14 +1406,11 @@ impl MetaSource for SnapshotSource {
     if tenant != self.tenant_id {
       return None;
     }
-    self
-      .enum_li
+    let slot_li = self.enum_index.get(&(tenant.get(), db.get()))?;
+    slot_li
       .iter()
-      .find(|item| {
-        item.schema_id == schema_id
-          && item.name.as_str() == name
-          && self.schema_in_db(db, schema_id)
-      })
+      .map(|slot| &self.enum_li[*slot])
+      .find(|item| item.schema_id == schema_id && item.name.as_str() == name)
       .cloned()
   }
 
@@ -1098,79 +1424,128 @@ impl MetaSource for SnapshotSource {
     self.role_li.get(*slot).cloned()
   }
 
+  fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<RoleMeta> {
+    let slot = self.role_id_index.get(&(tenant.get(), role_id.get()))?;
+    self.role_li.get(*slot).cloned()
+  }
+
   fn trigger_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<TriggerMeta> {
-    if tenant != self.tenant_id {
-      return Vec::new();
-    }
     self
-      .trigger_li
-      .iter()
-      .filter(|trigger| self.table_by_oid(tenant, db, trigger.table_oid).is_some())
+      .trigger_map
+      .get(&(tenant.get(), db.get()))
       .cloned()
-      .collect()
+      .unwrap_or_default()
+  }
+
+  fn trigger_li_for_table(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    table_oid: u32,
+  ) -> Vec<TriggerMeta> {
+    self
+      .trigger_table_map
+      .get(&(tenant.get(), db.get(), table_oid))
+      .cloned()
+      .unwrap_or_default()
   }
 
   fn trigger_by_oid(
     &self,
     tenant: TenantId,
-    _db: DatabaseId,
+    db: DatabaseId,
     oid: u32,
   ) -> Option<anydb_pg_gen::TriggerMeta> {
-    if tenant != self.tenant_id {
-      return None;
-    }
     self
-      .trigger_li
+      .trigger_map
+      .get(&(tenant.get(), db.get()))?
       .iter()
       .find(|trigger| trigger.oid == oid)
       .map(trigger_deparse_meta)
   }
 
-  fn publication_li(&self, tenant: TenantId, _db: DatabaseId) -> Vec<PublicationMeta> {
-    if tenant != self.tenant_id {
-      return Vec::new();
-    }
-    self.publication_li.clone()
+  fn publication_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<PublicationMeta> {
+    self
+      .publication_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
   }
 
-  fn subscription_li(&self, tenant: TenantId, _db: DatabaseId) -> Vec<SubscriptionMeta> {
-    if tenant != self.tenant_id {
-      return Vec::new();
-    }
-    self.subscription_li.clone()
+  fn subscription_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<SubscriptionMeta> {
+    self
+      .subscription_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
   }
 
-  fn replication_slot_li(&self, tenant: TenantId, _db: DatabaseId) -> Vec<ReplicationSlotMeta> {
-    if tenant != self.tenant_id {
-      return Vec::new();
-    }
-    self.replication_slot_li.clone()
+  fn replication_slot_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ReplicationSlotMeta> {
+    self
+      .replication_slot_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
   }
 
-  fn routine_li(&self) -> Vec<RoutineMeta> {
-    self.routine_li.clone()
+  fn routine_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<RoutineMeta> {
+    self
+      .routine_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
   }
 
-  fn extension_li(&self) -> Vec<ExtensionMeta> {
-    self.extension_li.clone()
+  fn extension_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ExtensionMeta> {
+    self
+      .extension_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
   }
 
-  fn available_extension_li(&self) -> Vec<AvailableExtensionMeta> {
-    self.available_extension_li.clone()
+  fn available_extension_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+  ) -> Vec<AvailableExtensionMeta> {
+    self
+      .available_extension_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
   }
 }
 
 /// PostgreSQL `pg_namespace.oid` of one schema identifier.
+///
+/// Sharded 64-bit identifiers that do not fit the linear window fall back to a
+/// stable high-range allocation; the inverse only accepts the linear window so
+/// an unrelated low OID never aliases `pg_catalog`.
 pub const fn schema_pg_oid(schema_id: SchemaId) -> u32 {
   match schema_id.get() {
     0 => 11,
     1 => 2_200,
     u64::MAX => 13_207,
-    other => 16_384 + (other as u32 % 1_000_000),
+    other => {
+      let offset = other.saturating_sub(2);
+      if offset <= (u32::MAX - 16_384) as u64 {
+        16_384 + offset as u32
+      } else {
+        16_384 + (fnv_u64(other) & 0x7FFF_FFFF) as u32
+      }
+    }
   }
 }
 
-/// PostgreSQL `pg_class` OID of one table descriptor.
-pub const fn table_pg_oid(meta: &TableMeta) -> u32 {
-  meta.pg_oid
+const fn fnv_u64(raw: u64) -> u64 {
+  let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+  let byte_li = raw.to_le_bytes();
+  let mut index = 0;
+  while index < byte_li.len() {
+    hash ^= byte_li[index] as u64;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    index += 1;
+  }
+  hash
 }
