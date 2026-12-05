@@ -7,34 +7,29 @@ use anydb_engine_spi::RawConn;
 use anydb_net::{
   CancelReq, IoStream, ListenerCfg, NetConn, NetListener, Shutdown, TlsAcceptorSlot, TlsMode,
 };
+use anydb_pg_proto::{
+  CANCEL_REQUEST_CODE, GSSENC_REQUEST_CODE, MAX_STARTUP_PACKET_LEN, PROTOCOL_VERSION_3,
+  SSL_REQUEST_CODE,
+};
 use hio::{
-  Either, JoinHandle,
+  Either,
   buf::{AsyncReadRent, AsyncWriteRent, BufPool, ReadRentExt, WriteRentExt},
-  net::{NetCore, ToSockAddr, current_net_core},
-  select, spawn_local,
+  net::{AsDriverSock, NetCore, NetExtDriver, ToSockAddr, current_net_core},
+  select,
   tcp::TcpStream,
   time::timeout,
   uds::UnixStream,
 };
-use hio_trait::{AsDriverSock, NetExtDriver};
 
 use crate::{
   Frame, PgStream, StartupPacket, StreamCfg,
   cfg::{MIN_STARTUP_LEN, NetCfg, STARTUP_HEAD_LEN},
   error::{Error, Result},
   proto::{
-    CANCEL_PID_LEN, CANCEL_REQUEST_CODE, GSSENC_REQUEST_CODE, MAX_CANCEL_LEN, MAX_NEGOTIATION_STEP,
-    MIN_CANCEL_LEN, NEGOTIATION_LEN, SSL_REQUEST_CODE, STARTUP_CODE, TLS_ACCEPT,
-    TLS_HANDSHAKE_BYTE, TLS_REJECT, split_head,
+    CANCEL_PID_LEN, MAX_CANCEL_LEN, MAX_NEGOTIATION_STEP, MIN_CANCEL_LEN, NEGOTIATION_LEN,
+    TLS_ACCEPT, TLS_HANDSHAKE_BYTE, TLS_REJECT, split_head,
   },
 };
-
-/// Accepted connections between two finished-task sweeps.
-///
-/// Sweeping on every accept would scan every live session; sweeping every
-/// `PRUNE_EVERY` accepts keeps the finished handles bounded without turning the
-/// accept loop into a linear pass.
-const PRUNE_EVERY: usize = 64;
 
 /// First packet the peer sent after negotiation.
 pub enum Incoming {
@@ -89,13 +84,11 @@ impl Conn {
 
   /// Reads the next typed frame.
   ///
-  /// A plain TCP connection primes the read with one managed receive.
-  ///
   /// # Errors
   ///
   /// Forwards the framing and transport failures of the channel.
   pub async fn read_frame(&mut self) -> Result<Option<Frame<'_>>> {
-    self.stream.read_frame_managed().await
+    self.stream.read_frame().await
   }
 
   /// Completes reading one typed frame after [`Self::wait_readable`] succeeded.
@@ -104,7 +97,7 @@ impl Conn {
   ///
   /// Forwards the framing and transport failures of the channel.
   pub async fn read_frame_ready(&mut self) -> Result<Option<Frame<'_>>> {
-    self.stream.read_frame_ready_managed().await
+    self.stream.read_frame_ready().await
   }
 
   /// Dehydrates this idle connection into its transport and TLS state.
@@ -117,8 +110,8 @@ impl Conn {
   }
 
   /// Rebuilds a connection from a dehydrated channel.
-  pub fn from_idle(peer: Option<SocketAddr>, parts: crate::IdleState) -> Self {
-    Self::from_idle_prefixed(peer, parts, &[])
+  pub fn from_idle(peer: Option<SocketAddr>, idle: crate::IdleState) -> Self {
+    Self::from_idle_prefixed(peer, idle, &[])
   }
 
   /// Rebuilds a connection from a dehydrated channel and treats `prefix` as
@@ -126,12 +119,12 @@ impl Conn {
   /// before the next transport read.
   pub fn from_idle_prefixed(
     peer: Option<SocketAddr>,
-    parts: crate::IdleState,
+    idle: crate::IdleState,
     prefix: &[u8],
   ) -> Self {
     Self {
       peer,
-      stream: PgStream::from_idle_prefixed(parts, prefix),
+      stream: PgStream::from_idle_prefixed(idle, prefix),
       scratch: Vec::new(),
       sni: None,
     }
@@ -297,68 +290,6 @@ impl Listener {
     Ok(())
   }
 
-  /// Accepts connections and spawns one local task per session.
-  ///
-  /// Startup negotiation and the handler both run in the spawned task, so a
-  /// slow handshake never delays the accept loop. On shutdown, and also on an
-  /// accept failure, the loop stops accepting and awaits every in-flight
-  /// session before returning, which is the ordered drain the server layer
-  /// needs before it closes shared resources.
-  ///
-  /// # Errors
-  ///
-  /// Returns the accept failure after the drain. Session failures stay with
-  /// their task.
-  pub async fn serve_concurrent<F>(self, stop: Shutdown, handler: F) -> Result<()>
-  where
-    F: AsyncFn(Conn) -> Result<()> + 'static,
-  {
-    let handler = Rc::new(handler);
-    let mut task_li: Vec<JoinHandle<Result<()>>> = Vec::new();
-    let mut accepted = 0usize;
-    loop {
-      if stop.hit() {
-        break;
-      }
-      match select(self.inner.accept_raw(), stop.wait()).await {
-        Either::Right(()) => break,
-        Either::Left(Ok(raw)) => {
-          if stop.hit() {
-            break;
-          }
-          let ctx = self.ctx();
-          let cancel = self.cfg.cancel.clone();
-          let task = Rc::clone(&handler);
-          task_li.push(spawn_local(async move {
-            match handshake(raw, ctx).await? {
-              Incoming::Cancel(req) => {
-                if let Some(hub) = cancel {
-                  hub.route(&req);
-                }
-                Ok(())
-              }
-              Incoming::Conn(conn) => (*task)(*conn).await,
-            }
-          }));
-          accepted = accepted.wrapping_add(1);
-          if accepted.is_multiple_of(PRUNE_EVERY) {
-            task_li.retain(|task| !task.is_finished());
-          }
-        }
-        Either::Left(Err(err)) => {
-          for task in task_li {
-            let _ = task.await;
-          }
-          return Err(err.into());
-        }
-      }
-    }
-    for task in task_li {
-      let _ = task.await;
-    }
-    Ok(())
-  }
-
   /// Closes the listener and awaits the driver completion.
   ///
   /// # Errors
@@ -373,7 +304,7 @@ impl Listener {
   /// A generic driver takes ownership of the handle while the protocol
   /// implementation keeps the tuning for startup negotiation.
   #[must_use]
-  pub fn into_parts(self) -> (NetListener, NetCfg) {
+  pub fn into_raw(self) -> (NetListener, NetCfg) {
     (self.inner, self.cfg)
   }
 
@@ -455,6 +386,10 @@ async fn negotiate_tcp(
     .sock_recv_peek(stream.driver_sock(), vec![0u8; 1])
     .await;
   res?;
+  if peek.is_empty() {
+    // The peer closed before sending any byte.
+    return Err(Error::UnexpectedEof);
+  }
   if peek.first() == Some(&TLS_HANDSHAKE_BYTE) {
     let Some(slot) = ctx.tls.as_ref().filter(|_| ctx.mode != TlsMode::Disabled) else {
       return Err(Error::TlsUnavailable);
@@ -484,7 +419,8 @@ async fn negotiate_tcp(
         if ctx.mode == TlsMode::Require && code != CANCEL_REQUEST_CODE {
           return Err(Error::TlsRequired);
         }
-        let kind = classify(&mut stream, head).await?;
+        let max_startup = ctx.stream.max_frame.min(MAX_STARTUP_PACKET_LEN);
+        let kind = classify(&mut stream, head, max_startup).await?;
         return Ok(build(
           IoStream::Tcp(stream),
           head,
@@ -514,7 +450,8 @@ async fn upgrade_and_read(
     .upgrade_tls(slot)
     .await?;
   let head = read_head(&mut conn.io).await?;
-  let kind = classify(&mut conn.io, head).await?;
+  let max_startup = ctx.stream.max_frame.min(MAX_STARTUP_PACKET_LEN);
+  let kind = classify(&mut conn.io, head, max_startup).await?;
   let sni = conn.take_sni();
   Ok(build(conn.io, head, kind, Some(peer), sni, ctx))
 }
@@ -537,7 +474,8 @@ async fn negotiate_uds(mut stream: UnixStream, ctx: &AcceptCtx) -> Result<Incomi
       head = read_head(&mut stream).await?;
       continue;
     }
-    let kind = classify(&mut stream, head).await?;
+    let max_startup = ctx.stream.max_frame.min(MAX_STARTUP_PACKET_LEN);
+    let kind = classify(&mut stream, head, max_startup).await?;
     return Ok(build(IoStream::Uds(stream), head, kind, None, None, ctx));
   }
 }
@@ -574,15 +512,19 @@ enum StartupKind {
 async fn classify<S: AsyncReadRent>(
   io: &mut S,
   head: [u8; STARTUP_HEAD_LEN],
+  max_startup: usize,
 ) -> Result<StartupKind> {
   let (len, code) = split_head(head);
   if len < MIN_STARTUP_LEN {
     return Err(Error::StartupTooShort(len as usize));
   }
+  if len as usize > max_startup {
+    return Err(Error::FrameTooLarge(len as usize, max_startup));
+  }
   match code {
     // Any minor version of major 3 is a startup message; the server clamps a
     // newer minor and answers with `NegotiateProtocolVersion`.
-    code if code >> 16 == STARTUP_CODE >> 16 => Ok(StartupKind::Startup),
+    code if code >> 16 == PROTOCOL_VERSION_3 as u32 >> 16 => Ok(StartupKind::Startup),
     CANCEL_REQUEST_CODE => {
       // A truncated or oversized cancel packet would otherwise block until the
       // startup deadline or force an unbounded allocation.

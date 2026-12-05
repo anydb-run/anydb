@@ -21,7 +21,8 @@ use anydb::{
 };
 use anydb_base::UsageSlice;
 use anydb_catalog::CatalogInvalidation;
-use anydb_pg_net::{CancelHub, Listener, NetCfg, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
+use anydb_net::{CancelHub, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
+use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::{CancelCfg, Server, ServerCfg, ServerStat, SessionOpenSpi};

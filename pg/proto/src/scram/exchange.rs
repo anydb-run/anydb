@@ -14,12 +14,23 @@ struct SentFirst {
   combined_nonce: String,
 }
 
+/// Closed server handshake state.
+#[derive(Debug)]
+enum ServerState {
+  /// Waiting for `client-first-message`.
+  Init,
+  /// `server-first-message` sent, waiting for `client-final-message`.
+  Sent(SentFirst),
+  /// Handshake finished; no further steps are accepted.
+  Done,
+}
+
 /// Server side of one SCRAM-SHA-256 handshake.
 #[derive(Debug)]
 pub struct ServerExchange<'a> {
   secret: &'a ServerSecret,
   server_nonce: String,
-  state: Option<SentFirst>,
+  state: ServerState,
 }
 
 impl<'a> ServerExchange<'a> {
@@ -29,7 +40,7 @@ impl<'a> ServerExchange<'a> {
     Self {
       secret,
       server_nonce: base64_encode(server_nonce),
-      state: None,
+      state: ServerState::Init,
     }
   }
 
@@ -41,7 +52,7 @@ impl<'a> ServerExchange<'a> {
     Ok(Self {
       secret,
       server_nonce: server_nonce.to_owned(),
-      state: None,
+      state: ServerState::Init,
     })
   }
 
@@ -52,6 +63,9 @@ impl<'a> ServerExchange<'a> {
 
   /// Consumes `client-first-message` and returns `server-first-message`.
   pub fn client_first(&mut self, input: &str) -> ScramResult<String> {
+    if !matches!(self.state, ServerState::Init) {
+      return Err(ScramError::BadState);
+    }
     let client_first = ClientFirstMessage::parse(input)?;
     let (server_first, combined_nonce) = build_server_first(
       client_first.nonce,
@@ -61,7 +75,7 @@ impl<'a> ServerExchange<'a> {
     );
     let channel_binding = client_first.channel_binding();
     let client_first_bare = client_first.bare.to_owned();
-    self.state = Some(SentFirst {
+    self.state = ServerState::Sent(SentFirst {
       channel_binding,
       client_first_bare,
       server_first: server_first.clone(),
@@ -71,8 +85,13 @@ impl<'a> ServerExchange<'a> {
   }
 
   /// Verifies `client-final-message` and returns `server-final-message`.
-  pub fn client_final(&self, input: &str) -> ScramResult<String> {
-    let state = self.state.as_ref().ok_or(ScramError::BadState)?;
+  ///
+  /// Consumes the handshake state, so a repeated call is rejected instead of
+  /// probing the same nonce again.
+  pub fn client_final(&mut self, input: &str) -> ScramResult<String> {
+    let ServerState::Sent(state) = &self.state else {
+      return Err(ScramError::BadState);
+    };
     let client_final = ClientFinalMessage::parse(input)?;
 
     if client_final.channel_binding != state.channel_binding {
@@ -82,19 +101,15 @@ impl<'a> ServerExchange<'a> {
       return Err(ScramError::NonceMismatch);
     }
 
-    let mut auth_message = Vec::with_capacity(
-      state.client_first_bare.len()
-        + state.server_first.len()
-        + client_final.without_proof.len()
-        + 2,
-    );
-    auth_message.extend_from_slice(state.client_first_bare.as_bytes());
-    auth_message.push(b',');
-    auth_message.extend_from_slice(state.server_first.as_bytes());
-    auth_message.push(b',');
-    auth_message.extend_from_slice(client_final.without_proof.as_bytes());
-
-    let signature = self.secret.finish(&auth_message, &client_final.proof)?;
+    let auth_part_li: [&[u8]; 5] = [
+      state.client_first_bare.as_bytes(),
+      b",",
+      state.server_first.as_bytes(),
+      b",",
+      client_final.without_proof.as_bytes(),
+    ];
+    let signature = self.secret.finish(&auth_part_li, &client_final.proof)?;
+    self.state = ServerState::Done;
     let mut out = String::from("v=");
     base64_encode_into(&signature, &mut out);
     Ok(out)

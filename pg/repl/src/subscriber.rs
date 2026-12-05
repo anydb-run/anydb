@@ -510,13 +510,15 @@ impl InboundState {
         self.relation_map.insert(rel_id, relation.clone());
         sink.relation(&relation).await?;
       }
-      PgOutputMsg::Insert { rel_id, tuple } => {
+      PgOutputMsg::Insert { rel_id, tuple, .. } => {
         let relation = self.require_relation(rel_id)?;
         check_width(relation, &tuple)?;
         let row = row_from_tuple(&tuple)?;
         sink.insert(relation, &row).await?;
       }
-      PgOutputMsg::Update { rel_id, old, tuple } => {
+      PgOutputMsg::Update {
+        rel_id, old, tuple, ..
+      } => {
         let relation = self.require_relation(rel_id)?;
         check_width(relation, &tuple)?;
         let old_row = old.as_ref().map(old_row).transpose()?;
@@ -529,7 +531,7 @@ impl InboundState {
         let row = self.merge_toast(relation, &tuple, &key, sink).await?;
         sink.update(relation, old_row.as_ref(), &row).await?;
       }
-      PgOutputMsg::Delete { rel_id, old } => {
+      PgOutputMsg::Delete { rel_id, old, .. } => {
         let relation = self.require_relation(rel_id)?;
         let full = old_row(&old)?;
         let key = key_row_from_row(relation, &full)?;

@@ -4,9 +4,10 @@ mod support;
 
 use std::{net::Ipv4Addr, sync::Arc};
 
-use anydb_pg_net::{Listener, NetCfg, Shutdown, TlsAcceptorSlot, TlsSource};
+use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
+use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::FeMessage;
-use anydb_pg_server::{Server, ServerCfg, TlsMode};
+use anydb_pg_server::{Server, ServerCfg};
 use hio::{net::current_net_core, tcp::TcpStream};
 use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};

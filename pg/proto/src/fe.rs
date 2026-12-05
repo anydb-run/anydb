@@ -4,7 +4,7 @@ use anydb_base::Oid;
 use smallvec::SmallVec;
 
 use crate::{
-  buf::{Reader, check_param_count, nullable_len, tagged_len, write},
+  buf::{Reader, check_param_count, nullable_len, tagged_len, tagged_need, write},
   error::{ProtoError, Result},
   limit::MAX_FRAME_LEN,
   oid::FormatCode,
@@ -272,17 +272,22 @@ impl<'a> FeMessage<'a> {
     auth: AuthKind,
     max_frame_len: usize,
   ) -> Result<Self> {
-    let Some(total) = tagged_len(frame, max_frame_len)? else {
+    let Some(total) = tagged_need(frame, max_frame_len)? else {
       return Err(ProtoError::Eof {
         need: 5,
         got: frame.len(),
       });
     };
+    if frame.len() < total {
+      return Err(ProtoError::Eof {
+        need: total,
+        got: frame.len(),
+      });
+    }
     if total != frame.len() {
       return Err(ProtoError::Trailing(frame.len() - total));
     }
-    let tag = frame[0];
-    Self::decode(tag, &frame[5..], auth)
+    Self::parse_body(frame[0], &frame[5..], auth)
   }
 
   /// Decodes one complete frame from an already split tag byte and body slice.
@@ -341,7 +346,19 @@ impl<'a> FeMessage<'a> {
   }
 
   /// Appends the encoded frame to `out`.
+  ///
+  /// On failure the buffer is truncated back to its starting length, so a
+  /// partially written frame never reaches the caller's write queue.
   pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+    let start = out.len();
+    let res = self.encode_inner(out);
+    if res.is_err() {
+      out.truncate(start);
+    }
+    res
+  }
+
+  fn encode_inner(&self, out: &mut Vec<u8>) -> Result<()> {
     match self {
       Self::Query { query } => encode_cstr_message(out, b'Q', query),
       Self::Parse(message) => message.encode(out),
@@ -378,7 +395,7 @@ impl<'a> ParseMessage<'a> {
   fn decode(r: &mut Reader<'a>) -> Result<Self> {
     let statement = r.cstr()?;
     let query = r.cstr()?;
-    let count = check_param_count(r.i16()?, "parameter count")?;
+    let count = check_param_count(r.u16()?, "parameter count")?;
     // Each OID needs four bytes, so cap the reservation by the body remainder.
     let mut param_oid_li = SmallVec::with_capacity(count.min(r.remaining() / 4));
     for _ in 0..count {
@@ -396,7 +413,7 @@ impl<'a> ParseMessage<'a> {
     let pos = write::begin(out, Some(b'P'));
     write::cstr(out, self.statement)?;
     write::cstr(out, self.query)?;
-    write::i16(out, write::count_i16(self.param_oid_li.len())?);
+    write::u16(out, write::count_u16(self.param_oid_li.len())?);
     for oid in &self.param_oid_li {
       write::u32(out, oid.get());
     }
@@ -409,7 +426,7 @@ impl<'a> BindMessage<'a> {
     let portal = r.cstr()?;
     let statement = r.cstr()?;
     let param_format_li = decode_format_li(r)?;
-    let count = check_param_count(r.i16()?, "parameter count")?;
+    let count = check_param_count(r.u16()?, "parameter count")?;
     // Each value starts with a four byte length field.
     let mut param_li = SmallVec::with_capacity(count.min(r.remaining() / 4));
     for _ in 0..count {
@@ -435,7 +452,7 @@ impl<'a> BindMessage<'a> {
     write::cstr(out, self.portal)?;
     write::cstr(out, self.statement)?;
     encode_format_li(out, &self.param_format_li)?;
-    write::i16(out, write::count_i16(self.param_li.len())?);
+    write::u16(out, write::count_u16(self.param_li.len())?);
     for value in &self.param_li {
       match value {
         Some(raw) => {
@@ -539,7 +556,7 @@ impl<'a> SaslInitialResponse<'a> {
 }
 
 fn decode_format_li<'a>(r: &mut Reader<'a>) -> Result<SmallVec<[FormatCode; FORMAT_INLINE]>> {
-  let count = check_param_count(r.i16()?, "format count")?;
+  let count = check_param_count(r.u16()?, "format count")?;
   let mut format_li = SmallVec::with_capacity(count.min(r.remaining() / 2));
   for _ in 0..count {
     let code = r.i16()?;
@@ -549,7 +566,7 @@ fn decode_format_li<'a>(r: &mut Reader<'a>) -> Result<SmallVec<[FormatCode; FORM
 }
 
 fn encode_format_li(out: &mut Vec<u8>, format_li: &[FormatCode]) -> Result<()> {
-  write::i16(out, write::count_i16(format_li.len())?);
+  write::u16(out, write::count_u16(format_li.len())?);
   for format in format_li {
     write::i16(out, format.as_i16());
   }

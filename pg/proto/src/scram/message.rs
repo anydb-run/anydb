@@ -1,13 +1,12 @@
 //! SCRAM message grammar.
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use itoa::Buffer;
 
-use super::{
-  ScramError, ScramResult, base64_decode, base64_decode_array, base64_encode, valid_nonce,
-};
+use super::{ScramError, ScramResult, base64_decode_array, base64_encode, valid_nonce};
 
 /// Validates but ignores SASL extensions of the form `k=value`.
-fn validate_extension<'a>(part_iter: impl Iterator<Item = &'a str>) -> ScramResult<()> {
+pub(crate) fn validate_extension<'a>(part_iter: impl Iterator<Item = &'a str>) -> ScramResult<()> {
   for part in part_iter {
     // `m=` marks a mandatory extension this implementation does not support.
     if part.starts_with("m=") {
@@ -92,54 +91,65 @@ pub struct ServerFirstMessage<'a> {
 
 impl<'a> ServerFirstMessage<'a> {
   /// Parses a `server-first-message`.
+  ///
+  /// RFC 5802 Section 7 fixes the order as `r=`, `s=`, `i=`, then optional
+  /// extensions, so the attributes are consumed positionally instead of being
+  /// matched anywhere in the string.
   pub fn parse(input: &'a str) -> ScramResult<Self> {
-    let mut nonce = None;
-    let mut salt = None;
-    let mut iteration = None;
-    for part in input.split(',') {
-      if let Some(value) = part.strip_prefix("r=") {
-        nonce = Some(value);
-      } else if let Some(value) = part.strip_prefix("s=") {
-        salt = Some(value);
-      } else if let Some(value) = part.strip_prefix("i=") {
-        let value = value
-          .parse::<u32>()
-          .map_err(|_| ScramError::BadIterationCount)?;
-        iteration = Some(value);
-      } else if part.starts_with("m=") {
-        return Err(ScramError::BadMessage);
-      } else {
-        let mut char_iter = part.chars();
-        let Some(key) = char_iter.next() else {
-          return Err(ScramError::BadMessage);
-        };
-        if !key.is_ascii_alphabetic() || char_iter.next() != Some('=') {
-          return Err(ScramError::BadMessage);
-        }
-      }
-    }
-    let nonce = nonce.ok_or(ScramError::BadMessage)?;
+    let mut part_iter = input.split(',');
+    let nonce = part_iter
+      .next()
+      .and_then(|part| part.strip_prefix("r="))
+      .ok_or(ScramError::BadMessage)?;
     if !valid_nonce(nonce) {
       return Err(ScramError::BadMessage);
     }
-    let salt_base64 = salt.ok_or(ScramError::BadMessage)?;
-    if salt_base64.len() > super::SCRAM_MAX_SALT_LEN * 2 {
+    let salt_base64 = part_iter
+      .next()
+      .and_then(|part| part.strip_prefix("s="))
+      .ok_or(ScramError::BadMessage)?;
+    if salt_base64.is_empty() || salt_base64.len() > super::SCRAM_MAX_SALT_LEN * 2 {
       return Err(ScramError::BadMessage);
     }
-    let salt = base64_decode(salt_base64.as_bytes())?;
-    if salt.is_empty() || salt.len() > super::SCRAM_MAX_SALT_LEN {
+    // Validate the encoding in a stack buffer; the client decodes it again
+    // only when it derives the salted password.
+    let mut salt_buf = [0_u8; super::SCRAM_MAX_SALT_LEN];
+    let salt_len = BASE64_STANDARD
+      .decode_slice(salt_base64.as_bytes(), &mut salt_buf)
+      .map_err(|_| ScramError::Base64)?;
+    if salt_len == 0 || salt_len > super::SCRAM_MAX_SALT_LEN {
       return Err(ScramError::BadMessage);
     }
-    let iteration_count = iteration.ok_or(ScramError::BadMessage)?;
-    if iteration_count == 0 || iteration_count > super::SCRAM_MAX_ITERATION {
-      return Err(ScramError::BadIterationCount);
-    }
+    let iteration_text = part_iter
+      .next()
+      .and_then(|part| part.strip_prefix("i="))
+      .ok_or(ScramError::BadMessage)?;
+    let iteration_count = parse_iteration(iteration_text)?;
+    validate_extension(part_iter)?;
     Ok(Self {
       nonce,
       salt_base64,
       iteration_count,
     })
   }
+}
+
+/// Parses a positive iteration count with no sign and no leading zero.
+pub(crate) fn parse_iteration(text: &str) -> ScramResult<u32> {
+  let first = text
+    .as_bytes()
+    .first()
+    .ok_or(ScramError::BadIterationCount)?;
+  if !matches!(first, b'1'..=b'9') || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    return Err(ScramError::BadIterationCount);
+  }
+  let count = text
+    .parse::<u32>()
+    .map_err(|_| ScramError::BadIterationCount)?;
+  if count > super::SCRAM_MAX_ITERATION {
+    return Err(ScramError::BadIterationCount);
+  }
+  Ok(count)
 }
 
 /// Parsed `client-final-message`.

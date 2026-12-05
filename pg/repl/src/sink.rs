@@ -354,6 +354,7 @@ impl<B: ReplBackend> PgReplSink<B> {
     let old_key_payload = key_payload(&relation.key_index_li, &old_payload);
     let message = match change.op {
       RowOp::Insert => PgOutputMsg::Insert {
+        stream_xid: None,
         rel_id: meta.pg_oid,
         tuple: pgoutput::tuple_data_mixed(&new_payload),
       },
@@ -366,6 +367,7 @@ impl<B: ReplBackend> PgReplSink<B> {
           }
         });
         PgOutputMsg::Update {
+          stream_xid: None,
           rel_id: meta.pg_oid,
           old,
           tuple: pgoutput::tuple_data_mixed(&new_payload),
@@ -378,6 +380,7 @@ impl<B: ReplBackend> PgReplSink<B> {
           OldTuple::Key(pgoutput::tuple_data_mixed(&old_key_payload))
         };
         PgOutputMsg::Delete {
+          stream_xid: None,
           rel_id: meta.pg_oid,
           old,
         }

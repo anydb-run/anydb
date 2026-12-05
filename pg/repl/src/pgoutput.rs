@@ -323,7 +323,7 @@ pub fn truncate(rel_id_li: &[u32], cascade: bool, restart_identity: bool) -> PgO
       0
     });
   PgOutputMsg::Truncate {
-    rel_cnt: u32::try_from(rel_id_li.len()).unwrap_or(u32::MAX),
+    stream_xid: None,
     opt,
     rel_id_li: rel_id_li.to_vec(),
   }

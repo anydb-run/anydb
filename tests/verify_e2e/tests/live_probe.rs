@@ -19,7 +19,8 @@ use std::{
 
 use anydb::{AnyDbConfig, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, EngineCtx};
 use anydb_base::{EngineKind, TimeoutCeiling};
-use anydb_pg_net::{Listener, NetCfg, Shutdown, TlsMode};
+use anydb_net::{Shutdown, TlsMode};
+use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::{Server, ServerCfg, SessionOpenSpi};

@@ -2,6 +2,12 @@
 
 use core::{result::Result as StdResult, str::Utf8Error};
 
+use anydb_pg_err::{
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  SQLSTATE_PROTOCOL_VIOLATION,
+};
+
 /// Failure while decoding or encoding a PostgreSQL v3 message.
 ///
 /// Every decoder validates lengths and counts before touching a buffer, so a
@@ -62,11 +68,13 @@ impl ProtoError {
       | Self::UnknownTag(_)
       | Self::MissingNul
       | Self::Trailing(_)
-      | Self::AuthCode(_) => "08P01",
-      Self::Utf8(_) | Self::BadValue(_) | Self::BadNumber(..) => "22P02",
-      Self::EmbeddedNul(_) => "22023",
-      Self::TooLarge | Self::LengthLimit { .. } => "54000",
-      Self::Unsupported(..) => "0A000",
+      | Self::AuthCode(_) => SQLSTATE_PROTOCOL_VIOLATION,
+      Self::Utf8(_) | Self::BadValue(_) | Self::BadNumber(..) => {
+        SQLSTATE_INVALID_TEXT_REPRESENTATION
+      }
+      Self::EmbeddedNul(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::TooLarge | Self::LengthLimit { .. } => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Self::Unsupported(..) => SQLSTATE_FEATURE_NOT_SUPPORTED,
     }
   }
 }

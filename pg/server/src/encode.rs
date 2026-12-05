@@ -117,7 +117,7 @@ pub fn send_diag(conn: &mut Conn, diag: &PgDiag, severity: Severity) -> Result<(
     line: None,
     routine: None,
   };
-  send_be(conn, &BeMessage::ErrorResponse(response))
+  send_be(conn, &BeMessage::ErrorResponse(Box::new(response)))
 }
 
 /// Sends an `ERROR` diagnostic.

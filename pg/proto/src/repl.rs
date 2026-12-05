@@ -19,9 +19,6 @@ use crate::{
   limit::MAX_FIELD_COUNT,
 };
 
-/// Days between the Unix epoch and the PostgreSQL epoch (2000-01-01).
-pub const PG_EPOCH_UNIX_DAY: i32 = 10_957;
-
 /// `Relation` column flag: the column is part of the replica identity key.
 pub const COLUMN_FLAG_PART_OF_KEY: u8 = 0x01;
 
@@ -376,6 +373,8 @@ pub enum PgOutputMsg<'a> {
   },
   /// Row insert (`'I'`).
   Insert {
+    /// Streaming transaction id immediately after tag from protocol v2.
+    stream_xid: Option<u32>,
     /// Relation OID.
     rel_id: u32,
     /// New tuple.
@@ -383,6 +382,8 @@ pub enum PgOutputMsg<'a> {
   },
   /// Row update (`'U'`).
   Update {
+    /// Streaming transaction id immediately after tag from protocol v2.
+    stream_xid: Option<u32>,
     /// Relation OID.
     rel_id: u32,
     /// Optional old tuple.
@@ -392,6 +393,8 @@ pub enum PgOutputMsg<'a> {
   },
   /// Row delete (`'D'`).
   Delete {
+    /// Streaming transaction id immediately after tag from protocol v2.
+    stream_xid: Option<u32>,
     /// Relation OID.
     rel_id: u32,
     /// Replica identity tuple.
@@ -399,8 +402,8 @@ pub enum PgOutputMsg<'a> {
   },
   /// Table truncation (`'T'`).
   Truncate {
-    /// Number of truncated relations.
-    rel_cnt: u32,
+    /// Streaming transaction id immediately after tag from protocol v2.
+    stream_xid: Option<u32>,
     /// Truncate options.
     opt: u8,
     /// Truncated relation OIDs.
@@ -557,7 +560,7 @@ impl<'a> PgOutputMsg<'a> {
       b'Y' => {
         let stream_xid = decode_stream_xid(&mut r, version, in_streaming)?;
         let remote_oid = r.u32()?;
-        let nspname = r.cstr()?;
+        let nspname = normalize_nspname(r.cstr()?);
         let typname = r.cstr()?;
         Self::Type {
           stream_xid,
@@ -569,7 +572,7 @@ impl<'a> PgOutputMsg<'a> {
       b'R' => {
         let stream_xid = decode_stream_xid(&mut r, version, in_streaming)?;
         let rel_id = r.u32()?;
-        let nspname = r.cstr()?;
+        let nspname = normalize_nspname(r.cstr()?);
         let relname = r.cstr()?;
         let replica_identity = r.u8()?;
         let col_cnt = check_field_count(r.i16()?, "relation column count")?;
@@ -596,14 +599,17 @@ impl<'a> PgOutputMsg<'a> {
         }
       }
       b'I' => {
+        let stream_xid = decode_stream_xid(&mut r, version, in_streaming)?;
         let rel_id = r.u32()?;
         expect_tag(&mut r, b'N')?;
         Self::Insert {
+          stream_xid,
           rel_id,
           tuple: decode_tuple_data(&mut r)?,
         }
       }
       b'U' => {
+        let stream_xid = decode_stream_xid(&mut r, version, in_streaming)?;
         let rel_id = r.u32()?;
         let marker = r.u8()?;
         let old = match marker {
@@ -616,12 +622,14 @@ impl<'a> PgOutputMsg<'a> {
           expect_tag(&mut r, b'N')?;
         }
         Self::Update {
+          stream_xid,
           rel_id,
           old,
           tuple: decode_tuple_data(&mut r)?,
         }
       }
       b'D' => {
+        let stream_xid = decode_stream_xid(&mut r, version, in_streaming)?;
         let rel_id = r.u32()?;
         let marker = r.u8()?;
         let old = match marker {
@@ -629,9 +637,14 @@ impl<'a> PgOutputMsg<'a> {
           b'O' => OldTuple::Full(decode_tuple_data(&mut r)?),
           _ => return Err(ProtoError::UnknownTag(marker)),
         };
-        Self::Delete { rel_id, old }
+        Self::Delete {
+          stream_xid,
+          rel_id,
+          old,
+        }
       }
       b'T' => {
+        let stream_xid = decode_stream_xid(&mut r, version, in_streaming)?;
         let rel_cnt = r.u32()?;
         let cnt = usize::try_from(rel_cnt)
           .map_err(|_| ProtoError::BadNumber("truncate relation count", i64::from(rel_cnt)))?;
@@ -647,7 +660,7 @@ impl<'a> PgOutputMsg<'a> {
           rel_id_li.push(r.u32()?);
         }
         Self::Truncate {
-          rel_cnt,
+          stream_xid,
           opt,
           rel_id_li,
         }
@@ -677,7 +690,10 @@ impl<'a> PgOutputMsg<'a> {
         require_version(version, PgOutputVersion::V2)?;
         let xid = r.u32()?;
         let subxid = r.u32()?;
-        let (abort_lsn, abort_time) = if version >= PgOutputVersion::V4 {
+        // PostgreSQL only appends the abort LSN and time under
+        // `streaming = 'parallel'`, so the 16 extra bytes are optional even in
+        // protocol v4.
+        let (abort_lsn, abort_time) = if version >= PgOutputVersion::V4 && r.remaining() > 0 {
           (Some(r.u64()?), Some(r.i64()?))
         } else {
           (None, None)
@@ -751,7 +767,18 @@ impl<'a> PgOutputMsg<'a> {
   }
 
   /// Appends one `pgoutput` message under the negotiated version.
+  ///
+  /// On failure the buffer is truncated back to its starting length.
   pub fn encode(&self, version: PgOutputVersion, out: &mut Vec<u8>) -> Result<()> {
+    let start = out.len();
+    let res = self.encode_inner(version, out);
+    if res.is_err() {
+      out.truncate(start);
+    }
+    res
+  }
+
+  fn encode_inner(&self, version: PgOutputVersion, out: &mut Vec<u8>) -> Result<()> {
     match self {
       Self::Begin {
         final_lsn,
@@ -800,7 +827,8 @@ impl<'a> PgOutputMsg<'a> {
             );
             out.extend_from_slice(content);
           }
-          None => write::i32(out, -1),
+          // PostgreSQL never writes a negative message length here.
+          None => write::i32(out, 0),
         }
       }
       Self::Type {
@@ -852,14 +880,25 @@ impl<'a> PgOutputMsg<'a> {
         write::u32(out, *xid);
         write::cstr(out, gid)?;
       }
-      Self::Insert { rel_id, tuple } => {
+      Self::Insert {
+        stream_xid,
+        rel_id,
+        tuple,
+      } => {
         write::u8(out, b'I');
+        encode_stream_xid(out, *stream_xid, version)?;
         write::u32(out, *rel_id);
         write::u8(out, b'N');
         encode_tuple_data(tuple, out)?;
       }
-      Self::Update { rel_id, old, tuple } => {
+      Self::Update {
+        stream_xid,
+        rel_id,
+        old,
+        tuple,
+      } => {
         write::u8(out, b'U');
+        encode_stream_xid(out, *stream_xid, version)?;
         write::u32(out, *rel_id);
         if let Some(old) = old {
           encode_old_tuple(old, out)?;
@@ -867,25 +906,25 @@ impl<'a> PgOutputMsg<'a> {
         write::u8(out, b'N');
         encode_tuple_data(tuple, out)?;
       }
-      Self::Delete { rel_id, old } => {
+      Self::Delete {
+        stream_xid,
+        rel_id,
+        old,
+      } => {
         write::u8(out, b'D');
+        encode_stream_xid(out, *stream_xid, version)?;
         write::u32(out, *rel_id);
         encode_old_tuple(old, out)?;
       }
       Self::Truncate {
-        rel_cnt,
+        stream_xid,
         opt,
         rel_id_li,
       } => {
         let cnt = u32::try_from(rel_id_li.len()).map_err(|_| ProtoError::TooLarge)?;
-        if cnt != *rel_cnt {
-          return Err(ProtoError::BadNumber(
-            "truncate relation count",
-            i64::from(*rel_cnt),
-          ));
-        }
         write::u8(out, b'T');
-        write::u32(out, *rel_cnt);
+        encode_stream_xid(out, *stream_xid, version)?;
+        write::u32(out, cnt);
         write::u8(out, *opt);
         for rel_id in rel_id_li {
           write::u32(out, *rel_id);
@@ -926,11 +965,14 @@ impl<'a> PgOutputMsg<'a> {
         write::u8(out, b'A');
         write::u32(out, *xid);
         write::u32(out, *subxid);
-        if version >= PgOutputVersion::V4 {
-          let abort_lsn = abort_lsn.ok_or(ProtoError::BadValue("stream abort lsn"))?;
-          let abort_time = abort_time.ok_or(ProtoError::BadValue("stream abort time"))?;
-          write::u64(out, abort_lsn);
-          write::i64(out, abort_time);
+        match (abort_lsn, abort_time) {
+          (Some(lsn), Some(time)) => {
+            require_version(version, PgOutputVersion::V4)?;
+            write::u64(out, *lsn);
+            write::i64(out, *time);
+          }
+          (None, None) => {}
+          _ => return Err(ProtoError::BadValue("stream abort payload")),
         }
       }
       Self::Prepare {
@@ -1006,6 +1048,13 @@ impl<'a> PgOutputMsg<'a> {
     }
     Ok(())
   }
+}
+
+/// Maps the wire's empty schema name to `pg_catalog`, as
+/// `logicalrep_read_namespace` does for catalog objects.
+#[inline]
+fn normalize_nspname(name: &str) -> &str {
+  if name.is_empty() { "pg_catalog" } else { name }
 }
 
 /// Rejects a message introduced after `version`.
