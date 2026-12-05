@@ -141,14 +141,15 @@ pub const fn type_class(kind: SqlType) -> TypeClass {
     // `money` is stored as a fixed-scale numeric value, so it shares the
     // numeric cast rules for text, integer, float and numeric conversions.
     Money => TypeClass::Numeric,
-    Text | Char | Name | Bpchar | Varchar | Unknown | Cstring => TypeClass::Text,
+    Text | Char | Name | Bpchar | Varchar | Unknown | Cstring | Clob => TypeClass::Text,
     Bytea => TypeClass::Bytea,
     Uuid => TypeClass::Uuid,
     Json | Jsonb => TypeClass::Json,
     BinaryFloat => TypeClass::Float4,
     BinaryDouble => TypeClass::Float8,
-    Raw | Blob | Clob => TypeClass::Bytea,
+    Raw | Blob => TypeClass::Bytea,
     Year => TypeClass::Int2,
+    Set64 => TypeClass::Uint8,
     Date => TypeClass::Date,
     Time | TimeTz => TypeClass::Time,
     Timestamp => TypeClass::Timestamp,

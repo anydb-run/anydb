@@ -202,7 +202,7 @@ pub enum ExprNode {
   },
   /// `CASE WHEN ... THEN ... ELSE ... END`.
   ///
-  /// `when_li` indexes [`ExprIr::arg_li`] in `(when, then)` pairs.
+  /// `when_li` indexes [`ExprIr::arg_slice`] in `(when, then)` pairs.
   Case {
     /// Condition and result pairs.
     when_li: Range<u32>,
@@ -222,7 +222,7 @@ pub enum ExprNode {
   },
   /// Built-in function call.
   ///
-  /// `arg_li` indexes [`ExprIr::arg_li`].
+  /// `arg_li` indexes [`ExprIr::arg_slice`].
   FuncCall {
     /// Function identity.
     id: FuncId,
@@ -255,12 +255,6 @@ impl<'a> ExprIr<'a> {
   #[inline]
   pub const fn node_li(&self) -> &'a [ExprNode] {
     self.node_li
-  }
-
-  /// Argument slice.
-  #[inline]
-  pub const fn arg_li(&self) -> &'a [ExprId] {
-    self.arg_li
   }
 
   /// Node at `id`, or `None` when the index is out of range.
@@ -648,13 +642,18 @@ const fn fold_shift(
       left >> shift
     };
     Some((kind, value))
+  } else if matches!(op, BinaryOp::Shl) {
+    let mask = umask_of(width);
+    let value = ((left as u128) << shift & mask) as i128;
+    // An unsigned width of 128 has no i128-positive spelling for the top bit,
+    // so leave the shift unfolded and let `eval_row` report the exact value.
+    if fits_unsigned(kind, value) {
+      Some((kind, value))
+    } else {
+      None
+    }
   } else {
     let mask = umask_of(width);
-    let value = if matches!(op, BinaryOp::Shl) {
-      ((left as u128) << shift & mask) as i128
-    } else {
-      (((left as u128) & mask) >> shift) as i128
-    };
-    Some((kind, value))
+    Some((kind, (((left as u128) & mask) >> shift) as i128))
   }
 }

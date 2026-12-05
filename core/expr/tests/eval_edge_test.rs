@@ -231,6 +231,48 @@ fn similar_to_matches_newline_and_keeps_bracket_class() -> Result<(), Error> {
   Ok(())
 }
 
+#[test]
+fn timetz_comparison_uses_i128_utc_offset() -> Result<(), Error> {
+  let case_li = [
+    // `i64::MIN - offset` overflows i64 but stays negative in i128.
+    (
+      Datum::TimeTz(i64::MIN, 3600),
+      Datum::TimeTz(i64::MIN, 0),
+      BinaryOp::Lt,
+    ),
+    // `i64::MAX + offset` overflows i64 but stays greater in i128.
+    (
+      Datum::TimeTz(i64::MAX, -3600),
+      Datum::TimeTz(i64::MAX, 0),
+      BinaryOp::Gt,
+    ),
+    // Equal UTC instants fall back to the raw offset.
+    (
+      Datum::TimeTz(0, 0),
+      Datum::TimeTz(3_600_000_000, 3600),
+      BinaryOp::Lt,
+    ),
+  ];
+  for (left, right, op) in case_li {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Column(1),
+      ExprNode::Binary {
+        op,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    let col_li = [left, right];
+    assert_eq!(
+      eval(&node_li, &[], ExprId(2), &col_li, EvalPolicy::PG)?.as_datum(),
+      Datum::Bool(true),
+      "{left:?} {op:?} {right:?}"
+    );
+  }
+  Ok(())
+}
+
 fn call(id: FuncId, arg_len: u32) -> ExprNode {
   ExprNode::FuncCall {
     id,

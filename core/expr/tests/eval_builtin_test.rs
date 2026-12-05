@@ -216,6 +216,55 @@ fn regex_operator_and_json_path() {
 }
 
 #[test]
+fn json_path_preserves_quoted_empty_key() {
+  let doc = r#"{"":1,"a":{"":2}}"#;
+  for (path, expected) in [(r#"{""}"#, "1"), (r#"{a,""}"#, "2")] {
+    let node_li = [
+      ExprNode::Text(doc),
+      ExprNode::Text(path),
+      call(FuncId::JsonbPathGetText, &[ExprId(0), ExprId(1)]),
+    ];
+    assert_eq!(
+      text_of(&eval(&node_li, &[ExprId(0), ExprId(1)], ExprId(2)).unwrap()),
+      expected,
+      "{path}"
+    );
+  }
+
+  for (doc, path) in [(r#"{"a":1}"#, r#"{""}"#), (r#"{"a":{"":1}}"#, r#"{a,""}"#)] {
+    let node_li = [
+      ExprNode::Text(doc),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to: SqlType::Jsonb,
+      },
+      ExprNode::Text(path),
+      ExprNode::Text("9"),
+      ExprNode::Cast {
+        arg: ExprId(3),
+        to: SqlType::Jsonb,
+      },
+      call(FuncId::JsonbSet, &[ExprId(1), ExprId(2), ExprId(4)]),
+    ];
+    let arg_li = [ExprId(1), ExprId(2), ExprId(4)];
+    let updated = eval(&node_li, &arg_li, ExprId(5)).unwrap();
+    let query = [
+      ExprNode::Column(0),
+      ExprNode::Text(path),
+      call(FuncId::JsonbPathGetText, &[ExprId(0), ExprId(1)]),
+    ];
+    let value = eval_with_col(
+      &query,
+      &[ExprId(0), ExprId(1)],
+      ExprId(2),
+      &[updated.as_datum()],
+    )
+    .unwrap();
+    assert_eq!(text_of(&value), "9", "{doc} {path}");
+  }
+}
+
+#[test]
 fn uuid_and_time_builtin() {
   for (id, version) in [(FuncId::UuidV4, 4), (FuncId::UuidV7, 7)] {
     let node_li = [call(id, &[])];

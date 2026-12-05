@@ -185,7 +185,7 @@ fn push_path_segment<'a>(
     .strip_prefix('"')
     .and_then(|rest| rest.strip_suffix('"'))
     .map_or((segment, false), |inner| (inner, true));
-  if segment.is_empty() {
+  if !quoted && segment.is_empty() {
     return;
   }
   if quoted && segment.contains('\\') {
