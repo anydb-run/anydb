@@ -5,7 +5,7 @@ mod support;
 use core::cell::Cell;
 use std::{io::ErrorKind, rc::Rc, time::Duration};
 
-use anydb_pg_net::Shutdown;
+use anydb_net::Shutdown;
 use anydb_pg_proto::FeMessage;
 use anydb_pg_server::Server;
 use hio::time::sleep;

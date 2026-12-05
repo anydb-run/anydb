@@ -3,7 +3,8 @@
 use core::{fmt, str::from_utf8};
 use std::{env, fs, io, path::Path, result::Result as StdResult, sync};
 
-use anydb_pg_net::{Endpoint, Error as NetError, IoStream, PgStream, StreamCfg, dial};
+use anydb_net::IoStream;
+use anydb_pg_net::{Endpoint, Error as NetError, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
   ClientExchange, FeStartupPacket, FormatCode, MAX_FIELD_COUNT, ProtoError, ProtocolVersion,
   SCRAM_SHA_256, StartupParamBuilder, md5_password,
@@ -376,7 +377,7 @@ impl PgClient {
               let data = reader.take(reader.remaining())?;
               let text = from_utf8(data).map_err(ProtoError::from)?;
               let client = exchange
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| Error::Invalid(String::from("unexpected SASL completion")))?;
               client.verify_server_final(text)?;
             }

@@ -1,98 +1,13 @@
 //! Wire type OIDs, array OIDs and format codes.
 //!
-//! Scalar OIDs come from [`anydb_base::SqlType`], which already covers the
-//! anydb extension integers. One-dimensional array OIDs use the stock
-//! PostgreSQL values where they exist and a separate fixed extension range for
-//! the extension integers.
+//! Scalar and array OIDs come from [`anydb_base::SqlType`] through
+//! [`anydb_pg_err::OidMap`], which is the single source of truth shared with
+//! the diagnostics layer.
 
 use anydb_base::{Oid, SqlType};
 use anydb_pg_err::OidMap;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
-
-/// One-dimensional array OIDs.
-pub struct ArrayOid;
-
-impl ArrayOid {
-  /// First OID of the anydb extension array range.
-  pub const EXT_BASE: u32 = OidMap::EXT_BASE + 0x100;
-  /// `bool[]`.
-  pub const BOOL: Oid = Oid::new(1_000);
-  /// `bytea[]`.
-  pub const BYTEA: Oid = Oid::new(1_001);
-  /// `char[]`.
-  pub const CHAR: Oid = Oid::new(1_002);
-  /// `name[]`.
-  pub const NAME: Oid = Oid::new(1_003);
-  /// `int2[]`.
-  pub const INT2: Oid = Oid::new(1_005);
-  /// `int4[]`.
-  pub const INT4: Oid = Oid::new(1_007);
-  /// `text[]`.
-  pub const TEXT: Oid = Oid::new(1_009);
-  /// `xid[]`.
-  pub const XID: Oid = Oid::new(1_011);
-  /// `cid[]`.
-  pub const CID: Oid = Oid::new(1_012);
-  /// `bpchar[]`.
-  pub const BPCHAR: Oid = Oid::new(1_014);
-  /// `varchar[]`.
-  pub const VARCHAR: Oid = Oid::new(1_015);
-  /// `int8[]`.
-  pub const INT8: Oid = Oid::new(1_016);
-  /// `float4[]`.
-  pub const FLOAT4: Oid = Oid::new(1_021);
-  /// `float8[]`.
-  pub const FLOAT8: Oid = Oid::new(1_022);
-  /// `oid[]`.
-  pub const OID: Oid = Oid::new(1_028);
-  /// `inet[]`.
-  pub const INET: Oid = Oid::new(1_041);
-  /// `cidr[]`.
-  pub const CIDR: Oid = Oid::new(651);
-  /// `macaddr[]`.
-  pub const MACADDR: Oid = Oid::new(1_040);
-  /// `macaddr8[]`.
-  pub const MACADDR8: Oid = Oid::new(775);
-  /// `timestamp[]`.
-  pub const TIMESTAMP: Oid = Oid::new(1_115);
-  /// `date[]`.
-  pub const DATE: Oid = Oid::new(1_182);
-  /// `time[]`.
-  pub const TIME: Oid = Oid::new(1_183);
-  /// `timestamptz[]`.
-  pub const TIMESTAMP_TZ: Oid = Oid::new(1_185);
-  /// `interval[]`.
-  pub const INTERVAL: Oid = Oid::new(1_187);
-  /// `numeric[]`.
-  pub const NUMERIC: Oid = Oid::new(1_231);
-  /// `json[]`.
-  pub const JSON: Oid = Oid::new(199);
-  /// `jsonb[]`.
-  pub const JSONB: Oid = Oid::new(3_807);
-  /// `bit[]`.
-  pub const BIT: Oid = Oid::new(1_561);
-  /// `varbit[]`.
-  pub const VAR_BIT: Oid = Oid::new(1_563);
-  /// `uuid[]`.
-  pub const UUID: Oid = Oid::new(2_951);
-  /// `i8[]`, a anydb extension array.
-  pub const INT1: Oid = Oid::new(Self::EXT_BASE + 1);
-  /// `u8[]`.
-  pub const UINT1: Oid = Oid::new(Self::EXT_BASE + 2);
-  /// `u16[]`.
-  pub const UINT2: Oid = Oid::new(Self::EXT_BASE + 3);
-  /// `u32[]`.
-  pub const UINT4: Oid = Oid::new(Self::EXT_BASE + 4);
-  /// `u64[]`.
-  pub const UINT8: Oid = Oid::new(Self::EXT_BASE + 5);
-  /// `i128[]`.
-  pub const INT128: Oid = Oid::new(OidMap::INT128_ARRAY);
-  /// `u128[]`.
-  pub const UINT128: Oid = Oid::new(OidMap::UINT128_ARRAY);
-  /// `vector[]`.
-  pub const VECTOR: Oid = Oid::new(OidMap::VECTOR_ARRAY);
-}
 
 /// Format of a parameter or result column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -158,18 +73,36 @@ pub const fn type_len(sql_type: SqlType) -> i16 {
     | SqlType::Oid
     | SqlType::Xid
     | SqlType::Cid
-    | SqlType::Date => 4,
+    | SqlType::Date
+    | SqlType::Regproc
+    | SqlType::Regprocedure
+    | SqlType::Regoper
+    | SqlType::Regoperator
+    | SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Regconfig
+    | SqlType::Regdictionary
+    | SqlType::Regnamespace
+    | SqlType::Regrole
+    | SqlType::Regcollation => 4,
+    SqlType::MacAddr => 6,
+    SqlType::Tid => 6,
     SqlType::Int8
     | SqlType::Uint8
     | SqlType::Float8
     | SqlType::Timestamp
     | SqlType::TimestampTz
     | SqlType::Time
-    | SqlType::Money => 8,
+    | SqlType::Money
+    | SqlType::PgLsn
+    | SqlType::MacAddr8
+    | SqlType::Xid8 => 8,
     SqlType::Int128 | SqlType::Uint128 | SqlType::Uuid | SqlType::Interval => 16,
     // `timetz`: 8-byte time plus a 4-byte zone.
     SqlType::TimeTz => 12,
     SqlType::Name => 64,
+    // `cstring` has no fixed storage, only a pointer-sized in-memory form.
+    SqlType::Cstring => -2,
     // `vector` and every other variable-width type.
     SqlType::Vector => -1,
     _ => -1,
@@ -236,6 +169,7 @@ impl DynamicOidMap {
       return Some(SqlType::AnyArray);
     }
     let sql_type = extension_type(typname)?;
+    self.array_elem_map.remove(&remote_oid);
     self.oid_map.insert(remote_oid, sql_type);
     self.name_map.insert(LocalHipStr::from(typname), remote_oid);
     Some(sql_type)
@@ -243,6 +177,8 @@ impl DynamicOidMap {
 
   /// Records an explicit scalar mapping learned from a `pg_type` query.
   pub fn insert(&mut self, remote_oid: u32, typname: &str, sql_type: SqlType) -> Option<SqlType> {
+    // Overwriting an OID with a scalar drops any stale array element mapping.
+    self.array_elem_map.remove(&remote_oid);
     self.name_map.insert(LocalHipStr::from(typname), remote_oid);
     self.oid_map.insert(remote_oid, sql_type)
   }

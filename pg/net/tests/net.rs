@@ -13,17 +13,17 @@ use std::{
   time::Duration,
 };
 
+use anydb_net::{IoStream, Shutdown, TlsAcceptorSlot, TlsSource};
 use anydb_pg_net::{
-  Conn, Error, Incoming, IoStream, Listener, NetCfg, PgStream, Shutdown, StreamCfg,
-  TlsAcceptorSlot, TlsSource, connect_tcp, connect_uds,
+  Conn, Error, Incoming, Listener, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds,
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, ReadRentExt, WriteRentExt},
   net::{AsyncReadable, current_net_core},
   tcp::connect,
   time::{sleep, timeout},
+  tls::TlsConnector,
 };
-use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
@@ -557,16 +557,18 @@ async fn startup_above_limit_is_rejected() -> io::Result<()> {
   let listener = Listener::bind_tcp(current_net_core(), (Ipv4Addr::LOCALHOST, 0), cfg)?;
   let addr = listener.tcp_addr()?;
 
+  let startup_limit = max.min(anydb_pg_proto::MAX_STARTUP_PACKET_LEN);
   let server = async move {
-    let Incoming::Conn(conn) = listener.accept().await? else {
-      panic!("a startup connection must not be a cancel request");
-    };
-    let mut conn = *conn;
-    assert!(matches!(
-      conn.read_startup().await,
-      Err(Error::FrameTooLarge(total, limit)) if total == u32::MAX as usize && limit == max
-    ));
-    Ok::<(), io::Error>(())
+    // An oversized unauthenticated startup packet is rejected during
+    // classification, before a `Conn` or its buffer is allocated.
+    match listener.accept().await {
+      Err(Error::FrameTooLarge(total, limit)) => {
+        assert_eq!(total, u32::MAX as usize);
+        assert_eq!(limit, startup_limit);
+        Ok::<(), io::Error>(())
+      }
+      _ => Err(io::Error::other("oversized startup must be rejected")),
+    }
   };
 
   let client = async move {

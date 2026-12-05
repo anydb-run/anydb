@@ -11,7 +11,8 @@ use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
-use anydb_pg_net::{Listener, NetCfg, Shutdown};
+use anydb_net::Shutdown;
+use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_repl::PgReplService;
 use anydb_pg_server::{Server, ServerCfg};

@@ -8,9 +8,8 @@
 //! reads while enforcing frame and parameter limits.
 //!
 //! [`encode_datum_text`] writes integers with [`itoa`] and floats with
-//! [`zmij`] straight into the output buffer. Extension integer OIDs come from
-//! [`anydb_base::SqlType`]; [`ArrayOid`] adds the matching one-dimensional
-//! array OIDs.
+//! [`zmij`] straight into the output buffer. Extension and array OIDs come
+//! from [`anydb_base::SqlType`] through [`anydb_pg_err::OidMap`].
 //!
 //! [`ServerExchange`] and [`ClientExchange`] implement both sides of
 //! `SCRAM-SHA-256`, and [`md5_password`] produces the legacy PostgreSQL MD5
@@ -46,12 +45,12 @@ pub use limit::{
   MAX_STARTUP_PACKET_LEN,
 };
 pub use oid::{
-  ArrayOid, DynamicOidMap, FormatCode, array_oid, element_oid, extension_array_element,
-  extension_type, is_array_oid, type_len,
+  DynamicOidMap, FormatCode, array_oid, element_oid, extension_array_element, extension_type,
+  is_array_oid, type_len,
 };
 pub use repl::{
-  COLUMN_FLAG_PART_OF_KEY, OldTuple, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, PgLsn, PgOutputColumn,
-  PgOutputMsg, PgOutputVersion, ReplMsg, TupleData, TupleValue,
+  COLUMN_FLAG_PART_OF_KEY, OldTuple, PG_EPOCH_UNIX_MICRO, PgLsn, PgOutputColumn, PgOutputMsg,
+  PgOutputVersion, ReplMsg, TupleData, TupleValue,
 };
 pub use scram::{
   ClientExchange, ClientFinalMessage, ClientFirstMessage, SCRAM_DEFAULT_ITERATION, SCRAM_KEY_LEN,

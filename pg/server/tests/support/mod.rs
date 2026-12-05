@@ -18,10 +18,11 @@ use anydb_base::{
   DatabaseId, Oid, RoleId, RoleScope, SqlType, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg,
 };
 use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_net::TlsMode;
 use anydb_pg_err::{
   PgDiag, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD,
 };
-use anydb_pg_net::{Incoming, Listener, NetCfg, TlsMode};
+use anydb_pg_net::{Incoming, Listener, NetCfg};
 use anydb_pg_proto::{
   BeMessage, BindMessage, ClientExchange, CloseMessage, DescribeMessage, ErrorResponse,
   ExecuteMessage, FeMessage, FieldDescription, FormatCode, ParseMessage, SaslInitialResponse,
@@ -1011,7 +1012,7 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
             12 => {
               let text = from_utf8(&frame.body()[4..]).expect("server-final UTF-8");
               exchange
-                .as_ref()
+                .as_mut()
                 .expect("SASL exchange")
                 .verify_server_final(text)
                 .expect("server signature");
@@ -1307,7 +1308,7 @@ pub fn assert_sqlstate(frame: &Frame, sqlstate: &str) {
 /// Extracts an `ErrorResponse` or panics.
 pub fn error_response(frame: &Frame) -> ErrorResponse<'_> {
   match frame.be() {
-    BeMessage::ErrorResponse(response) => response,
+    BeMessage::ErrorResponse(response) => *response,
     other => panic!("expected an ErrorResponse, got {other:?}"),
   }
 }

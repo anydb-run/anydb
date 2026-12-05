@@ -4,8 +4,7 @@ use core::{mem::size_of, result};
 use std::io;
 
 use anydb_net::Error as NetError;
-use hio::{IoError, signal::SignalError};
-use hio_tls::TlsError;
+use hio::{IoError, signal::SignalError, tls::TlsError};
 use thiserror::Error;
 
 /// Result alias shared by the transport layer.
@@ -88,9 +87,13 @@ pub enum Error {
   #[error("TLS ClientHello received but TLS is not configured")]
   TlsUnavailable,
 
-  /// The client requires TLS while the server declined the upgrade.
-  #[error("server declined the required TLS upgrade")]
+  /// A `Require` listener rejected a plaintext connection.
+  #[error("TLS connection is required")]
   TlsRequired,
+
+  /// The publisher declined a TLS upgrade the replication client requires.
+  #[error("server declined the required TLS upgrade")]
+  TlsDeclined,
 
   /// The logical replication server answered a handshake step unexpectedly.
   #[error("unexpected replication message tag {0:#04x}")]
@@ -123,6 +126,7 @@ impl Error {
       | Self::TlsMaterial
       | Self::TlsUnavailable
       | Self::TlsRequired
+      | Self::TlsDeclined
       | Self::ReplUnexpectedTag(_)
       | Self::ReplRejected(_)
       | Self::State(_) => io::ErrorKind::InvalidData,
@@ -164,6 +168,7 @@ impl Error {
       Self::NotTcp => "not tcp",
       Self::TlsUnavailable => "tls unavailable",
       Self::TlsRequired => "tls required",
+      Self::TlsDeclined => "tls declined",
       Self::ReplUnexpectedTag(_) => "replication message",
       Self::ReplRejected(_) => "replication rejected",
       Self::State(label) => label,

@@ -4,7 +4,7 @@
 //! runtime state, so the same code serves the server, the CLI client and
 //! tests.
 
-use core::str::from_utf8;
+use core::{hint::black_box, str::from_utf8};
 use std::{borrow::Cow, result::Result as StdResult};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -147,5 +147,6 @@ pub(crate) fn ct_eq(left: &[u8; SCRAM_KEY_LEN], right: &[u8; SCRAM_KEY_LEN]) -> 
   for (left, right) in left.iter().zip(right.iter()) {
     diff |= left ^ right;
   }
-  diff == 0
+  // Keep the optimizer from proving the accumulator and short-circuiting it.
+  black_box(diff) == 0
 }

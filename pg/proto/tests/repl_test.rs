@@ -1,6 +1,6 @@
 //! Round-trip tests for streaming replication and the `pgoutput` codec.
 
-use std::{borrow::Cow, str::FromStr};
+use std::str::FromStr;
 
 use anydb_pg_proto::{
   BeMessage, COLUMN_FLAG_PART_OF_KEY, DynamicOidMap, FeStartupPacket, OldTuple, PgLsn,
@@ -161,7 +161,8 @@ fn pgoutput_v1_round_trip() -> Result<()> {
   let raw = pg_round_trip(version, &message)?;
   assert_eq!(raw[0], b'M');
 
-  // A NULL logical message body is encoded with length -1.
+  // An absent logical message body is encoded with a zero length; PostgreSQL
+  // never writes a negative payload length here.
   let null_message = PgOutputMsg::Message {
     stream_xid: None,
     flag: 0,
@@ -176,6 +177,7 @@ fn pgoutput_v1_round_trip() -> Result<()> {
   assert_eq!(raw[0], b'R');
 
   let insert = PgOutputMsg::Insert {
+    stream_xid: None,
     rel_id: 16_384,
     tuple: tuple_msg(),
   };
@@ -183,6 +185,7 @@ fn pgoutput_v1_round_trip() -> Result<()> {
   assert_eq!(raw[0], b'I');
 
   let update = PgOutputMsg::Update {
+    stream_xid: None,
     rel_id: 16_384,
     old: Some(OldTuple::Full(TupleData {
       col_li: vec![TupleValue::Text(b"old")],
@@ -192,6 +195,7 @@ fn pgoutput_v1_round_trip() -> Result<()> {
   pg_round_trip(version, &update)?;
 
   let update_key = PgOutputMsg::Update {
+    stream_xid: None,
     rel_id: 16_384,
     old: Some(OldTuple::Key(TupleData {
       col_li: vec![TupleValue::Text(b"1")],
@@ -201,6 +205,7 @@ fn pgoutput_v1_round_trip() -> Result<()> {
   pg_round_trip(version, &update_key)?;
 
   let update_new_only = PgOutputMsg::Update {
+    stream_xid: None,
     rel_id: 16_384,
     old: None,
     tuple: tuple_msg(),
@@ -208,6 +213,7 @@ fn pgoutput_v1_round_trip() -> Result<()> {
   pg_round_trip(version, &update_new_only)?;
 
   let delete = PgOutputMsg::Delete {
+    stream_xid: None,
     rel_id: 16_384,
     old: OldTuple::Key(TupleData {
       col_li: vec![TupleValue::Text(b"1")],
@@ -216,7 +222,7 @@ fn pgoutput_v1_round_trip() -> Result<()> {
   pg_round_trip(version, &delete)?;
 
   let truncate = PgOutputMsg::Truncate {
-    rel_cnt: 2,
+    stream_xid: None,
     opt: 1,
     rel_id_li: vec![16_384, 16_385],
   };
@@ -275,6 +281,48 @@ fn pgoutput_v2_streaming_round_trip() -> Result<()> {
   };
   let msg_raw = pg_round_trip_mode(version, true, &streamed_message)?;
   assert_eq!(&msg_raw[1..5], &9_u32.to_be_bytes());
+
+  // Streamed DML carries the same leading `Int32(xid)` as metadata messages.
+  let insert = PgOutputMsg::Insert {
+    stream_xid: Some(9),
+    rel_id: 16_384,
+    tuple: tuple_msg(),
+  };
+  let insert_raw = pg_round_trip_mode(version, true, &insert)?;
+  assert_eq!(&insert_raw[1..5], &9_u32.to_be_bytes());
+  assert_eq!(insert_raw[0], b'I');
+
+  let update = PgOutputMsg::Update {
+    stream_xid: Some(9),
+    rel_id: 16_384,
+    old: Some(OldTuple::Key(TupleData {
+      col_li: vec![TupleValue::Text(b"1")],
+    })),
+    tuple: tuple_msg(),
+  };
+  let update_raw = pg_round_trip_mode(version, true, &update)?;
+  assert_eq!(&update_raw[1..5], &9_u32.to_be_bytes());
+  assert_eq!(update_raw[0], b'U');
+
+  let delete = PgOutputMsg::Delete {
+    stream_xid: Some(9),
+    rel_id: 16_384,
+    old: OldTuple::Key(TupleData {
+      col_li: vec![TupleValue::Text(b"1")],
+    }),
+  };
+  let delete_raw = pg_round_trip_mode(version, true, &delete)?;
+  assert_eq!(&delete_raw[1..5], &9_u32.to_be_bytes());
+  assert_eq!(delete_raw[0], b'D');
+
+  let truncate = PgOutputMsg::Truncate {
+    stream_xid: Some(9),
+    opt: 1,
+    rel_id_li: vec![16_384],
+  };
+  let truncate_raw = pg_round_trip_mode(version, true, &truncate)?;
+  assert_eq!(&truncate_raw[1..5], &9_u32.to_be_bytes());
+  assert_eq!(truncate_raw[0], b'T');
 
   let abort = PgOutputMsg::StreamAbort {
     xid: 7,
@@ -451,7 +499,7 @@ fn backend_key_data_variable_secret() -> Result<()> {
   let secret = vec![0xA5u8; 256];
   let long = BeMessage::BackendKeyData {
     process_id: 7,
-    secret: Cow::Owned(secret.clone()),
+    secret: secret.clone().into(),
   };
   let mut buf = Vec::new();
   long.encode(&mut buf)?;

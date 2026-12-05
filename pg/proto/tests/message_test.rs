@@ -9,8 +9,9 @@ use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
   AuthKind, BeMessage, BindMessage, CloseMessage, CopyResponse, DescribeMessage, ErrorResponse,
   ExecuteMessage, FeMessage, FeStartupPacket, FieldDescription, FormatCode, FrameDecoder,
-  ParseMessage, PasswordMessage, ProtoError, ProtocolVersion, SaslInitialResponse, SaslResponse,
-  Severity, SqlState, StartupParamBuilder, StatementOrPortal, TransactionStatus, md5_password,
+  PROTOCOL_VERSION_3, ParseMessage, PasswordMessage, ProtoError, ProtocolVersion,
+  SaslInitialResponse, SaslResponse, Severity, SqlState, StartupParamBuilder, StatementOrPortal,
+  TransactionStatus, md5_password,
 };
 
 fn fe_round_trip(message: FeMessage<'_>, auth: AuthKind) {
@@ -223,13 +224,13 @@ fn backend_round_trip() {
   error.file = Some("auth.c");
   error.line = Some(42);
   error.routine = Some("CheckPassword");
-  be_round_trip(BeMessage::ErrorResponse(error.clone()));
-  be_round_trip(BeMessage::NoticeResponse(error));
-  be_round_trip(BeMessage::NoticeResponse(ErrorResponse::new(
+  be_round_trip(BeMessage::ErrorResponse(Box::new(error.clone())));
+  be_round_trip(BeMessage::NoticeResponse(Box::new(error)));
+  be_round_trip(BeMessage::NoticeResponse(Box::new(ErrorResponse::new(
     Severity::Debug3,
     SqlState::INTERNAL_ERROR,
     "debug",
-  )));
+  ))));
 }
 
 #[test]
@@ -403,12 +404,13 @@ fn frame_decoder_enforces_buffer_limit() {
 
 #[test]
 fn parameter_counts_are_bounded() {
-  // `Parse` with a negative parameter count.
+  // The 16-bit count is unsigned, so `0xffff` is the legitimate 65,535
+  // maximum; a truncated body then fails on the missing OIDs.
   let raw = [b'P', 0, 0, 0, 8, 0, 0, 0xff, 0xff];
   let mut input = raw.as_slice();
   assert!(matches!(
     FeMessage::parse(&mut input),
-    Err(ProtoError::BadNumber("parameter count", -1))
+    Err(ProtoError::Eof { .. })
   ));
 
   // `Bind` with a huge count must fail before reserving memory.
@@ -463,7 +465,9 @@ fn malformed_frames_never_panic() {
 
   let mut buf = Vec::new();
   let error = ErrorResponse::error(SqlState::INVALID_PARAMETER_VALUE, "nope");
-  BeMessage::ErrorResponse(error).encode(&mut buf).unwrap();
+  BeMessage::ErrorResponse(Box::new(error))
+    .encode(&mut buf)
+    .unwrap();
   for end in 0..buf.len() {
     probe(&buf[..end]);
   }
@@ -503,4 +507,89 @@ fn sqlstate_round_trip() {
   assert!("08P0!".parse::<SqlState>().is_err());
   let base = Error::Conflict;
   assert_eq!(SqlState::from(&base), SqlState::SERIALIZATION_FAILURE);
+}
+
+#[test]
+fn startup_message_requires_final_nul_and_last_duplicate_wins() {
+  let mut packet = Vec::new();
+  packet.extend_from_slice(&0_u32.to_be_bytes());
+  packet.extend_from_slice(&PROTOCOL_VERSION_3.to_be_bytes());
+  packet.extend_from_slice(b"user\0alice\0user\0bob\0\0");
+  let len = packet.len() as u32;
+  packet[..4].copy_from_slice(&len.to_be_bytes());
+  let FeStartupPacket::StartupMessage { param, .. } = FeStartupPacket::parse_one(&packet).unwrap()
+  else {
+    panic!("expected a startup message");
+  };
+  assert_eq!(param.get("user"), Some("bob"));
+
+  // The same pairs without the packet-terminating NUL are malformed.
+  let mut truncated = Vec::new();
+  truncated.extend_from_slice(&0_u32.to_be_bytes());
+  truncated.extend_from_slice(&PROTOCOL_VERSION_3.to_be_bytes());
+  truncated.extend_from_slice(b"user\0alice\0");
+  let len = truncated.len() as u32;
+  truncated[..4].copy_from_slice(&len.to_be_bytes());
+  assert!(matches!(
+    FeStartupPacket::parse_one(&truncated),
+    Err(ProtoError::MissingNul)
+  ));
+}
+
+#[test]
+fn error_response_prefers_non_localized_severity() {
+  fn field(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(value);
+    out.push(0);
+  }
+
+  fn frame(pair_li: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for &(tag, value) in pair_li {
+      field(&mut body, tag, value);
+    }
+    body.push(0);
+    let mut raw = vec![b'E'];
+    raw.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    raw.extend_from_slice(&body);
+    raw
+  }
+
+  // Localized `S` arrives after the authoritative `V`.
+  let raw = frame(&[
+    (b'S', b"WARNUNG"),
+    (b'V', b"WARNING"),
+    (b'C', b"00000"),
+    (b'M', b"x"),
+  ]);
+  let BeMessage::ErrorResponse(response) = BeMessage::parse_frame(&raw).unwrap() else {
+    panic!("expected an error response");
+  };
+  assert_eq!(response.severity, Severity::Warning);
+
+  // `V` arriving before `S` makes the later localized value inert.
+  let raw = frame(&[
+    (b'V', b"WARNING"),
+    (b'S', b"WARNUNG"),
+    (b'C', b"00000"),
+    (b'M', b"x"),
+  ]);
+  let BeMessage::ErrorResponse(response) = BeMessage::parse_frame(&raw).unwrap() else {
+    panic!("expected an error response");
+  };
+  assert_eq!(response.severity, Severity::Warning);
+}
+
+#[test]
+fn sasl_mechanism_list_rejects_empty_names() {
+  let mut out = Vec::new();
+  assert!(matches!(
+    BeMessage::AuthenticationSasl {
+      method_li: Cow::Owned(vec![""]),
+    }
+    .encode(&mut out),
+    Err(ProtoError::BadValue("SASL method"))
+  ));
+  assert!(out.is_empty());
 }

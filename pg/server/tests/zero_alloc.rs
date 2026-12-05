@@ -15,8 +15,8 @@ use anydb_engine_spi::{
   DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, IdleTlsMode,
   InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
-use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener};
-use anydb_pg_net::{Incoming, Shutdown};
+use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
+use anydb_pg_net::Incoming;
 use anydb_pg_proto::{
   BeMessage, BindMessage, DataRowFieldList, DescribeMessage, ExecuteMessage, FeMessage,
   FieldDescription, FormatCode, PROTOCOL_VERSION_3, ParseMessage, StatementOrPortal,

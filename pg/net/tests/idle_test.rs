@@ -2,9 +2,8 @@
 
 use std::{io, net::Ipv4Addr, time::Duration};
 
-use anydb_pg_net::{
-  Conn, Error, IdleState, Incoming, Listener, NetCfg, StreamCfg, TlsMode, connect_tcp,
-};
+use anydb_net::TlsMode;
+use anydb_pg_net::{Conn, Error, IdleState, Incoming, Listener, NetCfg, StreamCfg, connect_tcp};
 use hio::{
   buf::WriteRentExt,
   idle::{IdleEvent, IdleKey, idle_set},

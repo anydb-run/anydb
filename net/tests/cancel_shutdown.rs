@@ -94,3 +94,75 @@ async fn cancel_router_delivers_and_shutdown_stops_service() -> io::Result<()> {
   service.await.map_err(|_| io::Error::other("join"))?;
   Ok(())
 }
+
+#[test]
+fn wrong_secret_does_not_cancel() -> io::Result<()> {
+  let registry = CancelRegistry::new();
+  let token = registry.register(7, &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+  let wrong = req(7, &[0xDE, 0xAD, 0xBE, 0xEE])?;
+  assert!(!registry.cancel(&wrong));
+  assert!(!token.is_aborted());
+
+  // A different length is rejected even when the prefix matches.
+  let short = req(7, &[0xDE, 0xAD, 0xBE, 0xEF, 0x00])?;
+  assert!(!registry.cancel(&short));
+  assert!(!token.is_aborted());
+
+  let right = req(7, &[0xDE, 0xAD, 0xBE, 0xEF])?;
+  assert!(registry.cancel(&right));
+  assert!(token.is_aborted());
+  Ok(())
+}
+
+#[test]
+fn long_secret_is_verified_byte_by_byte() -> io::Result<()> {
+  let registry = CancelRegistry::new();
+  let mut secret = [0x11_u8; 64];
+  secret[63] = 0x22;
+  let token = registry.register(9, &secret);
+
+  let mut wrong = secret;
+  wrong[63] ^= 0x01;
+  assert!(!registry.cancel(&req(9, &wrong)?));
+  assert!(!token.is_aborted());
+
+  assert!(registry.cancel(&req(9, &secret)?));
+  assert!(token.is_aborted());
+  Ok(())
+}
+
+#[test]
+fn unknown_pid_is_ignored() -> io::Result<()> {
+  let registry = CancelRegistry::new();
+  let token = registry.register(3, &[1, 2, 3, 4]);
+  assert!(!registry.cancel(&req(4, &[1, 2, 3, 4])?));
+  assert!(!token.is_aborted());
+  Ok(())
+}
+
+#[hio::test]
+async fn shutdown_wait_wakes_without_a_timer_poll() -> io::Result<()> {
+  let stop = Shutdown::new();
+  assert!(!stop.hit());
+
+  let waiter_stop = stop.clone();
+  let waiter = spawn_local(async move {
+    waiter_stop.wait().await;
+  });
+
+  yield_now().await;
+  stop.trigger();
+  assert!(stop.hit());
+
+  timeout(Duration::from_secs(5), waiter)
+    .await
+    .map_err(|_| io::Error::other("shutdown waiter never woke"))?
+    .map_err(|_| io::Error::other("join"))?;
+
+  // A trigger that landed before `wait` still completes without a timer.
+  timeout(Duration::from_secs(5), stop.wait())
+    .await
+    .map_err(|_| io::Error::other("already-triggered wait blocked"))?;
+  Ok(())
+}

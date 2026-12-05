@@ -20,11 +20,12 @@ use anydb_engine_spi::{
   HandshakeOutcome, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn,
   ResumedConn as NetResumedConn, RunOutcome,
 };
-use anydb_net::{CoreCfg, CoreHook, CoreServer, CoreStat};
+use anydb_net::{
+  CancelRegistry, CancelReq, CoreCfg, CoreHook, CoreServer, CoreStat, IoStream, Shutdown,
+};
 use anydb_pg_err::{PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION};
 use anydb_pg_net::{
-  CancelRegistry, CancelReq, Conn, Error as AnydbPgNetError, IdleState, Incoming, IoStream,
-  Listener, NetCfg, Shutdown, negotiate,
+  Conn, Error as AnydbPgNetError, IdleState, Incoming, Listener, NetCfg, negotiate,
 };
 use anydb_pg_proto::{
   BeMessage, CLIENT_ENCODING, DATE_STYLE, INTEGER_DATETIMES, SERVER_ENCODING, SERVER_VERSION,
@@ -278,7 +279,7 @@ where
   where
     O: SessionOpenSpi<Session = S, Repl = R> + 'static,
   {
-    let (net_listener, net_cfg) = listener.into_parts();
+    let (net_listener, net_cfg) = listener.into_raw();
     let cancel_port = self.cancel.as_ref().map(|cancel| cancel.port.clone());
     let stat = self.stat.clone();
     let core_cfg = CoreCfg {
@@ -1020,7 +1021,7 @@ async fn write_startup_done(
     conn,
     &BeMessage::BackendKeyData {
       process_id: pid as i32,
-      secret: Cow::Owned(secret.to_vec()),
+      secret: secret.to_vec().into(),
     },
   )?;
   encode::send_ready(conn, TxnState::Idle)?;

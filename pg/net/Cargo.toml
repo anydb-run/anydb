@@ -16,22 +16,13 @@ workspace = true
 [dependencies]
 hio = { workspace = true, default-features = false, features = [
   "tcp",
-  "udp",
   "uds",
   "dns",
   "signal",
-  "chan",
-  "mesh",
   "sync",
-  "macro",
   "tls",
   "ext"
 ] }
-# `hio/tls` enables the kTLS offload path on Linux without this crate naming an
-# operating system. The direct dependency stays for the few types the facade
-# does not re-export under their historical names.
-hio_tls.workspace = true
-hio_trait.workspace = true
 hipstr = "0.8.2"
 log = "0.4.35"
 anydb_base.workspace = true
@@ -42,7 +33,7 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 ctor = "1.0.14"
-hio = { workspace = true, features = ["idle-poll"] }
+hio = { workspace = true, features = ["idle-poll", "macro"] }
 log_init = "0.1.40"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.48", default-features = false, features = [

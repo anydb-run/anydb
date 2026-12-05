@@ -14,7 +14,7 @@ use anydb::{
   run_slot_coordinator, slot_coordinator_channel,
 };
 use anydb_catalog::CatalogInvalidation;
-use anydb_pg_net::Shutdown;
+use anydb_net::Shutdown;
 use anydb_pg_spi::{AuthLookupSpi, LoginReq};
 use anydb_srv::{config, server};
 use clap_args::clap::Command;

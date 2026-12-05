@@ -287,6 +287,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     state
       .apply(
         &push_pgoutput_frame(&PgOutputMsg::Insert {
+          stream_xid: None,
           rel_id: 9999,
           tuple: TupleData {
             col_li: vec![
@@ -349,6 +350,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     state
       .apply(
         &push_pgoutput_frame(&PgOutputMsg::Insert {
+          stream_xid: None,
           rel_id: 9999,
           tuple: TupleData {
             col_li: vec![
@@ -376,6 +378,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     state
       .apply(
         &push_pgoutput_frame(&PgOutputMsg::Update {
+          stream_xid: None,
           rel_id: 9999,
           old: Some(OldTuple::Key(TupleData {
             col_li: vec![TupleValue::Text(b"1")],
@@ -453,6 +456,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     state
       .apply(
         &push_pgoutput_frame(&PgOutputMsg::Delete {
+          stream_xid: None,
           rel_id: 9999,
           old: OldTuple::Key(TupleData {
             col_li: vec![TupleValue::Text(b"1")],
