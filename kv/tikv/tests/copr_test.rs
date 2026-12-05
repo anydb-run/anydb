@@ -638,3 +638,24 @@ fn mod_uses_the_wider_operand_type() -> TestResult {
   assert_eq!(expr.sig, ScalarFuncSig::ModInt as i32);
   Ok(())
 }
+
+#[test]
+fn field_type_maps_stage_one_extended_types() {
+  let shape = |kind| {
+    let field = anydb_kv::field_type(kind);
+    (field.tp, field.flag, field.collate)
+  };
+  let int = shape(SqlType::Int8);
+  assert_eq!(shape(SqlType::Year), int);
+  let uint = shape(SqlType::Uint8);
+  for kind in [SqlType::Oid, SqlType::Set64, SqlType::Xid, SqlType::Cid] {
+    assert_eq!(shape(kind), uint);
+  }
+  assert_eq!(shape(SqlType::BinaryFloat), shape(SqlType::Float4));
+  assert_eq!(shape(SqlType::BinaryDouble), shape(SqlType::Float8));
+  let blob = shape(SqlType::Bytea);
+  for kind in [SqlType::Raw, SqlType::Blob] {
+    assert_eq!(shape(kind), blob);
+  }
+  assert_eq!(shape(SqlType::Clob), shape(SqlType::Text));
+}

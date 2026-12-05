@@ -913,6 +913,7 @@ fn is_integer_type(kind: SqlType) -> bool {
       | SqlType::Uint8
       | SqlType::Int128
       | SqlType::Uint128
+      | SqlType::Year
   )
 }
 
@@ -921,7 +922,7 @@ fn is_integer_type(kind: SqlType) -> bool {
 fn integer_rank(kind: SqlType) -> u8 {
   match kind {
     SqlType::Int1 | SqlType::Uint1 => 1,
-    SqlType::Int2 | SqlType::Uint2 => 2,
+    SqlType::Int2 | SqlType::Uint2 | SqlType::Year => 2,
     SqlType::Int4 | SqlType::Uint4 => 4,
     SqlType::Int8 | SqlType::Uint8 => 8,
     _ => 16,
@@ -936,11 +937,18 @@ fn kind_of(kind: SqlType) -> Kind {
     | SqlType::Int2
     | SqlType::Int4
     | SqlType::Int8
-    | SqlType::Int128 => Kind::Int,
-    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128 => {
-      Kind::Uint
-    }
-    SqlType::Float4 | SqlType::Float8 => Kind::Real,
+    | SqlType::Int128
+    | SqlType::Year => Kind::Int,
+    SqlType::Uint1
+    | SqlType::Uint2
+    | SqlType::Uint4
+    | SqlType::Uint8
+    | SqlType::Uint128
+    | SqlType::Oid
+    | SqlType::Set64
+    | SqlType::Xid
+    | SqlType::Cid => Kind::Uint,
+    SqlType::Float4 | SqlType::Float8 | SqlType::BinaryFloat | SqlType::BinaryDouble => Kind::Real,
     SqlType::Numeric | SqlType::Money => Kind::Decimal,
     SqlType::Text
     | SqlType::Varchar
@@ -948,7 +956,10 @@ fn kind_of(kind: SqlType) -> Kind {
     | SqlType::Char
     | SqlType::Name
     | SqlType::Bytea
-    | SqlType::Uuid => Kind::Str,
+    | SqlType::Uuid
+    | SqlType::Clob
+    | SqlType::Raw
+    | SqlType::Blob => Kind::Str,
     SqlType::Date | SqlType::Time | SqlType::Timestamp | SqlType::TimestampTz => Kind::Time,
     SqlType::Interval => Kind::Duration,
     SqlType::Json | SqlType::Jsonb => Kind::Json,
@@ -1830,22 +1841,32 @@ pub fn field_type(kind: SqlType) -> FieldType {
     | SqlType::Int2
     | SqlType::Int4
     | SqlType::Int8
-    | SqlType::Int128 => (TP_LONG_LONG, 0, COLLATE_BINARY),
-    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128 => {
-      (TP_LONG_LONG, UNSIGNED_FLAG, COLLATE_BINARY)
-    }
-    SqlType::Float4 => (TP_FLOAT, 0, COLLATE_BINARY),
-    SqlType::Float8 => (TP_DOUBLE, 0, COLLATE_BINARY),
+    | SqlType::Int128
+    | SqlType::Year => (TP_LONG_LONG, 0, COLLATE_BINARY),
+    SqlType::Uint1
+    | SqlType::Uint2
+    | SqlType::Uint4
+    | SqlType::Uint8
+    | SqlType::Uint128
+    | SqlType::Oid
+    | SqlType::Set64
+    | SqlType::Xid
+    | SqlType::Cid => (TP_LONG_LONG, UNSIGNED_FLAG, COLLATE_BINARY),
+    SqlType::Float4 | SqlType::BinaryFloat => (TP_FLOAT, 0, COLLATE_BINARY),
+    SqlType::Float8 | SqlType::BinaryDouble => (TP_DOUBLE, 0, COLLATE_BINARY),
     SqlType::Numeric | SqlType::Money => (TP_NEW_DECIMAL, 0, COLLATE_BINARY),
     SqlType::Date => (TP_DATE, 0, COLLATE_BINARY),
     SqlType::Time | SqlType::Interval => (TP_DURATION, 0, COLLATE_BINARY),
     SqlType::Timestamp | SqlType::TimestampTz => (TP_TIMESTAMP, 0, COLLATE_BINARY),
-    SqlType::Bytea => (TP_BLOB, 0, COLLATE_BINARY),
+    SqlType::Bytea | SqlType::Raw | SqlType::Blob => (TP_BLOB, 0, COLLATE_BINARY),
     SqlType::Vector => (TP_VECTOR_FLOAT32, 0, COLLATE_BINARY),
     SqlType::Json | SqlType::Jsonb => (TP_BLOB, 0, COLLATE_BINARY),
-    SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Char | SqlType::Name => {
-      (TP_VAR_STRING, 0, COLLATE_UTF8MB4_BIN)
-    }
+    SqlType::Text
+    | SqlType::Varchar
+    | SqlType::Bpchar
+    | SqlType::Char
+    | SqlType::Name
+    | SqlType::Clob => (TP_VAR_STRING, 0, COLLATE_UTF8MB4_BIN),
     // The coprocessor compares UUIDs by their opaque sixteen-byte form.
     SqlType::Uuid => (TP_BLOB, 0, COLLATE_BINARY),
     _ => (TP_VAR_STRING, 0, COLLATE_UTF8MB4_BIN),

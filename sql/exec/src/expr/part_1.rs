@@ -1,5 +1,3 @@
-use anydb_base::JsonbKind;
-
 /// Result lane an expression reads from a materialized operator row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotLane {
@@ -590,110 +588,9 @@ fn cmp_vector(left: &[f32], right: &[f32]) -> Ordering {
 
 fn cmp_jsonb_bytes(left: &[u8], right: &[u8]) -> Ordering {
   match (JsonbRef::from_bytes(left), JsonbRef::from_bytes(right)) {
-    (Some(left), Some(right)) => cmp_jsonb_ref(&left, &right),
+    (Some(left), Some(right)) => left.cmp(&right),
     (None, None) => left.cmp(right),
     (Some(_), None) => Ordering::Greater,
     (None, Some(_)) => Ordering::Less,
   }
-}
-
-const fn jsonb_rank(kind: anydb_base::JsonbKind) -> u8 {
-  match kind {
-    JsonbKind::Null => 0,
-    JsonbKind::String => 1,
-    JsonbKind::Number => 2,
-    JsonbKind::Bool => 3,
-    JsonbKind::Array => 4,
-    JsonbKind::Object => 5,
-  }
-}
-
-fn cmp_jsonb_ref(left: &JsonbRef<'_>, right: &JsonbRef<'_>) -> Ordering {
-  match (left.kind(), right.kind()) {
-    (JsonbKind::Object, JsonbKind::Object) => {
-      let left_cnt = left.object_len().unwrap_or(0);
-      let right_cnt = right.object_len().unwrap_or(0);
-      match left_cnt.cmp(&right_cnt) {
-        Ordering::Equal => {}
-        order => return order,
-      }
-      for index in 0..left_cnt {
-        let (Some((left_key, left_value)), Some((right_key, right_value))) =
-          (left.object_pair(index), right.object_pair(index))
-        else {
-          break;
-        };
-        match left_key.cmp(right_key) {
-          Ordering::Equal => {}
-          order => return order,
-        }
-        match cmp_jsonb_val(&left_value, &right_value) {
-          Ordering::Equal => {}
-          order => return order,
-        }
-      }
-      Ordering::Equal
-    }
-    (JsonbKind::Array, JsonbKind::Array) => {
-      let left_cnt = left.array_len().unwrap_or(0);
-      let right_cnt = right.array_len().unwrap_or(0);
-      match left_cnt.cmp(&right_cnt) {
-        Ordering::Equal => {}
-        order => return order,
-      }
-      for index in 0..left_cnt {
-        let (Some(left_value), Some(right_value)) =
-          (left.get_index_usize(index), right.get_index_usize(index))
-        else {
-          break;
-        };
-        match cmp_jsonb_val(&left_value, &right_value) {
-          Ordering::Equal => {}
-          order => return order,
-        }
-      }
-      Ordering::Equal
-    }
-    (left_kind, right_kind) => jsonb_rank(left_kind).cmp(&jsonb_rank(right_kind)),
-  }
-}
-
-fn cmp_jsonb_val(
-  left: &anydb_base::JsonbValRef<'_>,
-  right: &anydb_base::JsonbValRef<'_>,
-) -> Ordering {
-  match (left.kind(), right.kind()) {
-    (JsonbKind::Object, JsonbKind::Object) | (JsonbKind::Array, JsonbKind::Array) => {
-      match (left.as_container(), right.as_container()) {
-        (Some(left), Some(right)) => cmp_jsonb_ref(&left, &right),
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
-        (None, None) => Ordering::Equal,
-      }
-    }
-    (JsonbKind::Number, JsonbKind::Number) => cmp_f64(jsonb_number(left), jsonb_number(right)),
-    (JsonbKind::String, JsonbKind::String) => left
-      .as_str()
-      .unwrap_or_default()
-      .cmp(right.as_str().unwrap_or_default()),
-    (JsonbKind::Bool, JsonbKind::Bool) => left
-      .as_bool()
-      .unwrap_or(false)
-      .cmp(&right.as_bool().unwrap_or(false)),
-    (left_kind, right_kind) => jsonb_rank(left_kind).cmp(&jsonb_rank(right_kind)),
-  }
-}
-
-fn jsonb_number(value: &anydb_base::JsonbValRef<'_>) -> f64 {
-  if let Some(integer) = value.as_i64() {
-    return integer as f64;
-  }
-  let mut raw = Vec::with_capacity(24);
-  if value.write_text(&mut raw) {
-    return from_utf8(&raw)
-      .ok()
-      .and_then(|text| text.parse().ok())
-      .unwrap_or(0.0);
-  }
-  0.0
 }

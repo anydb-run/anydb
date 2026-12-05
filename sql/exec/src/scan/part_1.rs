@@ -409,7 +409,7 @@ fn copr_value(value: &CoprValue, ty: SqlType) -> OwnedDatum {
     CoprValue::Int(raw) => copr_int(*raw, ty),
     CoprValue::Uint(raw) => copr_uint(*raw, ty),
     CoprValue::Float(raw) => match ty {
-      SqlType::Float4 => OwnedDatum::Float4(*raw as f32),
+      SqlType::Float4 | SqlType::BinaryFloat => OwnedDatum::Float4(*raw as f32),
       SqlType::Numeric | SqlType::Money => numeric_from_text(&raw.to_string()),
       ty if is_text_ty(ty) => OwnedDatum::Text(raw.to_string().into()),
       _ => OwnedDatum::Float8(*raw),
@@ -430,7 +430,7 @@ fn copr_int(raw: i64, ty: SqlType) -> OwnedDatum {
     SqlType::Int1 => {
       OwnedDatum::Int1(i8::try_from(raw).unwrap_or(if raw < 0 { i8::MIN } else { i8::MAX }))
     }
-    SqlType::Int2 => {
+    SqlType::Int2 | SqlType::Year => {
       OwnedDatum::Int2(i16::try_from(raw).unwrap_or(if raw < 0 { i16::MIN } else { i16::MAX }))
     }
     SqlType::Int4 => {
@@ -445,14 +445,14 @@ fn copr_int(raw: i64, ty: SqlType) -> OwnedDatum {
     SqlType::Uint4 => {
       OwnedDatum::Uint4(u32::try_from(raw).unwrap_or(if raw < 0 { u32::MIN } else { u32::MAX }))
     }
-    SqlType::Uint8 | SqlType::Xid | SqlType::Cid => {
+    SqlType::Uint8 | SqlType::Xid | SqlType::Cid | SqlType::Set64 => {
       OwnedDatum::Uint8(u64::try_from(raw).unwrap_or_default())
     }
     SqlType::Int128 => OwnedDatum::Int128(i128::from(raw)),
     SqlType::Uint128 => OwnedDatum::Uint128(u128::try_from(raw).unwrap_or_default()),
     SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).unwrap_or_default()),
-    SqlType::Float4 => OwnedDatum::Float4(raw as f32),
-    SqlType::Float8 => OwnedDatum::Float8(raw as f64),
+    SqlType::Float4 | SqlType::BinaryFloat => OwnedDatum::Float4(raw as f32),
+    SqlType::Float8 | SqlType::BinaryDouble => OwnedDatum::Float8(raw as f64),
     SqlType::Numeric | SqlType::Money => numeric_from_text(&raw.to_string()),
     SqlType::Date => {
       OwnedDatum::Date(i32::try_from(raw).unwrap_or(if raw < 0 { i32::MIN } else { i32::MAX }))
@@ -476,7 +476,7 @@ fn copr_int(raw: i64, ty: SqlType) -> OwnedDatum {
 fn copr_uint(raw: u64, ty: SqlType) -> OwnedDatum {
   match ty {
     SqlType::Int1 => OwnedDatum::Int1(i8::try_from(raw).unwrap_or(i8::MAX)),
-    SqlType::Int2 => OwnedDatum::Int2(i16::try_from(raw).unwrap_or(i16::MAX)),
+    SqlType::Int2 | SqlType::Year => OwnedDatum::Int2(i16::try_from(raw).unwrap_or(i16::MAX)),
     SqlType::Int4 => OwnedDatum::Int4(i32::try_from(raw).unwrap_or(i32::MAX)),
     SqlType::Int8 => OwnedDatum::Int8(i64::try_from(raw).unwrap_or(i64::MAX)),
     SqlType::Uint1 => OwnedDatum::Uint1(u8::try_from(raw).unwrap_or(u8::MAX)),
@@ -507,6 +507,7 @@ fn is_text_ty(ty: SqlType) -> bool {
       | SqlType::Char
       | SqlType::Bpchar
       | SqlType::Name
+      | SqlType::Clob
       | SqlType::Unknown
   )
 }
@@ -517,7 +518,9 @@ fn copr_text(raw: &str, ty: SqlType) -> OwnedDatum {
       raw.to_ascii_lowercase().as_str(),
       "t" | "true" | "1"
     )),
-    SqlType::Bytea => OwnedDatum::Bytea(raw.as_bytes().to_vec().into()),
+    SqlType::Bytea | SqlType::Raw | SqlType::Blob => {
+      OwnedDatum::Bytea(raw.as_bytes().to_vec().into())
+    }
     SqlType::Jsonb | SqlType::Json => jsonb_from_text(raw),
     SqlType::Uuid => raw.parse().map_or_else(
       |_| OwnedDatum::Text(raw.to_owned().into()),
