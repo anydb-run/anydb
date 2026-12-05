@@ -11,7 +11,9 @@
 //! delete range drop expired buckets without touching another tenant.
 
 use anydb_base::{EngineKind, KeyBound, KeyRange};
-use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, encode_i64};
+use anydb_tuple::{
+  ID_LEN, KeyBuf, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, encode_i64, push_record_prefix,
+};
 
 use crate::bucket::UsageKey;
 
@@ -36,9 +38,7 @@ const TENANT_KEY_LEN: usize = PREFIX_LEN + TENANT_TAIL_LEN;
 /// Builds `b't' || encode_i64(table_id) || b"_r"` with exact tail capacity.
 fn table_prefix_with(table_id: i64, tail_len: usize) -> KeyBuf {
   let mut out = KeyBuf::with_capacity(PREFIX_LEN + tail_len);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(table_id));
-  out.extend_from_slice(&RECORD_PREFIX_SEP);
+  push_record_prefix(&mut out, table_id);
   out
 }
 

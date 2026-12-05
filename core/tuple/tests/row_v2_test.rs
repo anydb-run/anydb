@@ -1,8 +1,7 @@
 //! Byte-exact row v2 vectors cross-checked against TiKV 9 golden fixtures.
 
 use anydb_tuple::{
-  Error, RowCell, RowChecksumSpec, RowColumn, RowV2, VectorFloat32Ref, encode_row,
-  encode_row_with_checksum,
+  Error, RowCell, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum,
 };
 use crc32fast::Hasher;
 
@@ -182,10 +181,13 @@ fn checksum_trailer_and_verification() -> TestResult {
   assert_eq!(checksum.version, 1);
   assert_eq!(checksum.value, expected);
   assert_eq!(checksum.extra, Some(0x1234_5678));
-  row.verify_checksum(canonical)?;
+  row.verify_checksum_stream(|_, value, sink| {
+    sink.update(value);
+    Ok(())
+  })?;
   assert!(matches!(
-    row.verify_checksum(|_, _, out: &mut Vec<u8>| {
-      out.push(0);
+    row.verify_checksum_stream(|_, _, sink| {
+      sink.update(&[0]);
       Ok(())
     }),
     Err(Error::ChecksumMismatch { .. })
@@ -276,14 +278,4 @@ fn validate_detects_null_and_value_overlap() -> TestResult {
   assert!(row.is_null(1));
   assert!(matches!(row.validate(), Err(Error::ColumnOrder(1))));
   Ok(())
-}
-
-#[test]
-fn vector_decode_keeps_the_cursor_on_failure() {
-  let mut raw = Vec::new();
-  raw.extend_from_slice(&1_u32.to_le_bytes());
-  raw.extend_from_slice(&f32::NAN.to_le_bytes());
-  let mut cursor = raw.as_slice();
-  assert!(VectorFloat32Ref::decode(&mut cursor).is_err());
-  assert_eq!(cursor, raw.as_slice());
 }

@@ -460,6 +460,7 @@ dependencies = [
  "anydb_expr",
  "anydb_flow",
  "anydb_grpc",
+ "anydb_int",
  "anydb_kv",
  "anydb_kv_proto",
  "anydb_tuple",

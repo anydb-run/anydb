@@ -1,4 +1,4 @@
-//! Comparable datum vectors and PostgreSQL float ordering.
+//! Comparable datum vector and PostgreSQL float ordering.
 
 use std::borrow::Cow;
 
@@ -294,7 +294,7 @@ fn invalid_tag_is_rejected() {
 }
 
 #[test]
-fn split_datum_rejects_truncated_and_malformed_frames() {
+fn split_datum_rejects_truncated_and_malformed_frame() {
   let bad_li = [
     &[BYTES_TAG, 1, 2, 3][..],
     &[BYTES_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF][..],
@@ -312,6 +312,18 @@ fn varint_rejects_overflow_above_64_bits() -> TestResult {
   assert!(decode_var_u64(&raw).is_err());
   raw[9] = 0x01;
   assert_eq!(decode_var_u64(&raw)?, (1_u64 << 63, 10));
+  Ok(())
+}
+
+#[test]
+fn lone_bytes_tag_decodes_as_min() -> TestResult {
+  let mut cursor = [BYTES_TAG].as_slice();
+  assert_eq!(decode(&mut cursor)?, KeyDatum::Min);
+  assert!(cursor.is_empty());
+
+  let (head, tail) = split_datum(&[BYTES_TAG])?;
+  assert_eq!(head, &[BYTES_TAG]);
+  assert!(tail.is_empty());
   Ok(())
 }
 

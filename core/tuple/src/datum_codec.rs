@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 
 use crate::{
+  decimal,
   error::{Error, Result},
   key_codec::{TupleBuf, checked_memcmp_len, decode_i64, decode_memcmp, encode_i64, encode_memcmp},
   vector::VectorFloat32Ref,
@@ -153,7 +154,7 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
       out.extend_from_slice(&bit.to_be_bytes());
     }
     KeyDatum::Decimal(raw) => {
-      if decimal_len(raw)? != raw.len() {
+      if decimal::encoded_len(raw)? != raw.len() {
         return Err(Error::Decimal);
       }
       out.push(DECIMAL_TAG);
@@ -185,6 +186,9 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
     .ok_or(Error::UnexpectedEof("datum tag"))?;
   let (value, consumed) = match tag {
     NIL_TAG => (KeyDatum::Null, 0),
+    // A lone `KeyDatum::Min` carries the tag without a frame, mirroring
+    // `encode` and `split_datum`.
+    BYTES_TAG if rest.is_empty() => (KeyDatum::Min, 0),
     BYTES_TAG => {
       let (raw, used) = decode_memcmp(rest)?;
       (KeyDatum::Bytea(Cow::Owned(raw)), used)
@@ -222,7 +226,7 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
       )
     }
     DECIMAL_TAG => {
-      let len = decimal_len(rest)?;
+      let len = decimal::encoded_len(rest)?;
       let raw = rest
         .get(..len)
         .ok_or(Error::UnexpectedEof("decimal datum"))?;
@@ -284,7 +288,7 @@ pub fn split_datum(data: &[u8]) -> Result<DatumSplit<'_>> {
         })?
     }
     INT_TAG | UINT_TAG | FLOAT_TAG | DURATION_TAG => 8,
-    DECIMAL_TAG => decimal_len(rest)?,
+    DECIMAL_TAG => decimal::encoded_len(rest)?,
     VAR_INT_TAG | VAR_UINT_TAG => {
       let (_, used) = decode_var_u64(rest)?;
       used
@@ -368,39 +372,6 @@ pub fn decode_comparable_f64(bit: u64) -> f64 {
   f64::from_bits(raw)
 }
 
-/// Number of digits grouped into one decimal word.
-const DIGITS_PER_WORD: usize = 9;
-/// Width of one decimal word.
-const WORD_SIZE: usize = 4;
-/// Bytes needed for `n` leading decimal digits.
-const DIG_2_BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
-
-/// Length of one TiKV `MyDecimal` payload including its two-byte header.
-fn decimal_len(raw: &[u8]) -> Result<usize> {
-  let (&precision, tail) = raw.split_first().ok_or(Error::Decimal)?;
-  let (&fraction, _) = tail.split_first().ok_or(Error::Decimal)?;
-  // TiKV `DecimalDecoder::read_decimal` requires a non-zero precision of at
-  // most 81 digits and at least one payload byte carrying the sign.
-  if precision == 0 || precision > 81 || precision < fraction {
-    return Err(Error::Decimal);
-  }
-  let int_cnt = usize::from(precision - fraction);
-  let frac_cnt = usize::from(fraction);
-  let int_word = int_cnt / DIGITS_PER_WORD;
-  let frac_word = frac_cnt / DIGITS_PER_WORD;
-  let int_left = int_cnt - int_word * DIGITS_PER_WORD;
-  let frac_left = frac_cnt - frac_word * DIGITS_PER_WORD;
-  let len = 2
-    + int_word * WORD_SIZE
-    + DIG_2_BYTES[int_left]
-    + frac_word * WORD_SIZE
-    + DIG_2_BYTES[frac_left];
-  if len < 3 || raw.len() < len {
-    return Err(Error::UnexpectedEof("decimal datum"));
-  }
-  Ok(len)
-}
-
 /// Length of one binary JSON payload including its type byte.
 fn json_len(raw: &[u8]) -> Result<usize> {
   let (&tag, value) = raw.split_first().ok_or(Error::Json)?;
@@ -449,7 +420,7 @@ fn json_len(raw: &[u8]) -> Result<usize> {
 }
 
 /// Writes an unsigned varint exactly as TiKV `encode_var_u64`.
-pub fn encode_var_u64<B: TupleBuf>(mut value: u64, out: &mut B) {
+fn encode_var_u64<B: TupleBuf>(mut value: u64, out: &mut B) {
   out.reserve(10);
   while value >= 0x80 {
     out.push(0x80 | (value & 0x7F) as u8);
@@ -459,7 +430,7 @@ pub fn encode_var_u64<B: TupleBuf>(mut value: u64, out: &mut B) {
 }
 
 /// Writes a signed varint exactly as TiKV `encode_var_i64`.
-pub fn encode_var_i64<B: TupleBuf>(value: i64, out: &mut B) {
+fn encode_var_i64<B: TupleBuf>(value: i64, out: &mut B) {
   let mut raw = (value as u64) << 1;
   if value < 0 {
     raw = !raw;

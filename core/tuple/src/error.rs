@@ -92,6 +92,10 @@ pub enum Error {
   #[error("vector byte length {0} is not a multiple of 4")]
   VectorLength(usize),
 
+  /// A vector element count does not fit the wire `u32` dimension header.
+  #[error("vector dimension {0} exceeds the u32 wire header")]
+  VectorDimTooLarge(usize),
+
   /// A vector contains `NaN` or infinity at the reported element.
   #[error("vector element {0} is not finite")]
   VectorNotFinite(usize),
@@ -119,7 +123,9 @@ impl From<Error> for anydb_base::Error {
     use anydb_base::Error as Base;
     match error {
       Error::VectorNotFinite(_) => Base::NumericNotFinite,
-      Error::VectorLength(_) | Error::VectorDimMismatch { .. } => Base::DatumType,
+      Error::VectorLength(_) | Error::VectorDimTooLarge(_) | Error::VectorDimMismatch { .. } => {
+        Base::DatumType
+      }
       Error::LittleEndianOnly => Base::Unsupported("big-endian vector codec"),
       Error::OffsetOverflow => Base::NumericOutOfRange("row value offset"),
       Error::InvalidColumnId(_) | Error::ColumnIdTooLarge(..) => {

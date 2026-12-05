@@ -34,9 +34,16 @@ impl<'a> VectorFloat32Ref<'a> {
   pub const EMPTY: Self = Self { raw: &[] };
 
   /// Validates a raw little-endian payload.
+  ///
+  /// The element count must also fit the wire `u32` dimension header, so
+  /// [`Self::encode`] never truncates it.
   pub fn new(raw: &'a [u8]) -> Result<Self> {
     if !raw.len().is_multiple_of(F32_LEN) {
       return Err(Error::VectorLength(raw.len()));
+    }
+    let dim = raw.len() / F32_LEN;
+    if u32::try_from(dim).is_err() {
+      return Err(Error::VectorDimTooLarge(dim));
     }
     let (chunk_li, _) = raw.as_chunks::<F32_LEN>();
     for (index, chunk) in chunk_li.iter().enumerate() {
