@@ -6,12 +6,11 @@
 //! through to the exact hash bucket. SQL `NULL` never enters an equi-join
 //! filter, and a build side containing `NULL` disables `NOT IN` short-circuiting.
 
-use core::{iter::repeat_n, str::from_utf8};
+use core::{hash::Hasher, iter::repeat_n, str::from_utf8};
 
 use anydb_base::{JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, OwnedDatum, PgNumeric, SqlType};
 use xor_filter::{
-  Bf8, Bf8Ref, Error as XorError, FastLocalBloom, FastLocalBloomRef, RangeDigestRef,
-  Result as XorResult, Scratch,
+  Bf8, Bf8Ref, Error as XorError, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch,
 };
 
 /// Builds at or below this key count use a single-pass cache-line Bloom.
@@ -24,6 +23,53 @@ pub const BLOB_BF8: u8 = 2;
 /// Blob tag of a sorted-run `RangeDigest`.
 pub const BLOB_RANGE: u8 = 3;
 
+/// Destination of one canonical encoding.
+///
+/// Encoding streams directly into an hasher for [`canonical_hash`], so a key
+/// never needs an intermediate `Vec<u8>`.
+trait ByteSink {
+  fn push_byte(&mut self, value: u8);
+  fn push_slice(&mut self, value: &[u8]);
+}
+
+impl ByteSink for Vec<u8> {
+  #[inline]
+  fn push_byte(&mut self, value: u8) {
+    self.push(value);
+  }
+
+  #[inline]
+  fn push_slice(&mut self, value: &[u8]) {
+    self.extend_from_slice(value);
+  }
+}
+
+struct HashSink(ihash::IHasher);
+
+impl<S: ByteSink + ?Sized> ByteSink for &mut S {
+  #[inline]
+  fn push_byte(&mut self, value: u8) {
+    (**self).push_byte(value);
+  }
+
+  #[inline]
+  fn push_slice(&mut self, value: &[u8]) {
+    (**self).push_slice(value);
+  }
+}
+
+impl ByteSink for HashSink {
+  #[inline]
+  fn push_byte(&mut self, value: u8) {
+    self.0.write(&[value]);
+  }
+
+  #[inline]
+  fn push_slice(&mut self, value: &[u8]) {
+    self.0.write(value);
+  }
+}
+
 /// Owned filter body.
 enum FilterBody {
   Bloom(FastLocalBloom),
@@ -35,24 +81,29 @@ enum FilterBody {
 /// `None` means SQL `NULL`, which never enters an equi-join filter.
 pub fn canonical_encode(key: &OwnedDatum, ty: SqlType) -> Option<Vec<u8>> {
   let mut out = Vec::with_capacity(16);
+  encode_into(key, ty, &mut out)?;
+  Some(out)
+}
+
+fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option<()> {
   match key {
     OwnedDatum::Null => return None,
     OwnedDatum::Bool(value) => {
-      out.push(0x10);
-      out.push(u8::from(*value));
+      out.push_byte(0x10);
+      out.push_byte(u8::from(*value));
     }
-    OwnedDatum::Int1(value) => encode_signed(&mut out, i128::from(*value)),
-    OwnedDatum::Int2(value) => encode_signed(&mut out, i128::from(*value)),
-    OwnedDatum::Int4(value) => encode_signed(&mut out, i128::from(*value)),
-    OwnedDatum::Int8(value) => encode_signed(&mut out, i128::from(*value)),
-    OwnedDatum::Int128(value) => encode_signed(&mut out, *value),
-    OwnedDatum::Uint1(value) => encode_unsigned(&mut out, u128::from(*value)),
-    OwnedDatum::Uint2(value) => encode_unsigned(&mut out, u128::from(*value)),
-    OwnedDatum::Uint4(value) => encode_unsigned(&mut out, u128::from(*value)),
-    OwnedDatum::Uint8(value) => encode_unsigned(&mut out, u128::from(*value)),
-    OwnedDatum::Uint128(value) => encode_unsigned(&mut out, *value),
-    OwnedDatum::Float4(value) => encode_float(&mut out, f64::from(*value)),
-    OwnedDatum::Float8(value) => encode_float(&mut out, *value),
+    OwnedDatum::Int1(value) => encode_number(out, f64::from(*value)),
+    OwnedDatum::Int2(value) => encode_number(out, f64::from(*value)),
+    OwnedDatum::Int4(value) => encode_number(out, f64::from(*value)),
+    OwnedDatum::Int8(value) => encode_number(out, *value as f64),
+    OwnedDatum::Int128(value) => encode_number(out, *value as f64),
+    OwnedDatum::Uint1(value) => encode_number(out, f64::from(*value)),
+    OwnedDatum::Uint2(value) => encode_number(out, f64::from(*value)),
+    OwnedDatum::Uint4(value) => encode_number(out, f64::from(*value)),
+    OwnedDatum::Uint8(value) => encode_number(out, *value as f64),
+    OwnedDatum::Uint128(value) => encode_number(out, *value as f64),
+    OwnedDatum::Float4(value) => encode_number(out, f64::from(*value)),
+    OwnedDatum::Float8(value) => encode_number(out, *value),
     OwnedDatum::Text(text) => {
       let raw = text.as_bytes();
       if ty == SqlType::Bpchar || ty == SqlType::Char {
@@ -60,27 +111,27 @@ pub fn canonical_encode(key: &OwnedDatum, ty: SqlType) -> Option<Vec<u8>> {
           .iter()
           .rposition(|byte| *byte != b' ')
           .map_or(0, |index| index + 1);
-        out.extend_from_slice(&raw[..end]);
+        out.push_slice(&raw[..end]);
       } else {
-        out.extend_from_slice(raw);
+        out.push_slice(raw);
       }
     }
-    OwnedDatum::Bytea(raw) => out.extend_from_slice(raw),
-    OwnedDatum::Uuid(value) => out.extend_from_slice(value.as_bytes()),
+    OwnedDatum::Bytea(raw) => out.push_slice(raw),
+    OwnedDatum::Uuid(value) => out.push_slice(value.as_bytes()),
     OwnedDatum::Timestamp(value) => {
-      out.extend_from_slice(&value.as_second().to_be_bytes());
-      out.extend_from_slice(&value.subsec_nanosecond().to_be_bytes());
+      out.push_slice(&value.as_second().to_be_bytes());
+      out.push_slice(&value.subsec_nanosecond().to_be_bytes());
     }
-    OwnedDatum::Date(value) => out.extend_from_slice(&value.to_be_bytes()),
-    OwnedDatum::Time(value) => out.extend_from_slice(&value.to_be_bytes()),
+    OwnedDatum::Date(value) => out.push_slice(&value.to_be_bytes()),
+    OwnedDatum::Time(value) => out.push_slice(&value.to_be_bytes()),
     OwnedDatum::TimeTz(value, offset) => {
-      out.extend_from_slice(&value.to_be_bytes());
-      out.extend_from_slice(&offset.to_be_bytes());
+      out.push_slice(&value.to_be_bytes());
+      out.push_slice(&offset.to_be_bytes());
     }
     OwnedDatum::Interval(value) => {
-      out.extend_from_slice(&value.month.to_be_bytes());
-      out.extend_from_slice(&value.day.to_be_bytes());
-      out.extend_from_slice(&value.micro.to_be_bytes());
+      out.push_slice(&value.month.to_be_bytes());
+      out.push_slice(&value.day.to_be_bytes());
+      out.push_slice(&value.micro.to_be_bytes());
     }
     OwnedDatum::Vector(value) => {
       for element in value {
@@ -89,47 +140,53 @@ pub fn canonical_encode(key: &OwnedDatum, ty: SqlType) -> Option<Vec<u8>> {
         } else {
           element.to_bits()
         };
-        out.extend_from_slice(&bits.to_be_bytes());
+        out.push_slice(&bits.to_be_bytes());
       }
     }
-    OwnedDatum::Oid(value) => out.extend_from_slice(&value.to_be_bytes()),
+    OwnedDatum::Oid(value) => out.push_slice(&value.to_be_bytes()),
     OwnedDatum::Jsonb(raw) => {
       if let Some(doc) = JsonbRef::from_bytes(raw) {
-        encode_canonical_jsonb_ref(doc, &mut out);
+        encode_canonical_jsonb_ref(doc, out);
       } else if let Ok(doc) = JsonbDoc::from_json_bytes(raw) {
-        encode_canonical_jsonb_ref(doc.as_ref(), &mut out);
+        encode_canonical_jsonb_ref(doc.as_ref(), out);
       } else {
-        out.extend_from_slice(raw);
+        out.push_slice(raw);
       }
     }
-    OwnedDatum::Inet(value) => out.extend_from_slice(value.to_string().as_bytes()),
+    OwnedDatum::Inet(value) => out.push_slice(value.to_string().as_bytes()),
     OwnedDatum::Numeric(value) => match value {
-      PgNumeric::NaN => out.extend_from_slice(b"\x01NaN"),
-      PgNumeric::Infinity => out.extend_from_slice(b"\x02+Inf"),
-      PgNumeric::NegInfinity => out.extend_from_slice(b"\x03-Inf"),
+      PgNumeric::NaN => encode_number(out, f64::NAN),
+      PgNumeric::Infinity => encode_number(out, f64::INFINITY),
+      PgNumeric::NegInfinity => encode_number(out, f64::NEG_INFINITY),
       PgNumeric::Small { .. } | PgNumeric::Big(_) => {
-        out.push(0x00);
-        if let Some(decimal) = value.to_big_decimal() {
-          out.extend_from_slice(decimal.normalized().to_string().as_bytes());
+        if let Some(number) = value.to_f64_lossy() {
+          encode_number(out, number);
+        } else {
+          out.push_byte(0x13);
+          if let Some(decimal) = value.to_big_decimal() {
+            out.push_slice(decimal.normalized().to_string().as_bytes());
+          }
         }
       }
     },
-    OwnedDatum::Array(value) => out.extend_from_slice(value.as_bytes()),
+    OwnedDatum::Array(value) => out.push_slice(value.as_bytes()),
   }
-  Some(out)
+  Some(())
 }
 
 /// Canonical hash shared by the build and probe sides.
 pub fn canonical_hash(key: &OwnedDatum, ty: SqlType) -> Option<u64> {
-  canonical_encode(key, ty).map(|raw| ihash::hash64(&raw))
+  let mut sink = HashSink(ihash::IHasher::new());
+  encode_into(key, ty, &mut sink)?;
+  Some(sink.0.finish())
 }
 
-fn encode_canonical_jsonb_ref(doc: JsonbRef<'_>, out: &mut Vec<u8>) {
+fn encode_canonical_jsonb_ref(doc: JsonbRef<'_>, out: &mut impl ByteSink) {
   match doc.kind() {
     JsonbKind::Array => {
       let cnt = doc.array_len().unwrap_or(0);
-      out.push(0x05);
-      out.extend_from_slice(&(cnt as u32).to_be_bytes());
+      out.push_byte(0x05);
+      out.push_slice(&(cnt as u32).to_be_bytes());
       for idx in 0..cnt {
         if let Some(elem) = doc.get_index(idx as i64) {
           encode_canonical_jsonb_val(elem, out);
@@ -138,12 +195,12 @@ fn encode_canonical_jsonb_ref(doc: JsonbRef<'_>, out: &mut Vec<u8>) {
     }
     JsonbKind::Object => {
       let cnt = doc.object_len().unwrap_or(0);
-      out.push(0x06);
-      out.extend_from_slice(&(cnt as u32).to_be_bytes());
+      out.push_byte(0x06);
+      out.push_slice(&(cnt as u32).to_be_bytes());
       for idx in 0..cnt {
         if let Some((key, val)) = doc.object_pair(idx) {
-          out.extend_from_slice(&(key.len() as u32).to_be_bytes());
-          out.extend_from_slice(key.as_bytes());
+          out.push_slice(&(key.len() as u32).to_be_bytes());
+          out.push_slice(key.as_bytes());
           encode_canonical_jsonb_val(val, out);
         }
       }
@@ -156,32 +213,32 @@ fn encode_canonical_jsonb_ref(doc: JsonbRef<'_>, out: &mut Vec<u8>) {
   }
 }
 
-fn encode_canonical_jsonb_val(val: JsonbValRef<'_>, out: &mut Vec<u8>) {
+fn encode_canonical_jsonb_val(val: JsonbValRef<'_>, out: &mut impl ByteSink) {
   if let Some(sub) = val.as_container() {
     encode_canonical_jsonb_ref(sub, out);
     return;
   }
   match val.kind() {
-    JsonbKind::Null => out.push(0x00),
+    JsonbKind::Null => out.push_byte(0x00),
     JsonbKind::Bool => {
-      out.push(if val.as_bool() == Some(true) {
+      out.push_byte(if val.as_bool() == Some(true) {
         0x02
       } else {
         0x01
       });
     }
     JsonbKind::String => {
-      out.push(0x04);
+      out.push_byte(0x04);
       let text = val.as_str().unwrap_or("");
-      out.extend_from_slice(&(text.len() as u32).to_be_bytes());
-      out.extend_from_slice(text.as_bytes());
+      out.push_slice(&(text.len() as u32).to_be_bytes());
+      out.push_slice(text.as_bytes());
     }
     JsonbKind::Number => {
-      out.push(0x03);
+      out.push_byte(0x03);
       if let Some(i) = val.as_i64() {
         let dec = PgNumeric::from(i).to_big_decimal();
         if let Some(d) = dec {
-          out.extend_from_slice(d.normalized().to_string().as_bytes());
+          out.push_slice(d.normalized().to_string().as_bytes());
         }
       } else {
         let mut tmp = Vec::new();
@@ -190,7 +247,7 @@ fn encode_canonical_jsonb_val(val: JsonbValRef<'_>, out: &mut Vec<u8>) {
           && let Ok(num) = text.parse::<PgNumeric>()
           && let Some(d) = num.to_big_decimal()
         {
-          out.extend_from_slice(d.normalized().to_string().as_bytes());
+          out.push_slice(d.normalized().to_string().as_bytes());
         }
       }
     }
@@ -314,22 +371,22 @@ impl RuntimeFilter {
     match &self.body {
       Some(FilterBody::Bloom(filter)) => {
         let desc = filter.desc();
-        out.push(BLOB_BLOOM);
-        out.extend_from_slice(&desc.seed.to_le_bytes());
-        out.extend_from_slice(&desc.block_n.to_le_bytes());
+        out.push_byte(BLOB_BLOOM);
+        out.push_slice(&desc.seed.to_le_bytes());
+        out.push_slice(&desc.block_n.to_le_bytes());
         let data = filter.as_bytes();
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(data);
+        out.push_slice(&(data.len() as u32).to_le_bytes());
+        out.push_slice(data);
       }
       Some(FilterBody::Bf8(filter)) => {
         let desc = filter.desc();
-        out.push(BLOB_BF8);
-        out.extend_from_slice(&(filter.len() as u32).to_le_bytes());
-        out.extend_from_slice(&desc.seed.to_le_bytes());
-        out.extend_from_slice(&desc.seg_len.to_le_bytes());
-        out.extend_from_slice(&desc.seg_count_len.to_le_bytes());
-        out.extend_from_slice(&(filter.bytes() as u32).to_le_bytes());
-        out.extend_from_slice(filter.fingerprint_li());
+        out.push_byte(BLOB_BF8);
+        out.push_slice(&(filter.len() as u32).to_le_bytes());
+        out.push_slice(&desc.seed.to_le_bytes());
+        out.push_slice(&desc.seg_len.to_le_bytes());
+        out.push_slice(&desc.seg_count_len.to_le_bytes());
+        out.push_slice(&(filter.bytes() as u32).to_le_bytes());
+        out.push_slice(filter.fingerprint_li());
       }
       None => return None,
     }
@@ -400,12 +457,12 @@ pub fn range_blob(digest: &xor_filter::RangeDigest) -> Vec<u8> {
   let desc = digest.desc();
   let data = digest.as_bytes();
   let mut out = Vec::with_capacity(17 + data.len());
-  out.push(BLOB_RANGE);
-  out.push(digest.max_len());
-  out.extend_from_slice(&desc.seed.to_le_bytes());
-  out.extend_from_slice(&desc.block_n.to_le_bytes());
-  out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-  out.extend_from_slice(data);
+  out.push_byte(BLOB_RANGE);
+  out.push_byte(digest.max_len());
+  out.push_slice(&desc.seed.to_le_bytes());
+  out.push_slice(&desc.block_n.to_le_bytes());
+  out.push_slice(&(data.len() as u32).to_le_bytes());
+  out.push_slice(data);
   out
 }
 
@@ -423,46 +480,13 @@ fn read_u64(raw: &[u8], offset: usize) -> Option<u64> {
     .map(u64::from_le_bytes)
 }
 
-/// Convenience for callers that only need a boolean answer from a build list.
-pub fn may_contain_key(key_li: &[OwnedDatum], probe: &OwnedDatum, ty: SqlType) -> bool {
-  RuntimeFilter::build(key_li, ty, true).may_contain(probe, ty)
-}
-
-/// Unused-result guard that keeps the dependency surface explicit.
-pub fn xor_error_is_soft(error: &XorError) -> bool {
-  matches!(
-    error,
-    XorError::BuildFailed | XorError::TooLarge | XorError::NotSorted
-  )
-}
-
-/// Keeps the result alias reachable for callers building filters directly.
-pub type XorBuildResult<T> = XorResult<T>;
-
-/// Integer key domain shared by every signed and unsigned width.
+/// One numeric hash domain shared by every integer, float and decimal width.
 ///
-/// A non-negative signed value and an unsigned value of the same magnitude
-/// encode identically, matching [`crate::expr::cmp_datum`].
-fn encode_signed(out: &mut Vec<u8>, value: i128) {
-  out.push(0x11);
-  if value < 0 {
-    out.push(0);
-    out.extend_from_slice(&value.unsigned_abs().to_be_bytes());
-  } else {
-    out.push(1);
-    out.extend_from_slice(&(value as u128).to_be_bytes());
-  }
-}
-
-fn encode_unsigned(out: &mut Vec<u8>, value: u128) {
-  out.push(0x11);
-  out.push(1);
-  out.extend_from_slice(&value.to_be_bytes());
-}
-
-/// Floating key domain; `float4` and `float8` widen to the same `f64` bits.
-fn encode_float(out: &mut Vec<u8>, value: f64) {
-  out.push(0x12);
+/// [`crate::expr::cmp_datum`] considers `Int8(5)`, `Numeric(5)` and
+/// `Float8(5.0)` equal, so their hashes must agree as well. Every numeric datum
+/// widens to the same `f64` bit pattern; `NaN` and signed zero are normalized.
+fn encode_number(out: &mut impl ByteSink, value: f64) {
+  out.push_byte(0x11);
   let bits = if value == 0.0 {
     0.0_f64.to_bits()
   } else if value.is_nan() {
@@ -470,5 +494,5 @@ fn encode_float(out: &mut Vec<u8>, value: f64) {
   } else {
     value.to_bits()
   };
-  out.extend_from_slice(&bits.to_be_bytes());
+  out.push_slice(&bits.to_be_bytes());
 }

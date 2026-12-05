@@ -12,23 +12,23 @@
 //! are `anydb_fory` frames with CRC32 and an optional independently checksummed
 //! filter that is dropped when the outer checksum does not match.
 
-pub mod aggregate;
-pub mod analyze;
-pub mod builtin;
-pub mod chunk;
-pub mod compile;
-pub mod context;
-pub mod copy;
-pub mod ddl;
-pub mod dml;
-pub mod error;
-pub mod eval;
-pub mod expr;
-pub mod operator;
-pub mod runtime_filter;
-pub mod scan;
-pub mod spill;
-pub mod window;
+pub(crate) mod aggregate;
+pub(crate) mod analyze;
+pub(crate) mod builtin;
+pub(crate) mod chunk;
+pub(crate) mod compile;
+pub(crate) mod context;
+pub(crate) mod copy;
+pub(crate) mod ddl;
+pub(crate) mod dml;
+pub(crate) mod error;
+pub(crate) mod eval;
+pub(crate) mod expr;
+pub(crate) mod operator;
+pub(crate) mod runtime_filter;
+pub(crate) mod scan;
+pub(crate) mod spill;
+pub(crate) mod window;
 
 pub use aggregate::{
   AggSpec, AggregateExec, PartialAvg, PartialStateCol, PartialVar, cube_set_li, rollup_set_li,
@@ -37,7 +37,6 @@ pub use analyze::{
   AnalyzeColumnResp, AnalyzeExec, AnalyzeResp, FmSketch, REQUEST_SOURCE, TABLE_STAT_COL,
   decode_analyze_resp, encode_analyze_resp, stats_key,
 };
-pub use anydb_expr::EvalPolicy;
 pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
 pub use compile::{Compiler, CteStateMap, LeafFn, compile};
@@ -59,8 +58,8 @@ pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_V
 pub use eval::{
   EvalEnv, EvalScratch, NoSysViewProvider, PluginGucSyncFn, SlotValue, SpiExecFn, SysEvalHost,
   SysViewHostSpi, eval_bool, eval_bool_env, eval_expr, eval_expr_async, eval_expr_env,
-  eval_expr_offset, eval_expr_offset_env, eval_expr_with, eval_expr_with_cols,
-  eval_expr_with_cols_env, eval_expr_with_env, eval_expr_with_offset, eval_expr_with_offset_env,
+  eval_expr_offset, eval_expr_offset_env, eval_expr_with, eval_expr_with_col_li,
+  eval_expr_with_col_li_env, eval_expr_with_env, eval_expr_with_offset, eval_expr_with_offset_env,
   eval_plugin_srf, eval_row_async, predicate_holds, predicate_holds_env,
 };
 pub use expr::{Predicate, ScalarExpr, cmp_datum};
@@ -80,8 +79,8 @@ pub use runtime_filter::{
 pub use scan::{
   IndexLookUpExec, PointGetExec, SampleMethod, ScanExec, SysScanExec, TableRangeLi,
   TableSampleExec, TableSampleExecutor, TableScanExec, TiKvDagExec, datum_to_i64, decode_response,
-  decode_response_with_default, encode_pk_col_bytes, encode_pk_handle_ordered, handle_of_datum,
-  pk_col_li, project_row,
+  decode_response_with_default, encode_pk_col_bytes, encode_pk_handle_ordered, pk_col_li,
+  pk_handle_of_value, project_row,
 };
 pub use spill::{
   HioSpillDevice, MemSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager,

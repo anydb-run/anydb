@@ -1,7 +1,9 @@
 //! Per-core execution context: deadlines, cancellation, accounting and portal
 //! suspension.
 
-use core::{cell::RefCell, future::Future, marker::PhantomData, mem::take, pin::Pin};
+#[cfg(debug_assertions)]
+use core::pin::Pin;
+use core::{cell::RefCell, future::Future, marker::PhantomData, mem::take};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
@@ -311,36 +313,21 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
   /// and keeping it in the caller's async frame would reserve that much stack
   /// per awaited storage call. The box leaves callers holding a pointer while
   /// the poll state lives on the heap.
+  #[cfg(debug_assertions)]
   #[inline(never)]
   pub fn race<'a, F>(&'a mut self, fut: F) -> Pin<Box<impl Future<Output = Result<F::Output>> + 'a>>
   where
     F: Future + 'a,
     F::Output: 'a,
   {
-    let budget = self.budget;
-    let abort = self.abort.clone();
-    Box::pin(async move {
-      let guarded = async move {
-        match budget.effective_deadline() {
-          Some(deadline) => match timeout_at(deadline, fut).await {
-            Ok(value) => Ok(value),
-            Err(_) => Err(Error::Timeout(
-              budget
-                .expired_kind(Instant::now())
-                .unwrap_or(TimeoutKind::Statement),
-            )),
-          },
-          None => Ok(fut.await),
-        }
-      };
-      match abort {
-        Some(token) => match hio::select(token.aborted(), guarded).await {
-          Either::Left(()) => Err(Error::Canceled),
-          Either::Right(value) => value,
-        },
-        None => guarded.await,
-      }
-    })
+    Box::pin(Self::race_inner(self.budget, self.abort.clone(), fut))
+  }
+
+  /// Release builds keep the storage-wait state machine in the caller frame;
+  /// debug builds box it because the `hio::select` frame is roughly 100 KiB.
+  #[cfg(not(debug_assertions))]
+  pub async fn race<F: Future>(&mut self, fut: F) -> Result<F::Output> {
+    Self::race_inner(self.budget, self.abort.clone(), fut).await
   }
 
   /// Timeout family that owns the current failure.
@@ -360,7 +347,21 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
       return (chunk, false);
     };
     if self.suspended {
-      return (DataChunk::new(chunk.col_ty), true);
+      // Keep rows produced while the portal is suspended instead of dropping
+      // them; `pull_portal` resumes by draining this buffer first.
+      match self.portal_buffer.as_mut() {
+        Some(buffer) => {
+          for row in chunk.into_row_li() {
+            let _ = buffer.push_row(row);
+          }
+        }
+        None => self.portal_buffer = Some(chunk),
+      }
+      let col_ty = self
+        .portal_buffer
+        .as_ref()
+        .map_or_else(Vec::new, |buffer| buffer.col_ty.clone());
+      return (DataChunk::new(col_ty), true);
     }
     let remaining = max_row.saturating_sub(self.emitted_row);
     if chunk.row_len() > remaining {
@@ -401,5 +402,32 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
   /// Convenience accessor used by operators that only need an owned value.
   pub fn null_row(col_len: usize) -> DataRow {
     vec![OwnedDatum::Null; col_len]
+  }
+
+  async fn race_inner<F: Future>(
+    budget: TimeoutBudget,
+    abort: Option<AbortToken>,
+    fut: F,
+  ) -> Result<F::Output> {
+    let guarded = async move {
+      match budget.effective_deadline() {
+        Some(deadline) => match timeout_at(deadline, fut).await {
+          Ok(value) => Ok(value),
+          Err(_) => Err(Error::Timeout(
+            budget
+              .expired_kind(Instant::now())
+              .unwrap_or(TimeoutKind::Statement),
+          )),
+        },
+        None => Ok(fut.await),
+      }
+    };
+    match abort {
+      Some(token) => match hio::select(token.aborted(), guarded).await {
+        Either::Left(()) => Err(Error::Canceled),
+        Either::Right(value) => value,
+      },
+      None => guarded.await,
+    }
   }
 }
