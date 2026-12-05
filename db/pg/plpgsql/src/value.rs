@@ -123,7 +123,7 @@ fn number(value: &OwnedDatum) -> Option<Num> {
     OwnedDatum::Int8(v) => Num::Int(i128::from(*v)),
     OwnedDatum::Uint8(v) => Num::Int(i128::from(*v)),
     OwnedDatum::Int128(v) => Num::Int(*v),
-    OwnedDatum::Uint128(v) => Num::Int(*v as i128),
+    OwnedDatum::Uint128(v) => Num::Int(i128::try_from(*v).ok()?),
     OwnedDatum::Float4(v) => Num::Float(f64::from(*v)),
     OwnedDatum::Float8(v) => Num::Float(*v),
     OwnedDatum::Oid(v) => Num::Int(i128::from(*v)),
@@ -240,11 +240,9 @@ pub fn type_name(value: &OwnedDatum) -> &'static str {
 /// Converts a datum to `i64`, rejecting fractional or out-of-range values.
 pub fn to_i64(value: &OwnedDatum) -> Result<i64> {
   match number(value) {
-    Some(Num::Int(raw)) => {
-      i64::try_from(raw).map_err(|_| Error::TypeMismatch("integer out of range".to_owned()))
-    }
+    Some(Num::Int(raw)) => i64::try_from(raw).map_err(|_| overflow()),
     Some(Num::Float(raw)) if raw.fract() == 0.0 && raw.is_finite() => {
-      i64::try_from(raw as i128).map_err(|_| Error::TypeMismatch("integer out of range".to_owned()))
+      i64::try_from(raw as i128).map_err(|_| overflow())
     }
     _ => Err(Error::TypeMismatch(format!(
       "expected integer, found {}",
@@ -311,7 +309,7 @@ pub fn compare(lhs: &OwnedDatum, rhs: &OwnedDatum) -> Result<Option<Ordering>> {
   if let (Some(left), Some(right)) = (number(lhs), number(rhs)) {
     return Ok(match (left, right) {
       (Num::Int(left), Num::Int(right)) => Some(left.cmp(&right)),
-      _ => left.as_float().partial_cmp(&right.as_float()),
+      _ => Some(cmp_float(left.as_float(), right.as_float())),
     });
   }
   let ordering = match (lhs, rhs) {
@@ -322,7 +320,6 @@ pub fn compare(lhs: &OwnedDatum, rhs: &OwnedDatum) -> Result<Option<Ordering>> {
     (OwnedDatum::Timestamp(left), OwnedDatum::Timestamp(right)) => left.cmp(right),
     (OwnedDatum::Date(left), OwnedDatum::Date(right)) => left.cmp(right),
     (OwnedDatum::Time(left), OwnedDatum::Time(right)) => left.cmp(right),
-    (OwnedDatum::Oid(left), OwnedDatum::Oid(right)) => left.cmp(right),
     _ => {
       return Err(Error::TypeMismatch(format!(
         "cannot compare {} with {}",
@@ -365,7 +362,10 @@ pub fn binary(op: BinOp, lhs: &OwnedDatum, rhs: &OwnedDatum) -> Result<OwnedDatu
       }
       // PostgreSQL resolves `text || anynonarray` through an implicit cast, so
       // accept the same shape here and format the non-text side.
-      if matches!(lhs, OwnedDatum::Text(_)) || matches!(rhs, OwnedDatum::Text(_)) {
+      if (matches!(lhs, OwnedDatum::Text(_)) || matches!(rhs, OwnedDatum::Text(_)))
+        && !matches!(lhs, OwnedDatum::Array(_))
+        && !matches!(rhs, OwnedDatum::Array(_))
+      {
         let left = format_datum(lhs);
         let right = format_datum(rhs);
         let mut out = String::with_capacity(left.len() + right.len());
@@ -443,7 +443,37 @@ fn arithmetic(op: BinOp, lhs: &OwnedDatum, rhs: &OwnedDatum) -> Result<OwnedDatu
     BinOp::Pow => return Ok(OwnedDatum::Float8((left as f64).powf(right as f64))),
     _ => return Err(Error::Internal("non-arithmetic operator")),
   };
+  if let Some((min, max)) = signed_bound(lhs, rhs)
+    && (value < min || value > max)
+  {
+    return Err(overflow());
+  }
   int_datum(value)
+}
+
+/// PostgreSQL's total float order: NaN equals NaN and sorts above `+inf`.
+fn cmp_float(left: f64, right: f64) -> Ordering {
+  match left.partial_cmp(&right) {
+    Some(ordering) => ordering,
+    None if left.is_nan() && right.is_nan() => Ordering::Equal,
+    None if left.is_nan() => Ordering::Greater,
+    None => Ordering::Less,
+  }
+}
+
+/// The narrowing bound PostgreSQL applies to signed integer arithmetic.
+fn signed_bound(lhs: &OwnedDatum, rhs: &OwnedDatum) -> Option<(i128, i128)> {
+  let rank = |value: &OwnedDatum| match value {
+    OwnedDatum::Int8(_) => Some(3_u8),
+    OwnedDatum::Int4(_) => Some(2),
+    OwnedDatum::Int2(_) | OwnedDatum::Int1(_) => Some(1),
+    _ => None,
+  };
+  let (left, right) = (rank(lhs)?, rank(rhs)?);
+  Some(match left.max(right) {
+    3 => (i128::from(i64::MIN), i128::from(i64::MAX)),
+    _ => (i128::from(i32::MIN), i128::from(i32::MAX)),
+  })
 }
 
 /// Evaluates a unary operator.

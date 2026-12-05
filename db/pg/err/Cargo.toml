@@ -10,6 +10,13 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[features]
+# Enables the reverse message-template lookup tables. Production binaries that
+# never resolve a PostgreSQL message can disable default features to drop the
+# static tables from the image.
+default = ["errmsg-lookup"]
+errmsg-lookup = []
+
 [lints]
 workspace = true
 

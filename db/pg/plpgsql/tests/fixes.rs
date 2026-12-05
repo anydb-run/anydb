@@ -1,0 +1,75 @@
+//! Regression coverage for the Wave 1 PL/pgSQL correctness fixes.
+
+use anydb_plpgsql::{Volatility, compile_body, compile_create, condition_sqlstate, sqlstate_match};
+
+#[test]
+fn default_function_volatility_is_volatile() {
+  let compiled = compile_create(
+    "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END; $$;",
+  )
+  .expect("compile");
+  assert_eq!(compiled.volatility, Volatility::Volatile);
+
+  let stable = compile_create(
+    "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN 1; END; $$;",
+  )
+  .expect("compile");
+  assert_eq!(stable.volatility, Volatility::Stable);
+}
+
+#[test]
+fn cast_type_stops_before_following_keywords() {
+  for stmt in [
+    "IF x::bool AND y THEN PERFORM 1; END IF;",
+    "IF x::int IS NULL THEN PERFORM 1; END IF;",
+    "IF x::text LIKE 'a%' THEN PERFORM 1; END IF;",
+    "IF x::int BETWEEN 1 AND 2 THEN PERFORM 1; END IF;",
+    "FOR i IN 1..n::int LOOP PERFORM 1; END LOOP;",
+    "CASE x::int WHEN 1 THEN PERFORM 1; ELSE PERFORM 2; END CASE;",
+  ] {
+    let src = format!("DECLARE x int; y bool; n int; BEGIN {stmt} END;");
+    compile_body(&src).unwrap_or_else(|err| panic!("{stmt}: {err}"));
+  }
+}
+
+#[test]
+fn excessive_nesting_is_a_statement_too_complex_error() {
+  let src = format!(
+    "BEGIN IF {}true THEN NULL; END IF; END;",
+    "NOT ".repeat(400)
+  );
+  let error = compile_body(&src).expect_err("depth limit");
+  assert_eq!(error.sqlstate(), "54001");
+}
+
+#[test]
+fn condition_names_resolve_from_the_pg19_catalogue() {
+  for (name, sqlstate) in [
+    ("data_exception", "22000"),
+    ("integrity_constraint_violation", "23000"),
+    ("syntax_error", "42601"),
+    ("insufficient_privilege", "42501"),
+    ("duplicate_table", "42P07"),
+    ("array_subscript_error", "2202E"),
+    ("raise_exception", "P0001"),
+    ("no_data_found", "P0002"),
+  ] {
+    assert_eq!(condition_sqlstate(name), Some(sqlstate), "{name}");
+  }
+  assert_eq!(condition_sqlstate("not_a_condition"), None);
+}
+
+#[test]
+fn category_sqlstates_match_their_subclasses() {
+  assert!(sqlstate_match("22000", "22012"));
+  assert!(sqlstate_match("55000", "55P03"));
+  assert!(sqlstate_match("22", "22012"));
+  assert!(!sqlstate_match("00000", "22012"));
+  assert!(!sqlstate_match("22000", "23000"));
+}
+
+#[test]
+fn exception_handlers_accept_catalogue_condition_names() {
+  let src = "BEGIN BEGIN PERFORM 1; EXCEPTION WHEN data_exception THEN NULL; WHEN integrity_constraint_violation THEN NULL; END; END;";
+  compile_body(src).expect("catalogue condition names compile");
+}

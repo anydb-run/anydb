@@ -8,11 +8,13 @@ use core::{fmt, result};
 
 use anydb_base::{
   SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_IN_FAILED_TXN, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-  SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
 };
 use anydb_parser::Error as ParseError;
-use anydb_pg_err::SQLSTATE_INVALID_TRANSACTION_TERMINATION;
+use anydb_pg_err::{
+  SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_TRANSACTION_TERMINATION,
+  SQLSTATE_STATEMENT_TOO_COMPLEX, lookup_sqlstate,
+};
 use thiserror::Error;
 
 /// `raise_exception`, the default class of a bare `RAISE`.
@@ -25,18 +27,10 @@ pub const SQLSTATE_TOO_MANY_ROWS: &str = "P0003";
 pub const SQLSTATE_ASSERT_FAILURE: &str = "P0004";
 /// `null_value_not_allowed`.
 pub const SQLSTATE_NULL_VALUE_NOT_ALLOWED: &str = "22004";
-/// `string_data_right_truncation`.
-pub const SQLSTATE_STRING_DATA_RIGHT_TRUNCATION: &str = "22001";
 /// `case_not_found`.
 pub const SQLSTATE_CASE_NOT_FOUND: &str = "20000";
-/// `undefined_function`.
-pub const SQLSTATE_UNDEFINED_FUNCTION: &str = "42883";
 /// `undefined_column`.
 pub const SQLSTATE_UNDEFINED_COLUMN: &str = "42703";
-/// `duplicate_cursor`.
-pub const SQLSTATE_DUPLICATE_CURSOR: &str = "42P03";
-/// `invalid_cursor_name`.
-pub const SQLSTATE_INVALID_CURSOR_NAME: &str = "34000";
 
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
@@ -157,6 +151,10 @@ pub enum Error {
   /// A nested block or call exceeded the configured recursion limit.
   #[error("stack depth limit exceeded")]
   DepthLimit,
+
+  /// A compiled unit exceeded a fixed PostgreSQL program limit.
+  #[error("program limit exceeded: {0}")]
+  ProgramLimit(&'static str),
 }
 
 impl Error {
@@ -177,13 +175,15 @@ impl Error {
       Self::Diag(diag) => &diag.sqlstate,
       Self::InvalidTxnTermination => SQLSTATE_INVALID_TRANSACTION_TERMINATION,
       Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
-      Self::Internal(_) => SQLSTATE_IN_FAILED_TXN,
-      Self::UndefinedVar(_) | Self::DuplicateVar(_) => SQLSTATE_UNDEFINED_TABLE,
+      Self::Internal(_) => SQLSTATE_INTERNAL_ERROR,
+      Self::UndefinedVar(_) => SQLSTATE_UNDEFINED_COLUMN,
+      Self::DuplicateVar(_) => SQLSTATE_DUPLICATE_COLUMN,
       Self::UndefinedLabel(_) => SQLSTATE_SYNTAX_ERROR,
       Self::TypeMismatch(_) => SQLSTATE_DATATYPE_MISMATCH,
       Self::InvalidParam(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
-      Self::DepthLimit => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Self::DepthLimit => SQLSTATE_STATEMENT_TOO_COMPLEX,
+      Self::ProgramLimit(_) => anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
     }
   }
 
@@ -191,23 +191,7 @@ impl Error {
   pub fn to_diag(&self) -> Diag {
     match self {
       Self::Diag(diag) => diag.as_ref().clone(),
-      other => Diag::new(
-        other.sqlstate(),
-        match other {
-          Self::Parse(error) => error.message.clone(),
-          Self::InvalidTxnTermination => "invalid transaction termination".to_owned(),
-          Self::TypeMismatch(message) => message.clone(),
-          Self::Unsupported(message) => format!("feature not supported: {message}"),
-          Self::Internal(message) => format!("internal error: {message}"),
-          Self::UndefinedVar(name) => format!("variable \"{name}\" does not exist"),
-          Self::DuplicateVar(name) => format!("duplicate declaration of variable \"{name}\""),
-          Self::UndefinedLabel(name) => format!("label \"{name}\" does not exist"),
-          Self::InvalidParam(message) => format!("invalid parameter value: {message}"),
-          Self::DivisionByZero => "division by zero".to_owned(),
-          Self::DepthLimit => "stack depth limit exceeded".to_owned(),
-          Self::Diag(_) => return Diag::default(),
-        },
-      ),
+      other => Diag::new(other.sqlstate(), other.to_string()),
     }
   }
 }
@@ -226,53 +210,20 @@ pub fn is_txn_failure(sqlstate: &str) -> bool {
 /// `None` means the name is not a known condition; `OTHERS` is handled by the
 /// caller because it matches every class.
 pub fn condition_sqlstate(name: &str) -> Option<&'static str> {
-  const CONDITION_LI: &[(&str, &str)] = &[
-    ("raise_exception", SQLSTATE_RAISE_EXCEPTION),
-    ("no_data_found", SQLSTATE_NO_DATA_FOUND),
-    ("too_many_rows", SQLSTATE_TOO_MANY_ROWS),
-    ("assert_failure", SQLSTATE_ASSERT_FAILURE),
-    ("query_canceled", "57014"),
-    ("null_value_not_allowed", SQLSTATE_NULL_VALUE_NOT_ALLOWED),
-    (
-      "string_data_right_truncation",
-      SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
-    ),
-    ("case_not_found", SQLSTATE_CASE_NOT_FOUND),
-    ("undefined_table", SQLSTATE_UNDEFINED_TABLE),
-    ("undefined_function", SQLSTATE_UNDEFINED_FUNCTION),
-    ("undefined_column", SQLSTATE_UNDEFINED_COLUMN),
-    ("datatype_mismatch", SQLSTATE_DATATYPE_MISMATCH),
-    ("division_by_zero", SQLSTATE_DIVISION_BY_ZERO),
-    ("invalid_parameter_value", SQLSTATE_INVALID_PARAMETER_VALUE),
-    (
-      "invalid_transaction_termination",
-      SQLSTATE_INVALID_TRANSACTION_TERMINATION,
-    ),
-    ("unique_violation", "23505"),
-    ("foreign_key_violation", "23503"),
-    ("not_null_violation", "23502"),
-    ("check_violation", "23514"),
-    ("exclusion_violation", "23P01"),
-    ("invalid_text_representation", "22P02"),
-    ("numeric_value_out_of_range", "22003"),
-    ("object_not_in_prerequisite_state", "55000"),
-    ("lock_not_available", "55P03"),
-    ("deadlock_detected", "40P01"),
-    ("serialization_failure", "40001"),
-    ("duplicate_cursor", SQLSTATE_DUPLICATE_CURSOR),
-    ("invalid_cursor_name", SQLSTATE_INVALID_CURSOR_NAME),
-    ("in_failed_sql_transaction", SQLSTATE_IN_FAILED_TXN),
-  ];
-  CONDITION_LI
-    .iter()
-    .find(|(condition, _)| name.eq_ignore_ascii_case(condition))
-    .map(|(_, sqlstate)| *sqlstate)
+  lookup_sqlstate(name)
 }
 
 /// Whether a handled condition matches a raised SQLSTATE.
 ///
-/// A condition may name a full SQLSTATE or a two-character class prefix.
+/// A condition may name a full SQLSTATE, a two-character class prefix, or a
+/// five-character class code such as `22000` that ends in `000`.
 #[inline]
 pub fn sqlstate_match(condition: &str, raised: &str) -> bool {
-  condition == raised || (condition.len() == 2 && raised.starts_with(condition))
+  if condition == raised {
+    return true;
+  }
+  if condition.len() == 5 && condition != "00000" && condition.ends_with("000") {
+    return raised.len() >= 2 && raised.starts_with(&condition[..2]);
+  }
+  condition.len() == 2 && raised.starts_with(condition)
 }

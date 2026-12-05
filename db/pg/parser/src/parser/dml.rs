@@ -74,15 +74,35 @@ impl<'a> Parser<'a> {
   }
 
   /// Whether the token after the current `(` begins a query.
+  ///
+  /// `(VALUES (...))` is a parenthesized query, but `(values)` is a column
+  /// named `values`, so only a following `(` confirms the query form.
   fn peek_starts_query(&mut self) -> Result<bool> {
     let token = self.peek()?;
-    Ok(matches!(
+    if matches!(
       &token.kind,
       TokenKind::Keyword {
-        text: word::SELECT | word::WITH | word::VALUES | word::TABLE,
+        text: word::SELECT | word::WITH | word::TABLE,
         ..
       } | TokenKind::LParen
-    ))
+    ) {
+      return Ok(true);
+    }
+    if !matches!(
+      &token.kind,
+      TokenKind::Keyword {
+        text: word::VALUES,
+        ..
+      }
+    ) {
+      return Ok(false);
+    }
+    let begin = self.snapshot();
+    self.bump()?;
+    self.bump()?;
+    let next_is_paren = self.tag() == Tag::LParen;
+    self.restore(begin)?;
+    Ok(next_is_paren)
   }
 
   /// Parses an `INSERT` column list, allowing subscripts and field selection.
@@ -272,9 +292,7 @@ impl<'a> Parser<'a> {
     let _ = self.eat_tag(Tag::Star)?;
     let target_alias = self.parse_dml_alias()?;
     self.expect_kw(word::USING)?;
-    self.allow_extra_on = false;
     let source_item = self.parse_from_item();
-    self.allow_extra_on = true;
     let source = MergeSource::Item(source_item?);
     let source_alias = None;
     self.expect_kw(word::ON)?;

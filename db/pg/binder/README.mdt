@@ -8,7 +8,7 @@ PostgreSQL 19 semantic binder and offline `schema.sql` builder.
 
 The binder resolves the four-level namespace (`TenantId -> DatabaseId -> SchemaId -> TableId`), applies `search_path`, rejects cross-database reads with SQLSTATE `0A000`, and lowers the PostgreSQL AST into the shared `anydb_plan` plan IR. Keeping it beside the PostgreSQL parser lets `anydb_plan` stay free of any front-end dependency and parameterize its generic binder over `SqlDialect`.
 
-`SchemaSnapshotExt` and `snapshot_from_ddl*` materialize an offline catalog from a DDL script, so planner and optimizer tests run without a storage handle.
+`SchemaSnapshotExt` materializes an offline catalog from a DDL script, so planner and optimizer tests run without a storage handle.
 
 ## Usage
 

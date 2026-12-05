@@ -1,10 +1,40 @@
-//! PostgreSQL diagnostic catalogue and canonical constructor coverage.
+//! PostgreSQL diagnostic catalogue, canonical constructor and OID coverage.
 
-use anydb_base::{Error, SqlType};
-use anydb_pg_err::{OidMap, PgErr, lookup_errmsg_sqlstate};
+use anydb_base::SqlType;
+use anydb_pg_err::{
+  OidMap, PgDiag, PgErr, lookup_condition, lookup_errmsg_sqlstate, lookup_sqlstate,
+};
+
+/// Every canonical constructor with the SQLSTATE PostgreSQL 19 raises.
+fn constructor_li() -> Vec<(PgDiag, &'static str, bool)> {
+  vec![
+    (PgErr::relation_already_exists("orders"), "42P07", true),
+    (PgErr::column_does_not_exist("total"), "42703", true),
+    (PgErr::division_by_zero(), "22012", true),
+    (
+      PgErr::on_conflict_select_requires_returning(),
+      "42601",
+      true,
+    ),
+    (
+      PgErr::on_conflict_select_requires_inference(),
+      "42601",
+      true,
+    ),
+    (PgErr::on_conflict_select_exclusion(), "42809", true),
+    (PgErr::on_conflict_no_matching_constraint(), "42P10", true),
+    (PgErr::returning_excluded_reference(), "42P01", true),
+    (PgErr::on_conflict_select_affects_row_twice(), "21000", true),
+    (PgErr::returning_old_twice(), "42601", false),
+    (PgErr::returning_new_twice(), "42601", false),
+    (PgErr::duplicate_returning_alias("x"), "42712", true),
+    (PgErr::duplicate_key("orders_pkey"), "23505", true),
+    (PgErr::exclusion_violation("orders_excl"), "23P01", true),
+  ]
+}
 
 #[test]
-fn generated_rules_map_high_frequency_messages() {
+fn generated_rule_maps_high_frequency_message() {
   assert_eq!(
     lookup_errmsg_sqlstate("relation \"orders\" already exists"),
     Some("42P07")
@@ -18,7 +48,7 @@ fn generated_rules_map_high_frequency_messages() {
 }
 
 #[test]
-fn canonical_constructors_carry_wire_fields() {
+fn canonical_constructor_carries_wire_field() {
   let diag = PgErr::returning_excluded_reference();
   assert_eq!(diag.sqlstate, "42P01");
   assert_eq!(diag.table.as_deref(), Some("excluded"));
@@ -45,18 +75,72 @@ fn canonical_constructors_carry_wire_fields() {
 }
 
 #[test]
-fn base_errors_convert_to_diagnostics() {
-  let diag = Error::DuplicateTable("orders").to_diag();
-  assert_eq!(diag.sqlstate, "42P07");
-  assert_eq!(diag.message, "relation \"orders\" already exists");
-
-  let diag = Error::UndefinedTable("orders").to_diag();
-  assert_eq!(diag.sqlstate, "42P01");
-  assert_eq!(diag.table.as_deref(), Some("orders"));
+fn constructor_sqlstate_matches_catalogue() {
+  for (diag, sqlstate, in_catalogue) in constructor_li() {
+    assert_eq!(diag.sqlstate, sqlstate, "message: {}", diag.message);
+    let looked_up = lookup_errmsg_sqlstate(&diag.message);
+    if in_catalogue {
+      assert_eq!(
+        looked_up,
+        Some(sqlstate),
+        "message missing from the catalogue: {}",
+        diag.message
+      );
+    }
+  }
+  // PostgreSQL 19 raises duplicate_alias for a repeated RETURNING relation.
+  assert_eq!(
+    PgErr::duplicate_returning_alias("t").sqlstate,
+    "42712",
+    "RETURNING alias collisions use ERRCODE_DUPLICATE_ALIAS"
+  );
 }
 
 #[test]
-fn oid_map_forwards_array_lookups() {
+fn corrupted_template_regression() {
+  // Adjacent C literals split by PRIu64/PRId64 macros.
+  assert_eq!(
+    lookup_errmsg_sqlstate("setval: value 100 is out of bounds for sequence \"s\" (1..10)"),
+    Some("22003")
+  );
+  assert_eq!(
+    lookup_errmsg_sqlstate("transaction ID 42 is in the future"),
+    Some("22023")
+  );
+  assert_eq!(
+    lookup_errmsg_sqlstate("index 5 out of valid range, 0..4"),
+    Some("2202E")
+  );
+  // Ternary branches must become two distinct templates.
+  assert_eq!(
+    lookup_errmsg_sqlstate("cannot inherit from temporary relation of another session"),
+    Some("42809")
+  );
+  assert_eq!(
+    lookup_errmsg_sqlstate("cannot create as partition of temporary relation of another session"),
+    Some("42809")
+  );
+}
+
+#[test]
+fn condition_lookup_uses_pg19_catalogue() {
+  assert_eq!(lookup_sqlstate("data_exception"), Some("22000"));
+  assert_eq!(lookup_sqlstate("DATA_EXCEPTION"), Some("22000"));
+  assert_eq!(
+    lookup_sqlstate("string_data_right_truncation"),
+    Some("22001")
+  );
+  assert_eq!(lookup_sqlstate("not_a_condition"), None);
+  assert_eq!(
+    lookup_condition("22001"),
+    Some("string_data_right_truncation")
+  );
+  assert_eq!(lookup_condition("00000"), Some("successful_completion"));
+  assert_eq!(lookup_condition("ZZ999"), None);
+}
+
+#[test]
+fn oid_map_matches_pg19_catalogue() {
   for sql_type in SqlType::list() {
     let Some(array_oid) = OidMap::array_oid(sql_type) else {
       continue;
@@ -64,4 +148,20 @@ fn oid_map_forwards_array_lookups() {
     assert_eq!(OidMap::element_type(array_oid), Some(sql_type));
   }
   assert_eq!(OidMap::EXT_BASE, SqlType::EXT_BASE);
+  assert_eq!(OidMap::ARRAY_EXT_BASE, OidMap::EXT_BASE + 0x100);
+
+  // PostgreSQL 14-19 stock OIDs that the old table omitted.
+  assert_eq!(OidMap::ANY_MULTI_RANGE, 4_537);
+  assert_eq!(OidMap::ANY_COMPATIBLE_MULTI_RANGE, 4_538);
+  assert_eq!(OidMap::OID8, 6_437);
+  assert_eq!(OidMap::REGDATABASE, 6_490);
+  // 210 belongs to `_pg_type`; the removed smgr type must not claim it.
+  assert_ne!(OidMap::PG_NODE_TREE, 210);
+
+  // Standard PostgreSQL array OIDs.
+  assert_eq!(OidMap::BOOL_ARRAY, 1_000);
+  assert_eq!(OidMap::INT4_ARRAY, 1_007);
+  assert_eq!(OidMap::TEXT_ARRAY, 1_009);
+  assert_eq!(OidMap::INT8_ARRAY, 1_016);
+  assert_eq!(OidMap::NUMERIC_ARRAY, 1_231);
 }

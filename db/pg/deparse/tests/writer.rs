@@ -26,3 +26,31 @@ fn format_type_spellings() {
   );
   assert_eq!(format_type(SqlType::Numeric, 65_540), "numeric(1,0)");
 }
+
+#[test]
+fn type_modifiers_follow_postgres_encoding() {
+  // Typmod precedes the time-zone qualifier.
+  assert_eq!(
+    format_type(SqlType::TimestampTz, 6),
+    "timestamp(6) with time zone"
+  );
+  assert_eq!(format_type(SqlType::Time, 3), "time(3) without time zone");
+  // Array types unwrap to the element type.
+  assert_eq!(format_type(SqlType::Int4Array, -1), "integer[]");
+  assert_eq!(
+    format_type(SqlType::VarcharArray, 14),
+    "character varying(10)[]"
+  );
+  // Bit lengths are stored directly.
+  assert_eq!(format_type(SqlType::Bit, 8), "bit(8)");
+  assert_eq!(format_type(SqlType::VarBit, 8), "bit varying(8)");
+  // PostgreSQL 15+ negative numeric scale.
+  let negative_scale = (((5_i32) << 16) | ((-2_i32) & 0xFFFF)) + 4;
+  assert_eq!(
+    format_type(SqlType::Numeric, negative_scale),
+    "numeric(5,-2)"
+  );
+  // Vector and interval keep their modifiers.
+  assert_eq!(format_type(SqlType::Vector, 1536), "vector(1536)");
+  assert_eq!(format_type(SqlType::Interval, 3), "interval(3)");
+}

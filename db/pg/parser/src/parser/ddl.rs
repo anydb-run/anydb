@@ -361,11 +361,13 @@ impl<'a> Parser<'a> {
   }
 
   /// Parses `ALTER TENANT`.
-  fn parse_alter_tenant(&mut self) -> Result<AlterTenant> {
+  fn parse_alter_tenant(&mut self) -> Result<(AlterTenant, bool)> {
     let start = self.cur.span.start();
     self.bump()?;
+    let mut if_exists = false;
     if self.eat_kw(word::IF)? {
       self.expect_kw(word::EXISTS)?;
+      if_exists = true;
     }
     let name = self.parse_name_any()?;
     let mut option_li = NodeList::EMPTY;
@@ -381,13 +383,16 @@ impl<'a> Parser<'a> {
     } else {
       return Err(self.unexpected());
     };
-    Ok(AlterTenant {
-      name,
-      action,
-      option_li,
-      new_name,
-      span: self.span_from(start),
-    })
+    Ok((
+      AlterTenant {
+        name,
+        action,
+        option_li,
+        new_name,
+        span: self.span_from(start),
+      },
+      if_exists,
+    ))
   }
 
   /// Parses `ALTER PUBLICATION`.
@@ -1014,9 +1019,9 @@ impl<'a> Parser<'a> {
     };
     let element_li = self.parse_index_elem_li()?;
     let nulls_not_distinct = if self.eat_word(word::NULLS)? {
-      self.eat_word(word::NOT)?;
+      let not = self.eat_word(word::NOT)?;
       self.expect_word(word::DISTINCT)?;
-      true
+      not
     } else {
       false
     };
@@ -1651,21 +1656,42 @@ impl<'a> Parser<'a> {
   /// Parses `ALTER`.
   pub(crate) fn parse_alter_stmt(&mut self, start: u32) -> Result<StmtId> {
     self.expect_kw(word::ALTER)?;
+    let mut if_exists = false;
     let object = if self.is_soft_kw(word::TENANT) {
-      AlterObject::Tenant(self.parse_alter_tenant()?)
+      let (tenant, flag) = self.parse_alter_tenant()?;
+      if_exists = flag;
+      AlterObject::Tenant(tenant)
     } else {
       match self.current_keyword() {
         word::DATABASE => AlterObject::Database(self.parse_alter_database()?),
         word::EXTENSION => AlterObject::Extension(self.parse_alter_extension()?),
         word::SCHEMA => AlterObject::Schema(self.parse_alter_schema()?),
-        word::TABLE => AlterObject::Table(self.parse_alter_table()?),
-        word::INDEX => AlterObject::Index(self.parse_alter_table()?),
+        word::TABLE => {
+          let (table, flag) = self.parse_alter_table()?;
+          if_exists = flag;
+          AlterObject::Table(table)
+        }
+        word::INDEX => {
+          let (index, flag) = self.parse_alter_table()?;
+          if_exists = flag;
+          AlterObject::Index(index)
+        }
         word::VIEW | word::MATERIALIZED => {
           self.eat_word(word::MATERIALIZED)?;
-          AlterObject::View(self.parse_alter_table()?)
+          let (view, flag) = self.parse_alter_table()?;
+          if_exists = flag;
+          AlterObject::View(view)
         }
-        word::SEQUENCE => AlterObject::Sequence(self.parse_alter_table()?),
-        word::TYPE | word::DOMAIN => AlterObject::Type(self.parse_alter_table()?),
+        word::SEQUENCE => {
+          let (sequence, flag) = self.parse_alter_table()?;
+          if_exists = flag;
+          AlterObject::Sequence(sequence)
+        }
+        word::TYPE | word::DOMAIN => {
+          let (ty, flag) = self.parse_alter_table()?;
+          if_exists = flag;
+          AlterObject::Type(ty)
+        }
         word::ROLE | word::USER => AlterObject::Role(self.parse_alter_role()?),
         word::POLICY => {
           let policy = self.parse_create_policy()?;
@@ -1689,7 +1715,7 @@ impl<'a> Parser<'a> {
     };
     Ok(self.arena.push_stmt(Stmt::Alter(AlterStmt {
       object,
-      if_exists: false,
+      if_exists,
       span: self.span_from(start),
     })))
   }
@@ -1786,22 +1812,27 @@ impl<'a> Parser<'a> {
   }
 
   /// Parses the body of `ALTER TABLE` and index/view/sequence variants.
-  fn parse_alter_table(&mut self) -> Result<AlterTable> {
+  fn parse_alter_table(&mut self) -> Result<(AlterTable, bool)> {
     let start = self.cur.span.start();
     self.bump()?;
+    let mut if_exists = false;
     if self.is_kw(word::IF) {
       self.bump()?;
       self.expect_word(word::EXISTS)?;
+      if_exists = true;
     }
     self.eat_kw(word::ONLY)?;
     let name = self.parse_name()?;
     let _ = self.eat_tag(Tag::Star)?;
     let action_li = self.parse_alter_action_li()?;
-    Ok(AlterTable {
-      name,
-      action_li,
-      span: self.span_from(start),
-    })
+    Ok((
+      AlterTable {
+        name,
+        action_li,
+        span: self.span_from(start),
+      },
+      if_exists,
+    ))
   }
 
   /// Parses comma-separated `ALTER TABLE` actions.
@@ -2085,6 +2116,8 @@ impl<'a> Parser<'a> {
     let mut grant_option = false;
     if revoke && self.eat_word(word::GRANT)? {
       self.expect_kw(word::OPTION)?;
+      // `REVOKE GRANT OPTION FOR` differs from a plain REVOKE.
+      grant_option = true;
     }
     let _ = self.eat_kw(word::FOR)?;
     let mut privilege_li: SmallVec<[NodeId; 8]> = SmallVec::new();
@@ -2126,7 +2159,8 @@ impl<'a> Parser<'a> {
       } else if self.eat_word(word::GRANTED)? {
         self.eat_word(word::BY)?;
         let _ = self.bump()?;
-      } else if self.eat_word(word::CASCADE)? || self.eat_word(word::RESTRICT)? {
+      } else if self.is_kw(word::CASCADE) || self.is_kw(word::RESTRICT) {
+        // Consumed after the loop so `behavior` is recorded.
         break;
       } else if matches!(self.tag(), Tag::Ident | Tag::Keyword) {
         let ident = self.parse_ident_any()?;

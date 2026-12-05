@@ -52,10 +52,10 @@ impl ParamMode {
 pub enum Volatility {
   /// `IMMUTABLE`.
   Immutable,
-  /// `STABLE`, also the default.
-  #[default]
+  /// `STABLE`.
   Stable,
-  /// `VOLATILE`.
+  /// `VOLATILE`, PostgreSQL's default when no clause is written.
+  #[default]
   Volatile,
 }
 

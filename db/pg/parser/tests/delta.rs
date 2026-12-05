@@ -394,7 +394,7 @@ fn replication_protocol() {
   assert_eq!(slot.plugin, Some("pgoutput"));
   assert_eq!(slot.option_li.len(), 2);
   assert_eq!(slot.option_li[0].name, "SNAPSHOT");
-  assert_eq!(slot.option_li[0].value, Some("export"));
+  assert_eq!(slot.option_li[0].value.as_deref(), Some("export"));
   assert_eq!(slot.option_li[1].name, "TWO_PHASE");
   assert!(slot.option_li[1].value.is_none());
 
@@ -442,8 +442,8 @@ fn replication_protocol() {
   assert_eq!(start.kind, Some(ReplicationKind::Logical));
   assert_eq!(start.lsn, "0/16B6C50");
   assert_eq!(start.option_li.len(), 2);
-  assert_eq!(start.option_li[0].value, Some("1"));
-  assert_eq!(start.option_li[1].value, Some("pub"));
+  assert_eq!(start.option_li[0].value.as_deref(), Some("1"));
+  assert_eq!(start.option_li[1].value.as_deref(), Some("pub"));
 
   let cmd = repl!("START_REPLICATION PHYSICAL 0/0");
   let ReplicationCmd::StartReplication(start) = cmd else {
@@ -838,4 +838,30 @@ fn structured_utility_stmt() {
     };
     assert_eq!(discard.kind, kind);
   }
+}
+
+#[test]
+fn replication_commands_accept_semicolons_and_boolean_options() {
+  let cmd = repl!("IDENTIFY_SYSTEM;");
+  assert!(matches!(cmd, ReplicationCmd::IdentifySystem { .. }));
+
+  let cmd = repl!("DROP_REPLICATION_SLOT slot1;");
+  let ReplicationCmd::DropSlot(slot) = cmd else {
+    unreachable!("expected DROP_REPLICATION_SLOT");
+  };
+  assert_eq!(slot.slot_name, "slot1");
+
+  let cmd =
+    repl!("CREATE_REPLICATION_SLOT slot1 LOGICAL pgoutput (TWO_PHASE true, RESERVE_WAL off)");
+  let ReplicationCmd::CreateSlot(slot) = cmd else {
+    unreachable!("expected CREATE_REPLICATION_SLOT");
+  };
+  assert_eq!(slot.option_li[0].value.as_deref(), Some("true"));
+  assert_eq!(slot.option_li[1].value.as_deref(), Some("off"));
+
+  let cmd = repl!("CREATE_REPLICATION_SLOT slot1 LOGICAL pgoutput (SNAPSHOT 'it''s')");
+  let ReplicationCmd::CreateSlot(slot) = cmd else {
+    unreachable!("expected CREATE_REPLICATION_SLOT");
+  };
+  assert_eq!(slot.option_li[0].value.as_deref(), Some("it's"));
 }

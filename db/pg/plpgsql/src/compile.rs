@@ -66,6 +66,9 @@ struct ForRangeSpec<'a> {
 }
 
 /// Compiler state.
+/// Hard cap on compiler recursion; matches the parser and evaluator.
+const MAX_RECURSION_DEPTH: u16 = 256;
+
 struct Compiler {
   slot_li: Vec<SlotDef>,
   scope_li: Vec<Scope>,
@@ -80,6 +83,7 @@ struct Compiler {
   kind: FunctionKind,
   ret: RetKind,
   out_col_li: Vec<OutCol>,
+  depth: u16,
 }
 
 /// Compiles one parsed function header and body.
@@ -99,6 +103,7 @@ pub fn compile_function(ast: &FunctionAst, source: &str) -> Result<CompiledFunct
     kind: ast.kind,
     ret,
     out_col_li: Vec::new(),
+    depth: 0,
   };
   compiler.scope_li.push(Scope::default());
   let last_param = ast.param_li.len().saturating_sub(1);
@@ -118,7 +123,7 @@ pub fn compile_function(ast: &FunctionAst, source: &str) -> Result<CompiledFunct
     } else {
       SlotKind::Scalar
     };
-    let slot = compiler.alloc_slot(param.name.clone(), kind, false, false);
+    let slot = compiler.alloc_slot(param.name.clone(), kind, false, false)?;
     if param.mode.is_input() {
       compiler.param_slot_li.push(slot);
     }
@@ -144,7 +149,7 @@ pub fn compile_function(ast: &FunctionAst, source: &str) -> Result<CompiledFunct
   }
   if let ReturnAst::Table(col_li) = &ast.ret {
     for col in col_li {
-      let slot = compiler.alloc_slot(Some(col.name.clone()), SlotKind::Scalar, false, false);
+      let slot = compiler.alloc_slot(Some(col.name.clone()), SlotKind::Scalar, false, false)?;
       compiler.bind(&col.name, slot, SlotKind::Scalar)?;
       compiler.out_col_li.push(OutCol {
         name: col.name.clone(),
@@ -161,9 +166,11 @@ pub fn compile_function(ast: &FunctionAst, source: &str) -> Result<CompiledFunct
     }
   }
   let (trigger_new_slot, trigger_old_slot) = if ret == RetKind::Trigger {
-    let new_slot = compiler.alloc_slot(Some(String::from("new")), SlotKind::Record, false, false);
+    let new_slot =
+      compiler.alloc_slot(Some(String::from("new")), SlotKind::Record, false, false)?;
     compiler.bind("new", new_slot, SlotKind::Record)?;
-    let old_slot = compiler.alloc_slot(Some(String::from("old")), SlotKind::Record, false, false);
+    let old_slot =
+      compiler.alloc_slot(Some(String::from("old")), SlotKind::Record, false, false)?;
     compiler.bind("old", old_slot, SlotKind::Record)?;
     (Some(new_slot), Some(old_slot))
   } else {
@@ -208,8 +215,8 @@ impl Compiler {
     id
   }
 
-  fn patch(&mut self, pc: u32, target: u32) {
-    let idx = pc as usize;
+  fn patch(&mut self, pc: u32, target: u32) -> Result<()> {
+    let idx = usize::try_from(pc).map_err(|_| Error::Internal("patch pc overflow"))?;
     match self.instr_li.get_mut(idx) {
       Some(Instr::Jump(slot)) => *slot = target,
       Some(Instr::JumpIf { target: slot, .. }) => *slot = target,
@@ -219,8 +226,9 @@ impl Compiler {
       Some(Instr::CursorNext { target: slot, .. }) => *slot = target,
       Some(Instr::HandlerMatch { target: slot, .. }) => *slot = target,
       Some(Instr::BlockEnter { handler, .. }) => *handler = Some(target),
-      _ => {}
+      _ => return Err(Error::Internal("patch targets a non-jump instruction")),
     }
+    Ok(())
   }
 
   fn jump(&mut self) -> u32 {
@@ -241,25 +249,29 @@ impl Compiler {
     kind: SlotKind,
     constant: bool,
     not_null: bool,
-  ) -> SlotId {
-    let slot = self.slot_li.len() as SlotId;
+  ) -> Result<SlotId> {
+    let slot = u16::try_from(self.slot_li.len())
+      .map_err(|_| Error::ProgramLimit("too many PL/pgSQL variables"))?;
     self.slot_li.push(SlotDef {
       name,
       kind,
       constant,
       not_null,
     });
-    slot
+    Ok(slot)
   }
 
-  fn temp_slot(&mut self) -> SlotId {
+  fn temp_slot(&mut self) -> Result<SlotId> {
     self.alloc_slot(None, SlotKind::Scalar, false, false)
   }
 
-  fn alloc_cursor(&mut self) -> u16 {
+  fn alloc_cursor(&mut self) -> Result<u16> {
     let id = self.cursor_cnt;
-    self.cursor_cnt = self.cursor_cnt.saturating_add(1);
-    id
+    self.cursor_cnt = self
+      .cursor_cnt
+      .checked_add(1)
+      .ok_or(Error::ProgramLimit("too many PL/pgSQL cursors"))?;
+    Ok(id)
   }
 
   fn push_scope(&mut self) {
@@ -301,7 +313,23 @@ impl Compiler {
 
   // ---------------------------------------------------------------- blocks
 
+  /// Runs `body` one recursion level deeper, rejecting excessive nesting.
+  fn guard<T>(&mut self, body: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    self.depth = self.depth.saturating_add(1);
+    if self.depth > MAX_RECURSION_DEPTH {
+      self.depth -= 1;
+      return Err(Error::DepthLimit);
+    }
+    let out = body(&mut *self);
+    self.depth -= 1;
+    out
+  }
+
   fn compile_block(&mut self, block: &BlockAst) -> Result<()> {
+    self.guard(|compiler| compiler.compile_block_inner(block))
+  }
+
+  fn compile_block_inner(&mut self, block: &BlockAst) -> Result<()> {
     self.push_scope();
     let mut decl_li = Vec::new();
     for decl in &block.decl_li {
@@ -360,7 +388,7 @@ impl Compiler {
     if has_handler {
       let jump_end = self.jump();
       let handler_pc = self.instr_li.len() as u32;
-      self.patch(enter_pc, handler_pc);
+      self.patch(enter_pc, handler_pc)?;
       // The catching frame is popped before its handler runs.
       self.frame_depth = outer_depth;
       // Keep the block label visible so `EXIT block` works inside a handler.
@@ -392,9 +420,9 @@ impl Compiler {
       if block.label.is_some() {
         self.patch_label(end, end, false)?;
       }
-      self.patch(jump_end, end);
+      self.patch(jump_end, end)?;
       for pc in end_jump_li {
-        self.patch(pc, end);
+        self.patch(pc, end)?;
       }
     }
     self.frame_depth = outer_depth;
@@ -427,7 +455,7 @@ impl Compiler {
     } else {
       SlotKind::Scalar
     };
-    let slot = self.alloc_slot(Some(decl.name.clone()), kind, decl.constant, decl.not_null);
+    let slot = self.alloc_slot(Some(decl.name.clone()), kind, decl.constant, decl.not_null)?;
     self.bind(&decl.name, slot, kind)?;
     Ok(Some(DeclInit {
       slot,
@@ -452,7 +480,7 @@ impl Compiler {
     self.handler_depth = self.handler_depth.saturating_sub(1);
     self.emit(Instr::HandlerLeave);
     let next = self.instr_li.len() as u32;
-    self.patch(match_pc, next);
+    self.patch(match_pc, next)?;
     Ok(())
   }
 
@@ -477,6 +505,10 @@ impl Compiler {
   // ------------------------------------------------------------- statements
 
   fn compile_stmt(&mut self, stmt: &Stmt) -> Result<()> {
+    self.guard(|compiler| compiler.compile_stmt_inner(stmt))
+  }
+
+  fn compile_stmt_inner(&mut self, stmt: &Stmt) -> Result<()> {
     match stmt {
       Stmt::Assign { target, expr } => {
         let place = self.compile_place(target)?;
@@ -606,14 +638,14 @@ impl Compiler {
       }
       end_jump_li.push(self.jump());
       let here = self.instr_li.len() as u32;
-      self.patch(next, here);
+      self.patch(next, here)?;
     }
     for stmt in else_li {
       self.compile_stmt(stmt)?;
     }
     let end = self.instr_li.len() as u32;
     for pc in end_jump_li {
-      self.patch(pc, end);
+      self.patch(pc, end)?;
     }
     Ok(())
   }
@@ -625,7 +657,7 @@ impl Compiler {
     else_li: &[Stmt],
   ) -> Result<()> {
     let operand_slot = if let Some(operand) = operand {
-      let slot = self.temp_slot();
+      let slot = self.temp_slot()?;
       let expr = self.compile_expr(operand)?;
       self.emit(Instr::Assign {
         target: Place::Slot(slot),
@@ -660,7 +692,7 @@ impl Compiler {
       }
       end_jump_li.push(self.jump());
       let here = self.instr_li.len() as u32;
-      self.patch(next, here);
+      self.patch(next, here)?;
     }
     if else_li.is_empty() {
       let format = self.push_expr(ExprNode::Const(OwnedDatum::Text(
@@ -681,7 +713,7 @@ impl Compiler {
     }
     let end = self.instr_li.len() as u32;
     for pc in end_jump_li {
-      self.patch(pc, end);
+      self.patch(pc, end)?;
     }
     Ok(())
   }
@@ -723,7 +755,7 @@ impl Compiler {
     let cont = self.instr_li.len() as u32;
     self.emit(Instr::Jump(cond_pc));
     let end = self.instr_li.len() as u32;
-    self.patch(exit_jump, end);
+    self.patch(exit_jump, end)?;
     self.patch_label(end, cont, true)
   }
 
@@ -738,7 +770,7 @@ impl Compiler {
       body,
     } = spec;
     self.push_scope();
-    let slot = self.alloc_slot(Some(var.to_owned()), SlotKind::Scalar, false, false);
+    let slot = self.alloc_slot(Some(var.to_owned()), SlotKind::Scalar, false, false)?;
     self.bind(var, slot, SlotKind::Scalar)?;
     let lo = self.compile_expr(lo)?;
     let hi_expr = self.compile_expr(hi)?;
@@ -747,8 +779,8 @@ impl Compiler {
     } else {
       self.push_expr(ExprNode::Const(OwnedDatum::Int4(1)))
     };
-    let hi_slot = self.temp_slot();
-    let step_slot = self.temp_slot();
+    let hi_slot = self.temp_slot()?;
+    let step_slot = self.temp_slot()?;
     self.emit(Instr::Assign {
       target: Place::Slot(hi_slot),
       expr: hi_expr,
@@ -789,7 +821,7 @@ impl Compiler {
     });
     self.emit(Instr::Jump(cond_pc));
     let end = self.instr_li.len() as u32;
-    self.patch(check, end);
+    self.patch(check, end)?;
     self.patch_label(end, cont, true)?;
     self.pop_scope();
     Ok(())
@@ -804,9 +836,9 @@ impl Compiler {
     body: &[Stmt],
   ) -> Result<()> {
     self.push_scope();
-    let rec_slot = self.alloc_slot(Some(rec.to_owned()), SlotKind::Record, false, false);
+    let rec_slot = self.alloc_slot(Some(rec.to_owned()), SlotKind::Record, false, false)?;
     self.bind(rec, rec_slot, SlotKind::Record)?;
-    let cursor = self.alloc_cursor();
+    let cursor = self.alloc_cursor()?;
     match &query.sql {
       Some(sql) => {
         let sql = self.compile_expr(sql)?;
@@ -847,7 +879,7 @@ impl Compiler {
     self.emit(Instr::Jump(next_pc));
     let close_pc = self.instr_li.len() as u32;
     self.emit(Instr::CursorClose { id: cursor });
-    self.patch(next, close_pc);
+    self.patch(next, close_pc)?;
     self.patch_label(close_pc, next_pc, true)?;
     self.pop_scope();
     Ok(())
@@ -935,14 +967,14 @@ impl Compiler {
 
   fn patch_label(&mut self, exit: u32, cont: u32, is_loop: bool) -> Result<()> {
     let Some(label) = self.label_li.pop() else {
-      return Ok(());
+      return Err(Error::Internal("EXIT/CONTINUE without an open label"));
     };
     for pc in label.exit_pc_li {
-      self.patch(pc, exit);
+      self.patch(pc, exit)?;
     }
     if is_loop {
       for pc in label.cont_pc_li {
-        self.patch(pc, cont);
+        self.patch(pc, cont)?;
       }
     }
     Ok(())
@@ -1039,7 +1071,7 @@ impl Compiler {
 
   fn compile_raise(&mut self, raise: &RaiseAst) -> Result<()> {
     if let Some(sqlstate) = &raise.sqlstate
-      && sqlstate.len() != 5
+      && (sqlstate.len() != 5 || !sqlstate.bytes().all(|byte| byte.is_ascii_alphanumeric()))
     {
       return Err(Error::InvalidParam(format!(
         "invalid SQLSTATE \"{sqlstate}\""
@@ -1072,6 +1104,10 @@ impl Compiler {
   // ------------------------------------------------------------- expressions
 
   fn compile_expr(&mut self, expr: &ExprAst) -> Result<ExprId> {
+    self.guard(|compiler| compiler.compile_expr_inner(expr))
+  }
+
+  fn compile_expr_inner(&mut self, expr: &ExprAst) -> Result<ExprId> {
     let node = match &expr.kind {
       ExprKind::Const(value) => ExprNode::Const(value.clone()),
       ExprKind::Arg(index) => ExprNode::Slot(self.param_slot(*index)?),
@@ -1305,7 +1341,8 @@ impl Compiler {
       sql: text,
       param_li,
     };
-    let id = self.sql_li.len() as u16;
+    let id = u16::try_from(self.sql_li.len())
+      .map_err(|_| Error::ProgramLimit("too many PL/pgSQL statements"))?;
     self.sql_li.push(spec);
     Ok(id)
   }
@@ -1441,12 +1478,20 @@ fn handler_cond(name: &str) -> Result<HandlerCond> {
     return Ok(HandlerCond::Others);
   }
   if name.len() == 5 && name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-    return Ok(HandlerCond::Sqlstate(name.to_ascii_uppercase()));
+    let upper = name.to_ascii_uppercase();
+    // A category code such as `22000` matches its whole class.
+    if upper != "00000" && upper.ends_with("000") {
+      return Ok(HandlerCond::Class(upper[..2].to_owned()));
+    }
+    return Ok(HandlerCond::Sqlstate(upper));
   }
   if name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
     return Ok(HandlerCond::Class(name.to_ascii_uppercase()));
   }
   match condition_sqlstate(name) {
+    Some(sqlstate) if sqlstate != "00000" && sqlstate.ends_with("000") => {
+      Ok(HandlerCond::Class(sqlstate[..2].to_owned()))
+    }
     Some(sqlstate) => Ok(HandlerCond::Sqlstate(sqlstate.to_owned())),
     None => Err(Error::raise(
       "42704",

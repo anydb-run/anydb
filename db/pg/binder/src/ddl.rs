@@ -1066,23 +1066,3 @@ impl SchemaSnapshotExt for SchemaSnapshot {
     Builder::new(tenant_id, db_id, db_name).build(sql)
   }
 }
-
-/// Parses `sql` into a snapshot on the offline tenant and database.
-pub fn snapshot_from_ddl(sql: &str) -> Result<SchemaSnapshot> {
-  <SchemaSnapshot as SchemaSnapshotExt>::from_ddl(sql)
-}
-
-/// Parses `sql` into a snapshot on the offline tenant and `db_id`.
-pub fn snapshot_from_ddl_for_db(sql: &str, db_id: DatabaseId) -> Result<SchemaSnapshot> {
-  <SchemaSnapshot as SchemaSnapshotExt>::from_ddl_for_db(sql, db_id)
-}
-
-/// Parses `sql` into a snapshot for an explicit tenant and database.
-pub fn snapshot_from_ddl_full(
-  sql: &str,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  db_name: &str,
-) -> Result<SchemaSnapshot> {
-  <SchemaSnapshot as SchemaSnapshotExt>::from_ddl_full(sql, tenant_id, db_id, db_name)
-}

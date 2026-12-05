@@ -50,6 +50,21 @@ impl<'a> Parser<'a> {
       }
       return self.parse_query_stmt(with, start);
     }
+    if with.is_some()
+      && !matches!(
+        self.current_keyword(),
+        word::SELECT
+          | word::VALUES
+          | word::TABLE
+          | word::INSERT
+          | word::UPDATE
+          | word::DELETE
+          | word::MERGE
+      )
+    {
+      // A CTE may only prefix a query or a DML statement.
+      return Err(self.unexpected());
+    }
     match self.current_keyword() {
       word::SELECT | word::VALUES | word::TABLE => self.parse_query_stmt(with, start),
       word::INSERT => self.parse_insert_stmt(with, start),
