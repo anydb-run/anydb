@@ -6,8 +6,8 @@ use anydb_sql_ir::{
   Cte, DdlAction, DdlStmt, DeleteStmt, FromItem, Ident, IndexColumn, IndexDef, InsertSource,
   InsertStmt, IrExpr, IrStmt, IsolationLevel, JoinCondition, JoinKind, LockingClause, MergeAction,
   MergeMatch, MergeSource, MergeStmt, MergeWhen, NullOrder, ObjectName, OrderByItem, ParamRef,
-  QueryStmt, SelectCore, SelectItem, SetExpr, SortDir, TableConstraint, TableDef, TableRef,
-  TxnStmt, TypeMod, TypeName, UpdateStmt, WhenClause, WithClause,
+  QueryStmt, SelectCore, SelectItem, SetExpr, ShowTarget, SortDir, TableConstraint, TableDef,
+  TableRef, TxnStmt, TypeMod, TypeName, UpdateStmt, WhenClause, WithClause,
 };
 use hipstr::LocalHipStr;
 
@@ -330,13 +330,13 @@ fn ddl_encodes_flags_on_their_variants() {
 #[test]
 fn show_distinguishes_scalar_and_list_targets() {
   let show = anydb_sql_ir::ShowStmt {
-    target: anydb_sql_ir::ShowTarget::TableList {
+    target: ShowTarget::TableList {
       schema: Some(Ident::new("public")),
     },
     filter: Some("user%".into()),
   };
   match &show.target {
-    anydb_sql_ir::ShowTarget::TableList { schema } => {
+    ShowTarget::TableList { schema } => {
       assert_eq!(schema.as_ref().map(Ident::as_str), Some("public"));
     }
     _ => panic!("expected SHOW TABLES"),
