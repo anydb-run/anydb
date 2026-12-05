@@ -146,10 +146,15 @@ pub(crate) fn read_field(reader: &mut Reader<'_>, depth: usize) -> Result<(Field
   ))
 }
 
-/// Reads a TypeDef body.
-pub(crate) fn read_body(reader: &mut Reader<'_>, depth: usize) -> Result<TypeDef> {
+/// Reads a TypeDef body whose struct kind must match the wire type id.
+pub(crate) fn read_body(reader: &mut Reader<'_>, depth: usize, is_struct: bool) -> Result<TypeDef> {
   let meta_header = reader.read_u8()?;
   if meta_header & STRUCT_FLAG == 0 {
+    if is_struct {
+      return Err(Error::Corrupt(
+        "struct type metadata is missing the struct flag",
+      ));
+    }
     let kind = meta_header & 0b1111;
     if meta_header & 0b0111_0000 != 0 || kind > 5 {
       return Err(Error::Corrupt("invalid non-struct TypeDef header"));
@@ -165,6 +170,11 @@ pub(crate) fn read_body(reader: &mut Reader<'_>, depth: usize) -> Result<TypeDef
       String::new(),
       Vec::new(),
       Vec::new(),
+    ));
+  }
+  if !is_struct {
+    return Err(Error::Corrupt(
+      "non-struct type metadata carries the struct flag",
     ));
   }
   let mut field_count = usize::from(meta_header & SMALL_FIELD_CNT as u8);
@@ -259,11 +269,6 @@ pub struct MetaWrite {
 }
 
 impl MetaWrite {
-  /// Whether this definition already has a table index.
-  pub fn has(&self, type_def: &TypeDef) -> bool {
-    self.index_map.contains_key(&TypeKey::of(type_def))
-  }
-
   /// Writes a struct type header, inlining the TypeDef on first use.
   pub fn write_type_info(&mut self, out: &mut Vec<u8>, type_def: &TypeDef) -> Result<()> {
     let key = TypeKey::of(type_def);
@@ -280,18 +285,6 @@ impl MetaWrite {
     self.index_map.insert(key, index);
     put_var_u32(out, index << 1);
     type_def.encode_into(out)?;
-    Ok(())
-  }
-
-  /// Writes a reference to a previously registered definition.
-  pub(crate) fn write_type_ref(&mut self, out: &mut Vec<u8>, type_def: &TypeDef) -> Result<()> {
-    let index = self
-      .index_map
-      .get(&TypeKey::of(type_def))
-      .copied()
-      .ok_or(Error::Schema("type is not registered in this stream"))?;
-    out.push(struct_marker(type_def));
-    put_var_u32(out, (index << 1) | 1);
     Ok(())
   }
 }
@@ -317,6 +310,9 @@ impl MetaRead {
   /// Reads a struct type header and returns its table index.
   pub(crate) fn read_type_info(&mut self, reader: &mut Reader<'_>, depth: usize) -> Result<usize> {
     let info = self.read_wire_info(reader, depth)?;
+    if !tid::is_struct(info.id) {
+      return Err(Error::UnsupportedType(info.id));
+    }
     info.type_def.ok_or(Error::UnsupportedType(info.id))
   }
 
@@ -365,7 +361,7 @@ impl MetaRead {
     if index != self.type_def_li.len() {
       return Err(Error::Corrupt("metadata index is out of order"));
     }
-    let type_def = TypeDef::from_reader(reader, depth + 1)?;
+    let type_def = TypeDef::from_reader(reader, depth + 1, tid::is_struct(id))?;
     self.type_def_li.push(Rc::new(type_def));
     Ok(WireInfo {
       id,

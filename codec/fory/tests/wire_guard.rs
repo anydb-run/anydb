@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use anydb_base::{ColId, Datum, RowSlice};
 use anydb_fory::{
-  DecodeContext, DecodeSpec, EncodeContext, FRAME_MAGIC, FRAME_RAW_MAX, FRAME_VERSION, FieldDef,
-  ForyDecode, ForyEncode, ForyType, Frame, MetaRead, MetaWrite, Projection, Reader, Result,
-  TableCodec, TypeCatalog, TypeDef, decode_shared, encode_shared, type_id,
+  DecodeContext, DecodeSpec, EncodeContext, Error, FRAME_MAGIC, FRAME_RAW_MAX, FRAME_VERSION,
+  FieldDef, ForyDecode, ForyEncode, ForyType, Frame, MetaRead, MetaWrite, Projection, Reader,
+  Result, TableCodec, TypeCatalog, TypeDef, decode_payload, decode_shared, encode_shared, type_id,
 };
 
 #[ctor::ctor(unsafe)]
@@ -185,6 +185,53 @@ fn metadata_body_limit_is_enforced() {
   let mut meta = MetaRead::default();
   let mut reader = Reader::new(&wire);
   assert!(meta.read_wire_info(&mut reader, 0).is_err());
+}
+
+// Official Apache Fory NAMED_ENUM TypeMeta frame: type id, inline index, a
+// 15-byte non-struct body carrying the UTF-8 namespace and type name.
+const NAMED_ENUM_FRAME: [u8; 25] = [
+  0x1a, 0x00, 0x0f, 0xa0, 0x18, 0x00, 0x8a, 0x79, 0x6a, 0x72, 0x01, 0x18, 0xe4, 0xbe, 0x8b, 0xe5,
+  0xad, 0x90, 0x18, 0xe7, 0x8a, 0xb6, 0xe6, 0x80, 0x81,
+];
+
+#[test]
+fn root_type_info_rejects_named_enum_metadata() {
+  let mut wire = vec![type_id::HEAD_XLANG, type_id::REF_NOT_NULL as u8];
+  wire.extend_from_slice(&NAMED_ENUM_FRAME);
+  wire.push(1); // enum ordinal
+  let schema = TypeDef::new(900, "Root", vec![field(0, "v", ForyType::I32, false)]).unwrap();
+  let mut numeric_li = Vec::new();
+  let result = decode_payload(
+    &wire,
+    &schema,
+    Projection::All,
+    Datum::Null,
+    &mut numeric_li,
+  );
+  assert!(matches!(
+    result,
+    Err(Error::UnsupportedType(id)) if id == type_id::NAMED_ENUM
+  ));
+}
+
+#[test]
+fn struct_type_info_requires_the_struct_body_flag() {
+  let mut wire = NAMED_ENUM_FRAME;
+  wire[0] = type_id::COMPATIBLE_STRUCT as u8;
+  let mut reader = Reader::new(&wire);
+  assert!(MetaRead::default().read_wire_info(&mut reader, 0).is_err());
+}
+
+#[test]
+fn non_struct_type_info_rejects_the_struct_body_flag() {
+  let schema = TypeDef::new(901, "Body", vec![field(0, "v", ForyType::I32, false)]).unwrap();
+  let mut wire = Vec::new();
+  MetaWrite::default()
+    .write_type_info(&mut wire, &schema)
+    .unwrap();
+  wire[0] = type_id::NAMED_ENUM as u8;
+  let mut reader = Reader::new(&wire);
+  assert!(MetaRead::default().read_wire_info(&mut reader, 0).is_err());
 }
 
 #[test]

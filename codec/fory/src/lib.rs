@@ -36,6 +36,6 @@ pub use row::{
 };
 pub use schema::{FieldDef, FieldSortKey, FieldType, ForyType, TypeDef};
 pub use split::{
-  SPLIT_RECORD_SIZE, SPLIT_VALUE_MAX, SplitConfig, SplitHelper, SplitJoiner, SplitPart, SplitRecord,
+  SPLIT_RECORD_SIZE, SPLIT_VALUE_MAX, SplitHelper, SplitJoiner, SplitPart, SplitRecord,
 };
 pub use wire::Reader;

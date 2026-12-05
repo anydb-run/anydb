@@ -1,5 +1,5 @@
 use anydb_fory::{
-  COMPRESS_MIN, Frame, FrameBody, FrameCodec, SPLIT_RECORD_SIZE, SplitConfig, SplitHelper,
+  COMPRESS_MIN, Frame, FrameBody, FrameCodec, SPLIT_RECORD_SIZE, SPLIT_VALUE_MAX, SplitHelper,
   SplitJoiner,
 };
 
@@ -132,12 +132,16 @@ fn frame_magic_prefix_is_always_framed() {
 }
 
 #[test]
-fn split_config_rejects_oversized_chunk() {
-  let config = anydb_fory::SplitConfig {
-    chunk_size: anydb_fory::SPLIT_VALUE_MAX + 1,
-    ..SplitConfig::default()
-  };
-  assert!(config.check().is_err());
+fn split_keeps_each_part_within_the_value_limit() {
+  let key = b"table/row";
+  let value = payload(SPLIT_VALUE_MAX * 2 + 1);
+  let part_li = SplitHelper::split(key, &value).unwrap();
+  assert!(
+    part_li
+      .iter()
+      .all(|part| part.value.len() <= SPLIT_VALUE_MAX)
+  );
+  assert_eq!(SplitHelper::join(part_li).unwrap().value, value);
 }
 
 #[test]

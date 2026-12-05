@@ -262,7 +262,7 @@ fn payload_round_trip_with_collection() {
 }
 
 #[test]
-fn payload_rejects_collections_with_nested_structs() {
+fn payload_rejects_collection_with_nested_struct() {
   let mut catalog = TypeCatalog::new();
   catalog
     .insert_type(TypeDef::new(801, "Inner", vec![field(0, "x", ForyType::I32, false)]).unwrap());
