@@ -3,15 +3,15 @@
 
 use std::str::FromStr;
 
-use anydb_base::{SmallDecimal, SqlDecimal};
+use anydb_base::SqlDecimal;
 
 #[test]
-fn every_zero_scale_shares_one_canonical_key() {
+fn zero_scale_compares_equal() {
+  assert_eq!(SqlDecimal::small(0, 0), SqlDecimal::small(0, 2));
   assert_eq!(
-    SqlDecimal::small(0, 0).canonical_key(),
-    SqlDecimal::small(0, 2).canonical_key()
+    SqlDecimal::from_str("0.00").unwrap(),
+    SqlDecimal::from_str("0").unwrap()
   );
-  assert_eq!(SqlDecimal::small(0, 0).canonical_key(), b"0e0".as_slice());
 }
 
 #[test]
@@ -67,10 +67,19 @@ fn from_str_rejects_underscore_and_unbounded_exponent() {
 }
 
 #[test]
-fn inline_decimal_scale_is_constructor_validated() {
-  assert!(SmallDecimal::new(1, -1).is_none());
-  assert!(SmallDecimal::new(1, 39).is_none());
-  let inline = SmallDecimal::new(12, 3).unwrap();
+fn inline_decimal_scale_is_validated_on_construction() {
+  // A negative scale is normalized into a non-negative inline scale.
+  let normalized = match SqlDecimal::small(1, -1) {
+    SqlDecimal::Small(inline) => inline,
+    other => panic!("unexpected {other:?}"),
+  };
+  assert_eq!(normalized.coef(), 10);
+  assert_eq!(normalized.scale(), 0);
+
+  let inline = match SqlDecimal::small(12, 3) {
+    SqlDecimal::Small(inline) => inline,
+    other => panic!("unexpected {other:?}"),
+  };
   assert_eq!(inline.coef(), 12);
   assert_eq!(inline.scale(), 3);
 
@@ -78,7 +87,6 @@ fn inline_decimal_scale_is_constructor_validated() {
   // producing an invalid inline value.
   assert!(!SqlDecimal::small(1, 39).is_small());
   assert!(!SqlDecimal::small(1, i16::MIN).is_small());
-  assert!(SqlDecimal::small(1, -1).is_small());
 }
 
 #[test]

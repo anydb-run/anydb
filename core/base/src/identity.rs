@@ -14,8 +14,6 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::error::{Error, Result};
-
 /// Globally assigned non-zero 64-bit compute node identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
@@ -28,26 +26,10 @@ impl NodeId {
     if raw == 0 { None } else { Some(Self(raw)) }
   }
 
-  /// Wraps a non-zero node identifier with a descriptive error.
-  #[inline]
-  pub fn try_new(raw: u64) -> Result<Self> {
-    Self::new(raw).ok_or(Error::Scope("node id must be non-zero"))
-  }
-
   /// Returns the raw node identifier.
   #[inline]
   pub const fn get(self) -> u64 {
     self.0
-  }
-
-  /// Derives a fresh non-zero identifier for a standalone or test process.
-  ///
-  /// Deployment assigns the authoritative identifier from the control plane;
-  /// this entropy-derived fallback only keeps a single process unique.
-  #[inline]
-  pub fn generate() -> Self {
-    let raw = startup_entropy_u64();
-    Self(raw | 1)
   }
 }
 
@@ -88,7 +70,10 @@ impl LeaseOwnerId {
   /// Generates a fresh owner nonce for this process start.
   #[inline]
   pub fn generate() -> Self {
-    Self(startup_entropy_u128().to_le_bytes())
+    // Two independent 64-bit draws fill the full 128-bit nonce.
+    let hi = u128::from(startup_entropy_u64());
+    let lo = u128::from(startup_entropy_u64());
+    Self((hi << 64 | lo).to_le_bytes())
   }
 }
 
@@ -140,9 +125,4 @@ fn fill_os_entropy(seed: &mut [u8; 32]) -> bool {
 #[inline]
 fn startup_entropy_u64() -> u64 {
   ihash::hash64(&startup_entropy())
-}
-
-#[inline]
-fn startup_entropy_u128() -> u128 {
-  ihash::hash128(&startup_entropy())
 }

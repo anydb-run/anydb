@@ -68,7 +68,15 @@ pub fn parse_array_text(raw: &str) -> Result<ParsedArrayText, Error> {
   let mut cursor = 0_usize;
   let mut dim_li: Vec<Option<usize>> = Vec::new();
   let mut item_li = Vec::new();
-  parse_group(rest, &mut cursor, 0, &mut dim_li, &mut item_li)?;
+  let mut leaf_depth = None;
+  parse_group(
+    rest,
+    &mut cursor,
+    0,
+    &mut leaf_depth,
+    &mut dim_li,
+    &mut item_li,
+  )?;
   while cursor < raw_buf.len() && raw_buf[cursor].is_ascii_whitespace() {
     cursor += 1;
   }
@@ -118,6 +126,7 @@ fn parse_group(
   text: &str,
   cursor: &mut usize,
   depth: usize,
+  leaf_depth: &mut Option<usize>,
   dim_li: &mut Vec<Option<usize>>,
   out: &mut Vec<Option<LocalHipStr<'static>>>,
 ) -> Result<(), Error> {
@@ -158,14 +167,21 @@ fn parse_group(
           "mixed subarray and element in array literal",
         ));
       }
+      if *leaf_depth == Some(depth) {
+        return Err(Error::InvalidText("ragged multidimensional array"));
+      }
       expect_subarray = Some(true);
-      parse_group(text, cursor, depth + 1, dim_li, out)?;
+      parse_group(text, cursor, depth + 1, leaf_depth, dim_li, out)?;
     } else {
       if expect_subarray == Some(true) {
         return Err(Error::InvalidText(
           "mixed subarray and element in array literal",
         ));
       }
+      if dim_li.len() > depth + 1 || matches!(*leaf_depth, Some(prev) if prev != depth) {
+        return Err(Error::InvalidText("ragged multidimensional array"));
+      }
+      *leaf_depth = Some(depth);
       expect_subarray = Some(false);
       out.push(parse_elem_token(text, cursor)?);
     }

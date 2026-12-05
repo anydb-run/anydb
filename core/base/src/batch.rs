@@ -221,12 +221,6 @@ impl ColumnChunk {
     self.kind
   }
 
-  /// Value width in bytes.
-  #[inline]
-  pub const fn width(&self) -> usize {
-    self.width
-  }
-
   /// Number of stored rows.
   #[inline]
   pub const fn row_len(&self) -> usize {

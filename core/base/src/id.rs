@@ -130,12 +130,6 @@ define_id!(
 impl StorageEpoch {
   /// First generation of a newly created table.
   pub const FIRST: Self = Self(1);
-
-  /// Advances to the next generation.
-  #[inline]
-  pub const fn advance(self) -> Self {
-    Self(self.0.saturating_add(1))
-  }
 }
 
 /// Bit flags for the privileges grantable on a catalog object.
@@ -177,12 +171,6 @@ impl PrivFlag {
     self.0 & other.0 == other.0
   }
 
-  /// Whether any bit in `other` is set.
-  #[inline]
-  pub const fn intersects(self, other: Self) -> bool {
-    self.0 & other.0 != 0
-  }
-
   /// Whether no bit is set.
   #[inline]
   pub const fn is_empty(self) -> bool {
@@ -193,18 +181,6 @@ impl PrivFlag {
   #[inline]
   pub const fn union(self, other: Self) -> Self {
     Self(self.0 | other.0)
-  }
-
-  /// Intersection of two flag sets.
-  #[inline]
-  pub const fn intersection(self, other: Self) -> Self {
-    Self(self.0 & other.0)
-  }
-
-  /// Flags in `self` that are absent from `other`.
-  #[inline]
-  pub const fn difference(self, other: Self) -> Self {
-    Self(self.0 & !other.0)
   }
 }
 

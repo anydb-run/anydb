@@ -50,13 +50,13 @@ fn main() -> Result<(), Error> {
 
 - `TenantId`：`u64` 租户标识，0 号保留给系统目录。
 - `DatabaseId`、`SchemaId`、`TableId`、`ScopeId`、`ColId`、`IndexId`、`RoleId`、`Oid`：四级命名空间与目录对象标识（`ScopeId` 用于 Mode A 共享模板前导隔离，`ColId` 同时用作 Fory Tag ID）。
-- `StorageEpoch`：存储代际，`advance` 用于 O(1) 截断与隔离旧任务。
+- `StorageEpoch`：存储代际，用于 O(1) 截断与隔离旧任务。
 - `PrivFlag`：`USAGE`、`CREATE`、`CONNECT`、`SELECT`、`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE`、`REFERENCES`、`TRIGGER`、`MAINTAIN` 权限位，支持位运算与 `ALL` 组合。
 
 ### 键区间
 
 - `KeyBound`：`Unbounded`、`Included`、`Excluded` 三种端点。
-- `KeyRange`：半开区间 `[begin, end)`，提供 `new`、`checked`、`all`、`prefix_range`、`contains`、`is_empty` 与 `fingerprint`。
+- `KeyRange`：半开区间 `[begin, end)`，提供 `new`、`all`、`prefix_range`、`contains` 与 `is_empty`。
 - `strinc`：前缀的紧邻后继；空前缀或全 `0xFF` 前缀返回 `None`。
 
 ### 版本与键空间
