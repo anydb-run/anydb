@@ -349,6 +349,9 @@ where
     self.start_cancel_pump();
 
     loop {
+      // Refresh the coarse wall clock each turn so idle and handshake paths
+      // hit the cached `now_us()` value instead of `SystemTime::now()`.
+      anydb_base::update_wall_clock();
       self.reap_done().await;
       self.publish_stat();
       if self.stop.hit() {

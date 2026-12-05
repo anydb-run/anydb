@@ -1,0 +1,110 @@
+//! Binary JSONB container validation.
+
+use core::{cmp::Ordering, str::from_utf8};
+
+use super::{
+  COUNT_MASK, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, OFF_MASK, TAG_CONTAINER, TAG_INT64,
+  TAG_NULL, TAG_STRING, cmp_key_bytes, read_jentry,
+};
+
+/// Maximum nesting accepted while validating an untrusted binary document.
+pub const MAX_JSON_DEPTH: usize = 64;
+
+/// Validates one container block and every nested container it carries.
+///
+/// Rejects truncated payloads, trailing bytes, non-monotonic offsets, unknown
+/// tags, malformed scalar payloads, unsorted or duplicate object keys and
+/// nesting deeper than [`MAX_JSON_DEPTH`].
+pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<()> {
+  if depth > MAX_JSON_DEPTH {
+    return None;
+  }
+  let header = u32::from_le_bytes(container.get(..4)?.try_into().ok()?);
+  let kind_tag = header >> KIND_SHIFT;
+  let count = (header & COUNT_MASK) as usize;
+  let jentry_cnt = match kind_tag {
+    KIND_ARRAY => count,
+    KIND_OBJECT => count.checked_mul(2)?,
+    KIND_SCALAR if count == 1 => 1,
+    _ => return None,
+  };
+  let table_end = 4_usize.checked_add(jentry_cnt.checked_mul(4)?)?;
+  if container.len() < table_end {
+    return None;
+  }
+  if jentry_cnt == 0 {
+    // An empty array or object is exactly the four-byte header.
+    return (container.len() == 4).then_some(());
+  }
+  let payload = container.get(table_end..)?;
+  let mut prev_end = 0_usize;
+  let mut prev_key: Option<&[u8]> = None;
+  for idx in 0..jentry_cnt {
+    let entry = read_jentry(container, idx)?;
+    let tag = entry >> super::TAG_SHIFT;
+    let end = (entry & OFF_MASK) as usize;
+    if tag > TAG_CONTAINER {
+      return None;
+    }
+    if kind_tag == KIND_OBJECT && idx < count && tag != TAG_STRING {
+      return None;
+    }
+    if kind_tag == KIND_SCALAR && tag == TAG_CONTAINER {
+      return None;
+    }
+    if end < prev_end {
+      return None;
+    }
+    let data = payload.get(prev_end..end)?;
+    match tag {
+      TAG_NULL | super::TAG_FALSE | super::TAG_TRUE => {
+        if !data.is_empty() {
+          return None;
+        }
+      }
+      TAG_INT64 => {
+        if data.len() != 8 {
+          return None;
+        }
+      }
+      TAG_STRING => {
+        let text = from_utf8(data).ok()?;
+        if kind_tag == KIND_OBJECT && idx < count {
+          let key = text.as_bytes();
+          if let Some(prev) = prev_key
+            && cmp_key_bytes(prev, key) != Ordering::Less
+          {
+            return None;
+          }
+          prev_key = Some(key);
+        }
+      }
+      TAG_CONTAINER => {}
+      _ => {
+        if data.is_empty() || from_utf8(data).is_err() {
+          return None;
+        }
+      }
+    }
+    prev_end = end;
+  }
+  // The final cumulative offset must land exactly at the buffer end.
+  if table_end.checked_add(prev_end)? != container.len() {
+    return None;
+  }
+  for idx in 0..jentry_cnt {
+    let entry = read_jentry(container, idx)?;
+    if entry >> super::TAG_SHIFT != TAG_CONTAINER {
+      continue;
+    }
+    let end = (entry & OFF_MASK) as usize;
+    let start = if idx == 0 {
+      0
+    } else {
+      (read_jentry(container, idx - 1)? & OFF_MASK) as usize
+    };
+    let nested = payload.get(start..end)?;
+    validate_container(nested, depth + 1)?;
+  }
+  Some(())
+}

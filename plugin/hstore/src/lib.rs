@@ -673,14 +673,18 @@ fn fn_avals(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDa
     .map(|value| value.len())
     .sum();
   let mut builder =
-    PgArrayBuilder::with_capacity(SqlType::Text, pair_li.len(), has_null, blob_hint);
+    PgArrayBuilder::with_capacity(SqlType::Text, pair_li.len(), has_null, blob_hint)
+      .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array length"))?;
   for (_, value) in &pair_li {
     match value {
       Some(val) => builder.push_varlen_bytes(val.as_bytes()),
       None => builder.push_null(),
     }
   }
-  Ok(OwnedDatum::Array(builder.finish()))
+  let array = builder
+    .finish()
+    .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array"))?;
+  Ok(OwnedDatum::Array(array))
 }
 
 fn fn_skeys(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Vec<Vec<OwnedDatum>>> {
@@ -994,7 +998,10 @@ fn fn_slice_array(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
       None => builder.push_null(),
     }
   }
-  Ok(OwnedDatum::Array(builder.finish()))
+  let array = builder
+    .finish()
+    .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array"))?;
+  Ok(OwnedDatum::Array(array))
 }
 
 fn fn_fetchval(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -1164,6 +1171,7 @@ fn hstore_to_array_internal(pair_li: &[Pair<'_>], ndim: usize) -> Result<PgArray
     .sum();
   let mut builder = if ndim == 1 {
     PgArrayBuilder::with_capacity(SqlType::Text, count * 2, has_null, blob_hint)
+      .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "failed to build hstore array"))?
   } else {
     let dim_li = [i32::try_from(count).unwrap_or(i32::MAX), 2];
     PgArrayBuilder::with_dim_li(SqlType::Text, &dim_li, &[1, 1], has_null, blob_hint)
@@ -1176,7 +1184,9 @@ fn hstore_to_array_internal(pair_li: &[Pair<'_>], ndim: usize) -> Result<PgArray
       None => builder.push_null(),
     }
   }
-  Ok(builder.finish())
+  builder
+    .finish()
+    .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "failed to build hstore array"))
 }
 
 fn arity_error(name: &str, argc: usize) -> PluginErr {

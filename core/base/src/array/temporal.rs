@@ -1,0 +1,228 @@
+//! Calendar, time and interval parsing primitives shared by array element
+//! parsing and text rendering.
+
+use crate::datum::PgInterval;
+
+/// Days from the Unix epoch for a proleptic Gregorian date.
+fn unix_day_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+  if !(1..=12).contains(&month) || day == 0 || day > month_day_len(year, month) {
+    return None;
+  }
+  let year = if month <= 2 { year - 1 } else { year };
+  let era = if year >= 0 { year } else { year - 399 } / 400;
+  let year_of_era = year - era * 400;
+  let month_prime = if month > 2 {
+    i64::from(month - 3)
+  } else {
+    i64::from(month) + 9
+  };
+  let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+  let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+  Some(era * 146_097 + day_of_era - 719_468)
+}
+
+fn month_day_len(year: i64, month: u32) -> u32 {
+  match month {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+    4 | 6 | 9 | 11 => 30,
+    2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+    2 => 28,
+    _ => 0,
+  }
+}
+
+/// Parses a PostgreSQL `date` literal into days from the Unix epoch.
+pub(super) fn parse_date_day(text: &str) -> Option<i32> {
+  if text.eq_ignore_ascii_case("infinity") {
+    return Some(i32::MAX);
+  }
+  if text.eq_ignore_ascii_case("-infinity") {
+    return Some(i32::MIN);
+  }
+  let (body, bc) = match text.rsplit_once(' ') {
+    Some((body, suffix)) if suffix.eq_ignore_ascii_case("BC") => (body, true),
+    _ => (text, false),
+  };
+  let mut part_iter = body.split('-');
+  let year: i64 = part_iter.next()?.parse().ok()?;
+  let month: u32 = part_iter.next()?.parse().ok()?;
+  let day: u32 = part_iter.next()?.parse().ok()?;
+  if part_iter.next().is_some() {
+    return None;
+  }
+  let year = if bc { 1 - year } else { year };
+  i32::try_from(unix_day_from_civil(year, month, day)?).ok()
+}
+
+/// Parses `HH:MM[:SS[.ffffff]]` into microseconds since midnight.
+pub(super) fn parse_time_micro(text: &str) -> Option<i64> {
+  parse_clock_micro(text, false)
+}
+
+/// Parses a clock field, optionally allowing an arbitrary hour count for an
+/// `interval` component.
+fn parse_clock_micro(text: &str, wide_hour: bool) -> Option<i64> {
+  let text = text.trim();
+  let (body, negative) = match text.strip_prefix('-') {
+    Some(rest) => (rest, true),
+    None => (text.strip_prefix('+').unwrap_or(text), false),
+  };
+  let mut part_iter = body.split(':');
+  let hour: i64 = part_iter.next()?.parse().ok()?;
+  let minute: i64 = part_iter.next()?.parse().ok()?;
+  let second_part = part_iter.next()?;
+  if part_iter.next().is_some() {
+    return None;
+  }
+  let (second_text, fraction) = second_part
+    .split_once('.')
+    .map_or((second_part, ""), |(second, fraction)| (second, fraction));
+  let second: i64 = second_text.parse().ok()?;
+  if (!wide_hour && !(0..=24).contains(&hour))
+    || hour < 0
+    || !(0..60).contains(&minute)
+    || !(0..60).contains(&second)
+  {
+    return None;
+  }
+  if !wide_hour && hour == 24 && (minute != 0 || second != 0) {
+    return None;
+  }
+  let mut micro = 0_i64;
+  let mut scale = 100_000_i64;
+  for byte in fraction.bytes() {
+    if !byte.is_ascii_digit() {
+      return None;
+    }
+    if scale > 0 {
+      micro += i64::from(byte - b'0') * scale;
+      scale /= 10;
+    }
+  }
+  let total = hour
+    .checked_mul(3_600_000_000)?
+    .checked_add(minute.checked_mul(60_000_000)?)?
+    .checked_add(second.checked_mul(1_000_000)?)?
+    .checked_add(micro)?;
+  Some(if negative { -total } else { total })
+}
+
+/// Splits a trailing numeric timezone offset in seconds east of UTC.
+pub(super) fn split_offset(text: &str) -> Option<(&str, i32)> {
+  let raw = text.as_bytes();
+  let offset_pos = raw
+    .iter()
+    .enumerate()
+    .skip(1)
+    .find(|&(_, &byte)| byte == b'+' || byte == b'-')
+    .map(|(pos, _)| pos)?;
+  let (body, offset) = text.split_at(offset_pos);
+  let negative = offset.starts_with('-');
+  let mut part_iter = offset[1..].split(':');
+  let hour: i32 = part_iter.next()?.parse().ok()?;
+  let minute: i32 = match part_iter.next() {
+    Some(text) => text.parse().ok()?,
+    None => 0,
+  };
+  let second: i32 = match part_iter.next() {
+    Some(text) => text.parse().ok()?,
+    None => 0,
+  };
+  if part_iter.next().is_some() {
+    return None;
+  }
+  if !(0..=15).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
+    return None;
+  }
+  let magnitude = hour
+    .checked_mul(3_600)?
+    .checked_add(minute.checked_mul(60)?)?
+    .checked_add(second)?;
+  Some((body, if negative { -magnitude } else { magnitude }))
+}
+
+/// Parses `HH:MM:SS[.ffffff][+HH[:MM[:SS]]]` into time and offset.
+pub(super) fn parse_time_tz(text: &str) -> Option<(i64, i32)> {
+  match split_offset(text) {
+    Some((body, offset)) => Some((parse_time_micro(body)?, offset)),
+    None => Some((parse_time_micro(text)?, 0)),
+  }
+}
+
+/// Parses a PostgreSQL `timestamp` literal into Unix-epoch microseconds.
+pub(super) fn parse_timestamp_micro(text: &str) -> Option<i64> {
+  let split = text.find(['T', ' '])?;
+  let day = i64::from(parse_date_day(&text[..split])?);
+  if day == i64::from(i32::MAX) || day == i64::from(i32::MIN) {
+    return None;
+  }
+  let rest = text[split + 1..].trim();
+  let (body, offset) = split_offset(rest).unwrap_or((rest, 0));
+  let time = parse_time_micro(body)?;
+  day
+    .checked_mul(86_400_000_000)?
+    .checked_add(time)?
+    .checked_sub(i64::from(offset).checked_mul(1_000_000)?)
+}
+
+/// Parses the interval text produced by [`PgInterval`] display.
+pub(super) fn parse_interval(text: &str) -> Option<PgInterval> {
+  let mut token_iter = text.split_ascii_whitespace();
+  let mut month = 0_i32;
+  let mut day = 0_i32;
+  let mut micro = 0_i64;
+  let mut saw_token = false;
+  while let Some(token) = token_iter.next() {
+    saw_token = true;
+    if token.contains(':') {
+      micro = micro.checked_add(parse_clock_micro(token, true)?)?;
+      continue;
+    }
+    let value: i32 = token.parse().ok()?;
+    let unit = token_iter.next()?.to_ascii_lowercase();
+    if unit.starts_with("year") {
+      month = month.checked_add(value.checked_mul(12)?)?;
+    } else if unit.starts_with("mon") {
+      month = month.checked_add(value)?;
+    } else if unit.starts_with("day") {
+      day = day.checked_add(value)?;
+    } else if unit.starts_with("hour") {
+      micro = micro.checked_add(i64::from(value).checked_mul(3_600_000_000)?)?;
+    } else if unit.starts_with("min") {
+      micro = micro.checked_add(i64::from(value).checked_mul(60_000_000)?)?;
+    } else if unit.starts_with("sec") {
+      micro = micro.checked_add(i64::from(value).checked_mul(1_000_000)?)?;
+    } else {
+      return None;
+    }
+  }
+  saw_token.then_some(PgInterval { month, day, micro })
+}
+
+/// Parses a `[1.0,2.0]` vector literal.
+pub(super) fn parse_vector(text: &str) -> Option<Vec<f32>> {
+  let inner = text.strip_prefix('[')?.strip_suffix(']')?.trim();
+  if inner.is_empty() {
+    return Some(Vec::new());
+  }
+  inner
+    .split(',')
+    .map(|item| item.trim().parse::<f32>().ok())
+    .collect()
+}
+
+/// Decodes `timetz` bytes into microseconds after UTC midnight.
+pub(super) fn time_tz_utc_micro(raw: &[u8]) -> Option<i128> {
+  let micro = i64::from_le_bytes(raw.get(..8)?.try_into().ok()?);
+  let offset = i32::from_le_bytes(raw.get(8..12)?.try_into().ok()?);
+  Some(i128::from(micro) - i128::from(offset) * 1_000_000)
+}
+
+/// Decodes `interval` bytes into PostgreSQL's comparable microsecond span.
+pub(super) fn interval_cmp_micro(raw: &[u8]) -> Option<i128> {
+  let month = i32::from_le_bytes(raw.get(..4)?.try_into().ok()?);
+  let day = i32::from_le_bytes(raw.get(4..8)?.try_into().ok()?);
+  let micro = i64::from_le_bytes(raw.get(8..16)?.try_into().ok()?);
+  let day_micro = 86_400_i128 * 1_000_000;
+  Some(i128::from(month) * 30 * day_micro + i128::from(day) * day_micro + i128::from(micro))
+}

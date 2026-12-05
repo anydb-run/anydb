@@ -10,7 +10,7 @@ use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
 #[repr(C)]
 pub struct UsageFlushMsg {
   /// Node that observed the usage.
-  pub node_id: u32,
+  pub node_id: u64,
   /// Engine discriminant that emitted the slice.
   pub engine_tag: u8,
   /// Tenant owning the usage.
@@ -84,4 +84,4 @@ impl From<UsageFlushMsg> for UsageSlice {
 
 // The flush message crosses a core boundary through an `hio::chan` ring, so its
 // layout must stay fixed and trivially copyable.
-const _: () = assert!(size_of::<UsageFlushMsg>() == 88);
+const _: () = assert!(size_of::<UsageFlushMsg>() == 96);

@@ -80,7 +80,7 @@ pub(crate) fn call<'a>(
       );
       let old_len = arr.map_or(0, |arr| arr.len());
       let has_null = arr.is_some_and(|arr| arr.has_null()) || value.is_null();
-      let mut builder = PgArrayBuilder::with_capacity(elem_ty, old_len + 1, has_null, 0);
+      let mut builder = PgArrayBuilder::with_capacity(elem_ty, old_len + 1, has_null, 0)?;
       if let Some(arr) = arr {
         for idx in 0..arr.len() {
           if arr.is_null(idx) {
@@ -98,7 +98,7 @@ pub(crate) fn call<'a>(
       } else {
         builder.push_datum(value)?;
       }
-      let built = builder.finish();
+      let built = builder.finish()?;
       let stored = ctx
         .alloc_array(built.as_bytes())
         .ok_or(Error::InvalidArgument("corrupt array literal"))?;

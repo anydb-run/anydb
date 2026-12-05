@@ -4,7 +4,7 @@ mod common;
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use anydb_base::{Datum, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, PgNumeric, SqlType};
+use anydb_base::{Datum, JsonbDoc, OwnedDatum, PG_EPOCH_UNIX_DAY, PgInterval, PgNumeric, SqlType};
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, MAX_ARRAY_LEN, PG_EPOCH_UNIX_MICRO, ProtoError, array_oid,
@@ -655,22 +655,22 @@ fn vector_codec_matches_pgvector_text_and_binary() {
 
 #[test]
 fn jsonb_codec_prefixes_the_binary_version() {
-  let raw = br#"{"a":1}"#;
+  let doc = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
   let mut out = Vec::new();
-  encode_datum_text(Datum::Jsonb(raw), &mut out).unwrap();
-  assert_eq!(out, raw);
+  encode_datum_text(Datum::Jsonb(doc.as_bytes()), &mut out).unwrap();
+  assert_eq!(out, br#"{"a":1}"#);
 
   out.clear();
-  encode_datum_binary(Datum::Jsonb(raw), &mut out).unwrap();
-  let mut expected = Vec::with_capacity(raw.len() + 1);
+  encode_datum_binary(Datum::Jsonb(doc.as_bytes()), &mut out).unwrap();
+  let mut expected = Vec::with_capacity(doc.as_bytes().len() + 1);
   expected.push(1);
-  expected.extend_from_slice(raw);
+  expected.extend_from_slice(br#"{"a":1}"#);
   assert_eq!(out, expected);
 
   out.clear();
   encode_datum_typed(
     SqlType::Jsonb,
-    Datum::Jsonb(raw),
+    Datum::Jsonb(doc.as_bytes()),
     FormatCode::Binary,
     &mut out,
   )
@@ -782,10 +782,17 @@ fn temporal_and_extension_text_decode() {
     buf.decode_text(SqlType::Vector, b"[1.5,-2.5]").unwrap(),
     Datum::Vector(&vector)
   );
-  assert_eq!(
-    buf.decode_text(SqlType::Jsonb, br#"{"a":1}"#).unwrap(),
-    Datum::Jsonb(br#"{"a":1}"#)
-  );
+  {
+    let decoded = buf.decode_text(SqlType::Jsonb, br#"{"a":1}"#).unwrap();
+    let Datum::Jsonb(raw) = decoded else {
+      panic!("jsonb decoded to a non-jsonb datum");
+    };
+    let expected = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
+    assert_eq!(
+      anydb_base::JsonbRef::from_bytes(raw).unwrap(),
+      expected.as_ref()
+    );
+  }
   assert_eq!(
     buf.decode_text(SqlType::PgLsn, b"1A2B3C4D/1").unwrap(),
     Datum::Uint8(0x1A2B_3C4D_0000_0001)
@@ -812,7 +819,8 @@ fn temporal_and_extension_binary_decode() {
   );
   let vector = [1.5_f32, -2.5];
   binary_round_trip(Datum::Vector(&vector), SqlType::Vector);
-  binary_round_trip(Datum::Jsonb(b"{}"), SqlType::Jsonb);
+  let empty = JsonbDoc::from_json_str("{}").unwrap();
+  binary_round_trip(Datum::Jsonb(empty.as_bytes()), SqlType::Jsonb);
 
   assert_eq!(
     buf
@@ -833,9 +841,14 @@ fn temporal_and_extension_binary_decode() {
   // `jsonb` binary starts with its version byte.
   let mut raw = vec![1];
   raw.extend_from_slice(b"{}");
+  let decoded = buf.decode_binary(SqlType::Jsonb, &raw).unwrap();
+  let Datum::Jsonb(body) = decoded else {
+    panic!("jsonb decoded to a non-jsonb datum");
+  };
+  let expected = JsonbDoc::from_json_str("{}").unwrap();
   assert_eq!(
-    buf.decode_binary(SqlType::Jsonb, &raw).unwrap(),
-    Datum::Jsonb(b"{}")
+    anydb_base::JsonbRef::from_bytes(body).unwrap(),
+    expected.as_ref()
   );
 }
 
@@ -999,7 +1012,7 @@ fn postgres19_wire_binary_golden_parity() {
   for n in 1_i32..=4 {
     b2d.push_fixed_bytes(&n.to_le_bytes());
   }
-  let arr2d = b2d.finish();
+  let arr2d = b2d.finish().unwrap();
   bin.clear();
   encode_datum_binary(Datum::Array(arr2d.as_ref()), &mut bin).unwrap();
   assert_eq!(
@@ -1131,7 +1144,7 @@ fn binary_array_rejects_zero_dimension_cap_bypass() {
 fn empty_array_is_written_with_zero_dimensions() {
   use anydb_base::PgArrayBuilder;
   let builder = PgArrayBuilder::with_dim_li(SqlType::Int4, &[0], &[1], false, 0).unwrap();
-  let arr = builder.finish();
+  let arr = builder.finish().unwrap();
   let mut out = Vec::new();
   write_pg_array_binary(arr.as_ref(), &mut out).unwrap();
   assert_eq!(&out[..4], &0_i32.to_be_bytes());

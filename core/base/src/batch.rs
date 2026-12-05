@@ -59,20 +59,6 @@ impl SelVec {
     matches!(self, Self::All)
   }
 
-  /// Whether `row` is selected.
-  ///
-  /// `All` treats every index as selected; callers bound the index with the
-  /// chunk row count.
-  pub fn is_selected(&self, row: usize) -> bool {
-    match self {
-      Self::All => true,
-      Self::Mask(mask) => mask
-        .get(row / WORD_BIT)
-        .is_some_and(|word| word & (1_u64 << (row % WORD_BIT)) != 0),
-      Self::Bitmap(bitmap) => u32::try_from(row).is_ok_and(|value| bitmap.contains(value)),
-    }
-  }
-
   /// Iterates over selected rows below `row_len` in ascending order.
   ///
   /// `All` walks the index range, `Mask` jumps over zero words and `Bitmap`
@@ -232,12 +218,6 @@ impl ColumnChunk {
   #[inline]
   pub fn as_slice(&self) -> &[u8] {
     &self.buf
-  }
-
-  /// Null bitmap words for bulk lane loads.
-  #[inline]
-  pub fn null_map(&self) -> &[u64] {
-    &self.null_map
   }
 
   /// Whether any row is null.

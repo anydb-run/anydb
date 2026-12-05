@@ -126,6 +126,6 @@ fn non_empty(text: &str) -> Option<LocalHipStr<'static>> {
   if text.is_empty() {
     None
   } else {
-    Some(LocalHipStr::from(String::from(text)))
+    Some(LocalHipStr::from(text))
   }
 }

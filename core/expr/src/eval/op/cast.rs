@@ -184,7 +184,7 @@ pub(crate) fn cast_to_array<'a>(
 
 /// Copies a finished array builder into the expression arena.
 pub(crate) fn store_array<'a>(builder: PgArrayBuilder, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
-  let built = builder.finish();
+  let built = builder.finish()?;
   let stored = ctx
     .alloc_array(built.as_bytes())
     .ok_or(Error::InvalidArgument("corrupt array literal"))?;

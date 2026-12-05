@@ -66,7 +66,7 @@ pub struct UsageKey {
   /// Engine that emitted the usage.
   pub engine: EngineKind,
   /// Cluster node identifier.
-  pub node_id: u32,
+  pub node_id: u64,
   /// Tenant identifier.
   pub tenant_id: u64,
   /// Database identifier inside the engine.
@@ -94,7 +94,7 @@ impl UsageKey {
   #[must_use]
   pub const fn new(
     engine: EngineKind,
-    node_id: u32,
+    node_id: u64,
     tenant_id: TenantId,
     db_id: DatabaseId,
     role_id: RoleId,
@@ -212,7 +212,7 @@ pub struct UsageTotal {
   /// Tenant identifier.
   pub tenant_id: u64,
   /// Cluster node identifier.
-  pub node_id: u32,
+  pub node_id: u64,
   /// Canonical bucket start timestamp in Unix milliseconds.
   pub window_start_ms: u64,
   /// Worker core CPU time in microseconds.
@@ -239,7 +239,7 @@ impl UsageTotal {
   #[must_use]
   pub fn from_counter(
     tenant_id: u64,
-    node_id: u32,
+    node_id: u64,
     window_start_ms: u64,
     counter: UsageCounter,
   ) -> Self {

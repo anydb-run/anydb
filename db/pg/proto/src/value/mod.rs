@@ -118,11 +118,8 @@ pub fn encode_datum_text(datum: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     Datum::Vector(value) => write_vector(out, value),
     Datum::Oid(value) => push_int(out, value),
     Datum::Jsonb(raw) => {
-      if let Some(jb) = JsonbRef::from_bytes(raw) {
-        jb.write_json(out);
-      } else {
-        out.extend_from_slice(raw);
-      }
+      let jb = JsonbRef::from_bytes(raw).ok_or(ProtoError::BadValue("jsonb"))?;
+      jb.write_json(out);
     }
     Datum::Inet(value) => write_inet(out, &value)?,
     Datum::Numeric(value) => write_numeric_text(out, value)?,
@@ -187,12 +184,9 @@ pub fn encode_datum_binary(datum: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     Datum::Oid(value) => out.extend_from_slice(&value.to_be_bytes()),
     Datum::Jsonb(raw) => {
       // The binary `jsonb` format starts with a version byte.
+      let jb = JsonbRef::from_bytes(raw).ok_or(ProtoError::BadValue("jsonb"))?;
       out.push(1);
-      if let Some(jb) = JsonbRef::from_bytes(raw) {
-        jb.write_json(out);
-      } else {
-        out.extend_from_slice(raw);
-      }
+      jb.write_json(out);
     }
     Datum::Inet(value) => write_inet_binary(out, &value, false),
     Datum::Numeric(value) => write_numeric_binary(out, value)?,
@@ -342,6 +336,7 @@ pub struct DecodeBuf {
   vector: Vec<f32>,
   text: String,
   array: Option<PgArray>,
+  jsonb: Option<JsonbDoc>,
 }
 
 impl DecodeBuf {
@@ -359,6 +354,7 @@ impl DecodeBuf {
     self.vector.clear();
     self.text.clear();
     self.array = None;
+    self.jsonb = None;
   }
 
   /// Decodes one non-NULL value in text format.
@@ -407,7 +403,14 @@ impl DecodeBuf {
         let value_li = parse_vector(raw_str(raw)?, &mut self.vector)?;
         Ok(Datum::Vector(value_li))
       }
-      SqlType::Jsonb => Ok(Datum::Jsonb(raw)),
+      SqlType::Jsonb => {
+        self.jsonb =
+          Some(JsonbDoc::from_json_bytes(raw).map_err(|_| ProtoError::BadValue("jsonb"))?);
+        match self.jsonb.as_ref() {
+          Some(doc) => Ok(Datum::Jsonb(doc.as_bytes())),
+          None => Err(ProtoError::BadValue("jsonb")),
+        }
+      }
       SqlType::PgLsn => parse_lsn(raw_str(raw)?).map(Datum::Uint8),
       SqlType::Bit | SqlType::VarBit => {
         let bit_text = raw_str(raw)?;
@@ -521,7 +524,14 @@ impl DecodeBuf {
       }
       SqlType::Jsonb => match raw.split_first() {
         // The binary `jsonb` payload starts with its format version.
-        Some((&1, body)) => Ok(Datum::Jsonb(body)),
+        Some((&1, body)) => {
+          self.jsonb =
+            Some(JsonbDoc::from_json_bytes(body).map_err(|_| ProtoError::BadValue("jsonb"))?);
+          match self.jsonb.as_ref() {
+            Some(doc) => Ok(Datum::Jsonb(doc.as_bytes())),
+            None => Err(ProtoError::BadValue("jsonb")),
+          }
+        }
         _ => Err(ProtoError::BadValue("jsonb")),
       },
       SqlType::PgLsn => Ok(Datum::Uint8(u64::from_be_bytes(fixed(raw)?))),

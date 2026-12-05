@@ -46,7 +46,7 @@ fn value_round_trips_every_counter() {
   let original = slice();
   let raw = encode_value(&original);
   assert_eq!(raw.len(), USAGE_VALUE_LEN);
-  assert_eq!(USAGE_VALUE_LEN, 104);
+  assert_eq!(USAGE_VALUE_LEN, 112);
   let decoded = decode_value(&raw).expect("valid value");
   assert_eq!(decoded, original);
   assert_eq!(decoded.engine(), Some(EngineKind::MariaDb));
@@ -66,7 +66,7 @@ fn total_value_round_trips_with_the_reserved_tag() {
 #[test]
 fn malformed_values_are_rejected() {
   assert!(decode_value(&[]).is_err());
-  assert!(decode_value(&[0_u8; 103]).is_err());
+  assert!(decode_value(&[0_u8; 111]).is_err());
 
   let mut raw = encode_value(&slice());
   raw[0] = 42;

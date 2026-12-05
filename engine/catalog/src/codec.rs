@@ -9,8 +9,8 @@
 use core::str;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, Oid, OwnedDatum, PgArray, PgInterval, PgNumeric, RoleId, RoleScope,
-  SchemaId, ScopeId, SqlType, StorageEpoch, StorageTier, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, JsonbDoc, Oid, OwnedDatum, PgArray, PgInterval, PgNumeric, RoleId,
+  RoleScope, SchemaId, ScopeId, SqlType, StorageEpoch, StorageTier, TableId, TenantId, TierPolicy,
   TierWritePolicy, TimeoutCeiling, Tso,
 };
 use hipstr::{LocalHipByt, LocalHipStr};
@@ -891,7 +891,13 @@ fn decode_datum(r: &mut Reader<'_>) -> Result<OwnedDatum> {
       OwnedDatum::Vector(value)
     }
     datum_tag::OID => OwnedDatum::Oid(r.u32()?),
-    datum_tag::JSONB => OwnedDatum::Jsonb(LocalHipByt::from(r.raw()?)),
+    datum_tag::JSONB => {
+      let raw = r.raw()?;
+      let doc = JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
+        .or_else(|| JsonbDoc::from_json_bytes(raw).ok())
+        .ok_or(Error::CorruptValue)?;
+      OwnedDatum::Jsonb(doc.into_bytes())
+    }
     datum_tag::INET => OwnedDatum::Inet(
       r.str_ref()?
         .parse::<IpNet>()

@@ -103,7 +103,9 @@ pub fn decode_pg_array_text(elem_ty: SqlType, raw: &[u8]) -> Result<PgArray> {
       }
     }
   }
-  Ok(builder.finish())
+  builder
+    .finish()
+    .map_err(|_| ProtoError::BadValue("array element count"))
 }
 
 /// Decodes a PostgreSQL wire binary array directly into a single flat [`PgArray`].
@@ -238,7 +240,9 @@ pub fn decode_pg_array_binary_with(
     }
   }
   r.finish()?;
-  Ok(builder.finish())
+  builder
+    .finish()
+    .map_err(|_| ProtoError::BadValue("array element count"))
 }
 
 /// Encodes a packed [`PgArrayRef`] in PostgreSQL wire binary format without intermediate `Vec<OwnedDatum>`.

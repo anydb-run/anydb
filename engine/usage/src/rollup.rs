@@ -18,7 +18,7 @@ use crate::{
 
 type EngineMap = HashMap<(UsageKey, u64), UsageCounter>;
 /// `(bucket, engine, role, node) -> total` for one `(tenant, database)`.
-type TenantDbMap = HashMap<(u64, EngineKind, u64, u32), UsageTotal>;
+type TenantDbMap = HashMap<(u64, EngineKind, u64, u64), UsageTotal>;
 type TenantMap = HashMap<(u64, u64), TenantDbMap>;
 
 /// Cross-engine billing rollup owned by the Infra core.
@@ -314,7 +314,7 @@ fn merge_engine(map: &mut EngineMap, key: (UsageKey, u64), counter: UsageCounter
 fn merge_total(
   map: &mut TenantMap,
   db_key: (u64, u64),
-  node_key: (u64, EngineKind, u64, u32),
+  node_key: (u64, EngineKind, u64, u64),
   window_start_ms: u64,
   counter: UsageCounter,
 ) {

@@ -1,5 +1,5 @@
-//! PostgreSQL 19 built-in types, the anydb extension integer widths and the
-//! MariaDB / Oracle scalar types that have no PostgreSQL counterpart.
+//! Wire SQL scalar types: PostgreSQL OIDs, the anydb extension integer widths
+//! and the MariaDB / Oracle scalars that have no PostgreSQL counterpart.
 
 use strum::{EnumIter, IntoEnumIterator};
 
@@ -644,11 +644,30 @@ impl SqlType {
   pub const fn fixed_width(self) -> Option<usize> {
     match self {
       Self::Bool | Self::Int1 | Self::Uint1 => Some(1),
-      Self::Int2 | Self::Uint2 => Some(2),
-      Self::Int4 | Self::Uint4 | Self::Float4 => Some(4),
-      Self::Int8 | Self::Uint8 | Self::Float8 | Self::Timestamp => Some(8),
+      Self::Int2 | Self::Uint2 | Self::Year => Some(2),
+      Self::Int4 | Self::Uint4 | Self::Float4 | Self::Date | Self::BinaryFloat => Some(4),
+      Self::Int8
+      | Self::Uint8
+      | Self::Float8
+      | Self::Timestamp
+      | Self::Time
+      | Self::Set64
+      | Self::BinaryDouble => Some(8),
       Self::Int128 | Self::Uint128 | Self::Uuid => Some(16),
       _ => None,
     }
+  }
+
+  /// Engine-neutral dense type identifier.
+  ///
+  /// Unlike [`Self::oid`], this number carries no PostgreSQL wire meaning; the
+  /// shared columnar and catalog layers use it as a compact stable tag.
+  pub const fn type_id(self) -> u16 {
+    self as u16
+  }
+
+  /// Reverse of [`Self::type_id`].
+  pub fn from_type_id(raw: u16) -> Option<Self> {
+    Self::iter().find(|ty| *ty as u16 == raw)
   }
 }

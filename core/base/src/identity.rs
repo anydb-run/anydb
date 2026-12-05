@@ -101,22 +101,40 @@ impl fmt::Display for LeaseOwnerId {
   }
 }
 
-/// Fills startup entropy from the wall clock and the process id.
+/// Fills startup entropy from the operating system random source.
 ///
-/// The call is cold: identity is created once when a node boots, so it never
-/// touches the hot path that must avoid `SystemTime::now()`.
+/// Two processes started in the same millisecond on the same machine must not
+/// derive the same node or lease identity, which a clock-and-PID mix alone
+/// cannot guarantee. The wall clock and PID remain only as a last-resort
+/// fallback when the OS source is unavailable.
 fn startup_entropy() -> [u8; 32] {
-  let nanos = SystemTime::now()
+  let mut seed = [0_u8; 32];
+  if fill_os_entropy(&mut seed) {
+    return seed;
+  }
+  let nano = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0_u128, |elapsed| elapsed.as_nanos());
   let pid = process::id();
-  let mut seed = [0_u8; 32];
-  seed[..16].copy_from_slice(&nanos.to_le_bytes());
+  seed[..16].copy_from_slice(&nano.to_le_bytes());
   seed[16..20].copy_from_slice(&pid.to_le_bytes());
   let mixed = ihash::hash64(&seed[..20]);
   seed[20..28].copy_from_slice(&mixed.to_le_bytes());
   seed[28..].copy_from_slice(&pid.rotate_left(16).to_le_bytes());
   seed
+}
+
+fn fill_os_entropy(seed: &mut [u8; 32]) -> bool {
+  #[cfg(unix)]
+  {
+    use std::{fs::File, io::Read as _};
+    if let Ok(mut file) = File::open("/dev/urandom")
+      && file.read_exact(seed).is_ok()
+    {
+      return true;
+    }
+  }
+  false
 }
 
 #[inline]

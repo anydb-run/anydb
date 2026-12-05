@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// API v2 keyspace marker byte defined by TiKV (`components/api_version`).
-pub const API_V2_KEYSPACE_MARKER: u8 = b'x';
+const API_V2_KEYSPACE_MARKER: u8 = b'x';
 
 /// Byte length of the encoded TiKV API v2 keyspace prefix (`'x'` + 24-bit ID).
 pub const KEYSPACE_PREFIX_LEN: usize = 4;
@@ -25,7 +25,7 @@ pub const KEYSPACE_PREFIX_LEN: usize = 4;
 /// TiKV defines `TXN_KEY_PREFIX_END` as `b'y'`, the successor of the `b'x'`
 /// keyspace marker. API v2 rejects an empty `end_key`, so the final keyspace
 /// must use this one-byte bound instead of "unbounded".
-pub const API_V2_KEYSPACE_END: u8 = b'y';
+const API_V2_KEYSPACE_END: u8 = b'y';
 
 /// Inclusive upper bound for TiKV API v2 24-bit keyspace identifiers.
 pub const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;

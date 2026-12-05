@@ -1,74 +1,25 @@
 //! PostgreSQL `numeric`: an arbitrary-precision decimal plus `NaN` and both
 //! infinities, with an inline 38-digit fast path for OLTP/OLAP hot paths.
 
-use core::{
-  cmp::Ordering,
-  fmt,
-  str::{FromStr, from_utf8},
-};
+mod arith;
+mod parse;
+mod small;
 
-use anydb_int::{Int128, Uint128};
+use core::{cmp::Ordering, fmt};
+
+use arith::{special_add, special_mul, special_sub};
 use bigdecimal::{BigDecimal, RoundingMode, Signed, ToPrimitive, Zero, num_bigint::BigInt};
-
-use crate::error::Error;
-
-/// Maximum fractional scale stored inline in [`PgNumeric::Small`].
-pub const MAX_SMALL_SCALE: i16 = 38;
-
-/// PostgreSQL maximum number of digits before the decimal point.
-const MAX_INTEGER_DIGIT_LEN: usize = 131_072;
+pub use small::{CompactI128, CompactU128, MAX_SMALL_SCALE};
+use small::{
+  POW10, VecTextSink, align_small, cmp_small, fmt_small_text, round_half_away, try_small_exact_div,
+  write_small_text,
+};
 
 /// PostgreSQL maximum number of digits after the decimal point.
 const MAX_FRACTION_DIGIT_LEN: usize = 16_383;
 
-/// Powers of ten `10^0..=10^38` that fit in `i128`.
-const POW10: [i128; 39] = build_pow10();
-
-const fn build_pow10() -> [i128; 39] {
-  let mut table = [1_i128; 39];
-  let mut idx = 1;
-  while idx < 39 {
-    table[idx] = table[idx - 1] * 10;
-    idx += 1;
-  }
-  table
-}
-
-/// 8-byte-aligned 128-bit signed integer so [`PgNumeric`] fits in 24 bytes
-/// and keeps [`OwnedDatum`](crate::OwnedDatum) compact (32 bytes).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(transparent)]
-pub struct CompactI128([u64; 2]);
-
-impl CompactI128 {
-  /// Zero.
-  pub const ZERO: Self = Self([0, 0]);
-
-  /// Packs an `i128` without 16-byte alignment padding.
-  #[inline]
-  pub const fn new(value: i128) -> Self {
-    Self([value as u64, (value >> 64) as u64])
-  }
-
-  /// Unpacks back into a native `i128`.
-  #[inline]
-  pub const fn get(self) -> i128 {
-    ((self.0[1] as i64 as i128) << 64) | (self.0[0] as u128 as i128)
-  }
-}
-
-impl From<i128> for CompactI128 {
-  #[inline]
-  fn from(value: i128) -> Self {
-    Self::new(value)
-  }
-}
-
-impl fmt::Debug for CompactI128 {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    fmt::Debug::fmt(&self.get(), f)
-  }
-}
+/// Lowest scale PostgreSQL accepts for an explicit numeric typmod.
+const MIN_NUMERIC_SCALE: i64 = -1000;
 
 /// A PostgreSQL `numeric` value.
 ///
@@ -233,25 +184,37 @@ impl PgNumeric {
     }
   }
 
-  /// Truncates a non-negative finite value toward zero into `u128`, returning `None` if negative or overflowing.
+  /// Truncates a finite value toward zero into `u128`, returning `None` when
+  /// the truncated magnitude is negative or does not fit.
+  ///
+  /// `-0.5` and `Big(-0.5)` both truncate to `0`, matching `to_i128_trunc`
+  /// followed by a checked cast.
   pub fn to_u128_trunc(&self) -> Option<u128> {
     match self {
       Self::Small { coef, scale } => {
         let coef = coef.get();
-        if coef < 0 {
-          return None;
-        }
-        if *scale == 0 {
-          u128::try_from(coef).ok()
+        let trunc = if *scale == 0 {
+          coef
         } else if let Ok(s) = usize::try_from(*scale)
           && let Some(&div) = POW10.get(s)
         {
-          u128::try_from(coef / div).ok()
+          coef / div
         } else {
-          self.to_big_decimal().and_then(|d| d.to_u128())
+          self.to_big_decimal().and_then(|d| d.to_i128())?
+        };
+        u128::try_from(trunc).ok()
+      }
+      Self::Big(value) => {
+        if value.is_negative() {
+          if value.as_ref() > &BigDecimal::from(-1) {
+            Some(0)
+          } else {
+            None
+          }
+        } else {
+          value.to_u128()
         }
       }
-      Self::Big(value) => value.to_u128(),
       _ => None,
     }
   }
@@ -289,8 +252,11 @@ impl PgNumeric {
   /// Rescales a finite value to `scale` fractional digits.
   ///
   /// Digits are zero-padded on the right and rounded half away from zero when
-  /// the scale shrinks. `NaN` and infinities are returned unchanged.
+  /// the scale shrinks. `NaN` and infinities are returned unchanged. `scale`
+  /// is clamped to PostgreSQL's legal range so an untrusted value cannot force
+  /// a multi-gigabyte allocation.
   pub fn with_scale(&self, scale: i64) -> Self {
+    let scale = scale.clamp(MIN_NUMERIC_SCALE, MAX_FRACTION_DIGIT_LEN as i64);
     match self {
       Self::Small {
         coef,
@@ -527,7 +493,7 @@ impl PgNumeric {
       if rhs.is_zero() {
         return None;
       }
-      return Some(sign_product(self, rhs));
+      return Some(arith::sign_product(self, rhs));
     }
     if rhs.is_zero() {
       return None;
@@ -553,7 +519,6 @@ impl PgNumeric {
           scale: 0,
         });
       }
-      // Fast terminating decimal path: compute `(lc * 10^extra) / rc` when exact.
       if let Some(fast) = try_small_exact_div(lc, *ls, rc, *rs) {
         return Some(fast);
       }
@@ -564,10 +529,6 @@ impl PgNumeric {
   }
 
   /// PostgreSQL `numeric_mod_safe` semantics.
-  ///
-  /// `NaN` poisons the result, a finite value modulo an infinity is that
-  /// finite value, an infinity modulo anything is `NaN`, and only a finite
-  /// divisor that is exactly zero reports division by zero through `None`.
   pub fn rem_ref(&self, rhs: &Self) -> Option<Self> {
     if self.is_nan() || rhs.is_nan() {
       return Some(Self::NaN);
@@ -620,10 +581,55 @@ impl PgNumeric {
       Self::NegInfinity => out.extend_from_slice(b"-Infinity"),
       Self::Small { coef, scale } => write_small_text(out, coef.get(), *scale),
       Self::Big(value) => {
-        // Plain decimal output with no temporary `String`, matching
-        // PostgreSQL `numeric_out` for values such as `1e-40` and `1e50`.
         let mut sink = VecTextSink(out);
         let _ = value.write_plain_string(&mut sink);
+      }
+    }
+  }
+
+  /// Appends a normalized byte key whose equality matches [`Ord`].
+  ///
+  /// Trailing fractional zeros are stripped so `1`, `1.0` and `1.00` share one
+  /// key, which lets array containment use a hash set.
+  pub fn canonical_key(&self) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    self.write_canonical_bytes(&mut out);
+    out
+  }
+
+  /// Appends the normalized equality key form into `out`.
+  pub fn write_canonical_bytes(&self, out: &mut Vec<u8>) {
+    match self {
+      Self::NaN => out.extend_from_slice(b"NaN"),
+      Self::Infinity => out.extend_from_slice(b"Inf"),
+      Self::NegInfinity => out.extend_from_slice(b"-Inf"),
+      Self::Small { coef, scale } => {
+        let mut coef = coef.get();
+        let mut exp = -i64::from(*scale);
+        while coef != 0 && coef % 10 == 0 {
+          coef /= 10;
+          exp += 1;
+        }
+        out.extend_from_slice(itoa::Buffer::new().format(coef).as_bytes());
+        out.push(b'e');
+        out.extend_from_slice(itoa::Buffer::new().format(exp).as_bytes());
+      }
+      Self::Big(value) => {
+        if value.is_zero() {
+          out.extend_from_slice(b"0e0");
+          return;
+        }
+        let (bigint, exp) = value.as_bigint_and_exponent();
+        let (mut digit_text, mut exp) = (bigint.to_str_radix(10), exp);
+        let trimmed = digit_text.trim_end_matches('0').len();
+        if trimmed < digit_text.len() {
+          let removed = (digit_text.len() - trimmed) as i64;
+          digit_text.truncate(trimmed);
+          exp -= removed;
+        }
+        out.extend_from_slice(digit_text.as_bytes());
+        out.push(b'e');
+        out.extend_from_slice(itoa::Buffer::new().format(-exp).as_bytes());
       }
     }
   }
@@ -636,549 +642,6 @@ impl PgNumeric {
       Self::Infinity => 2,
       Self::NaN => 3,
     }
-  }
-}
-
-/// Compares two inline decimals in O(1) without multiplying past `i128`.
-///
-/// Splitting the wider coefficient by the scale gap keeps the fractional part
-/// strictly smaller than `10^38`, so no allocation or overflow check is
-/// needed.
-#[inline]
-fn cmp_small(lc: i128, ls: i16, rc: i128, rs: i16) -> Ordering {
-  if ls == rs {
-    return lc.cmp(&rc);
-  }
-  if ls > rs {
-    let divisor = POW10[(ls - rs) as usize];
-    match (lc / divisor).cmp(&rc) {
-      Ordering::Equal => (lc % divisor).cmp(&0),
-      ordering => ordering,
-    }
-  } else {
-    let divisor = POW10[(rs - ls) as usize];
-    match lc.cmp(&(rc / divisor)) {
-      Ordering::Equal => 0.cmp(&(rc % divisor)),
-      ordering => ordering,
-    }
-  }
-}
-
-#[inline]
-fn align_small(lc: i128, ls: i16, rc: i128, rs: i16) -> (i16, Option<i128>, Option<i128>) {
-  if ls == rs {
-    (ls, Some(lc), Some(rc))
-  } else if ls > rs {
-    let diff = (ls - rs) as usize;
-    (ls, Some(lc), rc.checked_mul(POW10[diff]))
-  } else {
-    let diff = (rs - ls) as usize;
-    (rs, lc.checked_mul(POW10[diff]), Some(rc))
-  }
-}
-
-#[inline]
-fn round_half_away(coef: i128, divisor: i128) -> i128 {
-  let quot = coef / divisor;
-  let rem = (coef % divisor).abs();
-  let half = divisor / 2;
-  if rem >= half && divisor > 1 {
-    if coef >= 0 { quot + 1 } else { quot - 1 }
-  } else {
-    quot
-  }
-}
-
-/// Attempts exact zero-allocation division for `Small` operands.
-fn try_small_exact_div(lc: i128, ls: i16, rc: i128, rs: i16) -> Option<PgNumeric> {
-  // Base-10 scaling delta needed just to shift `ls - rs`.
-  // Search minimal `extra_scale >= 0` up to 16 so terminating decimals like `3/2`, `1/8`, `1/100`
-  // finish without allocating `BigDecimal`.
-  let base_diff = i32::from(ls) - i32::from(rs);
-  for extra in 0_i32..=18 {
-    let res_scale = base_diff + extra;
-    if res_scale < 0 {
-      continue;
-    }
-    if res_scale > i32::from(MAX_SMALL_SCALE) {
-      break;
-    }
-    let Some(num) = lc.checked_mul(POW10[extra as usize]) else {
-      break;
-    };
-    // `checked_rem` keeps `i128::MIN % -1` from trapping; an overflow falls
-    // back to the `BigDecimal` path.
-    if num.checked_rem(rc) == Some(0)
-      && let Some(coef) = num.checked_div(rc)
-    {
-      return Some(PgNumeric::Small {
-        coef: CompactI128::new(coef),
-        scale: res_scale as i16,
-      });
-    }
-  }
-  None
-}
-
-fn sign_product(left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
-  let neg_left = left.is_negative();
-  let neg_right = right.is_negative();
-  if neg_left ^ neg_right {
-    PgNumeric::NegInfinity
-  } else {
-    PgNumeric::Infinity
-  }
-}
-
-fn special_add(left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
-  if left.is_nan() || right.is_nan() {
-    return PgNumeric::NaN;
-  }
-  match (left, right) {
-    (PgNumeric::Infinity, PgNumeric::NegInfinity)
-    | (PgNumeric::NegInfinity, PgNumeric::Infinity) => PgNumeric::NaN,
-    (PgNumeric::NegInfinity, _) | (_, PgNumeric::NegInfinity) => PgNumeric::NegInfinity,
-    _ => PgNumeric::Infinity,
-  }
-}
-
-fn special_sub(left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
-  if left.is_nan() || right.is_nan() {
-    return PgNumeric::NaN;
-  }
-  match (left, right) {
-    (PgNumeric::Infinity, PgNumeric::Infinity)
-    | (PgNumeric::NegInfinity, PgNumeric::NegInfinity) => PgNumeric::NaN,
-    (PgNumeric::NegInfinity, _) | (_, PgNumeric::Infinity) => PgNumeric::NegInfinity,
-    _ => PgNumeric::Infinity,
-  }
-}
-
-fn special_mul(left: &PgNumeric, right: &PgNumeric) -> PgNumeric {
-  if left.is_nan() || right.is_nan() || left.is_zero() || right.is_zero() {
-    PgNumeric::NaN
-  } else {
-    sign_product(left, right)
-  }
-}
-
-/// Formats `coef * 10^(-scale)` into a stack buffer `[u8; 84]` and passes it to `sink`.
-#[inline]
-fn format_small_stack<R>(coef: i128, scale: i16, sink: impl FnOnce(&[u8]) -> R) -> R {
-  if !(0..=MAX_SMALL_SCALE).contains(&scale) {
-    let text = BigDecimal::new(BigInt::from(coef), i64::from(scale)).to_plain_string();
-    return sink(text.as_bytes());
-  }
-  let mut buf = [0_u8; 84];
-  let mut len = 0_usize;
-  if coef < 0 {
-    buf[len] = b'-';
-    len += 1;
-  }
-  let mut abs_val = coef.unsigned_abs();
-  let mut rev_buf = [0_u8; 40];
-  let mut digit_len = 0_usize;
-  if abs_val == 0 {
-    rev_buf[0] = b'0';
-    digit_len = 1;
-  } else {
-    while abs_val > 0 {
-      rev_buf[digit_len] = b'0' + (abs_val % 10) as u8;
-      abs_val /= 10;
-      digit_len += 1;
-    }
-  }
-  let scale = scale.max(0) as usize;
-  if scale == 0 {
-    for idx in (0..digit_len).rev() {
-      buf[len] = rev_buf[idx];
-      len += 1;
-    }
-    return sink(&buf[..len]);
-  }
-  if digit_len <= scale {
-    buf[len..len + 2].copy_from_slice(b"0.");
-    len += 2;
-    let lead_zero = scale - digit_len;
-    buf[len..len + lead_zero].fill(b'0');
-    len += lead_zero;
-    for idx in (0..digit_len).rev() {
-      buf[len] = rev_buf[idx];
-      len += 1;
-    }
-  } else {
-    for idx in (scale..digit_len).rev() {
-      buf[len] = rev_buf[idx];
-      len += 1;
-    }
-    buf[len] = b'.';
-    len += 1;
-    for idx in (0..scale).rev() {
-      buf[len] = rev_buf[idx];
-      len += 1;
-    }
-  }
-  sink(&buf[..len])
-}
-
-/// Formats `coef * 10^(-scale)` into `out` using stack storage only.
-#[inline]
-fn write_small_text(out: &mut Vec<u8>, coef: i128, scale: i16) {
-  format_small_stack(coef, scale, |slice| out.extend_from_slice(slice));
-}
-
-/// Adapts a `Vec<u8>` to `fmt::Write` for plain decimal output.
-struct VecTextSink<'a>(&'a mut Vec<u8>);
-
-impl fmt::Write for VecTextSink<'_> {
-  #[inline]
-  fn write_str(&mut self, text: &str) -> fmt::Result {
-    self.0.extend_from_slice(text.as_bytes());
-    Ok(())
-  }
-}
-
-#[inline]
-fn fmt_small_text(f: &mut fmt::Formatter<'_>, coef: i128, scale: i16) -> fmt::Result {
-  format_small_stack(coef, scale, |slice| {
-    let text = from_utf8(slice).map_err(|_| fmt::Error)?;
-    f.write_str(text)
-  })
-}
-
-/// Fast zero-allocation parser for decimal literals up to 38 digits.
-fn parse_small_ascii(raw: &[u8]) -> Option<PgNumeric> {
-  if raw.is_empty() || raw.len() > 64 {
-    return None;
-  }
-  let mut idx = 0_usize;
-  let negative = match raw[idx] {
-    b'-' => {
-      idx += 1;
-      true
-    }
-    b'+' => {
-      idx += 1;
-      false
-    }
-    _ => false,
-  };
-  let mut coef: u128 = 0;
-  let mut frac_digit_cnt: i32 = 0;
-  let mut seen_dot = false;
-  let mut seen_digit = false;
-  while idx < raw.len() {
-    let byte = raw[idx];
-    if byte == b'_' {
-      return None;
-    }
-    if byte.is_ascii_digit() {
-      seen_digit = true;
-      coef = coef.checked_mul(10)?.checked_add(u128::from(byte - b'0'))?;
-      if seen_dot {
-        frac_digit_cnt += 1;
-      }
-      idx += 1;
-    } else if byte == b'.' && !seen_dot {
-      seen_dot = true;
-      idx += 1;
-    } else if byte == b'e' || byte == b'E' {
-      break;
-    } else {
-      return None;
-    }
-  }
-  if !seen_digit {
-    return None;
-  }
-  let mut exp_adjust: i32 = 0;
-  if idx < raw.len() {
-    idx += 1; // skip e/E
-    if idx >= raw.len() {
-      return None;
-    }
-    let exp_neg = match raw[idx] {
-      b'-' => {
-        idx += 1;
-        true
-      }
-      b'+' => {
-        idx += 1;
-        false
-      }
-      _ => false,
-    };
-    if idx >= raw.len() {
-      return None;
-    }
-    let mut exp_val: i32 = 0;
-    while idx < raw.len() {
-      let byte = raw[idx];
-      if !byte.is_ascii_digit() {
-        return None;
-      }
-      exp_val = exp_val
-        .checked_mul(10)?
-        .checked_add(i32::from(byte - b'0'))?;
-      if exp_val > 100 {
-        return None;
-      }
-      idx += 1;
-    }
-    exp_adjust = if exp_neg { -exp_val } else { exp_val };
-  }
-  let mut scale = frac_digit_cnt - exp_adjust;
-  if scale < 0 {
-    let shift = (-scale) as usize;
-    if shift > MAX_SMALL_SCALE as usize {
-      return None;
-    }
-    coef = coef.checked_mul(POW10[shift] as u128)?;
-    scale = 0;
-  }
-  if scale > i32::from(MAX_SMALL_SCALE) {
-    return None;
-  }
-  let signed = if negative {
-    let mag = i128::try_from(coef).ok()?;
-    mag.checked_neg()?
-  } else {
-    i128::try_from(coef).ok()?
-  };
-  Some(PgNumeric::Small {
-    coef: CompactI128::new(signed),
-    scale: scale as i16,
-  })
-}
-
-impl From<BigDecimal> for PgNumeric {
-  #[inline]
-  fn from(value: BigDecimal) -> Self {
-    Self::finite(value)
-  }
-}
-
-impl From<i8> for PgNumeric {
-  #[inline]
-  fn from(value: i8) -> Self {
-    Self::Small {
-      coef: CompactI128::new(i128::from(value)),
-      scale: 0,
-    }
-  }
-}
-
-impl From<i16> for PgNumeric {
-  #[inline]
-  fn from(value: i16) -> Self {
-    Self::Small {
-      coef: CompactI128::new(i128::from(value)),
-      scale: 0,
-    }
-  }
-}
-
-impl From<i32> for PgNumeric {
-  #[inline]
-  fn from(value: i32) -> Self {
-    Self::Small {
-      coef: CompactI128::new(i128::from(value)),
-      scale: 0,
-    }
-  }
-}
-
-impl From<i64> for PgNumeric {
-  #[inline]
-  fn from(value: i64) -> Self {
-    Self::Small {
-      coef: CompactI128::new(i128::from(value)),
-      scale: 0,
-    }
-  }
-}
-
-impl From<u8> for PgNumeric {
-  #[inline]
-  fn from(value: u8) -> Self {
-    Self::Small {
-      coef: CompactI128::new(i128::from(value)),
-      scale: 0,
-    }
-  }
-}
-
-impl From<u16> for PgNumeric {
-  #[inline]
-  fn from(value: u16) -> Self {
-    Self::Small {
-      coef: CompactI128::new(i128::from(value)),
-      scale: 0,
-    }
-  }
-}
-
-impl From<u32> for PgNumeric {
-  #[inline]
-  fn from(value: u32) -> Self {
-    Self::Small {
-      coef: CompactI128::new(i128::from(value)),
-      scale: 0,
-    }
-  }
-}
-
-impl From<u64> for PgNumeric {
-  #[inline]
-  fn from(value: u64) -> Self {
-    Self::Small {
-      coef: CompactI128::new(i128::from(value)),
-      scale: 0,
-    }
-  }
-}
-
-impl From<i128> for PgNumeric {
-  #[inline]
-  fn from(value: i128) -> Self {
-    Self::Small {
-      coef: CompactI128::new(value),
-      scale: 0,
-    }
-  }
-}
-
-impl From<u128> for PgNumeric {
-  #[inline]
-  fn from(value: u128) -> Self {
-    match i128::try_from(value) {
-      Ok(signed) => Self::Small {
-        coef: CompactI128::new(signed),
-        scale: 0,
-      },
-      Err(_) => Self::Big(Box::new(BigDecimal::from(value))),
-    }
-  }
-}
-
-impl From<Int128> for PgNumeric {
-  #[inline]
-  fn from(value: Int128) -> Self {
-    Self::Small {
-      coef: CompactI128::new(value.get()),
-      scale: 0,
-    }
-  }
-}
-
-impl From<Uint128> for PgNumeric {
-  #[inline]
-  fn from(value: Uint128) -> Self {
-    Self::from(value.get())
-  }
-}
-
-/// Validates a literal that fell back to arbitrary precision.
-///
-/// Rejects underscores, which `BigDecimal::from_str` would accept, and bounds
-/// the exponent so a later formatting or arithmetic pass cannot allocate
-/// gigabytes from a literal such as `1e1000000000`.
-fn validate_wide_literal(raw: &str) -> bool {
-  let bytes = raw.as_bytes();
-  let mut idx = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
-  let mut int_len = 0_usize;
-  let mut frac_len = 0_usize;
-  let mut seen_digit = false;
-  while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-    seen_digit = true;
-    int_len += 1;
-    idx += 1;
-  }
-  if bytes.get(idx) == Some(&b'.') {
-    idx += 1;
-    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-      seen_digit = true;
-      frac_len += 1;
-      idx += 1;
-    }
-  }
-  if !seen_digit {
-    return false;
-  }
-  let mut exp = 0_i64;
-  if idx < bytes.len() {
-    if !matches!(bytes[idx], b'e' | b'E') {
-      return false;
-    }
-    idx += 1;
-    let exp_negative = match bytes.get(idx) {
-      Some(b'-') => {
-        idx += 1;
-        true
-      }
-      Some(b'+') => {
-        idx += 1;
-        false
-      }
-      _ => false,
-    };
-    let exp_start = idx;
-    while idx < bytes.len() {
-      let byte = bytes[idx];
-      if !byte.is_ascii_digit() {
-        return false;
-      }
-      exp = match exp
-        .checked_mul(10)
-        .and_then(|value| value.checked_add(i64::from(byte - b'0')))
-      {
-        Some(value) => value,
-        None => return false,
-      };
-      if exp > (MAX_INTEGER_DIGIT_LEN + MAX_FRACTION_DIGIT_LEN) as i64 {
-        return false;
-      }
-      idx += 1;
-    }
-    if idx == exp_start {
-      return false;
-    }
-    if exp_negative {
-      exp = -exp;
-    }
-  }
-  let scale = i64::try_from(frac_len).unwrap_or(i64::MAX) - exp;
-  let int_digits = i64::try_from(int_len).unwrap_or(i64::MAX) + exp;
-  scale <= MAX_FRACTION_DIGIT_LEN as i64 && int_digits <= MAX_INTEGER_DIGIT_LEN as i64
-}
-
-impl FromStr for PgNumeric {
-  type Err = Error;
-
-  fn from_str(text: &str) -> Result<Self, Self::Err> {
-    let trimmed = text.trim_ascii();
-    if trimmed.eq_ignore_ascii_case("nan") {
-      return Ok(Self::NaN);
-    }
-    if trimmed.eq_ignore_ascii_case("infinity")
-      || trimmed.eq_ignore_ascii_case("+infinity")
-      || trimmed.eq_ignore_ascii_case("inf")
-      || trimmed.eq_ignore_ascii_case("+inf")
-    {
-      return Ok(Self::Infinity);
-    }
-    if trimmed.eq_ignore_ascii_case("-infinity") || trimmed.eq_ignore_ascii_case("-inf") {
-      return Ok(Self::NegInfinity);
-    }
-    if let Some(small) = parse_small_ascii(trimmed.as_bytes()) {
-      return Ok(small);
-    }
-    if trimmed.contains('_') || !validate_wide_literal(trimmed) {
-      return Err(Error::NumericInvalid("invalid numeric literal"));
-    }
-    BigDecimal::from_str(trimmed)
-      .map(Self::finite)
-      .map_err(|_| Error::NumericInvalid("invalid numeric literal"))
   }
 }
 

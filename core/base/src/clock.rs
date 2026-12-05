@@ -18,8 +18,8 @@ use coarsetime::{Clock, Duration, Instant};
 /// wall-clock timestamp.
 #[inline]
 pub fn now_mono_us() -> i64 {
-  let ticks = Instant::now().as_ticks();
-  i64::try_from(Duration::from_ticks(ticks).as_micros()).unwrap_or(i64::MAX)
+  let tick = Instant::now().as_ticks();
+  i64::try_from(Duration::from_ticks(tick).as_micros()).unwrap_or(i64::MAX)
 }
 
 /// Microseconds since the Unix epoch from the cached coarse wall clock.
@@ -31,7 +31,7 @@ pub fn now_mono_us() -> i64 {
 #[inline]
 pub fn now_us() -> i64 {
   let cached = Clock::recent_since_epoch().as_micros();
-  let micros = if cached == 0 {
+  let micro = if cached == 0 {
     SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .map_or(0, |elapsed| {
@@ -40,7 +40,7 @@ pub fn now_us() -> i64 {
   } else {
     cached
   };
-  i64::try_from(micros).unwrap_or(i64::MAX)
+  i64::try_from(micro).unwrap_or(i64::MAX)
 }
 
 /// Refreshes the cached coarse Unix wall clock.

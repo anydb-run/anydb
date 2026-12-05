@@ -113,10 +113,10 @@ fn boolean_text_is_case_insensitive() {
 
 #[test]
 fn builder_upgrades_to_a_null_bitmap_on_demand() {
-  let mut builder = PgArrayBuilder::with_capacity(SqlType::Int4, 2, false, 0);
+  let mut builder = PgArrayBuilder::with_capacity(SqlType::Int4, 2, false, 0).unwrap();
   builder.push_fixed_bytes(&7_i32.to_le_bytes());
   builder.push_null();
-  let array = builder.finish();
+  let array = builder.finish().unwrap();
   let reader = array.as_ref();
   assert!(reader.has_null());
   assert_eq!(reader.get_owned(0), Some(OwnedDatum::Int4(7)));
