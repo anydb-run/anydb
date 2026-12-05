@@ -1747,6 +1747,20 @@ impl<C: CatalogView> Binder<'_, C> {
     let builtin_tf = schema_opt
       .as_deref()
       .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("public"));
+    // PostgreSQL exposes the same rows through `pg_show_all_settings()` and
+    // the `pg_settings` view; bind the function form as that view so both
+    // introspection styles observe identical columns and values.
+    if name == "pg_show_all_settings" && builtin_tf && arena.list_slice(raw_arg_li).is_empty() {
+      let part_li = vec!["pg_settings"];
+      let relation = self.resolve_relation(&part_li)?;
+      return match self.relation_of(&relation)? {
+        ResolvedRelation::Virtual(table) => self.scan_sys_view(&table),
+        ResolvedRelation::View(view) => self.scan_view(view),
+        ResolvedRelation::Table(_) => Err(Error::UndefinedTable {
+          name: String::from("pg_settings"),
+        }),
+      };
+    }
     let func = match name.as_str() {
       "unnest" if builtin_tf => TableFunc::Unnest,
       "generate_series" if builtin_tf => TableFunc::GenerateSeries,

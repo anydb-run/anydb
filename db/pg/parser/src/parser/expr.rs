@@ -336,6 +336,31 @@ impl<'a> Parser<'a> {
       return Ok(None);
     }
     self.bump()?;
+    // `expr op ANY|SOME|ALL (array)` is a quantified comparison, not a call
+    // to a function named `any`; the quantifier only legalises this operand.
+    if self.is_quantifier() && self.peek_is(Tag::LParen)? {
+      let all = self.is_kw(word::ALL);
+      self.bump()?;
+      self.expect_tag(Tag::LParen)?;
+      let array = if self.starts_query() {
+        let query = self.parse_select_stmt_id()?;
+        let arg_start = self.cur.span.start();
+        self.arena.push_expr(Expr::Subquery {
+          query,
+          span: self.span_from(arg_start),
+        })
+      } else {
+        self.parse_expr()?
+      };
+      self.expect_tag(Tag::RParen)?;
+      return Ok(Some(self.arena.push_expr(Expr::Quantified {
+        expr: lhs,
+        op: LocalHipStr::borrowed(text),
+        all,
+        array,
+        span: self.span_from(start),
+      })));
+    }
     let right = self.parse_expr_bp(bp + 1)?;
     let span = self.span_from(start);
     Ok(Some(self.arena.push_expr(Expr::Binary {

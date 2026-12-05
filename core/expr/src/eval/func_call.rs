@@ -116,6 +116,8 @@ pub(crate) fn call<'a>(
     FuncId::Chr => string::chr(arg(arg_li, 0, id)?, ctx),
     FuncId::Format => string::format_text(arg_li, ctx),
     FuncId::ToChar => string::to_char(arg(arg_li, 0, id)?, arg_li.get(1).copied(), ctx),
+    FuncId::ToHex => string::to_hex(arg(arg_li, 0, id)?, ctx),
+    FuncId::Decode => string::decode(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
     FuncId::RegexpLike => string::regexp_like(
       arg(arg_li, 0, id)?,
       arg(arg_li, 1, id)?,
@@ -180,6 +182,7 @@ pub(crate) fn call<'a>(
     | FuncId::Age
     | FuncId::Timezone
     | FuncId::TimestampToTz
+    | FuncId::ToTimestamp
     | FuncId::DateBin
     | FuncId::DateBinTs => time::call(id, arg_li, ctx),
     FuncId::JsonbGet

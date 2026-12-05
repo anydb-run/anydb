@@ -104,9 +104,12 @@ impl LsnTsoCodec {
   /// Unix microseconds relative to 2000-01-01.
   pub fn commit_time_micro(commit_ts: u64) -> i64 {
     let physical_ms = (commit_ts >> anydb_base::TSO_LOGICAL_BITS) as i64;
+    // A mock or non-epoch TSO can predate 2000-01-01 and make the difference
+    // negative; PostgreSQL timestamps start at the 2000 epoch, so clamp it.
     physical_ms
       .saturating_mul(1_000)
       .saturating_sub(PG_EPOCH_UNIX_MICRO)
+      .max(0)
   }
 
   /// PostgreSQL epoch microseconds for the current wall clock.

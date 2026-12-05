@@ -208,6 +208,9 @@ func_table! {
   PgIsOtherTempSchema => "pg_is_other_temp_schema", [], SqlType::Bool, true;
   PgEncodingToChar => "pg_encoding_to_char", [SqlType::Int4], SqlType::Text, false;
   ToChar => "to_char", [SqlType::AnyElement, SqlType::Text], SqlType::Text, true;
+  ToHex => "to_hex", [SqlType::Int8], SqlType::Text, false;
+  Decode => "decode", [SqlType::Text, SqlType::Text], SqlType::Bytea, false;
+  ToTimestamp => "to_timestamp", [SqlType::Float8], SqlType::TimestampTz, false;
   PgTablespaceLocation => "pg_tablespace_location", [SqlType::Oid], SqlType::Text, false;
   FormatType => "format_type", [SqlType::Oid, SqlType::Int4], SqlType::Text, false;
   PgTypeof => "pg_typeof", [SqlType::AnyElement], SqlType::Text, false;

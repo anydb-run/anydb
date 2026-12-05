@@ -191,3 +191,8 @@ required-features = ["pg"]
 name = "tier2_test"
 path = "tests/tier2_test.rs"
 required-features = ["pg"]
+
+[[test]]
+name = "pgadmin_compat_test"
+path = "tests/pgadmin_compat_test.rs"
+required-features = ["pg"]

@@ -227,12 +227,20 @@ impl<C: CatalogView> Binder<'_, C> {
         ..
       } => self.bind_case(arena, *operand, *when_li, *else_expr),
       Expr::Subquery { query, .. } => self.bind_scalar_subquery(arena, *query),
+      Expr::Quantified {
+        expr,
+        op,
+        all,
+        array,
+        ..
+      } => self.bind_quantified(arena, *expr, op.as_str(), *all, *array),
       Expr::Exists { query, negated, .. } => {
         let out = self.bind_query_stmt(arena, *query)?;
         let slot = self.make_slot(Slot::Subquery(SubqueryRef {
           plan: out.plan,
           kind: SubqueryKind::Exists,
           left: None,
+          elem_ty: SqlType::Unknown,
         }))?;
         let node = self.make_expr(
           ExprNode::Param(slot),
@@ -306,12 +314,10 @@ impl<C: CatalogView> Binder<'_, C> {
       Expr::Field { .. } => Err(Error::Unsupported("field selection")),
       Expr::Array {
         element_li, query, ..
-      } => {
-        if query.is_some() {
-          return Err(Error::Unsupported("ARRAY(subquery)"));
-        }
-        self.bind_array_ctor(arena, *element_li)
-      }
+      } => match query {
+        Some(query) => self.bind_array_subquery(arena, *query),
+        None => self.bind_array_ctor(arena, *element_li),
+      },
       Expr::Row { .. } => Err(Error::Unsupported("row constructor")),
     }
   }
@@ -511,6 +517,112 @@ impl<C: CatalogView> Binder<'_, C> {
         nullable: false,
       },
     )
+  }
+
+  /// Binds `ARRAY(SELECT ...)`, which collects the first output column.
+  fn bind_array_subquery(
+    &mut self,
+    arena: &AstArena<'_>,
+    query: anydb_parser::StmtId,
+  ) -> Result<ExprId> {
+    let out = self.bind_query_stmt(arena, query)?;
+    if out.col_li.len() != 1 {
+      return Err(Error::ColumnCount {
+        expected: 1,
+        found: out.col_li.len(),
+      });
+    }
+    let elem_ty = out
+      .col_li
+      .first()
+      .ok_or(Error::Internal("subquery output vanished"))?
+      .sql_type;
+    let slot = self.make_slot(Slot::Subquery(SubqueryRef {
+      plan: out.plan,
+      kind: SubqueryKind::Array,
+      left: None,
+      elem_ty,
+    }))?;
+    self.make_expr(
+      ExprNode::Param(slot),
+      ExprTy {
+        // PostgreSQL returns an empty array rather than NULL for zero rows.
+        sql_type: elem_ty.array_of(),
+        nullable: false,
+      },
+    )
+  }
+
+  /// Binds `expr = ANY(array)` and `expr <> ALL(array)`.
+  ///
+  /// Both forms lower to the three-valued [`FuncId::ArrayAnyEq`] probe, which
+  /// reproduces PostgreSQL's NULL handling. Other quantifier/operator pairs
+  /// stay unsupported instead of silently changing their meaning.
+  fn bind_quantified(
+    &mut self,
+    arena: &AstArena<'_>,
+    expr: ExprAstId,
+    op: &str,
+    all: bool,
+    array: ExprAstId,
+  ) -> Result<ExprId> {
+    let op = op.trim();
+    let supported = matches!((op, all), ("=", false) | ("<>", true) | ("!=", true));
+    if !supported {
+      return Err(Error::Unsupported("quantified comparison"));
+    }
+    let left = self.bind_expr(arena, expr)?;
+    let mut array = self.bind_expr(arena, array)?;
+    let left_ty = self.ty_of(left).sql_type;
+    let mut arr_ty = self.ty_of(array).sql_type;
+    // PostgreSQL infers an untyped `'{a,b}'` operand from the left comparison
+    // type; without that coercion `name = ANY('{x}')` fails to resolve.
+    if arr_ty == SqlType::Unknown || arr_ty == SqlType::Text {
+      let target = if left_ty == SqlType::Unknown {
+        SqlType::TextArray
+      } else {
+        left_ty.array_of()
+      };
+      array = self.cast_expr(array, target, CastContext::Explicit)?;
+      arr_ty = target;
+    }
+    if !arr_ty.is_array() && arr_ty != SqlType::AnyArray {
+      return Err(Error::TypeMismatch {
+        from: arr_ty.name(),
+        to: "anyarray",
+      });
+    }
+    let elem_ty = arr_ty.array_element().unwrap_or(SqlType::Unknown);
+    let left = if elem_ty == SqlType::Unknown {
+      left
+    } else {
+      self.cast_expr(left, elem_ty, CastContext::Implicit)?
+    };
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.push(left);
+    self.plan.expr_arg_li.push(array);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let eq = self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::ArrayAnyEq,
+        arg_li,
+      },
+      ExprTy {
+        sql_type: SqlType::Bool,
+        nullable: true,
+      },
+    )?;
+    if all {
+      self.make_expr(
+        ExprNode::Not(eq),
+        ExprTy {
+          sql_type: SqlType::Bool,
+          nullable: true,
+        },
+      )
+    } else {
+      Ok(eq)
+    }
   }
 
   fn bind_column_ref(&mut self, arena: &AstArena<'_>, field_li: NodeList) -> Result<ExprId> {
@@ -1512,6 +1624,7 @@ impl<C: CatalogView> Binder<'_, C> {
       plan: out.plan,
       kind: SubqueryKind::In,
       left: Some(left),
+      elem_ty: SqlType::Unknown,
     }))?;
     let node = self.make_expr(
       ExprNode::Param(slot),
@@ -1553,6 +1666,7 @@ impl<C: CatalogView> Binder<'_, C> {
       plan: out.plan,
       kind: SubqueryKind::Scalar,
       left: None,
+      elem_ty: SqlType::Unknown,
     }))?;
     self.make_expr(
       ExprNode::Param(slot),

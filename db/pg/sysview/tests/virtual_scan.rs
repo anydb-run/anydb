@@ -50,6 +50,21 @@ fn row_li_for(
   VirtualSysTableScan::new(spec, source, ctx, lookup).collect()
 }
 
+/// `pg_class` rows for user relations, excluding the virtual system catalogs.
+fn user_class_row_li(source: &SnapshotSource, ctx: &SysContext) -> Vec<Vec<Value>> {
+  let name_col = relation("pg_class")
+    .and_then(|spec| spec.column_index("relname"))
+    .expect("relname");
+  row_li_for("pg_catalog", "pg_class", source, ctx, Lookup::none())
+    .into_iter()
+    .filter(|row| {
+      row[name_col]
+        .as_text()
+        .is_none_or(|name| relation(name).is_none())
+    })
+    .collect()
+}
+
 fn column_name_li(schema: &str, name: &str) -> Vec<&'static str> {
   relation_in(schema, name)
     .expect("relation")
@@ -265,7 +280,7 @@ fn predicate_extraction_keeps_only_conjunct() {
 #[test]
 fn catalog_enumerates_table_and_column() {
   let (source, ctx) = setup();
-  let class_row_li = row_li_for("pg_catalog", "pg_class", &source, &ctx, Lookup::none());
+  let class_row_li = user_class_row_li(&source, &ctx);
   assert_eq!(class_row_li.len(), 3);
   let attr_row_li = row_li_for("pg_catalog", "pg_attribute", &source, &ctx, Lookup::none());
   assert_eq!(attr_row_li.len(), 5);
@@ -566,7 +581,7 @@ fn force_rls_and_sequence_oid_stay_distinct() {
      ALTER TABLE sec FORCE ROW LEVEL SECURITY;\
      CREATE SEQUENCE seq_one;",
   );
-  let row_li = row_li_for("pg_catalog", "pg_class", &source, &ctx, Lookup::none());
+  let row_li = user_class_row_li(&source, &ctx);
   assert_eq!(row_li.len(), 2);
   let rls_col = relation("pg_class")
     .and_then(|spec| spec.column_index("relrowsecurity"))

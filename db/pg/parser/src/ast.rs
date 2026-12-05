@@ -519,6 +519,19 @@ pub enum Expr<'a> {
     /// Source span.
     span: Span,
   },
+  /// `expr operator ANY|SOME|ALL (array)` quantified comparison.
+  Quantified {
+    /// Left comparison operand.
+    expr: ExprAstId,
+    /// Comparison operator text.
+    op: LocalHipStr<'a>,
+    /// Whether `ALL` was used; `ANY` and `SOME` leave this false.
+    all: bool,
+    /// Array or subquery operand.
+    array: ExprAstId,
+    /// Source span.
+    span: Span,
+  },
   /// `expr [NOT] LIKE|ILIKE pattern [ESCAPE escape]`.
   Like {
     /// Tested expression.
@@ -684,6 +697,7 @@ impl Expr<'_> {
       | Self::InList { span, .. }
       | Self::IsPredicate { span, .. }
       | Self::InSubquery { span, .. }
+      | Self::Quantified { span, .. }
       | Self::Like { span, .. }
       | Self::Similar { span, .. }
       | Self::Cast { span, .. }
@@ -719,6 +733,7 @@ impl Expr<'_> {
       | Self::InList { span, .. }
       | Self::IsPredicate { span, .. }
       | Self::InSubquery { span, .. }
+      | Self::Quantified { span, .. }
       | Self::Like { span, .. }
       | Self::Similar { span, .. }
       | Self::Cast { span, .. }

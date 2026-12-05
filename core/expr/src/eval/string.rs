@@ -34,6 +34,105 @@ pub(crate) fn upper<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<
   Ok(Datum::Text(ctx.alloc_text(&folded)))
 }
 
+/// `decode(text, format)` decodes `hex`, `base64` or `escape` input.
+pub(crate) fn decode<'a>(
+  value: Datum<'a>,
+  format: Datum<'_>,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  if value.is_null() || format.is_null() {
+    return Ok(Datum::Null);
+  }
+  let body = as_text(value)?;
+  let format = as_text(format)?.to_ascii_lowercase();
+  let raw = match format.as_str() {
+    "hex" => {
+      text::hex_decode(body).ok_or_else(|| Error::InvalidArgument("invalid hexadecimal data"))?
+    }
+    "base64" => base64_decode(body).ok_or_else(|| Error::InvalidArgument("invalid base64 data"))?,
+    "escape" => escape_decode(body),
+    _ => return Err(Error::InvalidArgument("unrecognized encoding")),
+  };
+  Ok(Datum::Bytea(ctx.alloc_bytes(&raw)))
+}
+
+/// Decodes the PostgreSQL `escape` bytea notation.
+fn escape_decode(body: &str) -> Vec<u8> {
+  let mut out = Vec::with_capacity(body.len());
+  let raw = body.as_bytes();
+  let mut index = 0;
+  while index < raw.len() {
+    if raw[index] != b'\\' {
+      out.push(raw[index]);
+      index += 1;
+      continue;
+    }
+    index += 1;
+    if index >= raw.len() {
+      out.push(b'\\');
+      break;
+    }
+    if raw[index] == b'\\' {
+      out.push(b'\\');
+      index += 1;
+      continue;
+    }
+    let mut value = 0u8;
+    for _ in 0..3 {
+      let Some(digit) = raw.get(index).and_then(|byte| {
+        (b'0'..=b'7')
+          .contains(byte)
+          .then_some(byte.wrapping_sub(b'0'))
+      }) else {
+        break;
+      };
+      value = value.saturating_mul(8).saturating_add(digit);
+      index += 1;
+    }
+    out.push(value);
+  }
+  out
+}
+
+/// Decodes standard base64, ignoring whitespace and requiring correct padding.
+fn base64_decode(body: &str) -> Option<Vec<u8>> {
+  let mut out = Vec::with_capacity(body.len() * 3 / 4);
+  let mut buf = 0u32;
+  let mut bit_cnt = 0u8;
+  for byte in body.bytes() {
+    if byte.is_ascii_whitespace() {
+      continue;
+    }
+    let value = match byte {
+      b'A'..=b'Z' => byte - b'A',
+      b'a'..=b'z' => byte - b'a' + 26,
+      b'0'..=b'9' => byte - b'0' + 52,
+      b'+' => 62,
+      b'/' => 63,
+      b'=' => break,
+      _ => return None,
+    };
+    buf = (buf << 6) | u32::from(value);
+    bit_cnt += 6;
+    if bit_cnt >= 8 {
+      bit_cnt -= 8;
+      out.push((buf >> bit_cnt) as u8);
+      buf &= (1 << bit_cnt) - 1;
+    }
+  }
+  Some(out)
+}
+
+/// `to_hex(bigint)` renders the unsigned two's-complement hexadecimal form,
+/// matching PostgreSQL's handling of negative inputs.
+pub(crate) fn to_hex<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  if value.is_null() {
+    return Ok(Datum::Null);
+  }
+  let text = format!("{:x}", as_i64(value)? as u64);
+  Ok(Datum::Text(ctx.alloc_text(&text)))
+}
+
 /// `to_char` with PostgreSQL date/time and numeric templates.
 ///
 /// Temporal templates interpret `YYYY`, `MM`, `DD`, `HH24`, `MI`, `SS` and the

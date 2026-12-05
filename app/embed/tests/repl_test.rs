@@ -561,6 +561,19 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     assert_eq!(cell_txt(&pub_row_li[0], 0), "public");
     assert_eq!(cell_txt(&pub_row_li[0], 1), "t_pub");
 
+    // PG 19's sequence discovery query must be answered without entering the
+    // SQL engine; anydb publications carry no replicated sequences.
+    let seq_row_li = run_sql(
+      &mut session,
+      "SELECT DISTINCT P.pubname AS pubname FROM pg_publication P, \
+       LATERAL pg_get_publication_sequences(P.pubname) GPS \
+       JOIN pg_subscription_rel PS ON (GPS.relid = PS.srrelid), \
+       pg_class C JOIN pg_namespace N ON (N.oid = C.relnamespace) \
+       WHERE C.oid = GPS.relid AND P.pubname IN ('pub_a')",
+    )
+    .await?;
+    assert!(seq_row_li.is_empty());
+
     // 2) Publisher `copy_initial_table` attribute metadata query.
     let meta_row_li = run_sql(
       &mut session,

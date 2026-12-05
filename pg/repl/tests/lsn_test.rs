@@ -46,6 +46,14 @@ fn commit_time_uses_the_postgres_epoch() {
 }
 
 #[test]
+fn pre_epoch_tso_clamps_commit_time_to_zero() {
+  // The mock cluster starts its TSO physical clock at 1,000,000 ms, well
+  // before 2000-01-01; PostgreSQL must still receive a non-negative time.
+  let commit_ts = 1_000_000_u64 << anydb_base::TSO_LOGICAL_BITS;
+  assert_eq!(LsnTsoCodec::commit_time_micro(commit_ts), 0);
+}
+
+#[test]
 fn system_id_is_bound_to_cluster_and_keyspace() {
   let first = system_id(7, 3);
   assert_eq!(first, system_id(7, 3));

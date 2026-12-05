@@ -10,7 +10,7 @@ use jiff::{
 
 use super::{
   EvalCtx,
-  ops::{as_text, type_name},
+  ops::{as_f64, as_text, type_name},
 };
 use crate::{
   error::{Error, Result},
@@ -43,6 +43,12 @@ pub(crate) fn call<'a>(
     FuncId::Age => age(arg_li, ctx),
     FuncId::Timezone => timezone(arg_li),
     FuncId::TimestampToTz => timestamp_to_tz(arg_li),
+    FuncId::ToTimestamp => to_timestamp(
+      arg_li
+        .first()
+        .copied()
+        .ok_or(Error::InvalidArgument("to_timestamp expects one argument"))?,
+    ),
     FuncId::DateBin | FuncId::DateBinTs => date_bin(arg_li),
     _ => Err(Error::InvalidArgument("not a time function")),
   }
@@ -53,6 +59,22 @@ fn now(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
   Ok(Datum::Timestamp(Timestamp::from_microsecond(
     ctx.now_micros(),
   )?))
+}
+
+/// `to_timestamp(double)`: Unix epoch seconds to `timestamptz`.
+fn to_timestamp(value: Datum<'_>) -> Result<Datum<'static>> {
+  if value.is_null() {
+    return Ok(Datum::Null);
+  }
+  let sec = as_f64(value)?;
+  if !sec.is_finite() {
+    return Err(Error::InvalidArgument("timestamp out of range"));
+  }
+  let micro = (sec * 1_000_000.0).round();
+  if !(i64::MIN as f64..=i64::MAX as f64).contains(&micro) {
+    return Err(Error::NumericOutOfRange("timestamp"));
+  }
+  Ok(Datum::Timestamp(Timestamp::from_microsecond(micro as i64)?))
 }
 
 /// `current_date`: UTC calendar day of the statement timestamp.

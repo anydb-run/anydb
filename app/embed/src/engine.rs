@@ -301,6 +301,17 @@ impl CatalogDirectory {
       .copied()
   }
 
+  /// Iterates over every database of one tenant.
+  pub fn database_li(
+    &self,
+    tenant_id: TenantId,
+  ) -> impl Iterator<Item = (&LocalHipStr<'static>, DatabaseId)> + '_ {
+    self
+      .db_by_name
+      .iter()
+      .filter_map(move |((tenant, name), db_id)| (*tenant == tenant_id).then_some((name, *db_id)))
+  }
+
   /// Removes one database and every directory object it owns.
   ///
   /// Returns the dropped database name, or `None` when the identifier is not
@@ -1527,6 +1538,33 @@ impl EngineCtx {
     owner_role_id: RoleId,
   ) -> EmbedCatalog {
     let dir = self.dir.borrow();
+    // `pg_database` must name every database of the tenant, not only the
+    // connected one, so the binder snapshot carries the sibling metadata.
+    let mut db_li: Vec<DatabaseMeta> = dir
+      .database_li(tenant_id)
+      .map(|(name, id)| {
+        if id == db_id {
+          db.clone()
+        } else {
+          DatabaseMeta {
+            pg_oid: seed_oid(name.as_str()),
+            db_id: id,
+            owner_role_id,
+            name: name.clone(),
+            datlocale: LocalHipStr::from("C"),
+            datlocprovider: 'c',
+            encoding: 6,
+            collate: LocalHipStr::from("C"),
+            ctype: LocalHipStr::from("C"),
+            timeout_ceiling: TimeoutCeiling::default(),
+            max_conn: 0,
+          }
+        }
+      })
+      .collect();
+    if !db_li.iter().any(|item| item.db_id == db_id) {
+      db_li.push(db.clone());
+    }
     let mut schema_li: Vec<SchemaMeta> = dir.schema_li(tenant_id, db_id).cloned().collect();
     if schema_li.is_empty() {
       schema_li.push(SchemaMeta {
@@ -1571,14 +1609,22 @@ impl EngineCtx {
         table_li: entry
           .table_name_li
           .iter()
-          .map(|name| {
-            let schema = dir.table(tenant_id, db_id, name).map_or_else(
-              || String::from("public"),
-              |table| schema_for_id(table.meta.schema_id),
-            );
+          .map(|raw| {
+            // A publication keeps the qualifier the caller wrote, so
+            // `schema.table` must be split before catalog rows are emitted.
+            let (schema, name) = match raw.rsplit_once('.') {
+              Some((schema, name)) => (schema.to_owned(), name.to_owned()),
+              None => {
+                let schema = dir.table(tenant_id, db_id, raw).map_or_else(
+                  || String::from("public"),
+                  |table| schema_for_id(table.meta.schema_id),
+                );
+                (schema, raw.clone())
+              }
+            };
             PublicationTableMeta {
               schema,
-              name: name.clone(),
+              name,
               attnames: None,
               rowfilter: None,
             }
@@ -1620,7 +1666,18 @@ impl EngineCtx {
             trigger.name.as_str()
           )),
           table_oid: table.meta.pg_oid,
-          function_oid: seed_oid(&format!("trigger_fn.{}", trigger.function.as_str())),
+          // Match the `pg_proc` OID the routine catalog derives so
+          // `pg_trigger.tgfoid` joins to the trigger function. Trigger
+          // functions take no arguments and default to the `public` schema.
+          function_oid: {
+            let lower = trigger.function.as_str().to_ascii_lowercase();
+            let sig = if lower.contains('.') {
+              lower
+            } else {
+              format!("public.{lower}")
+            };
+            seed_oid(&format!("routine.pl.{sig}()"))
+          },
           name: trigger.name.to_string(),
           schema: schema_for_id(table.meta.schema_id),
           table: table.meta.name.to_string(),
@@ -1647,7 +1704,7 @@ impl EngineCtx {
       })
       .collect();
     EmbedCatalog {
-      db_li: vec![db],
+      db_li,
       schema_li,
       table_li,
       view_li,

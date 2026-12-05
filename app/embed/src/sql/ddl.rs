@@ -628,6 +628,8 @@ pub(crate) async fn try_exec_ddl(
       Stmt::Drop(drop) => {
         if drop.kind == DropKind::Database {
           pinned(|| exec_drop_database(engine, auth, arena, drop)).await?;
+        } else if drop.kind == DropKind::Role {
+          pinned(|| exec_drop_role(engine, auth, arena, drop)).await?;
         } else {
           exec_drop(engine, auth, arena, drop, sql, &search_li)?;
         }
@@ -2982,6 +2984,41 @@ async fn exec_drop_database(
   Ok(())
 }
 
+/// Drops tenant roles; role names are not schema-qualified.
+async fn exec_drop_role(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  arena: &AstArena<'_>,
+  drop: &anydb_parser::DropStmt,
+) -> PgResult<()> {
+  for id in arena.list_slice(drop.name_li) {
+    let part_li = node_id_parts(arena, *id);
+    let Some(name) = part_li.last().cloned() else {
+      continue;
+    };
+    let Some(role) = engine
+      .catalog
+      .get_role_by_name(auth.tenant_id, &name)
+      .await
+      .map_err(store_diag)?
+    else {
+      if drop.if_exists {
+        continue;
+      }
+      return Err(PgDiag::new(
+        SQLSTATE_UNDEFINED_OBJECT,
+        format!("role \"{name}\" does not exist"),
+      ));
+    };
+    engine
+      .catalog
+      .drop_role(auth.tenant_id, role.role_id)
+      .await
+      .map_err(store_diag)?;
+  }
+  Ok(())
+}
+
 fn exec_drop(
   engine: &EngineCtx,
   auth: &SessionAuth,
@@ -3550,6 +3587,12 @@ where
               let gen_sql = arena.expr(*expr).span().slice(sql);
               meta.default_val = Some(OwnedDatum::Text(LocalHipStr::from(gen_sql)));
             }
+            Constraint::Default(expr) => {
+              // A plain default keeps its source expression; the insert path
+              // evaluates it once per row so volatile defaults stay correct.
+              let default_sql = arena.expr(*expr).span().slice(sql);
+              meta.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
+            }
             Constraint::References { table, column_li } => {
               let ref_tbl = node_list_name(arena, *table).unwrap_or_default();
               let ref_col_li: Vec<LocalHipStr<'static>> = collect_ident_list(arena, *column_li)
@@ -3900,8 +3943,11 @@ fn collect_pub_table_name_li(arena: &AstArena<'_>, list: NodeList) -> Vec<String
   for &id in arena.list_slice(list) {
     match arena.node(id) {
       Node::PublicationTable(pt) => {
-        if let Ok(name) = node_list_name(arena, pt.table) {
-          out.push(name);
+        // Keep the schema qualifier so the publisher can answer the
+        // subscriber's relation list with `nspname.relname`.
+        let part_li = node_list_parts(arena, pt.table);
+        if !part_li.is_empty() {
+          out.push(part_li.join("."));
         }
       }
       Node::Ident(ident) => out.push(ident.as_str().to_owned()),

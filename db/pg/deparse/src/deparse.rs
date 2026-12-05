@@ -225,6 +225,21 @@ pub fn write_expr(arena: &anydb_parser::AstArena, id: ExprAstId, out: &mut SqlWr
       write_stmt(arena, *query, out).ok();
       out.push_str("))");
     }
+    Expr::Quantified {
+      expr,
+      op,
+      all,
+      array,
+      ..
+    } => {
+      out.push_char('(');
+      write_expr(arena, *expr, out);
+      out.push_char(' ');
+      out.push_str(op.as_str());
+      out.push_str(if *all { " ALL (" } else { " ANY (" });
+      write_expr(arena, *array, out);
+      out.push_str("))");
+    }
     Expr::Like {
       expr,
       pattern,

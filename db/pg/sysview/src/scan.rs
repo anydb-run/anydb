@@ -27,8 +27,8 @@ use crate::{
   error::{Error, Result},
   oid::{DerivedOidMap, snapshot_oid_map},
   relation::{
-    BillingKind, CatalogKind, DictKind, InfoKind, PG_CATALOG, RelSource, RelationSpec, relation,
-    relation_by_oid, relation_in,
+    BillingKind, CatalogKind, DictKind, InfoKind, PG_CATALOG, RELATION_LI, RelKind, RelSource,
+    RelationSpec, relation, relation_by_oid, relation_in,
   },
   source::{
     ExtensionMeta, MetaSource, RoutineMeta, SessionAuth, TriggerMeta, UsageBucket, UsageCounter,
@@ -516,7 +516,16 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           let tenant = tenant?;
           match self.source.database_at(tenant, db_index) {
             Some(db) => {
-              let row = self.ctx.session.admits(tenant, db.db_id).then(|| {
+              // `pg_database` names every database in the caller's tenant even
+              // when the role is database-scoped; the clamp protects row data,
+              // not the catalog listing PostgreSQL exposes to all roles.
+              let tenant_visible = match self.ctx.session.scope {
+                RoleScope::ClusterSuperuser => true,
+                RoleScope::TenantAdmin | RoleScope::DatabaseScoped => {
+                  tenant == self.ctx.session.tenant_id
+                }
+              };
+              let row = tenant_visible.then(|| {
                 database_row(
                   self.source,
                   Scope {
@@ -1376,6 +1385,11 @@ fn catalog_oid_state<S: MetaSource>(
   scope_li: &[Scope],
   oid: u32,
 ) -> State {
+  let local_scope_li: Vec<Scope> = scope_li
+    .iter()
+    .copied()
+    .filter(|scope| scope.db == ctx.session.db_id)
+    .collect();
   match kind {
     CatalogKind::Class => {
       for scope in scope_li {
@@ -1481,21 +1495,21 @@ fn catalog_oid_state<S: MetaSource>(
       next: 0,
     },
     CatalogKind::Publication => State::Buffer {
-      row_li: publication_row_li(source, scope_li)
+      row_li: publication_row_li(source, &local_scope_li)
         .into_iter()
         .filter(|row| matches!(row.first(), Some(Value::Int(value)) if *value == i64::from(oid)))
         .collect(),
       next: 0,
     },
     CatalogKind::PublicationTable | CatalogKind::PublicationRel => State::Buffer {
-      row_li: publication_rel_row_li(source, scope_li)
+      row_li: publication_rel_row_li(source, &local_scope_li)
         .into_iter()
         .filter(|row| matches!(row.first(), Some(Value::Int(value)) if *value == i64::from(oid)))
         .collect(),
       next: 0,
     },
     CatalogKind::Subscription => State::Buffer {
-      row_li: subscription_row_li(source, scope_li)
+      row_li: subscription_row_li(source, &local_scope_li)
         .into_iter()
         .filter(|row| matches!(row.first(), Some(Value::Int(value)) if *value == i64::from(oid)))
         .collect(),
@@ -1520,6 +1534,11 @@ fn enumeration_state<S: MetaSource>(
   ctx: &SysContext,
   scope_li: &[Scope],
 ) -> State {
+  let local_scope_li: Vec<Scope> = scope_li
+    .iter()
+    .copied()
+    .filter(|scope| scope.db == ctx.session.db_id)
+    .collect();
   match kind {
     CatalogKind::Class => State::Buffer {
       row_li: class_row_li(source, ctx, scope_li),
@@ -1528,6 +1547,13 @@ fn enumeration_state<S: MetaSource>(
     CatalogKind::Database => State::Database {
       tenant_index: 0,
       db_index: 0,
+    },
+    CatalogKind::Depend => State::Buffer {
+      // Constraint-backed indexes carry an internal dependency row, which
+      // pgAdmin joins to classify a relation as a primary-key or unique
+      // constraint rather than a plain index.
+      row_li: depend_row_li(source, ctx, scope_li),
+      next: 0,
     },
     CatalogKind::Enum => State::Buffer {
       row_li: enum_label_row_li(source, scope_li),
@@ -1559,32 +1585,32 @@ fn enumeration_state<S: MetaSource>(
       next: 0,
     },
     CatalogKind::Publication => State::Buffer {
-      row_li: publication_row_li(source, scope_li),
+      row_li: publication_row_li(source, &local_scope_li),
       next: 0,
     },
     CatalogKind::PublicationTable => State::Buffer {
-      row_li: publication_table_row_li(source, scope_li),
+      row_li: publication_table_row_li(source, &local_scope_li),
       next: 0,
     },
     CatalogKind::PublicationRel => State::Buffer {
-      row_li: publication_rel_row_li(source, scope_li),
+      row_li: publication_rel_row_li(source, &local_scope_li),
       next: 0,
     },
     CatalogKind::PublicationNamespace => State::Done,
     CatalogKind::Subscription => State::Buffer {
-      row_li: subscription_row_li(source, scope_li),
+      row_li: subscription_row_li(source, &local_scope_li),
       next: 0,
     },
     CatalogKind::SubscriptionRel => State::Buffer {
-      row_li: subscription_rel_row_li(source, scope_li),
+      row_li: subscription_rel_row_li(source, &local_scope_li),
       next: 0,
     },
     CatalogKind::ReplicationSlot => State::Buffer {
-      row_li: replication_slot_row_li(source, ctx, scope_li),
+      row_li: replication_slot_row_li(source, ctx, &local_scope_li),
       next: 0,
     },
     CatalogKind::StatSubscription => State::Buffer {
-      row_li: stat_subscription_row_li(source, ctx, scope_li),
+      row_li: stat_subscription_row_li(source, ctx, &local_scope_li),
       next: 0,
     },
     CatalogKind::StatSubscriptionStats => State::Buffer {
@@ -2628,36 +2654,44 @@ fn table_row_as<S: MetaSource>(
       (inner == 0).then(|| (stat_table_row(schema, &table.meta), 1))
     }
     CatalogKind::StatioAllTable => (inner == 0).then(|| (statio_table_row(schema, &table.meta), 1)),
-    CatalogKind::StatAllIndex => table.meta.index_li.get(inner).map(|index| {
-      (
-        vec![
-          Value::oid(table.meta.pg_oid),
-          Value::oid(index.pg_oid),
-          Value::text(schema),
-          Value::text(table.meta.name.as_str()),
-          Value::text(index.name.as_str()),
-          Value::int(0),
-          Value::NULL,
-          Value::int(0),
-          Value::int(0),
-        ],
-        inner + 1,
-      )
-    }),
-    CatalogKind::StatioAllIndex => table.meta.index_li.get(inner).map(|index| {
-      (
-        vec![
-          Value::oid(table.meta.pg_oid),
-          Value::oid(index.pg_oid),
-          Value::text(schema),
-          Value::text(table.meta.name.as_str()),
-          Value::text(index.name.as_str()),
-          Value::int(0),
-          Value::int(0),
-        ],
-        inner + 1,
-      )
-    }),
+    CatalogKind::StatAllIndex => {
+      effective_index_li(table, row_ctx.oid_map)
+        .get(inner)
+        .map(|(index, _)| {
+          (
+            vec![
+              Value::oid(table.meta.pg_oid),
+              Value::oid(index.pg_oid),
+              Value::text(schema),
+              Value::text(table.meta.name.as_str()),
+              Value::text(index.name.as_str()),
+              Value::int(0),
+              Value::NULL,
+              Value::int(0),
+              Value::int(0),
+            ],
+            inner + 1,
+          )
+        })
+    }
+    CatalogKind::StatioAllIndex => {
+      effective_index_li(table, row_ctx.oid_map)
+        .get(inner)
+        .map(|(index, _)| {
+          (
+            vec![
+              Value::oid(table.meta.pg_oid),
+              Value::oid(index.pg_oid),
+              Value::text(schema),
+              Value::text(table.meta.name.as_str()),
+              Value::text(index.name.as_str()),
+              Value::int(0),
+              Value::int(0),
+            ],
+            inner + 1,
+          )
+        })
+    }
     CatalogKind::StatioAllSequence | CatalogKind::StatView => None,
     _ => None,
   }
@@ -2927,6 +2961,33 @@ fn class_row_li<S: MetaSource>(source: &S, ctx: &SysContext, scope_li: &[Scope])
       out.push(sequence_class_row(&sequence, oid));
       seq_idx += 1;
     }
+  }
+  // PostgreSQL exposes the system catalogs themselves through `pg_class`;
+  // introspection queries (including pgAdmin's constraint joins) look up
+  // `pg_catalog.pg_constraint` and friends by name.
+  for spec in RELATION_LI {
+    if spec.schema != PG_CATALOG {
+      continue;
+    }
+    out.push(build_class_row(ClassEntry {
+      oid: spec.oid,
+      name: spec.name,
+      schema_id: SchemaId::new(0),
+      relam: 0,
+      relfilenode: 0,
+      relallfrozen: 0,
+      relhasindex: false,
+      relpersistence: "p",
+      relkind: match spec.kind {
+        RelKind::Table => "r",
+        RelKind::View => "v",
+      },
+      relnatts: spec.col_li.len(),
+      relchecks: 0,
+      relrowsecurity: false,
+      relforcerowsecurity: false,
+      relreplident: 'd',
+    }));
   }
   out
 }
@@ -4239,6 +4300,52 @@ fn stat_subscription_row_li<S: MetaSource>(
 /// Renders a replication LSN in PostgreSQL `pg_lsn` text form.
 fn pg_lsn_text(lsn: u64) -> String {
   format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF)
+}
+
+/// One `pg_depend` row per index that backs a primary-key or unique constraint.
+fn depend_row_li<S: MetaSource>(source: &S, ctx: &SysContext, scope_li: &[Scope]) -> Vec<Row> {
+  let oid_map = snapshot_oid_map(source, ctx);
+  let mut row_li = Vec::new();
+  for scope in scope_li {
+    let mut table_index = 0;
+    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+      let index_li = effective_index_li(&table, &oid_map);
+      for (slot, constraint) in table.meta.constraint_li.iter().enumerate() {
+        if !matches!(
+          constraint.kind,
+          ConstraintKind::PrimaryKey | ConstraintKind::Unique
+        ) {
+          continue;
+        }
+        let Some(con_oid) = oid_map.constraint(table.meta.pg_oid, slot as u32) else {
+          continue;
+        };
+        let index_oid = index_li
+          .iter()
+          .find(|(index, _)| {
+            index.name.as_str() == constraint.name.as_str()
+              || (index.unique
+                && !constraint.col_li.is_empty()
+                && index.key_col_li == constraint.col_li)
+          })
+          .map(|(index, _)| index.pg_oid);
+        let Some(index_oid) = index_oid else {
+          continue;
+        };
+        row_li.push(vec![
+          Value::oid(1_259),
+          Value::oid(index_oid),
+          Value::int(0),
+          Value::oid(2_606),
+          Value::oid(con_oid),
+          Value::int(0),
+          Value::text("i"),
+        ]);
+      }
+      table_index += 1;
+    }
+  }
+  row_li
 }
 
 /// One `pg_statio_all_sequences` row per visible sequence.

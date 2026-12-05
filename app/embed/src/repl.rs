@@ -155,7 +155,10 @@ impl EmbedReplBackend {
   }
 
   fn open_cdc(&self, start_ts: u64) -> EmbedCdc {
-    let cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(start_ts));
+    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(start_ts));
+    // A tablesync worker may lag behind the publisher while it performs the
+    // initial COPY; keep a wider ordered buffer than the CDC default.
+    cfg.spill_cap = cfg.spill_cap.max(262_144);
     if let Some(client) = &self.real_client {
       let src =
         GrpcCdcSource::new(client.grpc_channel(), client.cluster_id()).with_kv(client.clone());

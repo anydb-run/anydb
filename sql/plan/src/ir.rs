@@ -95,6 +95,8 @@ pub enum SubqueryKind {
   Exists,
   /// `expr [NOT] IN (...)`.
   In,
+  /// `ARRAY(SELECT ...)` collecting the first output column.
+  Array,
 }
 
 /// Reference to a subquery plan used as an expression.
@@ -106,6 +108,9 @@ pub struct SubqueryRef {
   pub kind: SubqueryKind,
   /// Left operand of an `IN` test.
   pub left: Option<ExprId>,
+  /// Element type collected by [`SubqueryKind::Array`]; [`SqlType::Unknown`]
+  /// for every other kind.
+  pub elem_ty: SqlType,
 }
 
 /// Runtime-resolved expression leaf.

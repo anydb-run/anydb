@@ -19,7 +19,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{ColId, OwnedDatum, PgNumeric, SqlType};
+use anydb_base::{ColId, OwnedDatum, PgArray, PgNumeric, SqlType};
 use anydb_index::Handle;
 use anydb_plan::SubqueryKind;
 use anydb_sql_dialect::{NullsOrder, SqlDialect};
@@ -2309,6 +2309,8 @@ pub struct SubqueryPlan {
   pub kind: SubqueryKind,
   /// Left operand of an `IN` test.
   pub left: Option<ScalarExpr>,
+  /// Element type collected by an `ARRAY(SELECT ...)` subquery.
+  pub elem_ty: SqlType,
   /// Subquery plan.
   pub child: Box<PhysExec>,
   /// Index into [`SlotValue::subquery_li`], the plan identifier.
@@ -2381,6 +2383,7 @@ impl SubqueryExec {
               },
               None => OwnedDatum::Null,
             },
+            SubqueryKind::Array => array_value(plan.elem_ty, &row_li)?,
           };
           if subquery_li.len() <= plan.index {
             subquery_li.resize(plan.index.saturating_add(1), OwnedDatum::Null);
@@ -2476,6 +2479,8 @@ pub struct CorrelatedSubqueryPlan {
   pub kind: SubqueryKind,
   /// Left operand of an `IN` test.
   pub left: Option<ScalarExpr>,
+  /// Element type collected by an `ARRAY(SELECT ...)` subquery.
+  pub elem_ty: SqlType,
   /// Execution strategy (`PerRow` or single-pass hash decorrelation).
   pub mode: CorrelatedExecMode,
   /// Index into [`SlotValue::subquery_li`].
@@ -2717,6 +2722,7 @@ impl CorrelatedSubqueryExec {
                   }
                   None => OwnedDatum::Null,
                 },
+                SubqueryKind::Array => array_value(plan.elem_ty, &row_li)?,
               }
             }
             CorrelatedExecMode::HashExists(exists) => {
@@ -2817,6 +2823,17 @@ fn in_value(left: &OwnedDatum, row_li: &[DataRow]) -> OwnedDatum {
   } else {
     OwnedDatum::Bool(false)
   }
+}
+
+/// Collects the first column of every subquery row into one array.
+fn array_value(elem_ty: SqlType, row_li: &[DataRow]) -> Result<OwnedDatum> {
+  let item_li: Vec<OwnedDatum> = row_li
+    .iter()
+    .map(|row| row.first().cloned().unwrap_or(OwnedDatum::Null))
+    .collect();
+  Ok(OwnedDatum::Array(PgArray::from_owned_slice(
+    elem_ty, &item_li,
+  )?))
 }
 
 /// Rebuilds one correlated subplan for a single outer row.

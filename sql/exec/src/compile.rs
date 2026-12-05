@@ -219,6 +219,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       plan_li.push(SubqueryPlan {
         kind: reference.kind,
         left: reference.left.map(|expr| self.expr(expr)),
+        elem_ty: reference.elem_ty,
         child: Box::new(child),
         index: reference.plan.index(),
       });
@@ -1580,6 +1581,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       plan_li.push(CorrelatedSubqueryPlan {
         kind: reference.kind,
         left: reference.left.map(|expr| self.expr(expr)),
+        elem_ty: reference.elem_ty,
         mode,
         index: reference.plan.index(),
       });

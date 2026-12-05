@@ -101,6 +101,18 @@ pub(crate) fn try_exec_repl_pub_query(
     });
   }
 
+  // 3b. PG 19 `check_publications_sequences`: anydb publications carry no
+  // sequence list, so report that no publication has replicated sequences.
+  if lower.contains("pg_get_publication_sequences") {
+    return Some(ReplPubResult {
+      col_name_li: vec![String::from("pubname")],
+      col_ty_li: vec![SqlType::Text],
+      col_fmt_li: vec![FormatCode::Text],
+      row_li: Vec::new(),
+      tag: String::from("SELECT 0"),
+    });
+  }
+
   // 4a. PG 19 `fetch_relation_list`: publications -> `(nspname, relname, relkind, attrs)`.
   if (lower.contains("pg_get_publication_tables") && lower.contains("array_agg"))
     || lower.contains("pg_catalog.pg_publication_tables t")
@@ -109,9 +121,9 @@ pub(crate) fn try_exec_repl_pub_query(
     let table_li = pub_included_table_li(engine, auth, &req_li);
     let row_li: Vec<_> = table_li
       .into_iter()
-      .map(|table_name| {
+      .map(|(schema, table_name)| {
         vec![
-          Some(b"public".to_vec()),
+          Some(schema.into_bytes()),
           Some(table_name.into_bytes()),
           Some(b"r".to_vec()),
           None,
@@ -148,7 +160,7 @@ pub(crate) fn try_exec_repl_pub_query(
     table_li.sort();
     let row_li: Vec<_> = table_li
       .into_iter()
-      .map(|table_name| vec![Some(b"public".to_vec()), Some(table_name.into_bytes())])
+      .map(|(schema, table_name)| vec![Some(schema.into_bytes()), Some(table_name.into_bytes())])
       .collect();
     let tag = format!("SELECT {}", row_li.len());
     return Some(ReplPubResult {
@@ -165,13 +177,10 @@ pub(crate) fn try_exec_repl_pub_query(
     && lower.contains("c.relkind")
     && lower.contains("pg_catalog.pg_class")
   {
-    let nsp = extract_eq_literal(&flat, "n.nspname =").unwrap_or_else(|| String::from("public"));
     let relname = extract_eq_literal(&flat, "c.relname =").unwrap_or_default();
     let dir = engine.dir.borrow();
     let mut row_li = Vec::new();
-    if nsp.eq_ignore_ascii_case("public")
-      && let Some(tbl) = dir.table(auth.tenant_id, auth.db_id, &relname)
-    {
+    if let Some(tbl) = dir.table(auth.tenant_id, auth.db_id, &relname) {
       row_li.push(vec![
         Some(tbl.meta.pg_oid.to_string().into_bytes()),
         Some(vec![tbl.meta.replica_identity.as_char() as u8]),
@@ -212,13 +221,10 @@ pub(crate) fn try_exec_repl_pub_query(
     && lower.contains("c.relreplident")
     && lower.contains("c.relname =")
   {
-    let nsp = extract_eq_literal(&flat, "n.nspname =").unwrap_or_else(|| String::from("public"));
     let relname = extract_eq_literal(&flat, "c.relname =").unwrap_or_default();
     let dir = engine.dir.borrow();
     let mut row_li = Vec::new();
-    if nsp.eq_ignore_ascii_case("public")
-      && let Some(tbl) = dir.table(auth.tenant_id, auth.db_id, &relname)
-    {
+    if let Some(tbl) = dir.table(auth.tenant_id, auth.db_id, &relname) {
       let key_li = replica_key_col_li(&tbl.meta);
       let oid_raw = tbl.meta.pg_oid.to_string().into_bytes();
       let replident_raw = vec![tbl.meta.replica_identity.as_char() as u8];
@@ -326,7 +332,11 @@ pub(crate) fn try_exec_repl_pub_query(
   None
 }
 
-fn pub_included_table_li(engine: &EngineCtx, auth: &SessionAuth, req_li: &[String]) -> Vec<String> {
+fn pub_included_table_li(
+  engine: &EngineCtx,
+  auth: &SessionAuth,
+  req_li: &[String],
+) -> Vec<(String, String)> {
   let dir = engine.dir.borrow();
   let mut pub_li = Vec::new();
   for entry in dir.publication_li(auth.tenant_id, auth.db_id) {
@@ -340,19 +350,22 @@ fn pub_included_table_li(engine: &EngineCtx, auth: &SessionAuth, req_li: &[Strin
   }
   let mut seen = HashSet::new();
   let mut table_li = Vec::new();
-  for (table_name, _) in dir.table_li(auth.tenant_id, auth.db_id) {
+  for (table_name, table) in dir.table_li(auth.tenant_id, auth.db_id) {
     if engine.tier2.is_partitioned(table_name) {
       continue;
     }
+    let schema = dir
+      .schema_by_id(auth.tenant_id, auth.db_id, table.meta.schema_id)
+      .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
+    let qualified = format!("{schema}.{table_name}");
     let included = pub_li.iter().any(|pub_entry| {
       pub_entry.all_table
-        || pub_entry
-          .table_name_li
-          .iter()
-          .any(|name| name.eq_ignore_ascii_case(table_name))
+        || pub_entry.table_name_li.iter().any(|name| {
+          name.eq_ignore_ascii_case(&qualified) || name.eq_ignore_ascii_case(table_name)
+        })
     });
-    if included && seen.insert(table_name.to_owned()) {
-      table_li.push(table_name.to_owned());
+    if included && seen.insert(qualified.clone()) {
+      table_li.push((schema, table_name.to_owned()));
     }
   }
   table_li

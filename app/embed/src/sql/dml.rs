@@ -399,8 +399,11 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     .column_li
     .iter()
     .any(|c| c.attgenerated != GeneratedKind::None);
+  let has_default = table.column_li.iter().any(|c| {
+    c.attgenerated == GeneratedKind::None && matches!(c.default_val, Some(OwnedDatum::Text(_)))
+  });
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
-  let need_pl_session = has_triggers || has_checks || has_generated;
+  let need_pl_session = has_triggers || has_checks || has_generated || has_default;
   let mut pl_host = if need_pl_session {
     Some(
       pinned(|| {
@@ -492,6 +495,9 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     }
 
     let mut row = full_row(&table, &full_projection, &supplied)?;
+    if has_default && let Some(host) = pl_host.as_mut() {
+      apply_default_li(&table, &supplied, &mut row, host)?;
+    }
     let mut row_image = if has_triggers || has_gin {
       Some(to_row_image(&table, &row))
     } else {
@@ -828,6 +834,9 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       supplied.retain(|(id, _)| *id != col);
       supplied.push((col, value_of_kind(alloc.kind, alloc.value)));
       row = full_row(&table, &full_projection, &supplied)?;
+      if has_default && let Some(host) = pl_host.as_mut() {
+        apply_default_li(&table, &supplied, &mut row, host)?;
+      }
       if has_generated && let Some(host) = pl_host.as_mut() {
         let mut img = to_row_image(&table, &row);
         recompute_generated_with_host(&table, &mut img, host)
@@ -2834,6 +2843,39 @@ fn combine_extra_row_li(plan_row_li: &[Vec<DataRow>]) -> Vec<DataRow> {
     acc = next;
   }
   acc
+}
+
+/// Evaluates every omitted column default for one insert row.
+///
+/// `full_row` fills omitted columns with the stored expression text so catalog
+/// introspection sees the source. Before triggers, constraints or storage run,
+/// replace those placeholders with the value PostgreSQL would compute, which
+/// keeps volatile defaults such as `now()` per row.
+fn apply_default_li(
+  table: &TableMeta,
+  supplied: &[(ColId, OwnedDatum)],
+  row: &mut [(ColId, OwnedDatum)],
+  host: &mut PlSessionHost,
+) -> PgResult<()> {
+  for (col_id, value) in row.iter_mut() {
+    if supplied.iter().any(|(id, _)| id == col_id) {
+      continue;
+    }
+    let Some(meta) = table.column(*col_id) else {
+      continue;
+    };
+    if meta.attgenerated != GeneratedKind::None {
+      continue;
+    }
+    let Some(OwnedDatum::Text(expr)) = &meta.default_val else {
+      continue;
+    };
+    let raw = host
+      .eval_row_expr(table, expr.as_str(), None, None)
+      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    *value = coerce_for_column(meta, raw)?;
+  }
+  Ok(())
 }
 
 fn full_row(
