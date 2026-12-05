@@ -3,15 +3,13 @@
 use core::time::Duration;
 use std::{error, rc::Rc};
 
-use anydb::{
-  AnyDbConfig, AnyDbInstance, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, TlsMode,
-};
+use anydb::{AnyDbConfig, AnyDbInstance, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession};
 use anydb_base::RoleScope;
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
-use anydb_net::Shutdown;
+use anydb_net::{Shutdown, TlsMode};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_repl::PgReplService;

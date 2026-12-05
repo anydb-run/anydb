@@ -1,7 +1,7 @@
 //! CLI and `.nt` precedence, aliases and validation.
 
-use anydb::TlsMode;
 use anydb_base::EngineKind;
+use anydb_net::TlsMode;
 use anydb_srv::config::{self, FileCfg, configure_cmd};
 use clap_args::clap::{ArgMatches, Command};
 

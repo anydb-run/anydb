@@ -4,7 +4,7 @@ use core::{
   cell::RefCell, future::Future, marker::PhantomData, mem::take, result::Result as CoreResult,
   time::Duration,
 };
-use std::{path::PathBuf, rc::Rc, sync::OnceLock, time::Instant};
+use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_base::{
   DatabaseId, EffectiveTimeout, EngineKind, LeaseOwnerId, RoleId, TenantId, TimeoutBudget,
@@ -593,34 +593,50 @@ pub struct WorkerReq {
 
 type InfraTokenPair = (MAsyncTx<mpmc::Ring<()>>, MAsyncRx<mpmc::Ring<()>>);
 
-// The Infra core is a process-wide singleton implemented with a 1-token
-// lock-free channel ring (no atomics on hot or boot paths).
-static INFRA_TOKEN: OnceLock<InfraTokenPair> = OnceLock::new();
-
-fn infra_token() -> &'static InfraTokenPair {
-  INFRA_TOKEN.get_or_init(|| {
-    let pair = mpmc::bounded_async::<()>(1);
-    let _ = pair.0.try_send(());
-    pair
-  })
+/// Token ring and occupancy flag owned by the reactor thread.
+///
+/// The instance is `!Send` and lives on exactly one `hio` reactor, so a
+/// thread-local slot gives the same single-instance guarantee as a global
+/// singleton without a lock or atomic.
+struct InfraSlot {
+  _token: InfraTokenPair,
+  taken: bool,
 }
 
-/// Releases the process-wide singleton slot when the instance is dropped.
+impl InfraSlot {
+  fn new() -> Self {
+    let pair = mpmc::bounded_async::<()>(1);
+    let _ = pair.0.try_send(());
+    Self {
+      _token: pair,
+      taken: false,
+    }
+  }
+}
+
+thread_local! {
+  static INFRA_SLOT: RefCell<InfraSlot> = RefCell::new(InfraSlot::new());
+}
+
+/// Releases the reactor-local singleton slot when the instance is dropped.
 struct SingletonGuard;
 
 impl SingletonGuard {
   fn acquire() -> Result<Self> {
-    infra_token()
-      .1
-      .try_recv()
-      .map_err(|_| Error::DuplicateInstance)?;
-    Ok(Self)
+    INFRA_SLOT.with(|slot| {
+      let mut slot = slot.borrow_mut();
+      if slot.taken {
+        return Err(Error::DuplicateInstance);
+      }
+      slot.taken = true;
+      Ok(Self)
+    })
   }
 }
 
 impl Drop for SingletonGuard {
   fn drop(&mut self) {
-    let _ = infra_token().0.try_send(());
+    INFRA_SLOT.with(|slot| slot.borrow_mut().taken = false);
   }
 }
 

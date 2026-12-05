@@ -56,10 +56,10 @@ use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOut
 use anydb_sysview::ReplicationSlotMeta;
 use hio::{
   chan::{MAsyncTx, mpmc},
-  select,
+  select, spawn_local,
   sync::Mutex,
   time::{sleep, timeout_at},
-  yield_now,
+  try_current_driver, yield_now,
 };
 use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
@@ -77,7 +77,7 @@ use self::{
 };
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
-  metrics::RuntimeMetrics,
+  metric::RuntimeMetric,
   tier2::{GinDocAllocator, GinInflightGuard, GinOp, GinPending, GinWriteCtx},
   usage::UsageFlushMsg,
 };
@@ -475,7 +475,7 @@ pub struct EmbedSqlSession {
   /// Whether `ON CONFLICT` may defer an identity allocation.
   defer_autoid: bool,
   /// Worker counters shared with `/metrics`.
-  metrics: Rc<RuntimeMetrics>,
+  metric: Rc<RuntimeMetric>,
   /// Tier-2 session identifier used for `LISTEN`/`NOTIFY` fan-out.
   tier2_id: u64,
   /// Event-driven wake handle signalled by the Tier-2 notification fan-out.
@@ -486,6 +486,24 @@ pub struct EmbedSqlSession {
   notify_buf: NotifyBuffer,
   /// GIN mutations staged until the current transaction commits.
   gin_pending: Rc<RefCell<GinPending>>,
+  /// Session state saved by `SET LOCAL`, restored when the transaction ends.
+  local_guc_undo_li: Vec<LocalGucUndo>,
+  /// Undo-log length at each open savepoint, keyed by savepoint name.
+  guc_savepoint_li: Vec<(String, usize)>,
+  /// Whether the current transaction rejects writes.
+  txn_read_only: bool,
+  /// Isolation level applied to the next explicit transaction.
+  default_isolation: Option<IsolationLevel>,
+}
+
+/// One `SET LOCAL` undo entry, restored in reverse order at transaction end.
+enum LocalGucUndo {
+  /// Previous text value of one GUC key.
+  Guc { key: String, old: Option<String> },
+  /// Previous timeout configuration.
+  Timeout(TimeoutCfg),
+  /// Previous `on_conflict_defer_autoid` flag.
+  DeferAutoId(bool),
 }
 
 impl Drop for EmbedSqlSession {
@@ -496,6 +514,16 @@ impl Drop for EmbedSqlSession {
       .advisory
       .borrow_mut()
       .release_all(self.advisory_session());
+    // A disconnected client must not leave TiKV pessimistic locks behind
+    // until their TTL expires, so roll the abandoned transaction back on the
+    // reactor that owns this session.
+    if let Some(txn_rc) = self.txn.take()
+      && try_current_driver().is_some()
+    {
+      spawn_local(async move {
+        let _ = txn_rc.lock().await.rollback().await;
+      });
+    }
   }
 }
 
@@ -533,7 +561,7 @@ impl EmbedSqlSession {
   #[must_use]
   pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity) -> Self {
     let defer_autoid = engine.on_conflict_defer_autoid;
-    let metrics = Rc::clone(&engine.metrics);
+    let metric = Rc::clone(&engine.metric);
     let usage_tx = engine.usage_tx.borrow().clone();
     let tier2_id = engine.tier2.new_session();
     let notify_wake = engine.tier2.wake_handle(tier2_id);
@@ -577,13 +605,103 @@ impl EmbedSqlSession {
       window_start_ms: util::unix_now_ms(),
       auto_id_fetch_cnt: 0,
       defer_autoid,
-      metrics,
+      metric,
       tier2_id,
       notify_wake,
       backend_pid: 0,
       notify_buf: NotifyBuffer::new(),
       gin_pending: Rc::new(RefCell::new(GinPending::default())),
+      local_guc_undo_li: Vec::new(),
+      guc_savepoint_li: Vec::new(),
+      txn_read_only: false,
+      default_isolation: None,
     }
+  }
+
+  /// Applies one undo entry recorded by `SET LOCAL`.
+  fn apply_local_undo(&mut self, item: LocalGucUndo) {
+    match item {
+      LocalGucUndo::Guc { key, old } => match old {
+        Some(value) => {
+          self.guc.insert(key, value);
+        }
+        None => {
+          self.guc.remove(&key);
+        }
+      },
+      LocalGucUndo::Timeout(old) => self.session_timeout = old,
+      LocalGucUndo::DeferAutoId(old) => self.defer_autoid = old,
+    }
+  }
+
+  /// Restores every `SET LOCAL` change at transaction end.
+  fn restore_local_guc(&mut self) {
+    while let Some(item) = self.local_guc_undo_li.pop() {
+      self.apply_local_undo(item);
+    }
+    self.guc_savepoint_li.clear();
+  }
+
+  /// Rolls back `SET LOCAL` changes made inside the named savepoint.
+  fn rollback_local_guc_to(&mut self, name: &str) {
+    let Some(mark) = self
+      .guc_savepoint_li
+      .iter()
+      .rev()
+      .find(|(saved, _)| saved == name)
+      .map(|(_, mark)| *mark)
+    else {
+      return;
+    };
+    while self.local_guc_undo_li.len() > mark {
+      if let Some(item) = self.local_guc_undo_li.pop() {
+        self.apply_local_undo(item);
+      }
+    }
+  }
+
+  /// Applies one GUC assignment, recording an undo entry for `SET LOCAL`.
+  async fn apply_guc(&mut self, key: &str, val: &str, is_local: bool) -> PgResult<()> {
+    let key = key.to_ascii_lowercase();
+    if !is_local {
+      // A session-level SET supersedes an earlier SET LOCAL on the same key,
+      // so the transaction end must not revert it.
+      self
+        .local_guc_undo_li
+        .retain(|item| !matches!(item, LocalGucUndo::Guc { key: saved, .. } if saved == &key));
+    }
+    if is_timeout_guc(&key) {
+      if is_local {
+        self
+          .local_guc_undo_li
+          .push(LocalGucUndo::Timeout(self.session_timeout));
+      }
+      self.set_timeout_guc(&key, util::parse_duration_ms(val)?)?;
+    }
+    if key == ON_CONFLICT_DEFER_AUTOID {
+      if is_local {
+        self
+          .local_guc_undo_li
+          .push(LocalGucUndo::DeferAutoId(self.defer_autoid));
+      }
+      self.defer_autoid = parse_bool_text(val)?;
+    }
+    if is_local {
+      self.local_guc_undo_li.push(LocalGucUndo::Guc {
+        key: key.clone(),
+        old: self.guc.get(&key).cloned(),
+      });
+    }
+    // Session GUCs live only in this session's map. The core-shared registry
+    // is never mutated, so one tenant cannot observe another tenant's value.
+    if self.engine.plugin_host.native_abi_enabled()
+      && (key.contains('.') || self.engine.plugin_reg.borrow().get_guc(&key).is_some())
+    {
+      let mut reg = self.engine.plugin_reg.borrow_mut();
+      self.engine.plugin_host.sync_guc_to_abi(&key, val, &mut reg);
+    }
+    self.guc.insert(key, val.to_owned());
+    Ok(())
   }
 
   fn release_xact_advisory(&self) {
@@ -827,7 +945,7 @@ impl EmbedSqlSession {
     };
     self.request_cnt = 0;
     self.window_start_ms = util::unix_now_ms();
-    self.metrics.record_usage_flush();
+    self.metric.record_usage_flush();
     msg
   }
 
@@ -927,6 +1045,16 @@ impl EmbedSqlSession {
         return Err(failed_txn_diag());
       }
 
+      if self.txn_read_only
+        && self.txn_state == TransactionStatus::InTransaction
+        && statement_writes(text)
+      {
+        return Err(pg_error(
+          "25006",
+          "cannot execute a write statement in a read-only transaction",
+        ));
+      }
+
       if util::has_kw_prefix(text, &["SET", "CONSTRAINTS"])
         || command_starts(text, "SET CONSTRAINTS")
       {
@@ -944,9 +1072,43 @@ impl EmbedSqlSession {
       if starts_with_kw(text, "SHOW") {
         return self.exec_show(text);
       }
-      // `DISCARD` only clears session-local caches this embedded session does
-      // not retain across statements, so accept it as a no-op.
       if command_starts(text, "DISCARD") {
+        let arg = text
+          .get(7..)
+          .unwrap_or_default()
+          .trim()
+          .trim_end_matches(';')
+          .trim();
+        if arg.eq_ignore_ascii_case("PLANS") || arg.eq_ignore_ascii_case("ALL") {
+          self.plan_cache = None;
+          self.plan_cache_epoch = 0;
+        }
+        if arg.eq_ignore_ascii_case("ALL") {
+          // A pooled connection must not inherit any state from its previous
+          // owner: prepared statements, portals, cursors, GUCs, local GUC
+          // undo, advisory locks and LISTEN registrations.
+          self.prepared.clear();
+          self.portal.clear();
+          self.cursor.clear();
+          self.guc.clear();
+          self.session_timeout = TimeoutCfg::default();
+          self.defer_autoid = self.engine.on_conflict_defer_autoid;
+          self.local_guc_undo_li.clear();
+          self.guc_savepoint_li.clear();
+          self.txn_read_only = false;
+          self
+            .engine
+            .tier2
+            .unlisten(self.tier2_id, None)
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+          self
+            .engine
+            .advisory
+            .borrow_mut()
+            .release_all(self.advisory_session());
+          self.notify_buf.rollback();
+          self.reset_output();
+        }
         self.out_tag = String::from("DISCARD");
         return Ok(());
       }
@@ -1033,6 +1195,7 @@ impl EmbedSqlSession {
             pinned(|| self.begin_txn_with(budget, IsolationLevel::ReadCommitted)).await?,
           )));
         }
+        let ddl_guc_update_li = Rc::new(RefCell::new(Vec::new()));
         let ddl_outcome = {
           let txn_rc = self.txn.clone();
           let mut overlay_empty = true;
@@ -1052,6 +1215,7 @@ impl EmbedSqlSession {
             gin_pushdown_ok: false,
             catalog: Some(catalog.as_ref()),
             guc: &self.guc,
+            guc_update_li: Rc::clone(&ddl_guc_update_li),
             budget,
             abort,
             backend_pid: self.backend_pid(),
@@ -1073,6 +1237,9 @@ impl EmbedSqlSession {
           ))
           .await
         };
+        for (key, value) in ddl_guc_update_li.borrow_mut().drain(..) {
+          self.guc.insert(key, value);
+        }
         match ddl_outcome {
           Ok(Some(tag)) => {
             if !explicit {
@@ -1455,9 +1622,14 @@ impl EmbedSqlSession {
         budget.lock_deadline,
       );
       let effective_budget = stricter(anchored, self.budget_at(txn_start));
-      let txn = self
-        .begin_txn_with(effective_budget, isolation_of(text))
-        .await?;
+      let isolation = if contains_ci(text, "ISOLATION") {
+        isolation_of(text)
+      } else {
+        self
+          .default_isolation
+          .unwrap_or(IsolationLevel::ReadCommitted)
+      };
+      let txn = self.begin_txn_with(effective_budget, isolation).await?;
       self.txn_start = Some(txn_start);
       self.txn = Some(Rc::new(Mutex::new(txn)));
     }
@@ -1477,6 +1649,13 @@ impl EmbedSqlSession {
       .savepoint(name)
       .map_err(store_error_diag)?;
     self.gin_pending.borrow_mut().savepoint(name);
+    self
+      .notify_buf
+      .savepoint(name)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    self
+      .guc_savepoint_li
+      .push((name.to_owned(), self.local_guc_undo_li.len()));
     self.out_tag = String::from("SAVEPOINT");
     Ok(())
   }
@@ -1492,6 +1671,17 @@ impl EmbedSqlSession {
       .release_savepoint(name)
       .map_err(store_error_diag)?;
     self.gin_pending.borrow_mut().release(name);
+    self
+      .notify_buf
+      .release_savepoint(name)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    if let Some(pos) = self
+      .guc_savepoint_li
+      .iter()
+      .rposition(|(saved, _)| saved == name)
+    {
+      self.guc_savepoint_li.remove(pos);
+    }
     self.out_tag = String::from("RELEASE");
     Ok(())
   }
@@ -1508,6 +1698,11 @@ impl EmbedSqlSession {
       .await
       .map_err(store_error_diag)?;
     self.gin_pending.borrow_mut().rollback_to(name);
+    self
+      .notify_buf
+      .rollback_to_savepoint(name)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    self.rollback_local_guc_to(name);
     self.txn_state = TransactionStatus::InTransaction;
     self.out_tag = String::from("ROLLBACK");
     Ok(())
@@ -1528,6 +1723,8 @@ impl EmbedSqlSession {
       }
       self.gin_discard();
       self.notify_buf.rollback();
+      self.restore_local_guc();
+      self.txn_read_only = false;
       self.txn_state = TransactionStatus::Idle;
       self.out_tag = String::from("ROLLBACK");
       return Ok(());
@@ -1537,9 +1734,13 @@ impl EmbedSqlSession {
     {
       self.gin_discard();
       self.notify_buf.rollback();
+      self.restore_local_guc();
+      self.txn_read_only = false;
       self.txn_state = TransactionStatus::Idle;
       return Err(store_error_diag(err));
     }
+    self.restore_local_guc();
+    self.txn_read_only = false;
     let committed = self.notify_buf.commit();
     self
       .engine
@@ -1564,14 +1765,17 @@ impl EmbedSqlSession {
     } else {
       None
     };
-    // A failed rollback must not leave staged mutations for the next commit.
+    // A failed rollback must not leave staged mutations or session state for
+    // the next statement, so reset everything before reporting the error.
     self.gin_discard();
+    self.notify_buf.rollback();
+    self.restore_local_guc();
+    self.txn_read_only = false;
+    self.txn_state = TransactionStatus::Idle;
+    self.out_tag = String::from("ROLLBACK");
     if let Some(err) = rollback_err {
       return Err(store_diag(err));
     }
-    self.notify_buf.rollback();
-    self.txn_state = TransactionStatus::Idle;
-    self.out_tag = String::from("ROLLBACK");
     Ok(())
   }
 
@@ -1704,11 +1908,15 @@ impl EmbedSqlSession {
   async fn exec_set(&mut self, sql: &str, budget: TimeoutBudget) -> PgResult<()> {
     let mut rest = sql[3..].trim();
     let lower = rest.to_ascii_lowercase();
-    if lower.starts_with("local ") {
+    let is_local = if lower.starts_with("local ") {
       rest = rest[6..].trim_start();
+      true
     } else if lower.starts_with("session ") {
       rest = rest[8..].trim_start();
-    }
+      false
+    } else {
+      false
+    };
     if rest
       .get(..11)
       .is_some_and(|head| head.eq_ignore_ascii_case("search_path"))
@@ -1723,6 +1931,12 @@ impl EmbedSqlSession {
         tail = tail.get(3..).unwrap_or_default().trim_start();
       }
       let tail = tail.trim_end_matches(';').trim();
+      if is_local {
+        self.local_guc_undo_li.push(LocalGucUndo::Guc {
+          key: String::from("search_path"),
+          old: self.guc.get("search_path").cloned(),
+        });
+      }
       if tail.eq_ignore_ascii_case("default") {
         self.guc.remove("search_path");
       } else {
@@ -1737,6 +1951,37 @@ impl EmbedSqlSession {
     if eq_kw(rest, "TRANSACTION")
       || (starts_with_ci(rest, "TRANSACTION") && rest[11..].starts_with(char::is_whitespace))
     {
+      // PostgreSQL treats `SET TRANSACTION` outside a block as a no-op, so the
+      // read-only flag must only change for an open transaction.
+      if self.txn_state == TransactionStatus::InTransaction {
+        if contains_ci(rest, "READ ONLY") {
+          self.txn_read_only = true;
+        } else if contains_ci(rest, "READ WRITE") {
+          self.txn_read_only = false;
+        }
+      }
+      if contains_ci(rest, "ISOLATION LEVEL") {
+        let isolation = isolation_of(rest);
+        self.default_isolation = Some(isolation);
+        if self.txn_state == TransactionStatus::InTransaction {
+          let overlay_empty = match self.txn.as_ref() {
+            Some(rc) => rc.lock().await.overlay().is_empty(),
+            None => true,
+          };
+          if !overlay_empty {
+            return Err(pg_error(
+              "25001",
+              "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+            ));
+          }
+          if let Some(rc) = self.txn.take() {
+            rc.lock().await.rollback().await.map_err(store_diag)?;
+            self.gin_discard();
+          }
+          let txn = self.begin_txn_with(budget, isolation).await?;
+          self.txn = Some(Rc::new(Mutex::new(txn)));
+        }
+      }
       if contains_ci(rest, "SNAPSHOT") {
         if self.txn_state != TransactionStatus::InTransaction {
           return Err(pg_error(
@@ -1807,9 +2052,17 @@ impl EmbedSqlSession {
     {
       let tail = rest[9..].trim().trim_end_matches(';').trim();
       if tail.eq_ignore_ascii_case("local") || tail.eq_ignore_ascii_case("default") {
+        if is_local {
+          self.local_guc_undo_li.push(LocalGucUndo::Guc {
+            key: String::from("timezone"),
+            old: self.guc.get("timezone").cloned(),
+          });
+        }
         self.reset_guc("timezone");
       } else {
-        self.set_guc("timezone", util::unquote(tail)).await?;
+        self
+          .apply_guc("timezone", util::unquote(tail), is_local)
+          .await?;
       }
       self.out_tag = String::from("SET");
       return Ok(());
@@ -1818,7 +2071,7 @@ impl EmbedSqlSession {
       .or_else(|| split_to_assignment(rest))
       .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "SET requires name = value"))?;
     let value = util::unquote(value.trim());
-    self.set_guc(key.trim(), value).await?;
+    self.apply_guc(key.trim(), value, is_local).await?;
     self.out_tag = String::from("SET");
     Ok(())
   }
@@ -1847,12 +2100,17 @@ impl EmbedSqlSession {
       raw_key
     };
     let value = self
-      .engine
-      .plugin_reg
-      .borrow()
-      .get_guc(&key)
-      .map(str::to_owned)
-      .or_else(|| self.guc.get(&key).cloned())
+      .guc
+      .get(&key)
+      .cloned()
+      .or_else(|| {
+        self
+          .engine
+          .plugin_reg
+          .borrow()
+          .get_guc(&key)
+          .map(str::to_owned)
+      })
       .unwrap_or_else(|| self.default_guc(&key));
     self.set_single_text_column(&key, &value);
     self.out_tag = String::from("SHOW");
@@ -2187,6 +2445,7 @@ impl EmbedSqlSession {
         self.usage.pending().sql_cpu_us,
       );
       let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
+      let guc_update_li = Rc::new(RefCell::new(Vec::new()));
       let bridge = BridgeCtx {
         engine: &self.engine,
         auth: &self.auth,
@@ -2197,6 +2456,7 @@ impl EmbedSqlSession {
         gin_pushdown_ok,
         catalog: Some(catalog.as_ref()),
         guc: &self.guc,
+        guc_update_li: Rc::clone(&guc_update_li),
         budget,
         abort,
         backend_pid,
@@ -2266,6 +2526,10 @@ impl EmbedSqlSession {
         },
         None => exec_fut.await,
       };
+      drop(bridge);
+      for (key, value) in guc_update_li.borrow_mut().drain(..) {
+        self.guc.insert(key, value);
+      }
       // CPU accounting excludes the deferred sleep below.
       let elapsed = started.elapsed();
       self
@@ -2309,8 +2573,8 @@ impl EmbedSqlSession {
               .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
           }
           self.request_cnt = self.request_cnt.saturating_add(1);
-          self.metrics.record_request();
-          self.metrics.record_auto_id(auto_id_fetch_cnt);
+          self.metric.record_request();
+          self.metric.record_auto_id(auto_id_fetch_cnt);
           self.auto_id_fetch_cnt = self.auto_id_fetch_cnt.saturating_add(auto_id_fetch_cnt);
           if let Some(copy) = copy_out {
             self.out_copy = Some(copy);
@@ -2363,7 +2627,11 @@ impl EmbedSqlSession {
                 let start = self.out_flat_buf.len();
                 encode_row_cell_into(&mut self.out_flat_buf, val, ty, fmt);
                 let len = self.out_flat_buf.len() - start;
-                self.out_flat_span_li.push((start as u32, len as u32));
+                let start = u32::try_from(start)
+                  .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
+                let len = u32::try_from(len)
+                  .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
+                self.out_flat_span_li.push((start, len));
               }
               self.out_flat_row_cnt += 1;
             }
@@ -2421,6 +2689,7 @@ impl EmbedSqlSession {
     self.out_suspended = false;
     self.out_tag.clear();
     self.out_copy = None;
+    self.out_copy_in = None;
   }
 
   async fn abort_statement(&mut self) -> PgResult<()> {
@@ -2490,7 +2759,8 @@ impl EmbedSqlSession {
     let mut cfg = SqlTxnCfg::new()
       .with_budget(budget)
       .with_lock_wait_ms(self.effective_timeout().lock_ms)
-      .with_isolation(isolation);
+      .with_isolation(isolation)
+      .with_rc_check_ts(self.engine.enable_rc_check_ts);
     if let Some(ts) = snapshot_ts {
       cfg = cfg.with_snapshot_ts(ts);
     }
@@ -2888,8 +3158,8 @@ impl SqlSessionSpi for EmbedSqlSession {
     abort: &AbortToken,
   ) -> PgResult<Vec<ExecOutput<'s>>> {
     Box::pin(async move {
-      let metrics = Rc::clone(&self.metrics);
-      let _active = metrics.enter_active();
+      let metric = Rc::clone(&self.metric);
+      let _active = metric.enter_active();
       if abort.is_aborted() {
         let _ = pinned(|| self.abort_statement()).await;
         return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
@@ -3232,8 +3502,8 @@ impl SqlSessionSpi for EmbedSqlSession {
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
     Box::pin(async move {
-      let metrics = Rc::clone(&self.metrics);
-      let _active = metrics.enter_active();
+      let metric = Rc::clone(&self.metric);
+      let _active = metric.enter_active();
       if abort.is_aborted() {
         let _ = pinned(|| self.abort_statement()).await;
         return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
@@ -3540,22 +3810,7 @@ impl SqlSessionSpi for EmbedSqlSession {
   }
 
   async fn set_guc(&mut self, key: &str, val: &str) -> PgResult<()> {
-    let key = key.to_ascii_lowercase();
-    if is_timeout_guc(&key) {
-      self.set_timeout_guc(&key, util::parse_duration_ms(val)?)?;
-    }
-    if key == ON_CONFLICT_DEFER_AUTOID {
-      self.defer_autoid = parse_bool_text(val)?;
-    }
-    let has_plugin_guc =
-      key.contains('.') || self.engine.plugin_reg.borrow().get_guc(&key).is_some();
-    if has_plugin_guc {
-      let mut reg = self.engine.plugin_reg.borrow_mut();
-      reg.set_guc(&key, val);
-      self.engine.plugin_host.sync_guc_to_abi(&key, val, &mut reg);
-    }
-    self.guc.insert(key, val.to_owned());
-    Ok(())
+    self.apply_guc(key, val, false).await
   }
 
   fn get_guc(&self, key: &str) -> Option<Cow<'_, str>> {
@@ -4333,6 +4588,20 @@ fn extract_snapshot_name(rest: &str) -> Option<String> {
     out.push(ch);
   }
   None
+}
+
+/// Whether a statement mutates data or catalog state, so a read-only
+/// transaction must reject it with SQLSTATE 25006.
+fn statement_writes(text: &str) -> bool {
+  if starts_with_kw(text, "COPY") {
+    return contains_ci(text, "FROM");
+  }
+  [
+    "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP", "GRANT",
+    "REVOKE", "COMMENT", "VACUUM", "ANALYZE", "REINDEX", "CLUSTER", "CALL",
+  ]
+  .iter()
+  .any(|kw| starts_with_kw(text, kw))
 }
 
 fn isolation_of(text: &str) -> IsolationLevel {

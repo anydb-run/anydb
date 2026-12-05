@@ -99,7 +99,7 @@ impl SessionOpenSpi for TikvOpener {
   type Repl = PgReplService<EmbedReplBackend>;
 
   async fn open_session(&mut self, auth: &SessionIdentity) -> PgResult<Self::Session> {
-    self.engine.metrics.mark_busy();
+    self.engine.metric.mark_busy();
     Ok(EmbedSqlSession::new(Rc::clone(&self.engine), auth.clone()))
   }
 
@@ -226,7 +226,7 @@ pub(crate) fn topology_until_with_plugins(
             admin_addr,
             admin::AdminState::new(
               snapshot,
-              Rc::clone(&engine.metrics),
+              Rc::clone(&engine.metric),
               Rc::clone(&stat_li),
               Some(stat_rx),
               Some(usage_rollup),
@@ -248,7 +248,7 @@ pub(crate) fn topology_until_with_plugins(
             let sample = CoreStatReport::from_worker(
               idx,
               !report_stop.hit(),
-              &report_engine.metrics,
+              &report_engine.metric,
               &report_stat.borrow(),
             );
             let _ = stat_tx.try_send(sample);
@@ -262,7 +262,7 @@ pub(crate) fn topology_until_with_plugins(
               let final_sample = CoreStatReport::from_worker(
                 idx,
                 false,
-                &report_engine.metrics,
+                &report_engine.metric,
                 &report_stat.borrow(),
               );
               let _ = stat_tx.try_send(final_sample);
@@ -316,7 +316,7 @@ pub(crate) async fn serve_with_plugins(
   let engine = instance.engine_handle();
   let usage_rollup = instance.usage_rollup();
   seed_mock_password(&engine).await?;
-  let metrics = Rc::clone(&engine.metrics);
+  let metrics = Rc::clone(&engine.metric);
   let net_cfg = net_cfg(&cfg)?;
   let tls_cfg = tls_listener_cfg(&cfg)?;
   let worker_cnt = instance.worker_core_cnt().max(1);

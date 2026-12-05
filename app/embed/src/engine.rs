@@ -1,16 +1,12 @@
 //! Per-core engine wiring: catalog, auto-increment cache and executor state.
 
 use core::cell::{Cell, RefCell};
-use std::{
-  collections::BTreeMap,
-  rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, rc::Rc};
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TenantId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling,
+  ColId, DatabaseId, LeaseOwnerId, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId,
+  TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
@@ -44,7 +40,7 @@ use crate::{
   config::{AnyDbConfig, GrpcCompression},
   embed_meta::{EmbedMetaImage, embed_snapshot_key},
   error::{Error, Result},
-  metrics::RuntimeMetrics,
+  metric::RuntimeMetric,
   plugin_host::EmbedPluginHost,
   repl::EmbedReplBackend,
   sql::EmbedTable,
@@ -1052,6 +1048,12 @@ pub struct CreateTableSpec {
   pub constraint_li: Vec<ConstraintMeta>,
   /// Secondary indexes.
   pub index_li: Vec<IndexMeta>,
+  /// Owning role written into the catalog row.
+  pub owner: RoleId,
+  /// Whether this is a session-private temporary table.
+  pub temporary: bool,
+  /// Whether the table is unlogged.
+  pub unlogged: bool,
 }
 
 /// One core's engine handles.
@@ -1087,6 +1089,8 @@ pub struct EngineCtx {
   pub default_tenant_timeout: TimeoutCeiling,
   /// Allocate a conflict identity only after the arbiter probe.
   pub on_conflict_defer_autoid: bool,
+  /// Whether READ COMMITTED checks the commit timestamp of each read.
+  pub enable_rc_check_ts: bool,
   /// Per-core region routing cache.
   pub region_cache: LocalRegionCache,
   /// Micro-batched timestamp source bound to the live PD client.
@@ -1094,7 +1098,7 @@ pub struct EngineCtx {
   /// Table stores opened by DDL and DML of this core.
   pub table_store: RefCell<HashMap<TableId, TableStore>>,
   /// Worker counters exposed by `/metrics`.
-  pub metrics: Rc<RuntimeMetrics>,
+  pub metric: Rc<RuntimeMetric>,
   /// Usage slices forwarded to the Infra core.
   pub usage_tx: RefCell<Option<MAsyncTx<mpmc::Ring<UsageFlushMsg>>>>,
   /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
@@ -1186,10 +1190,11 @@ impl EngineCtx {
       keyspace,
       default_tenant_timeout: cfg.default_tenant_timeout,
       on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      enable_rc_check_ts: cfg.enable_rc_check_ts,
       region_cache: LocalRegionCache::new(1024),
       tso,
       table_store: RefCell::new(HashMap::default()),
-      metrics: Rc::new(RuntimeMetrics::new()),
+      metric: Rc::new(RuntimeMetric::new()),
       usage_tx: RefCell::new(None),
       inv_tx: RefCell::new(None),
       catalog_epoch: Cell::new(1),
@@ -1272,7 +1277,7 @@ impl EngineCtx {
     let tso = TsoBatcher::new(EmbedTso::Pd(Rc::clone(&pd)));
     let (plugin_reg, plugin_host) = init_plugins();
     let ctx = Self {
-      node_id: u32::try_from(first_store.id).unwrap_or(u32::MAX),
+      node_id: cfg.node_id.unwrap_or_else(unique_node_id),
       catalog,
       auto_id,
       exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
@@ -1284,10 +1289,11 @@ impl EngineCtx {
       keyspace,
       default_tenant_timeout: cfg.default_tenant_timeout,
       on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      enable_rc_check_ts: cfg.enable_rc_check_ts,
       region_cache: LocalRegionCache::new(1024),
       tso,
       table_store: RefCell::new(HashMap::default()),
-      metrics: Rc::new(RuntimeMetrics::new()),
+      metric: Rc::new(RuntimeMetric::new()),
       usage_tx: RefCell::new(None),
       inv_tx: RefCell::new(None),
       catalog_epoch: Cell::new(1),
@@ -1319,7 +1325,9 @@ impl EngineCtx {
   pub fn clone_mock(&self, cfg: &AnyDbConfig) -> Result<Self> {
     let (plugin_reg, plugin_host) = init_plugins();
     Ok(Self {
-      node_id: self.node_id,
+      // Each cloned context models an independent compute node sharing the
+      // same storage cluster, so it must carry its own node identity.
+      node_id: unique_node_id(),
       catalog: Rc::new(Catalog::new(mock_backend(&self.cluster, &self.keyspace))?),
       auto_id: Rc::new(AutoIdCache::TiKv(
         BoundedAutoIdCache::new(
@@ -1337,10 +1345,11 @@ impl EngineCtx {
       keyspace: self.keyspace.clone(),
       default_tenant_timeout: cfg.default_tenant_timeout,
       on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      enable_rc_check_ts: cfg.enable_rc_check_ts,
       region_cache: LocalRegionCache::new(1024),
       tso: TsoBatcher::new(EmbedTso::Mock(self.cluster.clone())),
       table_store: RefCell::new(HashMap::default()),
-      metrics: Rc::clone(&self.metrics),
+      metric: Rc::clone(&self.metric),
       usage_tx: RefCell::new(None),
       inv_tx: RefCell::new(None),
       catalog_epoch: Cell::new(self.catalog_epoch.get()),
@@ -1442,10 +1451,12 @@ impl EngineCtx {
   pub fn apply_invalidation(&self, msg: CatalogInvalidation) -> u64 {
     if msg.table_id == 0 {
       self.catalog.cache().clear();
-      self.dir_dirty.set(true);
     } else {
       self.catalog.cache().remove(msg.table_key());
     }
+    // The embedded directory snapshot carries table/view/sequence metadata, so
+    // any remote DDL — not only a full-catalog event — requires a reload.
+    self.dir_dirty.set(true);
     let next = self
       .catalog_epoch
       .get()
@@ -1514,6 +1525,11 @@ impl EngineCtx {
     }
     self.table_store.borrow_mut().clear();
     self.dir_dirty.set(false);
+    // Sessions cache the catalog snapshot by epoch, so a reload must advance
+    // it or the next statement keeps resolving against the pre-DDL directory.
+    self
+      .catalog_epoch
+      .set(self.catalog_epoch.get().saturating_add(1));
     Ok(true)
   }
 
@@ -1940,6 +1956,9 @@ impl EngineCtx {
       column_li,
       constraint_li,
       index_li,
+      owner,
+      temporary,
+      unlogged,
     } = spec;
     let seq = self.next_table_seq.get();
     self.next_table_seq.set(seq.saturating_add(1));
@@ -1958,8 +1977,8 @@ impl EngineCtx {
       pg_oid: seed_oid(&name),
       phys_table_id,
       scope_id: None,
-      temporary: false,
-      unlogged: false,
+      temporary,
+      unlogged,
       replica_identity: ReplicaIdentity::Default,
       relallfrozen: 0,
       table_version: 1,
@@ -1969,7 +1988,7 @@ impl EngineCtx {
       tier_policy: TierPolicy::HOT_ONLY,
       rls: false,
       force_rls: false,
-      owner: RoleId::new(1),
+      owner,
     };
     self.catalog.register_table(&meta, 1).await?;
     Ok(meta)
@@ -2268,14 +2287,22 @@ fn mock_backend(cluster: &MockCluster, keyspace: &KeyspaceCodec) -> KvBackend {
   KvBackend::Mock(MockTiKvClient::new(cluster.clone(), keyspace.clone()))
 }
 
+/// Derives a non-zero compute-node identifier from per-process startup entropy.
+///
+/// Every compute node must be distinguishable in usage rows, node leases and
+/// cancellation signals; taking the first TiKV store id made every node share
+/// one identity.
+fn unique_node_id() -> u32 {
+  let raw = LeaseOwnerId::generate().get();
+  let mut bytes = [0_u8; 4];
+  bytes.copy_from_slice(&raw[..4]);
+  u32::from_le_bytes(bytes).max(1)
+}
+
 /// Initial row handle seed for real-cluster contexts.
 fn initial_row_id() -> i64 {
-  SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(1, |span| {
-      let us = i64::try_from(span.as_micros()).unwrap_or(1);
-      ((us & 0x0000_7fff_ffff_ffff) << 12).max(1)
-    })
+  let us = anydb_base::now_us().max(1);
+  ((us & 0x0000_7fff_ffff_ffff) << 12).max(1)
 }
 
 /// Resolves the configured keyspace against the mock cluster.

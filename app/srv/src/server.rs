@@ -11,8 +11,8 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb::plugin::builtin_plugin_set;
 use anydb_net::Shutdown;
+use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::PluginSet;
 use hio::{
   chan::{MAsyncRx, mpmc},

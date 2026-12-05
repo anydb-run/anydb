@@ -31,7 +31,6 @@ pg = [
   "dep:anydb_fts",
   "dep:anydb_partition",
   "dep:anydb_pg_err",
-  "dep:anydb_pg_net",
   "dep:anydb_pg_proto",
   "dep:anydb_pg_repl",
   "dep:anydb_pg_binder",
@@ -66,14 +65,9 @@ hstore = ["anydb_plugin/hstore"]
 # `hio_time` has no standalone crate: the facade exposes the clock and timers
 # as `hio::time`.
 hio = { workspace = true, default-features = false, features = [
-  "tcp",
-  "uds",
-  "tls",
   "chan",
   "sync",
-  "mesh",
-  "signal",
-  "fs"
+  "mesh"
 ] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
@@ -107,7 +101,6 @@ anydb_pg_binder = { workspace = true, optional = true }
 anydb_pg_server = { workspace = true, optional = true }
 anydb_sql_dialect = { workspace = true, optional = true }
 anydb_sql_ir = { workspace = true, optional = true }
-anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }
 anydb_pg_repl = { workspace = true, optional = true }
 anydb_plan = { workspace = true, optional = true }
@@ -202,4 +195,54 @@ required-features = ["pg"]
 [[test]]
 name = "pgadmin_compat_test"
 path = "tests/pgadmin_compat_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "compile_ops"
+path = "tests/compile_ops.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "copy_in"
+path = "tests/copy_in.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "engine_module_test"
+path = "tests/engine_module_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "issue06_sql_udf_jsonb_advisory_test"
+path = "tests/issue06_sql_udf_jsonb_advisory_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "schema_enum_test"
+path = "tests/schema_enum_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "unique_key_type_test"
+path = "tests/unique_key_type_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "app_compat_test"
+path = "tests/app_compat_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "issue07f_river"
+path = "tests/issue07f_river.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "multi_node_test"
+path = "tests/multi_node_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "session_guc_test"
+path = "tests/session_guc_test.rs"
 required-features = ["pg"]

@@ -3,7 +3,7 @@
 use core::{cell::RefCell, fmt::Write as _, net::SocketAddr, str::from_utf8, time::Duration};
 use std::{collections::BTreeMap, rc::Rc};
 
-use anydb::RuntimeMetrics;
+use anydb::RuntimeMetric;
 use anydb_net::{CoreStat as ServerStat, ListenerCfg, NetConn, NetListener, Shutdown};
 use anydb_usage::{UsageFilter, UsageRollup};
 use hio::{
@@ -74,7 +74,7 @@ impl CoreStatReport {
   pub fn from_worker(
     core_idx: usize,
     ready: bool,
-    metrics: &RuntimeMetrics,
+    metrics: &RuntimeMetric,
     stat_li: &[ServerStat],
   ) -> Self {
     let (active_conn, idle_conn) = if stat_li.is_empty() {
@@ -146,7 +146,7 @@ pub struct MetricsSnapshot {
 
 impl MetricsSnapshot {
   /// Folds live worker counters into this snapshot.
-  pub fn apply_runtime(&mut self, metrics: &RuntimeMetrics) {
+  pub fn apply_runtime(&mut self, metrics: &RuntimeMetric) {
     self.active_conn = metrics.active_conn();
     self.idle_conn = metrics.idle_conn();
     self.billing_request_cnt = metrics.request_cnt();
@@ -164,7 +164,7 @@ impl MetricsSnapshot {
 
   /// Replaces the connection gauges with live per-core server counters.
   ///
-  /// The statement-level counters of [`RuntimeMetrics`] count executions, while
+  /// The statement-level counters of [`RuntimeMetric`] count executions, while
   /// these are the number of sessions that currently exist on the core.
   pub fn apply_stat(&mut self, stat_li: &[ServerStat]) {
     if stat_li.is_empty() {
@@ -398,7 +398,7 @@ fn split_target(target: &str) -> (&str, &str) {
 pub async fn serve(
   addr: SocketAddr,
   snapshot: Rc<RefCell<MetricsSnapshot>>,
-  metrics: Rc<RuntimeMetrics>,
+  metrics: Rc<RuntimeMetric>,
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
   stop: Shutdown,
 ) -> Result<()> {
@@ -418,7 +418,7 @@ pub async fn serve(
 pub async fn serve_with_usage(
   addr: SocketAddr,
   snapshot: Rc<RefCell<MetricsSnapshot>>,
-  metrics: Rc<RuntimeMetrics>,
+  metrics: Rc<RuntimeMetric>,
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
   usage: Rc<RefCell<UsageRollup>>,
   stop: Shutdown,
@@ -439,7 +439,7 @@ pub async fn serve_with_usage(
 pub async fn serve_with_report(
   addr: SocketAddr,
   snapshot: Rc<RefCell<MetricsSnapshot>>,
-  metrics: Rc<RuntimeMetrics>,
+  metrics: Rc<RuntimeMetric>,
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
   report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
   stop: Shutdown,
@@ -455,7 +455,7 @@ pub async fn serve_with_report(
 /// Shared state of one admin listener task set.
 pub struct AdminState {
   snapshot: Rc<RefCell<MetricsSnapshot>>,
-  metrics: Rc<RuntimeMetrics>,
+  metrics: Rc<RuntimeMetric>,
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
   report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
   report_map: Rc<RefCell<BTreeMap<usize, CoreStatReport>>>,
@@ -467,7 +467,7 @@ impl AdminState {
   #[must_use]
   pub fn new(
     snapshot: Rc<RefCell<MetricsSnapshot>>,
-    metrics: Rc<RuntimeMetrics>,
+    metrics: Rc<RuntimeMetric>,
     stat_li: Rc<RefCell<Vec<ServerStat>>>,
     report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
     usage: Option<Rc<RefCell<UsageRollup>>>,

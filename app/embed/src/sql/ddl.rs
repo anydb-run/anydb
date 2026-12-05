@@ -3,11 +3,12 @@
 use std::{rc::Rc, str::from_utf8};
 
 use anydb_base::{
-  ColId, IndexId, KeyBound, OwnedDatum, RoleScope, SchemaId, SqlType, TimeoutBudget, TimeoutKind,
+  ColId, DatabaseId, IndexId, KeyBound, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId,
+  TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
-  IndexKeyAttr, IndexMeta, IndexState, TableMeta,
+  IndexKeyAttr, IndexMeta, IndexState, TableMeta, obj_key, oid_key,
 };
 use anydb_ddl::{GcTask, persist_gc_task};
 use anydb_engine_spi::SessionIdentity;
@@ -44,6 +45,7 @@ use anydb_plugin_spi::{InstallExtOpt, PluginRegistry};
 use anydb_plugin_spi::{InstalledExtension, PluginTypeDef};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_sysview::relation as sysview_relation;
+use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming};
 use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, hash64};
@@ -63,8 +65,8 @@ use crate::{
   repl_sub::spawn_subscription,
   sql::EmbedTable,
   tier2::{
-    GinDocAllocator, GinSpec, GinWriteCtx, SigArgTy, TriggerEvent, TriggerLevel, TriggerSpec,
-    TriggerTiming, build_trigger_spec, sql_routine_from_source_in,
+    GinDocAllocator, GinSpec, GinWriteCtx, SigArgTy, TriggerSpec, build_trigger_spec,
+    sql_routine_from_source_in,
   },
 };
 
@@ -1148,9 +1150,14 @@ async fn exec_create_table(
   let part_clause = parse_partition_by(raw_slice);
   let mut parsed = {
     let plugin_reg = engine.plugin_reg.borrow();
-    parse_table_def(arena, def, sql, &plugin_reg, |part_li| {
-      enum_oid_of(engine, auth, part_li, search_li)
-    })?
+    parse_table_def(
+      arena,
+      def,
+      sql,
+      (auth.tenant_id, auth.db_id, schema_id),
+      &plugin_reg,
+      |part_li| enum_oid_of(engine, auth, part_li, search_li),
+    )?
   };
   // `CREATE TABLE child (LIKE parent)` is parsed as an empty element list, so
   // materialize the parent columns and NOT NULL constraints here. Like
@@ -1228,7 +1235,7 @@ async fn exec_create_table(
       .find(|col| col.col_id == col_id)
       .map(|col| format!("{}_{}_seq", parsed.name, col.name.as_str()))
   });
-  let mut meta = engine
+  let meta = engine
     .create_table(
       auth.tenant_id,
       auth.db_id,
@@ -1238,16 +1245,11 @@ async fn exec_create_table(
         column_li: parsed.column_li,
         constraint_li: parsed.constraint_li,
         index_li: parsed.index_li,
+        owner: auth.role_id,
+        temporary: def.temporary,
+        unlogged: def.unlogged,
       },
     )
-    .await
-    .map_err(store_diag)?;
-  meta.owner = auth.role_id;
-  meta.temporary = def.temporary;
-  meta.unlogged = def.unlogged;
-  engine
-    .catalog
-    .register_table(&meta, meta.table_version)
     .await
     .map_err(store_diag)?;
   engine.dir.borrow_mut().insert_table(
@@ -1399,7 +1401,7 @@ async fn create_table_from_parent(
   name: &str,
   parent: &TableMeta,
 ) -> PgResult<TableMeta> {
-  let mut meta = engine
+  let meta = engine
     .create_table(
       auth.tenant_id,
       auth.db_id,
@@ -1409,11 +1411,13 @@ async fn create_table_from_parent(
         column_li: parent.column_li.clone(),
         constraint_li: parent.constraint_li.clone(),
         index_li: parent.index_li.clone(),
+        owner: auth.role_id,
+        temporary: false,
+        unlogged: false,
       },
     )
     .await
     .map_err(store_diag)?;
-  meta.owner = auth.role_id;
   engine.dir.borrow_mut().insert_table(
     auth.tenant_id,
     auth.db_id,
@@ -1652,8 +1656,19 @@ async fn exec_create_index(
         })?;
       include_col_li.push(col.col_id);
     }
-    let idx_id = IndexId::new(seed_id(&format!("idx.{table_name}"), &index_name));
-    let mut idx = IndexMeta::new(idx_id, &index_name, seed_oid(&index_name), key_col_li);
+    let idx_namespace = format!(
+      "idx.{}.{}.{}.{table_name}",
+      auth.tenant_id.get(),
+      auth.db_id.get(),
+      schema_id.get()
+    );
+    let idx_id = IndexId::new(seed_id(&idx_namespace, &index_name));
+    let mut idx = IndexMeta::new(
+      idx_id,
+      &index_name,
+      seed_oid(&format!("{idx_namespace}.{index_name}")),
+      key_col_li,
+    );
     idx.key_attr_li = key_attr_li;
     idx.include_col_li = include_col_li;
     idx.unique = def.unique;
@@ -1679,12 +1694,12 @@ async fn exec_create_index(
   // Backfill existing rows (including leaf partitions) using active or ephemeral txn.
   let target_meta_li: Vec<TableMeta> = if !is_only_part && engine.tier2.is_partitioned(&table_name)
   {
-    let mut stack = engine.tier2.partition_children(&table_name);
+    let mut stack = engine.tier2.partition_child_li(&table_name);
     let dir = engine.dir.borrow();
     let mut out_li = Vec::new();
     while let Some(route) = stack.pop() {
       if engine.tier2.is_partitioned(&route.child_name) {
-        stack.extend(engine.tier2.partition_children(&route.child_name));
+        stack.extend(engine.tier2.partition_child_li(&route.child_name));
         continue;
       }
       if let Some(child_embed) = dir.table(auth.tenant_id, auth.db_id, &route.child_name) {
@@ -1968,11 +1983,11 @@ async fn exec_create_index(
       }
     }
     if !is_only_part && engine.tier2.is_partitioned(&table_name) {
-      let mut stack = engine.tier2.partition_children(&table_name);
+      let mut stack = engine.tier2.partition_child_li(&table_name);
       let mut dir = engine.dir.borrow_mut();
       while let Some(route) = stack.pop() {
         if engine.tier2.is_partitioned(&route.child_name) {
-          stack.extend(engine.tier2.partition_children(&route.child_name));
+          stack.extend(engine.tier2.partition_child_li(&route.child_name));
         }
         if let Some(child_embed) = dir.table_mut(auth.tenant_id, auth.db_id, &route.child_name) {
           let remapped = remap_index_for_child(&table_meta, &child_embed.meta, &new_index);
@@ -2100,6 +2115,9 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
           column_li: col_meta_li,
           constraint_li: Vec::new(),
           index_li: Vec::new(),
+          owner: auth.role_id,
+          temporary: false,
+          unlogged: false,
         },
       )
       .await
@@ -2752,6 +2770,7 @@ fn exec_alter_table(
       AlterActionKind::Generic if lower.starts_with("attach partition") => {
         if let Some((child_name, bound_raw)) = parse_attach_partition(text) {
           let parent_meta = embed.meta.clone();
+          let parent_version = embed.meta.table_version.saturating_add(1);
           drop(dir);
           let child_meta = {
             let mut dir_mut = engine.dir.borrow_mut();
@@ -2811,6 +2830,14 @@ fn exec_alter_table(
               bound,
             )
             .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+          if let Some(parent) =
+            engine
+              .dir
+              .borrow_mut()
+              .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+          {
+            parent.meta.table_version = parent_version;
+          }
           return Ok(());
         }
       }
@@ -3505,7 +3532,7 @@ async fn exec_truncate(
       })?;
     if engine.tier2.is_partitioned(&tname) {
       let dir = engine.dir.borrow();
-      for route in engine.tier2.partition_children(&tname) {
+      for route in engine.tier2.partition_child_li(&tname) {
         if let Some(child) = dir.table(auth.tenant_id, auth.db_id, &route.child_name) {
           target_meta_li.push(child.meta.clone());
         }
@@ -3728,12 +3755,14 @@ fn parse_table_def<F>(
   arena: &AstArena<'_>,
   def: &TableDef,
   sql: &str,
+  scope: (TenantId, DatabaseId, SchemaId),
   plugin_reg: &PluginRegistry,
   enum_oid: F,
 ) -> PgResult<ParsedTable>
 where
   F: Fn(&[&str]) -> Option<u32>,
 {
+  let (tenant_id, db_id, schema_id) = scope;
   let table_name = node_list_name(arena, def.name)?;
   let mut column_li: Vec<ColumnMeta> = Vec::new();
   let mut constraint_li: Vec<ConstraintMeta> = Vec::new();
@@ -4016,7 +4045,12 @@ where
       .collect::<Vec<_>>()
       .join("_");
     let index_name = explicit_name.unwrap_or_else(|| format!("{table_name}_u{suffix}"));
-    let namespace = format!("{table_name}.uidx");
+    let namespace = format!(
+      "idx.{}.{}.{}.{table_name}.uidx",
+      tenant_id.get(),
+      db_id.get(),
+      schema_id.get()
+    );
     constraint_li.push(ConstraintMeta {
       name: LocalHipStr::from(index_name.as_str()),
       pg_oid: 0,
@@ -4027,7 +4061,7 @@ where
       expr_raw: None,
     });
     let mut index = IndexMeta::new(
-      IndexId::new(u64::from(seed_oid(&format!("{namespace}.{suffix}")))),
+      IndexId::new(seed_id(&namespace, &suffix)),
       index_name.as_str(),
       seed_oid(&format!("{namespace}.{suffix}")),
       key_li,
@@ -4300,6 +4334,16 @@ async fn drop_one_table_in(
 
 #[inline(never)]
 async fn drop_table_storage(engine: &EngineCtx, auth: &SessionIdentity, embed: EmbedTable) -> bool {
+  // Remove the point-lookup rows too, otherwise `SYS_META_OBJ` keeps
+  // resolving a relation the directory no longer contains.
+  let obj = obj_key(
+    auth.tenant_id.get(),
+    auth.db_id.get(),
+    embed.meta.schema_id.get(),
+    embed.meta.table_id.get(),
+  );
+  let oid = oid_key(auth.tenant_id.get(), auth.db_id.get(), embed.meta.pg_oid);
+  let _ = engine.catalog.delete_raw_li(&[obj, oid]).await;
   engine.tier2.drop_table_gin(embed.meta.table_id.get());
   engine.tier2.drop_table_hnsw(embed.meta.table_id.get());
   engine.tier2.drop_policy(embed.meta.table_id.get(), None);

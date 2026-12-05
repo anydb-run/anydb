@@ -10,14 +10,14 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(feature = "pg_abi")]
-use anydb::plugin::pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
-use anydb::{
-  AnyDbConfig, AnyDbInstance, PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginManifest,
-  PluginOpDef, QueryOutcome,
-};
+use anydb::{AnyDbConfig, AnyDbInstance, QueryOutcome};
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_pg_proto::PgResult;
+#[cfg(feature = "pg_abi")]
+use anydb_plugin::pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
+use anydb_plugin_spi::{
+  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginManifest, PluginOpDef,
+};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

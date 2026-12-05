@@ -12,8 +12,10 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, EngineKind, TableId, TenantId, TimeoutBudget, Tso, strinc};
-use anydb_catalog::{Catalog, MetaStream, TableMeta, parse_obj_key, repl_slot_prefix};
+use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, TimeoutBudget, Tso, strinc};
+use anydb_catalog::{
+  Catalog, MetaStream, TableMeta, is_cas_conflict, parse_obj_key, repl_slot_prefix,
+};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
@@ -257,8 +259,14 @@ impl ReplBackend for EmbedReplBackend {
       return Ok(false);
     }
     txn.put(key, new).map_err(backend)?;
-    txn.commit().await.map_err(backend)?;
-    Ok(true)
+    match txn.commit().await {
+      Ok(_) => Ok(true),
+      // A concurrent writer won the CAS: report the lost race instead of a
+      // backend error so the slot lease can be retried elsewhere.
+      Err(anydb_store::Error::Kv(err)) if is_cas_conflict(&err) => Ok(false),
+      Err(anydb_store::Error::Serialization(_)) => Ok(false),
+      Err(err) => Err(backend(err)),
+    }
   }
 
   async fn delete(&self, key: &[u8]) -> Result<()> {
@@ -394,14 +402,11 @@ impl ReplBackend for EmbedReplBackend {
       return Ok(String::from("public"));
     };
     let dir = dir.borrow();
-    let found = dir
-      .table_li(self.tenant(), self.database())
-      .any(|(_, table)| table.meta.schema_id.get() == schema_id);
-    Ok(if found {
-      String::from("public")
-    } else {
-      String::new()
-    })
+    Ok(
+      dir
+        .schema_by_id(self.tenant(), self.database(), SchemaId::new(schema_id))
+        .map_or_else(String::new, |schema| schema.name.as_str().to_owned()),
+    )
   }
 
   async fn update_service_safe_point(
