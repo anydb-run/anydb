@@ -38,7 +38,7 @@ pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>, depth: usize) -> Re
 }
 
 fn encode_container(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
-  if depth > MAX_JSON_DEPTH {
+  if depth >= MAX_JSON_DEPTH {
     return Err(Error::LimitExceeded("jsonb nesting exceeds 64 levels"));
   }
   if let Some(arr) = value.as_array() {
@@ -296,7 +296,7 @@ fn write_array_payload(
   out: &mut Vec<u8>,
   depth: usize,
 ) -> Result<u32, Error> {
-  if depth > MAX_JSON_DEPTH {
+  if depth >= MAX_JSON_DEPTH {
     return Err(Error::LimitExceeded("jsonb nesting exceeds 64 levels"));
   }
   if dim_li.is_empty() {

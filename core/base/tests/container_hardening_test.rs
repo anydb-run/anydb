@@ -4,10 +4,41 @@ use std::str::FromStr;
 
 use anydb_base::{
   Datum, JsonbDoc, JsonbRef, SqlArray, SqlArrayBuilder, SqlArrayRef, SqlDecimal, SqlType,
+  jsonb_strip_nulls,
 };
 
 /// Leading byte of an indexed binary JSONB document.
 const JSONB_BIN_MAGIC: u8 = 0x01;
+
+/// Binary header of a one-element array container.
+const ARRAY_ONE_HEADER: u32 = (1_u32 << 30) | 1;
+
+/// `JEntry` tag of a nested container.
+const CONTAINER_TAG: u32 = 6_u32 << 29;
+
+/// Builds `layer` nested JSON arrays around the `leaf` text.
+fn nested_json_text(layer: usize, leaf: &str) -> String {
+  let mut text = String::with_capacity(layer * 2 + leaf.len());
+  text.push_str(&"[".repeat(layer));
+  text.push_str(leaf);
+  text.push_str(&"]".repeat(layer));
+  text
+}
+
+/// Builds `layer` nested single-element array containers around a null scalar.
+fn nested_jsonb_container(layer: usize) -> Vec<u8> {
+  let mut container = Vec::new();
+  container.extend_from_slice(&ARRAY_ONE_HEADER.to_le_bytes());
+  container.extend_from_slice(&0_u32.to_le_bytes());
+  for _ in 1..layer {
+    let mut wrapped = Vec::with_capacity(container.len() + 8);
+    wrapped.extend_from_slice(&ARRAY_ONE_HEADER.to_le_bytes());
+    wrapped.extend_from_slice(&(CONTAINER_TAG | container.len() as u32).to_le_bytes());
+    wrapped.extend_from_slice(&container);
+    container = wrapped;
+  }
+  container
+}
 
 fn jsonb_doc(container: &[u8]) -> Vec<u8> {
   let mut raw = vec![JSONB_BIN_MAGIC];
@@ -256,4 +287,35 @@ fn zero_with_huge_exponent_orders_between_negative_and_positive() {
   let neg_one = JsonbDoc::from_json_str("-1e999999999999999999999").unwrap();
   assert!(zero < one);
   assert!(zero > neg_one);
+}
+
+#[test]
+fn jsonb_nesting_at_limit_round_trip() {
+  let deep_one = JsonbDoc::from_json_str(&nested_json_text(64, "1")).unwrap();
+  let deep_two = JsonbDoc::from_json_str(&nested_json_text(64, "2")).unwrap();
+
+  assert!(JsonbRef::from_bytes(deep_one.as_bytes()).is_some());
+  assert_eq!(jsonb_strip_nulls(deep_one.as_bytes()).unwrap(), deep_one);
+
+  assert_ne!(deep_one, deep_two);
+  assert!(deep_one < deep_two);
+  let reader = deep_one.as_ref();
+  assert!(reader.contains(deep_one.as_ref()));
+  assert!(!reader.contains(deep_two.as_ref()));
+}
+
+#[test]
+fn jsonb_nesting_over_limit_is_rejected() {
+  // Encoding and null stripping both refuse the 65th container level.
+  assert!(JsonbDoc::from_json_str(&nested_json_text(65, "1")).is_err());
+  assert!(jsonb_strip_nulls(nested_json_text(65, "1").as_bytes()).is_err());
+
+  // Binary validation accepts 64 containers and rejects the 65th.
+  let mut at_limit = vec![JSONB_BIN_MAGIC];
+  at_limit.extend_from_slice(&nested_jsonb_container(64));
+  assert!(JsonbRef::from_bytes(&at_limit).is_some());
+
+  let mut over_limit = vec![JSONB_BIN_MAGIC];
+  over_limit.extend_from_slice(&nested_jsonb_container(65));
+  assert!(JsonbRef::from_bytes(&over_limit).is_none());
 }
