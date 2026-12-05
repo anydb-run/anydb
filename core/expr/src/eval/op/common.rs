@@ -250,12 +250,6 @@ pub(crate) fn as_f64(datum: Datum<'_>) -> Result<f64> {
   })
 }
 
-/// Seconds in one day.
-pub(crate) const SEC_PER_DAY: i64 = 86_400;
-
-/// Microseconds in one day.
-pub(crate) const MICRO_PER_DAY: i64 = 86_400_000_000;
-
 /// Casts a numeric or text datum to `f64`.
 pub(crate) fn cast_to_f64(datum: Datum<'_>) -> Result<f64> {
   match datum {

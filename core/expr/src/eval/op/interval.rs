@@ -1,9 +1,8 @@
 //! One slice of the scalar operator kernel.
 
-use anydb_base::{Datum, SqlInterval};
+use anydb_base::{Datum, MICRO_PER_DAY, SqlInterval};
 use jiff::Timestamp;
 
-use super::*;
 use crate::error::{Error, Result};
 
 /// Difference between two timestamps as a day/microsecond interval.

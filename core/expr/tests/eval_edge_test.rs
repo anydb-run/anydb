@@ -156,10 +156,14 @@ fn negation_and_absolute_saturate_under_mariadb() -> Result<(), Error> {
 fn concat_builtin_follows_the_null_policy() -> Result<(), Error> {
   let node_li = [ExprNode::Null, ExprNode::Text("a"), call(FuncId::Concat, 2)];
   let arg_li = [ExprId(0), ExprId(1)];
+  // PostgreSQL and Oracle skip a NULL argument.
   let postgres = eval(&node_li, &arg_li, ExprId(2), &[], EvalPolicy::PG)?;
-  assert!(postgres.is_null());
+  assert_eq!(text(&postgres), "a");
   let oracle = eval(&node_li, &arg_li, ExprId(2), &[], EvalPolicy::ORACLE)?;
   assert_eq!(text(&oracle), "a");
+  // MariaDB propagates it.
+  let mariadb = eval(&node_li, &arg_li, ExprId(2), &[], EvalPolicy::MARIADB)?;
+  assert!(mariadb.is_null());
   Ok(())
 }
 

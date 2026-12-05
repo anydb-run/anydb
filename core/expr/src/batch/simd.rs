@@ -1,6 +1,6 @@
 //! SIMD lanes for integer filters and projections.
 
-use anydb_base::{BatchChunk, ColumnChunk, Datum, SqlType};
+use anydb_base::{BatchChunk, ColumnChunk, Datum, OwnedDatum, SqlType};
 use fearless_simd::{Level, Simd, dispatch, i32x4, i64x2, prelude::*};
 
 use super::{WORD_BIT, set_bit, word_len};
@@ -59,7 +59,7 @@ pub(super) fn try_simd_project<'a>(
   batch: &BatchChunk,
   param_li: &[Datum<'a>],
   policy: EvalPolicy,
-) -> Option<Result<Vec<Option<i64>>>> {
+) -> Option<Result<Vec<OwnedDatum>>> {
   // Saturating dialects clamp on overflow, which the widening SIMD path would
   // instead report as an error; leave those batches to the scalar evaluator.
   if policy.overflow_saturate {
@@ -95,7 +95,7 @@ pub(super) fn try_simd_project<'a>(
 }
 
 /// Runs a SIMD projection at the best level available.
-fn run_simd_project(job: &ProjectJob<'_>) -> Result<Vec<Option<i64>>> {
+fn run_simd_project(job: &ProjectJob<'_>) -> Result<Vec<OwnedDatum>> {
   let mut out = Vec::with_capacity(job.row_len);
   let level = Level::new();
   dispatch!(level, simd => project_job(simd, job, &mut out))?;
@@ -103,7 +103,7 @@ fn run_simd_project(job: &ProjectJob<'_>) -> Result<Vec<Option<i64>>> {
 }
 
 /// SIMD projection body, generic over the backend.
-fn project_job<S: Simd>(simd: S, job: &ProjectJob<'_>, out: &mut Vec<Option<i64>>) -> Result<()> {
+fn project_job<S: Simd>(simd: S, job: &ProjectJob<'_>, out: &mut Vec<OwnedDatum>) -> Result<()> {
   let lane_len = i64x2::<S>::LEN;
   let mut row = 0;
   while row + lane_len <= job.row_len {
@@ -117,13 +117,8 @@ fn project_job<S: Simd>(simd: S, job: &ProjectJob<'_>, out: &mut Vec<Option<i64>
       BinaryOp::Sub => left_vector - right,
       _ => left_vector + right,
     };
-    let value_li = result.to_array();
-    for (lane, value) in value_li.iter().enumerate() {
-      out.push(if job.col.is_null(row + lane) {
-        None
-      } else {
-        Some(*value)
-      });
+    for (lane, value) in result.to_array().iter().enumerate() {
+      out.push(project_value(job.col, row + lane, *value)?);
     }
     row += lane_len;
   }
@@ -133,14 +128,19 @@ fn project_job<S: Simd>(simd: S, job: &ProjectJob<'_>, out: &mut Vec<Option<i64>
       BinaryOp::Sub => value - i64::from(job.constant),
       _ => value + i64::from(job.constant),
     };
-    out.push(if job.col.is_null(row) {
-      None
-    } else {
-      Some(result)
-    });
+    out.push(project_value(job.col, row, result)?);
     row += 1;
   }
   Ok(())
+}
+
+/// Narrows one projected `int4` result, preserving nulls.
+fn project_value(col: &ColumnChunk, row: usize, value: i64) -> Result<OwnedDatum> {
+  if col.is_null(row) {
+    return Ok(OwnedDatum::Null);
+  }
+  let value = i32::try_from(value).map_err(|_| Error::NumericOutOfRange("arithmetic"))?;
+  Ok(OwnedDatum::Int4(value))
 }
 
 /// Tries the SIMD path; `None` means the shape is unsupported.

@@ -6,7 +6,9 @@ use core::pin::Pin;
 use core::{cell::RefCell, future::Future, marker::PhantomData, mem::take};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
+use anydb_base::{
+  DatabaseId, EngineKind, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us,
+};
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::RpcUsage;
 use anydb_sql_dialect::{DialectDiag, DivByZeroMode, OverflowMode, PgDialect, SqlDialect};
@@ -128,6 +130,7 @@ pub const fn dialect_policy<D: SqlDialect>() -> EvalPolicy {
   EvalPolicy {
     empty_str_is_null: D::EMPTY_STR_IS_NULL,
     concat_null_propagates: D::CONCAT_NULL_PROPAGATES,
+    concat_fn_null_propagates: matches!(D::KIND, EngineKind::MariaDb),
     div_by_zero_null: matches!(D::DIV_BY_ZERO, DivByZeroMode::NullWarning),
     overflow_saturate: matches!(D::OVERFLOW_MODE, OverflowMode::SaturateWarning),
   }

@@ -435,3 +435,19 @@ fn float_division_by_zero_error() {
     Err(Error::DivisionByZero)
   ));
 }
+
+#[test]
+fn float_operand_promotes_numeric() -> Result<(), Error> {
+  let node_li = [
+    ExprNode::Text("1.5"),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Numeric,
+    },
+    ExprNode::Float8(2.0),
+    binary(BinaryOp::Add, ExprId(1), ExprId(2)),
+  ];
+  let value = eval(&node_li, &[], ExprId(3))?;
+  assert_eq!(value.as_datum(), Datum::Float8(3.5));
+  Ok(())
+}

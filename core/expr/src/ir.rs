@@ -400,7 +400,7 @@ impl<'a> ExprIr<'a> {
               Some((kind, truncate_signed(width, !value)))
             } else {
               let width = width_of(kind);
-              let value = !value & mask_of(width);
+              let value = (!(value as u128) & umask_of(width)) as i128;
               if fits_unsigned(kind, value) {
                 Some((kind, value))
               } else {
@@ -474,12 +474,12 @@ const fn is_unsigned_kind(kind: SqlType) -> bool {
   )
 }
 
-/// All-ones mask of `width` bits.
-const fn mask_of(width: u32) -> i128 {
+/// All-ones mask of `width` bits in the unsigned domain.
+const fn umask_of(width: u32) -> u128 {
   if width >= 128 {
-    i128::MAX
+    u128::MAX
   } else {
-    (1_i128 << width) - 1
+    (1_u128 << width) - 1
   }
 }
 
@@ -488,12 +488,12 @@ const fn truncate_signed(width: u32, value: i128) -> i128 {
   if width >= 128 {
     return value;
   }
-  let mask = mask_of(width);
-  let low = value & mask;
-  if low & (1_i128 << (width - 1)) != 0 {
-    low - (1_i128 << width)
+  let mask = umask_of(width);
+  let low = (value as u128) & mask;
+  if low & (1_u128 << (width - 1)) != 0 {
+    (low | !mask) as i128
   } else {
-    low
+    low as i128
   }
 }
 
@@ -519,7 +519,7 @@ const fn fits_unsigned(kind: SqlType, value: i128) -> bool {
   if width >= 128 {
     return true;
   }
-  value <= mask_of(width)
+  (value as u128) <= umask_of(width)
 }
 
 /// Widens one signed type to the wider of two operands.
@@ -594,9 +594,9 @@ const fn fold_binary_typed(
           left.checked_rem(right)
         }
       }
-      BinaryOp::BitAnd => Some((left & right) & mask_of(width_of(kind))),
-      BinaryOp::BitOr => Some((left | right) & mask_of(width_of(kind))),
-      BinaryOp::BitXor => Some((left ^ right) & mask_of(width_of(kind))),
+      BinaryOp::BitAnd => Some(((left as u128 & right as u128) & umask_of(width_of(kind))) as i128),
+      BinaryOp::BitOr => Some(((left as u128 | right as u128) & umask_of(width_of(kind))) as i128),
+      BinaryOp::BitXor => Some(((left as u128 ^ right as u128) & umask_of(width_of(kind))) as i128),
       BinaryOp::Shl | BinaryOp::Shr => return fold_shift(kind, op, left, right),
       _ => None,
     };
@@ -649,11 +649,11 @@ const fn fold_shift(
     };
     Some((kind, value))
   } else {
-    let mask = mask_of(width) as u128;
+    let mask = umask_of(width);
     let value = if matches!(op, BinaryOp::Shl) {
-      (((left as u128) << shift) & mask) as i128
+      ((left as u128) << shift & mask) as i128
     } else {
-      ((left as u128 & mask) >> shift) as i128
+      (((left as u128) & mask) >> shift) as i128
     };
     Some((kind, value))
   }

@@ -206,7 +206,11 @@ pub(crate) fn render_numeric_value(value: &SqlDecimal, fmt: &str) -> String {
     .map_or((plain.as_str(), ""), |(int, frac)| (int, frac));
   let int_norm = int_raw.trim_start_matches('0');
   let int_norm = if int_norm.is_empty() { "0" } else { int_norm };
-  if int_norm != "0" && int_norm.len() > pre_slot_cnt {
+  // `RN`/`rn` have no digit slot, so the pre-decimal width cannot bound them.
+  let has_digit_slot = token_li
+    .iter()
+    .any(|token| matches!(token, NumToken::Digit(_)));
+  if has_digit_slot && int_norm != "0" && int_norm.len() > pre_slot_cnt {
     return overflow_text(pre_slot_cnt, post_slot_cnt);
   }
   let mut frac = String::with_capacity(post_slot_cnt.max(frac_raw.len()));

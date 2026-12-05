@@ -171,8 +171,8 @@ fn mod_policy(
   let [left, right] = arg_li else {
     return (TiKvPushdownPolicy::LocalOnly, SqlType::AnyElement);
   };
-  // Division by zero and overflow follow the host dialect policy.
-  if eval_policy.div_by_zero_null || eval_policy.overflow_saturate {
+  // Overflow and division by zero follow the host dialect policy.
+  if eval_policy.overflow_saturate {
     return (TiKvPushdownPolicy::LocalOnly, SqlType::AnyElement);
   }
   let kind = merge_kind(left.kind, right.kind).unwrap_or(SqlType::AnyElement);
@@ -188,7 +188,9 @@ fn mod_policy(
     return (TiKvPushdownPolicy::LocalOnly, kind);
   }
   if kind == SqlType::Numeric {
-    return if left.numeric_safe() && right.numeric_safe() {
+    // TiKV turns a division-by-zero into a warning that yields NULL, so only
+    // a dialect with the same NULL semantics may push a `numeric` remainder.
+    return if eval_policy.div_by_zero_null && left.numeric_safe() && right.numeric_safe() {
       (
         base.merge(TiKvPushdownPolicy::GuardPushable(
           PushdownGuard::SAFE_NUMERIC,
@@ -198,6 +200,9 @@ fn mod_policy(
     } else {
       (TiKvPushdownPolicy::LocalOnly, kind)
     };
+  }
+  if eval_policy.div_by_zero_null {
+    return (TiKvPushdownPolicy::LocalOnly, kind);
   }
   if is_integer(left.kind) && is_integer(right.kind) && same_integer_sign(left.kind, right.kind) {
     return (

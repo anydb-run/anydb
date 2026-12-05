@@ -1,5 +1,6 @@
 //! Pushdown analysis helpers shared by the splitter.
 
+use anydb_base::EngineKind;
 use anydb_expr::FuncId;
 
 use super::*;
@@ -9,6 +10,7 @@ pub(crate) const fn dialect_eval_policy<D: SqlDialect>() -> EvalPolicy {
   EvalPolicy {
     empty_str_is_null: D::EMPTY_STR_IS_NULL,
     concat_null_propagates: D::CONCAT_NULL_PROPAGATES,
+    concat_fn_null_propagates: matches!(D::KIND, EngineKind::MariaDb),
     div_by_zero_null: matches!(D::DIV_BY_ZERO, DivByZeroMode::NullWarning),
     overflow_saturate: matches!(D::OVERFLOW_MODE, OverflowMode::SaturateWarning),
   }

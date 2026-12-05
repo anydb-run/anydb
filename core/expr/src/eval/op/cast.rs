@@ -209,7 +209,7 @@ fn cast_to_bit<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Resul
           to: to.name(),
         });
       }
-      Ok(Datum::Text(ctx.alloc_text(text)))
+      Ok(Datum::Text(text))
     }
     other => {
       let Datum::Int8(number) = cast_to_integer(other, SqlType::Int8)? else {

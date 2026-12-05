@@ -11,8 +11,8 @@ use anydb_base::SqlType;
 use super::{
   CollationHint, ColumnHint, PushdownGuard, SchemaHint, TiKvPushdownPolicy,
   kind::{
-    column_supported, is_float, is_integer, is_text, is_unsigned_integer, merge_collation,
-    merge_kind, merge_prec, scalar_supported,
+    COMPARE_TEXT, column_supported, comparison_class, integer_fits_f64, is_float, is_integer,
+    is_text, is_unsigned_integer, merge_collation, merge_kind, merge_prec, scalar_supported,
   },
 };
 use crate::{
@@ -215,7 +215,10 @@ fn case_info(
   let mut numeric_seen = false;
   for pair in arg_li.as_chunks::<2>().0 {
     let then = child_info(memo, pair[1]);
-    kind = merge_kind(kind, then.kind);
+    let Some(merged) = merge_branch_kind(kind, then.kind) else {
+      return NodeInfo::LOCAL;
+    };
+    kind = merged;
     collation = merge_collation(collation, then.collation);
     numeric_prec = merge_prec(
       numeric_prec,
@@ -226,7 +229,10 @@ fn case_info(
   }
   let fallback = child_info(memo, default);
   policy = policy.merge(fallback.policy);
-  kind = merge_kind(kind, fallback.kind);
+  let Some(merged) = merge_branch_kind(kind, fallback.kind) else {
+    return NodeInfo::LOCAL;
+  };
+  kind = merged;
   collation = merge_collation(collation, fallback.collation);
   numeric_prec = merge_prec(
     numeric_prec,
@@ -265,7 +271,10 @@ fn coalesce_info(
   for id in arg_li {
     let child = child_info(memo, *id);
     policy = policy.merge(child.policy);
-    kind = merge_kind(kind, child.kind);
+    let Some(merged) = merge_branch_kind(kind, child.kind) else {
+      return NodeInfo::LOCAL;
+    };
+    kind = merged;
     collation = merge_collation(collation, child.collation);
     numeric_prec = merge_prec(
       numeric_prec,
@@ -281,6 +290,37 @@ fn coalesce_info(
     collation,
     numeric_prec,
     tail_escape: true,
+  }
+}
+
+/// Merges one `CASE`/`COALESCE` branch type.
+///
+/// TiKV compares and returns every branch through one signature, so all
+/// non-`NULL` branches must share a comparison class. A mixed integer/float
+/// branch is exact only when the integer side is representable in `f64`.
+fn merge_branch_kind(acc: Option<SqlType>, next: Option<SqlType>) -> Option<Option<SqlType>> {
+  match (acc, next) {
+    (None, next) => Some(next),
+    (acc, None) => Some(acc),
+    (Some(left), Some(right)) if left == right => Some(Some(left)),
+    (Some(left), Some(right)) => {
+      let left_class = comparison_class(Some(left))?;
+      let right_class = comparison_class(Some(right))?;
+      if left_class == right_class {
+        return if left_class == COMPARE_TEXT {
+          Some(Some(SqlType::Text))
+        } else {
+          merge_kind(Some(left), Some(right)).map(Some)
+        };
+      }
+      if is_float(Some(left)) && is_integer(Some(right)) && integer_fits_f64(right) {
+        return Some(Some(SqlType::Float8));
+      }
+      if is_integer(Some(left)) && is_float(Some(right)) && integer_fits_f64(left) {
+        return Some(Some(SqlType::Float8));
+      }
+      None
+    }
   }
 }
 

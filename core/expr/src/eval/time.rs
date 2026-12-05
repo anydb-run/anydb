@@ -1,6 +1,6 @@
 //! Calendar and time-zone built-ins backed by `jiff`.
 
-use anydb_base::{Datum, now_us};
+use anydb_base::{Datum, MICRO_PER_DAY, SEC_PER_DAY, now_us};
 use itoa::Buffer;
 use jiff::{
   Timestamp,
@@ -10,7 +10,9 @@ use jiff::{
 
 use super::{
   EvalCtx,
-  op::{MICRO_PER_DAY, SEC_PER_DAY, as_f64, as_text, type_name},
+  func_call::arg,
+  op::{as_f64, as_text, type_name},
+  push_two_digit,
 };
 use crate::{
   error::{Error, Result},
@@ -33,18 +35,13 @@ pub(crate) fn call<'a>(
     FuncId::ClockTimestamp => Ok(Datum::Timestamp(Timestamp::from_microsecond(now_us())?)),
     FuncId::CurrentDate => current_date(ctx),
     FuncId::CurrentTime | FuncId::LocalTime => current_time(ctx),
-    FuncId::DateTrunc => truncate(arg_li),
-    FuncId::DatePart | FuncId::Extract => extract(arg_li),
-    FuncId::Age => age(arg_li, ctx),
-    FuncId::Timezone => timezone(arg_li),
-    FuncId::TimestampToTz => timestamp_to_tz(arg_li),
-    FuncId::ToTimestamp => to_timestamp(
-      arg_li
-        .first()
-        .copied()
-        .ok_or(Error::InvalidArgument("to_timestamp expects one argument"))?,
-    ),
-    FuncId::DateBin | FuncId::DateBinTs => date_bin(arg_li),
+    FuncId::DateTrunc => truncate(arg_li, id),
+    FuncId::DatePart | FuncId::Extract => extract(arg_li, id),
+    FuncId::Age => age(arg_li, id, ctx),
+    FuncId::Timezone => timezone(arg_li, id),
+    FuncId::TimestampToTz => timestamp_to_tz(arg_li, id),
+    FuncId::ToTimestamp => to_timestamp(arg(arg_li, 0, id)?),
+    FuncId::DateBin | FuncId::DateBinTs => date_bin(arg_li, id),
     _ => Err(Error::InvalidArgument("not a time function")),
   }
 }
@@ -132,10 +129,10 @@ fn trunc_unit(field: &str) -> Option<TruncUnit> {
 }
 
 /// `date_trunc`.
-fn truncate<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  let field = as_text(first(arg_li)?)?;
+fn truncate<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
+  let field = as_text(arg(arg_li, 0, id)?)?;
   let unit = trunc_unit(field).ok_or(Error::InvalidArgument("unsupported date_trunc unit"))?;
-  let stamp = as_timestamp(second(arg_li, 1)?)?;
+  let stamp = as_timestamp(arg(arg_li, 1, id)?)?;
   let zoned = stamp.to_zoned_datetime(TimeZone::UTC);
   let truncated = match unit {
     TruncUnit::Year => zoned.first_of_year()?.timestamp(),
@@ -247,10 +244,10 @@ fn extract_unit(field: &str) -> Option<ExtractUnit> {
 }
 
 /// `extract` and `date_part`.
-fn extract<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  let field = as_text(first(arg_li)?)?;
+fn extract<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
+  let field = as_text(arg(arg_li, 0, id)?)?;
   let unit = extract_unit(field).ok_or(Error::InvalidArgument("unsupported extract field"))?;
-  let source = second(arg_li, 1)?;
+  let source = arg(arg_li, 1, id)?;
   if let Datum::Interval(iv) = source {
     // Intervals use PostgreSQL's month = 30 days convention for `epoch`.
     let value = match unit {
@@ -310,13 +307,13 @@ fn extract<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
 }
 
 /// `age` renders the day/time difference as text.
-fn age<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+fn age<'a>(arg_li: &[Datum<'a>], id: FuncId, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   // PostgreSQL `age(timestamp)` is `current_date - timestamp`, i.e. the
   // argument is subtracted from today's midnight.
   let (left, right) = if arg_li.len() > 1 {
     (
-      as_timestamp(first(arg_li)?)?,
-      as_timestamp(second(arg_li, 1)?)?,
+      as_timestamp(arg(arg_li, 0, id)?)?,
+      as_timestamp(arg(arg_li, 1, id)?)?,
     )
   } else {
     let today_day = ctx.now_micro().div_euclid(MICRO_PER_DAY);
@@ -325,7 +322,7 @@ fn age<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
         .checked_mul(MICRO_PER_DAY)
         .ok_or(Error::NumericOutOfRange("date"))?,
     )?;
-    (today, as_timestamp(first(arg_li)?)?)
+    (today, as_timestamp(arg(arg_li, 0, id)?)?)
   };
   let total = left.as_second().saturating_sub(right.as_second());
   let sign = if total < 0 { "-" } else { "" };
@@ -339,20 +336,12 @@ fn age<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   out.push_str(sign);
   out.push_str(Buffer::new().format(day));
   out.push_str(if day == 1 { " day " } else { " days " });
-  push_two(&mut out, hour);
+  push_two_digit(&mut out, hour);
   out.push(':');
-  push_two(&mut out, minute);
+  push_two_digit(&mut out, minute);
   out.push(':');
-  push_two(&mut out, second);
+  push_two_digit(&mut out, second);
   Ok(Datum::Text(ctx.alloc_text_owned(out)))
-}
-
-/// Writes a two-digit zero-padded component.
-fn push_two(out: &mut String, value: u64) {
-  if value < 10 {
-    out.push('0');
-  }
-  out.push_str(Buffer::new().format(value));
 }
 
 fn parse_offset_zone(zone: &str) -> Option<TimeZone> {
@@ -399,9 +388,9 @@ fn resolve_zone(zone: &str) -> Result<TimeZone> {
 }
 
 /// `timezone(zone, timestamptz)` renders the instant as local wall-clock time.
-fn timezone<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  let zone = resolve_zone(as_text(first(arg_li)?)?)?;
-  let stamp = as_timestamp(second(arg_li, 1)?)?;
+fn timezone<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
+  let zone = resolve_zone(as_text(arg(arg_li, 0, id)?)?)?;
+  let stamp = as_timestamp(arg(arg_li, 1, id)?)?;
   let local = stamp.to_zoned_datetime(zone);
   let wall = local
     .datetime()
@@ -411,9 +400,9 @@ fn timezone<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
 }
 
 /// `timestamp_to_tz(zone, timestamp)` interprets a wall-clock time in `zone` as a UTC instant.
-fn timestamp_to_tz<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  let zone = resolve_zone(as_text(first(arg_li)?)?)?;
-  let wall = as_timestamp(second(arg_li, 1)?)?
+fn timestamp_to_tz<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
+  let zone = resolve_zone(as_text(arg(arg_li, 0, id)?)?)?;
+  let wall = as_timestamp(arg(arg_li, 1, id)?)?
     .to_zoned_datetime(TimeZone::UTC)
     .datetime();
   let instant = wall.to_zoned_datetime(zone)?.timestamp();
@@ -421,8 +410,8 @@ fn timestamp_to_tz<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
 }
 
 /// `date_bin(stride, source, origin)`.
-fn date_bin<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  let stride = match first(arg_li)? {
+fn date_bin<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
+  let stride = match arg(arg_li, 0, id)? {
     Datum::Interval(value) => value,
     Datum::Text(text) => super::op::parse_interval_text(text)?,
     other => {
@@ -437,34 +426,17 @@ fn date_bin<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
       "date_bin stride cannot contain months",
     ));
   }
-  let stride_micro =
-    i128::from(stride.day) * SEC_PER_DAY as i128 * 1_000_000 + i128::from(stride.micro);
+  let stride_micro = stride.cmp_micro();
   if stride_micro <= 0 {
     return Err(Error::InvalidArgument("date_bin stride must be positive"));
   }
-  let source = as_timestamp(second(arg_li, 1)?)?.as_microsecond();
-  let origin = as_timestamp(second(arg_li, 2)?)?.as_microsecond();
+  let source = as_timestamp(arg(arg_li, 1, id)?)?.as_microsecond();
+  let origin = as_timestamp(arg(arg_li, 2, id)?)?.as_microsecond();
   let diff = i128::from(source) - i128::from(origin);
   let bucket = diff.div_euclid(stride_micro);
   let result = i128::from(origin) + bucket * stride_micro;
   let micro_us = i64::try_from(result).map_err(|_| Error::NumericOutOfRange("timestamp"))?;
   Ok(Datum::Timestamp(Timestamp::from_microsecond(micro_us)?))
-}
-
-/// First argument.
-fn first<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
-  arg_li
-    .first()
-    .copied()
-    .ok_or(Error::InvalidArgument("missing argument"))
-}
-
-/// Argument at `index`.
-fn second<'a>(arg_li: &[Datum<'a>], index: usize) -> Result<Datum<'a>> {
-  arg_li
-    .get(index)
-    .copied()
-    .ok_or(Error::InvalidArgument("missing argument"))
 }
 
 /// Extracts a timestamp value.

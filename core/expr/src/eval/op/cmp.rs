@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::{Datum, JsonbDoc, JsonbRef, SqlInterval};
+use anydb_base::{Datum, JsonbDoc, JsonbRef};
 
 use super::{
   super::{CompiledRegex, EvalCtx, normalize},
@@ -61,7 +61,7 @@ pub(crate) fn compare_datum(left: Datum<'_>, right: Datum<'_>) -> Result<Orderin
         .cmp(&utc(b_micro, b_off))
         .then(a_off.cmp(&b_off))
     }
-    (Datum::Interval(a), Datum::Interval(b)) => interval_key(&a).cmp(&interval_key(&b)),
+    (Datum::Interval(a), Datum::Interval(b)) => a.cmp_micro().cmp(&b.cmp_micro()),
     (Datum::Vector(a), Datum::Vector(b)) => compare_vector(a, b),
     (Datum::Date(day_cnt), Datum::Timestamp(b)) => date_to_timestamp(day_cnt)?.cmp(&b),
     (Datum::Timestamp(a), Datum::Date(day_cnt)) => a.cmp(&date_to_timestamp(day_cnt)?),
@@ -77,14 +77,6 @@ pub(crate) fn compare_datum(left: Datum<'_>, right: Datum<'_>) -> Result<Orderin
     }
   };
   Ok(ordering)
-}
-
-/// Total order of one interval, using PostgreSQL's 30-day month and 24-hour
-/// day convention.
-pub(crate) fn interval_key(interval: &SqlInterval) -> i128 {
-  i128::from(interval.month) * 30 * i128::from(MICRO_PER_DAY)
-    + i128::from(interval.day) * i128::from(MICRO_PER_DAY)
-    + i128::from(interval.micro)
 }
 
 /// Lexicographic vector order with `NaN` sorting above every finite value.
@@ -160,12 +152,8 @@ pub(crate) fn predicate<'a>(
 ) -> Result<Datum<'a>> {
   match op {
     BinaryOp::Like | BinaryOp::LikeInsensitive => {
-      let (Datum::Text(text_value), Datum::Text(pattern)) = (left, right) else {
-        return Err(Error::TypeMismatch {
-          expected: "text",
-          actual: type_name(left),
-        });
-      };
+      let text_value = as_text(left)?;
+      let pattern = as_text(right)?;
       let matched = if matches!(op, BinaryOp::Like) {
         text::like_match(text_value, pattern)?
       } else {
@@ -174,12 +162,8 @@ pub(crate) fn predicate<'a>(
       Ok(Datum::Bool(matched))
     }
     BinaryOp::SimilarTo => {
-      let (Datum::Text(text_value), Datum::Text(pattern)) = (left, right) else {
-        return Err(Error::TypeMismatch {
-          expected: "text",
-          actual: type_name(left),
-        });
-      };
+      let text_value = as_text(left)?;
+      let pattern = as_text(right)?;
       let regex = text::similar_to_regex(pattern);
       // SQL `SIMILAR TO` matches newlines, which needs the `s` dotall flag.
       let matched = ctx.with_compiled_regex(&regex, "s", |compiled| match compiled {
@@ -189,12 +173,8 @@ pub(crate) fn predicate<'a>(
       Ok(Datum::Bool(matched))
     }
     BinaryOp::RegexMatch | BinaryOp::RegexMatchInsensitive => {
-      let (Datum::Text(text_value), Datum::Text(pattern)) = (left, right) else {
-        return Err(Error::TypeMismatch {
-          expected: "text",
-          actual: type_name(left),
-        });
-      };
+      let text_value = as_text(left)?;
+      let pattern = as_text(right)?;
       let flag = if matches!(op, BinaryOp::RegexMatchInsensitive) {
         "i"
       } else {

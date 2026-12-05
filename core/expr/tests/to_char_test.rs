@@ -115,3 +115,21 @@ fn null_argument_stays_null() {
   let ctx = EvalCtx::new(&[], &[]);
   assert_eq!(eval_row(&ir, ExprId(2), &ctx).unwrap(), Datum::Null);
 }
+
+#[test]
+fn roman_template_renders_without_digit_slots() {
+  let case_li = [
+    (ExprNode::Int4(4), "RN", "IV"),
+    (ExprNode::Int4(4), "rn", "iv"),
+    (ExprNode::Int4(4), "FMRN", "IV"),
+    (ExprNode::Int4(1994), "RN", "MCMXCIV"),
+  ];
+  for (value, format, want) in case_li {
+    let node_li = numeric(value, format);
+    assert_eq!(
+      eval_text(&node_li, &[ExprId(0), ExprId(1)], ExprId(2)).unwrap(),
+      want,
+      "{format}"
+    );
+  }
+}
