@@ -636,13 +636,11 @@ fn parse_bare_lexeme(input: &str, start: usize) -> Result<(Cow<'_, str>, usize),
       b'\\' => {
         escaped = true;
         end += 1;
-        if end < raw.len() {
-          let ch = input[end..]
-            .chars()
-            .next()
-            .ok_or(TsError::Syntax("tsvector escape"))?;
-          end += ch.len_utf8();
-        }
+        let ch = input[end..]
+          .chars()
+          .next()
+          .ok_or(TsError::Syntax("tsvector escape"))?;
+        end += ch.len_utf8();
       }
       byte if byte.is_ascii_whitespace() || byte == b':' => break,
       _ => {
@@ -669,16 +667,12 @@ fn parse_bare_lexeme(input: &str, start: usize) -> Result<(Cow<'_, str>, usize),
       .ok_or(TsError::Syntax("tsvector utf8"))?;
     if ch == '\\' {
       let next = index + 1;
-      if next < end {
-        let escaped = input[next..]
-          .chars()
-          .next()
-          .ok_or(TsError::Syntax("tsvector escape"))?;
-        out.push(escaped);
-        index = next + escaped.len_utf8();
-      } else {
-        index = next;
-      }
+      let escaped = input[next..]
+        .chars()
+        .next()
+        .ok_or(TsError::Syntax("tsvector escape"))?;
+      out.push(escaped);
+      index = next + escaped.len_utf8();
     } else {
       out.push(ch);
       index += ch.len_utf8();

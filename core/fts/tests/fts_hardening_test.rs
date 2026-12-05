@@ -193,6 +193,22 @@ fn vector_parse_unescapes_bare_lexeme() {
 }
 
 #[test]
+fn vector_parse_rejects_dangling_escape() {
+  for input in [r"cat\", r"\", r"cat dog\", r"cat:1 'dog'\"] {
+    assert!(
+      matches!(TsVector::parse(input), Err(TsError::Syntax(_))),
+      "accepted dangling escape {input:?}"
+    );
+  }
+  for input in [r"cat\a", r"cat\\"] {
+    assert!(
+      TsVector::parse(input).is_ok(),
+      "rejected valid escape {input:?}"
+    );
+  }
+}
+
+#[test]
 fn quoted_lexeme_escape_form_is_equivalent() {
   // Backslash and doubled-quote escapes must decode identically in the vector
   // and query parsers that share the quoted-lexeme reader.
