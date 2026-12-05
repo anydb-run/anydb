@@ -14,7 +14,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget, Tso};
+use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, SqlDecimal, TimeoutBudget, Tso};
 use anydb_kv_proto::{
   cdcpb,
   keyspacepb::{KeyspaceMeta, KeyspaceState},
@@ -1679,8 +1679,16 @@ enum GroupAtom {
   Bytea(Vec<u8>),
   /// Raw `f32` bits of a vector.
   Vector(Vec<u32>),
-  /// Binary decimal payload.
-  Decimal(Vec<u8>),
+  /// Canonical decimal text, folding equal scales.
+  Decimal(String),
+}
+
+/// Canonical group key of one decimal, folding equal scales.
+fn decimal_key(value: &SqlDecimal) -> String {
+  value.to_big_decimal().map_or_else(
+    || value.to_string(),
+    |decimal| decimal.normalized().to_string(),
+  )
 }
 
 impl GroupAtom {
@@ -1694,7 +1702,7 @@ impl GroupAtom {
       CoprValue::Text(value) => Self::Text(value.clone()),
       CoprValue::Bytea(value) => Self::Bytea(value.clone()),
       CoprValue::Vector(value) => Self::Vector(value.iter().map(|elem| elem.to_bits()).collect()),
-      CoprValue::Decimal(value) => Self::Decimal(value.clone()),
+      CoprValue::Decimal(value) => Self::Decimal(decimal_key(value)),
     }
   }
 }
@@ -2357,9 +2365,8 @@ fn text_of(value: &CoprValue) -> String {
     CoprValue::Int(value) => value.to_string(),
     CoprValue::Uint(value) => value.to_string(),
     CoprValue::Float(value) => value.to_string(),
-    CoprValue::Null | CoprValue::Bytea(_) | CoprValue::Vector(_) | CoprValue::Decimal(_) => {
-      String::new()
-    }
+    CoprValue::Decimal(value) => value.to_string(),
+    CoprValue::Null | CoprValue::Bytea(_) | CoprValue::Vector(_) => String::new(),
   }
 }
 

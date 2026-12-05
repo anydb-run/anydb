@@ -9,7 +9,7 @@
 use core::mem::replace;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
 
-use anydb_base::{SqlType, TimeoutBudget};
+use anydb_base::{SqlDecimal, SqlType, TimeoutBudget};
 use anydb_expr::{
   BinaryOp, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, TiKvPushdownPolicy, UnaryOp,
   is_tikv_pushable,
@@ -19,7 +19,10 @@ use anydb_kv_proto::{
   coprocessor,
   tipb::{self, ExecType, ExprType, FieldType, ScalarFuncSig},
 };
-use anydb_tuple::{KeyDatum, VectorFloat32Ref, encode_i64, encode_value_f64};
+use anydb_tuple::{
+  KeyDatum, MyTime, NANO_PER_MICRO, VectorFloat32Ref, decode_chunk_decimal, decode_numeric,
+  encode_i64, encode_value_f64,
+};
 use hio::try_spawn_local_in;
 use hipstr::LocalHipStr;
 use prost::Message;
@@ -134,8 +137,8 @@ pub enum CoprValue {
   Text(String),
   /// `VectorFloat32` elements.
   Vector(Vec<f32>),
-  /// Binary `MyDecimal` payload.
-  Decimal(Vec<u8>),
+  /// Decoded `numeric` value.
+  Decimal(SqlDecimal),
 }
 
 impl CoprValue {
@@ -2437,13 +2440,22 @@ fn decode_default_chunk(
 ///
 /// The output field decides whether a byte string is text or binary: TiDB
 /// encodes both with the same datum codec, so only the schema separates a
-/// `bytea` payload from a UTF-8 string. Unsigned integers keep their full
-/// 64-bit range instead of saturating into `Int`.
+/// `bytea` payload from a UTF-8 string. Temporal columns arrive as packed
+/// `Time` values and are placed on the Unix timeline, while durations and
+/// decimals keep their native units decoded.
 fn datum_value(datum: &anydb_tuple::KeyDatum<'_>, field: Option<&FieldType>) -> CoprValue {
   match datum {
     KeyDatum::Null | KeyDatum::Min | KeyDatum::Max => CoprValue::Null,
     KeyDatum::Int(value) => CoprValue::Int(*value),
-    KeyDatum::Uint(value) => CoprValue::Uint(*value),
+    KeyDatum::Uint(value) => match field.map(|field| field.tp) {
+      Some(TP_DATE) => MyTime::unpack(*value)
+        .to_unix_day()
+        .map_or(CoprValue::Null, |day| CoprValue::Int(i64::from(day))),
+      Some(TP_TIMESTAMP | TP_DATETIME) => MyTime::unpack(*value)
+        .to_unix_micro()
+        .map_or(CoprValue::Null, CoprValue::Int),
+      _ => CoprValue::Uint(*value),
+    },
     KeyDatum::Float(value) => CoprValue::Float(*value),
     KeyDatum::Bytea(value) => match field.map(|field| field.tp) {
       Some(TP_BLOB) => CoprValue::Bytea(value.to_vec()),
@@ -2459,9 +2471,9 @@ fn datum_value(datum: &anydb_tuple::KeyDatum<'_>, field: Option<&FieldType>) -> 
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect(),
     ),
-    KeyDatum::Decimal(value) => CoprValue::Decimal(value.to_vec()),
+    KeyDatum::Decimal(value) => decode_numeric(value).map_or(CoprValue::Null, CoprValue::Decimal),
     KeyDatum::Json(value) => CoprValue::Text(String::from_utf8_lossy(value).into_owned()),
-    KeyDatum::Duration(value) => CoprValue::Int(*value),
+    KeyDatum::Duration(value) => CoprValue::Int(*value / NANO_PER_MICRO),
   }
 }
 
@@ -2659,17 +2671,27 @@ fn decode_chunk_value(field: &FieldType, raw: &[u8]) -> CoprValue {
       .get(..8)
       .and_then(|raw| raw.try_into().ok())
       .map_or(CoprValue::Null, |raw| {
-        CoprValue::Int(i64::from_le_bytes(raw))
+        CoprValue::Int(i64::from_le_bytes(raw) / NANO_PER_MICRO)
       }),
-    TP_TIMESTAMP | TP_DATE | TP_DATETIME => raw
+    TP_DATE => raw
       .get(..8)
       .and_then(|raw| raw.try_into().ok())
       .map_or(CoprValue::Null, |raw| {
-        CoprValue::Int(u64::from_le_bytes(raw) as i64)
+        MyTime::unpack_chunk_bits(u64::from_le_bytes(raw))
+          .to_unix_day()
+          .map_or(CoprValue::Null, |day| CoprValue::Int(i64::from(day)))
       }),
-    TP_NEW_DECIMAL => raw
-      .get(..40)
-      .map_or(CoprValue::Null, |raw| CoprValue::Decimal(raw.to_vec())),
+    TP_TIMESTAMP | TP_DATETIME => {
+      raw
+        .get(..8)
+        .and_then(|raw| raw.try_into().ok())
+        .map_or(CoprValue::Null, |raw| {
+          MyTime::unpack_chunk_bits(u64::from_le_bytes(raw))
+            .to_unix_micro()
+            .map_or(CoprValue::Null, CoprValue::Int)
+        })
+    }
+    TP_NEW_DECIMAL => decode_chunk_decimal(raw).map_or(CoprValue::Null, CoprValue::Decimal),
     TP_VECTOR_FLOAT32 => {
       let mut slice = raw;
       match VectorFloat32Ref::decode(&mut slice) {

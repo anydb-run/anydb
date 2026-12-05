@@ -417,10 +417,7 @@ fn copr_value(value: &CoprValue, ty: SqlType) -> OwnedDatum {
     CoprValue::Bytea(raw) => OwnedDatum::Bytea(raw.clone().into()),
     CoprValue::Text(raw) => copr_text(raw, ty),
     CoprValue::Vector(raw) => OwnedDatum::Vector(raw.clone()),
-    CoprValue::Decimal(raw) => match copr_decimal(raw) {
-      Some(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
-      None => OwnedDatum::Null,
-    },
+    CoprValue::Decimal(dec) => OwnedDatum::Numeric(dec.clone()),
   }
 }
 
@@ -486,6 +483,9 @@ fn copr_uint(raw: u64, ty: SqlType) -> OwnedDatum {
     SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).unwrap_or(u32::MAX)),
     SqlType::Bool => OwnedDatum::Bool(raw != 0),
     SqlType::Int128 => OwnedDatum::Int128(i128::from(raw)),
+    SqlType::Date | SqlType::Time | SqlType::Timestamp | SqlType::TimestampTz | SqlType::Interval => {
+      i64::try_from(raw).map_or(OwnedDatum::Null, |value| copr_int(value, ty))
+    }
     _ => OwnedDatum::Uint8(raw),
   }
 }
@@ -540,106 +540,6 @@ fn numeric_from_text(raw: &str) -> OwnedDatum {
     Ok(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
     Err(_) => OwnedDatum::Null,
   }
-}
-
-/// TiKV `MyDecimal` comparable payload: `[precision, fraction]` followed by
-/// big-endian 9-digit words with the sign bit folded into the first byte.
-fn copr_decimal(raw: &[u8]) -> Option<bigdecimal::BigDecimal> {
-  const DIGITS_PER_WORD: usize = 9;
-  const DIG_2_BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
-  let precision = *raw.first()?;
-  let fraction = *raw.get(1)?;
-  if precision < fraction {
-    return None;
-  }
-  let int_cnt = usize::from(precision - fraction);
-  let frac_cnt = usize::from(fraction);
-  let payload = raw.get(2..)?;
-  let mask = if payload.first()? & 0x80 > 0 {
-    0
-  } else {
-    u32::MAX
-  };
-  let negative = mask != 0;
-  let mut pos = 0usize;
-  let mut first = true;
-  let int_word_cnt = int_cnt / DIGITS_PER_WORD;
-  let leading_digits = int_cnt % DIGITS_PER_WORD;
-  let frac_word_cnt = frac_cnt / DIGITS_PER_WORD;
-  let trailing_digits = frac_cnt % DIGITS_PER_WORD;
-  let mut int_text = String::new();
-  if leading_digits > 0 {
-    let value =
-      read_decimal_word(payload, &mut pos, DIG_2_BYTES[leading_digits], &mut first)? ^ mask;
-    int_text.push_str(&format!("{value:0width$}", width = leading_digits));
-  }
-  for _ in 0..int_word_cnt {
-    let value = read_decimal_word(payload, &mut pos, 4, &mut first)? ^ mask;
-    if value > 999_999_999 {
-      return None;
-    }
-    int_text.push_str(&format!("{value:09}"));
-  }
-  let int_text = int_text.trim_start_matches('0');
-  let int_text = if int_text.is_empty() { "0" } else { int_text };
-  let mut frac_text = String::new();
-  for _ in 0..frac_word_cnt {
-    let value = read_decimal_word(payload, &mut pos, 4, &mut first)? ^ mask;
-    if value > 999_999_999 {
-      return None;
-    }
-    frac_text.push_str(&format!("{value:09}"));
-  }
-  if trailing_digits > 0 {
-    let value =
-      read_decimal_word(payload, &mut pos, DIG_2_BYTES[trailing_digits], &mut first)? ^ mask;
-    let scaled = value.checked_mul(10u32.pow(9 - trailing_digits as u32))?;
-    if scaled > 999_999_999 {
-      return None;
-    }
-    frac_text.push_str(&format!("{scaled:09}"));
-  }
-  frac_text.truncate(frac_cnt);
-  let text = if frac_cnt == 0 || frac_text.is_empty() {
-    int_text.to_owned()
-  } else {
-    format!("{int_text}.{frac_text}")
-  };
-  let text = if negative && text != "0" {
-    format!("-{text}")
-  } else {
-    text
-  };
-  text.parse().ok()
-}
-
-fn read_decimal_word(raw: &[u8], pos: &mut usize, size: usize, first: &mut bool) -> Option<u32> {
-  let buf = raw.get(*pos..pos.checked_add(size)?)?;
-  let mut head = buf[0];
-  if *first {
-    head ^= 0x80;
-    *first = false;
-  }
-  let value = match size {
-    1 => i32::from(head as i8) as u32,
-    2 => ((i32::from(head as i8) << 8) + i32::from(buf[1])) as u32,
-    3 => {
-      if head & 128 > 0 {
-        (255 << 24) | (u32::from(head) << 16) | (u32::from(buf[1]) << 8) | u32::from(buf[2])
-      } else {
-        (u32::from(head) << 16) | (u32::from(buf[1]) << 8) | u32::from(buf[2])
-      }
-    }
-    4 => {
-      ((i32::from(head as i8) << 24)
-        + (i32::from(buf[1]) << 16)
-        + (i32::from(buf[2]) << 8)
-        + i32::from(buf[3])) as u32
-    }
-    _ => return None,
-  };
-  *pos += size;
-  Some(value)
 }
 
 /// Direct point or batch point lookup with residual filtering and row locks.

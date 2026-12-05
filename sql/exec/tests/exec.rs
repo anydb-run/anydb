@@ -19,7 +19,7 @@ use anydb_exec::{
   IndexLookUpExec, JoinKind, LimitExec, MergeJoinExec, PhysExec, PkKeySource, PkLookupJoinCfg,
   PkLookupJoinExec, PointGetExec, Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec,
   SortKeySpec, SortedExec, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec, cmp_datum,
-  cmp_row, decode_response, decode_response_with_default, encode_pk_col_bytes,
+  cmp_row, datum_text, decode_response, decode_response_with_default, encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
 use anydb_kv::{

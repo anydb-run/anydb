@@ -440,7 +440,7 @@ fn format_f64(value: f64) -> String {
 }
 
 /// Formats a datum as PostgreSQL text output, or `None` for `NULL`.
-pub(crate) fn datum_to_text(datum: Datum<'_>) -> Option<String> {
+pub fn datum_to_text(datum: Datum<'_>) -> Option<String> {
   let text = match datum {
     Datum::Null => return None,
     Datum::Bool(value) => {

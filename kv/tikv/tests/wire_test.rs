@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, error};
 
-use anydb_base::SqlType;
+use anydb_base::{SqlDecimal, SqlType};
 use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, SchemaHint};
 use anydb_kv::{
   CoprValue, DagPlan, PagingRamp, column_ref, compare, compile_expr_ir, decode_select, field_type,
@@ -12,7 +12,7 @@ use anydb_kv::{
 use anydb_kv_proto::tipb::{
   self, ColumnInfo, EncodeType, ExprType, FieldType, RowMeta, ScalarFuncSig,
 };
-use anydb_tuple::{KeyDatum, encode_i64, encode_value, encode_value_f64};
+use anydb_tuple::{KeyDatum, encode_decimal, encode_i64, encode_value, encode_value_f64};
 use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -30,6 +30,19 @@ fn column(column_id: i64, tp: i32) -> ColumnInfo {
     pk_handle: false,
     array: false,
   }
+}
+
+/// Builds one 40-byte TiKV chunk `Decimal` struct from its word list.
+fn chunk_decimal(int_cnt: u8, frac_cnt: u8, negative: u8, word_li: &[u32]) -> [u8; 40] {
+  let mut raw = [0_u8; 40];
+  raw[0] = int_cnt;
+  raw[1] = frac_cnt;
+  raw[3] = negative;
+  for (index, word) in word_li.iter().enumerate() {
+    let start = 4 + index * 4;
+    raw[start..start + 4].copy_from_slice(&word.to_le_bytes());
+  }
+  raw
 }
 
 #[test]
@@ -380,6 +393,141 @@ fn like_encodes_the_integer_escape_child() -> TestResult {
   let escape = &expr.child_li[2];
   assert_eq!(escape.tp, ExprType::Int64 as i32);
   assert_eq!(escape.val, encode_i64(i64::from(b'\\')).to_vec());
+  Ok(())
+}
+
+#[test]
+fn decode_chunk_decodes_temporal_and_duration_cell() -> TestResult {
+  // 2024-02-29 is Unix day 19782, the leap-day edge of the calendar.
+  let day = 19_782_i64;
+  let date_bits = (2024_u64 << 50) | (2 << 46) | (29 << 41);
+  let stamp_bits = date_bits | (12 << 36) | (34 << 30) | (56 << 24) | (789_012 << 4);
+  let micro = day * 86_400_000_000 + (12 * 3_600 + 34 * 60 + 56) * 1_000_000 + 789_012;
+  let nano_sec = 1_500_000_000_i64;
+  let cell_li = [
+    date_bits.to_le_bytes(),
+    stamp_bits.to_le_bytes(),
+    nano_sec.to_le_bytes(),
+    nano_sec.to_le_bytes(),
+  ];
+  let mut row_data = Vec::new();
+  for cell in cell_li {
+    row_data.extend_from_slice(&1u32.to_le_bytes());
+    row_data.extend_from_slice(&0u32.to_le_bytes());
+    row_data.extend_from_slice(&cell);
+  }
+  let resp = tipb::SelectResponse {
+    chunk_li: vec![tipb::Chunk {
+      row_data,
+      row_meta_li: Vec::new(),
+    }],
+    encode_type: EncodeType::TypeChunk as i32,
+    ..Default::default()
+  };
+  let mut row_li = Vec::new();
+  decode_select(
+    &mut row_li,
+    &resp.encode_to_vec(),
+    &[
+      field_type(SqlType::Date),
+      field_type(SqlType::Timestamp),
+      field_type(SqlType::Time),
+      field_type(SqlType::Interval),
+    ],
+  )?;
+  assert_eq!(row_li.len(), 1);
+  assert_eq!(
+    row_li[0].col_li,
+    vec![
+      CoprValue::Int(day),
+      CoprValue::Int(micro),
+      CoprValue::Int(nano_sec / 1_000),
+      CoprValue::Int(nano_sec / 1_000),
+    ]
+  );
+  Ok(())
+}
+
+#[test]
+fn decode_chunk_decodes_forty_byte_decimal() -> TestResult {
+  let raw = chunk_decimal(1, 1, 0, &[1, 500_000_000]);
+  let mut row_data = Vec::new();
+  row_data.extend_from_slice(&1u32.to_le_bytes());
+  row_data.extend_from_slice(&0u32.to_le_bytes());
+  row_data.extend_from_slice(&raw);
+  let resp = tipb::SelectResponse {
+    chunk_li: vec![tipb::Chunk {
+      row_data,
+      row_meta_li: Vec::new(),
+    }],
+    encode_type: EncodeType::TypeChunk as i32,
+    ..Default::default()
+  };
+  let mut row_li = Vec::new();
+  decode_select(
+    &mut row_li,
+    &resp.encode_to_vec(),
+    &[field_type(SqlType::Numeric)],
+  )?;
+  assert_eq!(row_li.len(), 1);
+  assert_eq!(
+    row_li[0].col_li,
+    vec![CoprValue::Decimal(
+      "1.5".parse::<SqlDecimal>().expect("decimal literal")
+    )]
+  );
+  Ok(())
+}
+
+#[test]
+fn decode_default_decodes_temporal_duration_and_decimal() -> TestResult {
+  // Row v2 packs `Time` as `year/month/day` high bits over `h:m:s` and micros.
+  let day = 19_782_i64;
+  let ymd = ((2024_u64 * 13 + 2) << 5) | 29;
+  let hms = (12_u64 << 12) | (34 << 6) | 56;
+  let date_packed = ymd << 41;
+  let stamp_packed = date_packed | (hms << 24) | 789_012;
+  let micro = day * 86_400_000_000 + (12 * 3_600 + 34 * 60 + 56) * 1_000_000 + 789_012;
+  let nano_sec = 1_500_000_000_i64;
+  let mut decimal_raw = Vec::new();
+  encode_decimal(b"1.5", &mut decimal_raw)?;
+  let mut row_data = Vec::new();
+  encode_value(&KeyDatum::Uint(date_packed), &mut row_data)?;
+  encode_value(&KeyDatum::Uint(stamp_packed), &mut row_data)?;
+  encode_value(&KeyDatum::Duration(nano_sec), &mut row_data)?;
+  encode_value(&KeyDatum::Duration(nano_sec), &mut row_data)?;
+  encode_value(&KeyDatum::Decimal(&decimal_raw), &mut row_data)?;
+  let resp = tipb::SelectResponse {
+    chunk_li: vec![tipb::Chunk {
+      row_data,
+      row_meta_li: Vec::new(),
+    }],
+    encode_type: EncodeType::TypeDefault as i32,
+    ..Default::default()
+  };
+  let mut row_li = Vec::new();
+  decode_select(
+    &mut row_li,
+    &resp.encode_to_vec(),
+    &[
+      field_type(SqlType::Date),
+      field_type(SqlType::Timestamp),
+      field_type(SqlType::Time),
+      field_type(SqlType::Interval),
+      field_type(SqlType::Numeric),
+    ],
+  )?;
+  assert_eq!(row_li.len(), 1);
+  assert_eq!(
+    row_li[0].col_li,
+    vec![
+      CoprValue::Int(day),
+      CoprValue::Int(micro),
+      CoprValue::Int(nano_sec / 1_000),
+      CoprValue::Int(nano_sec / 1_000),
+      CoprValue::Decimal("1.5".parse::<SqlDecimal>().expect("decimal literal")),
+    ]
+  );
   Ok(())
 }
 

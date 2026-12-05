@@ -139,26 +139,7 @@ pub fn datum_text(value: &OwnedDatum) -> String {
   match value {
     OwnedDatum::Null => "NULL".to_owned(),
     OwnedDatum::Bool(value) => (if *value { "t" } else { "f" }).to_owned(),
-    OwnedDatum::Int1(value) => value.to_string(),
-    OwnedDatum::Int2(value) => value.to_string(),
-    OwnedDatum::Int4(value) => value.to_string(),
-    OwnedDatum::Int8(value) => value.to_string(),
-    OwnedDatum::Uint1(value) => value.to_string(),
-    OwnedDatum::Uint2(value) => value.to_string(),
-    OwnedDatum::Uint4(value) => value.to_string(),
-    OwnedDatum::Uint8(value) => value.to_string(),
-    OwnedDatum::Int128(value) => value.to_string(),
-    OwnedDatum::Uint128(value) => value.to_string(),
-    OwnedDatum::Float4(value) => value.to_string(),
-    OwnedDatum::Float8(value) => value.to_string(),
-    OwnedDatum::Text(value) => value.to_string(),
-    OwnedDatum::Bytea(value) => bytea_text(value),
-    OwnedDatum::Uuid(value) => value.to_string(),
     OwnedDatum::Timestamp(value) => timestamp_text(*value),
-    OwnedDatum::Date(value) => date_text(*value),
-    OwnedDatum::Time(value) => time_text(*value),
-    OwnedDatum::TimeTz(value, offset) => format!("{}{}", time_text(*value), zone_text(*offset)),
-    OwnedDatum::Interval(value) => value.to_string(),
     OwnedDatum::Vector(value) => {
       let mut out = String::from("[");
       for (index, element) in value.iter().enumerate() {
@@ -170,77 +151,18 @@ pub fn datum_text(value: &OwnedDatum) -> String {
       out.push(']');
       out
     }
-    OwnedDatum::Oid(value) => value.to_string(),
-    OwnedDatum::Jsonb(value) => {
-      if let Some(jb) = JsonbRef::from_bytes(value.as_slice()) {
-        let mut raw = Vec::with_capacity(value.len());
-        jb.write_json(&mut raw);
-        String::from_utf8(raw).unwrap_or_default()
-      } else {
-        String::from_utf8_lossy(value).into_owned()
-      }
-    }
-    OwnedDatum::Inet(value) => value.to_string(),
-    OwnedDatum::Numeric(value) => value.to_string(),
-    OwnedDatum::Array(value) => value.to_string(),
+    _ => anydb_expr::datum_to_text(value.as_datum()).unwrap_or_default(),
   }
-}
-
-/// `bytea` hexadecimal output, matching `SET bytea_output = 'hex'`.
-fn bytea_text(raw: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(2 + raw.len().saturating_mul(2));
-  out.push_str("\\x");
-  for byte in raw {
-    out.push(char::from(HEX[usize::from(byte >> 4)]));
-    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-  }
-  out
 }
 
 /// `timestamp` output as `YYYY-MM-DD HH:MM:SS[.ffffff]`.
 fn timestamp_text(value: Timestamp) -> String {
   let micro = value.as_microsecond();
-  let day = micro.div_euclid(86_400_000_000);
+  let day = i32::try_from(micro.div_euclid(86_400_000_000)).unwrap_or_default();
   let rem = micro.rem_euclid(86_400_000_000);
-  let day = i32::try_from(day).unwrap_or_default();
-  format!("{} {}", date_text(day), time_text(rem))
-}
-
-/// `date` output as `YYYY-MM-DD`.
-fn date_text(epoch_day: i32) -> String {
-  let (year, month, day) = civil_from_day(epoch_day);
-  format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// `time` output as `HH:MM:SS[.ffffff]`.
-fn time_text(micro: i64) -> String {
-  // PostgreSQL allows the exact end of day as `24:00:00`.
-  if micro == 86_400_000_000 {
-    return "24:00:00".to_owned();
-  }
-  let micro = micro.rem_euclid(86_400_000_000);
-  let second = micro / 1_000_000;
-  let fraction = micro % 1_000_000;
-  let mut out = format!(
-    "{:02}:{:02}:{:02}",
-    second / 3_600,
-    (second / 60) % 60,
-    second % 60
-  );
-  if fraction != 0 {
-    let mut tail = format!(".{fraction:06}");
-    while tail.ends_with('0') {
-      tail.pop();
-    }
-    out.push_str(&tail);
-  }
+  let mut out = String::with_capacity(32);
+  let _ = write_date(&mut out, day);
+  out.push(' ');
+  let _ = write_time(&mut out, rem);
   out
-}
-
-/// UTC offset of `timetz` as `+HH:MM`.
-fn zone_text(offset: i32) -> String {
-  let sign = if offset < 0 { '-' } else { '+' };
-  let offset = offset.abs();
-  format!("{sign}{:02}:{:02}", offset / 3_600, (offset / 60) % 60)
 }

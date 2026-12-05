@@ -7,7 +7,7 @@
 use core::{cell::RefCell, cmp::Ordering, fmt, mem::take};
 use std::rc::Rc;
 
-use anydb_base::{Datum, JsonbRef, OwnedDatum, SqlDecimal, SqlType, civil_from_day};
+use anydb_base::{Datum, JsonbRef, OwnedDatum, SqlDecimal, SqlType, write_date, write_time};
 use anydb_expr::ExprId;
 use anydb_plan::PlanIr;
 use anydb_sql_dialect::SqlDialect;
