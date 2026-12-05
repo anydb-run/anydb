@@ -23,7 +23,6 @@ pg = [
   "dep:anydb_pg_proto",
   "dep:anydb_pg_repl",
   "dep:anydb_pg_server",
-  "dep:anydb_pg_spi"
 ]
 mariadb = ["anydb/mariadb"]
 oracle = ["anydb/oracle"]
@@ -81,7 +80,6 @@ anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }
 anydb_pg_repl = { workspace = true, optional = true }
 anydb_pg_server = { workspace = true, optional = true }
-anydb_pg_spi = { workspace = true, optional = true }
 anydb_plugin = { workspace = true, default-features = false }
 anydb_plugin_spi.workspace = true
 log_init = "0.1.40"

@@ -11,11 +11,11 @@
 
 use std::{error, rc::Rc};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_diff_tier1::pg_regress_case::{PG_REGRESS_CASE_LI, PgRegressCase};
 use anydb_pg_err::PgDiag;
-use anydb_pg_spi::{AuthLookup, ExecOutput, SessionAuth, SqlSessionSpi};
+use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::{MockRuntime, sync::AbortSource};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -103,7 +103,7 @@ async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
   let (tenant, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+  let auth = auth_lookup(tenant, database, role).identity.clone();
   Ok(EmbedSqlSession::new(engine, auth))
 }
 
@@ -116,7 +116,6 @@ async fn execute_case<'s>(
   session
     .execute_simple(case.sql, TimeoutBudget::empty(), &abort.token())
     .await
-    .map_err(Box::new)
 }
 
 /// Whether the observed diagnostic reproduces the expected SQLSTATE, message,

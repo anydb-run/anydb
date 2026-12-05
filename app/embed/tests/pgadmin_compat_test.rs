@@ -8,7 +8,7 @@ use hio::MockRuntime;
 type TestResult = Result<(), String>;
 type RawRow = Vec<Option<Vec<u8>>>;
 
-fn sql<T>(out: anydb_pg_spi::PgResult<T>) -> Result<T, String> {
+fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 

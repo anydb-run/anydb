@@ -17,7 +17,7 @@ use anydb::{
   PluginOpDef, QueryOutcome,
 };
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_pg_spi::PgResult;
+use anydb_pg_proto::PgResult;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

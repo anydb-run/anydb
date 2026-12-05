@@ -19,12 +19,12 @@ use std::{
 
 use anydb::{AnyDbConfig, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, EngineCtx};
 use anydb_base::{EngineKind, TimeoutCeiling};
+use anydb_engine_spi::SessionIdentity;
 use anydb_net::{Shutdown, TlsMode};
 use anydb_pg_net::{Listener, NetCfg};
-use anydb_pg_proto::ServerSecret;
+use anydb_pg_proto::{PgResult, ServerSecret};
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::{Server, ServerCfg, SessionOpenSpi};
-use anydb_pg_spi::{PgResult, SessionAuth};
 use anydb_srv::config::EngineCfg;
 use hio::{Runtime, join, net::current_net_core, time::sleep};
 
@@ -46,11 +46,11 @@ impl SessionOpenSpi for ProbeOpener {
   type Session = EmbedSqlSession;
   type Repl = PgReplService<EmbedReplBackend>;
 
-  async fn open_session(&mut self, auth: &SessionAuth) -> PgResult<Self::Session> {
+  async fn open_session(&mut self, auth: &SessionIdentity) -> PgResult<Self::Session> {
     Ok(EmbedSqlSession::new(Rc::clone(&self.engine), auth.clone()))
   }
 
-  async fn open_repl(&mut self, auth: &SessionAuth) -> PgResult<Self::Repl> {
+  async fn open_repl(&mut self, auth: &SessionIdentity) -> PgResult<Self::Repl> {
     let backend = EmbedReplBackend::new(
       self.engine.cluster.clone(),
       self.engine.keyspace.clone(),

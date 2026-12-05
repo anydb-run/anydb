@@ -11,11 +11,11 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
 use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
-use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi};
+use anydb_pg_proto::SqlSessionSpi;
 use hio::{MockRuntime, sync::AbortSource};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -27,7 +27,7 @@ fn session_for(
   database: DatabaseMeta,
   role: RoleMeta,
 ) -> EmbedSqlSession {
-  let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+  let auth = auth_lookup(tenant, database, role).identity.clone();
   EmbedSqlSession::new(Rc::clone(engine), auth)
 }
 

@@ -15,11 +15,6 @@
 //! copy the case artifact here; the parser gate is refreshed in place under
 //! `db/pg/parser/tests/`.
 
-#![expect(
-  clippy::result_large_err,
-  reason = "the pg/spi boundary returns PgDiag by value"
-)]
-
 pub mod pg_regress_case;
 
 use std::error::Error as StdError;
@@ -27,7 +22,7 @@ use std::error::Error as StdError;
 use anydb::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_base::TimeoutBudget;
 use anydb_pg_err::PgDiag;
-use anydb_pg_spi::{PgResult, SqlSessionSpi};
+use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use hio::sync::AbortSource;
 
 /// Version string the embedded engine reports through `SHOW server_version`.
@@ -47,7 +42,7 @@ pub type TestResult = Result<(), Box<dyn StdError>>;
 
 /// Converts one diagnostic into a boxed error carrying its SQLSTATE.
 #[must_use]
-pub fn diag_error(diag: PgDiag) -> Box<dyn StdError> {
+pub fn diag_error(diag: Box<PgDiag>) -> Box<dyn StdError> {
   format!("{} ({})", diag.message, diag.sqlstate).into()
 }
 
@@ -68,7 +63,7 @@ pub fn value<T>(out: PgResult<T>) -> Result<T, Box<dyn StdError>> {
 pub fn fail<T>(out: PgResult<T>) -> Result<PgDiag, Box<dyn StdError>> {
   match out {
     Ok(_) => Err("the statement must fail with a PostgreSQL diagnostic".into()),
-    Err(diag) => Ok(diag),
+    Err(diag) => Ok(*diag),
   }
 }
 
@@ -110,13 +105,34 @@ pub fn text_row_li_of(row_li: &[Row]) -> Vec<TextRow> {
 /// Returns the PostgreSQL diagnostic of the failed statement.
 pub async fn execute(session: &mut EmbedSqlSession, sql: &str) -> PgResult<QueryOutcome> {
   let abort = AbortSource::new();
-  session
-    .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
-    .await
-    .map(|out_li| {
-      out_li
-        .into_iter()
-        .next()
-        .map_or_else(QueryOutcome::default, own_output)
-    })
+  let token = abort.token();
+  let out_li = session
+    .execute_simple(sql, TimeoutBudget::empty(), &token)
+    .await?;
+  match out_li.into_iter().next() {
+    Some(ExecOutput::CopyOut(start)) => {
+      let binary = start.binary;
+      let tag = start.cmd_tag.into_owned();
+      let mut row_li = Vec::new();
+      loop {
+        let Some(mut chunk) = session
+          .next_copy_out(TimeoutBudget::empty(), &token)
+          .await?
+        else {
+          break;
+        };
+        if !binary && chunk.last() == Some(&b'\n') {
+          chunk.pop();
+        }
+        row_li.push(vec![Some(chunk)]);
+      }
+      Ok(QueryOutcome {
+        col_li: vec![String::from("COPY")],
+        row_li,
+        tag,
+        suspended: false,
+      })
+    }
+    other => Ok(other.map_or_else(QueryOutcome::default, own_output)),
+  }
 }

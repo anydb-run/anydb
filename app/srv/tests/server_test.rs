@@ -13,12 +13,14 @@ use anydb::{
   instance::{DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT},
   run_slot_coordinator, slot_coordinator_channel,
 };
+use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_catalog::CatalogInvalidation;
+use anydb_engine_spi::EngineLoginReq;
 use anydb_net::Shutdown;
-use anydb_pg_spi::{AuthLookupSpi, LoginReq};
+use anydb_pg_proto::AuthLookupSpi;
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
-use hio::{Runtime, chan::mpmc, select, spawn_local, time::sleep};
+use hio::{Runtime, chan::mpmc, select, spawn_local, sync::AbortSource, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -138,15 +140,16 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
       let _ = select(run_slot_coordinator(slot_rx), coord_wait.wait()).await;
     });
 
-    let mut auth_a = EmbedAuthLookup::new(
+    let auth_a = EmbedAuthLookup::new(
       Rc::clone(&engine.catalog),
       Rc::clone(&engine.dir),
       Some(DEFAULT_TENANT),
     )
     .with_slot_tx(slot_tx);
-    let mut auth_b = auth_a.clone_shared();
+    let auth_b = auth_a.clone_shared();
 
-    let req = LoginReq {
+    let req = EngineLoginReq {
+      engine: EngineKind::Pg,
       role_name: DEFAULT_ROLE,
       database_name: DEFAULT_DATABASE,
       tenant_hint: None,
@@ -154,49 +157,35 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
       is_tls: false,
       default_tenant: Some(DEFAULT_TENANT),
     };
+    let abort = AbortSource::new();
+    let token = abort.token();
     let info = auth_a
-      .lookup(&req)
+      .lookup(&req, TimeoutBudget::empty(), &token)
       .await
       .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
     let slot1 = auth_a
-      .acquire_conn_slot(
-        info.tenant.tenant_id,
-        info.database.db_id,
-        info.role.role_id,
-      )
+      .acquire_conn_slot(&info, TimeoutBudget::empty(), &token)
       .await
       .map_err(|diag| diag.message.to_string())?;
     let slot2 = auth_b
-      .acquire_conn_slot(
-        info.tenant.tenant_id,
-        info.database.db_id,
-        info.role.role_id,
-      )
+      .acquire_conn_slot(&info, TimeoutBudget::empty(), &token)
       .await
       .map_err(|diag| diag.message.to_string())?;
     let rejected = auth_b
-      .acquire_conn_slot(
-        info.tenant.tenant_id,
-        info.database.db_id,
-        info.role.role_id,
-      )
+      .acquire_conn_slot(&info, TimeoutBudget::empty(), &token)
       .await;
     assert!(
       rejected.is_err(),
       "third connection across workers must exceed max_conn=2"
     );
 
-    auth_a.release_conn_slot(slot1);
+    auth_a.release_conn_slot(slot1).await;
     let slot3 = auth_b
-      .acquire_conn_slot(
-        info.tenant.tenant_id,
-        info.database.db_id,
-        info.role.role_id,
-      )
+      .acquire_conn_slot(&info, TimeoutBudget::empty(), &token)
       .await
       .map_err(|diag| diag.message.to_string())?;
-    auth_b.release_conn_slot(slot2);
-    auth_b.release_conn_slot(slot3);
+    auth_b.release_conn_slot(slot2).await;
+    auth_b.release_conn_slot(slot3).await;
     coord_stop.trigger();
     Ok::<(), Box<dyn error::Error>>(())
   })?;

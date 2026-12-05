@@ -5,23 +5,15 @@
 //! `worker_core_cnt` SQL worker cores, [`EmbedAuthLookup`] resolves logins
 //! through the catalog, [`EmbedSqlSession`] runs the real
 //! `parser -> plan -> exec -> sysview -> gen` pipeline, and
-//! [`EmbedReplBackend`] exposes logical replication through `pg/repl`.
+//! [`EmbedReplBackend`] exposes logical replication through `db/pg/repl`.
 //!
 //! ```text
-//! pg/repl, pg/server, app/srv
+//! db/pg/repl, db/pg/server, app/srv
 //!             |
 //!          anydb  -- AnyDbInstance -> N + 1 cores
 //!             |
 //! engine/catalog, sql/exec, kv/tikv
 //! ```
-#![cfg_attr(
-  feature = "pg",
-  expect(
-    clippy::result_large_err,
-    reason = "the pg/spi boundary returns PgDiag by value"
-  )
-)]
-
 pub mod config;
 pub mod error;
 pub mod metrics;

@@ -2,8 +2,8 @@
 
 use anydb_base::{ColId, SqlType};
 use anydb_catalog::{ConstraintKind, GeneratedKind, ReplicaIdentity, TableMeta};
+use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::FormatCode;
-use anydb_pg_spi::SessionAuth;
 use ihash::{HashSet, HashSetExt};
 
 use crate::engine::EngineCtx;
@@ -20,7 +20,7 @@ pub(crate) struct ReplPubResult {
 /// Intercepts PostgreSQL 19 `subscriptioncmds.c` / `tablesync.c` `walrcv_exec` queries.
 pub(crate) fn try_exec_repl_pub_query(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   sql: &str,
 ) -> Option<ReplPubResult> {
   let trimmed = sql.trim_start();
@@ -334,7 +334,7 @@ pub(crate) fn try_exec_repl_pub_query(
 
 fn pub_included_table_li(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   req_li: &[String],
 ) -> Vec<(String, String)> {
   let dir = engine.dir.borrow();

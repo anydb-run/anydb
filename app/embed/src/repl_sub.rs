@@ -5,6 +5,7 @@ use std::{rc::Rc, str::from_utf8};
 
 use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId};
 use anydb_catalog::{GeneratedKind, TableMeta};
+use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
 use anydb_fts::TiKvGinStore;
 use anydb_index::Handle;
@@ -16,7 +17,6 @@ use anydb_pg_repl::{
   REPL_INBOUND_SOURCE, Result as ReplResult, SslMode, SubscriberCfg, decode_inbound_row,
   parse_text_copy_line,
 };
-use anydb_pg_spi::SessionAuth;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{Either, select, spawn_local, time::sleep};
 use hio_sync::AbortToken;
@@ -973,7 +973,7 @@ impl InboundSink for EmbedInboundSink {
 /// or when [`EngineCtx`] drops.
 pub(crate) fn spawn_subscription(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   entry: &SubscriptionEntry,
 ) {
   if !entry.enabled || entry.conninfo.trim().is_empty() {

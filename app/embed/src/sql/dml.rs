@@ -17,6 +17,7 @@ use anydb_base::{
   OwnedDatum, PgArray, PgArrayBuilder, PgNumeric, SqlType, TableId,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, GeneratedKind, TableMeta};
+use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, copy_to_text_row_li,
   dialect_policy, eval_expr, eval_expr_env, eval_expr_with_env, predicate_holds,
@@ -32,9 +33,9 @@ use anydb_pg_err::{
   SQLSTATE_QUERY_CANCELED, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
-  DecodeBuf, FormatCode, datum_matches, decode_pg_array_text, encode_datum_binary,
+  DecodeBuf, FormatCode, PgResult, datum_matches, decode_pg_array_text, encode_datum_binary,
+  pg_error,
 };
-use anydb_pg_spi::{PgResult, SessionAuth};
 use anydb_plan::{
   BindContext, ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeActionPlan,
   MergeNode, MergeWhenPlan, PlanId, PlanIr, PlanNode, PlanRef, ReturningOldNew, RoleContext,
@@ -230,7 +231,7 @@ pub(crate) async fn run_dml(
 /// Builds a synchronous [`PlSessionHost`] populated from current transaction state.
 pub(crate) async fn build_pl_host(
   engine: &EngineCtx,
-  auth: &SessionAuth,
+  auth: &SessionIdentity,
   txn: &mut SqlTxn,
   full_snapshot: bool,
   guc: &HashMap<String, String>,
@@ -447,7 +448,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         capture: None,
       })
       .await
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
   let mut out = Vec::new();
@@ -529,7 +530,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           host,
         })
         .await
-        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
       match before_act.action {
         Action::Skip => continue,
         Action::Proceed(rewritten) => {
@@ -547,7 +548,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     if has_generated && let Some(host) = pl_host.as_mut() {
       let mut img = to_row_image(&table, &row);
       recompute_generated_with_host(&table, &mut img, host)
-        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.0))?;
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
       from_row_image(&table, &img, &mut row);
       if has_triggers || has_gin {
         row_image = Some(img);
@@ -603,7 +604,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         } else {
           diag.with_constraint(constraint.as_str())
         };
-        return Err(diag);
+        return Err(diag.into());
       };
       let existing_parent = remap_row_if_needed(target_meta, &table, &existing);
       let existing_value = value_row(&existing_parent);
@@ -613,7 +614,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         && let Some(filter) = conflict.using_filter
         && !predicate_holds(plan_ref, filter, &combined, slot).map_err(exec_diag)?
       {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           SQLSTATE_INSUFFICIENT_PRIVILEGE,
           "new row violates row security policy",
         ));
@@ -628,7 +629,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           if (lock_mode.is_some() && written.contains(&conflict_key))
             || !touched.insert(conflict_key)
           {
-            return Err(PgErr::on_conflict_select_affects_row_twice());
+            return Err(Box::new(PgErr::on_conflict_select_affects_row_twice()));
           }
           if let Some(where_clause) = where_clause
             && !predicate_holds(plan_ref, *where_clause, &combined, slot).map_err(exec_diag)?
@@ -669,14 +670,14 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           let conflict_key = target_store.row_key(&existing_handle);
           if written.contains(&conflict_key) || !touched.insert(conflict_key.clone()) {
             return Err(
-              PgDiag::new(
+              Box::new(PgDiag::new(
                 SQLSTATE_CARDINALITY_VIOLATION,
                 "ON CONFLICT DO UPDATE command cannot affect row a second time",
               )
               .with_hint(
                 "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
               ),
-            );
+            ));
           }
           txn
             .lock_key_li(&[conflict_key], StoreLockStrength::Update, LockWait::Block)
@@ -718,7 +719,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
                 host,
               })
               .await
-              .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
             match before_upd.action {
               Action::Skip => continue,
               Action::Proceed(rewritten) => {
@@ -733,7 +734,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           if let Some(check) = insert.check {
             let updated_val_li = value_row(&updated_parent);
             if !predicate_holds(plan_ref, check, &updated_val_li, slot).map_err(exec_diag)? {
-              return Err(PgDiag::new(
+              return Err(pg_error(
                 SQLSTATE_INSUFFICIENT_PRIVILEGE,
                 "new row violates row security policy",
               ));
@@ -803,7 +804,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
               Some(img.clone()),
             )
             .await
-            .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
             after_row_li.push(AfterRowPending {
               event: Event::Update,
               old: Some(old_parent_img),
@@ -844,7 +845,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       if has_generated && let Some(host) = pl_host.as_mut() {
         let mut img = to_row_image(&table, &row);
         recompute_generated_with_host(&table, &mut img, host)
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.0))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
         from_row_image(&table, &img, &mut row);
         if has_triggers || has_gin {
           row_image = Some(img);
@@ -874,7 +875,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     if let Some(check) = insert.check {
       let row_val_li = value_row(&row);
       if !predicate_holds(plan_ref, check, &row_val_li, slot).map_err(exec_diag)? {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           SQLSTATE_INSUFFICIENT_PRIVILEGE,
           "new row violates row security policy",
         ));
@@ -914,7 +915,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     if has_triggers && let Some(img) = row_image {
       Tier2State::capture_transition_row(&mut capture, None, Some(img.clone()))
         .await
-        .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
       after_row_li.push(AfterRowPending {
         event: Event::Insert,
         old: None,
@@ -953,7 +954,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         capture: Some(&mut capture),
       })
       .await
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   if let Some(host) = pl_host.as_mut() {
     flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
@@ -1287,7 +1288,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         capture: None,
       })
       .await
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
   let assignment_li = assignment_li(plan_ref, update.assignment_li.clone())?;
@@ -1396,7 +1397,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         if let Some(col_meta) = table.column(assignment.col_id)
           && col_meta.attgenerated != GeneratedKind::None
         {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             "428C9",
             format!(
               "column \"{}\" can only be updated to DEFAULT",
@@ -1442,7 +1443,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
             host,
           })
           .await
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
         match before_act.action {
           Action::Skip => continue,
           Action::Proceed(rewritten) => {
@@ -1458,7 +1459,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       if has_generated && let Some(host) = pl_host.as_mut() {
         let mut img = to_row_image(&table, &new_value_li);
         recompute_generated_with_host(&table, &mut img, host)
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.0))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
         from_row_image(&table, &img, &mut new_value_li);
         if has_triggers || has_gin || has_checks {
           new_img = Some(img);
@@ -1468,7 +1469,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       if let Some(check) = update.check {
         let new_val_li = value_row(&new_value_li);
         if !predicate_holds(plan_ref, check, &new_val_li, slot).map_err(exec_diag)? {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
             "new row violates row security policy",
           ));
@@ -1542,7 +1543,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         let old_img = to_row_image(&table, &value_li);
         Tier2State::capture_transition_row(&mut capture, Some(old_img.clone()), Some(img.clone()))
           .await
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
         after_row_li.push(AfterRowPending {
           event: Event::Update,
           old: Some(old_img),
@@ -1581,7 +1582,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         capture: Some(&mut capture),
       })
       .await
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   if let Some(host) = pl_host.as_mut() {
     flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
@@ -1645,7 +1646,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         capture: None,
       })
       .await
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
   let store_li = collect_target_stores(bridge, &table, handle)?;
@@ -1746,7 +1747,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
               host,
             })
             .await
-            .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
           if matches!(before_act.action, Action::Skip) {
             continue;
           }
@@ -1769,7 +1770,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
       if let Some(img) = old_img {
         Tier2State::capture_transition_row(&mut capture, Some(img.clone()), None)
           .await
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
         after_row_li.push(AfterRowPending {
           event: Event::Delete,
           old: Some(img),
@@ -1808,7 +1809,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         capture: Some(&mut capture),
       })
       .await
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
     flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
   }
 
@@ -1891,7 +1892,7 @@ async fn run_merge(
         MergeActionPlan::Update { .. } | MergeActionPlan::Delete
       ) {
         if touched_li[index] {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_CARDINALITY_VIOLATION,
             "MERGE command cannot affect row a second time",
           ));
@@ -1905,7 +1906,7 @@ async fn run_merge(
             && !predicate_holds(plan_ref, using_filter, &value_row(target_row), slot)
               .map_err(exec_diag)?
           {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               SQLSTATE_INSUFFICIENT_PRIVILEGE,
               "new row violates row security policy",
             ));
@@ -1943,7 +1944,7 @@ async fn run_merge(
             && !predicate_holds(plan_ref, using_filter, &value_row(target_row), slot)
               .map_err(exec_diag)?
           {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               SQLSTATE_INSUFFICIENT_PRIVILEGE,
               "new row violates row security policy",
             ));
@@ -1952,12 +1953,12 @@ async fn run_merge(
             merge_updated_li(plan_ref, slot, &projection, target_row, action, &combined)?;
           let mut img = to_row_image(&table, &updated);
           recompute_generated_with_host(&table, &mut img, &mut pl_host)
-            .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.0))?;
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
           from_row_image(&table, &img, &mut updated);
           if let Some(check) = when.check
             && !predicate_holds(plan_ref, check, &value_row(&updated), slot).map_err(exec_diag)?
           {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               SQLSTATE_INSUFFICIENT_PRIVILEGE,
               "new row violates row security policy",
             ));
@@ -2020,12 +2021,12 @@ async fn run_merge(
             merge_insert_row(plan_ref, slot, &projection, &table, action, &combined)?;
           let mut img = to_row_image(&table, &inserted);
           recompute_generated_with_host(&table, &mut img, &mut pl_host)
-            .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.0))?;
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
           from_row_image(&table, &img, &mut inserted);
           if let Some(check) = when.check
             && !predicate_holds(plan_ref, check, &value_row(&inserted), slot).map_err(exec_diag)?
           {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               SQLSTATE_INSUFFICIENT_PRIVILEGE,
               "new row violates row security policy",
             ));
@@ -2082,12 +2083,12 @@ async fn run_merge(
           merge_insert_row(plan_ref, slot, &projection, &table, &when.action, &combined)?;
         let mut img = to_row_image(&table, &inserted);
         recompute_generated_with_host(&table, &mut img, &mut pl_host)
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.0))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
         from_row_image(&table, &img, &mut inserted);
         if let Some(check) = when.check
           && !predicate_holds(plan_ref, check, &value_row(&inserted), slot).map_err(exec_diag)?
         {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
             "new row violates row security policy",
           ));
@@ -2151,7 +2152,7 @@ async fn run_merge(
           && !predicate_holds(plan_ref, using_filter, &value_row(target_row), slot)
             .map_err(exec_diag)?
         {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
             "new row violates row security policy",
           ));
@@ -2181,7 +2182,7 @@ async fn run_merge(
           && !predicate_holds(plan_ref, using_filter, &value_row(target_row), slot)
             .map_err(exec_diag)?
         {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
             "new row violates row security policy",
           ));
@@ -2190,12 +2191,12 @@ async fn run_merge(
           merge_updated_li(plan_ref, slot, &projection, target_row, action, &combined)?;
         let mut img = to_row_image(&table, &updated);
         recompute_generated_with_host(&table, &mut img, &mut pl_host)
-          .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.0))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
         from_row_image(&table, &img, &mut updated);
         if let Some(check) = when.check
           && !predicate_holds(plan_ref, check, &value_row(&updated), slot).map_err(exec_diag)?
         {
-          return Err(PgDiag::new(
+          return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
             "new row violates row security policy",
           ));
@@ -2261,7 +2262,7 @@ async fn run_copy(
 ) -> PgResult<DmlOut> {
   if copy.from_stdin {
     let Some(table_id) = copy.table_id else {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         "COPY (query) FROM STDIN is not supported",
       ));
@@ -2269,7 +2270,7 @@ async fn run_copy(
     let table = bridge.table_meta(table_id)?;
     let projection = col_ref_li(plan_ref, copy.col_li.clone())?;
     if projection.is_empty() {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
         "COPY FROM STDIN requires at least one column",
       ));
@@ -2347,7 +2348,7 @@ async fn run_copy(
         } else {
           field_buf.clear();
           encode_datum_binary(cell.as_datum(), &mut field_buf)
-            .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+            .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
           let len = i32::try_from(field_buf.len())
             .map_err(|_| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "COPY field exceeds i32"))?;
           frame.extend_from_slice(&len.to_be_bytes());
@@ -2402,7 +2403,7 @@ fn copy_insert_sql(
   sql.push_str(" (");
   for (idx, col_id) in projection.iter().enumerate() {
     let Some(col) = table.column(*col_id) else {
-      return Err(PgDiag::new(
+      return Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
         "COPY column does not exist",
       ));
@@ -2552,7 +2553,7 @@ fn resolve_target_partition(
           ),
         )
       })?
-      .map_err(|err| PgDiag::new(SQLSTATE_CHECK_VIOLATION, err))?;
+      .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err))?;
     let child_meta = bridge
       .engine
       .dir
@@ -2593,7 +2594,7 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
       continue;
     }
     if row_value(row, col.col_id).is_null() {
-      return Err(
+      return Err(Box::new(
         PgDiag::new(
           SQLSTATE_NOT_NULL_VIOLATION,
           format!(
@@ -2603,7 +2604,7 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
         )
         .with_table(table.name.as_str())
         .with_column(col.name.as_str()),
-      );
+      ));
     }
   }
   for constraint in &table.constraint_li {
@@ -2612,7 +2613,7 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
         for cid in &constraint.col_li {
           if row_value(row, *cid).is_null() {
             let col_name = table.column(*cid).map_or("?", |c| c.name.as_str());
-            return Err(
+            return Err(Box::new(
               PgDiag::new(
                 SQLSTATE_NOT_NULL_VIOLATION,
                 format!("null value in column \"{col_name}\" violates not-null constraint"),
@@ -2620,7 +2621,7 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
               .with_table(table.name.as_str())
               .with_column(col_name)
               .with_constraint(constraint.name.as_str()),
-            );
+            ));
           }
         }
       }
@@ -2639,9 +2640,9 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
           };
           let ok = host
             .eval_row_expr(table, expr_sql, None, Some(check_img))
-            .map_err(|err| PgDiag::new(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
+            .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
           if matches!(ok, OwnedDatum::Bool(false)) {
-            return Err(
+            return Err(Box::new(
               PgDiag::new(
                 SQLSTATE_CHECK_VIOLATION,
                 format!(
@@ -2652,7 +2653,7 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
               )
               .with_table(table.name.as_str())
               .with_constraint(constraint.name.as_str()),
-            );
+            ));
           }
         }
       }
@@ -2724,7 +2725,7 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
       })
     };
     if !matched {
-      return Err(
+      return Err(Box::new(
         PgDiag::new(
           SQLSTATE_FOREIGN_KEY_VIOLATION,
           format!(
@@ -2735,7 +2736,7 @@ async fn validate_row_constraints(args: ValidateRowArgs<'_>) -> PgResult<()> {
         )
         .with_table(table.name.as_str())
         .with_constraint(fk.name.as_str()),
-      );
+      ));
     }
   }
 
@@ -2747,7 +2748,7 @@ fn check_enum_label(item: &anydb_catalog::EnumTypeMeta, value: &OwnedDatum) -> P
   match value {
     OwnedDatum::Text(text) => {
       if !item.has_label(text.as_str()) {
-        return Err(PgDiag::new(
+        return Err(pg_error(
           "22P02",
           format!(
             "invalid input value for enum {}: \"{}\"",
@@ -2894,7 +2895,7 @@ fn apply_default_li(
     };
     let raw = host
       .eval_row_expr(table, expr.as_str(), None, None)
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     *value = coerce_for_column(meta, raw)?;
   }
   Ok(())
@@ -2968,28 +2969,28 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
             .sql_type()
             .is_some_and(|actual| datum_matches(target_elem, actual))
           {
-            return Err(PgDiag::new("42804", "array element type mismatch"));
+            return Err(pg_error("42804", "array element type mismatch"));
           }
           coerced_li.push(coerced);
         }
         let has_null = coerced_li.iter().any(OwnedDatum::is_null);
         let mut builder =
           PgArrayBuilder::with_dim_li(target_elem, &dim_li, &lbound_li, has_null, 0)
-            .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+            .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         for item in coerced_li {
           builder
             .push_datum(item.as_datum())
-            .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+            .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         }
         Ok(OwnedDatum::Array(builder.finish()))
       }
       OwnedDatum::Text(text) => {
         let elem = col.elem_type.unwrap_or(SqlType::Text);
         let arr = decode_pg_array_text(elem, text.as_bytes())
-          .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         Ok(OwnedDatum::Array(arr))
       }
-      _ => Err(PgDiag::new("42804", "column requires an array value")),
+      _ => Err(pg_error("42804", "column requires an array value")),
     };
   }
   if col.pg_type == SqlType::Vector {
@@ -2997,7 +2998,7 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
       OwnedDatum::Vector(mut vec) => {
         for val in &mut vec {
           if !val.is_finite() {
-            return Err(PgDiag::new(
+            return Err(pg_error(
               SQLSTATE_INVALID_PARAMETER_VALUE,
               "vector element must be finite",
             ));
@@ -3012,7 +3013,7 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
         let mut buf = DecodeBuf::new();
         let datum = buf
           .decode_text(SqlType::Vector, text.as_bytes())
-          .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         Ok(OwnedDatum::from(datum))
       }
       other => Ok(other),
@@ -3075,7 +3076,7 @@ fn coerce_integer_datum(target: SqlType, value: OwnedDatum) -> PgResult<OwnedDat
     let mut buf = DecodeBuf::new();
     let datum = buf
       .decode_text(target, text.as_bytes())
-      .map_err(|err| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+      .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
     return Ok(OwnedDatum::from(datum));
   }
   let range_err = || {
@@ -3373,7 +3374,7 @@ pub(crate) fn col_pos_map(table: &TableMeta) -> Vec<(ColId, usize)> {
     .collect()
 }
 
-fn table_identity(engine: &EngineCtx, auth: &SessionAuth, table_id: TableId) -> Option<ColId> {
+fn table_identity(engine: &EngineCtx, auth: &SessionIdentity, table_id: TableId) -> Option<ColId> {
   engine
     .dir
     .borrow()
@@ -3381,7 +3382,7 @@ fn table_identity(engine: &EngineCtx, auth: &SessionAuth, table_id: TableId) -> 
     .and_then(|table| table.identity_col)
 }
 
-fn table_fk_li(engine: &EngineCtx, auth: &SessionAuth, table_id: TableId) -> Vec<ForeignKey> {
+fn table_fk_li(engine: &EngineCtx, auth: &SessionIdentity, table_id: TableId) -> Vec<ForeignKey> {
   engine
     .dir
     .borrow()
@@ -3418,7 +3419,7 @@ async fn alloc_auto_id(
     .auto_id
     .alloc_one(key, kind, super::util::unix_now_ms())
     .await
-    .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   Ok(AutoIdAlloc { key, kind, value })
 }
 
@@ -3480,7 +3481,7 @@ fn store_lock_strength(strength: ParserLockStrength) -> StoreLockStrength {
 
 fn check_abort(abort: &hio_sync::AbortToken) -> PgResult<()> {
   if abort.is_aborted() {
-    Err(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"))
+    Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"))
   } else {
     Ok(())
   }
@@ -3508,7 +3509,7 @@ async fn flush_after_row_li(
         capture: Some(capture),
       })
       .await
-      .map_err(|err| PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   Ok(())
 }

@@ -8,17 +8,15 @@
 use core::cell::Cell;
 use std::{collections::BTreeMap, error, rc::Rc, slice, time::Instant};
 
-use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx};
+use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling};
 use anydb_kv::{
   CdcBatch, CdcClient, CdcOp, KeyspaceCodec, KvError, KvResult, LocalRegionCache, LockResolver,
   MockCluster, MockTiKvClient, MockTxn, PessimisticReq, ReadMode, ResolveOutcome, TsoAlloc,
   TsoBatcher, TsoSource, TxnCfg, TxnMode, verify_primary_with,
 };
+use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
-use anydb_pg_spi::{
-  AuthLookup, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SessionAuth,
-};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{DeterministicRng, TestResult, exec_sql, pg_error, row_key};
 use hio::{MockRuntime, sync::AbortSource};
@@ -431,11 +429,9 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(
-      tenant.clone(),
-      database.clone(),
-      role.clone(),
-    ));
+    let auth = auth_lookup(tenant.clone(), database.clone(), role.clone())
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     exec_sql(
       &mut session,
@@ -540,7 +536,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
     let abort = AbortSource::new();
     let token = abort.token();
     let outcome = service
-      .handle_command(&auth, "IDENTIFY_SYSTEM", &token)
+      .handle_command(&auth, "IDENTIFY_SYSTEM", TimeoutBudget::empty(), &token)
       .await
       .map_err(pg_error)?;
     assert!(matches!(outcome, ReplOutcome::RowSet { .. }));
@@ -548,6 +544,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
       .handle_command(
         &auth,
         "CREATE_REPLICATION_SLOT verify_slot LOGICAL pgoutput",
+        TimeoutBudget::empty(),
         &token,
       )
       .await
@@ -557,7 +554,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
       let command =
         "START_REPLICATION SLOT verify_slot LOGICAL 0/0 (proto_version '4', origin 'none')";
       let outcome = service
-        .handle_command(&auth, command, &token)
+        .handle_command(&auth, command, TimeoutBudget::empty(), &token)
         .await
         .map_err(pg_error)?;
       let ReplOutcome::Stream(mut stream) = outcome else {
@@ -573,12 +570,12 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
       let mut frame_cnt = 0_u32;
       for _ in 0..4 {
         match stream.next_frame(&round_token).await.map_err(pg_error)? {
-          Some(ReplFrame::Done) | None => break,
+          None => break,
           Some(_) => frame_cnt = frame_cnt.saturating_add(1),
         }
       }
       assert!(frame_cnt >= 1, "round {round} did not emit CopyBothStart");
-      stream.finish().await.map_err(pg_error)?;
+      stream.finish(&token).await.map_err(pg_error)?;
     }
     let parsed =
       parse("START_REPLICATION SLOT verify_slot LOGICAL 0/0 (proto_version '4', origin 'none')")?;

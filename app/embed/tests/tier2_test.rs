@@ -12,7 +12,7 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn sql<T>(out: anydb_pg_spi::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
@@ -425,7 +425,11 @@ fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult
   tier2.listen(session, channel)?;
   tier2.deliver_from(4242, &[Notification::new(channel, "own")?]);
   assert_eq!(
-    tier2.take_pending(session),
+    tier2
+      .take_pending(session)
+      .into_iter()
+      .map(|(pid, ch, payload)| (pid, ch.to_string(), payload.to_string()))
+      .collect::<Vec<_>>(),
     vec![(4242, String::from(channel), String::from("own"))]
   );
   assert!(tier2.take_pending(session).is_empty());

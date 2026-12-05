@@ -8,7 +8,7 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn sql<T>(out: anydb_pg_spi::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 

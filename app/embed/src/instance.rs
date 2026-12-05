@@ -7,7 +7,7 @@ use core::{
 use std::{path::PathBuf, rc::Rc, sync::OnceLock, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EffectiveTimeout, LeaseOwnerId, RoleId, RoleScope, TenantId, TimeoutBudget,
+  DatabaseId, EffectiveTimeout, EngineKind, LeaseOwnerId, RoleId, TenantId, TimeoutBudget,
   TimeoutCfg, UsageSlice,
 };
 use anydb_catalog::{
@@ -15,13 +15,12 @@ use anydb_catalog::{
   usage_current_key, usage_lease_key,
 };
 use anydb_ddl::{GcAdvance, GcQueue, Result as DdlResult};
+use anydb_engine_spi::{EngineLoginReq, SessionIdentity};
 use anydb_kv::{
   CdcBatch, CdcClient, GcCoordinator, GcPd, GrpcCdcSource, KvClient, KvResult, MockCluster,
 };
 use anydb_pg_binder::rls::Cmd as RlsCmd;
-use anydb_pg_spi::{
-  AuthLookupSpi, ExecOutput, LoginReq, PgResult, SessionAuth, SqlSessionSpi, TxnState,
-};
+use anydb_pg_proto::{AuthLookupSpi, ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PgPlugin, PluginSet};
 use anydb_usage::UsageRollup;
@@ -39,7 +38,7 @@ use hio_trait::IoDriver;
 use ihash::HashMap;
 
 use crate::{
-  auth::EmbedAuthLookup,
+  auth::{EmbedAuthLookup, session_identity},
   config::AnyDbConfig,
   engine::EngineCtx,
   error::{Error, Result},
@@ -648,7 +647,7 @@ pub struct AnyDbInstance {
   core_li: Vec<CoreSpec>,
   engine: Rc<EngineCtx>,
   auth: EmbedAuthLookup,
-  default_auth: SessionAuth,
+  default_auth: SessionIdentity,
   mesh: CrossCore,
   usage_tx: MAsyncTx<mpmc::Ring<UsageFlushMsg>>,
   usage_rx: MAsyncRx<mpmc::Ring<UsageFlushMsg>>,
@@ -1153,7 +1152,8 @@ impl AnyDbInstance {
     database: &str,
     role: &str,
   ) -> PgResult<SessionHandle> {
-    let req = LoginReq {
+    let req = EngineLoginReq {
+      engine: EngineKind::Pg,
       role_name: role,
       database_name: database,
       tenant_hint: Some(tenant),
@@ -1161,8 +1161,13 @@ impl AnyDbInstance {
       is_tls: false,
       default_tenant: Some(DEFAULT_TENANT),
     };
-    let lookup = self.auth.lookup(&req).await?;
-    let auth = SessionAuth::new(&lookup);
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let lookup = self
+      .auth
+      .lookup(&req, TimeoutBudget::empty(), &token)
+      .await?;
+    let auth = lookup.identity;
     let _ = &self.cfg;
     Ok(SessionHandle::new(Rc::clone(&self.engine), auth))
   }
@@ -1184,7 +1189,7 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
     ExecOutput::Command { cmd_tag } => QueryOutcome {
       col_li: Vec::new(),
       row_li: Vec::new(),
-      tag: cmd_tag,
+      tag: cmd_tag.into_owned(),
       suspended: false,
     },
     ExecOutput::RowSet(batch) => QueryOutcome {
@@ -1194,7 +1199,7 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
         .iter()
         .map(|row| row.iter().map(|value| value.map(<[u8]>::to_vec)).collect())
         .collect(),
-      tag: batch.cmd_tag,
+      tag: batch.cmd_tag.into_owned(),
       suspended: batch.suspended,
     },
     ExecOutput::CopyIn { .. } => QueryOutcome {
@@ -1203,23 +1208,10 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
       tag: String::from("COPY 0"),
       suspended: false,
     },
-    ExecOutput::CopyOut {
-      binary,
-      chunk_li,
-      cmd_tag,
-      ..
-    } => QueryOutcome {
+    ExecOutput::CopyOut(start) => QueryOutcome {
       col_li: vec![String::from("COPY")],
-      row_li: chunk_li
-        .into_iter()
-        .map(|mut chunk| {
-          if !binary && chunk.last() == Some(&b'\n') {
-            chunk.pop();
-          }
-          vec![Some(chunk)]
-        })
-        .collect(),
-      tag: cmd_tag,
+      row_li: Vec::new(),
+      tag: start.cmd_tag.into_owned(),
       suspended: false,
     },
   }
@@ -1237,7 +1229,7 @@ pub struct SessionHandle {
 impl SessionHandle {
   /// Wraps one authenticated session.
   #[must_use]
-  pub fn new(engine: Rc<EngineCtx>, auth: SessionAuth) -> Self {
+  pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity) -> Self {
     Self {
       session: EmbedSqlSession::new(engine, auth),
       _not_send: PhantomData,
@@ -1246,13 +1238,13 @@ impl SessionHandle {
 
   /// Authentication facts of the bound session.
   #[inline]
-  pub const fn auth(&self) -> &SessionAuth {
+  pub const fn auth(&self) -> &SessionIdentity {
     self.session.auth()
   }
 
   /// Current transaction status.
   #[inline]
-  pub fn txn_status(&self) -> TxnState {
+  pub fn txn_status(&self) -> TransactionStatus {
     self.session.txn_status()
   }
 
@@ -1319,35 +1311,37 @@ impl SessionHandle {
       let abort = AbortSource::new();
       let token = abort.token();
       let out = self.session.execute_simple(sql, budget, &token).await?;
-      Ok(
-        out
-          .into_iter()
-          .next()
-          .map_or_else(QueryOutcome::default, own_output),
-      )
+      match out.into_iter().next() {
+        Some(ExecOutput::CopyOut(start)) => {
+          let binary = start.binary;
+          let tag = start.cmd_tag.into_owned();
+          let mut row_li = Vec::new();
+          loop {
+            let Some(mut chunk) = self.session.next_copy_out(budget, &token).await? else {
+              break;
+            };
+            if !binary && chunk.last() == Some(&b'\n') {
+              chunk.pop();
+            }
+            row_li.push(vec![Some(chunk)]);
+          }
+          Ok(QueryOutcome {
+            col_li: vec![String::from("COPY")],
+            row_li,
+            tag,
+            suspended: false,
+          })
+        }
+        other => Ok(other.map_or_else(QueryOutcome::default, own_output)),
+      }
     })
     .await
   }
 }
 
 /// Builds the immutable facts of one seeded session.
-fn session_auth(tenant: &TenantMeta, database: &DatabaseMeta, role: &RoleMeta) -> SessionAuth {
-  SessionAuth {
-    tenant_id: tenant.tenant_id,
-    tenant_name: tenant.name.clone(),
-    db_id: database.db_id,
-    db_name: database.name.clone(),
-    role_id: role.role_id,
-    role_name: role.name.clone(),
-    scope: role.scope,
-    is_superuser: role.scope == RoleScope::ClusterSuperuser,
-    bypass_rls: role.bypass_rls,
-    can_replicate: role.can_replicate,
-    require_tls: tenant.require_tls,
-    tenant_ceiling: tenant.timeout_ceiling,
-    db_ceiling: database.timeout_ceiling,
-    role_ceiling: role.timeout_ceiling,
-  }
+fn session_auth(tenant: &TenantMeta, database: &DatabaseMeta, role: &RoleMeta) -> SessionIdentity {
+  session_identity(tenant, database, role)
 }
 
 /// Selects `worker_core_cnt + 1` CPUs for the instance.

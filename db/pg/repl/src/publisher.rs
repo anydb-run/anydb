@@ -1,0 +1,316 @@
+//! Outbound publisher: ordered CDC batches to `pgoutput` v1-v4 frames.
+//!
+//! The stream merges data and metadata events in one `(commit_ts, start_ts)`
+//! heap and drives the shared [`PgReplSink`], which owns the PostgreSQL wire
+//! encoding and the slot lease. Ordering, old-value completion and anti-loop
+//! filtering already happen inside `engine/cdc`; the heap here only merges the
+//! metadata stream that the catalog emits beside the data feed.
+
+use std::collections::VecDeque;
+
+use anydb_cdc::ResolvedHeap;
+use anydb_kv::CdcEvent;
+use anydb_pg_err::PgDiag;
+use anydb_pg_proto::{PgOutputVersion, PgResult, ReplFrame, ReplStreamSpi};
+use hio::{Either, select};
+use hio_sync::AbortToken;
+
+use crate::{
+  backend::{ChangeBatch, MetaEvent, ReplBackend, ReplConfig},
+  command::Origin,
+  error::Result,
+  lsn::{LsnTsoCodec, lsn_text},
+  sink::{PgReplSink, RowChange},
+  slot::SlotState,
+};
+
+/// One buffered event in publication order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StreamItem {
+  /// Committed data change.
+  Data(CdcEvent),
+  /// Mode A truncate or DDL invalidation.
+  Meta(MetaEvent),
+}
+
+/// One transaction whose `Begin` reached the wire but whose rows are still
+/// being produced. Keeping the cursor here lets `next_frame` drain the frame
+/// queue between items, so the 64 MiB bound is real backpressure instead of a
+/// hard failure for large transactions.
+struct TxnPending {
+  commit_ts: u64,
+  start_ts: u64,
+  item_li: VecDeque<StreamItem>,
+  begun: bool,
+}
+
+/// One step of a pending transaction.
+enum TxnStep {
+  Begin { commit_ts: u64, start_ts: u64 },
+  Item { commit_ts: u64, item: StreamItem },
+  Commit { commit_ts: u64 },
+}
+
+/// Negotiated options of one outbound stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSetup {
+  /// Negotiated `pgoutput` version.
+  pub version: PgOutputVersion,
+  /// Decoding origin requested by the subscriber.
+  pub origin: Origin,
+  /// Publication table OIDs; `None` publishes every table.
+  pub publication_oid_li: Option<Vec<u32>>,
+  /// Whether tuples use the binary representation.
+  pub binary: bool,
+  /// Whether the subscriber negotiated streaming transactions.
+  pub streaming: bool,
+  /// Whether the subscriber negotiated two-phase messages.
+  pub two_phase: bool,
+  /// Whether the subscriber requested logical decoding messages.
+  pub logical_message: bool,
+}
+
+/// Outbound replication stream owned by one PostgreSQL session.
+pub struct PgReplStream<B: ReplBackend> {
+  sink: PgReplSink<B>,
+  heap: ResolvedHeap<StreamItem>,
+  resolved_ts: u64,
+  poll_ts: u64,
+  started: bool,
+  finished: bool,
+  txn: Option<TxnPending>,
+  /// Reusable buffer backing the borrowed [`ReplFrame::CopyData`] payload.
+  frame_buf: Vec<u8>,
+}
+
+impl<B: ReplBackend> PgReplStream<B> {
+  /// Creates a stream continuing `slot`.
+  #[must_use]
+  pub fn new(backend: B, cfg: ReplConfig, slot: SlotState, setup: StreamSetup) -> Self {
+    let poll_ts = slot.confirmed_commit_ts;
+    Self {
+      sink: PgReplSink::new(backend, cfg, slot, setup),
+      heap: ResolvedHeap::new(),
+      resolved_ts: 0,
+      poll_ts,
+      started: false,
+      finished: false,
+      txn: None,
+      frame_buf: Vec::new(),
+    }
+  }
+
+  /// Confirmed position of the slot.
+  #[inline]
+  pub const fn slot(&self) -> &SlotState {
+    self.sink.slot()
+  }
+
+  /// Whether streaming transactions were negotiated.
+  #[inline]
+  pub const fn streaming(&self) -> bool {
+    self.sink.streaming()
+  }
+
+  /// Whether two-phase messages were negotiated.
+  #[inline]
+  pub const fn two_phase(&self) -> bool {
+    self.sink.two_phase()
+  }
+
+  /// Whether logical decoding messages were requested.
+  #[inline]
+  pub const fn logical_message(&self) -> bool {
+    self.sink.logical_message()
+  }
+
+  /// Polls one batch and merges it into the heap.
+  ///
+  /// Returns `false` only when the backend signalled the end of the stream;
+  /// `true` means a batch was absorbed, even if it carried no event that is
+  /// resolved yet.
+  async fn fill(&mut self) -> Result<bool> {
+    self.sink.ensure_lease().await?;
+    let Some(batch) = self.sink.poll_batch(self.poll_ts).await? else {
+      return Ok(false);
+    };
+    self.absorb(batch);
+    Ok(true)
+  }
+
+  /// Merges one batch into the ordered heap.
+  ///
+  /// `poll_ts` follows the resolved watermark only. An event may commit later
+  /// than the current watermark; advancing the poll position to its
+  /// `commit_ts` would skip every commit in between on the next poll.
+  fn absorb(&mut self, batch: ChangeBatch) {
+    self.resolved_ts = self.resolved_ts.max(batch.resolved_ts);
+    self.poll_ts = self.poll_ts.max(batch.resolved_ts);
+    for event in batch.event_li {
+      self
+        .heap
+        .push(event.commit_ts, event.start_ts, StreamItem::Data(event));
+    }
+    for meta in batch.meta_li {
+      self.heap.push(meta.commit_ts(), 0, StreamItem::Meta(meta));
+    }
+  }
+
+  /// Starts one transaction whose commit position is resolved.
+  fn start_txn(&mut self) -> bool {
+    let Some(first) = self.heap.pop_ready(self.resolved_ts) else {
+      return false;
+    };
+    let commit_ts = first.commit_ts;
+    let mut item_li = VecDeque::new();
+    item_li.push_back(first.item);
+    while self.heap.peek_commit_ts() == Some(commit_ts) {
+      if let Some(entry) = self.heap.pop() {
+        item_li.push_back(entry.item);
+      }
+    }
+    self.txn = Some(TxnPending {
+      commit_ts,
+      start_ts: first.start_ts,
+      item_li,
+      begun: false,
+    });
+    true
+  }
+
+  /// Advances the pending transaction by one message and returns.
+  ///
+  /// At most one item is applied per call, which lets `next_frame` drain the
+  /// queued frames before the next item is encoded. A transaction larger than
+  /// the buffer bound therefore streams instead of failing.
+  async fn step_txn(&mut self) -> Result<()> {
+    let step = {
+      let Some(txn) = self.txn.as_mut() else {
+        return Ok(());
+      };
+      if !txn.begun {
+        txn.begun = true;
+        TxnStep::Begin {
+          commit_ts: txn.commit_ts,
+          start_ts: txn.start_ts,
+        }
+      } else if let Some(item) = txn.item_li.pop_front() {
+        TxnStep::Item {
+          commit_ts: txn.commit_ts,
+          item,
+        }
+      } else {
+        TxnStep::Commit {
+          commit_ts: txn.commit_ts,
+        }
+      }
+    };
+    match step {
+      TxnStep::Begin {
+        commit_ts,
+        start_ts,
+      } => self.sink.begin_txn(commit_ts, start_ts),
+      TxnStep::Item { commit_ts, item } => match item {
+        StreamItem::Meta(meta) => self.sink.apply_meta(commit_ts, &meta).await,
+        StreamItem::Data(event) => {
+          let change = RowChange::from_event(&event);
+          self.sink.apply_row(commit_ts, &change).await
+        }
+      },
+      TxnStep::Commit { commit_ts } => {
+        self.txn = None;
+        self.sink.commit_txn(commit_ts)
+      }
+    }
+  }
+}
+
+impl<B: ReplBackend> ReplStreamSpi for PgReplStream<B> {
+  async fn next_frame(&mut self, abort: &AbortToken) -> PgResult<Option<ReplFrame<'_>>> {
+    if !self.started {
+      self.started = true;
+      return Ok(Some(ReplFrame::CopyBothStart));
+    }
+    loop {
+      if let Some(body) = self.sink.pop_queued() {
+        self.frame_buf = body;
+        return Ok(Some(ReplFrame::CopyData(&self.frame_buf)));
+      }
+      if self.finished {
+        return Ok(None);
+      }
+      if abort.is_aborted() {
+        self.finished = true;
+        self
+          .sink
+          .persist_finish()
+          .await
+          .map_err(|err| Box::new(PgDiag::from(err)))?;
+        return Ok(None);
+      }
+      if self.txn.is_some() {
+        // Boxing keeps the per-message apply state off the caller's stack;
+        // a publisher future is otherwise embedded whole in the session loop.
+        Box::pin(self.step_txn())
+          .await
+          .map_err(|err| Box::new(PgDiag::from(err)))?;
+        continue;
+      }
+      if self.start_txn() {
+        continue;
+      }
+      let has_more = match select(Box::pin(self.fill()), abort.aborted()).await {
+        Either::Left(res) => res.map_err(|err| Box::new(PgDiag::from(err)))?,
+        Either::Right(()) => false,
+      };
+      if !has_more {
+        self.finished = true;
+        self
+          .sink
+          .persist_finish()
+          .await
+          .map_err(|err| Box::new(PgDiag::from(err)))?;
+        return Ok(None);
+      }
+      // A batch may only buffer events above the resolved watermark, or carry
+      // nothing at all; keep polling instead of ending the stream early.
+      if self.start_txn() {
+        continue;
+      }
+      if self
+        .sink
+        .queue_keepalive()
+        .map_err(|err| Box::new(PgDiag::from(err)))?
+      {
+        continue;
+      }
+    }
+  }
+
+  async fn on_standby_status(&mut self, data: &[u8], _abort: &AbortToken) -> PgResult<()> {
+    self
+      .sink
+      .on_standby_status(data)
+      .await
+      .map_err(|err| Box::new(PgDiag::from(err)))?;
+    Ok(())
+  }
+
+  async fn finish(&mut self, _abort: &AbortToken) -> PgResult<()> {
+    if !self.finished {
+      self.finished = true;
+      self
+        .sink
+        .persist_finish()
+        .await
+        .map_err(|err| Box::new(PgDiag::from(err)))?;
+    }
+    Ok(())
+  }
+}
+
+/// Position after which the stream may resume.
+#[inline]
+pub fn resume_text(commit_ts: u64) -> String {
+  lsn_text(LsnTsoCodec::end_lsn(commit_ts))
+}

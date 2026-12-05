@@ -2,9 +2,9 @@
 
 use std::{error, rc::Rc};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_spi::{AuthLookup, ExecOutput, RowBatch, SessionAuth, SqlSessionSpi};
+use anydb_pg_proto::{ExecOutput, RowBatch, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -15,7 +15,7 @@ async fn new_session() -> Result<(Rc<EngineCtx>, EmbedSqlSession), Box<dyn error
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+  let auth = auth_lookup(tenant, database, role).identity.clone();
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
   Ok((engine, session))
 }

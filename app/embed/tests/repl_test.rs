@@ -5,21 +5,20 @@ use std::{error, rc::Rc, time::Instant};
 
 use anydb::{
   AnyDbConfig, EmbedInboundSink, EmbedReplBackend, EmbedSqlSession, EngineCtx, InboundSinkStorage,
-  parse_conninfo,
+  auth::auth_lookup, parse_conninfo,
 };
 use anydb_base::{ColId, SqlType, TimeoutBudget, TimeoutCeiling, now_us};
 use anydb_fts::TiKvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_pg_proto::{
-  COLUMN_FLAG_PART_OF_KEY, OldTuple, PgOutputColumn, PgOutputMsg, PgOutputVersion, ReplMsg,
-  TupleData, TupleValue,
+  COLUMN_FLAG_PART_OF_KEY, ExecOutput, OldTuple, PgOutputColumn, PgOutputMsg, PgOutputVersion,
+  ReplFrame, ReplMsg, ReplStreamSpi, SqlSessionSpi, TupleData, TupleValue,
 };
 use anydb_pg_repl::{
   InboundColumn, InboundRelation, InboundRow, InboundSink, InboundState, Origin, PgReplStream,
   ReplBackend, ReplConfig, SlotState, SnapshotRecord, SslMode, StreamSetup, slot_key, snapshot_key,
 };
-use anydb_pg_spi::{AuthLookup, ExecOutput, ReplFrame, ReplStreamSpi, SessionAuth, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -152,7 +151,7 @@ fn subscription_ddl_parses_options_and_cleans_up() -> TestResult {
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant.clone(), database.clone(), role));
+    let auth = auth_lookup(tenant.clone(), database.clone(), role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(
@@ -203,7 +202,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant.clone(), database.clone(), role));
+    let auth = auth_lookup(tenant.clone(), database.clone(), role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(
@@ -535,7 +534,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
       .map_err(|d| format!("{} ({})", d.message, d.sqlstate))?
     {
       if let ReplFrame::CopyData(raw) = frame
-        && let ReplMsg::XLogData { data, .. } = ReplMsg::parse(&raw)?
+        && let ReplMsg::XLogData { data, .. } = ReplMsg::parse(raw)?
       {
         let parsed = PgOutputMsg::parse(PgOutputVersion::V4, data)?;
         assert!(
@@ -560,7 +559,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant.clone(), database.clone(), role));
+    let auth = auth_lookup(tenant.clone(), database.clone(), role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(
@@ -726,7 +725,9 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant.clone(), database.clone(), role));
+    let auth = auth_lookup(tenant.clone(), database.clone(), role)
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(
@@ -888,7 +889,7 @@ fn pgadmin_catalog_surfaces_publication_subscription_and_trigger() -> TestResult
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant.clone(), database.clone(), role));
+    let auth = auth_lookup(tenant.clone(), database.clone(), role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     for sql in [

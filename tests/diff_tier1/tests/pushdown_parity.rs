@@ -15,7 +15,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
 use anydb_base::{
   DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, StorageTier, TableId, TenantId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
@@ -29,7 +29,6 @@ use anydb_kv::{
   CoprRow, CoprValue, DagPlan, KvBackend, MockCluster, MockTiKvClient, column_ref, order_by,
 };
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
-use anydb_pg_spi::{AuthLookup, SessionAuth};
 use anydb_plan::{
   AggFunc, BindContext, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
   opt::{LocalExec, PgSplitter, SplitterCtx, TiKvExec},
@@ -205,7 +204,7 @@ async fn seeded_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
   let (tenant, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+  let auth = auth_lookup(tenant, database, role).identity.clone();
   let mut session = EmbedSqlSession::new(engine, auth);
   run_sql(
     &mut session,

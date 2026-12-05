@@ -16,7 +16,7 @@ workspace = true
 [features]
 default = ["server"]
 # Transport-server seam: the SPI traits stay usable by pure logic crates
-# (`engine/tenant`, `engine/usage`, `engine/cdc`, `pg/spi`) without pulling the
+# (`engine/tenant`, `engine/usage`, `engine/cdc`, `db/pg/proto`) without pulling the
 # kernel network drivers or rustls.
 server = ["dep:hio"]
 

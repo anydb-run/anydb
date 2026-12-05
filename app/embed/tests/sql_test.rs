@@ -7,19 +7,21 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx};
-use anydb_base::{RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
-use anydb_pg_spi::{AuthLookup, ExecOutput, SessionAuth, SqlSessionSpi, TxnState};
+use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_base::{Oid, RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_proto::{
+  BindReq, ExecOutput, SqlSessionSpi, TransactionStatus, borrowed_param_li, format_code_li,
+};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn sql<T>(out: anydb_pg_spi::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn diag(error: anydb_pg_err::PgDiag) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
@@ -28,7 +30,7 @@ async fn new_session() -> Result<(Rc<EngineCtx>, EmbedSqlSession), Box<dyn error
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+  let auth = auth_lookup(tenant, database, role).identity.clone();
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
   Ok((engine, session))
 }
@@ -156,9 +158,9 @@ fn explicit_transaction_rolls_back() -> TestResult {
 fn extended_query_parameter_binds_text_value() -> TestResult {
   use std::rc::Rc;
 
-  use anydb::{EmbedSqlSession, EngineCtx};
+  use anydb::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
   use anydb_base::TimeoutCeiling;
-  use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi};
+  use anydb_pg_proto::SqlSessionSpi;
   use hio_sync::AbortSource;
 
   let rt = MockRuntime::new()?;
@@ -167,7 +169,7 @@ fn extended_query_parameter_binds_text_value() -> TestResult {
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(tenant, database, role));
+    let auth = auth_lookup(tenant, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let abort = AbortSource::new();
     sql(
@@ -190,12 +192,24 @@ fn extended_query_parameter_binds_text_value() -> TestResult {
     )?;
     sql(
       session
-        .parse("s", "SELECT v FROM t WHERE id = $1", &[20])
+        .parse(
+          "s",
+          "SELECT v FROM t WHERE id = $1",
+          &[Oid::new(20)],
+          TimeoutBudget::empty(),
+          &AbortSource::new().token(),
+        )
         .await,
     )?;
     sql(
       session
-        .bind("p", "s", &[], &[Some(b"1".to_vec())], &[])
+        .bind(BindReq {
+          portal: "p",
+          stmt: "s",
+          param_format_li: &format_code_li(&[]),
+          param_val_li: &borrowed_param_li(&[Some(b"1".to_vec())]),
+          result_format_li: &format_code_li(&[]),
+        })
         .await,
     )?;
     let out = sql(
@@ -372,7 +386,7 @@ fn multi_statement_error_rolls_back_the_explicit_transaction() -> TestResult {
     .await
     .expect_err("the duplicate key must abort the batch");
     assert!(err.to_string().contains("23505"));
-    assert_eq!(session.txn_status(), TxnState::Failed);
+    assert_eq!(session.txn_status(), TransactionStatus::FailedTransaction);
     run_sql(&mut session, "ROLLBACK", TimeoutBudget::empty()).await?;
     let out = run_sql(
       &mut session,
@@ -406,10 +420,21 @@ fn suspended_portal_never_replays_the_dml() -> TestResult {
         "s",
         "INSERT INTO t (id, v) VALUES (1, 'a') RETURNING id",
         &[],
+        TimeoutBudget::empty(),
+        &AbortSource::new().token(),
       )
       .await
       .map_err(diag)?;
-    session.bind("p", "s", &[], &[], &[]).await.map_err(diag)?;
+    session
+      .bind(BindReq {
+        portal: "p",
+        stmt: "s",
+        param_format_li: &format_code_li(&[]),
+        param_val_li: &borrowed_param_li(&[]),
+        result_format_li: &format_code_li(&[]),
+      })
+      .await
+      .map_err(diag)?;
     let first = session
       .execute_portal("p", 1, TimeoutBudget::empty(), &abort.token())
       .await
@@ -447,8 +472,26 @@ fn portal_timeout_is_checked_before_binding() -> TestResult {
   rt.block_on(async {
     let (_engine, mut session) = new_session().await?;
     let abort = AbortSource::new();
-    session.parse("s", "SELECT 1", &[]).await.map_err(diag)?;
-    session.bind("p", "s", &[], &[], &[]).await.map_err(diag)?;
+    session
+      .parse(
+        "s",
+        "SELECT 1",
+        &[],
+        TimeoutBudget::empty(),
+        &AbortSource::new().token(),
+      )
+      .await
+      .map_err(diag)?;
+    session
+      .bind(BindReq {
+        portal: "p",
+        stmt: "s",
+        param_format_li: &format_code_li(&[]),
+        param_val_li: &borrowed_param_li(&[]),
+        result_format_li: &format_code_li(&[]),
+      })
+      .await
+      .map_err(diag)?;
     let past = Instant::now()
       .checked_sub(Duration::from_secs(1))
       .unwrap_or_else(Instant::now);
@@ -489,7 +532,7 @@ fn statement_timeout_rolls_back_an_explicit_transaction() -> TestResult {
       .await
       .expect_err("the statement must time out");
     assert!(err.to_string().contains("57014"));
-    assert_eq!(session.txn_status(), TxnState::Failed);
+    assert_eq!(session.txn_status(), TransactionStatus::FailedTransaction);
     run_sql(&mut session, "ROLLBACK", TimeoutBudget::empty()).await?;
     let out = run_sql(
       &mut session,
@@ -569,7 +612,9 @@ fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let alice_auth = SessionAuth::new(&AuthLookup::new(tenant.clone(), database.clone(), role));
+    let alice_auth = auth_lookup(tenant.clone(), database.clone(), role)
+      .identity
+      .clone();
     let mut alice = EmbedSqlSession::new(Rc::clone(&engine), alice_auth);
     for stmt in [
       "CREATE TABLE rls_items (id int8 PRIMARY KEY, owner text, val int8)",
@@ -593,7 +638,7 @@ fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
       .await?;
     let mut bob = EmbedSqlSession::new(
       Rc::clone(&engine),
-      SessionAuth::new(&AuthLookup::new(tenant, database, bob_role)),
+      auth_lookup(tenant, database, bob_role).identity.clone(),
     );
     let abort = AbortSource::new();
 
@@ -1025,33 +1070,27 @@ fn extended_param_inference_and_dml_text_literal_coercion_work() -> TestResult {
 
     sql(
       session
-        .parse(
-          "ins_stmt",
-          "INSERT INTO tpcc_ts (k, ts) VALUES ($1, $2)",
-          &[],
-        )
+        .parse("ins_stmt", "INSERT INTO tpcc_ts (k, ts) VALUES ($1, $2)", &[], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
-    let (ins_oid_li, ins_col_li) = sql(session.describe_stmt("ins_stmt").await)?;
+    let desc = sql(session.describe_stmt("ins_stmt").await)?;
+    let (ins_oid_li, ins_col_li) = (desc.param_oid_li, desc.field_li);
     assert_eq!(
       ins_oid_li,
-      vec![SqlType::Varchar.oid().0, SqlType::Timestamp.oid().0]
+      vec![SqlType::Varchar.oid(), SqlType::Timestamp.oid()]
     );
     assert!(ins_col_li.is_empty());
 
     sql(
       session
-        .parse(
-          "sel_stmt",
-          "SELECT k, ts FROM tpcc_ts WHERE k = $1 LIMIT $2",
-          &[],
-        )
+        .parse("sel_stmt", "SELECT k, ts FROM tpcc_ts WHERE k = $1 LIMIT $2", &[], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
-    let (sel_oid_li, sel_col_li) = sql(session.describe_stmt("sel_stmt").await)?;
+    let desc = sql(session.describe_stmt("sel_stmt").await)?;
+    let (sel_oid_li, sel_col_li) = (desc.param_oid_li, desc.field_li);
     assert_eq!(
       sel_oid_li,
-      vec![SqlType::Varchar.oid().0, SqlType::Int8.oid().0]
+      vec![SqlType::Varchar.oid(), SqlType::Int8.oid()]
     );
     assert_eq!(sel_col_li.len(), 2);
 
@@ -1118,16 +1157,12 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse(
-          "pk_sel",
-          "SELECT k, v FROM kv_users WHERE k = $1",
-          &[SqlType::Varchar.oid().0],
-        )
+        .parse("pk_sel", "SELECT k, v FROM kv_users WHERE k = $1", &[SqlType::Varchar.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(
       session
-        .bind("p_sel", "pk_sel", &[0], &[Some(b"user0003".to_vec())], &[0, 0])
+        .bind(BindReq { portal: "p_sel", stmt: "pk_sel", param_format_li: &format_code_li(&[0]), param_val_li: &borrowed_param_li(&[Some(b"user0003".to_vec())]), result_format_li: &format_code_li(&[0, 0]) })
         .await,
     )?;
     let sel_out = sql(session.execute_portal("p_sel", 0, budget, &token).await)?;
@@ -1140,22 +1175,12 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse(
-          "pk_sys_sel",
-          "SELECT tableoid, xmin, k, v FROM kv_users WHERE k = $1",
-          &[SqlType::Varchar.oid().0],
-        )
+        .parse("pk_sys_sel", "SELECT tableoid, xmin, k, v FROM kv_users WHERE k = $1", &[SqlType::Varchar.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(
       session
-        .bind(
-          "p_sys_sel",
-          "pk_sys_sel",
-          &[0],
-          &[Some(b"user0003".to_vec())],
-          &[0, 0, 0, 0],
-        )
+        .bind(BindReq { portal: "p_sys_sel", stmt: "pk_sys_sel", param_format_li: &format_code_li(&[0]), param_val_li: &borrowed_param_li(&[Some(b"user0003".to_vec())]), result_format_li: &format_code_li(&[0, 0, 0, 0]) })
         .await,
     )?;
     let sys_out = sql(session.execute_portal("p_sys_sel", 0, budget, &token).await)?;
@@ -1177,22 +1202,12 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse(
-          "pk_upd",
-          "UPDATE kv_users SET v = $1 WHERE k = $2",
-          &[SqlType::Varchar.oid().0, SqlType::Varchar.oid().0],
-        )
+        .parse("pk_upd", "UPDATE kv_users SET v = $1 WHERE k = $2", &[SqlType::Varchar.oid(), SqlType::Varchar.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(
       session
-        .bind(
-          "p_upd",
-          "pk_upd",
-          &[0, 0],
-          &[Some(b"c2".to_vec()), Some(b"user0003".to_vec())],
-          &[],
-        )
+        .bind(BindReq { portal: "p_upd", stmt: "pk_upd", param_format_li: &format_code_li(&[0, 0]), param_val_li: &borrowed_param_li(&[Some(b"c2".to_vec()), Some(b"user0003".to_vec())]), result_format_li: &format_code_li(&[]) })
         .await,
     )?;
     let upd_out = sql(session.execute_portal("p_upd", 0, budget, &token).await)?;
@@ -1203,22 +1218,12 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse(
-          "pk_rng",
-          "SELECT k, v FROM kv_users WHERE k >= $1 LIMIT $2",
-          &[SqlType::Varchar.oid().0, SqlType::Int8.oid().0],
-        )
+        .parse("pk_rng", "SELECT k, v FROM kv_users WHERE k >= $1 LIMIT $2", &[SqlType::Varchar.oid(), SqlType::Int8.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(
       session
-        .bind(
-          "p_rng",
-          "pk_rng",
-          &[0, 0],
-          &[Some(b"user0003".to_vec()), Some(b"2".to_vec())],
-          &[0, 0],
-        )
+        .bind(BindReq { portal: "p_rng", stmt: "pk_rng", param_format_li: &format_code_li(&[0, 0]), param_val_li: &borrowed_param_li(&[Some(b"user0003".to_vec()), Some(b"2".to_vec())]), result_format_li: &format_code_li(&[0, 0]) })
         .await,
     )?;
     let rng_out = sql(session.execute_portal("p_rng", 0, budget, &token).await)?;
@@ -1234,16 +1239,12 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
 
     sql(
       session
-        .parse(
-          "pk_del",
-          "DELETE FROM kv_users WHERE k = $1",
-          &[SqlType::Varchar.oid().0],
-        )
+        .parse("pk_del", "DELETE FROM kv_users WHERE k = $1", &[SqlType::Varchar.oid()], TimeoutBudget::empty(), &AbortSource::new().token())
         .await,
     )?;
     sql(
       session
-        .bind("p_del", "pk_del", &[0], &[Some(b"user0004".to_vec())], &[])
+        .bind(BindReq { portal: "p_del", stmt: "pk_del", param_format_li: &format_code_li(&[0]), param_val_li: &borrowed_param_li(&[Some(b"user0004".to_vec())]), result_format_li: &format_code_li(&[]) })
         .await,
     )?;
     let del_out = sql(session.execute_portal("p_del", 0, budget, &token).await)?;

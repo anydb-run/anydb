@@ -10,7 +10,7 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn diag(error: anydb_pg_err::PgDiag) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
@@ -48,7 +48,7 @@ async fn scalar(session: &mut SessionHandle, sql: &str) -> Result<String, Box<dy
 #[test]
 fn miniflux_compat_suite() -> TestResult {
   let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  rt.block_on(Box::pin(async {
     let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
@@ -218,5 +218,5 @@ fn miniflux_compat_suite() -> TestResult {
     );
 
     Ok(())
-  })
+  }))
 }

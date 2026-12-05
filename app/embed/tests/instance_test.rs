@@ -4,16 +4,17 @@ use std::{error, rc::Rc};
 
 use anydb::{
   AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, Error, UsageFlushMsg, WorkerReq,
+  auth::auth_lookup,
 };
 use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::CatalogInvalidation;
-use anydb_pg_spi::{AuthLookup, ExecOutput, SessionAuth, SqlSessionSpi, TxnState};
+use anydb_pg_proto::{ExecOutput, SqlSessionSpi, TransactionStatus};
 use hio::{MockRuntime, chan::mpmc};
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn sql<T>(out: anydb_pg_spi::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
@@ -134,9 +135,9 @@ fn embedded_session_executes_constant_and_guc() -> TestResult {
     );
     let out = sql(session.execute("SHOW statement_timeout").await)?;
     assert_eq!(out.row_li, vec![vec![Some(b"1s".to_vec())]]);
-    assert_eq!(session.txn_status(), TxnState::Idle);
+    assert_eq!(session.txn_status(), TransactionStatus::Idle);
     assert!(session.execute("BEGIN").await.is_ok());
-    assert_eq!(session.txn_status(), TxnState::InTxn);
+    assert_eq!(session.txn_status(), TransactionStatus::InTransaction);
     assert!(session.execute("COMMIT").await.is_ok());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -332,11 +333,9 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
     let (tenant, database, role) = engine_a
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = SessionAuth::new(&AuthLookup::new(
-      tenant.clone(),
-      database.clone(),
-      role.clone(),
-    ));
+    let auth = auth_lookup(tenant.clone(), database.clone(), role.clone())
+      .identity
+      .clone();
     let abort = AbortSource::new();
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine_a), auth.clone());
     for stmt in [

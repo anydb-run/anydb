@@ -38,7 +38,6 @@ pg = [
   "dep:anydb_pg_server",
   "dep:anydb_sql_dialect",
   "dep:anydb_sql_ir",
-  "dep:anydb_pg_spi"
 ]
 mariadb = []
 oracle = []
@@ -111,7 +110,6 @@ anydb_sql_ir = { workspace = true, optional = true }
 anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }
 anydb_pg_repl = { workspace = true, optional = true }
-anydb_pg_spi = { workspace = true, optional = true }
 anydb_plan = { workspace = true, optional = true }
 anydb_plugin = { workspace = true, default-features = false }
 anydb_plugin_spi.workspace = true
@@ -131,6 +129,11 @@ log_init = "0.1.40"
 
 # The embedded engine surface only exists behind the PostgreSQL feature, so the
 # integration suites that drive it must not build under mariadb/oracle/valkey.
+[[test]]
+name = "session_lifecycle_test"
+path = "tests/session_lifecycle_test.rs"
+required-features = ["pg"]
+
 [[test]]
 name = "auth_test"
 path = "tests/auth_test.rs"

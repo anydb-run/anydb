@@ -28,11 +28,10 @@ members = [
   "db/pg/deparse",
   "db/pg/sysview",
   "db/pg/plpgsql",
-  "pg/proto",
-  "pg/net",
-  "pg/spi",
-  "pg/repl",
-  "pg/server",
+  "db/pg/proto",
+  "db/pg/net",
+  "db/pg/repl",
+  "db/pg/server",
   "sql/dialect",
   "sql/plan",
   "sql/gen",
@@ -143,24 +142,19 @@ path = "kv/tikv"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_pg_proto]
-path = "pg/proto"
+path = "db/pg/proto"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_pg_net]
-path = "pg/net"
-version = "0.1.0"
-
-# Static-dispatch trait boundary below `pg/repl`, `pg/server` and `app/embed`.
-[workspace.dependencies.anydb_pg_spi]
-path = "pg/spi"
+path = "db/pg/net"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_pg_repl]
-path = "pg/repl"
+path = "db/pg/repl"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_pg_server]
-path = "pg/server"
+path = "db/pg/server"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_pg_err]

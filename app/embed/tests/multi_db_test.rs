@@ -4,7 +4,7 @@
 use std::error;
 
 use anydb::{AnyDbConfig, AnyDbInstance, QueryOutcome};
-use anydb_pg_spi::PgResult;
+use anydb_pg_proto::PgResult;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

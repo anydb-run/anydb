@@ -5,28 +5,37 @@
 
 use std::{error, rc::Rc};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{RoleScope, SqlType, TimeoutCeiling};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
+use anydb_engine_spi::SessionIdentity;
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_pg_binder::rls::{RlsExpr, SecurityBarrier};
-use anydb_pg_proto::{DecodeBuf, FormatCode, encode_datum_typed};
-use anydb_pg_spi::{AuthLookup, SessionAuth};
+use anydb_pg_proto::{AuthLookup, DecodeBuf, FormatCode, encode_datum_typed};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Opens a mock engine and default superuser login for Phase II parity tests.
-async fn new_seed() -> Result<(Rc<EngineCtx>, SessionAuth, AuthLookup), Box<dyn error::Error>> {
+async fn new_seed() -> Result<
+  (
+    Rc<EngineCtx>,
+    SessionIdentity,
+    AuthLookup,
+    anydb_catalog::TenantMeta,
+    anydb_catalog::DatabaseMeta,
+  ),
+  Box<dyn error::Error>,
+> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("phase2", "phase2_db", "alice", TimeoutCeiling::default())
     .await?;
-  let lookup = AuthLookup::new(tenant, database, role);
-  let auth = SessionAuth::new(&lookup);
-  Ok((Rc::clone(&engine), auth, lookup))
+  let lookup = auth_lookup(tenant.clone(), database.clone(), role);
+  let auth = lookup.identity.clone();
+  Ok((Rc::clone(&engine), auth, lookup, tenant, database))
 }
 
 /// Executes one SQL statement and returns its completion tag, column names and text rows.
@@ -67,7 +76,7 @@ fn pg19_timestamptz_and_catalog_view_match_contract() -> TestResult {
 
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (_engine, auth, _lookup) = new_seed().await?;
+    let (_engine, auth, _lookup, ..) = new_seed().await?;
     let engine = Rc::clone(&_engine);
     let mut session = EmbedSqlSession::new(engine, auth);
 
@@ -121,7 +130,7 @@ fn pg19_timestamptz_and_catalog_view_match_contract() -> TestResult {
 fn subquery_grouping_set_returning_old_new_and_lock_timeout() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, auth, _lookup) = new_seed().await?;
+    let (engine, auth, _lookup, ..) = new_seed().await?;
     let mut session = EmbedSqlSession::new(engine, auth);
 
     exec_ok(
@@ -211,7 +220,7 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
   // SQL-level RLS permissive + RESTRICTIVE policy evaluation.
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, auth, lookup) = new_seed().await?;
+    let (engine, auth, _lookup, tenant, database) = new_seed().await?;
     let mut owner_session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     exec_ok(
@@ -242,15 +251,15 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
 
     let bob_role = engine
       .create_role(
-        lookup.tenant.tenant_id,
-        lookup.database.db_id,
+        tenant.tenant_id,
+        database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let bob_lookup = AuthLookup::new(lookup.tenant, lookup.database, bob_role);
-    let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), SessionAuth::new(&bob_lookup));
+    let bob_lookup = auth_lookup(tenant.clone(), database.clone(), bob_role);
+    let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), bob_lookup.identity.clone());
 
     let (_, _, bob_row_li) = run(&mut bob_session, "SELECT id FROM rls_doc ORDER BY id").await?;
     assert_eq!(bob_row_li, vec![vec!["1"]]);
@@ -296,7 +305,7 @@ fn stateless_id_allocator_allocates_disjoint_ids() -> TestResult {
 fn plpgsql_exception_trigger_partition_row_move_matview_and_ddl() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, auth, _lookup) = new_seed().await?;
+    let (engine, auth, _lookup, ..) = new_seed().await?;
     let mut session = EmbedSqlSession::new(engine, auth);
 
     // 1. PL/pgSQL EXCEPTION savepoint KV rollback.

@@ -7,28 +7,29 @@
 
 use std::{error, rc::Rc};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_diff_tier1::{column_li, execute, fail, text_row_li, value};
+use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ValuesExec, cube_set_li, rollup_set_li,
 };
 use anydb_parser::parse;
 use anydb_pg_err::{PgErr, lookup_errmsg_sqlstate};
-use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi, TxnState};
+use anydb_pg_proto::{SqlSessionSpi, TransactionStatus};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Opens a fresh mock engine and its default authenticated login.
-async fn new_seed() -> Result<(Rc<EngineCtx>, SessionAuth), Box<dyn error::Error>> {
+async fn new_seed() -> Result<(Rc<EngineCtx>, SessionIdentity), Box<dyn error::Error>> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
   Ok((
     Rc::clone(&engine),
-    SessionAuth::new(&AuthLookup::new(tenant, database, role)),
+    auth_lookup(tenant, database, role).identity.clone(),
   ))
 }
 
@@ -577,18 +578,18 @@ fn transaction_state_failed_block_and_sqlstate_contract() -> TestResult {
     let mut session = new_session().await?;
     let (tag, ..) = run(&mut session, "BEGIN").await?;
     assert_eq!(tag, "BEGIN");
-    assert_eq!(session.txn_status(), TxnState::InTxn);
+    assert_eq!(session.txn_status(), TransactionStatus::InTransaction);
 
     run(&mut session, "CREATE TABLE tx (id int8 PRIMARY KEY)").await?;
     run(&mut session, "INSERT INTO tx VALUES (1)").await?;
     let diag = fail(execute(&mut session, "INSERT INTO tx VALUES (1)").await)?;
     assert_eq!(diag.sqlstate, "23505");
-    assert_eq!(session.txn_status(), TxnState::Failed);
+    assert_eq!(session.txn_status(), TransactionStatus::FailedTransaction);
 
     // PostgreSQL turns `COMMIT` of an aborted block into `ROLLBACK`.
     let (tag, ..) = run(&mut session, "COMMIT").await?;
     assert_eq!(tag, "ROLLBACK");
-    assert_eq!(session.txn_status(), TxnState::Idle);
+    assert_eq!(session.txn_status(), TransactionStatus::Idle);
 
     // The aborted block rolled the earlier insert back with it.
     let (_, _, row) = run(&mut session, "SELECT count(*) FROM tx").await?;
@@ -619,7 +620,7 @@ fn transaction_state_failed_block_and_sqlstate_contract() -> TestResult {
     run(&mut session, "INSERT INTO tx VALUES (5)").await?;
     let (tag, ..) = run(&mut session, "ROLLBACK TO SAVEPOINT s1").await?;
     assert_eq!(tag, "ROLLBACK");
-    assert_eq!(session.txn_status(), TxnState::InTxn);
+    assert_eq!(session.txn_status(), TransactionStatus::InTransaction);
     let (_, _, row) = run(&mut session, "SELECT count(*) FROM tx").await?;
     assert_eq!(row, vec![vec!["2"]]);
     let (tag, ..) = run(&mut session, "RELEASE SAVEPOINT s1").await?;
@@ -657,7 +658,7 @@ fn transaction_state_failed_block_and_sqlstate_contract() -> TestResult {
       diag.message,
       "could not serialize access due to read/write dependencies among transactions"
     );
-    assert_eq!(right.txn_status(), TxnState::Idle);
+    assert_eq!(right.txn_status(), TransactionStatus::Idle);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

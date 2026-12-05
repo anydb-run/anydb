@@ -3,13 +3,13 @@
 
 use std::{error, rc::Rc, thread::Builder, time::Instant};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, own_output};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutCeiling};
 use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
 use anydb_expr::ExprNode;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_err::PgDiag;
-use anydb_pg_spi::{AuthLookup, SessionAuth, SqlSessionSpi};
+use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::{BindContext, OFFLINE_DB_NAME, PlanId, PlanNode, RoleContext, SchemaSnapshot};
 use hio::{MockRuntime, join};
 use hio_sync::AbortSource;
@@ -58,7 +58,9 @@ async fn new_pair() -> Result<
   Box<dyn error::Error>,
 > {
   let (engine, tenant, db, role) = new_engine().await?;
-  let auth = SessionAuth::new(&AuthLookup::new(tenant.clone(), db.clone(), role));
+  let auth = auth_lookup(tenant.clone(), db.clone(), role)
+    .identity
+    .clone();
   let s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   let s2 = EmbedSqlSession::new(Rc::clone(&engine), auth);
   Ok((engine, tenant, db, s1, s2))
@@ -68,10 +70,7 @@ async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOut
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
-  let out_li = session
-    .execute_simple(query, budget, &token)
-    .await
-    .map_err(Box::new)?;
+  let out_li = session.execute_simple(query, budget, &token).await?;
   Ok(
     out_li
       .into_iter()
@@ -376,7 +375,7 @@ fn rls_filter_over_scan_keeps_gin_elision_guard() -> TestResult {
           .await?;
         let mut bob = EmbedSqlSession::new(
           Rc::clone(&engine),
-          SessionAuth::new(&AuthLookup::new(tenant, db, bob_role)),
+          auth_lookup(tenant, db, bob_role).identity.clone(),
         );
 
         // The WHERE predicate becomes a `Filter` above the RLS `Scan`; the
