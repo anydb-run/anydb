@@ -9,12 +9,29 @@ use anydb_catalog::{
 };
 use anydb_plan::{SchemaMeta, TableSnapshot, ViewColumn, ViewMeta};
 use anydb_sysview::{
-  Lookup, SessionAuth, SnapshotSource, SysContext, UsageBucket, UsageCounter, UsageSnapshot, Value,
-  VirtualSysTableScan,
-  dict::{self, INT4_ARRAY},
-  relation, relation_in,
+  INT4_ARRAY, Lookup, SessionAuth, SnapshotSource, SysContext, UsageBucket, UsageCounter,
+  UsageSnapshot, VirtualSysTableScan, proc_by_name, proc_by_oid, relation, relation_in,
+  type_by_name,
 };
 use hipstr::LocalHipStr;
+
+trait DatumExt {
+  fn as_text(&self) -> Option<&str>;
+}
+
+impl DatumExt for OwnedDatum {
+  fn as_text(&self) -> Option<&str> {
+    match self {
+      OwnedDatum::Text(value) => Some(value.as_str()),
+      _ => None,
+    }
+  }
+}
+
+fn __numeric(value: &str) -> OwnedDatum {
+  use anydb_base::PgNumeric;
+  OwnedDatum::Numeric(PgNumeric::finite(value.parse().expect("numeric")))
+}
 
 fn hip(text: &str) -> LocalHipStr<'static> {
   LocalHipStr::from(text)
@@ -136,7 +153,7 @@ fn row_li_for(
   name: &str,
   source: &SnapshotSource,
   ctx: &SysContext,
-) -> Vec<Vec<Value>> {
+) -> Vec<Vec<OwnedDatum>> {
   let spec = relation_in(schema, name).expect("relation");
   VirtualSysTableScan::new(spec, source, ctx, Lookup::none()).collect()
 }
@@ -163,11 +180,18 @@ fn information_schema_is_clamped_to_the_session_database() {
   let source = multi_db_source();
   let ctx = tenant_admin_ctx(&source);
   let table_li = row_li_for("information_schema", "tables", &source, &ctx);
-  assert_eq!(table_li.len(), 1);
   assert_eq!(
-    table_li[0][column("information_schema", "tables", "table_name")].as_text(),
-    Some("orders")
+    table_li.len(),
+    2,
+    "base table and view of the session database"
   );
+  let name_li: Vec<&str> = table_li
+    .iter()
+    .filter_map(|row| row[column("information_schema", "tables", "table_name")].as_text())
+    .collect();
+  assert!(name_li.contains(&"orders"));
+  assert!(name_li.contains(&"v_alpha"));
+  assert!(!name_li.contains(&"v_beta"));
 }
 
 #[test]
@@ -207,11 +231,11 @@ fn tenant_usage_aggregates_databases_of_one_tenant() {
   let row = &row_li[0];
   assert_eq!(
     row[column("pg_catalog", "pg_stat_tenant_usage", "db_cnt")],
-    Value::int(2)
+    OwnedDatum::Int8(2)
   );
   assert_eq!(
     row[column("pg_catalog", "pg_stat_tenant_usage", "table_cnt")],
-    Value::int(2)
+    OwnedDatum::Int8(2)
   );
   assert_eq!(
     row[column("pg_catalog", "pg_stat_tenant_usage", "tenant_name")].as_text(),
@@ -219,11 +243,11 @@ fn tenant_usage_aggregates_databases_of_one_tenant() {
   );
   assert_eq!(
     row[column("pg_catalog", "pg_stat_tenant_usage", "storage_bytes")],
-    Value::int(3_000_000)
+    OwnedDatum::Int8(3_000_000)
   );
   assert_eq!(
     row[column("pg_catalog", "pg_stat_tenant_usage", "query_cnt")],
-    Value::int(12)
+    OwnedDatum::Int8(12)
   );
 }
 
@@ -292,8 +316,8 @@ fn hourly_and_daily_view_stream_every_visible_bucket() {
   let daily = row_li_for("pg_catalog", "pg_billing_usage_daily", &source, &ctx);
   assert_eq!(daily.len(), 2, "one daily aggregate per database");
   let byte_sec = column("pg_catalog", "pg_billing_usage_daily", "storage_byte_sec");
-  assert_eq!(daily[0][byte_sec], Value::Numeric(String::from("23")));
-  assert_eq!(daily[1][byte_sec], Value::Numeric(String::from("43")));
+  assert_eq!(daily[0][byte_sec], __numeric("23"));
+  assert_eq!(daily[1][byte_sec], __numeric("43"));
 }
 
 #[test]
@@ -315,7 +339,7 @@ fn current_view_uses_lazy_carry_forward_byte_seconds() {
   let row_li = row_li_for("pg_catalog", "pg_billing_current", &source, &ctx);
   let gb_month = column("pg_catalog", "pg_billing_current", "storage_gb_month");
   let expected = (500_u128 + 1_000_000_u128 * 10) as f64 / 2_592_000_000_000_000.0;
-  let Value::Float(actual) = row_li[0][gb_month] else {
+  let OwnedDatum::Float8(actual) = row_li[0][gb_month] else {
     panic!("expected float");
   };
   assert!((actual - expected).abs() < 1e-18, "{actual} vs {expected}");
@@ -411,7 +435,7 @@ fn pg_class_user_relation_is_not_shared() {
   let ctx = tenant_admin_ctx(&source);
   let row_li = row_li_for("pg_catalog", "pg_class", &source, &ctx);
   let shared = column("pg_catalog", "pg_class", "relisshared");
-  assert_eq!(row_li[0][shared], Value::Bool(false));
+  assert_eq!(row_li[0][shared], OwnedDatum::Bool(false));
 }
 
 #[test]
@@ -431,11 +455,11 @@ fn attribute_and_attrdef_row_align_attnum_and_adbin() {
   let attr = row_li_for("pg_catalog", "pg_attribute", &source, &ctx);
   assert_eq!(
     attr[0][column("pg_catalog", "pg_attribute", "attlen")],
-    Value::int(-1)
+    OwnedDatum::Int2(-1)
   );
   assert_eq!(
     attr[0][column("pg_catalog", "pg_attribute", "attnum")],
-    Value::int(1)
+    OwnedDatum::Int2(1)
   );
 
   let attrdef = row_li_for("pg_catalog", "pg_attrdef", &source, &ctx);
@@ -477,28 +501,28 @@ fn database_row_uses_catalog_owner() {
   let ctx = tenant_admin_ctx(&source);
   let row_li = row_li_for("pg_catalog", "pg_database", &source, &ctx);
   let datdba = column("pg_catalog", "pg_database", "datdba");
-  assert_eq!(row_li[0][datdba], Value::int(7));
-  assert_eq!(row_li[1][datdba], Value::int(8));
+  assert_eq!(row_li[0][datdba], OwnedDatum::Oid(7));
+  assert_eq!(row_li[1][datdba], OwnedDatum::Oid(8));
 }
 
 #[test]
 fn dictionary_lookup_cover_set_returning_function() {
-  assert!(dict::proc_by_name("pg_relation_filenode").is_some());
-  assert!(dict::proc_by_name("pg_get_serial_sequence").is_some());
-  assert!(dict::proc_by_name("pg_get_statisticsobjdef").is_some());
-  assert!(dict::proc_by_name("pg_indexes_size").is_some());
+  assert!(proc_by_name("pg_relation_filenode").is_some());
+  assert!(proc_by_name("pg_get_serial_sequence").is_some());
+  assert!(proc_by_name("pg_get_statisticsobjdef").is_some());
+  assert!(proc_by_name("pg_indexes_size").is_some());
   for name in ["bool", "text", "vector", "_int4", "_regcollation"] {
     assert_eq!(
-      dict::type_by_name(name).map(|row| row.name),
+      type_by_name(name).map(|row| row.name),
       Some(name),
       "type map index for {name}"
     );
   }
   // Array-returning functions are not set-returning in PostgreSQL.
-  let row = dict::proc_by_oid(11_059).expect("pg_blocking_pids");
+  let row = proc_by_oid(11_059).expect("pg_blocking_pids");
   assert!(!row.retset());
   assert_eq!(row.rettype, INT4_ARRAY);
-  let row = dict::proc_by_oid(11_004).expect("current_schemas");
+  let row = proc_by_oid(11_004).expect("current_schemas");
   assert!(!row.retset());
 }
 
@@ -548,11 +572,11 @@ fn pg_constraint_convalidated_and_conenforced_are_independent() {
   let row_li = row_li_for("pg_catalog", "pg_constraint", &source, &ctx);
   assert_eq!(
     row_li[0][column("pg_catalog", "pg_constraint", "convalidated")],
-    Value::Bool(true)
+    OwnedDatum::Bool(true)
   );
   assert_eq!(
     row_li[0][column("pg_catalog", "pg_constraint", "conenforced")],
-    Value::Bool(false)
+    OwnedDatum::Bool(false)
   );
 }
 
@@ -624,15 +648,15 @@ fn role_metadata_drives_pg_roles_and_db_role_setting() {
   );
   assert_eq!(
     role_li[0][column("pg_catalog", "pg_roles", "rolsuper")],
-    Value::Bool(false)
+    OwnedDatum::Bool(false)
   );
   assert_eq!(
     role_li[1][column("pg_catalog", "pg_roles", "rolconnlimit")],
-    Value::int(5)
+    OwnedDatum::Int4(5)
   );
   assert_eq!(
     role_li[1][column("pg_catalog", "pg_roles", "rolbypassrls")],
-    Value::Bool(true)
+    OwnedDatum::Bool(true)
   );
   assert_eq!(row_li_for("pg_catalog", "pg_user", &source, &ctx).len(), 2);
   assert_eq!(
@@ -644,7 +668,7 @@ fn role_metadata_drives_pg_roles_and_db_role_setting() {
   let db_li = row_li_for("pg_catalog", "pg_database", &source, &ctx);
   assert_eq!(
     db_li[0][column("pg_catalog", "pg_database", "datconnlimit")],
-    Value::int(20)
+    OwnedDatum::Int4(20)
   );
 
   // The database ceiling and both role ceilings project into settings rows.
@@ -654,15 +678,15 @@ fn role_metadata_drives_pg_roles_and_db_role_setting() {
   let setrole = column("pg_catalog", "pg_db_role_setting", "setrole");
   let setconfig = column("pg_catalog", "pg_db_role_setting", "setconfig");
   assert!(setting_li.iter().any(|row| {
-    row[setdatabase] == Value::oid(1)
-      && row[setrole] == Value::oid(0)
+    row[setdatabase] == OwnedDatum::Oid(1)
+      && row[setrole] == OwnedDatum::Oid(0)
       && row[setconfig]
         .as_text()
         .is_some_and(|config| config.contains("statement_timeout=4000"))
   }));
   assert!(setting_li.iter().any(|row| {
-    row[setdatabase] == Value::oid(0)
-      && row[setrole] == Value::oid(1_010)
+    row[setdatabase] == OwnedDatum::Oid(0)
+      && row[setrole] == OwnedDatum::Oid(1_010)
       && row[setconfig]
         .as_text()
         .is_some_and(|config| config.contains("statement_timeout=2000"))
@@ -719,11 +743,11 @@ fn pg_proc_exposes_set_returning_and_array_return_type() {
   let row = &row_li[0];
   assert_eq!(
     row[column("pg_catalog", "pg_proc", "proretset")],
-    Value::Bool(false)
+    OwnedDatum::Bool(false)
   );
   assert_eq!(
     row[column("pg_catalog", "pg_proc", "prorettype")],
-    Value::oid(1_007)
+    OwnedDatum::Oid(1_007)
   );
 
   // A genuine set-returning function still reports `proretset = true`.
@@ -731,6 +755,6 @@ fn pg_proc_exposes_set_returning_and_array_return_type() {
   assert_eq!(row_li.len(), 1);
   assert_eq!(
     row_li[0][column("pg_catalog", "pg_proc", "proretset")],
-    Value::Bool(true)
+    OwnedDatum::Bool(true)
   );
 }

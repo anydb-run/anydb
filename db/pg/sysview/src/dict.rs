@@ -5,7 +5,6 @@
 //! `pg_opfamily`, `pg_amop` and `pg_amproc` are static slices. Name lookups use
 //! `phf`, so no dictionary row is ever built on the heap.
 
-use anydb_base::SqlType;
 use anydb_pg_err::OidMap;
 
 use crate::relation::DictKind;
@@ -122,7 +121,7 @@ pub static TYPE_LI: &[PgTypeRow] = &[
   ty!(19, "name", 64, 'b', 'S', 0, 1003),
   ty!(20, "int8", 8, 'b', 'N', 0, 1016),
   ty!(21, "int2", 2, 'b', 'N', 0, 1005),
-  ty!(22, "int2vector", -1, 'b', 'A', 21, 21),
+  ty!(22, "int2vector", -1, 'b', 'A', 21, 1006),
   ty!(23, "int4", 4, 'b', 'N', 0, 1007),
   ty!(24, "regproc", 4, 'b', 'N', 0, 1008),
   ty!(25, "text", -1, 'b', 'S', 0, 1009),
@@ -130,7 +129,7 @@ pub static TYPE_LI: &[PgTypeRow] = &[
   ty!(27, "tid", 6, 'b', 'U', 0, 1010),
   ty!(28, "xid", 4, 'b', 'U', 0, 1011),
   ty!(29, "cid", 4, 'b', 'U', 0, 1012),
-  ty!(30, "oidvector", -1, 'b', 'A', 26, 26),
+  ty!(30, "oidvector", -1, 'b', 'A', 26, 1013),
   ty!(114, "json", -1, 'b', 'U', 0, 199),
   ty!(142, "xml", -1, 'b', 'U', 0, 143),
   ty!(194, "pg_node_tree", -1, 'b', 'S', 0, 0),
@@ -293,6 +292,16 @@ pub static TYPE_LI: &[PgTypeRow] = &[
   arr(OidMap::INT128_ARRAY, "_i128", OidMap::INT128, 'A'),
   arr(OidMap::UINT128_ARRAY, "_u128", OidMap::UINT128, 'A'),
   arr(OidMap::VECTOR_ARRAY, "_vector", OidMap::VECTOR, 'A'),
+  arr(651, "_cidr", 650, 'A'),
+  arr(719, "_circle", 718, 'A'),
+  arr(791, "_money", 790, 'A'),
+  arr(271, "_xid8", 5069, 'A'),
+  arr(6150, "_int4multirange", 4451, 'A'),
+  arr(6151, "_nummultirange", 4532, 'A'),
+  arr(6152, "_tsmultirange", 4533, 'A'),
+  arr(6153, "_tstzmultirange", 4534, 'A'),
+  arr(6155, "_datemultirange", 4535, 'A'),
+  arr(6157, "_int8multirange", 4536, 'A'),
 ];
 
 /// One `pg_proc` row.
@@ -882,7 +891,7 @@ pub static PROC_LI: &[PgProcRow] = &[
   p!(
     11065,
     "string_to_array",
-    OidMap::TEXT,
+    1009,
     &[OidMap::TEXT, OidMap::TEXT],
     'f',
     'i',
@@ -1067,27 +1076,54 @@ const fn op(oid: u32, name: &'static str, left: u32, right: u32, result: u32) ->
     left,
     right,
     result,
+    can_merge: false,
+    can_hash: false,
+  }
+}
+
+const fn op_merge(
+  oid: u32,
+  name: &'static str,
+  left: u32,
+  right: u32,
+  result: u32,
+) -> PgOperatorRow {
+  PgOperatorRow {
+    can_merge: true,
+    can_hash: false,
+    ..op(oid, name, left, right, result)
+  }
+}
+
+const fn op_merge_hash(
+  oid: u32,
+  name: &'static str,
+  left: u32,
+  right: u32,
+  result: u32,
+) -> PgOperatorRow {
+  PgOperatorRow {
     can_merge: true,
     can_hash: true,
+    ..op(oid, name, left, right, result)
   }
 }
 
 /// Common builtin operators.
 pub static OPERATOR_LI: &[PgOperatorRow] = &[
-  op(96, "=", OidMap::INT4, OidMap::INT4, OidMap::BOOL),
-  op(97, "<", OidMap::INT4, OidMap::INT4, OidMap::BOOL),
-  op(98, "=", OidMap::INT2, OidMap::INT2, OidMap::BOOL),
+  op_merge_hash(96, "=", OidMap::INT4, OidMap::INT4, OidMap::BOOL),
+  op_merge(97, "<", OidMap::INT4, OidMap::INT4, OidMap::BOOL),
+  op_merge_hash(98, "=", OidMap::INT2, OidMap::INT2, OidMap::BOOL),
   op(521, "+", OidMap::INT4, OidMap::INT4, OidMap::INT4),
   op(551, "-", OidMap::INT4, OidMap::INT4, OidMap::INT4),
   op(529, "*", OidMap::INT4, OidMap::INT4, OidMap::INT4),
   op(528, "/", OidMap::INT4, OidMap::INT4, OidMap::INT4),
-  op(410, "=", OidMap::INT8, OidMap::INT8, OidMap::BOOL),
-  op(411, "<", OidMap::INT8, OidMap::INT8, OidMap::BOOL),
-  op(672, "=", OidMap::TEXT, OidMap::TEXT, OidMap::BOOL),
-  op(664, "<", OidMap::TEXT, OidMap::TEXT, OidMap::BOOL),
-  op(91, "+", OidMap::TEXT, OidMap::TEXT, OidMap::TEXT),
-  op(1751, "=", OidMap::OID, OidMap::OID, OidMap::BOOL),
-  op(2357, "=", OidMap::NAME, OidMap::NAME, OidMap::BOOL),
+  op_merge_hash(410, "=", OidMap::INT8, OidMap::INT8, OidMap::BOOL),
+  op_merge(411, "<", OidMap::INT8, OidMap::INT8, OidMap::BOOL),
+  op_merge_hash(672, "=", OidMap::TEXT, OidMap::TEXT, OidMap::BOOL),
+  op_merge(664, "<", OidMap::TEXT, OidMap::TEXT, OidMap::BOOL),
+  op_merge_hash(1751, "=", OidMap::OID, OidMap::OID, OidMap::BOOL),
+  op_merge_hash(2357, "=", OidMap::NAME, OidMap::NAME, OidMap::BOOL),
 ];
 
 /// One `pg_am` row.
@@ -1227,14 +1263,6 @@ pub static CAST_LI: &[PgCastRow] = &[
     func: 401,
     context: 'i',
     method: 'b',
-  },
-  PgCastRow {
-    oid: 0,
-    source: OidMap::TEXT,
-    target: OidMap::DATE,
-    func: 0,
-    context: 'e',
-    method: 'i',
   },
 ];
 
@@ -1725,6 +1753,16 @@ static TYPE_INDEX: phf::Map<&'static str, usize> = phf::phf_map! {
   "_i128" => 148,
   "_u128" => 149,
   "_vector" => 150,
+  "_cidr" => 151,
+  "_circle" => 152,
+  "_money" => 153,
+  "_xid8" => 154,
+  "_int4multirange" => 155,
+  "_nummultirange" => 156,
+  "_tsmultirange" => 157,
+  "_tstzmultirange" => 158,
+  "_datemultirange" => 159,
+  "_int8multirange" => 160,
 };
 
 /// Looks up a type row by OID.
@@ -1845,14 +1883,4 @@ impl DictRowList {
   pub fn index_of(self, oid: u32) -> Option<usize> {
     (0..self.len()).find(|index| self.oid_at(*index) == Some(oid))
   }
-}
-
-/// OID of a type by name.
-pub fn type_oid(name: &str) -> Option<u32> {
-  type_by_name(name).map(|row| row.oid)
-}
-
-/// Numeric SQL type of a type OID, if the OID is a scalar type.
-pub fn sql_type_of_oid(oid: u32) -> Option<SqlType> {
-  SqlType::from_oid(anydb_base::Oid(oid))
 }

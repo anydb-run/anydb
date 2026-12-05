@@ -3,17 +3,47 @@
 use core::cell::Cell;
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId,
+  TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::{SchemaSnapshot, TableSnapshot};
 use anydb_sysview::{
-  Lookup, MetaSource, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SessionAuth,
-  SnapshotSource, SubscriptionMeta, SysContext, SysPredicate, TriggerMeta, UsageCounter,
-  UsageSnapshot, Value, VirtualSysTableScan, oid::OID_START, relation, relation_in,
+  Lookup, MetaSource, OID_START, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta,
+  SessionAuth, SnapshotSource, SubscriptionMeta, SysContext, SysPredicate, TriggerMeta,
+  UsageCounter, UsageSnapshot, VirtualSysTableScan, relation, relation_in, snapshot_oid_map,
 };
 use hipstr::LocalHipStr;
+
+trait DatumExt {
+  fn as_text(&self) -> Option<&str>;
+  fn as_i64(&self) -> Option<i64>;
+}
+
+impl DatumExt for OwnedDatum {
+  fn as_text(&self) -> Option<&str> {
+    match self {
+      OwnedDatum::Text(value) => Some(value.as_str()),
+      _ => None,
+    }
+  }
+
+  fn as_i64(&self) -> Option<i64> {
+    match self {
+      OwnedDatum::Int2(value) => Some(i64::from(*value)),
+      OwnedDatum::Int4(value) => Some(i64::from(*value)),
+      OwnedDatum::Int8(value) => Some(*value),
+      OwnedDatum::Oid(value) => Some(i64::from(*value)),
+      _ => None,
+    }
+  }
+}
+
+fn __numeric(value: &str) -> OwnedDatum {
+  use anydb_base::PgNumeric;
+  OwnedDatum::Numeric(PgNumeric::finite(value.parse().expect("numeric")))
+}
 
 const DDL: &str = "
   CREATE TABLE public.orders (id bigint NOT NULL, name text, amount numeric(10,2));
@@ -45,13 +75,13 @@ fn row_li_for(
   source: &SnapshotSource,
   ctx: &SysContext,
   lookup: Lookup,
-) -> Vec<Vec<Value>> {
+) -> Vec<Vec<OwnedDatum>> {
   let spec = relation_in(schema, name).expect("relation");
   VirtualSysTableScan::new(spec, source, ctx, lookup).collect()
 }
 
 /// `pg_class` rows for user relations, excluding the virtual system catalogs.
-fn user_class_row_li(source: &SnapshotSource, ctx: &SysContext) -> Vec<Vec<Value>> {
+fn user_class_row_li(source: &SnapshotSource, ctx: &SysContext) -> Vec<Vec<OwnedDatum>> {
   let name_col = relation("pg_class")
     .and_then(|spec| spec.column_index("relname"))
     .expect("relname");
@@ -187,21 +217,24 @@ fn pg_constraint_supports_pg17_not_null_row() {
     Vec::new(),
   );
   let ctx = SysContext::new(session(), 1_700_000_000, 4242);
+  let constraint_oid = snapshot_oid_map(&source, &ctx)
+    .constraint(TenantId::new(1), DatabaseId::new(1), 16_400, 0)
+    .expect("constraint oid");
   let row_li = row_li_for(
     "pg_catalog",
     "pg_constraint",
     &source,
     &ctx,
-    Lookup::by_oid(16_400),
+    Lookup::by_oid(constraint_oid),
   );
   let contype = relation_in("pg_catalog", "pg_constraint")
     .and_then(|spec| spec.column_index("contype"))
     .expect("contype index");
-  assert_eq!(row_li[0][contype], Value::Text(String::from("n")));
+  assert_eq!(row_li[0][contype], OwnedDatum::Text("n".into()));
   let enforced = relation_in("pg_catalog", "pg_constraint")
     .and_then(|spec| spec.column_index("conenforced"))
     .expect("conenforced index");
-  assert_eq!(row_li[0][enforced], Value::Bool(true));
+  assert_eq!(row_li[0][enforced], OwnedDatum::Bool(true));
 }
 
 #[test]
@@ -257,7 +290,7 @@ fn attrelid_point_lookup_streams_only_that_table_column() {
   let generated = relation("pg_attribute")
     .and_then(|spec| spec.column_index("attgenerated"))
     .expect("attgenerated");
-  assert_eq!(row_li[0][generated], Value::Text(String::new()));
+  assert_eq!(row_li[0][generated], OwnedDatum::Text("".into()));
 }
 
 #[test]
@@ -310,7 +343,7 @@ fn catalog_enumerates_table_and_column() {
   assert!(
     schemata
       .iter()
-      .any(|row| row[1] == Value::Text(String::from("public")))
+      .any(|row| row[1] == OwnedDatum::Text("public".into()))
   );
 }
 
@@ -355,10 +388,7 @@ fn billing_view_applies_lazy_carry_forward() {
   let byte_sec = relation("pg_billing_usage_hourly")
     .and_then(|spec| spec.column_index("storage_byte_sec"))
     .expect("storage_byte_sec");
-  assert_eq!(
-    row_li[0][byte_sec],
-    Value::Numeric(String::from("100000000"))
-  );
+  assert_eq!(row_li[0][byte_sec], __numeric("100000000"));
 
   let current = row_li_for(
     "pg_catalog",
@@ -370,7 +400,7 @@ fn billing_view_applies_lazy_carry_forward() {
   let cpu_hour = relation("pg_billing_current")
     .and_then(|spec| spec.column_index("cpu_hours"))
     .expect("cpu_hours");
-  assert_eq!(current[0][cpu_hour], Value::Float(1.0));
+  assert_eq!(current[0][cpu_hour], OwnedDatum::Float8(1.0));
 }
 
 #[test]
@@ -525,7 +555,7 @@ fn pg_class_reports_row_level_security() {
   let index = relation("pg_class")
     .and_then(|spec| spec.column_index("relrowsecurity"))
     .expect("relrowsecurity");
-  assert_eq!(row_li[0][index], Value::Bool(true));
+  assert_eq!(row_li[0][index], OwnedDatum::Bool(true));
 }
 
 #[test]
@@ -589,8 +619,8 @@ fn force_rls_and_sequence_oid_stay_distinct() {
   let force_col = relation("pg_class")
     .and_then(|spec| spec.column_index("relforcerowsecurity"))
     .expect("relforcerowsecurity");
-  assert_eq!(row_li[0][rls_col], Value::Bool(true));
-  assert_eq!(row_li[0][force_col], Value::Bool(true));
+  assert_eq!(row_li[0][rls_col], OwnedDatum::Bool(true));
+  assert_eq!(row_li[0][force_col], OwnedDatum::Bool(true));
 
   let seq_row_li = row_li_for("pg_catalog", "pg_sequence", &source, &ctx, Lookup::none());
   assert_eq!(seq_row_li.len(), 1);
@@ -820,4 +850,87 @@ fn replication_catalog_surfaces_user_trigger_and_slot_rows() {
     .expect("confirmed_flush_lsn");
   assert_eq!(slot_li[0][slot_name].as_text(), Some("orders_slot"));
   assert_eq!(slot_li[0][confirmed].as_text(), Some("10/20"));
+}
+
+#[test]
+fn timestamp_date_bytea_and_oid_columns_are_schema_typed() {
+  let (source, ctx) = setup();
+
+  let activity = row_li_for(
+    "pg_catalog",
+    "pg_stat_activity",
+    &source,
+    &ctx,
+    Lookup::none(),
+  );
+  let backend_start = relation("pg_stat_activity")
+    .and_then(|spec| spec.column_index("backend_start"))
+    .expect("backend_start");
+  assert!(
+    matches!(activity[0][backend_start], OwnedDatum::Timestamp(_)),
+    "timestamptz column must not stay an integer"
+  );
+
+  let mut billing_ctx = ctx.clone();
+  billing_ctx.usage = UsageSnapshot {
+    current_li: vec![UsageCounter {
+      tenant_id: TenantId::new(1),
+      db_id: DatabaseId::new(1),
+      storage_byte: 10,
+      last_rollup_ts: billing_ctx.now_ts - 5,
+      ..UsageCounter::default()
+    }],
+    ..UsageSnapshot::default()
+  };
+  let current = row_li_for(
+    "pg_catalog",
+    "pg_billing_current",
+    &source,
+    &billing_ctx,
+    Lookup::none(),
+  );
+  let period_start = relation("pg_billing_current")
+    .and_then(|spec| spec.column_index("period_start"))
+    .expect("period_start");
+  assert!(
+    matches!(current[0][period_start], OwnedDatum::Date(_)),
+    "date column must stay a calendar day"
+  );
+
+  let trigger_source = source.clone().with_trigger_li(vec![TriggerMeta {
+    oid: 9001,
+    table_oid: source
+      .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+      .expect("table")
+      .meta
+      .pg_oid,
+    function_oid: 9002,
+    name: String::from("orders_audit"),
+    schema: String::from("public"),
+    table: String::from("orders"),
+    timing: 'B',
+    for_each_row: true,
+    event_li: vec!['I'],
+    when_expr: None,
+    function: String::from("public.audit()"),
+    arg_li: vec![String::from("one"), String::from("two")],
+    enabled: 'O',
+  }]);
+  let trigger_li = row_li_for(
+    "pg_catalog",
+    "pg_trigger",
+    &trigger_source,
+    &ctx,
+    Lookup::none(),
+  );
+  let tgargs = relation("pg_trigger")
+    .and_then(|spec| spec.column_index("tgargs"))
+    .expect("tgargs");
+  assert!(matches!(trigger_li[0][tgargs], OwnedDatum::Bytea(_)));
+
+  let con = row_li_for("pg_catalog", "pg_constraint", &source, &ctx, Lookup::none());
+  let conkey = relation("pg_constraint")
+    .and_then(|spec| spec.column_index("conkey"))
+    .expect("conkey");
+  assert!(matches!(con[0][conkey], OwnedDatum::Text(_)));
 }
