@@ -34,6 +34,10 @@ where
     // Unauthenticated peers are not covered by the hot-session grace period:
     // a half-open startup cannot make shutdown wait for `shutdown_grace`.
     self.handshake_abort.abort();
+    // The accept task has stopped, so the queue is stable: dropping every
+    // queued transport releases its handshake permit and socket immediately
+    // instead of pinning them until `shutdown_grace` elapses.
+    self.incoming.borrow_mut().clear();
     if let Some(task) = self.cancel_task.take() {
       let _ = task.await;
     }
@@ -94,7 +98,6 @@ where
     // dropped queue.
     self.reap_done().await;
     self.done.borrow_mut().clear();
-    self.incoming.borrow_mut().clear();
     self.publish_stat();
   }
 }

@@ -455,7 +455,7 @@ async fn shutdown_interrupts_hot_grace() -> io::Result<()> {
 }
 
 #[hio::test]
-async fn accept_boundary_caps_pending_handshakes() -> io::Result<()> {
+async fn accept_boundary_caps_pending_handshake() -> io::Result<()> {
   let cap = CoreCfg::MAX_HANDSHAKE_CNT;
   let stop = Shutdown::new();
   let listener = NetListener::bind_tcp(
