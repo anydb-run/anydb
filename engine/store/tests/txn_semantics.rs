@@ -6,7 +6,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-use anydb_kv::MockCluster;
+use anydb_kv::{KvError, MockCluster};
 use anydb_kv_proto::kvrpcpb::Op;
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, row_prefix};
 use hio::MockRuntime;
@@ -602,7 +602,8 @@ fn insert_asserts_not_exist_on_row_and_unique_index() -> TestResult {
       .await
       .err()
       .ok_or(Error::Unsupported("expected unique conflict"))?;
-    assert_eq!(err.sqlstate(), "40001");
+    assert_eq!(err.sqlstate(), "23505");
+    assert!(matches!(err, Error::Kv(KvError::AlreadyExist)), "{err:?}");
     duplicate_index.rollback().await?;
 
     // The primary row key itself is protected as well.
@@ -613,7 +614,8 @@ fn insert_asserts_not_exist_on_row_and_unique_index() -> TestResult {
       .await
       .err()
       .ok_or(Error::Unsupported("expected row conflict"))?;
-    assert_eq!(err.sqlstate(), "40001");
+    assert_eq!(err.sqlstate(), "23505");
+    assert!(matches!(err, Error::Kv(KvError::AlreadyExist)), "{err:?}");
     duplicate_row.rollback().await?;
     Ok(())
   })

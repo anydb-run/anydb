@@ -538,8 +538,12 @@ impl TiKvClient {
     if error.primary_mismatch.is_some() {
       return KvError::PrimaryMismatch;
     }
+    // A failed `NotExist` assertion is a unique constraint violation, not a
+    // retryable write conflict: replaying the same write would fail again.
+    if error.already_exist.is_some() {
+      return KvError::AlreadyExist;
+    }
     if error.conflict.is_some()
-      || error.already_exist.is_some()
       || error.assertion_failed.is_some()
       || error.commit_ts_too_large.is_some()
     {

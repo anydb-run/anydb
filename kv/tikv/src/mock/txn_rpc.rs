@@ -74,7 +74,7 @@ impl KvTxnRpc for MockTiKvClient {
         }
         Some(kvrpcpb::Assertion::NotExist) => {
           if self.cluster.get_value(&physical, req.start_ts).is_some() {
-            return Err(KvError::Conflict);
+            return Err(KvError::AlreadyExist);
           }
         }
         Some(kvrpcpb::Assertion::None) | None => {}

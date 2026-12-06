@@ -4,7 +4,7 @@ use std::io;
 
 use anydb_base::{
   Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-  SQLSTATE_IO_ERROR, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
+  SQLSTATE_IO_ERROR, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
 };
 use anydb_flow::FlowError;
 use anydb_grpc::GrpcError;
@@ -78,6 +78,9 @@ pub enum KvError {
   /// A write-write, read-set or scan conflict; retrying is safe.
   #[error("transaction conflict")]
   Conflict,
+  /// A `NotExist` write assertion failed because the key already holds a value.
+  #[error("key already exists")]
+  AlreadyExist,
   /// Another transaction holds a lock on one of the requested keys.
   #[error("key locked by transaction {0:?}")]
   KeyLocked(Box<LockedKey>),
@@ -137,6 +140,7 @@ impl KvError {
   pub const fn sqlstate(&self) -> &'static str {
     match self {
       Self::Timeout(kind) => kind.sqlstate(),
+      Self::AlreadyExist => SQLSTATE_UNIQUE_VIOLATION,
       Self::Conflict
       | Self::KeyLocked(_)
       | Self::CommitTsExpired
@@ -185,7 +189,8 @@ impl KvError {
           | io::ErrorKind::ConnectionAborted
           | io::ErrorKind::BrokenPipe
       ),
-      Self::Timeout(_)
+      Self::AlreadyExist
+      | Self::Timeout(_)
       | Self::Tuple(_)
       | Self::InvalidKeyspace(_)
       | Self::UnsafeDestroyRejected(_)
@@ -217,6 +222,9 @@ impl From<KvError> for BaseError {
   fn from(err: KvError) -> Self {
     match err {
       KvError::Timeout(kind) => Self::Timeout(kind),
+      // `BaseError` has no unique-violation category; callers that need the
+      // exact `23505` keep the `KvError` and use its authoritative `sqlstate`.
+      KvError::AlreadyExist => Self::Conflict,
       KvError::Conflict | KvError::KeyLocked(_) => Self::Conflict,
       KvError::Deadlock => Self::Deadlock,
       KvError::CommitTsExpired

@@ -404,7 +404,14 @@ pub(crate) fn validate_table(meta: &TableMeta) -> Result<()> {
 pub(crate) fn is_retryable_write(error: &Error) -> bool {
   matches!(
     error,
-    Error::Kv(KvError::Conflict | KvError::KeyLocked(_) | KvError::Deadlock)
+    Error::Kv(
+      KvError::Conflict
+        | KvError::KeyLocked(_)
+        | KvError::Deadlock
+        // A `NotExist` assertion loss means a concurrent writer created the
+        // key; re-reading at a fresh timestamp can make the CAS succeed.
+        | KvError::AlreadyExist
+    )
   )
 }
 

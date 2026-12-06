@@ -610,10 +610,8 @@ fn unique_update_cannot_overwrite_another_rows_entry() -> TestResult {
       .commit()
       .await
       .expect_err("a unique value owned by another row must reject the update");
-    assert!(
-      matches!(err, Error::Serialization(_) | Error::Kv(KvError::Conflict)),
-      "{err:?}"
-    );
+    assert!(matches!(err, Error::Kv(KvError::AlreadyExist)), "{err:?}");
+    assert_eq!(err.sqlstate(), "23505");
     Ok(())
   })
 }

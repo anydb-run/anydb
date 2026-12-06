@@ -334,7 +334,7 @@ fn mock_prewrite_enforces_assertion_and_write_conflict() -> TestResult {
     let not_exist = client
       .prewrite(prewrite_req(&key, Some(Assertion::NotExist), 10))
       .await;
-    assert!(matches!(not_exist, Err(KvError::Conflict)));
+    assert!(matches!(not_exist, Err(KvError::AlreadyExist)));
 
     let missing = row_key(1024, b"absent");
     let exist = client

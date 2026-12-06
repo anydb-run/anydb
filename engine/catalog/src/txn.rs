@@ -61,6 +61,11 @@ pub async fn commit_mutation_li_at<B: KvClient + Clone + 'static>(
 pub const fn is_cas_conflict(error: &KvError) -> bool {
   matches!(
     error,
-    KvError::Conflict | KvError::KeyLocked(_) | KvError::Deadlock
+    KvError::Conflict
+      | KvError::KeyLocked(_)
+      | KvError::Deadlock
+      // A failed `NotExist` assertion means a concurrent CAS already created
+      // the row this writer expected to own.
+      | KvError::AlreadyExist
   )
 }

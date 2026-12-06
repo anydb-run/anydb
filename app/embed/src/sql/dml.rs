@@ -517,6 +517,14 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       .map(|cid| (*cid, OwnedDatum::Null))
       .collect()
   };
+  // The arbiter columns decide which unique index may absorb the conflict. A
+  // conflict on any other index must remain a unique violation instead of
+  // being misread as an arbiter hit.
+  let arbiter_col_li = insert
+    .on_conflict
+    .as_ref()
+    .map(|conflict| col_ref_li(plan_ref, conflict.target_li.clone()))
+    .transpose()?;
 
   for source_row in source_row_li {
     check_abort(bridge.abort)?;
@@ -614,13 +622,21 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     };
 
     let handle_opt = encode_pk_handle(target_meta, &target_row);
+    // A partition child may order its columns differently from the parent the
+    // statement was bound against, so the arbiter target is remapped by name.
+    let target_arbiter_li = arbiter_col_li
+      .as_ref()
+      .map(|col_li| remap_col_li(&table, target_meta, col_li));
     let conflict = pinned(|| {
       find_conflict(
-        target_store,
-        target_meta,
-        &target_proj,
-        &target_row,
-        handle_opt.as_ref(),
+        ConflictProbe {
+          store: target_store,
+          table: target_meta,
+          projection: &target_proj,
+          row: &target_row,
+          handle: handle_opt.as_ref(),
+          arbiter: target_arbiter_li.as_deref(),
+        },
         &mut txn,
       )
     })
@@ -3451,26 +3467,78 @@ fn same_col_set(left: &[ColId], right: &[ColId]) -> bool {
   left.len() == right.len() && left.iter().all(|col| right.contains(col))
 }
 
+/// Sorted, deduplicated column set used to match an arbiter target.
+fn col_set(col_li: &[ColId]) -> Vec<ColId> {
+  let mut out = col_li.to_vec();
+  out.sort_unstable();
+  out.dedup();
+  out
+}
+
+/// Remaps a column list from the bound table onto a partition child by name.
+fn remap_col_li(src: &TableMeta, dst: &TableMeta, col_li: &[ColId]) -> Vec<ColId> {
+  if src.table_id == dst.table_id {
+    return col_li.to_vec();
+  }
+  col_li
+    .iter()
+    .filter_map(|col| {
+      let name = src.column(*col)?.name.as_str();
+      dst
+        .column_li
+        .iter()
+        .find(|dcol| !dcol.dropped && dcol.name.as_str().eq_ignore_ascii_case(name))
+        .map(|dcol| dcol.col_id)
+    })
+    .collect()
+}
+
+/// One arbiter probe request against a table or partition child.
+struct ConflictProbe<'a> {
+  store: &'a TableStore,
+  table: &'a TableMeta,
+  projection: &'a [ColId],
+  row: &'a [(ColId, OwnedDatum)],
+  handle: Option<&'a Handle>,
+  arbiter: Option<&'a [ColId]>,
+}
+
 async fn find_conflict(
-  store: &TableStore,
-  table: &TableMeta,
-  projection: &[ColId],
-  row: &[(ColId, OwnedDatum)],
-  handle: Option<&Handle>,
+  probe: ConflictProbe<'_>,
   txn: &mut SqlTxn,
 ) -> PgResult<Option<(Handle, Vec<(ColId, OwnedDatum)>, String)>> {
-  if let Some(handle) = handle
-    && let Some(value_li) = pinned(|| store.get(txn, handle, projection))
-      .await
-      .map_err(store_diag)?
-  {
-    let name = table
-      .constraint_li
-      .iter()
-      .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-      .map(|constraint| constraint.name.as_str().to_owned())
-      .unwrap_or_default();
-    return Ok(Some((handle.clone(), value_li, name)));
+  let ConflictProbe {
+    store,
+    table,
+    projection,
+    row,
+    handle,
+    arbiter,
+  } = probe;
+  // A targetless `ON CONFLICT DO NOTHING` accepts any unique violation, while
+  // a targeted clause may only absorb the arbiter index it names.
+  let target_li = arbiter.filter(|col_li| !col_li.is_empty());
+  let pk_arbiter = target_li
+    .is_none_or(|target| pk_col_li(table).is_some_and(|pk_li| col_set(pk_li) == col_set(target)));
+  if pk_arbiter {
+    if let Some(handle) = handle
+      && let Some(value_li) = pinned(|| store.get(txn, handle, projection))
+        .await
+        .map_err(store_diag)?
+    {
+      let name = table
+        .constraint_li
+        .iter()
+        .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+        .map(|constraint| constraint.name.as_str().to_owned())
+        .unwrap_or_default();
+      return Ok(Some((handle.clone(), value_li, name)));
+    }
+    // A targeted primary-key arbiter never falls through to a secondary
+    // index; the store assertion reports such a duplicate when it writes.
+    if target_li.is_some() {
+      return Ok(None);
+    }
   }
   let probe_handle = handle.cloned().unwrap_or(Handle::Int(0));
   let mut index_row = IndexRow::new();
@@ -3483,6 +3551,11 @@ async fn find_conflict(
       || index.key_col_li.is_empty()
       || index.expr_raw.is_some()
       || index.pred_raw.is_some()
+    {
+      continue;
+    }
+    if let Some(target) = target_li
+      && col_set(&index.key_col_li) != col_set(target)
     {
       continue;
     }

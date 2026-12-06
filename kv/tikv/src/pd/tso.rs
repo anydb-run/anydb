@@ -159,6 +159,7 @@ fn duplicate_error(error: &KvError) -> KvError {
   match error {
     KvError::Timeout(kind) => KvError::Timeout(*kind),
     KvError::Conflict => KvError::Conflict,
+    KvError::AlreadyExist => KvError::AlreadyExist,
     KvError::KeyLocked(lock) => KvError::KeyLocked(lock.clone()),
     KvError::Deadlock => KvError::Deadlock,
     KvError::CommitTsExpired => KvError::CommitTsExpired,
