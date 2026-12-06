@@ -4,6 +4,7 @@ use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, Timeou
 use anydb_tenant::{
   AclRecord, EnabledEngineSet, EngineAllocation, PlatformRoleBinding, TenantMeta, TenantRole,
   TenantSnapshot, is_tenant_key, tenant_id_of, tenant_prefix, tenant_role_key,
+  tenant_role_name_key,
 };
 
 fn snapshot() -> TenantSnapshot {
@@ -30,6 +31,7 @@ fn snapshot() -> TenantSnapshot {
       bypass_rls: true,
       can_replicate: false,
       conn_limit: 8,
+      valid_until_us: Some(1_700_000_000_000_000),
       timeout_ceiling: TimeoutCeiling::strict_multi_tenant(),
     }],
     acl_li: vec![AclRecord {
@@ -51,7 +53,7 @@ fn snapshot() -> TenantSnapshot {
 }
 
 #[test]
-fn every_snapshot_row_round_trips_through_one_keyspace_row() {
+fn every_snapshot_row_round_trip_through_one_keyspace_row() {
   let snapshot = snapshot();
   let row_li = snapshot.encode_row_li().expect("encode rows");
   // tenant main + tenant name + allocation + role main + role name + ACL + binding.
@@ -117,6 +119,43 @@ fn a_snapshot_without_a_tenant_row_is_rejected() {
     .into_iter()
     .filter(|(key, _)| !key.starts_with(&tenant_prefix()))
     .collect::<Vec<_>>();
+  assert!(TenantSnapshot::decode_row_li(&row_li).is_err());
+}
+
+#[test]
+fn decoding_rejects_a_role_without_a_name_index_row() {
+  let snapshot = snapshot();
+  let name_key = tenant_role_name_key(TenantId::new(7), EngineKind::Pg, "app");
+  let row_li = snapshot
+    .encode_row_li()
+    .expect("encode rows")
+    .into_iter()
+    .filter(|(key, _)| key.as_slice() != name_key.as_slice())
+    .collect::<Vec<_>>();
+  assert!(TenantSnapshot::decode_row_li(&row_li).is_err());
+}
+
+#[test]
+fn decoding_rejects_a_name_index_row_without_a_primary_role() {
+  let snapshot = snapshot();
+  let role_key = tenant_role_key(TenantId::new(7), EngineKind::Pg, RoleId::new(3));
+  let row_li = snapshot
+    .encode_row_li()
+    .expect("encode rows")
+    .into_iter()
+    .filter(|(key, _)| key.as_slice() != role_key.as_slice())
+    .collect::<Vec<_>>();
+  assert!(TenantSnapshot::decode_row_li(&row_li).is_err());
+}
+
+#[test]
+fn decoding_rejects_a_name_index_row_that_disagrees_with_the_role_name() {
+  let snapshot = snapshot();
+  let mut row_li = snapshot.encode_row_li().expect("encode rows");
+  row_li.push((
+    tenant_role_name_key(TenantId::new(7), EngineKind::Pg, "other"),
+    RoleId::new(3).get().to_be_bytes().to_vec(),
+  ));
   assert!(TenantSnapshot::decode_row_li(&row_li).is_err());
 }
 
