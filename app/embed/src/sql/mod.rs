@@ -2023,7 +2023,7 @@ impl EmbedSqlSession {
         let raw = self
           .engine
           .catalog
-          .get_raw(&key)
+          .get_raw(&key, TimeoutBudget::empty())
           .await
           .map_err(store_diag)?
           .ok_or_else(|| {
@@ -2187,7 +2187,7 @@ impl EmbedSqlSession {
     let database = self
       .engine
       .catalog
-      .get_database(tenant_id, db_id)
+      .get_database(tenant_id, db_id, TimeoutBudget::empty())
       .await
       .map_err(store_diag)?
       .unwrap_or_else(|| DatabaseMeta {
@@ -2206,13 +2206,13 @@ impl EmbedSqlSession {
     let role_li = self
       .engine
       .catalog
-      .list_role_li(tenant_id)
+      .list_role_li(tenant_id, TimeoutBudget::empty())
       .await
       .map_err(store_diag)?;
     let raw_member_li = self
       .engine
       .catalog
-      .list_role_member_li(tenant_id)
+      .list_role_member_li(tenant_id, TimeoutBudget::empty())
       .await
       .map_err(store_diag)?;
     let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();

@@ -371,7 +371,7 @@ fn rls_filter_over_scan_keeps_gin_elision_guard() -> TestResult {
             "bob",
             RoleScope::DatabaseScoped,
             None,
-          )
+)
           .await?;
         let mut bob = EmbedSqlSession::new(
           Rc::clone(&engine),

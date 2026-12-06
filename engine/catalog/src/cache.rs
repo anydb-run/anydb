@@ -11,312 +11,23 @@
 //! thread-local storage, which keeps every SQL worker core single-owner.
 
 use std::{
-  borrow,
   cell::{Cell, RefCell},
-  hash::Hash,
-  mem::replace,
   rc::Rc,
 };
 
 use anydb_base::KeyRange;
 use anydb_kv::CdcEvent;
-use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim};
-use hio_slab::Slab;
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 
 use crate::{
-  error::{Error, Result},
-  key::{is_meta_key, meta_stream_range, parse_obj_key},
+  error::Result,
+  key::{
+    META_STREAM_END, SYS_META_DB, SYS_META_OBJ, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, meta_stream_range,
+    parse_obj_key, table_id_of,
+  },
+  lru::BoundedLru,
   model::{ObjHeader, TableExtList, TableKey, TableMeta},
 };
-
-/// Sentinel of an empty link.
-const NIL: u32 = u32::MAX;
-/// Smallest container capacity allocated before the cache grows.
-const INITIAL_CAP: usize = 64;
-
-/// One cache entry and its recency links.
-struct Slot<K, V> {
-  key: K,
-  value: V,
-  prev: u32,
-  next: u32,
-}
-
-/// Mutable LRU state shared with the reclaim hook.
-struct LruState<K, V> {
-  cap: usize,
-  slot_li: Slab<Slot<K, V>>,
-  index: HashMap<K, u32>,
-  head: u32,
-  tail: u32,
-}
-
-impl<K: Eq + Hash, V> LruState<K, V> {
-  /// Removes the least recently used entry.
-  fn evict_tail(&mut self) -> Option<(K, V)> {
-    let idx = self.tail;
-    if idx == NIL {
-      return None;
-    }
-    self.detach(idx);
-    let slot = self.slot_li.remove(idx)?;
-    self.index.remove(&slot.key);
-    Some((slot.key, slot.value))
-  }
-
-  /// Unlinks one slot from the recency list.
-  fn detach(&mut self, idx: u32) {
-    let Some(slot) = self.slot_li.get(idx) else {
-      return;
-    };
-    let prev = slot.prev;
-    let next = slot.next;
-    if prev == NIL {
-      self.head = next;
-    } else if let Some(prev_slot) = self.slot_li.get_mut(prev) {
-      prev_slot.next = next;
-    }
-    if next == NIL {
-      self.tail = prev;
-    } else if let Some(next_slot) = self.slot_li.get_mut(next) {
-      next_slot.prev = prev;
-    }
-    if let Some(slot) = self.slot_li.get_mut(idx) {
-      slot.prev = NIL;
-      slot.next = NIL;
-    }
-  }
-
-  /// Trims the recency list down to `target` residents.
-  fn trim_to(&mut self, target: usize) {
-    while self.index.len() > target && self.evict_tail().is_some() {}
-  }
-
-  /// Moves one slot to the front.
-  fn touch(&mut self, idx: u32) {
-    if self.head == idx {
-      return;
-    }
-    self.detach(idx);
-    let next = self.head;
-    if let Some(slot) = self.slot_li.get_mut(idx) {
-      slot.prev = NIL;
-      slot.next = next;
-    }
-    if next == NIL {
-      self.tail = idx;
-    } else if let Some(slot) = self.slot_li.get_mut(next) {
-      slot.prev = idx;
-    }
-    self.head = idx;
-  }
-
-  /// Releases the backing containers once every entry was evicted.
-  fn shrink_if_empty(&mut self) {
-    if !self.index.is_empty() {
-      return;
-    }
-    let cap = self.cap.min(INITIAL_CAP);
-    self.slot_li = Slab::with_capacity(cap);
-    self.index = HashMap::with_capacity(cap);
-    self.head = NIL;
-    self.tail = NIL;
-  }
-}
-
-/// Reclaim hook that trims an idle cache.
-struct LruReclaim<K, V> {
-  state: Rc<RefCell<LruState<K, V>>>,
-}
-
-/// Trims one cache to half its capacity.
-fn reclaim_state<K: Eq + Hash, V>(state: &mut LruState<K, V>) {
-  let target = state.cap / 2;
-  state.trim_to(target);
-  state.shrink_if_empty();
-}
-
-impl<K: Eq + Hash + 'static, V: 'static> ReclaimHook for LruReclaim<K, V> {
-  fn on_reclaim(&self, _now_ns: u64) {
-    reclaim_state(&mut self.state.borrow_mut());
-  }
-
-  fn has_reclaim(&self) -> bool {
-    let state = self.state.borrow();
-    state.index.len() > state.cap / 2
-  }
-}
-
-/// Fixed-capacity least-recently-used map.
-pub struct BoundedLru<K, V> {
-  state: Rc<RefCell<LruState<K, V>>>,
-  reclaim: Option<ReclaimId>,
-}
-
-impl<K, V> BoundedLru<K, V>
-where
-  K: Eq + Hash + Clone + 'static,
-  V: 'static,
-{
-  /// Creates a cache holding at most `cap` entries.
-  pub fn new(cap: usize) -> Result<Self> {
-    if cap == 0 || cap >= NIL as usize {
-      return Err(Error::Capacity { cap });
-    }
-    let initial = cap.min(INITIAL_CAP);
-    let state: Rc<RefCell<LruState<K, V>>> = Rc::new(RefCell::new(LruState {
-      cap,
-      slot_li: Slab::with_capacity(initial),
-      index: HashMap::with_capacity(initial),
-      head: NIL,
-      tail: NIL,
-    }));
-    let reclaim = try_register_reclaim(Rc::new(LruReclaim {
-      state: Rc::clone(&state),
-    }))
-    .ok();
-    Ok(Self { state, reclaim })
-  }
-
-  /// Capacity in entries.
-  #[inline]
-  pub fn capacity(&self) -> usize {
-    self.state.borrow().cap
-  }
-
-  /// Current entry count.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.state.borrow().index.len()
-  }
-
-  /// Whether the cache holds no entry.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.state.borrow().index.is_empty()
-  }
-
-  /// Allocated slab slots; never above the capacity.
-  #[inline]
-  pub fn slot_cnt(&self) -> usize {
-    self.state.borrow().slot_li.slot_cnt()
-  }
-
-  /// Reads a value and marks it most recently used.
-  pub fn get<Q>(&self, key: &Q) -> Option<V>
-  where
-    K: borrow::Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
-    V: Clone,
-  {
-    let mut state = self.state.borrow_mut();
-    let idx = *state.index.get(key)?;
-    state.touch(idx);
-    state.slot_li.get(idx).map(|slot| slot.value.clone())
-  }
-
-  /// Reads a value without changing recency.
-  pub fn peek<Q>(&self, key: &Q) -> Option<V>
-  where
-    K: borrow::Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
-    V: Clone,
-  {
-    let state = self.state.borrow();
-    let idx = *state.index.get(key)?;
-    state.slot_li.get(idx).map(|slot| slot.value.clone())
-  }
-
-  /// Whether the key is resident.
-  pub fn contains<Q>(&self, key: &Q) -> bool
-  where
-    K: borrow::Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
-  {
-    self.state.borrow().index.contains_key(key)
-  }
-
-  /// Inserts or refreshes one entry and returns the evicted pair, if any.
-  pub fn insert(&self, key: K, value: V) -> Option<(K, V)> {
-    let mut state = self.state.borrow_mut();
-    if let Some(&idx) = state.index.get(&key) {
-      if let Some(slot) = state.slot_li.get_mut(idx) {
-        let _old = replace(&mut slot.value, value);
-      }
-      state.touch(idx);
-      return None;
-    }
-    let evicted = if state.index.len() == state.cap {
-      state.evict_tail()
-    } else {
-      None
-    };
-    let next = state.head;
-    let idx = state.slot_li.insert(Slot {
-      key: key.clone(),
-      value,
-      prev: NIL,
-      next,
-    });
-    state.index.insert(key, idx);
-    if next == NIL {
-      state.tail = idx;
-    } else if let Some(slot) = state.slot_li.get_mut(next) {
-      slot.prev = idx;
-    }
-    state.head = idx;
-    evicted
-  }
-
-  /// Removes one entry and returns its value.
-  pub fn remove<Q>(&self, key: &Q) -> Option<V>
-  where
-    K: borrow::Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
-  {
-    let mut state = self.state.borrow_mut();
-    let idx = state.index.remove(key)?;
-    state.detach(idx);
-    state.slot_li.remove(idx).map(|slot| slot.value)
-  }
-
-  /// Trims the cache to half its capacity.
-  pub fn reclaim(&self) {
-    reclaim_state(&mut self.state.borrow_mut());
-  }
-
-  /// Drops every entry and releases the backing containers.
-  pub fn clear(&self) {
-    let mut state = self.state.borrow_mut();
-    state.slot_li.clear();
-    state.index.clear();
-    state.head = NIL;
-    state.tail = NIL;
-    state.shrink_if_empty();
-  }
-
-  /// Visits every resident entry in recency order without changing it.
-  pub fn for_each<F: FnMut(&K, &V)>(&self, mut visit: F) {
-    let state = self.state.borrow();
-    let mut cur = state.head;
-    while cur != NIL {
-      let Some(slot) = state.slot_li.get(cur) else {
-        break;
-      };
-      visit(&slot.key, &slot.value);
-      cur = slot.next;
-    }
-  }
-}
-
-impl<K, V> Drop for BoundedLru<K, V> {
-  fn drop(&mut self) {
-    if let Some(id) = self.reclaim.take() {
-      unregister_reclaim(id);
-    }
-  }
-}
 
 /// One cached table descriptor and its dialect extensions.
 #[derive(Debug, Clone, PartialEq)]
@@ -403,7 +114,7 @@ impl CatalogCache {
       entry: BoundedLru::new(cap)?,
       epoch_tick: Cell::new(0),
       global_floor: Cell::new(0),
-      min_epoch: RefCell::new(HashMap::new()),
+      min_epoch: RefCell::new(HashMap::default()),
     })
   }
 
@@ -487,6 +198,24 @@ impl CatalogCache {
     true
   }
 
+  /// Inserts one prepared shared entry only when it is still fresh.
+  ///
+  /// The caller keeps the same `Rc`, so loading a cold table allocates one
+  /// entry and one descriptor clone instead of two of each.
+  pub fn put_rc_if_fresh(&self, cached: Rc<CachedTable>, observed: u64) -> bool {
+    let key = TableKey::new(
+      cached.meta.tenant_id,
+      cached.meta.db_id,
+      cached.meta.schema_id,
+      cached.meta.table_id,
+    );
+    if self.observed_epoch(key) != observed {
+      return false;
+    }
+    self.entry.insert(key, cached);
+    true
+  }
+
   /// Drops one table.
   #[inline]
   pub fn remove(&self, key: TableKey) -> Option<Rc<CachedTable>> {
@@ -504,7 +233,15 @@ impl CatalogCache {
 
   /// Advances one key watermark and bounds the tracking map.
   fn advance_key(&self, key: TableKey) {
-    let tick = self.epoch_tick.get().saturating_add(1);
+    self.advance_key_to(key, 0);
+  }
+
+  /// Advances one key watermark to at least `remote_epoch`.
+  ///
+  /// The remote catalog epoch is folded into the local tick with `max`, so a
+  /// stale or wrapped remote value can never lower the fence.
+  fn advance_key_to(&self, key: TableKey, remote_epoch: u64) {
+    let tick = self.epoch_tick.get().saturating_add(1).max(remote_epoch);
     self.epoch_tick.set(tick);
     let max_track = self.entry.capacity().saturating_mul(4).max(1024);
     let mut min_epoch = self.min_epoch.borrow_mut();
@@ -521,29 +258,33 @@ impl CatalogCache {
   /// corrupted `u64::MAX` epoch cannot saturate the fence.
   pub fn apply_invalidation(&self, msg: CatalogInvalidation) -> Option<Rc<CachedTable>> {
     if msg.is_clear_all() {
-      self.clear();
+      self.clear_at(msg.new_epoch);
       return None;
     }
     let key = msg.table_key();
     let removed = self.entry.remove(&key);
-    self.advance_key(key);
+    self.advance_key_to(key, msg.new_epoch);
     removed
   }
 
   /// Drops every table of one database and returns the evicted count.
+  ///
+  /// The global watermark advances before any entry is removed, so a cold load
+  /// that read the database before the delete can never write the stale table
+  /// back: its observed epoch is now below the new floor.
   pub fn remove_db(&self, tenant_id: u64, db_id: u64) -> usize {
-    let mut key_li = Vec::new();
-    self.entry.for_each(|key, _| {
-      if key.tenant_id == tenant_id && key.db_id == db_id {
-        key_li.push(*key);
-      }
-    });
+    let tick = self.epoch_tick.get().saturating_add(1);
+    self.epoch_tick.set(tick);
+    self.global_floor.set(tick);
+    self.min_epoch.borrow_mut().clear();
     let mut dropped = 0;
-    for key in key_li {
-      if self.remove_advancing(key).is_some() {
+    self.entry.remove_where(|key, _| {
+      let hit = key.tenant_id == tenant_id && key.db_id == db_id;
+      if hit {
         dropped += 1;
       }
-    }
+      hit
+    });
     dropped
   }
 
@@ -554,7 +295,12 @@ impl CatalogCache {
 
   /// Drops every resident table and advances the invalidation watermark.
   pub fn clear(&self) {
-    let tick = self.epoch_tick.get().saturating_add(1);
+    self.clear_at(0);
+  }
+
+  /// Drops every resident table and advances the fence to `remote_epoch`.
+  fn clear_at(&self, remote_epoch: u64) {
+    let tick = self.epoch_tick.get().saturating_add(1).max(remote_epoch);
     self.epoch_tick.set(tick);
     self.global_floor.set(tick);
     self.min_epoch.borrow_mut().clear();
@@ -581,18 +327,34 @@ impl MetaStream {
   /// Events outside the system metadata window, or rows that are not an object
   /// descriptor, are ignored without allocating.
   pub fn invalidation(event: &CdcEvent) -> Option<CatalogInvalidation> {
-    if !is_meta_key(&event.key) {
+    let table_id = table_id_of(&event.key)?;
+    let observed = (SYS_META_DB..META_STREAM_END).contains(&table_id)
+      || table_id == SYS_SCHEMA_VER
+      || table_id == SYS_SCHEMA_DIFF;
+    if !observed {
       return None;
     }
-    let (tenant_id, db_id, schema_id, table_id) = parse_obj_key(&event.key)?;
-    // A delete carries no value; epoch zero still forces the entry out.
-    let new_epoch = ObjHeader::decode(&event.value).map_or(0, |header| header.catalog_epoch);
+    if table_id == SYS_META_OBJ {
+      // A delete carries no value; epoch zero still forces the entry out.
+      let new_epoch = ObjHeader::decode(&event.value).map_or(0, |header| header.catalog_epoch);
+      let (tenant_id, db_id, schema_id, logical_table) = parse_obj_key(&event.key)?;
+      return Some(CatalogInvalidation {
+        tenant_id,
+        db_id,
+        schema_id,
+        table_id: logical_table,
+        new_epoch,
+      });
+    }
+    // Every other metadata row changes a namespace object the table cache does
+    // not address directly. Clearing at the event epoch is the only sound
+    // response; the next access repopulates the affected descriptors.
     Some(CatalogInvalidation {
-      tenant_id,
-      db_id,
-      schema_id,
-      table_id,
-      new_epoch,
+      tenant_id: 0,
+      db_id: 0,
+      schema_id: 0,
+      table_id: 0,
+      new_epoch: 0,
     })
   }
 }

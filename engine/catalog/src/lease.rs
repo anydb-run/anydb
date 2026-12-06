@@ -1,0 +1,307 @@
+//! Coordination lease values.
+
+use anydb_base::{LeaseOwnerId, NodeId};
+
+use crate::{
+  error::{Error, Result},
+  model::util::{read_owner, read_u32_at, read_u64_at},
+};
+
+/// Encoded width of one GC lease row.
+pub const GC_LEASE_LEN: usize = 32;
+/// Encoded width of one compute node lease row.
+pub const NODE_LEASE_LEN: usize = 48;
+/// Encoded width of one online DDL lease row.
+pub const DDL_LEASE_LEN: usize = 32;
+/// Encoded width of one advisory lock lease row.
+pub const ADVISORY_LOCK_LEN: usize = 32;
+/// Encoded width of one subscription lease row.
+pub const SUB_LEASE_LEN: usize = 32;
+/// Encoded width of one cancel signal row.
+pub const CANCEL_SIGNAL_LEN: usize = 33;
+
+/// Per-keyspace GC coordinator lease.
+///
+/// The holder is a process-unique 128-bit nonce and expiry is a PD TSO physical
+/// millisecond, so two stateless compute nodes can never both believe they own
+/// the same lease because of a reused core number or local clock drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GcLease {
+  /// Process-unique lease owner.
+  pub owner_id: LeaseOwnerId,
+  /// Monotonic lease generation used to fence stale owners.
+  pub lease_epoch: u64,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+}
+
+impl GcLease {
+  /// Encodes the fixed-width lease value.
+  #[inline]
+  pub fn encode(&self) -> [u8; GC_LEASE_LEN] {
+    let mut out = [0_u8; GC_LEASE_LEN];
+    out[..16].copy_from_slice(self.owner_id.as_bytes());
+    out[16..24].copy_from_slice(&self.lease_epoch.to_be_bytes());
+    out[24..].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != GC_LEASE_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      lease_epoch: read_u64_at(raw, 16)?,
+      expire_ts_ms: read_u64_at(raw, 24)?,
+    })
+  }
+
+  /// Whether the lease is still valid at a PD TSO physical millisecond.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expire_ts_ms > now_ms
+  }
+}
+
+/// Cluster-wide liveness and activity watermark of one compute node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeLease {
+  /// Globally assigned node identifier.
+  pub node_id: NodeId,
+  /// Process-unique owner nonce.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Schema version this node has applied.
+  pub applied_schema_ver: u64,
+  /// Oldest active transaction `start_ts` of this node.
+  pub oldest_active_start_ts: u64,
+}
+
+impl NodeLease {
+  /// Encodes the fixed-width lease value.
+  pub fn encode(&self) -> [u8; NODE_LEASE_LEN] {
+    let mut out = [0_u8; NODE_LEASE_LEN];
+    out[..8].copy_from_slice(&self.node_id.get().to_be_bytes());
+    out[8..24].copy_from_slice(self.owner_id.as_bytes());
+    out[24..32].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[32..40].copy_from_slice(&self.applied_schema_ver.to_be_bytes());
+    out[40..].copy_from_slice(&self.oldest_active_start_ts.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != NODE_LEASE_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      node_id: NodeId::new(read_u64_at(raw, 0)?).ok_or(Error::CorruptValue)?,
+      owner_id: read_owner(raw.get(8..24).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 24)?,
+      applied_schema_ver: read_u64_at(raw, 32)?,
+      oldest_active_start_ts: read_u64_at(raw, 40)?,
+    })
+  }
+
+  /// Whether the node heartbeat is still live.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expire_ts_ms > now_ms
+  }
+}
+
+/// Cross-node online DDL scheduler lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DdlLease {
+  /// Process-unique lease owner.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Job currently scheduled by the owner.
+  pub job_id: u64,
+}
+
+impl DdlLease {
+  /// Encodes the fixed-width lease value.
+  pub fn encode(&self) -> [u8; DDL_LEASE_LEN] {
+    let mut out = [0_u8; DDL_LEASE_LEN];
+    out[..16].copy_from_slice(self.owner_id.as_bytes());
+    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[24..].copy_from_slice(&self.job_id.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != DDL_LEASE_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 16)?,
+      job_id: read_u64_at(raw, 24)?,
+    })
+  }
+
+  /// Whether the lease is live at `now_ms`.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expire_ts_ms > now_ms
+  }
+}
+
+/// Advisory lock lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdvisoryLock {
+  /// Process-unique lease owner.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Stable hash of the advisory lock key.
+  pub lock_id: u64,
+}
+
+impl AdvisoryLock {
+  /// Encodes the fixed-width lease value.
+  pub fn encode(&self) -> [u8; ADVISORY_LOCK_LEN] {
+    let mut out = [0_u8; ADVISORY_LOCK_LEN];
+    out[..16].copy_from_slice(self.owner_id.as_bytes());
+    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[24..].copy_from_slice(&self.lock_id.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != ADVISORY_LOCK_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 16)?,
+      lock_id: read_u64_at(raw, 24)?,
+    })
+  }
+
+  /// Whether the lock lease is still valid at `now_ms`.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expire_ts_ms > now_ms
+  }
+}
+
+/// Inbound replication subscription lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SubLease {
+  /// Process-unique lease owner.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Subscription slot identifier.
+  pub slot_id: u64,
+}
+
+impl SubLease {
+  /// Encodes the fixed-width lease value.
+  pub fn encode(&self) -> [u8; SUB_LEASE_LEN] {
+    let mut out = [0_u8; SUB_LEASE_LEN];
+    out[..16].copy_from_slice(self.owner_id.as_bytes());
+    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[24..].copy_from_slice(&self.slot_id.to_be_bytes());
+    out
+  }
+
+  /// Decodes the fixed-width lease value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != SUB_LEASE_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 16)?,
+      slot_id: read_u64_at(raw, 24)?,
+    })
+  }
+
+  /// Whether the subscription lease is still valid at `now_ms`.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expire_ts_ms > now_ms
+  }
+}
+
+/// Reason carried by one cross-node cancel signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::FromRepr)]
+#[repr(u8)]
+pub enum CancelReason {
+  /// Statement or transaction deadline.
+  #[default]
+  Timeout = 0,
+  /// Explicit `pg_cancel_backend`.
+  Cancel = 1,
+  /// Explicit `pg_terminate_backend`.
+  Terminate = 2,
+  /// Idle session eviction.
+  Idle = 3,
+}
+
+impl CancelReason {
+  /// Decodes a raw discriminant.
+  pub const fn from_u8(raw: u8) -> Option<Self> {
+    match raw {
+      0 => Some(Self::Timeout),
+      1 => Some(Self::Cancel),
+      2 => Some(Self::Terminate),
+      3 => Some(Self::Idle),
+      _ => None,
+    }
+  }
+}
+
+/// Cross-node query cancel signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CancelSignal {
+  /// Process-unique origin nonce.
+  pub origin_id: LeaseOwnerId,
+  /// PD TSO physical expiry in milliseconds.
+  pub expire_ts_ms: u64,
+  /// Target process identifier.
+  pub pid: u32,
+  /// Cancellation reason.
+  pub reason: CancelReason,
+}
+
+impl CancelSignal {
+  /// Encodes the fixed-width signal value.
+  pub fn encode(&self) -> [u8; CANCEL_SIGNAL_LEN] {
+    let mut out = [0_u8; CANCEL_SIGNAL_LEN];
+    out[..16].copy_from_slice(self.origin_id.as_bytes());
+    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[24..28].copy_from_slice(&self.pid.to_be_bytes());
+    out[32] = self.reason as u8;
+    out
+  }
+
+  /// Decodes the fixed-width signal value.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.len() != CANCEL_SIGNAL_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(Self {
+      origin_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
+      expire_ts_ms: read_u64_at(raw, 16)?,
+      pid: read_u32_at(raw, 24)?,
+      reason: CancelReason::from_u8(*raw.get(32).ok_or(Error::CorruptValue)?)
+        .ok_or(Error::CorruptValue)?,
+    })
+  }
+
+  /// Whether the cancel signal is still valid at `now_ms`.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expire_ts_ms > now_ms
+  }
+}

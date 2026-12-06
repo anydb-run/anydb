@@ -9,7 +9,7 @@
 use core::str::from_utf8;
 
 use anydb_base::{KeyBound, KeyRange};
-use anydb_tuple::{ID_LEN, PREFIX_LEN, TABLE_PREFIX, decode_i64, encode_i64};
+use anydb_tuple::{ID_LEN, PREFIX_LEN, TABLE_PREFIX, decode_i64, encode_i64, push_record_prefix};
 
 /// `pg_database` metadata table.
 pub const SYS_META_DB: i64 = 1;
@@ -19,23 +19,39 @@ pub const SYS_META_SCHEMA: i64 = 2;
 pub const SYS_META_OBJ: i64 = 3;
 /// Reverse `(tenant, database, oid) -> object key` table.
 pub const SYS_META_OID: i64 = 4;
+/// Views, materialized views and their query descriptors.
+pub const SYS_META_VIEW: i64 = 24;
+/// Sequences and their durable allocation watermarks.
+pub const SYS_META_SEQ: i64 = 25;
+/// User-defined enum and composite types.
+pub const SYS_META_ENUM: i64 = 26;
+/// Row-level security policies.
+pub const SYS_META_POLICY: i64 = 27;
+/// User triggers.
+pub const SYS_META_TRIGGER: i64 = 28;
+/// Logical replication publications.
+pub const SYS_META_PUB: i64 = 29;
+/// Logical replication subscriptions.
+pub const SYS_META_SUB: i64 = 30;
+/// Installed extensions and their persisted options.
+pub const SYS_META_EXT: i64 = 31;
 /// Per-`(table, scope)` distributed SSI epoch rows.
 ///
 /// The table sits above the CDC metadata window because every serializable
 /// predicate write touches it.
 pub const SYS_SSI_EPOCH: i64 = 72;
 /// Sharded DDL job queue.
-pub const SYS_DDL_JOB: i64 = 8;
+pub const SYS_DDL_JOB: i64 = 74;
 /// Published cold-tier segment manifest.
-pub const SYS_COLD_MANIFEST: i64 = 9;
+pub const SYS_COLD_MANIFEST: i64 = 75;
 /// Durable `LISTEN`/`NOTIFY` log.
-pub const SYS_NOTIFY_LOG: i64 = 10;
+pub const SYS_NOTIFY_LOG: i64 = 76;
 /// Outbound logical replication slot catalogue.
 pub const SYS_REPL_SLOT: i64 = 11;
 /// Exported replication snapshot bookkeeping.
 pub const SYS_REPL_SNAPSHOT: i64 = 12;
 /// Independent materialized-view refresh lease.
-pub const SYS_IVM_LEASE: i64 = 13;
+pub const SYS_IVM_LEASE: i64 = 77;
 /// Tenant-scoped PG role metadata, name index and membership.
 pub const SYS_META_ROLE: i64 = 14;
 /// Per-database monotonic schema version fence.
@@ -52,17 +68,13 @@ pub const SYS_ADVISORY_LOCK: i64 = 68;
 pub const SYS_SUB_LEASE: i64 = 69;
 /// Cross-node query cancel signals.
 pub const SYS_CANCEL_SIGNAL: i64 = 70;
-/// Global connection slot leases.
-pub const SYS_CONN_LEASE: i64 = 71;
 /// Per-keyspace GC coordinator lease table.
-pub const SYS_GC_LEASE: i64 = 6;
+pub const SYS_GC_LEASE: i64 = 73;
 
 /// Per-node current billing counters.
 pub const SYS_USAGE_CURRENT: i64 = 128;
 /// Per-node hourly billing buckets.
 pub const SYS_USAGE_BUCKET: i64 = 129;
-/// Per-node per-table byte counters.
-pub const SYS_USAGE_TABLE: i64 = 130;
 /// Per-node usage compaction lease.
 pub const SYS_USAGE_LEASE: i64 = 131;
 /// Background table and column statistics.
@@ -94,6 +106,8 @@ const TENANT_ROW_TAG: u8 = b'T';
 const DB_ROW_TAG: u8 = b'D';
 /// Marker byte of one `SYS_GC_LEASE` row.
 const GC_LEASE_ROW_TAG: u8 = b'l';
+/// Marker byte of one `SYS_DDL_LEASE` shard row.
+const DDL_SHARD_LEASE_TAG: u8 = b'l';
 /// Marker byte of one `SYS_META_ROLE` primary row.
 pub const ROLE_ROW_TAG: u8 = b'r';
 /// Marker byte of one `SYS_META_ROLE` name-index row.
@@ -106,7 +120,7 @@ pub const ROLE_MEMBER_TAG: u8 = b'm';
 /// The nine-byte bound is the exact half-open boundary of one physical table:
 /// it covers both the `_r` row space and the `_i` index space.
 #[inline]
-fn table_boundary(table_id: i64) -> Vec<u8> {
+pub fn table_boundary(table_id: i64) -> Vec<u8> {
   let mut out = Vec::with_capacity(1 + ID_LEN);
   out.push(TABLE_PREFIX);
   out.extend_from_slice(&encode_i64(table_id));
@@ -118,14 +132,25 @@ fn table_prefix(table_id: i64) -> Vec<u8> {
   table_prefix_with(table_id, 0)
 }
 
-/// Builds the table prefix with room for `tail_len` trailing bytes, so a key
-/// builder never reallocates.
-fn table_prefix_with(table_id: i64, tail_len: usize) -> Vec<u8> {
+/// Builds the table record prefix with room for `tail_len` trailing bytes, so
+/// a key builder never reallocates.
+#[inline]
+pub fn table_prefix_with(table_id: i64, tail_len: usize) -> Vec<u8> {
   let mut out = Vec::with_capacity(PREFIX_LEN + tail_len);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(table_id));
-  out.extend_from_slice(b"_r");
+  push_record_prefix(&mut out, table_id);
   out
+}
+
+/// Half-open range covering every row and index entry of one physical table.
+///
+/// The upper bound advances to the next table id. The last `i64` table has no
+/// successor, so its range stays open instead of wrapping into user space.
+pub fn table_range(table_id: i64) -> KeyRange {
+  let end = match table_id.checked_add(1) {
+    Some(next) => KeyBound::Excluded(table_boundary(next)),
+    None => KeyBound::Unbounded,
+  };
+  KeyRange::with_bound(KeyBound::Included(table_boundary(table_id)), end)
 }
 
 /// Appends one `u64` in big-endian order.
@@ -430,23 +455,6 @@ pub fn cancel_signal_key(tenant_id: u64, db_id: u64, pid: u32) -> Vec<u8> {
   out
 }
 
-/// Key of one global connection lease.
-pub fn conn_lease_key(
-  tenant_id: u64,
-  db_id: u64,
-  role_id: u64,
-  node_id: u64,
-  conn_seq: u64,
-) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_CONN_LEASE, ID_LEN * 5);
-  push_u64(&mut out, tenant_id);
-  push_u64(&mut out, db_id);
-  push_u64(&mut out, role_id);
-  push_u64(&mut out, node_id);
-  push_u64(&mut out, conn_seq);
-  out
-}
-
 /// Key of one per-keyspace GC coordinator lease.
 pub fn gc_lease_key(keyspace_id: u32) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_GC_LEASE, 1 + 4);
@@ -455,15 +463,16 @@ pub fn gc_lease_key(keyspace_id: u32) -> Vec<u8> {
   out
 }
 
-/// Half-open range covering every catalog system table row.
+/// Half-open range covering every metadata row the CDC stream observes.
 ///
-/// The bounds are nine-byte table prefixes, so the window covers both the `_r`
-/// row space and the `_i` index space of each metadata table without leaking an
-/// adjacent non-metadata table.
+/// The window ends after `SYS_SCHEMA_DIFF`, so the per-database version fence
+/// and its incremental diff journal reach every core while the coordination
+/// tables above them stay out. The bounds are nine-byte table prefixes, so the
+/// window covers both the `_r` row space and the `_i` index space.
 pub fn meta_stream_range() -> KeyRange {
   KeyRange::with_bound(
     KeyBound::Included(table_boundary(SYS_META_DB)),
-    KeyBound::Excluded(table_boundary(META_STREAM_END)),
+    KeyBound::Excluded(table_boundary(SYS_SCHEMA_DIFF + 1)),
   )
 }
 
@@ -484,73 +493,35 @@ pub fn is_system_key(key: &[u8]) -> bool {
 }
 
 /// Physical table id encoded at the start of `key`.
-fn table_id_of(key: &[u8]) -> Option<i64> {
+pub fn table_id_of(key: &[u8]) -> Option<i64> {
   let raw = key.strip_prefix(&[TABLE_PREFIX])?;
   decode_i64(raw).ok()
 }
 
-/// Prefix of the per-node billing counters of one database.
-pub fn usage_current_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_USAGE_CURRENT, ID_LEN * 2);
-  push_u64(&mut out, tenant_id);
-  push_u64(&mut out, db_id);
-  out
-}
-
 /// Key of one node's current billing counters.
 pub fn usage_current_key(tenant_id: u64, db_id: u64, node_id: u64) -> Vec<u8> {
-  let mut out = usage_current_prefix(tenant_id, db_id);
-  out.reserve(8);
-  push_u64(&mut out, node_id);
-  out
-}
-
-/// Prefix of the hourly buckets of one database.
-pub fn usage_bucket_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_USAGE_BUCKET, ID_LEN * 2);
+  let mut out = table_prefix_with(SYS_USAGE_CURRENT, ID_LEN * 3);
   push_u64(&mut out, tenant_id);
   push_u64(&mut out, db_id);
+  push_u64(&mut out, node_id);
   out
 }
 
 /// Key of one node's hourly bucket, where `bucket_hour` is Unix epoch hours.
 pub fn usage_bucket_key(tenant_id: u64, db_id: u64, bucket_hour: u64, node_id: u64) -> Vec<u8> {
-  let mut out = usage_bucket_prefix(tenant_id, db_id);
-  out.reserve(ID_LEN + 8);
+  let mut out = table_prefix_with(SYS_USAGE_BUCKET, ID_LEN * 4);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
   push_u64(&mut out, bucket_hour);
   push_u64(&mut out, node_id);
   out
 }
 
-/// Prefix of the per-table byte counters of one relation.
-pub fn usage_table_prefix(tenant_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_USAGE_TABLE, ID_LEN * 3);
-  push_u64(&mut out, tenant_id);
-  push_u64(&mut out, db_id);
-  push_u64(&mut out, table_id);
-  out
-}
-
-/// Key of one node's per-table byte counters.
-pub fn usage_table_key(tenant_id: u64, db_id: u64, table_id: u64, node_id: u64) -> Vec<u8> {
-  let mut out = usage_table_prefix(tenant_id, db_id, table_id);
-  out.reserve(8);
-  push_u64(&mut out, node_id);
-  out
-}
-
-/// Prefix of the usage compaction leases of one database.
-pub fn usage_lease_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_USAGE_LEASE, ID_LEN * 2);
-  push_u64(&mut out, tenant_id);
-  push_u64(&mut out, db_id);
-  out
-}
-
 /// Key of one node's usage compaction lease.
 pub fn usage_lease_key(tenant_id: u64, db_id: u64, node_id: u64) -> Vec<u8> {
-  let mut out = usage_lease_prefix(tenant_id, db_id);
-  out.reserve(8);
+  let mut out = table_prefix_with(SYS_USAGE_LEASE, ID_LEN * 3);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
   push_u64(&mut out, node_id);
   out
 }
@@ -635,6 +606,149 @@ pub fn gc_task_key(tenant_id: u64, task_id: u64) -> Vec<u8> {
   push_u64(&mut out, tenant_id);
   push_u64(&mut out, task_id);
   out
+}
+
+/// Key of one object-level metadata row in `table_id`.
+///
+/// Every object catalog table shares the same four-level identity layout, so a
+/// database drop and a schema scan never need a table-specific decoder.
+pub fn meta_object_key(
+  table_id: i64,
+  tenant_id: u64,
+  db_id: u64,
+  schema_id: u64,
+  object_id: u64,
+) -> Vec<u8> {
+  let mut out = table_prefix_with(table_id, ID_LEN * 4);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
+  push_u64(&mut out, schema_id);
+  push_u64(&mut out, object_id);
+  out
+}
+
+/// Prefix covering every object-level row of one schema.
+pub fn meta_object_prefix(table_id: i64, tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(table_id, ID_LEN * 3);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
+  push_u64(&mut out, schema_id);
+  out
+}
+
+/// Parses one object-level metadata key into its four-level identity.
+pub fn parse_meta_object_key(table_id: i64, key: &[u8]) -> Option<(u64, u64, u64, u64)> {
+  let raw = strip_table_prefix(key, table_id)?;
+  if raw.len() != ID_LEN * 4 {
+    return None;
+  }
+  Some((
+    read_u64(raw.get(..8)?)?,
+    read_u64(raw.get(8..16)?)?,
+    read_u64(raw.get(16..24)?)?,
+    read_u64(raw.get(24..32)?)?,
+  ))
+}
+
+/// Key of one view descriptor.
+pub fn view_key(tenant_id: u64, db_id: u64, schema_id: u64, view_id: u64) -> Vec<u8> {
+  meta_object_key(SYS_META_VIEW, tenant_id, db_id, schema_id, view_id)
+}
+
+/// Prefix covering every view of one schema.
+pub fn view_prefix(tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
+  meta_object_prefix(SYS_META_VIEW, tenant_id, db_id, schema_id)
+}
+
+/// Key of one sequence descriptor.
+pub fn seq_key(tenant_id: u64, db_id: u64, schema_id: u64, seq_id: u64) -> Vec<u8> {
+  meta_object_key(SYS_META_SEQ, tenant_id, db_id, schema_id, seq_id)
+}
+
+/// Prefix covering every sequence of one schema.
+pub fn seq_prefix(tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
+  meta_object_prefix(SYS_META_SEQ, tenant_id, db_id, schema_id)
+}
+
+/// Key of one user-defined type descriptor.
+pub fn enum_key(tenant_id: u64, db_id: u64, schema_id: u64, enum_id: u64) -> Vec<u8> {
+  meta_object_key(SYS_META_ENUM, tenant_id, db_id, schema_id, enum_id)
+}
+
+/// Prefix covering every user-defined type of one schema.
+pub fn enum_prefix(tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
+  meta_object_prefix(SYS_META_ENUM, tenant_id, db_id, schema_id)
+}
+
+/// Key of one row-level security policy.
+pub fn policy_key(tenant_id: u64, db_id: u64, schema_id: u64, policy_id: u64) -> Vec<u8> {
+  meta_object_key(SYS_META_POLICY, tenant_id, db_id, schema_id, policy_id)
+}
+
+/// Prefix covering every policy of one schema.
+pub fn policy_prefix(tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
+  meta_object_prefix(SYS_META_POLICY, tenant_id, db_id, schema_id)
+}
+
+/// Key of one trigger descriptor.
+pub fn trigger_key(tenant_id: u64, db_id: u64, schema_id: u64, trigger_id: u64) -> Vec<u8> {
+  meta_object_key(SYS_META_TRIGGER, tenant_id, db_id, schema_id, trigger_id)
+}
+
+/// Prefix covering every trigger of one schema.
+pub fn trigger_prefix(tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
+  meta_object_prefix(SYS_META_TRIGGER, tenant_id, db_id, schema_id)
+}
+
+/// Key of one logical replication publication.
+pub fn pub_key(tenant_id: u64, db_id: u64, schema_id: u64, pub_id: u64) -> Vec<u8> {
+  meta_object_key(SYS_META_PUB, tenant_id, db_id, schema_id, pub_id)
+}
+
+/// Prefix covering every publication of one schema.
+pub fn pub_prefix(tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
+  meta_object_prefix(SYS_META_PUB, tenant_id, db_id, schema_id)
+}
+
+/// Key of one logical replication subscription.
+pub fn sub_key(tenant_id: u64, db_id: u64, schema_id: u64, sub_id: u64) -> Vec<u8> {
+  meta_object_key(SYS_META_SUB, tenant_id, db_id, schema_id, sub_id)
+}
+
+/// Prefix covering every subscription of one schema.
+pub fn sub_prefix(tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
+  meta_object_prefix(SYS_META_SUB, tenant_id, db_id, schema_id)
+}
+
+/// Key of one installed extension descriptor.
+pub fn ext_key(tenant_id: u64, db_id: u64, schema_id: u64, ext_id: u64) -> Vec<u8> {
+  meta_object_key(SYS_META_EXT, tenant_id, db_id, schema_id, ext_id)
+}
+
+/// Prefix covering every extension of one schema.
+pub fn ext_prefix(tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
+  meta_object_prefix(SYS_META_EXT, tenant_id, db_id, schema_id)
+}
+
+/// Key of one online DDL shard lease: `SYS_DDL_LEASE('l', shard)`.
+pub fn ddl_shard_lease_key(shard: u16) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_DDL_LEASE, 1 + 2);
+  out.push(DDL_SHARD_LEASE_TAG);
+  out.extend_from_slice(&shard.to_be_bytes());
+  out
+}
+
+/// Parses a `SYS_META_SCHEMA` key into `(tenant, database, schema)`.
+pub fn parse_schema_key(key: &[u8]) -> Option<(u64, u64, u64)> {
+  let raw = strip_table_prefix(key, SYS_META_SCHEMA)?;
+  if raw.len() != ID_LEN * 3 {
+    return None;
+  }
+  Some((
+    read_u64(raw.get(..8)?)?,
+    read_u64(raw.get(8..16)?)?,
+    read_u64(raw.get(16..24)?)?,
+  ))
 }
 
 /// Strips `b't' || encode_i64(table_id) || b"_r"` without allocating.

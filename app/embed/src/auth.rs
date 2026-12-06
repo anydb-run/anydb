@@ -386,7 +386,7 @@ impl EmbedAuthLookup {
     })?;
     let tenant: TenantMeta = self
       .catalog
-      .get_tenant(tenant_id)
+      .get_tenant(tenant_id, TimeoutBudget::empty())
       .await
       .map_err(|err| {
         pg_error(
@@ -403,7 +403,7 @@ impl EmbedAuthLookup {
 
     let role: RoleMeta = self
       .catalog
-      .get_role_by_name(tenant_id, role_name)
+      .get_role_by_name(tenant_id, role_name, TimeoutBudget::empty())
       .await
       .map_err(|err| {
         pg_error(
@@ -440,7 +440,7 @@ impl EmbedAuthLookup {
     };
     let database: DatabaseMeta = self
       .catalog
-      .get_database(tenant_id, db_id)
+      .get_database(tenant_id, db_id, TimeoutBudget::empty())
       .await
       .map_err(|err| pg_error(SQLSTATE_INVALID_CATALOG_NAME, err.to_string()))?
       .ok_or_else(|| Self::database_missing(req.database_name))?;

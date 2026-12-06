@@ -28,3 +28,12 @@ fn tso_rejects_out_of_range_component_and_length() {
   assert!(Tso::from_be_bytes(&[0; 7]).is_err());
   assert!(Tso::from_be_bytes(&[0; 9]).is_err());
 }
+
+#[test]
+fn tso_exposes_the_physical_millisecond() {
+  let physical_ms = 1_760_000_000_123_u64;
+  let tso = Tso::compose(physical_ms, 17).unwrap();
+  assert_eq!(tso.physical_ms(), physical_ms);
+  assert_eq!(anydb_base::tso_physical_ms(tso.get()), physical_ms);
+  assert_eq!(anydb_base::tso_physical_ms(Tso::ZERO.get()), 0);
+}

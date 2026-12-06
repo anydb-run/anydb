@@ -236,11 +236,19 @@ impl ReplBackend for EmbedReplBackend {
       let physical = self.keyspace.pack_key(key);
       return Ok(self.cluster.read_at(physical, u64::MAX).await);
     }
-    self.catalog.get_raw(key).await.map_err(backend)
+    self
+      .catalog
+      .get_raw(key, TimeoutBudget::empty())
+      .await
+      .map_err(backend)
   }
 
   async fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-    self.catalog.put_raw(key, value).await.map_err(backend)
+    self
+      .catalog
+      .put_raw(key, value, TimeoutBudget::empty())
+      .await
+      .map_err(backend)
   }
 
   async fn compare_and_put(&self, key: &[u8], expected: Option<&[u8]>, new: &[u8]) -> Result<bool> {
@@ -275,7 +283,7 @@ impl ReplBackend for EmbedReplBackend {
   async fn delete(&self, key: &[u8]) -> Result<()> {
     self
       .catalog
-      .delete_raw_li(&[key.to_vec()])
+      .delete_raw_li(&[key.to_vec()], TimeoutBudget::empty())
       .await
       .map_err(backend)
   }

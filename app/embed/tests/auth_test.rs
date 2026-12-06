@@ -104,7 +104,10 @@ fn connection_slots_respect_the_tenant_cap() -> TestResult {
       .await?;
     let mut capped = tenant.clone();
     capped.max_conn = 1;
-    engine.catalog.register_tenant(&capped).await?;
+    engine
+      .catalog
+      .register_tenant(&capped, TimeoutBudget::empty())
+      .await?;
     let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
     let cap_lookup = auth_lookup(capped.clone(), database.clone(), role.clone());
     let abort = AbortSource::new();
@@ -155,7 +158,10 @@ fn non_login_role_is_rejected() -> TestResult {
       scram_verifier: None,
       timeout_ceiling: TimeoutCeiling::default(),
     };
-    engine.catalog.create_role(&group).await?;
+    engine
+      .catalog
+      .create_role(&group, TimeoutBudget::empty())
+      .await?;
     let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
     let err = lookup(&auth, &login_req("grp", "acme_db", None, None))
       .await
@@ -176,7 +182,10 @@ async fn capped_auth()
     .await?;
   let mut capped = tenant.clone();
   capped.max_conn = 1;
-  engine.catalog.register_tenant(&capped).await?;
+  engine
+    .catalog
+    .register_tenant(&capped, TimeoutBudget::empty())
+    .await?;
   let (tx, rx) = slot_coordinator_channel(8);
   let auth =
     EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme")).with_slot_tx(tx);

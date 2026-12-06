@@ -9,7 +9,7 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, FIRST_USER_OID, IndexKeyAttr, IndexMeta, OBJ_HEADER_LEN,
   ReplicaIdentity, TableMeta, TenantMeta, is_meta_key, is_system_key, repl_slot_key,
-  repl_snapshot_key, usage_bucket_key, usage_current_key, usage_lease_key, usage_table_key,
+  repl_snapshot_key, usage_bucket_key, usage_current_key, usage_lease_key,
 };
 
 fn table_meta(policy: TierPolicy) -> TableMeta {
@@ -46,11 +46,10 @@ const COLD: TierPolicy = TierPolicy {
 };
 
 #[test]
-fn usage_counters_are_system_but_not_metadata() {
+fn usage_counter_is_system_but_not_metadata() {
   for key in [
     usage_current_key(1, 2, 3),
     usage_bucket_key(1, 2, 10, 3),
-    usage_table_key(1, 2, 4, 3),
     usage_lease_key(1, 2, 3),
   ] {
     assert!(!is_meta_key(&key));
@@ -90,7 +89,7 @@ fn table_meta_canonical_format_round_trips_tier_policy() -> Result<(), Box<dyn E
 }
 
 #[test]
-fn concrete_and_any_array_columns_round_trip_losslessly() -> Result<(), Box<dyn Error>> {
+fn concrete_and_any_array_column_round_trip_losslessly() -> Result<(), Box<dyn Error>> {
   let mut meta = table_meta(TierPolicy::HOT_ONLY);
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "tags", SqlType::TextArray),
@@ -107,7 +106,7 @@ fn concrete_and_any_array_columns_round_trip_losslessly() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn tenant_and_database_round_trip_canonical_values() -> Result<(), Box<dyn Error>> {
+fn tenant_and_database_round_trip_canonical_value() -> Result<(), Box<dyn Error>> {
   let tenant = TenantMeta {
     tenant_id: TenantId::new(5),
     name: "acme".into(),

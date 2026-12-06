@@ -54,6 +54,13 @@ pub enum Error {
     reason: &'static str,
   },
 
+  /// A coordination lease was requested with a zero or negative TTL.
+  #[error("lease ttl must be positive, got {ttl_ms} ms")]
+  InvalidLeaseTtl {
+    /// Rejected TTL in milliseconds.
+    ttl_ms: u64,
+  },
+
   /// A database or role timeout exceeds the tenant ceiling.
   #[error("timeout {kind:?} of {requested_ms} ms exceeds the tenant limit of {tenant_max_ms} ms")]
   LimitExceedsTenant {
@@ -72,6 +79,15 @@ pub enum Error {
     requested: u32,
     /// Tenant connection cap.
     tenant_max: u32,
+  },
+
+  /// A table or object targets a database row that does not exist.
+  #[error("database {db_id} does not exist in tenant {tenant_id}")]
+  DatabaseNotFound {
+    /// Tenant owning the namespace.
+    tenant_id: TenantId,
+    /// Requested database identifier.
+    db_id: anydb_base::DatabaseId,
   },
 
   /// A role name is already taken inside the same tenant namespace.
@@ -104,13 +120,30 @@ impl Error {
       Self::LimitExceedsTenant { .. }
       | Self::ConnLimitExceedsTenant { .. }
       | Self::ReservedDatabaseId => SQLSTATE_INSUFFICIENT_PRIVILEGE,
-      Self::InvalidRole { .. } | Self::ReservedOid { .. } | Self::InvalidTable { .. } => {
-        SQLSTATE_INVALID_PARAMETER_VALUE
-      }
+      Self::InvalidRole { .. }
+      | Self::ReservedOid { .. }
+      | Self::InvalidTable { .. }
+      | Self::InvalidLeaseTtl { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::RoleExists { .. } => SQLSTATE_DUPLICATE_OBJECT,
-      Self::RoleNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
+      Self::RoleNotFound { .. } | Self::DatabaseNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
       Self::Kv(err) => err.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
+    }
+  }
+
+  /// Whether retrying the whole transaction may succeed.
+  pub fn is_retryable(&self) -> bool {
+    match self {
+      Self::Kv(error) => error.is_retryable(),
+      _ => false,
+    }
+  }
+
+  /// Timeout kind carried by the wrapped storage failure, if any.
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Kv(error) => error.timeout_kind(),
+      _ => None,
     }
   }
 
@@ -123,8 +156,31 @@ impl Error {
       Self::RoleNotFound { role_id, .. } => {
         SqlDiag::new(self.sqlstate(), format!("role {role_id} does not exist"))
       }
-      Self::Kv(error) => SqlDiag::new(self.sqlstate(), error.to_string()),
       _ => SqlDiag::new(self.sqlstate(), self.to_string()),
+    }
+  }
+}
+
+impl From<Error> for anydb_base::Error {
+  fn from(error: Error) -> Self {
+    match error {
+      Error::Kv(error) => error.into(),
+      Error::Capacity { .. } => Self::LimitExceeded("catalog cache capacity"),
+      Error::CorruptKey => Self::Codec("catalog key"),
+      Error::CorruptValue => Self::Codec("catalog value"),
+      Error::ReservedOid { .. } => Self::InvalidParameter("system oid is reserved"),
+      Error::ReservedDatabaseId => Self::InvalidParameter("database id zero is reserved"),
+      Error::InvalidTable { reason } | Error::InvalidRole { reason } => {
+        Self::InvalidParameter(reason)
+      }
+      Error::InvalidLeaseTtl { .. } => Self::InvalidParameter("lease ttl must be positive"),
+      Error::LimitExceedsTenant { .. } => Self::Catalog("timeout exceeds tenant limit"),
+      Error::ConnLimitExceedsTenant { .. } => {
+        Self::LimitExceeded("connection limit exceeds tenant limit")
+      }
+      Error::RoleExists { .. } => Self::Catalog("role already exists"),
+      Error::RoleNotFound { .. } => Self::Catalog("role not found"),
+      Error::DatabaseNotFound { .. } => Self::UndefinedTable("database"),
     }
   }
 }

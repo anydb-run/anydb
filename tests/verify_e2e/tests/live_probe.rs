@@ -18,7 +18,7 @@ use std::{
 };
 
 use anydb::{AnyDbConfig, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, EngineCtx};
-use anydb_base::{EngineKind, TimeoutCeiling};
+use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
 use anydb_net::{Shutdown, TlsMode};
 use anydb_pg_net::{Listener, NetCfg};
@@ -77,11 +77,14 @@ async fn probe_engine() -> Result<Rc<EngineCtx>, Box<dyn error::Error>> {
   let secret = ServerSecret::from_password(PASSWORD.as_bytes(), SALT, 4_096)?;
   let mut role = engine
     .catalog
-    .get_role(tenant.tenant_id, role.role_id)
+    .get_role(tenant.tenant_id, role.role_id, TimeoutBudget::empty())
     .await?
     .ok_or("seeded role missing")?;
   role.scram_verifier = Some(secret.encode().into_bytes());
-  engine.catalog.alter_role(&role).await?;
+  engine
+    .catalog
+    .alter_role(&role, TimeoutBudget::empty())
+    .await?;
   Ok(engine)
 }
 

@@ -8,7 +8,7 @@
 
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::{ColId, EngineKind, TimeoutBudget, Tso, now_us};
+use anydb_base::{ColId, EngineKind, TimeoutBudget, Tso, now_us, tso_physical_ms};
 use anydb_catalog::{GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_cdc::service_id_wide;
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
@@ -25,7 +25,7 @@ use crate::{
   },
   command::Origin,
   error::{Error, Result},
-  lsn::{LsnTsoCodec, tso_physical_ms},
+  lsn::LsnTsoCodec,
   pgoutput::{self, TypeAnnouncer},
   slot::{SlotState, safe_point, slot_key},
   snapshot::snapshot_key,

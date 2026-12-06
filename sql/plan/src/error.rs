@@ -3,8 +3,8 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::{
-  SQLSTATE_DUPLICATE_ALIAS, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-  SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag,
+  SQLSTATE_DUPLICATE_ALIAS, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag,
+  TimeoutKind,
 };
 use anydb_sql_ir::Error as AnydbSqlIrError;
 use hipstr::LocalHipStr;
@@ -256,7 +256,7 @@ impl Error {
         | AnydbSqlIrError::InvalidLiteral(_)
         | AnydbSqlIrError::DepthLimitExceeded => SQLSTATE_SYNTAX_ERROR,
       },
-      Self::Catalog(error) => catalog_sqlstate(error),
+      Self::Catalog(error) => error.sqlstate(),
       Self::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,
       Self::UndefinedSchema { .. } => SQLSTATE_UNDEFINED_SCHEMA,
       Self::UndefinedTable { .. } => SQLSTATE_UNDEFINED_TABLE,
@@ -285,6 +285,22 @@ impl Error {
       Self::DuplicateAlias { .. } => SQLSTATE_DUPLICATE_ALIAS,
       Self::InvalidPlan(_) | Self::Internal(_) => SQLSTATE_INTERNAL_ERROR,
       Self::StackDepthExceeded => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+    }
+  }
+
+  /// Whether retrying the whole statement may succeed.
+  pub fn is_retryable(&self) -> bool {
+    match self {
+      Self::Catalog(error) => error.is_retryable(),
+      _ => false,
+    }
+  }
+
+  /// Timeout kind carried by the wrapped catalog failure, if any.
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Catalog(error) => error.timeout_kind(),
+      _ => None,
     }
   }
 
@@ -345,26 +361,6 @@ impl Error {
       )
       .with_table(relation.as_str()),
       _ => SqlDiag::new(self.sqlstate(), self.to_string()),
-    }
-  }
-}
-
-/// SQLSTATE of one catalog-layer failure.
-const fn catalog_sqlstate(error: &anydb_catalog::Error) -> &'static str {
-  use anydb_catalog::Error as CatalogError;
-  match error {
-    CatalogError::ReservedOid { .. } => SQLSTATE_UNDEFINED_OBJECT,
-    CatalogError::InvalidTable { .. } => SQLSTATE_UNDEFINED_TABLE,
-    CatalogError::Capacity { .. }
-    | CatalogError::ReservedDatabaseId
-    | CatalogError::InvalidRole { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
-    CatalogError::LimitExceedsTenant { .. } | CatalogError::ConnLimitExceedsTenant { .. } => {
-      SQLSTATE_INSUFFICIENT_PRIVILEGE
-    }
-    CatalogError::RoleExists { .. } => SQLSTATE_DUPLICATE_OBJECT,
-    CatalogError::RoleNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
-    CatalogError::CorruptKey | CatalogError::CorruptValue | CatalogError::Kv(_) => {
-      SQLSTATE_INTERNAL_ERROR
     }
   }
 }

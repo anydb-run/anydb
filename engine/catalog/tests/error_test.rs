@@ -25,3 +25,32 @@ fn sqlstate_matches_diagnostic_for_storage_failure() {
     SQLSTATE_DEADLOCK_DETECTED
   );
 }
+
+#[test]
+fn retry_and_timeout_classification_delegates_to_storage() {
+  let conflict = Error::Kv(KvError::Conflict);
+  assert!(conflict.is_retryable());
+  assert_eq!(conflict.timeout_kind(), None);
+  let timeout = Error::Kv(KvError::Timeout(TimeoutKind::Transaction));
+  assert!(!timeout.is_retryable());
+  assert_eq!(timeout.timeout_kind(), Some(TimeoutKind::Transaction));
+  assert!(!Error::CorruptKey.is_retryable());
+  assert_eq!(Error::CorruptKey.timeout_kind(), None);
+}
+
+#[test]
+fn base_conversion_keeps_the_failure_class() {
+  use anydb_base::Error as BaseError;
+  assert!(matches!(
+    BaseError::from(Error::Kv(KvError::Conflict)),
+    BaseError::Conflict
+  ));
+  assert!(matches!(
+    BaseError::from(Error::CorruptKey),
+    BaseError::Codec("catalog key")
+  ));
+  assert!(matches!(
+    BaseError::from(Error::Kv(KvError::Deadlock)),
+    BaseError::Deadlock
+  ));
+}

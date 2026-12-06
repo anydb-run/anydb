@@ -14,7 +14,7 @@ use std::rc::Rc;
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{
   ColId, LockStrength as ParserLockStrength, LockStrength as StoreLockStrength, LockWait,
-  OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId,
+  OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId, TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
@@ -240,22 +240,26 @@ pub(crate) async fn build_pl_host(
   full_snapshot: bool,
   guc: &HashMap<String, String>,
 ) -> PgResult<PlSessionHost> {
-  let catalog_db = pinned(|| engine.catalog.get_database(auth.tenant_id, auth.db_id))
-    .await
-    .map_err(store_diag)?
-    .unwrap_or_else(|| anydb_catalog::DatabaseMeta {
-      pg_oid: auth.db_id.get() as u32,
-      db_id: auth.db_id,
-      owner_role_id: auth.role_id,
-      name: LocalHipStr::from(auth.db_name.as_str()),
-      datlocale: LocalHipStr::from("C"),
-      datlocprovider: 'c',
-      encoding: 6,
-      collate: LocalHipStr::from("C"),
-      ctype: LocalHipStr::from("C"),
-      timeout_ceiling: auth.db_ceiling,
-      max_conn: 0,
-    });
+  let catalog_db = pinned(|| {
+    engine
+      .catalog
+      .get_database(auth.tenant_id, auth.db_id, TimeoutBudget::empty())
+  })
+  .await
+  .map_err(store_diag)?
+  .unwrap_or_else(|| anydb_catalog::DatabaseMeta {
+    pg_oid: auth.db_id.get() as u32,
+    db_id: auth.db_id,
+    owner_role_id: auth.role_id,
+    name: LocalHipStr::from(auth.db_name.as_str()),
+    datlocale: LocalHipStr::from("C"),
+    datlocprovider: 'c',
+    encoding: 6,
+    collate: LocalHipStr::from("C"),
+    ctype: LocalHipStr::from("C"),
+    timeout_ceiling: auth.db_ceiling,
+    max_conn: 0,
+  });
   let catalog = engine.build_catalog_snapshot(auth.tenant_id, auth.db_id, catalog_db, auth.role_id);
   let search_li = util::effective_search_path(Some(guc));
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();

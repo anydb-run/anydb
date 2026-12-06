@@ -15,7 +15,7 @@ use anydb::{
   },
   run_slot_coordinator_until, slot_coordinator_channel,
 };
-use anydb_base::{EngineKind, UsageSlice, now_ms};
+use anydb_base::{EngineKind, TimeoutBudget, UsageSlice, now_ms};
 use anydb_catalog::CatalogInvalidation;
 use anydb_engine_spi::SessionIdentity;
 use anydb_net::{
@@ -62,7 +62,7 @@ async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
   };
   let Some(mut role) = engine
     .catalog
-    .get_role_by_name(tenant_id, DEFAULT_ROLE)
+    .get_role_by_name(tenant_id, DEFAULT_ROLE, TimeoutBudget::empty())
     .await
     .map_err(|err| Error::Server(err.to_string()))?
   else {
@@ -77,7 +77,7 @@ async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
   role.scram_verifier = Some(secret.encode().into_bytes());
   engine
     .catalog
-    .alter_role(&role)
+    .alter_role(&role, TimeoutBudget::empty())
     .await
     .map_err(|err| Error::Server(err.to_string()))?;
   Ok(())

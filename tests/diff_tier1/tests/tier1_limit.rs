@@ -153,7 +153,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
     // ceiling is rejected with `42501`.
     let mut database_meta = engine
       .catalog
-      .get_database(tenant_id, db_id)
+      .get_database(tenant_id, db_id, TimeoutBudget::empty())
       .await?
       .ok_or("seeded database missing")?;
     database_meta.timeout_ceiling = TimeoutCeiling {
@@ -162,20 +162,20 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
     };
     let err = engine
       .catalog
-      .update_database(tenant_id, &database_meta)
+      .update_database(tenant_id, &database_meta, TimeoutBudget::empty())
       .await
       .err()
       .ok_or("a wider database ceiling was accepted")?;
     assert_eq!(err.sqlstate(), "42501");
     let mut role_meta = engine
       .catalog
-      .get_role(tenant_id, role_id)
+      .get_role(tenant_id, role_id, TimeoutBudget::empty())
       .await?
       .ok_or("seeded role missing")?;
     role_meta.timeout_ceiling.lock_ms = ceiling.lock_ms + 1;
     let err = engine
       .catalog
-      .alter_role(&role_meta)
+      .alter_role(&role_meta, TimeoutBudget::empty())
       .await
       .err()
       .ok_or("a wider role ceiling was accepted")?;

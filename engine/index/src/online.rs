@@ -216,7 +216,15 @@ pub async fn write_reorg_batch<B: KvClient>(
     })
     .collect();
   let written = write_li.len();
-  commit_mutation_li_at(backend, start_ts, write_li, &primary, budget).await?;
+  commit_mutation_li_at(
+    backend,
+    start_ts,
+    write_li,
+    &primary,
+    budget,
+    crate::INDEX_SOURCE,
+  )
+  .await?;
   Ok(written)
 }
 

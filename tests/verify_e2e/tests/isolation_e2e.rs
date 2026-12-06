@@ -143,7 +143,7 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
       .await?;
     let mut database_meta = engine
       .catalog
-      .get_database(tenant.tenant_id, database.db_id)
+      .get_database(tenant.tenant_id, database.db_id, TimeoutBudget::empty())
       .await?
       .ok_or("seeded database missing")?;
     let wider = TimeoutCeiling {
@@ -153,7 +153,7 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
     database_meta.timeout_ceiling = wider;
     let error = engine
       .catalog
-      .update_database(tenant.tenant_id, &database_meta)
+      .update_database(tenant.tenant_id, &database_meta, TimeoutBudget::empty())
       .await
       .err()
       .ok_or("wider database ceiling was accepted")?;
@@ -163,13 +163,13 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
     // The same guard applies to roles.
     let mut role_meta = engine
       .catalog
-      .get_role(tenant.tenant_id, _role.role_id)
+      .get_role(tenant.tenant_id, _role.role_id, TimeoutBudget::empty())
       .await?
       .ok_or("seeded role missing")?;
     role_meta.timeout_ceiling.lock_ms = TENANT_CEILING.lock_ms + 1;
     let error = engine
       .catalog
-      .alter_role(&role_meta)
+      .alter_role(&role_meta, TimeoutBudget::empty())
       .await
       .err()
       .ok_or("wider role ceiling was accepted")?;
@@ -226,7 +226,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     assert_eq!(
       engine
         .catalog
-        .get_role_by_name(tenant_a.tenant_id, "shared")
+        .get_role_by_name(tenant_a.tenant_id, "shared", TimeoutBudget::empty())
         .await?
         .map(|meta| meta.role_id),
       Some(shared_a.role_id)
@@ -234,7 +234,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     assert_eq!(
       engine
         .catalog
-        .get_role_by_name(tenant_b.tenant_id, "shared")
+        .get_role_by_name(tenant_b.tenant_id, "shared", TimeoutBudget::empty())
         .await?
         .map(|meta| meta.role_id),
       Some(shared_b.role_id)
@@ -243,7 +243,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     assert!(
       engine
         .catalog
-        .get_role(tenant_a.tenant_id, shared_b.role_id)
+        .get_role(tenant_a.tenant_id, shared_b.role_id, TimeoutBudget::empty())
         .await?
         .is_none()
     );

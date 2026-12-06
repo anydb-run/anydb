@@ -17,6 +17,12 @@ pub const TSO_LOGICAL_BIT: u32 = 18;
 /// Bitmask extracting the 18-bit logical counter from a [`Tso`].
 pub(crate) const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
 
+/// Physical-millisecond part of one raw TiKV TSO.
+#[inline]
+pub const fn tso_physical_ms(raw: u64) -> u64 {
+  raw >> TSO_LOGICAL_BIT
+}
+
 /// Monotonic 64-bit TiKV Timestamp Oracle (TSO) assigned by PD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
@@ -48,6 +54,12 @@ impl Tso {
   #[inline]
   pub const fn get(self) -> u64 {
     self.0
+  }
+
+  /// Returns the physical-millisecond component of this TSO.
+  #[inline]
+  pub const fn physical_ms(self) -> u64 {
+    tso_physical_ms(self.0)
   }
 
   /// Encodes the TSO in big-endian byte order.

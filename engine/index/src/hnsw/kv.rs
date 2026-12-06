@@ -300,7 +300,15 @@ impl<B: KvClient> KvHnswIndex<B> {
       MutationEntry::put(&adjacency_key, &encode_adjacency(neighbor_li)),
       MutationEntry::put(&meta_key, &meta.encode()),
     ];
-    commit_mutation_li_at(&self.backend, start_ts, mutations, &meta_key, budget).await?;
+    commit_mutation_li_at(
+      &self.backend,
+      start_ts,
+      mutations,
+      &meta_key,
+      budget,
+      crate::INDEX_SOURCE,
+    )
+    .await?;
     self.vector_cache.insert(node, Rc::from(vector));
     self.upper.insert(0, node, Rc::from(neighbor_li.to_vec()));
     Ok(())
@@ -461,7 +469,15 @@ impl<B: KvClient> KvHnswIndex<B> {
     for (key, _) in &delta_raw_li {
       mutations.push(MutationEntry::delete(key));
     }
-    commit_mutation_li_at(&self.backend, start_ts, mutations, &meta_key, budget).await?;
+    commit_mutation_li_at(
+      &self.backend,
+      start_ts,
+      mutations,
+      &meta_key,
+      budget,
+      crate::INDEX_SOURCE,
+    )
+    .await?;
 
     for node in &pending_li {
       if let Some(vector) = graph.vector_li().get(node) {
@@ -900,7 +916,14 @@ impl<B: KvClient> KvHnswIndex<B> {
     primary: &[u8],
     budget: TimeoutBudget,
   ) -> Result<()> {
-    commit_mutation_li(&self.backend, mutation_li, primary, budget).await?;
+    commit_mutation_li(
+      &self.backend,
+      mutation_li,
+      primary,
+      budget,
+      crate::INDEX_SOURCE,
+    )
+    .await?;
     Ok(())
   }
 }

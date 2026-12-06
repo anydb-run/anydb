@@ -10,10 +10,12 @@
 
 use std::time::Instant;
 
-use anydb_base::{KeyBound, KeyRange, LeaseOwnerId, ScopeId, TimeoutBudget, strinc};
+use anydb_base::{
+  KeyBound, KeyRange, LeaseOwnerId, ScopeId, TimeoutBudget, strinc, tso_physical_ms,
+};
 use anydb_catalog::{
   Catalog, FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, commit_mutation_li, gc_task_key,
-  gc_task_prefix, node_lease_prefix, tso_physical_ms,
+  gc_task_prefix, node_lease_prefix,
 };
 use anydb_kv::{GcBound, GcCoordinator, GcPd, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_store::{index_scope_range, row_scope_range};
@@ -348,6 +350,7 @@ impl GcQueue {
       vec![MutationEntry::put(&key, &task.encode()?)],
       &key,
       budget,
+      "internal_ddl",
     )
     .await?;
     Ok(())
@@ -411,7 +414,14 @@ impl GcQueue {
           .drain_destroy(backend, safe_point, task.drop_ts, &task.range_li)
           .await?;
         let key = gc_task_key(task.tenant_id, task.task_id);
-        commit_mutation_li(backend, vec![MutationEntry::delete(&key)], &key, budget).await?;
+        commit_mutation_li(
+          backend,
+          vec![MutationEntry::delete(&key)],
+          &key,
+          budget,
+          "internal_ddl",
+        )
+        .await?;
         done += task.range_li.len();
       }
       if !full_page {
@@ -493,13 +503,14 @@ impl GcQueue {
     owner_id: LeaseOwnerId,
     lease_epoch: u64,
     ttl_ms: u64,
+    budget: TimeoutBudget,
   ) -> Result<Option<GcLease>> {
     if ttl_ms == 0 {
       return Err(Error::InvalidTable("GC lease ttl must be positive"));
     }
     Ok(
       catalog
-        .acquire_gc_lease(keyspace_id, owner_id, lease_epoch, ttl_ms)
+        .acquire_gc_lease(keyspace_id, owner_id, lease_epoch, ttl_ms, budget)
         .await?,
     )
   }
@@ -511,10 +522,11 @@ impl GcQueue {
     keyspace_id: u32,
     owner_id: LeaseOwnerId,
     now_ms: u64,
+    budget: TimeoutBudget,
   ) -> Result<bool> {
     Ok(
       catalog
-        .get_gc_lease(keyspace_id)
+        .get_gc_lease(keyspace_id, budget)
         .await?
         .is_some_and(|lease| lease.is_live(now_ms) && lease.owner_id == owner_id),
     )
@@ -561,6 +573,7 @@ pub async fn persist_gc_task<B: KvClient>(
     vec![MutationEntry::put(&key, &task.encode()?)],
     &key,
     budget,
+    "internal_ddl",
   )
   .await?;
   Ok(())

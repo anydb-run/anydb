@@ -159,7 +159,7 @@ fn bounded_lru_evicts_the_least_recent_entry() -> TestResult {
 }
 
 #[test]
-fn gc_lease_roundtrips_and_expires() -> TestResult {
+fn gc_lease_round_trip_and_expire() -> TestResult {
   let lease = GcLease {
     owner_id: LeaseOwnerId::new([3; 16]),
     lease_epoch: 41,
@@ -183,11 +183,15 @@ fn one_pc_prewrite_skips_the_redundant_commit_rpc() -> TestResult {
     cluster.set_one_pc(true);
     let codec = cluster.codec("anydb")?;
     let catalog = Catalog::new(MockTiKvClient::new(cluster.clone(), codec))?;
-    catalog.put_raw(b"catalog-key", b"catalog-value").await?;
+    catalog
+      .put_raw(b"catalog-key", b"catalog-value", TimeoutBudget::empty())
+      .await?;
     assert_eq!(cluster.commit_call_cnt(), 0);
     assert_eq!(cluster.prewrite_call_cnt(), 1);
     assert_eq!(
-      catalog.get_raw(b"catalog-key").await?,
+      catalog
+        .get_raw(b"catalog-key", TimeoutBudget::empty())
+        .await?,
       Some(b"catalog-value".to_vec())
     );
     Ok(())
@@ -195,50 +199,67 @@ fn one_pc_prewrite_skips_the_redundant_commit_rpc() -> TestResult {
 }
 
 #[test]
-fn gc_lease_compare_and_put_rejects_a_stale_owner() -> TestResult {
+fn gc_lease_acquire_and_renew_reject_a_stale_owner() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
-    let first = GcLease {
-      owner_id: LeaseOwnerId::new([1; 16]),
-      lease_epoch: 5,
-      expire_ts_ms: 100,
-    };
-    assert!(catalog.compare_and_put_gc_lease(9, None, first).await?);
-    // A second core that also observed an empty row must not overwrite the
-    // lease that was installed in between.
-    let stomp = GcLease {
-      owner_id: LeaseOwnerId::new([2; 16]),
-      lease_epoch: 6,
-      expire_ts_ms: 200,
-    };
-    assert!(!catalog.compare_and_put_gc_lease(9, None, stomp).await?);
-    assert_eq!(catalog.get_gc_lease(9).await?, Some(first));
-    // A mismatched expected epoch is rejected as well.
-    let stale = GcLease {
-      owner_id: LeaseOwnerId::new([1; 16]),
-      lease_epoch: 1,
-      expire_ts_ms: 50,
-    };
-    assert!(
-      !catalog
-        .compare_and_put_gc_lease(9, Some(&stale), stomp)
-        .await?
-    );
-    // Renewing from the live lease succeeds.
-    let renew = GcLease {
-      owner_id: LeaseOwnerId::new([1; 16]),
-      lease_epoch: 6,
-      expire_ts_ms: 300,
-    };
+    let owner_a = LeaseOwnerId::new([1; 16]);
+    let owner_b = LeaseOwnerId::new([2; 16]);
+    let first = catalog
+      .acquire_gc_lease(9, owner_a, 5, 60_000, TimeoutBudget::empty())
+      .await?
+      .ok_or(Error::CorruptValue)?;
+    assert_eq!(first.owner_id, owner_a);
+    assert_eq!(first.lease_epoch, 5);
+    // A second core must not steal a live lease owned by another nonce.
     assert!(
       catalog
-        .compare_and_put_gc_lease(9, Some(&first), renew)
+        .acquire_gc_lease(9, owner_b, 6, 60_000, TimeoutBudget::empty())
+        .await?
+        .is_none()
+    );
+    assert_eq!(
+      catalog.get_gc_lease(9, TimeoutBudget::empty()).await?,
+      Some(first)
+    );
+    // A stale epoch cannot renew the lease.
+    assert!(
+      catalog
+        .renew_gc_lease(
+          9,
+          owner_a,
+          first.lease_epoch + 1,
+          60_000,
+          TimeoutBudget::empty()
+        )
+        .await?
+        .is_none()
+    );
+    let renewed = catalog
+      .renew_gc_lease(
+        9,
+        owner_a,
+        first.lease_epoch,
+        60_000,
+        TimeoutBudget::empty(),
+      )
+      .await?
+      .ok_or(Error::CorruptValue)?;
+    assert_eq!(renewed.lease_epoch, first.lease_epoch);
+    assert!(renewed.is_live(0));
+    assert!(
+      catalog
+        .release_gc_lease(9, owner_a, renewed.lease_epoch, TimeoutBudget::empty())
         .await?
     );
-    assert_eq!(catalog.get_gc_lease(9).await?, Some(renew));
+    assert!(
+      catalog
+        .get_gc_lease(9, TimeoutBudget::empty())
+        .await?
+        .is_none()
+    );
     Ok(())
   })
 }
@@ -250,26 +271,39 @@ fn gc_lease_cas_loses_after_a_competing_commit() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
-    // Both cores observe an empty lease.
-    let snapshot = catalog.get_gc_lease(9).await?;
-    assert!(snapshot.is_none());
-    let competitor = GcLease {
-      owner_id: LeaseOwnerId::new([3; 16]),
-      lease_epoch: 7,
-      expire_ts_ms: 400,
-    };
-    catalog.put_gc_lease(9, competitor).await?;
-    let ours = GcLease {
-      owner_id: LeaseOwnerId::new([4; 16]),
-      lease_epoch: 7,
-      expire_ts_ms: 500,
-    };
+    // Both cores observe an empty lease, then the first one wins.
     assert!(
-      !catalog
-        .compare_and_put_gc_lease(9, snapshot.as_ref(), ours)
+      catalog
+        .get_gc_lease(9, TimeoutBudget::empty())
         .await?
+        .is_none()
     );
-    assert_eq!(catalog.get_gc_lease(9).await?, Some(competitor));
+    let competitor = catalog
+      .acquire_gc_lease(
+        9,
+        LeaseOwnerId::new([3; 16]),
+        7,
+        60_000,
+        TimeoutBudget::empty(),
+      )
+      .await?
+      .ok_or(Error::CorruptValue)?;
+    assert!(
+      catalog
+        .acquire_gc_lease(
+          9,
+          LeaseOwnerId::new([4; 16]),
+          7,
+          60_000,
+          TimeoutBudget::empty()
+        )
+        .await?
+        .is_none()
+    );
+    assert_eq!(
+      catalog.get_gc_lease(9, TimeoutBudget::empty()).await?,
+      Some(competitor)
+    );
     Ok(())
   })
 }
@@ -400,8 +434,13 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       max_conn: 0,
       require_tls: false,
     };
-    catalog.register_tenant(&tenant_meta).await?;
-    assert_eq!(catalog.get_tenant(tenant).await?, Some(tenant_meta));
+    catalog
+      .register_tenant(&tenant_meta, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(
+      catalog.get_tenant(tenant, TimeoutBudget::empty()).await?,
+      Some(tenant_meta)
+    );
 
     let db_meta = DatabaseMeta {
       pg_oid: 20_000,
@@ -416,19 +455,30 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
     };
-    catalog.register_database(tenant, &db_meta).await?;
+    catalog
+      .register_database(tenant, &db_meta, TimeoutBudget::empty())
+      .await?;
     assert_eq!(
-      catalog.get_database(tenant, DatabaseId::new(9)).await?,
+      catalog
+        .get_database(tenant, DatabaseId::new(9), TimeoutBudget::empty())
+        .await?,
       Some(db_meta)
     );
 
-    let lease = GcLease {
-      owner_id: LeaseOwnerId::new([2; 16]),
-      lease_epoch: 5,
-      expire_ts_ms: 99,
-    };
-    catalog.put_gc_lease(3, lease).await?;
-    assert_eq!(catalog.get_gc_lease(3).await?, Some(lease));
+    let lease = catalog
+      .acquire_gc_lease(
+        3,
+        LeaseOwnerId::new([2; 16]),
+        5,
+        60_000,
+        TimeoutBudget::empty(),
+      )
+      .await?
+      .ok_or(Error::CorruptValue)?;
+    assert_eq!(
+      catalog.get_gc_lease(3, TimeoutBudget::empty()).await?,
+      Some(lease)
+    );
 
     let mut meta = table_meta(7, 9, 3, 11, 2048, None);
     meta.name = "orders".into();
@@ -473,13 +523,16 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
     index.state = IndexState::WriteReorg;
     meta.index_li = vec![index];
 
-    catalog.register_table(&meta, 42).await?;
+    catalog
+      .register_table(&meta, 42, TimeoutBudget::empty())
+      .await?;
     let loaded = catalog
       .get_table(
         tenant,
         DatabaseId::new(9),
         SchemaId::new(3),
         TableId::new(11),
+        TimeoutBudget::empty(),
       )
       .await?
       .ok_or(Error::CorruptKey)?;
@@ -492,13 +545,14 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
         DatabaseId::new(9),
         SchemaId::new(3),
         TableId::new(11),
+        TimeoutBudget::empty(),
       )
       .await?
       .ok_or(Error::CorruptKey)?;
     assert_eq!(loaded, meta);
 
     let raw = catalog
-      .get_raw(&obj_key(7, 9, 3, 11))
+      .get_raw(&obj_key(7, 9, 3, 11), TimeoutBudget::empty())
       .await?
       .ok_or(Error::CorruptKey)?;
     let header = ObjHeader::decode(&raw)?;
@@ -520,28 +574,36 @@ fn catalog_reject_invalid_table_bound() -> TestResult {
 
     let mut meta = table_meta(1, 1, 1, 1, 1024, Some(0));
     assert!(matches!(
-      catalog.register_table(&meta, 1).await,
+      catalog
+        .register_table(&meta, 1, TimeoutBudget::empty())
+        .await,
       Err(Error::InvalidTable { .. })
     ));
 
     meta.scope_id = None;
     meta.phys_table_id = 1;
     assert!(matches!(
-      catalog.register_table(&meta, 1).await,
+      catalog
+        .register_table(&meta, 1, TimeoutBudget::empty())
+        .await,
       Err(Error::InvalidTable { .. })
     ));
 
     meta.phys_table_id = 1024;
     meta.column_li[0].col_id = ColId::new(0);
     assert!(matches!(
-      catalog.register_table(&meta, 1).await,
+      catalog
+        .register_table(&meta, 1, TimeoutBudget::empty())
+        .await,
       Err(Error::InvalidTable { .. })
     ));
 
     meta.column_li[0].col_id = ColId::new(1);
     meta.pg_oid = 16_383;
     assert!(matches!(
-      catalog.register_table(&meta, 1).await,
+      catalog
+        .register_table(&meta, 1, TimeoutBudget::empty())
+        .await,
       Err(Error::ReservedOid { .. })
     ));
     Ok::<(), Error>(())
