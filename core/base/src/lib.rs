@@ -33,8 +33,8 @@ pub use checksum::{Crc32, crc32};
 pub use clock::{now_us, update_wall_clock};
 pub use credential::{AuthCredential, CredentialKind};
 pub use datum::{
-  Datum, MICRO_PER_DAY, OwnedDatum, ROW_INLINE_LEN, RowSlice, SEC_PER_DAY, SqlInterval, write_date,
-  write_hex_bytea, write_time, write_time_tz,
+  Datum, MICRO_PER_DAY, OwnedDatum, SEC_PER_DAY, SqlInterval, write_date, write_hex_bytea,
+  write_time, write_time_tz,
 };
 pub use diag::SqlDiag;
 pub use engine::{EngineKind, KeyspaceLayout, KeyspaceSlot};

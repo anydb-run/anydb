@@ -75,7 +75,6 @@ fn main() -> Result<(), Error> {
 - `Datum<'a>`：借用文本、字节串与数值，零拷贝解码；另有 `Date`（Unix 纪元天数）、`Time` / `TimeTz`（微秒）、`Interval`、`Vector`、`Oid` 与 `Jsonb`。
 - `OwnedDatum`：拥有文本、字节串与向量，可重新借出为 `Datum`。
 - `SqlInterval`：PostgreSQL `interval` 的月、日与微秒三段表示，月与日是日历量而非固定时长。
-- `RowSlice<'a>`：`SmallVec` 内联 16 个值的行。
 - `BatchChunk`：定宽列缓冲、空值位图与 `SelVec` 活跃行选择；`SelVec` 支持全选与位掩码。
 
 ### 超时

@@ -1,11 +1,10 @@
 //! Zero-copy scalar values and the owned counterpart.
 
-use core::{fmt, ops::Deref, str::from_utf8};
+use core::{fmt, str::from_utf8};
 
 use hipstr::{LocalHipByt, LocalHipStr};
 use ipnet::IpNet;
 use jiff::Timestamp;
-use smallvec::SmallVec;
 use uuid::Uuid;
 
 use crate::{
@@ -13,9 +12,6 @@ use crate::{
   numeric::SqlDecimal,
   sql_type::SqlType,
 };
-
-/// Inline capacity of a [`RowSlice`] before it spills to the heap.
-pub const ROW_INLINE_LEN: usize = 16;
 
 /// Calendar interval in PostgreSQL's three independent fields.
 ///
@@ -314,15 +310,6 @@ impl<'a> Datum<'a> {
     }
   }
 
-  /// Borrowed bytes, if this is a `bytea` value.
-  #[inline]
-  pub const fn as_bytea(self) -> Option<&'a [u8]> {
-    match self {
-      Self::Bytea(raw) => Some(raw),
-      _ => None,
-    }
-  }
-
   /// Copies the value into its owning representation.
   pub fn into_owned(self) -> OwnedDatum {
     match self {
@@ -473,66 +460,5 @@ impl From<Datum<'_>> for OwnedDatum {
   #[inline]
   fn from(datum: Datum<'_>) -> Self {
     datum.into_owned()
-  }
-}
-
-/// A row of borrowed values with sixteen inline slots.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RowSlice<'a> {
-  field_li: SmallVec<[Datum<'a>; ROW_INLINE_LEN]>,
-}
-
-impl<'a> RowSlice<'a> {
-  /// Creates an empty row.
-  #[inline]
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Copies a slice of values into a row.
-  #[inline]
-  pub fn from_slice(field_li: &[Datum<'a>]) -> Self {
-    Self {
-      field_li: SmallVec::from_slice(field_li),
-    }
-  }
-
-  /// Appends one value.
-  #[inline]
-  pub fn push(&mut self, datum: Datum<'a>) {
-    self.field_li.push(datum);
-  }
-
-  /// Number of values.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.field_li.len()
-  }
-
-  /// Whether the row has no value.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.field_li.is_empty()
-  }
-
-  /// Value at `index`.
-  #[inline]
-  pub fn get(&self, index: usize) -> Option<Datum<'a>> {
-    self.field_li.get(index).copied()
-  }
-
-  /// Iterates over the values in order.
-  #[inline]
-  pub fn iter(&self) -> impl Iterator<Item = Datum<'a>> + '_ {
-    self.field_li.iter().copied()
-  }
-}
-
-impl<'a> Deref for RowSlice<'a> {
-  type Target = [Datum<'a>];
-
-  #[inline]
-  fn deref(&self) -> &Self::Target {
-    &self.field_li
   }
 }

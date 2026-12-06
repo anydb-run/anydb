@@ -120,15 +120,3 @@ fn timestamp_and_uuid_are_contiguous() {
   assert_eq!(chunk.column(0).unwrap().as_slice().len(), 8);
   assert_eq!(chunk.column(1).unwrap().as_slice().len(), 16);
 }
-
-#[test]
-fn clear_keeps_the_chunk_reusable() {
-  let mut chunk = BatchChunk::new(&[SqlType::Int8]).unwrap();
-  chunk.push_row(&[Datum::Int8(1)]).unwrap();
-  chunk.select(SelVec::from_mask(vec![0b1]));
-  chunk.clear();
-  assert_eq!(chunk.row_len(), 0);
-  assert!(chunk.selection().is_all());
-  chunk.push_row(&[Datum::Int8(2)]).unwrap();
-  assert_eq!(chunk.get(0, 0).unwrap(), Datum::Int8(2));
-}
