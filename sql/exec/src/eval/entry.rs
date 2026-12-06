@@ -37,13 +37,6 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
         "session context is missing for system function",
       ))?;
       let fname = plan.func_name(expr).unwrap_or("");
-      if fname.eq_ignore_ascii_case("pg_typeof") || fname.eq_ignore_ascii_case("typeof") {
-        let value = eval_arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
-        let fallback_ty = arg_id_li
-          .first()
-          .map_or(SqlType::Unknown, |id| plan.expr_ty(*id).sql_type);
-        return host.eval_typeof(&value, fallback_ty);
-      }
       let func_def = host
         .plugin_reg
         .as_ref()
@@ -54,7 +47,20 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
           .eval_scalar(&eval_arg_li, &mut call_ctx)
           .map_err(Error::Diag);
       }
-      eval_builtin(host, fname, &eval_arg_li)
+      let out = eval_builtin(host, fname, &eval_arg_li)?;
+      // A bare `NULL` has no runtime type of its own. Type introspection then
+      // falls back to the declared argument type so a typed NULL reports its
+      // declared type instead of the untyped `unknown`.
+      if matches!(&out, OwnedDatum::Text(text) if text.as_str() == "unknown")
+        && matches!(eval_arg_li.first(), Some(OwnedDatum::Null))
+        && let Some(arg) = arg_id_li.first()
+      {
+        let ty = plan.expr_ty(*arg).sql_type;
+        if ty != SqlType::Unknown {
+          return Ok(OwnedDatum::Text(ty.name().into()));
+        }
+      }
+      Ok(out)
     }
     ExprNode::Cast {
       arg,

@@ -2990,7 +2990,7 @@ async fn exec_refresh_matview(
     };
     let sub_plan =
       bind_sql(catalog, bind_ctx, role_ctx, &entry.query_sql).map_err(|err| err.to_diag())?;
-    row_li = execute_query_plan(bridge_ctx, &sub_plan, Vec::new(), None).await?;
+    row_li = execute_query_plan(bridge_ctx, &sub_plan, Vec::new(), None, None).await?;
   }
 
   let Some(txn_rc) = txn else {

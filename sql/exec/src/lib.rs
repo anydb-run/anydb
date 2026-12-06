@@ -41,7 +41,8 @@ pub use analyze::{
 pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
 pub use compile::{
-  CompiledDag, Compiler, CteStateMap, DagCompileCtx, LeafBuilder, compile, compile_rc,
+  CompiledDag, Compiler, CteStateMap, DagCompileCtx, LeafBuilder, compile, compile_dag_plan,
+  compile_rc,
 };
 pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{
