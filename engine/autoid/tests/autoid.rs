@@ -1,25 +1,129 @@
 //! Adaptive window sizing, bounded caching and zero-gap rollback behaviour.
 
-use std::error;
+use std::{cell::Cell, error};
 
 use anydb_autoid::{
-  AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache, DEFAULT_TTL_MS,
-  MemAutoIdStore,
+  AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache, FetchReq,
+  MemAutoIdStore, Result as AutoResult,
 };
 use anydb_base::{SQLSTATE_NUMERIC_OUT_OF_RANGE, TimeoutBudget};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
+/// In-memory store with deterministic pause and failure hooks for one call.
+struct MockStore {
+  inner: MemAutoIdStore,
+  pause_after_fetch: Cell<bool>,
+  fail_next_fetch: Cell<bool>,
+}
+
+impl MockStore {
+  fn new() -> Self {
+    Self {
+      inner: MemAutoIdStore::new(),
+      pause_after_fetch: Cell::new(false),
+      fail_next_fetch: Cell::new(false),
+    }
+  }
+
+  fn pause_next_fetch(&self) {
+    self.pause_after_fetch.set(true);
+  }
+
+  fn fail_next_fetch(&self) {
+    self.fail_next_fetch.set(true);
+  }
+
+  fn fetch_cnt(&self) -> u64 {
+    self.inner.fetch_cnt()
+  }
+}
+
+impl AutoIdStore for MockStore {
+  async fn fetch_add(&self, req: FetchReq) -> AutoResult<(i64, i64)> {
+    if self.fail_next_fetch.replace(false) {
+      return Err(AutoIdErr::Config {
+        reason: "injected fetch failure",
+      });
+    }
+    let window = self.inner.fetch_add(req).await?;
+    if self.pause_after_fetch.replace(false) {
+      hio::yield_now().await;
+    }
+    Ok(window)
+  }
+
+  async fn rebase(
+    &self,
+    key: AutoIdKey,
+    min_next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> AutoResult<i64> {
+    self.inner.rebase(key, min_next_val, type_max, budget).await
+  }
+
+  async fn force_rebase(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> AutoResult<i64> {
+    self
+      .inner
+      .force_rebase(key, next_val, type_max, budget)
+      .await
+  }
+
+  async fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> AutoResult<()> {
+    self.inner.remove(key, budget).await
+  }
+
+  async fn remove_tenant(&self, tenant_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
+    self.inner.remove_tenant(tenant_id, budget).await
+  }
+
+  async fn remove_db(&self, tenant_id: u64, db_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
+    self.inner.remove_db(tenant_id, db_id, budget).await
+  }
+}
+
 fn key(seq_id: u64) -> AutoIdKey {
   AutoIdKey::new(1, 1, seq_id)
+}
+
+fn cache() -> AutoResult<BoundedAutoIdCache<MockStore>> {
+  BoundedAutoIdCache::new(MockStore::new(), AutoIdCfg::default())
+}
+
+fn ttl() -> u64 {
+  AutoIdCfg::default().ttl_ms
+}
+
+#[test]
+fn system_and_column_key_use_disjoint_namespace() -> TestResult {
+  let system = AutoIdKey::system(AutoIdKind::Int8, 1, 1);
+  assert_eq!(system.seq_id, anydb_autoid::SYS_DOMAIN_FLAG | 2);
+  // Even a tiny column id stays out of the system domain.
+  let column = AutoIdKey::column(1, 1, 0, 0);
+  assert_eq!(column.seq_id, 0);
+  assert_eq!(column.seq_id & anydb_autoid::SYS_DOMAIN_FLAG, 0);
+  let serial = AutoIdKey::column(1, 1, 42, 1_000);
+  assert_eq!(serial.seq_id, 42_u64 << 32 | 1_000);
+  assert_eq!(serial.seq_id & anydb_autoid::SYS_DOMAIN_FLAG, 0);
+  // Distinct table/column pairs never share a sequence.
+  assert_ne!(serial, AutoIdKey::column(1, 1, 42, 1_001));
+  assert_ne!(serial, AutoIdKey::column(1, 1, 43, 1_000));
+  Ok(())
 }
 
 #[test]
 fn cold_start_and_exhaust_doubling() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(1);
     let mut next_id = 1i64;
     for _ in 0..8 {
@@ -60,7 +164,7 @@ fn cold_start_and_exhaust_doubling() -> TestResult {
 fn ttl_with_zero_used_resets_step() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(2);
     for _ in 0..8 {
       cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
@@ -69,9 +173,7 @@ fn ttl_with_zero_used_resets_step() -> TestResult {
     assert_eq!(cache.slot_of(hot).map_or(0, |slot| slot.step), 16);
     assert!(cache.try_rollback_last(hot, 9));
 
-    let id = cache
-      .alloc_one(hot, AutoIdKind::Int8, DEFAULT_TTL_MS + 1)
-      .await?;
+    let id = cache.alloc_one(hot, AutoIdKind::Int8, ttl() + 1).await?;
     assert_eq!(id, 25);
     assert_eq!(cache.slot_of(hot).map_or(0, |slot| slot.step), 8);
     Ok::<(), AutoIdErr>(())
@@ -80,10 +182,10 @@ fn ttl_with_zero_used_resets_step() -> TestResult {
 }
 
 #[test]
-fn ttl_beyond_two_windows_resets_step() -> TestResult {
+fn ttl_beyond_two_window_resets_step() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(3);
     for _ in 0..8 {
       cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
@@ -95,7 +197,7 @@ fn ttl_beyond_two_windows_resets_step() -> TestResult {
     assert_eq!(cache.slot_of(hot).map_or(0, |slot| slot.step), 16);
 
     let id = cache
-      .alloc_one(hot, AutoIdKind::Int8, DEFAULT_TTL_MS * 2 + 1)
+      .alloc_one(hot, AutoIdKind::Int8, ttl() * 2 + 1)
       .await?;
     assert_eq!(id, 25);
     assert_eq!(cache.slot_of(hot).map_or(0, |slot| slot.step), 8);
@@ -108,7 +210,7 @@ fn ttl_beyond_two_windows_resets_step() -> TestResult {
 fn ttl_half_used_keeps_step() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(4);
     for _ in 0..8 {
       cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
@@ -118,9 +220,7 @@ fn ttl_half_used_keeps_step() -> TestResult {
       cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
     }
 
-    let id = cache
-      .alloc_one(hot, AutoIdKind::Int8, DEFAULT_TTL_MS + 1)
-      .await?;
+    let id = cache.alloc_one(hot, AutoIdKind::Int8, ttl() + 1).await?;
     assert_eq!(id, 25);
     assert_eq!(cache.slot_of(hot).map_or(0, |slot| slot.step), 16);
     Ok::<(), AutoIdErr>(())
@@ -132,7 +232,7 @@ fn ttl_half_used_keeps_step() -> TestResult {
 fn ttl_under_half_used_shrinks_one_step() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(5);
     for _ in 0..8 {
       cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
@@ -147,9 +247,7 @@ fn ttl_under_half_used_shrinks_one_step() -> TestResult {
       cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
     }
 
-    let id = cache
-      .alloc_one(hot, AutoIdKind::Int8, DEFAULT_TTL_MS + 1)
-      .await?;
+    let id = cache.alloc_one(hot, AutoIdKind::Int8, ttl() + 1).await?;
     assert_eq!(id, 57);
     assert_eq!(cache.slot_of(hot).map_or(0, |slot| slot.step), 16);
     Ok::<(), AutoIdErr>(())
@@ -161,7 +259,7 @@ fn ttl_under_half_used_shrinks_one_step() -> TestResult {
 fn int4_headroom_never_crosses_i32_max() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(6);
     let max = i32::MAX as i64;
     cache.rebase(hot, AutoIdKind::Int4, max - 4, 0).await?;
@@ -191,7 +289,7 @@ fn int4_headroom_never_crosses_i32_max() -> TestResult {
 fn int4_step_is_capped_at_max_step_i32() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(7);
     let mut next_id = 1i64;
     for _ in 0..8 {
@@ -231,7 +329,7 @@ fn int4_step_is_capped_at_max_step_i32() -> TestResult {
 fn alloc_batch_jumps_in_one_store_call() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(8);
     assert_eq!(
       cache.alloc_batch(hot, AutoIdKind::Int8, 100, 0).await?,
@@ -272,7 +370,7 @@ fn alloc_batch_jumps_in_one_store_call() -> TestResult {
 fn kind_change_discards_the_cached_window() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(16);
     let max = i32::MAX as i64;
     cache.rebase(hot, AutoIdKind::Int8, max + 10, 0).await?;
@@ -294,10 +392,10 @@ fn kind_change_discards_the_cached_window() -> TestResult {
 }
 
 #[test]
-fn batch_near_type_max_keeps_remaining_values() -> TestResult {
+fn batch_near_type_max_keeps_remaining_value() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(17);
     let max = i32::MAX as i64;
     cache.rebase(hot, AutoIdKind::Int4, max - 4, 0).await?;
@@ -322,7 +420,7 @@ fn batch_overflow_preserves_cached_short_window() -> TestResult {
       max_step_i32: 4,
       ..AutoIdCfg::default()
     };
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), cfg)?;
+    let cache = BoundedAutoIdCache::new(MockStore::new(), cfg)?;
     let hot = key(18);
     let max = i32::MAX as i64;
     cache.rebase(hot, AutoIdKind::Int4, max - 6, 0).await?;
@@ -355,7 +453,7 @@ fn batch_overflow_preserves_cached_short_window() -> TestResult {
 fn rollback_reclaims_only_the_last_identifier() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(11);
     assert_eq!(cache.alloc_one(hot, AutoIdKind::Int8, 0).await?, 1);
     assert!(cache.try_rollback_last(hot, 1));
@@ -376,7 +474,7 @@ fn rollback_reclaims_only_the_last_identifier() -> TestResult {
 fn rebase_never_reuses_an_explicit_id() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(12);
     cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
     let watermark = cache.rebase(hot, AutoIdKind::Int8, 1_000, 0).await?;
@@ -407,7 +505,7 @@ fn bounded_cache_evicts_reclaims_and_invalidates() -> TestResult {
       max_entry: 64,
       ..AutoIdCfg::default()
     };
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), cfg)?;
+    let cache = BoundedAutoIdCache::new(MockStore::new(), cfg)?;
     for seq in 0..10_000 {
       cache.alloc_one(key(seq), AutoIdKind::Int8, 0).await?;
     }
@@ -418,7 +516,7 @@ fn bounded_cache_evicts_reclaims_and_invalidates() -> TestResult {
 
     assert_eq!(cache.reclaim(16), 48);
     assert_eq!(cache.len(), 16);
-    assert_eq!(cache.sweep_expired(DEFAULT_TTL_MS + 1), 16);
+    assert_eq!(cache.sweep_expired(ttl() + 1), 16);
     assert!(cache.is_empty());
 
     for seq in 0..8 {
@@ -433,6 +531,18 @@ fn bounded_cache_evicts_reclaims_and_invalidates() -> TestResult {
     assert_eq!(cache.len(), 8);
     assert!(cache.slot_of(AutoIdKey::new(2, 1, 0)).is_some());
     assert!(cache.slot_of(AutoIdKey::new(1, 1, 0)).is_none());
+
+    for seq in 0..4 {
+      cache
+        .alloc_one(AutoIdKey::new(3, 1, seq), AutoIdKind::Int8, 0)
+        .await?;
+      cache
+        .alloc_one(AutoIdKey::new(3, 2, seq), AutoIdKind::Int8, 0)
+        .await?;
+    }
+    assert_eq!(cache.invalidate_db(3, 1), 4);
+    assert!(cache.slot_of(AutoIdKey::new(3, 1, 0)).is_none());
+    assert!(cache.slot_of(AutoIdKey::new(3, 2, 0)).is_some());
     Ok::<(), AutoIdErr>(())
   })?;
   Ok(())
@@ -442,7 +552,7 @@ fn bounded_cache_evicts_reclaims_and_invalidates() -> TestResult {
 fn single_flight_shares_one_store_call() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let cold = key(14);
     cache.store().pause_next_fetch();
     let ((a, b), (c, d)) = hio::join(
@@ -487,10 +597,10 @@ fn single_flight_shares_one_store_call() -> TestResult {
 }
 
 #[test]
-fn rebase_after_a_durable_reset_does_not_spin_refills() -> TestResult {
+fn rebase_after_a_durable_reset_does_not_spin_refill() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
+    let cache = cache()?;
     let hot = key(19);
     for _ in 0..8 {
       cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
@@ -502,6 +612,114 @@ fn rebase_after_a_durable_reset_does_not_spin_refills() -> TestResult {
     cache.rebase(hot, AutoIdKind::Int8, 0, 0).await?;
     assert_eq!(cache.alloc_one(hot, AutoIdKind::Int8, 0).await?, 1);
     assert_eq!(cache.store().fetch_cnt(), 2);
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn reset_fence_discards_a_stale_in_flight_refill() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cache = cache()?;
+    let hot = key(20);
+    cache.store().pause_next_fetch();
+    // The refill reserves `1..=8` and parks before installing. The concurrent
+    // reset moves the durable watermark to 500, so the stale window must be
+    // discarded instead of handing out `1` again.
+    let (allocated, watermark) = hio::join(
+      cache.alloc_one(hot, AutoIdKind::Int8, 0),
+      cache.rebase(hot, AutoIdKind::Int8, 500, 0),
+    )
+    .await;
+    assert_eq!(watermark?, 500);
+    let id = allocated?;
+    assert!(id > 500, "stale window escaped the reset fence: {id}");
+    assert_eq!(cache.store().fetch_cnt(), 2);
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn force_rebase_rewrites_the_watermark_downward() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cache = cache()?;
+    let hot = key(21);
+    for _ in 0..32 {
+      cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
+    }
+    assert!(cache.alloc_one(hot, AutoIdKind::Int8, 0).await? > 32);
+    let watermark = cache
+      .force_rebase_budget(hot, AutoIdKind::Int8, 0, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(watermark, 0);
+    assert!(cache.slot_of(hot).is_none());
+    assert_eq!(cache.alloc_one(hot, AutoIdKind::Int8, 0).await?, 1);
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn remove_db_drops_only_one_database() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cache = cache()?;
+    let first = AutoIdKey::new(1, 2, 1);
+    let second = AutoIdKey::new(2, 2, 1);
+    cache.alloc_one(first, AutoIdKind::Int8, 0).await?;
+    cache.alloc_one(second, AutoIdKind::Int8, 0).await?;
+    cache.remove_db_budget(1, 2, TimeoutBudget::empty()).await?;
+    assert!(cache.slot_of(first).is_none());
+    assert!(cache.slot_of(second).is_some());
+    assert_eq!(cache.alloc_one(first, AutoIdKind::Int8, 0).await?, 1);
+    assert_eq!(cache.alloc_one(second, AutoIdKind::Int8, 0).await?, 2);
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn failed_cold_fetch_keeps_a_healthy_tail_slot() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AutoIdCfg {
+      max_entry: 2,
+      ..AutoIdCfg::default()
+    };
+    let cache = BoundedAutoIdCache::new(MockStore::new(), cfg)?;
+    cache.alloc_one(key(30), AutoIdKind::Int8, 0).await?;
+    cache.alloc_one(key(31), AutoIdKind::Int8, 0).await?;
+    cache.store().fail_next_fetch();
+    assert!(cache.alloc_one(key(32), AutoIdKind::Int8, 0).await.is_err());
+    // A failed cold refill must not evict the least recently used healthy slot.
+    assert!(cache.slot_of(key(30)).is_some());
+    assert!(cache.slot_of(key(31)).is_some());
+    assert!(cache.slot_of(key(32)).is_none());
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn oversized_min_count_is_rejected_instead_of_truncated() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let store = MemAutoIdStore::new();
+    let err = store
+      .fetch_add(FetchReq::new(
+        AutoIdKey::new(1, 1, 1),
+        8,
+        u64::MAX,
+        1,
+        i64::MAX,
+      ))
+      .await
+      .err();
+    assert!(matches!(err, Some(AutoIdErr::BadCount { .. })));
+    assert_eq!(store.fetch_cnt(), 0);
     Ok::<(), AutoIdErr>(())
   })?;
   Ok(())

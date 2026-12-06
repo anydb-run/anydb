@@ -3,7 +3,6 @@
 use core::result;
 use std::io;
 
-use anydb_autoid::AutoIdErr;
 use anydb_base::{
   Error as AnydbBaseError, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_IN_FAILED_TXN, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED,
@@ -241,7 +240,7 @@ impl Error {
       Self::Base(AnydbBaseError::Timeout(kind)) => Some(*kind),
       Self::Store(err) => err.timeout_kind(),
       Self::Kv(err) => err.timeout_kind(),
-      Self::AutoId(AutoIdErr::Kv(err)) => err.timeout_kind(),
+      Self::AutoId(err) => err.timeout_kind(),
       Self::Index(IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err))) => {
         err.timeout_kind()
       }
@@ -263,8 +262,7 @@ impl Error {
       ),
       Self::Store(err) => err.is_retryable(),
       Self::Kv(err) => err.is_retryable(),
-      Self::AutoId(AutoIdErr::Kv(err)) => err.is_retryable(),
-      Self::AutoId(AutoIdErr::Conflict { .. }) => true,
+      Self::AutoId(err) => err.is_retryable(),
       Self::Index(IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err))) => {
         err.is_retryable()
       }

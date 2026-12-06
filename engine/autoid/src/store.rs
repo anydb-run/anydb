@@ -9,7 +9,7 @@
 
 use core::future::Future;
 use std::{
-  cell::{Cell, RefCell},
+  cell::RefCell,
   rc::Rc,
   time::{Duration, Instant},
 };
@@ -30,8 +30,8 @@ use crate::{
 
 /// Conditional-update attempts before a watermark conflict is reported.
 const MAX_CAS_ROUND: u32 = 16;
-/// Rows deleted by one tenant purge transaction.
-const TENANT_SCAN_LIMIT: u32 = 256;
+/// Rows deleted by one tenant or database purge transaction.
+const PURGE_SCAN_LIMIT: u32 = 256;
 /// Metrics label of an internal auto-increment request.
 const REQUEST_SOURCE: &str = "internal_autoid";
 /// Largest jittered retry delay after a watermark conflict, in microseconds.
@@ -71,7 +71,8 @@ impl FetchReq {
 ///
 /// `fetch_add` reserves `[start, end]` and advances the monotonic watermark to
 /// `end`. `rebase` only raises the watermark, so an explicit identifier inserted
-/// by the caller can never be handed out again.
+/// by the caller can never be handed out again. `force_rebase` rewrites it in
+/// either direction for `TRUNCATE ... RESTART IDENTITY` and `setval`.
 pub trait AutoIdStore {
   /// Reserves at most `step` values and returns the inclusive `(start, end)`.
   fn fetch_add(&self, req: FetchReq) -> impl Future<Output = Result<(i64, i64)>> + '_;
@@ -94,6 +95,15 @@ pub trait AutoIdStore {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<i64>> + '_;
 
+  /// Rewrites the watermark exactly, including a downward reset.
+  fn force_rebase(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<i64>> + '_;
+
   /// Drops one sequence watermark.
   fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> impl Future<Output = Result<()>> + '_;
 
@@ -103,12 +113,19 @@ pub trait AutoIdStore {
     tenant_id: u64,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>> + '_;
+
+  /// Drops every sequence watermark of one `(tenant, database)` pair.
+  fn remove_db(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>> + '_;
 }
 
 /// In-memory watermark table shared by the cache and its tests.
 pub struct MemAutoIdStore {
   state: Rc<RefCell<MemState>>,
-  yield_once: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -122,31 +139,12 @@ impl MemAutoIdStore {
   pub fn new() -> Self {
     Self {
       state: Rc::new(RefCell::new(MemState::default())),
-      yield_once: Cell::new(false),
     }
-  }
-
-  /// Deterministic test hook that makes the next `fetch_add` yield once.
-  ///
-  /// Only the in-memory store exposes it; the TiKV store never checks it.
-  #[doc(hidden)]
-  pub fn pause_next_fetch(&self) {
-    self.yield_once.set(true);
   }
 
   /// Number of `fetch_add` calls observed.
   pub fn fetch_cnt(&self) -> u64 {
     self.state.borrow().fetch_cnt
-  }
-
-  /// Stored watermark of one sequence.
-  pub fn watermark(&self, key: AutoIdKey) -> Option<i64> {
-    self.state.borrow().water.get(&key).copied()
-  }
-
-  /// Number of live sequence watermarks.
-  pub fn watermark_cnt(&self) -> usize {
-    self.state.borrow().water.len()
   }
 }
 
@@ -158,15 +156,16 @@ impl Default for MemAutoIdStore {
 
 impl AutoIdStore for MemAutoIdStore {
   async fn fetch_add(&self, req: FetchReq) -> Result<(i64, i64)> {
-    if self.yield_once.replace(false) {
-      hio::yield_now().await;
-    }
     if req.step == 0 {
       return Err(AutoIdErr::BadCount { count: 0 });
     }
     if req.min_count == 0 {
       return Err(AutoIdErr::EmptyBatch);
     }
+    let min_count = i64::try_from(req.min_count).map_err(|_| AutoIdErr::BadCount {
+      count: req.min_count,
+    })?;
+    let step = i64::try_from(req.step).map_err(|_| AutoIdErr::BadCount { count: req.step })?;
     let mut state = self.state.borrow_mut();
     state.fetch_cnt = state.fetch_cnt.saturating_add(1);
     let floor = req.first.saturating_sub(1);
@@ -176,11 +175,9 @@ impl AutoIdStore for MemAutoIdStore {
       .copied()
       .unwrap_or(floor)
       .max(floor);
-    let min_count = i64::try_from(req.min_count).unwrap_or(i64::MAX);
     if req.type_max.saturating_sub(current) < min_count {
       return Err(AutoIdErr::Overflow { max: req.type_max });
     }
-    let step = i64::try_from(req.step).unwrap_or(i64::MAX);
     let end = current.saturating_add(step).min(req.type_max);
     if end <= current {
       return Err(AutoIdErr::Overflow { max: req.type_max });
@@ -211,6 +208,21 @@ impl AutoIdStore for MemAutoIdStore {
     Ok(next)
   }
 
+  async fn force_rebase(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    _budget: TimeoutBudget,
+  ) -> Result<i64> {
+    if next_val > type_max {
+      return Err(AutoIdErr::Overflow { max: type_max });
+    }
+    let next = next_val.max(0);
+    self.state.borrow_mut().water.insert(key, next);
+    Ok(next)
+  }
+
   async fn remove(&self, key: AutoIdKey, _budget: TimeoutBudget) -> Result<()> {
     self.state.borrow_mut().water.remove(&key);
     Ok(())
@@ -222,6 +234,15 @@ impl AutoIdStore for MemAutoIdStore {
       .borrow_mut()
       .water
       .retain(|key, _| key.tenant_id != tenant_id);
+    Ok(())
+  }
+
+  async fn remove_db(&self, tenant_id: u64, db_id: u64, _budget: TimeoutBudget) -> Result<()> {
+    self
+      .state
+      .borrow_mut()
+      .water
+      .retain(|key, _| key.tenant_id != tenant_id || key.db_id != db_id);
     Ok(())
   }
 }
@@ -271,15 +292,15 @@ impl<C: KvClient> TiKvAutoIdStore<C> {
     primary: &[u8],
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let fut = commit_mutation_li_at(
+    commit_mutation_li_at(
       self.client.as_ref(),
       start_ts,
       mutation_li,
       primary,
       budget,
       REQUEST_SOURCE,
-    );
-    Box::pin(fut).await?;
+    )
+    .await?;
     Ok(())
   }
 
@@ -303,6 +324,50 @@ impl<C: KvClient> TiKvAutoIdStore<C> {
     }
     check_budget(budget)
   }
+
+  /// Deletes every watermark of one half-open key range.
+  async fn purge_range(&self, begin: Vec<u8>, end: Vec<u8>, budget: TimeoutBudget) -> Result<()> {
+    let mut attempt = 0_u32;
+    loop {
+      check_budget(&budget)?;
+      let ts = self.client.tso().await?;
+      let pair_li = self
+        .client
+        .scan(ScanReq {
+          begin: begin.clone(),
+          end: end.clone(),
+          limit: PURGE_SCAN_LIMIT,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?;
+      let Some(primary) = pair_li.first().map(|(key, _)| key.clone()) else {
+        return Ok(());
+      };
+      let mutation_li: Vec<MutationEntry> = pair_li
+        .iter()
+        .map(|(key, _)| MutationEntry::delete(key))
+        .collect();
+      match self.mutate(ts, mutation_li, &primary, budget).await {
+        Ok(()) => attempt = 0,
+        Err(err) if is_auto_conflict(&err) => {
+          attempt = attempt.saturating_add(1);
+          if attempt >= MAX_CAS_ROUND {
+            return Err(AutoIdErr::Conflict {
+              attempt: MAX_CAS_ROUND,
+            });
+          }
+          self.backoff(attempt, &budget).await?;
+        }
+        Err(err) => return Err(err),
+      }
+    }
+  }
 }
 
 impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
@@ -317,9 +382,11 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     if req.min_count == 0 {
       return Err(AutoIdErr::EmptyBatch);
     }
+    let step = i64::try_from(req.step).map_err(|_| AutoIdErr::BadCount { count: req.step })?;
+    let min_count = i64::try_from(req.min_count).map_err(|_| AutoIdErr::BadCount {
+      count: req.min_count,
+    })?;
     let raw_key = autoid_key(req.key.tenant_id, req.key.db_id, req.key.seq_id);
-    let step = i64::try_from(req.step).unwrap_or(i64::MAX);
-    let min_count = i64::try_from(req.min_count).unwrap_or(i64::MAX);
     let floor = req.first.saturating_sub(1);
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
@@ -402,6 +469,45 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     })
   }
 
+  async fn force_rebase(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    if next_val > type_max {
+      return Err(AutoIdErr::Overflow { max: type_max });
+    }
+    let next = next_val.max(0);
+    let raw_key = autoid_key(key.tenant_id, key.db_id, key.seq_id);
+    for attempt in 0..MAX_CAS_ROUND {
+      check_budget(&budget)?;
+      let start_ts = self.client.tso().await?;
+      let seen = self.read(&raw_key, start_ts, budget).await?;
+      let assertion = if seen.is_some() {
+        Assertion::Exist
+      } else {
+        Assertion::NotExist
+      };
+      let mutation = MutationEntry::put(&raw_key, &next.to_be_bytes()).with_assertion(assertion);
+      match self
+        .mutate(start_ts, vec![mutation], &raw_key, budget)
+        .await
+      {
+        Ok(()) => return Ok(next),
+        Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
+          self.backoff(attempt, &budget).await?;
+        }
+        Err(err) if is_auto_conflict(&err) => {}
+        Err(err) => return Err(err),
+      }
+    }
+    Err(AutoIdErr::Conflict {
+      attempt: MAX_CAS_ROUND,
+    })
+  }
+
   async fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
     let raw_key = autoid_key(key.tenant_id, key.db_id, key.seq_id);
     for attempt in 0..MAX_CAS_ROUND {
@@ -430,41 +536,27 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
   }
 
   async fn remove_tenant(&self, tenant_id: u64, budget: TimeoutBudget) -> Result<()> {
-    let begin = autoid_tenant_prefix(tenant_id);
-    let end = autoid_tenant_end(tenant_id);
-    loop {
-      check_budget(&budget)?;
-      let ts = self.client.tso().await?;
-      let pair_li = self
-        .client
-        .scan(ScanReq {
-          begin: begin.clone(),
-          end: end.clone(),
-          limit: TENANT_SCAN_LIMIT,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: REQUEST_SOURCE.into(),
-          budget,
-          now: Instant::now(),
-        })
-        .await?;
-      let Some(primary) = pair_li.first().map(|(key, _)| key.clone()) else {
-        return Ok(());
-      };
-      let mutation_li: Vec<MutationEntry> = pair_li
-        .iter()
-        .map(|(key, _)| MutationEntry::delete(key))
-        .collect();
-      match self.mutate(ts, mutation_li, &primary, budget).await {
-        Ok(()) => {}
-        Err(err) if is_auto_conflict(&err) => {
-          self.backoff(0, &budget).await?;
-        }
-        Err(err) => return Err(err),
+    self
+      .purge_range(
+        autoid_tenant_prefix(tenant_id),
+        autoid_tenant_end(tenant_id),
+        budget,
+      )
+      .await
+  }
+
+  async fn remove_db(&self, tenant_id: u64, db_id: u64, budget: TimeoutBudget) -> Result<()> {
+    let mut begin = autoid_tenant_prefix(tenant_id);
+    begin.extend_from_slice(&db_id.to_be_bytes());
+    let end = match db_id.checked_add(1) {
+      Some(next) => {
+        let mut end = autoid_tenant_prefix(tenant_id);
+        end.extend_from_slice(&next.to_be_bytes());
+        end
       }
-    }
+      None => autoid_tenant_end(tenant_id),
+    };
+    self.purge_range(begin, end, budget).await
   }
 }
 

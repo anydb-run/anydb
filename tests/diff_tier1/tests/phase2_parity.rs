@@ -7,7 +7,7 @@ use std::{error, rc::Rc};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::{RoleScope, SqlType, TimeoutCeiling};
+use anydb_base::{RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_engine_spi::SessionIdentity;
@@ -287,12 +287,16 @@ fn stateless_id_allocator_allocates_disjoint_ids() -> TestResult {
 
     let mut seen_a = Vec::new();
     for _ in 0..32 {
-      let next_id = alloc_a.next_phys_table_id(0).await?;
+      let next_id = alloc_a
+        .next_phys_table_id(0, TimeoutBudget::empty())
+        .await?;
       assert!(next_id >= FIRST_USER_PHYS_TABLE_ID);
       seen_a.push(next_id);
     }
     for _ in 0..32 {
-      let next_id = alloc_b.next_phys_table_id(0).await?;
+      let next_id = alloc_b
+        .next_phys_table_id(0, TimeoutBudget::empty())
+        .await?;
       assert!(next_id >= FIRST_USER_PHYS_TABLE_ID);
       assert!(!seen_a.contains(&next_id));
     }

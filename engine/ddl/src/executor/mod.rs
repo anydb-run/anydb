@@ -15,9 +15,9 @@ mod index;
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyRange, ScopeId, TableId, TenantId, TimeoutBudget, strinc,
+  ColId, DatabaseId, IndexId, KeyRange, ScopeId, SqlType, TableId, TenantId, TimeoutBudget, strinc,
   tso_physical_ms,
 };
 use anydb_catalog::{
@@ -329,7 +329,7 @@ impl<B: KvClient> DdlExecutor<B> {
     next.table_version = next.table_version.saturating_add(1);
     let (old_phys, new_phys, old_scope, new_scope, range_li) = match current.scope_id {
       Some(scope) => {
-        let new_scope_id = self.alloc.next_scope_id(0).await?;
+        let new_scope_id = self.alloc.next_scope_id(0, budget).await?;
         next.scope_id = Some(new_scope_id);
         (
           current.phys_table_id,
@@ -340,7 +340,7 @@ impl<B: KvClient> DdlExecutor<B> {
         )
       }
       None => {
-        let new_phys_id = self.alloc.next_phys_table_id(0).await?;
+        let new_phys_id = self.alloc.next_phys_table_id(0, budget).await?;
         next.phys_table_id = new_phys_id;
         (
           current.phys_table_id,
@@ -352,7 +352,12 @@ impl<B: KvClient> DdlExecutor<B> {
       }
     };
     let task_id = self
-      .next_task_id(current.tenant_id.get(), current.db_id.get(), start_ts)
+      .next_task_id(
+        current.tenant_id.get(),
+        current.db_id.get(),
+        start_ts,
+        budget,
+      )
       .await?;
     let task = GcTask::new(
       task_id,
@@ -387,6 +392,9 @@ impl<B: KvClient> DdlExecutor<B> {
       );
     }
     self.wait_schema_convergence(ver, budget).await?;
+    // The swapped physical identity invalidates every cached window even when
+    // identity continues; `restart_identity` rewrites the durable watermark.
+    self.invalidate_table_auto_id(&current);
     Ok(DdlOutcome {
       commit_ts,
       table_version: next.table_version,
@@ -420,7 +428,12 @@ impl<B: KvClient> DdlExecutor<B> {
       None => physical_range_li(current.phys_table_id),
     };
     let task_id = self
-      .next_task_id(current.tenant_id.get(), current.db_id.get(), start_ts)
+      .next_task_id(
+        current.tenant_id.get(),
+        current.db_id.get(),
+        start_ts,
+        budget,
+      )
       .await?;
     let task = GcTask::new(
       task_id,
@@ -456,6 +469,9 @@ impl<B: KvClient> DdlExecutor<B> {
       );
     }
     self.wait_schema_convergence(ver, budget).await?;
+    // The table is gone, so its column watermarks no longer belong to any
+    // relation and are removed instead of waiting for the next identity reuse.
+    self.remove_table_auto_id(&current, budget).await;
     Ok(DdlOutcome {
       commit_ts,
       table_version: current.table_version,
@@ -751,16 +767,70 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Allocates one globally unique GC task identifier.
-  async fn next_task_id(&self, tenant_id: u64, db_id: u64, ts: u64) -> Result<u64> {
+  async fn next_task_id(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
     let raw = self
       .alloc
       .next_gc_task_id(
         TenantId::new(tenant_id),
         DatabaseId::new(db_id),
         tso_physical_ms(ts),
+        budget,
       )
       .await?;
     u64::try_from(raw).map_err(|_| Error::InvalidTable("GC task id overflow"))
+  }
+
+  /// Drops the cached windows of every auto-increment column of one table.
+  fn invalidate_table_auto_id(&self, meta: &TableMeta) {
+    let (tenant_id, db_id, table_id) =
+      (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
+    for col in &meta.column_li {
+      self.alloc.invalidate(AutoIdKey::column(
+        tenant_id,
+        db_id,
+        table_id,
+        col.col_id.get(),
+      ));
+    }
+  }
+
+  /// Removes the durable watermarks of every auto-increment column of one table.
+  async fn remove_table_auto_id(&self, meta: &TableMeta, budget: TimeoutBudget) {
+    let (tenant_id, db_id, table_id) =
+      (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
+    for col in &meta.column_li {
+      let key = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get());
+      self.alloc.invalidate(key);
+      if let Err(err) = self.alloc.remove(key, budget).await {
+        warn!(
+          "auto-id watermark of table {table_id} column {} stayed: {err}",
+          col.col_id.get()
+        );
+      }
+    }
+  }
+
+  /// Resets every auto-increment column of one table to restart at one.
+  pub async fn restart_identity(&self, meta: &TableMeta, budget: TimeoutBudget) -> Result<()> {
+    validate_table(meta)?;
+    let (tenant_id, db_id, table_id) =
+      (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
+    for col in &meta.column_li {
+      let kind = match col.pg_type {
+        SqlType::Int2 => AutoIdKind::Int2,
+        SqlType::Int4 => AutoIdKind::Int4,
+        _ => AutoIdKind::Int8,
+      };
+      let key = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get());
+      self.alloc.force_rebase(key, kind, 0, budget).await?;
+    }
+    Ok(())
   }
 
   /// Finalises an open task with the real commit timestamp.

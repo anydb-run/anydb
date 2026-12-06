@@ -14,7 +14,6 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{
   ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SqlType, TableId, TenantId, TierPolicy,
 };
@@ -22,7 +21,7 @@ use anydb_catalog::{GeneratedKind, IndexMeta, TableMeta};
 use anydb_exec::AutoIdCache;
 use anydb_expr::FuncId;
 use anydb_fts::{
-  Error as GinError, Result as GinResult,
+  Result as GinResult,
   gin::{GinConfig, GinDocAlloc, GinDocKey, GinStore, GinWriteKey, ShardedGin},
 };
 use anydb_fts_core::{
@@ -606,17 +605,10 @@ impl<'a> GinDocAllocator<'a> {
 
 impl GinDocAlloc for GinDocAllocator<'_> {
   async fn next_doc_id(&self, key: GinDocKey, now_ms: u64) -> GinResult<u64> {
-    let auto_key = AutoIdKey::new(
-      key.tenant_id.get(),
-      key.db_id.get(),
-      u64::from(AutoIdKind::GinDoc.tag()),
-    );
-    let raw = match self.0 {
-      AutoIdCache::Mem(cache) => cache.alloc_one(auto_key, AutoIdKind::GinDoc, now_ms).await,
-      AutoIdCache::TiKv(cache) => cache.alloc_one(auto_key, AutoIdKind::GinDoc, now_ms).await,
+    match self.0 {
+      AutoIdCache::Mem(cache) => GinDocAlloc::next_doc_id(cache, key, now_ms).await,
+      AutoIdCache::TiKv(cache) => GinDocAlloc::next_doc_id(cache, key, now_ms).await,
     }
-    .map_err(|err| GinError::Alloc(err.to_string().into()))?;
-    u64::try_from(raw).map_err(|_| GinError::GinDocId(raw))
   }
 }
 

@@ -4,7 +4,7 @@ use core::result;
 
 use anydb_base::{
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_OUT_OF_RANGE,
-  SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
 };
 use thiserror::Error;
 
@@ -71,6 +71,38 @@ impl AutoIdErr {
       Self::BadCount { .. } | Self::EmptyBatch => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::Kv(err) => err.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
+    }
+  }
+
+  /// Whether replaying the whole transaction may succeed.
+  pub fn is_retryable(&self) -> bool {
+    match self {
+      Self::Conflict { .. } => true,
+      Self::Kv(err) => err.is_retryable(),
+      _ => false,
+    }
+  }
+
+  /// Timeout kind carried by the wrapped storage failure, if any.
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Kv(err) => err.timeout_kind(),
+      _ => None,
+    }
+  }
+}
+
+impl From<AutoIdErr> for anydb_base::Error {
+  fn from(err: AutoIdErr) -> Self {
+    match err {
+      AutoIdErr::Overflow { .. } => Self::NumericOutOfRange("auto-id"),
+      AutoIdErr::Capacity { .. } => Self::LimitExceeded("auto-id cache capacity"),
+      AutoIdErr::Config { reason } => Self::InvalidParameter(reason),
+      AutoIdErr::BadCount { .. } => Self::InvalidParameter("auto-id batch count"),
+      AutoIdErr::EmptyBatch => Self::InvalidParameter("auto-id batch must cover at least one row"),
+      AutoIdErr::CorruptWatermark => Self::Codec("auto-id watermark"),
+      AutoIdErr::Conflict { .. } => Self::Conflict,
+      AutoIdErr::Kv(err) => err.into(),
     }
   }
 }

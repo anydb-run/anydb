@@ -57,7 +57,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let start_ts = self.backend().tso().await?;
     let raw_id = self
       .alloc
-      .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts))
+      .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts), budget)
       .await?;
     let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
     let mut job = DdlJob::new(
@@ -83,7 +83,7 @@ impl<B: KvClient> DdlExecutor<B> {
         Ok(report)
       }
       Err(err) => {
-        if let Err(rollback) = self.rollback_index(meta, index.index_id).await {
+        if let Err(rollback) = self.rollback_index(meta, index.index_id, budget).await {
           log::warn!("index rollback failed: {rollback}");
         }
         job.state = DdlJobState::Failed;
@@ -312,7 +312,12 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Reverses the online state machine and schedules the orphaned index range.
-  async fn rollback_index(&mut self, meta: &TableMeta, index_id: IndexId) -> Result<()> {
+  async fn rollback_index(
+    &mut self,
+    meta: &TableMeta,
+    index_id: IndexId,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
     let start_ts = self.backend().tso().await?;
     let Some((mut current, ext_li)) = read_table_at(
       self.backend(),
@@ -323,7 +328,7 @@ impl<B: KvClient> DdlExecutor<B> {
         meta.table_id.get(),
       ),
       start_ts,
-      TimeoutBudget::empty(),
+      budget,
     )
     .await?
     else {
@@ -345,7 +350,12 @@ impl<B: KvClient> DdlExecutor<B> {
     ));
     if range.0 < range.1 {
       let task_id = self
-        .next_task_id(current.tenant_id.get(), current.db_id.get(), start_ts)
+        .next_task_id(
+          current.tenant_id.get(),
+          current.db_id.get(),
+          start_ts,
+          budget,
+        )
         .await?;
       let mut task = GcTask::new(
         task_id,
