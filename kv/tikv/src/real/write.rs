@@ -133,8 +133,8 @@ impl TiKvClient {
         }
         // A 1PC region may report `AlreadyCommitted` while siblings are still
         // pending; the guard aborts them when this function returns early.
-        while let Some(handle) = handle_li.next_handle() {
-          match handle.await {
+        while let Some(joined) = handle_li.join_next().await {
+          match joined {
             Ok(Ok(PrewriteRegionOutcome::Done {
               min_commit_ts,
               one_pc_commit_ts,

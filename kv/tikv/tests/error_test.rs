@@ -40,6 +40,18 @@ fn error_classification_is_lossless_for_every_layer() {
     (KvError::Tuple(Error::VectorNotFinite(0)), "22003"),
     (KvError::Base(BaseError::Conflict), "40001"),
     (KvError::Base(BaseError::Deadlock), "40P01"),
+    // IO failures keep the transport layer's SQLSTATE and expose the concrete
+    // kind that the retry matrix reads.
+    (
+      KvError::Base(BaseError::Io(io::Error::from(
+        io::ErrorKind::ConnectionReset,
+      ))),
+      "58030",
+    ),
+    (
+      KvError::Base(BaseError::Io(io::Error::other("io"))),
+      "58030",
+    ),
     (
       KvError::Base(BaseError::Timeout(TimeoutKind::Statement)),
       "57014",
@@ -68,6 +80,14 @@ fn error_classification_is_lossless_for_every_layer() {
     (KvError::Grpc(grpc_status(14)), true),
     (KvError::Base(BaseError::Conflict), true),
     (KvError::Base(BaseError::Deadlock), true),
+    // A reset connection is worth replaying; an unrelated IO failure is final.
+    (
+      KvError::Base(BaseError::Io(io::Error::from(
+        io::ErrorKind::ConnectionReset,
+      ))),
+      true,
+    ),
+    (KvError::Base(BaseError::Io(io::Error::other("io"))), false),
     (
       KvError::Base(BaseError::Timeout(TimeoutKind::Statement)),
       false,

@@ -141,8 +141,8 @@ impl TiKvClient {
             ),
           }
         }
-        while let Some(handle) = handle_li.next_handle() {
-          match handle.await {
+        while let Some(joined) = handle_li.join_next().await {
+          match joined {
             Ok(outcome) => store_outcome_li.push(outcome),
             Err(_) => return Err(KvError::RegionError("store batch task failed")),
           }
