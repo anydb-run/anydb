@@ -16,7 +16,7 @@ use super::{
 use crate::{
   backend::{
     BufferGetReq, CheckTxnStatusReq, CommitReq, FlushReq, GetReq, KvClient, PrewriteReq,
-    PrewriteResp, RollbackReq, ScanReq,
+    PrewriteResp, RollbackReq, ScanReq, boxed_fut,
   },
   error::{KvError, KvResult},
 };
@@ -331,7 +331,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       usize::MAX
     } else {
       match self.client.region_cnt(&route_li) {
-        usize::MAX => self.client.warm_region_cnt(&route_li).await?,
+        usize::MAX => boxed_fut(|| self.client.warm_region_cnt(&route_li)).await?,
         known => known,
       }
     };
@@ -416,32 +416,31 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     let resp = if pending.is_empty() {
       PrewriteResp::default()
     } else {
-      match Box::pin(self.client.prewrite(PrewriteReq {
-        mutation_li: pending,
-        primary: primary.clone(),
-        secondary_li: secondary_li.clone(),
-        start_ts: self.state.start_ts,
-        lock_ttl: self.state.lock_ttl_ms,
-        txn_size: u64::try_from(total).unwrap_or(u64::MAX),
-        min_commit_ts,
-        try_one_pc: one_pc,
-        use_async_commit: async_commit,
-        max_commit_ts,
-        for_update_ts,
-        txn_source: self.state.txn_source,
-        budget: self.budget,
-        now: Instant::now(),
-        request_source: self.request_source.clone(),
-      }))
+      match boxed_fut(|| {
+        self.client.prewrite(PrewriteReq {
+          mutation_li: pending,
+          primary: primary.clone(),
+          secondary_li: secondary_li.clone(),
+          start_ts: self.state.start_ts,
+          lock_ttl: self.state.lock_ttl_ms,
+          txn_size: u64::try_from(total).unwrap_or(u64::MAX),
+          min_commit_ts,
+          try_one_pc: one_pc,
+          use_async_commit: async_commit,
+          max_commit_ts,
+          for_update_ts,
+          txn_source: self.state.txn_source,
+          budget: self.budget,
+          now: Instant::now(),
+          request_source: self.request_source.clone(),
+        })
+      })
       .await
       {
         Ok(resp) => resp,
         Err(err) => {
           if one_pc && commit_outcome_unknown(&err) {
-            match self
-              .probe_primary_commit_ts(&primary, self.state.start_ts)
-              .await
-            {
+            match boxed_fut(|| self.probe_primary_commit_ts(&primary, self.state.start_ts)).await {
               PrimaryProbe::Committed(commit_ts) => {
                 self.state.committed = true;
                 self.stop_heartbeat();
@@ -472,7 +471,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       }
     };
     if resp.already_committed_ts != 0 {
-      self.release_unmutated_lock_li(&unmutated_lock_li).await;
+      boxed_fut(|| self.release_unmutated_lock_li(&unmutated_lock_li)).await;
       self.state.committed = true;
       self.stop_heartbeat();
       return Ok(CommitOutcome {
@@ -498,7 +497,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     let use_async = async_commit && resp.min_commit_ts != 0 && resp.min_commit_ts <= max_commit_ts;
     let mut commit_ts = resp.min_commit_ts;
     if !use_async {
-      commit_ts = match Box::pin(self.client.tso()).await {
+      commit_ts = match boxed_fut(|| self.client.tso()).await {
         Ok(ts) => ts,
         Err(err) => {
           // No commit request was sent, so `Drop` may release the prewritten
@@ -535,18 +534,18 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       } else {
         // Outside a `hio` local executor, commit synchronously with the full
         // key list collected before the buffer was taken.
-        Some(Box::pin(self.client.commit(commit_req)).await)
+        Some(boxed_fut(|| self.client.commit(commit_req)).await)
       }
     } else {
-      Some(Box::pin(self.client.commit(commit_req)).await)
+      Some(boxed_fut(|| self.client.commit(commit_req)).await)
     };
     if let Some(Err(err)) = commit_result {
       // Secondary failures after the primary committed must not trigger
       // secondary `BatchRollback` (which would violate 2PC atomicity).
       if commit_outcome_unknown(&err) {
-        match self.probe_primary_commit_ts(&primary, commit_ts).await {
+        match boxed_fut(|| self.probe_primary_commit_ts(&primary, commit_ts)).await {
           PrimaryProbe::Committed(verified_ts) => {
-            self.release_unmutated_lock_li(&unmutated_lock_li).await;
+            boxed_fut(|| self.release_unmutated_lock_li(&unmutated_lock_li)).await;
             self.state.committed = true;
             self.stop_heartbeat();
             return Ok(CommitOutcome {
@@ -586,7 +585,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       self.stop_heartbeat();
       return Err(err);
     }
-    self.release_unmutated_lock_li(&unmutated_lock_li).await;
+    boxed_fut(|| self.release_unmutated_lock_li(&unmutated_lock_li)).await;
     self.state.committed = true;
     self.stop_heartbeat();
     Ok(CommitOutcome { commit_ts, kind })
@@ -600,7 +599,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     if key_li.is_empty() {
       return;
     }
-    let _ = self.pessimistic_rollback(key_li).await;
+    let _ = boxed_fut(|| self.pessimistic_rollback(key_li)).await;
   }
 
   /// Probes the primary key read-only to decide whether a commit already landed.
@@ -613,9 +612,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     } else {
       self.budget
     };
-    let status = self
-      .client
-      .check_txn_status(CheckTxnStatusReq {
+    let status = boxed_fut(|| {
+      self.client.check_txn_status(CheckTxnStatusReq {
         primary: self.client.keyspace().pack_key(primary),
         lock_ts: self.state.start_ts,
         caller_start_ts: self.state.start_ts,
@@ -626,7 +624,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         budget,
         now,
       })
-      .await;
+    })
+    .await;
     match status {
       Ok(status) if status.commit_ts != 0 => PrimaryProbe::Committed(status.commit_ts),
       Ok(_) => PrimaryProbe::NotCommitted,

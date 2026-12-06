@@ -26,7 +26,10 @@ use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Resul
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
 
-use crate::engine::{CatalogDirectory, DEFAULT_SCHEMA_ID};
+use crate::{
+  engine::{CatalogDirectory, DEFAULT_SCHEMA_ID},
+  sql::pinned,
+};
 
 /// Persistent shared CDC pipeline reused across `poll()` ticks.
 enum EmbedCdc {
@@ -39,8 +42,8 @@ enum EmbedCdc {
 impl EmbedCdc {
   async fn poll(&mut self) -> CdcResult<CdcChangeBatch> {
     match self {
-      Self::Mock(pipeline) => pipeline.poll().await,
-      Self::Grpc(pipeline) => pipeline.poll().await,
+      Self::Mock(pipeline) => pinned(|| pipeline.poll()).await,
+      Self::Grpc(pipeline) => pinned(|| pipeline.poll()).await,
     }
   }
 }

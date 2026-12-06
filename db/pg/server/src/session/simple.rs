@@ -8,7 +8,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     self.in_pipeline = false;
     let trimmed = sql.trim().trim_end_matches(';').trim();
     if self.replication && R::is_repl_cmd(trimmed) && !has_unquoted_semicolon(trimmed) {
-      let control = self.repl_query(trimmed).await?;
+      let control = pinned(|| self.repl_query(trimmed)).await?;
       if matches!(control, Control::Close) {
         return Ok(Control::Close);
       }
