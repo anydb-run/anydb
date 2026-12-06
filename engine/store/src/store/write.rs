@@ -1,0 +1,350 @@
+//! Table writes: inserts, updates, deletes and index maintenance.
+//!
+//! A single-row DML statement computes every fallible piece (the encoded row
+//! and all maintained index mutations) before touching the transaction, so a
+//! failure never leaves a half-written row or index entry in the overlay.
+
+use anydb_base::{ColId, OwnedDatum};
+use anydb_catalog::IndexMeta;
+use anydb_index::{
+  Handle, IndexEntry, IndexSpec, KvMutation, LOCAL_INCLUDE_TAG, Maintainer, Row,
+  diff_entry_mutation_li,
+};
+use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
+use smallvec::SmallVec;
+
+use super::{MUTATION_INLINE, TableStore, byte_len};
+use crate::{
+  datum::encode_row,
+  error::Result,
+  txn::{SqlTxn, types::UsageDelta},
+};
+
+/// Inline capacity of the value pairs one row rebuilds from.
+const ROW_VALUE_INLINE: usize = 16;
+
+impl TableStore {
+  /// Writes one already-encoded row without touching secondary indexes.
+  pub fn put_row(
+    &self,
+    txn: &mut SqlTxn,
+    handle: &Handle,
+    value_li: &[(ColId, OwnedDatum)],
+  ) -> Result<()> {
+    self.check_writable()?;
+    let raw = encode_row(value_li)?;
+    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+    txn.put(&self.row_key(handle), &raw)?;
+    txn.record_usage(UsageDelta {
+      logical_byte_delta: byte_len(raw.len()),
+      index_byte_delta: 0,
+      row_write_cnt: 1,
+    });
+    Ok(())
+  }
+
+  /// Inserts one row and maintains every writable secondary index.
+  ///
+  /// Both the primary row key and every strict unique index key carry
+  /// `Assertion::NotExist`, so a duplicate insert is rejected by the prewrite
+  /// instead of silently overwriting the row that already owns the key. A
+  /// `NULL`-bearing unique key is demoted to a non-unique entry by SQL
+  /// semantics and therefore gets no assertion, and a key this transaction
+  /// already deleted is no longer committed state, so it skips the assertion
+  /// as well.
+  pub fn insert(
+    &self,
+    txn: &mut SqlTxn,
+    handle: &Handle,
+    value_li: &[(ColId, OwnedDatum)],
+  ) -> Result<()> {
+    self.check_writable()?;
+    let row = self.build_row(value_li);
+    let raw = encode_row(row.field_li())?;
+    let row_key = self.row_key(handle);
+    let row_assertion = insert_assertion(txn, &row_key);
+    let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
+    let mut assertion_li: SmallVec<[Option<Assertion>; MUTATION_INLINE]> = SmallVec::new();
+    let mut index_byte_delta = 0_i64;
+    for &pos in &self.maintain_pos_li {
+      let Some((spec, state)) = self.maintain_spec(pos) else {
+        continue;
+      };
+      let Some(mutation) = Maintainer::with_state(spec, state).on_insert(&row, handle)? else {
+        continue;
+      };
+      index_byte_delta = index_byte_delta.saturating_add(mutation_byte_delta(&mutation));
+      let assertion =
+        strict_unique_assertion(spec, &mutation).filter(|_| !prior_delete(txn, &mutation.key));
+      assertion_li.push(assertion);
+      mutation_li.push(mutation);
+    }
+    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+    match row_assertion {
+      Some(assertion) => txn.put_with_assertion(&row_key, &raw, assertion)?,
+      None => txn.put(&row_key, &raw)?,
+    }
+    for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
+      apply_mutation_checked(txn, mutation, *assertion)?;
+    }
+    txn.record_usage(UsageDelta {
+      logical_byte_delta: byte_len(raw.len()),
+      index_byte_delta,
+      row_write_cnt: 1,
+    });
+    Ok(())
+  }
+
+  /// Deletes one row and its index entries, reporting whether it existed.
+  pub async fn delete(&self, txn: &mut SqlTxn, handle: &Handle) -> Result<bool> {
+    self.delete_with_old(txn, handle, None).await
+  }
+
+  /// Deletes one row using an optional pre-locked raw payload, avoiding a stale snapshot read.
+  ///
+  /// Only the key, predicate and expression columns are decoded: a deletion
+  /// never needs the `INCLUDE` payload, so a covering index does not widen the
+  /// decode.
+  pub async fn delete_with_old(
+    &self,
+    txn: &mut SqlTxn,
+    handle: &Handle,
+    old_raw_opt: Option<&[u8]>,
+  ) -> Result<bool> {
+    self.check_writable()?;
+    let key = self.row_key(handle);
+    let fetched;
+    let raw = match old_raw_opt {
+      Some(raw) => raw,
+      None => {
+        let Some(loaded) = txn.get(&key).await? else {
+          return Ok(false);
+        };
+        fetched = loaded;
+        &fetched
+      }
+    };
+    // The stored payload already carries the exact old row width, so a delete
+    // never re-encodes the row just to measure it.
+    let old_raw_len = byte_len(raw.len());
+    let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
+    let mut index_byte_delta = 0_i64;
+    if !self.maintain_pos_li.is_empty() {
+      let row = Row::from_field_li(self.decode(raw, &self.delete_projection)?);
+      for &pos in &self.maintain_pos_li {
+        let Some((spec, state)) = self.maintain_spec(pos) else {
+          continue;
+        };
+        if !state.maintains_delete() {
+          continue;
+        }
+        if let Some(entry_key) = spec.key_of(&row, handle)? {
+          index_byte_delta = index_byte_delta.saturating_sub(byte_len(entry_key.len()));
+          mutation_li.push(KvMutation::delete(entry_key));
+        }
+      }
+    }
+    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+    for mutation in &mutation_li {
+      apply_mutation(txn, mutation)?;
+    }
+    txn.delete(&key)?;
+    txn.record_usage(UsageDelta {
+      logical_byte_delta: old_raw_len.saturating_neg(),
+      index_byte_delta,
+      row_write_cnt: 1,
+    });
+    Ok(true)
+  }
+
+  /// Replaces one row and applies the index diff, reporting whether it existed.
+  pub async fn update(
+    &self,
+    txn: &mut SqlTxn,
+    handle: &Handle,
+    value_li: &[(ColId, OwnedDatum)],
+  ) -> Result<bool> {
+    self.update_with_old(txn, handle, value_li, None).await
+  }
+
+  /// Replaces one row using an optional pre-locked old payload, avoiding a stale snapshot read.
+  pub async fn update_with_old(
+    &self,
+    txn: &mut SqlTxn,
+    handle: &Handle,
+    value_li: &[(ColId, OwnedDatum)],
+    old_raw_opt: Option<&[u8]>,
+  ) -> Result<bool> {
+    self.check_writable()?;
+    let key = self.row_key(handle);
+    let fetched;
+    let old_raw = match old_raw_opt {
+      Some(raw) => raw,
+      None => {
+        let Some(loaded) = txn.get(&key).await? else {
+          return Ok(false);
+        };
+        fetched = loaded;
+        &fetched
+      }
+    };
+    let old_raw_len = byte_len(old_raw.len());
+    if self.maintain_pos_li.is_empty() {
+      let new_row = self.build_row(value_li);
+      let new_raw = encode_row(new_row.field_li())?;
+      txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+      txn.put(&key, &new_raw)?;
+      txn.record_usage(UsageDelta {
+        logical_byte_delta: byte_len(new_raw.len()).saturating_sub(old_raw_len),
+        index_byte_delta: 0,
+        row_write_cnt: 1,
+      });
+      return Ok(true);
+    }
+    let old_row = Row::from_field_li(self.decode(old_raw, &self.maintain_projection)?);
+    let new_row = self.build_row(value_li);
+    let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
+    let mut index_byte_delta = 0_i64;
+    for &pos in &self.maintain_pos_li {
+      let Some((spec, state)) = self.maintain_spec(pos) else {
+        continue;
+      };
+      let old_entry = if state.maintains_delete() {
+        spec.entry(&old_row, handle)?
+      } else {
+        None
+      };
+      let new_entry = if state.maintains_write() {
+        spec.entry(&new_row, handle)?
+      } else {
+        None
+      };
+      index_byte_delta = index_byte_delta.saturating_add(
+        entry_len(new_entry.as_ref()).saturating_sub(entry_len(old_entry.as_ref())),
+      );
+      mutation_li.extend(diff_entry_mutation_li(old_entry, new_entry));
+    }
+    let new_raw = encode_row(new_row.field_li())?;
+    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
+    for mutation in &mutation_li {
+      apply_mutation(txn, mutation)?;
+    }
+    txn.put(&key, &new_raw)?;
+    txn.record_usage(UsageDelta {
+      logical_byte_delta: byte_len(new_raw.len()).saturating_sub(old_raw_len),
+      index_byte_delta,
+      row_write_cnt: 1,
+    });
+    Ok(true)
+  }
+
+  /// Builds the reusable backfill specification of one index.
+  ///
+  /// The DDL executor calls this once outside its row loop and uses
+  /// [`Maintainer`] directly, avoiding a per-row clone or `ExprPlan` rebuild.
+  pub fn prepare_backfill(&self, index: &IndexMeta) -> Result<IndexSpec> {
+    let mut spec = self.index_spec(index)?.into_owned();
+    spec.state = index.state;
+    spec.validate()?;
+    Ok(spec)
+  }
+
+  /// Materializes a full row, filling omitted columns from their default.
+  ///
+  /// The value pairs are sorted once on the stack instead of hashing every
+  /// column of every row.
+  fn build_row(&self, value_li: &[(ColId, OwnedDatum)]) -> Row {
+    let mut value_buf: SmallVec<[(u32, &OwnedDatum); ROW_VALUE_INLINE]> = value_li
+      .iter()
+      .map(|(col_id, value)| (col_id.get(), value))
+      .collect();
+    value_buf.sort_unstable_by_key(|(col_id, _)| *col_id);
+    let mut field_li = Vec::with_capacity(self.meta.column_li.len());
+    for column in &self.meta.column_li {
+      if column.dropped {
+        continue;
+      }
+      let id = column.col_id.get();
+      let value = value_buf
+        .binary_search_by_key(&id, |(other_id, _)| *other_id)
+        .ok()
+        .map(|index| value_buf[index].1.clone())
+        .or_else(|| column.default_val.clone())
+        .unwrap_or(OwnedDatum::Null);
+      field_li.push((column.col_id, value));
+    }
+    Row::from_field_li(field_li)
+  }
+}
+
+/// Assertion for one freshly inserted primary row key.
+///
+/// A key the same transaction already deleted is no longer committed state
+/// from the statement's point of view, so it must not carry `NotExist`.
+fn insert_assertion(txn: &SqlTxn, key: &[u8]) -> Option<Assertion> {
+  (!prior_delete(txn, key)).then_some(Assertion::NotExist)
+}
+
+/// Whether the transaction's overlay already deletes `key`.
+fn prior_delete(txn: &SqlTxn, key: &[u8]) -> bool {
+  txn
+    .overlay()
+    .get(key)
+    .and_then(|stack| stack.last())
+    .is_some_and(|entry| entry.value.is_none())
+}
+
+/// Assertion for one freshly built unique index entry.
+///
+/// A demoted entry (non-unique value or `INCLUDE`-tagged non-unique payload)
+/// does not enforce uniqueness, so it must not reject a second `NULL` row.
+fn strict_unique_assertion(spec: &IndexSpec, mutation: &KvMutation) -> Option<Assertion> {
+  if !spec.unique {
+    return None;
+  }
+  let value = mutation.value.as_ref()?;
+  let demoted = if spec.include_col_li.is_empty() {
+    value.as_slice() == NON_UNIQUE_INDEX_VALUE
+  } else {
+    value.first() == Some(&LOCAL_INCLUDE_TAG)
+  };
+  (!demoted).then_some(Assertion::NotExist)
+}
+
+/// Applies one index mutation with an optional prewrite assertion.
+fn apply_mutation_checked(
+  txn: &mut SqlTxn,
+  mutation: &KvMutation,
+  assertion: Option<Assertion>,
+) -> Result<()> {
+  match (&mutation.value, assertion) {
+    (Some(value), Some(assertion)) => txn.put_with_assertion(&mutation.key, value, assertion),
+    (Some(value), None) => txn.put(&mutation.key, value),
+    (None, _) => txn.delete(&mutation.key),
+  }
+}
+
+/// Applies one index mutation to the transaction overlay.
+fn apply_mutation(txn: &mut SqlTxn, mutation: &KvMutation) -> Result<()> {
+  match &mutation.value {
+    Some(value) => txn.put(&mutation.key, value),
+    None => txn.delete(&mutation.key),
+  }
+}
+
+/// Signed encoded-byte change of one index mutation.
+fn mutation_byte_delta(mutation: &KvMutation) -> i64 {
+  let key_len = byte_len(mutation.key.len());
+  match &mutation.value {
+    Some(value) => key_len.saturating_add(byte_len(value.len())),
+    None => key_len.saturating_neg(),
+  }
+}
+
+/// Encoded key and value bytes of one optional index entry.
+fn entry_len(entry: Option<&IndexEntry>) -> i64 {
+  entry.map_or(0, |entry| {
+    byte_len(entry.key.len()).saturating_add(byte_len(entry.value.len()))
+  })
+}

@@ -1,0 +1,334 @@
+//! Isolation, lock-strength, savepoint, retry and assertion semantics.
+
+use anydb_base::{
+  ColId, DatabaseId, IndexId, LockStrength, LockWait, OwnedDatum, RoleId, SchemaId, ScopeId,
+  SqlType, TableId, TenantId, TierPolicy, strinc,
+};
+use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
+use anydb_index::Handle;
+use anydb_kv::MockCluster;
+use anydb_kv_proto::kvrpcpb::Op;
+use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, row_prefix};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Error>;
+type TxnResult = Result<SqlTxn, Error>;
+
+const PHYS_TABLE_ID: i64 = 1024;
+
+fn table_meta(scope: Option<u64>) -> TableMeta {
+  TableMeta {
+    tenant_id: TenantId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
+    name: "t".into(),
+    pg_oid: FIRST_USER_OID,
+    phys_table_id: PHYS_TABLE_ID,
+    scope_id: scope.map(ScopeId::new),
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    column_li: vec![
+      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(2), "name", SqlType::Text),
+    ],
+    constraint_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+fn unique_meta() -> TableMeta {
+  let mut meta = table_meta(None);
+  let mut index = IndexMeta::new(
+    IndexId::new(7),
+    "uq_name",
+    FIRST_USER_OID + 20,
+    vec![ColId::new(2)],
+  );
+  index.unique = true;
+  meta.index_li.push(index);
+  meta
+}
+
+fn row(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(id)),
+    (ColId::new(2), OwnedDatum::Text(name.into())),
+  ]
+}
+
+fn null_row(id: i64) -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(id)),
+    (ColId::new(2), OwnedDatum::Null),
+  ]
+}
+
+async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> TxnResult {
+  let codec = cluster.codec("anydb")?;
+  SqlTxn::begin_mock(cluster.clone(), codec, cfg).await
+}
+
+fn serial_cfg() -> SqlTxnCfg {
+  SqlTxnCfg::new()
+    .optimistic()
+    .with_isolation(IsolationLevel::Serializable)
+}
+
+#[test]
+fn pessimistic_serializable_rejects_write_skew() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cfg = SqlTxnCfg::new()
+      .pessimistic()
+      .with_isolation(IsolationLevel::Serializable);
+    let mut left = begin(&cluster, cfg.clone()).await?;
+    let mut right = begin(&cluster, cfg).await?;
+    for key in [b"row-1".as_slice(), b"row-2"] {
+      left.get(key).await?;
+      right.get(key).await?;
+    }
+    left.put(b"row-2", b"left")?;
+    right.put(b"row-1", b"right")?;
+    left.commit().await?;
+    let err = right
+      .commit()
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected write skew"))?;
+    assert_eq!(err.sqlstate(), "40001");
+    assert!(matches!(err, Error::Serialization(_)));
+    Ok(())
+  })
+}
+
+#[test]
+fn savepoint_restores_outer_shared_lock_after_exclusive_upgrade() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
+    txn
+      .lock_key_li(
+        &[b"shared-key".to_vec()],
+        LockStrength::Share,
+        LockWait::Block,
+      )
+      .await?;
+    let start_ts = txn.start_ts();
+    assert_eq!(
+      cluster.txn_lock_li(start_ts)[0].lock_type,
+      Op::SharedLock as i32
+    );
+
+    txn.savepoint("upgrade")?;
+    txn
+      .lock_key_li(
+        &[b"shared-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    assert_eq!(
+      cluster.txn_lock_li(start_ts)[0].lock_type,
+      Op::PessimisticLock as i32
+    );
+
+    let report = txn.rollback_to_savepoint("upgrade").await?;
+    assert_eq!(report.released_lock_n, 1);
+    assert_eq!(txn.first_locked_depth(b"shared-key"), Some(0));
+    let lock_li = cluster.txn_lock_li(start_ts);
+    assert_eq!(lock_li.len(), 1);
+    assert_eq!(lock_li[0].lock_type, Op::SharedLock as i32);
+
+    // The restored shared lock is the primary; committing it must emit
+    // `Op::SharedLock`, never `Op::Lock`.
+    txn.put(b"payload", b"v")?;
+    txn.commit().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn savepoint_rollback_releases_each_key_once() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
+    txn
+      .lock_key_li(
+        &[b"outer-a".to_vec(), b"outer-b".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    txn.savepoint("s")?;
+    for _ in 0..3 {
+      txn
+        .lock_key_li(
+          &[b"inner-a".to_vec(), b"inner-b".to_vec()],
+          LockStrength::Update,
+          LockWait::Block,
+        )
+        .await?;
+    }
+    let report = txn.rollback_to_savepoint("s").await?;
+    assert_eq!(report.released_lock_n, 2);
+    assert_eq!(txn.first_locked_depth(b"outer-a"), Some(0));
+    assert_eq!(txn.first_locked_depth(b"outer-b"), Some(0));
+    assert_eq!(txn.first_locked_depth(b"inner-a"), None);
+    assert_eq!(
+      cluster.lock_owner(&codec.pack_key(b"outer-a")),
+      Some(txn.start_ts())
+    );
+    assert_eq!(cluster.lock_owner(&codec.pack_key(b"inner-a")), None);
+    txn.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn read_committed_refreshes_after_repeated_commits() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    assert!(SqlTxnCfg::new().enable_rc_check_ts);
+    let cfg = SqlTxnCfg::new()
+      .with_isolation(IsolationLevel::ReadCommitted)
+      .with_rc_check_ts(true);
+    let mut reader = begin(&cluster, cfg).await?;
+    for round in 0..3_u8 {
+      let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+      writer.put(b"hot", &[round])?;
+      writer.commit().await?;
+      // Every new statement refreshes its snapshot to the latest commit.
+      let value = reader.get(b"hot").await?;
+      assert_eq!(value, Some(vec![round]));
+    }
+    reader.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn read_committed_scan_pages_share_one_statement_snapshot() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+    for index in 0..2_100_u32 {
+      writer.put(format!("p{index:04}").as_bytes(), b"old")?;
+    }
+    writer.commit().await?;
+
+    let cfg = SqlTxnCfg::new()
+      .with_isolation(IsolationLevel::ReadCommitted)
+      .with_rc_check_ts(true);
+    let mut reader = begin(&cluster, cfg).await?;
+    reader.begin_stmt_snapshot().await?;
+    let first = reader.scan(b"p", b"q", 3_000).await?;
+    assert_eq!(first.len(), 2_100);
+
+    // A commit inside the same statement must not tear the second page sweep.
+    let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+    writer.put(b"p9999", b"late")?;
+    writer.commit().await?;
+    let pinned = reader.scan(b"p", b"q", 3_000).await?;
+    assert_eq!(pinned.len(), 2_100);
+    assert!(pinned.iter().all(|(key, _)| key.as_slice() != b"p9999"));
+
+    reader.end_stmt_snapshot();
+    let refreshed = reader.scan(b"p", b"q", 3_000).await?;
+    assert_eq!(refreshed.len(), 2_101);
+    reader.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn insert_asserts_not_exist_on_row_and_unique_index() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(unique_meta(), ColId::new(1))?;
+
+    let mut first = begin(&cluster, SqlTxnCfg::new()).await?;
+    store.insert(&mut first, &Handle::Int(1), &row(1, "u"))?;
+    first.commit().await?;
+
+    // A second row with the same unique value must be rejected.
+    let mut duplicate_index = begin(&cluster, SqlTxnCfg::new()).await?;
+    store.insert(&mut duplicate_index, &Handle::Int(2), &row(2, "u"))?;
+    let err = duplicate_index
+      .commit()
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected unique conflict"))?;
+    assert_eq!(err.sqlstate(), "40001");
+    duplicate_index.rollback().await?;
+
+    // The primary row key itself is protected as well.
+    let mut duplicate_row = begin(&cluster, SqlTxnCfg::new()).await?;
+    store.insert(&mut duplicate_row, &Handle::Int(1), &row(1, "other"))?;
+    let err = duplicate_row
+      .commit()
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected row conflict"))?;
+    assert_eq!(err.sqlstate(), "40001");
+    duplicate_row.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn null_unique_index_entries_stay_non_conflicting() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(unique_meta(), ColId::new(1))?;
+    for id in [3_i64, 4] {
+      let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+      store.insert(&mut txn, &Handle::Int(id), &null_row(id))?;
+      txn.commit().await?;
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn direct_serializable_scan_tracks_the_table_epoch() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let begin_key = row_prefix(PHYS_TABLE_ID, None);
+    let end_key = strinc(&begin_key).ok_or(Error::Unsupported("missing upper bound"))?;
+    let mut reader = begin(&cluster, serial_cfg()).await?;
+    // A direct `SqlTxn::scan` has no `TableStore` handle, but the range prefix
+    // still identifies the table, so the epoch is tracked automatically.
+    let empty = reader.scan(&begin_key, &end_key, 100).await?;
+    assert!(empty.is_empty());
+
+    let mut writer = begin(&cluster, serial_cfg()).await?;
+    store.insert(&mut writer, &Handle::Int(1), &row(1, "alpha"))?;
+    writer.commit().await?;
+
+    let err = reader
+      .commit()
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected predicate conflict"))?;
+    assert_eq!(err.sqlstate(), "40001");
+    Ok(())
+  })
+}

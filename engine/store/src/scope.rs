@@ -8,6 +8,7 @@
 use anydb_base::{KeyRange, ScopeId};
 use anydb_catalog::SYS_SSI_EPOCH;
 use anydb_tuple::{
+  ID_LEN, INDEX_PREFIX_SEP, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, UINT_TAG, decode_i64,
   encode_i64, encode_scope_datum, push_index_prefix, push_record_prefix, scope_index_range,
   scope_range,
 };
@@ -53,6 +54,39 @@ pub fn ssi_epoch_key(phys_table_id: i64, scope_id: Option<ScopeId>) -> Vec<u8> {
     out.extend_from_slice(&encode_scope_datum(scope.get()));
   }
   out
+}
+
+/// Recovers the physical table and Mode A scope a logical key belongs to.
+///
+/// The router uses this to fence a directly invoked range scan under
+/// `SERIALIZABLE`: the key prefix already carries the table and scope, so the
+/// epoch can be tracked without a `TableStore` handle. A key outside the table
+/// key space yields `None`.
+pub(crate) fn table_scope_of(key: &[u8]) -> Option<(i64, Option<ScopeId>)> {
+  if key.len() < PREFIX_LEN || key.first() != Some(&TABLE_PREFIX) {
+    return None;
+  }
+  let table_id = decode_i64(key.get(1..)?).ok()?;
+  let sep = key.get(PREFIX_LEN - 2..PREFIX_LEN)?;
+  let scope_offset = if sep == RECORD_PREFIX_SEP.as_slice() {
+    PREFIX_LEN
+  } else if sep == INDEX_PREFIX_SEP.as_slice() {
+    PREFIX_LEN + ID_LEN
+  } else {
+    return None;
+  };
+  Some((table_id, scope_at(key, scope_offset)))
+}
+
+/// Decodes the optional scope datum at `offset`.
+fn scope_at(key: &[u8], offset: usize) -> Option<ScopeId> {
+  if key.get(offset).copied() != Some(UINT_TAG) {
+    return None;
+  }
+  let raw = key.get(offset.saturating_add(1)..offset.saturating_add(1 + ID_LEN))?;
+  let mut buf = [0_u8; ID_LEN];
+  buf.copy_from_slice(raw);
+  Some(ScopeId::new(u64::from_be_bytes(buf)))
 }
 
 /// Decodes an epoch row value, treating a missing row as generation zero.
