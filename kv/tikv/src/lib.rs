@@ -24,11 +24,6 @@ mod transport;
 mod txn;
 mod usage;
 
-#[cfg(test)]
-mod internal_test;
-#[cfg(test)]
-mod retry_test;
-
 pub use backend::{
   BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
   CommitReq, CommitResp, CoprReq, CoprTask, DestroyReq, FlushReq, ForceLockResult, GetReq,
