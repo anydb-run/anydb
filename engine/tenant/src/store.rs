@@ -7,8 +7,8 @@
 //! stateless compute nodes cannot both commit the same routing name: TiKV
 //! rejects the second write with a transaction conflict.
 
-use anydb_base::{EngineKind, RoleId, TenantId, Tso};
-use ihash::{HashSet, HashSetExt};
+use anydb_base::{EngineKind, RoleId, TenantId};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
@@ -19,12 +19,15 @@ use crate::{
     tenant_role_name_key,
   },
   model::{
-    AclRecord, EngineAllocation, PlatformRoleBinding, TenantMeta, TenantRole, TenantSnapshot,
+    AclRecord, EngineAllocation, PlatformRoleBinding, TenantMetaRow, TenantRole, TenantSnapshot,
   },
 };
 
 /// One persisted `<prefix>_sys` row as `(key, value)`.
 pub type TenantRow = (Vec<u8>, Vec<u8>);
+
+/// Borrowed identity of one role-name index row.
+type RoleNameRow<'a> = (TenantId, EngineKind, RoleId, &'a str);
 
 /// Encoded tenant id of a name index row.
 fn id_value(raw: u64) -> Vec<u8> {
@@ -40,9 +43,9 @@ fn decode_id(value: &[u8]) -> Result<u64> {
 impl TenantSnapshot {
   /// Encodes every persisted row of this snapshot.
   ///
-  /// Every child row must belong to [`TenantMeta::tenant_id`] and every key
-  /// must be unique; a duplicated allocation, role, ACL or binding is rejected
-  /// instead of silently overwriting another row.
+  /// Every child row must belong to [`crate::TenantMeta::tenant_id`] and every
+  /// key must be unique; a duplicated allocation, role, ACL or binding is
+  /// rejected instead of silently overwriting another row.
   pub fn encode_row_li(&self) -> Result<Vec<TenantRow>> {
     let tenant_id = self.meta.tenant_id;
     let cap = 2
@@ -52,10 +55,11 @@ impl TenantSnapshot {
       + self.binding_li.len();
     let mut row_li = Vec::with_capacity(cap);
     let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(cap);
-    row_li.push((
-      tenant_key(tenant_id),
-      encode_meta_row(&self.meta, self.commit_ts)?,
-    ));
+    let meta_row = TenantMetaRow {
+      meta: self.meta.clone(),
+      commit_ts: self.commit_ts,
+    };
+    row_li.push((tenant_key(tenant_id), meta_row.encode()?));
     row_li.push((
       tenant_name_key(self.meta.name.as_str()),
       id_value(tenant_id.get()),
@@ -112,31 +116,33 @@ impl TenantSnapshot {
 
   /// Decodes a snapshot from its persisted `(key, value)` rows.
   ///
-  /// Every key is parsed exactly once and checked against its value in the same
-  /// pass. A foreign tenant, a mismatched key/value pair, a duplicate primary
-  /// row or a duplicate child key returns [`Error::CorruptKey`].
+  /// Key de-duplication borrows the caller's slices, and role-name rows are
+  /// collected as borrowed strings, so the pass allocates nothing per row. The
+  /// role index and the `Vec<bool>` pairing validate both directions in O(N):
+  /// every name index row must hit exactly one primary role, and every primary
+  /// role must own exactly one name index row.
   pub fn decode_row_li(row_li: &[TenantRow]) -> Result<Self> {
     let mut snapshot = Self::default();
     let mut tenant_id: Option<TenantId> = None;
     let mut tenant_row_seen = false;
-    let mut tenant_name: Option<(String, TenantId)> = None;
-    let mut role_name_li: Vec<(TenantId, EngineKind, RoleId, String)> = Vec::new();
-    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(row_li.len());
+    let mut tenant_name: Option<(&str, TenantId)> = None;
+    let mut role_name_li: Vec<RoleNameRow<'_>> = Vec::new();
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(row_li.len());
     for (key, value) in row_li {
-      if !seen.insert(key.clone()) {
+      if !seen.insert(key.as_slice()) {
         return Err(Error::CorruptKey);
       }
       match row_kind(key).ok_or(Error::CorruptKey)? {
         TenantRowKind::Tenant => {
           let key_tenant = parse_tenant_key(key).ok_or(Error::CorruptKey)?;
-          let (meta, commit_ts) = decode_meta_row(value)?;
-          if meta.tenant_id != key_tenant || tenant_row_seen {
+          let row = TenantMetaRow::decode(value)?;
+          if row.meta.tenant_id != key_tenant || tenant_row_seen {
             return Err(Error::CorruptKey);
           }
           tenant_row_seen = true;
-          record_tenant(&mut tenant_id, meta.tenant_id)?;
-          snapshot.meta = meta;
-          snapshot.commit_ts = commit_ts;
+          record_tenant(&mut tenant_id, row.meta.tenant_id)?;
+          snapshot.meta = row.meta;
+          snapshot.commit_ts = row.commit_ts;
         }
         TenantRowKind::TenantName => {
           let name = parse_tenant_name_key(key).ok_or(Error::CorruptKey)?;
@@ -144,7 +150,7 @@ impl TenantSnapshot {
           if tenant_name.is_some() {
             return Err(Error::CorruptKey);
           }
-          tenant_name = Some((name.to_owned(), owner));
+          tenant_name = Some((name, owner));
         }
         TenantRowKind::Allocation => {
           let (key_tenant, engine) = parse_alloc_key(key).ok_or(Error::CorruptKey)?;
@@ -166,7 +172,6 @@ impl TenantSnapshot {
         }
         TenantRowKind::RoleName => {
           let (key_tenant, engine, name) = parse_role_name_key(key).ok_or(Error::CorruptKey)?;
-          let name = name.to_owned();
           let role_id = RoleId::new(decode_id(value)?);
           record_tenant(&mut tenant_id, key_tenant)?;
           role_name_li.push((key_tenant, engine, role_id, name));
@@ -204,17 +209,48 @@ impl TenantSnapshot {
       Some((name, owner)) if owner == tenant_id && name == snapshot.meta.name.as_str() => {}
       _ => return Err(Error::CorruptKey),
     }
-    for (name_tenant, engine, role_id, name) in role_name_li {
-      if name_tenant != tenant_id
-        || !snapshot.role_li.iter().any(|role| {
-          role.engine == engine && role.role_id == role_id && role.name.as_str() == name
-        })
-      {
-        return Err(Error::CorruptKey);
-      }
-    }
+    check_role_name_li(&snapshot, tenant_id, &role_name_li)?;
     Ok(snapshot)
   }
+}
+
+/// Validates the role-name index rows against the primary roles in O(N).
+fn check_role_name_li(
+  snapshot: &TenantSnapshot,
+  tenant_id: TenantId,
+  role_name_li: &[RoleNameRow<'_>],
+) -> Result<()> {
+  let mut role_slot: HashMap<(EngineKind, RoleId), usize> =
+    HashMap::with_capacity(snapshot.role_li.len());
+  for (idx, role) in snapshot.role_li.iter().enumerate() {
+    if role_slot.insert((role.engine, role.role_id), idx).is_some() {
+      return Err(Error::CorruptKey);
+    }
+  }
+  let mut matched = vec![false; snapshot.role_li.len()];
+  for (name_tenant, engine, role_id, name) in role_name_li {
+    if *name_tenant != tenant_id {
+      return Err(Error::CorruptKey);
+    }
+    let idx = *role_slot
+      .get(&(*engine, *role_id))
+      .ok_or(Error::CorruptKey)?;
+    let Some(slot) = matched.get_mut(idx) else {
+      return Err(Error::CorruptKey);
+    };
+    if *slot {
+      return Err(Error::CorruptKey);
+    }
+    let role = snapshot.role_li.get(idx).ok_or(Error::CorruptKey)?;
+    if role.name.as_str() != *name {
+      return Err(Error::CorruptKey);
+    }
+    *slot = true;
+  }
+  if matched.iter().any(|done| !done) {
+    return Err(Error::CorruptKey);
+  }
+  Ok(())
 }
 
 /// Rejects a child row of another tenant.
@@ -238,24 +274,6 @@ fn push_unique(
   }
   row_li.push((key, value));
   Ok(())
-}
-
-/// Appends the `<prefix>_sys` commit timestamp to one tenant metadata row.
-fn encode_meta_row(meta: &TenantMeta, commit_ts: Tso) -> Result<Vec<u8>> {
-  let mut value = meta.encode()?;
-  value.extend_from_slice(&commit_ts.get().to_be_bytes());
-  Ok(value)
-}
-
-/// Splits one tenant metadata row into its policy and commit timestamp.
-fn decode_meta_row(value: &[u8]) -> Result<(TenantMeta, Tso)> {
-  let split = value.len().checked_sub(8).ok_or(Error::CorruptKey)?;
-  let (meta_raw, ts_raw) = value.split_at(split);
-  let ts_raw: [u8; 8] = ts_raw.try_into().map_err(|_| Error::CorruptKey)?;
-  Ok((
-    TenantMeta::decode(meta_raw)?,
-    Tso::new(u64::from_be_bytes(ts_raw)),
-  ))
 }
 
 /// Records the first tenant id and rejects a later different one.

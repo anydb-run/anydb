@@ -2,13 +2,13 @@
 
 use core::result;
 
-use anydb_base::{EngineKind, Error as BaseError, TenantId};
+use anydb_base::{EngineKind, Error as BaseError, TenantId, TimeoutKind};
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
 pub type Result<T> = result::Result<T, Error>;
 
-/// Failure raised by tenant metadata, caching or authentication.
+/// Failure raised by tenant metadata, caching, leases or authentication.
 #[derive(Debug, Error)]
 pub enum Error {
   /// A cache capacity is zero or cannot hold the requested entry count.
@@ -60,7 +60,7 @@ pub enum Error {
   #[error("invalid numeric database index")]
   InvalidDatabaseId,
 
-  /// The tenant, engine or role connection cap is exhausted.
+  /// The tenant, engine, database or role connection cap is exhausted.
   #[error("connection limit exceeded for tenant {tenant_id}")]
   ConnLimitExceeded {
     /// Tenant whose cap was reached.
@@ -74,9 +74,87 @@ pub enum Error {
   /// A release arrived without a matching acquisition.
   #[error("connection lease counter underflow")]
   LeaseUnderflow,
+
+  /// The durable lease row is owned by another process incarnation.
+  #[error("connection lease owner mismatch")]
+  LeaseLost,
+
+  /// A lease was requested without a positive time-to-live.
+  #[error("connection lease ttl must be positive")]
+  InvalidLeaseTtl,
+
+  /// A bounded statement, transaction or lock deadline expired.
+  #[error("{0}")]
+  Timeout(TimeoutKind),
+
+  /// The caller aborted the operation cooperatively.
+  #[error("operation canceled")]
+  Canceled,
+
+  /// A conditional update lost every retry to a concurrent writer.
+  #[error("conditional update conflict after {attempt} attempts")]
+  Conflict {
+    /// Number of attempts that lost the optimistic CAS.
+    attempt: u32,
+  },
+
+  /// The shared TiKV transaction kernel failed.
+  #[error(transparent)]
+  Kv(#[from] anydb_kv::KvError),
 }
 
 impl Error {
+  /// ISO SQLSTATE code exposed by the server layer.
+  pub const fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::ConnLimitExceeded { .. } => "53300",
+      Self::UnknownTenant
+      | Self::EngineDisabled { .. }
+      | Self::TlsRequired { .. }
+      | Self::RoleNotAuthorized => "28000",
+      Self::Timeout(kind) => kind.sqlstate(),
+      Self::Canceled => "57014",
+      Self::Conflict { .. } | Self::TenantNotResident | Self::LeaseUnderflow | Self::LeaseLost => {
+        "40001"
+      }
+      Self::Kv(err) => err.sqlstate(),
+      Self::Capacity { .. } => "54000",
+      Self::CorruptValue | Self::CorruptKey => "22000",
+      Self::InvalidDatabaseId | Self::InvalidLeaseTtl => "22023",
+    }
+  }
+
+  /// Whether replaying the same operation may make progress.
+  pub fn is_retryable(&self) -> bool {
+    match self {
+      Self::Conflict { .. } | Self::TenantNotResident => true,
+      Self::Kv(err) => err.is_retryable(),
+      Self::Timeout(_)
+      | Self::Canceled
+      | Self::Capacity { .. }
+      | Self::CorruptValue
+      | Self::CorruptKey
+      | Self::UnknownTenant
+      | Self::EngineDisabled { .. }
+      | Self::TlsRequired { .. }
+      | Self::RoleNotAuthorized
+      | Self::InvalidDatabaseId
+      | Self::ConnLimitExceeded { .. }
+      | Self::LeaseUnderflow
+      | Self::LeaseLost
+      | Self::InvalidLeaseTtl => false,
+    }
+  }
+
+  /// Timeout kind carried by this failure, if any.
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Timeout(kind) => Some(*kind),
+      Self::Kv(err) => err.timeout_kind(),
+      _ => None,
+    }
+  }
+
   /// Maps this failure onto the protocol-neutral [`BaseError`].
   ///
   /// Authentication failures intentionally collapse to [`BaseError::Auth`] so
@@ -84,18 +162,23 @@ impl Error {
   /// and a bad role name. A local cache miss stays a protocol error so the
   /// async authentication seam can reload from `<prefix>_sys` instead of
   /// rejecting the client.
-  pub fn to_base(&self) -> BaseError {
+  pub fn to_base(self) -> BaseError {
     match self {
       Self::Capacity { .. } => BaseError::LimitExceeded("tenant cache capacity"),
       Self::CorruptValue | Self::CorruptKey => BaseError::Codec("malformed tenant metadata"),
       Self::TenantNotResident => BaseError::Protocol("tenant snapshot is not resident"),
       Self::InvalidDatabaseId => BaseError::Protocol("invalid numeric database index"),
+      Self::InvalidLeaseTtl => BaseError::InvalidParameter("connection lease ttl"),
       Self::UnknownTenant
       | Self::EngineDisabled { .. }
       | Self::TlsRequired { .. }
       | Self::RoleNotAuthorized => BaseError::Auth,
       Self::ConnLimitExceeded { .. } => BaseError::LimitExceeded("tenant connection limit"),
-      Self::LeaseUnderflow => BaseError::Protocol("connection lease counter underflow"),
+      Self::LeaseUnderflow | Self::LeaseLost => BaseError::Protocol("connection lease lost"),
+      Self::Timeout(kind) => BaseError::Timeout(kind),
+      Self::Canceled => BaseError::Canceled,
+      Self::Conflict { .. } => BaseError::Conflict,
+      Self::Kv(err) => BaseError::from(err),
     }
   }
 }

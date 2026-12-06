@@ -1,15 +1,18 @@
 //! Reserved `<prefix>_sys` tenant tables and byte-comparable key layout.
 //!
-//! Every row follows `b't' || encode_i64(sys_table_id) || b"_r"` and leads with
-//! a one-byte row tag. Tenant and role names have globally unique index rows so
-//! two stateless compute nodes can never commit the same name: TiKV rejects the
-//! conflicting index write. The reserved range starts above the catalog tables
-//! and stays inside the `[1, 64)` metadata window.
+//! Every tenant row follows `b't' || encode_i64(sys_table_id) || b"_r"` and
+//! leads with a one-byte row tag. Tenant and role names have globally unique
+//! index rows so two stateless compute nodes can never commit the same name:
+//! TiKV rejects the conflicting index write. The control-plane tables stay
+//! inside the `[1, 64)` metadata window. Durable connection-quota leases use a
+//! separate table above [`META_STREAM_END`] because a hot lease rewrite must
+//! never invalidate the cached tenant snapshot.
 
 use core::str;
 
-use anydb_base::{EngineKind, KeyBound, KeyRange, RoleId, TenantId, Tso};
-use anydb_tuple::{ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, decode_i64, encode_i64};
+use anydb_base::{DatabaseId, EngineKind, KeyBound, KeyRange, NodeId, RoleId, TenantId, Tso};
+use anydb_catalog::{META_STREAM_END, table_boundary, table_id_of, table_prefix_with};
+use anydb_tuple::{ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP};
 
 use crate::cache::TenantInvalidation;
 
@@ -25,11 +28,14 @@ pub const SYS_TENANT_ACL: i64 = 19;
 pub const SYS_TENANT_BINDING: i64 = 20;
 /// Durable per-node connection-quota slices in `<prefix>_sys`.
 ///
-/// This table sits outside [`tenant_stream_range`] on purpose: a quota slice
-/// update must not invalidate the cached tenant snapshot.
-pub const SYS_CONN_LEASE: i64 = 21;
+/// Slot `71` sits above the CDC metadata window, so a quota slice rewrite never
+/// reaches [`tenant_stream_range`] or `anydb_catalog::meta_stream_range`.
+pub const SYS_CONN_LEASE: i64 = 71;
 /// Exclusive end of the tenant control-plane table range.
 pub const TENANT_TABLE_END: i64 = 21;
+
+const _: () = assert!(TENANT_TABLE_END <= META_STREAM_END);
+const _: () = assert!(SYS_CONN_LEASE >= META_STREAM_END);
 
 /// Handle tag of one primary tenant row.
 const TENANT_MAIN_TAG: u8 = b'r';
@@ -40,26 +46,204 @@ const ROLE_MAIN_TAG: u8 = b'r';
 /// Handle tag of the unique engine-local role-name index row.
 const ROLE_NAME_TAG: u8 = b'n';
 
-/// Builds `b't' || encode_i64(table_id) || b"_r"` with exact tail capacity.
+/// Handle tag of a connection-quota fence row.
+const LEASE_FENCE_TAG: u8 = b'f';
+/// Handle tag of a connection-quota node-slice row.
+const LEASE_SLICE_TAG: u8 = b's';
+/// Scope tag of a tenant-wide quota.
+const LEASE_SCOPE_TENANT: u8 = b't';
+/// Scope tag of an engine-wide quota.
+const LEASE_SCOPE_ENGINE: u8 = b'e';
+/// Scope tag of a database-wide quota.
+const LEASE_SCOPE_DATABASE: u8 = b'd';
+/// Scope tag of a role-wide quota.
+const LEASE_SCOPE_ROLE: u8 = b'r';
+
+/// One of the four connection-quota dimensions.
+///
+/// Every layer owns its own slice keyspace, so a node that only holds an engine
+/// slice cannot accidentally satisfy a tenant, database or role layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnLeaseScope {
+  /// Connections counted across every engine of one tenant.
+  Tenant {
+    /// Tenant owning the quota.
+    tenant_id: TenantId,
+  },
+  /// Connections counted for one engine of one tenant.
+  Engine {
+    /// Tenant owning the quota.
+    tenant_id: TenantId,
+    /// Protocol engine whose connections are counted.
+    engine: EngineKind,
+  },
+  /// Connections counted for one database of one engine.
+  Database {
+    /// Tenant owning the quota.
+    tenant_id: TenantId,
+    /// Protocol engine whose connections are counted.
+    engine: EngineKind,
+    /// Logical database identifier.
+    db_id: DatabaseId,
+  },
+  /// Connections counted for one role of one engine.
+  Role {
+    /// Tenant owning the quota.
+    tenant_id: TenantId,
+    /// Protocol engine whose connections are counted.
+    engine: EngineKind,
+    /// Engine-local role identifier.
+    role_id: RoleId,
+  },
+}
+
+impl ConnLeaseScope {
+  /// Tenant owning this quota scope.
+  #[inline]
+  pub const fn tenant_id(self) -> TenantId {
+    match self {
+      Self::Tenant { tenant_id }
+      | Self::Engine { tenant_id, .. }
+      | Self::Database { tenant_id, .. }
+      | Self::Role { tenant_id, .. } => tenant_id,
+    }
+  }
+
+  /// Scope discriminator byte.
+  #[inline]
+  const fn tag(self) -> u8 {
+    match self {
+      Self::Tenant { .. } => LEASE_SCOPE_TENANT,
+      Self::Engine { .. } => LEASE_SCOPE_ENGINE,
+      Self::Database { .. } => LEASE_SCOPE_DATABASE,
+      Self::Role { .. } => LEASE_SCOPE_ROLE,
+    }
+  }
+
+  /// Byte length of the scope body after the tenant id and scope tag.
+  #[inline]
+  const fn body_len(self) -> usize {
+    match self {
+      Self::Tenant { .. } => 0,
+      Self::Engine { .. } => 1,
+      Self::Database { .. } | Self::Role { .. } => 1 + ID_LEN,
+    }
+  }
+
+  /// Appends the scope body after the tenant id and scope tag.
+  #[inline]
+  fn push_body(self, out: &mut Vec<u8>) {
+    match self {
+      Self::Tenant { .. } => {}
+      Self::Engine { engine, .. } => out.push(engine as u8),
+      Self::Database { engine, db_id, .. } => {
+        out.push(engine as u8);
+        out.extend_from_slice(&db_id.get().to_be_bytes());
+      }
+      Self::Role {
+        engine, role_id, ..
+      } => {
+        out.push(engine as u8);
+        out.extend_from_slice(&role_id.get().to_be_bytes());
+      }
+    }
+  }
+}
+
+/// Kind of one parsed connection-quota row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnLeaseRow {
+  /// Fence row carrying the monotonic scope generation.
+  Fence,
+  /// Slice row owned by one compute node.
+  Slice(NodeId),
+}
+
+/// Builds the shared lease prefix with room for `tail` trailer bytes.
 #[inline]
-fn table_prefix_with(table_id: i64, tail_len: usize) -> Vec<u8> {
-  let mut out = Vec::with_capacity(PREFIX_LEN + tail_len);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(table_id));
-  out.extend_from_slice(&RECORD_PREFIX_SEP);
+fn lease_prefix_with(scope: ConnLeaseScope, tail: usize) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_CONN_LEASE, ID_LEN + 1 + scope.body_len() + tail);
+  out.extend_from_slice(&scope.tenant_id().get().to_be_bytes());
+  out.push(scope.tag());
+  scope.push_body(&mut out);
   out
 }
 
-/// Builds the exclusive upper bound `b't' || encode_i64(table_id)`.
-///
-/// The nine-byte form sorts below every record (`_r`) and index (`_i`) key of
-/// `table_id`, so a half-open range ending here excludes the whole table.
-#[inline]
-fn table_upper_bound(table_id: i64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + ID_LEN);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(table_id));
+/// Key of one node connection-quota slice.
+pub fn conn_lease_key(scope: ConnLeaseScope, node_id: NodeId) -> Vec<u8> {
+  let mut out = lease_prefix_with(scope, 1 + ID_LEN);
+  out.push(LEASE_SLICE_TAG);
+  out.extend_from_slice(&node_id.get().to_be_bytes());
   out
+}
+
+/// Key of the fence row shared by every node slice of one scope.
+pub fn conn_lease_fence_key(scope: ConnLeaseScope) -> Vec<u8> {
+  let mut out = lease_prefix_with(scope, 1);
+  out.push(LEASE_FENCE_TAG);
+  out
+}
+
+/// Prefix covering every row of one quota scope.
+pub fn conn_lease_scope_prefix(scope: ConnLeaseScope) -> Vec<u8> {
+  lease_prefix_with(scope, 0)
+}
+
+/// Prefix covering every quota scope of one tenant.
+pub fn conn_lease_tenant_prefix(tenant_id: TenantId) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_CONN_LEASE, ID_LEN);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out
+}
+
+/// Parses one connection-quota key into its scope and row kind.
+pub fn parse_conn_lease_key(key: &[u8]) -> Option<(ConnLeaseScope, ConnLeaseRow)> {
+  if record_table_id_of(key)? != SYS_CONN_LEASE {
+    return None;
+  }
+  let tenant_id = fixed_tenant_id(key, PREFIX_LEN)?;
+  let scope_tag = *key.get(PREFIX_LEN + ID_LEN)?;
+  let body = PREFIX_LEN + ID_LEN + 1;
+  let (scope, row_offset) = match scope_tag {
+    LEASE_SCOPE_TENANT => (ConnLeaseScope::Tenant { tenant_id }, body),
+    LEASE_SCOPE_ENGINE => {
+      let engine = EngineKind::from_tag(*key.get(body)?)?;
+      (ConnLeaseScope::Engine { tenant_id, engine }, body + 1)
+    }
+    LEASE_SCOPE_DATABASE => {
+      let engine = EngineKind::from_tag(*key.get(body)?)?;
+      let db_id = DatabaseId::new(read_u64(key, body + 1)?);
+      (
+        ConnLeaseScope::Database {
+          tenant_id,
+          engine,
+          db_id,
+        },
+        body + 1 + ID_LEN,
+      )
+    }
+    LEASE_SCOPE_ROLE => {
+      let engine = EngineKind::from_tag(*key.get(body)?)?;
+      let role_id = RoleId::new(read_u64(key, body + 1)?);
+      (
+        ConnLeaseScope::Role {
+          tenant_id,
+          engine,
+          role_id,
+        },
+        body + 1 + ID_LEN,
+      )
+    }
+    _ => return None,
+  };
+  match *key.get(row_offset)? {
+    LEASE_FENCE_TAG if key.len() == row_offset + 1 => Some((scope, ConnLeaseRow::Fence)),
+    LEASE_SLICE_TAG if key.len() == row_offset + 1 + ID_LEN => {
+      let node_id = NodeId::new(read_u64(key, row_offset + 1)?)?;
+      Some((scope, ConnLeaseRow::Slice(node_id)))
+    }
+    _ => None,
+  }
 }
 
 /// Key of one primary tenant row.
@@ -151,22 +335,6 @@ pub fn platform_binding_key(tenant_id: TenantId, engine: EngineKind, role_id: Ro
   out
 }
 
-/// Key of one durable per-node connection quota slice.
-pub fn conn_lease_key(tenant_id: TenantId, engine: EngineKind, node_id: u32) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_CONN_LEASE, ID_LEN + 1 + 4);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
-  out.push(engine as u8);
-  out.extend_from_slice(&node_id.to_be_bytes());
-  out
-}
-
-/// Prefix covering every node quota slice of one tenant.
-pub fn conn_lease_prefix(tenant_id: TenantId) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_CONN_LEASE, ID_LEN);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
-  out
-}
-
 /// Prefix covering the platform role bindings of one tenant.
 pub fn platform_binding_prefix(tenant_id: TenantId) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_TENANT_BINDING, ID_LEN);
@@ -177,7 +345,7 @@ pub fn platform_binding_prefix(tenant_id: TenantId) -> Vec<u8> {
 /// Whether `key` belongs to the tenant control-plane table range.
 #[inline]
 pub fn is_tenant_key(key: &[u8]) -> bool {
-  table_id_of(key).is_some_and(|table_id| (SYS_TENANT..TENANT_TABLE_END).contains(&table_id))
+  record_table_id_of(key).is_some_and(|table_id| (SYS_TENANT..TENANT_TABLE_END).contains(&table_id))
 }
 
 /// Extracts the leading tenant id of one primary tenant-plane row.
@@ -185,7 +353,7 @@ pub fn is_tenant_key(key: &[u8]) -> bool {
 /// The tenant-name index row carries its tenant id in the value, so it has no
 /// key-embedded id and reports `None`.
 pub fn tenant_id_of(key: &[u8]) -> Option<TenantId> {
-  match table_id_of(key)? {
+  match record_table_id_of(key)? {
     SYS_TENANT => {
       let tag = *key.get(PREFIX_LEN)?;
       if tag != TENANT_MAIN_TAG {
@@ -202,7 +370,7 @@ pub fn tenant_id_of(key: &[u8]) -> Option<TenantId> {
 pub fn tenant_stream_range() -> KeyRange {
   KeyRange::with_bound(
     KeyBound::Included(tenant_prefix()),
-    KeyBound::Excluded(table_upper_bound(TENANT_TABLE_END)),
+    KeyBound::Excluded(table_boundary(TENANT_TABLE_END)),
   )
 }
 
@@ -227,7 +395,7 @@ pub(crate) enum TenantRowKind {
 
 /// Classifies one persisted tenant-plane key.
 pub(crate) fn row_kind(key: &[u8]) -> Option<TenantRowKind> {
-  match table_id_of(key)? {
+  match record_table_id_of(key)? {
     SYS_TENANT => match *key.get(PREFIX_LEN)? {
       TENANT_MAIN_TAG => Some(TenantRowKind::Tenant),
       TENANT_NAME_TAG => Some(TenantRowKind::TenantName),
@@ -246,11 +414,11 @@ pub(crate) fn row_kind(key: &[u8]) -> Option<TenantRowKind> {
 }
 
 /// Parsed identity of one ACL row key.
-pub(crate) type AclKeyParts<'a> = (TenantId, EngineKind, RoleId, &'a str);
+pub(crate) type AclKeyTuple<'a> = (TenantId, EngineKind, RoleId, &'a str);
 
 /// Parses the tenant id of one primary tenant row.
 pub(crate) fn parse_tenant_key(key: &[u8]) -> Option<TenantId> {
-  if table_id_of(key)? != SYS_TENANT || *key.get(PREFIX_LEN)? != TENANT_MAIN_TAG {
+  if record_table_id_of(key)? != SYS_TENANT || *key.get(PREFIX_LEN)? != TENANT_MAIN_TAG {
     return None;
   }
   fixed_tenant_id(key, PREFIX_LEN + 1)
@@ -258,7 +426,7 @@ pub(crate) fn parse_tenant_key(key: &[u8]) -> Option<TenantId> {
 
 /// Parses the routing name of one tenant-name index row.
 pub(crate) fn parse_tenant_name_key(key: &[u8]) -> Option<&str> {
-  if table_id_of(key)? != SYS_TENANT || *key.get(PREFIX_LEN)? != TENANT_NAME_TAG {
+  if record_table_id_of(key)? != SYS_TENANT || *key.get(PREFIX_LEN)? != TENANT_NAME_TAG {
     return None;
   }
   str::from_utf8(key.get(PREFIX_LEN + 1..)?).ok()
@@ -266,7 +434,7 @@ pub(crate) fn parse_tenant_name_key(key: &[u8]) -> Option<&str> {
 
 /// Parses the engine allocation identity of one allocation row.
 pub(crate) fn parse_alloc_key(key: &[u8]) -> Option<(TenantId, EngineKind)> {
-  if table_id_of(key)? != SYS_TENANT_ALLOC {
+  if record_table_id_of(key)? != SYS_TENANT_ALLOC {
     return None;
   }
   let tenant_id = fixed_tenant_id(key, PREFIX_LEN)?;
@@ -276,7 +444,7 @@ pub(crate) fn parse_alloc_key(key: &[u8]) -> Option<(TenantId, EngineKind)> {
 
 /// Parses the role identity of one primary role row.
 pub(crate) fn parse_role_key(key: &[u8]) -> Option<(TenantId, EngineKind, RoleId)> {
-  if table_id_of(key)? != SYS_TENANT_ROLE {
+  if record_table_id_of(key)? != SYS_TENANT_ROLE {
     return None;
   }
   let tenant_id = fixed_tenant_id(key, PREFIX_LEN)?;
@@ -290,7 +458,7 @@ pub(crate) fn parse_role_key(key: &[u8]) -> Option<(TenantId, EngineKind, RoleId
 
 /// Parses the engine-local role name of one role-name index row.
 pub(crate) fn parse_role_name_key(key: &[u8]) -> Option<(TenantId, EngineKind, &str)> {
-  if table_id_of(key)? != SYS_TENANT_ROLE {
+  if record_table_id_of(key)? != SYS_TENANT_ROLE {
     return None;
   }
   let tenant_id = fixed_tenant_id(key, PREFIX_LEN)?;
@@ -303,8 +471,8 @@ pub(crate) fn parse_role_name_key(key: &[u8]) -> Option<(TenantId, EngineKind, &
 }
 
 /// Parses the ACL identity of one ACL row.
-pub(crate) fn parse_acl_key(key: &[u8]) -> Option<AclKeyParts<'_>> {
-  if table_id_of(key)? != SYS_TENANT_ACL {
+pub(crate) fn parse_acl_key(key: &[u8]) -> Option<AclKeyTuple<'_>> {
+  if record_table_id_of(key)? != SYS_TENANT_ACL {
     return None;
   }
   let tenant_id = fixed_tenant_id(key, PREFIX_LEN)?;
@@ -316,7 +484,7 @@ pub(crate) fn parse_acl_key(key: &[u8]) -> Option<AclKeyParts<'_>> {
 
 /// Parses the binding identity of one platform binding row.
 pub(crate) fn parse_binding_key(key: &[u8]) -> Option<(TenantId, EngineKind, RoleId)> {
-  if table_id_of(key)? != SYS_TENANT_BINDING {
+  if record_table_id_of(key)? != SYS_TENANT_BINDING {
     return None;
   }
   let tenant_id = fixed_tenant_id(key, PREFIX_LEN)?;
@@ -327,30 +495,31 @@ pub(crate) fn parse_binding_key(key: &[u8]) -> Option<(TenantId, EngineKind, Rol
 
 /// Reads a big-endian tenant id at `offset` with an exact eight-byte bound.
 fn fixed_tenant_id(key: &[u8], offset: usize) -> Option<TenantId> {
-  let raw = key.get(offset..offset + ID_LEN)?;
-  let raw: [u8; ID_LEN] = raw.try_into().ok()?;
-  Some(TenantId::new(u64::from_be_bytes(raw)))
+  Some(TenantId::new(read_u64(key, offset)?))
 }
 
 /// Reads a big-endian role id at `offset` with an exact eight-byte bound.
 fn fixed_role_id(key: &[u8], offset: usize) -> Option<RoleId> {
-  let raw = key.get(offset..offset + ID_LEN)?;
-  let raw: [u8; ID_LEN] = raw.try_into().ok()?;
-  Some(RoleId::new(u64::from_be_bytes(raw)))
+  Some(RoleId::new(read_u64(key, offset)?))
 }
 
-/// Physical table id encoded at the start of `key`.
+/// Reads one big-endian `u64` at `offset` with an exact eight-byte bound.
+fn read_u64(key: &[u8], offset: usize) -> Option<u64> {
+  let raw = key.get(offset..offset + ID_LEN)?;
+  let raw: [u8; ID_LEN] = raw.try_into().ok()?;
+  Some(u64::from_be_bytes(raw))
+}
+
+/// Physical table id encoded at the start of one record key.
 ///
 /// The record separator is validated, so truncated keys, index keys and keys
-/// with a malformed separator never reach the tenant classification below.
-fn table_id_of(key: &[u8]) -> Option<i64> {
-  if key.len() < PREFIX_LEN || key.first().copied()? != TABLE_PREFIX {
-    return None;
-  }
+/// with a malformed separator never reach the tenant classification above.
+fn record_table_id_of(key: &[u8]) -> Option<i64> {
+  let table_id = table_id_of(key)?;
   if key.get(1 + ID_LEN..PREFIX_LEN)? != RECORD_PREFIX_SEP {
     return None;
   }
-  decode_i64(key.get(1..1 + ID_LEN)?).ok()
+  Some(table_id)
 }
 
 /// CDC projection helper for the tenant control plane.
@@ -368,11 +537,26 @@ impl TenantStream {
   }
 
   /// Projects one committed key into a tenant invalidation message.
+  ///
+  /// The routing-name index row invalidates the name hash and the primary or
+  /// child rows invalidate the tenant. Connection-quota rows never invalidate a
+  /// tenant snapshot.
   #[inline]
   pub fn invalidation(key: &[u8], commit_ts: Tso) -> Option<TenantInvalidation> {
-    tenant_id_of(key).map(|tenant_id| TenantInvalidation {
-      tenant_id,
-      commit_ts,
-    })
+    match record_table_id_of(key)? {
+      SYS_TENANT => match *key.get(PREFIX_LEN)? {
+        TENANT_MAIN_TAG => {
+          parse_tenant_key(key).map(|id| TenantInvalidation::tenant(id, commit_ts))
+        }
+        TENANT_NAME_TAG => {
+          parse_tenant_name_key(key).map(|name| TenantInvalidation::name(name, commit_ts))
+        }
+        _ => None,
+      },
+      SYS_TENANT_ALLOC..=SYS_TENANT_BINDING => {
+        tenant_id_of(key).map(|id| TenantInvalidation::tenant(id, commit_ts))
+      }
+      _ => None,
+    }
   }
 }

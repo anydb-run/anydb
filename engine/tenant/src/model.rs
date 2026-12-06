@@ -8,14 +8,15 @@
 use core::fmt;
 
 use anydb_base::{
-  AuthCredential, EffectiveTimeout, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling,
-  TimeoutCfg, Tso, resolve_conn_limit,
+  AuthCredential, EffectiveTimeout, EngineKind, LeaseOwnerId, NodeId, RoleId, RoleScope, TenantId,
+  TimeoutCeiling, TimeoutCfg, Tso, resolve_conn_limit,
 };
 use hipstr::LocalHipStr;
 
 use crate::{
   codec,
   error::{Error, Result},
+  key::ConnLeaseScope,
 };
 
 /// Bit set of protocol engines enabled for one tenant.
@@ -92,6 +93,27 @@ pub struct TenantMeta {
   pub enabled_engine_set: EnabledEngineSet,
 }
 
+/// One `SYS_TENANT` primary row: policy plus the commit watermark.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TenantMetaRow {
+  /// Tenant metadata and policy.
+  pub meta: TenantMeta,
+  /// Commit timestamp of the transaction that wrote this row.
+  pub commit_ts: Tso,
+}
+
+impl TenantMetaRow {
+  /// Encodes the tenant metadata row.
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    codec::encode_tenant_row(self)
+  }
+
+  /// Decodes the tenant metadata row.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    codec::decode_tenant_row(raw)
+  }
+}
+
 /// One engine allocation of a tenant inside the shared TiKV cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineAllocation {
@@ -120,6 +142,16 @@ impl EngineAllocation {
       keyspace_id,
       max_conn,
     }
+  }
+
+  /// Encodes the allocation row.
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    codec::encode_allocation(self)
+  }
+
+  /// Decodes the allocation row.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    codec::decode_allocation(raw)
   }
 }
 
@@ -158,22 +190,30 @@ impl PlatformRoleBinding {
 ///
 /// The infra core reserves a slice with a TiKV TTL lease and pushes the granted
 /// count to its own [`crate::TenantPlane`]; a node therefore never exceeds its
-/// share even though compute nodes exchange no messages.
+/// share even though compute nodes exchange no messages. Expiry is a PD TSO
+/// physical millisecond, never a node-local wall clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnLeaseSlice {
-  /// Tenant owning the quota.
-  pub tenant_id: TenantId,
-  /// Engine whose connections are counted.
-  pub engine: EngineKind,
+  /// Quota scope counted by this slice.
+  pub scope: ConnLeaseScope,
   /// Compute node holding the slice.
-  pub node_id: u32,
-  /// Connections this node may still hold.
+  pub node_id: NodeId,
+  /// Process-incarnation nonce that prevents a restarted node from inheriting
+  /// its previous slice.
+  pub owner_id: LeaseOwnerId,
+  /// Connections this node may hold inside the scope.
   pub granted: u32,
-  /// Unix millisecond expiry of the durable lease row.
+  /// PD TSO physical-millisecond expiry of the durable lease row.
   pub expires_at_ms: u64,
 }
 
 impl ConnLeaseSlice {
+  /// Whether the slice is still valid at a PD TSO physical millisecond.
+  #[inline]
+  pub const fn is_live(&self, now_ms: u64) -> bool {
+    self.expires_at_ms > now_ms
+  }
+
   /// Encodes the quota slice row.
   pub fn encode(&self) -> Result<Vec<u8>> {
     codec::encode_conn_lease(self)
@@ -208,6 +248,8 @@ pub struct TenantRole {
   pub can_replicate: bool,
   /// `rolconnlimit`; `-1` inherits the tenant cap and `0` forbids logins.
   pub conn_limit: i32,
+  /// Coarse Unix microsecond expiry of the role, if one was configured.
+  pub valid_until_us: Option<u64>,
   /// Hard upper bounds this role imposes on its own sessions.
   pub timeout_ceiling: TimeoutCeiling,
 }
@@ -228,6 +270,7 @@ impl fmt::Debug for TenantRole {
       .field("bypass_rls", &self.bypass_rls)
       .field("can_replicate", &self.can_replicate)
       .field("conn_limit", &self.conn_limit)
+      .field("valid_until_us", &self.valid_until_us)
       .field("timeout_ceiling", &self.timeout_ceiling)
       .finish_non_exhaustive()
   }
@@ -299,18 +342,6 @@ impl TenantMeta {
   /// Decodes the tenant row.
   pub fn decode(raw: &[u8]) -> Result<Self> {
     codec::decode_tenant(raw)
-  }
-}
-
-impl EngineAllocation {
-  /// Encodes the allocation row.
-  pub fn encode(&self) -> Result<Vec<u8>> {
-    codec::encode_allocation(self)
-  }
-
-  /// Decodes the allocation row.
-  pub fn decode(raw: &[u8]) -> Result<Self> {
-    codec::decode_allocation(raw)
   }
 }
 
