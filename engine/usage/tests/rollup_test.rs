@@ -2,7 +2,7 @@
 
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
 use anydb_usage::{
-  DAY_MS, HOUR_MS, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_DAILY,
+  DAY_MS, Error, HOUR_MS, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_DAILY,
   SYS_USAGE_TENANT_HOURLY, UsageFilter, UsageKey, UsageRollup, UsageRollupCfg, UsageTarget,
   decode_total_value, decode_value,
 };
@@ -222,14 +222,14 @@ fn prune_drop_old_pending_bucket() {
 }
 
 #[test]
-fn pending_cap_refuses_new_bucket_and_keeps_observation() {
+fn pending_cap_refuses_new_bucket_and_keeps_observation() -> anydb_usage::Result<()> {
   let cfg = UsageRollupCfg {
     realtime_cap: 2,
     recent_cap: 2,
     internal_cap: 1,
     max_pending_bucket: 1,
   };
-  let mut rollup = UsageRollup::with_cfg(cfg);
+  let mut rollup = UsageRollup::with_cfg(cfg)?;
   assert!(rollup.ingest(slice(EngineKind::Pg, 1, 1, 1, 10, 1_000)));
   assert!(rollup.ingest(slice(EngineKind::Pg, 1, 2, 1, 20, 1_000)));
   assert_eq!(rollup.hourly_cnt(), 1);
@@ -237,6 +237,34 @@ fn pending_cap_refuses_new_bucket_and_keeps_observation() {
   // The rolling window still records both keys even when pending refuses one.
   let json = rollup.render_json(&UsageFilter::default());
   assert!(json.contains("\"sql_cpu_us\":10"), "{json}");
+  Ok(())
+}
+
+#[test]
+fn with_cfg_rejects_zero_capacity() {
+  for cfg in [
+    UsageRollupCfg {
+      realtime_cap: 0,
+      ..UsageRollupCfg::default()
+    },
+    UsageRollupCfg {
+      recent_cap: 0,
+      ..UsageRollupCfg::default()
+    },
+    UsageRollupCfg {
+      internal_cap: 0,
+      ..UsageRollupCfg::default()
+    },
+    UsageRollupCfg {
+      max_pending_bucket: 0,
+      ..UsageRollupCfg::default()
+    },
+  ] {
+    assert!(matches!(
+      UsageRollup::with_cfg(cfg),
+      Err(Error::Capacity { cap: 0 })
+    ));
+  }
 }
 
 fn table_prefix(table_id: i64) -> Vec<u8> {

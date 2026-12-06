@@ -12,7 +12,7 @@
 
 use core::{cell::Cell, result::Result as CoreResult};
 
-use anydb_base::{Error as BaseError, TimeoutBudget, UsageSlice, now_us};
+use anydb_base::{EngineKind, Error as BaseError, TimeoutBudget, UsageSlice, now_us};
 use anydb_engine_spi::UsageSinkSpi;
 use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, TrySendErr, mpsc, oneshot};
 use hio_sync::AbortToken;
@@ -20,7 +20,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   bucket::{UsageRow, UsageTarget},
-  cancel::race,
+  cancel::{ensure_live, race},
   error::{Error, Result},
   rollup::UsageRollup,
   store::{FlushToken, UsageStore},
@@ -47,7 +47,6 @@ pub(crate) type UsageRing = mpsc::Ring<UsageMsg>;
 pub struct UsageSink {
   tx: MAsyncTx<UsageRing>,
   dropped_cnt: Cell<u64>,
-  closed: Cell<bool>,
 }
 
 impl UsageSink {
@@ -58,7 +57,6 @@ impl UsageSink {
     Self {
       tx,
       dropped_cnt: Cell::new(0),
-      closed: Cell::new(false),
     }
   }
 
@@ -97,7 +95,6 @@ impl UsageSinkSpi for UsageSink {
         false
       }
       Err(TrySendErr::Closed(_)) => {
-        self.closed.set(true);
         self
           .dropped_cnt
           .set(self.dropped_cnt.get().saturating_add(1));
@@ -108,7 +105,6 @@ impl UsageSinkSpi for UsageSink {
 
   async fn flush(&self) -> CoreResult<(), BaseError> {
     if self.tx.is_closed() {
-      self.closed.set(true);
       return Err(Error::ChannelClosed.into());
     }
     let (ack_tx, ack_rx) = oneshot::channel::<()>();
@@ -127,6 +123,24 @@ impl UsageSinkSpi for UsageSink {
 struct InFlightBatch {
   token: FlushToken,
   row_li: Vec<UsageRow>,
+}
+
+/// Targets currently in flight, in canonical engine order then `Sys`.
+///
+/// Retrying in a deterministic order keeps a partially committed flush
+/// reproducible instead of following a hash iteration order.
+fn ordered_in_flight_target_li(map: &HashMap<UsageTarget, InFlightBatch>) -> Vec<UsageTarget> {
+  let mut target_li = Vec::with_capacity(map.len());
+  for engine in EngineKind::ALL {
+    let target = UsageTarget::Engine(engine);
+    if map.contains_key(&target) {
+      target_li.push(target);
+    }
+  }
+  if map.contains_key(&UsageTarget::Sys) {
+    target_li.push(UsageTarget::Sys);
+  }
+  target_li
 }
 
 /// Infra-core receiver that folds slices into a [`UsageRollup`].
@@ -226,14 +240,22 @@ impl UsageCollector {
 
   /// Drains a bounded batch and persists every pending target.
   ///
-  /// Each target is bound to one fixed [`FlushToken`]. A failed batch stays in
-  /// flight so the next call retries the exact same token and rows; new deltas
-  /// are deferred to a later token. Every flush handshake parked before this
-  /// call is acknowledged after the durable write succeeds.
+  /// Each target is bound to one fixed [`FlushToken`] that is allocated before
+  /// the batch crosses an `.await`: the batch moves from [`UsageRollup`] into
+  /// `in_flight` synchronously, so dropping this future leaves the exact rows
+  /// and token in flight for an idempotent retry. A batch is removed from
+  /// `in_flight` only after its store write returns `Ok(())`, so a dropped or
+  /// failed write never loses a delta nor double counts it.
+  ///
+  /// A failed target stays in flight and does not block healthy targets: the
+  /// remaining targets still persist, and new deltas of the failed target stay
+  /// in the rollup for a later token. Every flush handshake parked before this
+  /// call is acknowledged only after the whole pass reports `Ok`.
   ///
   /// # Errors
   ///
-  /// Forwards the store failure while keeping the uncommitted batch in flight.
+  /// Returns the first store, timeout or cancellation failure while keeping
+  /// every uncommitted batch in flight.
   pub async fn flush<S: UsageStore>(
     &mut self,
     store: &S,
@@ -243,52 +265,79 @@ impl UsageCollector {
     self.drain_limit(DEFAULT_FLUSH_DRAIN_LIMIT);
     let mut cnt = 0_usize;
     let mut first_err: Option<Error> = None;
-    let target_li: Vec<UsageTarget> = self.in_flight.keys().copied().collect();
-    for target in target_li {
-      let Some(batch) = self.in_flight.remove(&target) else {
+    // Phase 1: retry the batches already bound to a token. The entry stays in
+    // `in_flight` across the store wait, so dropping this future preserves it.
+    for target in ordered_in_flight_target_li(&self.in_flight) {
+      if let Err(err) = ensure_live(budget, abort) {
+        first_err.get_or_insert(err);
+        break;
+      }
+      let Some(batch) = self.in_flight.get(&target) else {
         continue;
       };
+      let token = batch.token;
+      let row_cnt = batch.row_li.len();
       match store
-        .merge_target(target, batch.token, &batch.row_li, budget, abort)
+        .merge_target(target, token, &batch.row_li, budget, abort)
         .await
       {
-        Ok(()) => cnt = cnt.saturating_add(batch.row_li.len()),
+        Ok(()) => {
+          self.in_flight.remove(&target);
+          cnt = cnt.saturating_add(row_cnt);
+        }
         Err(err) => {
-          self.in_flight.insert(target, batch);
           first_err.get_or_insert(err);
         }
       }
     }
-    // An in-flight target still owns a token: keep new deltas pending until the
-    // retry commits so they are never folded into an already attempted token.
-    if let Some(err) = first_err {
-      return Err(err);
+    // Phase 2: promote fresh deltas of targets that are not currently in
+    // flight. The rollup entry is committed only after the batch is already in
+    // `in_flight`, with no `.await` in between, so a dropped future can neither
+    // lose nor repeat the batch.
+    if let Err(err) = ensure_live(budget, abort) {
+      return Err(first_err.unwrap_or(err));
     }
-    let batch_li = self.rollup.take_target_batch_li();
-    let exported_target_li: Vec<UsageTarget> = batch_li.iter().map(|(target, _)| *target).collect();
-    // The export covers every pending row, and no ingestion can interleave
-    // while `flush` holds `&mut self`, so committing each target now drains
-    // exactly the exported deltas.
-    for target in exported_target_li {
-      self.rollup.commit_target(target);
-    }
-    for (target, row_li) in batch_li {
-      if row_li.is_empty() {
+    let fresh_batch_li = self.rollup.take_target_batch_li();
+    let mut fresh_target_li = Vec::new();
+    for (target, row_li) in fresh_batch_li {
+      // A target still in flight after a failure keeps its new deltas in the
+      // rollup for the next flush; only healthy or just-recovered targets move.
+      if row_li.is_empty() || self.in_flight.contains_key(&target) {
         continue;
       }
       let token = self.next_token();
-      let batch = InFlightBatch { token, row_li };
+      self
+        .in_flight
+        .insert(target, InFlightBatch { token, row_li });
+      self.rollup.commit_target(target);
+      fresh_target_li.push(target);
+    }
+    // Phase 3: persist the freshly promoted batches under the same
+    // cancel-safe rule: remove from `in_flight` only after a successful write.
+    for target in fresh_target_li {
+      if let Err(err) = ensure_live(budget, abort) {
+        first_err.get_or_insert(err);
+        break;
+      }
+      let Some(batch) = self.in_flight.get(&target) else {
+        continue;
+      };
+      let token = batch.token;
+      let row_cnt = batch.row_li.len();
       match store
-        .merge_target(target, batch.token, &batch.row_li, budget, abort)
+        .merge_target(target, token, &batch.row_li, budget, abort)
         .await
       {
-        Ok(()) => cnt = cnt.saturating_add(batch.row_li.len()),
+        Ok(()) => {
+          self.in_flight.remove(&target);
+          cnt = cnt.saturating_add(row_cnt);
+        }
         Err(err) => {
-          self.in_flight.insert(target, batch);
           first_err.get_or_insert(err);
         }
       }
     }
+    // Phase 4: keep every parked handshake until a pass is completely clean.
     if let Some(err) = first_err {
       return Err(err);
     }
@@ -313,12 +362,6 @@ impl UsageCollector {
   #[must_use]
   pub const fn rollup(&self) -> &UsageRollup {
     &self.rollup
-  }
-
-  /// Mutable accumulated buckets of this collector.
-  #[inline]
-  pub fn rollup_mut(&mut self) -> &mut UsageRollup {
-    &mut self.rollup
   }
 
   /// Whether every worker sender already dropped.

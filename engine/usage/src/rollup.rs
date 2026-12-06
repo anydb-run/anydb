@@ -18,8 +18,11 @@ use anydb_catalog::BoundedLru;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  bucket::{DAY_MS, HOUR_MS, UsageCounter, UsageKey, UsageRow, UsageTarget, UsageTotal},
+  bucket::{
+    BucketKind, DAY_MS, HOUR_MS, UsageCounter, UsageKey, UsageRow, UsageTarget, UsageTotal,
+  },
   codec::{encode_total_value, encode_value},
+  error::{Error, Result},
   key::{
     SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, engine_daily_key, engine_hourly_key,
     tenant_daily_key, tenant_hourly_key,
@@ -127,24 +130,69 @@ impl UsageRollup {
   #[inline]
   #[must_use]
   pub fn new() -> Self {
-    Self::with_cfg(UsageRollupCfg::default())
-  }
-
-  /// Creates an empty rollup with explicit capacities.
-  #[must_use]
-  pub fn with_cfg(cfg: UsageRollupCfg) -> Self {
     Self {
       hourly_pending: HashMap::new(),
       daily_pending: HashMap::new(),
       tenant_hourly_pending: HashMap::new(),
       tenant_daily_pending: HashMap::new(),
-      realtime: bounded(cfg.realtime_cap),
-      recent_hourly: bounded(cfg.recent_cap),
-      recent_daily: bounded(cfg.recent_cap),
-      internal_realtime: bounded(cfg.internal_cap),
-      max_pending_bucket: cfg.max_pending_bucket.max(1),
+      realtime: bounded(DEFAULT_USAGE_CAP),
+      recent_hourly: bounded(DEFAULT_USAGE_CAP),
+      recent_daily: bounded(DEFAULT_USAGE_CAP),
+      internal_realtime: bounded(DEFAULT_USAGE_CAP),
+      max_pending_bucket: DEFAULT_USAGE_CAP,
       dropped_pending_cnt: 0,
     }
+  }
+
+  /// Creates an empty rollup with explicit capacities.
+  ///
+  /// Every capacity must be positive. A zero capacity is rejected with
+  /// [`Error::Capacity`] instead of silently degrading to an unbounded or
+  /// disabled container.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Capacity`] when a configured capacity is zero or when a
+  /// [`BoundedLru`] rejects its capacity.
+  pub fn with_cfg(cfg: UsageRollupCfg) -> Result<Self> {
+    for cap in [
+      cfg.realtime_cap,
+      cfg.recent_cap,
+      cfg.internal_cap,
+      cfg.max_pending_bucket,
+    ] {
+      if cap == 0 {
+        return Err(Error::Capacity { cap });
+      }
+    }
+    Ok(Self {
+      hourly_pending: HashMap::new(),
+      daily_pending: HashMap::new(),
+      tenant_hourly_pending: HashMap::new(),
+      tenant_daily_pending: HashMap::new(),
+      realtime: Some(
+        BoundedLru::new(cfg.realtime_cap).map_err(|_| Error::Capacity {
+          cap: cfg.realtime_cap,
+        })?,
+      ),
+      recent_hourly: Some(
+        BoundedLru::new(cfg.recent_cap).map_err(|_| Error::Capacity {
+          cap: cfg.recent_cap,
+        })?,
+      ),
+      recent_daily: Some(
+        BoundedLru::new(cfg.recent_cap).map_err(|_| Error::Capacity {
+          cap: cfg.recent_cap,
+        })?,
+      ),
+      internal_realtime: Some(
+        BoundedLru::new(cfg.internal_cap).map_err(|_| Error::Capacity {
+          cap: cfg.internal_cap,
+        })?,
+      ),
+      max_pending_bucket: cfg.max_pending_bucket,
+      dropped_pending_cnt: 0,
+    })
   }
 
   /// Folds one usage slice into every pending bucket it contributes to.
@@ -164,8 +212,8 @@ impl UsageRollup {
       merge_counter(&self.internal_realtime, (key.engine, key.node_id), counter);
       return false;
     }
-    let bucket_hour = slice.window_start_ms / HOUR_MS;
-    let bucket_day = slice.window_start_ms / DAY_MS;
+    let bucket_hour = BucketKind::Hourly.window_id(slice.window_start_ms);
+    let bucket_day = BucketKind::Daily.window_id(slice.window_start_ms);
     merge_engine(
       &mut self.hourly_pending,
       &mut self.dropped_pending_cnt,
@@ -213,11 +261,6 @@ impl UsageRollup {
     merge_counter(&self.recent_hourly, (key, bucket_hour), counter);
     merge_counter(&self.recent_daily, (key, bucket_day), counter);
     true
-  }
-
-  /// Folds every slice of one batch, returning how many were accepted.
-  pub fn ingest_li(&mut self, slice_li: &[UsageSlice]) -> usize {
-    slice_li.iter().filter(|slice| self.ingest(**slice)).count()
   }
 
   /// Engine-local hourly bucket of `key`.
@@ -376,10 +419,11 @@ impl UsageRollup {
   /// Groups every pending row into one batch per keyspace in one `O(H + D)`
   /// pass, without draining.
   ///
-  /// The caller commits each exported target with [`Self::commit_target`] once
-  /// the batch is persisted. Draining at export time is what makes an in-flight
-  /// retry exact: a batch then belongs solely to the collector, so later deltas
-  /// cannot be silently folded into an already attempted token.
+  /// The caller moves each batch into its in-flight container and then calls
+  /// [`Self::commit_target`] with no `.await` in between. That ordering is the
+  /// cancel-safe invariant: a dropped flush future keeps the exact rows and
+  /// [`crate::FlushToken`] in flight, so the retry is idempotent, while the
+  /// committed rollup entry can never be folded into an attempted token again.
   #[must_use]
   pub fn take_target_batch_li(&self) -> Vec<(UsageTarget, Vec<UsageRow>)> {
     let mut batch_map: HashMap<UsageTarget, Vec<UsageRow>> = HashMap::new();

@@ -1,6 +1,6 @@
 //! Worker sink to Infra collector channel round-trip and store flush.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 use anydb_base::{DatabaseId, EngineKind, KeyRange, RoleId, TenantId, TimeoutBudget, UsageSlice};
 use anydb_engine_spi::UsageSinkSpi;
@@ -9,11 +9,15 @@ use anydb_usage::{
   decode_value,
 };
 use hio::MockRuntime;
-use hio_sync::{AbortSource, AbortToken};
+use hio_sync::{AbortSource, AbortToken, Notify};
 
 fn slice(cpu_us: u64, window_start_ms: u64) -> UsageSlice {
+  engine_slice(EngineKind::Pg, cpu_us, window_start_ms)
+}
+
+fn engine_slice(engine: EngineKind, cpu_us: u64, window_start_ms: u64) -> UsageSlice {
   let mut slice = UsageSlice::new(
-    EngineKind::Pg,
+    engine,
     1,
     TenantId::new(5),
     DatabaseId::new(6),
@@ -22,6 +26,38 @@ fn slice(cpu_us: u64, window_start_ms: u64) -> UsageSlice {
   slice.sql_cpu_us = cpu_us;
   slice.window_start_ms = window_start_ms;
   slice
+}
+
+fn engine_hourly_cpu(store: &MemoryUsageStore, engine: EngineKind, bucket: u64) -> Option<u64> {
+  store.row_li().into_iter().find_map(|row| {
+    let (table, key, found) = anydb_usage::decode_engine_key(&row.key)?;
+    if row.target != UsageTarget::Engine(engine)
+      || table != anydb_usage::SYS_USAGE_ENGINE_HOURLY
+      || key.engine != engine
+      || found != bucket
+    {
+      return None;
+    }
+    decode_value(&row.value).ok().map(|value| value.sql_cpu_us)
+  })
+}
+
+fn tenant_hourly_cpu(store: &MemoryUsageStore, tenant_id: u64, bucket: u64) -> Option<u64> {
+  store.row_li().into_iter().find_map(|row| {
+    if row.target != UsageTarget::Sys {
+      return None;
+    }
+    let part = anydb_usage::decode_tenant_key(&row.key)?;
+    if part.table_id != anydb_usage::SYS_USAGE_TENANT_HOURLY
+      || part.tenant_id != tenant_id
+      || part.bucket != bucket
+    {
+      return None;
+    }
+    anydb_usage::decode_total_value(&row.value)
+      .ok()
+      .map(|value| value.sql_cpu_us)
+  })
 }
 
 fn budget_and_abort() -> (TimeoutBudget, AbortToken) {
@@ -248,5 +284,238 @@ fn full_ring_drop_without_blocking_a_worker() {
     assert!(!sink.record_slice(slice(3, 1_000)));
     assert_eq!(sink.dropped_cnt(), 2);
     assert!(sink.flush().await.is_err());
+  });
+}
+
+/// One recorded `merge_target` attempt.
+type MergeCall = (UsageTarget, FlushToken, Vec<UsageRow>);
+
+/// Store that parks the first write on a gate and records every attempt.
+struct GateStore {
+  inner: MemoryUsageStore,
+  pause: Cell<bool>,
+  entered: Notify,
+  release: Notify,
+  call_li: RefCell<Vec<MergeCall>>,
+}
+
+impl GateStore {
+  fn new() -> Self {
+    Self {
+      inner: MemoryUsageStore::new(),
+      pause: Cell::new(false),
+      entered: Notify::new(),
+      release: Notify::new(),
+      call_li: RefCell::new(Vec::new()),
+    }
+  }
+}
+
+impl UsageStore for GateStore {
+  async fn merge_target(
+    &self,
+    target: UsageTarget,
+    token: FlushToken,
+    row_li: &[UsageRow],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> anydb_usage::Result<()> {
+    self
+      .call_li
+      .borrow_mut()
+      .push((target, token, row_li.to_vec()));
+    if self.pause.get() {
+      self.entered.notify_one();
+      self.release.notified().await;
+    }
+    self
+      .inner
+      .merge_target(target, token, row_li, budget, abort)
+      .await
+  }
+
+  async fn scan_range(
+    &self,
+    target: UsageTarget,
+    range: &KeyRange,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> anydb_usage::Result<Vec<UsageRow>> {
+    self.inner.scan_range(target, range, budget, abort).await
+  }
+
+  async fn delete_range(
+    &self,
+    target: UsageTarget,
+    range: &KeyRange,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> anydb_usage::Result<()> {
+    self.inner.delete_range(target, range, budget, abort).await
+  }
+}
+
+#[test]
+fn dropped_flush_future_retries_the_same_token() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let (sink, mut collector) = channel(4);
+    sink.record_slice(slice(10, 1_000));
+    let store = GateStore::new();
+    store.pause.set(true);
+    let (budget, token) = budget_and_abort();
+    match hio::select(
+      collector.flush(&store, budget, &token),
+      store.entered.notified(),
+    )
+    .await
+    {
+      hio::Either::Right(()) => {}
+      hio::Either::Left(out) => panic!("flush finished before the store gate: {out:?}"),
+    }
+    let parked = store.call_li.borrow().clone();
+    assert_eq!(parked.len(), 1);
+
+    store.pause.set(false);
+    assert_eq!(
+      collector
+        .flush(&store, budget, &token)
+        .await
+        .expect("retry after cancellation"),
+      4
+    );
+    let call_li = store.call_li.borrow();
+    // Pg is retried first with the parked token, then the parked Sys batch lands.
+    assert_eq!(call_li.len(), 3);
+    assert_eq!(call_li[1].0, parked[0].0);
+    assert_eq!(call_li[1].1, parked[0].1, "the same FlushToken must retry");
+    assert_eq!(call_li[1].2, parked[0].2, "no delta may be lost");
+    assert_eq!(call_li[2].0, UsageTarget::Sys);
+    assert!(collector.rollup().is_empty());
+    assert_eq!(store.inner.len(), 4);
+  });
+}
+
+/// Store that fails exactly one target and records every attempt.
+struct FaultStore {
+  inner: MemoryUsageStore,
+  fail_target: Cell<Option<UsageTarget>>,
+  call_li: RefCell<Vec<MergeCall>>,
+}
+
+impl FaultStore {
+  fn new() -> Self {
+    Self {
+      inner: MemoryUsageStore::new(),
+      fail_target: Cell::new(None),
+      call_li: RefCell::new(Vec::new()),
+    }
+  }
+
+  fn fail(&self, target: Option<UsageTarget>) {
+    self.fail_target.set(target);
+  }
+}
+
+impl UsageStore for FaultStore {
+  async fn merge_target(
+    &self,
+    target: UsageTarget,
+    token: FlushToken,
+    row_li: &[UsageRow],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> anydb_usage::Result<()> {
+    self
+      .call_li
+      .borrow_mut()
+      .push((target, token, row_li.to_vec()));
+    if self.fail_target.get() == Some(target) {
+      return Err(Error::ChannelClosed);
+    }
+    self
+      .inner
+      .merge_target(target, token, row_li, budget, abort)
+      .await
+  }
+
+  async fn scan_range(
+    &self,
+    target: UsageTarget,
+    range: &KeyRange,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> anydb_usage::Result<Vec<UsageRow>> {
+    self.inner.scan_range(target, range, budget, abort).await
+  }
+
+  async fn delete_range(
+    &self,
+    target: UsageTarget,
+    range: &KeyRange,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> anydb_usage::Result<()> {
+    self.inner.delete_range(target, range, budget, abort).await
+  }
+}
+
+#[test]
+fn failed_target_does_not_block_healthy_targets() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let (sink, mut collector) = channel(8);
+    sink.record_slice(slice(10, 1_000));
+    sink.record_slice(engine_slice(EngineKind::MariaDb, 20, 1_000));
+    let store = FaultStore::new();
+    let pg_target = UsageTarget::Engine(EngineKind::Pg);
+    store.fail(Some(pg_target));
+    let (budget, token) = budget_and_abort();
+    let (sink_res, ()) = hio::join(sink.flush(), async {
+      assert!(collector.flush(&store, budget, &token).await.is_err());
+      let pg_token = store
+        .call_li
+        .borrow()
+        .iter()
+        .find(|call| call.0 == pg_target)
+        .map(|call| call.1)
+        .expect("first pg attempt");
+
+      sink.record_slice(slice(30, 2_000));
+      sink.record_slice(engine_slice(EngineKind::MariaDb, 40, 2_000));
+      assert!(collector.flush(&store, budget, &token).await.is_err());
+      let retried_token = store
+        .call_li
+        .borrow()
+        .iter()
+        .rev()
+        .find(|call| call.0 == pg_target)
+        .map(|call| call.1)
+        .expect("pg retry");
+      assert_eq!(pg_token, retried_token, "failed target keeps its token");
+      // Healthy targets advanced while Pg was still failing.
+      assert_eq!(
+        engine_hourly_cpu(&store.inner, EngineKind::MariaDb, 0),
+        Some(60)
+      );
+      assert_eq!(tenant_hourly_cpu(&store.inner, 5, 0), Some(100));
+      assert_eq!(engine_hourly_cpu(&store.inner, EngineKind::Pg, 0), None);
+
+      store.fail(None);
+      let recovered = collector
+        .flush(&store, budget, &token)
+        .await
+        .expect("recovered flush");
+      assert!(recovered > 0);
+      assert_eq!(engine_hourly_cpu(&store.inner, EngineKind::Pg, 0), Some(40));
+      assert_eq!(
+        engine_hourly_cpu(&store.inner, EngineKind::MariaDb, 0),
+        Some(60)
+      );
+      assert_eq!(tenant_hourly_cpu(&store.inner, 5, 0), Some(100));
+      assert!(collector.rollup().is_empty());
+    })
+    .await;
+    sink_res.expect("parked sink flush acknowledged");
   });
 }
