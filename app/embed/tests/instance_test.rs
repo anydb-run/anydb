@@ -459,12 +459,11 @@ fn usage_for_isolates_per_tenant_and_database_slices() -> TestResult {
 
     let rollup = instance.usage_rollup();
     let rollup = rollup.borrow();
+    // `tenant_total` now aggregates every database, engine, role and node of
+    // the tenant, so tenant 1 covers both db 10 (350) and db 20 (70).
     assert_eq!(
-      rollup
-        .tenant_total(1, 10)
-        .expect("tenant rollup")
-        .sql_cpu_us,
-      350
+      rollup.tenant_total(1).expect("tenant rollup").sql_cpu_us,
+      420
     );
     assert!(!rollup.row_li().is_empty());
     Ok::<(), Box<dyn error::Error>>(())

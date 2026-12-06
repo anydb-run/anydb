@@ -3,8 +3,8 @@
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
 use anydb_usage::{
   DAY_MS, HOUR_MS, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_DAILY,
-  SYS_USAGE_TENANT_HOURLY, UsageKey, UsageRollup, UsageRollupCfg, UsageTarget, decode_total_value,
-  decode_value,
+  SYS_USAGE_TENANT_HOURLY, UsageFilter, UsageKey, UsageRollup, UsageRollupCfg, UsageTarget,
+  decode_total_value, decode_value,
 };
 
 fn slice(
@@ -235,7 +235,7 @@ fn pending_cap_refuses_new_bucket_and_keeps_observation() {
   assert_eq!(rollup.hourly_cnt(), 1);
   assert!(rollup.dropped_pending_cnt() >= 2);
   // The rolling window still records both keys even when pending refuses one.
-  let json = rollup.render_json(&anydb_usage::UsageFilter::default());
+  let json = rollup.render_json(&UsageFilter::default());
   assert!(json.contains("\"sql_cpu_us\":10"), "{json}");
 }
 
