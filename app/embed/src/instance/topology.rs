@@ -1,9 +1,9 @@
 //! Pinned `N + 1` topology: one Infra core plus the SQL worker cores.
 
 use core::{future::Future, result::Result as CoreResult, time::Duration};
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchWorker};
 use anydb_ddl::{GcAdvance, GcQueue};
@@ -25,7 +25,7 @@ use hio_sync::AbortSource;
 
 use super::{
   GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, USAGE_PRUNE_INTERVAL_MS,
-  advance_drain_queue, cdc, usage_flush_budget,
+  advance_drain_queue, cdc,
 };
 use crate::{
   config::AnyDbConfig,
@@ -79,6 +79,18 @@ pub(crate) const MESH_RING_CAP: usize = 256;
 pub(crate) const CONTROL_RING_CAP: usize = 256;
 /// Depth of the worker usage flush queue.
 pub(crate) const USAGE_RING_CAP: usize = 8192;
+/// Bounded deadline granted to one usage flush pass.
+pub(crate) const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
+
+/// Builds a bounded statement budget for one usage flush round.
+pub(crate) fn usage_flush_budget(interval_ms: u64) -> TimeoutBudget {
+  let wait_ms = interval_ms.max(USAGE_FLUSH_TIMEOUT_MS);
+  TimeoutBudget::new(
+    Some(Instant::now() + Duration::from_millis(wait_ms)),
+    None,
+    None,
+  )
+}
 
 /// Worker invalidation endpoint owned by one SQL core.
 pub type InvalidationRx = WatchWorker;
@@ -304,12 +316,6 @@ where
         let _ = channel.done.send(()).await;
         return Err(err.to_string());
       }
-      if !cfg.is_mock()
-        && let Err(err) = engine.reload_catalog(TimeoutBudget::empty()).await
-      {
-        let _ = channel.done.send(()).await;
-        return Err(err.to_string());
-      }
       Rc::new(engine)
     }
     Err(err) => {
@@ -333,6 +339,15 @@ where
       ));
     }
   };
+  // Load the initial catalog snapshot only after the Infra core has published
+  // the invalidation endpoint, so every worker snapshots at a TSO at or after
+  // the feed's start timestamp.
+  if !cfg.is_mock()
+    && let Err(err) = engine.reload_catalog(TimeoutBudget::empty()).await
+  {
+    let _ = channel.done.send(()).await;
+    return Err(err.to_string());
+  }
   let outcome = worker(ctx.core_idx, engine, invalidation).await;
   let _ = channel.done.send(()).await;
   outcome
@@ -382,6 +397,19 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
       .watch_sys_meta(worker.core(), Vec::new())
       .map_err(|err| format!("invalidation watcher subscription: {err}"))?;
   }
+  // Capture the feed start before publishing worker endpoints, so the SQL
+  // workers' initial catalog snapshots never precede the CDC replay window.
+  let start_ts = if cfg.is_mock() || !cfg.cdc_enabled {
+    Tso::ZERO
+  } else {
+    Tso::new(
+      engine
+        .tso
+        .tso()
+        .await
+        .map_err(|err| format!("infra feed start timestamp: {err}"))?,
+    )
+  };
   for worker in worker_li {
     let core = worker.core();
     let tx = endpoint_tx_li
@@ -397,7 +425,8 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   );
   let backend = engine.kv_backend();
   let keyspace_id = engine.keyspace.id().get();
-  let mut cdc = cdc::build_feed(cfg, &engine);
+  let mut cdc_checkpoint = start_ts.get();
+  let mut cdc = cdc::build_feed(cfg, &engine, start_ts);
   let receiver = input
     .usage_recv
     .try_recv()
@@ -435,16 +464,32 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     if done_cnt >= input.worker_cnt {
       break;
     }
-    if let Some(feed) = &mut cdc
-      && let Ok(Ok(batch)) = timeout(Duration::from_millis(10), feed.poll()).await
-    {
-      for change in &batch.change_li {
-        invalidation_li.clear();
-        cdc::push_change_invalidation_li(change, &mut invalidation_li);
-        for &key in &invalidation_li {
-          let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(key, change.commit_ts));
-          let _ = watch.publish_invalidation(key, change.commit_ts);
+    let polled = match cdc.as_mut() {
+      Some(feed) => feed.next().await,
+      None => Ok(None),
+    };
+    match polled {
+      Ok(Some(batch)) => {
+        for change in &batch.change_li {
+          invalidation_li.clear();
+          cdc::push_change_invalidation_li(change, &mut invalidation_li);
+          for &key in &invalidation_li {
+            let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(key, change.commit_ts));
+            let _ = watch.publish_invalidation(key, change.commit_ts);
+          }
         }
+        cdc_checkpoint = cdc_checkpoint.max(batch.resolved_ts.get());
+      }
+      Ok(None) => {}
+      Err(err) => {
+        let ts = Tso::new(cdc_checkpoint);
+        log::warn!(
+          "anydb: infra catalog CDC feed failed, rebuilding from checkpoint {}: {err}",
+          ts.get()
+        );
+        let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
+        let _ = watch.publish_invalidation(InvalidationKey::All, ts);
+        cdc = cdc::build_feed(cfg, &engine, ts);
       }
     }
     while let Ok(msg) = input.source.try_recv() {
@@ -512,6 +557,9 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
       }
     }
     sleep(Duration::from_millis(10)).await;
+  }
+  if let Some(feed) = cdc.as_mut() {
+    feed.abort();
   }
   collector.drain_limit_with(usize::MAX, &mut mirror);
   let shutdown_abort = AbortSource::new();

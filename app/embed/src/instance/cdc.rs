@@ -7,44 +7,107 @@
 //! remains in the runtime assembly.
 
 use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, Tso};
-use anydb_catalog::{MetaStream, autoid_parts};
-use anydb_cdc::{CdcChange, CdcChangeBatch, CdcPipeline, InvalidationKey, PipelineCfg};
+use anydb_catalog::{MetaStream, parse_autoid_key};
+use anydb_cdc::{
+  CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
+};
 use anydb_kv::{GrpcCdcSource, MockCluster};
 use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget, TenantStream};
+use hio::{
+  Either, JoinHandle,
+  chan::{MAsyncRx, TryRecvErr, mpmc},
+  select, spawn_local,
+};
+use hio_sync::AbortSource;
 
-use crate::{config::AnyDbConfig, engine::EngineCtx};
+use super::AnyDbInstance;
+use crate::{
+  config::AnyDbConfig,
+  engine::{EngineCtx, RuntimeInvalidation},
+  error::Error,
+};
+
+/// Depth of the poller-to-Infra ring.
+const CDC_READY_CAP: usize = 4;
+
+/// One result produced by the background poller.
+type CdcReady = anydb_cdc::Result<CdcChangeBatch>;
 
 /// Persistent ordered CDC feed consumed by the Infra core in either mock or real mode.
 pub(crate) enum CdcFeed {
-  /// In-memory mock CDC stream.
+  /// In-memory mock CDC stream polled synchronously for deterministic tests.
   Mock(Box<CdcPipeline<MockCluster>>),
-  /// Real gRPC TiCDC stream.
-  Grpc(Box<CdcPipeline<GrpcCdcSource>>),
+  /// Real gRPC TiCDC stream drained from a background poller.
+  Grpc(GrpcFeed),
+}
+
+/// Background real-cluster poller and its ready-result ring.
+pub(crate) struct GrpcFeed {
+  /// Cancellation source raced by the background poll loop.
+  abort: AbortSource,
+  /// Ready batches and terminal failures produced by the poller.
+  rx: MAsyncRx<mpmc::Ring<CdcReady>>,
+  /// Local task owning the pipeline, aborted on shutdown and drop.
+  task: Option<JoinHandle<()>>,
 }
 
 impl CdcFeed {
-  /// Polls one ordered transaction-aligned batch.
+  /// Returns the next ordered batch, or `None` when the poller has nothing ready.
+  ///
+  /// The mock feed polls synchronously so mock tests stay deterministic. The
+  /// real feed only drains its ready ring, so a slow PD region discovery never
+  /// cancels or blocks the Infra loop.
   ///
   /// # Errors
   ///
   /// Forwards the pipeline abort, ordering or spill-buffer failure.
-  pub(crate) async fn poll(&mut self) -> anydb_cdc::Result<CdcChangeBatch> {
+  pub(crate) async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
     match self {
-      Self::Mock(pipeline) => Box::pin(pipeline.poll()).await,
-      Self::Grpc(pipeline) => Box::pin(pipeline.poll()).await,
+      Self::Mock(pipeline) => Box::pin(pipeline.poll()).await.map(Some),
+      Self::Grpc(feed) => match feed.rx.try_recv() {
+        Ok(Ok(batch)) => Ok(Some(batch)),
+        Ok(Err(err)) => Err(err),
+        Err(TryRecvErr::Empty) => Ok(None),
+        Err(TryRecvErr::Closed) => Err(AnydbCdcError::Aborted),
+      },
+    }
+  }
+
+  /// Cancels the feed and stops its background poller.
+  pub(crate) fn abort(&mut self) {
+    match self {
+      Self::Mock(pipeline) => pipeline.abort(),
+      Self::Grpc(feed) => {
+        feed.abort.abort();
+        if let Some(task) = feed.task.take() {
+          task.abort();
+        }
+      }
     }
   }
 }
 
+impl Drop for CdcFeed {
+  fn drop(&mut self) {
+    self.abort();
+  }
+}
+
 /// Builds the Infra core's catalog feed when CDC is enabled.
-pub(crate) fn build_feed(cfg: &AnyDbConfig, engine: &EngineCtx) -> Option<CdcFeed> {
+///
+/// The feed starts at `start_ts`, which a real cluster captures before its
+/// catalog reload so no committed event is skipped. `filter_loop` stays off:
+/// metadata written by inbound replication (`txn_source` 1..=15) still has to
+/// invalidate worker caches, and the replication sink suppresses its own echo.
+pub(crate) fn build_feed(cfg: &AnyDbConfig, engine: &EngineCtx, start_ts: Tso) -> Option<CdcFeed> {
   if !cfg.cdc_enabled {
     return None;
   }
-  let mut pipeline_cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
+  let mut pipeline_cfg = PipelineCfg::new(EngineKind::Pg, start_ts);
   pipeline_cfg.old_value = false;
+  pipeline_cfg.filter_loop = false;
   if let Some(client) = &engine.real_client {
-    Some(CdcFeed::Grpc(Box::new(CdcPipeline::from_client(
+    Some(CdcFeed::Grpc(spawn_grpc_feed(CdcPipeline::from_client(
       client,
       pipeline_cfg,
     ))))
@@ -54,6 +117,54 @@ pub(crate) fn build_feed(cfg: &AnyDbConfig, engine: &EngineCtx) -> Option<CdcFee
       engine.keyspace.clone(),
       pipeline_cfg,
     ))))
+  }
+}
+
+/// Spawns the persistent poller of one real TiCDC feed.
+///
+/// Only the poller awaits `EventFeedV2`; the Infra loop drains its ready ring,
+/// so a long PD region registration never cancels the gRPC stream.
+fn spawn_grpc_feed(pipeline: CdcPipeline<GrpcCdcSource>) -> GrpcFeed {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let (tx, rx) = mpmc::bounded_async(CDC_READY_CAP);
+  let task = spawn_local(async move {
+    let mut pipeline = pipeline;
+    loop {
+      let result = match select(pipeline.poll(), token.aborted()).await {
+        Either::Left(result) => result,
+        Either::Right(()) => {
+          pipeline.abort();
+          break;
+        }
+      };
+      let terminal = result.is_err();
+      if tx.send(result).await.is_err() || terminal {
+        break;
+      }
+    }
+  });
+  GrpcFeed {
+    abort,
+    rx,
+    task: Some(task),
+  }
+}
+
+impl AnyDbInstance {
+  /// Marks every catalog cache dirty and restarts the feed after a poll failure.
+  pub(crate) fn recover_cdc(&mut self, err: anydb_cdc::Error) -> Error {
+    let ts = Tso::new(self.cdc_checkpoint);
+    log::warn!(
+      "anydb: catalog CDC feed failed, rebuilding from checkpoint {}: {err}",
+      ts.get()
+    );
+    let _ = self
+      .engine
+      .apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
+    let _ = self.publish_key(InvalidationKey::All, ts);
+    self.cdc = build_feed(&self.cfg, &self.engine, ts);
+    Error::Cdc(err)
   }
 }
 
@@ -69,7 +180,7 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
     out_li.push(tenant_key(msg));
     return;
   }
-  if let Some((tenant_id, db_id, seq_id)) = autoid_parts(key) {
+  if let Some((tenant_id, db_id, seq_id)) = parse_autoid_key(key) {
     out_li.push(InvalidationKey::AutoId {
       tenant_id: TenantId::new(tenant_id),
       db_id: DatabaseId::new(db_id),

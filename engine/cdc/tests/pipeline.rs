@@ -644,6 +644,37 @@ fn spill_overflow_rejects_the_whole_source_frame() -> TestResult {
 }
 
 #[test]
+fn retrying_after_spill_overflow_never_drops_or_skips() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    for idx in 0..3_u8 {
+      commit_put(&cluster, &row_key(&[idx]), b"v", 0).await?;
+    }
+    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
+    cfg.batch_max = 1;
+    cfg.spill_cap = 2;
+    let mut pipeline = CdcPipeline::new(cluster.clone(), codec, cfg);
+    // The rejected frame stays pending, so a retry reports the same overflow
+    // instead of polling past it and emitting an advanced empty watermark.
+    for _ in 0..3 {
+      assert!(matches!(
+        pipeline.poll().await,
+        Err(Error::SpillOverflow {
+          cap: 2,
+          incoming: 3
+        })
+      ));
+      assert_eq!(pipeline.resolved_ts(), Tso::ZERO);
+      assert_eq!(pipeline.spill_cnt(), 0);
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn emit_rejects_a_control_plane_slot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

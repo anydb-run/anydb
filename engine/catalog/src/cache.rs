@@ -15,7 +15,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::KeyRange;
+use anydb_base::{DatabaseId, KeyRange, TableId, TenantId};
 use anydb_kv::CdcEvent;
 use ihash::HashMap;
 
@@ -278,6 +278,34 @@ impl CatalogCache {
     let mut dropped = 0;
     self.entry.remove_where(|key, _| {
       let hit = key.tenant_id == tenant_id && key.db_id == db_id;
+      if hit {
+        dropped += 1;
+      }
+      hit
+    });
+    dropped
+  }
+
+  /// Drops every cached schema entry of one table and returns the evicted count.
+  ///
+  /// A partition change addresses the table without naming its schema, so every
+  /// schema entry is swept while the global watermark advances once. A cold load
+  /// that read the table before the delete therefore cannot write it back.
+  pub fn remove_table_id(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table_id: TableId,
+  ) -> usize {
+    let tick = self.epoch_tick.get().saturating_add(1);
+    self.epoch_tick.set(tick);
+    self.global_floor.set(tick);
+    self.min_epoch.borrow_mut().clear();
+    let mut dropped = 0;
+    self.entry.remove_where(|key, _| {
+      let hit = key.tenant_id == tenant_id.get()
+        && key.db_id == db_id.get()
+        && key.table_id == table_id.get();
       if hit {
         dropped += 1;
       }

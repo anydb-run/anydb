@@ -1,6 +1,12 @@
 //! Cross-core key/prefix notification hooks for metadata and blocked consumers.
 
-use std::error;
+use std::{
+  error, io,
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
+};
 
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
 use anydb_cdc::{
@@ -38,6 +44,31 @@ impl RemoteWake for OriginWake {
   fn wake_from_core(&self, src_core: CoreId) -> IoResult<()> {
     assert_eq!(src_core, self.0);
     Ok(())
+  }
+}
+
+/// Wake handle that fails a fixed number of notifications, then succeeds.
+#[derive(Clone)]
+struct FlakyWake(Arc<AtomicUsize>);
+
+impl FlakyWake {
+  fn new(failures: usize) -> Self {
+    Self(Arc::new(AtomicUsize::new(failures)))
+  }
+
+  fn fail_next(&self) {
+    self.0.store(1, Ordering::Release);
+  }
+}
+
+impl RemoteWake for FlakyWake {
+  fn wake(&self) -> IoResult<()> {
+    let remaining = self.0.load(Ordering::Acquire);
+    if remaining == 0 {
+      return Ok(());
+    }
+    self.0.store(remaining - 1, Ordering::Release);
+    Err(io::Error::other("injected wake failure").into())
   }
 }
 
@@ -343,6 +374,60 @@ fn gate_can_drive_the_real_executor_state() -> TestResult {
   assert_eq!(state.load(), CORE_SLEEPING);
   router.finish_sleep(1)?;
   assert_eq!(state.load(), CORE_RUNNING);
+  Ok(())
+}
+
+#[test]
+fn newer_key_never_overtakes_a_pending_merged_all() -> TestResult {
+  let wake = FlakyWake::new(0);
+  let watcher = ChangeWatcher::new(0, vec![FlakyWake::new(0), wake.clone()], 3)?;
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_sys_meta(1, b"sys/".to_vec())?;
+
+  // Fill the ring until one invalidation is downgraded to a dirty mark.
+  let mut dirty_ts = 0_u64;
+  for ts in 10..=40_u64 {
+    let report = router.publish_invalidation(tenant(), Tso::new(ts))?;
+    if report.queued_core_cnt == 0 {
+      dirty_ts = ts;
+      break;
+    }
+  }
+  assert_ne!(dirty_ts, 0, "the ring must fill within four publications");
+  drain_one(&worker_li, 1)?;
+  drain_one(&worker_li, 1)?;
+  // Put the worker to sleep so the next notification reaches the wake backend,
+  // and fail it: the merged `All` is queued but its dirty mark survives while a
+  // ring slot is still free.
+  assert!(router.prepare_sleep(1, || false)?);
+  wake.fail_next();
+  let newer_ts = dirty_ts + 10;
+  assert!(
+    router
+      .publish_invalidation(schema(), Tso::new(newer_ts))
+      .is_err()
+  );
+
+  router.pump(8)?;
+  let mut out_li = Vec::new();
+  let worker = worker_li
+    .iter()
+    .find(|worker| worker.core() == 1)
+    .ok_or("core 1 worker")?;
+  worker.drain(&mut out_li, 8)?;
+  let all_li: Vec<Tso> = out_li
+    .iter()
+    .filter(|event| event.invalidation() == Some(InvalidationKey::All))
+    .map(|event| event.resolved_ts)
+    .collect();
+  assert_eq!(all_li, vec![Tso::new(dirty_ts), Tso::new(newer_ts)]);
+  assert!(
+    !out_li
+      .iter()
+      .any(|event| event.resolved_ts == Tso::new(newer_ts)
+        && event.invalidation() != Some(InvalidationKey::All)),
+    "the newer key must be folded into the merged All"
+  );
   Ok(())
 }
 

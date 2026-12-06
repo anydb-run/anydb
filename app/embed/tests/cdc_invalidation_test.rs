@@ -8,14 +8,20 @@
 use std::{error, rc::Rc, time::Instant};
 
 use anydb::{
-  AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, QueryOutcome, RuntimeInvalidation,
-  auth::auth_lookup, own_output,
+  AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, Error as AnydbError, QueryOutcome,
+  RuntimeInvalidation, auth::auth_lookup, own_output,
 };
-use anydb_base::{RoleId, RoleScope, TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_cdc::InvalidationKey;
+use anydb_base::{
+  ColId, DatabaseId, EngineKind, Error, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId,
+  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso,
+};
+use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableKey};
+use anydb_cdc::{Error as AnydbCdcError, InvalidationKey};
+use anydb_kv::{TiKvTxn, TxnCfg};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use hipstr::LocalHipStr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -110,10 +116,10 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
       )
       .await?;
     let mut renamed = tenant.clone();
-    renamed.name = hipstr::LocalHipStr::from("cdc_t2");
+    renamed.name = LocalHipStr::from("cdc_t2");
     engine.update_tenant(&renamed).await?;
     let mut renamed_role = role.clone();
-    renamed_role.name = hipstr::LocalHipStr::from("cdc_u2");
+    renamed_role.name = LocalHipStr::from("cdc_u2");
     engine.alter_role(&renamed_role).await?;
 
     let auth = auth_lookup(tenant.clone(), db.clone(), role.clone())
@@ -236,6 +242,144 @@ fn second_node_converges_after_applying_cdc_invalidation() -> TestResult {
   Ok(())
 }
 
+/// Builds one table descriptor for cache-eviction tests.
+fn partition_table(
+  tenant_id: u64,
+  db_id: u64,
+  schema_id: u64,
+  table_id: u64,
+) -> anydb_catalog::TableMeta {
+  anydb_catalog::TableMeta {
+    tenant_id: TenantId::new(tenant_id),
+    db_id: DatabaseId::new(db_id),
+    schema_id: SchemaId::new(schema_id),
+    table_id: TableId::new(table_id),
+    name: "t".into(),
+    pg_oid: 20_000,
+    phys_table_id: 1024,
+    scope_id: None,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+    constraint_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+#[test]
+fn partition_invalidation_evicts_a_non_zero_schema_entry() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+    let cache = engine.catalog.cache();
+    cache.put(partition_table(1, 2, 7, 42));
+    cache.put(partition_table(1, 2, 8, 42));
+    cache.put(partition_table(1, 2, 7, 43));
+    assert_eq!(cache.len(), 3);
+
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Partition {
+        tenant_id: TenantId::new(1),
+        db_id: DatabaseId::new(2),
+        table_id: TableId::new(42),
+      },
+      Tso::new(9),
+    ));
+
+    assert_eq!(
+      cache.len(),
+      1,
+      "every schema entry of the partitioned table must be evicted"
+    );
+    let survivor = TableKey::new(
+      TenantId::new(1),
+      DatabaseId::new(2),
+      SchemaId::new(7),
+      TableId::new(43),
+    );
+    assert!(cache.get(survivor).is_some());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn cdc_checkpoint_advances_on_empty_frames() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    // Drain the bootstrap catalog writes so later frames carry no metadata row.
+    for _ in 0..8 {
+      instance.infra_tick().await?;
+      let _ = drain_in_order(&instance);
+    }
+    let engine = instance.engine_handle();
+    let _ = engine.tso.tso().await?;
+    let before = instance.cdc_checkpoint();
+    instance.infra_tick().await?;
+    assert!(
+      instance.cdc_checkpoint() > before,
+      "an empty resolved-timestamp frame must still advance the checkpoint"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn cdc_poll_failure_marks_engine_and_workers_dirty() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let engine = instance.engine_handle();
+    let cache = engine.catalog.cache();
+    cache.put(partition_table(1, 2, 7, 42));
+
+    // One transaction with more changes than the spill bound forces a
+    // `SpillOverflow` on the very first Infra poll.
+    let mut txn = TiKvTxn::begin_mock(
+      engine.cluster.clone(),
+      engine.keyspace.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    for idx in 0..=anydb_cdc::DEFAULT_SPILL_CAP {
+      let mut key = b"overflow/".to_vec();
+      key.extend_from_slice(&u64::try_from(idx)?.to_be_bytes());
+      txn.put(&key, b"v")?;
+    }
+    txn.commit().await?;
+
+    let err = instance
+      .infra_tick()
+      .await
+      .expect_err("the oversized source frame must surface as a CDC failure");
+    assert!(matches!(
+      err,
+      AnydbError::Cdc(AnydbCdcError::SpillOverflow { .. })
+    ));
+    assert!(
+      cache.is_empty(),
+      "a poll failure must clear the local metadata cache"
+    );
+    let invalidation_li = instance.drain_invalidation(1);
+    assert!(
+      invalidation_li.contains(&InvalidationKey::All),
+      "every worker must receive a full invalidation"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
 #[test]
 fn runtime_invalidation_fences_the_catalog_epoch() -> TestResult {
   let rt = rt()?;
@@ -245,10 +389,10 @@ fn runtime_invalidation_fences_the_catalog_epoch() -> TestResult {
     let before = engine.bump_catalog_epoch();
     let applied = engine.apply_invalidation(RuntimeInvalidation {
       key: InvalidationKey::Table {
-        tenant_id: anydb_base::TenantId::new(1),
-        db_id: anydb_base::DatabaseId::new(1),
-        schema_id: anydb_base::SchemaId::new(1),
-        table_id: anydb_base::TableId::new(7),
+        tenant_id: TenantId::new(1),
+        db_id: DatabaseId::new(1),
+        schema_id: SchemaId::new(1),
+        table_id: TableId::new(7),
         new_epoch: before + 7,
       },
       commit_ts: Tso::new(5),
@@ -272,7 +416,7 @@ async fn lookup(
   auth
     .resolve_auth(
       &anydb_engine_spi::EngineLoginReq {
-        engine: anydb_base::EngineKind::Pg,
+        engine: EngineKind::Pg,
         role_name: role,
         database_name: database,
         tenant_hint: Some(tenant),
@@ -316,14 +460,14 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
       .acquire_conn_lease(&first, TimeoutBudget::empty(), &token)
       .await
       .expect_err("the second slot exceeds the tenant cap");
-    assert!(matches!(err, anydb_base::Error::LimitExceeded(_)));
+    assert!(matches!(err, Error::LimitExceeded(_)));
     auth.release_conn_lease(lease).await?;
 
     let mut renamed = tenant.clone();
-    renamed.name = hipstr::LocalHipStr::from("acme2");
+    renamed.name = LocalHipStr::from("acme2");
     node_a.update_tenant(&renamed).await?;
     let mut renamed_role = role.clone();
-    renamed_role.name = hipstr::LocalHipStr::from("alice2");
+    renamed_role.name = LocalHipStr::from("alice2");
     node_a.alter_role(&renamed_role).await?;
 
     let event_li = drain_after_commit(&mut instance).await?;

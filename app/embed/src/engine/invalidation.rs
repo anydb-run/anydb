@@ -175,13 +175,13 @@ impl EngineCtx {
         db_id,
         table_id,
       } => {
-        self.apply_catalog(CatalogInvalidation {
-          tenant_id: tenant_id.get(),
-          db_id: db_id.get(),
-          schema_id: 0,
-          table_id: table_id.get(),
-          new_epoch: 0,
-        });
+        // A partition change carries no schema, so every schema entry of the
+        // table is evicted instead of a synthetic `schema_id = 0` miss.
+        let _ = self
+          .catalog
+          .cache()
+          .remove_table_id(tenant_id, db_id, table_id);
+        let _ = self.advance_catalog_epoch(0);
         let _ = self
           .tier2
           .invalidate_partition_table(tenant_id, db_id, table_id.get());
@@ -196,14 +196,15 @@ impl EngineCtx {
     } else {
       self.catalog.cache().remove(msg.table_key());
     }
+    self.advance_catalog_epoch(msg.new_epoch)
+  }
+
+  /// Advances the local catalog epoch and marks the directory stale.
+  fn advance_catalog_epoch(&self, new_epoch: u64) -> u64 {
     // The in-memory directory caches table, view, and sequence metadata, so
     // any remote DDL - not only a full-catalog event - requires a reload.
     self.dir_dirty.set(true);
-    let next = self
-      .catalog_epoch
-      .get()
-      .saturating_add(1)
-      .max(msg.new_epoch);
+    let next = self.catalog_epoch.get().saturating_add(1).max(new_epoch);
     self.catalog_epoch.set(next);
     next
   }

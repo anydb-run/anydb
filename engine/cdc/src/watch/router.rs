@@ -464,6 +464,12 @@ impl<W: RemoteWake> WatchRouter<W> {
     state.scratch_wake_li.clear();
     state.scratch_wake_mask.fill(0);
     state.scratch_pushed_mask.fill(0);
+    defer_dirty_invalidation(
+      payload,
+      resolved_ts,
+      &mut state.scratch_target,
+      &mut state.sys_meta_dirty,
+    );
     let (queued_core_cnt, woken_core_cnt, error) = deliver(
       tx_li,
       wake,
@@ -530,6 +536,12 @@ impl<W: RemoteWake> WatchRouter<W> {
     state.scratch_wake_mask.fill(0);
     state.scratch_pushed_mask.fill(0);
     let resolved_ts = front.resolved_ts;
+    defer_dirty_invalidation(
+      &front.payload,
+      resolved_ts,
+      &mut front.target_li,
+      &mut state.sys_meta_dirty,
+    );
     let (queued_core_cnt, woken_core_cnt, error) = deliver(
       tx_li,
       wake,
@@ -678,6 +690,30 @@ impl<W: RemoteWake> WatchRouter<W> {
       report_matched,
     });
   }
+}
+
+/// Defers an invalidation for every core that still owes a merged `All`.
+///
+/// A slow core holds one `sys_meta_dirty` mark until its ring recovers. Sending
+/// a newer key ahead of that mark would let the worker observe the newer key
+/// before the full invalidation, so the key is folded into the mark instead.
+fn defer_dirty_invalidation(
+  payload: &WatchPayload,
+  resolved_ts: Tso,
+  target_li: &mut Vec<(usize, WatchKind)>,
+  dirty_li: &mut [Option<Tso>],
+) {
+  if !matches!(payload, WatchPayload::Invalidation(_)) {
+    return;
+  }
+  target_li.retain(|(target_core, _)| {
+    if dirty_li.get(*target_core).is_some_and(Option::is_some) {
+      merge_dirty(dirty_li, *target_core, resolved_ts);
+      false
+    } else {
+      true
+    }
+  });
 }
 
 /// Merges one resolved timestamp into the per-core full-invalidation mark.

@@ -4,8 +4,8 @@ mod cdc;
 mod session;
 mod topology;
 
-use core::{cell::RefCell, mem::take, time::Duration};
-use std::{path::PathBuf, rc::Rc, time::Instant};
+use core::{cell::RefCell, mem::take};
+use std::{path::PathBuf, rc::Rc};
 
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
 use anydb_catalog::{CatalogInvalidation, DatabaseMeta, RoleMeta, TenantMeta};
@@ -26,7 +26,9 @@ use hio::{
 };
 use hio_sync::AbortSource;
 pub use session::{SessionHandle, own_output};
-use topology::{CONTROL_RING_CAP, MESH_RING_CAP, USAGE_RING_CAP};
+use topology::{
+  CONTROL_RING_CAP, MESH_RING_CAP, USAGE_FLUSH_TIMEOUT_MS, USAGE_RING_CAP, usage_flush_budget,
+};
 pub use topology::{
   CoreBoot, CoreRole, CoreSpec, InvalidationRx, run_topology, run_topology_with_plugins,
   run_topology_with_plugins_and_usage,
@@ -56,8 +58,6 @@ pub const DEFAULT_TEST_DATABASE: &str = "test";
 pub const DEFAULT_ROLE: &str = "anydb";
 /// Interval between retention prunes of the in-memory usage rollup.
 pub(crate) const USAGE_PRUNE_INTERVAL_MS: u64 = 60_000;
-/// Bounded deadline granted to one usage flush pass.
-const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
 
 /// Wake handle for the in-process watcher.
 ///
@@ -71,16 +71,6 @@ impl RemoteWake for NoopWake {
   fn wake(&self) -> IoResult<()> {
     Ok(())
   }
-}
-
-/// Builds a bounded statement budget for one usage flush round.
-fn usage_flush_budget(interval_ms: u64) -> TimeoutBudget {
-  let wait_ms = interval_ms.max(USAGE_FLUSH_TIMEOUT_MS);
-  TimeoutBudget::new(
-    Some(Instant::now() + Duration::from_millis(wait_ms)),
-    None,
-    None,
-  )
 }
 
 /// Worker request forwarded to the Infra core.
@@ -312,16 +302,20 @@ impl AnyDbInstance {
     let cfg = cfg.validate()?;
     let guard = SingletonGuard::acquire()?;
     let core_li = select_core_li(&cfg)?;
-    let engine = Rc::new(if cfg.is_mock() {
+    let (engine, cdc_start_ts) = if cfg.is_mock() {
       let ctx = EngineCtx::new_mock(&cfg)?;
       ctx.apply_plugin_set(plugin_set)?;
-      ctx
+      (ctx, Tso::ZERO)
     } else {
       let ctx = EngineCtx::new_real(&cfg).await?;
       ctx.apply_plugin_set(plugin_set)?;
+      // Capture the feed start before the catalog reload, so an object event
+      // committed between boot and the snapshot is replayed, never skipped.
+      let start_ts = Tso::new(ctx.tso.tso().await?);
       let _ = ctx.reload_catalog(TimeoutBudget::empty()).await?;
-      ctx
-    });
+      (ctx, start_ts)
+    };
+    let engine = Rc::new(engine);
     let (tenant, database, role) = engine
       .seed(
         DEFAULT_TENANT,
@@ -350,7 +344,7 @@ impl AnyDbInstance {
     let usage_collector = usage_receiver.into_collector(u64::from(engine.node_id), unix_now_ms());
     let usage_store = engine.usage_store();
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
-    let cdc = cdc::build_feed(&cfg, &engine);
+    let cdc = cdc::build_feed(&cfg, &engine, cdc_start_ts);
     Ok(Self {
       cfg,
       core_li,
@@ -369,7 +363,7 @@ impl AnyDbInstance {
       control_tx,
       control_rx,
       cdc,
-      cdc_checkpoint: 0,
+      cdc_checkpoint: cdc_start_ts.get(),
       gc_lease_epoch: 1,
       gc_owner_id: LeaseOwnerId::generate(),
       last_gc_ms: 0,
@@ -562,19 +556,26 @@ impl AnyDbInstance {
     }
     let mut sent = 0_usize;
     let mut invalidation_li: Vec<InvalidationKey> = Vec::new();
-    if let Some(feed) = &mut self.cdc {
-      let batch = feed.poll().await.map_err(Error::Cdc)?;
-      for change in &batch.change_li {
-        invalidation_li.clear();
-        cdc::push_change_invalidation_li(change, &mut invalidation_li);
-        for &key in &invalidation_li {
-          let _ = self
-            .engine
-            .apply_invalidation(RuntimeInvalidation::from_key(key, change.commit_ts));
-          sent = sent.saturating_add(self.publish_key(key, change.commit_ts));
+    let polled = match self.cdc.as_mut() {
+      Some(feed) => feed.next().await,
+      None => Ok(None),
+    };
+    match polled {
+      Ok(Some(batch)) => {
+        for change in &batch.change_li {
+          invalidation_li.clear();
+          cdc::push_change_invalidation_li(change, &mut invalidation_li);
+          for &key in &invalidation_li {
+            let _ = self
+              .engine
+              .apply_invalidation(RuntimeInvalidation::from_key(key, change.commit_ts));
+            sent = sent.saturating_add(self.publish_key(key, change.commit_ts));
+          }
         }
-        self.cdc_checkpoint = self.cdc_checkpoint.max(change.commit_ts.get());
+        self.cdc_checkpoint = self.cdc_checkpoint.max(batch.resolved_ts.get());
       }
+      Ok(None) => {}
+      Err(err) => return Err(self.recover_cdc(err)),
     }
     if self.watch.has_pending().unwrap_or(false) {
       let _ = self.watch.pump(DEFAULT_PENDING_CAP);
@@ -638,6 +639,9 @@ impl AnyDbInstance {
     }
     let _ = self.flush_usage_store().await?;
     self.usage_abort.abort();
+    if let Some(feed) = self.cdc.as_mut() {
+      feed.abort();
+    }
     let _ = self.drain_worker_req();
     self.engine.stop_all_subscription();
     self.shutdown = true;
@@ -725,6 +729,9 @@ impl AnyDbInstance {
 impl Drop for AnyDbInstance {
   fn drop(&mut self) {
     self.usage_abort.abort();
+    if let Some(feed) = self.cdc.as_mut() {
+      feed.abort();
+    }
   }
 }
 

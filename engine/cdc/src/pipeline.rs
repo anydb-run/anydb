@@ -21,7 +21,8 @@ use std::collections::VecDeque;
 use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_kv::{
-  CdcClient, CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KvIdentity, TiKvClient,
+  CdcBatch, CdcClient, CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KvIdentity,
+  TiKvClient,
 };
 use hio::{Either, select};
 use hio_sync::{AbortSource, AbortToken};
@@ -179,6 +180,8 @@ pub struct CdcPipeline<S> {
   batch_max: usize,
   spill_cap: usize,
   spill_li: VecDeque<CdcChange>,
+  /// Source frame rejected by the spill bound, retried before a fresh poll.
+  pending_raw: Option<CdcBatch>,
   source_resolved_ts: Tso,
   emitted_ts: Tso,
   abort: AbortSource,
@@ -207,6 +210,7 @@ impl<S: CdcSource> CdcPipeline<S> {
       batch_max,
       spill_cap,
       spill_li: VecDeque::new(),
+      pending_raw: None,
       source_resolved_ts: cfg.start_ts,
       emitted_ts: cfg.start_ts,
       abort: AbortSource::new(),
@@ -317,24 +321,25 @@ impl<S: CdcSource> CdcPipeline<S> {
     if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
       return Err(Error::Aborted);
     }
-    let abort = self.abort.token();
-    let inner = select(self.client.poll(), abort.aborted());
-    let raw = match external {
-      Some(external) => match select(inner, external.aborted()).await {
-        Either::Left(Either::Left(result)) => result?,
-        Either::Left(Either::Right(())) | Either::Right(()) => {
-          return Err(Error::Aborted);
+    let raw = match self.pending_raw.take() {
+      Some(raw) => raw,
+      None => {
+        let abort = self.abort.token();
+        let inner = select(self.client.poll(), abort.aborted());
+        match external {
+          Some(external) => match select(inner, external.aborted()).await {
+            Either::Left(Either::Left(result)) => result?,
+            Either::Left(Either::Right(())) | Either::Right(()) => {
+              return Err(Error::Aborted);
+            }
+          },
+          None => match inner.await {
+            Either::Left(result) => result?,
+            Either::Right(()) => return Err(Error::Aborted),
+          },
         }
-      },
-      None => match inner.await {
-        Either::Left(result) => result?,
-        Either::Right(()) => return Err(Error::Aborted),
-      },
+      }
     };
-    // Zero means the frame carried no watermark hint, not a regression.
-    if raw.resolved_ts != 0 {
-      self.source_resolved_ts = self.source_resolved_ts.max(Tso::new(raw.resolved_ts));
-    }
     // Reject the whole frame before consuming it: a change below the emitted
     // watermark would break monotonicity, and a frame that does not fit the
     // spill bound must never grow the buffer past its declared capacity.
@@ -354,10 +359,17 @@ impl<S: CdcSource> CdcPipeline<S> {
       })
       .count();
     if self.spill_cap > 0 && self.spill_li.len().saturating_add(kept) > self.spill_cap {
+      self.pending_raw = Some(raw);
       return Err(Error::SpillOverflow {
         cap: self.spill_cap,
         incoming: kept,
       });
+    }
+    // Only an accepted frame may advance the source watermark; a rejected
+    // frame is retried from `pending_raw` instead of being skipped.
+    // Zero means the frame carried no watermark hint, not a regression.
+    if raw.resolved_ts != 0 {
+      self.source_resolved_ts = self.source_resolved_ts.max(Tso::new(raw.resolved_ts));
     }
     for event in raw.event_li {
       let change = change_of(event);

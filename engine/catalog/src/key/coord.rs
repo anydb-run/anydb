@@ -90,7 +90,7 @@ pub fn autoid_key(tenant_id: u64, db_id: u64, seq_id: u64) -> Vec<u8> {
 }
 
 /// Splits one `SYS_AUTOID` row key into `(tenant, database, sequence)`.
-pub fn autoid_parts(key: &[u8]) -> Option<(u64, u64, u64)> {
+pub fn parse_autoid_key(key: &[u8]) -> Option<(u64, u64, u64)> {
   let tail = strip_table_prefix(key, SYS_AUTOID)?;
   if tail.len() != 3 * ID_LEN {
     return None;
