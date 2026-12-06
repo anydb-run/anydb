@@ -4,7 +4,7 @@
 use std::{borrow::Cow, error};
 
 use anydb_base::{SqlDecimal, SqlType};
-use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, SchemaHint};
+use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
 use anydb_kv::{
   CoprValue, DagPlan, PagingRamp, column_ref, compare, compile_expr_ir, decode_select, field_type,
   float_literal, int_literal, uint_literal, vector_literal,
@@ -46,7 +46,7 @@ fn chunk_decimal(int_cnt: u8, frac_cnt: u8, negative: u8, word_li: &[u32]) -> [u
 }
 
 #[test]
-fn dag_request_flattens_executors_and_populates_offsets() -> TestResult {
+fn dag_request_flatten_executor_and_populate_offset() -> TestResult {
   let plan = DagPlan::table_scan(1024, vec![column(1, 8), column(2, 253)])
     .with_selection(vec![compare(
       BinaryOp::Gt,
@@ -85,7 +85,7 @@ fn index_scan_encodes_primary_column_alignment() -> TestResult {
 }
 
 #[test]
-fn literals_use_tikv_big_endian_encoding() -> TestResult {
+fn literal_use_tikv_big_endian_encoding() -> TestResult {
   assert_eq!(int_literal(7).val, encode_i64(7).to_vec());
   assert_eq!(column_ref(3, SqlType::Int8).val, encode_i64(3).to_vec());
   assert_eq!(uint_literal(9).val, 9u64.to_be_bytes().to_vec());
@@ -127,7 +127,7 @@ fn field_type_maps_vector_unsigned_and_collation() {
 }
 
 #[test]
-fn compile_node_dispatches_typed_signatures() -> TestResult {
+fn compile_node_dispatch_typed_signature() -> TestResult {
   let node_li = [
     ExprNode::Column(0),
     ExprNode::Float8(1.5),
@@ -163,7 +163,7 @@ fn compile_node_dispatches_typed_signatures() -> TestResult {
 }
 
 #[test]
-fn decode_select_reads_chunk_columns() -> TestResult {
+fn decode_select_read_chunk_column() -> TestResult {
   let mut row_data = Vec::new();
   // Column 0: two rows, one null, fixed eight-byte values.
   row_data.extend_from_slice(&2u32.to_le_bytes());
@@ -247,7 +247,7 @@ fn field_type_descriptor_round_trips_from_column_info() {
 }
 
 #[test]
-fn decode_chunk_without_row_meta_uses_column_headers() -> TestResult {
+fn decode_chunk_without_row_meta_uses_column_header() -> TestResult {
   let mut row_data = Vec::new();
   // Int64 column: two rows.
   row_data.extend_from_slice(&2u32.to_le_bytes());
@@ -331,7 +331,7 @@ fn decode_chunk_keeps_blob_and_unsigned_lossless() -> TestResult {
 }
 
 #[test]
-fn decode_default_rows_inside_chunk_data() -> TestResult {
+fn decode_default_row_inside_chunk_data() -> TestResult {
   let mut row_data = Vec::new();
   encode_value(&KeyDatum::Int(5), &mut row_data)?;
   encode_value(&KeyDatum::Bytea(Cow::Borrowed(b"x")), &mut row_data)?;
@@ -358,7 +358,7 @@ fn decode_default_rows_inside_chunk_data() -> TestResult {
 }
 
 #[test]
-fn avg_and_group_by_expand_output_offsets() -> TestResult {
+fn avg_and_group_by_expand_output_offset() -> TestResult {
   let plan = DagPlan::table_scan(1024, vec![column(1, 8), column(2, 253)]).with_aggregation(
     vec![column_ref(1, SqlType::Text)],
     vec![anydb_kv::aggregate(
@@ -409,13 +409,13 @@ fn like_encodes_the_integer_escape_child() -> TestResult {
 fn decode_chunk_decodes_temporal_and_duration_cell() -> TestResult {
   // 2024-02-29 is Unix day 19782, the leap-day edge of the calendar.
   let day = 19_782_i64;
-  let date_bits = (2024_u64 << 50) | (2 << 46) | (29 << 41);
-  let stamp_bits = date_bits | (12 << 36) | (34 << 30) | (56 << 24) | (789_012 << 4);
+  let date_bit = (2024_u64 << 50) | (2 << 46) | (29 << 41);
+  let stamp_bit = date_bit | (12 << 36) | (34 << 30) | (56 << 24) | (789_012 << 4);
   let micro = day * 86_400_000_000 + (12 * 3_600 + 34 * 60 + 56) * 1_000_000 + 789_012;
   let nano_sec = 1_500_000_000_i64;
   let cell_li = [
-    date_bits.to_le_bytes(),
-    stamp_bits.to_le_bytes(),
+    date_bit.to_le_bytes(),
+    stamp_bit.to_le_bytes(),
     nano_sec.to_le_bytes(),
     nano_sec.to_le_bytes(),
   ];
@@ -541,7 +541,7 @@ fn decode_default_decodes_temporal_duration_and_decimal() -> TestResult {
 }
 
 #[test]
-fn temporal_field_types_and_unsigned_flag() {
+fn temporal_field_type_and_unsigned_flag() {
   assert_eq!(field_type(SqlType::Date).tp, 10);
   assert_eq!(field_type(SqlType::Time).tp, 11);
   assert_eq!(field_type(SqlType::Interval).tp, 11);
@@ -551,9 +551,88 @@ fn temporal_field_types_and_unsigned_flag() {
 }
 
 #[test]
-fn vector_literal_rejects_non_finite_elements() {
+fn vector_literal_reject_non_finite_element() {
   assert!(vector_literal(&[f32::NAN]).is_err());
   assert!(vector_literal(&[f32::INFINITY]).is_err());
   assert!(vector_literal(&[1.0, f32::NEG_INFINITY]).is_err());
   assert!(vector_literal(&[1.0, 2.0]).is_ok());
+}
+
+#[test]
+fn json_field_type_uses_the_json_tag() {
+  for kind in [SqlType::Json, SqlType::Jsonb] {
+    assert_eq!(field_type(kind).tp, 245);
+  }
+}
+
+#[test]
+fn descending_index_scan_plan_is_detected_and_encoded() -> TestResult {
+  let mut plan = DagPlan::index_scan(1024, 7, vec![column(3, 253)], false, Vec::new());
+  let anydb_kv::ExecNode::IndexScan { desc, .. } = &mut plan.root else {
+    return Err("index scan missing".into());
+  };
+  *desc = true;
+  assert!(plan.root.is_desc_index_scan());
+  let plan = plan.with_projection(vec![column_ref(0, SqlType::Text)]);
+  assert!(plan.root.is_desc_index_scan());
+  let req = plan.to_dag_request();
+  let Some(scan) = req.executor_li[0].idx_scan.as_ref() else {
+    return Err("encoded index scan missing".into());
+  };
+  assert!(scan.desc);
+  Ok(())
+}
+
+#[test]
+fn rounding_function_lowers_to_real_signature() -> TestResult {
+  let hint = [ColumnHint::new(SqlType::Float8)];
+  let case_li = [
+    (FuncId::Ceil, ScalarFuncSig::CeilReal),
+    (FuncId::Ceiling, ScalarFuncSig::CeilReal),
+    (FuncId::Floor, ScalarFuncSig::FloorReal),
+    (FuncId::Round, ScalarFuncSig::RoundReal),
+  ];
+  for (func, sig) in case_li {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::FuncCall {
+        id: func,
+        arg_li: 0..1,
+      },
+    ];
+    let ir = ExprIr::new(&node_li, &[ExprId(0)]);
+    let expr = compile_expr_ir(&ir, ExprId(1), &SchemaHint::new(&hint, &[]), EvalPolicy::PG)?;
+    assert_eq!(expr.sig, sig as i32);
+    let child = expr.child_li.first().ok_or("missing rounding child")?;
+    // The argument must reach TiKV as a real value, never as an integer.
+    assert_eq!(
+      child.field_type.as_ref().map(|field| field.tp),
+      Some(anydb_kv::field_type(SqlType::Float8).tp)
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn like_function_lowers_to_text_signature() -> TestResult {
+  let hint = [ColumnHint::new(SqlType::Text)];
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Text("7%"),
+    ExprNode::FuncCall {
+      id: FuncId::Like,
+      arg_li: 0..2,
+    },
+  ];
+  let ir = ExprIr::new(&node_li, &[ExprId(0), ExprId(1)]);
+  let expr = compile_expr_ir(&ir, ExprId(2), &SchemaHint::new(&hint, &[]), EvalPolicy::PG)?;
+  assert_eq!(expr.sig, ScalarFuncSig::LikeSig as i32);
+  let target = expr.child_li.first().ok_or("missing LIKE target")?;
+  assert_eq!(
+    target.field_type.as_ref().map(|field| field.tp),
+    Some(anydb_kv::field_type(SqlType::Text).tp)
+  );
+  let escape = expr.child_li.get(2).ok_or("missing LIKE escape")?;
+  assert_eq!(escape.tp, ExprType::Int64 as i32);
+  Ok(())
 }

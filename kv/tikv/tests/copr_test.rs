@@ -339,7 +339,7 @@ fn mixed_numeric_operand_uses_wider_signature() -> TestResult {
 }
 
 #[test]
-fn extended_types_widen_mixed_pushdown_signatures() {
+fn extended_type_widens_mixed_pushdown_signature() {
   let case_li = [
     (SqlType::BinaryFloat, SqlType::Float8, SqlType::Float8),
     (SqlType::BinaryFloat, SqlType::Int4, SqlType::Float8),
@@ -655,7 +655,7 @@ fn mod_uses_the_wider_operand_type() -> TestResult {
 }
 
 #[test]
-fn copr_stream_fetches_pages_on_demand_and_stops_early() -> TestResult {
+fn copr_stream_fetch_page_on_demand_and_stop_early() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -753,7 +753,7 @@ fn paging_resumes_in_physical_key_order() -> TestResult {
 }
 
 #[test]
-fn field_type_maps_stage_one_extended_types() {
+fn field_type_maps_stage_one_extended_type() {
   let shape = |kind| {
     let field = anydb_kv::field_type(kind);
     (field.tp, field.flag, field.collate)
