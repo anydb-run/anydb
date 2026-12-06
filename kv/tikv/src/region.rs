@@ -534,7 +534,7 @@ impl Default for LocalRegionCache {
 ///
 /// The first caller becomes the leader and issues the PD request; later
 /// callers receive a one-shot receiver and share the leader's result.
-pub struct SingleFlight<T> {
+pub(crate) struct SingleFlight<T> {
   pending: RefCell<PendingMap<T>>,
 }
 
@@ -563,6 +563,7 @@ impl<T> SingleFlight<T> {
   }
 
   /// Number of keys currently in flight.
+  #[cfg(test)]
   pub fn in_flight(&self) -> usize {
     self.pending.borrow().len()
   }
@@ -690,5 +691,30 @@ fn decode_region_key(raw: &[u8]) -> Vec<u8> {
   match anydb_tuple::decode_memcmp(raw) {
     Ok((decoded, _)) => decoded,
     Err(_) => raw.to_vec(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use hio::MockRuntime;
+
+  use super::SingleFlight;
+
+  #[test]
+  fn single_flight_coalesces_misses() -> Result<(), &'static str> {
+    let rt = MockRuntime::new().map_err(|_| "mock runtime")?;
+    rt.block_on(async {
+      let flight: SingleFlight<u64> = SingleFlight::new();
+      assert!(flight.wait(b"key").is_none(), "first caller leads");
+      let follower = flight.wait(b"key").ok_or("missing follower")?;
+      assert_eq!(flight.in_flight(), 1);
+      flight.complete(b"key", Ok(9));
+      match follower.await {
+        Ok(Ok(value)) => assert_eq!(value, 9),
+        _ => return Err("value not delivered"),
+      }
+      assert_eq!(flight.in_flight(), 0);
+      Ok(())
+    })
   }
 }

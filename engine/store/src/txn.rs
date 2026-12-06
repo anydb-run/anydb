@@ -18,8 +18,8 @@ use std::{
 
 use anydb_base::{LockStrength, LockWait, ScopeId, TimeoutBudget, TimeoutKind};
 use anydb_kv::{
-  GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvTxnHandle, MockCluster, MockTxn,
-  ReadMode, ScanReq, TiKvClient, TiKvTxn, TxnCfg, TxnMode, TxnView,
+  GetReq, KeyspaceCodec, KvBackend, KvClient, KvError, KvIdentity, MockCluster, MockTiKvClient,
+  ReadMode, ScanReq, TiKvClient, TiKvTxn, TxnCfg, TxnMode,
 };
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
@@ -46,9 +46,8 @@ type OverlayPair = (Vec<u8>, Option<Vec<u8>>);
 /// Borrowed overlay range bounds.
 type OverlayBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
 
-/// One snapshot scan request issued by the transaction probe.
-struct ProbeScan<'a> {
-  keyspace: &'a KeyspaceCodec,
+/// One snapshot scan request issued by a statement-level read.
+struct ScanArg<'a> {
   begin: &'a [u8],
   end: &'a [u8],
   limit: u32,
@@ -427,192 +426,10 @@ impl Default for SqlTxnCfg {
   }
 }
 
-/// Backend-facing read and restart capability shared by both transaction types.
-enum Probe {
-  /// Deterministic in-memory cluster.
-  Mock(MockCluster),
-  /// Real TiKV cluster.
-  TiKv(TiKvClient),
-}
-
-impl Probe {
-  /// Allocates one timestamp.
-  async fn tso(&self) -> Result<u64> {
-    Ok(match self {
-      Self::Mock(cluster) => cluster.tso_one(),
-      Self::TiKv(client) => client.tso().await?,
-    })
-  }
-
-  /// Starts a fresh transaction on the same backend and keyspace.
-  async fn begin(
-    &self,
-    keyspace: &KeyspaceCodec,
-    cfg: TxnCfg,
-    budget: TimeoutBudget,
-    start_ts: u64,
-  ) -> Result<KvTxnHandle> {
-    Ok(match self {
-      Self::Mock(cluster) => KvTxnHandle::Mock(
-        MockTxn::begin_at(cluster.clone(), keyspace.clone(), cfg, budget, start_ts).await?,
-      ),
-      Self::TiKv(client) => {
-        KvTxnHandle::TiKv(TiKvTxn::begin_at(client.clone(), cfg, budget, start_ts).await?)
-      }
-    })
-  }
-
-  /// Reads one logical key at a snapshot.
-  async fn get(
-    &self,
-    keyspace: &KeyspaceCodec,
-    key: &[u8],
-    ts: u64,
-    mode: ReadMode,
-    budget: TimeoutBudget,
-  ) -> Result<Option<Vec<u8>>> {
-    match self {
-      Self::Mock(cluster) => {
-        if let Some(kind) = budget.expired_kind(Instant::now()) {
-          return Err(Error::Timeout(kind));
-        }
-        Ok(cluster.get_value(&keyspace.pack_key(key), ts))
-      }
-      Self::TiKv(client) => {
-        let value_li = client
-          .get(GetReq {
-            key_li: vec![key.to_vec()],
-            ts,
-            mode,
-            budget,
-            now: Instant::now(),
-            request_source: None,
-          })
-          .await?;
-        Ok(value_li.into_iter().next().flatten())
-      }
-    }
-  }
-
-  /// Reads a batch of logical keys at a snapshot.
-  async fn batch_get(
-    &self,
-    keyspace: &KeyspaceCodec,
-    key_li: &[Vec<u8>],
-    ts: u64,
-    mode: ReadMode,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<Option<Vec<u8>>>> {
-    match self {
-      Self::Mock(cluster) => {
-        if let Some(kind) = budget.expired_kind(Instant::now()) {
-          return Err(Error::Timeout(kind));
-        }
-        Ok(
-          key_li
-            .iter()
-            .map(|key| cluster.get_value(&keyspace.pack_key(key), ts))
-            .collect(),
-        )
-      }
-      Self::TiKv(client) => Ok(
-        client
-          .get(GetReq {
-            key_li: key_li.to_vec(),
-            ts,
-            mode,
-            budget,
-            now: Instant::now(),
-            request_source: None,
-          })
-          .await?,
-      ),
-    }
-  }
-
-  /// Scans one logical range at a snapshot.
-  async fn scan(&self, arg: ProbeScan<'_>) -> Result<PairLi> {
-    match self {
-      Self::Mock(cluster) => {
-        if let Some(kind) = arg.budget.expired_kind(Instant::now()) {
-          return Err(Error::Timeout(kind));
-        }
-        let packed = arg.keyspace.pack_range(arg.begin, arg.end);
-        cluster
-          .scan_range(&packed.start, &packed.end, arg.ts, arg.limit)
-          .into_iter()
-          .map(|(physical, value)| Ok((arg.keyspace.strip_key(&physical)?.to_vec(), value)))
-          .collect::<Result<_>>()
-      }
-      Self::TiKv(client) => Ok(
-        client
-          .scan(ScanReq {
-            begin: arg.begin.to_vec(),
-            end: arg.end.to_vec(),
-            limit: arg.limit,
-            ts: arg.ts,
-            mode: arg.mode,
-            busy_threshold_ms: 0,
-            not_fill_cache: false,
-            request_source: LocalHipStr::from("internal_sql"),
-            budget: arg.budget,
-            now: Instant::now(),
-          })
-          .await?,
-      ),
-    }
-  }
-
-  /// Scans one logical range in descending key order at a snapshot.
-  async fn scan_reverse(&self, arg: ProbeScan<'_>) -> Result<PairLi> {
-    match self {
-      Self::Mock(cluster) => {
-        if let Some(kind) = arg.budget.expired_kind(Instant::now()) {
-          return Err(Error::Timeout(kind));
-        }
-        let packed = arg.keyspace.pack_range(arg.begin, arg.end);
-        cluster
-          .scan_range_reverse(&packed.start, &packed.end, arg.ts, arg.limit)
-          .into_iter()
-          .map(|(physical, value)| Ok((arg.keyspace.strip_key(&physical)?.to_vec(), value)))
-          .collect::<Result<_>>()
-      }
-      Self::TiKv(client) => Ok(
-        client
-          .scan_reverse(ScanReq {
-            begin: arg.begin.to_vec(),
-            end: arg.end.to_vec(),
-            limit: arg.limit,
-            ts: arg.ts,
-            mode: arg.mode,
-            busy_threshold_ms: 0,
-            not_fill_cache: false,
-            request_source: LocalHipStr::from("internal_sql"),
-            budget: arg.budget,
-            now: Instant::now(),
-          })
-          .await?,
-      ),
-    }
-  }
-
-  /// Whether another transaction changed or locked `key` after `start_ts`.
-  ///
-  /// A real cluster detects the collision through the `Mutation::Lock`
-  /// prewritten for every point-read key, so only the mock needs an explicit
-  /// probe here.
-  fn conflict(&self, keyspace: &KeyspaceCodec, key: &[u8], start_ts: u64) -> bool {
-    match self {
-      Self::Mock(cluster) => cluster.has_conflict(&keyspace.pack_key(key), start_ts),
-      Self::TiKv(_) => false,
-    }
-  }
-}
-
 /// One SQL transaction over TiKV.
 pub struct SqlTxn {
-  txn: KvTxnHandle,
-  probe: Probe,
+  txn: TiKvTxn<KvBackend>,
+  backend: KvBackend,
   keyspace: KeyspaceCodec,
   kv_cfg: TxnCfg,
   snapshot_ts: Option<u64>,
@@ -648,20 +465,15 @@ impl SqlTxn {
       cfg.kv.read_mode = ReadMode::RcCheckTs;
     }
     cfg.kv.wait_on_active_lock = true;
-    let txn = MockTxn::begin_at(
-      cluster.clone(),
-      keyspace.clone(),
+    let backend = KvBackend::Mock(MockTiKvClient::new(cluster, keyspace.clone()));
+    let txn = TiKvTxn::begin_at(
+      backend.clone(),
       cfg.kv,
       cfg.budget,
       cfg.snapshot_ts.unwrap_or(0),
     )
     .await?;
-    Ok(Self::new(
-      KvTxnHandle::Mock(txn),
-      Probe::Mock(cluster),
-      keyspace,
-      cfg,
-    ))
+    Ok(Self::new(txn, backend, keyspace, cfg))
   }
 
   /// Starts a transaction against a real TiKV cluster.
@@ -670,27 +482,28 @@ impl SqlTxn {
       cfg.kv.read_mode = ReadMode::RcCheckTs;
     }
     cfg.kv.wait_on_active_lock = true;
-    let keyspace = client.keyspace().clone();
+    let backend = KvBackend::TiKv(client);
+    let keyspace = backend.keyspace().clone();
     let txn = TiKvTxn::begin_at(
-      client.clone(),
+      backend.clone(),
       cfg.kv,
       cfg.budget,
       cfg.snapshot_ts.unwrap_or(0),
     )
     .await?;
-    Ok(Self::new(
-      KvTxnHandle::TiKv(txn),
-      Probe::TiKv(client),
-      keyspace,
-      cfg,
-    ))
+    Ok(Self::new(txn, backend, keyspace, cfg))
   }
 
   /// Wraps a started transaction.
-  fn new(txn: KvTxnHandle, probe: Probe, keyspace: KeyspaceCodec, cfg: SqlTxnCfg) -> Self {
+  fn new(
+    txn: TiKvTxn<KvBackend>,
+    backend: KvBackend,
+    keyspace: KeyspaceCodec,
+    cfg: SqlTxnCfg,
+  ) -> Self {
     Self {
       txn,
-      probe,
+      backend,
       keyspace,
       kv_cfg: cfg.kv,
       snapshot_ts: cfg.snapshot_ts,
@@ -798,7 +611,7 @@ impl SqlTxn {
   /// Whether a pipelined chunk already reached TiKV.
   #[inline]
   pub fn is_flushed(&self) -> bool {
-    self.txn.txn_state().flushed
+    self.txn.state().flushed
   }
 
   /// Marks the transaction aborted after a statement failure.
@@ -821,7 +634,7 @@ impl SqlTxn {
       return Ok(());
     }
     self.guard()?;
-    self.stmt_ts = Some(self.probe.tso().await?.max(self.start_ts()));
+    self.stmt_ts = Some(self.backend.tso().await?.max(self.start_ts()));
     Ok(())
   }
 
@@ -838,7 +651,7 @@ impl SqlTxn {
     }
     match self.stmt_ts {
       Some(ts) => Ok(ts),
-      None => Ok(self.probe.tso().await?.max(self.start_ts())),
+      None => Ok(self.backend.tso().await?.max(self.start_ts())),
     }
   }
 
@@ -852,6 +665,78 @@ impl SqlTxn {
     }
   }
 
+  /// Reads one key directly from storage at a statement snapshot.
+  async fn snapshot_get(&self, key: &[u8], ts: u64, mode: ReadMode) -> Result<Option<Vec<u8>>> {
+    let value_li = self
+      .backend
+      .get(GetReq {
+        key_li: vec![key.to_vec()],
+        ts,
+        mode,
+        budget: self.budget,
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await?;
+    Ok(value_li.into_iter().next().flatten())
+  }
+
+  /// Reads a key batch directly from storage at a statement snapshot.
+  async fn snapshot_batch_get(
+    &self,
+    key_li: &[Vec<u8>],
+    ts: u64,
+    mode: ReadMode,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
+    Ok(
+      self
+        .backend
+        .get(GetReq {
+          key_li: key_li.to_vec(),
+          ts,
+          mode,
+          budget: self.budget,
+          now: Instant::now(),
+          request_source: None,
+        })
+        .await?,
+    )
+  }
+
+  /// Scans one range directly from storage at a statement snapshot.
+  async fn snapshot_scan(&self, arg: ScanArg<'_>, reverse: bool) -> Result<PairLi> {
+    let req = ScanReq {
+      begin: arg.begin.to_vec(),
+      end: arg.end.to_vec(),
+      limit: arg.limit,
+      ts: arg.ts,
+      mode: arg.mode,
+      busy_threshold_ms: 0,
+      not_fill_cache: false,
+      request_source: LocalHipStr::from("internal_sql"),
+      budget: arg.budget,
+      now: Instant::now(),
+    };
+    Ok(if reverse {
+      self.backend.scan_reverse(req).await?
+    } else {
+      self.backend.scan(req).await?
+    })
+  }
+
+  /// Whether another transaction changed or locked `key` after `start_ts`.
+  ///
+  /// A real cluster detects the collision through the lock mutation prewritten
+  /// for every read-set key, so only the simulator needs an explicit probe.
+  fn snapshot_conflict(&self, key: &[u8], start_ts: u64) -> bool {
+    match &self.backend {
+      KvBackend::Mock(client) => client
+        .cluster()
+        .has_conflict(&self.keyspace.pack_key(key), start_ts),
+      KvBackend::TiKv(_) => false,
+    }
+  }
+
   /// Reads one key through the overlay and the transaction snapshot.
   pub async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
     self.guard()?;
@@ -860,8 +745,7 @@ impl SqlTxn {
     {
       return Ok(last.value.clone());
     }
-    let flushed_key =
-      self.txn.txn_state().flushed && self.txn.txn_state().flushed_key_li.contains(key);
+    let flushed_key = self.txn.state().is_flushed_key(key);
     let value = if self.isolation.is_read_committed() && !flushed_key {
       self.rc_get(key).await?
     } else {
@@ -881,14 +765,10 @@ impl SqlTxn {
     let mut ts = self.read_ts().await?;
     let mut retried = false;
     loop {
-      match self
-        .probe
-        .get(&self.keyspace, key, ts, mode, self.budget)
-        .await
-      {
+      match self.snapshot_get(key, ts, mode).await {
         Err(Error::Kv(KvError::Conflict)) if self.enable_rc_check_ts && !retried => {
           retried = true;
-          ts = self.probe.tso().await?.max(self.start_ts());
+          ts = self.backend.tso().await?.max(self.start_ts());
         }
         other => return other,
       }
@@ -918,7 +798,7 @@ impl SqlTxn {
     if missing_li.is_empty() {
       return Ok(out);
     }
-    let value_li = if self.isolation.is_read_committed() && !self.txn.txn_state().flushed {
+    let value_li = if self.isolation.is_read_committed() && !self.txn.state().flushed {
       self.rc_batch_get(&missing_li).await?
     } else {
       let result = self.txn.batch_get(&missing_li).await.map_err(Error::from);
@@ -943,14 +823,10 @@ impl SqlTxn {
     let mut ts = self.read_ts().await?;
     let mut retried = false;
     loop {
-      match self
-        .probe
-        .batch_get(&self.keyspace, key_li, ts, mode, self.budget)
-        .await
-      {
+      match self.snapshot_batch_get(key_li, ts, mode).await {
         Err(Error::Kv(KvError::Conflict)) if self.enable_rc_check_ts && !retried => {
           retried = true;
-          ts = self.probe.tso().await?.max(self.start_ts());
+          ts = self.backend.tso().await?.max(self.start_ts());
         }
         other => return other,
       }
@@ -970,7 +846,7 @@ impl SqlTxn {
     }
     // A pipelined chunk already reached TiKV, where a snapshot scan cannot see
     // it; refusing is safer than silently returning a partial relation.
-    if self.txn.txn_state().flushed {
+    if self.txn.state().flushed {
       return Err(Error::Unsupported("range scan after a pipelined flush"));
     }
     let cap = scan_cap(limit);
@@ -1058,7 +934,7 @@ impl SqlTxn {
     if begin >= end {
       return Ok(Vec::new());
     }
-    if self.txn.txn_state().flushed {
+    if self.txn.state().flushed {
       return Err(Error::Unsupported("range scan after a pipelined flush"));
     }
     let cap = scan_cap(limit);
@@ -1147,21 +1023,22 @@ impl SqlTxn {
       let mut retried = false;
       loop {
         match self
-          .probe
-          .scan(ProbeScan {
-            keyspace: &self.keyspace,
-            begin,
-            end,
-            limit: page,
-            ts,
-            mode,
-            budget: self.budget,
-          })
+          .snapshot_scan(
+            ScanArg {
+              begin,
+              end,
+              limit: page,
+              ts,
+              mode,
+              budget: self.budget,
+            },
+            false,
+          )
           .await
         {
           Err(Error::Kv(KvError::Conflict)) if self.enable_rc_check_ts && !retried => {
             retried = true;
-            ts = self.probe.tso().await?.max(self.start_ts());
+            ts = self.backend.tso().await?.max(self.start_ts());
           }
           other => return other,
         }
@@ -1186,21 +1063,22 @@ impl SqlTxn {
       let mut retried = false;
       loop {
         match self
-          .probe
-          .scan_reverse(ProbeScan {
-            keyspace: &self.keyspace,
-            begin,
-            end,
-            limit: page,
-            ts,
-            mode,
-            budget: self.budget,
-          })
+          .snapshot_scan(
+            ScanArg {
+              begin,
+              end,
+              limit: page,
+              ts,
+              mode,
+              budget: self.budget,
+            },
+            true,
+          )
           .await
         {
           Err(Error::Kv(KvError::Conflict)) if self.enable_rc_check_ts && !retried => {
             retried = true;
-            ts = self.probe.tso().await?.max(self.start_ts());
+            ts = self.backend.tso().await?.max(self.start_ts());
           }
           other => return other,
         }
@@ -1297,7 +1175,7 @@ impl SqlTxn {
       return Ok(Vec::new());
     };
     self.txn.ensure_primary(first);
-    let before = self.txn.txn_state().for_update_ts;
+    let before = self.txn.state().for_update_ts;
     match policy {
       LockWait::Block => {
         let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
@@ -1380,7 +1258,7 @@ impl SqlTxn {
     let key_vec = key.to_vec();
     let single = from_ref(&key_vec);
     self.txn.ensure_primary(key);
-    let before = self.txn.txn_state().for_update_ts;
+    let before = self.txn.state().for_update_ts;
     let mut val_li = match policy {
       LockWait::Block => {
         let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
@@ -1530,7 +1408,7 @@ impl SqlTxn {
     if self.state == TxnStateTag::Idle {
       return Err(Error::NotActive);
     }
-    if self.txn.txn_state().flushed {
+    if self.txn.state().flushed {
       self.state = TxnStateTag::Failed;
       return Err(Error::Unsupported(
         "ROLLBACK TO SAVEPOINT after a pipelined flush",
@@ -1646,8 +1524,8 @@ impl SqlTxn {
   pub fn can_pipeline(&self) -> bool {
     self.state == TxnStateTag::Active
       && self.depth == 0
-      && self.txn.txn_state().mode == TxnMode::Optimistic
-      && self.txn.txn_state().lock_key_li().is_empty()
+      && self.txn.state().mode == TxnMode::Optimistic
+      && self.txn.state().lock_key_li().is_empty()
   }
 
   /// Persists one optimistic chunk and keeps read-your-own-writes.
@@ -1725,6 +1603,33 @@ impl SqlTxn {
 
   /// Commits the transaction, validating the serializable read set first.
   pub async fn commit(&mut self) -> Result<TxnOutcome> {
+    if let Some(outcome) = self.stage_before_commit().await? {
+      return Ok(outcome);
+    }
+    match Box::pin(self.txn.commit()).await {
+      Ok(outcome) => {
+        let notice_li = take(&mut self.notice_li);
+        let usage = self.usage.commit();
+        self.clear_local();
+        self.state = TxnStateTag::Idle;
+        Ok(TxnOutcome {
+          commit_ts: outcome.commit_ts,
+          notice_li,
+          usage,
+        })
+      }
+      Err(err) => {
+        self.state = TxnStateTag::Failed;
+        Err(commit_error(err))
+      }
+    }
+  }
+
+  /// Validates the read set and stages every local write.
+  ///
+  /// Returns a finished outcome for a read-only transaction, or `None` when the
+  /// caller must still commit the staged mutations.
+  async fn stage_before_commit(&mut self) -> Result<Option<TxnOutcome>> {
     match self.state {
       TxnStateTag::Failed => return Err(Error::InFailedTransaction),
       TxnStateTag::Idle => return Err(Error::NotActive),
@@ -1748,8 +1653,8 @@ impl SqlTxn {
         .chain(
           self
             .txn
-            .txn_state()
-            .flushed_key_li
+            .state()
+            .flushed_key_li()
             .iter()
             .map(|key| KeyBuf::from_slice(key)),
         )
@@ -1764,18 +1669,18 @@ impl SqlTxn {
         return Err(err);
       }
     };
-    let has_flushed = self.txn.txn_state().flushed;
+    let has_flushed = self.txn.state().flushed;
     let ssi_read_only = self.isolation.is_serializable()
       && write_n == 0
       && !has_flushed
       && (!self.read_key_li.is_empty() || !self.epoch_read_li.is_empty());
     if write_n == 0 && !has_flushed && !ssi_read_only {
-      return self.finish_read_only(start_ts).await;
+      return Ok(Some(self.finish_read_only(start_ts).await?));
     }
     // A read-only serializable transaction has no writes to protect; the
     // validated read set is enough.
     if ssi_read_only {
-      return self.finish_read_only(start_ts).await;
+      return Ok(Some(self.finish_read_only(start_ts).await?));
     }
     if self.isolation.is_serializable() {
       if let Err(err) = self.stage_ssi_write().await {
@@ -1787,23 +1692,7 @@ impl SqlTxn {
         return Err(err);
       }
     }
-    match self.txn.commit().await {
-      Ok(outcome) => {
-        let notice_li = take(&mut self.notice_li);
-        let usage = self.usage.commit();
-        self.clear_local();
-        self.state = TxnStateTag::Idle;
-        Ok(TxnOutcome {
-          commit_ts: outcome.commit_ts,
-          notice_li,
-          usage,
-        })
-      }
-      Err(err) => {
-        self.state = TxnStateTag::Failed;
-        Err(commit_error(err))
-      }
-    }
+    Ok(None)
   }
 
   /// Finishes a transaction that wrote nothing.
@@ -1884,11 +1773,7 @@ impl SqlTxn {
   /// Restarts a fresh transaction after an implicit commit.
   async fn restart(&mut self) -> Result<()> {
     let start_ts = self.snapshot_ts.unwrap_or(0);
-    let handle = self
-      .probe
-      .begin(&self.keyspace, self.kv_cfg, self.budget, start_ts)
-      .await?;
-    self.txn = handle;
+    self.txn = TiKvTxn::begin_at(self.backend.clone(), self.kv_cfg, self.budget, start_ts).await?;
     self.state = TxnStateTag::Active;
     self.stmt_ts = None;
     self.depth = 0;
@@ -1947,7 +1832,7 @@ impl SqlTxn {
       return;
     }
     for (key, locked) in &self.first_locked_depth {
-      if *locked < self.depth && !self.txn.txn_state().has_lock(key.as_slice()) {
+      if *locked < self.depth && !self.txn.state().has_lock(key.as_slice()) {
         self.outer_lock_lost = true;
         return;
       }
@@ -1956,7 +1841,7 @@ impl SqlTxn {
 
   /// Aborts when a force-lock observed a commit newer than the attempt start.
   fn reject_force_conflict(&mut self, before: u64) -> Result<()> {
-    if self.isolation.rejects_write_conflict() && self.txn.txn_state().for_update_ts > before {
+    if self.isolation.rejects_write_conflict() && self.txn.state().for_update_ts > before {
       self.state = TxnStateTag::Failed;
       return Err(Error::Serialization(
         "pessimistic lock observed a newer commit",
@@ -2013,27 +1898,17 @@ impl SqlTxn {
 
   /// Validates the predicate epochs and the point-read set against fresh data.
   async fn validate_ssi(&self, start_ts: u64) -> Result<()> {
-    let now_ts = self.probe.tso().await?.max(start_ts);
+    let now_ts = self.backend.tso().await?.max(start_ts);
     for (key, epoch) in &self.epoch_read_li {
       let raw = self
-        .probe
-        .get(
-          &self.keyspace,
-          key.as_slice(),
-          now_ts,
-          ReadMode::Leader,
-          self.budget,
-        )
+        .snapshot_get(key.as_slice(), now_ts, ReadMode::Leader)
         .await?;
       if decode_epoch(raw.as_deref())? != *epoch {
         return Err(Error::Serialization("predicate epoch advanced"));
       }
     }
     for key in &self.read_key_li {
-      if self
-        .probe
-        .conflict(&self.keyspace, key.as_slice(), start_ts)
-      {
+      if self.snapshot_conflict(key.as_slice(), start_ts) {
         return Err(Error::Serialization("point read set changed"));
       }
     }
@@ -2049,17 +1924,10 @@ impl SqlTxn {
       return Ok(());
     }
     let key_li: Vec<KeyBuf> = self.epoch_write_li.keys().cloned().collect();
-    let now_ts = self.probe.tso().await?;
+    let now_ts = self.backend.tso().await?;
     for key in key_li {
       let raw = self
-        .probe
-        .get(
-          &self.keyspace,
-          key.as_slice(),
-          now_ts,
-          ReadMode::Leader,
-          self.budget,
-        )
+        .snapshot_get(key.as_slice(), now_ts, ReadMode::Leader)
         .await?;
       let next = decode_epoch(raw.as_deref())?.saturating_add(1);
       self.txn.put(key.as_slice(), &next.to_be_bytes())?;
@@ -2113,13 +1981,13 @@ fn push_pair(out: &mut PairLi, cap: usize, key: &[u8], value: Option<&[u8]>) -> 
 
 /// Restores the base transaction budget even if an awaited lock wait is cancelled.
 struct LockBudgetGuard<'a> {
-  txn: &'a mut KvTxnHandle,
+  txn: &'a mut TiKvTxn<KvBackend>,
   saved: TimeoutBudget,
   armed: bool,
 }
 
 impl<'a> LockBudgetGuard<'a> {
-  fn arm(txn: &'a mut KvTxnHandle, saved: TimeoutBudget, lock_wait_ms: u64) -> Self {
+  fn arm(txn: &'a mut TiKvTxn<KvBackend>, saved: TimeoutBudget, lock_wait_ms: u64) -> Self {
     let armed = if saved.lock_deadline.is_none() && lock_wait_ms != 0 {
       let wait_deadline = Instant::now().checked_add(Duration::from_millis(lock_wait_ms));
       txn.set_budget(saved.with_lock_deadline(wait_deadline));

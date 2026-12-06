@@ -5,7 +5,7 @@ use std::{cell::Cell, error, rc::Rc};
 use anydb_base::{EngineKind, Error as AnydbBaseError, TimeoutBudget, Tso};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg, origin_of};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, ReplSinkSpi, ReplicaTag};
-use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KvError, MockCluster, MockTxn, TxnCfg};
+use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KvError, MockCluster, TiKvTxn, TxnCfg};
 use anydb_kv_proto::cdcpb;
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;
@@ -28,7 +28,7 @@ async fn commit_put(
   txn_source: u64,
 ) -> Result<u64, KvError> {
   let codec = cluster.codec("anydb")?;
-  let mut txn = MockTxn::begin(
+  let mut txn = TiKvTxn::begin_mock(
     cluster.clone(),
     codec,
     TxnCfg {
@@ -65,7 +65,7 @@ fn strict_resolved_order_and_complete_old_value() -> TestResult {
     let first = row_key(b"1");
     let second = row_key(b"2");
 
-    let mut insert = MockTxn::begin(
+    let mut insert = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -76,7 +76,7 @@ fn strict_resolved_order_and_complete_old_value() -> TestResult {
     insert.put(&second, b"v2")?;
     let insert_ts = insert.commit().await?.commit_ts;
 
-    let mut update = MockTxn::begin(
+    let mut update = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -86,7 +86,7 @@ fn strict_resolved_order_and_complete_old_value() -> TestResult {
     update.put(&first, b"v1b")?;
     let update_ts = update.commit().await?.commit_ts;
 
-    let mut delete = MockTxn::begin(
+    let mut delete = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -236,7 +236,7 @@ fn batch_never_splits_a_transaction_that_fits() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let mut txn = MockTxn::begin(
+    let mut txn = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),

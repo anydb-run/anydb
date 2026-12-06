@@ -1,22 +1,24 @@
-//! Region-error retries through `run_with_retry` and undetermined-write
-//! verification through `CheckTxnStatus`.
+//! Unit tests for the internal region-retry and primary-verification contract.
 
 use std::{
   cell::{Cell, RefCell},
-  error,
   time::{Duration, Instant},
 };
 
-use anydb_base::{TimeoutBudget, TimeoutKind};
+use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_grpc::GrpcError;
-use anydb_kv::{
-  KvError, LocalRegionCache, MockCluster, MockTiKvClient, ReadMode, RegionAttemptError, RegionMeta,
-  region_attempt_error, run_region_retry, verify_primary_with,
-};
 use anydb_kv_proto::{errorpb, metapb};
 use hio::MockRuntime;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+use crate::{
+  error::KvError,
+  mock::{MockCluster, MockTiKvClient},
+  real::{RegionAttemptError, region_attempt_error, run_region_retry, verify_primary_with},
+  region::{LocalRegionCache, RegionMeta},
+  txn::ReadMode,
+};
+
+type TestResult = Result<(), BaseError>;
 
 fn leader_peer() -> metapb::Peer {
   metapb::Peer {

@@ -16,7 +16,7 @@ use std::{
 
 use anydb_base::{TimeoutBudget, strinc};
 use anydb_catalog::{BoundedLru, commit_mutation_li, commit_mutation_li_at};
-use anydb_kv::{GetReq, KvClient, KvTxnHandle, MutationEntry, ReadMode, ScanReq, TxnView};
+use anydb_kv::{GetReq, KvBackend, KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -236,7 +236,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Queues one node inside a caller-owned transaction.
-  pub fn enqueue_in_txn(&mut self, txn: &mut KvTxnHandle, node: u64) -> Result<()> {
+  pub fn enqueue_in_txn(&mut self, txn: &mut TiKvTxn<KvBackend>, node: u64) -> Result<()> {
     txn.put(&self.spec.delta_key(node)?, &MARKER_VALUE)?;
     self.delta_n = self.delta_n.saturating_add(1);
     Ok(())
@@ -309,7 +309,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// Persists one vector and its level-0 adjacency inside a caller transaction.
   pub async fn put_node_in_txn(
     &mut self,
-    txn: &mut KvTxnHandle,
+    txn: &mut TiKvTxn<KvBackend>,
     node: u64,
     vector: &[f32],
     neighbor_li: &[u64],
@@ -362,7 +362,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Persists a tombstone inside a caller transaction.
-  pub fn mark_tombstone_in_txn(&mut self, txn: &mut KvTxnHandle, node: u64) -> Result<()> {
+  pub fn mark_tombstone_in_txn(&mut self, txn: &mut TiKvTxn<KvBackend>, node: u64) -> Result<()> {
     txn.put(&self.spec.tombstone_key(node)?, &MARKER_VALUE)?;
     self.vector_cache.remove(&node);
     self.upper.remove_node(node, u8::MAX);

@@ -11,7 +11,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta, obj_key};
 use anydb_index::Handle;
-use anydb_kv::{CdcPollReq, CdcSource, MockCluster, MockTxn, ReadMode, TxnCfg, TxnMode};
+use anydb_kv::{CdcPollReq, CdcSource, MockCluster, ReadMode, TiKvTxn, TxnCfg, TxnMode};
 use anydb_store::{
   Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag, decode_row,
   decode_row_projected, encode_row, parse_prepared_row,
@@ -866,7 +866,7 @@ fn lock_and_fetch_and_rc_check_ts_mode() -> TestResult {
     let cluster = MockCluster::new();
     let keyspace = cluster.codec("anydb")?;
 
-    let mut writer = MockTxn::begin(
+    let mut writer = TiKvTxn::begin_mock(
       cluster.clone(),
       keyspace.clone(),
       TxnCfg::new(),
@@ -877,7 +877,7 @@ fn lock_and_fetch_and_rc_check_ts_mode() -> TestResult {
     writer.put(b"k2", b"v2")?;
     writer.commit().await?;
 
-    let mut locker = MockTxn::begin(
+    let mut locker = TiKvTxn::begin_mock(
       cluster.clone(),
       keyspace.clone(),
       TxnCfg {

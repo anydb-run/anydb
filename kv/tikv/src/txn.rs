@@ -13,7 +13,6 @@ use std::{
 use anydb_base::{KeyspaceId, TSO_LOGICAL_BIT, TimeoutBudget, TimeoutKind};
 use anydb_grpc::sched::{BACKGROUND_GROUP, OLTP_GROUP};
 use anydb_kv_proto::kvrpcpb::{Assertion, IsolationLevel, PessimisticAction};
-use enum_dispatch::enum_dispatch;
 use hio::{Either, sync::AbortSource, time, time::sleep, try_spawn_local_in};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
@@ -25,7 +24,7 @@ use crate::{
   },
   error::{KvError, KvResult},
   keyspace::KeyspaceCodec,
-  mock::MockCluster,
+  mock::{MockCluster, MockTiKvClient},
   real::TiKvClient,
 };
 
@@ -96,6 +95,21 @@ impl CommitPlan {
   pub const fn is_fast(self) -> bool {
     self.one_pc || self.async_commit
   }
+}
+
+/// Phase-two inputs prepared before the first prewrite round trip.
+struct CommitPhase {
+  primary: Vec<u8>,
+  key_li: Vec<Vec<u8>>,
+  pending: Vec<MutationEntry>,
+  secondary_li: Vec<Vec<u8>>,
+  unmutated_lock_li: Vec<Vec<u8>>,
+  one_pc: bool,
+  async_commit: bool,
+  max_commit_ts: u64,
+  min_commit_ts: u64,
+  for_update_ts: u64,
+  total: usize,
 }
 
 /// Transaction concurrency mode.
@@ -312,7 +326,7 @@ impl Default for TxnCfg {
 /// flush hot path is `O(1)` instead of scanning every key written so far. The
 /// insertion-ordered list serves `first`/`iter` without a second allocation.
 #[derive(Debug, Clone, Default)]
-pub struct FlushedKeySet {
+pub(crate) struct FlushedKeySet {
   key_li: Vec<Vec<u8>>,
   key_set: HashSet<Vec<u8>>,
 }
@@ -344,6 +358,7 @@ impl FlushedKeySet {
 
   /// Persisted keys in flush order.
   #[inline]
+  #[cfg(test)]
   pub fn iter(&self) -> impl Iterator<Item = &Vec<u8>> {
     self.key_li.iter()
   }
@@ -362,14 +377,9 @@ impl FlushedKeySet {
 
   /// Number of recorded keys.
   #[inline]
+  #[cfg(test)]
   pub fn len(&self) -> usize {
     self.key_li.len()
-  }
-
-  /// Whether no key was persisted yet.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.key_li.is_empty()
   }
 }
 
@@ -393,7 +403,7 @@ pub struct TxnState {
   /// Set mirror of `lock_li` for O(1) lock deduplication.
   lock_set: HashSet<Vec<u8>>,
   /// Logical keys already persisted by a pipelined flush.
-  pub flushed_key_li: FlushedKeySet,
+  flushed_key_li: FlushedKeySet,
   /// Lease attached to every lock.
   pub lock_ttl_ms: u64,
   /// Transaction source marker.
@@ -449,6 +459,18 @@ impl TxnState {
   #[inline]
   pub fn mutation_li(&self) -> &[MutationEntry] {
     &self.buffer
+  }
+
+  /// Whether `key` was already persisted by a pipelined flush.
+  #[inline]
+  pub fn is_flushed_key(&self, key: &[u8]) -> bool {
+    self.flushed && self.flushed_key_li.contains(key)
+  }
+
+  /// Keys already persisted by a pipelined flush, in flush order.
+  #[inline]
+  pub fn flushed_key_li(&self) -> &[Vec<u8>] {
+    &self.flushed_key_li.key_li
   }
 
   /// Heap bytes retained by buffered mutations.
@@ -680,6 +702,12 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     &self.state
   }
 
+  /// Backend client driving this transaction.
+  #[inline]
+  pub fn client(&self) -> &C {
+    &self.client
+  }
+
   /// Start timestamp.
   #[inline]
   pub const fn start_ts(&self) -> u64 {
@@ -699,6 +727,11 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   /// Buffers a lock-only mutation.
   pub fn lock_key(&mut self, key: &[u8]) -> KvResult<()> {
     self.state.record(MutationEntry::lock(key))
+  }
+
+  /// Buffers a shared-lock-only mutation.
+  pub fn shared_lock_key(&mut self, key: &[u8]) -> KvResult<()> {
+    self.state.record(MutationEntry::shared_lock(key))
   }
 
   /// Replaces the active timeout budget on this transaction.
@@ -818,7 +851,16 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
 
   /// Acquires pessimistic locks with the bounded `wait_timeout` retry loop.
   pub async fn lock(&mut self, key_li: &[Vec<u8>], nowait: bool) -> KvResult<()> {
-    let _ = self.lock_inner(key_li, nowait, false).await?;
+    let _ = self.lock_inner(key_li, nowait, false, false).await?;
+    Ok(())
+  }
+
+  /// Acquires TiKV 9 shared pessimistic locks with the bounded wait loop.
+  ///
+  /// Shared locks coexist with other shared locks and exclude exclusive ones,
+  /// which implements `FOR KEY SHARE` foreign-key protection.
+  pub async fn lock_shared(&mut self, key_li: &[Vec<u8>], nowait: bool) -> KvResult<()> {
+    let _ = self.lock_inner(key_li, nowait, false, true).await?;
     Ok(())
   }
 
@@ -828,7 +870,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     key_li: &[Vec<u8>],
     nowait: bool,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.lock_inner(key_li, nowait, true).await
+    self.lock_inner(key_li, nowait, true, false).await
   }
 
   async fn lock_inner(
@@ -836,6 +878,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     key_li: &[Vec<u8>],
     nowait: bool,
     return_all: bool,
+    is_shared: bool,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.assert_keyspace(self.client.keyspace().id())?;
     if key_li.is_empty() {
@@ -862,7 +905,10 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       } else {
         i64::try_from(cap).unwrap_or(1_000)
       };
-      let force_single = key_li.len() == 1 && (!nowait || self.state.wait_on_active_lock);
+      // Shared locks never force-lock: they either coexist or wait for the
+      // exclusive holder, so the wake-up mode stays normal.
+      let force_single =
+        !is_shared && key_li.len() == 1 && (!nowait || self.state.wait_on_active_lock);
       let req = PessimisticReq {
         key_li: key_li.to_vec(),
         primary: primary.clone(),
@@ -873,6 +919,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         force_single,
         return_value: return_all || force_single,
         first_lock,
+        is_shared,
+        wait_on_active: self.state.wait_on_active_lock,
         budget: self.budget,
         now,
         request_source: None,
@@ -1083,6 +1131,12 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
 
   /// Commits through 1PC, async commit or 2PC.
   pub async fn commit(&mut self) -> KvResult<CommitOutcome> {
+    let phase = self.prepare_commit().await?;
+    self.commit_phase(phase).await
+  }
+
+  /// Collects the phase-two keys, commit shape and lock bookkeeping.
+  async fn prepare_commit(&mut self) -> KvResult<CommitPhase> {
     self.assert_keyspace(self.client.keyspace().id())?;
     self.state.ensure_active()?;
     // A failed no-wait probe or a subtransaction rollback can leave the primary
@@ -1191,30 +1245,58 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     } else {
       0
     };
+    Ok(CommitPhase {
+      primary,
+      key_li,
+      pending,
+      secondary_li,
+      unmutated_lock_li,
+      one_pc,
+      async_commit,
+      max_commit_ts,
+      min_commit_ts,
+      for_update_ts,
+      total,
+    })
+  }
+
+  /// Prewrites, commits and cleans up one prepared transaction.
+  async fn commit_phase(&mut self, phase: CommitPhase) -> KvResult<CommitOutcome> {
+    let CommitPhase {
+      primary,
+      key_li,
+      pending,
+      secondary_li,
+      unmutated_lock_li,
+      one_pc,
+      async_commit,
+      max_commit_ts,
+      min_commit_ts,
+      for_update_ts,
+      total,
+    } = phase;
     let pending_backup = pending.clone();
     let resp = if pending.is_empty() {
       PrewriteResp::default()
     } else {
-      match self
-        .client
-        .prewrite(PrewriteReq {
-          mutation_li: pending,
-          primary: primary.clone(),
-          secondary_li: secondary_li.clone(),
-          start_ts: self.state.start_ts,
-          lock_ttl: self.state.lock_ttl_ms,
-          txn_size: u64::try_from(total).unwrap_or(u64::MAX),
-          min_commit_ts,
-          try_one_pc: one_pc,
-          use_async_commit: async_commit,
-          max_commit_ts,
-          for_update_ts,
-          txn_source: self.state.txn_source,
-          budget: self.budget,
-          now: Instant::now(),
-          request_source: None,
-        })
-        .await
+      match Box::pin(self.client.prewrite(PrewriteReq {
+        mutation_li: pending,
+        primary: primary.clone(),
+        secondary_li: secondary_li.clone(),
+        start_ts: self.state.start_ts,
+        lock_ttl: self.state.lock_ttl_ms,
+        txn_size: u64::try_from(total).unwrap_or(u64::MAX),
+        min_commit_ts,
+        try_one_pc: one_pc,
+        use_async_commit: async_commit,
+        max_commit_ts,
+        for_update_ts,
+        txn_source: self.state.txn_source,
+        budget: self.budget,
+        now: Instant::now(),
+        request_source: None,
+      }))
+      .await
       {
         Ok(resp) => resp,
         Err(err) => {
@@ -1262,7 +1344,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     let use_async = async_commit && resp.min_commit_ts != 0 && resp.min_commit_ts <= max_commit_ts;
     let mut commit_ts = resp.min_commit_ts;
     if !use_async {
-      commit_ts = match self.client.tso().await {
+      commit_ts = match Box::pin(self.client.tso()).await {
         Ok(ts) => ts,
         Err(err) => {
           self.state.restore_buffer(pending_backup);
@@ -1290,16 +1372,15 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     let commit_result = if use_async {
       let client = self.client.clone();
       let spawn_req = commit_req.clone();
-      match try_spawn_local_in(OLTP_GROUP, async move {
-        let _ = client.commit(spawn_req).await;
-      }) {
-        Ok(_) => None,
+      if spawn_commit(client, spawn_req) {
+        None
+      } else {
         // Outside a `hio` local executor, commit synchronously with the full
         // key list collected before the buffer was taken.
-        Err(_) => Some(self.client.commit(commit_req).await),
+        Some(Box::pin(self.client.commit(commit_req)).await)
       }
     } else {
-      Some(self.client.commit(commit_req).await)
+      Some(Box::pin(self.client.commit(commit_req)).await)
     };
     if let Some(Err(err)) = commit_result {
       // Secondary failures after the primary committed must not trigger
@@ -1321,17 +1402,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         let key_li = self.rollback_key_li();
         let start_ts = self.state.start_ts;
         let for_update_ts = self.state.for_update_ts;
-        let _task = try_spawn_local_in(BACKGROUND_GROUP, async move {
-          let _ = client
-            .rollback(RollbackReq {
-              key_li,
-              start_ts,
-              for_update_ts,
-              budget: TimeoutBudget::empty(),
-              now: Instant::now(),
-            })
-            .await;
-        });
+        spawn_rollback(client, key_li, start_ts, for_update_ts);
         self.state.rolled_back = true;
         self.state.clear_state();
       }
@@ -1532,763 +1603,32 @@ impl<C: KvClient + Clone + 'static> Drop for TiKvTxn<C> {
   }
 }
 
-/// Deterministic in-memory transaction sharing one [`MockCluster`].
-pub struct MockTxn {
-  state: TxnState,
-  cluster: MockCluster,
-  keyspace: KeyspaceCodec,
-  keyspace_id: KeyspaceId,
-  budget: TimeoutBudget,
-  heartbeat: Option<AbortSource>,
-  async_commit_offset_ms: u64,
-}
-
-impl MockTxn {
-  /// Starts a transaction against the mock cluster, allocating TSO when `start_ts` is zero.
-  pub async fn begin(
+impl TiKvTxn<MockTiKvClient> {
+  /// Starts a deterministic in-memory transaction over a shared cluster.
+  pub async fn begin_mock(
     cluster: MockCluster,
     keyspace: KeyspaceCodec,
     cfg: TxnCfg,
     budget: TimeoutBudget,
   ) -> KvResult<Self> {
-    Self::begin_at(cluster, keyspace, cfg, budget, 0).await
+    Self::begin_mock_at(cluster, keyspace, cfg, budget, 0).await
   }
 
-  /// Starts a mock transaction at an explicit `start_ts` (or allocates TSO when `start_ts == 0`).
-  pub async fn begin_at(
+  /// Starts a deterministic in-memory transaction at an explicit `start_ts`.
+  pub async fn begin_mock_at(
     cluster: MockCluster,
     keyspace: KeyspaceCodec,
     cfg: TxnCfg,
     budget: TimeoutBudget,
     start_ts: u64,
   ) -> KvResult<Self> {
-    let keyspace_id = keyspace.id();
-    let start_ts = if start_ts != 0 {
-      start_ts
-    } else {
-      cluster.tso_one()
-    };
-    Ok(Self {
-      state: TxnState::new(start_ts, cfg),
-      cluster,
-      keyspace,
-      keyspace_id,
+    Self::begin_at(
+      MockTiKvClient::new(cluster, keyspace),
+      cfg,
       budget,
-      heartbeat: None,
-      async_commit_offset_ms: cfg.async_commit_offset_ms,
-    })
-  }
-
-  /// API v2 keyspace identifier bound to this transaction.
-  #[inline]
-  pub const fn keyspace_id(&self) -> KeyspaceId {
-    self.keyspace_id
-  }
-
-  /// Rejects operations attempting to cross into another keyspace.
-  #[inline]
-  pub fn assert_keyspace(&self, expected: KeyspaceId) -> KvResult<()> {
-    if self.keyspace_id != expected {
-      return Err(KvError::InvalidKeyspace(
-        "cross-keyspace transaction is forbidden",
-      ));
-    }
-    Ok(())
-  }
-
-  /// Transaction state.
-  #[inline]
-  pub fn state(&self) -> &TxnState {
-    &self.state
-  }
-
-  /// Start timestamp.
-  #[inline]
-  pub const fn start_ts(&self) -> u64 {
-    self.state.start_ts
-  }
-
-  /// Buffers a put.
-  pub fn put(&mut self, key: &[u8], value: &[u8]) -> KvResult<()> {
-    self.state.record(MutationEntry::put(key, value))
-  }
-
-  /// Buffers a delete.
-  pub fn delete(&mut self, key: &[u8]) -> KvResult<()> {
-    self.state.record(MutationEntry::delete(key))
-  }
-
-  /// Buffers a lock-only mutation.
-  pub fn lock_key(&mut self, key: &[u8]) -> KvResult<()> {
-    self.state.record(MutationEntry::lock(key))
-  }
-
-  /// Replaces the active timeout budget on this transaction.
-  #[inline]
-  pub const fn set_budget(&mut self, budget: TimeoutBudget) {
-    self.budget = budget;
-  }
-
-  /// Reads one key with RYOW over the local buffer and flushed chunk.
-  pub async fn get(&self, key: &[u8]) -> KvResult<Option<Vec<u8>>> {
-    if let Some(entry) = self.state.latest_buffered(key) {
-      return Ok(entry.write_value());
-    }
-    let physical = self.keyspace.pack_key(key);
-    if self.state.flushed && self.state.flushed_key_li.contains(key) {
-      return Ok(
-        self
-          .cluster
-          .txn_buffer_get(self.state.start_ts, &physical)
-          .flatten(),
-      );
-    }
-    if self.state.read_mode != ReadMode::Leader && self.cluster.stale_not_ready(self.state.start_ts)
-    {
-      self.cluster.record_stale_fallback();
-    }
-    Ok(self.cluster.get_value(&physical, self.state.start_ts))
-  }
-
-  /// Reads a batch with RYOW over the local buffer.
-  pub async fn batch_get(&self, key_li: &[Vec<u8>]) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let mut out = Vec::with_capacity(key_li.len());
-    for key in key_li {
-      out.push(self.get(key).await?);
-    }
-    Ok(out)
-  }
-
-  /// Scans one range and strips the keyspace prefix from every key.
-  pub async fn scan(
-    &self,
-    begin: &[u8],
-    end: &[u8],
-    limit: u32,
-  ) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.scan_dir(begin, end, limit, false).await
-  }
-
-  /// Scans one range in descending order and strips the keyspace prefix.
-  pub async fn scan_reverse(
-    &self,
-    begin: &[u8],
-    end: &[u8],
-    limit: u32,
-  ) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.scan_dir(begin, end, limit, true).await
-  }
-
-  async fn scan_dir(
-    &self,
-    begin: &[u8],
-    end: &[u8],
-    limit: u32,
-    reverse: bool,
-  ) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if self.state.read_mode != ReadMode::Leader && self.cluster.stale_not_ready(self.state.start_ts)
-    {
-      self.cluster.record_stale_fallback();
-    }
-    let range = self.keyspace.pack_range(begin, end);
-    let pair_li = if reverse {
-      self
-        .cluster
-        .scan_range_reverse(&range.start, &range.end, self.state.start_ts, limit)
-    } else {
-      self
-        .cluster
-        .scan_range(&range.start, &range.end, self.state.start_ts, limit)
-    };
-    let mut out = Vec::with_capacity(pair_li.len());
-    for (physical, value) in pair_li {
-      out.push((self.keyspace.strip_key(&physical)?.to_vec(), value));
-    }
-    Ok(out)
-  }
-
-  /// Acquires pessimistic locks with the bounded `wait_timeout` retry loop.
-  pub async fn lock(&mut self, key_li: &[Vec<u8>], nowait: bool) -> KvResult<()> {
-    let _ = self.lock_inner(key_li, nowait, false).await?;
-    Ok(())
-  }
-
-  /// Acquires pessimistic locks and returns the existing storage value for every key.
-  pub async fn lock_and_fetch_li(
-    &mut self,
-    key_li: &[Vec<u8>],
-    nowait: bool,
-  ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.lock_inner(key_li, nowait, true).await
-  }
-
-  async fn lock_inner(
-    &mut self,
-    key_li: &[Vec<u8>],
-    nowait: bool,
-    return_all: bool,
-  ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.assert_keyspace(self.keyspace.id())?;
-    if key_li.is_empty() {
-      return Ok(Vec::new());
-    }
-    let primary = self
-      .state
-      .primary
-      .clone()
-      .ok_or(KvError::RegionError("pessimistic lock without primary"))?;
-    let first_lock = self.state.lock_li.is_empty();
-    let mut conflict_retry = 0_u32;
-    loop {
-      let now = Instant::now();
-      if let Some(kind) = self.budget.expired_kind(now) {
-        return Err(KvError::Timeout(kind));
-      }
-      let remaining = self.budget.remaining_ms(now);
-      let cap = remaining.map_or(MAX_WAIT_PER_ATTEMPT_MS, |ms| {
-        ms.min(MAX_WAIT_PER_ATTEMPT_MS)
-      });
-      let wait_timeout = if nowait || remaining == Some(0) {
-        -1
-      } else {
-        i64::try_from(cap).unwrap_or(1_000)
-      };
-      let force_single = key_li.len() == 1 && (!nowait || self.state.wait_on_active_lock);
-      let req = PessimisticReq {
-        key_li: key_li.to_vec(),
-        primary: primary.clone(),
-        start_ts: self.state.start_ts,
-        lock_ttl: self.state.lock_ttl_ms,
-        for_update_ts: self.state.for_update_ts,
-        wait_timeout,
-        force_single,
-        return_value: return_all || force_single,
-        first_lock,
-        budget: self.budget,
-        now,
-        request_source: None,
-      };
-      match self
-        .cluster
-        .pessimistic_lock(
-          req,
-          key_li.len() == 1,
-          self.state.wait_on_active_lock,
-          &self.keyspace,
-        )
-        .await
-      {
-        Ok(resp) => {
-          if !resp.force_li.is_empty() {
-            for force in &resp.force_li {
-              self.state.for_update_ts = self
-                .state
-                .for_update_ts
-                .max(force.conflict_ts.saturating_add(1));
-            }
-            self.remember_lock(key_li);
-            self.start_heartbeat();
-            return Ok(if return_all {
-              force_value_for_li(key_li, &resp.force_li, &resp.value_li)
-            } else {
-              Vec::new()
-            });
-          }
-          if resp.conflict_li.is_empty() {
-            self.remember_lock(key_li);
-            self.start_heartbeat();
-            return Ok(if return_all {
-              resp.value_li
-            } else {
-              Vec::new()
-            });
-          }
-          if nowait {
-            // Probing one key must not release locks held by other statements.
-            return Err(KvError::KeyLocked(Box::new(resp.conflict_li[0].clone())));
-          }
-          if remaining == Some(0) {
-            return Err(KvError::Timeout(budget_timeout_kind(self.budget)));
-          }
-        }
-        Err(KvError::KeyLocked(locked)) => {
-          if nowait {
-            return Err(KvError::KeyLocked(locked));
-          }
-          if remaining == Some(0) {
-            return Err(KvError::Timeout(budget_timeout_kind(self.budget)));
-          }
-        }
-        Err(KvError::Conflict) if self.state.wait_on_active_lock && conflict_retry < 64 => {
-          if remaining == Some(0) {
-            return Err(KvError::Timeout(budget_timeout_kind(self.budget)));
-          }
-          conflict_retry += 1;
-          self.state.for_update_ts = self.cluster.tso_one();
-        }
-        Err(err @ (KvError::Deadlock | KvError::Timeout(_))) => {
-          return Err(err);
-        }
-        Err(err) => {
-          return Err(err);
-        }
-      }
-      sleep(Duration::from_millis(1)).await;
-    }
-  }
-
-  /// Sets the primary key when the transaction has none yet.
-  pub fn ensure_primary(&mut self, key: &[u8]) {
-    self.state.ensure_primary(key);
-  }
-
-  /// Recomputes a stale primary after a lock or buffer change.
-  pub fn refresh_primary(&mut self) {
-    self.state.refresh_primary();
-  }
-
-  /// Releases a subset of held pessimistic locks.
-  pub async fn pessimistic_rollback(&mut self, key_li: &[Vec<u8>]) -> KvResult<()> {
-    self.assert_keyspace(self.keyspace.id())?;
-    for key in key_li {
-      let physical = self.keyspace.pack_key(key);
-      self
-        .cluster
-        .release_lock(&physical, self.state.start_ts, self.state.for_update_ts);
-    }
-    self.state.forget_lock_li(key_li);
-    Ok(())
-  }
-
-  /// Flushes one optimistic pipelined chunk.
-  pub async fn flush_chunk(&mut self) -> KvResult<usize> {
-    self.assert_keyspace(self.keyspace.id())?;
-    if !self.state.can_flush() {
-      return Err(KvError::RegionError(
-        "pipelined flush requires an optimistic transaction without locks",
-      ));
-    }
-    let cnt = self.state.buffer.len();
-    if cnt == 0 {
-      return Ok(0);
-    }
-    self.state.next_generation();
-    let mutation_li = self.state.take_buffer();
-    for entry in &mutation_li {
-      let physical = self.keyspace.pack_key(&entry.key);
-      self
-        .cluster
-        .txn_buffer_insert(self.state.start_ts, physical, entry.write_value());
-      self.state.flushed_key_li.insert(entry.key.clone());
-    }
-    self.state.flushed = true;
-    self.start_heartbeat();
-    Ok(cnt)
-  }
-
-  /// Reads values already flushed by this pipelined transaction.
-  pub async fn buffer_batch_get(&self, key_li: &[Vec<u8>]) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let mut out = Vec::with_capacity(key_li.len());
-    for key in key_li {
-      out.push(self.get(key).await?);
-    }
-    Ok(out)
-  }
-
-  /// Commits through 1PC, async commit or 2PC.
-  pub async fn commit(&mut self) -> KvResult<CommitOutcome> {
-    self.assert_keyspace(self.keyspace.id())?;
-    self.state.ensure_active()?;
-    let pending = self.state.take_buffer();
-    let flushed = self.state.flushed;
-    let mut write_li = self.cluster.txn_buffer_li(self.state.start_ts);
-    write_li.extend(pending.iter().filter_map(|entry| match entry.op {
-      MutOp::Lock | MutOp::SharedLock => None,
-      _ => Some((self.keyspace.pack_key(&entry.key), entry.write_value())),
-    }));
-    let total = write_li.len();
-    if total == 0 && self.state.lock_li.is_empty() {
-      return Err(KvError::RegionError("commit without mutations"));
-    }
-    // A lock key with no matching mutation and a primary outside the mutation
-    // region make the single-region prewrite-and-commit fusion unsafe.
-    let lock_covered = lock_li_covered(&self.state.lock_li, &pending);
-    let route_li = route_entry_li(&pending, &self.state.lock_li, self.state.primary.as_deref());
-    let region_cnt = self.region_cnt(&route_li);
-    let plan = CommitPlan::select(flushed, region_cnt, total);
-    let one_pc = plan.one_pc && lock_covered && self.state.primary.is_some();
-    let async_commit = plan.async_commit;
-    let lock_ts = self.state.for_update_ts.max(self.state.start_ts);
-    for (physical, _) in &write_li {
-      let check_ts = self
-        .keyspace
-        .strip_key(physical)
-        .ok()
-        .filter(|key| self.state.has_lock(key))
-        .map_or(self.state.start_ts, |_| lock_ts);
-      if self
-        .cluster
-        .has_conflict_at(physical, self.state.start_ts, check_ts)
-      {
-        self.state.restore_buffer(pending);
-        return Err(KvError::Conflict);
-      }
-    }
-    let (commit_ts, kind) = if one_pc {
-      (self.cluster.tso_one(), CommitKind::OnePc)
-    } else if async_commit {
-      let min_commit_ts = self.cluster.tso_one().max(lock_ts + 1);
-      let max_commit_ts = lock_ts.saturating_add(self.async_commit_offset_ms << TSO_LOGICAL_BIT);
-      if min_commit_ts <= max_commit_ts {
-        (min_commit_ts, CommitKind::AsyncCommit)
-      } else {
-        (self.cluster.tso_one().max(min_commit_ts), CommitKind::TwoPc)
-      }
-    } else {
-      (self.cluster.tso_one(), CommitKind::TwoPc)
-    };
-    self.cluster.commit_write(
-      write_li,
-      self.state.start_ts,
-      commit_ts,
-      self.state.txn_source,
-    );
-    self.cluster.drop_txn(self.state.start_ts);
-    for entry in pending {
-      self.state.flushed_key_li.insert(entry.key);
-    }
-    let _ = self.state.take_lock_li();
-    self.state.committed = true;
-    self.stop_heartbeat();
-    Ok(CommitOutcome { commit_ts, kind })
-  }
-
-  /// Rolls the transaction back and releases every lock.
-  pub async fn rollback(&mut self) -> KvResult<()> {
-    if self.state.rolled_back {
-      return Ok(());
-    }
-    self.cluster.drop_txn(self.state.start_ts);
-    self.state.clear_state();
-    self.state.rolled_back = true;
-    self.stop_heartbeat();
-    Ok(())
-  }
-
-  /// Renews the lease once, returning the new TTL.
-  pub fn heartbeat_once(&self) -> KvResult<u64> {
-    let Some(primary) = self.state.primary.as_ref() else {
-      return Err(KvError::RegionError("heartbeat without primary"));
-    };
-    let physical = self.keyspace.pack_key(primary);
-    Ok(
-      self
-        .cluster
-        .heartbeat_lock(&physical, self.state.start_ts, self.state.lock_ttl_ms),
+      start_ts,
     )
-  }
-
-  /// Number of regions the mutations touch.
-  fn region_cnt(&self, mutation_li: &[MutationEntry]) -> usize {
-    if mutation_li.is_empty() {
-      return 0;
-    }
-    let mut begin: Option<Vec<u8>> = None;
-    let mut end: Option<Vec<u8>> = None;
-    for entry in mutation_li {
-      let physical = self.keyspace.pack_key(&entry.key);
-      begin = Some(match begin {
-        Some(cur) if cur <= physical => cur,
-        _ => physical.clone(),
-      });
-      end = Some(match end {
-        Some(cur) if cur >= physical => cur,
-        _ => physical,
-      });
-    }
-    let begin = begin.unwrap_or_default();
-    let end = end.map(|key| {
-      let mut next = key;
-      next.push(0);
-      next
-    });
-    self
-      .cluster
-      .region_cnt(&begin, end.as_deref().unwrap_or_default())
-      .max(1)
-  }
-
-  /// Records successfully acquired locks.
-  fn remember_lock(&mut self, key_li: &[Vec<u8>]) {
-    self.state.remember_lock_li(key_li);
-  }
-
-  /// Spawns the lease renewal task once.
-  fn start_heartbeat(&mut self) {
-    if self.heartbeat.is_some() {
-      return;
-    }
-    let Some(primary) = self.state.primary.as_ref() else {
-      return;
-    };
-    let source = AbortSource::new();
-    let token = source.token();
-    let cluster = self.cluster.clone();
-    let primary = self.keyspace.pack_key(primary);
-    let start_ts = self.state.start_ts;
-    let ttl = self.state.lock_ttl_ms;
-    let period = Duration::from_millis((ttl / 3).max(1));
-    let started = Instant::now();
-    if try_spawn_local_in(OLTP_GROUP, async move {
-      let mut interval = time::interval(period);
-      loop {
-        match hio::select(token.aborted(), interval.tick()).await {
-          Either::Left(_) => return,
-          Either::Right(_) => {
-            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            cluster.heartbeat_lock(&primary, start_ts, ttl.saturating_add(elapsed_ms));
-          }
-        }
-      }
-    })
-    .is_err()
-    {
-      return;
-    }
-    self.heartbeat = Some(source);
-  }
-
-  /// Stops the lease renewal task.
-  fn stop_heartbeat(&mut self) {
-    if let Some(source) = self.heartbeat.take() {
-      source.abort();
-    }
-  }
-}
-
-impl Drop for MockTxn {
-  fn drop(&mut self) {
-    if self.state.is_active()
-      && (!self.state.lock_li.is_empty() || self.state.flushed || !self.state.buffer.is_empty())
-    {
-      self.cluster.drop_txn(self.state.start_ts);
-    }
-    self.stop_heartbeat();
-  }
-}
-
-/// Sync inspection surface that `enum_dispatch` forwards.
-#[enum_dispatch]
-pub trait TxnView {
-  /// Transaction start timestamp.
-  fn start_ts(&self) -> u64;
-  /// Shared transaction state.
-  fn txn_state(&self) -> &TxnState;
-  /// Buffers a put.
-  fn put(&mut self, key: &[u8], value: &[u8]) -> KvResult<()>;
-  /// Buffers a delete.
-  fn delete(&mut self, key: &[u8]) -> KvResult<()>;
-  /// Buffers a lock-only mutation.
-  fn lock_key(&mut self, key: &[u8]) -> KvResult<()>;
-}
-
-impl<C: KvClient + Clone + 'static> TxnView for TiKvTxn<C> {
-  fn start_ts(&self) -> u64 {
-    TiKvTxn::start_ts(self)
-  }
-
-  fn txn_state(&self) -> &TxnState {
-    TiKvTxn::state(self)
-  }
-
-  fn put(&mut self, key: &[u8], value: &[u8]) -> KvResult<()> {
-    TiKvTxn::put(self, key, value)
-  }
-
-  fn delete(&mut self, key: &[u8]) -> KvResult<()> {
-    TiKvTxn::delete(self, key)
-  }
-
-  fn lock_key(&mut self, key: &[u8]) -> KvResult<()> {
-    TiKvTxn::lock_key(self, key)
-  }
-}
-
-impl TxnView for MockTxn {
-  fn start_ts(&self) -> u64 {
-    MockTxn::start_ts(self)
-  }
-
-  fn txn_state(&self) -> &TxnState {
-    MockTxn::state(self)
-  }
-
-  fn put(&mut self, key: &[u8], value: &[u8]) -> KvResult<()> {
-    MockTxn::put(self, key, value)
-  }
-
-  fn delete(&mut self, key: &[u8]) -> KvResult<()> {
-    MockTxn::delete(self, key)
-  }
-
-  fn lock_key(&mut self, key: &[u8]) -> KvResult<()> {
-    MockTxn::lock_key(self, key)
-  }
-}
-
-/// Backend-agnostic transaction handle.
-#[enum_dispatch(TxnView)]
-pub enum KvTxnHandle {
-  /// Real gRPC transaction.
-  TiKv(TiKvTxn),
-  /// Deterministic mock transaction.
-  Mock(MockTxn),
-}
-
-impl KvTxnHandle {
-  /// API v2 keyspace identifier bound to the wrapped transaction.
-  #[inline]
-  pub const fn keyspace_id(&self) -> KeyspaceId {
-    match self {
-      Self::TiKv(txn) => txn.keyspace_id(),
-      Self::Mock(txn) => txn.keyspace_id(),
-    }
-  }
-
-  /// Rejects operations attempting to cross into another keyspace.
-  #[inline]
-  pub fn assert_keyspace(&self, expected: KeyspaceId) -> KvResult<()> {
-    match self {
-      Self::TiKv(txn) => txn.assert_keyspace(expected),
-      Self::Mock(txn) => txn.assert_keyspace(expected),
-    }
-  }
-
-  /// Replaces the active timeout budget on the wrapped transaction.
-  #[inline]
-  pub const fn set_budget(&mut self, budget: TimeoutBudget) {
-    match self {
-      Self::TiKv(txn) => txn.set_budget(budget),
-      Self::Mock(txn) => txn.set_budget(budget),
-    }
-  }
-
-  /// Reads one key.
-  pub async fn get(&self, key: &[u8]) -> KvResult<Option<Vec<u8>>> {
-    match self {
-      Self::TiKv(txn) => txn.get(key).await,
-      Self::Mock(txn) => txn.get(key).await,
-    }
-  }
-
-  /// Reads a batch of keys with read-your-own-writes.
-  pub async fn batch_get(&self, key_li: &[Vec<u8>]) -> KvResult<Vec<Option<Vec<u8>>>> {
-    match self {
-      Self::TiKv(txn) => txn.batch_get(key_li).await,
-      Self::Mock(txn) => txn.batch_get(key_li).await,
-    }
-  }
-
-  /// Acquires pessimistic locks.
-  pub async fn lock(&mut self, key_li: &[Vec<u8>], nowait: bool) -> KvResult<()> {
-    match self {
-      Self::TiKv(txn) => txn.lock(key_li, nowait).await,
-      Self::Mock(txn) => txn.lock(key_li, nowait).await,
-    }
-  }
-
-  /// Acquires pessimistic locks and returns existing values in a single round trip.
-  pub async fn lock_and_fetch_li(
-    &mut self,
-    key_li: &[Vec<u8>],
-    nowait: bool,
-  ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    match self {
-      Self::TiKv(txn) => txn.lock_and_fetch_li(key_li, nowait).await,
-      Self::Mock(txn) => txn.lock_and_fetch_li(key_li, nowait).await,
-    }
-  }
-
-  /// Scans one logical range at the transaction snapshot.
-  pub async fn scan(
-    &self,
-    begin: &[u8],
-    end: &[u8],
-    limit: u32,
-  ) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    match self {
-      Self::TiKv(txn) => txn.scan(begin, end, limit).await,
-      Self::Mock(txn) => txn.scan(begin, end, limit).await,
-    }
-  }
-
-  /// Scans one logical range in descending key order at the transaction snapshot.
-  pub async fn scan_reverse(
-    &self,
-    begin: &[u8],
-    end: &[u8],
-    limit: u32,
-  ) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    match self {
-      Self::TiKv(txn) => txn.scan_reverse(begin, end, limit).await,
-      Self::Mock(txn) => txn.scan_reverse(begin, end, limit).await,
-    }
-  }
-
-  /// Sets the primary key when the transaction has none yet.
-  pub fn ensure_primary(&mut self, key: &[u8]) {
-    match self {
-      Self::TiKv(txn) => txn.ensure_primary(key),
-      Self::Mock(txn) => txn.ensure_primary(key),
-    }
-  }
-
-  /// Recomputes a stale primary after a lock or buffer change.
-  pub fn refresh_primary(&mut self) {
-    match self {
-      Self::TiKv(txn) => txn.refresh_primary(),
-      Self::Mock(txn) => txn.refresh_primary(),
-    }
-  }
-
-  /// Releases a subset of held pessimistic locks.
-  pub async fn pessimistic_rollback(&mut self, key_li: &[Vec<u8>]) -> KvResult<()> {
-    match self {
-      Self::TiKv(txn) => txn.pessimistic_rollback(key_li).await,
-      Self::Mock(txn) => txn.pessimistic_rollback(key_li).await,
-    }
-  }
-
-  /// Flushes one pipelined chunk.
-  pub async fn flush_chunk(&mut self) -> KvResult<usize> {
-    match self {
-      Self::TiKv(txn) => txn.flush_chunk().await,
-      Self::Mock(txn) => txn.flush_chunk().await,
-    }
-  }
-
-  /// Reads flushed values of this transaction.
-  pub async fn buffer_batch_get(&self, key_li: &[Vec<u8>]) -> KvResult<Vec<Option<Vec<u8>>>> {
-    match self {
-      Self::TiKv(txn) => txn.buffer_batch_get(key_li).await,
-      Self::Mock(txn) => txn.buffer_batch_get(key_li).await,
-    }
-  }
-
-  /// Commits the transaction.
-  pub async fn commit(&mut self) -> KvResult<CommitOutcome> {
-    match self {
-      Self::TiKv(txn) => txn.commit().await,
-      Self::Mock(txn) => txn.commit().await,
-    }
-  }
-
-  /// Rolls the transaction back.
-  pub async fn rollback(&mut self) -> KvResult<()> {
-    match self {
-      Self::TiKv(txn) => txn.rollback().await,
-      Self::Mock(txn) => txn.rollback().await,
-    }
+    .await
   }
 }
 
@@ -2345,10 +1685,71 @@ fn force_value_for_li(
     .collect()
 }
 
+/// Spawns the async-commit phase two, reporting whether a local executor exists.
+fn spawn_commit<C: KvClient + Clone + 'static>(client: C, req: CommitReq) -> bool {
+  try_spawn_local_in(OLTP_GROUP, async move {
+    let _ = client.commit(req).await;
+  })
+  .is_ok()
+}
+
+/// Spawns a background rollback for a transaction that vanished during commit.
+fn spawn_rollback<C: KvClient + Clone + 'static>(
+  client: C,
+  key_li: Vec<Vec<u8>>,
+  start_ts: u64,
+  for_update_ts: u64,
+) {
+  let _task = try_spawn_local_in(BACKGROUND_GROUP, async move {
+    let _ = client
+      .rollback(RollbackReq {
+        key_li,
+        start_ts,
+        for_update_ts,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+      })
+      .await;
+  });
+}
+
 /// Deadline kind reported when a lock wait exhausts its budget.
 fn budget_timeout_kind(budget: TimeoutBudget) -> TimeoutKind {
   budget
     .effective_deadline()
     .and_then(|deadline| budget.expired_kind(deadline))
     .unwrap_or(TimeoutKind::Lock)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::FlushedKeySet;
+
+  #[test]
+  fn flushed_key_set_tracks_every_chunk_boundary() {
+    let mut set = FlushedKeySet::new();
+    for index in 0..10_000_u32 {
+      set.insert(index.to_be_bytes().to_vec());
+    }
+    for index in 0..10_000_u32 {
+      assert!(
+        set.contains(&index.to_be_bytes()),
+        "missing key {index} after bloom rebuild"
+      );
+    }
+    assert_eq!(set.len(), 10_000);
+  }
+
+  #[test]
+  fn flushed_key_set_deduplicates_without_losing_order() {
+    let mut set = FlushedKeySet::new();
+    set.insert(b"a".to_vec());
+    set.insert(b"b".to_vec());
+    set.insert(b"a".to_vec());
+    assert_eq!(set.len(), 2);
+    let key_li: Vec<&[u8]> = set.iter().map(Vec::as_slice).collect();
+    assert_eq!(key_li, vec![b"a".as_slice(), b"b".as_slice()]);
+    assert!(set.contains(b"a"));
+    assert!(!set.contains(b"c"));
+  }
 }

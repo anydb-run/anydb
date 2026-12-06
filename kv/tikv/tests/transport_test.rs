@@ -15,9 +15,8 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  CommitKind, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvTxnHandle, MockCluster,
-  MockTxn, PdClient, ReadMode, RegionMeta, TiKvClient, TiKvTransport, TiKvTxn, TxnCfg,
-  resolve_keyspace_layout,
+  CommitKind, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, MockCluster, PdClient,
+  ReadMode, RegionMeta, TiKvClient, TiKvTransport, TiKvTxn, TxnCfg, resolve_keyspace_layout,
 };
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState, LoadKeyspaceRequest, LoadKeyspaceResponse},
@@ -846,7 +845,7 @@ fn mock_cluster_concurrent_slots_isolate_keys_and_forbid_cross_keyspace_txn() ->
       let tag = slot.suffix().as_bytes().to_vec();
       task_li.push(
         hio::try_spawn_local(async move {
-          let mut txn = MockTxn::begin(
+          let mut txn = TiKvTxn::begin_mock(
             cluster_cloned,
             codec_cloned,
             TxnCfg::new(),
@@ -870,25 +869,24 @@ fn mock_cluster_concurrent_slots_isolate_keys_and_forbid_cross_keyspace_txn() ->
     let sys_id = resolved_li[0].1.id();
     let pg_id = resolved_li[1].1.id();
     for (slot, codec) in &resolved_li {
-      let txn = MockTxn::begin(
+      let txn = TiKvTxn::begin_mock(
         cluster.clone(),
         codec.clone(),
         TxnCfg::new(),
         TimeoutBudget::empty(),
       )
       .await?;
-      let handle = KvTxnHandle::Mock(txn);
-      assert_eq!(handle.keyspace_id(), codec.id());
-      handle.assert_keyspace(codec.id())?;
+      assert_eq!(txn.keyspace_id(), codec.id());
+      txn.assert_keyspace(codec.id())?;
       let other = if codec.id() == sys_id { pg_id } else { sys_id };
       assert!(matches!(
-        handle.assert_keyspace(other),
+        txn.assert_keyspace(other),
         Err(KvError::InvalidKeyspace(
           "cross-keyspace transaction is forbidden"
         ))
       ));
       assert_eq!(
-        handle.get(b"same_logical_key").await?,
+        txn.get(b"same_logical_key").await?,
         Some(slot.suffix().as_bytes().to_vec())
       );
     }

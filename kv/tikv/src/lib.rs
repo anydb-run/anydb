@@ -24,6 +24,11 @@ mod transport;
 mod txn;
 mod usage;
 
+#[cfg(test)]
+mod internal_test;
+#[cfg(test)]
+mod retry_test;
+
 pub use backend::{
   BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
   CommitReq, CommitResp, CoprReq, CoprTask, DestroyReq, FlushReq, ForceLockResult, GetReq,
@@ -58,19 +63,15 @@ pub use pd::{
   DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcPd, GcState, PdClient, TsoAlloc,
   TsoBatcher, TsoSource, TxnSafePointAdvance,
 };
-pub use real::{
-  AttemptUsage, RegionAttemptError, TiKvClient, carry_copr_route, combined_min_commit_ts,
-  region_attempt_error, run_region_retry, verify_primary_with,
-};
+pub use real::{TXN_PROTOCOL_VERSION, TiKvClient};
 pub use region::{
   BucketMeta, DEFAULT_REGION_CAPACITY, LocalRegionCache, PREFETCH_REGION_CNT, RegionMeta,
-  RegionRecovery, SingleFlight, recover_region_error,
+  RegionRecovery, recover_region_error,
 };
-pub use sched::copr_class;
 pub use transport::TiKvTransport;
 pub use txn::{
   ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_OFFSET_MS, CommitKind, CommitOutcome, CommitPlan,
-  DEFAULT_LOCK_TTL_MS, FlushedKeySet, KvTxnHandle, MAX_WAIT_PER_ATTEMPT_MS, MockTxn, MutOp,
-  MutationEntry, ONE_PC_MAX_MUTATION_CNT, ReadMode, TiKvTxn, TxnCfg, TxnMode, TxnState, TxnView,
+  DEFAULT_LOCK_TTL_MS, MAX_WAIT_PER_ATTEMPT_MS, MutOp, MutationEntry, ONE_PC_MAX_MUTATION_CNT,
+  ReadMode, TiKvTxn, TxnCfg, TxnMode, TxnState,
 };
 pub use usage::{RpcUsage, is_internal};
