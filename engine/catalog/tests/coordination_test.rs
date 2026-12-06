@@ -579,3 +579,184 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn table_bundle_move_and_delete_carry_dependent_meta_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = catalog(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let tenant_id = TenantId::new(1);
+    let db_id = DatabaseId::new(2);
+    let src_schema = SchemaId::new(3);
+    let dst_schema = SchemaId::new(8);
+    catalog.register_tenant(&tenant_meta(), budget).await?;
+    catalog
+      .register_database(tenant_id, &database_meta(), budget)
+      .await?;
+    for (sid, sname) in [(src_schema, "s_src"), (dst_schema, "s_dst")] {
+      catalog
+        .put_schema(
+          &MetaObject {
+            tenant_id,
+            db_id,
+            schema_id: sid,
+            object_id: sid.get(),
+            name: sname.into(),
+            pg_oid: 0,
+            version: 1,
+            payload: vec![1],
+          },
+          budget,
+        )
+        .await?;
+    }
+
+    let meta = table_meta(FIRST_USER_OID + 20);
+    catalog.register_table(&meta, 1, budget).await?;
+    let policy = MetaObject {
+      tenant_id,
+      db_id,
+      schema_id: src_schema,
+      object_id: 201,
+      name: "p".into(),
+      pg_oid: 0,
+      version: 1,
+      payload: vec![7],
+    };
+    let trigger = MetaObject {
+      tenant_id,
+      db_id,
+      schema_id: src_schema,
+      object_id: 202,
+      name: "trg".into(),
+      pg_oid: 0,
+      version: 1,
+      payload: vec![8],
+    };
+    catalog.put_policy(&policy, budget).await?;
+    catalog.put_trigger(&trigger, budget).await?;
+
+    let moved_policy = MetaObject {
+      schema_id: dst_schema,
+      ..policy.clone()
+    };
+    let moved_trigger = MetaObject {
+      schema_id: dst_schema,
+      ..trigger.clone()
+    };
+    let mut moved_meta = meta.clone();
+    moved_meta.schema_id = dst_schema;
+    catalog
+      .move_table_bundle(
+        src_schema,
+        &moved_meta,
+        2,
+        &TableExtList::default(),
+        &[
+          (MetaKind::Policy, moved_policy),
+          (MetaKind::Trigger, moved_trigger.clone()),
+        ],
+        budget,
+      )
+      .await?;
+    assert!(
+      catalog
+        .list_policy_li(tenant_id, db_id, src_schema, budget)
+        .await?
+        .is_empty()
+    );
+    assert_eq!(
+      catalog
+        .list_policy_li(tenant_id, db_id, dst_schema, budget)
+        .await?
+        .len(),
+      1
+    );
+    assert_eq!(
+      catalog
+        .list_trigger_li(tenant_id, db_id, dst_schema, budget)
+        .await?
+        .len(),
+      1
+    );
+
+    let third = MetaObject {
+      tenant_id,
+      db_id,
+      schema_id: dst_schema,
+      object_id: 203,
+      name: "trg2".into(),
+      pg_oid: 0,
+      version: 1,
+      payload: vec![9],
+    };
+    catalog
+      .put_trigger(
+        &MetaObject {
+          schema_id: src_schema,
+          ..third.clone()
+        },
+        budget,
+      )
+      .await?;
+    catalog
+      .move_meta_object(MetaKind::Trigger, src_schema, &third, budget)
+      .await?;
+    assert!(
+      catalog
+        .get_trigger(tenant_id, db_id, src_schema, 203, budget)
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .get_trigger(tenant_id, db_id, dst_schema, 203, budget)
+        .await?
+        .is_some()
+    );
+
+    catalog
+      .delete_table_bundle(
+        tenant_id,
+        db_id,
+        dst_schema,
+        moved_meta.table_id,
+        moved_meta.pg_oid,
+        &[
+          (MetaKind::Policy, 201),
+          (MetaKind::Trigger, 202),
+          (MetaKind::Trigger, 203),
+        ],
+        budget,
+      )
+      .await?;
+    assert!(
+      catalog
+        .get_table(tenant_id, db_id, dst_schema, moved_meta.table_id, budget)
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .lookup_oid(tenant_id.get(), db_id.get(), moved_meta.pg_oid, budget)
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .get_policy(tenant_id, db_id, dst_schema, 201, budget)
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .get_trigger(tenant_id, db_id, dst_schema, 203, budget)
+        .await?
+        .is_none()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

@@ -8,7 +8,7 @@ use anydb_base::{
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
-  IndexKeyAttr, IndexMeta, IndexState, TableMeta,
+  IndexKeyAttr, IndexMeta, IndexState, MetaKind, TableMeta,
 };
 use anydb_ddl::{GcTask, persist_gc_task};
 use anydb_engine_spi::SessionIdentity;
@@ -62,12 +62,12 @@ use crate::{
     CreateTableSpec, DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx, PublicationEntry, SequenceEntry,
     SubscriptionEntry, ViewEntry,
   },
-  plugin_host::{CFuncLoadReq, PersistedExtension},
+  plugin_host::{CFuncLoadReq, PersistedCFunc, PersistedExtension},
   repl_sub::spawn_subscription,
   sql::EmbedTable,
   tier2::{
-    GinDocAllocator, GinSpec, GinWriteCtx, SigArgTy, TriggerSpec, build_trigger_spec,
-    sql_routine_from_source_in,
+    GinDocAllocator, GinEntrySnapshot, GinSpec, GinWriteCtx, HnswEntrySnapshot, SigArgTy,
+    TriggerSpec, build_trigger_spec, sql_routine_from_source_in,
   },
 };
 
@@ -268,7 +268,7 @@ pub(crate) async fn try_exec_ddl(
       Stmt::Create(create) => match &create.object {
         CreateObject::Tenant(def) => {
           let name = node_list_name(arena, def.name)?;
-          pinned(|| engine.create_tenant(&name, engine.default_tenant_timeout))
+          pinned(|| engine.create_tenant_budget(&name, engine.default_tenant_timeout, budget))
             .await
             .map_err(store_diag)?;
           Some(String::from("CREATE TENANT"))
@@ -286,7 +286,7 @@ pub(crate) async fn try_exec_ddl(
               format!("database \"{name}\" already exists"),
             ));
           }
-          pinned(|| engine.create_database(auth.tenant_id, &name, auth.role_id))
+          pinned(|| engine.create_database_budget(auth.tenant_id, &name, auth.role_id, budget))
             .await
             .map_err(store_diag)?;
           Some(String::from("CREATE DATABASE"))
@@ -310,9 +310,11 @@ pub(crate) async fn try_exec_ddl(
             RoleScope::DatabaseScoped
           };
           let name = node_list_name(arena, def.name)?;
-          pinned(|| engine.create_role(auth.tenant_id, auth.db_id, &name, scope, None))
-            .await
-            .map_err(store_diag)?;
+          pinned(|| {
+            engine.create_role_budget(auth.tenant_id, auth.db_id, &name, scope, None, budget)
+          })
+          .await
+          .map_err(store_diag)?;
           Some(String::from("CREATE ROLE"))
         }
         CreateObject::Table(def) => {
@@ -350,6 +352,50 @@ pub(crate) async fn try_exec_ddl(
         CreateObject::Sequence(def) => {
           let parts = node_list_parts(arena, def.name);
           let (schema_id, name) = resolve_create_schema(engine, auth, &parts, &search_li)?;
+          let exists_in_dir = engine
+            .dir
+            .borrow()
+            .sequence_in(auth.tenant_id, auth.db_id, schema_id, &name)
+            .is_some();
+          let live_exists = !exists_in_dir
+            && pinned(|| {
+              engine
+                .catalog
+                .list_seq_li(auth.tenant_id, auth.db_id, schema_id, budget)
+            })
+            .await
+            .map_err(store_diag)?
+            .iter()
+            .any(|obj| obj.name.as_str().eq_ignore_ascii_case(&name));
+          if exists_in_dir || live_exists {
+            if def.if_not_exists {
+              return Ok(Some(String::from("CREATE SEQUENCE")));
+            }
+            return Err(pg_error(
+              "42P07",
+              format!("relation \"{name}\" already exists"),
+            ));
+          }
+          let option_text = def.span.slice(sql);
+          let lower_options = option_text.to_ascii_lowercase();
+          let increment_by = parse_alter_i64(option_text, "increment").unwrap_or(1);
+          if increment_by == 0 {
+            return Err(pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "INCREMENT must not be zero",
+            ));
+          }
+          let start_val = parse_alter_i64(option_text, "start").unwrap_or(1);
+          let min_value = if lower_options.contains("no minvalue") {
+            i64::MIN
+          } else {
+            parse_alter_i64(option_text, "minvalue").unwrap_or(1)
+          };
+          let max_value = if lower_options.contains("no maxvalue") {
+            i64::MAX
+          } else {
+            parse_alter_i64(option_text, "maxvalue").unwrap_or(i64::MAX)
+          };
           let pg_oid = pinned(|| engine.alloc_oid(auth.tenant_id, auth.db_id, budget))
             .await
             .map_err(store_diag)?;
@@ -359,10 +405,10 @@ pub(crate) async fn try_exec_ddl(
               schema_id,
               name: LocalHipStr::from(name.as_str()),
             },
-            current_val: 0,
-            increment_by: 1,
-            min_value: 1,
-            max_value: i64::MAX,
+            current_val: start_val,
+            increment_by,
+            min_value,
+            max_value,
             called: false,
           };
           pinned(|| {
@@ -376,6 +422,20 @@ pub(crate) async fn try_exec_ddl(
           })
           .await
           .map_err(store_diag)?;
+          if start_val != 1 || increment_by != 1 {
+            let (key, kind) = engine
+              .sequence_auto_key(auth.tenant_id, auth.db_id, schema_id, &name, pg_oid)
+              .map_err(store_diag)?;
+            engine
+              .auto_id
+              .force_rebase_budget(key, kind, start_val.saturating_sub(1), budget)
+              .await
+              .map_err(store_diag)?;
+          }
+          engine
+            .sequence
+            .borrow_mut()
+            .invalidate_seq(auth.tenant_id, auth.db_id, schema_id, &name);
           engine
             .dir
             .borrow_mut()
@@ -393,6 +453,25 @@ pub(crate) async fn try_exec_ddl(
         CreateObject::Publication(def) => {
           let name = node_list_name(arena, def.name)?;
           let table_name_li = collect_pub_table_name_li(arena, def.table_li);
+          let exists_in_dir = engine
+            .dir
+            .borrow()
+            .publication_li(auth.tenant_id, auth.db_id)
+            .any(|p| p.name == name);
+          let live_exists = !exists_in_dir
+            && engine
+              .catalog
+              .list_publication_li(auth.tenant_id, auth.db_id, DEFAULT_SCHEMA_ID, budget)
+              .await
+              .map_err(store_diag)?
+              .iter()
+              .any(|obj| obj.name.as_str().eq_ignore_ascii_case(&name));
+          if exists_in_dir || live_exists {
+            return Err(pg_error(
+              "42710",
+              format!("publication \"{name}\" already exists"),
+            ));
+          }
           let existing_oid = engine
             .dir
             .borrow()
@@ -431,11 +510,20 @@ pub(crate) async fn try_exec_ddl(
         }
         CreateObject::Subscription(def) => {
           let name = node_list_name(arena, def.name)?;
-          if engine
-            .dir
-            .borrow()
-            .has_subscription(auth.tenant_id, auth.db_id, &name)
-          {
+          let exists_in_dir =
+            engine
+              .dir
+              .borrow()
+              .has_subscription(auth.tenant_id, auth.db_id, &name);
+          let live_exists = !exists_in_dir
+            && engine
+              .catalog
+              .list_subscription_li(auth.tenant_id, auth.db_id, DEFAULT_SCHEMA_ID, budget)
+              .await
+              .map_err(store_diag)?
+              .iter()
+              .any(|obj| obj.name.as_str().eq_ignore_ascii_case(&name));
+          if exists_in_dir || live_exists {
             return Err(pg_error(
               "42710",
               format!("subscription \"{name}\" already exists"),
@@ -543,67 +631,41 @@ pub(crate) async fn try_exec_ddl(
         AlterObject::Publication(def) => {
           let name = node_list_name(arena, def.name)?;
           let table_li = collect_pub_table_name_li(arena, def.table_li);
+          // Build the target row on a clone; storage commits before any
+          // in-memory directory mutation.
           let persisted = {
-            let mut dir = engine.dir.borrow_mut();
-            match def.action {
-              PublicationAction::AddTable => {
-                let found = dir
-                  .publication_li(auth.tenant_id, auth.db_id)
-                  .find(|p| p.name == name)
-                  .cloned();
-                if let Some(mut updated) = found {
+            let dir = engine.dir.borrow();
+            let found = dir
+              .publication_li(auth.tenant_id, auth.db_id)
+              .find(|p| p.name == name)
+              .cloned();
+            found.map(|mut updated| {
+              match def.action {
+                PublicationAction::AddTable => {
                   for t in table_li {
                     if !updated.table_name_li.contains(&t) {
                       updated.table_name_li.push(t);
                     }
                   }
-                  dir.insert_publication(auth.tenant_id, auth.db_id, updated.clone());
-                  Some(updated)
-                } else {
-                  None
                 }
-              }
-              PublicationAction::SetTable => {
-                let found = dir
-                  .publication_li(auth.tenant_id, auth.db_id)
-                  .find(|p| p.name == name)
-                  .cloned();
-                if let Some(mut updated) = found {
+                PublicationAction::SetTable => {
                   updated.all_table = def.all_relation;
                   updated.table_name_li = table_li;
-                  dir.insert_publication(auth.tenant_id, auth.db_id, updated.clone());
-                  Some(updated)
-                } else {
-                  None
                 }
-              }
-              PublicationAction::DropTable => {
-                let found = dir
-                  .publication_li(auth.tenant_id, auth.db_id)
-                  .find(|p| p.name == name)
-                  .cloned();
-                if let Some(mut updated) = found {
+                PublicationAction::DropTable => {
                   updated.table_name_li.retain(|t| !table_li.contains(t));
-                  dir.insert_publication(auth.tenant_id, auth.db_id, updated.clone());
-                  Some(updated)
-                } else {
-                  None
                 }
-              }
-              PublicationAction::Rename => {
-                if let Some(new_node) = def.new_name
-                  && let Ok(new_name) = node_list_name(arena, new_node)
-                  && let Some(mut entry) = dir.drop_publication(auth.tenant_id, auth.db_id, &name)
-                {
-                  entry.name = new_name;
-                  dir.insert_publication(auth.tenant_id, auth.db_id, entry.clone());
-                  Some(entry)
-                } else {
-                  None
+                PublicationAction::Rename => {
+                  if let Some(new_node) = def.new_name
+                    && let Ok(new_name) = node_list_name(arena, new_node)
+                  {
+                    updated.name = new_name;
+                  }
                 }
+                _ => {}
               }
-              _ => None,
-            }
+              updated
+            })
           };
           if let Some(entry) = persisted {
             pinned(|| {
@@ -617,6 +679,11 @@ pub(crate) async fn try_exec_ddl(
             })
             .await
             .map_err(store_diag)?;
+            let mut dir = engine.dir.borrow_mut();
+            if entry.name != name {
+              dir.drop_publication(auth.tenant_id, auth.db_id, &name);
+            }
+            dir.insert_publication(auth.tenant_id, auth.db_id, entry);
           }
           Some(String::from("ALTER PUBLICATION"))
         }
@@ -634,50 +701,46 @@ pub(crate) async fn try_exec_ddl(
               ));
             }
           }
+          // Build the target row on a clone; storage commits before any
+          // in-memory directory mutation.
           let updated_entry = {
-            let mut dir = engine.dir.borrow_mut();
-            if let Some(mut entry) = dir.drop_subscription(auth.tenant_id, auth.db_id, &name) {
-              match def.action {
-                SubscriptionAction::Enable => entry.enabled = true,
-                SubscriptionAction::Disable => entry.enabled = false,
-                SubscriptionAction::SetPublication => {
-                  entry.pub_li = collect_ident_list(arena, def.publication_li);
-                  apply_subscription_options(arena, def.option_li, &mut entry);
-                }
-                SubscriptionAction::Connection => {
-                  if let Some(expr) = def.conninfo {
-                    entry.conninfo = arena
-                      .expr(expr)
-                      .span()
-                      .slice(sql)
-                      .trim_matches('\'')
-                      .replace("''", "'");
+            let dir = engine.dir.borrow();
+            dir
+              .subscription_li(auth.tenant_id, auth.db_id)
+              .find(|entry| entry.name == name)
+              .cloned()
+              .map(|mut entry| {
+                match def.action {
+                  SubscriptionAction::Enable => entry.enabled = true,
+                  SubscriptionAction::Disable => entry.enabled = false,
+                  SubscriptionAction::SetPublication => {
+                    entry.pub_li = collect_ident_list(arena, def.publication_li);
+                    apply_subscription_options(arena, def.option_li, &mut entry);
                   }
-                }
-                SubscriptionAction::SetOption => {
-                  apply_subscription_options(arena, def.option_li, &mut entry);
-                }
-                SubscriptionAction::Rename => {
-                  if let Some(new_node) = def.new_name
-                    && let Ok(new_name) = node_list_name(arena, new_node)
-                  {
-                    engine.rename_subscription_abort(
-                      auth.tenant_id,
-                      auth.db_id,
-                      &entry.name,
-                      &new_name,
-                    );
-                    entry.name = new_name;
+                  SubscriptionAction::Connection => {
+                    if let Some(expr) = def.conninfo {
+                      entry.conninfo = arena
+                        .expr(expr)
+                        .span()
+                        .slice(sql)
+                        .trim_matches('\'')
+                        .replace("''", "'");
+                    }
                   }
+                  SubscriptionAction::SetOption => {
+                    apply_subscription_options(arena, def.option_li, &mut entry);
+                  }
+                  SubscriptionAction::Rename => {
+                    if let Some(new_node) = def.new_name
+                      && let Ok(new_name) = node_list_name(arena, new_node)
+                    {
+                      entry.name = new_name;
+                    }
+                  }
+                  _ => {}
                 }
-                _ => {}
-              }
-              let cloned = entry.clone();
-              dir.insert_subscription(auth.tenant_id, auth.db_id, entry);
-              Some(cloned)
-            } else {
-              None
-            }
+                entry
+              })
           };
           if let Some(entry) = updated_entry {
             pinned(|| {
@@ -691,6 +754,16 @@ pub(crate) async fn try_exec_ddl(
             })
             .await
             .map_err(store_diag)?;
+            {
+              let mut dir = engine.dir.borrow_mut();
+              if entry.name != name {
+                dir.drop_subscription(auth.tenant_id, auth.db_id, &name);
+              }
+              dir.insert_subscription(auth.tenant_id, auth.db_id, entry.clone());
+            }
+            if entry.name != name {
+              engine.rename_subscription_abort(auth.tenant_id, auth.db_id, &name, &entry.name);
+            }
             match def.action {
               SubscriptionAction::Disable => {
                 engine.stop_subscription(auth.tenant_id, auth.db_id, &entry.name);
@@ -725,7 +798,10 @@ pub(crate) async fn try_exec_ddl(
           .await?;
           Some(String::from("ALTER EXTENSION"))
         }
-        AlterObject::Sequence(_) => Some(String::from("ALTER SEQUENCE")),
+        AlterObject::Sequence(def) => {
+          pinned(|| exec_alter_sequence(engine, auth, arena, def, sql, &search_li, budget)).await?;
+          Some(String::from("ALTER SEQUENCE"))
+        }
         AlterObject::Tenant(_) => Some(String::from("ALTER TENANT")),
         _ => None,
       },
@@ -733,7 +809,7 @@ pub(crate) async fn try_exec_ddl(
         if drop.kind == DropKind::Database {
           pinned(|| exec_drop_database(engine, auth, arena, drop, budget)).await?;
         } else if drop.kind == DropKind::Role {
-          pinned(|| exec_drop_role(engine, auth, arena, drop)).await?;
+          pinned(|| exec_drop_role(engine, auth, arena, drop, budget)).await?;
         } else {
           exec_drop(engine, auth, arena, drop, sql, &search_li, budget).await?;
         }
@@ -783,9 +859,8 @@ pub(crate) async fn try_exec_ddl(
       }
       _ => None,
     };
-    if tag.is_some() {
-      engine.bump_catalog_epoch();
-    }
+    // The caller advances the catalog epoch only after the DDL transaction
+    // commits, so a failed auto-commit never publishes a phantom epoch.
     Ok(tag)
   })
   .await
@@ -804,12 +879,20 @@ async fn exec_create_schema(
     Err(_) => node_list_name(arena, def.authorization)?,
   };
   check_schema_name(&name)?;
-  if engine
+  let exists_in_dir = engine
     .dir
     .borrow()
     .schema(auth.tenant_id, auth.db_id, &name)
-    .is_some()
-  {
+    .is_some();
+  let live_exists = !exists_in_dir
+    && engine
+      .catalog
+      .list_schema_li(auth.tenant_id, auth.db_id, budget)
+      .await
+      .map_err(store_diag)?
+      .iter()
+      .any(|obj| obj.name.as_str().eq_ignore_ascii_case(&name));
+  if exists_in_dir || live_exists {
     if def.if_not_exists {
       return Ok(());
     }
@@ -859,12 +942,20 @@ async fn exec_create_enum(
 ) -> PgResult<()> {
   let parts = node_list_parts(arena, def.name);
   let (schema_id, name) = resolve_create_schema(engine, auth, &parts, search_li)?;
-  if engine
+  let exists_in_dir = engine
     .dir
     .borrow()
     .enum_in(auth.tenant_id, auth.db_id, schema_id, &name)
-    .is_some()
-  {
+    .is_some();
+  let live_exists = !exists_in_dir
+    && engine
+      .catalog
+      .list_enum_li(auth.tenant_id, auth.db_id, schema_id, budget)
+      .await
+      .map_err(store_diag)?
+      .iter()
+      .any(|obj| obj.name.as_str().eq_ignore_ascii_case(&name));
+  if exists_in_dir || live_exists {
     if def.if_not_exists {
       return Ok(());
     }
@@ -947,9 +1038,17 @@ async fn exec_alter_type(
         ),
       )
     })?;
+  let Some(mut item) = engine
+    .dir
+    .borrow()
+    .enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name)
+    .cloned()
+  else {
+    return Ok(());
+  };
   let mut active_name = type_name.clone();
-  let mut updated_item: Option<EnumTypeMeta> = None;
   let mut renamed_to = None;
+  let mut changed = false;
   for &action_id in arena.list_slice(tbl.action_li) {
     let Node::AlterAction(action) = arena.node(action_id) else {
       continue;
@@ -962,14 +1061,6 @@ async fn exec_alter_type(
       };
       let if_not_exists = lower.contains("if not exists");
       let position = value_anchor(text);
-      let Some(mut item) = engine
-        .dir
-        .borrow()
-        .enum_in(auth.tenant_id, auth.db_id, schema_id, &active_name)
-        .cloned()
-      else {
-        continue;
-      };
       if item.has_label(&label) {
         if if_not_exists {
           continue;
@@ -1003,21 +1094,10 @@ async fn exec_alter_type(
         item.label_li.insert(at, moved);
         item.renumber();
       }
-      engine
-        .dir
-        .borrow_mut()
-        .insert_enum(auth.tenant_id, auth.db_id, item.clone());
-      updated_item = Some(item);
+      changed = true;
     } else if lower.starts_with("rename value") {
       let quote_li = quoted_text_li(text);
       let (Some(old), Some(new)) = (quote_li.first(), quote_li.get(1)) else {
-        continue;
-      };
-      let mut dir = engine.dir.borrow_mut();
-      let Some(mut item) = dir
-        .enum_in(auth.tenant_id, auth.db_id, schema_id, &active_name)
-        .cloned()
-      else {
         continue;
       };
       if !item.has_label(old) {
@@ -1037,8 +1117,7 @@ async fn exec_alter_type(
           label.name = LocalHipStr::from(new.as_str());
         }
       }
-      dir.insert_enum(auth.tenant_id, auth.db_id, item.clone());
-      updated_item = Some(item);
+      changed = true;
     } else if lower.starts_with("rename to")
       && let Some(new_name) = quoted_text_li(text).first()
     {
@@ -1046,8 +1125,9 @@ async fn exec_alter_type(
     }
   }
   if let Some(new_name) = renamed_to {
-    let mut dir = engine.dir.borrow_mut();
-    if dir
+    if engine
+      .dir
+      .borrow()
       .enum_in(auth.tenant_id, auth.db_id, schema_id, &new_name)
       .is_some()
     {
@@ -1056,21 +1136,20 @@ async fn exec_alter_type(
         format!("type \"{new_name}\" already exists"),
       ));
     }
-    if let Some(mut item) = dir
-      .enum_in(auth.tenant_id, auth.db_id, schema_id, &active_name)
-      .cloned()
-    {
-      dir.drop_enum_in(auth.tenant_id, auth.db_id, schema_id, &active_name);
-      item.name = LocalHipStr::from(new_name.as_str());
-      active_name = new_name;
-      dir.insert_enum(auth.tenant_id, auth.db_id, item.clone());
-      updated_item = Some(item);
-    }
+    item.name = LocalHipStr::from(new_name.as_str());
+    active_name = new_name;
+    changed = true;
   }
-  if let Some(item) = updated_item {
+  if changed {
+    // Persist the staged row first; only then mutate the directory.
     catalog_store::persist_enum_row(&engine.catalog, auth.tenant_id, auth.db_id, &item, budget)
       .await
       .map_err(store_diag)?;
+    let mut dir = engine.dir.borrow_mut();
+    if active_name != type_name {
+      dir.drop_enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name);
+    }
+    dir.insert_enum(auth.tenant_id, auth.db_id, item);
   }
   let _ = active_name;
   Ok(())
@@ -1090,6 +1169,12 @@ async fn drop_schema(
       format!("cannot drop schema {name} because it is required by the database system"),
     ));
   }
+  if name.eq_ignore_ascii_case("public") {
+    return Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      "cannot drop schema public because it is required by the database system",
+    ));
+  }
   let (schema_id, table_name_li, view_name_li, sequence_name_li, enum_name_li) = {
     let dir = engine.dir.borrow();
     let Some(schema_id) = dir
@@ -1104,6 +1189,12 @@ async fn drop_schema(
         format!("schema \"{name}\" does not exist"),
       ));
     };
+    if schema_id == DEFAULT_SCHEMA_ID {
+      return Err(pg_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        "cannot drop schema public because it is required by the database system",
+      ));
+    }
     let table_name_li: Vec<String> = dir
       .table_li(auth.tenant_id, auth.db_id)
       .filter(|(_, table)| table.meta.schema_id == schema_id)
@@ -1132,10 +1223,23 @@ async fn drop_schema(
       enum_name_li,
     )
   };
+  let routine_meta_li =
+    engine
+      .tier2
+      .routine_meta_li_for_schema(auth.tenant_id, auth.db_id, schema_id);
+  let ext_li = engine
+    .plugin_host
+    .ext_li_in_schema(auth.tenant_id, auth.db_id, schema_id);
+  let c_func_li = engine
+    .plugin_host
+    .c_func_li_in_schema(auth.tenant_id, auth.db_id, schema_id);
   let non_empty = !table_name_li.is_empty()
     || !view_name_li.is_empty()
     || !sequence_name_li.is_empty()
-    || !enum_name_li.is_empty();
+    || !enum_name_li.is_empty()
+    || !routine_meta_li.is_empty()
+    || !ext_li.is_empty()
+    || !c_func_li.is_empty();
   if non_empty && stmt.behavior != Some(DropBehavior::Cascade) {
     return Err(pg_error(
       "2BP01",
@@ -1143,19 +1247,83 @@ async fn drop_schema(
     ));
   }
   for table_name in &table_name_li {
-    let _ = drop_one_table_in(engine, auth, schema_id, table_name, budget).await;
-    if let Some(parent_id) = engine.tier2.detach_partition_child_parent(table_name) {
-      let _ = engine
-        .persist_table_by_id(auth.tenant_id, auth.db_id, TableId::new(parent_id), budget)
-        .await;
+    // Resolve descendants by logical table id so a child in another schema is
+    // dropped by its exact qualified name.
+    let mut child_route_li = Vec::new();
+    let mut stack = engine
+      .tier2
+      .partition_child_li(auth.tenant_id, auth.db_id, table_name);
+    while let Some(route) = stack.pop() {
+      if engine
+        .tier2
+        .is_partitioned(auth.tenant_id, auth.db_id, &route.child_name)
+      {
+        stack.extend(engine.tier2.partition_child_li(
+          auth.tenant_id,
+          auth.db_id,
+          &route.child_name,
+        ));
+      }
+      child_route_li.push(route);
     }
+    stage_partition_detach(engine, auth, table_name, budget).await?;
+    let _ = drop_one_table_in(engine, auth, schema_id, table_name, budget).await?;
+    for route in child_route_li {
+      let child = engine
+        .dir
+        .borrow()
+        .table_by_id(auth.tenant_id, auth.db_id, TableId::new(route.table_id))
+        .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
+      if let Some((child_schema, child_name)) = child {
+        stage_partition_detach(engine, auth, &child_name, budget).await?;
+        let _ = drop_one_table_in(engine, auth, child_schema, &child_name, budget).await?;
+      }
+    }
+    engine
+      .tier2
+      .drop_partition_scheme(auth.tenant_id, auth.db_id, table_name);
+    engine
+      .tier2
+      .detach_partition_child_parent(auth.tenant_id, auth.db_id, table_name);
   }
+  // Commit the schema-row and owned-object deletion before mutating in-memory
+  // directory state.
   engine
     .catalog
     .delete_schema(auth.tenant_id, auth.db_id, schema_id, budget)
     .await
     .map_err(store_diag)?;
-  engine.tier2.drop_schema_routine_li(schema_id);
+  engine
+    .tier2
+    .drop_schema_routine_li(auth.tenant_id, auth.db_id, schema_id);
+  for (ext_name, _) in ext_li {
+    if !engine
+      .plugin_host
+      .other_db_ext_reference(auth.tenant_id, auth.db_id, &ext_name)
+    {
+      let _ = engine
+        .plugin_reg
+        .borrow_mut()
+        .drop_extension(&ext_name, true);
+    }
+    let _ = engine
+      .plugin_host
+      .take_ext_meta(auth.tenant_id, auth.db_id, &ext_name);
+    let _ = engine
+      .plugin_host
+      .take_ext_record(auth.tenant_id, auth.db_id, &ext_name);
+  }
+  for (func_name, _) in c_func_li {
+    if !engine
+      .plugin_host
+      .other_db_c_func_reference(auth.tenant_id, auth.db_id, &func_name)
+    {
+      engine.plugin_host.remove_c_func(&func_name);
+    }
+    let _ = engine
+      .plugin_host
+      .take_c_func_meta(auth.tenant_id, auth.db_id, &func_name);
+  }
   {
     let mut dir = engine.dir.borrow_mut();
     for view_name in &view_name_li {
@@ -1222,28 +1390,36 @@ async fn drop_enum_type(
     }
     (item.pg_oid, dependent_li)
   };
+  // Stage every dependent table change on a clone, persist it, and only then
+  // drop the enum row and mutate in-memory state.
+  let mut updated_li = Vec::new();
   {
-    let mut dir = engine.dir.borrow_mut();
+    let dir = engine.dir.borrow();
     for (table_schema, table_name) in &dependent_li {
-      if let Some(table) = dir.table_mut_in(auth.tenant_id, auth.db_id, *table_schema, table_name) {
-        for col in &mut table.meta.column_li {
+      if let Some(table) = dir.table_in(auth.tenant_id, auth.db_id, *table_schema, table_name) {
+        let mut meta = table.meta.clone();
+        for col in &mut meta.column_li {
           if col.enum_type_oid == Some(item_pg_oid) {
             col.dropped = true;
             col.enum_type_oid = None;
           }
         }
-        table.meta.table_version = table.meta.table_version.saturating_add(1);
+        meta.table_version = meta.table_version.saturating_add(1);
+        updated_li.push(meta);
       }
     }
-    dir.drop_enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name);
   }
-  for (table_schema, table_name) in &dependent_li {
+  for meta in &updated_li {
+    let part_entry =
+      engine
+        .tier2
+        .part_snapshot_for_table(auth.tenant_id, auth.db_id, meta.table_id.get());
     engine
-      .persist_table(
+      .persist_table_meta_with_part(
         auth.tenant_id,
         auth.db_id,
-        *table_schema,
-        table_name,
+        meta,
+        part_entry.as_ref(),
         budget,
       )
       .await
@@ -1259,6 +1435,20 @@ async fn drop_enum_type(
   )
   .await
   .map_err(store_diag)?;
+  {
+    let mut dir = engine.dir.borrow_mut();
+    for meta in updated_li {
+      if let Some(embed) = dir.table_mut_in(
+        auth.tenant_id,
+        auth.db_id,
+        meta.schema_id,
+        meta.name.as_str(),
+      ) {
+        embed.meta = meta;
+      }
+    }
+    dir.drop_enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name);
+  }
   Ok(())
 }
 
@@ -1389,12 +1579,22 @@ async fn exec_create_table(
   if parsed.column_li.is_empty() && def.query.is_some() {
     parsed.column_li = vec![ColumnMeta::new(ColId::new(1), "val", SqlType::Int8)];
   }
-  if engine
+  let exists_in_dir = engine
     .dir
     .borrow()
     .table_in(auth.tenant_id, auth.db_id, schema_id, &parsed.name)
-    .is_some()
-  {
+    .is_some();
+  let live_exists = !exists_in_dir
+    && engine
+      .catalog
+      .list_table_with_ext_li(auth.tenant_id, auth.db_id, budget)
+      .await
+      .map_err(store_diag)?
+      .iter()
+      .any(|(meta, _)| {
+        meta.schema_id == schema_id && meta.name.as_str().eq_ignore_ascii_case(&parsed.name)
+      });
+  if exists_in_dir || live_exists {
     if def.if_not_exists {
       return Ok(());
     }
@@ -1552,6 +1752,8 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
     engine
       .tier2
       .create_partition_scheme(
+        auth.tenant_id,
+        auth.db_id,
         table_name,
         meta.table_id.get(),
         meta.phys_table_id,
@@ -1565,6 +1767,8 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
       engine
         .tier2
         .attach_partition(
+          auth.tenant_id,
+          auth.db_id,
           table_name,
           child_name,
           child_meta.table_id.get(),
@@ -1589,6 +1793,8 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
     engine
       .tier2
       .create_partition_scheme(
+        auth.tenant_id,
+        auth.db_id,
         table_name,
         meta.table_id.get(),
         meta.phys_table_id,
@@ -1677,6 +1883,8 @@ async fn create_partition_child(
   engine
     .tier2
     .attach_partition(
+      auth.tenant_id,
+      auth.db_id,
       parent_name,
       child_name.to_owned(),
       child_meta.table_id.get(),
@@ -1788,7 +1996,10 @@ async fn exec_create_index(
     }
   }
   let include_name_li = collect_ident_list(arena, def.include_li);
-  let is_only_part = def.only && engine.tier2.is_partitioned(&table_name);
+  let is_only_part = def.only
+    && engine
+      .tier2
+      .is_partitioned(auth.tenant_id, auth.db_id, &table_name);
 
   let (table_meta, key_col_li, include_col_li, is_gin, gin_expression, gin_registrable) = {
     let dir = engine.dir.borrow();
@@ -1918,14 +2129,26 @@ async fn exec_create_index(
   };
 
   // Backfill existing rows (including leaf partitions) using active or ephemeral txn.
-  let target_meta_li: Vec<TableMeta> = if !is_only_part && engine.tier2.is_partitioned(&table_name)
+  let target_meta_li: Vec<TableMeta> = if !is_only_part
+    && engine
+      .tier2
+      .is_partitioned(auth.tenant_id, auth.db_id, &table_name)
   {
-    let mut stack = engine.tier2.partition_child_li(&table_name);
+    let mut stack = engine
+      .tier2
+      .partition_child_li(auth.tenant_id, auth.db_id, &table_name);
     let dir = engine.dir.borrow();
     let mut out_li = Vec::new();
     while let Some(route) = stack.pop() {
-      if engine.tier2.is_partitioned(&route.child_name) {
-        stack.extend(engine.tier2.partition_child_li(&route.child_name));
+      if engine
+        .tier2
+        .is_partitioned(auth.tenant_id, auth.db_id, &route.child_name)
+      {
+        stack.extend(engine.tier2.partition_child_li(
+          auth.tenant_id,
+          auth.db_id,
+          &route.child_name,
+        ));
         continue;
       }
       if let Some(child_embed) = dir.table(auth.tenant_id, auth.db_id, &route.child_name) {
@@ -1941,7 +2164,7 @@ async fn exec_create_index(
 
   if !target_meta_li.is_empty() {
     let mut ephemeral_txn = if txn.is_none() {
-      let cfg = SqlTxnCfg::new().with_budget(TimeoutBudget::empty());
+      let cfg = SqlTxnCfg::new().with_budget(budget);
       let opened = match &engine.real_client {
         Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
           .await
@@ -2017,6 +2240,23 @@ async fn exec_create_index(
     }
 
     if is_gin && gin_registrable {
+      // Stage and commit the new Tier-2 definition before the in-memory
+      // registry learns about it.
+      let gin_li = gin_snapshot_with_new(engine, &table_meta, &new_index, &index_name, gin_cfg);
+      let hnsw_li = engine
+        .tier2
+        .hnsw_snapshot_li_for_table(table_meta.table_id.get());
+      engine
+        .persist_table_index_ext(
+          auth.tenant_id,
+          auth.db_id,
+          &table_meta,
+          &gin_li,
+          &hnsw_li,
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
       register_gin_index(
         engine,
         &table_meta,
@@ -2113,10 +2353,27 @@ async fn exec_create_index(
           }
         }
       }
+      let hnsw_li =
+        hnsw_snapshot_with_new(engine, &table_meta, &new_index, &index_name, hnsw_metric);
+      let gin_li = engine
+        .tier2
+        .gin_snapshot_li_for_table(table_meta.table_id.get());
+      engine
+        .persist_table_index_ext(
+          auth.tenant_id,
+          auth.db_id,
+          &table_meta,
+          &gin_li,
+          &hnsw_li,
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
       engine.tier2.register_hnsw_built(
         table_meta.table_id.get(),
         new_index.index_id.get(),
         col_id,
+        hnsw_metric,
         index_name.clone(),
         hnsw,
       );
@@ -2165,6 +2422,21 @@ async fn exec_create_index(
       eph.commit().await.map_err(store_diag)?;
     }
   } else if is_gin && gin_registrable {
+    let gin_li = gin_snapshot_with_new(engine, &table_meta, &new_index, &index_name, gin_cfg);
+    let hnsw_li = engine
+      .tier2
+      .hnsw_snapshot_li_for_table(table_meta.table_id.get());
+    engine
+      .persist_table_index_ext(
+        auth.tenant_id,
+        auth.db_id,
+        &table_meta,
+        &gin_li,
+        &hnsw_li,
+        budget,
+      )
+      .await
+      .map_err(store_diag)?;
     register_gin_index(
       engine,
       &table_meta,
@@ -2186,78 +2458,144 @@ async fn exec_create_index(
     };
     let hnsw = KvHnswIndex::new(engine.kv_backend(), kv_spec, hnsw_metric, 4096)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    let hnsw_li = hnsw_snapshot_with_new(engine, &table_meta, &new_index, &index_name, hnsw_metric);
+    let gin_li = engine
+      .tier2
+      .gin_snapshot_li_for_table(table_meta.table_id.get());
+    engine
+      .persist_table_index_ext(
+        auth.tenant_id,
+        auth.db_id,
+        &table_meta,
+        &gin_li,
+        &hnsw_li,
+        budget,
+      )
+      .await
+      .map_err(store_diag)?;
     engine.tier2.register_hnsw_built(
       table_meta.table_id.get(),
       new_index.index_id.get(),
       col_id,
+      hnsw_metric,
       index_name.clone(),
       hnsw,
     );
   }
 
   if !is_gin && !is_hnsw {
-    {
-      let mut dir = engine.dir.borrow_mut();
-      if let Some(embed) = dir.table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
-        && !embed
-          .meta
-          .index_li
-          .iter()
-          .any(|existing| existing.name.as_str().eq_ignore_ascii_case(&index_name))
-      {
-        embed.meta.index_li.push(new_index.clone());
-        embed.meta.table_version = embed.meta.table_version.saturating_add(1);
-      }
+    // Stage the parent descriptor, persist it, then apply to the directory.
+    let parent_meta = {
+      let dir = engine.dir.borrow();
+      dir
+        .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+        .filter(|embed| {
+          !embed
+            .meta
+            .index_li
+            .iter()
+            .any(|existing| existing.name.as_str().eq_ignore_ascii_case(&index_name))
+        })
+        .map(|embed| {
+          let mut meta = embed.meta.clone();
+          meta.index_li.push(new_index.clone());
+          meta.table_version = meta.table_version.saturating_add(1);
+          meta
+        })
+    };
+    if let Some(meta) = &parent_meta {
+      let part_entry =
+        engine
+          .tier2
+          .part_snapshot_for_table(auth.tenant_id, auth.db_id, meta.table_id.get());
+      engine
+        .persist_table_meta_with_part(
+          auth.tenant_id,
+          auth.db_id,
+          meta,
+          part_entry.as_ref(),
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
     }
-    engine
-      .persist_table(auth.tenant_id, auth.db_id, schema_id, &table_name, budget)
-      .await
-      .map_err(store_diag)?;
-    if !is_only_part && engine.tier2.is_partitioned(&table_name) {
-      let mut modified_child_li = Vec::new();
+    let mut modified_child_li = Vec::new();
+    if !is_only_part
+      && engine
+        .tier2
+        .is_partitioned(auth.tenant_id, auth.db_id, &table_name)
+    {
+      let mut stack = engine
+        .tier2
+        .partition_child_li(auth.tenant_id, auth.db_id, &table_name);
       {
-        let mut stack = engine.tier2.partition_child_li(&table_name);
-        let mut dir = engine.dir.borrow_mut();
+        let dir = engine.dir.borrow();
         while let Some(route) = stack.pop() {
-          if engine.tier2.is_partitioned(&route.child_name) {
-            stack.extend(engine.tier2.partition_child_li(&route.child_name));
+          if engine
+            .tier2
+            .is_partitioned(auth.tenant_id, auth.db_id, &route.child_name)
+          {
+            stack.extend(engine.tier2.partition_child_li(
+              auth.tenant_id,
+              auth.db_id,
+              &route.child_name,
+            ));
           }
-          if let Some(child_embed) = dir.table_mut(auth.tenant_id, auth.db_id, &route.child_name) {
-            let remapped = remap_index_for_child(&table_meta, &child_embed.meta, &new_index);
-            if !child_embed
+          if let Some(child_embed) = dir.table(auth.tenant_id, auth.db_id, &route.child_name)
+            && !child_embed
               .meta
               .index_li
               .iter()
               .any(|existing| existing.name.as_str().eq_ignore_ascii_case(&index_name))
-            {
-              child_embed.meta.index_li.push(remapped);
-              child_embed.meta.table_version = child_embed.meta.table_version.saturating_add(1);
-              modified_child_li.push((
-                child_embed.meta.schema_id,
-                child_embed.meta.name.to_string(),
-              ));
-            }
+          {
+            let mut meta = child_embed.meta.clone();
+            let remapped = remap_index_for_child(&table_meta, &meta, &new_index);
+            meta.index_li.push(remapped);
+            meta.table_version = meta.table_version.saturating_add(1);
+            modified_child_li.push(meta);
           }
         }
       }
-      for (child_schema, child_name) in modified_child_li {
+      for meta in &modified_child_li {
+        let part_entry =
+          engine
+            .tier2
+            .part_snapshot_for_table(auth.tenant_id, auth.db_id, meta.table_id.get());
         engine
-          .persist_table(
+          .persist_table_meta_with_part(
             auth.tenant_id,
             auth.db_id,
-            child_schema,
-            &child_name,
+            meta,
+            part_entry.as_ref(),
             budget,
           )
           .await
           .map_err(store_diag)?;
       }
     }
-  } else if is_gin && gin_registrable {
-    engine
-      .persist_table(auth.tenant_id, auth.db_id, schema_id, &table_name, budget)
-      .await
-      .map_err(store_diag)?;
+    {
+      let mut dir = engine.dir.borrow_mut();
+      if let Some(meta) = parent_meta
+        && let Some(embed) = dir.table_mut_in(
+          auth.tenant_id,
+          auth.db_id,
+          meta.schema_id,
+          meta.name.as_str(),
+        )
+      {
+        embed.meta = meta;
+      }
+      for meta in modified_child_li {
+        if let Some(embed) = dir.table_mut_in(
+          auth.tenant_id,
+          auth.db_id,
+          meta.schema_id,
+          meta.name.as_str(),
+        ) {
+          embed.meta = meta;
+        }
+      }
+    }
   }
 
   Ok(())
@@ -2293,6 +2631,48 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
   } = args;
   let parts = node_list_parts(arena, def.name);
   let (schema_id, name) = resolve_create_schema(engine, auth, &parts, search_li)?;
+  let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
+  let existing = engine
+    .dir
+    .borrow()
+    .view_in(auth.tenant_id, auth.db_id, schema_id, &name)
+    .cloned();
+  // Check live catalog rows as well, so two nodes creating the same view
+  // without a reload first still detect the conflict.
+  let live_view_li = engine
+    .catalog
+    .list_view_li(auth.tenant_id, auth.db_id, schema_id, budget)
+    .await
+    .map_err(store_diag)?;
+  let live_view = live_view_li
+    .iter()
+    .find(|obj| obj.name.as_str().eq_ignore_ascii_case(&name));
+  let backing_name = format!("__mv_{name}");
+  let backing_exists = def.materialized
+    && engine
+      .dir
+      .borrow()
+      .table_in(auth.tenant_id, auth.db_id, schema_id, &backing_name)
+      .is_some();
+  if def.materialized {
+    if existing.is_some() || live_view.is_some() || backing_exists {
+      if def.if_not_exists {
+        return Ok(());
+      }
+      return Err(pg_error(
+        "42P07",
+        format!("relation \"{name}\" already exists"),
+      ));
+    }
+  } else if !replace && (existing.is_some() || live_view.is_some()) {
+    if def.if_not_exists {
+      return Ok(());
+    }
+    return Err(pg_error(
+      "42P07",
+      format!("relation \"{name}\" already exists"),
+    ));
+  }
   let query_sql = def
     .query
     .map(|stmt_id| arena.stmt(stmt_id).span().slice(sql).to_owned())
@@ -2345,7 +2725,6 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
   }
 
   let backing_table = if def.materialized {
-    let backing_name = format!("__mv_{name}");
     let col_meta_li: Vec<ColumnMeta> = if col_li.is_empty() {
       vec![ColumnMeta::new(ColId::new(1), "val", SqlType::Text)]
     } else {
@@ -2389,7 +2768,7 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
     engine.dir.borrow_mut().insert_table(
       auth.tenant_id,
       auth.db_id,
-      backing_name,
+      backing_name.clone(),
       EmbedTable {
         meta,
         identity_col: None,
@@ -2402,15 +2781,16 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
     None
   };
 
-  let existing_view_id = engine
-    .dir
-    .borrow()
-    .view_in(auth.tenant_id, auth.db_id, schema_id, &name)
+  // `CREATE OR REPLACE VIEW` must reuse the existing row identity, otherwise
+  // the old `SYS_META_VIEW` row is left behind as an orphan.
+  let reuse_view_id = existing
+    .as_ref()
     .map(|entry| entry.meta.view_id)
-    .filter(|id| *id != 0);
-  let view_id = match existing_view_id {
-    Some(id) => id,
-    None => engine
+    .filter(|id| *id != 0)
+    .or_else(|| live_view.and_then(|obj| u32::try_from(obj.object_id).ok()));
+  let view_id = match reuse_view_id {
+    Some(id) if replace || def.materialized => id,
+    _ => engine
       .alloc_view_id(auth.tenant_id, auth.db_id, budget)
       .await
       .map_err(store_diag)?,
@@ -2427,9 +2807,17 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
     materialized: def.materialized,
     backing_table,
   };
-  catalog_store::persist_view_row(&engine.catalog, auth.tenant_id, auth.db_id, &entry, budget)
-    .await
-    .map_err(store_diag)?;
+  if let Err(err) =
+    catalog_store::persist_view_row(&engine.catalog, auth.tenant_id, auth.db_id, &entry, budget)
+      .await
+  {
+    // A materialized view creates its backing table before the view row; clean
+    // it up when the view row cannot be persisted.
+    if def.materialized {
+      let _ = drop_one_table_in(engine, auth, schema_id, &backing_name, budget).await;
+    }
+    return Err(store_diag(err));
+  }
   engine
     .dir
     .borrow_mut()
@@ -2598,8 +2986,31 @@ async fn exec_create_policy(
         format!("relation \"{table_name}\" does not exist"),
       )
     })?;
-  let existing_pid = engine.tier2.policy_id_of(table_id.get(), &policy_name);
-  let pid = match existing_pid {
+  let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
+  let local_pid = engine.tier2.policy_id_of(table_id.get(), &policy_name);
+  let live_pid = if local_pid.is_none() {
+    catalog_store::live_policy_li(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      schema_id,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?
+    .into_iter()
+    .find(|(tid, name, _)| *tid == table_id.get() && name.eq_ignore_ascii_case(&policy_name))
+    .map(|(_, _, oid)| oid)
+  } else {
+    None
+  };
+  if !replace && (local_pid.is_some() || live_pid.is_some()) {
+    return Err(pg_error(
+      "42710",
+      format!("policy \"{policy_name}\" for table \"{table_name}\" already exists"),
+    ));
+  }
+  let pid = match local_pid.or(live_pid) {
     Some(id) => id,
     None => u64::from(
       engine
@@ -2747,8 +3158,31 @@ async fn exec_create_trigger(
         format!("relation \"{table}\" does not exist"),
       )
     })?;
-  let existing_id = engine.tier2.trigger_id_of(table_id, &name);
-  let trig_id = match existing_id {
+  let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
+  let local_id = engine.tier2.trigger_id_of(table_id, &name);
+  let live_id = if local_id.is_none() {
+    catalog_store::live_trigger_li(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      table_schema,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?
+    .into_iter()
+    .find(|(tid, trig_name, _)| *tid == table_id && trig_name.eq_ignore_ascii_case(&name))
+    .map(|(_, _, oid)| oid)
+  } else {
+    None
+  };
+  if !replace && (local_id.is_some() || live_id.is_some()) {
+    return Err(pg_error(
+      "42710",
+      format!("trigger \"{name}\" for relation \"{table}\" already exists"),
+    ));
+  }
+  let trig_id = match local_id.or(live_id) {
     Some(id) => id,
     None => u64::from(
       engine
@@ -2923,296 +3357,319 @@ async fn exec_alter_table(
       .map(|(_, _, oid)| *oid)
   };
 
-  let mut attach_target: Option<(SchemaId, String)> = None;
-  {
-    let mut dir = engine.dir.borrow_mut();
-    let embed = dir
-      .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
-      .ok_or_else(|| {
-        PgDiag::new(
-          SQLSTATE_UNDEFINED_TABLE,
-          format!("relation \"{table_name}\" does not exist"),
-        )
-      })?;
-
-    for &action_id in arena.list_slice(tbl.action_li) {
-      let Node::AlterAction(action) = arena.node(action_id) else {
-        continue;
-      };
-      let text = action.span.slice(sql);
-      let lower = text.to_ascii_lowercase();
-      match action.kind {
-        AlterActionKind::RowLevelSecurity => {
-          if lower.contains("disable") {
-            embed.meta.rls = false;
-          } else if lower.contains("no force") {
-            embed.meta.force_rls = false;
-          } else if lower.contains("force") {
-            embed.meta.force_rls = true;
-          } else if lower.contains("enable") {
-            embed.meta.rls = true;
-          }
+  // Mutate a clone so storage can commit before the directory is updated.
+  let mut embed = engine
+    .dir
+    .borrow()
+    .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+    .cloned()
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation \"{table_name}\" does not exist"),
+      )
+    })?;
+  for &action_id in arena.list_slice(tbl.action_li) {
+    let Node::AlterAction(action) = arena.node(action_id) else {
+      continue;
+    };
+    let text = action.span.slice(sql);
+    let lower = text.to_ascii_lowercase();
+    match action.kind {
+      AlterActionKind::RowLevelSecurity => {
+        if lower.contains("disable") {
+          embed.meta.rls = false;
+        } else if lower.contains("no force") {
+          embed.meta.force_rls = false;
+        } else if lower.contains("force") {
+          embed.meta.force_rls = true;
+        } else if lower.contains("enable") {
+          embed.meta.rls = true;
         }
-        AlterActionKind::AlterColumn => {
-          let col_name = node_list_name(arena, action.name).unwrap_or_default();
-          if col_name.is_empty() {
-            continue;
-          }
-          let Some(col) = embed
-            .meta
-            .column_li
-            .iter_mut()
-            .find(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(&col_name))
-          else {
-            continue;
-          };
-          if let Some(pos) = lower.find("set default") {
-            let default_sql = text
-              .get(pos + "set default".len()..)
-              .unwrap_or_default()
-              .trim();
-            col.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
-          } else if lower.contains("drop default") {
-            col.default_val = None;
-          }
-          if lower.contains("set not null") {
-            col.not_null = true;
-          } else if lower.contains("drop not null") {
-            col.not_null = false;
-          }
-          // `SET DATA TYPE` / `TYPE` changes the declared type of the column.
-          let type_start = lower
-            .find("set data type")
-            .map(|pos| pos + "set data type".len())
-            .or_else(|| lower.find(" type ").map(|pos| pos + " type ".len()));
-          if let Some(start) = type_start {
-            let rest = text.get(start..).unwrap_or_default().trim();
-            let type_src = rest
-              .split_once(" using ")
-              .map_or(rest, |(head, _)| head)
-              .trim();
-            let (ty, elem) = resolve_type_and_elem(type_src);
-            col.pg_type = ty;
-            col.elem_type = elem;
-          }
+      }
+      AlterActionKind::AlterColumn => {
+        let col_name = node_list_name(arena, action.name).unwrap_or_default();
+        if col_name.is_empty() {
+          continue;
         }
-        AlterActionKind::AddColumn => {
-          let next_col_id = ColId::new(
-            embed
-              .meta
-              .column_li
-              .iter()
-              .map(|c| c.col_id.get())
-              .max()
-              .unwrap_or(0)
-              .saturating_add(1),
-          );
-          let col_name = node_list_name(arena, action.name)
-            .ok()
-            .unwrap_or_else(|| parse_added_col_name(&lower));
-          if !col_name.is_empty() {
-            let (ty, elem_type, enum_type_oid) =
-              if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
-                match arena.node(col_def.type_name) {
-                  Node::Type(tn) => {
-                    let (base, elem, _) = {
-                      let plugin_reg = engine.plugin_reg.borrow();
-                      column_type(arena, tn, Some(&plugin_reg))
-                    };
-                    let enum_type_oid = if tn.builtin.is_none() {
-                      let part_li = node_list_parts(arena, tn.name);
-                      let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
-                      resolve_enum(&ref_li)
-                    } else {
-                      None
-                    };
-                    (base, elem, enum_type_oid)
-                  }
-                  _ => (SqlType::Text, None, None),
-                }
-              } else {
-                let (base, elem) = resolve_type_and_elem(extract_add_col_type(&lower, &col_name));
-                (base, elem, None)
-              };
-            let mut meta = ColumnMeta::new(next_col_id, &col_name, ty);
-            if let Some(elem) = elem_type {
-              meta = meta.with_elem_type(elem);
-            }
-            meta.enum_type_oid = enum_type_oid;
-            meta.not_null = lower.contains("not null");
-            // Column constraints of the new definition carry the default and
-            // nullability that later inserts depend on.
-            if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
-              apply_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta);
-            }
-            embed.meta.column_li.push(meta);
-          }
+        let Some(col) = embed
+          .meta
+          .column_li
+          .iter_mut()
+          .find(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(&col_name))
+        else {
+          continue;
+        };
+        if let Some(pos) = lower.find("set default") {
+          let default_sql = text
+            .get(pos + "set default".len()..)
+            .unwrap_or_default()
+            .trim();
+          col.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
+        } else if lower.contains("drop default") {
+          col.default_val = None;
         }
-        AlterActionKind::DropColumn => {
-          let col_name = node_list_name(arena, action.name).unwrap_or_default();
-          // A generated column that reads the dropped column is a dependent
-          // object, matching PostgreSQL's RESTRICT behaviour.
-          let dropped_name = col_name.to_ascii_lowercase();
-          for col in &embed.meta.column_li {
-            if col.dropped
-              || col.attgenerated == GeneratedKind::None
-              || col.name.as_str().eq_ignore_ascii_case(&col_name)
-            {
-              continue;
-            }
-            if let Some(OwnedDatum::Text(expr)) = &col.default_val
-              && ident_in_text(expr.as_str(), &dropped_name)
-            {
-              return Err(pg_error(
-                "2BP01",
-                format!("cannot drop column \"{col_name}\" because other objects depend on it"),
-              ));
-            }
-          }
-          let mut dropped_col = None;
-          for col in &mut embed.meta.column_li {
-            if col.name.as_str().eq_ignore_ascii_case(&col_name) {
-              col.dropped = true;
-              dropped_col = Some(col.col_id);
-            }
-          }
-          if let Some(col_id) = dropped_col {
-            // PostgreSQL drops every index and constraint that depends on the
-            // dropped column; leaving them behind makes later inserts require a
-            // value for a column that no longer exists.
-            let dropped_name = col_name.to_ascii_lowercase();
-            embed.meta.constraint_li.retain(|item| {
-              if item.col_li.contains(&col_id) {
-                return false;
-              }
-              // Table-level CHECK constraints carry no column list, so detect
-              // references to the dropped column inside the stored expression.
-              if item.kind == ConstraintKind::Check
-                && let Some(raw) = item.expr_raw.as_deref()
-                && let Ok(expr) = from_utf8(raw)
-              {
-                return !ident_in_text(expr, &dropped_name);
-              }
-              true
-            });
-            embed.meta.index_li.retain(|index| {
-              !index.key_col_li.contains(&col_id) && !index.include_col_li.contains(&col_id)
-            });
-          }
+        if lower.contains("set not null") {
+          col.not_null = true;
+        } else if lower.contains("drop not null") {
+          col.not_null = false;
         }
-        AlterActionKind::DropConstraint => {
-          let cname = node_list_name(arena, action.name).unwrap_or_default();
+        // `SET DATA TYPE` / `TYPE` changes the declared type of the column.
+        let type_start = lower
+          .find("set data type")
+          .map(|pos| pos + "set data type".len())
+          .or_else(|| lower.find(" type ").map(|pos| pos + " type ".len()));
+        if let Some(start) = type_start {
+          let rest = text.get(start..).unwrap_or_default().trim();
+          let type_src = rest
+            .split_once(" using ")
+            .map_or(rest, |(head, _)| head)
+            .trim();
+          let (ty, elem) = resolve_type_and_elem(type_src);
+          col.pg_type = ty;
+          col.elem_type = elem;
+        }
+      }
+      AlterActionKind::AddColumn => {
+        let next_col_id = ColId::new(
           embed
             .meta
-            .constraint_li
-            .retain(|c| !c.name.as_str().eq_ignore_ascii_case(&cname));
-        }
-        AlterActionKind::Rename => {
-          if let Some((old_n, new_n)) = rename_column_target(text) {
-            for col in &mut embed.meta.column_li {
-              if col.name.as_str().eq_ignore_ascii_case(&old_n) {
-                col.name = LocalHipStr::from(new_n.as_str());
+            .column_li
+            .iter()
+            .map(|c| c.col_id.get())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
+        );
+        let col_name = node_list_name(arena, action.name)
+          .ok()
+          .unwrap_or_else(|| parse_added_col_name(&lower));
+        if !col_name.is_empty() {
+          let (ty, elem_type, enum_type_oid) =
+            if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
+              match arena.node(col_def.type_name) {
+                Node::Type(tn) => {
+                  let (base, elem, _) = {
+                    let plugin_reg = engine.plugin_reg.borrow();
+                    column_type(arena, tn, Some(&plugin_reg))
+                  };
+                  let enum_type_oid = if tn.builtin.is_none() {
+                    let part_li = node_list_parts(arena, tn.name);
+                    let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
+                    resolve_enum(&ref_li)
+                  } else {
+                    None
+                  };
+                  (base, elem, enum_type_oid)
+                }
+                _ => (SqlType::Text, None, None),
               }
+            } else {
+              let (base, elem) = resolve_type_and_elem(extract_add_col_type(&lower, &col_name));
+              (base, elem, None)
+            };
+          let mut meta = ColumnMeta::new(next_col_id, &col_name, ty);
+          if let Some(elem) = elem_type {
+            meta = meta.with_elem_type(elem);
+          }
+          meta.enum_type_oid = enum_type_oid;
+          meta.not_null = lower.contains("not null");
+          // Column constraints of the new definition carry the default and
+          // nullability that later inserts depend on.
+          if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
+            apply_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta);
+          }
+          embed.meta.column_li.push(meta);
+        }
+      }
+      AlterActionKind::DropColumn => {
+        let col_name = node_list_name(arena, action.name).unwrap_or_default();
+        // A generated column that reads the dropped column is a dependent
+        // object, matching PostgreSQL's RESTRICT behaviour.
+        let dropped_name = col_name.to_ascii_lowercase();
+        for col in &embed.meta.column_li {
+          if col.dropped
+            || col.attgenerated == GeneratedKind::None
+            || col.name.as_str().eq_ignore_ascii_case(&col_name)
+          {
+            continue;
+          }
+          if let Some(OwnedDatum::Text(expr)) = &col.default_val
+            && ident_in_text(expr.as_str(), &dropped_name)
+          {
+            return Err(pg_error(
+              "2BP01",
+              format!("cannot drop column \"{col_name}\" because other objects depend on it"),
+            ));
+          }
+        }
+        let mut dropped_col = None;
+        for col in &mut embed.meta.column_li {
+          if col.name.as_str().eq_ignore_ascii_case(&col_name) {
+            col.dropped = true;
+            dropped_col = Some(col.col_id);
+          }
+        }
+        if let Some(col_id) = dropped_col {
+          // PostgreSQL drops every index and constraint that depends on the
+          // dropped column; leaving them behind makes later inserts require a
+          // value for a column that no longer exists.
+          let dropped_name = col_name.to_ascii_lowercase();
+          embed.meta.constraint_li.retain(|item| {
+            if item.col_li.contains(&col_id) {
+              return false;
+            }
+            // Table-level CHECK constraints carry no column list, so detect
+            // references to the dropped column inside the stored expression.
+            if item.kind == ConstraintKind::Check
+              && let Some(raw) = item.expr_raw.as_deref()
+              && let Ok(expr) = from_utf8(raw)
+            {
+              return !ident_in_text(expr, &dropped_name);
+            }
+            true
+          });
+          embed.meta.index_li.retain(|index| {
+            !index.key_col_li.contains(&col_id) && !index.include_col_li.contains(&col_id)
+          });
+        }
+      }
+      AlterActionKind::DropConstraint => {
+        let cname = node_list_name(arena, action.name).unwrap_or_default();
+        embed
+          .meta
+          .constraint_li
+          .retain(|c| !c.name.as_str().eq_ignore_ascii_case(&cname));
+      }
+      AlterActionKind::Rename => {
+        if let Some((old_n, new_n)) = rename_column_target(text) {
+          for col in &mut embed.meta.column_li {
+            if col.name.as_str().eq_ignore_ascii_case(&old_n) {
+              col.name = LocalHipStr::from(new_n.as_str());
             }
           }
         }
-        AlterActionKind::Generic if lower.starts_with("attach partition") => {
-          if let Some((child_name, bound_raw)) = parse_attach_partition(text) {
-            let parent_meta = embed.meta.clone();
-            let parent_version = embed.meta.table_version.saturating_add(1);
-            drop(dir);
-            let child_meta = {
-              let mut dir_mut = engine.dir.borrow_mut();
-              let child_embed = dir_mut
-                .table_mut(auth.tenant_id, auth.db_id, &child_name)
-                .ok_or_else(|| {
-                  PgDiag::new(
-                    SQLSTATE_UNDEFINED_TABLE,
-                    format!("relation \"{child_name}\" does not exist"),
-                  )
-                })?;
-              for parent_idx in &parent_meta.index_li {
-                if !child_embed.meta.index_li.iter().any(|c| {
+      }
+      AlterActionKind::Generic if lower.starts_with("attach partition") => {
+        if let Some((child_name, bound_raw)) = parse_attach_partition(text) {
+          let parent_meta = embed.meta.clone();
+          let parent_version = embed.meta.table_version.saturating_add(1);
+          let child_meta = {
+            let dir = engine.dir.borrow();
+            let child_embed = dir
+              .table(auth.tenant_id, auth.db_id, &child_name)
+              .ok_or_else(|| {
+                PgDiag::new(
+                  SQLSTATE_UNDEFINED_TABLE,
+                  format!("relation \"{child_name}\" does not exist"),
+                )
+              })?;
+            let mut meta = child_embed.meta.clone();
+            for parent_idx in &parent_meta.index_li {
+              if !meta.index_li.iter().any(|c| {
+                c.name
+                  .as_str()
+                  .eq_ignore_ascii_case(parent_idx.name.as_str())
+              }) {
+                meta
+                  .index_li
+                  .push(remap_index_for_child(&parent_meta, &meta, parent_idx));
+              }
+            }
+            for parent_con in &parent_meta.constraint_li {
+              if parent_con.conenforced
+                && matches!(
+                  parent_con.kind,
+                  ConstraintKind::Check | ConstraintKind::PrimaryKey | ConstraintKind::Unique
+                )
+                && !meta.constraint_li.iter().any(|c| {
                   c.name
                     .as_str()
-                    .eq_ignore_ascii_case(parent_idx.name.as_str())
-                }) {
-                  child_embed.meta.index_li.push(remap_index_for_child(
-                    &parent_meta,
-                    &child_embed.meta,
-                    parent_idx,
-                  ));
-                }
+                    .eq_ignore_ascii_case(parent_con.name.as_str())
+                })
+              {
+                meta.constraint_li.push(remap_constraint_for_child(
+                  &parent_meta,
+                  &meta,
+                  parent_con,
+                ));
               }
-              for parent_con in &parent_meta.constraint_li {
-                if parent_con.conenforced
-                  && matches!(
-                    parent_con.kind,
-                    ConstraintKind::Check | ConstraintKind::PrimaryKey | ConstraintKind::Unique
-                  )
-                  && !child_embed.meta.constraint_li.iter().any(|c| {
-                    c.name
-                      .as_str()
-                      .eq_ignore_ascii_case(parent_con.name.as_str())
-                  })
-                {
-                  child_embed
-                    .meta
-                    .constraint_li
-                    .push(remap_constraint_for_child(
-                      &parent_meta,
-                      &child_embed.meta,
-                      parent_con,
-                    ));
-                }
-              }
-              child_embed.meta.table_version = child_embed.meta.table_version.saturating_add(1);
-              child_embed.meta.clone()
-            };
-            let bound = parse_part_bound(strip_partition_by(&bound_raw))?;
-            engine
-              .tier2
-              .attach_partition(
-                &table_name,
-                child_name.clone(),
-                child_meta.table_id.get(),
-                child_meta.phys_table_id,
-                bound,
-              )
-              .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
-            if let Some(parent) = engine.dir.borrow_mut().table_mut_in(
+            }
+            meta.table_version = meta.table_version.saturating_add(1);
+            meta
+          };
+          let bound = parse_part_bound(strip_partition_by(&bound_raw))?;
+          // Persist the child descriptor before registering the attachment.
+          let child_part = engine.tier2.part_snapshot_for_table(
+            auth.tenant_id,
+            auth.db_id,
+            child_meta.table_id.get(),
+          );
+          engine
+            .persist_table_meta_with_part(
               auth.tenant_id,
               auth.db_id,
-              schema_id,
+              &child_meta,
+              child_part.as_ref(),
+              budget,
+            )
+            .await
+            .map_err(store_diag)?;
+          engine
+            .tier2
+            .attach_partition(
+              auth.tenant_id,
+              auth.db_id,
               &table_name,
-            ) {
-              parent.meta.table_version = parent_version;
-            }
-            attach_target = Some((child_meta.schema_id, child_name));
-            break;
+              child_name.clone(),
+              child_meta.table_id.get(),
+              child_meta.phys_table_id,
+              bound,
+            )
+            .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+          if let Some(child_embed) = engine.dir.borrow_mut().table_mut_in(
+            auth.tenant_id,
+            auth.db_id,
+            child_meta.schema_id,
+            child_meta.name.as_str(),
+          ) {
+            child_embed.meta = child_meta.clone();
           }
+          embed.meta.table_version = parent_version;
+          let _ = child_meta;
+          break;
         }
-        _ => {}
       }
-      embed.meta.table_version = embed.meta.table_version.saturating_add(1);
+      _ => {}
     }
+    embed.meta.table_version = embed.meta.table_version.saturating_add(1);
   }
-  if let Some((child_schema, child_name)) = attach_target {
+  // Commit the parent descriptor before mutating the directory.
+  let part_entry =
     engine
-      .persist_table(
-        auth.tenant_id,
-        auth.db_id,
-        child_schema,
-        &child_name,
-        budget,
-      )
-      .await
-      .map_err(store_diag)?;
-  }
+      .tier2
+      .part_snapshot_for_table(auth.tenant_id, auth.db_id, embed.meta.table_id.get());
   engine
-    .persist_table(auth.tenant_id, auth.db_id, schema_id, &table_name, budget)
+    .persist_table_meta_with_part(
+      auth.tenant_id,
+      auth.db_id,
+      &embed.meta,
+      part_entry.as_ref(),
+      budget,
+    )
     .await
     .map_err(store_diag)?;
+  let meta = embed.meta;
+  let target_schema = meta.schema_id;
+  let target_name = meta.name.to_string();
+  if let Some(slot) =
+    engine
+      .dir
+      .borrow_mut()
+      .table_mut_in(auth.tenant_id, auth.db_id, target_schema, &target_name)
+  {
+    slot.meta = meta;
+  }
   Ok(())
 }
 
@@ -3289,8 +3746,8 @@ async fn alter_table_rename(
   if new_name == table_name {
     return Ok(());
   }
-  {
-    let mut dir = engine.dir.borrow_mut();
+  let embed = {
+    let dir = engine.dir.borrow();
     if dir
       .table_in(auth.tenant_id, auth.db_id, schema_id, new_name)
       .is_some()
@@ -3301,6 +3758,84 @@ async fn alter_table_rename(
       ));
     }
     dir
+      .table_in(auth.tenant_id, auth.db_id, schema_id, table_name)
+      .cloned()
+      .ok_or_else(|| {
+        PgDiag::new(
+          SQLSTATE_UNDEFINED_TABLE,
+          format!("relation \"{table_name}\" does not exist"),
+        )
+      })?
+  };
+  let mut meta = embed.meta.clone();
+  meta.name = LocalHipStr::from(new_name);
+  meta.table_version = meta.table_version.saturating_add(1);
+  // Stage the parent partition snapshot with the renamed child before any
+  // in-memory mutation.
+  let parent_update = engine
+    .tier2
+    .parent_of_child(auth.tenant_id, auth.db_id, table_name)
+    .and_then(|parent_name| {
+      let parent = engine
+        .dir
+        .borrow()
+        .table(auth.tenant_id, auth.db_id, &parent_name)
+        .map(|entry| {
+          (
+            entry.meta.schema_id,
+            entry.meta.table_id.get(),
+            entry.meta.name.to_string(),
+          )
+        })?;
+      let (parent_schema, parent_id, parent_name) = parent;
+      let mut snapshot =
+        engine
+          .tier2
+          .part_snapshot_for_table(auth.tenant_id, auth.db_id, parent_id)?;
+      for (child_name, ..) in &mut snapshot.child_li {
+        if child_name.eq_ignore_ascii_case(table_name) {
+          *child_name = new_name.to_owned();
+        }
+      }
+      Some((parent_schema, parent_name, snapshot))
+    });
+  let mut self_part =
+    engine
+      .tier2
+      .part_snapshot_for_table(auth.tenant_id, auth.db_id, meta.table_id.get());
+  if let Some(snapshot) = self_part.as_mut() {
+    // The partition scheme key is the parent name, which just changed.
+    snapshot.parent = new_name.to_owned();
+  }
+  engine
+    .persist_table_meta_with_part(
+      auth.tenant_id,
+      auth.db_id,
+      &meta,
+      self_part.as_ref(),
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
+  if let Some((parent_schema, parent_name, snapshot)) = &parent_update {
+    engine
+      .persist_table_with_part(
+        auth.tenant_id,
+        auth.db_id,
+        *parent_schema,
+        parent_name,
+        Some(snapshot),
+        budget,
+      )
+      .await
+      .map_err(store_diag)?;
+  }
+  engine
+    .tier2
+    .rename_partition_table(auth.tenant_id, auth.db_id, table_name, new_name);
+  {
+    let mut dir = engine.dir.borrow_mut();
+    dir
       .rename_table(auth.tenant_id, auth.db_id, schema_id, table_name, new_name)
       .ok_or_else(|| {
         PgDiag::new(
@@ -3308,27 +3843,8 @@ async fn alter_table_rename(
           format!("relation \"{table_name}\" does not exist"),
         )
       })?;
-    if let Some(embed) = dir.table_mut_in(auth.tenant_id, auth.db_id, schema_id, new_name) {
-      embed.meta.table_version = embed.meta.table_version.saturating_add(1);
-    }
-  }
-  engine.tier2.rename_partition_table(table_name, new_name);
-  engine
-    .persist_table(auth.tenant_id, auth.db_id, schema_id, new_name, budget)
-    .await
-    .map_err(store_diag)?;
-  if let Some(parent_name) = engine.tier2.parent_of_child(new_name) {
-    let parent_loc = {
-      let dir = engine.dir.borrow();
-      dir
-        .table(auth.tenant_id, auth.db_id, &parent_name)
-        .map(|tbl| (tbl.meta.schema_id, tbl.meta.name.to_string()))
-    };
-    if let Some((parent_schema, pname)) = parent_loc {
-      engine
-        .persist_table(auth.tenant_id, auth.db_id, parent_schema, &pname, budget)
-        .await
-        .map_err(store_diag)?;
+    if let Some(slot) = dir.table_mut_in(auth.tenant_id, auth.db_id, schema_id, new_name) {
+      slot.meta = meta;
     }
   }
   Ok(())
@@ -3386,6 +3902,119 @@ async fn alter_table_set_schema(
       )
     })?;
   Ok(())
+}
+
+/// Applies `ALTER SEQUENCE` options and persists the updated counter row.
+async fn exec_alter_sequence(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  arena: &AstArena<'_>,
+  def: &anydb_parser::AlterTable,
+  sql: &str,
+  search_li: &[String],
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let parts = node_list_parts(arena, def.name);
+  let (schema_id, name) =
+    resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
+      engine
+        .dir
+        .borrow()
+        .sequence_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_some()
+    })
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_OBJECT,
+        format!(
+          "sequence \"{}\" does not exist",
+          parts.last().cloned().unwrap_or_default()
+        ),
+      )
+    })?;
+  let Some(mut entry) = engine
+    .dir
+    .borrow()
+    .sequence_in(auth.tenant_id, auth.db_id, schema_id, &name)
+    .cloned()
+  else {
+    return Ok(());
+  };
+  let mut restart = None;
+  for &action_id in arena.list_slice(def.action_li) {
+    let Node::AlterAction(action) = arena.node(action_id) else {
+      continue;
+    };
+    let text = action.span.slice(sql).trim();
+    let lower = text.to_ascii_lowercase();
+    if let Some(value) = parse_alter_i64(text, "increment") {
+      if value == 0 {
+        return Err(pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          "INCREMENT must not be zero",
+        ));
+      }
+      entry.increment_by = value;
+    } else if lower.contains("no minvalue") {
+      entry.min_value = i64::MIN;
+    } else if let Some(value) = parse_alter_i64(text, "minvalue") {
+      entry.min_value = value;
+    } else if lower.contains("no maxvalue") {
+      entry.max_value = i64::MAX;
+    } else if let Some(value) = parse_alter_i64(text, "maxvalue") {
+      entry.max_value = value;
+    } else if lower.contains("restart") {
+      restart = Some(parse_alter_i64(text, "restart").unwrap_or(entry.min_value));
+    }
+  }
+  if let Some(value) = restart {
+    entry.current_val = value;
+    entry.called = false;
+  }
+  // Persist the updated options before mutating in-memory sequence state.
+  catalog_store::persist_sequence_row(&engine.catalog, auth.tenant_id, auth.db_id, &entry, budget)
+    .await
+    .map_err(store_diag)?;
+  engine
+    .dir
+    .borrow_mut()
+    .insert_sequence(auth.tenant_id, auth.db_id, entry.clone());
+  if let Some(value) = restart {
+    let (key, kind) = engine
+      .sequence_auto_key(
+        auth.tenant_id,
+        auth.db_id,
+        schema_id,
+        &name,
+        entry.meta.pg_oid,
+      )
+      .map_err(store_diag)?;
+    engine
+      .auto_id
+      .force_rebase_budget(key, kind, value.saturating_sub(1), budget)
+      .await
+      .map_err(store_diag)?;
+    engine
+      .sequence
+      .borrow_mut()
+      .invalidate_seq(auth.tenant_id, auth.db_id, schema_id, &name);
+  }
+  Ok(())
+}
+
+/// Parses the first integer following `keyword` in one alter action.
+fn parse_alter_i64(text: &str, keyword: &str) -> Option<i64> {
+  let lower = text.to_ascii_lowercase();
+  let pos = lower.find(keyword)?;
+  text
+    .get(pos + keyword.len()..)?
+    .split_whitespace()
+    .find_map(|token| {
+      token
+        .trim_matches(|ch: char| ch == ',' || ch == '\'' || ch == ';')
+        .parse::<i64>()
+        .ok()
+    })
 }
 
 fn remap_index_for_child(parent: &TableMeta, child: &TableMeta, index: &IndexMeta) -> IndexMeta {
@@ -3503,7 +4132,10 @@ async fn exec_alter_role(
     role.scope = RoleScope::ClusterSuperuser;
   }
   apply_timeout_set(sql, &mut role.timeout_ceiling);
-  engine.alter_role(&role).await.map_err(store_diag)?;
+  engine
+    .alter_role_budget(&role, budget)
+    .await
+    .map_err(store_diag)?;
   Ok(())
 }
 
@@ -3589,24 +4221,53 @@ async fn exec_drop_database(
     for sub_name in &sub_name_li {
       engine.stop_subscription(auth.tenant_id, db_id, sub_name);
     }
+    let db_auth = SessionIdentity {
+      db_id,
+      ..auth.clone()
+    };
     for table_name in &table_name_li {
-      for child_name in engine.tier2.drop_partition_scheme(table_name) {
+      let target = engine
+        .dir
+        .borrow()
+        .table(auth.tenant_id, db_id, table_name)
+        .map(|entry| entry.meta.schema_id);
+      let Some(schema_id) = target else {
+        continue;
+      };
+      let mut child_route_li = Vec::new();
+      let mut stack = engine
+        .tier2
+        .partition_child_li(auth.tenant_id, db_id, table_name);
+      while let Some(route) = stack.pop() {
+        if engine
+          .tier2
+          .is_partitioned(auth.tenant_id, db_id, &route.child_name)
+        {
+          stack.extend(
+            engine
+              .tier2
+              .partition_child_li(auth.tenant_id, db_id, &route.child_name),
+          );
+        }
+        child_route_li.push(route);
+      }
+      for route in child_route_li {
         let child = engine
           .dir
-          .borrow_mut()
-          .drop_table(auth.tenant_id, db_id, &child_name);
-        if let Some(child) = child {
-          drop_table_storage(engine, auth, child, budget).await;
+          .borrow()
+          .table_by_id(auth.tenant_id, db_id, TableId::new(route.table_id))
+          .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
+        if let Some((child_schema, child_name)) = child {
+          let _ = drop_one_table_in(engine, &db_auth, child_schema, &child_name, budget).await?;
         }
       }
-      engine.tier2.detach_partition_child(table_name);
-      let table = engine
-        .dir
-        .borrow_mut()
-        .drop_table(auth.tenant_id, db_id, table_name);
-      if let Some(table) = table {
-        drop_table_storage(engine, auth, table, budget).await;
-      }
+      let _ = drop_one_table_in(engine, &db_auth, schema_id, table_name, budget).await?;
+      engine
+        .tier2
+        .drop_partition_scheme(auth.tenant_id, db_id, table_name);
+      engine
+        .tier2
+        .detach_partition_child_parent(auth.tenant_id, db_id, table_name);
     }
 
     engine
@@ -3615,6 +4276,17 @@ async fn exec_drop_database(
       .await
       .map_err(store_diag)?;
     engine.dir.borrow_mut().drop_database(auth.tenant_id, db_id);
+    // Evict every per-database cache after the durable rows are gone, so a
+    // database recreated under the same name starts from empty state and the
+    // shared extension registry releases installations no other DB references.
+    engine.tier2.drop_db_state(auth.tenant_id, db_id);
+    {
+      let mut reg = engine.plugin_reg.borrow_mut();
+      engine
+        .plugin_host
+        .drop_db_state(auth.tenant_id, db_id, &mut reg);
+    }
+    engine.sequence.borrow_mut().clear_db(auth.tenant_id, db_id);
   }
   Ok(())
 }
@@ -3625,6 +4297,7 @@ async fn exec_drop_role(
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   drop: &anydb_parser::DropStmt,
+  budget: TimeoutBudget,
 ) -> PgResult<()> {
   for id in arena.list_slice(drop.name_li) {
     let part_li = node_id_parts(arena, *id);
@@ -3633,7 +4306,7 @@ async fn exec_drop_role(
     };
     let Some(role) = engine
       .catalog
-      .get_role_by_name(auth.tenant_id, &name, TimeoutBudget::empty())
+      .get_role_by_name(auth.tenant_id, &name, budget)
       .await
       .map_err(store_diag)?
     else {
@@ -3646,7 +4319,7 @@ async fn exec_drop_role(
       ));
     };
     engine
-      .drop_role(auth.tenant_id, role.role_id)
+      .drop_role_budget(auth.tenant_id, role.role_id, budget)
       .await
       .map_err(store_diag)?;
   }
@@ -3696,47 +4369,92 @@ async fn exec_drop(
             format!("table \"{name}\" does not exist"),
           ));
         };
-        let _ = drop_one_table_in(engine, auth, schema_id, &table_name, budget).await;
-        for child_name in engine.tier2.drop_partition_scheme(&table_name) {
-          let _ = drop_one_table(engine, auth, &child_name, budget).await;
+        // Resolve every descendant by logical table id so children living in
+        // another schema are dropped by their exact qualified name.
+        let mut child_route_li = Vec::new();
+        let mut stack = engine
+          .tier2
+          .partition_child_li(auth.tenant_id, auth.db_id, &table_name);
+        while let Some(route) = stack.pop() {
+          if engine
+            .tier2
+            .is_partitioned(auth.tenant_id, auth.db_id, &route.child_name)
+          {
+            stack.extend(engine.tier2.partition_child_li(
+              auth.tenant_id,
+              auth.db_id,
+              &route.child_name,
+            ));
+          }
+          child_route_li.push(route);
         }
-        if let Some(parent_id) = engine.tier2.detach_partition_child_parent(&table_name) {
-          let _ = engine
-            .persist_table_by_id(auth.tenant_id, auth.db_id, TableId::new(parent_id), budget)
-            .await;
+        // Stage a detached parent snapshot in storage before mutating Tier-2.
+        stage_partition_detach(engine, auth, &table_name, budget).await?;
+        let _ = drop_one_table_in(engine, auth, schema_id, &table_name, budget).await?;
+        for route in child_route_li {
+          let child = engine
+            .dir
+            .borrow()
+            .table_by_id(auth.tenant_id, auth.db_id, TableId::new(route.table_id))
+            .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
+          if let Some((child_schema, child_name)) = child {
+            let _ = drop_one_table_in(engine, auth, child_schema, &child_name, budget).await?;
+          }
         }
+        engine
+          .tier2
+          .drop_partition_scheme(auth.tenant_id, auth.db_id, &table_name);
+        engine
+          .tier2
+          .detach_partition_child_parent(auth.tenant_id, auth.db_id, &table_name);
       }
     }
     DropKind::Index => {
-      let mut dirty_table_li: Vec<(SchemaId, String)> = Vec::new();
-      let mut gin_table_id_li: Vec<u64> = Vec::new();
+      let mut dirty_meta_li: Vec<TableMeta> = Vec::new();
+      let mut ext_index_drop_li: Vec<(String, u64, bool)> = Vec::new();
       {
-        let mut dir = engine.dir.borrow_mut();
+        let dir = engine.dir.borrow();
         let table_name_li: Vec<String> = dir
           .table_li(auth.tenant_id, auth.db_id)
           .map(|(n, _)| n.to_owned())
           .collect();
-        for idx_name in name_li {
+        let owned_table_id_li: Vec<u64> = dir
+          .table_li(auth.tenant_id, auth.db_id)
+          .map(|(_, table)| table.meta.table_id.get())
+          .collect();
+        for idx_name in &name_li {
           let mut found = false;
           for tname in &table_name_li {
-            if let Some(embed) = dir.table_mut(auth.tenant_id, auth.db_id, tname) {
-              let before = embed.meta.index_li.len();
-              embed
+            if let Some(embed) = dir.table(auth.tenant_id, auth.db_id, tname)
+              && embed
                 .meta
                 .index_li
-                .retain(|idx| !idx.name.as_str().eq_ignore_ascii_case(&idx_name));
-              if embed.meta.index_li.len() != before {
-                embed.meta.table_version = embed.meta.table_version.saturating_add(1);
-                dirty_table_li.push((embed.meta.schema_id, embed.meta.name.to_string()));
-                found = true;
-              }
+                .iter()
+                .any(|idx| idx.name.as_str().eq_ignore_ascii_case(idx_name))
+            {
+              let mut meta = embed.meta.clone();
+              meta
+                .index_li
+                .retain(|idx| !idx.name.as_str().eq_ignore_ascii_case(idx_name));
+              meta.table_version = meta.table_version.saturating_add(1);
+              dirty_meta_li.push(meta);
+              found = true;
             }
           }
           if !found {
-            if let Some(gin_tid) = engine.tier2.drop_gin_by_name(&idx_name) {
-              gin_table_id_li.push(gin_tid);
+            // Extension indexes live only in Tier-2 state. Locate the owner
+            // first; both storage and registry are updated after the scan.
+            if let Some(gin_tid) = engine
+              .tier2
+              .gin_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
+            {
+              ext_index_drop_li.push((idx_name.clone(), gin_tid, true));
               found = true;
-            } else if engine.tier2.drop_hnsw_by_name(&idx_name) {
+            } else if let Some(hnsw_tid) = engine
+              .tier2
+              .hnsw_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
+            {
+              ext_index_drop_li.push((idx_name.clone(), hnsw_tid, false));
               found = true;
             }
           }
@@ -3748,17 +4466,76 @@ async fn exec_drop(
           }
         }
       }
-      for (schema_id, tname) in dirty_table_li {
+      // Commit every staged table descriptor before mutating the directory.
+      for meta in &dirty_meta_li {
+        let part_entry =
+          engine
+            .tier2
+            .part_snapshot_for_table(auth.tenant_id, auth.db_id, meta.table_id.get());
         engine
-          .persist_table(auth.tenant_id, auth.db_id, schema_id, &tname, budget)
+          .persist_table_meta_with_part(
+            auth.tenant_id,
+            auth.db_id,
+            meta,
+            part_entry.as_ref(),
+            budget,
+          )
           .await
           .map_err(store_diag)?;
       }
-      for tid in gin_table_id_li {
-        engine
-          .persist_table_by_id(auth.tenant_id, auth.db_id, TableId::new(tid), budget)
-          .await
-          .map_err(store_diag)?;
+      {
+        let mut dir = engine.dir.borrow_mut();
+        for meta in dirty_meta_li {
+          if let Some(embed) = dir.table_mut_in(
+            auth.tenant_id,
+            auth.db_id,
+            meta.schema_id,
+            meta.name.as_str(),
+          ) {
+            embed.meta = meta;
+          }
+        }
+      }
+      // Commit the post-drop extension snapshot before evicting Tier-2 state.
+      for (idx_name, tid, is_gin) in &ext_index_drop_li {
+        let meta = engine
+          .dir
+          .borrow()
+          .table_by_id(auth.tenant_id, auth.db_id, TableId::new(*tid))
+          .map(|embed| embed.meta.clone());
+        if let Some(meta) = meta {
+          let gin_li: Vec<_> = engine
+            .tier2
+            .gin_snapshot_li_for_table(*tid)
+            .into_iter()
+            .filter(|item| !item.index_name.eq_ignore_ascii_case(idx_name))
+            .collect();
+          let hnsw_li: Vec<_> = engine
+            .tier2
+            .hnsw_snapshot_li_for_table(*tid)
+            .into_iter()
+            .filter(|item| !item.index_name.eq_ignore_ascii_case(idx_name))
+            .collect();
+          engine
+            .persist_table_index_ext(auth.tenant_id, auth.db_id, &meta, &gin_li, &hnsw_li, budget)
+            .await
+            .map_err(store_diag)?;
+        }
+        let owned_table_id_li: Vec<u64> = engine
+          .dir
+          .borrow()
+          .table_li(auth.tenant_id, auth.db_id)
+          .map(|(_, table)| table.meta.table_id.get())
+          .collect();
+        if *is_gin {
+          let _ = engine
+            .tier2
+            .drop_gin_by_name(idx_name, |tid| owned_table_id_li.contains(&tid));
+        } else {
+          let _ = engine
+            .tier2
+            .drop_hnsw_by_name(idx_name, |tid| owned_table_id_li.contains(&tid));
+        }
       }
     }
     DropKind::View | DropKind::MaterializedView => {
@@ -3779,13 +4556,14 @@ async fn exec_drop(
             format!("view \"{name}\" does not exist"),
           ));
         };
-        let removed =
-          engine
-            .dir
-            .borrow_mut()
-            .drop_view_in(auth.tenant_id, auth.db_id, schema_id, &view_name);
-        match removed {
+        let entry = engine
+          .dir
+          .borrow()
+          .view_in(auth.tenant_id, auth.db_id, schema_id, &view_name)
+          .cloned();
+        match entry {
           Some(entry) => {
+            // Delete the catalog row before mutating the directory.
             catalog_store::delete_view_row(
               &engine.catalog,
               auth.tenant_id,
@@ -3796,6 +4574,10 @@ async fn exec_drop(
             )
             .await
             .map_err(store_diag)?;
+            engine
+              .dir
+              .borrow_mut()
+              .drop_view_in(auth.tenant_id, auth.db_id, schema_id, &view_name);
             if let Some(backing_id) = entry.backing_table {
               let backing = engine
                 .dir
@@ -3803,7 +4585,7 @@ async fn exec_drop(
                 .table_by_id(auth.tenant_id, auth.db_id, backing_id)
                 .map(|e| (e.meta.schema_id, e.meta.name.as_str().to_owned()));
               if let Some((b_schema_id, bname)) = backing {
-                let _ = drop_one_table_in(engine, auth, b_schema_id, &bname, budget).await;
+                let _ = drop_one_table_in(engine, auth, b_schema_id, &bname, budget).await?;
               }
             }
           }
@@ -3835,12 +4617,12 @@ async fn exec_drop(
             format!("sequence \"{name}\" does not exist"),
           ));
         };
-        if let Some(entry) =
-          engine
-            .dir
-            .borrow_mut()
-            .drop_sequence_in(auth.tenant_id, auth.db_id, schema_id, &seq_name)
-        {
+        let entry = engine
+          .dir
+          .borrow()
+          .sequence_in(auth.tenant_id, auth.db_id, schema_id, &seq_name)
+          .cloned();
+        if let Some(entry) = entry {
           catalog_store::delete_sequence_row(
             &engine.catalog,
             auth.tenant_id,
@@ -3851,6 +4633,12 @@ async fn exec_drop(
           )
           .await
           .map_err(store_diag)?;
+          engine.dir.borrow_mut().drop_sequence_in(
+            auth.tenant_id,
+            auth.db_id,
+            schema_id,
+            &seq_name,
+          );
         }
       }
     }
@@ -3866,12 +4654,13 @@ async fn exec_drop(
     }
     DropKind::Publication => {
       for name in name_li {
-        if let Some(entry) =
-          engine
-            .dir
-            .borrow_mut()
-            .drop_publication(auth.tenant_id, auth.db_id, &name)
-        {
+        let entry = engine
+          .dir
+          .borrow()
+          .publication_li(auth.tenant_id, auth.db_id)
+          .find(|entry| entry.name == name)
+          .cloned();
+        if let Some(entry) = entry {
           catalog_store::delete_publication_row(
             &engine.catalog,
             auth.tenant_id,
@@ -3881,18 +4670,22 @@ async fn exec_drop(
           )
           .await
           .map_err(store_diag)?;
+          engine
+            .dir
+            .borrow_mut()
+            .drop_publication(auth.tenant_id, auth.db_id, &name);
         }
       }
     }
     DropKind::Subscription => {
       for name in name_li {
-        engine.stop_subscription(auth.tenant_id, auth.db_id, &name);
-        if let Some(entry) =
-          engine
-            .dir
-            .borrow_mut()
-            .drop_subscription(auth.tenant_id, auth.db_id, &name)
-        {
+        let entry = engine
+          .dir
+          .borrow()
+          .subscription_li(auth.tenant_id, auth.db_id)
+          .find(|entry| entry.name == name)
+          .cloned();
+        if let Some(entry) = entry {
           catalog_store::delete_subscription_row(
             &engine.catalog,
             auth.tenant_id,
@@ -3902,39 +4695,48 @@ async fn exec_drop(
           )
           .await
           .map_err(store_diag)?;
+          engine.stop_subscription(auth.tenant_id, auth.db_id, &name);
+          engine
+            .dir
+            .borrow_mut()
+            .drop_subscription(auth.tenant_id, auth.db_id, &name);
         }
       }
     }
     DropKind::Policy if name_li.len() >= 2 => {
       let pol_name = &name_li[0];
       let tbl_name = &name_li[1];
-      let target = {
-        let mut dir = engine.dir.borrow_mut();
-        dir
+      let target = engine
+        .dir
+        .borrow()
+        .table(auth.tenant_id, auth.db_id, tbl_name)
+        .map(|embed| (embed.meta.table_id.get(), embed.meta.schema_id));
+      if let Some((tid, schema_id)) = target {
+        let pid = engine.tier2.policy_id_of(tid, pol_name);
+        if let Some(pid) = pid {
+          catalog_store::delete_policy_row(
+            &engine.catalog,
+            auth.tenant_id,
+            auth.db_id,
+            schema_id,
+            pid,
+            budget,
+          )
+          .await
+          .map_err(store_diag)?;
+        }
+        if let Some(embed) = engine
+          .dir
+          .borrow_mut()
           .table_mut(auth.tenant_id, auth.db_id, tbl_name)
-          .map(|embed| {
-            let tid = embed.meta.table_id.get();
-            let schema_id = embed.meta.schema_id;
-            embed
-              .policy_li
-              .retain(|p| !p.name.as_str().eq_ignore_ascii_case(pol_name));
-            (tid, schema_id)
-          })
-      };
-      if let Some((tid, schema_id)) = target
-        && let Some(pid) = engine.tier2.take_policy_id(tid, pol_name)
-      {
-        engine.tier2.drop_policy(tid, Some(pid));
-        catalog_store::delete_policy_row(
-          &engine.catalog,
-          auth.tenant_id,
-          auth.db_id,
-          schema_id,
-          pid,
-          budget,
-        )
-        .await
-        .map_err(store_diag)?;
+        {
+          embed
+            .policy_li
+            .retain(|p| !p.name.as_str().eq_ignore_ascii_case(pol_name));
+        }
+        if let Some(pid) = engine.tier2.take_policy_id(tid, pol_name) {
+          engine.tier2.drop_policy(tid, Some(pid));
+        }
       }
     }
     DropKind::Trigger if name_li.len() >= 2 => {
@@ -3947,14 +4749,19 @@ async fn exec_drop(
         .map(|embed| (embed.meta.table_id.get(), embed.meta.schema_id));
       match target {
         Some((tid, schema_id)) => {
-          let removed = engine.tier2.drop_trigger(tid, trig_name);
-          if !removed && !drop.if_exists {
+          let trig_id = engine
+            .tier2
+            .trigger_li_for_table(tid)
+            .into_iter()
+            .find(|(_, meta)| meta.name.as_str().eq_ignore_ascii_case(trig_name))
+            .map(|(id, _)| id);
+          if trig_id.is_none() && !drop.if_exists {
             return Err(pg_error(
               SQLSTATE_UNDEFINED_OBJECT,
               format!("trigger \"{trig_name}\" for table \"{tbl_name}\" does not exist"),
             ));
           }
-          if removed && let Some(trig_id) = engine.tier2.take_trigger_id(tid, trig_name) {
+          if let Some(trig_id) = trig_id {
             catalog_store::delete_trigger_row(
               &engine.catalog,
               auth.tenant_id,
@@ -3965,6 +4772,8 @@ async fn exec_drop(
             )
             .await
             .map_err(store_diag)?;
+            engine.tier2.drop_trigger(tid, trig_name);
+            let _ = engine.tier2.take_trigger_id(tid, trig_name);
           }
         }
         None if !drop.if_exists => {
@@ -3980,16 +4789,53 @@ async fn exec_drop(
       exec_drop_function(engine, auth, arena, drop, sql, budget).await?;
     }
     DropKind::Extension => {
-      {
-        let mut reg = engine.plugin_reg.borrow_mut();
+      // Validate every target against this database's own installation before
+      // deleting any catalog row.
+      if !drop.if_exists {
+        let schema_id_li: Vec<SchemaId> = engine
+          .dir
+          .borrow()
+          .schema_li(auth.tenant_id, auth.db_id)
+          .map(|schema| schema.schema_id)
+          .collect();
         for name in &name_li {
-          reg
-            .drop_extension_with_host(name, drop.if_exists, None)
-            .map_err(|err| *err)?;
+          let local = engine
+            .plugin_host
+            .is_ext_installed(auth.tenant_id, auth.db_id, name);
+          let mut live = false;
+          if !local {
+            for schema_id in &schema_id_li {
+              let found = catalog_store::live_extension_name_li(
+                &engine.catalog,
+                auth.tenant_id,
+                auth.db_id,
+                *schema_id,
+                budget,
+              )
+              .await
+              .map_err(store_diag)?
+              .iter()
+              .any(|ext| ext.eq_ignore_ascii_case(name));
+              if found {
+                live = true;
+                break;
+              }
+            }
+          }
+          if !local && !live {
+            return Err(pg_error(
+              SQLSTATE_UNDEFINED_OBJECT,
+              format!("extension \"{name}\" does not exist"),
+            ));
+          }
         }
       }
-      for name in name_li {
-        if let Some((schema_id, object_id)) = engine.plugin_host.take_ext_meta(&name) {
+      for name in &name_li {
+        if let Some((schema_id, object_id)) =
+          engine
+            .plugin_host
+            .ext_meta_of(auth.tenant_id, auth.db_id, name)
+        {
           catalog_store::delete_ext_row(
             &engine.catalog,
             auth.tenant_id,
@@ -4001,6 +4847,41 @@ async fn exec_drop(
           .await
           .map_err(store_diag)?;
         }
+      }
+      {
+        let mut reg = engine.plugin_reg.borrow_mut();
+        for name in &name_li {
+          // Another database may still have this extension installed from the
+          // shared registry; only unload it once the last reference is gone.
+          if !engine
+            .plugin_host
+            .other_db_ext_reference(auth.tenant_id, auth.db_id, name)
+          {
+            reg
+              .drop_extension_with_host(name, true, None)
+              .map_err(|err| *err)?;
+          }
+        }
+      }
+      for name in &name_li {
+        let _ = engine
+          .plugin_host
+          .take_ext_meta(auth.tenant_id, auth.db_id, name);
+        let _ = engine
+          .plugin_host
+          .take_ext_record(auth.tenant_id, auth.db_id, name);
+        if !engine
+          .plugin_host
+          .other_db_c_func_reference(auth.tenant_id, auth.db_id, name)
+        {
+          engine.plugin_host.remove_c_func(name);
+        }
+        let _ = engine
+          .plugin_host
+          .take_c_func_meta(auth.tenant_id, auth.db_id, name);
+        let _ = engine
+          .plugin_host
+          .take_ext_record(auth.tenant_id, auth.db_id, name);
       }
     }
     _ => {}
@@ -4046,9 +4927,15 @@ async fn exec_truncate(
           format!("relation \"{tname}\" does not exist"),
         )
       })?;
-    if engine.tier2.is_partitioned(&tname) {
+    if engine
+      .tier2
+      .is_partitioned(auth.tenant_id, auth.db_id, &tname)
+    {
       let dir = engine.dir.borrow();
-      for route in engine.tier2.partition_child_li(&tname) {
+      for route in engine
+        .tier2
+        .partition_child_li(auth.tenant_id, auth.db_id, &tname)
+      {
         if let Some(child) = dir.table(auth.tenant_id, auth.db_id, &route.child_name) {
           target_meta_li.push(child.meta.clone());
         }
@@ -4806,22 +5693,6 @@ fn column_type(
   (ty, elem, false)
 }
 
-async fn drop_one_table(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  name: &str,
-  budget: TimeoutBudget,
-) -> bool {
-  let Some(embed) = engine
-    .dir
-    .borrow_mut()
-    .drop_table(auth.tenant_id, auth.db_id, name)
-  else {
-    return false;
-  };
-  drop_table_storage(engine, auth, embed, budget).await
-}
-
 #[inline(never)]
 async fn drop_one_table_in(
   engine: &EngineCtx,
@@ -4829,66 +5700,52 @@ async fn drop_one_table_in(
   schema_id: SchemaId,
   name: &str,
   budget: TimeoutBudget,
-) -> bool {
-  let Some(embed) =
-    engine
-      .dir
-      .borrow_mut()
-      .drop_table_in(auth.tenant_id, auth.db_id, schema_id, name)
+) -> PgResult<bool> {
+  let Some(embed) = engine
+    .dir
+    .borrow()
+    .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+    .cloned()
   else {
-    return false;
+    return Ok(false);
   };
-  drop_table_storage(engine, auth, embed, budget).await
+  drop_table_storage(engine, auth, schema_id, embed, budget).await?;
+  Ok(true)
 }
 
 #[inline(never)]
 async fn drop_table_storage(
   engine: &EngineCtx,
   auth: &SessionIdentity,
+  schema_id: SchemaId,
   embed: EmbedTable,
   budget: TimeoutBudget,
-) -> bool {
+) -> PgResult<()> {
   let tid = embed.meta.table_id.get();
-  // Remove the point-lookup rows too, otherwise `SYS_META_OBJ` keeps
-  // resolving a relation the directory no longer contains.
-  let _ = engine
+  // Collect dependent object ids without mutating Tier-2 state, so a failed
+  // storage commit leaves the in-memory catalog untouched.
+  let mut meta_del_li = Vec::new();
+  for policy_id in engine.tier2.policy_id_li_for_table(tid) {
+    meta_del_li.push((MetaKind::Policy, policy_id));
+  }
+  for trigger_id in engine.tier2.trigger_id_li_for_table(tid) {
+    meta_del_li.push((MetaKind::Trigger, trigger_id));
+  }
+  // Remove the table row, reverse OID row, and every dependent metadata row
+  // in one atomic storage transaction before touching local state.
+  engine
     .catalog
-    .delete_table(
+    .delete_table_bundle(
       auth.tenant_id,
       auth.db_id,
-      embed.meta.schema_id,
+      schema_id,
       embed.meta.table_id,
       embed.meta.pg_oid,
+      &meta_del_li,
       budget,
     )
-    .await;
-  engine.table_store.borrow_mut().remove(&embed.meta.table_id);
-  for policy_id in engine.tier2.take_table_policy_id_li(tid) {
-    let _ = catalog_store::delete_policy_row(
-      &engine.catalog,
-      auth.tenant_id,
-      auth.db_id,
-      embed.meta.schema_id,
-      policy_id,
-      budget,
-    )
-    .await;
-  }
-  for trigger_id in engine.tier2.take_table_trigger_id_li(tid) {
-    let _ = catalog_store::delete_trigger_row(
-      &engine.catalog,
-      auth.tenant_id,
-      auth.db_id,
-      embed.meta.schema_id,
-      trigger_id,
-      budget,
-    )
-    .await;
-  }
-  engine.tier2.drop_table_gin(tid);
-  engine.tier2.drop_table_hnsw(tid);
-  engine.tier2.drop_policy(tid, None);
-  engine.tier2.drop_table_trigger(tid);
+    .await
+    .map_err(store_diag)?;
   if let Ok(store) = TableStore::new(embed.meta.clone(), handle_col(&embed.meta)) {
     let range = store.row_range();
     let start = match range.begin {
@@ -4899,10 +5756,8 @@ async fn drop_table_storage(
       KeyBound::Included(v) | KeyBound::Excluded(v) => v.to_vec(),
       KeyBound::Unbounded => Vec::new(),
     };
-    if !start.is_empty()
-      && !end.is_empty()
-      && let Ok(ts) = engine.tso.tso().await
-    {
+    if !start.is_empty() && !end.is_empty() {
+      let ts = engine.tso.tso().await.map_err(store_diag)?;
       let task = GcTask::new(
         ts,
         auth.tenant_id.get(),
@@ -4911,10 +5766,78 @@ async fn drop_table_storage(
         embed.meta.scope_id.map(|s| s.get()),
         vec![(start, end)],
       );
-      let _ = persist_gc_task(&engine.kv_backend(), &task, budget).await;
+      persist_gc_task(&engine.kv_backend(), &task, budget)
+        .await
+        .map_err(store_diag)?;
     }
   }
-  true
+  // Storage committed, so the in-memory catalog can be updated safely.
+  engine.dir.borrow_mut().drop_table_in(
+    auth.tenant_id,
+    auth.db_id,
+    schema_id,
+    embed.meta.name.as_str(),
+  );
+  engine.table_store.borrow_mut().remove(&embed.meta.table_id);
+  let _ = engine.tier2.take_table_policy_id_li(tid);
+  let _ = engine.tier2.take_table_trigger_id_li(tid);
+  engine.tier2.drop_table_gin(tid);
+  engine.tier2.drop_table_hnsw(tid);
+  engine.tier2.drop_policy(tid, None);
+  engine.tier2.drop_table_trigger(tid);
+  Ok(())
+}
+
+/// Persists a parent's partition snapshot without `table_name` before the
+/// in-memory scheme is detached from the dropped child.
+async fn stage_partition_detach(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  table_name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let Some(parent_name) = engine
+    .tier2
+    .parent_of_child(auth.tenant_id, auth.db_id, table_name)
+  else {
+    return Ok(());
+  };
+  let parent = engine
+    .dir
+    .borrow()
+    .table(auth.tenant_id, auth.db_id, &parent_name)
+    .map(|entry| {
+      (
+        entry.meta.schema_id,
+        entry.meta.table_id.get(),
+        entry.meta.name.to_string(),
+      )
+    });
+  let Some((parent_schema, parent_id, parent_name)) = parent else {
+    return Ok(());
+  };
+  let Some(mut snapshot) =
+    engine
+      .tier2
+      .part_snapshot_for_table(auth.tenant_id, auth.db_id, parent_id)
+  else {
+    return Ok(());
+  };
+  snapshot
+    .child_li
+    .retain(|(name, ..)| !name.eq_ignore_ascii_case(table_name));
+  engine
+    .persist_table_with_part(
+      auth.tenant_id,
+      auth.db_id,
+      parent_schema,
+      &parent_name,
+      Some(&snapshot),
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
+  Ok(())
 }
 
 /// Reorders a child row's values into the parent column order.
@@ -4970,6 +5893,63 @@ fn register_gin_index(
       index_name: index_name.to_owned(),
     })
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))
+}
+
+/// Builds the post-`CREATE INDEX` GIN snapshot of one table.
+fn gin_snapshot_with_new(
+  engine: &EngineCtx,
+  table_meta: &TableMeta,
+  new_index: &IndexMeta,
+  index_name: &str,
+  tokenizer: TsConfig,
+) -> Vec<GinEntrySnapshot> {
+  let mut snapshot_li = engine
+    .tier2
+    .gin_snapshot_li_for_table(table_meta.table_id.get());
+  if let Some(&col_id) = new_index.key_col_li.first()
+    && !snapshot_li
+      .iter()
+      .any(|item| item.index_id == new_index.index_id.get())
+  {
+    snapshot_li.push(GinEntrySnapshot {
+      table_id: table_meta.table_id.get(),
+      index_id: new_index.index_id.get(),
+      phys_table_id: table_meta.phys_table_id,
+      col_id,
+      tokenizer,
+      index_name: index_name.to_owned(),
+    });
+  }
+  snapshot_li
+}
+
+/// Builds the post-`CREATE INDEX` HNSW snapshot of one table.
+fn hnsw_snapshot_with_new(
+  engine: &EngineCtx,
+  table_meta: &TableMeta,
+  new_index: &IndexMeta,
+  index_name: &str,
+  metric: VectorMetric,
+) -> Vec<HnswEntrySnapshot> {
+  let mut snapshot_li = engine
+    .tier2
+    .hnsw_snapshot_li_for_table(table_meta.table_id.get());
+  if let Some(&col_id) = new_index.key_col_li.first()
+    && !snapshot_li
+      .iter()
+      .any(|item| item.index_id == new_index.index_id.get())
+  {
+    snapshot_li.push(HnswEntrySnapshot {
+      table_id: table_meta.table_id.get(),
+      index_id: new_index.index_id.get(),
+      phys_table_id: table_meta.phys_table_id,
+      scope_id: table_meta.scope_id,
+      col_id,
+      metric,
+      index_name: index_name.to_owned(),
+    });
+  }
+  snapshot_li
 }
 
 /// Whether a column type can feed the text-search GIN runtime.
@@ -5292,27 +6272,12 @@ pub(crate) async fn persist_routine_obj(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let schema_name = sig_text.split('.').next().unwrap_or("public");
-  let schema_id = engine
-    .dir
-    .borrow()
-    .schema(auth.tenant_id, auth.db_id, schema_name)
-    .map_or(DEFAULT_SCHEMA_ID, |s| s.schema_id);
-  let object_id = match engine.tier2.routine_meta_of(sig_text) {
-    Some((old_schema, oid)) => {
-      if old_schema != schema_id {
-        catalog_store::delete_ext_row(
-          &engine.catalog,
-          auth.tenant_id,
-          auth.db_id,
-          old_schema,
-          oid,
-          budget,
-        )
-        .await
-        .map_err(store_diag)?;
-      }
-      oid
-    }
+  let schema_id = schema_id_for_name(engine, auth, schema_name)?;
+  let existing = engine
+    .tier2
+    .routine_meta_of(auth.tenant_id, auth.db_id, sig_text);
+  let object_id = match existing {
+    Some((_, object_id)) => object_id,
     None => u64::from(
       engine
         .alloc_oid(auth.tenant_id, auth.db_id, budget)
@@ -5320,21 +6285,33 @@ pub(crate) async fn persist_routine_obj(
         .map_err(store_diag)?,
     ),
   };
-  catalog_store::persist_routine_row(
-    &engine.catalog,
+  let obj = catalog_store::routine_object(
     auth.tenant_id,
     auth.db_id,
     schema_id,
     object_id,
     sig_text,
     src,
-    budget,
-  )
-  .await
-  .map_err(store_diag)?;
+  );
+  match existing {
+    Some((old_schema, _)) if old_schema != schema_id => {
+      engine
+        .catalog
+        .move_meta_object(MetaKind::Extension, old_schema, &obj, budget)
+        .await
+        .map_err(store_diag)?;
+    }
+    _ => {
+      engine
+        .catalog
+        .put_extension(&obj, budget)
+        .await
+        .map_err(store_diag)?;
+    }
+  }
   engine
     .tier2
-    .record_routine_meta(sig_text, schema_id, object_id);
+    .record_routine_meta(auth.tenant_id, auth.db_id, sig_text, schema_id, object_id);
   Ok(())
 }
 
@@ -5357,16 +6334,24 @@ async fn exec_drop_function(
     let arg_sig = parse_drop_func_sig(raw);
     let sig_li = engine
       .tier2
-      .drop_function_sig_li(schema, name, arg_sig.as_deref())
+      .matching_function_sig_li(auth.tenant_id, auth.db_id, schema, name, arg_sig.as_deref())
       .map_err(|err| pg_error("42725", err))?;
-    if sig_li.is_empty() && !drop.if_exists {
+    let c_func = engine
+      .plugin_host
+      .c_func_meta_of(auth.tenant_id, auth.db_id, name);
+    if sig_li.is_empty() && c_func.is_none() && !drop.if_exists {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function {raw} does not exist"),
       ));
     }
-    for sig_text in sig_li {
-      if let Some((schema_id, object_id)) = engine.tier2.take_routine_meta(&sig_text) {
+    // Delete persisted rows first, then evict in-memory entries.
+    for sig_text in &sig_li {
+      if let Some((schema_id, object_id)) =
+        engine
+          .tier2
+          .routine_meta_of(auth.tenant_id, auth.db_id, sig_text)
+      {
         catalog_store::delete_ext_row(
           &engine.catalog,
           auth.tenant_id,
@@ -5378,6 +6363,43 @@ async fn exec_drop_function(
         .await
         .map_err(store_diag)?;
       }
+    }
+    if let Some((schema_id, object_id)) = c_func {
+      catalog_store::delete_ext_row(
+        &engine.catalog,
+        auth.tenant_id,
+        auth.db_id,
+        schema_id,
+        object_id,
+        budget,
+      )
+      .await
+      .map_err(store_diag)?;
+    }
+    if !sig_li.is_empty() {
+      let _ = engine.tier2.drop_function_sig_li(
+        auth.tenant_id,
+        auth.db_id,
+        schema,
+        name,
+        arg_sig.as_deref(),
+      );
+    }
+    for sig_text in sig_li {
+      let _ = engine
+        .tier2
+        .take_routine_meta(auth.tenant_id, auth.db_id, &sig_text);
+    }
+    if c_func.is_some() {
+      if !engine
+        .plugin_host
+        .other_db_c_func_reference(auth.tenant_id, auth.db_id, name)
+      {
+        engine.plugin_host.remove_c_func(name);
+      }
+      let _ = engine
+        .plugin_host
+        .take_c_func_meta(auth.tenant_id, auth.db_id, name);
     }
   }
   Ok(())
@@ -5394,15 +6416,53 @@ async fn exec_create_function(
 ) -> PgResult<Option<String>> {
   let default_schema = default_routine_schema(engine, auth, search_li);
   let Some(routine) = sql_routine_from_source_in(sql, &default_schema) else {
-    return exec_create_c_function(engine, auth, arena, def, sql, budget).await;
+    return exec_create_c_function(engine, auth, arena, def, sql, search_li, budget).await;
   };
   let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
   let src = routine.src.clone();
-  let sig_text = engine
+  let sig = routine.sig_key();
+  let sig_text = sig.sig_text();
+  let local_exists = engine
     .tier2
-    .register_sql_function_sig(routine, replace)
-    .map_err(|err| pg_error("42723", err))?;
+    .routine_sig_exists(auth.tenant_id, auth.db_id, &sig);
+  let routine_schema_id = schema_id_for_name(engine, auth, &routine.schema)?;
+  let live_object_id = if local_exists {
+    None
+  } else {
+    catalog_store::live_routine_sig_li(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      routine_schema_id,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?
+    .into_iter()
+    .find(|(stored_sig, _)| stored_sig.eq_ignore_ascii_case(&sig_text))
+    .map(|(_, oid)| oid)
+  };
+  if !replace && (local_exists || live_object_id.is_some()) {
+    return Err(pg_error(
+      "42723",
+      format!("function \"{}\" already exists", routine.name),
+    ));
+  }
+  if let Some(object_id) = live_object_id {
+    engine.tier2.record_routine_meta(
+      auth.tenant_id,
+      auth.db_id,
+      &sig_text,
+      routine_schema_id,
+      object_id,
+    );
+  }
+  // Persist first, then apply to the in-memory registry.
   persist_routine_obj(engine, auth, &sig_text, &src, budget).await?;
+  engine
+    .tier2
+    .register_sql_function_sig(auth.tenant_id, auth.db_id, routine, true)
+    .map_err(|err| pg_error("42723", err))?;
   Ok(Some(String::from("CREATE FUNCTION")))
 }
 
@@ -5412,13 +6472,15 @@ async fn exec_create_c_function(
   arena: &AstArena<'_>,
   def: &FunctionDef,
   sql: &str,
+  search_li: &[String],
   budget: TimeoutBudget,
 ) -> PgResult<Option<String>> {
   let lang = node_list_name(arena, def.language).unwrap_or_default();
   if !lang.eq_ignore_ascii_case("c") {
     return Ok(None);
   }
-  let sql_name = node_list_name(arena, def.name)?;
+  let parts = node_list_parts(arena, def.name);
+  let (schema_id, sql_name) = resolve_create_schema(engine, auth, &parts, search_li)?;
   let module_path = expr_unquoted_text(arena, def.body, sql).ok_or_else(|| {
     PgDiag::new(
       SQLSTATE_INVALID_OBJECT_DEFINITION,
@@ -5427,9 +6489,36 @@ async fn exec_create_c_function(
   })?;
   let link_symbol =
     expr_unquoted_text(arena, def.link_symbol, sql).unwrap_or_else(|| sql_name.clone());
+  let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
+  let local_exists = engine
+    .plugin_host
+    .c_func_meta_of(auth.tenant_id, auth.db_id, &sql_name)
+    .is_some();
+  let live_object_id = if local_exists {
+    None
+  } else {
+    catalog_store::live_c_func_name_li(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      schema_id,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?
+    .into_iter()
+    .find(|(stored, _)| stored.eq_ignore_ascii_case(&sql_name))
+    .map(|(_, oid)| oid)
+  };
+  if !replace && (local_exists || live_object_id.is_some()) {
+    return Err(pg_error(
+      "42723",
+      format!("function \"{sql_name}\" already exists"),
+    ));
+  }
 
-  {
-    let mut reg = engine.plugin_reg.borrow_mut();
+  let (arg_ty_li, ret_ty) = {
+    let reg = engine.plugin_reg.borrow();
     let mut arg_ty_li = Vec::new();
     for &arg_id in arena.list_slice(def.arg_li) {
       if let Node::FuncArg(farg) = arena.node(arg_id) {
@@ -5451,24 +6540,32 @@ async fn exec_create_c_function(
       Some(Node::Type(tn)) => column_type(arena, tn, Some(&reg)).0,
       _ => SqlType::Unknown,
     };
-
-    engine.plugin_host.load_c_func(
-      CFuncLoadReq {
-        sql_name: sql_name.clone(),
-        module_path,
-        link_symbol,
-        arg_ty_li,
-        ret_ty,
-        strict: def.strict,
-        returns_set: def.returns_set,
-        volatility: def.volatility,
-      },
-      &mut reg,
-      true,
-    )?;
+    (arg_ty_li, ret_ty)
+  };
+  let persisted = PersistedCFunc {
+    name: sql_name.to_ascii_lowercase(),
+    module_path: module_path.clone(),
+    symbol: link_symbol.clone(),
+    arg_ty_li: arg_ty_li.clone(),
+    ret_ty,
+    returns_set: def.returns_set,
+    strict: def.strict,
+    volatility: def.volatility,
+  };
+  if let Some(object_id) = live_object_id {
+    engine.plugin_host.record_c_func_meta(
+      auth.tenant_id,
+      auth.db_id,
+      &persisted.name,
+      schema_id,
+      object_id,
+    );
   }
-  if let Some(cf) = engine.plugin_host.c_func_by_name(&sql_name) {
-    let object_id = match engine.plugin_host.c_func_meta_of(&cf.name) {
+  let object_id =
+    match engine
+      .plugin_host
+      .c_func_meta_of(auth.tenant_id, auth.db_id, &persisted.name)
+    {
       Some((_, oid)) => oid,
       None => u64::from(
         engine
@@ -5477,55 +6574,74 @@ async fn exec_create_c_function(
           .map_err(store_diag)?,
       ),
     };
-    catalog_store::persist_c_func_row(
-      &engine.catalog,
-      auth.tenant_id,
-      auth.db_id,
-      DEFAULT_SCHEMA_ID,
-      object_id,
-      &cf,
-      budget,
-    )
-    .await
-    .map_err(store_diag)?;
-    engine
-      .plugin_host
-      .record_c_func_meta(&cf.name, DEFAULT_SCHEMA_ID, object_id);
-  }
+  // Persist the catalog row before registering the function in memory.
+  catalog_store::persist_c_func_row(
+    &engine.catalog,
+    auth.tenant_id,
+    auth.db_id,
+    schema_id,
+    object_id,
+    &persisted,
+    budget,
+  )
+  .await
+  .map_err(store_diag)?;
+  let mut reg = engine.plugin_reg.borrow_mut();
+  engine.plugin_host.load_c_func(
+    CFuncLoadReq {
+      sql_name: sql_name.clone(),
+      module_path,
+      link_symbol,
+      arg_ty_li,
+      ret_ty,
+      strict: def.strict,
+      returns_set: def.returns_set,
+      volatility: def.volatility,
+    },
+    &mut reg,
+    true,
+  )?;
+  drop(reg);
+  engine.plugin_host.record_c_func_meta(
+    auth.tenant_id,
+    auth.db_id,
+    &persisted.name,
+    schema_id,
+    object_id,
+  );
   Ok(Some(String::from("CREATE FUNCTION")))
 }
 
-async fn persist_installed_extension_by_name(
+/// Resolves one schema name inside the current database, raising `3F000`.
+pub(crate) fn schema_id_for_name(
   engine: &EngineCtx,
   auth: &SessionIdentity,
-  name: &str,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let ext = { engine.plugin_reg.borrow().installed(name).cloned() };
-  let Some(ext) = ext else {
-    return Ok(());
-  };
-  let schema_id = engine
+  schema: &str,
+) -> PgResult<SchemaId> {
+  engine
     .dir
     .borrow()
-    .schema(auth.tenant_id, auth.db_id, &ext.schema)
-    .map_or(DEFAULT_SCHEMA_ID, |s| s.schema_id);
-  let object_id = match engine.plugin_host.ext_meta_of(&ext.name) {
-    Some((old_schema, old_oid)) => {
-      if old_schema != schema_id {
-        catalog_store::delete_ext_row(
-          &engine.catalog,
-          auth.tenant_id,
-          auth.db_id,
-          old_schema,
-          old_oid,
-          budget,
-        )
-        .await
-        .map_err(store_diag)?;
-      }
-      old_oid
-    }
+    .schema(auth.tenant_id, auth.db_id, schema)
+    .map(|meta| meta.schema_id)
+    .ok_or_else(|| pg_error("3F000", format!("schema \"{schema}\" does not exist")))
+}
+
+/// Commits one extension record before any in-memory registry mutation.
+///
+/// When the extension moved to another schema, the updated row is written in
+/// the same `move_meta_object` transaction instead of a read + move pair.
+async fn persist_extension_record(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  ext: &PersistedExtension,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let schema_id = schema_id_for_name(engine, auth, &ext.schema)?;
+  let existing = engine
+    .plugin_host
+    .ext_meta_of(auth.tenant_id, auth.db_id, &ext.name);
+  let object_id = match existing {
+    Some((_, object_id)) => object_id,
     None => u64::from(
       engine
         .alloc_oid(auth.tenant_id, auth.db_id, budget)
@@ -5533,28 +6649,92 @@ async fn persist_installed_extension_by_name(
         .map_err(store_diag)?,
     ),
   };
-  let pext = PersistedExtension {
-    name: ext.name,
-    schema: ext.schema,
-    version: ext.version,
-    relocatable: ext.relocatable,
-    comment: ext.comment,
-    from_native_abi: ext.from_native_abi,
-  };
-  catalog_store::persist_extension_row(
-    &engine.catalog,
-    auth.tenant_id,
-    auth.db_id,
-    schema_id,
-    object_id,
-    &pext,
-    budget,
-  )
-  .await
-  .map_err(store_diag)?;
+  let obj = catalog_store::extension_object(auth.tenant_id, auth.db_id, schema_id, object_id, ext);
+  match existing {
+    Some((old_schema, _)) if old_schema != schema_id => {
+      engine
+        .catalog
+        .move_meta_object(MetaKind::Extension, old_schema, &obj, budget)
+        .await
+        .map_err(store_diag)?;
+    }
+    _ => {
+      engine
+        .catalog
+        .put_extension(&obj, budget)
+        .await
+        .map_err(store_diag)?;
+    }
+  }
   engine
     .plugin_host
-    .record_ext_meta(&pext.name, schema_id, object_id);
+    .record_ext_meta(auth.tenant_id, auth.db_id, &ext.name, schema_id, object_id);
+  engine
+    .plugin_host
+    .record_ext_record(auth.tenant_id, auth.db_id, ext);
+  Ok(())
+}
+
+/// Whether one database installed `name`, consulting the live catalog when
+/// the per-core cache has not observed the installation yet.
+///
+/// The check is always scoped to `(auth.tenant_id, auth.db_id)`; another
+/// database's installation must never satisfy a dependency of this one.
+async fn extension_installed_in_db(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<bool> {
+  if engine
+    .plugin_host
+    .is_ext_installed(auth.tenant_id, auth.db_id, name)
+  {
+    return Ok(true);
+  }
+  Ok(
+    pinned(|| {
+      catalog_store::live_extension_name_db_li(&engine.catalog, auth.tenant_id, auth.db_id, budget)
+    })
+    .await
+    .map_err(store_diag)?
+    .iter()
+    .any(|ext| ext.eq_ignore_ascii_case(name)),
+  )
+}
+
+/// Validates a built-in install before any catalog row is written.
+///
+/// The registry checks these conditions again while installing; checking first
+/// keeps a bad `VERSION` or a missing `requires` dependency from leaving a
+/// dangling `SYS_META_EXT` row.
+async fn validate_builtin_install(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  name: &str,
+  version: Option<&str>,
+  cascade: bool,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let manifest = engine.plugin_reg.borrow().builtin_manifest(name);
+  if let (Some(requested), Some(manifest)) = (version, manifest.as_ref())
+    && requested != manifest.default_version.as_str()
+  {
+    return Err(pg_error(
+      "22000",
+      format!("extension \"{name}\" has no installation script for version \"{requested}\""),
+    ));
+  }
+  if !cascade && let Some(manifest) = manifest.as_ref() {
+    for dep in &manifest.require_li {
+      if !extension_installed_in_db(engine, auth, dep, budget).await? {
+        return Err(pg_error(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!("required extension \"{dep}\" is not installed"),
+        ));
+      }
+    }
+  }
   Ok(())
 }
 
@@ -5588,30 +6768,105 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
     .map(|list| node_list_name(arena, list))
     .transpose()?;
   let version = expr_unquoted_text(arena, def.version, sql);
+  if let Some(schema_name) = &schema {
+    let _ = schema_id_for_name(engine, auth, schema_name)?;
+  }
 
   let has_builtin = engine.plugin_reg.borrow().has_builtin(&name);
   if has_builtin {
-    engine
-      .plugin_reg
-      .borrow_mut()
-      .install_builtin_with_host(
-        &name,
-        InstallExtOpt {
-          schema: schema.as_deref(),
-          version: version.as_deref(),
-          if_not_exists: def.if_not_exists,
-          cascade: def.cascade,
-        },
-        None,
+    let local_exists = engine
+      .plugin_host
+      .is_ext_installed(auth.tenant_id, auth.db_id, &name);
+    let live_exists = !local_exists
+      && pinned(|| {
+        catalog_store::live_extension_name_db_li(
+          &engine.catalog,
+          auth.tenant_id,
+          auth.db_id,
+          budget,
+        )
+      })
+      .await
+      .map_err(store_diag)?
+      .iter()
+      .any(|ext| ext.eq_ignore_ascii_case(&name));
+    if local_exists || live_exists {
+      if def.if_not_exists {
+        return Ok(());
+      }
+      return Err(pg_error(
+        "42710",
+        format!("extension \"{name}\" already exists"),
+      ));
+    }
+    // Reject an invalid version or a missing dependency before the catalog row
+    // exists, so a failing `CREATE EXTENSION` leaves `SYS_META_EXT` untouched.
+    validate_builtin_install(engine, auth, &name, version.as_deref(), def.cascade, budget).await?;
+    let (schema_name, version_name, relocatable, comment) = {
+      let reg = engine.plugin_reg.borrow();
+      let manifest = reg.builtin_manifest(&name);
+      (
+        schema
+          .clone()
+          .or_else(|| manifest.as_ref().and_then(|m| m.schema.clone()))
+          .unwrap_or_else(|| String::from("public")),
+        version
+          .clone()
+          .or_else(|| manifest.as_ref().map(|m| m.default_version.clone()))
+          .unwrap_or_default(),
+        manifest.as_ref().is_none_or(|m| m.relocatable),
+        manifest.map(|m| m.comment).unwrap_or_default(),
       )
-      .map_err(|err| *err)?;
-    persist_installed_extension_by_name(engine, auth, &name, budget).await?;
+    };
+    // Commit the catalog row before touching the shared registry, so a failed
+    // write never leaves an in-memory-only installation behind.
+    let pext = PersistedExtension {
+      name: name.clone(),
+      schema: schema_name,
+      version: version_name,
+      relocatable,
+      comment,
+      from_native_abi: false,
+    };
+    persist_extension_record(engine, auth, &pext, budget).await?;
+    if !engine.plugin_reg.borrow().is_installed(&name) {
+      engine
+        .plugin_reg
+        .borrow_mut()
+        .install_builtin_with_host(
+          &name,
+          InstallExtOpt {
+            schema: Some(pext.schema.as_str()),
+            version: Some(pext.version.as_str()),
+            if_not_exists: true,
+            cascade: def.cascade,
+          },
+          None,
+        )
+        .map_err(|err| *err)?;
+    }
     return Ok(());
   }
 
   #[cfg(feature = "pg_abi")]
   {
-    if engine.plugin_reg.borrow().is_installed(&name) {
+    let local_exists = engine
+      .plugin_host
+      .is_ext_installed(auth.tenant_id, auth.db_id, &name);
+    let live_exists = !local_exists
+      && pinned(|| {
+        catalog_store::live_extension_name_db_li(
+          &engine.catalog,
+          auth.tenant_id,
+          auth.db_id,
+          budget,
+        )
+      })
+      .await
+      .map_err(store_diag)?
+      .iter()
+      .any(|ext| ext.eq_ignore_ascii_case(&name));
+    if local_exists || live_exists {
       if def.if_not_exists {
         return Ok(());
       }
@@ -5627,8 +6882,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
       def.cascade,
     )?;
     for dep in &prepared.require_li {
-      let dep_installed = engine.plugin_reg.borrow().is_installed(dep);
-      if !dep_installed {
+      if !extension_installed_in_db(engine, auth, dep, budget).await? {
         if !def.cascade {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_OBJECT,
@@ -5649,39 +6903,56 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
         .await?;
       }
     }
-    let before_funcs: Vec<String> = engine
-      .plugin_reg
-      .borrow()
-      .all_func_li()
-      .into_iter()
-      .map(|f| f.name)
-      .collect();
-    run_extension_script_li(engine, auth, txn, catalog, bridge, &prepared.stmt_li).await?;
-    let type_name_li = register_script_type_li(engine, &prepared.stmt_li);
-    let mut new_funcs = Vec::new();
-    for f in engine.plugin_reg.borrow().all_func_li() {
-      if !before_funcs.contains(&f.name) && !new_funcs.contains(&f.name) {
-        new_funcs.push(f.name);
-      }
-    }
-    let ext = InstalledExtension {
-      oid: 0,
-      name: prepared.name,
-      schema: prepared.schema,
-      version: prepared.version,
+    let pext = PersistedExtension {
+      name: prepared.name.clone(),
+      schema: prepared.schema.clone(),
+      version: prepared.version.clone(),
       relocatable: prepared.relocatable,
-      comment: prepared.comment,
+      comment: prepared.comment.clone(),
       from_native_abi: true,
-      func_name_li: new_funcs,
-      func_sig_li: Vec::new(),
-      type_name_li,
-      op_def_li: Vec::new(),
-      guc_name_li: Vec::new(),
-      index_am_li: Vec::new(),
-      require_li: Vec::new(),
     };
-    let _ = engine.plugin_reg.borrow_mut().record_installed(ext);
-    persist_installed_extension_by_name(engine, auth, &name, budget).await?;
+    // Run the install script first: if it fails no `SYS_META_EXT` row exists,
+    // so the extension never appears installed without its objects.
+    let needs_script = !engine.plugin_reg.borrow().is_installed(&name);
+    let before_func_li = needs_script.then(|| {
+      engine
+        .plugin_reg
+        .borrow()
+        .all_func_li()
+        .into_iter()
+        .map(|f| f.name)
+        .collect::<Vec<String>>()
+    });
+    if needs_script {
+      run_extension_script_li(engine, auth, txn, catalog, bridge, &prepared.stmt_li).await?;
+    }
+    persist_extension_record(engine, auth, &pext, budget).await?;
+    if let Some(before_func_li) = before_func_li {
+      let type_name_li = register_script_type_li(engine, &prepared.stmt_li);
+      let mut new_func_li = Vec::new();
+      for f in engine.plugin_reg.borrow().all_func_li() {
+        if !before_func_li.contains(&f.name) && !new_func_li.contains(&f.name) {
+          new_func_li.push(f.name);
+        }
+      }
+      let ext = InstalledExtension {
+        oid: 0,
+        name: prepared.name,
+        schema: prepared.schema,
+        version: prepared.version,
+        relocatable: prepared.relocatable,
+        comment: prepared.comment,
+        from_native_abi: true,
+        func_name_li: new_func_li,
+        func_sig_li: Vec::new(),
+        type_name_li,
+        op_def_li: Vec::new(),
+        guc_name_li: Vec::new(),
+        index_am_li: Vec::new(),
+        require_li: Vec::new(),
+      };
+      let _ = engine.plugin_reg.borrow_mut().record_installed(ext);
+    }
     Ok(())
   }
   #[cfg(not(feature = "pg_abi"))]
@@ -5744,48 +7015,96 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
     cascade,
     budget,
   } = req;
+  if engine
+    .plugin_host
+    .is_ext_installed(auth.tenant_id, auth.db_id, name)
+  {
+    return Ok(());
+  }
   let has_builtin = engine.plugin_reg.borrow().has_builtin(name);
   if has_builtin {
-    engine
-      .plugin_reg
-      .borrow_mut()
-      .install_builtin_with_host(
-        name,
-        InstallExtOpt {
-          schema,
-          version: None,
-          if_not_exists: true,
-          cascade,
-        },
-        None,
+    let (schema_name, version_name, relocatable, comment) = {
+      let reg = engine.plugin_reg.borrow();
+      let manifest = reg.builtin_manifest(name);
+      (
+        schema
+          .map(str::to_owned)
+          .or_else(|| manifest.as_ref().and_then(|m| m.schema.clone()))
+          .unwrap_or_else(|| String::from("public")),
+        manifest
+          .as_ref()
+          .map(|m| m.default_version.clone())
+          .unwrap_or_default(),
+        manifest.as_ref().is_none_or(|m| m.relocatable),
+        manifest.map(|m| m.comment).unwrap_or_default(),
       )
-      .map_err(|err| *err)?;
-    persist_installed_extension_by_name(engine, auth, name, budget).await?;
+    };
+    validate_builtin_install(engine, auth, name, None, cascade, budget).await?;
+    let pext = PersistedExtension {
+      name: name.to_owned(),
+      schema: schema_name,
+      version: version_name,
+      relocatable,
+      comment,
+      from_native_abi: false,
+    };
+    persist_extension_record(engine, auth, &pext, budget).await?;
+    if !engine.plugin_reg.borrow().is_installed(name) {
+      engine
+        .plugin_reg
+        .borrow_mut()
+        .install_builtin_with_host(
+          name,
+          InstallExtOpt {
+            schema: Some(pext.schema.as_str()),
+            version: Some(pext.version.as_str()),
+            if_not_exists: true,
+            cascade,
+          },
+          None,
+        )
+        .map_err(|err| *err)?;
+    }
     return Ok(());
   }
   let prepared = engine
     .plugin_host
     .prepare_control_install(name, schema, None, cascade)?;
-  run_extension_script_li(engine, auth, txn, catalog, bridge, &prepared.stmt_li).await?;
-  let type_name_li = register_script_type_li(engine, &prepared.stmt_li);
-  let ext = InstalledExtension {
-    oid: 0,
-    name: prepared.name,
-    schema: prepared.schema,
-    version: prepared.version,
+  let pext = PersistedExtension {
+    name: prepared.name.clone(),
+    schema: prepared.schema.clone(),
+    version: prepared.version.clone(),
     relocatable: prepared.relocatable,
-    comment: prepared.comment,
+    comment: prepared.comment.clone(),
     from_native_abi: true,
-    func_name_li: Vec::new(),
-    func_sig_li: Vec::new(),
-    type_name_li,
-    op_def_li: Vec::new(),
-    guc_name_li: Vec::new(),
-    index_am_li: Vec::new(),
-    require_li: Vec::new(),
   };
-  let _ = engine.plugin_reg.borrow_mut().record_installed(ext);
-  persist_installed_extension_by_name(engine, auth, name, budget).await?;
+  // Run the install script before writing the catalog row so a failing native
+  // extension never shows up as installed in `SYS_META_EXT`.
+  let needs_script = !engine.plugin_reg.borrow().is_installed(name);
+  if needs_script {
+    run_extension_script_li(engine, auth, txn, catalog, bridge, &prepared.stmt_li).await?;
+  }
+  persist_extension_record(engine, auth, &pext, budget).await?;
+  if needs_script {
+    let type_name_li = register_script_type_li(engine, &prepared.stmt_li);
+    let ext = InstalledExtension {
+      oid: 0,
+      name: prepared.name,
+      schema: prepared.schema,
+      version: prepared.version,
+      relocatable: prepared.relocatable,
+      comment: prepared.comment,
+      from_native_abi: true,
+      func_name_li: Vec::new(),
+      func_sig_li: Vec::new(),
+      type_name_li,
+      op_def_li: Vec::new(),
+      guc_name_li: Vec::new(),
+      index_am_li: Vec::new(),
+      require_li: Vec::new(),
+    };
+    let _ = engine.plugin_reg.borrow_mut().record_installed(ext);
+  }
   Ok(())
 }
 
@@ -5832,6 +7151,53 @@ struct ExtAlterArgs<'a> {
   budget: TimeoutBudget,
 }
 
+/// Resolves the installation record owned by this database.
+///
+/// `SYS_META_EXT` is shared by every node, so a database that never created the
+/// extension locally still observes it through a live catalog scan. The found
+/// row is cached in `plugin_host` so the later persist step moves the existing
+/// object instead of allocating a second one.
+async fn db_extension_record(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<Option<PersistedExtension>> {
+  if let Some(record) = engine
+    .plugin_host
+    .ext_record_of(auth.tenant_id, auth.db_id, name)
+  {
+    return Ok(Some(record));
+  }
+  let live_li =
+    catalog_store::live_extension_record_db_li(&engine.catalog, auth.tenant_id, auth.db_id, budget)
+      .await
+      .map_err(store_diag)?;
+  for (schema_id, object_id, record) in live_li {
+    if record.name.eq_ignore_ascii_case(name) {
+      engine.plugin_host.record_ext_meta(
+        auth.tenant_id,
+        auth.db_id,
+        &record.name,
+        schema_id,
+        object_id,
+      );
+      engine
+        .plugin_host
+        .record_ext_record(auth.tenant_id, auth.db_id, &record);
+      return Ok(Some(record));
+    }
+  }
+  Ok(None)
+}
+
+fn extension_missing(name: &str) -> PgDiag {
+  PgDiag::new(
+    SQLSTATE_UNDEFINED_OBJECT,
+    format!("extension \"{name}\" does not exist"),
+  )
+}
+
 async fn exec_alter_extension(args: ExtAlterArgs<'_>) -> PgResult<()> {
   let ExtAlterArgs {
     engine,
@@ -5848,26 +7214,40 @@ async fn exec_alter_extension(args: ExtAlterArgs<'_>) -> PgResult<()> {
   match &def.action {
     AlterExtensionAction::SetSchema(schema_list) => {
       let new_schema = node_list_name(arena, *schema_list)?;
-      engine
-        .plugin_reg
-        .borrow_mut()
-        .rename_extension_schema(&name, &new_schema)
-        .map_err(|err| *err)?;
-      persist_installed_extension_by_name(engine, auth, &name, budget).await?;
+      // Validate the target schema before mutating either storage or memory.
+      let _ = schema_id_for_name(engine, auth, &new_schema)?;
+      let existing = db_extension_record(engine, auth, &name, budget)
+        .await?
+        .ok_or_else(|| extension_missing(&name))?;
+      let pext = PersistedExtension {
+        name: existing.name,
+        schema: new_schema.clone(),
+        version: existing.version,
+        relocatable: existing.relocatable,
+        comment: existing.comment,
+        from_native_abi: existing.from_native_abi,
+      };
+      persist_extension_record(engine, auth, &pext, budget).await?;
+      // The registry entry is shared by every database, so only relocate it
+      // when this database is the last reference; each database still renders
+      // its own schema from the per-database record.
+      if !engine
+        .plugin_host
+        .other_db_ext_reference(auth.tenant_id, auth.db_id, &name)
+        && engine.plugin_reg.borrow().is_installed(&name)
+      {
+        engine
+          .plugin_reg
+          .borrow_mut()
+          .rename_extension_schema(&name, &new_schema)
+          .map_err(|err| *err)?;
+      }
     }
     AlterExtensionAction::Update(ver_expr) => {
       let target_ver = expr_unquoted_text(arena, *ver_expr, sql);
-      let existing = engine
-        .plugin_reg
-        .borrow()
-        .installed(&name)
-        .cloned()
-        .ok_or_else(|| {
-          PgDiag::new(
-            SQLSTATE_UNDEFINED_OBJECT,
-            format!("extension \"{name}\" does not exist"),
-          )
-        })?;
+      let existing = db_extension_record(engine, auth, &name, budget)
+        .await?
+        .ok_or_else(|| extension_missing(&name))?;
       #[cfg(feature = "pg_abi")]
       if existing.from_native_abi {
         let (dest, stmt_li) = engine.plugin_host.prepare_control_update(
@@ -5877,23 +7257,51 @@ async fn exec_alter_extension(args: ExtAlterArgs<'_>) -> PgResult<()> {
           &existing.schema,
         )?;
         run_extension_script_li(engine, auth, txn, catalog, bridge, &stmt_li).await?;
-        engine
-          .plugin_reg
-          .borrow_mut()
-          .update_extension_version(&name, &dest)
-          .map_err(|err| *err)?;
-        persist_installed_extension_by_name(engine, auth, &name, budget).await?;
+        let pext = PersistedExtension {
+          name: existing.name.clone(),
+          schema: existing.schema.clone(),
+          version: dest.clone(),
+          relocatable: existing.relocatable,
+          comment: existing.comment.clone(),
+          from_native_abi: existing.from_native_abi,
+        };
+        persist_extension_record(engine, auth, &pext, budget).await?;
+        if !engine
+          .plugin_host
+          .other_db_ext_reference(auth.tenant_id, auth.db_id, &name)
+          && engine.plugin_reg.borrow().is_installed(&name)
+        {
+          engine
+            .plugin_reg
+            .borrow_mut()
+            .update_extension_version(&name, &dest)
+            .map_err(|err| *err)?;
+        }
         return Ok(());
       }
       #[cfg(not(feature = "pg_abi"))]
-      let _ = (&existing, auth, txn, catalog, bridge, budget);
+      let _ = (txn, catalog, bridge);
       if let Some(dest) = target_ver {
-        engine
-          .plugin_reg
-          .borrow_mut()
-          .update_extension_version(&name, &dest)
-          .map_err(|err| *err)?;
-        persist_installed_extension_by_name(engine, auth, &name, budget).await?;
+        let pext = PersistedExtension {
+          name: existing.name.clone(),
+          schema: existing.schema.clone(),
+          version: dest.clone(),
+          relocatable: existing.relocatable,
+          comment: existing.comment.clone(),
+          from_native_abi: existing.from_native_abi,
+        };
+        persist_extension_record(engine, auth, &pext, budget).await?;
+        if !engine
+          .plugin_host
+          .other_db_ext_reference(auth.tenant_id, auth.db_id, &name)
+          && engine.plugin_reg.borrow().is_installed(&name)
+        {
+          engine
+            .plugin_reg
+            .borrow_mut()
+            .update_extension_version(&name, &dest)
+            .map_err(|err| *err)?;
+        }
       }
     }
     AlterExtensionAction::Generic => {}

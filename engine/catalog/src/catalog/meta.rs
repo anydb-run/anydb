@@ -145,6 +145,68 @@ impl<B: KvClient> Catalog<B> {
       .map(|_| ())
   }
 
+  /// Moves one object-level metadata row from `old_schema_id` to
+  /// `meta.schema_id` in a single atomic transaction.
+  ///
+  /// The owning database row and the destination schema row are locked in the
+  /// same transaction, so a concurrent `delete_database`/`delete_schema`
+  /// conflicts instead of leaving an orphan or losing the move.
+  pub async fn move_meta_object(
+    &self,
+    kind: MetaKind,
+    old_schema_id: SchemaId,
+    meta: &MetaObject,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if old_schema_id == meta.schema_id {
+      return self.put_meta_object(kind, meta, budget).await;
+    }
+    let start_ts = self.backend.tso().await?;
+    let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
+    if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
+      return Err(Error::DatabaseNotFound {
+        tenant_id: meta.tenant_id,
+        db_id: meta.db_id,
+      });
+    }
+    let dst_schema_key = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    if self
+      .get_at(&dst_schema_key, start_ts, budget)
+      .await?
+      .is_none()
+    {
+      return Err(Error::SchemaNotFound {
+        tenant_id: meta.tenant_id,
+        db_id: meta.db_id,
+        schema_id: meta.schema_id,
+      });
+    }
+    let old_key = meta_object_key(
+      kind.table_id(),
+      meta.tenant_id.get(),
+      meta.db_id.get(),
+      old_schema_id.get(),
+      meta.object_id,
+    );
+    let new_key = meta_object_key(
+      kind.table_id(),
+      meta.tenant_id.get(),
+      meta.db_id.get(),
+      meta.schema_id.get(),
+      meta.object_id,
+    );
+    let mutation_li = vec![
+      MutationEntry::lock(&db_row_key),
+      MutationEntry::lock(&dst_schema_key),
+      MutationEntry::delete(&old_key),
+      MutationEntry::put(&new_key, &meta.encode()?),
+    ];
+    self
+      .mutate_at(start_ts, mutation_li, &new_key, budget)
+      .await
+      .map(|_| ())
+  }
+
   /// Loads one object-level metadata row.
   pub async fn get_meta_object(
     &self,
@@ -204,8 +266,18 @@ impl<B: KvClient> Catalog<B> {
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut object_li = Vec::with_capacity(pair_li.len());
-    for (_, raw) in pair_li {
-      object_li.push(MetaObject::decode(&raw)?);
+    for (key, raw) in pair_li {
+      let Some((key_tenant, key_db, ..)) = parse_meta_object_key(kind.table_id(), &key) else {
+        return Err(Error::CorruptKey);
+      };
+      if key_tenant != tenant_id.get() || key_db != db_id.get() {
+        return Err(Error::CorruptKey);
+      }
+      let meta = MetaObject::decode(&raw)?;
+      if meta.tenant_id != tenant_id || meta.db_id != db_id {
+        return Err(Error::CorruptValue);
+      }
+      object_li.push(meta);
     }
     Ok(object_li)
   }

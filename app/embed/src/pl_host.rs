@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, rc::Rc};
 use anydb_base::{ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SqlType, TableId, TenantId};
 use anydb_catalog::{ConstraintKind, TableMeta};
 use anydb_exec::{
-  DataRow, EvalEnv, EvalScratch, SlotValue, cmp_datum, dialect_policy, eval_expr,
+  DataRow, Error, EvalEnv, EvalScratch, SlotValue, cmp_datum, dialect_policy, eval_expr,
   eval_expr_with_env, predicate_holds,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId};
@@ -448,10 +448,7 @@ impl PlSessionHost {
           for row in row_li {
             let mut key_li = Vec::with_capacity(group_expr_li.len());
             for &gexpr in group_expr_li {
-              key_li.push(
-                eval_expr(plan, gexpr, &row, slot)
-                  .map_err(|err| PlError::raise("22000", err.to_string()))?,
-              );
+              key_li.push(eval_expr(plan, gexpr, &row, slot).map_err(pl_host_error)?);
             }
             if let Some(bucket) = bucket_li
               .iter_mut()
@@ -565,10 +562,7 @@ impl PlSessionHost {
           if !ret_li.is_empty() {
             let mut row = Vec::with_capacity(ret_li.len());
             for &expr_id in &ret_li {
-              row.push(
-                eval_expr(plan, expr_id, &full_row, slot)
-                  .map_err(|err| PlError::raise("22000", err.to_string()))?,
-              );
+              row.push(eval_expr(plan, expr_id, &full_row, slot).map_err(pl_host_error)?);
             }
             out_row_li.push(row);
           }
@@ -653,10 +647,7 @@ impl PlSessionHost {
           if !ret_li.is_empty() {
             let mut row = Vec::with_capacity(ret_li.len());
             for &expr_id in &ret_li {
-              row.push(
-                eval_expr(plan, expr_id, &next_row, slot)
-                  .map_err(|err| PlError::raise("22000", err.to_string()))?,
-              );
+              row.push(eval_expr(plan, expr_id, &next_row, slot).map_err(pl_host_error)?);
             }
             out_row_li.push(row);
           }
@@ -710,10 +701,7 @@ impl PlSessionHost {
           if !ret_li.is_empty() {
             let mut row = Vec::with_capacity(ret_li.len());
             for &expr_id in &ret_li {
-              row.push(
-                eval_expr(plan, expr_id, &old_row, slot)
-                  .map_err(|err| PlError::raise("22000", err.to_string()))?,
-              );
+              row.push(eval_expr(plan, expr_id, &old_row, slot).map_err(pl_host_error)?);
             }
             out_row_li.push(row);
           }
@@ -771,24 +759,19 @@ impl PlSessionHost {
     }
     let col_li: Vec<Vec<OwnedDatum>> = match func.func {
       TableFunc::GenerateSeries => {
-        vec![generate_series(&eval_arg_li).map_err(|err| PlError::raise("22000", err.to_string()))?]
+        vec![generate_series(&eval_arg_li).map_err(pl_host_error)?]
       }
       TableFunc::Unnest | TableFunc::RowsFrom => eval_arg_li.iter().map(datum_element_li).collect(),
       TableFunc::JsonbEach | TableFunc::JsonbEachText => {
-        jsonb_each_col_li(func.func, eval_arg_li.first().cloned())
-          .map_err(|err| PlError::raise("22000", err.to_string()))?
+        jsonb_each_col_li(func.func, eval_arg_li.first().cloned()).map_err(pl_host_error)?
       }
       TableFunc::JsonbArrayElements | TableFunc::JsonbArrayElementsText => {
         vec![
-          jsonb_array_element_li(func.func, eval_arg_li.first().cloned())
-            .map_err(|err| PlError::raise("22000", err.to_string()))?,
+          jsonb_array_element_li(func.func, eval_arg_li.first().cloned()).map_err(pl_host_error)?,
         ]
       }
       TableFunc::JsonbObjectKeys => {
-        vec![
-          jsonb_object_key_li(eval_arg_li.first().cloned())
-            .map_err(|err| PlError::raise("22000", err.to_string()))?,
-        ]
+        vec![jsonb_object_key_li(eval_arg_li.first().cloned()).map_err(pl_host_error)?]
       }
       TableFunc::ExtSrf => unreachable!(),
     };
@@ -821,8 +804,7 @@ impl PlSessionHost {
     slot: &SlotValue,
   ) -> PlResult<bool> {
     if !expr_has_ext_func(plan, expr) {
-      return predicate_holds(plan, expr, row, slot)
-        .map_err(|err| PlError::raise("22000", err.to_string()));
+      return predicate_holds(plan, expr, row, slot).map_err(pl_host_error);
     }
     let val = self.eval_expr_in_host(plan, expr, row, slot)?;
     Ok(matches!(val, OwnedDatum::Bool(true)))
@@ -844,11 +826,9 @@ impl PlSessionHost {
           now_micros: Some(anydb_base::now_us()),
           effect: host.effect(),
         };
-        return eval_expr_with_env(plan, expr, row, slot, &mut scratch, env)
-          .map_err(|err| PlError::raise("22000", err.to_string()));
+        return eval_expr_with_env(plan, expr, row, slot, &mut scratch, env).map_err(pl_host_error);
       }
-      return eval_expr(plan, expr, row, slot)
-        .map_err(|err| PlError::raise("22000", err.to_string()));
+      return eval_expr(plan, expr, row, slot).map_err(pl_host_error);
     }
     let Some(node) = plan.expr.node(expr).cloned() else {
       return Ok(OwnedDatum::Null);
@@ -972,7 +952,7 @@ impl PlSessionHost {
           }
         })
       }
-      _ => eval_expr(plan, expr, row, slot).map_err(|err| PlError::raise("22000", err.to_string())),
+      _ => eval_expr(plan, expr, row, slot).map_err(pl_host_error),
     }
   }
 
@@ -986,9 +966,7 @@ impl PlSessionHost {
           format!("function \"{fname}\" requires session context"),
         )
       })?;
-      return host
-        .eval_builtin(fname, arg_li)
-        .map_err(|err| PlError::raise("22000", err.to_string()));
+      return host.eval_builtin(fname, arg_li).map_err(pl_host_error);
     }
     if let Some(routine) = self
       .catalog
@@ -1117,6 +1095,17 @@ impl PlSessionHost {
   }
 }
 
+/// Maps one executor failure into a PL failure.
+///
+/// A synchronous `nextval` that has no reserved value must stay distinct from
+/// a generic runtime error so the async caller can reserve one and retry.
+fn pl_host_error(err: anydb_exec::Error) -> PlError {
+  match err {
+    Error::SequenceRefill => PlError::SequenceRefill,
+    other => PlError::raise("22000", other.to_string()),
+  }
+}
+
 fn expr_has_ext_func(plan: &PlanRef<'_>, root: ExprId) -> bool {
   let mut stack = vec![root];
   while let Some(id) = stack.pop() {
@@ -1196,7 +1185,7 @@ fn eval_synth_plan(
     param_li: param_val_li,
     ..SlotValue::default()
   };
-  eval_expr(&synth_ref, root, &[], &slot).map_err(|err| PlError::raise("22000", err.to_string()))
+  eval_expr(&synth_ref, root, &[], &slot).map_err(pl_host_error)
 }
 
 impl PlSqlHost for PlSessionHost {
@@ -1442,8 +1431,7 @@ fn agg_having_holds(
     return Ok(true);
   };
   let row_slot = slot_with_agg(slot, group_cnt, ref_li, row);
-  predicate_holds(plan, pred, row, &row_slot)
-    .map_err(|err| PlError::raise("22000", err.to_string()))
+  predicate_holds(plan, pred, row, &row_slot).map_err(pl_host_error)
 }
 
 fn group_key_eq(left: &[OwnedDatum], right: &[OwnedDatum]) -> bool {

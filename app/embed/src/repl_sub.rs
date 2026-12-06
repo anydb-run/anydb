@@ -360,13 +360,22 @@ impl EmbedInboundSink {
   }
 
   fn leaf_table_li(&self, parent_name: &str) -> ReplResult<Vec<(TableMeta, TableStore)>> {
-    let mut stack = self.tier2.partition_child_li(parent_name);
+    let mut stack = self
+      .tier2
+      .partition_child_li(self.tenant_id, self.db_id, parent_name);
     let mut meta_li = Vec::new();
     {
       let dir = self.dir.borrow();
       while let Some(route) = stack.pop() {
-        if self.tier2.is_partitioned(&route.child_name) {
-          stack.extend(self.tier2.partition_child_li(&route.child_name));
+        if self
+          .tier2
+          .is_partitioned(self.tenant_id, self.db_id, &route.child_name)
+        {
+          stack.extend(self.tier2.partition_child_li(
+            self.tenant_id,
+            self.db_id,
+            &route.child_name,
+          ));
           continue;
         }
         if let Some(embed) = dir.table(self.tenant_id, self.db_id, &route.child_name) {
@@ -423,10 +432,13 @@ impl EmbedInboundSink {
   ) -> ReplResult<WriteTarget> {
     let mut cur_meta = parent.clone();
     let mut cur_row = val_li.to_vec();
-    while self.tier2.is_partitioned(cur_meta.name.as_str()) {
+    while self
+      .tier2
+      .is_partitioned(self.tenant_id, self.db_id, cur_meta.name.as_str())
+    {
       let key_col_li = self
         .tier2
-        .partition_key_col_li(cur_meta.name.as_str())
+        .partition_key_col_li(self.tenant_id, self.db_id, cur_meta.name.as_str())
         .unwrap_or_default();
       let mut key_row: Vec<PartValue> = Vec::with_capacity(key_col_li.len());
       for cid in &key_col_li {
@@ -444,7 +456,12 @@ impl EmbedInboundSink {
       }
       let route = self
         .tier2
-        .route_partition_row(cur_meta.name.as_str(), &[key_row])
+        .route_partition_row(
+          self.tenant_id,
+          self.db_id,
+          cur_meta.name.as_str(),
+          &[key_row],
+        )
         .ok_or_else(|| {
           ReplError::Hook(format!(
             "missing partition scheme for \"{}\"",
@@ -766,7 +783,9 @@ impl InboundSink for EmbedInboundSink {
       Some(old_row) => Some(self.extract_handle_from_row(relation, old_row, &meta)?),
       None => None,
     };
-    let partitioned = self.tier2.is_partitioned(meta.name.as_str());
+    let partitioned = self
+      .tier2
+      .is_partitioned(self.tenant_id, self.db_id, meta.name.as_str());
     let leaf_li = if partitioned {
       self.leaf_table_li(meta.name.as_str())?
     } else {
@@ -828,7 +847,10 @@ impl InboundSink for EmbedInboundSink {
 
   async fn delete(&mut self, relation: &InboundRelation, key: &InboundRow) -> ReplResult<()> {
     let (meta, store) = self.target_table(relation)?;
-    if self.tier2.is_partitioned(meta.name.as_str()) {
+    if self
+      .tier2
+      .is_partitioned(self.tenant_id, self.db_id, meta.name.as_str())
+    {
       let leaf_li = self.leaf_table_li(meta.name.as_str())?;
       return self
         .delete_from_leaf_li(relation, key, meta.table_id.get(), &leaf_li)
@@ -855,7 +877,10 @@ impl InboundSink for EmbedInboundSink {
         continue;
       };
       let parent_table_id = meta.table_id.get();
-      let target_li = if self.tier2.is_partitioned(meta.name.as_str()) {
+      let target_li = if self
+        .tier2
+        .is_partitioned(self.tenant_id, self.db_id, meta.name.as_str())
+      {
         self.leaf_table_li(meta.name.as_str())?
       } else {
         vec![(meta, store)]
@@ -895,7 +920,10 @@ impl InboundSink for EmbedInboundSink {
     key: &InboundRow,
   ) -> ReplResult<Option<InboundRow>> {
     let (meta, store) = self.target_table(relation)?;
-    if self.tier2.is_partitioned(meta.name.as_str()) {
+    if self
+      .tier2
+      .is_partitioned(self.tenant_id, self.db_id, meta.name.as_str())
+    {
       let leaf_li = self.leaf_table_li(meta.name.as_str())?;
       let handle_li: Vec<Handle> = leaf_li
         .iter()

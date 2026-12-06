@@ -1,3 +1,5 @@
+use core::ops::RangeInclusive;
+
 /// Auto-increment cache selected by the executor.
 pub enum AutoIdCache {
   /// In-memory store used by tests and embedded sessions.
@@ -12,6 +14,92 @@ impl AutoIdCache {
     let value = match self {
       Self::Mem(cache) => cache.alloc_one(key, kind, now_ms).await,
       Self::TiKv(cache) => cache.alloc_one(key, kind, now_ms).await,
+    };
+    value.map_err(Error::AutoId)
+  }
+
+  /// Allocates one value under an explicit statement budget.
+  pub async fn alloc_one_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    let value = match self {
+      Self::Mem(cache) => cache.alloc_one_budget(key, kind, now_ms, budget).await,
+      Self::TiKv(cache) => cache.alloc_one_budget(key, kind, now_ms, budget).await,
+    };
+    value.map_err(Error::AutoId)
+  }
+
+  /// Allocates a contiguous identifier range under an explicit statement budget.
+  pub async fn alloc_batch_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    count: u64,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<RangeInclusive<i64>> {
+    let value = match self {
+      Self::Mem(cache) => {
+        cache
+          .alloc_batch_budget(key, kind, count, now_ms, budget)
+          .await
+      }
+      Self::TiKv(cache) => {
+        cache
+          .alloc_batch_budget(key, kind, count, now_ms, budget)
+          .await
+      }
+    };
+    value.map_err(Error::AutoId)
+  }
+
+  /// Rewrites the durable watermark exactly, including a downward reset.
+  pub async fn force_rebase_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    next_val: i64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    let value = match self {
+      Self::Mem(cache) => cache.force_rebase_budget(key, kind, next_val, budget).await,
+      Self::TiKv(cache) => cache.force_rebase_budget(key, kind, next_val, budget).await,
+    };
+    value.map_err(Error::AutoId)
+  }
+
+  /// Drops one resident allocation window without touching the durable watermark.
+  pub fn invalidate(&self, key: AutoIdKey) -> bool {
+    match self {
+      Self::Mem(cache) => cache.invalidate(key),
+      Self::TiKv(cache) => cache.invalidate(key),
+    }
+  }
+
+  /// Advances the watermark under an explicit statement budget.
+  pub async fn rebase_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    min_next: i64,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    let value = match self {
+      Self::Mem(cache) => {
+        cache
+          .rebase_budget(key, kind, min_next, now_ms, budget)
+          .await
+      }
+      Self::TiKv(cache) => {
+        cache
+          .rebase_budget(key, kind, min_next, now_ms, budget)
+          .await
+      }
     };
     value.map_err(Error::AutoId)
   }

@@ -11,9 +11,9 @@ use anydb_trigger::TriggerMeta;
 
 use super::{
   tier2_codec::{
-    decode_fk, decode_part_snapshot, decode_policy_meta, decode_rls_policy, decode_trigger_meta,
-    encode_fk, encode_part_snapshot, encode_policy_meta, encode_rls_policy, encode_trigger_meta,
-    ts_config_from_tag, ts_config_tag,
+    decode_fk, decode_hnsw_snapshot, decode_part_snapshot, decode_policy_meta, decode_rls_policy,
+    decode_trigger_meta, encode_fk, encode_hnsw_snapshot, encode_part_snapshot, encode_policy_meta,
+    encode_rls_policy, encode_trigger_meta, ts_config_from_tag, ts_config_tag,
   },
   wire::{
     PAYLOAD_VER, Reader, corrupt, expect_ver, put_bool, put_i64, put_len, put_opt_u32, put_opt_u64,
@@ -24,7 +24,7 @@ use crate::{
   engine::{PublicationEntry, SequenceEntry, SubscriptionEntry, ViewEntry},
   error::Result,
   plugin_host::{PersistedCFunc, PersistedExtension},
-  tier2::{GinEntrySnapshot, PartEntrySnapshot},
+  tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot},
 };
 
 /// Magic header identifying embedded table extension bytes inside `PgTableExt.reloption_raw`.
@@ -41,6 +41,7 @@ pub(crate) struct DecodedTableExt {
   pub fk_li: Vec<ForeignKey>,
   pub part_entry: Option<PartEntrySnapshot>,
   pub gin_li: Vec<GinEntrySnapshot>,
+  pub hnsw_li: Vec<HnswEntrySnapshot>,
 }
 
 /// Decoded policy payload carrying both planner metadata and runtime enforcement.
@@ -60,6 +61,12 @@ pub(crate) enum DecodedExtPayload {
   Extension(PersistedExtension),
   CFunc(PersistedCFunc),
   Routine(String),
+}
+
+/// Decodes one PostgreSQL type OID, rejecting values with no `SqlType` mapping.
+fn decode_sql_type(raw: u32) -> Result<SqlType> {
+  OidMap::from_oid(Oid::new(raw))
+    .ok_or_else(|| corrupt("unknown sql type oid in catalog object payload"))
 }
 
 pub(crate) fn encode_schema_payload(owner_role_id: RoleId) -> Vec<u8> {
@@ -87,8 +94,14 @@ pub(crate) fn encode_table_ext(
   fk_li: &[ForeignKey],
   part_entry: Option<&PartEntrySnapshot>,
   gin_li: &[GinEntrySnapshot],
+  hnsw_li: &[HnswEntrySnapshot],
 ) -> TableExtList {
-  if identity_col.is_none() && fk_li.is_empty() && part_entry.is_none() && gin_li.is_empty() {
+  if identity_col.is_none()
+    && fk_li.is_empty()
+    && part_entry.is_none()
+    && gin_li.is_empty()
+    && hnsw_li.is_empty()
+  {
     return TableExtList::default();
   }
   let mut w = Vec::with_capacity(64);
@@ -112,6 +125,10 @@ pub(crate) fn encode_table_ext(
     put_u32(&mut w, gin.col_id.get());
     w.push(ts_config_tag(gin.tokenizer));
     put_str(&mut w, &gin.index_name);
+  }
+  put_len(&mut w, hnsw_li.len());
+  for hnsw in hnsw_li {
+    encode_hnsw_snapshot(&mut w, hnsw);
   }
   TableExtList::new(vec![TableExt::Pg(PgTableExt {
     reloption_raw: w,
@@ -155,12 +172,18 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
       index_name,
     });
   }
+  let hnsw_cnt = r.bounded_len(17)?;
+  let mut hnsw_li = Vec::with_capacity(hnsw_cnt);
+  for _ in 0..hnsw_cnt {
+    hnsw_li.push(decode_hnsw_snapshot(&mut r, meta.table_id.get())?);
+  }
   r.finish()?;
   Ok(DecodedTableExt {
     identity_col,
     fk_li,
     part_entry,
     gin_li,
+    hnsw_li,
   })
 }
 
@@ -186,7 +209,7 @@ pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
   let mut col_li = Vec::with_capacity(col_cnt);
   for _ in 0..col_cnt {
     let cname = r.hip()?;
-    let sql_type = OidMap::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown);
+    let sql_type = decode_sql_type(r.u32()?)?;
     let nullable = r.bool()?;
     col_li.push(ViewColumn {
       name: cname,
@@ -470,9 +493,9 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
       let arg_cnt = r.bounded_len(4)?;
       let mut arg_ty_li = Vec::with_capacity(arg_cnt);
       for _ in 0..arg_cnt {
-        arg_ty_li.push(OidMap::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown));
+        arg_ty_li.push(decode_sql_type(r.u32()?)?);
       }
-      let ret_ty = OidMap::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown);
+      let ret_ty = decode_sql_type(r.u32()?)?;
       let returns_set = r.bool()?;
       let strict = r.bool()?;
       let volatility = r.u8()?;

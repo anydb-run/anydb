@@ -90,6 +90,71 @@ fn fn_custom_scale_add(
   Ok(OwnedDatum::Int8((a + b) * scale))
 }
 
+#[derive(Clone, Default)]
+struct DepBasePlugin;
+
+impl PgPlugin for DepBasePlugin {
+  fn manifest(&self) -> PluginManifest {
+    PluginManifest::simple("dep_base", "1.0", "Dependency target for install checks")
+  }
+}
+
+#[derive(Clone, Default)]
+struct DepUserPlugin;
+
+impl PgPlugin for DepUserPlugin {
+  fn manifest(&self) -> PluginManifest {
+    let mut manifest = PluginManifest::simple("dep_user", "1.0", "Depends on dep_base");
+    manifest.require_li = vec![String::from("dep_base")];
+    manifest
+  }
+}
+
+#[test]
+fn builtin_dependency_check_is_database_scoped() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut instance = AnyDbInstance::builder(AnyDbConfig::default())
+      .with_plugin_factory(|| DepBasePlugin)
+      .with_plugin_factory(|| DepUserPlugin)
+      .build()
+      .await?;
+    let mut db1 = instance.session()?;
+    sql(db1.execute("CREATE DATABASE dep_other").await)?;
+
+    // Installing the dependency in the default database makes it globally
+    // known to the registry, but must not satisfy another database's check.
+    sql(db1.execute("CREATE EXTENSION dep_base").await)?;
+    sql(db1.execute("CREATE EXTENSION dep_user").await)?;
+
+    let mut db2 = sql(instance.session_as("anydb", "dep_other", "anydb").await)?;
+    let diag = db2
+      .execute("CREATE EXTENSION dep_user")
+      .await
+      .err()
+      .ok_or("dependent extension installed without its local dependency")?;
+    assert_eq!(diag.sqlstate, "42704");
+    sql(
+      db2
+        .execute("SELECT count(*) FROM pg_extension WHERE extname = 'dep_user'")
+        .await,
+    )?;
+
+    // Once the dependency is installed in this database, the dependent
+    // extension installs normally.
+    sql(db2.execute("CREATE EXTENSION dep_base").await)?;
+    sql(db2.execute("CREATE EXTENSION dep_user").await)?;
+    let ext = sql(
+      db2
+        .execute("SELECT extname FROM pg_extension WHERE extname = 'dep_user'")
+        .await,
+    )?;
+    assert_eq!(ext.row_li.len(), 1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
 #[test]
 fn custom_rust_plugin_builder_e2e() -> TestResult {
   let rt = MockRuntime::new()?;

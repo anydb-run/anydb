@@ -332,11 +332,14 @@ pub fn predicate_holds_env<'a, P: SysViewHostSpi>(
 }
 
 /// Runs one row-level evaluation closure inside an async operator,
-/// cooperatively waiting whenever [`Error::AdvisoryLockWait`] is returned.
+/// cooperatively waiting whenever [`Error::AdvisoryLockWait`] is returned and
+/// reserving a distributed sequence value whenever [`Error::SequenceRefill`]
+/// is returned.
 pub async fn eval_row_async<D: SqlDialect, P: SysViewHostSpi, T>(
   ctx: &mut ExecContext<D, P>,
   mut eval_fn: impl FnMut(&ExecContext<D, P>) -> Result<T>,
 ) -> Result<T> {
+  let _guard = EvalReplayGuard::new(ctx.sys_host.clone());
   loop {
     ctx.checkpoint().await?;
     match eval_fn(ctx) {
@@ -347,7 +350,41 @@ pub async fn eval_row_async<D: SqlDialect, P: SysViewHostSpi, T>(
         };
         ctx.race(host.wait_advisory()).await??;
       }
+      Err(Error::SequenceRefill) => {
+        let Some(host) = ctx.sys_host.clone() else {
+          return Err(Error::SequenceRefill);
+        };
+        ctx.race(host.refill_sequence()).await??;
+        // Re-evaluating the expression must replay the values already handed
+        // out during the failed attempt instead of consuming the new ones.
+        host.reset_eval_cursor();
+      }
       Err(err) => return Err(err),
+    }
+  }
+}
+
+/// Balances [`SysViewHostSpi::begin_eval`] with `finish_eval` on every exit.
+///
+/// Early returns from `?` would otherwise leave the replay buffers enabled and
+/// let a later statement observe values consumed by an abandoned evaluation.
+struct EvalReplayGuard<P: SysViewHostSpi> {
+  host: Option<Rc<SysEvalHost<P>>>,
+}
+
+impl<P: SysViewHostSpi> EvalReplayGuard<P> {
+  fn new(host: Option<Rc<SysEvalHost<P>>>) -> Self {
+    if let Some(host) = host.as_ref() {
+      host.begin_eval();
+    }
+    Self { host }
+  }
+}
+
+impl<P: SysViewHostSpi> Drop for EvalReplayGuard<P> {
+  fn drop(&mut self) {
+    if let Some(host) = self.host.as_ref() {
+      host.finish_eval();
     }
   }
 }

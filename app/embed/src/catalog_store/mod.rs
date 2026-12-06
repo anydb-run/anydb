@@ -12,21 +12,21 @@ use anydb_plan::{PolicyMeta, SchemaMeta};
 use anydb_trigger::TriggerMeta;
 use hipstr::LocalHipStr;
 
-pub(crate) use self::codec::encode_table_ext;
 use self::codec::{
   DecodedExtPayload, DecodedPolicy, DecodedTableExt, DecodedTrigger, decode_enum_meta,
   decode_ext_payload, decode_policy, decode_publication_entry, decode_schema_meta,
   decode_seq_entry, decode_subscription_entry, decode_table_ext, decode_trigger, decode_view_entry,
-  encode_c_func_payload, encode_enum_payload, encode_extension_payload, encode_policy_payload,
-  encode_publication_payload, encode_routine_payload, encode_schema_payload, encode_seq_payload,
-  encode_subscription_payload, encode_trigger_payload, encode_view_payload,
+  encode_c_func_payload, encode_enum_payload, encode_extension_payload, encode_publication_payload,
+  encode_routine_payload, encode_schema_payload, encode_seq_payload, encode_subscription_payload,
+  encode_view_payload,
 };
+pub(crate) use self::codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload};
 use crate::{
   engine::{DEFAULT_SCHEMA_ID, PublicationEntry, SequenceEntry, SubscriptionEntry, ViewEntry},
   error::Result,
   plugin_host::{PersistedCFunc, PersistedExtension},
   sql::EmbedTable,
-  tier2::{GinEntrySnapshot, PartEntrySnapshot},
+  tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot},
 };
 
 /// Decoded trigger entry bound to its owning table and object key identity.
@@ -57,14 +57,18 @@ pub(crate) struct LoadedCatalog {
   pub sub_li: Vec<(TenantId, DatabaseId, SubscriptionEntry)>,
   pub trigger_li: Vec<LoadedTrigger>,
   pub policy_li: Vec<LoadedPolicy>,
-  pub part_li: Vec<PartEntrySnapshot>,
+  /// Partition snapshots scoped to their owning database.
+  pub part_li: Vec<(TenantId, DatabaseId, PartEntrySnapshot)>,
   pub gin_li: Vec<GinEntrySnapshot>,
-  pub routine_li: Vec<(SchemaId, u64, String)>,
-  pub extension_li: Vec<(SchemaId, u64, PersistedExtension)>,
-  pub c_func_li: Vec<(SchemaId, u64, PersistedCFunc)>,
+  /// Persisted HNSW index definitions.
+  pub hnsw_li: Vec<HnswEntrySnapshot>,
+  /// Stored routine sources scoped to their owning `(tenant, db, schema)`.
+  pub routine_li: Vec<(TenantId, DatabaseId, SchemaId, u64, String)>,
+  pub extension_li: Vec<(TenantId, DatabaseId, SchemaId, u64, PersistedExtension)>,
+  pub c_func_li: Vec<(TenantId, DatabaseId, SchemaId, u64, PersistedCFunc)>,
 }
 
-fn meta_obj(
+pub(crate) fn meta_obj(
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -358,16 +362,159 @@ pub(crate) async fn delete_subscription_row(
   Ok(())
 }
 
-pub(crate) async fn persist_extension_row(
+/// Lists `(table_id, name, object_id)` of policies stored in one schema.
+pub(crate) async fn live_policy_li(
   catalog: &Catalog<KvBackend>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
+  budget: TimeoutBudget,
+) -> Result<Vec<(u64, String, u64)>> {
+  let mut out = Vec::new();
+  for obj in catalog
+    .list_policy_li(tenant_id, db_id, schema_id, budget)
+    .await?
+  {
+    let DecodedPolicy { policy_meta, .. } = decode_policy(&obj)?;
+    out.push((
+      policy_meta.table_id.get(),
+      policy_meta.name.to_string(),
+      obj.object_id,
+    ));
+  }
+  Ok(out)
+}
+
+/// Lists `(table_id, name, object_id)` of triggers stored in one schema.
+pub(crate) async fn live_trigger_li(
+  catalog: &Catalog<KvBackend>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
+  budget: TimeoutBudget,
+) -> Result<Vec<(u64, String, u64)>> {
+  let mut out = Vec::new();
+  for obj in catalog
+    .list_trigger_li(tenant_id, db_id, schema_id, budget)
+    .await?
+  {
+    let DecodedTrigger { table_id, meta } = decode_trigger(&obj)?;
+    out.push((table_id, meta.name.to_string(), obj.object_id));
+  }
+  Ok(out)
+}
+
+/// Lists the names of extensions installed in one schema by any live node.
+pub(crate) async fn live_extension_name_li(
+  catalog: &Catalog<KvBackend>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
+  budget: TimeoutBudget,
+) -> Result<Vec<String>> {
+  let mut out = Vec::new();
+  for obj in catalog
+    .list_extension_li(tenant_id, db_id, schema_id, budget)
+    .await?
+  {
+    if let DecodedExtPayload::Extension(ext) = decode_ext_payload(&obj)? {
+      out.push(ext.name);
+    }
+  }
+  Ok(out)
+}
+
+/// Lists the names of extensions installed anywhere in one database.
+///
+/// Extension names are unique per database across every schema, so a
+/// cross-node `CREATE EXTENSION` must inspect all schemas instead of only the
+/// target one.
+pub(crate) async fn live_extension_name_db_li(
+  catalog: &Catalog<KvBackend>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  budget: TimeoutBudget,
+) -> Result<Vec<String>> {
+  let mut out = Vec::new();
+  for obj in catalog
+    .list_meta_object_db_li(MetaKind::Extension, tenant_id, db_id, budget)
+    .await?
+  {
+    if let DecodedExtPayload::Extension(ext) = decode_ext_payload(&obj)? {
+      out.push(ext.name);
+    }
+  }
+  Ok(out)
+}
+
+/// Lists `(schema_id, object_id, record)` of extensions in one database.
+pub(crate) async fn live_extension_record_db_li(
+  catalog: &Catalog<KvBackend>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  budget: TimeoutBudget,
+) -> Result<Vec<(SchemaId, u64, PersistedExtension)>> {
+  let mut out = Vec::new();
+  for obj in catalog
+    .list_meta_object_db_li(MetaKind::Extension, tenant_id, db_id, budget)
+    .await?
+  {
+    if let DecodedExtPayload::Extension(ext) = decode_ext_payload(&obj)? {
+      out.push((obj.schema_id, obj.object_id, ext));
+    }
+  }
+  Ok(out)
+}
+
+/// Lists `(name, object_id)` of C functions installed in one schema.
+pub(crate) async fn live_c_func_name_li(
+  catalog: &Catalog<KvBackend>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
+  budget: TimeoutBudget,
+) -> Result<Vec<(String, u64)>> {
+  let mut out = Vec::new();
+  for obj in catalog
+    .list_extension_li(tenant_id, db_id, schema_id, budget)
+    .await?
+  {
+    if let DecodedExtPayload::CFunc(cf) = decode_ext_payload(&obj)? {
+      out.push((cf.name, obj.object_id));
+    }
+  }
+  Ok(out)
+}
+
+/// Lists `(signature, object_id)` of routines stored in one schema.
+pub(crate) async fn live_routine_sig_li(
+  catalog: &Catalog<KvBackend>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
+  budget: TimeoutBudget,
+) -> Result<Vec<(String, u64)>> {
+  let mut out = Vec::new();
+  for obj in catalog
+    .list_extension_li(tenant_id, db_id, schema_id, budget)
+    .await?
+  {
+    if let DecodedExtPayload::Routine(_) = decode_ext_payload(&obj)? {
+      out.push((obj.name.to_string(), obj.object_id));
+    }
+  }
+  Ok(out)
+}
+
+/// Builds the `SYS_META_EXT` row of one installed extension.
+pub(crate) fn extension_object(
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   object_id: u64,
   ext: &PersistedExtension,
-  budget: TimeoutBudget,
-) -> Result<()> {
-  let obj = meta_obj(
+) -> MetaObject {
+  meta_obj(
     tenant_id,
     db_id,
     schema_id,
@@ -375,9 +522,7 @@ pub(crate) async fn persist_extension_row(
     &ext.name,
     u32::try_from(object_id).unwrap_or(0),
     encode_extension_payload(ext),
-  );
-  catalog.put_extension(&obj, budget).await?;
-  Ok(())
+  )
 }
 
 pub(crate) async fn persist_c_func_row(
@@ -402,17 +547,16 @@ pub(crate) async fn persist_c_func_row(
   Ok(())
 }
 
-pub(crate) async fn persist_routine_row(
-  catalog: &Catalog<KvBackend>,
+/// Builds the `SYS_META_EXT` row of one stored routine.
+pub(crate) fn routine_object(
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   object_id: u64,
   sig_text: &str,
   src: &str,
-  budget: TimeoutBudget,
-) -> Result<()> {
-  let obj = meta_obj(
+) -> MetaObject {
+  meta_obj(
     tenant_id,
     db_id,
     schema_id,
@@ -420,9 +564,7 @@ pub(crate) async fn persist_routine_row(
     sig_text,
     u32::try_from(object_id).unwrap_or(0),
     encode_routine_payload(src),
-  );
-  catalog.put_extension(&obj, budget).await?;
-  Ok(())
+  )
 }
 
 pub(crate) async fn delete_ext_row(
@@ -462,6 +604,7 @@ pub(crate) async fn load_catalog_snapshot(
     policy_li: Vec::new(),
     part_li: Vec::new(),
     gin_li: Vec::new(),
+    hnsw_li: Vec::new(),
     routine_li: Vec::new(),
     extension_li: Vec::new(),
     c_func_li: Vec::new(),
@@ -483,11 +626,13 @@ pub(crate) async fn load_catalog_snapshot(
           fk_li,
           part_entry,
           gin_li,
+          hnsw_li,
         } = decode_table_ext(&meta, &ext_li)?;
         if let Some(part) = part_entry {
-          loaded.part_li.push(part);
+          loaded.part_li.push((tid, db_id, part));
         }
         loaded.gin_li.extend(gin_li);
+        loaded.hnsw_li.extend(hnsw_li);
         let tname = meta.name.to_string();
         loaded.table_li.push((
           tid,
@@ -579,13 +724,17 @@ pub(crate) async fn load_catalog_snapshot(
           DecodedExtPayload::Extension(ext) => {
             loaded
               .extension_li
-              .push((obj.schema_id, obj.object_id, ext));
+              .push((tid, db_id, obj.schema_id, obj.object_id, ext));
           }
           DecodedExtPayload::CFunc(cf) => {
-            loaded.c_func_li.push((obj.schema_id, obj.object_id, cf));
+            loaded
+              .c_func_li
+              .push((tid, db_id, obj.schema_id, obj.object_id, cf));
           }
           DecodedExtPayload::Routine(src) => {
-            loaded.routine_li.push((obj.schema_id, obj.object_id, src));
+            loaded
+              .routine_li
+              .push((tid, db_id, obj.schema_id, obj.object_id, src));
           }
         }
       }

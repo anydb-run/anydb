@@ -155,6 +155,13 @@ pub enum Error {
   /// A compiled unit exceeded a fixed PostgreSQL program limit.
   #[error("program limit exceeded: {0}")]
   ProgramLimit(&'static str),
+
+  /// A synchronous `nextval` needs its distributed value reserved.
+  ///
+  /// The asynchronous caller reserves the value and retries the routine; an
+  /// `EXCEPTION` handler never observes this signal.
+  #[error("sequence refill required")]
+  SequenceRefill,
 }
 
 impl Error {
@@ -184,6 +191,7 @@ impl Error {
       Self::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
       Self::DepthLimit => SQLSTATE_STATEMENT_TOO_COMPLEX,
       Self::ProgramLimit(_) => anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Self::SequenceRefill => SQLSTATE_INTERNAL_ERROR,
     }
   }
 

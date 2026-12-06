@@ -58,7 +58,7 @@ use super::{
   pinned, util,
 };
 use crate::{
-  engine::EngineCtx,
+  engine::{DEFAULT_SCHEMA_ID, EngineCtx, auto_id_key_for_column},
   pl_host::{PlMemTable, PlSessionHost},
   tier2::{
     AfterRowReq, BeforeRowReq, GinPending, StmtTriggerReq, Tier2State, datum_to_part_value,
@@ -231,19 +231,29 @@ pub(crate) async fn run_dml(
   Ok(out)
 }
 
+/// Options for building one synchronous PL/pgSQL host.
+#[derive(Clone, Copy)]
+pub(crate) struct PlHostOpts {
+  /// Whether to load every row of the database tables.
+  pub full_snapshot: bool,
+  /// Statement budget forwarded to catalog reads and sequence refills.
+  pub budget: TimeoutBudget,
+}
+
 /// Builds a synchronous [`PlSessionHost`] populated from current transaction state.
 pub(crate) async fn build_pl_host(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   bypass_rls: bool,
   txn: &mut SqlTxn,
-  full_snapshot: bool,
+  opts: PlHostOpts,
   guc: &HashMap<String, String>,
 ) -> PgResult<PlSessionHost> {
+  let full_snapshot = opts.full_snapshot;
   let catalog_db = pinned(|| {
     engine
       .catalog
-      .get_database(auth.tenant_id, auth.db_id, TimeoutBudget::empty())
+      .get_database(auth.tenant_id, auth.db_id, opts.budget)
   })
   .await
   .map_err(store_diag)?
@@ -287,7 +297,10 @@ pub(crate) async fn build_pl_host(
       .map(|(name, tbl)| (name.to_owned(), tbl.meta.clone()))
       .collect();
     for (name, meta) in entry_li {
-      if engine.tier2.is_partitioned(&name) {
+      if engine
+        .tier2
+        .is_partitioned(meta.tenant_id, meta.db_id, &name)
+      {
         continue;
       }
       let store = TableStore::new(meta.clone(), handle_col(&meta)).map_err(store_diag)?;
@@ -310,7 +323,7 @@ pub(crate) async fn build_pl_host(
       table_map.insert(name.to_ascii_lowercase(), PlMemTable { meta, row_li });
     }
   }
-  let sys_host = build_sys_host_for_parts(engine, auth, &catalog, guc, 0);
+  let sys_host = build_sys_host_for_parts(engine, auth, &catalog, guc, 0, opts.budget);
   Ok(PlSessionHost::new(catalog, bind_ctx, role_ctx, table_map).with_sys_host(Some(sys_host)))
 }
 
@@ -398,9 +411,12 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     for chunk in expr_li.chunks(width) {
       let mut row = Vec::with_capacity(chunk.len());
       for expr in chunk {
-        row.push(
-          eval_expr_with_env(plan_ref, *expr, &[], slot, &mut scratch, env).map_err(exec_diag)?,
-        );
+        let value = eval_expr_with_refill(bridge.engine, bridge.budget, || {
+          eval_expr_with_env(plan_ref, *expr, &[], slot, &mut scratch, env)
+        })
+        .await
+        .map_err(exec_diag)?;
+        row.push(value);
       }
       row_li.push(row);
     }
@@ -430,7 +446,10 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           bridge.auth,
           bridge.bypass_rls,
           &mut txn,
-          has_triggers,
+          PlHostOpts {
+            full_snapshot: has_triggers,
+            budget: bridge.budget,
+          },
           bridge.guc,
         )
       })
@@ -456,6 +475,8 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         timing: Timing::Before,
         host,
         capture: None,
+        engine: bridge.engine,
+        budget: bridge.budget,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -469,7 +490,11 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
   let mut written: HashSet<Vec<u8>> = HashSet::default();
   let full_projection = store.full_projection();
   let identity = table_identity(bridge.engine, bridge.auth, insert.table_id);
-  let is_partitioned = bridge.engine.tier2.is_partitioned(table.name.as_str());
+  let is_partitioned =
+    bridge
+      .engine
+      .tier2
+      .is_partitioned(table.tenant_id, table.db_id, table.name.as_str());
   let fk_li = table_fk_li(bridge.engine, bridge.auth, insert.table_id);
   let need_validate = !fk_li.is_empty()
     || has_checks
@@ -516,7 +541,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
 
     let mut row = full_row(&table, &full_projection, &supplied)?;
     if has_default && let Some(host) = pl_host.as_mut() {
-      apply_default_li(&table, &supplied, &mut row, host)?;
+      apply_default_li(bridge, &table, &supplied, &mut row, host).await?;
     }
     let mut row_image = if has_triggers || has_gin {
       Some(to_row_image(&table, &row))
@@ -538,6 +563,8 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           new: img.clone(),
           target_col_li: &target_col_li,
           host,
+          engine: bridge.engine,
+          budget: bridge.budget,
         })
         .await
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -558,7 +585,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     if has_generated && let Some(host) = pl_host.as_mut() {
       let mut img = to_row_image(&table, &row);
       recompute_generated_with_host(&table, &mut img, host)
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       from_row_image(&table, &img, &mut row);
       if has_triggers || has_gin {
         row_image = Some(img);
@@ -727,6 +754,8 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
                 new: img.clone(),
                 target_col_li: &upd_col_li,
                 host,
+                engine: bridge.engine,
+                budget: bridge.budget,
               })
               .await
               .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -854,12 +883,12 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       supplied.push((col, value_of_kind(alloc.kind, alloc.value)));
       row = full_row(&table, &full_projection, &supplied)?;
       if has_default && let Some(host) = pl_host.as_mut() {
-        apply_default_li(&table, &supplied, &mut row, host)?;
+        apply_default_li(bridge, &table, &supplied, &mut row, host).await?;
       }
       if has_generated && let Some(host) = pl_host.as_mut() {
         let mut img = to_row_image(&table, &row);
         recompute_generated_with_host(&table, &mut img, host)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         from_row_image(&table, &img, &mut row);
         if has_triggers || has_gin {
           row_image = Some(img);
@@ -968,6 +997,8 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         timing: Timing::After,
         host,
         capture: Some(&mut capture),
+        engine: bridge.engine,
+        budget: bridge.budget,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1284,7 +1315,10 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
           bridge.auth,
           bridge.bypass_rls,
           &mut txn,
-          has_triggers,
+          PlHostOpts {
+            full_snapshot: has_triggers,
+            budget: bridge.budget,
+          },
           bridge.guc,
         )
       })
@@ -1310,6 +1344,8 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         timing: Timing::Before,
         host,
         capture: None,
+        engine: bridge.engine,
+        budget: bridge.budget,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1332,7 +1368,11 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
   } else {
     Vec::new()
   };
-  let is_partitioned = bridge.engine.tier2.is_partitioned(table.name.as_str());
+  let is_partitioned =
+    bridge
+      .engine
+      .tier2
+      .is_partitioned(table.tenant_id, table.db_id, table.name.as_str());
   let dest_base_store = if !is_partitioned {
     Some(TableStore::new(table.clone(), handle).map_err(store_diag)?)
   } else {
@@ -1429,8 +1469,11 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
             ),
           ));
         }
-        let value = eval_expr_env(plan_ref, assignment.value, &eval_row, slot, eval_env)
-          .map_err(exec_diag)?;
+        let value = eval_expr_with_refill(bridge.engine, bridge.budget, || {
+          eval_expr_env(plan_ref, assignment.value, &eval_row, slot, eval_env)
+        })
+        .await
+        .map_err(exec_diag)?;
         let coerced = if let Some(col_meta) = table.column(assignment.col_id) {
           coerce_for_column(col_meta, value)?
         } else {
@@ -1465,6 +1508,8 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
             new: img.clone(),
             target_col_li: &target_col_li,
             host,
+            engine: bridge.engine,
+            budget: bridge.budget,
           })
           .await
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1483,7 +1528,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       if has_generated && let Some(host) = pl_host.as_mut() {
         let mut img = to_row_image(&table, &new_value_li);
         recompute_generated_with_host(&table, &mut img, host)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         from_row_image(&table, &img, &mut new_value_li);
         if has_triggers || has_gin || has_checks {
           new_img = Some(img);
@@ -1608,6 +1653,8 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         timing: Timing::After,
         host,
         capture: Some(&mut capture),
+        engine: bridge.engine,
+        budget: bridge.budget,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1664,7 +1711,10 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         bridge.auth,
         bridge.bypass_rls,
         &mut txn,
-        true,
+        PlHostOpts {
+          full_snapshot: true,
+          budget: bridge.budget,
+        },
         bridge.guc,
       )
       .await?,
@@ -1689,13 +1739,19 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         timing: Timing::Before,
         host,
         capture: None,
+        engine: bridge.engine,
+        budget: bridge.budget,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
   let store_li = collect_target_stores(bridge, &table, handle)?;
-  let is_partitioned = bridge.engine.tier2.is_partitioned(table.name.as_str());
+  let is_partitioned =
+    bridge
+      .engine
+      .tier2
+      .is_partitioned(table.tenant_id, table.db_id, table.name.as_str());
   let raw_target_li = load_dml_target_rows(
     &mut txn,
     TargetFetchReq {
@@ -1790,6 +1846,8 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
               new: img.clone(),
               target_col_li: &[],
               host,
+              engine: bridge.engine,
+              budget: bridge.budget,
             })
             .await
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1852,6 +1910,8 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         timing: Timing::After,
         host,
         capture: Some(&mut capture),
+        engine: bridge.engine,
+        budget: bridge.budget,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1897,7 +1957,10 @@ async fn run_merge(
     bridge.auth,
     bridge.bypass_rls,
     &mut txn,
-    need_host,
+    PlHostOpts {
+      full_snapshot: need_host,
+      budget: bridge.budget,
+    },
     bridge.guc,
   )
   .await?;
@@ -2012,7 +2075,7 @@ async fn run_merge(
             merge_updated_li(plan_ref, slot, &projection, target_row, action, &combined)?;
           let mut img = to_row_image(&table, &updated);
           recompute_generated_with_host(&table, &mut img, &mut pl_host)
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           from_row_image(&table, &img, &mut updated);
           if let Some(check) = when.check
             && !predicate_holds(plan_ref, check, &value_row(&updated), slot).map_err(exec_diag)?
@@ -2080,7 +2143,7 @@ async fn run_merge(
             merge_insert_row(plan_ref, slot, &projection, &table, action, &combined)?;
           let mut img = to_row_image(&table, &inserted);
           recompute_generated_with_host(&table, &mut img, &mut pl_host)
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           from_row_image(&table, &img, &mut inserted);
           if let Some(check) = when.check
             && !predicate_holds(plan_ref, check, &value_row(&inserted), slot).map_err(exec_diag)?
@@ -2143,7 +2206,7 @@ async fn run_merge(
           merge_insert_row(plan_ref, slot, &projection, &table, &when.action, &combined)?;
         let mut img = to_row_image(&table, &inserted);
         recompute_generated_with_host(&table, &mut img, &mut pl_host)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         from_row_image(&table, &img, &mut inserted);
         if let Some(check) = when.check
           && !predicate_holds(plan_ref, check, &value_row(&inserted), slot).map_err(exec_diag)?
@@ -2252,7 +2315,7 @@ async fn run_merge(
           merge_updated_li(plan_ref, slot, &projection, target_row, action, &combined)?;
         let mut img = to_row_image(&table, &updated);
         recompute_generated_with_host(&table, &mut img, &mut pl_host)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.0))?;
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         from_row_image(&table, &img, &mut updated);
         if let Some(check) = when.check
           && !predicate_holds(plan_ref, check, &value_row(&updated), slot).map_err(exec_diag)?
@@ -2559,13 +2622,29 @@ fn collect_target_stores(
   table: &TableMeta,
   handle: ColId,
 ) -> PgResult<Vec<TargetStoreSpec>> {
-  if bridge.engine.tier2.is_partitioned(table.name.as_str()) {
+  if bridge
+    .engine
+    .tier2
+    .is_partitioned(table.tenant_id, table.db_id, table.name.as_str())
+  {
     let mut out = Vec::new();
-    let mut stack = bridge.engine.tier2.partition_child_li(table.name.as_str());
+    let mut stack =
+      bridge
+        .engine
+        .tier2
+        .partition_child_li(table.tenant_id, table.db_id, table.name.as_str());
     let dir = bridge.engine.dir.borrow();
     while let Some(route) = stack.pop() {
-      if bridge.engine.tier2.is_partitioned(&route.child_name) {
-        stack.extend(bridge.engine.tier2.partition_child_li(&route.child_name));
+      if bridge
+        .engine
+        .tier2
+        .is_partitioned(table.tenant_id, table.db_id, &route.child_name)
+      {
+        stack.extend(bridge.engine.tier2.partition_child_li(
+          table.tenant_id,
+          table.db_id,
+          &route.child_name,
+        ));
         continue;
       }
       if let Some(child_embed) =
@@ -2592,7 +2671,11 @@ fn resolve_target_partition(
     let key_col_li = bridge
       .engine
       .tier2
-      .partition_key_col_li(current_meta.name.as_str())
+      .partition_key_col_li(
+        current_meta.tenant_id,
+        current_meta.db_id,
+        current_meta.name.as_str(),
+      )
       .unwrap_or_default();
     let mut tuple: Vec<PartValue> = Vec::with_capacity(key_col_li.len());
     for cid in key_col_li {
@@ -2611,7 +2694,12 @@ fn resolve_target_partition(
     let route = bridge
       .engine
       .tier2
-      .route_partition_row(current_meta.name.as_str(), &[tuple])
+      .route_partition_row(
+        current_meta.tenant_id,
+        current_meta.db_id,
+        current_meta.name.as_str(),
+        &[tuple],
+      )
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
@@ -2634,7 +2722,11 @@ fn resolve_target_partition(
           format!("child partition \"{}\" does not exist", route.child_name),
         )
       })?;
-    if bridge.engine.tier2.is_partitioned(child_meta.name.as_str()) {
+    if bridge.engine.tier2.is_partitioned(
+      child_meta.tenant_id,
+      child_meta.db_id,
+      child_meta.name.as_str(),
+    ) {
       current_meta = child_meta;
       continue;
     }
@@ -2942,7 +3034,8 @@ fn combine_extra_row_li(plan_row_li: &[Vec<DataRow>]) -> Vec<DataRow> {
 /// introspection sees the source. Before triggers, constraints or storage run,
 /// replace those placeholders with the value PostgreSQL would compute, which
 /// keeps volatile defaults such as `now()` per row.
-fn apply_default_li(
+async fn apply_default_li(
+  bridge: &BridgeCtx<'_>,
   table: &TableMeta,
   supplied: &[(ColId, OwnedDatum)],
   row: &mut [(ColId, OwnedDatum)],
@@ -2961,12 +3054,97 @@ fn apply_default_li(
     let Some(OwnedDatum::Text(expr)) = &meta.default_val else {
       continue;
     };
+    // The PL/pgSQL host evaluates defaults synchronously, so reserve every
+    // `nextval` value the expression mentions before entering it.
+    prefetch_default_nextval_li(bridge, expr.as_str()).await?;
     let raw = host
       .eval_row_expr(table, expr.as_str(), None, None)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     *value = coerce_for_column(meta, raw)?;
   }
   Ok(())
+}
+
+/// Reserves one value for every `nextval('...')` call in a default expression.
+async fn prefetch_default_nextval_li(bridge: &BridgeCtx<'_>, expr: &str) -> PgResult<()> {
+  let engine = bridge.engine;
+  let auth = bridge.auth;
+  for name in nextval_name_li(expr) {
+    let resolved = {
+      let dir = engine.dir.borrow();
+      let qualified = name
+        .rsplit_once('.')
+        .map(|(schema, seq)| (schema.trim(), seq.trim()));
+      match qualified {
+        Some((schema_name, seq_name)) => dir
+          .schema(auth.tenant_id, auth.db_id, schema_name)
+          .and_then(|schema| {
+            dir
+              .sequence_in(auth.tenant_id, auth.db_id, schema.schema_id, seq_name)
+              .map(|entry| (schema.schema_id, entry.meta.name.to_string()))
+          }),
+        None => dir
+          .sequence_in(auth.tenant_id, auth.db_id, DEFAULT_SCHEMA_ID, &name)
+          .or_else(|| {
+            dir
+              .sequence_li(auth.tenant_id, auth.db_id)
+              .find(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(&name))
+          })
+          .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string())),
+      }
+    };
+    let Some((schema_id, seq_name)) = resolved else {
+      continue;
+    };
+    let value = engine
+      .alloc_sequence_nextval(
+        auth.tenant_id,
+        auth.db_id,
+        schema_id,
+        &seq_name,
+        bridge.budget,
+      )
+      .await
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    engine.sequence.borrow_mut().push_allocated(
+      auth.tenant_id,
+      auth.db_id,
+      schema_id,
+      &seq_name,
+      value,
+    );
+  }
+  Ok(())
+}
+
+/// Extracts the sequence names of literal `nextval('...')` calls.
+fn nextval_name_li(expr: &str) -> Vec<String> {
+  let lower = expr.to_ascii_lowercase();
+  let mut out = Vec::new();
+  let mut from = 0;
+  while let Some(offset) = lower[from..].find("nextval") {
+    let mut cursor = from + offset + "nextval".len();
+    from = cursor;
+    let rest = &expr[cursor..];
+    let rest_trim = rest.trim_start();
+    cursor += rest.len() - rest_trim.len();
+    if !expr[cursor..].starts_with('(') {
+      continue;
+    }
+    cursor += 1;
+    let rest = expr[cursor..].trim_start();
+    let Some(raw) = rest.strip_prefix('\'') else {
+      continue;
+    };
+    let Some(end) = raw.find('\'') else {
+      continue;
+    };
+    let name = raw[..end].trim();
+    if !name.is_empty() {
+      out.push(name.to_owned());
+    }
+  }
+  out
 }
 
 fn full_row(
@@ -3467,70 +3645,69 @@ async fn alloc_auto_id(
   table: &TableMeta,
   col: ColId,
 ) -> PgResult<AutoIdAlloc> {
-  let kind = table
-    .column(col)
-    .map_or(AutoIdKind::Int8, |meta| match meta.pg_type {
-      SqlType::Int4 => AutoIdKind::Int4,
-      _ => AutoIdKind::Int8,
-    });
-  // Embedded tables carry 56-bit seeded logical ids, which cannot share the
-  // 31-bit table domain of a column key. Their physical table id is unique per
-  // storage table, so it is the stable key component in that case.
-  let logical_id = table.table_id.get();
-  let table_key = if logical_id <= AutoIdKey::MAX_COLUMN_TABLE_ID {
-    logical_id
-  } else {
-    u64::try_from(table.phys_table_id).map_err(|_| {
-      pg_error(
-        SQLSTATE_INTERNAL_ERROR,
-        "physical table id must be positive",
-      )
-    })?
-  };
-  let key = AutoIdKey::column(
-    bridge.auth.tenant_id.get(),
-    bridge.auth.db_id.get(),
-    table_key,
-    col.get(),
-  )
-  .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  // A serial column registered its PostgreSQL sequence when the table was
-  // created; share that counter so explicit `nextval` and implicit identity
-  // allocation cannot produce the same identifier.
-  if let Some(value) = identity_sequence_nextval(bridge, table, col) {
-    return Ok(AutoIdAlloc { key, kind, value });
-  }
+  let (key, kind) =
+    auto_id_key_for_column(table, col).map_err(|err| pg_error("XX000", err.to_string()))?;
+  // A serial column owns a PostgreSQL sequence. Both implicit allocation and
+  // an explicit `nextval` reserve through the same distributed watermark, so
+  // two nodes never hand out the same identifier.
   let value = bridge
     .engine
     .auto_id
-    .alloc_one(key, kind, super::util::unix_now_ms())
+    .alloc_one_budget(key, kind, super::util::unix_now_ms(), bridge.budget)
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  Ok(AutoIdAlloc { key, kind, value })
-}
-
-/// Advances the sequence owned by one serial column, when it exists.
-fn identity_sequence_nextval(bridge: &BridgeCtx<'_>, table: &TableMeta, col: ColId) -> Option<i64> {
-  let col_meta = table.column(col)?;
-  let seq_name = format!("{}_{}_seq", table.name.as_str(), col_meta.name.as_str());
-  {
-    let dir = bridge.engine.dir.borrow();
-    dir
+  if let Some(meta) = table.column(col) {
+    let seq_name = format!("{}_{}_seq", table.name.as_str(), meta.name.as_str());
+    if bridge
+      .engine
+      .dir
+      .borrow()
       .sequence_in(
         bridge.auth.tenant_id,
         bridge.auth.db_id,
         table.schema_id,
         &seq_name,
       )
-      .filter(|entry| entry.increment_by > 0)?;
+      .is_some()
+    {
+      bridge.engine.sequence.borrow_mut().setval_local(
+        bridge.auth.tenant_id,
+        bridge.auth.db_id,
+        table.schema_id,
+        &seq_name,
+        value,
+      );
+    }
   }
-  let mut state = bridge.engine.sequence.borrow_mut();
-  Some(state.nextval(
-    bridge.auth.tenant_id,
-    bridge.auth.db_id,
-    table.schema_id,
-    &seq_name,
-  ))
+  Ok(AutoIdAlloc { key, kind, value })
+}
+
+/// Evaluates one expression, reserving distributed sequence values on demand.
+async fn eval_expr_with_refill(
+  engine: &EngineCtx,
+  budget: TimeoutBudget,
+  mut eval_fn: impl FnMut() -> Result<OwnedDatum, AnyDbExecError>,
+) -> Result<OwnedDatum, AnyDbExecError> {
+  engine.sequence.borrow_mut().begin_eval();
+  let outcome = loop {
+    match eval_fn() {
+      Ok(value) => break Ok(value),
+      Err(AnyDbExecError::SequenceRefill) => {
+        if let Err(err) = engine.refill_sequence_pending(budget).await {
+          break Err(AnyDbExecError::SysView {
+            sqlstate: "XX000",
+            message: err.to_string(),
+          });
+        }
+        // The retried expression replays the values already handed out, so
+        // `nextval('s') + nextval('s')` consumes one fresh value per call.
+        engine.sequence.borrow_mut().reset_eval_cursor();
+      }
+      Err(err) => break Err(err),
+    }
+  };
+  engine.sequence.borrow_mut().finish_eval();
+  outcome
 }
 
 fn rollback_auto_id(engine: &EngineCtx, alloc: &AutoIdAlloc) -> bool {
@@ -3593,6 +3770,8 @@ async fn flush_after_row_li(
         target_col_li: &item.target_col_li,
         host: pl_host,
         capture: Some(capture),
+        engine: bridge.engine,
+        budget: bridge.budget,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;

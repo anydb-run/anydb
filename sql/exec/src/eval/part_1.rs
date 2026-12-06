@@ -25,6 +25,23 @@ pub trait SysViewHostSpi: SysViewProviderSpi {
   fn wait_advisory(&self) -> impl Future<Output = Result<()>> {
     async { Ok(()) }
   }
+
+  /// Reserves the distributed value requested by a failed `nextval` call.
+  ///
+  /// The default implementation reports the same cooperative signal again so a
+  /// provider without distributed sequences never silently loops forever.
+  fn refill_sequence(&self) -> impl Future<Output = Result<()>> {
+    async { Err(Error::SequenceRefill) }
+  }
+
+  /// Marks the start of one retryable expression evaluation.
+  fn begin_eval(&self) {}
+
+  /// Rewinds the per-sequence replay cursors before retrying an expression.
+  fn reset_eval_cursor(&self) {}
+
+  /// Marks the end of one retryable expression evaluation.
+  fn finish_eval(&self) {}
 }
 
 /// Default provider used when the statement needs no linked system catalog.
@@ -237,6 +254,26 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
   /// Waits until any contended advisory lock changes state.
   pub fn wait_advisory(&self) -> impl Future<Output = Result<()>> {
     self.provider.wait_advisory()
+  }
+
+  /// Reserves the value requested by a failed `nextval` call.
+  pub fn refill_sequence(&self) -> impl Future<Output = Result<()>> {
+    self.provider.refill_sequence()
+  }
+
+  /// Marks the start of one retryable expression evaluation.
+  pub fn begin_eval(&self) {
+    self.provider.begin_eval();
+  }
+
+  /// Rewinds the replay cursors before retrying an expression.
+  pub fn reset_eval_cursor(&self) {
+    self.provider.reset_eval_cursor();
+  }
+
+  /// Marks the end of one retryable expression evaluation.
+  pub fn finish_eval(&self) {
+    self.provider.finish_eval();
   }
 }
 

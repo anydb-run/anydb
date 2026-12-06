@@ -37,12 +37,20 @@ pub(crate) fn put_i64(w: &mut Vec<u8>, val: i64) {
 }
 
 pub(crate) fn put_len(w: &mut Vec<u8>, len: usize) {
-  let encoded = u32::try_from(len).unwrap_or(u32::MAX);
-  put_u32(w, encoded);
+  match u32::try_from(len) {
+    Ok(encoded) => put_u32(w, encoded),
+    Err(_) => {
+      // A payload longer than the wire length prefix cannot be represented.
+      // Clear the buffer and emit an impossible length so every reader rejects
+      // the object instead of silently truncating it.
+      w.clear();
+      put_u32(w, u32::MAX);
+    }
+  }
 }
 
 pub(crate) fn put_str(w: &mut Vec<u8>, s: &str) {
-  put_bytes(w, s.as_bytes());
+  put_raw_buf(w, s.as_bytes());
 }
 
 pub(crate) fn put_opt_str(w: &mut Vec<u8>, s: Option<&str>) {
@@ -75,7 +83,7 @@ pub(crate) fn put_opt_u64(w: &mut Vec<u8>, v: Option<u64>) {
   }
 }
 
-pub(crate) fn put_bytes(w: &mut Vec<u8>, raw: &[u8]) {
+pub(crate) fn put_raw_buf(w: &mut Vec<u8>, raw: &[u8]) {
   put_len(w, raw.len());
   w.extend_from_slice(raw);
 }
@@ -118,7 +126,11 @@ impl<'a> Reader<'a> {
   }
 
   pub(crate) fn bool(&mut self) -> Result<bool> {
-    Ok(self.u8()? != 0)
+    match self.u8()? {
+      0 => Ok(false),
+      1 => Ok(true),
+      _ => Err(corrupt("invalid bool tag")),
+    }
   }
 
   pub(crate) fn u32(&mut self) -> Result<u32> {
@@ -141,13 +153,13 @@ impl<'a> Reader<'a> {
     Ok(i64::from_be_bytes(self.take_fixed::<8>()?))
   }
 
-  pub(crate) fn bytes(&mut self) -> Result<&'a [u8]> {
+  pub(crate) fn raw_buf(&mut self) -> Result<&'a [u8]> {
     let len = self.bounded_len(1)?;
     self.take(len)
   }
 
   pub(crate) fn string(&mut self) -> Result<String> {
-    let raw = self.bytes()?;
+    let raw = self.raw_buf()?;
     from_utf8(raw)
       .map(str::to_owned)
       .map_err(|_| corrupt("invalid utf-8 in catalog object payload"))

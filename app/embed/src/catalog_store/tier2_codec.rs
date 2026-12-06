@@ -4,6 +4,7 @@ use anydb_base::{
   ColId, RoleId, ScopeId, StorageEpoch, StorageTier, TableId, TierPolicy, TierWritePolicy, Tso,
 };
 use anydb_fts_core::TsConfig;
+use anydb_index::VectorMetric;
 use anydb_parser::PolicyCommand;
 use anydb_partition::{
   BoundValue, DecimalKey, FloatKey, PartBound, PartValue, PartitionMeta, PartitionStrategy,
@@ -14,9 +15,12 @@ use anydb_trigger::{Enable, Event, EventSet, Level, Timing, TransitionName, Trig
 use hipstr::LocalHipStr;
 
 use super::wire::{
-  Reader, corrupt, put_bool, put_bytes, put_i64, put_len, put_opt_str, put_str, put_u32, put_u64,
+  Reader, corrupt, put_bool, put_i64, put_len, put_opt_str, put_raw_buf, put_str, put_u32, put_u64,
 };
-use crate::{error::Result, tier2::PartEntrySnapshot};
+use crate::{
+  error::Result,
+  tier2::{HnswEntrySnapshot, PartEntrySnapshot},
+};
 
 pub(crate) fn encode_policy_meta(w: &mut Vec<u8>, policy: &PolicyMeta) {
   put_u64(w, policy.table_id.get());
@@ -118,13 +122,13 @@ pub(crate) fn encode_trigger_meta(w: &mut Vec<u8>, trig: &TriggerMeta) {
     Level::Statement => 0,
     Level::Row => 1,
   });
-  let mut ev_bits = 0_u8;
+  let mut ev_mask = 0_u8;
   for event in [Event::Insert, Event::Update, Event::Delete, Event::Truncate] {
     if trig.event_set.has(event) {
-      ev_bits |= 1 << (event as u8);
+      ev_mask |= 1 << (event as u8);
     }
   }
-  w.push(ev_bits);
+  w.push(ev_mask);
   put_len(w, trig.update_col_li.len());
   for cid in &trig.update_col_li {
     put_u32(w, cid.get());
@@ -158,10 +162,10 @@ pub(crate) fn decode_trigger_meta(r: &mut Reader<'_>) -> Result<TriggerMeta> {
     1 => Level::Row,
     _ => return Err(corrupt("invalid trigger level")),
   };
-  let ev_bits = r.u8()?;
+  let ev_mask = r.u8()?;
   let mut event_set = EventSet::EMPTY;
   for event in [Event::Insert, Event::Update, Event::Delete, Event::Truncate] {
-    if ev_bits & (1 << (event as u8)) != 0 {
+    if ev_mask & (1 << (event as u8)) != 0 {
       event_set = event_set.union(EventSet::single(event));
     }
   }
@@ -333,6 +337,52 @@ fn decode_rls_expr(r: &mut Reader<'_>) -> Result<RlsExpr> {
     6 => Ok(RlsExpr::Not(Box::new(decode_rls_expr(r)?))),
     _ => Err(corrupt("invalid rls expr")),
   }
+}
+
+pub(crate) fn encode_hnsw_snapshot(w: &mut Vec<u8>, item: &HnswEntrySnapshot) {
+  put_u64(w, item.index_id);
+  put_u32(w, item.col_id.get());
+  put_i64(w, item.phys_table_id);
+  match item.scope_id {
+    None => w.push(0),
+    Some(scope_id) => {
+      w.push(1);
+      put_u64(w, scope_id.get());
+    }
+  }
+  w.push(match item.metric {
+    VectorMetric::L2 => 0,
+    VectorMetric::Cosine => 1,
+    VectorMetric::InnerProduct => 2,
+  });
+  put_str(w, &item.index_name);
+}
+
+pub(crate) fn decode_hnsw_snapshot(r: &mut Reader<'_>, table_id: u64) -> Result<HnswEntrySnapshot> {
+  let index_id = r.u64()?;
+  let col_id = ColId::new(r.u32()?);
+  let phys_table_id = r.i64()?;
+  let scope_id = match r.u8()? {
+    0 => None,
+    1 => Some(ScopeId::new(r.u64()?)),
+    _ => return Err(corrupt("invalid optional scope id")),
+  };
+  let metric = match r.u8()? {
+    0 => VectorMetric::L2,
+    1 => VectorMetric::Cosine,
+    2 => VectorMetric::InnerProduct,
+    _ => return Err(corrupt("invalid vector metric")),
+  };
+  let index_name = r.string()?;
+  Ok(HnswEntrySnapshot {
+    table_id,
+    index_id,
+    phys_table_id,
+    scope_id,
+    col_id,
+    metric,
+    index_name,
+  })
 }
 
 pub(crate) fn encode_part_snapshot(w: &mut Vec<u8>, part: &PartEntrySnapshot) {
@@ -545,7 +595,7 @@ fn encode_part_val(w: &mut Vec<u8>, pv: &PartValue) {
     }
     PartValue::Bytes(b) => {
       w.push(4);
-      put_bytes(w, b.as_ref());
+      put_raw_buf(w, b.as_ref());
     }
     PartValue::Null => w.push(5),
     PartValue::Uint(u) => {
@@ -566,7 +616,7 @@ fn decode_part_val(r: &mut Reader<'_>) -> Result<PartValue> {
     1 => Ok(PartValue::Int(r.i64()?)),
     2 => Ok(PartValue::Float(FloatKey::new(f64::from_bits(r.u64()?)))),
     3 => Ok(PartValue::Text(r.hip()?)),
-    4 => Ok(PartValue::Bytes(r.bytes()?.to_vec().into())),
+    4 => Ok(PartValue::Bytes(r.raw_buf()?.to_vec().into())),
     5 => Ok(PartValue::Null),
     6 => Ok(PartValue::Uint(r.u64()?)),
     7 => {

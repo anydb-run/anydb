@@ -8,8 +8,10 @@
 
 use core::{
   cell::RefCell,
-  fmt::Write as _,
+  fmt::{self, Write as _},
+  future::Future,
   mem::{replace, take},
+  pin::Pin,
 };
 use std::rc::Rc;
 
@@ -44,6 +46,31 @@ use crate::{
   usage,
 };
 
+/// Future returned by one distributed sequence reservation.
+pub type SequenceRefillFuture = Pin<Box<dyn Future<Output = Result<()>>>>;
+
+/// Hook reserving values for queued sequence requests.
+#[derive(Clone)]
+pub struct SequenceRefillHook(Rc<dyn Fn() -> SequenceRefillFuture>);
+
+impl SequenceRefillHook {
+  /// Wraps one reservation callback.
+  pub fn new(callback: Rc<dyn Fn() -> SequenceRefillFuture>) -> Self {
+    Self(callback)
+  }
+
+  /// Runs the wrapped reservation callback.
+  pub fn call(&self) -> SequenceRefillFuture {
+    (self.0)()
+  }
+}
+
+impl fmt::Debug for SequenceRefillHook {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("SequenceRefillHook")
+  }
+}
+
 /// Session-local metadata the scanner needs beyond the catalog.
 #[derive(Debug, Clone)]
 pub struct SysContext {
@@ -65,6 +92,8 @@ pub struct SysContext {
   pub sequence: Option<Rc<RefCell<crate::SequenceState>>>,
   /// Contended advisory lock notifier stashed for the async executor.
   pub advisory_wait: Rc<RefCell<Option<Rc<Notify>>>>,
+  /// Callback reserving distributed sequence values on demand.
+  pub(crate) sequence_refill: Option<SequenceRefillHook>,
 }
 
 impl SysContext {
@@ -113,6 +142,7 @@ impl SysContext {
       advisory: None,
       sequence: None,
       advisory_wait: Rc::new(RefCell::new(None)),
+      sequence_refill: None,
     }
   }
 
@@ -127,6 +157,13 @@ impl SysContext {
   #[must_use]
   pub fn with_sequence(mut self, sequence: Rc<RefCell<crate::SequenceState>>) -> Self {
     self.sequence = Some(sequence);
+    self
+  }
+
+  /// Attaches the distributed sequence reservation callback.
+  #[must_use]
+  pub fn with_sequence_refill(mut self, hook: SequenceRefillHook) -> Self {
+    self.sequence_refill = Some(hook);
     self
   }
 

@@ -71,7 +71,7 @@ use super::{pinned, util, util::pg_config_name};
 use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   pl_host::PlSessionHost,
-  sql::dml::{build_pl_host, flush_pl_host},
+  sql::dml::{PlHostOpts, build_pl_host, flush_pl_host},
   tier2::{GinPending, SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
 };
 
@@ -137,6 +137,7 @@ impl BridgeCtx<'_> {
       .with_usage(self.usage_snapshot.clone())
       .with_advisory(Rc::clone(&self.engine.advisory))
       .with_sequence(Rc::clone(&self.engine.sequence))
+      .with_sequence_refill(self.engine.sequence_refill_hook(self.budget))
   }
 }
 
@@ -174,7 +175,10 @@ pub(crate) async fn prepare_exec_host(
       ctx.auth,
       ctx.bypass_rls,
       &mut guard,
-      true,
+      PlHostOpts {
+        full_snapshot: true,
+        budget: ctx.budget,
+      },
       ctx.guc,
     )
     .await?;
@@ -525,7 +529,7 @@ async fn build_gin_pushdown(
     };
     // A partitioned scan keeps the predicate: its leaf path does not consume
     // GIN candidates.
-    if tier2.is_partitioned(meta.name.as_str()) {
+    if tier2.is_partitioned(meta.tenant_id, meta.db_id, meta.name.as_str()) {
       continue;
     }
     let scan_id = PlanId(u32::try_from(idx).unwrap_or(u32::MAX));
@@ -652,7 +656,9 @@ fn build_snapshot_source(
   }
   let (ext_meta_li, avail_meta_li, ext_func_li, ext_installed_li) = {
     let reg = engine.plugin_reg.borrow();
-    let installed_li = engine.plugin_host.installed_extension_li(&reg);
+    let installed_li = engine
+      .plugin_host
+      .installed_extension_li(&reg, auth.tenant_id, auth.db_id);
     let owner_oid = u32::try_from(auth.role_id.get()).unwrap_or(10);
     let ext_meta_li: Vec<ExtensionMeta> = installed_li
       .iter()
@@ -683,7 +689,7 @@ fn build_snapshot_source(
     (ext_meta_li, avail_meta_li, ext_func_li, installed_li)
   };
   let mut routine_li: Vec<RoutineMeta> = Vec::new();
-  for routine in engine.tier2.sql_function_li() {
+  for routine in engine.tier2.sql_function_li(auth.tenant_id, auth.db_id) {
     let sig_text = routine.sig_text();
     let namespace_oid = schema_oid_by_name(catalog, &routine.schema);
     let arg_ty_li = routine.pg_arg_oid_li();
@@ -703,7 +709,7 @@ fn build_snapshot_source(
       src: routine.body,
     });
   }
-  for func in engine.tier2.pl_function_li() {
+  for func in engine.tier2.pl_function_li(auth.tenant_id, auth.db_id) {
     let sig = pl_sig_key(&func);
     let namespace_oid = schema_oid_by_name(catalog, &sig.schema);
     let arg_ty_li = sig
@@ -793,10 +799,12 @@ fn build_snapshot_source(
 
 fn build_plugin_reg_for_query(
   engine: &EngineCtx,
+  tenant_id: anydb_base::TenantId,
+  db_id: anydb_base::DatabaseId,
   pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
   guc: &HashMap<String, String>,
 ) -> Rc<RefCell<PluginRegistry>> {
-  let sql_li = engine.tier2.sql_function_li();
+  let sql_li = engine.tier2.sql_function_li(tenant_id, db_id);
   if sql_li.is_empty() && guc.is_empty() {
     return Rc::clone(&engine.plugin_reg);
   }
@@ -927,6 +935,7 @@ pub(crate) fn build_sys_host_for_parts(
   catalog: &EmbedCatalog,
   guc: &HashMap<String, String>,
   backend_pid: i32,
+  budget: TimeoutBudget,
 ) -> Rc<PgHost> {
   let source = build_snapshot_source(engine, auth, catalog);
   let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
@@ -954,14 +963,15 @@ pub(crate) fn build_sys_host_for_parts(
   let sys_ctx = sys_ctx
     .with_usage(UsageSnapshot::default())
     .with_advisory(Rc::clone(&engine.advisory))
-    .with_sequence(Rc::clone(&engine.sequence));
+    .with_sequence(Rc::clone(&engine.sequence))
+    .with_sequence_refill(engine.sequence_refill_hook(budget));
   let reg_guc = Rc::clone(&engine.plugin_reg);
   let host_guc = Rc::clone(&engine.plugin_host);
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
     let mut reg = reg_guc.borrow_mut();
     host_guc.sync_guc_to_abi(name, value, &mut reg);
   });
-  let plugin_reg = build_plugin_reg_for_query(engine, None, guc);
+  let plugin_reg = build_plugin_reg_for_query(engine, auth.tenant_id, auth.db_id, None, guc);
   let host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
     .with_plugin_reg(plugin_reg)
     .with_guc_cb(guc_cb);
@@ -987,7 +997,13 @@ fn build_sys_host_with_pl(
     let mut reg = reg_for_abi.borrow_mut();
     host_guc.sync_guc_to_abi(name, value, &mut reg);
   });
-  let plugin_reg = build_plugin_reg_for_query(ctx.engine, pl_host_cell, ctx.guc);
+  let plugin_reg = build_plugin_reg_for_query(
+    ctx.engine,
+    ctx.auth.tenant_id,
+    ctx.auth.db_id,
+    pl_host_cell,
+    ctx.guc,
+  );
   let mut host = SysEvalHost::new(PgSysViewProvider::new(ctx.sys_context(now_sec()), source))
     .with_plugin_reg(plugin_reg)
     .with_guc_cb(guc_cb)
@@ -1090,14 +1106,19 @@ fn make_leaf_fn(
   for node in plan_ref_scan.node_li.iter() {
     if let PlanNode::Scan(scan) = node
       && let Some(meta) = table_map.get(&scan.table_id)
-      && tier2_snapshot.is_partitioned(meta.name.as_str())
+      && tier2_snapshot.is_partitioned(meta.tenant_id, meta.db_id, meta.name.as_str())
     {
       let dir_borrow = dir.borrow();
-      let mut stack = tier2_snapshot.partition_child_li(meta.name.as_str());
+      let mut stack =
+        tier2_snapshot.partition_child_li(meta.tenant_id, meta.db_id, meta.name.as_str());
       let mut child_li = Vec::new();
       while let Some(route) = stack.pop() {
-        if tier2_snapshot.is_partitioned(&route.child_name) {
-          stack.extend(tier2_snapshot.partition_child_li(&route.child_name));
+        if tier2_snapshot.is_partitioned(meta.tenant_id, meta.db_id, &route.child_name) {
+          stack.extend(tier2_snapshot.partition_child_li(
+            meta.tenant_id,
+            meta.db_id,
+            &route.child_name,
+          ));
           continue;
         }
         if let Some(child) = dir_borrow.table(auth.tenant_id, auth.db_id, &route.child_name) {

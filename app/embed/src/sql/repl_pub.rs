@@ -362,7 +362,10 @@ fn pub_included_table_li(
   let mut seen = HashSet::new();
   let mut table_li = Vec::new();
   for (table_name, table) in dir.table_li(auth.tenant_id, auth.db_id) {
-    if engine.tier2.is_partitioned(table_name) {
+    if engine
+      .tier2
+      .is_partitioned(auth.tenant_id, auth.db_id, table_name)
+    {
       continue;
     }
     let schema = dir

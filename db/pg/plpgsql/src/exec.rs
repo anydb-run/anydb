@@ -1341,6 +1341,14 @@ fn catch_error<H: PlSqlHost>(
   host: &mut H,
   error: &Error,
 ) -> Result<Option<u32>> {
+  // A sequence refill is a cooperative retry signal, not a condition a
+  // PL/pgSQL `EXCEPTION` handler may intercept: the async caller reserves the
+  // value and reruns the routine from its start.
+  if matches!(error, Error::SequenceRefill) {
+    state.unwind_all(host, false)?;
+    state.handler_li.clear();
+    return Ok(None);
+  }
   let mut diag = error.to_diag();
   if diag.context.is_none() {
     let name = if func.name.is_empty() {

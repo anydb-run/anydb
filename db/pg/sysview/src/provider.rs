@@ -85,12 +85,41 @@ impl SysViewHostSpi for PgSysViewProvider {
       Ok(())
     }
   }
+
+  fn refill_sequence(&self) -> impl Future<Output = ExecResult<()>> {
+    let hook = self.ctx.sequence_refill.clone();
+    async move {
+      let Some(hook) = hook else {
+        return Err(ExecError::SequenceRefill);
+      };
+      hook.call().await.map_err(to_exec_error)
+    }
+  }
+
+  fn begin_eval(&self) {
+    if let Some(state) = &self.ctx.sequence {
+      state.borrow_mut().begin_eval();
+    }
+  }
+
+  fn reset_eval_cursor(&self) {
+    if let Some(state) = &self.ctx.sequence {
+      state.borrow_mut().reset_eval_cursor();
+    }
+  }
+
+  fn finish_eval(&self) {
+    if let Some(state) = &self.ctx.sequence {
+      state.borrow_mut().finish_eval();
+    }
+  }
 }
 
 /// Maps a system-view failure into the executor diagnostic carrier.
 fn to_exec_error(err: Error) -> ExecError {
   match err {
     Error::LockNotAvailable(_) => ExecError::AdvisoryLockWait,
+    Error::SequenceRefill => ExecError::SequenceRefill,
     _ => ExecError::SysView {
       sqlstate: err.sqlstate(),
       message: err.to_string(),

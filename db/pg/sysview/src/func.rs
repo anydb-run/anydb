@@ -119,7 +119,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           self.ctx.session.db_id,
           schema_id,
           &name,
-        );
+        )?;
         Ok(OwnedDatum::Int8(next))
       }
       "pg_tablespace_location" => Ok(datum::text("")),

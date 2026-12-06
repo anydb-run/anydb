@@ -36,6 +36,9 @@ pub enum Error {
   /// An advisory lock is already held by another session.
   #[error("advisory lock is not available: {0}")]
   LockNotAvailable(String),
+  /// A distributed sequence has no pre-allocated value yet.
+  #[error("distributed sequence refill is required")]
+  SequenceRefill,
   /// A shared `EXPLAIN` or writer failure.
   #[error(transparent)]
   Gen(#[from] anydb_gen::Error),
@@ -57,6 +60,7 @@ impl Error {
       Self::ReadOnly(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::InvalidArgument { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::LockNotAvailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
+      Self::SequenceRefill => anydb_base::SQLSTATE_INTERNAL_ERROR,
       Self::Gen(err) => err.sqlstate(),
       Self::PgGen(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),

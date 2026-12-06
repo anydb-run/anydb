@@ -98,18 +98,55 @@ impl<B: KvClient> Catalog<B> {
     ext_li: &TableExtList,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    self
+      .move_table_bundle(src_schema, meta, catalog_epoch, ext_li, &[], budget)
+      .await
+  }
+
+  /// Moves one table descriptor together with dependent metadata objects in a
+  /// single atomic transaction.
+  ///
+  /// `meta_move_li` carries policy, trigger and other object rows whose
+  /// `schema_id` is the destination schema; each row is deleted from
+  /// `src_schema` and written to its own `schema_id`.
+  pub async fn move_table_bundle(
+    &self,
+    src_schema: SchemaId,
+    meta: &TableMeta,
+    catalog_epoch: u64,
+    ext_li: &TableExtList,
+    meta_move_li: &[(MetaKind, MetaObject)],
+    budget: TimeoutBudget,
+  ) -> Result<()> {
     if src_schema == meta.schema_id {
       return self
         .put_table_with_ext(meta, catalog_epoch, ext_li, budget)
         .await;
     }
     validate_table(meta)?;
+    for (_, obj) in meta_move_li {
+      if obj.tenant_id != meta.tenant_id || obj.db_id != meta.db_id {
+        return Err(Error::CorruptValue);
+      }
+    }
     let start_ts = self.backend.tso().await?;
     let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
     if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
       return Err(Error::DatabaseNotFound {
         tenant_id: meta.tenant_id,
         db_id: meta.db_id,
+      });
+    }
+    let dst_schema_key = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    if self
+      .get_at(&dst_schema_key, start_ts, budget)
+      .await?
+      .is_none()
+    {
+      return Err(Error::SchemaNotFound {
+        tenant_id: meta.tenant_id,
+        db_id: meta.db_id,
+        schema_id: meta.schema_id,
       });
     }
     let old_key = TableKey::new(meta.tenant_id, meta.db_id, src_schema, meta.table_id);
@@ -129,6 +166,7 @@ impl<B: KvClient> Catalog<B> {
     );
     let mut mutation_li = vec![
       MutationEntry::lock(&db_row_key),
+      MutationEntry::lock(&dst_schema_key),
       MutationEntry::delete(&old_obj),
       MutationEntry::put(&new_obj, &meta.encode_with_ext(catalog_epoch, ext_li)?)
         .with_assertion(Assertion::NotExist),
@@ -143,6 +181,24 @@ impl<B: KvClient> Catalog<B> {
           meta.table_id.get(),
         ),
       ));
+    }
+    for (kind, obj) in meta_move_li {
+      let old_meta = meta_object_key(
+        kind.table_id(),
+        obj.tenant_id.get(),
+        obj.db_id.get(),
+        src_schema.get(),
+        obj.object_id,
+      );
+      let new_meta = meta_object_key(
+        kind.table_id(),
+        obj.tenant_id.get(),
+        obj.db_id.get(),
+        obj.schema_id.get(),
+        obj.object_id,
+      );
+      mutation_li.push(MutationEntry::delete(&old_meta));
+      mutation_li.push(MutationEntry::put(&new_meta, &obj.encode()?));
     }
     self
       .mutate_at(start_ts, mutation_li, &new_obj, budget)
@@ -164,16 +220,52 @@ impl<B: KvClient> Catalog<B> {
     pg_oid: u32,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let mut key_li = vec![obj_key(
+    self
+      .delete_table_bundle(tenant_id, db_id, schema_id, table_id, pg_oid, &[], budget)
+      .await
+  }
+
+  /// Deletes one table descriptor, its reverse OID row, and every dependent
+  /// metadata object in a single atomic transaction.
+  pub async fn delete_table_bundle(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    table_id: TableId,
+    pg_oid: u32,
+    meta_del_li: &[(MetaKind, u64)],
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let start_ts = self.backend.tso().await?;
+    let db_row_key = db_key(tenant_id.get(), db_id.get());
+    let obj = obj_key(
       tenant_id.get(),
       db_id.get(),
       schema_id.get(),
       table_id.get(),
-    )];
+    );
+    let mut mutation_li = vec![
+      MutationEntry::lock(&db_row_key),
+      MutationEntry::delete(&obj),
+    ];
     if pg_oid != 0 {
-      key_li.push(oid_key(tenant_id.get(), db_id.get(), pg_oid));
+      mutation_li.push(MutationEntry::delete(&oid_key(
+        tenant_id.get(),
+        db_id.get(),
+        pg_oid,
+      )));
     }
-    self.delete_raw_li(&key_li, budget).await?;
+    for (kind, object_id) in meta_del_li {
+      mutation_li.push(MutationEntry::delete(&meta_object_key(
+        kind.table_id(),
+        tenant_id.get(),
+        db_id.get(),
+        schema_id.get(),
+        *object_id,
+      )));
+    }
+    self.mutate_at(start_ts, mutation_li, &obj, budget).await?;
     self
       .cache
       .remove(TableKey::new(tenant_id, db_id, schema_id, table_id));

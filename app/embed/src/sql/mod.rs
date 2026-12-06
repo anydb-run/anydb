@@ -7,6 +7,8 @@
 
 use anydb_parser::{CreateObject, Node, NodeId};
 use anydb_pg_proto::pg_error;
+
+use crate::catalog_store::live_routine_sig_li;
 mod ddl;
 pub(crate) mod dml;
 pub(crate) mod exec_bridge;
@@ -76,9 +78,9 @@ use self::{
   repl_pub::try_exec_repl_pub_query,
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx},
+  engine::{EmbedCatalog, EngineCtx, SequenceEvalGuard},
   metric::RuntimeMetric,
-  tier2::{GinDocAllocator, GinInflightGuard, GinOp, GinPending, GinWriteCtx},
+  tier2::{GinDocAllocator, GinInflightGuard, GinOp, GinPending, GinWriteCtx, Tier2Error},
 };
 
 /// GUC controlling deferred identity allocation.
@@ -902,7 +904,10 @@ impl EmbedSqlSession {
 
   /// Routes one key through the partition directory of `table`.
   pub fn partition_for(&self, table: &str, key: i64) -> Option<Result<i64, String>> {
-    self.engine.tier2.partition_for(table, key)
+    self
+      .engine
+      .tier2
+      .partition_for(self.auth.tenant_id, self.auth.db_id, table, key)
   }
 
   /// Evaluates the row-security policies of `table` for the session role.
@@ -1204,7 +1209,7 @@ impl EmbedSqlSession {
       }
 
       if is_ddl_keyword(text) {
-        let catalog = pinned(|| self.catalog_snapshot()).await?;
+        let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
         let explicit = self.txn_state == TransactionStatus::InTransaction;
         if self.txn.is_none() {
           self.txn = Some(Rc::new(Mutex::new(
@@ -1264,10 +1269,13 @@ impl EmbedSqlSession {
                 && let Err(err) = pinned(|| self.commit_txn(txn_rc)).await
               {
                 self.gin_discard();
+                let _ = pinned(|| self.abort_statement()).await;
                 return Err(store_diag(err));
               }
               self.release_xact_advisory();
             }
+            // Publish the new epoch only after the storage commit succeeded.
+            self.engine.bump_catalog_epoch();
             self.cached_catalog = None;
             self.out_tag = tag;
             return Ok(());
@@ -1332,12 +1340,59 @@ impl EmbedSqlSession {
         || util::has_kw_prefix(text, &["CREATE", "OR", "REPLACE", "PROCEDURE"]))
       && is_plpgsql_routine(text);
     if is_fn || is_proc {
-      let sig_text = self
+      let (sig_text, sig) = self
         .engine
         .tier2
-        .register_function_sig(text, replace)
+        .function_sig_key(text)
         .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
+      let local_exists =
+        self
+          .engine
+          .tier2
+          .routine_sig_exists(self.auth.tenant_id, self.auth.db_id, &sig);
+      let routine_schema_id = ddl::schema_id_for_name(&self.engine, &self.auth, &sig.schema)?;
+      // Another node may have persisted this signature in `SYS_META_EXT`
+      // without this core observing the invalidation yet.
+      let live_object_id = if local_exists {
+        None
+      } else {
+        live_routine_sig_li(
+          &self.engine.catalog,
+          self.auth.tenant_id,
+          self.auth.db_id,
+          routine_schema_id,
+          budget,
+        )
+        .await
+        .map_err(store_diag)?
+        .into_iter()
+        .find(|(stored_sig, _)| stored_sig.eq_ignore_ascii_case(&sig_text))
+        .map(|(_, object_id)| object_id)
+      };
+      if !replace && (local_exists || live_object_id.is_some()) {
+        return Err(pg_error(
+          "42723",
+          format!("function \"{sig_text}\" already exists"),
+        ));
+      }
+      // Reuse the existing catalog identity on `OR REPLACE` so the persisted
+      // row is updated instead of duplicated.
+      if let Some(object_id) = live_object_id {
+        self.engine.tier2.record_routine_meta(
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &sig_text,
+          routine_schema_id,
+          object_id,
+        );
+      }
+      // Persist first, then apply to the in-memory routine registry.
       ddl::persist_routine_obj(&self.engine, &self.auth, &sig_text, text, budget).await?;
+      self
+        .engine
+        .tier2
+        .register_function_sig(self.auth.tenant_id, self.auth.db_id, text, true)
+        .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
       self.engine.bump_catalog_epoch();
       self.cached_catalog = None;
       self.out_tag = String::from(if is_fn {
@@ -1350,7 +1405,11 @@ impl EmbedSqlSession {
     if starts_with_kw(text, "CALL") {
       let name = routine_name(text)
         .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing routine name"))?;
-      if !self.engine.tier2.has_function(&name) {
+      if !self
+        .engine
+        .tier2
+        .has_function(self.auth.tenant_id, self.auth.db_id, &name)
+      {
         return Err(pg_error(
           anydb_pg_err::SQLSTATE_UNDEFINED_FUNCTION,
           format!("procedure \"{name}\" does not exist"),
@@ -1362,7 +1421,10 @@ impl EmbedSqlSession {
     }
     if is_simple_select_call(text)
       && let Some(name) = routine_name(text)
-      && self.engine.tier2.has_function(&name)
+      && self
+        .engine
+        .tier2
+        .has_function(self.auth.tenant_id, self.auth.db_id, &name)
     {
       let scalar = self.run_pl_routine(text, Some(&name), budget).await?;
       let value = scalar.unwrap_or(OwnedDatum::Null);
@@ -1442,39 +1504,67 @@ impl EmbedSqlSession {
         &self.auth,
         self.bypass_rls,
         &mut guard,
-        true,
+        dml::PlHostOpts {
+          full_snapshot: true,
+          budget,
+        },
         &self.guc,
       )
       .await?;
-      let res = match routine {
-        Some(name) => self
-          .engine
-          .tier2
-          .invoke_function_with_host(name, &[], &mut host)
-          .unwrap_or_else(|| Err(format!("function \"{name}\" does not exist")))
-          .map(|cr| cr.scalar),
-        None => self
-          .engine
-          .tier2
-          .run_do_with_host(text, &mut host)
-          .map(|_| None),
+      let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
+      let scalar = loop {
+        let res = match routine {
+          Some(name) => self
+            .engine
+            .tier2
+            .invoke_function_with_host(self.auth.tenant_id, self.auth.db_id, name, &[], &mut host)
+            .unwrap_or_else(|| {
+              Err(Tier2Error::message(format!(
+                "function \"{name}\" does not exist"
+              )))
+            })
+            .map(|cr| cr.scalar),
+          None => self
+            .engine
+            .tier2
+            .run_do_with_host(text, &mut host)
+            .map(|_| None),
+        };
+        match res {
+          Ok(scalar) => break scalar,
+          Err(Tier2Error::SequenceRefill) => {
+            if let Err(err) = self.engine.refill_sequence_pending(budget).await {
+              return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
+            }
+            self.engine.sequence.borrow_mut().reset_eval_cursor();
+            // A fresh host discards every staged write and notice from the
+            // interrupted attempt before the routine is rerun.
+            host = build_pl_host(
+              &self.engine,
+              &self.auth,
+              self.bypass_rls,
+              &mut guard,
+              dml::PlHostOpts {
+                full_snapshot: true,
+                budget,
+              },
+              &self.guc,
+            )
+            .await?;
+          }
+          Err(err) => return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string())),
+        }
       };
-      match res {
-        Ok(scalar) => {
-          flush_pl_host(
-            &self.engine,
-            &mut host,
-            &mut guard,
-            &self.gin_pending,
-            budget,
-          )
-          .await?;
-          (Ok(scalar), host.txn_commit, host.txn_rollback)
-        }
-        Err(err) => {
-          return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err));
-        }
-      }
+      drop(eval_guard);
+      flush_pl_host(
+        &self.engine,
+        &mut host,
+        &mut guard,
+        &self.gin_pending,
+        budget,
+      )
+      .await?;
+      (Ok(scalar), host.txn_commit, host.txn_rollback)
     };
     if host_rollback {
       self.release_xact_advisory();
@@ -2171,10 +2261,10 @@ impl EmbedSqlSession {
     }
   }
 
-  async fn catalog_snapshot(&mut self) -> PgResult<Rc<EmbedCatalog>> {
+  async fn catalog_snapshot(&mut self, budget: TimeoutBudget) -> PgResult<Rc<EmbedCatalog>> {
     self
       .engine
-      .sync_catalog_if_dirty()
+      .sync_catalog_if_dirty_budget(budget)
       .await
       .map_err(store_diag)?;
     let epoch = self.engine.catalog_epoch();
@@ -2188,7 +2278,7 @@ impl EmbedSqlSession {
     let database = self
       .engine
       .catalog
-      .get_database(tenant_id, db_id, TimeoutBudget::empty())
+      .get_database(tenant_id, db_id, budget)
       .await
       .map_err(store_diag)?
       .unwrap_or_else(|| DatabaseMeta {
@@ -2207,13 +2297,13 @@ impl EmbedSqlSession {
     let role_li = self
       .engine
       .catalog
-      .list_role_li(tenant_id, TimeoutBudget::empty())
+      .list_role_li(tenant_id, budget)
       .await
       .map_err(store_diag)?;
     let raw_member_li = self
       .engine
       .catalog
-      .list_role_member_li(tenant_id, TimeoutBudget::empty())
+      .list_role_member_li(tenant_id, budget)
       .await
       .map_err(store_diag)?;
     let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
@@ -2389,7 +2479,7 @@ impl EmbedSqlSession {
       param_li,
       result_fmt_li,
     } = req;
-    let catalog = pinned(|| self.catalog_snapshot()).await?;
+    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
     let entry = self.bind_cached(&catalog, sql)?;
     self
       .run_plan(PlanRunArgs {
@@ -3358,7 +3448,7 @@ impl SqlSessionSpi for EmbedSqlSession {
         )
       })
     };
-    let catalog = self.catalog_snapshot().await?;
+    let catalog = self.catalog_snapshot(timeout).await?;
     if let Some((inferred_param_li, col_name_li, col_ty_li)) =
       self.cte_dml_describe(&catalog, text).await?
     {
@@ -3590,7 +3680,7 @@ impl SqlSessionSpi for EmbedSqlSession {
             return Err(failed_txn_diag());
           }
           self.reset_output();
-          let catalog = self.catalog_snapshot().await?;
+          let catalog = self.catalog_snapshot(budget).await?;
           let plan = match cached_plan {
             Some(hit) => hit,
             None => {
@@ -3631,7 +3721,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           }
           outcome?;
         } else {
-          let catalog = self.catalog_snapshot().await?;
+          let catalog = self.catalog_snapshot(budget).await?;
           let param_li = if !param_val_li.is_empty() {
             match cached_plan {
               Some(hit) => {

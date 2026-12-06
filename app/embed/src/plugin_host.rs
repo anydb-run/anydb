@@ -3,7 +3,7 @@
 use core::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
-use anydb_base::{SchemaId, SqlType};
+use anydb_base::{DatabaseId, SchemaId, SqlType, TenantId};
 use anydb_pg_err::SQLSTATE_FEATURE_NOT_SUPPORTED;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
@@ -74,8 +74,10 @@ pub struct EmbedPluginHost {
   abi: RefCell<PgAbiHost>,
   native_abi_enabled: Cell<bool>,
   c_func_li: RefCell<Vec<PersistedCFunc>>,
-  ext_meta_map: RefCell<HashMap<String, (SchemaId, u64)>>,
-  c_func_meta_map: RefCell<HashMap<String, (SchemaId, u64)>>,
+  /// Full local installation records per `(tenant, database, name)`.
+  ext_map: RefCell<HashMap<(TenantId, DatabaseId, String), PersistedExtension>>,
+  ext_meta_map: RefCell<HashMap<(TenantId, DatabaseId, String), (SchemaId, u64)>>,
+  c_func_meta_map: RefCell<HashMap<(TenantId, DatabaseId, String), (SchemaId, u64)>>,
 }
 
 impl Default for EmbedPluginHost {
@@ -95,6 +97,7 @@ impl EmbedPluginHost {
       abi,
       native_abi_enabled: Cell::new(cfg!(feature = "pg_abi")),
       c_func_li: RefCell::new(Vec::new()),
+      ext_map: RefCell::new(HashMap::default()),
       ext_meta_map: RefCell::new(HashMap::default()),
       c_func_meta_map: RefCell::new(HashMap::default()),
     }
@@ -258,9 +261,172 @@ impl EmbedPluginHost {
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
   }
 
-  /// Installed extensions merged from the per-core registry.
-  pub fn installed_extension_li(&self, registry: &PluginRegistry) -> Vec<InstalledExtension> {
-    registry.installed_li()
+  /// Installed extensions visible inside one `(tenant, database)` pair.
+  ///
+  /// The shared registry holds one runtime entry per extension name, while
+  /// `SYS_META_EXT` records which databases installed it. Filtering here keeps
+  /// `pg_extension` from leaking another database's installation.
+  pub fn installed_extension_li(
+    &self,
+    registry: &PluginRegistry,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> Vec<InstalledExtension> {
+    let local = self.ext_meta_map.borrow();
+    let records = self.ext_map.borrow();
+    registry
+      .installed_li()
+      .into_iter()
+      .filter(|ext| {
+        let key = normalize_ext_name(&ext.name);
+        if local.contains_key(&(tenant_id, db_id, key.clone())) {
+          return true;
+        }
+        // Auto-installed plugins never write a catalog row, so they have no
+        // owning database and stay visible everywhere.
+        !local.keys().any(|(_, _, name)| *name == key)
+      })
+      .map(|mut ext| {
+        if let Some(record) = records.get(&(tenant_id, db_id, normalize_ext_name(&ext.name))) {
+          ext.schema.clone_from(&record.schema);
+          ext.version.clone_from(&record.version);
+          ext.relocatable = record.relocatable;
+          ext.comment.clone_from(&record.comment);
+        }
+        ext
+      })
+      .collect()
+  }
+
+  /// Records the full local installation record of one extension.
+  pub(crate) fn record_ext_record(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ext: &PersistedExtension,
+  ) {
+    self.ext_map.borrow_mut().insert(
+      (tenant_id, db_id, normalize_ext_name(&ext.name)),
+      ext.clone(),
+    );
+  }
+
+  /// Removes one local installation record.
+  pub(crate) fn take_ext_record(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<PersistedExtension> {
+    self
+      .ext_map
+      .borrow_mut()
+      .remove(&(tenant_id, db_id, normalize_ext_name(name)))
+  }
+
+  /// Returns the local installation record of one extension.
+  pub(crate) fn ext_record_of(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<PersistedExtension> {
+    self
+      .ext_map
+      .borrow()
+      .get(&(tenant_id, db_id, normalize_ext_name(name)))
+      .cloned()
+  }
+
+  /// Drops every extension and C-function state owned by one database.
+  ///
+  /// The shared registry keeps one runtime entry per extension name, so an
+  /// extension is unloaded only when no other database still references it.
+  pub(crate) fn drop_db_state(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    registry: &mut PluginRegistry,
+  ) {
+    let ext_name_li: Vec<String> = self
+      .ext_meta_map
+      .borrow()
+      .keys()
+      .filter(|(tid, db, _)| *tid == tenant_id && *db == db_id)
+      .map(|(_, _, name)| name.clone())
+      .collect();
+    let c_func_name_li: Vec<String> = self
+      .c_func_meta_map
+      .borrow()
+      .keys()
+      .filter(|(tid, db, _)| *tid == tenant_id && *db == db_id)
+      .map(|(_, _, name)| name.clone())
+      .collect();
+    self
+      .ext_meta_map
+      .borrow_mut()
+      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+    self
+      .ext_map
+      .borrow_mut()
+      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+    self
+      .c_func_meta_map
+      .borrow_mut()
+      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+    for name in ext_name_li {
+      if !self.other_db_ext_reference(tenant_id, db_id, &name) {
+        let _ = registry.drop_extension(&name, true);
+      }
+    }
+    for name in c_func_name_li {
+      if !self.other_db_c_func_reference(tenant_id, db_id, &name) {
+        self.remove_c_func(&name);
+      }
+    }
+  }
+
+  /// Whether one database installed `name`.
+  pub(crate) fn is_ext_installed(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> bool {
+    self
+      .ext_meta_map
+      .borrow()
+      .contains_key(&(tenant_id, db_id, normalize_ext_name(name)))
+  }
+
+  /// Whether any other database still references the extension `name`.
+  pub(crate) fn other_db_ext_reference(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> bool {
+    let key = normalize_ext_name(name);
+    self
+      .ext_meta_map
+      .borrow()
+      .keys()
+      .any(|(tid, db, ext)| *ext == key && !(*tid == tenant_id && *db == db_id))
+  }
+
+  /// Whether any other database still references the C function `name`.
+  pub(crate) fn other_db_c_func_reference(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> bool {
+    let key = name.to_ascii_lowercase();
+    self
+      .c_func_meta_map
+      .borrow()
+      .keys()
+      .any(|(tid, db, func)| *func == key && !(*tid == tenant_id && *db == db_id))
   }
 
   /// Available extensions merged across built-in Rust plugins and discovered `.control` manifests.
@@ -288,78 +454,150 @@ impl EmbedPluginHost {
     out
   }
 
-  /// Looks up a recorded C-function descriptor by lower-cased name.
-  pub(crate) fn c_func_by_name(&self, name: &str) -> Option<PersistedCFunc> {
-    let lower = name.to_ascii_lowercase();
-    self
-      .c_func_li
-      .borrow()
-      .iter()
-      .find(|cf| cf.name == lower)
-      .cloned()
-  }
-
   /// Records `(schema_id, object_id)` of a persisted extension.
-  pub(crate) fn record_ext_meta(&self, name: &str, schema_id: SchemaId, object_id: u64) {
-    self
-      .ext_meta_map
-      .borrow_mut()
-      .insert(normalize_ext_name(name), (schema_id, object_id));
+  pub(crate) fn record_ext_meta(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+    schema_id: SchemaId,
+    object_id: u64,
+  ) {
+    self.ext_meta_map.borrow_mut().insert(
+      (tenant_id, db_id, normalize_ext_name(name)),
+      (schema_id, object_id),
+    );
   }
 
   /// Returns `(schema_id, object_id)` of a persisted extension.
-  pub(crate) fn ext_meta_of(&self, name: &str) -> Option<(SchemaId, u64)> {
+  pub(crate) fn ext_meta_of(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<(SchemaId, u64)> {
     self
       .ext_meta_map
       .borrow()
-      .get(&normalize_ext_name(name))
+      .get(&(tenant_id, db_id, normalize_ext_name(name)))
       .copied()
   }
 
   /// Removes and returns `(schema_id, object_id)` of a persisted extension.
-  pub(crate) fn take_ext_meta(&self, name: &str) -> Option<(SchemaId, u64)> {
+  pub(crate) fn take_ext_meta(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<(SchemaId, u64)> {
     self
       .ext_meta_map
       .borrow_mut()
-      .remove(&normalize_ext_name(name))
+      .remove(&(tenant_id, db_id, normalize_ext_name(name)))
+  }
+
+  /// Lists `(name, object_id)` of every extension installed in one schema.
+  pub(crate) fn ext_li_in_schema(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+  ) -> Vec<(String, u64)> {
+    self
+      .ext_meta_map
+      .borrow()
+      .iter()
+      .filter(|((tid, db, _), (sid, _))| *tid == tenant_id && *db == db_id && *sid == schema_id)
+      .map(|((_, _, name), (_, oid))| (name.clone(), *oid))
+      .collect()
   }
 
   /// Records `(schema_id, object_id)` of a persisted C function.
-  pub(crate) fn record_c_func_meta(&self, name: &str, schema_id: SchemaId, object_id: u64) {
-    self
-      .c_func_meta_map
-      .borrow_mut()
-      .insert(name.to_ascii_lowercase(), (schema_id, object_id));
+  pub(crate) fn record_c_func_meta(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+    schema_id: SchemaId,
+    object_id: u64,
+  ) {
+    self.c_func_meta_map.borrow_mut().insert(
+      (tenant_id, db_id, name.to_ascii_lowercase()),
+      (schema_id, object_id),
+    );
   }
 
   /// Returns `(schema_id, object_id)` of a persisted C function.
-  pub(crate) fn c_func_meta_of(&self, name: &str) -> Option<(SchemaId, u64)> {
+  pub(crate) fn c_func_meta_of(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<(SchemaId, u64)> {
     self
       .c_func_meta_map
       .borrow()
-      .get(&name.to_ascii_lowercase())
+      .get(&(tenant_id, db_id, name.to_ascii_lowercase()))
       .copied()
   }
 
-  /// Reconciles persisted extensions and loaded C functions into `registry`.
-  pub(crate) fn restore_catalog_extensions(
+  /// Removes and returns `(schema_id, object_id)` of a persisted C function.
+  pub(crate) fn take_c_func_meta(
     &self,
-    ext_li: &[(SchemaId, u64, PersistedExtension)],
-    c_li: &[(SchemaId, u64, PersistedCFunc)],
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<(SchemaId, u64)> {
+    self
+      .c_func_meta_map
+      .borrow_mut()
+      .remove(&(tenant_id, db_id, name.to_ascii_lowercase()))
+  }
+
+  /// Lists `(name, object_id)` of every C function registered in one schema.
+  pub(crate) fn c_func_li_in_schema(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+  ) -> Vec<(String, u64)> {
+    self
+      .c_func_meta_map
+      .borrow()
+      .iter()
+      .filter(|((tid, db, _), (sid, _))| *tid == tenant_id && *db == db_id && *sid == schema_id)
+      .map(|((_, _, name), (_, oid))| (name.clone(), *oid))
+      .collect()
+  }
+
+  /// Removes one loaded C function from the host records.
+  pub(crate) fn remove_c_func(&self, name: &str) {
+    let lower = name.to_ascii_lowercase();
+    self.c_func_li.borrow_mut().retain(|cf| cf.name != lower);
+  }
+
+  /// Reconciles persisted extensions and loaded C functions into `registry`.
+  pub(crate) fn restore_catalog_ext_li(
+    &self,
+    ext_li: &[(TenantId, DatabaseId, SchemaId, u64, PersistedExtension)],
+    c_li: &[(TenantId, DatabaseId, SchemaId, u64, PersistedCFunc)],
     registry: &mut PluginRegistry,
   ) {
     let mut prev_ext = self.ext_meta_map.borrow_mut();
-    for (name, _) in prev_ext.drain() {
+    for ((_, _, name), _) in prev_ext.drain() {
       let still_present = ext_li
         .iter()
-        .any(|(_, _, ext)| normalize_ext_name(&ext.name) == name);
+        .any(|(_, _, _, _, ext)| normalize_ext_name(&ext.name) == name);
       if !still_present {
         let _ = registry.drop_extension(&name, true);
       }
     }
-    for (schema_id, object_id, ext) in ext_li {
+    let mut ext_records = self.ext_map.borrow_mut();
+    ext_records.clear();
+    for (tenant_id, db_id, schema_id, object_id, ext) in ext_li {
       let key = normalize_ext_name(&ext.name);
-      prev_ext.insert(key.clone(), (*schema_id, *object_id));
+      prev_ext.insert((*tenant_id, *db_id, key.clone()), (*schema_id, *object_id));
+      ext_records.insert((*tenant_id, *db_id, key.clone()), ext.clone());
       if ext.from_native_abi {
         if let Some(existing) = registry.installed(&key)
           && (existing.schema != ext.schema || existing.version != ext.version)
@@ -401,8 +639,11 @@ impl EmbedPluginHost {
     self.c_func_li.borrow_mut().clear();
     let mut cf_map = self.c_func_meta_map.borrow_mut();
     cf_map.clear();
-    for (schema_id, object_id, cf) in c_li {
-      cf_map.insert(cf.name.to_ascii_lowercase(), (*schema_id, *object_id));
+    for (tenant_id, db_id, schema_id, object_id, cf) in c_li {
+      cf_map.insert(
+        (*tenant_id, *db_id, cf.name.to_ascii_lowercase()),
+        (*schema_id, *object_id),
+      );
       let _ = self.load_c_func(
         CFuncLoadReq {
           sql_name: cf.name.clone(),

@@ -176,6 +176,14 @@ pub enum Error {
   /// Blocking advisory lock is currently held by another session (`55P03`).
   #[error("could not obtain advisory lock")]
   AdvisoryLockWait,
+
+  /// A distributed sequence has no pre-allocated value yet.
+  ///
+  /// The synchronous expression evaluator cannot perform the KV round trip a
+  /// `nextval` needs, so it reports this cooperative signal and the enclosing
+  /// async operator reserves a value before retrying.
+  #[error("distributed sequence refill is required")]
+  SequenceRefill,
 }
 
 impl Error {
@@ -209,6 +217,7 @@ impl Error {
       Self::NullValueNotAllowed(_) => "22004",
       Self::InvalidWindowFrame(_) => "22013",
       Self::AdvisoryLockWait => anydb_base::SQLSTATE_LOCK_NOT_AVAILABLE,
+      Self::SequenceRefill => "XX000",
       Self::PolicyViolation => anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::LimitExceedsTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,

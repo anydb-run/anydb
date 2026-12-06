@@ -37,8 +37,11 @@ pub use relation::{
   RELATION_LI, RelKind, RelSource, RelationSpec, is_billing_view, is_tenant_scope_view, relation,
   relation_by_oid, relation_in, relation_li_in,
 };
-pub use scan::{Lookup, SysContext, SysPredicate, VirtualSysTableScan, billing_scan, count_row};
-pub use sequence::SequenceState;
+pub use scan::{
+  Lookup, SequenceRefillFuture, SequenceRefillHook, SysContext, SysPredicate, VirtualSysTableScan,
+  billing_scan, count_row,
+};
+pub use sequence::{SequenceRequest, SequenceState};
 pub use source::{
   AvailableExtensionMeta, ExtensionMeta, MetaSource, PhysicalClamp, PublicationMeta,
   PublicationTableMeta, ReplicationSlotMeta, RoutineMeta, SessionAuth, SnapshotSource,

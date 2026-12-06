@@ -4,7 +4,7 @@ use core::{mem::size_of, slice::from_ref};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, MemAutoIdStore};
-use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum, SqlType};
+use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_index::{ExprPlan, Handle, IndexEntry, IndexSpec, Row as IndexRow, compile_expr};
 use anydb_kv::KvBackend;
 use anydb_sql_dialect::SqlDialect;

@@ -15,7 +15,8 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{GeneratedKind, IndexMeta, TableMeta};
 use anydb_exec::AutoIdCache;
@@ -28,7 +29,7 @@ use anydb_fts_core::{
   TsConfig, TsQuery, TsVector, parse_or_tokenize_vector, phraseto_tsquery, plainto_tsquery,
   to_tsquery, websearch_to_tsquery,
 };
-use anydb_index::{Handle, KvHnswIndex};
+use anydb_index::{Handle, KvHnswIndex, VectorMetric};
 use anydb_kv::KvBackend;
 use anydb_parser::{
   AstArena, CreateObject, Expr, FunctionDef, Literal, Node, SetExpr, Stmt, parse as parse_pg,
@@ -41,8 +42,8 @@ use anydb_pg_binder::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsReq
 use anydb_pg_err::OidMap;
 use anydb_pg_server::notify::Notification;
 use anydb_plpgsql::{
-  CallCfg, CallResult, CompiledFunction, NoticeLevel, Record, RetKind, compile_do_block, invoke,
-  invoke_trigger,
+  CallCfg, CallResult, CompiledFunction, Error, NoticeLevel, PlSqlHost, Record, RetKind,
+  compile_do_block, invoke, invoke_trigger,
 };
 use anydb_plugin_spi::{PluginFuncDef, PluginVolatility};
 use anydb_sql_dialect::PgDialect;
@@ -59,6 +60,7 @@ use itoa::Buffer as ItoaBuffer;
 
 use crate::{
   catalog_store::{LoadedPolicy, LoadedTrigger},
+  engine::{EngineCtx, SequenceEvalGuard},
   pl_host::PlSessionHost,
   sql::{
     dml::coerce_for_column,
@@ -72,11 +74,37 @@ pub type NoticeList = Vec<(NoticeLevel, String)>;
 
 /// Failure of a Tier-2 host operation.
 #[derive(Debug)]
-pub struct Tier2Error(pub String);
+pub enum Tier2Error {
+  /// A human-readable failure.
+  Message(String),
+  /// A synchronous `nextval` awaits a distributed reservation.
+  ///
+  /// The async trigger path reserves the value and reruns the failed phase;
+  /// this variant never reaches a client diagnostic.
+  SequenceRefill,
+}
+
+impl Tier2Error {
+  /// Builds one message failure.
+  pub(crate) fn message(message: impl Into<String>) -> Self {
+    Self::Message(message.into())
+  }
+
+  /// Maps one PL/pgSQL failure, preserving the cooperative refill signal.
+  pub(crate) fn from_pl(error: anydb_plpgsql::Error) -> Self {
+    match error {
+      Error::SequenceRefill => Self::SequenceRefill,
+      other => Self::Message(other.to_string()),
+    }
+  }
+}
 
 impl fmt::Display for Tier2Error {
   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-    out.write_str(&self.0)
+    match self {
+      Self::Message(message) => out.write_str(message),
+      Self::SequenceRefill => out.write_str("sequence refill required"),
+    }
   }
 }
 
@@ -152,6 +180,17 @@ pub(crate) struct GinEntrySnapshot {
   pub phys_table_id: i64,
   pub col_id: ColId,
   pub tokenizer: TsConfig,
+  pub index_name: String,
+}
+
+/// Snapshot of one registered HNSW index definition.
+pub(crate) struct HnswEntrySnapshot {
+  pub table_id: u64,
+  pub index_id: u64,
+  pub phys_table_id: i64,
+  pub scope_id: Option<ScopeId>,
+  pub col_id: ColId,
+  pub metric: VectorMetric,
   pub index_name: String,
 }
 
@@ -321,6 +360,8 @@ pub(crate) struct StmtTriggerReq<'a> {
   pub timing: Timing,
   pub host: &'a mut PlSessionHost,
   pub capture: Option<&'a mut TransitionCapture>,
+  pub engine: &'a EngineCtx,
+  pub budget: TimeoutBudget,
 }
 
 /// Arguments for firing `BEFORE` row triggers.
@@ -332,6 +373,8 @@ pub(crate) struct BeforeRowReq<'a> {
   pub new: RowImage,
   pub target_col_li: &'a [ColId],
   pub host: &'a mut PlSessionHost,
+  pub engine: &'a EngineCtx,
+  pub budget: TimeoutBudget,
 }
 
 /// Arguments for firing `AFTER` row triggers.
@@ -344,6 +387,8 @@ pub(crate) struct AfterRowReq<'a> {
   pub target_col_li: &'a [ColId],
   pub host: &'a mut PlSessionHost,
   pub capture: Option<&'a mut TransitionCapture>,
+  pub engine: &'a EngineCtx,
+  pub budget: TimeoutBudget,
 }
 
 /// Process-local Tier-2 state owned by one engine core.
@@ -353,12 +398,14 @@ pub struct Tier2State {
   next_session: Cell<u64>,
   /// Listener sets and pending deliveries, keyed by session identifier.
   session_map: RefCell<HashMap<u64, SessionTier2>>,
-  /// Compiled PL/pgSQL routines, keyed by lower-case name.
-  func_map: RefCell<HashMap<String, CompiledFunction>>,
-  /// Raw SQL definitions of compiled routines, keyed by canonical signature string.
-  func_src_map: RefCell<HashMap<String, String>>,
-  /// Registered `LANGUAGE sql` routines, keyed by `(schema, name, arg_ty_li)`.
-  sql_func_map: RefCell<HashMap<FuncSigKey, SqlRoutine>>,
+  /// Compiled PL/pgSQL routines, keyed by `(tenant, database, lower-case name)`.
+  func_map: RefCell<HashMap<(TenantId, DatabaseId, String), CompiledFunction>>,
+  /// Raw SQL definitions of compiled routines, keyed by
+  /// `(tenant, database, canonical signature string)`.
+  func_src_map: RefCell<HashMap<(TenantId, DatabaseId, String), String>>,
+  /// Registered `LANGUAGE sql` routines, keyed by
+  /// `(tenant, database, schema, name, arg_ty_li)`.
+  sql_func_map: RefCell<HashMap<(TenantId, DatabaseId, FuncSigKey), SqlRoutine>>,
   /// Trigger descriptors of one table, keyed by logical table id.
   trigger_map: RefCell<HashMap<u64, Vec<TriggerMeta>>>,
   /// Object identifiers of persisted triggers, keyed by `(table_id, lower_name)`.
@@ -367,10 +414,12 @@ pub struct Tier2State {
   policy_map: RefCell<HashMap<u64, Vec<RlsPolicy>>>,
   /// Object identifiers of persisted policies, keyed by `(table_id, lower_name)`.
   policy_id_map: RefCell<HashMap<(u64, String), u64>>,
-  /// Persisted `(schema_id, object_id)` of registered routines, keyed by `sig_text`.
-  routine_meta_map: RefCell<HashMap<String, (SchemaId, u64)>>,
-  /// Declarative partition schemes keyed by lower-case parent table name.
-  part_map: Rc<RefCell<HashMap<String, PartitionEntry>>>,
+  /// Persisted `(schema_id, object_id)` of registered routines, keyed by
+  /// `(tenant_id, db_id, sig_text)`.
+  routine_meta_map: RefCell<HashMap<(TenantId, DatabaseId, String), (SchemaId, u64)>>,
+  /// Declarative partition schemes keyed by
+  /// `(tenant_id, db_id, lower-case parent table name)`.
+  part_map: Rc<RefCell<HashMap<(TenantId, DatabaseId, String), PartitionEntry>>>,
   /// Sharded GIN indexes keyed by `(table_id, index_id)`.
   gin_map: Rc<RefCell<HashMap<GinKey, GinEntry>>>,
   /// KV-backed HNSW vector indexes keyed by `(table_id, index_id)`.
@@ -612,6 +661,7 @@ impl GinDocAlloc for GinDocAllocator<'_> {
 struct HnswEntry {
   index: KvHnswIndex<KvBackend>,
   col_id: ColId,
+  metric: VectorMetric,
   index_name: String,
 }
 
@@ -688,6 +738,34 @@ impl Tier2State {
   /// session that ends its connection leaves no fan-out state behind.
   pub fn drop_session(&self, session: u64) {
     self.session_map.borrow_mut().remove(&session);
+  }
+
+  /// Evicts every Tier-2 entry owned by one `(tenant, database)` pair.
+  ///
+  /// `DROP DATABASE` removes the stored rows first; this clears the compiled
+  /// routine and partition caches so a recreated database with the same name
+  /// never observes stale in-memory definitions.
+  pub fn drop_db_state(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    self
+      .func_map
+      .borrow_mut()
+      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+    self
+      .func_src_map
+      .borrow_mut()
+      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+    self
+      .sql_func_map
+      .borrow_mut()
+      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+    self
+      .routine_meta_map
+      .borrow_mut()
+      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+    self
+      .part_map
+      .borrow_mut()
+      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
   }
 
   /// Number of live sessions with Tier-2 state.
@@ -785,38 +863,57 @@ impl Tier2State {
   /// # Errors
   ///
   /// Returns the parse, compile or duplicate-name failure.
-  pub fn register_function(&self, src: &str, replace: bool) -> Result<String, String> {
+  pub fn register_function(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    src: &str,
+    replace: bool,
+  ) -> Result<String, String> {
     self
-      .register_function_inner(src, replace)
+      .register_function_inner(tenant_id, db_id, src, replace)
       .map(|(name, _)| name)
   }
 
   /// Compiles and registers one PL/pgSQL routine, returning its canonical `sig_text`.
-  pub(crate) fn register_function_sig(&self, src: &str, replace: bool) -> Result<String, String> {
+  pub(crate) fn register_function_sig(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    src: &str,
+    replace: bool,
+  ) -> Result<String, String> {
     self
-      .register_function_inner(src, replace)
+      .register_function_inner(tenant_id, db_id, src, replace)
       .map(|(_, sig_text)| sig_text)
   }
 
-  fn register_function_inner(&self, src: &str, replace: bool) -> Result<(String, String), String> {
+  fn register_function_inner(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    src: &str,
+    replace: bool,
+  ) -> Result<(String, String), String> {
     let compiled = anydb_plpgsql::compile_create(src).map_err(|err| err.to_string())?;
     let name = compiled.name.to_ascii_lowercase();
     let sig = pl_sig_key(&compiled);
     let sig_text = sig.sig_text();
     let mut map = self.func_map.borrow_mut();
     let mut sql_map = self.sql_func_map.borrow_mut();
-    let sql_collides = sql_map.contains_key(&sig);
-    if !replace && (map.contains_key(&name) || sql_collides) {
+    let sql_key = (tenant_id, db_id, sig.clone());
+    let sql_collides = sql_map.contains_key(&sql_key);
+    if !replace && (map.contains_key(&(tenant_id, db_id, name.clone())) || sql_collides) {
       return Err(format!("function \"{name}\" already exists"));
     }
     if sql_collides {
-      sql_map.remove(&sig);
+      sql_map.remove(&sql_key);
     }
-    map.insert(name.clone(), compiled);
+    map.insert((tenant_id, db_id, name.clone()), compiled);
     self
       .func_src_map
       .borrow_mut()
-      .insert(sig_text.clone(), src.to_owned());
+      .insert((tenant_id, db_id, sig_text.clone()), src.to_owned());
     Ok((name, sig_text))
   }
 
@@ -827,27 +924,33 @@ impl Tier2State {
   /// Returns the duplicate-signature failure when `replace` is false.
   pub fn register_sql_function(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     routine: SqlRoutine,
     replace: bool,
   ) -> Result<String, String> {
     self
-      .register_sql_function_inner(routine, replace)
+      .register_sql_function_inner(tenant_id, db_id, routine, replace)
       .map(|(name, _)| name)
   }
 
   /// Registers one `LANGUAGE sql` routine and returns its canonical `sig_text`.
   pub(crate) fn register_sql_function_sig(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     routine: SqlRoutine,
     replace: bool,
   ) -> Result<String, String> {
     self
-      .register_sql_function_inner(routine, replace)
+      .register_sql_function_inner(tenant_id, db_id, routine, replace)
       .map(|(_, sig_text)| sig_text)
   }
 
   fn register_sql_function_inner(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     routine: SqlRoutine,
     replace: bool,
   ) -> Result<(String, String), String> {
@@ -857,9 +960,9 @@ impl Tier2State {
     let mut pl_map = self.func_map.borrow_mut();
     let pl_key = pl_map
       .iter()
-      .find(|(_, func)| pl_sig_key(func) == sig)
+      .find(|((tid, db, _), func)| *tid == tenant_id && *db == db_id && pl_sig_key(func) == sig)
       .map(|(key, _)| key.clone());
-    if !replace && (map.contains_key(&sig) || pl_key.is_some()) {
+    if !replace && (map.contains_key(&(tenant_id, db_id, sig.clone())) || pl_key.is_some()) {
       return Err(format!(
         "function \"{}\" already exists with same argument types",
         routine.name
@@ -867,62 +970,141 @@ impl Tier2State {
     }
     if let Some(key) = pl_key {
       pl_map.remove(&key);
-      self.func_src_map.borrow_mut().remove(&sig_text);
+      self
+        .func_src_map
+        .borrow_mut()
+        .remove(&(tenant_id, db_id, sig_text.clone()));
     }
     let name = routine.name.clone();
     self
       .func_src_map
       .borrow_mut()
-      .insert(sig_text.clone(), routine.src.clone());
-    map.insert(sig, routine);
+      .insert((tenant_id, db_id, sig_text.clone()), routine.src.clone());
+    map.insert((tenant_id, db_id, sig), routine);
     Ok((name, sig_text))
   }
 
   /// Returns a registered `LANGUAGE sql` routine matching `name` (preferring `public`).
-  pub fn sql_function(&self, name: &str) -> Option<SqlRoutine> {
+  pub fn sql_function(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<SqlRoutine> {
     let lower = name.to_ascii_lowercase();
     let map = self.sql_func_map.borrow();
     map
-      .values()
+      .iter()
+      .filter(|((tid, db, _), _)| *tid == tenant_id && *db == db_id)
+      .map(|(_, routine)| routine)
       .find(|r| r.name == lower && r.schema == "public")
-      .or_else(|| map.values().find(|r| r.name == lower))
+      .or_else(|| {
+        map
+          .iter()
+          .filter(|((tid, db, _), _)| *tid == tenant_id && *db == db_id)
+          .map(|(_, routine)| routine)
+          .find(|r| r.name == lower)
+      })
       .cloned()
   }
 
-  /// Whether a `LANGUAGE sql` routine with `name` is registered.
-  pub fn has_sql_function(&self, name: &str) -> bool {
+  /// Whether a `LANGUAGE sql` routine with `name` is registered in one database.
+  pub fn has_sql_function(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    self.sql_func_map.borrow().values().any(|r| r.name == lower)
+    self
+      .sql_func_map
+      .borrow()
+      .iter()
+      .any(|((tid, db, _), routine)| *tid == tenant_id && *db == db_id && routine.name == lower)
   }
 
-  /// Every registered `LANGUAGE sql` routine.
-  pub fn sql_function_li(&self) -> Vec<SqlRoutine> {
-    self.sql_func_map.borrow().values().cloned().collect()
+  /// Every `LANGUAGE sql` routine registered in one database.
+  pub fn sql_function_li(&self, tenant_id: TenantId, db_id: DatabaseId) -> Vec<SqlRoutine> {
+    self
+      .sql_func_map
+      .borrow()
+      .iter()
+      .filter(|((tid, db, _), _)| *tid == tenant_id && *db == db_id)
+      .map(|(_, routine)| routine.clone())
+      .collect()
   }
 
-  /// Every registered PL/pgSQL routine.
-  pub fn pl_function_li(&self) -> Vec<CompiledFunction> {
-    self.func_map.borrow().values().cloned().collect()
+  /// Every PL/pgSQL routine registered in one database.
+  pub fn pl_function_li(&self, tenant_id: TenantId, db_id: DatabaseId) -> Vec<CompiledFunction> {
+    self
+      .func_map
+      .borrow()
+      .iter()
+      .filter(|((tid, db, _), _)| *tid == tenant_id && *db == db_id)
+      .map(|(_, func)| func.clone())
+      .collect()
   }
 
   /// Removes matching routines and returns their canonical `sig_text` values.
   pub fn drop_function_sig(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     schema: Option<&str>,
     name: &str,
     arg_ty_li: Option<&[SigArgTy]>,
   ) -> Result<bool, String> {
     Ok(
       !self
-        .drop_function_sig_li(schema, name, arg_ty_li)?
+        .drop_function_sig_li(tenant_id, db_id, schema, name, arg_ty_li)?
         .is_empty(),
     )
+  }
+
+  /// Lists every `sig_text` matching optional `schema`, `name`, and `arg_ty_li`
+  /// without mutating the registry.
+  pub(crate) fn matching_function_sig_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema: Option<&str>,
+    name: &str,
+    arg_ty_li: Option<&[SigArgTy]>,
+  ) -> Result<Vec<String>, String> {
+    let lower_name = name.to_ascii_lowercase();
+    let lower_schema = schema.map(str::to_ascii_lowercase);
+    let mut out_li: Vec<String> = self
+      .sql_func_map
+      .borrow()
+      .iter()
+      .filter(|((tid, db, key), _)| {
+        *tid == tenant_id
+          && *db == db_id
+          && key.name == lower_name
+          && lower_schema.as_deref().is_none_or(|s| key.schema == s)
+          && arg_ty_li.is_none_or(|args| sig_args_match(&key.arg_ty_li, args))
+      })
+      .map(|((_, _, key), _)| key.sig_text())
+      .collect();
+    for ((tid, db, _), func) in self.func_map.borrow().iter() {
+      if *tid != tenant_id || *db != db_id {
+        continue;
+      }
+      let sig = pl_sig_key(func);
+      if sig.name == lower_name
+        && lower_schema.as_deref().is_none_or(|s| sig.schema == s)
+        && arg_ty_li.is_none_or(|args| sig_args_match(&sig.arg_ty_li, args))
+      {
+        out_li.push(sig.sig_text());
+      }
+    }
+    if arg_ty_li.is_none() && out_li.len() > 1 {
+      return Err(format!("function name \"{name}\" is not unique"));
+    }
+    Ok(out_li)
   }
 
   /// Removes routines matching optional `schema`, `name`, and `arg_ty_li`,
   /// returning every removed `sig_text`.
   pub(crate) fn drop_function_sig_li(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     schema: Option<&str>,
     name: &str,
     arg_ty_li: Option<&[SigArgTy]>,
@@ -932,18 +1114,23 @@ impl Tier2State {
     let mut sql_map = self.sql_func_map.borrow_mut();
     let mut pl_map = self.func_map.borrow_mut();
 
-    let sql_match_li: Vec<FuncSigKey> = sql_map
+    let sql_match_li: Vec<(TenantId, DatabaseId, FuncSigKey)> = sql_map
       .keys()
-      .filter(|key| {
-        key.name == lower_name
+      .filter(|(tid, db, key)| {
+        *tid == tenant_id
+          && *db == db_id
+          && key.name == lower_name
           && lower_schema.as_deref().is_none_or(|s| key.schema == s)
           && arg_ty_li.is_none_or(|args| sig_args_match(&key.arg_ty_li, args))
       })
       .cloned()
       .collect();
-    let pl_match_li: Vec<(String, FuncSigKey)> = pl_map
+    let pl_match_li: Vec<((TenantId, DatabaseId, String), FuncSigKey)> = pl_map
       .iter()
       .filter_map(|(k, func)| {
+        if k.0 != tenant_id || k.1 != db_id {
+          return None;
+        }
         let sig = pl_sig_key(func);
         let match_ok = sig.name == lower_name
           && lower_schema.as_deref().is_none_or(|s| sig.schema == s)
@@ -961,103 +1148,202 @@ impl Tier2State {
     }
     let mut removed = Vec::with_capacity(total);
     let mut src_map = self.func_src_map.borrow_mut();
-    for key in sql_match_li {
+    for (tid, db, key) in sql_match_li {
       let sig_text = key.sig_text();
-      src_map.remove(&sig_text);
-      sql_map.remove(&key);
+      src_map.remove(&(tid, db, sig_text.clone()));
+      sql_map.remove(&(tid, db, key));
       removed.push(sig_text);
     }
-    for (pl_key, sig) in pl_match_li {
+    for ((tid, db, pl_key), sig) in pl_match_li {
       let sig_text = sig.sig_text();
-      src_map.remove(&sig_text);
-      pl_map.remove(&pl_key);
+      src_map.remove(&(tid, db, sig_text.clone()));
+      pl_map.remove(&(tid, db, pl_key));
       removed.push(sig_text);
     }
     Ok(removed)
   }
 
   /// Records `(schema_id, object_id)` of one persisted routine signature.
-  pub(crate) fn record_routine_meta(&self, sig_text: &str, schema_id: SchemaId, object_id: u64) {
-    self
-      .routine_meta_map
-      .borrow_mut()
-      .insert(sig_text.to_owned(), (schema_id, object_id));
+  pub(crate) fn record_routine_meta(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    sig_text: &str,
+    schema_id: SchemaId,
+    object_id: u64,
+  ) {
+    self.routine_meta_map.borrow_mut().insert(
+      (tenant_id, db_id, sig_text.to_owned()),
+      (schema_id, object_id),
+    );
   }
 
   /// Returns `(schema_id, object_id)` of one persisted routine signature.
-  pub(crate) fn routine_meta_of(&self, sig_text: &str) -> Option<(SchemaId, u64)> {
-    self.routine_meta_map.borrow().get(sig_text).copied()
+  pub(crate) fn routine_meta_of(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    sig_text: &str,
+  ) -> Option<(SchemaId, u64)> {
+    self
+      .routine_meta_map
+      .borrow()
+      .get(&(tenant_id, db_id, sig_text.to_owned()))
+      .copied()
   }
 
   /// Removes and returns `(schema_id, object_id)` of one routine signature.
-  pub(crate) fn take_routine_meta(&self, sig_text: &str) -> Option<(SchemaId, u64)> {
-    self.routine_meta_map.borrow_mut().remove(sig_text)
+  pub(crate) fn take_routine_meta(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    sig_text: &str,
+  ) -> Option<(SchemaId, u64)> {
+    self
+      .routine_meta_map
+      .borrow_mut()
+      .remove(&(tenant_id, db_id, sig_text.to_owned()))
+  }
+
+  /// Lists `(sig_text, schema_id, object_id)` of every routine in one schema
+  /// without mutating the registry.
+  pub(crate) fn routine_meta_li_for_schema(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+  ) -> Vec<(String, SchemaId, u64)> {
+    self
+      .routine_meta_map
+      .borrow()
+      .iter()
+      .filter(|((tid, db, _), (sid, _))| *tid == tenant_id && *db == db_id && *sid == schema_id)
+      .map(|((_, _, sig), (sid, oid))| (sig.clone(), *sid, *oid))
+      .collect()
   }
 
   /// Removes all routine entries belonging to `schema_id` after `DROP SCHEMA`.
-  pub(crate) fn drop_schema_routine_li(&self, schema_id: SchemaId) {
+  pub(crate) fn drop_schema_routine_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+  ) {
     let sig_li: Vec<String> = self
       .routine_meta_map
       .borrow()
       .iter()
-      .filter(|&(_sig, (sid, _))| *sid == schema_id).map(|(sig, (_sid, _))| sig.clone())
+      .filter(|((tid, db, _), (sid, _))| *tid == tenant_id && *db == db_id && *sid == schema_id)
+      .map(|((_, _, sig), _)| sig.clone())
       .collect();
     let mut meta_map = self.routine_meta_map.borrow_mut();
     let mut src_map = self.func_src_map.borrow_mut();
     let mut sql_map = self.sql_func_map.borrow_mut();
     let mut pl_map = self.func_map.borrow_mut();
     for sig in sig_li {
-      meta_map.remove(&sig);
-      src_map.remove(&sig);
-      sql_map.retain(|k, _| k.sig_text() != sig);
-      pl_map.retain(|_, f| pl_sig_key(f).sig_text() != sig);
+      meta_map.remove(&(tenant_id, db_id, sig.clone()));
+      src_map.remove(&(tenant_id, db_id, sig.clone()));
+      sql_map.retain(|(tid, db, k), _| *tid != tenant_id || *db != db_id || k.sig_text() != sig);
+      pl_map.retain(|(tid, db, _), f| {
+        *tid != tenant_id || *db != db_id || pl_sig_key(f).sig_text() != sig
+      });
     }
   }
 
   /// Removes one registered routine by name.
-  pub fn drop_function(&self, name: &str) -> bool {
-    self.drop_function_sig(None, name, None).unwrap_or(false)
+  pub fn drop_function(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> bool {
+    self
+      .drop_function_sig(tenant_id, db_id, None, name, None)
+      .unwrap_or(false)
   }
 
-  /// Whether a PL/pgSQL routine with `name` is registered.
-  pub(crate) fn has_function(&self, name: &str) -> bool {
+  /// Whether a PL/pgSQL routine with `name` is registered in one database.
+  pub(crate) fn has_function(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> bool {
     self
       .func_map
       .borrow()
-      .contains_key(&name.to_ascii_lowercase())
+      .contains_key(&(tenant_id, db_id, name.to_ascii_lowercase()))
   }
 
-  /// Registers one stored routine by inspecting its declared language, returning `sig_text`.
-  pub(crate) fn register_source_sig(&self, src: &str, replace: bool) -> Result<String, String> {
-    if let Some(routine) = sql_routine_from_source(src) {
-      return self.register_sql_function_sig(routine, replace);
+  /// Compiles one PL/pgSQL routine and returns its canonical signature without
+  /// registering it, so callers can persist before mutating the registry.
+  pub(crate) fn function_sig_key(&self, src: &str) -> Result<(String, FuncSigKey), String> {
+    let compiled = anydb_plpgsql::compile_create(src).map_err(|err| err.to_string())?;
+    let sig = pl_sig_key(&compiled);
+    Ok((sig.sig_text(), sig))
+  }
+
+  /// Whether any SQL or PL/pgSQL routine already uses `sig` in one database.
+  pub(crate) fn routine_sig_exists(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    sig: &FuncSigKey,
+  ) -> bool {
+    if self
+      .sql_func_map
+      .borrow()
+      .contains_key(&(tenant_id, db_id, sig.clone()))
+    {
+      return true;
     }
-    self.register_function_sig(src, replace)
+    self
+      .func_map
+      .borrow()
+      .iter()
+      .any(|((tid, db, _), func)| *tid == tenant_id && *db == db_id && pl_sig_key(func) == *sig)
+  }
+
+  /// Registers one stored routine, defaulting an unqualified name to
+  /// `default_schema`, returning its canonical `sig_text`.
+  ///
+  /// SQL routines are parsed with `default_schema` directly. PL/pgSQL dispatch
+  /// is keyed by the compiled name, so the source is registered unchanged and
+  /// the caller records the schema it was created in through the routine
+  /// metadata map.
+  pub(crate) fn register_source_sig_in(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    src: &str,
+    default_schema: &str,
+    replace: bool,
+  ) -> Result<String, String> {
+    if let Some(routine) = sql_routine_from_source_in(src, default_schema) {
+      return self.register_sql_function_sig(tenant_id, db_id, routine, replace);
+    }
+    self.register_function_sig(tenant_id, db_id, src, replace)
   }
 
   /// Invokes one registered routine using an explicit session SQL host.
   pub(crate) fn invoke_function_with_host(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     name: &str,
     arg_li: &[OwnedDatum],
     host: &mut PlSessionHost,
-  ) -> Option<Result<CallResult, String>> {
+  ) -> Option<Result<CallResult, Tier2Error>> {
     let func = self
       .func_map
       .borrow()
-      .get(&name.to_ascii_lowercase())
+      .get(&(tenant_id, db_id, name.to_ascii_lowercase()))
       .cloned()?;
-    Some(invoke(&func, host, arg_li, CallCfg::nested()).map_err(|err| err.to_string()))
+    Some(invoke(&func, host, arg_li, CallCfg::nested()).map_err(Tier2Error::from_pl))
   }
 
   /// Invokes one registered routine; `None` when the name is unknown.
   pub fn invoke_function(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     name: &str,
     arg_li: &[OwnedDatum],
   ) -> Option<Result<CallResult, String>> {
     let mut host = PlSessionHost::empty();
-    self.invoke_function_with_host(name, arg_li, &mut host)
+    self
+      .invoke_function_with_host(tenant_id, db_id, name, arg_li, &mut host)
+      .map(|res| res.map_err(|err| err.to_string()))
   }
 
   /// Compiles and runs one `DO` block with a session SQL host, returning its notices.
@@ -1065,9 +1351,9 @@ impl Tier2State {
     &self,
     src: &str,
     host: &mut PlSessionHost,
-  ) -> Result<NoticeList, String> {
-    let func = compile_do_block(src).map_err(|err| err.to_string())?;
-    invoke(&func, host, &[], CallCfg::default()).map_err(|err| err.to_string())?;
+  ) -> Result<NoticeList, Tier2Error> {
+    let func = compile_do_block(src).map_err(|err| Tier2Error::message(err.to_string()))?;
+    invoke(&func, host, &[], CallCfg::default()).map_err(Tier2Error::from_pl)?;
     Ok(take(&mut host.notice_li))
   }
 
@@ -1078,7 +1364,9 @@ impl Tier2State {
   /// Returns the parse, compile or execution failure.
   pub fn run_do(&self, src: &str) -> Result<NoticeList, String> {
     let mut host = PlSessionHost::empty();
-    self.run_do_with_host(src, &mut host)
+    self
+      .run_do_with_host(src, &mut host)
+      .map_err(|err| err.to_string())
   }
 
   /// Registers one trigger, replacing a same-named descriptor.
@@ -1120,29 +1408,16 @@ impl Tier2State {
       .is_some_and(|entry| !entry.is_empty())
   }
 
-  /// Fires statement triggers of `event` and `timing` against `host`.
-  pub(crate) async fn fire_statement_with_host(
+  /// Fires one statement-trigger phase once against `host`.
+  async fn fire_statement_once(
     &self,
-    req: StmtTriggerReq<'_>,
-  ) -> Result<u64, String> {
-    let StmtTriggerReq {
-      table_id,
-      meta,
-      event,
-      timing,
-      host,
-      capture,
-    } = req;
-    let trigger_li = self
-      .trigger_map
-      .borrow()
-      .get(&table_id)
-      .cloned()
-      .unwrap_or_default();
-    if trigger_li.is_empty() {
-      return Ok(0);
-    }
-    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
+    set: &TriggerSet,
+    meta: &TableMeta,
+    event: Event,
+    timing: Timing,
+    host: &mut PlSessionHost,
+    capture: Option<&mut TransitionCapture>,
+  ) -> Result<u64, Tier2Error> {
     let mut trig_host = TriggerHostImpl {
       func_li: &self.func_map,
       host,
@@ -1154,7 +1429,7 @@ impl Tier2State {
     let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
     let mut runner = TriggerRunner::<_, _, PgDialect>::new(
       meta,
-      &set,
+      set,
       &mut trig_host,
       &mut spill,
       &stack,
@@ -1163,8 +1438,65 @@ impl Tier2State {
     runner
       .fire_statement(timing, event, &[], capture)
       .await
-      .map_err(|err| err.to_string())?;
+      .map_err(trigger_host_error)?;
     Ok(trig_host.fired)
+  }
+
+  /// Fires statement triggers of `event` and `timing` against `host`.
+  pub(crate) async fn fire_statement_with_host(
+    &self,
+    req: StmtTriggerReq<'_>,
+  ) -> Result<u64, String> {
+    let StmtTriggerReq {
+      table_id,
+      meta,
+      event,
+      timing,
+      host,
+      mut capture,
+      engine,
+      budget,
+    } = req;
+    let trigger_li = self
+      .trigger_map
+      .borrow()
+      .get(&table_id)
+      .cloned()
+      .unwrap_or_default();
+    if trigger_li.is_empty() {
+      return Ok(0);
+    }
+    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
+    let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
+    let outcome = loop {
+      let notice_cnt = host.notice_li.len();
+      host.push_savepoint().map_err(|err| err.to_string())?;
+      // The savepoint discards the whole phase, so rerunning every trigger in
+      // it cannot duplicate an earlier trigger's staged writes.
+      let attempt = self
+        .fire_statement_once(&set, meta, event, timing, host, capture.as_deref_mut())
+        .await;
+      match attempt {
+        Ok(fired) => {
+          host.release_savepoint().map_err(|err| err.to_string())?;
+          break Ok(fired);
+        }
+        Err(err) => {
+          host
+            .rollback_savepoint()
+            .map_err(|rollback| rollback.to_string())?;
+          host.notice_li.truncate(notice_cnt);
+          if !matches!(err, Tier2Error::SequenceRefill) {
+            break Err(err);
+          }
+          if let Err(refill) = engine.refill_sequence_pending(budget).await {
+            break Err(Tier2Error::message(refill.to_string()));
+          }
+          engine.sequence.borrow_mut().reset_eval_cursor();
+        }
+      }
+    };
+    outcome.map_err(|err| err.to_string())
   }
 
   /// Fires `BEFORE INSERT` / `BEFORE UPDATE` row triggers and returns the [`RowAction`].
@@ -1177,6 +1509,8 @@ impl Tier2State {
       new,
       target_col_li,
       host,
+      engine,
+      budget,
     } = req;
     let trigger_li = self
       .trigger_map
@@ -1184,38 +1518,60 @@ impl Tier2State {
       .get(&table_id)
       .cloned()
       .unwrap_or_default();
-    if trigger_li.is_empty() {
-      let mut img = new;
-      recompute_generated_with_host(meta, &mut img, host).map_err(|e| e.0)?;
-      return Ok(RowAction::proceed(
-        img,
-        target_col_li.to_vec(),
-        Vec::new(),
-        None,
-      ));
-    }
+    let has_trigger = !trigger_li.is_empty();
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let mut trig_host = TriggerHostImpl {
-      func_li: &self.func_map,
-      host,
-      part_map: &self.part_map,
-      meta,
-      fired: 0,
+    let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
+    let outcome = loop {
+      let notice_cnt = host.notice_li.len();
+      host.push_savepoint().map_err(|err| err.to_string())?;
+      let attempt = if !has_trigger {
+        let mut img = new.clone();
+        recompute_generated_with_host(meta, &mut img, host)
+          .map(|()| RowAction::proceed(img, target_col_li.to_vec(), Vec::new(), None))
+      } else {
+        let mut trig_host = TriggerHostImpl {
+          func_li: &self.func_map,
+          host,
+          part_map: &self.part_map,
+          meta,
+          fired: 0,
+        };
+        let mut spill = MemorySpill::default();
+        let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
+        let mut runner = TriggerRunner::<_, _, PgDialect>::new(
+          meta,
+          &set,
+          &mut trig_host,
+          &mut spill,
+          &stack,
+          ReplRole::Origin,
+        );
+        runner
+          .before_row(event, old, new.clone(), target_col_li)
+          .await
+          .map_err(trigger_host_error)
+      };
+      match attempt {
+        Ok(action) => {
+          host.release_savepoint().map_err(|err| err.to_string())?;
+          break Ok(action);
+        }
+        Err(err) => {
+          host
+            .rollback_savepoint()
+            .map_err(|rollback| rollback.to_string())?;
+          host.notice_li.truncate(notice_cnt);
+          if !matches!(err, Tier2Error::SequenceRefill) {
+            break Err(err);
+          }
+          if let Err(refill) = engine.refill_sequence_pending(budget).await {
+            break Err(Tier2Error::message(refill.to_string()));
+          }
+          engine.sequence.borrow_mut().reset_eval_cursor();
+        }
+      }
     };
-    let mut spill = MemorySpill::default();
-    let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
-    let mut runner = TriggerRunner::<_, _, PgDialect>::new(
-      meta,
-      &set,
-      &mut trig_host,
-      &mut spill,
-      &stack,
-      ReplRole::Origin,
-    );
-    runner
-      .before_row(event, old, new, target_col_li)
-      .await
-      .map_err(|err| err.to_string())
+    outcome.map_err(|err| err.to_string())
   }
 
   /// Fires `AFTER` row triggers for an affected tuple.
@@ -1228,7 +1584,9 @@ impl Tier2State {
       new,
       target_col_li,
       host,
-      capture,
+      mut capture,
+      engine,
+      budget,
     } = req;
     let trigger_li = self
       .trigger_map
@@ -1240,27 +1598,54 @@ impl Tier2State {
       return Ok(());
     }
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let mut trig_host = TriggerHostImpl {
-      func_li: &self.func_map,
-      host,
-      part_map: &self.part_map,
-      meta,
-      fired: 0,
+    let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
+    let outcome = loop {
+      let notice_cnt = host.notice_li.len();
+      host.push_savepoint().map_err(|err| err.to_string())?;
+      let attempt = {
+        let mut trig_host = TriggerHostImpl {
+          func_li: &self.func_map,
+          host,
+          part_map: &self.part_map,
+          meta,
+          fired: 0,
+        };
+        let mut spill = MemorySpill::default();
+        let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
+        let mut runner = TriggerRunner::<_, _, PgDialect>::new(
+          meta,
+          &set,
+          &mut trig_host,
+          &mut spill,
+          &stack,
+          ReplRole::Origin,
+        );
+        runner
+          .after_row(event, old, new, target_col_li, capture.as_deref_mut())
+          .await
+          .map_err(trigger_host_error)
+      };
+      match attempt {
+        Ok(()) => {
+          host.release_savepoint().map_err(|err| err.to_string())?;
+          break Ok(());
+        }
+        Err(err) => {
+          host
+            .rollback_savepoint()
+            .map_err(|rollback| rollback.to_string())?;
+          host.notice_li.truncate(notice_cnt);
+          if !matches!(err, Tier2Error::SequenceRefill) {
+            break Err(err);
+          }
+          if let Err(refill) = engine.refill_sequence_pending(budget).await {
+            break Err(Tier2Error::message(refill.to_string()));
+          }
+          engine.sequence.borrow_mut().reset_eval_cursor();
+        }
+      }
     };
-    let mut spill = MemorySpill::default();
-    let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
-    let mut runner = TriggerRunner::<_, _, PgDialect>::new(
-      meta,
-      &set,
-      &mut trig_host,
-      &mut spill,
-      &stack,
-      ReplRole::Origin,
-    );
-    runner
-      .after_row(event, old, new, target_col_li, capture)
-      .await
-      .map_err(|err| err.to_string())
+    outcome.map_err(|err| err.to_string())
   }
 
   /// Captures one affected row's `OLD`/`NEW` image into `capture` for transition tables.
@@ -1300,17 +1685,21 @@ impl Tier2State {
     event: Event,
     timing: Timing,
   ) -> Result<u64, String> {
+    let trigger_li = self
+      .trigger_map
+      .borrow()
+      .get(&table_id)
+      .cloned()
+      .unwrap_or_default();
+    if trigger_li.is_empty() {
+      return Ok(0);
+    }
+    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
     let mut host = PlSessionHost::empty();
     self
-      .fire_statement_with_host(StmtTriggerReq {
-        table_id,
-        meta,
-        event,
-        timing,
-        host: &mut host,
-        capture: None,
-      })
+      .fire_statement_once(&set, meta, event, timing, &mut host, None)
       .await
+      .map_err(|err| err.to_string())
   }
 
   /// Stores one row-security policy, replacing any previous entry with the same `id`.
@@ -1344,6 +1733,17 @@ impl Tier2State {
       .policy_id_map
       .borrow_mut()
       .remove(&(table_id, name.to_ascii_lowercase()))
+  }
+
+  /// Lists every persisted policy id owned by `table_id` without mutating state.
+  pub(crate) fn policy_id_li_for_table(&self, table_id: u64) -> Vec<u64> {
+    self
+      .policy_id_map
+      .borrow()
+      .iter()
+      .filter(|((tid, _), _)| *tid == table_id)
+      .map(|(_, pid)| *pid)
+      .collect()
   }
 
   /// Removes and returns every persisted policy id owned by `table_id`.
@@ -1394,6 +1794,17 @@ impl Tier2State {
       .trigger_id_map
       .borrow_mut()
       .remove(&(table_id, name.to_ascii_lowercase()))
+  }
+
+  /// Lists every persisted trigger id owned by `table_id` without mutating state.
+  pub(crate) fn trigger_id_li_for_table(&self, table_id: u64) -> Vec<u64> {
+    self
+      .trigger_id_map
+      .borrow()
+      .iter()
+      .filter(|((tid, _), _)| *tid == table_id)
+      .map(|(_, id)| *id)
+      .collect()
   }
 
   /// Removes and returns every persisted trigger id owned by `table_id`.
@@ -1480,6 +1891,8 @@ impl Tier2State {
   /// Registers a declarative `RANGE`, `LIST`, or `HASH` partition scheme for `table`.
   pub fn create_partition_scheme(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     table: &str,
     root_table_id: u64,
     root_phys_table_id: i64,
@@ -1495,7 +1908,7 @@ impl Tier2State {
     );
     let scheme = PartitionScheme::new(cfg, Vec::new()).map_err(|err| err.to_string())?;
     self.part_map.borrow_mut().insert(
-      table.to_ascii_lowercase(),
+      part_key(tenant_id, db_id, table),
       PartitionEntry {
         dir: PartitionDirectory::new(scheme),
         root_table_id,
@@ -1511,6 +1924,8 @@ impl Tier2State {
   /// Attaches one child partition (`CREATE TABLE child PARTITION OF parent ...`).
   pub fn attach_partition(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     parent: &str,
     child_name: String,
     child_table_id: u64,
@@ -1519,7 +1934,7 @@ impl Tier2State {
   ) -> Result<(), String> {
     let mut map = self.part_map.borrow_mut();
     let entry = map
-      .get_mut(&parent.to_ascii_lowercase())
+      .get_mut(&part_key(tenant_id, db_id, parent))
       .ok_or_else(|| format!("table \"{parent}\" is not partitioned"))?;
     let meta = PartitionMeta::new(child_name.clone(), child_table_id, child_phys_table_id)
       .with_tier_policy(TierPolicy::HOT_ONLY);
@@ -1531,18 +1946,26 @@ impl Tier2State {
   }
 
   /// Detaches a dropped child partition from any parent scheme referencing it.
-  pub fn detach_partition_child(&self, child_name: &str) {
-    let _ = self.detach_partition_child_parent(child_name);
+  pub fn detach_partition_child(&self, tenant_id: TenantId, db_id: DatabaseId, child_name: &str) {
+    let _ = self.detach_partition_child_parent(tenant_id, db_id, child_name);
   }
 
   /// Detaches a dropped child partition and returns the parent's `root_table_id`
   /// when a parent scheme changed.
-  pub(crate) fn detach_partition_child_parent(&self, child_name: &str) -> Option<u64> {
+  pub(crate) fn detach_partition_child_parent(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    child_name: &str,
+  ) -> Option<u64> {
     let mut map = self.part_map.borrow_mut();
     let lower = child_name.to_ascii_lowercase();
     let mut touched = Vec::new();
     let mut parent_id = None;
-    for (parent, entry) in map.iter_mut() {
+    for ((tid, db, parent), entry) in map.iter_mut() {
+      if *tid != tenant_id || *db != db_id {
+        continue;
+      }
       let before = entry.child_li.len();
       entry
         .child_li
@@ -1553,24 +1976,33 @@ impl Tier2State {
       }
     }
     for parent in touched {
-      if let Some(entry) = map.get_mut(&parent) {
+      if let Some(entry) = map.get_mut(&(tenant_id, db_id, parent.clone())) {
         let _ = rebuild_partition_dir(&parent, entry);
       }
     }
-    let _ = map.remove(&lower);
+    let _ = map.remove(&(tenant_id, db_id, lower));
     parent_id
   }
 
   /// Updates partition scheme names after `ALTER TABLE ... RENAME TO`.
-  pub(crate) fn rename_partition_table(&self, old_name: &str, new_name: &str) {
+  pub(crate) fn rename_partition_table(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    old_name: &str,
+    new_name: &str,
+  ) {
     let mut map = self.part_map.borrow_mut();
-    let old_lower = old_name.to_ascii_lowercase();
-    let new_lower = new_name.to_ascii_lowercase();
-    if let Some(entry) = map.remove(&old_lower) {
-      map.insert(new_lower, entry);
+    let old_key = part_key(tenant_id, db_id, old_name);
+    let new_key = part_key(tenant_id, db_id, new_name);
+    if let Some(entry) = map.remove(&old_key) {
+      map.insert(new_key, entry);
     }
     let mut touched = Vec::new();
-    for (parent, entry) in map.iter_mut() {
+    for ((tid, db, parent), entry) in map.iter_mut() {
+      if *tid != tenant_id || *db != db_id {
+        continue;
+      }
       let mut changed = false;
       for (cname, meta, _) in &mut entry.child_li {
         if cname.eq_ignore_ascii_case(old_name) {
@@ -1584,20 +2016,27 @@ impl Tier2State {
       }
     }
     for parent in touched {
-      if let Some(entry) = map.get_mut(&parent) {
+      if let Some(entry) = map.get_mut(&(tenant_id, db_id, parent.clone())) {
         let _ = rebuild_partition_dir(&parent, entry);
       }
     }
   }
 
   /// Exports the partition scheme snapshot owned by `root_table_id`, if any.
-  pub(crate) fn part_snapshot_for_table(&self, root_table_id: u64) -> Option<PartEntrySnapshot> {
+  pub(crate) fn part_snapshot_for_table(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    root_table_id: u64,
+  ) -> Option<PartEntrySnapshot> {
     self
       .part_map
       .borrow()
       .iter()
-      .find(|(_, entry)| entry.root_table_id == root_table_id)
-      .map(|(parent, entry)| PartEntrySnapshot {
+      .find(|((tid, db, _), entry)| {
+        *tid == tenant_id && *db == db_id && entry.root_table_id == root_table_id
+      })
+      .map(|((_, _, parent), entry)| PartEntrySnapshot {
         parent: parent.clone(),
         root_table_id: entry.root_table_id,
         root_phys_table_id: entry.root_phys_table_id,
@@ -1614,6 +2053,8 @@ impl Tier2State {
   /// Returns the scheme-construction failure.
   pub fn create_hash_partition(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     table: &str,
     root_table_id: u64,
     root_phys_table_id: i64,
@@ -1621,6 +2062,8 @@ impl Tier2State {
   ) -> Result<(), String> {
     let modulus = part_cnt.max(1);
     self.create_partition_scheme(
+      tenant_id,
+      db_id,
       table,
       root_table_id,
       root_phys_table_id,
@@ -1629,6 +2072,8 @@ impl Tier2State {
     )?;
     for remainder in 0..modulus {
       self.attach_partition(
+        tenant_id,
+        db_id,
         table,
         format!("{table}_p{remainder}"),
         root_table_id + u64::from(remainder) + 1,
@@ -1642,11 +2087,13 @@ impl Tier2State {
   /// Routes a partition key tuple to its child partition route, if `table` is partitioned.
   pub fn route_partition_row(
     &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
     table: &str,
     key_li: &[Vec<PartValue>],
   ) -> Option<Result<PartitionRoute, String>> {
     let map = self.part_map.borrow();
-    let entry = map.get(&table.to_ascii_lowercase())?;
+    let entry = map.get(&part_key(tenant_id, db_id, table))?;
     let routed = entry.dir.route(key_li).map_err(|err| err.to_string());
     Some(routed.map(|part| PartitionRoute {
       child_name: String::from(part.name.as_str()),
@@ -1660,33 +2107,49 @@ impl Tier2State {
   /// # Errors
   ///
   /// Returns the routing failure, or `None` when the table is not partitioned.
-  pub fn partition_for(&self, table: &str, key: i64) -> Option<Result<i64, String>> {
+  pub fn partition_for(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table: &str,
+    key: i64,
+  ) -> Option<Result<i64, String>> {
     self
-      .route_partition_row(table, &[vec![PartValue::Int(key)]])
+      .route_partition_row(tenant_id, db_id, table, &[vec![PartValue::Int(key)]])
       .map(|res| res.map(|route| route.phys_table_id))
   }
 
   /// Whether `table` has a registered declarative partition scheme.
-  pub fn is_partitioned(&self, table: &str) -> bool {
+  pub fn is_partitioned(&self, tenant_id: TenantId, db_id: DatabaseId, table: &str) -> bool {
     self
       .part_map
       .borrow()
-      .contains_key(&table.to_ascii_lowercase())
+      .contains_key(&part_key(tenant_id, db_id, table))
   }
 
   /// Partition key columns for a partitioned parent table.
-  pub fn partition_key_col_li(&self, table: &str) -> Option<Vec<ColId>> {
+  pub fn partition_key_col_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table: &str,
+  ) -> Option<Vec<ColId>> {
     self
       .part_map
       .borrow()
-      .get(&table.to_ascii_lowercase())
+      .get(&part_key(tenant_id, db_id, table))
       .map(|e| e.key_col_li.clone())
   }
 
   /// Lists every attached child partition of `parent`.
-  pub fn partition_child_li(&self, parent: &str) -> Vec<PartitionRoute> {
+  pub fn partition_child_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    parent: &str,
+  ) -> Vec<PartitionRoute> {
     let map = self.part_map.borrow();
-    let Some(entry) = map.get(&parent.to_ascii_lowercase()) else {
+    let Some(entry) = map.get(&part_key(tenant_id, db_id, parent)) else {
       return Vec::new();
     };
     entry
@@ -1701,16 +2164,21 @@ impl Tier2State {
   }
 
   /// Removes a partitioned scheme and all nested child partition schemes, returning dropped child names.
-  pub fn drop_partition_scheme(&self, parent: &str) -> Vec<String> {
+  pub fn drop_partition_scheme(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    parent: &str,
+  ) -> Vec<String> {
     let mut map = self.part_map.borrow_mut();
     let mut dropped = Vec::new();
-    let mut queue = vec![parent.to_ascii_lowercase()];
+    let mut queue = vec![part_key(tenant_id, db_id, parent)];
     while let Some(key) = queue.pop() {
       if let Some(entry) = map.remove(&key) {
         for (child_name, ..) in entry.child_li {
           let lower = child_name.to_ascii_lowercase();
           dropped.push(child_name);
-          queue.push(lower);
+          queue.push((tenant_id, db_id, lower));
         }
       }
     }
@@ -1718,9 +2186,17 @@ impl Tier2State {
   }
 
   /// Resolves the partitioned parent name for an attached child partition table.
-  pub fn parent_of_child(&self, child: &str) -> Option<String> {
+  pub fn parent_of_child(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    child: &str,
+  ) -> Option<String> {
     let map = self.part_map.borrow();
-    for (parent, entry) in map.iter() {
+    for ((tid, db, parent), entry) in map.iter() {
+      if *tid != tenant_id || *db != db_id {
+        continue;
+      }
       if entry
         .child_li
         .iter()
@@ -1771,15 +2247,22 @@ impl Tier2State {
     Ok(())
   }
 
-  /// Removes any GIN index matching `name` and returns its owning `table_id`.
-  pub(crate) fn drop_gin_by_name(&self, name: &str) -> Option<u64> {
+  /// Removes any GIN index matching `name` whose table belongs to the caller.
+  ///
+  /// `belongs_to_db` filters by logical table id so a `DROP INDEX` in one
+  /// database can never evict a same-named index owned by another database.
+  pub(crate) fn drop_gin_by_name(
+    &self,
+    name: &str,
+    belongs_to_db: impl Fn(u64) -> bool,
+  ) -> Option<u64> {
     if name.is_empty() {
       return None;
     }
     let mut map = self.gin_map.borrow_mut();
     let mut removed_table = None;
     map.retain(|(table_id, _), entry| {
-      if entry.index_name.eq_ignore_ascii_case(name) {
+      if belongs_to_db(*table_id) && entry.index_name.eq_ignore_ascii_case(name) {
         removed_table = Some(*table_id);
         false
       } else {
@@ -1789,20 +2272,53 @@ impl Tier2State {
     removed_table
   }
 
+  /// Returns the owning table of a GIN index matching `name`.
+  pub(crate) fn gin_table_of_name(
+    &self,
+    name: &str,
+    belongs_to_db: impl Fn(u64) -> bool,
+  ) -> Option<u64> {
+    self
+      .gin_map
+      .borrow()
+      .iter()
+      .find(|((table_id, _), entry)| {
+        belongs_to_db(*table_id) && entry.index_name.eq_ignore_ascii_case(name)
+      })
+      .map(|((table_id, _), _)| *table_id)
+  }
+
+  /// Returns the owning table of an HNSW index matching `name`.
+  pub(crate) fn hnsw_table_of_name(
+    &self,
+    name: &str,
+    belongs_to_db: impl Fn(u64) -> bool,
+  ) -> Option<u64> {
+    self
+      .hnsw_map
+      .borrow()
+      .iter()
+      .find(|((table_id, _), entry)| {
+        belongs_to_db(*table_id) && entry.index_name.eq_ignore_ascii_case(name)
+      })
+      .map(|((table_id, _), _)| *table_id)
+  }
+
   /// Exports every GIN index snapshot owned by `table_id`.
   pub(crate) fn gin_snapshot_li_for_table(&self, table_id: u64) -> Vec<GinEntrySnapshot> {
     self
       .gin_map
       .borrow()
       .iter()
-      .filter(|&((tid, _index_id), _entry)| *tid == table_id).map(|((tid, index_id), entry)| GinEntrySnapshot {
-          table_id: *tid,
-          index_id: *index_id,
-          phys_table_id: entry.phys_table_id,
-          col_id: entry.col_id,
-          tokenizer: entry.tokenizer,
-          index_name: entry.index_name.clone(),
-        })
+      .filter(|&((tid, _index_id), _entry)| *tid == table_id)
+      .map(|((tid, index_id), entry)| GinEntrySnapshot {
+        table_id: *tid,
+        index_id: *index_id,
+        phys_table_id: entry.phys_table_id,
+        col_id: entry.col_id,
+        tokenizer: entry.tokenizer,
+        index_name: entry.index_name.clone(),
+      })
       .collect()
   }
 
@@ -1812,6 +2328,7 @@ impl Tier2State {
     table_id: u64,
     index_id: u64,
     col_id: ColId,
+    metric: VectorMetric,
     index_name: String,
     index: KvHnswIndex<KvBackend>,
   ) {
@@ -1820,9 +2337,29 @@ impl Tier2State {
       HnswEntry {
         index,
         col_id,
+        metric,
         index_name,
       },
     );
+  }
+
+  /// Exports every HNSW index snapshot owned by `table_id`.
+  pub(crate) fn hnsw_snapshot_li_for_table(&self, table_id: u64) -> Vec<HnswEntrySnapshot> {
+    self
+      .hnsw_map
+      .borrow()
+      .iter()
+      .filter(|&((tid, _index_id), _entry)| *tid == table_id)
+      .map(|((tid, index_id), entry)| HnswEntrySnapshot {
+        table_id: *tid,
+        index_id: *index_id,
+        phys_table_id: entry.index.spec().phys_table_id,
+        scope_id: entry.index.spec().scope_id,
+        col_id: entry.col_id,
+        metric: entry.metric,
+        index_name: entry.index_name.clone(),
+      })
+      .collect()
   }
 
   /// Whether `table_id` owns any registered HNSW index.
@@ -1830,14 +2367,16 @@ impl Tier2State {
     self.hnsw_map.borrow().keys().any(|(t, _)| *t == table_id)
   }
 
-  /// Removes any HNSW index matching `name`.
-  pub(crate) fn drop_hnsw_by_name(&self, name: &str) -> bool {
+  /// Removes any HNSW index matching `name` whose table belongs to the caller.
+  pub(crate) fn drop_hnsw_by_name(&self, name: &str, belongs_to_db: impl Fn(u64) -> bool) -> bool {
     if name.is_empty() {
       return false;
     }
     let mut map = self.hnsw_map.borrow_mut();
     let before = map.len();
-    map.retain(|_, entry| !entry.index_name.eq_ignore_ascii_case(name));
+    map.retain(|(table_id, _), entry| {
+      !(belongs_to_db(*table_id) && entry.index_name.eq_ignore_ascii_case(name))
+    });
     map.len() != before
   }
 
@@ -1862,24 +2401,32 @@ impl Tier2State {
 
   /// Restores persisted Tier-2 metadata after object-level catalog reload.
   ///
-  /// `expression_of` classifies a GIN key as raw text (expression index or
-  /// plain text column); the flag is derived from the catalog, not persisted.
+  /// `resolve_schema` maps a persisted `(tenant_id, db_id, schema_id)` back to
+  /// its schema name so every routine is registered in the schema it was
+  /// created in. `expression_of` classifies a GIN key as raw text (expression
+  /// index or plain text column); the flag is derived from the catalog, not
+  /// persisted.
   pub(crate) fn restore_catalog_state(
     &self,
-    routine_li: &[(SchemaId, u64, String)],
+    routine_li: &[(TenantId, DatabaseId, SchemaId, u64, String)],
     trigger_li: Vec<LoadedTrigger>,
     policy_li: Vec<LoadedPolicy>,
-    part_li: Vec<PartEntrySnapshot>,
+    part_li: Vec<(TenantId, DatabaseId, PartEntrySnapshot)>,
     gin_li: Vec<GinEntrySnapshot>,
+    hnsw_li: Vec<HnswEntrySnapshot>,
+    resolve_schema: impl Fn(TenantId, DatabaseId, SchemaId) -> String,
     expression_of: impl Fn(u64, ColId) -> bool,
+    build_hnsw: impl Fn(HnswEntrySnapshot) -> Option<KvHnswIndex<KvBackend>>,
   ) {
     self.func_map.borrow_mut().clear();
     self.sql_func_map.borrow_mut().clear();
     self.func_src_map.borrow_mut().clear();
     self.routine_meta_map.borrow_mut().clear();
-    for (schema_id, object_id, src) in routine_li {
-      if let Ok(sig_text) = self.register_source_sig(src, true) {
-        self.record_routine_meta(&sig_text, *schema_id, *object_id);
+    for (tenant_id, db_id, schema_id, object_id, src) in routine_li {
+      let schema_name = resolve_schema(*tenant_id, *db_id, *schema_id);
+      if let Ok(sig_text) = self.register_source_sig_in(*tenant_id, *db_id, src, &schema_name, true)
+      {
+        self.record_routine_meta(*tenant_id, *db_id, &sig_text, *schema_id, *object_id);
       }
     }
 
@@ -1911,9 +2458,11 @@ impl Tier2State {
     drop(pol_map);
 
     self.part_map.borrow_mut().clear();
-    for part in part_li {
+    for (tenant_id, db_id, part) in part_li {
       if self
         .create_partition_scheme(
+          tenant_id,
+          db_id,
           &part.parent,
           part.root_table_id,
           part.root_phys_table_id,
@@ -1924,6 +2473,8 @@ impl Tier2State {
       {
         for (child_name, meta, bound) in part.child_li {
           let _ = self.attach_partition(
+            tenant_id,
+            db_id,
             &part.parent,
             child_name,
             meta.table_id,
@@ -1946,6 +2497,18 @@ impl Tier2State {
         expression,
         index_name: gin.index_name,
       });
+    }
+
+    self.hnsw_map.borrow_mut().clear();
+    for hnsw in hnsw_li {
+      let table_id = hnsw.table_id;
+      let index_id = hnsw.index_id;
+      let col_id = hnsw.col_id;
+      let metric = hnsw.metric;
+      let index_name = hnsw.index_name.clone();
+      if let Some(index) = build_hnsw(hnsw) {
+        self.register_hnsw_built(table_id, index_id, col_id, metric, index_name, index);
+      }
     }
   }
 
@@ -2268,10 +2831,11 @@ pub(crate) fn recompute_generated_with_host(
     };
     let val = host
       .eval_row_expr(meta, expr_sql.as_str(), None, Some(row))
-      .map_err(|err| Tier2Error(err.to_string()))?;
+      .map_err(Tier2Error::from_pl)?;
     // The expression result must match the declared column type before the
     // row is encoded; otherwise a wider literal produces an undecodable cell.
-    let val = coerce_for_column(col, val).map_err(|err| Tier2Error(err.message.to_string()))?;
+    let val =
+      coerce_for_column(col, val).map_err(|err| Tier2Error::message(err.message.to_string()))?;
     if let Some(slot) = row.val_li.get_mut(idx) {
       *slot = val;
     }
@@ -2315,7 +2879,7 @@ impl TransitionSpill for MemorySpill {
       .page_map
       .get(&handle.0)
       .cloned()
-      .ok_or_else(|| Tier2Error(String::from("unknown transition spill segment")))
+      .ok_or_else(|| Tier2Error::message("unknown transition spill segment"))
   }
 
   async fn release(&mut self, handle: SpillHandle) -> Result<(), Self::Error> {
@@ -2324,14 +2888,22 @@ impl TransitionSpill for MemorySpill {
   }
 }
 
+/// Extracts the host failure from one trigger-runner failure.
+fn trigger_host_error(err: TriggerError<Tier2Error>) -> Tier2Error {
+  match err {
+    TriggerError::Host(err) => err,
+    TriggerError::Engine(err) => Tier2Error::message(err.to_string()),
+  }
+}
+
 /// Host bridging trigger dispatch to compiled PL/pgSQL functions and SQL execution.
 struct TriggerHostImpl<'a> {
-  /// Registered routines.
-  func_li: &'a RefCell<HashMap<String, CompiledFunction>>,
+  /// Registered routines, scoped by tenant and database.
+  func_li: &'a RefCell<HashMap<(TenantId, DatabaseId, String), CompiledFunction>>,
   /// Transactional SQL host.
   host: &'a mut PlSessionHost,
   /// Declarative partition registry.
-  part_map: &'a RefCell<HashMap<String, PartitionEntry>>,
+  part_map: &'a RefCell<HashMap<(TenantId, DatabaseId, String), PartitionEntry>>,
   /// Target relation metadata.
   meta: &'a TableMeta,
   /// Number of trigger functions invoked.
@@ -2348,12 +2920,15 @@ impl TriggerHostImpl<'_> {
     let func_name = trigger.function.as_str().to_ascii_lowercase();
     let func = {
       let func_li = self.func_li.borrow();
-      func_li.get(func_name.as_str()).cloned().ok_or_else(|| {
-        Tier2Error(format!(
-          "trigger function \"{}\" does not exist",
-          trigger.function
-        ))
-      })?
+      func_li
+        .get(&(self.meta.tenant_id, self.meta.db_id, func_name))
+        .cloned()
+        .ok_or_else(|| {
+          Tier2Error::message(format!(
+            "trigger function \"{}\" does not exist",
+            trigger.function
+          ))
+        })?
     };
     let cfg = CallCfg {
       top_level: false,
@@ -2363,8 +2938,8 @@ impl TriggerHostImpl<'_> {
     if func.ret == RetKind::Trigger {
       let old_rec = old.map(|img| row_image_to_record(self.meta, img));
       let new_rec = new.map(|img| row_image_to_record(self.meta, img));
-      let result = invoke_trigger(&func, self.host, old_rec, new_rec, cfg)
-        .map_err(|err| Tier2Error(err.to_string()))?;
+      let result =
+        invoke_trigger(&func, self.host, old_rec, new_rec, cfg).map_err(Tier2Error::from_pl)?;
       self.fired = self.fired.saturating_add(1);
       return Ok(
         result
@@ -2372,7 +2947,7 @@ impl TriggerHostImpl<'_> {
           .map(|rec| record_to_row_image(self.meta, new.or(old), rec)),
       );
     }
-    let result = invoke(&func, self.host, &[], cfg).map_err(|err| Tier2Error(err.to_string()))?;
+    let result = invoke(&func, self.host, &[], cfg).map_err(Tier2Error::from_pl)?;
     self.fired = self.fired.saturating_add(1);
     let suppressed = matches!(
       (func.ret, &result.scalar),
@@ -2398,7 +2973,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
     let val = self
       .host
       .eval_row_expr(self.meta, expr, old, new)
-      .map_err(|err| Tier2Error(err.to_string()))?;
+      .map_err(Tier2Error::from_pl)?;
     Ok(matches!(val, OwnedDatum::Bool(true)))
   }
 
@@ -2435,12 +3010,15 @@ impl TriggerHost for TriggerHostImpl<'_> {
     let func_name = trigger.function.as_str().to_ascii_lowercase();
     let func = {
       let func_li = self.func_li.borrow();
-      func_li.get(func_name.as_str()).cloned().ok_or_else(|| {
-        Tier2Error(format!(
-          "trigger function \"{}\" does not exist",
-          trigger.function
-        ))
-      })?
+      func_li
+        .get(&(self.meta.tenant_id, self.meta.db_id, func_name))
+        .cloned()
+        .ok_or_else(|| {
+          Tier2Error::message(format!(
+            "trigger function \"{}\" does not exist",
+            trigger.function
+          ))
+        })?
     };
     let cfg = CallCfg {
       top_level: false,
@@ -2454,7 +3032,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
       invoke(&func, self.host, &[], cfg)
     };
     unmount_transition_li(self.host, &mounted);
-    res.map_err(|err| Tier2Error(err.to_string()))?;
+    res.map_err(Tier2Error::from_pl)?;
     self.fired = self.fired.saturating_add(1);
     Ok(())
   }
@@ -2474,7 +3052,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
     let val = self
       .host
       .eval_row_expr(self.meta, expr_sql, None, Some(row))
-      .map_err(|err| Tier2Error(err.to_string()))?;
+      .map_err(Tier2Error::from_pl)?;
     Ok(!matches!(val, OwnedDatum::Bool(false)))
   }
 
@@ -2492,7 +3070,8 @@ impl TriggerHost for TriggerHostImpl<'_> {
     row: &RowImage,
   ) -> Result<Option<TableId>, Self::Error> {
     let part_map = self.part_map.borrow();
-    let Some(entry) = part_map.get(&meta.name.as_str().to_ascii_lowercase()) else {
+    let Some(entry) = part_map.get(&part_key(meta.tenant_id, meta.db_id, meta.name.as_str()))
+    else {
       return Ok(None);
     };
     let mut key_tuple = Vec::with_capacity(entry.key_col_li.len());
@@ -2508,9 +3087,14 @@ impl TriggerHost for TriggerHostImpl<'_> {
     let part = entry
       .dir
       .route(&[key_tuple])
-      .map_err(|err| Tier2Error(err.to_string()))?;
+      .map_err(|err| Tier2Error::message(err.to_string()))?;
     Ok(Some(TableId::new(part.table_id)))
   }
+}
+
+/// Builds the scoped partition-map key for one database object.
+fn part_key(tenant_id: TenantId, db_id: DatabaseId, table: &str) -> (TenantId, DatabaseId, String) {
+  (tenant_id, db_id, table.to_ascii_lowercase())
 }
 
 fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(), String> {
@@ -2545,7 +3129,7 @@ async fn mount_transition_li<S: TransitionSpill>(
   {
     let mut row_li = Vec::new();
     while let Some(item) = iter.next_row().await {
-      let img = item.map_err(|err| Tier2Error(err.to_string()))?;
+      let img = item.map_err(|err| Tier2Error::message(err.to_string()))?;
       row_li.push(img.into_owned().val_li);
     }
     host.mount_transition_table(&alias, meta, row_li);
@@ -2556,7 +3140,7 @@ async fn mount_transition_li<S: TransitionSpill>(
   {
     let mut row_li = Vec::new();
     while let Some(item) = iter.next_row().await {
-      let img = item.map_err(|err| Tier2Error(err.to_string()))?;
+      let img = item.map_err(|err| Tier2Error::message(err.to_string()))?;
       row_li.push(img.into_owned().val_li);
     }
     host.mount_transition_table(&alias, meta, row_li);
@@ -2671,14 +3255,6 @@ pub fn build_trigger(
 
 /// Type alias kept for call sites that map a trigger failure to a string.
 pub type TriggerResult<T> = Result<T, TriggerError<Tier2Error>>;
-
-/// Parses one `CREATE FUNCTION ... LANGUAGE sql` statement.
-///
-/// Returns `None` for every other language or statement shape, so the caller
-/// can fall back to the PL/pgSQL compiler.
-pub(crate) fn sql_routine_from_source(src: &str) -> Option<SqlRoutine> {
-  sql_routine_from_source_in(src, "public")
-}
 
 /// Parses one `CREATE FUNCTION ... LANGUAGE sql` statement using `default_schema`
 /// when the function name is unqualified.
