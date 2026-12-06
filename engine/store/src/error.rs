@@ -106,7 +106,8 @@ impl Error {
       Self::Base(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
       Self::Index(err) => err.sqlstate(),
-      Self::Tuple(_) | Self::CorruptRow(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::Tuple(err) => err.sqlstate(),
+      Self::CorruptRow(_) => SQLSTATE_DATA_EXCEPTION,
       Self::MissingColumn(_) => SQLSTATE_UNDEFINED_COLUMN,
       Self::CrossTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::Serialization(_) => SQLSTATE_SERIALIZATION_FAILURE,
@@ -129,15 +130,27 @@ impl Error {
     }
   }
 
+  /// Timeout kind carried by the wrapped KV failure, if any.
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Timeout(kind) => Some(*kind),
+      Self::Kv(err) => err.timeout_kind(),
+      Self::Catalog(CatalogError::Kv(err)) => err.timeout_kind(),
+      Self::Index(IndexError::Kv(err)) => err.timeout_kind(),
+      Self::Index(IndexError::Catalog(CatalogError::Kv(err))) => err.timeout_kind(),
+      _ => None,
+    }
+  }
+
   /// Whether the caller may retry the whole transaction.
   pub fn is_retryable(&self) -> bool {
-    matches!(
-      self,
-      Self::Serialization(_)
-        | Self::Kv(KvError::Conflict | KvError::KeyLocked(_) | KvError::Deadlock)
-        | Self::Index(IndexError::Kv(
-          KvError::Conflict | KvError::KeyLocked(_) | KvError::Deadlock
-        ))
-    )
+    match self {
+      Self::Serialization(_) => true,
+      Self::Kv(err) => err.is_retryable(),
+      Self::Catalog(CatalogError::Kv(err)) => err.is_retryable(),
+      Self::Index(IndexError::Kv(err)) => err.is_retryable(),
+      Self::Index(IndexError::Catalog(CatalogError::Kv(err))) => err.is_retryable(),
+      _ => false,
+    }
   }
 }

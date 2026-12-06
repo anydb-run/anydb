@@ -28,12 +28,16 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   }
 
   /// Acquires pessimistic locks and returns the existing storage value for every key.
+  ///
+  /// `is_shared` selects a TiKV 9 shared lock, which coexists with other shared
+  /// holders and excludes exclusive writers.
   pub async fn lock_and_fetch_li(
     &mut self,
     key_li: &[Vec<u8>],
     nowait: bool,
+    is_shared: bool,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.lock_inner(key_li, nowait, true, false).await
+    self.lock_inner(key_li, nowait, true, is_shared).await
   }
 
   async fn lock_inner(
@@ -86,7 +90,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         wait_on_active: self.state.wait_on_active_lock,
         budget: self.budget,
         now,
-        request_source: None,
+        request_source: self.request_source.clone(),
       };
       match self.client.pessimistic_lock(req).await {
         Ok(resp) => {

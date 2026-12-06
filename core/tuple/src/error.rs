@@ -122,6 +122,43 @@ pub enum Error {
   OffsetOverflow,
 }
 
+impl Error {
+  /// ISO SQLSTATE of this codec failure.
+  ///
+  /// Mirrors [`From<Error> for anydb_base::Error`] one-to-one so a codec error
+  /// keeps its exact class when wrapped by a higher layer.
+  pub const fn sqlstate(&self) -> &'static str {
+    use anydb_base::{
+      SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
+      SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_OUT_OF_RANGE,
+    };
+    match self {
+      Self::VectorNotFinite(_) | Self::OffsetOverflow => SQLSTATE_NUMERIC_OUT_OF_RANGE,
+      Self::VectorLength(_) | Self::VectorDimTooLarge(_) | Self::VectorDimMismatch { .. } => {
+        SQLSTATE_DATATYPE_MISMATCH
+      }
+      Self::LittleEndianOnly => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::ShortKey(_) | Self::Temporal(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::UnexpectedEof(_)
+      | Self::InvalidTag(_)
+      | Self::InvalidLength { .. }
+      | Self::InvalidColumnId(_)
+      | Self::ColumnIdTooLarge(..)
+      | Self::ColumnOrder(_)
+      | Self::RowVersion(..)
+      | Self::RowFlag(_)
+      | Self::ChecksumLength(_)
+      | Self::ChecksumHeader(_)
+      | Self::ChecksumMismatch { .. }
+      | Self::VarInt
+      | Self::Decimal
+      | Self::Json
+      | Self::KeyPadding(_)
+      | Self::MinNotLast => SQLSTATE_DATA_EXCEPTION,
+    }
+  }
+}
+
 impl From<Error> for anydb_base::Error {
   fn from(error: Error) -> Self {
     use anydb_base::Error as Base;

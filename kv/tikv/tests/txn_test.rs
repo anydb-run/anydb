@@ -3,7 +3,7 @@
 use std::{
   cell::{Cell, RefCell},
   error,
-  future::Future,
+  future::{Future, pending},
   pin::pin,
   rc::Rc,
   slice,
@@ -387,6 +387,7 @@ struct RpcLog {
   batch_rollback_cnt: Rc<Cell<u64>>,
   batch_rollback_key_li: Rc<RefCell<Vec<Vec<u8>>>>,
   commit_fail: Rc<Cell<bool>>,
+  commit_hang: Rc<Cell<bool>>,
   status_fail: Rc<Cell<bool>>,
   heartbeat_fail_cnt: Rc<Cell<u32>>,
   heartbeat_fail_seen: Rc<Cell<u32>>,
@@ -458,6 +459,9 @@ impl KvClient for RpcClient {
   }
 
   async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
+    if self.log.commit_hang.get() {
+      return pending().await;
+    }
     if self.log.commit_fail.get() {
       return Err(KvError::Timeout(TimeoutKind::Statement));
     }
@@ -692,6 +696,47 @@ fn undetermined_commit_blocks_rollback_and_drop() -> TestResult {
     sleep(Duration::from_millis(20)).await;
     assert_eq!(log.batch_rollback_cnt.get(), 0, "secondary rollback sent");
     assert_eq!(log.rollback_cnt.get(), 0, "pessimistic rollback sent");
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn cancelled_commit_does_not_release_secondaries() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let (client, log) = RpcClient::new(cluster.clone(), codec.clone());
+    let low = row_key(1024, b"cancel-a");
+    let high = row_key(1024, b"cancel-z");
+    let mut txn = TiKvTxn::begin_at(client, TxnCfg::new(), TimeoutBudget::empty(), 100).await?;
+    txn.put(&low, b"1")?;
+    txn.put(&high, b"2")?;
+    // A pipelined flush forces classic 2PC, so the commit round is explicit.
+    txn.flush_chunk().await?;
+    log.commit_hang.set(true);
+
+    {
+      let mut commit = pin!(txn.commit());
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(commit.as_mut().poll(&mut cx).is_pending());
+    }
+    // The commit request was issued, so cancelling the future must leave the
+    // prewritten locks for the primary lock resolver.
+    assert!(txn.state().commit_attempted);
+    drop(txn);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+      log.batch_rollback_cnt.get(),
+      0,
+      "cancelled commit rolled back secondaries"
+    );
+    assert_eq!(
+      log.rollback_cnt.get(),
+      0,
+      "cancelled commit released lock-only keys"
+    );
     Ok::<(), KvError>(())
   })?;
   Ok(())

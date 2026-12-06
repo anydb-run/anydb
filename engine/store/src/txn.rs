@@ -1160,16 +1160,16 @@ impl SqlTxn {
 
   /// Acquires `FOR UPDATE` / `FOR SHARE` locks.
   ///
-  /// TiKV 9 only has exclusive pessimistic locks, so `FOR SHARE` and `FOR KEY
-  /// SHARE` map to `LockType::Pessimistic`; the SQL layer keeps the weaker
-  /// strength for its own conflict reporting.
+  /// `FOR UPDATE` and `FOR NO KEY UPDATE` take TiKV exclusive pessimistic
+  /// locks; `FOR SHARE` and `FOR KEY SHARE` take TiKV 9 shared locks, which
+  /// coexist with other shared holders and exclude exclusive writers.
   pub async fn lock_key_li(
     &mut self,
     key_li: &[Vec<u8>],
     strength: LockStrength,
     policy: LockWait,
   ) -> Result<Vec<Vec<u8>>> {
-    let _ = strength;
+    let shared = matches!(strength, LockStrength::Share | LockStrength::KeyShare);
     self.guard()?;
     let Some(first) = key_li.first() else {
       return Ok(Vec::new());
@@ -1179,7 +1179,12 @@ impl SqlTxn {
     match policy {
       LockWait::Block => {
         let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
-        let result = lock_guard.txn.lock(key_li, false).await.map_err(lock_error);
+        let result = if shared {
+          lock_guard.txn.lock_shared(key_li, false).await
+        } else {
+          lock_guard.txn.lock(key_li, false).await
+        }
+        .map_err(lock_error);
         drop(lock_guard);
         if let Err(err) = result {
           self.txn.refresh_primary();
@@ -1192,7 +1197,12 @@ impl SqlTxn {
         Ok(key_li.to_vec())
       }
       LockWait::NoWait => {
-        let result = self.txn.lock(key_li, true).await.map_err(lock_error);
+        let result = if shared {
+          self.txn.lock_shared(key_li, true).await
+        } else {
+          self.txn.lock(key_li, true).await
+        }
+        .map_err(lock_error);
         if let Err(err) = result {
           self.txn.refresh_primary();
           self.note_lock_failure();
@@ -1210,7 +1220,12 @@ impl SqlTxn {
           // skipped key must never shadow the key that is actually locked.
           self.txn.ensure_primary(key);
           let single = from_ref(key);
-          match self.txn.lock(single, true).await {
+          let result = if shared {
+            self.txn.lock_shared(single, true).await
+          } else {
+            self.txn.lock(single, true).await
+          };
+          match result {
             Ok(()) => {
               self.mark_locked(single);
               self.txn.refresh_primary();
@@ -1232,12 +1247,16 @@ impl SqlTxn {
   }
 
   /// Locks one key and returns its value, or `None` when `SKIP LOCKED` skipped it.
+  ///
+  /// `FOR SHARE` / `FOR KEY SHARE` use TiKV 9 shared locks; the update
+  /// strengths keep exclusive pessimistic locks.
   pub async fn get_for_update(
     &mut self,
     key: &[u8],
     strength: LockStrength,
     policy: LockWait,
   ) -> Result<Option<Vec<u8>>> {
+    let shared = matches!(strength, LockStrength::Share | LockStrength::KeyShare);
     let key_buf = KeyBuf::from_slice(key);
     if self.overlay.contains_key(key) {
       let key_li = [key.to_vec()];
@@ -1253,7 +1272,6 @@ impl SqlTxn {
           .and_then(|entry| entry.value.clone()),
       );
     }
-    let _ = strength;
     self.guard()?;
     let key_vec = key.to_vec();
     let single = from_ref(&key_vec);
@@ -1264,7 +1282,7 @@ impl SqlTxn {
         let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
         let result = lock_guard
           .txn
-          .lock_and_fetch_li(single, false)
+          .lock_and_fetch_li(single, false, shared)
           .await
           .map_err(lock_error);
         drop(lock_guard);
@@ -1278,7 +1296,7 @@ impl SqlTxn {
           }
         }
       }
-      LockWait::NoWait => match self.txn.lock_and_fetch_li(single, true).await {
+      LockWait::NoWait => match self.txn.lock_and_fetch_li(single, true, shared).await {
         Ok(val_li) => val_li,
         Err(err) => {
           self.txn.refresh_primary();
@@ -1287,7 +1305,7 @@ impl SqlTxn {
           return Err(lock_error(err));
         }
       },
-      LockWait::SkipLocked => match self.txn.lock_and_fetch_li(single, true).await {
+      LockWait::SkipLocked => match self.txn.lock_and_fetch_li(single, true, shared).await {
         Ok(val_li) => val_li,
         Err(KvError::KeyLocked(_)) => {
           self.txn.refresh_primary();

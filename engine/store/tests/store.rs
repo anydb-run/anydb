@@ -514,6 +514,54 @@ fn nowait_skip_locked_and_for_share_upgrade() -> TestResult {
 }
 
 #[test]
+fn for_share_locks_coexist_and_exclude_for_update() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut left = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
+    let mut right = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
+    left
+      .lock_key_li(&[b"share-1".to_vec()], LockStrength::Share, LockWait::Block)
+      .await?;
+    right
+      .lock_key_li(
+        &[b"share-1".to_vec()],
+        LockStrength::KeyShare,
+        LockWait::Block,
+      )
+      .await?;
+    // TiKV 9 shared locks coexist, so both holders own the key.
+    assert_eq!(cluster.lock_cnt(), 2);
+
+    let mut writer = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
+    let err = writer
+      .lock_key_li(
+        &[b"share-1".to_vec()],
+        LockStrength::Update,
+        LockWait::NoWait,
+      )
+      .await
+      .err()
+      .ok_or("FOR UPDATE must conflict with shared holders")?;
+    assert_eq!(err.sqlstate(), "55P03");
+
+    left.rollback().await?;
+    right.rollback().await?;
+    // Once every shared holder is gone, the exclusive lock succeeds.
+    let mut writer = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
+    writer
+      .lock_key_li(
+        &[b"share-1".to_vec()],
+        LockStrength::NoKeyUpdate,
+        LockWait::NoWait,
+      )
+      .await?;
+    writer.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
 fn point_write_skew_passes_rr_and_fails_serializable() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -891,6 +939,7 @@ fn lock_and_fetch_and_rc_check_ts_mode() -> TestResult {
     let locked_val_li = locker
       .lock_and_fetch_li(
         &[b"k1".to_vec(), b"k2".to_vec(), b"missing".to_vec()],
+        false,
         false,
       )
       .await?;

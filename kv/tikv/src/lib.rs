@@ -10,6 +10,7 @@
 
 mod backend;
 mod cdc;
+mod cfg;
 mod copr;
 mod error;
 mod http;
@@ -34,39 +35,29 @@ pub use cdc::{
   CdcBatch, CdcClient, CdcEvent, CdcOp, CdcPollReq, CdcPollResp, CdcSource, GrpcCdcSource,
   OLD_VALUE_CACHE_CAP, OldValueCache, ResolvedWatermark, TICDC_VERSION,
 };
+pub use cfg::{KvCompressionCfg, KvCompressionMode, connect_transport};
 pub use copr::{
-  AnalyzeRun, CoprBatch, CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue,
-  DEFAULT_DAG_FLAG, DagPlan, ExecNode, FLAG_DIVIDED_BY_ZERO_AS_WARNING, FLAG_IN_SELECT_STMT,
-  FLAG_TRUNCATE_AS_WARNING, MAX_PAGING_SIZE, PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, aggregate,
-  column_ref, compare, compile_expr_ir, decode_select, field_type, field_type_of_column,
-  float_literal, int_literal, order_by, text_literal, uint_literal, vector_distance,
-  vector_literal, wider_sql_type,
+  AnalyzeRun, CoprBatch, CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue, DagPlan,
+  ExecNode, PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, aggregate, column_ref, compare,
+  compile_expr_ir, decode_select, field_type, field_type_of_column, float_literal, int_literal,
+  order_by, uint_literal, vector_distance, vector_literal, wider_sql_type,
 };
 pub use error::{KvError, KvResult, LockedKey};
 pub use keyspace::{
   ContextCfg, KeyspaceCodec, KeyspaceSource, MIN_PHYSICAL_TABLE_ID, resolve_keyspace,
   resolve_keyspace_layout, table_key, unsafe_destroy_range,
 };
-pub use lock::{
-  LockResolver, MAX_LOCK_BACKOFF, RESOLVE_LOCK_LITE_MAX_TXN_SIZE, RESOLVED_LOCK_CACHE_CAP,
-  ResolveOutcome, ResolvedLockCache,
-};
-pub use mock::{
-  MockChange, MockCluster, MockCommit, MockCoprCall, MockLock, MockRegion, MockTiKvClient,
-};
+pub use lock::{LockResolver, RESOLVED_LOCK_CACHE_CAP, ResolveOutcome, ResolvedLockCache};
+pub use mock::{MockCluster, MockCoprCall, MockRegion, MockTiKvClient};
 pub use pd::{
   DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcPd, GcState, PdClient, TsoAlloc,
   TsoBatcher, TsoSource, TxnSafePointAdvance,
 };
-pub use real::{TXN_PROTOCOL_VERSION, TiKvClient};
-pub use region::{
-  BucketMeta, DEFAULT_REGION_CAPACITY, LocalRegionCache, PREFETCH_REGION_CNT, RegionMeta,
-  RegionRecovery, recover_region_error,
-};
+pub use real::TiKvClient;
+pub use region::{BucketMeta, LocalRegionCache, RegionMeta, RegionRecovery, recover_region_error};
 pub use transport::TiKvTransport;
 pub use txn::{
-  ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_OFFSET_MS, CommitKind, CommitOutcome, CommitPlan,
-  DEFAULT_LOCK_TTL_MS, MAX_WAIT_PER_ATTEMPT_MS, MutOp, MutationEntry, ONE_PC_MAX_MUTATION_CNT,
-  ReadMode, TiKvTxn, TxnCfg, TxnMode, TxnState,
+  ASYNC_COMMIT_MAX_MUTATION_CNT, CommitKind, CommitOutcome, CommitPlan, DEFAULT_LOCK_TTL_MS, MutOp,
+  MutationEntry, ONE_PC_MAX_MUTATION_CNT, ReadMode, TiKvTxn, TxnCfg, TxnMode, TxnState,
 };
 pub use usage::{RpcUsage, is_internal};

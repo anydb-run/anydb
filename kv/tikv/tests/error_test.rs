@@ -27,6 +27,10 @@ fn error_classification_is_lossless_for_every_layer() {
       "25P04",
     ),
     (KvError::Tuple(Error::VarInt), "22000"),
+    // A wrapped tuple failure keeps its own class instead of collapsing to a
+    // generic data exception.
+    (KvError::Tuple(Error::Temporal("date")), "22023"),
+    (KvError::Tuple(Error::VectorNotFinite(0)), "22003"),
     (KvError::Base(BaseError::Conflict), "40001"),
     (KvError::InvalidKeyspace("missing"), "42501"),
     (KvError::UnsafeDestroyRejected("range"), "42501"),
@@ -44,7 +48,7 @@ fn error_classification_is_lossless_for_every_layer() {
 }
 
 #[test]
-fn retry_and_timeout_kinds_follow_the_recovery_class() {
+fn retry_and_timeout_kind_follow_the_recovery_class() {
   for error in [
     KvError::Conflict,
     KvError::Deadlock,

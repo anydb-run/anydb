@@ -18,6 +18,7 @@ use std::{
 use anydb_base::{KeyspaceId, TimeoutBudget};
 use anydb_kv_proto::kvrpcpb::{Assertion, IsolationLevel, PessimisticAction};
 use hio::sync::AbortSource;
+use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 
 use crate::{
@@ -266,6 +267,12 @@ impl TxnCfg {
       async_commit_offset_ms: ASYNC_COMMIT_OFFSET_MS,
       wait_on_active_lock: false,
     }
+  }
+
+  /// Optimistic configuration for an already validated internal write batch.
+  #[inline]
+  pub const fn optimistic() -> Self {
+    Self::new()
   }
 
   /// Effective lock lease: `min(transaction_timeout, lock_ttl_cap)`.
@@ -611,6 +618,8 @@ pub struct TiKvTxn<C: KvClient + Clone + 'static = TiKvClient> {
   async_commit_offset_ms: u64,
   /// Primary key visible to the heartbeat task while the transaction runs.
   primary_cell: Rc<RefCell<Option<Vec<u8>>>>,
+  /// Metrics label forwarded to every KV request of this transaction.
+  request_source: Option<LocalHipStr<'static>>,
 }
 
 impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
@@ -640,7 +649,33 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       heartbeat: None,
       async_commit_offset_ms: cfg.async_commit_offset_ms,
       primary_cell: Rc::new(RefCell::new(None)),
+      request_source: None,
     })
+  }
+
+  /// Attaches the metrics label forwarded to every KV request of this transaction.
+  pub fn with_request_source(mut self, source: impl Into<LocalHipStr<'static>>) -> Self {
+    self.request_source = Some(source.into());
+    self
+  }
+
+  /// Buffers caller-validated mutations and pins the caller-selected primary.
+  ///
+  /// Internal metadata writers own the primary key they want TiKV to use, so it
+  /// is recorded before the first mutation instead of defaulting to the first
+  /// buffered key.
+  pub fn record_mutation_li(
+    &mut self,
+    mutation_li: Vec<MutationEntry>,
+    primary: &[u8],
+  ) -> KvResult<()> {
+    self.state.ensure_active()?;
+    self.state.ensure_primary(primary);
+    for entry in mutation_li {
+      self.state.record(entry)?;
+    }
+    self.sync_primary();
+    Ok(())
   }
 
   /// API v2 keyspace identifier bound to this transaction.

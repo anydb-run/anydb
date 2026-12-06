@@ -2,12 +2,12 @@
 
 use core::result;
 
+use anydb_autoid::AutoIdErr;
 use anydb_base::{
   SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, SqlDiag,
   TimeoutKind,
 };
-use anydb_kv::KvError;
 use anydb_store::{Error as AnyDbStoreError, TxnStateTag};
 use thiserror::Error;
 
@@ -183,28 +183,15 @@ impl Error {
       Self::Base(err) => err.sqlstate(),
       Self::Plan(err) => err.sqlstate(),
       Self::Store(err) => err.sqlstate(),
-      Self::Kv(err) => match err {
-        KvError::Timeout(kind) => kind.sqlstate(),
-        KvError::Conflict
-        | KvError::KeyLocked(_)
-        | KvError::CommitTsExpired
-        | KvError::TxnNotFound
-        | KvError::TxnLockNotFound
-        | KvError::PrimaryMismatch => anydb_base::SQLSTATE_SERIALIZATION_FAILURE,
-        KvError::Deadlock => anydb_base::SQLSTATE_DEADLOCK_DETECTED,
-        KvError::Base(err) => err.sqlstate(),
-        KvError::Grpc(_) => anydb_base::SQLSTATE_IO_ERROR,
-        _ => anydb_base::SQLSTATE_DATA_EXCEPTION,
-      },
+      Self::Kv(err) => err.sqlstate(),
+      Self::AutoId(err) => err.sqlstate(),
       Self::Expr(err) => err.sqlstate(),
       Self::SysView { sqlstate, .. } => sqlstate,
       Self::UnknownRelation(_) => "42P01",
       Self::Index(err) => err.sqlstate(),
-      Self::AutoId(_)
-      | Self::WorkMemExceeded
-      | Self::Invalid(_)
-      | Self::CorruptSpill(_)
-      | Self::Analyze(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
+      Self::WorkMemExceeded | Self::Invalid(_) | Self::CorruptSpill(_) | Self::Analyze(_) => {
+        anydb_base::SQLSTATE_DATA_EXCEPTION
+      }
       Self::Io(_) => anydb_base::SQLSTATE_IO_ERROR,
       Self::Fory(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
       Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,
@@ -244,19 +231,30 @@ impl Error {
     }
   }
 
+  /// Timeout kind carried by a wrapped storage failure, if any.
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Timeout(kind) => Some(*kind),
+      Self::Store(err) => err.timeout_kind(),
+      Self::Kv(err) => err.timeout_kind(),
+      Self::AutoId(AutoIdErr::Kv(err)) => err.timeout_kind(),
+      _ => None,
+    }
+  }
+
   /// Whether the whole transaction may be retried.
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::Store(err) => err.is_retryable(),
-      Self::Kv(err) => matches!(err, KvError::Conflict | KvError::Deadlock),
+      Self::Kv(err) => err.is_retryable(),
+      Self::AutoId(AutoIdErr::Kv(err)) => err.is_retryable(),
       _ => false,
     }
   }
 
   /// Whether the timeout belongs to the transaction rather than one statement.
   pub fn is_transaction_timeout(&self) -> bool {
-    matches!(self, Self::Timeout(TimeoutKind::Transaction))
-      || matches!(self, Self::Kv(KvError::Timeout(TimeoutKind::Transaction)))
+    self.timeout_kind() == Some(TimeoutKind::Transaction)
   }
 
   /// Rejects every statement except `ROLLBACK` while the transaction is `'E'`.

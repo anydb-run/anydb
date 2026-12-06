@@ -89,7 +89,6 @@ anydb_expr.workspace = true
 anydb_fts = { workspace = true, optional = true }
 anydb_fts_core.workspace = true
 anydb_gen = { workspace = true, optional = true }
-anydb_grpc.workspace = true
 anydb_index.workspace = true
 anydb_kv.workspace = true
 anydb_kv_proto.workspace = true
