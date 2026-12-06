@@ -85,8 +85,8 @@ impl TiKvClient {
         }
       }
       // A failed region returns immediately and aborts the sibling tasks.
-      while let Some(handle) = handle_li.next_handle() {
-        let batch = match handle.await {
+      while let Some(joined) = handle_li.join_next().await {
+        let batch = match joined {
           Ok(result) => result?,
           Err(_) => {
             return Err(KvError::RegionError("paged coprocessor task failed"));
@@ -139,8 +139,8 @@ impl TiKvClient {
           Err(_) => merge_copr_batch(&mut out, self.run_store_batch(&sub).await?),
         }
       }
-      while let Some(handle) = handle_li.next_handle() {
-        let batch = match handle.await {
+      while let Some(joined) = handle_li.join_next().await {
+        let batch = match joined {
           Ok(result) => result?,
           Err(_) => {
             return Err(KvError::RegionError("store batch task failed"));

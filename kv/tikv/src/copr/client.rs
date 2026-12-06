@@ -291,8 +291,8 @@ impl<B: KvClient + 'static> CoprClient<B> {
         }
       }
     }
-    while let Some(handle) = handle_li.next_handle() {
-      let (batch, paging_size) = match handle.await {
+    while let Some(joined) = handle_li.join_next().await {
+      let (batch, paging_size) = match joined {
         Ok(result) => result?,
         Err(_) => {
           return Err(KvError::Coprocessor("coprocessor store task failed"));

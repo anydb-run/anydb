@@ -1,6 +1,6 @@
 //! Abort-on-drop guard for fan-out task handles.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, io};
 
 use hio::JoinHandle;
 
@@ -13,7 +13,7 @@ pub(crate) struct JoinGuard<T> {
   handle_li: VecDeque<JoinHandle<T>>,
 }
 
-impl<T> JoinGuard<T> {
+impl<T: 'static> JoinGuard<T> {
   /// Creates an empty guard.
   pub(crate) fn new() -> Self {
     Self {
@@ -26,9 +26,15 @@ impl<T> JoinGuard<T> {
     self.handle_li.push_back(handle);
   }
 
-  /// Takes the next task in spawn order, leaving the rest guarded.
-  pub(crate) fn next_handle(&mut self) -> Option<JoinHandle<T>> {
-    self.handle_li.pop_front()
+  /// Awaits the next task in spawn order without removing it first.
+  ///
+  /// The handle stays in the queue until its output is taken. A caller that is
+  /// cancelled while waiting therefore drops a guard that still owns the
+  /// in-flight task, and `Drop` aborts it instead of detaching it.
+  pub(crate) async fn join_next(&mut self) -> Option<io::Result<T>> {
+    let joined = self.handle_li.front_mut()?.await;
+    drop(self.handle_li.pop_front());
+    Some(joined)
   }
 }
 
@@ -40,7 +46,7 @@ impl<T> Drop for JoinGuard<T> {
   }
 }
 
-impl<T> Default for JoinGuard<T> {
+impl<T: 'static> Default for JoinGuard<T> {
   fn default() -> Self {
     Self::new()
   }

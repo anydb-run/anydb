@@ -510,8 +510,8 @@ impl TiKvClient {
           }
         }
         // A failed secondary surfaces immediately; the guard aborts the rest.
-        while let Some(handle) = handle_li.next_handle() {
-          let result = match handle.await {
+        while let Some(joined) = handle_li.join_next().await {
+          let result = match joined {
             Ok(completed) => completed,
             Err(_) => (Vec::new(), Err(KvError::RegionError("commit task failed"))),
           };
