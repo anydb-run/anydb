@@ -18,7 +18,6 @@ pub mod config;
 pub mod error;
 pub mod metric;
 pub mod module;
-pub mod usage;
 
 #[cfg(feature = "pg")]
 pub mod auth;
@@ -52,9 +51,8 @@ pub use engine::{CatalogDirectory, EngineCtx};
 pub use error::{Error, Result};
 #[cfg(feature = "pg")]
 pub use instance::{
-  AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, UsageMirrorTx,
-  WorkerReq, own_output, run_topology, run_topology_with_plugins,
-  run_topology_with_plugins_and_usage,
+  AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, WorkerReq, own_output,
+  run_topology, run_topology_with_plugins, run_topology_with_plugins_and_usage,
 };
 pub use metric::RuntimeMetric;
 #[cfg(feature = "mariadb")]
@@ -72,4 +70,3 @@ pub use repl::EmbedReplBackend;
 pub use repl_sub::{ConnInfoSpec, EmbedInboundSink, InboundSinkStorage, parse_conninfo};
 #[cfg(feature = "pg")]
 pub use sql::{EmbedSqlSession, EmbedTable, QueryOutcome};
-pub use usage::UsageFlushMsg;

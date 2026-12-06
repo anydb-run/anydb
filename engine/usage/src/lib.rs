@@ -39,6 +39,9 @@ pub use key::{
 };
 pub use query::UsageFilter;
 pub use rollup::{UsageRollup, UsageRollupCfg};
-pub use sink::{DEFAULT_FLUSH_DRAIN_LIMIT, UsageCollector, UsageSink, channel, channel_with_id};
+pub use sink::{
+  DEFAULT_FLUSH_DRAIN_LIMIT, UsageCollector, UsageReceiver, UsageSender, UsageSink, channel,
+  channel_pair, channel_with_id,
+};
 pub use store::{FlushToken, MemoryUsageStore, UsageStore};
 pub use tikv::{ENGINE_CNT, MAX_CAS_ROUND, REQUEST_SOURCE, TiKvUsageStore};

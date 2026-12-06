@@ -15,7 +15,7 @@ use anydb::{
   },
   run_slot_coordinator_until, slot_coordinator_channel,
 };
-use anydb_base::{EngineKind, TimeoutBudget, UsageSlice, now_ms};
+use anydb_base::{EngineKind, TimeoutBudget, now_ms};
 use anydb_catalog::CatalogInvalidation;
 use anydb_engine_spi::SessionIdentity;
 use anydb_net::{
@@ -26,13 +26,13 @@ use anydb_pg_proto::{PgResult, ServerSecret};
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::{CancelCfg, Server, ServerCfg, SessionOpenSpi};
 use anydb_plugin_spi::PluginSet;
-use anydb_usage::UsageRollup;
+use anydb_usage::{UsageReceiver, UsageRollup, channel_pair};
 use hio::{
   Either,
   chan::{MAsyncRx, MAsyncTx, mpmc, oneshot},
   net::current_net_core,
   select, spawn_local,
-  sync::Mutex as AsyncMutex,
+  sync::{AbortSource, Mutex as AsyncMutex},
   time::{sleep, timeout},
 };
 
@@ -269,7 +269,9 @@ pub(crate) fn topology_until_with_plugin_set(
   let (stat_tx, stat_rx) =
     mpmc::bounded_async::<CoreStatReport>(worker_cnt.saturating_mul(16).max(16));
   let (slot_tx, slot_rx) = slot_coordinator_channel(4096);
-  let (usage_tx, usage_rx) = mpmc::bounded_async::<UsageSlice>(4096);
+  let (usage_sender, usage_receiver) = channel_pair(4096);
+  let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
+  let _ = usage_recv_tx.try_send(usage_receiver);
   let engine_cfg = cfg.engine.clone();
   let infra_stop_rx = stop_rx.clone();
   let boot_li = anydb::run_topology_with_plugins_and_usage(
@@ -277,7 +279,7 @@ pub(crate) fn topology_until_with_plugin_set(
     plugin_set,
     &infra_stop_rx,
     &src_rx,
-    Some(usage_tx),
+    Some(usage_sender),
     move |idx, engine, inv| {
       let worker_cfg = cfg.clone();
       let plan = plan.clone();
@@ -286,7 +288,7 @@ pub(crate) fn topology_until_with_plugin_set(
       let stat_rx = stat_rx.clone();
       let slot_tx = slot_tx.clone();
       let slot_rx = slot_rx.clone();
-      let usage_rx = usage_rx.clone();
+      let usage_recv_rx = usage_recv_rx.clone();
       let external_rx = stop_rx.clone();
       let my_stop_rx = stop_rx_li.get(idx.saturating_sub(1)).cloned();
       let stop_tx_li = stop_tx_share.clone();
@@ -322,6 +324,13 @@ pub(crate) fn topology_until_with_plugin_set(
           .await;
           local_stop.trigger();
         });
+        // Only the first SQL worker owns the admin endpoint, so only that core
+        // consumes the single-slot usage receiver.
+        let usage_receiver = if idx == 1 {
+          usage_recv_rx.try_recv().ok()
+        } else {
+          None
+        };
         let result = match idx.checked_sub(1) {
           Some(local) => {
             async move {
@@ -366,7 +375,10 @@ pub(crate) fn topology_until_with_plugin_set(
               let coord_done_close = if local == 0 {
                 let (done_close, done_rx) = mpmc::null_async();
                 spawn_local(run_slot_coordinator_until(slot_rx, done_rx));
-                spawn_usage_rollup_task(&worker_cfg, &usage_rx, &stop);
+                let usage_rollup = match usage_receiver {
+                  Some(receiver) => spawn_usage_rollup_task(&worker_cfg, receiver, &stop),
+                  None => Rc::new(RefCell::new(UsageRollup::new())),
+                };
                 let error = Rc::new(RefCell::new(None));
                 spawn_admin(AdminCtx {
                   admin_addr: worker_cfg.admin_listen,
@@ -374,6 +386,7 @@ pub(crate) fn topology_until_with_plugin_set(
                   engine: Rc::clone(&engine),
                   stat_li: Rc::clone(&stat_li),
                   report_rx: stat_rx,
+                  usage_rollup,
                   stop: stop.clone(),
                   error: Rc::clone(&error),
                 });
@@ -381,7 +394,6 @@ pub(crate) fn topology_until_with_plugin_set(
                 Some(done_close)
               } else {
                 drop(slot_rx);
-                drop(usage_rx);
                 drop(stat_rx);
                 None
               };
@@ -645,21 +657,30 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
 }
 
 /// Spawns the usage forwarding and retention tasks of the first worker core.
+///
+/// Returns the live rollup shared with the admin endpoint.
 fn spawn_usage_rollup_task(
   cfg: &DaemonCfg,
-  usage_rx: &MAsyncRx<mpmc::Ring<UsageSlice>>,
+  mut usage_rx: UsageReceiver,
   stop: &Shutdown,
-) {
+) -> Rc<RefCell<UsageRollup>> {
   let usage_rollup = Rc::new(RefCell::new(UsageRollup::new()));
   let forward_rollup = Rc::clone(&usage_rollup);
   let forward_stop = stop.clone();
-  let usage_rx = usage_rx.clone();
+  let abort = AbortSource::new();
+  let abort = abort.token();
   spawn_local(async move {
     loop {
-      match select(usage_rx.recv(), forward_stop.wait()).await {
-        Either::Left(Ok(slice)) => {
+      match select(
+        usage_rx.recv(TimeoutBudget::empty(), &abort),
+        forward_stop.wait(),
+      )
+      .await
+      {
+        Either::Left(Ok(Some(slice))) => {
           forward_rollup.borrow_mut().ingest(slice);
         }
+        Either::Left(Ok(None)) => {}
         Either::Left(Err(_)) | Either::Right(()) => break,
       }
     }
@@ -681,6 +702,7 @@ fn spawn_usage_rollup_task(
       }
     }
   });
+  usage_rollup
 }
 
 /// Builds the admin metrics snapshot of one topology.
@@ -714,6 +736,8 @@ struct AdminCtx {
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
   /// Cross-core stat reports.
   report_rx: MAsyncRx<mpmc::Ring<CoreStatReport>>,
+  /// Live usage rollup served by `/v1/usage` and `/metrics`.
+  usage_rollup: Rc<RefCell<UsageRollup>>,
   /// Shutdown latch shared with the workers.
   stop: Shutdown,
   /// First fatal admin failure, observed by the owning worker.
@@ -730,7 +754,7 @@ fn spawn_admin(ctx: AdminCtx) {
         Rc::clone(&ctx.engine.metric),
         ctx.stat_li,
         Some(ctx.report_rx),
-        None,
+        Some(ctx.usage_rollup),
       ),
       ctx.stop.clone(),
     )

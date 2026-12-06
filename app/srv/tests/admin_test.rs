@@ -116,6 +116,17 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
   slice.read_op_cnt = 5;
   slice.window_start_ms = 1_000;
   rollup.ingest(slice);
+  let mut internal = UsageSlice::new(
+    EngineKind::Pg,
+    7,
+    TenantId::new(0),
+    DatabaseId::new(2),
+    RoleId::new(3),
+  )
+  .with_internal(true);
+  internal.sql_cpu_us = 9;
+  internal.window_start_ms = 1_000;
+  rollup.ingest(internal);
 
   let response = route_with_usage(
     "/v1/usage?tenant_id=1&engine=pg&db_id=2",
@@ -136,6 +147,15 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
   let metrics = route_with_usage("/metrics", &snapshot(), true, Some(&rollup));
   assert!(metrics.body.contains("anydb_usage_sql_cpu_us_total"));
   assert!(metrics.body.contains("anydb_usage_read_op_total"));
+  // Non-billable internal work is exported as its own family and never leaks
+  // into the billable tenant report.
+  assert!(
+    metrics
+      .body
+      .contains("anydb_usage_internal_sql_cpu_us_total{engine=\"pg\",node_id=\"7\"} 9")
+  );
+  assert!(metrics.body.contains("anydb_usage_internal_read_op_total"));
+  assert!(!response.body.contains("\"sql_cpu_us\":9"));
 
   let empty = route("/v1/usage", &snapshot());
   assert_eq!(empty.status, 200);

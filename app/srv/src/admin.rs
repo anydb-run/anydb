@@ -2,8 +2,8 @@
 //!
 //! `/v1/usage` reports the node-local in-memory mirror of the worker that owns
 //! the admin listener; the cluster-wide durable bills are persisted per node
-//! under `<prefix>_sys` in the `SYS_USAGE_*` tables, so a restarted node loses
-//! only its own in-memory snapshot, never the accounting data.
+//! under `<prefix>_<engine>` and `<prefix>_sys` tables, so a restarted node
+//! loses only its own in-memory snapshot, never the accounting data.
 
 use core::{
   cell::{Cell, RefCell},

@@ -3,12 +3,17 @@
 use std::{error, rc::Rc};
 
 use anydb::{
-  AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, Error, UsageFlushMsg, WorkerReq,
-  auth::auth_lookup,
+  AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, Error, WorkerReq, auth::auth_lookup,
 };
-use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{
+  DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling, UsageSlice,
+};
 use anydb_catalog::CatalogInvalidation;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi, TransactionStatus};
+use anydb_usage::{
+  SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_HOURLY, UsageStore, UsageTarget, decode_total_value,
+  decode_value, table_range,
+};
 use hio::{MockRuntime, chan::mpmc};
 use hio_sync::AbortSource;
 
@@ -88,18 +93,27 @@ fn cross_core_invalidation_reaches_every_worker() -> TestResult {
 fn usage_and_control_queues_cross_to_the_infra_core() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
-    let msg = UsageFlushMsg {
-      node_id: 1,
-      tenant_id: 1,
-      db_id: 1,
-      sql_cpu_us: 10,
-      request_cnt: 1,
-      window_start_ms: 5,
-      ..UsageFlushMsg::default()
-    };
-    assert!(instance.flush_usage(msg));
-    assert_eq!(instance.drain_usage(), vec![msg]);
+    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut slice = UsageSlice::new(
+      EngineKind::Pg,
+      1,
+      TenantId::new(1),
+      DatabaseId::new(1),
+      RoleId::new(1),
+    );
+    slice.sql_cpu_us = 10;
+    slice.window_start_ms = 5;
+    assert!(instance.flush_usage(slice));
+    assert_eq!(instance.compact_usage(), 1);
+    assert_eq!(
+      instance
+        .usage_rollup()
+        .borrow()
+        .tenant_total(1)
+        .expect("tenant total")
+        .sql_cpu_us,
+      10
+    );
 
     let req = WorkerReq {
       worker: 1,
@@ -394,78 +408,101 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
 }
 
 #[test]
-fn usage_for_isolates_per_tenant_and_database_slices() -> TestResult {
+fn usage_slice_persists_and_mirrors_into_the_rollup() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
-    let msg_li = [
-      UsageFlushMsg {
-        node_id: 1,
-        tenant_id: 1,
-        db_id: 10,
-        sql_cpu_us: 100,
-        request_cnt: 2,
-        window_start_ms: 1000,
-        ..UsageFlushMsg::default()
-      },
-      UsageFlushMsg {
-        node_id: 1,
-        tenant_id: 1,
-        db_id: 10,
-        sql_cpu_us: 250,
-        request_cnt: 3,
-        window_start_ms: 2000,
-        ..UsageFlushMsg::default()
-      },
-      UsageFlushMsg {
-        node_id: 1,
-        tenant_id: 1,
-        db_id: 20,
-        sql_cpu_us: 70,
-        request_cnt: 1,
-        window_start_ms: 1000,
-        ..UsageFlushMsg::default()
-      },
-      UsageFlushMsg {
-        node_id: 1,
-        tenant_id: 2,
-        db_id: 10,
-        sql_cpu_us: 900,
-        request_cnt: 9,
-        window_start_ms: 1000,
-        ..UsageFlushMsg::default()
-      },
-    ];
-    for msg in msg_li {
-      assert!(instance.flush_usage(msg));
+    let node_id = u64::from(instance.engine().node_id);
+    let mut slice = UsageSlice::new(
+      EngineKind::Pg,
+      node_id,
+      TenantId::new(1),
+      DatabaseId::new(10),
+      RoleId::new(1),
+    );
+    slice.sql_cpu_us = 350;
+    slice.read_op_cnt = 5;
+    slice.write_op_cnt = 2;
+    slice.processed_byte_cnt = 100;
+    slice.write_byte_cnt = 20;
+    slice.window_start_ms = 1_000;
+    assert!(instance.flush_usage(slice));
+    assert_eq!(instance.compact_usage(), 1);
+    {
+      let rollup = instance.usage_rollup();
+      let rollup = rollup.borrow();
+      let total = rollup.tenant_total(1).expect("tenant rollup");
+      assert_eq!(total.sql_cpu_us, 350);
+      assert_eq!(total.read_op_cnt, 5);
+      assert_eq!(total.write_op_cnt, 2);
     }
-    assert_eq!(instance.compact_usage(), 4);
+    let _ = instance.infra_tick().await?;
 
-    let t1_d10 = instance.usage_for(TenantId::new(1), DatabaseId::new(10));
-    assert_eq!(t1_d10.sql_cpu_us, 350);
-    assert_eq!(t1_d10.request_cnt, 5);
+    let source = AbortSource::new();
+    let abort = source.token();
+    let budget = TimeoutBudget::empty();
+    let store = instance.usage_store();
+    let engine_li = store
+      .scan_range(
+        UsageTarget::Engine(EngineKind::Pg),
+        &table_range(SYS_USAGE_ENGINE_HOURLY),
+        budget,
+        &abort,
+      )
+      .await?;
+    assert_eq!(engine_li.len(), 1);
+    let engine = decode_value(&engine_li[0].value)?;
+    assert_eq!(engine.sql_cpu_us, 350);
+    assert_eq!(engine.read_op_cnt, 5);
+    assert_eq!(engine.write_op_cnt, 2);
+    assert_eq!(engine.processed_byte_cnt, 100);
+    assert_eq!(engine.write_byte_cnt, 20);
 
-    let t1_d20 = instance.usage_for(TenantId::new(1), DatabaseId::new(20));
-    assert_eq!(t1_d20.sql_cpu_us, 70);
-    assert_eq!(t1_d20.request_cnt, 1);
+    let sys_li = store
+      .scan_range(
+        UsageTarget::Sys,
+        &table_range(SYS_USAGE_TENANT_HOURLY),
+        budget,
+        &abort,
+      )
+      .await?;
+    assert_eq!(sys_li.len(), 1);
+    let total = decode_total_value(&sys_li[0].value)?;
+    assert_eq!(total.tenant_id, 1);
+    assert_eq!(total.sql_cpu_us, 350);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
 
-    let t2_d10 = instance.usage_for(TenantId::new(2), DatabaseId::new(10));
-    assert_eq!(t2_d10.sql_cpu_us, 900);
-    assert_eq!(t2_d10.request_cnt, 9);
-
-    let total = instance.usage_total();
-    assert_eq!(total.sql_cpu_us, 1320);
-    assert_eq!(total.request_cnt, 15);
-
+#[test]
+fn internal_usage_is_observed_but_not_billed() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let node_id = u64::from(instance.engine().node_id);
+    let mut slice = UsageSlice::new(
+      EngineKind::Pg,
+      node_id,
+      TenantId::new(0),
+      DatabaseId::new(10),
+      RoleId::new(1),
+    )
+    .with_internal(true);
+    slice.sql_cpu_us = 30;
+    slice.window_start_ms = 1_000;
+    assert!(instance.flush_usage(slice));
+    // The internal delta is observed by the mirror but consumes no billable
+    // drain quota.
+    assert_eq!(instance.compact_usage(), 0);
     let rollup = instance.usage_rollup();
     let rollup = rollup.borrow();
-    // `tenant_total` now aggregates every database, engine, role and node of
-    // the tenant, so tenant 1 covers both db 10 (350) and db 20 (70).
-    assert_eq!(
-      rollup.tenant_total(1).expect("tenant rollup").sql_cpu_us,
-      420
-    );
-    assert!(!rollup.row_li().is_empty());
+    assert!(rollup.tenant_total(0).is_none());
+    let text = rollup.render_prometheus();
+    let needle =
+      format!("anydb_usage_internal_sql_cpu_us_total{{engine=\"pg\",node_id=\"{node_id}\"}} 30");
+    assert!(text.contains(&needle), "{text}");
+    assert!(!text.contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",tenant_id=\"0\""));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

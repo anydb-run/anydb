@@ -82,12 +82,6 @@ pub const SYS_CANCEL_SIGNAL: i64 = 70;
 /// Per-keyspace GC coordinator lease table.
 pub const SYS_GC_LEASE: i64 = 73;
 
-/// Per-node current billing counters.
-pub const SYS_USAGE_CURRENT: i64 = 128;
-/// Per-node hourly billing buckets.
-pub const SYS_USAGE_BUCKET: i64 = 129;
-/// Per-node usage compaction lease.
-pub const SYS_USAGE_LEASE: i64 = 131;
 /// Background table and column statistics.
 pub const SYS_STATS: i64 = 132;
 /// Per-`(tenant, database, sequence)` auto-increment watermarks.

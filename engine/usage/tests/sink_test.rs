@@ -182,6 +182,64 @@ fn repeated_flush_merge_into_the_same_bucket() {
 }
 
 #[test]
+fn sendable_receiver_delivers_one_slice_then_reports_closed() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let (sender, mut receiver) = anydb_usage::channel_pair(4);
+    assert!(sender.sink().record_slice(slice(12, 1_000)));
+    let (budget, token) = budget_and_abort();
+    let got = receiver
+      .recv(budget, &token)
+      .await
+      .expect("recv")
+      .expect("delivered slice");
+    assert_eq!(got.sql_cpu_us, 12);
+    drop(sender);
+    assert!(matches!(
+      receiver.recv(budget, &token).await,
+      Err(Error::ChannelClosed)
+    ));
+  });
+}
+
+#[test]
+fn channel_pair_mirrors_every_slice_during_flush() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let (sender, receiver) = anydb_usage::channel_pair(8);
+    let sink = sender.sink();
+    assert!(sink.record_slice(slice(10, 1_000)));
+    let mut internal = slice(30, 1_000).with_internal(true);
+    internal.tenant_id = 0;
+    assert!(sink.record_slice(internal));
+    let mut collector = receiver.into_collector(9, 7);
+    let store = MemoryUsageStore::new();
+    let (budget, token) = budget_and_abort();
+    let seen = RefCell::new(Vec::new());
+    let cnt = collector
+      .flush_with(&store, budget, &token, |slice| {
+        seen.borrow_mut().push((slice.tenant_id, slice.sql_cpu_us));
+      })
+      .await
+      .expect("flush");
+    assert_eq!(cnt, 4);
+    let seen = seen.into_inner();
+    assert_eq!(seen.len(), 2, "internal deltas are mirrored too");
+    assert!(seen.contains(&(5, 10)));
+    assert!(seen.contains(&(0, 30)));
+    assert_eq!(
+      collector
+        .rollup()
+        .internal_for(EngineKind::Pg, 1)
+        .expect("internal counter")
+        .sql_cpu_us,
+      30
+    );
+    assert!(collector.rollup().tenant_total(0).is_none());
+  });
+}
+
+#[test]
 fn flush_handshake_acknowledges_the_worker() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {

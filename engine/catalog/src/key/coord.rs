@@ -77,34 +77,6 @@ pub fn gc_lease_key(keyspace_id: u32) -> Vec<u8> {
   out
 }
 
-/// Key of one node's current billing counters.
-pub fn usage_current_key(tenant_id: u64, db_id: u64, node_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_USAGE_CURRENT, ID_LEN * 3);
-  push_u64(&mut out, tenant_id);
-  push_u64(&mut out, db_id);
-  push_u64(&mut out, node_id);
-  out
-}
-
-/// Key of one node's hourly bucket, where `bucket_hour` is Unix epoch hours.
-pub fn usage_bucket_key(tenant_id: u64, db_id: u64, bucket_hour: u64, node_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_USAGE_BUCKET, ID_LEN * 4);
-  push_u64(&mut out, tenant_id);
-  push_u64(&mut out, db_id);
-  push_u64(&mut out, bucket_hour);
-  push_u64(&mut out, node_id);
-  out
-}
-
-/// Key of one node's usage compaction lease.
-pub fn usage_lease_key(tenant_id: u64, db_id: u64, node_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_USAGE_LEASE, ID_LEN * 3);
-  push_u64(&mut out, tenant_id);
-  push_u64(&mut out, db_id);
-  push_u64(&mut out, node_id);
-  out
-}
-
 /// Key of one auto-increment window: `SYS_AUTOID(tenant, db, seq)`.
 ///
 /// The three identifiers are fixed-width big-endian, so a tenant scan and a

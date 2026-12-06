@@ -10,8 +10,9 @@ use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_usage::{
   Error, FlushToken, MemoryUsageStore, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_HOURLY,
-  TiKvUsageStore, UsageFilter, UsageKey, UsageRollup, UsageRow, UsageStore, UsageTarget, channel,
-  channel_with_id, decode_value, encode_value, engine_hourly_key, table_range,
+  TiKvUsageStore, UsageCounter, UsageFilter, UsageKey, UsageRollup, UsageRow, UsageStore,
+  UsageTarget, UsageTotal, channel, channel_with_id, decode_total_value, decode_value,
+  encode_total_value, encode_value, engine_hourly_key, table_range, tenant_hourly_key,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
@@ -60,6 +61,44 @@ fn engine_row(bucket: u64, cpu_us: u64) -> UsageRow {
     key: engine_hourly_key(&key, bucket),
     value: encode_value(&slice(cpu_us, bucket.saturating_mul(3_600_000))).expect("encoded value"),
   }
+}
+
+fn sys_row(bucket: u64, cpu_us: u64) -> UsageRow {
+  UsageRow {
+    target: UsageTarget::Sys,
+    key: tenant_hourly_key(5, bucket, 9),
+    value: encode_total_value(&UsageTotal::from_counter(
+      5,
+      9,
+      bucket.saturating_mul(3_600_000),
+      UsageCounter {
+        sql_cpu_us: cpu_us,
+        ..UsageCounter::default()
+      },
+    )),
+  }
+}
+
+async fn tenant_hourly_cpu(store: &TiKvUsageStore<MockTiKvClient>, bucket: u64) -> Option<u64> {
+  let (budget, abort) = budget_and_abort();
+  let row_li = store
+    .scan_range(
+      UsageTarget::Sys,
+      &table_range(SYS_USAGE_TENANT_HOURLY),
+      budget,
+      &abort,
+    )
+    .await
+    .expect("sys scan");
+  row_li
+    .iter()
+    .find(|row| {
+      anydb_usage::decode_tenant_key(&row.key).is_some_and(|part| {
+        part.table_id == SYS_USAGE_TENANT_HOURLY && part.tenant_id == 5 && part.bucket == bucket
+      })
+    })
+    .and_then(|row| decode_total_value(&row.value).ok())
+    .map(|total| total.sql_cpu_us)
 }
 
 async fn hourly_cpu(store: &TiKvUsageStore<MockTiKvClient>, bucket: u64) -> Option<u64> {
@@ -163,6 +202,72 @@ fn same_token_replay_never_double_bills() {
       .await
       .expect("second merge");
     assert_eq!(hourly_cpu(&store, 0).await, Some(20));
+  });
+}
+
+#[test]
+fn shared_keyspace_flush_seq_is_isolated_per_target() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let (budget, abort) = budget_and_abort();
+    let token = FlushToken {
+      node_id: 9,
+      boot_epoch: 7,
+      seq: 1,
+    };
+    // Pg first, then Sys at the same (node, boot_epoch, seq).
+    let cluster = MockCluster::new();
+    let shared = client(&cluster, "anydb_shared_pg_first");
+    let store = TiKvUsageStore::new(shared.clone()).with_engine(EngineKind::Pg, shared);
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        &[engine_row(0, 10)],
+        budget,
+        &abort,
+      )
+      .await
+      .expect("pg merge");
+    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
+    store
+      .merge_target(UsageTarget::Sys, token, &[sys_row(0, 20)], budget, &abort)
+      .await
+      .expect("sys merge after pg");
+    assert_eq!(tenant_hourly_cpu(&store, 0).await, Some(20));
+    // Replaying the committed Pg sequence stays idempotent.
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        &[engine_row(0, 10)],
+        budget,
+        &abort,
+      )
+      .await
+      .expect("pg replay");
+    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
+
+    // Sys first, then Pg at the same identity in a fresh shared keyspace.
+    let cluster = MockCluster::new();
+    let shared = client(&cluster, "anydb_shared_sys_first");
+    let store = TiKvUsageStore::new(shared.clone()).with_engine(EngineKind::Pg, shared);
+    store
+      .merge_target(UsageTarget::Sys, token, &[sys_row(0, 20)], budget, &abort)
+      .await
+      .expect("sys merge");
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        &[engine_row(0, 10)],
+        budget,
+        &abort,
+      )
+      .await
+      .expect("pg merge after sys");
+    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
+    assert_eq!(tenant_hourly_cpu(&store, 0).await, Some(20));
   });
 }
 

@@ -8,8 +8,7 @@ use anydb_catalog::{
   SYS_META_OID, SYS_META_POLICY, SYS_META_PUB, SYS_META_ROLE, SYS_META_SCHEMA, SYS_META_SEQ,
   SYS_META_SUB, SYS_META_TRIGGER, SYS_META_VIEW, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_REPL_SLOT,
   SYS_REPL_SNAPSHOT, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, SYS_SSI_EPOCH, SYS_STATS, SYS_SUB_LEASE,
-  SYS_USAGE_BUCKET, SYS_USAGE_CURRENT, SYS_USAGE_LEASE, autoid_key, autoid_tenant_end, is_meta_key,
-  is_system_key,
+  autoid_key, autoid_tenant_end, is_meta_key, is_system_key,
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -45,9 +44,6 @@ fn reserved_system_id_is_unique() -> TestResult {
     SYS_ADVISORY_LOCK,
     SYS_SUB_LEASE,
     SYS_CANCEL_SIGNAL,
-    SYS_USAGE_CURRENT,
-    SYS_USAGE_BUCKET,
-    SYS_USAGE_LEASE,
     SYS_STATS,
     SYS_AUTOID,
     SYS_GC_TASK,
