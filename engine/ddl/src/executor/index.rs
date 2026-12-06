@@ -369,14 +369,11 @@ impl<B: KvClient> DdlExecutor<B> {
       let commit_ts = commit_mutation_li(
         self.backend(),
         vec![MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::NotExist)],
-        TimeoutBudget::empty(),
+        budget,
       )
       .await?;
       task.drop_ts = commit_ts;
-      let _ = self
-        .gc
-        .persist(self.backend(), &task, TimeoutBudget::empty())
-        .await;
+      let _ = self.gc.persist(self.backend(), &task, budget).await;
     }
     for state in [
       IndexState::WriteOnly,
@@ -392,21 +389,14 @@ impl<B: KvClient> DdlExecutor<B> {
       );
       let ver_ts = self.backend().tso().await?;
       let (ver, mut mutation_li) = self
-        .schema_mutation_li(
-          &current,
-          ver_ts,
-          SchemaDiffKind::Alter,
-          TimeoutBudget::empty(),
-        )
+        .schema_mutation_li(&current, ver_ts, SchemaDiffKind::Alter, budget)
         .await?;
       mutation_li.push(
         MutationEntry::put(&obj, &current.encode_with_ext(self.catalog_epoch, &ext_li)?)
           .with_assertion(Assertion::Exist),
       );
-      commit_mutation_li_at(self.backend(), mutation_li, ver_ts, TimeoutBudget::empty()).await?;
-      self
-        .wait_schema_convergence(ver, TimeoutBudget::empty())
-        .await?;
+      commit_mutation_li_at(self.backend(), mutation_li, ver_ts, budget).await?;
+      self.wait_schema_convergence(ver, budget).await?;
     }
     Ok(())
   }

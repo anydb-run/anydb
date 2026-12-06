@@ -291,7 +291,13 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cache = AutoIdCache::mem(AutoIdCfg::default())?;
-    let auto_id = deferred_auto_id(cache, AutoIdKey::new(1, 2, 4), AutoIdKind::Int4, 2, false);
+    let auto_id = deferred_auto_id(
+      cache,
+      AutoIdKey::column(1, 2, 0, 4).expect("column key"),
+      AutoIdKind::Int4,
+      2,
+      false,
+    );
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       vec![
@@ -336,7 +342,13 @@ fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cache = AutoIdCache::mem(AutoIdCfg::default())?;
-    let auto_id = deferred_auto_id(cache, AutoIdKey::new(1, 2, 4), AutoIdKind::Int4, 2, false);
+    let auto_id = deferred_auto_id(
+      cache,
+      AutoIdKey::column(1, 2, 0, 4).expect("column key"),
+      AutoIdKind::Int4,
+      2,
+      false,
+    );
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       vec![vec![int(1), text("a"), int(i64::from(i32::MAX))]],

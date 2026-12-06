@@ -113,7 +113,13 @@ fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
       ],
     )));
     let cache = AutoIdCache::mem(AutoIdCfg::default())?;
-    let auto_id = deferred_auto_id(cache, AutoIdKey::new(1, 2, 4), AutoIdKind::Int8, 2, true);
+    let auto_id = deferred_auto_id(
+      cache,
+      AutoIdKey::column(1, 2, 0, 4).expect("column key"),
+      AutoIdKind::Int8,
+      2,
+      true,
+    );
     let conflict = ConflictSpec {
       action: ConflictActionSpec::Nothing,
       using_filter: None,

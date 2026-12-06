@@ -1,13 +1,25 @@
 //! Cache invalidation watermarks and explicit LRU eviction.
 
-use std::{error, rc::Rc};
+use std::{error, rc::Rc, time::Instant};
 
-use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy};
-use anydb_catalog::{
-  BoundedLru, CachedTable, CatalogCache, CatalogInvalidation, ColumnMeta, MetaStream,
-  ReplicaIdentity, TableExtList, TableKey, TableMeta,
+use anydb_base::{
+  ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  TimeoutCeiling,
 };
-use anydb_kv::{CdcEvent, CdcOp};
+use anydb_catalog::{
+  BoundedLru, CachedTable, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta,
+  FIRST_USER_OID, MetaStream, ReplicaIdentity, TableExtList, TableKey, TableMeta,
+};
+use anydb_kv::{
+  CdcEvent, CdcOp, CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity,
+  KvResult, MockCluster, MockTiKvClient, Route, ScanReq,
+  rpc::{
+    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
+    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
+    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
+  },
+};
+use hio::{MockRuntime, sync::Notify};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -179,4 +191,214 @@ fn every_metadata_table_projects_an_invalidation() -> TestResult {
     );
   }
   Ok(())
+}
+
+/// KV client that parks one `obj_key` read until the test resumes it.
+struct RaceClient {
+  inner: MockTiKvClient,
+  entered: Rc<Notify>,
+  resume: Rc<Notify>,
+  probe: Vec<u8>,
+}
+
+impl Clone for RaceClient {
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+      entered: Rc::clone(&self.entered),
+      resume: Rc::clone(&self.resume),
+      probe: self.probe.clone(),
+    }
+  }
+}
+
+impl KvIdentity for RaceClient {
+  fn keyspace(&self) -> &KeyspaceCodec {
+    self.inner.keyspace()
+  }
+
+  fn cluster_id(&self) -> u64 {
+    self.inner.cluster_id()
+  }
+}
+
+impl KvClient for RaceClient {
+  async fn tso(&self) -> KvResult<u64> {
+    self.inner.tso().await
+  }
+
+  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+    if req
+      .key_li
+      .iter()
+      .any(|key| key.as_slice() == self.probe.as_slice())
+    {
+      self.entered.notify_one();
+      self.resume.notified().await;
+    }
+    self.inner.get(req).await
+  }
+
+  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    self.inner.scan(req).await
+  }
+
+  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    self.inner.scan_reverse(req).await
+  }
+
+  async fn get_store_safe_ts(
+    &self,
+    store_id: u64,
+    start: &[u8],
+    end: &[u8],
+    budget: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .get_store_safe_ts(store_id, start, end, budget, now)
+      .await
+  }
+
+  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
+    self.inner.coprocessor(req).await
+  }
+
+  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
+    self.inner.destroy_range(req).await
+  }
+
+  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
+    self.inner.route(start, end)
+  }
+
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
+    self.inner.route_prefix(start, end, max_region)
+  }
+
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    self.inner.route_suffix(lower, upper, max_region)
+  }
+
+  fn uses_encoded_plan(&self) -> bool {
+    self.inner.uses_encoded_plan()
+  }
+}
+
+impl KvTxnRpc for RaceClient {
+  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
+    self.inner.prewrite(req).await
+  }
+
+  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
+    self.inner.commit(req).await
+  }
+
+  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
+    self.inner.rollback(req).await
+  }
+
+  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
+    self.inner.pessimistic_lock(req).await
+  }
+
+  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
+    self.inner.pessimistic_rollback(req).await
+  }
+
+  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
+    self.inner.check_secondary_lock(req).await
+  }
+
+  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
+    self.inner.check_txn_status(req).await
+  }
+
+  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
+    self.inner.resolve_lock(req).await
+  }
+
+  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
+    self.inner.heartbeat(req).await
+  }
+
+  async fn flush(&self, req: FlushReq) -> KvResult<()> {
+    self.inner.flush(req).await
+  }
+
+  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.buffer_get(req).await
+  }
+}
+
+fn database() -> DatabaseMeta {
+  DatabaseMeta {
+    pg_oid: FIRST_USER_OID,
+    db_id: DatabaseId::new(2),
+    owner_role_id: RoleId::new(1),
+    name: "app".into(),
+    datlocale: "C".into(),
+    datlocprovider: 'c',
+    encoding: 6,
+    collate: "C".into(),
+    ctype: "C".into(),
+    timeout_ceiling: TimeoutCeiling::default(),
+    max_conn: 0,
+  }
+}
+
+#[test]
+fn invalidation_during_a_cold_load_returns_the_snapshot_without_caching() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let key = TableKey::new(
+      TenantId::new(1),
+      DatabaseId::new(2),
+      SchemaId::new(1),
+      TableId::new(3),
+    );
+    let entered = Rc::new(Notify::new());
+    let resume = Rc::new(Notify::new());
+    let client = RaceClient {
+      inner: MockTiKvClient::new(cluster, codec),
+      entered: Rc::clone(&entered),
+      resume: Rc::clone(&resume),
+      probe: anydb_catalog::obj_key(1, 2, 1, 3),
+    };
+    let catalog = Rc::new(Catalog::new(client)?);
+    let budget = TimeoutBudget::empty();
+    catalog
+      .register_database(TenantId::new(1), &database(), budget)
+      .await?;
+    let meta = table(1, 2, 3);
+    catalog.register_table(&meta, 1, budget).await?;
+    // The registration warmed the cache; the race must start from a cold load.
+    catalog.cache().clear();
+
+    let load_catalog = Rc::clone(&catalog);
+    let task = hio::spawn_local(async move {
+      load_catalog
+        .get_table_rc(
+          TenantId::new(1),
+          DatabaseId::new(2),
+          SchemaId::new(1),
+          TableId::new(3),
+          budget,
+        )
+        .await
+    });
+    entered.notified().await;
+    catalog
+      .cache()
+      .apply_invalidation(CatalogInvalidation::from_table(key, 99));
+    resume.notify_one();
+
+    let loaded = task.await.expect("join")?;
+    assert_eq!(loaded.as_deref(), Some(&meta));
+    assert!(catalog.cache().get(key).is_none());
+    Ok(())
+  })
 }

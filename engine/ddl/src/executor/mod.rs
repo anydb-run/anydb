@@ -791,12 +791,9 @@ impl<B: KvClient> DdlExecutor<B> {
     let (tenant_id, db_id, table_id) =
       (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
     for col in &meta.column_li {
-      self.alloc.invalidate(AutoIdKey::column(
-        tenant_id,
-        db_id,
-        table_id,
-        col.col_id.get(),
-      ));
+      if let Ok(key) = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get()) {
+        self.alloc.invalidate(key);
+      }
     }
   }
 
@@ -805,13 +802,14 @@ impl<B: KvClient> DdlExecutor<B> {
     let (tenant_id, db_id, table_id) =
       (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
     for col in &meta.column_li {
-      let key = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get());
-      self.alloc.invalidate(key);
-      if let Err(err) = self.alloc.remove(key, budget).await {
-        warn!(
-          "auto-id watermark of table {table_id} column {} stayed: {err}",
-          col.col_id.get()
-        );
+      if let Ok(key) = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get()) {
+        self.alloc.invalidate(key);
+        if let Err(err) = self.alloc.remove(key, budget).await {
+          warn!(
+            "auto-id watermark of table {table_id} column {} stayed: {err}",
+            col.col_id.get()
+          );
+        }
       }
     }
   }
@@ -827,7 +825,7 @@ impl<B: KvClient> DdlExecutor<B> {
         SqlType::Int4 => AutoIdKind::Int4,
         _ => AutoIdKind::Int8,
       };
-      let key = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get());
+      let key = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get())?;
       self.alloc.force_rebase(key, kind, 0, budget).await?;
     }
     Ok(())

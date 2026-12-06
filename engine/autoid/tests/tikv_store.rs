@@ -10,6 +10,17 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
+/// Builds one column key with `table_id` zero so the sequence id survives.
+fn auto_key(tenant_id: u64, db_id: u64, seq_id: u64) -> AutoIdKey {
+  AutoIdKey::column(
+    tenant_id,
+    db_id,
+    0,
+    u32::try_from(seq_id).expect("sequence id must fit a column id"),
+  )
+  .expect("column key")
+}
+
 #[test]
 fn tikv_store_reserves_rebases_and_purges() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -18,7 +29,7 @@ fn tikv_store_reserves_rebases_and_purges() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster, codec);
     let store = TiKvAutoIdStore::new(Rc::new(client));
-    let hot = AutoIdKey::new(1, 1, 7);
+    let hot = auto_key(1, 1, 7);
 
     assert_eq!(
       store
@@ -67,9 +78,9 @@ fn tikv_store_reserves_rebases_and_purges() -> TestResult {
       (1, 2)
     );
 
-    let first = AutoIdKey::new(1, 2, 1);
-    let second = AutoIdKey::new(1, 2, 2);
-    let other = AutoIdKey::new(2, 2, 1);
+    let first = auto_key(1, 2, 1);
+    let second = auto_key(1, 2, 2);
+    let other = auto_key(2, 2, 1);
     store
       .fetch_add(FetchReq::new(first, 4, 1, 1, i64::MAX))
       .await?;
@@ -113,7 +124,7 @@ fn force_rebase_resets_and_remove_db_purges_one_database() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster, codec)));
-    let hot = AutoIdKey::new(1, 7, 1);
+    let hot = auto_key(1, 7, 1);
     assert_eq!(
       store
         .fetch_add(FetchReq::new(hot, 8, 1, 1, i64::MAX))
@@ -133,9 +144,9 @@ fn force_rebase_resets_and_remove_db_purges_one_database() -> TestResult {
       (1, 4)
     );
 
-    let first = AutoIdKey::new(1, 2, 1);
-    let second = AutoIdKey::new(1, 2, 2);
-    let kept = AutoIdKey::new(1, 3, 1);
+    let first = auto_key(1, 2, 1);
+    let second = auto_key(1, 2, 2);
+    let kept = auto_key(1, 3, 1);
     for key in [first, second, kept] {
       store
         .fetch_add(FetchReq::new(key, 4, 1, 1, i64::MAX))
@@ -172,7 +183,7 @@ fn jittered_cas_retry_recovers_from_injected_conflict() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster.clone(), codec)));
-    let key = AutoIdKey::new(1, 1, 3);
+    let key = auto_key(1, 1, 3);
     cluster.inject_prewrite_conflict();
     let result = store.fetch_add(FetchReq::new(key, 4, 1, 1, i64::MAX)).await;
     assert_eq!(result.as_ref().ok(), Some(&(1, 4)), "unexpected {result:?}");
@@ -189,7 +200,7 @@ fn cas_retry_stops_after_the_bounded_round_count() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster.clone(), codec)));
-    let key = AutoIdKey::new(1, 1, 4);
+    let key = auto_key(1, 1, 4);
     // A version committed above every timestamp the store can observe makes
     // each optimistic prewrite conflict, so the bounded retry loop is
     // guaranteed to exhaust instead of eventually succeeding.
@@ -212,7 +223,7 @@ fn expired_statement_budget_is_propagated_before_any_round_trip() -> TestResult 
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster.clone(), codec)));
-    let key = AutoIdKey::new(1, 1, 5);
+    let key = auto_key(1, 1, 5);
     let budget = TimeoutBudget::new(Some(Instant::now()), None, None);
     assert!(matches!(
       store

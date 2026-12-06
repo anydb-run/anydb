@@ -319,7 +319,13 @@ fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
     };
     let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), cfg)?;
     for seq in 0..64_u64 {
-      let key = AutoIdKey::new(1, 1, seq);
+      let key = AutoIdKey::column(
+        1,
+        1,
+        0,
+        u32::try_from(seq).expect("sequence id must fit a column id"),
+      )
+      .expect("column key");
       let id = cache.alloc_one(key, AutoIdKind::Int8, 0).await?;
       assert!(id > 0);
       assert!(cache.len() <= cache.capacity(), "bounded cache overflow");
