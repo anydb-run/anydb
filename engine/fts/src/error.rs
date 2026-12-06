@@ -40,9 +40,17 @@ pub enum Error {
   #[error(transparent)]
   AutoId(#[from] anydb_autoid::AutoIdErr),
 
+  /// A statement, lock or transaction deadline expired between batches.
+  #[error("{0}")]
+  Timeout(TimeoutKind),
+
   /// A document number does not fit the unsigned key suffix.
   #[error("GIN document number {0} is out of range")]
   GinDocId(i64),
+
+  /// A shard identifier does not fit the 48-bit key suffix.
+  #[error("GIN shard id {0} is out of range")]
+  ShardId(u64),
 
   /// The caller-supplied allocator adapter rejected the request.
   #[error("GIN document number allocation failed: {0}")]
@@ -58,9 +66,12 @@ impl Error {
       Self::Index(err) => err.sqlstate(),
       Self::Store(err) => err.sqlstate(),
       Self::AutoId(err) => err.sqlstate(),
-      Self::CorruptRow(_) | Self::Bitmap(_) | Self::GinDocId(_) | Self::Alloc(_) => {
-        SQLSTATE_INTERNAL_ERROR
-      }
+      Self::Timeout(kind) => kind.sqlstate(),
+      Self::CorruptRow(_)
+      | Self::Bitmap(_)
+      | Self::GinDocId(_)
+      | Self::ShardId(_)
+      | Self::Alloc(_) => SQLSTATE_INTERNAL_ERROR,
     }
   }
 
@@ -79,6 +90,7 @@ impl Error {
     match self {
       Self::Store(err) => err.timeout_kind(),
       Self::AutoId(err) => err.timeout_kind(),
+      Self::Timeout(kind) => Some(*kind),
       Self::Index(err) => match err {
         AnydbIndexError::Kv(kv) => kv.timeout_kind(),
         AnydbIndexError::Catalog(err) => err.timeout_kind(),

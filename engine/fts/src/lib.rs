@@ -16,6 +16,10 @@
 //! PostgreSQL-only row security and wire `LISTEN`/`NOTIFY` do not belong here;
 //! they live in `anydb_pg_binder` and `anydb_pg_server` respectively.
 
+mod doc_set;
+mod key;
+mod store;
+
 pub mod error;
 pub mod gin;
 
