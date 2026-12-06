@@ -39,7 +39,7 @@ use hio_sync::AbortSource;
 use hio_trait::IoDriver;
 
 use crate::{
-  auth::{EmbedAuthLookup, auth_diag, session_identity},
+  auth::{PgTenantAuth, auth_diag, session_identity},
   config::AnyDbConfig,
   engine::EngineCtx,
   error::{Error, Result},
@@ -692,7 +692,7 @@ pub struct AnyDbInstance {
   cfg: AnyDbConfig,
   core_li: Vec<CoreSpec>,
   engine: Rc<EngineCtx>,
-  auth: EmbedAuthLookup,
+  auth: PgTenantAuth,
   default_auth: SessionIdentity,
   default_bypass_rls: bool,
   mesh: CrossCore,
@@ -875,12 +875,7 @@ impl AnyDbInstance {
     engine
       .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
       .await?;
-    let auth = EmbedAuthLookup::new(
-      Rc::clone(&engine.catalog),
-      Rc::clone(&engine.dir),
-      Some(DEFAULT_TENANT),
-    )
-    .with_engine(Rc::clone(&engine));
+    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_TENANT))?;
     let default_auth = session_auth(&tenant, &database, &role);
     let default_bypass_rls = role.bypass_rls;
     let mesh = CrossCore::new(core_li.len())?;
@@ -953,7 +948,7 @@ impl AnyDbInstance {
 
   /// Auth resolver of this instance.
   #[inline]
-  pub const fn auth(&self) -> &EmbedAuthLookup {
+  pub const fn auth(&self) -> &PgTenantAuth {
     &self.auth
   }
 

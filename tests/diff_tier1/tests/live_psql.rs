@@ -2,7 +2,7 @@
 
 use std::{error, process::Command, rc::Rc, time::Duration};
 
-use anydb::{AnyDbConfig, AnyDbInstance, EmbedAuthLookup, EmbedSqlSession};
+use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, PgTenantAuth};
 use anydb_base::TimeoutBudget;
 use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
@@ -93,10 +93,7 @@ async fn start_server(
     .ok_or("default role missing")?;
   let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
   role.scram_verifier = Some(secret.encode().into_bytes());
-  engine
-    .catalog
-    .alter_role(&role, TimeoutBudget::empty())
-    .await?;
+  engine.alter_role(&role).await?;
 
   let server_cfg = ServerCfg {
     tls_mode: tls,
@@ -114,12 +111,9 @@ async fn start_server(
   let addr = listener.tcp_addr()?;
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let auth = EmbedAuthLookup::new(
-    Rc::clone(&engine.catalog),
-    Rc::clone(&engine.dir),
-    Some("anydb"),
-  );
-  let server = Server::<EmbedSqlSession, _, EmbedAuthLookup>::new(server_cfg, auth, None)
+  let auth =
+    PgTenantAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
+  let server = Server::<EmbedSqlSession, _, PgTenantAuth>::new(server_cfg, auth, None)
     .map_err(|err| err.to_string())?;
   let opener = TikvOpener::new(engine);
   spawn_local(async move {
