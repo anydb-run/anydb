@@ -31,7 +31,7 @@ use crate::{Error, Result, SafePointRegistration};
 /// Default maximum number of changes emitted by one [`CdcPipeline::poll`].
 pub const DEFAULT_BATCH_MAX: usize = 1024;
 
-/// Default soft capacity hint of the ordered spill buffer.
+/// Default capacity bound of the ordered spill buffer.
 pub const DEFAULT_SPILL_CAP: usize = 8192;
 
 /// Immutable configuration of one keyspace CDC subscription.
@@ -39,12 +39,6 @@ pub const DEFAULT_SPILL_CAP: usize = 8192;
 pub struct PipelineCfg {
   /// Logical keyspace slot; `Sys` is the control plane, `Engine` a data plane.
   pub slot: KeyspaceSlot,
-  /// Engine owning the subscribed keyspace.
-  ///
-  /// A `Sys` subscription carries a nominal engine because the shared
-  /// `LogicalBatch` view has no control-plane variant; [`CdcPipeline::slot`]
-  /// remains the authoritative identity.
-  pub engine: EngineKind,
   /// First commit timestamp to deliver.
   pub start_ts: Tso,
   /// Whether writes tagged by an inbound replica are suppressed.
@@ -53,7 +47,7 @@ pub struct PipelineCfg {
   pub old_value: bool,
   /// Maximum changes per emitted batch.
   pub batch_max: usize,
-  /// Soft capacity hint of the ordered spill buffer.
+  /// Capacity bound of the ordered spill buffer; zero means unbounded.
   pub spill_cap: usize,
 }
 
@@ -67,18 +61,23 @@ impl PipelineCfg {
   /// Builds defaults for an explicit keyspace slot.
   #[must_use]
   pub const fn for_slot(slot: KeyspaceSlot, start_ts: Tso) -> Self {
-    let engine = match slot {
-      KeyspaceSlot::Engine(engine) => engine,
-      KeyspaceSlot::Sys => EngineKind::Pg,
-    };
     Self {
       slot,
-      engine,
       start_ts,
       filter_loop: true,
       old_value: true,
       batch_max: DEFAULT_BATCH_MAX,
       spill_cap: DEFAULT_SPILL_CAP,
+    }
+  }
+
+  /// Engine of the subscribed keyspace, or `None` for the control plane.
+  #[inline]
+  #[must_use]
+  pub const fn engine(&self) -> Option<EngineKind> {
+    match self.slot {
+      KeyspaceSlot::Sys => None,
+      KeyspaceSlot::Engine(engine) => Some(engine),
     }
   }
 }
@@ -105,8 +104,8 @@ pub struct CdcChange {
 /// One ordered batch of owned changes together with its safe watermark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CdcChangeBatch {
-  /// Engine owning the subscribed keyspace.
-  pub engine: EngineKind,
+  /// Logical keyspace slot the changes were read from.
+  pub slot: KeyspaceSlot,
   /// Watermark up to which every committed transaction is present.
   pub resolved_ts: Tso,
   /// Changes ordered by `(commit_ts, start_ts)`.
@@ -124,6 +123,16 @@ impl CdcChangeBatch {
   #[inline]
   pub fn is_empty(&self) -> bool {
     self.change_li.is_empty()
+  }
+
+  /// Engine of the batch, or `None` for the `_sys` control plane.
+  #[inline]
+  #[must_use]
+  pub const fn engine(&self) -> Option<EngineKind> {
+    match self.slot {
+      KeyspaceSlot::Sys => None,
+      KeyspaceSlot::Engine(engine) => Some(engine),
+    }
   }
 
   /// Borrows the batch as SPI mutations without copying key or value bytes.
@@ -145,13 +154,19 @@ impl CdcChangeBatch {
   }
 
   /// Runs `emit` with the SPI view of this batch.
-  pub fn logical<R>(&self, emit: impl FnOnce(LogicalBatch<'_>) -> R) -> R {
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::SysSlotForSink`] because the shared `LogicalBatch`
+  /// contract has no control-plane variant.
+  pub fn logical<R>(&self, emit: impl FnOnce(LogicalBatch<'_>) -> R) -> Result<R> {
+    let engine = self.engine().ok_or(Error::SysSlotForSink)?;
     let mutation_li = self.mutation_li();
-    emit(LogicalBatch {
-      engine: self.engine,
+    Ok(emit(LogicalBatch {
+      engine,
       resolved_ts: self.resolved_ts,
       mutation_li: &mutation_li,
-    })
+    }))
   }
 }
 
@@ -160,7 +175,6 @@ pub struct CdcPipeline<S> {
   client: CdcClient<S>,
   keyspace: KeyspaceCodec,
   slot: KeyspaceSlot,
-  engine: EngineKind,
   filter_loop: bool,
   batch_max: usize,
   spill_cap: usize,
@@ -174,10 +188,10 @@ impl<S: CdcSource> CdcPipeline<S> {
   /// Subscribes `source` to `keyspace`.
   pub fn new(source: S, keyspace: KeyspaceCodec, cfg: PipelineCfg) -> Self {
     let batch_max = cfg.batch_max.max(1);
-    let slot = cfg.slot;
-    let engine = match slot {
-      KeyspaceSlot::Engine(engine) => engine,
-      KeyspaceSlot::Sys => cfg.engine,
+    let spill_cap = if cfg.spill_cap == 0 {
+      0
+    } else {
+      cfg.spill_cap.max(batch_max)
     };
     Self {
       client: CdcClient::subscribe(
@@ -188,11 +202,10 @@ impl<S: CdcSource> CdcPipeline<S> {
         cfg.old_value,
       ),
       keyspace,
-      slot,
-      engine,
+      slot: cfg.slot,
       filter_loop: cfg.filter_loop,
       batch_max,
-      spill_cap: cfg.spill_cap,
+      spill_cap,
       spill_li: VecDeque::new(),
       source_resolved_ts: cfg.start_ts,
       emitted_ts: cfg.start_ts,
@@ -200,10 +213,14 @@ impl<S: CdcSource> CdcPipeline<S> {
     }
   }
 
-  /// Engine owning the subscription.
+  /// Engine owning the subscription, or `None` for the `_sys` control plane.
   #[inline]
-  pub const fn engine(&self) -> EngineKind {
-    self.engine
+  #[must_use]
+  pub const fn engine(&self) -> Option<EngineKind> {
+    match self.slot {
+      KeyspaceSlot::Sys => None,
+      KeyspaceSlot::Engine(engine) => Some(engine),
+    }
   }
 
   /// Logical keyspace slot of the subscription.
@@ -236,7 +253,7 @@ impl<S: CdcSource> CdcPipeline<S> {
     self.spill_li.len()
   }
 
-  /// Soft capacity hint of the spill buffer.
+  /// Capacity bound of the spill buffer; zero means unbounded.
   #[inline]
   pub const fn spill_cap(&self) -> usize {
     self.spill_cap
@@ -318,14 +335,32 @@ impl<S: CdcSource> CdcPipeline<S> {
     if raw.resolved_ts != 0 {
       self.source_resolved_ts = self.source_resolved_ts.max(Tso::new(raw.resolved_ts));
     }
-    for event in raw.event_li {
-      let change = change_of(event);
-      if change.commit_ts < self.emitted_ts {
+    // Reject the whole frame before consuming it: a change below the emitted
+    // watermark would break monotonicity, and a frame that does not fit the
+    // spill bound must never grow the buffer past its declared capacity.
+    for event in &raw.event_li {
+      if event.commit_ts < self.emitted_ts.get() {
         return Err(Error::ResolvedTsRegressed {
           prev: self.emitted_ts.get(),
-          next: change.commit_ts.get(),
+          next: event.commit_ts,
         });
       }
+    }
+    let kept = raw
+      .event_li
+      .iter()
+      .filter(|event| {
+        !(self.filter_loop && CdcOrigin::from_txn_source(event.txn_source).is_replica())
+      })
+      .count();
+    if self.spill_cap > 0 && self.spill_li.len().saturating_add(kept) > self.spill_cap {
+      return Err(Error::SpillOverflow {
+        cap: self.spill_cap,
+        incoming: kept,
+      });
+    }
+    for event in raw.event_li {
+      let change = change_of(event);
       if self.filter_loop && change.origin.is_replica() {
         continue;
       }
@@ -404,7 +439,7 @@ impl<S: CdcSource> CdcPipeline<S> {
     let change_li: Vec<CdcChange> = self.spill_li.drain(..take).collect();
     self.emitted_ts = batch_ts;
     Ok(CdcChangeBatch {
-      engine: self.engine,
+      slot: self.slot,
       resolved_ts: batch_ts,
       change_li,
     })
@@ -413,16 +448,18 @@ impl<S: CdcSource> CdcPipeline<S> {
   /// Polls one batch and forwards its `LogicalBatch` view to `sink`.
   ///
   /// An empty poll returns `None` without invoking the sink. The encoded frame
-  /// is returned to the caller instead of being dropped.
+  /// is returned to the caller instead of being dropped, and it borrows only
+  /// the sink, so the pipeline is free again as soon as the call returns.
   ///
   /// # Errors
   ///
-  /// Forwards every [`Self::poll`] failure and the sink encoding failure.
-  pub async fn emit<'a, Sink: ReplSinkSpi>(
-    &'a mut self,
-    sink: &'a mut Sink,
+  /// Forwards every [`Self::poll`] failure, a slot/engine mismatch, and the
+  /// sink encoding failure.
+  pub async fn emit<'s, Sink: ReplSinkSpi>(
+    &mut self,
+    sink: &'s mut Sink,
     timeout: TimeoutBudget,
-  ) -> Result<Option<(Tso, Option<Sink::Frame<'a>>)>> {
+  ) -> Result<Option<(Tso, Option<Sink::Frame<'s>>)>> {
     let abort = self.abort.token();
     self.emit_with(sink, timeout, &abort).await
   }
@@ -431,17 +468,30 @@ impl<S: CdcSource> CdcPipeline<S> {
   ///
   /// The spill buffer and emitted watermark are committed only after
   /// `encode_batch` succeeds, so a failed or cancelled sink call can be retried
-  /// without losing a batch.
+  /// without losing a batch. An empty or fully filtered batch still advances
+  /// the emitted watermark to the resolved one, so `arm_safe_point` never
+  /// stalls behind an idle stream.
   ///
   /// # Errors
   ///
-  /// Forwards every [`Self::poll`] failure and the sink encoding failure.
-  pub async fn emit_with<'a, Sink: ReplSinkSpi>(
-    &'a mut self,
-    sink: &'a mut Sink,
+  /// Forwards every [`Self::poll`] failure, [`Error::SysSlotForSink`] for the
+  /// control plane, [`Error::SlotEngineMismatch`] when the sink targets another
+  /// engine, and the sink encoding failure.
+  pub async fn emit_with<'s, Sink: ReplSinkSpi>(
+    &mut self,
+    sink: &'s mut Sink,
     timeout: TimeoutBudget,
     abort: &AbortToken,
-  ) -> Result<Option<(Tso, Option<Sink::Frame<'a>>)>> {
+  ) -> Result<Option<(Tso, Option<Sink::Frame<'s>>)>> {
+    let Some(engine) = self.engine() else {
+      return Err(Error::SysSlotForSink);
+    };
+    if engine != Sink::ENGINE {
+      return Err(Error::SlotEngineMismatch {
+        pipeline: engine,
+        sink: Sink::ENGINE,
+      });
+    }
     if abort.is_aborted() || self.abort.is_aborted() {
       return Err(Error::Aborted);
     }
@@ -456,24 +506,51 @@ impl<S: CdcSource> CdcPipeline<S> {
       });
     }
     if take == 0 {
+      self.emitted_ts = batch_ts;
       return Ok(None);
     }
-    let change_li: Vec<CdcChange> = self.spill_li.iter().take(take).cloned().collect();
-    let batch = CdcChangeBatch {
-      engine: self.engine,
-      resolved_ts: batch_ts,
-      change_li,
+    // Borrow the ordered spill slice directly: no key or value is copied into
+    // an intermediate batch, and only the emitted prefix is dropped afterwards.
+    let frame = {
+      let mutation_li: Vec<LogicalMutation<'_>> = self
+        .spill_li
+        .iter()
+        .take(take)
+        .map(|change| LogicalMutation {
+          op: change.op,
+          key: &change.key,
+          value: change.value.as_deref(),
+          old_value: change.old_value.as_deref(),
+          start_ts: change.start_ts,
+          commit_ts: change.commit_ts,
+          origin: change.origin,
+        })
+        .collect();
+      let logical = LogicalBatch {
+        engine,
+        resolved_ts: batch_ts,
+        mutation_li: &mutation_li,
+      };
+      sink.encode_batch(&logical, timeout, abort).await?
     };
-    let mutation_li = batch.mutation_li();
-    let logical = LogicalBatch {
-      engine: batch.engine,
-      resolved_ts: batch.resolved_ts,
-      mutation_li: &mutation_li,
-    };
-    let frame = sink.encode_batch(&logical, timeout, abort).await?;
     self.spill_li.drain(..take);
     self.emitted_ts = batch_ts;
     Ok(Some((batch_ts, frame)))
+  }
+
+  /// Confirms the last emitted watermark to the sink.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the sink confirmation failure.
+  pub async fn ack_watermark<Sink: ReplSinkSpi>(
+    &self,
+    sink: &mut Sink,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<()> {
+    sink.ack_watermark(self.emitted_ts, timeout, abort).await?;
+    Ok(())
   }
 }
 
@@ -490,15 +567,6 @@ impl CdcPipeline<GrpcCdcSource> {
     }
     Self::new(client.cdc_source(), keyspace, cfg)
   }
-}
-
-/// Maps a raw TiKV `txn_source` to its anti-loop origin.
-///
-/// Only the low byte carries the tag; TiKV reserves the high bits for flags
-/// such as `LOSSY_DDL_REORG_SOURCE`.
-#[must_use]
-pub fn origin_of(txn_source: u64) -> CdcOrigin {
-  CdcOrigin::from_txn_source(txn_source)
 }
 
 /// Transaction identity used to keep a batch on whole-transaction boundaries.
@@ -524,6 +592,6 @@ fn change_of(event: CdcEvent) -> CdcChange {
     old_value: event.old_value,
     start_ts: Tso::new(event.start_ts),
     commit_ts: Tso::new(event.commit_ts),
-    origin: origin_of(event.txn_source),
+    origin: CdcOrigin::from_txn_source(event.txn_source),
   }
 }

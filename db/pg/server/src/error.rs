@@ -109,9 +109,8 @@ impl Error {
       }
       Self::Store(err) => PgDiag::new(err.sqlstate(), err.to_string()),
       Self::MissingSavepoint => PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, self.to_string()),
-      Self::Mesh(_) | Self::Wake | Self::Cdc(_) => {
-        PgDiag::new(SQLSTATE_INTERNAL_ERROR, self.to_string())
-      }
+      Self::Cdc(err) => PgDiag::new(err.sqlstate(), self.to_string()),
+      Self::Mesh(_) | Self::Wake => PgDiag::new(SQLSTATE_INTERNAL_ERROR, self.to_string()),
       Self::Startup(message) | Self::Login(message) | Self::State(message) => {
         let code = if matches!(self, Self::Startup(_) | Self::Login(_)) {
           SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION

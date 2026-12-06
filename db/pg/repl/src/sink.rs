@@ -10,7 +10,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{ColId, EngineKind, TimeoutBudget, Tso, now_us};
 use anydb_catalog::{GeneratedKind, ReplicaIdentity, TableMeta};
-use anydb_cdc::{origin_of, service_id_wide};
+use anydb_cdc::service_id_wide;
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_kv::{CdcEvent, CdcOp};
 use anydb_pg_err::OidMap;
@@ -77,7 +77,7 @@ impl<'a> RowChange<'a> {
       key: &event.key,
       value: (op != RowOp::Delete).then_some(event.value.as_slice()),
       old_value: event.old_value.as_deref(),
-      origin: origin_of(event.txn_source),
+      origin: CdcOrigin::from_txn_source(event.txn_source),
     }
   }
 
@@ -786,7 +786,7 @@ impl<B: ReplBackend> PgReplSink<B> {
       self.backend.write_atomic(&guard_li, &write_li).await?;
       self
         .backend
-        .update_service_safe_point(&self.service_id, 0, -1)
+        .delete_service_safe_point(&self.service_id)
         .await?;
       return Ok(());
     }

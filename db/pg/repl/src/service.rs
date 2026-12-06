@@ -231,14 +231,8 @@ impl<B: ReplBackend> PgReplService<B> {
     if !self.backend.write_atomic(&guard_li, &write_li).await? {
       return Err(Error::SlotInUse(state.name.clone()));
     }
-    self
-      .backend
-      .update_service_safe_point(
-        &service_id(self.backend.keyspace_id(), state.slot_id),
-        0,
-        -1,
-      )
-      .await?;
+    let service = service_id(self.backend.keyspace_id(), state.slot_id);
+    self.backend.delete_service_safe_point(&service).await?;
     Ok(())
   }
 

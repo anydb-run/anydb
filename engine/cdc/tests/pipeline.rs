@@ -2,8 +2,8 @@
 
 use std::{cell::Cell, error, rc::Rc};
 
-use anydb_base::{EngineKind, Error as AnydbBaseError, TimeoutBudget, Tso};
-use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg, origin_of};
+use anydb_base::{EngineKind, Error as AnydbBaseError, KeyspaceSlot, TimeoutBudget, Tso};
+use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, ReplSinkSpi, ReplicaTag};
 use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KvError, MockCluster, TiKvTxn, TxnCfg};
 use anydb_kv_proto::cdcpb;
@@ -144,7 +144,7 @@ fn strict_resolved_order_and_complete_old_value() -> TestResult {
       assert_eq!(logical.engine, EngineKind::Pg);
       assert_eq!(logical.resolved_ts, last.resolved_ts);
       assert_eq!(logical.mutation_li.len(), last.change_li.len());
-    });
+    })?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -187,15 +187,14 @@ fn anti_loop_suppresses_every_replica_tag() -> TestResult {
     assert_eq!(change_li.len(), 15);
     for tag in 1..=15 {
       assert!(
-        change_li.iter().any(
-          |change| change.origin == CdcOrigin::Replica(ReplicaTag::new(tag).expect("valid tag"))
-        ),
+        change_li.iter().any(|change| ReplicaTag::new(tag)
+          .is_ok_and(|valid| change.origin == CdcOrigin::Replica(valid))),
         "missing replica tag {tag}"
       );
     }
-    assert_eq!(origin_of(0), CdcOrigin::Local);
-    assert_eq!(origin_of(16), CdcOrigin::Local);
-    assert_eq!(origin_of(u64::MAX), CdcOrigin::Local);
+    assert_eq!(CdcOrigin::from_txn_source(0), CdcOrigin::Local);
+    assert_eq!(CdcOrigin::from_txn_source(16), CdcOrigin::Local);
+    assert_eq!(CdcOrigin::from_txn_source(u64::MAX), CdcOrigin::Local);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -212,7 +211,7 @@ fn large_source_batch_is_streamed_without_spill_error() -> TestResult {
     }
     let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
     cfg.batch_max = 1;
-    cfg.spill_cap = 2;
+    cfg.spill_cap = 8;
     let mut pipeline = CdcPipeline::new(cluster.clone(), codec, cfg);
 
     let mut emitted = Vec::new();
@@ -375,18 +374,18 @@ fn a_failed_sink_keeps_the_batch_for_retry() -> TestResult {
 }
 
 #[test]
-fn origin_of_reads_only_the_low_txn_source_byte() {
-  assert_eq!(origin_of(0), CdcOrigin::Local);
-  assert_eq!(origin_of(16), CdcOrigin::Local);
-  assert_eq!(origin_of(u64::MAX), CdcOrigin::Local);
-  assert_eq!(
-    origin_of(0x0101),
-    CdcOrigin::Replica(ReplicaTag::new(1).expect("valid tag"))
-  );
-  assert_eq!(
-    origin_of(0xff00_0000_0000_0007),
-    CdcOrigin::Replica(ReplicaTag::new(7).expect("valid tag"))
-  );
+fn from_txn_source_reads_only_the_low_txn_source_byte() {
+  assert_eq!(CdcOrigin::from_txn_source(0), CdcOrigin::Local);
+  assert_eq!(CdcOrigin::from_txn_source(16), CdcOrigin::Local);
+  assert_eq!(CdcOrigin::from_txn_source(u64::MAX), CdcOrigin::Local);
+  assert!(matches!(
+    CdcOrigin::from_txn_source(0x0101),
+    CdcOrigin::Replica(tag) if tag.get() == 1
+  ));
+  assert!(matches!(
+    CdcOrigin::from_txn_source(0xff00_0000_0000_0007),
+    CdcOrigin::Replica(tag) if tag.get() == 7
+  ));
 }
 
 /// Source that omits the wire `OldValue`, forcing the point-lookup fallback.
@@ -527,6 +526,228 @@ fn emit_forwards_ordered_logical_batch() -> TestResult {
     assert!(!abort.is_aborted());
     pipeline.abort();
     assert!(abort.is_aborted());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+/// Sink whose frame borrows the sink itself, proving the pipeline borrow ends.
+struct BorrowSink {
+  data: Vec<u8>,
+}
+
+impl ReplSinkSpi for BorrowSink {
+  const ENGINE: EngineKind = EngineKind::Pg;
+
+  type Frame<'a> = &'a [u8];
+
+  async fn encode_batch<'a, 'b>(
+    &'a mut self,
+    _batch: &'b LogicalBatch<'b>,
+    _timeout: TimeoutBudget,
+    _abort: &'b AbortToken,
+  ) -> Result<Option<Self::Frame<'a>>, AnydbBaseError> {
+    Ok(Some(self.data.as_slice()))
+  }
+
+  async fn ack_watermark(
+    &mut self,
+    _confirmed_ts: Tso,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> Result<(), AnydbBaseError> {
+    Ok(())
+  }
+}
+
+/// Sink bound to another engine so the slot guard is exercised.
+struct MariaSink;
+
+impl ReplSinkSpi for MariaSink {
+  const ENGINE: EngineKind = EngineKind::MariaDb;
+
+  type Frame<'a> = ();
+
+  async fn encode_batch<'a, 'b>(
+    &'a mut self,
+    _batch: &'b LogicalBatch<'b>,
+    _timeout: TimeoutBudget,
+    _abort: &'b AbortToken,
+  ) -> Result<Option<Self::Frame<'a>>, AnydbBaseError> {
+    Ok(None)
+  }
+
+  async fn ack_watermark(
+    &mut self,
+    _confirmed_ts: Tso,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> Result<(), AnydbBaseError> {
+    Ok(())
+  }
+}
+
+/// Sink recording the confirmed watermark handed to `ack_watermark`.
+struct AckSink {
+  confirmed: Option<Tso>,
+}
+
+impl ReplSinkSpi for AckSink {
+  const ENGINE: EngineKind = EngineKind::Pg;
+
+  type Frame<'a> = ();
+
+  async fn encode_batch<'a, 'b>(
+    &'a mut self,
+    _batch: &'b LogicalBatch<'b>,
+    _timeout: TimeoutBudget,
+    _abort: &'b AbortToken,
+  ) -> Result<Option<Self::Frame<'a>>, AnydbBaseError> {
+    Ok(None)
+  }
+
+  async fn ack_watermark(
+    &mut self,
+    confirmed_ts: Tso,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> Result<(), AnydbBaseError> {
+    self.confirmed = Some(confirmed_ts);
+    Ok(())
+  }
+}
+
+#[test]
+fn spill_overflow_rejects_the_whole_source_frame() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    for idx in 0..3_u8 {
+      commit_put(&cluster, &row_key(&[idx]), b"v", 0).await?;
+    }
+    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
+    cfg.batch_max = 1;
+    cfg.spill_cap = 2;
+    let mut pipeline = CdcPipeline::new(cluster.clone(), codec, cfg);
+    assert!(matches!(
+      pipeline.poll().await,
+      Err(Error::SpillOverflow {
+        cap: 2,
+        incoming: 3
+      })
+    ));
+    assert_eq!(pipeline.spill_cnt(), 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn emit_rejects_a_control_plane_slot() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let cfg = PipelineCfg::for_slot(KeyspaceSlot::Sys, Tso::ZERO);
+    let mut pipeline = CdcPipeline::new(EmptySource, codec, cfg);
+    assert_eq!(pipeline.engine(), None);
+    let mut sink = CollectSink {
+      key_li: Vec::new(),
+      ts_li: Vec::new(),
+    };
+    assert!(matches!(
+      pipeline.emit(&mut sink, TimeoutBudget::empty()).await,
+      Err(Error::SysSlotForSink)
+    ));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn emit_rejects_a_sink_of_another_engine() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut pipeline = CdcPipeline::new(
+      EmptySource,
+      codec,
+      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+    );
+    let abort = pipeline.abort_token();
+    assert!(matches!(
+      pipeline
+        .emit_with(&mut MariaSink, TimeoutBudget::empty(), &abort)
+        .await,
+      Err(Error::SlotEngineMismatch {
+        pipeline: EngineKind::Pg,
+        sink: EngineKind::MariaDb
+      })
+    ));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn emitted_frame_borrows_only_the_sink() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    commit_put(&cluster, &row_key(b"first"), b"1", 0).await?;
+    let mut pipeline = CdcPipeline::new(
+      cluster.clone(),
+      codec,
+      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+    );
+    let mut sink_a = BorrowSink {
+      data: b"first".to_vec(),
+    };
+    let mut sink_b = BorrowSink {
+      data: b"second".to_vec(),
+    };
+    let (_, frame_a) = pipeline
+      .emit(&mut sink_a, TimeoutBudget::empty())
+      .await?
+      .ok_or("first frame")?;
+    // The pipeline is free again even though `frame_a` still borrows `sink_a`.
+    let _ = pipeline.resolved_ts();
+    commit_put(&cluster, &row_key(b"second"), b"2", 0).await?;
+    let (_, frame_b) = pipeline
+      .emit(&mut sink_b, TimeoutBudget::empty())
+      .await?
+      .ok_or("second frame")?;
+    assert_eq!(frame_a, Some(b"first".as_slice()));
+    assert_eq!(frame_b, Some(b"second".as_slice()));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn emitted_watermark_is_acknowledged_to_the_sink() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    commit_put(&cluster, &row_key(b"ack"), b"v", 0).await?;
+    let mut pipeline = CdcPipeline::new(
+      cluster.clone(),
+      codec,
+      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+    );
+    let mut sink = AckSink { confirmed: None };
+    let (watermark, _) = pipeline
+      .emit(&mut sink, TimeoutBudget::empty())
+      .await?
+      .ok_or("emitted batch")?;
+    pipeline
+      .ack_watermark(&mut sink, TimeoutBudget::empty(), &pipeline.abort_token())
+      .await?;
+    assert_eq!(sink.confirmed, Some(watermark));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

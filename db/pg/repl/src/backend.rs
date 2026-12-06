@@ -236,6 +236,9 @@ pub trait ReplBackend: Clone {
     ttl: i64,
   ) -> impl Future<Output = Result<()>>;
 
+  /// Removes one PD GC barrier by identifier.
+  fn delete_service_safe_point(&self, service_id: &str) -> impl Future<Output = Result<()>>;
+
   /// Resolves publication names to table OIDs; `None` means every table.
   fn publication_oid_li(
     &self,

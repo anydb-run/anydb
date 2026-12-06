@@ -13,16 +13,6 @@ use crate::{Error, Result};
 /// Default PD GC barrier lease in seconds.
 pub const SAFE_POINT_TTL_S: i64 = 60;
 
-/// Builds the stable barrier identifier of one engine slot.
-///
-/// PostgreSQL replication slots key their barrier by a 64-bit slot hash, while
-/// the other engines use a 16-bit slot. Both share this helper so the PG slot
-/// layer can compute the same identifier without a node nonce.
-#[must_use]
-pub fn service_id(keyspace_id: u32, engine: EngineKind, slot: u16) -> String {
-  service_id_wide(keyspace_id, engine, u64::from(slot))
-}
-
 /// Builds the stable barrier identifier of a wide (64-bit) slot.
 #[must_use]
 pub fn service_id_wide(keyspace_id: u32, engine: EngineKind, slot: u64) -> String {
@@ -119,44 +109,49 @@ impl SafePointRegistration {
     !rest.is_empty() && raw_id.parse::<u32>().is_ok_and(|id| id == keyspace_id)
   }
 
-  /// Validates that the stored identifier carries this keyspace namespace.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`Error::InvalidServiceId`] when the namespace is missing.
-  pub fn validate(&self) -> Result<()> {
-    if Self::is_namespaced(self.keyspace_id, &self.service_id) {
-      Ok(())
-    } else {
-      Err(Error::InvalidServiceId)
-    }
-  }
-
   /// Installs or renews the GC barrier at `safe_point`.
   ///
+  /// Every check runs before `set_gc_barrier`, so a rejected registration never
+  /// leaves a dirty barrier in PD. PD 9 may also advance its transaction safe
+  /// point between the pre-check and the install, so the state is read again
+  /// and a regressed barrier is removed before the failure is reported.
+  ///
   /// Returns the minimum barrier timestamp currently installed on the keyspace.
-  /// PD 9 silently refuses a safe point below the keyspace transaction safe
-  /// point, so the post-install state is checked and reported instead of
-  /// letting the caller believe old MVCC versions are still pinned.
   ///
   /// # Errors
   ///
-  /// Rejects a non-positive lease, a safe point behind the GC bound and a PD
-  /// request failure.
+  /// Rejects a non-positive lease, a zero safe point, a foreign service id, a
+  /// safe point behind the GC bound and a PD request failure.
   pub async fn arm<P: GcPd>(&self, pd: &P, safe_point: Tso, ttl_s: i64) -> Result<Tso> {
     if ttl_s <= 0 {
       return Err(Error::InvalidSafePointTtl);
     }
-    pd.set_gc_barrier(self.keyspace_id, &self.service_id, safe_point.get(), ttl_s)
-      .await?;
-    let state = pd.get_gc_state(self.keyspace_id).await?;
-    if safe_point.get() <= state.txn_safe_point {
+    if safe_point == Tso::ZERO {
+      return Err(Error::ZeroSafePoint);
+    }
+    if !Self::is_namespaced(self.keyspace_id, &self.service_id) {
+      return Err(Error::InvalidServiceId);
+    }
+    let pre = pd.get_gc_state(self.keyspace_id).await?;
+    if safe_point.get() < pre.txn_safe_point {
       return Err(Error::SafePointBehindGc {
         requested: safe_point.get(),
-        min_safe_point: state.txn_safe_point,
+        min_safe_point: pre.txn_safe_point,
       });
     }
-    Ok(Tso::new(state.barrier_floor()))
+    pd.set_gc_barrier(self.keyspace_id, &self.service_id, safe_point.get(), ttl_s)
+      .await?;
+    let post = pd.get_gc_state(self.keyspace_id).await?;
+    if safe_point.get() < post.txn_safe_point {
+      let _ = pd
+        .delete_gc_barrier(self.keyspace_id, &self.service_id)
+        .await;
+      return Err(Error::SafePointBehindGc {
+        requested: safe_point.get(),
+        min_safe_point: post.txn_safe_point,
+      });
+    }
+    Ok(Tso::new(post.barrier_floor()))
   }
 
   /// Renews the barrier with the default lease.
