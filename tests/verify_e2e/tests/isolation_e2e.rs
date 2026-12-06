@@ -6,9 +6,9 @@
 //! writes the same logical key into two API v2 keyspaces and proves scans,
 //! destroy-range and GC safe points never cross the physical prefix.
 
-use std::{error, time::Instant};
+use std::{error, rc::Rc, time::Instant};
 
-use anydb::{AnyDbConfig, EmbedAuthLookup, EngineCtx, engine::seed_id};
+use anydb::{AnyDbConfig, EngineCtx, PgTenantAuth, engine::seed_id};
 use anydb_base::{
   DatabaseId, EffectiveTimeout, EngineKind, Error as BaseError, RoleId, RoleScope,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId,
@@ -183,7 +183,7 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
 fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
     let (tenant_a, database_a, _role_a) = engine
       .seed("tenant_a", "db_a", "admin_a", TimeoutCeiling::default())
       .await?;
@@ -247,7 +247,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
         .await?
         .is_none()
     );
-    let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), None);
+    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, None)?;
     let abort = AbortSource::new();
     let token = abort.token();
     let budget = TimeoutBudget::empty();

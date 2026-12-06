@@ -1,12 +1,16 @@
 //! Per-core engine wiring: catalog, auto-increment cache and executor state.
 
 use core::cell::{Cell, RefCell};
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+  collections::BTreeMap,
+  rc::{Rc, Weak},
+};
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, KeyspaceSlot, LeaseOwnerId, RoleId, RoleScope, RootScope,
-  SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling, UsageSlice,
+  AuthCredential, ColId, DatabaseId, EngineKind, KeyspaceSlot, LeaseOwnerId, RoleId, RoleScope,
+  RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling, Tso,
+  UsageSlice,
 };
 use anydb_catalog::{
   Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
@@ -30,6 +34,10 @@ use anydb_sysview::{
   AdvisoryLockState, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SequenceState,
   SubscriptionMeta, TriggerMeta,
 };
+use anydb_tenant::{
+  EnabledEngineSet, EngineAllocation, TenantInvalidation, TenantMeta as SysTenantMeta, TenantRole,
+  TenantSnapshot, TiKvTenantStore,
+};
 use anydb_trigger::{Event, Level, Timing};
 use anydb_usage::{TiKvUsageStore, UsageSink};
 use hio::chan::{MAsyncTx, mpmc};
@@ -38,6 +46,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, hash64};
 
 use crate::{
+  auth::EmbedTenantPlane,
   config::{AnyDbConfig, GrpcCompression},
   embed_meta::{EmbedMetaImage, embed_snapshot_key},
   error::{Error, Result},
@@ -1131,6 +1140,8 @@ pub struct EngineCtx {
   pub plugin_reg: Rc<RefCell<PluginRegistry>>,
   /// Per-core plugin lifecycle and optional native C-ABI host.
   pub(crate) plugin_host: Rc<EmbedPluginHost>,
+  /// Weak handles of every tenant plane registered on this core.
+  tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane>>>,
 }
 
 fn init_plugins() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
@@ -1215,6 +1226,7 @@ impl EngineCtx {
       next_sub_id: Cell::new(0),
       plugin_reg,
       plugin_host,
+      tenant_plane_li: RefCell::new(Vec::new()),
     })
   }
 
@@ -1310,6 +1322,7 @@ impl EngineCtx {
       next_sub_id: Cell::new(0),
       plugin_reg,
       plugin_host,
+      tenant_plane_li: RefCell::new(Vec::new()),
     };
     let _ = ctx.reload_embed_meta().await?;
     Ok(ctx)
@@ -1367,6 +1380,7 @@ impl EngineCtx {
       next_sub_id: Cell::new(0),
       plugin_reg,
       plugin_host,
+      tenant_plane_li: RefCell::new(Vec::new()),
     })
   }
 
@@ -1800,6 +1814,143 @@ impl EngineCtx {
     *self.inv_tx.borrow_mut() = Some(tx);
   }
 
+  /// Registers one per-core tenant plane for local snapshot invalidation.
+  pub(crate) fn register_tenant_plane(&self, plane: &Rc<EmbedTenantPlane>) {
+    let mut plane_li = self.tenant_plane_li.borrow_mut();
+    plane_li.retain(|weak| weak.strong_count() > 0);
+    plane_li.push(Rc::downgrade(plane));
+  }
+
+  /// Builds the TiKV-backed tenant control-plane store of this core.
+  #[must_use]
+  pub fn tenant_store(&self) -> TiKvTenantStore<KvBackend> {
+    TiKvTenantStore::new(self.kv_backend())
+  }
+
+  /// Applies one invalidation to every live tenant plane of this core.
+  fn invalidate_tenant_plane_li(&self, msg: TenantInvalidation) {
+    let mut plane_li = self.tenant_plane_li.borrow_mut();
+    plane_li.retain(|weak| match weak.upgrade() {
+      Some(plane) => {
+        plane.apply_invalidation(msg);
+        true
+      }
+      None => false,
+    });
+  }
+
+  /// Rewrites the `<prefix>_sys` snapshot of one tenant from the catalog.
+  ///
+  /// Returns the commit timestamp of the snapshot transaction so callers can
+  /// fence a later reload.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog read or `<prefix>_sys` write failure.
+  pub async fn sync_tenant_snapshot(&self, tenant_id: TenantId) -> Result<Tso> {
+    let store = self.tenant_store();
+    let Some(tenant) = self
+      .catalog
+      .get_tenant(tenant_id, TimeoutBudget::empty())
+      .await?
+    else {
+      store
+        .delete_tenant(tenant_id, TimeoutBudget::empty())
+        .await?;
+      self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, Tso::ZERO));
+      return Ok(Tso::ZERO);
+    };
+    let role_li = self
+      .catalog
+      .list_role_li(tenant_id, TimeoutBudget::empty())
+      .await?;
+    let snapshot = TenantSnapshot {
+      meta: SysTenantMeta {
+        tenant_id,
+        name: tenant.name,
+        timeout_ceiling: tenant.timeout_ceiling,
+        max_conn: tenant.max_conn,
+        require_tls: tenant.require_tls,
+        enabled_engine_set: EnabledEngineSet::ALL,
+      },
+      commit_ts: Tso::ZERO,
+      allocation_li: vec![EngineAllocation::new(
+        tenant_id,
+        EngineKind::Pg,
+        self.keyspace.id().get(),
+        0,
+      )],
+      role_li: role_li.into_iter().map(snapshot_role).collect(),
+      acl_li: Vec::new(),
+      binding_li: Vec::new(),
+    };
+    let commit_ts = store
+      .put_snapshot(&snapshot, TimeoutBudget::empty())
+      .await?;
+    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+    Ok(commit_ts)
+  }
+
+  /// Replaces one tenant row and rewrites its `<prefix>_sys` snapshot.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write or snapshot failure.
+  pub async fn update_tenant(&self, meta: &TenantMeta) -> Result<()> {
+    self
+      .catalog
+      .register_tenant(meta, TimeoutBudget::empty())
+      .await?;
+    self
+      .dir
+      .borrow_mut()
+      .insert_tenant(meta.name.as_str(), meta.tenant_id);
+    self.sync_tenant_snapshot(meta.tenant_id).await?;
+    Ok(())
+  }
+
+  /// Creates one role and rewrites its tenant `<prefix>_sys` snapshot.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write or snapshot failure.
+  pub async fn register_role(&self, meta: &RoleMeta) -> Result<()> {
+    self
+      .catalog
+      .create_role(meta, TimeoutBudget::empty())
+      .await?;
+    self.sync_tenant_snapshot(meta.tenant_id).await?;
+    Ok(())
+  }
+
+  /// Replaces one role and rewrites its tenant `<prefix>_sys` snapshot.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write or snapshot failure.
+  pub async fn alter_role(&self, meta: &RoleMeta) -> Result<()> {
+    self
+      .catalog
+      .alter_role(meta, TimeoutBudget::empty())
+      .await?;
+    self.sync_tenant_snapshot(meta.tenant_id).await?;
+    Ok(())
+  }
+
+  /// Drops one role and rewrites its tenant `<prefix>_sys` snapshot.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write or snapshot failure.
+  pub async fn drop_role(&self, tenant_id: TenantId, role_id: RoleId) -> Result<()> {
+    self
+      .catalog
+      .drop_role(tenant_id, role_id, TimeoutBudget::empty())
+      .await?;
+    self.sync_tenant_snapshot(tenant_id).await?;
+    Ok(())
+  }
+
   /// Creates one tenant row and indexes its name.
   ///
   /// # Errors
@@ -1821,6 +1972,7 @@ impl EngineCtx {
       .await?;
     self.dir.borrow_mut().insert_tenant(name, tenant_id);
     self.persist_embed_meta().await?;
+    self.sync_tenant_snapshot(tenant_id).await?;
     Ok(meta)
   }
 
@@ -1933,6 +2085,7 @@ impl EngineCtx {
       .catalog
       .create_role(&meta, TimeoutBudget::empty())
       .await?;
+    self.sync_tenant_snapshot(tenant_id).await?;
     Ok(meta)
   }
 
@@ -2311,6 +2464,28 @@ pub fn seed_id(namespace: &str, name: &str) -> u64 {
 #[inline]
 pub fn seed_oid(name: &str) -> u32 {
   FIRST_USER_OID.saturating_add((hash64(name.as_bytes()) & 0x3fff_ffff) as u32)
+}
+
+/// Maps one catalog role onto its `<prefix>_sys` control-plane row.
+fn snapshot_role(role: RoleMeta) -> TenantRole {
+  TenantRole {
+    tenant_id: role.tenant_id,
+    role_id: role.role_id,
+    engine: EngineKind::Pg,
+    name: role.name,
+    credential: role
+      .scram_verifier
+      .map_or(AuthCredential::None, AuthCredential::ScramSha256),
+    scope: role.scope,
+    can_login: role.can_login,
+    bypass_rls: role.bypass_rls,
+    can_replicate: role.can_replicate,
+    conn_limit: role.conn_limit,
+    valid_until_us: role
+      .valid_until_us
+      .and_then(|value| u64::try_from(value).ok()),
+    timeout_ceiling: role.timeout_ceiling,
+  }
 }
 
 /// Creates one mock client over `cluster`.

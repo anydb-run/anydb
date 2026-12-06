@@ -28,6 +28,9 @@ pub enum Error {
   /// Usage accumulation or persistence failure.
   #[error(transparent)]
   Usage(#[from] anydb_usage::Error),
+  /// Tenant control-plane snapshot or lease failure.
+  #[error(transparent)]
+  Tenant(#[from] anydb_tenant::Error),
   /// Invalid configuration value.
   #[error("configuration: {0}")]
   Config(String),

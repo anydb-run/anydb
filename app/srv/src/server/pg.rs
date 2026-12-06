@@ -6,14 +6,13 @@
 //! stays on the core that accepted it.
 
 use core::{cell::RefCell, pin::pin, time::Duration};
-use std::{env::var, net::SocketAddr, path::PathBuf, rc::Rc};
+use std::{env::var, net::SocketAddr, path::PathBuf, rc::Rc, time::Instant};
 
 use anydb::{
-  AnyDbInstance, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, EngineCtx,
+  AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth,
   instance::{
     DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE, InvalidationRx,
   },
-  run_slot_coordinator_until, slot_coordinator_channel,
 };
 use anydb_base::{EngineKind, TimeoutBudget, now_ms};
 use anydb_catalog::CatalogInvalidation;
@@ -26,6 +25,7 @@ use anydb_pg_proto::{PgResult, ServerSecret};
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::{CancelCfg, Server, ServerCfg, SessionOpenSpi};
 use anydb_plugin_spi::PluginSet;
+use anydb_tenant::LEASE_RENEW_MARGIN_MS;
 use anydb_usage::{UsageReceiver, UsageRollup, channel_pair};
 use hio::{
   Either,
@@ -55,6 +55,7 @@ const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 86_400_000;
 /// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
 const POSTGRES_ALPN: &[u8] = b"postgresql";
+const LEASE_RENEW_STEP: Duration = Duration::from_millis(LEASE_RENEW_MARGIN_MS / 2);
 
 async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
   let Some(tenant_id) = engine.dir.borrow().tenant(DEFAULT_TENANT) else {
@@ -76,15 +77,14 @@ async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
     .map_err(|err| Error::Server(err.to_string()))?;
   role.scram_verifier = Some(secret.encode().into_bytes());
   engine
-    .catalog
-    .alter_role(&role, TimeoutBudget::empty())
+    .alter_role(&role)
     .await
     .map_err(|err| Error::Server(err.to_string()))?;
   Ok(())
 }
 
 /// Concrete session server of one SQL worker core.
-type TikvServer = Server<EmbedSqlSession, PgReplService<EmbedReplBackend>, EmbedAuthLookup>;
+type TikvServer = Server<EmbedSqlSession, PgReplService<EmbedReplBackend>, PgTenantAuth>;
 
 /// Opens the engine-side session and replication handles of accepted logins.
 pub struct TikvOpener {
@@ -208,7 +208,7 @@ impl CancelPlan {
 struct WorkerCtx {
   cfg: DaemonCfg,
   engine: Rc<EngineCtx>,
-  auth: EmbedAuthLookup,
+  auth: PgTenantAuth,
   net_cfg: Option<NetCfg>,
   tls_cfg: Option<(NetCfg, ServerCfg)>,
   cancel: WorkerCancel,
@@ -268,7 +268,6 @@ pub(crate) fn topology_until_with_plugin_set(
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(64);
   let (stat_tx, stat_rx) =
     mpmc::bounded_async::<CoreStatReport>(worker_cnt.saturating_mul(16).max(16));
-  let (slot_tx, slot_rx) = slot_coordinator_channel(4096);
   let (usage_sender, usage_receiver) = channel_pair(4096);
   let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
   let _ = usage_recv_tx.try_send(usage_receiver);
@@ -286,8 +285,6 @@ pub(crate) fn topology_until_with_plugin_set(
       let src_tx = src_tx.clone();
       let stat_tx = stat_tx.clone();
       let stat_rx = stat_rx.clone();
-      let slot_tx = slot_tx.clone();
-      let slot_rx = slot_rx.clone();
       let usage_recv_rx = usage_recv_rx.clone();
       let external_rx = stop_rx.clone();
       let my_stop_rx = stop_rx_li.get(idx.saturating_sub(1)).cloned();
@@ -361,20 +358,11 @@ pub(crate) fn topology_until_with_plugin_set(
               } else {
                 (None, None)
               };
-              let (slot_close, slot_stop_rx) = mpmc::null_async();
-              let slot_watch_stop = stop.clone();
-              spawn_local(async move {
-                slot_watch_stop.wait().await;
-                drop(slot_close);
-              });
-              let auth = auth_of(&engine)
-                .with_slot_tx(slot_tx)
-                .with_slot_stop(slot_stop_rx);
+              let auth = auth_of(&engine, u32::try_from(idx).unwrap_or(0))?;
+              spawn_lease_renew_task(auth.clone(), &stop);
               let stat_li = Rc::new(RefCell::new(Vec::new()));
               let mut admin_error = None;
-              let coord_done_close = if local == 0 {
-                let (done_close, done_rx) = mpmc::null_async();
-                spawn_local(run_slot_coordinator_until(slot_rx, done_rx));
+              if local == 0 {
                 let receiver = usage_receiver.ok_or_else(|| {
                   Error::Server(String::from(
                     "usage receiver was not routed to the first SQL worker",
@@ -393,12 +381,9 @@ pub(crate) fn topology_until_with_plugin_set(
                   error: Rc::clone(&error),
                 });
                 admin_error = Some(error);
-                Some(done_close)
               } else {
-                drop(slot_rx);
                 drop(stat_rx);
-                None
-              };
+              }
               spawn_stat_reporter(local + 1, &engine, &stat_li, stat_tx, &stop);
               let result = serve_worker(WorkerCtx {
                 cfg: worker_cfg,
@@ -413,7 +398,6 @@ pub(crate) fn topology_until_with_plugin_set(
                 is_first: local == 0,
               })
               .await;
-              drop(coord_done_close);
               let admin_failure = admin_error.and_then(|slot| slot.borrow_mut().take());
               match (result, admin_failure) {
                 (Err(err), _) => Err(err),
@@ -539,10 +523,6 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
       admin_stop.trigger();
     }
   });
-  let (slot_tx, slot_rx) = slot_coordinator_channel(4096);
-  let (coord_done_close, coord_done_rx) = mpmc::null_async();
-  spawn_local(run_slot_coordinator_until(slot_rx, coord_done_rx));
-
   let instance = Rc::new(AsyncMutex::new(Some(instance)));
   let tick_inst = Rc::clone(&instance);
   let tick_stop = stop.clone();
@@ -575,30 +555,26 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
     let worker_failure = Rc::clone(&failure);
     let worker_net = net.clone();
     let worker_tls = tls_cfg.clone();
-    let worker_slot_tx = slot_tx.clone();
     handle_li.push(spawn_local(async move {
-      let (slot_close, slot_stop_rx) = mpmc::null_async();
-      let slot_watch_stop = worker_stop.clone();
-      spawn_local(async move {
-        slot_watch_stop.wait().await;
-        drop(slot_close);
-      });
-      let auth = auth_of(&worker_engine)
-        .with_slot_tx(worker_slot_tx)
-        .with_slot_stop(slot_stop_rx);
-      let result = serve_worker(WorkerCtx {
-        cfg: worker_cfg,
-        engine: worker_engine,
-        auth,
-        net_cfg: worker_net,
-        tls_cfg: worker_tls,
-        cancel,
-        stop: worker_stop.clone(),
-        stat_li: worker_stat,
-        inv: None,
-        is_first: local == 0,
-      })
-      .await;
+      let result = match auth_of(&worker_engine, u32::try_from(local).unwrap_or(0)) {
+        Ok(auth) => {
+          spawn_lease_renew_task(auth.clone(), &worker_stop);
+          serve_worker(WorkerCtx {
+            cfg: worker_cfg,
+            engine: worker_engine,
+            auth,
+            net_cfg: worker_net,
+            tls_cfg: worker_tls,
+            cancel,
+            stop: worker_stop.clone(),
+            stat_li: worker_stat,
+            inv: None,
+            is_first: local == 0,
+          })
+          .await
+        }
+        Err(err) => Err(err),
+      };
       if let Err(err) = result {
         worker_stop.trigger();
         let mut slot = worker_failure.borrow_mut();
@@ -642,7 +618,6 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
       );
     }
   }
-  drop(coord_done_close);
   let _ = timeout(Duration::from_millis(500), tick_handle).await;
   engine.stop_all_subscription();
   let taken = instance.lock().await.take();
@@ -856,7 +831,7 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
         return Err(Error::PgNet(err));
       }
     };
-    let server = TikvServer::new(server_cfg(&cfg), auth.clone_shared(), Some(plain_cancel))
+    let server = TikvServer::new(server_cfg(&cfg), auth.clone(), Some(plain_cancel))
       .map_err(|err| Error::Server(err.to_string()))?;
     stat_li.borrow_mut().push(server.stat());
     let opener = TikvOpener::new(Rc::clone(&engine));
@@ -901,7 +876,7 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
         tls_mode: TlsMode::Require,
         ..tls_server_cfg
       },
-      auth.clone_shared(),
+      auth.clone(),
       Some(tls_cancel),
     )
     .map_err(|err| Error::Server(err.to_string()))?;
@@ -926,7 +901,7 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     && let Some(uds_cancel) = cancel.uds
   {
     let uds_engine = Rc::clone(&engine);
-    let uds_auth = auth.clone_shared();
+    let uds_auth = auth.clone();
     let uds_cfg = cfg.clone();
     let uds_stop = stop.clone();
     let uds_stat = Rc::clone(&stat_li);
@@ -977,7 +952,7 @@ struct UdsCtx {
   /// Engine of the first worker core.
   engine: Rc<EngineCtx>,
   /// Login resolver of the first worker core.
-  auth: EmbedAuthLookup,
+  auth: PgTenantAuth,
   /// Local socket path.
   path: PathBuf,
   /// Shutdown latch.
@@ -1017,14 +992,38 @@ async fn serve_uds(ctx: UdsCtx) -> Result<()> {
     .map_err(|err| Error::Server(err.to_string()))
 }
 
-/// Builds one core's login resolver from the shared engine catalog.
-fn auth_of(engine: &Rc<EngineCtx>) -> EmbedAuthLookup {
-  EmbedAuthLookup::new(
-    Rc::clone(&engine.catalog),
-    Rc::clone(&engine.dir),
-    Some(DEFAULT_TENANT),
-  )
-  .with_engine(Rc::clone(engine))
+/// Builds one worker core's tenant login resolver.
+fn auth_of(engine: &Rc<EngineCtx>, core_id: u32) -> Result<PgTenantAuth> {
+  PgTenantAuth::new(Rc::clone(engine), core_id, Some(DEFAULT_TENANT))
+    .map_err(|err| Error::Server(err.to_string()))
+}
+
+/// Renews the durable connection slices of one core until `stop` latches.
+fn spawn_lease_renew_task(auth: PgTenantAuth, stop: &Shutdown) {
+  let abort_src = AbortSource::new();
+  let abort_tok = abort_src.token();
+  let renew_stop = stop.clone();
+  spawn_local(async move {
+    select(
+      async {
+        loop {
+          sleep(LEASE_RENEW_STEP).await;
+          if auth.active_lease_cnt() == 0 {
+            continue;
+          }
+          let budget = TimeoutBudget::new(Some(Instant::now() + LEASE_RENEW_STEP), None, None);
+          if let Err(err) = auth.renew_active_lease_li(budget, &abort_tok).await {
+            log::debug!("anydbd: connection lease renewal failed: {err}");
+          }
+        }
+      },
+      async {
+        renew_stop.wait().await;
+        abort_src.abort();
+      },
+    )
+    .await;
+  });
 }
 
 /// Builds the session-server policy from the daemon configuration.

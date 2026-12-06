@@ -17,7 +17,7 @@ use std::{
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anydb::{AnyDbConfig, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession, EngineCtx};
+use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth};
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
 use anydb_net::{Shutdown, TlsMode};
@@ -81,10 +81,7 @@ async fn probe_engine() -> Result<Rc<EngineCtx>, Box<dyn error::Error>> {
     .await?
     .ok_or("seeded role missing")?;
   role.scram_verifier = Some(secret.encode().into_bytes());
-  engine
-    .catalog
-    .alter_role(&role, TimeoutBudget::empty())
-    .await?;
+  engine.alter_role(&role).await?;
   Ok(engine)
 }
 
@@ -274,7 +271,8 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), Box<dyn erro
   let runtime = Runtime::new()?;
   runtime.block_on(async {
     let engine = probe_engine().await?;
-    let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
+    let auth =
+      PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme")).map_err(|err| err.to_string())?;
     let cfg = ServerCfg {
       tls_mode: TlsMode::Disabled,
       default_tenant: Some("acme".into()),

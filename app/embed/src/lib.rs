@@ -2,8 +2,8 @@
 //!
 //! The crate assembles the per-core runtime the daemon and an embedded caller
 //! share: [`AnyDbInstance`] owns one dedicated Infra/CDC/GC core plus
-//! `worker_core_cnt` SQL worker cores, [`EmbedAuthLookup`] resolves logins
-//! through the catalog, [`EmbedSqlSession`] runs the real
+//! `worker_core_cnt` SQL worker cores, [`PgTenantAuth`] resolves logins through
+//! the tenant plane, [`EmbedSqlSession`] runs the real
 //! `parser -> plan -> exec -> sysview -> gen` pipeline, and
 //! [`EmbedReplBackend`] exposes logical replication through `db/pg/repl`.
 //!
@@ -41,10 +41,7 @@ pub mod sql;
 pub mod tier2;
 
 #[cfg(feature = "pg")]
-pub use auth::{
-  EmbedAuthLookup, SlotCmd, SlotCoordinatorRx, SlotCoordinatorTx, run_slot_coordinator,
-  run_slot_coordinator_until, slot_coordinator_channel,
-};
+pub use auth::{EmbedTenantPlane, PgTenantAuth, auth_diag, session_identity};
 pub use config::{AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg};
 #[cfg(feature = "pg")]
 pub use engine::{CatalogDirectory, EngineCtx};

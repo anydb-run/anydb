@@ -2,7 +2,7 @@
 
 use std::{error, rc::Rc, thread::Builder, time::Duration};
 
-use anydb::{AnyDbConfig, AnyDbInstance, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession};
+use anydb::{AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, PgTenantAuth};
 use anydb_base::{RoleScope, TimeoutBudget};
 use anydb_cli::{
   cfg::SslMode,
@@ -59,10 +59,7 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
           .ok_or("default role missing")?;
         let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
         role.scram_verifier = Some(secret.encode().into_bytes());
-        engine
-          .catalog
-          .alter_role(&role, TimeoutBudget::empty())
-          .await?;
+        engine.alter_role(&role).await?;
         let db_id = engine
           .dir
           .borrow()
@@ -91,16 +88,12 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
         let addr = listener.tcp_addr()?;
         let stop = Shutdown::new();
         let server_stop = stop.clone();
-        let auth = EmbedAuthLookup::new(
-          Rc::clone(&engine.catalog),
-          Rc::clone(&engine.dir),
-          Some("anydb"),
-        );
-        let server =
-          Server::<EmbedSqlSession, PgReplService<EmbedReplBackend>, EmbedAuthLookup>::new(
-            server_cfg, auth, None,
-          )
-          .map_err(|err| err.to_string())?;
+        let auth =
+          PgTenantAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
+        let server = Server::<EmbedSqlSession, PgReplService<EmbedReplBackend>, PgTenantAuth>::new(
+          server_cfg, auth, None,
+        )
+        .map_err(|err| err.to_string())?;
         let opener = TikvOpener::new(engine);
         spawn_local(async move {
           let _ = server.run(listener, server_stop, opener).await;

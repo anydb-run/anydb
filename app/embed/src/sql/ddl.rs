@@ -3107,11 +3107,7 @@ async fn exec_alter_role(
     role.scope = RoleScope::ClusterSuperuser;
   }
   apply_timeout_set(sql, &mut role.timeout_ceiling);
-  engine
-    .catalog
-    .alter_role(&role, TimeoutBudget::empty())
-    .await
-    .map_err(store_diag)?;
+  engine.alter_role(&role).await.map_err(store_diag)?;
   Ok(())
 }
 
@@ -3253,8 +3249,7 @@ async fn exec_drop_role(
       ));
     };
     engine
-      .catalog
-      .drop_role(auth.tenant_id, role.role_id, TimeoutBudget::empty())
+      .drop_role(auth.tenant_id, role.role_id)
       .await
       .map_err(store_diag)?;
   }

@@ -9,9 +9,8 @@ use std::{
 };
 
 use anydb::{
-  AnyDbConfig, EmbedAuthLookup, EngineCtx,
+  AnyDbConfig, EngineCtx, PgTenantAuth,
   instance::{DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT},
-  run_slot_coordinator, slot_coordinator_channel,
 };
 use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_catalog::CatalogInvalidation;
@@ -19,7 +18,7 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_net::Shutdown;
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
-use hio::{Runtime, chan::mpmc, select, spawn_local, sync::AbortSource, time::sleep};
+use hio::{Runtime, chan::mpmc, spawn_local, sync::AbortSource, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -117,7 +116,7 @@ fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
 }
 
 #[test]
-fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult {
+fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
   let runtime = Runtime::new()?;
   runtime.block_on(async {
     let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
@@ -130,25 +129,12 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
       )
       .await?;
     tenant.max_conn = 2;
-    engine
-      .catalog
-      .register_tenant(&tenant, TimeoutBudget::empty())
-      .await?;
+    engine.update_tenant(&tenant).await?;
 
-    let (slot_tx, slot_rx) = slot_coordinator_channel(32);
-    let coord_stop = Shutdown::new();
-    let coord_wait = coord_stop.clone();
-    spawn_local(async move {
-      let _ = select(run_slot_coordinator(slot_rx), coord_wait.wait()).await;
-    });
-
-    let auth_a = EmbedAuthLookup::new(
-      Rc::clone(&engine.catalog),
-      Rc::clone(&engine.dir),
-      Some(DEFAULT_TENANT),
-    )
-    .with_slot_tx(slot_tx);
-    let auth_b = auth_a.clone_shared();
+    let auth_a = PgTenantAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_TENANT))
+      .map_err(|err| err.to_string())?;
+    let auth_b = PgTenantAuth::new(Rc::clone(&engine), 1, Some(DEFAULT_TENANT))
+      .map_err(|err| err.to_string())?;
 
     let req = EngineLoginReq {
       engine: EngineKind::Pg,
@@ -161,20 +147,24 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
     };
     let abort = AbortSource::new();
     let token = abort.token();
-    let info = auth_a
+    let info_a = auth_a
+      .resolve_auth(&req, TimeoutBudget::empty(), &token)
+      .await
+      .map_err(|err| format!("{err} ({})", err.sqlstate()))?;
+    let info_b = auth_b
       .resolve_auth(&req, TimeoutBudget::empty(), &token)
       .await
       .map_err(|err| format!("{err} ({})", err.sqlstate()))?;
     let slot1 = auth_a
-      .acquire_conn_lease(&info, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info_a, TimeoutBudget::empty(), &token)
       .await
       .map_err(|err| err.to_string())?;
     let slot2 = auth_b
-      .acquire_conn_lease(&info, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info_b, TimeoutBudget::empty(), &token)
       .await
       .map_err(|err| err.to_string())?;
     let rejected = auth_b
-      .acquire_conn_lease(&info, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info_b, TimeoutBudget::empty(), &token)
       .await;
     assert!(
       rejected.is_err(),
@@ -183,12 +173,11 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
 
     auth_a.release_conn_lease(slot1).await.expect("release");
     let slot3 = auth_b
-      .acquire_conn_lease(&info, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info_b, TimeoutBudget::empty(), &token)
       .await
       .map_err(|err| err.to_string())?;
     auth_b.release_conn_lease(slot2).await.expect("release");
     auth_b.release_conn_lease(slot3).await.expect("release");
-    coord_stop.trigger();
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
