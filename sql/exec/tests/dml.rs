@@ -92,8 +92,8 @@ fn insert_cfg(out_ty: Vec<SqlType>) -> InsertCfg {
   }
 }
 
-include!("dml/part_1.rs");
+include!("dml/write_returning.rs");
 
-include!("dml/part_2.rs");
+include!("dml/conflict.rs");
 
-include!("dml/part_3.rs");
+include!("dml/locking.rs");

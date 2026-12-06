@@ -8,6 +8,7 @@
 
 use core::{cell::RefCell, marker::PhantomData, slice::from_ref};
 use std::{
+  env,
   path::{Path, PathBuf},
   rc::Rc,
 };
@@ -41,18 +42,21 @@ use crate::{
     RecursiveCteExec, RecursiveFactory, SetOpExec, SingleRowExec, SortKeySpec, SortedExec,
     SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec, default_null_order,
   },
-  scan::{ScanExec, TableScanExec, column_info_of, column_ty, index_scan_col_li, pk_col_li},
+  scan::{
+    ScanExec, TableScanExec, column_info_of, column_ty, datum_to_i64, index_scan_col_li, pk_col_li,
+  },
+  spill::{HioSpillDevice, SpillBackend, SpillManager},
   window::{FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, validate_frame},
 };
 
-include!("compile/part_1.rs");
+include!("compile/entry.rs");
 
-include!("compile/part_2.rs");
+include!("compile/lower.rs");
 
-include!("compile/part_3.rs");
+include!("compile/join.rs");
 
-include!("compile/part_4.rs");
+include!("compile/expr.rs");
 
-include!("compile/part_5.rs");
+include!("compile/util.rs");
 
 include!("compile/dag.rs");

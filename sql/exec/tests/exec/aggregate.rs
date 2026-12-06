@@ -1,0 +1,163 @@
+#[test]
+fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // 1. Single-key Text GROUP BY (with NULL group key) + DistinctSet (Int + Text + NULL ArrayAgg).
+    let text_rows = vec![
+      vec![OwnedDatum::Text("g1".into()), OwnedDatum::Int8(10)],
+      vec![OwnedDatum::Text("g1".into()), OwnedDatum::Int8(10)],
+      vec![OwnedDatum::Text("g1".into()), OwnedDatum::Null],
+      vec![OwnedDatum::Text("g1".into()), OwnedDatum::Null],
+      vec![OwnedDatum::Null, OwnedDatum::Int8(5)],
+    ];
+    let mut distinct_cnt = AggSpec::new(AggFunc::Count, Some(ScalarExpr::Col(1)));
+    distinct_cnt.distinct = true;
+    let mut distinct_arr = AggSpec::new(AggFunc::ArrayAgg, Some(ScalarExpr::Col(1)));
+    distinct_arr.distinct = true;
+    let mut text_agg = PhysExec::Aggregate(AggregateExec::new(
+      value_exec(vec![SqlType::Text, SqlType::Int8], text_rows),
+      vec![0],
+      Vec::new(),
+      vec![
+        AggSpec::count_star(),
+        distinct_cnt,
+        AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1))),
+        distinct_arr,
+      ],
+      vec![
+        SqlType::Text,
+        SqlType::Int8,
+        SqlType::Int8,
+        SqlType::Int8,
+        SqlType::Text,
+      ],
+    ));
+    let out = collect(&mut text_agg).await?;
+    assert_eq!(out.len(), 2);
+    let g1 = out
+      .iter()
+      .find(|r| r[0] == OwnedDatum::Text("g1".into()))
+      .expect("g1 group");
+    assert_eq!(g1[1], OwnedDatum::Int8(4));
+    assert_eq!(g1[2], OwnedDatum::Int8(1));
+    assert_eq!(g1[3], OwnedDatum::Int8(20));
+    assert_eq!(g1[4], OwnedDatum::Text("{10,NULL}".into()));
+
+    // 2. Single-key Int GROUP BY + Composite GROUP BY.
+    let int_rows = vec![
+      vec![
+        OwnedDatum::Int4(1),
+        OwnedDatum::Text("x".into()),
+        OwnedDatum::Int8(2),
+      ],
+      vec![
+        OwnedDatum::Int4(1),
+        OwnedDatum::Text("x".into()),
+        OwnedDatum::Int8(3),
+      ],
+      vec![
+        OwnedDatum::Null,
+        OwnedDatum::Text("y".into()),
+        OwnedDatum::Int8(7),
+      ],
+    ];
+    let mut dist_txt = AggSpec::new(AggFunc::Count, Some(ScalarExpr::Col(1)));
+    dist_txt.distinct = true;
+    let mut int_agg = PhysExec::Aggregate(AggregateExec::new(
+      value_exec(
+        vec![SqlType::Int4, SqlType::Text, SqlType::Int8],
+        int_rows.clone(),
+      ),
+      vec![0],
+      Vec::new(),
+      vec![
+        dist_txt,
+        AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(2))),
+      ],
+      vec![SqlType::Int4, SqlType::Int8, SqlType::Int8],
+    ));
+    let int_out = collect(&mut int_agg).await?;
+    assert_eq!(int_out.len(), 2);
+    let k1 = int_out
+      .iter()
+      .find(|r| r[0] == OwnedDatum::Int4(1))
+      .expect("k1");
+    assert_eq!(k1[1], OwnedDatum::Int8(1));
+    assert_eq!(k1[2], OwnedDatum::Int8(5));
+
+    let mut comp_agg = PhysExec::Aggregate(AggregateExec::new(
+      value_exec(vec![SqlType::Int4, SqlType::Text, SqlType::Int8], int_rows),
+      vec![0, 1],
+      Vec::new(),
+      vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(2)))],
+      vec![SqlType::Int4, SqlType::Text, SqlType::Int8],
+    ));
+    let comp_out = collect(&mut comp_agg).await?;
+    assert_eq!(comp_out.len(), 2);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn datum_text_formats_float_and_scalar() {
+  let case_li = [
+    (OwnedDatum::Float4(0.1_f32), "0.1"),
+    (OwnedDatum::Float8(f64::INFINITY), "Infinity"),
+    (OwnedDatum::Float8(f64::NEG_INFINITY), "-Infinity"),
+    (OwnedDatum::Float8(f64::NAN), "NaN"),
+    (OwnedDatum::Bool(true), "t"),
+    (OwnedDatum::Bool(false), "f"),
+    (OwnedDatum::Null, "NULL"),
+  ];
+  for (value, expected) in case_li {
+    assert_eq!(datum_text(&value), expected, "{value:?}");
+  }
+}
+
+#[test]
+fn cmp_datum_orders_oid_and_non_finite_numeric_against_int8() {
+  let int8 = OwnedDatum::Int8(7);
+  let oid = OwnedDatum::Oid(7);
+  assert_eq!(cmp_datum(&oid, &int8), Ordering::Equal);
+  assert_eq!(cmp_datum(&int8, &oid), Ordering::Equal);
+  assert_eq!(cmp_datum(&oid, &OwnedDatum::Uint4(8)), Ordering::Less);
+  assert_eq!(cmp_datum(&oid, &OwnedDatum::Float8(7.5)), Ordering::Less);
+  let exact = OwnedDatum::Numeric(SqlDecimal::finite("7.00".parse().expect("decimal")));
+  assert_eq!(cmp_datum(&oid, &exact), Ordering::Equal);
+  assert_eq!(cmp_datum(&exact, &oid), Ordering::Equal);
+
+  for (special, order) in [
+    (SqlDecimal::NaN, Ordering::Greater),
+    (SqlDecimal::Infinity, Ordering::Greater),
+    (SqlDecimal::NegInfinity, Ordering::Less),
+  ] {
+    let numeric = OwnedDatum::Numeric(special);
+    assert_eq!(cmp_datum(&numeric, &int8), order);
+    assert_eq!(cmp_datum(&int8, &numeric), order.reverse());
+  }
+}
+
+
+#[test]
+fn distinct_spills_to_partitions_under_tight_work_mem() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row_li: Vec<DataRow> = (0..200)
+      .map(|value| vec![OwnedDatum::Int8(value % 7)])
+      .collect();
+    let input = value_exec(vec![SqlType::Int8], row_li);
+    let exec = DistinctExec::new(input, vec![SqlType::Int8], vec![0]).with_work_mem(1);
+    let mut exec = PhysExec::Distinct(exec);
+    let mut row_li = collect(&mut exec).await?;
+    row_li.sort_by(|left, right| cmp_datum(&left[0], &right[0]));
+    assert_eq!(
+      row_li,
+      (0..7)
+        .map(|value| vec![OwnedDatum::Int8(value)])
+        .collect::<Vec<_>>()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

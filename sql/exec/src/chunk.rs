@@ -25,6 +25,30 @@ pub fn ensure_work_mem(used_byte: usize, limit_byte: usize) -> Result<()> {
 /// One materialized row.
 pub type DataRow = Vec<OwnedDatum>;
 
+/// Moves the next bounded batch out of a materialized row list.
+///
+/// `cursor` advances instead of splitting the vector, so draining an operator
+/// output is `O(rows)` overall rather than shifting the tail on every batch.
+pub(crate) fn take_rows(row_li: &mut Vec<DataRow>, cursor: &mut usize) -> Option<Vec<DataRow>> {
+  let start = *cursor;
+  if start >= row_li.len() {
+    return None;
+  }
+  let end = start
+    .saturating_add(DEFAULT_CHUNK_ROW_CNT)
+    .min(row_li.len());
+  let mut out = Vec::with_capacity(end - start);
+  for slot in &mut row_li[start..end] {
+    out.push(take(slot));
+  }
+  *cursor = end;
+  if end >= row_li.len() {
+    row_li.clear();
+    *cursor = 0;
+  }
+  Some(out)
+}
+
 /// Micro-batch produced by an executor.
 ///
 /// Stored row-major (`Vec<DataRow>`) so scans, filters, aggregates and joins

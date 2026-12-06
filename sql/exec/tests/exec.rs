@@ -15,12 +15,12 @@ use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
-  AggSpec, AggregateExec, DEFAULT_CHUNK_ROW_CNT, DataRow, Error, ExecContext, ExecutorMeta,
-  FilterExec, HashJoinExec, IndexLookUpExec, JoinKind, LimitExec, MergeJoinExec, NoSysViewProvider,
-  PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, PointGetExec, Predicate, ProjectExec,
-  SampleMethod, ScalarExpr, ScanExec, SortKeySpec, SortedExec, TableSampleExec, TableScanExec,
-  TiKvDagExec, ValuesExec, cmp_datum, cmp_row, datum_text, decode_response,
-  decode_response_with_default, encode_pk_col_bytes,
+  AggSpec, AggregateExec, DEFAULT_CHUNK_ROW_CNT, DataRow, DistinctExec, Error, ExecContext,
+  ExecutorMeta, FilterExec, HashJoinExec, IndexLookUpExec, JoinKind, LimitExec, MergeJoinExec,
+  NoSysViewProvider, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, PointGetExec,
+  Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec, SortKeySpec, SortedExec,
+  TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec, cmp_datum, cmp_row, datum_text,
+  decode_response, decode_response_with_default, encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
 use anydb_kv::{
@@ -44,8 +44,8 @@ fn ctx() -> ExecContext<PgDialect, NoSysViewProvider> {
   ExecContext::new(TimeoutBudget::empty())
 }
 
-fn values(ty: Vec<SqlType>, rows: Vec<DataRow>) -> Box<PhysExec> {
-  Box::new(PhysExec::Values(ValuesExec::new(ty, rows)))
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+  Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
 fn int(row: &[i64]) -> Vec<OwnedDatum> {
@@ -94,6 +94,16 @@ async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn 
   Ok(SqlTxn::begin_mock(cluster.clone(), codec, cfg).await?)
 }
 
-include!("exec/part_1.rs");
+include!("exec/pipeline.rs");
 
-include!("exec/part_2.rs");
+include!("exec/join.rs");
+
+include!("exec/scan.rs");
+
+include!("exec/expr.rs");
+
+include!("exec/scan_join.rs");
+
+include!("exec/aggregate.rs");
+
+include!("exec/decode.rs");

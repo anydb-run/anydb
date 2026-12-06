@@ -23,6 +23,6 @@ use crate::{
   expr::{Predicate, datum_text},
 };
 
-include!("copy/part_1.rs");
+include!("copy/format.rs");
 
-include!("copy/part_2.rs");
+include!("copy/parse.rs");

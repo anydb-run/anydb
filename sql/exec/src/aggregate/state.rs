@@ -1,0 +1,551 @@
+#[derive(Clone, Debug)]
+pub struct AggOrderKey {
+  /// Key expression evaluated against each input row.
+  pub expr: ScalarExpr,
+  /// Sort direction.
+  pub dir: SortDir,
+  /// Null placement, already resolved from the dialect default.
+  pub null_order: NullOrder,
+}
+
+/// One aggregate invocation.
+#[derive(Clone, Debug)]
+pub struct AggSpec {
+  /// Aggregate identity.
+  pub func: AggFunc,
+  /// Argument column, `None` for `count(*)`.
+  pub arg: Option<ScalarExpr>,
+  /// Separator of `string_agg` or value expression of `jsonb_object_agg`.
+  pub delim: Option<ScalarExpr>,
+  /// Aggregate-local `ORDER BY` keys, applied to order-sensitive aggregates.
+  pub order_li: Vec<AggOrderKey>,
+  /// Whether `DISTINCT` was present.
+  pub distinct: bool,
+  /// `FILTER (WHERE ...)`.
+  pub filter: Option<Predicate>,
+  /// Pushed-down partial state, when TiKV already aggregated the input.
+  pub partial: Option<PartialStateCol>,
+}
+
+impl AggSpec {
+  /// Builds a simple aggregate.
+  pub const fn new(func: AggFunc, arg: Option<ScalarExpr>) -> Self {
+    Self {
+      func,
+      arg,
+      delim: None,
+      order_li: Vec::new(),
+      distinct: false,
+      filter: None,
+      partial: None,
+    }
+  }
+
+  /// Builds a `count(*)` aggregate.
+  pub const fn count_star() -> Self {
+    Self::new(AggFunc::Count, None)
+  }
+
+  /// Merges a pushed-down partial state instead of raw input values.
+  pub const fn with_partial_state(mut self, partial: PartialStateCol) -> Self {
+    self.partial = Some(partial);
+    self
+  }
+}
+
+
+/// Widest input a running `SUM` has seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SumMode {
+  /// Only integer inputs so far; the exact total fits in `i128`.
+  Int,
+  /// A `numeric` input was seen; the total is kept in decimal.
+  Numeric,
+  /// A floating input was seen; the total is kept in `f64`.
+  Float,
+}
+
+/// One accumulated datum together with its aggregate-local sort key.
+type OrderedDatum = (OwnedDatum, Vec<OwnedDatum>);
+/// One accumulated text item with its aggregate-local sort key and delimiter.
+///
+/// `string_agg` evaluates its delimiter per input row, so the separator before
+/// an item belongs to that item instead of a single aggregate-wide value.
+type OrderedText = (String, Vec<OwnedDatum>, Option<String>);
+/// One accumulated `jsonb_object_agg` pair together with its sort key.
+type OrderedPair = ((String, OwnedDatum), Vec<OwnedDatum>);
+
+#[derive(Debug, Clone)]
+pub(crate) enum AggState {
+  Count(u64),
+  Sum {
+    /// Exact signed total of the integer inputs.
+    int: i128,
+    /// Lazy decimal total allocated only when a `numeric` or overflowing input appears.
+    dec: Option<BigDecimal>,
+    /// Floating total.
+    float: f64,
+    /// Widest input so far.
+    mode: SumMode,
+    cnt: u64,
+  },
+  Min(Option<OwnedDatum>),
+  Max(Option<OwnedDatum>),
+  BoolAnd {
+    true_cnt: u64,
+    false_cnt: u64,
+  },
+  BoolOr {
+    true_cnt: u64,
+    false_cnt: u64,
+  },
+  BitAnd(Option<i128>),
+  BitOr(Option<i128>),
+  StringAgg {
+    item_li: VecDeque<OrderedText>,
+  },
+  ArrayAgg {
+    item_li: VecDeque<OrderedDatum>,
+  },
+  JsonbAgg {
+    item_li: VecDeque<OrderedDatum>,
+  },
+  JsonbObjectAgg {
+    pair_li: VecDeque<OrderedPair>,
+  },
+  Avg {
+    /// Exact signed integer sum (for exact `AVG(bigint)` without `f64` 53-bit truncation).
+    int: i128,
+    /// Lazy decimal total for `numeric`/overflowing inputs.
+    dec: Option<BigDecimal>,
+    /// Floating total for `float4`/`float8` or merged partial states.
+    float: f64,
+    /// Widest input so far.
+    mode: SumMode,
+    cnt: u64,
+  },
+  Var(PartialVar),
+}
+impl AggState {
+  pub(crate) fn new(func: AggFunc) -> Self {
+    match func {
+      AggFunc::Count => Self::Count(0),
+      AggFunc::Sum => Self::Sum {
+        int: 0,
+        dec: None,
+        float: 0.0,
+        mode: SumMode::Int,
+        cnt: 0,
+      },
+      AggFunc::Avg => Self::Avg {
+        int: 0,
+        dec: None,
+        float: 0.0,
+        mode: SumMode::Int,
+        cnt: 0,
+      },
+      AggFunc::VarPop | AggFunc::VarSamp => Self::Var(PartialVar::default()),
+      AggFunc::Min => Self::Min(None),
+      AggFunc::Max => Self::Max(None),
+      AggFunc::BoolAnd | AggFunc::Every => Self::BoolAnd {
+        true_cnt: 0,
+        false_cnt: 0,
+      },
+      AggFunc::BoolOr => Self::BoolOr {
+        true_cnt: 0,
+        false_cnt: 0,
+      },
+      AggFunc::BitAnd => Self::BitAnd(None),
+      AggFunc::BitOr => Self::BitOr(None),
+      AggFunc::StringAgg => Self::StringAgg {
+        item_li: VecDeque::new(),
+      },
+      AggFunc::ArrayAgg => Self::ArrayAgg {
+        item_li: VecDeque::new(),
+      },
+      AggFunc::JsonbAgg => Self::JsonbAgg {
+        item_li: VecDeque::new(),
+      },
+      AggFunc::JsonbObjectAgg => Self::JsonbObjectAgg {
+        pair_li: VecDeque::new(),
+      },
+    }
+  }
+
+  /// Whether one contribution can be withdrawn from the running state.
+  ///
+  /// A sliding window uses this to keep one aggregate instance per frame
+  /// boundary; `min`/`max` need a monotonic deque instead.
+  pub(crate) const fn is_removable(&self) -> bool {
+    match self {
+      // Floating subtraction suffers catastrophic cancellation and `Inf - Inf`
+      // permanently poisons the state, so sliding frames rescan those modes.
+      Self::Sum {
+        mode: SumMode::Float,
+        ..
+      }
+      | Self::Avg {
+        mode: SumMode::Float,
+        ..
+      }
+      | Self::Var(_) => false,
+      Self::Avg { .. }
+      | Self::Count(_)
+      | Self::Sum { .. }
+      | Self::BoolAnd { .. }
+      | Self::BoolOr { .. }
+      | Self::StringAgg { .. }
+      | Self::ArrayAgg { .. }
+      | Self::JsonbAgg { .. } => true,
+      _ => false,
+    }
+  }
+
+  pub(crate) fn feed(&mut self, value: Option<&OwnedDatum>) -> Result<()> {
+    self.feed_ordered(value, &[])
+  }
+
+  /// Feeds one contribution together with the aggregate-local sort key.
+  pub(crate) fn feed_ordered(
+    &mut self,
+    value: Option<&OwnedDatum>,
+    key_li: &[OwnedDatum],
+  ) -> Result<()> {
+    match self {
+      Self::Count(count) => {
+        // `None` is `count(*)`; `Some(Null)` is `count(col)` over a `NULL`.
+        if value.is_none_or(|value| !value.is_null()) {
+          *count = count.saturating_add(1);
+        }
+      }
+      Self::Sum {
+        int,
+        dec,
+        float,
+        mode,
+        cnt,
+      }
+      | Self::Avg {
+        int,
+        dec,
+        float,
+        mode,
+        cnt,
+      } => {
+        if let Some(value) = non_null(value) {
+          sum_feed(int, dec, float, mode, value)?;
+          *cnt = cnt.saturating_add(1);
+        }
+      }
+      Self::Var(partial) => {
+        if let Some(value) = non_null(value) {
+          let number = to_f64(value)?;
+          partial.sum += number;
+          partial.sum_sq += number * number;
+          partial.count = partial.count.saturating_add(1);
+        }
+      }
+      Self::Min(current) => {
+        if let Some(value) = non_null(value)
+          && current
+            .as_ref()
+            .is_none_or(|current| cmp_datum(value, current) == Ordering::Less)
+        {
+          *current = Some(value.clone());
+        }
+      }
+      Self::Max(current) => {
+        if let Some(value) = non_null(value)
+          && current
+            .as_ref()
+            .is_none_or(|current| cmp_datum(value, current) == Ordering::Greater)
+        {
+          *current = Some(value.clone());
+        }
+      }
+      Self::BoolAnd {
+        true_cnt,
+        false_cnt,
+      } => {
+        if let Some(value) = non_null(value)
+          && let Some(flag) = as_bool(value)
+        {
+          if flag {
+            *true_cnt = true_cnt.saturating_add(1);
+          } else {
+            *false_cnt = false_cnt.saturating_add(1);
+          }
+        }
+      }
+      Self::BoolOr {
+        true_cnt,
+        false_cnt,
+      } => {
+        if let Some(value) = non_null(value)
+          && let Some(flag) = as_bool(value)
+        {
+          if flag {
+            *true_cnt = true_cnt.saturating_add(1);
+          } else {
+            *false_cnt = false_cnt.saturating_add(1);
+          }
+        }
+      }
+      Self::BitAnd(current) => {
+        if let Some(value) = non_null(value) {
+          let raw = int_of(value).ok_or(Error::Invalid("bit_and expects an integer argument"))?;
+          *current = Some(current.map_or(raw, |current| current & raw));
+        }
+      }
+      Self::BitOr(current) => {
+        if let Some(value) = non_null(value) {
+          let raw = int_of(value).ok_or(Error::Invalid("bit_or expects an integer argument"))?;
+          *current = Some(current.map_or(raw, |current| current | raw));
+        }
+      }
+      Self::StringAgg { item_li } => {
+        if let Some(value) = non_null(value) {
+          // A one-argument `string_agg` keeps the legacy comma separator.
+          item_li.push_back((
+            datum_text(value),
+            key_li.to_vec(),
+            Some(String::from(STRING_AGG_DEFAULT_DELIM)),
+          ));
+        }
+      }
+      Self::ArrayAgg { item_li } => {
+        // `array_agg` keeps SQL `NULL` elements.
+        if let Some(value) = value {
+          item_li.push_back((value.clone(), key_li.to_vec()));
+        }
+      }
+      Self::JsonbAgg { item_li } => {
+        // `jsonb_agg` renders SQL `NULL` as JSON `null`.
+        if let Some(value) = value {
+          item_li.push_back((value.clone(), key_li.to_vec()));
+        }
+      }
+      Self::JsonbObjectAgg { .. } => {}
+    }
+    Ok(())
+  }
+
+  /// Feeds one `string_agg` item with the delimiter evaluated on its row.
+  ///
+  /// A `None` delimiter appends no separator, matching PostgreSQL's handling
+  /// of a per-row `NULL` separator.
+  pub(crate) fn feed_string(
+    &mut self,
+    value: Option<&OwnedDatum>,
+    key_li: &[OwnedDatum],
+    delim: Option<String>,
+  ) {
+    if let Self::StringAgg { item_li } = self
+      && let Some(value) = non_null(value)
+    {
+      item_li.push_back((datum_text(value), key_li.to_vec(), delim));
+    }
+  }
+
+  /// Feeds one `(key, value)` pair into `jsonb_object_agg`.
+  pub(crate) fn feed_pair(&mut self, key: String, value: OwnedDatum) {
+    self.feed_pair_ordered(key, value, &[]);
+  }
+
+  /// Feeds one `(key, value)` pair together with the aggregate-local sort key.
+  pub(crate) fn feed_pair_ordered(
+    &mut self,
+    key: String,
+    value: OwnedDatum,
+    key_li: &[OwnedDatum],
+  ) {
+    if let Self::JsonbObjectAgg { pair_li } = self {
+      pair_li.push_back(((key, value), key_li.to_vec()));
+    }
+  }
+
+  /// Withdraws one previously fed contribution from a sliding frame.
+  pub(crate) fn unfeed(&mut self, value: Option<&OwnedDatum>) -> Result<()> {
+    match self {
+      Self::Count(count) => {
+        if value.is_none_or(|value| !value.is_null()) {
+          *count = count.saturating_sub(1);
+        }
+      }
+      Self::Sum {
+        int,
+        dec,
+        float,
+        mode,
+        cnt,
+      }
+      | Self::Avg {
+        int,
+        dec,
+        float,
+        mode,
+        cnt,
+      } => {
+        if let Some(value) = non_null(value) {
+          if *mode == SumMode::Float {
+            *float -= to_f64(value)?;
+          } else if *mode == SumMode::Numeric {
+            let cur = dec.take().unwrap_or_else(|| BigDecimal::from(*int));
+            *dec = Some(cur - numeric_of(value)?);
+          } else if let Some(raw) = int_of(value) {
+            // Mirroring `sum_feed`, an integer underflow switches the total
+            // to the exact decimal domain instead of saturating.
+            match int.checked_sub(raw) {
+              Some(total) => *int = total,
+              None => {
+                *dec = Some(BigDecimal::from(*int) - BigDecimal::from(raw));
+                *mode = SumMode::Numeric;
+              }
+            }
+          } else {
+            *dec = Some(BigDecimal::from(*int) - numeric_of(value)?);
+            *mode = SumMode::Numeric;
+          }
+          *cnt = cnt.saturating_sub(1);
+        }
+      }
+      Self::Var(partial) => {
+        if let Some(value) = non_null(value) {
+          let number = to_f64(value)?;
+          partial.sum -= number;
+          partial.sum_sq -= number * number;
+          partial.count = partial.count.saturating_sub(1);
+        }
+      }
+      Self::BoolAnd {
+        true_cnt,
+        false_cnt,
+      }
+      | Self::BoolOr {
+        true_cnt,
+        false_cnt,
+      } => {
+        if let Some(value) = non_null(value)
+          && let Some(flag) = as_bool(value)
+        {
+          if flag {
+            *true_cnt = true_cnt.saturating_sub(1);
+          } else {
+            *false_cnt = false_cnt.saturating_sub(1);
+          }
+        }
+      }
+      // Bitwise aggregates cannot withdraw one contribution; a sliding frame
+      // rescans them instead of calling this path.
+      Self::BitAnd(_) | Self::BitOr(_) => {}
+      Self::StringAgg { item_li, .. } => {
+        if non_null(value).is_some() {
+          item_li.pop_front();
+        }
+      }
+      Self::ArrayAgg { item_li } => {
+        if value.is_some() {
+          item_li.pop_front();
+        }
+      }
+      Self::JsonbAgg { item_li } => {
+        if value.is_some() {
+          item_li.pop_front();
+        }
+      }
+      Self::JsonbObjectAgg { pair_li } => {
+        if non_null(value).is_some() {
+          pair_li.pop_front();
+        }
+      }
+      Self::Min(_) | Self::Max(_) => {}
+    }
+    Ok(())
+  }
+
+  /// Merges one pushed-down partial `sum` value.
+  pub(crate) fn merge_partial_sum(&mut self, value: &OwnedDatum) -> Result<()> {
+    if let Self::Sum {
+      int,
+      dec,
+      float,
+      mode,
+      cnt,
+    } = self
+      && !value.is_null()
+    {
+      sum_feed(int, dec, float, mode, value)?;
+      *cnt = cnt.saturating_add(1);
+    }
+    Ok(())
+  }
+
+  /// Merges one pushed-down partial `min`/`max` value.
+  pub(crate) fn merge_partial_extreme(&mut self, value: &OwnedDatum, min: bool) {
+    if value.is_null() {
+      return;
+    }
+    let current = match self {
+      Self::Min(current) | Self::Max(current) => current,
+      _ => return,
+    };
+    let replace = current.as_ref().is_none_or(|current| {
+      let order = cmp_datum(value, current);
+      if min {
+        order == Ordering::Less
+      } else {
+        order == Ordering::Greater
+      }
+    });
+    if replace {
+      *current = Some(value.clone());
+    }
+  }
+
+  /// Merges one pushed-down partial `bit_and`/`bit_or` value.
+  pub(crate) fn merge_partial_bit(&mut self, value: &OwnedDatum, func: AggFunc) -> Result<()> {
+    if value.is_null() {
+      return Ok(());
+    }
+    let raw = int_of(value).ok_or(Error::Invalid("bit aggregate expects an integer argument"))?;
+    match (func, self) {
+      (AggFunc::BitAnd, Self::BitAnd(current)) => {
+        *current = Some(current.map_or(raw, |current| current & raw));
+      }
+      (AggFunc::BitOr, Self::BitOr(current)) => {
+        *current = Some(current.map_or(raw, |current| current | raw));
+      }
+      _ => {}
+    }
+    Ok(())
+  }
+
+  /// Merges one pushed-down partial `avg` state.
+  pub(crate) fn merge_avg(&mut self, other: PartialAvg) {
+    if other.count == 0 {
+      return;
+    }
+    if let Self::Avg {
+      int,
+      dec,
+      float,
+      mode,
+      cnt,
+    } = self
+    {
+      if *mode != SumMode::Float {
+        *float = sum_f64(*int, dec.as_ref(), *float, *mode);
+        *mode = SumMode::Float;
+      }
+      *float += other.sum;
+      *cnt = cnt.saturating_add(other.count);
+    }
+  }
+
+  /// Merges one pushed-down partial `var_pop`/`var_samp` state.
+  pub(crate) fn merge_var(&mut self, other: PartialVar) {
+    if let Self::Var(partial) = self {
+      partial.merge(other);
+    }
+  }
+}

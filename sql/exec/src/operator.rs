@@ -11,7 +11,7 @@ use core::{
   cmp::Ordering,
   future::Future,
   iter::repeat_n,
-  mem::{replace, size_of, take},
+  mem::{size_of, take},
   pin::Pin,
 };
 use std::{
@@ -35,7 +35,7 @@ use crate::{
     AggSpec, AggregateExec, GroupState, feed_group_row, finalize_group_agg, new_group_state,
   },
   analyze::AnalyzeExec,
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem},
+  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, take_rows},
   context::ExecContext,
   dml::{DeleteExec, InsertExec, MergeExec, UpdateExec},
   error::{Error, Result},
@@ -43,18 +43,20 @@ use crate::{
   expr::{Predicate, ScalarExpr, cmp_datum},
   runtime_filter::{RuntimeFilter, canonical_encode},
   scan::{ScanExec, encode_pk_handle_ordered},
-  spill::{MemSpillDevice, RunFilterKind, SpillBackend, SpillManager},
+  spill::{MemSpillDevice, RunFilterKind, SpillBackend, SpillManager, SpillRunReader},
   window::WindowExec,
 };
 
-include!("operator/part_1.rs");
+include!("operator/pipeline.rs");
 
-include!("operator/part_2.rs");
+include!("operator/distinct.rs");
 
-include!("operator/part_3.rs");
+include!("operator/sort.rs");
 
-include!("operator/part_4.rs");
+include!("operator/hash_join.rs");
 
-include!("operator/part_5.rs");
+include!("operator/merge_join.rs");
 
-include!("operator/part_6.rs");
+include!("operator/correlated.rs");
+
+include!("operator/recursive.rs");

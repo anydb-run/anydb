@@ -1,0 +1,517 @@
+impl AggState {
+  /// Finalizes an aggregate against its declared output type.
+  ///
+  /// `SUM` keeps an exact integer or decimal total and only narrows to the
+  /// declared column type, so `int8` sums never lose precision through `f64`.
+  pub(crate) fn finalize_typed(
+    &self,
+    func: AggFunc,
+    ty: SqlType,
+    order_li: &[AggOrderKey],
+  ) -> Result<OwnedDatum> {
+    if matches!(func, AggFunc::BitAnd | AggFunc::BitOr) {
+      let value = match self {
+        Self::BitAnd(value) | Self::BitOr(value) => *value,
+        _ => None,
+      };
+      return Ok(value.map_or(OwnedDatum::Null, |value| bit_datum(value, ty)));
+    }
+    if func == AggFunc::Sum
+      && let Self::Sum {
+        int,
+        dec,
+        float,
+        mode,
+        cnt,
+      } = self
+    {
+      if *cnt == 0 {
+        return Ok(OwnedDatum::Null);
+      }
+      return Ok(match mode {
+        SumMode::Float => match ty {
+          SqlType::Float4 => OwnedDatum::Float4(*float as f32),
+          _ => OwnedDatum::Float8(*float),
+        },
+        SumMode::Numeric => {
+          let total = dec.as_ref();
+          match ty {
+            SqlType::Float4 => OwnedDatum::Float4(
+              total
+                .and_then(|d| d.to_string().parse().ok())
+                .unwrap_or(0.0),
+            ),
+            SqlType::Float8 => OwnedDatum::Float8(
+              total
+                .and_then(|d| d.to_string().parse().ok())
+                .unwrap_or(0.0),
+            ),
+            _ => OwnedDatum::Numeric(
+              total.map_or_else(|| SqlDecimal::from(0), |d| SqlDecimal::finite(d.clone())),
+            ),
+          }
+        }
+        SumMode::Int => match ty {
+          // PostgreSQL widens every integer `SUM` below `int8` to `int8`.
+          SqlType::Int2
+          | SqlType::Int4
+          | SqlType::Int8
+          | SqlType::Uint1
+          | SqlType::Uint2
+          | SqlType::Uint4 => OwnedDatum::Int8(
+            i64::try_from(*int).map_err(|_| Error::Invalid("bigint out of range"))?,
+          ),
+          SqlType::Float4 => OwnedDatum::Float4(*int as f32),
+          SqlType::Float8 => OwnedDatum::Float8(*int as f64),
+          // `sum(int8)`, `sum(uint8)`, `sum(int128)` and `sum(uint128)`
+          // return `numeric`, which holds the exact total.
+          _ => OwnedDatum::Numeric(SqlDecimal::from(*int)),
+        },
+      });
+    }
+    if func == AggFunc::ArrayAgg
+      && ty == SqlType::AnyArray
+      && let Self::ArrayAgg { item_li } = self
+    {
+      if item_li.is_empty() {
+        return Ok(OwnedDatum::Null);
+      }
+      let ordered_item_li = ordered_ref_li(item_li, order_li);
+      let slice: Vec<OwnedDatum> = ordered_item_li
+        .iter()
+        .map(|(value, _)| (*value).clone())
+        .collect();
+      let elem_ty = slice
+        .iter()
+        .find_map(OwnedDatum::sql_type)
+        .unwrap_or(SqlType::Text);
+      return Ok(OwnedDatum::Array(SqlArray::from_owned_slice(
+        elem_ty, &slice,
+      )?));
+    }
+    if ty == SqlType::Numeric {
+      match (func, self) {
+        (
+          AggFunc::Avg,
+          Self::Avg {
+            int,
+            dec,
+            float,
+            mode,
+            cnt,
+          },
+        ) => {
+          if *cnt == 0 {
+            return Ok(OwnedDatum::Null);
+          }
+          return Ok(match mode {
+            SumMode::Int => {
+              let den_i128 = i128::from(*cnt);
+              if *int % den_i128 == 0 {
+                let exact = BigDecimal::from(*int / den_i128).with_scale(16);
+                OwnedDatum::Numeric(SqlDecimal::finite(exact))
+              } else {
+                let num = SqlDecimal::from(*int);
+                let den = SqlDecimal::from(den_i128);
+                // PostgreSQL reports `avg(int)` with a scale of 16.
+                let exact = num.div_ref(&den).map_or_else(
+                  || {
+                    let d = BigDecimal::from(*int) / BigDecimal::from(*cnt);
+                    SqlDecimal::finite(d.with_scale_round(16, RoundingMode::HalfUp))
+                  },
+                  |value| value.round(16),
+                );
+                OwnedDatum::Numeric(exact)
+              }
+            }
+            SumMode::Numeric => {
+              let total = dec.clone().unwrap_or_else(|| BigDecimal::from(*int));
+              let avg = (total / BigDecimal::from(*cnt)).with_scale_round(16, RoundingMode::HalfUp);
+              OwnedDatum::Numeric(SqlDecimal::finite(avg))
+            }
+            SumMode::Float => numeric_from_f64(*float / (*cnt as f64)),
+          });
+        }
+        (AggFunc::VarPop, Self::Var(partial)) => {
+          return Ok(partial.var_pop().map_or(OwnedDatum::Null, numeric_from_f64));
+        }
+        (AggFunc::VarSamp, Self::Var(partial)) => {
+          return Ok(
+            partial
+              .var_samp()
+              .map_or(OwnedDatum::Null, numeric_from_f64),
+          );
+        }
+        _ => {}
+      }
+    }
+    self.finalize(func, order_li)
+  }
+
+  pub(crate) fn finalize(&self, func: AggFunc, order_li: &[AggOrderKey]) -> Result<OwnedDatum> {
+    Ok(match self {
+      Self::Count(count) => OwnedDatum::Int8(i64::try_from(*count).unwrap_or(i64::MAX)),
+      Self::Sum {
+        int,
+        dec,
+        float,
+        mode,
+        cnt,
+      } => {
+        if *cnt == 0 {
+          OwnedDatum::Null
+        } else {
+          OwnedDatum::Float8(sum_f64(*int, dec.as_ref(), *float, *mode))
+        }
+      }
+      Self::Min(value) | Self::Max(value) => value.clone().unwrap_or(OwnedDatum::Null),
+      Self::BoolAnd {
+        true_cnt,
+        false_cnt,
+      } => {
+        if true_cnt.saturating_add(*false_cnt) == 0 {
+          OwnedDatum::Null
+        } else {
+          OwnedDatum::Bool(*false_cnt == 0)
+        }
+      }
+      Self::BoolOr {
+        true_cnt,
+        false_cnt,
+      } => {
+        if true_cnt.saturating_add(*false_cnt) == 0 {
+          OwnedDatum::Null
+        } else {
+          OwnedDatum::Bool(*true_cnt > 0)
+        }
+      }
+      Self::BitAnd(value) | Self::BitOr(value) => value.map_or(OwnedDatum::Null, |value| {
+        OwnedDatum::Int8(i64::try_from(value).unwrap_or(i64::MAX))
+      }),
+      Self::StringAgg { item_li } => {
+        if item_li.is_empty() {
+          OwnedDatum::Null
+        } else {
+          let ordered_li = ordered_ref_li(item_li, order_li);
+          let mut out = String::new();
+          for (index, item) in ordered_li.iter().enumerate() {
+            if index != 0
+              && let Some(sep) = &item.2
+            {
+              out.push_str(sep);
+            }
+            out.push_str(item.0.as_str());
+          }
+          OwnedDatum::Text(out.into())
+        }
+      }
+      Self::ArrayAgg { item_li } => {
+        if item_li.is_empty() {
+          OwnedDatum::Null
+        } else {
+          let value_li: Vec<OwnedDatum> = ordered_ref_li(item_li, order_li)
+            .iter()
+            .map(|item| item.0.clone())
+            .collect();
+          OwnedDatum::Text(array_text(&value_li).into())
+        }
+      }
+      Self::Avg {
+        int,
+        dec,
+        float,
+        mode,
+        cnt,
+      } => {
+        if *cnt == 0 {
+          OwnedDatum::Null
+        } else {
+          OwnedDatum::Float8(sum_f64(*int, dec.as_ref(), *float, *mode) / (*cnt as f64))
+        }
+      }
+      Self::Var(partial) => match func {
+        AggFunc::VarPop => partial
+          .var_pop()
+          .map_or(OwnedDatum::Null, OwnedDatum::Float8),
+        _ => partial
+          .var_samp()
+          .map_or(OwnedDatum::Null, OwnedDatum::Float8),
+      },
+      Self::JsonbAgg { item_li } => {
+        if item_li.is_empty() {
+          OwnedDatum::Null
+        } else {
+          let value_li: Vec<Datum<'_>> = ordered_ref_li(item_li, order_li)
+            .iter()
+            .map(|item| item.0.as_datum())
+            .collect();
+          let doc = jsonb_build_array(&value_li)
+            .map_err(|_| Error::Invalid("jsonb_agg could not build a JSON array"))?;
+          OwnedDatum::Jsonb(doc.into_bytes())
+        }
+      }
+      Self::JsonbObjectAgg { pair_li } => {
+        if pair_li.is_empty() {
+          OwnedDatum::Null
+        } else {
+          let value_li: Vec<(&str, Datum<'_>)> = ordered_ref_li(pair_li, order_li)
+            .iter()
+            .map(|item| (item.0.0.as_str(), item.0.1.as_datum()))
+            .collect();
+          let doc = jsonb_build_object(&value_li)
+            .map_err(|_| Error::Invalid("jsonb_object_agg could not build a JSON object"))?;
+          OwnedDatum::Jsonb(doc.into_bytes())
+        }
+      }
+    })
+  }
+}
+
+/// Accumulated item carrying its aggregate-local sort key.
+trait OrderedItem {
+  fn order_key(&self) -> &Vec<OwnedDatum>;
+}
+
+impl<T> OrderedItem for (T, Vec<OwnedDatum>) {
+  fn order_key(&self) -> &Vec<OwnedDatum> {
+    &self.1
+  }
+}
+
+impl<T> OrderedItem for (T, Vec<OwnedDatum>, Option<String>) {
+  fn order_key(&self) -> &Vec<OwnedDatum> {
+    &self.1
+  }
+}
+
+/// Returns accumulated items in aggregate-local `ORDER BY` order.
+fn ordered_ref_li<'a, T: OrderedItem>(
+  item_li: &'a VecDeque<T>,
+  order_li: &[AggOrderKey],
+) -> Vec<&'a T> {
+  let mut ref_li: Vec<&T> = item_li.iter().collect();
+  if !order_li.is_empty() {
+    ref_li.sort_by(|left, right| {
+      cmp_order_key_li(left.order_key(), right.order_key(), order_li)
+    });
+  }
+  ref_li
+}
+
+/// Orders two stored sort keys, honoring direction and null placement.
+fn cmp_order_key_li(
+  left: &[OwnedDatum],
+  right: &[OwnedDatum],
+  order_li: &[AggOrderKey],
+) -> Ordering {
+  for (index, key) in order_li.iter().enumerate() {
+    let left_value = left.get(index).unwrap_or(&OwnedDatum::Null);
+    let right_value = right.get(index).unwrap_or(&OwnedDatum::Null);
+    let order = match (left_value.is_null(), right_value.is_null()) {
+      (true, true) => Ordering::Equal,
+      (true, false) => null_placement(key),
+      (false, true) => null_placement(key).reverse(),
+      (false, false) => {
+        let order = cmp_datum(left_value, right_value);
+        if key.dir == SortDir::Desc {
+          order.reverse()
+        } else {
+          order
+        }
+      }
+    };
+    if order != Ordering::Equal {
+      return order;
+    }
+  }
+  Ordering::Equal
+}
+
+/// Position of a `NULL` relative to a non-null value.
+const fn null_placement(key: &AggOrderKey) -> Ordering {
+  match key.null_order {
+    NullOrder::First => Ordering::Less,
+    NullOrder::Last => Ordering::Greater,
+    NullOrder::Default => match key.dir {
+      SortDir::Desc => Ordering::Less,
+      SortDir::Asc | SortDir::Default => Ordering::Greater,
+    },
+  }
+}
+
+fn non_null(value: Option<&OwnedDatum>) -> Option<&OwnedDatum> {
+  value.filter(|value| !value.is_null())
+}
+
+/// Narrows a bitwise aggregate result back to the argument width.
+fn bit_datum(value: i128, ty: SqlType) -> OwnedDatum {
+  match ty {
+    SqlType::Int1 => OwnedDatum::Int1(value as i8),
+    SqlType::Int2 => OwnedDatum::Int2(value as i16),
+    SqlType::Int4 => OwnedDatum::Int4(value as i32),
+    SqlType::Int8 => OwnedDatum::Int8(value as i64),
+    SqlType::Int128 => OwnedDatum::Int128(value),
+    SqlType::Uint1 => OwnedDatum::Uint1(value as u8),
+    SqlType::Uint2 => OwnedDatum::Uint2(value as u16),
+    SqlType::Uint4 => OwnedDatum::Uint4(value as u32),
+    SqlType::Uint8 => OwnedDatum::Uint8(value as u64),
+    SqlType::Uint128 => OwnedDatum::Uint128(value as u128),
+    _ => OwnedDatum::Int8(value as i64),
+  }
+}
+
+fn numeric_from_f64(value: f64) -> OwnedDatum {
+  if !value.is_finite() {
+    return OwnedDatum::Float8(value);
+  }
+  let mut raw = value.to_string();
+  if !raw.contains(['.', 'e', 'E']) {
+    raw.push_str(".0");
+  }
+  raw
+    .parse::<BigDecimal>()
+    .map_or(OwnedDatum::Float8(value), |dec| {
+      OwnedDatum::Numeric(SqlDecimal::finite(dec))
+    })
+}
+
+/// Width of the exact integer value carried by one datum.
+fn int_of(value: &OwnedDatum) -> Option<i128> {
+  Some(match value {
+    OwnedDatum::Int1(value) => i128::from(*value),
+    OwnedDatum::Int2(value) => i128::from(*value),
+    OwnedDatum::Int4(value) => i128::from(*value),
+    OwnedDatum::Int8(value) => i128::from(*value),
+    OwnedDatum::Uint1(value) => i128::from(*value),
+    OwnedDatum::Uint2(value) => i128::from(*value),
+    OwnedDatum::Uint4(value) => i128::from(*value),
+    OwnedDatum::Uint8(value) => i128::from(*value),
+    OwnedDatum::Int128(value) => *value,
+    OwnedDatum::Uint128(value) => i128::try_from(*value).ok()?,
+    OwnedDatum::Oid(value) => i128::from(*value),
+    _ => return None,
+  })
+}
+
+/// Exact decimal value of one datum.
+fn numeric_of(value: &OwnedDatum) -> Result<BigDecimal> {
+  if let Some(raw) = int_of(value) {
+    return Ok(BigDecimal::from(raw));
+  }
+  match value {
+    OwnedDatum::Numeric(numeric) => numeric
+      .to_big_decimal()
+      .ok_or(Error::Invalid("numeric aggregate argument is not finite")),
+    OwnedDatum::Int128(value) => Ok(BigDecimal::from(*value)),
+    OwnedDatum::Uint128(value) => Ok(BigDecimal::from(*value)),
+    OwnedDatum::Float4(value) => value
+      .to_string()
+      .parse()
+      .map_err(|_| Error::Invalid("aggregate argument is not numeric")),
+    OwnedDatum::Float8(value) => value
+      .to_string()
+      .parse()
+      .map_err(|_| Error::Invalid("aggregate argument is not numeric")),
+    _ => Err(Error::Invalid("aggregate argument is not numeric")),
+  }
+}
+fn sum_feed(
+  int: &mut i128,
+  dec: &mut Option<BigDecimal>,
+  float: &mut f64,
+  mode: &mut SumMode,
+  value: &OwnedDatum,
+) -> Result<()> {
+  match value {
+    OwnedDatum::Float4(raw) => {
+      if *mode != SumMode::Float {
+        *float = sum_f64(*int, dec.as_ref(), *float, *mode);
+        *mode = SumMode::Float;
+      }
+      *float += f64::from(*raw);
+    }
+    OwnedDatum::Float8(raw) => {
+      if *mode != SumMode::Float {
+        *float = sum_f64(*int, dec.as_ref(), *float, *mode);
+        *mode = SumMode::Float;
+      }
+      *float += *raw;
+    }
+    _ => {
+      let Some(raw) = int_of(value) else {
+        let exact = numeric_of(value)?;
+        return match mode {
+          SumMode::Float => {
+            *float += exact.to_string().parse().unwrap_or(0.0);
+            Ok(())
+          }
+          SumMode::Numeric => {
+            if let Some(d) = dec.as_mut() {
+              *d += exact;
+            } else {
+              *dec = Some(exact);
+            }
+            Ok(())
+          }
+          SumMode::Int => {
+            *dec = Some(BigDecimal::from(*int) + exact);
+            *mode = SumMode::Numeric;
+            Ok(())
+          }
+        };
+      };
+      match mode {
+        SumMode::Float => *float += raw as f64,
+        SumMode::Numeric => {
+          if let Some(d) = dec.as_mut() {
+            *d += BigDecimal::from(raw);
+          } else {
+            *dec = Some(BigDecimal::from(raw));
+          }
+        }
+        SumMode::Int => match int.checked_add(raw) {
+          Some(total) => *int = total,
+          None => {
+            *dec = Some(BigDecimal::from(*int) + BigDecimal::from(raw));
+            *mode = SumMode::Numeric;
+          }
+        },
+      }
+    }
+  }
+  Ok(())
+}
+
+fn sum_f64(int: i128, dec: Option<&BigDecimal>, float: f64, mode: SumMode) -> f64 {
+  match mode {
+    SumMode::Int => int as f64,
+    SumMode::Numeric => dec.and_then(|d| d.to_string().parse().ok()).unwrap_or(0.0),
+    SumMode::Float => float,
+  }
+}
+
+/// Renders one `array_agg` result as a PostgreSQL array literal.
+fn array_text(item_li: &[OwnedDatum]) -> String {
+  let mut out = String::from("{");
+  for (index, value) in item_li.iter().enumerate() {
+    if index != 0 {
+      out.push(',');
+    }
+    match value {
+      OwnedDatum::Null => out.push_str("NULL"),
+      OwnedDatum::Text(text) => {
+        out.push('"');
+        for ch in text.chars() {
+          if ch == '"' || ch == '\\' {
+            out.push('\\');
+          }
+          out.push(ch);
+        }
+        out.push('"');
+      }
+      other => out.push_str(&datum_text(other)),
+    }
+  }
+  out.push('}');
+  out
+}

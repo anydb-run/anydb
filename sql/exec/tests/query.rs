@@ -18,8 +18,8 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn values(ty: Vec<SqlType>, rows: Vec<DataRow>) -> Box<PhysExec> {
-  Box::new(PhysExec::Values(ValuesExec::new(ty, rows)))
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+  Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
 fn int(value: i64) -> OwnedDatum {
@@ -37,6 +37,6 @@ async fn collect(
   Ok(out)
 }
 
-include!("query/part_1.rs");
+include!("query/window_agg.rs");
 
-include!("query/part_2.rs");
+include!("query/advisory.rs");
