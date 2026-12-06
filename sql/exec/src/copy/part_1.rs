@@ -40,37 +40,31 @@ pub struct CopyCfg {
   pub table_col_li: Vec<ColId>,
   /// Primary-key columns in key order (composite keys included).
   pub pk_col_li: Vec<ColId>,
-  /// Single handle column; the first primary-key column.
-  pub handle_col: ColId,
   /// Predicate re-evaluated against the freshly locked row (EPQ).
   pub where_pred: Option<Predicate>,
 }
 
 /// `COPY FROM` executor.
+///
+/// The payload is not owned by the operator: `run` borrows the caller's buffer
+/// and streams it one row at a time, so a large `COPY` never keeps a second
+/// copy of the input alive for the duration of the statement.
 pub struct CopyFromExec {
   store: TableStore,
   txn: Rc<Mutex<SqlTxn>>,
   cfg: CopyCfg,
   format: CopyFormat,
-  data: Vec<u8>,
   check: Option<Predicate>,
 }
 
 impl CopyFromExec {
   /// Creates a `COPY FROM` executor.
-  pub fn new(
-    store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
-    cfg: CopyCfg,
-    format: CopyFormat,
-    data: Vec<u8>,
-  ) -> Self {
+  pub fn new(store: TableStore, txn: Rc<Mutex<SqlTxn>>, cfg: CopyCfg, format: CopyFormat) -> Self {
     Self {
       store,
       txn,
       cfg,
       format,
-      data,
       check: None,
     }
   }
@@ -89,6 +83,7 @@ impl CopyFromExec {
   /// pessimistic `BEGIN` falls back to bounded local batches.
   pub async fn run<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
+    data: &[u8],
     ctx: &mut ExecContext<D, P>,
   ) -> Result<CopyReport> {
     let pipelined = {
@@ -102,14 +97,17 @@ impl CopyFromExec {
     };
     let projection = self.store.full_projection();
     let probe_li = compile_probe_li(&self.store, &projection)?;
-    let mut parser = CopyParser::new(&self.data, self.format, &self.cfg.col_ty)?;
+    let mut parser = CopyParser::new(data, self.format, &self.cfg.col_ty)?;
     let mut pending = 0usize;
     while let Some(input_row) = parser.next_row()? {
       ctx.checkpoint().await?;
       let value_li: Vec<(ColId, OwnedDatum)> =
         self.cfg.col_li.iter().copied().zip(input_row).collect();
       let full_row = self.full_row(&value_li);
-      for (col, val) in self.store.meta().column_li.iter().zip(&full_row) {
+      for (col_id, val) in self.cfg.table_col_li.iter().zip(&full_row) {
+        let Some(col) = self.store.meta().column(*col_id) else {
+          continue;
+        };
         if !col.dropped && col.not_null && val.is_null() {
           return Err(Error::Invalid(
             "null value in column violates not-null constraint",
@@ -134,16 +132,19 @@ impl CopyFromExec {
         // Pessimistic and READ COMMITTED transactions lock the target row
         // before mutating so concurrent compute nodes cannot race the probe.
         if !txn.can_pipeline() {
-          let key = self.store.row_key(&handle);
+          let mut key_li = vec![self.store.row_key(&handle)];
+          key_li.extend(unique_probe_key_li(
+            &probe_li,
+            &projection,
+            &full_row,
+          )?);
           ctx
-            .race(txn.lock_key_li(from_ref(&key), LockStrength::Update, LockWait::Block))
+            .race(txn.lock_key_li(&key_li, LockStrength::Update, LockWait::Block))
             .await?
             .map_err(Error::Store)?;
         }
-        if ctx
-          .race(self.store.get(&mut txn, &handle, &projection))
+        if fresh_row(&self.store, &mut txn, &handle, &projection, ctx)
           .await?
-          .map_err(Error::Store)?
           .is_some()
         {
           return Err(Error::DuplicateKey);
@@ -151,9 +152,12 @@ impl CopyFromExec {
         if unique_conflict(
           &self.store,
           &mut txn,
-          &probe_li,
-          None,
-          (&full_row, &projection),
+          ConflictProbe {
+            probe_li: &probe_li,
+            own_handle: None,
+            row: (&full_row, &projection),
+            locked: false,
+          },
           ctx,
         )
         .await?
@@ -209,20 +213,12 @@ impl CopyFromExec {
   }
 
   fn handle_of(&self, full_row: &[OwnedDatum]) -> Result<Handle> {
-    let slot = self
-      .cfg
-      .table_col_li
-      .iter()
-      .position(|col| *col == self.cfg.handle_col)
-      .ok_or(Error::Invalid(
-        "COPY target is missing the primary-key column",
-      ))?;
-    let col_ty = self
-      .store
-      .meta()
-      .column(self.cfg.handle_col)
-      .map_or(SqlType::Unknown, |col| col.pg_type);
-    pk_handle_of_value(full_row.get(slot).unwrap_or(&OwnedDatum::Null), col_ty)
+    handle_of_row(
+      &self.store,
+      &self.cfg.table_col_li,
+      full_row,
+      &self.cfg.pk_col_li,
+    )
   }
 }
 
@@ -513,11 +509,14 @@ fn parse_field(field: CopyField, ty: SqlType) -> Result<OwnedDatum> {
       Err(_) => return Err(Error::Invalid("COPY numeric value is invalid")),
     },
     SqlType::Vector => parse_copy_vector(&field)?,
-    SqlType::Jsonb | SqlType::Json => {
+    SqlType::Jsonb => {
       let doc = JsonbDoc::from_json_str(&field)
         .map_err(|_| Error::Invalid("COPY jsonb value is invalid"))?;
       OwnedDatum::Jsonb(doc.into_bytes())
     }
+    // `json` keeps the original text; wrapping it in the binary `jsonb` form
+    // would silently change the declared type and its duplicate-key bytes.
+    SqlType::Json => OwnedDatum::Text(field.into()),
     SqlType::Uuid => OwnedDatum::Uuid(
       field
         .parse()

@@ -18,7 +18,7 @@ use anydb_kv_proto::tipb;
 use anydb_plan::opt::{AnalyzeKind, AnalyzePlan, Histogram};
 use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
-use anydb_tuple::encode_i64;
+use anydb_tuple::{KeyDatum, decode as decode_key_datum, encode_i64};
 use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, IHasher};

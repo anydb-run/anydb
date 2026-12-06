@@ -308,7 +308,6 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
     let cfg = InsertCfg {
       col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       table_col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-      handle_col: ColId::new(1),
       pk_col_li: vec![ColId::new(1)],
       where_pred: None,
       out_ty: Vec::new(),
@@ -421,7 +420,6 @@ fn update_detects_secondary_unique_conflict() -> TestResult {
     )));
     let cfg = UpdateCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-      handle_col: ColId::new(1),
       pk_col_li: vec![ColId::new(1)],
       where_pred: None,
       out_ty: Vec::new(),

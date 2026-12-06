@@ -174,9 +174,9 @@ pub struct TiKvDagExec {
   field_li: Vec<FieldType>,
   default_li: Vec<Option<OwnedDatum>>,
   epoch: Option<EpochSource>,
-  pending: Vec<DataRow>,
+  paging_size: u32,
+  pending: VecDeque<DataRow>,
   stream: Option<CoprStream<KvBackend>>,
-  done: bool,
 }
 
 impl TiKvDagExec {
@@ -205,9 +205,9 @@ impl TiKvDagExec {
       field_li,
       default_li,
       epoch: None,
-      pending: Vec::new(),
+      paging_size: 0,
+      pending: VecDeque::new(),
       stream: None,
-      done: false,
     }
   }
 
@@ -233,6 +233,25 @@ impl TiKvDagExec {
   pub const fn with_busy_threshold_ms(mut self, ms: u32) -> Self {
     self.busy_threshold_ms = ms;
     self
+  }
+
+  /// Sets the page size selected by the splitter; zero disables paging.
+  pub const fn with_paging_size(mut self, paging_size: u32) -> Self {
+    self.paging_size = paging_size;
+    self
+  }
+
+  /// Page size actually sent to TiKV.
+  ///
+  /// A `TopN`, a `Limit` or a partial aggregate must see the complete input
+  /// stream before truncating, so the executor disables paging above them even
+  /// when the splitter selected a page size.
+  pub fn paging_size(&self) -> u32 {
+    if self.plan.disables_paging() || plan_has_partial_agg(&self.plan.root) {
+      0
+    } else {
+      self.paging_size
+    }
   }
 
   /// Streams several adjacent ranges in order.
@@ -306,13 +325,13 @@ impl TiKvDagExec {
       if !self.pending.is_empty() {
         return Ok(Some(self.drain_pending()?));
       }
-      if self.done || self.range_index >= self.range_li.len() {
+      if self.range_index >= self.range_li.len() {
         return Ok(None);
       }
       ctx.checkpoint().await?;
-      self.track_epoch(ctx).await?;
       let budget: TimeoutBudget = ctx.budget;
       if self.stream.is_none() {
+        self.track_epoch(ctx).await?;
         let begin = self.cursor.clone();
         let end = self.range_end();
         let run = CoprRun {
@@ -322,6 +341,7 @@ impl TiKvDagExec {
           start_ts: self.start_ts,
           opt: CoprOpt {
             is_cache_enabled: self.cop_cache,
+            paging_size: u64::from(self.paging_size()),
             read_mode: self.read_mode,
             busy_threshold_ms: self.busy_threshold_ms,
             ..CoprOpt::new()
@@ -345,10 +365,12 @@ impl TiKvDagExec {
         continue;
       };
       ctx.usage.record_rpc(batch.usage, Some("external"));
+      record_dag_stat(ctx, &batch, self.read_mode, self.paging_size() != 0);
       if batch.row_li.is_empty() {
         continue;
       }
-      self.pending = copr_row_li_of(&batch.row_li, &self.out_ty, &self.default_li);
+      let row_li = copr_row_li_of(&batch.row_li, &self.out_ty, &self.default_li)?;
+      self.pending = row_li.into();
       // A stream only advances its own cursor; do not advance the logical range
       // here or the remaining pages of this range would be skipped.
     }
@@ -381,7 +403,12 @@ pub fn decode_response_with_default(
 ) -> Result<Vec<DataRow>> {
   let mut row_li = Vec::new();
   decode_select(&mut row_li, data, field_li).map_err(Error::Kv)?;
-  Ok(copr_row_li_of(&row_li, out_ty, default_li))
+  copr_row_li_of(&row_li, out_ty, default_li)
+}
+
+/// Error raised when one coprocessor integer does not fit its declared type.
+fn int_range_error() -> Error {
+  Error::Invalid("coprocessor integer exceeds the declared SQL type")
 }
 
 /// Converts decoded coprocessor rows into executor rows.
@@ -392,44 +419,42 @@ fn copr_row_li_of(
   row_li: &[CoprRow],
   out_ty: &[SqlType],
   default_li: &[Option<OwnedDatum>],
-) -> Vec<DataRow> {
+) -> Result<Vec<DataRow>> {
   let mut out = Vec::with_capacity(row_li.len());
   for row in row_li {
     let mut value_li = Vec::with_capacity(out_ty.len().max(row.col_li.len()));
     for (index, ty) in out_ty.iter().enumerate() {
-      let value = row.col_li.get(index).map_or_else(
-        || {
-          default_li
-            .get(index)
-            .and_then(Option::clone)
-            .unwrap_or(OwnedDatum::Null)
-        },
-        |value| copr_value(value, *ty),
-      );
+      let value = match row.col_li.get(index) {
+        Some(value) => copr_value(value, *ty)?,
+        None => default_li
+          .get(index)
+          .and_then(Option::clone)
+          .unwrap_or(OwnedDatum::Null),
+      };
       value_li.push(value);
     }
     out.push(value_li);
   }
-  out
+  Ok(out)
 }
 
 /// Converts one TiKV coprocessor value into the declared SQL type.
-fn copr_value(value: &CoprValue, ty: SqlType) -> OwnedDatum {
-  match value {
+fn copr_value(value: &CoprValue, ty: SqlType) -> Result<OwnedDatum> {
+  Ok(match value {
     CoprValue::Null => OwnedDatum::Null,
-    CoprValue::Int(raw) => copr_int(*raw, ty),
-    CoprValue::Uint(raw) => copr_uint(*raw, ty),
+    CoprValue::Int(raw) => return copr_int(*raw, ty),
+    CoprValue::Uint(raw) => return copr_uint(*raw, ty),
     CoprValue::Float(raw) => match ty {
       SqlType::Float4 | SqlType::BinaryFloat => OwnedDatum::Float4(*raw as f32),
-      SqlType::Numeric | SqlType::Money => numeric_from_text(&raw.to_string()),
+      SqlType::Numeric | SqlType::Money => numeric_from_text(&raw.to_string())?,
       ty if is_text_ty(ty) => OwnedDatum::Text(raw.to_string().into()),
       _ => OwnedDatum::Float8(*raw),
     },
-    CoprValue::Bytea(raw) => copr_bytea(raw, ty),
-    CoprValue::Text(raw) => copr_text(raw, ty),
+    CoprValue::Bytea(raw) => return copr_bytea(raw, ty),
+    CoprValue::Text(raw) => return copr_text(raw, ty),
     CoprValue::Vector(raw) => OwnedDatum::Vector(raw.clone()),
     CoprValue::Decimal(dec) => OwnedDatum::Numeric(dec.clone()),
-  }
+  })
 }
 
 /// Converts a binary coprocessor cell into the declared SQL type.
@@ -437,14 +462,17 @@ fn copr_value(value: &CoprValue, ty: SqlType) -> OwnedDatum {
 /// TiKV sends `uuid`, `json`/`jsonb` and binary columns through `TP_BLOB`, and
 /// a text target can also receive such a cell, so the declared type decides
 /// how the bytes are decoded. A payload that does not decode keeps its binary
-/// form; an invalid JSON document becomes `NULL`.
-fn copr_bytea(raw: &[u8], ty: SqlType) -> OwnedDatum {
+/// form; an invalid JSON document is reported instead of becoming `NULL`.
+fn copr_bytea(raw: &[u8], ty: SqlType) -> Result<OwnedDatum> {
   let bytea = || OwnedDatum::Bytea(raw.to_vec().into());
-  match ty {
+  Ok(match ty {
     SqlType::Uuid => Uuid::from_slice(raw).map_or_else(|_| bytea(), OwnedDatum::Uuid),
-    SqlType::Jsonb => JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
-      .or_else(|| JsonbDoc::from_json_bytes(raw).ok())
-      .map_or(OwnedDatum::Null, |doc| OwnedDatum::Jsonb(doc.into_bytes())),
+    SqlType::Jsonb => {
+      let doc = JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
+        .or_else(|| JsonbDoc::from_json_bytes(raw).ok())
+        .ok_or(Error::Invalid("coprocessor JSONB payload is invalid"))?;
+      OwnedDatum::Jsonb(doc.into_bytes())
+    }
     SqlType::Json => utf8_or_bytea(raw),
     SqlType::Inet | SqlType::Cidr => from_utf8(raw).map_or_else(
       |_| bytea(),
@@ -452,7 +480,7 @@ fn copr_bytea(raw: &[u8], ty: SqlType) -> OwnedDatum {
     ),
     ty if is_text_ty(ty) => utf8_or_bytea(raw),
     _ => bytea(),
-  }
+  })
 }
 
 /// Decodes UTF-8 text, keeping the raw bytes when the payload is not UTF-8.
@@ -463,87 +491,83 @@ fn utf8_or_bytea(raw: &[u8]) -> OwnedDatum {
   )
 }
 
-fn copr_int(raw: i64, ty: SqlType) -> OwnedDatum {
-  match ty {
+fn copr_int(raw: i64, ty: SqlType) -> Result<OwnedDatum> {
+  Ok(match ty {
     SqlType::Bool => OwnedDatum::Bool(raw != 0),
-    SqlType::Int1 => {
-      OwnedDatum::Int1(i8::try_from(raw).unwrap_or(if raw < 0 { i8::MIN } else { i8::MAX }))
-    }
+    SqlType::Int1 => OwnedDatum::Int1(i8::try_from(raw).map_err(|_| int_range_error())?),
     SqlType::Int2 | SqlType::Year => {
-      OwnedDatum::Int2(i16::try_from(raw).unwrap_or(if raw < 0 { i16::MIN } else { i16::MAX }))
+      OwnedDatum::Int2(i16::try_from(raw).map_err(|_| int_range_error())?)
     }
-    SqlType::Int4 => {
-      OwnedDatum::Int4(i32::try_from(raw).unwrap_or(if raw < 0 { i32::MIN } else { i32::MAX }))
-    }
-    SqlType::Uint1 => {
-      OwnedDatum::Uint1(u8::try_from(raw).unwrap_or(if raw < 0 { u8::MIN } else { u8::MAX }))
-    }
-    SqlType::Uint2 => {
-      OwnedDatum::Uint2(u16::try_from(raw).unwrap_or(if raw < 0 { u16::MIN } else { u16::MAX }))
-    }
+    SqlType::Int4 => OwnedDatum::Int4(i32::try_from(raw).map_err(|_| int_range_error())?),
+    SqlType::Uint1 => OwnedDatum::Uint1(u8::try_from(raw).map_err(|_| int_range_error())?),
+    SqlType::Uint2 => OwnedDatum::Uint2(u16::try_from(raw).map_err(|_| int_range_error())?),
     SqlType::Uint4 | SqlType::Xid | SqlType::Cid => {
-      OwnedDatum::Uint4(u32::try_from(raw).unwrap_or(if raw < 0 { u32::MIN } else { u32::MAX }))
+      OwnedDatum::Uint4(u32::try_from(raw).map_err(|_| int_range_error())?)
     }
-    SqlType::Uint8 | SqlType::Set64 => OwnedDatum::Uint8(u64::try_from(raw).unwrap_or_default()),
+    SqlType::Uint8 | SqlType::Set64 => {
+      OwnedDatum::Uint8(u64::try_from(raw).map_err(|_| int_range_error())?)
+    }
     SqlType::Int128 => OwnedDatum::Int128(i128::from(raw)),
-    SqlType::Uint128 => OwnedDatum::Uint128(u128::try_from(raw).unwrap_or_default()),
-    SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).unwrap_or_default()),
+    SqlType::Uint128 => {
+      OwnedDatum::Uint128(u128::try_from(raw).map_err(|_| int_range_error())?)
+    }
+    SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).map_err(|_| int_range_error())?),
     SqlType::Float4 | SqlType::BinaryFloat => OwnedDatum::Float4(raw as f32),
     SqlType::Float8 | SqlType::BinaryDouble => OwnedDatum::Float8(raw as f64),
-    SqlType::Numeric | SqlType::Money => numeric_from_text(&raw.to_string()),
-    SqlType::Date => {
-      OwnedDatum::Date(i32::try_from(raw).unwrap_or(if raw < 0 { i32::MIN } else { i32::MAX }))
-    }
+    SqlType::Numeric | SqlType::Money => numeric_from_text(&raw.to_string())?,
+    SqlType::Date => OwnedDatum::Date(i32::try_from(raw).map_err(|_| int_range_error())?),
     SqlType::Time => OwnedDatum::Time(raw),
-    SqlType::Timestamp | SqlType::TimestampTz => {
-      Timestamp::from_microsecond(raw).map_or(OwnedDatum::Null, OwnedDatum::Timestamp)
-    }
+    SqlType::Timestamp | SqlType::TimestampTz => OwnedDatum::Timestamp(
+      Timestamp::from_microsecond(raw)
+        .map_err(|_| Error::Invalid("coprocessor timestamp is out of range"))?,
+    ),
     SqlType::Interval => OwnedDatum::Interval(anydb_base::SqlInterval {
       month: 0,
       day: 0,
       micro: raw,
     }),
     SqlType::Uuid => OwnedDatum::Text(raw.to_string().into()),
-    SqlType::Jsonb => jsonb_from_text(&raw.to_string()),
+    SqlType::Jsonb => jsonb_from_text(&raw.to_string())?,
     ty if is_text_ty(ty) => OwnedDatum::Text(raw.to_string().into()),
     _ => OwnedDatum::Int8(raw),
-  }
+  })
 }
 
-fn copr_uint(raw: u64, ty: SqlType) -> OwnedDatum {
-  match ty {
-    SqlType::Int1 => OwnedDatum::Int1(i8::try_from(raw).unwrap_or(i8::MAX)),
-    SqlType::Int2 | SqlType::Year => OwnedDatum::Int2(i16::try_from(raw).unwrap_or(i16::MAX)),
-    SqlType::Int4 => OwnedDatum::Int4(i32::try_from(raw).unwrap_or(i32::MAX)),
-    SqlType::Int8 => OwnedDatum::Int8(i64::try_from(raw).unwrap_or(i64::MAX)),
-    SqlType::Uint1 => OwnedDatum::Uint1(u8::try_from(raw).unwrap_or(u8::MAX)),
-    SqlType::Uint2 => OwnedDatum::Uint2(u16::try_from(raw).unwrap_or(u16::MAX)),
+fn copr_uint(raw: u64, ty: SqlType) -> Result<OwnedDatum> {
+  Ok(match ty {
+    SqlType::Int1 => OwnedDatum::Int1(i8::try_from(raw).map_err(|_| int_range_error())?),
+    SqlType::Int2 | SqlType::Year => {
+      OwnedDatum::Int2(i16::try_from(raw).map_err(|_| int_range_error())?)
+    }
+    SqlType::Int4 => OwnedDatum::Int4(i32::try_from(raw).map_err(|_| int_range_error())?),
+    SqlType::Int8 => OwnedDatum::Int8(i64::try_from(raw).map_err(|_| int_range_error())?),
+    SqlType::Uint1 => OwnedDatum::Uint1(u8::try_from(raw).map_err(|_| int_range_error())?),
+    SqlType::Uint2 => OwnedDatum::Uint2(u16::try_from(raw).map_err(|_| int_range_error())?),
     SqlType::Uint4 | SqlType::Xid | SqlType::Cid => {
-      OwnedDatum::Uint4(u32::try_from(raw).unwrap_or(u32::MAX))
+      OwnedDatum::Uint4(u32::try_from(raw).map_err(|_| int_range_error())?)
     }
     SqlType::Uint128 => OwnedDatum::Uint128(u128::from(raw)),
-    SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).unwrap_or(u32::MAX)),
+    SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).map_err(|_| int_range_error())?),
     SqlType::Bool => OwnedDatum::Bool(raw != 0),
     SqlType::Int128 => OwnedDatum::Int128(i128::from(raw)),
     SqlType::Float4 | SqlType::BinaryFloat => OwnedDatum::Float4(raw as f32),
     SqlType::Float8 | SqlType::BinaryDouble => OwnedDatum::Float8(raw as f64),
     SqlType::Numeric | SqlType::Money => OwnedDatum::Numeric(SqlDecimal::from(i128::from(raw))),
-    SqlType::Jsonb => jsonb_from_text(&raw.to_string()),
+    SqlType::Jsonb => jsonb_from_text(&raw.to_string())?,
     SqlType::Json | SqlType::Uuid => OwnedDatum::Text(raw.to_string().into()),
     ty if is_text_ty(ty) => OwnedDatum::Text(raw.to_string().into()),
     SqlType::Date | SqlType::Time | SqlType::Timestamp | SqlType::TimestampTz | SqlType::Interval => {
-      i64::try_from(raw).map_or(OwnedDatum::Null, |value| copr_int(value, ty))
+      copr_int(i64::try_from(raw).map_err(|_| int_range_error())?, ty)?
     }
     _ => OwnedDatum::Uint8(raw),
-  }
+  })
 }
 
 /// Wraps PostgreSQL JSON text into the binary `Jsonb` representation.
-fn jsonb_from_text(raw: &str) -> OwnedDatum {
-  match JsonbDoc::from_json_str(raw) {
-    Ok(doc) => OwnedDatum::Jsonb(doc.into_bytes()),
-    Err(_) => OwnedDatum::Null,
-  }
+fn jsonb_from_text(raw: &str) -> Result<OwnedDatum> {
+  let doc = JsonbDoc::from_json_str(raw)
+    .map_err(|_| Error::Invalid("coprocessor JSONB payload is invalid"))?;
+  Ok(OwnedDatum::Jsonb(doc.into_bytes()))
 }
 
 /// Whether the declared type is represented as PostgreSQL text.
@@ -560,8 +584,8 @@ fn is_text_ty(ty: SqlType) -> bool {
   )
 }
 
-fn copr_text(raw: &str, ty: SqlType) -> OwnedDatum {
-  match ty {
+fn copr_text(raw: &str, ty: SqlType) -> Result<OwnedDatum> {
+  Ok(match ty {
     SqlType::Bool => OwnedDatum::Bool(matches!(
       raw.to_ascii_lowercase().as_str(),
       "t" | "true" | "1"
@@ -569,7 +593,7 @@ fn copr_text(raw: &str, ty: SqlType) -> OwnedDatum {
     SqlType::Bytea | SqlType::Raw | SqlType::Blob => {
       OwnedDatum::Bytea(raw.as_bytes().to_vec().into())
     }
-    SqlType::Jsonb => jsonb_from_text(raw),
+    SqlType::Jsonb => jsonb_from_text(raw)?,
     SqlType::Json => OwnedDatum::Text(raw.to_owned().into()),
     SqlType::Uuid => raw.parse().map_or_else(
       |_| OwnedDatum::Text(raw.to_owned().into()),
@@ -579,15 +603,73 @@ fn copr_text(raw: &str, ty: SqlType) -> OwnedDatum {
       |_| OwnedDatum::Text(raw.to_owned().into()),
       OwnedDatum::Inet,
     ),
-    SqlType::Numeric | SqlType::Money => numeric_from_text(raw),
+    SqlType::Numeric | SqlType::Money => numeric_from_text(raw)?,
     _ => OwnedDatum::Text(raw.to_owned().into()),
+  })
+}
+
+fn numeric_from_text(raw: &str) -> Result<OwnedDatum> {
+  let decimal = raw
+    .parse::<bigdecimal::BigDecimal>()
+    .map_err(|_| Error::Invalid("coprocessor numeric payload is invalid"))?;
+  Ok(OwnedDatum::Numeric(SqlDecimal::finite(decimal)))
+}
+
+/// Whether a partial aggregation forces the request to see the whole range.
+fn plan_has_partial_agg(node: &anydb_kv::ExecNode) -> bool {
+  use anydb_kv::ExecNode;
+  match node {
+    ExecNode::Aggregation { .. } => true,
+    ExecNode::Selection { child, .. }
+    | ExecNode::Projection { child, .. }
+    | ExecNode::TopN { child, .. }
+    | ExecNode::Limit { child, .. } => plan_has_partial_agg(child),
+    ExecNode::TableScan { .. } | ExecNode::IndexScan { .. } => false,
   }
 }
 
-fn numeric_from_text(raw: &str) -> OwnedDatum {
-  match raw.parse::<bigdecimal::BigDecimal>() {
-    Ok(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
-    Err(_) => OwnedDatum::Null,
+/// Folds one coprocessor page into the shared DAG runtime counters.
+fn record_dag_stat<D: SqlDialect, P: SysViewHostSpi>(
+  ctx: &ExecContext<D, P>,
+  batch: &anydb_kv::CoprBatch,
+  read_mode: ReadMode,
+  paging_enabled: bool,
+) {
+  let Some(sink) = &ctx.dag_stat else {
+    return;
+  };
+  let mut stat = sink.borrow_mut();
+  stat.region_cnt = stat
+    .region_cnt
+    .saturating_add(u32::try_from(batch.region_cnt).unwrap_or(u32::MAX));
+  stat.request_cnt = stat.request_cnt.saturating_add(1);
+  stat.total_ms = stat.total_ms.saturating_add(batch.rtt_us / 1_000);
+  if batch.is_cache_hit {
+    stat.cache_hit = stat.cache_hit.saturating_add(1);
+  } else {
+    stat.cache_miss = stat.cache_miss.saturating_add(1);
+  }
+  stat.processed_version_cnt = stat
+    .processed_version_cnt
+    .saturating_add(batch.usage.processed_key_cnt);
+  stat.key_scanned = stat.key_scanned.saturating_add(batch.usage.processed_key_cnt);
+  stat.byte_read = stat
+    .byte_read
+    .saturating_add(batch.usage.processed_byte_cnt);
+  stat.tikv_cpu_us = stat
+    .tikv_cpu_us
+    .saturating_add(batch.usage.tikv_cpu_ns / 1_000);
+  if read_mode.is_follower() {
+    stat.follower_read = stat.follower_read.saturating_add(1);
+  } else {
+    stat.leader_read = stat.leader_read.saturating_add(1);
+  }
+  if paging_enabled && batch.paging_size > 0 {
+    stat.paging_round = stat.paging_round.saturating_add(1);
+    if stat.paging_first_batch_row == 0 {
+      stat.paging_first_batch_row = batch.paging_size;
+    }
+    stat.paging_max_batch_row = stat.paging_max_batch_row.max(batch.paging_size);
   }
 }
 

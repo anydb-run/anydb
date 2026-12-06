@@ -174,28 +174,71 @@ pub(crate) fn compile_probe_li(
 
 /// Finds an existing row that collides with `row` on any maintained unique
 /// index, returning the colliding index metadata alongside the row when found.
+pub(crate) struct ConflictProbe<'a> {
+  /// Unique indexes maintained for the target.
+  pub probe_li: &'a [UniqueProbe],
+  /// Handle of the row being replaced, excluded from its own conflicts.
+  pub own_handle: Option<&'a Handle>,
+  /// Values and their column identifiers in projection order.
+  pub row: (&'a [OwnedDatum], &'a [ColId]),
+  /// Whether every probe key is already locked by the caller.
+  pub locked: bool,
+}
+
 pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi>(
   store: &TableStore,
   txn: &mut SqlTxn,
-  probe_li: &[UniqueProbe],
-  own_handle: Option<&Handle>,
-  row: (&[OwnedDatum], &[ColId]),
+  probe: ConflictProbe<'_>,
   ctx: &mut ExecContext<D, P>,
 ) -> Result<Option<(Handle, DataRow)>> {
-  unique_conflict_detail(store, txn, probe_li, own_handle, row, ctx)
+  unique_conflict_detail(store, txn, probe, ctx)
     .await
     .map(|found| found.map(|(handle, row, _)| (handle, row)))
+}
+
+/// Builds the index entry keys one row must lock before probing for conflicts.
+///
+/// A partial index only holds rows satisfying its predicate, so it contributes
+/// no key for a row outside the predicate. The returned list is what
+/// `InsertExec` locks in one round before re-probing.
+pub(crate) fn unique_probe_key_li(
+  probe_li: &[UniqueProbe],
+  projection: &[ColId],
+  value_li: &[OwnedDatum],
+) -> Result<Vec<Vec<u8>>> {
+  let mut index_row = IndexRow::new();
+  for (col, value) in projection.iter().zip(value_li) {
+    index_row = index_row.with_field(*col, value.clone());
+  }
+  let mut out = Vec::with_capacity(probe_li.len());
+  for probe in probe_li {
+    if let Some(pred) = &probe.pred
+      && !pred
+        .eval(&index_row)
+        .is_ok_and(|value| as_bool(&value).unwrap_or(false))
+    {
+      continue;
+    }
+    if let Some(entry) = probe.spec.entry(&index_row, &Handle::Int(0))? {
+      out.push(entry.key);
+    }
+  }
+  Ok(out)
 }
 
 /// Finds an existing colliding row plus the colliding index's sorted key columns.
 async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
   store: &TableStore,
   txn: &mut SqlTxn,
-  probe_li: &[UniqueProbe],
-  own_handle: Option<&Handle>,
-  row: (&[OwnedDatum], &[ColId]),
+  probe: ConflictProbe<'_>,
   ctx: &mut ExecContext<D, P>,
 ) -> Result<Option<(Handle, DataRow, Vec<ColId>)>> {
+  let ConflictProbe {
+    probe_li,
+    own_handle,
+    row,
+    locked,
+  } = probe;
   if probe_li.is_empty() {
     return Ok(None);
   }
@@ -217,7 +260,7 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
     let Some(entry) = probe.spec.entry(&index_row, &probe_handle)? else {
       continue;
     };
-    let Some(raw) = probe_key_get(txn, &entry.key, ctx).await? else {
+    let Some(raw) = probe_key_get(txn, &entry.key, locked, ctx).await? else {
       continue;
     };
     let decoded = probe.spec.decode(&IndexEntry {
@@ -243,13 +286,14 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
 }
 
 /// Reads one probe key, taking a pessimistic lock unless the transaction is
-/// fully optimistic and lock-free.
+/// fully optimistic, lock-free or the caller already locked every probe key.
 async fn probe_key_get<D: SqlDialect, P: SysViewHostSpi>(
   txn: &mut SqlTxn,
   key: &[u8],
+  locked: bool,
   ctx: &mut ExecContext<D, P>,
 ) -> Result<Option<Vec<u8>>> {
-  let value = if txn.can_pipeline() {
+  let value = if locked || txn.can_pipeline() {
     ctx.race(txn.get(key)).await?
   } else {
     ctx
@@ -312,12 +356,59 @@ pub struct InsertCfg {
   pub table_col_li: Vec<ColId>,
   /// Primary-key columns in key order (composite keys included).
   pub pk_col_li: Vec<ColId>,
-  /// Single handle column; the first primary-key column.
-  pub handle_col: ColId,
   /// `RETURNING` output types.
   pub out_ty: Vec<SqlType>,
   /// Predicate re-evaluated against the freshly locked row (EPQ).
   pub where_pred: Option<Predicate>,
+}
+
+/// One row re-read under the write lock of a data-modification statement.
+pub(crate) struct FreshRow {
+  /// Latest committed payload returned by the lock.
+  pub raw: Vec<u8>,
+  /// Decoded `(column, value)` pairs in projection order.
+  pub value_li: Vec<(ColId, OwnedDatum)>,
+  /// Dense projection-order values.
+  pub row: DataRow,
+}
+
+/// Reads one row under a write lock, returning the latest committed payload.
+///
+/// A pipelined transaction is lock-free, so it keeps its own snapshot; every
+/// other transaction uses `get_for_update`, whose `for_update_ts` reveals a
+/// concurrent commit that a statement-snapshot read would hide. That is the
+/// value `Read Committed` re-evaluates `WHERE`, `SET` and `WITH CHECK` against.
+pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi>(
+  store: &TableStore,
+  txn: &mut SqlTxn,
+  handle: &Handle,
+  projection: &[ColId],
+  ctx: &mut ExecContext<D, P>,
+) -> Result<Option<FreshRow>> {
+  let key = store.row_key(handle);
+  let raw = if txn.can_pipeline() {
+    ctx.race(txn.get(&key)).await?
+  } else {
+    ctx
+      .race(txn.get_for_update(&key, LockStrength::Update, LockWait::Block))
+      .await?
+  };
+  let Some(raw) = raw.map_err(Error::Store)? else {
+    return Ok(None);
+  };
+  let value_li = store.decode(&raw, projection).map_err(Error::Store)?;
+  let row = project_row(&value_li, projection);
+  Ok(Some(FreshRow { raw, value_li, row }))
+}
+
+/// One row that conflicts with the proposed insert.
+pub(crate) struct ConflictHit<'a> {
+  /// Bound conflict clause.
+  pub spec: &'a ConflictSpec,
+  /// Existing conflicting row handle.
+  pub handle: &'a Handle,
+  /// Latest committed payload of that row, read under the lock.
+  pub fresh: &'a FreshRow,
 }
 
 /// `INSERT` executor.

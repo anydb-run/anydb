@@ -8,15 +8,16 @@ use anydb_base::{
   TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta, TenantMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity,
+  TableMeta, TenantMeta,
 };
 use anydb_exec::{
   AnalyzeExec, AutoIdCache, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat, CopyFromExec,
   DataRow, DeleteCfg, DeleteExec, Error, ExecContext, InsertCfg, InsertExec, MergeActionSpec,
   MergeCfg, MergeExec, MergeWhen, NoSysViewProvider, PhysExec, Predicate, Result as ExecResult,
   ReturningSpec, ScalarExpr, SysViewHostSpi, UpdateCfg, UpdateExec, ValuesExec, copy_to_text,
-  decode_analyze_resp, deferred_auto_id, parse_copy, reject_copy_from_system, stats_key,
-  validate_timeout_set,
+  decode_analyze_resp, deferred_auto_id, encode_pk_handle_for_col_li, parse_copy,
+  pk_handle_of_value, reject_copy_from_system, stats_key, validate_timeout_set,
 };
 use anydb_index::Handle;
 use anydb_kv::{KvBackend, MockCluster, MockTiKvClient, TxnCfg, TxnMode};
@@ -85,7 +86,6 @@ fn insert_cfg(out_ty: Vec<SqlType>) -> InsertCfg {
   InsertCfg {
     col_li: vec![ColId::new(1), ColId::new(2)],
     table_col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-    handle_col: ColId::new(1),
     pk_col_li: vec![ColId::new(1)],
     where_pred: None,
     out_ty,
@@ -95,3 +95,5 @@ fn insert_cfg(out_ty: Vec<SqlType>) -> InsertCfg {
 include!("dml/part_1.rs");
 
 include!("dml/part_2.rs");
+
+include!("dml/part_3.rs");

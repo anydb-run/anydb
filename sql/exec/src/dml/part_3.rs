@@ -1,50 +1,38 @@
+/// Primary-key columns of a store, falling back to its handle column.
+pub(crate) fn declared_pk_col_li(store: &TableStore) -> Vec<ColId> {
+  pk_col_li(store.meta()).map_or_else(|| vec![store.handle_col()], <[ColId]>::to_vec)
+}
+
 /// Static target of one row replacement.
 struct ReplaceSpec<'a> {
   store: &'a TableStore,
   projection: &'a [ColId],
-  handle_slot: usize,
-  handle_col: ColId,
+  /// Primary-key columns in key order.
+  pk_col_li: &'a [ColId],
+  /// Unique indexes maintained for the target.
+  probe_li: &'a [UniqueProbe],
 }
 
 /// Replaces one row, moving it when the assignments changed the handle.
 ///
-/// Returns `false` when the row no longer exists. A projection narrower than
-/// the table is merged over the stored row first, so columns the statement did
-/// not write keep their value instead of falling back to the catalog default.
+/// `fresh` is the latest committed payload read under the write lock, decoded
+/// against the full table projection. The replacement merges the assigned
+/// columns over that payload, so a projection narrower than the table never
+/// falls back to the catalog default for an untouched column. Returns `false`
+/// when the row no longer exists.
 async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
   spec: &ReplaceSpec<'_>,
-  probe_li: &[UniqueProbe],
   txn: &mut SqlTxn,
   old_handle: &Handle,
   new_row: &[OwnedDatum],
+  fresh: &FreshRow,
   ctx: &mut ExecContext<D, P>,
 ) -> Result<bool> {
   let full = spec.store.full_projection();
-  // Lock the current row before reading it so a pessimistic or READ COMMITTED
-  // transaction re-reads the latest committed payload instead of a stale
-  // snapshot. The fresh payload also feeds the index diff.
-  let fresh_raw = if txn.can_pipeline() {
-    None
-  } else {
-    let key = spec.store.row_key(old_handle);
-    ctx
-      .race(txn.get_for_update(&key, LockStrength::Update, LockWait::Block))
-      .await?
-      .map_err(Error::Store)?
-  };
-  if !txn.can_pipeline() && fresh_raw.is_none() {
-    return Ok(false);
-  }
   let (value_li, probe_row) = if spec.projection == full.as_slice() {
     (value_li_of(spec.projection, new_row), new_row.to_vec())
   } else {
-    let Some(mut merged) = ctx
-      .race(spec.store.get(txn, old_handle, &full))
-      .await?
-      .map_err(Error::Store)?
-    else {
-      return Ok(false);
-    };
+    let mut merged = fresh.value_li.clone();
     for (col, value) in spec.projection.iter().zip(new_row) {
       if let Some(slot) = merged.iter_mut().find(|(id, _)| id == col) {
         slot.1 = value.clone();
@@ -53,15 +41,18 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
     let row = merged.iter().map(|(_, value)| value.clone()).collect();
     (merged, row)
   };
-  let probe_projection = full.as_slice();
   // A secondary unique key may collide even when the primary key did not
-  // change, so both paths probe every maintained unique index once.
+  // change, so both paths probe every maintained unique index once. The probe
+  // keys are locked unless the transaction is optimistic and lock-free.
   if let Some((conflict, _)) = unique_conflict(
     spec.store,
     txn,
-    probe_li,
-    Some(old_handle),
-    (&probe_row, probe_projection),
+    ConflictProbe {
+      probe_li: spec.probe_li,
+      own_handle: Some(old_handle),
+      row: (&probe_row, &full),
+      locked: false,
+    },
     ctx,
   )
   .await?
@@ -69,13 +60,13 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
   {
     return Err(Error::DuplicateKey);
   }
-  let new_handle = handle_of_row(spec.store, new_row, spec.handle_slot, spec.handle_col)?;
+  let new_handle = handle_of_row(spec.store, spec.projection, new_row, spec.pk_col_li)?;
   if &new_handle == old_handle {
     return ctx
       .race(
         spec
           .store
-          .update_with_old(txn, old_handle, &value_li, fresh_raw.as_deref()),
+          .update_with_old(txn, old_handle, &value_li, Some(&fresh.raw)),
       )
       .await?
       .map_err(Error::Store);
@@ -87,10 +78,8 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
       .await?
       .map_err(Error::Store)?;
   }
-  if ctx
-    .race(spec.store.get(txn, &new_handle, &full))
+  if fresh_row(spec.store, txn, &new_handle, &full, ctx)
     .await?
-    .map_err(Error::Store)?
     .is_some()
   {
     return Err(Error::DuplicateKey);
@@ -99,7 +88,7 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
     .race(
       spec
         .store
-        .delete_with_old(txn, old_handle, fresh_raw.as_deref()),
+        .delete_with_old(txn, old_handle, Some(&fresh.raw)),
     )
     .await?
     .map_err(Error::Store)?;
@@ -120,8 +109,6 @@ pub struct UpdateCfg {
   pub projection: Vec<ColId>,
   /// Primary-key columns in key order (composite keys included).
   pub pk_col_li: Vec<ColId>,
-  /// Single handle column; the first primary-key column.
-  pub handle_col: ColId,
   /// `RETURNING` output types.
   pub out_ty: Vec<SqlType>,
   /// Predicate re-evaluated against the freshly locked row (EPQ).
@@ -130,11 +117,10 @@ pub struct UpdateCfg {
 
 impl UpdateCfg {
   /// Builds a configuration over the full table projection.
-  pub fn full(store: &TableStore, handle_col: ColId, out_ty: Vec<SqlType>) -> Self {
+  pub fn full(store: &TableStore, out_ty: Vec<SqlType>) -> Self {
     Self {
       projection: store.full_projection(),
-      pk_col_li: vec![handle_col],
-      handle_col,
+      pk_col_li: declared_pk_col_li(store),
       out_ty,
       where_pred: None,
     }
@@ -210,54 +196,63 @@ impl UpdateExec {
     }
     self.done = true;
     ensure_writable(&self.store)?;
-    let handle_slot = handle_slot(&self.cfg.projection, self.cfg.handle_col)?;
+    let full = self.store.full_projection();
     // Snapshot the source rows before mutating so `UPDATE t SET pk = pk + 1`
     // cannot revisit rows it already rewrote.
     let input_row_li = collect_all_async(&mut self.input, ctx).await?;
     let mut out = Vec::new();
     for old_row in input_row_li {
       ctx.checkpoint().await?;
-      let mut new_row = old_row.clone();
+      let old_handle = handle_of_row(
+        &self.store,
+        &self.cfg.projection,
+        &old_row,
+        &self.cfg.pk_col_li,
+      )?;
+      if !self.touched.insert(old_handle.encode_handle()) {
+        return Err(Error::MultipleUpdateMatch);
+      }
+      // Lock first, then rebuild every clause over the latest committed row.
+      // A concurrent writer that committed after the scan is therefore either
+      // excluded by `WHERE` or updated from its new value, never overwritten
+      // from a stale snapshot.
+      let fresh = {
+        let mut txn = ctx.race(self.txn.lock()).await?;
+        fresh_row(&self.store, &mut txn, &old_handle, &full, ctx).await?
+      };
+      let Some(fresh) = fresh else {
+        continue;
+      };
+      let old_proj = project_row(&fresh.value_li, &self.cfg.projection);
+      if let Some(where_pred) = &self.cfg.where_pred
+        && !where_pred.matches_in(&old_proj, ctx)?
+      {
+        continue;
+      }
+      let mut new_row = old_proj.clone();
       for (slot, expr) in &self.set_li {
-        let value = expr.eval_in(&old_row, ctx)?;
+        let value = expr.eval_in(&old_proj, ctx)?;
         if let Some(dst) = new_row.get_mut(*slot) {
           *dst = value;
         }
       }
-      let old_handle = handle_of_row(&self.store, &old_row, handle_slot, self.cfg.handle_col)?;
-      if !self.touched.insert(old_handle.encode_handle()) {
-        return Err(Error::MultipleUpdateMatch);
-      }
-      {
-        let full = self.store.full_projection();
-        let check_row = if self.cfg.projection == full {
-          new_row.clone()
-        } else {
-          let mut merged = {
-            let mut txn = ctx.race(self.txn.lock()).await?;
-            ctx
-              .race(self.store.get(&mut txn, &old_handle, &full))
-              .await?
-              .map_err(Error::Store)?
-              .map(|value_li| project_row(&value_li, &full))
-              .unwrap_or_else(|| vec![OwnedDatum::Null; full.len()])
-          };
-          for (slot, col) in self.cfg.projection.iter().enumerate() {
-            if let Some(position) = full.iter().position(|item| item == col)
-              && let Some(value) = new_row.get(slot).cloned()
-              && let Some(dst) = merged.get_mut(position)
-            {
-              *dst = value;
-            }
-          }
-          merged
-        };
-        validate_not_null(&self.store, &check_row)?;
-        if let Some(check) = &self.check
-          && !check.matches_in(&check_row, ctx)?
+      let mut check_row: Vec<OwnedDatum> = fresh
+        .value_li
+        .iter()
+        .map(|(_, value)| value.clone())
+        .collect();
+      for (col, value) in self.cfg.projection.iter().zip(&new_row) {
+        if let Some(position) = full.iter().position(|item| item == col)
+          && let Some(dst) = check_row.get_mut(position)
         {
-          return Err(Error::PolicyViolation);
+          *dst = value.clone();
         }
+      }
+      validate_not_null(&self.store, &full, &check_row)?;
+      if let Some(check) = &self.check
+        && !check.matches_in(&check_row, ctx)?
+      {
+        return Err(Error::PolicyViolation);
       }
       let updated = {
         let mut txn = ctx.race(self.txn.lock()).await?;
@@ -265,13 +260,13 @@ impl UpdateExec {
           &ReplaceSpec {
             store: &self.store,
             projection: &self.cfg.projection,
-            handle_slot,
-            handle_col: self.cfg.handle_col,
+            pk_col_li: &self.cfg.pk_col_li,
+            probe_li: &self.probe_li,
           },
-          &self.probe_li,
           &mut txn,
           &old_handle,
           &new_row,
+          &fresh,
           ctx,
         )
         .await?
@@ -282,7 +277,7 @@ impl UpdateExec {
       push_returning_row(
         &mut out,
         self.returning.as_deref(),
-        &old_row,
+        &old_proj,
         &new_row,
         BareSide::New,
         ctx,
@@ -315,8 +310,6 @@ pub struct DeleteCfg {
   pub projection: Vec<ColId>,
   /// Primary-key columns in key order (composite keys included).
   pub pk_col_li: Vec<ColId>,
-  /// Single handle column; the first primary-key column.
-  pub handle_col: ColId,
   /// `RETURNING` output types.
   pub out_ty: Vec<SqlType>,
   /// Predicate re-evaluated against the freshly locked row (EPQ).
@@ -325,11 +318,10 @@ pub struct DeleteCfg {
 
 impl DeleteCfg {
   /// Builds a configuration over the full table projection.
-  pub fn full(store: &TableStore, handle_col: ColId, out_ty: Vec<SqlType>) -> Self {
+  pub fn full(store: &TableStore, out_ty: Vec<SqlType>) -> Self {
     Self {
       projection: store.full_projection(),
-      pk_col_li: vec![handle_col],
-      handle_col,
+      pk_col_li: declared_pk_col_li(store),
       out_ty,
       where_pred: None,
     }
@@ -381,44 +373,49 @@ impl DeleteExec {
     }
     self.done = true;
     ensure_writable(&self.store)?;
-    let handle_slot = handle_slot(&self.cfg.projection, self.cfg.handle_col)?;
+    let full = self.store.full_projection();
     let row_li = collect_all_async(&mut self.input, ctx).await?;
     let mut out = Vec::new();
     for old_row in row_li {
       ctx.checkpoint().await?;
-      let handle = handle_of_row(&self.store, &old_row, handle_slot, self.cfg.handle_col)?;
+      let handle = handle_of_row(
+        &self.store,
+        &self.cfg.projection,
+        &old_row,
+        &self.cfg.pk_col_li,
+      )?;
+      let fresh = {
+        let mut txn = ctx.race(self.txn.lock()).await?;
+        fresh_row(&self.store, &mut txn, &handle, &full, ctx).await?
+      };
+      let Some(fresh) = fresh else {
+        continue;
+      };
+      let old_proj = project_row(&fresh.value_li, &self.cfg.projection);
+      if let Some(where_pred) = &self.cfg.where_pred
+        && !where_pred.matches_in(&old_proj, ctx)?
+      {
+        continue;
+      }
       let deleted = {
         let mut txn = ctx.race(self.txn.lock()).await?;
-        let fresh_raw = if txn.can_pipeline() {
-          None
-        } else {
-          let key = self.store.row_key(&handle);
-          ctx
-            .race(txn.get_for_update(&key, LockStrength::Update, LockWait::Block))
-            .await?
-            .map_err(Error::Store)?
-        };
-        if !txn.can_pipeline() && fresh_raw.is_none() {
-          false
-        } else {
-          ctx
-            .race(
-              self
-                .store
-                .delete_with_old(&mut txn, &handle, fresh_raw.as_deref()),
-            )
-            .await?
-            .map_err(Error::Store)?
-        }
+        ctx
+          .race(
+            self
+              .store
+              .delete_with_old(&mut txn, &handle, Some(&fresh.raw)),
+          )
+          .await?
+          .map_err(Error::Store)?
       };
       if !deleted {
         continue;
       }
-      let new_row = vec![OwnedDatum::Null; old_row.len()];
+      let new_row = vec![OwnedDatum::Null; old_proj.len()];
       push_returning_row(
         &mut out,
         self.returning.as_deref(),
-        &old_row,
+        &old_proj,
         &new_row,
         BareSide::Old,
         ctx,
@@ -461,8 +458,14 @@ pub enum MergeActionSpec {
   Delete,
 }
 
-/// Selected `MERGE` action, per-branch `USING` filter, and `WITH CHECK` predicate.
-type PickedAction = (MergeActionSpec, Option<Predicate>, Option<Predicate>);
+/// Selected `MERGE` action, per-branch `USING` filter, `WITH CHECK` predicate
+/// and the clause condition that selected it.
+type PickedAction = (
+  MergeActionSpec,
+  Option<Predicate>,
+  Option<Predicate>,
+  Option<Predicate>,
+);
 
 /// One bound `MERGE` `WHEN` clause.
 #[derive(Clone, Debug)]
@@ -486,8 +489,6 @@ pub struct MergeCfg {
   pub target_projection: Vec<ColId>,
   /// Target primary-key columns in key order (composite keys included).
   pub pk_col_li: Vec<ColId>,
-  /// Single handle column; the first primary-key column.
-  pub target_handle_col: ColId,
   /// `RETURNING` output types.
   pub out_ty: Vec<SqlType>,
   /// Predicate re-evaluated against the freshly locked row (EPQ).
@@ -496,11 +497,10 @@ pub struct MergeCfg {
 
 impl MergeCfg {
   /// Builds a configuration over the full target projection.
-  pub fn full(store: &TableStore, handle_col: ColId, out_ty: Vec<SqlType>) -> Self {
+  pub fn full(store: &TableStore, out_ty: Vec<SqlType>) -> Self {
     Self {
       target_projection: store.full_projection(),
-      pk_col_li: vec![handle_col],
-      target_handle_col: handle_col,
+      pk_col_li: declared_pk_col_li(store),
       out_ty,
       where_pred: None,
     }
@@ -514,6 +514,7 @@ struct MergeRow<'a> {
   combined: &'a [OwnedDatum],
   using_filter: Option<&'a Predicate>,
   check: Option<&'a Predicate>,
+  condition: Option<&'a Predicate>,
 }
 
 /// PG 19 `MERGE` executor.

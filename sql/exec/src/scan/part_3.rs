@@ -371,5 +371,9 @@ pub struct TableScanExec {
   emitted: usize,
   pending: VecDeque<DataRow>,
   page_cursor: Option<Vec<u8>>,
+  /// Effective projection of every partition child, keyed by logical table id.
+  proj_cache: HashMap<TableId, Rc<[ColId]>>,
+  /// Monotonic physical row counter backing `ctid`.
+  row_seq: u64,
   done: bool,
 }

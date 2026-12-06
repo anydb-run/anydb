@@ -397,12 +397,6 @@ fn select_response_keeps_undecodable_blob_payloads() -> TestResult {
       OwnedDatum::Bytea(vec![1, 2, 3].into()),
     ),
     (
-      SqlType::Jsonb,
-      SqlType::Jsonb,
-      b"not json".to_vec(),
-      OwnedDatum::Null,
-    ),
-    (
       SqlType::Json,
       SqlType::Json,
       vec![0xff, 0xfe],
@@ -443,6 +437,54 @@ fn select_response_keeps_undecodable_blob_payloads() -> TestResult {
     &ty_li,
   )?;
   assert_eq!(row_li, vec![expect_li]);
+
+  // An invalid JSONB payload is a storage/protocol fault, not SQL `NULL`: it
+  // must surface instead of silently erasing the value.
+  let response = blob_response(&[b"not json".to_vec()]);
+  let error = decode_response(
+    &response.encode_to_vec(),
+    &[anydb_kv::field_type(SqlType::Jsonb)],
+    &[SqlType::Jsonb],
+  )
+  .expect_err("invalid JSONB must be reported");
+  assert!(matches!(error, Error::Invalid(_)));
+  Ok(())
+}
+
+fn int_response(value: i64) -> tipb::SelectResponse {
+  let mut row = Vec::new();
+  anydb_tuple::encode_value(&KeyDatum::Int(value), &mut row).expect("integer cell is encodable");
+  tipb::SelectResponse {
+    encode_type: tipb::EncodeType::TypeDefault as i32,
+    chunk_li: vec![tipb::Chunk {
+      row_data: row,
+      row_meta_li: Vec::new(),
+    }],
+    ..Default::default()
+  }
+}
+
+#[test]
+fn coprocessor_integers_never_truncate_silently() -> TestResult {
+  let response = int_response(i64::from(i32::MAX));
+  let out_ty = [SqlType::Int2];
+  let error = decode_response(
+    &response.encode_to_vec(),
+    &[anydb_kv::field_type(SqlType::Int2)],
+    &out_ty,
+  )
+  .expect_err("an int8 cell cannot narrow to int2");
+  assert!(matches!(error, Error::Invalid(_)));
+
+  let response = int_response(-1);
+  let out_ty = [SqlType::Uint8];
+  let error = decode_response(
+    &response.encode_to_vec(),
+    &[anydb_kv::field_type(SqlType::Uint8)],
+    &out_ty,
+  )
+  .expect_err("a negative cell cannot become unsigned");
+  assert!(matches!(error, Error::Invalid(_)));
   Ok(())
 }
 
@@ -595,6 +637,49 @@ fn tikv_dag_decodes_uint_cell_to_scalar_type() -> TestResult {
         OwnedDatum::Text("7".into()),
         OwnedDatum::Text("8".into()),
       ]]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn table_scan_ctid_never_restarts_at_a_page_boundary() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let row_cnt = DEFAULT_CHUNK_ROW_CNT + 76;
+    for id in 1..=row_cnt as i64 {
+      store.insert(
+        &mut txn,
+        &Handle::Int(id),
+        &[
+          (ColId::new(1), OwnedDatum::Int8(id)),
+          (ColId::new(2), OwnedDatum::Text("x".into())),
+        ],
+      )?;
+    }
+    let txn = Rc::new(Mutex::new(txn));
+    let exec = TableScanExec::new(
+      TableStore::new(table_meta(), ColId::new(1))?,
+      txn,
+      vec![ColId::new(1)],
+      vec![SqlType::Int8, SqlType::Text],
+    )
+    .with_sys_col_li(vec![anydb_plan::SystemColumn::Ctid]);
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Table(exec)));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li.len(), row_cnt);
+    assert_eq!(row_li[DEFAULT_CHUNK_ROW_CNT - 1][1], OwnedDatum::Text("(0,1024)".into()));
+    assert_eq!(
+      row_li[DEFAULT_CHUNK_ROW_CNT][1],
+      OwnedDatum::Text("(0,1025)".into())
+    );
+    assert_eq!(
+      row_li[row_cnt - 1][1],
+      OwnedDatum::Text(format!("(0,{row_cnt})").into())
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

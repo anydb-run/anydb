@@ -21,7 +21,7 @@ use crate::{
   expr::{Predicate, ScalarExpr, as_bool},
   operator::{ExecutorMeta, PhysExec, collect_all_async},
   runtime_filter::canonical_encode,
-  scan::pk_handle_of_value,
+  scan::{encode_pk_handle_for_col_li, pk_col_li},
 };
 
 include!("dml/part_1.rs");

@@ -9,7 +9,6 @@
 //! a second one.
 
 use std::{
-  borrow::Cow,
   collections::VecDeque,
   mem::{replace, size_of},
   rc::Rc,
@@ -18,7 +17,7 @@ use std::{
 
 use anydb_base::{
   ColId, Datum, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum, SqlDecimal, SqlType,
-  TimeoutBudget, strinc,
+  TableId, TimeoutBudget, strinc,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
 use anydb_index::{
@@ -28,12 +27,12 @@ use anydb_kv::{
   CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue, DagPlan, KeyspaceCodec, KvBackend,
   LocalRegionCache, ReadMode, decode_select, field_type,
 };
-use anydb_kv_proto::tipb::FieldType;
-use anydb_plan::SystemColumn;
+use anydb_kv_proto::tipb::{ColumnInfo, FieldType};
+use anydb_plan::{SystemColumn, opt::SCOPE_COL_ID};
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use anydb_store::{SqlTxn, TableStore};
 use hio::sync::Mutex;
-use ihash::HashSet;
+use ihash::{HashMap, HashSet};
 use jiff::Timestamp;
 
 use crate::{
@@ -41,13 +40,17 @@ use crate::{
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,
-  expr::{Predicate, datum_text},
+  expr::Predicate,
   operator::{ExecutorMeta, PullFut},
 };
 
 include!("scan/part_1.rs");
 
 include!("scan/part_2.rs");
+
+include!("scan/pk.rs");
+
+include!("scan/lookup.rs");
 
 include!("scan/part_3.rs");
 
