@@ -410,7 +410,7 @@ fn find_before_reports_a_cache_hole_instead_of_skipping_it() {
 }
 
 #[test]
-fn descending_walk_visits_both_halves_after_a_split() -> TestResult {
+fn descending_walk_visits_split_half_in_descending_order() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
