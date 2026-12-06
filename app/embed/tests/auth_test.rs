@@ -6,7 +6,7 @@ use anydb::{AnyDbConfig, EmbedAuthLookup, EngineCtx, auth::auth_lookup};
 use anydb_base::{
   EngineKind, Error as BaseError, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, LoginRoute};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_pg_proto::AuthLookup;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -56,7 +56,6 @@ fn login_routes_select_the_expected_tenant() -> TestResult {
 
     let compound = lookup(&auth, &login_req("alice@acme", "acme_db", None, None)).await?;
     assert_eq!(compound.identity.role_name.as_str(), "alice");
-    assert_eq!(compound.identity.effective_conn_limit, None);
 
     let sni = lookup(
       &auth,
@@ -65,7 +64,7 @@ fn login_routes_select_the_expected_tenant() -> TestResult {
     .await?;
     assert_eq!(sni.identity.tenant_name.as_str(), "acme");
     let resolved = login_req("alice", "acme_db", None, Some("acme.example.com")).resolve();
-    assert_eq!(resolved.route, LoginRoute::Sni);
+    assert_eq!(resolved.tenant_name, Some("acme"));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

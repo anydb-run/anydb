@@ -90,7 +90,9 @@ pub(super) async fn run_raw<H: ProtocolServerSpi, K: CoreHook<H>>(
   handshake: Rc<Semaphore>,
 ) -> SessionEnd<H::Idle> {
   let permit = handshake.acquire(1).await;
-  let negotiated = ctx.handler.handshake(raw).await;
+  // The shutdown token reaches the protocol so a slow unauthenticated peer
+  // cannot keep negotiating after the core began draining.
+  let negotiated = ctx.handler.handshake(raw, token.clone()).await;
   drop(permit);
   match negotiated {
     Ok(HandshakeOutcome::Conn(mut conn)) => {

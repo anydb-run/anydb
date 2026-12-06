@@ -13,7 +13,9 @@ use anydb_engine_spi::{
   DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome,
   ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
-use anydb_net::{CancelHub, CancelReq, CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
+use anydb_net::{
+  CancelHub, CancelReq, CoreCfg, CoreHook, CoreServer, ListenerCfg, NetListener, Shutdown,
+};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
@@ -37,6 +39,8 @@ fn init() {
 struct MockIdle {
   /// Number of requests served by the owning connection.
   served: u32,
+  /// Relative idle-session timeout carried by the parked session.
+  idle_timeout_ms: u64,
 }
 
 impl IdleSessionSpi for MockIdle {
@@ -45,7 +49,7 @@ impl IdleSessionSpi for MockIdle {
   }
 
   fn idle_timeout_ms(&self) -> u64 {
-    0
+    self.idle_timeout_ms
   }
 
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
@@ -71,13 +75,19 @@ struct MockHandler {
   resume_cnt: Rc<Cell<usize>>,
   /// Number of [`ProtocolServerSpi::handle_cancel`] calls.
   cancel_cnt: Rc<Cell<u32>>,
+  /// Relative idle-session timeout carried into the parked session.
+  idle_timeout_ms: u64,
 }
 
 impl ProtocolServerSpi for MockHandler {
   type Conn = MockConn;
   type Idle = MockIdle;
 
-  async fn handshake(&self, raw: RawConn) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
+  async fn handshake(
+    &self,
+    raw: RawConn,
+    _abort: AbortToken,
+  ) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
     match raw {
       RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(MockConn {
         io,
@@ -120,7 +130,10 @@ impl ProtocolServerSpi for MockHandler {
       io: conn.io,
       tls: IdleTls::Plain,
       abort,
-      session: MockIdle { served: 1 },
+      session: MockIdle {
+        served: 1,
+        idle_timeout_ms: self.idle_timeout_ms,
+      },
       deep_delay_ms: 0,
     }))
   }
@@ -180,6 +193,7 @@ fn mock_server(stop: &Shutdown, idle_park_delay: Duration) -> io::Result<MockSer
   let handler = MockHandler {
     resume_cnt: Rc::clone(&resume_cnt),
     cancel_cnt: Rc::clone(&cancel_cnt),
+    idle_timeout_ms: 0,
   };
   let cfg = CoreCfg {
     idle_park_delay,
@@ -195,6 +209,55 @@ fn mock_server(stop: &Shutdown, idle_park_delay: Duration) -> io::Result<MockSer
     resume_cnt,
     cancel_cnt,
   })
+}
+
+/// Hook counting idle-timeout diagnostics delivered by the driver.
+struct TimeoutHook {
+  /// Number of [`CoreHook::idle_timeout`] calls.
+  timeout_cnt: Rc<Cell<usize>>,
+}
+
+impl CoreHook<MockHandler> for TimeoutHook {
+  async fn idle_timeout(&self, _conn: ResumedConn<MockIdle>) {
+    self.timeout_cnt.set(self.timeout_cnt.get() + 1);
+  }
+}
+
+/// Handler whose handshake stays pending until the driver aborts it.
+struct SlowHandler {
+  /// Number of handshakes entered.
+  started: Rc<Cell<usize>>,
+  /// Number of handshakes that observed the shutdown token.
+  cancelled: Rc<Cell<usize>>,
+}
+
+impl ProtocolServerSpi for SlowHandler {
+  type Conn = MockConn;
+  type Idle = MockIdle;
+
+  async fn handshake(
+    &self,
+    _raw: RawConn,
+    abort: AbortToken,
+  ) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
+    self.started.set(self.started.get() + 1);
+    abort.aborted().await;
+    self.cancelled.set(self.cancelled.get() + 1);
+    Err(BaseError::Protocol("handshake cancelled"))
+  }
+
+  async fn run_active(
+    &self,
+    _conn: Self::Conn,
+    _abort: AbortToken,
+    _idle_park_delay: Duration,
+  ) -> RunOutcome<Self::Idle> {
+    RunOutcome::Closed
+  }
+
+  async fn resume(&self, _idle: ResumedConn<Self::Idle>) -> Result<Self::Conn, BaseError> {
+    Err(BaseError::Protocol("not implemented"))
+  }
 }
 
 /// Connects one client, sends the four-byte request and checks the echo.
@@ -266,6 +329,62 @@ async fn core_server_parks_inlines_and_resumes() -> io::Result<()> {
 }
 
 #[hio::test]
+async fn idle_deadline_closes_without_resume() -> io::Result<()> {
+  let stop = Shutdown::new();
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+  let resume_cnt = Rc::new(Cell::new(0_usize));
+  let timeout_cnt = Rc::new(Cell::new(0_usize));
+  let handler = MockHandler {
+    resume_cnt: Rc::clone(&resume_cnt),
+    cancel_cnt: Rc::new(Cell::new(0_u32)),
+    idle_timeout_ms: 50,
+  };
+  let hook = TimeoutHook {
+    timeout_cnt: Rc::clone(&timeout_cnt),
+  };
+  let cfg = CoreCfg {
+    idle_park_delay: Duration::ZERO,
+    idle_sweep: Duration::from_millis(10),
+    deep_idle: Duration::from_secs(30),
+    idle_batch: 16,
+    shutdown_grace: Duration::ZERO,
+  };
+  let mut server =
+    CoreServer::with_hook(listener, handler, hook, cfg, stop.clone()).map_err(io::Error::other)?;
+  let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut io = echo(addr).await?;
+    // The parked deadline elapses: the driver reports the protocol timeout and
+    // closes the socket instead of reopening the executor session.
+    let buf = vec![0_u8; 1];
+    let (res, _) = timeout(Duration::from_secs(2), io.read(buf))
+      .await
+      .map_err(|_| io::Error::other("the expired parked connection stayed open"))?;
+    assert!(
+      matches!(res, Ok(0) | Err(_)),
+      "the idle-expired connection must be closed"
+    );
+    assert_eq!(timeout_cnt.get(), 1, "the hook must observe one timeout");
+    assert_eq!(resume_cnt.get(), 0, "an expired connection must not resume");
+    client_stop.trigger();
+    Ok(())
+  };
+  timeout(Duration::from_secs(5), async {
+    hio::try_join(server_task, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
 async fn concurrent_connection_skips_hot_grace() -> io::Result<()> {
   let stop = Shutdown::new();
   let MockServer {
@@ -323,6 +442,56 @@ async fn shutdown_interrupts_hot_grace() -> io::Result<()> {
   assert!(
     matches!(res, Ok(0) | Err(_)),
     "the interrupted connection must be closed"
+  );
+  Ok(())
+}
+
+#[hio::test]
+async fn shutdown_cancels_a_pending_handshake() -> io::Result<()> {
+  let stop = Shutdown::new();
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+  let started = Rc::new(Cell::new(0_usize));
+  let cancelled = Rc::new(Cell::new(0_usize));
+  let handler = SlowHandler {
+    started: Rc::clone(&started),
+    cancelled: Rc::clone(&cancelled),
+  };
+  let cfg = CoreCfg {
+    idle_park_delay: Duration::ZERO,
+    idle_sweep: Duration::from_millis(20),
+    deep_idle: Duration::from_secs(30),
+    idle_batch: 16,
+    shutdown_grace: Duration::ZERO,
+  };
+  let mut server =
+    CoreServer::new(listener, handler, cfg, stop.clone()).map_err(io::Error::other)?;
+  let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
+
+  // The client connects but never sends a startup packet, so its handshake
+  // stays pending until shutdown aborts the token.
+  let _client = TcpStream::connect(current_net_core(), addr).await?;
+  let mut try_cnt = 0;
+  while started.get() == 0 && try_cnt < 200 {
+    sleep(Duration::from_millis(5)).await;
+    try_cnt += 1;
+  }
+  assert_eq!(started.get(), 1, "the handshake must start");
+
+  stop.trigger();
+  timeout(FAST_LIMIT, server_task)
+    .await
+    .map_err(|_| io::Error::other("shutdown did not abort the pending handshake"))?
+    .map_err(io::Error::other)??;
+  assert_eq!(
+    cancelled.get(),
+    1,
+    "the pending handshake must observe the shutdown token"
   );
   Ok(())
 }

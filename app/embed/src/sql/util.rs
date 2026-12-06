@@ -305,7 +305,7 @@ pub(crate) fn split_sql_stmt_li(sql: &str) -> Vec<&str> {
 
 /// Current wall-clock timestamp in milliseconds since the Unix epoch.
 pub(crate) fn unix_now_ms() -> u64 {
-  u64::try_from(anydb_base::now_us().max(0)).unwrap_or(0) / 1_000
+  anydb_base::now_ms()
 }
 
 /// Parses a PostgreSQL duration literal such as `'500ms'`, `'5s'`, `'2min'`, or plain milliseconds.

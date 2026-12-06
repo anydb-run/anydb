@@ -56,8 +56,6 @@ impl<const TAG: u8> EngineAuthSpi for ModuleAuth<TAG> {
       TenantId::new(0),
       DatabaseId::new(0),
       RoleId::new(0),
-      1,
-      0,
     ))
   }
 
@@ -154,7 +152,11 @@ impl<const TAG: u8> ProtocolServerSpi for ModuleServer<TAG> {
   type Conn = ();
   type Idle = ModuleIdle;
 
-  async fn handshake(&self, _raw: RawConn) -> Result<HandshakeOutcome<Self::Conn>, Error> {
+  async fn handshake(
+    &self,
+    _raw: RawConn,
+    _abort: AbortToken,
+  ) -> Result<HandshakeOutcome<Self::Conn>, Error> {
     Err(Error::Protocol("engine protocol server is not wired yet"))
   }
 

@@ -53,18 +53,6 @@ pub enum CdcOrigin {
 }
 
 impl CdcOrigin {
-  /// Validates a replica source tag in `1..=15`.
-  ///
-  /// # Errors
-  ///
-  /// Forwards the [`ReplicaTag::new`] validation failure.
-  pub fn replica(tag: u8) -> Result<Self, Error> {
-    match ReplicaTag::new(tag) {
-      Ok(tag) => Ok(Self::Replica(tag)),
-      Err(err) => Err(err),
-    }
-  }
-
   /// Decodes a raw TiKV `txn_source` using the TiKV 9 low-byte mask.
   ///
   /// TiKV reserves the high bits for flags such as `LOSSY_DDL_REORG_SOURCE`,

@@ -14,20 +14,22 @@
 //! lifecycle events and to deliver a protocol diagnostic when the driver
 //! closes parked connections during shutdown.
 
+mod drain;
+mod spawn;
 mod task;
 
 use core::{cell::RefCell, future::Future, mem::take, time::Duration};
-use std::{collections::VecDeque, io::ErrorKind, rc::Rc, time::Instant};
+use std::{collections::VecDeque, io::ErrorKind, rc::Rc};
 
 use anydb_engine_spi::{
-  IdleParkReq, IdleSessionSpi, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn,
+  IdleSessionSpi, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn,
 };
 use hio::{
   Either, JoinHandle,
   idle::IdleKey,
   select, spawn_local,
-  sync::{AbortSource, AbortToken, Gate, Notify, Semaphore},
-  time::{sleep, timeout},
+  sync::{AbortSource, Gate, Notify, Semaphore},
+  time::sleep,
 };
 
 pub use self::task::CoreStat;
@@ -38,7 +40,7 @@ use crate::{
 };
 
 /// Upper bound on the shutdown drain, so a stalled session cannot pin the core.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Completion bursts served before the idle readiness future gets priority.
 const IDLE_FAIR_TURN: u32 = 8;
 
@@ -99,6 +101,16 @@ pub trait CoreHook<H: ProtocolServerSpi>: 'static {
 
   /// Delivers the protocol's shutdown diagnostic to one unparked connection.
   fn shutdown_idle(&self, _conn: ResumedConn<H::Idle>) -> impl Future<Output = ()> {
+    async {}
+  }
+
+  /// Delivers the protocol's idle-timeout diagnostic to one unparked
+  /// connection and closes it.
+  ///
+  /// The executor session is never reopened: the driver calls this exactly
+  /// when the parked `idle_session_timeout` deadline elapsed, so the protocol
+  /// only has to report the fatal condition on the already-rehydrated session.
+  fn idle_timeout(&self, _conn: ResumedConn<H::Idle>) -> impl Future<Output = ()> {
     async {}
   }
 
@@ -364,121 +376,6 @@ where
     Ok(())
   }
 
-  /// Spawns one task per accepted transport waiting in the incoming queue.
-  fn spawn_incoming(&mut self) {
-    loop {
-      let raw = self.incoming.borrow_mut().pop_front();
-      let Some(raw) = raw else {
-        break;
-      };
-      let id = self.alloc_id();
-      let token = self.shutdown_abort.token();
-      self.spawn_raw(raw, id, token);
-    }
-  }
-
-  /// Spawns the task that negotiates and runs one accepted transport.
-  fn spawn_raw(&mut self, raw: RawConn, id: u64, token: AbortToken) {
-    let Ok(guard) = self.gate.enter_owned() else {
-      self.done.borrow_mut().push_back(SessionEnd::Closed(id));
-      self.notify.notify_one();
-      return;
-    };
-    let handler = Rc::clone(&self.handler);
-    let hook = Rc::clone(&self.hook);
-    let done = Rc::clone(&self.done);
-    let notify = Rc::clone(&self.notify);
-    let handshake = Rc::clone(&self.handshake);
-    let delay = self.cfg.idle_park_delay;
-    spawn_local(async move {
-      let _guard = guard;
-      let ctx = SessionCtx {
-        handler: handler.as_ref(),
-        hook: hook.as_ref(),
-        idle_park_delay: delay,
-      };
-      let end = run_raw(ctx, raw, id, token, handshake).await;
-      done.borrow_mut().push_back(end);
-      notify.notify_one();
-    });
-  }
-
-  /// Spawns the task that reattaches and runs one unparked session.
-  fn spawn_resume(&mut self, resumed: ResumedConn<H::Idle>) {
-    let id = resumed.id;
-    // Never overwrite an abort that already fired while the connection was
-    // parked; the resumed session must observe its cancellation through
-    // `resume` before the fresh shutdown token takes over.
-    let token = if resumed.abort.is_aborted() {
-      resumed.abort.clone()
-    } else {
-      self.shutdown_abort.token()
-    };
-    let Ok(guard) = self.gate.enter_owned() else {
-      self.done.borrow_mut().push_back(SessionEnd::Closed(id));
-      self.notify.notify_one();
-      return;
-    };
-    let handler = Rc::clone(&self.handler);
-    let hook = Rc::clone(&self.hook);
-    let done = Rc::clone(&self.done);
-    let notify = Rc::clone(&self.notify);
-    let delay = self.cfg.idle_park_delay;
-    spawn_local(async move {
-      let _guard = guard;
-      let ctx = SessionCtx {
-        handler: handler.as_ref(),
-        hook: hook.as_ref(),
-        idle_park_delay: delay,
-      };
-      let end = match handler.resume(resumed).await {
-        Ok(mut conn) => {
-          ctx.hook.conn_started(id, &mut conn);
-          run_conn(ctx, conn, id, token).await
-        }
-        Err(err) => {
-          log::debug!("anydb_net: idle resume failed: {err:?}");
-          SessionEnd::Closed(id)
-        }
-      };
-      done.borrow_mut().push_back(end);
-      notify.notify_one();
-    });
-  }
-
-  /// Applies every completion published by finished session tasks.
-  async fn reap_done(&mut self) {
-    loop {
-      let end = self.done.borrow_mut().pop_front();
-      match end {
-        Some(SessionEnd::Parked(id, park)) => self.park_session(id, *park).await,
-        Some(SessionEnd::Closed(id)) => self.close_id(id).await,
-        None => break,
-      }
-    }
-  }
-
-  /// Parks one dehydrated transport unless shutdown already began.
-  async fn park_session(&mut self, id: u64, park: IdleParkReq<H::Idle>) {
-    if self.stop.hit() {
-      // A session that reached an idle boundary after shutdown started still
-      // receives the protocol shutdown diagnostic instead of a silent close.
-      let resumed = park_to_resumed(id, park);
-      if timeout(DRAIN_TIMEOUT, self.hook.shutdown_idle(resumed))
-        .await
-        .is_err()
-      {
-        log::debug!("anydb_net: shutdown diagnostic for {id} timed out");
-      }
-      self.close_id(id).await;
-      return;
-    }
-    if let Err(err) = self.idle.park(id, park) {
-      log::debug!("anydb_net: idle park failed: {err:?}");
-      self.close_id(id).await;
-    }
-  }
-
   /// Applies one idle wait result after refreshing the coarse wall clock.
   ///
   /// The clock is refreshed before idle bookkeeping runs, so a wake that
@@ -503,6 +400,9 @@ where
     match wake {
       IdleWake::Sweep => {
         let outcome = self.idle.sweep();
+        for expired in outcome.expired_li {
+          self.spawn_idle_timeout(expired);
+        }
         for resumed in outcome.resumed_li {
           self.spawn_resume(resumed);
         }
@@ -713,65 +613,6 @@ where
     let id = self.next_id;
     self.next_id = self.next_id.wrapping_add(1).max(1);
     id
-  }
-
-  /// Closes the accept gate, drains idle state and aborts stragglers.
-  async fn shutdown_drain(&mut self, listener_slot: Rc<RefCell<Option<NetListener>>>) {
-    self.hook.shutdown_started();
-    // Closing the gate first stops new sessions from entering while parked
-    // connections still receive their shutdown diagnostic.
-    drop(self.gate.close());
-    if let Some(task) = self.accept_task.take() {
-      let _ = task.await;
-    }
-    if let Some(task) = self.cancel_task.take() {
-      let _ = task.await;
-    }
-    // The accept task returns the listener on exit, so the port is released
-    // before the core reports shutdown and a restart cannot hit EADDRINUSE.
-    let listener = listener_slot.borrow_mut().take();
-    if let Some(listener) = listener {
-      let _ = listener.close().await;
-    }
-    let outcome = self.idle.drain_all();
-    let deadline = Instant::now() + DRAIN_TIMEOUT;
-    // A timed-out diagnostic must not abandon the remaining unparked
-    // connections: every id still reaches `close_id`, which releases the
-    // protocol lease and its mapping.
-    for resumed in outcome.resumed_li {
-      let id = resumed.id;
-      let remaining = deadline.saturating_duration_since(Instant::now());
-      if timeout(remaining, self.hook.shutdown_idle(resumed))
-        .await
-        .is_err()
-      {
-        log::debug!("anydb_net: shutdown diagnostic timed out for {id}");
-      }
-      self.close_id(id).await;
-    }
-    for id in outcome.lost_id_li {
-      self.close_id(id).await;
-    }
-    if let Some(err) = outcome.first_err {
-      log::debug!("anydb_net: shutdown drain failed: {err:?}");
-    }
-    if timeout(self.cfg.shutdown_grace, self.gate.close())
-      .await
-      .is_err()
-    {
-      self.hook.shutdown_abort();
-      self.shutdown_abort.abort();
-      if timeout(DRAIN_TIMEOUT, self.gate.close()).await.is_err() {
-        log::debug!("anydb_net: shutdown drain exceeded {DRAIN_TIMEOUT:?}");
-      }
-    }
-    // Session tasks that finished during the drain published their completion;
-    // reaping releases the protocol slots instead of leaking them with the
-    // dropped queue.
-    self.reap_done().await;
-    self.done.borrow_mut().clear();
-    self.incoming.borrow_mut().clear();
-    self.publish_stat();
   }
 }
 

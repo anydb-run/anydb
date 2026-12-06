@@ -8,22 +8,6 @@ use anydb_base::{
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 
-/// Source of the tenant identifier selected for an authentication attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LoginRoute {
-  /// Derived from the leftmost label of TLS SNI `<tenant>.domain`.
-  Sni,
-  /// Derived from an explicit startup hint (`options -c tenant=...` or connect attribute).
-  TenantHint,
-  /// Derived from the `<role>@<tenant>` username compound syntax.
-  Compound,
-  /// Derived from deployment default tenant configuration.
-  Default,
-  /// No tenant could be resolved.
-  #[default]
-  Unresolved,
-}
-
 /// Login parameters extracted before engine-specific authentication runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineLoginReq<'a> {
@@ -43,15 +27,13 @@ pub struct EngineLoginReq<'a> {
   pub default_tenant: Option<&'a str>,
 }
 
-/// Bare user name paired with the resolved tenant name and precedence source.
+/// Bare user name paired with the tenant name resolved for one login attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedLogin<'a> {
   /// Username stripped of any `@<tenant>` suffix.
   pub role_name: &'a str,
   /// Resolved tenant name, if any.
   pub tenant_name: Option<&'a str>,
-  /// Route that won precedence.
-  pub route: LoginRoute,
 }
 
 impl<'a> EngineLoginReq<'a> {
@@ -61,8 +43,7 @@ impl<'a> EngineLoginReq<'a> {
   /// embedded ports and empty labels are rejected so a malformed SNI name can
   /// never route to a bogus tenant.
   #[inline]
-  #[must_use]
-  pub fn sni_tenant(&self) -> Option<&'a str> {
+  fn sni_tenant(&self) -> Option<&'a str> {
     if !self.is_tls {
       return None;
     }
@@ -97,21 +78,18 @@ impl<'a> EngineLoginReq<'a> {
   pub fn resolve(&self) -> ResolvedLogin<'a> {
     let compound = self.compound();
     let role_name = compound.map_or(self.role_name, |(role, _)| role);
-    let (tenant_name, route) = if let Some(tenant) = self.sni_tenant() {
-      (Some(tenant), LoginRoute::Sni)
+    let tenant_name = if let Some(tenant) = self.sni_tenant() {
+      Some(tenant)
     } else if let Some(tenant) = nonempty(self.tenant_hint) {
-      (Some(tenant), LoginRoute::TenantHint)
+      Some(tenant)
     } else if let Some((_, tenant)) = compound {
-      (Some(tenant), LoginRoute::Compound)
-    } else if let Some(tenant) = nonempty(self.default_tenant) {
-      (Some(tenant), LoginRoute::Default)
+      Some(tenant)
     } else {
-      (None, LoginRoute::Unresolved)
+      nonempty(self.default_tenant)
     };
     ResolvedLogin {
       role_name,
       tenant_name,
-      route,
     }
   }
 }
@@ -152,10 +130,6 @@ pub struct SessionIdentity {
   pub db_ceiling: TimeoutCeiling,
   /// Role timeout ceiling.
   pub role_ceiling: TimeoutCeiling,
-  /// Effective connection limit resolved across tenant, database and role.
-  ///
-  /// `None` is unlimited and `Some(0)` forbids every connection.
-  pub effective_conn_limit: Option<u32>,
 }
 
 /// Linear connection-slot token issued by [`EngineAuthSpi::acquire_conn_lease`].
@@ -168,8 +142,6 @@ pub struct ConnLease {
   tenant_id: TenantId,
   db_id: DatabaseId,
   role_id: RoleId,
-  lease_id: u64,
-  expires_at_ms: u64,
 }
 
 impl ConnLease {
@@ -180,16 +152,12 @@ impl ConnLease {
     tenant_id: TenantId,
     db_id: DatabaseId,
     role_id: RoleId,
-    lease_id: u64,
-    expires_at_ms: u64,
   ) -> Self {
     Self {
       engine,
       tenant_id,
       db_id,
       role_id,
-      lease_id,
-      expires_at_ms,
     }
   }
 
@@ -219,13 +187,6 @@ impl ConnLease {
   #[must_use]
   pub const fn role_id(&self) -> RoleId {
     self.role_id
-  }
-
-  /// Unique lease identifier used by the durable `SYS_CONN_LEASE` row.
-  #[inline]
-  #[must_use]
-  pub const fn lease_id(&self) -> u64 {
-    self.lease_id
   }
 }
 

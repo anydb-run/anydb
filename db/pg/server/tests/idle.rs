@@ -61,7 +61,6 @@ fn idle_auth() -> SessionIdentity {
     tenant_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
-    effective_conn_limit: None,
   }
 }
 
@@ -267,6 +266,62 @@ async fn parked_hangup_releases_the_connection_slot() {
   hio::join(server_task, client).await;
   assert_eq!(stat.active(), 0, "the hung-up slot was released");
   assert_eq!(stat.idle(), 0, "no connection stayed parked");
+}
+
+#[hio::test]
+async fn parked_idle_deadline_reports_57p05_without_reopen() {
+  let mut config = cfg(true);
+  config.idle_sweep = Duration::from_millis(10);
+  // The `SET` runs inside the hot grace period, so the session parks once the
+  // shortened idle deadline elapses instead of reopening for the setup query.
+  config.idle_park_delay = Duration::from_millis(500);
+  config.deep_idle = Duration::from_secs(30);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let open_cnt = Rc::new(Cell::new(0));
+  let server_cnt = Rc::clone(&open_cnt);
+  let server_task = async move {
+    let open = CountingOpen { cnt: server_cnt };
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client_cnt = Rc::clone(&open_cnt);
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client
+      .query("SET idle_session_timeout = 100")
+      .await
+      .expect("set");
+    assert_eq!(expect_command(&mut client).await, "SET");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(client_cnt.get(), 1, "the executor must run once at login");
+
+    // The parked deadline elapses: the protocol reports the fatal
+    // `idle_session_timeout` diagnostic instead of reopening the executor.
+    let frame = support::frame_timeout(&mut client, Duration::from_secs(2))
+      .await
+      .expect("idle timeout frame");
+    let response = support::error_response(&frame);
+    assert_eq!(response.sqlstate.as_str(), "57P05");
+    assert_eq!(response.severity.as_str(), "FATAL");
+    assert_eq!(
+      client_cnt.get(),
+      1,
+      "an idle-expired connection must not reopen its executor session"
+    );
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
 }
 
 #[hio::test]

@@ -9,8 +9,8 @@ use anydb_base::{
 use anydb_engine_spi::{
   CdcOrigin, ChangeOp, ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq,
   EngineModuleSpi, IdleSessionSpi, IdleTls, IdleTlsMode, InlineOutcome, LogicalBatch,
-  LogicalMutation, LoginRoute, ProtocolServerSpi, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
-  RunOutcome, SessionIdentity, UsageSinkSpi,
+  LogicalMutation, ProtocolServerSpi, ReplSinkSpi, ReplSourceSpi, ReplicaTag, RunOutcome,
+  SessionIdentity, UsageSinkSpi,
 };
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
@@ -44,8 +44,6 @@ impl EngineAuthSpi for MockAuth {
       *lookup,
       DatabaseId::new(0),
       RoleId::new(1),
-      7,
-      60_000,
     ))
   }
 
@@ -152,6 +150,7 @@ impl ProtocolServerSpi for MockServer {
   async fn handshake(
     &self,
     _raw: anydb_engine_spi::RawConn,
+    _abort: hio_sync::AbortToken,
   ) -> Result<anydb_engine_spi::HandshakeOutcome<Self::Conn>, Error> {
     Err(Error::Protocol("not implemented"))
   }
@@ -228,7 +227,6 @@ fn login_routing_precedence_across_engine() {
   let resolved = req.resolve();
   assert_eq!(resolved.role_name, "app");
   assert_eq!(resolved.tenant_name, Some("sni_tenant"));
-  assert_eq!(resolved.route, LoginRoute::Sni);
 
   let no_sni = EngineLoginReq {
     is_tls: false,
@@ -237,7 +235,6 @@ fn login_routing_precedence_across_engine() {
   };
   let resolved2 = no_sni.resolve();
   assert_eq!(resolved2.tenant_name, Some("comp_tenant"));
-  assert_eq!(resolved2.route, LoginRoute::Compound);
 }
 
 #[test]
@@ -256,7 +253,8 @@ fn sni_tenant_rejects_malformed_host() {
       sni_host: Some(host),
       ..base
     }
-    .sni_tenant()
+    .resolve()
+    .tenant_name
   };
   assert_eq!(tenant("acme.anydb.run"), Some("acme"));
   assert_eq!(tenant("acme.anydb.run."), Some("acme"));
@@ -274,9 +272,12 @@ fn sni_tenant_rejects_malformed_host() {
 fn cdc_origin_validates_anti_loop_range() {
   assert_eq!(CdcOrigin::Local.txn_source(), 0);
   assert!(!CdcOrigin::Local.is_replica());
-  assert!(CdcOrigin::replica(0).is_err());
-  assert!(CdcOrigin::replica(16).is_err());
-  assert_eq!(CdcOrigin::replica(15).expect("valid").txn_source(), 15);
+  assert!(ReplicaTag::new(0).is_err());
+  assert!(ReplicaTag::new(16).is_err());
+  assert_eq!(
+    CdcOrigin::Replica(ReplicaTag::new(15).expect("valid")).txn_source(),
+    15
+  );
   assert_eq!(ReplicaTag::MIN.get(), 1);
   assert_eq!(CdcOrigin::from_txn_source(0), CdcOrigin::Local);
   assert_eq!(CdcOrigin::from_txn_source(16), CdcOrigin::Local);
@@ -328,7 +329,6 @@ fn module_auth_session_repl_and_metering_compose_statically() {
   assert!(lease.is_ok());
   if let Ok(token) = lease {
     assert_eq!(token.tenant_id(), TenantId::new(42));
-    assert_eq!(token.lease_id(), 7);
     assert!(block_ready(auth.release_conn_lease(token)).is_ok());
   }
 
@@ -359,7 +359,6 @@ fn module_auth_session_repl_and_metering_compose_statically() {
     tenant_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
-    effective_conn_limit: Some(100),
   };
   let mut slice = UsageSlice::new(
     identity.engine,

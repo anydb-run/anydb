@@ -11,7 +11,10 @@ use anydb_engine_spi::{
 use anydb_net::{CancelReq, CoreHook};
 use anydb_pg_net::{Incoming, NetCfg, negotiate};
 use anydb_pg_proto::{AuthLookup, ReplHandlerSpi, SqlSessionSpi};
-use hio::sync::{AbortToken, Mutex};
+use hio::{
+  Either, select,
+  sync::{AbortToken, Mutex},
+};
 
 use super::*;
 
@@ -38,8 +41,15 @@ where
   type Conn = PgConn<S, R>;
   type Idle = PgIdleSession;
 
-  async fn handshake(&self, raw: RawConn) -> StdResult<HandshakeOutcome<Self::Conn>, BaseError> {
-    let incoming = negotiate(raw, &self.net).await.map_err(net_to_base)?;
+  async fn handshake(
+    &self,
+    raw: RawConn,
+    abort: AbortToken,
+  ) -> StdResult<HandshakeOutcome<Self::Conn>, BaseError> {
+    let incoming = match select(abort.aborted(), negotiate(raw, &self.net)).await {
+      Either::Left(()) => return Err(BaseError::Protocol("handshake cancelled")),
+      Either::Right(res) => res.map_err(net_to_base)?,
+    };
     match incoming {
       Incoming::Cancel(req) => {
         let _ = self.server.route_cancel(&req);
@@ -49,7 +59,7 @@ where
         let sni = conn.take_sni();
         match self
           .server
-          .login_session(*conn, sni.as_deref(), &self.open)
+          .login_session(*conn, sni.as_deref(), &abort, &self.open)
           .await
         {
           Ok(Some(seed)) => Ok(HandshakeOutcome::Conn(seed)),
@@ -184,6 +194,10 @@ where
 
   async fn shutdown_idle(&self, conn: NetResumedConn<PgIdleSession>) {
     self.server.terminate_idle(conn).await;
+  }
+
+  async fn idle_timeout(&self, conn: NetResumedConn<PgIdleSession>) {
+    self.server.timeout_idle(conn).await;
   }
 
   fn shutdown_abort(&self) {

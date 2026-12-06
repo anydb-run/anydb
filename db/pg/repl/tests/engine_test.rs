@@ -257,7 +257,6 @@ fn session(can_replicate: bool) -> SessionIdentity {
     tenant_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
-    effective_conn_limit: None,
   }
 }
 

@@ -485,7 +485,11 @@ impl ProtocolServerSpi for InlineHandler {
   type Conn = InlineConn;
   type Idle = InlineIdle;
 
-  async fn handshake(&self, raw: RawConn) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
+  async fn handshake(
+    &self,
+    raw: RawConn,
+    _abort: AbortToken,
+  ) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
     match raw {
       RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(InlineConn {
         io,

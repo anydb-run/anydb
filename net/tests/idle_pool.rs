@@ -360,7 +360,14 @@ async fn sweep_expires_deadline_and_aborted_slot() -> io::Result<()> {
     let sweep = idle_pool.sweep();
     assert!(sweep.first_err.is_none());
     assert!(sweep.lost_id_li.is_empty());
-    assert_eq!(sweep.resumed_li.len(), 2);
+    assert_eq!(sweep.resumed_li.len(), 1, "the aborted slot resumes");
+    assert_eq!(sweep.resumed_li[0].id, 2);
+    assert_eq!(
+      sweep.expired_li.len(),
+      1,
+      "the deadline-expired slot never resumes"
+    );
+    assert_eq!(sweep.expired_li[0].id, 1);
     assert!(idle_pool.is_empty());
     Ok(())
   };
@@ -611,7 +618,6 @@ async fn inline_try_recv_send_rearm_serves_without_unpark() -> io::Result<()> {
         },
       )
       .map_err(io::Error::other)?;
-    assert_eq!(idle_pool.key_for_id(7), Some(key));
 
     let mut buf = [0_u8; 8];
     let mut try_cnt = 0;
@@ -655,13 +661,52 @@ async fn inline_try_recv_send_rearm_serves_without_unpark() -> io::Result<()> {
 
 #[hio::test]
 async fn reclaim_tick_fires_and_is_consumed() -> io::Result<()> {
-  let mut idle_pool: IdleConnPool<MockSession> =
-    IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
-  assert!(!idle_pool.reclaim_tick());
-  sleep(Duration::from_millis(1_100)).await;
-  assert!(idle_pool.reclaim_tick(), "the 1 Hz reclaim hook must fire");
-  assert!(!idle_pool.reclaim_tick());
-  Ok(())
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let mut idle_pool: IdleConnPool<MockSession> =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    // An empty pool arms no 1 Hz hook, so a clean idle core never wakes.
+    assert!(!idle_pool.reclaim_tick());
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    idle_pool
+      .park(
+        1,
+        IdleParkReq {
+          io: transport.io,
+          tls: transport.tls,
+          abort: abort.token(),
+          session: MockSession::with_overlay(0, 1, b"tick".to_vec()),
+          deep_delay_ms: 0,
+        },
+      )
+      .map_err(io::Error::other)?;
+    sleep(Duration::from_millis(1_100)).await;
+    assert!(idle_pool.reclaim_tick(), "the armed 1 Hz hook must fire");
+    assert!(!idle_pool.reclaim_tick());
+    Ok(())
+  };
+  let client = async move {
+    let stream = TcpStream::connect(current_net_core(), addr).await?;
+    sleep(Duration::from_millis(1_300)).await;
+    drop(stream);
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
 }
 
 #[hio::test]

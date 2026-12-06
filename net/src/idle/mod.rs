@@ -9,6 +9,7 @@
 //! `vm.max_map_count`.
 
 mod arena;
+mod outcome;
 
 use core::{
   cell::{Cell, RefCell},
@@ -18,7 +19,6 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::now_us;
 use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTls, ResumedConn};
 use hio::{
   Either, ReclaimHook, ReclaimId,
@@ -28,6 +28,7 @@ use hio::{
   time::timeout_at,
   try_register_reclaim, unregister_reclaim,
 };
+pub use outcome::{IdleResume, IdleSweep, IdleTake};
 
 use self::arena::{DeepArena, DeepOverlay};
 use crate::{
@@ -38,12 +39,6 @@ use crate::{
 /// Parked connections one coarse sweep inspects before yielding the core.
 const SWEEP_BUDGET: usize = 4096;
 
-/// Current coarse Unix wall-clock timestamp in milliseconds.
-#[inline]
-pub fn unix_now_ms() -> u64 {
-  u64::try_from(now_us()).unwrap_or(0) / 1000
-}
-
 /// Shared flag set by the 1 Hz executor reclaim tick.
 ///
 /// The hook cannot borrow the idle set (it may run between polls of the owning
@@ -53,6 +48,8 @@ pub fn unix_now_ms() -> u64 {
 struct ReclaimTick {
   /// Whether a reclaim pass is due.
   due: Cell<bool>,
+  /// Whether slab pages or arena blocks may still need a reclaim pass.
+  dirty: Cell<bool>,
   /// Driver wake-up so an empty pool still runs the 1 Hz reclaim pass.
   wake: Rc<Notify>,
   /// Live connection counters shared with the owning core server.
@@ -64,6 +61,7 @@ impl ReclaimTick {
   fn new(wake: Rc<Notify>, stat: CoreStat) -> Self {
     Self {
       due: Cell::new(false),
+      dirty: Cell::new(false),
       wake,
       stat: RefCell::new(stat),
     }
@@ -83,10 +81,14 @@ impl ReclaimHook for ReclaimTick {
     self.wake.notify_one();
   }
 
-  /// An idle core with no active or parked connection has nothing to release,
-  /// so the executor can park unbounded instead of spinning a 1 Hz tick.
+  /// A clean core with no active or parked connection has nothing to release,
+  /// so the executor can park unbounded instead of spinning a 1 Hz tick. A
+  /// dirty pool keeps the tick armed until the final reclaim pass runs.
   #[inline]
   fn has_reclaim(&self) -> bool {
+    if self.dirty.get() {
+      return true;
+    }
     let stat = self.stat.borrow();
     stat.active() != 0 || stat.idle() != 0
   }
@@ -174,100 +176,6 @@ fn deadline_after(now_ms: u64, delay_ms: u64) -> u64 {
   }
 }
 
-/// Result of removing one connection from [`IdleConnPool`].
-pub enum IdleTake<S> {
-  /// The connection is ready to resume execution.
-  Resumed(Box<ResumedConn<S>>),
-  /// The peer hung up while parked; caller releases resources for `id`.
-  Closed(u64),
-}
-
-/// Outcome of resolving one idle readiness event.
-pub struct IdleResume<S> {
-  /// Resumed connection or peer hangup notification.
-  pub take: Option<IdleTake<S>>,
-  /// Connection identifier whose slot must still be released after an unpark or rehydrate error.
-  pub lost_id: Option<u64>,
-  /// Unpark or rehydrate failure, if any.
-  pub err: Option<Error>,
-}
-
-impl<S> Default for IdleResume<S> {
-  fn default() -> Self {
-    Self {
-      take: None,
-      lost_id: None,
-      err: None,
-    }
-  }
-}
-
-impl<S> IdleResume<S> {
-  /// Reports a connection removed because the peer hung up.
-  fn closed(id: u64) -> Self {
-    Self {
-      take: Some(IdleTake::Closed(id)),
-      lost_id: None,
-      err: None,
-    }
-  }
-
-  /// Reports a connection resumed cleanly.
-  fn resumed(conn: ResumedConn<S>) -> Self {
-    Self {
-      take: Some(IdleTake::Resumed(Box::new(conn))),
-      lost_id: None,
-      err: None,
-    }
-  }
-
-  /// Reports an unpark or rehydrate failure without leaking `id`.
-  fn failed(id: u64, err: Error) -> Self {
-    Self {
-      take: None,
-      lost_id: Some(id),
-      err: Some(err),
-    }
-  }
-}
-
-/// Batch outcome returned by [`IdleConnPool::sweep`] or [`IdleConnPool::drain_all`].
-pub struct IdleSweep<S> {
-  /// Expired, aborted or drained connections returned for graceful termination.
-  pub resumed_li: Vec<ResumedConn<S>>,
-  /// Removed connection identifiers whose slot must still be released.
-  pub lost_id_li: Vec<u64>,
-  /// First deep-sleep, unpark or rehydrate error encountered, if any.
-  pub first_err: Option<Error>,
-}
-
-impl<S> Default for IdleSweep<S> {
-  fn default() -> Self {
-    Self {
-      resumed_li: Vec::new(),
-      lost_id_li: Vec::new(),
-      first_err: None,
-    }
-  }
-}
-
-impl<S> IdleSweep<S> {
-  /// Folds one resolved connection into this sweep outcome.
-  fn absorb(&mut self, outcome: IdleResume<S>) {
-    match outcome.take {
-      Some(IdleTake::Resumed(resumed)) => self.resumed_li.push(*resumed),
-      Some(IdleTake::Closed(id)) => self.lost_id_li.push(id),
-      None => {}
-    }
-    if let Some(id) = outcome.lost_id {
-      self.lost_id_li.push(id);
-    }
-    if self.first_err.is_none() {
-      self.first_err = outcome.err;
-    }
-  }
-}
-
 /// Result of awaiting [`IdleConnPool::next_event_into`] or [`IdleConnPool::next_event`].
 pub enum IdleWake {
   /// `n` ready events were written into the caller buffer.
@@ -345,9 +253,6 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ) -> Result<Self> {
     let set = idle_set_with()?;
     let reclaim = Rc::new(ReclaimTick::new(wake, stat));
-    // Without a current executor the hook cannot be armed; the pool still
-    // reclaims on its own sweep, so this is not an error.
-    let reclaim_id = try_register_reclaim(reclaim.clone()).ok();
     let start = Instant::now();
     Ok(Self {
       set,
@@ -365,7 +270,9 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       start,
       next_sweep: start + sweep,
       reclaim,
-      reclaim_id,
+      // An empty pool owns no page to reclaim, so the 1 Hz hook is armed on
+      // the first park and unloaded again after the final reclaim pass.
+      reclaim_id: None,
     })
   }
 
@@ -423,6 +330,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       .park_with(req.io, slot)
       .map_err(|(_stream, err)| Error::from(err))?;
     self.key_li.push(key);
+    self.mark_reclaim_dirty();
     Ok(key)
   }
 
@@ -436,15 +344,6 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   #[inline]
   pub fn slot_mut(&mut self, key: IdleKey) -> Option<&mut IdleSlot<S>> {
     self.set.get_mut(key)
-  }
-
-  /// Key of the parked connection with `id`, if any.
-  pub fn key_for_id(&self, id: u64) -> Option<IdleKey> {
-    self
-      .key_li
-      .iter()
-      .copied()
-      .find(|key| self.set.get(*key).is_some_and(|slot| slot.id() == id))
   }
 
   /// Non-blocking receive directly on a parked connection without unparking.
@@ -476,6 +375,33 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     self.set.rearm(key).map_err(Error::from)
   }
 
+  /// Arms the 1 Hz reclaim hook and records pending slab or arena reclamation.
+  ///
+  /// The hook is registered lazily: an empty pool that never parked anything
+  /// keeps `hio_exec::ReclaimHookList::next_reclaim_ns()` at `None`, so a clean
+  /// idle core never wakes once per second.
+  fn mark_reclaim_dirty(&mut self) {
+    self.reclaim.dirty.set(true);
+    if self.reclaim_id.is_none() {
+      let hook = Rc::clone(&self.reclaim);
+      // Without a current executor the hook cannot be armed; the pool still
+      // reclaims on its own sweep, so this is not an error.
+      self.reclaim_id = try_register_reclaim(hook).ok();
+    }
+  }
+
+  /// Unloads the 1 Hz hook once the pool owns no parked connection and the
+  /// arena released every cold overlay.
+  fn settle_reclaim(&mut self) {
+    if !self.is_empty() || !self.arena.is_empty() {
+      return;
+    }
+    self.reclaim.dirty.set(false);
+    if let Some(id) = self.reclaim_id.take() {
+      let _ = unregister_reclaim(id);
+    }
+  }
+
   /// Consumes the 1 Hz reclaim tick and releases idle slab pages when due.
   ///
   /// Returns whether the tick was due and the reclamation pass ran.
@@ -484,6 +410,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       return false;
     }
     let _freed = self.reclaim_idle();
+    self.settle_reclaim();
     true
   }
 
@@ -588,6 +515,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
         if let Some(slot) = self.set.get_mut(key) {
           slot.overlay = IdleOverlayState::Deep(Box::new(deep));
         }
+        self.mark_reclaim_dirty();
         Ok(())
       }
       Err(err) => {
@@ -611,15 +539,17 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     }
     let budget = SWEEP_BUDGET.min(total);
     let start = self.sweep_cursor.min(total - 1);
-    let mut expired_li = Vec::new();
+    let mut abort_key_li = Vec::new();
+    let mut expire_key_li = Vec::new();
     for step in 0..budget {
       let key = self.key_li[(start + step) % total];
       let Some(slot) = self.set.get(key) else {
         continue;
       };
-      if slot.abort.is_aborted() || (slot.idle_deadline_ms != 0 && slot.idle_deadline_ms <= now_ms)
-      {
-        expired_li.push(key);
+      if slot.abort.is_aborted() {
+        abort_key_li.push(key);
+      } else if slot.idle_deadline_ms != 0 && slot.idle_deadline_ms <= now_ms {
+        expire_key_li.push(key);
       } else if matches!(&slot.overlay, IdleOverlayState::Hot(_))
         && slot.deep_at_ms != 0
         && slot.deep_at_ms <= now_ms
@@ -630,20 +560,31 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       }
     }
     self.sweep_cursor = (start + budget) % self.key_li.len().max(1);
-    out.resumed_li.reserve(expired_li.len());
-    for key in expired_li {
+    out.resumed_li.reserve(abort_key_li.len());
+    out.expired_li.reserve(expire_key_li.len());
+    for key in abort_key_li {
       out.absorb(self.resume_key(key, false));
+    }
+    for key in expire_key_li {
+      out.absorb_expired(self.resume_key(key, false));
     }
     out
   }
 
-  /// Unparks and rehydrates every parked connection for graceful shutdown.
-  pub(crate) fn drain_all(&mut self) -> IdleSweep<S> {
+  /// Unparks and rehydrates at most `max_cnt` parked connections for shutdown.
+  ///
+  /// Batching keeps each await bounded, so a core with a million parked
+  /// connections still observes the drain deadline between batches.
+  pub(crate) fn drain_batch(&mut self, max_cnt: usize) -> IdleSweep<S> {
+    let batch = max_cnt.min(self.key_li.len());
     let mut out = IdleSweep {
-      resumed_li: Vec::with_capacity(self.key_li.len()),
+      resumed_li: Vec::with_capacity(batch),
       ..IdleSweep::default()
     };
-    while let Some(&key) = self.key_li.last() {
+    for _ in 0..batch {
+      let Some(&key) = self.key_li.last() else {
+        break;
+      };
       let before = self.key_li.len();
       out.absorb(self.resume_key(key, false));
       if self.key_li.len() == before {
@@ -652,6 +593,27 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       }
     }
     out
+  }
+
+  /// Closes every remaining parked socket without re-adopting it into the
+  /// reactor.
+  ///
+  /// Returns the connection identifiers whose protocol state must still be
+  /// released. This runs after the shutdown deadline expired, so a peer that
+  /// never reads its diagnostic cannot pin the core.
+  pub(crate) fn close_remaining(&mut self) -> Vec<u64> {
+    let mut id_li = Vec::with_capacity(self.key_li.len());
+    while let Some(key) = self.key_li.pop() {
+      let Some(slot) = self.set.close(key) else {
+        continue;
+      };
+      if let IdleOverlayState::Deep(deep) = &slot.overlay {
+        self.arena.release(deep);
+      }
+      id_li.push(slot.id);
+    }
+    self.mark_reclaim_dirty();
+    id_li
   }
 
   /// Number of currently parked connections.
@@ -681,7 +643,9 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   }
 
   /// Releases empty slab and wake pages after a burst of disconnections.
-  #[inline]
+  ///
+  /// The final pass also unloads the 1 Hz hook, so a core whose last connection
+  /// just disappeared stops waking once per second.
   pub fn reclaim_idle(&mut self) -> usize {
     let freed = self.set.reclaim_idle();
     self.arena.reclaim();
@@ -691,6 +655,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     } else if self.key_li.capacity() > live.saturating_mul(2) {
       self.key_li.shrink_to(live);
     }
+    self.settle_reclaim();
     freed
   }
 
@@ -721,6 +686,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     let Some((id, slot_idx)) = self.set.get(key).map(|slot| (slot.id, slot.slot_idx)) else {
       return IdleResume::default();
     };
+    self.mark_reclaim_dirty();
     self.remove_slot(slot_idx);
     if hup {
       if let Some(slot) = self.set.close(key)

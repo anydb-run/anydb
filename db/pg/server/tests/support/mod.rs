@@ -36,7 +36,7 @@ use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, ReadRentExt, WriteRentExt},
   net::{Shutdown as IoShutdown, current_net_core},
   select,
-  sync::AbortToken,
+  sync::{AbortSource, AbortToken},
   tcp::TcpStream,
   time::{sleep, timeout},
 };
@@ -209,8 +209,6 @@ impl EngineAuthSpi for MockAuth {
       identity.tenant_id,
       identity.db_id,
       identity.role_id,
-      1,
-      0,
     ))
   }
 
@@ -244,7 +242,6 @@ pub fn mock_identity(
     tenant_ceiling: tenant.timeout_ceiling,
     db_ceiling: database.timeout_ceiling,
     role_ceiling: role.timeout_ceiling,
-    effective_conn_limit: None,
   }
 }
 
@@ -1267,8 +1264,9 @@ pub async fn serve_one(
     panic!("expected a startup connection");
   };
   let mut open = MockOpen;
+  let abort = AbortSource::new();
   server
-    .serve_conn(*conn, sni, &mut open)
+    .serve_conn(*conn, sni, &abort.token(), &mut open)
     .await
     .expect("serve connection");
 }
