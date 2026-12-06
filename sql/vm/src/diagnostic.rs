@@ -25,6 +25,8 @@ impl SqlState {
   pub const NO_DATA_FOUND: Self = Self(*b"02000");
   /// `program_limit_exceeded`.
   pub const PROGRAM_LIMIT_EXCEEDED: Self = Self(*b"54000");
+  /// `stack_depth_exceeded`.
+  pub const STACK_DEPTH_EXCEEDED: Self = Self(*b"54001");
   /// `query_canceled`.
   pub const QUERY_CANCELED: Self = Self(*b"57014");
   /// `syntax_error_or_access_rule_violation`.
@@ -46,9 +48,9 @@ impl SqlState {
     if raw.len() != 5 || !raw.is_ascii() {
       return Self::UNKNOWN;
     }
-    let mut bytes = [0u8; 5];
-    bytes.copy_from_slice(raw);
-    Self(bytes)
+    let mut state = [0u8; 5];
+    state.copy_from_slice(raw);
+    Self(state)
   }
 }
 
@@ -222,12 +224,16 @@ pub enum ExceptionWhen {
 impl ExceptionWhen {
   /// Tests this predicate against a raised SQLSTATE.
   ///
-  /// `CatchAll` refuses fatal cancellation and timeout states.
+  /// No handler, including an explicit SQLSTATE or class predicate, may
+  /// swallow cancellation, timeout or a system-fatal condition.
   pub fn matches(&self, state: SqlState) -> bool {
+    if is_fatal(state) {
+      return false;
+    }
     match self {
       Self::SqlState(expected) => *expected == state,
       Self::Class(class) => class.contains(state),
-      Self::CatchAll => !is_fatal(state),
+      Self::CatchAll => true,
     }
   }
 }

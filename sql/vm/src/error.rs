@@ -64,6 +64,9 @@ pub enum Error {
   /// The routine nests deeper than the configured stack budget.
   #[error("stack depth limit exceeded")]
   DepthLimit,
+  /// The routine exhausted its statement budget.
+  #[error("instruction budget exceeded")]
+  InstructionLimit,
   /// A cooperating caller cancelled the routine.
   #[error("operation canceled")]
   Canceled,
@@ -98,7 +101,8 @@ impl Error {
       Self::NullBound => SqlState::NULL_VALUE_NOT_ALLOWED,
       Self::DivisionByZero => SqlState::DIVISION_BY_ZERO,
       Self::Overflow | Self::ValueOutOfRange => SqlState::NUMERIC_OUT_OF_RANGE,
-      Self::DepthLimit => SqlState::PROGRAM_LIMIT_EXCEEDED,
+      Self::DepthLimit => SqlState::STACK_DEPTH_EXCEEDED,
+      Self::InstructionLimit => SqlState::PROGRAM_LIMIT_EXCEEDED,
       Self::Canceled => SqlState::QUERY_CANCELED,
       Self::Raised(diag) | Self::Host(diag) => diag.sqlstate,
       Self::NotScalar | Self::BadPlace => SqlState::DATATYPE_MISMATCH,

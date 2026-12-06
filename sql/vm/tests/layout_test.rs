@@ -3,7 +3,7 @@
 use anydb_sql_vm::{Error, RoutineStmt};
 
 #[test]
-fn carrier_sizes_stay_within_the_hot_path_budget() {
+fn carrier_size_stays_within_the_hot_path_budget() {
   assert!(
     size_of::<Error>() <= 32,
     "Error grew to {}",
