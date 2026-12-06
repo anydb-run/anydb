@@ -1309,7 +1309,7 @@ impl EmbedSqlSession {
   ) -> PgResult<bool> {
     self
       .engine
-      .sync_catalog_if_dirty()
+      .sync_catalog_if_dirty_budget(budget)
       .await
       .map_err(store_diag)?;
     if starts_with_kw(text, "DO") || starts_with_ci(text, "DO$") {
@@ -1324,34 +1324,27 @@ impl EmbedSqlSession {
       return Ok(true);
     }
     let replace = util::has_kw_prefix(text, &["CREATE", "OR", "REPLACE"]);
-    if (util::has_kw_prefix(text, &["CREATE", "FUNCTION"])
+    let is_fn = (util::has_kw_prefix(text, &["CREATE", "FUNCTION"])
       || util::has_kw_prefix(text, &["CREATE", "OR", "REPLACE", "FUNCTION"]))
-      && is_plpgsql_routine(text)
-    {
-      self
+      && is_plpgsql_routine(text);
+    let is_proc = !is_fn
+      && (util::has_kw_prefix(text, &["CREATE", "PROCEDURE"])
+        || util::has_kw_prefix(text, &["CREATE", "OR", "REPLACE", "PROCEDURE"]))
+      && is_plpgsql_routine(text);
+    if is_fn || is_proc {
+      let sig_text = self
         .engine
         .tier2
-        .register_function(text, replace)
+        .register_function_sig(text, replace)
         .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
-      self.engine.persist_embed_meta().await.map_err(store_diag)?;
+      ddl::persist_routine_obj(&self.engine, &self.auth, &sig_text, text, budget).await?;
       self.engine.bump_catalog_epoch();
       self.cached_catalog = None;
-      self.out_tag = String::from("CREATE FUNCTION");
-      return Ok(true);
-    }
-    if (util::has_kw_prefix(text, &["CREATE", "PROCEDURE"])
-      || util::has_kw_prefix(text, &["CREATE", "OR", "REPLACE", "PROCEDURE"]))
-      && is_plpgsql_routine(text)
-    {
-      self
-        .engine
-        .tier2
-        .register_function(text, replace)
-        .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
-      self.engine.persist_embed_meta().await.map_err(store_diag)?;
-      self.engine.bump_catalog_epoch();
-      self.cached_catalog = None;
-      self.out_tag = String::from("CREATE PROCEDURE");
+      self.out_tag = String::from(if is_fn {
+        "CREATE FUNCTION"
+      } else {
+        "CREATE PROCEDURE"
+      });
       return Ok(true);
     }
     if starts_with_kw(text, "CALL") {
@@ -1468,7 +1461,14 @@ impl EmbedSqlSession {
       };
       match res {
         Ok(scalar) => {
-          flush_pl_host(&self.engine, &mut host, &mut guard, &self.gin_pending).await?;
+          flush_pl_host(
+            &self.engine,
+            &mut host,
+            &mut guard,
+            &self.gin_pending,
+            budget,
+          )
+          .await?;
           (Ok(scalar), host.txn_commit, host.txn_rollback)
         }
         Err(err) => {
@@ -3295,7 +3295,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     name: &str,
     sql: &str,
     param_oid_li: &[Oid],
-    _timeout: TimeoutBudget,
+    timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<()> {
     if abort.is_aborted() {
@@ -3307,7 +3307,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     let text = stripped.trim().trim_end_matches(';').trim();
     self
       .engine
-      .sync_catalog_if_dirty()
+      .sync_catalog_if_dirty_budget(timeout)
       .await
       .map_err(store_diag)?;
     let epoch = self.engine.catalog_epoch();

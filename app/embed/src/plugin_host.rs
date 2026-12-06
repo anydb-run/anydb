@@ -3,7 +3,7 @@
 use core::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
-use anydb_base::SqlType;
+use anydb_base::{SchemaId, SqlType};
 use anydb_pg_err::SQLSTATE_FEATURE_NOT_SUPPORTED;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
@@ -15,8 +15,9 @@ use anydb_plugin_spi::PluginVolatility;
 use anydb_plugin_spi::{
   AvailableExtension, InstalledExtension, PluginRegistry, PluginSet, normalize_ext_name,
 };
+use ihash::HashMap;
 
-/// Persistent record of an installed extension stored inside `EmbedMetaImage`.
+/// Persistent record of an installed extension stored inside `SYS_META_EXT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedExtension {
   /// Extension name.
@@ -33,7 +34,7 @@ pub struct PersistedExtension {
   pub from_native_abi: bool,
 }
 
-/// Persistent record of a loaded C-language function stored inside `EmbedMetaImage`.
+/// Persistent record of a loaded C-language function stored inside `SYS_META_EXT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedCFunc {
   /// SQL function name.
@@ -73,6 +74,8 @@ pub struct EmbedPluginHost {
   abi: RefCell<PgAbiHost>,
   native_abi_enabled: Cell<bool>,
   c_func_li: RefCell<Vec<PersistedCFunc>>,
+  ext_meta_map: RefCell<HashMap<String, (SchemaId, u64)>>,
+  c_func_meta_map: RefCell<HashMap<String, (SchemaId, u64)>>,
 }
 
 impl Default for EmbedPluginHost {
@@ -92,6 +95,8 @@ impl EmbedPluginHost {
       abi,
       native_abi_enabled: Cell::new(cfg!(feature = "pg_abi")),
       c_func_li: RefCell::new(Vec::new()),
+      ext_meta_map: RefCell::new(HashMap::default()),
+      c_func_meta_map: RefCell::new(HashMap::default()),
     }
   }
 
@@ -283,37 +288,84 @@ impl EmbedPluginHost {
     out
   }
 
-  /// Captures installed extensions and loaded C functions for `EmbedMetaImage`.
-  pub fn snapshot_extensions(
-    &self,
-    registry: &PluginRegistry,
-  ) -> (Vec<PersistedExtension>, Vec<PersistedCFunc>) {
-    let ext_li = registry
-      .installed_li()
-      .into_iter()
-      .map(|ext| PersistedExtension {
-        name: ext.name,
-        schema: ext.schema,
-        version: ext.version,
-        relocatable: ext.relocatable,
-        comment: ext.comment,
-        from_native_abi: ext.from_native_abi,
-      })
-      .collect();
-    let c_li = self.c_func_li.borrow().clone();
-    (ext_li, c_li)
+  /// Looks up a recorded C-function descriptor by lower-cased name.
+  pub(crate) fn c_func_by_name(&self, name: &str) -> Option<PersistedCFunc> {
+    let lower = name.to_ascii_lowercase();
+    self
+      .c_func_li
+      .borrow()
+      .iter()
+      .find(|cf| cf.name == lower)
+      .cloned()
   }
 
-  /// Restores persisted built-in extensions and C functions into `registry`.
-  pub fn restore_extensions(
+  /// Records `(schema_id, object_id)` of a persisted extension.
+  pub(crate) fn record_ext_meta(&self, name: &str, schema_id: SchemaId, object_id: u64) {
+    self
+      .ext_meta_map
+      .borrow_mut()
+      .insert(normalize_ext_name(name), (schema_id, object_id));
+  }
+
+  /// Returns `(schema_id, object_id)` of a persisted extension.
+  pub(crate) fn ext_meta_of(&self, name: &str) -> Option<(SchemaId, u64)> {
+    self
+      .ext_meta_map
+      .borrow()
+      .get(&normalize_ext_name(name))
+      .copied()
+  }
+
+  /// Removes and returns `(schema_id, object_id)` of a persisted extension.
+  pub(crate) fn take_ext_meta(&self, name: &str) -> Option<(SchemaId, u64)> {
+    self
+      .ext_meta_map
+      .borrow_mut()
+      .remove(&normalize_ext_name(name))
+  }
+
+  /// Records `(schema_id, object_id)` of a persisted C function.
+  pub(crate) fn record_c_func_meta(&self, name: &str, schema_id: SchemaId, object_id: u64) {
+    self
+      .c_func_meta_map
+      .borrow_mut()
+      .insert(name.to_ascii_lowercase(), (schema_id, object_id));
+  }
+
+  /// Returns `(schema_id, object_id)` of a persisted C function.
+  pub(crate) fn c_func_meta_of(&self, name: &str) -> Option<(SchemaId, u64)> {
+    self
+      .c_func_meta_map
+      .borrow()
+      .get(&name.to_ascii_lowercase())
+      .copied()
+  }
+
+  /// Reconciles persisted extensions and loaded C functions into `registry`.
+  pub(crate) fn restore_catalog_extensions(
     &self,
-    ext_li: &[PersistedExtension],
-    c_li: &[PersistedCFunc],
+    ext_li: &[(SchemaId, u64, PersistedExtension)],
+    c_li: &[(SchemaId, u64, PersistedCFunc)],
     registry: &mut PluginRegistry,
   ) {
-    for ext in ext_li {
+    let mut prev_ext = self.ext_meta_map.borrow_mut();
+    for (name, _) in prev_ext.drain() {
+      let still_present = ext_li
+        .iter()
+        .any(|(_, _, ext)| normalize_ext_name(&ext.name) == name);
+      if !still_present {
+        let _ = registry.drop_extension(&name, true);
+      }
+    }
+    for (schema_id, object_id, ext) in ext_li {
+      let key = normalize_ext_name(&ext.name);
+      prev_ext.insert(key.clone(), (*schema_id, *object_id));
       if ext.from_native_abi {
-        let key = normalize_ext_name(&ext.name);
+        if let Some(existing) = registry.installed(&key)
+          && (existing.schema != ext.schema || existing.version != ext.version)
+        {
+          let _ = registry.drop_extension(&key, true);
+        }
         if !registry.is_installed(&key) {
           let _ = registry.record_installed(InstalledExtension {
             oid: 0,
@@ -333,12 +385,24 @@ impl EmbedPluginHost {
           });
         }
       } else if registry.has_builtin(&ext.name) {
-        let _ =
-          registry.install_builtin(&ext.name, Some(&ext.schema), Some(&ext.version), true, true);
+        if let Some(existing) = registry.installed(&key)
+          && (existing.schema != ext.schema || existing.version != ext.version)
+        {
+          let _ = registry.drop_extension(&key, true);
+        }
+        if !registry.is_installed(&key) {
+          let _ =
+            registry.install_builtin(&ext.name, Some(&ext.schema), Some(&ext.version), true, true);
+        }
       }
     }
+    drop(prev_ext);
+
     self.c_func_li.borrow_mut().clear();
-    for cf in c_li {
+    let mut cf_map = self.c_func_meta_map.borrow_mut();
+    cf_map.clear();
+    for (schema_id, object_id, cf) in c_li {
+      cf_map.insert(cf.name.to_ascii_lowercase(), (*schema_id, *object_id));
       let _ = self.load_c_func(
         CFuncLoadReq {
           sql_name: cf.name.clone(),

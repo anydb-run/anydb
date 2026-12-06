@@ -351,7 +351,7 @@ where
         return Err(err.to_string());
       }
       if !cfg.is_mock()
-        && let Err(err) = engine.reload_embed_meta().await
+        && let Err(err) = engine.reload_catalog(TimeoutBudget::empty()).await
       {
         let _ = channel.done.send(()).await;
         return Err(err.to_string());
@@ -858,7 +858,7 @@ impl AnyDbInstance {
     } else {
       let ctx = EngineCtx::new_real(&cfg).await?;
       ctx.apply_plugin_set(plugin_set)?;
-      let _ = ctx.reload_embed_meta().await?;
+      let _ = ctx.reload_catalog(TimeoutBudget::empty()).await?;
       ctx
     });
     let (tenant, database, role) = engine

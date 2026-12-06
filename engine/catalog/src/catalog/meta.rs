@@ -192,6 +192,24 @@ impl<B: KvClient> Catalog<B> {
     Ok(object_li)
   }
 
+  /// Lists every object-level row of `kind` across one database in key order.
+  pub async fn list_meta_object_db_li(
+    &self,
+    kind: MetaKind,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<MetaObject>> {
+    let begin = meta_object_db_prefix(kind.table_id(), tenant_id.get(), db_id.get());
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut object_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      object_li.push(MetaObject::decode(&raw)?);
+    }
+    Ok(object_li)
+  }
+
   /// Deletes one object-level metadata row.
   pub async fn delete_meta_object(&self, id: MetaObjectKey, budget: TimeoutBudget) -> Result<()> {
     let key = meta_object_key(

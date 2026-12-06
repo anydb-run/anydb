@@ -1,0 +1,495 @@
+//! Bounded binary encoders and decoders for object-level catalog payloads.
+
+use anydb_base::{ColId, Oid, RoleId, SqlType, TableId};
+use anydb_catalog::{
+  EnumLabelMeta, EnumTypeMeta, MetaObject, PgTableExt, TableExt, TableExtList, TableMeta,
+};
+use anydb_pg_binder::rls::RlsPolicy;
+use anydb_pg_err::OidMap;
+use anydb_plan::{ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta};
+use anydb_trigger::TriggerMeta;
+
+use super::{
+  tier2_codec::{
+    decode_fk, decode_part_snapshot, decode_policy_meta, decode_rls_policy, decode_trigger_meta,
+    encode_fk, encode_part_snapshot, encode_policy_meta, encode_rls_policy, encode_trigger_meta,
+    ts_config_from_tag, ts_config_tag,
+  },
+  wire::{
+    PAYLOAD_VER, Reader, corrupt, expect_ver, put_bool, put_i64, put_len, put_opt_u32, put_opt_u64,
+    put_str, put_u32, put_u64,
+  },
+};
+use crate::{
+  engine::{PublicationEntry, SequenceEntry, SubscriptionEntry, ViewEntry},
+  error::Result,
+  plugin_host::{PersistedCFunc, PersistedExtension},
+  tier2::{GinEntrySnapshot, PartEntrySnapshot},
+};
+
+/// Magic header identifying embedded table extension bytes inside `PgTableExt.reloption_raw`.
+const TABLE_EXT_MAGIC: [u8; 4] = *b"ADTE";
+/// Discriminant tags inside `SYS_META_EXT` payloads.
+pub(crate) const EXT_TAG_EXTENSION: u8 = 1;
+pub(crate) const EXT_TAG_CFUNC: u8 = 2;
+pub(crate) const EXT_TAG_ROUTINE: u8 = 3;
+
+/// Embedded per-table extension facts stored in `TableExt::Pg`.
+#[derive(Default)]
+pub(crate) struct DecodedTableExt {
+  pub identity_col: Option<ColId>,
+  pub fk_li: Vec<ForeignKey>,
+  pub part_entry: Option<PartEntrySnapshot>,
+  pub gin_li: Vec<GinEntrySnapshot>,
+}
+
+/// Decoded policy payload carrying both planner metadata and runtime enforcement.
+pub(crate) struct DecodedPolicy {
+  pub policy_meta: PolicyMeta,
+  pub rls_policy: RlsPolicy,
+}
+
+/// Decoded trigger payload carrying owning table id and trigger descriptor.
+pub(crate) struct DecodedTrigger {
+  pub table_id: u64,
+  pub meta: TriggerMeta,
+}
+
+/// Decoded `SYS_META_EXT` variant.
+pub(crate) enum DecodedExtPayload {
+  Extension(PersistedExtension),
+  CFunc(PersistedCFunc),
+  Routine(String),
+}
+
+pub(crate) fn encode_schema_payload(owner_role_id: RoleId) -> Vec<u8> {
+  let mut w = Vec::with_capacity(9);
+  w.push(PAYLOAD_VER);
+  put_u64(&mut w, owner_role_id.get());
+  w
+}
+
+pub(crate) fn decode_schema_meta(obj: &MetaObject) -> Result<SchemaMeta> {
+  let mut r = Reader::new(&obj.payload);
+  expect_ver(&mut r)?;
+  let owner_role_id = RoleId::new(r.u64()?);
+  r.finish()?;
+  Ok(SchemaMeta {
+    schema_id: obj.schema_id,
+    db_id: obj.db_id,
+    name: obj.name.clone(),
+    owner_role_id,
+  })
+}
+
+pub(crate) fn encode_table_ext(
+  identity_col: Option<ColId>,
+  fk_li: &[ForeignKey],
+  part_entry: Option<&PartEntrySnapshot>,
+  gin_li: &[GinEntrySnapshot],
+) -> TableExtList {
+  if identity_col.is_none() && fk_li.is_empty() && part_entry.is_none() && gin_li.is_empty() {
+    return TableExtList::default();
+  }
+  let mut w = Vec::with_capacity(64);
+  w.extend_from_slice(&TABLE_EXT_MAGIC);
+  w.push(PAYLOAD_VER);
+  put_opt_u32(&mut w, identity_col.map(ColId::get));
+  put_len(&mut w, fk_li.len());
+  for fk in fk_li {
+    encode_fk(&mut w, fk);
+  }
+  match part_entry {
+    None => w.push(0),
+    Some(part) => {
+      w.push(1);
+      encode_part_snapshot(&mut w, part);
+    }
+  }
+  put_len(&mut w, gin_li.len());
+  for gin in gin_li {
+    put_u64(&mut w, gin.index_id);
+    put_u32(&mut w, gin.col_id.get());
+    w.push(ts_config_tag(gin.tokenizer));
+    put_str(&mut w, &gin.index_name);
+  }
+  TableExtList::new(vec![TableExt::Pg(PgTableExt {
+    reloption_raw: w,
+    toast_rel_id: 0,
+  })])
+}
+
+pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Result<DecodedTableExt> {
+  let Some(pg) = ext_li.pg() else {
+    return Ok(DecodedTableExt::default());
+  };
+  if !pg.reloption_raw.starts_with(&TABLE_EXT_MAGIC) {
+    return Ok(DecodedTableExt::default());
+  }
+  let mut r = Reader::new(&pg.reloption_raw[TABLE_EXT_MAGIC.len()..]);
+  expect_ver(&mut r)?;
+  let identity_col = r.opt_u32()?.map(ColId::new);
+  let fk_cnt = r.bounded_len(6)?;
+  let mut fk_li = Vec::with_capacity(fk_cnt);
+  for _ in 0..fk_cnt {
+    fk_li.push(decode_fk(&mut r)?);
+  }
+  let part_entry = match r.u8()? {
+    0 => None,
+    1 => Some(decode_part_snapshot(&mut r)?),
+    _ => return Err(corrupt("invalid opt partition tag")),
+  };
+  let gin_cnt = r.bounded_len(17)?;
+  let mut gin_li = Vec::with_capacity(gin_cnt);
+  for _ in 0..gin_cnt {
+    let index_id = r.u64()?;
+    let col_id = ColId::new(r.u32()?);
+    let tokenizer = ts_config_from_tag(r.u8()?)?;
+    let index_name = r.string()?;
+    gin_li.push(GinEntrySnapshot {
+      table_id: meta.table_id.get(),
+      index_id,
+      phys_table_id: meta.phys_table_id,
+      col_id,
+      tokenizer,
+      index_name,
+    });
+  }
+  r.finish()?;
+  Ok(DecodedTableExt {
+    identity_col,
+    fk_li,
+    part_entry,
+    gin_li,
+  })
+}
+
+pub(crate) fn encode_view_payload(entry: &ViewEntry) -> Vec<u8> {
+  let mut w = Vec::with_capacity(64);
+  w.push(PAYLOAD_VER);
+  put_len(&mut w, entry.meta.col_li.len());
+  for col in &entry.meta.col_li {
+    put_str(&mut w, col.name.as_str());
+    put_u32(&mut w, OidMap::oid(col.sql_type).get());
+    put_bool(&mut w, col.nullable);
+  }
+  put_str(&mut w, &entry.query_sql);
+  put_bool(&mut w, entry.materialized);
+  put_opt_u64(&mut w, entry.backing_table.map(TableId::get));
+  w
+}
+
+pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
+  let mut r = Reader::new(&obj.payload);
+  expect_ver(&mut r)?;
+  let col_cnt = r.bounded_len(9)?;
+  let mut col_li = Vec::with_capacity(col_cnt);
+  for _ in 0..col_cnt {
+    let cname = r.hip()?;
+    let sql_type = OidMap::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown);
+    let nullable = r.bool()?;
+    col_li.push(ViewColumn {
+      name: cname,
+      sql_type,
+      nullable,
+    });
+  }
+  let query_sql = r.string()?;
+  let materialized = r.bool()?;
+  let backing_table = r.opt_u64()?.map(TableId::new);
+  r.finish()?;
+  let view_id = u32::try_from(obj.object_id).map_err(|_| corrupt("view_id overflow"))?;
+  Ok(ViewEntry {
+    meta: ViewMeta {
+      view_id,
+      schema_id: obj.schema_id,
+      name: obj.name.clone(),
+      col_li,
+    },
+    query_sql,
+    materialized,
+    backing_table,
+  })
+}
+
+pub(crate) fn encode_seq_payload(entry: &SequenceEntry) -> Vec<u8> {
+  let mut w = Vec::with_capacity(34);
+  w.push(PAYLOAD_VER);
+  put_i64(&mut w, entry.current_val);
+  put_i64(&mut w, entry.increment_by);
+  put_i64(&mut w, entry.min_value);
+  put_i64(&mut w, entry.max_value);
+  put_bool(&mut w, entry.called);
+  w
+}
+
+pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
+  let mut r = Reader::new(&obj.payload);
+  expect_ver(&mut r)?;
+  let current_val = r.i64()?;
+  let increment_by = r.i64()?;
+  let min_value = r.i64()?;
+  let max_value = r.i64()?;
+  let called = r.bool()?;
+  r.finish()?;
+  let pg_oid = if obj.pg_oid != 0 {
+    obj.pg_oid
+  } else {
+    u32::try_from(obj.object_id).map_err(|_| corrupt("sequence oid overflow"))?
+  };
+  Ok(SequenceEntry {
+    meta: SequenceMeta {
+      pg_oid,
+      schema_id: obj.schema_id,
+      name: obj.name.clone(),
+    },
+    current_val,
+    increment_by,
+    min_value,
+    max_value,
+    called,
+  })
+}
+
+pub(crate) fn encode_enum_payload(item: &EnumTypeMeta) -> Vec<u8> {
+  let mut w = Vec::with_capacity(32);
+  w.push(PAYLOAD_VER);
+  put_u32(&mut w, item.array_oid);
+  put_len(&mut w, item.label_li.len());
+  for label in &item.label_li {
+    put_str(&mut w, label.name.as_str());
+    put_u32(&mut w, label.pg_oid);
+    put_u32(&mut w, label.sort_order.to_bits());
+  }
+  w
+}
+
+pub(crate) fn decode_enum_meta(obj: &MetaObject) -> Result<EnumTypeMeta> {
+  let mut r = Reader::new(&obj.payload);
+  expect_ver(&mut r)?;
+  let array_oid = r.u32()?;
+  let label_cnt = r.bounded_len(12)?;
+  let mut label_li = Vec::with_capacity(label_cnt);
+  for _ in 0..label_cnt {
+    label_li.push(EnumLabelMeta {
+      name: r.hip()?,
+      pg_oid: r.u32()?,
+      sort_order: f32::from_bits(r.u32()?),
+    });
+  }
+  r.finish()?;
+  let pg_oid = if obj.pg_oid != 0 {
+    obj.pg_oid
+  } else {
+    u32::try_from(obj.object_id).map_err(|_| corrupt("enum oid overflow"))?
+  };
+  Ok(EnumTypeMeta {
+    pg_oid,
+    array_oid,
+    schema_id: obj.schema_id,
+    name: obj.name.clone(),
+    label_li,
+  })
+}
+
+pub(crate) fn encode_policy_payload(policy: &PolicyMeta, rls: &RlsPolicy) -> Vec<u8> {
+  let mut w = Vec::with_capacity(64);
+  w.push(PAYLOAD_VER);
+  encode_policy_meta(&mut w, policy);
+  encode_rls_policy(&mut w, rls);
+  w
+}
+
+pub(crate) fn decode_policy(obj: &MetaObject) -> Result<DecodedPolicy> {
+  let mut r = Reader::new(&obj.payload);
+  expect_ver(&mut r)?;
+  let policy_meta = decode_policy_meta(&mut r)?;
+  let rls_policy = decode_rls_policy(&mut r)?;
+  r.finish()?;
+  Ok(DecodedPolicy {
+    policy_meta,
+    rls_policy,
+  })
+}
+
+pub(crate) fn encode_trigger_payload(table_id: u64, trig: &TriggerMeta) -> Vec<u8> {
+  let mut w = Vec::with_capacity(64);
+  w.push(PAYLOAD_VER);
+  put_u64(&mut w, table_id);
+  encode_trigger_meta(&mut w, trig);
+  w
+}
+
+pub(crate) fn decode_trigger(obj: &MetaObject) -> Result<DecodedTrigger> {
+  let mut r = Reader::new(&obj.payload);
+  expect_ver(&mut r)?;
+  let table_id = r.u64()?;
+  let meta = decode_trigger_meta(&mut r)?;
+  r.finish()?;
+  Ok(DecodedTrigger { table_id, meta })
+}
+
+pub(crate) fn encode_publication_payload(entry: &PublicationEntry) -> Vec<u8> {
+  let mut w = Vec::with_capacity(32);
+  w.push(PAYLOAD_VER);
+  put_bool(&mut w, entry.all_table);
+  put_len(&mut w, entry.table_name_li.len());
+  for tname in &entry.table_name_li {
+    put_str(&mut w, tname);
+  }
+  w
+}
+
+pub(crate) fn decode_publication_entry(obj: &MetaObject) -> Result<PublicationEntry> {
+  let mut r = Reader::new(&obj.payload);
+  expect_ver(&mut r)?;
+  let all_table = r.bool()?;
+  let tbl_cnt = r.bounded_len(4)?;
+  let mut table_name_li = Vec::with_capacity(tbl_cnt);
+  for _ in 0..tbl_cnt {
+    table_name_li.push(r.string()?);
+  }
+  r.finish()?;
+  let pg_oid = if obj.pg_oid != 0 {
+    obj.pg_oid
+  } else {
+    u32::try_from(obj.object_id).map_err(|_| corrupt("publication oid overflow"))?
+  };
+  Ok(PublicationEntry {
+    pg_oid,
+    name: obj.name.to_string(),
+    all_table,
+    table_name_li,
+  })
+}
+
+pub(crate) fn encode_subscription_payload(entry: &SubscriptionEntry) -> Vec<u8> {
+  let mut w = Vec::with_capacity(64);
+  w.push(PAYLOAD_VER);
+  put_str(&mut w, &entry.conninfo);
+  put_len(&mut w, entry.pub_li.len());
+  for pub_name in &entry.pub_li {
+    put_str(&mut w, pub_name);
+  }
+  put_bool(&mut w, entry.enabled);
+  put_bool(&mut w, entry.binary);
+  put_bool(&mut w, entry.copy_data);
+  put_bool(&mut w, entry.create_slot);
+  put_str(&mut w, &entry.slot_name);
+  w
+}
+
+pub(crate) fn decode_subscription_entry(obj: &MetaObject) -> Result<SubscriptionEntry> {
+  let mut r = Reader::new(&obj.payload);
+  expect_ver(&mut r)?;
+  let conninfo = r.string()?;
+  let p_cnt = r.bounded_len(4)?;
+  let mut pub_li = Vec::with_capacity(p_cnt);
+  for _ in 0..p_cnt {
+    pub_li.push(r.string()?);
+  }
+  let enabled = r.bool()?;
+  let binary = r.bool()?;
+  let copy_data = r.bool()?;
+  let create_slot = r.bool()?;
+  let slot_name = r.string()?;
+  r.finish()?;
+  let pg_oid = if obj.pg_oid != 0 {
+    obj.pg_oid
+  } else {
+    u32::try_from(obj.object_id).map_err(|_| corrupt("subscription oid overflow"))?
+  };
+  Ok(SubscriptionEntry {
+    pg_oid,
+    name: obj.name.to_string(),
+    conninfo,
+    pub_li,
+    enabled,
+    binary,
+    copy_data,
+    create_slot,
+    slot_name,
+  })
+}
+
+pub(crate) fn encode_extension_payload(ext: &PersistedExtension) -> Vec<u8> {
+  let mut w = Vec::with_capacity(48);
+  w.push(PAYLOAD_VER);
+  w.push(EXT_TAG_EXTENSION);
+  put_str(&mut w, &ext.name);
+  put_str(&mut w, &ext.schema);
+  put_str(&mut w, &ext.version);
+  put_bool(&mut w, ext.relocatable);
+  put_str(&mut w, &ext.comment);
+  put_bool(&mut w, ext.from_native_abi);
+  w
+}
+
+pub(crate) fn encode_c_func_payload(cf: &PersistedCFunc) -> Vec<u8> {
+  let mut w = Vec::with_capacity(48);
+  w.push(PAYLOAD_VER);
+  w.push(EXT_TAG_CFUNC);
+  put_str(&mut w, &cf.name);
+  put_str(&mut w, &cf.module_path);
+  put_str(&mut w, &cf.symbol);
+  put_len(&mut w, cf.arg_ty_li.len());
+  for ty in &cf.arg_ty_li {
+    put_u32(&mut w, OidMap::oid(*ty).get());
+  }
+  put_u32(&mut w, OidMap::oid(cf.ret_ty).get());
+  put_bool(&mut w, cf.returns_set);
+  put_bool(&mut w, cf.strict);
+  w.push(cf.volatility);
+  w
+}
+
+pub(crate) fn encode_routine_payload(src: &str) -> Vec<u8> {
+  let mut w = Vec::with_capacity(src.len() + 6);
+  w.push(PAYLOAD_VER);
+  w.push(EXT_TAG_ROUTINE);
+  put_str(&mut w, src);
+  w
+}
+
+pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> {
+  let mut r = Reader::new(&obj.payload);
+  expect_ver(&mut r)?;
+  let out = match r.u8()? {
+    EXT_TAG_EXTENSION => DecodedExtPayload::Extension(PersistedExtension {
+      name: r.string()?,
+      schema: r.string()?,
+      version: r.string()?,
+      relocatable: r.bool()?,
+      comment: r.string()?,
+      from_native_abi: r.bool()?,
+    }),
+    EXT_TAG_CFUNC => {
+      let name = r.string()?;
+      let module_path = r.string()?;
+      let symbol = r.string()?;
+      let arg_cnt = r.bounded_len(4)?;
+      let mut arg_ty_li = Vec::with_capacity(arg_cnt);
+      for _ in 0..arg_cnt {
+        arg_ty_li.push(OidMap::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown));
+      }
+      let ret_ty = OidMap::from_oid(Oid::new(r.u32()?)).unwrap_or(SqlType::Unknown);
+      let returns_set = r.bool()?;
+      let strict = r.bool()?;
+      let volatility = r.u8()?;
+      DecodedExtPayload::CFunc(PersistedCFunc {
+        name,
+        module_path,
+        symbol,
+        arg_ty_li,
+        ret_ty,
+        returns_set,
+        strict,
+        volatility,
+      })
+    }
+    EXT_TAG_ROUTINE => DecodedExtPayload::Routine(r.string()?),
+    _ => return Err(corrupt("invalid extension payload tag")),
+  };
+  r.finish()?;
+  Ok(out)
+}

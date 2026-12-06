@@ -11,7 +11,7 @@ use std::{
 };
 
 use anydb::{AnyDbConfig, AnyDbInstance, QueryOutcome};
-use anydb_base::{OwnedDatum, SqlType};
+use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_pg_proto::PgResult;
 #[cfg(feature = "pg_abi")]
 use anydb_plugin::pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
@@ -347,7 +347,7 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
     assert_eq!(cell_text(&hs_each, 1, 0), "b");
     assert_eq!(cell_text(&hs_each, 1, 1), "world");
 
-    // ALTER EXTENSION, DROP EXTENSION, and reload_embed_meta persistence
+    // ALTER EXTENSION, DROP EXTENSION, and reload_catalog persistence
     sql(
       session
         .execute("ALTER EXTENSION pg_trgm SET SCHEMA public")
@@ -361,7 +361,7 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
     )?;
     assert!(dropped.row_li.is_empty());
 
-    assert!(instance.engine().reload_embed_meta().await?);
+    assert!(instance.engine().reload_catalog(TimeoutBudget::empty()).await?);
     let restored = sql(
       session
         .execute("SELECT extname FROM pg_extension WHERE extname = 'pg_trgm'")

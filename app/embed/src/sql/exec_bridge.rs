@@ -67,9 +67,8 @@ use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{pinned, util};
+use super::{pinned, util, util::pg_config_name};
 use crate::{
-  embed_meta::pg_config_name,
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   pl_host::PlSessionHost,
   sql::dml::{build_pl_host, flush_pl_host},
@@ -214,7 +213,14 @@ pub(crate) async fn flush_exec_host(
     .map_err(|_| internal("PL execution host is still borrowed during flush"))?;
   let mut host = inner.into_inner();
   let mut guard = ctx.txn.lock().await;
-  flush_pl_host(ctx.engine, &mut host, &mut guard, &ctx.gin_pending).await?;
+  flush_pl_host(
+    ctx.engine,
+    &mut host,
+    &mut guard,
+    &ctx.gin_pending,
+    ctx.budget,
+  )
+  .await?;
   Ok(())
 }
 
@@ -4036,12 +4042,21 @@ pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) ->
 }
 
 /// Computes the storage [`Handle`] for an inserted row, allocating a synthetic id when PK-less.
-pub(crate) fn row_handle_for_insert(
+pub(crate) async fn row_handle_for_insert(
   engine: &EngineCtx,
   meta: &TableMeta,
   row: &[(ColId, OwnedDatum)],
-) -> Handle {
-  encode_pk_handle(meta, row).unwrap_or_else(|| Handle::Int(engine.next_row_id()))
+  budget: TimeoutBudget,
+) -> PgResult<Handle> {
+  match encode_pk_handle(meta, row) {
+    Some(handle) => Ok(handle),
+    None => Ok(Handle::Int(
+      engine
+        .alloc_row_id(meta.tenant_id, meta.db_id, budget)
+        .await
+        .map_err(store_diag)?,
+    )),
+  }
 }
 
 /// Converts a handle datum into its storage [`Handle`].

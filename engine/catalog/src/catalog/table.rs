@@ -64,6 +64,131 @@ impl<B: KvClient> Catalog<B> {
     ext_li: &TableExtList,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    self
+      .write_table_with_ext(
+        meta,
+        catalog_epoch,
+        ext_li,
+        Some(Assertion::NotExist),
+        budget,
+      )
+      .await
+  }
+
+  /// Upserts one table descriptor with its dialect extension records.
+  pub async fn put_table_with_ext(
+    &self,
+    meta: &TableMeta,
+    catalog_epoch: u64,
+    ext_li: &TableExtList,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .write_table_with_ext(meta, catalog_epoch, ext_li, None, budget)
+      .await
+  }
+
+  /// Moves one table descriptor to `meta.schema_id`, updating its reverse OID
+  /// row atomically in the same transaction.
+  pub async fn move_table_with_ext(
+    &self,
+    src_schema: SchemaId,
+    meta: &TableMeta,
+    catalog_epoch: u64,
+    ext_li: &TableExtList,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if src_schema == meta.schema_id {
+      return self
+        .put_table_with_ext(meta, catalog_epoch, ext_li, budget)
+        .await;
+    }
+    validate_table(meta)?;
+    let start_ts = self.backend.tso().await?;
+    let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
+    if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
+      return Err(Error::DatabaseNotFound {
+        tenant_id: meta.tenant_id,
+        db_id: meta.db_id,
+      });
+    }
+    let old_key = TableKey::new(meta.tenant_id, meta.db_id, src_schema, meta.table_id);
+    let new_key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
+    let observed = self.cache.observed_epoch(new_key);
+    let old_obj = obj_key(
+      meta.tenant_id.get(),
+      meta.db_id.get(),
+      src_schema.get(),
+      meta.table_id.get(),
+    );
+    let new_obj = obj_key(
+      meta.tenant_id.get(),
+      meta.db_id.get(),
+      meta.schema_id.get(),
+      meta.table_id.get(),
+    );
+    let mut mutation_li = vec![
+      MutationEntry::lock(&db_row_key),
+      MutationEntry::delete(&old_obj),
+      MutationEntry::put(&new_obj, &meta.encode_with_ext(catalog_epoch, ext_li)?)
+        .with_assertion(Assertion::NotExist),
+    ];
+    if meta.pg_oid != 0 {
+      mutation_li.push(MutationEntry::put(
+        &oid_key(meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid),
+        &oid_value(
+          meta.tenant_id.get(),
+          meta.db_id.get(),
+          meta.schema_id.get(),
+          meta.table_id.get(),
+        ),
+      ));
+    }
+    self
+      .mutate_at(start_ts, mutation_li, &new_obj, budget)
+      .await?;
+    self.cache.remove(old_key);
+    let _ = self
+      .cache
+      .put_with_ext_if_fresh(meta.clone(), ext_li.clone(), observed);
+    Ok(())
+  }
+
+  /// Deletes one table descriptor plus its reverse OID row, then evicts cache.
+  pub async fn delete_table(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    table_id: TableId,
+    pg_oid: u32,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let mut key_li = vec![obj_key(
+      tenant_id.get(),
+      db_id.get(),
+      schema_id.get(),
+      table_id.get(),
+    )];
+    if pg_oid != 0 {
+      key_li.push(oid_key(tenant_id.get(), db_id.get(), pg_oid));
+    }
+    self.delete_raw_li(&key_li, budget).await?;
+    self
+      .cache
+      .remove(TableKey::new(tenant_id, db_id, schema_id, table_id));
+    Ok(())
+  }
+
+  /// Writes one table descriptor and its reverse OID row under `start_ts`.
+  async fn write_table_with_ext(
+    &self,
+    meta: &TableMeta,
+    catalog_epoch: u64,
+    ext_li: &TableExtList,
+    assertion: Option<Assertion>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
     validate_table(meta)?;
     let start_ts = self.backend.tso().await?;
     let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
@@ -81,13 +206,14 @@ impl<B: KvClient> Catalog<B> {
       meta.schema_id.get(),
       meta.table_id.get(),
     );
+    let put_obj = MutationEntry::put(&obj, &meta.encode_with_ext(catalog_epoch, ext_li)?);
+    let entry = match assertion {
+      Some(assertion) => put_obj.with_assertion(assertion),
+      None => put_obj,
+    };
     // Locking the owning database row makes a concurrent `delete_database`
     // conflict instead of leaving this object as an orphan.
-    let mut mutation_li = vec![
-      MutationEntry::lock(&db_row_key),
-      MutationEntry::put(&obj, &meta.encode_with_ext(catalog_epoch, ext_li)?)
-        .with_assertion(Assertion::NotExist),
-    ];
+    let mut mutation_li = vec![MutationEntry::lock(&db_row_key), entry];
     if meta.pg_oid != 0 {
       mutation_li.push(MutationEntry::put(
         &oid_key(meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid),
@@ -208,6 +334,23 @@ impl<B: KvClient> Catalog<B> {
     let mut table_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
       table_li.push(TableMeta::decode(&raw)?);
+    }
+    Ok(table_li)
+  }
+
+  /// Lists every table descriptor together with its dialect extensions inside `(tenant_id, db_id)`.
+  pub async fn list_table_with_ext_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(TableMeta, TableExtList)>> {
+    let begin = obj_db_prefix(tenant_id.get(), db_id.get());
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut table_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      table_li.push(TableMeta::decode_with_ext(&raw)?);
     }
     Ok(table_li)
   }

@@ -4,7 +4,7 @@
 use std::{error, rc::Rc, thread::Builder, time::Instant};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
-use anydb_base::TimeoutCeiling;
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::{MockRuntime, sync::AbortSource};
 
@@ -64,7 +64,7 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id);
-      assert!(node_b.reload_embed_meta().await?);
+      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
 
       let auth = auth_lookup(tenant, db, role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
@@ -75,7 +75,7 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
         "CREATE TABLE acid_rows (id int8 PRIMARY KEY, v text)",
       )
       .await?;
-      assert!(node_b.reload_embed_meta().await?);
+      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
 
       exec(&mut sess_b, "INSERT INTO acid_rows (id, v) VALUES (1, 'b')").await?;
       assert_eq!(

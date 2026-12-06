@@ -8,10 +8,11 @@ use anydb_base::{
 };
 use anydb_catalog::{
   AdvisoryLock, CancelReason, CancelSignal, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta,
-  DatabaseMeta, DdlLease, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaDiff, SchemaDiffKind,
-  SchemaVer, SubLease, TableExtList, TableKey, TableMeta, TenantMeta, enum_key, ext_key, obj_key,
-  oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key, schema_diff_key, schema_key,
-  schema_ver_key, seq_key, sub_key, trigger_key, view_key,
+  DatabaseMeta, DdlLease, FIRST_USER_OID, MetaKind, MetaObject, NodeLease, PgTableExt,
+  ReplicaIdentity, SchemaDiff, SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList,
+  TableKey, TableMeta, TenantMeta, enum_key, ext_key, obj_key, oid_key, policy_key, pub_key,
+  repl_slot_key, repl_snapshot_key, schema_diff_key, schema_key, schema_ver_key, seq_key, sub_key,
+  trigger_key, view_key,
 };
 use anydb_kv::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -432,5 +433,149 @@ fn clear_all_invalidation_empties_the_whole_cache() -> TestResult {
   assert!(msg.is_clear_all());
   assert!(cache.apply_invalidation(msg).is_none());
   assert!(cache.is_empty());
+  Ok(())
+}
+
+#[test]
+fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = catalog(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let tenant_id = TenantId::new(1);
+    let db_id = DatabaseId::new(2);
+    let src_schema = SchemaId::new(3);
+    let dst_schema = SchemaId::new(8);
+    catalog.register_tenant(&tenant_meta(), budget).await?;
+    catalog
+      .register_database(tenant_id, &database_meta(), budget)
+      .await?;
+    for (sid, sname) in [(src_schema, "s_src"), (dst_schema, "s_dst")] {
+      catalog
+        .put_schema(
+          &MetaObject {
+            tenant_id,
+            db_id,
+            schema_id: sid,
+            object_id: sid.get(),
+            name: sname.into(),
+            pg_oid: 0,
+            version: 1,
+            payload: vec![1],
+          },
+          budget,
+        )
+        .await?;
+    }
+
+    let mut meta = table_meta(FIRST_USER_OID + 10);
+    let ext_v1 = TableExtList::new(vec![TableExt::Pg(PgTableExt {
+      reloption_raw: b"v1".to_vec(),
+      toast_rel_id: 0,
+    })]);
+    catalog
+      .register_table_with_ext(&meta, 1, &ext_v1, budget)
+      .await?;
+
+    meta.table_version = 2;
+    let ext_v2 = TableExtList::new(vec![TableExt::Pg(PgTableExt {
+      reloption_raw: b"v2".to_vec(),
+      toast_rel_id: 0,
+    })]);
+    catalog
+      .put_table_with_ext(&meta, 2, &ext_v2, budget)
+      .await?;
+    let loaded = catalog
+      .list_table_with_ext_li(tenant_id, db_id, budget)
+      .await?;
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].0.table_version, 2);
+    assert_eq!(
+      loaded[0].1.pg().map(|pg| pg.reloption_raw.as_slice()),
+      Some(b"v2".as_slice())
+    );
+
+    meta.schema_id = dst_schema;
+    meta.table_version = 3;
+    catalog
+      .move_table_with_ext(src_schema, &meta, 3, &ext_v2, budget)
+      .await?;
+    assert!(
+      catalog
+        .get_table(tenant_id, db_id, src_schema, meta.table_id, budget)
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .get_table(tenant_id, db_id, dst_schema, meta.table_id, budget)
+        .await?
+        .is_some()
+    );
+    assert_eq!(
+      catalog
+        .lookup_oid(tenant_id.get(), db_id.get(), meta.pg_oid, budget)
+        .await?,
+      Some(obj_key(
+        tenant_id.get(),
+        db_id.get(),
+        dst_schema.get(),
+        meta.table_id.get()
+      ))
+    );
+
+    for (sid, oid_num, vname) in [(src_schema, 101_u64, "v_a"), (dst_schema, 102_u64, "v_b")] {
+      catalog
+        .put_view(
+          &MetaObject {
+            tenant_id,
+            db_id,
+            schema_id: sid,
+            object_id: oid_num,
+            name: vname.into(),
+            pg_oid: 0,
+            version: 1,
+            payload: vec![9],
+          },
+          budget,
+        )
+        .await?;
+    }
+    let view_li = catalog
+      .list_meta_object_db_li(MetaKind::View, tenant_id, db_id, budget)
+      .await?;
+    assert_eq!(view_li.len(), 2);
+
+    catalog
+      .delete_table(
+        tenant_id,
+        db_id,
+        dst_schema,
+        meta.table_id,
+        meta.pg_oid,
+        budget,
+      )
+      .await?;
+    assert!(
+      catalog
+        .get_table(tenant_id, db_id, dst_schema, meta.table_id, budget)
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .lookup_oid(tenant_id.get(), db_id.get(), meta.pg_oid, budget)
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .list_table_with_ext_li(tenant_id, db_id, budget)
+        .await?
+        .is_empty()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
   Ok(())
 }

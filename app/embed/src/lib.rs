@@ -22,7 +22,7 @@ pub mod module;
 #[cfg(feature = "pg")]
 pub mod auth;
 #[cfg(feature = "pg")]
-mod embed_meta;
+mod catalog_store;
 #[cfg(feature = "pg")]
 pub mod engine;
 #[cfg(feature = "pg")]

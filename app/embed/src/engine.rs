@@ -6,11 +6,11 @@ use std::{
   rc::{Rc, Weak},
 };
 
-use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdErr, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{
   AuthCredential, ColId, DatabaseId, EngineKind, KeyspaceSlot, LeaseOwnerId, RoleId, RoleScope,
   RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling, Tso,
-  UsageSlice,
+  UsageSlice, now_ms,
 };
 use anydb_catalog::{
   Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
@@ -25,7 +25,7 @@ use anydb_kv::{
   connect_transport, resolve_keyspace,
 };
 use anydb_plan::{
-  CatalogView, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
+  CatalogView, ForeignKey, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
 };
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
@@ -47,8 +47,8 @@ use ihash::{HashMap, hash64};
 
 use crate::{
   auth::EmbedTenantPlane,
+  catalog_store::{self, LoadedCatalog},
   config::{AnyDbConfig, GrpcCompression},
-  embed_meta::{EmbedMetaImage, embed_snapshot_key},
   error::{Error, Result},
   metric::RuntimeMetric,
   plugin_host::EmbedPluginHost,
@@ -61,9 +61,6 @@ use crate::{
 pub const PUBLIC_SCHEMA_ID: u64 = 1;
 /// Default schema identifier used by embedded DDL.
 pub const DEFAULT_SCHEMA_ID: SchemaId = SchemaId::new(1);
-
-/// First physical table id handed to embedded test tables.
-pub const EMBED_PHYS_TABLE_BASE: i64 = 1024;
 
 /// Name index that maps the login namespace onto numeric identifiers.
 ///
@@ -102,6 +99,8 @@ pub struct SequenceEntry {
 /// Logical replication publication registered in one database.
 #[derive(Debug, Clone)]
 pub struct PublicationEntry {
+  /// Persisted PostgreSQL object identifier (`SYS_META_PUB`).
+  pub pg_oid: u32,
   /// Publication name.
   pub name: String,
   /// Whether `FOR ALL TABLES` was specified.
@@ -113,6 +112,8 @@ pub struct PublicationEntry {
 /// Logical replication subscription registered in one database.
 #[derive(Debug, Clone)]
 pub struct SubscriptionEntry {
+  /// Persisted PostgreSQL object identifier (`SYS_META_SUB`).
+  pub pg_oid: u32,
   /// Subscription name.
   pub name: String,
   /// Connection string supplied to `CREATE SUBSCRIPTION`.
@@ -138,7 +139,7 @@ type TableIdKey = (TenantId, DatabaseId, TableId);
 /// Schema plus unqualified name of one table.
 type TableName = (SchemaId, LocalHipStr<'static>);
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct CatalogDirectory {
   tenant_by_name: HashMap<LocalHipStr<'static>, TenantId>,
   tenant_name: HashMap<TenantId, LocalHipStr<'static>>,
@@ -146,7 +147,6 @@ pub struct CatalogDirectory {
   db_name: HashMap<(TenantId, DatabaseId), LocalHipStr<'static>>,
   schema_map: HashMap<(TenantId, DatabaseId, SchemaId), SchemaMeta>,
   schema_by_name: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SchemaId>,
-  next_schema_id: u64,
   table_by_name: HashMap<SchemaObjectKey, EmbedTable>,
   table_id_index: HashMap<TableIdKey, TableName>,
   view_map: HashMap<SchemaObjectKey, ViewEntry>,
@@ -154,31 +154,6 @@ pub struct CatalogDirectory {
   enum_map: HashMap<SchemaObjectKey, EnumTypeMeta>,
   publication_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), PublicationEntry>,
   subscription_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SubscriptionEntry>,
-  next_view_id: u32,
-  next_sequence_oid: u32,
-}
-
-impl Default for CatalogDirectory {
-  fn default() -> Self {
-    Self {
-      tenant_by_name: HashMap::default(),
-      tenant_name: HashMap::default(),
-      db_by_name: HashMap::default(),
-      db_name: HashMap::default(),
-      schema_map: HashMap::default(),
-      schema_by_name: HashMap::default(),
-      next_schema_id: DEFAULT_SCHEMA_ID.get().saturating_add(1),
-      table_by_name: HashMap::default(),
-      table_id_index: HashMap::default(),
-      view_map: HashMap::default(),
-      sequence_map: HashMap::default(),
-      enum_map: HashMap::default(),
-      publication_map: HashMap::default(),
-      subscription_map: HashMap::default(),
-      next_view_id: 0,
-      next_sequence_oid: 0,
-    }
-  }
 }
 
 impl CatalogDirectory {
@@ -232,15 +207,6 @@ impl CatalogDirectory {
     self
       .schema_map
       .insert((tenant_id, db_id, schema.schema_id), schema);
-  }
-
-  /// Allocates the next schema identifier.
-  pub fn alloc_schema_id(&mut self) -> u64 {
-    let id = self
-      .next_schema_id
-      .max(DEFAULT_SCHEMA_ID.get().saturating_add(1));
-    self.next_schema_id = id.saturating_add(1);
-    id
   }
 
   /// Looks up one schema by name.
@@ -570,16 +536,7 @@ impl CatalogDirectory {
   }
 
   /// Registers or replaces a view / materialized view.
-  pub fn insert_view(
-    &mut self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    mut entry: ViewEntry,
-  ) -> u32 {
-    if entry.meta.view_id == 0 {
-      self.next_view_id = self.next_view_id.saturating_add(1).max(1);
-      entry.meta.view_id = self.next_view_id;
-    }
+  pub fn insert_view(&mut self, tenant_id: TenantId, db_id: DatabaseId, entry: ViewEntry) -> u32 {
     let id = entry.meta.view_id;
     let key = (
       tenant_id,
@@ -670,16 +627,7 @@ impl CatalogDirectory {
   }
 
   /// Registers a sequence.
-  pub fn insert_sequence(
-    &mut self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    mut entry: SequenceEntry,
-  ) {
-    if entry.meta.pg_oid == 0 {
-      self.next_sequence_oid = self.next_sequence_oid.saturating_add(1).max(FIRST_USER_OID);
-      entry.meta.pg_oid = self.next_sequence_oid;
-    }
+  pub fn insert_sequence(&mut self, tenant_id: TenantId, db_id: DatabaseId, entry: SequenceEntry) {
     let key = (
       tenant_id,
       db_id,
@@ -916,71 +864,8 @@ impl CatalogDirectory {
     self.tenant_by_name.len()
   }
 
-  /// Exports every directory collection for the embedded snapshot row serialization.
-  pub(crate) fn export_all(&self) -> DirExport {
-    let tenant_li = self
-      .tenant_by_name
-      .iter()
-      .map(|(name, id)| (name.as_str().to_owned(), *id))
-      .collect();
-    let db_li = self
-      .db_by_name
-      .iter()
-      .map(|((tid, name), id)| (*tid, name.as_str().to_owned(), *id))
-      .collect();
-    let schema_li = self
-      .schema_map
-      .iter()
-      .map(|((tid, db_id, _), schema)| (*tid, *db_id, schema.clone()))
-      .collect();
-    let table_li = self
-      .table_by_name
-      .iter()
-      .map(|((tid, db_id, _, name), tbl)| (*tid, *db_id, name.as_str().to_owned(), tbl.clone()))
-      .collect();
-    let view_li = self
-      .view_map
-      .iter()
-      .map(|((tid, db_id, ..), entry)| (*tid, *db_id, entry.clone()))
-      .collect();
-    let sequence_li = self
-      .sequence_map
-      .iter()
-      .map(|((tid, db_id, ..), entry)| (*tid, *db_id, entry.clone()))
-      .collect();
-    let enum_li = self
-      .enum_map
-      .iter()
-      .map(|((tid, db_id, ..), item)| (*tid, *db_id, item.clone()))
-      .collect();
-    let publication_li = self
-      .publication_map
-      .iter()
-      .map(|((tid, db_id, _), entry)| (*tid, *db_id, entry.clone()))
-      .collect();
-    let subscription_li = self
-      .subscription_map
-      .iter()
-      .map(|((tid, db_id, _), entry)| (*tid, *db_id, entry.clone()))
-      .collect();
-    DirExport {
-      next_schema_id: self.next_schema_id,
-      next_view_id: self.next_view_id,
-      next_sequence_oid: self.next_sequence_oid,
-      tenant_li,
-      db_li,
-      schema_li,
-      table_li,
-      view_li,
-      sequence_li,
-      enum_li,
-      publication_li,
-      subscription_li,
-    }
-  }
-
-  /// Replaces the entire directory from a decoded the embedded snapshot row.
-  pub(crate) fn restore_from_image(&mut self, img: &EmbedMetaImage) {
+  /// Atomically replaces the in-memory directory from a decoded cluster snapshot.
+  pub(crate) fn apply_loaded(&mut self, img: &LoadedCatalog) {
     self.tenant_by_name.clear();
     self.tenant_name.clear();
     for (name, id) in &img.tenant_li {
@@ -993,7 +878,7 @@ impl CatalogDirectory {
     for (tid, name, db_id) in &img.db_li {
       self.insert_database(*tid, name, *db_id);
     }
-    for (tid, _, schema) in &img.schema_li {
+    for (tid, schema) in &img.schema_li {
       self.insert_schema(*tid, schema.clone());
     }
     self.table_by_name.clear();
@@ -1014,35 +899,14 @@ impl CatalogDirectory {
       self.insert_enum(*tid, *db_id, item.clone());
     }
     self.publication_map.clear();
-    for (tid, db_id, entry) in &img.publication_li {
+    for (tid, db_id, entry) in &img.pub_li {
       self.insert_publication(*tid, *db_id, entry.clone());
     }
     self.subscription_map.clear();
-    for (tid, db_id, entry) in &img.subscription_li {
+    for (tid, db_id, entry) in &img.sub_li {
       self.insert_subscription(*tid, *db_id, entry.clone());
     }
-    self.next_schema_id = img
-      .next_schema_id
-      .max(DEFAULT_SCHEMA_ID.get().saturating_add(1));
-    self.next_view_id = img.next_view_id;
-    self.next_sequence_oid = img.next_sequence_oid;
   }
-}
-
-/// Owned snapshot of all [`CatalogDirectory`] entries for persistence.
-pub(crate) struct DirExport {
-  pub next_schema_id: u64,
-  pub next_view_id: u32,
-  pub next_sequence_oid: u32,
-  pub tenant_li: Vec<(String, TenantId)>,
-  pub db_li: Vec<(TenantId, String, DatabaseId)>,
-  pub schema_li: Vec<(TenantId, DatabaseId, SchemaMeta)>,
-  pub table_li: Vec<(TenantId, DatabaseId, String, EmbedTable)>,
-  pub view_li: Vec<(TenantId, DatabaseId, ViewEntry)>,
-  pub sequence_li: Vec<(TenantId, DatabaseId, SequenceEntry)>,
-  pub enum_li: Vec<(TenantId, DatabaseId, EnumTypeMeta)>,
-  pub publication_li: Vec<(TenantId, DatabaseId, PublicationEntry)>,
-  pub subscription_li: Vec<(TenantId, DatabaseId, SubscriptionEntry)>,
 }
 
 /// Catalog descriptor of one embedded `CREATE TABLE`.
@@ -1076,6 +940,8 @@ pub struct EngineCtx {
   pub catalog: Rc<Catalog<KvBackend>>,
   /// Per-core auto-increment windows.
   pub auto_id: Rc<AutoIdCache>,
+  /// Cluster-global identifier allocator over `SYS_AUTOID`.
+  pub sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<KvBackend>>>,
   /// Executor state shared by statements of this core.
   pub exec: ExecContext,
   /// Login name table of this core.
@@ -1116,12 +982,8 @@ pub struct EngineCtx {
   inv_tx: RefCell<Option<MAsyncTx<mpmc::Ring<CatalogInvalidation>>>>,
   /// Monotonic local catalog epoch bumped on DDL / invalidation.
   catalog_epoch: Cell<u64>,
-  /// Whether this core received an invalidation requiring the embedded snapshot row reload.
+  /// Whether this core received an invalidation requiring an object-level catalog reload.
   dir_dirty: Cell<bool>,
-  /// Monotonic table sequence so re-created tables never reuse dropped physical ranges.
-  next_table_seq: Cell<u64>,
-  /// Monotonic synthetic row handle generator for tables without an explicit primary key.
-  next_row_id: Cell<i64>,
   /// Pending dropped table ranges queued for GC safe-point drain.
   gc_queue: RefCell<GcQueue>,
   /// Compacted usage totals indexed by `(tenant_id, db_id)`.
@@ -1189,6 +1051,13 @@ impl EngineCtx {
       )
       .map_err(Error::AutoId)?,
     ));
+    let sys_id = Rc::new(
+      SysIdAllocator::new(
+        TiKvAutoIdStore::new(Rc::new(mock_backend(&cluster, &keyspace))),
+        cfg.autoid,
+      )
+      .map_err(Error::AutoId)?,
+    );
     let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
     let tso = EmbedTso::Mock(TsoBatcher::new(cluster.clone()));
     let (plugin_reg, plugin_host) = init_plugins();
@@ -1196,6 +1065,7 @@ impl EngineCtx {
       node_id: 1,
       catalog,
       auto_id,
+      sys_id,
       exec,
       dir: Rc::new(RefCell::new(CatalogDirectory::default())),
       cluster,
@@ -1215,8 +1085,6 @@ impl EngineCtx {
       inv_tx: RefCell::new(None),
       catalog_epoch: Cell::new(1),
       dir_dirty: Cell::new(false),
-      next_table_seq: Cell::new(1),
-      next_row_id: Cell::new(1),
       gc_queue: RefCell::new(GcQueue::new()),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
@@ -1284,6 +1152,13 @@ impl EngineCtx {
       )
       .map_err(Error::AutoId)?,
     ));
+    let sys_id = Rc::new(
+      SysIdAllocator::new(
+        TiKvAutoIdStore::new(Rc::new(KvBackend::TiKv(client.clone()))),
+        cfg.autoid,
+      )
+      .map_err(Error::AutoId)?,
+    );
     let copr_client = Rc::new(CoprClient::new(KvBackend::TiKv(client.clone())));
     let cluster = MockCluster::new();
     let tso = EmbedTso::Real(transport.clone());
@@ -1292,6 +1167,7 @@ impl EngineCtx {
       node_id: cfg.node_id.unwrap_or_else(unique_node_id),
       catalog,
       auto_id,
+      sys_id,
       exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
       dir: Rc::new(RefCell::new(CatalogDirectory::default())),
       cluster,
@@ -1311,8 +1187,6 @@ impl EngineCtx {
       inv_tx: RefCell::new(None),
       catalog_epoch: Cell::new(1),
       dir_dirty: Cell::new(false),
-      next_table_seq: Cell::new(1),
-      next_row_id: Cell::new(initial_row_id()),
       gc_queue: RefCell::new(GcQueue::new()),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
@@ -1324,7 +1198,7 @@ impl EngineCtx {
       plugin_host,
       tenant_plane_li: RefCell::new(Vec::new()),
     };
-    let _ = ctx.reload_embed_meta().await?;
+    let _ = ctx.reload_catalog(TimeoutBudget::empty()).await?;
     Ok(ctx)
   }
 
@@ -1350,6 +1224,13 @@ impl EngineCtx {
         )
         .map_err(Error::AutoId)?,
       )),
+      sys_id: Rc::new(
+        SysIdAllocator::new(
+          TiKvAutoIdStore::new(Rc::new(mock_backend(&self.cluster, &self.keyspace))),
+          cfg.autoid,
+        )
+        .map_err(Error::AutoId)?,
+      ),
       exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
       dir: Rc::new(RefCell::new(CatalogDirectory::default())),
       cluster: self.cluster.clone(),
@@ -1369,8 +1250,6 @@ impl EngineCtx {
       inv_tx: RefCell::new(None),
       catalog_epoch: Cell::new(self.catalog_epoch.get()),
       dir_dirty: Cell::new(true),
-      next_table_seq: Cell::new(self.next_table_seq.get()),
-      next_row_id: Cell::new(self.next_row_id.get().saturating_add(1_000_000_000)),
       gc_queue: RefCell::new(GcQueue::new()),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
@@ -1437,12 +1316,66 @@ impl EngineCtx {
     self.catalog_epoch.get()
   }
 
-  /// Allocates a unique synthetic row handle for tables without a primary key.
-  #[inline]
-  pub fn next_row_id(&self) -> i64 {
-    let id = self.next_row_id.get().max(1);
-    self.next_row_id.set(id.saturating_add(1));
-    id
+  /// Allocates one distributed user schema identifier (never colliding with `public`).
+  pub async fn alloc_schema_id(&self, budget: TimeoutBudget) -> Result<SchemaId> {
+    let now = now_ms();
+    loop {
+      let id = self
+        .sys_id
+        .next_schema_id(now, budget)
+        .await
+        .map_err(Error::AutoId)?;
+      if id != DEFAULT_SCHEMA_ID {
+        return Ok(id);
+      }
+    }
+  }
+
+  /// Allocates one distributed view identifier inside `(tenant_id, db_id)`.
+  pub async fn alloc_view_id(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<u32> {
+    let raw = self
+      .sys_id
+      .next_view_id(tenant_id, db_id, now_ms(), budget)
+      .await
+      .map_err(Error::AutoId)?;
+    u32::try_from(raw).map_err(|_| {
+      Error::AutoId(AutoIdErr::Overflow {
+        max: i64::from(u32::MAX),
+      })
+    })
+  }
+
+  /// Allocates one distributed PostgreSQL OID inside `(tenant_id, db_id)`.
+  pub async fn alloc_oid(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<u32> {
+    self
+      .sys_id
+      .next_oid(tenant_id, db_id, now_ms(), budget)
+      .await
+      .map_err(Error::AutoId)
+  }
+
+  /// Allocates one distributed synthetic row handle inside `(tenant_id, db_id)`.
+  pub async fn alloc_row_id(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    self
+      .sys_id
+      .next_row_id(tenant_id, db_id, now_ms(), budget)
+      .await
+      .map_err(Error::AutoId)
   }
 
   /// Advances the local catalog epoch after a local DDL mutation and broadcasts it.
@@ -1470,7 +1403,7 @@ impl EngineCtx {
     } else {
       self.catalog.cache().remove(msg.table_key());
     }
-    // The embedded directory snapshot carries table/view/sequence metadata, so
+    // The in-memory directory caches table, view, and sequence metadata, so
     // any remote DDL — not only a full-catalog event — requires a reload.
     self.dir_dirty.set(true);
     let next = self
@@ -1482,66 +1415,43 @@ impl EngineCtx {
     next
   }
 
-  /// Persists the embedded directory and Tier-2 definitions into the embedded snapshot row.
+  /// Reloads every persisted catalog object across `SYS_META_DB..=SYS_META_EXT`.
   ///
-  /// # Errors
-  ///
-  /// Returns serialization or catalog write failure.
-  pub async fn persist_embed_meta(&self) -> Result<()> {
-    let encoded = {
-      let dir = self.dir.borrow();
-      let (ext_li, c_func_li) = {
-        let reg = self.plugin_reg.borrow();
-        self.plugin_host.snapshot_extensions(&reg)
-      };
-      let image = EmbedMetaImage::capture_with_plugins(
-        &dir,
-        self.tier2.snapshot(),
-        self.next_table_seq.get(),
-        ext_li,
-        c_func_li,
-      );
-      image.encode()?
-    };
-    self
-      .catalog
-      .put_raw(&embed_snapshot_key(), &encoded, TimeoutBudget::empty())
-      .await?;
-    Ok(())
-  }
-
-  /// Reloads the embedded directory and Tier-2 definitions from the embedded snapshot row.
+  /// Decodes the full cluster state before mutating in-memory structures so an
+  /// interrupted reload never leaves the core partially cleared.
   ///
   /// # Errors
   ///
   /// Returns catalog read or decode failure.
-  pub async fn reload_embed_meta(&self) -> Result<bool> {
-    let Some(raw) = self
-      .catalog
-      .get_raw(&embed_snapshot_key(), TimeoutBudget::empty())
-      .await?
-    else {
+  pub async fn reload_catalog(&self, budget: TimeoutBudget) -> Result<bool> {
+    let Some(loaded) = catalog_store::load_catalog_snapshot(&self.catalog, budget).await? else {
       self.dir_dirty.set(false);
       return Ok(false);
     };
-    let image = EmbedMetaImage::decode(&raw)?;
-    let next_seq = self.next_table_seq.get().max(image.next_table_seq);
-    self.next_table_seq.set(next_seq);
-    self.dir.borrow_mut().restore_from_image(&image);
+    self.dir.borrow_mut().apply_loaded(&loaded);
     {
       let mut reg = self.plugin_reg.borrow_mut();
-      self
-        .plugin_host
-        .restore_extensions(&image.extension_li, &image.c_func_li, &mut reg);
+      self.plugin_host.restore_catalog_extensions(
+        &loaded.extension_li,
+        &loaded.c_func_li,
+        &mut reg,
+      );
     }
     {
       let dir = self.dir.borrow();
-      self.tier2.restore(image.tier2, |table_id, col_id| {
-        dir
-          .table_by_id_any(TableId::new(table_id))
-          .and_then(|table| table.meta.column(col_id))
-          .is_none_or(|col| col.pg_type != SqlType::TsVector)
-      });
+      self.tier2.restore_catalog_state(
+        &loaded.routine_li,
+        loaded.trigger_li,
+        loaded.policy_li,
+        loaded.part_li,
+        loaded.gin_li,
+        |table_id, col_id| {
+          dir
+            .table_by_id_any(TableId::new(table_id))
+            .and_then(|table| table.meta.column(col_id))
+            .is_none_or(|col| col.pg_type != SqlType::TsVector)
+        },
+      );
     }
     self.table_store.borrow_mut().clear();
     self.dir_dirty.set(false);
@@ -1559,11 +1469,174 @@ impl EngineCtx {
   ///
   /// Returns catalog read or decode failure.
   pub async fn sync_catalog_if_dirty(&self) -> Result<()> {
+    self
+      .sync_catalog_if_dirty_budget(TimeoutBudget::empty())
+      .await
+  }
+
+  /// Reloads persisted directory metadata under an explicit statement budget when dirty.
+  pub async fn sync_catalog_if_dirty_budget(&self, budget: TimeoutBudget) -> Result<()> {
     if !self.dir_dirty.get() {
       return Ok(());
     }
-    let _ = self.reload_embed_meta().await?;
+    let _ = self.reload_catalog(budget).await?;
     Ok(())
+  }
+
+  /// Persists the current in-memory table descriptor plus its identity, FK, partition, and GIN state.
+  pub(crate) async fn persist_table(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let Some(embed) = self
+      .dir
+      .borrow()
+      .table_in(tenant_id, db_id, schema_id, name)
+      .cloned()
+    else {
+      return Ok(());
+    };
+    let table_id = embed.meta.table_id.get();
+    let part_entry = self.tier2.part_snapshot_for_table(table_id);
+    let gin_li = self.tier2.gin_snapshot_li_for_table(table_id);
+    let ext_li = catalog_store::encode_table_ext(
+      embed.identity_col,
+      &embed.fk_li,
+      part_entry.as_ref(),
+      &gin_li,
+    );
+    self
+      .catalog
+      .put_table_with_ext(&embed.meta, self.catalog_epoch.get(), &ext_li, budget)
+      .await?;
+    self.table_store.borrow_mut().remove(&embed.meta.table_id);
+    Ok(())
+  }
+
+  /// Persists a `persist_table` lookup by logical `table_id`.
+  pub(crate) async fn persist_table_by_id(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table_id: TableId,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let target = {
+      let dir = self.dir.borrow();
+      dir
+        .table_by_id(tenant_id, db_id, table_id)
+        .map(|tbl| (tbl.meta.schema_id, tbl.meta.name.to_string()))
+    };
+    if let Some((schema_id, name)) = target {
+      self
+        .persist_table(tenant_id, db_id, schema_id, &name, budget)
+        .await?;
+    }
+    Ok(())
+  }
+
+  /// Moves one table across schemas in `SYS_META_OBJ`, `SYS_META_OID`, `SYS_META_POLICY`, and `SYS_META_TRIGGER`.
+  pub(crate) async fn move_table_persisted(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    src_schema: SchemaId,
+    name: &str,
+    dst_schema: SchemaId,
+    budget: TimeoutBudget,
+  ) -> Result<Option<EmbedTable>> {
+    let Some(mut embed) = self
+      .dir
+      .borrow()
+      .table_in(tenant_id, db_id, src_schema, name)
+      .cloned()
+    else {
+      return Ok(None);
+    };
+    embed.meta.schema_id = dst_schema;
+    embed.meta.table_version = embed.meta.table_version.saturating_add(1);
+    let table_id = embed.meta.table_id.get();
+    let part_entry = self.tier2.part_snapshot_for_table(table_id);
+    let gin_li = self.tier2.gin_snapshot_li_for_table(table_id);
+    let ext_li = catalog_store::encode_table_ext(
+      embed.identity_col,
+      &embed.fk_li,
+      part_entry.as_ref(),
+      &gin_li,
+    );
+    // Commit storage move before mutating in-memory `dir` so a failed RPC
+    // cannot leave local directory state diverged from TiKV.
+    self
+      .catalog
+      .move_table_with_ext(
+        src_schema,
+        &embed.meta,
+        self.catalog_epoch.get(),
+        &ext_li,
+        budget,
+      )
+      .await?;
+
+    let rls_li = self.tier2.policy_li_for_table(table_id);
+    for policy_meta in &embed.policy_li {
+      if let Some(pid) = self.tier2.policy_id_of(table_id, policy_meta.name.as_str())
+        && let Some(rls) = rls_li.iter().find(|r| r.id == pid)
+      {
+        catalog_store::persist_policy_row(
+          &self.catalog,
+          tenant_id,
+          db_id,
+          dst_schema,
+          pid,
+          policy_meta,
+          rls,
+          budget,
+        )
+        .await?;
+        catalog_store::delete_policy_row(&self.catalog, tenant_id, db_id, src_schema, pid, budget)
+          .await?;
+      }
+    }
+    for (tid_obj, trig) in self.tier2.trigger_li_for_table(table_id) {
+      catalog_store::persist_trigger_row(
+        &self.catalog,
+        tenant_id,
+        db_id,
+        dst_schema,
+        tid_obj,
+        table_id,
+        &trig,
+        budget,
+      )
+      .await?;
+      catalog_store::delete_trigger_row(
+        &self.catalog,
+        tenant_id,
+        db_id,
+        src_schema,
+        tid_obj,
+        budget,
+      )
+      .await?;
+    }
+
+    let _ = self
+      .dir
+      .borrow_mut()
+      .move_table(tenant_id, db_id, src_schema, name, dst_schema);
+    if let Some(slot) = self
+      .dir
+      .borrow_mut()
+      .table_mut_in(tenant_id, db_id, dst_schema, name)
+    {
+      slot.meta.table_version = embed.meta.table_version;
+    }
+    self.table_store.borrow_mut().remove(&embed.meta.table_id);
+    Ok(Some(embed))
   }
 
   /// Records a compacted billing usage slice into the per-core committed map.
@@ -1674,7 +1747,11 @@ impl EngineCtx {
     let publication_li = dir
       .publication_li(tenant_id, db_id)
       .map(|entry| PublicationMeta {
-        oid: seed_oid(&format!("publication.{}", entry.name)),
+        oid: if entry.pg_oid != 0 {
+          entry.pg_oid
+        } else {
+          seed_oid(&format!("publication.{}", entry.name))
+        },
         name: entry.name.clone(),
         owner_oid: owner_role_id.get() as u32,
         all_tables: entry.all_table,
@@ -1707,7 +1784,11 @@ impl EngineCtx {
     let subscription_li = dir
       .subscription_li(tenant_id, db_id)
       .map(|entry| SubscriptionMeta {
-        oid: seed_oid(&format!("subscription.{}", entry.name)),
+        oid: if entry.pg_oid != 0 {
+          entry.pg_oid
+        } else {
+          seed_oid(&format!("subscription.{}", entry.name))
+        },
         name: entry.name.clone(),
         owner_oid: owner_role_id.get() as u32,
         enabled: entry.enabled,
@@ -1971,7 +2052,6 @@ impl EngineCtx {
       .register_tenant(&meta, TimeoutBudget::empty())
       .await?;
     self.dir.borrow_mut().insert_tenant(name, tenant_id);
-    self.persist_embed_meta().await?;
     self.sync_tenant_snapshot(tenant_id).await?;
     Ok(meta)
   }
@@ -1987,17 +2067,45 @@ impl EngineCtx {
     name: &str,
     owner_role_id: RoleId,
   ) -> Result<DatabaseMeta> {
-    let existing = self.dir.borrow().database(tenant_id, name);
-    if let Some(db_id) = existing
-      && let Some(meta) = self
-        .catalog
-        .get_database(tenant_id, db_id, TimeoutBudget::empty())
-        .await?
+    let candidate_id = self
+      .dir
+      .borrow()
+      .database(tenant_id, name)
+      .unwrap_or_else(|| DatabaseId::new(seed_id(&format!("{}.db", tenant_id.get()), name)));
+    if let Some(meta) = self
+      .catalog
+      .get_database(tenant_id, candidate_id, TimeoutBudget::empty())
+      .await?
     {
+      let public_schema = SchemaMeta {
+        schema_id: DEFAULT_SCHEMA_ID,
+        db_id: meta.db_id,
+        name: LocalHipStr::from("public"),
+        owner_role_id: meta.owner_role_id,
+      };
+      if self
+        .catalog
+        .get_schema(
+          tenant_id,
+          meta.db_id,
+          DEFAULT_SCHEMA_ID,
+          TimeoutBudget::empty(),
+        )
+        .await?
+        .is_none()
+      {
+        catalog_store::persist_schema_row(
+          &self.catalog,
+          tenant_id,
+          &public_schema,
+          TimeoutBudget::empty(),
+        )
+        .await?;
+      }
       self
         .dir
         .borrow_mut()
-        .insert_database(tenant_id, name, db_id);
+        .insert_database(tenant_id, name, meta.db_id);
       return Ok(meta);
     }
     self.create_database(tenant_id, name, owner_role_id).await
@@ -2032,20 +2140,24 @@ impl EngineCtx {
       .catalog
       .register_database(tenant_id, &meta, TimeoutBudget::empty())
       .await?;
+    let public_schema = SchemaMeta {
+      schema_id: DEFAULT_SCHEMA_ID,
+      db_id,
+      name: LocalHipStr::from("public"),
+      owner_role_id,
+    };
+    catalog_store::persist_schema_row(
+      &self.catalog,
+      tenant_id,
+      &public_schema,
+      TimeoutBudget::empty(),
+    )
+    .await?;
     {
       let mut dir = self.dir.borrow_mut();
       dir.insert_database(tenant_id, name, db_id);
-      dir.insert_schema(
-        tenant_id,
-        SchemaMeta {
-          schema_id: DEFAULT_SCHEMA_ID,
-          db_id,
-          name: LocalHipStr::from("public"),
-          owner_role_id,
-        },
-      );
+      dir.insert_schema(tenant_id, public_schema);
     }
-    self.persist_embed_meta().await?;
     Ok(meta)
   }
 
@@ -2101,36 +2213,57 @@ impl EngineCtx {
     role_name: &str,
     timeout: TimeoutCeiling,
   ) -> Result<(TenantMeta, DatabaseMeta, RoleMeta)> {
-    let tenant = self.create_tenant(tenant_name, timeout).await?;
+    let candidate_tid = TenantId::new(seed_id("tenant", tenant_name));
+    let tenant = if let Some(existing) = self
+      .catalog
+      .get_tenant(candidate_tid, TimeoutBudget::empty())
+      .await?
+    {
+      self
+        .dir
+        .borrow_mut()
+        .insert_tenant(existing.name.as_str(), existing.tenant_id);
+      existing
+    } else {
+      self.create_tenant(tenant_name, timeout).await?
+    };
     let role_id = RoleId::new(seed_id(
       &format!("{}.role", tenant.tenant_id.get()),
       role_name,
     ));
     let db = self
-      .create_database(tenant.tenant_id, db_name, role_id)
+      .ensure_database(tenant.tenant_id, db_name, role_id)
       .await?;
-    let role = self
-      .create_role(
-        tenant.tenant_id,
-        db.db_id,
-        role_name,
-        RoleScope::ClusterSuperuser,
-        None,
-      )
-      .await?;
+    let role = if let Some(existing) = self
+      .catalog
+      .get_role(tenant.tenant_id, role_id, TimeoutBudget::empty())
+      .await?
+    {
+      self.sync_tenant_snapshot(tenant.tenant_id).await?;
+      existing
+    } else {
+      self
+        .create_role(
+          tenant.tenant_id,
+          db.db_id,
+          role_name,
+          RoleScope::ClusterSuperuser,
+          None,
+        )
+        .await?
+    };
     Ok((tenant, db, role))
   }
 
-  /// Registers one table descriptor and returns it.
-  ///
-  /// # Errors
-  ///
-  /// Returns the catalog write failure.
-  pub async fn create_table(
+  /// Registers one table descriptor with optional embedded extensions under `budget`.
+  pub(crate) async fn create_table_with_ext(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     spec: CreateTableSpec,
+    identity_col: Option<ColId>,
+    fk_li: &[ForeignKey],
+    budget: TimeoutBudget,
   ) -> Result<TableMeta> {
     let CreateTableSpec {
       schema_id,
@@ -2142,21 +2275,29 @@ impl EngineCtx {
       temporary,
       unlogged,
     } = spec;
-    let seq = self.next_table_seq.get();
-    self.next_table_seq.set(seq.saturating_add(1));
-    let base_id = seed_id(
-      &format!("{}.{}.tbl.{seq}", tenant_id.get(), db_id.get()),
-      &name,
-    );
-    let table_id = TableId::new((base_id & 0x00ff_ffff_ffff_ffff) ^ (seq << 48));
-    let phys_table_id = EMBED_PHYS_TABLE_BASE.saturating_add(i64::try_from(seq).unwrap_or(1));
+    let now = now_ms();
+    let table_id = self
+      .sys_id
+      .next_table_id(now, budget)
+      .await
+      .map_err(Error::AutoId)?;
+    let phys_table_id = self
+      .sys_id
+      .next_phys_table_id(now, budget)
+      .await
+      .map_err(Error::AutoId)?;
+    let pg_oid = self
+      .sys_id
+      .next_oid(tenant_id, db_id, now, budget)
+      .await
+      .map_err(Error::AutoId)?;
     let meta = TableMeta {
       tenant_id,
       db_id,
       schema_id,
       table_id,
       name: LocalHipStr::from(name.as_str()),
-      pg_oid: seed_oid(&name),
+      pg_oid,
       phys_table_id,
       scope_id: None,
       temporary,
@@ -2172,11 +2313,28 @@ impl EngineCtx {
       force_rls: false,
       owner,
     };
+    let ext_li = catalog_store::encode_table_ext(identity_col, fk_li, None, &[]);
     self
       .catalog
-      .register_table(&meta, 1, TimeoutBudget::empty())
+      .register_table_with_ext(&meta, self.catalog_epoch.get(), &ext_li, budget)
       .await?;
     Ok(meta)
+  }
+
+  /// Registers one table descriptor and returns it.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write failure.
+  pub async fn create_table(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    spec: CreateTableSpec,
+  ) -> Result<TableMeta> {
+    self
+      .create_table_with_ext(tenant_id, db_id, spec, None, &[], TimeoutBudget::empty())
+      .await
   }
 
   /// Builds the default `id int8` column list for a test table.
@@ -2504,12 +2662,6 @@ fn unique_node_id() -> u32 {
   let mut bytes = [0_u8; 4];
   bytes.copy_from_slice(&raw[..4]);
   u32::from_le_bytes(bytes).max(1)
-}
-
-/// Initial row handle seed for real-cluster contexts.
-fn initial_row_id() -> i64 {
-  let us = anydb_base::now_us().max(1);
-  ((us & 0x0000_7fff_ffff_ffff) << 12).max(1)
 }
 
 /// Resolves the configured keyspace against the mock cluster.

@@ -320,6 +320,7 @@ pub(crate) async fn flush_pl_host(
   host: &mut PlSessionHost,
   txn: &mut SqlTxn,
   gin_pending: &Rc<RefCell<GinPending>>,
+  budget: TimeoutBudget,
 ) -> PgResult<()> {
   let dirty_li = host.take_dirty();
   for mem_table in dirty_li {
@@ -352,7 +353,7 @@ pub(crate) async fn flush_pl_host(
         let val = ord_row.get(ord).cloned().unwrap_or(OwnedDatum::Null);
         value_li.push((*cid, val));
       }
-      let new_h = row_handle_for_insert(engine, meta, &value_li);
+      let new_h = row_handle_for_insert(engine, meta, &value_li, budget).await?;
       store.insert(txn, &new_h, &value_li).map_err(store_diag)?;
       gin_pending.borrow_mut().stage_upsert(
         &engine.tier2,
@@ -773,13 +774,17 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
             .await?;
           }
           let moved = dest_meta.name.as_str() != target_meta.name.as_str();
-          let updated_key = encode_pk_handle(dest_meta, &target_updated).unwrap_or_else(|| {
-            if moved {
-              Handle::Int(bridge.engine.next_row_id())
-            } else {
-              existing_handle.clone()
-            }
-          });
+          let updated_key = match encode_pk_handle(dest_meta, &target_updated) {
+            Some(handle) => handle,
+            None if moved => Handle::Int(
+              bridge
+                .engine
+                .alloc_row_id(dest_meta.tenant_id, dest_meta.db_id, bridge.budget)
+                .await
+                .map_err(store_diag)?,
+            ),
+            None => existing_handle.clone(),
+          };
           if moved || updated_key != existing_handle {
             target_store
               .delete(&mut txn, &existing_handle)
@@ -891,8 +896,10 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       }
     }
 
-    let key =
-      handle_opt.unwrap_or_else(|| row_handle_for_insert(bridge.engine, target_meta, &target_row));
+    let key = match handle_opt {
+      Some(handle) => handle,
+      None => row_handle_for_insert(bridge.engine, target_meta, &target_row, bridge.budget).await?,
+    };
     let row_key_bytes = target_store.row_key(&key);
     txn
       .lock_key_li(
@@ -966,7 +973,14 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   if let Some(host) = pl_host.as_mut() {
-    flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
+    flush_pl_host(
+      bridge.engine,
+      host,
+      &mut txn,
+      &bridge.gin_pending,
+      bridge.budget,
+    )
+    .await?;
   }
 
   Ok(DmlOut {
@@ -1516,13 +1530,17 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       }
 
       let moved = dest_meta.name.as_str() != old_part.as_str();
-      let new_key = encode_pk_handle(dest_meta, &dest_row).unwrap_or_else(|| {
-        if moved {
-          Handle::Int(bridge.engine.next_row_id())
-        } else {
-          old_key.clone()
-        }
-      });
+      let new_key = match encode_pk_handle(dest_meta, &dest_row) {
+        Some(handle) => handle,
+        None if moved => Handle::Int(
+          bridge
+            .engine
+            .alloc_row_id(dest_meta.tenant_id, dest_meta.db_id, bridge.budget)
+            .await
+            .map_err(store_diag)?,
+        ),
+        None => old_key.clone(),
+      };
       if moved || new_key != old_key {
         old_store
           .delete_with_old(&mut txn, &old_key, fresh_raw_opt.as_deref())
@@ -1595,7 +1613,14 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   if let Some(host) = pl_host.as_mut() {
-    flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
+    flush_pl_host(
+      bridge.engine,
+      host,
+      &mut txn,
+      &bridge.gin_pending,
+      bridge.budget,
+    )
+    .await?;
   }
 
   Ok(DmlOut {
@@ -1830,7 +1855,14 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
-    flush_pl_host(bridge.engine, host, &mut txn, &bridge.gin_pending).await?;
+    flush_pl_host(
+      bridge.engine,
+      host,
+      &mut txn,
+      &bridge.gin_pending,
+      bridge.budget,
+    )
+    .await?;
   }
 
   Ok(DmlOut {
@@ -2068,7 +2100,8 @@ async fn run_merge(
             txn: &mut txn,
           })
           .await?;
-          let new_key = row_handle_for_insert(bridge.engine, &table, &inserted);
+          let new_key =
+            row_handle_for_insert(bridge.engine, &table, &inserted, bridge.budget).await?;
           store
             .insert(&mut txn, &new_key, &inserted)
             .map_err(store_diag)?;
@@ -2130,7 +2163,8 @@ async fn run_merge(
           txn: &mut txn,
         })
         .await?;
-        let new_key = row_handle_for_insert(bridge.engine, &table, &inserted);
+        let new_key =
+          row_handle_for_insert(bridge.engine, &table, &inserted, bridge.budget).await?;
         store
           .insert(&mut txn, &new_key, &inserted)
           .map_err(store_diag)?;
@@ -2268,7 +2302,14 @@ async fn run_merge(
     }
   }
 
-  flush_pl_host(bridge.engine, &mut pl_host, &mut txn, &bridge.gin_pending).await?;
+  flush_pl_host(
+    bridge.engine,
+    &mut pl_host,
+    &mut txn,
+    &bridge.gin_pending,
+    bridge.budget,
+  )
+  .await?;
   Ok(DmlOut {
     row_li: out,
     affected_cnt,
