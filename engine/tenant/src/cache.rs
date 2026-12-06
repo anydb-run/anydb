@@ -149,12 +149,6 @@ impl TenantEntry {
     self.snapshot.meta.name.as_str()
   }
 
-  /// Commit timestamp of the snapshot transaction.
-  #[inline]
-  pub const fn commit_ts(&self) -> Tso {
-    self.snapshot.commit_ts
-  }
-
   /// Finds one role by engine and name in O(1).
   #[inline]
   pub fn role(&self, engine: EngineKind, name: &str) -> Option<&TenantRole> {
@@ -309,22 +303,10 @@ impl TenantCache {
     meta.synced_len = len;
   }
 
-  /// Capacity in tenants.
-  #[inline]
-  pub fn capacity(&self) -> usize {
-    self.lru.capacity()
-  }
-
   /// Number of resident tenant snapshots.
   #[inline]
-  pub fn len(&self) -> usize {
+  pub fn resident_cnt(&self) -> usize {
     self.lru.len()
-  }
-
-  /// Whether no tenant snapshot is resident.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.lru.is_empty()
   }
 
   /// Installs or refreshes one snapshot unconditionally.
@@ -511,12 +493,22 @@ impl TenantCache {
   }
 
   /// Marks one routing name as absent for the default negative-cache TTL.
+  ///
+  /// A resident snapshot always wins: a stale load that finished after another
+  /// task installed the name must not hide that tenant behind a negative entry.
   pub fn mark_absent(&self, name: &str) {
-    self
-      .meta
-      .borrow_mut()
-      .neg
-      .insert(LocalHipStr::from(name), Instant::now());
+    let mut meta = self.meta.borrow_mut();
+    self.sync_name_index(&mut meta);
+    let resident = meta
+      .name_index
+      .get(name)
+      .copied()
+      .and_then(|tenant_id| self.lru.peek(&tenant_id))
+      .is_some_and(|entry| entry.name() == name);
+    if resident {
+      return;
+    }
+    meta.neg.insert(LocalHipStr::from(name), Instant::now());
   }
 
   /// Trims the cache to half its capacity and rebuilds the name index.

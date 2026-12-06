@@ -13,10 +13,10 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use crate::{
   error::{Error, Result},
   key::{
-    TenantRowKind, acl_key, engine_alloc_key, parse_acl_key, parse_alloc_key, parse_binding_key,
-    parse_role_key, parse_role_name_key, parse_tenant_key, parse_tenant_name_key,
-    platform_binding_key, row_kind, tenant_key, tenant_name_key, tenant_role_key,
-    tenant_role_name_key,
+    TenantRowKind, acl_key, decode_u64_be, engine_alloc_key, parse_acl_key, parse_alloc_key,
+    parse_binding_key, parse_role_key, parse_role_name_key, parse_tenant_key,
+    parse_tenant_name_key, platform_binding_key, row_kind, tenant_key, tenant_name_key,
+    tenant_role_key, tenant_role_name_key,
   },
   model::{
     AclRecord, EngineAllocation, PlatformRoleBinding, TenantMetaRow, TenantRole, TenantSnapshot,
@@ -34,12 +34,6 @@ fn id_value(raw: u64) -> Vec<u8> {
   raw.to_be_bytes().to_vec()
 }
 
-/// Decodes the eight-byte id of a name index row.
-fn decode_id(value: &[u8]) -> Result<u64> {
-  let raw: [u8; 8] = value.try_into().map_err(|_| Error::CorruptKey)?;
-  Ok(u64::from_be_bytes(raw))
-}
-
 impl TenantSnapshot {
   /// Encodes every persisted row of this snapshot.
   ///
@@ -54,7 +48,6 @@ impl TenantSnapshot {
       + self.acl_li.len()
       + self.binding_li.len();
     let mut row_li = Vec::with_capacity(cap);
-    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(cap);
     let meta_row = TenantMetaRow {
       meta: self.meta.clone(),
       commit_ts: self.commit_ts,
@@ -66,33 +59,25 @@ impl TenantSnapshot {
     ));
     for allocation in &self.allocation_li {
       require_same_tenant(tenant_id, allocation.tenant_id)?;
-      push_unique(
-        &mut row_li,
-        &mut seen,
+      row_li.push((
         engine_alloc_key(allocation.tenant_id, allocation.engine),
         allocation.encode()?,
-      )?;
+      ));
     }
     for role in &self.role_li {
       require_same_tenant(tenant_id, role.tenant_id)?;
-      push_unique(
-        &mut row_li,
-        &mut seen,
+      row_li.push((
         tenant_role_key(role.tenant_id, role.engine, role.role_id),
         role.encode()?,
-      )?;
-      push_unique(
-        &mut row_li,
-        &mut seen,
+      ));
+      row_li.push((
         tenant_role_name_key(role.tenant_id, role.engine, role.name.as_str()),
         id_value(role.role_id.get()),
-      )?;
+      ));
     }
     for record in &self.acl_li {
       require_same_tenant(tenant_id, record.tenant_id)?;
-      push_unique(
-        &mut row_li,
-        &mut seen,
+      row_li.push((
         acl_key(
           record.tenant_id,
           record.engine,
@@ -100,16 +85,20 @@ impl TenantSnapshot {
           record.pattern.as_str(),
         ),
         record.encode()?,
-      )?;
+      ));
     }
     for binding in &self.binding_li {
       require_same_tenant(tenant_id, binding.tenant_id)?;
-      push_unique(
-        &mut row_li,
-        &mut seen,
+      row_li.push((
         platform_binding_key(binding.tenant_id, binding.engine, binding.role_id),
         binding.encode()?,
-      )?;
+      ));
+    }
+    // One borrowed pass rejects a duplicate key after every row was written,
+    // so building the list performs no per-key `Vec<u8>` clone.
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(row_li.len());
+    if row_li.iter().any(|(key, _)| !seen.insert(key.as_slice())) {
+      return Err(Error::CorruptKey);
     }
     Ok(row_li)
   }
@@ -146,7 +135,7 @@ impl TenantSnapshot {
         }
         TenantRowKind::TenantName => {
           let name = parse_tenant_name_key(key).ok_or(Error::CorruptKey)?;
-          let owner = TenantId::new(decode_id(value)?);
+          let owner = TenantId::new(decode_u64_be(value)?);
           if tenant_name.is_some() {
             return Err(Error::CorruptKey);
           }
@@ -172,7 +161,7 @@ impl TenantSnapshot {
         }
         TenantRowKind::RoleName => {
           let (key_tenant, engine, name) = parse_role_name_key(key).ok_or(Error::CorruptKey)?;
-          let role_id = RoleId::new(decode_id(value)?);
+          let role_id = RoleId::new(decode_u64_be(value)?);
           record_tenant(&mut tenant_id, key_tenant)?;
           role_name_li.push((key_tenant, engine, role_id, name));
         }
@@ -260,20 +249,6 @@ fn require_same_tenant(expected: TenantId, actual: TenantId) -> Result<()> {
   } else {
     Err(Error::CorruptKey)
   }
-}
-
-/// Appends one row, rejecting a duplicate key.
-fn push_unique(
-  row_li: &mut Vec<TenantRow>,
-  seen: &mut HashSet<Vec<u8>>,
-  key: Vec<u8>,
-  value: Vec<u8>,
-) -> Result<()> {
-  if !seen.insert(key.clone()) {
-    return Err(Error::CorruptKey);
-  }
-  row_li.push((key, value));
-  Ok(())
 }
 
 /// Records the first tenant id and rejects a later different one.

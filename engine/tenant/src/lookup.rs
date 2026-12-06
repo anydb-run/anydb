@@ -71,10 +71,21 @@ pub struct AuthLookup {
   /// Tenant `max_conn` cap; zero disables the check.
   pub tenant_cap: u32,
   /// Engine allocation `max_conn` cap; zero disables the check.
+  ///
+  /// A positive value is a hard cap on this engine's connections. `0` means
+  /// the engine inherits the tenant layer instead of being unlimited; the
+  /// access layer must keep that distinction when it fills
+  /// `db/pg/proto::AuthLookup`.
   pub engine_cap: u32,
   /// Database `max_conn` cap; zero disables the check.
   pub db_cap: u32,
-  /// Role `conn_limit`; `-1` inherits and `0` forbids logins.
+  /// Role `conn_limit`, copied verbatim from `pg_authid.rolconnlimit`.
+  ///
+  /// The conversion contract shared with `db/pg/proto::AuthLookup` is:
+  /// a negative value inherits the tenant/engine/database cap, `0` forbids
+  /// every login of the role, and a positive value is a hard cap. An access
+  /// layer must never turn `0` into "unlimited"; use [`Self::role_cap`] to get
+  /// the normalized `Option<u32>`.
   pub role_conn_limit: i32,
 }
 
@@ -86,6 +97,11 @@ impl AuthLookup {
   }
 
   /// Role connection cap, matching [`anydb_base::resolve_conn_limit`].
+  ///
+  /// Returns `None` for a negative `rolconnlimit` (the role inherits the
+  /// outer layers), `Some(0)` when logins are forbidden, and `Some(n)` for a
+  /// positive hard cap. The access layer must preserve `Some(0)` as a denial
+  /// instead of folding it into the unlimited `None`.
   #[inline]
   pub fn role_cap(&self) -> Option<u32> {
     conn_limit_to_cap(self.role_conn_limit)

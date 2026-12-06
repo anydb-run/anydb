@@ -114,9 +114,10 @@ impl Error {
       | Self::RoleNotAuthorized => "28000",
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Canceled => "57014",
-      Self::Conflict { .. } | Self::TenantNotResident | Self::LeaseUnderflow | Self::LeaseLost => {
-        "40001"
-      }
+      Self::Conflict { .. } => "40001",
+      // A local cache miss and a lost lease are protocol-state failures, not
+      // serialization failures: both map onto `BaseError::Protocol`.
+      Self::TenantNotResident | Self::LeaseUnderflow | Self::LeaseLost => "08P01",
       Self::Kv(err) => err.sqlstate(),
       Self::Capacity { .. } => "54000",
       Self::CorruptValue | Self::CorruptKey => "22000",
@@ -125,9 +126,13 @@ impl Error {
   }
 
   /// Whether replaying the same operation may make progress.
+  ///
+  /// Only a conditional-update conflict and a retryable storage failure are
+  /// replayable. A local cache miss is handled by the async reload seam, not by
+  /// replaying the caller, so it is not retryable for an outside protocol.
   pub fn is_retryable(&self) -> bool {
     match self {
-      Self::Conflict { .. } | Self::TenantNotResident => true,
+      Self::Conflict { .. } => true,
       Self::Kv(err) => err.is_retryable(),
       Self::Timeout(_)
       | Self::Canceled
@@ -135,6 +140,7 @@ impl Error {
       | Self::CorruptValue
       | Self::CorruptKey
       | Self::UnknownTenant
+      | Self::TenantNotResident
       | Self::EngineDisabled { .. }
       | Self::TlsRequired { .. }
       | Self::RoleNotAuthorized
