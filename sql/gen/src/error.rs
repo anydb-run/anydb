@@ -8,7 +8,7 @@ use core::result::Result as CoreResult;
 
 use anydb_base::{
   Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_SYNTAX_ERROR, SqlDiag,
+  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR, SqlDiag,
 };
 use anydb_sql_dialect::{DialectDiag, SqlDialect};
 use thiserror::Error;
@@ -33,9 +33,18 @@ pub enum Error {
   /// A recognized `FORMAT` this server cannot render yet.
   #[error("EXPLAIN FORMAT {0} is not supported")]
   UnsupportedFormat(String),
+  /// A recognized option this build cannot honor.
+  #[error("EXPLAIN option {0} is not supported by this build")]
+  UnsupportedOption(String),
   /// A `SERIALIZE` mode other than `TEXT` or `BINARY`.
   #[error("unrecognized value for EXPLAIN option \"serialize\": \"{0}\"")]
   SerializeMode(String),
+  /// The plan tree is deeper than the renderers may walk on the fixed stack.
+  #[error("EXPLAIN plan tree exceeds the depth limit of {limit}")]
+  PlanDepthLimit {
+    /// Maximum renderer depth.
+    limit: usize,
+  },
 }
 
 impl Error {
@@ -46,7 +55,8 @@ impl Error {
       Self::ExplainOption { .. } | Self::ExplainFormat(_) | Self::SerializeMode(_) => {
         SQLSTATE_INVALID_PARAMETER_VALUE
       }
-      Self::UnsupportedFormat(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::UnsupportedFormat(_) | Self::UnsupportedOption(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::PlanDepthLimit { .. } => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
     }
   }
 
@@ -59,6 +69,8 @@ impl Error {
   pub fn to_diag_for<D: SqlDialect>(&self) -> DialectDiag {
     let base = match self {
       Self::UnsupportedFormat(_) => BaseError::Unsupported("EXPLAIN output format"),
+      Self::UnsupportedOption(_) => BaseError::Unsupported("EXPLAIN option"),
+      Self::PlanDepthLimit { .. } => BaseError::LimitExceeded("EXPLAIN plan depth"),
       Self::UnknownOption(_) => BaseError::Sql("unrecognized EXPLAIN option"),
       Self::ExplainOption { .. } | Self::ExplainFormat(_) | Self::SerializeMode(_) => {
         BaseError::InvalidParameter("EXPLAIN option")

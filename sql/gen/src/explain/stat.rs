@@ -1,6 +1,9 @@
-//! Runtime statistics and whole-plan summary hooks.
+//! Runtime statistics, CBO estimates and whole-plan summary hooks.
 
-use anydb_plan::PlanId;
+use anydb_plan::{
+  PlanId,
+  opt::{JoinKindPlan, PlanCost},
+};
 use ihash::HashMap;
 
 /// Actual execution counters for one node.
@@ -28,13 +31,29 @@ pub struct NodeStat {
   pub memory_alloc_kb: u64,
 }
 
-/// Runtime statistics source.
+/// Statistics and optimizer facts source.
 ///
-/// The optional summary hooks default to `None`; renderers fall back to the
-/// root node timing and render zero memory rather than inventing values.
+/// The optional hooks default to `None`; renderers fall back to the root node
+/// timing and render zero memory rather than inventing values.
 pub trait ExplainStat {
   /// Returns the counters recorded for `id`.
   fn node(&self, id: PlanId) -> NodeStat;
+
+  /// CBO estimate of `id`, forwarded from `anydb_plan`'s optimizer.
+  ///
+  /// Returning `None` keeps the cost columns out of the output instead of
+  /// inventing a structural estimate.
+  fn cost(&self, _id: PlanId) -> Option<PlanCost> {
+    None
+  }
+
+  /// Physical join algorithm the optimizer chose for `id`.
+  ///
+  /// A logical `Join` node carries only its join kind, so the renderers take
+  /// the physical `Hash Join` / `Merge Join` / `Nested Loop` label here.
+  fn join_kind(&self, _id: PlanId) -> Option<JoinKindPlan> {
+    None
+  }
 
   /// Measured planning time in milliseconds.
   fn planning_ms(&self) -> Option<f64> {
@@ -67,6 +86,8 @@ impl ExplainStat for () {
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeExplain {
   node_li: HashMap<PlanId, NodeStat>,
+  cost_li: HashMap<PlanId, PlanCost>,
+  join_kind_li: HashMap<PlanId, JoinKindPlan>,
   planning_ms: Option<f64>,
   execution_ms: Option<f64>,
   planning_memory_kb: (u64, u64),
@@ -78,6 +99,20 @@ impl RuntimeExplain {
   #[must_use]
   pub fn with_node(mut self, id: PlanId, stat: NodeStat) -> Self {
     self.node_li.insert(id, stat);
+    self
+  }
+
+  /// Registers the CBO estimate of one node.
+  #[must_use]
+  pub fn with_cost(mut self, id: PlanId, cost: PlanCost) -> Self {
+    self.cost_li.insert(id, cost);
+    self
+  }
+
+  /// Registers the physical join algorithm of one node.
+  #[must_use]
+  pub fn with_join_kind(mut self, id: PlanId, kind: JoinKindPlan) -> Self {
+    self.join_kind_li.insert(id, kind);
     self
   }
 
@@ -113,6 +148,12 @@ impl RuntimeExplain {
 impl ExplainStat for RuntimeExplain {
   fn node(&self, id: PlanId) -> NodeStat {
     self.node_li.get(&id).copied().unwrap_or_default()
+  }
+  fn cost(&self, id: PlanId) -> Option<PlanCost> {
+    self.cost_li.get(&id).copied()
+  }
+  fn join_kind(&self, id: PlanId) -> Option<JoinKindPlan> {
+    self.join_kind_li.get(&id).copied()
   }
   fn planning_ms(&self) -> Option<f64> {
     self.planning_ms

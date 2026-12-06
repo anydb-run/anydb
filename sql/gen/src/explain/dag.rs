@@ -1,7 +1,7 @@
 //! TiKV coprocessor DAG model derived from the real pushdown decision.
 
 use anydb_base::{KeyBound, ScopeId};
-use anydb_plan::opt::{DagRuntimeStat, PushdownPlan, TiKvExec};
+use anydb_plan::opt::{DagRuntimeStat, PushdownPlan, ReplicaRead as PlanReplicaRead, TiKvExec};
 
 /// One operator packed into the TiKV coprocessor DAG.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +80,8 @@ pub enum ReplicaReadMode {
   Follower,
   /// Choose per region.
   Mixed,
+  /// Read a learner replica.
+  Learner,
 }
 
 impl ReplicaReadMode {
@@ -89,6 +91,7 @@ impl ReplicaReadMode {
       Self::Leader => "leader",
       Self::Follower => "follower",
       Self::Mixed => "mixed",
+      Self::Learner => "learner",
     }
   }
 }
@@ -137,6 +140,8 @@ pub struct RpcStat {
   pub total_ms: u64,
   /// Time spent waiting on storage, in milliseconds.
   pub process_ms: u64,
+  /// TiKV CPU time attributed to the DAG, in microseconds.
+  pub cpu_us: u64,
 }
 
 /// TiKV coprocessor facts attached to an `EXPLAIN (TIKV)` result.
@@ -179,6 +184,8 @@ impl TiKvDag {
       range_li: range_detail_li(push),
       ..Self::default()
     };
+    dag.replica_read.mode = replica_mode(push.read.replica_read);
+    dag.replica_read.busy_threshold_ms = push.read.busy_threshold_ms;
     if let Some(stat) = stat {
       dag.region_cnt = stat.region_cnt;
       dag.bucket_cnt = stat.bucket_cnt;
@@ -192,7 +199,9 @@ impl TiKvDag {
       };
       dag.replica_read.follower_read = stat.follower_read;
       dag.replica_read.leader_read = stat.leader_read;
-      dag.rc_check_ts = stat.rc_check_ts;
+      if push.read.rc_check_ts {
+        dag.rc_check_ts = stat.rc_check_ts;
+      }
       dag.paging = Paging {
         round: stat.paging_round,
         first_batch_row: stat.paging_first_batch_row,
@@ -213,6 +222,7 @@ impl TiKvDag {
         request_cnt: stat.request_cnt,
         total_ms: stat.total_ms,
         process_ms: stat.process_ms,
+        cpu_us: stat.tikv_cpu_us,
       };
     }
     if dag.paging.first_batch_row == 0 {
@@ -225,6 +235,16 @@ impl TiKvDag {
   /// Whether any coprocessor operator was collected.
   pub fn is_empty(&self) -> bool {
     self.operator_li.is_empty()
+  }
+}
+
+/// Maps the splitter's replica policy onto the rendered mode.
+const fn replica_mode(read: PlanReplicaRead) -> ReplicaReadMode {
+  match read {
+    PlanReplicaRead::Leader => ReplicaReadMode::Leader,
+    PlanReplicaRead::Follower => ReplicaReadMode::Follower,
+    PlanReplicaRead::LeaderAndFollower => ReplicaReadMode::Mixed,
+    PlanReplicaRead::Learner => ReplicaReadMode::Learner,
   }
 }
 
