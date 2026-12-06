@@ -72,6 +72,10 @@ impl SysViewProviderSpi for NoSysViewProvider {
     ""
   }
 
+  fn system_schema_name_of_id(_schema_id: SchemaId) -> Option<&'static str> {
+    None
+  }
+
   fn is_system_relation(_schema: &str, _name: &str) -> bool {
     false
   }

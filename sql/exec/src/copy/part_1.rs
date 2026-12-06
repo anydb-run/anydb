@@ -226,19 +226,17 @@ impl CopyFromExec {
   }
 }
 
-/// PostgreSQL's first normal object OID; lower OIDs name system catalogs.
-const FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
-
-/// Rejects `COPY <virtual relation> FROM`, including billing views.
+/// Rejects `COPY <virtual relation> FROM` for read-only system objects.
 ///
-/// `reject_write` carries the session's read-only diagnostic so this crate
-/// never names a protocol-specific authentication type.
+/// The provider classifies the object, so this crate never assumes an OID
+/// layout or names a protocol-specific authentication type. `reject_write`
+/// carries the session's read-only diagnostic.
 pub fn reject_copy_from_system<P: SysViewHostSpi>(
   oid: u32,
   relation: &str,
   reject_write: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
-  if P::is_billing_view(oid) || oid < FIRST_NORMAL_OBJECT_ID {
+  if P::is_readonly_system_id(oid) {
     return reject_write(relation);
   }
   Ok(())

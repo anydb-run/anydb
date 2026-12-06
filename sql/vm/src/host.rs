@@ -30,7 +30,7 @@ pub trait RoutineHostSpi {
   type Cursor: RoutineCursorSpi;
 
   /// Prepared statement handle owned by this host.
-  type Plan;
+  type Plan: Copy;
 
   /// Parses and plans one statement without executing it.
   fn prepare(

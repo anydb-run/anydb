@@ -87,7 +87,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     timing: Timing,
     event: Event,
     target_col_li: &[ColId],
-    capture: Option<&mut TransitionCapture>,
+    capture: Option<&TransitionCapture>,
   ) -> Result<(), Error<H::Error>> {
     self.checkpoint().await?;
     if !self.set.mask().has(timing, Level::Statement, event) {
@@ -106,7 +106,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         continue;
       }
       if trigger.transition.has_any() {
-        let registered = capture.as_deref().is_some_and(|capture| {
+        let registered = capture.is_some_and(|capture| {
           trigger
             .transition
             .old
@@ -122,7 +122,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
           return Err(EngineError::TransitionMissing.into());
         }
       }
-      let transition = match capture.as_deref() {
+      let transition = match capture {
         Some(capture) if trigger.transition.has_any() => {
           Some(capture.view(&*self.spill, &trigger.transition))
         }
@@ -227,7 +227,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     old: Option<&RowImage>,
     new: Option<&RowImage>,
     target_col_li: &[ColId],
-    capture: Option<&mut TransitionCapture>,
+    capture: Option<&TransitionCapture>,
   ) -> Result<(), Error<H::Error>> {
     check_row_presence(event, old, new)?;
     if let Some(old) = old {
@@ -252,7 +252,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         continue;
       }
       if trigger.transition.has_any() {
-        let registered = capture.as_deref().is_some_and(|capture| {
+        let registered = capture.is_some_and(|capture| {
           trigger
             .transition
             .old
@@ -265,7 +265,6 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
               .is_none_or(|_| capture.new.is_some())
         });
         let Some(table) = capture
-          .as_deref()
           .filter(|_| registered)
           .map(|capture| capture.view(&*self.spill, &trigger.transition))
         else {

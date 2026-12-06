@@ -1,0 +1,347 @@
+use anydb_base::{OwnedDatum, SqlDecimal};
+
+use super::EvalPolicy;
+use crate::{Error, Result};
+
+/// Arithmetic operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArithOp {
+  /// Addition.
+  Add,
+  /// Subtraction.
+  Sub,
+  /// Multiplication.
+  Mul,
+  /// Division.
+  Div,
+  /// Remainder.
+  Rem,
+}
+
+fn signed_width(value: &OwnedDatum) -> Option<u8> {
+  match value {
+    OwnedDatum::Int1(_) => Some(1),
+    OwnedDatum::Int2(_) => Some(2),
+    OwnedDatum::Int4(_) => Some(4),
+    OwnedDatum::Int8(_) => Some(8),
+    OwnedDatum::Int128(_) => Some(16),
+    _ => None,
+  }
+}
+
+fn unsigned_width(value: &OwnedDatum) -> Option<u8> {
+  match value {
+    OwnedDatum::Uint1(_) => Some(1),
+    OwnedDatum::Uint2(_) => Some(2),
+    OwnedDatum::Uint4(_) => Some(4),
+    OwnedDatum::Uint8(_) => Some(8),
+    OwnedDatum::Uint128(_) => Some(16),
+    _ => None,
+  }
+}
+
+pub(super) fn signed_int(value: &OwnedDatum) -> Option<i128> {
+  match value {
+    OwnedDatum::Int1(inner) => Some(i128::from(*inner)),
+    OwnedDatum::Int2(inner) => Some(i128::from(*inner)),
+    OwnedDatum::Int4(inner) => Some(i128::from(*inner)),
+    OwnedDatum::Int8(inner) => Some(i128::from(*inner)),
+    OwnedDatum::Int128(inner) => Some(*inner),
+    _ => None,
+  }
+}
+
+pub(super) fn unsigned_int(value: &OwnedDatum) -> Option<u128> {
+  match value {
+    OwnedDatum::Uint1(inner) => Some(u128::from(*inner)),
+    OwnedDatum::Uint2(inner) => Some(u128::from(*inner)),
+    OwnedDatum::Uint4(inner) => Some(u128::from(*inner)),
+    OwnedDatum::Uint8(inner) => Some(u128::from(*inner)),
+    OwnedDatum::Uint128(inner) => Some(*inner),
+    _ => None,
+  }
+}
+
+fn i128_arith(op: ArithOp, left: i128, right: i128, div_null: bool) -> Result<Option<i128>> {
+  let value = match op {
+    ArithOp::Add => left.checked_add(right),
+    ArithOp::Sub => left.checked_sub(right),
+    ArithOp::Mul => left.checked_mul(right),
+    ArithOp::Div => {
+      if right == 0 {
+        return Ok(if div_null {
+          None
+        } else {
+          return Err(Error::DivisionByZero);
+        });
+      }
+      left.checked_div(right)
+    }
+    ArithOp::Rem => {
+      if right == 0 {
+        return Ok(if div_null {
+          None
+        } else {
+          return Err(Error::DivisionByZero);
+        });
+      }
+      // `i128::MIN % -1` overflows the hardware operation but is zero.
+      if left == i128::MIN && right == -1 {
+        Some(0)
+      } else {
+        left.checked_rem(right)
+      }
+    }
+  };
+  Ok(value)
+}
+
+fn u128_arith(op: ArithOp, left: u128, right: u128, div_null: bool) -> Result<Option<u128>> {
+  let value = match op {
+    ArithOp::Add => left.checked_add(right),
+    ArithOp::Sub => left.checked_sub(right),
+    ArithOp::Mul => left.checked_mul(right),
+    ArithOp::Div => {
+      if right == 0 {
+        return Ok(if div_null {
+          None
+        } else {
+          return Err(Error::DivisionByZero);
+        });
+      }
+      left.checked_div(right)
+    }
+    ArithOp::Rem => {
+      if right == 0 {
+        return Ok(if div_null {
+          None
+        } else {
+          return Err(Error::DivisionByZero);
+        });
+      }
+      left.checked_rem(right)
+    }
+  };
+  Ok(value)
+}
+
+fn signed_datum(width: u8, value: i128, saturate: bool) -> Result<OwnedDatum> {
+  let (min, max) = match width {
+    1 => (i128::from(i8::MIN), i128::from(i8::MAX)),
+    2 => (i128::from(i16::MIN), i128::from(i16::MAX)),
+    4 => (i128::from(i32::MIN), i128::from(i32::MAX)),
+    8 => (i128::from(i64::MIN), i128::from(i64::MAX)),
+    _ => {
+      return Ok(OwnedDatum::Int128(value));
+    }
+  };
+  if value < min || value > max {
+    if !saturate {
+      return Err(Error::Overflow);
+    }
+    let clamped = value.clamp(min, max);
+    return Ok(match width {
+      1 => OwnedDatum::Int1(clamped as i8),
+      2 => OwnedDatum::Int2(clamped as i16),
+      4 => OwnedDatum::Int4(clamped as i32),
+      _ => OwnedDatum::Int8(clamped as i64),
+    });
+  }
+  Ok(match width {
+    1 => OwnedDatum::Int1(value as i8),
+    2 => OwnedDatum::Int2(value as i16),
+    4 => OwnedDatum::Int4(value as i32),
+    _ => OwnedDatum::Int8(value as i64),
+  })
+}
+
+fn unsigned_datum(width: u8, value: u128, saturate: bool) -> Result<OwnedDatum> {
+  let max = match width {
+    1 => u128::from(u8::MAX),
+    2 => u128::from(u16::MAX),
+    4 => u128::from(u32::MAX),
+    8 => u128::from(u64::MAX),
+    _ => return Ok(OwnedDatum::Uint128(value)),
+  };
+  if value > max {
+    if !saturate {
+      return Err(Error::Overflow);
+    }
+    return Ok(match width {
+      1 => OwnedDatum::Uint1(u8::MAX),
+      2 => OwnedDatum::Uint2(u16::MAX),
+      4 => OwnedDatum::Uint4(u32::MAX),
+      _ => OwnedDatum::Uint8(u64::MAX),
+    });
+  }
+  Ok(match width {
+    1 => OwnedDatum::Uint1(value as u8),
+    2 => OwnedDatum::Uint2(value as u16),
+    4 => OwnedDatum::Uint4(value as u32),
+    _ => OwnedDatum::Uint8(value as u64),
+  })
+}
+
+pub(super) fn numeric_of(value: &OwnedDatum) -> Option<SqlDecimal> {
+  match value {
+    OwnedDatum::Int1(v) => Some(SqlDecimal::from(i128::from(*v))),
+    OwnedDatum::Int2(v) => Some(SqlDecimal::from(i128::from(*v))),
+    OwnedDatum::Int4(v) => Some(SqlDecimal::from(i128::from(*v))),
+    OwnedDatum::Int8(v) => Some(SqlDecimal::from(i128::from(*v))),
+    OwnedDatum::Int128(v) => Some(SqlDecimal::from(*v)),
+    OwnedDatum::Uint1(v) => Some(SqlDecimal::from(u128::from(*v))),
+    OwnedDatum::Uint2(v) => Some(SqlDecimal::from(u128::from(*v))),
+    OwnedDatum::Uint4(v) => Some(SqlDecimal::from(u128::from(*v))),
+    OwnedDatum::Uint8(v) => Some(SqlDecimal::from(u128::from(*v))),
+    OwnedDatum::Uint128(v) => Some(SqlDecimal::from(*v)),
+    OwnedDatum::Numeric(v) => Some(v.clone()),
+    _ => None,
+  }
+}
+
+fn numeric_arith(
+  op: ArithOp,
+  left: &OwnedDatum,
+  right: &OwnedDatum,
+  div_null: bool,
+) -> Result<OwnedDatum> {
+  let (Some(left), Some(right)) = (numeric_of(left), numeric_of(right)) else {
+    return Err(Error::TypeMismatch);
+  };
+  let value = match op {
+    ArithOp::Add => left.add_ref(&right),
+    ArithOp::Sub => left.sub_ref(&right),
+    ArithOp::Mul => left.mul_ref(&right),
+    ArithOp::Div => match left.div_ref(&right) {
+      Some(value) => value,
+      None if div_null => return Ok(OwnedDatum::Null),
+      None => return Err(Error::DivisionByZero),
+    },
+    ArithOp::Rem => return Err(Error::TypeMismatch),
+  };
+  Ok(OwnedDatum::Numeric(value))
+}
+
+fn arith_f64(op: ArithOp, left: f64, right: f64, div_null: bool) -> Result<OwnedDatum> {
+  let value = match op {
+    ArithOp::Add => left + right,
+    ArithOp::Sub => left - right,
+    ArithOp::Mul => left * right,
+    ArithOp::Div | ArithOp::Rem if right == 0.0 => {
+      return if div_null {
+        Ok(OwnedDatum::Null)
+      } else {
+        Err(Error::DivisionByZero)
+      };
+    }
+    ArithOp::Div => left / right,
+    ArithOp::Rem => left % right,
+  };
+  Ok(OwnedDatum::Float8(value))
+}
+
+pub(super) fn arithmetic(
+  op: ArithOp,
+  left: OwnedDatum,
+  right: OwnedDatum,
+  policy: EvalPolicy,
+) -> Result<OwnedDatum> {
+  if policy.is_null(&left) || policy.is_null(&right) {
+    return Ok(OwnedDatum::Null);
+  }
+  let div_null = policy.div_by_zero_null;
+  let saturate = policy.overflow_saturate;
+  if let (Some(a), Some(b)) = (signed_int(&left), signed_int(&right)) {
+    let width = signed_width(&left)
+      .unwrap_or(16)
+      .max(signed_width(&right).unwrap_or(16));
+    return match i128_arith(op, a, b, div_null)? {
+      Some(value) => signed_datum(width, value, saturate),
+      None => Ok(OwnedDatum::Null),
+    };
+  }
+  if let (Some(a), Some(b)) = (unsigned_int(&left), unsigned_int(&right)) {
+    let width = unsigned_width(&left)
+      .unwrap_or(16)
+      .max(unsigned_width(&right).unwrap_or(16));
+    return match u128_arith(op, a, b, div_null)? {
+      Some(value) => unsigned_datum(width, value, saturate),
+      None => Ok(OwnedDatum::Null),
+    };
+  }
+  if let (Some(signed), Some(unsigned)) = (signed_int(&left), unsigned_int(&right)) {
+    return if signed < 0 {
+      let unsigned = i128::try_from(unsigned).map_err(|_| Error::ValueOutOfRange)?;
+      match i128_arith(op, signed, unsigned, div_null)? {
+        Some(value) => signed_datum(16, value, saturate),
+        None => Ok(OwnedDatum::Null),
+      }
+    } else {
+      match u128_arith(op, signed as u128, unsigned, div_null)? {
+        Some(value) => unsigned_datum(16, value, saturate),
+        None => Ok(OwnedDatum::Null),
+      }
+    };
+  }
+  if let (Some(unsigned), Some(signed)) = (unsigned_int(&left), signed_int(&right)) {
+    return if signed < 0 {
+      let unsigned = i128::try_from(unsigned).map_err(|_| Error::ValueOutOfRange)?;
+      match i128_arith(op, unsigned, signed, div_null)? {
+        Some(value) => signed_datum(16, value, saturate),
+        None => Ok(OwnedDatum::Null),
+      }
+    } else {
+      match u128_arith(op, unsigned, signed as u128, div_null)? {
+        Some(value) => unsigned_datum(16, value, saturate),
+        None => Ok(OwnedDatum::Null),
+      }
+    };
+  }
+  if matches!(left, OwnedDatum::Numeric(_)) || matches!(right, OwnedDatum::Numeric(_)) {
+    return numeric_arith(op, &left, &right, div_null);
+  }
+  match (&left, &right) {
+    (OwnedDatum::Float4(a), OwnedDatum::Float4(b)) => {
+      arith_f64(op, f64::from(*a), f64::from(*b), div_null)
+    }
+    (OwnedDatum::Float4(a), OwnedDatum::Float8(b)) => arith_f64(op, f64::from(*a), *b, div_null),
+    (OwnedDatum::Float8(a), OwnedDatum::Float4(b)) => arith_f64(op, *a, f64::from(*b), div_null),
+    (OwnedDatum::Float8(a), OwnedDatum::Float8(b)) => arith_f64(op, *a, *b, div_null),
+    _ if matches!(left, OwnedDatum::Float4(_) | OwnedDatum::Float8(_))
+      || matches!(right, OwnedDatum::Float4(_) | OwnedDatum::Float8(_)) =>
+    {
+      let a = float_of(&left).ok_or(Error::TypeMismatch)?;
+      let b = float_of(&right).ok_or(Error::TypeMismatch)?;
+      arith_f64(op, a, b, div_null)
+    }
+    _ => Err(Error::TypeMismatch),
+  }
+}
+
+pub(super) fn float_of(value: &OwnedDatum) -> Option<f64> {
+  match value {
+    OwnedDatum::Float4(v) => Some(f64::from(*v)),
+    OwnedDatum::Float8(v) => Some(*v),
+    _ => signed_int(value)
+      .map(|v| v as f64)
+      .or_else(|| unsigned_int(value).map(|v| v as f64)),
+  }
+}
+
+pub(super) fn negate(value: &OwnedDatum, policy: EvalPolicy) -> Result<OwnedDatum> {
+  if policy.is_null(value) {
+    return Ok(OwnedDatum::Null);
+  }
+  let out = match value {
+    OwnedDatum::Int1(inner) => signed_datum(1, -i128::from(*inner), policy.overflow_saturate)?,
+    OwnedDatum::Int2(inner) => signed_datum(2, -i128::from(*inner), policy.overflow_saturate)?,
+    OwnedDatum::Int4(inner) => signed_datum(4, -i128::from(*inner), policy.overflow_saturate)?,
+    OwnedDatum::Int8(inner) => signed_datum(8, -i128::from(*inner), policy.overflow_saturate)?,
+    OwnedDatum::Int128(inner) => OwnedDatum::Int128(inner.checked_neg().ok_or(Error::Overflow)?),
+    OwnedDatum::Numeric(inner) => OwnedDatum::Numeric(inner.neg_val()),
+    OwnedDatum::Float4(inner) => OwnedDatum::Float4(-inner),
+    OwnedDatum::Float8(inner) => OwnedDatum::Float8(-inner),
+    _ => return Err(Error::TypeMismatch),
+  };
+  Ok(out)
+}

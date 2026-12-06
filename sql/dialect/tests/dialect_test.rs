@@ -4,9 +4,9 @@ use std::io::Error as IoError;
 
 use anydb_base::{DatabaseId, EngineKind, Error, SchemaId, TimeoutKind};
 use anydb_sql_dialect::{
-  DefaultNullOrder, DmlCoercion, LiteralEscape, MariaDbDialect, NamespaceModel, OracleDialect,
-  OverflowMode, PgDialect, PushdownFeature, QuoteStyle, SqlDialect, SysViewProviderSpi,
-  TriggerOrder, TxnDdlMode,
+  DefaultNullOrder, DmlCoercion, LiteralEscape, MariaDbDialect, NamespaceModel, NoSysView,
+  OracleDialect, OverflowMode, PgDialect, PushdownFeature, QuoteStyle, SqlDialect,
+  SysViewProviderSpi, TriggerOrder, TxnDdlMode,
 };
 
 fn normalize_ident<D: SqlDialect>(raw: &str, quoted: bool) -> String {
@@ -328,6 +328,12 @@ impl SysViewProviderSpi for LocalProvider {
   fn is_readonly_system_id(id: u32) -> bool {
     id < 16_384
   }
+}
+
+#[test]
+fn no_sys_view_has_no_named_system_schema() {
+  assert!(NoSysView::system_schema_name_of_id(SchemaId::new(0)).is_none());
+  assert!(NoSysView::system_schema_name_of_id(SchemaId::new(1)).is_none());
 }
 
 #[test]

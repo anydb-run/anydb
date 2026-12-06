@@ -13,14 +13,15 @@ use anydb_catalog::{
 use anydb_exec::{
   AnalyzeExec, AutoIdCache, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat, CopyFromExec,
   DataRow, DeleteCfg, DeleteExec, Error, ExecContext, InsertCfg, InsertExec, MergeActionSpec,
-  MergeCfg, MergeExec, MergeWhen, NoSysViewProvider, PhysExec, Predicate, ReturningSpec,
-  ScalarExpr, UpdateCfg, UpdateExec, ValuesExec, copy_to_text, decode_analyze_resp,
-  deferred_auto_id, parse_copy, reject_copy_from_system, stats_key, validate_timeout_set,
+  MergeCfg, MergeExec, MergeWhen, NoSysViewProvider, PhysExec, Predicate, Result as ExecResult,
+  ReturningSpec, ScalarExpr, SysViewHostSpi, UpdateCfg, UpdateExec, ValuesExec, copy_to_text,
+  decode_analyze_resp, deferred_auto_id, parse_copy, reject_copy_from_system, stats_key,
+  validate_timeout_set,
 };
 use anydb_index::Handle;
 use anydb_kv::{KvBackend, MockCluster, MockTiKvClient, TxnCfg, TxnMode};
 use anydb_plan::opt::AnalyzePlan;
-use anydb_sql_dialect::PgDialect;
+use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};

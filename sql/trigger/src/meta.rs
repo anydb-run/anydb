@@ -1,9 +1,10 @@
 //! Trigger descriptors, event bitmaps and the name-ordered dispatch table.
 //!
 //! Dialects fire triggers of one phase either in `tgname` byte order or in
-//! [`TriggerSet`] keeps a single name-sorted vector plus one index list per
-//! `(timing, level, event)` phase. [`TriggerMask`] compresses those 24 phases
-//! into a `u32`: a relation with no triggers is rejected by one bitwise AND.
+//! firing order, as selected by [`TriggerOrder`]. [`TriggerSet`] keeps a single
+//! name-sorted vector plus one index list per `(timing, level, event)` phase.
+//! [`TriggerMask`] compresses those 24 phases into a `u32`: a relation with no
+//! triggers is rejected by one bitwise AND.
 
 use core::fmt;
 

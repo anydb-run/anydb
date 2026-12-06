@@ -325,7 +325,7 @@ impl Fixture {
     old: Option<&RowImage>,
     new: Option<&RowImage>,
     target_col_li: &[ColId],
-    capture: Option<&mut TransitionCapture>,
+    capture: Option<&TransitionCapture>,
   ) -> Result<(), Error<TestError>> {
     block_on(
       self
@@ -352,7 +352,7 @@ impl Fixture {
     timing: Timing,
     event: Event,
     changed_col_li: &[ColId],
-    capture: Option<&mut TransitionCapture>,
+    capture: Option<&TransitionCapture>,
   ) -> Result<(), Error<TestError>> {
     block_on(
       self
@@ -928,7 +928,7 @@ fn statement_transition_capture_streams_spilled_row() {
   let segment_cnt = new_capture.segment_cnt();
   assert!(segment_cnt >= 1);
 
-  fx.fire_statement(Timing::After, Event::Insert, &[], Some(&mut capture))
+  fx.fire_statement(Timing::After, Event::Insert, &[], Some(&capture))
     .unwrap();
   assert_eq!(fx.host.scanned_cnt, Some(5));
   assert_eq!(fx.host.fired_name_li(), vec!["audit"]);
@@ -962,7 +962,7 @@ fn row_transition_table_is_visible_at_statement_end() {
     Some(&old),
     Some(&new),
     &[ColId::new(1)],
-    Some(&mut capture),
+    Some(&capture),
   )
   .unwrap();
   assert_eq!(fx.host.scanned_cnt, Some(2));
@@ -996,7 +996,7 @@ fn transition_view_exposes_only_declared_relation() {
   let old = RowImage::new(vec![OwnedDatum::Int4(1)]);
   let new = RowImage::new(vec![OwnedDatum::Int4(2)]);
   fx.capture_row(&mut capture, Some(old), Some(new)).unwrap();
-  fx.fire_statement(Timing::After, Event::Update, &[], Some(&mut capture))
+  fx.fire_statement(Timing::After, Event::Update, &[], Some(&capture))
     .unwrap();
   assert_eq!(fx.host.scanned_cnt, Some(1));
 }

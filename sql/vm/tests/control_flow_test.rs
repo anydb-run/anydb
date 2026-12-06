@@ -8,8 +8,8 @@ use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
   ArithOp, AssignStmt, CompareOp, Diagnostic, Error, ExceptionHandler, ExceptionWhen, ExecuteStmt,
   FetchCursorStmt, ForStmt, HandlerKind, HostExpr, IfBranch, IfStmt, LogicalOp, OpenCursorStmt,
-  RaiseStmt, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutinePlace,
-  RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue, WhileStmt,
+  RaiseStmt, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput,
+  RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue, WhileStmt,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -76,18 +76,18 @@ impl DemoHost {
 
 impl RoutineHostSpi for DemoHost {
   type Cursor = DemoCursor;
-  type Plan = String;
+  type Plan = u32;
 
-  async fn prepare(&mut self, sql: &str, _arg_li: &[OwnedDatum]) -> Result<Self::Plan> {
-    Ok(sql.to_owned())
+  async fn prepare(&mut self, _sql: &str, _arg_li: &[OwnedDatum]) -> Result<Self::Plan> {
+    Ok(0)
   }
 
-  async fn exec_plan(&mut self, plan: &Self::Plan) -> Result<u64> {
-    Ok(plan.len() as u64)
+  async fn exec_plan(&mut self, _plan: &Self::Plan) -> Result<u64> {
+    Ok(0)
   }
 
-  async fn open_cursor_plan(&mut self, plan: Self::Plan) -> Result<Self::Cursor> {
-    self.open_cursor(&plan, &[]).await
+  async fn open_cursor_plan(&mut self, _plan: Self::Plan) -> Result<Self::Cursor> {
+    self.open_cursor("", &[]).await
   }
 
   async fn eval_expr(&mut self, _expr: &HostExpr) -> Result<OwnedDatum> {
@@ -237,7 +237,10 @@ fn labelled_loop_honours_continue_and_exit() {
   vm.scope_mut()
     .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false)
     .expect("counter declaration succeeds");
-  assert!(block_on(vm.run(&body)).expect("loop terminates").is_none());
+  assert_eq!(
+    block_on(vm.run(&body)).expect("loop terminates"),
+    RoutineOutput::Void
+  );
   assert_eq!(
     vm.scope().lookup("n"),
     Some(&VarValue::Scalar(OwnedDatum::Int8(4)))
@@ -316,7 +319,10 @@ fn return_stops_the_routine() {
     exec("after"),
   ]);
   let mut vm = RoutineVm::new(DemoHost::default());
-  assert_eq!(block_on(vm.run(&body)), Ok(Some(OwnedDatum::Int8(5))));
+  assert_eq!(
+    block_on(vm.run(&body)),
+    Ok(RoutineOutput::Scalar(OwnedDatum::Int8(5)))
+  );
   assert_eq!(vm.host().count("before"), 1);
   assert_eq!(vm.host().count("after"), 0);
 }
@@ -361,10 +367,9 @@ fn exception_handler_sees_block_variable_and_rolls_back() {
   };
 
   let mut vm = RoutineVm::new(DemoHost::default());
-  assert!(
-    block_on(vm.run(&body))
-      .expect("handler catches the condition")
-      .is_none()
+  assert_eq!(
+    block_on(vm.run(&body)).expect("handler catches the condition"),
+    RoutineOutput::Void
   );
   assert_eq!(vm.host().executed_li.len(), 1);
   assert_eq!(vm.host().executed_li[0].1, vec![OwnedDatum::Int8(7)]);

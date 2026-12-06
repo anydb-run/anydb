@@ -144,6 +144,8 @@ pub struct RoutineVm<H: RoutineHostSpi, D: SqlDialect> {
   abort: Option<AbortToken>,
   step_cnt: u64,
   max_step_cnt: u64,
+  cfg: CallCfg,
+  max_frame_depth: usize,
   _dialect: PhantomData<D>,
 }
 
@@ -170,6 +172,8 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       abort: None,
       step_cnt: 0,
       max_step_cnt: 0,
+      cfg: CallCfg::default(),
+      max_frame_depth: 0,
       _dialect: PhantomData,
     }
   }
@@ -181,9 +185,37 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     self
   }
 
+  /// Attaches the frozen invocation configuration.
+  ///
+  /// A non-zero [`CallCfg::instruction_budget`] becomes the default statement
+  /// budget unless [`Self::set_instruction_budget`] overrides it afterwards.
+  #[must_use]
+  pub fn with_call_cfg(mut self, cfg: CallCfg) -> Self {
+    if cfg.instruction_budget != 0 {
+      self.max_step_cnt = cfg.instruction_budget;
+    }
+    self.cfg = cfg;
+    self
+  }
+
+  /// Borrows the invocation configuration attached to this VM.
+  pub fn call_cfg(&self) -> &CallCfg {
+    &self.cfg
+  }
+
   /// Caps the number of executed statements; `0` disables the cap.
   pub fn set_instruction_budget(&mut self, max_step_cnt: u64) {
     self.max_step_cnt = max_step_cnt;
+  }
+
+  /// Caps the number of live block and loop frames; `0` disables the cap.
+  pub fn set_max_frame_depth(&mut self, max_frame_depth: usize) {
+    self.max_frame_depth = max_frame_depth;
+  }
+
+  /// Maximum number of live block and loop frames; `0` means unlimited.
+  pub fn max_frame_depth(&self) -> usize {
+    self.max_frame_depth
   }
 
   /// Borrows the host.
@@ -257,8 +289,8 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     Ok(())
   }
 
-  /// Runs one routine block and returns its `RETURN` value.
-  pub async fn run(&mut self, block: &RoutineBlock) -> Result<Option<OwnedDatum>> {
+  /// Runs one routine block and returns its frozen [`RoutineOutput`].
+  pub async fn run(&mut self, block: &RoutineBlock) -> Result<RoutineOutput> {
     let mut frame_li = vec![Frame::Block(BlockFrame::new(
       block,
       self.cursor_li.len(),
@@ -266,17 +298,34 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     ))];
     loop {
       self.checkpoint().await?;
+      if self.max_frame_depth != 0 && frame_li.len() > self.max_frame_depth {
+        return Err(Error::DepthLimit);
+      }
       let Some(frame) = frame_li.last() else {
-        return Ok(None);
+        return Ok(self.finish_output(None));
       };
       match frame {
         Frame::Loop(_) => self.step_loop(&mut frame_li).await?,
         Frame::Block(_) => {
           if let Some(value) = self.step_block(&mut frame_li).await? {
-            return Ok(value);
+            return Ok(self.finish_output(value));
           }
         }
       }
+    }
+  }
+
+  /// Combines a `RETURN` value with accumulated `RETURN NEXT` or record output.
+  fn finish_output(&mut self, value: Option<OwnedDatum>) -> RoutineOutput {
+    if let Some(record) = self.return_record.take() {
+      return RoutineOutput::Record(record);
+    }
+    if !self.output_row_li.is_empty() {
+      return RoutineOutput::Set(take(&mut self.output_row_li));
+    }
+    match value {
+      Some(value) => RoutineOutput::Scalar(value),
+      None => RoutineOutput::Void,
     }
   }
 

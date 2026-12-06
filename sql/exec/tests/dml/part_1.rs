@@ -189,6 +189,65 @@ fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
   Ok(())
 }
 
+/// Provider that classifies tenant metering objects as read-only.
+struct SystemIdProvider;
+
+impl SysViewProviderSpi for SystemIdProvider {
+  fn is_system_schema(_schema: &str) -> bool {
+    false
+  }
+
+  fn implicit_system_schema() -> Option<&'static str> {
+    None
+  }
+
+  fn system_schema_id() -> SchemaId {
+    SchemaId::new(0)
+  }
+
+  fn system_schema_name() -> &'static str {
+    ""
+  }
+
+  fn is_system_relation(_schema: &str, _name: &str) -> bool {
+    false
+  }
+
+  fn is_billing_view(_view_id: u32) -> bool {
+    false
+  }
+
+  fn is_tenant_scope_view(_view_id: u32) -> bool {
+    false
+  }
+
+  fn is_readonly_system_id(id: u32) -> bool {
+    id < 16_384 || id == 9_005
+  }
+}
+
+impl SysViewHostSpi for SystemIdProvider {
+  fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
+    Err(Error::Invalid("system context is missing"))
+  }
+
+  fn resolve_relation_id(&self, text: &str) -> ExecResult<u32> {
+    Err(Error::UnknownRelation(text.to_owned()))
+  }
+
+  fn setting(&self, _name: &str) -> Option<String> {
+    None
+  }
+
+  fn scan_row_li(&self, view_id: u32) -> ExecResult<Vec<DataRow>> {
+    Err(Error::UnknownRelation(view_id.to_string()))
+  }
+
+  fn eval_typeof(&self, _value: &OwnedDatum, _fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
+    Err(Error::Invalid("system context is missing"))
+  }
+}
+
 #[test]
 fn tenant_ceiling_rejects_child_set() {
   let mut tenant = TenantMeta::default();
@@ -199,7 +258,7 @@ fn tenant_ceiling_rejects_child_set() {
   let zero = validate_timeout_set(TimeoutKind::Statement, 0, &tenant).expect_err("zero");
   assert_eq!(zero.sqlstate(), "42501");
 
-  let error = reject_copy_from_system::<NoSysViewProvider>(9005, "pg_billing_current", |_| {
+  let error = reject_copy_from_system::<SystemIdProvider>(9005, "pg_billing_current", |_| {
     Err(Error::SysView {
       sqlstate: "42501",
       message: String::from("virtual system relations are read-only"),

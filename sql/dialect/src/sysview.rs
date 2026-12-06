@@ -37,7 +37,8 @@ pub trait SysViewProviderSpi: 'static {
 
   /// Canonical name of the system schema carrying `schema_id`.
   fn system_schema_name_of_id(schema_id: SchemaId) -> Option<&'static str> {
-    (schema_id == Self::system_schema_id()).then(Self::system_schema_name)
+    (!Self::system_schema_name().is_empty() && schema_id == Self::system_schema_id())
+      .then(Self::system_schema_name)
   }
 
   /// Whether `schema.name` is a synthesized system relation.
@@ -75,6 +76,10 @@ impl SysViewProviderSpi for NoSysView {
 
   fn system_schema_name() -> &'static str {
     ""
+  }
+
+  fn system_schema_name_of_id(_schema_id: SchemaId) -> Option<&'static str> {
+    None
   }
 
   fn is_system_relation(_schema: &str, _name: &str) -> bool {

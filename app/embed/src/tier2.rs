@@ -1426,7 +1426,7 @@ impl Tier2State {
     event: Event,
     timing: Timing,
     host: &mut PlSessionHost,
-    capture: Option<&mut TransitionCapture>,
+    capture: Option<&TransitionCapture>,
   ) -> Result<u64, Tier2Error> {
     let mut trig_host = TriggerHostImpl {
       func_li: &self.func_map,
@@ -1463,7 +1463,7 @@ impl Tier2State {
       event,
       timing,
       host,
-      mut capture,
+      capture,
       engine,
       budget,
     } = req;
@@ -1484,7 +1484,7 @@ impl Tier2State {
       // The savepoint discards the whole phase, so rerunning every trigger in
       // it cannot duplicate an earlier trigger's staged writes.
       let attempt = self
-        .fire_statement_once(&set, meta, event, timing, host, capture.as_deref_mut())
+        .fire_statement_once(&set, meta, event, timing, host, capture.as_deref())
         .await;
       match attempt {
         Ok(fired) => {
@@ -1594,7 +1594,7 @@ impl Tier2State {
       new,
       target_col_li,
       host,
-      mut capture,
+      capture,
       engine,
       budget,
     } = req;
@@ -1631,7 +1631,7 @@ impl Tier2State {
           ReplRole::Origin,
         );
         runner
-          .after_row(event, old, new, target_col_li, capture.as_deref_mut())
+          .after_row(event, old, new, target_col_li, capture.as_deref())
           .await
           .map_err(trigger_host_error)
       };
