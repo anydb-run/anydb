@@ -2,6 +2,7 @@
 
 use core::{cmp::Ordering, str::from_utf8};
 
+use ihash::{HashSet, HashSetExt};
 use itoa::Buffer;
 
 use super::{
@@ -281,6 +282,9 @@ impl<'a> JsonbRef<'a> {
         true
       }
       (KIND_ARRAY, KIND_ARRAY) => {
+        if l_cnt.saturating_mul(r_cnt) > 256 {
+          return self.array_contains_indexed(l_cnt, &needle, r_cnt, depth);
+        }
         for r_idx in 0..r_cnt {
           let Some(r_item) = needle.entry(r_idx) else {
             return false;
@@ -319,6 +323,39 @@ impl<'a> JsonbRef<'a> {
       },
       _ => false,
     }
+  }
+
+  /// Indexes left scalars by canonical key so large array `@>` stays `O(N + M)`.
+  fn array_contains_indexed(
+    &self,
+    l_cnt: usize,
+    needle: &Self,
+    r_cnt: usize,
+    depth: usize,
+  ) -> bool {
+    let mut scalar_set: HashSet<Vec<u8>> = HashSet::with_capacity(l_cnt);
+    let (mut container_li, mut probe) = (Vec::new(), Vec::new());
+    for l_item in (0..l_cnt).filter_map(|l_idx| self.entry(l_idx)) {
+      if l_item.tag == TAG_CONTAINER {
+        container_li.push(l_item);
+        continue;
+      }
+      probe.clear();
+      l_item.write_canonical_json(&mut probe);
+      scalar_set.insert(probe.clone());
+    }
+    (0..r_cnt).all(|r_idx| {
+      let Some(r_item) = needle.entry(r_idx) else {
+        return false;
+      };
+      if r_item.tag == TAG_CONTAINER {
+        let hit = |&l_item| val_contains(l_item, r_item, depth);
+        return container_li.iter().any(hit);
+      }
+      probe.clear();
+      r_item.write_canonical_json(&mut probe);
+      scalar_set.contains(&probe)
+    })
   }
 
   /// Formats the container as canonical UTF-8 JSON text into `out`.

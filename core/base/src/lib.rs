@@ -74,4 +74,4 @@ pub use timeout::{
   EffectiveTimeout, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, resolve_conn_limit,
 };
 pub use usage::UsageSlice;
-pub use version::{TSO_LOGICAL_BITS, Tso};
+pub use version::{TSO_LOGICAL_BIT, Tso};

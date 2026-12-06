@@ -251,3 +251,98 @@ fn scalar_array_round_trip_stays_indexed() {
   let parsed = SqlArray::parse_pg_text(SqlType::Int4, text.as_bytes()).unwrap();
   assert_eq!(parsed, array);
 }
+
+/// Joins already-encoded JSON tokens into one array document text.
+fn array_text(text_li: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+  let mut out = String::from("[");
+  for (idx, text) in text_li.into_iter().enumerate() {
+    if idx != 0 {
+      out.push(',');
+    }
+    out.push_str(text.as_ref());
+  }
+  out.push(']');
+  out
+}
+
+fn jsonb(text: &str) -> JsonbDoc {
+  JsonbDoc::from_json_str(text).unwrap()
+}
+
+#[test]
+fn large_array_contains_indexed_number() {
+  let mut left_li: Vec<String> = (0..300).map(|value| value.to_string()).collect();
+  left_li.push("1e50000".to_owned());
+  let left = jsonb(&array_text(left_li));
+
+  let mut needle_li: Vec<String> = (0..18).map(|idx| (idx * 7).to_string()).collect();
+  needle_li.push("1.0".to_owned());
+  needle_li.push("10e49999".to_owned());
+  // 301 * 20 exceeds 256, so the indexed branch handles the needle.
+  assert!(left.as_ref().array_len().unwrap() * needle_li.len() > 256);
+  assert!(
+    left
+      .as_ref()
+      .contains(jsonb(&array_text(needle_li)).as_ref())
+  );
+
+  // A single absent scalar still takes the indexed branch (301 * 1 > 256).
+  assert!(!left.as_ref().contains(jsonb("[1.5]").as_ref()));
+  // Numbers and strings never match across kinds.
+  assert!(!left.as_ref().contains(jsonb(r#"["1"]"#).as_ref()));
+}
+
+#[test]
+fn large_array_contains_indexed_mixed_value() {
+  let mut left_li: Vec<String> = (0..292).map(|value| value.to_string()).collect();
+  left_li.extend(
+    [
+      r#""alpha""#,
+      "true",
+      "false",
+      "null",
+      r#"{"k":1}"#,
+      "[1,2]",
+      "1e50000",
+      "1.0",
+    ]
+    .map(str::to_owned),
+  );
+  let left = jsonb(&array_text(left_li));
+
+  let needle_li = [
+    "0",
+    "31",
+    "287",
+    "1.0",
+    "10e49999",
+    r#""alpha""#,
+    "true",
+    "false",
+    "null",
+    r#"{"k":1.0}"#,
+    "[1,2]",
+    "[1.0,2.0]",
+    r#"{"k":1}"#,
+    "6",
+    "100",
+    "150",
+    "200",
+    "291",
+    "42",
+    "84",
+  ];
+  // 300 * 20 exceeds 256, so the indexed branch handles the needle.
+  assert!(left.as_ref().array_len().unwrap() * needle_li.len() > 256);
+  assert!(
+    left
+      .as_ref()
+      .contains(jsonb(&array_text(needle_li)).as_ref())
+  );
+
+  // A JSON string never matches JSON null or a number with the same spelling.
+  assert!(!left.as_ref().contains(jsonb(r#"["null"]"#).as_ref()));
+  assert!(!left.as_ref().contains(jsonb(r#"["1"]"#).as_ref()));
+  // One absent element rejects the whole needle.
+  assert!(!left.as_ref().contains(jsonb(r#"["alpha",9999]"#).as_ref()));
+}

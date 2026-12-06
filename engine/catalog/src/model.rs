@@ -907,7 +907,7 @@ pub const SCHEMA_VER_LEN: usize = 16;
 /// Milliseconds of the PD TSO physical clock encoded in a timestamp.
 #[inline]
 pub const fn tso_physical_ms(ts: u64) -> u64 {
-  ts >> anydb_base::TSO_LOGICAL_BITS
+  ts >> anydb_base::TSO_LOGICAL_BIT
 }
 
 /// Per-keyspace GC coordinator lease.

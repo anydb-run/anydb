@@ -2,7 +2,7 @@
 //! PostgreSQL log sequence numbers.
 //!
 //! TiKV allocates a monotonically increasing 64-bit TSO whose physical part is
-//! Unix milliseconds and whose low [`anydb_base::TSO_LOGICAL_BITS`] bits are a
+//! Unix milliseconds and whose low [`anydb_base::TSO_LOGICAL_BIT`] bits are a
 //! logical counter. A commit timestamp is therefore a dense total order over
 //! committed transactions. PostgreSQL only needs an LSN to be monotonic, so the
 //! codec maps
@@ -105,7 +105,7 @@ impl LsnTsoCodec {
   /// TiKV TSO physical bits are Unix milliseconds; PostgreSQL pgoutput carries
   /// Unix microseconds relative to 2000-01-01.
   pub fn commit_time_micro(commit_ts: u64) -> i64 {
-    let physical_ms = (commit_ts >> anydb_base::TSO_LOGICAL_BITS) as i64;
+    let physical_ms = (commit_ts >> anydb_base::TSO_LOGICAL_BIT) as i64;
     // A mock or non-epoch TSO can predate 2000-01-01 and make the difference
     // negative; PostgreSQL timestamps start at the 2000 epoch, so clamp it.
     physical_ms
@@ -126,7 +126,7 @@ impl LsnTsoCodec {
 /// PD clock rather than a node-local wall clock.
 #[inline]
 pub fn tso_physical_ms(tso: u64) -> u64 {
-  tso >> anydb_base::TSO_LOGICAL_BITS
+  tso >> anydb_base::TSO_LOGICAL_BIT
 }
 
 /// Stable `IDENTIFY_SYSTEM.systemid` bound to one PD cluster and keyspace.
