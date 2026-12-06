@@ -155,9 +155,14 @@ pub trait ProtocolServerSpi {
   type Idle: IdleSessionSpi;
 
   /// Negotiates one accepted transport into a session or a cancel frame.
+  ///
+  /// `abort` is the driver shutdown token: a handshake that observes it must
+  /// drop the partial transport instead of finishing authentication after the
+  /// core began draining.
   fn handshake(
     &self,
     raw: RawConn,
+    abort: AbortToken,
   ) -> impl Future<Output = Result<HandshakeOutcome<Self::Conn>, Error>>;
 
   /// Runs one active session until it parks or closes.

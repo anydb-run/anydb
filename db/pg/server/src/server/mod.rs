@@ -13,7 +13,7 @@ use core::{
 };
 use std::{borrow::Cow, io::Error as IoError, rc::Rc, time::Instant};
 
-use anydb_base::{Error as BaseError, TimeoutBudget, now_us};
+use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind, now_us};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, ResumedConn as NetResumedConn, SessionIdentity};
 use anydb_net::{CancelRegistry, CancelReq, CoreCfg, CoreServer, CoreStat, IoStream, Shutdown};
 use anydb_pg_err::{
@@ -27,7 +27,8 @@ use anydb_pg_proto::{
   SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
 use hio::{
-  sync::{AbortSource, Mutex},
+  Either, select,
+  sync::{AbortSource, AbortToken, Mutex},
   time::timeout,
 };
 use ihash::HashMap;
@@ -231,13 +232,17 @@ where
     &mut self,
     conn: Conn,
     sni_host: Option<&str>,
+    abort: &AbortToken,
     open: &mut O,
   ) -> Result<()>
   where
     O: SessionOpenSpi<Session = S, Repl = R>,
   {
     let open_slot = Mutex::new(open);
-    let Some(seed) = self.login_session(conn, sni_host, &open_slot).await? else {
+    let Some(seed) = self
+      .login_session(conn, sni_host, abort, &open_slot)
+      .await?
+    else {
       return Ok(());
     };
     let pid = seed.pid;
@@ -260,6 +265,7 @@ where
     &self,
     mut conn: Conn,
     sni_host: Option<&str>,
+    abort: &AbortToken,
     open: &Mutex<O>,
   ) -> Result<Option<SessionSeed<S, R>>>
   where
@@ -269,8 +275,9 @@ where
     let is_tls = conn.stream.io().is_tls();
     let (code, body) = {
       let rem = deadline.saturating_duration_since(Instant::now());
-      let packet = match timeout(rem, conn.read_startup()).await {
-        Ok(res) => res?,
+      let packet = match timeout(rem, race_cancel(abort, conn.read_startup())).await {
+        Ok(Startup::Done(res)) => res?,
+        Ok(Startup::Cancelled) => return Ok(None),
         Err(_) => {
           reject(&mut conn, &startup_timeout_diag()).await?;
           return Ok(None);
@@ -318,21 +325,21 @@ where
     let login_req = req.login_req(default_tenant);
     let rem = deadline.saturating_duration_since(Instant::now());
     let startup_budget = TimeoutBudget::new(Some(deadline), None, None);
-    let startup_abort = AbortSource::new();
-    let startup_token = startup_abort.token();
     let lookup = match timeout(
       rem,
-      self
-        .auth
-        .resolve_auth(&login_req, startup_budget, &startup_token),
+      race_cancel(
+        abort,
+        self.auth.resolve_auth(&login_req, startup_budget, abort),
+      ),
     )
     .await
     {
-      Ok(Ok(lookup)) => lookup,
-      Ok(Err(err)) => {
+      Ok(Startup::Done(Ok(lookup))) => lookup,
+      Ok(Startup::Done(Err(err))) => {
         reject(&mut conn, &auth_error_diag(err)).await?;
         return Ok(None);
       }
+      Ok(Startup::Cancelled) => return Ok(None),
       Err(_) => {
         reject(&mut conn, &startup_timeout_diag()).await?;
         return Ok(None);
@@ -358,12 +365,18 @@ where
     // Authentication finishes before the admission slot is taken, so an
     // unauthenticated peer can never exhaust the tenant connection quota.
     let rem = deadline.saturating_duration_since(Instant::now());
-    match timeout(rem, auth::scram_handshake(&mut conn, verifier)).await {
-      Ok(Ok(())) => {}
-      Ok(Err(_)) => {
+    match timeout(
+      rem,
+      race_cancel(abort, auth::scram_handshake(&mut conn, verifier)),
+    )
+    .await
+    {
+      Ok(Startup::Done(Ok(()))) => {}
+      Ok(Startup::Done(Err(_))) => {
         reject(&mut conn, &auth::auth_failure(user)).await?;
         return Ok(None);
       }
+      Ok(Startup::Cancelled) => return Ok(None),
       Err(_) => {
         reject(&mut conn, &startup_timeout_diag()).await?;
         return Ok(None);
@@ -373,17 +386,19 @@ where
     let rem = deadline.saturating_duration_since(Instant::now());
     let guard = match timeout(
       rem,
-      self
-        .auth
-        .acquire_conn_lease(&lookup, startup_budget, &startup_token),
+      race_cancel(
+        abort,
+        self.auth.acquire_conn_lease(&lookup, startup_budget, abort),
+      ),
     )
     .await
     {
-      Ok(Ok(guard)) => guard,
-      Ok(Err(err)) => {
+      Ok(Startup::Done(Ok(guard))) => guard,
+      Ok(Startup::Done(Err(err))) => {
         reject(&mut conn, &lease_error_diag(err)).await?;
         return Ok(None);
       }
+      Ok(Startup::Cancelled) => return Ok(None),
       Err(_) => {
         reject(&mut conn, &startup_timeout_diag()).await?;
         return Ok(None);
@@ -404,17 +419,25 @@ where
     let (secret, token) = register_active(&self.registry, pid, conn_epoch, req.proto_ver);
 
     let rem = deadline.saturating_duration_since(Instant::now());
-    let mut session = match timeout(rem, async {
-      let mut open = open.lock().await;
-      open.open_session(&session_auth, session_bypass_rls).await
-    })
+    let mut session = match timeout(
+      rem,
+      race_cancel(abort, async {
+        let mut open = open.lock().await;
+        open.open_session(&session_auth, session_bypass_rls).await
+      }),
+    )
     .await
     {
-      Ok(Ok(session)) => session,
-      Ok(Err(diag)) => {
+      Ok(Startup::Done(Ok(session))) => session,
+      Ok(Startup::Done(Err(diag))) => {
         self.registry.remove(pid);
         self.release_guard(guard).await;
         reject(&mut conn, &diag).await?;
+        return Ok(None);
+      }
+      Ok(Startup::Cancelled) => {
+        self.registry.remove(pid);
+        self.release_guard(guard).await;
         return Ok(None);
       }
       Err(_) => {
@@ -428,30 +451,38 @@ where
     // Forward every startup GUC the executor understands before the first
     // statement runs, including `options -c` assignments.
     let rem = deadline.saturating_duration_since(Instant::now());
-    let forwarded = timeout(rem, async {
-      for (name, value) in req.param.iter() {
-        if STARTUP_GUC_LI
-          .iter()
-          .any(|known| known.eq_ignore_ascii_case(name))
-        {
+    let forwarded = timeout(
+      rem,
+      race_cancel(abort, async {
+        for (name, value) in req.param.iter() {
+          if STARTUP_GUC_LI
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+          {
+            session.set_guc(name, value).await?;
+          }
+        }
+        if let Some(role) = req.opt.session_replication_role {
+          session.set_guc("session_replication_role", role).await?;
+        }
+        for (name, value) in &req.opt.guc_li {
           session.set_guc(name, value).await?;
         }
-      }
-      if let Some(role) = req.opt.session_replication_role {
-        session.set_guc("session_replication_role", role).await?;
-      }
-      for (name, value) in &req.opt.guc_li {
-        session.set_guc(name, value).await?;
-      }
-      Ok::<(), Box<PgDiag>>(())
-    })
+        Ok::<(), Box<PgDiag>>(())
+      }),
+    )
     .await;
     match forwarded {
-      Ok(Ok(())) => {}
-      Ok(Err(diag)) => {
+      Ok(Startup::Done(Ok(()))) => {}
+      Ok(Startup::Done(Err(diag))) => {
         self.registry.remove(pid);
         self.release_guard(guard).await;
         reject(&mut conn, &diag).await?;
+        return Ok(None);
+      }
+      Ok(Startup::Cancelled) => {
+        self.registry.remove(pid);
+        self.release_guard(guard).await;
         return Ok(None);
       }
       Err(_) => {
@@ -464,17 +495,25 @@ where
 
     let repl = if req.replication() {
       let rem = deadline.saturating_duration_since(Instant::now());
-      match timeout(rem, async {
-        let mut open = open.lock().await;
-        open.open_repl(&session_auth).await
-      })
+      match timeout(
+        rem,
+        race_cancel(abort, async {
+          let mut open = open.lock().await;
+          open.open_repl(&session_auth).await
+        }),
+      )
       .await
       {
-        Ok(Ok(repl)) => Some(repl),
-        Ok(Err(diag)) => {
+        Ok(Startup::Done(Ok(repl))) => Some(repl),
+        Ok(Startup::Done(Err(diag))) => {
           self.registry.remove(pid);
           self.release_guard(guard).await;
           reject(&mut conn, &diag).await?;
+          return Ok(None);
+        }
+        Ok(Startup::Cancelled) => {
+          self.registry.remove(pid);
+          self.release_guard(guard).await;
           return Ok(None);
         }
         Err(_) => {
@@ -493,21 +532,29 @@ where
     let rem = deadline.saturating_duration_since(Instant::now());
     match timeout(
       rem,
-      write_startup_done(
-        &mut conn,
-        &session_auth,
-        req.param.get("application_name"),
-        pid,
-        secret.as_bytes(),
+      race_cancel(
+        abort,
+        write_startup_done(
+          &mut conn,
+          &session_auth,
+          req.param.get("application_name"),
+          pid,
+          secret.as_bytes(),
+        ),
       ),
     )
     .await
     {
-      Ok(Ok(())) => {}
-      Ok(Err(err)) => {
+      Ok(Startup::Done(Ok(()))) => {}
+      Ok(Startup::Done(Err(err))) => {
         self.registry.remove(pid);
         self.release_guard(guard).await;
         return Err(err);
+      }
+      Ok(Startup::Cancelled) => {
+        self.registry.remove(pid);
+        self.release_guard(guard).await;
+        return Ok(None);
       }
       Err(_) => {
         self.registry.remove(pid);
@@ -676,6 +723,22 @@ where
 
   /// Sends `FATAL 57P01` to one parked connection and closes it.
   pub(super) async fn terminate_idle(&self, resumed: NetResumedConn<PgIdleSession>) {
+    let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
+    self.drain_idle(resumed, &diag).await;
+  }
+
+  /// Sends `FATAL 57P05` to one parked connection whose idle deadline elapsed.
+  ///
+  /// The executor session is never reopened: the parked connection is only
+  /// rehydrated to carry the fatal diagnostic and is then closed.
+  pub(super) async fn timeout_idle(&self, resumed: NetResumedConn<PgIdleSession>) {
+    let kind = TimeoutKind::IdleSession;
+    let diag = PgDiag::new(kind.sqlstate(), kind.message());
+    self.drain_idle(resumed, &diag).await;
+  }
+
+  /// Rehydrates one parked transport, sends `diag` and closes it.
+  async fn drain_idle(&self, resumed: NetResumedConn<PgIdleSession>, diag: &PgDiag) {
     let NetResumedConn {
       id,
       io,
@@ -697,8 +760,7 @@ where
       },
       &rx_prefix,
     );
-    let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
-    let _ = encode::send_diag(&mut conn, &diag, Severity::Fatal);
+    let _ = encode::send_diag(&mut conn, diag, Severity::Fatal);
     let _ = conn.flush().await;
     let _ = conn.shutdown().await;
   }
@@ -757,6 +819,25 @@ where
         self.release_pid(park.session.pid).await;
       }
     }
+  }
+}
+
+/// Outcome of racing one startup step against shutdown cancellation.
+enum Startup<T> {
+  /// The step completed with its own result.
+  Done(T),
+  /// The driver shutdown token fired before the step completed.
+  Cancelled,
+}
+
+/// Races one startup step against the driver shutdown token.
+async fn race_cancel<T, F>(abort: &AbortToken, fut: F) -> Startup<T>
+where
+  F: Future<Output = T>,
+{
+  match select(abort.aborted(), fut).await {
+    Either::Left(()) => Startup::Cancelled,
+    Either::Right(out) => Startup::Done(out),
   }
 }
 

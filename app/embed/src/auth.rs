@@ -1,11 +1,11 @@
 //! Catalog-backed login routing and connection admission.
 
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
-  TimeoutBudget, now_us, resolve_conn_limit,
+  TimeoutBudget,
 };
 use anydb_catalog::{Catalog, DatabaseMeta, RoleMeta, TenantMeta};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
@@ -24,9 +24,6 @@ use hio_sync::AbortToken;
 use ihash::HashMap;
 
 use crate::engine::{CatalogDirectory, EngineCtx};
-
-/// TTL of the durable connection lease row written by an acquire.
-const CONN_LEASE_TTL_MS: u64 = 300_000;
 
 /// Sender handle to the node-wide connection slot coordinator.
 pub type SlotCoordinatorTx = MAsyncTx<mpmc::Ring<SlotCmd>>;
@@ -220,8 +217,6 @@ pub struct EmbedAuthLookup {
   slot_tx: Option<SlotCoordinatorTx>,
   slot_stop_rx: Option<MAsyncRx<mpmc::Null>>,
   pending_release: Rc<RefCell<Vec<PendingRelease>>>,
-  /// Monotonic identifier of the next connection lease.
-  lease_seq: Cell<u64>,
 }
 
 impl EmbedAuthLookup {
@@ -240,7 +235,6 @@ impl EmbedAuthLookup {
       slot_tx: None,
       slot_stop_rx: None,
       pending_release: Rc::new(RefCell::new(Vec::new())),
-      lease_seq: Cell::new(1),
     }
   }
 
@@ -277,7 +271,6 @@ impl EmbedAuthLookup {
       slot_tx: self.slot_tx.clone(),
       slot_stop_rx: self.slot_stop_rx.clone(),
       pending_release: Rc::clone(&self.pending_release),
-      lease_seq: Cell::new(self.lease_seq.get()),
     }
   }
 
@@ -300,16 +293,11 @@ impl EmbedAuthLookup {
 
   /// Issues one connection lease from the resolved policy caps.
   fn new_lease(&self, identity: &SessionIdentity) -> ConnLease {
-    let lease_id = self.lease_seq.get();
-    self.lease_seq.set(lease_id.saturating_add(1));
-    let expires_at_ms = u64::try_from(now_us() / 1000).unwrap_or(0) + CONN_LEASE_TTL_MS;
     ConnLease::new(
       EngineKind::Pg,
       identity.tenant_id,
       identity.db_id,
       identity.role_id,
-      lease_id,
-      expires_at_ms,
     )
   }
 }
@@ -339,7 +327,6 @@ pub fn session_identity(
     tenant_ceiling: tenant.timeout_ceiling,
     db_ceiling: database.timeout_ceiling,
     role_ceiling: role.timeout_ceiling,
-    effective_conn_limit: resolve_conn_limit(tenant.max_conn, database.max_conn, role.conn_limit),
   }
 }
 

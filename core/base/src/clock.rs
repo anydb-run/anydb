@@ -28,6 +28,15 @@ pub fn now_us() -> i64 {
   i64::try_from(micro).unwrap_or(i64::MAX)
 }
 
+/// Milliseconds since the Unix epoch from the cached coarse wall clock.
+///
+/// The cached value is refreshed by [`update_wall_clock`], so callers on a hot
+/// path never issue a `SystemTime::now()` syscall per timestamp.
+#[inline]
+pub fn now_ms() -> u64 {
+  u64::try_from(now_us()).unwrap_or(0) / 1000
+}
+
 /// Refreshes the cached coarse Unix wall clock.
 ///
 /// The infrastructure core owns the cadence so hot paths never call

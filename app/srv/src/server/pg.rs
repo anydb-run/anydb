@@ -15,7 +15,7 @@ use anydb::{
   },
   run_slot_coordinator_until, slot_coordinator_channel,
 };
-use anydb_base::{EngineKind, UsageSlice};
+use anydb_base::{EngineKind, UsageSlice, now_ms};
 use anydb_catalog::CatalogInvalidation;
 use anydb_engine_spi::SessionIdentity;
 use anydb_net::{
@@ -673,9 +673,9 @@ fn spawn_usage_rollup_task(
       match select(sleep(USAGE_PRUNE_INTERVAL), prune_stop.wait()).await {
         Either::Right(()) => break,
         Either::Left(()) => {
-          let now_ms = unix_now_ms();
-          let min_hour = (now_ms / HOUR_MS).saturating_sub(hourly_day.saturating_mul(24));
-          let min_day = (now_ms / DAY_MS).saturating_sub(daily_month.saturating_mul(30));
+          let now = now_ms();
+          let min_hour = (now / HOUR_MS).saturating_sub(hourly_day.saturating_mul(24));
+          let min_day = (now / DAY_MS).saturating_sub(daily_month.saturating_mul(30));
           prune_rollup.borrow_mut().prune_before(min_hour, min_day);
         }
       }
@@ -1056,12 +1056,4 @@ fn tls_listener_cfg(cfg: &DaemonCfg, net: &NetCfg) -> Result<Option<(NetCfg, Ser
     ..server_cfg(cfg)
   };
   Ok(Some((tls_net, server)))
-}
-
-/// Milliseconds since the Unix epoch, used for usage retention pruning.
-fn unix_now_ms() -> u64 {
-  use std::time::{SystemTime, UNIX_EPOCH};
-  SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

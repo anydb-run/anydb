@@ -7,17 +7,12 @@
 //! seam, so a cold login or an evicted snapshot reloads instead of being
 //! reported as an authentication failure.
 
-use core::{
-  cell::{Cell, RefCell},
-  future::Future,
-  hash::Hash,
-  result::Result as CoreResult,
-};
+use core::{cell::RefCell, future::Future, hash::Hash, result::Result as CoreResult};
 use std::{collections::hash_map::Entry, rc::Rc};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
-  TimeoutBudget, TimeoutCeiling, now_us,
+  TimeoutBudget, TimeoutCeiling, now_ms,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use hio_sync::AbortToken;
@@ -66,9 +61,6 @@ pub struct AuthLookup {
   pub credential: AuthCredential,
 }
 
-/// Default lease TTL when no durable `SYS_CONN_LEASE` sweeper is configured.
-pub const DEFAULT_CONN_LEASE_TTL_MS: u64 = 30_000;
-
 /// Per-tenant connection counters shared across engines.
 type TenantConnMap = RefCell<HashMap<TenantId, u32>>;
 /// Per-engine connection counters of one tenant.
@@ -88,8 +80,6 @@ pub struct TenantPlane<L = NoopLoader> {
   engine_conn: EngineConnMap,
   role_conn: RoleConnMap,
   node_quota: NodeQuotaMap,
-  lease_seq: Cell<u64>,
-  lease_ttl_ms: u64,
   loader: L,
 }
 
@@ -109,17 +99,8 @@ impl<L: TenantLoader> TenantPlane<L> {
       engine_conn: RefCell::new(HashMap::with_capacity(cap)),
       role_conn: RefCell::new(HashMap::with_capacity(cap)),
       node_quota: RefCell::new(HashMap::with_capacity(cap)),
-      lease_seq: Cell::new(0),
-      lease_ttl_ms: DEFAULT_CONN_LEASE_TTL_MS,
       loader,
     })
-  }
-
-  /// Overrides the lease TTL stamped into the durable lease row.
-  #[must_use]
-  pub const fn with_lease_ttl_ms(mut self, lease_ttl_ms: u64) -> Self {
-    self.lease_ttl_ms = lease_ttl_ms;
-    self
   }
 
   /// Installs one tenant snapshot loaded from `<prefix>_sys`.
@@ -270,16 +251,7 @@ impl<L: TenantLoader> TenantPlane<L> {
     increment(&mut self.engine_conn.borrow_mut(), engine_key, tenant_id)?;
     increment(&mut self.role_conn.borrow_mut(), role_key, tenant_id)?;
 
-    let lease_id = self.lease_seq.get().wrapping_add(1).max(1);
-    self.lease_seq.set(lease_id);
-    Ok(ConnLease::new(
-      engine,
-      tenant_id,
-      db_id,
-      role_id,
-      lease_id,
-      now_ms().saturating_add(self.lease_ttl_ms),
-    ))
+    Ok(ConnLease::new(engine, tenant_id, db_id, role_id))
   }
 
   /// Releases one previously acquired connection slot.
@@ -391,12 +363,6 @@ impl<L: TenantLoader> EngineAuthSpi for TenantPlane<L> {
   }
 }
 
-/// Current coarse Unix millisecond timestamp.
-#[inline]
-fn now_ms() -> u64 {
-  u64::try_from(now_us()).unwrap_or(0) / 1000
-}
-
 /// Builds the authenticated identity from one resident entry.
 fn build_lookup(
   entry: &TenantEntry,
@@ -440,7 +406,6 @@ fn build_lookup(
     tenant_ceiling: meta.timeout_ceiling,
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: role.timeout_ceiling,
-    effective_conn_limit: entry.snapshot().conn_cap(req.engine, Some(role)),
   };
   Ok(AuthLookup {
     identity,

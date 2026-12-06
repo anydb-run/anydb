@@ -15,7 +15,7 @@ use anydb_base::{
   TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, LoginRoute};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::{
   GcPd, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, MockTxn, TxnCfg,
   unsafe_destroy_range,
@@ -337,7 +337,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       is_tls: true,
       default_tenant: None,
     };
-    assert_eq!(req.resolve().route, LoginRoute::Sni);
+    assert_eq!(req.resolve().tenant_name, Some("tenant_b"));
     let sni = auth
       .resolve_auth(&req, budget, &token)
       .await

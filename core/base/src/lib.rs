@@ -30,7 +30,7 @@ mod version;
 pub use array::{ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text};
 pub use batch::{BatchChunk, ColumnChunk, SelVec};
 pub use checksum::{Crc32, crc32};
-pub use clock::{now_us, update_wall_clock};
+pub use clock::{now_ms, now_us, update_wall_clock};
 pub use credential::{AuthCredential, CredentialKind};
 pub use datum::{
   Datum, MICRO_PER_DAY, OwnedDatum, SEC_PER_DAY, SqlInterval, write_date, write_hex_bytea,

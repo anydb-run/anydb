@@ -12,9 +12,7 @@ mod module;
 mod server;
 mod session;
 
-pub use auth::{
-  ConnLease, EngineAuthSpi, EngineLoginReq, LoginRoute, ResolvedLogin, SessionIdentity,
-};
+pub use auth::{ConnLease, EngineAuthSpi, EngineLoginReq, ResolvedLogin, SessionIdentity};
 pub use cdc::{
   CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
 };
