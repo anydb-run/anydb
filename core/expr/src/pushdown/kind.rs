@@ -7,6 +7,21 @@
 
 use anydb_base::SqlType;
 
+/// Largest decimal precision `MyDecimal` represents in TiKV 9.
+pub(super) const MAX_TIKV_NUMERIC_PREC: u16 = 38;
+/// Largest decimal scale `MyDecimal` represents in TiKV 9.
+pub(super) const MAX_TIKV_NUMERIC_SCALE: u16 = 30;
+
+/// Whether known decimal bounds fit the TiKV 9 `MyDecimal` domain.
+///
+/// Both bounds must be known; an unbounded side cannot be proven safe.
+pub(super) const fn numeric_bounds_safe(prec: Option<u16>, scale: Option<u16>) -> bool {
+  match (prec, scale) {
+    (Some(prec), Some(scale)) => prec <= MAX_TIKV_NUMERIC_PREC && scale <= MAX_TIKV_NUMERIC_SCALE,
+    _ => false,
+  }
+}
+
 /// Signed integers of at most 64 bits.
 pub(super) const COMPARE_SINT: u8 = 1;
 /// Unsigned integers of at most 64 bits.
@@ -223,11 +238,12 @@ pub(super) fn merge_collation(
   }
 }
 
-/// Merges one more branch precision into an accumulator.
+/// Merges one more branch bound into an accumulator.
 ///
-/// A non-numeric branch is neutral and must not erase a precision already
-/// proven by another branch; `None` on a numeric branch means unbounded.
-pub(super) fn merge_prec(
+/// Used for both precision and scale. A non-numeric branch is neutral and
+/// must not erase a bound already proven by another branch; `None` on a
+/// numeric branch means unbounded.
+pub(super) fn merge_bound(
   acc: Option<u16>,
   value: Option<u16>,
   kind: Option<SqlType>,

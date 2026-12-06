@@ -158,14 +158,14 @@ fn unbounded_numeric_is_local_only() {
   ];
   assert!(policy_of(&node_li, ExprId(2), &unbounded).is_local());
 
-  let bounded_hint = [ColumnHint::numeric(38)];
+  let bounded_hint = [ColumnHint::numeric(38, 0)];
   let bounded = SchemaHint::new(&bounded_hint, &[]);
   assert_eq!(
     policy_of(&node_li, ExprId(2), &bounded),
     TiKvPushdownPolicy::ExactPushable
   );
 
-  let wide_hint = [ColumnHint::numeric(39)];
+  let wide_hint = [ColumnHint::numeric(39, 0)];
   let too_wide = SchemaHint::new(&wide_hint, &[]);
   assert!(policy_of(&node_li, ExprId(2), &too_wide).is_local());
 }
@@ -693,7 +693,7 @@ fn case_and_coalesce_require_one_comparison_class() {
 
 #[test]
 fn numeric_division_is_local_without_null_on_zero() {
-  let hint_li = [ColumnHint::numeric(10), ColumnHint::numeric(10)];
+  let hint_li = [ColumnHint::numeric(10, 0), ColumnHint::numeric(10, 0)];
   let hint = SchemaHint::new(&hint_li, &[]);
   let binary = [
     ExprNode::Column(0),

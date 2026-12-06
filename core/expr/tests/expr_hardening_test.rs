@@ -435,7 +435,7 @@ fn mixed_temporal_and_integer_width_is_gated() {
 
 #[test]
 fn case_null_branch_keeps_numeric_precision() {
-  let hint_li = [ColumnHint::new(SqlType::Bool), ColumnHint::numeric(10)];
+  let hint_li = [ColumnHint::new(SqlType::Bool), ColumnHint::numeric(10, 0)];
   let node_li = [
     ExprNode::Column(0),
     ExprNode::Column(1),
@@ -460,7 +460,7 @@ fn case_null_branch_keeps_numeric_precision() {
 
 #[test]
 fn numeric_negation_and_absolute_value_are_released() {
-  let hint_li = [ColumnHint::numeric(20)];
+  let hint_li = [ColumnHint::numeric(20, 0)];
   let hint = SchemaHint::new(&hint_li, &[]);
   for op in [UnaryOp::Neg, UnaryOp::Abs] {
     let node_li = [ExprNode::Column(0), ExprNode::Unary { op, arg: ExprId(0) }];
