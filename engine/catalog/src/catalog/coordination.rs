@@ -299,24 +299,20 @@ impl<B: KvClient> Catalog<B> {
       .await
   }
 
-  /// Loads the online DDL scheduler lease of one database.
-  pub async fn get_ddl_lease(
+  /// Loads one online DDL shard lease.
+  pub async fn get_ddl_shard_lease(
     &self,
-    tenant_id: u64,
-    db_id: u64,
+    shard: u16,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlLease>> {
-    let raw = self
-      .get_raw(&ddl_lease_key(tenant_id, db_id), budget)
-      .await?;
+    let raw = self.get_raw(&ddl_shard_lease_key(shard), budget).await?;
     raw.map(|raw| DdlLease::decode(&raw)).transpose()
   }
 
-  /// Acquires or takes over one online DDL scheduler lease.
-  pub async fn acquire_ddl_lease(
+  /// Acquires or takes over one online DDL shard lease.
+  pub async fn acquire_ddl_shard_lease(
     &self,
-    tenant_id: u64,
-    db_id: u64,
+    shard: u16,
     template: DdlLease,
     ttl_ms: u64,
     budget: TimeoutBudget,
@@ -326,17 +322,20 @@ impl<B: KvClient> Catalog<B> {
     let job_id = template.job_id;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
-    let key = ddl_lease_key(tenant_id, db_id);
+    let key = ddl_shard_lease_key(shard);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let current = current_raw.as_deref().map(DdlLease::decode).transpose()?;
-    if let Some(lease) = current
-      && lease.is_live(now_ms)
-      && lease.owner_id != owner_id
-    {
-      return Ok(None);
-    }
+    let next_epoch = match current {
+      Some(lease) if lease.is_live(now_ms) && lease.owner_id != owner_id => return Ok(None),
+      Some(lease) => lease
+        .lease_epoch
+        .max(template.lease_epoch)
+        .saturating_add(1),
+      None => template.lease_epoch.max(1),
+    };
     let next = DdlLease {
       owner_id,
+      lease_epoch: next_epoch,
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
       job_id,
     };
@@ -355,31 +354,28 @@ impl<B: KvClient> Catalog<B> {
     Ok(Some(next))
   }
 
-  /// Renews one online DDL scheduler lease owned by `owner_id`.
-  pub async fn renew_ddl_lease(
+  /// Renews one online DDL shard lease held by `template`.
+  pub async fn renew_ddl_shard_lease(
     &self,
-    tenant_id: u64,
-    db_id: u64,
+    shard: u16,
     template: DdlLease,
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlLease>> {
     check_ttl(ttl_ms)?;
-    let owner_id = template.owner_id;
-    let job_id = template.job_id;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
-    let key = ddl_lease_key(tenant_id, db_id);
+    let key = ddl_shard_lease_key(shard);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let Some(current) = current_raw.as_deref().map(DdlLease::decode).transpose()? else {
       return Ok(None);
     };
-    if current.owner_id != owner_id {
+    if current.owner_id != template.owner_id || current.lease_epoch != template.lease_epoch {
       return Ok(None);
     }
     let next = DdlLease {
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      job_id,
+      job_id: template.job_id,
       ..current
     };
     if !self
@@ -397,21 +393,21 @@ impl<B: KvClient> Catalog<B> {
     Ok(Some(next))
   }
 
-  /// Releases one online DDL scheduler lease owned by `owner_id`.
-  pub async fn release_ddl_lease(
+  /// Releases one online DDL shard lease held by `owner_id` at `lease_epoch`.
+  pub async fn release_ddl_shard_lease(
     &self,
-    tenant_id: u64,
-    db_id: u64,
+    shard: u16,
     owner_id: LeaseOwnerId,
+    lease_epoch: u64,
     budget: TimeoutBudget,
   ) -> Result<bool> {
     let start_ts = self.backend.tso().await?;
-    let key = ddl_lease_key(tenant_id, db_id);
+    let key = ddl_shard_lease_key(shard);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let Some(current) = current_raw.as_deref().map(DdlLease::decode).transpose()? else {
       return Ok(false);
     };
-    if current.owner_id != owner_id {
+    if current.owner_id != owner_id || current.lease_epoch != lease_epoch {
       return Ok(false);
     }
     self

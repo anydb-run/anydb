@@ -9,8 +9,8 @@ use anydb_base::{
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumLabelMeta, EnumTypeMeta,
-  Error as AnyDbCatalogError, FIRST_USER_OID, GeneratedKind, IndexKeyAttr, IndexMeta, IndexState,
-  ReplicaIdentity, TableMeta,
+  Error as AnyDbCatalogError, FIRST_USER_OID, GeneratedKind, IndexConfig, IndexKeyAttr, IndexKind,
+  IndexMeta, IndexState, ReplicaIdentity, TableMeta,
 };
 use anydb_parser::{
   AlterActionKind, AlterObject, Constraint, CreateObject, Expr, IndexDef, Literal, Node, NodeList,
@@ -430,6 +430,7 @@ impl Builder {
             attgenerated,
             dropped: false,
             enum_type_oid,
+            state: IndexState::Public,
           });
         }
         Node::TableConstraint(table) => {
@@ -686,6 +687,8 @@ impl Builder {
       expr_raw,
       pred_raw,
       state: IndexState::Public,
+      kind: IndexKind::BTree,
+      config: IndexConfig::default(),
     });
     Ok(())
   }

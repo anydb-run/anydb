@@ -177,6 +177,10 @@ impl Partition {
 pub struct SchemeCfg {
   /// Relation name used by diagnostics.
   pub name: LocalHipStr<'static>,
+  /// Tenant owning the table.
+  pub tenant_id: u64,
+  /// Database owning the table.
+  pub db_id: u64,
   /// Logical root table identifier.
   pub root_table_id: u64,
   /// Physical root table identifier.
@@ -207,6 +211,8 @@ impl SchemeCfg {
   ) -> Self {
     Self {
       name: name.into(),
+      tenant_id: 0,
+      db_id: 0,
       root_table_id,
       root_phys_table_id,
       key_col_li,
@@ -215,6 +221,14 @@ impl SchemeCfg {
       root_tier_policy: TierPolicy::HOT_ONLY,
       publish_via_partition_root: false,
     }
+  }
+
+  /// Declares the owning tenant and database.
+  #[must_use]
+  pub const fn with_owner(mut self, tenant_id: u64, db_id: u64) -> Self {
+    self.tenant_id = tenant_id;
+    self.db_id = db_id;
+    self
   }
 
   /// Declares the value family of every key column.

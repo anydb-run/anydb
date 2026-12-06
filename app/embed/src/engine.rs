@@ -12,9 +12,9 @@ use anydb_autoid::{
   AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore,
 };
 use anydb_base::{
-  AuthCredential, ColId, DatabaseId, EngineKind, KeyspaceSlot, LeaseOwnerId, RoleId, RoleScope,
-  RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling, Tso,
-  UsageSlice, now_ms,
+  AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, RoleId,
+  RoleScope, RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  TimeoutCeiling, Tso, UsageSlice, now_ms,
 };
 use anydb_catalog::{
   Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
@@ -1707,7 +1707,7 @@ impl EngineCtx {
         |snapshot| {
           let spec = KvHnsw {
             phys_table_id: snapshot.phys_table_id,
-            index_id: i64::try_from(snapshot.index_id & 0x7fff_ffff_ffff_ffff).unwrap_or(1),
+            index_id: IndexId::new(snapshot.index_id),
             scope_id: snapshot.scope_id,
           };
           KvHnswIndex::new(self.kv_backend(), spec, snapshot.metric, 4096).ok()

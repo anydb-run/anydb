@@ -178,8 +178,8 @@ fn every_metadata_table_projects_an_invalidation() -> TestResult {
     anydb_catalog::pub_key(1, 2, 3, 4),
     anydb_catalog::sub_key(1, 2, 3, 4),
     anydb_catalog::ext_key(1, 2, 3, 4),
-    anydb_catalog::schema_ver_key(1, 2),
-    anydb_catalog::schema_diff_key(1, 2, 3),
+    anydb_catalog::schema_ver_key(),
+    anydb_catalog::schema_diff_key(3),
   ] {
     let event = CdcEvent {
       key: key.clone(),

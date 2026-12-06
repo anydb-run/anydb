@@ -21,9 +21,9 @@ use crate::{
   error::{Error, Result},
   key::{
     FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_VIEW,
-    advisory_lock_key, cancel_signal_key, db_key, db_tenant_prefix, ddl_lease_key, gc_lease_key,
-    is_user_oid, meta_object_db_prefix, meta_object_key, meta_object_schema_prefix, node_lease_key,
-    node_lease_prefix, obj_db_prefix, obj_key, oid_db_prefix, oid_key, oid_value,
+    advisory_lock_key, cancel_signal_key, db_key, db_tenant_prefix, ddl_shard_lease_key,
+    gc_lease_key, is_user_oid, meta_object_db_prefix, meta_object_key, meta_object_schema_prefix,
+    node_lease_key, node_lease_prefix, obj_db_prefix, obj_key, oid_db_prefix, oid_key, oid_value,
     parse_meta_object_key, parse_role_member_key, parse_schema_key, repl_slot_prefix,
     repl_snapshot_prefix, role_key, role_member_key, role_member_tenant_prefix, role_name_key,
     role_row_prefix, schema_db_prefix, schema_diff_key, schema_diff_prefix, schema_key,

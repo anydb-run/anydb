@@ -124,7 +124,7 @@ impl PointGetExec {
           .race(
             self
               .store
-              .batch_get_projected_rows(&mut txn, &self.handle_li, &self.projection),
+              .batch_get_projected_row_li(&mut txn, &self.handle_li, &self.projection),
           )
           .await?
           .map_err(Error::Store)?
@@ -529,7 +529,7 @@ impl IndexLookUpExec {
           .race(
             self
               .store
-              .batch_get_projected_rows(&mut txn, &handle_li, &self.projection),
+              .batch_get_projected_row_li(&mut txn, &handle_li, &self.projection),
           )
           .await?
           .map_err(Error::Store)?

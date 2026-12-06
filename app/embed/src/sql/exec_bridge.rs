@@ -2109,7 +2109,14 @@ async fn extract_gin_handle_li(
             continue;
           };
           if let Some(Ok(handle_li)) = tier2
-            .gin_search_cfg(store, table.table_id.get(), col_id, req_cfg, &query)
+            .gin_search_cfg(
+              store,
+              table.table_id.get(),
+              col_id,
+              req_cfg,
+              &query,
+              TimeoutBudget::empty(),
+            )
             .await
           {
             // A stored `tsvector` column has no known build config and a

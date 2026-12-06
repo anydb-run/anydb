@@ -10,8 +10,8 @@
 //! already-expired row. `mark_applied` uses an atomic host transaction that
 //! verifies `(owner, epoch)` and the unexpired TSO before applying deltas.
 
-use anydb_catalog::SYS_IVM_LEASE;
-use anydb_tuple::{RECORD_PREFIX_SEP, TABLE_PREFIX, encode_i64};
+use anydb_base::TimeoutBudget;
+use anydb_catalog::ivm_lease_key;
 use log::debug;
 
 use crate::{
@@ -23,24 +23,8 @@ use crate::{
 pub const IVM_LEASE_FORMAT: u8 = 1;
 /// Encoded length of one lease value.
 pub const IVM_LEASE_LEN: usize = 1 + 4 * 8;
-/// Encoded length of one lease key.
-pub const IVM_LEASE_KEY_LEN: usize = 1 + 8 + 2 + 3 * 8;
 /// Owner stored by [`release`] on a free lease row.
 pub const LEASE_NO_OWNER: u64 = 0;
-
-/// Key of one materialized-view lease row.
-///
-/// `b't' || encode_i64(SYS_IVM_LEASE) || b"_r" || tenant || database || view`.
-pub fn ivm_lease_key(tenant_id: u64, db_id: u64, view_id: u64) -> [u8; IVM_LEASE_KEY_LEN] {
-  let mut out = [0_u8; IVM_LEASE_KEY_LEN];
-  out[0] = TABLE_PREFIX;
-  out[1..9].copy_from_slice(&encode_i64(SYS_IVM_LEASE));
-  out[9..11].copy_from_slice(&RECORD_PREFIX_SEP);
-  out[11..19].copy_from_slice(&tenant_id.to_be_bytes());
-  out[19..27].copy_from_slice(&db_id.to_be_bytes());
-  out[27..35].copy_from_slice(&view_id.to_be_bytes());
-  out
-}
 
 /// Durable single-writer lease of one materialized view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +92,7 @@ impl IvmLeaseGuard {
 
   /// Stored key of this lease.
   #[inline]
-  pub fn key(&self) -> [u8; IVM_LEASE_KEY_LEN] {
+  pub fn key(&self) -> Vec<u8> {
     ivm_lease_key(self.tenant_id, self.db_id, self.view_id)
   }
 }
@@ -140,6 +124,7 @@ pub async fn acquire<H: IvmHost>(
   id: LeaseId,
   owner: u64,
   window: LeaseWindow,
+  budget: TimeoutBudget,
 ) -> Result<IvmLeaseGuard> {
   if owner == LEASE_NO_OWNER {
     return Err(Error::IvmLeaseInvalidOwner);
@@ -147,9 +132,9 @@ pub async fn acquire<H: IvmHost>(
   if window.ttl_ms == 0 {
     return Err(Error::IvmLeaseInvalidTtl);
   }
-  let now_ms = host.tso_ms().await?;
+  let now_ms = host.tso_ms(budget).await?;
   let key = ivm_lease_key(id.tenant_id, id.db_id, id.view_id);
-  let current = host.read_lease(&key).await?;
+  let current = host.read_lease(&key, budget).await?;
   let next = match current.as_deref() {
     Some(raw) => {
       let lease = IvmLease::decode(raw)?;
@@ -181,7 +166,7 @@ pub async fn acquire<H: IvmHost>(
     },
   };
   if !host
-    .put_lease(&key, &next.encode(), current.as_deref())
+    .put_lease(&key, &next.encode(), current.as_deref(), budget)
     .await?
   {
     return Err(Error::IvmLeaseFenced {
@@ -206,14 +191,15 @@ pub async fn renew<H: IvmHost>(
   host: &mut H,
   guard: &IvmLeaseGuard,
   ttl_ms: u64,
+  budget: TimeoutBudget,
 ) -> Result<IvmLeaseGuard> {
   if ttl_ms == 0 {
     return Err(Error::IvmLeaseInvalidTtl);
   }
-  let now_ms = host.tso_ms().await?;
+  let now_ms = host.tso_ms(budget).await?;
   let key = guard.key();
   let current = host
-    .read_lease(&key)
+    .read_lease(&key, budget)
     .await?
     .ok_or_else(|| Error::IvmLeaseFenced {
       view_id: guard.view_id,
@@ -237,7 +223,10 @@ pub async fn renew<H: IvmHost>(
     lease_until_ms,
     ..lease
   };
-  if !host.put_lease(&key, &next.encode(), Some(&current)).await? {
+  if !host
+    .put_lease(&key, &next.encode(), Some(&current), budget)
+    .await?
+  {
     return Err(Error::IvmLeaseFenced {
       view_id: guard.view_id,
       epoch: guard.lease.epoch,
@@ -263,18 +252,22 @@ pub async fn mark_applied<H: IvmHost>(
   guard: &IvmLeaseGuard,
   applied_ts: u64,
   mutation_li: Vec<IvmMutation>,
+  budget: TimeoutBudget,
 ) -> Result<IvmLeaseGuard> {
-  let now_ms = host.tso_ms().await?;
+  let now_ms = host.tso_ms(budget).await?;
   let key = guard.key();
   let applied = host
-    .apply_delta(IvmApplyReq {
-      lease_key: key.to_vec(),
-      owner: guard.lease.owner,
-      epoch: guard.lease.epoch,
-      now_ms,
-      applied_ts,
-      mutation_li,
-    })
+    .apply_delta(
+      IvmApplyReq {
+        lease_key: key.to_vec(),
+        owner: guard.lease.owner,
+        epoch: guard.lease.epoch,
+        now_ms,
+        applied_ts,
+        mutation_li,
+      },
+      budget,
+    )
     .await?;
   if !applied {
     return Err(Error::IvmLeaseFenced {
@@ -297,9 +290,13 @@ pub async fn mark_applied<H: IvmHost>(
 }
 
 /// Releases the lease so another core can take over on its next attempt.
-pub async fn release<H: IvmHost>(host: &mut H, guard: &IvmLeaseGuard) -> Result<()> {
+pub async fn release<H: IvmHost>(
+  host: &mut H,
+  guard: &IvmLeaseGuard,
+  budget: TimeoutBudget,
+) -> Result<()> {
   let key = guard.key();
-  let Some(current) = host.read_lease(&key).await? else {
+  let Some(current) = host.read_lease(&key, budget).await? else {
     return Ok(());
   };
   let lease = IvmLease::decode(&current)?;
@@ -309,7 +306,10 @@ pub async fn release<H: IvmHost>(host: &mut H, guard: &IvmLeaseGuard) -> Result<
     lease_until_ms: 0,
     ..lease
   };
-  if !host.put_lease(&key, &next.encode(), Some(&current)).await? {
+  if !host
+    .put_lease(&key, &next.encode(), Some(&current), budget)
+    .await?
+  {
     return Err(Error::IvmLeaseFenced {
       view_id: guard.view_id,
       epoch: guard.lease.epoch,

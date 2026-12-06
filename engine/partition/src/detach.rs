@@ -7,7 +7,8 @@
 //! single node can observe. The retired ranges are then enqueued in
 //! `SYS_GC_TASK`; no synchronous `unsafe_destroy_range` ever runs.
 
-use log::{debug, warn};
+use anydb_base::TimeoutBudget;
+use log::debug;
 
 use crate::{
   error::{Error, Result},
@@ -86,12 +87,16 @@ impl DetachFsm {
   }
 
   /// Polls the schema barrier and advances once every live node converged.
-  pub async fn poll<H: PartitionHost>(&mut self, host: &H) -> Result<DetachPoll> {
+  pub async fn poll<H: PartitionHost>(
+    &mut self,
+    host: &H,
+    budget: TimeoutBudget,
+  ) -> Result<DetachPoll> {
     match self.phase {
       DetachPhase::Attached => Err(Error::DetachState("detach not started")),
       DetachPhase::Detached => Ok(DetachPoll::Detached),
       DetachPhase::PendingDetach => {
-        let pending_node_cnt = host.schema_barrier(self.fence_ts).await?;
+        let pending_node_cnt = host.schema_barrier(self.fence_ts, budget).await?;
         if pending_node_cnt == 0 {
           self.phase = DetachPhase::Detached;
           Ok(DetachPoll::Detached)
@@ -109,9 +114,10 @@ pub async fn begin_detach<H: PartitionHost>(
   dir: &mut PartitionDirectory,
   path: &[usize],
   fence_ts: u64,
+  budget: TimeoutBudget,
 ) -> Result<DetachFsm> {
   let (&last, parent) = path.split_last().ok_or(Error::InvalidPartitionPath)?;
-  let (phys_table_id, epoch) = {
+  let (phys_table_id, epoch, epoch_before, tenant_id, db_id, root_table_id, partition_meta) = {
     let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
     let part = scheme
       .part_li()
@@ -123,14 +129,28 @@ pub async fn begin_detach<H: PartitionHost>(
     (
       part.meta.phys_table_id,
       scheme.schema_epoch.saturating_add(1),
+      scheme.schema_epoch,
+      scheme.tenant_id,
+      scheme.db_id,
+      scheme.root_table_id,
+      part.meta.clone(),
     )
   };
   host
-    .commit_catalog(PartitionCatalogReq {
-      path,
-      state: PartitionState::PendingDetach { fence_ts },
-      schema_epoch: epoch,
-    })
+    .commit_catalog(
+      PartitionCatalogReq {
+        path,
+        state: PartitionState::PendingDetach { fence_ts },
+        tenant_id,
+        db_id,
+        root_table_id,
+        schema_epoch: epoch,
+        expected_schema_epoch: epoch_before,
+        partition_meta: Some(partition_meta),
+        destroy_phys_li: Vec::new(),
+      },
+      budget,
+    )
     .await?;
   if let Some(scheme) = dir.scheme_mut(parent) {
     scheme.schema_epoch = epoch;
@@ -147,8 +167,9 @@ pub async fn poll_detach<H: PartitionHost>(
   host: &mut H,
   dir: &mut PartitionDirectory,
   fsm: &mut DetachFsm,
+  budget: TimeoutBudget,
 ) -> Result<DetachPoll> {
-  let poll = fsm.poll(host).await?;
+  let poll = fsm.poll(host, budget).await?;
   if matches!(poll, DetachPoll::Detached)
     && matches!(
       partition_state(dir, &fsm.path)?,
@@ -156,17 +177,23 @@ pub async fn poll_detach<H: PartitionHost>(
     )
   {
     let (_, parent) = fsm.path.split_last().ok_or(Error::InvalidPartitionPath)?;
-    let epoch = dir
-      .scheme(parent)
-      .ok_or(Error::InvalidPartitionPath)?
-      .schema_epoch
-      .saturating_add(1);
+    let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
+    let epoch = scheme.schema_epoch.saturating_add(1);
     host
-      .commit_catalog(PartitionCatalogReq {
-        path: &fsm.path,
-        state: PartitionState::Detached,
-        schema_epoch: epoch,
-      })
+      .commit_catalog(
+        PartitionCatalogReq {
+          path: &fsm.path,
+          state: PartitionState::Detached,
+          tenant_id: scheme.tenant_id,
+          db_id: scheme.db_id,
+          root_table_id: scheme.root_table_id,
+          schema_epoch: epoch,
+          expected_schema_epoch: scheme.schema_epoch,
+          partition_meta: None,
+          destroy_phys_li: Vec::new(),
+        },
+        budget,
+      )
       .await?;
     if let Some(scheme) = dir.scheme_mut(parent) {
       scheme.schema_epoch = epoch;
@@ -186,6 +213,7 @@ pub async fn drop_partition<H: PartitionHost>(
   host: &mut H,
   dir: &mut PartitionDirectory,
   path: &[usize],
+  budget: TimeoutBudget,
 ) -> Result<i64> {
   let phys_table_id = dir
     .part(path)
@@ -193,21 +221,26 @@ pub async fn drop_partition<H: PartitionHost>(
     .meta
     .phys_table_id;
   let phys_li = dir.phys_subtree(path)?;
+  let parent = path.split_last().map_or(&[][..], |(_, parent)| parent);
+  let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
   host
-    .commit_catalog(PartitionCatalogReq {
-      path,
-      state: PartitionState::Detached,
-      schema_epoch: dir
-        .scheme(path.split_last().map_or(&[][..], |(_, parent)| parent))
-        .map_or(1, |scheme| scheme.schema_epoch.saturating_add(1)),
-    })
+    .commit_catalog(
+      PartitionCatalogReq {
+        path,
+        state: PartitionState::Detached,
+        tenant_id: scheme.tenant_id,
+        db_id: scheme.db_id,
+        root_table_id: scheme.root_table_id,
+        schema_epoch: scheme.schema_epoch.saturating_add(1),
+        expected_schema_epoch: scheme.schema_epoch,
+        partition_meta: None,
+        destroy_phys_li: phys_li.clone(),
+      },
+      budget,
+    )
     .await?;
   for phys in &phys_li {
     debug!("drop partition {path:?}: enqueue phys_table_id {phys}");
-    if let Err(err) = host.enqueue_destroy(*phys).await {
-      warn!("drop partition {path:?}: enqueue failed: {err}");
-      return Err(err);
-    }
   }
   dir.mark_subtree_detached(path)?;
   Ok(phys_table_id)

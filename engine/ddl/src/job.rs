@@ -446,6 +446,7 @@ impl<B: KvClient> DdlQueue<B> {
     }
     let next = DdlLease {
       owner_id: self.owner_id,
+      lease_epoch: observed.map_or(1, |lease| lease.lease_epoch.saturating_add(1)),
       expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
       job_id: 0,
     };

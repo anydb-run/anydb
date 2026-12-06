@@ -808,6 +808,7 @@ impl EmbedSqlSession {
       tenant_id: self.auth.tenant_id,
       db_id: self.auth.db_id,
       now_ms: util::unix_now_ms(),
+      budget: TimeoutBudget::empty(),
     };
     {
       let mut store = TiKvGinStore::new(&mut txn);

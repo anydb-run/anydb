@@ -13,11 +13,11 @@
 
 use core::future::Future;
 
-use anydb_base::{ColId, KeyRange};
+use anydb_base::{ColId, KeyRange, TimeoutBudget};
 
 use crate::{
   error::Result,
-  scheme::{PartBound, PartitionState},
+  scheme::{PartBound, PartitionMeta, PartitionState},
 };
 
 /// Direction a host must apply while scanning a partition.
@@ -49,16 +49,19 @@ pub struct ScanReq {
   pub limit: Option<u32>,
   /// Per-column ordering the host must honor for ordered early stop.
   pub order_col_li: Vec<OrderCol>,
+  /// Statement budget bounding the scan.
+  pub budget: TimeoutBudget,
 }
 
 impl ScanReq {
   /// Whole-partition scan without a row limit.
-  pub fn full(phys_table_id: i64) -> Self {
+  pub fn full(phys_table_id: i64, budget: TimeoutBudget) -> Self {
     Self {
       phys_table_id,
       range: KeyRange::all(),
       limit: None,
       order_col_li: Vec::new(),
+      budget,
     }
   }
 }
@@ -90,6 +93,8 @@ pub struct IndexKey {
   pub index_id: i64,
   /// Fully encoded physical index key.
   pub key: Vec<u8>,
+  /// Encoded index value moved with the key.
+  pub value: Vec<u8>,
 }
 
 /// One row plus every index entry that must move with it.
@@ -173,41 +178,69 @@ pub struct TriggerEvent<'a> {
 /// start; the final commit timestamp is written back after the commit.
 pub trait DestroyHost {
   /// Enqueues one physical table range for safe-point gated destruction.
-  fn enqueue_destroy(&mut self, phys_table_id: i64) -> impl Future<Output = Result<()>>;
+  fn enqueue_destroy(
+    &mut self,
+    phys_table_id: i64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
 }
 
 /// Catalogue transition of one partition level.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PartitionCatalogReq<'a> {
   /// Child indexes from the root to the partition.
   pub path: &'a [usize],
   /// Durable phase to publish.
   pub state: PartitionState,
+  /// Tenant owning the partition.
+  pub tenant_id: u64,
+  /// Database owning the partition.
+  pub db_id: u64,
+  /// Logical root table identifier.
+  pub root_table_id: u64,
   /// Schema epoch the transition advances to.
   pub schema_epoch: u64,
+  /// Schema epoch the caller observed before staging the transition.
+  pub expected_schema_epoch: u64,
+  /// Durable partition metadata published with the transition.
+  pub partition_meta: Option<PartitionMeta>,
+  /// Physical tables whose ranges are destroyed atomically with the transition.
+  pub destroy_phys_li: Vec<i64>,
 }
 
 /// Scan, detach and default-partition probes for the partition directory.
 pub trait PartitionHost: DestroyHost {
   /// Runs one bounded window of scans.
-  fn scan_window(&self, req_li: Vec<ScanReq>)
-  -> impl Future<Output = Result<Vec<ScanPartOutcome>>>;
+  fn scan_window(
+    &self,
+    req_li: Vec<ScanReq>,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<Vec<ScanPartOutcome>>>;
 
   /// Counts the rows of a default partition captured by any of `bound_li`.
   fn scan_matching_any(
     &self,
     phys_table_id: i64,
     bound_li: &[PartBound],
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<u64>>;
 
-  /// Number of live nodes that have not yet applied the schema epoch.
+  /// Number of live nodes that have not yet applied `schema_ver`.
   ///
   /// A zero result means every node converged (or its lease expired), which is
   /// the F1 barrier that replaces cluster-wide active-transaction counting.
-  fn schema_barrier(&self, fence_ts: u64) -> impl Future<Output = Result<u64>>;
+  fn schema_barrier(
+    &self,
+    schema_ver: u64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<u64>>;
 
   /// Persists one partition catalogue transition and returns its commit TSO.
-  fn commit_catalog(&mut self, req: PartitionCatalogReq<'_>) -> impl Future<Output = Result<u64>>;
+  fn commit_catalog(
+    &mut self,
+    req: PartitionCatalogReq<'_>,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<u64>>;
 }
 
 /// Transactional row movement inside the caller's Percolator transaction.
@@ -218,23 +251,36 @@ pub trait PartitionHost: DestroyHost {
 /// keep their statement and transaction atomicity.
 pub trait MoveHost {
   /// Creates a statement savepoint inside the caller's transaction.
-  fn savepoint(&mut self) -> impl Future<Output = Result<()>>;
+  fn savepoint(&mut self, budget: TimeoutBudget) -> impl Future<Output = Result<()>>;
 
   /// Rolls the caller's transaction back to the last savepoint.
-  fn rollback_to_savepoint(&mut self) -> impl Future<Output = Result<()>>;
+  fn rollback_to_savepoint(&mut self, budget: TimeoutBudget) -> impl Future<Output = Result<()>>;
+
+  /// Releases the last savepoint after the move succeeds.
+  fn release_savepoint(&mut self, budget: TimeoutBudget) -> impl Future<Output = Result<()>>;
 
   /// Verifies the catalog epoch the statement was planned against.
-  fn verify_catalog_epoch(&mut self, epoch: u64) -> impl Future<Output = Result<()>>;
+  fn verify_catalog_epoch(
+    &mut self,
+    epoch: u64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Acquires a pessimistic single-key lock on the old row.
   fn lock_row(
     &mut self,
     phys_table_id: i64,
     key: &[u8],
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Option<Vec<u8>>>>;
 
   /// Deletes one physical row.
-  fn delete_row(&mut self, phys_table_id: i64, key: &[u8]) -> impl Future<Output = Result<()>>;
+  fn delete_row(
+    &mut self,
+    phys_table_id: i64,
+    key: &[u8],
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Inserts one physical row.
   fn insert_row(
@@ -242,6 +288,7 @@ pub trait MoveHost {
     phys_table_id: i64,
     key: &[u8],
     value: &[u8],
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
   /// Deletes one physical index entry.
@@ -250,9 +297,10 @@ pub trait MoveHost {
     phys_table_id: i64,
     index_id: i64,
     key: &[u8],
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
-  /// Inserts one physical index entry.
+  /// Inserts one physical index entry, carrying both its key and value.
   ///
   /// When `assert_not_exist` is set the host must use `Op::Insert`
   /// (`Assertion::NotExist`), so a concurrent writer of the same unique key
@@ -260,20 +308,28 @@ pub trait MoveHost {
   fn insert_index(
     &mut self,
     phys_table_id: i64,
-    index_id: i64,
-    key: &[u8],
+    index: &IndexKey,
     assert_not_exist: bool,
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
   /// Probes one unique index in the destination table.
-  fn unique_probe(&mut self, req: UniqueProbe) -> impl Future<Output = Result<bool>>;
+  fn unique_probe(
+    &mut self,
+    req: UniqueProbe,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<bool>>;
 
   /// Fires one row trigger.
-  fn fire_trigger(&mut self, event: TriggerEvent<'_>) -> impl Future<Output = Result<()>>;
+  fn fire_trigger(
+    &mut self,
+    event: TriggerEvent<'_>,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
 }
 
 /// One physical-table swap performed by a full materialized-view refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwapPhysReq {
   /// Materialized view identifier.
   pub view_id: u64,
@@ -281,6 +337,8 @@ pub struct SwapPhysReq {
   pub old_phys_table_id: i64,
   /// Staging table that becomes visible.
   pub new_phys_table_id: i64,
+  /// Physical tables whose ranges are destroyed atomically with the swap.
+  pub destroy_phys_li: Vec<i64>,
 }
 
 /// A snapshot scan keyed by one unique index.
@@ -318,6 +376,8 @@ pub struct DiffReq {
   pub update_li: Vec<SnapshotRow>,
   /// Rows absent from the old snapshot.
   pub insert_li: Vec<SnapshotRow>,
+  /// Physical tables whose ranges are destroyed atomically with the diff.
+  pub destroy_phys_li: Vec<i64>,
 }
 
 /// Number of rows touched by the symmetric difference.
@@ -336,17 +396,29 @@ pub struct DiffOutcome {
 /// Physical-table swap, snapshot scan and diff application for views.
 pub trait MatViewHost: DestroyHost {
   /// Atomically publishes the staging table as the visible view storage.
-  fn swap_phys_table(&mut self, req: SwapPhysReq) -> impl Future<Output = Result<()>>;
+  fn swap_phys_table(
+    &mut self,
+    req: SwapPhysReq,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Allocates one PD TSO both snapshot scans share.
-  fn read_ts(&self) -> impl Future<Output = Result<u64>>;
+  fn read_ts(&self, budget: TimeoutBudget) -> impl Future<Output = Result<u64>>;
 
   /// Scans every row of one snapshot in unique-key order at `req.read_ts`.
-  fn scan_row_li(&self, req: SnapshotReq) -> impl Future<Output = Result<Vec<SnapshotRow>>>;
+  fn scan_row_li(
+    &self,
+    req: SnapshotReq,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<Vec<SnapshotRow>>>;
 
   /// Applies the symmetric difference inside one transaction, checking and
   /// advancing the view's refresh epoch.
-  fn apply_diff(&mut self, req: DiffReq) -> impl Future<Output = Result<DiffOutcome>>;
+  fn apply_diff(
+    &mut self,
+    req: DiffReq,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<DiffOutcome>>;
 }
 
 /// One materialized-view row mutation of an atomic incremental batch.
@@ -378,7 +450,11 @@ pub struct IvmApplyReq {
 /// Lease and atomic delta access to the `SYS_IVM_LEASE` rows.
 pub trait IvmHost {
   /// Reads the raw stored lease row.
-  fn read_lease(&self, key: &[u8]) -> impl Future<Output = Result<Option<Vec<u8>>>>;
+  fn read_lease(
+    &self,
+    key: &[u8],
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<Option<Vec<u8>>>>;
 
   /// Writes `value` only when the stored row still equals `expect`.
   fn put_lease(
@@ -386,14 +462,19 @@ pub trait IvmHost {
     key: &[u8],
     value: &[u8],
     expect: Option<&[u8]>,
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<bool>>;
 
   /// Allocates a PD 9 TSO physical millisecond.
-  fn tso_ms(&self) -> impl Future<Output = Result<u64>>;
+  fn tso_ms(&self, budget: TimeoutBudget) -> impl Future<Output = Result<u64>>;
 
   /// Applies row mutations and advances `applied_ts` in one Percolator
   /// transaction, verifying the lease `(owner, epoch)` and its PD TSO expiry.
   ///
   /// Returns `false` when the lease was lost, so the coordinator can fence.
-  fn apply_delta(&mut self, req: IvmApplyReq) -> impl Future<Output = Result<bool>>;
+  fn apply_delta(
+    &mut self,
+    req: IvmApplyReq,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<bool>>;
 }

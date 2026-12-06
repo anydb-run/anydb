@@ -5,11 +5,12 @@ mod support;
 use core::future::Future;
 use std::error::Error as StdError;
 
-use anydb_catalog::SYS_IVM_LEASE;
+use anydb_base::TimeoutBudget;
+use anydb_catalog::{SYS_IVM_LEASE, ivm_lease_key};
 use anydb_partition::{
   AggKind, BaseEvent, Error, IVM_LEASE_LEN, IvmAction, IvmFeature, IvmLease, IvmVerdict, JoinShape,
   LEASE_NO_OWNER, LeaseId, LeaseWindow, Result as PartResult, ViewShape, acquire, action_for,
-  ivm_lease_key, mark_applied, release, renew,
+  mark_applied, release, renew,
 };
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use hio::MockRuntime;
@@ -209,6 +210,7 @@ fn unowned_sentinel_can_never_hold_a_lease() -> TestResult {
     },
     LEASE_NO_OWNER,
     LeaseWindow { ttl_ms: 500 },
+    TimeoutBudget::empty(),
   ))
   .expect_err("unowned sentinel must be rejected");
   assert!(matches!(err, Error::IvmLeaseInvalidOwner));
@@ -229,6 +231,7 @@ fn zero_ttl_is_rejected() -> TestResult {
     },
     7,
     LeaseWindow { ttl_ms: 0 },
+    TimeoutBudget::empty(),
   ))
   .expect_err("zero ttl");
   assert!(matches!(err, Error::IvmLeaseInvalidTtl));
@@ -244,32 +247,62 @@ fn lease_enforces_a_single_writer_and_fences_stale_epochs() -> TestResult {
     view_id: 3,
   };
   host.now_ms.set(1_000);
-  let guard = block_on(acquire(&mut host, id, 7, LeaseWindow { ttl_ms: 500 }))?;
+  let guard = block_on(acquire(
+    &mut host,
+    id,
+    7,
+    LeaseWindow { ttl_ms: 500 },
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(guard.lease().epoch, 1);
   assert_eq!(guard.lease().owner, 7);
   assert_eq!(guard.lease().lease_until_ms, 1_500);
 
   host.now_ms.set(1_100);
-  let err =
-    block_on(acquire(&mut host, id, 8, LeaseWindow { ttl_ms: 500 })).expect_err("lease held");
+  let err = block_on(acquire(
+    &mut host,
+    id,
+    8,
+    LeaseWindow { ttl_ms: 500 },
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("lease held");
   assert_eq!(err.sqlstate(), "55P03");
   assert!(matches!(err, Error::IvmLeaseHeld { view_id: 3 }));
 
   host.now_ms.set(1_200);
-  let guard = block_on(renew(&mut host, &guard, 500))?;
+  let guard = block_on(renew(&mut host, &guard, 500, TimeoutBudget::empty()))?;
   assert_eq!(guard.lease().lease_until_ms, 1_700);
-  let guard = block_on(mark_applied(&mut host, &guard, 42, Vec::new()))?;
+  let guard = block_on(mark_applied(
+    &mut host,
+    &guard,
+    42,
+    Vec::new(),
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(guard.lease().applied_ts, 42);
-  let guard = block_on(mark_applied(&mut host, &guard, 10, Vec::new()))?;
+  let guard = block_on(mark_applied(
+    &mut host,
+    &guard,
+    10,
+    Vec::new(),
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(guard.lease().applied_ts, 42, "applied TSO never regresses");
 
   let stale = guard;
   host.now_ms.set(2_000);
-  let next = block_on(acquire(&mut host, id, 8, LeaseWindow { ttl_ms: 500 }))?;
+  let next = block_on(acquire(
+    &mut host,
+    id,
+    8,
+    LeaseWindow { ttl_ms: 500 },
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(next.lease().epoch, 2);
   assert_eq!(next.lease().owner, 8);
   host.now_ms.set(2_100);
-  let err = block_on(renew(&mut host, &stale, 500)).expect_err("fenced");
+  let err = block_on(renew(&mut host, &stale, 500, TimeoutBudget::empty())).expect_err("fenced");
   assert!(matches!(
     err,
     Error::IvmLeaseFenced {
@@ -278,14 +311,20 @@ fn lease_enforces_a_single_writer_and_fences_stale_epochs() -> TestResult {
     }
   ));
 
-  block_on(release(&mut host, &next))?;
+  block_on(release(&mut host, &next, TimeoutBudget::empty()))?;
   let key = ivm_lease_key(id.tenant_id, id.db_id, id.view_id);
   let released = IvmLease::decode(host.lease_li.get(&key[..]).expect("row")).expect("decode");
   assert_eq!(released.owner, 0);
   assert_eq!(released.lease_until_ms, 0);
 
   host.now_ms.set(2_200);
-  let third = block_on(acquire(&mut host, id, 9, LeaseWindow { ttl_ms: 500 }))?;
+  let third = block_on(acquire(
+    &mut host,
+    id,
+    9,
+    LeaseWindow { ttl_ms: 500 },
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(third.lease().epoch, 3);
   assert_eq!(third.lease().applied_ts, 42);
   Ok(())
@@ -300,10 +339,16 @@ fn lease_compare_and_put_detects_a_lost_race() -> TestResult {
     view_id: 3,
   };
   host.now_ms.set(1_000);
-  let guard = block_on(acquire(&mut host, id, 7, LeaseWindow { ttl_ms: 500 }))?;
+  let guard = block_on(acquire(
+    &mut host,
+    id,
+    7,
+    LeaseWindow { ttl_ms: 500 },
+    TimeoutBudget::empty(),
+  ))?;
   host.fail_next_put.set(true);
   host.now_ms.set(1_100);
-  let err = block_on(renew(&mut host, &guard, 500)).expect_err("lost race");
+  let err = block_on(renew(&mut host, &guard, 500, TimeoutBudget::empty())).expect_err("lost race");
   assert!(matches!(
     err,
     Error::IvmLeaseFenced {

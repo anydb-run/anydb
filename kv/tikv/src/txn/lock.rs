@@ -101,7 +101,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
                 .for_update_ts
                 .max(force.conflict_ts.saturating_add(1));
             }
-            self.remember_lock(key_li);
+            self.remember_lock(key_li, is_shared);
             self.start_heartbeat();
             return Ok(if return_all {
               force_value_for_li(key_li, &resp.force_li, &resp.value_li)
@@ -110,7 +110,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
             });
           }
           if resp.conflict_li.is_empty() {
-            self.remember_lock(key_li);
+            self.remember_lock(key_li, is_shared);
             self.start_heartbeat();
             return Ok(if return_all {
               resp.value_li
@@ -184,8 +184,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   }
 
   /// Records successfully acquired locks.
-  fn remember_lock(&mut self, key_li: &[Vec<u8>]) {
-    self.state.remember_lock_li(key_li);
+  fn remember_lock(&mut self, key_li: &[Vec<u8>], shared: bool) {
+    self.state.remember_lock_li(key_li, shared);
   }
 }
 

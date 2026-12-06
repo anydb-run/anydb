@@ -269,7 +269,7 @@ impl PkLookupJoinExec {
           .race(
             self
               .store
-              .batch_get_projected_rows(&mut txn, &unique_handle_li, &self.projection),
+              .batch_get_projected_row_li(&mut txn, &unique_handle_li, &self.projection),
           )
           .await?
           .map_err(Error::Store)?

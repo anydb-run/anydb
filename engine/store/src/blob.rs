@@ -7,7 +7,7 @@
 
 use core::future::Future;
 
-use anydb_base::{DatabaseId, StorageEpoch, TableId, TenantId, Tso};
+use anydb_base::{DatabaseId, StorageEpoch, TableId, TenantId, TimeoutBudget, Tso};
 use crc32fast::Hasher;
 
 use crate::error::{Error, Result};
@@ -44,6 +44,7 @@ pub trait BlobStore {
     meta: ColdManifestMeta,
     segment_id: u32,
     data: &[u8],
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
   /// Reads one immutable segment back.
@@ -51,10 +52,15 @@ pub trait BlobStore {
     &mut self,
     meta: &ColdManifestMeta,
     segment_id: u32,
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Vec<u8>>>;
 
   /// Removes every segment of one manifest.
-  fn delete(&mut self, meta: &ColdManifestMeta) -> impl Future<Output = Result<()>>;
+  fn delete(
+    &mut self,
+    meta: &ColdManifestMeta,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
 }
 
 /// Segments one table archive into immutable blobs.
@@ -102,7 +108,7 @@ impl<B: BlobStore> ArchiveWriter<B> {
   /// # Errors
   ///
   /// Forwards the backend failure and rejects segment identifier overflow.
-  pub async fn seal(&mut self) -> Result<()> {
+  pub async fn seal(&mut self, budget: TimeoutBudget) -> Result<()> {
     if self.pending.is_empty() {
       return Ok(());
     }
@@ -110,7 +116,7 @@ impl<B: BlobStore> ArchiveWriter<B> {
     let checksum = checksum_append(self.meta.checksum, &self.pending);
     self
       .store
-      .put_segment(self.meta, self.next_segment, &self.pending)
+      .put_segment(self.meta, self.next_segment, &self.pending, budget)
       .await?;
     self.meta.segment_cnt = self.meta.segment_cnt.saturating_add(1);
     self.meta.byte_len = self.meta.byte_len.saturating_add(len);
@@ -128,8 +134,8 @@ impl<B: BlobStore> ArchiveWriter<B> {
   /// # Errors
   ///
   /// Forwards the final backend failure.
-  pub async fn finish(mut self) -> Result<ColdManifestMeta> {
-    self.seal().await?;
+  pub async fn finish(mut self, budget: TimeoutBudget) -> Result<ColdManifestMeta> {
+    self.seal(budget).await?;
     Ok(self.meta)
   }
 }

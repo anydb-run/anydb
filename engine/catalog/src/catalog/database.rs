@@ -31,57 +31,27 @@ impl<B: KvClient> Catalog<B> {
     Ok(db_li)
   }
 
-  /// Publishes the schema version fence of one database.
-  pub async fn put_schema_ver(
-    &self,
-    tenant_id: u64,
-    db_id: u64,
-    ver: SchemaVer,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    self
-      .put_raw(&schema_ver_key(tenant_id, db_id), &ver.encode(), budget)
-      .await
+  /// Publishes the keyspace-global schema version fence.
+  pub async fn put_schema_ver(&self, ver: SchemaVer, budget: TimeoutBudget) -> Result<()> {
+    self.put_raw(&schema_ver_key(), &ver.encode(), budget).await
   }
 
-  /// Loads the schema version fence of one database.
-  pub async fn get_schema_ver(
-    &self,
-    tenant_id: u64,
-    db_id: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Option<SchemaVer>> {
-    let raw = self
-      .get_raw(&schema_ver_key(tenant_id, db_id), budget)
-      .await?;
+  /// Loads the keyspace-global schema version fence.
+  pub async fn get_schema_ver(&self, budget: TimeoutBudget) -> Result<Option<SchemaVer>> {
+    let raw = self.get_raw(&schema_ver_key(), budget).await?;
     raw.map(|raw| SchemaVer::decode(&raw)).transpose()
   }
 
   /// Appends one incremental schema diff record.
-  pub async fn put_schema_diff(
-    &self,
-    tenant_id: u64,
-    db_id: u64,
-    diff: &SchemaDiff,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
+  pub async fn put_schema_diff(&self, diff: &SchemaDiff, budget: TimeoutBudget) -> Result<()> {
     self
-      .put_raw(
-        &schema_diff_key(tenant_id, db_id, diff.version),
-        &diff.encode()?,
-        budget,
-      )
+      .put_raw(&schema_diff_key(diff.version), &diff.encode()?, budget)
       .await
   }
 
-  /// Lists every schema diff record of one database in version order.
-  pub async fn list_schema_diff_li(
-    &self,
-    tenant_id: u64,
-    db_id: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<SchemaDiff>> {
-    let begin = schema_diff_prefix(tenant_id, db_id);
+  /// Lists every schema diff record in global version order.
+  pub async fn list_schema_diff_li(&self, budget: TimeoutBudget) -> Result<Vec<SchemaDiff>> {
+    let begin = schema_diff_prefix();
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut diff_li = Vec::with_capacity(pair_li.len());
@@ -151,14 +121,11 @@ impl<B: KvClient> Catalog<B> {
     reject_reserved_db(db_id)?;
     let start_ts = self.backend.tso().await?;
     let db_row_key = db_key(tenant_id.get(), db_id.get());
+    // The schema version is keyspace-global, so dropping one database never
+    // resets it; only the diff records of this database are removed.
     let mut mutation_li = vec![MutationEntry::delete(&db_row_key)];
-    mutation_li.push(MutationEntry::delete(&schema_ver_key(
-      tenant_id.get(),
-      db_id.get(),
-    )));
     for begin in [
       schema_db_prefix(tenant_id.get(), db_id.get()),
-      schema_diff_prefix(tenant_id.get(), db_id.get()),
       obj_db_prefix(tenant_id.get(), db_id.get()),
       oid_db_prefix(tenant_id.get(), db_id.get()),
       repl_slot_prefix(tenant_id.get(), db_id.get()),
@@ -173,6 +140,17 @@ impl<B: KvClient> Catalog<B> {
       let begin = meta_object_db_prefix(table_id, tenant_id.get(), db_id.get());
       let end = strinc(&begin).ok_or(Error::CorruptKey)?;
       for (key, _) in self.scan_at(&begin, &end, start_ts, budget).await? {
+        mutation_li.push(MutationEntry::delete(&key));
+      }
+    }
+    let diff_begin = schema_diff_prefix();
+    let diff_end = strinc(&diff_begin).ok_or(Error::CorruptKey)?;
+    for (key, raw) in self
+      .scan_at(&diff_begin, &diff_end, start_ts, budget)
+      .await?
+    {
+      let diff = SchemaDiff::decode(&raw)?;
+      if diff.tenant_id == tenant_id && diff.db_id == db_id {
         mutation_li.push(MutationEntry::delete(&key));
       }
     }

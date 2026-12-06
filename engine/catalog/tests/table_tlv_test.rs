@@ -1,15 +1,16 @@
 //! Canonical single-format body and optional dialect TLV round-trips.
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
 };
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, MariaDbTableExt, OBJ_HEADER_LEN, OracleTableExt, PgTableExt,
-  ReplicaIdentity, Result, TableExt, TableExtList, TableMeta,
+  ColumnMeta, FIRST_USER_OID, IndexConfig, IndexKind, IndexMeta, IndexState, MariaDbTableExt,
+  OBJ_HEADER_LEN, OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity, Result, TableExt,
+  TableExtList, TableMeta,
 };
 
 /// The one canonical body layout byte.
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 
 type TestResult = Result<()>;
 
@@ -145,6 +146,30 @@ fn known_record_with_a_trailing_byte_is_rejected() -> TestResult {
   raw.extend_from_slice(&len.to_be_bytes());
   raw.extend_from_slice(&payload);
   assert!(TableMeta::decode_with_ext(&raw).is_err());
+  Ok(())
+}
+
+#[test]
+fn column_lifecycle_index_family_and_partition_scheme_round_trip() -> TestResult {
+  let mut meta = table_meta();
+  meta.column_li[0].state = IndexState::WriteReorg;
+  meta.index_li.push(
+    IndexMeta::new(
+      IndexId::new(5),
+      "idx_vec",
+      FIRST_USER_OID + 1,
+      vec![ColId::new(1)],
+    )
+    .with_kind(IndexKind::Hnsw, IndexConfig::new(vec![1, 2, 3])),
+  );
+  let part = PartitionMeta::new(2, 16, vec![ColId::new(1)], vec![4, 5], 7);
+  let ext_li = TableExtList::new(vec![TableExt::Partition(part.clone())]);
+  let raw = meta.encode_with_ext(21, &ext_li)?;
+  let (decoded, decoded_ext) = TableMeta::decode_with_ext(&raw)?;
+  assert_eq!(decoded.column_li[0].state, IndexState::WriteReorg);
+  assert_eq!(decoded.index_li[0].kind, IndexKind::Hnsw);
+  assert_eq!(decoded.index_li[0].config, IndexConfig::new(vec![1, 2, 3]));
+  assert_eq!(decoded_ext.partition(), Some(&part));
   Ok(())
 }
 

@@ -104,6 +104,7 @@ fn encode_one_ext(w: &mut wire::Writer, ext: &TableExt) -> Result<()> {
     TableExt::MariaDb(_) => TAG_MARIADB_TABLE_EXT,
     TableExt::Oracle(_) => TAG_ORACLE_TABLE_EXT,
     TableExt::EnumOid(_) => TAG_ENUM_OID_EXT,
+    TableExt::Partition(_) => TAG_PARTITION_EXT,
   };
   w.u16(tag);
   let len_pos = w.buf.len();
@@ -132,6 +133,16 @@ fn encode_one_ext(w: &mut wire::Writer, ext: &TableExt) -> Result<()> {
         w.u32(col_id.get());
         w.u32(*oid);
       }
+    }
+    TableExt::Partition(part) => {
+      w.u8(part.strategy);
+      w.u32(part.hash_modulus);
+      w.u32(u32::try_from(part.key_col_li.len()).map_err(|_| Error::CorruptValue)?);
+      for col_id in &part.key_col_li {
+        w.u32(col_id.get());
+      }
+      w.opt_raw(Some(part.tree_raw.as_slice()))?;
+      w.u64(part.schema_epoch);
     }
   }
   let len = u32::try_from(w.buf.len() - start).map_err(|_| Error::CorruptValue)?;
@@ -191,6 +202,24 @@ fn decode_table_ext_li(r: &mut wire::Reader<'_>) -> Result<TableExtList> {
         }
         TableExt::EnumOid(EnumOidExt { entry_li })
       }
+      TAG_PARTITION_EXT => {
+        let strategy = payload.u8()?;
+        let hash_modulus = payload.u32()?;
+        let key_n = bounded_len(payload.u32()?, payload.remaining(), COL_ID_WIRE)?;
+        let mut key_col_li = Vec::with_capacity(key_n);
+        for _ in 0..key_n {
+          key_col_li.push(ColId::new(payload.u32()?));
+        }
+        let tree_raw = payload.opt_raw()?.unwrap_or_default();
+        let schema_epoch = payload.u64()?;
+        TableExt::Partition(PartitionMeta {
+          strategy,
+          hash_modulus,
+          key_col_li,
+          tree_raw,
+          schema_epoch,
+        })
+      }
       // Unknown records stay readable so a newer dialect-aware core can append
       // records without breaking this decoder.
       _ => continue,
@@ -239,9 +268,11 @@ pub(crate) fn decode_table_meta_ext(raw: &[u8]) -> Result<(TableMeta, TableExtLi
 fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   let header = ObjHeader::decode(raw)?;
   let mut r = wire::Reader::new(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?);
-  if r.u8()? != FORMAT {
+  let format = r.u8()?;
+  if format != FORMAT && format != FORMAT_LEGACY {
     return Err(Error::CorruptValue);
   }
+  let legacy = format == FORMAT_LEGACY;
   let tenant_id = TenantId::new(r.u64()?);
   let db_id = DatabaseId::new(r.u64()?);
   let schema_id = SchemaId::new(r.u64()?);
@@ -261,7 +292,7 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   let column_n = bounded_len(r.u32()?, r.remaining(), COLUMN_MIN_WIRE)?;
   let mut column_li = Vec::with_capacity(column_n);
   for _ in 0..column_n {
-    column_li.push(decode_column(&mut r)?);
+    column_li.push(decode_column(&mut r, legacy)?);
   }
   let constraint_n = bounded_len(r.u32()?, r.remaining(), CONSTRAINT_MIN_WIRE)?;
   let mut constraint_li = Vec::with_capacity(constraint_n);
@@ -271,7 +302,7 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   let index_n = bounded_len(r.u32()?, r.remaining(), INDEX_MIN_WIRE)?;
   let mut index_li = Vec::with_capacity(index_n);
   for _ in 0..index_n {
-    index_li.push(decode_index(&mut r)?);
+    index_li.push(decode_index(&mut r, legacy)?);
   }
   if r.remaining() < TIER_TRAILER_LEN {
     return Err(Error::CorruptValue);
@@ -335,10 +366,11 @@ fn encode_column(w: &mut wire::Writer, column: &ColumnMeta) -> Result<()> {
   }
   w.u8(column.attgenerated as u8);
   w.u8(u8::from(column.dropped));
+  w.u8(column.state.as_u8());
   Ok(())
 }
 
-fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
+fn decode_column(r: &mut wire::Reader<'_>, legacy: bool) -> Result<ColumnMeta> {
   let col_id = ColId::new(r.u32()?);
   let name = r.text()?;
   let pg_type = SqlType::from_type_id(r.u32()?).ok_or(Error::CorruptValue)?;
@@ -356,6 +388,11 @@ fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
   };
   let attgenerated = GeneratedKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   let dropped = read_bool(r)?;
+  let state = if legacy {
+    IndexState::Public
+  } else {
+    IndexState::from_u8(r.u8()?)?
+  };
   Ok(ColumnMeta {
     col_id,
     name,
@@ -367,6 +404,7 @@ fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
     attgenerated,
     dropped,
     enum_type_oid: None,
+    state,
   })
 }
 
@@ -428,10 +466,12 @@ fn encode_index(w: &mut wire::Writer, index: &IndexMeta) -> Result<()> {
   w.opt_raw(index.expr_raw.as_deref())?;
   w.opt_raw(index.pred_raw.as_deref())?;
   w.u8(index.state.as_u8());
+  w.u8(index.kind.as_u8());
+  w.opt_raw((!index.config.is_empty()).then_some(index.config.raw.as_slice()))?;
   Ok(())
 }
 
-fn decode_index(r: &mut wire::Reader<'_>) -> Result<IndexMeta> {
+fn decode_index(r: &mut wire::Reader<'_>, legacy: bool) -> Result<IndexMeta> {
   let index_id = IndexId::new(r.u64()?);
   let name = r.text()?;
   let pg_oid = r.u32()?;
@@ -457,6 +497,13 @@ fn decode_index(r: &mut wire::Reader<'_>) -> Result<IndexMeta> {
   let expr_raw = r.opt_raw()?;
   let pred_raw = r.opt_raw()?;
   let state = IndexState::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
+  let (kind, config) = if legacy {
+    (IndexKind::BTree, IndexConfig::default())
+  } else {
+    let kind = IndexKind::from_u8(r.u8()?)?;
+    let raw = r.opt_raw()?.unwrap_or_default();
+    (kind, IndexConfig { raw })
+  };
   Ok(IndexMeta {
     index_id,
     name,
@@ -469,5 +516,7 @@ fn decode_index(r: &mut wire::Reader<'_>) -> Result<IndexMeta> {
     expr_raw,
     pred_raw,
     state,
+    kind,
+    config,
   })
 }

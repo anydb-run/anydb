@@ -49,8 +49,8 @@ pub use keyspace::{
 pub use lock::{LockResolver, RESOLVED_LOCK_CACHE_CAP, ResolveOutcome, ResolvedLockCache};
 pub use mock::{MockCluster, MockCoprCall, MockRegion, MockTiKvClient};
 pub use pd::{
-  DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcPd, GcState, PdClient, TsoAlloc,
-  TsoBatcher, TsoSource, TxnSafePointAdvance,
+  DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcDestroyTask, GcPd, GcState, PdClient,
+  TsoAlloc, TsoBatcher, TsoSource, TxnSafePointAdvance,
 };
 pub use real::TiKvClient;
 pub use region::{BucketMeta, LocalRegionCache, RegionMeta, RegionRecovery, recover_region_error};

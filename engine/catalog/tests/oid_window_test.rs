@@ -70,7 +70,7 @@ fn coordination_table_stay_outside_the_metadata_stream() -> TestResult {
   for key in [
     autoid_key(1, 2, 3),
     anydb_catalog::node_lease_key(1),
-    anydb_catalog::ddl_lease_key(1, 2),
+    anydb_catalog::ddl_shard_lease_key(1),
     anydb_catalog::advisory_lock_key(1, 2, 3),
     anydb_catalog::sub_lease_key(1, 2, 3),
     anydb_catalog::cancel_signal_key(1, 2, 3),

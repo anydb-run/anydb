@@ -235,7 +235,7 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
   }
   let (value_li, projection) = row;
   let probe_handle = own_handle.cloned().unwrap_or(Handle::Int(0));
-  let mut index_row = IndexRow::new(probe_handle.encode_handle());
+  let mut index_row = IndexRow::new();
   for (col, value) in projection.iter().zip(value_li) {
     index_row = index_row.with_field(*col, value.clone());
   }

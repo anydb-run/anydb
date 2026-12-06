@@ -98,8 +98,20 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
     let schema_row = schema_key(1, 2, 3);
     let extra_obj = obj_key(1, 2, 3, 5);
     let extra_oid = oid_key(1, 2, FIRST_USER_OID + 2);
-    let ver_row = schema_ver_key(1, 2);
-    let diff_row = schema_diff_key(1, 2, 9);
+    let ver_row = schema_ver_key();
+    let diff_row = schema_diff_key(9);
+    let diff = SchemaDiff {
+      version: 9,
+      kind: SchemaDiffKind::Create,
+      tenant_id: TenantId::new(1),
+      db_id: DatabaseId::new(2),
+      schema_id: SchemaId::new(3),
+      old_schema_id: None,
+      table_id: TableId::new(4),
+      old_table_id: None,
+      payload: Vec::new(),
+    }
+    .encode()?;
     catalog
       .put_raw(&schema_row, b"schema", TimeoutBudget::empty())
       .await?;
@@ -113,7 +125,7 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
       .put_raw(&ver_row, b"ver", TimeoutBudget::empty())
       .await?;
     catalog
-      .put_raw(&diff_row, b"diff", TimeoutBudget::empty())
+      .put_raw(&diff_row, &diff, TimeoutBudget::empty())
       .await?;
     let object_key_li = [
       view_key(1, 2, 3, 4),
@@ -153,7 +165,7 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
         .await?
         .is_empty()
     );
-    let mut gone_li = vec![schema_row, extra_obj, extra_oid, ver_row, diff_row];
+    let mut gone_li = vec![schema_row, extra_obj, extra_oid, diff_row];
     gone_li.extend(object_key_li);
     gone_li.extend(repl_key_li);
     for key in gone_li {
@@ -164,6 +176,11 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
           .is_none()
       );
     }
+    // The keyspace-global schema version survives a database drop.
+    assert_eq!(
+      catalog.get_raw(&ver_row, TimeoutBudget::empty()).await?,
+      Some(b"ver".to_vec())
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -282,17 +299,17 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
       version: 5,
       updated_ts_ms: 123,
     };
-    catalog
-      .put_schema_ver(1, 2, ver, TimeoutBudget::empty())
-      .await?;
+    catalog.put_schema_ver(ver, TimeoutBudget::empty()).await?;
     assert_eq!(
-      catalog.get_schema_ver(1, 2, TimeoutBudget::empty()).await?,
+      catalog.get_schema_ver(TimeoutBudget::empty()).await?,
       Some(ver)
     );
 
     let diff = SchemaDiff {
       version: 5,
       kind: SchemaDiffKind::Create,
+      tenant_id: TenantId::new(1),
+      db_id: DatabaseId::new(2),
       schema_id: SchemaId::new(3),
       old_schema_id: None,
       table_id: TableId::new(4),
@@ -300,21 +317,19 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
       payload: vec![1, 2, 3],
     };
     catalog
-      .put_schema_diff(1, 2, &diff, TimeoutBudget::empty())
+      .put_schema_diff(&diff, TimeoutBudget::empty())
       .await?;
     assert_eq!(
-      catalog
-        .list_schema_diff_li(1, 2, TimeoutBudget::empty())
-        .await?,
+      catalog.list_schema_diff_li(TimeoutBudget::empty()).await?,
       vec![diff]
     );
 
     let ddl = catalog
-      .acquire_ddl_lease(
-        1,
-        2,
+      .acquire_ddl_shard_lease(
+        3,
         DdlLease {
           owner_id: owner,
+          lease_epoch: 0,
           expire_ts_ms: 0,
           job_id: 11,
         },
@@ -324,13 +339,16 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
       .await?
       .ok_or("ddl lease must be acquired")?;
     assert_eq!(ddl.job_id, 11);
+    assert_eq!(ddl.lease_epoch, 1);
     assert_eq!(
-      catalog.get_ddl_lease(1, 2, TimeoutBudget::empty()).await?,
+      catalog
+        .get_ddl_shard_lease(3, TimeoutBudget::empty())
+        .await?,
       Some(ddl)
     );
     assert!(
       catalog
-        .release_ddl_lease(1, 2, owner, TimeoutBudget::empty())
+        .release_ddl_shard_lease(3, owner, ddl.lease_epoch, TimeoutBudget::empty())
         .await?
     );
 

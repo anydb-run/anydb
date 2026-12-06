@@ -12,7 +12,7 @@ pub const GC_LEASE_LEN: usize = 32;
 /// Encoded width of one compute node lease row.
 pub const NODE_LEASE_LEN: usize = 48;
 /// Encoded width of one online DDL lease row.
-pub const DDL_LEASE_LEN: usize = 32;
+pub const DDL_LEASE_LEN: usize = 40;
 /// Encoded width of one advisory lock lease row.
 pub const ADVISORY_LOCK_LEN: usize = 32;
 /// Encoded width of one subscription lease row.
@@ -118,6 +118,8 @@ impl NodeLease {
 pub struct DdlLease {
   /// Process-unique lease owner.
   pub owner_id: LeaseOwnerId,
+  /// Monotonic lease generation used to fence stale owners.
+  pub lease_epoch: u64,
   /// PD TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
   /// Job currently scheduled by the owner.
@@ -129,8 +131,9 @@ impl DdlLease {
   pub fn encode(&self) -> [u8; DDL_LEASE_LEN] {
     let mut out = [0_u8; DDL_LEASE_LEN];
     out[..16].copy_from_slice(self.owner_id.as_bytes());
-    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
-    out[24..].copy_from_slice(&self.job_id.to_be_bytes());
+    out[16..24].copy_from_slice(&self.lease_epoch.to_be_bytes());
+    out[24..32].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
+    out[32..].copy_from_slice(&self.job_id.to_be_bytes());
     out
   }
 
@@ -141,8 +144,9 @@ impl DdlLease {
     }
     Ok(Self {
       owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
-      expire_ts_ms: read_u64_at(raw, 16)?,
-      job_id: read_u64_at(raw, 24)?,
+      lease_epoch: read_u64_at(raw, 16)?,
+      expire_ts_ms: read_u64_at(raw, 24)?,
+      job_id: read_u64_at(raw, 32)?,
     })
   }
 

@@ -20,15 +20,20 @@ use crate::{
   error::{Error, Result},
   model::{
     ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumOidExt, GeneratedKind,
-    IndexKeyAttr, IndexMeta, IndexState, MariaDbTableExt, MetaObject, OBJ_HEADER_LEN, ObjHeader,
-    OracleTableExt, PgTableExt, ReplicaIdentity, RoleMemberMeta, RoleMeta, TableExt, TableExtList,
-    TableMeta, TenantMeta,
+    IndexConfig, IndexKeyAttr, IndexKind, IndexMeta, IndexState, MariaDbTableExt, MetaObject,
+    OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity,
+    RoleMemberMeta, RoleMeta, TableExt, TableExtList, TableMeta, TenantMeta,
   },
   wire,
 };
 
-/// Canonical body layout written and read by every encoder.
-const FORMAT: u8 = 1;
+/// Canonical body layout written by every encoder.
+const FORMAT: u8 = 2;
+/// Legacy body layout still accepted by the decoder.
+///
+/// Version 1 predates the column lifecycle state and index family trailer, so
+/// decoding it fills their defaults instead of rejecting persisted rows.
+const FORMAT_LEGACY: u8 = 1;
 /// Encoded width of the [`TierPolicy`] trailer.
 const TIER_TRAILER_LEN: usize = 26;
 
@@ -40,6 +45,8 @@ const TAG_MARIADB_TABLE_EXT: u16 = 2;
 const TAG_ORACLE_TABLE_EXT: u16 = 3;
 /// TLV tag of an [`EnumOidExt`] record.
 const TAG_ENUM_OID_EXT: u16 = 4;
+/// TLV tag of a [`PartitionMeta`] record.
+const TAG_PARTITION_EXT: u16 = 5;
 
 /// Minimum wire width of one encoded column descriptor.
 const COLUMN_MIN_WIRE: usize = 20;

@@ -10,7 +10,7 @@ use anydb_base::{
   SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta, obj_key};
-use anydb_index::Handle;
+use anydb_index::{Handle, Maintainer, Row};
 use anydb_kv::{CdcPollReq, CdcSource, MockCluster, ReadMode, TiKvTxn, TxnCfg, TxnMode};
 use anydb_store::{
   Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag, decode_row,
@@ -300,7 +300,7 @@ fn single_handle_batch_get_matches_point_get_and_overlay() -> TestResult {
     let batch = store.batch_get(&mut reader, single, &projection).await?;
     assert_eq!(batch, vec![point.clone()]);
     let projected = store
-      .batch_get_projected_rows(&mut reader, single, &projection)
+      .batch_get_projected_row_li(&mut reader, single, &projection)
       .await?;
     let expected = point.as_ref().map(|value_li| {
       value_li
@@ -569,8 +569,8 @@ fn point_write_skew_passes_rr_and_fails_serializable() -> TestResult {
     let rr = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::RepeatableRead);
-    let mut left = begin(&cluster, rr).await?;
-    let mut right = begin(&cluster, rr).await?;
+    let mut left = begin(&cluster, rr.clone()).await?;
+    let mut right = begin(&cluster, rr.clone()).await?;
     left.get(b"row-1").await?;
     left.get(b"row-2").await?;
     right.get(b"row-1").await?;
@@ -584,8 +584,8 @@ fn point_write_skew_passes_rr_and_fails_serializable() -> TestResult {
     let serial = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
-    let mut left = begin(&cluster, serial).await?;
-    let mut right = begin(&cluster, serial).await?;
+    let mut left = begin(&cluster, serial.clone()).await?;
+    let mut right = begin(&cluster, serial.clone()).await?;
     left.get(b"row-1").await?;
     left.get(b"row-2").await?;
     right.get(b"row-1").await?;
@@ -609,8 +609,8 @@ fn predicate_epoch_rejects_serializable_range_write_skew() -> TestResult {
       let store = TableStore::new(table_meta(None), ColId::new(1))?;
       let cfg = SqlTxnCfg::new().optimistic().with_isolation(isolation);
       let projection = [ColId::new(1)];
-      let mut left = begin(&cluster, cfg).await?;
-      let mut right = begin(&cluster, cfg).await?;
+      let mut left = begin(&cluster, cfg.clone()).await?;
+      let mut right = begin(&cluster, cfg.clone()).await?;
       store.scan(&mut left, None, None, 100, &projection).await?;
       store.scan(&mut right, None, None, 100, &projection).await?;
       store.insert(&mut left, &Handle::Int(1), &row_a())?;
@@ -642,7 +642,7 @@ fn txn_source_marks_replication_and_pipelined_flush_blocks_savepoint() -> TestRe
     let cluster = MockCluster::new();
     let cfg = SqlTxnCfg::new().optimistic().with_txn_source(0x101);
     assert_eq!(cfg.kv.txn_source, 1);
-    let mut txn = begin(&cluster, cfg).await?;
+    let mut txn = begin(&cluster, cfg.clone()).await?;
     txn.put(b"repl", b"value")?;
     txn.commit().await?;
     let codec = cluster.codec("anydb")?;
@@ -693,7 +693,7 @@ fn txn_source_marks_replication_and_pipelined_flush_blocks_savepoint() -> TestRe
     committed.commit().await?;
 
     let cfg = SqlTxnCfg::new().pessimistic();
-    let mut locked = begin(&cluster, cfg).await?;
+    let mut locked = begin(&cluster, cfg.clone()).await?;
     locked
       .lock_key_li(&[b"k0".to_vec()], LockStrength::Update, LockWait::Block)
       .await?;
@@ -718,12 +718,12 @@ fn timeout_budget_maps_every_sqlstate() -> TestResult {
     ];
     for (budget, code) in case_li {
       let cfg = SqlTxnCfg::new().with_budget(budget);
-      let mut txn = begin(&cluster, cfg).await?;
+      let mut txn = begin(&cluster, cfg.clone()).await?;
       let err = txn.get(b"k").await.err().ok_or("expected timeout")?;
       assert_eq!(err.sqlstate(), code);
     }
     let cfg = SqlTxnCfg::new().with_idle_deadline(Some(past));
-    let mut txn = begin(&cluster, cfg).await?;
+    let mut txn = begin(&cluster, cfg.clone()).await?;
     let err = txn.get(b"k").await.err().ok_or("expected idle timeout")?;
     assert_eq!(err.sqlstate(), "25P03");
     // A zero-copy default config leaves TSO-driven transactions untouched.
@@ -821,13 +821,13 @@ fn scan_index_serializable_rejects_predicate_write_skew() -> TestResult {
     let serial = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
-    let mut reader = begin(&cluster, serial).await?;
+    let mut reader = begin(&cluster, serial.clone()).await?;
     let scanned = store
-      .scan_index(&mut reader, &meta.index_li[0], 100)
+      .scan_index(&mut reader, &meta.index_li[0], (None, None), 100, false)
       .await?;
     assert!(scanned.is_empty());
 
-    let mut writer = begin(&cluster, serial).await?;
+    let mut writer = begin(&cluster, serial.clone()).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;
     writer.commit().await?;
     let err = reader
@@ -978,10 +978,10 @@ fn table_store_checksum_toggle_empty_proj_and_two_phase_prepared_decode() -> Tes
     let proj = [ColId::new(1), ColId::new(2)];
     let prepared = parse_prepared_row(&raw, &meta, &[], true)?;
     let mut partial = vec![OwnedDatum::Null; 2];
-    prepared.decode_slots(&proj, &[0], &mut partial)?;
+    prepared.decode_slot_li(&proj, &[0], &mut partial)?;
     assert_eq!(partial[0], OwnedDatum::Int8(1));
     assert_eq!(partial[1], OwnedDatum::Null);
-    prepared.decode_slots(&proj, &[1], &mut partial)?;
+    prepared.decode_slot_li(&proj, &[1], &mut partial)?;
     assert_eq!(partial[1], OwnedDatum::Text("alpha".into()));
 
     // Store verify_checksum defaults to false and enforces corruption check when opted in.
@@ -995,17 +995,17 @@ fn table_store_checksum_toggle_empty_proj_and_two_phase_prepared_decode() -> Tes
     corrupt[last] ^= 0xFF;
     assert!(checked_store.decode_projected(&corrupt, &proj).is_err());
 
-    // Roundtrip scan_projected_rows against MockCluster overlay + snapshot.
+    // Roundtrip scan_projected_row_li against MockCluster overlay + snapshot.
     let mut txn =
       SqlTxn::begin_mock(cluster.clone(), cluster.codec("anydb")?, SqlTxnCfg::new()).await?;
     default_store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     let cnt_only = default_store
-      .scan_projected_rows(&mut txn, (None, None), 10, &[])
+      .scan_projected_row_li(&mut txn, (None, None), 10, &[])
       .await?;
     assert_eq!(cnt_only.len(), 1);
     assert!(cnt_only[0].is_empty());
     let rows = default_store
-      .scan_projected_rows(&mut txn, (None, None), 10, &proj)
+      .scan_projected_row_li(&mut txn, (None, None), 10, &proj)
       .await?;
     assert_eq!(
       rows,
@@ -1106,7 +1106,7 @@ fn read_committed_refreshes_each_statement_snapshot() -> TestResult {
     let store = TableStore::new(table_meta(None), ColId::new(1))?;
     let projection = [ColId::new(1), ColId::new(2)];
     let cfg = SqlTxnCfg::new().with_isolation(IsolationLevel::ReadCommitted);
-    let mut reader = begin(&cluster, cfg).await?;
+    let mut reader = begin(&cluster, cfg.clone()).await?;
 
     let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;
@@ -1196,9 +1196,11 @@ fn backfill_honors_the_ddl_state_and_reuses_one_spec() -> TestResult {
   // The cached descriptor is still `Public`, which rejects backfill; the DDL
   // job's newer `WriteReorg` state must win.
   index.state = IndexState::WriteReorg;
-  let write = store.index_backfill_write(&index, &1_i64.to_be_bytes(), row_a())?;
-  assert!(write.is_some());
   let prepared = store.prepare_backfill(&index)?;
+  let row = Row::from_field_li(row_a());
+  let write =
+    Maintainer::new(&prepared).backfill(&row, &Handle::from_pk_tuple(&1_i64.to_be_bytes()))?;
+  assert!(write.is_some());
   assert_eq!(prepared.state, IndexState::WriteReorg);
   Ok(())
 }
@@ -1211,12 +1213,12 @@ fn read_only_serializable_point_and_range_commit_cleanly() -> TestResult {
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
-    let mut point = begin(&cluster, cfg).await?;
+    let mut point = begin(&cluster, cfg.clone()).await?;
     point.get(b"row-1").await?;
     let outcome = point.commit().await?;
     assert_eq!(outcome.commit_ts, point.start_ts());
 
-    let mut range = begin(&cluster, cfg).await?;
+    let mut range = begin(&cluster, cfg.clone()).await?;
     range.scan(b"row", b"row~", 10).await?;
     let outcome = range.commit().await?;
     assert_eq!(outcome.commit_ts, range.start_ts());

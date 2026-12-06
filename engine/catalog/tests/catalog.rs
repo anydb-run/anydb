@@ -500,6 +500,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
         attgenerated: GeneratedKind::Stored,
         dropped: false,
         enum_type_oid: None,
+        state: IndexState::Public,
       },
     ];
     meta.constraint_li = vec![

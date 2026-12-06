@@ -42,7 +42,7 @@ fn table(enum_oid: Option<u32>) -> TableMeta {
 fn enum_oid_round_trips_through_the_tlv_trailer() -> TestResult {
   let meta = table(Some(40_001));
   let raw = meta.encode(9)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 1);
+  assert_eq!(raw[OBJ_HEADER_LEN], 2);
   let (decoded, ext_li) = TableMeta::decode_with_ext(&raw)?;
   assert_eq!(decoded, meta);
   assert_eq!(
@@ -63,7 +63,7 @@ fn enum_oid_round_trips_through_the_tlv_trailer() -> TestResult {
 fn a_table_without_enums_keeps_the_core_body() -> TestResult {
   let meta = table(None);
   let raw = meta.encode(9)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 1);
+  assert_eq!(raw[OBJ_HEADER_LEN], 2);
   assert_eq!(TableMeta::decode(&raw)?, meta);
   Ok(())
 }
@@ -76,7 +76,7 @@ fn caller_extensions_and_enum_bindings_share_one_trailer() -> TestResult {
     toast_rel_id: 12,
   })]);
   let raw = meta.encode_with_ext(4, &ext_li)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 1);
+  assert_eq!(raw[OBJ_HEADER_LEN], 2);
   let (decoded, decoded_ext) = TableMeta::decode_with_ext(&raw)?;
   assert_eq!(decoded.column_li[1].enum_type_oid, Some(40_002));
   assert_eq!(decoded_ext.pg().map(|ext| ext.toast_rel_id), Some(12));

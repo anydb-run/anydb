@@ -4,8 +4,8 @@ use std::{error, time::Instant};
 
 use anydb_base::{RootScope, TimeoutBudget};
 use anydb_kv::{
-  GcBound, GcCoordinator, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, TiKvTxn,
-  TxnCfg, resolve_keyspace, unsafe_destroy_range,
+  GcBound, GcCoordinator, GcDestroyTask, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster,
+  MockTiKvClient, TiKvTxn, TxnCfg, resolve_keyspace, unsafe_destroy_range,
 };
 use anydb_kv_proto::keyspacepb::KeyspaceState;
 use anydb_tuple::{decode_memcmp, encode_i64};
@@ -212,7 +212,16 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
       coordinator.service_id()
     ));
 
-    let safe_point = coordinator.advance(&cluster, true, 100, 60).await?;
+    assert!(
+      coordinator
+        .advance(&cluster, 0, 60, TimeoutBudget::empty(), None)
+        .await
+        .is_err(),
+      "a zero safe-point candidate must be rejected"
+    );
+    let safe_point = coordinator
+      .advance(&cluster, 100, 60, TimeoutBudget::empty(), None)
+      .await?;
     assert_eq!(safe_point.min(), 100);
 
     let blocked = GcBound {
@@ -221,7 +230,16 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
     };
     let range = row_key(1024, b"");
     let done = coordinator
-      .drain_destroy(&client, blocked, 100, &[(range.clone(), Vec::new())])
+      .drain_destroy(
+        &client,
+        GcDestroyTask {
+          safe_point: blocked,
+          drop_ts: 100,
+          range_li: &[(range.clone(), Vec::new())],
+        },
+        TimeoutBudget::empty(),
+        None,
+      )
       .await?;
     assert_eq!(done, 0);
 
@@ -230,7 +248,16 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
       txn_safe_point: 200,
     };
     let done = coordinator
-      .drain_destroy(&client, eligible, 100, &[(range, Vec::new())])
+      .drain_destroy(
+        &client,
+        GcDestroyTask {
+          safe_point: eligible,
+          drop_ts: 100,
+          range_li: &[(range, Vec::new())],
+        },
+        TimeoutBudget::empty(),
+        None,
+      )
       .await?;
     assert_eq!(done, 1);
     assert_eq!(cluster.destroy_li().len(), 1);

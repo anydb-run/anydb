@@ -2,23 +2,24 @@
 
 use std::error;
 
-use anydb_base::{ColId, Datum, IndexId, KeyBound, OwnedDatum, ScopeId, TenantId, TimeoutBudget};
+use anydb_base::{
+  ColId, Datum, IndexId, KeyBound, OwnedDatum, ScopeId, SqlType, TenantId, TimeoutBudget,
+};
 use anydb_catalog::{IndexMeta, IndexState};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{
   DeltaQueue, Error, Handle, Hnsw, IndexSpec, KvHnsw, KvHnswIndex, KvMutation, Maintainer, Row,
   ScalarValue, VectorMetric, admin_check_index, compile_expr, decode_adjacency,
   decode_unique_value, decode_vector, encode_adjacency, encode_expr, encode_unique_value,
-  encode_vector, is_tikv_index_wire, supports_tikv_index_pushdown,
-  supports_tikv_index_pushdown_types, write_reorg_batch,
+  encode_vector, is_tikv_index_wire, supports_tikv_index_pushdown_type_li, write_reorg_batch,
 };
 use anydb_kv::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn row(pk: &[u8], id: i64, name: &'static str) -> Row {
-  Row::new(pk.to_vec())
+fn row(_pk: &[u8], id: i64, name: &'static str) -> Row {
+  Row::new()
     .with_field(ColId::new(1), OwnedDatum::Int8(id))
     .with_field(ColId::new(2), OwnedDatum::Text(name.into()))
 }
@@ -80,8 +81,8 @@ fn clustered_value_roundtrip_for_every_handle_width() -> TestResult {
 #[test]
 fn null_distinct_allow_repeat_null_while_not_distinct_conflict() -> TestResult {
   let distinct = unique_spec(false);
-  let first_row = Row::new(vec![1]).with_field(ColId::new(1), OwnedDatum::Null);
-  let second_row = Row::new(vec![2]).with_field(ColId::new(1), OwnedDatum::Null);
+  let first_row = Row::new().with_field(ColId::new(1), OwnedDatum::Null);
+  let second_row = Row::new().with_field(ColId::new(1), OwnedDatum::Null);
   let first = distinct
     .entry(&first_row, &Handle::Int(1))?
     .ok_or("missing entry")?;
@@ -109,10 +110,10 @@ fn null_distinct_allow_repeat_null_while_not_distinct_conflict() -> TestResult {
 #[test]
 fn unique_null_distinct_with_include_preserves_payload() -> TestResult {
   let spec = unique_spec(false).with_include(vec![ColId::new(2)]);
-  let first_row = Row::new(vec![1])
+  let first_row = Row::new()
     .with_field(ColId::new(1), OwnedDatum::Null)
     .with_field(ColId::new(2), OwnedDatum::Text("left".into()));
-  let second_row = Row::new(vec![2])
+  let second_row = Row::new()
     .with_field(ColId::new(1), OwnedDatum::Null)
     .with_field(ColId::new(2), OwnedDatum::Text("right".into()));
   let first = spec
@@ -168,9 +169,15 @@ fn include_col_decode_without_table_lookup() -> TestResult {
 
   let mut meta = IndexMeta::new(IndexId::new(3), "cover", 16_384, vec![ColId::new(1)]);
   meta.include_col_li = vec![ColId::new(2)];
-  assert!(!supports_tikv_index_pushdown(&meta));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
   meta.include_col_li.clear();
-  assert!(supports_tikv_index_pushdown(&meta));
+  assert!(supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
   Ok(())
 }
 
@@ -460,12 +467,12 @@ fn kv_hnsw_scope_isolation_vector_wire_and_delta_queue() -> TestResult {
   rt.block_on(async {
     let left = KvHnsw {
       phys_table_id: 1024,
-      index_id: 3,
+      index_id: IndexId::new(3),
       scope_id: Some(ScopeId::new(1)),
     };
     let right = KvHnsw {
       phys_table_id: 1024,
-      index_id: 3,
+      index_id: IndexId::new(3),
       scope_id: Some(ScopeId::new(2)),
     };
     assert_ne!(left.adjacency_key(0, 9)?, right.adjacency_key(0, 9)?);
@@ -507,23 +514,33 @@ fn kv_hnsw_index_flush_and_search() -> TestResult {
     let kv = MockTiKvClient::new(cluster.clone(), codec);
     let spec = KvHnsw {
       phys_table_id: 1024,
-      index_id: 5,
+      index_id: IndexId::new(5),
       scope_id: Some(ScopeId::new(9)),
     };
     let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 32)?;
-    index.put_node(1, &[0.0, 0.0, 0.0, 0.0], &[2, 3]).await?;
-    index.put_node(2, &[0.1, 0.0, 0.0, 0.0], &[1]).await?;
-    index.put_node(3, &[9.0, 9.0, 9.0, 9.0], &[1]).await?;
-    index.enqueue(1).await?;
-    index.enqueue(2).await?;
-    index.enqueue(3).await?;
-    assert_eq!(index.flush_delta(10).await?, 3);
+    index
+      .put_node(1, &[0.0, 0.0, 0.0, 0.0], &[2, 3], TimeoutBudget::empty())
+      .await?;
+    index
+      .put_node(2, &[0.1, 0.0, 0.0, 0.0], &[1], TimeoutBudget::empty())
+      .await?;
+    index
+      .put_node(3, &[9.0, 9.0, 9.0, 9.0], &[1], TimeoutBudget::empty())
+      .await?;
+    index.enqueue(1, TimeoutBudget::empty()).await?;
+    index.enqueue(2, TimeoutBudget::empty()).await?;
+    index.enqueue(3, TimeoutBudget::empty()).await?;
+    assert_eq!(index.flush_delta(10, TimeoutBudget::empty()).await?, 3);
     assert_eq!(index.delta_len(), 0);
 
-    let found = index.search(&[0.0, 0.0, 0.0, 0.0], 2, 8).await?;
+    let found = index
+      .search(&[0.0, 0.0, 0.0, 0.0], 2, 8, TimeoutBudget::empty())
+      .await?;
     assert_eq!(found.first().map(|item| item.0), Some(1));
-    index.mark_tombstone(2).await?;
-    let found = index.search(&[0.1, 0.0, 0.0, 0.0], 2, 8).await?;
+    index.mark_tombstone(2, TimeoutBudget::empty()).await?;
+    let found = index
+      .search(&[0.1, 0.0, 0.0, 0.0], 2, 8, TimeoutBudget::empty())
+      .await?;
     assert!(!found.iter().any(|(id, _)| *id == 2));
     Ok::<(), Error>(())
   })?;
@@ -535,7 +552,7 @@ fn kv_hnsw_reject_invalid_layout() -> TestResult {
   assert!(
     KvHnsw {
       phys_table_id: 1,
-      index_id: 1,
+      index_id: IndexId::new(1),
       scope_id: None,
     }
     .validate()
@@ -544,7 +561,7 @@ fn kv_hnsw_reject_invalid_layout() -> TestResult {
   assert!(
     KvHnsw {
       phys_table_id: 1024,
-      index_id: 1,
+      index_id: IndexId::new(1),
       scope_id: Some(ScopeId::new(0)),
     }
     .validate()
@@ -629,7 +646,7 @@ fn numeric_inet_and_jsonb_keys_are_ordered_and_canonical() -> TestResult {
     vec![ColId::new(1)],
   );
   let key = |value: OwnedDatum| -> Result<Vec<u8>, Error> {
-    let row = Row::new(vec![0]).with_field(ColId::new(1), value);
+    let row = Row::new().with_field(ColId::new(1), value);
     spec
       .key_of(&row, &Handle::Int(1))?
       .ok_or(Error::InvalidSpec("missing key"))
@@ -807,17 +824,21 @@ fn evicted_cache_still_serves_search_from_the_same_snapshot() -> TestResult {
     let kv = MockTiKvClient::new(cluster.clone(), codec);
     let spec = KvHnsw {
       phys_table_id: 1024,
-      index_id: 11,
+      index_id: IndexId::new(11),
       scope_id: None,
     };
     let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 1)?;
     for node in 0..16_u64 {
       let offset = node as f32 * 0.01;
-      index.put_node(node, &[offset, offset], &[]).await?;
-      index.enqueue(node).await?;
+      index
+        .put_node(node, &[offset, offset], &[], TimeoutBudget::empty())
+        .await?;
+      index.enqueue(node, TimeoutBudget::empty()).await?;
     }
-    assert_eq!(index.flush_delta(32).await?, 16);
-    let found = index.search(&[0.05, 0.05], 3, 8).await?;
+    assert_eq!(index.flush_delta(32, TimeoutBudget::empty()).await?, 16);
+    let found = index
+      .search(&[0.05, 0.05], 3, 8, TimeoutBudget::empty())
+      .await?;
     assert_eq!(found.len(), 3);
     assert!(found.iter().any(|(id, _)| *id == 5));
     Ok::<(), Error>(())
@@ -831,8 +852,11 @@ fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
   use anydb_catalog::IndexKeyAttr;
 
   let mut meta = IndexMeta::new(IndexId::new(3), "cover", 16_384, vec![ColId::new(1)]);
-  assert!(supports_tikv_index_pushdown(&meta));
-  assert!(supports_tikv_index_pushdown_types(
+  assert!(supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
+  assert!(supports_tikv_index_pushdown_type_li(
     &meta,
     &[SqlType::Int8, SqlType::Text]
   ));
@@ -849,19 +873,31 @@ fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
     SqlType::Int4Array,
   ] {
     assert!(!is_tikv_index_wire(kind), "{kind:?}");
-    assert!(!supports_tikv_index_pushdown_types(&meta, &[kind]));
+    assert!(!supports_tikv_index_pushdown_type_li(&meta, &[kind]));
   }
 
   meta.state = IndexState::WriteOnly;
-  assert!(!supports_tikv_index_pushdown(&meta));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
   meta.state = IndexState::Public;
   meta.key_attr_li.push(IndexKeyAttr::new("c", ""));
-  assert!(!supports_tikv_index_pushdown(&meta));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
   meta.key_attr_li.clear();
   meta.expr_raw = Some(vec![0x58, 0x45]);
-  assert!(!supports_tikv_index_pushdown(&meta));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
   meta.expr_raw = None;
   meta.include_col_li.push(ColId::new(2));
-  assert!(!supports_tikv_index_pushdown(&meta));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
   Ok(())
 }

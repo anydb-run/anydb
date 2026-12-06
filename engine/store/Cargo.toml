@@ -26,6 +26,7 @@ anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_index.workspace = true
 anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true
 
 [dev-dependencies]

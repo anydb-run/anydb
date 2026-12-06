@@ -51,9 +51,9 @@ pub use host::{
   UniqueIndexSpec, UniqueProbe,
 };
 pub use ivm::{
-  AggKind, BaseEvent, IVM_LEASE_FORMAT, IVM_LEASE_KEY_LEN, IVM_LEASE_LEN, IvmAction, IvmFeature,
-  IvmLease, IvmLeaseGuard, IvmVerdict, JoinShape, LEASE_NO_OWNER, LeaseId, LeaseWindow, ViewShape,
-  acquire, action_for, ivm_lease_key, mark_applied, release, renew,
+  AggKind, BaseEvent, IVM_LEASE_FORMAT, IVM_LEASE_LEN, IvmAction, IvmFeature, IvmLease,
+  IvmLeaseGuard, IvmVerdict, JoinShape, LEASE_NO_OWNER, LeaseId, LeaseWindow, ViewShape, acquire,
+  action_for, mark_applied, release, renew,
 };
 pub use matview::{
   ConcurrentRefreshOutcome, FullRefreshOutcome, MatView, UniqueIndex, refresh_concurrently,

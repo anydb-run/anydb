@@ -472,7 +472,7 @@ impl<'a> PreparedRow<'a> {
   }
 
   /// Decodes only `slot_li` indices from `projection` directly into `out[slot]`.
-  pub fn decode_slots(
+  pub fn decode_slot_li(
     &self,
     projection: &[ColId],
     slot_li: &[usize],
@@ -578,7 +578,7 @@ pub fn decode_row_sparse_opt(
     return Ok(out);
   }
   let prepared = parse_prepared_row(raw, meta, col_type_by_id, verify_checksum)?;
-  prepared.decode_slots(projection, decode_slot_li, &mut out)?;
+  prepared.decode_slot_li(projection, decode_slot_li, &mut out)?;
   Ok(out)
 }
 

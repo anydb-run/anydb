@@ -12,7 +12,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::ColId;
+use anydb_base::{ColId, TimeoutBudget};
 use hipstr::LocalHipStr;
 
 use crate::{
@@ -146,6 +146,7 @@ pub async fn refresh_full<H: MatViewHost>(
   host: &mut H,
   view: &mut MatView,
   staging_phys_table_id: i64,
+  budget: TimeoutBudget,
 ) -> Result<FullRefreshOutcome> {
   if staging_phys_table_id == view.phys_table_id {
     return Err(Error::InvalidMatView(
@@ -154,17 +155,21 @@ pub async fn refresh_full<H: MatViewHost>(
   }
   let old_phys_table_id = view.phys_table_id;
   host
-    .swap_phys_table(SwapPhysReq {
-      view_id: view.view_id,
-      old_phys_table_id,
-      new_phys_table_id: staging_phys_table_id,
-    })
+    .swap_phys_table(
+      SwapPhysReq {
+        view_id: view.view_id,
+        old_phys_table_id,
+        new_phys_table_id: staging_phys_table_id,
+        destroy_phys_li: vec![old_phys_table_id],
+      },
+      budget,
+    )
     .await?;
   view.phys_table_id = staging_phys_table_id;
   view.populated = true;
   // Enqueue first; a host failure after the swap is repaired by the durable
   // task, while the swap itself already committed.
-  host.enqueue_destroy(old_phys_table_id).await?;
+  host.enqueue_destroy(old_phys_table_id, budget).await?;
   Ok(FullRefreshOutcome {
     old_phys_table_id,
     new_phys_table_id: staging_phys_table_id,
@@ -177,6 +182,7 @@ pub async fn refresh_concurrently<H: MatViewHost>(
   host: &mut H,
   view: &mut MatView,
   snapshot_phys_table_id: i64,
+  budget: TimeoutBudget,
 ) -> Result<ConcurrentRefreshOutcome> {
   let spec = validate_concurrent(view)?.spec();
   if snapshot_phys_table_id == view.phys_table_id {
@@ -186,36 +192,46 @@ pub async fn refresh_concurrently<H: MatViewHost>(
   }
   let expected_phys_table_id = view.phys_table_id;
   let expected_refresh_epoch = view.refresh_epoch;
-  let read_ts = host.read_ts().await?;
+  let read_ts = host.read_ts(budget).await?;
   let old_li = host
-    .scan_row_li(SnapshotReq {
-      phys_table_id: expected_phys_table_id,
-      index: spec.clone(),
-      read_ts,
-    })
+    .scan_row_li(
+      SnapshotReq {
+        phys_table_id: expected_phys_table_id,
+        index: spec.clone(),
+        read_ts,
+      },
+      budget,
+    )
     .await?;
   let new_li = host
-    .scan_row_li(SnapshotReq {
-      phys_table_id: snapshot_phys_table_id,
-      index: spec,
-      read_ts,
-    })
+    .scan_row_li(
+      SnapshotReq {
+        phys_table_id: snapshot_phys_table_id,
+        index: spec,
+        read_ts,
+      },
+      budget,
+    )
     .await?;
   let diff = diff_row_li(old_li, new_li)?;
   let unchanged = diff.unchanged;
   let applied = host
-    .apply_diff(DiffReq {
-      view_id: view.view_id,
-      expected_phys_table_id,
-      expected_refresh_epoch,
-      delete_key_li: diff.delete_key_li,
-      update_li: diff.update_li,
-      insert_li: diff.insert_li,
-    })
+    .apply_diff(
+      DiffReq {
+        view_id: view.view_id,
+        expected_phys_table_id,
+        expected_refresh_epoch,
+        delete_key_li: diff.delete_key_li,
+        update_li: diff.update_li,
+        insert_li: diff.insert_li,
+        destroy_phys_li: vec![snapshot_phys_table_id],
+      },
+      budget,
+    )
     .await;
   // The staging snapshot is unreachable after this refresh attempt; defer its
   // GC even when the diff lost the epoch fence.
-  let _ = host.enqueue_destroy(snapshot_phys_table_id).await;
+  let _ = host.enqueue_destroy(snapshot_phys_table_id, budget).await;
   let outcome = applied?;
   view.refresh_epoch = outcome.refresh_epoch;
   Ok(ConcurrentRefreshOutcome {

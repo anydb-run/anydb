@@ -12,6 +12,7 @@ mod cache;
 mod catalog;
 mod codec;
 mod error;
+mod fence;
 mod key;
 mod lease;
 mod lru;
@@ -22,6 +23,7 @@ pub mod wire;
 pub use cache::{CachedTable, CatalogCache, CatalogInvalidation, MetaStream};
 pub use catalog::{Catalog, DEFAULT_CACHE_CAP, RawPair};
 pub use error::{Error, Result};
+pub use fence::{CatalogFence, SchemaFence, SchemaFenceSpi};
 pub use key::{
   DATABASE_LAST_SYSTEM_OID, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_STREAM_END,
   ROLE_MEMBER_TAG, ROLE_NAME_TAG, ROLE_ROW_TAG, SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_CANCEL_SIGNAL,
@@ -31,9 +33,9 @@ pub use key::{
   SYS_META_VIEW, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_REPL_SLOT, SYS_REPL_SNAPSHOT, SYS_SCHEMA_DIFF,
   SYS_SCHEMA_VER, SYS_SSI_EPOCH, SYS_STATS, SYS_SUB_LEASE, SYSTEM_TABLE_END, advisory_lock_key,
   advisory_lock_prefix, autoid_key, autoid_tenant_end, autoid_tenant_prefix, cancel_signal_key,
-  db_key, db_tenant_prefix, ddl_lease_key, ddl_shard_lease_key, enum_key, enum_prefix, ext_key,
-  ext_prefix, gc_lease_key, gc_task_key, gc_task_prefix, gc_task_tenant_prefix, is_meta_key,
-  is_meta_table, is_system_key, is_user_oid, meta_object_db_prefix, meta_object_key,
+  db_key, db_tenant_prefix, ddl_shard_lease_key, enum_key, enum_prefix, ext_key, ext_prefix,
+  gc_lease_key, gc_task_key, gc_task_prefix, gc_task_tenant_prefix, is_meta_key, is_meta_table,
+  is_system_key, is_user_oid, ivm_lease_key, meta_object_db_prefix, meta_object_key,
   meta_object_schema_prefix, meta_stream_range, node_lease_key, node_lease_prefix, obj_db_prefix,
   obj_key, obj_schema_prefix, oid_db_prefix, oid_key, oid_value, parse_autoid_key,
   parse_meta_object_key, parse_obj_key, parse_role_key, parse_role_member_key, parse_role_name_key,
@@ -52,9 +54,9 @@ pub use lease::{
 pub use lru::BoundedLru;
 pub use model::{
   ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumLabelMeta, EnumOidExt,
-  EnumTypeMeta, GeneratedKind, IndexKeyAttr, IndexMeta, IndexState, MariaDbTableExt, MetaKind,
-  MetaObject, MetaObjectKey, OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PgTableExt,
-  ReplicaIdentity, RoleMemberMeta, RoleMeta, SCHEMA_VER_LEN, SchemaDiff, SchemaDiffKind, SchemaVer,
-  TableExt, TableExtList, TableKey, TableMeta, TenantMeta,
+  EnumTypeMeta, GeneratedKind, IndexConfig, IndexKeyAttr, IndexKind, IndexMeta, IndexState,
+  MariaDbTableExt, MetaKind, MetaObject, MetaObjectKey, OBJ_HEADER_LEN, ObjHeader, OracleTableExt,
+  PartitionMeta, PgTableExt, ReplicaIdentity, RoleMemberMeta, RoleMeta, SCHEMA_VER_LEN, SchemaDiff,
+  SchemaDiffKind, SchemaVer, TableExt, TableExtList, TableKey, TableMeta, TenantMeta,
 };
 pub use txn::{commit_mutation_li, commit_mutation_li_at, is_cas_conflict};

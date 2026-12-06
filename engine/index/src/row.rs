@@ -24,10 +24,10 @@ pub struct Row {
 impl Row {
   /// Builds an empty row.
   ///
-  /// The handle is passed to every index method separately, so the legacy
-  /// primary-key argument is accepted for call-site symmetry but never stored.
+  /// The handle is passed to every index method separately, so the row never
+  /// stores primary-key bytes.
   #[inline]
-  pub fn new(_pk_tuple: impl Into<Vec<u8>>) -> Self {
+  pub const fn new() -> Self {
     Self {
       field_li: Vec::new(),
     }

@@ -432,6 +432,36 @@ fn pessimistic_rollback_sends_bumped_for_update_ts() -> TestResult {
 }
 
 #[test]
+fn shared_pessimistic_lock_primary_commits_as_shared_prewrite() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let key = row_key(1024, b"shared-primary");
+    let mut txn = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      shared_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.ensure_primary(&key);
+    txn.lock_shared(slice::from_ref(&key), false).await?;
+    assert!(txn.state().is_shared_lock(&key));
+    // The shared-only primary must be prewritten as `Op::SharedLock` and the
+    // transaction must commit without materialising a value.
+    txn.commit().await?;
+    assert_eq!(
+      cluster.get_value(&codec.pack_key(&key), cluster.tso_one()),
+      None
+    );
+    assert_eq!(cluster.lock_cnt(), 0);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn shared_lock_coexists_and_excludes_exclusive_writer() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

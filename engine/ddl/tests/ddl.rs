@@ -11,16 +11,22 @@ use anydb_catalog::{
   obj_key,
 };
 use anydb_ddl::{
-  DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlJobState, DdlKind, DdlQueue, Error as DdlError,
-  GcQueue, GcTask, RegionFlashbackHook, Result as DdlResult, SchemaValidator, load_table, shard_of,
-  table_range, validate_range,
+  DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJob, DdlJobState, DdlKind, DdlQueue,
+  Error as DdlError, FlashbackTarget, GcQueue, GcTask, RegionFlashbackHook, Result as DdlResult,
+  SchemaValidator, load_table, shard_of, table_range, validate_range,
 };
 use anydb_index::{Handle, IndexEntry, IndexSpec, ScalarValue};
 use anydb_kv::{CdcPollReq, CdcSource, GcCoordinator, KvClient, MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
+use hio_sync::{AbortSource, AbortToken};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Fresh never-aborted token for the GC coordination calls of one test.
+fn abort_token() -> AbortToken {
+  AbortSource::new().token()
+}
 
 fn table_meta(tenant: u64, table_id: u64, phys: i64, scope: Option<u64>) -> TableMeta {
   TableMeta {
@@ -114,7 +120,9 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
       .clone();
     let read_store = TableStore::new(report.meta.clone(), ColId::new(1))?;
     let mut reader = begin(&cluster).await?;
-    let entry_li = read_store.scan_index(&mut reader, &index_meta, 100).await?;
+    let entry_li = read_store
+      .scan_index(&mut reader, &index_meta, (None, None), 100, false)
+      .await?;
     assert_eq!(entry_li.len(), 5);
 
     let queue = DdlQueue::new(
@@ -185,7 +193,7 @@ fn create_index_resumes_from_a_write_reorg_descriptor() -> TestResult {
     let mut reader = begin(&cluster).await?;
     assert_eq!(
       read_store
-        .scan_index(&mut reader, &index_meta, 100)
+        .scan_index(&mut reader, &index_meta, (None, None), 100, false)
         .await?
         .len(),
       3
@@ -381,13 +389,20 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
 
     let coordinator = GcCoordinator::new(&codec, 0);
     let kv = backend(&cluster)?;
+    let abort = abort_token();
     let early = coordinator
-      .advance(&cluster, true, outcome.commit_ts.saturating_sub(1), 600)
+      .advance(
+        &cluster,
+        outcome.commit_ts.saturating_sub(1),
+        600,
+        TimeoutBudget::empty(),
+        Some(&abort),
+      )
       .await?;
     assert_eq!(
       executor
         .gc_mut()
-        .drain(&coordinator, &kv, early, TimeoutBudget::empty())
+        .drain(&coordinator, &kv, early, TimeoutBudget::empty(), &abort)
         .await?,
       0
     );
@@ -395,11 +410,17 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
     assert!(cluster.get_value(&old_physical, u64::MAX).is_some());
 
     let late = coordinator
-      .advance(&cluster, true, outcome.commit_ts, 600)
+      .advance(
+        &cluster,
+        outcome.commit_ts,
+        600,
+        TimeoutBudget::empty(),
+        Some(&abort),
+      )
       .await?;
     let destroyed = executor
       .gc_mut()
-      .drain(&coordinator, &kv, late, TimeoutBudget::empty())
+      .drain(&coordinator, &kv, late, TimeoutBudget::empty(), &abort)
       .await?;
     assert!(destroyed > 0);
     assert!(!cluster.destroy_li().is_empty());
@@ -467,12 +488,25 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
 
     let coordinator = GcCoordinator::new(&codec, 0);
     let kv = backend(&cluster)?;
+    let abort = abort_token();
     let safe_point = coordinator
-      .advance(&cluster, true, outcome.commit_ts, 600)
+      .advance(
+        &cluster,
+        outcome.commit_ts,
+        600,
+        TimeoutBudget::empty(),
+        Some(&abort),
+      )
       .await?;
     let destroyed = executor
       .gc_mut()
-      .drain(&coordinator, &kv, safe_point, TimeoutBudget::empty())
+      .drain(
+        &coordinator,
+        &kv,
+        safe_point,
+        TimeoutBudget::empty(),
+        &abort,
+      )
       .await?;
     assert_eq!(destroyed, 2);
     assert!(cluster.get_value(&old_physical, u64::MAX).is_none());
@@ -557,8 +591,9 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
       .await?;
     let job = report.backfill.clone().ok_or("missing backfill job")?;
     assert!(job.column.default_val.is_none());
+    let abort = abort_token();
     let scanned = executor
-      .run_backfill(&job, 2, TimeoutBudget::empty(), |index| {
+      .run_backfill(&job, 2, TimeoutBudget::empty(), &abort, |index| {
         OwnedDatum::Int4(100 + index as i32)
       })
       .await?;
@@ -663,7 +698,9 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
 
     let mut txn = begin(&cluster).await?;
     let index = &meta.index_li[0];
-    let entry_li = store.scan_index(&mut txn, index, 100).await?;
+    let entry_li = store
+      .scan_index(&mut txn, index, (None, None), 100, false)
+      .await?;
     assert_eq!(entry_li.len(), 1);
     let spec = IndexSpec::from_meta(
       meta.tenant_id,
@@ -698,24 +735,64 @@ fn isolated_flashback_requires_admin_and_safe_point() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let coordinator = GcCoordinator::new(&codec, 0);
-    coordinator.advance(&cluster, true, 20, 600).await?;
+    let abort = abort_token();
+    coordinator
+      .advance(&cluster, 20, 600, TimeoutBudget::empty(), Some(&abort))
+      .await?;
     let meta = table_meta(1, 10, 1024, None);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let mut hook = RecordingHook::default();
+    let abort = abort_token();
     let err = executor
-      .flashback_isolated(&cluster, &meta, 10, true, &mut hook)
+      .flashback_isolated(
+        &cluster,
+        &meta,
+        FlashbackTarget {
+          target_ts: 10,
+          authorized: true,
+        },
+        &mut hook,
+        DdlCall {
+          budget: TimeoutBudget::empty(),
+          abort: &abort,
+        },
+      )
       .await
       .err()
       .ok_or("expected safe-point rejection")?;
     assert_eq!(err.sqlstate(), "0A000");
     let err = executor
-      .flashback_isolated(&cluster, &meta, 30, false, &mut hook)
+      .flashback_isolated(
+        &cluster,
+        &meta,
+        FlashbackTarget {
+          target_ts: 30,
+          authorized: false,
+        },
+        &mut hook,
+        DdlCall {
+          budget: TimeoutBudget::empty(),
+          abort: &abort,
+        },
+      )
       .await
       .err()
       .ok_or("expected authorization rejection")?;
     assert_eq!(err.sqlstate(), "42501");
     let outcome = executor
-      .flashback_isolated(&cluster, &meta, 30, true, &mut hook)
+      .flashback_isolated(
+        &cluster,
+        &meta,
+        FlashbackTarget {
+          target_ts: 30,
+          authorized: true,
+        },
+        &mut hook,
+        DdlCall {
+          budget: TimeoutBudget::empty(),
+          abort: &abort,
+        },
+      )
       .await?;
     assert!(outcome.isolated);
     assert_eq!(hook.prepare_n.get(), 1);
@@ -779,12 +856,24 @@ struct RecordingHook {
 }
 
 impl RegionFlashbackHook for RecordingHook {
-  async fn prepare(&mut self, _phys_table_id: i64, _target_ts: u64) -> DdlResult<()> {
+  async fn prepare(
+    &mut self,
+    _phys_table_id: i64,
+    _target_ts: u64,
+    _budget: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> DdlResult<()> {
     self.prepare_n.set(self.prepare_n.get() + 1);
     Ok(())
   }
 
-  async fn flashback(&mut self, _phys_table_id: i64, _target_ts: u64) -> DdlResult<u64> {
+  async fn flashback(
+    &mut self,
+    _phys_table_id: i64,
+    _target_ts: u64,
+    _budget: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> DdlResult<u64> {
     self.flashback_n.set(self.flashback_n.get() + 1);
     Ok(1)
   }
@@ -845,8 +934,9 @@ fn backfill_scans_each_region_with_internal_source() -> TestResult {
       .add_column(&meta, column, true, ColId::new(1), TimeoutBudget::empty())
       .await?;
     let job = report.backfill.ok_or("missing backfill job")?;
+    let abort = abort_token();
     let scanned = executor
-      .run_backfill(&job, 4, TimeoutBudget::empty(), |index| {
+      .run_backfill(&job, 4, TimeoutBudget::empty(), &abort, |index| {
         OwnedDatum::Int4(i32::try_from(index).unwrap_or(i32::MAX))
       })
       .await?;
@@ -902,8 +992,11 @@ fn backfill_falls_back_to_one_task_without_region_metadata() -> TestResult {
       .add_column(&meta, column, true, ColId::new(1), TimeoutBudget::empty())
       .await?;
     let job = report.backfill.ok_or("missing backfill job")?;
+    let abort = abort_token();
     let scanned = executor
-      .run_backfill(&job, 4, TimeoutBudget::empty(), |_| OwnedDatum::Int4(5))
+      .run_backfill(&job, 4, TimeoutBudget::empty(), &abort, |_| {
+        OwnedDatum::Int4(5)
+      })
       .await?;
     assert_eq!(scanned, 3);
     assert_eq!(
@@ -947,8 +1040,11 @@ fn backfill_shrinks_the_batch_after_a_write_conflict() -> TestResult {
       .await?;
     let job = report.backfill.ok_or("missing backfill job")?;
     cluster.inject_prewrite_conflict();
+    let abort = abort_token();
     let scanned = executor
-      .run_backfill(&job, 4, TimeoutBudget::empty(), |_| OwnedDatum::Int4(9))
+      .run_backfill(&job, 4, TimeoutBudget::empty(), &abort, |_| {
+        OwnedDatum::Int4(9)
+      })
       .await?;
     assert_eq!(scanned, 5);
     // The first attempt scanned four rows, then the conflict forced a retry
@@ -1028,18 +1124,23 @@ fn gc_queue_keeps_task_until_the_safe_point_moves() -> TestResult {
       1
     );
     let coordinator = GcCoordinator::new(&codec, 0);
-    let early = coordinator.advance(&cluster, true, 999, 600).await?;
+    let abort = abort_token();
+    let early = coordinator
+      .advance(&cluster, 999, 600, TimeoutBudget::empty(), Some(&abort))
+      .await?;
     assert_eq!(
       queue
-        .drain(&coordinator, &kv, early, TimeoutBudget::empty())
+        .drain(&coordinator, &kv, early, TimeoutBudget::empty(), &abort)
         .await?,
       0
     );
     assert!(cluster.destroy_li().is_empty());
-    let late = coordinator.advance(&cluster, true, 1_000, 600).await?;
+    let late = coordinator
+      .advance(&cluster, 1_000, 600, TimeoutBudget::empty(), Some(&abort))
+      .await?;
     assert_eq!(
       queue
-        .drain(&coordinator, &kv, late, TimeoutBudget::empty())
+        .drain(&coordinator, &kv, late, TimeoutBudget::empty(), &abort)
         .await?,
       1
     );

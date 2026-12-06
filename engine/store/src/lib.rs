@@ -24,7 +24,7 @@ pub use datum::{
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
 pub use scope::{decode_epoch, index_scope_range, row_prefix, row_scope_range, ssi_epoch_key};
-pub use store::{IndexWrite, TableStore};
+pub use store::TableStore;
 pub use txn::{
   IsolationLevel, MutationOverlay, Notice, OverlayEntry, RollbackReport, Savepoint, SqlTxn,
   SqlTxnCfg, TxnDdlPolicy, TxnOutcome, TxnStateTag, TxnUsageBuf, UsageDelta,

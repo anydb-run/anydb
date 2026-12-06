@@ -17,8 +17,8 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyRange, ScopeId, SqlType, TableId, TenantId, TimeoutBudget, strinc,
-  tso_physical_ms,
+  ColId, DatabaseId, IndexId, KeyRange, ScopeId, SqlType, TableId, TenantId, TimeoutBudget,
+  TimeoutKind, strinc, tso_physical_ms,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, NodeLease,
@@ -29,6 +29,7 @@ use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{decode_row, index_scope_range};
 use hio::maybe_yield;
+use hio_sync::AbortToken;
 use log::warn;
 
 use crate::{
@@ -149,12 +150,47 @@ pub struct FlashbackOutcome {
 /// The methods are asynchronous `!Send` RPITIT so a real TiKV 9 client can
 /// issue `KvPrepareFlashbackToVersion` and `KvFlashbackToVersion` without
 /// blocking the reactor thread.
+/// Deadline and cancellation shared by one long-running DDL call.
+#[derive(Debug, Clone, Copy)]
+pub struct DdlCall<'a> {
+  /// Statement or transaction deadline.
+  pub budget: TimeoutBudget,
+  /// Cooperative cancellation token.
+  pub abort: &'a AbortToken,
+}
+
+/// Target and authorization of one flashback request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashbackTarget {
+  /// Historical timestamp to restore.
+  pub target_ts: u64,
+  /// Whether the caller proved administrator authorization.
+  pub authorized: bool,
+}
+
 pub trait RegionFlashbackHook {
   /// Freezes the Region and kills conflicting locks.
-  fn prepare(&mut self, phys_table_id: i64, target_ts: u64) -> impl Future<Output = Result<()>>;
+  fn prepare(
+    &mut self,
+    phys_table_id: i64,
+    target_ts: u64,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Runs the Region flashback and returns its commit timestamp.
-  fn flashback(&mut self, phys_table_id: i64, target_ts: u64) -> impl Future<Output = Result<u64>>;
+  fn flashback(
+    &mut self,
+    phys_table_id: i64,
+    target_ts: u64,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> impl Future<Output = Result<u64>>;
+}
+
+/// Creates an un-aborted token for entry points that do not yet expose one.
+pub(crate) fn detached_abort() -> AbortToken {
+  hio_sync::AbortSource::new().token()
 }
 
 /// Commit fence a user transaction installs before publishing its writes.
@@ -295,7 +331,8 @@ impl<B: KvClient> DdlExecutor<B> {
     mutation_li.extend(schema_li);
     let commit_ts =
       commit_mutation_li_at(self.backend.as_ref(), mutation_li, start_ts, budget).await?;
-    self.wait_schema_convergence(ver, budget).await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
     Ok(DdlOutcome {
       commit_ts,
       table_version: meta.table_version,
@@ -391,7 +428,8 @@ impl<B: KvClient> DdlExecutor<B> {
         task.task_id
       );
     }
-    self.wait_schema_convergence(ver, budget).await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
     // The swapped physical identity invalidates every cached window even when
     // identity continues; `restart_identity` rewrites the durable watermark.
     self.invalidate_table_auto_id(&current);
@@ -468,7 +506,8 @@ impl<B: KvClient> DdlExecutor<B> {
         task.task_id
       );
     }
-    self.wait_schema_convergence(ver, budget).await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
     // The table is gone, so its column watermarks no longer belong to any
     // relation and are removed instead of waiting for the next identity reuse.
     self.remove_table_auto_id(&current, budget).await;
@@ -543,7 +582,8 @@ impl<B: KvClient> DdlExecutor<B> {
     );
     let commit_ts =
       commit_mutation_li_at(self.backend.as_ref(), mutation_li, start_ts, budget).await?;
-    self.wait_schema_convergence(ver, budget).await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
     Ok(DdlOutcome {
       commit_ts,
       table_version: next.table_version,
@@ -611,7 +651,8 @@ impl<B: KvClient> DdlExecutor<B> {
     );
     let commit_ts =
       commit_mutation_li_at(self.backend.as_ref(), mutation_li, start_ts, budget).await?;
-    self.wait_schema_convergence(ver, budget).await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
     let backfill = volatile.then(|| BackfillJob {
       table: next.clone(),
       column,
@@ -632,9 +673,9 @@ impl<B: KvClient> DdlExecutor<B> {
     kind: SchemaDiffKind,
     budget: TimeoutBudget,
   ) -> Result<(u64, Vec<MutationEntry>)> {
-    let tenant_id = meta.tenant_id.get();
-    let db_id = meta.db_id.get();
-    let ver_key = schema_ver_key(tenant_id, db_id);
+    let tenant_id = meta.tenant_id;
+    let db_id = meta.db_id;
+    let ver_key = schema_ver_key();
     let raw = self
       .backend
       .get(GetReq {
@@ -663,6 +704,8 @@ impl<B: KvClient> DdlExecutor<B> {
     let diff = SchemaDiff {
       version: next_ver,
       kind,
+      tenant_id,
+      db_id,
       schema_id: meta.schema_id,
       old_schema_id: None,
       table_id: meta.table_id,
@@ -673,18 +716,32 @@ impl<B: KvClient> DdlExecutor<B> {
       next_ver,
       vec![
         MutationEntry::put(&ver_key, &ver_value.encode()).with_assertion(assertion),
-        MutationEntry::put(
-          &schema_diff_key(tenant_id, db_id, next_ver),
-          &diff.encode()?,
-        )
-        .with_assertion(Assertion::NotExist),
+        MutationEntry::put(&schema_diff_key(next_ver), &diff.encode()?)
+          .with_assertion(Assertion::NotExist),
       ],
     ))
   }
 
   /// Waits until every live node applied `ver`, or its lease expired.
-  async fn wait_schema_convergence(&self, ver: u64, budget: TimeoutBudget) -> Result<()> {
+  pub async fn schema_barrier(
+    &self,
+    ver: u64,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<()> {
+    self.wait_schema_convergence(ver, budget, abort).await
+  }
+
+  async fn wait_schema_convergence(
+    &self,
+    ver: u64,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<()> {
     for _ in 0..SCHEMA_WAIT_ROUNDS {
+      if abort.is_aborted() {
+        return Err(Error::Timeout(TimeoutKind::Statement));
+      }
       let ts = self.backend.tso().await?;
       let now_ms = tso_physical_ms(ts);
       let mut observed = ver;
@@ -898,7 +955,8 @@ impl<B: KvClient> DdlExecutor<B> {
     );
     let commit_ts =
       commit_mutation_li_at(self.backend.as_ref(), mutation_li, start_ts, budget).await?;
-    self.wait_schema_convergence(ver, budget).await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
     Ok(commit_ts)
   }
 

@@ -7,6 +7,7 @@
 mod database;
 mod key;
 mod object;
+mod partition;
 mod role;
 mod schema;
 mod table;
@@ -15,10 +16,12 @@ pub(crate) mod util;
 pub use database::{DatabaseMeta, TenantMeta};
 pub use key::TableKey;
 pub use object::{MetaKind, MetaObject, MetaObjectKey};
+pub use partition::PartitionMeta;
 pub use role::{RoleMemberMeta, RoleMeta};
 pub use schema::{SCHEMA_VER_LEN, SchemaDiff, SchemaDiffKind, SchemaVer};
 pub use table::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumOidExt, EnumTypeMeta,
-  GeneratedKind, IndexKeyAttr, IndexMeta, IndexState, MariaDbTableExt, OBJ_HEADER_LEN, ObjHeader,
-  OracleTableExt, PgTableExt, ReplicaIdentity, TableExt, TableExtList, TableMeta,
+  GeneratedKind, IndexConfig, IndexKeyAttr, IndexKind, IndexMeta, IndexState, MariaDbTableExt,
+  OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PgTableExt, ReplicaIdentity, TableExt, TableExtList,
+  TableMeta,
 };

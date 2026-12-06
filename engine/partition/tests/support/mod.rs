@@ -3,10 +3,11 @@
 use core::{cell::Cell, future::Future};
 use std::cell::RefCell;
 
+use anydb_base::TimeoutBudget;
 use anydb_partition::{
-  DestroyHost, DiffOutcome, DiffReq, Error, IvmApplyReq, IvmHost, IvmLease, MatViewHost, MoveHost,
-  PartBound, PartValue, PartitionCatalogReq, PartitionHost, Result, ScanPartOutcome, ScanReq,
-  ScanRow, SnapshotReq, SnapshotRow, SwapPhysReq, TriggerEvent, TriggerKind, UniqueProbe,
+  DestroyHost, DiffOutcome, DiffReq, Error, IndexKey, IvmApplyReq, IvmHost, IvmLease, MatViewHost,
+  MoveHost, PartBound, PartValue, PartitionCatalogReq, PartitionHost, Result, ScanPartOutcome,
+  ScanReq, ScanRow, SnapshotReq, SnapshotRow, SwapPhysReq, TriggerEvent, TriggerKind, UniqueProbe,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -45,7 +46,7 @@ pub type LoggedRow = (i64, Vec<u8>);
 /// Physical row insertion logged by the move host.
 pub type LoggedRowPut = (i64, Vec<u8>, Vec<u8>);
 /// Physical index operation logged by the move host.
-pub type LoggedIndex = (i64, i64, Vec<u8>, bool);
+pub type LoggedIndex = (i64, i64, Vec<u8>, Vec<u8>, bool);
 
 /// One owned trigger event copied out of the borrowed coordinator payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +150,11 @@ impl Default for MemHost {
 }
 
 impl DestroyHost for MemHost {
-  fn enqueue_destroy(&mut self, phys_table_id: i64) -> impl Future<Output = Result<()>> {
+  fn enqueue_destroy(
+    &mut self,
+    phys_table_id: i64,
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>> {
     let failed = self.fail_next_destroy.replace(false);
     if !failed {
       self.destroyed_li.borrow_mut().push(phys_table_id);
@@ -168,6 +173,7 @@ impl PartitionHost for MemHost {
   fn scan_window(
     &self,
     req_li: Vec<ScanReq>,
+    _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Vec<ScanPartOutcome>>> {
     self
       .scan_log
@@ -211,6 +217,7 @@ impl PartitionHost for MemHost {
     &self,
     phys_table_id: i64,
     bound_li: &[PartBound],
+    _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<u64>> {
     let cnt = self.table_li.get(&phys_table_id).map_or(0, |data| {
       data
@@ -222,28 +229,48 @@ impl PartitionHost for MemHost {
     async move { Ok(cnt) }
   }
 
-  fn schema_barrier(&self, _fence_ts: u64) -> impl Future<Output = Result<u64>> {
+  fn schema_barrier(
+    &self,
+    _schema_ver: u64,
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<u64>> {
     let cnt = self.drain_cnt.get();
     async move { Ok(cnt) }
   }
 
-  async fn commit_catalog(&mut self, _req: PartitionCatalogReq<'_>) -> Result<u64> {
+  async fn commit_catalog(
+    &mut self,
+    req: PartitionCatalogReq<'_>,
+    _budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let failed = self.fail_next_destroy.replace(false);
+    if failed {
+      return Err(Error::Host("destroy failed"));
+    }
+    self
+      .destroyed_li
+      .borrow_mut()
+      .extend(req.destroy_phys_li.iter().copied());
     Ok(1)
   }
 }
 
 impl MoveHost for MemHost {
-  fn savepoint(&mut self) -> impl Future<Output = Result<()>> {
+  fn savepoint(&mut self, _budget: TimeoutBudget) -> impl Future<Output = Result<()>> {
     self.move_log.savepoint_cnt += 1;
     async { Ok(()) }
   }
 
-  fn rollback_to_savepoint(&mut self) -> impl Future<Output = Result<()>> {
+  fn rollback_to_savepoint(&mut self, _budget: TimeoutBudget) -> impl Future<Output = Result<()>> {
     self.move_log.rolled_back = true;
     async { Ok(()) }
   }
 
-  async fn verify_catalog_epoch(&mut self, _epoch: u64) -> Result<()> {
+  async fn release_savepoint(&mut self, _budget: TimeoutBudget) -> Result<()> {
+    Ok(())
+  }
+
+  async fn verify_catalog_epoch(&mut self, _epoch: u64, _budget: TimeoutBudget) -> Result<()> {
     Ok(())
   }
 
@@ -251,6 +278,7 @@ impl MoveHost for MemHost {
     &mut self,
     phys_table_id: i64,
     key: &[u8],
+    _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Option<Vec<u8>>>> {
     self.move_log.locked_li.push((phys_table_id, key.to_vec()));
     let out = if self.move_cfg.lock_present {
@@ -261,7 +289,12 @@ impl MoveHost for MemHost {
     async move { Ok(out) }
   }
 
-  fn delete_row(&mut self, phys_table_id: i64, key: &[u8]) -> impl Future<Output = Result<()>> {
+  fn delete_row(
+    &mut self,
+    phys_table_id: i64,
+    key: &[u8],
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>> {
     self
       .move_log
       .deleted_row_li
@@ -274,6 +307,7 @@ impl MoveHost for MemHost {
     phys_table_id: i64,
     key: &[u8],
     value: &[u8],
+    _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>> {
     self
       .move_log
@@ -287,35 +321,47 @@ impl MoveHost for MemHost {
     phys_table_id: i64,
     index_id: i64,
     key: &[u8],
+    _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>> {
     self
       .move_log
       .deleted_index_li
-      .push((phys_table_id, index_id, key.to_vec(), false));
+      .push((phys_table_id, index_id, key.to_vec(), Vec::new(), false));
     async { Ok(()) }
   }
 
   fn insert_index(
     &mut self,
     phys_table_id: i64,
-    index_id: i64,
-    key: &[u8],
+    index: &IndexKey,
     assert_not_exist: bool,
+    _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>> {
-    self
-      .move_log
-      .inserted_index_li
-      .push((phys_table_id, index_id, key.to_vec(), assert_not_exist));
+    self.move_log.inserted_index_li.push((
+      phys_table_id,
+      index.index_id,
+      index.key.clone(),
+      index.value.clone(),
+      assert_not_exist,
+    ));
     async { Ok(()) }
   }
 
-  fn unique_probe(&mut self, req: UniqueProbe) -> impl Future<Output = Result<bool>> {
+  fn unique_probe(
+    &mut self,
+    req: UniqueProbe,
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<bool>> {
     self.move_log.probed_li.push(req);
     let out = self.move_cfg.unique_conflict;
     async move { Ok(out) }
   }
 
-  fn fire_trigger(&mut self, event: TriggerEvent<'_>) -> impl Future<Output = Result<()>> {
+  fn fire_trigger(
+    &mut self,
+    event: TriggerEvent<'_>,
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>> {
     self.move_log.trigger_li.push(event.kind);
     self.move_log.event_li.push(LoggedEvent {
       kind: event.kind,
@@ -328,17 +374,25 @@ impl MoveHost for MemHost {
 }
 
 impl MatViewHost for MemHost {
-  fn swap_phys_table(&mut self, req: SwapPhysReq) -> impl Future<Output = Result<()>> {
+  fn swap_phys_table(
+    &mut self,
+    req: SwapPhysReq,
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>> {
     self.view_phys.insert(req.view_id, req.new_phys_table_id);
     self.swap_log.push(req);
     async { Ok(()) }
   }
 
-  async fn read_ts(&self) -> Result<u64> {
+  async fn read_ts(&self, _budget: TimeoutBudget) -> Result<u64> {
     Ok(1)
   }
 
-  fn scan_row_li(&self, req: SnapshotReq) -> impl Future<Output = Result<Vec<SnapshotRow>>> {
+  fn scan_row_li(
+    &self,
+    req: SnapshotReq,
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<Vec<SnapshotRow>>> {
     let out = self
       .snapshot_li
       .get(&req.phys_table_id)
@@ -347,7 +401,11 @@ impl MatViewHost for MemHost {
     async move { Ok(out) }
   }
 
-  fn apply_diff(&mut self, req: DiffReq) -> impl Future<Output = Result<DiffOutcome>> {
+  fn apply_diff(
+    &mut self,
+    req: DiffReq,
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<DiffOutcome>> {
     let out = DiffOutcome {
       deleted: req.delete_key_li.len() as u64,
       updated: req.update_li.len() as u64,
@@ -360,7 +418,11 @@ impl MatViewHost for MemHost {
 }
 
 impl IvmHost for MemHost {
-  fn read_lease(&self, key: &[u8]) -> impl Future<Output = Result<Option<Vec<u8>>>> {
+  fn read_lease(
+    &self,
+    key: &[u8],
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<Option<Vec<u8>>>> {
     let out = self.lease_li.get(key).cloned();
     async move { Ok(out) }
   }
@@ -370,6 +432,7 @@ impl IvmHost for MemHost {
     key: &[u8],
     value: &[u8],
     expect: Option<&[u8]>,
+    _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<bool>> {
     let lost_race = self.fail_next_put.replace(false);
     let current = self.lease_li.get(key).map(|value| value.as_slice());
@@ -380,12 +443,16 @@ impl IvmHost for MemHost {
     async move { Ok(ok) }
   }
 
-  fn tso_ms(&self) -> impl Future<Output = Result<u64>> {
+  fn tso_ms(&self, _budget: TimeoutBudget) -> impl Future<Output = Result<u64>> {
     let now = self.now_ms.get();
     async move { Ok(now) }
   }
 
-  fn apply_delta(&mut self, req: IvmApplyReq) -> impl Future<Output = Result<bool>> {
+  fn apply_delta(
+    &mut self,
+    req: IvmApplyReq,
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<bool>> {
     let ok = match self.lease_li.get(&req.lease_key) {
       Some(raw) => match IvmLease::decode(raw) {
         Ok(mut lease)

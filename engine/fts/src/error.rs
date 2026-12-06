@@ -3,7 +3,9 @@
 use core::result;
 use std::io;
 
-use anydb_base::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR};
+use anydb_base::{
+  SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR, SqlDiag, TimeoutKind,
+};
 use anydb_fts_core::TsError;
 use thiserror::Error;
 
@@ -62,8 +64,35 @@ impl Error {
   }
 
   /// Whether the caller may retry the whole statement.
-  #[inline]
   pub fn is_retryable(&self) -> bool {
-    matches!(self, Self::Store(err) if err.is_retryable())
+    match self {
+      Self::Store(err) => err.is_retryable(),
+      Self::AutoId(err) => err.is_retryable(),
+      Self::Index(err) => matches!(err, anydb_index::Error::Kv(kv) if kv.is_retryable()),
+      _ => false,
+    }
+  }
+
+  /// Timeout kind carried by the wrapped storage or sequence failure, if any.
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Store(err) => err.timeout_kind(),
+      Self::AutoId(err) => err.timeout_kind(),
+      Self::Index(err) => match err {
+        anydb_index::Error::Kv(kv) => kv.timeout_kind(),
+        anydb_index::Error::Catalog(err) => err.timeout_kind(),
+        _ => None,
+      },
+      _ => None,
+    }
+  }
+
+  /// Protocol-neutral diagnostic carrying the exact wire fields.
+  pub fn to_diag(&self) -> SqlDiag {
+    match self {
+      Self::Store(err) => err.to_diag(),
+      Self::Index(err) => err.to_diag(),
+      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
+    }
   }
 }

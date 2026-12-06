@@ -5,7 +5,7 @@ mod support;
 use core::future::Future;
 use std::error::Error as StdError;
 
-use anydb_base::ColId;
+use anydb_base::{ColId, TimeoutBudget};
 use anydb_partition::{
   Error, MatView, Result as PartResult, SnapshotRow, UniqueIndex, refresh_concurrently,
   refresh_full, validate_concurrent,
@@ -55,7 +55,12 @@ fn full_refresh_swaps_and_destroys_old_range() -> TestResult {
   let mut host = MemHost::new();
   host.view_phys.insert(1, 500);
   let mut view = build_view(500);
-  let outcome = block_on(refresh_full(&mut host, &mut view, 501))?;
+  let outcome = block_on(refresh_full(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(outcome.old_phys_table_id, 500);
   assert_eq!(outcome.new_phys_table_id, 501);
   assert_eq!(view.phys_table_id, 501);
@@ -65,7 +70,15 @@ fn full_refresh_swaps_and_destroys_old_range() -> TestResult {
   assert_eq!(host.swap_log[0].new_phys_table_id, 501);
   assert_eq!(host.view_phys.get(&1), Some(&501));
   assert_eq!(*host.destroyed_li.borrow(), vec![500]);
-  assert!(block_on(refresh_full(&mut host, &mut view, 501)).is_err());
+  assert!(
+    block_on(refresh_full(
+      &mut host,
+      &mut view,
+      501,
+      TimeoutBudget::empty()
+    ))
+    .is_err()
+  );
   Ok(())
 }
 
@@ -80,7 +93,12 @@ fn concurrent_refresh_applies_minimal_symmetric_difference() -> TestResult {
     vec![row(b"a", b"1"), row(b"b", b"22"), row(b"d", b"4")],
   );
   let mut view = build_view(500);
-  let outcome = block_on(refresh_concurrently(&mut host, &mut view, 501))?;
+  let outcome = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(outcome.unchanged, 1);
   assert_eq!(outcome.deleted, 1);
   assert_eq!(outcome.updated, 1);
@@ -103,7 +121,13 @@ fn unpopulated_or_unsuitably_indexed_view_is_rejected() -> TestResult {
   let mut host = MemHost::new();
   let mut view = build_view(500);
   view.populated = false;
-  let err = block_on(refresh_concurrently(&mut host, &mut view, 501)).expect_err("unpopulated");
+  let err = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("unpopulated");
   assert_eq!(err.sqlstate(), "55000");
 
   let mut view = build_view(500);
@@ -134,14 +158,26 @@ fn duplicate_snapshot_keys_are_rejected() -> TestResult {
     .insert(500, vec![row(b"a", b"1"), row(b"a", b"1")]);
   host.snapshot_li.insert(501, vec![row(b"a", b"1")]);
   let mut view = build_view(500);
-  let err = block_on(refresh_concurrently(&mut host, &mut view, 501)).expect_err("duplicate old");
+  let err = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("duplicate old");
   assert_eq!(err.sqlstate(), "21000");
 
   host.snapshot_li.insert(500, vec![row(b"a", b"1")]);
   host
     .snapshot_li
     .insert(501, vec![row(b"a", b"1"), row(b"a", b"2")]);
-  let err = block_on(refresh_concurrently(&mut host, &mut view, 501)).expect_err("duplicate new");
+  let err = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("duplicate new");
   assert_eq!(err.sqlstate(), "21000");
   Ok(())
 }
@@ -151,7 +187,13 @@ fn concurrent_refresh_rejects_the_visible_table_as_snapshot() -> TestResult {
   let mut host = MemHost::new();
   host.snapshot_li.insert(500, vec![row(b"a", b"1")]);
   let mut view = build_view(500);
-  let err = block_on(refresh_concurrently(&mut host, &mut view, 500)).expect_err("same table");
+  let err = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    500,
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("same table");
   assert_eq!(err.sqlstate(), "42809");
   assert!(host.diff_log.is_empty());
   Ok(())
@@ -173,7 +215,12 @@ fn concurrent_refresh_handles_interleaved_keys() -> TestResult {
     ],
   );
   let mut view = build_view(500);
-  let outcome = block_on(refresh_concurrently(&mut host, &mut view, 501))?;
+  let outcome = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(outcome.unchanged, 1);
   assert_eq!(outcome.deleted, 1);
   assert_eq!(outcome.updated, 1);
@@ -190,7 +237,12 @@ fn full_refresh_populates_an_empty_view() -> TestResult {
   let mut host = MemHost::new();
   let mut view = build_view(500);
   view.populated = false;
-  block_on(refresh_full(&mut host, &mut view, 501))?;
+  block_on(refresh_full(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))?;
   assert!(view.populated);
   assert_eq!(view.phys_table_id, 501);
   Ok(())

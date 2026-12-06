@@ -21,6 +21,8 @@ pub const SQLSTATE_DEADLOCK_DETECTED: &str = "40P01";
 pub const SQLSTATE_FEATURE_NOT_SUPPORTED: &str = "0A000";
 /// `active_sql_transaction`.
 pub const SQLSTATE_ACTIVE_SQL_TXN: &str = "25001";
+/// `object_not_in_prerequisite_state`.
+pub const SQLSTATE_OBJECT_NOT_IN_PREREQ: &str = "55000";
 
 /// `numeric_value_out_of_range`.
 pub const SQLSTATE_NUMERIC_OUT_OF_RANGE: &str = "22003";
@@ -72,6 +74,8 @@ pub const SQLSTATE_DUPLICATE_ALIAS: &str = "42712";
 pub const SQLSTATE_WRONG_OBJECT_TYPE: &str = "42809";
 /// `unique_violation`.
 pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
+/// `check_violation`.
+pub const SQLSTATE_CHECK_VIOLATION: &str = "23514";
 /// `cardinality_violation`.
 pub const SQLSTATE_CARDINALITY_VIOLATION: &str = "21000";
 /// `invalid_column_reference`.

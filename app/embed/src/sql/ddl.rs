@@ -2225,7 +2225,7 @@ async fn exec_create_index(
             let h = target_store
               .decode_row_handle(raw_key)
               .map_err(store_diag)?;
-            let idx_row = index_row_from_val_li(&h, val_li);
+            let idx_row = index_row_from_val_li(val_li);
             if let Ok(Some(key)) = spec.key_of(&idx_row, &h)
               && !seen_key_set.insert(key)
             {
@@ -2276,6 +2276,7 @@ async fn exec_create_index(
         tenant_id: auth.tenant_id,
         db_id: auth.db_id,
         now_ms: unix_now_ms(),
+        budget: TimeoutBudget::empty(),
       };
       if let Some(txn_rc) = txn.as_ref() {
         let mut guard = txn_rc.lock().await;
@@ -2329,7 +2330,7 @@ async fn exec_create_index(
         .unwrap_or(ColId::new(1));
       let kv_spec = KvHnsw {
         phys_table_id: table_meta.phys_table_id,
-        index_id: i64::try_from(new_index.index_id.get() & 0x7fff_ffff_ffff_ffff).unwrap_or(1),
+        index_id: new_index.index_id,
         scope_id: table_meta.scope_id,
       };
       let mut hnsw = KvHnswIndex::new(engine.kv_backend(), kv_spec, hnsw_metric, 4096)
@@ -2347,7 +2348,7 @@ async fn exec_create_index(
                   other => hash64(&other.encode_handle()),
                 });
             hnsw
-              .put_node(node_id, vec, &[])
+              .put_node(node_id, vec, &[], budget)
               .await
               .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           }
@@ -2453,7 +2454,7 @@ async fn exec_create_index(
       .unwrap_or(ColId::new(1));
     let kv_spec = KvHnsw {
       phys_table_id: table_meta.phys_table_id,
-      index_id: i64::try_from(new_index.index_id.get() & 0x7fff_ffff_ffff_ffff).unwrap_or(1),
+      index_id: new_index.index_id,
       scope_id: table_meta.scope_id,
     };
     let hnsw = KvHnswIndex::new(engine.kv_backend(), kv_spec, hnsw_metric, 4096)
@@ -4949,6 +4950,7 @@ async fn exec_truncate(
     tenant_id: auth.tenant_id,
     db_id: auth.db_id,
     now_ms: unix_now_ms(),
+    budget: TimeoutBudget::empty(),
   };
   let mut guard = txn_rc.lock().await;
   for meta in target_meta_li {
@@ -5957,8 +5959,8 @@ const fn gin_text_col(ty: SqlType) -> bool {
   )
 }
 
-fn index_row_from_val_li(h: &Handle, val_li: &[(ColId, OwnedDatum)]) -> IndexRow {
-  let mut idx_row = IndexRow::new(h.encode_handle());
+fn index_row_from_val_li(val_li: &[(ColId, OwnedDatum)]) -> IndexRow {
+  let mut idx_row = IndexRow::new();
   for (cid, val) in val_li {
     idx_row = idx_row.with_field(*cid, val.clone());
   }
@@ -5971,7 +5973,7 @@ fn backfill_one_index_entry(
   h: &Handle,
   val_li: &[(ColId, OwnedDatum)],
 ) -> PgResult<()> {
-  let idx_row = index_row_from_val_li(h, val_li);
+  let idx_row = index_row_from_val_li(val_li);
   if let Ok(Some(entry)) = spec.entry(&idx_row, h) {
     txn.put(&entry.key, &entry.value).map_err(store_diag)?;
   }

@@ -132,6 +132,8 @@ pub struct PartitionRoute {
 /// Registered declarative partition scheme and its child partitions.
 struct PartitionEntry {
   dir: PartitionDirectory,
+  tenant_id: u64,
+  db_id: u64,
   root_table_id: u64,
   root_phys_table_id: i64,
   key_col_li: Vec<ColId>,
@@ -637,6 +639,8 @@ pub(crate) struct GinWriteCtx {
   pub db_id: DatabaseId,
   /// Wall-clock millisecond passed to the adaptive allocator.
   pub now_ms: u64,
+  /// Statement budget bounding the sequence refill and index writes.
+  pub budget: TimeoutBudget,
 }
 
 /// Adapts the core auto-increment cache to the GIN document sequence.
@@ -651,10 +655,15 @@ impl<'a> GinDocAllocator<'a> {
 }
 
 impl GinDocAlloc for GinDocAllocator<'_> {
-  async fn next_doc_id(&self, key: GinDocKey, now_ms: u64) -> GinResult<u64> {
+  async fn next_doc_id(
+    &self,
+    key: GinDocKey,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> GinResult<u64> {
     match self.0 {
-      AutoIdCache::Mem(cache) => GinDocAlloc::next_doc_id(cache, key, now_ms).await,
-      AutoIdCache::TiKv(cache) => GinDocAlloc::next_doc_id(cache, key, now_ms).await,
+      AutoIdCache::Mem(cache) => GinDocAlloc::next_doc_id(cache, key, now_ms, budget).await,
+      AutoIdCache::TiKv(cache) => GinDocAlloc::next_doc_id(cache, key, now_ms, budget).await,
     }
   }
 }
@@ -1907,12 +1916,15 @@ impl Tier2State {
       root_phys_table_id,
       key_col_li.clone(),
       strategy,
-    );
+    )
+    .with_owner(tenant_id.get(), db_id.get());
     let scheme = PartitionScheme::new(cfg, Vec::new()).map_err(|err| err.to_string())?;
     self.part_map.borrow_mut().insert(
       part_key(tenant_id, db_id, table),
       PartitionEntry {
         dir: PartitionDirectory::new(scheme),
+        tenant_id: tenant_id.get(),
+        db_id: db_id.get(),
         root_table_id,
         root_phys_table_id,
         key_col_li,
@@ -2625,7 +2637,11 @@ impl Tier2State {
     ctx: GinWriteCtx,
     op_li: Vec<GinOp>,
   ) -> Result<(), String> {
-    let write = GinWriteKey::new(GinDocKey::new(ctx.tenant_id, ctx.db_id), ctx.now_ms);
+    let write = GinWriteKey::new(
+      GinDocKey::new(ctx.tenant_id, ctx.db_id),
+      ctx.now_ms,
+      ctx.budget,
+    );
     for op in op_li {
       match op {
         GinOp::Upsert {
@@ -2677,7 +2693,7 @@ impl Tier2State {
           };
           for gin in gin_li {
             gin
-              .delete(store, &handle)
+              .delete(store, &handle, ctx.budget)
               .await
               .map_err(|err| err.to_string())?;
           }
@@ -2696,7 +2712,7 @@ impl Tier2State {
     query: &TsQuery,
   ) -> Option<Result<Vec<Handle>, String>> {
     self
-      .gin_search_cfg(store, table_id, col_id, None, query)
+      .gin_search_cfg(store, table_id, col_id, None, query, TimeoutBudget::empty())
       .await
   }
 
@@ -2708,6 +2724,7 @@ impl Tier2State {
     col_id: ColId,
     req_cfg: Option<TsConfig>,
     query: &TsQuery,
+    budget: TimeoutBudget,
   ) -> Option<Result<Vec<Handle>, String>> {
     let gin = {
       let map = self.gin_map.borrow();
@@ -2723,7 +2740,7 @@ impl Tier2State {
     let gin = gin?;
     Some(
       gin
-        .search_handle_li(store, query)
+        .search_handle_li(store, query, budget)
         .await
         .map_err(|err| err.to_string()),
     )
@@ -3111,7 +3128,8 @@ fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(),
     entry.root_phys_table_id,
     entry.key_col_li.clone(),
     entry.strategy,
-  );
+  )
+  .with_owner(entry.tenant_id, entry.db_id);
   let scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
   entry.dir = PartitionDirectory::new(scheme);
   Ok(())
