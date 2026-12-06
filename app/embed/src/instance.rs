@@ -67,8 +67,6 @@ const MESH_RING_CAP: usize = 256;
 const CONTROL_RING_CAP: usize = 256;
 /// Depth of the worker usage flush queue.
 const USAGE_RING_CAP: usize = 8192;
-/// Lease identifier of the usage compactor.
-pub const SYS_USAGE_LEASE: u64 = 131;
 
 /// One pinned core of the instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -496,7 +496,8 @@ impl GcQueue {
   ///
   /// The owner is a 128-bit globally unique nonce and expiry is a PD TSO
   /// physical millisecond, so a fast local clock cannot steal a live lease.
-  /// A zero TTL is rejected instead of writing an already-expired lease.
+  /// `Catalog` owns the zero-TTL rejection, so this path returns the same
+  /// unified error instead of duplicating the check.
   pub async fn acquire_lease<B: KvClient>(
     catalog: &Catalog<B>,
     keyspace_id: u32,
@@ -505,9 +506,6 @@ impl GcQueue {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<GcLease>> {
-    if ttl_ms == 0 {
-      return Err(Error::InvalidTable("GC lease ttl must be positive"));
-    }
     Ok(
       catalog
         .acquire_gc_lease(keyspace_id, owner_id, lease_epoch, ttl_ms, budget)

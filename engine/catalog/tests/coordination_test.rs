@@ -9,8 +9,9 @@ use anydb_base::{
 use anydb_catalog::{
   AdvisoryLock, CancelReason, CancelSignal, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta,
   DatabaseMeta, DdlLease, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaDiff, SchemaDiffKind,
-  SchemaVer, SubLease, TableExtList, TableKey, TableMeta, TenantMeta, obj_key, oid_key,
-  schema_diff_key, schema_key, schema_ver_key,
+  SchemaVer, SubLease, TableExtList, TableKey, TableMeta, TenantMeta, enum_key, ext_key, obj_key,
+  oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key, schema_diff_key, schema_key,
+  schema_ver_key, seq_key, sub_key, trigger_key, view_key,
 };
 use anydb_kv::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -113,6 +114,27 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
     catalog
       .put_raw(&diff_row, b"diff", TimeoutBudget::empty())
       .await?;
+    let object_key_li = [
+      view_key(1, 2, 3, 4),
+      seq_key(1, 2, 3, 4),
+      enum_key(1, 2, 3, 4),
+      policy_key(1, 2, 3, 4),
+      trigger_key(1, 2, 3, 4),
+      pub_key(1, 2, 3, 4),
+      sub_key(1, 2, 3, 4),
+      ext_key(1, 2, 3, 4),
+    ];
+    for key in &object_key_li {
+      catalog
+        .put_raw(key, b"object", TimeoutBudget::empty())
+        .await?;
+    }
+    let repl_key_li = [repl_slot_key(1, 2, 9), repl_snapshot_key(1, 2, 9)];
+    for key in &repl_key_li {
+      catalog
+        .put_raw(key, b"replication", TimeoutBudget::empty())
+        .await?;
+    }
 
     catalog
       .delete_database(TenantId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
@@ -130,7 +152,10 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
         .await?
         .is_empty()
     );
-    for key in [schema_row, extra_obj, extra_oid, ver_row, diff_row] {
+    let mut gone_li = vec![schema_row, extra_obj, extra_oid, ver_row, diff_row];
+    gone_li.extend(object_key_li);
+    gone_li.extend(repl_key_li);
+    for key in gone_li {
       assert!(
         catalog
           .get_raw(&key, TimeoutBudget::empty())

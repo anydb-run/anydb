@@ -87,6 +87,10 @@ impl<B: KvClient> Catalog<B> {
   }
 
   /// Writes one object-level metadata row with an optional existence fence.
+  ///
+  /// The parent database row is read and locked in the same transaction, so an
+  /// object write racing a `delete_database` either conflicts or is removed
+  /// instead of leaving an orphan row behind.
   async fn write_meta_object(
     &self,
     kind: MetaKind,
@@ -94,6 +98,14 @@ impl<B: KvClient> Catalog<B> {
     assertion: Option<Assertion>,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    let start_ts = self.backend.tso().await?;
+    let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
+    if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
+      return Err(Error::DatabaseNotFound {
+        tenant_id: meta.tenant_id,
+        db_id: meta.db_id,
+      });
+    }
     let key = meta_object_key(
       kind.table_id(),
       meta.tenant_id.get(),
@@ -102,11 +114,15 @@ impl<B: KvClient> Catalog<B> {
       meta.object_id,
     );
     let put = MutationEntry::put(&key, &meta.encode()?);
-    let mutation_li = vec![match assertion {
+    let entry = match assertion {
       Some(assertion) => put.with_assertion(assertion),
       None => put,
-    }];
-    self.mutate(mutation_li, &key, budget).await.map(|_| ())
+    };
+    let mutation_li = vec![MutationEntry::lock(&db_row_key), entry];
+    self
+      .mutate_at(start_ts, mutation_li, &key, budget)
+      .await
+      .map(|_| ())
   }
 
   /// Loads one object-level metadata row.
@@ -141,7 +157,7 @@ impl<B: KvClient> Catalog<B> {
     schema_id: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
-    let begin = meta_object_prefix(
+    let begin = meta_object_schema_prefix(
       kind.table_id(),
       tenant_id.get(),
       db_id.get(),
@@ -188,19 +204,35 @@ impl<B: KvClient> Catalog<B> {
   }
 
   /// Writes one schema row with an optional existence fence.
+  ///
+  /// The parent database row is read and locked in the same transaction, so a
+  /// schema write racing a `delete_database` either conflicts or is removed
+  /// instead of leaving an orphan row behind.
   async fn write_schema(
     &self,
     meta: &MetaObject,
     assertion: Option<Assertion>,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    let start_ts = self.backend.tso().await?;
+    let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
+    if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
+      return Err(Error::DatabaseNotFound {
+        tenant_id: meta.tenant_id,
+        db_id: meta.db_id,
+      });
+    }
     let key = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
     let put = MutationEntry::put(&key, &meta.encode()?);
-    let mutation_li = vec![match assertion {
+    let entry = match assertion {
       Some(assertion) => put.with_assertion(assertion),
       None => put,
-    }];
-    self.mutate(mutation_li, &key, budget).await.map(|_| ())
+    };
+    let mutation_li = vec![MutationEntry::lock(&db_row_key), entry];
+    self
+      .mutate_at(start_ts, mutation_li, &key, budget)
+      .await
+      .map(|_| ())
   }
 
   /// Loads one schema row.
@@ -243,7 +275,10 @@ impl<B: KvClient> Catalog<B> {
     Ok(schema_li)
   }
 
-  /// Deletes one schema row.
+  /// Deletes one schema row plus every object-level catalog row it owns.
+  ///
+  /// Every object table is scanned at one `start_ts` so a concurrent write to
+  /// the schema is either removed or conflicts, never left as an orphan.
   pub async fn delete_schema(
     &self,
     tenant_id: TenantId,
@@ -251,8 +286,21 @@ impl<B: KvClient> Catalog<B> {
     schema_id: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    let start_ts = self.backend.tso().await?;
     let key = schema_key(tenant_id.get(), db_id.get(), schema_id.get());
-    self.delete_raw_li(&[key], budget).await
+    let mut mutation_li = vec![MutationEntry::delete(&key)];
+    for table_id in SYS_META_VIEW..META_OBJECT_TABLE_END {
+      let begin =
+        meta_object_schema_prefix(table_id, tenant_id.get(), db_id.get(), schema_id.get());
+      let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+      for (row_key, _) in self.scan_at(&begin, &end, start_ts, budget).await? {
+        mutation_li.push(MutationEntry::delete(&row_key));
+      }
+    }
+    self
+      .mutate_at(start_ts, mutation_li, &key, budget)
+      .await
+      .map(|_| ())
   }
 
   meta_crud!(

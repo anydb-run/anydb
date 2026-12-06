@@ -21,10 +21,7 @@ use ihash::HashMap;
 
 use crate::{
   error::Result,
-  key::{
-    META_STREAM_END, SYS_META_DB, SYS_META_OBJ, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, meta_stream_range,
-    parse_obj_key, table_id_of,
-  },
+  key::{SYS_META_OBJ, is_meta_table, meta_stream_range, parse_obj_key, table_id_of},
   lru::BoundedLru,
   model::{ObjHeader, TableExtList, TableKey, TableMeta},
 };
@@ -233,15 +230,16 @@ impl CatalogCache {
 
   /// Advances one key watermark and bounds the tracking map.
   fn advance_key(&self, key: TableKey) {
-    self.advance_key_to(key, 0);
+    self.advance_key_to(key);
   }
 
-  /// Advances one key watermark to at least `remote_epoch`.
+  /// Advances one key watermark by one local tick.
   ///
-  /// The remote catalog epoch is folded into the local tick with `max`, so a
-  /// stale or wrapped remote value can never lower the fence.
-  fn advance_key_to(&self, key: TableKey, remote_epoch: u64) {
-    let tick = self.epoch_tick.get().saturating_add(1).max(remote_epoch);
+  /// The tick is strictly local and never folded with a remote epoch, so even a
+  /// corrupted `u64::MAX` epoch cannot saturate the fence and let a later
+  /// invalidation reuse the same watermark.
+  fn advance_key_to(&self, key: TableKey) {
+    let tick = self.epoch_tick.get().saturating_add(1);
     self.epoch_tick.set(tick);
     let max_track = self.entry.capacity().saturating_mul(4).max(1024);
     let mut min_epoch = self.min_epoch.borrow_mut();
@@ -258,12 +256,12 @@ impl CatalogCache {
   /// corrupted `u64::MAX` epoch cannot saturate the fence.
   pub fn apply_invalidation(&self, msg: CatalogInvalidation) -> Option<Rc<CachedTable>> {
     if msg.is_clear_all() {
-      self.clear_at(msg.new_epoch);
+      self.clear_at();
       return None;
     }
     let key = msg.table_key();
     let removed = self.entry.remove(&key);
-    self.advance_key_to(key, msg.new_epoch);
+    self.advance_key_to(key);
     removed
   }
 
@@ -295,12 +293,12 @@ impl CatalogCache {
 
   /// Drops every resident table and advances the invalidation watermark.
   pub fn clear(&self) {
-    self.clear_at(0);
+    self.clear_at();
   }
 
-  /// Drops every resident table and advances the fence to `remote_epoch`.
-  fn clear_at(&self, remote_epoch: u64) {
-    let tick = self.epoch_tick.get().saturating_add(1).max(remote_epoch);
+  /// Drops every resident table and advances the local fence by one tick.
+  fn clear_at(&self) {
+    let tick = self.epoch_tick.get().saturating_add(1);
     self.epoch_tick.set(tick);
     self.global_floor.set(tick);
     self.min_epoch.borrow_mut().clear();
@@ -328,10 +326,7 @@ impl MetaStream {
   /// descriptor, are ignored without allocating.
   pub fn invalidation(event: &CdcEvent) -> Option<CatalogInvalidation> {
     let table_id = table_id_of(&event.key)?;
-    let observed = (SYS_META_DB..META_STREAM_END).contains(&table_id)
-      || table_id == SYS_SCHEMA_VER
-      || table_id == SYS_SCHEMA_DIFF;
-    if !observed {
+    if !is_meta_table(table_id) {
       return None;
     }
     if table_id == SYS_META_OBJ {

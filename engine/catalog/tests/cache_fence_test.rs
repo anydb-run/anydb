@@ -1,11 +1,11 @@
 //! Cache invalidation watermarks and explicit LRU eviction.
 
-use std::error;
+use std::{error, rc::Rc};
 
 use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy};
 use anydb_catalog::{
-  BoundedLru, CatalogCache, CatalogInvalidation, ColumnMeta, MetaStream, ReplicaIdentity, TableKey,
-  TableMeta,
+  BoundedLru, CachedTable, CatalogCache, CatalogInvalidation, ColumnMeta, MetaStream,
+  ReplicaIdentity, TableExtList, TableKey, TableMeta,
 };
 use anydb_kv::{CdcEvent, CdcOp};
 
@@ -55,6 +55,59 @@ fn invalidation_epoch_fences_an_in_flight_load() -> TestResult {
   };
   cache.apply_invalidation(msg);
   assert!(!cache.put_with_ext_if_fresh(table(1, 2, 3), Default::default(), observed));
+  Ok(())
+}
+
+#[test]
+fn saturated_remote_epoch_still_fences_the_next_invalidation() -> TestResult {
+  let cache = CatalogCache::new(8)?;
+  let key = TableKey::new(
+    TenantId::new(1),
+    DatabaseId::new(2),
+    SchemaId::new(1),
+    TableId::new(3),
+  );
+  let msg = CatalogInvalidation {
+    tenant_id: 1,
+    db_id: 2,
+    schema_id: 1,
+    table_id: 3,
+    new_epoch: u64::MAX,
+  };
+  cache.apply_invalidation(msg);
+  let observed = cache.observed_epoch(key);
+  cache.apply_invalidation(CatalogInvalidation {
+    new_epoch: 1,
+    ..msg
+  });
+  assert!(!cache.put_with_ext_if_fresh(table(1, 2, 3), Default::default(), observed));
+  Ok(())
+}
+
+#[test]
+fn stale_cold_load_keeps_the_decoded_table_snapshot() -> TestResult {
+  let cache = CatalogCache::new(8)?;
+  let key = TableKey::new(
+    TenantId::new(1),
+    DatabaseId::new(2),
+    SchemaId::new(1),
+    TableId::new(3),
+  );
+  let observed = cache.observed_epoch(key);
+  let meta = table(1, 2, 3);
+  let cached = Rc::new(CachedTable::new(meta.clone(), TableExtList::default()));
+  cache.apply_invalidation(CatalogInvalidation {
+    tenant_id: 1,
+    db_id: 2,
+    schema_id: 1,
+    table_id: 3,
+    new_epoch: 7,
+  });
+  assert!(!cache.put_rc_if_fresh(Rc::clone(&cached), observed));
+  // `Catalog::get_table_rc` hands back the decoded snapshot even when the
+  // install lost the invalidation race, instead of reporting a missing table.
+  assert_eq!(cached.meta.as_ref(), &meta);
+  assert!(cache.get(key).is_none());
   Ok(())
 }
 
