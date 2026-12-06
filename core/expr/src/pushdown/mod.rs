@@ -75,7 +75,7 @@ impl ColumnHint {
   #[inline]
   pub const fn is_numeric_pushable(self) -> bool {
     !matches!(self.kind, SqlType::Numeric)
-      || kind::numeric_bounds_safe(self.numeric_prec, self.numeric_scale)
+      || kind::numeric_bound_safe(self.numeric_prec, self.numeric_scale)
   }
 }
 
