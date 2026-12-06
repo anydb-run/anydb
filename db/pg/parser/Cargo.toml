@@ -25,7 +25,7 @@ strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
-anydb_plan.workspace = true
+anydb_plan = { workspace = true, features = ["test-support"] }
 anydb_sql_dialect.workspace = true
 ctor = "1.0.14"
 log_init = "0.1.40"

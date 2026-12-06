@@ -2,13 +2,13 @@
 
 use std::cmp::Ordering;
 
-use anydb_base::{OwnedDatum, TimeoutBudget};
+use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataRow, Error, ExecContext, NoSysViewProvider, Result as ExecResult, SortKeySpec, SysEvalHost,
   SysScanExec, SysViewHostSpi, cmp_row, default_null_order, dialect_policy, txn_ddl_policy,
 };
 use anydb_sql_dialect::{
-  MariaDbDialect, NullsOrder, OracleDialect, PgDialect, SqlDialect, SysViewProviderSpi,
+  DefaultNullOrder, MariaDbDialect, OracleDialect, PgDialect, SqlDialect, SysViewProviderSpi,
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::TxnDdlPolicy;
@@ -17,12 +17,36 @@ use anydb_store::TxnDdlPolicy;
 struct MockProvider;
 
 impl SysViewProviderSpi for MockProvider {
-  fn is_billing_view(oid: u32) -> bool {
-    oid == 42
+  fn is_system_schema(schema: &str) -> bool {
+    schema == "pg_catalog"
+  }
+
+  fn implicit_system_schema() -> Option<&'static str> {
+    Some("pg_catalog")
+  }
+
+  fn system_schema_id() -> SchemaId {
+    SchemaId::new(0)
+  }
+
+  fn system_schema_name() -> &'static str {
+    "pg_catalog"
   }
 
   fn is_system_relation(schema: &str, name: &str) -> bool {
     schema == "pg_catalog" && name == "pg_class"
+  }
+
+  fn is_billing_view(view_id: u32) -> bool {
+    view_id == 42
+  }
+
+  fn is_tenant_scope_view(view_id: u32) -> bool {
+    view_id == 42
+  }
+
+  fn is_readonly_system_id(id: u32) -> bool {
+    id < 16_384
   }
 }
 
@@ -34,7 +58,7 @@ impl SysViewHostSpi for MockProvider {
     }
   }
 
-  fn regclass_oid(&self, text: &str) -> ExecResult<u32> {
+  fn resolve_relation_id(&self, text: &str) -> ExecResult<u32> {
     (text == "mock_rel")
       .then_some(7)
       .ok_or_else(|| Error::UnknownRelation(text.to_owned()))
@@ -44,12 +68,16 @@ impl SysViewHostSpi for MockProvider {
     (name == "search_path").then(|| String::from("mock"))
   }
 
-  fn scan_row_li(&self, oid: u32, _attrelid: Option<u32>) -> ExecResult<Vec<DataRow>> {
+  fn scan_row_li(&self, oid: u32) -> ExecResult<Vec<DataRow>> {
     if Self::is_billing_view(oid) {
       Ok(vec![vec![OwnedDatum::Text("billing".into())]])
     } else {
       Err(Error::UnknownRelation(oid.to_string()))
     }
+  }
+
+  fn eval_typeof(&self, _value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
+    Ok(OwnedDatum::Text(fallback_ty.name().into()))
   }
 }
 
@@ -103,7 +131,7 @@ fn mock_provider_serves_host_services() {
   let host = SysEvalHost::new(MockProvider);
   let value = host.eval_builtin("current_database", &[]).expect("builtin");
   assert_eq!(value, OwnedDatum::Text("mockdb".into()));
-  assert_eq!(host.regclass_oid("mock_rel").expect("regclass"), 7);
+  assert_eq!(host.resolve_relation_id("mock_rel").expect("regclass"), 7);
   assert_eq!(host.setting("search_path"), Some(String::from("mock")));
   assert!(!NoSysViewProvider::is_billing_view(42));
 }
@@ -111,7 +139,7 @@ fn mock_provider_serves_host_services() {
 #[test]
 fn mock_provider_materializes_and_validates_billing_views() {
   assert!(MockProvider::is_system_relation("pg_catalog", "pg_class"));
-  let rows = MockProvider.scan_row_li(42, None).expect("billing rows");
+  let rows = MockProvider.scan_row_li(42).expect("billing rows");
   assert_eq!(rows, vec![vec![OwnedDatum::Text("billing".into())]]);
 
   let exec = SysScanExec::billing::<MockProvider>(42, rows, Vec::new()).expect("billing scan");
@@ -121,7 +149,7 @@ fn mock_provider_materializes_and_validates_billing_views() {
   ));
   drop(exec);
   assert!(matches!(
-    MockProvider.scan_row_li(7, None),
+    MockProvider.scan_row_li(7),
     Err(Error::UnknownRelation(_))
   ));
 }
@@ -136,7 +164,7 @@ fn ddl_policy_maps_to_the_protocol_neutral_store_hook() {
   assert!(txn_ddl_policy::<MariaDbDialect>().implicit_commit());
   assert!(!txn_ddl_policy::<PgDialect>().implicit_commit());
   assert_eq!(
-    <PgDialect as SqlDialect>::ASC_DEFAULT_NULLS,
-    NullsOrder::Last
+    <PgDialect as SqlDialect>::ASC_DEFAULT_NULL,
+    DefaultNullOrder::Last
   );
 }

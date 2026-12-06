@@ -4,22 +4,66 @@ type KeyPairLi = (Vec<ScalarExpr>, Vec<ScalarExpr>);
 /// Slot lane, first appended column and item index per lane position.
 type LaneInfo = (SlotLane, usize, Vec<u32>);
 
+/// Spill and statistics settings forwarded to a rebuilt subplan compiler.
+#[derive(Clone, Default)]
+pub(crate) struct SpillCfg {
+  /// Directory external operators spill into.
+  pub dir: Option<PathBuf>,
+  /// Spill threshold; zero falls back to the executor `work_mem`.
+  pub work_mem: usize,
+  /// Shared DAG runtime counter sink.
+  pub dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+}
+
+/// Session state shared by a compiler and every subplan it rebuilds.
+pub(crate) struct SharedCfg<P: SysViewHostSpi> {
+  /// Bound query parameters forwarded to runtime expression slots.
+  pub param_li: Vec<OwnedDatum>,
+  /// System-view host for system functions and `::regclass`.
+  pub sys_host: Option<Rc<SysEvalHost<P>>>,
+  /// Materialized rows of data-modifying CTEs shared across references.
+  pub cte_state: CteStateMap,
+  /// Spill and statistics settings.
+  pub spill: SpillCfg,
+}
+
 /// Builds one storage-backed or DML leaf.
 ///
 /// Returning `None` asks the compiler to report the node as unsupported.
-pub type LeafFn = dyn FnMut(&PlanRef<'_>, PlanId) -> Result<Option<Box<PhysExec>>>;
+/// Implementations are static: the compiler is generic over the builder type
+/// instead of carrying a `dyn FnMut`.
+pub trait LeafBuilder {
+  /// Builds the leaf for `id`, or `None` when `id` is not a storage leaf.
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec>>>;
+}
+
+impl<F> LeafBuilder for F
+where
+  F: FnMut(&PlanRef<'_>, PlanId) -> Result<Option<Box<PhysExec>>>,
+{
+  #[inline]
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec>>> {
+    self(plan, id)
+  }
+}
 
 /// Compiles one plan with caller-provided leaf construction.
 ///
 /// The leaf is shared so a correlated `LATERAL` or a recursive CTE can rebuild
 /// its subplan once per iteration.
-pub fn compile(plan: &PlanIr, leaf: Rc<RefCell<LeafFn>>) -> Result<PhysExec> {
-  compile_rc(Rc::new(plan.clone()), leaf)
+pub fn compile<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static>(
+  plan: &PlanIr,
+  leaf: Rc<RefCell<L>>,
+) -> Result<PhysExec> {
+  compile_rc::<D, P, L>(Rc::new(plan.clone()), leaf)
 }
 
 /// Compiles one shared [`PlanIr`] without cloning the plan tree.
-pub fn compile_rc(plan: Rc<PlanIr>, leaf: Rc<RefCell<LeafFn>>) -> Result<PhysExec> {
-  Compiler::<PgDialect, NoSysViewProvider>::new_rc(plan, leaf).build_root()
+pub fn compile_rc<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static>(
+  plan: Rc<PlanIr>,
+  leaf: Rc<RefCell<L>>,
+) -> Result<PhysExec> {
+  Compiler::<D, P, L>::new_rc(plan, leaf).build_root()
 }
 
 type CompiledAggSpec = (Vec<u32>, Vec<AggSpec>, Vec<SqlType>);
@@ -31,9 +75,9 @@ pub type CteRowState = Rc<RefCell<Option<Vec<DataRow>>>>;
 pub type CteStateMap = HashMap<PlanId, CteRowState>;
 
 /// Plan-to-physical lowering state.
-pub struct Compiler<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoSysViewProvider> {
+pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> {
   plan: Rc<PlanIr>,
-  leaf: Rc<RefCell<LeafFn>>,
+  leaf: Rc<RefCell<L>>,
   /// Reusable evaluation buffers shared by every expression of this plan.
   scratch: Rc<RefCell<EvalScratch>>,
   /// Subquery results shared by every expression of this plan.
@@ -54,6 +98,12 @@ pub struct Compiler<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoSysViewProv
   cte_state: CteStateMap,
   /// Optional system-view host for system functions and `::regclass`.
   sys_host: Option<Rc<SysEvalHost<P>>>,
+  /// Directory external operators spill into; `None` keeps runs in memory.
+  spill_dir: Option<PathBuf>,
+  /// Spill threshold; zero falls back to the executor `work_mem`.
+  spill_work_mem: usize,
+  /// Shared DAG runtime counter sink.
+  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
   /// Compile-time dialect marker.
   _dialect: PhantomData<D>,
 }

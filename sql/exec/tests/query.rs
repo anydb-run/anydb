@@ -5,13 +5,14 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
+use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, FrameBound, FrameSpec, PartialAvg, PartialStateCol,
-  PartialVar, PhysExec, RecursiveExec, ScalarExpr, SortKeySpec, ValuesExec, WindowExec,
-  WindowFuncSpec, WindowSpec, rollup_set_li,
+  AggSpec, AggregateExec, DataRow, ExecContext, FrameBound, FrameSpec, NoSysViewProvider,
+  PartialAvg, PartialStateCol, PartialVar, PhysExec, RecursiveExec, ScalarExpr, SortKeySpec,
+  ValuesExec, WindowExec, WindowFuncSpec, WindowSpec, rollup_set_li,
 };
 use anydb_plan::AggFunc;
+use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{FrameExclusion, FrameUnit, NullOrder, SortDir};
 use hio::MockRuntime;
 
@@ -27,7 +28,7 @@ fn int(value: i64) -> OwnedDatum {
 
 async fn collect(
   exec: &mut PhysExec,
-  ctx: &mut ExecContext,
+  ctx: &mut ExecContext<PgDialect, NoSysViewProvider>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {

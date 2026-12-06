@@ -118,10 +118,14 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
 pub struct UpdateCfg {
   /// Projected columns in row order; must cover every written column.
   pub projection: Vec<ColId>,
-  /// Primary-key column.
+  /// Primary-key columns in key order (composite keys included).
+  pub pk_col_li: Vec<ColId>,
+  /// Single handle column; the first primary-key column.
   pub handle_col: ColId,
   /// `RETURNING` output types.
   pub out_ty: Vec<SqlType>,
+  /// Predicate re-evaluated against the freshly locked row (EPQ).
+  pub where_pred: Option<Predicate>,
 }
 
 impl UpdateCfg {
@@ -129,8 +133,10 @@ impl UpdateCfg {
   pub fn full(store: &TableStore, handle_col: ColId, out_ty: Vec<SqlType>) -> Self {
     Self {
       projection: store.full_projection(),
+      pk_col_li: vec![handle_col],
       handle_col,
       out_ty,
+      where_pred: None,
     }
   }
 }
@@ -307,10 +313,14 @@ impl ExecutorMeta for UpdateExec {
 pub struct DeleteCfg {
   /// Projected columns in row order.
   pub projection: Vec<ColId>,
-  /// Primary-key column.
+  /// Primary-key columns in key order (composite keys included).
+  pub pk_col_li: Vec<ColId>,
+  /// Single handle column; the first primary-key column.
   pub handle_col: ColId,
   /// `RETURNING` output types.
   pub out_ty: Vec<SqlType>,
+  /// Predicate re-evaluated against the freshly locked row (EPQ).
+  pub where_pred: Option<Predicate>,
 }
 
 impl DeleteCfg {
@@ -318,8 +328,10 @@ impl DeleteCfg {
   pub fn full(store: &TableStore, handle_col: ColId, out_ty: Vec<SqlType>) -> Self {
     Self {
       projection: store.full_projection(),
+      pk_col_li: vec![handle_col],
       handle_col,
       out_ty,
+      where_pred: None,
     }
   }
 }
@@ -472,10 +484,14 @@ pub struct MergeWhen {
 pub struct MergeCfg {
   /// Projected target columns in row order.
   pub target_projection: Vec<ColId>,
-  /// Target primary-key column.
+  /// Target primary-key columns in key order (composite keys included).
+  pub pk_col_li: Vec<ColId>,
+  /// Single handle column; the first primary-key column.
   pub target_handle_col: ColId,
   /// `RETURNING` output types.
   pub out_ty: Vec<SqlType>,
+  /// Predicate re-evaluated against the freshly locked row (EPQ).
+  pub where_pred: Option<Predicate>,
 }
 
 impl MergeCfg {
@@ -483,8 +499,10 @@ impl MergeCfg {
   pub fn full(store: &TableStore, handle_col: ColId, out_ty: Vec<SqlType>) -> Self {
     Self {
       target_projection: store.full_projection(),
+      pk_col_li: vec![handle_col],
       target_handle_col: handle_col,
       out_ty,
+      where_pred: None,
     }
   }
 }

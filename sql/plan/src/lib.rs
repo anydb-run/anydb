@@ -14,32 +14,24 @@ mod error;
 pub mod ir;
 mod ir_binder;
 pub mod opt;
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
 pub use catalog::{
-  BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
-  BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, CatalogSnapshotView, CatalogView,
-  DefaultValue, ForeignKey, INFORMATION_SCHEMA, NoSysCatalog, OFFLINE_DB_ID, OFFLINE_DB_NAME,
-  OFFLINE_TENANT_ID, PG_CATALOG_SCHEMA, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot,
+  CatalogSnapshotView, CatalogView, DefaultValue, ForeignKey, NoSysCatalog, OFFLINE_DB_ID,
+  OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot,
   SchemaSnapshotContent, SequenceMeta, SysCatalogProvider, TableSnapshot, ViewColumn, ViewMeta,
-  is_billing_view_oid, is_system_schema, is_tenant_scope_view_oid, resolve_role_member,
+  resolve_role_member,
 };
 pub use context::{BindContext, RoleContext};
-pub use error::{
-  Error, Result, SQLSTATE_AMBIGUOUS_COLUMN, SQLSTATE_DATATYPE_MISMATCH,
-  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_COLUMN_REFERENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN,
-  SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
-  SQLSTATE_UNDEFINED_SCHEMA, SQLSTATE_UNDEFINED_TABLE,
-};
+pub use error::{Error, Result};
 pub use ir::{
   AggFunc, AggItem, AggregateNode, Assignment, BoundValue, ConflictAction, CopyNode, DdlKind,
   DdlNode, DeferredAutoIdCol, DeleteNode, ExplainNode, ExprTy, FkScan, FrameBoundKind,
   IndexScanNode, InsertNode, JoinNode, LockSpec, MergeActionPlan, MergeNode, MergeWhenPlan, Name,
   OnConflictPlan, OuterRef, OutputCol, ParamInfo, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem,
-  ReturningOldNew, ScanNode, ScanRoute, SetOpKind, Slot, SortKey, SourceRef, StmtKind,
-  SubqueryKind, SubqueryRef, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, UpdateNode,
-  ValuesNode, ViewScanNode, WindowFrame, WindowFunc, WindowItem, WindowNode,
+  ReturningOldNew, ScanNode, ScanRoute, Slot, SortKey, SourceRef, StmtKind, SubqueryKind,
+  SubqueryRef, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, UpdateNode, ValuesNode,
+  ViewScanNode, WindowFrame, WindowFunc, WindowItem, WindowNode,
 };
 pub use ir_binder::IrBinder;

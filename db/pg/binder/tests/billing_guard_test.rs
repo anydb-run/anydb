@@ -1,21 +1,26 @@
 //! Read-only isolation of system catalogs and the virtual billing views.
 
-use anydb_base::{DatabaseId, RoleId, RoleScope, SQLSTATE_INSUFFICIENT_PRIVILEGE, TenantId};
+use anydb_base::{
+  DatabaseId, RoleId, RoleScope, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  TenantId,
+};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
-  BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
-  BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, BindContext, Error, OFFLINE_DB_NAME, PlanId,
-  PlanIr, PlanNode, RoleContext, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaSnapshot, SysViewScanNode,
-  is_billing_view_oid,
+  BindContext, Error, OFFLINE_DB_NAME, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
+  SysViewScanNode,
 };
-use anydb_sysview::virtual_relation;
+use anydb_sql_dialect::PgDialect;
+use anydb_sysview::{
+  BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
+  BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, is_billing_view, virtual_relation,
+};
 
 fn schema() -> SchemaSnapshot {
   SchemaSnapshot::from_ddl("CREATE TABLE plain (id int8, name text);").expect("schema")
 }
 
-fn ctx() -> BindContext {
-  BindContext::new(
+fn ctx() -> BindContext<PgDialect> {
+  BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     OFFLINE_DB_NAME,
@@ -54,7 +59,7 @@ fn billing_views_have_fixed_low_oids_and_columns() {
     let table = virtual_relation("pg_catalog", name).expect("billing view");
     assert_eq!(table.meta.pg_oid, oid);
     assert!(table.meta.pg_oid < 16_384);
-    assert!(is_billing_view_oid(table.meta.pg_oid));
+    assert!(is_billing_view(table.meta.pg_oid));
     assert!(!table.meta.column_li.is_empty());
   }
   for (name, oid) in [

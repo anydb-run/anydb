@@ -2,10 +2,11 @@
 
 use std::io::Error as IoError;
 
-use anydb_base::{DatabaseId, EngineKind, Error, TimeoutKind};
+use anydb_base::{DatabaseId, EngineKind, Error, SchemaId, TimeoutKind};
 use anydb_sql_dialect::{
-  DmlCoercion, MariaDbDialect, NamespaceModel, NullsOrder, OracleDialect, OverflowMode, PgDialect,
-  PushdownFeature, QuoteStyle, SqlDialect, SysViewProviderSpi, TxnDdlMode,
+  DefaultNullOrder, DmlCoercion, LiteralEscape, MariaDbDialect, NamespaceModel, OracleDialect,
+  OverflowMode, PgDialect, PushdownFeature, QuoteStyle, SqlDialect, SysViewProviderSpi,
+  TriggerOrder, TxnDdlMode,
 };
 
 fn normalize_ident<D: SqlDialect>(raw: &str, quoted: bool) -> String {
@@ -77,12 +78,18 @@ fn null_namespace_ddl_and_pushdown_policy() {
     assert!(!OracleDialect::CONCAT_NULL_PROPAGATES);
     assert!(PgDialect::CONCAT_NULL_PROPAGATES);
     assert!(MariaDbDialect::CONCAT_NULL_PROPAGATES);
-    assert!(matches!(PgDialect::ASC_DEFAULT_NULLS, NullsOrder::Last));
     assert!(matches!(
-      MariaDbDialect::ASC_DEFAULT_NULLS,
-      NullsOrder::First
+      PgDialect::ASC_DEFAULT_NULL,
+      DefaultNullOrder::Last
     ));
-    assert!(matches!(OracleDialect::ASC_DEFAULT_NULLS, NullsOrder::Last));
+    assert!(matches!(
+      MariaDbDialect::ASC_DEFAULT_NULL,
+      DefaultNullOrder::First
+    ));
+    assert!(matches!(
+      OracleDialect::ASC_DEFAULT_NULL,
+      DefaultNullOrder::Last
+    ));
     assert!(matches!(
       PgDialect::NAMESPACE_MODEL,
       NamespaceModel::ThreeLevel
@@ -94,6 +101,19 @@ fn null_namespace_ddl_and_pushdown_policy() {
     assert!(matches!(
       OracleDialect::NAMESPACE_MODEL,
       NamespaceModel::UserAsSchema
+    ));
+    assert!(!PgDialect::CONCAT_FN_NULL_PROPAGATES);
+    assert!(MariaDbDialect::CONCAT_FN_NULL_PROPAGATES);
+    assert!(PgDialect::HAS_IMPLICIT_SYS_COL);
+    assert!(!MariaDbDialect::HAS_IMPLICIT_SYS_COL);
+    assert!(matches!(
+      PgDialect::LITERAL_ESCAPE,
+      LiteralEscape::BackslashPrefixed
+    ));
+    assert!(matches!(PgDialect::TRIGGER_ORDER, TriggerOrder::Name));
+    assert!(matches!(
+      MariaDbDialect::TRIGGER_ORDER,
+      TriggerOrder::Creation
     ));
     assert!(matches!(PgDialect::TXN_DDL_MODE, TxnDdlMode::Transactional));
     assert!(matches!(
@@ -113,6 +133,10 @@ fn null_namespace_ddl_and_pushdown_policy() {
     assert!(matches!(PgDialect::DML_OVERFLOW_MODE, DmlCoercion::Error));
   }
 
+  assert_eq!(PgDialect::BOOL_TEXT, ("t", "f"));
+  assert_eq!(MariaDbDialect::BOOL_TEXT, ("1", "0"));
+  assert_eq!(PgDialect::default_search_path(), &["$user", "public"]);
+  assert_eq!(MariaDbDialect::default_search_path(), &["public"]);
   assert!(!PgDialect::is_empty_str_null(""));
   assert!(!MariaDbDialect::is_empty_str_null(""));
   assert!(OracleDialect::is_empty_str_null(""));
@@ -273,12 +297,36 @@ fn reserved_keyword_classification_is_case_insensitive() {
 struct LocalProvider;
 
 impl SysViewProviderSpi for LocalProvider {
-  fn is_billing_view(oid: u32) -> bool {
-    oid == 9_001
+  fn is_system_schema(schema: &str) -> bool {
+    schema == "pg_catalog"
+  }
+
+  fn implicit_system_schema() -> Option<&'static str> {
+    Some("pg_catalog")
+  }
+
+  fn system_schema_id() -> SchemaId {
+    SchemaId::new(0)
+  }
+
+  fn system_schema_name() -> &'static str {
+    "pg_catalog"
   }
 
   fn is_system_relation(schema: &str, name: &str) -> bool {
     schema == "pg_catalog" && name == "pg_class"
+  }
+
+  fn is_billing_view(view_id: u32) -> bool {
+    view_id == 9_001
+  }
+
+  fn is_tenant_scope_view(view_id: u32) -> bool {
+    view_id == 9_001
+  }
+
+  fn is_readonly_system_id(id: u32) -> bool {
+    id < 16_384
   }
 }
 

@@ -1,7 +1,65 @@
 use anydb_base::OwnedDatum;
 use hipstr::LocalHipStr;
 
-use crate::{Error, Result};
+use crate::{Error, Result, expr::RoutineExpr};
+
+/// Value held by one routine variable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VarValue {
+  /// One scalar SQL value.
+  Scalar(OwnedDatum),
+  /// One composite record, in declaration order.
+  Record(Vec<OwnedDatum>),
+  /// One array value, in element order.
+  Array(Vec<OwnedDatum>),
+}
+
+impl VarValue {
+  /// Wraps one scalar value.
+  #[inline]
+  pub const fn scalar(value: OwnedDatum) -> Self {
+    Self::Scalar(value)
+  }
+
+  /// Borrows the scalar value; composite values yield `None`.
+  #[inline]
+  pub const fn as_scalar(&self) -> Option<&OwnedDatum> {
+    match self {
+      Self::Scalar(value) => Some(value),
+      Self::Record(_) | Self::Array(_) => None,
+    }
+  }
+
+  /// Consumes the value into its scalar, if it is one.
+  #[inline]
+  pub fn into_scalar(self) -> Option<OwnedDatum> {
+    match self {
+      Self::Scalar(value) => Some(value),
+      Self::Record(_) | Self::Array(_) => None,
+    }
+  }
+}
+
+/// One addressed storage location of a routine variable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoutinePlace {
+  /// Whole variable.
+  Variable(LocalHipStr<'static>),
+  /// Named field of a composite value.
+  Field {
+    /// Addressed composite.
+    base: Box<RoutinePlace>,
+    /// Field name.
+    field: LocalHipStr<'static>,
+  },
+  /// Positional element of a composite or array value.
+  Index {
+    /// Addressed composite.
+    base: Box<RoutinePlace>,
+    /// Zero-based element expression.
+    index: Box<RoutineExpr>,
+  },
+}
 
 /// One named variable inside a frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -9,7 +67,7 @@ pub struct VarSlot {
   /// Declared name.
   pub name: LocalHipStr<'static>,
   /// Current value.
-  pub value: OwnedDatum,
+  pub value: VarValue,
   /// Whether assignments are rejected.
   pub constant: bool,
 }
@@ -58,7 +116,7 @@ impl VarScope {
   pub fn declare(
     &mut self,
     name: impl Into<LocalHipStr<'static>>,
-    value: OwnedDatum,
+    value: VarValue,
     constant: bool,
   ) -> Result<()> {
     let name = name.into();
@@ -74,14 +132,30 @@ impl VarScope {
     Ok(())
   }
 
+  /// Slots of the root frame, which outlive every nested block.
+  #[inline]
+  pub fn root_slot_li(&self) -> &[VarSlot] {
+    let end = self
+      .frame_base_li
+      .get(1)
+      .copied()
+      .unwrap_or(self.slot_li.len());
+    &self.slot_li[..end]
+  }
+
   /// Looks a variable up from the innermost frame outwards.
-  pub fn lookup(&self, name: &str) -> Option<&OwnedDatum> {
+  pub fn lookup(&self, name: &str) -> Option<&VarValue> {
     self
       .slot_li
       .iter()
       .rev()
       .find(|slot| slot.name == name)
       .map(|slot| &slot.value)
+  }
+
+  /// Mutably looks a variable up from the innermost frame outwards.
+  pub fn lookup_mut(&mut self, name: &str) -> Option<&mut VarSlot> {
+    self.slot_li.iter_mut().rev().find(|slot| slot.name == name)
   }
 
   /// Returns the absolute slot index of `name`.
@@ -100,8 +174,13 @@ impl VarScope {
     }
   }
 
-  /// Assigns a new value, rejecting constants and missing names.
+  /// Assigns a new scalar value, rejecting constants and missing names.
   pub fn assign(&mut self, name: &str, value: OwnedDatum) -> Result<()> {
+    self.assign_value(name, VarValue::Scalar(value))
+  }
+
+  /// Assigns a new value, rejecting constants and missing names.
+  pub fn assign_value(&mut self, name: &str, value: VarValue) -> Result<()> {
     match self.slot_of(name) {
       Some(index) if self.slot_li[index].constant => {
         Err(Error::ConstantVar(self.slot_li[index].name.clone()))
@@ -115,7 +194,7 @@ impl VarScope {
   }
 
   /// Overwrites the value of an already validated slot.
-  pub(crate) fn assign_slot(&mut self, index: usize, value: OwnedDatum) {
+  pub(crate) fn assign_slot(&mut self, index: usize, value: VarValue) {
     if let Some(slot) = self.slot_li.get_mut(index) {
       slot.value = value;
     }

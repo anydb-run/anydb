@@ -163,7 +163,7 @@ fn eval_subtree_with<'a, P: SysViewHostSpi>(
     let ir: ExprIr<'a> = plan.expr;
     let ctx = bind_effect(
       EvalCtx::with_regex(col_li, lane, regex)
-        .with_now_opt(args.env.now_micros)
+        .with_now_opt(args.env.now_micro)
         .with_policy(args.env.policy),
       args.env.effect,
     );
@@ -185,7 +185,7 @@ fn eval_subtree<'a, P: SysViewHostSpi>(
     let ir: ExprIr<'a> = plan.expr;
     let ctx = bind_effect(
       EvalCtx::new(col_li, lane)
-        .with_now_opt(args.env.now_micros)
+        .with_now_opt(args.env.now_micro)
         .with_policy(args.env.policy),
       args.env.effect,
     );
@@ -392,7 +392,7 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     )?
   {
     let ctx = EvalCtx::new(&[], &[])
-      .with_now_opt(args.env.now_micros)
+      .with_now_opt(args.env.now_micro)
       .with_policy(args.env.policy);
     return cast_datum(inner.as_datum(), *to, &ctx)
       .map(OwnedDatum::from)
@@ -444,7 +444,7 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     let ir: ExprIr<'a> = plan.expr;
     let ctx = bind_effect(
       EvalCtx::with_regex(col_li, &lane, &scratch.regex)
-        .with_now_opt(args.env.now_micros)
+        .with_now_opt(args.env.now_micro)
         .with_policy(args.env.policy),
       args.env.effect,
     );
@@ -525,7 +525,7 @@ fn eval_regclass_cast<P: SysViewHostSpi>(
     OwnedDatum::Uint2(v) => Ok(OwnedDatum::Oid(u32::from(v))),
     OwnedDatum::Uint4(v) => Ok(OwnedDatum::Oid(v)),
     OwnedDatum::Uint8(v) => Ok(OwnedDatum::Oid(u32::try_from(v).unwrap_or(u32::MAX))),
-    OwnedDatum::Text(name) => Ok(OwnedDatum::Oid(host.regclass_oid(name.as_str())?)),
+    OwnedDatum::Text(name) => Ok(OwnedDatum::Oid(host.resolve_relation_id(name.as_str())?)),
     _ => Err(Error::Invalid("cannot cast operand to regclass")),
   }
 }

@@ -5,8 +5,8 @@ use anydb_base::{EngineKind, Error, TimeoutKind};
 use crate::{
   keyword::is_mariadb_reserved,
   policy::{
-    CaseFold, DialectDiag, DivByZeroMode, DmlCoercion, NamespaceModel, NullsOrder, OverflowMode,
-    PushdownFeature, QuoteStyle, TxnDdlMode,
+    CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
+    NamespaceModel, OverflowMode, PushdownFeature, QuoteStyle, TriggerOrder, TxnDdlMode,
   },
   trait_def::SqlDialect,
 };
@@ -23,8 +23,16 @@ impl SqlDialect for MariaDbDialect {
   const COLUMN_CASE_SENSITIVE: bool = false;
   const EMPTY_STR_IS_NULL: bool = false;
   const CONCAT_NULL_PROPAGATES: bool = true;
-  const ASC_DEFAULT_NULLS: NullsOrder = NullsOrder::First;
-  const DESC_DEFAULT_NULLS: NullsOrder = NullsOrder::Last;
+  const CONCAT_FN_NULL_PROPAGATES: bool = true;
+  const IMPLICIT_SYS_COL_LI: &'static [&'static str] = &[];
+  const LITERAL_ESCAPE: LiteralEscape = LiteralEscape::Backslash;
+  const INT_AS_BOOL: bool = true;
+  const AVG_INT_SCALE: u8 = 4;
+  const BOOL_TEXT: (&'static str, &'static str) = ("1", "0");
+  const FLOAT_NAN_HIGH: bool = true;
+  const TRIGGER_ORDER: TriggerOrder = TriggerOrder::Creation;
+  const ASC_DEFAULT_NULL: DefaultNullOrder = DefaultNullOrder::First;
+  const DESC_DEFAULT_NULL: DefaultNullOrder = DefaultNullOrder::Last;
   const NAMESPACE_MODEL: NamespaceModel = NamespaceModel::TwoLevel;
   const TXN_DDL_MODE: TxnDdlMode = TxnDdlMode::ImplicitCommitBeforeAfter;
   const DIV_BY_ZERO: DivByZeroMode = DivByZeroMode::NullWarning;
@@ -45,7 +53,11 @@ impl SqlDialect for MariaDbDialect {
       PushdownFeature::ConcatExpr
       | PushdownFeature::EmptyStringNull
       | PushdownFeature::UnsignedInt => true,
-      PushdownFeature::DivExpr | PushdownFeature::CaseInsensitiveLike => false,
+      PushdownFeature::DivExpr
+      | PushdownFeature::CaseInsensitiveLike
+      | PushdownFeature::FloatOrderNaN
+      | PushdownFeature::NonBinaryCollation
+      | PushdownFeature::IntDiv => false,
     }
   }
 

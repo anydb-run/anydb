@@ -33,9 +33,12 @@ pub use oid::{DerivedOidMap, OID_START, snapshot_oid_map};
 pub use plan_view::{PgSysCatalog, virtual_relation};
 pub use provider::PgSysViewProvider;
 pub use relation::{
-  BillingKind, CatalogKind, ColumnSpec, DictKind, INFORMATION_SCHEMA, InfoKind, PG_CATALOG,
-  RELATION_LI, RelKind, RelSource, RelationSpec, is_billing_view, is_tenant_scope_view, relation,
-  relation_by_oid, relation_in, relation_li_in,
+  BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_TENANT_USAGE_OID,
+  BILLING_USAGE_DAILY_OID, BILLING_USAGE_HOURLY_OID, BillingKind, CatalogKind, ColumnSpec,
+  DictKind, FIRST_NORMAL_OBJECT_ID, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, InfoKind,
+  PG_CATALOG, PG_CATALOG_SCHEMA_ID, RELATION_LI, RelKind, RelSource, RelationSpec, is_billing_view,
+  is_readonly_system_id, is_system_schema, is_tenant_scope_view, relation, relation_by_oid,
+  relation_in, relation_li_in, system_schema_of,
 };
 pub use scan::{
   Lookup, SequenceRefillFuture, SequenceRefillHook, SysContext, SysPredicate, VirtualSysTableScan,

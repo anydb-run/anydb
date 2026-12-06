@@ -20,8 +20,8 @@ use anydb_catalog::{
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
   Action, Enable, Error, Event, EventSet, HostFailure, IndexEntry, Level, ReplRole, RowImage,
-  SpillHandle, StackGuard, Timing, TransitionSpill, TransitionTable, TriggerHost, TriggerMeta,
-  TriggerRunner, TriggerSet,
+  RowView, SpillHandle, StackGuard, Timing, TransitionSpill, TransitionTable, TriggerHost,
+  TriggerMeta, TriggerRunner, TriggerSet,
 };
 use hipstr::LocalHipStr;
 
@@ -50,8 +50,8 @@ struct MemorySpill {
 impl TransitionSpill for MemorySpill {
   type Error = DemoError;
 
-  async fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, DemoError> {
-    self.segment_li.push(raw.to_vec());
+  async fn write(&mut self, raw: Vec<u8>) -> Result<SpillHandle, DemoError> {
+    self.segment_li.push(raw);
     Ok(SpillHandle(self.segment_li.len() as u64 - 1))
   }
 
@@ -63,7 +63,7 @@ impl TransitionSpill for MemorySpill {
       .ok_or(DemoError)
   }
 
-  async fn release(&mut self, _handle: SpillHandle) -> Result<(), DemoError> {
+  async fn discard(&mut self, _handle: SpillHandle) -> Result<(), DemoError> {
     Ok(())
   }
 }
@@ -83,21 +83,23 @@ impl TriggerHost for DemoHost {
     Ok(true)
   }
 
-  async fn invoke_row(
+  async fn invoke_row<S: TransitionSpill>(
     &mut self,
+    _meta: &TableMeta,
     _trigger: &TriggerMeta,
     _event: Event,
-    _old: Option<&RowImage>,
-    new: Option<&RowImage>,
+    row: RowView<'_>,
+    _transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<Option<RowImage>, DemoError> {
-    Ok(new.cloned())
+    Ok(row.new.cloned())
   }
 
   async fn invoke_statement<S: TransitionSpill>(
     &mut self,
+    _meta: &TableMeta,
     _trigger: &TriggerMeta,
     _event: Event,
-    _transition: Option<&mut TransitionTable<'_, S>>,
+    _transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<(), DemoError> {
     Ok(())
   }

@@ -14,16 +14,16 @@ fn push_bool(plan: &mut PlanIr, value: bool) -> Result<ExprId, Error> {
 }
 
 fn scan(plan: &mut PlanIr, filter: Option<ExprId>) -> Result<anydb_plan::PlanId, Error> {
-  plan.push_node(PlanNode::Scan(ScanNode {
+  plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
     scope_id: None,
     col_li: 0..2,
-    key_slot: 0,
+    key_slot: Some(0),
     sys_col_li: Vec::new(),
     filter,
     tier_policy: TierPolicy::HOT_ONLY,
-  }))
+  })))
 }
 
 #[test]

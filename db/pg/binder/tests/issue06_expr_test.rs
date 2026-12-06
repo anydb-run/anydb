@@ -6,9 +6,10 @@ use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   AggFunc, BindContext, BoundValue, Error, PlanIr, RoleContext, SchemaSnapshot, Slot,
 };
+use anydb_sql_dialect::PgDialect;
 
-fn ctx() -> BindContext {
-  BindContext::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice")
+fn ctx() -> BindContext<PgDialect> {
+  BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice")
 }
 
 fn bind(sql: &str) -> Result<PlanIr, Error> {

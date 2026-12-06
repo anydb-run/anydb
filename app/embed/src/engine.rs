@@ -22,7 +22,7 @@ use anydb_catalog::{
   TenantMeta,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
-use anydb_exec::{AutoIdCache, ExecContext};
+use anydb_exec::{AutoIdCache, ExecContext, NoSysViewProvider};
 use anydb_expr::{CastContext, can_cast};
 use anydb_index::{KvHnsw, KvHnswIndex};
 use anydb_kv::{
@@ -35,6 +35,7 @@ use anydb_plan::{
 };
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
+use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_sysview::{
   AdvisoryLockState, Error as AnydbSysviewError, PublicationMeta, PublicationTableMeta,
@@ -1140,7 +1141,7 @@ pub struct EngineCtx {
   /// Cluster-global identifier allocator over `SYS_AUTOID`.
   pub sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<KvBackend>>>,
   /// Executor state shared by statements of this core.
-  pub exec: ExecContext,
+  pub exec: ExecContext<PgDialect, NoSysViewProvider>,
   /// Login name table of this core.
   pub dir: Rc<RefCell<CatalogDirectory>>,
   /// Cluster handle used to open more clients on this thread.

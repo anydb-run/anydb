@@ -1,14 +1,7 @@
 //! TiKV coprocessor DAG model derived from the real pushdown decision.
 
-use anydb_base::{KeyBound, KeyRange, ScopeId, TableId, strinc};
-use anydb_plan::{
-  PlanNode, PlanRef,
-  opt::{PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
-};
-use anydb_sql_dialect::{PgDialect, SqlDialect};
-use anydb_tuple::{
-  INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, encode_i64, scope_index_range, scope_range,
-};
+use anydb_base::{KeyBound, ScopeId};
+use anydb_plan::opt::{DagRuntimeStat, PushdownPlan, TiKvExec};
 
 /// One operator packed into the TiKV coprocessor DAG.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,23 +169,56 @@ pub struct TiKvDag {
 }
 
 impl TiKvDag {
-  /// Derives the operator chain and key ranges from the PostgreSQL splitter.
-  pub fn from_plan(plan: &PlanRef) -> Self {
-    Self::from_plan_for::<PgDialect>(plan)
-  }
-
-  /// Derives the operator chain using dialect `D`'s pushdown policy.
-  pub fn from_plan_for<D: SqlDialect>(plan: &PlanRef) -> Self {
-    let root = match plan.node(plan.root) {
-      Some(PlanNode::Explain(node)) => node.input,
-      _ => plan.root,
+  /// Builds the coprocessor DAG directly from one lossless pushdown descriptor.
+  ///
+  /// `stat` carries the counters TiKV reported for an executed DAG; `None`
+  /// renders the planned operator chain with zeroed runtime fields.
+  pub fn from_pushdown(push: &PushdownPlan, stat: Option<&DagRuntimeStat>) -> Self {
+    let mut dag = Self {
+      operator_li: operator_li(push),
+      range_li: range_detail_li(push),
+      ..Self::default()
     };
-    let mut dag = Self::default();
-    let Ok(push) = TiKvPushdownSplitter::<D>::new(*plan, SplitterCtx::default()).split(root) else {
-      return dag;
-    };
-    dag.operator_li = operator_li(&push);
-    dag.range_li = scan_range_li(plan);
+    if let Some(stat) = stat {
+      dag.region_cnt = stat.region_cnt;
+      dag.bucket_cnt = stat.bucket_cnt;
+      dag.bucket_ver = stat.bucket_ver;
+      dag.cop_cache = CopCache {
+        hit: stat.cache_hit,
+        miss: stat.cache_miss,
+        evict: stat.cache_evict,
+        read_byte: stat.cache_read_byte,
+        write_byte: stat.cache_write_byte,
+      };
+      dag.replica_read.follower_read = stat.follower_read;
+      dag.replica_read.leader_read = stat.leader_read;
+      dag.rc_check_ts = stat.rc_check_ts;
+      dag.paging = Paging {
+        round: stat.paging_round,
+        first_batch_row: stat.paging_first_batch_row,
+        max_batch_row: stat.paging_max_batch_row,
+      };
+      dag.scan_detail = ScanDetail {
+        rocksdb_block_cache_hit_count: stat.block_cache_hit,
+        processed_version_cnt: stat.processed_version_cnt,
+        processed_delete_version_cnt: stat.processed_delete_version_cnt,
+        byte_read: stat.byte_read,
+        key_scanned: stat.key_scanned,
+      };
+      dag.lock_resolver = LockResolver {
+        resolve_lock_ms: stat.resolve_lock_ms,
+        resolved_lock_cnt: stat.resolved_lock_cnt,
+      };
+      dag.rpc = RpcStat {
+        request_cnt: stat.request_cnt,
+        total_ms: stat.total_ms,
+        process_ms: stat.process_ms,
+      };
+    }
+    if dag.paging.first_batch_row == 0 {
+      dag.paging.first_batch_row = u64::from(push.paging_size);
+      dag.paging.max_batch_row = u64::from(push.paging_size);
+    }
     dag
   }
 
@@ -206,75 +232,86 @@ fn operator_li(push: &PushdownPlan) -> Vec<TiKvOperator> {
   let mut out = Vec::with_capacity(push.exec_li.len());
   for exec in &push.exec_li {
     out.push(match exec {
-      TiKvExec::TableScan { desc, scope_id, .. } => TiKvOperator::new("TableScan")
+      TiKvExec::TableScan {
+        desc,
+        primary_col_id_li,
+        scope_id,
+      } => TiKvOperator::new("TableScan")
         .with_detail("desc", desc.to_string())
-        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
+        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string())
+        .with_detail("handle_col_cnt", primary_col_id_li.len().to_string()),
       TiKvExec::IndexScan {
         desc,
         index_id,
+        primary_col_id_len,
         scope_id,
         ..
       } => TiKvOperator::new("IndexScan")
         .with_detail("index_id", index_id.get().to_string())
         .with_detail("desc", desc.to_string())
+        .with_detail("handle_col_len", primary_col_id_len.to_string())
+        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
+      TiKvExec::IndexLookUp {
+        index_id,
+        primary_col_id_len,
+        scope_id,
+        ..
+      } => TiKvOperator::new("IndexLookUp")
+        .with_detail("index_id", index_id.get().to_string())
+        .with_detail("handle_col_len", primary_col_id_len.to_string())
         .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
       TiKvExec::Selection { pred_li } => {
-        TiKvOperator::new("Selection").with_detail("pred_count", pred_li.len().to_string())
+        TiKvOperator::new("Selection").with_detail("predicates", pred_li.len().to_string())
       }
-      TiKvExec::Projection { item_cnt } => {
-        TiKvOperator::new("Projection").with_detail("item_count", item_cnt.to_string())
+      TiKvExec::Projection { expr_li } => {
+        TiKvOperator::new("Projection").with_detail("expr_cnt", expr_li.len().to_string())
       }
-      TiKvExec::PartialAgg { kind } => {
-        TiKvOperator::new("PartialAgg").with_detail("kind", format!("{kind:?}"))
-      }
+      TiKvExec::PartialAgg {
+        group_by_li,
+        agg_li,
+        streamed,
+      } => TiKvOperator::new("PartialAgg")
+        .with_detail("group_by_cnt", group_by_li.len().to_string())
+        .with_detail("agg_cnt", agg_li.len().to_string())
+        .with_detail("streamed", streamed.to_string()),
       TiKvExec::TopN {
         k,
-        partition_by,
+        order_by_li,
+        partition_by_li,
+        paging_size,
         vector_metric,
-        ..
       } => TiKvOperator::new("TopN")
         .with_detail("k", k.to_string())
-        .with_detail("partition_count", partition_by.len().to_string())
+        .with_detail("order_cnt", order_by_li.len().to_string())
+        .with_detail("partition_cnt", partition_by_li.len().to_string())
+        .with_detail("paging_size", paging_size.to_string())
         .with_detail("vector", vector_metric.is_some().to_string()),
-      TiKvExec::Limit { limit } => {
-        TiKvOperator::new("Limit").with_detail("limit", limit.to_string())
-      }
+      TiKvExec::Limit {
+        limit,
+        partition_by_li,
+      } => TiKvOperator::new("Limit")
+        .with_detail("limit", limit.to_string())
+        .with_detail("partition_cnt", partition_by_li.len().to_string()),
     });
   }
   out
 }
 
-fn scan_range_li(plan: &PlanRef) -> Vec<KeyRangeDetail> {
-  let mut out = Vec::new();
-  for node in plan.node_li {
-    match node {
-      PlanNode::Scan(scan) => {
-        out.push(range_detail(
-          scan.table_id,
-          scan.scope_id,
-          table_range(scan.table_id, scan.scope_id),
-        ));
-      }
-      PlanNode::IndexScan(scan) => {
-        out.push(range_detail(
-          scan.table_id,
-          scan.scope_id,
-          index_range(scan.table_id, scan.index_id.get(), scan.scope_id),
-        ));
-      }
-      _ => {}
-    }
-  }
-  out
-}
-
-fn range_detail(table_id: TableId, scope_id: Option<ScopeId>, range: KeyRange) -> KeyRangeDetail {
-  KeyRangeDetail {
-    table_id: i64::try_from(table_id.get()).unwrap_or(i64::MAX),
-    scope_id: scope_id.map_or(0, ScopeId::get),
-    start_key: bound_hex(&range.begin),
-    end_key: bound_hex(&range.end),
-  }
+fn range_detail_li(push: &PushdownPlan) -> Vec<KeyRangeDetail> {
+  let table_id = push
+    .scan_table_id
+    .map_or(0, |table| i64::try_from(table.get()).unwrap_or(i64::MAX));
+  let scope_id = push.scope_id.map_or(0, ScopeId::get);
+  push
+    .range_li
+    .iter()
+    .map(|range| KeyRangeDetail {
+      table_id,
+      scope_id,
+      start_key: bound_hex(&range.begin),
+      end_key: bound_hex(&range.end),
+    })
+    .collect()
 }
 
 fn bound_hex(bound: &KeyBound) -> String {
@@ -282,46 +319,6 @@ fn bound_hex(bound: &KeyBound) -> String {
     Some(raw) => hex_text(raw),
     None => String::new(),
   }
-}
-
-/// Row range of one table: a Mode A scope or the whole record prefix.
-fn table_range(table_id: TableId, scope_id: Option<ScopeId>) -> KeyRange {
-  let table = i64::try_from(table_id.get()).unwrap_or(i64::MAX);
-  match scope_id {
-    Some(scope) => scope_range(table, scope.get()),
-    None => table_prefix_range(table, RECORD_PREFIX_SEP),
-  }
-}
-
-/// Key range of one index: a Mode A scope or the whole index prefix.
-fn index_range(table_id: TableId, index_id: u64, scope_id: Option<ScopeId>) -> KeyRange {
-  let table = i64::try_from(table_id.get()).unwrap_or(i64::MAX);
-  let index = i64::try_from(index_id).unwrap_or(i64::MAX);
-  match scope_id {
-    Some(scope) => scope_index_range(table, index, scope.get()),
-    None => {
-      let mut prefix = prefix_bytes(table, INDEX_PREFIX_SEP);
-      prefix.extend_from_slice(&encode_i64(index));
-      prefix_range(prefix)
-    }
-  }
-}
-
-fn table_prefix_range(table: i64, sep: [u8; 2]) -> KeyRange {
-  prefix_range(prefix_bytes(table, sep))
-}
-
-fn prefix_bytes(table: i64, sep: [u8; 2]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + 8 + 2);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(table));
-  out.extend_from_slice(&sep);
-  out
-}
-
-fn prefix_range(prefix: Vec<u8>) -> KeyRange {
-  let end = strinc(&prefix).map_or(KeyBound::Unbounded, KeyBound::Excluded);
-  KeyRange::with_bound(KeyBound::Included(prefix), end)
 }
 
 /// Hex rendering through a lookup table instead of per-byte formatting.

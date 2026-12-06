@@ -38,8 +38,12 @@ pub struct CopyCfg {
   pub col_ty: Vec<SqlType>,
   /// Full table column order.
   pub table_col_li: Vec<ColId>,
-  /// Primary-key column.
+  /// Primary-key columns in key order (composite keys included).
+  pub pk_col_li: Vec<ColId>,
+  /// Single handle column; the first primary-key column.
   pub handle_col: ColId,
+  /// Predicate re-evaluated against the freshly locked row (EPQ).
+  pub where_pred: Option<Predicate>,
 }
 
 /// `COPY FROM` executor.

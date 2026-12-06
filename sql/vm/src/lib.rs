@@ -20,10 +20,14 @@ mod vm;
 
 pub use diagnostic::{Diagnostic, ExceptionWhen, SqlClass, SqlState, is_fatal};
 pub use error::{Error, Result};
-pub use expr::{ArithOp, CompareOp, EvalPolicy, LogicalOp, RoutineExpr};
-pub use host::{RoutineCursorSpi, RoutineHostSpi};
-pub use scope::{VarScope, VarSlot};
-pub use stmt::{
-  DeclareStmt, ExceptionHandler, ForStmt, HandlerKind, IfBranch, RoutineBlock, RoutineStmt,
+pub use expr::{
+  ArithOp, CaseWhen, CompareOp, EvalPolicy, HostExpr, LogicalOp, RoutineExpr, TruthValue,
 };
-pub use vm::RoutineVm;
+pub use host::{RoutineCursorSpi, RoutineHostSpi};
+pub use scope::{RoutinePlace, VarScope, VarSlot, VarValue};
+pub use stmt::{
+  AssignStmt, DeclareStmt, DiagField, ExceptionHandler, ExecuteStmt, FetchCursorStmt, ForStmt,
+  GetDiagStmt, HandlerKind, IfBranch, IfStmt, LoopStmt, OpenCursorStmt, RaiseFormat, RaiseLevel,
+  RaiseStmt, ReturnQueryStmt, ReturnRecordStmt, RoutineBlock, RoutineStmt, SqlSource, WhileStmt,
+};
+pub use vm::{CallCfg, RoutineOutput, RoutineVm};

@@ -30,9 +30,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     match node {
       PlanNode::Scan(scan) => {
         let mut state = WalkState {
-          key_slot: Some(scan.key_slot),
+          key_slot: scan.key_slot,
           scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
           scan: Some(scan.clone()),
+          scan_id: Some(id),
           ..WalkState::default()
         };
         let rls = self.plan.is_rls_scan(id);
@@ -47,9 +48,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
       PlanNode::IndexScan(scan) => {
         let mut state = WalkState {
-          key_slot: Some(scan.key_slot),
+          key_slot: scan.key_slot,
           scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
           index: Some(scan.clone()),
+          scan_id: Some(id),
           ..WalkState::default()
         };
         let rls = self.plan.is_rls_scan(id);
@@ -67,6 +69,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         if state.shape_changed || state.barrier {
           state.filter_above = true;
           state.above_filter_cnt = state.above_filter_cnt.saturating_add(1);
+          state.above_pred_li.push(*pred);
         } else {
           state.filter_li.push(*pred);
         }

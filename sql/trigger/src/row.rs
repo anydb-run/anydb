@@ -7,6 +7,22 @@ use anydb_catalog::{GeneratedKind, TableMeta};
 
 use crate::error::EngineError;
 
+/// Old and new images of one fired row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowView<'a> {
+  /// Pre-statement row; absent for `INSERT`.
+  pub old: Option<&'a RowImage>,
+  /// Post-statement row; absent for `DELETE`.
+  pub new: Option<&'a RowImage>,
+}
+
+impl<'a> RowView<'a> {
+  /// Builds one pair from optional images.
+  pub const fn new(old: Option<&'a RowImage>, new: Option<&'a RowImage>) -> Self {
+    Self { old, new }
+  }
+}
+
 /// One tuple in catalog column order.
 ///
 /// `val_li[i]` is the value of `TableMeta::column_li[i]`. Dropped columns keep

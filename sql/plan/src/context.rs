@@ -3,7 +3,7 @@
 use core::{fmt, marker::PhantomData};
 
 use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId};
-use anydb_sql_dialect::{NamespaceModel, NullsOrder, PgDialect, SqlDialect};
+use anydb_sql_dialect::{DefaultNullOrder, SqlDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use hipstr::LocalHipStr;
 use smallvec::SmallVec;
@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 /// `D` selects the dialect default `search_path` and identifier folding. The
 /// marker is zero-sized, so both the PostgreSQL AST binder and the shared
 /// [`crate::IrBinder`] use one layout.
-pub struct BindContext<D: SqlDialect = PgDialect> {
+pub struct BindContext<D: SqlDialect> {
   /// Tenant owning the session.
   pub tenant_id: TenantId,
   /// Current database.
@@ -79,13 +79,8 @@ impl<D: SqlDialect> BindContext<D> {
   /// Builds a context with the dialect default `search_path`.
   pub fn new(tenant_id: TenantId, db_id: DatabaseId, db_name: &str, user_name: &str) -> Self {
     let mut search_path = SmallVec::new();
-    match D::NAMESPACE_MODEL {
-      NamespaceModel::ThreeLevel => {
-        search_path.push(LocalHipStr::from("$user"));
-        search_path.push(LocalHipStr::from("public"));
-      }
-      NamespaceModel::TwoLevel => search_path.push(LocalHipStr::from("public")),
-      NamespaceModel::UserAsSchema => search_path.push(LocalHipStr::from("$user")),
+    for name in D::default_search_path() {
+      search_path.push(LocalHipStr::from(*name));
     }
     Self {
       tenant_id,
@@ -178,11 +173,11 @@ pub const fn resolve_null_order<D: SqlDialect>(dir: SortDir, nulls: NullOrder) -
     return nulls;
   }
   let order = match dir {
-    SortDir::Desc => D::DESC_DEFAULT_NULLS,
-    SortDir::Default | SortDir::Asc => D::ASC_DEFAULT_NULLS,
+    SortDir::Desc => D::DESC_DEFAULT_NULL,
+    SortDir::Default | SortDir::Asc => D::ASC_DEFAULT_NULL,
   };
   match order {
-    NullsOrder::First => NullOrder::First,
-    NullsOrder::Last => NullOrder::Last,
+    DefaultNullOrder::First => NullOrder::First,
+    DefaultNullOrder::Last => NullOrder::Last,
   }
 }

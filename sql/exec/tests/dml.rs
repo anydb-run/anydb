@@ -20,6 +20,7 @@ use anydb_exec::{
 use anydb_index::Handle;
 use anydb_kv::{KvBackend, MockCluster, MockTiKvClient, TxnCfg, TxnMode};
 use anydb_plan::opt::AnalyzePlan;
+use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
@@ -84,6 +85,8 @@ fn insert_cfg(out_ty: Vec<SqlType>) -> InsertCfg {
     col_li: vec![ColId::new(1), ColId::new(2)],
     table_col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
     handle_col: ColId::new(1),
+    pk_col_li: vec![ColId::new(1)],
+    where_pred: None,
     out_ty,
   }
 }

@@ -25,6 +25,7 @@ use anydb_plpgsql::{
   ColumnDesc, Error as PlError, Notice, NoticeLevel, PlSqlHost, Result as PlResult, SqlOutcome,
 };
 use anydb_plugin_spi::LocalPluginCallCtx;
+use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::SortDir;
 use anydb_trigger::RowImage;
 use hipstr::LocalHipStr;
@@ -72,7 +73,7 @@ enum PlUndo {
 /// Synchronous PL/pgSQL & trigger SQL host backed by an undo-capable table snapshot.
 pub(crate) struct PlSessionHost {
   catalog: EmbedCatalog,
-  bind_ctx: BindContext,
+  bind_ctx: BindContext<PgDialect>,
   role_ctx: RoleContext,
   table_map: HashMap<String, PlMemTable>,
   dirty_set: BTreeSet<String>,
@@ -108,7 +109,7 @@ impl PlSessionHost {
     });
     Self {
       catalog,
-      bind_ctx: BindContext::new(tenant_id, db_id, "anydb", "anydb"),
+      bind_ctx: BindContext::<PgDialect>::new(tenant_id, db_id, "anydb", "anydb"),
       role_ctx: RoleContext {
         role_id,
         is_superuser: true,
@@ -139,7 +140,7 @@ impl PlSessionHost {
   /// Session-bound host backed by `catalog` and preloaded mutable tables.
   pub fn new(
     catalog: EmbedCatalog,
-    bind_ctx: BindContext,
+    bind_ctx: BindContext<PgDialect>,
     role_ctx: RoleContext,
     table_map: HashMap<String, PlMemTable>,
   ) -> Self {
@@ -822,8 +823,8 @@ impl PlSessionHost {
         let mut scratch = EvalScratch::new(plan);
         let env = EvalEnv {
           host: Some(host.as_ref()),
-          policy: dialect_policy::<anydb_sql_dialect::PgDialect>(),
-          now_micros: Some(anydb_base::now_us()),
+          policy: dialect_policy::<PgDialect>(),
+          now_micro: Some(anydb_base::now_us()),
           effect: host.effect(),
         };
         return eval_expr_with_env(plan, expr, row, slot, &mut scratch, env).map_err(pl_host_error);

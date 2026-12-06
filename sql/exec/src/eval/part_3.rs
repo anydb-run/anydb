@@ -13,7 +13,7 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
   if !has_sys {
     let ctx = bind_effect(
       EvalCtx::new(col_li, lane)
-        .with_now_opt(env.now_micros)
+        .with_now_opt(env.now_micro)
         .with_policy(env.policy),
       env.effect,
     );
@@ -37,14 +37,12 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
         "session context is missing for system function",
       ))?;
       let fname = plan.func_name(expr).unwrap_or("");
-      if fname == "pg_typeof" {
-        let name = eval_arg_li
+      if fname.eq_ignore_ascii_case("pg_typeof") || fname.eq_ignore_ascii_case("typeof") {
+        let value = eval_arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
+        let fallback_ty = arg_id_li
           .first()
-          .and_then(|val| val.as_datum().sql_type())
-          .or_else(|| arg_id_li.first().map(|id| plan.expr_ty(*id).sql_type))
-          .unwrap_or(SqlType::Unknown)
-          .name();
-        return Ok(OwnedDatum::Text(name.into()));
+          .map_or(SqlType::Unknown, |id| plan.expr_ty(*id).sql_type);
+        return host.eval_typeof(&value, fallback_ty);
       }
       let func_def = host
         .plugin_reg
@@ -161,7 +159,7 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
     _ => {
       let ctx = bind_effect(
         EvalCtx::new(col_li, lane)
-          .with_now_opt(env.now_micros)
+          .with_now_opt(env.now_micro)
           .with_policy(env.policy),
         env.effect,
       );
@@ -404,7 +402,7 @@ pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi>(
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
-      now_micros: Some(ctx.now_micros),
+      now_micro: Some(ctx.now_micro),
       effect: ctx
         .effect()
         .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),

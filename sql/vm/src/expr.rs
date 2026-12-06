@@ -4,7 +4,10 @@ use anydb_base::{OwnedDatum, SqlDecimal};
 use anydb_sql_dialect::{DivByZeroMode, OverflowMode, SqlDialect};
 use hipstr::LocalHipStr;
 
-use crate::{Error, Result, scope::VarScope};
+use crate::{
+  Error, Result,
+  scope::{VarScope, VarValue},
+};
 
 /// Maximum native recursion depth for one scalar expression tree.
 const MAX_EXPR_DEPTH: u16 = 64;
@@ -88,13 +91,92 @@ pub enum LogicalOp {
   Or,
 }
 
+/// One expression evaluated by the host instead of the VM.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostExpr {
+  /// SQL text or registered expression name.
+  pub sql: LocalHipStr<'static>,
+  /// Bound arguments.
+  pub arg_li: Vec<RoutineExpr>,
+}
+
+/// One `CASE WHEN ... THEN ...` arm.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseWhen {
+  /// Arm predicate or compared value.
+  pub when: RoutineExpr,
+  /// Arm result.
+  pub then: RoutineExpr,
+}
+
+/// Expression form of `IS TRUE/FALSE/UNKNOWN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruthValue {
+  /// `IS TRUE`.
+  True,
+  /// `IS FALSE`.
+  False,
+  /// `IS UNKNOWN`.
+  Unknown,
+}
+
 /// Scalar expression evaluated inside a routine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RoutineExpr {
   /// Constant value.
   Constant(OwnedDatum),
   /// Variable read from the active scope.
-  Variable(String),
+  Variable(LocalHipStr<'static>),
+  /// Expression evaluated by the host.
+  HostExpr(Box<HostExpr>),
+  /// Named field of a composite value.
+  Field {
+    /// Addressed composite.
+    base: Box<RoutineExpr>,
+    /// Field name.
+    field: LocalHipStr<'static>,
+  },
+  /// Positional element of a composite or array value.
+  Index {
+    /// Addressed composite.
+    base: Box<RoutineExpr>,
+    /// Zero-based element expression.
+    index: Box<RoutineExpr>,
+  },
+  /// `expr IS [NOT] NULL`.
+  IsNull {
+    /// Tested value.
+    expr: Box<RoutineExpr>,
+    /// Whether the test is negated.
+    negated: bool,
+  },
+  /// `expr IS [NOT] TRUE/FALSE/UNKNOWN`.
+  IsTruth {
+    /// Tested value.
+    expr: Box<RoutineExpr>,
+    /// Expected truth value.
+    expected: TruthValue,
+    /// Whether the test is negated.
+    negated: bool,
+  },
+  /// String concatenation.
+  Concat {
+    /// Left operand.
+    left: Box<RoutineExpr>,
+    /// Right operand.
+    right: Box<RoutineExpr>,
+  },
+  /// Simple or searched `CASE`.
+  Case {
+    /// Optional operand compared with every arm.
+    operand: Option<Box<RoutineExpr>>,
+    /// `WHEN ... THEN ...` arms.
+    when_li: Vec<CaseWhen>,
+    /// Optional `ELSE` result.
+    else_expr: Option<Box<RoutineExpr>>,
+  },
+  /// `FOUND` of the last `SELECT INTO` or DML statement.
+  Found,
   /// Arithmetic negation.
   Negate(Box<RoutineExpr>),
   /// Boolean negation.
@@ -144,8 +226,80 @@ impl RoutineExpr {
       Self::Constant(value) => Ok(value.clone()),
       Self::Variable(name) => scope
         .lookup(name)
+        .and_then(VarValue::as_scalar)
         .cloned()
-        .ok_or_else(|| Error::UndefinedVar(LocalHipStr::from(name.clone()))),
+        .ok_or_else(|| Error::UndefinedVar(name.clone())),
+      Self::HostExpr(_) | Self::Found => Err(Error::HostExprNeedsHost),
+      Self::Field { base, field } => field_of(scope, base, field),
+      Self::Index { base, index } => {
+        let position = as_i64(&index.eval_with(scope, policy, next)?)?;
+        index_of(scope, base, position)
+      }
+      Self::IsNull { expr, negated } => {
+        let value = expr.eval_with(scope, policy, next)?;
+        Ok(OwnedDatum::Bool(policy.is_null(&value) != *negated))
+      }
+      Self::IsTruth {
+        expr,
+        expected,
+        negated,
+      } => {
+        let value = expr.eval_with(scope, policy, next)?;
+        let actual = match value {
+          OwnedDatum::Null => TruthValue::Unknown,
+          OwnedDatum::Bool(flag) => {
+            if flag {
+              TruthValue::True
+            } else {
+              TruthValue::False
+            }
+          }
+          _ => return Err(Error::NotBoolean),
+        };
+        Ok(OwnedDatum::Bool((actual == *expected) != *negated))
+      }
+      Self::Concat { left, right } => {
+        let left = left.eval_with(scope, policy, next)?;
+        let right = right.eval_with(scope, policy, next)?;
+        if policy.is_null(&left) || policy.is_null(&right) {
+          return Ok(OwnedDatum::Null);
+        }
+        let (Some(left), Some(right)) = (text_of(&left), text_of(&right)) else {
+          return Err(Error::TypeMismatch);
+        };
+        let mut out = left;
+        out.push_str(right.as_str());
+        Ok(OwnedDatum::Text(out))
+      }
+      Self::Case {
+        operand,
+        when_li,
+        else_expr,
+      } => {
+        let operand = match operand {
+          Some(operand) => Some(operand.eval_with(scope, policy, next)?),
+          None => None,
+        };
+        for arm in when_li {
+          let matched = match &operand {
+            Some(operand) => {
+              let when = arm.when.eval_with(scope, policy, next)?;
+              compare(CompareOp::Eq, operand, &when, policy)? == OwnedDatum::Bool(true)
+            }
+            None => matches!(
+              arm.when.eval_with(scope, policy, next)?,
+              OwnedDatum::Bool(true)
+            ),
+          };
+          if matched {
+            return arm.then.eval_with(scope, policy, next);
+          }
+        }
+        match else_expr {
+          Some(expr) => expr.eval_with(scope, policy, next),
+          None => Ok(OwnedDatum::Null),
+        }
+      }
       Self::Negate(value) => negate(&value.eval_with(scope, policy, next)?, policy),
       Self::Not(value) => match value.eval_with(scope, policy, next)? {
         OwnedDatum::Bool(flag) => Ok(OwnedDatum::Bool(!flag)),
@@ -201,6 +355,43 @@ impl RoutineExpr {
         }
       }
     }
+  }
+}
+
+fn text_of(value: &OwnedDatum) -> Option<LocalHipStr<'static>> {
+  match value {
+    OwnedDatum::Text(text) => Some(text.clone()),
+    _ => None,
+  }
+}
+
+fn field_of(scope: &VarScope, base: &RoutineExpr, field: &str) -> Result<OwnedDatum> {
+  let RoutineExpr::Variable(name) = base else {
+    return Err(Error::BadPlace);
+  };
+  let Some(VarValue::Record(field_li)) = scope.lookup(name) else {
+    return Err(Error::BadPlace);
+  };
+  let Some(position) = field
+    .parse::<usize>()
+    .ok()
+    .and_then(|pos| pos.checked_sub(1))
+  else {
+    return Err(Error::BadPlace);
+  };
+  field_li.get(position).cloned().ok_or(Error::BadPlace)
+}
+
+fn index_of(scope: &VarScope, base: &RoutineExpr, position: i64) -> Result<OwnedDatum> {
+  let RoutineExpr::Variable(name) = base else {
+    return Err(Error::BadPlace);
+  };
+  let position = usize::try_from(position).map_err(|_| Error::BadPlace)?;
+  match scope.lookup(name) {
+    Some(VarValue::Record(item_li) | VarValue::Array(item_li)) => {
+      item_li.get(position).cloned().ok_or(Error::BadPlace)
+    }
+    Some(VarValue::Scalar(_)) | None => Err(Error::BadPlace),
   }
 }
 

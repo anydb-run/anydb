@@ -51,9 +51,9 @@ use anydb_plugin_spi::{PluginFuncDef, PluginVolatility};
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
   DEFAULT_MAX_STACK_DEPTH, Enable, EngineError, Error as TriggerError, Event, EventSet,
-  HostFailure, IndexEntry, Level, ReplRole, RowAction, RowImage, SpillHandle, StackGuard, Timing,
-  TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost, TriggerMeta,
-  TriggerRunner, TriggerSet,
+  HostFailure, IndexEntry, Level, ReplRole, RowAction, RowImage, RowView, SpillHandle, StackGuard,
+  Timing, TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost,
+  TriggerMeta, TriggerRunner, TriggerSet,
 };
 use hio_sync::Notify;
 use hipstr::LocalHipStr;
@@ -2961,10 +2961,10 @@ struct MemorySpill {
 impl TransitionSpill for MemorySpill {
   type Error = Tier2Error;
 
-  async fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, Self::Error> {
+  async fn write(&mut self, raw: Vec<u8>) -> Result<SpillHandle, Self::Error> {
     let handle = self.next;
     self.next = self.next.saturating_add(1);
-    self.page_map.insert(handle, raw.to_vec());
+    self.page_map.insert(handle, raw);
     Ok(SpillHandle(handle))
   }
 
@@ -2976,7 +2976,7 @@ impl TransitionSpill for MemorySpill {
       .ok_or_else(|| Tier2Error::message("unknown transition spill segment"))
   }
 
-  async fn release(&mut self, handle: SpillHandle) -> Result<(), Self::Error> {
+  async fn discard(&mut self, handle: SpillHandle) -> Result<(), Self::Error> {
     self.page_map.remove(&handle.0);
     Ok(())
   }
@@ -3071,35 +3071,26 @@ impl TriggerHost for TriggerHostImpl<'_> {
     Ok(matches!(val, OwnedDatum::Bool(true)))
   }
 
-  async fn invoke_row(
+  async fn invoke_row<S: TransitionSpill>(
     &mut self,
+    _meta: &TableMeta,
     trigger: &TriggerMeta,
     _event: Event,
-    old: Option<&RowImage>,
-    new: Option<&RowImage>,
+    row: RowView<'_>,
+    transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<Option<RowImage>, Self::Error> {
-    self.invoke_row_inner(trigger, old, new)
-  }
-
-  async fn invoke_row_with_transition<S: TransitionSpill>(
-    &mut self,
-    trigger: &TriggerMeta,
-    _event: Event,
-    old: Option<&RowImage>,
-    new: Option<&RowImage>,
-    transition: &mut TransitionTable<'_, S>,
-  ) -> Result<Option<RowImage>, Self::Error> {
-    let mounted = mount_transition_li(self.host, self.meta, Some(transition)).await?;
-    let res = self.invoke_row_inner(trigger, old, new);
+    let mounted = mount_transition_li(self.host, self.meta, transition).await?;
+    let res = self.invoke_row_inner(trigger, row.old, row.new);
     unmount_transition_li(self.host, &mounted);
     res
   }
 
   async fn invoke_statement<S: TransitionSpill>(
     &mut self,
+    _meta: &TableMeta,
     trigger: &TriggerMeta,
     _event: Event,
-    transition: Option<&mut TransitionTable<'_, S>>,
+    transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<(), Self::Error> {
     let func_name = trigger.function.as_str().to_ascii_lowercase();
     let func = {
@@ -3213,7 +3204,7 @@ fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(),
 async fn mount_transition_li<S: TransitionSpill>(
   host: &mut PlSessionHost,
   meta: &TableMeta,
-  transition: Option<&mut TransitionTable<'_, S>>,
+  transition: Option<&TransitionTable<'_, S>>,
 ) -> Result<Vec<String>, Tier2Error> {
   let mut mounted = Vec::new();
   let Some(tbl) = transition else {

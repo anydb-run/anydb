@@ -22,11 +22,31 @@ pub enum CaseFold {
 
 /// Default `NULL` ordering under `ORDER BY ... ASC` / `DESC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NullsOrder {
+pub enum DefaultNullOrder {
   /// Nulls sort before non-null values.
   First,
   /// Nulls sort after non-null values.
   Last,
+}
+
+/// How a string literal escapes an embedded quote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiteralEscape {
+  /// SQL standard quote doubling only (`'it''s'`).
+  Doubled,
+  /// Backslash escape without a prefix (`'it\'s'`, MariaDB default `sql_mode`).
+  Backslash,
+  /// Backslash escape with an `E` prefix when a backslash appears (`E'it\\s'`).
+  BackslashPrefixed,
+}
+
+/// Relative firing order of triggers on the same relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerOrder {
+  /// Fire in creation order (MariaDB / Oracle).
+  Creation,
+  /// Fire in trigger-name order (PostgreSQL 19).
+  Name,
 }
 
 /// Logical namespace depth below `TenantId`.
@@ -95,6 +115,12 @@ pub enum PushdownFeature {
   CaseInsensitiveLike,
   /// Unsigned integer widths (`TINYINT..BIGINT UNSIGNED`).
   UnsignedInt,
+  /// Floating-point `NaN` ordering relative to finite values.
+  FloatOrderNaN,
+  /// Non-binary collations (`COLLATE`, accent- and case-insensitive compare).
+  NonBinaryCollation,
+  /// Integer `/` semantics (`IntDivideInt` vs exact decimal division).
+  IntDiv,
 }
 
 /// Native SQL dialect diagnostic mapped from [`anydb_base::Error`].

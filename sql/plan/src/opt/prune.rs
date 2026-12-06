@@ -308,15 +308,13 @@ fn rewrite_pruned(
         };
         scan.col_li = col_start..col_end;
         scan.sys_col_li = kept_sys;
-        scan.key_slot = if (scan.key_slot as usize) < user_len {
-          old_to_new
-            .get(scan.key_slot as usize)
-            .copied()
-            .flatten()
-            .unwrap_or(u32::MAX)
-        } else {
-          u32::MAX
-        };
+        scan.key_slot = scan.key_slot.and_then(|slot| {
+          if (slot as usize) < user_len {
+            old_to_new.get(slot as usize).copied().flatten()
+          } else {
+            None
+          }
+        });
         if let Some(filter) = scan.filter {
           let Some(remapped) = remap_expr(plan, filter, &old_to_new) else {
             return false;

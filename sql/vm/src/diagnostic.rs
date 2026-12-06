@@ -35,6 +35,10 @@ impl SqlState {
   pub const DUPLICATE_COLUMN: Self = Self(*b"42701");
   /// `invalid_object_definition`.
   pub const INVALID_OBJECT_DEFINITION: Self = Self(*b"42P17");
+  /// `feature_not_supported`.
+  pub const FEATURE_NOT_SUPPORTED: Self = Self(*b"0A000");
+  /// `undefined_object`.
+  pub const UNDEFINED_OBJECT: Self = Self(*b"42704");
 
   /// Builds a state from a five-character ASCII code, falling back to `XX000`.
   pub fn new(code: &str) -> Self {
@@ -80,13 +84,29 @@ impl SqlClass {
   }
 }
 
-/// SQLSTATE plus message carried by a raised or host-originated condition.
+/// SQLSTATE plus the PostgreSQL-compatible diagnostic payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
   /// Five-character SQLSTATE code.
   pub sqlstate: SqlState,
   /// Engine-neutral message text.
   pub message: LocalHipStr<'static>,
+  /// Secondary detail line.
+  pub detail: Option<LocalHipStr<'static>>,
+  /// Suggested action.
+  pub hint: Option<LocalHipStr<'static>>,
+  /// Schema of the object named by the condition.
+  pub schema_name: Option<LocalHipStr<'static>>,
+  /// Table of the object named by the condition.
+  pub table_name: Option<LocalHipStr<'static>>,
+  /// Column named by the condition.
+  pub column_name: Option<LocalHipStr<'static>>,
+  /// Constraint named by the condition.
+  pub constraint_name: Option<LocalHipStr<'static>>,
+  /// Data type named by the condition.
+  pub datatype_name: Option<LocalHipStr<'static>>,
+  /// Call stack context captured when the condition was raised.
+  pub context: Option<LocalHipStr<'static>>,
 }
 
 impl Diagnostic {
@@ -95,7 +115,71 @@ impl Diagnostic {
     Self {
       sqlstate: SqlState::new(sqlstate),
       message: message.into(),
+      detail: None,
+      hint: None,
+      schema_name: None,
+      table_name: None,
+      column_name: None,
+      constraint_name: None,
+      datatype_name: None,
+      context: None,
     }
+  }
+
+  /// Attaches a detail line.
+  #[must_use]
+  pub fn with_detail(mut self, detail: impl Into<LocalHipStr<'static>>) -> Self {
+    self.detail = Some(detail.into());
+    self
+  }
+
+  /// Attaches a hint.
+  #[must_use]
+  pub fn with_hint(mut self, hint: impl Into<LocalHipStr<'static>>) -> Self {
+    self.hint = Some(hint.into());
+    self
+  }
+
+  /// Attaches a schema name.
+  #[must_use]
+  pub fn with_schema_name(mut self, schema_name: impl Into<LocalHipStr<'static>>) -> Self {
+    self.schema_name = Some(schema_name.into());
+    self
+  }
+
+  /// Attaches a table name.
+  #[must_use]
+  pub fn with_table_name(mut self, table_name: impl Into<LocalHipStr<'static>>) -> Self {
+    self.table_name = Some(table_name.into());
+    self
+  }
+
+  /// Attaches a column name.
+  #[must_use]
+  pub fn with_column_name(mut self, column_name: impl Into<LocalHipStr<'static>>) -> Self {
+    self.column_name = Some(column_name.into());
+    self
+  }
+
+  /// Attaches a constraint name.
+  #[must_use]
+  pub fn with_constraint_name(mut self, constraint_name: impl Into<LocalHipStr<'static>>) -> Self {
+    self.constraint_name = Some(constraint_name.into());
+    self
+  }
+
+  /// Attaches a data type name.
+  #[must_use]
+  pub fn with_datatype_name(mut self, datatype_name: impl Into<LocalHipStr<'static>>) -> Self {
+    self.datatype_name = Some(datatype_name.into());
+    self
+  }
+
+  /// Attaches the call context.
+  #[must_use]
+  pub fn with_context(mut self, context: impl Into<LocalHipStr<'static>>) -> Self {
+    self.context = Some(context.into());
+    self
   }
 }
 

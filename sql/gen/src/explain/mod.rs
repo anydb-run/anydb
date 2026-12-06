@@ -8,8 +8,11 @@ mod option;
 mod stat;
 mod text;
 
+use core::marker::PhantomData;
+
 use anydb_base::LockStrength;
 use anydb_plan::{ConflictAction, PlanId, PlanNode, PlanRef};
+use anydb_sql_dialect::SqlDialect;
 use cost::CostTable;
 pub use dag::{
   CopCache, KeyRangeDetail, LockResolver, Paging, ReplicaRead, ReplicaReadMode, RpcStat,
@@ -31,14 +34,15 @@ pub(crate) struct View<'a, 'p, N: ExplainName, S: ExplainStat> {
   pub dag: Option<&'a TiKvDag>,
 }
 
-/// Renders an `EXPLAIN` result.
-pub fn explain(
+/// Renders an `EXPLAIN` result under dialect `D`.
+pub fn explain<D: SqlDialect>(
   plan: &PlanRef,
   option: &ExplainOption,
   name_src: &impl ExplainName,
   stat_src: &impl ExplainStat,
   dag: Option<&TiKvDag>,
 ) -> Result<String> {
+  let _ = PhantomData::<D>;
   option.validate()?;
   let root = resolve_root(plan);
   let cost = option.cost.then(|| CostTable::compute(plan, root));

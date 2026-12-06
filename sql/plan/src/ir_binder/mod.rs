@@ -8,10 +8,10 @@
 
 use core::{marker::PhantomData, ops::Range};
 
-use anydb_base::{ColId, DatabaseId, EngineKind, SchemaId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, DatabaseId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ReplicaIdentity};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode, FuncId, UnaryOp as PlanUnaryOp};
-use anydb_sql_dialect::{NamespaceModel, PgDialect, SqlDialect};
+use anydb_sql_dialect::{NamespaceModel, SqlDialect};
 use anydb_sql_ir::{
   BinaryOp, DeleteStmt, FromItem, InsertSource, InsertStmt, IrExpr, IrStmt, JoinCondition,
   JoinKind, ObjectName, ParamRef, QueryStmt, SelectItem, SetExpr, UnaryOp, UpdateStmt,
@@ -19,10 +19,7 @@ use anydb_sql_ir::{
 
 use crate::{
   BindContext, CatalogView, Error, Result, RoleContext,
-  catalog::{
-    INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, NoSysCatalog, PG_CATALOG_SCHEMA,
-    PG_CATALOG_SCHEMA_ID, SysCatalogProvider, TableSnapshot,
-  },
+  catalog::{NoSysCatalog, SysCatalogProvider, TableSnapshot},
   context::resolve_null_order,
   ir::{
     Assignment, BoundValue, DeleteNode, ExprTy, FkScan, InsertNode, JoinNode, OutputCol, ParamInfo,
@@ -152,12 +149,7 @@ struct SelectOut {
 }
 
 /// Shared IR binder parameterized over the dialect policy and system catalog.
-pub struct IrBinder<
-  'c,
-  C: CatalogView,
-  D: SqlDialect = PgDialect,
-  S: SysCatalogProvider = NoSysCatalog,
-> {
+pub struct IrBinder<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider = NoSysCatalog> {
   catalog: &'c C,
   ctx: BindContext<D>,
   role: RoleContext,
@@ -799,7 +791,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       schema_sig: table.meta.table_version,
       scope_id: table.meta.scope_id,
     });
-    self.plan.push_node(PlanNode::Scan(ScanNode {
+    self.plan.push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
       scope_id: table.meta.scope_id,
@@ -808,7 +800,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       sys_col_li: system_col_li::<D>(table),
       filter: None,
       tier_policy: table.meta.tier_policy,
-    }))
+    })))
   }
 
   // --- target list --------------------------------------------------------
@@ -919,12 +911,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
   fn resolve_relation_source(&self, name: &ObjectName) -> Result<BoundRelation> {
     let part_li: Vec<String> = name.part_li.iter().map(fold::<D>).collect();
     let (db_id, schema_id, relation_name) = self.resolve_relation(&part_li)?;
-    if schema_id == PG_CATALOG_SCHEMA_ID || schema_id == INFORMATION_SCHEMA_ID {
-      let schema_name = if schema_id == PG_CATALOG_SCHEMA_ID {
-        PG_CATALOG_SCHEMA
-      } else {
-        INFORMATION_SCHEMA
-      };
+    if let Some(schema_name) = S::system_schema_name_of_id(schema_id) {
       let table =
         S::relation(schema_name, &relation_name).ok_or_else(|| Error::UndefinedTable {
           name: relation_name.clone(),
@@ -1025,7 +1012,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         filter: None,
       })),
       RelationKind::SysView => self.plan.push_node(PlanNode::SysViewScan(SysViewScanNode {
-        view_oid: relation.table.meta.pg_oid,
+        view_id: relation.table.meta.pg_oid,
         scope: self.role.scope,
         db_filter: Some(self.ctx.db_id),
         bucket_time_range: None,
@@ -1071,9 +1058,9 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let db_id = self.ctx.db_id;
     let one = |name: &str| -> Result<(SchemaId, String)> {
       if D::NAMESPACE_MODEL == NamespaceModel::ThreeLevel
-        && S::relation(PG_CATALOG_SCHEMA, name).is_some()
+        && S::implicit_system_schema().is_some_and(|schema| S::is_system_relation(schema, name))
       {
-        return Ok((PG_CATALOG_SCHEMA_ID, String::from(name)));
+        return Ok((S::system_schema_id(), String::from(name)));
       }
       let candidate_li: Vec<String> = match D::NAMESPACE_MODEL {
         NamespaceModel::ThreeLevel => self
@@ -1098,13 +1085,8 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         ],
       };
       for schema_name in candidate_li {
-        if S::is_system_schema(&schema_name) {
-          if S::relation(&schema_name, name).is_some() {
-            let schema_id = if schema_name.eq_ignore_ascii_case(PG_CATALOG_SCHEMA) {
-              PG_CATALOG_SCHEMA_ID
-            } else {
-              INFORMATION_SCHEMA_ID
-            };
+        if let Some(schema_id) = S::system_schema_of(&schema_name) {
+          if S::is_system_relation(&schema_name, name) {
             return Ok((schema_id, String::from(name)));
           }
           continue;
@@ -1192,19 +1174,15 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
 
   /// Resolves a qualified system relation to its synthesized schema id.
   fn system_schema_id(&self, schema: &str, name: &str) -> Result<Option<SchemaId>> {
-    if !S::is_system_schema(schema) {
+    let Some(schema_id) = S::system_schema_of(schema) else {
       return Ok(None);
-    }
-    if S::relation(schema, name).is_none() {
+    };
+    if !S::is_system_relation(schema, name) {
       return Err(Error::UndefinedTable {
         name: String::from(name),
       });
     }
-    Ok(Some(if schema.eq_ignore_ascii_case(PG_CATALOG_SCHEMA) {
-      PG_CATALOG_SCHEMA_ID
-    } else {
-      INFORMATION_SCHEMA_ID
-    }))
+    Ok(Some(schema_id))
   }
 
   fn schema_id(&self, db_id: DatabaseId, name: &str) -> Result<SchemaId> {
@@ -1255,22 +1233,26 @@ const fn numeric_rank(ty: SqlType) -> u8 {
 
 /// Implicit system columns exposed by a base-table scan in `D`.
 fn system_col_li<D: SqlDialect>(table: &TableSnapshot) -> Vec<SystemColumn> {
-  if D::KIND != EngineKind::Pg {
-    return Vec::new();
-  }
-  [SystemColumn::TableOid, SystemColumn::Xmin]
-    .into_iter()
-    .filter(|sys| {
-      let name = fold_name::<D>(sys.name());
-      !table
+  D::IMPLICIT_SYS_COL_LI
+    .iter()
+    .filter_map(|name| {
+      let sys = match *name {
+        "tableoid" => SystemColumn::TableOid,
+        "xmin" => SystemColumn::Xmin,
+        "ctid" => SystemColumn::Ctid,
+        _ => return None,
+      };
+      let folded = fold_name::<D>(sys.name());
+      (!table
         .active_col_li()
-        .any(|col| fold_name::<D>(col.name.as_str()) == name)
+        .any(|col| fold_name::<D>(col.name.as_str()) == folded))
+      .then_some(sys)
     })
     .collect()
 }
 
-/// Row slot of the leading primary-key column, or zero without a primary key.
-fn primary_key_slot(table: &TableSnapshot) -> u32 {
+/// Row slot of the leading primary-key column, or `None` without a primary key.
+fn primary_key_slot(table: &TableSnapshot) -> Option<u32> {
   for constraint in &table.meta.constraint_li {
     if constraint.kind != ConstraintKind::PrimaryKey {
       continue;
@@ -1279,10 +1261,10 @@ fn primary_key_slot(table: &TableSnapshot) -> u32 {
       continue;
     };
     if let Some(slot) = table.active_col_li().position(|col| col.col_id == *first) {
-      return u32::try_from(slot).unwrap_or(u32::MAX);
+      return u32::try_from(slot).ok();
     }
   }
-  0
+  None
 }
 
 /// Folds one identifier with the dialect rules.

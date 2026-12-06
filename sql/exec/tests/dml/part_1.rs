@@ -155,6 +155,8 @@ fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
       col_ty: vec![SqlType::Int8, SqlType::Text],
       table_col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       handle_col: ColId::new(1),
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
     };
     let data = b"1\talpha\n2\tbeta\n".to_vec();
     let mut exec = CopyFromExec::new(store, Rc::clone(&txn), cfg.clone(), CopyFormat::Text, data);
@@ -263,6 +265,8 @@ fn update_streams_returning_with_old_and_new() -> TestResult {
     let cfg = UpdateCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       handle_col: ColId::new(1),
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
       out_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8, SqlType::Text],
     };
     let exec = UpdateExec::new(store, Rc::clone(&txn), input, cfg)?
@@ -317,6 +321,8 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
     let cfg = || UpdateCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       handle_col: ColId::new(1),
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
       out_ty: Vec::new(),
     };
 
@@ -337,7 +343,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
       .with_assignment_li(vec![(2, ScalarExpr::Const(int(1)))]),
     );
     let error = exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
       .expect_err("duplicate target");
     assert_eq!(error.sqlstate(), "21000");
@@ -356,7 +362,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
       .with_assignment_li(vec![(0, ScalarExpr::Const(int(2)))]),
     );
     let error = exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
       .expect_err("existing handle");
     assert_eq!(error.sqlstate(), "23505");
@@ -381,6 +387,8 @@ fn update_partial_projection_keeps_unprojected_column() -> TestResult {
     let cfg = UpdateCfg {
       projection: vec![ColId::new(1), ColId::new(2)],
       handle_col: ColId::new(1),
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
       out_ty: Vec::new(),
     };
     let mut exec = PhysExec::Update(
@@ -393,7 +401,7 @@ fn update_partial_projection_keeps_unprojected_column() -> TestResult {
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("updated")))]),
     );
     exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut txn = txn.lock().await;
@@ -428,6 +436,8 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
     let cfg = DeleteCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       handle_col: ColId::new(1),
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
       out_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8, SqlType::Text],
     };
     let exec = DeleteExec::new(store, Rc::clone(&txn), input, cfg).with_returning(ReturningSpec {
@@ -473,11 +483,13 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
     let cfg = DeleteCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       handle_col: ColId::new(1),
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
       out_ty: Vec::new(),
     };
     let mut exec = PhysExec::Delete(DeleteExec::new(store, txn, input, cfg));
     let error = exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
       .expect_err("read-only tier");
     assert_eq!(error.sqlstate(), "25006");
@@ -489,7 +501,9 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
 fn merge_cfg() -> MergeCfg {
   MergeCfg {
     target_projection: vec![ColId::new(1), ColId::new(2)],
+    pk_col_li: vec![ColId::new(1)],
     target_handle_col: ColId::new(1),
+    where_pred: None,
     out_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8, SqlType::Text],
   }
 }
@@ -592,7 +606,7 @@ fn merge_updates_inserts_and_reports_cardinality() -> TestResult {
         .with_when_li(merge_when_update_insert()),
     ));
     let error = exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
       .expect_err("cardinality violation");
     assert_eq!(error.sqlstate(), "21000");

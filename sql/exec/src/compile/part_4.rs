@@ -1,4 +1,4 @@
-impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
+impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
   fn frame_bound(&self, bound: FrameBoundKind) -> Result<FrameBound> {
     Ok(match bound {
       FrameBoundKind::UnboundedPreceding => FrameBound::UnboundedPreceding,
@@ -233,15 +233,23 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
           let param_li = self.param_li.clone();
           let sys_host = self.sys_host.clone();
           let cte_state = self.cte_state.clone();
+          let spill = SpillCfg {
+            dir: self.spill_dir.clone(),
+            work_mem: self.spill_work_mem,
+            dag_stat: self.dag_stat.clone(),
+          };
           let sub_plan_id = reference.plan;
           let factory: SubqueryFactory = Box::new(move || {
-            let mut compiler = Compiler::<D, P>::with_outer(
+            let mut compiler = Compiler::<D, P, L>::with_outer(
               Rc::clone(&plan),
               Rc::clone(&leaf),
               Rc::clone(&builder_outer),
-              param_li.clone(),
-              sys_host.clone(),
-              cte_state.clone(),
+              SharedCfg {
+                param_li: param_li.clone(),
+                sys_host: sys_host.clone(),
+                cte_state: cte_state.clone(),
+                spill: spill.clone(),
+              },
             );
             let child = compiler.build(sub_plan_id)?;
             compiler.wrap_subquery(sub_plan_id, child).map(Box::new)

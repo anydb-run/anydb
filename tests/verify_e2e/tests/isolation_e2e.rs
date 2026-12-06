@@ -22,9 +22,11 @@ use anydb_kv::{
 };
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
-  BILLING_CURRENT_OID, BILLING_USAGE_HOURLY_OID, BindContext, Error as PlanError, PlanId, PlanIr,
-  PlanNode, RoleContext, SchemaSnapshot, SysViewScanNode, is_billing_view_oid,
+  BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
+  SysViewScanNode,
 };
+use anydb_sql_dialect::PgDialect;
+use anydb_sysview::{BILLING_CURRENT_OID, BILLING_USAGE_HOURLY_OID, is_billing_view};
 use anydb_verify_e2e::{TestResult, row_key};
 use hio::{MockRuntime, sync::AbortSource};
 
@@ -353,7 +355,8 @@ fn auth_error(err: BaseError) -> Box<dyn error::Error> {
 }
 
 fn bind(schema: &SchemaSnapshot, role: RoleContext, sql: &str) -> Result<PlanIr, PlanError> {
-  let context = BindContext::new(TenantId::new(1), DatabaseId::new(1), "offline", "alice");
+  let context =
+    BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "offline", "alice");
   bind_sql(schema, context, role, sql)
 }
 
@@ -361,8 +364,8 @@ fn bind(schema: &SchemaSnapshot, role: RoleContext, sql: &str) -> Result<PlanIr,
 fn billing_view_is_write_protected_and_projects_per_scope() -> TestResult {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE plain (id int8, name text);")?;
   let superuser = RoleContext::superuser(RoleId::new(1));
-  assert!(is_billing_view_oid(BILLING_CURRENT_OID));
-  assert!(is_billing_view_oid(BILLING_USAGE_HOURLY_OID));
+  assert!(is_billing_view(BILLING_CURRENT_OID));
+  assert!(is_billing_view(BILLING_USAGE_HOURLY_OID));
   for sql in [
     "INSERT INTO pg_billing_current (tenant_id) VALUES (1)",
     "UPDATE pg_billing_current SET cpu_ms = 1",

@@ -4,10 +4,11 @@ use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, OFFLINE_DB_NAME, PlanIr, RoleContext, SchemaSnapshot};
+use anydb_sql_dialect::PgDialect;
 
 fn bind(sql: &str) -> Result<PlanIr, Error> {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE public.t (id int8, note text);")?;
-  let ctx = BindContext::new(
+  let ctx = BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     OFFLINE_DB_NAME,

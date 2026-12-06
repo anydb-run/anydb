@@ -6,7 +6,11 @@ use anydb_gen::{
   CopCache, ExplainOption, LockResolver, NamedExplain, NodeStat, Paging, RelationName, ReplicaRead,
   ReplicaReadMode, RpcStat, RuntimeExplain, ScanDetail, TiKvDag, TiKvOperator, explain,
 };
-use anydb_plan::{ConflictAction, PlanId, PlanIr, PlanNode, ScanNode};
+use anydb_plan::{
+  ConflictAction, PlanId, PlanIr, PlanNode, ScanNode,
+  opt::{SplitterCtx, TiKvPushdownSplitter},
+};
+use anydb_sql_dialect::PgDialect;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 fn options(pair_li: &[(&str, &str)]) -> ExplainOption {
@@ -20,16 +24,16 @@ fn options(pair_li: &[(&str, &str)]) -> ExplainOption {
 fn sample_plan() -> PlanIr {
   let mut plan = PlanIr::new();
   let scan = plan
-    .push_node(PlanNode::Scan(ScanNode {
+    .push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: TableId::new(1),
       schema_sig: 1,
       scope_id: Some(ScopeId::new(7)),
       col_li: 0..0,
-      key_slot: 0,
+      key_slot: Some(0),
       sys_col_li: Vec::new(),
       filter: None,
       tier_policy: TierPolicy::HOT_ONLY,
-    }))
+    })))
     .expect("scan node");
   let filter = plan
     .push_node(PlanNode::Filter {
@@ -71,7 +75,7 @@ fn json_output_uses_pg_field_name_for_pgadmin() {
       ..NodeStat::default()
     },
   );
-  let text = explain(
+  let text = explain::<PgDialect>(
     &plan_ref,
     &options(&[
       ("analyze", "true"),
@@ -107,7 +111,7 @@ fn json_output_uses_pg_field_name_for_pgadmin() {
 #[test]
 fn explain_without_analyze_has_no_actual_field() {
   let plan = sample_plan();
-  let text = explain(
+  let text = explain::<PgDialect>(
     &plan.as_ref(),
     &options(&[("format", "json")]),
     &(),
@@ -123,7 +127,12 @@ fn explain_without_analyze_has_no_actual_field() {
 fn tikv_dag_is_attached_and_rendered() {
   let plan = sample_plan();
   let plan_ref = plan.as_ref();
-  let mut dag = TiKvDag::from_plan(&plan_ref);
+  let mut dag = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
+    .split(plan_ref.root)
+    .map_or_else(
+      |_| TiKvDag::default(),
+      |push| TiKvDag::from_pushdown(&push, None),
+    );
   dag
     .operator_li
     .push(TiKvOperator::new("TypeTopN").with_detail("partition_by", "tenant_id"));
@@ -161,7 +170,7 @@ fn tikv_dag_is_attached_and_rendered() {
     total_ms: 5,
     process_ms: 4,
   };
-  let text = explain(
+  let text = explain::<PgDialect>(
     &plan_ref,
     &options(&[("analyze", "true"), ("tikv", "true"), ("format", "json")]),
     &(),
@@ -217,7 +226,7 @@ fn insert_conflict_select_is_annotated() {
     })))
     .expect("insert node");
   let plan = plan.with_root(node);
-  let text = explain(
+  let text = explain::<PgDialect>(
     &plan.as_ref(),
     &options(&[("analyze", "true"), ("format", "json")]),
     &(),
@@ -249,7 +258,7 @@ fn invalid_option_combination_reports_22023() {
 fn xml_and_yaml_format_report_0a000() {
   let plan = sample_plan();
   for format in ["xml", "yaml"] {
-    let err = explain(
+    let err = explain::<PgDialect>(
       &plan.as_ref(),
       &options(&[("format", format)]),
       &(),
@@ -266,14 +275,14 @@ fn analyze_defaults_to_summary_and_emits_planning_time() {
   let option = options(&[("analyze", "true"), ("format", "json")]);
   assert!(option.summary);
   let plan = sample_plan();
-  let text = explain(&plan.as_ref(), &option, &(), &(), None).expect("json");
+  let text = explain::<PgDialect>(&plan.as_ref(), &option, &(), &(), None).expect("json");
   assert!(text.contains("Planning Time"));
 }
 
 #[test]
 fn summary_off_suppresses_planning_and_execution_time() {
   let plan = sample_plan();
-  let text = explain(
+  let text = explain::<PgDialect>(
     &plan.as_ref(),
     &options(&[
       ("analyze", "true"),
@@ -326,19 +335,23 @@ fn tikv_dag_is_bottom_up_and_range_is_real() {
     )
     .expect("expr");
   let scan = plan
-    .push_node(PlanNode::Scan(ScanNode {
+    .push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: TableId::new(1),
       schema_sig: 1,
       scope_id: Some(ScopeId::new(7)),
       col_li: 0..0,
-      key_slot: 0,
+      key_slot: Some(0),
       sys_col_li: Vec::new(),
       filter: Some(pred),
       tier_policy: TierPolicy::HOT_ONLY,
-    }))
+    })))
     .expect("scan");
   let plan = plan.with_root(scan);
-  let dag = TiKvDag::from_plan(&plan.as_ref());
+  let plan_ref = plan.as_ref();
+  let push = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
+    .split(plan.root())
+    .expect("split");
+  let dag = TiKvDag::from_pushdown(&push, None);
   let op_li: Vec<&str> = dag.operator_li.iter().map(|op| op.op.as_str()).collect();
   assert_eq!(op_li, ["TableScan", "Selection"]);
   let range = dag.range_li.first().expect("range");
@@ -351,23 +364,23 @@ fn tikv_dag_is_bottom_up_and_range_is_real() {
 fn index_scan_label_and_relation_are_emitted() {
   let mut plan = PlanIr::new();
   let node = plan
-    .push_node(PlanNode::IndexScan(anydb_plan::IndexScanNode {
+    .push_node(PlanNode::IndexScan(Box::new(anydb_plan::IndexScanNode {
       table_id: TableId::new(2),
       index_id: IndexId::new(3),
       schema_sig: 1,
       scope_id: None,
       col_li: 0..0,
-      key_slot: 0,
+      key_slot: Some(0),
       index_only: true,
       filter: None,
       tier_policy: TierPolicy::HOT_ONLY,
-    }))
+    })))
     .expect("node");
   let plan = plan.with_root(node);
   let names = NamedExplain::default()
     .with_relation(TableId::new(2), RelationName::new("public", "orders"))
     .with_index(IndexId::new(3), "orders_pkey");
-  let text = explain(
+  let text = explain::<PgDialect>(
     &plan.as_ref(),
     &options(&[("format", "json")]),
     &names,

@@ -6,14 +6,15 @@
 //! and [`PgSysCatalog`] injects it through the `anydb_plan` SPI. Keeping the
 //! definitions here leaves `sql/plan` free of PostgreSQL catalog tables.
 
-use anydb_base::{ColId, RoleId, TableId, TierPolicy};
+use anydb_base::{ColId, RoleId, SchemaId, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_plan::{
-  OFFLINE_DB_ID, OFFLINE_TENANT_ID, SysCatalogProvider, TableSnapshot,
-  catalog::{INFORMATION_SCHEMA_ID, PG_CATALOG_SCHEMA_ID},
-};
+use anydb_plan::{OFFLINE_DB_ID, OFFLINE_TENANT_ID, SysCatalogProvider, TableSnapshot};
+use anydb_sql_dialect::SysViewProviderSpi;
 
-use crate::{INFORMATION_SCHEMA, PG_CATALOG, relation_in};
+use crate::{
+  INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, is_billing_view,
+  is_readonly_system_id, is_system_schema, is_tenant_scope_view, relation_in, system_schema_of,
+};
 
 /// Base logical table identifier assigned to a synthesized relation.
 const VIRTUAL_TABLE_BASE: u64 = 9_000_000;
@@ -83,11 +84,65 @@ pub fn virtual_relation(schema: &str, name: &str) -> Option<TableSnapshot> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PgSysCatalog;
 
-impl SysCatalogProvider for PgSysCatalog {
+impl SysViewProviderSpi for PgSysCatalog {
   fn is_system_schema(schema: &str) -> bool {
-    schema.eq_ignore_ascii_case(PG_CATALOG) || schema.eq_ignore_ascii_case(INFORMATION_SCHEMA)
+    is_system_schema(schema)
   }
 
+  fn implicit_system_schema() -> Option<&'static str> {
+    Some(PG_CATALOG)
+  }
+
+  fn system_schema_id() -> SchemaId {
+    PG_CATALOG_SCHEMA_ID
+  }
+
+  fn system_schema_name() -> &'static str {
+    PG_CATALOG
+  }
+
+  fn system_schema_of(schema: &str) -> Option<SchemaId> {
+    system_schema_of(schema)
+  }
+
+  fn system_schema_name_of(schema: &str) -> Option<&'static str> {
+    if schema.eq_ignore_ascii_case(PG_CATALOG) {
+      Some(PG_CATALOG)
+    } else if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
+      Some(INFORMATION_SCHEMA)
+    } else {
+      None
+    }
+  }
+
+  fn system_schema_name_of_id(schema_id: SchemaId) -> Option<&'static str> {
+    if schema_id == PG_CATALOG_SCHEMA_ID {
+      Some(PG_CATALOG)
+    } else if schema_id == INFORMATION_SCHEMA_ID {
+      Some(INFORMATION_SCHEMA)
+    } else {
+      None
+    }
+  }
+
+  fn is_system_relation(schema: &str, name: &str) -> bool {
+    relation_in(schema, name).is_some()
+  }
+
+  fn is_billing_view(view_id: u32) -> bool {
+    is_billing_view(view_id)
+  }
+
+  fn is_tenant_scope_view(view_id: u32) -> bool {
+    is_tenant_scope_view(view_id)
+  }
+
+  fn is_readonly_system_id(id: u32) -> bool {
+    is_readonly_system_id(id) || is_billing_view(id)
+  }
+}
+
+impl SysCatalogProvider for PgSysCatalog {
   fn relation(schema: &str, name: &str) -> Option<TableSnapshot> {
     virtual_relation(schema, name)
   }

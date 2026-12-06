@@ -1,4 +1,4 @@
-//! Rendered type-name resolution.
+//! Rendered PostgreSQL type-name resolution.
 
 use anydb_base::SqlType;
 
@@ -11,6 +11,7 @@ fn resolve_type(text: &str) -> Option<SqlType> {
   resolve_type_and_elem(text).map(|(ty, elem)| elem.map_or(ty, SqlType::array_of))
 }
 
+/// Resolves a rendered type name to its scalar type and optional array element.
 pub fn resolve_type_and_elem(text: &str) -> Option<(SqlType, Option<SqlType>)> {
   let trimmed = text.trim().trim_matches('"').to_ascii_lowercase();
   let stripped = trimmed

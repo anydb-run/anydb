@@ -12,8 +12,8 @@ pub use mariadb::MariaDbDialect;
 pub use oracle::OracleDialect;
 pub use pg::PgDialect;
 pub use policy::{
-  CaseFold, DialectDiag, DivByZeroMode, DmlCoercion, NamespaceModel, NullsOrder, OverflowMode,
-  PushdownFeature, QuoteStyle, TxnDdlMode,
+  CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
+  NamespaceModel, OverflowMode, PushdownFeature, QuoteStyle, TriggerOrder, TxnDdlMode,
 };
-pub use sysview::SysViewProviderSpi;
+pub use sysview::{NoSysView, SysViewProviderSpi};
 pub use trait_def::SqlDialect;

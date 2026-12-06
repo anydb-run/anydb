@@ -8,9 +8,10 @@ use anydb_plan::{
   BindContext, Error, OFFLINE_DB_NAME, PlanIr, PlanNode, RoleContext, SchemaSnapshot, SystemColumn,
   opt::prune_columns,
 };
+use anydb_sql_dialect::PgDialect;
 
-fn ctx() -> BindContext {
-  BindContext::new(
+fn ctx() -> BindContext<PgDialect> {
+  BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     OFFLINE_DB_NAME,

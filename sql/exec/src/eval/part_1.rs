@@ -9,17 +9,20 @@ pub trait SysViewHostSpi: SysViewProviderSpi {
   /// Evaluates one system builtin with already evaluated arguments.
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> Result<OwnedDatum>;
 
-  /// Resolves one `regclass` spelling against the visible catalog.
-  fn regclass_oid(&self, text: &str) -> Result<u32>;
+  /// Resolves one relation spelling such as `regclass` against the visible catalog.
+  fn resolve_relation_id(&self, text: &str) -> Result<u32>;
 
   /// Reads one session or server setting.
   fn setting(&self, name: &str) -> Option<String>;
 
   /// Materializes one virtual relation.
+  fn scan_row_li(&self, view_id: u32) -> Result<Vec<DataRow>>;
+
+  /// Renders the SQL type name of `value` in this dialect.
   ///
-  /// `attrelid` carries the `pg_attribute.attrelid = $1` point predicate the
-  /// planner pushed into the scan, if any.
-  fn scan_row_li(&self, oid: u32, attrelid: Option<u32>) -> Result<Vec<DataRow>>;
+  /// `fallback_ty` supplies the static plan type when the runtime value carries
+  /// no type of its own, such as SQL `NULL`.
+  fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> Result<OwnedDatum>;
 
   /// Waits until any contended advisory lock changes state.
   fn wait_advisory(&self) -> impl Future<Output = Result<()>> {
@@ -53,11 +56,35 @@ pub trait SysViewHostSpi: SysViewProviderSpi {
 pub struct NoSysViewProvider;
 
 impl SysViewProviderSpi for NoSysViewProvider {
-  fn is_billing_view(_oid: u32) -> bool {
+  fn is_system_schema(_schema: &str) -> bool {
     false
   }
 
+  fn implicit_system_schema() -> Option<&'static str> {
+    None
+  }
+
+  fn system_schema_id() -> SchemaId {
+    SchemaId::new(0)
+  }
+
+  fn system_schema_name() -> &'static str {
+    ""
+  }
+
   fn is_system_relation(_schema: &str, _name: &str) -> bool {
+    false
+  }
+
+  fn is_billing_view(_view_id: u32) -> bool {
+    false
+  }
+
+  fn is_tenant_scope_view(_view_id: u32) -> bool {
+    false
+  }
+
+  fn is_readonly_system_id(_id: u32) -> bool {
     false
   }
 }
@@ -69,7 +96,7 @@ impl SysViewHostSpi for NoSysViewProvider {
     ))
   }
 
-  fn regclass_oid(&self, text: &str) -> Result<u32> {
+  fn resolve_relation_id(&self, text: &str) -> Result<u32> {
     Err(Error::UnknownRelation(text.to_owned()))
   }
 
@@ -77,8 +104,14 @@ impl SysViewHostSpi for NoSysViewProvider {
     None
   }
 
-  fn scan_row_li(&self, oid: u32, _attrelid: Option<u32>) -> Result<Vec<DataRow>> {
-    Err(Error::UnknownRelation(oid.to_string()))
+  fn scan_row_li(&self, view_id: u32) -> Result<Vec<DataRow>> {
+    Err(Error::UnknownRelation(view_id.to_string()))
+  }
+
+  fn eval_typeof(&self, _value: &OwnedDatum, _fallback_ty: SqlType) -> Result<OwnedDatum> {
+    Err(Error::Invalid(
+      "session context is missing for type introspection",
+    ))
   }
 }
 
@@ -90,7 +123,7 @@ pub struct EvalEnv<'a, P: SysViewHostSpi = NoSysViewProvider> {
   /// Dialect expression policy.
   pub policy: EvalPolicy,
   /// Wall-clock timestamp fixed for the whole statement.
-  pub now_micros: Option<i64>,
+  pub now_micro: Option<i64>,
   /// Session collector for `pg_notify` and `pg_sleep`.
   pub effect: Option<&'a RefCell<EvalEffect>>,
 }
@@ -125,7 +158,7 @@ impl<'a, P: SysViewHostSpi> EvalEnv<'a, P> {
     Self {
       host: None,
       policy: EvalPolicy::PG,
-      now_micros: None,
+      now_micro: None,
       effect: None,
     }
   }
@@ -135,15 +168,15 @@ impl<'a, P: SysViewHostSpi> EvalEnv<'a, P> {
     Self {
       host: None,
       policy,
-      now_micros: None,
+      now_micro: None,
       effect: None,
     }
   }
 
   /// Attaches the statement timestamp.
   #[must_use]
-  pub const fn with_now(mut self, now_micros: i64) -> Self {
-    self.now_micros = Some(now_micros);
+  pub const fn with_now(mut self, now_micro: i64) -> Self {
+    self.now_micro = Some(now_micro);
     self
   }
 
@@ -241,9 +274,14 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
     self.provider.eval_builtin(name, arg_li)
   }
 
-  /// Resolves one `regclass` literal.
-  pub fn regclass_oid(&self, text: &str) -> Result<u32> {
-    self.provider.regclass_oid(text)
+  /// Resolves one relation spelling to its catalog identifier.
+  pub fn resolve_relation_id(&self, text: &str) -> Result<u32> {
+    self.provider.resolve_relation_id(text)
+  }
+
+  /// Renders the SQL type name of one runtime value.
+  pub fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> Result<OwnedDatum> {
+    self.provider.eval_typeof(value, fallback_ty)
   }
 
   /// Reads one session setting.
