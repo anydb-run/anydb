@@ -1,11 +1,8 @@
 //! Single-core shared `TiKvTransport`, `KeyspaceLayout` resolution and per-keyspace clients
 //! multiplexing over one HTTP/2 connection, and single-keyspace transaction guards.
 
-use core::alloc::Layout;
 use std::{
-  alloc::{GlobalAlloc, System},
   cell::Cell,
-  collections::VecDeque,
   future::Future,
   net::Ipv4Addr,
   rc::Rc,
@@ -15,13 +12,13 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  CommitKind, KeyspaceCodec, KvClient, KvError, MockCluster, PdClient, RegionMeta, TiKvClient,
-  TiKvTransport, TiKvTxn, TxnCfg, resolve_keyspace_layout,
+  CommitKind, GetReq, KeyspaceCodec, KvClient, KvError, MockCluster, PdClient, ReadMode,
+  RegionMeta, TiKvClient, TiKvTransport, TiKvTxn, TxnCfg, resolve_keyspace_layout,
 };
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState, LoadKeyspaceRequest, LoadKeyspaceResponse},
   kvrpcpb::{PrewriteResponse, StoreSafeTsRequest, StoreSafeTsResponse},
-  metapb::{Peer, RegionEpoch},
+  metapb::{Peer, RegionEpoch, Store},
   tikvpb::{
     BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req::Cmd as BatchCmd, batch_resp,
   },
@@ -44,53 +41,10 @@ use prost::Message;
 
 type TestResult<T = ()> = Result<T, KvError>;
 
-// Thread-local allocation counter so one test core observes only its own heap.
-thread_local! {
-  static ALLOC_CNT: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Allocation counter wrapper around the platform allocator.
-struct CountingAlloc;
-
-// SAFETY: every method forwards the exact layout and pointer it received to
-// `System`, and the counter is thread-local, so no operation can race.
-unsafe impl GlobalAlloc for CountingAlloc {
-  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-    note_alloc();
-    // SAFETY: the caller upholds the `GlobalAlloc::alloc` contract and the
-    // layout is forwarded unchanged.
-    unsafe { System.alloc(layout) }
-  }
-
-  unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-    note_alloc();
-    // SAFETY: same contract as `alloc`, zero-initialized by the system.
-    unsafe { System.alloc_zeroed(layout) }
-  }
-
-  unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-    // SAFETY: the pointer and layout come from a previous allocation.
-    unsafe { System.dealloc(ptr, layout) }
-  }
-
-  unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    note_alloc();
-    // SAFETY: the caller upholds the `GlobalAlloc::realloc` contract.
-    unsafe { System.realloc(ptr, layout, new_size) }
-  }
-}
-
-#[global_allocator]
-static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
-
-/// Records one allocation without touching the allocator itself.
-fn note_alloc() {
-  let _ = ALLOC_CNT.try_with(|cell| cell.set(cell.get().saturating_add(1)));
-}
-
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const FRAME_DATA: u8 = 0x0;
 const FRAME_HEADERS: u8 = 0x1;
+const FRAME_RESET: u8 = 0x3;
 const FRAME_SETTINGS: u8 = 0x4;
 const FRAME_PING: u8 = 0x6;
 const FRAME_WINDOW_UPDATE: u8 = 0x8;
@@ -167,7 +121,6 @@ struct H2Server<Rx, Tx> {
   rx: Rx,
   tx: Tx,
   buf_map: HashMap<u32, Vec<u8>>,
-  pending_li: VecDeque<Frame>,
 }
 
 impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
@@ -176,7 +129,6 @@ impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
       rx,
       tx,
       buf_map: HashMap::new(),
-      pending_li: VecDeque::new(),
     }
   }
 
@@ -196,9 +148,6 @@ impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
   }
 
   async fn read_frame(&mut self) -> IoResult<Frame> {
-    if let Some(frame) = self.pending_li.pop_front() {
-      return Ok(frame);
-    }
     let head = self.read_exact(HEAD_LEN).await?;
     let len = (usize::from(head[0]) << 16) | (usize::from(head[1]) << 8) | usize::from(head[2]);
     let payload = self.read_exact(len).await?;
@@ -279,6 +228,12 @@ impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
     self.write_raw(&frame).await
   }
 
+  /// Resets one response stream so the client sees it as terminated.
+  async fn send_reset(&mut self, id: u32) -> IoResult<()> {
+    let frame = Self::frame(FRAME_RESET, 0, id, &8_u32.to_be_bytes());
+    self.write_raw(&frame).await
+  }
+
   /// Reads the next complete gRPC message on any stream.
   async fn next_grpc_msg(&mut self) -> IoResult<(u32, Vec<u8>)> {
     loop {
@@ -341,7 +296,7 @@ fn open_channel(rt: &MockRuntime) -> Result<(GrpcChannel, MockIo), KvError> {
   let channel = GrpcChannel::from_split("mock", client_io.clone(), client_io, H2Cfg::default())?;
   Ok((channel, server_io))
 }
-fn region_covering_all_keyspaces() -> RegionMeta {
+fn region_covering_every_keyspace() -> RegionMeta {
   RegionMeta {
     id: 101,
     start_key: b"x".to_vec(),
@@ -689,7 +644,8 @@ fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
     let srv = hio::try_spawn_local(async move {
       let mut srv = H2Server::new(server_io.clone(), server_io);
       srv.handshake().await?;
-      let mut head_sent = false;
+      let mut head_id = None;
+      let mut batch_no = 0_u32;
       loop {
         let next = srv.next_grpc_msg();
         match hio::select(
@@ -700,9 +656,9 @@ fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
         {
           Either::Left(_) => break,
           Either::Right(Ok(Ok((stream_id, raw)))) => {
-            if !head_sent {
+            if head_id != Some(stream_id) {
               srv.send_head(stream_id, false).await?;
-              head_sent = true;
+              head_id = Some(stream_id);
             }
             let batch_req = BatchCommandsRequest::decode(raw.as_slice())
               .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
@@ -714,9 +670,11 @@ fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
               let resp = match cmd {
                 BatchCmd::Prewrite(prewrite) => {
                   srv_saw_one_pc.set(prewrite.try_one_pc);
+                  batch_no = batch_no.saturating_add(1);
+                  let commit_ts = 199 + u64::from(batch_no);
                   batch_resp::Cmd::Prewrite(PrewriteResponse {
-                    one_pc_commit_ts: 200,
-                    min_commit_ts: 200,
+                    one_pc_commit_ts: commit_ts,
+                    min_commit_ts: commit_ts,
                     ..Default::default()
                   })
                 }
@@ -731,6 +689,11 @@ fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
               health_feedback: None,
             };
             srv.send_msg(stream_id, &batch_resp).await?;
+            if batch_no == 1 {
+              // Kill the coalesced stream: the next commit must rebuild it
+              // instead of degrading to unary calls forever.
+              srv.send_reset(stream_id).await?;
+            }
           }
           Either::Right(_) => break,
         }
@@ -743,9 +706,9 @@ fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
     transport
       .cache()
       .borrow_mut()
-      .insert(region_covering_all_keyspaces());
+      .insert(region_covering_every_keyspace());
     let codec = MockCluster::new().codec("anydb")?;
-    let client = TiKvClient::from_transport(transport, codec);
+    let client = TiKvClient::from_transport(transport.clone(), codec.clone());
     let mut txn = TiKvTxn::begin_at(client, TxnCfg::new(), TimeoutBudget::empty(), 100).await?;
     txn.put(b"point/one-pc", b"value")?;
     let outcome = txn.commit().await?;
@@ -753,8 +716,83 @@ fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
     assert_eq!(outcome.kind, CommitKind::OnePc);
     assert_eq!(outcome.commit_ts, 200);
 
+    // Give the read pump time to observe the reset before the next command.
+    sleep(Duration::from_millis(20)).await;
+    let next_client = TiKvClient::from_transport(transport, codec);
+    let mut next =
+      TiKvTxn::begin_at(next_client, TxnCfg::new(), TimeoutBudget::empty(), 101).await?;
+    next.put(b"point/one-pc", b"value")?;
+    let rebuilt = next.commit().await?;
+    assert_eq!(rebuilt.kind, CommitKind::OnePc);
+    assert_eq!(rebuilt.commit_ts, 201);
+
     let _ = stop_tx.send(());
     let _ = srv.await;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn kv_call_store_connect_respects_budget() -> TestResult {
+  let rt = Runtime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let boot = listen((Ipv4Addr::LOCALHOST, 0))
+      .map_err(|_| KvError::RegionError("bind bootstrap listener failed"))?;
+    let boot_addr = boot
+      .local_addr()
+      .map_err(|_| KvError::RegionError("read bootstrap address failed"))?;
+    // Accepts TCP but never completes HTTP/2, so only the budget ends the dial.
+    let hang = listen((Ipv4Addr::LOCALHOST, 0))
+      .map_err(|_| KvError::RegionError("bind store listener failed"))?;
+    let hang_addr = hang
+      .local_addr()
+      .map_err(|_| KvError::RegionError("read store address failed"))?
+      .to_string();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv = hio::try_spawn_local(async move {
+      let (stream, _peer) = boot.accept().await?;
+      let (rx, tx) = stream.into_split();
+      H2Server::new(rx, tx).handshake().await?;
+      let _held = hang.accept().await?;
+      let _ = stop_rx.await;
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("spawn budget server failed"))?;
+
+    let transport = TiKvTransport::connect(&boot_addr.to_string(), 7, H2Cfg::default())
+      .await?
+      .with_store_li(vec![Store {
+        id: 1,
+        address: hang_addr,
+        ..Default::default()
+      }]);
+    transport
+      .cache()
+      .borrow_mut()
+      .insert(region_covering_every_keyspace());
+    let client = TiKvClient::from_transport(transport, MockCluster::new().codec("anydb")?);
+    let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(50)), None, None);
+    let result = client
+      .get(GetReq {
+        key_li: vec![b"point/late".to_vec()],
+        ts: 100,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await;
+    assert!(
+      matches!(result, Err(KvError::Timeout(_))),
+      "an unbounded connect must surface the caller's timeout"
+    );
+
+    let _ = stop_tx.send(());
+    srv
+      .await
+      .map_err(|_| KvError::RegionError("budget server join failed"))?
+      .map_err(|_| KvError::RegionError("budget server io failed"))?;
     Ok::<(), KvError>(())
   })?;
   Ok(())

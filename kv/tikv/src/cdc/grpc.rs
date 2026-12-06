@@ -7,6 +7,7 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
+  mem,
   rc::Rc,
   time::Instant,
 };
@@ -38,14 +39,16 @@ const REGION_SCAN_LIMIT: i32 = 128;
 enum StoreMsg {
   /// One decoded region event.
   Event(cdcpb::ChangeDataEvent),
-  /// The stream of `store_id` ended or failed and must be reopened.
-  Closed { store_id: u64 },
+  /// The stream `gen_id` of `store_id` ended or failed and must be reopened.
+  Closed { store_id: u64, gen_id: u64 },
 }
 
 /// One live `EventFeedV2` stream and the regions registered on it.
 struct StoreStream {
   sender: Rc<GrpcSender>,
   region_id_set: HashSet<u64>,
+  /// Generation that distinguishes this stream from a later replacement.
+  gen_id: u64,
   pump: JoinHandle<()>,
 }
 
@@ -54,6 +57,36 @@ impl Drop for StoreStream {
     // A replaced or deregistered store must not leave its reader running on a
     // stream nobody reads anymore.
     self.pump.cancel();
+  }
+}
+
+/// Marks the region registry incomplete when a rewrite is cancelled.
+///
+/// `recover_region` and `reconnect_store` remove or replace registry entries
+/// before their awaits; a cancelled rewrite must force a full re-discovery
+/// instead of leaving `registry_ready` set over a partial map.
+struct RegistryGuard<'a> {
+  ready: &'a Cell<bool>,
+  armed: bool,
+}
+
+impl<'a> RegistryGuard<'a> {
+  #[inline]
+  fn new(ready: &'a Cell<bool>) -> Self {
+    Self { ready, armed: true }
+  }
+
+  #[inline]
+  fn disarm(&mut self) {
+    self.armed = false;
+  }
+}
+
+impl Drop for RegistryGuard<'_> {
+  fn drop(&mut self) {
+    if self.armed {
+      self.ready.set(false);
+    }
   }
 }
 
@@ -92,6 +125,14 @@ pub struct GrpcCdcSource {
   event_space: Rc<Notify>,
   /// Frames moved out of `event_queue` but not yet projected.
   pending_li: RefCell<VecDeque<StoreMsg>>,
+  /// Decoded rows retained until a poll returns them to the caller.
+  event_row_buf_li: RefCell<Vec<cdcpb::EventRow>>,
+  /// Per-region resolved watermarks retained with `event_row_buf_li`.
+  region_resolved_buf_li: RefCell<Vec<(u64, u64)>>,
+  /// Lowest store watermark retained with `event_row_buf_li`.
+  resolved_buf_ts: Cell<u64>,
+  /// Monotonic generation of the cached store streams.
+  stream_gen: Cell<u64>,
 }
 
 impl GrpcCdcSource {
@@ -109,6 +150,10 @@ impl GrpcCdcSource {
       event_notify: Rc::new(Notify::new()),
       event_space: Rc::new(Notify::new()),
       pending_li: RefCell::new(VecDeque::new()),
+      event_row_buf_li: RefCell::new(Vec::new()),
+      region_resolved_buf_li: RefCell::new(Vec::new()),
+      resolved_buf_ts: Cell::new(0),
+      stream_gen: Cell::new(0),
     }
   }
 
@@ -130,20 +175,26 @@ impl GrpcCdcSource {
     !self.store_stream.borrow().is_empty()
   }
 
-  /// Discovers every keyspace region covered by the observed bounds.
-  async fn discover_region_li(&self, req: &CdcPollReq) -> KvResult<Vec<RegionFeed>> {
+  /// Discovers every region overlapped by `[start_key, end_key)`.
+  ///
+  /// PD caps one response at [`REGION_SCAN_LIMIT`], so the scan advances its
+  /// cursor until the whole range is covered. Discovery and split recovery
+  /// share this loop so a large keyspace is never truncated to one page.
+  async fn scan_region_li(
+    &self,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+  ) -> KvResult<Vec<RegionFeed>> {
     let Some(kv) = self.kv.as_ref() else {
       return Ok(Vec::new());
     };
     let Some(pd) = kv.transport().pd() else {
       return Ok(Vec::new());
     };
-    let mut out = Vec::new();
-    let mut cursor = req.observed_start.clone();
-    while cursor < req.observed_end {
-      let region_li = pd
-        .scan_region(&cursor, &req.observed_end, REGION_SCAN_LIMIT)
-        .await?;
+    let mut feed_li = Vec::new();
+    let mut cursor = start_key.clone();
+    while cursor < end_key {
+      let region_li = pd.scan_region(&cursor, &end_key, REGION_SCAN_LIMIT).await?;
       if region_li.is_empty() {
         break;
       }
@@ -155,16 +206,16 @@ impl GrpcCdcSource {
         let Some(leader) = region_leader(entry.leader, &region) else {
           continue;
         };
-        let start_key = lower_bound(&region.start_key, &req.observed_start);
-        let end_key = upper_bound(&region.end_key, &req.observed_end);
+        let feed_start = lower_bound(&region.start_key, &start_key);
+        let feed_end = upper_bound(&region.end_key, &end_key);
         last_end = Some(region.end_key.clone());
-        if start_key >= end_key {
+        if feed_start >= feed_end {
           continue;
         }
-        out.push(RegionFeed {
+        feed_li.push(RegionFeed {
           region_id: region.id,
-          start_key,
-          end_key,
+          start_key: feed_start,
+          end_key: feed_end,
           epoch: epoch_of(&region),
           store_id: leader.store_id,
           request_id: 0,
@@ -175,7 +226,15 @@ impl GrpcCdcSource {
         _ => break,
       }
     }
-    Ok(out)
+    Ok(feed_li)
+  }
+
+  /// Allocates the generation of one new store stream.
+  #[inline]
+  fn next_stream_gen(&self) -> u64 {
+    let gen_id = self.stream_gen.get().saturating_add(1);
+    self.stream_gen.set(gen_id);
+    gen_id
   }
 
   /// Returns the sender of `store_id`, opening one stream and read pump on demand.
@@ -195,12 +254,14 @@ impl GrpcCdcSource {
       path::cdc::EVENT_FEED_V2,
       &[("features", "stream-multiplexing")],
     )?;
-    let pump = self.spawn_pump(store_id, receiver)?;
+    let gen_id = self.next_stream_gen();
+    let pump = self.spawn_pump(store_id, gen_id, receiver)?;
     self.store_stream.borrow_mut().insert(
       store_id,
       StoreStream {
         sender: Rc::new(sender),
         region_id_set: HashSet::new(),
+        gen_id,
         pump,
       },
     );
@@ -217,14 +278,24 @@ impl GrpcCdcSource {
   ///
   /// The pump owns the receiver, so a cancelled poll never tears the stream
   /// down and events already decoded stay queued for the next poll.
-  fn spawn_pump(&self, store_id: u64, receiver: GrpcReceiver) -> KvResult<JoinHandle<()>> {
+  fn spawn_pump(
+    &self,
+    store_id: u64,
+    gen_id: u64,
+    receiver: GrpcReceiver,
+  ) -> KvResult<JoinHandle<()>> {
     let queue = Rc::clone(&self.event_queue);
     let notify = Rc::clone(&self.event_notify);
     let space = Rc::clone(&self.event_space);
     try_spawn_local(async move {
-      pump_store(store_id, receiver, queue, notify, space).await;
+      pump_store(store_id, gen_id, receiver, queue, notify, space).await;
     })
     .map_err(|_| KvError::Cdc("cdc read pump scheduler is unavailable"))
+  }
+
+  /// Drops one cached store stream so the next registration reopens it.
+  fn evict_store_stream(&self, store_id: u64) {
+    self.store_stream.borrow_mut().remove(&store_id);
   }
 
   /// Opens the store stream, if needed, and registers `feed` on it.
@@ -255,7 +326,12 @@ impl GrpcCdcSource {
         cdcpb::Register {},
       )),
     };
-    sender.send_msg(&register).await?;
+    if let Err(error) = sender.send_msg(&register).await {
+      // A stream that cannot register is dead: keeping it cached would make
+      // every later poll fail the same way, so reopen it on the next poll.
+      self.evict_store_stream(feed.store_id);
+      return Err(error.into());
+    }
     if let Some(stream) = self.store_stream.borrow_mut().get_mut(&feed.store_id) {
       stream.region_id_set.insert(feed.region_id);
     }
@@ -264,7 +340,9 @@ impl GrpcCdcSource {
 
   /// Registers every discovered region and replaces the previous mapping.
   async fn register_all(&self, req: &CdcPollReq) -> KvResult<()> {
-    let feed_li = self.discover_region_li(req).await?;
+    let feed_li = self
+      .scan_region_li(req.observed_start.clone(), req.observed_end.clone())
+      .await?;
     if feed_li.is_empty() {
       // Without PD (or with an empty cluster) fall back to one legacy stream
       // registered on the bootstrap channel, which keeps single-endpoint
@@ -350,19 +428,17 @@ impl GrpcCdcSource {
     let Some(mut feed) = feed else {
       return Ok(());
     };
+    // The feed is gone from the map until its children are registered, so a
+    // cancelled rewrite must invalidate the whole registry.
+    let mut guard = RegistryGuard::new(&self.registry_ready);
     self.deregister(&feed).await;
     if error.region_not_found.is_some() {
       // The region was merged away; its resolved watermark must not pin GC.
+      guard.disarm();
       return Ok(());
     }
-    let Some(kv) = self.kv.as_ref() else {
-      return Ok(());
-    };
-    let Some(pd) = kv.transport().pd() else {
-      return Ok(());
-    };
-    let child_li = match pd
-      .scan_region(&feed.start_key, &feed.end_key, REGION_SCAN_LIMIT)
+    let child_li = match self
+      .scan_region_li(feed.start_key.clone(), feed.end_key.clone())
       .await
     {
       Ok(child_li) => child_li,
@@ -374,32 +450,28 @@ impl GrpcCdcSource {
         return Err(error);
       }
     };
-    for entry in child_li {
-      let Some(region) = entry.region else {
-        continue;
-      };
-      let Some(leader) = region_leader(entry.leader, &region) else {
-        continue;
-      };
-      let mut child = RegionFeed {
-        region_id: region.id,
-        start_key: lower_bound(&region.start_key, &feed.start_key),
-        end_key: upper_bound(&region.end_key, &feed.end_key),
-        epoch: epoch_of(&region),
-        store_id: leader.store_id,
-        request_id: 0,
-      };
-      if child.start_key >= child.end_key {
-        continue;
-      }
+    for mut child in child_li {
       self.register_region(&mut child, req).await?;
       self.region_map.borrow_mut().insert(child.region_id, child);
     }
+    guard.disarm();
     Ok(())
   }
 
   /// Reconnects one store stream and re-registers every region it hosted.
-  async fn reconnect_store(&self, store_id: u64, req: &CdcPollReq) -> KvResult<()> {
+  async fn reconnect_store(&self, store_id: u64, gen_id: u64, req: &CdcPollReq) -> KvResult<()> {
+    // A closed frame from a stream that was already replaced must not evict
+    // its successor and replay every registration on yet another stream.
+    match self
+      .store_stream
+      .borrow()
+      .get(&store_id)
+      .map(|stream| stream.gen_id)
+    {
+      Some(current) if current == gen_id => {}
+      _ => return Ok(()),
+    }
+    let mut guard = RegistryGuard::new(&self.registry_ready);
     self.store_stream.borrow_mut().remove(&store_id);
     let feed_li: Vec<RegionFeed> = self
       .region_map
@@ -412,7 +484,70 @@ impl GrpcCdcSource {
       self.register_region(&mut feed, req).await?;
       self.region_map.borrow_mut().insert(feed.region_id, feed);
     }
+    guard.disarm();
     Ok(())
+  }
+}
+
+impl GrpcCdcSource {
+  /// Decodes one buffered frame into the retained output buffers.
+  ///
+  /// Every row and watermark is stored on `self` before the first recovery
+  /// await, so a cancelled or failed poll can never lose data decoded from a
+  /// healthy region.
+  async fn ingest_event(
+    &self,
+    event: cdcpb::ChangeDataEvent,
+    active_set: &HashSet<u64>,
+    req: &CdcPollReq,
+  ) -> KvResult<()> {
+    let mut error_li = Vec::new();
+    for region_event in event.event_li {
+      let region_active = active_set.contains(&region_event.region_id);
+      match region_event.body {
+        Some(cdcpb::event::Body::Entries(entry_payload)) => {
+          if region_active {
+            self
+              .event_row_buf_li
+              .borrow_mut()
+              .extend(entry_payload.entry_li);
+          }
+        }
+        Some(cdcpb::event::Body::ResolvedTs(ts)) => {
+          if region_active {
+            self
+              .region_resolved_buf_li
+              .borrow_mut()
+              .push((region_event.region_id, ts));
+          }
+        }
+        Some(cdcpb::event::Body::Error(error)) => {
+          error_li.push((region_event.region_id, error));
+        }
+        Some(cdcpb::event::Body::LongTxn(_)) | None => {}
+      }
+    }
+    if let Some(resolved) = event.resolved_ts.as_ref() {
+      self.note_resolved(resolved.ts);
+      let mut region_resolved_li = self.region_resolved_buf_li.borrow_mut();
+      for region_id in &resolved.region_li {
+        if active_set.contains(region_id) {
+          region_resolved_li.push((*region_id, resolved.ts));
+        }
+      }
+    }
+    for (region_id, error) in error_li {
+      self.recover_region(region_id, &error, req).await?;
+    }
+    Ok(())
+  }
+
+  /// Folds one store watermark into the retained minimum.
+  fn note_resolved(&self, ts: u64) {
+    let current = self.resolved_buf_ts.get();
+    self
+      .resolved_buf_ts
+      .set(if current == 0 { ts } else { current.min(ts) });
   }
 }
 
@@ -442,81 +577,30 @@ impl CdcSource for GrpcCdcSource {
       }
       self.event_notify.notified().await;
     }
-    let mut msg_li = Vec::new();
-    {
-      let mut pending = self.pending_li.borrow_mut();
-      while let Some(msg) = pending.pop_front() {
-        msg_li.push(msg);
-      }
-    }
-    let mut row_li = Vec::new();
-    let mut resolved_ts = 0_u64;
-    let mut region_resolved_li: Vec<(u64, u64)> = Vec::new();
-    let mut error_li = Vec::new();
-    let mut closed_li = Vec::new();
+    // Frames stay in `pending_li` until they are projected, and every decoded
+    // row or watermark lives on `self`, so a cancelled recovery keeps both.
     let active_set: HashSet<u64> = self.region_map.borrow().keys().copied().collect();
-    for msg in msg_li {
-      let event = match msg {
-        StoreMsg::Closed { store_id } => {
-          closed_li.push(store_id);
-          continue;
-        }
-        StoreMsg::Event(event) => event,
+    loop {
+      let msg = self.pending_li.borrow_mut().pop_front();
+      let Some(msg) = msg else {
+        break;
       };
-      // Region topology is owned by `region_map`; the store id is only needed
-      // to reconnect a stream and is already tracked by its pump.
-      for region_event in event.event_li {
-        let region_active = active_set.contains(&region_event.region_id);
-        match region_event.body {
-          Some(cdcpb::event::Body::Entries(entry_payload)) => {
-            if region_active {
-              row_li.extend(entry_payload.entry_li);
-            }
-          }
-          Some(cdcpb::event::Body::ResolvedTs(ts)) => {
-            if region_active {
-              region_resolved_li.push((region_event.region_id, ts));
-            }
-          }
-          Some(cdcpb::event::Body::Error(error)) => {
-            error_li.push((region_event.region_id, error));
-          }
-          Some(cdcpb::event::Body::LongTxn(_)) | None => {}
-        }
-      }
-      if let Some(resolved) = event.resolved_ts.as_ref() {
-        resolved_ts = if resolved_ts == 0 {
-          resolved.ts
-        } else {
-          resolved_ts.min(resolved.ts)
-        };
-        for region_id in &resolved.region_li {
-          if active_set.contains(region_id) {
-            region_resolved_li.push((*region_id, resolved.ts));
-          }
-        }
-      }
-    }
-    for (region_id, error) in error_li {
-      if let Err(error) = self.recover_region(region_id, &error, &req).await {
-        // A half-registered split must not survive: force a full re-discovery
-        // on the next poll so no child range stays unsubscribed.
+      let result = match msg {
+        StoreMsg::Event(event) => self.ingest_event(event, &active_set, &req).await,
+        StoreMsg::Closed { store_id, gen_id } => self.reconnect_store(store_id, gen_id, &req).await,
+      };
+      if let Err(error) = result {
+        // A half-registered recovery must not survive: force a full
+        // re-discovery on the next poll so no range stays unsubscribed.
         self.registry_ready.set(false);
         return Err(error);
       }
     }
-    for store_id in closed_li {
-      if let Err(error) = self.reconnect_store(store_id, &req).await {
-        self.registry_ready.set(false);
-        return Err(error);
-      }
-    }
-    let active_region_li: Vec<u64> = self.region_map.borrow().keys().copied().collect();
     Ok(CdcPollResp {
-      row_li,
-      resolved_ts,
-      region_resolved_li,
-      active_region_li,
+      row_li: mem::take(&mut *self.event_row_buf_li.borrow_mut()),
+      resolved_ts: self.resolved_buf_ts.take(),
+      region_resolved_li: mem::take(&mut *self.region_resolved_buf_li.borrow_mut()),
+      active_region_li: self.region_map.borrow().keys().copied().collect(),
     })
   }
 
@@ -543,6 +627,7 @@ impl CdcSource for GrpcCdcSource {
 /// Decodes one store stream until it ends, then reports the closed store.
 async fn pump_store(
   store_id: u64,
+  gen_id: u64,
   mut receiver: GrpcReceiver,
   queue: Rc<RefCell<VecDeque<StoreMsg>>>,
   notify: Rc<Notify>,
@@ -551,7 +636,7 @@ async fn pump_store(
   loop {
     let msg = match receiver.recv_msg::<cdcpb::ChangeDataEvent>().await {
       Ok(event) => StoreMsg::Event(event),
-      Err(_) => StoreMsg::Closed { store_id },
+      Err(_) => StoreMsg::Closed { store_id, gen_id },
     };
     // The capacity check and the registration below run in one poll, so the
     // poller cannot free a slot unnoticed between them.
