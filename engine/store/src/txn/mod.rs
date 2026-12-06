@@ -16,7 +16,7 @@ pub(crate) mod types;
 
 use std::{mem::take, time::Instant};
 
-use anydb_base::{TimeoutBudget, TimeoutKind};
+use anydb_base::{TableId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{CatalogFence, SchemaFence, SchemaFenceSpi};
 use anydb_kv::{
   KeyspaceCodec, KvBackend, KvError, KvIdentity, MockCluster, MockTiKvClient, ReadMode, TiKvClient,
@@ -48,6 +48,7 @@ pub struct SqlTxn {
   enable_rc_check_ts: bool,
   request_source: Option<LocalHipStr<'static>>,
   schema_fence: Option<SchemaFence>,
+  schema_fence_li: Vec<SchemaFence>,
   stmt_ts: Option<u64>,
   depth: u16,
   savepoint_li: Vec<Savepoint>,
@@ -130,6 +131,7 @@ impl SqlTxn {
       enable_rc_check_ts: cfg.enable_rc_check_ts,
       request_source,
       schema_fence: cfg.schema_fence,
+      schema_fence_li: Vec::new(),
       stmt_ts: None,
       depth: 0,
       savepoint_li: Vec::new(),
@@ -188,6 +190,38 @@ impl SqlTxn {
   #[inline]
   pub const fn set_lock_wait_ms(&mut self, ms: u64) {
     self.lock_wait_ms = ms;
+  }
+
+  /// Pins one descriptor version validated before this transaction commits.
+  ///
+  /// The statement layer adds the fence of every DML target, so a multi-table
+  /// transaction validates all of them: a plan bound against an older
+  /// `table_version` cannot commit after an online DDL changed the descriptor.
+  /// Adding the same fence twice is a no-op.
+  #[inline]
+  pub fn set_schema_fence(&mut self, fence: SchemaFence) {
+    if self.schema_fence == Some(fence) || self.schema_fence_li.contains(&fence) {
+      return;
+    }
+    self.schema_fence_li.push(fence);
+  }
+
+  /// Drops every fence of a table this transaction itself removed.
+  ///
+  /// The embedded DDL path publishes catalog deletion immediately, so a DO
+  /// block that creates, writes and drops a table in one transaction would
+  /// otherwise fence its own commit against a descriptor it already deleted.
+  #[inline]
+  pub fn clear_schema_fence(&mut self, table_id: TableId) {
+    self
+      .schema_fence_li
+      .retain(|fence| fence.table_id != table_id);
+    if self
+      .schema_fence
+      .is_some_and(|fence| fence.table_id == table_id)
+    {
+      self.schema_fence = None;
+    }
   }
 
   /// Buffered notifications that commit will publish.
@@ -405,6 +439,9 @@ impl SqlTxn {
     self.guard()?;
     if let Some(fence) = self.schema_fence {
       CatalogFence::check_schema_fence(&self.backend, &fence, self.budget).await?;
+    }
+    for fence in &self.schema_fence_li {
+      CatalogFence::check_schema_fence(&self.backend, fence, self.budget).await?;
     }
     let start_ts = self.start_ts();
     let has_read_set = !self.read_key_li.is_empty() || !self.epoch_read_li.is_empty();

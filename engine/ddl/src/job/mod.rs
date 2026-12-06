@@ -6,16 +6,17 @@
 //! process-unique owner identifier and a PD TSO expiry, and a job is claimed by
 //! a transactional `Pending -> Running` compare-and-set.
 
+mod lease;
+
 use core::ptr::eq;
 use std::{cell::RefCell, time::Instant};
 
 use anydb_base::{KeyRange, LeaseOwnerId, TimeoutBudget, strinc, tso_physical_ms};
 use anydb_catalog::{DdlLease, SYS_DDL_JOB, is_cas_conflict};
-use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use ihash::{HashSet, HashSetExt, hash64};
-use log::warn;
 
 use crate::error::{Error, Result};
 
@@ -331,6 +332,11 @@ impl<B: KvClient> ShardLease<'_, B> {
   pub async fn validate(&self, budget: TimeoutBudget) -> Result<()> {
     self.queue.assert_lease(self, budget).await
   }
+
+  /// Extends the durable lease when less than half of its TTL remains.
+  pub async fn renew(&self, budget: TimeoutBudget) -> Result<()> {
+    self.queue.renew_lease(self, budget).await
+  }
 }
 
 impl<B: KvClient> Drop for ShardLease<'_, B> {
@@ -451,6 +457,9 @@ impl<B: KvClient> DdlQueue<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     self.assert_lease_for(job, lease, budget).await?;
+    // Long online builds checkpoint periodically; without renewal the default
+    // five-second lease would expire while the job is still making progress.
+    self.renew_lease(lease, budget).await?;
     let shard = self.shard_of(job.tenant_id);
     let key = active_key(shard, job.job_id, job.tenant_id);
     commit_mutation_li(
@@ -521,109 +530,44 @@ impl<B: KvClient> DdlQueue<B> {
     Ok(())
   }
 
-  /// Reads the durable lease row of one shard at `ts`.
-  async fn read_lease(
-    &self,
-    shard: u16,
-    ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Option<DdlLease>> {
-    let key = anydb_catalog::ddl_shard_lease_key(shard);
-    let raw = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    Ok(raw.as_deref().map(DdlLease::decode).transpose()?)
-  }
-
-  /// Leases one shard through its durable `SYS_DDL_LEASE` row.
+  /// Extends this worker's durable lease when less than half its TTL remains.
   ///
-  /// A live lease owned by another process-unique owner is never stolen; an
-  /// expired lease is fenced with the current PD TSO physical millisecond.
-  pub async fn try_lease(&self, shard: u16, budget: TimeoutBudget) -> Option<ShardLease<'_, B>> {
-    if shard >= self.shard_cnt || !self.busy.borrow_mut().insert(shard) {
-      return None;
+  /// The epoch is preserved, so every job fenced on it keeps working. The read
+  /// and the write share one timestamp, and the write asserts existence: a
+  /// worker that already lost the shard conflicts instead of stealing it back.
+  async fn renew_lease(&self, lease: &ShardLease<'_, B>, budget: TimeoutBudget) -> Result<()> {
+    if !eq(lease.queue, self) {
+      return Err(Error::LeaseLost);
     }
-    match self.acquire_shard_lease(shard, budget).await {
-      Ok(Some(lease_epoch)) => Some(ShardLease {
-        queue: self,
-        shard,
-        lease_epoch,
-      }),
-      Ok(None) => {
-        self.busy.borrow_mut().remove(&shard);
-        None
-      }
-      Err(err) => {
-        self.busy.borrow_mut().remove(&shard);
-        warn!("DDL shard {shard} lease failed: {err}");
-        None
-      }
-    }
-  }
-
-  /// Whether a shard is locally leased by this core.
-  pub fn is_busy(&self, shard: u16) -> bool {
-    self.busy.borrow().contains(&shard)
-  }
-
-  /// Installs or renews the durable shard lease and returns its epoch.
-  async fn acquire_shard_lease(&self, shard: u16, budget: TimeoutBudget) -> Result<Option<u64>> {
-    let key = anydb_catalog::ddl_shard_lease_key(shard);
+    let key = anydb_catalog::ddl_shard_lease_key(lease.shard);
     let ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(ts);
-    let current = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key.clone()],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    let observed = current.as_deref().map(DdlLease::decode).transpose()?;
-    if let Some(lease) = observed
-      && lease.is_live(now_ms)
-      && lease.owner_id != self.owner_id
+    let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
+      return Err(Error::LeaseLost);
+    };
+    if current.owner_id != self.owner_id
+      || current.lease_epoch != lease.lease_epoch
+      || !current.is_live(now_ms)
     {
-      return Ok(None);
+      return Err(Error::LeaseLost);
+    }
+    if current.expire_ts_ms.saturating_sub(now_ms) > self.lease_ttl_ms / 2 {
+      return Ok(());
     }
     let next = DdlLease {
-      owner_id: self.owner_id,
-      lease_epoch: observed.map_or(1, |lease| lease.lease_epoch.saturating_add(1)),
       expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
-      job_id: 0,
-    };
-    let assertion = if current.is_some() {
-      Assertion::Exist
-    } else {
-      Assertion::NotExist
+      ..current
     };
     match commit_mutation_li_at(
       &self.backend,
-      vec![MutationEntry::put(&key, &next.encode()).with_assertion(assertion)],
+      vec![MutationEntry::put(&key, &next.encode()).with_assertion(Assertion::Exist)],
       ts,
       budget,
     )
     .await
     {
-      Ok(_) => Ok(Some(next.lease_epoch)),
-      Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(None),
+      Ok(_) => Ok(()),
+      Err(Error::Kv(err)) if is_cas_conflict(&err) => Err(Error::LeaseLost),
       Err(err) => Err(err),
     }
   }

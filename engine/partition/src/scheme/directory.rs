@@ -3,6 +3,7 @@
 use core::slice;
 
 use anydb_base::{ColId, TierPolicy, TimeoutBudget};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
@@ -18,12 +19,20 @@ use crate::{
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartitionDirectory {
   root: PartitionScheme,
+  /// Physical tables whose ranges a `drop_partition` already queued for GC.
+  ///
+  /// Re-attaching one of them would route rows into a range the safe point is
+  /// about to destroy, so the directory rejects that candidate.
+  destroyed_phys_li: HashSet<i64>,
 }
 
 impl PartitionDirectory {
   /// Builds a directory from a validated root scheme.
   pub fn new(root: PartitionScheme) -> Self {
-    Self { root }
+    Self {
+      root,
+      destroyed_phys_li: HashSet::new(),
+    }
   }
 
   /// Root scheme.
@@ -153,6 +162,7 @@ impl PartitionDirectory {
 
   /// Validates a candidate against a parent level without attaching it.
   pub fn validate_attach(&self, parent: &[usize], candidate: &Partition) -> Result<()> {
+    self.reject_destroyed(candidate)?;
     self
       .scheme(parent)
       .ok_or(Error::InvalidPartitionPath)?
@@ -223,11 +233,23 @@ impl PartitionDirectory {
 
   /// Marks one partition sub-tree detached after its ranges were enqueued.
   pub(crate) fn mark_subtree_detached(&mut self, path: &[usize]) -> Result<()> {
+    let phys_li = self.phys_subtree(path)?;
     let (&last, parent) = path.split_last().ok_or(Error::InvalidPartitionPath)?;
     self
       .scheme_mut(parent)
       .ok_or(Error::InvalidPartitionPath)?
-      .mark_subtree_detached(last)
+      .mark_subtree_detached(last)?;
+    self.destroyed_phys_li.extend(phys_li);
+    Ok(())
+  }
+
+  /// Rejects a candidate whose physical range was already queued for GC.
+  fn reject_destroyed(&self, candidate: &Partition) -> Result<()> {
+    let phys_table_id = candidate.meta.phys_table_id;
+    if self.destroyed_phys_li.contains(&phys_table_id) {
+      return Err(Error::PhysTableDestroyed(phys_table_id));
+    }
+    Ok(())
   }
 
   /// Attaches one partition after persisting the catalogue transition.
@@ -238,6 +260,7 @@ impl PartitionDirectory {
     candidate: Partition,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    self.reject_destroyed(&candidate)?;
     if candidate.bound.is_default() {
       return self.create_default(host, parent, candidate, budget).await;
     }
@@ -301,6 +324,7 @@ impl PartitionDirectory {
     candidate: Partition,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    self.reject_destroyed(&candidate)?;
     if !candidate.bound.is_default() {
       return Err(Error::InvalidBound(
         "default partition requires a default bound",

@@ -331,6 +331,22 @@ fn lease_enforces_a_single_writer_and_fences_stale_epochs() -> TestResult {
       applied_ts: 10
     }
   ));
+  let replay = block_on(mark_applied(
+    &mut host,
+    &guard,
+    42,
+    Vec::new(),
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("an equal applied_ts is a replay and must be rejected");
+  assert!(matches!(
+    replay,
+    Error::IvmAppliedRegress {
+      view_id: 3,
+      current: 42,
+      applied_ts: 42
+    }
+  ));
   assert_eq!(guard.lease().applied_ts, 42, "applied TSO never regresses");
 
   let stale = guard;

@@ -25,7 +25,7 @@ use anydb_base::{
   ColId, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, SqlType, TimeoutBudget,
   TimeoutCeiling, TimeoutCfg, TimeoutKind, UsageSlice, now_us,
 };
-use anydb_catalog::{BoundedLru, DatabaseMeta, TableMeta};
+use anydb_catalog::{BoundedLru, DatabaseMeta, SchemaFence, TableMeta};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
@@ -47,8 +47,8 @@ use anydb_pg_proto::{
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
 use anydb_pg_server::notify::{Notification, NotifyBuffer};
 use anydb_plan::{
-  BindContext, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta, RoleContext, StmtKind,
-  opt::prune_columns,
+  BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
+  RoleContext, StmtKind, opt::prune_columns,
 };
 use anydb_plpgsql::{
   ExprAst as PlExprAst, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
@@ -281,6 +281,33 @@ struct PlanRunArgs<'a> {
   catalog: Rc<EmbedCatalog>,
 }
 
+/// Pins the descriptor version of the single DML target in `plan`.
+///
+/// The binder records `schema_sig` as the `table_version` observed when the
+/// plan was produced. Re-arming the transaction fence before execution makes
+/// the store reject the commit if an online DDL changed that descriptor in the
+/// meantime, so a cached plan cannot write under a stale schema.
+fn plan_schema_fence(plan: &PlanIr, catalog: &impl CatalogView) -> Option<SchemaFence> {
+  let (table_id, version) = match plan.node(plan.root())? {
+    PlanNode::Insert(node) if node.schema_sig != 0 => (node.table_id, node.schema_sig),
+    PlanNode::Update(node) if node.schema_sig != 0 => (node.table_id, node.schema_sig),
+    PlanNode::Delete(node) if node.schema_sig != 0 => (node.table_id, node.schema_sig),
+    PlanNode::Merge(node) if node.schema_sig != 0 => (node.table_id, node.schema_sig),
+    PlanNode::Copy(node) if node.from_stdin && node.schema_sig != 0 => {
+      (node.table_id?, node.schema_sig)
+    }
+    _ => return None,
+  };
+  let meta = &catalog.table_by_id(table_id)?.meta;
+  Some(SchemaFence {
+    tenant_id: meta.tenant_id,
+    db_id: meta.db_id,
+    schema_id: meta.schema_id,
+    table_id,
+    version,
+  })
+}
+
 /// Owned output of one statement in a multi-statement simple query.
 type MultiOut = PortalCache;
 
@@ -496,6 +523,8 @@ pub struct EmbedSqlSession {
   txn_read_only: bool,
   /// Isolation level applied to the next explicit transaction.
   default_isolation: Option<IsolationLevel>,
+  /// Statement budget of the current PG simple-query batch.
+  simple_batch_budget: TimeoutBudget,
 }
 
 /// One `SET LOCAL` undo entry, restored in reverse order at transaction end.
@@ -618,6 +647,7 @@ impl EmbedSqlSession {
       guc_savepoint_li: Vec::new(),
       txn_read_only: false,
       default_isolation: None,
+      simple_batch_budget: TimeoutBudget::empty(),
     }
   }
 
@@ -749,7 +779,11 @@ impl EmbedSqlSession {
   /// so such a reader can evaluate residual predicates against the durable row
   /// set, and the registration is released only after the staged mutations
   /// reach `gin_map`.
-  async fn commit_txn(&self, txn_rc: Rc<Mutex<SqlTxn>>) -> Result<TxnOutcome, StoreError> {
+  async fn commit_txn(
+    &self,
+    txn_rc: Rc<Mutex<SqlTxn>>,
+    budget: TimeoutBudget,
+  ) -> Result<TxnOutcome, StoreError> {
     let mut txn = txn_rc.lock().await;
     let guard = self.gin_commit_guard(&txn);
     let commit_res = txn.commit().await;
@@ -767,7 +801,7 @@ impl EmbedSqlSession {
       // Hand the core to concurrent readers before the index catches up.
       yield_now().await;
     }
-    Box::pin(self.gin_commit(guard, outcome.commit_ts)).await;
+    Box::pin(self.gin_commit(guard, outcome.commit_ts, budget)).await;
     Ok(outcome)
   }
 
@@ -784,12 +818,17 @@ impl EmbedSqlSession {
   /// records never leak into the next transaction, even without GIN mutations.
   /// Until the auxiliary transaction commits, the in-flight guard keeps
   /// residual elision disabled.
-  async fn gin_commit(&self, guard: Option<GinInflightGuard>, commit_ts: u64) {
+  async fn gin_commit(
+    &self,
+    guard: Option<GinInflightGuard>,
+    commit_ts: u64,
+    budget: TimeoutBudget,
+  ) {
     let op_li = self.gin_pending.borrow_mut().take();
     let Some(guard) = guard else {
       return;
     };
-    if !op_li.is_empty() && Box::pin(self.apply_gin_op_li(op_li)).await.is_err() {
+    if !op_li.is_empty() && Box::pin(self.apply_gin_op_li(op_li, budget)).await.is_err() {
       // A partial apply leaves the index inconsistent; dropping the unresolved
       // guard marks the core stale and keeps residual elision disabled.
       return;
@@ -798,17 +837,17 @@ impl EmbedSqlSession {
   }
 
   /// Writes one batch of GIN mutations through a dedicated transaction.
-  async fn apply_gin_op_li(&self, op_li: Vec<GinOp>) -> Result<(), String> {
+  async fn apply_gin_op_li(&self, op_li: Vec<GinOp>, budget: TimeoutBudget) -> Result<(), String> {
     let mut txn = self
       .engine
-      .begin_aux_txn()
+      .begin_aux_txn(budget)
       .await
       .map_err(|err| err.to_string())?;
     let ctx = GinWriteCtx {
       tenant_id: self.auth.tenant_id,
       db_id: self.auth.db_id,
       now_ms: util::unix_now_ms(),
-      budget: TimeoutBudget::empty(),
+      budget,
     };
     {
       let mut store = TiKvGinStore::new(&mut txn);
@@ -1054,7 +1093,7 @@ impl EmbedSqlSession {
         return Ok(());
       }
       if eq_kw(text, "COMMIT") || eq_kw(text, "END") || starts_with_kw(text, "COMMIT") {
-        return pinned(|| self.exec_commit()).await;
+        return pinned(|| self.exec_commit(budget)).await;
       }
       if util::has_kw_prefix(text, &["ROLLBACK", "TO"]) {
         return pinned(|| self.exec_rollback_to(text)).await;
@@ -1267,11 +1306,11 @@ impl EmbedSqlSession {
           Ok(Some(tag)) => {
             if !explicit {
               if let Some(txn_rc) = self.txn.take()
-                && let Err(err) = pinned(|| self.commit_txn(txn_rc)).await
+                && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
               {
                 self.gin_discard();
                 let _ = pinned(|| self.abort_statement()).await;
-                return Err(store_diag(err));
+                return Err(store_error_diag(err));
               }
               self.release_xact_advisory();
             }
@@ -1579,10 +1618,10 @@ impl EmbedSqlSession {
     } else if host_commit || !explicit {
       self.release_xact_advisory();
       if let Some(rc) = self.txn.take()
-        && let Err(err) = self.commit_txn(rc).await
+        && let Err(err) = self.commit_txn(rc, budget).await
       {
         self.gin_discard();
-        return Err(store_diag(err));
+        return Err(store_error_diag(err));
       }
       if host_commit {
         let committed = self.notify_buf.commit();
@@ -1621,10 +1660,10 @@ impl EmbedSqlSession {
       Ok(()) => {
         if !explicit {
           if let Some(txn_rc) = self.txn.take()
-            && let Err(err) = pinned(|| self.commit_txn(txn_rc)).await
+            && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
           {
             self.txn_state = TransactionStatus::Idle;
-            return Err(store_diag(err));
+            return Err(store_error_diag(err));
           }
           self.release_xact_advisory();
           self.txn_start = None;
@@ -1824,7 +1863,7 @@ impl EmbedSqlSession {
     Ok(())
   }
 
-  async fn exec_commit(&mut self) -> PgResult<()> {
+  async fn exec_commit(&mut self, budget: TimeoutBudget) -> PgResult<()> {
     self.txn_start = None;
     // Non-holdable cursors close when their transaction ends.
     self.cursor.clear();
@@ -1846,7 +1885,7 @@ impl EmbedSqlSession {
       return Ok(());
     }
     if let Some(txn_rc) = self.txn.take()
-      && let Err(err) = self.commit_txn(txn_rc).await
+      && let Err(err) = self.commit_txn(txn_rc, budget).await
     {
       self.gin_discard();
       self.notify_buf.rollback();
@@ -2115,7 +2154,7 @@ impl EmbedSqlSession {
         let raw = self
           .engine
           .catalog
-          .get_raw(&key, TimeoutBudget::empty())
+          .get_raw(&key, budget)
           .await
           .map_err(store_diag)?
           .ok_or_else(|| {
@@ -2532,6 +2571,7 @@ impl EmbedSqlSession {
       };
       let out_col_cnt = col_ty_li.len();
       let explicit = self.txn_state == TransactionStatus::InTransaction;
+      let schema_fence = plan_schema_fence(&plan, catalog.as_ref());
       if self.txn.is_none() {
         self.txn = Some(Rc::new(Mutex::new(
           self
@@ -2546,6 +2586,9 @@ impl EmbedSqlSession {
         let mut guard = txn_rc.lock().await;
         guard.set_budget(budget);
         guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
+        if let Some(fence) = schema_fence {
+          guard.set_schema_fence(fence);
+        }
         (guard.overlay().is_empty(), guard.start_ts())
       };
       // GIN entries are published at commit only. A multi-statement
@@ -2676,11 +2719,11 @@ impl EmbedSqlSession {
         Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in)) => {
           if !explicit {
             if let Some(txn_rc) = self.txn.take()
-              && let Err(err) = pinned(|| self.commit_txn(txn_rc)).await
+              && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
             {
               self.gin_discard();
               self.notify_buf.rollback();
-              return Err(store_diag(err));
+              return Err(store_error_diag(err));
             }
             self.release_xact_advisory();
             let committed = self.notify_buf.commit();
@@ -3023,10 +3066,10 @@ impl EmbedSqlSession {
       self.txn_state = TransactionStatus::Idle;
       match (&result, txn) {
         (Ok(()), Some(txn)) => {
-          if let Err(err) = self.commit_txn(txn).await {
+          if let Err(err) = self.commit_txn(txn, budget).await {
             self.gin_discard();
             self.notify_buf.rollback();
-            return Err(store_diag(err));
+            return Err(store_error_diag(err));
           }
         }
         (Err(_), Some(txn)) => {
@@ -3348,6 +3391,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       self.txn = Some(Rc::new(Mutex::new(txn)));
       self.txn_start = Some(Instant::now());
     }
+    self.simple_batch_budget = timeout;
     self.txn_state = TransactionStatus::InTransaction;
     Ok(())
   }
@@ -3355,12 +3399,12 @@ impl SqlSessionSpi for EmbedSqlSession {
   async fn end_simple_batch(&mut self, commit: bool) -> PgResult<()> {
     if commit {
       if let Some(txn_rc) = self.txn.take() {
-        if let Err(err) = self.commit_txn(txn_rc).await {
+        if let Err(err) = self.commit_txn(txn_rc, self.simple_batch_budget).await {
           self.gin_discard();
           self.notify_buf.rollback();
           self.txn_start = None;
           self.txn_state = TransactionStatus::Idle;
-          return Err(store_diag(err));
+          return Err(store_error_diag(err));
         }
         let committed = self.notify_buf.commit();
         self

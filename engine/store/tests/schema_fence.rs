@@ -1,0 +1,166 @@
+//! Commit-time descriptor fence shared with online DDL.
+
+use std::error::Error as StdError;
+
+use anydb_base::{
+  ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+};
+use anydb_catalog::{
+  ColumnMeta, Error as CatalogError, FIRST_USER_OID, ReplicaIdentity, SchemaFence, TableMeta,
+  obj_key,
+};
+use anydb_kv::{KeyspaceCodec, MockCluster};
+use anydb_store::{Error, SqlTxn, SqlTxnCfg};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn StdError>>;
+
+const TENANT_ID: TenantId = TenantId::new(1);
+const DB_ID: DatabaseId = DatabaseId::new(2);
+const SCHEMA_ID: SchemaId = SchemaId::new(3);
+const TABLE_ID: TableId = TableId::new(4);
+const SECOND_TABLE_ID: TableId = TableId::new(5);
+
+fn table_meta(table_id: TableId, version: u64) -> TableMeta {
+  TableMeta {
+    tenant_id: TENANT_ID,
+    db_id: DB_ID,
+    schema_id: SCHEMA_ID,
+    table_id,
+    name: "t".into(),
+    pg_oid: FIRST_USER_OID,
+    phys_table_id: 1024 + table_id.get() as i64,
+    scope_id: None,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: version,
+    column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+    constraint_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+fn fence(table_id: TableId, version: u64) -> SchemaFence {
+  SchemaFence {
+    tenant_id: TENANT_ID,
+    db_id: DB_ID,
+    schema_id: SCHEMA_ID,
+    table_id,
+    version,
+  }
+}
+
+async fn begin(cluster: &MockCluster, codec: &KeyspaceCodec) -> Result<SqlTxn, Error> {
+  SqlTxn::begin_mock(
+    cluster.clone(),
+    codec.clone(),
+    SqlTxnCfg::new().with_budget(TimeoutBudget::empty()),
+  )
+  .await
+}
+
+async fn seed_table(
+  cluster: &MockCluster,
+  codec: &KeyspaceCodec,
+  table_id: TableId,
+  version: u64,
+) -> Result<(), Error> {
+  let mut txn = begin(cluster, codec).await?;
+  let key = obj_key(
+    TENANT_ID.get(),
+    DB_ID.get(),
+    SCHEMA_ID.get(),
+    table_id.get(),
+  );
+  txn.put(&key, &table_meta(table_id, version).encode(0)?)?;
+  txn.commit().await?;
+  Ok(())
+}
+
+#[test]
+fn matching_fence_commits_and_stale_fence_rejects() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    seed_table(&cluster, &codec, TABLE_ID, 2).await?;
+
+    let mut current = begin(&cluster, &codec).await?;
+    current.set_schema_fence(fence(TABLE_ID, 2));
+    current.put(b"k-current", b"v")?;
+    current.commit().await?;
+
+    let mut stale = begin(&cluster, &codec).await?;
+    stale.set_schema_fence(fence(TABLE_ID, 1));
+    stale.put(b"k-stale", b"v")?;
+    let err = stale.commit().await.expect_err("stale fence must fail");
+    assert!(matches!(
+      err,
+      Error::Catalog(CatalogError::SchemaFence {
+        expected: 1,
+        actual: 2,
+        ..
+      })
+    ));
+    Ok(())
+  })
+}
+
+#[test]
+fn every_table_fence_is_validated() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    seed_table(&cluster, &codec, TABLE_ID, 2).await?;
+    seed_table(&cluster, &codec, SECOND_TABLE_ID, 3).await?;
+
+    let mut matching = begin(&cluster, &codec).await?;
+    matching.set_schema_fence(fence(TABLE_ID, 2));
+    matching.set_schema_fence(fence(SECOND_TABLE_ID, 3));
+    matching.put(b"k-matching", b"v")?;
+    matching.commit().await?;
+
+    let mut mixed = begin(&cluster, &codec).await?;
+    mixed.set_schema_fence(fence(TABLE_ID, 2));
+    mixed.set_schema_fence(fence(SECOND_TABLE_ID, 2));
+    mixed.put(b"k-mixed", b"v")?;
+    let err = mixed
+      .commit()
+      .await
+      .expect_err("second fence must be checked");
+    assert!(matches!(
+      err,
+      Error::Catalog(CatalogError::SchemaFence {
+        table_id,
+        expected: 2,
+        actual: 3,
+      }) if table_id == SECOND_TABLE_ID
+    ));
+    Ok(())
+  })
+}
+
+#[test]
+fn fence_rejects_a_missing_descriptor() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut txn = begin(&cluster, &codec).await?;
+    txn.set_schema_fence(fence(TABLE_ID, 1));
+    txn.put(b"k", b"v")?;
+    let err = txn.commit().await.expect_err("missing table must fail");
+    assert!(matches!(
+      err,
+      Error::Catalog(CatalogError::FenceTableMissing(tid)) if tid == TABLE_ID
+    ));
+    Ok(())
+  })
+}

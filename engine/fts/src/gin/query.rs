@@ -36,6 +36,7 @@ impl ShardedGin {
       let Some((last_key, _)) = page.last() else {
         break;
       };
+      let short = page.len() < SCAN_PAGE as usize;
       cursor = after_key(last_key);
       for (key, value) in page {
         let Some((found, chunk)) = self.key.parse_chunk_key(&key) else {
@@ -49,7 +50,7 @@ impl ShardedGin {
           out.chunk_li.insert(chunk, bitmap);
         }
       }
-      if past_end(&cursor, &chunk_end) {
+      if short || past_end(&cursor, &chunk_end) {
         break;
       }
     }
@@ -61,6 +62,7 @@ impl ShardedGin {
       let Some((last_key, _)) = page.last() else {
         break;
       };
+      let short = page.len() < SCAN_PAGE as usize;
       cursor = after_key(last_key);
       for (key, value) in page {
         let Some((found, doc_id)) = self.key.parse_delta(&key) else {
@@ -71,7 +73,7 @@ impl ShardedGin {
         }
         apply_delta(&mut out, doc_id, &value)?;
       }
-      if past_end(&cursor, &delta_end) {
+      if short || past_end(&cursor, &delta_end) {
         break;
       }
     }
@@ -176,13 +178,14 @@ impl ShardedGin {
       let Some((last_key, _)) = page.last() else {
         break;
       };
+      let short = page.len() < SCAN_PAGE as usize;
       cursor = after_key(last_key);
       for (key, _) in page {
         if let Some(doc_id) = self.key.parse_doc_handle(&key) {
           out.insert(doc_id);
         }
       }
-      if past_end(&cursor, &end) {
+      if short || past_end(&cursor, &end) {
         break;
       }
     }

@@ -243,9 +243,43 @@ impl SqlTxn {
     if missing_li.is_empty() {
       return Ok(out);
     }
-    let value_li = if self.isolation.is_read_committed() && !self.txn.state().flushed {
-      let result = self.rc_batch_get(&missing_li).await;
-      self.settle(result)?
+    let value_li = if self.isolation.is_read_committed() {
+      // A `READ COMMITTED` statement reads at its own timestamp except for
+      // keys this transaction already flushed, which must stay on the
+      // transaction snapshot. Splitting the batch keeps both guarantees; a
+      // whole-batch fallback to the transaction snapshot after one flush would
+      // hide every concurrent commit from the statement.
+      let mut rc_key_li = Vec::new();
+      let mut rc_pos_li = Vec::new();
+      let mut txn_key_li = Vec::new();
+      let mut txn_pos_li = Vec::new();
+      for (position, key) in missing_li.iter().enumerate() {
+        if self.txn.state().is_flushed_key(key) {
+          txn_key_li.push(key.clone());
+          txn_pos_li.push(position);
+        } else {
+          rc_key_li.push(key.clone());
+          rc_pos_li.push(position);
+        }
+      }
+      let mut value_li = vec![None; missing_li.len()];
+      if !txn_key_li.is_empty() {
+        let result = self.txn.batch_get(&txn_key_li).await.map_err(Error::from);
+        for (position, value) in txn_pos_li.into_iter().zip(self.settle(result)?) {
+          if let Some(slot) = value_li.get_mut(position) {
+            *slot = value;
+          }
+        }
+      }
+      if !rc_key_li.is_empty() {
+        let result = self.rc_batch_get(&rc_key_li).await;
+        for (position, value) in rc_pos_li.into_iter().zip(self.settle(result)?) {
+          if let Some(slot) = value_li.get_mut(position) {
+            *slot = value;
+          }
+        }
+      }
+      value_li
     } else {
       let result = self.txn.batch_get(&missing_li).await.map_err(Error::from);
       self.settle(result)?
