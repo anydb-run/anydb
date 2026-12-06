@@ -48,7 +48,7 @@ fn resolve_enforces_enabled_state_and_auto_create() -> TestResult {
 }
 
 #[test]
-fn pack_and_strip_never_leak_between_keyspaces() -> TestResult {
+fn pack_and_strip_never_leak_across_keyspace() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -81,7 +81,7 @@ fn pack_and_strip_never_leak_between_keyspaces() -> TestResult {
 }
 
 #[test]
-fn logical_keys_are_physically_isolated() -> TestResult {
+fn logical_key_is_physically_isolated() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -193,7 +193,7 @@ fn destroy_range_is_guarded_and_stays_inside_one_keyspace() -> TestResult {
 }
 
 #[test]
-fn gc_coordinator_namespaces_services_and_gates_destroy() -> TestResult {
+fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();

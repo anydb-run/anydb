@@ -67,7 +67,7 @@ fn region_cache_removes_ghost_start_and_rejects_older_epoch() {
 }
 
 #[test]
-fn resolved_watermark_drops_retired_regions() {
+fn resolved_watermark_drops_retired_region() {
   let mut watermark = ResolvedWatermark::new();
   watermark.observe(1, 10);
   watermark.observe(2, 20);

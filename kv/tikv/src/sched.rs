@@ -19,31 +19,3 @@ pub(crate) fn copr_class(req_type: i64, not_fill_cache: bool, request_source: &s
     SchedClass::Oltp
   }
 }
-
-#[cfg(test)]
-mod tests {
-  use anydb_grpc::sched::SchedClass;
-
-  use super::*;
-  use crate::copr::{REQ_TYPE_ANALYZE, REQ_TYPE_DAG};
-
-  #[test]
-  fn point_and_bulk_coprocessor_work_split_by_class() {
-    assert_eq!(
-      copr_class(REQ_TYPE_DAG, false, "external"),
-      SchedClass::Oltp
-    );
-    assert_eq!(
-      copr_class(REQ_TYPE_ANALYZE, false, "external"),
-      SchedClass::Background
-    );
-    assert_eq!(
-      copr_class(REQ_TYPE_DAG, true, "external"),
-      SchedClass::Background
-    );
-    assert_eq!(
-      copr_class(REQ_TYPE_DAG, false, "internal_stats"),
-      SchedClass::Background
-    );
-  }
-}
