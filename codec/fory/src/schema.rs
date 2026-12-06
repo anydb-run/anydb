@@ -2,8 +2,7 @@
 
 use core::{cmp::Ordering, mem};
 
-use anydb_base::ColId;
-use ihash::{HashMap, HashSet, HashSetExt};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
@@ -342,39 +341,13 @@ pub struct FieldDef {
 }
 
 impl FieldDef {
-  /// Builds a tag-identified field.
-  pub fn new(tag: ColId, name: &str, ty: ForyType, nullable: bool) -> Result<Self> {
-    let tag = i32::try_from(tag.get()).map_err(|_| Error::Schema("field tag is outside i32"))?;
-    if tag > MAX_FIELD_ID {
-      return Err(Error::Schema("field tag exceeds the Fory limit"));
-    }
-    let (ty, nullable) = unwrap_optional(ty, nullable);
-    Ok(Self {
-      tag,
-      name: name.to_owned(),
-      ty,
-      nullable,
-    })
-  }
-
-  /// Builds a name-identified field.
-  pub fn by_name(name: &str, ty: ForyType, nullable: bool) -> Self {
-    let (ty, nullable) = unwrap_optional(ty, nullable);
-    Self {
-      tag: -1,
-      name: name.to_owned(),
-      ty,
-      nullable,
-    }
-  }
-
   /// Field metadata for this field.
   pub(crate) fn field_type(&self) -> FieldType {
     self.ty.field_type(self.nullable)
   }
 
   /// Non-negative tag id.
-  pub fn tag_id(&self) -> Option<u32> {
+  pub(crate) fn tag_id(&self) -> Option<u32> {
     u32::try_from(self.tag).ok()
   }
 }
@@ -436,15 +409,13 @@ impl FieldSortKey<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDef {
   /// Fory user type id.
-  pub type_id: u32,
+  pub(crate) type_id: u32,
   /// Message name.
-  pub name: String,
+  pub(crate) name: String,
   /// Fields in canonical wire order.
-  pub field_li: Vec<FieldDef>,
+  pub(crate) field_li: Vec<FieldDef>,
   wire_li: Vec<FieldType>,
-  tag_index: HashMap<u32, usize>,
   snake_name_li: Vec<String>,
-  snake_index: HashMap<String, usize>,
 }
 
 impl TypeDef {
@@ -475,47 +446,28 @@ impl TypeDef {
     field_li: Vec<FieldDef>,
     wire_li: Vec<FieldType>,
   ) -> Self {
-    let mut tag_index = HashMap::default();
-    let mut snake_index = HashMap::default();
-    let mut snake_name_li = Vec::with_capacity(field_li.len());
-    for (index, field) in field_li.iter().enumerate() {
-      if let Some(tag) = field.tag_id() {
-        tag_index.insert(tag, index);
-        snake_name_li.push(String::new());
-        continue;
-      }
-      if field.name.is_empty() {
-        snake_name_li.push(String::new());
-      } else {
-        let snake = to_snake_case(&field.name);
-        snake_index.insert(snake.clone(), index);
-        snake_name_li.push(snake);
-      }
-    }
+    let snake_name_li = field_li
+      .iter()
+      .map(|field| {
+        if field.tag_id().is_some() || field.name.is_empty() {
+          String::new()
+        } else {
+          to_snake_case(&field.name)
+        }
+      })
+      .collect();
     Self {
       type_id,
       name,
       field_li,
       wire_li,
-      tag_index,
       snake_name_li,
-      snake_index,
     }
   }
 
   /// Exact wire type of the field at `index`.
   pub(crate) fn wire_type(&self, index: usize) -> Option<&FieldType> {
     self.wire_li.get(index)
-  }
-
-  /// O(1) lookup of a field index by tag id.
-  pub(crate) fn index_by_tag(&self, tag: u32) -> Option<usize> {
-    self.tag_index.get(&tag).copied()
-  }
-
-  /// O(1) lookup of a field index by its snake_case name.
-  pub fn index_by_snake_name(&self, name: &str) -> Option<usize> {
-    self.snake_index.get(name).copied()
   }
 
   /// Precomputed snake_case name of a name-identified field.

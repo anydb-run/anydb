@@ -1,4 +1,4 @@
-//! Codec, split and frame failures.
+//! Codec and frame failures.
 
 use core::result;
 
@@ -25,10 +25,6 @@ pub enum Error {
   /// Value does not match the declared field type.
   #[error("value: {0}")]
   Value(&'static str),
-
-  /// Split or reassembly failure.
-  #[error("split: {0}")]
-  Split(&'static str),
 
   /// Compression frame failure.
   #[error("frame: {0}")]

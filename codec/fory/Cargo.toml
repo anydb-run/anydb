@@ -1,6 +1,6 @@
 [package]
 name = "anydb_fory"
-description = "Apache Fory Xlang codec with column pruning and shard compression"
+description = "Apache Fory Xlang typed codec and adaptive compression frames"
 keywords = ["fory", "serialization", "codec", "columnar", "compression"]
 categories = ["encoding", "database"]
 version.workspace = true
@@ -19,7 +19,6 @@ ihash = "0.2.5"
 jiff = "1.1.0"
 lz4_flex = "0.14.2"
 anydb_base.workspace = true
-smallvec = "1.16.6"
 sonic-rs = "0.5.12"
 thiserror = "2.0.21"
 uuid = "1.29.3"

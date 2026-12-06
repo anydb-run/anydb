@@ -1,7 +1,6 @@
 //! Fory TypeDef metadata and the streaming reader/writer type tables.
 
 use core::str::from_utf8;
-use std::rc::Rc;
 
 use ihash::HashMap;
 
@@ -253,7 +252,7 @@ fn struct_marker(type_def: &TypeDef) -> u8 {
 
 /// Streaming writer-side metadata table.
 #[derive(Debug, Default)]
-pub struct MetaWrite {
+pub(crate) struct MetaWrite {
   id_map: HashMap<u32, u32>,
   name_map: HashMap<String, u32>,
   next: u32,
@@ -261,7 +260,7 @@ pub struct MetaWrite {
 
 impl MetaWrite {
   /// Writes a struct type header, inlining the TypeDef on first use.
-  pub fn write_type_info(&mut self, out: &mut Vec<u8>, type_def: &TypeDef) -> Result<()> {
+  pub(crate) fn write_type_info(&mut self, out: &mut Vec<u8>, type_def: &TypeDef) -> Result<()> {
     out.push(struct_marker(type_def));
     let named = type_def.is_named();
     let cached = if named {
@@ -292,23 +291,23 @@ impl MetaWrite {
 /// One metadata table slot retaining its TypeDef and struct kind.
 #[derive(Debug, Clone)]
 struct TypeSlot {
-  type_def: Rc<TypeDef>,
+  type_def: TypeDef,
   is_struct: bool,
 }
 
 /// Streaming reader-side metadata table.
 #[derive(Debug, Default)]
-pub struct MetaRead {
+pub(crate) struct MetaRead {
   type_def_li: Vec<TypeSlot>,
 }
 
 /// One inline value type header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WireInfo {
+pub(crate) struct WireInfo {
   /// Wire type id.
   pub(crate) id: u32,
   /// Struct TypeDef index when the value carries metadata.
-  pub type_def: Option<usize>,
+  pub(crate) type_def: Option<usize>,
   /// Numeric user type id carried by kinds that declare one.
   pub(crate) user_type_id: Option<u32>,
 }
@@ -328,7 +327,11 @@ impl MetaRead {
   /// The layout follows Apache Fory Xlang: numeric/typed kinds carry a
   /// `var_u32` user type id, named and compatible kinds carry streaming
   /// `TypeMeta`, and an untyped union carries neither.
-  pub fn read_wire_info(&mut self, reader: &mut Reader<'_>, depth: usize) -> Result<WireInfo> {
+  pub(crate) fn read_wire_info(
+    &mut self,
+    reader: &mut Reader<'_>,
+    depth: usize,
+  ) -> Result<WireInfo> {
     if depth > MAX_DEPTH {
       return Err(Error::Corrupt("metadata nesting exceeds the depth limit"));
     }
@@ -377,7 +380,7 @@ impl MetaRead {
     }
     let type_def = TypeDef::from_reader(reader, depth + 1, is_struct)?;
     self.type_def_li.push(TypeSlot {
-      type_def: Rc::new(type_def),
+      type_def,
       is_struct,
     });
     Ok(WireInfo {
@@ -388,62 +391,11 @@ impl MetaRead {
   }
 
   /// Borrows a decoded TypeDef.
-  pub fn type_def(&self, index: usize) -> Result<&TypeDef> {
+  pub(crate) fn type_def(&self, index: usize) -> Result<&TypeDef> {
     self
       .type_def_li
       .get(index)
-      .map(|slot| slot.type_def.as_ref())
+      .map(|slot| &slot.type_def)
       .ok_or(Error::Corrupt("metadata index is not defined"))
-  }
-
-  /// Clones the shared handle to a decoded TypeDef.
-  pub(crate) fn type_def_rc(&self, index: usize) -> Result<Rc<TypeDef>> {
-    self
-      .type_def_li
-      .get(index)
-      .map(|slot| slot.type_def.clone())
-      .ok_or(Error::Corrupt("metadata index is not defined"))
-  }
-}
-
-/// Catalog of TypeDefs shared out of band by table id and schema version.
-#[derive(Debug, Clone, Default)]
-pub struct TypeCatalog {
-  type_def_map: HashMap<(u64, u32), TypeDef>,
-  id_map: HashMap<u32, TypeDef>,
-}
-
-impl TypeCatalog {
-  /// Empty catalog.
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Registers a schema version for one table.
-  ///
-  /// Table versions are kept apart from nested type registration: the first
-  /// nested definition seen for a type id wins, so registering a newer table
-  /// version never clobbers an older self-referencing lookup.
-  pub fn insert(&mut self, table_id: u64, schema_ver: u32, type_def: TypeDef) {
-    self
-      .id_map
-      .entry(type_def.type_id)
-      .or_insert_with(|| type_def.clone());
-    self.type_def_map.insert((table_id, schema_ver), type_def);
-  }
-
-  /// Registers a nested struct definition by type id.
-  pub fn insert_type(&mut self, type_def: TypeDef) {
-    self.id_map.insert(type_def.type_id, type_def);
-  }
-
-  /// Looks up one table schema version.
-  pub fn get(&self, table_id: u64, schema_ver: u32) -> Option<&TypeDef> {
-    self.type_def_map.get(&(table_id, schema_ver))
-  }
-
-  /// Looks up one nested struct type.
-  pub fn get_type(&self, type_id: u32) -> Option<&TypeDef> {
-    self.id_map.get(&type_id)
   }
 }

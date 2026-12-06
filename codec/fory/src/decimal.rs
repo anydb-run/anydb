@@ -126,30 +126,6 @@ pub(crate) fn read_numeric(reader: &mut Reader<'_>) -> Result<SqlDecimal> {
   }
 }
 
-/// Skips a [`SqlDecimal`] without allocating its magnitude.
-pub(crate) fn skip_numeric(reader: &mut Reader<'_>) -> Result<()> {
-  let scale = reader.read_var_i32()?;
-  if scale > SPECIAL_SCALE {
-    return match scale - SPECIAL_SCALE {
-      1..=3 => Ok(()),
-      _ => Err(Error::Corrupt("decimal special scale is unknown")),
-    };
-  }
-  if !(-SCALE_MAX..=SCALE_MAX).contains(&scale) {
-    return Err(Error::Corrupt("decimal scale exceeds the Fory range"));
-  }
-  let header = reader.read_var_u64()?;
-  if header & 1 == 0 {
-    return Ok(());
-  }
-  let len =
-    usize::try_from((header >> 1) >> 1).map_err(|_| Error::Corrupt("decimal length overflows"))?;
-  if len == 0 || len > MAGNITUDE_MAX {
-    return Err(Error::Corrupt("decimal magnitude length is invalid"));
-  }
-  reader.skip(len)
-}
-
 enum Unscaled {
   Inline(i128),
   Big(BigInt),

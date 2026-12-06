@@ -1,12 +1,10 @@
-//! Pure Rust Apache Fory Xlang codec with Tag-ID column pruning, shared table
-//! TypeDefs, shard splitting and adaptive compression.
+//! Pure Rust Apache Fory Xlang typed codec with adaptive compression frames.
 //!
 //! [`ForyEncode`], [`ForyDecode`] and [`ForyTypeDef`] implement the
-//! self-describing wire format used for cross-language payloads. [`TableCodec`]
-//! adds a catalog-bound row mode that shares the TypeDef graph out of band and
-//! skips unselected columns without allocating values for them. [`SplitHelper`]
-//! and [`Frame`] handle values above the KV single-value limit and optional LZ4
-//! compression.
+//! self-describing wire format used for cross-language payloads.
+//! [`EncodeContext`] and [`DecodeContext`] drive one stream, while [`TypeDef`]
+//! and [`FieldDef`] describe the struct layout. [`Frame`] handles optional LZ4
+//! compression with a CRC32 trailer.
 //!
 //! Every public item is reachable from the crate root. Wire type ids stay in
 //! the [`type_id`] module.
@@ -18,24 +16,12 @@ mod frame;
 mod hash;
 mod ident;
 mod meta;
-mod row;
 mod schema;
-mod split;
 pub mod type_id;
 mod wire;
 
 pub use codec::{DecodeContext, EncodeContext, ForyDecode, ForyEncode, ForyTypeDef};
 pub use error::{Error, Result};
-pub use frame::{
-  COMPRESS_MIN, FRAME_MAGIC, FRAME_RAW_MAX, FRAME_VERSION, Frame, FrameBody, FrameCodec,
-};
+pub use frame::{Frame, FrameBody};
 pub use ident::to_snake_case;
-pub use meta::{MetaRead, MetaWrite, TypeCatalog, WireInfo};
-pub use row::{
-  DecodeSpec, Projection, TableCodec, decode_payload, decode_shared, encode_payload, encode_shared,
-};
 pub use schema::{FieldDef, FieldSortKey, ForyType, TypeDef};
-pub use split::{
-  SPLIT_RECORD_SIZE, SPLIT_VALUE_MAX, SplitHelper, SplitJoiner, SplitPart, SplitRecord,
-};
-pub use wire::Reader;
