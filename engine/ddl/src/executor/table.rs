@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{ColId, DatabaseId, ScopeId, SqlType, TenantId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, IndexState, SchemaDiffKind, TableExtList, TableMeta, db_key,
@@ -535,8 +536,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let (tenant_id, db_id, table_id) =
       (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
     for col in &meta.column_li {
-      if let Ok(key) = anydb_autoid::AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get())
-      {
+      if let Ok(key) = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get()) {
         self.alloc.invalidate(key);
       }
     }
@@ -547,8 +547,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let (tenant_id, db_id, table_id) =
       (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
     for col in &meta.column_li {
-      if let Ok(key) = anydb_autoid::AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get())
-      {
+      if let Ok(key) = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get()) {
         self.alloc.invalidate(key);
         if let Err(err) = self.alloc.remove(key, budget).await {
           warn!(
@@ -567,11 +566,11 @@ impl<B: KvClient> DdlExecutor<B> {
       (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
     for col in &meta.column_li {
       let kind = match col.pg_type {
-        SqlType::Int2 => anydb_autoid::AutoIdKind::Int2,
-        SqlType::Int4 => anydb_autoid::AutoIdKind::Int4,
-        _ => anydb_autoid::AutoIdKind::Int8,
+        SqlType::Int2 => AutoIdKind::Int2,
+        SqlType::Int4 => AutoIdKind::Int4,
+        _ => AutoIdKind::Int8,
       };
-      let key = anydb_autoid::AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get())?;
+      let key = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get())?;
       self.alloc.force_rebase(key, kind, 0, budget).await?;
     }
     Ok(())

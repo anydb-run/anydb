@@ -1,0 +1,56 @@
+//! Shared fixtures for the store integration tests.
+
+use std::error;
+
+use anydb_base::{
+  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+};
+use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_kv::MockCluster;
+use anydb_store::{SqlTxn, SqlTxnCfg};
+
+/// Result type shared by every integration test.
+pub type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Two-column row table, optionally scoped.
+pub fn table_meta(scope: Option<u64>) -> TableMeta {
+  TableMeta {
+    tenant_id: TenantId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
+    name: "t".into(),
+    pg_oid: FIRST_USER_OID,
+    phys_table_id: 1024,
+    scope_id: scope.map(ScopeId::new),
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    column_li: vec![
+      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(2), "name", SqlType::Text),
+    ],
+    constraint_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+/// One row with id `1` and name `alpha`.
+pub fn row_a() -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Text("alpha".into())),
+  ]
+}
+
+/// Starts a mock transaction against `cluster`.
+pub async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn error::Error>> {
+  let codec = cluster.codec("anydb")?;
+  Ok(SqlTxn::begin_mock(cluster.clone(), codec, cfg).await?)
+}

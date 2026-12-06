@@ -1,0 +1,394 @@
+//! Index specification, expression, pushdown and admin-check tests.
+
+use std::error;
+
+use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TenantId};
+use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
+use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_index::{
+  Handle, IndexSpec, Maintainer, Row, ScalarValue, admin_check_index, compile_expr, encode_expr,
+  is_tikv_index_wire, supports_tikv_index_pushdown_type_li,
+};
+
+mod support;
+
+use support::{row, unique_spec};
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[test]
+fn null_distinct_allow_repeat_null_while_not_distinct_conflict() -> TestResult {
+  let distinct = unique_spec(false);
+  let first_row = Row::new().with_field(ColId::new(1), OwnedDatum::Null);
+  let second_row = Row::new().with_field(ColId::new(1), OwnedDatum::Null);
+  let first = distinct
+    .entry(&first_row, &Handle::Int(1))?
+    .ok_or("missing entry")?;
+  let second = distinct
+    .entry(&second_row, &Handle::Int(2))?
+    .ok_or("missing entry")?;
+  assert_ne!(first.key, second.key);
+  assert_eq!(first.value, vec![0x01]);
+  assert_eq!(distinct.decode(&first)?.handle, Handle::Int(1));
+  assert_eq!(distinct.decode(&second)?.handle, Handle::Int(2));
+
+  let not_distinct = unique_spec(true);
+  let first = not_distinct
+    .entry(&first_row, &Handle::Int(1))?
+    .ok_or("missing entry")?;
+  let second = not_distinct
+    .entry(&second_row, &Handle::Int(2))?
+    .ok_or("missing entry")?;
+  assert_eq!(first.key, second.key);
+  assert_eq!(not_distinct.decode(&first)?.handle, Handle::Int(1));
+  assert_eq!(not_distinct.decode(&second)?.handle, Handle::Int(2));
+  Ok(())
+}
+
+#[test]
+fn unique_null_distinct_with_include_preserves_payload() -> TestResult {
+  let spec = unique_spec(false).with_include(vec![ColId::new(2)]);
+  let first_row = Row::new()
+    .with_field(ColId::new(1), OwnedDatum::Null)
+    .with_field(ColId::new(2), OwnedDatum::Text("left".into()));
+  let second_row = Row::new()
+    .with_field(ColId::new(1), OwnedDatum::Null)
+    .with_field(ColId::new(2), OwnedDatum::Text("right".into()));
+  let first = spec
+    .entry(&first_row, &Handle::Int(1))?
+    .ok_or("missing entry")?;
+  let second = spec
+    .entry(&second_row, &Handle::Int(2))?
+    .ok_or("missing entry")?;
+  assert_ne!(first.key, second.key);
+  assert_eq!(first.value.first(), Some(&0x02));
+  let decoded = spec.decode(&first)?;
+  assert_eq!(decoded.include_li, vec![ScalarValue::Raw(b"left".to_vec())]);
+  assert_eq!(decoded.handle, Handle::Int(1));
+  Ok(())
+}
+
+#[test]
+fn include_col_decode_without_table_lookup() -> TestResult {
+  let spec = IndexSpec::new(
+    TenantId::new(1),
+    2048,
+    None,
+    IndexId::new(3),
+    vec![ColId::new(1)],
+  )
+  .with_include(vec![ColId::new(2)]);
+  let base = row(b"pk", 5, "abc");
+  let entry = spec.entry(&base, &Handle::Int(5))?.ok_or("missing entry")?;
+  assert_eq!(entry.value.first(), Some(&0x02));
+  let decoded = spec.decode(&entry)?;
+  assert_eq!(decoded.key_li, vec![ScalarValue::Int(5)]);
+  assert_eq!(decoded.include_li, vec![ScalarValue::Raw(b"abc".to_vec())]);
+  assert_eq!(decoded.handle, Handle::Int(5));
+
+  let mut meta = IndexMeta::new(IndexId::new(3), "cover", 16_384, vec![ColId::new(1)]);
+  meta.include_col_li = vec![ColId::new(2)];
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
+  meta.include_col_li.clear();
+  assert!(supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
+  Ok(())
+}
+
+#[test]
+fn partial_and_expression_index_handle_update_transition() -> TestResult {
+  let predicate_node = [
+    ExprNode::Column(0),
+    ExprNode::Int8(10),
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let predicate = compile_expr(
+    &encode_expr(&predicate_node, &[], ExprId(2))?,
+    vec![ColId::new(1)],
+  )?;
+  let spec = IndexSpec::new(
+    TenantId::new(1),
+    2048,
+    None,
+    IndexId::new(4),
+    vec![ColId::new(1)],
+  )
+  .with_state(IndexState::WriteOnly)
+  .with_predicate(predicate);
+  let maintainer = Maintainer::new(&spec);
+
+  let small = row(b"a", 5, "x");
+  let large = row(b"b", 11, "y");
+  let become_visible = maintainer.on_update(&small, &Handle::Int(5), &large, &Handle::Int(11))?;
+  assert_eq!(become_visible.len(), 1);
+  assert!(become_visible[0].value.is_some());
+  let become_hidden = maintainer.on_update(&large, &Handle::Int(11), &small, &Handle::Int(5))?;
+  assert_eq!(become_hidden.len(), 1);
+  assert!(become_hidden[0].value.is_none());
+
+  let expr_node = [
+    ExprNode::Column(0),
+    ExprNode::Int8(1),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let expr = compile_expr(
+    &encode_expr(&expr_node, &[], ExprId(2))?,
+    vec![ColId::new(1)],
+  )?;
+  let expr_spec = IndexSpec::new(TenantId::new(1), 2048, None, IndexId::new(5), Vec::new())
+    .with_unique(true)
+    .with_expression(expr);
+  let entry = expr_spec
+    .entry(&small, &Handle::Int(5))?
+    .ok_or("missing expression entry")?;
+  assert_eq!(expr_spec.decode(&entry)?.key_li, vec![ScalarValue::Int(6)]);
+  Ok(())
+}
+
+#[test]
+fn expression_text_literal_roundtrip_via_param_arena() -> TestResult {
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Text("ACTIVE"),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let plan = compile_expr(&encode_expr(&node_li, &[], ExprId(2))?, vec![ColId::new(2)])?;
+  let base = row(b"pk", 1, "ACTIVE");
+  assert!(plan.matches(&base)?);
+  let other = row(b"pk", 1, "inactive");
+  assert!(!plan.matches(&other)?);
+  Ok(())
+}
+
+#[test]
+fn every_binary_and_unary_operator_roundtrips_through_the_stable_wire_code() -> TestResult {
+  use anydb_expr::UnaryOp;
+
+  let binary_li = [
+    BinaryOp::Add,
+    BinaryOp::Sub,
+    BinaryOp::Mul,
+    BinaryOp::Div,
+    BinaryOp::Mod,
+    BinaryOp::BitAnd,
+    BinaryOp::BitOr,
+    BinaryOp::BitXor,
+    BinaryOp::Shl,
+    BinaryOp::Shr,
+    BinaryOp::Concat,
+    BinaryOp::Eq,
+    BinaryOp::Ne,
+    BinaryOp::Lt,
+    BinaryOp::Le,
+    BinaryOp::Gt,
+    BinaryOp::Ge,
+    BinaryOp::Like,
+    BinaryOp::LikeInsensitive,
+    BinaryOp::SimilarTo,
+    BinaryOp::RegexMatch,
+    BinaryOp::RegexMatchInsensitive,
+  ];
+  for op in binary_li {
+    let node_li = [
+      ExprNode::Int8(1),
+      ExprNode::Int8(2),
+      ExprNode::Binary {
+        op,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    let plan = compile_expr(&encode_expr(&node_li, &[], ExprId(2))?, Vec::new())?;
+    match &plan.node_li()[2] {
+      ExprNode::Binary { op: decoded, .. } => assert_eq!(*decoded, op),
+      other => return Err(format!("unexpected node {other:?}").into()),
+    }
+  }
+  let unary_li = [
+    UnaryOp::Neg,
+    UnaryOp::Not,
+    UnaryOp::BitNot,
+    UnaryOp::Abs,
+    UnaryOp::IsNull,
+    UnaryOp::IsNotNull,
+    UnaryOp::IsTrue,
+    UnaryOp::IsFalse,
+    UnaryOp::IsUnknown,
+  ];
+  for op in unary_li {
+    let node_li = [ExprNode::Int8(1), ExprNode::Unary { op, arg: ExprId(0) }];
+    let plan = compile_expr(&encode_expr(&node_li, &[], ExprId(1))?, Vec::new())?;
+    match &plan.node_li()[1] {
+      ExprNode::Unary { op: decoded, .. } => assert_eq!(*decoded, op),
+      other => return Err(format!("unexpected node {other:?}").into()),
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn case_with_odd_branch_count_is_rejected() -> TestResult {
+  let node_li = [
+    ExprNode::Bool(true),
+    ExprNode::Int8(1),
+    ExprNode::Case {
+      when_li: 0..1,
+      default: ExprId(1),
+    },
+  ];
+  let err = compile_expr(&encode_expr(&node_li, &[ExprId(0)], ExprId(2))?, Vec::new()).err();
+  assert!(err.is_some());
+  Ok(())
+}
+
+#[test]
+fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
+  let mut meta = IndexMeta::new(IndexId::new(3), "cover", 16_384, vec![ColId::new(1)]);
+  assert!(supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8, SqlType::Text]
+  ));
+  assert!(is_tikv_index_wire(SqlType::Uuid));
+  // Temporal, decimal, network and container encodings stay on the local path.
+  for kind in [
+    SqlType::Date,
+    SqlType::Time,
+    SqlType::Timestamp,
+    SqlType::Numeric,
+    SqlType::Jsonb,
+    SqlType::Inet,
+    SqlType::Int128,
+    SqlType::Int4Array,
+  ] {
+    assert!(!is_tikv_index_wire(kind), "{kind:?}");
+    assert!(!supports_tikv_index_pushdown_type_li(&meta, &[kind]));
+  }
+
+  meta.state = IndexState::WriteOnly;
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
+  meta.state = IndexState::Public;
+  meta.key_attr_li.push(IndexKeyAttr::new("c", ""));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
+  meta.key_attr_li.clear();
+  meta.expr_raw = Some(vec![0x58, 0x45]);
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
+  meta.expr_raw = None;
+  meta.include_col_li.push(ColId::new(2));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8]
+  ));
+  meta.include_col_li.clear();
+  assert!(!supports_tikv_index_pushdown_type_li(&meta, &[]));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8, SqlType::Text]
+  ));
+
+  let meta_empty = IndexMeta::new(IndexId::new(4), "empty", 16_384, Vec::new());
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta_empty,
+    &[SqlType::Int8]
+  ));
+  assert!(!supports_tikv_index_pushdown_type_li(&meta_empty, &[]));
+  Ok(())
+}
+
+#[test]
+fn index_spec_preserves_and_validates_key_attributes() -> TestResult {
+  let mut meta = IndexMeta::new(IndexId::new(3), "attr", 16_384, vec![ColId::new(1)]);
+  meta.key_attr_li = vec![IndexKeyAttr::new("c", "")];
+  let spec = IndexSpec::from_meta(TenantId::new(1), 1024, None, &meta, None, None)?;
+  assert_eq!(spec.key_attr_li.len(), 1);
+  assert_eq!(spec.key_attr_li[0].collation.as_str(), "c");
+
+  meta.key_attr_li = vec![IndexKeyAttr::new("c", ""), IndexKeyAttr::new("d", "")];
+  assert!(
+    IndexSpec::from_meta(TenantId::new(1), 1024, None, &meta, None, None).is_err(),
+    "misaligned key attributes were accepted"
+  );
+
+  let mut expr_meta = IndexMeta::new(IndexId::new(4), "expr", 16_384, Vec::new());
+  expr_meta.expr_raw = Some(vec![0x58, 0x45]);
+  expr_meta.key_attr_li = vec![IndexKeyAttr::new("c", "")];
+  let expr_node = [
+    ExprNode::Column(0),
+    ExprNode::Int8(1),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let expr = compile_expr(
+    &encode_expr(&expr_node, &[], ExprId(2))?,
+    vec![ColId::new(1)],
+  )?;
+  assert!(
+    IndexSpec::from_meta(TenantId::new(1), 1024, None, &expr_meta, None, Some(expr)).is_err(),
+    "expression index accepted key attributes"
+  );
+  Ok(())
+}
+
+#[test]
+fn admin_check_flag_duplicate_unique() -> TestResult {
+  let spec = unique_spec(false);
+  let first_row = row(b"a", 7, "x");
+  let second_row = row(b"b", 7, "y");
+  let second = spec
+    .entry(&second_row, &Handle::Int(2))?
+    .ok_or("missing entry")?;
+  let entry_li = vec![(second.key, second.value)];
+  let row_li = vec![(first_row, Handle::Int(1)), (second_row, Handle::Int(2))];
+  let report = admin_check_index(&spec, &row_li, &entry_li)?;
+  assert_eq!(report.mismatch_n, 1);
+  assert!(!report.is_clean());
+  Ok(())
+}
+
+#[test]
+fn admin_check_flags_duplicate_stored_entries() -> TestResult {
+  let spec = unique_spec(false);
+  let base = row(b"a", 7, "x");
+  let entry = spec.entry(&base, &Handle::Int(1))?.ok_or("missing entry")?;
+  let entry_li = vec![
+    (entry.key.clone(), entry.value.clone()),
+    (entry.key, entry.value),
+  ];
+  let row_li = vec![(base, Handle::Int(1))];
+  let report = admin_check_index(&spec, &row_li, &entry_li)?;
+  assert_eq!(report.mismatch_n, 1);
+  assert!(!report.is_clean());
+  Ok(())
+}

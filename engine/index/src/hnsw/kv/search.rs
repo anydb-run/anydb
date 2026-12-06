@@ -18,6 +18,9 @@ use crate::{
   },
 };
 
+/// Bound on nodes visited while recovering a live entry through tombstones.
+const ENTRY_FALLBACK_CAP: usize = 256;
+
 impl<B: KvClient> KvHnswIndex<B> {
   /// Searches at a fresh snapshot timestamp.
   pub async fn search(
@@ -312,7 +315,9 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// nearest live neighbor.
   ///
   /// `reference` is the query vector for a search and `None` for a merge,
-  /// which falls back to the stored entry vector.
+  /// which falls back to the stored entry vector. A merge also recovers an
+  /// entry that is more than one hop away when every direct neighbor is
+  /// tombstoned, so resetting the state row can never strand a live graph.
   pub(super) async fn entry_live(
     &self,
     reference: Option<&[f32]>,
@@ -321,6 +326,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     config: HnswConfig,
     ctx: ReadCtx<'_>,
   ) -> Result<Option<(u64, usize)>> {
+    let merge_path = reference.is_none();
     let entry_level = level_of(entry, config.m, config.max_level);
     let top = top_level.min(config.max_level).max(entry_level);
     let data = self
@@ -379,6 +385,66 @@ impl<B: KvClient> KvHnswIndex<B> {
         }
       }
     }
+    if best.is_none() && merge_path {
+      return self.entry_fallback(entry, config, ctx).await;
+    }
     Ok(best.map(|(neighbor, level, _)| (neighbor, level)))
+  }
+
+  /// Recovers a live entry reachable through tombstoned nodes.
+  ///
+  /// Tombstoned nodes keep their adjacency rows until the merge cleanup
+  /// deletes them, so a bounded breadth-first walk can reach a live node two
+  /// or more hops away. The highest live level wins, then the smallest
+  /// identifier, mirroring the direct-neighbor choice.
+  async fn entry_fallback(
+    &self,
+    entry: u64,
+    config: HnswConfig,
+    ctx: ReadCtx<'_>,
+  ) -> Result<Option<(u64, usize)>> {
+    let mut visited: HashSet<u64> = HashSet::new();
+    visited.insert(entry);
+    let mut frontier = vec![entry];
+    let mut visited_n = 0_usize;
+    while !frontier.is_empty() && visited_n < ENTRY_FALLBACK_CAP {
+      let data_li = self.load_node_li(0, &frontier, ctx).await?;
+      let mut next = Vec::new();
+      let mut best: Option<(u64, usize)> = None;
+      for node in frontier.drain(..) {
+        visited_n += 1;
+        let Some(data) = data_li.get(&node) else {
+          continue;
+        };
+        if !data.tombstone && data.vector.is_some() {
+          let level = level_of(node, config.m, config.max_level);
+          let replace = match best {
+            None => true,
+            Some((best_id, best_level)) => {
+              level > best_level || (level == best_level && node < best_id)
+            }
+          };
+          if replace {
+            best = Some((node, level));
+          }
+        }
+        let Some(neighbor_li) = &data.neighbor_li else {
+          continue;
+        };
+        for neighbor in neighbor_li.iter() {
+          if visited_n + next.len() >= ENTRY_FALLBACK_CAP {
+            break;
+          }
+          if visited.insert(*neighbor) {
+            next.push(*neighbor);
+          }
+        }
+      }
+      if let Some(best) = best {
+        return Ok(Some(best));
+      }
+      frontier = next;
+    }
+    Ok(None)
   }
 }

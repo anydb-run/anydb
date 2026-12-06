@@ -1,0 +1,374 @@
+//! Row v2 encoding, decoding, checksums and catalog descriptor roundtrips.
+
+use std::error;
+
+use anydb_base::{
+  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+};
+use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta, obj_key};
+use anydb_store::{decode_row, encode_row};
+use anydb_tuple::{
+  Error as TupleError, RowChecksumSpec, RowColumn, RowV2, encode_row as encode_row_v2,
+  encode_row_with_checksum_stream,
+};
+use crc32fast::Hasher;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn table_meta(scope: Option<u64>) -> TableMeta {
+  TableMeta {
+    tenant_id: TenantId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
+    name: "t".into(),
+    pg_oid: FIRST_USER_OID,
+    phys_table_id: 1024,
+    scope_id: scope.map(ScopeId::new),
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    column_li: vec![
+      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(2), "name", SqlType::Text),
+    ],
+    constraint_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+fn row_a() -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Text("alpha".into())),
+  ]
+}
+
+#[test]
+fn row_v2_roundtrip_default_backfill_and_checksum() -> TestResult {
+  let mut meta = table_meta(None);
+  let mut big = ColumnMeta::new(ColId::new(300), "big", SqlType::Int4);
+  big.default_val = Some(OwnedDatum::Int4(7));
+  meta.column_li.push(big);
+  let raw = encode_row(&[
+    (ColId::new(1), OwnedDatum::Int8(9)),
+    (ColId::new(2), OwnedDatum::Text("beta".into())),
+    (ColId::new(300), OwnedDatum::Int4(11)),
+  ])?;
+  assert_eq!(raw[1] & 0x01, 1);
+  let value_li = decode_row(
+    &raw,
+    &[ColId::new(1), ColId::new(2), ColId::new(300)],
+    &meta,
+  )?;
+  assert_eq!(value_li[0].1, OwnedDatum::Int8(9));
+  assert_eq!(value_li[1].1, OwnedDatum::Text("beta".into()));
+  assert_eq!(value_li[2].1, OwnedDatum::Int4(11));
+
+  // A historical row that predates column 300 is filled from the catalog
+  // default without rewriting the payload.
+  let old_raw = encode_row(&row_a())?;
+  let backfilled = decode_row(&old_raw, &[ColId::new(300)], &meta)?;
+  assert_eq!(backfilled[0].1, OwnedDatum::Int4(7));
+  assert_eq!(backfilled[0].0, ColId::new(300));
+
+  let mut corrupt = old_raw;
+  let last = corrupt.len() - 6;
+  corrupt[last] ^= 0xFF;
+  let err = decode_row(&corrupt, &[ColId::new(1)], &meta).err();
+  assert!(err.is_some());
+  Ok(())
+}
+
+#[test]
+fn row_v2_payloads_are_tagless_and_checksum_matches_tikv() -> TestResult {
+  // A signed integer uses its minimal little-endian width; a v1 datum tag or
+  // varint here would make TiKV decode 42 as 21512.
+  let row = encode_row(&[
+    (ColId::new(1), OwnedDatum::Int8(42)),
+    (ColId::new(2), OwnedDatum::Text("hi".into())),
+    (ColId::new(3), OwnedDatum::Vector(vec![1.5, -2.0])),
+  ])?;
+  let parsed = RowV2::parse(&row)?;
+  assert_eq!(parsed.get(1)?, Some([42_u8].as_slice()));
+  assert_eq!(parsed.get(2)?, Some(b"hi".as_slice()));
+  let vector_raw = parsed.get(3)?.ok_or("missing vector")?;
+  let mut expected_vector = 2_u32.to_le_bytes().to_vec();
+  expected_vector.extend_from_slice(&1.5_f32.to_le_bytes());
+  expected_vector.extend_from_slice(&(-2.0_f32).to_le_bytes());
+  assert_eq!(vector_raw, expected_vector.as_slice());
+
+  // Canonical checksum bytes: i64_le/u64_le for integers, u32_le(len) || raw
+  // for variable-length values, matching TiKV's `encode_for_checksum`.
+  let mut hasher = Hasher::new();
+  hasher.update(&42_u64.to_le_bytes());
+  hasher.update(&2_u32.to_le_bytes());
+  hasher.update(b"hi");
+  hasher.update(&u32::try_from(expected_vector.len())?.to_le_bytes());
+  hasher.update(&expected_vector);
+  let trailer = &row[row.len() - 5..];
+  assert_eq!(
+    u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
+    hasher.finalize()
+  );
+  Ok(())
+}
+
+#[test]
+fn partial_projection_hashes_raw_slices_without_decoding_other_columns() -> TestResult {
+  let mut meta = table_meta(None);
+  meta.column_li = vec![
+    ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+    ColumnMeta::new(ColId::new(2), "bad", SqlType::Text),
+    ColumnMeta::new(ColId::new(3), "big", SqlType::Text),
+    ColumnMeta::new(ColId::new(4), "emb", SqlType::Vector),
+  ];
+  let id_raw = [42_u8];
+  // Invalid UTF-8: decoding column 2 must fail, but a projection that does not
+  // ask for it must never touch the payload.
+  let bad_raw = [0xFF_u8, 0xFE];
+  let big_raw = vec![b'x'; 64 * 1024];
+  let mut vector_raw = 2_u32.to_le_bytes().to_vec();
+  vector_raw.extend_from_slice(&1.5_f32.to_le_bytes());
+  vector_raw.extend_from_slice(&(-2.0_f32).to_le_bytes());
+  let col_li = [
+    RowColumn::new(1, Some(id_raw.as_slice())),
+    RowColumn::new(2, Some(bad_raw.as_slice())),
+    RowColumn::new(3, Some(big_raw.as_slice())),
+    RowColumn::new(4, Some(vector_raw.as_slice())),
+  ];
+  let raw =
+    encode_row_with_checksum_stream(&col_li, RowChecksumSpec::new(0, None), |id, value, sink| {
+      if id == 1 {
+        sink.update(&42_u64.to_le_bytes());
+      } else {
+        let len = u32::try_from(value.len()).map_err(|_| TupleError::InvalidLength {
+          kind: "test column",
+          actual: value.len(),
+        })?;
+        sink.update(&len.to_le_bytes());
+        sink.update(value);
+      }
+      Ok(())
+    })?;
+  let projected = decode_row(&raw, &[ColId::new(1)], &meta)?;
+  assert_eq!(projected, vec![(ColId::new(1), OwnedDatum::Int8(42))]);
+  // Asking for the invalid text column still reports the corrupt payload.
+  assert!(decode_row(&raw, &[ColId::new(2)], &meta).is_err());
+  let vector = decode_row(&raw, &[ColId::new(4)], &meta)?;
+  assert_eq!(
+    vector,
+    vec![(ColId::new(4), OwnedDatum::Vector(vec![1.5_f32, -2.0_f32]))]
+  );
+  Ok(())
+}
+
+#[test]
+fn row_v2_decode_reads_the_tagless_layout() -> TestResult {
+  let mut meta = table_meta(None);
+  meta
+    .column_li
+    .push(ColumnMeta::new(ColId::new(3), "emb", SqlType::Vector));
+  let raw = encode_row(&[
+    (ColId::new(1), OwnedDatum::Int8(-7)),
+    (ColId::new(2), OwnedDatum::Text("payload".into())),
+    (ColId::new(3), OwnedDatum::Vector(vec![0.5, 4.0, -1.0])),
+  ])?;
+  let value_li = decode_row(&raw, &[ColId::new(1), ColId::new(2), ColId::new(3)], &meta)?;
+  assert_eq!(value_li[0].1, OwnedDatum::Int8(-7));
+  assert_eq!(value_li[1].1, OwnedDatum::Text("payload".into()));
+  assert_eq!(value_li[2].1, OwnedDatum::Vector(vec![0.5, 4.0, -1.0]));
+  Ok(())
+}
+
+#[test]
+fn float_v2_payload_requires_eight_byte_width() -> TestResult {
+  let mut meta = table_meta(None);
+  meta.column_li = vec![ColumnMeta::new(ColId::new(1), "score", SqlType::Float8)];
+  let raw = encode_row_v2(&[RowColumn::new(1, Some(&[0_u8; 9]))])?;
+  assert!(decode_row(&raw, &[ColId::new(1)], &meta).is_err());
+  Ok(())
+}
+
+#[test]
+fn row_v2_round_trip_extension_types_and_arrays() {
+  use anydb_base::SqlArray;
+
+  let spec_li = [
+    (1, "pk", SqlType::Int8, None),
+    (2, "c_i8", SqlType::Int1, None),
+    (3, "c_u8", SqlType::Uint1, None),
+    (4, "c_u16", SqlType::Uint2, None),
+    (5, "c_u32", SqlType::Uint4, None),
+    (6, "c_u64", SqlType::Uint8, None),
+    (7, "c_i128", SqlType::Int128, None),
+    (8, "c_u128", SqlType::Uint128, None),
+    (9, "c_vec", SqlType::Vector, None),
+    (10, "c_i8a", SqlType::AnyArray, Some(SqlType::Int1)),
+    (11, "c_u64a", SqlType::AnyArray, Some(SqlType::Uint8)),
+    (12, "c_i128a", SqlType::AnyArray, Some(SqlType::Int128)),
+    (13, "c_u128a", SqlType::AnyArray, Some(SqlType::Uint128)),
+    (14, "c_veca", SqlType::AnyArray, Some(SqlType::Vector)),
+  ];
+  let mut col_li = Vec::with_capacity(spec_li.len());
+  for (id, name, ty, elem) in spec_li {
+    let mut col = ColumnMeta::new(ColId::new(id), name, ty);
+    if let Some(elem_ty) = elem {
+      col = col.with_elem_type(elem_ty);
+    }
+    col_li.push(col);
+  }
+  let mut meta = table_meta(None);
+  meta.name = "ext_all".into();
+  meta.column_li = col_li;
+
+  let i8_arr = SqlArray::from_owned_slice(
+    SqlType::Int1,
+    &[OwnedDatum::Int1(i8::MIN), OwnedDatum::Null],
+  )
+  .unwrap();
+  let u64_arr = SqlArray::from_owned_slice(SqlType::Uint8, &[OwnedDatum::Uint8(u64::MAX)]).unwrap();
+  let i128_arr =
+    SqlArray::from_owned_slice(SqlType::Int128, &[OwnedDatum::Int128(i128::MIN)]).unwrap();
+  let u128_arr =
+    SqlArray::from_owned_slice(SqlType::Uint128, &[OwnedDatum::Uint128(u128::MAX)]).unwrap();
+  let vec_arr =
+    SqlArray::from_owned_slice(SqlType::Vector, &[OwnedDatum::Vector(vec![1.5, -2.5])]).unwrap();
+
+  let row_val_li = vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Int1(i8::MIN)),
+    (ColId::new(3), OwnedDatum::Uint1(u8::MAX)),
+    (ColId::new(4), OwnedDatum::Uint2(u16::MAX)),
+    (ColId::new(5), OwnedDatum::Uint4(u32::MAX)),
+    (ColId::new(6), OwnedDatum::Uint8(u64::MAX)),
+    (ColId::new(7), OwnedDatum::Int128(i128::MIN)),
+    (ColId::new(8), OwnedDatum::Uint128(u128::MAX)),
+    (ColId::new(9), OwnedDatum::Vector(vec![0.25, -0.5, 1.25])),
+    (ColId::new(10), OwnedDatum::Array(i8_arr)),
+    (ColId::new(11), OwnedDatum::Array(u64_arr)),
+    (ColId::new(12), OwnedDatum::Array(i128_arr)),
+    (ColId::new(13), OwnedDatum::Array(u128_arr)),
+    (ColId::new(14), OwnedDatum::Array(vec_arr)),
+  ];
+  let encoded = encode_row(&row_val_li).unwrap();
+  let proj: Vec<ColId> = spec_li.iter().map(|(id, ..)| ColId::new(*id)).collect();
+  let decoded = decode_row(&encoded, &proj, &meta).unwrap();
+  assert_eq!(decoded, row_val_li);
+}
+
+#[test]
+fn row_v2_native_temporal_and_decimal_roundtrip() -> TestResult {
+  use anydb_base::SqlDecimal;
+  use jiff::Timestamp as JiffTimestamp;
+
+  let mut meta = table_meta(None);
+  meta.column_li = vec![
+    ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+    ColumnMeta::new(ColId::new(2), "d", SqlType::Date),
+    ColumnMeta::new(ColId::new(3), "t", SqlType::Time),
+    ColumnMeta::new(ColId::new(4), "ts", SqlType::Timestamp),
+    ColumnMeta::new(ColId::new(5), "n", SqlType::Numeric),
+  ];
+  let stamp = JiffTimestamp::from_microsecond(1_700_000_000_123_456)?;
+  let numeric: SqlDecimal = "123.4500".parse()?;
+  let value_li = vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Date(19_000)),
+    (ColId::new(3), OwnedDatum::Time(12_345_678)),
+    (ColId::new(4), OwnedDatum::Timestamp(stamp)),
+    (ColId::new(5), OwnedDatum::Numeric(numeric)),
+  ];
+  let projection: Vec<ColId> = value_li.iter().map(|(id, _)| *id).collect();
+  let raw = encode_row(&value_li)?;
+  // `decode_row` verifies the CRC32 trailer by default.
+  let decoded = decode_row(&raw, &projection, &meta)?;
+  assert_eq!(decoded, value_li);
+  Ok(())
+}
+
+#[test]
+fn row_v2_extension_types_and_concrete_arrays_roundtrip() -> TestResult {
+  use anydb_base::SqlArray;
+
+  let mut meta = table_meta(None);
+  meta.column_li = vec![
+    ColumnMeta::new(ColId::new(1), "year", SqlType::Year),
+    ColumnMeta::new(ColId::new(2), "set64", SqlType::Set64),
+    ColumnMeta::new(ColId::new(3), "bf", SqlType::BinaryFloat),
+    ColumnMeta::new(ColId::new(4), "bd", SqlType::BinaryDouble),
+    ColumnMeta::new(ColId::new(5), "clob", SqlType::Clob),
+    ColumnMeta::new(ColId::new(6), "raw", SqlType::Raw),
+    ColumnMeta::new(ColId::new(7), "blob", SqlType::Blob),
+    ColumnMeta::new(ColId::new(8), "arr", SqlType::Int4Array),
+  ];
+  let array =
+    SqlArray::from_owned_slice(SqlType::Int4, &[OwnedDatum::Int4(1), OwnedDatum::Int4(-2)])?;
+  let value_li = vec![
+    (ColId::new(1), OwnedDatum::Int2(2024)),
+    (ColId::new(2), OwnedDatum::Uint8(7)),
+    (ColId::new(3), OwnedDatum::Float4(1.25)),
+    (ColId::new(4), OwnedDatum::Float8(-2.5)),
+    (ColId::new(5), OwnedDatum::Text("clob".into())),
+    (ColId::new(6), OwnedDatum::Bytea(vec![1, 2, 3].into())),
+    (ColId::new(7), OwnedDatum::Bytea(vec![4, 5].into())),
+    (ColId::new(8), OwnedDatum::Array(array)),
+  ];
+  let projection: Vec<ColId> = value_li.iter().map(|(id, _)| *id).collect();
+  let raw = encode_row(&value_li)?;
+  let decoded = decode_row(&raw, &projection, &meta)?;
+  assert_eq!(decoded, value_li);
+  Ok(())
+}
+
+#[test]
+fn corrupt_integer_width_is_rejected_instead_of_truncated() -> TestResult {
+  let mut meta = table_meta(None);
+  meta.column_li = vec![ColumnMeta::new(ColId::new(1), "x", SqlType::Int1)];
+  let raw = encode_row(&[(ColId::new(1), OwnedDatum::Int2(300))])?;
+  assert!(decode_row(&raw, &[ColId::new(1)], &meta).is_err());
+  Ok(())
+}
+
+#[test]
+fn decode_epoch_rejects_corrupt_width() -> TestResult {
+  assert_eq!(anydb_store::decode_epoch(None)?, 0);
+  assert_eq!(anydb_store::decode_epoch(Some(&7_u64.to_be_bytes()))?, 7);
+  assert!(anydb_store::decode_epoch(Some(&[1, 2, 3])).is_err());
+  Ok(())
+}
+
+#[test]
+fn catalog_meta_key_roundtrips_through_encoded_descriptor() -> TestResult {
+  let meta = table_meta(Some(5));
+  let raw = meta.encode(7)?;
+  let decoded = TableMeta::decode(&raw)?;
+  assert_eq!(decoded.scope_id, meta.scope_id);
+  assert_eq!(decoded.table_version, meta.table_version);
+  assert!(obj_key(1, 2, 3, 4).starts_with(b"t"));
+  Ok(())
+}
+
+#[test]
+fn numeric_non_finite_and_wide_values_stay_lossless_locally() -> TestResult {
+  use anydb_base::SqlDecimal;
+
+  let mut meta = table_meta(None);
+  meta.column_li = vec![ColumnMeta::new(ColId::new(1), "n", SqlType::Numeric)];
+  let nan: SqlDecimal = "NaN".parse()?;
+  let wide: SqlDecimal = format!("1{}", "0".repeat(80)).parse()?;
+  let tiny: SqlDecimal = "0.0000000000000000000000000000001".parse()?;
+  for value in [nan, wide, tiny] {
+    let row = vec![(ColId::new(1), OwnedDatum::Numeric(value))];
+    let raw = encode_row(&row)?;
+    let decoded = decode_row(&raw, &[ColId::new(1)], &meta)?;
+    assert_eq!(decoded, row);
+  }
+  Ok(())
+}

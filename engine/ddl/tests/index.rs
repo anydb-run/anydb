@@ -409,6 +409,45 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
 }
 
 #[test]
+fn drop_index_persists_removal_of_an_already_absent_entry() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let mut meta = table_meta(1, 9, 2304, None);
+    let index_id = IndexId::new(17);
+    let mut index = IndexMeta::new(
+      index_id,
+      "idx_absent",
+      FIRST_USER_OID + 46,
+      vec![ColId::new(2)],
+    );
+    index.state = IndexState::Absent;
+    meta.index_li.push(index);
+    let abort = abort_token();
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+    let report = executor.drop_index(&meta, index_id, call(&abort)).await?;
+    assert!(report.state_li.is_empty());
+    assert!(report.meta.index(index_id).is_none());
+    // The descriptor removal must reach disk, not only the returned report.
+    let on_disk = load_table(
+      &backend(&cluster)?,
+      1,
+      DB_ID,
+      SCHEMA_ID,
+      9,
+      TimeoutBudget::empty(),
+    )
+    .await?
+    .ok_or("missing table")?;
+    assert!(on_disk.index(index_id).is_none());
+    assert_eq!(on_disk.table_version, report.meta.table_version);
+    Ok(())
+  })
+}
+
+#[test]
 fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -538,13 +577,13 @@ fn backfill_scans_each_region_with_internal_source() -> TestResult {
     );
     // Coordination scans use their own page; every backfill page stays bounded
     // by the requested batch of four.
-    let backfill_limits: Vec<u32> = cluster
+    let backfill_limit_li: Vec<u32> = cluster
       .scan_limit_li()
       .into_iter()
       .filter(|limit| *limit <= 4)
       .collect();
-    assert_eq!(backfill_limits.len(), 2);
-    assert!(backfill_limits.iter().all(|limit| *limit <= 4));
+    assert_eq!(backfill_limit_li.len(), 2);
+    assert!(backfill_limit_li.iter().all(|limit| *limit <= 4));
     let backfilled = TableStore::new(report.meta, ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=6 {

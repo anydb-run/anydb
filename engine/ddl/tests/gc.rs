@@ -6,14 +6,15 @@ use anydb_base::{
   ColId, IndexId, LeaseOwnerId, NodeId, ScopeId, TableId, TimeoutBudget, tso_physical_ms,
 };
 use anydb_catalog::{
-  Catalog, FIRST_USER_OID, GcLease, IndexMeta, NodeLease, gc_lease_key, node_lease_key,
+  Catalog, FIRST_USER_OID, GcLease, IndexMeta, NodeLease, commit_mutation_li, gc_lease_key,
+  gc_task_key, node_lease_key,
 };
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError, GC_LIFE_TIME_MS, GcAdvance, GcDrain,
   GcQueue, GcRun, GcTask, load_table, table_range,
 };
 use anydb_index::Handle;
-use anydb_kv::{GcCoordinator, GcPd, MockCluster};
+use anydb_kv::{GcCoordinator, GcPd, MockCluster, MutationEntry};
 use anydb_store::TableStore;
 use common::{
   DB_ID, SCHEMA_ID, TestResult, abort_token, backend, begin, row_a, row_n, seed_parent, table_meta,
@@ -449,6 +450,53 @@ fn gc_validate_task_rejects_a_cross_table_range() -> TestResult {
       .persist(&kv, &ok, TimeoutBudget::empty())
       .await
       .map_err(|err| format!("owned range rejected: {err}"))?;
+    Ok(())
+  })
+}
+
+#[test]
+fn gc_drain_skips_a_corrupted_finalised_row() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut queue = GcQueue::new();
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    // A structurally decodable but cross-table task that is already finalised.
+    // `persist` validates, so write the raw row directly; the drain itself must
+    // reject it without blocking the valid task behind it.
+    let (corrupt_start, corrupt_end) = table_range(2048);
+    let mut corrupt = GcTask::new(1, 1, 1_000, 1024, None, vec![(corrupt_start, corrupt_end)]);
+    corrupt.drop_ts = 1_000;
+    let corrupt_key = gc_task_key(corrupt.tenant_id, corrupt.task_id);
+    commit_mutation_li(
+      &kv,
+      vec![MutationEntry::put(&corrupt_key, &corrupt.encode()?)],
+      &corrupt_key,
+      budget,
+      "internal_ddl",
+    )
+    .await?;
+    let (start, end) = table_range(1024);
+    let mut valid = GcTask::new(2, 1, 1_000, 1024, None, vec![(start, end)]);
+    valid.drop_ts = 1_000;
+    queue.persist(&kv, &valid, budget).await?;
+    let coordinator = GcCoordinator::new(&codec, 0);
+    let abort = abort_token();
+    let safe = coordinator
+      .advance(&cluster, 1_000, 600, budget, Some(&abort))
+      .await?;
+    assert_eq!(
+      queue
+        .drain(&coordinator, &kv, safe, drain_run(true, &abort))
+        .await?,
+      1
+    );
+    assert_eq!(cluster.destroy_li().len(), 1);
+    let task_li = queue.pending_li(&kv, budget).await?;
+    assert_eq!(task_li.len(), 1);
+    assert_eq!(task_li[0].task_id, corrupt.task_id);
     Ok(())
   })
 }

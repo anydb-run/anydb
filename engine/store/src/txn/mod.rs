@@ -553,7 +553,12 @@ impl SqlTxn {
   /// Restarts a fresh transaction after an implicit commit.
   async fn restart(&mut self) -> Result<()> {
     let start_ts = self.snapshot_ts.unwrap_or(0);
-    self.txn = TiKvTxn::begin_at(self.backend.clone(), self.kv_cfg, self.budget, start_ts).await?;
+    let mut txn =
+      TiKvTxn::begin_at(self.backend.clone(), self.kv_cfg, self.budget, start_ts).await?;
+    if let Some(source) = self.request_source.clone() {
+      txn = txn.with_request_source(source);
+    }
+    self.txn = txn;
     self.state = TxnStateTag::Active;
     self.stmt_ts = None;
     self.depth = 0;

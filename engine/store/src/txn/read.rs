@@ -26,8 +26,8 @@ pub(super) type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 /// One overlay entry as seen by a merge cursor.
 type OverlayPair<'a> = (&'a [u8], Option<&'a [u8]>);
 
-/// Borrowed overlay range bounds.
-type OverlayBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+/// Borrowed overlay range bound.
+type OverlayBound<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
 
 /// One snapshot scan request issued by a statement-level read.
 struct ScanArg<'a> {
@@ -191,7 +191,8 @@ impl SqlTxn {
     }
     let flushed_key = self.txn.state().is_flushed_key(key);
     let value = if self.isolation.is_read_committed() && !flushed_key {
-      self.rc_get(key).await?
+      let result = self.rc_get(key).await;
+      self.settle(result)?
     } else {
       let result = self.txn.get(key).await.map_err(Error::from);
       self.settle(result)?
@@ -243,7 +244,8 @@ impl SqlTxn {
       return Ok(out);
     }
     let value_li = if self.isolation.is_read_committed() && !self.txn.state().flushed {
-      self.rc_batch_get(&missing_li).await?
+      let result = self.rc_batch_get(&missing_li).await;
+      self.settle(result)?
     } else {
       let result = self.txn.batch_get(&missing_li).await.map_err(Error::from);
       self.settle(result)?
@@ -292,15 +294,18 @@ impl SqlTxn {
     // A pipelined chunk already reached TiKV, where a snapshot scan cannot see
     // it; refusing is safer than silently returning a partial relation.
     if self.txn.state().flushed {
-      return Err(Error::Unsupported("range scan after a pipelined flush"));
+      return self.settle(Err(Error::Unsupported(
+        "range scan after a pipelined flush",
+      )));
     }
-    self.track_scan_epoch(begin, end).await?;
+    let tracked = self.track_scan_epoch(begin, end).await;
+    self.settle(tracked)?;
     let cap = scan_cap(limit);
     let page = scan_page(cap);
     let overlay = take(&mut self.overlay);
     let result = self.scan_forward(&overlay, begin, end, cap, page).await;
     self.overlay = overlay;
-    result
+    self.settle(result)
   }
 
   /// Scans a logical range in descending key order, merging the local overlay
@@ -313,15 +318,18 @@ impl SqlTxn {
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     self.guard()?;
     if end.is_empty() {
-      return Err(Error::Unsupported("unbounded reverse scan"));
+      return self.settle(Err(Error::Unsupported("unbounded reverse scan")));
     }
     if begin >= end {
       return Ok(Vec::new());
     }
     if self.txn.state().flushed {
-      return Err(Error::Unsupported("range scan after a pipelined flush"));
+      return self.settle(Err(Error::Unsupported(
+        "range scan after a pipelined flush",
+      )));
     }
-    self.track_scan_epoch(begin, end).await?;
+    let tracked = self.track_scan_epoch(begin, end).await;
+    self.settle(tracked)?;
     let cap = scan_cap(limit);
     let page = scan_page(cap);
     let overlay = take(&mut self.overlay);
@@ -329,7 +337,7 @@ impl SqlTxn {
       .scan_reverse_inner(&overlay, begin, end, cap, page)
       .await;
     self.overlay = overlay;
-    result
+    self.settle(result)
   }
 
   /// Scans pages of one forward statement snapshot.
@@ -597,12 +605,12 @@ fn overlay_iter<'a>(
   begin: &'a [u8],
   end: &'a [u8],
 ) -> impl DoubleEndedIterator<Item = OverlayPair<'a>> + 'a {
-  let bounds: OverlayBounds<'a> = if end.is_empty() {
+  let bound: OverlayBound<'a> = if end.is_empty() {
     (Bound::Included(begin), Bound::Unbounded)
   } else {
     (Bound::Included(begin), Bound::Excluded(end))
   };
-  overlay.range::<[u8], _>(bounds).filter_map(|(key, stack)| {
+  overlay.range::<[u8], _>(bound).filter_map(|(key, stack)| {
     stack
       .last()
       .map(|last| (key.as_slice(), last.value.as_deref()))

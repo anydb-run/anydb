@@ -244,8 +244,11 @@ impl<B: KvClient> DdlExecutor<B> {
       };
       let next_state = match index.state {
         IndexState::Absent => {
+          // The descriptor still carries an absent index, so persist its
+          // removal instead of leaving disk and the report out of sync.
           current.index_li.retain(|item| item.index_id != index_id);
-          return Ok((start_ts, current, gc_task_id, state_li));
+          let commit_ts = self.write_table_cas(&mut current, budget, abort).await?;
+          return Ok((commit_ts, current, gc_task_id, state_li));
         }
         IndexState::Public | IndexState::WriteReorg => IndexState::WriteOnly,
         IndexState::WriteOnly => IndexState::DeleteOnly,

@@ -113,16 +113,30 @@ impl Handle {
 
 /// Decodes the handle tail of a non-unique index key.
 ///
-/// A tagged nine-byte tail is an integer handle; every other tail is a common
-/// handle in its memcomparable form. A tail that starts with [`INT_TAG`] but
-/// has any other width is corrupt and never silently falls back to a common
-/// handle.
+/// A tagged nine-byte tail is an integer handle. A longer tail that starts
+/// with [`INT_TAG`] belongs to a composite common handle whose leading column
+/// is integer-like, so it is accepted only when every datum decodes to
+/// completion. A shorter tagged tail is always corrupt, and every other tail
+/// is a common handle in its memcomparable form.
 pub fn decode_index_tail(tail: &[u8]) -> Result<Handle> {
-  if tail.first() == Some(&INT_TAG) {
-    if tail.len() != INDEX_INT_HANDLE_LEN {
+  if tail.first() != Some(&INT_TAG) {
+    return Ok(Handle::Common(tail.to_vec()));
+  }
+  if tail.len() == INDEX_INT_HANDLE_LEN {
+    return Ok(Handle::Int(decode_i64(&tail[1..])?));
+  }
+  if tail.len() < INDEX_INT_HANDLE_LEN {
+    return Err(Error::CorruptEntry("integer handle tail width"));
+  }
+  // A longer integer-tagged tail is a composite common handle; decode every
+  // datum so a truncated or trailing-garbage tail can never masquerade as a
+  // handle.
+  let mut data = tail;
+  while !data.is_empty() {
+    let value = decode(&mut data).map_err(|_| Error::CorruptEntry("integer handle tail width"))?;
+    if matches!(value, KeyDatum::Min | KeyDatum::Max) {
       return Err(Error::CorruptEntry("integer handle tail width"));
     }
-    return Ok(Handle::Int(decode_i64(&tail[1..])?));
   }
   Ok(Handle::Common(tail.to_vec()))
 }

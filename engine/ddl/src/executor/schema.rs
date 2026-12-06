@@ -26,7 +26,7 @@ const SCHEMA_WAIT_BACKOFF_MS: u64 = 20;
 /// Fixed page size of a `SYS_NODE_LEASE` convergence scan.
 const NODE_LEASE_PAGE: u32 = 256;
 /// Retries a schema-version CAS transaction before surfacing the conflict.
-const SCHEMA_CAS_RETRY_ROUNDS: u32 = 8;
+const SCHEMA_CAS_RETRY_CNT: u32 = 8;
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Publishes a schema version bump and its incremental diff atomically.
@@ -156,7 +156,7 @@ impl<B: KvClient> DdlExecutor<B> {
       let start_ts = self.backend.tso().await?;
       match attempt(start_ts).await {
         Ok(value) => return Ok(value),
-        Err(err) if super::types::is_retryable_write(&err) && retry < SCHEMA_CAS_RETRY_ROUNDS => {
+        Err(err) if super::types::is_retryable_write(&err) && retry < SCHEMA_CAS_RETRY_CNT => {
           retry = retry.saturating_add(1);
           maybe_yield().await;
         }

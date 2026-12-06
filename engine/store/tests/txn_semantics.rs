@@ -8,7 +8,7 @@ use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, Tabl
 use anydb_index::Handle;
 use anydb_kv::MockCluster;
 use anydb_kv_proto::kvrpcpb::Op;
-use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, row_prefix};
+use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, row_prefix};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Error>;
@@ -153,6 +153,335 @@ fn savepoint_restores_outer_shared_lock_after_exclusive_upgrade() -> TestResult 
     // `Op::SharedLock`, never `Op::Lock`.
     txn.put(b"payload", b"v")?;
     txn.commit().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn shared_relock_keeps_outer_exclusive_lock_after_inner_upgrade() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
+    txn
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    // TiKV never downgrades an exclusive lock, so this shared re-lock must not
+    // change the local mode of the outer key.
+    txn
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Share,
+        LockWait::Block,
+      )
+      .await?;
+    txn.savepoint("inner")?;
+    txn
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    let report = txn.rollback_to_savepoint("inner").await?;
+    // The outer exclusive lock survives, so nothing is released or downgraded.
+    assert_eq!(report.released_lock_n, 0);
+    assert_eq!(txn.first_locked_depth(b"outer-key"), Some(0));
+    let lock_li = cluster.txn_lock_li(txn.start_ts());
+    assert_eq!(lock_li.len(), 1);
+    assert_eq!(lock_li[0].lock_type, Op::PessimisticLock as i32);
+    txn.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn inner_shared_relock_keeps_the_upgrade_and_downgrades_on_rollback() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
+    txn
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Share,
+        LockWait::Block,
+      )
+      .await?;
+    let start_ts = txn.start_ts();
+    txn.savepoint("inner")?;
+    txn
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    // The shared re-lock after an upgrade must not be recorded as a downgrade,
+    // otherwise the rollback cannot restore the outer shared strength.
+    txn
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Share,
+        LockWait::Block,
+      )
+      .await?;
+    let report = txn.rollback_to_savepoint("inner").await?;
+    assert_eq!(report.released_lock_n, 1);
+    assert_eq!(txn.first_locked_depth(b"outer-key"), Some(0));
+    let lock_li = cluster.txn_lock_li(start_ts);
+    assert_eq!(lock_li.len(), 1);
+    assert_eq!(lock_li[0].lock_type, Op::SharedLock as i32);
+    txn.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn released_inner_savepoint_keeps_outer_exclusive_lock() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cfg = SqlTxnCfg::new().pessimistic();
+    let mut txn = begin(&cluster, cfg.clone()).await?;
+    txn
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    let start_ts = txn.start_ts();
+    txn.savepoint("s1")?;
+    // A shared re-lock inside the subtransaction must not downgrade the undo
+    // log entry that carries the outer exclusive mode.
+    txn
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Share,
+        LockWait::Block,
+      )
+      .await?;
+    txn.release_savepoint("s1")?;
+    txn.savepoint("s2")?;
+    txn
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    let report = txn.rollback_to_savepoint("s2").await?;
+    // The outer exclusive lock survives, so nothing is released or downgraded.
+    assert_eq!(report.released_lock_n, 0);
+    assert_eq!(txn.first_locked_depth(b"outer-key"), Some(0));
+    let lock_li = cluster.txn_lock_li(start_ts);
+    assert_eq!(lock_li.len(), 1);
+    assert_eq!(lock_li[0].lock_type, Op::PessimisticLock as i32);
+
+    // The preserved lock still excludes a concurrent `FOR UPDATE`.
+    let mut other = begin(&cluster, cfg).await?;
+    let err = other
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Update,
+        LockWait::NoWait,
+      )
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected exclusive conflict"))?;
+    assert_eq!(err.sqlstate(), "55P03");
+    other.rollback().await?;
+    txn.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn failed_outer_key_relock_blocks_innermost_savepoint_rollback() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cfg = SqlTxnCfg::new().pessimistic();
+    let mut owner = begin(&cluster, cfg.clone()).await?;
+    let mut other = begin(&cluster, cfg).await?;
+    for txn in [&mut owner, &mut other] {
+      txn
+        .lock_key_li(
+          &[b"shared-key".to_vec()],
+          LockStrength::Share,
+          LockWait::Block,
+        )
+        .await?;
+    }
+    owner.savepoint("inner")?;
+    // The failed upgrade re-locks an outer key, which may release it even
+    // though the client-side lock set still lists it.
+    let err = owner
+      .lock_key_li(
+        &[b"shared-key".to_vec()],
+        LockStrength::Update,
+        LockWait::NoWait,
+      )
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected lock failure"))?;
+    assert_eq!(err.sqlstate(), "55P03");
+    assert_eq!(owner.state_tag(), TxnStateTag::Failed);
+    let err = owner
+      .rollback_to_savepoint("inner")
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected lost outer lock"))?;
+    assert_eq!(err.sqlstate(), "40001");
+    assert_eq!(owner.state_tag(), TxnStateTag::Failed);
+    assert_eq!(owner.first_locked_depth(b"shared-key"), Some(0));
+    owner.rollback().await?;
+    other.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn failed_outer_key_relock_blocks_outer_savepoint_rollback() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cfg = SqlTxnCfg::new().pessimistic();
+    let mut owner = begin(&cluster, cfg.clone()).await?;
+    let mut other = begin(&cluster, cfg).await?;
+    for txn in [&mut owner, &mut other] {
+      txn
+        .lock_key_li(
+          &[b"shared-key".to_vec()],
+          LockStrength::Share,
+          LockWait::Block,
+        )
+        .await?;
+    }
+    owner.savepoint("outer")?;
+    owner.savepoint("inner")?;
+    let err = owner
+      .lock_key_li(
+        &[b"shared-key".to_vec()],
+        LockStrength::Update,
+        LockWait::NoWait,
+      )
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected lock failure"))?;
+    assert_eq!(err.sqlstate(), "55P03");
+    // Rolling back an outer savepoint while the current depth is deeper must
+    // still observe the lost outer lock.
+    let err = owner
+      .rollback_to_savepoint("outer")
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected lost outer lock"))?;
+    assert_eq!(err.sqlstate(), "40001");
+    assert_eq!(owner.depth(), 2);
+    assert_eq!(owner.state_tag(), TxnStateTag::Failed);
+    owner.rollback().await?;
+    other.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn rollback_past_outer_lock_clears_lost_flag() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cfg = SqlTxnCfg::new().pessimistic();
+    let mut owner = begin(&cluster, cfg.clone()).await?;
+    let mut other = begin(&cluster, cfg).await?;
+    // The only pessimistic lock is acquired inside `s1` (depth 1), so no
+    // depth-0 lock exists.
+    owner.savepoint("s1")?;
+    owner
+      .lock_key_li(
+        &[b"shared-key".to_vec()],
+        LockStrength::Share,
+        LockWait::Block,
+      )
+      .await?;
+    other
+      .lock_key_li(
+        &[b"shared-key".to_vec()],
+        LockStrength::Share,
+        LockWait::Block,
+      )
+      .await?;
+    owner.savepoint("s2")?;
+    // Re-locking an outer key fails and records a potential outer lock loss.
+    let err = owner
+      .lock_key_li(
+        &[b"shared-key".to_vec()],
+        LockStrength::Update,
+        LockWait::NoWait,
+      )
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected lock failure"))?;
+    assert_eq!(err.sqlstate(), "55P03");
+
+    // Rolling back to `s1` drops every lock, so the recorded loss is stale.
+    owner.rollback_to_savepoint("s1").await?;
+    assert_eq!(owner.state_tag(), TxnStateTag::Active);
+    assert_eq!(owner.first_locked_depth(b"shared-key"), None);
+
+    owner
+      .lock_key_li(
+        &[b"new-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    owner.savepoint("s3")?;
+    owner
+      .lock_key_li(
+        &[b"inner-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    let report = owner.rollback_to_savepoint("s3").await?;
+    assert_eq!(report.released_lock_n, 1);
+    assert_eq!(owner.first_locked_depth(b"inner-key"), None);
+    assert_eq!(owner.first_locked_depth(b"new-key"), Some(1));
+    assert_eq!(owner.state_tag(), TxnStateTag::Active);
+    owner.rollback().await?;
+    other.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn read_error_marks_the_transaction_failed() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cfg = SqlTxnCfg::new().with_isolation(IsolationLevel::ReadCommitted);
+    let mut txn = begin(&cluster, cfg).await?;
+    let err = txn
+      .scan_reverse(b"a", b"", 10)
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected read failure"))?;
+    assert_eq!(err.sqlstate(), "0A000");
+    assert_eq!(txn.state_tag(), TxnStateTag::Failed);
+    // A failed read rejects later statements, mirroring the snapshot path.
+    let err = txn
+      .get(b"a")
+      .await
+      .err()
+      .ok_or(Error::Unsupported("expected failed transaction"))?;
+    assert_eq!(err.sqlstate(), "25P02");
+    txn.rollback().await?;
     Ok(())
   })
 }

@@ -356,6 +356,13 @@ impl GcQueue {
             continue;
           }
         };
+        // Validate before any repair or destruction: a pre-finalised row
+        // bypasses `repair_at`, and a poison row must not stop later valid
+        // tasks from being retired.
+        if let Err(err) = validate_task(&task) {
+          warn!("skipping invalid SYS_GC_TASK row: {err}");
+          continue;
+        }
         if !task.is_finalised() {
           task.drop_ts = ts.max(task.drop_start_ts);
           match Self::repair_at(backend, &task, ts, budget).await {

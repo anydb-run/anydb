@@ -51,7 +51,7 @@ impl SqlTxn {
         drop(lock_guard);
         if let Err(err) = result {
           self.txn.refresh_primary();
-          self.note_lock_failure();
+          self.note_lock_failure(key_li, true);
           self.state = TxnStateTag::Failed;
           return Err(err);
         }
@@ -68,7 +68,7 @@ impl SqlTxn {
         .map_err(lock_error);
         if let Err(err) = result {
           self.txn.refresh_primary();
-          self.note_lock_failure();
+          self.note_lock_failure(key_li, false);
           self.state = TxnStateTag::Failed;
           return Err(err);
         }
@@ -97,7 +97,7 @@ impl SqlTxn {
             Err(KvError::KeyLocked(_)) => self.txn.refresh_primary(),
             Err(err) => {
               self.txn.refresh_primary();
-              self.note_lock_failure();
+              self.note_lock_failure(single, false);
               self.state = TxnStateTag::Failed;
               return Err(lock_error(err));
             }
@@ -153,7 +153,7 @@ impl SqlTxn {
           Ok(val_li) => val_li,
           Err(err) => {
             self.txn.refresh_primary();
-            self.note_lock_failure();
+            self.note_lock_failure(single, true);
             self.state = TxnStateTag::Failed;
             return Err(err);
           }
@@ -163,7 +163,7 @@ impl SqlTxn {
         Ok(val_li) => val_li,
         Err(err) => {
           self.txn.refresh_primary();
-          self.note_lock_failure();
+          self.note_lock_failure(single, false);
           self.state = TxnStateTag::Failed;
           return Err(lock_error(err));
         }
@@ -177,7 +177,7 @@ impl SqlTxn {
         }
         Err(err) => {
           self.txn.refresh_primary();
-          self.note_lock_failure();
+          self.note_lock_failure(single, false);
           self.state = TxnStateTag::Failed;
           return Err(lock_error(err));
         }
@@ -221,12 +221,12 @@ impl SqlTxn {
     let parent = depth.saturating_sub(1);
     let top = self.depth;
     for current in depth..=top {
-      let overlay_keys: Vec<KeyBuf> = self
+      let overlay_key_li: Vec<KeyBuf> = self
         .overlay_log
         .get(current as usize)
         .map(|log| log.iter().cloned().collect())
         .unwrap_or_default();
-      for key in overlay_keys {
+      for key in overlay_key_li {
         if let Some(stack) = self.overlay.get_mut(&key) {
           for entry in stack.iter_mut() {
             if entry.depth >= depth {
@@ -253,7 +253,14 @@ impl SqlTxn {
           *locked = parent;
         }
         if let Some(parent_log) = self.lock_mode_log.get_mut(parent as usize) {
-          parent_log.insert(key, mode);
+          // Merging an inner shared re-lock must never downgrade the parent
+          // depth's exclusive entry, or a later rollback would release the
+          // outer exclusive lock.
+          let merged = match parent_log.get(&key) {
+            Some(HeldLockMode::Exclusive) => HeldLockMode::Exclusive,
+            _ => mode,
+          };
+          parent_log.insert(key, merged);
         }
       }
       if let Some(log) = self.lock_mode_log.get_mut(current as usize) {
@@ -354,18 +361,21 @@ impl SqlTxn {
     for key in &relock_shared_li {
       self.txn.ensure_primary(key);
       if let Err(err) = self.txn.lock_shared(from_ref(key), false).await {
+        // The exclusive lock of this outer key was already released above, so
+        // failing to restore its shared strength loses the outer lock.
+        self.outer_lock_lost = true;
         self.state = TxnStateTag::Failed;
         return Err(lock_error(err));
       }
     }
     let mut removed_write_n = 0;
     for current in depth..=top {
-      let overlay_keys: Vec<KeyBuf> = self
+      let overlay_key_li: Vec<KeyBuf> = self
         .overlay_log
         .get(current as usize)
         .map(|log| log.iter().cloned().collect())
         .unwrap_or_default();
-      for key in overlay_keys {
+      for key in overlay_key_li {
         if let Some(stack) = self.overlay.get_mut(&key) {
           let before = stack.len();
           stack.retain(|entry| entry.depth < depth);
@@ -404,6 +414,9 @@ impl SqlTxn {
       .savepoint_li
       .retain(|savepoint| savepoint.depth <= depth);
     self.depth = depth;
+    // Every key locked outside the rolled-back range was released above, so a
+    // lock loss recorded by a failed inner lock no longer applies.
+    self.outer_lock_lost = false;
     self.state = TxnStateTag::Active;
     Ok(RollbackReport {
       released_lock_n: release_li.len(),
@@ -433,6 +446,10 @@ impl SqlTxn {
   }
 
   /// Records the locks acquired at the current depth and their strength.
+  ///
+  /// TiKV never downgrades an exclusive lock to shared, so re-locking an
+  /// exclusively held key with a shared strength keeps the stronger mode in
+  /// both the effective map and the per-depth undo log.
   fn mark_locked(&mut self, key_li: &[Vec<u8>], shared: bool) {
     let depth = self.depth;
     let mode = if shared {
@@ -444,24 +461,63 @@ impl SqlTxn {
     for key in key_li {
       let buf = KeyBuf::from_slice(key);
       self.first_locked_depth.entry(buf.clone()).or_insert(depth);
-      self.lock_mode.insert(buf.clone(), mode);
+      let effective = match self.lock_mode.get(&buf) {
+        Some(HeldLockMode::Exclusive) => HeldLockMode::Exclusive,
+        _ => mode,
+      };
+      self.lock_mode.insert(buf.clone(), effective);
       if let Some(log) = self.lock_mode_log.get_mut(depth as usize) {
-        log.insert(buf, mode);
+        let log_mode = match log.get(&buf) {
+          Some(HeldLockMode::Exclusive) => HeldLockMode::Exclusive,
+          _ => effective,
+        };
+        log.insert(buf, log_mode);
       }
     }
   }
 
-  /// Marks outer locks lost when a failed lock released the whole transaction.
-  fn note_lock_failure(&mut self) {
+  /// Marks outer locks lost when a failed lock may have released them.
+  ///
+  /// `TiKvTxn` never removes a key from its local `lock_set` after a failed
+  /// request, so a local `has_lock` probe cannot detect the loss. A blocking
+  /// wait that fails may abort the server-side transaction and drop every lock
+  /// it holds, and a request that re-locks an outer key may release that key in
+  /// its own per-request rollback. The mock server's lock table is also
+  /// consulted to catch any divergence from the local state.
+  fn note_lock_failure(&mut self, key_li: &[Vec<u8>], blocking: bool) {
     if self.depth == 0 {
       return;
     }
-    for (key, locked) in &self.first_locked_depth {
-      if *locked < self.depth && !self.txn.state().has_lock(key.as_slice()) {
-        self.outer_lock_lost = true;
-        return;
-      }
+    if !self
+      .first_locked_depth
+      .values()
+      .any(|&locked| locked < self.depth)
+    {
+      return;
     }
+    let overlaps_outer = key_li.iter().any(|key| {
+      self
+        .first_locked_depth
+        .get(key.as_slice())
+        .is_some_and(|&locked| locked < self.depth)
+    });
+    if blocking || overlaps_outer || self.server_outer_lock_lost() {
+      self.outer_lock_lost = true;
+    }
+  }
+
+  /// Whether the mock server no longer holds an outer pessimistic lock.
+  fn server_outer_lock_lost(&self) -> bool {
+    let KvBackend::Mock(client) = &self.backend else {
+      return false;
+    };
+    let start_ts = self.txn.start_ts();
+    self.first_locked_depth.iter().any(|(key, &locked)| {
+      locked < self.depth
+        && !client
+          .cluster()
+          .holds_lock(&self.keyspace.pack_key(key.as_slice()), start_ts)
+    })
   }
 
   /// Aborts when a force-lock observed a commit newer than the attempt start.
